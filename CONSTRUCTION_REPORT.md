@@ -1,4 +1,94 @@
-# RGFormer 施工证据 · v4.1.191 / EC-191
+# RGFormer 施工证据 · v4.1.192 / EC-192
+
+## EC-192 · GC ε 权重归一化近根宽指数残差与最终商的一次精确舍入
+
+**状态：** 正式生产源码本轮整改完成，目标设备与真实数据待统一验收。输入 v4.1.191 / Git `73a70b6e1d97a7d9f5d1c146bb1a0e039e61bf11`；输入 ZIP SHA256 `c780a609264ec456b71e4e7851fd2895107ea752f8cf47a8fa3e486134e2f10c`。自主选定原 GC 近根 VJP 的实际缺陷，未改变正式数学与模型结构。
+
+### 生产缺陷与修复
+
+依据 DESIGN §3.2 / §8.3，EC-192 修复 GC 含 ε 权重归一化原近根补偿在宽指数跨度时拒绝恢复、以及共享指数尾量和两次浮点除法的舍入缺陷。保留原 native 前向 D=EPS+sum(w) 与 p=w/D、普通/宽差/微小放大分支及原近根候选，仅对已选有限非负权重行的 lane，以21个 radix-2**30 int64 limb 在 2**-298 单位内累计实际存储 w*g，另保留 2**-149 单位十个 limb 的未舍入权重质量；共享每行的两个累加器及首个相同上游的商，构造精确分子 N_i=g_i*sum(w_j)-sum(w_j*g_j)+EPS*g_i。EPS 按原 host 存储标量精确拆成 FP32 字（当前两字）。保持原存储 FP32 分母 D：解包 24-bit significand，对其平方作 radix-2**15 整数长除，余数进入 sticky，直接 nearest-even 舍入 N_i/D**2，保留负零、次正规及真实溢出。无 FP64 设备运算、无 K×K 张量、无新增参数或持久状态；保留原解析 live VJP 的混合高阶导数、有效 mask、组共享、FP32/CPU BF16、checkpoint 与 RNG 行为。乘积工作块上限仍为65536项，候选索引、完整输出 clone、整数长除及总内存另计。实际四键 w=.5，g=[0,1,2**-100,-1]，目标 lane 由0恢复为约−9.8607519113e-32；真实双组 GC 独立学习型边权梯度得到正确非零符号和幅值。不修改网络参数布局、正式配置、训练目标、权重或数据契约。
+
+- 原 `rgformer/convolution.py` 的 `_gc_pairwise_vjp` 先形成差的高低字、使用共同指数并在跨度超限时直接回退；真实四键 w=[.5,.5,.5,.5]，g=[0,1,2**-100,-1] 的 lane 0 实测为0，精确分子除以存储 D 平方的 Fraction 参考约−9.860751911314567e-32；新实现为−9.860751911307841e-32（正确 FP32 位模式）。
+- 每个已选行只累计一次 weighted-upstream 和 weight mass。相同首个上游复用对应商，其他已选 lane 复制该行累加器后补质量乘积及 EPS 项，不生成 K×K 配对矩阵。当前 EPS 恰由两个已存储 FP32 字精确表示；不声称此前的 EPS 分解本身有误。
+- `rgformer/_fp32_words.py` 复用有符号 radix magnitude 规范化，增加 `_round_fp32_radix_divide_square`；分母的平方在 int64 中不足48位。15-bit 长除的中间值严格小于2**63；保留末余数 sticky，覆盖正负中点、最低正规边界、普通中点和最高量程中点。每个商至多21个30-bit limb、42次整数 div，实际 GPU 代价待测。原共享整数求和及 Softmax 最终乘积舍入行为不变。
+- `rgformer/components.py` 共享质量乘积内核仅更新适用范围说明，原 Softmax 路径代码不改。
+- 两个新增专项包括独立 Fraction 任意有理数位模式参考、180组精确中点及其整数邻居的直接除法算例、实际 GC 归一化正负/结构零/真实非有限/次正规/非连续/分块/原分母/混合高阶、CPU BF16、非重入 checkpoint，以及真实双组 GC 学习边权和无效边隔离。这里的合成例只验证数值功能，不代表生产分布或学习质量。
+
+### 实际功能测试
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu；新增2项与原61项直接相关定向功能测试同次全部通过（63项，23.930秒，0失败/错误/跳过，退出码0），CUDA 不可用。 OMP_NUM_THREADS=1、MKL_NUM_THREADS=1、OPENBLAS_NUM_THREADS=1；宿主无关 spreadsheet warmup 与 Torch JIT 弃用提示不影响本次 unittest，实际退出0。以下为本轮同次运行入口：
+
+- `tests.geometry_convolution.TestConvolutions.test_gc_tiny_weighted_products_retain_accumulated_feature_gradient`
+- `tests.geometry_convolution.TestConvolutions.test_gc_small_denominator_retains_near_root_feature_gradient`
+- `tests.geometry_convolution.TestConvolutions.test_gc_forward_backward_direct`
+- `tests.geometry_convolution.TestConvolutions.test_gc_unweighted_mean_retains_signed_message_tail`
+- `tests.geometry_convolution.TestConvolutions.test_cgc_diffuse_equal_messages_have_no_weight_gradient`
+- `tests.geometry_convolution.TestConvolutions.test_cgc_tiny_competition_retains_reference_gradient`
+- `tests.geometry_convolution.TestConvolutions.test_cgc_diffuse_weak_opposing_message_retains_strong_gradient`
+- `tests.geometry_convolution.TestConvolutions.test_cgc_signed_competition_reaches_dynamic_edge_weight`
+- `tests.geometry_convolution.TestConvolutions.test_cgc_near_mean_competition_reaches_dynamic_edge_weight`
+- `tests.geometry_convolution.TestConvolutions.test_cgc_peaked_softmax_weight_gradient_checkpoint`
+- `tests.geometry_convolution.TestConvolutions.test_cgc_common_logit_offset_exact_max_and_derivatives`
+- `tests.geometry_convolution.TestConvolutions.test_cgc_common_logit_offset_real_grouped_scales_and_checkpoint`
+- `tests.geometry_convolution.TestConvolutions.test_cgc_forward_backward_and_references`
+- `tests.geometry_convolution.TestConvolutions.test_shared_groups_and_chunks`
+- `tests.geometry_convolution.TestConvolutions.test_cpu_bf16`
+- `tests.geometry_convolution.TestComponents.test_weighted_message_sum_wide_channel_weight_vjp`
+- `tests.geometry_convolution.TestComponents.test_weighted_message_sum_tiny_channel_weight_vjp`
+- `tests.geometry_convolution.TestComponents.test_weighted_message_sum_cancelling_channel_weight_vjp`
+- `tests.geometry_convolution.TestComponents.test_selected_weighted_reduction_wide_span_streamed_exact`
+- `tests.geometry_convolution.TestComponents.test_cgc_wide_span_residual_reaches_real_output_and_dynamic_weight`
+- `tests.geometry_convolution.TestComponents.test_weighted_message_sum_cancelling_product_and_reduction_tails`
+- `tests.geometry_convolution.TestComponents.test_weighted_message_sum_tiny_products_and_bilinear_vjp`
+- `tests.geometry_convolution.TestComponents.test_gc_weight_vjp_preserves_pairwise_cancellation_and_epsilon`
+- `tests.geometry_convolution.TestComponents.test_gc_small_denominator_amplifies_tiny_weighted_products`
+- `tests.geometry_convolution.TestComponents.test_gc_small_denominator_centered_vjp`
+- `tests.geometry_convolution.TestComponents.test_fp32_softmax_centered_vjp_and_native_forward`
+- `tests.geometry_convolution.TestComponents.test_fp32_softmax_diffuse_null_direction_and_wide_range`
+- `tests.geometry_convolution.TestComponents.test_fp32_softmax_tiny_competition_vjp`
+- `tests.geometry_convolution.TestComponents.test_fp32_softmax_diffuse_weak_opposing_messages`
+- `tests.geometry_convolution.TestComponents.test_fp32_softmax_masks_higher_derivatives_and_nonfinite`
+- `tests.geometry_convolution.TestComponents.test_fp32_softmax_centered_dot_preserves_signed_tails`
+- `tests.geometry_convolution.TestComponents.test_fp32_softmax_final_residual_retains_near_mean_gradient`
+- `tests.dual_memory.TestObservationMemory.test_interpolation_retains_cancelling_weighted_feature_residual`
+- `tests.dual_memory.TestStructureMemory.test_layer_geometry_reuse_real_gradients_rng_and_checkpoint`
+- `tests.dual_memory.TestStructureMemory.test_structure_residual_checkpoint_matches_whole_layer`
+- `tests.dual_memory.TestDualMemoryIntegration.test_checkpoint_rng_gradients_and_chunks`
+- `tests.geometry_convolution.TestComponents.test_softmax_final_residual_exact_wide_span_streamed`
+- `tests.geometry_convolution.TestComponents.test_cgc_softmax_final_residual_reaches_geometry_bias_and_reference`
+- `tests.geometry_convolution.TestComponents.test_masked_softmax_all_empty`
+- `tests.observation_encoder.TestObservationHierarchy.test_grc_residual_checkpoints_match_whole_block`
+- `tests.geometry_convolution.TestConvolutions.test_cgc_tiny_neighbor_aggregate_shared_groups_checkpoint`
+- `tests.geometry_convolution.TestConvolutions.test_multiscale_tiny_fusion_shared_groups_checkpoint`
+- `tests.geometry_convolution.TestComponents.test_softmax_final_product_single_rounding`
+- `tests.geometry_convolution.TestComponents.test_cgc_softmax_final_product_retains_subnormal_geometry_gradient`
+- `tests.geometry_convolution.TestConvolutions.test_gc_cgc_tiny_channel_weight_gradient_checkpoint`
+- `tests.dual_memory.TestObservationMemory.test_tiny_interpolation_preserves_selected_feature_sum`
+- `tests.dual_memory.TestObservationMemory.test_tiny_multilevel_fusion_retains_interpolated_features_checkpoint`
+- `tests.observation_encoder.TestGeometryEMA.test_tiny_channel_scores_retain_gate_scale_gradient`
+- `tests.observation_encoder.TestGeometryEMA.test_two_branch_tiny_fusion_keeps_actual_feature`
+- `tests.geometry_convolution.TestComponents.test_weighted_all_tiny_contractions_single_rounding`
+- `tests.geometry_convolution.TestComponents.test_cgc_all_tiny_contraction_reaches_real_output`
+- `tests.geometry_convolution.TestComponents.test_softmax_all_tiny_vjp_single_rounding`
+- `tests.geometry_convolution.TestComponents.test_cgc_softmax_all_tiny_retains_geometry_gradient`
+- `tests.geometry_convolution.TestComponents.test_softmax_finite_range_vjp_single_rounding`
+- `tests.geometry_convolution.TestComponents.test_cgc_softmax_finite_range_reaches_bias_and_reference`
+- `tests.geometry_convolution.TestComponents.test_gc_selected_quotient_exact_wide_span_and_rounding`
+- `tests.geometry_convolution.TestComponents.test_gc_wide_span_quotient_reaches_dynamic_weight`
+- `tests.geometry_convolution.TestComponents.test_gc_weight_normalization_epsilon_vjp`
+- `tests.geometry_convolution.TestComponents.test_gc_weight_normalization_weak_outlier_vjp`
+- `tests.geometry_convolution.TestComponents.test_gc_weight_normalization_wide_residual_vjp`
+- `tests.geometry_convolution.TestComponents.test_gc_weight_normalization_hessian_and_invalid_rows`
+- `tests.geometry_convolution.TestConvolutions.test_gc_cancelling_neighbor_vjp_reaches_learned_weight`
+- `tests.geometry_convolution.TestConvolutions.test_gc_equal_messages_retain_epsilon_weight_gradient`
+
+### 边界
+
+仅保证已选有限近根 lane 的精确存储分子除以原存储 FP32 D 的平方后一次 FP32 舍入；不声称使用未舍入的真实分母，也不扩大候选到原 all-tiny/放大、宽差、未选普通路径；不恢复前序投影或设备 FTZ 已丢失的位。混合高阶仍沿原 live 解析图，不承诺全域高阶精确舍入或整网 forward AD。目标 Windows/CUDA BF16、FTZ、int64 除法后端、真实默认容量资源/吞吐、整网工业学习、正常 EOS/P5、完整 test_core/CLI 及全部历史有效待验仍集中验收。
+
+---
+
+## 历史施工证据
 
 ## EC-191 · 共享 FP32 Softmax 有限宽差与概率质量的成对 VJP 精确恢复
 

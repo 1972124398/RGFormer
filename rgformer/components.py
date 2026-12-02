@@ -724,11 +724,11 @@ def _repair_softmax_dot_cancellation(p, g, anchor, dot, candidates, dim):
 def _accumulate_probability_mass_product(digits, mass, factor):
     """Add unrounded sum(p_j)*factor in units of 2**-298.
 
-    The carried probability mass uses eight radix-2**30 limbs in units
-    of 2**-149: native softmax p is in [0,1] and a legal axis has fewer
-    than 2**63 entries. A limb times a 24-bit FP32 significand fits int64;
-    each shifted product occupies at most three adjacent output limbs.
-    The 21-limb residual accumulator has ample room for these products.
+    The carried mass is in 2**-149 units: eight limbs for native softmax
+    probabilities and ten for GC nonnegative weights with finite D.
+    A limb times a 24-bit FP32 significand fits int64; each shifted
+    product occupies at most three adjacent output limbs. The caller's
+    21-limb residual accumulator has room for both mass representations.
     """
     bits = factor.contiguous().view(torch.int32).to(torch.int64)
     exponent = (bits >> 23) & 255

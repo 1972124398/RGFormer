@@ -20,8 +20,11 @@ from torch.utils.checkpoint import checkpoint
 from .components import (MLP, fp32, fp32_geometry_tanh, gather_tokens,
                          learned_gate_sigmoid, fp32_softmax, masked_softmax, zero_invalid,
                          zero_masked_mean, fp32_weighted_sum as _weighted_message_sum,
-                         _compensated_product_words, _WEIGHTED_REPAIR_ITEMS)
-from ._fp32_words import _two_sum, _exact_four_term_sum, _exact_six_product_sum
+                         _product_row_digits, _accumulate_probability_mass_product,
+                         _WEIGHTED_REPAIR_ITEMS)
+from ._fp32_words import (_two_sum, _exact_four_term_sum, _exact_six_product_sum,
+                          _accumulate_fp32_products, _carry_product_digits,
+                          _round_fp32_radix_divide_square)
 from .geometry import EPS
 from .numeric_contract import require_fp32_scalar
 from .measurement import geometry_phase
@@ -393,73 +396,94 @@ def _as_grouped(x: torch.Tensor, channels: int):
     return (x[:, None], True) if x.ndim == 3 else (x, False)
 
 
-# The formal epsilon is a decimal scalar. Its FP32 low word matters
-# when a true near-root numerator cancels even the epsilon contribution.
-# Split once on the host; all tensor arithmetic below remains FP32.
-_GC_EPS_HIGH = struct.unpack("f", struct.pack("f", EPS))[0]
-_GC_EPS_LOW = EPS - _GC_EPS_HIGH
+# Split the stored host EPS into exact FP32 words (two for current EPS).
+# No decimal reinterpretation or FP64 device arithmetic.
+def _gc_epsilon_words():
+    remainder = EPS
+    words = []
+    while remainder:
+        word = struct.unpack("f", struct.pack("f", remainder))[0]
+        if word == 0.:
+            raise RuntimeError("GC EPS cannot be split into FP32 words")
+        words.append(word)
+        remainder -= word
+    return tuple(words)
 
 
-def _gc_pairwise_vjp(weights, g, target, denominator, ordinary):
-    """Selected GC quotient derivatives from stored weights and upstreams.
+_GC_EPS_WORDS = _gc_epsilon_words()
 
-    numerator = sum_j w_j * (g_i - g_j) + EPS * g_i.
-    Retain subtraction/product/accumulation tails in shared binary units.
-    Divide twice in those units before restoring the exponent, avoiding
-    materializing either D**2 or a prematurely rounded tiny numerator.
-    The saved FP32 denominator is sufficient for the final quotient scale;
-    unlike the rounded normalized weights, it cannot change the sign of
-    the numerator or erase its cancellation residual.
+
+def _gc_exact_quotient(dot_digits, mass, target, denominator):
+    """Exact numerator, then single FP32 quotient rounding with stored D.
+
+    N_i = g_i * sum(w_j) - sum(w_j*g_j) + EPS*g_i.
+    No centered FP32 subtraction or rounded p is used in the numerator.
+    The analytic backward graph is supplied separately by the caller.
     """
-    high, low = _two_sum(target, -g)
-    # A zero-weight edge contributes no product, even if its otherwise
-    # finite difference is wider than FP32. Real nonfinite rows are not
-    # selected by the caller.
-    zero = weights == 0
-    high = high.masked_fill(zero, 0.)
-    low = low.masked_fill(zero, 0.)
-    eps = torch.full_like(target, _GC_EPS_HIGH)
-    tail = torch.full_like(target, _GC_EPS_LOW)
-    sh, sl, exponent, safe = _compensated_product_words(
-        torch.cat((weights, weights, eps, tail), dim=-1),
-        torch.cat((high, low, target, target), dim=-1))
-    units = ((sh + sl) / denominator) / denominator
-    outer = exponent.clamp(-126, 126)
-    recovered = torch.ldexp(torch.ldexp(units, exponent - outer), outer)
-    return torch.where(safe & torch.isfinite(recovered), recovered, ordinary)
+    digits = -dot_digits
+    _accumulate_probability_mass_product(digits, mass, target)
+    eps = target.new_tensor(_GC_EPS_WORDS).expand(target.shape[0], -1)
+    _accumulate_fp32_products(digits, eps, target[:, None].expand_as(eps))
+    return _round_fp32_radix_divide_square(digits, denominator)
 
 
 def _repair_gc_weight_vjp(weights, g, denominator, ordinary, candidates):
-    """Bound candidate contractions; reuse identical upstreams within rows.
+    """Recover selected near-root quotient VJPs in bounded work blocks.
 
-    Most near-root rows have only one distinct near-mean upstream. Evaluate
-    that value once, then share its derivative with every selected equal
-    upstream. Other selected lanes use the same pairwise formula in bounded
-    blocks. Never materialize a full K-by-K matrix or copy a feature bank.
+    Share each row's exact weight mass and weighted-upstream sum across
+    its selected lanes. The first selected upstream also supplies the
+    quotient for identical selected upstreams. No K-by-K intermediate.
+    Invalid/true nonfinite rows retain the original result.
     """
     row_ids = candidates.any(-1, keepdim=True).nonzero(as_tuple=True)
     if row_ids[-1].numel() == 0:
         return ordinary
-    # A singleton row axis also handles rank-one and strided tensors.
+    width = weights.shape[-1]
     wbank, gbank = weights.unsqueeze(-2), g.unsqueeze(-2)
+    cbank = candidates.unsqueeze(-2)
     first = candidates.to(torch.uint8).argmax(-1, keepdim=True)
-    targets = g.gather(-1, first)
-    shared = ordinary.gather(-1, first).clone()
-    chunk = max(1, _WEIGHTED_REPAIR_ITEMS // (2 * weights.shape[-1] + 2))
-    for start in range(0, row_ids[-1].numel(), chunk):
-        index = tuple(i[start:start+chunk] for i in row_ids)
-        shared[index] = _gc_pairwise_vjp(
-            wbank[index], gbank[index], targets[index].unsqueeze(-1),
-            denominator[index], shared[index])
-    equal = g == targets
-    result = torch.where(candidates & equal, shared, ordinary)
-    remaining = (candidates & ~equal).nonzero(as_tuple=True)
-    for start in range(0, remaining[-1].numel(), chunk):
-        index = tuple(i[start:start+chunk] for i in remaining)
-        row = (*index[:-1], torch.zeros_like(index[-1]))
-        result[index] = _gc_pairwise_vjp(
-            wbank[row], gbank[row], g[index].unsqueeze(-1),
-            denominator[row], ordinary[index])
+    # The minsub bit pattern converts a product accumulator in 2**-298
+    # units to an exact weight mass in 2**-149 units, without floating
+    # subnormal arithmetic. Ten limbs suffice for nonnegative weights
+    # with a finite FP32 denominator (including weights beyond [0,1]).
+    mass_factor = weights.new_ones((), dtype=torch.int32).view(
+        torch.float32).expand_as(wbank)
+    row_chunk = max(1, _WEIGHTED_REPAIR_ITEMS // width)
+    result = ordinary.clone()
+    for start in range(0, row_ids[-1].numel(), row_chunk):
+        ix = tuple(i[start:start + row_chunk] for i in row_ids)
+        dot, finite = _product_row_digits((wbank, gbank), ix, width, weights.device)
+        mass, mass_finite = _product_row_digits(
+            (wbank, mass_factor), ix, width, weights.device)
+        _carry_product_digits(mass)
+        # A finite denominator for nonnegative weights bounds the mass.
+        # Retain a defensive high-limb check before extracting it.
+        finite = finite & mass_finite & (mass[:, 10:] == 0).all(-1)
+        rows = finite.nonzero(as_tuple=True)[0]
+        if rows.numel() == 0:
+            continue
+        ix = tuple(i[rows] for i in ix)
+        dot, mass = dot[rows], mass[rows, :10]
+        d = denominator[ix]
+        first_key = first[ix]
+        first_target = gbank[ix + (first_key,)]
+        shared = _gc_exact_quotient(dot, mass, first_target, d)
+        # Bound the per-lane gathers even for an unusually wide axis.
+        lane_chunk = max(1, _WEIGHTED_REPAIR_ITEMS // rows.numel())
+        for k in range(0, width, lane_chunk):
+            selected = cbank[ix + (slice(k, min(k + lane_chunk, width)),)]
+            rr, keys = selected.nonzero(as_tuple=True)
+            if rr.numel() == 0:
+                continue
+            at_row = tuple(i[rr] for i in ix)
+            target = gbank[at_row + (keys + k,)]
+            value = shared[rr]
+            different = (target != first_target[rr]).nonzero(as_tuple=True)[0]
+            if different.numel():
+                r = rr[different]
+                value[different] = _gc_exact_quotient(
+                    dot[r], mass[r], target[different], d[r])
+            result[at_row[:-1] + (keys + k,)] = value
     return result
 
 

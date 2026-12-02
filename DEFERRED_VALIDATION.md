@@ -1,10 +1,10 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.191 / EC-191。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.192 / EC-192。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-本轮新增 EC-191 共享 FP32 Softmax 有限宽差与概率质量的成对 VJP 精确恢复及相关专项，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
+本轮新增 EC-192 GC ε 权重归一化近根宽指数残差与最终商的一次精确舍入及相关专项，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -1160,3 +1160,11 @@ py -3.11 diagnose.py infer --checkpoint model.pt --input scan.txt --timeout-seco
 - 目标 Windows/Python 3.11/CUDA BF16：复跑 `tests.geometry_convolution.TestComponents.test_softmax_finite_range_vjp_single_rounding`、`tests.geometry_convolution.TestComponents.test_cgc_softmax_finite_range_reaches_bias_and_reference`；移至目标设备并按实际存储概率对照 Fraction 成对公式，核对有限反号中心差、最终残差溢出、非均匀存储概率质量、中心点积非有限、零概率与真非有限、正负、非末轴/非连续、分块、混合高阶、native BF16 autocast 和 checkpoint/RNG。CPU 证据不是 CUDA 或 FTZ 验收。
 - 正式容量实测范围候选行/lane 比例、原21/23-limb 加额外概率质量累加/乘移、nonzero 同步、分块工作区和全部候选索引/输出 clone 的实际 allocator 峰值、训练/推理吞吐及工业学习。65536 仅约束单次乘积项工作块，不是总内存上限。8-limb 为有限 native 概率质量的有效位容量，暂用共享21-limb累加器归约再提取有效字。
 - 本轮仅声明选中范围行的一阶存储成对 VJP 一次 FP32 舍入；原普通、近均值、全微小路径继续使用既有中心化约定，未重新定义 native 概率或其解析 Jacobian。不承诺此前投影或设备 FTZ 已丢失信息、未选路径的全域正确舍入；原 live 图保留混合高阶求导能力，但极端范围（特别是原中心点积 Inf）的全部高阶数值与整网 forward AD 不作保证。目标 Windows/CUDA BF16、真实资源/学习、正常 EOS/P5、完整 test_core/CLI 与历史有效待验继续统一验收。
+
+
+## EC-192 · GC ε 权重归一化近根宽指数残差与最终商的一次精确舍入
+
+- Linux / Python 3.13.5 / PyTorch 2.10.0+cpu；新增2项与原61项直接相关定向功能测试同次全部通过（63项，23.930秒，0失败/错误/跳过，退出码0），CUDA 不可用。 新增专项入口 `tests.geometry_convolution.TestComponents.test_gc_selected_quotient_exact_wide_span_and_rounding`、`tests.geometry_convolution.TestComponents.test_gc_wide_span_quotient_reaches_dynamic_weight` 当前为 CPU 专项。
+- 目标 Windows/Python3.11/CUDA BF16：将专项张量移至目标设备，对比原 native 前向 D 与实际存储 FP32 因子 Fraction 参考，核对 int64 scatter/carry、15-bit 整数长除的整数精度、正负中点/sticky、最低正规及最高量程、负零/存储次正规、有效零权重、非连续布局、超宽分片、真实非有限和无效 mask、混合高阶，以及真实 grouped GC 动态边权与 checkpoint/RNG。实际 BF16 投影/后续消费、FTZ 需分别验证。
+- 正式容量测量原近根候选比例、两次每行整数归约、十 limb 权重质量、每选中 lane 21-limb 长除（42次整数 div）、相同上游复用、候选同步、完整结果 clone、实际 allocator 峰值和训练/推理吞吐。65536约束单次乘积工作块，不是总候选索引/整数工作区或全局内存上限。不承诺目标 GPU 加速。
+- 仅保证已选有限近根 lane 的精确存储分子除以原存储 FP32 D 的平方后一次 FP32 舍入；不声称使用未舍入的真实分母，也不扩大候选到原 all-tiny/放大、宽差、未选普通路径；不恢复前序投影或设备 FTZ 已丢失的位。混合高阶仍沿原 live 解析图，不承诺全域高阶精确舍入或整网 forward AD。目标 Windows/CUDA BF16、FTZ、int64 除法后端、真实默认容量资源/吞吐、整网工业学习、正常 EOS/P5、完整 test_core/CLI 及全部历史有效待验仍集中验收。 EC-01 至 EC-191 所有历史有效待验继续保留，按 README §7 / DESIGN §11.2 集中执行。

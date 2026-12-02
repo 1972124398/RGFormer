@@ -74,6 +74,31 @@ def _product_reference_bits(value, unit_exponent=-298):
     return bits - (1 << 31) if value < 0 else bits
 
 
+def _rational_reference_bits(value):
+    """Independent nearest-even FP32 rounding of an arbitrary Fraction."""
+    n, d = abs(value).as_integer_ratio()
+    e = n.bit_length() - d.bit_length()
+    if (n < (d << e) if e >= 0 else (n << -e) < d):
+        e -= 1
+    cut = max(e - 23, -149)
+    if cut >= 0:
+        d <<= cut
+    else:
+        n <<= -cut
+    q, r = divmod(n, d)
+    q += int(2*r > d or (2*r == d and q & 1))
+    if q == 1 << 24:
+        q >>= 1
+        cut += 1
+    if q >= 1 << 23:
+        exponent = cut + 150
+        bits = ((exponent << 23) | (q & ((1 << 23)-1))
+                if exponent < 255 else 255 << 23)
+    else:
+        bits = q
+    return bits - (1 << 31) if value < 0 else bits
+
+
 def gc_config(**overrides):
     cfg = deepcopy(DEFAULT_CONFIG["model"]["gc"])
     cfg.update(bottleneck_dim=3, kernel_hidden_dims=[5], position_hidden_dims=[4],
@@ -5264,6 +5289,148 @@ class TestComponents(unittest.TestCase):
         terms = ((p.unsqueeze(-1) * p.unsqueeze(-2)) *
                  (g.unsqueeze(-1) - g.unsqueeze(-2)))
         return terms.sum(-1).movedim(-1, dim)
+
+    def test_gc_selected_quotient_exact_wide_span_and_rounding(self):
+        """Wide-span near-root repair, exact quotient and stored D semantics."""
+        from torch.utils.checkpoint import checkpoint
+        from rgformer._fp32_words import _round_fp32_radix_divide_square
+
+        # Build independent integer numerators at exact rational midpoints
+        # and one 2**-298 unit on either side. In particular the nonzero
+        # division remainder must participate in rounding as sticky.
+        cases, denominators, expected = [], [], []
+        for d in (EPS, 1., 1.5, 2.000001, 2.**60):
+            d = float(torch.tensor(d))
+            divisor = Fraction.from_float(d)**2
+            for midpoint in (Fraction(1, 1 << 150),
+                             Fraction(3, 1 << 150),
+                             Fraction((1 << 24)-1, 1 << 150),
+                             Fraction((1 << 24)+1, 1 << 24),
+                             Fraction((1 << 24)+3, 1 << 24),
+                             Fraction((1 << 128)-(1 << 103))):
+                center = midpoint * divisor * (1 << 298)
+                self.assertEqual(center.denominator, 1)
+                for offset in (-1, 0, 1):
+                    for sign in (1, -1):
+                        n = sign * (center.numerator + offset)
+                        self.assertLess(abs(n).bit_length(), 21*30)
+                        # Deliberately signed digits, not pre-canonical.
+                        a = abs(n)
+                        cases.append([sign*((a >> (30*i)) & ((1 << 30)-1))
+                                      for i in range(21)])
+                        denominators.append(d)
+                        expected.append(_rational_reference_bits(
+                            Fraction(n, 1 << 298) / divisor))
+        result = _round_fp32_radix_divide_square(
+            torch.tensor(cases, dtype=torch.int64), torch.tensor(denominators))
+        self.assertEqual(result.view(torch.int32).tolist(), expected)
+
+        # Real normalization: duplicate zero upstreams, a distinct tiny
+        # upstream, valid zero weight, and invalid NaN. Wide exponent
+        # spans defeated the old shared-exponent fallback, even when
+        # the true tail was normal. Exercise streaming and noncontiguity.
+        m = 2.**-149
+        w0 = torch.tensor([[.5,.0,.5,.5,.5,0.],
+                           [.5,.5,.5,.5,.5,0.],
+                           [.5,.5,.5,.5,.5,0.],
+                           [.5,.5,.5,.5,.5,0.]])
+        g0 = torch.tensor([[0.,0.,1.,2.**-100,-1.,float("nan")],
+                           [0.,0.,1.,16*m,-1.,float("nan")],
+                           [0.,0.,1.,m,-1.,float("nan")],
+                           [0.,0.,1.,0.,-1.,float("nan")]])
+        mask = torch.tensor([True]*5+[False]).reshape(1,1,-1)
+        for sign in (1.,-1.):
+            for budget, replay in ((3,True),(65536,False)):
+                with self.subTest(sign=sign,budget=budget,replay=replay):
+                    w = w0.repeat(2,1,1).transpose(0,1).requires_grad_()
+                    g = (sign*g0).repeat(2,1,1).transpose(0,1).requires_grad_()
+                    d = EPS + w.detach().sum(-1,keepdim=True)
+                    with patch("rgformer.convolution._WEIGHTED_REPAIR_ITEMS",budget), patch(
+                            "rgformer.components._WEIGHTED_REPAIR_ITEMS",budget):
+                        with torch.autocast("cpu",dtype=torch.bfloat16):
+                            fn = lambda x: _normalize_gc_weights(x,mask)
+                            p = checkpoint(fn,w,use_reentrant=False) if replay else fn(w)
+                        a, = torch.autograd.grad(p,w,g,create_graph=True)
+                    self.assertTrue(torch.equal(p,w.detach()/d))
+                    for i in range(4):
+                        mass = [Fraction.from_float(float(x)) for x in w0[i,:5]]
+                        vals = [Fraction.from_float(float(x)) for x in g[i,0,:5].detach()]
+                        divisor = Fraction.from_float(float(d[i,0,0]))**2
+                        for j in (0,1,3):
+                            n = sum(x*(vals[j]-v) for x,v in zip(mass,vals))
+                            n += Fraction.from_float(EPS)*vals[j]
+                            bits = _rational_reference_bits(n/divisor)
+                            self.assertEqual(a[i,0,j].view(torch.int32).item(),bits)
+                            self.assertEqual(a[i,1,j].view(torch.int32).item(),bits)
+                    self.assertEqual(a[...,5].count_nonzero().item(),0)
+                    # Live quotient graph still supplies mixed upstream
+                    # and weight derivatives, rather than bit arithmetic.
+                    mixed, hessian = torch.autograd.grad(a[0,0,0],(g,w))
+                    rw = w[0,0,:5].detach().double().requires_grad_()
+                    rg = g[0,0,:5].detach().double().requires_grad_()
+                    rp = rw/(EPS+rw.sum())
+                    ra, = torch.autograd.grad(rp,rw,rg,create_graph=True)
+                    rm,rh = torch.autograd.grad(ra[0],(rg,rw))
+                    torch.testing.assert_close(mixed[0,0,:5],rm.float(),rtol=4e-6,atol=1e-8)
+                    torch.testing.assert_close(hessian[0,0,:5],rh.float(),rtol=4e-6,atol=1e-8)
+                    self.assertEqual(mixed[...,5].count_nonzero().item(),0)
+        # True nonfinite upstreams must not be reconstructed as finite.
+        w = torch.full((4,),.5,requires_grad=True)
+        a, = torch.autograd.grad(_normalize_gc_weights(w,torch.ones_like(w,dtype=torch.bool)),
+                                 w,torch.tensor([0.,1.,float("inf"),-1.]))
+        self.assertFalse(torch.isfinite(a).all())
+
+    def test_gc_wide_span_quotient_reaches_dynamic_weight(self):
+        """Two real GC groups retain a tiny competitive parameter gradient."""
+        from torch.utils.checkpoint import checkpoint
+        cfg = gc_config(bottleneck_dim=2,kernel_hidden_dims=[],
+                        position_hidden_dims=[],weight_hidden_dims=[],
+                        stats_hidden_dims=[],scale_gate_hidden_dims=[],
+                        include_unweighted_mean=False,use_eigenvalues=False)
+        for bf16 in (False,True):
+            for sign in (1.,-1.):
+                for chunk,replay in ((1,False),(2,True)):
+                    with self.subTest(bf16=bf16,sign=sign,replay=replay):
+                        net = GeometryConvolution(2,1,[6],cfg).eval()
+                        with torch.no_grad():
+                            for p in net.parameters():
+                                p.zero_()
+                            net.source.weight.copy_(torch.eye(2))
+                            net.scales[0].kernel.last.bias[0] = 20.
+                            net.out.weight[0,2] = 1.
+                        xyz = torch.zeros(2,6,3)
+                        mask = torch.tensor([[True]*5+[False],[False]*6])
+                        xyz[~mask] = float("nan")
+                        ids = torch.zeros(2,2,dtype=torch.long)
+                        am = torch.tensor([[True,False],[False,False]])
+                        anchors = torch.zeros(2,2,3)
+                        anchors[~am] = float("nan")
+                        geom = geometry((xyz,mask,anchors,am,ids),6,1)
+                        target,a,b,c = [int(i) for i in geom.indices[0,0].tolist()
+                                        if i not in (0,5)]
+                        x = torch.zeros(2,2,6,2)
+                        x[:,:,target,1] = 1.
+                        x[:,:,a,0] = 1.
+                        x[:,:,b,0] = 2.**-100
+                        x[:,:,c,0] = -1.
+                        x = x.masked_fill(~mask[:,None,:,None],float("nan")).requires_grad_()
+                        fn = lambda f: net(f,geom,message_chunk=chunk)
+                        with torch.autocast("cpu",dtype=torch.bfloat16,enabled=bf16):
+                            y = checkpoint(fn,x,use_reentrant=False) if replay else fn(x)
+                        grad = torch.zeros_like(y)
+                        grad[0,:,0,0] = sign
+                        y.backward(grad)
+                        actual = net.scales[0].weight.mlp.first.weight.grad[0,3]
+                        d = float(torch.tensor(2.5+EPS))
+                        expected = -sign*2*.25*.5*2.**-100/d**2
+                        self.assertNotEqual(actual.item(),0.)
+                        torch.testing.assert_close(actual,actual.new_tensor(expected),
+                                                   rtol=.008 if bf16 else 3e-6,atol=0.)
+                        self.assertTrue(torch.isfinite(x.grad).all())
+                        self.assertEqual(x.grad.masked_select(
+                            ~mask[:,None,:,None].expand_as(x)).count_nonzero().item(),0)
+                        self.assertEqual(y[1].count_nonzero().item(),0)
+                        self.assertEqual(y[0,:,1].count_nonzero().item(),0)
 
     def test_gc_weight_vjp_preserves_pairwise_cancellation_and_epsilon(self):
         from torch.utils.checkpoint import checkpoint
