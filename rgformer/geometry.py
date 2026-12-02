@@ -587,6 +587,24 @@ def spatial_distance_from_key(high: torch.Tensor, low: torch.Tensor,
         return distance.masked_fill(~valid, float("nan"))
 
 
+class _SpatialDotValue(torch.autograd.Function):
+    """Select numerical dot values without a floating zero-add correction.
+
+    Both branches represent the same bilinear map. In particular, adding
+    a live zero to a corrected subnormal can flush it on some backends or
+    lose its signed zero. Route the VJP to the live ordinary dot directly.
+    No saved tensors or rounding metadata are needed in backward.
+    """
+
+    @staticmethod
+    def forward(ctx, ordinary, corrected, selected):
+        return torch.where(selected, corrected, ordinary)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        return grad_output, None, None
+
+
 def spatial_dot3(left: torch.Tensor, right: torch.Tensor, *,
                  right_tail: torch.Tensor | None = None) -> torch.Tensor:
     """FP32 three-component dot, protecting finite near cancellation.
@@ -613,8 +631,13 @@ def spatial_dot3(left: torch.Tensor, right: torch.Tensor, *,
     by these separate recoveries. For finite mixed-sign rows whose
     effective center tail cannot use the bounded joint compensation,
     reduce all six stored products exactly in device-local integer units
-    and round once to FP32. Other out-of-range rows and nonfinite
-    arithmetic retain the original fallback.
+    and round once to FP32. Use that same reduction for finite rows
+    with individually tiny products and a small or cancelling sum,
+    even when the rounded products have lost every nonzero sign.
+    For a selected compensated result near the subnormal boundary,
+    also round directly if the product lattice can reach that range.
+    Other out-of-range rows and nonfinite arithmetic retain the
+    original fallback.
 
     ``right_tail`` is optional detached rounding metadata from the original
     subtraction of stored FP32 coordinates, not an additional live input.
@@ -633,7 +656,8 @@ def spatial_dot3(left: torch.Tensor, right: torch.Tensor, *,
         with torch.no_grad():
             nonzero = (a != 0) & (b != 0)
             magnitude = products.abs()
-            normal = (~nonzero) | (magnitude >= torch.finfo(torch.float32).tiny)
+            tiny = torch.finfo(torch.float32).tiny
+            normal = (~nonzero) | (magnitude >= tiny)
             finite_mixed = (torch.isfinite(products).all(-1)
                             & torch.isfinite(ordinary)
                             & (products > 0).any(-1)
@@ -705,6 +729,29 @@ def spatial_dot3(left: torch.Tensor, right: torch.Tensor, *,
             wide_residual = (wide_pair & (pair_value != 0)
                              & torch.isfinite(pair_physical)
                              & (pair_physical.abs() > torch.finfo(torch.float32).tiny))
+            # Detect nonzero *stored* factors, not rounded products.
+            # In particular a pair of normal FP32 factors can multiply
+            # to half a subnormal unit; two such products sum to a
+            # representable unit although both native products are zero.
+            # Reading the bits also recognizes subnormal input factors
+            # when the backend's floating comparisons flush them.
+            def stored_nonzero(x):
+                return (x.contiguous().view(torch.int32) & 0x7fffffff) != 0
+
+            stored_a = stored_nonzero(a)
+            tiny_product = (stored_a & stored_nonzero(b)
+                            & (magnitude <= tiny)).any(-1)
+            small_sum = ordinary.abs() <= 4 * tiny
+            tiny_risk = tiny_product & (finite_mixed | small_sum)
+            # An exact FP32 mantissa product has a quantum of at least
+            # 2**(exponent-48). Above exponent -77, a nonzero sum of
+            # such terms cannot be in the lowest normal binade or below.
+            # Avoid an integer reduction for ordinary exact zero rows
+            # with no such small quantum.
+            small_lattice = (active & (exponent <= -77)).any(-1)
+            finite_inputs = (torch.isfinite(a).all(-1) & torch.isfinite(b).all(-1)
+                             & torch.isfinite(ordinary))
+            exact_tail = torch.zeros_like(finite_mixed)
             if right_tail is not None:
                 tail = right_tail.float()
                 tail_nonzero = (a != 0) & (tail != 0)
@@ -750,33 +797,47 @@ def spatial_dot3(left: torch.Tensor, right: torch.Tensor, *,
                               & tail_nonzero.any(-1) & ~joint_ok
                               & torch.isfinite(a).all(-1)
                               & torch.isfinite(b).all(-1))
-                indices = exact_tail.reshape(-1).nonzero(as_tuple=True)[0]
-                if indices.numel():
-                    # Bound integer workspace even for arbitrary history
-                    # length. Expand only views before gathering rows.
-                    aa = a.expand_as(products).reshape(-1, 3)
-                    bb = b.expand_as(products).reshape(-1, 3)
-                    tt = tail.expand_as(products).reshape(-1, 3)
-                    flat = recovered.reshape(-1).clone()
-                    for ids in indices.split(4096):
-                        av = aa.index_select(0, ids)
-                        bv = bb.index_select(0, ids)
-                        tv = tt.index_select(0, ids)
-                        exact = _exact_six_product_sum(
-                            torch.cat((av, av), dim=-1),
-                            torch.cat((bv, tv), dim=-1))
-                        flat.index_copy_(0, ids, exact)
-                    recovered = flat.reshape_as(recovered)
-                near = near | exact_tail
+                finite_inputs = finite_inputs & torch.isfinite(tail).all(-1)
+                stored_tail = stored_a & stored_nonzero(tail)
+                effective_stored_tail = stored_tail.any(-1)
+                # A small high-word sum may also have a material center
+                # tail, including a stored subnormal tail that a native
+                # comparison fails to recognize. Always reduce both
+                # words together for these selected small sums.
+                tiny_risk = tiny_risk | (effective_stored_tail & small_sum)
+                tiny_risk = tiny_risk | (finite_mixed
+                                         & (stored_tail & ~tail_nonzero).any(-1))
+                small_lattice = small_lattice | (tail_active & (te <= -77)).any(-1)
             recovered = torch.where(wide_exact, wide_value, recovered)
             recovered = torch.where(wide_residual, pair_physical, recovered)
             selected = near | wide_exact | wide_residual
+            # Scaling a compensated sum back to physical FP32 can itself
+            # double round in the lowest binade. Use the original stored
+            # products, not the rounded common-unit sum, at that boundary.
+            tiny_result = selected & small_lattice & (recovered.abs() <= 2 * tiny)
+            exact_rows = exact_tail | (finite_inputs & (tiny_risk | tiny_result))
+            # One shared compaction for both kinds of recovery; history
+            # already used this synchronization in EC-130. The integer
+            # helper takes three terms without a tail and six with one.
+            indices = exact_rows.reshape(-1).nonzero(as_tuple=True)[0]
+            if indices.numel():
+                aa = a.expand_as(products).reshape(-1, 3)
+                bb = b.expand_as(products).reshape(-1, 3)
+                tt = (tail.expand_as(products).reshape(-1, 3)
+                      if right_tail is not None else None)
+                flat = recovered.reshape(-1).clone()
+                for ids in indices.split(4096):
+                    av = aa.index_select(0, ids)
+                    bv = bb.index_select(0, ids)
+                    if tt is not None:
+                        tv = tt.index_select(0, ids)
+                        av = torch.cat((av, av), dim=-1)
+                        bv = torch.cat((bv, tv), dim=-1)
+                    flat.index_copy_(0, ids, _exact_six_product_sum(av, bv))
+                recovered = flat.reshape_as(recovered)
+            selected = selected | exact_rows
         if torch.is_grad_enabled() and ordinary.requires_grad:
-            # The selected ordinary dot is finite. Keep the original
-            # dot derivative (and its ordinary higher derivatives),
-            # independently of the numerical masks and product tails.
-            live = ordinary.masked_fill(~selected, 0.0)
-            recovered = recovered + (live - live.detach())
+            return _SpatialDotValue.apply(ordinary, recovered, selected)
         return torch.where(selected, recovered, ordinary)
 
 def _cross_value(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:

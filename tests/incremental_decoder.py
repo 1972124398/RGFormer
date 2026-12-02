@@ -1206,6 +1206,190 @@ class TestDecoderMath(unittest.TestCase):
                     self.assertEqual(gp[:,9:].count_nonzero().item(),0)
                     self.assertEqual(gc[:,9:].count_nonzero().item(),0)
 
+    def test_tiny_history_projection_rounds_joint_products_once(self):
+        # Each row is built from stored FP32 factors. In particular,
+        # the first row has two normal-operand products exactly halfway
+        # to the first subnormal; both round to zero independently.
+        from itertools import permutations
+
+        unit = 2.**-149
+        tiny = 2.**-126
+        rows = [
+            ([2.**-100, 2.**-100, 0.], [2.**-50, 2.**-50, 0.], [0., 0., 0.]),
+            ([.375, .375, 0.], [unit, unit, unit], [0., 0., 0.]),
+            ([.75, .75, 0.], [unit, unit, unit], [0., 0., 0.]),
+            ([.375, .375, -.75], [unit, unit, unit], [0., 0., 0.]),
+            ([.75, -.375, -.375], [unit, unit, unit], [0., 0., 0.]),
+            ([.625, .625, -.375], [unit, unit, unit], [0., 0., 0.]),
+            ([.25, .25, .25], [unit, unit, unit], [0., 0., 0.]),
+            ([.25, 0., 0.], [unit, 0., 0.], [0., 0., 0.]),
+            # Halfway from the largest subnormal to the smallest normal.
+            ([1., .5, 0.], [tiny, -unit, 0.], [0., 0., 0.]),
+            # A low word just beyond a halfway point must participate in
+            # the SAME sum, not be independently rounded to zero.
+            ([1., 1., 2.**-100], [tiny, -tiny, 2.**-50], [0., 0., 2.**-74]),
+            ([1., 1., 2.**-100], [1., -1., 2.**-50], [0., 0., 2.**-74]),
+            # Near-zero compensated result with all active products
+            # normal. The exact difference is in the subnormal range.
+            ([1.5, 1., 0.], [2*tiny+2*unit, -3*tiny, 0.], [0., 0., 0.]),
+            # Ordinary dot and genuine zero remain ordinary.
+            ([.5, .25, 1.], [2., 4., 1.], [0., 0., 0.]),
+            ([0., 0., 0.], [1., 1., 1.], [0., 0., 0.]),
+        ]
+        cases = [(tuple(a[i] for i in p),
+                  tuple(sign*b[i] for i in p),
+                  tuple(sign*t[i] for i in p))
+                 for a,b,t in rows for p in permutations(range(3))
+                 for sign in (-1., 1.)]
+        a = torch.tensor([r[0] for r in cases])
+        b = torch.tensor([r[1] for r in cases])
+        tail = torch.tensor([r[2] for r in cases])
+
+        def reference(av, bv, tv):
+            return torch.tensor([
+                float(sum(Fraction(x)*(Fraction(y)+Fraction(z))
+                          for x,y,z in zip(ar,br,tr)))
+                for ar,br,tr in zip(av.tolist(),bv.tolist(),tv.tolist())])
+
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for device in devices:
+            for use_tail in (False, True):
+                for bf16 in (False, True):
+                    if device == "cuda" and bf16 and not torch.cuda.is_bf16_supported():
+                        continue
+                    with self.subTest(device=device, tail=use_tail, bf16=bf16):
+                        # Independent exact rational reference. These
+                        # chosen cases are safely representable in binary64
+                        # before the final FP32 rounding (or exact ties).
+                        tv = tail if use_tail else torch.zeros_like(tail)
+                        expected = reference(a, b, tv).to(device)
+                        av = a.to(device).requires_grad_()
+                        bv = b.to(device).requires_grad_()
+                        with torch.autocast(device, dtype=torch.bfloat16, enabled=bf16):
+                            got = spatial_dot3(av, bv, right_tail=tv.to(device) if use_tail else None)
+                        # Compare stored output bits on nonzero reference
+                        # rows (including subnormals). A genuine zero
+                        # may use either sign in the ordinary path.
+                        want_bits = expected.view(torch.int32)
+                        nonzero = (want_bits & 0x7fffffff) != 0
+                        got_bits = got.view(torch.int32)
+                        torch.testing.assert_close(got_bits[nonzero], want_bits[nonzero],
+                                                   atol=0, rtol=0)
+                        self.assertTrue(((got_bits[~nonzero] & 0x7fffffff) == 0).all())
+                        # The numerical correction never changes the
+                        # signed dot's live bilinear first/second VJP.
+                        ga, gb = torch.autograd.grad(got.sum(), (av,bv), create_graph=True)
+                        torch.testing.assert_close(ga, bv.detach(), rtol=0, atol=0)
+                        torch.testing.assert_close(gb, av.detach(), rtol=0, atol=0)
+                        torch.testing.assert_close(torch.autograd.grad(ga.sum(), bv)[0],
+                                                   torch.ones_like(bv), rtol=0, atol=0)
+                        # No-grad path has identical stored results.
+                        with torch.no_grad():
+                            nograd = spatial_dot3(av, bv, right_tail=tv.to(device) if use_tail else None)
+                        torch.testing.assert_close(nograd.view(torch.int32), got_bits,
+                                                   rtol=0, atol=0)
+
+            # Cross the exceptional workspace boundary; broadcast a
+            # noncontiguous input, include real zero lanes and mixed rows.
+            av = torch.tensor([2.**-100,2.**-100,0.],device=device)[None,None,:]
+            bv = torch.tensor([[2.**-50,2.**-50,0.],[-2.**-50,-2.**-50,0.],
+                               [0.,0.,0.]],device=device)
+            bv = bv.repeat(2200,1).T.contiguous().T
+            got = spatial_dot3(av, bv)
+            bits = torch.tensor([1,-2147483647,0],dtype=torch.int32,device=device).repeat(2200)
+            torch.testing.assert_close(got.reshape(-1).view(torch.int32),bits,rtol=0,atol=0)
+            invalid = spatial_dot3(torch.tensor([[float("inf"),0.,0.],
+                                                  [float("nan"),1.,0.]],device=device),
+                                   torch.tensor([[1.,0.,0.],[1.,1.,0.]],device=device))
+            self.assertTrue(torch.isposinf(invalid[0]))
+            self.assertTrue(torch.isnan(invalid[1]))
+
+    def test_tiny_joint_projection_reaches_actual_history_relation_bias(self):
+        # All nonzero center coordinates and normal components are
+        # NORMAL FP32 values, even though the two products round to
+        # zero separately. Use actual 6D parameterization and actual
+        # BOS / ADD / ADD, not an isolated substitute relation module.
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for device in devices:
+            for replay in (False, True):
+                if device == "cuda" and replay and not torch.cuda.is_bf16_supported():
+                    continue
+                with self.subTest(device=device, checkpoint=replay):
+                    cfg = deepcopy(self.cfg["model"])
+                    cfg["decoder"]["layers"] = 1
+                    cfg["decoder"]["relation_bias"]["enabled"] = True
+                    cfg["decoder"]["relation_bias"]["hidden_dims"] = []
+                    decoder = Decoder(cfg).to(device).eval()
+                    relation = decoder.layers[0].self_attention.relation
+                    with torch.no_grad():
+                        relation.last.weight.zero_()
+                        relation.last.bias.zero_()
+                        relation.last.weight[0,5] = 1.
+                        relation.last.weight[1,6] = 1.
+                    raw6 = torch.tensor([[1.,0.,-2.**-100,0.,1.,-2.**-100]],
+                                        device=device).expand(2,-1)
+                    prior_center = torch.tensor([[2.**-50,2.**-50,0.],
+                                                  [-2.**-50,-2.**-50,0.]],device=device)
+                    latest_center = torch.zeros_like(prior_center)
+                    prior_raw = torch.cat((prior_center,raw6,torch.ones(2,3,device=device)),
+                                          -1).requires_grad_()
+                    latest_raw = torch.cat((latest_center,raw6,torch.ones(2,3,device=device)),
+                                           -1).requires_grad_()
+                    prior = parameterize_plate(prior_raw,1e-6)
+                    current = parameterize_plate(latest_raw,1e-6)
+                    n = current.rotation[...,2]
+                    delta = prior.center-current.center
+                    signed = torch.tensor([
+                        float(sum(Fraction(a)*Fraction(b) for a,b in zip(u,v)))
+                        for u,v in zip(n.detach().cpu().tolist(),delta.detach().cpu().tolist())
+                    ],device=device)
+                    self.assertTrue(((n.detach()*delta.detach()).sum(-1)==0).all())
+                    torch.testing.assert_close(signed.cpu().view(torch.int32),
+                                               torch.tensor([1,-2147483647],dtype=torch.int32),
+                                               rtol=0,atol=0)
+                    sign = torch.tensor([[1.],[-1.]],device=device)
+                    want_prior = torch.autograd.grad(prior.rotation[...,2],prior_raw,
+                                                     grad_outputs=sign*delta.detach(),
+                                                     retain_graph=True)[0]
+                    want_latest = torch.autograd.grad(n,latest_raw,
+                                                      grad_outputs=sign*delta.detach(),
+                                                      retain_graph=True)[0]
+                    captured = []
+                    with torch.autocast(device,dtype=torch.bfloat16,enabled=replay):
+                        memory = decoder.prepare_memory(banks(cfg,device=device))
+                        state = decoder.init_decode_state(memory)
+                        _,state = decoder(memory,state,None,query_chunk=1,use_checkpoint=replay)
+                        _,state = decoder(memory,state,prior,query_chunk=1,use_checkpoint=replay)
+                        hook = relation.register_forward_hook(
+                            lambda module,args,value: captured.append(value))
+                        try:
+                            output,state = decoder(memory,state,current,query_chunk=1,
+                                                   use_checkpoint=replay)
+                        finally:
+                            hook.remove()
+                    self.assertEqual(state.next_index,3)
+                    self.assertEqual(state.layers[0].key.shape[-2],3)
+                    self.assertTrue(torch.isfinite(output).all())
+                    self.assertEqual(len(captured),1)
+                    # The hook is the FP32 relation MLP output, before
+                    # any BF16 SDPA mask conversion. BF16 cannot retain
+                    # a physical bias of this size.
+                    bias = captured[0][:,0,:2]
+                    torch.testing.assert_close(bias.contiguous().view(torch.int32),
+                                               torch.ones_like(bias,dtype=torch.int32),
+                                               rtol=0,atol=0)
+                    gp,gc = torch.autograd.grad(bias.sum(),(prior_raw,latest_raw))
+                    center_grad = 2*sign*n.detach()
+                    torch.testing.assert_close(gp[:,:3],center_grad,rtol=0,atol=0)
+                    torch.testing.assert_close(gc[:,:3],-center_grad,rtol=0,atol=0)
+                    torch.testing.assert_close(gp[:,3:9],want_prior[:,3:9],rtol=2e-6,atol=0)
+                    torch.testing.assert_close(gc[:,3:9],want_latest[:,3:9],rtol=2e-6,atol=0)
+                    self.assertGreater(gp[:,3:9].abs().sum().item(),0.)
+                    self.assertGreater(gc[:,3:9].abs().sum().item(),0.)
+                    self.assertEqual(gp[:,9:].count_nonzero().item(),0)
+                    self.assertEqual(gc[:,9:].count_nonzero().item(),0)
+
+
     def test_relation_direction_and_direct_attention(self):
         c = torch.tensor([[[1.,2.,3.],[-2.,4.,5.],[0.,0.,0.]]],requires_grad=True)
         n = torch.tensor([[[1.,0.,0.],[0.,0.,1.],[0.,1.,0.]]],requires_grad=True)

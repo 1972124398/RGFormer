@@ -1,10 +1,10 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.130 / EC-130。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.131 / EC-131。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-本轮仅新增 EC-130 的 CPU 定向及相关回归证据，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
+本轮仅新增 EC-131 的 CPU 定向及相关回归证据，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -779,3 +779,10 @@ py -3.11 diagnose.py infer --checkpoint model.pt --input scan.txt --timeout-seco
 - Linux CPU 新增2项及直接相关15项回归均通过；未执行完整 incremental_decoder、set_supervision、generation、test_core 或实际训练。目标 Windows/Python3.11/CUDA 统一运行 `py -3.11 -m unittest -v tests.incremental_decoder tests.set_supervision tests.generation`；重点 `test_wide_center_tail_joint_projection` 与 `test_wide_center_tail_in_actual_incremental_relation_bias`，检查实际存储法向、中心差低字、六项联合真零/非零、符号与轴置换、整数位模式、FP32/BF16 checkpoint、真实关系偏置及完整跨步梯度。
 - CUDA 验证 int64 bitcast、scatter_add_、位移/进位及舍入边界；原浮点候选检测的 FTZ、次正规中心差/输出、设备实际梯度及溢出边界仍待实测。仅原有限异号且有效中心低字无法用原有界联合补偿的候选使用精确归约，不覆盖其他非候选。
 - 目标默认容量/长历史实际测量新增 `nonzero` 同步（包括空候选）、候选率、最多4096行的局部整数归约及完整索引缓冲、scatter/carry 开销、显存与 checkpoint 重算；未承诺加速、显存收益或学习改善。全部此前待验与 P5 按 DESIGN §11.2 统一完成，无需本轮用户分散验证。
+
+## EC-131 · Decoder 历史法向投影极小乘积联合一次舍入
+
+- Linux CPU 新增2项和直接相关18项功能回归全部通过（18.308秒，无失败/错误/跳过）。目标 Windows/Python3.11/PyTorch2.10.0 cu128 统一执行 `py -3.11 -m unittest -v tests.incremental_decoder tests.set_supervision tests.generation`，重点核对 `test_tiny_history_projection_rounds_joint_products_once` 与 `test_tiny_joint_projection_reaches_actual_history_relation_bias`。按实际设备存储位模式核对同号累积、异号真零、舍入中点、次正规与最低正规、中心尾字、三/六项联合、非连续广播及跨4096候选分块、双线性一二阶导数和真实跨步/检查点。
+- 直接精确归约和数值选择可保留选中行的 FP32 存储位模式；当前 CPU 人为启用 FTZ 的局部诊断中，正常因子半次正规乘积的联合输出位模式仍为1（含需梯度路径）。这不表示目标 CUDA FTZ 已解决。实际历史中心相减、原候选的浮点判断、abs、MLP、SDPA 及梯度乘加仍服从后端行为。特别是最小 FP32 次正规关系偏置无法由 BF16 SDPA mask 表示；新测试观察 FP32 关系 MLP 输出与其 VJP，不宣称最终 BF16 注意力输出具有对应非零差异。若目标原生后端冲刷，单列实际失败阶段，不伪造结果或擅改正式精度。
+- DESIGN §4.2/§8.3：保留普通、原有界补偿、EC-128/129 与 EC-130 既有修复。仅有限小和/原混合近抵消且有极小乘积、有效中心尾字的小和、部分浮点比较漏检尾字，或已选补偿结果接近次正规边界且乘积格点允许的候选复用精确归约。其他未选宽跨度、已丢失的坐标/旋转精度及真实非有限/不可表示仍受原边界；不保证全域正确舍入或任意后端梯度。
+- 目标默认容量及真实长历史测量额外位模式扫描、非连续/广播潜在复制、候选密度、索引/整型工作区、CUDA nonzero 同步及 checkpoint 前后向吞吐/显存。本轮无性能基准。正式全量 test_core、真实工业学习/正常 EOS、Windows/CUDA BF16、TensorBoard/第三方 PLY、EC-113 未完成联合回归及全部旧待验继续保留；无需用户本轮逐项验证。
