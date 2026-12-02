@@ -17,8 +17,9 @@ from .components import MLP, fp32, zero_invalid
 from .geometry import spatial_norm
 
 
-# Only coordinate descriptors and the real-edge mask are retained. The
-# budget is per ordered anchor set, not a limit on attention capacity.
+# Only static coordinate descriptors (or their FP32 distance channel)
+# and, for full chunks, the real-edge mask are retained. The budget is
+# per ordered anchor set, not a limit on attention capacity.
 _STATIC_ATTENTION_PAIR_BYTES = 1024 * 1024
 
 
@@ -27,21 +28,25 @@ class _AttentionPairChunk(NamedTuple):
     valid: torch.Tensor     # [B,Q,K], bool; never includes the dummy key
 
 
+class _AttentionDistanceChunk(NamedTuple):
+    distance: torch.Tensor  # [B,Q,K,1], FP32; no delta or mask retained
+
+
 class _StaticAttentionPairs(NamedTuple):
     positions: torch.Tensor
     mask: torch.Tensor
     query_chunk: int
-    # Original query partition, including holes for streamed chunks.
-    # Partial reuse must never change the SDPA or dropout chunk boundaries.
-    chunks: tuple[_AttentionPairChunk | None, ...]
+    # Original query partition: full descriptors, standalone distances,
+    # or holes. Reuse never changes the SDPA or dropout chunk boundaries.
+    chunks: tuple[_AttentionPairChunk | _AttentionDistanceChunk | None, ...]
 
 
 class AttentionKeyLayout(NamedTuple):
     """Immutable, sample-local metadata for a fixed projected key bank.
 
     `positions` is the *live* FP32 masked position tensor, not a detached
-    geometry cache. Every query still forms its own differentiable relative
-    positions and each layer retains its independent learned bias and K/V.
+    geometry cache. Live geometry always forms differentiable relative
+    positions, and each layer retains its independent learned bias and K/V.
     """
     has_key: torch.Tensor
     safe_keys: torch.Tensor
@@ -78,39 +83,53 @@ def prepare_attention_features(key_features, key_mask):
     return zero_invalid(key_features, key_mask)
 
 
-def _spatial_edge_features(qpos, kpos, active, key_mask) -> _AttentionPairChunk:
-    """Original edge descriptor; caller supplies FP32 positions/context."""
+def _spatial_edge_delta(qpos, kpos, active, key_mask):
+    """The same masked FP32 displacement for every descriptor path."""
     # Real edges only, including for an empty bank's dummy key.
     # Mask BEFORE the norm and learned MLP to protect their VJPs.
     pair_valid = active[:, :, None] & key_mask[:, None, :]
     delta = (qpos[:, :, None, :] - kpos[:, None, :, :]
              ).masked_fill(~pair_valid[..., None], 0)
-    dist = spatial_norm(delta, keepdim=True)
+    return delta, pair_valid
+
+
+def _spatial_edge_features(qpos, kpos, active, key_mask, *,
+                           distance: torch.Tensor | None = None) -> _AttentionPairChunk:
+    """Original edge descriptor; caller supplies FP32 positions/context.
+
+    A distance-only cache is valid exclusively for the exact same static
+    query partition and ordered key bank. Rebuild the original displacement
+    and real-edge mask, but do not repeat the stable FP32 norm.
+    """
+    delta, pair_valid = _spatial_edge_delta(qpos, kpos, active, key_mask)
+    dist = spatial_norm(delta, keepdim=True) if distance is None else distance
     return _AttentionPairChunk(torch.cat((delta, dist), dim=-1), pair_valid)
 
 
 def _prepare_static_attention_pairs(layout: AttentionKeyLayout, key_mask, *,
                                     query_chunk: int) -> _StaticAttentionPairs | None:
-    """Bounded static descriptors for the ORIGINAL attention query partition.
+    """Two-tier static descriptors for the ORIGINAL query partition.
 
-    Cache complete query chunks in order while they fit the per-set budget;
-    leave other chunks streamed. A short final chunk may fit even when a
-    preceding full chunk does not. The bound counts every allocated FP32
-    descriptor word and real-edge bool, including padded edges. Nothing is
-    approximated or detached: live coordinate graphs keep the old path.
+    Prefer exactly the full chunks EC-167 could retain (17 bytes/edge).
+    Then use remaining budget for the FP32 distance of unfilled chunks
+    (4 bytes/edge), without retaining their delta or mask. A short tail can
+    fit independently at either tier. All sizes include padded edges.
+    A chunk that fits neither tier is streamed; live coordinates are
+    never detached. The bound is retained tensor storage, not workspace.
     """
     positions = layout.positions
     count = key_mask.shape[1]
     if positions is None or positions.requires_grad or query_chunk < 1 or count == 0:
         return None
     batch = key_mask.shape[0]
-    # Even the shortest partition would not fit: do not allocate geometry.
     smallest = count % query_chunk or min(query_chunk, count)
-    if batch * count * smallest * 17 > _STATIC_ATTENTION_PAIR_BYTES:
+    if batch * count * smallest * 4 > _STATIC_ATTENTION_PAIR_BYTES:
         return None
     remaining = _STATIC_ATTENTION_PAIR_BYTES
-    chunks: list[_AttentionPairChunk | None] = []
+    chunks: list[_AttentionPairChunk | _AttentionDistanceChunk | None] = []
     with fp32(positions):
+        # Preserve the full-cache priority, including the original tail
+        # rule, before spending any bytes on the lower-cost fallback.
         for start in range(0, count, query_chunk):
             length = min(query_chunk, count - start)
             bytes_needed = batch * length * count * 17
@@ -121,6 +140,23 @@ def _prepare_static_attention_pairs(layout: AttentionKeyLayout, key_mask, *,
                 remaining -= bytes_needed
             else:
                 chunks.append(None)
+        for index, start in enumerate(range(0, count, query_chunk)):
+            if chunks[index] is not None:
+                continue
+            length = min(query_chunk, count - start)
+            bytes_needed = batch * length * count * 4
+            if bytes_needed > remaining:
+                continue
+            # Only calculate the norm; never build a four-channel cat
+            # and retain a view of it (which would keep all four words).
+            delta, pair_valid = _spatial_edge_delta(
+                positions[:, start:start + length], positions,
+                key_mask[:, start:start + length], key_mask)
+            del pair_valid
+            chunks[index] = _AttentionDistanceChunk(
+                spatial_norm(delta, keepdim=True))
+            del delta
+            remaining -= bytes_needed
     return (_StaticAttentionPairs(positions, key_mask, query_chunk, tuple(chunks))
             if any(chunk is not None for chunk in chunks) else None)
 
@@ -160,14 +196,19 @@ class SpatialAttention(nn.Module):
                 self._heads(zero_invalid(self.v(features), key_mask)))
 
     def _attend_chunk(self, q, k, v, qpos, kpos, active, key_mask, safe_keys,
-                      prepared_pair: _AttentionPairChunk | None = None):
+                      prepared_pair: _AttentionPairChunk | _AttentionDistanceChunk | None = None):
         """One query block reads ALL keys; retain the original bias and SDPA."""
         if self.bias is None:
             attn_mask = safe_keys[:, None, None, :]
         else:
             with fp32(qpos):
-                pair = (prepared_pair if prepared_pair is not None else
-                        _spatial_edge_features(qpos, kpos, active, key_mask))
+                if isinstance(prepared_pair, _AttentionPairChunk):
+                    pair = prepared_pair
+                elif isinstance(prepared_pair, _AttentionDistanceChunk):
+                    pair = _spatial_edge_features(
+                        qpos, kpos, active, key_mask, distance=prepared_pair.distance)
+                else:
+                    pair = _spatial_edge_features(qpos, kpos, active, key_mask)
                 # Mask ignored affine rows before hidden activations:
                 # zero geometry alone cannot remove learned biases.
                 # Each layer STILL runs its own learned spatial MLP.
@@ -252,7 +293,7 @@ class SpatialAttention(nn.Module):
                     active[:, start:end], key_mask, safe_keys)
             if pairs is not None and pairs[start // query_chunk] is not None:
                 # Pass only the eligible immutable chunk through checkpoint.
-                # Other chunks use the unchanged live streaming path.
+                # Distance-only chunks rebuild delta/mask; holes stream all geometry.
                 args += (pairs[start // query_chunk],)
             # All blocks use the same live K/V projections. The positional
             # bias and SDPA saved states are reconstructed only for the

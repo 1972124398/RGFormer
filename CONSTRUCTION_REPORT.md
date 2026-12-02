@@ -1,6 +1,52 @@
-# RGFormer 施工证据 · v4.1.167 / EC-167
+# RGFormer 施工证据 · v4.1.168 / EC-168
 
-本文件记录当前施工证据与关键历史实测。EC-167 的生产实现及 CPU 证据如下；EC-166 及更早记录保留。历史描述以现行源码为准。
+本文件记录当前施工证据与关键历史实测。EC-168 的生产实现及 CPU 证据如下；EC-167 及更早记录保留。历史描述以现行源码为准。
+
+## EC-168 · Encoder 静态同集合 Attention FP32 距离二级有界复用
+
+**状态：** 生产优化完成。输入基线 v4.1.167 / Git `9c3c3afa04fb86a00e10e00882c4573a775e445f`，输入 ZIP SHA256 `431fb98648193cc0d79e1dddf5cbda9ece28afde00e8116be959e4c1465e1164`。
+原 EC-167 在完整查询块超预算时重建全部几何。本 EC 自主选择该实际资源机会；不是设计数学错误或新增网络算法，依据 DESIGN §3.3 / §8.3 / §9.2。
+
+### 生产实现
+
+- `rgformer/attention.py` 新增内部 `_AttentionDistanceChunk`，沿用 `_StaticAttentionPairs` 的原分块槽位与现有 `AttentionKeyLayout` 字段。先按 EC-167 的完整块策略（每边 17 字节）分配，再对空槽按原查询顺序选取可容纳的完整 FP32 距离块（每边4字节）。两级均允许短尾独立入选；即使最短距离块也超预算，完全沿用流式路径。不重新切 SDPA query，不裁剪 key，不以 FP16/BF16 替代 FP32 距离。策略优先保留已有完整缓存，不声称对任意后端和容量最优。
+- 提取 `_spatial_edge_delta`，保持原 FP32 位移表达式、真实边 mask、无效位置在范数前归零。距离层仅直接保留 `spatial_norm(delta, keepdim=True)` 的独立新结果，不创建完整描述符再切片，避免因视图持有四通道存储。消费端仅重建原 delta/mask、拼接原距离，然后走独立 learned bias、全 key SDPA、原投影及 dropout。完整块与流式块保留原路径。
+- 仍严格要求相同 xyz/mask 对象、原已准备 key 位置对象、相同 query_chunk、无 live 可微坐标；不 detach。Encoder 仍只为至少两个启用空间偏置消费者懒准备；原运行时 layout 随非重入 checkpoint 显式传递，距离块重放不再计算范数，不增加模型级或跨 encode 状态。参数、buffer、配置、state_dict、checkpoint、JSON/PLY schema 均未修改。
+
+### 实际 CPU 功能证据
+
+1. `test_static_distance_chunks_exact_storage_identity_and_fallback`：B=2、M=7、chunk=3、预算224，仅距离槽 `[distance, None, distance]`；实际 storage 224 字节（含 padding），与原描述符 FP32 位模式相等。预算56仅尾块，55完全流式；真实 SDPA key 容量/原 query 分块、FP32/CPU BF16、dropout/RNG、输入与参数 VJP、混合 NaN padding/重复点/全空样本、inference_mode、异源查询/mask/partition 回退、live 坐标反向通过。
+2. `test_encoder_stage_mixed_static_distance_chunks_with_checkpoint`：真实三 GRC Block EncoderStage，B=2、M=10、chunk=3、人工预算1600。EC-167 等价布局 `[full, None, None, full]` 实占1360字节；EC-168 `[full, distance, None, full]` 实占1600。实际 patch 原 `spatial_norm` 计数（含准备）全流式 / EC-167 等价 / EC-168 前向 `12 / 8 / 6`，完整残差 checkpoint 前向和重放 `24 / 14 / 9`。FP32/CPU BF16 输出逐元素一致，参数/输入梯度按原专项容差一致，Dropout/DropPath RNG 相同，同一 layout 贯穿重放；真实 mask/重复点/NaN padding/空样本隔离通过。
+3. 原预算专项更新为同时检查完整/距离/流式槽及实际 backing storage，保留 EC-166/167 原几何、分块、身份及梯度测试。Linux CPU / Python 3.13.5 / PyTorch 2.10.0+cpu，OMP/MKL/OpenBLAS threads=1，以下 10 项定向 CPU 回归同一进程全部通过，0失败/错误（7.148秒）；启动时有与 RGFormer 无关的 spreadsheet runtime 警告，退出码0。
+
+```text
+tests.observation_encoder.TestSpatialAttention.test_static_distance_chunks_exact_storage_identity_and_fallback
+tests.observation_encoder.TestObservationHierarchy.test_encoder_stage_mixed_static_distance_chunks_with_checkpoint
+tests.observation_encoder.TestSpatialAttention.test_static_attention_pairs_budget_identity_and_live_fallback
+tests.observation_encoder.TestSpatialAttention.test_partial_static_pairs_preserve_partition_rng_and_backward
+tests.observation_encoder.TestObservationHierarchy.test_encoder_stage_partial_attention_pairs_with_checkpoint
+tests.observation_encoder.TestSpatialAttention.test_attention_query_checkpoint_matches_whole_attention
+tests.observation_encoder.TestSpatialAttention.test_invalid_spatial_edges_do_not_contaminate_backward
+tests.observation_encoder.TestSpatialAttention.test_same_set_attention_requires_identity_not_storage_or_equal_masks
+tests.observation_encoder.TestObservationHierarchy.test_encoder_static_attention_pair_geometry_reuse
+tests.observation_encoder.TestObservationHierarchy.test_encoder_attention_layout_live_coordinates_and_isolation
+Ran 10 tests in 7.148s: OK
+```
+
+### 默认容量局部证据及边界
+
+使用实际 CPU 独立 SpatialAttention（B=1、宽度8、heads=2、head_dim=4、query_chunk=128、实际默认 bias hidden 配置），各容量使用与默认 GRC 深度相同的独立消费者数量、NaN padding 与重复点。三个路径逐元素输出相同；下表总次数为实际消费 `spatial_norm` 调用数加一次性缓存准备块数（EC-167 等价布局由新布局去掉距离块获得，保留原完整块选择）。
+
+| M / 读者数 | 全流式范数次数 | EC-167 等价 | EC-168 | 新缓存实际 storage |
+| --- | ---: | ---: | ---: | --- |
+| 1024 / 2 | 16 | 16 | 14 | 1048576 字节，前2个距离块 |
+| 384 / 3 | 9 | 7 | 5 | 1032192 字节，首完整块835584+次距离块196608 |
+| 128 / 4 | 4 | 1 | 1 | 278528 字节，完整块 |
+
+这不是正式默认宽度完整 Encoder、训练吞吐或峰值显存测量。距离路径仅免原稳定范数，仍重建位移/mask 与完整描述符；新增常驻距离存储可能抵消重算收益，预算不包含计算临时工作区、Python元数据、allocator 对齐及其他集合累计持有。目标 GPU 不承诺加速，不将调用减少当作学习质量证据。
+
+本轮未重跑全量 `test_core`、完整 `tests.observation_encoder`、完整 training_engine/CLI、TensorBoard/第三方 PLY 或真实工业数据库。目标 Windows/Python3.11/CUDA BF16、实际默认容量/allocator/吞吐、真实训练与正常 EOS 及 EC-01～167 全部有效待验保留至 `DEFERRED_VALIDATION.md`；此前 CPU 历史证据不是本轮重跑结果。未产生训练权重。
+
 
 ## EC-167 · Encoder 静态同集合 Attention 原查询块有界部分复用
 

@@ -1,10 +1,10 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.167 / EC-167。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.168 / EC-168。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-本轮新增 EC-167 Encoder 静态同集合 Attention 原查询块部分有界复用及相关专项，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
+本轮新增 EC-168 Encoder 静态同集合 Attention FP32 距离二级有界复用及相关专项，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -996,7 +996,7 @@ py -3.11 diagnose.py infer --checkpoint model.pt --input scan.txt --timeout-seco
 
 ## EC-166 · Encoder 静态同集合空间注意力逐边几何有界复用
 
-本段记录 EC-166 当时仅支持完整集合缓存的目标预期；EC-167 已允许原 query_chunk 的部分缓存，M=384 的现行行为与目标检查见文末 EC-167 专项。
+本段记录 EC-166 当时仅支持完整集合缓存的目标预期；EC-167 已允许原 query_chunk 的部分缓存，M=384 的 EC-167 历史预期见 EC-167 专项；EC-168 现行两级策略见文末。
 
 - 在目标 Windows/Python 3.11/CUDA BF16 执行 `tests.observation_encoder.TestObservationHierarchy.test_encoder_static_attention_pair_geometry_reuse` 和 `tests.observation_encoder.TestSpatialAttention.test_static_attention_pairs_budget_identity_and_live_fallback` 的目标设备等价测试，核对每个原始 query 分块的 FP32 描述符、真实边掩码、各级特征、模型/输入梯度、独立 learned bias、Dropout/DropPath 和 RNG；包含全空/混合样本、重复点、padding、同容量多 stage、降采样、大容量回退、live 坐标回退、完整残差及分块 checkpoint。
 - 目标默认 B=1、1024/384/128、深度2/3/4、query_chunk=128 路径预期仅第三级共享静态逐边描述符（4→1），单集合描述符与真实边 mask 为 278528 字节；测实际分配/保存生命周期、临时工作区、前后向峰值显存及吞吐。B=4×128 已超过 1 MiB；另测合法改配的不同容量/批量/分块以及多独立集合的累计持有成本。大容量集合仍完整分块、非近似，不将静态缓存预算当作模型 token 上限。
@@ -1004,6 +1004,14 @@ py -3.11 diagnose.py infer --checkpoint model.pt --input scan.txt --timeout-seco
 
 ## EC-167 · Encoder 静态同集合 Attention 原查询块部分有界复用
 
+以下容量与计数是 EC-167 原完整块策略的历史预期。EC-168 保留原完整块选择并可进一步缓存距离；当前目标检查见下节。
+
 - [ ] 在目标 Windows/Python3.11/CUDA BF16 运行 `tests.observation_encoder.TestSpatialAttention.test_partial_static_pairs_preserve_partition_rng_and_backward`、`tests.observation_encoder.TestObservationHierarchy.test_encoder_stage_partial_attention_pairs_with_checkpoint` 及 EC-166/165 原空间 Attention 与双记忆/正式 N+1 监督相关测试。核对 FP32/ BF16 的 native autocast、真实 SDPA 后端、padding NaN/空样本、静态与 live xyz、真正保持原 query_chunk、独立 learned bias、缓存缺口 fallback、原 RNG 与完整 VJP，checkpoint 不应额外重建已有缓存块。
 - [ ] 实际默认 B=1、M=384、chunk=128、深度3 下，按预测缓存首块 `835584` 字节，前向完整准备+消费理论 `9→7` 次；M=1024 单原始查询块超过 1 MiB 不应保存，M=128 保留 EC-166 全集合复用。重点量测实际缓存常驻/allocator/临时工作区、层间生命期及总峰值、吞吐增减，不能将查询块次数当作训练加速/显存改善。针对变更 B、M、query_chunk 及最后短块，确认按原真实分配量限制缓存，单集合上限不是跨集合累计上限。
 - [ ] 本轮整模块 `tests.observation_encoder` 曾在既有静态消息几何专项长时运行处超过本地时间限制，尚无完整模块结论；随后统一完成该模块、全量 test_core、真实训练/CLI、TensorBoard/第三方 PLY 及此前所有 EC 有效待验。用户目标 GPU/数据库和 Windows 环境才能完成实机验收。
+
+## EC-168 · Encoder 静态同集合 Attention FP32 距离二级有界复用
+
+- [ ] 目标 Windows/Python3.11/CUDA BF16 执行 `tests.observation_encoder.TestSpatialAttention.test_static_distance_chunks_exact_storage_identity_and_fallback`、`tests.observation_encoder.TestObservationHierarchy.test_encoder_stage_mixed_static_distance_chunks_with_checkpoint`，将两项当前 CPU 专项的实际设备等价场景补至 CUDA。核查 FP32 距离缓存和原重建四通道、真实边 mask、NaN padding、重复点、全空样本、同对象与异源/alias/mask/partition 隔离、live 坐标 VJP、完整/距离/流式混合槽、短尾和恰好预算、实际 storage、SDPA 原 full-key 分块、原生 autocast/Dropout/DropPath/RNG、两类 checkpoint 与 inference_mode。
+- [ ] 目标默认 B=1、M=1024/384/128、chunk=128、深度2/3/4，当前预算预期保留2个距离块（1048576字节）、1完整块+1距离块（1032192字节）、1完整块（278528字节），按准备+消费计数16→14、7→5、1→1（相对 EC-167 等价）；在真实默认网络及合法改配批量/容量/chunk 中确认，不将局部窄宽度 CPU 对照当作目标资源证据。测量实际 cache backing storage、各集合并存、临时工作区与 CUDA allocator 峰值、各层重算、实际 forward/backward 与推理吞吐；距离路径仍重建 Δxyz 和边 mask，可能增加显存而不加速。
+- [ ] 原 EC-01 至 EC-167 所有有效待验、完整 `test_core`、完整 observation_encoder/training_engine/训练部署 CLI、真实 TensorBoard/第三方 PLY、目标 Windows/CUDA、真实工业数据、正常 EOS、P5 与默认整网性能按 README §7 / DESIGN §11.2 集中完成。不要求用户本轮分散验证。

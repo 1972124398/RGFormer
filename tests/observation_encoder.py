@@ -495,26 +495,28 @@ class TestSpatialAttention(unittest.TestCase):
                 self.assertTrue(torch.isfinite(actual).all())
                 self.assertTrue((actual[~qmask] == 0).all())
 
-        # Budget counts actual allocated chunks (including padding). When a
-        # complete set cannot fit, the first eligible original query chunks
-        # are reused, not a larger/reshaped SDPA partition. No single chunk
-        # fitting still retains the original entirely streamed behavior.
-        for batch, capacity, query_chunk, cached in (
-                (1, 128, 64, 2), (1, 384, 64, 2), (4, 128, 64, 1),
-                (4, 256, 256, 0)):
+        # Budget counts actual retained storage (including padding).
+        # Preserve every original full-cache choice, then spend remaining
+        # bytes on standalone FP32 distances; never change the partition.
+        for batch, capacity, query_chunk, full, distances in (
+                (1, 128, 64, 2, 0), (1, 384, 64, 2, 2),
+                (4, 128, 64, 1, 1), (4, 256, 256, 0, 1),
+                (5, 256, 256, 0, 0)):
             with self.subTest(batch=batch, capacity=capacity), torch.no_grad():
                 valid = torch.ones(batch, capacity, dtype=torch.bool)
                 positions = torch.zeros(batch, capacity, 3)
                 keys = attention.prepare_attention_keys(positions, valid, spatial_bias=True)
                 with patch.object(attention, "_spatial_edge_features", wraps=original) as calls:
                     result = prepare(keys, valid, query_chunk=query_chunk)
-                self.assertEqual(result is not None, bool(cached))
-                self.assertEqual(calls.call_count, cached)
+                self.assertEqual(result is not None, bool(full + distances))
+                self.assertEqual(calls.call_count, full)
                 if result is not None:
-                    self.assertEqual(sum(p is not None for p in result.chunks), cached)
-                    bytes_used = sum(p.features.numel() * p.features.element_size() +
-                                     p.valid.numel() * p.valid.element_size()
-                                     for p in result.chunks if p is not None)
+                    self.assertEqual(sum(isinstance(p, attention._AttentionPairChunk)
+                                         for p in result.chunks), full)
+                    self.assertEqual(sum(isinstance(p, attention._AttentionDistanceChunk)
+                                         for p in result.chunks), distances)
+                    bytes_used = sum(t.untyped_storage().nbytes()
+                                     for p in result.chunks if p is not None for t in p)
                     self.assertLessEqual(bytes_used, attention._STATIC_ATTENTION_PAIR_BYTES)
 
         # A live coordinate graph must not enter the static cache. Its
@@ -528,6 +530,125 @@ class TestSpatialAttention(unittest.TestCase):
         actual = module(x, live, mask, x, live, mask,
                         query_chunk=2, key_layout=live_layout, checkpoint_chunks=True)
         actual.square().sum().backward()
+        self.assertTrue(torch.isfinite(live.grad).all())
+        self.assertGreater(live.grad[mask].abs().sum().item(), 0.)
+        self.assertTrue((live.grad[~mask] == 0).all())
+
+    def test_static_distance_chunks_exact_storage_identity_and_fallback(self):
+        from rgformer import attention
+
+        torch.manual_seed(16801)
+        cfg = deepcopy(DEFAULT_CONFIG["model"]["encoder"]["block"]["global_attention"])
+        cfg.update(head_dim=2, spatial_bias=True, dropout=.15, projection_dropout=.1)
+        module = SpatialAttention(4, 4, 2, cfg).train()
+        mask = torch.tensor([[True, False, True, True, False, True, True],
+                             [False, False, False, False, False, False, False]])
+        xyz = torch.randn(2, 7, 3)
+        xyz[0, 2] = xyz[0, 0]
+        xyz[~mask] = float("nan")
+        layout = attention.prepare_attention_keys(xyz, mask, spatial_bias=True)
+        prepare = attention._prepare_static_attention_pairs
+        norm = attention.spatial_norm
+        # 3/3/1 queries, distance bytes 168/168/56; even the
+        # smallest FULL descriptor costs 238, so no full cache fits.
+        with (patch.object(attention, "_STATIC_ATTENTION_PAIR_BYTES", 224),
+              patch.object(attention, "spatial_norm", wraps=norm) as calls,
+              torch.autocast("cpu", dtype=torch.bfloat16)):
+            bank = prepare(layout, mask, query_chunk=3)
+            self.assertEqual(calls.call_count, 2)
+        self.assertEqual([type(p) for p in bank.chunks],
+                         [attention._AttentionDistanceChunk, type(None),
+                          attention._AttentionDistanceChunk])
+        self.assertEqual(sum(p.distance.untyped_storage().nbytes()
+                             for p in bank.chunks if p is not None), 224)
+        for i, chunk in enumerate(bank.chunks):
+            if chunk is None:
+                continue
+            start = i * 3
+            qpos, active = layout.positions[:, start:start+3], mask[:, start:start+3]
+            direct = attention._spatial_edge_features(qpos, layout.positions, active, mask)
+            self.assertEqual(chunk.distance.dtype, torch.float32)
+            self.assertFalse(chunk.distance.requires_grad)
+            self.assertTrue(chunk.distance.is_contiguous())
+            self.assertEqual(chunk.distance.untyped_storage().nbytes(),
+                             chunk.distance.numel() * 4)
+            rebuilt = attention._spatial_edge_features(
+                qpos, layout.positions, active, mask, distance=chunk.distance)
+            self.assertTrue(torch.equal(rebuilt.features.view(torch.int32),
+                                        direct.features.view(torch.int32)))
+            self.assertTrue(torch.equal(rebuilt.valid, direct.valid))
+            self.assertTrue((chunk.distance[~direct.valid] == 0).all())
+        # A tail alone can fit, and a byte less must leave every chunk streamed.
+        for budget, expected in ((56, [False, False, True]), (55, None)):
+            with patch.object(attention, "_STATIC_ATTENTION_PAIR_BYTES", budget):
+                small = prepare(layout, mask, query_chunk=3)
+            if expected is None:
+                self.assertIsNone(small)
+            else:
+                self.assertEqual([p is not None for p in small.chunks], expected)
+
+        cached = layout._replace(same_set_pairs=bank)
+        source = torch.randn(2, 7, 4)
+        source[~mask] = float("nan")
+        for amp, cp in ((False, False), (True, True)):
+            outcomes = []
+            for reuse in (False, True):
+                module.zero_grad(set_to_none=True)
+                x = source.clone().requires_grad_()
+                torch.manual_seed(16802)
+                with (patch.object(attention, "spatial_norm", wraps=norm) as calls,
+                      patch.object(attention.F, "scaled_dot_product_attention",
+                                   wraps=attention.F.scaled_dot_product_attention) as sdpa):
+                    with torch.autocast("cpu", dtype=torch.bfloat16, enabled=amp):
+                        y = module(x, xyz, mask, x, xyz, mask, query_chunk=3,
+                                   key_layout=cached if reuse else layout, checkpoint_chunks=cp)
+                        fwd_rng = torch.get_rng_state().clone()
+                        y.float().square().sum().backward()
+                    self.assertEqual(calls.call_count, (2 if cp else 1) if reuse else (6 if cp else 3))
+                    self.assertEqual(sdpa.call_count, 6 if cp else 3)
+                    self.assertTrue(all(c.args[1].shape[-2] == 7 for c in sdpa.call_args_list))
+                    self.assertEqual([c.args[0].shape[-2] for c in sdpa.call_args_list[:3]],
+                                     [3, 3, 1])
+                self.assertTrue(torch.isfinite(y).all())
+                self.assertTrue((y[~mask] == 0).all())
+                self.assertTrue(torch.isfinite(x.grad).all())
+                self.assertTrue((x.grad[~mask] == 0).all())
+                outcomes.append((y.detach(), x.grad.clone(),
+                                 tuple(p.grad.clone() for p in module.parameters()),
+                                 fwd_rng, torch.get_rng_state().clone()))
+            a, b = outcomes
+            torch.testing.assert_close(a[0], b[0], rtol=0, atol=0)
+            tol = dict(rtol=.04 if amp else 3e-5, atol=.016 if amp else 2e-6)
+            torch.testing.assert_close(a[1], b[1], **tol)
+            for lhs, rhs in zip(a[2], b[2]):
+                torch.testing.assert_close(lhs, rhs, **tol)
+            self.assertTrue(torch.equal(a[3], b[3]))
+            self.assertTrue(torch.equal(a[4], b[4]))
+
+        # Equal-valued distinct queries, masks and alternate query
+        # partitions must not use a distance-only cache.
+        module.eval()
+        for qxyz, qmask, partition, expected in (
+                (xyz.clone(), mask, 3, 3), (xyz, mask.clone(), 3, 3),
+                (xyz, mask, 4, 2), (xyz, mask, 3, 1)):
+            with (torch.inference_mode(),
+                  patch.object(attention, "spatial_norm", wraps=norm) as calls):
+                y = module(source, qxyz, qmask, source, xyz, mask,
+                           query_chunk=partition, key_layout=cached)
+                self.assertEqual(calls.call_count, expected)
+                direct = module(source, qxyz, qmask, source, xyz, mask,
+                                query_chunk=partition, key_layout=layout)
+                torch.testing.assert_close(y, direct, rtol=0, atol=0)
+
+        live = xyz.clone().requires_grad_()
+        live_layout = attention.prepare_attention_keys(live, mask, spatial_bias=True)
+        with patch.object(attention, "spatial_norm", wraps=norm) as calls:
+            self.assertIsNone(prepare(live_layout, mask, query_chunk=3))
+            self.assertEqual(calls.call_count, 0)
+            y = module(source, live, mask, source, live, mask,
+                       query_chunk=3, key_layout=live_layout, checkpoint_chunks=True)
+            y.square().sum().backward()
+            self.assertEqual(calls.call_count, 6)
         self.assertTrue(torch.isfinite(live.grad).all())
         self.assertGreater(live.grad[mask].abs().sum().item(), 0.)
         self.assertTrue((live.grad[~mask] == 0).all())
@@ -1092,6 +1213,96 @@ class TestObservationHierarchy(unittest.TestCase):
         self.assertTrue(torch.equal(before,torch.random.get_rng_state()))
         self.assertFalse(set(map(id,stem.parameters())) & set(map(id,encoder.parameters())))
 
+
+    def test_encoder_stage_mixed_static_distance_chunks_with_checkpoint(self):
+        from contextlib import nullcontext
+        from rgformer import attention, encoder as implementation
+        from rgformer.config import effective_encoder_stage
+        from rgformer.encoder import EncoderStage, TokenSet
+
+        cfg = effective_encoder_stage(self.model, 0)
+        cfg.update(tokens=10, depth=3, neighbors=[2], local_conv_layers=0,
+                   attention_pre_conv_layers=0, attention_post_conv_layers=0,
+                   dropout=.1)
+        cfg["channel_attention"]["enabled"] = False
+        cfg["geometry_ema"]["enabled"] = False
+        cfg["global_attention"].update(spatial_bias=True, dropout=.1)
+        torch.manual_seed(16803)
+        stage = EncoderStage(cfg, 10, cfg["channels"], [0., .05, .1]).train()
+        self.assertEqual(stage.same_max_k, 0)
+        mask = torch.tensor([[True, False, True, True, True, False, True, True, False, True],
+                             [False] * 10])
+        xyz = torch.randn(2, 10, 3)
+        xyz[0, 2] = xyz[0, 0]
+        xyz[~mask] = float("nan")
+        source = torch.randn(2, 10, cfg["channels"])
+        source[~mask] = float("nan")
+        indices = torch.arange(10).expand_as(mask).masked_fill(~mask, 0)
+        parameters = tuple(stage.parameters())
+        norm = attention.spatial_norm
+        compute = dict(self.compute, attention_query_chunk=3)
+
+        # For 3/3/3/1 queries, full chunks cost 1020/1020/1020/340
+        # bytes, distances 240/240/240/80. EC-167 retains full 0 and
+        # 3 at budget 1600; EC-168 additionally retains distance 1.
+        # Budget 1360 reproduces EC-167's exact cache contents.
+        for amp, cp in ((False, False), (True, True)):
+            outcomes = []
+            for policy, budget in (("stream", 1600), ("full", 1360), ("mixed", 1600)):
+                stage.zero_grad(set_to_none=True)
+                x = source.clone().requires_grad_()
+                tokens = TokenSet(x, xyz, mask, indices, indices)
+                fallback = (patch.object(implementation, "_prepare_static_attention_pairs",
+                                         return_value=None) if policy == "stream" else nullcontext())
+                layouts = []
+                def observe(_, args, kwargs):
+                    layouts.append(kwargs["key_layout"])
+                handles = [block.attention.register_forward_pre_hook(
+                    observe, with_kwargs=True) for block in stage.blocks]
+                torch.manual_seed(16804)
+                try:
+                    with (patch.object(attention, "_STATIC_ATTENTION_PAIR_BYTES", budget),
+                          fallback, patch.object(attention, "spatial_norm", wraps=norm) as calls):
+                        with torch.autocast("cpu", dtype=torch.bfloat16, enabled=amp):
+                            level, geometry = stage(
+                                tokens, None, same_max_k=0, seed=5,
+                                grid_resolution=16, compute=compute, use_checkpoint=cp)
+                            self.assertIsNone(geometry)
+                            fwd_rng = torch.get_rng_state().clone()
+                            level.features.float().square().sum().backward()
+                        expected = {"stream": (12, 24), "full": (8, 14), "mixed": (6, 9)}
+                        self.assertEqual(calls.call_count, expected[policy][int(cp)])
+                finally:
+                    for handle in handles:
+                        handle.remove()
+                self.assertEqual(len(layouts), 6 if cp else 3)
+                self.assertTrue(all(v is layouts[0] for v in layouts))
+                bank = layouts[0].same_set_pairs
+                if policy == "stream":
+                    self.assertIsNone(bank)
+                else:
+                    full = attention._AttentionPairChunk
+                    middle = attention._AttentionDistanceChunk if policy == "mixed" else type(None)
+                    self.assertEqual([type(p) for p in bank.chunks],
+                                     [full, middle, type(None), full])
+                    self.assertEqual(sum(t.untyped_storage().nbytes()
+                                         for p in bank.chunks if p is not None for t in p), budget)
+                self.assertTrue(torch.isfinite(level.features).all())
+                self.assertTrue((level.features[~mask] == 0).all())
+                self.assertTrue(torch.isfinite(x.grad).all())
+                self.assertTrue((x.grad[~mask] == 0).all())
+                outcomes.append((level.features.detach(), x.grad.clone(),
+                                 tuple(p.grad.clone() for p in parameters),
+                                 fwd_rng, torch.get_rng_state().clone()))
+            old = outcomes[0]
+            for new in outcomes[1:]:
+                torch.testing.assert_close(old[0], new[0], rtol=0, atol=0)
+                tol = dict(rtol=.05 if amp else 3e-5, atol=.02 if amp else 2e-6)
+                torch.testing.assert_close(old[1], new[1], **tol)
+                for a, b in zip(old[2], new[2]):
+                    torch.testing.assert_close(a, b, **tol)
+                self.assertTrue(torch.equal(old[3], new[3]))
+                self.assertTrue(torch.equal(old[4], new[4]))
 
     def test_encoder_stage_partial_attention_pairs_with_checkpoint(self):
         from contextlib import nullcontext

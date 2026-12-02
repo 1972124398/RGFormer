@@ -1,12 +1,9 @@
-RGFormer v4.1.167 / EC-167 · 本轮施工交付记录
+RGFormer v4.1.168 / EC-168 · 本轮施工交付记录
 
-输入包：052-9abac444-b99b-4f96-8826-8da9e29248e0-RGFormer_Construction_166_v4.1.166.zip
-输入 SHA256：041987c3759371d180f0d7640a0b7e94036f06a12022aaf82d42115fe1a10369
-输入 Git HEAD：104d4548c54e9fb89d0b98d494c6229645847092
-本轮：EC-167 · Encoder 静态同集合 Attention 原查询块有界部分复用
-原 EC-166 超预算整组放弃；现在只保存满足单集合1 MiB预算的原始查询分块，缺口沿原代码流式重算。末尾短块可独立保留。原 SDPA 分块、全 key、真实边遮罩、空间偏置 MLP、Q/K/V、Dropout/DropPath、RNG、autocast、训练/推理与文件 schema 均不变；不会 detach live 坐标，也不在模块保存跨前向缓存。
-实际 B=2、M=7、3层 EncoderStage 局部静态几何构造次数：原/新普通前向9→5，整残差 checkpoint 前向+重放18→8。FP32/CPU BF16、mask/重复点/全空样本、输入与参数反向、RNG 对照通过。真实 CPU B=1、M=384、chunk=128、3个独立宽度8的 SpatialAttention 逐边构造9→7、输出逐位相同，缓存835584字节；不是默认整网实测。
-新增2项专项，合计10项定向 CPU 功能回归通过（20.218秒）；进一步完整 tests.observation_encoder 尝试在既有静态消息几何测试处长时运行并超时，整模块未完成，不作为通过或失败结论。未重跑完整 test_core、CLI/training_engine。
-VERSION / rgformer.__version__ 均更新为4.1.167。设计、数据与原正式/smoke YAML、依赖、Git 既有历史、人工样例全部保留。
-目标 Windows/CUDA BF16、默认整网真实峰值与吞吐、真实工业数据训练、EOS 学习质量、TensorBoard/第三方 PLY 及原累积待验，按 README §7 统一执行；不能以本轮局部 CPU 结果替代。
-施工细节见 CONSTRUCTION_REPORT.md、DEFERRED_VALIDATION.md。
+输入包：053-e4882a5c-1037-41f4-b1cc-c1fe8c06005b-RGFormer_Construction_167_v4.1.167.zip
+输入 SHA256：431fb98648193cc0d79e1dddf5cbda9ece28afde00e8116be959e4c1465e1164
+输入 Git HEAD：9c3c3afa04fb86a00e10e00882c4573a775e445f
+本轮：EC-168 · Encoder 静态同集合 Attention FP32 距离二级有界复用
+依据 DESIGN §3.3 / §8.3 / §9.2，EC-168 在 EC-167 的原查询块完整几何缓存之上增加独立 FP32 距离二级缓存。同一有序静态集合仍优先按原顺序保留能放进 1 MiB 的完整块（17 字节/边），再用剩余预算按原顺序保留未入选块的距离（4 字节/边）；仅距离缓存直接从原稳定 spatial_norm 结果生成，不持有 Δxyz/有效边 mask 或完整四通道描述符的视图。消费时重建原 Δxyz 与真实边 mask，再拼回原四通道；未入选块完全流式，短尾块在两级均可独立入选。原 query_chunk、全 key、独立偏置 MLP、原生 autocast、Dropout/DropPath、RNG、live 坐标 VJP 与非重入 checkpoint 均保持，不新增持久状态、参数、配置或文件 schema，不通过 detach 获得缓存资格。实际三层 EncoderStage B=2、M=10、chunk=3、预算1600字节的混合缓存，原全流式 / EC-167 等价完整块 / EC-168 两级缓存的距离构造次数前向12/8/6、完整残差 checkpoint 前向+重放24/14/9，FP32/CPU BF16 输出逐元素、参数和输入梯度、RNG 对照通过。默认 B=1、chunk=128、M=1024/384/128 可分别持有2个距离块（1048576字节）、1完整+1距离块（1032192字节）、全部1完整块（278528字节）；局部独立宽度8注意力实际消费次数加缓存准备次数得到 EC-167 等价/EC-168 的稳定范数次数16→14、7→5、1→1，输出逐位一致。这不是默认宽度整网实测；二级缓存会增加常驻量并仍重建 Δxyz/mask，不保证吞吐或峰值显存受益。新增2项专项、合计10项定向 CPU 功能测试通过（7.148秒）；未重跑全量 test_core/完整训练 CLI，目标 Windows/CUDA BF16、真实数据与全部旧待验集中完成。
+本轮未重跑全量 test_core、完整 observation_encoder、training_engine/CLI，目标 CUDA 无设备，真实工业数据库及权重不在本包；以上及全部旧待验记录保留。真实 CPU 小宽度局部证据不替代默认整网性能或真实学习。
+VERSION / rgformer.__version__ 更新为4.1.168。原正式设计/数据/整体施工规范、正式/smoke YAML、依赖、人工样例及 Git 输入基线历史保留。施工细节见 CONSTRUCTION_REPORT.md、DEFERRED_VALIDATION.md。
