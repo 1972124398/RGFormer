@@ -1,14 +1,15 @@
-RGFormer v4.1.106 / EC-106 · 施工交付核验
+RGFormer v4.1.107 / EC-107 · 施工交付核验
 
-输入包：RGFormer_Construction_105_v4.1.105.zip
-输入 SHA256：6da48ca2e0011b5e75a0898c4da69347e8c8e2028f75c531c1edec4884ce3c2b
-输入 Git HEAD：f65fb5faf89a548f2f19d1c44c198308a8d39673
-本轮：观测GRC独立空间Attention逐原查询块checkpoint，真实Q/K/V共享、全部键、FP32空间偏置、完整梯度及原随机顺序保持；单Attention块与原残差回退保持。
-正式规范及配置不变；工程版本递增为4.1.106。
-实际相关六模块：214项，209通过、5跳过、0失败、0错误（75.975s），含新增2项专项。
-CPU FP32/BF16整Attention与查询块专项输出、全梯度及RNG对照通过。
-正式Fine BF16 CPU独立进程峰值RSS中位数：独立Attention578.26→425.76MiB（26.37%），完整GRC636.11→631.12MiB（仅0.79%）；不是CUDA显存或整网收益，不保证加速。
-Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，无 CUDA。
-实际小容量链路：EC-14 workflow: updates=2 draws=4 K=5 best=False fixed={'timeout': 5} inference=timeout plates=140 JSON_F=0.0
-未重跑全量 test_core；目标Windows/CUDA、SDPA后端及实际重算资源、真实数据学习/正常EOS、TensorBoard、第三方PLY及累计待验保留。
-实际功能证据与完整性核验分别见 CONSTRUCTION_REPORT.md、SHA256SUMS.txt。
+输入包：RGFormer_Construction_106_v4.1.106.zip
+输入 SHA256：82eddfdeb792580c36b831b6ea8bc1827c87d18528fb93dc018ade8132c9d93a
+输入 Git HEAD：1f6ead264811af7f8fb93d40a537142af9630f82
+本轮：严格XYZ逐行转换/范围检查优化，原ASCII语法、float64→FP32、错误行号、点序及固定采样保持。
+正式规范、模型及配置不变；工程版本递增为4.1.107。
+实际相关六模块：89项，86通过、3跳过、0失败、0错误（49.377s），含新增1项专项。
+实际合成百万点TXT原/新全部FP32位模式及实际Dataset[0]采样/参考/身份一致。
+CPU各三次测量中位数：读取2266.10→1592.62ms（29.72%），Dataset3045.95→2299.36ms（24.51%）。不等于完整GPU训练加速。
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5，无 CUDA。
+实际小容量链路：EC-14 workflow: updates=2 draws=4 K=5 best=False fixed={'timeout': 5} inference=timeout plates=138 JSON_F=0.0
+未重跑全量 test_core；目标Windows/CUDA、真实多worker供数与磁盘、真实数据学习/正常EOS、TensorBoard、第三方PLY及累计待验保留。
+临时合成TXT、数据库、日志及运行产物不交付。
+功能实测及完整性核验分别见 CONSTRUCTION_REPORT.md、SHA256SUMS.txt。

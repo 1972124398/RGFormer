@@ -286,12 +286,19 @@ def _xyz_values(stream, path):
         if match is None:
             raise DataError(f"{path}:{number}: expected exactly three ASCII decimal fields")
         try:
-            xyz = tuple(float(v) for v in match.groups())
+            x, y, z = map(float, match.groups())
         except (ValueError, OverflowError) as exc:
             raise DataError(f"{path}:{number}: invalid number") from exc
-        if not all(math.isfinite(v) and abs(v) <= max_fp32 for v in xyz):
+        # Ordered bounds also reject NaN and infinities. Avoid a second
+        # per-field generator, while retaining the original float64
+        # conversion and strict FP32-magnitude contract before casting.
+        if not (-max_fp32 <= x <= max_fp32 and
+                -max_fp32 <= y <= max_fp32 and
+                -max_fp32 <= z <= max_fp32):
             raise DataError(f"{path}:{number}: number outside finite FP32 range")
-        yield from xyz
+        yield x
+        yield y
+        yield z
 
 
 def read_xyz(path: str | Path) -> torch.Tensor:

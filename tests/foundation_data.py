@@ -66,6 +66,54 @@ class TestStrictData(unittest.TestCase):
         with self.assertRaisesRegex(data.DataError, rf":{len(lines)+1}: expected exactly three"):
             data.read_xyz(self.write(raw + b"\n1 2 invalid"))
 
+    def test_xyz_scalar_range_and_decimal_conversion(self):
+        # The optimized row loop must preserve the old float64 -> FP32
+        # conversion, even near a midpoint and at subnormal/maximum values.
+        fields = [
+            b"0", b"-0", b"+0.0", b"-1e-10000", b"1e-10000",
+            b"1.401298464324817e-45", b"-1.401298464324817e-45",
+            b"1.1754943508222875e-38", b"1.000000059604644775390625",
+            b"1.000000059604644775390626", b"0.9999999701976776123046875",
+            b"3.4028234663852886e38", b"-3.4028234663852886e38",
+            b"+001.20E-3", b"1.", b"-.5",
+            b"0e+9999999999999999999999999",
+        ]
+        rng = random.Random(10703)
+        for _ in range(4096):
+            significand = rng.uniform(-9.999,9.999)
+            exponent = rng.randint(-330,37)
+            fields.append(f"{significand:.17g}e{exponent:+d}".encode("ascii"))
+        rows = [fields[i % len(fields)] + b"\t " +
+                fields[(i+3) % len(fields)] + b" " +
+                fields[(i+7) % len(fields)]
+                for i in range(len(fields))]
+        raw = b"\r\n".join(rows)
+        expected = np.asarray([[float(v) for v in row.split()] for row in rows],
+                              dtype=np.float32)
+        actual = data.read_xyz(self.write(raw))
+        self.assertEqual(actual.shape,(len(rows),3))
+        self.assertEqual(actual.dtype,torch.float32)
+        self.assertTrue(actual.is_contiguous())
+        np.testing.assert_array_equal(actual.numpy().view(np.uint32),
+                                      expected.view(np.uint32))
+        # Reject before FP32 casting, including a finite float64 just above
+        # max32 that would otherwise round back to the finite FP32 maximum.
+        above = np.nextafter(float(np.finfo(np.float32).max),np.inf)
+        invalid = [repr(float(above)).encode("ascii"), repr(float(-above)).encode("ascii"),
+                   b"1e9999", b"-1e9999", b"3.5e38", b"-3.5e38"]
+        for token in invalid:
+            for axis in range(3):
+                row = [b"0",b"0",b"0"]
+                row[axis] = token
+                with self.subTest(token=token, axis=axis):
+                    with self.assertRaisesRegex(data.DataError,
+                            rf":{len(rows)+1}: number outside finite FP32 range"):
+                        data.read_xyz(self.write(raw + b"\n" + b" ".join(row)))
+        for suffix in (b"0 0 0\r", b"0 0 0 0", b"0 nan 0", b"0 inf 0", b"0 0 0\x00"):
+            with self.subTest(suffix=suffix), self.assertRaisesRegex(data.DataError,
+                    rf":{len(rows)+1}: expected exactly three ASCII decimal fields"):
+                data.read_xyz(self.write(raw + b"\n" + suffix))
+
     def test_reference_precision(self):
         doc = json.loads((DB.parent/"references/sample_001.json").read_text())
         doc["patches"][0]["center"][0] = 0.123456789012345

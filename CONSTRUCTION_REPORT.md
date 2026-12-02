@@ -1,6 +1,43 @@
-# RGFormer 施工证据 · v4.1.106 / EC-106
+# RGFormer 施工证据 · v4.1.107 / EC-107
 
-本文件是当前有效施工证据与关键历史实测的集中记录，不是从 EC-01 开始逐轮累加的完整日志。原始 EC-91 ZIP 保存完整 91 轮施工报告及旧 Git 历史。EC-106 实际生产优化及其验证如下；v4.1.91 恢复基线全量回归与旧轮次关键实测作为历史证据。
+本文件是当前有效施工证据与关键历史实测的集中记录，不是从 EC-01 开始逐轮累加的完整日志。原始 EC-91 ZIP 保存完整 91 轮施工报告及旧 Git 历史。EC-107 实际生产优化及其验证如下；v4.1.91 恢复基线全量回归与旧轮次关键实测作为历史证据。
+
+## EC-107 · 严格XYZ解析及数据供给优化
+
+输入包 `RGFormer_Construction_106_v4.1.106.zip`，SHA256 `82eddfdeb792580c36b831b6ea8bc1827c87d18528fb93dc018ade8132c9d93a`，Git HEAD `1f6ead264811af7f8fb93d40a537142af9630f82`。依据 DESIGN §2.1、§2.3、§11.2 与 DATA_SPEC 的严格XYZ、原始归一化数据、只读索引及实际供数资源规则。正式技术、数据、整体施工方案、YAML、模型和训练/生成规则均保持。
+
+**实际生产优化。** `rgformer/data.py` 的 `_xyz_values` 原逐行调用相同三列ASCII十进制正则，使用生成器构建三值元组，再逐值 `math.isfinite`/绝对值范围判断及 `yield from`。大规模TXT中这些Python对象与迭代开销重复百万次。EC-107 使用 `x,y,z=map(float,match.groups())`，三个有序的 `-max_fp32 <= value <= max_fp32` 判断和三个直接yield，消除原转换/校验生成器与不必要的函数调用。上下界的有序比较同样拒绝NaN和无穷，同时在FP32转换前拒绝超过有限FP32最大值的float64输入（包括转换后可能舍入回有限最大值的值）。保留原regex、二进制逐行读取、LF/CRLF/末行处理、Python float转换语义、异常类型/文字/行号、np.fromiter连续FP32缓冲、原点顺序、重复点和有符号零。不采用宽松批量文本解析、额外缓存、预读整个数据库、在线数据改造或采样变更。原训练、固定评价与独立推理统一调用此reader；正式配置及全部网络代码不改。本轮选用低复杂度的等价标量实现而非引入新解析器依赖。
+
+**实际大点云数据路径对照。** 本地 seed=10701 生成均匀[-1,1]的100万行三列TXT，`%.9g`十进制文本，文件37499824字节（35.76262MiB）。非真实工业点云。初步对比原读取与新等价标量循环各三次，读取中位数2218.254→1554.505ms，全部FP32位模式一致。随后直接加载EC-106原data.py与实际EC-107生产模块，将临时fixture SQLite快照的第0号扫描替换为合成百万点TXT，其它索引/参考保持，实际SnapshotIndex及PlateDataset[0]，capacity8192、grid32、sampling seed10702（内部正常派生），CPU两线程，同一进程old/new/new/old/old/new顺序。每次先独立read_xyz，再实际dataset查索引、读扫描、空间采样、读参考及训练张量转换。原/新均为真实代码路径，不替换采样或参考计算；每次对比完整输入FP32 int32位模式、最终8192有效采样点、掩码、样本身份及所有参考训练张量，均完全一致。
+
+| 次序 | 版本 | TXT读取ms | Dataset读取采样ms | 有效采样点 |
+| ---: | --- | ---: | ---: | ---: |
+| 1 | old | 2319.343 | 3375.929 | 8192 |
+| 2 | new | 1615.774 | 2299.360 | 8192 |
+| 3 | new | 1592.616 | 2305.575 | 8192 |
+| 4 | old | 2161.865 | 3045.951 | 8192 |
+| 5 | old | 2266.098 | 2917.479 | 8192 |
+| 6 | new | 1536.796 | 2169.916 | 8192 |
+
+TXT读取中位数 2266.098→1592.616ms，降低29.72%；实际Dataset中位数 3045.951→2299.360ms，降低24.51%。这是合成单样本、CPU局部供数路径实测；同一文件重复读取会受OS文件缓存影响，未测目标实际磁盘冷读、多worker竞争、训练重叠及完整GPU吞吐。临时合成点云、数据库副本和日志不随工程包交付。无需额外依赖或配置。
+
+**功能专项。** 新增 `tests.foundation_data.TestStrictData.test_xyz_scalar_range_and_decimal_conversion`，保留原全部TXT和数据契约专项。新增用17类明确数值字段及4096个seed=10703随机十进制字段组成4113行，验证有符号零、极小下溢、次正规/最小正常值、float32中点、最大正负有限值、科学计数法、前导零、巨大指数零、CRLF及无换行末行的实际FP32位模式；与Python float→NumPy FP32独立参考精确一致。分别在三个字段放入正负相邻越界float64、正负巨大指数溢出和3.5e38，确认在准确末行以原范围错误拒绝；另核对孤立CR、额外列、NaN/Inf字面、NUL及准确行号。初次专项测试构造 `repr(np.float64(...))` 在当前NumPy产生带类型包装的非法字段，已改为Python float repr以测试真实合法十进制越界，不涉及生产代码缺陷；最终严格数据9项实际通过（0.394s）。实际百万点及Dataset路径全值对照亦通过。
+
+**实际相关功能回归。** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5，CUDA available=False。
+
+```text
+python -m unittest -v tests.foundation_data tests.generation tests.fixed_evaluation tests.inference_exports tests.training_engine tests.full_workflow
+Ran 89 tests in 49.377s
+OK (skipped=3)
+EC-14 workflow: updates=2 draws=4 K=5 best=False fixed={'timeout': 5} inference=timeout plates=138 JSON_F=0.0
+```
+
+相关六模块89项（86通过、3跳过、0失败、0错误），新增1项计入总数。未重跑全量 test_core。实际跳过项：
+- test_cuda_bf16 (tests.generation.TestRealGeneration.test_cuda_bf16) ... skipped 'target CUDA BF16 device unavailable'
+- test_cuda_real_formal_training (tests.fixed_evaluation.TestFormalTrainingIntegration.test_cuda_real_formal_training) ... skipped 'target CUDA BF16 device unavailable'
+- test_cuda_bf16_real_update (tests.training_engine.TestTrainingEngine.test_cuda_bf16_real_update) ... skipped 'target CUDA BF16 device unavailable'
+
+实际小容量工作流完成2次update、4次draw，固定评价K=5均timeout，独立推理timeout、已ADD138块，无best，JSON F=0。只证明实际训练/评价/推理/部署链路执行，不证明真实学习或正常EOS；ADD数受墙钟保护影响并非板数上限。目标Windows/Python3.11、实际大规模数据及多worker供数性能、真实学习、正常EOS、CUDA资源和全部累计待验仍保留于 DEFERRED_VALIDATION.md。后续以真实生产问题或实机验收证据驱动，不以新增轮数代替质量改进。
 
 ## EC-106 · 观测空间Attention原查询块独立重算
 

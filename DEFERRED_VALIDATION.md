@@ -1,6 +1,6 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.106 / EC-106。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.107 / EC-107。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
@@ -629,3 +629,8 @@ py -3.11 diagnose.py infer --checkpoint model.pt --input scan.txt --timeout-seco
 - 目标 Windows/Python 3.11/PyTorch 2.10.0 cu128/RTX 50：执行 `tests.observation_encoder.TestSpatialAttention.test_attention_query_checkpoint_matches_whole_attention`、`test_attention_query_checkpoint_inactive_paths`，以及 `tests.observation_encoder.TestObservationHierarchy.test_grc_static_chunk_replay_matches_residual_checkpoints`、`test_grc_chunk_checkpoint_single_chunk_and_live_geometry_fallback`，最终统一 `test_core`。新增真实Attention专项包含CUDA可用时设备分支，目前只运行CPU FP32/BF16；核对空间偏置开关、cross-set不同宽度、非整除查询块、空记忆dummy key、可微坐标及重复坐标、NaN padding、冻结权重、SDPA和输出Dropout、真实完整K/V及所有输入/参数梯度和RNG。CUDA SDPA自动后端与归约可存在舍入差异，按同设备容差核对，不要求跨设备逐位一致。原EC-101/105的残差/GC专项保留，EC-105对照扩展观察新Attention块。
 - `train.checkpoint.encoder` 原布尔控制不变，仅EC-105静态多GC块的全局细分分支且原Attention超过单查询块时，启用 `SpatialAttention(...,checkpoint_chunks=True)`；原Q/K/V、掩码及sanitized位置图显式传入各块，按原分区、全键空间bias/SDPA独立non-reentrant/preserve_rng_state=True checkpoint，只有Token输出拼接，输出投影和projection dropout仍执行一次。单Attention块沿原独立整模块checkpoint；单GC块/live坐标/无GC分支仍原整残差策略。关闭/no_grad直接执行。原Structure/Decoder调用不启用该选项，现行固定记忆/历史策略和数学不变。新增每块checkpoint元数据、可微投影及位置图持有需要实际测量。
 - 按 `diagnose.py train` / DESIGN §8.3、§11.2 比较EC-105独立整Attention与EC-106逐查询块，记录真实正式Fine/Regional各块、不同原分块、冻结阶段及完整样本训练的CUDA peak allocated/reserved、实际SDPA后端、Q/K/V图持有释放、重算时延和吞吐。CPU实测正式Fine 1024 Token/96通道/4头/128查询块，BF16单Attention各两独立进程峰值RSS中位数578.263671875→425.763671875MiB（26.37%），同一配置整GRC各两进程636.11328125→631.1171875MiB（仅0.79%，可能属于测量波动）。两类局部实测损失和输入梯度范数各自一致。RSS包括CPU运行时、分配器和模型，不等于CUDA显存；局部整GRC的峰值改善很小，不承诺整网净节省或加速。部分整GRC测量与小容量专项有CPU竞争，时间只作参考。真实学习、正常EOS、目标资源和全部历史待验保留。
+
+## EC-107 · 严格XYZ解析及数据供给优化
+
+- 目标Windows/Python3.11/实际NumPy环境执行 `tests.foundation_data.TestStrictData.test_xyz_scalar_range_and_decimal_conversion` 及原TXT、SQLite、固定采样、spawn worker、评价和部署测试，最终统一 `test_core`。当前CPU已验证签名零、正常/次正规、极值和FP32转换中点、4096随机十进制及三个字段的超范围/溢出、严格非法语法、CRLF/末行、准确错误行号。保留Python float64转换后np.fromiter FP32写入，不用宽松批量解析器，不改变数据接受范围、返回张量和原固定空间采样。不增加数据缓存、文件扫描或抽样限制。
+- 按 DESIGN §2.1、§11.2 在目标真实数据/磁盘和现有loader配置下测量实际 `train.data_wait`、数据准备时间、worker并发/预取、内存与端到端吞吐。当前合成100万点TXT约35.76MiB、临时SQLite及实际PlateDataset[0]固定8192点空间采样，CPU两线程、原/新各三次交替测量，读取中位数2266.10→1592.62ms（29.72%降低），Dataset3045.95→2299.36ms（24.51%）；全部百万点FP32位模式、最终采样点/掩码/身份/参考训练张量一致。文件反复读取，可能受操作系统文件缓存影响；此为CPU局部供数性能，不等于多worker/真实磁盘/完整GPU训练吞吐。真实数据学习、正常EOS、目标CUDA、全部历史待验保持。
