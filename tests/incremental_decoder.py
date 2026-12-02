@@ -1556,6 +1556,126 @@ class TestDecoderMath(unittest.TestCase):
                     self.assertEqual(gp[:,9:].count_nonzero().item(),0)
                     self.assertEqual(gc[:,9:].count_nonzero().item(),0)
 
+    def test_sparse_history_projection_skips_ordinary_and_nonfinite_rows(self):
+        # Actual 6D normals: parallel planes and a self relation have no
+        # cancellation candidates, even though all three projections are
+        # requested for every plate.
+        from rgformer import geometry
+
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for device in devices:
+            c = torch.zeros((1, 65, 3), device=device)
+            c[..., 2] = torch.arange(65, device=device)
+            c.requires_grad_()
+            raw = torch.tensor([1., 0., 0., 0., 1., 0.], device=device)
+            raw = raw.expand(1, 65, 6).clone().requires_grad_()
+            n = rotation_6d_to_matrix(raw)[..., 2]
+            with patch.object(geometry, "_recover_spatial_dot_candidates",
+                              wraps=geometry._recover_spatial_dot_candidates) as recover:
+                rel = history_relations(c, n)
+                self.assertEqual(recover.call_count, 0)
+                signed = c[..., 2] - c[:, -1:, 2]
+                expected = torch.cat((c - c[:, -1:, :],
+                                      signed.abs()[..., None],
+                                      torch.ones_like(signed)[..., None],
+                                      signed.abs()[..., None],
+                                      signed.abs()[..., None]), dim=-1)
+                torch.testing.assert_close(rel, expected, rtol=0, atol=0)
+                gc, gr = torch.autograd.grad(rel[..., 5:].sum(), (c, raw))
+                want = torch.zeros_like(c)
+                want[:, :-1, 2] = -2.
+                want[:, -1, 2] = 2. * 64.
+                torch.testing.assert_close(gc, want, rtol=0, atol=0)
+                self.assertTrue(torch.isfinite(gr).all())
+                with torch.no_grad():
+                    direct = history_relations(c, n)
+                    empty = spatial_dot3(c[:, :0], n[:, :0])
+                    invalid = spatial_dot3(
+                        torch.tensor([[float("inf"), 1., 0.],
+                                      [float("nan"), 0., 0.]], device=device),
+                        torch.tensor([[1., 1., 1.]], device=device))
+                self.assertEqual(recover.call_count, 0)
+                self.assertEqual(tuple(empty.shape), (1, 0))
+                self.assertTrue(torch.isposinf(invalid[0]))
+                self.assertTrue(torch.isnan(invalid[1]))
+                torch.testing.assert_close(direct.view(torch.int32),
+                                           rel.view(torch.int32), rtol=0, atol=0)
+
+    def test_sparse_history_projection_bounds_mixed_broadcast_workspace(self):
+        # Ordinary, bounded cancellation, wide midpoint, valid center-tail
+        # metadata and tiny products in the same noncontiguous broadcast.
+        # Both the compensation and exact integer work must remain bounded,
+        # independent of the number of history rows.
+        from rgformer import geometry
+
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        factor = torch.tensor([1., 1.-2.**-24, 2.**-100])
+        base = torch.tensor([[1., 1., 1.], [2., 1., 0.], [1., 0., 0.],
+                             [1., -1., 0.],
+                             [1., -(1.-2.**-24), -1.],
+                             [1., -(1.-2.**-24), 1.],
+                             [1., -1., 1.], [0., 0., 2.**-49]])
+        tails = torch.zeros_like(base)
+        tails[6, 1] = -2.**-100
+        repeats = 1200
+        for device in devices:
+            with self.subTest(device=device):
+                a = torch.stack((factor, -factor))[:, None].to(device).requires_grad_()
+                b = base.repeat(repeats, 1).T.contiguous().T[None].to(device).requires_grad_()
+                t = tails.repeat(repeats, 1).T.contiguous().T[None].to(device)
+                expected = []
+                for row_a in (factor, -factor):
+                    values = []
+                    for j, (row_b, row_t) in enumerate(zip(base, tails)):
+                        if j < 3:
+                            # Ordinary lanes keep native FP32 rounding.
+                            values.append((row_a * row_b).sum())
+                        else:
+                            rational = sum(Fraction(x)*(Fraction(y)+Fraction(z))
+                                           for x, y, z in zip(row_a.tolist(),
+                                                              row_b.tolist(),
+                                                              row_t.tolist()))
+                            values.append(_nearest_fp32_fraction(rational))
+                    expected.append(torch.stack(values).repeat(repeats))
+                expected = torch.stack(expected).to(device)
+                compensation_sizes, exact_sizes = [], []
+                recover = geometry._recover_spatial_dot_candidates
+                exact = geometry._exact_six_product_sum
+
+                def tracked_recover(*args):
+                    compensation_sizes.append(args[0].shape[0])
+                    return recover(*args)
+
+                def tracked_exact(left, right):
+                    exact_sizes.append(left.shape[0])
+                    return exact(left, right)
+
+                with patch.object(geometry, "_recover_spatial_dot_candidates", tracked_recover), \
+                        patch.object(geometry, "_exact_six_product_sum", tracked_exact):
+                    y = spatial_dot3(a, b, right_tail=t)
+                # The three ordinary rows per pattern never enter the
+                # compensated workspace. All remaining rows do.
+                self.assertEqual(sum(compensation_sizes), 2 * 5 * repeats)
+                self.assertGreater(len(compensation_sizes), 1)
+                self.assertLessEqual(max(compensation_sizes), 4096)
+                self.assertGreater(sum(exact_sizes), 4096)
+                self.assertLessEqual(max(exact_sizes), 4096)
+                torch.testing.assert_close(y.view(torch.int32),
+                                           expected.view(torch.int32), rtol=0, atol=0)
+                upstream = torch.arange(y.numel(), device=device).reshape_as(y).remainder(5).float() - 2.
+                ordinary = (a*b).sum(-1)
+                actual_grad = torch.autograd.grad(y, (a, b), upstream, create_graph=True)
+                native_grad = torch.autograd.grad(ordinary, (a, b), upstream, create_graph=True)
+                for actual, native in zip(actual_grad, native_grad):
+                    torch.testing.assert_close(actual, native, rtol=0, atol=0)
+                actual_cross = torch.autograd.grad(actual_grad[0].sum(), b)[0]
+                native_cross = torch.autograd.grad(native_grad[0].sum(), b)[0]
+                torch.testing.assert_close(actual_cross, native_cross, rtol=0, atol=0)
+                with torch.no_grad():
+                    direct = spatial_dot3(a, b, right_tail=t)
+                torch.testing.assert_close(direct.view(torch.int32),
+                                           expected.view(torch.int32), rtol=0, atol=0)
+
     def test_relation_direction_and_direct_attention(self):
         c = torch.tensor([[[1.,2.,3.],[-2.,4.,5.],[0.,0.,0.]]],requires_grad=True)
         n = torch.tensor([[[1.,0.,0.],[0.,0.,1.],[0.,1.,0.]]],requires_grad=True)

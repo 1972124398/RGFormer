@@ -597,12 +597,179 @@ class _SpatialDotValue(torch.autograd.Function):
     """
 
     @staticmethod
-    def forward(ctx, ordinary, corrected, selected):
-        return torch.where(selected, corrected, ordinary)
+    def forward(ctx, ordinary, corrected):
+        return corrected
 
     @staticmethod
     def backward(ctx, grad_output):
-        return grad_output, None, None
+        return grad_output, None
+
+
+def _recover_spatial_dot_candidates(a, b, products, ordinary, finite_mixed,
+                                    finite_inputs, tiny_risk, tail):
+    """Existing FP32 compensation on an already compacted block.
+
+    Return both the bounded result and the mask that still requires the
+    exact integer reduction. The caller owns candidate selection and
+    compaction; no data-dependent host read is needed inside this block.
+    """
+    nonzero = (a != 0) & (b != 0)
+    magnitude = products.abs()
+    tiny = torch.finfo(torch.float32).tiny
+    normal = (~nonzero) | (magnitude >= tiny)
+    near = finite_mixed & normal.all(-1)
+    # Include the potentially subnormal third product in the
+    # exponent metadata. The original bounded compensation still
+    # requires normal products; only exact leading cancellation
+    # may use this extra candidate.
+    active = finite_mixed[..., None] & nonzero
+    high, low, exponent = _mantissa_product_parts(
+        a.masked_fill(~active, 0.0), b.masked_fill(~active, 0.0))
+    # A zero product cannot set the common units. Nonzero FP32
+    # frexp product exponents lie strictly above -512.
+    common = exponent.masked_fill(~active, -512).amax(-1)
+    common = common.masked_fill(~finite_mixed, 0)
+    shift = (exponent - common[..., None]).masked_fill(~active, 0)
+    # Each exact product of FP32 frexp mantissas is a multiple
+    # of 2**-48. Within this range even its smallest nonzero low
+    # part stays normal in the common units.
+    small = active & (shift < -78)
+    near = near & ~small.any(-1)
+    shift = shift.clamp(-78, 0)
+    scaled_high = torch.ldexp(high, shift)
+    scaled_low = torch.ldexp(low, shift)
+    h0, h1, h2 = scaled_high.unbind(-1)
+    l0, l1, l2 = scaled_low.unbind(-1)
+
+    # A wide third term must never be scaled by the leading pair's
+    # units before their cancellation. First prove that their
+    # rounded high words are opposite, then inspect both low words.
+    wide_pair = (finite_mixed & (small.sum(-1) == 1)
+                 & (scaled_high.masked_fill(small, 0.0).sum(-1) == 0))
+    pair_value = scaled_low.masked_fill(small, 0.0).sum(-1)
+    wide_exact = wide_pair & (pair_value == 0)
+    # Only one product survives exact cancellation. Its native
+    # multiplication already rounded in physical units.
+    wide_value = products.masked_fill(~small, 0.0).sum(-1)
+
+    # Equal nonzero leading high words have mantissa exponents
+    # differing by at most one. With equal exponents the product
+    # tails are multiples of 2**-48 and their sum has magnitude
+    # at most one high-word ULP (<= 2**-24). With adjacent
+    # exponents the common high word is < 0.5 in magnitude;
+    # the corresponding bounds are 2**-49 and 2**-25.
+    # Consequently the two-tail sum fits exactly in FP32.
+    # Its nonzero magnitude is >= 2**-49, while the third term
+    # is < 2**-79 in these units. The latter cannot change the
+    # rounding of an exactly representable normal residual.
+    # Do not extend this proof to subnormal physical results.
+    main, e0 = _two_sum(h0, h1)
+    main, e1 = _two_sum(main, h2)
+    # The main sum and these five corrections describe the
+    # exact dot in the chosen units. Compensate the correction
+    # itself to avoid reintroducing a zero after cancellation.
+    correction, f0 = _two_sum(l0, l1)
+    correction, f1 = _two_sum(correction, l2)
+    correction, f2 = _two_sum(correction, e0)
+    correction, f3 = _two_sum(correction, e1)
+    value, f4 = _two_sum(main, correction)
+    outer = common.clamp(-126, 126)
+    rounded = value + ((f0 + f1) + (f2 + f3) + f4)
+    recovered = torch.ldexp(torch.ldexp(rounded, common - outer), outer)
+    pair_physical = torch.ldexp(
+        torch.ldexp(pair_value, common - outer), outer)
+    # Exclude the lowest normal boundary as well: a subnormal
+    # exact residual could round upward to tiny during scaling.
+    wide_residual = (wide_pair & (pair_value != 0)
+                     & torch.isfinite(pair_physical)
+                     & (pair_physical.abs() > torch.finfo(torch.float32).tiny))
+    # An exact FP32 mantissa product has a quantum of at least
+    # 2**(exponent-48). Above exponent -77, a nonzero sum of
+    # such terms cannot be in the lowest normal binade or below.
+    # Avoid an integer reduction for ordinary exact zero rows
+    # with no such small quantum.
+    small_lattice = (active & (exponent <= -77)).any(-1)
+    exact_tail = torch.zeros_like(finite_mixed)
+    if tail is not None:
+        tail_nonzero = (a != 0) & (tail != 0)
+        # EC-127's joint compensation is unchanged. Outside its
+        # common-unit range, neither separate wide-pair recovery
+        # may discard an additional low-word product.
+        no_tail = torch.isfinite(tail).all(-1) & ~tail_nonzero.any(-1)
+        wide_exact = wide_exact & no_tail
+        wide_residual = wide_residual & no_tail
+        joint = (near & torch.isfinite(tail).all(-1)
+                 & tail_nonzero.any(-1))
+        tail_active = joint[..., None] & tail_nonzero
+        th, tl, te = _mantissa_product_parts(
+            a.masked_fill(~tail_active, 0.0),
+            tail.masked_fill(~tail_active, 0.0))
+        ts = (te - common[..., None]).masked_fill(~tail_active, 0)
+        # The coordinate low word cannot exceed its high word
+        # for an ordinary finite subtraction. Keep the same safe
+        # common-unit bound as the original product compensation.
+        joint = joint & ((ts >= -78) & (ts <= 0)).all(-1)
+        ts = ts.clamp(-78, 0)
+        tail_h, tail_l = sum_words(torch.ldexp(th, ts), torch.ldexp(tl, ts))
+        # Retain the low word of the original projection too. A
+        # rounded high projection plus a rounded tail projection
+        # could otherwise cancel to another false zero. Combine
+        # the two compensated sums before restoring physical units.
+        extra = torch.stack((f0, f1, f2, f3), dim=-1)
+        eh, el = sum_words(extra, torch.zeros_like(extra))
+        base_h, base_l = add_words(value, f4, eh, el)
+        combined_h, combined_l = add_words(base_h, base_l, tail_h, tail_l)
+        combined = torch.ldexp(torch.ldexp(combined_h + combined_l,
+                                           common - outer), outer)
+        joint_ok = joint & torch.isfinite(combined)
+        recovered = torch.where(joint_ok, combined, recovered)
+        # A real center-subtraction low word may be much smaller
+        # than the leading products. Scaling it before cancellation
+        # would discard it (or clamp it to the wrong units).
+        # Unlike the no-tail wide-pair shortcuts, these rows need
+        # one joint reduction of all six products. Only compact the
+        # unsafe finite candidates; ordinary and bounded joint rows
+        # keep their existing arithmetic and rounding.
+        exact_tail = (finite_mixed & torch.isfinite(tail).all(-1)
+                      & tail_nonzero.any(-1) & ~joint_ok
+                      & torch.isfinite(a).all(-1)
+                      & torch.isfinite(b).all(-1))
+        small_lattice = small_lattice | (tail_active & (te <= -77)).any(-1)
+    recovered = torch.where(wide_exact, wide_value, recovered)
+    recovered = torch.where(wide_residual, pair_physical, recovered)
+    selected = near | wide_exact | wide_residual
+    # Scaling a compensated sum back to physical FP32 can itself
+    # double round in the lowest binade. Use the original stored
+    # products, not the rounded common-unit sum, at that boundary.
+    tiny_result = selected & small_lattice & (recovered.abs() <= 2 * tiny)
+    # A wide term rules out the common-unit compensation, but
+    # equal leading high words are not necessary for severe
+    # cancellation. If neither leading-pair shortcut proved a
+    # safe result, reduce the original products together. Even
+    # a term below the precision of the leading residual may
+    # decide its nearest-even midpoint. In the tail case the
+    # same reduction includes all three subtraction low words.
+    wide_unresolved = (finite_mixed & small.any(-1)
+                       & ~(wide_exact | wide_residual))
+    exact_rows = exact_tail | (finite_inputs
+                               & (tiny_risk | tiny_result | wide_unresolved))
+    selected = selected | exact_rows
+    return torch.where(selected, recovered, ordinary), exact_rows
+
+
+def _dot_candidate_rows(value, ids, shape):
+    """Gather flat row IDs without materializing a broadcasted input."""
+    if value.shape == shape and value.is_contiguous():
+        return value.view(-1, 3).index_select(0, ids)
+    expanded = value.expand(shape)
+    if len(shape) == 1:
+        return expanded.unsqueeze(0).index_select(0, ids)
+    return expanded[torch.unravel_index(ids, shape[:-1])]
+
+
+def _stored_nonzero_fp32(value):
+    # Bitwise detection is needed when native comparisons flush subnormals.
+    return (value.contiguous().view(torch.int32) & 0x7fffffff) != 0
 
 
 def spatial_dot3(left: torch.Tensor, right: torch.Tensor, *,
@@ -641,7 +808,9 @@ def spatial_dot3(left: torch.Tensor, right: torch.Tensor, *,
     rounding tie even when the leading products do not cancel exactly;
     dropping it or summing only the rounded leading products is unsafe.
     Other out-of-range rows and nonfinite arithmetic retain the
-    original fallback.
+    original fallback. Screen ordinary rows before allocating the
+    compensation workspace. Candidate IDs are gathered in bounded blocks,
+    and exact reductions are compacted once across those blocks.
 
     ``right_tail`` is optional detached rounding metadata from the original
     subtraction of stored FP32 coordinates, not an additional live input.
@@ -658,202 +827,86 @@ def spatial_dot3(left: torch.Tensor, right: torch.Tensor, *,
         products = a * b
         ordinary = products.sum(dim=-1)
         with torch.no_grad():
-            nonzero = (a != 0) & (b != 0)
             magnitude = products.abs()
             tiny = torch.finfo(torch.float32).tiny
-            normal = (~nonzero) | (magnitude >= tiny)
             finite_mixed = (torch.isfinite(products).all(-1)
                             & torch.isfinite(ordinary)
                             & (products > 0).any(-1)
                             & (products < 0).any(-1)
                             & (ordinary.abs() <= magnitude.amax(-1) * 0.5))
-            near = finite_mixed & normal.all(-1)
-            # Include the potentially subnormal third product in the
-            # exponent metadata. The original bounded compensation still
-            # requires normal products; only exact leading cancellation
-            # may use this extra candidate.
-            active = finite_mixed[..., None] & nonzero
-            high, low, exponent = _mantissa_product_parts(
-                a.masked_fill(~active, 0.0), b.masked_fill(~active, 0.0))
-            # A zero product cannot set the common units. Nonzero FP32
-            # frexp product exponents lie strictly above -512.
-            common = exponent.masked_fill(~active, -512).amax(-1)
-            common = common.masked_fill(~finite_mixed, 0)
-            shift = (exponent - common[..., None]).masked_fill(~active, 0)
-            # Each exact product of FP32 frexp mantissas is a multiple
-            # of 2**-48. Within this range even its smallest nonzero low
-            # part stays normal in the common units.
-            small = active & (shift < -78)
-            near = near & ~small.any(-1)
-            shift = shift.clamp(-78, 0)
-            scaled_high = torch.ldexp(high, shift)
-            scaled_low = torch.ldexp(low, shift)
-            h0, h1, h2 = scaled_high.unbind(-1)
-            l0, l1, l2 = scaled_low.unbind(-1)
-
-            # A wide third term must never be scaled by the leading pair's
-            # units before their cancellation. First prove that their
-            # rounded high words are opposite, then inspect both low words.
-            wide_pair = (finite_mixed & (small.sum(-1) == 1)
-                         & (scaled_high.masked_fill(small, 0.0).sum(-1) == 0))
-            pair_value = scaled_low.masked_fill(small, 0.0).sum(-1)
-            wide_exact = wide_pair & (pair_value == 0)
-            # Only one product survives exact cancellation. Its native
-            # multiplication already rounded in physical units.
-            wide_value = products.masked_fill(~small, 0.0).sum(-1)
-
-            # Equal nonzero leading high words have mantissa exponents
-            # differing by at most one. With equal exponents the product
-            # tails are multiples of 2**-48 and their sum has magnitude
-            # at most one high-word ULP (<= 2**-24). With adjacent
-            # exponents the common high word is < 0.5 in magnitude;
-            # the corresponding bounds are 2**-49 and 2**-25.
-            # Consequently the two-tail sum fits exactly in FP32.
-            # Its nonzero magnitude is >= 2**-49, while the third term
-            # is < 2**-79 in these units. The latter cannot change the
-            # rounding of an exactly representable normal residual.
-            # Do not extend this proof to subnormal physical results.
-            main, e0 = _two_sum(h0, h1)
-            main, e1 = _two_sum(main, h2)
-            # The main sum and these five corrections describe the
-            # exact dot in the chosen units. Compensate the correction
-            # itself to avoid reintroducing a zero after cancellation.
-            correction, f0 = _two_sum(l0, l1)
-            correction, f1 = _two_sum(correction, l2)
-            correction, f2 = _two_sum(correction, e0)
-            correction, f3 = _two_sum(correction, e1)
-            value, f4 = _two_sum(main, correction)
-            outer = common.clamp(-126, 126)
-            rounded = value + ((f0 + f1) + (f2 + f3) + f4)
-            recovered = torch.ldexp(torch.ldexp(rounded, common - outer), outer)
-            pair_physical = torch.ldexp(
-                torch.ldexp(pair_value, common - outer), outer)
-            # Exclude the lowest normal boundary as well: a subnormal
-            # exact residual could round upward to tiny during scaling.
-            wide_residual = (wide_pair & (pair_value != 0)
-                             & torch.isfinite(pair_physical)
-                             & (pair_physical.abs() > torch.finfo(torch.float32).tiny))
-            # Detect nonzero *stored* factors, not rounded products.
-            # In particular a pair of normal FP32 factors can multiply
-            # to half a subnormal unit; two such products sum to a
-            # representable unit although both native products are zero.
-            # Reading the bits also recognizes subnormal input factors
-            # when the backend's floating comparisons flush them.
-            def stored_nonzero(x):
-                return (x.contiguous().view(torch.int32) & 0x7fffffff) != 0
-
-            stored_a = stored_nonzero(a)
-            tiny_product = (stored_a & stored_nonzero(b)
+            # Preserve the EC-131 bit-level tiny-product and tail
+            # screening even for rows with no rounded nonzero sign.
+            stored_a = _stored_nonzero_fp32(a)
+            tiny_product = (stored_a & _stored_nonzero_fp32(b)
                             & (magnitude <= tiny)).any(-1)
             small_sum = ordinary.abs() <= 4 * tiny
             tiny_risk = tiny_product & (finite_mixed | small_sum)
-            # An exact FP32 mantissa product has a quantum of at least
-            # 2**(exponent-48). Above exponent -77, a nonzero sum of
-            # such terms cannot be in the lowest normal binade or below.
-            # Avoid an integer reduction for ordinary exact zero rows
-            # with no such small quantum.
-            small_lattice = (active & (exponent <= -77)).any(-1)
             finite_inputs = (torch.isfinite(a).all(-1) & torch.isfinite(b).all(-1)
                              & torch.isfinite(ordinary))
-            exact_tail = torch.zeros_like(finite_mixed)
-            if right_tail is not None:
-                tail = right_tail.float()
+            tail = None if right_tail is None else right_tail.float()
+            if tail is not None:
                 tail_nonzero = (a != 0) & (tail != 0)
-                # EC-127's joint compensation is unchanged. Outside its
-                # common-unit range, neither separate wide-pair recovery
-                # may discard an additional low-word product.
-                no_tail = torch.isfinite(tail).all(-1) & ~tail_nonzero.any(-1)
-                wide_exact = wide_exact & no_tail
-                wide_residual = wide_residual & no_tail
-                joint = (near & torch.isfinite(tail).all(-1)
-                         & tail_nonzero.any(-1))
-                tail_active = joint[..., None] & tail_nonzero
-                th, tl, te = _mantissa_product_parts(
-                    a.masked_fill(~tail_active, 0.0),
-                    tail.masked_fill(~tail_active, 0.0))
-                ts = (te - common[..., None]).masked_fill(~tail_active, 0)
-                # The coordinate low word cannot exceed its high word
-                # for an ordinary finite subtraction. Keep the same safe
-                # common-unit bound as the original product compensation.
-                joint = joint & ((ts >= -78) & (ts <= 0)).all(-1)
-                ts = ts.clamp(-78, 0)
-                tail_h, tail_l = sum_words(torch.ldexp(th, ts), torch.ldexp(tl, ts))
-                # Retain the low word of the original projection too. A
-                # rounded high projection plus a rounded tail projection
-                # could otherwise cancel to another false zero. Combine
-                # the two compensated sums before restoring physical units.
-                extra = torch.stack((f0, f1, f2, f3), dim=-1)
-                eh, el = sum_words(extra, torch.zeros_like(extra))
-                base_h, base_l = add_words(value, f4, eh, el)
-                combined_h, combined_l = add_words(base_h, base_l, tail_h, tail_l)
-                combined = torch.ldexp(torch.ldexp(combined_h + combined_l,
-                                                   common - outer), outer)
-                joint_ok = joint & torch.isfinite(combined)
-                recovered = torch.where(joint_ok, combined, recovered)
-                # A real center-subtraction low word may be much smaller
-                # than the leading products. Scaling it before cancellation
-                # would discard it (or clamp it to the wrong units).
-                # Unlike the no-tail wide-pair shortcuts, these rows need
-                # one joint reduction of all six products. Only compact the
-                # unsafe finite candidates; ordinary and bounded joint rows
-                # keep their existing arithmetic and rounding.
-                exact_tail = (finite_mixed & torch.isfinite(tail).all(-1)
-                              & tail_nonzero.any(-1) & ~joint_ok
-                              & torch.isfinite(a).all(-1)
-                              & torch.isfinite(b).all(-1))
-                finite_inputs = finite_inputs & torch.isfinite(tail).all(-1)
-                stored_tail = stored_a & stored_nonzero(tail)
-                effective_stored_tail = stored_tail.any(-1)
-                # A small high-word sum may also have a material center
-                # tail, including a stored subnormal tail that a native
-                # comparison fails to recognize. Always reduce both
-                # words together for these selected small sums.
-                tiny_risk = tiny_risk | (effective_stored_tail & small_sum)
+                stored_tail = stored_a & _stored_nonzero_fp32(tail)
+                tiny_risk = tiny_risk | (stored_tail.any(-1) & small_sum)
                 tiny_risk = tiny_risk | (finite_mixed
                                          & (stored_tail & ~tail_nonzero).any(-1))
-                small_lattice = small_lattice | (tail_active & (te <= -77)).any(-1)
-            recovered = torch.where(wide_exact, wide_value, recovered)
-            recovered = torch.where(wide_residual, pair_physical, recovered)
-            selected = near | wide_exact | wide_residual
-            # Scaling a compensated sum back to physical FP32 can itself
-            # double round in the lowest binade. Use the original stored
-            # products, not the rounded common-unit sum, at that boundary.
-            tiny_result = selected & small_lattice & (recovered.abs() <= 2 * tiny)
-            # A wide term rules out the common-unit compensation, but
-            # equal leading high words are not necessary for severe
-            # cancellation. If neither leading-pair shortcut proved a
-            # safe result, reduce the original products together. Even
-            # a term below the precision of the leading residual may
-            # decide its nearest-even midpoint. In the tail case the
-            # same reduction includes all three subtraction low words.
-            wide_unresolved = (finite_mixed & small.any(-1)
-                               & ~(wide_exact | wide_residual))
-            exact_rows = exact_tail | (finite_inputs
-                                       & (tiny_risk | tiny_result | wide_unresolved))
-            # One shared compaction for the exceptional recoveries;
-            # history already used this synchronization in EC-130.
-            # The integer helper takes three terms without a tail and
-            # six with one.
-            indices = exact_rows.reshape(-1).nonzero(as_tuple=True)[0]
-            if indices.numel():
-                aa = a.expand_as(products).reshape(-1, 3)
-                bb = b.expand_as(products).reshape(-1, 3)
-                tt = (tail.expand_as(products).reshape(-1, 3)
-                      if right_tail is not None else None)
-                flat = recovered.reshape(-1).clone()
-                for ids in indices.split(4096):
-                    av = aa.index_select(0, ids)
-                    bv = bb.index_select(0, ids)
-                    if tt is not None:
-                        tv = tt.index_select(0, ids)
-                        av = torch.cat((av, av), dim=-1)
-                        bv = torch.cat((bv, tv), dim=-1)
-                    flat.index_copy_(0, ids, _exact_six_product_sum(av, bv))
-                recovered = flat.reshape_as(recovered)
-            selected = selected | exact_rows
+                finite_inputs = finite_inputs & torch.isfinite(tail).all(-1)
+
+            # Every bounded, wide or tail-only recovery in the previous
+            # dense implementation required finite_mixed or tiny_risk.
+            # Keep finite_mixed even with an invalid tail: the original
+            # high-word-only branch could still apply in that case.
+            candidates = finite_mixed | (finite_inputs & tiny_risk)
+            ids = candidates.reshape(-1).nonzero(as_tuple=True)[0]
+            if not ids.numel():
+                return ordinary
+
+            # Only the unavoidable ordinary values and screening masks
+            # are full-prefix tensors. TwoProduct/TwoSum, their low words,
+            # and integer limbs are bounded by the original 4096-row
+            # exceptional-workspace granularity.
+            shape = products.shape
+            flat_products = products.reshape(-1, 3)
+            flat_ordinary = ordinary.reshape(-1)
+            mixed_flat = finite_mixed.reshape(-1)
+            finite_flat = finite_inputs.reshape(-1)
+            tiny_flat = tiny_risk.reshape(-1)
+            corrected = flat_ordinary.clone()
+            exact_mask = torch.empty_like(ids, dtype=torch.bool)
+            for start in range(0, ids.numel(), 4096):
+                block = ids[start:start + 4096]
+                av = _dot_candidate_rows(a, block, shape)
+                bv = _dot_candidate_rows(b, block, shape)
+                tv = (_dot_candidate_rows(tail, block, shape)
+                      if tail is not None else None)
+                values, exact = _recover_spatial_dot_candidates(
+                    av, bv, flat_products.index_select(0, block),
+                    flat_ordinary.index_select(0, block),
+                    mixed_flat.index_select(0, block),
+                    finite_flat.index_select(0, block),
+                    tiny_flat.index_select(0, block), tv)
+                corrected.index_copy_(0, block, values)
+                exact_mask[start:start + block.numel()] = exact
+
+            # At most one more compaction for all exact rows, rather
+            # than a data-dependent host synchronization per block.
+            exact_ids = ids.index_select(
+                0, exact_mask.nonzero(as_tuple=True)[0])
+            for block in exact_ids.split(4096):
+                if not block.numel():
+                    continue
+                av = _dot_candidate_rows(a, block, shape)
+                bv = _dot_candidate_rows(b, block, shape)
+                if tail is not None:
+                    tv = _dot_candidate_rows(tail, block, shape)
+                    av = torch.cat((av, av), dim=-1)
+                    bv = torch.cat((bv, tv), dim=-1)
+                corrected.index_copy_(0, block, _exact_six_product_sum(av, bv))
+            corrected = corrected.reshape_as(ordinary)
         if torch.is_grad_enabled() and ordinary.requires_grad:
-            return _SpatialDotValue.apply(ordinary, recovered, selected)
-        return torch.where(selected, recovered, ordinary)
+            return _SpatialDotValue.apply(ordinary, corrected)
+        return corrected
+
 
 def _cross_value(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     """Three-dimensional FP32 cross product with close determinants repaired.
