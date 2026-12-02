@@ -130,7 +130,8 @@ def _spatial_edge_delta(qpos, kpos, active, key_mask):
 
 def _spatial_edge_features(qpos, kpos, active, key_mask, *,
                            distance: torch.Tensor | None = None,
-                           mirror: _AttentionMirroredChunk | None = None) -> _AttentionPairChunk:
+                           mirror: _AttentionMirroredChunk | None = None,
+                           static: bool = False) -> _AttentionPairChunk:
     """Original edge descriptor; caller supplies FP32 positions/context.
 
     A distance-only cache is valid exclusively for the exact same static
@@ -139,17 +140,41 @@ def _spatial_edge_features(qpos, kpos, active, key_mask, *,
     The mirrored path similarly reuses only scalar distances from the
     reverse edges of already cached static query rows.
     """
-    delta, pair_valid = _spatial_edge_delta(qpos, kpos, active, key_mask)
+    # A cache-owned descriptor (including preparation of a full row) has
+    # static coordinates. Construct its directed displacement in the FINAL
+    # contiguous four-channel allocation. The three-channel view is never
+    # returned or retained separately; both the subtraction and the
+    # padding mask write it in place. This removes a full delta allocation,
+    # its masked copy, and the delta copy into the final descriptor.
+    #
+    # The out= operation is deliberately confined to the static cache
+    # path. Ordinary streamed/live geometry retains its original graph,
+    # including differentiable coordinates with a frozen attention block.
+    direct = ((static or distance is not None or mirror is not None)
+              and not qpos.requires_grad and not kpos.requires_grad)
+    features = None
+    if direct:
+        pair_valid = active[:, :, None] & key_mask[:, None, :]
+        features = qpos.new_empty((*pair_valid.shape, 4))
+        delta = features[..., :3]
+        torch.sub(qpos[:, :, None, :], kpos[:, None, :, :], out=delta)
+        delta.masked_fill_(~pair_valid[..., None], 0)
+    else:
+        delta, pair_valid = _spatial_edge_delta(qpos, kpos, active, key_mask)
     if mirror is None:
         dist = spatial_norm(delta, keepdim=True) if distance is None else distance
-        return _AttentionPairChunk(torch.cat((delta, dist), dim=-1), pair_valid)
+        if features is None:
+            features = torch.cat((delta, dist), dim=-1)
+        else:
+            features[..., 3:4].copy_(dist)
+        return _AttentionPairChunk(features, pair_valid)
     # Only the scalar distance is symmetric. Reconstruct the original
     # directed delta and real-edge mask above; never negate/reuse a full
-    # descriptor or reuse learned bias. Write directly into the contiguous
-    # four-channel descriptor to avoid an extra full distance temporary.
-    # This branch is reachable only for static, same-set coordinates.
-    features = delta.new_empty((*delta.shape[:-1], 4))
-    features[..., :3].copy_(delta)
+    # descriptor or reuse learned bias. Write each distance interval into
+    # its final channel rather than materializing a separate full row.
+    if features is None:
+        features = delta.new_empty((*delta.shape[:-1], 4))
+        features[..., :3].copy_(delta)
     for segment in mirror.segments:
         if segment.rows is None:
             dist = spatial_norm(
@@ -365,8 +390,8 @@ def _prepare_static_attention_pairs(layout: AttentionKeyLayout, key_mask, *,
                 mirror = _preparation_mirror(chunks, count, query_chunk, start, end)
                 args = (positions[:, start:end], positions,
                         key_mask[:, start:end], key_mask)
-                chunks[index] = (_spatial_edge_features(*args) if mirror is None
-                                 else _spatial_edge_features(*args, mirror=mirror))
+                chunks[index] = _spatial_edge_features(
+                    *args, mirror=mirror, static=True)
                 remaining -= bytes_needed
         compact_count = _compact_distance_count(
             chunks, batch, count, query_chunk, remaining)

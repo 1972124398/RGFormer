@@ -1,6 +1,38 @@
-# RGFormer 施工证据 · v4.1.172 / EC-172
+# RGFormer 施工证据 · v4.1.173 / EC-173
 
-本文件记录现行施工证据及关键历史实测。EC-171 及更早记录保留；历史缓存策略描述以各轮当时实现为准。
+本文件记录现行施工证据及关键历史实测。EC-172 及更早记录保留；历史缓存策略描述以各轮当时实现为准。
+
+## EC-173 · Encoder 静态 Attention 描述符最终存储直接构造
+
+**状态：** 生产局部资源优化完成。输入基线 v4.1.172 / Git `4e469a15eb8476fb445648a7d61386ca57ec4edb`，输入 ZIP SHA256 `c8abbaca032c602d3231d86b7111822e5ba8db240ae22c58c83af7fc1b1eb417`。本轮自主选择实际存在的静态描述符重复分配及复制，不改变数学定义或声称存在已证实的真实数据学习缺陷。
+
+### 生产实现
+
+依据 DESIGN §3.3 / §8.3 / §9.2，EC-173 将静态 Attention 已缓存/镜像距离路径及完整缓存构建中的有向 Δxyz 直接写入最终连续 FP32 四通道描述符的前三通道视图，使用 out= 减法与原地有效边屏蔽，距离写入第四通道；不再分配独立三通道位移及其 masked copy，也不再拼接/复制独立位移。仅由现有静态缓存构建或距离/镜像消费入口启用，且 query/key 坐标均不需要反向梯度；普通流式/live 坐标保持原可微构造。保留 EC-167–172 缓存选择、1 MiB 单集合 backing storage 预算、原 FP32 有向位移/稳定范数、真实边 mask、全 key SDPA、独立 learned bias/Q/K/V、原生 autocast、Dropout/DropPath、两类非重入 checkpoint 与 RNG。无模型参数、配置、持久状态或文件字段变化。实际默认 Fine 局部 B=1 Q=128 K=1024 的已缓存距离消费（不含距离准备、MLP/SDPA、整网），CPU profiler 的正 self_cpu_memory_usage 累计分配 5505024→2359296 B，减少3145728 B（3 MiB）；四通道输出2048 KiB及 mask 逐位一致，cache storage 不变。全/镜像缓存在计算范数时读取步长4的前三通道视图；局部累计分配减少不等于 allocator 峰值或实际吞吐改善，尤其完整新建描述符会在范数归约前分配第四通道，目标布局代价待测。22项既有相关 CPU 回归（13.270秒）及新增1项专项（0.020秒）分别通过，共23项，0失败/错误；目标 Windows/CUDA BF16、真实工业数据及全部累计待验集中完成。
+
+- `rgformer/attention.py`：`_spatial_edge_features` 增加私有 `static` 提示，完整静态缓存准备显式传入；已有独立距离或镜像消费也可直接构造。静态条件仍检查 query/key `requires_grad`，不以 detach 获取资格。分配独立连续 `[B,Q,K,4]` FP32 descriptor 后，`torch.sub(...,out=features[...,:3])` 直接计算原方向坐标差，`masked_fill_` 按真实边 mask 清零；完整/普通距离写入第四通道，镜像/紧凑距离使用原来源视图、分段范数与 copy。不会向真实坐标、缓存距离或原 mask 写入。未启用或 live 路径维持原 `_spatial_edge_delta` 和 `torch.cat`；不改距离缓存准备或选型、原始分块及逐层偏置。最终输出为原连续四通道布局，只有内部 norm 输入视图的边 stride 可能从3变4。
+- 新增 `tests.observation_encoder.TestSpatialAttention.test_static_descriptor_writes_final_storage_without_delta_copy`：通过现有完整、普通距离、镜像空缺、紧凑含短尾的真实缓存策略，确认减法 out 与最终 descriptor 的 backing storage 相同，不调用原独立位移构造；核查 FP32 int32 位模式、signed zero、次正规/宽尺度、重复点、NaN padding、全空样本、真实边 mask、连续性及实际 storage；CPU BF16 autocast 与 inference_mode；显式静态提示也不能让 live 坐标使用 out=，query/key VJP 与流式原路径相同。
+- CPU 局部实测：用上传源文件的 EC-172 原函数与当前函数，固定同一已准备的 `[1,128,1024,1]` 距离张量及同一位置/mask，CPU profiler `profile_memory=True`，对 `prof.events()` 的正 `self_cpu_memory_usage` 求和。EC-172 `aten::sub` 1572864 B、mask 后独立存储 `aten::empty` 1572864 B、`aten::cat` 2097152 B；EC-173 `aten::sub` 0 B、最终 `aten::empty` 2097152 B，无独立 clone/cat。两版其余真实边 mask 等分配计入总量。
+
+| 已缓存距离消费，B=1 Q=128 K=1024 | EC-172 | EC-173 |
+| --- | ---: | ---: |
+| 正 self CPU 分配字节累计 | 5505024 | 2359296 |
+| 最终 FP32 descriptor backing storage | 2097152 | 2097152 |
+| 减少的独立位移分配 | — | 3145728 |
+
+该局部证据不是 CPU allocator 实际峰值、CUDA profiler、整网显存或吞吐；测量不含缓存准备及后续 learned bias/SDPA。两版 descriptor FP32 位模式和 mask 完全一致。完整新建/镜像未覆盖距离的 norm 输入布局发生变化，存在非连续读取、kernel 行为和额外第四通道早分配的权衡，目标设备待验。未改变正式 eager 后端，不新增训练/推理 API。
+
+### 实际 CPU 功能证据
+
+Python 3.13.5 / PyTorch 2.10.0+cpu，CUDA unavailable；OMP/MKL threads=1。先对原22项相关 unittest 实际运行（13.270秒，退出0）；新增专项单独实际运行（0.020秒，退出0）。合计23项通过，未把两次执行称作单次全量回归。CPU profiler 独立对照退出0。环境内置 spreadsheet warmup 警告非工程依赖。
+
+- 原22项：`python -m unittest -v tests.observation_encoder.TestSpatialAttention tests.observation_encoder.TestObservationHierarchy.test_encoder_stage_compact_static_distance_suffix_with_checkpoint tests.observation_encoder.TestObservationHierarchy.test_encoder_stage_mixed_static_distance_chunks_with_checkpoint tests.observation_encoder.TestObservationHierarchy.test_encoder_stage_partial_attention_pairs_with_checkpoint tests.observation_encoder.TestObservationHierarchy.test_encoder_static_attention_pair_geometry_reuse tests.observation_encoder.TestObservationHierarchy.test_encoder_attention_layout_reuse_real_hierarchy tests.observation_encoder.TestObservationHierarchy.test_encoder_attention_layout_live_coordinates_and_isolation`（新增测试写入前）。
+- 新增专项：`python -m unittest -v tests.observation_encoder.TestSpatialAttention.test_static_descriptor_writes_final_storage_without_delta_copy`。
+
+### 未完成验收
+
+目标 Windows/Python3.11/CUDA BF16 不可用；完整 `test_core`、完整 observation_encoder、training_engine、训练部署 CLI、真实数据、正常 EOS 与 P5 未重跑/未验。实际设备 stride=4 输出/输入内核、FP32 norm/FTZ、缓存预算和总 allocator 峰值、真实前后向/推理吞吐及全部历史有效待验统一保留至 DEFERRED_VALIDATION.md，按 README §7 / DESIGN §11.2 验证。不要求用户本轮分散验证。
+
 
 ## EC-172 · Encoder 静态同集合 Attention 缓存构建阶段反向边距离复用
 

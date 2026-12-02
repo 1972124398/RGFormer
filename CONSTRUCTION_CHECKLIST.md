@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和历史勾选状态保留；[x] 仅代表条目明确描述的既有测试范围，绝不意味着目标 GPU 或真实数据验收完成。EC-01 至 EC-171 的既有功能与专项测试保持，EC-172 追加缓存构建阶段反向边距离复用及前后向对照。专项尚待验证事项集中在 DEFERRED_VALIDATION.md，关键历史证据及最新 EC-172 记录见 CONSTRUCTION_REPORT.md。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和历史勾选状态保留；[x] 仅代表条目明确描述的既有测试范围，绝不意味着目标 GPU 或真实数据验收完成。EC-01 至 EC-172 的既有功能与专项测试保持，EC-173 追加静态描述符最终存储直接构造及前后向对照。专项尚待验证事项集中在 DEFERRED_VALIDATION.md，关键历史证据及最新 EC-173 记录见 CONSTRUCTION_REPORT.md。
 
 ## P0 · 数据与基础接口
 
@@ -330,3 +330,6 @@ EC-91 整理版不取消任何未完成的验收条款。统一用户验证顺�
 - [ ] EC-171：目标 Windows/CUDA BF16、实际设备 FP32 norm 位模式/FTZ、双侧读写与 allocator 峰值、实际吞吐、真实工业学习和全部累计待验。
 - [x] EC-172：完整/普通距离/紧凑缓存构建阶段的反向距离复用、原槽位与预算/真实 storage、短尾与空缺、超过8块回退、FP32 位模式、全空及 NaN padding、极宽和次正规坐标、独立 learned bias、FP32/CPU BF16、两类 checkpoint、VJP 与 RNG；22项相关 CPU 测试通过。实际默认 Fine 几何缓存构建范数向量262144→245760；三层全完整缓存200→128，缓存字节均不变。
 - [ ] EC-172：目标 Windows/CUDA BF16、FP32 norm 位模式及 FTZ、分段 copy/allocator/实际吞吐、整网真实学习及全部累计待验。
+
+- [x] EC-173：完整缓存准备及普通距离/镜像/紧凑消费直接写最终 FP32 描述符、原真实边 mask、实际 backing storage、位模式、宽/极小坐标、空样本和 padding、live VJP、FP32/CPU BF16、inference_mode、原两类 checkpoint 与 RNG；23项相关 CPU 测试分两次通过。默认 Fine 局部已缓存距离消费正 self CPU 分配累计5505024→2359296 B，最终输出存储保持。
+- [ ] EC-173：目标 Windows/CUDA BF16、非连续 stride=4 写入及 norm、实际 FTZ/allocator/吞吐、整网真实数据学习及全部累计待验。

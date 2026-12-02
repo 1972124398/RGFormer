@@ -1,9 +1,9 @@
-RGFormer v4.1.172 / EC-172 · 本轮施工交付记录
+RGFormer v4.1.173 / EC-173 · 本轮施工交付记录
 
-输入包：057-64e6af84-4caf-4d8c-bb48-3bf2a5065bab-RGFormer_Construction_171_v4.1.171.zip
-输入 SHA256：cf48185284434f090f8e84857d662b2acd737505a4f20087224bb5ca98e35ac8
-输入 Git HEAD：113832fb02b55a17bb7adc74b79a7a4091fb7333
-本轮：EC-172 · Encoder 静态同集合 Attention 缓存构建阶段反向边距离复用
-依据 DESIGN §3.3 / §8.3 / §9.2，EC-172 将 EC-169–171 的静态同集合反向边距离复用前移到完整描述符及普通 FP32 距离缓存的构建阶段。缓存构建按原两级优先级、预算和 query_chunk 选择同样的槽位；在不超过8个原查询块时，已建立的完整或普通距离行（包括独立完整短尾）为后续块提供反向距离视图，缺失区间才调用原稳定 spatial_norm。完整块仍按原方向生成 Δxyz 及真实边 mask，普通距离块仅对缺失区间构造位移，直接写入独立连续 FP32 距离张量。无来源、超过8块、live 坐标、异源集合保留原有路径，EC-171 紧凑矩形和消费策略不变。不新增模型参数、持久状态、配置或文件字段，不修改学习型 bias、独立 Q/K/V、全 key SDPA、原生 autocast、Dropout/DropPath、checkpoint 和跨步梯度。单集合 backing storage 预算仍为1 MiB，新增路径不改变缓存类型、覆盖或实际保留字节。真实三层 EncoderStage B=2、M=10、Q=3 下，全完整缓存的前向及含重放范数向量均200→128（3400 B）；EC-171 紧凑策略134→128（1576 B），原普通混合策略前向194→164、含重放248→218（1600 B）。默认 Fine 的实际静态几何缓存构建 B=1、M=1024、Q=128、1 MiB 普通距离两行，范数向量262144→245760，缓存字节不变。FP32/CPU BF16 前向、梯度、RNG、真实 backing storage 和极端坐标的 FP32 位模式对照通过。直接相关22项 CPU 测试全部通过（12.124秒，0失败、0错误）；目标 Windows/CUDA BF16、真实数据与全部旧待验统一完成。
-本轮未重跑完整 test_core、observation_encoder 整模块、training_engine/CLI；目标 CUDA、Windows 和真实工业数据库不可用。未宣称目标性能或真实学习通过；全部历史待验保留。
-VERSION / rgformer.__version__ 更新为4.1.172。原正式设计/数据/整体施工规范、正式/smoke YAML、依赖、人工样例及输入 Git 历史保留。详情见 CONSTRUCTION_REPORT.md、DEFERRED_VALIDATION.md。
+输入包：058-71745434-83da-4574-b0a4-8e6ab8eb31f3-RGFormer_Construction_172_v4.1.172.zip
+输入 SHA256：c8abbaca032c602d3231d86b7111822e5ba8db240ae22c58c83af7fc1b1eb417
+输入 Git HEAD：4e469a15eb8476fb445648a7d61386ca57ec4edb
+本轮：EC-173 · Encoder 静态 Attention 描述符最终存储直接构造
+依据 DESIGN §3.3 / §8.3 / §9.2，EC-173 将静态 Attention 已缓存/镜像距离路径及完整缓存构建中的有向 Δxyz 直接写入最终连续 FP32 四通道描述符的前三通道视图，使用 out= 减法与原地有效边屏蔽，距离写入第四通道；不再分配独立三通道位移及其 masked copy，也不再拼接/复制独立位移。仅由现有静态缓存构建或距离/镜像消费入口启用，且 query/key 坐标均不需要反向梯度；普通流式/live 坐标保持原可微构造。保留 EC-167–172 缓存选择、1 MiB 单集合 backing storage 预算、原 FP32 有向位移/稳定范数、真实边 mask、全 key SDPA、独立 learned bias/Q/K/V、原生 autocast、Dropout/DropPath、两类非重入 checkpoint 与 RNG。无模型参数、配置、持久状态或文件字段变化。实际默认 Fine 局部 B=1 Q=128 K=1024 的已缓存距离消费（不含距离准备、MLP/SDPA、整网），CPU profiler 的正 self_cpu_memory_usage 累计分配 5505024→2359296 B，减少3145728 B（3 MiB）；四通道输出2048 KiB及 mask 逐位一致，cache storage 不变。全/镜像缓存在计算范数时读取步长4的前三通道视图；局部累计分配减少不等于 allocator 峰值或实际吞吐改善，尤其完整新建描述符会在范数归约前分配第四通道，目标布局代价待测。22项既有相关 CPU 回归（13.270秒）及新增1项专项（0.020秒）分别通过，共23项，0失败/错误；目标 Windows/CUDA BF16、真实工业数据及全部累计待验集中完成。
+本轮未重跑完整 test_core、observation_encoder 整模块、training_engine/CLI；无 Windows/CUDA BF16 和真实工业数据库。未宣称目标性能、峰值或真实学习通过；全部历史有效待验保留。
+VERSION / rgformer.__version__ 更新为4.1.173。原正式设计/数据/整体施工规范、正式/smoke YAML、依赖、人工样例及输入 Git 历史保留。详情见 CONSTRUCTION_REPORT.md、DEFERRED_VALIDATION.md。

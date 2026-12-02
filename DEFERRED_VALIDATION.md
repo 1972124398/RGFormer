@@ -1,10 +1,10 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.172 / EC-172。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.173 / EC-173。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-本轮新增 EC-172 Encoder 静态同集合 Attention 缓存构建阶段反向边距离复用及相关专项，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
+本轮新增 EC-173 Encoder 静态 Attention 描述符最终存储直接构造及相关专项，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -1040,3 +1040,9 @@ py -3.11 diagnose.py infer --checkpoint model.pt --input scan.txt --timeout-seco
 - [ ] 目标 Windows/Python3.11/CUDA BF16 实际执行 `tests.observation_encoder.TestSpatialAttention.test_dense_cache_preparation_reuses_reverse_edges_without_storage_change`、扩展的 `tests.observation_encoder.TestObservationHierarchy.test_encoder_stage_mixed_static_distance_chunks_with_checkpoint` 及此前空间 Attention、Encoder、双记忆和正式 N+1 相关回归的目标设备等价场景。核查构建阶段的全完整、普通距离、两端完整短尾、紧凑策略、>8块及无源回退，FP32 位模式/FTZ（宽范围、次正规、signed zero、重复点、NaN padding、全空样本）、方向位移和真实 mask、全 key SDPA、独立 learned bias、live/异源隔离、autocast、RNG、VJP 和两类 checkpoint。CPU 22项通过不替代目标设备。
 - [ ] 目标默认及合法不同 B、M、Q，量测缓存构建中的镜像视图/转置复制、真实 backing storage、临时 delta/norm 工作区、kernel 启动、总 allocator 峰值、整网实际吞吐。默认 Fine 局部两普通距离行的计算向量262144→245760且保留1048576 B不变；三层全完整200→128且保留3400 B不变。只代表当前 CPU 工作量，不保证整网加速或峰值下降。
 - [ ] 保留 EC-01 至 EC-171 全部有效待验；完整 test_core、observation_encoder/training_engine、训练部署 CLI、真实 TensorBoard/第三方 PLY、Windows/CUDA、真实工业数据、正常 EOS、P5 与默认容量资源/学习按 README §7 / DESIGN §11.2 最后统一验收。
+
+## EC-173 · Encoder 静态 Attention 描述符最终存储直接构造
+
+- [ ] 目标 Windows/Python3.11/CUDA BF16 执行 `tests.observation_encoder.TestSpatialAttention.test_static_descriptor_writes_final_storage_without_delta_copy` 的实际设备等价场景及原空间 Attention、Encoder、双记忆与正式 N+1 相关回归。核查 static 缓存构建及普通/镜像/紧凑消费的 out= 与原地屏蔽、全部原缓存选择和预算、方向 Δxyz/真实边 mask、FP32 norm 位模式/FTZ（宽范围、次正规、signed zero、重复点、NaN padding、全空样本），stride=4 写入/读取、独立 learned bias、异源及 live 坐标 VJP、原生 autocast、Dropout/DropPath/RNG、两类 checkpoint 与 inference_mode。CPU 23项分组通过不替代目标设备。
+- [ ] 目标默认 B=1、M=1024/384/128、Q=128 和合法改配批量/容量/分块，量测实际 out= 内核、分段范数/转置 copy、临时工作区、各集合生命周期、总 allocator 峰值与真实整网前后向/推理吞吐。默认 Fine CPU 局部已缓存距离消费正 self_cpu_memory_usage 累计5505024→2359296 B（未含准备及 MLP/SDPA），非 CUDA/峰值/整网实测。尤其完整新建描述符在范数前已分配第四通道，不能保证所有路径峰值下降；实际 stride 与算子后端代价待测。
+- [ ] 保留 EC-01 至 EC-172 全部有效待验；完整 test_core、observation_encoder/training_engine、训练部署 CLI、真实 TensorBoard/第三方 PLY、Windows/CUDA、真实工业数据、正常 EOS、P5 与默认容量资源/学习按 README §7 / DESIGN §11.2 最后统一验收。

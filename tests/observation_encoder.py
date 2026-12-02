@@ -1002,6 +1002,90 @@ class TestSpatialAttention(unittest.TestCase):
                 self.assertEqual(new_bytes, old_bytes)
                 self.assertLessEqual(new_bytes, budget)
 
+    def test_static_descriptor_writes_final_storage_without_delta_copy(self):
+        from contextlib import nullcontext
+        from rgformer import attention
+
+        # Cache types are the existing production policies, not synthetic
+        # alternate descriptors. Exercise a full cache, ordinary distances,
+        # a mirrored hole, and compact rectangles with a full short tail.
+        torch.manual_seed(17301)
+        xyz = torch.randn(2, 10, 3)
+        tiny = torch.nextafter(torch.tensor(0.), torch.tensor(1.))
+        xyz[0, :6] = torch.tensor([
+            [0., -0., 0.], [tiny, -tiny, 0.],
+            [1e30, -1e30, 1e30], [-1e30, 1e30, -1e30],
+            [0., -0., 0.], [tiny, tiny, 0.],
+        ])
+        mask = torch.tensor([[True, True, True, True, True, True, False,
+                              True, False, True], [False] * 10])
+        xyz[~mask] = float("nan")
+        full = attention._AttentionPairChunk
+        dense = attention._AttentionDistanceChunk
+        mirrored = attention._AttentionMirroredChunk
+        builder = attention._spatial_edge_features
+        sub = torch.sub
+        for inference in (False, True):
+            with (torch.inference_mode() if inference else nullcontext(),
+                  torch.autocast("cpu", dtype=torch.bfloat16)):
+                layout = attention.prepare_attention_keys(xyz, mask, spatial_bias=True)
+                positions = layout.positions
+                for budget, compact in ((3400, True), (1600, False), (1600, True)):
+                    policy = (nullcontext() if compact else
+                              patch.object(attention, "_compact_distance_count", return_value=0))
+                    with (policy, patch.object(attention, "_STATIC_ATTENTION_PAIR_BYTES", budget)):
+                        bank = attention._prepare_static_attention_pairs(
+                            layout, mask, query_chunk=3)
+                    for start in range(0, 10, 3):
+                        end = min(start + 3, 10)
+                        args = (positions[:, start:end], positions,
+                                mask[:, start:end], mask)
+                        with attention.fp32(positions):
+                            expected = builder(*args)
+                            prepared = attention._prepared_static_chunk(bank, start, end)
+                            if isinstance(prepared, full):
+                                kwargs = {"static": True}
+                            elif isinstance(prepared, dense):
+                                kwargs = {"distance": prepared.distance}
+                            else:
+                                self.assertIsInstance(prepared, mirrored)
+                                kwargs = {"mirror": prepared}
+                            # The displacement is produced directly into the
+                            # final storage, not a standalone temporary.
+                            with (patch.object(attention, "_spatial_edge_delta",
+                                               side_effect=AssertionError("standalone delta")),
+                                  patch.object(torch, "sub", wraps=sub) as subtract):
+                                actual = builder(*args, **kwargs)
+                            subtract.assert_called_once()
+                            delta = subtract.call_args.kwargs["out"]
+                            self.assertEqual(delta.untyped_storage().data_ptr(),
+                                             actual.features.untyped_storage().data_ptr())
+                            self.assertEqual(delta.shape[-1], 3)
+                            self.assertEqual(delta.stride(-2), 4)
+                            self.assertTrue(actual.features.is_contiguous())
+                            self.assertEqual(actual.features.untyped_storage().nbytes(),
+                                             actual.features.numel() * 4)
+                            self.assertTrue(torch.equal(expected.features.view(torch.int32),
+                                                        actual.features.view(torch.int32)))
+                            self.assertTrue(torch.equal(expected.valid, actual.valid))
+                            if isinstance(prepared, full):
+                                self.assertTrue(torch.equal(actual.features.view(torch.int32),
+                                                            prepared.features.view(torch.int32)))
+        # Even an explicit static hint cannot send live coordinates through
+        # an out= operation. Compare their full directed geometry VJP.
+        q = torch.randn(2, 3, 3, requires_grad=True)
+        k = torch.randn(2, 5, 3, requires_grad=True)
+        qm, km = mask[:, :3], mask[:, :5]
+        upstream = torch.randn(2, 3, 5, 4)
+        reference = builder(q, k, qm, km)
+        ref_grads = torch.autograd.grad((reference.features * upstream).sum(), (q, k))
+        with patch.object(torch, "sub", side_effect=AssertionError("static out= on live xyz")):
+            live = builder(q, k, qm, km, static=True)
+        self.assertTrue(torch.equal(live.features, reference.features))
+        grads = torch.autograd.grad((live.features * upstream).sum(), (q, k))
+        for actual, expected in zip(grads, ref_grads):
+            self.assertTrue(torch.equal(actual, expected))
+
     def test_static_distance_chunks_exact_storage_identity_and_fallback(self):
         from rgformer import attention
 
