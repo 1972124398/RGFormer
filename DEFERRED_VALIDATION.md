@@ -1,10 +1,10 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.133 / EC-133。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.134 / EC-134。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-本轮仅新增 EC-133 的 CPU 定向、相关回归及局部时间证据，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
+本轮仅新增 EC-134 的 CPU 定向及完整监督模块回归证据，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -798,3 +798,9 @@ py -3.11 diagnose.py infer --checkpoint model.pt --input scan.txt --timeout-seco
 - 目标 Windows/Python 3.11/CUDA BF16 随 `tests.incremental_decoder`、`test_core` 与 README §7 统一运行原普通/近抵消/中心低字/宽跨度/次正规路径，尤其非连续广播 gather、动态候选索引、块间原行号回写、GPU 位模式/FTZ、原完整梯度与非重入 checkpoint。CPU 新增2项及相关23项已通过；不是目标设备验收。
 - 实际长历史的候选分布、零候选与密集候选、短前缀/多块、`nonzero` 的一次/两次 host-device 同步、动态索引、FP32 工作区及 allocator 峰值/实际整网训练与生成吞吐统一实测。4096仅约束单补偿工作块，不是整网峰值或板数限制；短前缀 CPU 个别场景略慢，未承诺 GPU 加速。
 - EC-01 至 EC-132 所有既有待验（目标 CUDA/Windows、完整模块与全量回归、真实 TensorBoard、第三方 PLY、真实工业数据、P5 学习/正常 EOS 和默认容量资源）继续保留。无需用户本轮单独验证。
+
+## EC-134 · 平衡 EOS BCE 极小组归约与阶段权重范围保护
+
+- Linux CPU 新增2项通过；完整 `tests.set_supervision` 41项（40通过、1目标 CUDA BF16 跳过、0失败/错误，12.777秒）。目标 Windows/Python3.11/CUDA BF16 统一执行 `py -3.11 -m unittest -v tests.set_supervision tests.training_engine`，重点 `test_balanced_eos_joint_tail_and_stage_weight`、`test_real_weighted_eos_tail_reaches_training_loss` 及既有真实 CUDA BF16；后一新增测试的真实网络校准当前为 CPU FP32/BF16，目标设备需用实际 CUDA 存储 logits、正式训练 loss 与 VJP 作相同独立参考核对。
+- 检查 `frexp/ldexp/exp` 的目标设备、次正规及 FTZ 行为、极小 ADD/EOS 平衡组均值、有效阶段权重恢复、真零和非有限传播；仅全部有限负尾且原未加权/加权值处于风险带时恢复，不宣称全域正确舍入或已解决任意极小系数梯度、Plate loss、混合尺度/近中点问题。若原生后端冲刷，明确失败阶段，不伪造有限结果、不降正式精度。
+- 实测普通路径中性候选计算、局部指数归约/数值选择及真实长序列资源、日志语义（舍入后的未加权 metric 可能为0而真实加权项非零）、实际训练学习与正常 EOS。未测本轮开销，不承诺速度或学习收益。原 EC-01 至 EC-133 全部待验、完整 test_core/CLI、真实 TensorBoard/第三方 PLY、真实工业数据、默认容量及 P5 按 README §7 / DESIGN §11.2 集中实测，无需本轮用户单独验证。

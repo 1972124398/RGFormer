@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+import math
 from typing import NamedTuple
 
 import numpy as np
@@ -778,11 +779,86 @@ def _eos_vector(eos_logits: Sequence[torch.Tensor]) -> torch.Tensor:
     return torch.stack([x.float().reshape(()) for x in eos_logits])
 
 
+class _BalancedEOSValue(torch.autograd.Function):
+    """Select a repaired FP32 value without changing the live BCE VJP.
+
+    The ordinary graph already has the analytic, range-protected Softplus
+    derivative (including upstream loss weights) and equal group weights.
+    The recovery is purely a forward rounding operation, not a new loss.
+    """
+
+    @staticmethod
+    def forward(ctx, live, value):
+        return value
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        return grad_output, None
+
+
+def _eos_tail_value(mantissa, exponent, weight):
+    # Use the same stored FP32 scalar as native tensor multiplication.
+    # Restore the physical exponent only after the group mean and weight.
+    # Splitting ldexp keeps its powers of two in the normal FP32 range
+    # whenever the final result can be represented, including subnormals.
+    wm, we = math.frexp(float(np.float32(weight)))
+    exponent = exponent + we
+    outer = exponent.clamp(-126, 126)
+    return torch.ldexp(torch.ldexp(mantissa * wm, exponent - outer), outer)
+
+
+def _balanced_eos_values(logits: torch.Tensor, weight: float = 1.0):
+    """Detached unweighted metric and live weighted balanced BCE.
+
+    Preserve the ordinary FP32 path. If *all* signed BCE logits are in
+    the negative tail and the unweighted or weighted value is near the
+    subnormal range, do not separately round the ADD mean, terminal half,
+    and stage-scaled result at the physical underflow boundary.
+
+    For x < -80, softplus(x) differs from exp(x) by far less than FP32
+    relative precision. With p = max(x), factor out exp(p) and compute
+    the balanced mean of exp(x-p). Keep exp(p) in binary working units
+    using exp(p/4) and its mantissa/exponent. The unweighted and weighted
+    results are restored independently, not by weighting a rounded metric.
+    No FP64 device computation, scalar synchronization, or saved recovery
+    intermediates are needed. The original live analytic VJP is retained.
+    """
+    # Half weights before adding protect the ordinary wide finite range.
+    ordinary = (0.5 * _mean_nonnegative(fp32_softplus(logits[:-1]), 0)
+                + 0.5 * fp32_softplus(-logits[-1]))
+    live = ordinary if weight == 1.0 else ordinary * weight
+    with torch.no_grad():
+        signed = torch.cat((logits[:-1], -logits[-1:]))
+        peak = signed.amax()
+        finite_tail = torch.isfinite(signed).all() & (peak < -80.0)
+        band = 4.0 * torch.finfo(torch.float32).tiny
+        base_risk = finite_tail & (ordinary <= band)
+        weighted_risk = finite_tail & ((live <= band) | base_risk)
+        # Keep inactive rows neutral, including NaN/Inf. Work remains
+        # device-local; no additional host decision per training sample.
+        active = base_risk | weighted_risk
+        safe = torch.where(active, signed, -80.0)
+        peak = safe.amax()
+        relative = torch.exp(safe - peak)
+        relative_mean = 0.5 * relative[:-1].mean() + 0.5 * relative[-1]
+        m, e = torch.frexp(torch.exp(peak * 0.25))
+        m2 = m * m
+        mantissa = (m2 * m2) * relative_mean
+        exponent = e * 4
+        metric = torch.where(base_risk, _eos_tail_value(mantissa, exponent, 1.0),
+                             ordinary)
+        if weight == 1.0:
+            value = metric
+        else:
+            value = torch.where(weighted_risk,
+                                _eos_tail_value(mantissa, exponent, weight), live)
+    if torch.is_grad_enabled() and live.requires_grad:
+        value = _BalancedEOSValue.apply(live, value)
+    return metric, value
+
+
 def _balanced_eos(logits: torch.Tensor) -> torch.Tensor:
-    # Separate half weights before adding; the sum of two finite group
-    # losses may overflow even when their balanced mean is representable.
-    return (0.5 * _mean_nonnegative(fp32_softplus(logits[:-1]), 0)
-            + 0.5 * fp32_softplus(-logits[-1]))
+    return _balanced_eos_values(logits)[1]
 
 
 def balanced_eos_bce(eos_logits: Sequence[torch.Tensor]) -> torch.Tensor:
@@ -861,8 +937,8 @@ def sample_training_loss(model, points: torch.Tensor, point_mask: torch.Tensor,
             terms = match.terms
             plate_loss = _mean_nonnegative(terms.total, 0)
             logits = _eos_vector(eos_logits)
-            eos_loss = _balanced_eos(logits)
-            loss = lambda_plate * plate_loss + lambda_eos * eos_loss
+            eos_loss, weighted_eos = _balanced_eos_values(logits, lambda_eos)
+            loss = lambda_plate * plate_loss + weighted_eos
             if not bool(torch.isfinite(loss).item()):
                 raise FloatingPointError("non-finite training loss")
             if not loss.requires_grad:

@@ -1,15 +1,13 @@
-RGFormer v4.1.133 / EC-133 · 施工交付记录
+RGFormer v4.1.134 / EC-134 · 施工交付记录
 
-输入包：018-ba612f22-e798-4ebd-b9f7-089cfb25af04-RGFormer_Construction_132_v4.1.132.zip
-输入 SHA256：764d66312f68173ffc263f8137fc495342667e3b934c58d94fe4fc829e7b8407
-输入 Git HEAD：8f40931cf860db16a9de83b20c494a7a57120c4d
-本轮：EC-133 · Decoder 历史法向投影候选压缩与有界补偿工作区。
-正式技术/数据/施工规范、模型参数、监督、生成、评价及配置保持不变；工程版本递增为4.1.133。
-真实 history_relations 合成序列6个长度原/新输出逐位一致；补偿及精确整数单工作块<=4096行，保留全部历史梯度。
+输入包：019-73544e7c-95a3-48db-9a41-5bd5bef38383-RGFormer_Construction_133_v4.1.133.zip
+输入 SHA256：467efe0754e238b705718fd18f676f1fec6b43c282b3751eb1e5bb12c71b2289
+输入 Git HEAD：edc1223420ceec38281d978da8bcd4d58a22aa21
+本轮：EC-134 · 平衡 EOS BCE 极小组归约与阶段权重范围保护。
+正式技术/数据/施工规范、模型参数、监督定义、生成、评价及配置保持不变；工程版本递增为4.1.134。
+合成未加权 BCE 0→2**-149；合法1e30权重的极小 EOS 项0→约1.688912e-18；真实两板训练 loss/VJP 通过。
 Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5，CUDA available=False。
-新增2项、直接相关23项 CPU 功能测试全部通过（29.499秒，0失败/错误/跳过）。
-局部 CPU 8192、32768板前缀中位耗时分别13.032→6.233ms、44.918→23.808ms；16板1.501→1.633ms略增。非整网或 GPU 性能保证。
-未重跑完整 incremental_decoder、set_supervision、generation、test_core、实际训练或目标设备验收。
-目标设备候选压缩同步、FTZ/精度、实际工作区/allocator峰值、长历史资源集中待验。
-全部旧待验保留。v4.1.111 历史学习证据原样保留。
+新增2项通过（3.169秒），完整 tests.set_supervision 41项（40通过、1 CUDA BF16 跳过、0失败/错误，12.777秒）。
+未重跑全量 test_core、training_engine、完整 CLI、实际训练或目标设备验收。
+目标设备 FTZ、实际舍入/资源与真实学习集中待验。全部旧待验保留，v4.1.111 历史学习证据原样保留。
 详细实测及边界见 CONSTRUCTION_REPORT.md、DEFERRED_VALIDATION.md。
