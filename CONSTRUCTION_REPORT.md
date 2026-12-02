@@ -1,6 +1,31 @@
-# RGFormer 施工证据 · v4.1.148 / EC-148
+# RGFormer 施工证据 · v4.1.149 / EC-149
 
-本文件集中记录当前施工证据与关键历史实测。EC-148 的生产实现及 CPU 证据如下，EC-147 及更早记录保留。
+本文件集中记录当前施工证据与关键历史实测。EC-149 的生产实现及 CPU 证据如下，EC-148 及更早记录保留。
+
+## EC-149 · Weight EMA 正常结果的宽指数近抵消精确回退
+
+**状态：** 正式生产源码整改完成，直接相关 CPU 功能测试通过。依据 DESIGN §8.4 / §8.5，不调整既有 EMA 凸组合、FP32 影子状态或部署契约。本轮自主选择 EC-148 补偿安全检查失败的生产缺口。输入 Git `78e2ccb7dfd52ecd2535f2fedb7cd56be0ae24aa`，输入 ZIP SHA256 `539b727454ec1b12def6a04059471099cd73775082c8d0b7c510b70460e4cb42`。
+
+### 生产实现与实际缺陷
+
+- EC-149 修复正常 decay 的异号近抵消候选在既有公共指数跨度保护失败时，错误退回原舍入乘加的问题。实际 decay=2**-100*(1+2**-25)、shadow=2**100、raw=-1+2**-24 时，旧值2**-24、新值3*2**-25（约5.96046448e-8→8.94069672e-8）；当系数再含2**-48 尾项时，极远补偿项决定正常 FP32 中点的舍入方向，新结果3*2**-25+2**-47。仅对原有限近抵消候选且既有双字补偿未通过安全检查的行（以及原 EC-148 极小结果候选）复用精确 binary64 系数、FP32 端点位模式和 radix 整数归约，一次 nearest-even 写回；保留原候选带、普通路径、通过安全检查的非极小双字补偿、极小 decay 专用路径、非有限传播、状态调度与 pack。共用原候选压缩及最多4096行精确工作块，不增加设备 FP64 或持久状态。新增2项、直接相关25项 CPU 测试全部通过（5.405秒），含真实默认 EMA 多阶段网络回归。目标 Windows/CUDA、FTZ、资源、真实工业学习及累计待验统一完成。
+- `rgformer/optimization.py`：`_repair_ema_candidates` 在原非极小近抵消候选的双字补偿返回 `safe=False`（公共单位跨度过宽或恢复结果非有限）时，直接加入现有 exact 行集合；以同一 `decay` 和原始 shadow/raw 端点调用 `_exact_weight_ema_blend`，不依赖已经截断的产品、恢复值或 FP32 互补系数。候选分流仍限于原压缩工作块；按原4096行子块计算。未改共享整数内核。原正常 decay 的最宽工作区17个 radix limb，原极小 decay 最宽47个 limb；无新持久状态或全状态掩码。
+- 旧路径 `torch.where(safe, recovered, direct)` 在 unsafe 且普通结果不在极小值带内时保留 direct；复现指数80、100、126，正负方向及系数尾项。上例旧值相对精确结果约低33.3%。中点例使用实际存储 FP32 端点、实际 binary64 decay，独立 Fraction 最近邻与偶数规则确认极远项的 sticky 位；不能用 binary64 再转换 FP32 代替该参考。
+
+### 功能证据
+
+Linux CPU / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch 线程2；直接相关25项（25通过、0失败、0错误、0跳过；5.405秒）。实际执行等价于：
+
+```text
+python -m unittest -v tests.training_engine.TestOptimization tests.training_engine.TestTrainingEngine.test_real_default_decay_frozen_then_unfrozen_ema
+```
+
+新增 `test_weight_ema_wide_normal_cancellation_exact_fallback` 和 `test_weight_ema_wide_normal_cancellation_real_state`，定向2项通过（0.050秒）。独立有理数参考、正常正负残差、中点/远端 sticky、正常与极小路径分流、4100个真实精确候选跨4096边界、非连续、普通行不进入整数核、实际 WeightEMA parameter/buffer/pack、warmup/跳过/调度、整数复制、原位存储、raw 不变和独立快照。实际小容量 RGFormer 默认 decay 多阶段真实 AdamW 更新、冻结与解冻及 CPU BF16 通过。初次测试启动时新增测试代码的续行语法笔误已修复，最终运行使用当前 Python 解释器的 unittest，全部通过；无未解决的该项错误。
+
+### 边界与待验
+
+- 保留原候选带，不宣称全输入正确舍入；通过安全检查的非极小补偿与原带外普通路径均不变。不能用极端合成指数和测试结果推断真实模型发生率、学习或性能收益。原非有限值按旧路径传播，真实设备 FTZ 以及候选识别仍需实机核对。
+- 目标 Windows/Python3.11/CUDA BF16、跨设备 EMA、int64 scatter/carry、实际工作区与同步、默认容量整网、真实工业训练和正常 EOS；全量 test_core、完整 CLI 与所有既有待验保留。历史 v4.1.111 学习证据原样保留。
 
 ## EC-148 · 正常 decay 下 Weight EMA 极小凸组合的联合精确舍入
 

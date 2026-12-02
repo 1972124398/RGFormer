@@ -802,6 +802,130 @@ class TestOptimization(unittest.TestCase):
                 self.assertEqual(ema.last_update, 3)
                 self.assertTrue(torch.equal(ema.snapshot()["weight"], expected))
 
+    def test_weight_ema_wide_normal_cancellation_exact_fallback(self):
+        from rgformer import optimization as opt
+
+        # A small *normal* decay can have a coefficient correction near the
+        # main products and a complement correction >76 exponents away.
+        # The old common-unit bound rejected the whole repair, even when
+        # the first correction changed a normal residual by 50%.
+        devices = ["cpu"] + (["cuda:0"] if torch.cuda.is_available() else [])
+        for exponent, tail in (
+                (80, 2.**-25), (100, 2.**-25), (100, -2.**-25),
+                (100, 2.**-25 + 2.**-48), (126, 2.**-25)):
+            decay = 2.**-exponent * (1. + tail)
+            a = torch.tensor([2.**exponent, -2.**exponent,
+                              2.**exponent, -2.**exponent])
+            b = torch.tensor([-1. + 2.**-24, 1. - 2.**-24,
+                              -1. - 2.**-23, 1. + 2.**-23])
+            d = Fraction(decay)
+            expected = torch.tensor([
+                self._nearest_fp32_rational(d*Fraction(float(x))
+                                             +(1-d)*Fraction(float(y)))
+                for x, y in zip(a, b)], dtype=torch.float32)
+            self.assertTrue((expected.abs() > opt._EMA_TINY_RESULT_LIMIT).all())
+            # For the explicit midpoint, the distant complement is a
+            # sticky bit; rounding through a host double would lose it.
+            if tail == 2.**-25 + 2.**-48:
+                self.assertEqual(expected[0].item(), 3*2.**-25 + 2.**-47)
+                self.assertEqual(expected[1].item(), -expected[0].item())
+            # Cross the real 4096-row bound and retain strided storage.
+            # Include ordinary same-sign and opposite-sign lanes in the
+            # same compaction; they must never enter the integer kernel.
+            a = torch.cat((a, torch.tensor([1., -2., 1., -1.])))
+            b = torch.cat((b, torch.tensor([2., -3., -2., 2.])))
+            a, b = a.repeat(1025, 1).T, b.repeat(1025, 1).T
+            ordinary = torch.where(
+                torch.signbit(a) == torch.signbit(b),
+                torch.lerp(b, a, decay), a.mul(decay).add_(b, alpha=1.-decay))
+            wanted = ordinary.clone()
+            wanted[:4] = expected[:, None]
+            for device in devices:
+                with self.subTest(exponent=exponent, tail=tail, device=device):
+                    shadow, raw = a.to(device).clone(), b.to(device).clone()
+                    ptr = shadow.data_ptr()
+                    stride = shadow.stride()
+                    batches = []
+                    kernel = opt._exact_weight_ema_blend
+
+                    def exact(x, y, coefficient):
+                        batches.append(x.numel())
+                        self.assertEqual(coefficient, decay)
+                        return kernel(x, y, coefficient)
+
+                    with patch.object(opt, "_exact_weight_ema_blend",
+                                      side_effect=exact):
+                        opt._blend_weight_ema_(shadow, raw, decay)
+                    self.assertEqual(sum(batches), 4100)
+                    self.assertGreater(len(batches), 1)
+                    self.assertLessEqual(max(batches), opt._EMA_SMALL_DECAY_CHUNK)
+                    self.assertEqual(shadow.data_ptr(), ptr)
+                    self.assertEqual(shadow.stride(), stride)
+                    self.assertTrue(torch.equal(shadow.cpu().view(torch.int32),
+                                                wanted.view(torch.int32)))
+                    self.assertTrue(torch.equal(raw.cpu().view(torch.int32),
+                                                b.view(torch.int32)))
+
+    def test_weight_ema_wide_normal_cancellation_real_state(self):
+        from rgformer import optimization as opt
+
+        decay = 2.**-100 * (1. + 2.**-25 + 2.**-48)
+        before = torch.tensor([[2.**100, -2.**100],
+                               [2.**100, -2.**100]]).T
+        after = torch.tensor([[-1.+2.**-24, 1.-2.**-24],
+                              [-1.-2.**-23, 1.+2.**-23]]).T
+        d = Fraction(decay)
+        expected = torch.tensor([
+            self._nearest_fp32_rational(d*Fraction(float(x))
+                                         +(1-d)*Fraction(float(y)))
+            for x, y in zip(before.flatten(), after.flatten())
+        ], dtype=torch.float32).reshape(before.shape)
+        devices = [("cpu", "cpu")]
+        if torch.cuda.is_available():
+            devices.extend((("cuda:0", "cuda:0"), ("cpu", "cuda:0"),
+                            ("cuda:0", "cpu")))
+        for raw_device, ema_device in devices:
+            with self.subTest(raw=raw_device, ema=ema_device):
+                m = nn.Module()
+                m.register_parameter("weight", nn.Parameter(before.to(raw_device).clone()))
+                m.register_buffer("scalar", before[0, 0].to(raw_device).clone())
+                m.register_buffer("other", before[1, 0].to(raw_device).clone())
+                m.register_buffer("integer", torch.tensor(1, device=raw_device))
+                ema = WeightEMA(m, dict(enabled=True, device=ema_device,
+                                        decay=decay, warmup_steps=1, update_every=3))
+                self.assertTrue(ema.update(m, 1))
+                borrowed = ema.state_dict()
+                initial = ema.snapshot()
+                pointers = {name: value.data_ptr() for name, value in borrowed.items()}
+                with torch.no_grad():
+                    m.weight.copy_(after.to(raw_device))
+                    m.scalar.copy_(after[0, 0].to(raw_device))
+                    m.other.copy_(after[1, 0].to(raw_device))
+                    m.integer.fill_(2)
+                self.assertFalse(ema.update(m, 2))
+                self.assertTrue(torch.equal(borrowed["weight"].cpu(), before))
+                # Cover both direct state and packed scalar buffers, with
+                # more than one exact chunk without changing production bounds.
+                with (patch.object(opt, "_EMA_PACK_ELEMENTS", 3),
+                      patch.object(opt, "_EMA_SMALL_DECAY_CHUNK", 2)):
+                    self.assertTrue(ema.update(m, 3))
+                for name, want in (("weight", expected),
+                                   ("scalar", expected[0, 0]),
+                                   ("other", expected[1, 0])):
+                    self.assertTrue(torch.equal(borrowed[name].cpu().view(torch.int32),
+                                                want.view(torch.int32)))
+                self.assertEqual(borrowed["integer"].item(), 2)
+                self.assertEqual(ema.last_update, 3)
+                self.assertTrue(torch.equal(initial["weight"], before))
+                self.assertTrue(torch.equal(m.weight.detach().cpu(), after))
+                for name, value in ema.state_dict().items():
+                    self.assertIs(value, borrowed[name])
+                    self.assertEqual(value.data_ptr(), pointers[name])
+                    self.assertFalse(value.requires_grad)
+                detached = ema.snapshot()
+                detached["weight"].zero_()
+                self.assertTrue(torch.equal(borrowed["weight"].cpu(), expected))
+
     def test_weight_ema_cross_zero_coefficient_and_product_tails(self):
         # Actual WeightEMA state, not just the helper. Exercise both sides of
         # 1/2, default decay, non-dyadic and near-endpoint coefficients.

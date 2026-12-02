@@ -399,10 +399,14 @@ def _repair_ema_candidates(near, far, ordinary, cancellation, tiny_result,
 
     Share one full-state candidate compaction. Partition only within the
     bounded candidate chunks: ordinary opposite-sign cancellations retain
-    the existing word arithmetic; tiny results (including a tiny residual
-    discovered by that arithmetic) use the exact stored endpoint/decay
-    contraction from EC-147. Never convert a tiny result back through
-    physical FP32 arithmetic after the integer nearest-even rounding.
+    the existing word arithmetic while its shared-exponent bounds hold.
+    If those bounds fail, the ordinary rounded blend is not a valid
+    replacement for the compensated residual: a distant coefficient tail
+    can invalidate the bound even when other, closer tails change a normal
+    result substantially. Use the exact stored endpoint/decay contraction
+    for those unsafe rows as well as tiny results (including a tiny
+    residual discovered by compensation). Never perform physical FP32
+    arithmetic on the integer-rounded result.
     """
     near, far, ordinary, cancellation, tiny_result = map(
         torch.atleast_1d, (near, far, ordinary, cancellation, tiny_result))
@@ -422,7 +426,12 @@ def _repair_ema_candidates(near, far, ordinary, cancellation, tiny_result,
             recovered, safe = _ema_cancelling_pair(
                 n[regular], f[regular], coefficients)
             values[regular] = torch.where(safe, recovered, values[regular])
-            exact[regular] = values[regular].abs() <= _EMA_TINY_RESULT_LIMIT
+            # A failed common-exponent proof must not discard the
+            # coefficient/product corrections and silently fall back to
+            # direct. Even normal results can be wrong by many ulps.
+            # The same bounded exact kernel covers both risk classes.
+            exact[regular] = (~safe
+                              | (values[regular].abs() <= _EMA_TINY_RESULT_LIMIT))
 
         rows = exact.nonzero(as_tuple=True)[0]
         for offset in range(0, rows.numel(), _EMA_SMALL_DECAY_CHUNK):
@@ -480,8 +489,9 @@ def _blend_weight_ema_(shadow: torch.Tensor, source: torch.Tensor, decay: float)
     subtraction. For finite opposite-sign near-cancellations, the rounded
     first product and scalar coefficients can erase or reverse the real
     residual. Repair only selected lanes, keeping coefficient and product
-    low words through the final addition. For tiny result lanes, use
-    stored bits and exact integer rounding, including same-sign blends.
+    low words through the final addition. If the common-exponent bounds
+    fail, or for tiny result lanes, use stored bits and exact integer
+    rounding (including same-sign tiny blends).
     Nonfinite inputs retain the original propagation semantics for positive
     decay. State remains FP32; no device FP64 arithmetic is introduced.
     """
