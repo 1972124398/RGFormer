@@ -172,23 +172,93 @@ def _cpu_grid_rank(grid):
     return rank
 
 
-def _stable_point_order(xyz, grid):
-    """Order by (grid_x,grid_y,grid_z,x,y,z,source position)."""
-    order = torch.arange(xyz.shape[0], device=xyz.device)
+def _stable_xyz_order(xyz):
     # IDs/xyz are already in ascending source order. Stable XYZ sorts
     # preserve identity for completely coincident records.
+    order = torch.arange(xyz.shape[0], device=xyz.device)
     for column in (xyz[:, 2], xyz[:, 1], xyz[:, 0]):
         order = order[torch.argsort(column[order], stable=True)]
-    if (xyz.device.type == "cpu"
-            and xyz.shape[0] >= _CPU_GRID_RANK_MIN_POINTS):
-        rank = _cpu_grid_rank(grid)
-        if rank is not None:
-            return order[torch.argsort(rank[order], stable=True)]
+    return order
+
+
+def _stable_point_order(xyz, grid, *, packed_rank=None):
+    """Order by (grid_x,grid_y,grid_z,x,y,z,source position)."""
+    order = _stable_xyz_order(xyz)
+    if packed_rank is None and (xyz.device.type == "cpu"
+                               and xyz.shape[0] >= _CPU_GRID_RANK_MIN_POINTS):
+        packed_rank = _cpu_grid_rank(grid)
+    if packed_rank is not None:
+        return order[torch.argsort(packed_rank[order], stable=True)]
     # Unbounded coordinate boxes and CUDA require no packed key or host
     # synchronization. Preserve the original exact lexicographic order.
     for column in (grid[:, 2], grid[:, 1], grid[:, 0]):
         order = order[torch.argsort(column[order], stable=True)]
     return order
+
+
+# Dense occupancy is an optional bounded CPU workspace, not a limit on
+# coordinates, occupied cells, points or capacity. Sparse/wide boxes and
+# cases requiring the full sorted random-fill population retain the
+# established path. A count table occupies at most 8 MiB on 64-bit CPU.
+_CPU_GRID_OCCUPANCY_MAX_CELLS = 1 << 20
+
+
+def _cpu_select_over_capacity(xyz, grid, rank, capacity, grid_resolution, seed):
+    """Select occupied ranks before XYZ sorting; return source-local rows.
+
+    `rank` is the exact nonnegative mixed-radix lexicographic grid key.
+    When occupied grids exceed capacity, the uniform grid draw is
+    independent of within-grid order and distances. The sorted selected
+    ranks therefore identify exactly the same complete point runs as
+    the original full lexicographic sort. Sort only those records,
+    including their stable source-order ties, then use the existing
+    representative kernel. No point is removed from a selected grid.
+
+    Return None if full sorting is required or more economical. A
+    discarded trial draw uses a local generator, so the caller's
+    original sampling path and all external RNG states are unaffected.
+    """
+    n = xyz.shape[0]
+    # Check the actual observed box before bincount can allocate a dense
+    # array. Its span must also be proportional to this input's size.
+    rank_np = rank.numpy()
+    max_rank = int(rank_np.max())
+    if max_rank >= min(_CPU_GRID_OCCUPANCY_MAX_CELLS, 4 * n):
+        return None
+    counts = np.bincount(rank_np)
+    occupied = np.flatnonzero(counts)
+    if len(occupied) <= capacity:
+        return None
+
+    g = torch.Generator(device=xyz.device).manual_seed(seed)
+    drawn = torch.randperm(len(occupied), generator=g,
+                          device=xyz.device)[:capacity].sort().values
+    selected = occupied[drawn.numpy()]
+    lengths = counts[selected]
+    total = int(lengths.sum())
+    # Very skewed occupancy or capacity close to the occupied count can
+    # leave nearly the whole scan to sort. Keep the old path in that case.
+    if total * 4 > n * 3:
+        return None
+    keep = np.zeros(len(counts), dtype=np.bool_)
+    keep[selected] = True
+    # flatnonzero preserves the source order of the already filtered xyz.
+    positions = torch.from_numpy(np.flatnonzero(keep[rank_np]))
+    local_rank = rank[positions]
+    if total == capacity:
+        # Every drawn grid is a singleton. Match the original no-distance
+        # shortcut even if unselected grids contain multiple points.
+        return positions[torch.argsort(local_rank, stable=True)]
+
+    order = _stable_xyz_order(xyz[positions])
+    order = order[torch.argsort(local_rank[order], stable=True)]
+    positions = positions[order]
+    centers = (grid[positions].float() + 0.5) * 2 / grid_resolution
+    groups = torch.repeat_interleave(
+        torch.arange(capacity, device=xyz.device),
+        torch.from_numpy(lengths), output_size=total)
+    return positions[_grid_representatives(
+        xyz[positions], centers, groups, capacity)]
 
 
 @torch.no_grad()
@@ -224,71 +294,82 @@ def spatial_sample(points: torch.Tensor, capacity: int, grid_resolution: int,
             if bool(((grid_fp < -(2.0 ** 63)) | (grid_fp >= 2.0 ** 63)).any()):
                 raise DataError("sampling grid key exceeds signed int64 range")
             grid = grid_fp.to(torch.int64)
-            order = _stable_point_order(xyz, grid)
-            if n <= capacity:
-                chosen = ids[order]
+            packed_rank = None
+            local_selection = None
+            if (device.type == "cpu" and n > capacity
+                    and n >= _CPU_GRID_RANK_MIN_POINTS):
+                packed_rank = _cpu_grid_rank(grid)
+                if packed_rank is not None:
+                    local_selection = _cpu_select_over_capacity(
+                        xyz, grid, packed_rank, capacity, grid_resolution, seed)
+            if local_selection is not None:
+                chosen = ids[local_selection]
             else:
-                sg = grid[order]
-                starts = torch.ones(n, dtype=torch.bool, device=device)
-                starts[1:] = (sg[1:] != sg[:-1]).any(dim=-1)
-                offsets = starts.nonzero(as_tuple=True)[0]
-                group_count = offsets.numel()
-                g = torch.Generator(device=device).manual_seed(seed)
-                if group_count == n:
-                    # Each occupied grid contains exactly one real record.
-                    # Its representative is already known, irrespective
-                    # of distance. Here n > capacity, so draw the same
-                    # grid ordinals as the general over-capacity branch.
-                    take = torch.randperm(group_count, generator=g,
-                                          device=device)[:capacity]
+                order = _stable_point_order(xyz, grid, packed_rank=packed_rank)
+                if n <= capacity:
+                    chosen = ids[order]
                 else:
-                    if group_count > capacity:
-                        # Representative choice is local to a grid. The
-                        # independent random draw depends only on the
-                        # sorted occupied-grid count, not their points
-                        # or distances. Thus choose grids before spending
-                        # geometry work on their representatives.
-                        selected = torch.randperm(group_count, generator=g,
-                                                  device=device)[:capacity].sort().values
-                        # Occupied-grid runs are contiguous in the stable
-                        # order. Expand only selected runs; do not allocate
-                        # a group-id/remap array for all n input points.
-                        ends = torch.cat((offsets[1:], offsets.new_tensor([n])))
-                        first = offsets[selected]
-                        lengths = ends[selected] - first
-                        compact_groups = torch.repeat_interleave(
-                            torch.arange(capacity, device=device), lengths)
-                        if compact_groups.numel() == capacity:
-                            # Every chosen grid contains one record.
-                            take = first
-                        else:
-                            local_start = lengths.cumsum(0) - lengths
-                            positions = (torch.arange(compact_groups.numel(), device=device)
-                                         + (first - local_start)[compact_groups])
-                            sx = xyz[order[positions]]
-                            center = (sg[positions].float() + 0.5) * 2 / grid_resolution
-                            representatives = _grid_representatives(
-                                sx, center, compact_groups, capacity)
-                            take = positions[representatives]
+                    sg = grid[order]
+                    starts = torch.ones(n, dtype=torch.bool, device=device)
+                    starts[1:] = (sg[1:] != sg[:-1]).any(dim=-1)
+                    offsets = starts.nonzero(as_tuple=True)[0]
+                    group_count = offsets.numel()
+                    g = torch.Generator(device=device).manual_seed(seed)
+                    if group_count == n:
+                        # Each occupied grid contains exactly one real record.
+                        # Its representative is already known, irrespective
+                        # of distance. Here n > capacity, so draw the same
+                        # grid ordinals as the general over-capacity branch.
+                        take = torch.randperm(group_count, generator=g,
+                                              device=device)[:capacity]
                     else:
-                        # Under capacity every representative is needed
-                        # to define the unchanged random-fill population.
-                        groups = starts.long().cumsum(0) - 1
-                        sx = xyz[order]
-                        center = (sg.float() + 0.5) * 2 / grid_resolution
-                        representatives = _grid_representatives(
-                            sx, center, groups, group_count)
-                        if group_count < capacity:
-                            other = torch.ones(n, device=device, dtype=torch.bool)
-                            other[representatives] = False
-                            remaining = torch.arange(n, device=device)[other]
-                            extra = remaining[torch.randperm(
-                                remaining.numel(), generator=g,
-                                device=device)[:capacity-group_count]]
-                            take = torch.cat((representatives, extra))
+                        if group_count > capacity:
+                            # Representative choice is local to a grid. The
+                            # independent random draw depends only on the
+                            # sorted occupied-grid count, not their points
+                            # or distances. Thus choose grids before spending
+                            # geometry work on their representatives.
+                            selected = torch.randperm(group_count, generator=g,
+                                                      device=device)[:capacity].sort().values
+                            # Occupied-grid runs are contiguous in the stable
+                            # order. Expand only selected runs; do not allocate
+                            # a group-id/remap array for all n input points.
+                            ends = torch.cat((offsets[1:], offsets.new_tensor([n])))
+                            first = offsets[selected]
+                            lengths = ends[selected] - first
+                            compact_groups = torch.repeat_interleave(
+                                torch.arange(capacity, device=device), lengths)
+                            if compact_groups.numel() == capacity:
+                                # Every chosen grid contains one record.
+                                take = first
+                            else:
+                                local_start = lengths.cumsum(0) - lengths
+                                positions = (torch.arange(compact_groups.numel(), device=device)
+                                             + (first - local_start)[compact_groups])
+                                sx = xyz[order[positions]]
+                                center = (sg[positions].float() + 0.5) * 2 / grid_resolution
+                                representatives = _grid_representatives(
+                                    sx, center, compact_groups, capacity)
+                                take = positions[representatives]
                         else:
-                            take = representatives
-                chosen = ids[order[take.sort().values]]
+                            # Under capacity every representative is needed
+                            # to define the unchanged random-fill population.
+                            groups = starts.long().cumsum(0) - 1
+                            sx = xyz[order]
+                            center = (sg.float() + 0.5) * 2 / grid_resolution
+                            representatives = _grid_representatives(
+                                sx, center, groups, group_count)
+                            if group_count < capacity:
+                                other = torch.ones(n, device=device, dtype=torch.bool)
+                                other[representatives] = False
+                                remaining = torch.arange(n, device=device)[other]
+                                extra = remaining[torch.randperm(
+                                    remaining.numel(), generator=g,
+                                    device=device)[:capacity-group_count]]
+                                take = torch.cat((representatives, extra))
+                            else:
+                                take = representatives
+                    chosen = ids[order[take.sort().values]]
         out = torch.zeros((capacity, 3), device=device, dtype=torch.float32)
         out_mask = torch.zeros(capacity, device=device, dtype=torch.bool)
         indices = torch.zeros(capacity, device=device, dtype=torch.long)

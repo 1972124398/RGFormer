@@ -1,14 +1,13 @@
-RGFormer v4.1.112 / EC-112 · 施工交付核验
+RGFormer v4.1.113 / EC-113 · 施工交付核验
 
-输入包：RGFormer_v4.1.111_Full_Candidate_with_Learning_Evidence.zip
-输入 SHA256：62ea385bb324d9cb0b7815beebf56b7a83838ef89f8dad052645dc3c2e9028a0
-输入 Git HEAD：81c4569c09c94edeccc60feb4c4c481384144a9a
-本轮：D4角点差补偿私有scratch复用，原TwoDiff运算顺序、取消判据、低/尾补偿、匹配及可微图保持，不写输入。
-正式规范、模型及配置不变；工程版本递增为4.1.112。
-实际相关三模块：65项，63通过、2跳过、0失败、0错误（34.699s），含新增1项专项。
-实际合成512×512矩阵、分配、损失与四类预测输入梯度逐位一致。CPU累计峰值311.57→302.06MiB，完整匹配反向501.90→535.70ms未获益；非GPU显存或整网性能证据。
+输入包：RGFormer_Construction_112_v4.1.112.zip
+输入 SHA256：86749d44b8a3a3628423833cf1c3add508a79ae251ed4e7afcda0c290edad12d
+输入 Git HEAD：f50a5db77236750c34d32d341b6d6c07182b3dbf
+本轮：大 CPU 点云超网格容量时有界占用计数先选网格、后排序完整所选点段，沿用原精确代表点及稳定源索引；宽/稀疏/近容量/补足/GPU 原路径。
+正式规范、模型及配置不变；工程版本递增为4.1.113。
+实际采样定向测试：12项，12通过，0失败、0错误（0.347s），含新增两项。
+三类50万点输入，原/新全部采样索引、mask、FP32点位逐位一致；三维适合场景CPU中位342.99→119.85ms，平面及近容量回退场景未获益。非整网/GPU性能。
 Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，CUDA available=False。
-实际小容量链路：EC-14 workflow: updates=2 draws=4 K=5 best=False fixed={'timeout': 5} inference=timeout plates=151 JSON_F=0.0
-未重跑全量 test_core；目标Windows/CUDA、真实多板学习、正常EOS及资源、TensorBoard、第三方PLY和全部累计待验保留。
-上一轮v4.1.111合成单板80 update学习证据（正常EOS及F=1）原样保留在ZIP外层MD/JSON，非本轮重跑。
+四模块联合回归触及40秒执行限制，未完成；未重跑全量test_core。目标Windows/CUDA、真实数据/多板学习、真实EOS及资源和所有原累计待验保留。
+v4.1.111学习证据原样保留在ZIP外层MD/JSON，非本轮重跑。
 功能实测及完整性核验分别见 CONSTRUCTION_REPORT.md、SHA256SUMS.txt。

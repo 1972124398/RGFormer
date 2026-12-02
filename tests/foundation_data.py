@@ -855,6 +855,113 @@ class TestSampling(unittest.TestCase):
             if device == "cuda":
                 self.assertTrue(torch.equal(rng_before[1], torch.cuda.get_rng_state()))
 
+    def test_cpu_occupancy_presort_preserves_exact_selected_runs(self):
+        # A dense observed grid with holes, mixed run lengths, exact
+        # duplicates and signed-zero ties. Force only the internal CPU
+        # size threshold; the actual occupied-grid RNG and geometry
+        # kernels execute unmodified.
+        grid = torch.cartesian_prod(torch.arange(-8, 8),
+                                    torch.arange(-4, 4),
+                                    torch.arange(-2, 2))
+        grid = grid[torch.arange(len(grid)) % 7 != 0]
+        centers = (grid.float() + .5) / 16
+        points = []
+        for i, center in enumerate(centers):
+            # Distinct near/equal-distance candidates and repeated
+            # coordinates exercise the same stable representative order.
+            a = center + torch.tensor([-.015625, .0078125, 0.])
+            b = center + torch.tensor([.0078125, -.015625, 0.])
+            close = a.clone()
+            close[0] = torch.nextafter(a[0], center[0])
+            points.extend(([center] if i % 3 == 0 else
+                           [a, b, a] if i % 3 == 1 else
+                           [a, close, a, b]))
+        # Additional physical grid with signed zeros and identical
+        # distances; masking is independent of the selected-grid path.
+        points.extend([torch.tensor([-0., 0., 0.]),
+                       torch.tensor([0., -0., 0.])])
+        points = torch.stack(points)
+        perm = torch.randperm(len(points),
+                              generator=torch.Generator().manual_seed(11303))
+        points = points[perm]
+        points = torch.cat((points, torch.full((1, 3), float("nan"))))
+        mask = torch.ones(len(points), dtype=torch.bool)
+        mask[-1] = False
+        capacity, seed = 48, 11304
+        before = torch.get_rng_state().clone()
+        with patch.object(data, "_CPU_GRID_RANK_MIN_POINTS", 1):
+            with patch.object(data, "_CPU_GRID_OCCUPANCY_MAX_CELLS", 0):
+                expected = data.spatial_sample(points, capacity, 32, seed, mask)
+            with patch.object(data, "_stable_xyz_order",
+                              wraps=data._stable_xyz_order) as sort_xyz:
+                actual = data.spatial_sample(points, capacity, 32, seed, mask)
+            sort_xyz.assert_called_once()
+            # The production sorter must only receive selected records,
+            # not merely sort the full scan before gathering its subset.
+            rows = sort_xyz.call_args.args[0]
+            actual_keys = torch.floor(actual.points * 16).long()
+            valid = points[mask]
+            valid_keys = torch.floor(valid * 16).long()
+            selected_rows = (valid_keys[:, None] ==
+                             actual_keys[None]).all(-1).any(-1)
+            self.assertEqual(len(rows), int(selected_rows.sum()))
+            self.assertLess(len(rows), len(valid))
+            self.assertTrue(torch.equal(rows.view(torch.int32),
+                                        valid[selected_rows].view(torch.int32)))
+            self.assertTrue(torch.equal(actual.indices, expected.indices))
+            self.assertTrue(torch.equal(actual.mask, expected.mask))
+            self.assertTrue(torch.equal(actual.points.view(torch.int32),
+                                        expected.points.view(torch.int32)))
+            # Dense workspace disabled / occupied count below capacity /
+            # near-capacity selection: the old complete sort/fill remains.
+            for cap in (len(grid) + 1, len(grid) - 3, len(points) + 1):
+                with self.subTest(cap=cap):
+                    with patch.object(data, "_CPU_GRID_OCCUPANCY_MAX_CELLS", 0):
+                        expected = data.spatial_sample(points, cap, 32, seed, mask)
+                    with patch.object(data, "_stable_xyz_order",
+                                      wraps=data._stable_xyz_order) as sort_xyz:
+                        actual = data.spatial_sample(points, cap, 32, seed, mask)
+                    sort_xyz.assert_called_once()
+                    self.assertEqual(len(sort_xyz.call_args.args[0]), len(valid))
+                    self.assertTrue(torch.equal(actual.indices, expected.indices))
+                    self.assertTrue(torch.equal(actual.mask, expected.mask))
+                    self.assertTrue(torch.equal(actual.points.view(torch.int32),
+                                                expected.points.view(torch.int32)))
+        self.assertTrue(torch.equal(before, torch.get_rng_state()))
+
+    def test_cpu_occupancy_selected_singletons_and_wide_box_fallback(self):
+        centers = torch.stack(((torch.arange(-64, 64).float() + .5) / 16,
+                               torch.zeros(128), torch.zeros(128)), dim=-1)
+        cap, seed = 12, 11305
+        selected = torch.randperm(len(centers),
+                    generator=torch.Generator().manual_seed(seed))[:cap].sort().values
+        extra = torch.ones(len(centers), dtype=torch.bool)
+        extra[selected] = False
+        # Only unselected cells have duplicate measurements.
+        cloud = torch.cat((centers, centers[extra]))
+        before = torch.get_rng_state().clone()
+        with patch.object(data, "_CPU_GRID_RANK_MIN_POINTS", 1):
+            with patch.object(data, "_stable_xyz_order",
+                              side_effect=AssertionError("singleton sort unnecessary")), \
+                 patch.object(data, "_grid_representatives",
+                              side_effect=AssertionError("singleton distance unnecessary")):
+                actual = data.spatial_sample(cloud, cap, 32, seed)
+            self.assertTrue(torch.equal(actual.indices, selected))
+            # Valid mixed-radix rank, but its observed span is too large
+            # for dense occupancy. Do not allocate a sparse huge table.
+            wide = cloud.clone()
+            wide[-1, 0] = 2. ** 30
+            with patch.object(data.np, "bincount",
+                              side_effect=AssertionError("unbounded occupancy allocation")):
+                actual = data.spatial_sample(wide, cap, 32, seed)
+            with patch.object(data, "_CPU_GRID_RANK_MIN_POINTS", 10**9):
+                expected = data.spatial_sample(wide, cap, 32, seed)
+            self.assertTrue(torch.equal(actual.indices, expected.indices))
+            self.assertTrue(torch.equal(actual.mask, expected.mask))
+            self.assertTrue(torch.equal(actual.points.view(torch.int32),
+                                        expected.points.view(torch.int32)))
+        self.assertTrue(torch.equal(before, torch.get_rng_state()))
+
     def test_near_grid_center_distance_ordering(self):
         # Ordinary coordinates, default grid resolution. Test both false
         # ties and actual reversal of unequal rounded squared distances.
