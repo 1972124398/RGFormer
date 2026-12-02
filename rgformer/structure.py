@@ -205,19 +205,22 @@ class StructureEncoder(nn.Module):
         mask = torch.ones(z.shape[:2], dtype=torch.bool, device=z.device)
         return z, u, mask
 
-    def forward(self, observation: MemoryBank, *, compute, use_checkpoint=False):
+    def forward(self, observation: MemoryBank, *, compute, use_checkpoint=False,
+                observation_keys=None, observation_input=None):
+        """Read the bank, optionally using the owning encode's live preparation."""
         z, u, mask = self.initial_tokens(observation)
         # Observation keys never move across structure layers. In contrast,
         # U is updated by each layer and must remain a live per-layer query.
         # Share only the immutable bank preparation, not projections, query
         # geometry, learned bias or the structure self-attention layout.
         # Explicit checkpoint inputs retain the upstream mask VJP.
-        observation_keys = observation_input = None
         if len(self.layers) > 1:
-            observation_keys = prepare_attention_keys(
-                observation.xyz, observation.mask, spatial_bias=self._spatial_bias)
-            observation_input = prepare_attention_features(
-                observation.features, observation.mask)
+            if observation_keys is None:
+                observation_keys = prepare_attention_keys(
+                    observation.xyz, observation.mask, spatial_bias=self._spatial_bias)
+            if observation_input is None:
+                observation_input = prepare_attention_features(
+                    observation.features, observation.mask)
         for layer in self.layers:
             z, u = layer(z, u, mask, observation.features, observation.xyz,
                          observation.mask, compute["geometry_message_chunk"],

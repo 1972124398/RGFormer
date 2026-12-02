@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和历史勾选状态保留；[x] 仅代表条目明确描述的既有测试范围，绝不意味着目标 GPU 或真实数据验收完成。EC-01 至 EC-162 的既有功能与专项测试保持，EC-163 追加观测记忆静态插值计划复用及真实 Encoder 前后向回归。专项尚待验证事项集中在 DEFERRED_VALIDATION.md，关键历史证据及最新 EC-163 记录见 CONSTRUCTION_REPORT.md。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和历史勾选状态保留；[x] 仅代表条目明确描述的既有测试范围，绝不意味着目标 GPU 或真实数据验收完成。EC-01 至 EC-163 的既有功能与专项测试保持，EC-164 追加跨模块同源观测记忆输入复用及正式监督前后向回归。专项尚待验证事项集中在 DEFERRED_VALIDATION.md，关键历史证据及最新 EC-164 记录见 CONSTRUCTION_REPORT.md。
 
 ## P0 · 数据与基础接口
 
@@ -304,3 +304,6 @@ EC-91 整理版不取消任何未完成的验收条款。统一用户验证顺�
 
 - [x] EC-163：真实同容量 Encoder 同源计划2→1、细源索引 gather、异源/alias/mask 隔离、重复点、padding/空样本、FP32/CPU BF16、独立投影与梯度、checkpoint 和生命周期；相关16项 CPU 测试全部通过（4.877秒）。
 - [ ] EC-163：目标 Windows/CUDA BF16、实际同容量配置资源与整网学习、全部原有效待验统一完成。
+
+- [x] EC-164：实际双板 N+1、跨模块 Observation live 输入2→1、每层独立 K/V、FP32/CPU BF16、checkpoint、冻结、正式损失及跨步梯度、RNG、两侧偏置四组合、混合 padding/空样本、连续坐标 VJP、单层/独立零层、inference_mode 与生命周期；直接相关7项 CPU 全部通过（29.971秒）。
+- [ ] EC-164：目标 Windows/CUDA BF16、实际 autocast/资源权衡、真实数据与全部累计待验统一完成。

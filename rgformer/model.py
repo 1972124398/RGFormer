@@ -13,6 +13,7 @@ import torch
 from torch import nn
 
 from ._defaults import DEFAULT_CONFIG
+from .attention import prepare_attention_features, prepare_attention_keys
 from .config import resolve_model_config, MODULE_GROUPS
 from .data import derive_seed
 from .decoder import Decoder, PredictionHeads, DecodeState
@@ -23,20 +24,48 @@ from .measurement import phase
 from .structure import StructureEncoder
 
 
-def encode_memories(stem, encoder, memory, structure_encoder, points, point_mask, *,
-                    sampling_seed, grid_resolution, compute,
-                    checkpoint_encoder=False, checkpoint_structure=False):
-    """One encoding, two fixed banks; preserves all upstream gradients."""
+def _encode_observation(stem, encoder, memory, points, point_mask, *,
+                        sampling_seed, grid_resolution, compute, use_checkpoint=False):
     levels = encode_observation_levels(
         stem, encoder, points, point_mask, sampling_seed=sampling_seed,
         grid_resolution=grid_resolution, compute=compute,
+        use_checkpoint=use_checkpoint)
+    return memory(levels, sampling_seed=sampling_seed,
+                  grid_resolution=grid_resolution, compute=compute,
+                  use_checkpoint=use_checkpoint)
+
+
+def encode_memories(stem, encoder, memory, structure_encoder, points, point_mask, *,
+                    sampling_seed, grid_resolution, compute,
+                    checkpoint_encoder=False, checkpoint_structure=False):
+    """Standalone encoding of two banks, without a Decoder consumer."""
+    observation = _encode_observation(
+        stem, encoder, memory, points, point_mask, sampling_seed=sampling_seed,
+        grid_resolution=grid_resolution, compute=compute,
         use_checkpoint=checkpoint_encoder)
-    observation = memory(levels, sampling_seed=sampling_seed,
-                         grid_resolution=grid_resolution, compute=compute,
-                         use_checkpoint=checkpoint_encoder)
     structure = structure_encoder(observation, compute=compute,
                                   use_checkpoint=checkpoint_structure)
     return MemoryBanks(observation, structure)
+
+
+def _shared_observation_inputs(observation, structure_encoder, decoder):
+    """One live preparation for both consumers of the exact same bank.
+
+    A zero-layer Structure Encoder never reads the bank through attention.
+    Keep the standalone preparation policy when either consumer is absent.
+    Prepare the union of their coordinate needs; a bias-disabled consumer
+    receives only the shared mask metadata, not an unused position tensor.
+    """
+    if not structure_encoder.layers or not decoder.layers:
+        return None, None, None
+    structure_bias = structure_encoder._spatial_bias
+    decoder_bias = decoder.spatial_bias
+    keys = prepare_attention_keys(
+        observation.xyz, observation.mask, spatial_bias=structure_bias or decoder_bias)
+    structure_keys = keys if structure_bias or keys.positions is None else keys._replace(positions=None)
+    decoder_keys = keys if decoder_bias or keys.positions is None else keys._replace(positions=None)
+    features = prepare_attention_features(observation.features, observation.mask)
+    return structure_keys, decoder_keys, features
 
 
 class RGFormer(nn.Module):
@@ -108,14 +137,25 @@ class RGFormer(nn.Module):
                 or point_mask.dtype != torch.bool or point_mask.device != points.device):
             raise ValueError("expected FP32 [B,M,3] points and boolean [B,M] mask on one device")
         r = self._runtime
-        banks = encode_memories(self.stem, self.encoder, self.memory,
-            self.structure_encoder, points, point_mask, sampling_seed=r["sampling_seed"],
-            grid_resolution=r["grid_resolution"], compute=r["compute"],
-            checkpoint_encoder=self._checkpoint_enabled("encoder"),
-            checkpoint_structure=self._checkpoint_enabled("structure"))
+        observation = _encode_observation(
+            self.stem, self.encoder, self.memory, points, point_mask,
+            sampling_seed=r["sampling_seed"], grid_resolution=r["grid_resolution"],
+            compute=r["compute"], use_checkpoint=self._checkpoint_enabled("encoder"))
+        # The two attention consumers see exactly this immutable bank.
+        # Keep its preparation local to this encode, live across both
+        # modules and explicit in their checkpoint frames.
+        structure_keys, decoder_keys, observation_input = _shared_observation_inputs(
+            observation, self.structure_encoder, self.decoder)
+        structure = self.structure_encoder(
+            observation, compute=r["compute"],
+            use_checkpoint=self._checkpoint_enabled("structure"),
+            observation_keys=structure_keys, observation_input=observation_input)
+        del structure_keys
         with phase("encode.fixed_memory_kv"):
             return self.decoder.prepare_memory(
-                banks, use_checkpoint=self._checkpoint_enabled("decoder"))
+                MemoryBanks(observation, structure),
+                use_checkpoint=self._checkpoint_enabled("decoder"),
+                observation_keys=decoder_keys, observation_features=observation_input)
 
     def init_decode_state(self, memory: Memory) -> DecodeState:
         return self.decoder.init_decode_state(memory)

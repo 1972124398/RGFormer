@@ -1,10 +1,10 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.163 / EC-163。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.164 / EC-164。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-本轮新增 EC-163 观测记忆同源跨级静态插值计划复用及 CPU 功能证据，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
+本轮新增 EC-164 Structure Encoder 与 Decoder 同源 Observation Memory 输入跨模块复用及相关功能专项，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -980,3 +980,9 @@ py -3.11 diagnose.py infer --checkpoint model.pt --input scan.txt --timeout-seco
 - [ ] 目标 Windows/CUDA BF16 执行 `tests.dual_memory.TestObservationMemory.test_shared_interpolation_plans_real_encoder_and_checkpoint`、`tests.dual_memory.TestObservationMemory.test_shared_interpolation_plans_identity_fine_source_and_lifetime` 及相关双记忆/整网回归；核查真实同容量 Encoder 同对象复用、不同对象/alias/mask 隔离、重复点、空样本、FP32 权重、各级独立特征梯度、checkpoint 重算和跨样本/forward 生命周期。
 - [ ] 在目标合法同容量配置及默认容量、实际工业数据上分别测量 KNN 构造次数、静态计划占用、实际 allocator 峰值和整网吞吐。专项2→1仅为计划构造次数，默认不同源容量无此节省，不作为性能或学习结论。
 - [ ] EC-01 至 EC-162 全部有效待验及完整训练/部署/P5 实机项目保留，按 README §7 / DESIGN §11.2 统一完成，不要求用户逐轮单独验证。
+
+## EC-164 · Structure Encoder 与 Decoder 同源 Observation Memory 输入跨模块复用
+
+- [ ] 目标 Windows/Python3.11/CUDA BF16 执行 `tests.incremental_decoder.TestIncrementalIntegration.test_cross_module_observation_inputs_formal_supervision`、`tests.incremental_decoder.TestIncrementalIntegration.test_cross_module_observation_inputs_bias_padding_and_lifetime` 及原固定记忆、Structure、双记忆和正式监督相关回归。检查同一 bank 的共享输入身份、独立投影、FP32/BF16、两侧空间偏置相同或不同、空样本/NaN padding、实际连续坐标与特征 VJP、冻结、checkpoint 重放、RNG、inference_mode 和跨样本生命周期。正式完整模型层数仍须大于零；零层只为独立模块的防御边界。
+- [ ] 在默认及合法扩宽容量、实际工业数据和真实板数分布下测量两消费者共享准备的保存张量、实际 CUDA autocast/allocator、特征提前构造及更长持有的权衡、完整反向和推理吞吐。每编码少一次局部输入准备不等于整网峰值或学习收益；共享节点可改变低位梯度累加，不降低精度。
+- [ ] EC-01 至 EC-163 全部有效待验、完整 test_core/training_engine/CLI、真实 TensorBoard/第三方 PLY、Windows/CUDA、真实工业数据、正常 EOS、P5 和默认容量按 README §7 / DESIGN §11.2 统一完成；不要求用户本轮分散验证。

@@ -417,13 +417,16 @@ class Decoder(nn.Module):
                                                 model_cfg["memory"]["dim"])
                                     for _ in range(cfg["layers"]))
 
-    def prepare_memory(self, banks: MemoryBanks, *, use_checkpoint=False) -> Memory:
+    def prepare_memory(self, banks: MemoryBanks, *, use_checkpoint=False,
+                       observation_keys=None, observation_features=None) -> Memory:
+        """Prepare fixed reads; accept live inputs from the owning encoding only."""
         # Bank positions/masks do not vary by layer or decode step.
         # Prepare once, before any per-step checkpoint frame, with live
         # gradients to continuous structure coordinates. Only the mask and
         # sanitized positions are shared, never learned K/V or query bias.
-        observation_keys = prepare_attention_keys(
-            banks.observation.xyz, banks.observation.mask, spatial_bias=self.spatial_bias)
+        if observation_keys is None:
+            observation_keys = prepare_attention_keys(
+                banks.observation.xyz, banks.observation.mask, spatial_bias=self.spatial_bias)
         structure_keys = prepare_attention_keys(
             banks.structure.xyz, banks.structure.mask, spatial_bias=self.spatial_bias)
         # Input sanitization is also independent of layer weights. For
@@ -432,11 +435,13 @@ class Decoder(nn.Module):
         # Do not add it to Memory (the original banks remain its public
         # fields). Autograd may retain these two tensors for projection
         # backward/checkpoint replay; inference releases them after encode.
-        # A single layer has no sharing benefit and keeps its old policy.
-        observation_features = structure_features = None
+        # A single layer uses an externally shared Observation input if
+        # present; otherwise it keeps the standalone projection policy.
+        structure_features = None
         if len(self.layers) > 1:
-            observation_features = prepare_attention_features(
-                banks.observation.features, banks.observation.mask)
+            if observation_features is None:
+                observation_features = prepare_attention_features(
+                    banks.observation.features, banks.observation.mask)
             structure_features = prepare_attention_features(
                 banks.structure.features, banks.structure.mask)
         return Memory(banks.observation, banks.structure,

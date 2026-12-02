@@ -1900,9 +1900,249 @@ class TestIncrementalIntegration(unittest.TestCase):
         last_ref=model.structure_encoder.layers[-1].reference_update.last.weight
         self.assertGreater(last_ref.grad.abs().sum().item(),0)
 
+    def test_cross_module_observation_inputs_formal_supervision(self):
+        """One live Observation preparation serves real Structure and Decoder reads."""
+        from rgformer import model as implementation
+        from rgformer.losses import sample_training_loss
+
+        self.cfg["model"]["structure_encoder"]["layers"] = 2
+        self.cfg["model"]["structure_encoder"]["dropout"] = .1
+        cases = [("cpu", "fp32", False, False),
+                 ("cpu", "bf16", True, False),
+                 ("cpu", "bf16", True, True)]
+        if torch.cuda.is_available():
+            cases.append(("cuda", "fp32", False, False))
+            if torch.cuda.is_bf16_supported():
+                cases.extend([("cuda", "bf16", True, False),
+                              ("cuda", "bf16", True, True)])
+        for device, amp, cp, frozen in cases:
+            with self.subTest(device=device, amp=amp, checkpoint=cp, frozen=frozen):
+                torch.manual_seed(16401)
+                model = self.model(device, cp=cp).train()
+                if frozen:
+                    model.structure_encoder.requires_grad_(False).eval()
+                    model.decoder.requires_grad_(False).eval()
+                xyz, mask = self.inputs(device)
+                xyz, mask = xyz[:1], mask[:1]
+                center = xyz.new_tensor([[-.5, 0., .1], [.4, -.1, .2]])
+                target = Plate(center, torch.eye(3, device=device).repeat(2, 1, 1),
+                               center.new_tensor([.7, .3]).repeat(2, 1),
+                               center.new_full((2, 1), .05))
+                reference_prepare = implementation._shared_observation_inputs
+                runs = []
+                for shared in (False, True):
+                    model.zero_grad(set_to_none=True)
+                    torch.manual_seed(16402)
+                    preparations, reads, outputs = [], [], []
+
+                    def prepare(observation, structure_encoder, decoder):
+                        observation.features.retain_grad()
+                        prepared = (reference_prepare(observation, structure_encoder, decoder)
+                                    if shared else (None, None, None))
+                        preparations.append((observation, *prepared))
+                        return prepared
+
+                    def read(module, args):
+                        reads.append((module, args[0]))
+
+                    handles = [model.prediction_heads.register_forward_hook(
+                        lambda _m, _i, out: outputs.append(out))]
+                    for layer in model.structure_encoder.layers:
+                        for projection in (layer.cross_attention.k, layer.cross_attention.v):
+                            handles.append(projection.register_forward_pre_hook(read))
+                    for layer in model.decoder.layers:
+                        attn = layer.observation_read.attention
+                        for projection in (attn.k, attn.v):
+                            handles.append(projection.register_forward_pre_hook(read))
+                    try:
+                        with patch.object(implementation, "_shared_observation_inputs", prepare):
+                            result = sample_training_loss(
+                                model, xyz, mask, target, amp=amp, h0=.05,
+                                effective_loss=self.cfg["loss"])
+                            self.assertEqual(len(preparations), 1)
+                            self.assertEqual(len(outputs), 3)
+                            obs, sk, dk, prepared = preparations[0]
+                            count = 2 * (len(model.structure_encoder.layers) + len(model.decoder.layers))
+                            self.assertEqual(len(reads), count)
+                            self.assertEqual(len({id(m) for m, _ in reads}), count)
+                            if shared:
+                                self.assertIs(sk, dk)
+                                self.assertEqual(sk.positions.dtype, torch.float32)
+                                self.assertTrue(all(x is prepared for _, x in reads))
+                            else:
+                                self.assertEqual(len({id(x) for _, x in reads}), 2)
+                            outputs[0].geometry_raw.retain_grad()
+                            before = torch.get_rng_state().clone()
+                            cuda_before = (torch.cuda.get_rng_state().clone()
+                                           if device == "cuda" else None)
+                            result.loss.backward()
+                            self.assertEqual(len(preparations), 1)
+                            if shared:
+                                self.assertTrue(all(x is prepared for _, x in reads))
+                            tracked = (obs.features, outputs[0].geometry_raw)
+                            for x in tracked:
+                                self.assertIsNotNone(x.grad)
+                                self.assertTrue(torch.isfinite(x.grad).all())
+                                self.assertGreater(x.grad.abs().sum().item(), 0.)
+                            if frozen:
+                                self.assertTrue(all(p.grad is None for module in
+                                    (model.structure_encoder, model.decoder) for p in module.parameters()))
+                            runs.append((
+                                {k: v.detach().clone() for k, v in result.metrics.items()},
+                                [(o.geometry_raw.detach().clone(), o.eos_logits.detach().clone())
+                                 for o in outputs],
+                                [x.grad.detach().clone() for x in tracked],
+                                {k: p.grad.detach().clone() if p.grad is not None else None
+                                 for k, p in model.named_parameters()},
+                                (before, torch.get_rng_state().clone(), cuda_before,
+                                 torch.cuda.get_rng_state().clone() if device == "cuda" else None)))
+                    finally:
+                        for handle in handles:
+                            handle.remove()
+                a, b = runs
+                forward_tol = (dict(rtol=0., atol=0.) if device == "cpu" else
+                               dict(rtol=2e-4, atol=2e-6))
+                grad_tol = dict(rtol=.02 if amp == "bf16" else 5e-4,
+                                atol=3e-5 if amp == "bf16" else 3e-6)
+                for key in a[0]:
+                    torch.testing.assert_close(a[0][key], b[0][key], **forward_tol)
+                for left, right in zip(a[1], b[1]):
+                    for x, y in zip(left, right):
+                        torch.testing.assert_close(x, y, **forward_tol)
+                for x, y in zip(a[2], b[2]):
+                    torch.testing.assert_close(x, y, **grad_tol)
+                for key, x in a[3].items():
+                    y = b[3][key]
+                    self.assertEqual(x is None, y is None, key)
+                    if x is not None:
+                        self.assertTrue(torch.isfinite(y).all(), key)
+                        torch.testing.assert_close(x, y, **grad_tol, msg=key)
+                for x, y in zip(a[4], b[4]):
+                    self.assertEqual(x is None, y is None)
+                    if x is not None:
+                        self.assertTrue(torch.equal(x, y))
+
+    def test_cross_module_observation_inputs_bias_padding_and_lifetime(self):
+        """Bias asymmetry, zero/single layers, live source VJPs and empty keys."""
+        from rgformer import model as implementation
+        from rgformer.structure import StructureEncoder
+
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for device in devices:
+            for layers, structure_bias, decoder_bias in (
+                    (1, False, False), (1, True, False), (1, False, True),
+                    (1, True, True), (0, True, True)):
+                with self.subTest(device=device, layers=layers,
+                                  structure_bias=structure_bias, decoder_bias=decoder_bias):
+                    cfg = deepcopy(self.cfg["model"])
+                    cfg["structure_encoder"]["layers"] = max(1, layers)
+                    cfg["structure_encoder"]["attention"]["spatial_bias"] = structure_bias
+                    cfg["decoder"]["layers"] = 1
+                    cfg["decoder"]["cross_attention"]["spatial_bias"] = decoder_bias
+                    torch.manual_seed(16403)
+                    model = RGFormer(cfg, self.cfg["geometry"]).to(device).eval()
+                    if not layers:
+                        # Full-model validation requires positive layer counts.
+                        # Exercise the defensive helper with the standalone
+                        # zero-layer module, without changing that contract.
+                        cfg["structure_encoder"]["layers"] = 0
+                        model.structure_encoder = StructureEncoder(cfg).to(device).eval()
+                    model.initialize_for_training(.05)
+                    base = banks(cfg, device).observation
+                    # One padded bank and one fully empty bank, including
+                    # NaN coordinates and features in every ignored row.
+                    results, previous_layouts = [], []
+                    for shared in (False, True):
+                        model.zero_grad(set_to_none=True)
+                        obs = MemoryBank(
+                            base.features.detach().masked_fill(
+                                ~base.mask[..., None], float("nan")).requires_grad_(),
+                            base.xyz.detach().masked_fill(
+                                ~base.mask[..., None], float("nan")).requires_grad_(),
+                            base.mask)
+                        sk, dk, features = implementation._shared_observation_inputs(
+                            obs, model.structure_encoder, model.decoder
+                        ) if shared else (None, None, None)
+                        if shared and layers:
+                            self.assertIs(sk.has_key, dk.has_key)
+                            self.assertIs(sk.safe_keys, dk.safe_keys)
+                            if structure_bias:
+                                self.assertIsNotNone(sk.positions)
+                            else:
+                                self.assertIsNone(sk.positions)
+                            if decoder_bias:
+                                self.assertIsNotNone(dk.positions)
+                            else:
+                                self.assertIsNone(dk.positions)
+                            if structure_bias == decoder_bias:
+                                self.assertIs(sk, dk)
+                            self.assertEqual(features.dtype, obs.features.dtype)
+                            self.assertTrue(features.requires_grad)
+                        elif shared:
+                            self.assertEqual((sk, dk, features), (None, None, None))
+                        structure = model.structure_encoder(
+                            obs, compute=self.cfg["compute"], use_checkpoint=True,
+                            observation_keys=sk, observation_input=features)
+                        memory = model.decoder.prepare_memory(
+                            MemoryBanks(obs, structure), use_checkpoint=True,
+                            observation_keys=dk, observation_features=features)
+                        self.assertIs(memory.observation, obs)
+                        if decoder_bias:
+                            self.assertIsNotNone(memory.observation_keys.positions)
+                        else:
+                            self.assertIsNone(memory.observation_keys.positions)
+                        state = model.init_decode_state(memory)
+                        out, state = model.decode_step(memory, state)
+                        loss = out.geometry_raw.square().mean() + out.eos_logits.square().mean()
+                        loss.backward()
+                        for grad in (obs.features.grad, obs.xyz.grad):
+                            if grad is not None:
+                                self.assertTrue(torch.isfinite(grad).all())
+                                self.assertTrue(torch.equal(
+                                    grad[~obs.mask], torch.zeros_like(grad[~obs.mask])))
+                        self.assertIsNotNone(obs.features.grad)
+                        if decoder_bias or (layers and structure_bias):
+                            self.assertIsNotNone(obs.xyz.grad)
+                            self.assertGreater(obs.xyz.grad.abs().sum().item(), 0.)
+                        else:
+                            self.assertIsNone(obs.xyz.grad)
+                        results.append((
+                            [out.geometry_raw.detach().clone(), out.eos_logits.detach().clone(),
+                             structure.features.detach().clone(), structure.xyz.detach().clone()],
+                            [obs.features.grad.detach().clone(),
+                             obs.xyz.grad.detach().clone() if obs.xyz.grad is not None else None]))
+                        previous_layouts.append(memory.observation_keys)
+                    forward_tol = (dict(rtol=0., atol=0.) if device == "cpu" else
+                                   dict(rtol=2e-4, atol=2e-6))
+                    for x, y in zip(results[0][0], results[1][0]):
+                        torch.testing.assert_close(x, y, **forward_tol)
+                    for x, y in zip(results[0][1], results[1][1]):
+                        self.assertEqual(x is None, y is None)
+                        if x is not None:
+                            torch.testing.assert_close(x, y, rtol=5e-4, atol=3e-6)
+                    # No module cache survives a second encode; the bank
+                    # may have changed even if its allocated shape did not.
+                    with torch.inference_mode():
+                        fresh = MemoryBank(base.features.detach().clone(),
+                                           base.xyz.detach().clone(), base.mask.flip(0))
+                        sk, dk, features = implementation._shared_observation_inputs(
+                            fresh, model.structure_encoder, model.decoder)
+                        structure = model.structure_encoder(
+                            fresh, compute=self.cfg["compute"],
+                            observation_keys=sk, observation_input=features)
+                        memory = model.decoder.prepare_memory(MemoryBanks(fresh, structure),
+                            observation_keys=dk, observation_features=features)
+                        self.assertIs(memory.observation, fresh)
+                        self.assertTrue(torch.equal(memory.observation_keys.has_key,
+                                                    fresh.mask.any(-1)))
+                        self.assertTrue(all(memory.observation_keys is not x
+                                            for x in previous_layouts))
+                        self.assertFalse(memory.structure.features.requires_grad)
+
     def test_fixed_memory_key_layout_reuse_in_formal_multiplate_training(self):
         """One layout per bank, not one per layer/step or checkpoint replay."""
         from rgformer import decoder as implementation
+        from rgformer import model as model_implementation
         from rgformer.losses import sample_training_loss
 
         cases = [("cpu", "fp32", False, False),
@@ -1960,6 +2200,7 @@ class TestIncrementalIntegration(unittest.TestCase):
                         lambda _m, _i, out: outputs.append(out))
                     try:
                         with (patch.object(implementation, "prepare_attention_keys", record_layout),
+                              patch.object(model_implementation, "prepare_attention_keys", record_layout),
                               patch.object(model.decoder, "prepare_memory", capture_memory)):
                             result = sample_training_loss(
                                 model, xyz, mask, target, amp=amp, h0=.05,
@@ -2116,6 +2357,7 @@ class TestIncrementalIntegration(unittest.TestCase):
     def test_shared_fixed_projection_inputs_in_formal_supervision(self):
         """Share only the bank input, retaining learned K/V and the full graph."""
         from rgformer import decoder as implementation
+        from rgformer import model as model_implementation
         from rgformer.memory import Memory
         from rgformer.losses import sample_training_loss
 
@@ -2155,9 +2397,12 @@ class TestIncrementalIntegration(unittest.TestCase):
                         masked.append((features, out))
                         return out
 
-                    def capture(banks, *, use_checkpoint=False):
+                    def capture(banks, *, use_checkpoint=False,
+                                observation_keys=None, observation_features=None):
                         if shared:
-                            mem = production(banks, use_checkpoint=use_checkpoint)
+                            mem = production(banks, use_checkpoint=use_checkpoint,
+                                             observation_keys=observation_keys,
+                                             observation_features=observation_features)
                         else:
                             # v4.1.159: each layer independently masks both
                             # original feature banks, with the same key layouts.
@@ -2165,6 +2410,7 @@ class TestIncrementalIntegration(unittest.TestCase):
                                 banks.observation, banks.structure,
                                 tuple(layer.project_memory(banks, use_checkpoint=use_checkpoint)
                                       for layer in model.decoder.layers),
+                                observation_keys if observation_keys is not None else
                                 implementation.prepare_attention_keys(
                                     banks.observation.xyz, banks.observation.mask,
                                     spatial_bias=model.decoder.spatial_bias),
@@ -2191,6 +2437,8 @@ class TestIncrementalIntegration(unittest.TestCase):
                     try:
                         with (patch.object(implementation, "prepare_attention_features",
                                            record_features),
+                              patch.object(model_implementation, "prepare_attention_features",
+                                           record_features),
                               patch.object(model.decoder, "prepare_memory", capture)):
                             result = sample_training_loss(
                                 model, xyz, mask, target, amp=amp, h0=.05,
@@ -2209,8 +2457,13 @@ class TestIncrementalIntegration(unittest.TestCase):
                                 for i, (_, x) in enumerate(inputs):
                                     self.assertIs(x, masked[1 if i % 4 < 2 else 0][1])
                             else:
-                                self.assertFalse(masked)
+                                # EC-164 prepares one Observation input for Structure,
+                                # but this independent Decoder reference deliberately
+                                # does not consume it.
+                                self.assertEqual(len(masked), 1)
+                                self.assertIs(masked[0][0], mem.observation.features)
                                 self.assertEqual(len({id(x) for _, x in inputs}), 2 * layers)
+                                self.assertTrue(all(x is not masked[0][1] for _, x in inputs))
                             outputs[0].geometry_raw.retain_grad()
                             tracked = (mem.observation.features, mem.structure.features,
                                        mem.structure.xyz, outputs[0].geometry_raw)

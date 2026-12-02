@@ -1,7 +1,38 @@
-# RGFormer 施工证据 · v4.1.163 / EC-163
+# RGFormer 施工证据 · v4.1.164 / EC-164
 
-本文件集中记录当前施工证据与关键历史实测。EC-163 的生产实现及 CPU 证据如下，EC-162 及更早记录保留；历史算法描述以现行源码为准。
+本文件集中记录当前施工证据与关键历史实测。EC-164 的生产实现及 CPU 证据如下，EC-163 及更早记录保留；历史算法描述以现行源码为准。
 
+
+## EC-164 · Structure Encoder 与 Decoder 同源 Observation Memory 输入跨模块复用
+
+**状态：** 生产实现完成；两项新增专项及直接相关回归通过。原正式整体方案未预设本 EC 的具体内容；本轮依据真实生产编码路径选择重复准备消除，不声明旧实现存在数学错误。
+输入 v4.1.163 / Git `0d8a740a17a8b1948695336135e6212c5a8cbd8e`，输入 ZIP SHA256 `511970a266ceb90007260ffc94c9b74e2ca347e030f112e78609da98d0cc72bc`。
+
+### 生产实现
+
+依据 DESIGN §3.5 / §4.4 / §8.3，RGFormer.encode 对同一次构建的 Observation Memory 在两个注意力消费者之前仅准备一份保留原 dtype 与 autograd 的屏蔽特征，以及一份 key 有效性与安全掩码。FP32 屏蔽坐标按两侧空间偏置需求的并集准备，关闭偏置的一侧不持有坐标；两侧均关闭时不构造坐标。Structure 的动态 U、Decoder 的逐步查询、每层独立 Q/K/V 与偏置、原生 autocast、真实边 mask、空记忆隔离、checkpoint 与完整跨步梯度均保留。共享仅在本次 encode 内，由明确的同一 MemoryBank 来源建立，不按数值或存储地址判断，不新增持久状态、模型参数、配置或文件 schema。正式默认多层配置中原两个模块各自准备一次，合为一次；默认 FP32 512×256 观测特征少构造一份 512 KiB 局部输入，另有必要的 512×3 FP32 坐标与 mask 准备复用。共享节点可能改变低位梯度累加顺序，更长的特征持有生命周期与实际 autocast、checkpoint 保存/重算策略可能抵消资源收益；不承诺整网峰值或加速。
+
+- `rgformer/model.py`：将观测级构建抽为 `_encode_observation`，保留 `encode_memories` 独立双 bank 接口；`RGFormer.encode` 在实际 observation 生成后用 `_shared_observation_inputs` 产生本次编码私有的两侧 key layout 和一份 live 屏蔽特征，显式传给 Structure 与 Decoder。混合偏置时仅建立必要的坐标，关闭偏置的一侧的 layout 不保留坐标；没有额外的持久状态或 device/host 同步。
+- `rgformer/structure.py`：接收可选的原 bank 专用准备输入，单层也可消费外层共享准备；独立调用保留原本多层局部共享和单层自包含路径。连续 U、独立 K/V 和 checkpoint 显式输入保持。
+- `rgformer/decoder.py`：复用外层 Observation layout 和特征，Structure Memory 仍独立构建其准备输入。仅收到本次 bank 专用 prepared 输入才使用；通用独立调用保留原 EC-159/160 行为。Memory 仍持有原 bank 与逐层独立 K/V，不新增屏蔽特征字段。
+- `tests/incremental_decoder.py`：实际双板正式 N+1 训练，比较独立两模块准备与生产共享路径；两层 Structure、两层 Decoder 的独立8个 Observation K/V Linear 输入对象由2份→1份，反向重放保持相同对象，FP32/CPU BF16、冻结两模块、正式损失、原 observation feature VJP、首板 raw VJP、全部参数梯度和 RNG 对照通过。混合非空/padding、全空样本、NaN 无效行、两侧空间偏置四种组合、单层、连续观测坐标及特征 VJP、独立模块零层防御路径、inference_mode 与新 bank 生命周期通过。更新原 EC-159/160 测试的实际准备计数所有者，保留独立参考路径与原断言价值。
+
+### 实际回归
+
+```text
+python -m unittest -v \\
+  tests.incremental_decoder.TestIncrementalIntegration.test_cross_module_observation_inputs_formal_supervision \\
+  tests.incremental_decoder.TestIncrementalIntegration.test_cross_module_observation_inputs_bias_padding_and_lifetime \\
+  tests.incremental_decoder.TestIncrementalIntegration.test_fixed_memory_key_layout_reuse_in_formal_multiplate_training \\
+  tests.incremental_decoder.TestIncrementalIntegration.test_shared_fixed_projection_inputs_in_formal_supervision \\
+  tests.dual_memory.TestStructureMemory.test_fixed_observation_inputs_shared_across_structure_layers \\
+  tests.dual_memory.TestStructureMemory.test_fixed_observation_inputs_disabled_bias_single_and_inference \\
+  tests.incremental_decoder.TestIncrementalIntegration.test_fixed_memory_projection_checkpoint_formal_supervision
+Ran 7 tests in 29.971s
+OK
+```
+
+Linux CPU 实际7项通过。首轮四项回归中新增边界测试曾直接用零层构造完整 RGFormer，被正式 ConfigError 正确拒绝；已修正为独立零层 StructureEncoder 防御边界测试，没有放宽配置，最终上述7项通过。宿主解释器启动报告无关 spreadsheet runtime warmup 异常，实际测试进程返回0。未重跑全量 test_core、CLI/training_engine，未实测 CUDA、目标资源或实际工业学习。所有原有效待验及本轮专项统一登记于 DEFERRED_VALIDATION.md。
 
 ## EC-163 · 观测记忆同源跨级静态插值计划复用
 
