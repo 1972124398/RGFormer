@@ -695,6 +695,7 @@ class _PlateStageUnits(NamedTuple):
     corner: _TermStageUnits | None
     thickness: _TermStageUnits | None
     corner_vjp: _SelectedCornerVJP | None = None
+    total_candidate: bool = False
 
 
 class _CornerCost(NamedTuple):
@@ -1325,13 +1326,17 @@ def matched_plate_cost(pred: Plate, target: Plate, beta: float, h0: float,
 
 def _match_plate_set(pred: Plate, target: Plate, beta: float, h0: float,
                      thickness_weight: float, *, pair_chunk: int,
-                     collect_stage_units=False, corner_stage_weight: float | None = None):
+                     collect_stage_units=False, corner_stage_weight: float | None = None,
+                     collect_total_units=False):
     """Exactly one global Hungarian assignment, then differentiable recompute.
 
     Only the cost matrix crosses to CPU; its graph does not exist. The
     matched gather reads original FP32 plate parameters, not detached copies.
     """
     n, _ = _validate_pair(pred, target, matched=True)
+    if collect_total_units and corner_stage_weight is None:
+        raise ValueError("total loss workspace requires the stage Plate weight")
+    total_candidate = False
     # Only the formal weighted training objective supplies this weight.
     # The public per-pair API keeps its original independent live graph.
     collect_stage_vjp = (
@@ -1349,15 +1354,23 @@ def _match_plate_set(pred: Plate, target: Plate, beta: float, h0: float,
             if not np.isfinite(cost_cpu).all():
                 raise FloatingPointError("non-finite matching cost")
             row, col = linear_sum_assignment(cost_cpu)
-            if collect_stage_units:
+            if collect_stage_units or collect_total_units:
                 # The matrix is already on CPU for the assignment. Use
                 # its selected FP32 costs to avoid stage-only arithmetic
                 # on ordinary samples, without another device sync.
                 # A factor-two margin leaves the final decision to the
                 # actual matched recompute, not to this detached prefilter.
-                collect_stage_units = bool(
-                    cost_cpu[row, col].mean(dtype=np.float64)
-                    < 2.0 * _CORNER_MEAN_REPAIR_BAND)
+                selected_mean = float(cost_cpu[row, col].mean(dtype=np.float64))
+                if collect_total_units:
+                    # A tiny nonnegative total requires a tiny weighted
+                    # Plate contribution. Even ordinary unweighted costs
+                    # can be candidates with a small stage coefficient.
+                    total_candidate = (
+                        selected_mean * float(np.float32(corner_stage_weight))
+                        < 2.0 * _CORNER_MEAN_REPAIR_BAND)
+                collect_stage_units = (
+                    (collect_stage_units or total_candidate)
+                    and selected_mean < 2.0 * _CORNER_MEAN_REPAIR_BAND)
             del cost_cpu
         with phase("match.indices_to_device"):
             row_idx = torch.as_tensor(row, device=pred.center.device, dtype=torch.long)
@@ -1367,6 +1380,12 @@ def _match_plate_set(pred: Plate, target: Plate, beta: float, h0: float,
             take_plates(pred, row_idx), take_plates(target, col_idx),
             beta, h0, thickness_weight, collect_stage_units=collect_stage_units,
             collect_stage_vjp=collect_stage_vjp)
+    if total_candidate:
+        # The scalar total may need recovery even when no tiny geometric
+        # workspace or joint VJP was requested by the matched recompute.
+        if stage_units is None:
+            stage_units = _PlateStageUnits(None, None)
+        stage_units = stage_units._replace(total_candidate=True)
     return PlateMatch(row_idx, col_idx, terms), stage_units
 
 
@@ -1385,7 +1404,37 @@ def _eos_vector(eos_logits: Sequence[torch.Tensor]) -> torch.Tensor:
 
 
 
+class _LossReduction(NamedTuple):
+    metric: torch.Tensor
+    value: torch.Tensor
+    tiny_units: torch.Tensor | None
+
+
+@torch.no_grad()
+def _weighted_loss_tiny_units(mantissa, exponent, weight, physical):
+    """A detached weighted contribution in the shared 2**-160 unit.
+
+    Only finite nonnegative physical values in the final tiny band need
+    this scalar. Normalize the input before applying the stored FP32
+    stage coefficient; do not multiply a physical subnormal by it.
+    Inactive values (including nonfinite ones) cannot contaminate the
+    final correction. The caller still checks the original physical loss.
+    """
+    active = (torch.isfinite(physical) & (physical >= 0.)
+              & (physical < _CORNER_MEAN_REPAIR_BAND))
+    m, e = torch.frexp(torch.where(active, mantissa, 0.))
+    wm, we = math.frexp(float(np.float32(weight)))
+    return _restore_fp32_units(
+        m * wm, e + exponent + we - _STAGE_PLATE_UNIT_EXPONENT)
+
+
 def _weighted_plate_values(values: torch.Tensor, weight: float):
+    result = _reduce_plate_values(values, weight)
+    return result.metric, result.value
+
+
+def _reduce_plate_values(values: torch.Tensor, weight: float, *,
+                         collect_total_units=False):
     """Return the ordinary Plate metric and its live stage-weighted mean.
 
     The detached Hungarian matrix and matched per-plate costs are FP32.
@@ -1403,11 +1452,11 @@ def _weighted_plate_values(values: torch.Tensor, weight: float):
     """
     ordinary = _mean_nonnegative(values, 0)
     stored_weight = float(np.float32(weight))
-    if stored_weight == 1.0:
-        return ordinary.detach(), ordinary
-    live = ordinary * weight
-    if values.shape[0] == 1:
-        return ordinary.detach(), live
+    live = ordinary if stored_weight == 1.0 else ordinary * weight
+    units = (_weighted_loss_tiny_units(ordinary.detach(), 0, weight, live.detach())
+             if collect_total_units else None)
+    if stored_weight == 1.0 or values.shape[0] == 1:
+        return _LossReduction(ordinary.detach(), live, units)
 
     with torch.no_grad():
         peak = values.amax()
@@ -1428,9 +1477,12 @@ def _weighted_plate_values(values: torch.Tensor, weight: float):
         wm, we = math.frexp(stored_weight)
         restored = _restore_fp32_units(mean * wm, exponent + we)
         value = torch.where(active, restored, live)
+        if collect_total_units:
+            recovered_units = _weighted_loss_tiny_units(mean, exponent, weight, value)
+            units = torch.where(active, recovered_units, units)
     if torch.is_grad_enabled() and live.requires_grad:
         value = _RecoveredForwardValue.apply(live, value)
-    return ordinary.detach(), value
+    return _LossReduction(ordinary.detach(), value, units)
 
 
 
@@ -1566,6 +1618,15 @@ class _StageThicknessVJP(torch.autograd.Function):
 def _weighted_matched_plate_values(terms: PlateCostTerms, weight: float,
                                    stage_units: _PlateStageUnits | None, *,
                                    thickness_parameters: tuple[float, float, float] | None = None):
+    result = _reduce_matched_plate(
+        terms, weight, stage_units, thickness_parameters=thickness_parameters)
+    return result.metric, result.value
+
+
+def _reduce_matched_plate(terms: PlateCostTerms, weight: float,
+                          stage_units: _PlateStageUnits | None, *,
+                          thickness_parameters: tuple[float, float, float] | None = None,
+                          collect_total_units=False):
     """Formal weighted Plate reduction with optional joint selected VJPs.
 
     A subnormal lambda/N can lose its significand before the thickness
@@ -1583,12 +1644,15 @@ def _weighted_matched_plate_values(terms: PlateCostTerms, weight: float,
         # Detach only the thickness penalty's old derivative edge, not the
         # actual selected distance or the corner/own-history computation.
         # Reuse exactly the same forward, including any stage recovery.
-        metric, live = _weighted_matched_plate_reduction(
+        result = _weighted_matched_plate_reduction(
             terms._detach_weighted_thickness(),
-            weight, stage_units)
-        live = _StageThicknessVJP.apply(live, distance, weight, *thickness_parameters)
+            weight, stage_units, collect_total_units=collect_total_units)
+        live = _StageThicknessVJP.apply(
+            result.value, distance, weight, *thickness_parameters)
     else:
-        metric, live = _weighted_matched_plate_reduction(terms, weight, stage_units)
+        result = _weighted_matched_plate_reduction(
+            terms, weight, stage_units, collect_total_units=collect_total_units)
+        live = result.value
 
     # Matched recompute has retained only the selected live delta for this
     # path; its original per-pair value is detached. Attach precisely one
@@ -1597,11 +1661,12 @@ def _weighted_matched_plate_values(terms: PlateCostTerms, weight: float,
         selected = stage_units.corner_vjp
         live = _StageCornerVJP.apply(
             live, selected.delta, selected.scaled, selected.wide, selected.beta, weight)
-    return metric, live
+    return _LossReduction(result.metric, live, result.tiny_units)
 
 
 def _weighted_matched_plate_reduction(terms: PlateCostTerms, weight: float,
-                                      stage_units: _PlateStageUnits | None):
+                                      stage_units: _PlateStageUnits | None, *,
+                                      collect_total_units=False):
     """Reduce tiny selected Plate terms before physical FP32 rounding.
 
     Assignment, D4 selection and public per-pair costs remain unchanged.
@@ -1614,10 +1679,14 @@ def _weighted_matched_plate_reduction(terms: PlateCostTerms, weight: float,
     radial derivatives and the complete autoregressive graph.
     """
     values = terms.total
-    metric, live = _weighted_plate_values(values, weight)
+    result = _reduce_plate_values(values, weight, collect_total_units=collect_total_units)
+    metric, live, units = result
+    # Keep a single unit-weight plate's original public forward value.
+    # For the final total, however, its unrounded contribution is useful.
+    restore_component = values.numel() > 1 or float(np.float32(weight)) != 1.0
     if (stage_units is None or stage_units.corner is None
-            or (values.numel() == 1 and float(np.float32(weight)) == 1.0)):
-        return metric, live
+            or (not restore_component and not collect_total_units)):
+        return result
 
     with torch.no_grad():
         active = (torch.isfinite(values).all() & (values >= 0.).all()
@@ -1655,10 +1724,14 @@ def _weighted_matched_plate_reduction(terms: PlateCostTerms, weight: float,
                                  restored_metric, metric)
         wm, we = math.frexp(float(np.float32(weight)))
         restored = _restore_fp32_units(mean_work * wm, unit + we)
-        value = torch.where(eligible & torch.isfinite(restored), restored, live)
-    if torch.is_grad_enabled() and live.requires_grad:
+        eligible = eligible & torch.isfinite(restored)
+        value = torch.where(eligible, restored, live) if restore_component else live
+        if collect_total_units:
+            recovered_units = _weighted_loss_tiny_units(mean_work, unit, weight, value)
+            units = torch.where(eligible, recovered_units, units)
+    if torch.is_grad_enabled() and live.requires_grad and restore_component:
         value = _RecoveredForwardValue.apply(live, value)
-    return metric, value
+    return _LossReduction(metric, value, units)
 
 
 def _eos_tail_value(mantissa, exponent, weight):
@@ -1735,6 +1808,12 @@ class _StageEOSVJP(torch.autograd.Function):
 
 
 def _balanced_eos_values(logits: torch.Tensor, weight: float = 1.0):
+    result = _reduce_balanced_eos(logits, weight)
+    return result.metric, result.value
+
+
+def _reduce_balanced_eos(logits: torch.Tensor, weight: float = 1.0, *,
+                         collect_total_units=False):
     """Detached unweighted metric and live weighted balanced BCE.
 
     Preserve the ordinary FP32 path. If *all* signed BCE logits are in
@@ -1788,11 +1867,44 @@ def _balanced_eos_values(logits: torch.Tensor, weight: float = 1.0):
         else:
             value = torch.where(weighted_risk,
                                 _eos_tail_value(mantissa, exponent, weight), live)
+        units = None
+        if collect_total_units:
+            stored_units = _weighted_loss_tiny_units(ordinary, 0, weight, value)
+            recovered_units = _weighted_loss_tiny_units(
+                mantissa, exponent, weight, value)
+            units = torch.where(weighted_risk, recovered_units, stored_units)
     if joint:
         value = _StageEOSVJP.apply(value, logits, weight)
     elif torch.is_grad_enabled() and live.requires_grad:
         value = _RecoveredForwardValue.apply(live, value)
-    return metric, value
+    return _LossReduction(metric, value, units)
+
+
+def _combine_sample_loss(plate: _LossReduction, eos: _LossReduction) -> torch.Tensor:
+    """Round the sum of tiny weighted terms once, with the original VJP.
+
+    The two public terms/metrics remain independently rounded. Their
+    unrounded stage contributions can together span a different FP32
+    quantum than the sum of those rounded terms. Recovery is restricted
+    to the tiny final band, never substitutes for a nonfinite loss, and
+    retains no workspace in the backward graph.
+    """
+    live = plate.value + eos.value
+    if plate.tiny_units is None or eos.tiny_units is None:
+        return live
+    with torch.no_grad():
+        work = plate.tiny_units + eos.tiny_units
+        active = (torch.isfinite(live) & (live >= 0.)
+                  & (live < _CORNER_MEAN_REPAIR_BAND)
+                  & torch.isfinite(work) & (work >= 0.))
+        safe = torch.where(active, work, 0.)
+        exponent = torch.full_like(safe, _STAGE_PLATE_UNIT_EXPONENT,
+                                   dtype=torch.int32)
+        restored = _restore_fp32_units(safe, exponent)
+        value = torch.where(active, restored, live)
+    if torch.is_grad_enabled() and live.requires_grad:
+        return _RecoveredForwardValue.apply(live, value)
+    return value
 
 
 def _balanced_eos(logits: torch.Tensor) -> torch.Tensor:
@@ -1872,21 +1984,24 @@ def sample_training_loss(model, points: torch.Tensor, point_mask: torch.Tensor,
             match, stage_units = _match_plate_set(
                 pred, target_plates, beta, h0, thickness_weight,
                 pair_chunk=pair_chunk,
-                # Multiple physical FP32 costs can lose the sample
-                # mean's last bit before reduction, even at lambda=1.
-                # A nonunit stage can also expose a single rounded cost.
+                # Even a single unit-weight plate can contribute an
+                # unrounded tiny value to the final Plate+EOS total.
                 # The existing CPU assignment prefilter skips ordinary
                 # samples without additional device synchronization.
                 collect_stage_units=(n > 1 or float(np.float32(lambda_plate)) != 1.0),
-                corner_stage_weight=lambda_plate)
+                corner_stage_weight=lambda_plate, collect_total_units=True)
         with phase("train.loss_reduce"):
             terms = match.terms
-            plate_loss, weighted_plate = _weighted_matched_plate_values(
+            collect_total_units = stage_units is not None and stage_units.total_candidate
+            plate_result = _reduce_matched_plate(
                 terms, lambda_plate, stage_units,
-                thickness_parameters=(beta, h0, thickness_weight))
+                thickness_parameters=(beta, h0, thickness_weight),
+                collect_total_units=collect_total_units)
             logits = _eos_vector(eos_logits)
-            eos_loss, weighted_eos = _balanced_eos_values(logits, lambda_eos)
-            loss = weighted_plate + weighted_eos
+            eos_result = _reduce_balanced_eos(
+                logits, lambda_eos, collect_total_units=collect_total_units)
+            loss = _combine_sample_loss(plate_result, eos_result)
+            plate_loss, eos_loss = plate_result.metric, eos_result.metric
             if not bool(torch.isfinite(loss).item()):
                 raise FloatingPointError("non-finite training loss")
             if not loss.requires_grad:

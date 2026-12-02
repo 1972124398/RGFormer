@@ -1,6 +1,29 @@
-# RGFormer 施工证据 · v4.1.145 / EC-145
+# RGFormer 施工证据 · v4.1.146 / EC-146
 
-本文件集中记录当前施工证据与关键历史实测。EC-145 的生产实现及 CPU 证据如下，EC-144 及更早记录保留。
+本文件集中记录当前施工证据与关键历史实测。EC-146 的生产实现及 CPU 证据如下，EC-145 及更早记录保留。
+
+## EC-146 · 极小阶段 Plate/EOS 总损失联合归约恢复
+
+**状态：** 生产源码整改完成，直接专项及完整监督模块 CPU 回归通过。依据 DESIGN §5.5、§6.1、§8.3；本轮自主选择已由 EC-145 实际整网回归暴露的总损失舍入缺口，不改变设计公式。输入 Git `2ea398ac7adecf2b1fe701c6dd9333593c62afb4`；输入 ZIP SHA256 `19995592e218df84511f404c8c9fd9b6c8f52d091e7f73371ef07116799796bf`。
+
+### 实际缺陷与生产修复
+
+- EC-146 修复已加权 Plate 与 EOS 分别恢复为物理 FP32 后再相加造成的假零或额外量化单位。在原 EC-145 的真实双板 N+1 算例中，Plate 实际样本贡献为0.625u，EOS 贡献为ln(2)u（u=2**-149），旧总损失2u，按联合归约应为1u；另一单板算例的0.25u与Softplus(-1)u分别舍入为0，联合后恢复为u。新版利用原 Hungarian CPU 已选代价及实际存储阶段 Plate 权重预筛，仅对可能处于极小总损失带的样本，保留两项独立的2**-160工作单位并在总和后一次恢复FP32。单板单位权重也可收集私有工作值；EOS 极负尾部复用原二进制恢复，普通未加权指标与小阶段权重的乘积先在工作单位形成。原公开组件/未加权样本日志、匹配矩阵、D4/Hungarian、N+1 自身历史、解析 VJP、正常样本和非有限拒绝保持。新增1项独立专项并更新原真实网络回归；完整监督模块64项（63通过、1目标CUDA BF16跳过、0失败/错误）。目标设备、真实工业学习及全部既有待验集中验证。
+- `rgformer/losses.py`：新增私有 `_LossReduction`，从原 Plate 选中重算、普通阶段乘法及 EOS 尾部恢复提取 detached 标量工作值；原两值 helper 接口保留。`_match_plate_set` 利用原已同步 CPU 选中代价均值和阶段权重进行保守预筛，无额外设备同步；普通样本不执行最终工作单位恢复。单板单位阶段权重的独立指标保持原公开 pair cost，另收集总和所需的未舍入贡献。
+- `_combine_sample_loss` 在有限非负且原总损失低于原风险带时共同恢复，保留原两条 live 梯度边（`_RecoveredForwardValue`），不保存恢复张量供 backward。无新增 FP64 设备训练计算、网络参数、配置或持久状态。普通数值、非有限失败以及公开匹配接口仍按原路径。
+- 独立指标与日志仍按各自定义舍入；极小区 `loss` 不必等于已舍入的两个阶段分项之和。既有 EC-145 双板整网回归的 `2u` 预期是上一版本历史结果，现按实际存储参数独立 binary64 公式修正为 `1u`；其 Plate 指标仍为 `u`，中心预测头梯度不变。
+
+### 本轮实际验证
+
+- Linux CPU / Python 3.13.5 / PyTorch 2.10.0+cpu，CPU 线程 2；CUDA 不可用。
+- `tests.set_supervision.TestPlateSetMath.test_joint_tiny_sample_loss_before_final_rounding`：六组真实 FP32 板件与实际匹配、普通/极负 EOS logits、两项分别为零、正常 Plate 值乘极小阶段权重、真零、普通预筛及非有限保护；独立 binary64 参考、CPU BF16 autocast 非重入 checkpoint、原分项值与解析 VJP 逐位一致。
+- `tests.set_supervision.TestRealSampleSupervision.test_real_selected_plate_mean_at_unit_stage_weight`：复用真实 RGFormer 双板 N+1 FP32/CPU BF16 checkpoint 测试，验证正确总 loss、独立 Plate 指标、终端候选排除及原中心 head 反向。以上两项专项合计通过（3.345秒）。
+- 完整 `tests.set_supervision` 分两组实际执行：数学组 45 项（15.007秒）；训练序列与真实模型组 19 项（26.909秒）；共 64 项、63通过、1目标CUDA BF16跳过、0失败/错误。未重跑全量 `test_core`、`tests.training_engine`、完整 CLI 或正式工业学习。
+
+### 边界与待验证
+
+- 修复只覆盖最终小损失风险带内的联合物理恢复，不承诺 FP32 全域/精确舍入中点正确舍入，不修复更早的已存储几何、乘积、分项计算、非候选或后续梯度累积量化；不宣称真实工业数据的发生率、速度或学习收益。
+- 目标设备 `frexp/ldexp`、FTZ、CPU 预筛的实际保守性、极小分项及整网真实梯度/资源仍需统一验证。全部旧待验保留。
 
 ## EC-145 · 匹配后极小 Plate 样本均值与阶段权重的联合恢复
 

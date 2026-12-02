@@ -2,6 +2,7 @@
 from itertools import permutations
 from pathlib import Path
 import unittest
+import math
 from unittest.mock import patch
 
 import numpy as np
@@ -89,6 +90,86 @@ def full_graph_d4_reference(delta, beta, corner_indices, permutations):
 
 
 class TestPlateSetMath(unittest.TestCase):
+
+    def test_joint_tiny_sample_loss_before_final_rounding(self):
+        """EC-146: Plate + EOS round once, without changing either VJP."""
+        from rgformer import losses
+        from torch.utils.checkpoint import checkpoint
+
+        u = 2.**-149
+        # Cases exercise a false extra quantum, two separately zero terms,
+        # the existing all-negative EOS tail, and a normal Plate mean with
+        # a tiny stage coefficient. The last two preserve exact zero and
+        # the ordinary path (including the host prefilter).
+        cases = [
+            ([.5, 1.], 2.**-74, 1., [0., 0., 0.], u),
+            ([.5], 2.**-74, 1., [-1., 1.], u),
+            ([.5], 2.**-74, 1., [-104.5, 104.5], 1.),
+            ([.5], 1., u, [-1., 1.], u),
+            ([0.], 1., 1., [-200., 200.], 1.),
+            ([.5, 1.], .1, 1., [0., 0., 0.], 1.),
+        ]
+        for factors, scale, pw, raw_logits, ew in cases:
+            n = len(factors)
+            target = axis_plates([2. * i for i in range(n)], thickness=1.)
+            center = target.center.clone()
+            center[:, 2] = torch.tensor(factors) * scale
+            center.requires_grad_()
+            logits = torch.tensor(raw_logits, dtype=torch.float32, requires_grad=True)
+            physical_plate = (center.detach().double()[:, 2].square().mean() / 2
+                              * float(torch.tensor(pw)))
+            signed = torch.cat((logits.detach().double()[:-1],
+                                -logits.detach().double()[-1:]))
+            soft = torch.nn.functional.softplus(signed)
+            physical_eos = (.5 * soft[:-1].mean() + .5 * soft[-1]
+                            ) * float(torch.tensor(ew))
+            expected = (physical_plate + physical_eos).float()
+
+            def calculate(c, z, recover):
+                pred = Plate(c, target.rotation, target.extent, target.thickness)
+                match, units = losses._match_plate_set(
+                    pred, target, 1., 1., 0., pair_chunk=1,
+                    collect_stage_units=(n > 1 or pw != 1.),
+                    corner_stage_weight=pw, collect_total_units=recover)
+                self.assertEqual(match.col_indices.tolist(), list(range(n)))
+                enabled = recover and units is not None and units.total_candidate
+                if recover:
+                    self.assertEqual(enabled, bool(physical_plate < 2.**-124))
+                plate = losses._reduce_matched_plate(
+                    match.terms, pw, units, thickness_parameters=(1., 1., 0.),
+                    collect_total_units=enabled)
+                eos = losses._reduce_balanced_eos(z, ew, collect_total_units=enabled)
+                total = losses._combine_sample_loss(plate, eos)
+                return total, plate.metric, eos.metric, plate.value, eos.value
+
+            with self.subTest(factors=factors, scale=scale, pw=pw, logits=raw_logits, ew=ew):
+                old = calculate(center, logits, False)
+                with torch.autocast("cpu", dtype=torch.bfloat16):
+                    new = checkpoint(lambda c, z: calculate(c, z, True),
+                                     center, logits, use_reentrant=False)
+                torch.testing.assert_close(new[0], expected, rtol=2e-6, atol=0.)
+                for before, after in zip(old[1:], new[1:]):
+                    torch.testing.assert_close(before, after, rtol=0., atol=0.)
+                before = torch.autograd.grad(old[0], (center, logits))
+                after = torch.autograd.grad(new[0], (center, logits))
+                for a, b in zip(before, after):
+                    torch.testing.assert_close(a, b, rtol=0., atol=0.)
+                with torch.no_grad():
+                    no_grad = calculate(center, logits, True)
+                torch.testing.assert_close(no_grad[0], new[0], rtol=0., atol=0.)
+                if scale == 2.**-74 and n == 2:
+                    self.assertEqual(old[0].item(), 2*u)
+                    self.assertEqual(new[0].item(), u)
+                elif n == 1 and factors == [.5] and pw == 1. and raw_logits[0] < 0:
+                    self.assertEqual(old[0].item(), 0.)
+                    self.assertEqual(new[0].item(), u)
+
+        # Nonfinite physical operands are not repaired into a finite loss.
+        bad = torch.tensor(float("inf"), requires_grad=True)
+        zero = torch.tensor(0.)
+        a = losses._LossReduction(zero, bad, zero)
+        b = losses._LossReduction(zero, zero, zero)
+        self.assertTrue(torch.isinf(losses._combine_sample_loss(a, b)))
 
     def test_selected_plate_mean_before_physical_rounding(self):
         """EC-145: one sample mean and stage product before physical rounding."""
@@ -2758,7 +2839,12 @@ class TestRealSampleSupervision(unittest.TestCase):
                         amp=amp, h0=h0, effective_loss=effective)
                     self.assertEqual(len(seen), 3)
                     self.assertEqual(result.metrics["loss_plate"].item(), u)
-                    self.assertEqual(result.loss.item(), 2*u)  # BCE(0)*u rounds to u.
+                    # EC-146: the independent Plate metric still rounds to u,
+                    # but .625u + ln(2)*u is 1.318...u, not 2u.
+                    expected_total = (pair_ref.mean() + math.log(2.) * u).float()
+                    self.assertEqual(expected_total.item(), u)
+                    self.assertEqual(result.loss.item(), expected_total.item())
+                    self.assertEqual(result.metrics["loss"].item(), u)
                     self.assertFalse(result.metrics["loss_plate"].requires_grad)
                     result.loss.backward()
                     actual = torch.cat([out.plate.center.grad for out in seen[:2]])
