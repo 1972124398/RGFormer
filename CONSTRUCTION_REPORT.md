@@ -1,6 +1,31 @@
-# RGFormer 施工证据 · v4.1.138 / EC-138
+# RGFormer 施工证据 · v4.1.139 / EC-139
 
-本文件集中记录当前施工证据与关键历史实测。EC-138 的生产实现及 CPU 证据如下，EC-137 及更早记录保留。
+本文件集中记录当前施工证据与关键历史实测。EC-139 的生产实现及 CPU 证据如下，EC-138 及更早记录保留。
+
+## EC-139 · D4 选中角点极小代价的阶段权重联合恢复
+
+**状态：** 生产源码整改完成，直接相关 CPU 监督模块通过。自主选题依据 DESIGN §5.1–5.3、§6.1、§8.3；本轮只修复已选极小角点代价进入正式阶段 Plate 权重的数值断点，不修改设计公式、模型结构、数据契约、两项监督或配置。输入 Git `84c0afb77c0fdf5ae51708a047f83585b46e9a97`，输入 ZIP SHA256 `aabb4c4918222a230ce54dc3f98a499143446768c375e8a6ab9378e765c92413`。
+
+### 真实缺陷与生产实现
+
+- 用正常板件尺寸及 beta=.02（以实际 FP32 存储值为准），构造中心 z 偏移使四角径向代价约为 0.25u，u=2**-149。原 EC-138 矩阵及匹配后物理代价均合法舍入为0；当有效阶段 Plate 权重为2**100，原生产加权项仍为0，而独立 binary64 参考为4.440891569105034e-16。本轮实际 `match_plate_set` 同一生产匹配内核和阶段归约恢复至该参考值；中心 VJP 原/新均为 [0,0,237265648]。该范围诊断不是推荐的超参数或真实学习证据。
+- `rgformer/losses.py` 保留原 public `PlateCostTerms`、`PlateMatch`、`plate_cost_matrix`、`matched_plate_terms`、`match_plate_set` 等接口及原物理 FP32 数值。普通、extended D4 选择走同一已有 EC-138 物理值修复，首最小与全局 Hungarian 不变；内部匹配结果仅在需要时携带 `_CornerStageUnits`。实际已同步至 CPU 的选中矩阵代价均值以两倍风险带为保守预筛，最终以匹配后 live 物理均值判定。有效存储 FP32 权重不大于1或普通样本不进入 stage-only 计算。没有新增 host-device 同步、矩阵排列或持久缓存。
+- 对已选有限普通四角差，复用 `_corner_radial_work_units`，以2**-160 为阶段工作单位，在二次区由工作坐标平方和与存储 beta 尾数/指数计算，线性区在工作尺度扣除半 beta；保留 opposite-pair D4 归约。`_weighted_matched_plate_values` 仅在实际有限非负 matched 样本未加权均值小于2**-125时，将选中 tiny corner 工作均值与原已存储的 weighted thickness、其他普通行的存储总成本共同归约，乘实际存储阶段权重后恢复物理量。避免仅用已经舍入的 corner/样本日志重建训练 loss。没有新增 FP64 设备计算；CPU 的预筛不是生产几何精度路径。
+- 原 EC-135 `_weighted_plate_values` 的普通与仅存储成本回退仍保留；校正通过原 `_RecoveredForwardValue` 传回原 live loss VJP，不改变选中匹配、角点差图、厚度 VJP、历史图、EOS 或优化器。冻结几何路径也可计算前向数值。新工作单位仅参与候选样本的匹配后 O(N) 局部计算，不增加全排列工作量或额外 autograd 保存。
+
+### 实际功能证据
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，CPU线程2。旧输入 Git 源码直接加载与新生产代码最小算例比较如上。新增两项及上一轮三项直接相关回归先实际执行（5项通过，8.447秒）；最终完整 `tests.set_supervision` 51项（50通过、1目标CUDA BF16跳过、0失败/错误，19.327秒）。
+
+- `tests.set_supervision.TestPlateSetMath.test_stage_weight_recovers_unrounded_selected_corner_mean`：正常 beta 和板件尺寸、单板/多板、真实 D4 八种表示、两种 pair tile、公开三字段 terms 与真实匹配不变、零/非零次正规混合、独立 binary64 几何与 VJP、非重入 checkpoint、CPU autocast/no_grad、极小 beta 的二次/线性、宽中心但普通选中差、已存储厚度项及普通路径。
+- `tests.set_supervision.TestRealSampleSupervision.test_real_stage_weight_recovers_zero_stored_corner_mean`：实际 RGFormer FP32 和 CPU BF16 checkpoint、包内真实代码的双板 N+1 监督、自身预测历史，实际存储中心/旋转及长宽构造参考。四角径向代价约[.15,.15,.35,.35]u，全部匹配代价及未加权 metric 均为0，实际加权 Plate 项为非零；真实总 loss、中心/旋转 live VJP 与两预测头偏置梯度对照通过。
+- 原 EC-135、137、138 的真实网络测试保留原矩阵/匹配/metric/VJP 断言；仅将已选 tiny corner 的**加权 loss** 参考更新为实际存储几何在径向均值舍入之前的独立 binary64 公式。这是 EC-139 的明确修复，不再要求旧的先物理舍入再加权值。EC-137 的0.75u径向项不再先量化成1u进入加权；EC-138 的约0.99u 同理。完整既有监督模块回归实际通过。
+
+### 边界及待验
+
+- FP32 存储矩阵仍可能出现舍入并列；本轮不利用 stage-only 工作单位重新排序候选、改变 Hungarian 或 D4 首最小。未加权指标仍按原 FP32 物理匹配成本定义，允许为0而实际加权项非零。本轮不恢复更早角点差、已量化的厚度项或其他非候选中间值，不保证全域最近偶数正确舍入、次正规/FTZ 或任意上游梯度的范围恢复。
+- 仅有效存储权重>1且原样本均值处于风险带时启用；权重<=1、普通样本、非有限或不可用候选保持原路径。真实不可表示值的原数值失败语义不变。原候选选中差仍以存储 FP32 为基准；极端低位不是实际工业学习收益证据。
+- 目标 Windows/CUDA BF16、`frexp/ldexp` 和次正规/FTZ、实际矩阵与匹配后普通/宽路径候选、真实板数和候选率、O(N) 工作区及实际训练峰值/耗时仍待实测；本轮未重跑全量 test_core、training_engine、完整 CLI 或真实训练，不承诺性能或学习改善。全部此前待验及 v4.1.111 学习证据保持，按 README §7 / DESIGN §11.2 集中验证，无需本轮用户逐项验证。
 
 ## EC-138 · D4 极小径向代价的四角联合归约恢复
 

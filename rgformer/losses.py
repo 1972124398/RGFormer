@@ -474,16 +474,15 @@ _CORNER_MEAN_REPAIR_BAND = 2.0 ** -125
 _CORNER_MEAN_REPAIR_CHUNK = 4096
 
 
-def _corner_radial_work_units(delta, beta):
-    """Four finite corner vectors -> rho in units of 2**-126.
+def _corner_radial_work_units(delta, beta, *, unit_exponent=-126):
+    """Four finite corner vectors -> rho in the specified binary unit.
 
-    Selected rows have a tiny radial mean, not necessarily a tiny radius:
+    Selected rows have a tiny physical radial mean, not necessarily a tiny radius:
     with an ordinary beta, the quadratic penalty can be subnormal even
     when all coordinates and the norm are normal. Normalize each vector
     with a power of two, retain its squared radius for the quadratic
     branch, and postpone physical-unit rounding until after the mean.
     """
-    unit_exponent = -126
     # A normal binary scale also covers nonzero subnormal coordinates;
     # their smallest nonzero work coordinate is at least 2**-23.
     scale_exponent = torch.frexp(delta.abs().amax(dim=-1)).exponent.clamp_min(-126)
@@ -546,7 +545,45 @@ def _repair_tiny_d4_means(delta, means, beta, corner_indices, permutations):
     return values.reshape_as(means)
 
 
-def _d4_corner_cost(delta, beta, corner_indices, permutations):
+# Keep the stage-only working unit below the smallest unweighted cost
+# that any finite FP32 stage coefficient could restore. A cost which can
+# yield a nonzero FP32 weighted result has useful normal working units
+# here, even with the largest legal coefficient. This is not the unit of
+# the detached Hungarian matrix or of the public matched cost.
+_STAGE_CORNER_UNIT_EXPONENT = -160
+
+
+class _CornerStageUnits(NamedTuple):
+    valid: torch.Tensor
+    mean: torch.Tensor
+
+
+class _CornerCost(NamedTuple):
+    value: torch.Tensor
+    stage_units: _CornerStageUnits | None
+
+
+@torch.no_grad()
+def _selected_corner_stage_units(chosen, physical, beta):
+    """Only the selected D4 permutation, in detached stage working units.
+
+    A matrix tie remains a tie in the original stored FP32 costs; this
+    workspace cannot change the assignment, permutation or their VJP.
+    Use the already corrected live corner differences, not new geometry.
+    """
+    valid = ((physical >= 0.) & (physical < _CORNER_MEAN_REPAIR_BAND)
+             & torch.isfinite(chosen).all(dim=(-2, -1)))
+    radial = _corner_radial_work_units(
+        chosen.masked_fill(~valid[..., None, None], 0.), beta,
+        unit_exponent=_STAGE_CORNER_UNIT_EXPONENT)
+    a, b, c, d = radial.unbind(-1)
+    mean = ((a + c) + (b + d)) * 0.25
+    valid &= torch.isfinite(mean)
+    return _CornerStageUnits(valid, mean.masked_fill(~valid, 0.))
+
+
+def _d4_corner_result(delta, beta, corner_indices, permutations, *,
+                      collect_stage_units=False):
     """Select the exact D4 minimum; differentiate only its four corners.
 
     The discrete permutation has no derivative (DESIGN §5.3). Keep the
@@ -563,8 +600,9 @@ def _d4_corner_cost(delta, beta, corner_indices, permutations):
         means = _corner_mean_in_original_units(selected, units)
         means = _repair_tiny_d4_means(delta, means, beta, corner_indices, permutations)
         best = means.min(dim=-1)
-    if not (torch.is_grad_enabled() and delta.requires_grad):
-        return best.values
+    live_required = torch.is_grad_enabled() and delta.requires_grad
+    if not live_required and not collect_stage_units:
+        return _CornerCost(best.values, None)
     del radial, half_units, selected, units, means
 
     # The permutation belongs to the original live relative-corner
@@ -573,6 +611,10 @@ def _d4_corner_cost(delta, beta, corner_indices, permutations):
     # Reshape just the leading pair axes, so the helper also works on a
     # broadcast matrix of pairs if called differentiably.
     chosen = _gather_d4_corners(delta, best.indices, corner_indices, permutations)
+    stage_units = (_selected_corner_stage_units(chosen, best.values, beta)
+                   if collect_stage_units else None)
+    if not live_required:
+        return _CornerCost(best.values, stage_units)
 
     # Use the original norm, SmoothL1, mixed-unit mean and analytic VJPs.
     # All chosen values are read from live delta; selection alone is
@@ -583,8 +625,11 @@ def _d4_corner_cost(delta, beta, corner_indices, permutations):
     # Selection and matched recompute share the corrected value. The
     # numerical mean repair changes no derivative of the live four-corner
     # objective, and saves no extra tensor for backward.
-    return _RecoveredForwardValue.apply(live, best.values)
+    return _CornerCost(_RecoveredForwardValue.apply(live, best.values), stage_units)
 
+
+def _d4_corner_cost(delta, beta, corner_indices, permutations):
+    return _d4_corner_result(delta, beta, corner_indices, permutations).value
 
 
 @torch.no_grad()
@@ -897,7 +942,8 @@ class _ExtendedSelectedCornerMean(torch.autograd.Function):
             return grad, None, None, None
 
 
-def _extended_d4_corner_cost(delta, scaled, wide, beta, corner_indices, permutations):
+def _extended_d4_corner_result(delta, scaled, wide, beta, corner_indices, permutations,
+                               *, collect_stage_units=False):
     """Same D4 selection, including the first-minimum rule, in physical units."""
     with torch.no_grad():
         ordinary, half, eighth = _extended_corner_radials(delta, scaled, wide, beta)
@@ -908,10 +954,15 @@ def _extended_d4_corner_cost(delta, scaled, wide, beta, corner_indices, permutat
             wide[..., corner_indices, permutations])
         means = _repair_tiny_d4_means(delta, means, beta, corner_indices, permutations)
         best = means.min(dim=-1)
-    if not (torch.is_grad_enabled() and delta.requires_grad):
-        return best.values
+    live_required = torch.is_grad_enabled() and delta.requires_grad
+    if not live_required and not collect_stage_units:
+        return _CornerCost(best.values, None)
     del ordinary, half, eighth, means
     chosen = _gather_d4_corners(delta, best.indices, corner_indices, permutations)
+    stage_units = (_selected_corner_stage_units(chosen, best.values, beta)
+                   if collect_stage_units else None)
+    if not live_required:
+        return _CornerCost(best.values, stage_units)
     chosen_scaled = _gather_d4_corners(scaled, best.indices, corner_indices, permutations)
     # Use exactly the same selected indices for the unit indicator.
     chosen_wide = _gather_d4_corners(
@@ -927,10 +978,10 @@ def _extended_d4_corner_cost(delta, scaled, wide, beta, corner_indices, permutat
     if extended_rows.numel() == 0:
         radial, half = _radial_corner_terms(chosen, beta)
         live = _MixedUnitCornerMean.apply(radial, half)
-        return _RecoveredForwardValue.apply(live, best.values)
+        return _CornerCost(_RecoveredForwardValue.apply(live, best.values), stage_units)
     if extended_rows.numel() == use_extended.numel():
         live = _ExtendedSelectedCornerMean.apply(chosen, chosen_scaled, chosen_wide, beta)
-        return _RecoveredForwardValue.apply(live, best.values)
+        return _CornerCost(_RecoveredForwardValue.apply(live, best.values), stage_units)
 
     normal_rows = (~use_extended).nonzero(as_tuple=True)[0]
     flat = chosen.reshape(-1, 4, 3)
@@ -942,7 +993,12 @@ def _extended_d4_corner_cost(delta, scaled, wide, beta, corner_indices, permutat
     result = chosen.new_zeros(use_extended.shape)
     live = (result.index_copy(0, normal_rows, regular)
             .index_copy(0, extended_rows, extended).reshape(best.values.shape))
-    return _RecoveredForwardValue.apply(live, best.values)
+    return _CornerCost(_RecoveredForwardValue.apply(live, best.values), stage_units)
+
+
+def _extended_d4_corner_cost(delta, scaled, wide, beta, corner_indices, permutations):
+    return _extended_d4_corner_result(
+        delta, scaled, wide, beta, corner_indices, permutations).value
 
 
 def _pair_terms(pred_centers: torch.Tensor, ref_centers: torch.Tensor,
@@ -951,7 +1007,8 @@ def _pair_terms(pred_centers: torch.Tensor, ref_centers: torch.Tensor,
                 pred_products: _CornerProducts, ref_products: _CornerProducts,
                 corner_indices: torch.Tensor, permutations: torch.Tensor,
                 beta: float, h0: float, thickness_weight: float,
-                protect_wide: bool = False) -> PlateCostTerms:
+                protect_wide: bool = False,
+                collect_stage_units: bool = False) -> tuple[PlateCostTerms, _CornerStageUnits | None]:
     """Broadcast over paired dimensions; last corner dimensions are [4,3].
 
     Form D[k,l] only once, never an eight-permutation distance tensor.
@@ -971,10 +1028,12 @@ def _pair_terms(pred_centers: torch.Tensor, ref_centers: torch.Tensor,
     if protect_wide:
         scaled, wide = _extended_corner_vectors(
             delta, pred_centers, ref_centers, pred_offsets, ref_offsets)
-        corner = _extended_d4_corner_cost(
-            delta, scaled, wide, beta, corner_indices, permutations)
+        corner = _extended_d4_corner_result(
+            delta, scaled, wide, beta, corner_indices, permutations,
+            collect_stage_units=collect_stage_units)
     else:
-        corner = _d4_corner_cost(delta, beta, corner_indices, permutations)
+        corner = _d4_corner_result(delta, beta, corner_indices, permutations,
+                                   collect_stage_units=collect_stage_units)
     abs_h = (pred_h - ref_h).abs()
     if thickness_weight == 0.0:
         # A disabled loss must not evaluate an unneeded, potentially
@@ -987,7 +1046,7 @@ def _pair_terms(pred_centers: torch.Tensor, ref_centers: torch.Tensor,
         # intermediate ratio or radial derivative need not fit in FP32
         # when the actual weighted cost and VJP do.
         weighted_h = _weighted_thickness_rho(abs_h, beta, h0, thickness_weight)
-    return PlateCostTerms(corner, weighted_h, abs_h)
+    return PlateCostTerms(corner.value, weighted_h, abs_h), corner.stage_units
 
 
 @torch.no_grad()
@@ -1018,7 +1077,7 @@ def plate_cost_matrix(pred: Plate, target: Plate, beta: float, h0: float,
         for i in range(0, n, rows):
             for j in range(0, m, cols):
                 si, sj = slice(i, i + rows), slice(j, j + cols)
-                terms = _pair_terms(
+                terms, _ = _pair_terms(
                     pred.center[si, None], target.center[None, sj],
                     a[si, None], b[None, sj], pred_h[si, None], ref_h[None, sj],
                     pred_products=pred_products.select((si, None)),
@@ -1030,9 +1089,9 @@ def plate_cost_matrix(pred: Plate, target: Plate, beta: float, h0: float,
         return costs
 
 
-def matched_plate_terms(pred: Plate, target: Plate, beta: float, h0: float,
-                        thickness_weight: float) -> PlateCostTerms:
-    """Elementwise paired costs [N], retaining gradients to original plates."""
+def _matched_plate_terms(pred: Plate, target: Plate, beta: float, h0: float,
+                         thickness_weight: float, *, collect_stage_units=False):
+    """Elementwise paired costs, optionally with private stage working units."""
     _validate_pair(pred, target, matched=True)
     beta, h0, thickness_weight = _cost_parameters(beta, h0, thickness_weight)
     with torch.autocast(device_type=pred.center.device.type, enabled=False):
@@ -1046,7 +1105,14 @@ def matched_plate_terms(pred: Plate, target: Plate, beta: float, h0: float,
             ref_products=_prepare_corner_products(target),
             corner_indices=corner_indices, permutations=permutations,
             beta=beta, h0=h0, thickness_weight=thickness_weight,
-            protect_wide=_corner_range_risk(pred.center, target.center, a, b))
+            protect_wide=_corner_range_risk(pred.center, target.center, a, b),
+            collect_stage_units=collect_stage_units)
+
+
+def matched_plate_terms(pred: Plate, target: Plate, beta: float, h0: float,
+                        thickness_weight: float) -> PlateCostTerms:
+    """Elementwise paired FP32 costs [N], retaining original gradients."""
+    return _matched_plate_terms(pred, target, beta, h0, thickness_weight)[0]
 
 
 def matched_plate_cost(pred: Plate, target: Plate, beta: float, h0: float,
@@ -1054,9 +1120,9 @@ def matched_plate_cost(pred: Plate, target: Plate, beta: float, h0: float,
     return matched_plate_terms(pred, target, beta, h0, thickness_weight).total
 
 
-def match_plate_set(pred: Plate, target: Plate, beta: float, h0: float,
-                    thickness_weight: float, *,
-                    pair_chunk: int = DEFAULT_PAIR_CHUNK) -> PlateMatch:
+def _match_plate_set(pred: Plate, target: Plate, beta: float, h0: float,
+                     thickness_weight: float, *, pair_chunk: int,
+                     collect_stage_units=False):
     """Exactly one global Hungarian assignment, then differentiable recompute.
 
     Only the cost matrix crosses to CPU; its graph does not exist. The
@@ -1074,15 +1140,32 @@ def match_plate_set(pred: Plate, target: Plate, beta: float, h0: float,
             if not np.isfinite(cost_cpu).all():
                 raise FloatingPointError("non-finite matching cost")
             row, col = linear_sum_assignment(cost_cpu)
+            if collect_stage_units:
+                # The matrix is already on CPU for the assignment. Use
+                # its selected FP32 costs to avoid stage-only arithmetic
+                # on ordinary samples, without another device sync.
+                # A factor-two margin leaves the final decision to the
+                # actual matched recompute, not to this detached prefilter.
+                collect_stage_units = bool(
+                    cost_cpu[row, col].mean(dtype=np.float64)
+                    < 2.0 * _CORNER_MEAN_REPAIR_BAND)
             del cost_cpu
         with phase("match.indices_to_device"):
             row_idx = torch.as_tensor(row, device=pred.center.device, dtype=torch.long)
             col_idx = torch.as_tensor(col, device=pred.center.device, dtype=torch.long)
     with phase("match.matched_recompute"):
-        terms = matched_plate_terms(take_plates(pred, row_idx),
-                                    take_plates(target, col_idx),
-                                    beta, h0, thickness_weight)
-    return PlateMatch(row_idx, col_idx, terms)
+        terms, stage_units = _matched_plate_terms(
+            take_plates(pred, row_idx), take_plates(target, col_idx),
+            beta, h0, thickness_weight, collect_stage_units=collect_stage_units)
+    return PlateMatch(row_idx, col_idx, terms), stage_units
+
+
+def match_plate_set(pred: Plate, target: Plate, beta: float, h0: float,
+                    thickness_weight: float, *,
+                    pair_chunk: int = DEFAULT_PAIR_CHUNK) -> PlateMatch:
+    """One global Hungarian assignment and live FP32 matched recompute."""
+    return _match_plate_set(pred, target, beta, h0, thickness_weight,
+                            pair_chunk=pair_chunk)[0]
 
 
 def _eos_vector(eos_logits: Sequence[torch.Tensor]) -> torch.Tensor:
@@ -1138,6 +1221,45 @@ def _weighted_plate_values(values: torch.Tensor, weight: float):
     if torch.is_grad_enabled() and live.requires_grad:
         value = _RecoveredForwardValue.apply(live, value)
     return ordinary.detach(), value
+
+
+def _weighted_matched_plate_values(terms: PlateCostTerms, weight: float,
+                                   stage_units: _CornerStageUnits | None):
+    """Recover a stage-scaled tiny selected corner before physical rounding.
+
+    Public per-pair costs, the assignment, and the unweighted log metric
+    remain FP32. Only the weighted objective of an eligible sample uses
+    the selected corner's unrounded working-unit mean. Its thickness
+    contribution is the existing stored weighted thickness cost. Ordinary
+    rows retain their stored total. The original live loss supplies the
+    derivative, including the selected permutation's analytic radial VJP.
+    """
+    values = terms.total
+    metric, live = _weighted_plate_values(values, weight)
+    if stage_units is None:
+        return metric, live
+
+    with torch.no_grad():
+        active = (torch.isfinite(values).all() & (values >= 0.).all()
+                  & torch.isfinite(metric) & (metric < _CORNER_MEAN_REPAIR_BAND)
+                  & stage_units.valid.any())
+        chosen = stage_units.valid & active
+        # Inactive samples must not be converted to a very small unit.
+        # In an active sample the finite nonnegative mean bounds the sum,
+        # so the work-unit reduction also fits FP32 for any addressable N.
+        shift = torch.full_like(values, -_STAGE_CORNER_UNIT_EXPONENT,
+                                dtype=torch.int32)
+        stored = _restore_fp32_units(values.masked_fill(~active, 0.), shift)
+        thickness = _restore_fp32_units(
+            terms.weighted_thickness.masked_fill(~chosen, 0.), shift)
+        working = torch.where(chosen, stage_units.mean + thickness, stored)
+        wm, we = math.frexp(float(np.float32(weight)))
+        exponent = shift.new_full((), we + _STAGE_CORNER_UNIT_EXPONENT)
+        restored = _restore_fp32_units(working.mean() * wm, exponent)
+        value = torch.where(active & torch.isfinite(restored), restored, live)
+    if torch.is_grad_enabled() and live.requires_grad:
+        value = _RecoveredForwardValue.apply(live, value)
+    return metric, value
 
 
 def _eos_tail_value(mantissa, exponent, weight):
@@ -1275,11 +1397,13 @@ def sample_training_loss(model, points: torch.Tensor, point_mask: torch.Tensor,
         pred = stack_plates(pred_plates)
         del pred_plates
         with phase("train.match"):
-            match = match_plate_set(pred, target_plates, beta, h0, thickness_weight,
-                                    pair_chunk=pair_chunk)
+            match, stage_units = _match_plate_set(
+                pred, target_plates, beta, h0, thickness_weight,
+                pair_chunk=pair_chunk, collect_stage_units=float(np.float32(lambda_plate)) > 1.0)
         with phase("train.loss_reduce"):
             terms = match.terms
-            plate_loss, weighted_plate = _weighted_plate_values(terms.total, lambda_plate)
+            plate_loss, weighted_plate = _weighted_matched_plate_values(
+                terms, lambda_plate, stage_units)
             logits = _eos_vector(eos_logits)
             eos_loss, weighted_eos = _balanced_eos_values(logits, lambda_eos)
             loss = weighted_plate + weighted_eos

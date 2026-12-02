@@ -1,6 +1,6 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.138 / EC-138。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.139 / EC-139。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
@@ -829,3 +829,9 @@ py -3.11 diagnose.py infer --checkpoint model.pt --input scan.txt --timeout-seco
 - Linux CPU 新增2项及完整 `tests.set_supervision` 49项（48通过、1目标CUDA BF16跳过，20.040秒）。目标 Windows/Python 3.11/CUDA BF16 统一运行 `py -3.11 -m unittest -v tests.set_supervision tests.training_engine`，重点 `test_tiny_d4_mean_recovers_before_physical_rounding`、`test_real_tiny_d4_mean_reaches_prediction_heads`；新增测试当前为 CPU 与 CPU autocast，目标设备须扩展相同实际存储几何、普通 beta、混合线性/二次、小损失近中点、D4 和全局 Hungarian、真实双板 N+1 加权损失及中心/旋转预测头 VJP。
 - 复测 GPU `frexp/ldexp`、原角点相减与候选的次正规数/FTZ、候选压缩及索引回写、不同 pair tile 和真零/非有限行为。当前公共单位归约不保证全域正确舍入；不修复更早角点差、wide sentinel 或已量化梯度。若 CUDA 冲刷，记录实际失败阶段，不降正式精度。
 - 目标实际重复/近重合板率、每 tile 候选 `nonzero` 同步、候选索引及4096四角工作块、默认容量整网前后向与 checkpoint 重算、真实学习及正常 EOS 均待验。本轮未测性能，不宣称加速。全部 EC-01 至 EC-137 有效待验、完整 test_core/CLI、真实 TensorBoard/第三方 PLY、真实工业数据、P5 按 README §7 / DESIGN §11.2 集中完成，无需用户本轮逐项验证。
+
+## EC-139 · D4 选中角点极小代价的阶段权重联合恢复
+
+- Linux CPU 新增2项通过，完整 `tests.set_supervision` 51项（50通过、1目标CUDA BF16跳过、0失败/错误，19.327秒）。目标 Windows/Python3.11/CUDA BF16 统一运行 `py -3.11 -m unittest -v tests.set_supervision tests.training_engine`，重点 `test_stage_weight_recovers_unrounded_selected_corner_mean` 与 `test_real_stage_weight_recovers_zero_stored_corner_mean`。新增专项当前使用 CPU/CPU autocast；目标 GPU 扩展实际存储几何、单/多板、D4、原矩阵/匹配/日志、普通和 extended 路径、实际阶段加权值及完整双板 N+1 的中心/旋转预测头 VJP。
+- 目标设备核对 `frexp/ldexp`、实际存储 FP32 权重>1 的候选、2**-160 公共工作单位、次正规/FTZ、真零/非有限、已存储厚度与普通行合并、真实设备存储几何的独立参考。原舍入匹配并列与 D4 首最小不变；非候选、早期已丢失的角点差/厚度和近中点不宣称全域恢复。若 CUDA 冲刷，记录实际失败阶段，不降正式精度。
+- 在真实板数、近重合分布及阶段权重下核对已同步 CPU 矩阵的 O(N) 预筛、候选匹配后工作区、前后向和 checkpoint 重算、实际整网显存/耗时及学习；本轮未测性能。全量 test_core、training_engine、完整 CLI、Windows/CUDA、真实 TensorBoard/第三方 PLY、工业数据、默认容量、正常 EOS、P5 及 EC-01 至 EC-138 全部原有效待验保持。按 README §7 / DESIGN §11.2 集中完成，无需用户本轮逐项验证。

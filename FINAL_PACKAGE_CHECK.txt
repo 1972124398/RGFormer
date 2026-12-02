@@ -1,11 +1,11 @@
-RGFormer v4.1.138 / EC-138 · 施工交付记录
+RGFormer v4.1.139 / EC-139 · 施工交付记录
 
-输入包：023-a37d79b6-93dd-43ab-8f99-c56ffada1401-RGFormer_Construction_137_v4.1.137.zip
-输入 SHA256：104d6ae26a9fde0c9b69a3d5bc7ef71c9e0f8b58f05077246897fbf6a853d74f
-输入 Git HEAD：a8681adc373168bcbd0f51026b80d1ae80123a4b
-本轮：EC-138 · D4 极小径向代价的四角联合归约恢复。
-EC-138 修复 D4 四角径向 SmoothL1 代价在物理 FP32 次正规范围内先逐角舍入再平均产生的假零或错误末位。对原均值低于2**-125的有限非零候选，按原已恢复的角点差和存储 beta，以二进制工作单位计算各径向项，按原 opposite-pair D4 顺序归约后一次恢复物理量；匹配矩阵、选中重算共用校正值，原 live VJP 不变。正常长宽及默认 beta=.02 的极小旋转/平移合成例中，四角真实代价约[.49,.49,1.49,1.49]u，旧均值0→1u（u=2**-149），两板 Hungarian 从错误对角配对恢复正确交叉配对；真实双板 RGFormer 的加权 Plate 项0→2**-50，中心/旋转预测头梯度通过。新增2项通过，完整 tests.set_supervision 49项（48通过、1目标CUDA BF16跳过）。目标设备FTZ、近舍入中点、候选同步与资源、真实数据及全部累计待验集中验证。
-Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，新增2项（3.190秒），完整 `tests.set_supervision` 49项（48通过、1目标 CUDA BF16 跳过、0失败/错误，20.040秒）。
-未重跑全量 test_core、training_engine、完整 CLI、实际工业训练或目标设备验收。
+输入包：024-36392529-b305-4db3-a375-b374af63ae2c-RGFormer_Construction_138_v4.1.138.zip
+输入 SHA256：aabb4c4918222a230ce54dc3f98a499143446768c375e8a6ab9378e765c92413
+输入 Git HEAD：84c0afb77c0fdf5ae51708a047f83585b46e9a97
+本轮：EC-139 · D4 选中角点极小代价的阶段权重联合恢复。
+EC-139 修复 EC-138 恢复后的极小 D4 角点均值仍可能在阶段 Plate 权重之前舍入为零或丢失有效位的问题。保持公开 FP32 代价矩阵、Hungarian、D4 首最小、匹配后 per-pair 代价及未加权日志不变；仅当有效存储 FP32 阶段权重>1、选中样本代价均值处于原极小风险带时，从原已恢复的选中四角差保留 2**-160 工作单位，合并已有存储厚度代价、样本均值和阶段权重后恢复物理量。利用已传至 CPU 的 Hungarian 选中代价作保守预筛，不新增设备同步；工作量限于匹配后 O(N)，原 live VJP 与完整跨步梯度不变。普通 beta=.02、单板真实几何的旧加权项0→4.440891569105034e-16，与独立存储参数参考一致，中心 VJP 原/新相同。真实双板 RGFormer FP32/CPU BF16 checkpoint 的全部存储匹配代价为0时，恢复实际非零 Plate 加权损失及原中心/旋转预测头梯度。新增2项通过，完整 tests.set_supervision 51项（50通过、1目标CUDA BF16跳过）。目标设备FTZ、实际资源、真实数据学习和全部累计待验集中验证。
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，CPU线程2。直接相关5项通过（8.447秒），完整 tests.set_supervision 51项（50通过、1目标CUDA BF16跳过、0失败/错误，19.327秒）。
+未重跑全量 test_core、training_engine、完整 CLI、真实工业训练或目标设备验收。
 全部原待验及 v4.1.111 历史学习证据保留。
-详细实测及边界见 CONSTRUCTION_REPORT.md、DEFERRED_VALIDATION.md。
+详细实测、实际修复与边界见 CONSTRUCTION_REPORT.md、DEFERRED_VALIDATION.md。
