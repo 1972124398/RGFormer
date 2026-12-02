@@ -1,10 +1,10 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.126 / EC-126。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.127 / EC-127。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-本轮仅新增 EC-126 的 CPU 定向证据，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
+本轮仅新增 EC-127 的 CPU 定向及相关回归证据，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -753,3 +753,10 @@ py -3.11 diagnose.py infer --checkpoint model.pt --input scan.txt --timeout-seco
 - 当前 Linux CPU 新增2项通过、直接相关81项（80通过、1目标CUDA跳过、0失败/错误）。目标 Windows/Python3.11/NumPy 执行 `py -3.11 -m unittest -v tests.geometry_metrics tests.fixed_evaluation tests.inference_exports`，重点核对 `TestSurfaceMetrics.test_tiny_three_axis_norm_rounds_once_in_surface_scoring`、`test_tiny_reference_diameter_rounds_once_with_block_pruning`；确认极小范数的两种舍入方向、最低正规 binade、普通及零轴路径、真实中面命中及参考直径、保守剪枝和分块。统一执行 `test_core`。
 - DESIGN §7.1：只针对原范数正且小于 2×float64 tiny、三轴均非零的候选，从实际存储分量的最小次正规整数单位平方和一次舍入，不改变正式几何距离、参考直径、容差及积分定义。非候选普通舍入、已舍入坐标/半尺寸、源参数和不可表示数值保持原数值边界；不宣称全域正确舍入。
 - 在真实板数/尺寸/旋转分布和正式评价配置下测普通候选扫描、极小候选整数归约、临时数组、CPU RSS 和评价耗时；本轮未测性能。极端次正规量不是实际学习质量证据。目标 Windows/CUDA BF16、真实工业学习/正常 EOS、默认容量、真实 TensorBoard/第三方 PLY、EC-113 未完成联合回归及全部旧待验保持，按 README §7 / DESIGN §11.2 统一执行。无需用户本轮独立验证。
+
+## EC-127 · Decoder 历史中心差低字与法向投影联合补偿
+
+- Linux CPU 新增两项定向功能测试通过，相关85项（82通过、3 CUDA跳过，0失败/错误）：`tests.incremental_decoder.TestDecoderMath.test_history_center_subtraction_tail_and_joint_product_cancellation`、`test_history_center_subtraction_tail_in_actual_incremental_relation_bias`。目标 Windows/Python3.11 先执行 `py -3.11 -m unittest -v tests.incremental_decoder tests.set_supervision tests.generation`，完整测试按 `test_core` 统一执行。
+- 目标 CUDA/BF16：使用同一正常尺度 FP32 存储中心和真实 6D 旋转，在 GPU 上核对独立高精度参考的投影值、符号、真零、法向翻转、自关系、历史顺序；验证两条法向特征与实际注意力、中心/旋转 VJP、跨步梯度、冻结与 checkpoint。原有 CUDA 整网 BF16 和正式监督入口继续执行。极接近抵消例以设备实际存储 normal 为参考，不假定跨后端位级一致。
+- DESIGN §4.2：原中心差与范数、法向夹角及正式七维关系、BOS、固定 K/V、历史增长均保留。低字是无梯度数值元数据，VJP 仍通过 live FP32 差和普通双线性点积；只对既有近抵消、安全共同单位候选联合恢复，非候选、下溢乘积、极宽指数跨度、不可表示结果、真实 FTZ、普通梯度乘积舍入保持原数值边界。不是全域精确点积，也不是学习质量证据。
+- 实测默认容量、长历史下额外 FastTwoSum、尾字乘积及补偿张量的显存和时延（前向、完整反向和重算）；没有新增持久缓存或主机同步，本轮未测资源，不承诺加速。真实工业数据、正常 EOS、学习、默认容量、Windows/CUDA、真实 TensorBoard/第三方 PLY、EC-113 未完成联合回归及全部此前未验事项均保持，不要求用户本轮独立验证。

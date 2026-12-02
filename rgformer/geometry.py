@@ -12,7 +12,7 @@ import torch
 from torch.nn import functional as F
 
 from .components import fp32_softplus
-from ._fp32_words import _two_sum, _mantissa_product_parts
+from ._fp32_words import _two_sum, _mantissa_product_parts, add_words, sum_words
 from .numeric_contract import require_fp32_scalar
 
 EPS = 1e-6
@@ -586,7 +586,8 @@ def spatial_distance_from_key(high: torch.Tensor, low: torch.Tensor,
         return distance.masked_fill(~valid, float("nan"))
 
 
-def spatial_dot3(left: torch.Tensor, right: torch.Tensor) -> torch.Tensor:
+def spatial_dot3(left: torch.Tensor, right: torch.Tensor, *,
+                 right_tail: torch.Tensor | None = None) -> torch.Tensor:
     """FP32 three-component dot, protecting finite near cancellation.
 
     The absolute normal projections used by the historical relation bias
@@ -601,7 +602,15 @@ def spatial_dot3(left: torch.Tensor, right: torch.Tensor) -> torch.Tensor:
     rescale physical coordinates or replace the dot's bilinear VJP.
     Nonfinite operands/results, underflowed products and very disparate
     product scales retain ordinary FP32 arithmetic.
+
+    ``right_tail`` is optional detached rounding metadata from the original
+    subtraction of stored FP32 coordinates, not an additional live input.
+    For selected cancellation lanes, incorporate its products in the same
+    binary units before rounding the physical projection. The live right
+    operand must still be connected to the original subtraction.
     """
+    if right_tail is not None and right_tail.shape != right.shape:
+        raise ValueError("spatial_dot3 right_tail must match right")
     if left.shape[-1] != 3 or right.shape[-1] != 3:
         raise ValueError("spatial_dot3 requires three-component vectors")
     with torch.autocast(device_type=left.device.type, enabled=False):
@@ -643,9 +652,37 @@ def spatial_dot3(left: torch.Tensor, right: torch.Tensor) -> torch.Tensor:
             correction, f2 = _two_sum(correction, e0)
             correction, f3 = _two_sum(correction, e1)
             value, f4 = _two_sum(main, correction)
-            value = value + ((f0 + f1) + (f2 + f3) + f4)
             outer = common.clamp(-126, 126)
-            recovered = torch.ldexp(torch.ldexp(value, common - outer), outer)
+            rounded = value + ((f0 + f1) + (f2 + f3) + f4)
+            recovered = torch.ldexp(torch.ldexp(rounded, common - outer), outer)
+            if right_tail is not None:
+                tail = right_tail.float()
+                tail_nonzero = (a != 0) & (tail != 0)
+                joint = (near & torch.isfinite(tail).all(-1)
+                         & tail_nonzero.any(-1))
+                tail_active = joint[..., None] & tail_nonzero
+                th, tl, te = _mantissa_product_parts(
+                    a.masked_fill(~tail_active, 0.0),
+                    tail.masked_fill(~tail_active, 0.0))
+                ts = (te - common[..., None]).masked_fill(~tail_active, 0)
+                # The coordinate low word cannot exceed its high word
+                # for an ordinary finite subtraction. Keep the same safe
+                # common-unit bound as the original product compensation.
+                joint = joint & ((ts >= -78) & (ts <= 0)).all(-1)
+                ts = ts.clamp(-78, 0)
+                tail_h, tail_l = sum_words(torch.ldexp(th, ts), torch.ldexp(tl, ts))
+                # Retain the low word of the original projection too. A
+                # rounded high projection plus a rounded tail projection
+                # could otherwise cancel to another false zero. Combine
+                # the two compensated sums before restoring physical units.
+                extra = torch.stack((f0, f1, f2, f3), dim=-1)
+                eh, el = sum_words(extra, torch.zeros_like(extra))
+                base_h, base_l = add_words(value, f4, eh, el)
+                combined_h, combined_l = add_words(base_h, base_l, tail_h, tail_l)
+                combined = torch.ldexp(torch.ldexp(combined_h + combined_l,
+                                                   common - outer), outer)
+                recovered = torch.where(joint & torch.isfinite(combined),
+                                        combined, recovered)
         if torch.is_grad_enabled() and ordinary.requires_grad:
             # The selected ordinary dot is finite. Keep the original
             # dot derivative (and its ordinary higher derivatives),

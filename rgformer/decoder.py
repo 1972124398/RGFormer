@@ -95,6 +95,16 @@ def history_relations(centers: torch.Tensor, normals: torch.Tensor):
         c, n = centers.float(), normals.float()
         ni = n[:, -1:, :]
         delta = c - c[:, -1:, :]
+        # FastTwoSum on magnitude-ordered operands recovers the low word
+        # of the stored-center subtraction. Keep the live displacement for
+        # the original vector/norm features and for the projection VJP.
+        # Only the signed normal projections consume this rounding metadata.
+        with torch.no_grad():
+            opposite = -c[:, -1:, :]
+            use_c = c.abs() >= opposite.abs()
+            large = torch.where(use_c, c, opposite)
+            small = torch.where(use_c, opposite, c)
+            delta_tail = small - (delta - large)
         # Compute the three signed projections together, then apply abs
         # to their actual FP32 values. In particular, near-coplanar and
         # near-orthogonal histories must not acquire false zero gradients
@@ -102,7 +112,9 @@ def history_relations(centers: torch.Tensor, normals: torch.Tensor):
         latest = ni.expand_as(n)
         left = torch.stack((latest, latest, n), dim=-2)
         right = torch.stack((n, delta, -delta), dim=-2)
-        projections = spatial_dot3(left, right).abs()
+        right_tail = torch.stack((torch.zeros_like(delta_tail), delta_tail,
+                                  -delta_tail), dim=-2)
+        projections = spatial_dot3(left, right, right_tail=right_tail).abs()
         return torch.cat((delta, spatial_norm(delta, keepdim=True),
                           projections), dim=-1)
 
