@@ -17,7 +17,8 @@ from ._fp32_words import (_mantissa_product_parts, _two_sum, add_words, sum_word
                           _round_fp32_radix, _round_scaled_fp32_radix,
                           _accumulate_fp32_mean_terms, _round_fp32_mean_digits,
                           _normalized_fp32_radix, _round_fp32_population_std,
-                          _population_integer_moments, _round_fp32_joint_moment_vjp)
+                          _population_integer_moments, _round_fp32_joint_moment_vjp,
+                          _round_fp32_std_vjp)
 
 
 def fp32(x: torch.Tensor):
@@ -1211,7 +1212,7 @@ def _std_gradient_from_numerator(digits, upstream, count, root_count,
 
 @torch.no_grad()
 def _std_gradient_repairs(safe, mask, count, root_count, centered, length,
-                          scale, grad_std):
+                          scale, grad_std, mean_active):
     """Gather compact selected std VJP values from original token storage.
 
     Near the mean, the original numerical-unit conversion or rounded
@@ -1222,7 +1223,9 @@ def _std_gradient_repairs(safe, mask, count, root_count, centered, length,
     row sums. Both term and lane work blocks are bounded.
     """
     valid = mask[:, None, :, None] if safe.ndim == 4 else mask[..., None]
-    active = (torch.isfinite(length) & (length > 0)
+    # EC-199: independent std lanes are recovered from the exact
+    # population moments below, rather than this approximate norm path.
+    active = (mean_active & torch.isfinite(length) & (length > 0)
               & torch.isfinite(grad_std)
               & _stored_fp32_nonzero(grad_std.resolve_neg()))
     near = centered.abs() <= (length * (32 * torch.finfo(torch.float32).eps)).unsqueeze(-2)
@@ -1280,36 +1283,60 @@ def _std_gradient_repairs(safe, mask, count, root_count, centered, length,
 
 
 @torch.no_grad()
-def _joint_moment_gradient_repairs(safe, mask, length, grad_mean, grad_std,
-                                   mean_grad, std_grad, ordinary):
-    """Repair exceptional combined mean/std VJP lanes from stored operands.
+def _moment_gradient_repairs(safe, mask, centered, length, grad_mean, grad_std,
+                              mean_grad, std_grad, ordinary):
+    """Repair exceptional std-only and joint VJP lanes from stored operands.
 
-    Both outputs must have finite, nonzero stored upstreams. Select a
-    tiny joint result, severe cancellation, a nonfinite intermediate, or
-    a possible lost variance (zero native norm with multiple real tokens).
-    Outside these candidates keep the original fast, live FP32 VJP.
-    Real nonfinite tokens/upstreams retain their native semantics. Each
-    selected feature row shares its exact S, Q and count across lanes;
-    both token gathering and wide integer lane scratch are streamed.
+    A missing mean upstream and a stored +/-0 mean upstream are the
+    same independent std derivative (the latter occurs in MLP CA).
+    Select the original joint exceptional lanes unchanged. For std-only
+    also select the old near-mean lanes, tiny/range-exceptional final
+    products and potentially lost variance. The exact centered direction
+    and the actual upstream are rounded together using the same integer
+    population moments, with a squared-ratio midpoint comparison for
+    std-only and the original signed surd for genuinely joint lanes.
+    Real nonfinite tokens/upstreams keep their native semantics. Each
+    selected row shares S, Q and the actual int64 count across lanes.
     """
     valid = mask[:, None, :, None] if safe.ndim == 4 else mask[..., None]
     count = mask.sum(-1, dtype=torch.int64)
     count_view = count.reshape((count.shape[0],) + (1,) * (length.ndim - 1))
-    active = ((count_view > 1) & torch.isfinite(grad_mean) & torch.isfinite(grad_std)
-              & _stored_fp32_nonzero(grad_mean.resolve_neg())
+    active = ((count_view > 1) & torch.isfinite(grad_std)
               & _stored_fp32_nonzero(grad_std.resolve_neg()))
     if not bool(active.any()):
         return None, None
+    if grad_mean is None:
+        std_only = active
+        joint = None
+    else:
+        finite_mean = torch.isfinite(grad_mean)
+        nonzero_mean = _stored_fp32_nonzero(grad_mean.resolve_neg())
+        joint = active & finite_mean & nonzero_mean
+        std_only = active & finite_mean & ~nonzero_mean
     info = torch.finfo(torch.float32)
-    magnitude = torch.maximum(mean_grad.abs(), std_grad.abs())
-    near = ordinary.abs() <= magnitude * (32 * info.eps)
-    tiny = ordinary.abs() <= 2 * info.tiny
-    wide = ((ordinary.abs() >= 2.**127) | ~torch.isfinite(ordinary)
-            | ~torch.isfinite(mean_grad) | ~torch.isfinite(std_grad))
-    exceptional = valid & active.unsqueeze(-2) & (tiny | near | wide)
-    exceptional_rows = exceptional.any(-2)
+    # Use the unweighted centered direction for the original near-mean
+    # band, and the final stored gradient for the under/overflow bands.
+    # In particular, a native zero after rounding the coefficient is not
+    # proof that the weighted derivative is exactly zero.
+    near_std = centered.abs() <= (length * (32 * info.eps)).unsqueeze(-2)
+    std_exceptional = (near_std | (std_grad.abs() <= 2 * info.tiny)
+                       | (std_grad.abs() >= 2.**127)
+                       | ~torch.isfinite(std_grad)
+                       | ~torch.isfinite(length).unsqueeze(-2))
+    exceptional = valid & std_only.unsqueeze(-2) & std_exceptional
     lost_norm = (length == 0).unsqueeze(-2)
-    lanes = (exceptional | (valid & active.unsqueeze(-2) & lost_norm)).transpose(-2, -1)
+    lanes = exceptional | (valid & std_only.unsqueeze(-2) & lost_norm)
+    if joint is not None:
+        magnitude = torch.maximum(mean_grad.abs(), std_grad.abs())
+        near = ordinary.abs() <= magnitude * (32 * info.eps)
+        tiny = ordinary.abs() <= 2 * info.tiny
+        wide = ((ordinary.abs() >= 2.**127) | ~torch.isfinite(ordinary)
+                | ~torch.isfinite(mean_grad) | ~torch.isfinite(std_grad))
+        joint_exceptional = valid & joint.unsqueeze(-2) & (tiny | near | wide)
+        exceptional = exceptional | joint_exceptional
+        lanes = lanes | joint_exceptional | (valid & joint.unsqueeze(-2) & lost_norm)
+    exceptional_rows = exceptional.any(-2)
+    lanes = lanes.transpose(-2, -1)
     bank = safe.transpose(-2, -1)
     estimate = ordinary.transpose(-2, -1)
     shape, width = bank.shape[:-1], bank.shape[-1]
@@ -1328,7 +1355,11 @@ def _joint_moment_gradient_repairs(safe, mask, length, grad_mean, grad_std,
         # Only a lost-norm candidate needs a stored distinctness check.
         # Ordinary constant feature rows keep their zero std subgradient
         # without running the expensive integer variance/search.
-        check = ((length[ix] == 0) & ~exceptional_rows[ix]).nonzero(as_tuple=True)[0]
+        # For a pure std derivative a true constant row is zero even
+        # with a tiny upstream. A joint row may still have a nonzero
+        # mean derivative, so keep its original exceptional selection.
+        check = ((length[ix] == 0)
+                 & (std_only[ix] | ~exceptional_rows[ix])).nonzero(as_tuple=True)[0]
         if check.numel():
             check_ix = tuple(i[check] for i in ix)
             batch = check_ix[0]
@@ -1373,7 +1404,9 @@ def _joint_moment_gradient_repairs(safe, mask, length, grad_mean, grad_std,
         flat = flat[keep]
         signed_sum, n, variance = _population_integer_moments(
             sums[keep], squares[keep], count[ix[0]])
-        gm, gs = grad_mean[ix], grad_std[ix]
+        gs = grad_std[ix]
+        gm = None if grad_mean is None else grad_mean[ix]
+        independent = std_only[ix]
 
         for k in range(0, width, term_chunk):
             stop = min(k + term_chunk, width)
@@ -1382,12 +1415,26 @@ def _joint_moment_gradient_repairs(safe, mask, length, grad_mean, grad_std,
             for offset in range(0, row.numel(), lane_chunk):
                 rr = row[offset:offset + lane_chunk]
                 cc = col[offset:offset + lane_chunk]
-                lane_ix = tuple(i[rr] for i in ix) + (cc,)
-                repaired = _round_fp32_joint_moment_vjp(
-                    signed_sum[rr], n[rr], variance[rr], bank[lane_ix],
-                    gm[rr], gs[rr], estimate[lane_ix])
-                output_indices.append(flat[rr] * width + cc)
-                output_values.append(repaired)
+                # The independent derivative has a fixed sign and a
+                # shared squared ratio; avoid the more expensive joint
+                # surd search on those lanes. Keep mixed-row ordering
+                # through their explicit flattened destination indices.
+                pure = independent[rr]
+                for is_pure in (True, False):
+                    part = (pure if is_pure else ~pure).nonzero(as_tuple=True)[0]
+                    if part.numel() == 0:
+                        continue
+                    pr, pc = rr[part], cc[part]
+                    lane_ix = tuple(i[pr] for i in ix) + (pc,)
+                    args = (signed_sum[pr], n[pr], variance[pr], bank[lane_ix])
+                    if is_pure:
+                        repaired = _round_fp32_std_vjp(
+                            *args, gs[pr], estimate[lane_ix])
+                    else:
+                        repaired = _round_fp32_joint_moment_vjp(
+                            *args, gm[pr], gs[pr], estimate[lane_ix])
+                    output_indices.append(flat[pr] * width + pc)
+                    output_values.append(repaired)
     if not output_indices:
         return None, None
     return torch.cat(output_indices), torch.cat(output_values)
@@ -1558,23 +1605,26 @@ class _PooledMeanStd(torch.autograd.Function):
                 # Only numerical values are repaired. Higher derivatives
                 # retain the original live analytic graph, including the
                 # dependence of the centered norm on the source features.
-                indices, values = _std_gradient_repairs(
-                    safe, mask, count, root_count, centered, length,
-                    scale, grad_std)
-                if indices is not None:
-                    std_grad = _SelectedGradientValues.apply(
-                        std_grad.transpose(-2, -1), indices, values).transpose(-2, -1)
-                if grad is None:
-                    grad = std_grad
-                else:
-                    mean_grad = grad
-                    grad = mean_grad + std_grad
-                    indices, values = _joint_moment_gradient_repairs(
-                        safe, mask, length, grad_mean, grad_std,
-                        mean_grad, std_grad, grad)
+                if grad_mean is not None:
+                    # Keep EC-196's intermediate std correction for
+                    # genuinely joint rows (including their existing
+                    # nonfinite-mean behavior). Independent rows need
+                    # only the one exact moment recovery below.
+                    mean_active = _stored_fp32_nonzero(grad_mean.resolve_neg())
+                    indices, values = _std_gradient_repairs(
+                        safe, mask, count, root_count, centered, length,
+                        scale, grad_std, mean_active)
                     if indices is not None:
-                        grad = _SelectedGradientValues.apply(
-                            grad.transpose(-2, -1), indices, values).transpose(-2, -1)
+                        std_grad = _SelectedGradientValues.apply(
+                            std_grad.transpose(-2, -1), indices, values).transpose(-2, -1)
+                mean_grad = grad
+                grad = std_grad if mean_grad is None else mean_grad + std_grad
+                indices, values = _moment_gradient_repairs(
+                    safe, mask, centered, length, grad_mean, grad_std,
+                    mean_grad, std_grad, grad)
+                if indices is not None:
+                    grad = _SelectedGradientValues.apply(
+                        grad.transpose(-2, -1), indices, values).transpose(-2, -1)
             return (None if grad is None else zero_invalid(grad, mask)), None, None
 
 
@@ -1587,10 +1637,11 @@ def masked_mean_std(x: torch.Tensor, mask: torch.Tensor):
     homogeneous population-moment derivatives in the original units.
     Selected upper-range and tiny standard deviations use exact stored
     variance midpoint comparisons; the ordinary vector_norm stays native.
-    Near-mean std gradients recover the original stored centered numerator
-    before applying the upstream in separate binary units. Selected tiny,
-    cancelling or range-exceptional joint mean/std gradients compare the
-    exact stored-token surd to FP32 midpoints before a single rounding.
+    Selected independent std gradients (including a stored zero mean
+    upstream) compare the exact centered direction times its upstream to
+    FP32 midpoints before a single rounding. Genuinely joint rows retain
+    the near-mean intermediate repair and the exact exceptional joint
+    mean/std recovery.
     True nonfinite inputs retain the native path; unselected lanes keep
     the ordinary FP32 norm and final-result limits.
     """

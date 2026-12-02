@@ -427,9 +427,78 @@ def _compare_unsigned_radix(left, right):
 
 
 @torch.no_grad()
+def _round_fp32_std_vjp(signed_sum, n, variance, token, grad_std, seed):
+    """Round an independent population-std VJP from stored operands.
+
+    In minsub units the result is H*C/(n*sqrt(V)), C=n*X-S.
+    Its sign is known before rounding, so one squared ratio is shared
+    across every midpoint comparison. Reuse the two-limb midpoint
+    multiplier of the forward std repair instead of evaluating the
+    more general joint surd (and squaring its full threshold) repeatedly.
+    The legal int64 count and finite FP32 words fit the 48-limb bank.
+    """
+    def words(value):
+        bits = value.resolve_neg().contiguous().view(torch.int32).to(torch.int64)
+        return bits & 0x7fffffff, bits < 0
+
+    xword, xneg = words(token)
+    hword, hneg = words(grad_std)
+    x = _fp32_word_integer(xword)
+    nx = _unsigned_radix_product(n, x)[:, :12]
+    c, cneg = _radix_magnitude(torch.where(xneg[:, None], -nx, nx) - signed_sum)
+    # Exact zero centered directions/true constant rows require no
+    # square or search. A nonzero direction that rounds to zero below
+    # still retains its mathematical sign.
+    active = (c.any(-1) & variance.any(-1) & (hword != 0))
+    result = torch.zeros_like(seed)
+    ix = active.nonzero(as_tuple=True)[0]
+    if ix.numel() == 0:
+        return result
+    c, n, variance = c[ix], n[ix], variance[ix]
+    h = _fp32_word_integer(hword[ix], twice=True)
+    b = _unsigned_radix_product(h, c)
+    numerator = _unsigned_radix_product(b, b)
+    numerator = torch.cat((numerator, numerator.new_zeros((ix.numel(), 4))), -1)
+    # n**2 * V needs at most 806 bits for finite FP32 tokens and a
+    # legal int64 count. 28 limbs leave room for the midpoint helper's
+    # two-limb multiplier and its largest binary shift in 48 limbs.
+    denominator = _unsigned_radix_product(
+        _unsigned_radix_product(n, n), variance)[:, :28]
+
+    max_word, inf_word = 0x7f7fffff, 0x7f800000
+    estimate, _ = words(seed[ix])
+    estimate = estimate.clamp_max(inf_word)
+    lo = (estimate - 4).clamp_min(0)
+    hi = (estimate + 4).clamp_max(inf_word)
+
+    def above(bits):
+        return _std_above_midpoint(numerator, denominator, bits.clamp_max(max_word))
+
+    bracketed = ((lo == 0) | above((lo - 1).clamp_min(0))) & (
+        (hi == inf_word) | ~above(hi))
+    if bool(bracketed.all()):
+        steps = 4
+    else:
+        lo = torch.where(bracketed, lo, 0)
+        hi = torch.where(bracketed, hi, inf_word)
+        steps = 31
+    for _ in range(steps):
+        mid = (lo + hi) >> 1
+        up = above(mid) & (lo < hi)
+        hi = torch.where(up, hi, mid)
+        lo = torch.where(up, mid + 1, lo)
+    negative = (hneg ^ cneg)[ix]
+    result[ix] = (lo | (negative.to(torch.int64) << 31)).to(torch.int32).view(torch.float32)
+    return result
+
+
+@torch.no_grad()
 def _round_fp32_joint_moment_vjp(signed_sum, n, variance, token,
                                  grad_mean, grad_std, seed):
-    """Correctly round selected *joint* mean/population-std VJP lanes.
+    """Correctly round selected mean/population-std VJP lanes.
+
+    A zero stored mean upstream also gives the independent std VJP;
+    this uses the exact same midpoint comparison with G=0.
 
     Let delta=2**-149; X, G, H are stored token and upstreams in delta
     units, S=sum(X), V=n*sum(X**2)-S**2, C=n*X-S. The joint derivative

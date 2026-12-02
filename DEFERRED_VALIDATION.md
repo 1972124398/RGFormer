@@ -1,10 +1,10 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.198 / EC-198。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.199 / EC-199。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-本轮新增 EC-198 共享 FP32 mean/std 联合 VJP 的精确一次舍入及相关专项，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
+本轮新增 EC-199 共享 FP32 独立总体标准差 VJP 的精确一次舍入及相关专项，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -1219,3 +1219,11 @@ py -3.11 diagnose.py infer --checkpoint model.pt --input scan.txt --timeout-seco
 - 正式容量测量联合候选比例、普通候选形成及同步、每行矩累加、整数平方与中点搜索次数、48-limb lane 银行的并存内存、完整索引和输出 clone、实际 allocator 峰值与训练/推理吞吐。CPU 定向证据不替代目标环境实测。
 - 适用边界：仅保证已选有限存储 token、两路有限非零存储上游、实际有效 count>1 的联合一阶 VJP 按真实总体方差一次 nearest-even 舍入；原未选普通 lane、独立 mean-only/std-only 分支、真实非有限因子、高阶 live 图的极端数值、上游已丢失的位和后续 BF16/FTZ 消费不在恢复承诺内。新增 row/lane 候选、非零索引同步、整数平方/进位与多次中点比较可能增加设备资源代价；65536仅限制单次 token 工作块及每个48-limb 比较银行，不是全部索引、完整结果 clone、并存整数银行或全局峰值上限。目标 Windows/CUDA BF16、FTZ、实际默认容量资源/吞吐、真实工业数据学习、正常 EOS/P5、完整 test_core/CLI、真实 TensorBoard、第三方 PLY 及全部历史有效待验集中验收。
 - 不要求用户逐轮分散验证；EC-01 至 EC-197 全部历史有效待验保留，以上并入最后统一验收。
+
+## EC-199 · 共享 FP32 独立总体标准差 VJP 的精确一次舍入
+
+- Linux / Python 3.13.5 / PyTorch 2.10.0+cpu；最终生产实现新增2项专项与前轮36项直接相关功能回归同次全部通过（38项，31.524秒，0失败、0错误、0跳过，退出码0）。CUDA 不可用。
+- 目标 Windows/Python3.11/CUDA BF16：移植并复跑 `tests.geometry_convolution.TestComponents.test_pooling_independent_std_vjp_single_rounding`、`tests.geometry_convolution.TestComponents.test_mlp_ca_independent_std_vjp_reaches_real_gate` 及前轮36项相关回归。按实际存储 FP32 token、上游、有效 int64 count 独立整数参考核对纯 std 与正负零 mean、微小梯度、中点及 signed zero、宽指数/近均值、常值、有效 mask 空洞、非连续分组、分块、真实非有限、混合上游、真实 MLP CA 权重/输入梯度、BF16 autocast、checkpoint/RNG、高阶图；区分 native FTZ 与整数写回后的实际下游消费。
+- 正式容量测量独立及联合候选占比、逐行矩、整数平方比/中点搜索、lane 分组及 nonzero 同步、48-limb 工作银行和真实 allocator 峰值、整网训练/推理吞吐；不以 CPU 功能结果推断实机加速。
+- 适用边界：仅对已选有限独立 std 一阶 VJP（mean 上游缺失或存储零、std 上游有限非零、实际有效 count>1）以存储因子和真实总体方差保证一次 nearest-even 舍入；EC-198 已选联合路径保持。普通未选 lane、独立 mean-only、真实非有限、高阶 live 图极端数值、上游已丢失的位及后续 BF16/FTZ 消费不在本轮恢复承诺内。增加的候选形成、行矩、lane 分组、整数平方及中点搜索可能增加资源代价；65536仅约束单次 token 工作块及每个48-limb 比较银行，不是完整索引/输出 clone/并存银行或全局显存上限。目标 Windows/CUDA BF16、FTZ、正式容量资源/吞吐、真实工业数据学习、正常 EOS/P5、完整 test_core/CLI、真实 TensorBoard、第三方 PLY 与全部历史有效待验继续统一验收。
+- EC-01 至 EC-198 全部历史有效待验保留，不要求用户逐轮分散验证；本轮并入最终统一验收。

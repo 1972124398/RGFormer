@@ -7786,6 +7786,162 @@ class TestComponents(unittest.TestCase):
         self.assertTrue(torch.isfinite(x.grad).all())
 
 
+    def test_pooling_independent_std_vjp_single_rounding(self):
+        import struct
+        from torch.utils.checkpoint import checkpoint
+
+        # Independent host integer reference: square the midpoint only
+        # after taking the sign of H*C. No native norm or production
+        # radix arithmetic is used in this reference.
+        def reference(row, upstream, lane):
+            def integer(value):
+                return int(Fraction.from_float(float(value)) * (1 << 149))
+
+            x = list(map(integer, row))
+            n = len(x)
+            total = sum(x)
+            v = n*sum(a*a for a in x)-total*total
+            b = integer(upstream)*(n*x[lane]-total)
+            if not v or not b:
+                return 0
+            numerator = (2*b)**2
+            lo, hi = 0, 0x7f800000
+            while lo < hi:
+                mid = (lo+hi)//2
+                a = struct.unpack("<f", struct.pack("<I", mid))[0]
+                z = (2.**128 if mid == 0x7f7fffff else
+                     struct.unpack("<f", struct.pack("<I", mid+1))[0])
+                threshold = (n*(integer(a)+integer(z)))**2*v
+                if numerator > threshold or (numerator == threshold and mid & 1):
+                    lo = mid+1
+                else:
+                    hi = mid
+            return lo-(1 << 31) if b < 0 else lo
+
+        u = 2.**-149
+        high = torch.finfo(torch.float32).max
+        cases = [
+            ([0., 0., 3.], 7417047*u),
+            ([0., 1., 2.], -5505827*u),
+            ([-1., 1.], u),                # exact half-minsub, signed zeros
+            ([-1., 1.], 3*u),              # odd/even midpoint
+            ([-1., 1.], -5*u),
+            ([72*u, 59*u, 0.], 5*u),
+            ([high, -high, u, 0.], 7*u),
+            ([0., -0., 0.], -3*u),
+            ([1., 1., 1.], 3*u),
+            ([1.], u),
+            ([], u),
+        ]
+        width = max(len(row) for row, _ in cases)+2
+        bank = torch.full((len(cases), 2, 1, width), float("nan"))
+        mask = torch.zeros(len(cases), width, dtype=torch.bool)
+        gs = torch.empty(len(cases), 2, 1)
+        expected = torch.zeros_like(bank, dtype=torch.int32)
+        # Exercise holes in the mask, not just suffix padding.
+        for i, (row, g) in enumerate(cases):
+            cols = [0]+list(range(2, len(row)+1)) if row else []
+            mask[i, cols] = True
+            for j, sign in enumerate((1, -1)):
+                values = [sign*v for v in row]
+                bank[i, j, 0, cols] = torch.tensor(values)
+                gs[i, j, 0] = g
+                expected[i, j, 0, cols] = torch.tensor(
+                    [reference(values, g, k) for k in range(len(row))],
+                    dtype=torch.int32)
+        x = bank.transpose(-2, -1).requires_grad_()
+        # Both absent and present-but-zero mean upstreams exercise the
+        # exact independent branch. Force row, token and lane streaming.
+        with patch("rgformer.components._MEAN_REPAIR_ITEMS", 96):
+            for autocast in (False, True):
+                for zero_mean in (False, True):
+                    with torch.autocast("cpu", dtype=torch.bfloat16, enabled=autocast):
+                        mean, std = checkpoint(masked_mean_std, x, mask, use_reentrant=False)
+                    if zero_mean:
+                        gm = torch.zeros_like(mean)
+                        gm[:, 1] = -0.
+                        actual, = torch.autograd.grad((mean, std), x, (gm, gs))
+                    else:
+                        actual, = torch.autograd.grad(std, x, gs)
+                    bits = actual.transpose(-2, -1).contiguous().view(torch.int32)
+                    # True constant rows preserve the original zero
+                    # subgradient; its signed-zero encoding is immaterial.
+                    self.assertTrue(torch.equal(bits[:7], expected[:7]))
+                    self.assertEqual(bits[0, 0, 0, 3].item(), 3496429)
+                    self.assertEqual(actual[7:].count_nonzero().item(), 0)
+                    self.assertEqual(actual[~mask[:, None, :, None].expand_as(x)].count_nonzero().item(), 0)
+
+        # Selected near-mean normal and tiny derivatives with a wide
+        # exponent span must also use the exact norm, not rounded
+        # frexp/sqrt factors. Non-selected large lanes stay native.
+        rows = [[2.**100, 2.**-100, -2.**100, 0.],
+                [2.**100, u, -2.**100, 0.],
+                [2.**20, 2.**-100, -2.**20, 0.]]
+        weights = [2.**100, -2.**100, 2.**-10]
+        y = torch.tensor(rows).unsqueeze(-1).requires_grad_()
+        _, std = masked_mean_std(y, torch.ones(3, 4, dtype=torch.bool))
+        actual, = torch.autograd.grad(std, y, torch.tensor(weights)[:, None])
+        for i, (row, g) in enumerate(zip(rows, weights)):
+            for k in (1, 3):
+                self.assertEqual(actual[i, k, 0].view(torch.int32).item(),
+                                 reference(row, g, k))
+
+        # An explicit mixed bank distinguishes independent, genuinely
+        # joint and nonfinite-mean rows in the same production call.
+        y = torch.tensor([[[0.], [0.], [3.]]]*3).requires_grad_()
+        mean, std = masked_mean_std(y, torch.ones(3, 3, dtype=torch.bool))
+        gm = torch.tensor([[0.], [u], [float("inf")]])
+        gs = torch.full_like(gm, 7417047*u)
+        actual, = torch.autograd.grad((mean, std), y, (gm, gs))
+        self.assertEqual(actual[0, 2, 0].view(torch.int32).item(), 3496429)
+        self.assertFalse(torch.isfinite(actual[2]).all())
+        for bad in (float("nan"), float("inf"), -float("inf")):
+            y = torch.tensor([[[1.], [bad], [0.]]], requires_grad=True)
+            _, std = masked_mean_std(y, torch.ones(1, 3, dtype=torch.bool))
+            actual, = torch.autograd.grad(std, y, torch.ones_like(std))
+            self.assertFalse(torch.isfinite(actual).all())
+
+    def test_mlp_ca_independent_std_vjp_reaches_real_gate(self):
+        from torch.utils.checkpoint import checkpoint
+
+        cfg = deepcopy(DEFAULT_CONFIG["model"]["encoder"]["block"]["channel_attention"])
+        mask = torch.tensor([[True, True, False, True], [False]*4])
+        u = 2.**-149
+        scale = 7417047*u
+        ca = ChannelAttention(2, {**cfg, "type": "mlp", "hidden_dims": []})
+        with torch.no_grad():
+            ca.mlp.first.weight.zero_()
+            ca.mlp.first.bias.zero_()
+            ca.mlp.first.weight[1, 2] = scale
+        bank = torch.tensor([[0., 2.], [0., 2.], [float("nan")]*2, [3., 2.]])
+        x = torch.stack((bank, torch.full_like(bank, float("nan")))).requires_grad_()
+        rng = torch.random.get_rng_state().clone()
+        out = checkpoint(ca, x, mask, use_reentrant=False, preserve_rng_state=True)
+        out[0, 0, 1].backward()
+        self.assertEqual(x.grad[0, mask[0], 0].view(torch.int32).tolist(),
+                         [-(1 << 31)+1748215, -(1 << 31)+1748215, 3496429])
+        self.assertEqual(out[0, 0, 1].item(), 2.)
+        self.assertEqual(ca.mlp.first.weight.grad[1, 0].item(), 1.)
+        torch.testing.assert_close(ca.mlp.first.weight.grad[1, 2],
+                                   torch.tensor(math.sqrt(2.)))
+        self.assertTrue(torch.isfinite(ca.mlp.first.weight.grad).all())
+        self.assertEqual(out[~mask].count_nonzero().item(), 0)
+        self.assertEqual(x.grad[~mask].count_nonzero().item(), 0)
+        self.assertTrue(torch.equal(torch.random.get_rng_state(), rng))
+
+        # The detached integer value correction must not replace the
+        # live analytic std derivative graph. Select an exact mean lane
+        # on which the upstream VJP is zero but its token derivative
+        # is nonzero. Check the Hessian row and upstream derivative.
+        y = torch.tensor([[[-1.], [0.], [1.]]], requires_grad=True)
+        gs = torch.ones(1, 1, requires_grad=True)
+        _, std = masked_mean_std(y, torch.ones(1, 3, dtype=torch.bool))
+        grad, = torch.autograd.grad(std, y, gs, create_graph=True)
+        dy, dg = torch.autograd.grad(grad[0, 1, 0], (y, gs))
+        expected = torch.tensor([[[-1.], [2.], [-1.]]])/(3*math.sqrt(6.))
+        torch.testing.assert_close(dy, expected)
+        torch.testing.assert_close(dg, torch.zeros_like(gs))
+
     def test_pooling_joint_moment_vjp_single_rounding(self):
         import struct
         from torch.utils.checkpoint import checkpoint
