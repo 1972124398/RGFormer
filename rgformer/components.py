@@ -798,97 +798,71 @@ def _repair_softmax_residual(p, g, anchor, ordinary, candidates, dim, *,
     return (result, flat, values) if weighted else result
 
 
-def _weighted_sum_forward(weights: torch.Tensor, messages: torch.Tensor):
-    """Reduce stored FP32 normalized weights times features over the item axis.
+def _stored_fp32_nonzero(x: torch.Tensor):
+    """Test the stored magnitude, including subnormals on FTZ devices.
 
-    Keep ordinary products on normal-scale channels. If all products of a
-    channel are tiny (possibly already rounded to zero), carry that channel
-    in exact binary units until after the item reduction. For finite normal
-    mixed-sign near-cancellation or wide absolute sums, repair selected
-    channels from their stored factors with one exact integer reduction. Weights are nonnegative, bounded by one;
-    their sum need not be one (GC epsilon mass and fully masked rows).
+    Both signed zeros are inactive. The product repair independently checks
+    finiteness, so a real NaN/Inf is never reinterpreted as a valid factor.
+    The same-size dtype view preserves noncontiguous/broadcast layouts.
     """
-    p = weights.unsqueeze(-1)
-    products = p * messages
-    magnitude = products.abs()
-    tiny = magnitude.amax(dim=-2, keepdim=True) < torch.finfo(torch.float32).tiny
-    absolute_sum = magnitude.sum(dim=-2) if products.shape[-2] > 1 else None
-    del magnitude
-    # Mask the other channels before multiplying by the enlarged weight:
-    # their values may be large or nonfinite. Only the actual tiny
-    # products are evaluated in the alternate units. A nonfinite real
-    # product makes the comparison false and follows the original path.
-    scaled = messages.masked_fill(~tiny, 0.)
-    scaled.mul_(p * (2. ** 24))
-    total = torch.where(tiny, scaled, products).sum(dim=-2)
-    result = torch.where(tiny.squeeze(-2), total * (2. ** -24), total)
-    if absolute_sum is None:
-        return result
-    # An overflowing absolute sum can hide a finite signed contraction.
-    # The selected helper checks the actual stored factors; it never
-    # sanitizes real nonfinite inputs. Ordinary and all-tiny lanes keep
-    # their original arithmetic.
-    candidate = (~tiny.squeeze(-2) &
-                 (~torch.isfinite(absolute_sum) |
-                  ((absolute_sum > 0) & torch.isfinite(total) &
-                   (total.abs() <= absolute_sum * (32 * torch.finfo(torch.float32).eps)))))
-    del products, scaled, total, absolute_sum
-    return _repair_selected_product_sum(result, candidate,
-                                        weights.unsqueeze(-2),
-                                        messages.transpose(-2, -1))
+    return (x.detach().view(torch.int32) & 0x7fffffff) != 0
+
+
+def _weighted_product_reduction(left, right, dim):
+    """Native product sum with exact exceptional FP32 contractions.
+
+    All-tiny lanes cannot safely use a floating enlarged sum: rounding the
+    enlarged product (even for one term), or cancellation in its reduction,
+    can cross a subnormal midpoint when restoring the physical units.
+    Select every such lane with a nonzero stored factor pair, including
+    products that already rounded to zero. Structurally zero lanes need no
+    integer work. Retain the existing normal cancellation/range candidates.
+
+    The *native* product sum is the live analytic graph. Only the selected
+    value is replaced by the exact signed integer contraction, so no work
+    scale participates in higher-order derivatives of the weight VJP.
+    """
+    products = left * right
+    ordinary = products.sum(dim=dim)
+    if products.shape[dim] == 0:
+        return ordinary
+    info = torch.finfo(torch.float32)
+    with torch.no_grad():
+        magnitude = products.detach().abs()
+        tiny = magnitude.amax(dim=dim) < info.tiny
+        active = (_stored_fp32_nonzero(left)
+                  & _stored_fp32_nonzero(right)).any(dim=dim)
+        candidate = tiny & active
+        if products.shape[dim] > 1:
+            absolute_sum = magnitude.sum(dim=dim)
+            total = ordinary.detach()
+            candidate |= (~tiny &
+                          (~torch.isfinite(absolute_sum) | ~torch.isfinite(total) |
+                           ((absolute_sum > 0) &
+                            (total.abs() <= absolute_sum * (32 * info.eps)))))
+            del absolute_sum, total
+        del magnitude, tiny, active
+    del products
+    return _repair_selected_product_sum(
+        ordinary, candidate, left.movedim(dim, -1), right.movedim(dim, -1))
+
+
+def _weighted_sum_forward(weights: torch.Tensor, messages: torch.Tensor):
+    """Reduce stored FP32 normalized weights times features over items.
+
+    Weights are nonnegative, bounded by one; their sum need not be one
+    (GC epsilon mass and fully masked rows).
+    """
+    return _weighted_product_reduction(weights.unsqueeze(-1), messages, -2)
 
 
 def _weighted_sum_weight_vjp(upstream: torch.Tensor, messages: torch.Tensor):
-    """Channel dot product for the weight VJP of a weighted feature sum.
+    """Channel contraction for the weight VJP, with arbitrary FP32 factors.
 
-    The upstream is [...,1,C] and the messages are [...,K,C]. Individual
-    FP32 products may round to zero although their channel sum is
-    representable. Use binary working units for rows whose products are
-    all tiny, as in the forward item reduction. Unlike normalized weights,
-    the upstream is not bounded by one: choose which multiplicand to
-    enlarge independently per channel, without overflowing a large
-    finite upstream (including a valid zero-message channel).
-    Selected cancellation and wide-range dots are rounded directly from
-    the exact stored products, including genuine finite-input overflow.
+    The upstream is [...,1,C] and messages are [...,K,C]. Even for a
+    valid zero weight the derivative is the same stored-product dot.
     """
-    products = upstream * messages
-    if messages.shape[-1] == 0:
-        return products.sum(dim=-1)
-    info = torch.finfo(torch.float32)
-    scale = 2. ** 24
-    # Candidate selection is numerical metadata, not a differentiable
-    # operation. Reuse the magnitude for the ordinary tiny-row selection.
-    magnitude = products.detach().abs()
-    tiny = magnitude.amax(dim=-1, keepdim=True) < info.tiny
-    absolute_sum = magnitude.sum(dim=-1) if messages.shape[-1] > 1 else None
-    del magnitude
-
-    # The upstream has a singleton item dimension. Compute its factors
-    # before broadcasting over K. When it cannot safely be enlarged,
-    # enlarge the message instead. In a selected row this product is
-    # tiny, so a large upstream cannot be paired with a large message.
-    # Non-finite operands stay on the original path; neutralize the
-    # alternate calculation on unselected rows before multiplication.
-    finite = torch.isfinite(upstream)
-    raise_upstream = finite & (upstream.abs() <= info.max / scale)
-    upstream_factor = torch.ones_like(upstream).masked_fill(raise_upstream, scale)
-    message_factor = torch.ones_like(upstream).masked_fill(~raise_upstream, scale)
-    enlarged_upstream = upstream.masked_fill(~finite, 0.) * upstream_factor
-    # Reuse the temporary message buffer instead of retaining two dense
-    # alternate product tensors. The factors themselves are [...,1,C].
-    scaled = messages.masked_fill(~tiny, 0.)
-    scaled.mul_(message_factor)
-    scaled.mul_(enlarged_upstream)
-    total = torch.where(tiny, scaled, products).sum(dim=-1)
-    ordinary = torch.where(tiny.squeeze(-1), total * (1. / scale), total)
-    if absolute_sum is None:
-        return ordinary
-    candidate = (~tiny.squeeze(-1) &
-                 (~torch.isfinite(absolute_sum) | ~torch.isfinite(total) |
-                  ((absolute_sum > 0) &
-                   (total.detach().abs() <= absolute_sum * (32 * info.eps)))))
-    del products, scaled, total, absolute_sum
-    return _repair_selected_product_sum(ordinary, candidate, upstream, messages)
+    return _weighted_product_reduction(upstream, messages, -1)
 
 
 class _FP32WeightedSum(torch.autograd.Function):
