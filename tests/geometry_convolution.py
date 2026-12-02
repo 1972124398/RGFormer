@@ -1248,6 +1248,138 @@ class TestNeighborhood(unittest.TestCase):
 
 
 class TestConvolutions(unittest.TestCase):
+    def test_fused_message_residual_reaches_real_gc_cgc_and_gradients(self):
+        """Native FP32 multiply-add preserves a real learned message tail.
+
+        The feature difference is representable, and all learned operands
+        are ordinary-sized. The reference computes with the stored FP32
+        kernel and the actual FP32/BF16 feature and position projections.
+        No injection into either convolution's message or weight path.
+        """
+        from torch.utils.checkpoint import checkpoint
+        cfg = gc_config(bottleneck_dim=1, kernel_hidden_dims=[],
+                        position_hidden_dims=[], weight_hidden_dims=[],
+                        stats_hidden_dims=[], scale_gate_hidden_dims=[],
+                        include_unweighted_mean=False, use_eigenvalues=False,
+                        radius_factor=3.)
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            modes = (False, True) if device == "cpu" or torch.cuda.is_bf16_supported() else (False,)
+            for continuous in (False, True):
+                for bf16 in modes:
+                    for chunk, checked in ((1, True), (3, False)):
+                        with self.subTest(device=device, continuous=continuous,
+                                          bf16=bf16, checkpoint=checked):
+                            # In BF16 the two projected operands below are
+                            # exactly representable, but the FP32 tanh kernel
+                            # has a nonzero product tail.
+                            raw, feature = ((2.546875, 1.28125) if bf16 else
+                                            (.55, 1.0000001192092896))
+                            mod = (ContinuousGeometryConvolution(1, 1, [EPS], cfg, [])
+                                   if continuous else GeometryConvolution(1, 1, [3], cfg))
+                            mod = mod.to(device).eval()
+                            with torch.no_grad():
+                                for parameter in mod.parameters():
+                                    parameter.zero_()
+                                mod.source.weight.fill_(1.)
+                                mod.out.weight[0, 1] = 1.
+                                scale = mod.scales[0]
+                                scale.kernel.last.bias.fill_(raw)
+                                stored_raw = scale.kernel.last.bias.detach()
+                                if bf16:
+                                    stored_raw = stored_raw.bfloat16().float()
+                                k = fp32_geometry_tanh(stored_raw)[0]
+                                pos = -(k * feature)
+                                if bf16:
+                                    pos = pos.bfloat16().float()
+                                scale.position.last.weight[0, 0] = pos
+                            # The real neighbor has normalized delta x = 1.
+                            # The self-edge has exactly zero message. Both
+                            # groups share the geometry, kernel and position
+                            # parameters; GC additionally includes padding.
+                            n = 2 if continuous else 3
+                            xyz = torch.zeros(1, n, 3, device=device)
+                            xyz[0, 1, 0] = EPS
+                            mask = torch.ones(1, n, dtype=torch.bool, device=device)
+                            if not continuous:
+                                mask[:, -1] = False
+                                xyz[:, -1] = float("nan")
+                            x = torch.zeros(1, 2, n, 1, device=device)
+                            x[:, :, 1, 0] = feature
+                            if not continuous:
+                                x[:, :, -1, 0] = float("nan")
+                            x.requires_grad_()
+                            if continuous:
+                                xyz.requires_grad_()
+                                def forward(f, u):
+                                    return mod(f, ContinuousGeometry(u),
+                                               message_chunk=chunk)
+                                args = (x, xyz)
+                            else:
+                                geo = Neighborhood.same_set(xyz, mask,
+                                                            max_neighbors=3, query_chunk=1)
+                                def forward(f):
+                                    return mod(f, geo, message_chunk=chunk)
+                                args = (x,)
+                            # Python binary64 evaluates the product of the
+                            # stored FP32 operands exactly in these cases.
+                            kval, pval = k.item(), pos.item()
+                            residual = kval * feature + pval
+                            self.assertNotEqual(residual, 0.)
+                            radial = math.exp(-1. if continuous else -.5)
+                            weight = radial / (1.+radial+(0. if continuous else 2*EPS))
+                            expected = weight * residual
+                            with torch.autocast(device, dtype=torch.bfloat16, enabled=bf16):
+                                y = (checkpoint(forward, *args, use_reentrant=False)
+                                     if checked else forward(*args))
+                            tol = .025 if bf16 else 5e-6
+                            def close(actual, reference, label, rtol=tol):
+                                self.assertAlmostEqual(float(actual), float(reference),
+                                                       delta=abs(reference)*rtol+1e-20,
+                                                       msg=label)
+                            for group in range(2):
+                                close(y[0, group, 0, 0].item(), expected, "message output")
+                            # The small message must reach a real output
+                            # parameter and the learned edge-weight gradient.
+                            upstream = torch.zeros_like(y)
+                            upstream[0, 0, 0, 0] = 1.
+                            upstream[0, 1, 0, 0] = .5
+                            y.backward(upstream)
+                            total = 1.5
+                            close(mod.out.weight.grad[0, 1].item(), total*expected,
+                                  "output projection")
+                            close(scale.position.last.weight.grad[0, 0].item(),
+                                  total*weight, "learned position")
+                            raw_value = stored_raw.item()
+                            tanh_derivative = 1.-math.tanh(raw_value)**2
+                            close(scale.kernel.last.bias.grad[0].item(),
+                                  total*weight*feature*tanh_derivative, "learned kernel")
+                            # GC has sigmoid edge logits, CGC softmax logits.
+                            logit_factor = 1. if continuous else .5
+                            close(scale.weight.mlp.first.weight.grad[0, 1].item(),
+                                  total*weight*(1.-weight)*logit_factor*feature*residual,
+                                  "learned edge weight")
+                            for group, g in enumerate((1., .5)):
+                                close(x.grad[0, group, 0, 0].item(),
+                                      -g*weight*kval, "center feature")
+                                close(x.grad[0, group, 1, 0].item(),
+                                      g*weight*kval, "neighbor feature")
+                            if continuous:
+                                # Continuous reference coordinates must
+                                # retain their actual gradient path.
+                                ref_grad = total*(weight*pval -
+                                                  2.*weight*(1.-weight)*residual)/EPS
+                                close(xyz.grad[0, 1, 0].item(), ref_grad,
+                                      "continuous reference", .04 if bf16 else 2e-5)
+                                close(xyz.grad[0, 0, 0].item(), -ref_grad,
+                                      "continuous center", .04 if bf16 else 2e-5)
+                                self.assertTrue(torch.isfinite(xyz.grad).all().item())
+                            else:
+                                self.assertEqual(y[:, :, -1].count_nonzero().item(), 0)
+                                self.assertEqual(x.grad[:, :, -1].count_nonzero().item(), 0)
+                            self.assertTrue(torch.isfinite(x.grad).all().item())
+                            self.assertTrue(all(p.grad is None or torch.isfinite(p.grad).all()
+                                                for p in mod.parameters()))
+
     def test_dynamic_affine_finite_cancellation_and_native_vjp(self):
         # Independent exact summation of the four *stored* FP32 terms.
         # This does not require undoing the permitted projection rounding.

@@ -1,6 +1,34 @@
-# RGFormer 施工证据 · v4.1.92 / EC-92
+# RGFormer 施工证据 · v4.1.93 / EC-93
 
-本文件是当前有效施工证据与关键历史实测的集中记录，不是从 EC-01 开始逐轮累加的完整日志。原始 EC-91 ZIP 保存完整 91 轮施工报告及旧 Git 历史。EC-92 实际生产修复及其验证如下；v4.1.91 恢复基线全量回归与旧轮次关键实测作为历史证据。
+本文件是当前有效施工证据与关键历史实测的集中记录，不是从 EC-01 开始逐轮累加的完整日志。原始 EC-91 ZIP 保存完整 91 轮施工报告及旧 Git 历史。EC-93 实际生产修复及其验证如下；v4.1.91 恢复基线全量回归与旧轮次关键实测作为历史证据。
+
+## EC-93 · GC/CGC 几何消息原生 FP32 乘加
+
+输入包 `RGFormer_Construction_92_v4.1.92.zip`，SHA256 `d6333cbf259d5e4f32d5291cb144105b1a5eafaf056a8110cbd6cfdf5705c881`，Git HEAD `38a4d5a718a66bbb44b7641c27dd13f3af879679`。本轮依据 DESIGN §3.2 / §3.5 的共用几何消息公式 `m = k * (v_j-v_i) + phi_p(eta)`，不修改正式技术、数据、整体施工方案、YAML 或模型参数布局。
+
+**复现与生产修复。** 原 `_ScaleMessages.message` 在关闭 autocast 的 FP32 路径先形成乘积再相加，乘积的独立舍入会抹去几何核消息与位置消息的有限近抵消残差。在实际模块中，FP32 核约 0.5005202293、特征差 1.0000001192、位置项约 -0.5005202889，原消息为零，独立 binary64 计算存储操作数得到约 6.201617e-11。BF16 投影情况下，实际 FP32 核约 0.9878048897、特征差 1.28125、位置项 -1.265625，原消息为零，实际残差约 1.490116e-8。这些操作数都处于正常尺度。
+
+| 真实算子与精度 | 原输出 | 修复后输出 | 独立参考 |
+| --- | ---: | ---: | ---: |
+| GC FP32 | 0 | 2.34135974497e-11 | 2.34135971414e-11 |
+| GC BF16 | 0 | 5.61703927815e-9 | 5.62578735935e-9 |
+| CGC FP32 | 0 | 1.66787174349e-11 | 1.66787169016e-11 |
+| CGC BF16 | 0 | 4.01632860303e-9 | 4.00753947154e-9 |
+
+在生产共用消息路径以 `torch.addcmul(position.float()[:, None], kernel, difference)` 替代显式乘积张量与加法，保持 FP32 上下文、核/位置 MLP、原特征差、无效边提前隔离、共享组广播和原生 autograd VJP。CPU 实际乘加保留乘积尾部，无额外逐边候选筛选、设备同步或 FP64 网络路径；EC-92 动态边权仿射和补偿及其他既有实现不变。
+
+**实际验证。** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，无 CUDA。新增 `test_fused_message_residual_reaches_real_gc_cgc_and_gradients` 在 CPU 八组实际子场景（两类卷积 × FP32/BF16 × 两种 chunk/检查点设置）通过。每组包含两个共享几何与权重的实际特征组；GC 包含非有限 padding 并核查输出和梯度清零；CGC 保留真实连续参考梯度。独立公式核查非零消息、学习型核、位置投影、动态边权、输出投影和源特征梯度。专项单独运行 1 项通过（0.762s）。
+
+```text
+python -m unittest -v tests.geometry_convolution tests.observation_encoder tests.dual_memory tests.incremental_decoder tests.set_supervision tests.full_workflow
+Ran 195 tests in 38.647s
+OK (skipped=5)
+EC-14 workflow: updates=2 draws=4 K=5 best=False fixed={'timeout': 5} inference=timeout plates=155 JSON_F=0.0
+```
+
+本轮相关六模块回归 195 项（190 通过、5 CUDA BF16 跳过、0 失败、0 错误）；专项已包含于该总数，不重复累计。真实小容量工作流仍为 2 次 update、4 次 draw、固定评价 5 个样本均 timeout、独立推理 timeout、未产生 best。实际 ADD 数 155，不是固定上限；JSON F=0。功能链路通过不代表真实学习或正常 EOS。未重跑全量 `test_core`；历史恢复基线记录仍保留。宿主 spreadsheet runtime 启动警告未影响 unittest 退出码，与项目依赖无关。
+
+**边界与待验。** 乘加使用现有 PyTorch 原生算子，在本次 CPU 环境实测恢复；不宣称各后端都提供同样的融合/单舍入或次正规行为，不恢复上游投影或 FP32 特征差已经丢失的数值，也不改变真实非有限失败语义。目标 Windows/CUDA FP32/BF16、FTZ、实际资源和学习质量仍待验证；实际默认容量显存与吞吐不作未测量承诺。累计待验见 DEFERRED_VALIDATION.md。
 
 ## EC-92 · GC/CGC 动态边权首层四项 FP32 仿射和补偿
 

@@ -169,7 +169,13 @@ class _ScaleMessages(nn.Module):
                 # kernel. A rejected neighbor or safe-index placeholder
                 # can have a very different real feature from the anchor.
                 difference = difference.masked_fill(~valid[:, None, ..., None], 0)
-            return kernel * difference + position.float()[:, None]
+            # Preserve the residual of k*(v_j-v_i)+p when the product
+            # nearly cancels the learned position term. Native addcmul
+            # permits a fused FP32 multiply-add instead of rounding and
+            # allocating a separate product tensor. Its native VJP keeps
+            # both feature, kernel and position gradients (including the
+            # existing broadcast reductions for shared groups).
+            return torch.addcmul(position.float()[:, None], kernel, difference)
 
 
 def _as_grouped(x: torch.Tensor, channels: int):

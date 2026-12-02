@@ -1,13 +1,12 @@
-RGFormer v4.1.92 / EC-92 · 施工交付核验
+RGFormer v4.1.93 / EC-93 · 施工交付核验
 
-输入包：RGFormer_Construction_91_v4.1.91_ResumeReady.zip
-输入 SHA256：975773fa173b206d2f585fd555face85423100f296c3c7291ae052410a916003
-输入 Git HEAD：0864100567b51b1e80e87e48afbfaf2563421a02
-本轮：GC/CGC 动态边权首层四项 FP32 仿射和的有限近抵消与中间溢出补偿。
-正式规范与 YAML 保持原样；工程版本递增为 4.1.92。
-实际测试：相关五模块 193 项，188 通过、5 CUDA BF16 跳过，0 失败、0 错误（22.893s）；真实小容量工作流 1 项通过（16.003s）。
-合计 194 项，189 通过、5 跳过；新增专项两项含在 193 项中。
-Linux CPU / Python 3.13.5 / PyTorch 2.10.0+cpu。
-目标 CUDA/Windows、真实学习、TensorBoard、第三方 PLY 和默认容量资源仍待验；未重跑全量。
-真实小容量链路：updates=2 draws=4 K=5 best=False fixed={'timeout': 5} inference=timeout plates=150 JSON_F=0.0。
-完整性核验与实测证据分别由 SHA256SUMS.txt、CONSTRUCTION_REPORT.md 记录。
+输入包：RGFormer_Construction_92_v4.1.92.zip
+输入 SHA256：d6333cbf259d5e4f32d5291cb144105b1a5eafaf056a8110cbd6cfdf5705c881
+输入 Git HEAD：38a4d5a718a66bbb44b7641c27dd13f3af879679
+本轮：GC/CGC 共用几何消息原生 FP32 乘加，恢复实际有限近抵消残差。
+正式规范与 YAML 保持原样；工程版本递增为 4.1.93。
+实际测试：相关六模块 195 项，190 通过、5 CUDA BF16 跳过、0 失败、0 错误（38.647s），新增专项已包含于回归中。
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，无 CUDA。
+实际小容量链路：EC-14 workflow: updates=2 draws=4 K=5 best=False fixed={'timeout': 5} inference=timeout plates=155 JSON_F=0.0
+未重跑全量 test_core；目标 CUDA/Windows、融合与 FTZ、真实学习、正常 EOS、TensorBoard、第三方 PLY 与默认容量资源仍待验证。
+完整性核验与实际功能证据分别由 SHA256SUMS.txt、CONSTRUCTION_REPORT.md 记录。
