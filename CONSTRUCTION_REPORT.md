@@ -1,4 +1,39 @@
-# RGFormer 施工证据 · v4.1.203 / EC-203
+# RGFormer 施工证据 · v4.1.205 / EC-205
+
+## EC-205 · 共享 LayerNorm 保护分支有限宽反向方向的范围恢复
+
+**状态：** 生产源码整改完成，直接相关 CPU 功能回归通过；目标设备与整网/真实数据集中验收。输入 v4.1.204 / Git `61b6e86cb5629499c19900861e8f8ac9677060f9`；输入 ZIP SHA256 `0a12a4109c6530e4ad65190b4d6ed8b3df35de1d2ccf73edcf46fd76d98d1bab`。
+
+### 缺陷与生产实现
+
+依据 DESIGN §3.3–3.5、§4（逐 token LayerNorm）、§8.3 和 §9.1，本轮自主选择 EC-204 已选宽幅/近常值行的有限方向 VJP 缺陷，而非扩大模型设计。基线 v4.1.204 实测（无 affine 或默认 weight=1、bias=0）：存储 FP32 x=[1e20,-1e20,1e20,-1e20]、上游 g=[1e38,2e38,3e38,1e38] 的原 VJP 为四个 -Inf，独立 FP64 参考转 FP32 为 [-9.999999843e17,4.999999578e17,9.999999843e17,-4.999999578e17]，本轮恢复 [-1.000000053e18,4.999999578e17,1.000000053e18,-4.999999578e17]。同一上游在存储 x=[100000000,100000008,100000016,100000024] 的原 VJP 为四个 NaN，现为 [-6.708204152e36,3.354101442e36,1.341640830e37,-1.006230559e37]，FP64 参考转 FP32 为 [-6.708203518e36,3.354101442e36,1.341640704e37,-1.006230496e37]。原内部方向归约在恢复物理特征工作尺度前已溢出，不能仅靠前向中心化修复。
+
+`rgformer/components.py` 中将原保护分支的缩放总体矩提取为共享 `_layer_norm_work_moments`（原前向表达式、epsilon、特征行选择、单位、affine 和输出 dtype 不变）；引入 `_RangeSafeNormalized` 的对称解析 VJP/JVP。记 feature unit 为 u、原工作坐标中心化后标准差为 s、归一化特征为 z，方向工作单位 v=2**clamp(frexp(max(abs(g))).exponent-64,0,64)。对有限方向先形成 g/v，中心化，去除其与 z 的平均内积径向分量，再执行中心化投影；最后按 (tangent/s)*(v/u) 回到物理输入。v 的阈值由工程自主选定，最大工作方向小于 2**64，保留普通方向 v=1；比值的指数位于 [-120,64]，不会先恢复宽上游再除特征尺度。真实非有限方向不改成有限值。前向保存 live delta 与 detached unit，反向重算同一总体矩以保留输入/上游及学习 affine 的混合高阶图；forward AD 使用同一对称 Jacobian，首通道 pivot 显式 detach 以免极端 tangent 在平移阶段先溢出。普通未选行仍原生 LayerNorm，已有 EC-203/204 前向与逐行隔离保持。所有现有 Encoder、Transition/GRC、Observation/Structure 双记忆、Decoder 的共享实例自动使用该生产实现。不新增 FP64 生产设备计算、模型参数、持久缓存、训练目标、配置或设备主机同步。
+
+- `rgformer/components.py`：同一保护前向，独立方向工作尺度及解析 VJP/JVP；原普通路径及 state_dict 契约保留。
+- `tests/geometry_convolution.py`：真实数值、存储字、普通路径、混合高阶及 forward AD 专项。
+- `tests/dual_memory.py`：真实 fine/coarse 输出、学习 affine/投影、padding、checkpoint/RNG 专项。
+
+### 实际验证
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；最终代码新增2项真实功能专项及 EC-204 的8项直接相关回归同次全部通过（10项，3.843秒，0失败、0错误、0跳过，退出码0）。覆盖宽幅/近常值/真常值、正负有限大方向、2**64 附近工作单位、上端特征、真实常数方向、普通行原生输出/VJP、实际存储 FP32/BF16、非连续布局、独立 FP64 参考、live 混合高阶、局部 forward AD、no_grad、真实非有限方向、真实细粗双 bank 学习 affine 与两独立投影权重、NaN padding、非重入 checkpoint/RNG、Encoder/双记忆/增量 Decoder CPU BF16。真实 dual-memory 使用每通道有限直接上游 [1e38,1.5e38,1.5e38,1e38] 而不是不必要的超范围标量 loss；两个 bank 的参数梯度均有限。CUDA 不可用。解释器有与工程无关的 spreadsheet runtime warmup 警告及 Torch JIT 弃用警告，不影响 unittest 结果及退出码。
+
+实际同次运行入口：
+
+- `tests.geometry_convolution.TestComponents.test_layer_norm_protected_wide_direction_vjp_and_jvp`
+- `tests.dual_memory.TestObservationMemory.test_wide_direction_observation_output_norm_checkpoint`
+- `tests.geometry_convolution.TestComponents.test_layer_norm_common_offset_centering_and_live_vjp`
+- `tests.geometry_convolution.TestComponents.test_range_safe_layer_norm_wide_rows_and_affine_vjp`
+- `tests.dual_memory.TestObservationMemory.test_common_offset_observation_output_norm_checkpoint`
+- `tests.dual_memory.TestObservationMemory.test_wide_finite_observation_output_norm_checkpoint`
+- `tests.dual_memory.TestObservationMemory.test_fusion_and_normalization_ignore_padding_in_backward`
+- `tests.dual_memory.TestDualMemoryIntegration.test_cpu_bf16`
+- `tests.observation_encoder.TestObservationHierarchy.test_cpu_bf16`
+- `tests.incremental_decoder.TestIncrementalIntegration.test_cpu_bf16`
+
+### 适用边界与后续验收
+
+本轮仅修复 EC-203/204 已选保护行中，归一化核心所接收的实际有限 FP32 方向在反向归约中提前溢出的缺陷。2**64 是自主选定的保守工作上界，不是全域正确舍入或精确径向/近中心残差保证；方向宽指数分布中极小项、先前 affine 上游乘积 g*weight 已溢出/下溢、affine 参数归约、未选普通行的原生 VJP、极端 epsilon、任意高阶方向、前序 BF16/FTZ 丢失位及最终真实超 dtype 不在恢复承诺内。不改变 native 普通行的舍入；保护行普通方向的解析反向舍入可能不同于旧自动微分。新增重算总体矩及方向缩放/归约临时量；CUDA 无新增候选主机同步，但全为普通行时 CUDA 原双分支仍有额外保护路径反向工作，不声称加速。目标 Windows/Python3.11/CUDA BF16、FTZ、实际设备存储/回写、forward AD、checkpoint、真实正式容量 allocator 峰值和长序列吞吐集中待验。未重跑全量 test_core/CLI、完整训练、真实工业数据学习、正常 EOS/P5、真实 TensorBoard、第三方 PLY；EC-01 至 EC-204 全部历史有效待验（含 EC-200 未完成的扩展28项回归）集中保留，不要求用户逐轮分散验证。
 
 ## EC-204 · 共享 LayerNorm 大公共偏移近常值行的中心化与梯度恢复
 

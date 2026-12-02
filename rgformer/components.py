@@ -102,6 +102,84 @@ def fp32_softplus(x: torch.Tensor) -> torch.Tensor:
 
 
 
+def _layer_norm_work_moments(delta, unit, eps):
+    """Same FP32 translated population moments used by the protected path."""
+    scaled = delta / unit
+    centered = scaled - scaled.mean(dim=-1, keepdim=True)
+    # var(delta) + eps = unit**2 * (var(scaled) + eps/unit**2).
+    # Avoid forming unit**2. A genuine constant row uses unit=1.
+    eps_scaled = math.sqrt(eps) / unit
+    denom = (centered.square().mean(dim=-1, keepdim=True)
+             + eps_scaled.square()).sqrt()
+    return centered / denom, denom
+
+
+def _layer_norm_work_direction(delta, unit, eps, upstream):
+    """Evaluate the protected row's Jacobian in two binary work units.
+
+    The normalization Jacobian is symmetric. Center the incoming direction,
+    remove its normalized radial component and divide by the physical
+    standard deviation. A large finite direction must not overflow either
+    reduction before the (potentially very large) feature unit is applied.
+    """
+    normalized, denom = _layer_norm_work_moments(delta, unit, eps)
+    with torch.no_grad():
+        peak = upstream.detach().abs().amax(dim=-1, keepdim=True)
+        peak = torch.where(torch.isfinite(peak), peak, 0.0)
+        _, exponent = torch.frexp(peak)
+        # Only scale unusually large directions. The minimal binary shift
+        # to put the largest magnitude below 2**64 leaves ample headroom
+        # for the feature reductions while retaining more small lanes
+        # than normalizing the largest direction all the way to one.
+        direction_unit = torch.ldexp(torch.ones_like(peak),
+                                     (exponent - 64).clamp(0, 64))
+    direction = upstream / direction_unit
+    centered = direction - direction.mean(dim=-1, keepdim=True)
+    radial = (centered * normalized).mean(dim=-1, keepdim=True)
+    tangent = centered - normalized * radial
+    # The Jacobian of the original centering is a projection. Applying
+    # it also prevents rounding of sum(normalized) from leaking the
+    # common upstream direction into the physical VJP.
+    tangent = tangent - tangent.mean(dim=-1, keepdim=True)
+    # Both work units are normal powers of two. Their ratio lies in
+    # [2**-120, 2**64]; never restore the large upstream before removing
+    # the feature unit. The final multiplication may genuinely overflow.
+    return (tangent / denom) * (direction_unit / unit)
+
+
+class _RangeSafeNormalized(torch.autograd.Function):
+    """Protected LayerNorm core with a live range-safe VJP and local JVP."""
+
+    @staticmethod
+    def forward(delta, unit, eps):
+        return _layer_norm_work_moments(delta, unit, eps)[0]
+
+    @staticmethod
+    def setup_context(ctx, inputs, output):
+        delta, unit, eps = inputs
+        ctx.eps = eps
+        ctx.save_for_backward(delta, unit)
+        ctx.save_for_forward(delta, unit)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        delta, unit = ctx.saved_tensors
+        # Recompute from the live delta, not a detached forward statistic.
+        # This keeps mixed derivatives with respect to both the input and
+        # the incoming direction/learned affine weight.
+        with fp32(delta):
+            return (_layer_norm_work_direction(delta, unit, ctx.eps, grad_output),
+                    None, None)
+
+    @staticmethod
+    def jvp(ctx, ddelta, _dunit, _deps):
+        delta, unit = ctx.saved_tensors
+        if ddelta is None:
+            return torch.zeros_like(delta)
+        with fp32(delta):
+            return _layer_norm_work_direction(delta, unit, ctx.eps, ddelta)
+
+
 class RangeSafeLayerNorm(nn.LayerNorm):
     """Last-axis LayerNorm with finite range and common-offset guards.
 
@@ -109,7 +187,8 @@ class RangeSafeLayerNorm(nn.LayerNorm):
     including its autocast/output dtype, affine parameters and checkpoint
     names. Finite rows at risk of overflowing FP32 moment reductions or
     losing their centered signal under a large common offset use an
-    equivalent translated and binary-scaled population variance.
+    equivalent translated and binary-scaled population variance, with a
+    separately scaled analytic input VJP for finite wide directions.
 
     This is deliberately a row-local feature operation: no CUDA host decision,
     cross-token statistics, persistent state or alternative model backend.
@@ -178,7 +257,7 @@ class RangeSafeLayerNorm(nn.LayerNorm):
             # without squaring their common offset.
             value = x.float().masked_fill(~protect, 0.0)
             with torch.no_grad():
-                pivot = torch.where(protect & close, value[..., :1], 0.0)
+                pivot = torch.where(protect & close, value[..., :1].detach(), 0.0)
             delta = value - pivot
             with torch.no_grad():
                 # A normal power-of-two work unit, capped at 2**120
@@ -190,17 +269,7 @@ class RangeSafeLayerNorm(nn.LayerNorm):
                 _, exponent = torch.frexp(largest)
                 unit = torch.ldexp(torch.ones_like(largest),
                                    (exponent - 1).clamp(0, 120))
-            scaled = delta / unit
-            centered = scaled - scaled.mean(dim=-1, keepdim=True)
-            # var(delta) + eps = unit**2 * (var(scaled) + eps/unit**2).
-            # Form sqrt(eps)/unit first to avoid an overflowing unit**2.
-            # If that square underflows on a nonconstant wide row, it is
-            # negligible relative to its scaled variance. Constant rows
-            # use unit=1 and keep the native positive epsilon.
-            eps_scaled = math.sqrt(self.eps) / unit
-            denom = (centered.square().mean(dim=-1, keepdim=True)
-                     + eps_scaled.square()).sqrt()
-            normalized = centered / denom
+            normalized = _RangeSafeNormalized.apply(delta, unit, self.eps)
             if self.weight is not None:
                 weight = self.weight.float()
                 if self.bias is not None:

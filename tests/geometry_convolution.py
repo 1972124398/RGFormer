@@ -4725,6 +4725,100 @@ class TestConvolutions(unittest.TestCase):
 
 class TestComponents(unittest.TestCase):
 
+    def test_layer_norm_protected_wide_direction_vjp_and_jvp(self):
+        """The finite physical VJP must not inherit work-unit overflow."""
+        from contextlib import nullcontext
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for device in devices:
+            modes = [False] + ([True] if device == "cpu" or
+                               torch.cuda.is_bf16_supported() else [])
+            for amp in modes:
+                with self.subTest(device=device, bf16=amp):
+                    dtype = torch.bfloat16 if amp else torch.float32
+                    near = ([32768., 32768., 33024., 33280.] if amp else
+                            [1e8, 1e8+8, 1e8+16, 1e8+24])
+                    raw = torch.tensor([
+                        [1., -2., 3., 4.],
+                        [1e20, -1e20, 1e20, -1e20],
+                        near,
+                        [3e38, -3e38, 3e38, -3e38],
+                        [1e20]*4,
+                        [1e20, -1e20, 1e20, -1e20],
+                        near,
+                    ], device=device, dtype=dtype)
+                    x = raw.T.contiguous().T.detach().requires_grad_()
+                    norm = RangeSafeLayerNorm(4, elementwise_affine=False).to(device)
+                    native = torch.nn.LayerNorm(4, elementwise_affine=False).to(device)
+                    context = lambda: (torch.autocast(device_type=device, dtype=torch.bfloat16)
+                                       if amp else nullcontext())
+                    with context():
+                        y = norm(x)
+                        ordinary = native(x[:1])
+                    g = torch.tensor([
+                        [1., 2., -3., 4.],
+                        [1e38, 2e38, 3e38, 1e38],
+                        [-1e38, -2e38, -3e38, -1e38],
+                        [1e38, 2e38, 3e38, 1e38],
+                        [1e38]*4,
+                        [-1e38]*4,
+                        [2.**63, 2.**64, -2.**64, -2.**63],
+                    ], device=device, dtype=y.dtype).requires_grad_()
+                    xr = x.detach().double().requires_grad_()
+                    gr = g.detach().double().requires_grad_()
+                    delta = xr - xr[..., :1].detach()
+                    center = delta - delta.mean(-1, keepdim=True)
+                    ref = center / (center.square().mean(-1, keepdim=True)
+                                    + norm.eps).sqrt()
+                    actual = torch.autograd.grad(y, x, g, create_graph=True)[0]
+                    truth = torch.autograd.grad(ref, xr, gr, create_graph=True)[0]
+                    expected = truth.to(dtype).float()
+                    self.assertTrue(torch.isfinite(actual).all())
+                    scale = expected.abs().amax(-1, keepdim=True).clamp_min(1e-30)
+                    tol = .018 if amp else 4e-6
+                    torch.testing.assert_close(actual[1:].float()/scale[1:], expected[1:]/scale[1:],
+                                               rtol=tol, atol=tol)
+                    torch.testing.assert_close(y[:1], ordinary, rtol=0, atol=0)
+                    native_dx = torch.autograd.grad(ordinary, x, g[:1])[0]
+                    torch.testing.assert_close(actual[:1], native_dx[:1], rtol=0, atol=0)
+                    self.assertTrue((actual[4:6] == 0).all())
+                    with torch.no_grad(), context():
+                        torch.testing.assert_close(norm(x.detach()), y.detach(),
+                                                   rtol=0, atol=0)
+
+                    if not amp:
+                        # A live mixed derivative on the high-upstream,
+                        # translated row. Rescale the scalar objective so
+                        # the independent second derivative is representable.
+                        direction = torch.tensor([.25, -1., .5, 2.], device=device)
+                        hv = torch.autograd.grad((actual[2]/1e30*direction).sum(),
+                                                 (x, g))
+                        hv_ref = torch.autograd.grad((truth[2]/1e30*direction.double()).sum(),
+                                                     (xr, gr))
+                        for got, want in zip(hv, hv_ref):
+                            unit = want.abs().amax().clamp_min(1e-38)
+                            torch.testing.assert_close(got.double()/unit, want/unit,
+                                                       rtol=2e-4, atol=2e-5)
+                        # The symmetric Jacobian gives the same local JVP
+                        # at the actual stored direction, including wide g.
+                        with torch.autograd.forward_ad.dual_level(), context():
+                            dual = torch.autograd.forward_ad.make_dual(x.detach(), g.detach())
+                            primal, jvp = torch.autograd.forward_ad.unpack_dual(norm(dual))
+                        torch.testing.assert_close(primal, y.detach(), rtol=0, atol=0)
+                        torch.testing.assert_close(jvp[1:].float()/scale[1:],
+                                                   expected[1:]/scale[1:],
+                                                   rtol=tol, atol=tol)
+
+                    # A genuine nonfinite direction must not be sanitized
+                    # to a finite result or leak to another protected row.
+                    xb = raw[1:3].detach().requires_grad_()
+                    with context():
+                        yb = norm(xb)
+                    bad = g[1:3].detach().clone()
+                    bad[0, 0] = float("inf")
+                    gb = torch.autograd.grad(yb, xb, bad)[0]
+                    self.assertFalse(torch.isfinite(gb[0]).all())
+                    self.assertTrue(torch.isfinite(gb[1]).all())
+
     def test_layer_norm_common_offset_centering_and_live_vjp(self):
         """Recover centered features and VJPs before the wide-range limit."""
         from contextlib import nullcontext

@@ -459,3 +459,10 @@ EC-91 整理版不取消任何未完成的验收条款。统一用户验证顺�
 - [x] 生产共享 LayerNorm 公共偏移保护及两项新增功能专项：正负公共偏移、真常值、1/64 边界、原生普通行、实际存储 FP32/BF16、非连续、输入与 affine VJP、混合高阶、真实双 bank 及投影梯度、NaN padding、checkpoint/RNG。
 - [x] 新增2项及 EC-203 的6项直接相关 CPU 功能回归同次全部通过（8项，10.022秒，0失败、0错误、0跳过）。
 - [ ] 目标 Windows/CUDA BF16、FTZ、选择边界及设备实际舍入、正式容量资源/吞吐、真实数据和全部历史有效待验，见 DEFERRED_VALIDATION.md。
+
+
+## EC-205 · 共享 LayerNorm 保护分支有限宽反向方向的范围恢复
+
+- [x] 共享保护核心有限宽方向的解析 VJP/JVP、原前向/普通行、存储 FP32/BF16、独立参考、混合高阶、真实双 bank 学习 affine/两独立投影、NaN padding、checkpoint/RNG。
+- [x] 新增2项及 EC-204 的8项直接相关 CPU 功能回归同次全部通过（10项，3.843秒，0失败、0错误、0跳过）。
+- [ ] 目标 Windows/CUDA BF16、FTZ、设备实际回写/forward AD、正式容量资源/吞吐、真实数据及全部历史有效待验，见 DEFERRED_VALIDATION.md。

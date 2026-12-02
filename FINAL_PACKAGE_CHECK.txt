@@ -1,14 +1,16 @@
-RGFormer v4.1.204 / EC-204 · 本轮施工交付记录
+RGFormer v4.1.205 / EC-205 · 本轮施工交付记录
 
-输入包：089-d8274970-dace-4211-8041-ff63125a20fc-RGFormer_Construction_203_v4.1.203.zip
-输入 SHA256：622acf3ece7ccaeee3826d0524eba776da1ad216cd6934ef8002b927ba2b5d2f
-输入 Git HEAD：8d87a7a2319340852a27e8c5f50cf541b0fe4edc
-本轮：EC-204 · 共享 LayerNorm 大公共偏移近常值行的中心化与梯度恢复
+输入包：090-8483f12d-2694-4756-a708-cb0aa3f64e81-RGFormer_Construction_204_v4.1.204.zip
+输入 SHA256：0a12a4109c6530e4ad65190b4d6ed8b3df35de1d2ccf73edcf46fd76d98d1bab
+输入 Git HEAD：61b6e86cb5629499c19900861e8f8ac9677060f9
+本轮：EC-205 · 共享 LayerNorm 保护分支有限宽反向方向的范围恢复
 
-依据 DESIGN §3.3–3.5、§4（逐 token LayerNorm）、§8.3 和 §9.1，EC-204 自主选择修复 EC-203 有限宽范围保护之外的实际中心化失真。在基线 CPU FP32 存储行 [100000000,100000008,100000016,100000024]、默认 affine 和上游 [1,2,4,8] 下，原输出为 [-1.78885436,-0.89442718,0,0.89442718]、输入 VJP 为 [-0.25,-0.1875,0,0.4375]；独立 FP64 参考转 FP32 分别为 [-1.34164071,-0.44721356,0.44721356,1.34164071] 与 [0.07826233,-0.06708205,-0.10062303,0.08944276]。在 [10000,10001,10002,10003] 上，原前向已接近参考，反向仍有公共偏移相关误差；因此不能仅依赖原宽范围阈值或只修前向。扩展共享 RangeSafeLayerNorm 的逐行 detached 选择：保留 EC-203 宽幅保护；对真实有限同号行，若 min(abs(x)) >= (63/64)*max(abs(x)) 且 max(abs(x)) >= 64*sqrt(eps)，启用同一恢复分支。该保守条件表示存储行相对跨度不超过约 1/64，且公共偏移相对于 epsilon 工作尺度足够大；不构造可能在异号极值上溢的 hi-lo，BF16 极值先转 FP32 再比较，避免阈值量化。已选近常值行在原生 LayerNorm 之前隔离，先以首个存储通道为 detached pivot 作满足 Sterbenz 的平移，再复用原二进制工作单位、总体方差和原 epsilon 公式；从中心化工作坐标直接构建 live VJP，保留输入、affine 学习和混合高阶图。普通行与真实非有限行仍沿原生路径，EC-203 宽幅异号与同号恢复保持。所有 Encoder/Transition/GRC、Observation/Structure 双记忆及 Decoder 现有共享实例自动获得整改。不增加 FP64 生产设备计算、参数、状态、配置、额外设备主机同步或跨 token 统计；保持原数学、初始化、参数名称、权重 schema、模型结构及 FP32/BF16 dtype 契约。
+依据 DESIGN §3.3–3.5、§4（逐 token LayerNorm）、§8.3 和 §9.1，本轮自主选择 EC-204 已选宽幅/近常值行的有限方向 VJP 缺陷，而非扩大模型设计。基线 v4.1.204 实测（无 affine 或默认 weight=1、bias=0）：存储 FP32 x=[1e20,-1e20,1e20,-1e20]、上游 g=[1e38,2e38,3e38,1e38] 的原 VJP 为四个 -Inf，独立 FP64 参考转 FP32 为 [-9.999999843e17,4.999999578e17,9.999999843e17,-4.999999578e17]，本轮恢复 [-1.000000053e18,4.999999578e17,1.000000053e18,-4.999999578e17]。同一上游在存储 x=[100000000,100000008,100000016,100000024] 的原 VJP 为四个 NaN，现为 [-6.708204152e36,3.354101442e36,1.341640830e37,-1.006230559e37]，FP64 参考转 FP32 为 [-6.708203518e36,3.354101442e36,1.341640704e37,-1.006230496e37]。原内部方向归约在恢复物理特征工作尺度前已溢出，不能仅靠前向中心化修复。
 
-Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项真实功能专项与 EC-203 的6项直接相关既有回归同次全部通过（8项，10.022秒，0失败、0错误、0跳过，退出码0）。覆盖正负公共偏移、正常及近 epsilon 尺度的有限行、真常值、1/64 选择边界、实际存储 FP32/BF16、非连续布局、普通行 native 逐值相等、输入与 affine VJP、独立 FP64 参考、混合高阶、无 affine、no_grad、真实非有限，及真实 Observation Memory 细粗双 bank 学习输出/两独立投影权重梯度、NaN padding、非重入 checkpoint/RNG、原 EC-203 宽幅保护及 Encoder、双记忆、增量 Decoder CPU BF16 联调。CUDA 不可用。解释器有与工程无关的 spreadsheet runtime warmup 警告，不影响 unittest 结果及退出码。
+`rgformer/components.py` 中将原保护分支的缩放总体矩提取为共享 `_layer_norm_work_moments`（原前向表达式、epsilon、特征行选择、单位、affine 和输出 dtype 不变）；引入 `_RangeSafeNormalized` 的对称解析 VJP/JVP。记 feature unit 为 u、原工作坐标中心化后标准差为 s、归一化特征为 z，方向工作单位 v=2**clamp(frexp(max(abs(g))).exponent-64,0,64)。对有限方向先形成 g/v，中心化，去除其与 z 的平均内积径向分量，再执行中心化投影；最后按 (tangent/s)*(v/u) 回到物理输入。v 的阈值由工程自主选定，最大工作方向小于 2**64，保留普通方向 v=1；比值的指数位于 [-120,64]，不会先恢复宽上游再除特征尺度。真实非有限方向不改成有限值。前向保存 live delta 与 detached unit，反向重算同一总体矩以保留输入/上游及学习 affine 的混合高阶图；forward AD 使用同一对称 Jacobian，首通道 pivot 显式 detach 以免极端 tangent 在平移阶段先溢出。普通未选行仍原生 LayerNorm，已有 EC-203/204 前向与逐行隔离保持。所有现有 Encoder、Transition/GRC、Observation/Structure 双记忆、Decoder 的共享实例自动使用该生产实现。不新增 FP64 生产设备计算、模型参数、持久缓存、训练目标、配置或设备主机同步。
 
-本轮只对已选近常值/宽幅行实施数值保护；1/64 与 64*sqrt(eps) 是自主选定的保守触发条件，不是全域误差界，未选普通行保留原生舍入；不保证极端上游与 affine 乘积、微小径向/中心残差、任意高阶方向、前序 BF16/FTZ 已丢失位或最终超 dtype 结果的恢复。CUDA 仍无候选主机同步，额外逐行比较和更多近常值行进入原 EC-203 恢复分支，目标 Windows/Python3.11/CUDA BF16、FTZ、实际存储字、autocast、真实正式容量 allocator 峰值、长序列训练/推理吞吐及设备差异集中待验，不声称加速。未重跑全量 test_core/CLI、完整训练、真实工业数据学习、正常 EOS/P5、真实 TensorBoard、第三方 PLY；EC-01 至 EC-203 的全部历史有效待验（含 EC-200 未完成的扩展28项回归）继续集中保留，不要求用户逐轮分散验证。
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；最终代码新增2项真实功能专项及 EC-204 的8项直接相关回归同次全部通过（10项，3.843秒，0失败、0错误、0跳过，退出码0）。覆盖宽幅/近常值/真常值、正负有限大方向、2**64 附近工作单位、上端特征、真实常数方向、普通行原生输出/VJP、实际存储 FP32/BF16、非连续布局、独立 FP64 参考、live 混合高阶、局部 forward AD、no_grad、真实非有限方向、真实细粗双 bank 学习 affine 与两独立投影权重、NaN padding、非重入 checkpoint/RNG、Encoder/双记忆/增量 Decoder CPU BF16。真实 dual-memory 使用每通道有限直接上游 [1e38,1.5e38,1.5e38,1e38] 而不是不必要的超范围标量 loss；两个 bank 的参数梯度均有限。CUDA 不可用。解释器有与工程无关的 spreadsheet runtime warmup 警告及 Torch JIT 弃用警告，不影响 unittest 结果及退出码。
 
-完整生产源码、当前 Git 历史、正式规范、配置、测试及人工联调数据保留。同步 VERSION、包内 __version__、施工状态、报告与累计待验。未扩大为第二个 EC。
+本轮仅修复 EC-203/204 已选保护行中，归一化核心所接收的实际有限 FP32 方向在反向归约中提前溢出的缺陷。2**64 是自主选定的保守工作上界，不是全域正确舍入或精确径向/近中心残差保证；方向宽指数分布中极小项、先前 affine 上游乘积 g*weight 已溢出/下溢、affine 参数归约、未选普通行的原生 VJP、极端 epsilon、任意高阶方向、前序 BF16/FTZ 丢失位及最终真实超 dtype 不在恢复承诺内。不改变 native 普通行的舍入；保护行普通方向的解析反向舍入可能不同于旧自动微分。新增重算总体矩及方向缩放/归约临时量；CUDA 无新增候选主机同步，但全为普通行时 CUDA 原双分支仍有额外保护路径反向工作，不声称加速。目标 Windows/Python3.11/CUDA BF16、FTZ、实际设备存储/回写、forward AD、checkpoint、真实正式容量 allocator 峰值和长序列吞吐集中待验。未重跑全量 test_core/CLI、完整训练、真实工业数据学习、正常 EOS/P5、真实 TensorBoard、第三方 PLY；EC-01 至 EC-204 全部历史有效待验（含 EC-200 未完成的扩展28项回归）集中保留，不要求用户逐轮分散验证。
+
+完整生产源码、当前 Git 历史、正式规范、配置、测试及人工联调数据保留。同步 VERSION、包内 __version__、施工状态、报告、清单与累计待验。未扩大为第二个 EC。
