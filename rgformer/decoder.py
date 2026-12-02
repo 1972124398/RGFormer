@@ -13,7 +13,8 @@ from torch import nn
 from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
-from .attention import SpatialAttention, prepare_attention_keys
+from .attention import (SpatialAttention, prepare_attention_features,
+                        prepare_attention_keys)
 from .components import (GroupResidualGate, LayerScale, MLP, SwiGLU,
                          activation, feature_stack, four_corner_mean, fp32,
                          learned_gate_sigmoid, zero_invalid)
@@ -238,20 +239,24 @@ class MemoryRead(nn.Module):
         self.reference = (MLP(dim, cross["reference_hidden_dims"], 3)
                           if cross["spatial_bias"] else None)
 
-    def project(self, bank, *, use_checkpoint=False):
+    def project(self, bank, *, use_checkpoint=False, prepared_features=None):
         # Fixed K/V are produced once in the sequence forward and shared
-        # by every decode step. Only the projection's saved intermediates
-        # (masked feature copies, autocast inputs/weights, etc.) are replayed
-        # on backward. Keep both the original live bank and its K/V graph;
-        # never reproject inside a decoder step or mutate a memory cache.
+        # by every decode step. In a multilayer Decoder the same live
+        # sanitized input is passed explicitly to each independent frame.
+        # Replay only learned projections and their output masks, not the
+        # common input mask. Direct callers keep the self-contained path.
         attention = self.attention
+        if prepared_features is None:
+            project, features = attention.project_kv, bank.features
+        else:
+            project, features = attention._project_prepared_kv, prepared_features
         if (use_checkpoint and torch.is_grad_enabled()
-                and (bank.features.requires_grad or any(
+                and (features.requires_grad or any(
                     p.requires_grad for projection in (attention.k, attention.v)
                     for p in projection.parameters()))):
-            return checkpoint(attention.project_kv, bank.features, bank.mask,
+            return checkpoint(project, features, bank.mask,
                               use_reentrant=False, preserve_rng_state=True)
-        return attention.project_kv(bank.features, bank.mask)
+        return project(features, bank.mask)
 
     def forward(self, x, bank, kv, query_mask, query_chunk, key_layout=None):
         if key_layout is None:
@@ -303,10 +308,13 @@ class DecoderBlock(nn.Module):
         self.ffn_scale = LayerScale(dim, scale)
         self.dropout = nn.Dropout(cfg["dropout"])
 
-    def project_memory(self, banks, *, use_checkpoint=False):
+    def project_memory(self, banks, *, use_checkpoint=False,
+                       structure_features=None, observation_features=None):
         return LayerMemoryKV(
-            self.structure_read.project(banks.structure, use_checkpoint=use_checkpoint),
-            self.observation_read.project(banks.observation, use_checkpoint=use_checkpoint))
+            self.structure_read.project(banks.structure, use_checkpoint=use_checkpoint,
+                                        prepared_features=structure_features),
+            self.observation_read.project(banks.observation, use_checkpoint=use_checkpoint,
+                                          prepared_features=observation_features))
 
     def initial_state(self, kv):
         k, v = kv.structure
@@ -418,8 +426,24 @@ class Decoder(nn.Module):
             banks.observation.xyz, banks.observation.mask, spatial_bias=self.spatial_bias)
         structure_keys = prepare_attention_keys(
             banks.structure.xyz, banks.structure.mask, spatial_bias=self.spatial_bias)
+        # Input sanitization is also independent of layer weights. For
+        # two or more layers build each feature tensor once, with its live
+        # mask VJP, and pass the same tensor to every K/V projection.
+        # Do not add it to Memory (the original banks remain its public
+        # fields). Autograd may retain these two tensors for projection
+        # backward/checkpoint replay; inference releases them after encode.
+        # A single layer has no sharing benefit and keeps its old policy.
+        observation_features = structure_features = None
+        if len(self.layers) > 1:
+            observation_features = prepare_attention_features(
+                banks.observation.features, banks.observation.mask)
+            structure_features = prepare_attention_features(
+                banks.structure.features, banks.structure.mask)
         return Memory(banks.observation, banks.structure,
-                      tuple(layer.project_memory(banks, use_checkpoint=use_checkpoint)
+                      tuple(layer.project_memory(
+                          banks, use_checkpoint=use_checkpoint,
+                          structure_features=structure_features,
+                          observation_features=observation_features)
                             for layer in self.layers),
                       observation_keys, structure_keys)
 

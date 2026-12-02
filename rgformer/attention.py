@@ -46,6 +46,16 @@ def prepare_attention_keys(key_xyz, key_mask, *, spatial_bias: bool) -> Attentio
     return AttentionKeyLayout(has_key, safe_keys, positions)
 
 
+def prepare_attention_features(key_features, key_mask):
+    """Live, sanitized input shared by independent fixed-bank projections.
+
+    Preserve the original dtype and autograd edge. Padding must be removed
+    *before* Linear, not merely from its output, to isolate weight gradients.
+    The caller must not mutate the bank or this prepared tensor.
+    """
+    return zero_invalid(key_features, key_mask)
+
+
 class SpatialAttention(nn.Module):
     def __init__(self, query_dim: int, key_dim: int, heads: int, cfg: dict):
         super().__init__()
@@ -69,10 +79,16 @@ class SpatialAttention(nn.Module):
         return x.reshape(x.shape[0], x.shape[1], self.heads, self.head_dim).transpose(1, 2)
 
     def project_kv(self, key_features, key_mask):
-        x = zero_invalid(key_features, key_mask)
-        # Zero projections at invalid keys as well (Linear can have bias).
-        return (self._heads(zero_invalid(self.k(x), key_mask)),
-                self._heads(zero_invalid(self.v(x), key_mask)))
+        # General attention and direct callers retain the self-contained API.
+        return self._project_prepared_kv(
+            prepare_attention_features(key_features, key_mask), key_mask)
+
+    def _project_prepared_kv(self, features, key_mask):
+        """Project a live pre-masked bank with this attention's own K/V."""
+        # Keep native autocast and both independent learned projections.
+        # Mask their outputs too: Linear can have a nonzero bias at padding.
+        return (self._heads(zero_invalid(self.k(features), key_mask)),
+                self._heads(zero_invalid(self.v(features), key_mask)))
 
     def _attend_chunk(self, q, k, v, qpos, kpos, active, key_mask, safe_keys):
         """One query block reads ALL keys; retain the original bias and SDPA."""

@@ -1,6 +1,50 @@
-# RGFormer 施工证据 · v4.1.159 / EC-159
+# RGFormer 施工证据 · v4.1.160 / EC-160
 
-本文件集中记录当前施工证据与关键历史实测。EC-159 的生产实现及 CPU 证据如下，EC-158 及更早记录保留；历史算法描述以现行源码为准。
+本文件集中记录当前施工证据与关键历史实测。EC-160 的生产实现及 CPU 证据如下，EC-159 及更早记录保留；历史算法描述以现行源码为准。
+
+## EC-160 · Decoder 固定双记忆投影输入跨层复用
+
+**状态：** 正式生产源码施工完成；两项新增专项及直接相关 CPU 功能回归通过。自主选题依据 DESIGN §4.4 / §8.3。
+输入 v4.1.159 / Git `3496cbe5eb466445a271d47390430793f3bfcf85`，输入 ZIP SHA256 `e210a7d6103aa19f96cf17e2ee57e2e2184012a98592fb70c42396ea84f51742`。
+
+### 原问题与生产实现
+
+EC-159 已把固定双记忆的 key 坐标布局移到序列开始时，但 `MemoryRead.project` 仍在每层独立 `SpatialAttention.project_kv` 内对同一原始记忆特征执行输入 `zero_invalid`。原基线两层实际调用观察到 structure/observation 输入屏蔽各2次。多层训练在关闭 checkpoint 时，相同的特征内容被各层独立 Linear 反向重复持有；启用 checkpoint 时，每层前向与投影重放各自重建此掩码结果。原数学正确，但存在实际重复工作。
+
+- `rgformer/attention.py`：明确分离保持原 dtype 和 autograd 的输入 padding 屏蔽与独立学习型 K/V 投影；通用 `project_kv` 仍为自包含入口。输出 mask 保留（含 Linear bias），不把无效 key 当作有效输入，不修改投影权重或 autocast。
+- `rgformer/decoder.py`：在至少两层 Decoder 的 `prepare_memory` 内准备两份 live sanitized features，各层传入相同对象；每层独立 K/V 的非重入 checkpoint 显式接收准备后特征和原 bool mask。梯度经共享 mask 回到原 bank；单层、直接调用、通用注意力及原无图跳过策略保持。不将临时特征增加到 `Memory` 字段，不新增参数、buffer、网络结构/训练配置、文件 schema 或生成上限。保持 EC-159 的 key layout、原历史及监督。
+- 共享只针对输入屏蔽，原生 K/V Linear、BF16 autocast 转换和每层不同参数仍各自执行。没有手工转精度、绕过 padding 或 detach。
+
+### 局部资源证据与权衡
+
+使用正式默认六层 Decoder、合成 FP32 observation `[1,512,256]`、structure `[1,64,256]`，在 CPU 上直接执行原逐层投影及新共享路径。Linear forward pre-hook 按存储地址识别独立已屏蔽输入，saved-tensors hook 核对其中实际被 autograd 保存的输入存储（不含其它状态、autocast 转换、权重、K/V 或布局）。
+
+| 固定投影路径 | 独立输入存储数 | 独立输入存储总字节 | 其中保存字节 |
+| --- | ---: | ---: | ---: |
+| 原逐层，不启用 checkpoint | 12 | 3,538,944 | 3,538,944 |
+| 新共享，不启用 checkpoint | 2 | 589,824 | 589,824 |
+| 原逐层，启用 checkpoint | 12 | 3,538,944 | 0 |
+| 新共享，启用 checkpoint | 2 | 589,824 | 589,824 |
+
+不启用 checkpoint 时局部保存输入减少2,949,120字节；启用 checkpoint 时，新路径需要保留两份原先可重算的输入（合计576 KiB），以避免前后向重复屏蔽。推理模式不将准备输入持有于 Memory。上述实际局部存储证据不是 allocator 峰值或整网显存，也不是目标 CUDA/耗时/学习实测；实际 dtype、冻结、不同模型容量可能改变权衡。
+
+### 功能证据
+
+- `test_shared_fixed_projection_inputs_in_formal_supervision`：真实 RGFormer 三板 N+1 正式监督，CPU FP32、BF16（含不启用/启用 checkpoint）、冻结 Decoder；原每层独立屏蔽参考与新生产路径比较 metrics、全部 raw/EOS、固定 K/V、两份原特征和连续结构坐标/早期预测 VJP、全部参数梯度与 CPU RNG；前向每个独立 K/V Linear 仅一次，所有层及投影重放的输入身份一致，不重复输入屏蔽。
+- `test_shared_fixed_projection_inputs_padding_and_frozen_paths`：真实两层固定投影，NaN padding、部分/完全空记忆，FP32/CPU BF16、参数或输入单侧可微、全冻结、checkpoint、推理及单层路径；前后向有效值有限，无效输出及特征梯度为零，独立 K/V 参数梯度保持。EC-115 原 checkpoint 观察测试同时识别新生产投影 frame，其他原测试内容保留。
+- 新增两项专项实际通过（8.371秒）。直接相关回归实际执行：
+
+```text
+python -m unittest -v tests.incremental_decoder.TestIncrementalIntegration tests.memory_residuals tests.observation_encoder tests.generation
+Ran 62 tests in 68.113s
+OK (skipped=3)
+```
+
+59项通过、3项目标 CUDA BF16 跳过、0失败、0错误，退出码0。Linux CPU / Python 3.13.5 / PyTorch 2.10.0+cpu，OMP/MKL/OpenBLAS 线程2。解释器启动出现与工程无关的 spreadsheet runtime warmup 警告，功能测试实际完成并通过；RGFormer 不依赖该运行时。
+
+### 边界及累计待验
+
+共享特征屏蔽节点可改变原 bank 的梯度加法顺序及末位舍入，不承诺所有平台逐位一致。checkpoint 新增局部持有输入及重算/实际性能权衡，需目标 Windows/Python3.11/CUDA BF16、默认容量及真实数据实测。没有运行完整 `test_core`、完整 CLI/training_engine、真实 TensorBoard、第三方 PLY、工业数据训练、正常 EOS/P5/整网资源验收。全部 EC-01 至 EC-159 有效待验继续保留，具体见 DEFERRED_VALIDATION.md。正式技术/数据/整体施工规范及正式与 smoke YAML 原字节保留。
 
 ## EC-159 · Decoder 双记忆固定 key 布局跨层跨步复用
 

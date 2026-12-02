@@ -2113,6 +2113,256 @@ class TestIncrementalIntegration(unittest.TestCase):
                         self.assertFalse(out.requires_grad)
                         torch.testing.assert_close(out, results[1][0][0], rtol=2e-5, atol=2e-6)
 
+    def test_shared_fixed_projection_inputs_in_formal_supervision(self):
+        """Share only the bank input, retaining learned K/V and the full graph."""
+        from rgformer import decoder as implementation
+        from rgformer.memory import Memory
+        from rgformer.losses import sample_training_loss
+
+        cases = [("cpu", "fp32", False, False),
+                 ("cpu", "bf16", False, False),
+                 ("cpu", "bf16", True, False),
+                 ("cpu", "bf16", True, True)]
+        if torch.cuda.is_available():
+            cases.append(("cuda", "fp32", True, False))
+            if torch.cuda.is_bf16_supported():
+                cases.extend([("cuda", "bf16", True, False),
+                              ("cuda", "bf16", True, True)])
+        for device, amp, cp, frozen in cases:
+            with self.subTest(device=device, amp=amp, cp=cp, frozen=frozen):
+                torch.manual_seed(16001)
+                model = self.model(device, cp=cp).train()
+                if frozen:
+                    model.decoder.requires_grad_(False).eval()
+                xyz, mask = self.inputs(device)
+                xyz, mask = xyz[:1], mask[:1]
+                n = 3
+                center = xyz.new_zeros((n, 3))
+                center[:, 0] = torch.linspace(-.6, .6, n, device=device)
+                target = Plate(center, torch.eye(3, device=device).repeat(n, 1, 1),
+                               center.new_tensor([.7, .3]).repeat(n, 1),
+                               center.new_full((n, 1), .05))
+                production = model.decoder.prepare_memory
+                results = []
+                for shared in (False, True):
+                    model.zero_grad(set_to_none=True)
+                    torch.manual_seed(16002)
+                    inputs, masked, memories, outputs = [], [], [], []
+                    prepare_features = implementation.prepare_attention_features
+
+                    def record_features(features, mask):
+                        out = prepare_features(features, mask)
+                        masked.append((features, out))
+                        return out
+
+                    def capture(banks, *, use_checkpoint=False):
+                        if shared:
+                            mem = production(banks, use_checkpoint=use_checkpoint)
+                        else:
+                            # v4.1.159: each layer independently masks both
+                            # original feature banks, with the same key layouts.
+                            mem = Memory(
+                                banks.observation, banks.structure,
+                                tuple(layer.project_memory(banks, use_checkpoint=use_checkpoint)
+                                      for layer in model.decoder.layers),
+                                implementation.prepare_attention_keys(
+                                    banks.observation.xyz, banks.observation.mask,
+                                    spatial_bias=model.decoder.spatial_bias),
+                                implementation.prepare_attention_keys(
+                                    banks.structure.xyz, banks.structure.mask,
+                                    spatial_bias=model.decoder.spatial_bias))
+                        for bank in (mem.observation, mem.structure):
+                            bank.features.retain_grad()
+                        mem.structure.xyz.retain_grad()
+                        memories.append(mem)
+                        return mem
+
+                    def observe(module, args):
+                        # Hold the object, not only a pointer that can be
+                        # reused by the allocator after a transient dies.
+                        inputs.append((module, args[0]))
+
+                    handles = [model.prediction_heads.register_forward_hook(
+                        lambda _m, _i, out: outputs.append(out))]
+                    for layer in model.decoder.layers:
+                        for branch in (layer.structure_read, layer.observation_read):
+                            for projection in (branch.attention.k, branch.attention.v):
+                                handles.append(projection.register_forward_pre_hook(observe))
+                    try:
+                        with (patch.object(implementation, "prepare_attention_features",
+                                           record_features),
+                              patch.object(model.decoder, "prepare_memory", capture)):
+                            result = sample_training_loss(
+                                model, xyz, mask, target, amp=amp, h0=.05,
+                                effective_loss=self.cfg["loss"])
+                            layers = len(model.decoder.layers)
+                            self.assertEqual(len(memories), 1)
+                            self.assertEqual(len(outputs), n + 1)
+                            self.assertEqual(len(inputs), 4 * layers)
+                            self.assertEqual(len({id(module) for module, _ in inputs}),
+                                             4 * layers)
+                            mem = memories[0]
+                            if shared:
+                                self.assertEqual(len(masked), 2)
+                                self.assertIs(masked[0][0], mem.observation.features)
+                                self.assertIs(masked[1][0], mem.structure.features)
+                                for i, (_, x) in enumerate(inputs):
+                                    self.assertIs(x, masked[1 if i % 4 < 2 else 0][1])
+                            else:
+                                self.assertFalse(masked)
+                                self.assertEqual(len({id(x) for _, x in inputs}), 2 * layers)
+                            outputs[0].geometry_raw.retain_grad()
+                            tracked = (mem.observation.features, mem.structure.features,
+                                       mem.structure.xyz, outputs[0].geometry_raw)
+                            kv_values = tuple(t for kv in mem.layer_kv
+                                              for t in (*kv.structure, *kv.observation))
+                            for value in kv_values:
+                                value.retain_grad()
+                            before_rng = torch.get_rng_state().clone()
+                            result.loss.backward()
+                            if shared:
+                                # Replays use exactly the same sanitized objects.
+                                self.assertEqual(len(masked), 2)
+                                for module, x in inputs:
+                                    self.assertIs(x, next(first for m, first in
+                                                          inputs[:4 * layers] if m is module))
+                            for value in (*tracked, *kv_values):
+                                self.assertIsNotNone(value.grad)
+                                self.assertTrue(torch.isfinite(value.grad).all())
+                                self.assertGreater(value.grad.abs().sum().item(), 0.)
+                            if frozen:
+                                self.assertTrue(all(p.grad is None
+                                                    for p in model.decoder.parameters()))
+                            results.append((
+                                {k: v.detach().clone() for k, v in result.metrics.items()},
+                                [(o.geometry_raw.detach().clone(), o.eos_logits.detach().clone())
+                                 for o in outputs],
+                                [v.detach().clone() for v in kv_values],
+                                [v.grad.detach().clone() for v in (*tracked, *kv_values)],
+                                {k: p.grad.detach().clone() if p.grad is not None else None
+                                 for k, p in model.named_parameters()},
+                                (before_rng, torch.get_rng_state().clone())))
+                    finally:
+                        for handle in handles:
+                            handle.remove()
+                a, b = results
+                forward_tol = (dict(rtol=0., atol=0.) if device == "cpu" else
+                               dict(rtol=2e-4, atol=2e-6))
+                grad_tol = dict(rtol=.02 if amp == "bf16" else 5e-4,
+                                atol=2e-5 if amp == "bf16" else 3e-6)
+                for key in a[0]:
+                    torch.testing.assert_close(a[0][key], b[0][key], **forward_tol)
+                for left, right in zip(a[1], b[1]):
+                    for x, y in zip(left, right):
+                        torch.testing.assert_close(x, y, **forward_tol)
+                for x, y in zip(a[2], b[2]):
+                    torch.testing.assert_close(x, y, **forward_tol)
+                for x, y in zip(a[3], b[3]):
+                    torch.testing.assert_close(x, y, **grad_tol)
+                for key, x in a[4].items():
+                    y = b[4][key]
+                    self.assertEqual(x is None, y is None, key)
+                    if x is not None:
+                        self.assertTrue(torch.isfinite(y).all(), key)
+                        torch.testing.assert_close(x, y, **grad_tol, msg=key)
+                for x, y in zip(a[5], b[5]):
+                    self.assertTrue(torch.equal(x, y))
+
+    def test_shared_fixed_projection_inputs_padding_and_frozen_paths(self):
+        """Pre-mask and post-mask remain necessary, including empty banks."""
+        from rgformer import decoder as implementation
+
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for device in devices:
+            for bf16 in (False, True):
+                if device == "cuda" and bf16 and not torch.cuda.is_bf16_supported():
+                    continue
+                for features_grad, weights_grad in ((True, True), (False, True),
+                                                     (True, False), (False, False)):
+                    with self.subTest(device=device, bf16=bf16, features_grad=features_grad,
+                                      weights_grad=weights_grad):
+                        torch.manual_seed(16003)
+                        dec = Decoder(self.cfg["model"]).to(device).eval()
+                        base = banks(self.cfg["model"], device)
+                        base.structure.mask[0, -1] = False
+                        for layer in dec.layers:
+                            for read in (layer.structure_read, layer.observation_read):
+                                for proj in (read.attention.k, read.attention.v):
+                                    proj.requires_grad_(weights_grad)
+                        results = []
+                        for shared in (False, True):
+                            dec.zero_grad(set_to_none=True)
+                            fresh = MemoryBanks(*(
+                                MemoryBank(bank.features.detach().clone().masked_fill(
+                                    ~bank.mask[..., None], float("nan")).requires_grad_(features_grad),
+                                    bank.xyz.detach(), bank.mask)
+                                for bank in base))
+                            with torch.autocast(device, dtype=torch.bfloat16, enabled=bf16):
+                                if shared:
+                                    mem = dec.prepare_memory(fresh, use_checkpoint=True)
+                                    projections = mem.layer_kv
+                                else:
+                                    projections = tuple(layer.project_memory(
+                                        fresh, use_checkpoint=True) for layer in dec.layers)
+                            values = []
+                            for kv in projections:
+                                for bank, pair in ((fresh.structure, kv.structure),
+                                                   (fresh.observation, kv.observation)):
+                                    for x in pair:
+                                        self.assertTrue(torch.isfinite(x).all())
+                                        self.assertTrue((x.masked_select(
+                                            ~bank.mask[:, None, :, None]) == 0).all())
+                                        self.assertEqual(x.requires_grad, features_grad or weights_grad)
+                                        values.append(x)
+                            if features_grad or weights_grad:
+                                sum(x.float().square().mean() for x in values).backward()
+                            grads = []
+                            for bank in fresh:
+                                g = bank.features.grad
+                                self.assertEqual(g is not None, features_grad)
+                                if g is not None:
+                                    self.assertTrue(torch.isfinite(g).all())
+                                    self.assertTrue((g[~bank.mask] == 0).all())
+                                    self.assertGreater(g[bank.mask].abs().sum().item(), 0.)
+                                grads.append(None if g is None else g.clone())
+                            param_grads = {name: p.grad.clone() if p.grad is not None else None
+                                           for name, p in dec.named_parameters()}
+                            results.append(([x.detach().clone() for x in values], grads, param_grads))
+                        for x, y in zip(results[0][0], results[1][0]):
+                            torch.testing.assert_close(x, y, rtol=0., atol=0.)
+                        tol = dict(rtol=.02 if bf16 else 5e-4, atol=2e-5 if bf16 else 2e-6)
+                        for x, y in zip(results[0][1], results[1][1]):
+                            self.assertEqual(x is None, y is None)
+                            if x is not None:
+                                torch.testing.assert_close(x, y, **tol)
+                        for key, x in results[0][2].items():
+                            y = results[1][2][key]
+                            self.assertEqual(x is None, y is None, key)
+                            if x is not None:
+                                self.assertTrue(torch.isfinite(y).all(), key)
+                                torch.testing.assert_close(x, y, **tol, msg=key)
+                        # Inference retains no prepared tensors in Memory and
+                        # keeps the same projections even with checkpoint flag.
+                        with torch.inference_mode(), torch.autocast(
+                                device, dtype=torch.bfloat16, enabled=bf16):
+                            mem = dec.prepare_memory(fresh, use_checkpoint=True)
+                            self.assertIs(mem.observation, fresh.observation)
+                            self.assertIs(mem.structure, fresh.structure)
+                            for x, y in zip((t for kv in mem.layer_kv for t in
+                                             (*kv.structure, *kv.observation)), results[1][0]):
+                                self.assertFalse(x.requires_grad)
+                                torch.testing.assert_close(x, y, rtol=0., atol=0.)
+            # One layer keeps its ordinary per-projection masking; no
+            # redundant shared input allocation for an unshared consumer.
+            cfg = deepcopy(self.cfg["model"])
+            cfg["decoder"]["layers"] = 1
+            single = Decoder(cfg).to(device)
+            with (torch.inference_mode(),
+                  patch.object(implementation, "prepare_attention_features",
+                               side_effect=AssertionError("unnecessary shared input"))):
+                mem = single.prepare_memory(banks(cfg, device))
+                self.assertEqual(len(mem.layer_kv), 1)
+
     def test_fixed_memory_projection_checkpoint_formal_supervision(self):
         """The new frame changes saved activations, not fixed memory semantics."""
         from rgformer import decoder as implementation
@@ -2147,7 +2397,7 @@ class TestIncrementalIntegration(unittest.TestCase):
                     prepare = m.decoder.prepare_memory
 
                     def observe(fn, *args, **kwargs):
-                        if getattr(fn, "__name__", "") == "project_kv":
+                        if getattr(fn, "__name__", "") in ("project_kv", "_project_prepared_kv"):
                             frames.append(fn)
                             self.assertEqual(len(args), 2)
                             self.assertIsInstance(args[0], torch.Tensor)
