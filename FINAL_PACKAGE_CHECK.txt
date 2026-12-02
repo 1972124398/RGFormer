@@ -1,14 +1,14 @@
-RGFormer v4.1.131 / EC-131 · 施工交付记录
+RGFormer v4.1.132 / EC-132 · 施工交付记录
 
-输入包：016-b0e20900-df80-487f-9047-62e904a0f163-RGFormer_Construction_130_v4.1.130.zip
-输入 SHA256：27a6329e27d3c0bfeff02b8bd17fd54bd90b9ed0881eda8b2b442d708e6f39d8
-输入 Git HEAD：0053fef0ebab49eed4226b0f428ea036dfc8551e
-本轮：EC-131 · Decoder 历史法向投影极小乘积联合一次舍入。
-正式技术/数据/施工规范、模型参数、监督、生成、评价及配置保持不变；工程版本递增为4.1.131。
-真实6D法向的极端合成历史关系两条投影 0→2**-149，中心梯度恢复。
+输入包：017-62cfa875-e1ad-4615-9707-a6f4867dbf68-RGFormer_Construction_131_v4.1.131.zip
+输入 SHA256：226d0d291b46641ee73fb31ec76da4b45b5efa126b547b038c0fd22270304a4c
+输入 Git HEAD：4065f879c43f8097462630d58f761cea67e2fe84
+本轮：EC-132 · Decoder 历史法向投影宽跨度非互抵主导乘积的联合精确归约。
+正式技术/数据/施工规范、模型参数、监督、生成、评价及配置保持不变；工程版本递增为4.1.132。
+实际6D法向与正常中心坐标的合成历史投影 2.98023224e-8→5.33120144e-8（绝对值）；极小第三项决定中点舍入的算例通过。
 Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5，CUDA available=False。
-新增2项、直接相关18项 CPU 功能测试全部通过（18.308秒，0失败/错误、0跳过）。
+新增2项、直接相关21项 CPU 功能测试全部通过（12.146秒，0失败/错误/跳过）。
 未重跑完整 incremental_decoder、set_supervision、generation、test_core、实际训练或目标设备验收。
-候选精确归约与原 VJP，后续 abs/MLP/SDPA 与 BF16/FTZ 边界、实际工作区及长历史资源集中待验。
+目标设备整数路径、FTZ/精度、候选率及实际工作区、长历史资源集中待验。
 全部旧待验保留。v4.1.111 历史学习证据原样保留。
 详细实测及边界见 CONSTRUCTION_REPORT.md、DEFERRED_VALIDATION.md。

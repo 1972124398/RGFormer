@@ -636,6 +636,10 @@ def spatial_dot3(left: torch.Tensor, right: torch.Tensor, *,
     even when the rounded products have lost every nonzero sign.
     For a selected compensated result near the subnormal boundary,
     also round directly if the product lattice can reach that range.
+    Wide-span mixed rows not covered by either proven leading-pair
+    shortcut also use the exact reduction. A distant term can break a
+    rounding tie even when the leading products do not cancel exactly;
+    dropping it or summing only the rounded leading products is unsafe.
     Other out-of-range rows and nonfinite arithmetic retain the
     original fallback.
 
@@ -815,10 +819,21 @@ def spatial_dot3(left: torch.Tensor, right: torch.Tensor, *,
             # double round in the lowest binade. Use the original stored
             # products, not the rounded common-unit sum, at that boundary.
             tiny_result = selected & small_lattice & (recovered.abs() <= 2 * tiny)
-            exact_rows = exact_tail | (finite_inputs & (tiny_risk | tiny_result))
-            # One shared compaction for both kinds of recovery; history
-            # already used this synchronization in EC-130. The integer
-            # helper takes three terms without a tail and six with one.
+            # A wide term rules out the common-unit compensation, but
+            # equal leading high words are not necessary for severe
+            # cancellation. If neither leading-pair shortcut proved a
+            # safe result, reduce the original products together. Even
+            # a term below the precision of the leading residual may
+            # decide its nearest-even midpoint. In the tail case the
+            # same reduction includes all three subtraction low words.
+            wide_unresolved = (finite_mixed & small.any(-1)
+                               & ~(wide_exact | wide_residual))
+            exact_rows = exact_tail | (finite_inputs
+                                       & (tiny_risk | tiny_result | wide_unresolved))
+            # One shared compaction for the exceptional recoveries;
+            # history already used this synchronization in EC-130.
+            # The integer helper takes three terms without a tail and
+            # six with one.
             indices = exact_rows.reshape(-1).nonzero(as_tuple=True)[0]
             if indices.numel():
                 aa = a.expand_as(products).reshape(-1, 3)
