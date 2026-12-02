@@ -1,10 +1,10 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.189 / EC-189。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.190 / EC-190。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-本轮新增 EC-189 共享加权聚合全微小乘积一次精确舍入及相关专项，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
+本轮新增 EC-190 共享 FP32 Softmax 全微小竞争完整 VJP 一次精确舍入及相关专项，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -1146,3 +1146,10 @@ py -3.11 diagnose.py infer --checkpoint model.pt --input scan.txt --timeout-seco
 - 目标 Windows/Python3.11/CUDA BF16：将新专项张量移至目标设备，核对存储 FP32 正负零/次正规位、正负精确中点与 sticky、极小非零因子乘积、空轴及真实非有限、同尺寸 int32 非连续/广播视图、整数 scatter/carry、选中值写回后消费、局部 JVP、混合高阶、实际 GC/CGC、Geometry EMA、Observation 插值/融合、原共享组/独立尺度、BF16 autocast 与 checkpoint/RNG。CPU 最小次正规证据不替代 CUDA/FTZ 或 BF16 存储验证。
 - 正式默认容量测量 ordinary product sum、位掩码/布尔候选形成、选中比例、nonzero 同步、21-limb 整数逐块恢复与完整索引/输出 clone 的实际 allocator 峰值、吞吐、训练/推理及真实工业数据学习。65536仅限制单次乘积工作块，不是全局内存上限；不承诺移除旧放大路径带来目标设备加速。
 - 仅针对已选有限 stored-product contractions，一次舍入不恢复输入位已经丢失、上游投影或其他算子 FTZ，不保证候选外的普通归约/独立 Softmax all-tiny 路径全域正确舍入或整网 forward AD。完整 test_core/CLI、真实 TensorBoard/第三方 PLY、目标设备、真实工业学习/正常 EOS/P5 与 EC-01 至 EC-188 所有有效累计待验均保留，按 README §7 / DESIGN §11.2 最终统一验收。
+
+## EC-190 · 共享 FP32 Softmax 全微小竞争梯度的一次精确舍入
+
+- 实际 Linux/Python 3.13.5/PyTorch 2.10.0+cpu，新增专项2项及原51项同次定向回归全部通过（53项，34.315秒）。专项入口 `tests.geometry_convolution.TestComponents.test_softmax_all_tiny_vjp_single_rounding`、`tests.geometry_convolution.TestComponents.test_cgc_softmax_all_tiny_retains_geometry_gradient` 当前为 CPU 专项。
+- 目标 Windows/Python3.11/CUDA BF16：按专项输入移至目标设备复核实际 native 概率位模式、正负次正规、中点/sticky、非均匀和存储次正规概率、signed zero、有效常值/空 mask、真实非有限及零概率宽差、非末轴/非连续、共享组、混合高阶、真实 CGC/Geometry EMA/Observation/Structure/Decoder 中 fp32_softmax、BF16 autocast 与 checkpoint/RNG。若目标 softmax 已将 p 冲刷为0，则不能以 CPU 存储概率作相同预期；逐设备对照实际存储因子，并记录后续算子/梯度累加 FTZ。最小 FP32 次正规不代表 BF16 能保存。
+- 正式容量实测全微小候选行及 lane 占比、存储位比较/额外 mask、nonzero 同步、21/23-limb 整数工作区、候选索引和结果 clone、真实 allocator 峰值、训练/推理吞吐及工业学习。65536 约束单次乘积工作块，不是总索引、输出存储或全局内存上限。
+- 仅选中的全微小/原近均值 lane 完整中心化 VJP 一次舍入；保持原中心化约定与 native 概率，不恢复上游已丢失信息。未选普通/宽差路径、零概率 lane 的高阶数值、其他归约及整网高阶/forward AD 不作全域精确性承诺。未重跑完整 test_core/CLI、目标设备、真实 TensorBoard/第三方 PLY、正常 EOS/P5 和真实工业学习，保留 EC-01 至 EC-189 全部历史有效待验按 README §7 / DESIGN §11.2 集中验收。

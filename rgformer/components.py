@@ -487,43 +487,47 @@ class _FP32Softmax(torch.autograd.Function):
             weighted = p * delta.masked_fill(wide_delta, 0.0)
             weighted = torch.where(wide_delta, contribution - p * anchor, weighted)
 
-            # A dominant key can compete with many weak keys whose individual
-            # p_j*delta_j products are below FP32's representable range,
-            # even though their sum and the dominant-key VJP are not.
-            # Select work units only when *all* actual weighted differences
-            # in the row are tiny and finite. Carry these units through the
-            # final p_i*dot as well: restoring a subnormal dot first can
-            # double-round a representable strong-key gradient to zero.
-            # p is bounded by one, so its binary enlargement is safe.
-            # A finite wide difference can belong to a tiny row only at
-            # zero probability (even the smallest positive FP32 p times
-            # a wide difference is normal); its scaled product is zero.
+            # All weighted differences may be tiny, including products
+            # that already rounded to zero. Enlarging FP32 products and
+            # later restoring their units still permits double rounding
+            # and cancellation across a subnormal midpoint. Use the same
+            # exact shared-row residual/product repair as the near-mean
+            # path below, with the unscaled analytic expression as AD.
+            info = torch.finfo(torch.float32)
             magnitude = weighted.detach().abs()
-            tiny = (magnitude.amax(dim=dim, keepdim=True)
-                    < torch.finfo(torch.float32).tiny)
+            tiny = magnitude.amax(dim=dim, keepdim=True) < info.tiny
             absolute_sum = (magnitude.sum(dim=dim, keepdim=True)
                             if p.shape[dim] > 1 else None)
             del magnitude
-            units = 2. ** 24
-            tiny_p = p.masked_fill(~tiny, 0.)
-            scaled = delta.masked_fill(~tiny | wide_delta, 0.) * (tiny_p * units)
-            working_dot = torch.where(tiny, scaled, weighted).sum(dim=dim, keepdim=True)
+            with torch.no_grad():
+                stored_active = _stored_fp32_nonzero(p)
+                # Compare stored upstreams, not the rounded delta (which
+                # may itself have been flushed). Signed zeros are equal.
+                g_bits = g.detach().resolve_neg().view(torch.int32)
+                a_bits = anchor.detach().view(torch.int32)
+                different = ((g_bits != a_bits)
+                             & (((g_bits | a_bits) & 0x7fffffff) != 0))
+                competing = (stored_active & different).any(
+                    dim=dim, keepdim=True)
+                tiny_lanes = tiny & competing & stored_active
+                del g_bits, a_bits, different, competing
+            # A wide finite difference at a zero-probability key does not
+            # participate in a tiny row. Isolate its distributed product
+            # in the live graph as the old scaled path did.
+            weighted = weighted.masked_fill(tiny & wide_delta & ~stored_active, 0.)
+            del stored_active
+            dot = weighted.sum(dim=dim, keepdim=True)
             if absolute_sum is not None:
                 wide_row = wide_delta.any(dim=dim, keepdim=True)
-                # The ordinary centered dot can lose a signed residual in
-                # either the upstream subtraction, the product, or the sum.
-                # Repair only finite normal-scale cancellation candidates;
-                # keep the distinct tiny/wide paths and native probabilities.
+                # Preserve the existing normal-scale dot candidates.
                 candidate = (~tiny & ~wide_row
                              & (absolute_sum > 0) & torch.isfinite(absolute_sum)
-                             & torch.isfinite(working_dot)
-                             & (working_dot.detach().abs()
-                                <= absolute_sum * (32 * torch.finfo(torch.float32).eps)))
+                             & torch.isfinite(dot)
+                             & (dot.detach().abs()
+                                <= absolute_sum * (32 * info.eps)))
                 del absolute_sum
-                working_dot = _repair_softmax_dot_cancellation(
-                    p, g, anchor, working_dot, candidate, dim)
-            tiny_grad = (scaled - tiny_p * working_dot.masked_fill(~tiny, 0.)) / units
-            dot = working_dot.masked_fill(tiny, 0.)
+                dot = _repair_softmax_dot_cancellation(
+                    p, g, anchor, dot, candidate, dim)
 
             # Prefer one final product after centering (rather than
             # subtracting two already weighted, possibly tiny products).
@@ -543,13 +547,12 @@ class _FP32Softmax(torch.autograd.Function):
                         & (centered.detach().abs()
                            <= dot.detach().abs() * (32 * torch.finfo(torch.float32).eps)))
                 centered, exact_lanes, exact_values = _repair_softmax_residual(
-                    p, g, anchor, centered, near, dim, weighted=True)
+                    p, g, anchor, centered, near | tiny_lanes, dim, weighted=True)
             wide = wide_delta | (torch.isinf(centered)
                                  & torch.isfinite(delta)
                                  & torch.isfinite(dot))
             grad = p * centered.masked_fill(wide, 0.0)
-            ordinary = torch.where(wide, weighted - p * dot, grad)
-            result = torch.where(tiny, tiny_grad, ordinary)
+            result = torch.where(wide, weighted - p * dot, grad)
             if exact_lanes is not None and exact_lanes.numel():
                 # The exact selected product must not round the residual
                 # before multiplying by p_i. Preserve the complete live

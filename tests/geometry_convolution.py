@@ -5793,6 +5793,139 @@ class TestComponents(unittest.TestCase):
         self.assertEqual(x.grad[0].count_nonzero().item(), 0)
         self.assertFalse(torch.isfinite(x.grad[1]).all())
 
+    def test_softmax_all_tiny_vjp_single_rounding(self):
+        """All-tiny rows must round the full stored-probability VJP once."""
+        from torch.utils.checkpoint import checkpoint
+
+        m, a = 2.**-149, 2.**-125
+        rows = torch.tensor([[0.,a,9*m,-a],
+                             [0.,a,8*m,-a],
+                             [0.,a,7*m,-a],
+                             [0.,a,5*m,-a],
+                             [m,2*m,3*m,4*m],
+                             [0.,-0.,0.,-0.],
+                             [a,a,a,a]])
+        # Mixed-sign cancellation crosses the minsub midpoint in the
+        # first row. The next two straddle the tie; constant rows need
+        # no repair, and same-sign rows use a nonzero anchor.
+        for sign in (1.,-1.):
+            for dim in (-1,0):
+                for replay in (False,True):
+                    g = sign*rows.clone()
+                    x = torch.zeros_like(g)
+                    if dim == 0:
+                        x,g = x.T,g.T
+                    x.requires_grad_()
+                    g.requires_grad_()
+                    fn = lambda z: fp32_softmax(z,dim)
+                    with patch("rgformer.components._WEIGHTED_REPAIR_ITEMS",3):
+                        with torch.autocast("cpu",dtype=torch.bfloat16):
+                            p = (checkpoint(fn,x,use_reentrant=False)
+                                 if replay else fn(x))
+                        dx, = torch.autograd.grad(p,x,g,create_graph=True)
+                    self.assertTrue(torch.equal(p,x.detach().softmax(dim)))
+                    dr = dx if dim == -1 else dx.T
+                    gr = g if dim == -1 else g.T
+                    for row in range(len(rows)):
+                        f = [Fraction.from_float(float(v))
+                             for v in gr[row].detach()]
+                        dot = sum(f)/4
+                        for lane in range(4):
+                            value = (f[lane]-dot)/4
+                            expected = _product_reference_bits(value,-447)
+                            if value:
+                                self.assertEqual(dr[row,lane].view(torch.int32).item(),
+                                                 expected)
+                            else:
+                                self.assertEqual(dr[row,lane].item(),0.)
+                    self.assertEqual(dr[0,0].item(),-sign*m)
+                    mixed, = torch.autograd.grad(dr[0,0],g,retain_graph=True)
+                    mr = mixed if dim == -1 else mixed.T
+                    self.assertTrue(torch.equal(mr[0],torch.tensor(
+                        [.1875,-.0625,-.0625,-.0625])))
+                    h, = torch.autograd.grad(dr[0,0],x)
+                    self.assertTrue(torch.isfinite(h).all())
+
+        # Native nonuniform probabilities, including the smallest
+        # stored FP32 probability on this CPU. Construct upstreams on
+        # either side of the exact half-minsub product, not from a
+        # rounded FP32 product used as its own reference.
+        for logit in (-64.9749984741211,-103.):
+            x = torch.tensor([0.,logit],requires_grad=True)
+            p = fp32_softmax(x)
+            self.assertGreater(p[1].item(),0.)
+            q = [Fraction.from_float(float(v)) for v in p.detach()]
+            middle = torch.tensor(float(Fraction(1,1<<150)/q[1]))
+            values = [torch.nextafter(middle,torch.zeros_like(middle)),
+                      middle,torch.nextafter(middle,torch.full_like(middle,float("inf")))]
+            for b in values:
+                for sign in (1.,-1.):
+                    g = torch.stack((torch.zeros_like(b),sign*b))
+                    dx, = torch.autograd.grad(p,x,g,retain_graph=True)
+                    f = [Fraction.from_float(float(v)) for v in g]
+                    dot = sum(w*v for w,v in zip(q,f))
+                    for lane in range(2):
+                        expected = _product_reference_bits(q[lane]*(f[lane]-dot),-447)
+                        self.assertEqual(dx[lane].view(torch.int32).item(),expected)
+
+        # The stored-bit comparison must handle a lazy negative upstream
+        # view as well as ordinary strided inputs.
+        x = torch.zeros(4,requires_grad=True)
+        g = torch._neg_view(rows[0])
+        dx, = torch.autograd.grad(fp32_softmax(x),x,g)
+        self.assertEqual(dx[0].item(),m)
+
+        # No repair for structurally constant active rows. An invalid
+        # NaN is isolated by the public mask, a true Inf is not repaired.
+        x = torch.zeros(3,4,requires_grad=True)
+        valid = torch.tensor([[True,True,True,False],
+                              [False]*4,[True]*4])
+        g = torch.tensor([[a,a,a,float("nan")],
+                          [float("nan")]*4,[0.,a,float("inf"),-a]])
+        masked_softmax(x,valid).backward(g)
+        self.assertEqual(x.grad[:2].count_nonzero().item(),0)
+        self.assertFalse(torch.isfinite(x.grad[2]).all())
+
+    def test_cgc_softmax_all_tiny_retains_geometry_gradient(self):
+        """A true all-tiny competition reaches grouped CGC geometry."""
+        from torch.utils.checkpoint import checkpoint
+        cfg = gc_config(bottleneck_dim=1,kernel_hidden_dims=[],
+                        position_hidden_dims=[],weight_hidden_dims=[],
+                        scale_gate_hidden_dims=[],activation="identity",dropout=0.)
+        m, a = 2.**-149, 2.**-124
+        # All probabilities are 1/8, and the centered products are tiny.
+        # Key 1 has zero message but nonzero distance/learned bias
+        # derivative. The dot's exact tail gives -33/64*m for that key,
+        # whereas the old enlarged FP32 path returned signed zero.
+        for sign in (1.,-1.):
+            for chunk,replay in ((1,False),(3,True)):
+                net = ContinuousGeometryConvolution(1,1,[1.],cfg,[]).eval()
+                with torch.no_grad():
+                    for param in net.parameters():
+                        param.zero_()
+                    net.source.weight.fill_(1.)
+                    scale = net.scales[0]
+                    scale.kernel.last.bias.fill_(20.)
+                    scale.weight.mlp.first.weight[0,2] = 1.
+                    net.out.weight[0,1] = 1.
+                row = sign*torch.tensor([0.,0.,a,33*m,-a,0.,0.,0.])
+                x = row.view(1,1,8,1).expand(1,2,8,1).clone().requires_grad_()
+                u = torch.zeros(1,8,3)
+                u[0,1,0] = 1.
+                u.requires_grad_()
+                def compute(f,r):
+                    return net(f,ContinuousGeometry(r),message_chunk=chunk)
+                out = (checkpoint(compute,x,u,use_reentrant=False)
+                       if replay else compute(x,u))
+                out[0,:,0,0].sum().backward()
+                self.assertEqual(scale.weight.mlp.first.weight.grad[0,2].item(),
+                                 -sign*2*m)
+                self.assertEqual(u.grad[0,1,0].item(),sign*2*m)
+                self.assertTrue(torch.isfinite(x.grad).all())
+                self.assertTrue(torch.isfinite(u.grad).all())
+                self.assertTrue(all(v.grad is None or torch.isfinite(v.grad).all()
+                                    for v in net.parameters()))
+
     def test_fp32_softmax_diffuse_weak_opposing_messages(self):
         # In diffuse rows with coherent weighted signs, a weak opposite
         # message is genuine competition, not a cancelling mixed row.
