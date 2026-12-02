@@ -1,10 +1,10 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.200 / EC-200。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.201 / EC-201。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-本轮新增 EC-200 默认精确 GELU 驻点附近的稳定解析反向及相关专项，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
+本轮新增 EC-201 共享 SiLU 驻点附近的稳定解析反向及相关专项，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -1234,3 +1234,9 @@ py -3.11 diagnose.py infer --checkpoint model.pt --input scan.txt --timeout-seco
 - 在目标设备复跑本轮两个专项 `tests.geometry_convolution.TestComponents.test_learned_gelu_stationary_slope_and_mixed_derivatives`、`tests.geometry_convolution.TestComponents.test_default_mlp_gelu_stationary_gradient_checkpoint_and_padding` 及报告所列回归，使用实际存储 FP32/BF16 输入、独立 FP64 解析参考，检查驻点邻接字、区间边界、正负有限上游、混合高阶、默认 MLP 与因果卷积、无效 mask、checkpoint/RNG。
 - 扩展28项回归未完整执行，后续统一复跑 GC/CGC、EC-198/199、双记忆、Encoder/GRC、Decoder 的相关功能回归及完整 test_core。
 - 局部多项式是同一 GELU 解析斜率的有限精度评价，不承诺全域正确舍入、所有次正规最终乘积或任意阶高阶导数精确。BF16 在实际已存储输入和上游处求值，不恢复先前投影丢失的信息。向量化局部判断与 Horner 会增加反向临时张量和运算，不新增设备主机同步、整数搜索或持久缓存；实际目标 GPU 工作区、吞吐和 FTZ/BF16 行为待实测。其余全量 test_core/CLI、真实 TensorBoard、第三方 PLY、真实工业学习、正常 EOS/P5及 EC-01 至 EC-199 全部历史有效待验统一保留。
+
+## EC-201 · 共享 SiLU 驻点附近的稳定解析反向
+
+- Linux / Python 3.13.5 / PyTorch 2.10.0+cpu；新增2项专项和6项直接相关回归同次全部通过（8项，0.895秒，0失败、0错误、0跳过，退出码0）。覆盖驻点邻接 FP32 字、局部区间及切换边界、非连续布局、正负大上游、FP32/CPU BF16 autocast、原生前向、混合高阶、真实 SwiGLU/SiLU MLP 学习权重与输入梯度、无效 mask、非重入 checkpoint/RNG，以及 EC-45 负尾和 EC-200 GELU 专项。CUDA 不可用。解释器有与项目无关的 spreadsheet runtime warmup 警告，未影响实际运行及退出码。
+- 在目标 Windows/Python3.11/CUDA BF16 复跑 `tests.geometry_convolution.TestComponents.test_learned_silu_stationary_slope_and_mixed_derivatives`、`tests.geometry_convolution.TestComponents.test_silu_stationary_gradient_real_swiglu_and_mlp` 及本轮6项直接相关回归；以实际存储 FP32/BF16 输入和上游、独立 FP64 参考核查驻点邻接字、切换边界、正负大上游、非连续布局、真实非有限、混合高阶、实际 SwiGLU 与 MLP 权重及输入梯度、原生 autocast、无效 mask、checkpoint/RNG。核查设备 expm1 精度和 FTZ，记录临时张量、实际 allocator 峰值和正式容量吞吐。
+- 仅整改 SiLU 驻点附近的解析斜率评价，不承诺全域正确舍入、极端次正规末端乘积或任意阶高阶导数的精确性；BF16 按实际存储因子求值，不恢复先前投影或设备 FTZ 已丢失的位。向量化局部选择和 expm1 增加反向逐元素运算及临时张量，实际 CUDA BF16、FTZ、正式容量峰值显存和训练吞吐待实测；不声称实机加速。本轮未重新执行全量 test_core/CLI、完整训练及真实数据学习、正常 EOS/P5、真实 TensorBoard、第三方 PLY；EC-01 至 EC-200 的全部历史有效待验（含 EC-200 未完成的扩展28项回归）继续集中验收，不要求用户逐轮分散验证。

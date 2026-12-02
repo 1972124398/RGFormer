@@ -6944,6 +6944,122 @@ class TestComponents(unittest.TestCase):
         s = torch.where(x >= 0, 1 / (1 + e), e / (1 + e))
         return g * (s + x * e / (1 + e).square())
 
+    def test_learned_silu_stationary_slope_and_mixed_derivatives(self):
+        # Compare against the independent FP64 analytic reference at
+        # stored inputs, not the rounded SiLU output or a rounded root.
+        center = torch.tensor(-1.2784645557403564)
+        word = center.view(torch.int32).item()
+        adjacent = torch.arange(word - 32, word + 33,
+                                dtype=torch.int32).view(torch.float32)
+        local = center + torch.linspace(-0.03125, 0.03125, 65)
+        outside = torch.stack((
+            torch.nextafter(local[0], torch.tensor(-float("inf"))),
+            torch.nextafter(local[-1], torch.tensor(float("inf"))),
+            torch.tensor(-1.4), torch.tensor(-1.2)))
+        for dtype in (torch.float32, torch.bfloat16):
+            with self.subTest(dtype=dtype):
+                values = (torch.cat((adjacent, local, outside))
+                          if dtype == torch.float32 else
+                          torch.linspace(-1.35, -1.20, 81).to(dtype))
+                x = torch.stack((values, values), dim=1).t().requires_grad_()
+                self.assertFalse(x.is_contiguous())
+                g = torch.empty_like(x)
+                g[0] = 2.**100
+                g[1] = -2.**90
+                with torch.autocast("cpu", dtype=torch.bfloat16):
+                    y = learned_silu(x)
+                torch.testing.assert_close(y, F.silu(x.detach()), rtol=0, atol=0)
+                got, = torch.autograd.grad(y, x, g)
+                expected = self._silu_reference(x, g).to(dtype)
+                self.assertTrue((got != 0).all())
+                self.assertTrue((got.sign() == expected.sign()).all())
+                if dtype == torch.float32:
+                    torch.testing.assert_close(got[:, :-4], expected[:, :-4],
+                                               rtol=5e-7, atol=0)
+                    torch.testing.assert_close(got[:, -4:], expected[:, -4:],
+                                               rtol=2e-5, atol=0)
+                else:
+                    torch.testing.assert_close(got, expected, rtol=.008, atol=0)
+
+        # The expm1 identity must remain differentiable with respect to
+        # both the preactivation and an independent, live upstream.
+        x = torch.cat((adjacent[::8], local[::8], outside)).requires_grad_()
+        g = torch.linspace(-2., 3., x.numel(), requires_grad=True)
+        ref = x.detach().double().requires_grad_()
+        ref_g = g.detach().double().requires_grad_()
+        y, z = learned_silu(x), ref * ref.sigmoid()
+        dx, = torch.autograd.grad(y, x, g, create_graph=True)
+        dz, = torch.autograd.grad(z, ref, ref_g, create_graph=True)
+        torch.testing.assert_close(dx, dz.float(), rtol=2e-5, atol=0)
+        dg, = torch.autograd.grad(dx.sum(), g, retain_graph=True)
+        ref_dg, = torch.autograd.grad(dz.sum(), ref_g, retain_graph=True)
+        torch.testing.assert_close(dg, ref_dg.float(), rtol=2e-5, atol=0)
+        for _ in range(2):
+            dx, = torch.autograd.grad(dx.sum(), x, create_graph=True)
+            dz, = torch.autograd.grad(dz.sum(), ref, create_graph=True)
+            torch.testing.assert_close(dx, dz.float(), rtol=3e-6, atol=2e-7)
+
+    def test_silu_stationary_gradient_real_swiglu_and_mlp(self):
+        from torch.utils.checkpoint import checkpoint
+        for swiglu in (True, False):
+            for bf16 in (False, True):
+                with self.subTest(swiglu=swiglu, bf16=bf16):
+                    if swiglu:
+                        model = SwiGLU(2, dict(activation="swiglu", hidden_dim=2,
+                                               dropout=0.0))
+                        first, last = model.gate, model.out
+                    else:
+                        model = MLP(2, [2], 2, act="silu", dropout=0.0)
+                        first, last = model.first, model.last
+                    with torch.no_grad():
+                        first.weight.copy_(torch.eye(2))
+                        first.bias.zero_()
+                        last.weight.copy_(torch.eye(2))
+                        last.bias.zero_()
+                        if swiglu:
+                            model.value.weight.zero_()
+                            model.value.bias.copy_(torch.tensor([2., -.5]))
+                    x = torch.tensor([[[-1.2784645557403564, -1.2784644365310669],
+                                       [float("nan"), float("inf")]],
+                                      [[float("inf"), float("nan")],
+                                       [float("nan"), float("inf")]]],
+                                     requires_grad=True)
+                    valid = torch.tensor([[True, False], [False, False]])
+                    with torch.no_grad(), torch.autocast(
+                            "cpu", dtype=torch.bfloat16, enabled=bf16):
+                        with patch("rgformer.components.learned_silu", F.silu):
+                            native = model(x, valid=valid)
+                        stored = first(x.detach()[0, :1])[0]
+                    rng = torch.random.get_rng_state().clone()
+                    with torch.autocast("cpu", dtype=torch.bfloat16, enabled=bf16):
+                        y = checkpoint(lambda a: model(a, valid=valid), x,
+                                       use_reentrant=False, preserve_rng_state=True)
+                    torch.testing.assert_close(y, native, rtol=0, atol=0)
+                    g = torch.zeros_like(y)
+                    g[0, 0] = g.new_tensor([2.**100, -2.**90])
+                    upstream = g[0, 0]
+                    if swiglu:
+                        # The actual gate-product gradient is rounded at
+                        # the original feature boundary before SiLU VJP.
+                        upstream = upstream * model.value.bias.detach().to(y.dtype)
+                    expected = self._silu_reference(stored, upstream).to(y.dtype)
+                    y.backward(g)
+                    tol = .008 if bf16 else 5e-7
+                    self.assertTrue((expected != 0).all())
+                    torch.testing.assert_close(first.bias.grad, expected.float(),
+                                               rtol=tol, atol=0)
+                    want_weight = (expected[:, None] *
+                                   x.detach()[0, 0].to(y.dtype)).float()
+                    torch.testing.assert_close(first.weight.grad, want_weight,
+                                               rtol=tol, atol=0)
+                    torch.testing.assert_close(x.grad[0, 0], expected.float(),
+                                               rtol=tol, atol=0)
+                    self.assertEqual(x.grad[~valid].count_nonzero().item(), 0)
+                    self.assertTrue(torch.isfinite(x.grad).all())
+                    self.assertTrue(all(p.grad is not None and torch.isfinite(p.grad).all()
+                                        for p in model.parameters()))
+                    self.assertTrue(torch.equal(torch.random.get_rng_state(), rng))
+
     def test_learned_silu_range_and_dtype(self):
         for dtype in (torch.float32, torch.bfloat16):
             with self.subTest(dtype=dtype):

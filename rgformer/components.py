@@ -222,8 +222,28 @@ class _LearnedSiLU(torch.autograd.Function):
             t = torch.exp(torch.where(positive, -ordinary_x, ordinary_x))
             den = 1.0 + t
             sigmoid = torch.where(positive, 1.0 / den, t / den)
+            # The negative numerator N(x)=1+x+exp(x) has a unique
+            # stationary-root zero r=-1-W(exp(-1)). Directly adding its
+            # O(1) terms loses the slope at nearby stored FP32 inputs.
+            # Since N(r)=0, N(r+d)=d+exp(r)*expm1(d) exactly. Split r
+            # into its nearest FP32 word and the residual; x-root_hi
+            # is exact in the local interval (Sterbenz). The two new
+            # terms have the same sign, including at the closest word.
+            # This is the same analytic slope, with a live derivative
+            # through expm1; no forward or feature-dtype change.
+            root_hi = -1.2784645557403564
+            root_lo = 1.2979282650203141e-8
+            exp_root = 0.2784645427610738
+            offset = ordinary_x - root_hi
+            near = offset.abs() <= 0.03125
+            # Neutralize inactive lanes before expm1 to prevent
+            # overflow/NaN from the unused local branch in higher VJPs.
+            d = torch.where(near, offset - root_lo, 0.0)
+            local_numerator = d + exp_root * torch.expm1(d)
+            negative_numerator = torch.where(
+                near, local_numerator, 1.0 + ordinary_x + t)
             term = torch.where(positive, 1.0 + (ordinary_x * t) / den,
-                               (1.0 + ordinary_x + t) / den)
+                               negative_numerator / den)
             normal = g * (sigmoid * term)
 
             # For x < -80, SiLU'(x) = (1+x)*exp(x) to FP32

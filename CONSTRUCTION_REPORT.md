@@ -1,4 +1,34 @@
-# RGFormer 施工证据 · v4.1.200 / EC-200
+# RGFormer 施工证据 · v4.1.201 / EC-201
+
+## EC-201 · 共享 SiLU 驻点附近的稳定解析反向
+
+**状态：** 本轮生产源码整改完成，目标设备和整网/真实数据集中验收。输入 v4.1.200 / Git `ea88441db0b33b12787aca77401ed6b061e4be2b`；输入 ZIP SHA256 `698828ca0e033b6dfec3ec91595ad5adeceb2c415621ee61f65ba69aeea8982b`。
+
+### 缺陷与生产实现
+
+依据 DESIGN §3（FFN/SwiGLU）、§9.1（可配置 MLP 激活）及 §8.3 精度契约，EC-201 修复共享 learned_silu 的负半轴驻点反向相消。原 SiLU 斜率的负半轴分子 1+x+exp(x) 在真实驻点 r≈−1.2784645427610737951 附近由 O(1) 项相消；最接近驻点的存储 FP32 输入 −1.2784645557403564、单位上游时，原梯度为 −5.077414488852128e−9，独立 FP64 解析参考为 −2.827039669675503e−9，修复后为 −2.8270394913931796e−9（原相对误差约79.6%，修复后约6.31e−8）。保留原 native SiLU 前向、FP32/BF16 特征存储边界、普通正/负半轴及 EC-45 负尾范围保护。利用 N(r)=1+r+exp(r)=0，在 |x−r_hi|≤1/32 内以 d=(x−r_hi)−r_lo 和 N(x)=d+exp(r)*expm1(d) 评价同一解析分子；r_hi 为最近 FP32 字，r_lo=1.2979282650203141e−8，首减法在局部区间满足 Sterbenz，两个残差项同号，避免直接相消或将驻点错误吸附到一个存储字。非候选 lane 的 expm1 输入先置零，保留原分母、上游乘法、真实非有限语义和 live 混合高阶导数图；不引入 FP64 设备运算、参数、持久状态、配置或额外设备主机同步。真实 SwiGLU 与可配置 SiLU MLP 的学习型门/权重和输入梯度使用同一生产 primitive。正式网络结构、数据、权重、训练目标及前向推理契约保持不变。
+
+- `rgformer/components.py`：在 `_LearnedSiLU.backward` 的原普通负半轴分子内加入局部 root_hi/root_lo 与 expm1 恒等式，保持 native 前向、原普通/尾部反向及 dtype。
+- `tests/geometry_convolution.py`：新增两个专项；独立 FP64 解析及 autograd 参考对照，真实 SwiGLU 和 SiLU MLP 学习参数及输入梯度专项。
+
+### 实际验证
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu；新增2项专项和6项直接相关回归同次全部通过（8项，0.895秒，0失败、0错误、0跳过，退出码0）。覆盖驻点邻接 FP32 字、局部区间及切换边界、非连续布局、正负大上游、FP32/CPU BF16 autocast、原生前向、混合高阶、真实 SwiGLU/SiLU MLP 学习权重与输入梯度、无效 mask、非重入 checkpoint/RNG，以及 EC-45 负尾和 EC-200 GELU 专项。CUDA 不可用。解释器有与项目无关的 spreadsheet runtime warmup 警告，未影响实际运行及退出码。
+
+实际同次运行入口：
+
+- `tests.geometry_convolution.TestComponents.test_learned_silu_stationary_slope_and_mixed_derivatives`
+- `tests.geometry_convolution.TestComponents.test_silu_stationary_gradient_real_swiglu_and_mlp`
+- `tests.geometry_convolution.TestComponents.test_learned_silu_range_and_dtype`
+- `tests.geometry_convolution.TestComponents.test_learned_silu_higher_derivatives_and_nonfinite`
+- `tests.geometry_convolution.TestComponents.test_swiglu_saturated_tail_checkpoint_and_padding`
+- `tests.geometry_convolution.TestComponents.test_configurable_mlp_silu_tail`
+- `tests.geometry_convolution.TestComponents.test_learned_gelu_stationary_slope_and_mixed_derivatives`
+- `tests.geometry_convolution.TestComponents.test_default_mlp_gelu_stationary_gradient_checkpoint_and_padding`
+
+### 适用边界与后续验收
+
+仅整改 SiLU 驻点附近的解析斜率评价，不承诺全域正确舍入、极端次正规末端乘积或任意阶高阶导数的精确性；BF16 按实际存储因子求值，不恢复先前投影或设备 FTZ 已丢失的位。向量化局部选择和 expm1 增加反向逐元素运算及临时张量，实际 CUDA BF16、FTZ、正式容量峰值显存和训练吞吐待实测；不声称实机加速。本轮未重新执行全量 test_core/CLI、完整训练及真实数据学习、正常 EOS/P5、真实 TensorBoard、第三方 PLY；EC-01 至 EC-200 的全部历史有效待验（含 EC-200 未完成的扩展28项回归）继续集中验收，不要求用户逐轮分散验证。
 
 ## EC-200 · 默认精确 GELU 驻点附近的稳定解析反向
 
