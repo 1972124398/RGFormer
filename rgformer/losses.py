@@ -467,6 +467,85 @@ def _gather_d4_corners(delta, selection, corner_indices, permutations):
     return flat[rows, corner_indices, columns, :].reshape(*shape, 4, 3)
 
 
+# A near-subnormal four-corner mean can lose a full FP32 quantum if
+# each radial term is rounded in physical units before averaging.
+# The band selects numerical work, not a tolerance or a matching rule.
+_CORNER_MEAN_REPAIR_BAND = 2.0 ** -125
+_CORNER_MEAN_REPAIR_CHUNK = 4096
+
+
+def _corner_radial_work_units(delta, beta):
+    """Four finite corner vectors -> rho in units of 2**-126.
+
+    Selected rows have a tiny radial mean, not necessarily a tiny radius:
+    with an ordinary beta, the quadratic penalty can be subnormal even
+    when all coordinates and the norm are normal. Normalize each vector
+    with a power of two, retain its squared radius for the quadratic
+    branch, and postpone physical-unit rounding until after the mean.
+    """
+    unit_exponent = -126
+    # A normal binary scale also covers nonzero subnormal coordinates;
+    # their smallest nonzero work coordinate is at least 2**-23.
+    scale_exponent = torch.frexp(delta.abs().amax(dim=-1)).exponent.clamp_min(-126)
+    work = _restore_fp32_units(delta, -scale_exponent[..., None])
+    squares = work.square().sum(dim=-1)
+    length = squares.sqrt()
+    bm, be = math.frexp(float(np.float32(beta)))
+    lm, le = torch.frexp(length)
+    radius_exponent = le + scale_exponent
+    quadratic = ((length == 0.) | (radius_exponent < be)
+                 | ((radius_exponent == be) & (lm < bm)))
+
+    # Inactive lanes are neutral before restoring their exponents. A
+    # perfectly ordinary radius in the quadratic branch can overflow
+    # if converted directly to the tiny radial working unit.
+    quad = _restore_fp32_units(
+        squares.masked_fill(~quadratic, 0.) / (2.0 * bm),
+        2 * scale_exponent - be - unit_exponent)
+    beta_work = _restore_fp32_units(
+        torch.full_like(length, bm).masked_fill(quadratic, 0.),
+        be - scale_exponent)
+    linear = _restore_fp32_units(
+        length.masked_fill(quadratic, 0.) - 0.5 * beta_work,
+        scale_exponent - unit_exponent)
+    return torch.where(quadratic, quad, linear)
+
+
+@torch.no_grad()
+def _repair_tiny_d4_means(delta, means, beta, corner_indices, permutations):
+    """Restore a tiny candidate's four-term mean with one physical rounding.
+
+    `delta` is the existing corrected [..,4,4,3] corner geometry. Do not
+    create a dense [...,8,4,3] tensor or run new geometry arithmetic on
+    ordinary candidates. Compact original pair/permutation indices;
+    each work block is bounded independently of the caller's pair tile.
+    Nonfinite vectors (including extended-range sentinels) are not
+    eligible. Exact all-zero candidates already have the correct value.
+    """
+    flat = delta.reshape(-1, 4, 4, 3)
+    values = means.reshape(-1, permutations.shape[0])
+    candidates = ((values < _CORNER_MEAN_REPAIR_BAND)
+                  & (values >= 0.)).nonzero(as_tuple=True)
+    # `means` is a fresh, detached reduction buffer, owned by the caller.
+    for start in range(0, candidates[0].numel(), _CORNER_MEAN_REPAIR_CHUNK):
+        pair, perm = (ids[start:start + _CORNER_MEAN_REPAIR_CHUNK]
+                      for ids in candidates)
+        vectors = flat[pair[:, None], corner_indices, permutations[perm]]
+        finite = torch.isfinite(vectors).all(dim=(-2, -1))
+        nonzero = (vectors != 0.).any(dim=(-2, -1))
+        valid = finite & nonzero
+        radial = _corner_radial_work_units(
+            vectors.masked_fill(~valid[:, None, None], 0.), beta)
+        # Preserve the existing opposite-pair D4 invariant grouping.
+        a, b, c, d = radial.unbind(-1)
+        corrected = ((a + c) + (b + d)) * 0.25 * _TINY_CORNER_UNIT
+        # A correction may not replace a finite cost with an arithmetic
+        # failure of the recovery path.
+        valid &= torch.isfinite(corrected)
+        values[pair, perm] = torch.where(valid, corrected, values[pair, perm])
+    return values.reshape_as(means)
+
+
 def _d4_corner_cost(delta, beta, corner_indices, permutations):
     """Select the exact D4 minimum; differentiate only its four corners.
 
@@ -482,6 +561,7 @@ def _d4_corner_cost(delta, beta, corner_indices, permutations):
         selected = radial[..., corner_indices, permutations]
         units = half_units[..., corner_indices, permutations]
         means = _corner_mean_in_original_units(selected, units)
+        means = _repair_tiny_d4_means(delta, means, beta, corner_indices, permutations)
         best = means.min(dim=-1)
     if not (torch.is_grad_enabled() and delta.requires_grad):
         return best.values
@@ -499,7 +579,11 @@ def _d4_corner_cost(delta, beta, corner_indices, permutations):
     # detached. No derivative of the permutation, no detach of geometry,
     # no approximation to the global assignment or to the corner loss.
     radial, half_units = _radial_corner_terms(chosen, beta)
-    return _MixedUnitCornerMean.apply(radial, half_units)
+    live = _MixedUnitCornerMean.apply(radial, half_units)
+    # Selection and matched recompute share the corrected value. The
+    # numerical mean repair changes no derivative of the live four-corner
+    # objective, and saves no extra tensor for backward.
+    return _RecoveredForwardValue.apply(live, best.values)
 
 
 
@@ -822,6 +906,7 @@ def _extended_d4_corner_cost(delta, scaled, wide, beta, corner_indices, permutat
             half[..., corner_indices, permutations],
             eighth[..., corner_indices, permutations],
             wide[..., corner_indices, permutations])
+        means = _repair_tiny_d4_means(delta, means, beta, corner_indices, permutations)
         best = means.min(dim=-1)
     if not (torch.is_grad_enabled() and delta.requires_grad):
         return best.values
@@ -841,9 +926,11 @@ def _extended_d4_corner_cost(delta, scaled, wide, beta, corner_indices, permutat
     extended_rows = use_extended.nonzero(as_tuple=True)[0]
     if extended_rows.numel() == 0:
         radial, half = _radial_corner_terms(chosen, beta)
-        return _MixedUnitCornerMean.apply(radial, half)
+        live = _MixedUnitCornerMean.apply(radial, half)
+        return _RecoveredForwardValue.apply(live, best.values)
     if extended_rows.numel() == use_extended.numel():
-        return _ExtendedSelectedCornerMean.apply(chosen, chosen_scaled, chosen_wide, beta)
+        live = _ExtendedSelectedCornerMean.apply(chosen, chosen_scaled, chosen_wide, beta)
+        return _RecoveredForwardValue.apply(live, best.values)
 
     normal_rows = (~use_extended).nonzero(as_tuple=True)[0]
     flat = chosen.reshape(-1, 4, 3)
@@ -853,8 +940,9 @@ def _extended_d4_corner_cost(delta, scaled, wide, beta, corner_indices, permutat
         flat[extended_rows], chosen_scaled.reshape(-1, 4, 3)[extended_rows],
         chosen_wide.reshape(-1, 4)[extended_rows], beta)
     result = chosen.new_zeros(use_extended.shape)
-    return (result.index_copy(0, normal_rows, regular)
+    live = (result.index_copy(0, normal_rows, regular)
             .index_copy(0, extended_rows, extended).reshape(best.values.shape))
+    return _RecoveredForwardValue.apply(live, best.values)
 
 
 def _pair_terms(pred_centers: torch.Tensor, ref_centers: torch.Tensor,

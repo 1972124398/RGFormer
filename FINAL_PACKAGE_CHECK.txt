@@ -1,13 +1,11 @@
-RGFormer v4.1.137 / EC-137 · 施工交付记录
+RGFormer v4.1.138 / EC-138 · 施工交付记录
 
-输入包：022-e9da46de-60fc-4253-8ab3-606706ff4d61-RGFormer_Construction_136_v4.1.136.zip
-输入 SHA256：13f88009d925e2d745353532a2a48be4279c69dc5fd5a573958998eda5bea402
-输入 Git HEAD：868523acb25b1d77348acf3fdbe1e7124dab7d14
-本轮：EC-137 · D4 次正规角点径向代价与解析梯度恢复。
-正式技术/数据/施工规范、模型参数、监督定义、生成、评价及配置保持不变；工程版本递增为4.1.137。
-实际中心差三个最小次正规分量，beta=2u：中心梯度绝对值0.5773502588→0.5；beta=3u：代价1u→0、梯度0.3849001825→0.3333333433（u=2**-149）。
-Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，CUDA available=False。
-新增2项通过（3.118秒），最终完整 tests.set_supervision 47项（46通过、1 CUDA BF16 跳过、0失败/错误，15.881秒）。
-未重跑全量 test_core、training_engine、完整 CLI、实际训练或目标设备验收。
-目标设备FTZ、混合尺度/近中点及实际矩阵/训练资源、真实学习集中待验；全部旧待验保留，v4.1.111 历史学习证据原样保留。
+输入包：023-a37d79b6-93dd-43ab-8f99-c56ffada1401-RGFormer_Construction_137_v4.1.137.zip
+输入 SHA256：104d6ae26a9fde0c9b69a3d5bc7ef71c9e0f8b58f05077246897fbf6a853d74f
+输入 Git HEAD：a8681adc373168bcbd0f51026b80d1ae80123a4b
+本轮：EC-138 · D4 极小径向代价的四角联合归约恢复。
+EC-138 修复 D4 四角径向 SmoothL1 代价在物理 FP32 次正规范围内先逐角舍入再平均产生的假零或错误末位。对原均值低于2**-125的有限非零候选，按原已恢复的角点差和存储 beta，以二进制工作单位计算各径向项，按原 opposite-pair D4 顺序归约后一次恢复物理量；匹配矩阵、选中重算共用校正值，原 live VJP 不变。正常长宽及默认 beta=.02 的极小旋转/平移合成例中，四角真实代价约[.49,.49,1.49,1.49]u，旧均值0→1u（u=2**-149），两板 Hungarian 从错误对角配对恢复正确交叉配对；真实双板 RGFormer 的加权 Plate 项0→2**-50，中心/旋转预测头梯度通过。新增2项通过，完整 tests.set_supervision 49项（48通过、1目标CUDA BF16跳过）。目标设备FTZ、近舍入中点、候选同步与资源、真实数据及全部累计待验集中验证。
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，新增2项（3.190秒），完整 `tests.set_supervision` 49项（48通过、1目标 CUDA BF16 跳过、0失败/错误，20.040秒）。
+未重跑全量 test_core、training_engine、完整 CLI、实际工业训练或目标设备验收。
+全部原待验及 v4.1.111 历史学习证据保留。
 详细实测及边界见 CONSTRUCTION_REPORT.md、DEFERRED_VALIDATION.md。
