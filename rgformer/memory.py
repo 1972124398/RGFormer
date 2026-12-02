@@ -12,6 +12,7 @@ import torch
 from torch import nn
 from torch.utils.checkpoint import checkpoint
 
+from .attention import AttentionKeyLayout
 from .components import (MLP, fp32, fp32_weighted_sum, gather_tokens,
                          masked_softmax, zero_invalid)
 from .data import derive_seed, sample_batched
@@ -38,10 +39,16 @@ class LayerMemoryKV(NamedTuple):
 
 
 class Memory(NamedTuple):
-    """Immutable per-sequence banks and each Decoder layer's own fixed K/V."""
+    """Immutable per-sequence banks, independent layer K/V and shared key layouts.
+
+    The optional defaults preserve direct three-argument construction.
+    The production Decoder prepares both layouts once during encoding.
+    """
     observation: MemoryBank
     structure: MemoryBank
     layer_kv: tuple[LayerMemoryKV, ...]
+    observation_keys: AttentionKeyLayout | None = None
+    structure_keys: AttentionKeyLayout | None = None
 
 
 class Interpolation(NamedTuple):

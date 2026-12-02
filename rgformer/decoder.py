@@ -13,7 +13,7 @@ from torch import nn
 from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
-from .attention import SpatialAttention
+from .attention import SpatialAttention, prepare_attention_keys
 from .components import (GroupResidualGate, LayerScale, MLP, SwiGLU,
                          activation, feature_stack, four_corner_mean, fp32,
                          learned_gate_sigmoid, zero_invalid)
@@ -253,7 +253,10 @@ class MemoryRead(nn.Module):
                               use_reentrant=False, preserve_rng_state=True)
         return attention.project_kv(bank.features, bank.mask)
 
-    def forward(self, x, bank, kv, query_mask, query_chunk):
+    def forward(self, x, bank, kv, query_mask, query_chunk, key_layout=None):
+        if key_layout is None:
+            key_layout = prepare_attention_keys(
+                bank.xyz, bank.mask, spatial_bias=self.reference is not None)
         pos = None
         if self.reference is not None:
             # The query-reference MLP is a feature projection; the spatial
@@ -261,10 +264,10 @@ class MemoryRead(nn.Module):
             # Empty memory and padding queries have no read/reference
             # contribution. A late position mask cannot protect hidden MLP
             # activations or Linear weight gradients from ignored values.
-            active = query_mask & bank.mask.any(dim=-1)[:, None]
+            active = query_mask & key_layout.has_key[:, None]
             pos = self.reference(x, valid=active).float()
         return self.attention.attend_projected(x, pos, query_mask,
-            bank.xyz, bank.mask, kv, query_chunk=query_chunk)
+            bank.xyz, bank.mask, kv, query_chunk=query_chunk, key_layout=key_layout)
 
 
 class DecoderBlock(nn.Module):
@@ -345,7 +348,18 @@ class DecoderBlock(nn.Module):
     def _residual(self, x, update, scale):
         return x + scale(self.dropout(update))
 
-    def forward(self, x, old, relations, structure, observation, kv, query_mask, query_chunk):
+    def forward(self, x, old, relations, structure, observation, kv, query_mask, query_chunk,
+                structure_keys=None, observation_keys=None):
+        # Direct block callers may omit layouts. The actual sequence always
+        # passes the prepared objects, including during checkpoint replay.
+        if structure_keys is None:
+            structure_keys = prepare_attention_keys(
+                structure.xyz, structure.mask,
+                spatial_bias=self.structure_read.reference is not None)
+        if observation_keys is None:
+            observation_keys = prepare_attention_keys(
+                observation.xyz, observation.mask,
+                spatial_bias=self.observation_read.reference is not None)
         pre = old.pre_conv
         if self.pre_conv:
             y, pre = self._conv_stack(self.pre_norm(x), self.pre_conv, pre)
@@ -358,17 +372,17 @@ class DecoderBlock(nn.Module):
         # A read with no valid keys contributes exactly zero. Isolate its
         # pre-norm input and gate computation without changing the real
         # decoder token, self-history, fixed K/V or subsequent residuals.
-        structure_active = query_mask & structure.mask.any(dim=-1)[:, None]
+        structure_active = query_mask & structure_keys.has_key[:, None]
         normalized = zero_invalid(
             self.structure_norm(zero_invalid(x, structure_active)), structure_active)
         y = self.structure_read(normalized, structure, kv.structure,
-                                query_mask, query_chunk)
+                                query_mask, query_chunk, structure_keys)
         x = self._residual(x, y, self.structure_scale)
-        observation_active = query_mask & observation.mask.any(dim=-1)[:, None]
+        observation_active = query_mask & observation_keys.has_key[:, None]
         normalized = zero_invalid(
             self.observation_norm(zero_invalid(x, observation_active)), observation_active)
         y = self.observation_read(normalized, observation, kv.observation,
-                                  query_mask, query_chunk)
+                                  query_mask, query_chunk, observation_keys)
         x = self._residual(x, self.memory_gate(normalized, y, valid=observation_active),
                            self.observation_scale)
 
@@ -390,14 +404,24 @@ class Decoder(nn.Module):
         self.bos = nn.Parameter(torch.empty(self.dim))
         nn.init.normal_(self.bos, std=0.02)
         self.relation_enabled = cfg["relation_bias"]["enabled"]
+        self.spatial_bias = cfg["cross_attention"]["spatial_bias"]
         self.layers = nn.ModuleList(DecoderBlock(cfg, model_cfg["structure_encoder"]["dim"],
                                                 model_cfg["memory"]["dim"])
                                     for _ in range(cfg["layers"]))
 
     def prepare_memory(self, banks: MemoryBanks, *, use_checkpoint=False) -> Memory:
+        # Bank positions/masks do not vary by layer or decode step.
+        # Prepare once, before any per-step checkpoint frame, with live
+        # gradients to continuous structure coordinates. Only the mask and
+        # sanitized positions are shared, never learned K/V or query bias.
+        observation_keys = prepare_attention_keys(
+            banks.observation.xyz, banks.observation.mask, spatial_bias=self.spatial_bias)
+        structure_keys = prepare_attention_keys(
+            banks.structure.xyz, banks.structure.mask, spatial_bias=self.spatial_bias)
         return Memory(banks.observation, banks.structure,
                       tuple(layer.project_memory(banks, use_checkpoint=use_checkpoint)
-                            for layer in self.layers))
+                            for layer in self.layers),
+                      observation_keys, structure_keys)
 
     def init_decode_state(self, memory: Memory) -> DecodeState:
         if len(memory.layer_kv) != len(self.layers):
@@ -455,7 +479,8 @@ class Decoder(nn.Module):
         updated = []
         for layer, old, kv in zip(self.layers, state.layers, memory.layer_kv):
             args = (x, old, relations, memory.structure, memory.observation,
-                    kv, query_mask, query_chunk)
+                    kv, query_mask, query_chunk, memory.structure_keys,
+                    memory.observation_keys)
             if use_checkpoint and torch.is_grad_enabled():
                 x, new = checkpoint(layer, *args, use_reentrant=False, preserve_rng_state=True)
             else:

@@ -1,5 +1,6 @@
 """EC-05: real incremental Decoder math, fixed caches and cross-step gradients."""
 from copy import deepcopy
+from contextlib import nullcontext
 from fractions import Fraction
 from pathlib import Path
 import math
@@ -1898,6 +1899,219 @@ class TestIncrementalIntegration(unittest.TestCase):
         self.assertEqual(seen,set(map(id,model.parameters())))
         last_ref=model.structure_encoder.layers[-1].reference_update.last.weight
         self.assertGreater(last_ref.grad.abs().sum().item(),0)
+
+    def test_fixed_memory_key_layout_reuse_in_formal_multiplate_training(self):
+        """One layout per bank, not one per layer/step or checkpoint replay."""
+        from rgformer import decoder as implementation
+        from rgformer.losses import sample_training_loss
+
+        cases = [("cpu", "fp32", False, False),
+                 ("cpu", "bf16", True, False),
+                 ("cpu", "bf16", True, True)]
+        if torch.cuda.is_available():
+            cases.append(("cuda", "fp32", True, False))
+            if torch.cuda.is_bf16_supported():
+                cases.extend([("cuda", "bf16", True, False),
+                              ("cuda", "bf16", True, True)])
+        n = 3
+        for device, amp, cp, frozen in cases:
+            with self.subTest(device=device, amp=amp, cp=cp, frozen=frozen):
+                torch.manual_seed(15901)
+                model = self.model(device, cp=cp).train()
+                if frozen:
+                    model.decoder.requires_grad_(False).eval()
+                xyz, mask = self.inputs(device)
+                xyz, mask = xyz[:1], mask[:1]
+                center = xyz.new_zeros((n, 3))
+                center[:, 0] = torch.linspace(-.6, .6, n, device=device)
+                target = Plate(center, torch.eye(3, device=device).repeat(n, 1, 1),
+                               center.new_tensor([.7, .3]).repeat(n, 1),
+                               center.new_full((n, 1), .05))
+                runs = []
+                for shared in (False, True):
+                    model.zero_grad(set_to_none=True)
+                    torch.manual_seed(15902)
+                    prepare = model.decoder.prepare_memory
+                    original = implementation.prepare_attention_keys
+                    calls, memories, outputs = [], [], []
+
+                    def record_layout(*args, **kwargs):
+                        layout = original(*args, **kwargs)
+                        calls.append(layout)
+                        return layout
+
+                    def capture_memory(*args, **kwargs):
+                        mem = prepare(*args, **kwargs)
+                        mem.structure.xyz.retain_grad()
+                        mem.structure.features.retain_grad()
+                        mem.observation.features.retain_grad()
+                        if shared:
+                            self.assertTrue(mem.structure_keys.positions.requires_grad)
+                            self.assertEqual(mem.structure_keys.positions.dtype, torch.float32)
+                            self.assertEqual(mem.structure_keys.safe_keys.dtype, torch.bool)
+                        else:
+                            # Per-read reconstruction is the independent
+                            # nonshared reference, with the same projections.
+                            mem = mem._replace(observation_keys=None, structure_keys=None)
+                        memories.append(mem)
+                        return mem
+
+                    handle = model.prediction_heads.register_forward_hook(
+                        lambda _m, _i, out: outputs.append(out))
+                    try:
+                        with (patch.object(implementation, "prepare_attention_keys", record_layout),
+                              patch.object(model.decoder, "prepare_memory", capture_memory)):
+                            result = sample_training_loss(
+                                model, xyz, mask, target, amp=amp, h0=.05,
+                                effective_loss=self.cfg["loss"])
+                            self.assertEqual(len(memories), 1)
+                            self.assertEqual(len(outputs), n + 1)
+                            mem = memories[0]
+                            outputs[0].geometry_raw.retain_grad()
+                            tracked = (mem.structure.xyz, mem.structure.features,
+                                       mem.observation.features, outputs[0].geometry_raw)
+                            layers = len(model.decoder.layers)
+                            self.assertEqual(len(calls), 2 if shared else 2 + 2*layers*(n+1))
+                            before = torch.get_rng_state().clone()
+                            cuda_before = torch.cuda.get_rng_state().clone() if device == "cuda" else None
+                            result.loss.backward()
+                            if shared:
+                                self.assertEqual(len(calls), 2)
+                            for value in tracked:
+                                self.assertIsNotNone(value.grad)
+                                self.assertTrue(torch.isfinite(value.grad).all())
+                                self.assertGreater(value.grad.abs().sum().item(), 0.)
+                            if frozen:
+                                self.assertTrue(all(p.grad is None for p in model.decoder.parameters()))
+                            runs.append((
+                                {k: v.detach().clone() for k, v in result.metrics.items()},
+                                [(o.geometry_raw.detach().clone(), o.eos_logits.detach().clone())
+                                 for o in outputs],
+                                [v.grad.detach().clone() for v in tracked],
+                                {k: p.grad.detach().clone() if p.grad is not None else None
+                                 for k, p in model.named_parameters()},
+                                (before, torch.get_rng_state().clone(), cuda_before,
+                                 torch.cuda.get_rng_state().clone() if device == "cuda" else None)))
+                    finally:
+                        handle.remove()
+                a, b = runs
+                # Forward uses the same FP32 operands. The shared masked
+                # position node can change the order of gradient additions
+                # at the original bank; do not require identical low bits.
+                forward_tol = (dict(rtol=0., atol=0.) if device == "cpu" else
+                               dict(rtol=2e-4, atol=2e-6))
+                grad_tol = dict(rtol=.02 if amp == "bf16" else 5e-4,
+                                atol=2e-5 if amp == "bf16" else 3e-6)
+                for k in a[0]:
+                    torch.testing.assert_close(a[0][k], b[0][k], **forward_tol, msg=k)
+                for pair_a, pair_b in zip(a[1], b[1]):
+                    for x, y in zip(pair_a, pair_b):
+                        torch.testing.assert_close(x, y, **forward_tol)
+                for x, y in zip(a[2], b[2]):
+                    torch.testing.assert_close(x, y, **grad_tol)
+                for k, x in a[3].items():
+                    y = b[3][k]
+                    self.assertEqual(x is None, y is None, k)
+                    if x is not None:
+                        self.assertTrue(torch.isfinite(y).all(), k)
+                        torch.testing.assert_close(x, y, **grad_tol, msg=k)
+                for x, y in zip(a[4], b[4]):
+                    self.assertEqual(x is None, y is None)
+                    if x is not None:
+                        self.assertTrue(torch.equal(x, y))
+
+    def test_fixed_memory_key_layout_mixed_empty_and_disabled_geometry(self):
+        """The dummy SDPA key never becomes a real spatial edge."""
+        from rgformer import decoder as implementation
+
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for device in devices:
+            for spatial in (False, True):
+                with self.subTest(device=device, spatial=spatial):
+                    cfg = deepcopy(self.cfg["model"])
+                    cfg["decoder"]["cross_attention"]["spatial_bias"] = spatial
+                    torch.manual_seed(15903)
+                    dec = Decoder(cfg).to(device).eval()
+                    base = banks(cfg, device)
+                    # The second observation bank is wholly empty; the first
+                    # is padded. Structure uses an independently padded bank.
+                    base.structure.mask[0, -1] = False
+                    def poisoned(bank):
+                        return MemoryBank(
+                            bank.features.detach().masked_fill(
+                                ~bank.mask[..., None], float("nan")).requires_grad_(),
+                            bank.xyz.detach().masked_fill(
+                                ~bank.mask[..., None], float("nan")).requires_grad_(),
+                            bank.mask)
+                    originals = MemoryBanks(poisoned(base.observation), poisoned(base.structure))
+                    results = []
+                    for shared in (False, True):
+                        dec.zero_grad(set_to_none=True)
+                        fresh = MemoryBanks(*(
+                            MemoryBank(bank.features.detach().clone().requires_grad_(),
+                                       bank.xyz.detach().clone().requires_grad_(),
+                                       bank.mask) for bank in originals))
+                        mem = dec.prepare_memory(fresh)
+                        for bank, layout in ((mem.observation, mem.observation_keys),
+                                             (mem.structure, mem.structure_keys)):
+                            expected = bank.mask.clone()
+                            expected[:, 0] |= ~bank.mask.any(-1)
+                            self.assertTrue(torch.equal(layout.has_key, bank.mask.any(-1)))
+                            self.assertTrue(torch.equal(layout.safe_keys, expected))
+                            if spatial:
+                                self.assertTrue(layout.positions.requires_grad)
+                                self.assertTrue(torch.isfinite(layout.positions).all())
+                                self.assertTrue((layout.positions[~bank.mask] == 0).all())
+                            else:
+                                self.assertIsNone(layout.positions)
+                        if not shared:
+                            mem = mem._replace(observation_keys=None, structure_keys=None)
+                        state = dec.init_decode_state(mem)
+                        prev = None
+                        outputs = []
+                        guard = (patch.object(implementation, "prepare_attention_keys",
+                                              side_effect=AssertionError("unexpected layout rebuild"))
+                                 if shared else nullcontext())
+                        with guard:
+                            for _ in range(4):
+                                out, state = dec(mem, state, prev, query_chunk=1,
+                                                 use_checkpoint=True)
+                                outputs.append(out)
+                                prev = synthetic_plates()
+                                prev = Plate(prev.center.to(device), prev.rotation.to(device),
+                                             prev.extent.to(device), prev.thickness.to(device))
+                            objective = sum(out.square().mean() for out in outputs)
+                            objective.backward()
+                        self.assertTrue(all(torch.isfinite(out).all() for out in outputs))
+                        grads = []
+                        for bank in fresh:
+                            for value in (bank.features, bank.xyz):
+                                g = value.grad
+                                if value is bank.xyz and not spatial:
+                                    self.assertIsNone(g)
+                                else:
+                                    self.assertIsNotNone(g)
+                                    self.assertTrue(torch.isfinite(g).all())
+                                    self.assertTrue((g[~bank.mask] == 0).all())
+                                    self.assertGreater(g[bank.mask].abs().sum().item(), 0.)
+                                grads.append(None if g is None else g.clone())
+                        results.append(([out.detach().clone() for out in outputs], grads))
+                    for x, y in zip(results[0][0], results[1][0]):
+                        torch.testing.assert_close(x, y, rtol=0., atol=0.)
+                    for x, y in zip(results[0][1], results[1][1]):
+                        self.assertEqual(x is None, y is None)
+                        if x is not None:
+                            torch.testing.assert_close(x, y, rtol=5e-4, atol=2e-6)
+                    # Inference must use the same shared layout, no gradient
+                    # or rematerialization even when the flag is supplied.
+                    with torch.inference_mode():
+                        mem = dec.prepare_memory(originals)
+                        state = dec.init_decode_state(mem)
+                        with patch.object(implementation, "prepare_attention_keys",
+                                          side_effect=AssertionError("inference layout rebuild")):
+                            out, _ = dec(mem, state, None, query_chunk=1, use_checkpoint=True)
+                        self.assertFalse(out.requires_grad)
+                        torch.testing.assert_close(out, results[1][0][0], rtol=2e-5, atol=2e-6)
 
     def test_fixed_memory_projection_checkpoint_formal_supervision(self):
         """The new frame changes saved activations, not fixed memory semantics."""

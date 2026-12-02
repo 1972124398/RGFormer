@@ -1,11 +1,12 @@
-RGFormer v4.1.158 / EC-158 · 施工交付记录
+RGFormer v4.1.159 / EC-159 · 施工交付记录
 
-输入包：043-b73b6a52-06f1-4106-b778-44fa94105ae3-RGFormer_Construction_157_v4.1.157.zip
-输入 SHA256：e27d322929af9a64708f285b5cff39f1cba1976420186536a7c64a94dfd73585
-输入 Git HEAD：d096d4a980661023454d7d37692c2ea291a794e5
-本轮：EC-158 · 阶段余弦退火末端精度与极小学习率范围保护
-EC-158 修复 DESIGN §8.4 阶段余弦退火中 1+cos(πu) 在末端消减有效位、以及先计算半个学习率范围引起的提前下溢。实际 ηmax=.02、U=10**9、W=0、k=U-1、min_lr_ratio=0，旧值为0，新值约4.9348022104e-20；合法极小 host 学习率的部分可表示结果也不再被半范围提前舍入消除。正式调度按整数 elapsed/duration 与 remaining/duration 分段计算半角正弦平方，在接近峰值处保留下降量，在接近下限处保留剩余量；先计算无量纲系数再乘 ηmax。准确保留峰值、阶段末下限、单 update、warmup、模块倍率及实际成功 update 编号，准确中点使用存储 binary64 标量的有理数计算，一阶段至多一次。不改变 AdamW、FP32 参数/状态、Weight EMA、正式配置、网络与文件 schema。新增2项功能测试；完整 tests.training_engine 51项（50通过、1目标CUDA BF16跳过、0失败/错误，18.053秒），含真实小容量多阶段训练及冻结/解冻 EMA。长预算末端测试直接进入原生 AdamW 的单次真实参数更新，并非实际执行十亿次 update。普通调度的末位舍入可不同；不承诺所有 host 极端输入正确舍入或设备原生 AdamW 对任意极小 LR 的可表示性。目标 Windows/CUDA、真实工业学习及所有既有待验集中完成。
-Linux CPU / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU线程2；完整训练引擎51项（50通过、1目标CUDA BF16跳过）。
-VERSION / rgformer.__version__ 均为4.1.158。
+输入包：044-50cc5fad-8e64-4829-897e-c0b3592046f2-RGFormer_Construction_158_v4.1.158.zip
+输入 SHA256：997210a81a322c47f41949d16ee7f75295f008cf17900f6235ce9421a5d04d72
+输入 Git HEAD：05c8211c8d5acf975e6ed96a09181c1d71e571b3
+本轮：EC-159 · Decoder 双记忆固定 key 布局跨层跨步复用
+EC-159 依据 DESIGN §4.4 / §8.3，将固定 Observation/Structure 记忆的 key 有效性归约、空记忆 SDPA 安全掩码和 FP32 屏蔽坐标移到每序列一次的准备阶段。各层与各步共享这两份不可变布局，反向 checkpoint 显式接收原布局，不重建；每层独立 K/V、逐查询参考和关系偏置、原始真实边 mask、空记忆的零输出及无效边梯度隔离保持。结构连续坐标仍有 live FP32 梯度，不 detach，不新增参数/buffer/文件字段、训练配置或生成上限。实际两层三板 N+1 监督原逐读路径需16次 key 布局准备，新路径为2次，反向重算不增加；默认六层、100板的101步理论布局次数1212→2（非整网耗时或峰值显存实测）。两项新增 CPU 功能测试通过，含 FP32、CPU BF16 checkpoint、冻结 Decoder 的真实监督、混合空/非空记忆、关闭空间偏置、推理及梯度隔离。共享坐标屏蔽节点可能改变 FP32 梯度加法末位，不承诺所有设备逐位一致或加速；目标 Windows/CUDA、实际资源及全部旧待验统一完成。
+直接相关回归107项（103通过、4目标CUDA BF16跳过、0失败/错误，95.375秒）。
+Linux CPU / Python 3.13.5 / PyTorch 2.10.0+cpu；OMP/MKL/OpenBLAS 线程2。
+VERSION / rgformer.__version__ 均为4.1.159。
 未重跑全量 test_core、完整 CLI、目标 Windows/CUDA BF16、真实工业训练或实际整网性能验收。TensorBoard、plyfile 未安装。
 全部原有效待验及历史学习证据保留。详细证据见 CONSTRUCTION_REPORT.md、DEFERRED_VALIDATION.md。

@@ -1,6 +1,38 @@
-# RGFormer 施工证据 · v4.1.158 / EC-158
+# RGFormer 施工证据 · v4.1.159 / EC-159
 
-本文件集中记录当前施工证据与关键历史实测。EC-158 的生产实现及 CPU 证据如下，EC-157 及更早记录保留；历史算法描述以现行源码为准。
+本文件集中记录当前施工证据与关键历史实测。EC-159 的生产实现及 CPU 证据如下，EC-158 及更早记录保留；历史算法描述以现行源码为准。
+
+## EC-159 · Decoder 双记忆固定 key 布局跨层跨步复用
+
+**状态：** 正式生产源码施工完成；直接相关 CPU 功能回归通过。自主选题依据 DESIGN §4.4 / §8.3。
+输入 v4.1.158 / Git `05c8211c8d5acf975e6ed96a09181c1d71e571b3`，输入 ZIP SHA256 `997210a81a322c47f41949d16ee7f75295f008cf17900f6235ce9421a5d04d72`。
+
+### 真实问题与生产修复
+
+原固定双记忆 K/V 已每层每序列投影一次，但每次 Decoder 读取仍重新归约 key 有效性、构建空记忆安全 key 掩码、屏蔽 FP32 key 坐标。固定记忆在各层、各步与反向重算间不发生变化，此工作可移出逐查询路径，减少重复计算和临时张量，保持正式注意力数学。
+
+- `rgformer/attention.py`：新增 `AttentionKeyLayout` 和 `prepare_attention_keys`，持有 has_key、safe_keys、可选 live FP32 屏蔽 key 坐标。普通 SpatialAttention 在未提供布局时仍按原数学准备；空记忆 dummy key 不进入真实几何边，实际无效 query/key 继续隔离前后向。关闭空间偏置时不准备坐标。
+- `rgformer/memory.py`：不可变 Memory 新增两个可选内部布局字段，直接三参数构造仍可用；原始双记忆及各层独立 K/V 保持。Memory 与布局为序列局部对象，不新增持久状态或权重文件字段。
+- `rgformer/decoder.py`：编码末准备 Observation/Structure 两份布局；各层和各步显式接收它们，pre-norm、参考 MLP、SDPA 共享同一 key 有效性，反向非重入 checkpoint 接收原布局而非重建。连续结构坐标及原双记忆/历史跨步计算图保持 live；不改变 query 参考、几何偏置、独立学习型 K/V、历史状态、监督、EOS 或配置。
+- 两层、三板、N+1=4 的实际正式监督中，原逐读路径16次布局准备，生产新路径2次，反向 checkpoint 不再准备布局。默认6层、100板对应101步，布局准备次数理论上1212→2。这是重复工作次数，不是整网速度倍率或峰值显存测量。
+
+### 功能证据
+
+- `test_fixed_memory_key_layout_reuse_in_formal_multiplate_training`：真实 RGFormer 三板正式 N+1 监督，FP32、CPU BF16 checkpoint、冻结 Decoder；非共享逐读参考与共享生产路径的 loss/metrics、raw/EOS、连续结构坐标/双记忆特征/前序预测梯度、全部参数梯度、RNG 及布局次数核对。
+- `test_fixed_memory_key_layout_mixed_empty_and_disabled_geometry`：实际多层增量 Decoder，独立双记忆有效/无效边、空记忆、padding NaN、真实安全 key mask、空间偏置启停、反向 checkpoint、inference_mode；前向与非共享参考一致，有效梯度非零、无效梯度为零。
+- 新增两项专项实际通过（7.404秒）。直接相关回归实际执行：
+
+```text
+python -m unittest -v tests.incremental_decoder tests.memory_residuals tests.observation_encoder tests.generation tests.set_supervision.TestRealSampleSupervision
+Ran 107 tests in 95.375s
+OK (skipped=4)
+```
+
+103项通过、4项目标 CUDA BF16 跳过，0失败、0错误，退出码0。Linux CPU / Python 3.13.5 / PyTorch 2.10.0+cpu，OMP/MKL/OpenBLAS 线程2。首次回归命令的监督测试类名选择错误，及时终止并更正为实际 `TestRealSampleSupervision` 后执行上述完整回归；不是生产代码故障。解释器启动可能出现无关 spreadsheet runtime 警告，工程不依赖该运行时。
+
+### 边界及累计待验
+
+共享坐标屏蔽节点可改变 FP32 梯度累加次序及末位舍入，不能承诺全部平台逐位一致。两份布局在完整序列期间持有，不能把局部布局次数减少解释为 CUDA/整网峰值显存或实际训练/推理加速。未执行目标 Windows/Python3.11/CUDA BF16、完整 test_core/CLI、真实 TensorBoard、第三方 PLY、工业数据训练及正常 EOS/P5/默认容量资源验收。全部 EC-01 至 EC-158 有效待验继续保留；本轮目标实测项目见 DEFERRED_VALIDATION.md。正式技术/数据/整体施工规范及正式与 smoke YAML 原字节保留。
 
 ## EC-158 · 阶段余弦退火末端精度与极小学习率范围保护
 

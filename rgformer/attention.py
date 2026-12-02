@@ -6,6 +6,8 @@ supports reuse of fixed memory K/V by the incremental decoder.
 """
 from __future__ import annotations
 
+from typing import NamedTuple
+
 import torch
 from torch import nn
 from torch.nn import functional as F
@@ -13,6 +15,35 @@ from torch.utils.checkpoint import checkpoint
 
 from .components import MLP, fp32, zero_invalid
 from .geometry import spatial_norm
+
+
+class AttentionKeyLayout(NamedTuple):
+    """Immutable, sample-local metadata for a fixed projected key bank.
+
+    `positions` is the *live* FP32 masked position tensor, not a detached
+    geometry cache. Every query still forms its own differentiable relative
+    positions and each layer retains its independent learned bias and K/V.
+    """
+    has_key: torch.Tensor
+    safe_keys: torch.Tensor
+    positions: torch.Tensor | None
+
+
+def prepare_attention_keys(key_xyz, key_mask, *, spatial_bias: bool) -> AttentionKeyLayout:
+    """Prepare query-independent key metadata without a device/host read.
+
+    The dummy first key is allowed only for a wholly empty bank. It is
+    never made a real geometry edge: the original key_mask is still used
+    by the caller for relative positions and zeroed K/V projections.
+    """
+    has_key = key_mask.any(dim=-1)
+    first = torch.arange(key_mask.shape[1], device=key_mask.device) == 0
+    safe_keys = key_mask | (~has_key[:, None] & first[None])
+    positions = None
+    if spatial_bias:
+        with fp32(key_xyz):
+            positions = zero_invalid(key_xyz.float(), key_mask)
+    return AttentionKeyLayout(has_key, safe_keys, positions)
 
 
 class SpatialAttention(nn.Module):
@@ -77,8 +108,13 @@ class SpatialAttention(nn.Module):
 
     def attend_projected(self, query_features, query_xyz, query_mask,
                          key_xyz, key_mask, kv, *, query_chunk: int,
-                         checkpoint_chunks: bool = False):
+                         checkpoint_chunks: bool = False,
+                         key_layout: AttentionKeyLayout | None = None):
         """Read pre-projected K/V; no learned cache mutation or detach.
+
+        For a sequence-fixed bank, reuse its prepared key layout. Ordinary
+        attention builds that same layout locally. A prepared layout must
+        belong to the immutable bank supplied to this call.
 
         The optional training-only chunk policy keeps Q/K/V and the
         sanitized positions live outside the rematerialization frames.
@@ -91,22 +127,21 @@ class SpatialAttention(nn.Module):
         k, v = kv
         if query_features.shape[1] == 0 or k.shape[-2] == 0:
             raise ValueError("attention requires positive allocated token capacities")
-        has_key = key_mask.any(dim=-1)
-        active = query_mask & has_key[:, None]
+        if key_layout is None:
+            key_layout = prepare_attention_keys(
+                key_xyz, key_mask, spatial_bias=self.bias is not None)
+        active = query_mask & key_layout.has_key[:, None]
         # An ignored query (padding OR an empty memory) must not enter
         # the dot product with an overflowing projection. Mask before
         # Linear for its weight gradient and after it for its bias.
         q = self._heads(zero_invalid(
             self.q(zero_invalid(query_features, active)), active))
-        # A fully empty sample uses one dummy, zero K/V slot. Never pass
-        # an all-masked row to SDPA. Other samples retain their real keys.
-        first = torch.arange(key_mask.shape[1], device=key_mask.device) == 0
-        safe_keys = key_mask | (~has_key[:, None] & first[None])
+        safe_keys = key_layout.safe_keys
         qpos = kpos = None
         if self.bias is not None:
             with fp32(query_xyz):
                 qpos = zero_invalid(query_xyz.float(), active)
-                kpos = zero_invalid(key_xyz.float(), key_mask)
+                kpos = key_layout.positions
         outputs = []
         replay = (checkpoint_chunks and torch.is_grad_enabled()
                   and q.shape[-2] > query_chunk)

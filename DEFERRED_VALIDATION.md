@@ -1,10 +1,10 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.158 / EC-158。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.159 / EC-159。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-本轮新增 EC-158 的调度器及完整训练引擎 CPU 回归证据，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
+本轮新增 EC-159 固定双记忆 key 布局共享及真实多板训练/推理 CPU 功能证据，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -950,3 +950,9 @@ py -3.11 diagnose.py infer --checkpoint model.pt --input scan.txt --timeout-seco
 - [ ] 目标 Windows/Python3.11/CUDA BF16 执行 `python -m unittest -v tests.training_engine`，重点 `test_cosine_schedule_preserves_long_tail_and_tiny_range`、`test_cosine_tail_reaches_native_adamw_group_update`，确认普通及长预算实际 host 调度、原模块倍率、冻结状态、CUDA 原生 AdamW 对非零 LR 的实际参数写入、正常阶段末和实际 FP32/BF16 多阶段训练。CPU 完整模块51项（50通过、1目标CUDA BF16跳过）。
 - [ ] 不宣称全域 binary64 正确舍入、任意极小 LR 的设备可表示性或长预算实际训练效果；合成单步测试并非运行10**9次 update。目标设备的实际训练状态、资源和学习按原联合验收安排实测。
 - [ ] EC-01 至 EC-157 所有既有有效待验、完整 test_core/CLI、真实 TensorBoard、第三方 PLY、真实工业数据、正常 EOS、P5、默认容量及历史学习证据保持，按 README §7 / DESIGN §11.2 集中完成。无需用户本轮分散验证。
+
+## EC-159 · Decoder 双记忆固定 key 布局跨层跨步复用
+
+- [ ] 目标 Windows/Python3.11/CUDA BF16，运行 `tests.incremental_decoder.TestIncrementalIntegration.test_fixed_memory_key_layout_reuse_in_formal_multiplate_training`、`tests.incremental_decoder.TestIncrementalIntegration.test_fixed_memory_key_layout_mixed_empty_and_disabled_geometry`，以及 `tests.incremental_decoder`、`tests.memory_residuals`、`tests.observation_encoder`、`tests.generation`、`tests.set_supervision.TestRealSampleSupervision`。目标条件分支需实际执行；核对两份布局每序列各一次、独立每层 K/V、原始 mask 与 dummy key、真实连续坐标 FP32 VJP、checkpoint 重算、冻结 Decoder、无空间偏置、实际 SDPA 后端及有效/无效边。共享屏蔽节点可能改变梯度加法的 FP32 末位，按原数值容差和实际学习验收，不降精度。
+- [ ] 目标默认容量和实际板数分布测量共享布局的真实显存、原分配/调用次数、长序列训练前后向及推理耗时；布局次数理论减少不代表整体峰值/耗时，新增样本级布局在完整序列期间持有。检查不同设备、CPU BF16/CUDA BF16、实际生成保护和正常 EOS，禁止将合成算例当作真实数据学习证据。
+- [ ] 全部 EC-01 至 EC-158 原有效待验、全量 test_core、完整 CLI、真实 TensorBoard/第三方 PLY、Windows/CUDA、真实工业数据、正常 EOS、P5 与默认容量按 README §7 / DESIGN §11.2 集中完成，无需本轮逐项操作。
