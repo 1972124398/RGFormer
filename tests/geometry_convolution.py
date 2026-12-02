@@ -6521,7 +6521,7 @@ class TestComponents(unittest.TestCase):
             hr, = torch.autograd.grad(ref[1], xr)
             torch.testing.assert_close(h, hr.float(), atol=2e-8, rtol=2e-6)
 
-            # Invalid/empty lanes, real nonfinite data and unsafe spans.
+            # Invalid/empty lanes, real nonfinite data and wide spans.
             x = torch.tensor([[0., 0., 0., 0., float("nan")],
                               [float("nan")]*5], device=d, requires_grad=True)
             valid = torch.tensor([[True]*4+[False], [False]*5], device=d)
@@ -6543,7 +6543,156 @@ class TestComponents(unittest.TestCase):
             lanes[:, 1] = True
             restored = components._repair_softmax_residual(
                 p, g, torch.zeros_like(g[:, :1]), ordinary, lanes, -1)
-            torch.testing.assert_close(restored, ordinary, atol=0., rtol=0.)
+            expected = ordinary.clone()
+            expected[:, 1] = -2.**-113
+            torch.testing.assert_close(restored, expected, atol=0., rtol=0.)
+
+    def test_softmax_final_residual_exact_wide_span_streamed(self):
+        """Keep the shared dot unrounded until each selected residual."""
+        from torch.utils.checkpoint import checkpoint
+        from rgformer.components import _repair_softmax_residual
+
+        a = 2.**80
+        base = torch.tensor([0.,a,2*a,a,2*a,2*a,0.,0.,
+                             2*a,2*a,2*a,2*a,0.,0.,0.,0.])
+        # Sum of the dominant terms is exactly 16*a. Two lanes equal
+        # that mean before the small addends are introduced. Include
+        # both midpoint directions, a sticky bit outside the former
+        # common exponent, a min-subnormal residual, and exact zero.
+        tails = [(1.,2.**-24,0.), (1.,2.**-24,2.**-100),
+                 (2.**-40,0.,0.), (2.**-145,0.,0.), (0.,0.,0.)]
+        bank = []
+        for sign in (1.,-1.):
+            for tail in tails:
+                row = base.clone()
+                row[12:15] = torch.tensor(tail)
+                bank.append(sign*row)
+        g = torch.stack(bank)
+        p = torch.full_like(g,1./16)
+        # Alternate zero/nonzero anchors; the exact probability sum
+        # is one, so this must not alter any recovered residual.
+        anchor = torch.zeros_like(g[:,:1])
+        anchor[1::2] = g[1::2,1:2]
+        bad = g[:1].clone()
+        bad[0,-1] = float("inf")
+        g = torch.cat((g,bad))
+        p = torch.full_like(g,1./16)
+        anchor = torch.cat((anchor,anchor[:1]))
+        ordinary = (g-anchor)-(p*(g-anchor)).sum(-1,keepdim=True)
+        candidates = torch.zeros_like(g,dtype=torch.bool)
+        candidates[:,[1,3]] = True
+        expected = ordinary.view(torch.int32).clone()
+        for row in range(len(bank)):
+            f = [Fraction.from_float(float(v)) for v in g[row]]
+            ar = Fraction.from_float(float(anchor[row,0]))
+            dot = sum((v-ar)/16 for v in f)
+            for lane in (1,3):
+                expected[row,lane] = _product_reference_bits(f[lane]-ar-dot)
+        self.assertNotEqual(expected[0,1].item(),expected[1,1].item())
+        self.assertEqual(expected[3,1].item(),-(1<<31)+1)
+
+        # Nonfinal-axis/noncontiguous layouts, bounded row and term
+        # chunks (including budget < width), and real nonfinite fallback.
+        for budget in (3,19,65536):
+            with patch("rgformer.components._WEIGHTED_REPAIR_ITEMS",budget):
+                for dim in (-1,0):
+                    args = (p,g,anchor,ordinary,candidates)
+                    if dim == 0:
+                        args = tuple(t.T for t in args)
+                    result = _repair_softmax_residual(*args,dim)
+                    actual = result if dim == -1 else result.T
+                    self.assertTrue(torch.equal(actual.view(torch.int32),expected))
+
+        # Real native probabilities, FP32/CPU BF16 and checkpoint.
+        # Omit the subnormal lane here: the final native p_i*residual
+        # is intentionally separate from the residual rounding.
+        for dtype in (torch.float32,torch.bfloat16):
+            for replay in (False,True):
+                for sign in (1.,-1.):
+                    x = torch.zeros(16,dtype=dtype,requires_grad=True)
+                    row = sign*bank[1]
+                    row.requires_grad_()
+                    with torch.autocast("cpu",dtype=torch.bfloat16,
+                                        enabled=dtype==torch.bfloat16):
+                        prob = (checkpoint(fp32_softmax,x,use_reentrant=False)
+                                if replay else fp32_softmax(x))
+                    self.assertTrue(torch.equal(prob,torch.full_like(prob,1./16)))
+                    dx, = torch.autograd.grad(prob,x,row,create_graph=True)
+                    f = [Fraction.from_float(float(v)) for v in row.detach()]
+                    dot = sum(f)/16
+                    bits = _product_reference_bits(f[1]-dot)
+                    residual = torch.tensor(bits,dtype=torch.int32).view(torch.float32)
+                    expected_dx = (residual/16).to(dtype)
+                    self.assertEqual(dx[1].item(),expected_dx.item())
+                    self.assertNotEqual(dx[1].item(),0.)
+                    mixed, = torch.autograd.grad(dx[1],row)
+                    expected_mixed = torch.full_like(row,-1./256)
+                    expected_mixed[1] += 1./16
+                    torch.testing.assert_close(mixed,expected_mixed,rtol=0.,atol=0.)
+
+        # The local numerical selection is identity on the live
+        # residual's differential, also under forward-mode AD.
+        row = bank[2].clone()
+        weights = torch.full_like(row,1./16)
+        tangent = torch.zeros_like(row)
+        tangent[1] = 1.
+        lanes = torch.zeros_like(row,dtype=torch.bool)
+        lanes[1] = True
+        with torch.autograd.forward_ad.dual_level():
+            dual = torch.autograd.forward_ad.make_dual(row,tangent)
+            ar = dual[:1]
+            native = (dual-ar)-(weights*(dual-ar)).sum()
+            result = _repair_softmax_residual(weights,dual,ar,native,lanes,-1)
+            primal,jvp = torch.autograd.forward_ad.unpack_dual(result)
+        self.assertEqual(primal[1].item(),-2.**-44)
+        torch.testing.assert_close(jvp,tangent-tangent.mean(),rtol=0.,atol=0.)
+
+    def test_cgc_softmax_final_residual_reaches_geometry_bias_and_reference(self):
+        """A near-mean key competes through the real CGC weight and geometry."""
+        from torch.utils.checkpoint import checkpoint
+        cfg = gc_config(bottleneck_dim=1,kernel_hidden_dims=[],
+                        position_hidden_dims=[],weight_hidden_dims=[],
+                        scale_gate_hidden_dims=[],activation="identity",dropout=0.)
+        for bf16 in (False,True):
+            for sign in (1.,-1.):
+                for chunk,replay in ((1,False),(3,True)):
+                    with self.subTest(bf16=bf16,sign=sign,chunk=chunk,replay=replay):
+                        net = ContinuousGeometryConvolution(1,1,[1.],cfg,[]).eval()
+                        with torch.no_grad():
+                            for p in net.parameters():
+                                p.zero_()
+                            net.source.weight.fill_(1.)
+                            scale = net.scales[0]
+                            scale.kernel.last.bias.fill_(20.)
+                            # For query 0, key 1 has displacement x=1.
+                            # Its learned +x bias exactly cancels -d**2.
+                            # Only that key contributes to dL/d(w_x).
+                            scale.weight.mlp.first.weight[0,2] = 1.
+                            net.out.weight[0,1] = 1.
+                        a = 2.**60
+                        row = sign*torch.tensor([0.,a,2*a,a,2*a,2*a,2.**-40,0.])
+                        x = row.view(1,1,8,1).expand(1,2,8,1).clone().requires_grad_()
+                        u = torch.zeros(1,8,3)
+                        u[0,1,0] = 1.
+                        u.requires_grad_()
+                        def compute(f,r):
+                            return net(f,ContinuousGeometry(r),message_chunk=chunk)
+                        with torch.autocast("cpu",dtype=torch.bfloat16,enabled=bf16):
+                            out = (checkpoint(compute,x,u,use_reentrant=False)
+                                   if replay else compute(x,u))
+                        out[0,:,0,0].float().sum().backward()
+                        self.assertTrue(torch.equal(out[0,:,0,0],
+                                                    out.new_full((2,),sign*a)))
+                        # p=1/8, dot=a+2**-43; key 1 gradient=-2**-46.
+                        # The two groups share the geometry-bias parameter
+                        # and live references, with opposite slope signs.
+                        self.assertEqual(scale.weight.mlp.first.weight.grad[0,2].item(),
+                                         -sign*2.**-45)
+                        self.assertEqual(u.grad[0,1,0].item(),sign*2.**-45)
+                        self.assertTrue(torch.isfinite(x.grad).all())
+                        self.assertTrue(torch.isfinite(u.grad).all())
+                        self.assertTrue(all(p.grad is None or torch.isfinite(p.grad).all()
+                                            for p in net.parameters()))
 
     def test_masked_softmax_all_empty(self):
         x=torch.randn(2,3,requires_grad=True)

@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和历史勾选状态保留；[x] 仅代表条目明确描述的既有测试范围，绝不意味着目标 GPU 或真实数据验收完成。EC-01 至 EC-185 的既有功能与专项测试保持，EC-186 追加共享加权归约及权重 VJP、Softmax 中心点积的宽指数/溢出风险精确乘积归约、分块进位和真实 CGC 动态权重梯度对照。专项尚待验证事项集中在 DEFERRED_VALIDATION.md，关键历史证据及最新 EC-186 记录见 CONSTRUCTION_REPORT.md。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和历史勾选状态保留；[x] 仅代表条目明确描述的既有测试范围，绝不意味着目标 GPU 或真实数据验收完成。EC-01 至 EC-186 的既有功能与专项测试保持，EC-187 追加 Softmax 最终近均值残差的行共享精确累加、宽指数/中点/次正规位模式与真实 CGC 几何参数和参考坐标梯度对照。专项尚待验证事项集中在 DEFERRED_VALIDATION.md，关键历史证据及最新 EC-187 记录见 CONSTRUCTION_REPORT.md。
 
 ## P0 · 数据与基础接口
 
@@ -371,3 +371,5 @@ EC-91 整理版不取消任何未完成的验收条款。统一用户验证顺�
 
 - [x] EC-186：新增2项、34项直接相关 CPU 回归全部通过；独立 Fraction 位模式、分片、正负残差、sticky、真实溢出/非有限、广播及高阶导数、局部 JVP、真实 CGC FP32/CPU BF16 checkpoint 与双记忆回归。
 - [ ] EC-186：目标 CUDA/FTZ、实际整数工作区、同步/吞吐、真实数据及所有历史有效待验集中执行，见 DEFERRED_VALIDATION.md。
+- [x] EC-187：新增2项及相关40项 CPU 功能回归全部通过；Fraction 独立位模式、跨块带符号进位、近均值多 lane、正负中点/sticky/次正规/非有限、非末轴、原生概率、局部 JVP/混合高阶导数、FP32/CPU BF16、真实双组 CGC 几何梯度及 checkpoint/双记忆/GRC 回归。
+- [ ] EC-187：目标 Windows/CUDA BF16、FTZ、实际候选工作区、同步/吞吐、真实数据学习及全部历史有效待验集中执行，见 DEFERRED_VALIDATION.md。

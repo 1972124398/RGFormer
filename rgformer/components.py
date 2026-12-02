@@ -533,8 +533,9 @@ class _FP32Softmax(torch.autograd.Function):
             if p.shape[dim] > 1:
                 # A nonzero dot can be correctly rounded and still erase
                 # a lane's gradient when it rounds to that lane's delta.
-                # Keep the subtraction in the same two-word working units
-                # as the underlying dot for finite near-equality candidates.
+                # Recover the entire residual directly from the stored
+                # probabilities and upstreams for finite near-equality
+                # candidates, without a rounded intermediate dot.
                 near = (~tiny & ~wide_row
                         & active & torch.isfinite(dot) & (dot != 0)
                         & torch.isfinite(centered)
@@ -597,6 +598,35 @@ def _compensated_product_words(left, right):
     return high, low, common.squeeze(-1), safe
 
 
+def _product_row_digits(banks, ix, width, device):
+    """Accumulate selected rows of signed FP32 dots in bounded term blocks.
+
+    Banks are broadcast views with the product axis last; ix selects
+    rows only. Keep the unrounded signed limbs for callers that also
+    need a small residual of this shared dot.
+    """
+    rows = ix[0].numel()
+    term_chunk = max(1, _WEIGHTED_REPAIR_ITEMS // rows)
+    # Two full dots of a maximum signed-int64 tensor axis, plus a few
+    # individual FP32 terms, fit in 21 limbs in units of 2**-298.
+    digits = torch.zeros((rows, 21), dtype=torch.int64, device=device)
+    finite = torch.ones(rows, dtype=torch.bool, device=device)
+    first = True
+    for left, right in zip(banks[::2], banks[1::2]):
+        for k in range(0, width, term_chunk):
+            if not first:
+                _carry_product_digits(digits)
+            first = False
+            at = ix + (slice(k, min(k + term_chunk, width)),)
+            a, b = left[at], right[at]
+            good = torch.isfinite(a) & torch.isfinite(b)
+            finite &= good.all(-1)
+            # Never decode a genuine NaN/Inf as a finite significand.
+            _accumulate_fp32_products(digits, a.masked_fill(~good, 0.),
+                                       b.masked_fill(~good, 0.))
+    return digits, finite
+
+
 class _SelectedProductReduction(torch.autograd.Function):
     """Exact selected dot values, with the original analytic expression's AD.
 
@@ -616,27 +646,7 @@ class _SelectedProductReduction(torch.autograd.Function):
         row_chunk = max(1, _WEIGHTED_REPAIR_ITEMS // width)
         for start in range(0, indices.numel(), row_chunk):
             ix = torch.unravel_index(indices[start:start + row_chunk], ordinary.shape)
-            rows = ix[0].numel()
-            term_chunk = max(1, _WEIGHTED_REPAIR_ITEMS // rows)
-            # A finite product occupies at most 554 bits in 2**-298
-            # units. Even two dots of a tensor's maximum signed-int64
-            # axis length fit in 21 limbs, with an adjacent rounding digit.
-            digits = torch.zeros((rows, 21), dtype=torch.int64, device=ordinary.device)
-            finite = torch.ones(rows, dtype=torch.bool, device=ordinary.device)
-            first = True
-            for left, right in zip(banks[::2], banks[1::2]):
-                for k in range(0, width, term_chunk):
-                    if not first:
-                        _carry_product_digits(digits)
-                    first = False
-                    at = ix + (slice(k, min(k + term_chunk, width)),)
-                    a, b = left[at], right[at]
-                    good = torch.isfinite(a) & torch.isfinite(b)
-                    finite &= good.all(-1)
-                    # Never decode the exponent bits of real NaN/Inf.
-                    # The affected output lane retains its native value.
-                    _accumulate_fp32_products(digits, a.masked_fill(~good, 0.),
-                                               b.masked_fill(~good, 0.))
+            digits, finite = _product_row_digits(banks, ix, width, ordinary.device)
             value = _round_fp32_radix(digits, -298)
             repaired[ix] = torch.where(finite, value, ordinary[ix])
         return repaired
@@ -676,84 +686,71 @@ def _repair_softmax_dot_cancellation(p, g, anchor, dot, candidates, dim):
     return result.movedim(-1, dim)
 
 
-def _compensated_softmax_residual(p, g, anchor, ordinary, candidates):
-    """Evaluate (g_i-a) - sum_j p_j*(g_j-a) before final FP32 rounding.
+class _ExactSoftmaxResidual(torch.autograd.Function):
+    """One FP32 rounding of a selected (g_i-a)-sum_j p_j*(g_j-a).
 
-    All arguments have the item axis last; candidates selects individual
-    lanes, while the shared dot is computed once per selected row. Both
-    the upstream difference and the dot retain low words. Use original
-    stored probabilities, not a renormalized distribution or a surrogate.
-    """
-    dh, dl = _two_sum(g, -anchor)
-    sh, sl, exponent, safe = _compensated_product_words(
-        torch.cat((p, p), dim=-1), torch.cat((dh, dl), dim=-1))
-    exponent = exponent.unsqueeze(-1)
-    # Only selected lanes need to be aligned to the dot's binary unit.
-    # Guard each word independently, including a small subtraction tail.
-    # A positive shift up to 32 is comfortably within the normal FP32
-    # working range; a wider difference is not repaired.
-    def align(word):
-        mantissa, power = torch.frexp(word.masked_fill(~candidates, 0.))
-        shift = torch.where(mantissa != 0, power - exponent, 0)
-        good = torch.isfinite(mantissa) & (shift >= -76) & (shift <= 32)
-        aligned = torch.ldexp(mantissa.masked_fill(~good, 0.),
-                              shift.clamp(-76, 32))
-        return aligned, good
-
-    h, h_ok = align(dh)
-    l, l_ok = align(dl)
-    high, low = add_words(h, l, -sh.unsqueeze(-1), -sl.unsqueeze(-1))
-    outer = exponent.clamp(-126, 126)
-    recovered = torch.ldexp(torch.ldexp(high + low, exponent - outer), outer)
-    use = (candidates & safe.unsqueeze(-1) & h_ok & l_ok
-           & torch.isfinite(recovered))
-    return torch.where(use, recovered, ordinary)
-
-
-class _CompensatedSoftmaxResidual(torch.autograd.Function):
-    """Numerical evaluation of the same analytic centered residual.
-
-    The ordinary input is the differentiable expression (g-a)-dot, not
-    an unrelated proxy. It already carries the analytic VJP, including
-    EC-87's compensated dot derivative. Reuse that derivative for both
-    repaired and fallback lanes; do not differentiate word arithmetic,
-    exponent selection, candidate masks or floating-point rounding.
+    Accumulate the two signed dots only once per exceptional row. Add
+    the actual stored g_i and -a to copies of its *unrounded* limbs
+    for selected lanes, without first rounding a difference or dot.
+    The ordinary input already carries the analytic residual's graph;
+    integer work changes values only, including for higher-order AD.
     """
 
     @staticmethod
-    def forward(ctx, p, g, anchor, ordinary, candidates):
-        return _compensated_softmax_residual(p, g, anchor, ordinary, candidates)
+    def forward(ctx, ordinary, candidates, indices, p, g, anchor):
+        result = ordinary.clone()
+        width = ordinary.shape[-1]
+        banks = (p, g, p, (-anchor).expand_as(p))
+        row_chunk = max(1, _WEIGHTED_REPAIR_ITEMS // width)
+        for start in range(0, indices.numel(), row_chunk):
+            ix = torch.unravel_index(indices[start:start + row_chunk],
+                                     ordinary.shape[:-1])
+            digits, finite = _product_row_digits(banks, ix, width, ordinary.device)
+            # Do not repeat the dot for every selected lane. Bound the
+            # candidate gather even for a legal axis wider than the
+            # normal work budget. Each lane adds two single products.
+            lane_chunk = max(1, _WEIGHTED_REPAIR_ITEMS // (2 * ix[0].numel()))
+            for k in range(0, width, lane_chunk):
+                rows, keys = candidates[
+                    ix + (slice(k, min(k + lane_chunk, width)),)
+                ].nonzero(as_tuple=True)
+                if rows.numel() == 0:
+                    continue
+                at_row = tuple(i[rows] for i in ix)
+                at = at_row + (keys + k,)
+                good = finite[rows]
+                terms = torch.stack((g[at], -anchor[at_row + (0,)]), -1)
+                terms = terms.masked_fill(~good[:, None], 0.)
+                residual_digits = -digits[rows]
+                _accumulate_fp32_products(residual_digits, terms, torch.ones_like(terms))
+                value = _round_fp32_radix(residual_digits, -298)
+                result[at] = torch.where(good, value, ordinary[at])
+        return result
 
     @staticmethod
     def backward(ctx, grad_output):
-        return None, None, None, grad_output, None
+        return grad_output, None, None, None, None, None
+
+    @staticmethod
+    def jvp(ctx, dordinary, _candidates, _indices, _p, _g, _anchor):
+        return dordinary
 
 
 def _repair_softmax_residual(p, g, anchor, ordinary, candidates, dim):
-    """Repair selected rows in bounded blocks, preserving axis layout."""
-    lanes = candidates.movedim(dim, -1)
-    # Keep a singleton row axis so rank-one softmax also has an index
-    # tuple; the item bank remains a view even with a nonfinal item axis.
-    ids = lanes.any(-1, keepdim=True).nonzero(as_tuple=True)
-    if ids[-1].numel() == 0:
+    """Recover selected near-mean residuals from actual stored operands."""
+    with torch.no_grad():
+        # Retain a singleton row axis for rank-one softmax. Select only
+        # on primal metadata; the numerical factors are read-only views.
+        lanes = candidates.detach().movedim(dim, -1).unsqueeze(-2)
+        indices = lanes.any(-1).reshape(-1).nonzero(as_tuple=True)[0]
+    if indices.numel() == 0:
         return ordinary
-    p = p.movedim(dim, -1).unsqueeze(-2)
-    g = g.movedim(dim, -1).unsqueeze(-2)
-    anchor = anchor.movedim(dim, -1)
-    lanes = lanes.unsqueeze(-2)
     original = ordinary.movedim(dim, -1).unsqueeze(-2)
-    result = original.clone()
-    chunk = max(1, _WEIGHTED_REPAIR_ITEMS // (2 * p.shape[-1]))
-    differentiable = torch.is_grad_enabled()
-    for start in range(0, ids[-1].numel(), chunk):
-        index = tuple(i[start:start+chunk] for i in ids)
-        pr, gr, ar = p[index], g[index], anchor[index].unsqueeze(-1)
-        before, selected = original[index], lanes[index]
-        if differentiable and before.requires_grad:
-            repaired = _CompensatedSoftmaxResidual.apply(pr, gr, ar, before, selected)
-        else:
-            repaired = _compensated_softmax_residual(pr, gr, ar, before, selected)
-        result[index] = repaired
+    result = _ExactSoftmaxResidual.apply(
+        original, lanes, indices,
+        p.detach().movedim(dim, -1).unsqueeze(-2),
+        g.detach().movedim(dim, -1).unsqueeze(-2),
+        anchor.detach().movedim(dim, -1).unsqueeze(-2))
     return result.squeeze(-2).movedim(-1, dim)
 
 
