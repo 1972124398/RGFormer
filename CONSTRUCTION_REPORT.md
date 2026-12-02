@@ -1,6 +1,32 @@
-# RGFormer 施工证据 · v4.1.170 / EC-170
+# RGFormer 施工证据 · v4.1.171 / EC-171
 
-本文件记录当前施工证据与关键历史实测。EC-170 的生产实现及 CPU 证据如下；EC-169 及更早记录保留。历史描述以现行源码为准。
+本文件记录现行施工证据及关键历史实测。EC-170 及更早记录保留；历史缓存策略描述以各轮当时实现为准。
+
+## EC-171 · Encoder 静态同集合 Attention 不等长尾块双侧距离压缩复用
+
+**状态：** 生产资源优化完成。输入基线 v4.1.170 / Git `24d756bb0265459878dfc78cd9496f582e36d2ce`，输入 ZIP SHA256 `a032a7f8ae5bd221982fe6ba9b529b4454e00b5f15f4787d292b745120a3d3e6`。本轮自主选择合法不等长分块的对称距离重复存储/计算问题；不是模型数学错误或已证明的工业学习缺陷。
+
+### 生产实现
+
+依据 DESIGN §3.3 / §8.3 / §9.2，EC-171 将 EC-170 的对称距离压缩从等长查询分块推广到末尾短块。保留原完整描述符优先策略；已缓存的普通前缀和独立完整短尾两侧都可作为反向边来源。在剩余连续空缺区间中按原顺序选择紧凑距离矩形，只保留本行及后续空缺区间的 FP32 距离，按实际长短块成本与旧贪心整距策略比较，仅严格增加已缓存查询块数时启用。未覆盖的查询块仍走原有界镜像/流式路径；超过8个原块、无增益、非静态或异源集合保留原路径。每次消费仍重建原方向 Δxyz 与真实边 mask，保持完整 key 集合、独立 Q/K/V 和 learned bias、原 query_chunk、FP32 几何、原生 autocast、Dropout/DropPath、RNG、live 坐标 VJP 及非重入 checkpoint；单集合 backing storage 预算仍为1 MiB，不新增模型参数、配置、持久状态或文件字段。实际三层 EncoderStage B=2、M=10、chunk=3、1600字节预算的原3/3/3/1查询块，EC-170 的1个完整前块+1整距+1空缺+1完整短尾（1600字节）变为两端完整+中间两紧凑矩形（1576字节），覆盖3→4块，含准备范数向量数前向194→134、含完整 residual checkpoint 重放248→134。FP32/CPU BF16 输出逐元素一致，输入/参数 VJP 与 RNG 按原容差对照通过。新增1项专项、扩展原三层专项并保留历史对照，21项定向 CPU 测试全部通过（14.099秒）。正式默认等长分块的缓存类型、预算及工作量保持 EC-170；本轮资源证据为小容量真实模块与定向几何，不承诺整网显存、吞吐或真实学习收益。目标 Windows/CUDA BF16 和全部累计待验统一完成。
+
+- `rgformer/attention.py`：`_compact_distance_span` 定位完整优先选择后的连续空缺；普通等成本块形成前缀，较短末块可以单独完整缓存。`_compact_distance_count` 用整数逐块模拟原距离贪心（包含短尾独立选择），并计算连续空缺前缀的紧凑代价 `B*实际查询长度*(key_end-start)*4`。只在覆盖严格增加时启用，保留原完整块、原预算和不超过8块的重建限制。若出现非连续空缺、无法扩展覆盖或超出块限制，沿用既有路径。
+- 紧凑矩形按实际 `[start:end] × [start:key_end]` 直接计算，不分配整行再切片。`_AttentionSuffixDistanceChunk` 保持原单 tensor 结构，其距离形状编码实际末列；`_prepared_static_chunk` 选择矩形前后的已缓存来源。`_spatial_edge_features` 从来源对应列转置读 FP32 标量距离，直接写当前原始四通道描述符的对应区间。矩形外均由既有来源完整覆盖；空缺只在缺失区间重算。两端的完整四通道描述符仍独立原样消费，镜像视图不额外占用 backing storage。方向位移和真实边 mask 仍直接计算，不复用学习型偏置、不变更 SDPA query partition。
+- 实际 B=2、M=10、Q=3 的合法短尾结构：完整前块 1020 B、完整尾块 340 B，原剩余240 B只够1整距；新中间矩形分别144 B、72 B，合计1576 B，等于精确预算阈值；1575 B只缓存一个中间矩形。仅完整尾块时，首个紧凑矩形从 key=0 开始且排除尾列，仍正确使用镜像来源。B=2、M=11、Q=4、648 B 无完整块时，原选择首距及尾距，新保存三个距离矩形（含短尾）。覆盖不增加的短尾独立选择仍保持。
+- 现有默认 B=1、M=1024/384/128、Q=128 均为等长分块，原路径不变。紧凑策略仍按覆盖而不是最小字节选择，其他合法短尾形状可能增加实际占用（预算内）与 copy 次数；1 MiB 不是整网 allocator 峰值或临时工作区上限。
+
+### 实际 CPU 功能证据
+
+Python 3.13.5 / PyTorch 2.10.0+cpu，CPU FP32/BF16，OMP/MKL threads=1。最终21项定向 unittest 通过，0失败、0错误，14.099秒，进程退出0。解释器启动的环境内置 spreadsheet warmup 警告不属于工程依赖，不影响测试结论。
+
+- `tests.observation_encoder.TestSpatialAttention.test_ragged_compact_static_distance_geometry_and_replay`：原3/3/3/1与4/4/3查询分区，完整短尾单独入选、两端完整、部分/全部紧凑、精确预算与一字节不足、仅距离与无覆盖增益回退。真实 backing storage、实际分段计算的范数向量数、宽尺度/次正规/signed zero/重合点、NaN padding/全空样本的四通道 FP32 int32 位模式及真实边 mask 与直接构造一致。独立 SpatialAttention 的直接 query-block checkpoint、原全 key、learned bias、FP32/CPU BF16、输出、VJP、RNG及异源/alias/mask/partition、live 坐标隔离对照通过。
+- 扩展 `tests.observation_encoder.TestObservationHierarchy.test_encoder_stage_mixed_static_distance_chunks_with_checkpoint`：同真实三层模块独立比较 stream、EC-167 full、EC-168 mixed、EC-169/170 mixed 和 EC-171 compact。旧路径明确关闭新紧凑策略，保留原计数和存储断言；新路径在1600 B预算下实际使用1576 B，所有4查询块缓存，范数调用前向6→4、含重放9→4，向量数194→134及248→134。原特征与参数 VJP、RNG、全空和 padding 隔离均通过；未改变 stage 权重或配置。
+- 完整 `TestSpatialAttention` 与六项定向 `TestObservationHierarchy`（mixed、compact、partial、static pair reuse、hierarchy layout reuse、live coordinates/isolation）全部实际通过；旧镜像测试显式保留 EC-169 策略，默认等长预算测试继续通过。
+
+### 未完成验收
+
+未重跑完整 `test_core`、observation_encoder 整模块、training_engine 或完整 CLI。无目标 Windows/CUDA BF16 或实际工业数据库；目标设备 norm 形状相关舍入、FTZ、原 SDPA 后端、反向、实际 CUDA copy、峰值显存及真实学习按 `DEFERRED_VALIDATION.md`、README §7 / DESIGN §11.2 统一验证。不要求用户本轮分散验证。
+
 
 ## EC-170 · Encoder 静态同集合 Attention 对称距离后缀压缩复用
 

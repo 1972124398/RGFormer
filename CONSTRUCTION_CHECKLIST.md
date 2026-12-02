@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和历史勾选状态保留；[x] 仅代表条目明确描述的既有测试范围，绝不意味着目标 GPU 或真实数据验收完成。EC-01 至 EC-169 的既有功能与专项测试保持，EC-170 追加Encoder 静态同集合 Attention 对称距离后缀压缩复用及前后向对照。专项尚待验证事项集中在 DEFERRED_VALIDATION.md，关键历史证据及最新 EC-170 记录见 CONSTRUCTION_REPORT.md。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和历史勾选状态保留；[x] 仅代表条目明确描述的既有测试范围，绝不意味着目标 GPU 或真实数据验收完成。EC-01 至 EC-170 的既有功能与专项测试保持，EC-171 追加不等长尾块双侧距离压缩复用及前后向对照。专项尚待验证事项集中在 DEFERRED_VALIDATION.md，关键历史证据及最新 EC-171 记录见 CONSTRUCTION_REPORT.md。
 
 ## P0 · 数据与基础接口
 
@@ -325,3 +325,6 @@ EC-91 整理版不取消任何未完成的验收条款。统一用户验证顺�
 
 - [x] EC-170：原等长查询块且≤8块的静态同集合对称距离后缀压缩；完整块优先、严格扩展覆盖才启用、精确预算/一字节不足、真实 storage、两级混合和仅距离、全/部分缓存、原镜像空缺回退、异源/alias/mask/partition 和 live 坐标隔离、宽/次正规/零距离、NaN padding、全空样本、原 SDPA/learned bias、FP32/CPU BF16、直接分块和 residual checkpoint、VJP/RNG；默认 M=384 原缓存1032192字节内覆盖2→3块，真实三层算例范数向量前向288→192、含重放384→192；20项定向 CPU 测试通过。
 - [ ] EC-170：目标 Windows/CUDA BF16 实际 FP32 norm 位模式、FTZ、分段读写/实际 allocator 峰值与吞吐、真实工业学习及原累计待验。
+
+- [x] EC-171：短尾原分块、两端完整及仅距离三角、严格覆盖增加、精确预算/一字节不足、真实 backing storage、紧凑/空缺及旧回退、宽/次正规/零距离、NaN padding/空样本、全 key、FP32/CPU BF16、直接分块及 residual checkpoint、输入与参数 VJP、RNG 和 live/异源身份隔离。实际三层 B=2 M=10 Q=3 范数向量194→134、含重放248→134，实际缓存1600→1576字节，21项定向 CPU 功能测试通过。
+- [ ] EC-171：目标 Windows/CUDA BF16、实际设备 FP32 norm 位模式/FTZ、双侧读写与 allocator 峰值、实际吞吐、真实工业学习和全部累计待验。

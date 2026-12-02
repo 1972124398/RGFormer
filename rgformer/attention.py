@@ -37,8 +37,9 @@ class _AttentionDistanceChunk(NamedTuple):
 
 
 class _AttentionSuffixDistanceChunk(NamedTuple):
-    # [B,Q,K-start,1]. The missing prefix is exactly covered by earlier
-    # cached rows; the diagonal block and every later column are retained.
+    # [B,Q,key_end-start,1]. Earlier cached rows cover the prefix.
+    # A separately full-cached short tail may cover the trailing columns;
+    # the diagonal and all later columns within the gap are retained.
     distance: torch.Tensor
 
 
@@ -56,8 +57,9 @@ class _AttentionMirroredChunk(NamedTuple):
     start: int
     end: int
     segments: tuple[_AttentionDistanceSegment, ...]
-    # For a compact cached block the segments cover only keys before
-    # start; its own directed suffix covers all remaining keys.
+    # For a compact cached block the segments cover the keys outside
+    # its owned rectangle: the earlier cached rows and, if present, an
+    # independently full-cached short tail. The rectangle starts at start.
     suffix: torch.Tensor | None = None
 
 
@@ -66,10 +68,10 @@ class _StaticAttentionPairs(NamedTuple):
     mask: torch.Tensor
     query_chunk: int
     # Original query partition: full descriptors, standalone distances,
-    # compact suffix distances, or holes. SDPA/dropout partition is fixed.
+    # compact distance rectangles, or holes. SDPA/dropout partition is fixed.
     chunks: tuple[_AttentionPairChunk | _AttentionDistanceChunk
                   | _AttentionSuffixDistanceChunk | None, ...]
-    # One plan in key order. Compact rows use its cached prefix; holes
+    # One plan in key order. Compact rows use its outside sources; holes
     # use the whole plan. References own no extra pair storage.
     mirror_segments: tuple[_AttentionDistanceSegment, ...] = ()
 
@@ -155,14 +157,15 @@ def _spatial_edge_features(qpos, kpos, active, key_mask, *,
         else:
             # Cached [B, key_rows, key_suffix, 1] -> [B, queries, key_rows, 1].
             # Both real-edge masks are identical after transposition.
-            # A compact row retains every later column, including this
-            # query. Legacy/full rows use the original zero offset.
+            # A compact source retains the later columns within its gap,
+            # including this query. Legacy/full rows use zero offset.
             lo = mirror.start - segment.key_start
             hi = mirror.end - segment.key_start
             dist = segment.rows[:, :, lo:hi, :].transpose(1, 2)
         features[:, :, segment.start:segment.end, 3:4].copy_(dist)
     if mirror.suffix is not None:
-        features[:, :, mirror.start:, 3:4].copy_(mirror.suffix)
+        stop = mirror.start + mirror.suffix.shape[-2]
+        features[:, :, mirror.start:stop, 3:4].copy_(mirror.suffix)
     return _AttentionPairChunk(features, pair_valid)
 
 
@@ -172,7 +175,7 @@ def _prepare_mirror_segments(chunks, count, query_chunk):
     No tensor allocation: the full-descriptor distance channel is a view
     of already budgeted storage. Consecutive holes form a single norm
     interval; each hole's replay uses the same immutable segment plan.
-    Compact cached rows also need the prefix of this plan when all rows fit.
+    Compact cached rows also need outside-rectangle sources when all rows fit.
     A fragmented plan falls back to ordinary whole-chunk norms, avoiding
     unbounded per-hole launches for legal tiny query partitions.
     """
@@ -198,28 +201,57 @@ def _prepare_mirror_segments(chunks, count, query_chunk):
     return tuple(segments)
 
 
-def _compact_distance_count(chunks, batch, count, query_chunk, remaining):
-    """Choose an upper block-triangle only when it extends cache coverage.
+def _compact_distance_span(chunks, count, query_chunk):
+    """The contiguous gap left by full-cache priority.
 
-    Restrict the new policy to equal original query blocks and at most
-    _MAX_MIRROR_SEGMENTS blocks. The first-tier choices then form a prefix,
-    and each selected lower-tier row needs only its own and later columns:
-    earlier columns are already present as reverse edges. This also bounds
-    all reconstruction plans (including when every row is cached) without
-    changing the legacy short-tail/fragmented fallback or adding launches
-    just to save a few bytes at unchanged row coverage.
+    All ordinary query blocks have equal cost, so the first tier retains
+    a prefix and may independently retain the shorter last block.
+    Only this gap needs owned distances; full rows on either side
+    already own every directed distance to it.
     """
-    if (batch <= 0 or count % query_chunk or len(chunks) > _MAX_MIRROR_SEGMENTS
+    vacant = [i for i, chunk in enumerate(chunks) if chunk is None]
+    if not vacant:
+        return None
+    first, stop = vacant[0], vacant[-1] + 1
+    if stop - first != len(vacant):
+        return None
+    return first, stop, min(stop * query_chunk, count)
+
+
+def _compact_distance_count(chunks, batch, count, query_chunk, remaining):
+    """Choose compact rectangles only when they extend cache coverage.
+
+    Retain first-tier full descriptors, including an independently
+    selected short tail. Compare against the actual legacy greedy distance
+    selection (the tail has its own cost). Within the contiguous gap,
+    select an unbroken prefix; each selected row owns only its own and
+    later columns in the gap. The rest are reverse edges of cached rows.
+    At most eight original blocks bounds reconstruction and copy launches.
+    If coverage does not increase, keep the previous two-tier policy.
+    """
+    if (batch <= 0 or len(chunks) > _MAX_MIRROR_SEGMENTS
             or len(chunks) < 2):
         return 0
-    first = sum(chunk is not None for chunk in chunks)
-    vacant = len(chunks) - first
-    legacy = min(vacant, remaining // (batch * query_chunk * count * 4))
-    if legacy == vacant:
+    span = _compact_distance_span(chunks, count, query_chunk)
+    if span is None:
+        return 0
+    first, stop, key_end = span
+    legacy = 0
+    legacy_remaining = remaining
+    for index in range(first, stop):
+        start = index * query_chunk
+        length = min(query_chunk, count - start)
+        needed = batch * length * count * 4
+        if needed <= legacy_remaining:
+            legacy_remaining -= needed
+            legacy += 1
+    if legacy == stop - first:
         return 0
     selected = 0
-    for index in range(first, len(chunks)):
-        needed = batch * query_chunk * (count - index * query_chunk) * 4
+    for index in range(first, stop):
+        start = index * query_chunk
+        length = min(query_chunk, count - start)
+        needed = batch * length * (key_end - start) * 4
         if needed > remaining:
             break
         remaining -= needed
@@ -232,11 +264,14 @@ def _prepared_static_chunk(pairs, start, end):
     index = start // pairs.query_chunk
     chunk = pairs.chunks[index]
     if isinstance(chunk, _AttentionSuffixDistanceChunk):
-        # The compact policy guarantees a cached prefix and at most eight
-        # segments. All prefix sources contain [start:end] in their own
-        # retained key suffix; this row supplies the rest directly.
-        return _AttentionMirroredChunk(
-            start, end, pairs.mirror_segments[:index], chunk.distance)
+        # The compact policy guarantees cached rows before its rectangle
+        # and any independently full-cached tail after it. Every such
+        # source contains [start:end] in its own retained key interval.
+        # Do not read the current row or the gap's remaining holes.
+        stop = start + chunk.distance.shape[-2]
+        segments = tuple(segment for segment in pairs.mirror_segments
+                         if segment.end <= start or segment.start >= stop)
+        return _AttentionMirroredChunk(start, end, segments, chunk.distance)
     if chunk is None and pairs.mirror_segments:
         return _AttentionMirroredChunk(start, end, pairs.mirror_segments)
     return chunk
@@ -250,8 +285,9 @@ def _prepare_static_attention_pairs(layout: AttentionKeyLayout, key_mask, *,
     Then use remaining budget for the FP32 distance of unfilled chunks
     (4 bytes/edge), without retaining their delta or mask. A short tail can
     fit independently at either tier. All sizes include padded edges.
-    When equal-sized blocks admit strictly more cached rows, the second
-    tier stores only the uncovered key suffix of each selected row.
+    When the original partition admits strictly more cached rows, the
+    second tier stores only the uncovered key rectangle of each selected
+    row, excluding both cached predecessors and a full-cached short tail.
     A chunk that fits neither tier rebuilds its directed descriptor,
     reusing mirrored scalar distances where the bounded plan permits.
     Live coordinates are never detached. The bound is retained tensor
@@ -284,20 +320,21 @@ def _prepare_static_attention_pairs(layout: AttentionKeyLayout, key_mask, *,
         compact_count = _compact_distance_count(
             chunks, batch, count, query_chunk, remaining)
         if compact_count:
-            first = sum(chunk is not None for chunk in chunks)
+            first, _, key_end = _compact_distance_span(chunks, count, query_chunk)
             for index in range(first, first + compact_count):
                 start = index * query_chunk
-                end = start + query_chunk
-                # Compute just the stored rectangle, not a view into a
-                # full distance row. Earlier columns are already covered.
+                end = min(start + query_chunk, count)
+                # Compute just the owned rectangle. Earlier cached rows
+                # and a possible full short tail own the excluded columns.
                 delta, pair_valid = _spatial_edge_delta(
-                    positions[:, start:end], positions[:, start:],
-                    key_mask[:, start:end], key_mask[:, start:])
+                    positions[:, start:end], positions[:, start:key_end],
+                    key_mask[:, start:end], key_mask[:, start:key_end])
                 del pair_valid
                 distance = spatial_norm(delta, keepdim=True)
                 del delta
-                chunks[index] = (_AttentionSuffixDistanceChunk(distance) if start
-                                 else _AttentionDistanceChunk(distance))
+                chunks[index] = (
+                    _AttentionSuffixDistanceChunk(distance)
+                    if start or key_end != count else _AttentionDistanceChunk(distance))
                 del distance
             # The compact plan replaces the whole second-tier selection;
             # remaining holes will reuse the same reverse-edge sources.
