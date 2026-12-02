@@ -912,3 +912,9 @@ py -3.11 diagnose.py infer --checkpoint model.pt --input scan.txt --timeout-seco
 - [ ] 目标 Windows/Python3.11/CUDA BF16，执行 `tests.training_engine.TestOptimization.test_weight_ema_same_sign_first_update_rounding`、`tests.training_engine.TestOptimization.test_weight_ema_first_update_cross_binade_real_state` 及原真实默认 EMA 多阶段网络回归；检查实际 binary64 系数、FP32 位模式、同 binade 首格点、跨 binade 邻距、奇偶中点、正负、次正规/FTZ、非连续、跨设备、整数运算和 radix 工作块、原 pack/调度/独立快照。CPU 31项相关回归已通过；目标设备条件分支未执行。
 - [ ] 实测正常/default decay 的全状态整数比较及工作区、跨 binade 近端候选实际发生率、极端普通系数与4096行精确工作块、真实整网显存/耗时及学习。本轮不承诺其余普通插值全域正确舍入、性能或学习收益；若 FTZ 发生，记录实际设备失败阶段，不降低正式精度。
 - [ ] EC-01 至 EC-151 全部原有效待验、完整 test_core / CLI、真实 TensorBoard、第三方 PLY、真实工业数据、正常 EOS、P5、默认容量及资源实测保持，按 README §7 / DESIGN §11.2 统一完成。无需用户本轮逐项验证。
+
+## EC-153 · Weight EMA 同号同指数全格点精确舍入
+
+- [ ] 目标 Windows/Python3.11/CUDA BF16，统一执行 `tests.training_engine.TestOptimization.test_weight_ema_common_binade_all_update_distances`、`tests.training_engine.TestOptimization.test_weight_ema_common_binade_real_scheduled_state` 及默认 EMA 实际网络回归。核对实际 binary64 系数、FP32 存储位模式、正负/奇偶/双向、全部同指数格点、次正规/FTZ、guard/sticky、int64 乘积与位移、非连续、跨设备及原 pack/调度/独立快照。CPU 33项相关回归通过；目标设备条件分支未执行。
+- [ ] 目标实测正常/default decay 同指数候选率、额外压缩/同步/索引数组、262144行整数算术工作区及原4096行 radix 工作区、实际整网显存/耗时。块上限不是总峰值，不宣称其余跨指数/异号普通路径全域正确舍入、性能或真实学习收益；如 FTZ 发生，记录实际阶段，不降低正式精度。
+- [ ] EC-01 至 EC-152 全部原有效待验、完整 test_core/CLI、真实 TensorBoard、第三方 PLY、真实工业数据、正常 EOS、P5、默认容量及资源实测保持，按 README §7 / DESIGN §11.2 统一完成。无需用户本轮分散验证。

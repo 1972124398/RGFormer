@@ -1,12 +1,12 @@
-RGFormer v4.1.152 / EC-152 · 施工交付记录
+RGFormer v4.1.153 / EC-153 · 施工交付记录
 
-输入包：037-e83e7a49-9629-411c-9bc0-5a75daa017ee-RGFormer_Construction_151_v4.1.151.zip
-输入 SHA256：524b5aee8c7cb668119de324b76cdb3d6cc315489a298e5d53a3306b6eff914e
-输入 Git HEAD：9162d679a6b78aca20b4be9398a0915d719adf0b
-本轮：EC-152 · Weight EMA 同号局部首次可表示更新的舍入边界恢复
-EC-152 修复正常 decay 下同号 FP32 插值的首次半间距误判：decay=.99、shadow=1、raw=1+50*2**-23，旧结果1，新结果1+2**-23；decay=.9、shadow=1、raw=1+5*2**-23，旧结果1+2**-23，新结果1。跨 binade 算例 decay=.99、shadow 位模式0x3f7ffff4、raw 0x3f800013，旧结果0x3f7ffff4、新结果0x3f7ffff5。正常系数路径对有限同号同 binade、精确修正量不超过一个格点间距的行，利用实际 binary64 较小系数的整数比与 FP32 存储尾数距离，直接判定半间距及 nearest-even 奇偶，按位恢复主端点或朝远端的相邻值。跨 binade 且原结果在主端点一相邻值内的有限同号候选，并入原近抵消/极小结果掩码，复用每块至多4096行的精确 radix 核。同 binade 正常局部修复不需要 radix 或浮点乘积；原极小路径仍可复用精确核。其余非候选、原 EC-151 特殊端点、非有限传播、正式 EMA 公式、FP32 影子原地存储、pack、调度及部署 schema 保持；不增加设备 FP64 或持久状态。新增2项专项，直接相关31项 CPU 回归全部通过（5.940秒），含真实 RGFormer 默认 EMA 多阶段冻结/解冻。目标 Windows/CUDA、FTZ、实际候选率/工作区及真实工业学习与全部累计待验统一完成。
-Linux CPU / Python 3.13.5 / PyTorch 2.10.0+cpu，OMP/MKL线程2；31项直接相关回归全部通过。
-VERSION / rgformer.__version__ 均为4.1.152。
+输入包：038-665ce107-b0f0-4c53-bcc1-2a189b3f800f-RGFormer_Construction_152_v4.1.152.zip
+输入 SHA256：a364b39124c00eea3aa2d8b88e36fa7df4272e95d5f50335d13d12eb384940b4
+输入 Git HEAD：d09ab4f3eaaa6dbff414732167d829ef0372aa3e
+本轮：EC-153 · Weight EMA 同号同指数全格点精确舍入
+EC-153 将 EC-152 的同号同 binade 首格点修复推广至全部合法更新距离。实际 decay=.99、shadow=1、raw=1+150*2**-23 时旧位模式0x3f800001，正确及新值0x3f800002；decay=.9、raw=1+15*2**-23 时旧0x3f800002、新0x3f800001。使用实际 binary64 较小系数的精确整数比、FP32 存储格点距离与两字 radix-2**30 乘积，联合整数商、guard/sticky 和最终格点奇偶，一次 nearest-even 写回正常及次正规同指数行。按需压缩并分块，每个整数算术工作块最多262144行，不对同指数已修复行再次执行原4096行精确 radix 核；跨 binade 首格点、原近抵消/极小、极端主系数、非有限传播与零对语义保留。保持正式 EMA 凸组合、FP32 原位状态、pack、调度、独立快照及部署 schema，不新增设备 FP64 或持久状态。新增2项专项，直接相关33项 CPU 测试全部通过（4.900秒），含实际 RGFormer 默认 EMA 多阶段冻结/解冻。目标 Windows/CUDA、FTZ、额外压缩/索引及实际资源、真实工业学习与全部累计待验统一完成。
+Linux CPU / Python 3.13.5 / PyTorch 2.10.0+cpu，OMP/MKL线程2；33项直接相关回归全部通过。
+VERSION / rgformer.__version__ 均为4.1.153。
 未重跑全量 test_core、完整 CLI、真实工业训练、目标 Windows/CUDA BF16 或性能验收。
 全部原有效待验及 v4.1.111 历史学习证据保留。
 详细实测、修复与边界见 CONSTRUCTION_REPORT.md、DEFERRED_VALIDATION.md。

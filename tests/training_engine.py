@@ -617,18 +617,169 @@ class TestOptimization(unittest.TestCase):
                 opt._blend_weight_ema_(a, b, decay)
             self.assertEqual(a.view(torch.int32).item(), wanted)
 
-        # Ordinary larger updates and nonfinite/opposite-sign lanes are
-        # isolated from the new first-step rule.
+        # Ordinary common-binade updates now use the exact lattice;
+        # nonfinite/opposite-sign lanes retain the native rule.
         a = torch.tensor([1.25, -1.75, 1.25, float("inf"), 1.])
         b = torch.tensor([1.75, -1.25, -0.25, 2., float("nan")])
         decay = .99
         expected = torch.where(
             (a.signbit() == b.signbit()) & torch.isfinite(a) & torch.isfinite(b),
             torch.lerp(a, b, 1-decay), a.mul(decay).add_(b, alpha=1-decay))
+        d = Fraction(decay)
+        for i in (0, 1):
+            expected[i] = self._nearest_fp32_rational(
+                d*Fraction(float(a[i]))+(1-d)*Fraction(float(b[i])))
         with patch.object(opt, "_exact_weight_ema_blend",
                           side_effect=AssertionError("ordinary lanes need no radix work")):
             opt._blend_weight_ema_(a, b, decay)
         torch.testing.assert_close(a, expected, rtol=0, atol=0, equal_nan=True)
+
+    def test_weight_ema_common_binade_all_update_distances(self):
+        from rgformer import optimization as opt
+
+        # Real old failures after the first spacing: for .99 and 150
+        # spacings the exact result is above the 1.5 midpoint; for .9
+        # and 15 it is below. Check known failures, true ties, distant
+        # updates, sign/direction, and both coefficient orientations.
+        # The independent Fraction oracle rounds the exact convex
+        # combination of the stored magnitude indices on their uniform
+        # grid, rather than duplicating the product-word implementation.
+        devices = ["cpu"] + (["cuda:0"] if torch.cuda.is_available() else [])
+        decays = (.99, .9, .999, .01, .1, .5, .75, .25,
+                  .5 + 2.**-53, .5 - 2.**-54,
+                  (1.+2.**-52)*2.**-24,
+                  1.-2.**-24, 2.**-30 + 2.**-20,
+                  2.**-29 + .125, 2.**-24 + 2.**-54)
+        for decay in decays:
+            d = Fraction(decay)
+            near, far = [], []
+            for exponent in (0, 1, 2, 127, 200, 254):
+                lo = exponent << 23
+                for base, dest in (
+                        (0, 150), (0, 250), (0, 15), (0, 25),
+                        (1, 150), (2, 5), (3, 6), (0, 1),
+                        (0x7fffff, 0), (0, 0x7fffff),
+                        (0x400000, 0x180001), (0x400001, 0x7fffff),
+                        (0x7ffffe, 0x200001), (0x123457, 0x123457)):
+                    for sign in (0, -(1 << 31)):
+                        near.append(lo + base + sign)
+                        far.append(lo + dest + sign)
+                        near.append(lo + dest + sign)
+                        far.append(lo + base + sign)
+            near = torch.tensor(near, dtype=torch.int32).view(torch.float32)
+            far = torch.tensor(far, dtype=torch.int32).view(torch.float32)
+            a, b = (near, far) if decay >= .5 else (far, near)
+            # The bit-lattice oracle also preserves negative zero from
+            # an exact nonzero negative subnormal blend rounding to 0.
+            # Python's round(Fraction) is exact nearest-even.
+            want_bits = []
+            for n, f in zip(near.view(torch.int32).tolist(),
+                            far.view(torch.int32).tolist()):
+                magnitude = round((1-min(d, 1-d))*(n & 0x7fffffff)
+                                  +min(d, 1-d)*(f & 0x7fffffff))
+                want_bits.append(magnitude + (-(1 << 31) if n < 0 else 0))
+            want = torch.tensor(want_bits, dtype=torch.int32).reshape(-1, 8).T
+            for device in devices:
+                with self.subTest(decay=decay, device=device):
+                    shadow = a.reshape(-1, 8).T.to(device).clone()
+                    raw = b.reshape(-1, 8).T.to(device).clone()
+                    original = shadow.data_ptr(), shadow.stride()
+                    batches = []
+                    kernel = opt._round_ema_lattice
+
+                    def lattice(x, y, p, k):
+                        batches.append(x.numel())
+                        return kernel(x, y, p, k)
+
+                    with patch.object(opt, "_EMA_LATTICE_CHUNK", 37), \
+                            patch.object(opt, "_round_ema_lattice", side_effect=lattice), \
+                            patch.object(opt, "_exact_weight_ema_blend",
+                                         side_effect=AssertionError("lattice needs no radix")):
+                        opt._blend_weight_ema_(shadow, raw, decay)
+                    self.assertGreater(len(batches), 1)
+                    self.assertLessEqual(max(batches), 37)
+                    self.assertTrue(torch.equal(shadow.cpu().view(torch.int32), want))
+                    self.assertTrue(torch.equal(raw.cpu().view(torch.int32),
+                                                b.reshape(-1, 8).T.view(torch.int32)))
+                    self.assertEqual((shadow.data_ptr(), shadow.stride()), original)
+
+        for decay, distance, wanted in ((.99, 150, 0x3f800002),
+                                        (.99, 250, 0x3f800003),
+                                        (.9, 15, 0x3f800001),
+                                        (.9, 25, 0x3f800002),
+                                        (.5, 3, 0x3f800002),
+                                        (.5, 5, 0x3f800002)):
+            shadow = torch.tensor(0x3f800000, dtype=torch.int32).view(torch.float32)
+            raw = torch.tensor(0x3f800000+distance,
+                               dtype=torch.int32).view(torch.float32)
+            opt._blend_weight_ema_(shadow, raw, decay)
+            self.assertEqual(shadow.view(torch.int32).item(), wanted)
+
+    def test_weight_ema_common_binade_real_scheduled_state(self):
+        from rgformer import optimization as opt
+
+        # Real scheduled WeightEMA: noncontiguous parameter, packed
+        # buffers, scalar, integer state, frozen parameter and an
+        # unchanged constant. Preserve the borrowed state storage,
+        # snapshots and raw model while rounding every update once.
+        devices = [("cpu", "cpu")]
+        if torch.cuda.is_available():
+            devices.extend((("cuda:0", "cuda:0"), ("cuda:0", "cpu"),
+                            ("cpu", "cuda:0")))
+        for decay in (.99, .9, .01, .5):
+            d = Fraction(decay)
+            near_bits = torch.tensor([0x3f800000, 0x3fc00001, 0x3f800001,
+                                      -0x40800000, -0x40400000, -0x407ffffe,
+                                      0x3f900001, 0x3f900001], dtype=torch.int32)
+            distance = torch.tensor([150, -250, 15, 150, -25, 35, 0, 345678],
+                                    dtype=torch.int32)
+            far_bits = near_bits + distance
+            near, far = near_bits.view(torch.float32), far_bits.view(torch.float32)
+            a, b = (near, far) if decay >= .5 else (far, near)
+            for raw_device, ema_device in devices:
+                with self.subTest(decay=decay, raw=raw_device, ema=ema_device):
+                    model = nn.Module()
+                    model.register_parameter("weight", nn.Parameter(
+                        a.reshape(2, 4).T.to(raw_device).clone(), requires_grad=False))
+                    model.register_buffer("aux", a[:4].to(raw_device).clone())
+                    model.register_buffer("scalar", a[1].to(raw_device).clone())
+                    model.register_buffer("integer", torch.tensor(7, device=raw_device))
+                    ema = WeightEMA(model, dict(enabled=True, device=ema_device,
+                                                decay=decay, warmup_steps=1,
+                                                update_every=2))
+                    self.assertTrue(ema.update(model, 1))
+                    initial = ema.snapshot()
+                    borrowed = ema.state_dict()
+                    pointers = {name: x.data_ptr() for name, x in borrowed.items()}
+                    with torch.no_grad():
+                        model.weight.copy_(b.reshape(2, 4).T)
+                        model.aux.copy_(b[:4])
+                        model.scalar.copy_(b[1])
+                        model.integer.fill_(9)
+                    raw = {name: x.detach().cpu().clone()
+                           for name, x in model.state_dict().items()}
+                    expected = initial
+                    for step in (2, 3, 4):
+                        with patch.object(opt, "_EMA_PACK_ELEMENTS", 6), \
+                                patch.object(opt, "_EMA_LATTICE_CHUNK", 3):
+                            self.assertEqual(ema.update(model, step), step % 2 == 0)
+                        if step % 2 == 0:
+                            expected = {name: (
+                                torch.tensor([
+                                    self._nearest_fp32_rational(
+                                        d*Fraction(float(x))+(1-d)*Fraction(float(y)))
+                                    for x, y in zip(expected[name].flatten(),
+                                                    raw[name].flatten())],
+                                    dtype=torch.float32).reshape(raw[name].shape)
+                                if raw[name].is_floating_point() else raw[name].clone())
+                                for name in raw}
+                        for name, value in borrowed.items():
+                            self.assertTrue(torch.equal(value.cpu(), expected[name]))
+                            self.assertEqual(value.data_ptr(), pointers[name])
+                            self.assertTrue(torch.equal(model.state_dict()[name].cpu(), raw[name]))
+                    self.assertTrue(torch.equal(initial["weight"], a.reshape(2, 4).T))
+                    self.assertEqual(initial["integer"].item(), 7)
+                    self.assertEqual(ema.last_update, 4)
 
     def test_weight_ema_first_update_cross_binade_real_state(self):
         from rgformer import optimization as opt
