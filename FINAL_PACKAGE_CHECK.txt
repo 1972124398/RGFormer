@@ -1,27 +1,13 @@
-RGFormer v4.1.91 / EC-91 · 恢复施工基线核验
+RGFormer v4.1.92 / EC-92 · 施工交付核验
 
-本次为恢复前整理与实际全量回归，不是 EC-92；模型及工程版本不变。
-输入包：RGFormer_Construction_91_v4.1.91_Compact.zip
-输入包 SHA256：8f3f718eeb8e16434a27db3a066202c29dec91b8d903f6c7b440f889a4a2f865
-输入精简 Git HEAD：3b85310a0fbf8854d09d15bf11d8bd009c6c26cc
-精简前原 EC-91 HEAD：2e4a9c4712c9e384c9180202eaf8b500a85c6a07
-
-整理范围：
-- 保留全部生产源码、测试、CLI、正式与诊断 YAML、技术/数据/施工规范、依赖、CI、人工样例；88 个文件逐字节一致。
-- AGENTS、README 与 PROJECT_STATUS 统一为 EC-91 接续入口；下一次实际生产施工为 EC-92。
-- CONSTRUCTION_REPORT 记录本次实际全量回归并清除已过时的下一轮建议；CONSTRUCTION_CHECKLIST 只增加实际 CPU 回归记录，不改变目标验收状态。
-- DEFERRED_VALIDATION 增加按主题导航，原待验正文完整保留；不再分轮重复验收。
-- Git 延续输入精简基线并追加一项纯整理提交，不恢复旧历史，不含真实数据库、训练输出、缓存、模型权重或临时测试日志。
-
-实际核验：
-PASS 输入 ZIP CRC、96 项 SHA256、Git clean/fsck。
-PASS VERSION / __version__ 均为 4.1.91。
-PASS 88 个受保护文件原样保留，56 个 Python 文件语法编译。
-PASS 5 组人工数据库与 6 组几何样例。
-PASS 完整 test_core：376 项，366 通过、10 跳过、0 失败、0 错误，97.858s，退出码0。
-环境：Linux / Python 3.13.5 / PyTorch 2.10.0+cpu；NumPy 2.3.5 / SciPy 1.17.0 / PyYAML 6.0.3；线程2。无 CUDA，TensorBoard 和 plyfile 未安装。
-9 项 CUDA（8 项 BF16）与 1 项 TensorBoard 跳过；宿主运行时附带警告未影响退出码。
-真实小容量链路：EC-14 workflow: updates=2 draws=4 K=5 best=False fixed={'timeout': 5} inference=timeout plates=153 JSON_F=0.0
-功能测试通过不代表正常 EOS、真实学习或目标设备通过。目标验收与全部原待验保留。
-
-交付归档再执行新 SHA256 清单、Git clean/fsck 与全新解压检查。具体实测证据见 CONSTRUCTION_REPORT.md。
+输入包：RGFormer_Construction_91_v4.1.91_ResumeReady.zip
+输入 SHA256：975773fa173b206d2f585fd555face85423100f296c3c7291ae052410a916003
+输入 Git HEAD：0864100567b51b1e80e87e48afbfaf2563421a02
+本轮：GC/CGC 动态边权首层四项 FP32 仿射和的有限近抵消与中间溢出补偿。
+正式规范与 YAML 保持原样；工程版本递增为 4.1.92。
+实际测试：相关五模块 193 项，188 通过、5 CUDA BF16 跳过，0 失败、0 错误（22.893s）；真实小容量工作流 1 项通过（16.003s）。
+合计 194 项，189 通过、5 跳过；新增专项两项含在 193 项中。
+Linux CPU / Python 3.13.5 / PyTorch 2.10.0+cpu。
+目标 CUDA/Windows、真实学习、TensorBoard、第三方 PLY 和默认容量资源仍待验；未重跑全量。
+真实小容量链路：updates=2 draws=4 K=5 best=False fixed={'timeout': 5} inference=timeout plates=150 JSON_F=0.0。
+完整性核验与实测证据分别由 SHA256SUMS.txt、CONSTRUCTION_REPORT.md 记录。

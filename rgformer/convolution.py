@@ -20,7 +20,7 @@ from .components import (MLP, fp32, fp32_geometry_tanh, gather_tokens,
                          learned_gate_sigmoid, fp32_softmax, masked_softmax, zero_invalid,
                          zero_masked_mean, fp32_weighted_sum as _weighted_message_sum,
                          _compensated_product_words, _WEIGHTED_REPAIR_ITEMS)
-from ._fp32_words import _two_sum
+from ._fp32_words import _two_sum, sum_words
 from .geometry import EPS
 from .numeric_contract import require_fp32_scalar
 from .measurement import geometry_phase
@@ -31,6 +31,80 @@ from .neighborhood import (Neighborhood, PreparedNeighborhood, ContinuousGeometr
 def _bottleneck(out_dim: int, cfg: dict) -> int:
     explicit = cfg["bottleneck_dim"]
     return explicit if explicit is not None else max(1, math.floor(out_dim * cfg["bottleneck_ratio"]))
+
+
+# Repair only strong cancellation (or intermediate overflow) of finite
+# *stored* projection terms. The three projections themselves, including
+# their optional BF16 rounding, remain exactly the prescribed projections.
+_EDGE_AFFINE_REPAIR_ITEMS = 65536
+
+
+class _EdgeAffineForward(torch.autograd.Function):
+    """Use a repaired forward value with the original additive VJP.
+
+    The four-term sum has a constant Jacobian, even when an intermediate
+    rounded sum overflows. Keep its native autograd graph (including the
+    broadcast reductions) rather than differentiating candidate selection
+    or the floating-point error compensation.
+    """
+    @staticmethod
+    def forward(ctx, ordinary, repaired):
+        return repaired
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        return grad_output, None
+
+
+def _sum_edge_affine(left, right, geometric, bias, valid=None):
+    """FP32 split-affine sum with bounded cancellation repair (§3.2).
+
+    Normal lanes retain the original association and rounding. For
+    selected finite lanes, sum four terms as two-word expansions in
+    shared binary units, then restore the physical scale. Nonfinite
+    input projections are not sanitized; rejected GC edges are not
+    repaired. The 100-exponent span bounds the compensation arithmetic,
+    not the legal range of the ordinary implementation.
+    """
+    ordinary = left + right + geometric + bias
+    with torch.no_grad():
+        largest = torch.maximum(
+            torch.maximum(left.abs(), right.abs()),
+            torch.maximum(geometric.abs(), bias.abs()))
+        selected = (torch.isfinite(largest) & (largest > 0) &
+                    ((ordinary.abs() <= largest * (2.0 ** -8)) |
+                     ~torch.isfinite(ordinary)))
+        if valid is not None:
+            selected &= valid[..., None]
+        # Broadcast views, not materialized copies of the projection banks.
+        indices = selected.reshape(-1).nonzero(as_tuple=True)[0]
+        count = indices.numel()
+        if count == 0:
+            return ordinary
+        operands = torch.broadcast_tensors(left, right, geometric, bias)
+        repaired = ordinary.detach().clone()
+        for start in range(0, count, _EDGE_AFFINE_REPAIR_ITEMS):
+            ix = torch.unravel_index(
+                indices[start:start + _EDGE_AFFINE_REPAIR_ITEMS], ordinary.shape)
+            terms = torch.stack(tuple(term[ix] for term in operands), dim=-1)
+            mantissa, exponent = torch.frexp(terms)
+            nonzero = terms != 0
+            common = exponent.masked_fill(~nonzero, -512).amax(-1)
+            shift = (exponent - common[..., None]).masked_fill(~nonzero, 0)
+            safe = (shift >= -100).all(-1)
+            # A scaled significand has at most 24 binary places.
+            # The restricted exponent span keeps its lowest bit in
+            # the normal range of these working units.
+            units = torch.ldexp(mantissa, shift.clamp_min(-100))
+            high, low = sum_words(units, torch.zeros_like(units))
+            value = high + low
+            outer = common.clamp(-126, 126)
+            recovered = torch.ldexp(torch.ldexp(value, common - outer), outer)
+            # If the span is outside the repair contract or the actual
+            # result is not representable, retain the original behavior.
+            repaired[ix] = torch.where(safe & torch.isfinite(recovered),
+                                       recovered, ordinary[ix])
+    return _EdgeAffineForward.apply(ordinary, repaired)
 
 
 class DynamicEdgeMLP(nn.Module):
@@ -66,8 +140,9 @@ class DynamicEdgeMLP(nn.Module):
         w3 = first.weight[:, 2*self.dim:]
         geometric = F.linear(eta, w3)
         with fp32(eta):
-            first_value = (left.float() + right.float() +
-                           geometric[:, None].float() + first.bias.float())
+            first_value = _sum_edge_affine(
+                left.float(), right.float(), geometric[:, None].float(),
+                first.bias.float(), valid)
         return self.mlp.after_first(first_value, valid=valid).squeeze(-1)
 
 

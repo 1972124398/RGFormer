@@ -1,6 +1,29 @@
-# RGFormer 施工证据 · v4.1.91 / EC-91
+# RGFormer 施工证据 · v4.1.92 / EC-92
 
-本文件是当前有效施工证据与关键历史实测的集中记录，不是从 EC-01 开始逐轮累加的完整日志。原始 EC-91 ZIP 保存完整 91 轮施工报告及旧 Git 历史。本次恢复整理不重新实现功能、不提高版本；实际新执行的回归证据如下，旧轮次记录仅作历史参考。
+本文件是当前有效施工证据与关键历史实测的集中记录，不是从 EC-01 开始逐轮累加的完整日志。原始 EC-91 ZIP 保存完整 91 轮施工报告及旧 Git 历史。EC-92 实际生产修复及其验证如下；v4.1.91 恢复基线全量回归与旧轮次关键实测作为历史证据。
+
+## EC-92 · GC/CGC 动态边权首层四项 FP32 仿射和补偿
+
+输入包 `RGFormer_Construction_91_v4.1.91_ResumeReady.zip`，SHA256 `975773fa173b206d2f585fd555face85423100f296c3c7291ae052410a916003`，Git HEAD `0864100567b51b1e80e87e48afbfaf2563421a02`。本轮依据 DESIGN §3.2 / §3.5 的动态第一层等价分解与 FP32 关键归约要求；未更改正式技术、数据、施工方案、YAML 或模型参数布局。
+
+**复现及实际生产整改。** 原 `DynamicEdgeMLP.from_projections` 顺序执行四项 FP32 加法，可能在相消前舍入低位、或发生中间溢出而丢失可表示结果。原实际模块算例 `(2^24,1,-2^24,0)` 得到 0 而数学值为 1；`(1,2^-25,-1,0)` 得到 0；`(2^127,2^127,-2^127,0)` 得到 inf，真实结果为 `2^127`。新增共享 `_sum_edge_affine`：原投影及原加法图保留；有限强近抵消或中间非有限候选以每块最多 65536 项执行公共二进制单位两字补偿，单次恢复物理 FP32 值，保留原广播 VJP 和高阶梯度；GC 无效边不修复，原掩码仍负责清零；真实非有限及不能表示的结果不清洗。原普通非候选路径不变；未引入额外参数或 FP64 网络计算。真实 GC/CGC 同坐标不同特征专项中，第一 query 的有效 logits 由原 `[0,0]` 恢复为 `[0,1]`，CGC 聚合由 0.5 恢复至约 0.731059（FP32），GC 含 EPS 归一化聚合由约 0.4999995 恢复至约 0.593845；独立公式验证实际边权梯度。
+
+**实际验证。** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu；无 CUDA。新增两项专项均通过（0.828s）：2053 个有界精确参考行、分块、正常与非有限路径、被掩码行、范围外回退、CPU 可表示次正规残差、广播/高阶 VJP、真实动态 MLP 中间溢出及几何梯度；真实 GC/CGC FP32/BF16、两种 chunk 与非重入 checkpoint，核对独立输出与学习型边权梯度。
+
+```text
+python -m unittest -v tests.geometry_convolution tests.observation_encoder tests.dual_memory tests.incremental_decoder tests.set_supervision
+Ran 193 tests in 22.893s
+OK (skipped=5)
+
+python -m unittest -v tests.full_workflow
+EC-14 workflow: updates=2 draws=4 K=5 best=False fixed={'timeout': 5} inference=timeout plates=150 JSON_F=0.0
+Ran 1 test in 16.003s
+OK
+```
+
+两组共 194 项（189 通过、5 CUDA BF16 跳过、0 失败、0 错误）；新增两项已经包含于相关回归，不重复累计。相关五个跳过项为 Convolutions、ObservationHierarchy、DualMemoryIntegration、IncrementalIntegration 和 RealSampleSupervision 的 CUDA BF16 用例。宿主 spreadsheet runtime 启动警告未影响 unittest 退出码。未重跑全量 test_core；历史 v4.1.91 全量记录保持。小容量真实工作流完成 2 次 update、4 次 draw，固定评价 K=5 全 timeout、独立推理 timeout、已 ADD 150 块、未生成 best；这是训练、保存、加载及失败导出/评分链路通过，不是实际学习/正常 EOS 通过，ADD 数也不是固定上限。
+
+**边界与待验。** 候选采用有限项且原和绝对值不超过最大项的 2^-8，或原和非有限；非零项指数跨度大于 100 保留原值，恢复非有限也保留原值。两字方法不承诺任意四项正确舍入，不逆转投影本身合法 BF16/FP32 舍入及范围损失。默认容量候选比例、设备同步、索引与工作区资源及真实性能未测；目标设备 FTZ、CUDA BF16、真实数据学习等统一登记 `DEFERRED_VALIDATION.md`，旧待验均保留。
 
 ## 恢复施工基线实测（v4.1.91，不计入 EC）
 

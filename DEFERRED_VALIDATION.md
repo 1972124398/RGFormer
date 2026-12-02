@@ -1,6 +1,6 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.91 / EC-91。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.92 / EC-92。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
@@ -540,3 +540,9 @@ py -3.11 diagnose.py infer --checkpoint model.pt --input scan.txt --timeout-seco
 - 目标 Windows/Python 3.11/PyTorch 2.10.0 cu128/RTX 50 随最终 P0–P5、test_core 与 README §7 执行 `tests.training_engine.TestOptimization.test_finite_norm_clipping_preserves_tiny_coefficient_products`、`test_small_global_gradient_norm_recovers_squared_reduction`。测试包含真实 CUDA 可用时的实际分支；核对多元素与跨参数组 L2、正常及异常 FP32 范数、极小/超范围配置阈值、非零次正规系数、FP64 临时范数及单次写回、真实非有限、实际累积反向、FP32 AdamW 参数/矩和 raw/EMA 保存加载、CPU/GPU FTZ。此轮未在目标设备执行。
 - 依 EC-16/README §7 实测普通路径新增的主机元素计数与标量判定；异常路径逐参数 FP64 临时范数、全局归约、host 同步和逐参数双精度乘法/回写在默认容量下的额外时间与峰值（单参数最大临时大小，不承诺固定小块上限）。风险带不是任意混合尺度归约的精确保证；不恢复已经由实际累积或 FP32 平均丢失的梯度，不改变 native AdamW 自身精度或范围边界，不宣称学习或加速收益。
 - Linux CPU / Python 3.13.5 / PyTorch 2.10.0+cpu，直接相关 24 项：23 通过、1 目标 CUDA BF16 跳过、0 失败、0 错误（16.929s）。 未重跑全量 test_core 或完整 CLI 工作流。EC-01 至 EC-90 原累计待验全部保留；实际 Windows/CUDA、TensorBoard、第三方 PLY、真实数据库学习/正常 EOS 和默认容量资源集中验证。当前无需用户分散验证。
+
+## EC-92 · GC/CGC 动态边权首层四项 FP32 仿射和
+
+- 目标 Windows/Python 3.11/PyTorch 2.10.0 cu128、RTX 50：统一运行 `tests.geometry_convolution.TestConvolutions.test_dynamic_affine_finite_cancellation_and_native_vjp` 与 `test_dynamic_affine_residual_reaches_real_gc_and_cgc`（两个完整 unittest 方法），以及相关模块和正式 `test_core`。核查普通及共享组、GC 无效边、CGC 全对、FP32/BF16 投影、相消/有限溢出恢复、真实非有限、带掩码及广播的原生 VJP、高阶反向、checkpoint；另实测目标设备次正规数/FTZ、范围边界及实际训练稳定性。本轮无 CUDA，目标分支未执行。
+- 按 EC-16/README §7 在默认容量下记录实际 GC/CGC 动态第一层的候选比例、`nonzero` 设备同步、候选索引/恢复值和临时块的显存及时间；分块限制补偿工作张量为每次最多 65536 个候选，不代表整个前向或索引张量的总资源有固定上限。比较普通、频繁相消、有限宽范围与真实训练。无实际目标数据不得宣称性能、收敛或学习质量改善。
+- 本次选取有限且普通结果的绝对值不超过最大项的 2^-8，或普通求和已非有限的候选；非零项二进制指数跨度不超过 100 才修复，恢复非有限时沿用原值。候选区和两字归约不是任意 FP32 四项正确舍入保证，不修复投影本身已经舍入、溢出或下溢的值，也不改变 BF16/FP32 投影规范。跨度之外和非候选区保留普通求和；真实非有限仍沿原行为传播。CPU 有限算例及网络前后向实测见 CONSTRUCTION_REPORT.md。原 EC-01 至 EC-91 累计待验全部有效，统一实测即可。
