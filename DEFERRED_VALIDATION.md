@@ -1,10 +1,10 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.125 / EC-125。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.126 / EC-126。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-本轮仅新增 EC-125 的 CPU 定向证据，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
+本轮仅新增 EC-126 的 CPU 定向证据，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -747,3 +747,9 @@ py -3.11 diagnose.py infer --checkpoint model.pt --input scan.txt --timeout-seco
 - 当前 Linux CPU 新增2项通过、直接相关79项（78通过、1目标CUDA跳过、0失败/错误）。目标 Windows/Python3.11/NumPy 执行 `py -3.11 -m unittest -v tests.inference_exports tests.geometry_metrics tests.fixed_evaluation`，重点核对 `TestPLYGeometry.test_complete_corner_cancellation_survives_ply_export`、`test_vertex_range_recovery_and_true_overflow`。验证实际 PLY 中面/实体顶点、完整尺寸的精确半因子、符号、分块/索引/着色、次正规舍入及真实超范围拒绝。继续执行第三方 PLY 读回与统一 `test_core`。
 - DESIGN §10.2：普通 float64 顶点路径保持；仅选中近抵消、有效次正规或非有限中间坐标，使用原中心、旋转和完整尺寸一次舍入的二进制整数归约。EC-124 评价原语仅抽取共用，不改变评分规则及原候选。非候选普通舍入、double 绝对坐标本身不能区分的顶点、源参数精度及真正超范围仍受原表示边界限制。本轮没有对几何作拟合、平移、裁剪或网格修改。
 - 在真实工业旋转、尺寸和板数分布下实测选中候选比例、4096板导出块的临时掩码/索引、Python 整数归约、CPU RSS 与导出时延；本轮未测性能，不承诺加速。目标 Windows/CUDA BF16、真实工业学习与正常 EOS、默认容量、真实 TensorBoard/第三方 PLY、EC-113 未完成联合回归、全部原有效待验均保留，按 README §7 / DESIGN §11.2 统一执行。无需用户本轮独立验证。
+
+## EC-126 · CPU float64 三轴次正规欧氏距离一次舍入
+
+- 当前 Linux CPU 新增2项通过、直接相关81项（80通过、1目标CUDA跳过、0失败/错误）。目标 Windows/Python3.11/NumPy 执行 `py -3.11 -m unittest -v tests.geometry_metrics tests.fixed_evaluation tests.inference_exports`，重点核对 `TestSurfaceMetrics.test_tiny_three_axis_norm_rounds_once_in_surface_scoring`、`test_tiny_reference_diameter_rounds_once_with_block_pruning`；确认极小范数的两种舍入方向、最低正规 binade、普通及零轴路径、真实中面命中及参考直径、保守剪枝和分块。统一执行 `test_core`。
+- DESIGN §7.1：只针对原范数正且小于 2×float64 tiny、三轴均非零的候选，从实际存储分量的最小次正规整数单位平方和一次舍入，不改变正式几何距离、参考直径、容差及积分定义。非候选普通舍入、已舍入坐标/半尺寸、源参数和不可表示数值保持原数值边界；不宣称全域正确舍入。
+- 在真实板数/尺寸/旋转分布和正式评价配置下测普通候选扫描、极小候选整数归约、临时数组、CPU RSS 和评价耗时；本轮未测性能。极端次正规量不是实际学习质量证据。目标 Windows/CUDA BF16、真实工业学习/正常 EOS、默认容量、真实 TensorBoard/第三方 PLY、EC-113 未完成联合回归及全部旧待验保持，按 README §7 / DESIGN §11.2 统一执行。无需用户本轮独立验证。

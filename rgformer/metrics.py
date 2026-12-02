@@ -203,8 +203,47 @@ def _distance_sum(distances):
 
 
 def _norm3(v):
-    # Hypot avoids unnecessary squared-distance overflow/underflow.
-    return np.hypot(np.hypot(v[..., 0], v[..., 1]), v[..., 2])
+    """Euclidean norm of stored float64 coordinates, with tiny-range recovery.
+
+    Nested hypot protects the ordinary path from squared-distance range
+    failures, but its intermediate two-axis norm is itself rounded. Near
+    the subnormal range that rounding can change a three-axis distance by
+    a whole representable unit, in either direction. Recover only tiny
+    three-nonzero-axis candidates; a zero axis requires just one hypot.
+
+    Every finite binary64 component in the candidate range is an integer
+    multiple of 2**-1074. Sum their integer squares before taking the
+    square root, then round once to the nearest representable quantum.
+    No coordinate rescaling, geometric tolerance or new approximation is
+    introduced. The ordinary vectorized path and its range errors remain.
+    """
+    ordinary = np.hypot(np.hypot(v[..., 0], v[..., 1]), v[..., 2])
+    # Include the lowest normal binade, whose spacing is still the
+    # subnormal quantum. At the upper endpoint a rounded candidate may
+    # reach 2**53 quanta, which is also exactly convertible to float64.
+    tiny = np.finfo(np.float64).tiny
+    candidates = (ordinary > 0.) & (ordinary < 2. * tiny)
+    if not np.any(candidates):
+        return ordinary
+    candidates &= (v != 0.).all(axis=-1)
+    if not np.any(candidates):
+        return ordinary
+    # All candidate magnitudes are below 2*tiny. With the sign removed,
+    # the binary64 bit pattern is their exact integer count of minimum
+    # subnormal units (including the lowest normal binade).
+    counts = np.abs(v[candidates]).view(np.uint64)
+    recovered = np.empty(len(counts), dtype=np.float64)
+    for i, row in enumerate(counts):
+        square = sum(int(x)**2 for x in row)
+        whole = math.isqrt(square)
+        # The exact halfway test is (whole + 1/2)**2. Since square is
+        # integral, ties cannot occur; square - whole**2 > whole is
+        # equivalent to rounding up. Conversion to float is exact here.
+        rounded = whole + (square - whole**2 > whole)
+        recovered[i] = math.ldexp(float(rounded), -1074)
+    result = np.array(ordinary, copy=True)
+    result[candidates] = recovered
+    return result[()] if result.ndim == 0 else result
 
 
 def _corner_block_diameter(left_centers, left_offsets,

@@ -153,6 +153,85 @@ def _exact_stored_projection(center, point, source_frame, target_center, target_
 
 class TestSurfaceMetrics(unittest.TestCase):
 
+
+    def test_tiny_three_axis_norm_rounds_once_in_surface_scoring(self):
+        from decimal import Decimal, localcontext, ROUND_HALF_EVEN
+        from itertools import product
+        from rgformer import metrics
+
+        unit = float(np.nextafter(0., 1.))
+        # Integer-unit Decimal oracle, independent of nested hypot and the
+        # production isqrt/midpoint implementation. Cover both rounding
+        # directions, signs, and values near the lowest normal binade.
+        triples = list(product(range(1, 9), repeat=3))
+        rng = np.random.default_rng(126)
+        triples.extend(map(tuple, rng.integers(1, 2**52, size=(128, 3)).tolist()))
+        triples.extend([(2**52, 1, 1), (2**52-1, 2**51, 2**50)])
+        rows = np.asarray(triples, dtype=np.float64) * unit
+        rows[::2, 1] *= -1.
+        with localcontext() as context:
+            context.prec = 100
+            expected = np.array([
+                int(Decimal(sum(int(x)**2 for x in row)).sqrt()
+                    .to_integral_value(rounding=ROUND_HALF_EVEN)) * unit
+                for row in triples], dtype=np.float64)
+        self.assertTrue(np.all(expected < 2. * np.finfo(np.float64).tiny))
+        actual = metrics._norm3(rows)
+        np.testing.assert_array_equal(actual, expected)
+        self.assertEqual(metrics._norm3(np.array([unit, -unit, unit])), 2*unit)
+        self.assertEqual(metrics._norm3(np.array([2*unit]*3)), 3*unit)
+        # Mixed input must leave ordinary distances and zero-axis paths
+        # unchanged and support the empty block and scalar cases.
+        mixed = np.array([[3., 4., 12.], [unit, unit, 0.],
+                          [0., 0., 0.], [unit, unit, unit]])
+        original = np.hypot(np.hypot(mixed[:, 0], mixed[:, 1]), mixed[:, 2])
+        np.testing.assert_array_equal(metrics._norm3(mixed)[:3], original[:3])
+        self.assertEqual(metrics._norm3(mixed)[3], 2*unit)
+        self.assertEqual(metrics._norm3(np.empty((0, 3))).shape, (0,))
+
+        # Midpoint of a normal-sized prediction lies beyond BOTH faces
+        # of a normal-sized reference and its plane by exactly unit.
+        # Earlier center/face compensation supplies the three residuals;
+        # the old nested norm reports unit and incorrectly counts a hit.
+        cfg = rules(surface_grid_size=1, surface_tolerance_ratio=unit,
+                    volume_iou=False)
+        for sign in (1., -1.):
+            pred = geometry(board((sign*.5, sign*.5, sign*unit),
+                                  (.25, .25, .25)))
+            ref = geometry(board((-sign*unit, -sign*unit, 0.),
+                                 (1., 1., .25)))
+            for chunks in (SMALL, GeometryChunks(1024, 64, 64)):
+                with self.subTest(sign=sign, chunks=chunks):
+                    scored = evaluate_geometry(pred, ref, cfg, chunks=chunks)
+                    self.assertEqual(scored["surface_tolerance"], unit)
+                    self.assertEqual(scored["Q"], 0.)
+                    self.assertEqual(scored["C"], 0.)
+
+    def test_tiny_reference_diameter_rounds_once_with_block_pruning(self):
+        from rgformer import metrics
+
+        unit = float(np.nextafter(0., 1.))
+        # The maximum corner difference is exactly (2,2,2) quanta;
+        # sqrt(12) is strictly between 3 and 3.5, so it rounds to 3.
+        # Each half dimension is exactly representable, isolating the
+        # shared norm defect from half-size and transform rounding.
+        first = board((0., 0., 0.), (2*unit, 2*unit, 2*unit))
+        second = board((0., 0., 2*unit), (2*unit, 2*unit, 2*unit))
+        ref = geometry(first, second)
+        cfg = rules(surface_grid_size=1, surface_tolerance_ratio=1.,
+                    volume_iou=False)
+        actual = evaluate_geometry(ref, ref, cfg, chunks=SMALL)
+        self.assertEqual(actual["reference_diameter"], 3*unit)
+        self.assertEqual(actual["surface_tolerance"], 3*unit)
+        self.assertEqual(actual["F"], 1.)
+        # More than 64 corners forces the actual bounded triangular
+        # search; repeated plates do not change the true maximum.
+        repeated = geometry(*([second, first]*10))
+        plates = metrics._PlateSet.read(repeated, reference=True)
+        for chunk in (2, 7, 32, 128):
+            with self.subTest(chunk=chunk):
+                self.assertEqual(metrics._reference_diameter(plates, chunk), 3*unit)
+
     def test_wide_exponent_compensation_preserves_subnormal_surface_gap(self):
         from fractions import Fraction
         from rgformer import metrics
