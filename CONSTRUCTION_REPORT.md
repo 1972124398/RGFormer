@@ -1,6 +1,36 @@
-# RGFormer 施工证据 · v4.1.95 / EC-95
+# RGFormer 施工证据 · v4.1.96 / EC-96
 
-本文件是当前有效施工证据与关键历史实测的集中记录，不是从 EC-01 开始逐轮累加的完整日志。原始 EC-91 ZIP 保存完整 91 轮施工报告及旧 Git 历史。EC-95 实际生产优化及其验证如下；v4.1.91 恢复基线全量回归与旧轮次关键实测作为历史证据。
+本文件是当前有效施工证据与关键历史实测的集中记录，不是从 EC-01 开始逐轮累加的完整日志。原始 EC-91 ZIP 保存完整 91 轮施工报告及旧 Git 历史。EC-96 实际生产优化及其验证如下；v4.1.91 恢复基线全量回归与旧轮次关键实测作为历史证据。
+
+## EC-96 · Weight EMA 有界状态打包与元数据预检
+
+输入包 `RGFormer_Construction_95_v4.1.95.zip`，SHA256 `8f38fa33a6281041bc9c55a3598e9cabd407efc9b8c3161ce411d8678cc0a5bc`，Git HEAD `fafae01f8a941b5fd856007548dc92d1b5bdd6b3`。依据 DESIGN §8.3 的 FP32 Weight EMA、更新频率与状态规则、§8.5 权重语义、§11.2 实际性能及整体施工方案阶段 B。正式设计、数据规范、施工方案、YAML、模型架构、训练损失及 AdamW 算法不修改。
+
+**实际问题。** 原 WeightEMA 每个浮点状态单独调用 `_blend_weight_ema_`，EC-90 的有限/符号检查、候选筛选及 `nonzero` 动态压缩逐状态执行。实际按正式 config 构造网络并执行头部初始化得到 33,642,375 个参数元素、4177 个浮点状态张量（最大单张量262144元素，3645个张量不超过4096元素）。默认 EMA 每次成功 update 均执行平滑；逐状态算子调用及候选压缩对大量小张量具有显著开销。目标 CUDA 同步代价仍须实测。
+
+**生产整改。** 在 `rgformer/optimization.py` 新增 `_blend_ema_pack_` 及有界 pack 组织：按现有 state_dict 顺序，在同源设备 FP32 条目中最多聚合262144个元素且128个张量，暂时 flatten/cat raw 和独立 shadow，整个 pack 调用原 `_blend_weight_ema_`，再拆分并 `copy_` 回各自原 shadow。跨设备时同源 raw pack 合并传输；单条组、超组元素上限、空张量和非 FP32 源保持直接计算/转换。每条原 shadow 对象、存储、布局、shape/dtype 独立保持，无持久全模型 flat 副本，不修改 raw 或模型参数。原逐元素同号 lerp、异号凸组合、EC-90 精确候选修复及65536候选补偿分块原样保留。非浮点 buffer、warmup、decay=0 仍为直接复制，未调度 update 不读取/修改状态，全局步编号保持。状态 key 和 shape 在任何写入前预检；不承诺资源异常时全量事务回滚。
+
+**实际新旧生产 EMA 性能对照。** 在同一进程加载 EC-95 的完整原 `optimization.py` 与 EC-96 现行模块；CPU 两线程，torch.manual_seed(96)，分别从正式 smoke.yaml 和 config.yaml 构造真实 RGFormer，h0=0.02 初始化，使用各自 EMA decay，device=cpu、warmup=0、update_every=1。两个 EMA 实例从同一个初始化后的模型构造；每轮给实际 raw 参数增加同一组 `torch.randn_like(p)*1e-4` 有限扰动，非梯度学习实验。首次更新记录实际 `_repair_ema_cancellation` 调用次数，比较全部状态；其后5次交替执行新旧实际 update，取各自墙钟中位数，第6次后再比较全部状态。两配置首次和末次所有 shadow 张量 torch.equal 均成立。
+
+| 容量 | 浮点状态张量 | EC-95候选压缩调用 | EC-96候选压缩调用 | EC-95 EMA ms | EC-96 EMA ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| smoke | 1387 | 1387 | 11 | 118.15 | 32.67 |
+| 默认正式 | 4177 | 4177 | 180 | 601.16 | 331.37 |
+
+计数记录的是生产候选修复例程调用（每次含候选 `nonzero`），不等于目标 CUDA kernel 数或实际物理同步数量。时间不包括网络前后向、AdamW、文件、评价或真实学习；CPU 环境实际局部结果，不承诺训练整体/目标设备同幅加速。两个 pack 上限由本次工程选择（单个 flat pack 最大1MiB FP32，源/目标设备转换、cat、reshape 与数值补偿另有临时张量），不是 EMA 整体显存上限。
+
+**实际验证。** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，CUDA available=False。新增 `test_weight_ema_bounded_packs_preserve_state_and_repair` 强制较小组上限及两项补偿块，真实观察打包数量、元素/张量上限、源设备与 dtype；覆盖标量、非连续参数、非浮点和浮点 buffer、超组/空/FP64源、非有限值、独立有理数相消参考、per-state 原路径对照、未调度步、原对象和 storage、raw未改及独立快照；CUDA可用时含同/跨设备和混合源设备分支。新增 `test_weight_ema_shape_mismatch_preflight_keeps_shadow` 验证实际状态形状不合法时在写入前拒绝，原 shadow 与步数不变。保留所有 EC-90、EC-91 及实际冻结/解冻、AdamW、真实多阶段更新测试。单独 TestOptimization 16项通过（1.425s）。
+
+```text
+python -m unittest -v tests.training_engine tests.fixed_evaluation tests.checkpoint_files tests.training_cli tests.performance_diagnostics tests.full_workflow
+Ran 57 tests in 55.959s
+OK (skipped=4)
+EC-14 workflow: updates=2 draws=4 K=5 best=False fixed={'timeout': 5} inference=timeout plates=155 JSON_F=0.0
+```
+
+相关六模块共57项（53通过、4跳过、0失败、0错误），专项已含于总数，未重跑全量 test_core。跳过：真实训练CUDA BF16、正式训练评价CUDA BF16、实际CUDA诊断、真实TensorBoard事件读回（未安装）。宿主 spreadsheet runtime 启动警告与项目无关，未影响 unittest。真实小容量完整闭环2次 update、4次 draw，固定评价K=5全timeout，独立推理timeout、已ADD155块，未产生best，JSON F=0。仅证明功能及状态链路，不代表正常EOS或真实学习，ADD数不构成固定上限。
+
+**待验边界。** 当前 CPU 两种容量的普通状态精确一致、实际专项相消/范围测试通过；打包可能改变原生 kernel 布局，不能保证跨设备或所有输入下最后舍入位一致。目标 CUDA/CPU 跨设备实际传输、候选密度、FTZ、kernel调度和同步、显存峰值、端到端训练仍待统一测量。没有修改 EMA 数学规则、全局节奏、存储精度或正式配置；所有历史待验保留，见 DEFERRED_VALIDATION.md。
 
 ## EC-95 · 容量感知空间均衡采样
 

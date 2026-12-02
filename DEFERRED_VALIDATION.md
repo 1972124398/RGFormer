@@ -1,6 +1,6 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.95 / EC-95。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.96 / EC-96。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
@@ -563,3 +563,9 @@ py -3.11 diagnose.py infer --checkpoint model.pt --input scan.txt --timeout-seco
 - 目标 Windows/Python 3.11/PyTorch 2.10.0 cu128/RTX 50：统一执行 `tests.foundation_data.TestSampling`（包含新增 `test_over_capacity_selects_only_needed_grid_runs`、`test_over_capacity_compaction_preserves_ties_duplicates_and_singletons`），及相关编码、双记忆、监督/训练和生成/评价模块，最终执行正式 `test_core`。检查 CUDA 同设备局部 Generator 的固定抽样、全网格/所选网格单点快速路径、不规则连续点段、近距离精算、真实重复记录及源索引、随机补足、非有限 padding 隔离和模型随机源不消费；不可要求 CPU 与 CUDA 随机排列跨设备逐位一致。
 - 使用原诊断入口在实际扫描规模与正式容量下测量 CPU worker 读取/采样等待、GPU 层级锚点选择及显存。EC-95 仍对全部有效点进行网格键与稳定排序；仅在网格过容量时避免未抽中网格的代表点距离和精算。`nonzero`/`repeat_interleave` 的动态形状、所选点段及索引可能带来额外设备同步或工作区，不能从 CPU 合成扫描推断目标 GPU 速度。CPU 计时为同输入新旧代码的交替七次中位数；不包括 TXT/JSON 读入、完整编码、DataLoader 预取或正式训练。网格不足容量仍需要全部代表点和补足人口；小容量或集中分布不承诺净收益，个别早期重复计时有噪声或变慢。
 - 不改正式模型、网格公式、FP32 最近点精算、稳定排序、局部随机源及数据身份；无新增缓存、数据库扫描、重抽、去重或过滤。真实大规模数据库、学习质量、正常 EOS 和全部既有目标环境待验仍保留。
+
+## EC-96 · Weight EMA 有界状态打包
+
+- 目标 Windows/Python 3.11/PyTorch 2.10.0 cu128/RTX 50：执行 `tests.training_engine.TestOptimization`（新增 `test_weight_ema_bounded_packs_preserve_state_and_repair`、`test_weight_ema_shape_mismatch_preflight_keeps_shadow`），及 `tests.training_engine`、`tests.fixed_evaluation`、`tests.checkpoint_files`、`tests.training_cli`、`tests.performance_diagnostics`、`tests.full_workflow`，统一最终 `test_core`。覆盖 CUDA raw/CUDA EMA、CUDA raw/CPU EMA、CPU raw/CUDA EMA、混合源设备缓冲；检查不替换 shadow 对象/存储/shape、不修改 raw、调度/warmup/冻结/非浮点 buffer、独立 CPU 快照及 checkpoint/正式评价 raw/EMA 事务。新增专项已包含 CUDA 可用时执行的真实设备分支，当前无 CUDA，尚未执行。原 EC-90 有理数参考、相消/范围边界、真实非有限和 FTZ 待验保持；需对照相同后端逐张量旧路径，打包改变 kernel 布局，普通路径最后舍入位不保证跨布局/设备全域一致。
+- 正式默认配置实际构造 33,642,375 个浮点状态元素、4177 个浮点状态张量。CPU 对照首次更新的 `_repair_ema_cancellation` 实际调用 4177→180（smoke 1387→11）；其调用中包含 `nonzero`，这不是目标 CUDA kernel 或物理同步的实测数量。使用 `diagnose.py train` 的 `train.weight_ema` 及实际训练窗口测量默认容量、CPU/CUDA EMA 的设备传输、候选密度、GPU allocator 峰值和耗时。打包上限每组 262144 个 FP32 元素与128个张量，两组上限属于工程内部资源选择；各个平坦 pack 最大1 MiB，另有 cat/reshape/跨设备转换、原逐元素候选及补偿工作区；不是全部 EMA 临时峰值上限。大于元素上限、其他 dtype、空张量及单张量组继续直接更新，补偿仍按原65536候选块执行。实际速度与显存均须目标实测。
+- 新旧 CPU 性能对照只运行 EMA：真实两种容量模型，确定性小幅参数变化，首次调用计数，其余5次交替计时中位数，首次及第6次全部 shadow 值一致。不是完整训练或真实学习测试。形状/键预检拒绝变更，不承诺运行异常后的全 EMA 事务回滚；既有失败训练语义不变。所有历史目标环境、真实学习、正常 EOS、正式性能待验继续有效。

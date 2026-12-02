@@ -395,6 +395,38 @@ def _blend_weight_ema_(shadow: torch.Tensor, source: torch.Tensor, decay: float)
     shadow.copy_(torch.where(use_delta, interpolated, direct))
 
 
+# Batch small independent FP32 states to amortize launch/compaction
+# overhead. Bound the *additional* packed scratch, not the size of a
+# legal individual state tensor or the total model. Larger states use
+# the existing direct path. The compensation chunk limit is independent.
+_EMA_PACK_ELEMENTS = 262144
+_EMA_PACK_TENSORS = 128
+
+
+def _blend_ema_pack_(pairs, decay):
+    """Run the existing elementwise blend once on a bounded FP32 pack.
+
+    Each pair is (owned shadow, borrowed raw). Packing is temporary:
+    neither shadow objects nor their storage/layout are replaced. All
+    lanes still use the original EC-90 coefficient and product repair.
+    No reduction or numerical decision is shared between state entries.
+    """
+    if len(pairs) == 1:
+        shadow, source = pairs[0]
+        _blend_weight_ema_(shadow, source.to(device=shadow.device,
+                                             dtype=torch.float32), decay)
+        return
+    # All raw entries in a pack are FP32 on the same source device.
+    # This also coalesces their transfer when EMA is on another device.
+    shadow_pack = torch.cat([shadow.reshape(-1) for shadow, _ in pairs])
+    source_pack = torch.cat([source.reshape(-1) for _, source in pairs]).to(
+        device=shadow_pack.device, dtype=torch.float32)
+    _blend_weight_ema_(shadow_pack, source_pack, decay)
+    sizes = [shadow.numel() for shadow, _ in pairs]
+    for (shadow, _), updated in zip(pairs, shadow_pack.split(sizes)):
+        shadow.copy_(updated.reshape(shadow.shape))
+
+
 class WeightEMA:
     """Independent run-wide FP32 shadow state, not the network's Geometry EMA.
 
@@ -439,14 +471,45 @@ class WeightEMA:
             raw = model.state_dict()
             if raw.keys() != self._state.keys():
                 raise RuntimeError("model state structure changed within the run")
+            # Verify state metadata before any writes. Warmup, integer
+            # buffers and decay=0 retain their original copy semantics.
             for name, shadow in self._state.items():
-                source = raw[name].detach()
-                if source.shape != shadow.shape:
+                if raw[name].shape != shadow.shape:
                     raise RuntimeError(f"model state shape changed: {name}")
-                if copy_raw or not shadow.is_floating_point() or self.decay == 0.0:
-                    shadow.copy_(source)
-                else:
-                    source = source.to(device=shadow.device, dtype=torch.float32)
-                    _blend_weight_ema_(shadow, source, self.decay)
+            if copy_raw or self.decay == 0.0:
+                for name, shadow in self._state.items():
+                    shadow.copy_(raw[name].detach())
+            else:
+                pairs, elements, source_device = [], 0, None
+
+                def flush():
+                    nonlocal elements, source_device
+                    if pairs:
+                        _blend_ema_pack_(pairs, self.decay)
+                        pairs.clear()
+                    elements, source_device = 0, None
+
+                for name, shadow in self._state.items():
+                    source = raw[name].detach()
+                    size = shadow.numel()
+                    if not shadow.is_floating_point():
+                        flush()
+                        shadow.copy_(source)
+                    elif (source.dtype != torch.float32 or
+                          size > _EMA_PACK_ELEMENTS or size == 0):
+                        # Retain conversion/layout semantics for uncommon
+                        # dtypes and individual states above the pack bound.
+                        flush()
+                        _blend_weight_ema_(shadow, source.to(
+                            device=shadow.device, dtype=torch.float32), self.decay)
+                    else:
+                        if (source.device != source_device or
+                                elements + size > _EMA_PACK_ELEMENTS or
+                                len(pairs) == _EMA_PACK_TENSORS):
+                            flush()
+                        source_device = source.device
+                        pairs.append((shadow, source))
+                        elements += size
+                flush()
         self.last_update = global_update
         return scheduled

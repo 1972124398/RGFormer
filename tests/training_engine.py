@@ -531,6 +531,142 @@ class TestOptimization(unittest.TestCase):
         _blend_weight_ema_(a, b, decay)
         torch.testing.assert_close(a, expected, rtol=0, atol=0)
 
+    def test_weight_ema_bounded_packs_preserve_state_and_repair(self):
+        from rgformer import optimization as opt
+
+        # The actual state update, including small tensors, scalar and
+        # strided entries, floating/integer buffers, large/empty fallback,
+        # nonfinite lanes and FP64 source conversion. Force small pack
+        # limits to exercise both the element and entry-count boundaries.
+        devices = [("cpu", "cpu")]
+        if torch.cuda.is_available():
+            devices.extend((("cuda:0", "cuda:0"), ("cuda:0", "cpu"),
+                            ("cpu", "cuda:0")))
+        decay = .999
+        before = torch.tensor([.001, -.001, .7, -.25, 0., -0.])
+        after = torch.tensor([-.999, .999, .7001, -.24, 1., -1.])
+        exact = self._exact_ema_reference(before, after, decay)
+        for raw_device, ema_device in devices:
+            with self.subTest(raw_device=raw_device, ema_device=ema_device):
+                m = nn.Module()
+                replacements = {}
+
+                def add(name, a, b, parameter=False, device=raw_device):
+                    initial = a.to(device).clone()
+                    if parameter:
+                        m.register_parameter(name, nn.Parameter(initial,
+                                                               requires_grad=False))
+                    else:
+                        m.register_buffer(name, initial)
+                    replacements[name] = b.to(device).clone()
+
+                # Six scalar entries hit the entry-count bound even
+                # though the combined element count is very small.
+                for i in range(6):
+                    add(f"scalar_{i}", before[i % 6], after[i % 6], True)
+                for i in range(8):
+                    add(f"strided_{i}", before.reshape(2, 3).T,
+                        after.reshape(2, 3).T, True)
+                add("oversized", before.repeat(5), after.repeat(5), True)
+                add("float_buffer", before, after)
+                add("integer", torch.tensor([7, 8]), torch.tensor([9, 10]))
+                add("nonfinite", torch.tensor([float("inf"), 1., float("nan"), 2.]),
+                    torch.tensor([3., float("nan"), 1., -2.]))
+                add("double_source", before.double(), after.double())
+                add("empty", torch.empty(0), torch.empty(0))
+                add("tail", before, after)
+                if torch.cuda.is_available() and raw_device != "cpu":
+                    add("cpu_buffer", before, after, device="cpu")
+                    add("gpu_buffer", before, after)
+                elif ema_device != "cpu":
+                    add("gpu_buffer", before, after, device="cuda:0")
+                    add("cpu_buffer", before, after)
+
+                ema = WeightEMA(m, dict(enabled=True, device=ema_device,
+                                        decay=decay, warmup_steps=0,
+                                        update_every=2))
+                borrowed = ema.state_dict()
+                pointers = {name: value.data_ptr() for name, value in borrowed.items()}
+                initial = ema.snapshot()
+                expected = {}
+                with torch.no_grad():
+                    for name, value in m.state_dict().items():
+                        value.copy_(replacements[name])
+                        result = borrowed[name].clone()
+                        if result.is_floating_point():
+                            # Independent per-entry EC-90 path reference
+                            # plus exact rational check for cancelled lanes.
+                            opt._blend_weight_ema_(result, value.to(
+                                device=result.device, dtype=torch.float32), decay)
+                        else:
+                            result.copy_(value)
+                        expected[name] = result
+                self.assertFalse(ema.update(m, 1))
+                for name, value in ema.state_dict().items():
+                    torch.testing.assert_close(value.cpu(), initial[name],
+                                               rtol=0, atol=0, equal_nan=True)
+                packed = []
+                original_blend = opt._blend_ema_pack_
+
+                def record_pack(pairs, coefficient):
+                    packed.append((len(pairs), sum(a.numel() for a, _ in pairs),
+                                   {b.device for _, b in pairs},
+                                   {b.dtype for _, b in pairs}))
+                    return original_blend(pairs, coefficient)
+
+                with (patch.object(opt, "_EMA_PACK_ELEMENTS", 17),
+                      patch.object(opt, "_EMA_PACK_TENSORS", 3),
+                      patch.object(opt, "_EMA_REPAIR_CHUNK", 2),
+                      patch.object(opt, "_blend_ema_pack_", side_effect=record_pack)):
+                    self.assertTrue(ema.update(m, 2))
+                self.assertGreater(len(packed), 1)
+                self.assertTrue(any(n == 3 for n, _, _, _ in packed))
+                self.assertTrue(any(n == 2 and size == 12 for n, size, _, _ in packed))
+                for n, size, source_devices, dtypes in packed:
+                    self.assertLessEqual(n, 3)
+                    self.assertLessEqual(size, 17)
+                    self.assertEqual(len(source_devices), 1)
+                    self.assertEqual(dtypes, {torch.float32})
+
+                # Check every shadow object, its original storage and
+                # shape/dtype, exact per-entry comparison, independent
+                # original snapshot and raw state not mutated by packing.
+                for name, value in ema.state_dict().items():
+                    self.assertIs(value, borrowed[name])
+                    self.assertEqual(value.data_ptr(), pointers[name])
+                    self.assertFalse(value.requires_grad)
+                    torch.testing.assert_close(value, expected[name], rtol=0, atol=0,
+                                               equal_nan=True)
+                    torch.testing.assert_close(m.state_dict()[name], replacements[name],
+                                               rtol=0, atol=0, equal_nan=True)
+                torch.testing.assert_close(ema.state_dict()["float_buffer"][:2].cpu(),
+                                           exact[:2], rtol=0, atol=0)
+                torch.testing.assert_close(ema.state_dict()["strided_0"].T.flatten()[:2].cpu(),
+                                           exact[:2], rtol=0, atol=0)
+                torch.testing.assert_close(initial["float_buffer"], before,
+                                           rtol=0, atol=0)
+                snap = ema.snapshot()
+                snap["float_buffer"].zero_()
+                torch.testing.assert_close(ema.state_dict()["float_buffer"],
+                                           expected["float_buffer"], rtol=0, atol=0)
+                self.assertEqual(ema.last_update, 2)
+
+    def test_weight_ema_shape_mismatch_preflight_keeps_shadow(self):
+        m = SixModules()
+        ema = WeightEMA(m, dict(enabled=True, device="cpu", decay=.999,
+                                warmup_steps=0, update_every=1))
+        original = ema.snapshot()
+        with torch.no_grad():
+            m.stem.weight.fill_(4.)
+            m.floating.fill_(5.)
+            # Same name, changed shape after the floating buffer.
+            m._buffers["integer"] = torch.tensor([1, 2])
+        with self.assertRaisesRegex(RuntimeError, "model state shape changed"):
+            ema.update(m, 1)
+        self.assertEqual(ema.last_update, 0)
+        for name, value in ema.state_dict().items():
+            torch.testing.assert_close(value, original[name], atol=0, rtol=0)
+
     def test_metrics_equal_per_sample_and_rng_seed(self):
         stats = WindowMetrics()
         for v in [1., 4., 10.]:

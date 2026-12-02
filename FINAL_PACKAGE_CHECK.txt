@@ -1,13 +1,13 @@
-RGFormer v4.1.95 / EC-95 · 施工交付核验
+RGFormer v4.1.96 / EC-96 · 施工交付核验
 
-输入包：RGFormer_Construction_94_v4.1.94.zip
-输入 SHA256：c994259cc56bb1c93ea662482f738e3066199f960fa584f495f0fdef31a2646a
-输入 Git HEAD：cdcee4d57a1b5484f528e4e9ccd39d31fb1e04d3
-本轮：统一空间均衡采样超容量提前抽取网格及所选点段代表计算，单点快速路径。
-正式规范及 YAML 不变；工程版本递增为 4.1.95。
-实际功能测试：相关九模块 174 项，167 通过、7 CUDA BF16 跳过、0 失败、0 错误（63.062s）。
-240组新旧生产采样精确对照，5组合成扫描性能对照，均输出一致；当前 CPU 实测，不代表目标 GPU/真实训练性能。
+输入包：RGFormer_Construction_95_v4.1.95.zip
+输入 SHA256：8f38fa33a6281041bc9c55a3598e9cabd407efc9b8c3161ce411d8678cc0a5bc
+输入 Git HEAD：fafae01f8a941b5fd856007548dc92d1b5bdd6b3
+本轮：Weight EMA 有界状态打包、原数值补偿复用及形状预检。
+正式规范及 YAML 不变；工程版本递增为 4.1.96。
+实际功能测试：相关六模块 57 项，53 通过、4 跳过（3 CUDA/1 TensorBoard）、0 失败、0 错误（55.959s）。
+两容量真实网络 EMA CPU 对照：候选调用1387→11、4177→180；首次与第6次全部状态一致。局部性能实测，不代表目标 GPU 或完整训练速度。
 Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，无 CUDA。
-实际小容量链路：EC-14 workflow: updates=2 draws=4 K=5 best=False fixed={'timeout': 5} inference=timeout plates=153 JSON_F=0.0
-未重跑全量 test_core；目标 Windows/CUDA、真实训练/正常 EOS、TensorBoard、第三方 PLY、数据加载和默认容量资源仍待验证。
+实际小容量链路：EC-14 workflow: updates=2 draws=4 K=5 best=False fixed={'timeout': 5} inference=timeout plates=155 JSON_F=0.0
+未重跑全量 test_core；目标 Windows/CUDA、跨设备 EMA、真实学习/正常 EOS、TensorBoard、第三方 PLY 与默认容量资源仍待验证。
 完整性核验及实际功能证据分别由 SHA256SUMS.txt、CONSTRUCTION_REPORT.md 记录。
