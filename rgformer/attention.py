@@ -159,14 +159,19 @@ def _spatial_edge_features(qpos, kpos, active, key_mask, *,
             # Both real-edge masks are identical after transposition.
             # A compact source retains the later columns within its gap,
             # including this query. Legacy/full rows use zero offset.
-            lo = mirror.start - segment.key_start
-            hi = mirror.end - segment.key_start
-            dist = segment.rows[:, :, lo:hi, :].transpose(1, 2)
+            dist = _reverse_distance(segment, mirror.start, mirror.end)
         features[:, :, segment.start:segment.end, 3:4].copy_(dist)
     if mirror.suffix is not None:
         stop = mirror.start + mirror.suffix.shape[-2]
         features[:, :, mirror.start:stop, 3:4].copy_(mirror.suffix)
     return _AttentionPairChunk(features, pair_valid)
+
+
+def _reverse_distance(segment, start, end):
+    """A view of a cached reverse edge, with its actual key-column origin."""
+    lo = start - segment.key_start
+    hi = end - segment.key_start
+    return segment.rows[:, :, lo:hi, :].transpose(1, 2)
 
 
 def _prepare_mirror_segments(chunks, count, query_chunk):
@@ -199,6 +204,48 @@ def _prepare_mirror_segments(chunks, count, query_chunk):
         if len(segments) > _MAX_MIRROR_SEGMENTS:
             return ()
     return tuple(segments)
+
+
+def _preparation_mirror(chunks, count, query_chunk, start, end):
+    """Reverse-edge sources available BEFORE creating a new dense row.
+
+    The current slot is still vacant. Earlier full/distance rows (and a
+    full short tail built during tier one) own the reverse distances.
+    Coalesce the remaining key intervals, including the diagonal block.
+    This is a construction-local plan, not an additional retained cache.
+    Bound the work even for legal tiny query partitions.
+    """
+    if len(chunks) > _MAX_MIRROR_SEGMENTS:
+        return None
+    segments = _prepare_mirror_segments(chunks, count, query_chunk)
+    if not any(segment.rows is not None for segment in segments):
+        return None
+    return _AttentionMirroredChunk(start, end, segments)
+
+
+def _prepare_dense_distance(positions, key_mask, start, end, mirror):
+    """Independent contiguous scalar row; avoid delta work on reverse edges."""
+    qpos = positions[:, start:end]
+    active = key_mask[:, start:end]
+    if mirror is None:
+        delta, valid = _spatial_edge_delta(qpos, positions, active, key_mask)
+        del valid
+        return spatial_norm(delta, keepdim=True)
+    distance = positions.new_empty((positions.shape[0], end - start,
+                                    positions.shape[1], 1))
+    for segment in mirror.segments:
+        lo, hi = segment.start, segment.end
+        if segment.rows is None:
+            delta, valid = _spatial_edge_delta(
+                qpos, positions[:, lo:hi], active, key_mask[:, lo:hi])
+            del valid
+            dist = spatial_norm(delta, keepdim=True)
+            del delta
+        else:
+            dist = _reverse_distance(segment, start, end)
+        distance[:, :, lo:hi].copy_(dist)
+        del dist
+    return distance
 
 
 def _compact_distance_span(chunks, count, query_chunk):
@@ -288,6 +335,8 @@ def _prepare_static_attention_pairs(layout: AttentionKeyLayout, key_mask, *,
     When the original partition admits strictly more cached rows, the
     second tier stores only the uncovered key rectangle of each selected
     row, excluding both cached predecessors and a full-cached short tail.
+    Dense cached rows also reuse reverse distances already available
+    during construction, without changing their storage or selection.
     A chunk that fits neither tier rebuilds its directed descriptor,
     reusing mirrored scalar distances where the bounded plan permits.
     Live coordinates are never detached. The bound is retained tensor
@@ -303,20 +352,22 @@ def _prepare_static_attention_pairs(layout: AttentionKeyLayout, key_mask, *,
         return None
     remaining = _STATIC_ATTENTION_PAIR_BYTES
     chunks: list[_AttentionPairChunk | _AttentionDistanceChunk
-                 | _AttentionSuffixDistanceChunk | None] = []
+                 | _AttentionSuffixDistanceChunk | None] = [
+                     None] * ((count + query_chunk - 1) // query_chunk)
     with fp32(positions):
         # Preserve the full-cache priority, including the original tail
         # rule, before spending any bytes on the lower-cost fallback.
-        for start in range(0, count, query_chunk):
+        for index, start in enumerate(range(0, count, query_chunk)):
             length = min(query_chunk, count - start)
             bytes_needed = batch * length * count * 17
             if bytes_needed <= remaining:
-                chunks.append(_spatial_edge_features(
-                    positions[:, start:start + length], positions,
-                    key_mask[:, start:start + length], key_mask))
+                end = start + length
+                mirror = _preparation_mirror(chunks, count, query_chunk, start, end)
+                args = (positions[:, start:end], positions,
+                        key_mask[:, start:end], key_mask)
+                chunks[index] = (_spatial_edge_features(*args) if mirror is None
+                                 else _spatial_edge_features(*args, mirror=mirror))
                 remaining -= bytes_needed
-            else:
-                chunks.append(None)
         compact_count = _compact_distance_count(
             chunks, batch, count, query_chunk, remaining)
         if compact_count:
@@ -348,15 +399,13 @@ def _prepare_static_attention_pairs(layout: AttentionKeyLayout, key_mask, *,
             bytes_needed = batch * length * count * 4
             if bytes_needed > remaining:
                 continue
-            # Only calculate the norm; never build a four-channel cat
-            # and retain a view of it (which would keep all four words).
-            delta, pair_valid = _spatial_edge_delta(
-                positions[:, start:start + length], positions,
-                key_mask[:, start:start + length], key_mask)
-            del pair_valid
+            # Store exactly one FP32 word per edge. Reuse available
+            # reverse rows, including a full-cached short tail, and form
+            # displacements only in the missing key intervals.
+            end = start + length
+            mirror = _preparation_mirror(chunks, count, query_chunk, start, end)
             chunks[index] = _AttentionDistanceChunk(
-                spatial_norm(delta, keepdim=True))
-            del delta
+                _prepare_dense_distance(positions, key_mask, start, end, mirror))
             remaining -= bytes_needed
     if not any(chunk is not None for chunk in chunks):
         return None

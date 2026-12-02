@@ -1,6 +1,41 @@
-# RGFormer 施工证据 · v4.1.171 / EC-171
+# RGFormer 施工证据 · v4.1.172 / EC-172
 
-本文件记录现行施工证据及关键历史实测。EC-170 及更早记录保留；历史缓存策略描述以各轮当时实现为准。
+本文件记录现行施工证据及关键历史实测。EC-171 及更早记录保留；历史缓存策略描述以各轮当时实现为准。
+
+## EC-172 · Encoder 静态同集合 Attention 缓存构建阶段反向边距离复用
+
+**状态：** 生产资源优化完成。输入基线 v4.1.171 / Git `113832fb02b55a17bb7adc74b79a7a4091fb7333`，输入 ZIP SHA256 `cf48185284434f090f8e84857d662b2acd737505a4f20087224bb5ca98e35ac8`。本轮自主选择缓存构建阶段仍存在的反向边重复计算问题；不是模型数学错误或已证实的工业学习缺陷。
+
+### 生产实现
+
+依据 DESIGN §3.3 / §8.3 / §9.2，EC-172 将 EC-169–171 的静态同集合反向边距离复用前移到完整描述符及普通 FP32 距离缓存的构建阶段。缓存构建按原两级优先级、预算和 query_chunk 选择同样的槽位；在不超过8个原查询块时，已建立的完整或普通距离行（包括独立完整短尾）为后续块提供反向距离视图，缺失区间才调用原稳定 spatial_norm。完整块仍按原方向生成 Δxyz 及真实边 mask，普通距离块仅对缺失区间构造位移，直接写入独立连续 FP32 距离张量。无来源、超过8块、live 坐标、异源集合保留原有路径，EC-171 紧凑矩形和消费策略不变。不新增模型参数、持久状态、配置或文件字段，不修改学习型 bias、独立 Q/K/V、全 key SDPA、原生 autocast、Dropout/DropPath、checkpoint 和跨步梯度。单集合 backing storage 预算仍为1 MiB，新增路径不改变缓存类型、覆盖或实际保留字节。真实三层 EncoderStage B=2、M=10、Q=3 下，全完整缓存的前向及含重放范数向量均200→128（3400 B）；EC-171 紧凑策略134→128（1576 B），原普通混合策略前向194→164、含重放248→218（1600 B）。默认 Fine 的实际静态几何缓存构建 B=1、M=1024、Q=128、1 MiB 普通距离两行，范数向量262144→245760，缓存字节不变。FP32/CPU BF16 前向、梯度、RNG、真实 backing storage 和极端坐标的 FP32 位模式对照通过。直接相关22项 CPU 测试全部通过（12.124秒，0失败、0错误）；目标 Windows/CUDA BF16、真实数据与全部旧待验统一完成。
+
+- `rgformer/attention.py`：抽取共享反向距离读取 `_reverse_distance`；新增构建局部 `_preparation_mirror`，基于当前尚未填充的槽位和原查询区间生成镜像计划，复用原有 `_prepare_mirror_segments` 的连续空缺合并及至多8块边界。首块及无来源时仍为原直接计算，计划不作为新增缓存持久化。
+- `_prepare_dense_distance`：普通距离行保持独立连续 `[B,Q,K,1]` FP32 backing storage；只对没有反向来源的 key 区间构造原方向位移并调用原 `spatial_norm`，其他区间从已建完整/距离行的对应列转置复制。完整描述符走原 `_spatial_edge_features` 镜像路径，始终独立重建有向位移和真实边 mask，不复用方向向量或 learned bias。
+- `_prepare_static_attention_pairs`：按原分块预置空槽，完整优先选择和二级/紧凑策略均保持；前一轮的紧凑矩形本身不再额外拆分。本轮不变更缓存分配预算或消费路径，新增反向视图仅在准备时使用，静态坐标资格保持。
+- 实际局部对照（相同输入、模型与预算）：
+
+| 场景 | 原准备/前向范数向量数 | 新准备/前向范数向量数 | 保留字节 |
+| --- | ---: | ---: | ---: |
+| 三层 EncoderStage 全完整，B=2 M=10 Q=3 | 200 | 128 | 3400 |
+| 三层 EncoderStage EC-171 紧凑短尾 | 134 | 128 | 1576 |
+| 三层 EncoderStage 普通混合 | 194 | 164 | 1600 |
+| 默认 Fine 几何构建 B=1 M=1024 Q=128（非整网） | 262144 | 245760 | 1048576 |
+
+普通混合含 checkpoint 重放由248→218，其余前两个三层场景全部缓存，重放不再计算范数。全完整缓存中的跨块方向距离不再重复求范数，块内仍按原矩形计算。分段读取、FP32 norm 张量形状变化及 copy 启动有额外成本，实际 CUDA 位模式、allocator 峰值和吞吐须实测；计数下降不等于整体耗时或显存按同比例下降。
+
+### 实际 CPU 功能证据
+
+Python 3.13.5 / PyTorch 2.10.0+cpu（CUDA unavailable），OMP/MKL threads=1。首轮3项定向测试通过（1.623秒）；最终22项相关 unittest 全部通过（12.124秒，退出0，无失败或错误）。环境内置 spreadsheet warmup 提示与工程无关，不影响测试执行。
+
+- 新增 `tests.observation_encoder.TestSpatialAttention.test_dense_cache_preparation_reuses_reverse_edges_without_storage_change`：完整/普通/紧凑缓存及短尾、>8块回退、真实 backing storage、默认 Fine 局部容量，原与新独立对照；有限宽尺度、次正规、signed zero、重复点、NaN padding、全空样本；FP32 描述符逐位及真实边 mask 一致。
+- 扩展 `tests.observation_encoder.TestObservationHierarchy.test_encoder_stage_mixed_static_distance_chunks_with_checkpoint`：实际三层 EncoderStage 增加 EC-171 原策略与新策略显式对照，以及全完整缓存组；保持原测试输出/VJP/RNG、全部参数梯度、前后向 norm 计数、槽位及预算断言。原 compact 阶段回归同步更新实际准备工作量，保留原覆盖比较。
+- 最终回归：`python -m unittest -v tests.observation_encoder.TestSpatialAttention tests.observation_encoder.TestObservationHierarchy.test_encoder_stage_compact_static_distance_suffix_with_checkpoint tests.observation_encoder.TestObservationHierarchy.test_encoder_stage_mixed_static_distance_chunks_with_checkpoint tests.observation_encoder.TestObservationHierarchy.test_encoder_stage_partial_attention_pairs_with_checkpoint tests.observation_encoder.TestObservationHierarchy.test_encoder_static_attention_pair_geometry_reuse tests.observation_encoder.TestObservationHierarchy.test_encoder_attention_layout_reuse_real_hierarchy tests.observation_encoder.TestObservationHierarchy.test_encoder_attention_layout_live_coordinates_and_isolation`。
+
+### 未完成验收
+
+本轮未重跑完整 `test_core`、observation_encoder 整模块、training_engine 或完整训练部署 CLI；无目标 Windows/CUDA BF16 和真实工业数据。设备 norm/FTZ、实际缓存构建资源、整网性能与真实学习及先前全部有效待验，继续记录在 DEFERRED_VALIDATION.md，按 README §7 / DESIGN §11.2 统一验证。不要求用户本轮分散验证。
+
 
 ## EC-171 · Encoder 静态同集合 Attention 不等长尾块双侧距离压缩复用
 
