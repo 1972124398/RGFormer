@@ -1,6 +1,46 @@
-# RGFormer 施工证据 · v4.1.155 / EC-155
+# RGFormer 施工证据 · v4.1.156 / EC-156
 
-本文件集中记录当前施工证据与关键历史实测。EC-155 的生产实现及 CPU 证据如下，EC-154 及更早记录保留；历史算法描述以现行源码为准。
+本文件集中记录当前施工证据与关键历史实测。EC-156 的生产实现及 CPU 证据如下，EC-155 及更早记录保留；历史算法描述以现行源码为准。
+
+## EC-156 · Weight EMA 大状态全链路有界分块
+
+**状态：** 正式生产源码整改完成，直接相关 CPU 功能回归通过。依据 DESIGN §8.3 的 FP32 Weight EMA 状态及资源契约。本轮自主选择上一轮全区间精确舍入之后尚未限制的完整状态分类与设备转换工作量。输入 Git `8707f3abffeb1a0cdbe5f378a78d10911391db7b`，输入 ZIP SHA256 `8b910f68fc1b90803a7425269829130df8d1e9583b370a93db39ced252365120`。
+
+**生产修复。** EC-156 将 Weight EMA 的分类掩码、候选索引、原生浮点中间量及跨设备/异精度 raw 转换纳入独立的 262144 元素外层工作块；原同指数/局部跨指数/精确 radix 工作块保持不变。连续状态使用一维视图分片，非连续状态沿逻辑维递归 narrow，不复制完整状态、不替换 shadow 存储。有限输入仍按实际 binary64 decay 和存储 FP32 端点执行原精确舍入，保留非有限传播、符号零、warmup、更新频率、整数 buffer、pack 和独立快照语义。默认网络 33642375 参数，没有单个状态超过外层上限，因此不声称默认容量提速。实际合法扩宽构造 decoder.ffn.hidden_dim=2048 含18个524288元素状态，共9437184元素；真实首层 gate.weight 的单次外层工作范围524288→262144（两个块），合成 raw 扰动下与原未分块数值内核逐位一致。新增2项 CPU 功能测试，直接相关39项全部通过（8.891秒），含实际默认 EMA 多阶段冻结/解冻。目标 Windows/CUDA、跨设备传输、FTZ、分块同步与实际峰值/吞吐、真实工业训练和全部累计待验统一完成。
+
+### 生产实现及功能边界
+
+- `rgformer/optimization.py`：将原完整状态数值函数提取为 `_blend_weight_ema_tile_`，保留其原舍入、候选筛选和原生非有限/零对计算；外层 `_blend_weight_ema_` 在相同形状、独立 shadow/raw 状态上按 `_EMA_STATE_CHUNK=262144` 迭代。合法浮点状态大小不受该限额限制。
+- `_ema_state_tiles` 对双连续张量取匹配的平坦 view 分片；对任意非连续布局沿非单例逻辑维 narrow，必要时递归拆分大 slab。每次递归减少维度长度，保持逻辑坐标及 shadow 原始存储，不整体 flatten 复制；标量与空张量单独保留正常语义。
+- 直接大状态及异精度 raw 不再预先整体 `.to()`；在 tile 内先转换到 shadow 设备/FP32，再调用原核。单个小状态或既有小状态 pack 的数值和调度不变，多状态 pack 自身仍有旧元素与张量数上限。转换临时引用在下一 tile 前释放。无设备 FP64 数值运算、持久临时状态、新配置或网络参数。
+- 限制的是完整状态分类和转换的单次元素数，不是所有 allocator、跨设备传输 staging、持久权重、完整训练或整网显存。分块不是加速保证；大状态会增加多次候选压缩、kernel 启动及设备同步。原地 EMA 更新失败仍由训练引擎终止，不新增重试/回滚功能。
+
+### 实际生产场景及数值证据
+
+Linux CPU / Python 3.13.5 / PyTorch 2.10.0+cpu（Torch CPU 线程2）。
+
+| 实际构造 | 参数总数 | 大于262144元素的浮点状态数 | 相关证据 |
+| --- | ---: | ---: | --- |
+| 正式默认结构 | 33,642,375 | 0 | 原 pack/工作范围已不超过外层上限，无新增外层拆分 |
+| 诊断合法扩宽 decoder.ffn.hidden_dim=2048 | 38,373,255 | 18 | 这些状态均524288元素，合计9,437,184元素 |
+
+取扩宽模型 `decoder.layers.0.ffn.gate.weight`（2048×256），以实际初始化权重及合成 raw `shadow*1.001+1e-6` 为输入。旧未分块数值核处理524288行；新函数记录为262144、262144两块，FP32 存储位模式全部一致。仅为真实模型形状和实际代码的局部对照，非真实工业训练或显存实测。
+
+新增 `test_weight_ema_outer_tiles_preserve_exact_and_native_lanes` 和 `test_weight_ema_large_state_tiled_transfer_and_schedule`。前者以小块强制覆盖正常/极端 decay、同异号、宽指数、细网格抵消、次正规、真零、非有限、独立 Fraction、连续与递归非连续视图、短尾及原位写回；后者使用实际 WeightEMA 对浮点参数、异精度浮点 buffer、标量、空/整数 buffer 做 warmup、计划更新、跳过、状态身份和快照检查。CUDA 存在时包含跨设备分支，本次未执行。
+
+### 实际功能证据
+
+```text
+python -m unittest -v tests.training_engine.TestOptimization tests.training_engine.TestTrainingEngine.test_real_default_decay_frozen_then_unfrozen_ema
+Ran 39 tests in 8.891s
+OK
+```
+
+39通过、0失败、0错误、0跳过；新增2项单独运行0.238秒通过。上述回归包含实际小容量 RGFormer 默认 EMA 多阶段冻结/解冻训练、EC-147–155 的全部原直接相关舍入测试。解释器启动出现无关 spreadsheet runtime 警告，unittest 退出0，工程不依赖该运行时。
+
+### 累计待验
+
+未执行目标 Windows/CUDA BF16、跨设备 tile 传输及 FTZ、真实宽结构峰值/吞吐和同步分析、全量 test_core、完整 CLI、真实工业数据训练。目标默认容量无本轮外层额外拆分，实际吞吐仍须统一测量。EC-01 至 EC-155 全部有效待验、P5 及 v4.1.111 历史学习证据保留。正式技术/数据/施工规范与配置保持原字节。
 
 ## EC-155 · Weight EMA 异号全区间精确舍入
 

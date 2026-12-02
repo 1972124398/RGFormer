@@ -581,8 +581,8 @@ def _repair_ema_lattice(near_bits, far_bits, result_bits, mask, fraction,
         out[index] = kernel(near[index], far[index], numerator, shift)
 
 
-@torch.no_grad()
-def _blend_weight_ema_(shadow: torch.Tensor, source: torch.Tensor, decay: float) -> None:
+def _blend_weight_ema_tile_(shadow: torch.Tensor, source: torch.Tensor,
+                            decay: float) -> None:
     """FP32 convex update from stored endpoints and binary64 decay.
 
     Preserve native nonfinite propagation and signed-zero pairs.
@@ -654,6 +654,70 @@ def _blend_weight_ema_(shadow: torch.Tensor, source: torch.Tensor, decay: float)
     shadow.copy_(result)
 
 
+# Bound classification, candidate indices, native intermediates and
+# source conversion as well as the integer arithmetic itself. This is a
+# per-state work limit, independent of packing and the smaller radix
+# and cross-lattice blocks. A state can have any legal shape/size.
+_EMA_STATE_CHUNK = 262144
+
+
+def _ema_state_tiles(shadow, source):
+    """Yield matching writable/borrowed views, without a full reshape copy.
+
+    The common contiguous case takes flat slices, including a short tail.
+    For non-contiguous states split along a logical dimension, so a
+    transposed or strided shadow is written through its original storage.
+    A large single slab is split again; every recursion reduces a
+    non-singleton dimension. No tensor data is inspected on the host.
+    """
+    if shadow.numel() <= _EMA_STATE_CHUNK:
+        yield shadow, source
+        return
+    if shadow.is_contiguous() and source.is_contiguous():
+        a, b = shadow.view(-1), source.view(-1)
+        for start in range(0, a.numel(), _EMA_STATE_CHUNK):
+            yield a[start:start + _EMA_STATE_CHUNK], b[start:start + _EMA_STATE_CHUNK]
+        return
+
+    # Pick the largest dimension to maximize the number of whole
+    # slabs per tile. Avoid flattening a non-contiguous state into a
+    # potentially state-sized copy or replacing the owned shadow.
+    dim = max(range(shadow.ndim), key=lambda d: shadow.shape[d])
+    length = shadow.shape[dim]
+    slab = shadow.numel() // length
+    step = max(1, _EMA_STATE_CHUNK // slab)
+    for start in range(0, length, step):
+        width = min(step, length - start)
+        yield from _ema_state_tiles(shadow.narrow(dim, start, width),
+                                    source.narrow(dim, start, width))
+
+
+@torch.no_grad()
+def _blend_weight_ema_(shadow: torch.Tensor, source: torch.Tensor,
+                       decay: float) -> None:
+    """Blend independent, equal-shaped state tensors in bounded tiles.
+
+    The owned shadow is FP32; raw may be on another device or have a
+    different floating dtype. Conversion must precede the exact blend
+    (as before), but now operates on only the current tile. Every lane
+    uses the existing coefficient, finite/nonfinite and rounding
+    kernels, with no cross-tile reduction or change to the state layout.
+    """
+    if shadow.shape != source.shape:
+        raise ValueError("Weight EMA requires equal-shaped state tensors")
+    if decay == 0.0:
+        shadow.copy_(source)
+        return
+    if shadow.numel() == 0:
+        return
+    for target, raw in _ema_state_tiles(shadow, source):
+        converted = raw.to(device=target.device, dtype=torch.float32)
+        _blend_weight_ema_tile_(target, converted, decay)
+        # Do not retain the previous conversion while allocating the
+        # next one (notably for cross-device or non-FP32 raw states).
+        del converted
+
+
 # Batch small independent FP32 states to amortize launch/compaction
 # overhead. Bound the *additional* packed scratch, not the size of a
 # legal individual state tensor or the total model. Larger states use
@@ -672,8 +736,7 @@ def _blend_ema_pack_(pairs, decay):
     """
     if len(pairs) == 1:
         shadow, source = pairs[0]
-        _blend_weight_ema_(shadow, source.to(device=shadow.device,
-                                             dtype=torch.float32), decay)
+        _blend_weight_ema_(shadow, source, decay)
         return
     # All raw entries in a pack are FP32 on the same source device.
     # This also coalesces their transfer when EMA is on another device.
@@ -756,11 +819,10 @@ class WeightEMA:
                         shadow.copy_(source)
                     elif (source.dtype != torch.float32 or
                           size > _EMA_PACK_ELEMENTS or size == 0):
-                        # Retain conversion/layout semantics for uncommon
-                        # dtypes and individual states above the pack bound.
+                        # Individual states bypass the pack, but their
+                        # conversion and complete work arrays are tiled too.
                         flush()
-                        _blend_weight_ema_(shadow, source.to(
-                            device=shadow.device, dtype=torch.float32), self.decay)
+                        _blend_weight_ema_(shadow, source, self.decay)
                     else:
                         if (source.device != source_device or
                                 elements + size > _EMA_PACK_ELEMENTS or

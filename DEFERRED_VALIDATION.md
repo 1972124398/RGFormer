@@ -1,10 +1,10 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.155 / EC-155。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.156 / EC-156。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-本轮仅新增 EC-155 的 CPU 定向及优化器/实际 EMA 回归证据，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
+本轮仅新增 EC-156 的 CPU 定向及优化器/实际 EMA 回归证据，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -930,3 +930,10 @@ py -3.11 diagnose.py infer --checkpoint model.pt --input scan.txt --timeout-seco
 - [ ] 目标 Windows/Python3.11/CUDA BF16：统一执行 `tests.training_engine.TestOptimization.test_weight_ema_opposite_sign_all_update_distances`、`tests.training_engine.TestOptimization.test_weight_ema_opposite_sign_real_scheduled_state` 及 `tests.training_engine.TestTrainingEngine.test_real_default_decay_frozen_then_unfrozen_ema`。复核实际 binary64 decay 与 stored FP32 位模式、异号有效指数差0/1/2/8及9和更宽、跨零正负、精确抵消+0、非零残差舍入为±0、次正规/正规进位、局部格点及 finer 回退、int64 乘积/位移、radix、FTZ、非连续/跨设备、pack/调度/独立快照。37项 CPU 定向相关回归通过，目标设备条件分支未执行。
 - [ ] 实际默认容量/真实数据测量异号局部、宽指数及 finer 发生率、全状态候选索引、局部65536行整数工作区、每局部块 finer 压缩和 CUDA nonzero 同步、通用4096行 radix 工作区、整网峰值及耗时。原同号262144/65536行工作块保持；单块上限不是总峰值。异号普通行增加精确工作量，真实资源成本未实测，不承诺加速或学习收益。目标设备冲刷时记录实际失败阶段，不降低正式精度。
 - [ ] EC-01 至 EC-154 全部原有效待验、完整 test_core/training_engine/CLI、真实 TensorBoard、第三方 PLY、真实工业数据、正常 EOS、P5、默认容量及资源实测保持，按 README §7 / DESIGN §11.2 统一完成。无需用户本轮分散验证。
+
+## EC-156 · Weight EMA 大状态全链路有界分块
+
+- 已实施：独立外层 `_EMA_STATE_CHUNK=262144`，连续 view 分片、非连续 narrow 递归；转换及分类/候选索引按 tile 执行，保留 EC-147–155 内核及原 pack/调度/存储。已实际通过新增两项和直接相关39项 CPU 回归。
+- 当前证据：默认构造无状态超过该上限；合法诊断扩宽 `model.decoder.ffn.hidden_dim=2048` 构造18个524288元素状态。一个真实形状的参数、合成 raw 扰动与原未分块算法逐位一致；单次分类范围减半，不等于 allocator 或整网峰值减半。未改正式配置。
+- 待验：目标 Windows/CUDA、GPU↔CPU 及异精度分块转换、非连续视图、FTZ、不同 decay 的位模式，实际显存/主存峰值、候选压缩同步及分块传输开销。分块会增加大状态的调用/同步次数，需实际评估；默认结构无外层新增分片，不声称提速。全部旧有效待验及真实学习保留。
+- 入口：`python -m unittest -v tests.training_engine.TestOptimization tests.training_engine.TestTrainingEngine.test_real_default_decay_frozen_then_unfrozen_ema`；目标正式全量测试与实际诊断仍按 README §7 / DESIGN §11.2 执行。

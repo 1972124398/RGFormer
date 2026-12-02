@@ -2076,6 +2076,155 @@ class TestOptimization(unittest.TestCase):
                                            expected["float_buffer"], rtol=0, atol=0)
                 self.assertEqual(ema.last_update, 2)
 
+
+    def test_weight_ema_outer_tiles_preserve_exact_and_native_lanes(self):
+        from rgformer import optimization as opt
+
+        # Mix the actual repaired ordinary, wide, cancellation and tiny
+        # cases with constants, signed zero pairs and nonfinite inputs.
+        pairs = [
+            (0x3f800000, 0x3f800096), (0x3c059ffb, 0x3cdf5d23),
+            (0x45c66d56, 0xcab13046), (0x3f800000, 0xbf800001),
+            (0x173cd541, 0x9498fdfb), (0x00800000, 0x80000001),
+            (0x7f7fffff, 0x00000001), (0x80000001, 0x80000001),
+            (0x00000000, 0x80000000), (0x80000000, 0x80000000),
+            (0x7f800000, 0x3f800000), (0xff800000, 0x7f800000),
+            (0x7fc00000, 0x3f800000), (0x3f800000, 0x3f800000),
+            (0x00000000, 0x7f7fffff), (0xbf800000, 0x3f800000),
+        ]
+        def signed(x):
+            return x if x < (1 << 31) else x - (1 << 32)
+
+        a, b = [torch.tensor([signed(p[i]) for p in pairs],
+                             dtype=torch.int32).view(torch.float32)
+                for i in (0, 1)]
+        # A 3-D non-contiguous view requires recursive logical slicing
+        # with this deliberately tiny limit; contiguous includes a tail.
+        devices = ["cpu"] + (["cuda:0"] if torch.cuda.is_available() else [])
+        for device in devices:
+            for decay in (.999, .1, .5, 2.**-160, 1.-2.**-25):
+                for strided in (False, True):
+                    with self.subTest(device=device, decay=decay, strided=strided):
+                        av, bv = [x.repeat(3).reshape(2, 3, 8).to(device)
+                                  for x in (a, b)]
+                        if strided:
+                            av = av.transpose(0, 2)
+                            bv = bv.transpose(0, 2).contiguous()
+                        # Independent numerical checks use exact rational
+                        # stored FP32 endpoints, not the tiling wrapper.
+                        old = av.clone()
+                        raw = bv.clone()
+                        ptr, stride = av.data_ptr(), av.stride()
+                        untiled = old.clone()
+                        with torch.no_grad():
+                            opt._blend_weight_ema_tile_(untiled, raw, decay)
+                        seen = []
+                        tile = opt._blend_weight_ema_tile_
+
+                        def record(target, source, coefficient):
+                            seen.append(target.numel())
+                            self.assertEqual(target.device, source.device)
+                            self.assertEqual(source.dtype, torch.float32)
+                            self.assertEqual(target.shape, source.shape)
+                            return tile(target, source, coefficient)
+
+                        with patch.object(opt, "_EMA_STATE_CHUNK", 5), \
+                                patch.object(opt, "_blend_weight_ema_tile_", side_effect=record):
+                            opt._blend_weight_ema_(av, bv, decay)
+                        self.assertEqual(sum(seen), av.numel())
+                        self.assertGreater(len(seen), 1)
+                        self.assertLessEqual(max(seen), 5)
+                        self.assertEqual((av.data_ptr(), av.stride()), (ptr, stride))
+                        self.assertTrue(torch.equal(bv.view(torch.int32), raw.view(torch.int32)))
+                        valid = ~torch.isnan(untiled)
+                        self.assertTrue(torch.equal(av.view(torch.int32)[valid],
+                                                    untiled.view(torch.int32)[valid]))
+                        self.assertTrue(torch.equal(torch.isnan(av), torch.isnan(untiled)))
+                        d = Fraction(decay)
+                        for x, y, actual in zip(old.cpu().reshape(-1),
+                                                raw.cpu().reshape(-1), av.cpu().reshape(-1)):
+                            if math.isfinite(float(x)) and math.isfinite(float(y)) and (x != 0 or y != 0):
+                                exact = d*Fraction(float(x))+(1-d)*Fraction(float(y))
+                                want = torch.tensor(self._nearest_fp32_rational(exact),
+                                                    dtype=torch.float32)
+                                self.assertEqual(actual.view(torch.int32).item(),
+                                                 want.view(torch.int32).item())
+
+    def test_weight_ema_large_state_tiled_transfer_and_schedule(self):
+        from rgformer import optimization as opt
+
+        # Include a state larger than the pack, different physical
+        # layouts, FP64-to-FP32 conversion, scalars, empty and integer
+        # buffers. Test the actual public WeightEMA update path.
+        device_pairs = [("cpu", "cpu")]
+        if torch.cuda.is_available():
+            device_pairs += [("cuda:0", "cpu"), ("cpu", "cuda:0"),
+                             ("cuda:0", "cuda:0")]
+        for raw_device, ema_device in device_pairs:
+            with self.subTest(raw_device=raw_device, ema_device=ema_device):
+                model = nn.Module()
+                base = torch.linspace(-2, 2, 105, device=raw_device).reshape(7, 15)
+                model.register_parameter("large", nn.Parameter(base.clone().T))
+                model.register_buffer("double_source", (base.double().T * .7))
+                model.register_buffer("small", torch.tensor(1., device=raw_device))
+                model.register_buffer("empty", torch.empty(0, device=raw_device))
+                model.register_buffer("integer", torch.tensor(7, device=raw_device))
+                ema = WeightEMA(model, dict(enabled=True, device=ema_device,
+                                            decay=.999, warmup_steps=1, update_every=2))
+                borrowed = ema.state_dict()
+                identity = {n: (x.data_ptr(), x.stride()) for n, x in borrowed.items()}
+                self.assertTrue(ema.update(model, 1))
+                initial = ema.snapshot()
+                with torch.no_grad():
+                    model.large.mul_(-.75).add_(.001)
+                    model.double_source.mul_(1.0000001).add_(.00000003)
+                    model.small.fill_(-9.)
+                    model.integer.fill_(11)
+                raw = {n: x.clone() for n, x in model.state_dict().items()}
+                expected = {}
+                for n, x in borrowed.items():
+                    value = x.clone()
+                    if value.is_floating_point():
+                        with torch.no_grad():
+                            opt._blend_weight_ema_tile_(value, raw[n].to(
+                                device=value.device, dtype=torch.float32), .999)
+                    else:
+                        value.copy_(raw[n])
+                    expected[n] = value
+                tiles = []
+                kernel = opt._blend_weight_ema_tile_
+
+                def record(a, b, decay):
+                    tiles.append(a.numel())
+                    self.assertEqual(b.dtype, torch.float32)
+                    self.assertEqual(a.device, b.device)
+                    return kernel(a, b, decay)
+
+                with patch.object(opt, "_EMA_PACK_ELEMENTS", 20), \
+                        patch.object(opt, "_EMA_STATE_CHUNK", 13), \
+                        patch.object(opt, "_blend_weight_ema_tile_", side_effect=record):
+                    self.assertTrue(ema.update(model, 2))
+                    count = len(tiles)
+                    self.assertFalse(ema.update(model, 3))
+                    self.assertEqual(len(tiles), count)
+                self.assertEqual(sum(tiles), 211)
+                self.assertLessEqual(max(tiles), 13)
+                self.assertGreater(len(tiles), 2)
+                for name, actual in ema.state_dict().items():
+                    self.assertIs(actual, borrowed[name])
+                    self.assertEqual((actual.data_ptr(), actual.stride()), identity[name])
+                    torch.testing.assert_close(actual, expected[name], rtol=0, atol=0)
+                    torch.testing.assert_close(model.state_dict()[name], raw[name],
+                                               rtol=0, atol=0)
+                self.assertEqual(ema.last_update, 3)
+                self.assertEqual(initial["integer"].item(), 7)
+                self.assertEqual(ema.state_dict()["integer"].item(), 11)
+                self.assertEqual(initial["small"].item(), 1.)
+                snapshot = ema.snapshot()
+                snapshot["large"].zero_()
+                torch.testing.assert_close(ema.state_dict()["large"], expected["large"],
+                                           rtol=0, atol=0)
+
     def test_weight_ema_shape_mismatch_preflight_keeps_shadow(self):
         m = SixModules()
         ema = WeightEMA(m, dict(enabled=True, device="cpu", decay=.999,
