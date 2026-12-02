@@ -558,6 +558,153 @@ class TestOptimization(unittest.TestCase):
             abs(Fraction(float(x)) - value),
             int(np.asarray(x, dtype=np.float32).view(np.uint32)) & 1)))
 
+    def test_weight_ema_unit_rounded_major_coefficient(self):
+        from rgformer import optimization as opt
+
+        # For either dominant endpoint, the larger FP32 coefficient
+        # becomes one. A two-term native blend of +/-1 incorrectly
+        # retained 1 instead of the next smaller normal FP32 value.
+        u = 2. ** -149
+        maximum = torch.finfo(torch.float32).max
+        near = torch.tensor([1., -1., 1., -1., 1.+2.**-23, -1.-2.**-23,
+                             2.**-126, -2.**-126, maximum, -maximum,
+                             0., 0., u, -u, 1., -1., 1.25, -1.25,
+                             2., -2., 1., -1., 1., -1.])
+        far = torch.tensor([-1., 1., -4., 4., 0., 0.,
+                            -1., 1., -maximum, maximum,
+                            2.**100, -2.**100, -u, u,
+                            1.5, -1.5, .25, -.25,
+                            1., -1., 1., -1., 0., -0.])
+        devices = ["cpu"] + (["cuda:0"] if torch.cuda.is_available() else [])
+        decays = (2.**-25, 1.-2.**-25,
+                  math.nextafter(2.**-25, 0.),
+                  math.nextafter(2.**-25, 1.),  # host complement still rounds to midpoint
+                  math.nextafter(1.-2.**-25, 1.),
+                  2.**-26, 1.-2.**-26, 2.**-53, 1.-2.**-53,
+                  (1.+2.**-24)*2.**-80, 2.**-160, 2.**-1074)
+        for decay in decays:
+            a, b = (far, near) if decay < .5 else (near, far)
+            d = Fraction(decay)
+            expected = torch.tensor([
+                self._nearest_fp32_rational(d*Fraction(float(x))
+                                             +(1-d)*Fraction(float(y)))
+                for x, y in zip(a, b)], dtype=torch.float32)
+            if min(decay, 1.-decay) == 2.**-25:
+                self.assertEqual(expected[0].item(), 1.-2.**-24)
+                self.assertEqual(expected[1].item(), -1.+2.**-24)
+            for device in devices:
+                with self.subTest(decay=decay, device=device):
+                    shadow = a.reshape(4, 6).T.to(device).clone()
+                    raw = b.reshape(4, 6).T.to(device).clone()
+                    ptr, stride = shadow.data_ptr(), shadow.stride()
+                    with patch.object(opt, "_EMA_EXACT_CHUNK", 3):
+                        opt._blend_weight_ema_(shadow, raw, decay)
+                    self.assertTrue(torch.equal(shadow.cpu().view(torch.int32),
+                                                expected.reshape(4, 6).T.view(torch.int32)))
+                    self.assertTrue(torch.equal(raw.cpu().view(torch.int32),
+                                                b.reshape(4, 6).T.view(torch.int32)))
+                    self.assertEqual(shadow.data_ptr(), ptr)
+                    self.assertEqual(shadow.stride(), stride)
+
+        # These close or smaller same-sign endpoints cannot cross the
+        # smaller adjacent half-gap, even at the limiting coefficient.
+        # Do not send a whole nearly stationary model through radix work.
+        near = torch.tensor([1., -1., 1.25, -1.25, 2., -2., u, -u,
+                             2.**-126, -2.**-126, 1., -1.])
+        far = torch.tensor([1.5, -1.5, .25, -.25, 0., -0., 2*u, -2*u,
+                            u, -u, 1., -1.])
+        for decay in (2.**-25, 1.-2.**-25):
+            a, b = (far, near) if decay < .5 else (near, far)
+            a = a.clone()
+            with patch.object(opt, "_exact_weight_ema_blend",
+                              side_effect=AssertionError("stable lanes need no radix work")):
+                opt._blend_weight_ema_(a, b, decay)
+            self.assertTrue(torch.equal(a.view(torch.int32), near.view(torch.int32)))
+
+        # Nonfinite lanes must keep native positive-decay propagation.
+        for decay in (2.**-25, 1.-2.**-25):
+            a = torch.tensor([float("inf"), float("nan"), 1., -1., float("inf")])
+            b = torch.tensor([1., 2., float("inf"), float("nan"), -float("inf")])
+            expected = a.mul(decay).add_(b, alpha=1.-decay)
+            opt._blend_weight_ema_(a, b, decay)
+            torch.testing.assert_close(a, expected, rtol=0, atol=0, equal_nan=True)
+
+        # The ordinary configured decay and values beyond the actual
+        # host-complement midpoint retain the original branch.
+        for decay in (.999, 2.**-25 + 2.**-53,
+                      math.nextafter(1.-2.**-25, 0.)):
+            with patch.object(opt, "_blend_near_endpoint_ema_",
+                              side_effect=AssertionError("ordinary decay")):
+                opt._blend_weight_ema_(torch.tensor([1., -1.]),
+                                       torch.tensor([2., -2.]), decay)
+
+    def test_weight_ema_unit_rounded_coefficient_real_state(self):
+        from rgformer import optimization as opt
+
+        devices = [("cpu", "cpu")]
+        if torch.cuda.is_available():
+            devices.extend((("cuda:0", "cuda:0"), ("cuda:0", "cpu"),
+                            ("cpu", "cuda:0")))
+        for decay in (2.**-25, 1.-2.**-25):
+            d = Fraction(decay)
+            for raw_device, ema_device in devices:
+                with self.subTest(decay=decay, raw=raw_device, ema=ema_device):
+                    m = nn.Module()
+                    initial = torch.tensor([[1., -1.], [2., -2.]], device=raw_device)
+                    incoming = -initial
+                    m.register_parameter("weight", nn.Parameter(initial.T.clone()))
+                    m.register_buffer("scalar", torch.tensor(1., device=raw_device))
+                    m.register_buffer("aux", torch.tensor(-1., device=raw_device))
+                    m.register_buffer("integer", torch.tensor(7, device=raw_device))
+                    ema = WeightEMA(m, dict(enabled=True, device=ema_device,
+                                            decay=decay, warmup_steps=1,
+                                            update_every=2))
+                    self.assertTrue(ema.update(m, 1))
+                    before = ema.snapshot()
+                    borrowed = ema.state_dict()
+                    pointers = {name: value.data_ptr() for name, value in borrowed.items()}
+                    with torch.no_grad():
+                        m.weight.copy_(incoming.T)
+                        m.scalar.fill_(-1.)
+                        m.aux.fill_(1.)
+                        m.integer.fill_(9)
+                    # Force the single-large-entry and multi-entry pack paths.
+                    with patch.object(opt, "_EMA_PACK_ELEMENTS", 3):
+                        self.assertTrue(ema.update(m, 2))
+                    for name in ("weight", "scalar", "aux"):
+                        expected = torch.tensor([
+                            self._nearest_fp32_rational(d*Fraction(float(x))
+                                                         +(1-d)*Fraction(float(y)))
+                            for x, y in zip(before[name].flatten(),
+                                            m.state_dict()[name].cpu().flatten())],
+                            dtype=torch.float32).reshape(before[name].shape)
+                        self.assertTrue(torch.equal(borrowed[name].cpu().view(torch.int32),
+                                                    expected.view(torch.int32)))
+                    self.assertEqual(abs(borrowed["scalar"].item()), 1.-2.**-24)
+                    self.assertEqual(borrowed["integer"].item(), 9)
+                    second = ema.snapshot()
+                    self.assertFalse(ema.update(m, 3))
+                    for name in borrowed:
+                        self.assertTrue(torch.equal(borrowed[name].cpu(), second[name]))
+                    self.assertTrue(ema.update(m, 4))
+                    for name in ("weight", "scalar", "aux"):
+                        expected = torch.tensor([
+                            self._nearest_fp32_rational(d*Fraction(float(x))
+                                                         +(1-d)*Fraction(float(y)))
+                            for x, y in zip(second[name].flatten(),
+                                            m.state_dict()[name].cpu().flatten())],
+                            dtype=torch.float32).reshape(second[name].shape)
+                        self.assertTrue(torch.equal(borrowed[name].cpu().view(torch.int32),
+                                                    expected.view(torch.int32)))
+                    self.assertEqual(ema.last_update, 4)
+                    self.assertEqual(before["scalar"].item(), 1.)
+                    self.assertEqual(m.scalar.item(), -1.)
+                    torch.testing.assert_close(m.weight.detach(), incoming.T, rtol=0, atol=0)
+                    for name, value in ema.state_dict().items():
+                        self.assertIs(value, borrowed[name])
+                        self.assertEqual(value.data_ptr(), pointers[name])
+                        self.assertFalse(value.requires_grad)
+
     def test_weight_ema_subnormal_decay_exact_finite_blend(self):
         from rgformer import optimization as opt
 

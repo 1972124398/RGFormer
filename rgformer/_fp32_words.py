@@ -203,9 +203,15 @@ def _exact_weight_ema_blend(shadow: torch.Tensor, source: torch.Tensor,
     k = denominator.bit_length() - 1
     radix_bits = 30
     mask = (1 << radix_bits) - 1
-    # The convex result is finite. Allocate enough limbs for each signed
-    # term before cancellation, plus a spare for the split and rounding.
-    count = (k + 277 + radix_bits - 1) // radix_bits + 1
+    # The convex result is finite. Bound both the signed value/carry
+    # range and every scatter address, including a zero third digit.
+    # The source shift is at most 253+k. A coefficient's second word
+    # (shift 30) exists only when k >= 31, so this also bounds the
+    # correction shifts. scatter_add_ checks index+2 even for d2=0;
+    # rounding the value's bit capacity up alone can leave that index
+    # outside the allocation at certain denominator residues.
+    count = max((k + 277 + radix_bits - 1) // radix_bits + 1,
+                (k + 253) // radix_bits + 3)
     digits = torch.zeros((shadow.numel(), count), dtype=torch.int64,
                          device=shadow.device)
 

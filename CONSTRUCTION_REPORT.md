@@ -1,6 +1,32 @@
-# RGFormer 施工证据 · v4.1.150 / EC-150
+# RGFormer 施工证据 · v4.1.151 / EC-151
 
-本文件集中记录当前施工证据与关键历史实测。EC-150 的生产实现及 CPU 证据如下，EC-149 及更早记录保留；历史算法描述以现行源码为准。
+本文件集中记录当前施工证据与关键历史实测。EC-151 的生产实现及 CPU 证据如下，EC-150 及更早记录保留；历史算法描述以现行源码为准。
+
+## EC-151 · Weight EMA 主系数舍入为 1 的对称端点更新恢复
+
+**状态：** 正式生产源码整改完成，直接相关 CPU 功能回归通过。依据 DESIGN §8.3–8.5 的 FP32 Weight EMA 凸组合、成功更新与部署契约；本轮自主选择 EC-150 近抵消带之外、可实际复现的主系数舍入缺口。输入 Git `c2d25cf6886cad12ec3f4dd2696f2e0c6e093be9`，输入 ZIP SHA256 `0d88115a270a892666032b3824502717006116990a48cb9612f6e7373fa69021`。
+
+### 生产实现
+
+EC-151 修复合法 decay 接近 0 或 1 时，原 FP32 主系数舍入为 1、正常量级凸组合丢失可表示更新的问题。decay=2**-25、shadow=-1、raw=1，以及 decay=1-2**-25、shadow=1、raw=-1，旧值均为1，正确值及新值均为1-2**-24（0.9999999403953552）；负向对称。以实际 host 主系数是否达到 FP32 的 1 舍入中点选择异常路径，覆盖 binary64 补数本身舍入到中点的窄区间。将 EC-147 极小 decay 预筛对称推广至两个主端点，使用实际存储 FP32 指数及严格相邻半间距界保留可证明不变的行；在较小系数不超过2**-25时额外排除同号同 binade 或较小远端的必然不变行。剩余有限候选由原 binary64 系数/FP32 端点 radix 核一次 nearest-even 写回，每块至多4096行。同步修复该核在部分分母位数和最大端点指数下第三 scatter 地址越界（即使第三字为零也必须合法）；分配同时满足值域及地址上界，最宽仍47个 limb。默认 decay=.999、原普通路径、非有限传播、FP32 影子存储、pack、调度及部署 schema 不变，不新增设备 FP64 或持久状态。新增2项 CPU 功能测试，直接相关29项全部通过（含真实默认 EMA 多阶段网络回归，4.296秒）。目标 Windows/CUDA、FTZ、实际候选及资源、真实工业学习与全部累计待验统一完成。
+
+- `rgformer/optimization.py`：以 Python binary64 实际主系数比较 `1-2**-25`，不把系数先转 FP32；保留 decay=0 的原复制行为。低 decay 选择 raw 为主端点，高 decay 选择 shadow 为主端点。对有限行先保留主端点，再基于指数上界和相邻最小半间距筛选，只有无法证明正确保留的行进入既有整数核；零主端点、符号及实际端点位模式参与选择。精确核调用仍使用原始 shadow/raw 顺序及实际 decay。对于 host 补数双重舍入窄区间，禁用仅适用于 fraction<=2**-25 的同号稳定证明，防止主端点为二次幂、远端为零时错误跨过中点。
+- `rgformer/_fp32_words.py`：原 limb 数按数值位容量向上取整后加一；当 k=53 或 78 等分母指数、FP32 端点指数为254时，源项最大 shift=253+k 的 `index+2` 可能恰好等于旧 count。实际新增专项初次运行在两个临界 decay 下报出 scatter index 越界，修复后通过。新 count 同时取原数值位容量界和 `(k+253)//30+3` 的最大值；高系数字只在 k>=31 时存在，故修正项地址亦受此界约束。最大 k=1074 时仍47 limb；不修改共享点积核的算法、整数舍入或存储布局。
+- 对异常主系数范围内的有限 FP32 存储端点，保留行由严格误差界/同号数学条件证明，候选行执行既有精确舍入。非候选普通 decay 保持 EC-150 的数值语义，不宣称整个 EMA 输入域正确舍入。真实 CUDA FTZ、后端位模式与工作区性能尚未验证。
+
+### 实际功能证据
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，torch CPU 线程2；CUDA 不可用。最终执行等价于：
+
+```text
+python -m unittest -v tests.training_engine.TestOptimization tests.training_engine.TestTrainingEngine.test_real_default_decay_frozen_then_unfrozen_ema
+Ran 29 tests in 4.296s
+OK
+```
+
+新增 `test_weight_ema_unit_rounded_major_coefficient`、`test_weight_ema_unit_rounded_coefficient_real_state` 两项均通过。前者覆盖独立 Fraction 最近偶数位模式、两侧系数、边界相邻 binary64、主系数补数双重舍入、正负、正常和次正规、最大有限端点、同号/零端点、原非有限传播、稳定候选排除、非连续存储与强制小块；后者覆盖实际 WeightEMA 参数及浮点/整数 buffer、单项/pack、warmup、跳过、连续调度、原位状态、raw 隔离及独立快照。已有完整 TestOptimization 及真实默认 EMA 多阶段网络回归通过。
+
+未重跑全量 test_core、完整 CLI、目标 Windows/CUDA、工业数据或默认容量资源验收。保留全部历史记录与有效待验，不把本轮合成边界功能回归等同于真实学习或性能收益。
 
 ## EC-150 · Weight EMA 近抵消候选统一精确归约
 

@@ -315,34 +315,64 @@ def _repair_ema_candidates(shadow, source, result, candidates, decay):
         out[index] = _exact_weight_ema_blend(a[index], b[index], decay)
 
 
-@torch.no_grad()
-def _blend_small_decay_ema_(shadow, source, decay):
-    """Preserve representable contributions of a tiny configured decay.
+# At and below the half-gap immediately below FP32 one, the larger
+# coefficient rounds to 1. A native two-term blend can then lose its
+# contribution to the correction even when the final result is normal.
+_EMA_UNIT_COEFFICIENT_LIMIT = 2.0 ** -25
 
-    Do not let native scalar conversion round the decay to zero or a
-    different subnormal before multiplying a finite FP32 endpoint.
-    Retain the old nonfinite propagation, and commit the new shadow only
-    after processing the finite rows. Scalar/strided state works without
-    flattening or replacing the owned shadow storage.
+
+@torch.no_grad()
+def _blend_near_endpoint_ema_(shadow, source, decay):
+    """Correctly round finite EMA blends when a major coefficient rounds to 1.
+
+    Work from the dominant stored endpoint and the *actual* smaller
+    binary64 coefficient. This covers the previous subnormal-decay path
+    as well as normal decays close to either endpoint of [0, 1).
+    Preserve the legacy native propagation for nonfinite inputs.
+
+    A strict bound rules out changes smaller than half the nearer
+    adjacent FP32 spacing, without relying on a rounded FP32 difference
+    or a device subnormal comparison. Remaining rows use the existing
+    exact kernel, with original operand order and decay.
     """
     a, b = torch.atleast_1d(shadow), torch.atleast_1d(source)
+    near, far, fraction = ((b, a, decay) if decay <= 0.5
+                           else (a, b, 1.0 - decay))
     finite = torch.isfinite(a) & torch.isfinite(b)
     result = a.mul(decay).add_(b, alpha=1.0 - decay)
-    result = torch.where(finite, b, result)
-    # For nonzero source, skip only when the exact correction is strictly
-    # below half the smaller adjacent FP32 spacing. With stored exponent E
-    # (subnormal E=1), |x| < 2**(E-126). Therefore
-    # |d*(a-b)| < 2**(max(Ea,Eb)-125+frexp(d).exponent).
-    # The source's half-gap is at least 2**max(-150,Eb-152).
-    # Equality of these bounds is safe because the correction bound is
-    # strict. Zero sources remain candidates to preserve underflow sign.
-    abits, bbits = a.view(torch.int32), b.view(torch.int32)
-    ae = ((abits >> 23) & 255).clamp_min(1)
-    be = ((bbits >> 23) & 255).clamp_min(1)
-    upper = torch.maximum(ae, be) - 125 + math.frexp(decay)[1]
-    half_gap = (be - 152).clamp_min(-150)
-    zero_source = (bbits & 0x7fffffff) == 0
-    candidates = finite & (abits != bbits) & ((upper > half_gap) | zero_source)
+    result = torch.where(finite, near, result)
+
+    # For a nonzero dominant endpoint, the correction is
+    # fraction*(far-near). With stored exponent E (subnormal E=1),
+    # |x| < 2**(E-126), so its magnitude is strictly below
+    # 2**(max(Enear,Efar)-125+frexp(fraction).exponent).
+    # The smaller adjacent half-gap of near is at least
+    # 2**max(-150,Enear-152). Equal bounds are safe because the
+    # correction bound is strict. Zero dominant endpoints remain
+    # candidates, including opposite signed zeros, to preserve the
+    # exact underflow sign. Equal bit patterns remain untouched.
+    nbits, fbits = near.view(torch.int32), far.view(torch.int32)
+    ne = ((nbits >> 23) & 255).clamp_min(1)
+    fe = ((fbits >> 23) & 255).clamp_min(1)
+    upper = torch.maximum(ne, fe) - 125 + math.frexp(fraction)[1]
+    half_gap = (ne - 152).clamp_min(-150)
+    nmag, fmag = nbits & 0x7fffffff, fbits & 0x7fffffff
+    zero_near = nmag == 0
+    # In a common normal binade, same-sign endpoints differ by less
+    # than 2**(E-127), even when far is larger. For E=1 the combined
+    # subnormal/lowest-normal binade has width < 2**-125, and its
+    # half-gap is 2**-150. At fraction <= 2**-25 neither case can
+    # reach the smaller half-gap. If far is closer to zero, the
+    # correction is bounded by fraction*abs(near); for non-power-of-two
+    # normal near this is strictly less than half its spacing. At a
+    # power of two the only possible tie (far=0) rounds back to the
+    # even near endpoint. Subnormals also cannot move in this case.
+    possible = upper > half_gap
+    if fraction <= _EMA_UNIT_COEFFICIENT_LIMIT:
+        same_sign = (nbits < 0) == (fbits < 0)
+        stable = same_sign & ((ne == fe) | (fmag <= nmag))
+        possible = possible & ~stable
+    candidates = finite & (nbits != fbits) & (possible | zero_near)
     _repair_ema_candidates(a, b, result, candidates, decay)
     a.copy_(result)
 
@@ -365,11 +395,15 @@ def _blend_weight_ema_(shadow: torch.Tensor, source: torch.Tensor, decay: float)
     if decay == 0.0:
         shadow.copy_(source)
         return
-    # A tiny host coefficient needs the EC-147 exponent prefilter.
-    # Normal decays instead use the usual blend and only repair selected
-    # low-range results or existing opposite-sign cancellation candidates.
-    if 0.0 < decay < torch.finfo(torch.float32).tiny:
-        _blend_small_decay_ema_(shadow, source, decay)
+    # If the major coefficient rounds to FP32 one, the native opposite-
+    # sign path can miss even a normal one-ulp update. Use the symmetric
+    # EC-147 exponent prefilter before exact rounding; all other decays
+    # retain the existing interpolation and cancellation selection.
+    # Compare the actual host major coefficient with the FP32 midpoint.
+    # For a small decay, binary64 subtraction 1-decay itself may round
+    # to that midpoint just above the exact smaller-coefficient limit.
+    if max(decay, 1.0 - decay) >= 1.0 - _EMA_UNIT_COEFFICIENT_LIMIT:
+        _blend_near_endpoint_ema_(shadow, source, decay)
         return
     if decay <= 0.5:
         near, far, fraction = source, shadow, decay

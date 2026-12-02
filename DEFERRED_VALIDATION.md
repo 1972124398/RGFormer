@@ -1,10 +1,10 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.150 / EC-150。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.151 / EC-151。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-本轮仅新增 EC-150 的 CPU 定向及优化器/实际 EMA 回归证据，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
+本轮仅新增 EC-151 的 CPU 定向及优化器/实际 EMA 回归证据，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -900,3 +900,10 @@ py -3.11 diagnose.py infer --checkpoint model.pt --input scan.txt --timeout-seco
 - [ ] 目标 Windows/Python3.11/CUDA BF16，统一运行 `tests.training_engine.TestOptimization.test_weight_ema_safe_word_cancellation_rounds_sticky_once`、`tests.training_engine.TestOptimization.test_weight_ema_safe_word_cancellation_real_scheduled_state` 及原真实默认 EMA 网络回归，复核 2**-72 至 2**-75 系数、存储端点位模式、近中点、次正规/FTZ、跨设备、整数归约、分块、pack、调度和独立快照。CPU 27 项相关回归已通过。
 - [ ] 目标设备测量原近抵消/极小候选率、整数路径替代原双字补偿后的实际工作区峰值及耗时，重点默认 decay 和异常 decay；不将块上限当作总峰值，不宣称性能或学习收益。不要求非候选全域正确舍入。
 - [ ] EC-01 至 EC-149 全部原有效待验、完整 test_core / CLI、真实 TensorBoard、第三方 PLY、真实数据、正常 EOS、P5、默认容量与资源实测保持，按 README §7 / DESIGN §11.2 统一完成。无需本轮分散验证。
+
+## EC-151 · Weight EMA 主系数舍入为 1 的对称端点更新恢复
+
+- [ ] 目标 Windows/Python3.11/CUDA BF16，统一运行 `tests.training_engine.TestOptimization.test_weight_ema_unit_rounded_major_coefficient`、`tests.training_engine.TestOptimization.test_weight_ema_unit_rounded_coefficient_real_state` 及原真实默认 EMA 多阶段网络回归。复核两端系数临界点、binary64 补数双重舍入、实际 FP32 位模式、正负及真零、最低正规/最大有限端点、非连续和跨设备、int64 scatter/carry 地址、次正规/FTZ、同号严格预筛、pack、调度及独立快照。CPU 29项相关回归已通过。
+- [ ] 目标设备实测极端 decay 的真实候选率、全状态预筛和4096行精确工作区、默认容量下的峰值及时间；默认 decay 保持普通路径，不宣称性能或真实学习提升。若 FTZ 发生，记录实际后端与失败阶段，不降低正式精度。
+- [ ] EC-01 至 EC-150 全部原有效待验、完整 test_core / CLI、真实 TensorBoard、第三方 PLY、真实工业数据、正常 EOS、P5、默认容量与资源实测保留，按 README §7 / DESIGN §11.2 集中完成，无需本轮分散验证。
+
