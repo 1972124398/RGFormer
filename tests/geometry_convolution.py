@@ -23,6 +23,7 @@ from rgformer.components import (ChannelAttention, masked_softmax, masked_mean,
                                  learned_gelu, learned_tanh, fp32_softmax, SwiGLU, MLP)
 from rgformer.convolution import (GeometryConvolution, ContinuousGeometryConvolution,
                                   DynamicEdgeMLP, _sum_edge_affine, _mask_owned_edges,
+                                  _cgc_log_weights,
                                   _edge_message, _may_have_wide_message_difference,
                                   _normalize_gc_weights, _weighted_message_sum)
 from rgformer.neighborhood import Neighborhood, ContinuousGeometry, _scale_statistics
@@ -3918,6 +3919,173 @@ class TestConvolutions(unittest.TestCase):
                         torch.tensor([[[-expected_dx,0.,0.],[expected_dx,0.,0.]]]),
                         atol=0., rtol=.015 if use_bf16 else 3e-5)
                     self.assertNotEqual(weight.weight.grad[0,2].item(), 0.)
+
+    def test_cgc_common_logit_offset_exact_max_and_derivatives(self):
+        # The first rounded maximum is not necessarily the real maximum.
+        # A large penalty can round away in a tied score, and choosing
+        # that key as the origin can erase the other keys' competition
+        # even after a second centering. Include adjacent rounded bins,
+        # mixed-sign/overflowing ordinary scores and saturated distances.
+        f = torch.finfo(torch.float32).max
+        base = 2.**28
+        distances = [
+            [2.**70, 4., 1., 0., float("inf")],
+            [7.75, 8.25, 9., 12., float("inf")],
+            [1., 33., 64.25, 120., 2.],
+            [0., 1., f, 2., float("inf")],
+            [0., .25, 1., 2., 4.],
+            [0., 1., 2., float("nan"), 4.],
+        ]
+        groups = [
+            [[2.**100]*5, [base]*5,
+             [base, base+32, base+64, base+96, base],
+             [-f]*5, [1., 2., -1., 0., 3.], [base]*5],
+            [[-2.**100]*5, [-base]*5,
+             [base, base+32, base+64, base+96, float("-inf")],
+             [f]*5, [0., 1., 2., 3., 4.], [base]*5],
+        ]
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            with self.subTest(device=device):
+                # Non-contiguous stored operands and genuinely shared
+                # distance across groups, with a row wider than a tiny
+                # test repair tile to exercise both chunk dimensions.
+                b = torch.tensor([groups], dtype=torch.float32, device=device)
+                b = b.transpose(-1,-2).contiguous().transpose(-1,-2)
+                d = torch.tensor([distances], dtype=torch.float32, device=device)
+                d = d.transpose(-1,-2).contiguous().transpose(-1,-2)
+                b.requires_grad_()
+                d.requires_grad_()
+                native = -d[:,None] + b
+                expected = native.detach().clone()
+                for g in range(b.shape[1]):
+                    for q in range(b.shape[2]):
+                        br = b[0,g,q].tolist()
+                        dr = d[0,q].tolist()
+                        top = native[0,g,q].max().item()
+                        if not (math.isfinite(top) and abs(top) >= 256.
+                                and all(math.isfinite(t) for t in br)):
+                            continue
+                        exact = [Fraction.from_float(bb)-Fraction.from_float(dd)
+                                 if math.isfinite(dd) else None
+                                 for bb,dd in zip(br,dr)]
+                        best = max(t for t in exact if t is not None)
+                        for k, val in enumerate(exact):
+                            if val is None:
+                                expected[0,g,q,k] = -float("inf")
+                            else:
+                                # Use the four original terms, not a
+                                # double-rounded Python float difference.
+                                j = exact.index(best)
+                                bits = _affine_sum_reference_bits(
+                                    (br[k], -dr[k], -br[j], dr[j]))
+                                expected[0,g,q,k] = torch.tensor(
+                                    bits, dtype=torch.int32, device=device).view(torch.float32)
+                with patch("rgformer.convolution._CGC_LOGIT_REPAIR_ITEMS", 4):
+                    got = _cgc_log_weights(b,d)
+                finite = torch.isfinite(expected)
+                self.assertTrue(torch.equal(got[finite].view(torch.int32),
+                                            expected[finite].view(torch.int32)))
+                torch.testing.assert_close(got, expected, rtol=0, atol=0, equal_nan=True)
+                # Nonfinite bias/NaN rows are not silently sanitized.
+                torch.testing.assert_close(got[0,1,2], native[0,1,2],
+                                           rtol=0, atol=0, equal_nan=True)
+                torch.testing.assert_close(got[...,5,:], native[...,5,:],
+                                           rtol=0, atol=0, equal_nan=True)
+                # The old path makes the entire finite tied row uniform.
+                torch.testing.assert_close(native[0,0,0,:4].softmax(-1),
+                                           torch.full_like(native[0,0,0,:4], .25))
+                torch.testing.assert_close(got[0,0,0,:4].softmax(-1),
+                                           torch.tensor([-2.**70,-4.,-1.,0.],
+                                                        device=device).softmax(-1),
+                                           rtol=0, atol=0)
+                torch.testing.assert_close(got[0,0,1,:4],
+                                           torch.tensor([0.,-.5,-1.25,-4.25],
+                                                        device=device),rtol=0,atol=0)
+                upstream = torch.arange(got.numel(), device=device, dtype=torch.float32
+                                        ).reshape_as(got).div(16).requires_grad_()
+                gb,gd = torch.autograd.grad(got,(b,d),upstream,create_graph=True)
+                torch.testing.assert_close(gb,upstream,rtol=0,atol=0)
+                torch.testing.assert_close(gd,-upstream.sum(1),rtol=0,atol=0)
+                mixed = torch.autograd.grad(gb.sum()+gd.sum(),upstream)[0]
+                torch.testing.assert_close(mixed,torch.zeros_like(mixed),rtol=0,atol=0)
+                db,dd = torch.full_like(b,.75),torch.full_like(d,.125)
+                with torch.autograd.forward_ad.dual_level():
+                    dual_b = torch.autograd.forward_ad.make_dual(b,db)
+                    dual_d = torch.autograd.forward_ad.make_dual(d,dd)
+                    primal,tangent = torch.autograd.forward_ad.unpack_dual(
+                        _cgc_log_weights(dual_b,dual_d))
+                    torch.testing.assert_close(primal,expected,rtol=0,atol=0,equal_nan=True)
+                    torch.testing.assert_close(tangent,db-dd[:,None],rtol=0,atol=0)
+                with torch.inference_mode():
+                    torch.testing.assert_close(_cgc_log_weights(b,d),expected,
+                                               rtol=0,atol=0,equal_nan=True)
+
+    def test_cgc_common_logit_offset_real_grouped_scales_and_checkpoint(self):
+        from torch.utils.checkpoint import checkpoint
+        cfg = gc_config(bottleneck_dim=1, kernel_hidden_dims=[],
+                        position_hidden_dims=[], scale_gate_hidden_dims=[],
+                        activation="identity", dropout=0.)
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            modes = [False, True] if device == "cpu" or torch.cuda.is_bf16_supported() else [False]
+            for bf16 in modes:
+                for sign in (1.,-1.):
+                    with self.subTest(device=device,bf16=bf16,sign=sign):
+                        model = ContinuousGeometryConvolution(
+                            1,1,[1.,2.],cfg,[]).to(device)
+                        with torch.no_grad():
+                            for p in model.parameters():
+                                p.zero_()
+                            model.source.weight.fill_(1.)
+                            model.out.weight[0,1] = 1.
+                            for n, scale in enumerate(model.scales):
+                                # Distinct real learned messages per scale;
+                                # nontrivial gradients to dynamic bias, U,
+                                # point projection and independent weights.
+                                scale.kernel.first.bias.fill_(.25*(n+1))
+                                scale.position.first.weight[0,0] = .5*(n+1)
+                                scale.position.first.bias.fill_(.125*n)
+                                scale.weight.mlp.first.bias.fill_(sign*2.**(28+n))
+                        reference = deepcopy(model)
+                        with torch.no_grad():
+                            for scale in reference.scales:
+                                scale.weight.mlp.first.bias.zero_()
+                        x0 = torch.tensor([[[[.25],[1.],[-.5]],[[.75],[-.25],[1.5]]]],
+                                          device=device)
+                        u0 = torch.tensor([[[0.,0.,0.],[1.,0.,0.],[2.,.5,0.]]],
+                                          device=device)
+                        upstream = torch.tensor([[[[.5],[-.25],[.75]],
+                                                   [[-.5],[.125],[.25]]]],device=device)
+                        def execute(net, chunk, replay):
+                            x = x0.clone().requires_grad_()
+                            u = u0.clone().requires_grad_()
+                            def compute(xx,uu):
+                                return net(xx,ContinuousGeometry(uu),message_chunk=chunk)
+                            with torch.autocast(device,dtype=torch.bfloat16,enabled=bf16):
+                                y = checkpoint(compute,x,u,use_reentrant=False,
+                                               preserve_rng_state=True) if replay else compute(x,u)
+                            grads = torch.autograd.grad(y,(x,u,*net.parameters()),
+                                                        upstream.to(y.dtype))
+                            return y,grads
+                        want, want_grads = execute(reference,3,False)
+                        self.assertGreater(want_grads[1].abs().sum().item(), 0.)
+                        self.assertGreater(want_grads[6].abs().sum().item(), 0.)
+                        for chunk,replay in ((1,False),(2,True),(3,True)):
+                            got, grads = execute(model,chunk,replay)
+                            torch.testing.assert_close(got,want,rtol=0,atol=0)
+                            # Accumulation order across query chunks can
+                            # change the last FP32/BF16 gradient bits.
+                            for g,ref in zip(grads,want_grads):
+                                self.assertTrue(torch.isfinite(g).all().item())
+                                torch.testing.assert_close(
+                                    g,ref,rtol=.025 if bf16 else 2e-5,
+                                    atol=.004 if bf16 else 2e-7)
+                        # Demonstrate that the real former production
+                        # formula, not merely an isolated helper, fails
+                        # the shift-invariance comparison.
+                        with patch("rgformer.convolution._cgc_log_weights",
+                                   side_effect=lambda b,d: -d[:,None]+b):
+                            old,_ = execute(model,3,False)
+                        self.assertGreater((old.float()-want.float()).abs().max().item(), .05)
 
     def test_cgc_saturated_distance_kernel_reference_gradient(self):
         # Real finite continuous descriptors can exceed max_float/2:

@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和历史勾选状态保留；[x] 仅代表条目明确描述的既有测试范围，绝不意味着目标 GPU 或真实数据验收完成。EC-01 至 EC-183 的既有功能与专项测试保持，EC-184 追加 GC/CGC 动态权重分解仿射上限精确舍入、局部 JVP 与实际 FP32/BF16 投影功能对照。专项尚待验证事项集中在 DEFERRED_VALIDATION.md，关键历史证据及最新 EC-184 记录见 CONSTRUCTION_REPORT.md。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和历史勾选状态保留；[x] 仅代表条目明确描述的既有测试范围，绝不意味着目标 GPU 或真实数据验收完成。EC-01 至 EC-184 的既有功能与专项测试保持，EC-185 追加 CGC 公共分数偏移、精确最大参考键和相对分数恢复、局部导数与实际共享组多尺度 checkpoint 功能对照。专项尚待验证事项集中在 DEFERRED_VALIDATION.md，关键历史证据及最新 EC-185 记录见 CONSTRUCTION_REPORT.md。
 
 ## P0 · 数据与基础接口
 
@@ -365,3 +365,6 @@ EC-91 整理版不取消任何未完成的验收条款。统一用户验证顺�
 
 - [x] EC-184：真实 DynamicEdgeMLP 四项分解仿射上限保护；正负误有限、原中间溢出恢复、最高 binade 及中点 sticky、真实非有限输入、无效边、普通路径、分块、推理模式、广播与非连续输入、局部 forward AD、原 VJP/混合高阶、FP32/CPU BF16、实际投影和 checkpoint；26项直接相关 CPU 功能回归全部通过。
 - [ ] EC-184：目标 Windows/CUDA BF16、FTZ、真实投影位模式、资源、真实数据与全部历史有效待验，见 DEFERRED_VALIDATION.md。
+
+- [x] EC-185：真实 CGC 连续权重行大公共偏移修复；正负偏置、舍入并列/相邻分数、精确最大参考、整数四项相对求和、饱和距离、真实非有限行、普通路径、非连续布局、双维分块、共享距离广播、局部 VJP/JVP、真实独立尺度/共享组 FP32/CPU BF16 与 checkpoint；21项定向 CPU 功能回归全部通过。
+- [ ] EC-185：Windows/CUDA BF16、FTZ、整数候选与资源、真实数据学习和历史全部有效待验，见 DEFERRED_VALIDATION.md。

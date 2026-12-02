@@ -1,10 +1,10 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.184 / EC-184。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.185 / EC-185。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-本轮新增 EC-184 GC/CGC 动态权重分解仿射 FP32 上限舍入与局部 JVP 恢复及相关专项，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
+本轮新增 EC-185 CGC 连续核公共分数偏移与精确最大键相对分数恢复及相关专项，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -1112,3 +1112,9 @@ py -3.11 diagnose.py infer --checkpoint model.pt --input scan.txt --timeout-seco
 - [ ] 目标 Windows/Python3.11/CUDA BF16 实际运行 `tests.geometry_convolution.TestConvolutions.test_dynamic_affine_upper_range_rounding_and_forward_ad` 与 `test_dynamic_affine_upper_range_real_projection_and_checkpoint` 及原 EC-179/180/183 专项、实际 GC/CGC、GRC、Structure 相关回归。核对最高 binade ULP、正负真实溢出/有限恢复、精确中点与 sticky、真实非有限投影、无效边、共享组/几何广播、普通路径、非连续布局、FP32/BF16 实际投影、局部 forward AD、VJP/混合高阶与 checkpoint/RNG；设备 FTZ 与 native projection 的真实存储舍入另行确认。本轮仅保证分解仿射求和选中项，不是全网 forward AD 支持声明。
 - [ ] 目标正式容量按 README §7 / DESIGN §11.2 记录新增上限比较、候选数量和 nonzero 同步、整数恢复与独立输出存储的实际 allocator 峰值和吞吐；与既有动态权重补偿共同测量，不把 CPU 定向数值测试当成 GPU 性能或真实学习证据。不恢复原三个投影本身的误差，不承诺未选中的普通求和全域正确舍入。
 - [ ] 保留 EC-01 至 EC-183 所有有效累计待验；全量 test_core、完整 CLI、真实 TensorBoard/第三方 PLY、目标 Windows/CUDA、真实工业数据及正常 EOS/P5/正式容量统一验收。
+
+## EC-185 · CGC 连续核公共分数偏移与精确最大键相对分数恢复
+
+- [ ] 目标 Windows/Python3.11/CUDA BF16：实际运行 `tests.geometry_convolution.TestConvolutions.test_cgc_common_logit_offset_exact_max_and_derivatives`、`test_cgc_common_logit_offset_real_grouped_scales_and_checkpoint` 及本轮19项相关回归；验证真实设备正负公共偏置、相邻舍入区间、并列最大低字、有限负溢出分数、饱和正无穷距离、非有限偏置行、非连续布局、共享距离广播、独立尺度、原始投影舍入、native VJP/局部 JVP/高阶、原生 softmax 与 checkpoint/RNG。CPU 21项通过不替代目标设备验证；局部 JVP 不等于整网 forward AD 支持。
+- [ ] 目标正式 Structure 容量及不同 B/G/Q/K/尺度数：实测逐行最大值/候选选择及 nonzero 同步、候选占比、精确最大参考计算、clone 与全候选索引、FP32/int64 工作区、真实 allocator 峰值、checkpoint 重算、整网训练/推理吞吐和工业学习。65536 约束单次整数恢复项数，不是完整候选行收集/所有索引或总显存上限。不承诺 FTZ 已丢失低字、原偏置/距离投影、候选阈值之外、整网梯度或全域正确舍入；不宣称目标设备加速。
+- [ ] 保留 EC-01 至 EC-184 所有有效累计待验；全量 test_core、完整 CLI、真实 TensorBoard/第三方 PLY、Windows/CUDA、真实工业数据及正常 EOS/P5/正式容量统一验收。

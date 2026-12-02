@@ -1,6 +1,48 @@
-# RGFormer 施工证据 · v4.1.184 / EC-184
+# RGFormer 施工证据 · v4.1.185 / EC-185
 
-本文件记录现行施工证据及关键历史实测。EC-183 及更早记录保留；历史策略以各轮当时实现为准。
+本文件记录现行施工证据及关键历史实测。EC-184 及更早记录保留；历史策略以各轮当时实现为准。
+
+## EC-185 · CGC 连续核公共分数偏移与精确最大键相对分数恢复
+
+**状态：** 本轮生产缺陷整改完成，21项直接相关 CPU 功能回归同次全部通过。输入 v4.1.184 / Git `15e2f7266264eb90800e3d60d27586454c97987b`；输入 ZIP SHA256 `0c5fa639cd94650f59b0d97cb28d9ca6173397a4bcf45a00ca4e653729c119c8`。原包未指定固定 EC-185 选题，依据恢复施工要求自主选择真实 CGC 前向缺陷；不修改技术规范。
+
+### 缺陷与生产实现
+
+依据 DESIGN §3.5 / §8.3，EC-185 修复连续几何卷积在 FP32 学习偏置与距离核分数相加时，公共大偏移吞掉真实邻居竞争差异的生产缺陷。普通路径保留原 `-squared_distance + bias`；仅对有限行最大分数绝对值不小于 2**8 的候选，读取存储 primal 并保留非有限学习偏置整行的原生语义。在舍入后并列最大键中，按绝对值有序的 FastTwoSum 恢复低字、选择精确最大参考键，再将每个有限键相对该参考的四个已存储 FP32 操作数送入既有10-limb整数求和，一次舍入得到相对分数，保持有限偏置与正无穷距离的饱和零权重。普通行和真实非有限行不修补；不把零权重或饱和距离当作有效有限距离重建。通过独立输出存储和 native 加法图恒等 VJP/JVP 保留共享几何广播归约、独立尺度、FP32/BF16 既有投影、checkpoint/RNG、原生 fp32_softmax、消息聚合及正式配置、权重、数据契约。不新增参数、状态、FP64 设备运算或可训练偏置项。整数恢复块至多65536项，合法超宽行按键分片；完整候选行收集及总索引不受此数字限制。新增2项专项和19项相关既有 CPU 功能回归同次全部通过（21项，16.674秒，0失败/错误/跳过）。未选中的普通行和原有投影/距离自身舍入不作全域精确承诺，目标 CUDA/FTZ、资源、真实数据与历史有效待验集中保留。
+
+- 真实失败机制：公共偏置 `2**100` 与有限距离平方 `[2**70,4,1,0]` 的 native FP32 加法得到同一个舍入分数，随后 softmax 无法区分距离惩罚；即使选择第一个舍入最大键进行重新中心化，也可能在极大参考差上吞掉真正竞争键的差异。选中行按 FastTwoSum 低字先恢复正确最大参考键，再以原 bias、distance、参考 bias、参考 distance 四项精确求和；不直接从已经舍入的分数中减去最大值。
+- `rgformer/convolution.py`：新增私有 `_cgc_log_weights` / `_CenteredCGCLogits`，接在实际 `ContinuousGeometryConvolution` 每尺度偏置计算与原 `fp32_softmax` 之间。候选只读 primal，非有限学习偏置行保持原始输出；选中合法行按行及键分块写入单次独立克隆。原加法图向 bias/distance 的 VJP/JVP 保持不变；参考选择只为数值坐标，不引入新的梯度项或模型参数。
+- `tests/geometry_convolution.py`：新增独立 Fraction 对照的相对分数与导数测试、真实共享组独立尺度 CGC 正负大偏置与零公共偏置等价测试；覆盖 FP32/CPU BF16、极端有限分数、舍入并列及相邻 bin、原生非有限语义、分块、真实投影、几何梯度及 checkpoint。保持原有 GC/CGC 与 Structure 回归。
+
+### 实际测试
+
+Linux x86_64 / Python 3.13.5 / PyTorch 2.10.0+cpu；CUDA unavailable。以下21项同进程通过（16.674秒，0失败、0错误、0跳过）；两项新增用例的独立先行运行亦通过。环境启动的 spreadsheet runtime warmup 警告属于外部工具启动，与 RGFormer 测试无关；该进程退出码0。
+
+- `tests.geometry_convolution.TestConvolutions.test_cgc_common_logit_offset_exact_max_and_derivatives`
+- `tests.geometry_convolution.TestConvolutions.test_cgc_common_logit_offset_real_grouped_scales_and_checkpoint`
+- `tests.geometry_convolution.TestConvolutions.test_cgc_forward_backward_and_references`
+- `tests.geometry_convolution.TestConvolutions.test_cgc_saturated_distance_kernel_reference_gradient`
+- `tests.geometry_convolution.TestConvolutions.test_cgc_saturated_distance_kernel_checkpoint_autocast`
+- `tests.geometry_convolution.TestConvolutions.test_cgc_tiny_competition_retains_reference_gradient`
+- `tests.geometry_convolution.TestConvolutions.test_cgc_diffuse_weak_opposing_message_retains_strong_gradient`
+- `tests.geometry_convolution.TestConvolutions.test_cgc_signed_competition_reaches_dynamic_edge_weight`
+- `tests.geometry_convolution.TestConvolutions.test_cgc_near_mean_competition_reaches_dynamic_edge_weight`
+- `tests.geometry_convolution.TestConvolutions.test_cgc_peaked_softmax_weight_gradient_checkpoint`
+- `tests.geometry_convolution.TestConvolutions.test_dynamic_affine_upper_range_rounding_and_forward_ad`
+- `tests.geometry_convolution.TestConvolutions.test_dynamic_affine_upper_range_real_projection_and_checkpoint`
+- `tests.geometry_convolution.TestConvolutions.test_dynamic_affine_residual_reaches_real_gc_and_cgc`
+- `tests.geometry_convolution.TestConvolutions.test_message_range_boundary_real_gc_cgc`
+- `tests.geometry_convolution.TestConvolutions.test_message_range_boundary_bf16_midpoint_real_cgc`
+- `tests.geometry_convolution.TestConvolutions.test_gc_forward_backward_direct`
+- `tests.geometry_convolution.TestConvolutions.test_cpu_bf16`
+- `tests.geometry_convolution.TestConvolutions.test_shared_groups_and_chunks`
+- `tests.dual_memory.TestStructureMemory.test_layer_geometry_reuse_real_gradients_rng_and_checkpoint`
+- `tests.dual_memory.TestStructureMemory.test_structure_residual_checkpoint_matches_whole_layer`
+- `tests.dual_memory.TestDualMemoryIntegration.test_checkpoint_rng_gradients_and_chunks`
+
+### 边界与集中待验
+
+本轮不宣称任意 FP32 分数全域正确舍入，也不恢复既有动态偏置、距离平方及其上游投影本身的舍入误差。FastTwoSum 的目标 FTZ 行为、真实 CUDA BF16 投影、候选发生率和资源影响、完整工业学习及正常 EOS 尚未验收。新增每个分块的候选归约/索引与整数修复会产生额外工作，不能仅凭 CPU 测试承诺 GPU 性能。未重跑全量 test_core、CLI、真实工业数据或目标 Windows/CUDA；所有历史有效待验及本轮补充按 `DEFERRED_VALIDATION.md` 集中执行。
 
 ## EC-184 · GC/CGC 动态权重分解仿射 FP32 上限舍入与局部 JVP 恢复
 

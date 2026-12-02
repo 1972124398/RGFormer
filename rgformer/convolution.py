@@ -797,6 +797,111 @@ class GeometryConvolution(nn.Module):
         return result[:, 0] if ungrouped else result
 
 
+# The absolute spacing of FP32 scores at 2**8 is 2**-15. At larger
+# common row offsets, rounding bias-distance before softmax can discard
+# a meaningful part (or all) of a competing key's distance penalty.
+# Preserve the native path for normal-scale rows.
+_CGC_LOGIT_SHIFT_MIN = 2.**8
+_CGC_LOGIT_REPAIR_ITEMS = 65536
+
+
+class _CenteredCGCLogits(torch.autograd.Function):
+    """Recover relative CGC log scores from the stored FP32 operands.
+
+    Softmax is invariant to a common row offset. Select the *exact*
+    maximum of the unrounded bias-distance scores, then round each
+    difference from that maximum once. The reference is a numerical
+    origin, not an additional learned term: VJP and JVP pass through the
+    native bias-distance graph (including the shared geometry broadcast).
+    """
+
+    @staticmethod
+    def forward(ctx, ordinary, rows, bias, distance):
+        repaired = ordinary.clone()
+        keys = ordinary.shape[-1]
+        distance = distance.expand_as(ordinary)
+        row_chunk = max(1, _CGC_LOGIT_REPAIR_ITEMS // keys)
+        for start in range(0, rows.numel(), row_chunk):
+            ix = torch.unravel_index(rows[start:start + row_chunk],
+                                     ordinary.shape[:-1])
+            high, b, d = ordinary[ix], bias[ix], distance[ix]
+            # A learned nonfinite bias is not a numerical origin. Keep
+            # the entire original row in that case. A finite bias with
+            # +Inf distance is the original saturated distance kernel.
+            finite_bias = torch.isfinite(b).all(-1, keepdim=True)
+            ties = (high == high.amax(-1, keepdim=True)) & finite_bias
+            # Rounding is monotonic; only equal *rounded* maxima can
+            # conceal a different exact maximum. FastTwoSum, with the
+            # larger-magnitude operand first, recovers the low word
+            # without overflowing the finite top score. Isolate all
+            # non-tied lanes before arithmetic, including -Inf scores.
+            a = b.masked_fill(~ties, 0.)
+            c = -d.masked_fill(~ties, 0.)
+            h = high.masked_fill(~ties, 0.)
+            a_first = a.abs() >= c.abs()
+            large = torch.where(a_first, a, c)
+            small = torch.where(a_first, c, a)
+            low = small - (h - large)
+            origin = low.masked_fill(~ties, -torch.inf).argmax(-1, keepdim=True)
+            del a, c, h, a_first, large, small, low, ties
+            b0 = b.gather(-1, origin).masked_fill(~finite_bias, 0.)
+            d0 = d.gather(-1, origin).masked_fill(~finite_bias, 0.)
+
+            # Recenter in the exact integer units of the four stored
+            # terms, rather than subtracting an already-rounded score.
+            # The exact origin matters: using an arbitrary tied key can
+            # leave another huge common offset among the best keys.
+            # Bound the integer workspace even if a legal row is wider
+            # than the repair block. Row selection itself still uses a
+            # complete key row, as required by the all-pairs kernel.
+            key_chunk = max(1, _CGC_LOGIT_REPAIR_ITEMS // b.shape[0])
+            for k in range(0, keys, key_chunk):
+                stop = min(k + key_chunk, keys)
+                bj, dj = b[:, k:stop], d[:, k:stop]
+                finite = finite_bias & torch.isfinite(dj)
+                terms = torch.stack((
+                    bj.masked_fill(~finite, 0.),
+                    -dj.masked_fill(~finite, 0.),
+                    -b0.expand_as(bj),
+                    d0.expand_as(dj)), dim=-1)
+                value = _exact_four_term_sum(terms.reshape(-1, 4)).reshape_as(bj)
+                value = value.masked_fill(~finite, -torch.inf)
+                repaired[ix + (slice(k, stop),)] = torch.where(
+                    finite_bias, value, high[:, k:stop])
+        return repaired
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        return grad_output, None, None, None
+
+    @staticmethod
+    def jvp(ctx, dordinary, _rows, _bias, _distance):
+        return dordinary
+
+
+def _cgc_log_weights(bias: torch.Tensor, squared_distance: torch.Tensor):
+    """Stable FP32 CGC log weights before the existing native softmax.
+
+    Bias is [B,G,Q,K]; squared_distance is [B,Q,K], shared over groups.
+    Only large finite top-score rows need the relative-score repair.
+    Genuine nonfinite learned biases / NaN scores keep native behavior;
+    +Inf distance with finite bias remains a zero-probability key.
+    The stored dynamic bias and stored squared distance themselves are
+    not recomputed. Normal rows keep their original FP32 score bits.
+    """
+    distance = squared_distance[:, None]
+    ordinary = -distance + bias
+    with torch.no_grad():
+        # no_grad does not disable forward AD; discrete selection uses
+        # primal values only. A NaN or +Inf maximum is never repaired.
+        top = ordinary.detach().amax(-1)
+        selected = torch.isfinite(top) & (top.abs() >= _CGC_LOGIT_SHIFT_MIN)
+        rows = selected.reshape(-1).nonzero(as_tuple=True)[0]
+    if rows.numel() == 0:
+        return ordinary
+    return _CenteredCGCLogits.apply(ordinary, rows, bias.detach(), distance.detach())
+
+
 class ContinuousGeometryConvolution(nn.Module):
     """All-pairs differentiable continuous kernel, without discrete KNN.
 
@@ -846,7 +951,7 @@ class ContinuousGeometryConvolution(nn.Module):
                 bias = scale.weight.from_projections(left[:, :, start:end, None],
                                                     right[:, :, None], eta)
                 with fp32(eta):
-                    log_weight = -squared_distance[:, None] + bias.float()
+                    log_weight = _cgc_log_weights(bias.float(), squared_distance)
                     weights = fp32_softmax(log_weight, dim=-1)
                     messages.append(_weighted_message_sum(weights, m))
             logits = self.scale_gate(torch.cat((center.float(), *messages), dim=-1))
