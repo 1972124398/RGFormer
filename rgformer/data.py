@@ -6,10 +6,12 @@ are the data provider's responsibility (DATA_SPEC v1.1.1).
 from __future__ import annotations
 
 from dataclasses import dataclass
+from collections import OrderedDict
 import hashlib
 import json
 import math
 import os
+import stat
 from pathlib import Path
 import random
 import re
@@ -355,9 +357,14 @@ def read_xyz(path: str | Path) -> torch.Tensor:
     path = Path(path)
     try:
         with path.open("rb") as stream:
-            values = np.fromiter(_xyz_values(stream, path), dtype=np.float32)
+            return _read_xyz_stream(stream, path)
     except OSError as exc:
         raise DataError(f"{path}: {exc}") from exc
+
+
+def _read_xyz_stream(stream, path):
+    """Strict shared parser for an already opened binary XYZ file."""
+    values = np.fromiter(_xyz_values(stream, path), dtype=np.float32)
     if values.size == 0:
         raise DataError(f"{path}: empty XYZ")
     return torch.from_numpy(values.reshape(-1, 3))
@@ -663,6 +670,65 @@ class SnapshotIndex:
             pass
 
 
+# DESIGN §2.1 permits lazy, bounded reuse of deterministic input sampling
+# within an immutable data snapshot. These limits are internal CPU resource
+# policy, not data/model capacity or new configuration fields.
+_TRAIN_SCAN_CACHE_BYTES = 8 * 1024 * 1024
+_TRAIN_SCAN_CACHE_ENTRIES = 64
+_TRAIN_SCAN_CACHE_MIN_FILE_BYTES = 1024 * 1024
+
+
+def _scan_signature(info):
+    # A best-effort freshness check, not a mutable-dataset protocol or a
+    # cryptographic identity. DATA_SPEC §5.5 requires immutable files.
+    return (info.st_dev, info.st_ino, info.st_size,
+            info.st_mtime_ns, info.st_ctime_ns)
+
+
+class _TrainingScanCache:
+    """Private, process-local LRU of sampled CPU points and mask only."""
+    def __init__(self):
+        self.pid = os.getpid()
+        self.entries = OrderedDict()
+        self.bytes = 0
+
+    def clear(self):
+        self.entries.clear()
+        self.bytes = 0
+        self.pid = os.getpid()
+
+    def discard(self, key):
+        entry = self.entries.pop(key, None)
+        if entry is not None:
+            self.bytes -= entry[3]
+
+    def get(self, key, signature):
+        entry = self.entries.get(key)
+        if entry is None:
+            return None
+        if entry[0] != signature:
+            self.discard(key)
+            return None
+        self.entries.move_to_end(key)
+        # DataLoader can move/serialize returned tensors into shared
+        # storage; callers can also mutate samples. Never expose cache
+        # storage, even with a single-process loader.
+        return entry[1].clone(), entry[2].clone()
+
+    def put(self, key, signature, points, mask):
+        size = points.numel() * points.element_size() + mask.numel() * mask.element_size()
+        self.discard(key)
+        if (size > _TRAIN_SCAN_CACHE_BYTES
+                or _TRAIN_SCAN_CACHE_ENTRIES < 1):
+            return
+        while self.entries and (self.bytes + size > _TRAIN_SCAN_CACHE_BYTES
+                                or len(self.entries) >= _TRAIN_SCAN_CACHE_ENTRIES):
+            _, removed = self.entries.popitem(last=False)
+            self.bytes -= removed[3]
+        self.entries[key] = (signature, points.clone(), mask.clone(), size)
+        self.bytes += size
+
+
 class PlateDataset(Dataset):
     """Map-style training dataset; targets are ordinary CPU tensor dicts."""
     def __init__(self, index: SnapshotIndex, num_points: int, grid_resolution: int,
@@ -671,6 +737,14 @@ class PlateDataset(Dataset):
         self.num_points = _integer(num_points, "num_points", 1)
         self.grid_resolution = _integer(grid_resolution, "grid_resolution", 1)
         self.input_seed = derive_seed(sampling_seed, "input")
+        self._scan_cache = _TrainingScanCache()
+
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        # Windows spawn serializes a dataset before worker execution.
+        # Do not serialize sampled tensor banks from the parent process.
+        state["_scan_cache"] = _TrainingScanCache()
+        return state
 
     def __len__(self):
         return len(self.index)
@@ -679,11 +753,51 @@ class PlateDataset(Dataset):
         xyz = read_xyz(record.scan)
         return spatial_sample(xyz, self.num_points, self.grid_resolution, self.input_seed)
 
+    def _training_scan(self, record: SampleRecord):
+        cache = self._scan_cache
+        if cache.pid != os.getpid():
+            cache.clear()
+        # A scan may be legitimately shared by more than one indexed
+        # record. The reference is NEVER cached here and the row lookup
+        # precedes this function for every draw. Include sampling settings
+        # in the key even though the production dataset fixes them.
+        path = record.scan
+        key = (path, self.num_points, self.grid_resolution, self.input_seed)
+        try:
+            # Reopen even on hits: missing/unreadable files are not masked
+            # by previously cached samples. Bind the signature to the
+            # opened file, not a separate path stat.
+            with path.open("rb") as stream:
+                info = os.fstat(stream.fileno())
+                eligible = (stat.S_ISREG(info.st_mode)
+                            and info.st_size >= _TRAIN_SCAN_CACHE_MIN_FILE_BYTES
+                            # Three FP32 coordinates and one bool per token.
+                            and self.num_points * (3 * 4 + 1) <= _TRAIN_SCAN_CACHE_BYTES
+                            and _TRAIN_SCAN_CACHE_ENTRIES > 0)
+                if eligible:
+                    signature = _scan_signature(info)
+                    hit = cache.get(key, signature)
+                    if hit is not None:
+                        return hit
+                else:
+                    cache.discard(key)
+                xyz = _read_xyz_stream(stream, path)
+                unchanged = eligible and _scan_signature(os.fstat(stream.fileno())) == signature
+            sample = spatial_sample(xyz, self.num_points, self.grid_resolution, self.input_seed)
+            if unchanged:
+                cache.put(key, signature, sample.points, sample.mask)
+            return sample.points, sample.mask
+        except (OSError, DataError) as exc:
+            cache.discard(key)
+            if isinstance(exc, OSError):
+                raise DataError(f"{path}: {exc}") from exc
+            raise
+
     def _load(self, record: SampleRecord):
         try:
-            sample = self._sample_scan(record)
+            points, point_mask = self._training_scan(record)
             ref = read_geometry_json(record.model)
-            return {"points": sample.points, "point_mask": sample.mask,
+            return {"points": points, "point_mask": point_mask,
                     "sample_index": record.sample_index, "sample_id": record.sample_id,
                     "target_plates": ref.training_tensors()}
         except (DataError, OSError) as exc:
@@ -693,6 +807,7 @@ class PlateDataset(Dataset):
         return self._load(self.index.lookup(index))
 
     def close(self):
+        self._scan_cache.clear()
         self.index.close()
 
 

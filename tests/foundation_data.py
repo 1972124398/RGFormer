@@ -351,6 +351,197 @@ class TestSnapshot(unittest.TestCase):
                 batches = list(loader)
                 self.assertEqual([b[0]["sample_index"] for b in batches],expected)
 
+    def test_training_scan_cache_reuses_only_fixed_scan(self):
+        with tempfile.TemporaryDirectory() as td:
+            dst = Path(td)/"db"
+            shutil.copytree(DB.parent,dst)
+            with closing(sqlite3.connect(dst/DB.name)) as con, con:
+                scan, = con.execute("SELECT scan FROM samples WHERE sample_index=0").fetchone()
+                con.execute("UPDATE samples SET scan=? WHERE sample_index=1",(scan,))
+            with data.SnapshotIndex(dst/DB.name) as index:
+                ds = data.PlateDataset(index,16,32,10903)
+                try:
+                    # Read an independent reference before the cache test.
+                    rec = index.lookup(0)
+                    want = data.spatial_sample(data.read_xyz(rec.scan),16,32,ds.input_seed)
+                    state = torch.get_rng_state().clone()
+                    with (patch.object(data,"_TRAIN_SCAN_CACHE_MIN_FILE_BYTES",0),
+                          patch.object(data,"_read_xyz_stream",wraps=data._read_xyz_stream) as parser,
+                          patch.object(data,"spatial_sample",wraps=data.spatial_sample) as sampler,
+                          patch.object(index,"lookup",wraps=index.lookup) as lookup,
+                          patch.object(data,"read_geometry_json",wraps=data.read_geometry_json) as refs):
+                        a = ds[0]
+                        self.assertEqual(parser.call_count,1)
+                        self.assertEqual(sampler.call_count,1)
+                        self.assertEqual(ds._scan_cache.bytes,16*13)
+                        # Neither the first miss nor later hits expose the
+                        # private cached storage. Targets are not cached.
+                        a["points"].fill_(123.)
+                        a["point_mask"].zero_()
+                        a["target_plates"]["center"].fill_(123.)
+                        b = ds[1]
+                        c = ds[0]
+                        self.assertEqual((parser.call_count,sampler.call_count),(1,1))
+                        self.assertEqual(lookup.call_count,3)
+                        self.assertEqual(refs.call_count,3)
+                        self.assertEqual((b["sample_index"],b["sample_id"]),(1,"sample_002"))
+                        self.assertEqual(len(b["target_plates"]["center"]),2)
+                        self.assertEqual(len(c["target_plates"]["center"]),1)
+                        for sample in (b,c):
+                            self.assertTrue(torch.equal(sample["points"],want.points))
+                            self.assertTrue(torch.equal(sample["point_mask"],want.mask))
+                        b["points"].fill_(321.)
+                        b["point_mask"].zero_()
+                        self.assertTrue(torch.equal(c["points"],want.points))
+                        self.assertTrue(torch.equal(ds[0]["points"],want.points))
+                        self.assertTrue(torch.equal(state,torch.get_rng_state()))
+                        # A reference failure on a scan-cache hit is still
+                        # an actual sample failure, never a stale target.
+                        model = index.lookup(1).model
+                        model.unlink()
+                        with self.assertRaisesRegex(data.DataError,"sample_index=1"):
+                            ds[1]
+                        self.assertEqual(parser.call_count,1)
+                        # Even though file mutation is forbidden by the
+                        # snapshot contract, do not hide obvious I/O errors.
+                        rec.scan.write_bytes(b"1 2 invalid\n")
+                        with self.assertRaisesRegex(data.DataError,"expected exactly three"):
+                            ds[0]
+                        self.assertEqual(len(ds._scan_cache.entries),0)
+                        rec.scan.write_bytes(b"0.125 0.25 0.5\n")
+                        d = ds[0]
+                        self.assertEqual(d["point_mask"].sum().item(),1)
+                        torch.testing.assert_close(d["points"][0],
+                                                   torch.tensor([.125,.25,.5]))
+                        rec.scan.unlink()
+                        with self.assertRaisesRegex(data.DataError,"sample_index=0"):
+                            ds[0]
+                        self.assertEqual(len(ds._scan_cache.entries),0)
+                finally:
+                    ds.close()
+
+    def test_training_scan_cache_budget_settings_and_process_scope(self):
+        with data.SnapshotIndex(DB) as index:
+            ds = data.PlateDataset(index,8,32,10904)
+            try:
+                with (patch.object(data,"_TRAIN_SCAN_CACHE_MIN_FILE_BYTES",0),
+                      patch.object(data,"_TRAIN_SCAN_CACHE_ENTRIES",2),
+                      patch.object(data,"_TRAIN_SCAN_CACHE_BYTES",2*8*13),
+                      patch.object(data,"_read_xyz_stream",wraps=data._read_xyz_stream) as parser):
+                    self.assertEqual(len(ds._scan_cache.entries),0)
+                    for i in (0,1,0,2):
+                        ds[i]
+                    self.assertEqual(parser.call_count,3)
+                    self.assertEqual(ds._scan_cache.bytes,2*8*13)
+                    self.assertEqual([key[0] for key in ds._scan_cache.entries],
+                                     [index.lookup(0).scan,index.lookup(2).scan])
+                    ds[1]
+                    self.assertEqual(parser.call_count,4)
+                    # Config changes are not used in production (a stage
+                    # builds a new dataset), but cannot yield a stale hit.
+                    ds.grid_resolution = 16
+                    a = ds[1]
+                    self.assertEqual(parser.call_count,5)
+                    want = data.spatial_sample(data.read_xyz(index.lookup(1).scan),
+                                               8,16,ds.input_seed)
+                    self.assertTrue(torch.equal(a["points"],want.points))
+                    self.assertTrue(torch.equal(a["point_mask"],want.mask))
+                    # Pickling drops the private cache and SQLite handle.
+                    restored = pickle.loads(pickle.dumps(ds))
+                    try:
+                        self.assertEqual(len(restored._scan_cache.entries),0)
+                        self.assertIsNone(restored.index._connection)
+                        restored[1]
+                        self.assertEqual(len(restored._scan_cache.entries),1)
+                    finally:
+                        restored.close()
+                    self.assertEqual(len(ds._scan_cache.entries),2)
+                    # Simulate the first call after a POSIX fork. A stale
+                    # process ID must clear even a matching key.
+                    ds._scan_cache.pid = -1
+                    before = parser.call_count
+                    ds[1]
+                    self.assertEqual(parser.call_count,before+1)
+                    self.assertEqual(len(ds._scan_cache.entries),1)
+                    ds.close()
+                    self.assertEqual(ds._scan_cache.bytes,0)
+                    ds[0]
+                    self.assertEqual(len(ds._scan_cache.entries),1)
+                # Exercise byte-based eviction independently of the
+                # entry count limit, and small-file admission separately.
+                ds.close()
+                with (patch.object(data,"_TRAIN_SCAN_CACHE_MIN_FILE_BYTES",0),
+                      patch.object(data,"_TRAIN_SCAN_CACHE_ENTRIES",64),
+                      patch.object(data,"_TRAIN_SCAN_CACHE_BYTES",2*8*13-1)):
+                    ds[0]; ds[1]
+                    self.assertEqual(ds._scan_cache.bytes,8*13)
+                    self.assertEqual([key[0] for key in ds._scan_cache.entries],
+                                     [index.lookup(1).scan])
+                ds.close()
+                ds[0]  # The ordinary small fixture is not admitted.
+                self.assertEqual(ds._scan_cache.bytes,0)
+                # A sampled tensor payload larger than the byte budget
+                # must be served normally without retaining it.
+                ds.close()
+                with (patch.object(data,"_TRAIN_SCAN_CACHE_MIN_FILE_BYTES",0),
+                      patch.object(data,"_TRAIN_SCAN_CACHE_BYTES",8*13-1)):
+                    ds[0]
+                    self.assertEqual(ds._scan_cache.bytes,0)
+                # The evaluator never uses the training cache, even for
+                # a large or repeatedly visited scan.
+                source = data.fixed_evaluation_source(index,5,42)
+                ev = data.EvaluationDataset(index,8,32,10904,source)
+                with (patch.object(data,"_TRAIN_SCAN_CACHE_MIN_FILE_BYTES",0),
+                      patch.object(data,"_read_xyz_stream",wraps=data._read_xyz_stream) as parser):
+                    ev[0]; ev[0]
+                    self.assertEqual(parser.call_count,2)
+                    self.assertEqual(ev._scan_cache.bytes,0)
+            finally:
+                ds.close()
+
+    def test_training_scan_cache_spawned_loader_owns_samples(self):
+        # A real regular file above the production admission threshold,
+        # not a patched threshold that is lost on Windows spawn.
+        with tempfile.TemporaryDirectory() as td:
+            dst = Path(td)/"db"
+            shutil.copytree(DB.parent,dst)
+            with data.SnapshotIndex(dst/DB.name) as index:
+                record = index.lookup(0)
+                record.scan.write_bytes(b"0.125 0.25 0.5\n"*80000)
+                self.assertGreater(record.scan.stat().st_size,
+                                   data._TRAIN_SCAN_CACHE_MIN_FILE_BYTES)
+                ds = data.PlateDataset(index,32,32,10905)
+                try:
+                    # A warm parent dataset does not ship its cache.
+                    first = ds[0]
+                    self.assertEqual(len(ds._scan_cache.entries),1)
+                    wanted = first["points"].clone()
+                    mask = first["point_mask"].clone()
+                    opts = load_training_config(ROOT/"configs/smoke.yaml")["loader"]
+                    opts = dict(opts,num_workers=1,persistent_workers=False,
+                                pin_memory=False,prefetch_factor=1)
+                    loader = DataLoader(ds,batch_sampler=[[0],[0],[0]],
+                        multiprocessing_context="spawn",
+                        **data._loader_options(opts,data.derive_seed(10905,"cache_spawn")))
+                    iterator = iter(loader)
+                    try:
+                        a = next(iterator)[0]
+                        self.assertTrue(torch.equal(a["points"],wanted))
+                        a["points"].zero_()
+                        a["point_mask"].zero_()
+                        for _ in range(2):
+                            b = next(iterator)[0]
+                            self.assertTrue(torch.equal(b["points"],wanted))
+                            self.assertTrue(torch.equal(b["point_mask"],mask))
+                            self.assertEqual(b["sample_id"],"sample_001")
+                        with self.assertRaises(StopIteration):
+                            next(iterator)
+                    finally:
+                        iterator._shutdown_workers()
+                    self.assertTrue(torch.equal(ds[0]["points"],wanted))
+                finally:
+                    ds.close()
+
     def test_five_fixture_samples_and_loader(self):
         c = load_training_config(ROOT/"configs/smoke.yaml")
         stage=resolve_stages(c)[0]

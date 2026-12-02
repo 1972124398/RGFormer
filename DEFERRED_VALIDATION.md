@@ -1,6 +1,6 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.108 / EC-108。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.109 / EC-109。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
@@ -640,3 +640,9 @@ py -3.11 diagnose.py infer --checkpoint model.pt --input scan.txt --timeout-seco
 - 目标 Windows/Python3.11/PyTorch2.10.0 cu128：执行 `tests.foundation_data.TestSampling.test_cpu_grid_rank_exact_order_and_overflow_fallback`、`test_cpu_rank_sampler_preserves_source_indices_and_rng` 及原采样、真实编码、评价/生成/训练专项，最终统一 `test_core`。当前CPU已验证int64最小/最大附近的负/正偏移、三轴跨度乘积等于2^63（最大合法序号为2^63-1）、单轴或乘积不可安全编码的回退、稳定XYZ和重合点源身份，及实际采样在不同容量/分布/NaN padding/宽整数网格下的FP32位模式、源索引、mask与模型RNG一致。CUDA可用时专项还检查大CUDA输入永不使用CPU序号路径；目前未执行。保持原同设备RNG及原不要求跨硬件逐位一致的契约。
 - 原FP32 `floor(x*grid_resolution/2)`、网格中心、范围检查、候选距离精算、代表与随机补足、最终稳定输出规则不变。仅对至少8192个有效CPU点检查网格轴向整数跨度；各跨度<=2^63-1且乘积<=2^63，才用混合进制唯一字典序int64 rank；检查使用Python任意精度整数，避免先做可能溢出的int64减法。任何超范围、小输入或CUDA保留原三个整数轴稳定排序；原三个XYZ稳定排序总保留。内部8192阈值是工程选择而非点数上限、配置项或新采样算法。额外 min/max、rank临时数组和整数操作的CPU内存/时间代价取决于分布。
 - 按 DESIGN §2.1、§2.3、§11.2 在目标实际数据/CPU线程/worker并发和磁盘条件下记录空间采样、`train.data_wait`、主机内存和整体吞吐。当前合成均匀/平面100万点、密集30万点，原/新真实完整 `spatial_sample` 各三次交替、8192容量/网格32、含重复和无效点，CPU两线程：中位耗时626.285→549.501ms、546.261→500.814ms、153.669→156.388ms；全部结果同位模式/源索引/RNG。密集分布略慢，不承诺普遍加速；原NumPy lexsort候选没有稳定收益而未采用。尚未测目标CPU、多worker峰值或真实工业数据，不外推整网收益。原目标CUDA、真实学习/正常EOS及所有累计待验保持。
+
+## EC-109 · 训练固定大扫描采样的进程独立有界LRU
+
+- 目标 Windows/Python3.11/PyTorch2.10.0 cu128：执行 `tests.foundation_data.TestSnapshot.test_training_scan_cache_reuses_only_fixed_scan`、`test_training_scan_cache_budget_settings_and_process_scope`、`test_training_scan_cache_spawned_loader_owns_samples` 及原训练/评价/数据失败测试，最终统一 `test_core`。当前Linux CPU执行真实SQLite、共享扫描的独立身份/参考、相同采样、独立返回存储、LRU/预算、配置、pickle/PID/close、文件状态变化与错误、评价直读及真实spawn DataLoader。目标还需验证Windows文件状态签名及原默认多worker/persistent_workers/pin_memory路径、跨阶段worker释放、共享内存与返回张量独立性；Linux spawn非Windows验收。
+- DESIGN §2.1、DATA_SPEC §5.4–5.5 允许固定快照按需有界采样缓存。EC-109 仅训练路径，按进程/PlateDataset隔离，原主键查询每次执行；文件至少1MiB且普通文件、采样输出字节满足预算才缓存。每进程最多64项及8MiB张量有效载荷（默认64项为6.5MiB；默认4 worker若全部填满为26MiB有效载荷，另有Python对象、返回副本、预取/pinned和分配器开销，不是总主机内存上限）。内部准入阈值/预算为实现选择，无新YAML字段；缓存不包含原始全点云、源索引、参考或网络特征，不预加载。命中重新打开文件并检查fstat签名（设备/文件号/大小/mtime_ns/ctime_ns），只复用同一采样配置的points/mask并复制返回；检测到变化重新解析，打开失败照常报错，参考每次严格读取。miss读取前后签名不同时不入缓存。spawn序列化丢弃缓存、进程变化清空、stage新建Dataset、close清空；固定评价/推理仍直接读取。不可变快照契约不改变；此签名不是强内容标识，不支持运行中修改数据，命中时不重读全部内容，无法承诺发现保留签名的改写或已打开文件的潜在读错误。
+- 目标实际工业库/CPU线程/磁盘和既有worker配置测量命中比例、实际 `train.data_wait`、冷读与主机峰值、整网吞吐。当前合成百万点文件，两条不同索引记录共享扫描，各有自身参考；EC-108原源码/EC-109实际Dataset各两个新实例，每实例按0,1,0,1读取。首次中位2361.20→2201.51ms；后续重复读取2201.26→0.204ms；四次累计中位8.955→2.202s（约75.4%降低）。全部采样FP32位模式、mask、身份、参考及RNG一致；默认一项缓存106496字节。首次时间差可能属于运行波动；缓存未命中无解析/采样节省，并有签名检查及副本开销。单进程热访问合成样本不代表真实工业库命中率、磁盘冷读、多worker或整网收益。原CUDA、真实学习/正常EOS及全部历史待验保留。

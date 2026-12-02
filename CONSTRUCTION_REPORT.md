@@ -1,6 +1,43 @@
-# RGFormer 施工证据 · v4.1.108 / EC-108
+# RGFormer 施工证据 · v4.1.109 / EC-109
 
-本文件是当前有效施工证据与关键历史实测的集中记录，不是从 EC-01 开始逐轮累加的完整日志。原始 EC-91 ZIP 保存完整 91 轮施工报告及旧 Git 历史。EC-108 实际生产优化及其验证如下；v4.1.91 恢复基线全量回归与旧轮次关键实测作为历史证据。
+本文件是当前有效施工证据与关键历史实测的集中记录，不是从 EC-01 开始逐轮累加的完整日志。原始 EC-91 ZIP 保存完整 91 轮施工报告及旧 Git 历史。EC-109 实际生产优化及其验证如下；v4.1.91 恢复基线全量回归与旧轮次关键实测作为历史证据。
+
+## EC-109 · 训练固定大扫描采样的进程独立有界LRU
+
+输入包 `RGFormer_Construction_108_v4.1.108.zip`，SHA256 `ca3c3dc2e124f78f0ed851620629e5da5ffc592e20faa827046739b9d4264cb8`，Git HEAD `f0bad1b657ed9f8a256a64ae843f3a0e99716cb6`。依据 DESIGN §2.1、§2.3、§11.2 与 DATA_SPEC §5.4–5.5 的固定快照、主键查询、确定性采样及按需有界缓存许可。正式技术、数据、整体施工方案、YAML、模型参数和训练/生成规则保持不变。
+
+**生产优化。** EC-107/108 已测量百万点文本读取及原固定空间采样成本；旧PlateDataset每次均重新处理扫描，即使相同路径、同一不可变快照及完全相同采样配置。EC-109 在 `rgformer/data.py` 增加私有 `_TrainingScanCache` 与 `_training_scan`。`read_xyz` 和训练miss统一通过 `_read_xyz_stream` 使用原严格三列ASCII语法、float64到FP32转换、错误行号、原np.fromiter；不改变点序、重复点和采样实现。训练每次 `__getitem__` 仍先执行原SQLite主键查询，再打开实际扫描文件。仅普通文件且至少1MiB、采样points/mask容量满足缓存预算时，检查同一打开文件的fstat签名（st_dev/st_ino/st_size/st_mtime_ns/st_ctime_ns）；缓存键为路径、num_points、grid_resolution、input_seed，允许不同合法索引记录引用同一扫描，但身份及参考每次独立读取。未命中、状态变化或不符合准入条件时走完整严格读取及原 `spatial_sample`；文件解析前后签名不同时不发布缓存。命中省略原始扫描读取和固定采样，只返回私有points/mask的clone。缓存首次存入也clone，确保返回给DataLoader或调用方的张量与缓存不共享存储。打开或解析失败删除对应旧项并保留原错误路径；参考JSON和训练张量每次读取，不能用缓存参考掩盖失败。不缓存源索引、原始全量点、学习特征、参考或网络结果。EvaluationDataset与独立推理保持原直接读取。
+
+缓存由每个PlateDataset/进程拥有，LRU按访问顺序淘汰；最多64项且最多8MiB张量有效载荷，两者独立生效。默认8192×(3×4+1)=106496字节/项，64项共6.5MiB；默认4 worker全部填满为26MiB有效载荷，非整个主机内存上限，另有Python对象、分配器、返回副本及prefetch/pin_memory开销。小文件或单项超过预算不缓存、不拒绝数据。Windows spawn序列化不带缓存，PID不符时清空，close清空，新stage Dataset独立；原worker关闭和索引身份规则不变。1MiB准入及64项/8MiB是本轮内部工程选择，无新增配置、输入容量或抽样限制。固定快照必须不可变，fstat只作低成本失效检查而非强内容校验；命中不重读文件全部内容，不能保证发现保留签名的改写或底层潜在读错误，不提供运行中修改数据库/数据的支持。
+
+**实际供数性能证据。** 本地 seed=10901 生成100万点三列TXT，`%.9g`，实际文件 37499239 字节（35.762MiB）。临时复制fixture数据库后令第0、1记录共享该扫描，各保留自身参考和sample_id。直接加载EC-108原data.py及EC-109现行生产代码，CPU两线程，固定capacity8192/grid32/sampling_seed10902；同一进程old/new/new/old顺序，每次建立独立SnapshotIndex/PlateDataset，连续按0,1,0,1真实读样本并关闭。每次检查实际输出points的FP32位模式、mask、sample_index/sample_id、全部参考训练张量、全局Torch RNG；均完全一致。未替换SQLite/解析/采样/参考实现。
+
+| 次序 | 版本 | 第1次ms | 第2次ms | 第3次ms | 第4次ms | 四次合计ms | 缓存张量字节 |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | old | 2537.264 | 2242.878 | 2180.558 | 2198.944 | 9159.644 | 0 |
+| 2 | new | 2224.387 | 0.365 | 0.197 | 0.186 | 2225.135 | 106496 |
+| 3 | new | 2178.629 | 0.318 | 0.210 | 0.189 | 2179.347 | 106496 |
+| 4 | old | 2185.138 | 2203.567 | 2217.915 | 2144.678 | 8751.297 | 0 |
+
+首次读取中位 2361.201→2201.508ms；后续重复读取（每版6次）中位 2201.255→0.204ms；四次累计时间中位 8955.470→2202.241ms，减少75.41%。新路径每个实例结束时1项106496字节缓存。首次耗时差受波动/文件缓存影响，不宣称冷读加速。合成固定重复访问命中场景的性能收益明确，但真实大库的命中率、不同worker分配、CPU峰值及整网训练吞吐未知；miss仍完整处理，额外签名与clone存在成本。临时合成数据及日志不交付。
+
+**功能专项。** 新增 `test_training_scan_cache_reuses_only_fixed_scan`：真实SQLite不同记录共享扫描、严格解析与采样实际调用次数、每次主键与参考读取、不同参考板数、miss/hit返回存储隔离、全局RNG、参考文件缺失及扫描变化/解析错误/缺失不被旧缓存掩盖。新增 `test_training_scan_cache_budget_settings_and_process_scope`：实际LRU命中提升优先级及淘汰、独立字节/条目预算、配置变化、pickle无缓存与索引连接、PID变化与close清空、单项超预算和小文件直读、评价直读。新增 `test_training_scan_cache_spawned_loader_owns_samples`：实际超过1MiB的重复点文件，预热父dataset后用Linux真实spawn DataLoader重复取样，修改首个返回样本不污染其余样本或父缓存，worker正常结束。三项初次实际通过（6.488s）；随后补充独立字节预算及小文件准入检查并纳入最终相关功能回归。原严格XYZ、整数网格排序、SQLite快照、随机抽样、失败不重抽等专项保持。
+
+**实际相关功能回归。** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，CUDA available=False。
+
+```text
+python -m unittest -v tests.foundation_data tests.training_engine tests.fixed_evaluation tests.generation tests.full_workflow
+Ran 87 tests in 49.745s
+OK (skipped=3)
+EC-14 workflow: updates=2 draws=4 K=5 best=False fixed={'timeout': 5} inference=timeout plates=143 JSON_F=0.0
+```
+
+相关五模块87项（84通过、3跳过、0失败、0错误），新增3项计入总数。未重跑全量 test_core。实际跳过项：
+- test_cuda_bf16_real_update (tests.training_engine.TestTrainingEngine.test_cuda_bf16_real_update) ... skipped 'target CUDA BF16 device unavailable'
+- test_cuda_real_formal_training (tests.fixed_evaluation.TestFormalTrainingIntegration.test_cuda_real_formal_training) ... skipped 'target CUDA BF16 device unavailable'
+- test_cuda_bf16 (tests.generation.TestRealGeneration.test_cuda_bf16) ... skipped 'target CUDA BF16 device unavailable'
+
+实际小容量工作流2次update、4次draw，固定评价K=5均timeout，独立推理timeout、已ADD143块、无best、JSON F=0。仅证明实际训练/评价/推理/部署路径执行，不证明正常EOS或真实学习，ADD数受墙钟保护而非板数上限。宿主spreadsheet runtime启动警告未影响测试退出码，不是项目依赖。目标Windows spawn、文件状态检查、默认多worker/pinned生命周期、实际工业库缓存命中率、主机资源、真实训练吞吐及原全部待验继续保留。核心链路已实现，后续以真实生产缺陷或目标验收证据驱动，不能把缓存命中测试当作模型学习验收。
 
 ## EC-108 · 大CPU点云稳定网格排序
 
