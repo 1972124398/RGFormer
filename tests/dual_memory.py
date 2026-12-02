@@ -895,6 +895,87 @@ class TestObservationMemory(unittest.TestCase):
                     for direct,replayed in zip(*results):
                         torch.testing.assert_close(direct,replayed,rtol=0,atol=0)
 
+    def test_post_affine_jvp_real_observation_output_norm(self):
+        """Both real bank projections enter a locally range-safe affine JVP.
+
+        Forward AD starts at the actual output-norm boundary: upstream
+        custom Softmax does not support end-to-end forward AD. The full
+        training VJP/checkpoint path is exercised by the existing tests.
+        """
+        from torch.autograd import forward_ad
+        from decimal import Decimal, localcontext
+
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for device in devices:
+            modes = [False] + ([True] if device == "cpu" or
+                               torch.cuda.is_bf16_supported() else [])
+            for amp in modes:
+                with self.subTest(device=device,bf16=amp):
+                    cfg = configuration()
+                    model = cfg["model"]
+                    model["encoder"]["stages"] = [
+                        dict(model["encoder"]["stages"][0],channels=4)]
+                    model["memory"].update(dim=4,output_norm=True,
+                        fine_tokens=2,coarse_tokens=2,fine_source_stage=0,
+                        coarse_source_stage=0,fusion_hidden_dims=[])
+                    module = ObservationMemory(model).to(device).train()
+                    source = torch.tensor([1.,-2.,3.,.5],device=device)
+                    with torch.no_grad():
+                        for projection in (*module.stage_projections,module.coarse_projection):
+                            projection.weight.copy_(torch.eye(4,device=device))
+                            projection.bias.copy_(65536.-source)
+                        for p in module.fusion.parameters():
+                            p.zero_()
+                        module.type_embedding.zero_()
+                        module.output_norm.weight.copy_(torch.tensor(
+                            [2.**-80,-2.**-81,0.,2.**-82],device=device))
+                        module.output_norm.bias.zero_()
+                    xyz = torch.zeros(1,2,3,device=device)
+                    mask = torch.tensor([[True,False]],device=device)
+                    feat = torch.stack((source,torch.full_like(source,float("nan"))))[None]
+                    direction = torch.tensor([2.**125,-2.**125,2.**125,-2.**125],
+                                             device=device)
+                    captured = []
+                    def inject(_module, args):
+                        (value,) = args
+                        captured.append(value.detach())
+                        # Actual fine and coarse banks receive independent
+                        # signed directions; padding deliberately carries NaN.
+                        live = (value == 65536.).all(-1,keepdim=True)
+                        signs = value.new_tensor([1.,1.,-1.,-1.])[None,:,None]
+                        tangent = torch.where(live,signs*direction,
+                                              float("nan")).to(value.dtype)
+                        return (forward_ad.make_dual(value,tangent),)
+
+                    handle = module.output_norm.register_forward_pre_hook(inject)
+                    try:
+                        with forward_ad.dual_level(),torch.autocast(
+                                device,dtype=torch.bfloat16,enabled=amp):
+                            out = module((tokens(feat,xyz,mask),),
+                                sampling_seed=41,grid_resolution=32,
+                                compute=cfg["compute"],use_checkpoint=False)
+                            primal, jvp = forward_ad.unpack_dual(out.features)
+                    finally:
+                        handle.remove()
+                    self.assertEqual(len(captured),1)
+                    self.assertEqual(int(out.mask.sum()),2)
+                    self.assertTrue((captured[0][out.mask] == 65536.).all())
+                    self.assertTrue((primal == 0).all())
+                    self.assertTrue((jvp[~out.mask] == 0).all())
+                    with localcontext() as ctx:
+                        ctx.prec = 200
+                        d = Decimal.from_float(module.output_norm.eps).sqrt()
+                        expected = torch.tensor([
+                            float(Decimal.from_float(float(g))*
+                                  Decimal.from_float(float(w))/d)
+                            for g,w in zip(direction.cpu(),
+                                           module.output_norm.weight.detach().cpu())],
+                            device=device,dtype=jvp.dtype)
+                    torch.testing.assert_close(jvp[out.mask],
+                        torch.stack((expected,-expected)),rtol=.025 if amp else 3e-6,atol=0.)
+                    self.assertTrue(torch.isfinite(jvp).all())
+                    self.assertNotEqual(float(jvp[out.mask][0,0].detach()),0.)
+
     def test_constant_near_mean_observation_output_norm_checkpoint(self):
         """Rounded same-sign affine factors retain their VJP through both real banks."""
         from contextlib import nullcontext

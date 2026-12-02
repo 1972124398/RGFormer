@@ -4861,6 +4861,117 @@ class TestComponents(unittest.TestCase):
                     for a, n in zip(ga, gn):
                         torch.testing.assert_close(a, n, rtol=0, atol=0)
 
+    def test_layer_norm_protected_post_affine_jvp_range(self):
+        """The output weight belongs after J, but before physical rounding."""
+        from decimal import Decimal, localcontext
+        from torch.autograd import forward_ad
+
+        def reference(x, g, w, eps):
+            with localcontext() as ctx:
+                ctx.prec = 220
+                weights = [Decimal.from_float(float(a)) for a in w.detach().cpu()]
+                result = []
+                for xv, gv in zip(x.detach().cpu(), g.detach().cpu()):
+                    a, b = ([Decimal.from_float(float(v)) for v in row]
+                            for row in (xv, gv))
+                    c = [v - sum(a)/len(a) for v in a]
+                    h = [v - sum(b)/len(b) for v in b]
+                    var = sum(v*v for v in c)/len(c) + Decimal.from_float(eps)
+                    cov = sum(v*u for v,u in zip(c,h))/len(c)
+                    result.append([float((u-v*cov/var)*weight/var.sqrt())
+                                   for v,u,weight in zip(c,h,weights)])
+            return torch.tensor(result, dtype=x.dtype)
+
+        def jvp(m, x, g):
+            with forward_ad.dual_level():
+                result = m(forward_ad.make_dual(x, g))
+                return forward_ad.unpack_dual(result).tangent
+
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for device in devices:
+            modes = [False] + ([True] if device == "cpu" or
+                               torch.cuda.is_bf16_supported() else [])
+            for amp in modes:
+                dtype = torch.bfloat16 if amp else torch.float32
+                # Wide centered directions; zero and negative output
+                # factors, and a genuinely out-of-range final lane.
+                cases = [
+                    ([65536.]*4, [2.**125,-2.**125,2.**125,-2.**125],
+                     [2.**-80,-2.**-80,0.,1.]),
+                    # Mixed-direction exact centering then independent
+                    # output scales (not an input affine contraction).
+                    ([65536.]*4, [2.**120,2.**-120,-2.**120,2.**-120],
+                     [2.**-80,2.**100,2.**-80,-2.**100]),
+                    # Nonconstant transverse JVP, too small when stored
+                    # before multiplying by a finite large weight.
+                    ([2.**66,-2.**66,2.**66,-2.**66],
+                     [2.**-125,2.**-125,-2.**-125,-2.**-125],
+                     [2.**120,-2.**120,2.**119,0.]),
+                    # Nonconstant pure radial: epsilon term itself is
+                    # below FP32 range before the learned output factor.
+                    ([2.**66,-2.**66,2.**66,-2.**66],
+                     [1.,-1.,1.,-1.], [2.**120,-2.**119,0.,2.**120]),
+                ]
+                if not amp:
+                    # CPU stored subnormal input (GPU FTZ is separately
+                    # tracked; use a normal direction on target devices).
+                    if device == "cpu":
+                        cases.append(([65536.]*4,
+                                      [2.**120,2.**-149,-2.**120,2.**-149],
+                                      [2.**-80,2.**100,2.**-80,-2.**100]))
+                for xv, gv, wv in cases:
+                    with self.subTest(device=device,bf16=amp,direction=gv):
+                        m = RangeSafeLayerNorm(4,bias=False).to(device)
+                        with torch.no_grad():
+                            m.weight.copy_(torch.tensor(wv,device=device))
+                        x = torch.tensor([xv,xv,xv,[1.,2.,4.,8.]],
+                                         dtype=dtype,device=device).T.contiguous().T
+                        g = torch.tensor([gv,[-v for v in gv],[0.]*4,[.5,-1.,2.,3.]],
+                                         dtype=dtype,device=device)
+                        with torch.autocast(device,dtype=torch.bfloat16,enabled=amp):
+                            with patch("rgformer.components._WEIGHTED_REPAIR_ITEMS",3):
+                                got = jvp(m,x,g)
+                            with forward_ad.dual_level():
+                                native = F.layer_norm(
+                                    forward_ad.make_dual(x[-1:],g[-1:]),
+                                    (4,),m.weight,None,m.eps)
+                                native_jvp = forward_ad.unpack_dual(native).tangent
+                        want = reference(x[:-1],g[:-1],m.weight,m.eps)
+                        torch.testing.assert_close(got[:-1].cpu().double(),want.double(),
+                                                   rtol=.025 if amp else 3e-6,atol=0.)
+                        self.assertTrue((got[2] == 0).all())
+                        torch.testing.assert_close(got[-1:],native_jvp,rtol=0,atol=0.)
+                        with torch.autocast(device,dtype=torch.bfloat16,enabled=amp):
+                            bad = g.clone()
+                            bad[0,0] = float("inf")
+                            bad_jvp = jvp(m,x,bad)
+                        self.assertFalse(torch.isfinite(bad_jvp[0]).all())
+                        torch.testing.assert_close(bad_jvp[1:],got[1:],rtol=0,atol=0.)
+
+        # Ordinary live parameter directions are still added after the
+        # input Jacobian. Exercise both weight and bias with actual duals.
+        m = RangeSafeLayerNorm(4)
+        x = torch.tensor([[65536.,65537.,65538.,65539.]])
+        g = torch.tensor([[.5,-1.,2.,3.]],requires_grad=True)
+        w = torch.tensor([.5,-2.,1.,3.],requires_grad=True)
+        b = torch.tensor([1.,2.,3.,4.],requires_grad=True)
+        dw = torch.tensor([.25,1.,-.5,2.])
+        db = torch.tensor([.1,-.1,.3,-.3])
+        from torch.func import functional_call
+        with forward_ad.dual_level():
+            y = functional_call(m,{"weight":forward_ad.make_dual(w,dw),
+                                   "bias":forward_ad.make_dual(b,db)},
+                                (forward_ad.make_dual(x,g),))
+            primal, got = forward_ad.unpack_dual(y)
+        base = F.layer_norm(x.double()-65536.,(4,),eps=m.eps).float()
+        want = reference(x,g,w,m.eps) + base*dw + db
+        torch.testing.assert_close(got,want,rtol=3e-6,atol=2e-6)
+        torch.testing.assert_close(primal,base*w+b,rtol=3e-6,atol=2e-6)
+        probe = torch.tensor([[1.,-2.,3.,-4.]])
+        mixed = torch.autograd.grad((got*probe).sum(),g)[0]
+        expected = reference(x,probe*w.detach(),torch.ones(4),m.eps)
+        torch.testing.assert_close(mixed,expected,rtol=3e-6,atol=2e-6)
+
     def test_layer_norm_constant_near_mean_recovery(self):
         """Same-sign centering and rounded affine products must not erase VJPs."""
         from contextlib import nullcontext

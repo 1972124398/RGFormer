@@ -183,9 +183,53 @@ def _layer_norm_restore_work(value, shift):
     return torch.ldexp(torch.ldexp(mantissa, first), exponent - first)
 
 
+def _layer_norm_post_affine(ordinary, numerator, denominator, shift, weight,
+                            *, force=None):
+    """Apply an output affine factor without rounding the bare JVP first.
+
+    Only exceptional lanes (a nonnormal or nonfinite bare value) use
+    separate normal binary work units for the live numerator, denominator
+    and learned weight. A zero weight can then annihilate a finite real
+    derivative even when its unweighted FP32 representation is infinite.
+    The ordinary path, including genuine nonfinite operands, is unchanged.
+    """
+    with torch.no_grad():
+        bad = (~torch.isfinite(ordinary)
+               | (ordinary.abs() < torch.finfo(torch.float32).tiny))
+        if force is not None:
+            bad = bad | force
+        repair = (bad & torch.isfinite(numerator)
+                  & torch.isfinite(denominator) & (denominator > 0.)
+                  & torch.isfinite(weight))
+        # Exponents are detached, while all multiplicands stay live.
+        # Normal powers of two also lift stored subnormals into a normal
+        # working range before multiplication/division.
+        def binary_unit(value):
+            exponent = _stored_fp32_frexp(value.detach())[1]
+            exponent = exponent.clamp(-120, 120)
+            return torch.ldexp(torch.ones_like(value), exponent), exponent
+
+        # Neutralize inactive operands before computing their work units.
+        nv = torch.where(repair, numerator.detach(), 0.)
+        dv = torch.where(repair, denominator.detach(), 1.)
+        wv = torch.where(repair, weight.detach(), 1.)
+        nu, ne = binary_unit(nv)
+        du, de = binary_unit(dv)
+        wu, we = binary_unit(wv)
+    n = torch.where(repair, numerator, 0.) / nu
+    d = torch.where(repair, denominator, 1.) / du
+    w = torch.where(repair, weight, 1.) / wu
+    restored = _layer_norm_restore_work((n / d) * w,
+                                        shift + ne - de + we)
+    # Do not feed an overflowing bare value into a zero affine lane.
+    native = (torch.where(repair, 0., ordinary)
+              * torch.where(repair, 1., weight))
+    return torch.where(repair, restored, native)
+
+
 def _layer_norm_radial_recovery(ordinary, scaled, normalized, denom, unit,
                                 direction, centered, tangent, direction_shift,
-                                affine_shift, eps):
+                                affine_shift, eps, post_weight=None):
     """Recover severely cancelled protected-row radial directions.
 
     For v=delta/unit, c=v-mean(v), d=sqrt(mean(c*c)+eps/unit**2),
@@ -255,8 +299,8 @@ def _layer_norm_radial_recovery(ordinary, scaled, normalized, denom, unit,
             work_shift = work_shift + row_bank(affine_shift)
         eps_mantissa, eps_shift = math.frexp(eps)
 
-    transverse = _layer_norm_restore_work(residual / d,
-                                          work_shift - feature_shift)
+    transverse_shift = work_shift - feature_shift
+    transverse = _layer_norm_restore_work(residual / d, transverse_shift)
     # Epsilon is a normal mantissa plus an integer exponent. Its square
     # scaled by the feature unit would underflow for large feature rows.
     # Restore the complete physical exponent only after computing the
@@ -264,14 +308,35 @@ def _layer_norm_radial_recovery(ordinary, scaled, normalized, denom, unit,
     # final projection, preventing a common-direction leakage.
     radial = (((hspan / span) / d) / d) * eps_mantissa
     radial = radial * (n - n.mean(-1, keepdim=True))
-    radial = _layer_norm_restore_work(
-        radial, work_shift - 3 * feature_shift + eps_shift)
+    radial_shift = work_shift - 3 * feature_shift + eps_shift
+    radial_work = radial
+    radial = _layer_norm_restore_work(radial_work, radial_shift)
     recovered = transverse + radial
+    if post_weight is not None:
+        # If the sum is outside normal FP32 range, apply the output
+        # weight to both physical components before their final addition.
+        # Otherwise retain the original radial sum and affine ordering.
+        with torch.no_grad():
+            risky = ((~torch.isfinite(recovered)
+                      | (recovered.abs() < torch.finfo(torch.float32).tiny))
+                     & torch.isfinite(residual) & torch.isfinite(d)
+                     & (d > 0.) & torch.isfinite(radial_work)
+                     & torch.isfinite(post_weight))
+        weighted_transverse = _layer_norm_post_affine(
+            transverse, residual, d, transverse_shift, post_weight, force=risky)
+        weighted_radial = _layer_norm_post_affine(
+            radial, radial_work, torch.ones_like(d), radial_shift,
+            post_weight, force=risky)
+        native = (torch.where(risky, 0., recovered)
+                  * torch.where(risky, 1., post_weight))
+        recovered = torch.where(risky, weighted_transverse + weighted_radial,
+                                native)
     return ordinary.reshape(-1, width).index_copy(0, rows, recovered).reshape_as(ordinary)
 
 
 def _layer_norm_constant_recovery(ordinary, delta, denom, work_direction,
-                                  tangent, direction_peak, upstream, affine_weight):
+                                  tangent, direction_peak, upstream, affine_weight,
+                                  *, post_weight=None, bare_ordinary=None):
     """Repair the centered Jacobian of selected constant feature rows.
 
     A true constant row has J(h)_i = (C*h_i - sum(h))/(C*sqrt(eps)).
@@ -291,7 +356,10 @@ def _layer_norm_constant_recovery(ordinary, delta, denom, work_direction,
     subtracting the sum. Apply a normal reciprocal mantissa and its
     separate exponent directly to the integer numerator. This avoids
     rounding the centered direction before epsilon amplification.
-    Keep the existing analytic VJP graph for mixed derivatives/JVP.
+    For an affine JVP the weight instead belongs AFTER the centered
+    numerator. Incorporate its stored mantissa and exponent at writeback
+    so a bare derivative cannot overflow or lose a subnormal lane first.
+    Keep the existing analytic graph for mixed derivatives/JVP.
     """
     width = delta.shape[-1]
     # The production feature widths are much smaller. The integer count
@@ -325,9 +393,18 @@ def _layer_norm_constant_recovery(ordinary, delta, denom, work_direction,
                        & torch.isfinite(direction_peak)
                        & (tangent.detach().abs().amin(-1, keepdim=True)
                           <= direction_peak * (64 * torch.finfo(torch.float32).eps)))
+        selected = mixed | near_center
+        if post_weight is not None:
+            # A nonnormal bare JVP can be representable after the output
+            # affine. Include these rows even when centering is well
+            # conditioned. A truly constant direction needs no repair.
+            bare = bare_ordinary.detach()
+            range_risk = (~torch.isfinite(bare)
+                          | (bare.abs() < torch.finfo(torch.float32).tiny))
+            selected |= varies & range_risk.any(-1, keepdim=True)
         _, de = torch.frexp(denom.detach())
         candidates = ((delta.detach() == 0).all(-1, keepdim=True)
-                      & (mixed | near_center) & torch.isfinite(peak)
+                      & selected & torch.isfinite(peak)
                       & torch.isfinite(denom.detach()) & (denom.detach() > 0.)
                       & (de >= -64) & (de <= 64)
                       & torch.isfinite(source).all(-1, keepdim=True))
@@ -378,10 +455,24 @@ def _layer_norm_constant_recovery(ordinary, delta, denom, work_direction,
                 numerators.mul_(width)
                 numerators.sub_(sums[:, None, :].expand(-1, lanes, -1)
                                 .reshape(-1, 21))
-                factor = reciprocal[:, None].expand(-1, lanes).reshape(-1)
-                exponent = dex[:, None].expand(-1, lanes).reshape(-1)
-                values = _round_scaled_fp32_radix(numerators, factor,
-                                                   -298 - exponent)
+                factor = reciprocal[:, None].expand(-1, lanes)
+                exponent = -dex[:, None].expand(-1, lanes)
+                if post_weight is not None:
+                    lane_weight = post_weight[k:stop].detach()
+                    finite_weight = torch.isfinite(lane_weight)
+                    # A genuine nonfinite affine factor keeps its original
+                    # propagation from the repaired *bare* derivative.
+                    # Other lanes must not lose their independent repair.
+                    wm, we = _stored_fp32_frexp(
+                        torch.where(finite_weight, lane_weight, 1.))
+                    factor = factor * wm
+                    exponent = exponent + we
+                values = _round_scaled_fp32_radix(
+                    numerators, factor.reshape(-1), -298 + exponent.reshape(-1))
+                if post_weight is not None:
+                    values = torch.where(finite_weight, values.reshape(count, lanes),
+                                         values.reshape(count, lanes) * lane_weight
+                                         ).reshape(-1)
                 keys = torch.arange(k, stop, device=source.device)
                 locations.append((ids[:, None] * width + keys).reshape(-1))
                 repaired.append(values)
@@ -390,7 +481,8 @@ def _layer_norm_constant_recovery(ordinary, delta, denom, work_direction,
     return _SelectedGradientValues.apply(ordinary, indices, values)
 
 
-def _layer_norm_work_direction(delta, unit, eps, upstream, affine_weight=None):
+def _layer_norm_work_direction(delta, unit, eps, upstream, affine_weight=None,
+                               *, post_weight=None):
     """Evaluate the protected row's Jacobian in two binary work units.
 
     The normalization Jacobian is symmetric. Center the incoming direction,
@@ -458,13 +550,18 @@ def _layer_norm_work_direction(delta, unit, eps, upstream, affine_weight=None):
         first = torch.ldexp(torch.ones_like(unit), first_shift)
         second = torch.ldexp(torch.ones_like(unit), second_shift)
         third = torch.ldexp(torch.ones_like(unit), remaining - second_shift)
-    ordinary = (((tangent / denom) * first) * second) * third
+    bare = (((tangent / denom) * first) * second) * third
+    ordinary = bare
+    if post_weight is not None:
+        ordinary = _layer_norm_post_affine(
+            bare, tangent, denom, physical_shift, post_weight)
     ordinary = _layer_norm_constant_recovery(
         ordinary, delta, denom, upstream, tangent, peak / direction_unit,
-        source_upstream, affine_weight)
+        source_upstream, affine_weight, post_weight=post_weight,
+        bare_ordinary=bare if post_weight is not None else None)
     return _layer_norm_radial_recovery(
         ordinary, scaled, normalized, denom, unit, direction, centered,
-        tangent, direction_shift, affine_shift, eps)
+        tangent, direction_shift, affine_shift, eps, post_weight)
 
 
 class _RangeSafeNormalized(torch.autograd.Function):
@@ -628,11 +725,12 @@ class _RangeSafeAffineNormalized(torch.autograd.Function):
     def jvp(ctx, ddelta, _dunit, _deps, dweight, dbias):
         delta, unit, weight = ctx.saved_tensors
         with fp32(delta):
-            # Preserve the previous local forward-mode affine rule. The
-            # wide-product recovery above concerns the input VJP, whose
-            # multiplication occurs before the normalization Jacobian.
-            tangent = (_layer_norm_work_direction(delta, unit, ctx.eps, ddelta)
-                       * weight if ddelta is not None else torch.zeros_like(delta))
+            # JVP = weight * J(delta) ddelta, not J(delta)(weight*ddelta).
+            # Carry the output weight through physical writeback so an
+            # unrepresentable bare derivative need not be stored first.
+            tangent = (_layer_norm_work_direction(
+                delta, unit, ctx.eps, ddelta, post_weight=weight)
+                if ddelta is not None else torch.zeros_like(delta))
             if dweight is not None:
                 normalized = _layer_norm_work_moments(delta, unit, ctx.eps)[0]
                 tangent = tangent + normalized * dweight
