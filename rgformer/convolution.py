@@ -21,7 +21,7 @@ from .components import (MLP, fp32, fp32_geometry_tanh, gather_tokens,
                          learned_gate_sigmoid, fp32_softmax, masked_softmax, zero_invalid,
                          zero_masked_mean, fp32_weighted_sum as _weighted_message_sum,
                          _compensated_product_words, _WEIGHTED_REPAIR_ITEMS)
-from ._fp32_words import _two_sum, sum_words
+from ._fp32_words import _two_sum, sum_words, _exact_four_term_sum
 from .geometry import EPS
 from .numeric_contract import require_fp32_scalar
 from .measurement import geometry_phase
@@ -63,8 +63,9 @@ def _sum_edge_affine(left, right, geometric, bias, valid=None):
     selected finite lanes, sum four terms as two-word expansions in
     shared binary units, then restore the physical scale. Nonfinite
     input projections are not sanitized; rejected GC edges are not
-    repaired. The 100-exponent span bounds the compensation arithmetic,
-    not the legal range of the ordinary implementation.
+    repaired. The 100-exponent span bounds only the fast compensation
+    arithmetic. Wider finite candidates use an exact, bounded integer sum
+    of the four stored terms, rounded once to FP32.
     """
     ordinary = left + right + geometric + bias
     with torch.no_grad():
@@ -100,9 +101,19 @@ def _sum_edge_affine(left, right, geometric, bias, valid=None):
             value = high + low
             outer = common.clamp(-126, 126)
             recovered = torch.ldexp(torch.ldexp(value, common - outer), outer)
-            # If the span is outside the repair contract or the actual
-            # result is not representable, retain the original behavior.
-            repaired[ix] = torch.where(safe & torch.isfinite(recovered),
+            # The common-unit expansion cannot represent arbitrarily
+            # separated significands. A large pair can cancel exactly while
+            # a much smaller stored term (even subnormal) is the entire
+            # affine value. Do not discard those rows or attempt to scale
+            # all terms into one FP32 exponent. Repair only the exceptional
+            # finite subset, in the existing bounded candidate block.
+            wide = (~safe).nonzero(as_tuple=True)[0]
+            if wide.numel():
+                recovered[wide] = _exact_four_term_sum(terms[wide])
+            # Preserve the existing behavior for genuinely unrepresentable
+            # results. This changes neither projection rounding nor the
+            # additive autograd path below.
+            repaired[ix] = torch.where(torch.isfinite(recovered),
                                        recovered, ordinary[ix])
     return _EdgeAffineForward.apply(ordinary, repaired)
 

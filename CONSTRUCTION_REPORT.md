@@ -1,6 +1,55 @@
-# RGFormer 施工证据 · v4.1.178 / EC-178
+# RGFormer 施工证据 · v4.1.179 / EC-179
 
-本文件记录现行施工证据及关键历史实测。EC-177 及更早记录保留；历史策略以各轮当时实现为准。
+本文件记录现行施工证据及关键历史实测。EC-178 及更早记录保留；历史策略以各轮当时实现为准。
+
+## EC-179 · GC/CGC 动态权重首层宽指数抵消精确恢复
+
+**状态：** 生产缺陷整改完成，定向 CPU 功能回归通过。输入基线 v4.1.178 / Git `6a7c8f6a3f87b701f3164e95e5a754247db51626`，输入 ZIP SHA256 `abcd138018bca44b85080a2e7e89864ed33e9ee7626aa69211378c55136da524`。本轮依据已有宽指数回退边界自主选题，直接复现现有真实生产函数的有限投影和错误，并修复；并非已证实的工业学习故障。
+
+### 缺陷与生产实现
+
+依据 DESIGN §3.2 / §3.5 / §8.3，EC-179 修复 GC/CGC 共用 DynamicEdgeMLP 的 FP32 分解首层仿射求和在有限输入宽指数抵消时丢失残差的真实缺口。保留原普通四项加法、原候选条件、100 指数跨度内的原双字补偿及真实非有限传播；仅对已经选中的跨度超过100的有限候选，在原65536项分块内通过10个 radix-2**30 的 int64 limb 精确累加四个已存储 FP32 投影项并一次舍入到 FP32（含次正规数、tie-to-even、宽有限中间溢出）；只有恢复结果有限才写回。保持原加法 VJP、共享组及几何广播归约、padding/半径屏蔽、独立各尺度参数、BF16 投影舍入、原 checkpoint、RNG、缓存及全部模型/配置/权重契约。不引入 FP64 设备计算或持久状态。新增一项独立精确舍入/屏蔽/VJP 专项，扩展两项已有数值与真实 GC/CGC 前后向测试；15项直接相关 CPU 功能回归全部通过（9.633秒，0失败/错误/跳过）。目标 CUDA 次正规与 FTZ、整数 scatter/carry 工作区及实际同步/吞吐、真实数据学习和历史待验统一完成。
+
+- 旧 `_sum_edge_affine` 对已经选中的有限候选使用共享指数单位及双字和；当任一非零项相对最大项的指数差超过100，直接保留旧的普通结果，即使大项正负抵消后小项才是整个合法结果。实际 EC-178 / EC-179 CPU 对照（四项均为存储 FP32 值）：
+
+| 四项投影 | EC-178 | EC-179 |
+| --- | --- | --- |
+| 2^120, 2^-20, -2^120, 0 | 0 | 2^-20 |
+| 2^127, 2^-149, -2^127, 0 | 0 | 2^-149 |
+| -2^127, -2^-149, 2^127, 0 | 0 | -2^-149 |
+| 2^120, 2^-25, -2^120, 2^-26 | 2^-26 | 3×2^-26 |
+| 2^127, 2^127, -2^127, 2^-100 | Inf | 2^127 |
+
+- `rgformer/_fp32_words.py` 增加内部 `_exact_four_term_sum`：从存储 float32 的位模式拆出符号、24位以内的整数有效数及指数，使用 2^-150 作为整数单位。任一有限数占最多278位，四项有符号和占最多280位，10个30位 limb 足以容纳；每个项只写两个相邻 limb，int64 进位和 scatter 累加范围有界。复用已有 `_round_fp32_radix` 完成最近偶数一次舍入；不改已有产品和或 EMA 的舍入器。以 2^-150 为单位特意保留最小 FP32 次正规数下方的 guard bit。
+- `rgformer/convolution.py` 在原选中候选块内，只将原 `~safe` 宽指数子集送入精确 helper。其他候选使用原双字补偿，普通/无效/非有限输入选择与真不可表示结果策略不变。精确分支不参加数值补偿本身的梯度，沿原 `_EdgeAffineForward` 保留 native additive VJP 及 upstream 高阶方向；不尝试恢复 BF16/FP32 三个投影已损失的低位，不改变第一层参数分解、逐组/逐尺度共享规则或 MLP 后续掩码。
+
+### 实际功能证据
+
+- 新 `test_dynamic_affine_wide_exponent_exact_rounding_and_mask`：704个定向四项有限输入，含四项排列、宽指数正负抵消、正负最小次正规数、精确零、中间溢出以及大值 midpoint 两侧的极小 sticky 项；使用独立 Fraction / Python 整数到 FP32 位模式参考，实际 helper 逐位一致；生产候选按原策略对照通过。使用29项小块覆盖分块、真实广播 valid mask、共享组/几何/偏置 VJP 与 upstream 二阶方向。
+- 更新 `test_dynamic_affine_finite_cancellation_and_native_vjp` 的原 out-of-span 失败预期；其普通、拒绝、真非有限与既有2048组定向语料保留。扩展 `test_dynamic_affine_residual_reaches_real_gc_and_cgc`：实际 GC、CGC 权重分解的 2^24 与 2^120 近抵消、实际 FP32/CPU BF16、两种原查询块和 non-reentrant checkpoint、输出与独立 sigmoid/softmax 参考、真实参数梯度。全部通过。
+- Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，CUDA unavailable，OMP/MKL/OpenBLAS=1。最终同次15项 CPU 定向功能回归：9.633秒，0失败、0错误、0跳过，退出0（另有3项预跑，不重复统计）。解释器有不相关的 spreadsheet runtime warmup warning，未影响 unittest。相关范围：
+
+```text
+tests.geometry_convolution.TestConvolutions.test_dynamic_affine_wide_exponent_exact_rounding_and_mask
+tests.geometry_convolution.TestConvolutions.test_dynamic_affine_finite_cancellation_and_native_vjp
+tests.geometry_convolution.TestConvolutions.test_dynamic_affine_residual_reaches_real_gc_and_cgc
+tests.geometry_convolution.TestConvolutions.test_gc_forward_backward_direct
+tests.geometry_convolution.TestConvolutions.test_gc_rejected_edge_hidden_and_message_gradients
+tests.geometry_convolution.TestConvolutions.test_gc_padding_anchor_does_not_read_safe_index_feature
+tests.geometry_convolution.TestConvolutions.test_empty_neighborhood_and_invalid_padding
+tests.geometry_convolution.TestConvolutions.test_shared_groups_and_chunks
+tests.geometry_convolution.TestConvolutions.test_cpu_bf16
+tests.geometry_convolution.TestConvolutions.test_gc_descriptor_direct_construction_real_replay
+tests.geometry_convolution.TestConvolutions.test_gc_shared_masked_descriptor_real_forward_backward
+tests.geometry_convolution.TestConvolutions.test_fused_message_residual_reaches_real_gc_cgc_and_gradients
+tests.geometry_convolution.TestConvolutions.test_cgc_saturated_distance_kernel_checkpoint_autocast
+tests.observation_encoder.TestObservationHierarchy.test_gc_residual_chunk_checkpoint_matches_whole_residual
+tests.observation_encoder.TestObservationHierarchy.test_grc_static_chunk_replay_matches_residual_checkpoints
+```
+
+### 边界与累计待验
+
+本轮不声称所有四项加法均正确舍入：原候选筛选以及100指数跨度内的双字补偿保持；真实非有限输入或真不可表示的结果保持既有策略。宽分支需要每个已有候选块内额外 nonzero 选择及有界整数工作区，可能产生设备同步、scatter/carry 开销；在目标 CUDA 实测其占比、峰值及吞吐，不能用 CPU 定向复现推断训练速度、真实学习质量。完整 test_core、CLI、目标 Windows/Python3.11/CUDA BF16 与真实数据未在本轮重跑。保留历史全部有效待验，按 DEFERRED_VALIDATION.md 统一验收。
 
 ## EC-178 · GC 五通道几何描述符直接构造与原始边工作区复用
 

@@ -8,6 +8,8 @@ from copy import deepcopy
 from contextlib import ExitStack
 import math
 import random
+import itertools
+from fractions import Fraction
 import unittest
 from unittest.mock import patch
 
@@ -24,6 +26,7 @@ from rgformer.convolution import (GeometryConvolution, ContinuousGeometryConvolu
                                   _normalize_gc_weights, _weighted_message_sum)
 from rgformer.neighborhood import Neighborhood, ContinuousGeometry, _scale_statistics
 from rgformer.geometry import spatial_norm
+from rgformer._fp32_words import _exact_four_term_sum
 
 EPS = 1e-6
 
@@ -1742,8 +1745,9 @@ class TestConvolutions(unittest.TestCase):
                     got = _sum_edge_affine(*terms.to(device).unbind(-1))
                 torch.testing.assert_close(got.cpu(), expected, rtol=0, atol=0)
 
-                # Ordinary, rejected, truly nonfinite and out-of-span
-                # paths retain their native meaning. Rejected GC rows
+                # Ordinary, rejected and truly nonfinite paths retain
+                # their native meaning; wide finite selected rows recover.
+                # Rejected GC rows
                 # are zeroed by the caller, not treated as real edges.
                 cases = torch.tensor([
                     [1., 2., 3., 4.],
@@ -1758,7 +1762,9 @@ class TestConvolutions(unittest.TestCase):
                 result = _sum_edge_affine(a[:, None, None], b[:, None, None],
                                           c[:, None, None], d[:, None, None],
                                           valid=valid).flatten()
-                torch.testing.assert_close(result, a+b+c+d, rtol=0, atol=0,
+                expected_cases = a+b+c+d
+                expected_cases[2] = 2.**-20
+                torch.testing.assert_close(result, expected_cases, rtol=0, atol=0,
                                            equal_nan=True)
                 if device == "cpu":
                     # Include an actually representable subnormal residual.
@@ -1808,6 +1814,99 @@ class TestConvolutions(unittest.TestCase):
                 self.assertEqual(right.grad.item(), 1.)
                 self.assertEqual(eta.grad[...,0].item(), 1.)
 
+    def test_dynamic_affine_wide_exponent_exact_rounding_and_mask(self):
+        # Independent scalar integer oracle: all stored FP32 summands are
+        # integer multiples of 2**-149. Round the signed exact sum directly
+        # to FP32 bits (including ties-to-even and overflow). Do not round
+        # through binary64, which can lose the low term at a midpoint.
+        def bits_reference(row):
+            value = sum(Fraction.from_float(x) for x in row)
+            n = int(abs(value) * (1 << 149))
+            cut = max(n.bit_length() - 24, 0)
+            q, tail = divmod(n, 1 << cut)
+            half = 1 << cut
+            if 2*tail > half or (2*tail == half and q & 1):
+                q += 1
+            if q == 1 << 24:
+                q >>= 1
+                cut += 1
+            if q >= 1 << 23:
+                exponent = cut + 1
+                bits = ((exponent << 23) | (q & ((1 << 23)-1))
+                        if exponent < 255 else 255 << 23)
+            else:
+                bits = q
+            return bits - (1 << 31) if value < 0 else bits
+
+        rows = []
+        # All associations, signed minimum subnormal, a nonzero fourth
+        # term, exact cancellation, and intermediate overflow.
+        for row in ((2.**120, 2.**-20, -2.**120, 0.),
+                    (2.**127, 2.**-149, -2.**127, 0.),
+                    (-2.**127, -2.**-149, 2.**127, 0.),
+                    (2.**120, 2.**-25, -2.**120, 2.**-26),
+                    (2.**127, 2.**127, -2.**127, 2.**-100),
+                    (2.**127, -2.**127, 2.**-149, -2.**-149),
+                    (2.**127, 2.**103, 2.**-149, 0.),
+                    (2.**127, 2.**103, -2.**-149, 0.)):
+            rows.extend(itertools.permutations(row))
+        rng = random.Random(179)
+        for _ in range(512):
+            large = math.ldexp(rng.randint(2**23, 2**24-1)/2**23,
+                               rng.randint(80, 127))
+            small = math.ldexp(float(rng.randint(-63, 63)),
+                               rng.randint(-149, -50))
+            row = [large, -large, small, rng.choice((-small, 0., small))]
+            rng.shuffle(row)
+            rows.append(row)
+        terms = torch.tensor(rows, dtype=torch.float32)
+        expected = torch.tensor([bits_reference(row) for row in terms.tolist()],
+                                dtype=torch.int32)
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            with self.subTest(device=device):
+                data = terms.to(device)
+                exact = _exact_four_term_sum(data)
+                torch.testing.assert_close(exact.cpu().view(torch.int32),
+                                           expected, rtol=0, atol=0)
+                # Production candidate policy stays unchanged. Only
+                # previously selected finite lanes with wide exponents
+                # use the exact exceptional fallback.
+                ordinary = sum(data.unbind(-1)[1:], data[:,0])
+                largest = data.abs().amax(-1)
+                selected = ((ordinary.abs() <= largest * 2.**-8)
+                            | ~torch.isfinite(ordinary))
+                ref = expected.to(device).view(torch.float32)
+                expected_production = torch.where(selected & torch.isfinite(ref),
+                                                  ref, ordinary)
+                with patch("rgformer.convolution._EDGE_AFFINE_REPAIR_ITEMS", 29):
+                    got = _sum_edge_affine(*data.unbind(-1))
+                # Exact zero sign is not part of the original repair contract.
+                torch.testing.assert_close(got, expected_production, rtol=0, atol=0)
+                # The original constant-Jacobian graph survives exact repair,
+                # including shared-group and geometry broadcast reductions.
+                a = torch.full((1,2,3,1,1), 2.**120, device=device,
+                               requires_grad=True)
+                b = torch.ones((1,1,1,4,1), device=device, requires_grad=True)
+                c = torch.full((1,1,3,4,1), -2.**120, device=device,
+                               requires_grad=True)
+                d = torch.zeros(1, device=device, requires_grad=True)
+                valid = torch.ones((1,1,3,4), dtype=torch.bool, device=device)
+                valid[..., -1] = False
+                output = _sum_edge_affine(a,b,c,d,valid=valid)
+                want = valid[...,None].expand_as(output).float()
+                torch.testing.assert_close(output, want, rtol=0, atol=0)
+                upstream = torch.randn_like(output, requires_grad=True)
+                # Exactly as in DynamicEdgeMLP, mask before nonlinear use.
+                y = output.masked_fill(~valid[...,None], 0)
+                native = (a+b+c+d).masked_fill(~valid[...,None], 0)
+                g = torch.autograd.grad(y, (a,b,c,d), upstream, create_graph=True)
+                ref_g = torch.autograd.grad(native, (a,b,c,d), upstream,
+                                            create_graph=True)
+                for actual, reference in zip(g, ref_g):
+                    torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+                second = torch.autograd.grad(sum(v.sum() for v in g), upstream)[0]
+                torch.testing.assert_close(second, want*4, rtol=0, atol=0)
+
     def test_dynamic_affine_residual_reaches_real_gc_and_cgc(self):
         # Distinct feature projections create the cancellation on a real
         # edge of two coincident valid points. The first query's logits
@@ -1817,58 +1916,59 @@ class TestConvolutions(unittest.TestCase):
                         stats_hidden_dims=[], scale_gate_hidden_dims=[],
                         include_unweighted_mean=False, use_eigenvalues=False,
                         radius_factor=3.)
-        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
-            modes = [False, True] if device == "cpu" or torch.cuda.is_bf16_supported() else [False]
-            for continuous in (False, True):
-                for bf16 in modes:
-                    for chunk in (1, 2):
-                        with self.subTest(device=device, continuous=continuous,
-                                          bf16=bf16, chunk=chunk):
-                            mod = (ContinuousGeometryConvolution(2,1,[1.],cfg,[])
-                                   if continuous else GeometryConvolution(2,1,[2],cfg))
-                            mod = mod.to(device).eval()
-                            with torch.no_grad():
-                                for p in mod.parameters():
-                                    p.zero_()
-                                mod.source.weight.copy_(torch.eye(2,device=device))
-                                sc = mod.scales[0]
-                                sc.weight.mlp.first.weight[0,0] = 2.**24
-                                sc.weight.mlp.first.weight[0,3] = 1.
-                                sc.weight.mlp.first.bias.fill_(-2.**24)
-                                sc.kernel.last.bias[1] = 20.
-                                mod.out.weight[0,3] = 1.
-                            x = torch.tensor([[[1.,0.],[1.,1.]]], device=device,
-                                             requires_grad=True)
-                            xyz = torch.zeros(1,2,3,device=device)
-                            mask = torch.ones(1,2,dtype=torch.bool,device=device)
-                            geo = (ContinuousGeometry(xyz) if continuous else
-                                   Neighborhood.same_set(xyz,mask,max_neighbors=2,
-                                                         query_chunk=1))
-                            # The second neighbor has message 1; self message 0.
-                            # Compare actual final value and the learned edge
-                            # weight's VJP against independent scalar formulas.
-                            w = torch.sigmoid(torch.tensor(1.,dtype=torch.float64))
-                            if continuous:
-                                expected = w
-                                derivative = w*(1-w)
-                            else:
-                                denom = .5+w+EPS
-                                expected = w/denom
-                                derivative = w*(1-w)*(.5+EPS)/denom.square()
-                            from torch.utils.checkpoint import checkpoint
-                            with torch.autocast(device,dtype=torch.bfloat16,enabled=bf16):
-                                if chunk == 1:
-                                    y = checkpoint(lambda z: mod(z,geo,message_chunk=chunk),
-                                                   x,use_reentrant=False)
+        for exponent in (24, 120):
+            for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+                modes = [False, True] if device == "cpu" or torch.cuda.is_bf16_supported() else [False]
+                for continuous in (False, True):
+                    for bf16 in modes:
+                        for chunk in (1, 2):
+                            with self.subTest(device=device, continuous=continuous,
+                                              bf16=bf16, chunk=chunk, exponent=exponent):
+                                mod = (ContinuousGeometryConvolution(2,1,[1.],cfg,[])
+                                       if continuous else GeometryConvolution(2,1,[2],cfg))
+                                mod = mod.to(device).eval()
+                                with torch.no_grad():
+                                    for p in mod.parameters():
+                                        p.zero_()
+                                    mod.source.weight.copy_(torch.eye(2,device=device))
+                                    sc = mod.scales[0]
+                                    sc.weight.mlp.first.weight[0,0] = 2.**exponent
+                                    sc.weight.mlp.first.weight[0,3] = 1.
+                                    sc.weight.mlp.first.bias.fill_(-2.**exponent)
+                                    sc.kernel.last.bias[1] = 20.
+                                    mod.out.weight[0,3] = 1.
+                                x = torch.tensor([[[1.,0.],[1.,1.]]], device=device,
+                                                 requires_grad=True)
+                                xyz = torch.zeros(1,2,3,device=device)
+                                mask = torch.ones(1,2,dtype=torch.bool,device=device)
+                                geo = (ContinuousGeometry(xyz) if continuous else
+                                       Neighborhood.same_set(xyz,mask,max_neighbors=2,
+                                                             query_chunk=1))
+                                # The second neighbor has message 1; self message 0.
+                                # Compare actual final value and the learned edge
+                                # weight's VJP against independent scalar formulas.
+                                w = torch.sigmoid(torch.tensor(1.,dtype=torch.float64))
+                                if continuous:
+                                    expected = w
+                                    derivative = w*(1-w)
                                 else:
-                                    y = mod(x,geo,message_chunk=chunk)
-                            y[0,0,0].backward()
-                            tol = .012 if bf16 else 3e-6
-                            self.assertAlmostEqual(y[0,0,0].item(), expected.item(),
-                                                   delta=tol)
-                            grad = sc.weight.mlp.first.weight.grad[0,3].item()
-                            self.assertAlmostEqual(grad, derivative.item(), delta=tol)
-                            self.assertTrue(torch.isfinite(x.grad).all().item())
+                                    denom = .5+w+EPS
+                                    expected = w/denom
+                                    derivative = w*(1-w)*(.5+EPS)/denom.square()
+                                from torch.utils.checkpoint import checkpoint
+                                with torch.autocast(device,dtype=torch.bfloat16,enabled=bf16):
+                                    if chunk == 1:
+                                        y = checkpoint(lambda z: mod(z,geo,message_chunk=chunk),
+                                                       x,use_reentrant=False)
+                                    else:
+                                        y = mod(x,geo,message_chunk=chunk)
+                                y[0,0,0].backward()
+                                tol = .012 if bf16 else 3e-6
+                                self.assertAlmostEqual(y[0,0,0].item(), expected.item(),
+                                                       delta=tol)
+                                grad = sc.weight.mlp.first.weight.grad[0,3].item()
+                                self.assertAlmostEqual(grad, derivative.item(), delta=tol)
+                                self.assertTrue(torch.isfinite(x.grad).all().item())
 
     def test_gc_cancelling_neighbor_vjp_reaches_learned_weight(self):
         from torch.utils.checkpoint import checkpoint

@@ -110,6 +110,39 @@ def _exact_six_product_sum(left: torch.Tensor, right: torch.Tensor) -> torch.Ten
     return _round_fp32_radix(digits, -298)
 
 
+
+@torch.no_grad()
+def _exact_four_term_sum(terms: torch.Tensor) -> torch.Tensor:
+    """Round finite stored FP32 affine terms once, including wide cancellation.
+
+    Exceptional rows only: [R,T], 1 <= T <= 4, finite FP32, one device.
+    A stored finite float is signed M * 2**(E-150), where M has at most
+    24 bits and E is the stored exponent clamped to at least one.
+    In units of 2**-150, each term is an integer with at most 278 bits;
+    four terms and their signed carries fit in ten radix-2**30 limbs.
+    This unit also leaves one guard bit below the minimum FP32 subnormal.
+    Each term contributes to at most two adjacent limbs, with a signed
+    int64 scatter sum bounded by four radix digits per limb. Reuse the
+    shared integer rounding routine, without FP64 or CPU transfers.
+    """
+    radix_bits = 30
+    mask = (1 << radix_bits) - 1
+    bits = terms.contiguous().view(torch.int32).to(torch.int64)
+    exponent = (bits >> 23) & 255
+    significand = ((bits & ((1 << 23) - 1))
+                   | ((exponent != 0).to(torch.int64) << 23))
+    shift = exponent.clamp_min(1)
+    index, offset = shift // radix_bits, shift % radix_bits
+    shifted = significand << offset
+    sign = torch.where(bits < 0, -1, 1)
+    digits = torch.zeros((terms.shape[0], 10), dtype=torch.int64,
+                         device=terms.device)
+    digits.scatter_add_(1, torch.cat((index, index + 1), dim=-1),
+                        torch.cat(((shifted & mask) * sign,
+                                   (shifted >> radix_bits) * sign), dim=-1))
+    return _round_fp32_radix(digits, -150)
+
+
 def _round_fp32_radix(digits, unit_exponent):
     """Round signed radix-2**30 sums in units of 2**unit_exponent.
 

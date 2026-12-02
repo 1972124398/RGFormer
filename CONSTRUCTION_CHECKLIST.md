@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和历史勾选状态保留；[x] 仅代表条目明确描述的既有测试范围，绝不意味着目标 GPU 或真实数据验收完成。EC-01 至 EC-177 的既有功能与专项测试保持，EC-178 追加 GC 静态五通道直接构造、可微最终屏蔽及 raw-edge 自有工作区的实际功能对照。专项尚待验证事项集中在 DEFERRED_VALIDATION.md，关键历史证据及最新 EC-178 记录见 CONSTRUCTION_REPORT.md。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和历史勾选状态保留；[x] 仅代表条目明确描述的既有测试范围，绝不意味着目标 GPU 或真实数据验收完成。EC-01 至 EC-178 的既有功能与专项测试保持，EC-179 追加 GC/CGC 动态权重首层宽指数抵消精确恢复、原 VJP 与真实前后向的实际功能对照。专项尚待验证事项集中在 DEFERRED_VALIDATION.md，关键历史证据及最新 EC-179 记录见 CONSTRUCTION_REPORT.md。
 
 ## P0 · 数据与基础接口
 
@@ -347,3 +347,6 @@ EC-91 整理版不取消任何未完成的验收条款。统一用户验证顺�
 - [ ] EC-177：目标 Windows/CUDA BF16、实际设备布局/FTZ、共享节点累加、前后向工作区和 allocator 峰值、吞吐、真实工业学习及全部累计待验。
 - [x] EC-178：静态 FP32 五通道直接写、连续/非连续输入、BF16/FP64 输入转换、signed zero、NaN/Inf 无效边、全空、独立 backing storage、live 坐标/距离/RMS 一二阶 VJP 与局部 forward dual；真实多尺度 grouped GC、半径排除、原物理距离恢复、缓存/流式、FP32/CPU BF16、Dropout、checkpoint、输入及参数梯度/RNG 和 GRC 残差；16项定向 CPU 回归全部通过。
 - [ ] EC-178：目标 CUDA 实际 strided div/copy、FP32/FTZ、原位 mask、缓存和重算生命周期、实际峰值及吞吐，目标设备/真实数据和全部累计待验；不以局部显式分配量或 CPU 一致性代替验收。
+
+- [x] EC-179：GC/CGC 动态权重首层宽指数候选精确求和、正负次正规数、中间溢出、tie-to-even、原屏蔽、广播 VJP/高阶方向、FP32/CPU BF16、实际 GC/CGC 参数梯度、checkpoint 与真实 GRC；15项定向 CPU 功能测试通过。
+- [ ] EC-179：目标 Windows/CUDA BF16、真实设备位模式/FTZ、整数 scatter/carry 与额外同步、实际峰值/吞吐、真实数据及全部累计待验。
