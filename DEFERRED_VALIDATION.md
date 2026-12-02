@@ -1,10 +1,10 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.161 / EC-161。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.163 / EC-163。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-本轮新增 EC-161 Structure Encoder 固定观测输入跨层复用、动态 U、分段/整层 checkpoint 及 CPU 功能证据，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
+本轮新增 EC-163 观测记忆同源跨级静态插值计划复用及 CPU 功能证据，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -974,3 +974,9 @@ py -3.11 diagnose.py infer --checkpoint model.pt --input scan.txt --timeout-seco
 - [ ] 目标 Windows/Python3.11/CUDA BF16 运行 `tests.observation_encoder.TestSpatialAttention.test_same_set_attention_shares_live_preparation_and_replay`、`tests.observation_encoder.TestSpatialAttention.test_same_set_attention_requires_identity_not_storage_or_equal_masks`，以及 GRC、Structure、双记忆和正式监督的原相关用例。核对同对象/异对象及 alias 独立梯度、混合 padding 与全空样本、不同 mask、预投影、无空间偏置、连续和非连续输入、原 Q/K/V、全键 SDPA、FP32 坐标和各块 VJP、原生 autocast/Dropout/RNG、冻结、整层及块级非重入 checkpoint、inference_mode；共享节点可能改变累加末位，按正式容差及实际学习验收，不降精度。
 - [ ] 目标默认容量及真实数据测量 GRC/Structure 同集合共享准备的实际 dtype、saved tensors、autocast 转换、共享特征持有至读取完毕的推理代价、重算、设备 allocator 峰值及整网吞吐。每次准备少一份特征和坐标并非峰值节省的保证。没有本轮目标 GPU 性能或真实学习实测。
 - [ ] EC-01 至 EC-161 全部有效待验、完整 test_core/training_engine/CLI、真实 TensorBoard/第三方 PLY、目标 Windows/CUDA、真实工业数据、正常 EOS、P5 和默认容量按 README §7 / DESIGN §11.2 集中验证，无需本轮用户逐项验证。
+
+## EC-163 · 观测记忆同源跨级静态插值计划复用
+
+- [ ] 目标 Windows/CUDA BF16 执行 `tests.dual_memory.TestObservationMemory.test_shared_interpolation_plans_real_encoder_and_checkpoint`、`tests.dual_memory.TestObservationMemory.test_shared_interpolation_plans_identity_fine_source_and_lifetime` 及相关双记忆/整网回归；核查真实同容量 Encoder 同对象复用、不同对象/alias/mask 隔离、重复点、空样本、FP32 权重、各级独立特征梯度、checkpoint 重算和跨样本/forward 生命周期。
+- [ ] 在目标合法同容量配置及默认容量、实际工业数据上分别测量 KNN 构造次数、静态计划占用、实际 allocator 峰值和整网吞吐。专项2→1仅为计划构造次数，默认不同源容量无此节省，不作为性能或学习结论。
+- [ ] EC-01 至 EC-162 全部有效待验及完整训练/部署/P5 实机项目保留，按 README §7 / DESIGN §11.2 统一完成，不要求用户逐轮单独验证。

@@ -36,6 +36,189 @@ def weighted_loss(bank):
 
 
 class TestObservationMemory(unittest.TestCase):
+    @staticmethod
+    def _independent_plans(module, levels, fine, compute):
+        # EC-162 reference: independently query each non-source stage.
+        from rgformer.memory import prepare_interpolation as query
+        return tuple(None if i == module.fine_source_stage else query(
+            fine.points, fine.mask, stage.xyz, stage.mask,
+            neighbors=module.neighbors, query_chunk=compute["knn_query_chunk"],
+            distance_mode=compute["knn_distance_mode"])
+            for i, stage in enumerate(levels))
+
+    def test_shared_interpolation_plans_real_encoder_and_checkpoint(self):
+        """Real same-capacity transition: share geometry, not feature graphs."""
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for device in devices:
+            modes = [(False, False)]
+            if device == "cpu" or torch.cuda.is_bf16_supported():
+                modes.append((True, True))
+            for bf16, replay in modes:
+                with self.subTest(device=device, bf16=bf16, replay=replay):
+                    torch.manual_seed(16301)
+                    cfg = configuration()
+                    m = cfg["model"]
+                    # Stage 2 preserves Stage 1's ordered anchors, while
+                    # keeping its different width and independent weights.
+                    m["encoder"]["stages"][2]["tokens"] = m["encoder"]["stages"][1]["tokens"]
+                    m["memory"]["dropout"] = .15
+                    m, _ = resolve_model_config(m, cfg["geometry"])
+                    stem = Stem(m).to(device).train()
+                    encoder = Encoder(m).to(device).train()
+                    memory = ObservationMemory(m).to(device).train()
+                    ref_stem, ref_encoder, ref_memory = (
+                        deepcopy(stem), deepcopy(encoder), deepcopy(memory))
+                    points = torch.randn(2, 12, 3, device=device)
+                    points[0, 1] = points[0, 0]
+                    mask = torch.arange(12, device=device)[None] < torch.tensor(
+                        [[7], [0]], device=device)
+                    points = points.masked_fill(~mask[..., None], float("nan"))
+                    kw = dict(sampling_seed=163, grid_resolution=32,
+                              compute=cfg["compute"], use_checkpoint=replay)
+
+                    def run(a, b, c):
+                        with torch.autocast(device, dtype=torch.bfloat16, enabled=bf16):
+                            stem_tokens, geometry = a(points, mask,
+                                downstream_max_k=b.stem_max_neighbors, **kw)
+                            levels = b(stem_tokens, geometry, **kw)
+                            self.assertIs(levels[1].xyz, levels[2].xyz)
+                            self.assertIs(levels[1].mask, levels[2].mask)
+                            self.assertIsNot(levels[1].xyz, levels[0].xyz)
+                            self.assertIsNot(levels[1].features, levels[2].features)
+                            self.assertNotEqual(levels[1].features.shape[-1],
+                                                levels[2].features.shape[-1])
+                            for level in levels:
+                                level.features.retain_grad()
+                            bank = c(levels, **kw)
+                            loss = weighted_loss(bank)
+                        loss.backward()
+                        return bank, levels
+
+                    # Backward must not rerun static KNN inside checkpoint.
+                    torch.manual_seed(16302)
+                    with patch("rgformer.memory.prepare_interpolation",
+                               wraps=prepare_interpolation) as queried:
+                        out, levels = run(stem, encoder, memory)
+                        self.assertEqual(queried.call_count, 1)
+                    rng_cpu = torch.get_rng_state().clone()
+                    rng_device = (torch.cuda.get_rng_state(device).clone()
+                                  if device == "cuda" else None)
+                    torch.manual_seed(16302)
+                    with patch.object(ref_memory, "_prepare_interpolation_plans",
+                            side_effect=lambda lv, fine, compute:
+                                self._independent_plans(ref_memory, lv, fine, compute)), \
+                         patch("rgformer.memory.prepare_interpolation",
+                               wraps=prepare_interpolation) as queried:
+                        expected, ref_levels = run(ref_stem, ref_encoder, ref_memory)
+                        self.assertEqual(queried.call_count, 2)
+                    self.assertTrue(torch.equal(torch.get_rng_state(), rng_cpu))
+                    if rng_device is not None:
+                        self.assertTrue(torch.equal(torch.cuda.get_rng_state(device), rng_device))
+                    for actual, reference in zip(out, expected):
+                        torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+                    self.assertFalse(out.mask[1].any())
+                    self.assertEqual(out.features[~out.mask].count_nonzero().item(), 0)
+                    for level, ref_level in zip(levels, ref_levels):
+                        self.assertIsNotNone(level.features.grad)
+                        self.assertTrue(torch.isfinite(level.features.grad).all())
+                        self.assertGreater(level.features.grad[level.mask].abs().sum().item(), 0)
+                        torch.testing.assert_close(level.features.grad, ref_level.features.grad,
+                                                   rtol=0, atol=0)
+                    for actual, reference in ((stem, ref_stem), (encoder, ref_encoder),
+                                              (memory, ref_memory)):
+                        for (name, param), (_, other) in zip(
+                                actual.named_parameters(), reference.named_parameters()):
+                            with self.subTest(parameter=name):
+                                self.assertEqual(param.grad is None, other.grad is None)
+                                if param.grad is not None:
+                                    self.assertTrue(torch.isfinite(param.grad).all())
+                                    torch.testing.assert_close(param.grad, other.grad,
+                                        rtol=3e-5 if device == "cuda" else 0,
+                                        atol=2e-7 if device == "cuda" else 0)
+
+    def test_shared_interpolation_plans_identity_fine_source_and_lifetime(self):
+        """No shape/value/storage-based sharing or persistent sample cache."""
+        cfg = configuration()
+        m = cfg["model"]
+        template = deepcopy(m["encoder"]["stages"][0])
+        m["encoder"]["stages"] = [deepcopy(template) for _ in range(6)]
+        for stage in m["encoder"]["stages"]:
+            stage.update(tokens=4, channels=2)
+        m["memory"].update(dim=2, fine_source_stage=2, coarse_source_stage=5,
+                           fine_tokens=4, coarse_tokens=3,
+                           interpolation_neighbors=2, dropout=0.)
+        module = ObservationMemory(m).eval()
+        xyz = torch.tensor([[[0.,0.,0.],[0.,0.,0.],[1.,0.,0.],[float("nan")]*3],
+                            [[float("nan")]*3]*4])
+        mask = torch.tensor([[True,True,True,False],[False,False,False,False]])
+        other_mask = mask.clone()
+        other_mask[0, 1] = False
+        # A view sharing storage, an equal-valued but distinct mask,
+        # and a different mask must each get their own plan.
+        sources = ((xyz, mask), (xyz, mask), (xyz, mask), (xyz.view_as(xyz), mask),
+                   (xyz, mask.clone()), (xyz, other_mask))
+        levels = []
+        for i, (pos, valid) in enumerate(sources):
+            x = (torch.arange(16, dtype=torch.float32).reshape(2,4,2)
+                 + float(i)).masked_fill(~valid[...,None], float("nan")).requires_grad_()
+            levels.append(tokens(x, pos, valid))
+        compute = cfg["compute"]
+        fine = sample_batched(xyz, mask, 4, 32, derive_seed(22, "memory/fine"))
+        with patch("rgformer.memory.prepare_interpolation",
+                   wraps=prepare_interpolation) as queried:
+            plans = module._prepare_interpolation_plans(levels, fine, compute)
+            self.assertEqual(queried.call_count, 4)
+        self.assertIs(plans[0], plans[1])
+        self.assertIsNone(plans[2])
+        self.assertEqual(len({id(plans[i]) for i in (0,3,4,5)}), 4)
+        self.assertFalse(plans[0].weights.requires_grad)
+        expected_plans = self._independent_plans(module, levels, fine, compute)
+        for plan, expected in zip(plans, expected_plans):
+            if plan is not None:
+                for value, reference in zip(plan, expected):
+                    torch.testing.assert_close(value, reference, rtol=0, atol=0)
+        # Both identical coordinates in the other stages interpolate;
+        # only the actual fine source preserves the chosen source identity.
+        coincident = fine.mask[0] & (fine.points[0] == 0).all(-1)
+        self.assertEqual(coincident.count_nonzero().item(), 2)
+        self.assertTrue((plans[0].weights[0, coincident] == .5).all())
+        self.assertTrue((plans[5].weights[0, coincident, 0] == 1.).all())
+
+        ref = deepcopy(module)
+        ref_levels = [level._replace(features=level.features.detach().clone().requires_grad_())
+                      for level in levels]
+        kw = dict(sampling_seed=22, grid_resolution=32, compute=compute)
+        with patch("rgformer.memory.prepare_interpolation",
+                   wraps=prepare_interpolation) as queried:
+            out = module(levels, use_checkpoint=True, **kw)
+            weighted_loss(out).backward()
+            self.assertEqual(queried.call_count, 4)
+        with patch.object(ref, "_prepare_interpolation_plans",
+                side_effect=lambda lv, f, c: self._independent_plans(ref, lv, f, c)):
+            expected = ref(ref_levels, use_checkpoint=True, **kw)
+            weighted_loss(expected).backward()
+        for actual, reference in zip(out, expected):
+            torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+        for level, ref_level in zip(levels, ref_levels):
+            self.assertTrue(torch.isfinite(level.features.grad).all())
+            self.assertEqual(level.features.grad[~level.mask].count_nonzero().item(), 0)
+            torch.testing.assert_close(level.features.grad, ref_level.features.grad,
+                                       rtol=0, atol=0)
+        for p, q in zip(module.parameters(), ref.parameters()):
+            torch.testing.assert_close(p.grad, q.grad, rtol=0, atol=0)
+
+        # New forward (even on the same objects) uses new sampling/geometry.
+        # No learned state, plan or device-specific cache survives a call.
+        with torch.inference_mode(), patch("rgformer.memory.prepare_interpolation",
+                wraps=prepare_interpolation) as queried:
+            first = module(levels, **kw)
+            xyz[0, 2, 0] = 2.
+            second = module(levels, **kw)
+            self.assertEqual(queried.call_count, 8)
+            self.assertFalse(torch.equal(first.xyz, second.xyz))
+            self.assertTrue(torch.isfinite(second.features).all())
+            self.assertEqual(second.features[~second.mask].count_nonzero().item(), 0)
+
     def test_interpolation_retains_cancelling_weighted_feature_residual(self):
         for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
             source = torch.tensor([[[.125,0.,0.],[.25,0.,0.],[.5,0.,0.],

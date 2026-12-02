@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和历史勾选状态保留；[x] 仅代表条目明确描述的既有测试范围，绝不意味着目标 GPU 或真实数据验收完成。EC-01 至 EC-161 的既有功能与专项测试保持，EC-162 追加同集合自注意力共享特征和坐标、身份隔离、分块重算及梯度回归。专项尚待验证事项集中在 DEFERRED_VALIDATION.md，关键历史证据及最新 EC-162 记录见 CONSTRUCTION_REPORT.md。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和历史勾选状态保留；[x] 仅代表条目明确描述的既有测试范围，绝不意味着目标 GPU 或真实数据验收完成。EC-01 至 EC-162 的既有功能与专项测试保持，EC-163 追加观测记忆静态插值计划复用及真实 Encoder 前后向回归。专项尚待验证事项集中在 DEFERRED_VALIDATION.md，关键历史证据及最新 EC-163 记录见 CONSTRUCTION_REPORT.md。
 
 ## P0 · 数据与基础接口
 
@@ -301,3 +301,6 @@ EC-91 整理版不取消任何未完成的验收条款。统一用户验证顺�
 
 - [x] EC-162：真实同集合 SpatialAttention 特征/坐标共享、不同图来源及 mask 隔离、独立投影、FP32/CPU BF16、NaN padding、空样本、重算、随机状态、冻结和 inference_mode；新增两项专项通过；直接相关回归18项（17通过、1目标CUDA BF16跳过、0失败/错误，23.932秒）。
 - [ ] EC-162：目标 Windows/CUDA BF16、实际 autocast/saved tensors、共享输入生命周期、整网资源/学习及全部累计待验，见 DEFERRED_VALIDATION.md。
+
+- [x] EC-163：真实同容量 Encoder 同源计划2→1、细源索引 gather、异源/alias/mask 隔离、重复点、padding/空样本、FP32/CPU BF16、独立投影与梯度、checkpoint 和生命周期；相关16项 CPU 测试全部通过（4.877秒）。
+- [ ] EC-163：目标 Windows/CUDA BF16、实际同容量配置资源与整网学习、全部原有效待验统一完成。

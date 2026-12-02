@@ -1,6 +1,27 @@
-# RGFormer 施工证据 · v4.1.162 / EC-162
+# RGFormer 施工证据 · v4.1.163 / EC-163
 
-本文件集中记录当前施工证据与关键历史实测。EC-162 的生产实现及 CPU 证据如下，EC-161 及更早记录保留；历史算法描述以现行源码为准。
+本文件集中记录当前施工证据与关键历史实测。EC-163 的生产实现及 CPU 证据如下，EC-162 及更早记录保留；历史算法描述以现行源码为准。
+
+
+## EC-163 · 观测记忆同源跨级静态插值计划复用
+
+**状态：** 生产实现完成；两项新增专项及 ObservationMemory 相关 CPU 回归全部通过。原整体施工计划未预设 EC-163 的具体内容，本轮依据真实 Encoder 同源级布局选取可消除的重复几何计算，不声明旧实现存在数值错误。
+输入 v4.1.162 / Git `38156b3fc03eb5249a15bbb603d29e87898b1ee1`，输入 ZIP SHA256 `fede699a7e02eb3ece68b5d32b71e07dbbb21b044d12e4e7df0ffd3c84e947b3`。
+
+### 生产实现与边界
+
+依据 DESIGN §3.4 / §8.3，ObservationMemory 在单次构建内按有序源坐标与 mask 的对象身份复用静态插值计划。相同容量的 Encoder stage 可以保留同一 xyz/mask 对象，因此重复的 KNN、精确距离修复、FP32 逆距离权重和有效级布局只准备一次。细源级仍使用采样索引直接 gather；其他级即使与细源级共用坐标，也仍按原插值规则处理。各级独立投影、特征张量、融合权重和梯度保持不变，不按数值相等、存储地址或形状合并不同源，不跨构建保存计划，不新增模型参数、配置或文件字段。真实同容量 Encoder 专项中插值计划构造由2次降至1次，checkpoint 反向不再查询；独立源布局、重复点、空样本、padding、FP32/CPU BF16 与反向对照通过。正式默认不同源容量不因此减少 KNN 次数；目标 GPU 性能及整网学习仍待验。直接相关 CPU 回归16项全部通过（4.877秒）。
+
+- `rgformer/memory.py`：新增 `_prepare_interpolation_plans`，按 `(id(stage.xyz), id(stage.mask))` 在当前构建中共享计划，保持逐级计划元组及 checkpoint 输入语义。细源级固定为 `None`；计划使用现有 `prepare_interpolation`，不重新实现 KNN、权重或数值修复。
+- `tests/dual_memory.py`：新增 `test_shared_interpolation_plans_real_encoder_and_checkpoint`、`test_shared_interpolation_plans_identity_fine_source_and_lifetime`。真实同容量 Encoder 前后向与独立计划参考路径对照；覆盖同源身份、别名及同值不同对象、mask 区分、细源级独立 gather、跨 forward 生命周期、真实特征梯度及 checkpoint。
+
+### 实测
+
+`python -m unittest -v tests.dual_memory.TestObservationMemory`：16 项通过，0 失败/错误，4.877 秒，Linux CPU。包含两项本轮新增测试；未重跑全量 test_core、训练 CLI 或目标 CUDA。宿主 Python 启动阶段曾报告 spreadsheet runtime warmup 异常（非 RGFormer 依赖），测试进程退出码为0，不作为项目故障或目标环境验收证据。
+
+### 后续
+
+在目标 Windows/CUDA BF16、真实数据和合法同容量 stage 配置下核查 KNN 计划实际构造次数、分配/峰值、checkpoint、整网梯度和吞吐；默认不同源容量没有计划复用收益，不宣称整网加速或学习改善。保留全部原有效待验和技术规范。
 
 ## EC-162 · 同集合 SpatialAttention 的 Q/K/V 输入与 FP32 坐标共享
 

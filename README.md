@@ -1,12 +1,14 @@
-# RGFormer 工程 v4.1.162 · 技术 v4.1.1 / 数据 v1.1.1 / 施工 v3.1
+# RGFormer 工程 v4.1.163 · 技术 v4.1.1 / 数据 v1.1.1 / 施工 v3.1
 
-**当前状态：EC-162 源码施工交付候选。** 原整体方案阶段 A–C 的数据、网络、监督、训练、评价、权重、统一生成、导出及诊断链路已接通，EC-21 至 EC-162 的数值与工程整改均保留于当前源码和测试。小容量 CPU 功能已联调；目标 Windows/Python 3.11/CUDA BF16、真实 TensorBoard、第三方 PLY 读回、真实数据学习、正常 EOS 与默认容量性能尚未完整验收。本包不是已训练模型产品，不含真实工业数据库或预训练权重。
+**当前状态：EC-163 源码施工交付候选。** 原整体方案阶段 A–C 的数据、网络、监督、训练、评价、权重、统一生成、导出及诊断链路已接通，EC-21 至 EC-163 的数值与工程整改均保留于当前源码和测试。小容量 CPU 功能已联调；目标 Windows/Python 3.11/CUDA BF16、真实 TensorBoard、第三方 PLY 读回、真实数据学习、正常 EOS 与默认容量性能尚未完整验收。本包不是已训练模型产品，不含真实工业数据库或预训练权重。
 
-本包在 v4.1.161 / EC-161 基线上完成 EC-162，工程版本递增为 v4.1.162；技术、数据、整体施工规范和配置保持不变。以 `RGFormer_CONSTRUCTION_PLAN_ONE_PASS_v3.1.md` 为正式施工方案；继续施工以 `AGENTS.md`、当前源码、`CONSTRUCTION_CHECKLIST.md` 和 `DEFERRED_VALIDATION.md` 为准。用户仍按实际需要逐轮推进，交付完整 ZIP。
+本包在 v4.1.162 / EC-162 基线上完成 EC-163，工程版本递增为 v4.1.163；技术、数据、整体施工规范和配置保持不变。以 `RGFormer_CONSTRUCTION_PLAN_ONE_PASS_v3.1.md` 为正式施工方案；继续施工以 `AGENTS.md`、当前源码、`CONSTRUCTION_CHECKLIST.md` 和 `DEFERRED_VALIDATION.md` 为准。用户仍按实际需要逐轮推进，交付完整 ZIP。
 
-本地 Git main 延续上一精简包的 Git 基线，本次追加 EC-162 同集合 SpatialAttention 的 Q/K/V 输入与 FP32 坐标共享提交，不恢复精简前的旧施工提交、reflog 或历史对象。原 EC-91 Git HEAD 为 `2e4a9c4712c9e384c9180202eaf8b500a85c6a07`；原始 ZIP 是完整历史备份。已存在远端历史时不得用此整理版强制覆盖，详见 `GITHUB_SETUP.md`。
+本地 Git main 延续上一精简包的 Git 基线，本次追加 EC-163 观测记忆同源跨级静态插值计划复用提交，不恢复精简前的旧施工提交、reflog 或历史对象。原 EC-91 Git HEAD 为 `2e4a9c4712c9e384c9180202eaf8b500a85c6a07`；原始 ZIP 是完整历史备份。已存在远端历史时不得用此整理版强制覆盖，详见 `GITHUB_SETUP.md`。
 
-EC-162 依据 DESIGN §3.3 / §3.5 / §8.3 / §9.2，将 GRC 全局自注意力及 Structure Encoder 自注意力中相同对象、相同 mask 的 Q/K/V 投影前特征屏蔽合并为一份 live 输入；相同坐标对象及 mask 复用已屏蔽的 FP32 key 坐标作为 query 坐标。同一 mask 的有效 query 必然具有有效 key，直接使用原 mask；全空样本仍经原 dummy key 和输出清零隔离。严格按对象身份判断，不凭数值相等、形状或存储地址合并；不同图来源、不同 mask、通用固定记忆投影保留独立准备。独立 Q/K/V 权重、原生 autocast、全部 key、动态空间偏置、Dropout、分块及整层 checkpoint、无效边梯度隔离保持，不新增持久状态、参数、配置或 schema。专项实际观察同集合特征存储2→1、坐标存储2→1；默认 Fine 1024×96 的 FP32 局部每次准备少一份特征及坐标，按形状为405504字节（BF16 特征时208896字节），非 allocator/整网峰值。共享 VJP 可改变 FP32/BF16 累加舍入；推理时共享特征可能持有至读完全部块，真实设备资源/性能及学习统一待验。 直接相关回归18项（17通过、1目标CUDA BF16跳过、0失败/错误，23.932秒）。
+依据 DESIGN §3.4 / §8.3，ObservationMemory 在单次构建内按有序源坐标与 mask 的对象身份复用静态插值计划。相同容量的 Encoder stage 可以保留同一 xyz/mask 对象，因此重复的 KNN、精确距离修复、FP32 逆距离权重和有效级布局只准备一次。细源级仍使用采样索引直接 gather；其他级即使与细源级共用坐标，也仍按原插值规则处理。各级独立投影、特征张量、融合权重和梯度保持不变，不按数值相等、存储地址或形状合并不同源，不跨构建保存计划，不新增模型参数、配置或文件字段。真实同容量 Encoder 专项中插值计划构造由2次降至1次，checkpoint 反向不再查询；独立源布局、重复点、空样本、padding、FP32/CPU BF16 与反向对照通过。正式默认不同源容量不因此减少 KNN 次数；目标 GPU 性能及整网学习仍待验。直接相关 CPU 回归16项全部通过（4.877秒）。
+
+历史 EC-162 依据 DESIGN §3.3 / §3.5 / §8.3 / §9.2，将 GRC 全局自注意力及 Structure Encoder 自注意力中相同对象、相同 mask 的 Q/K/V 投影前特征屏蔽合并为一份 live 输入；相同坐标对象及 mask 复用已屏蔽的 FP32 key 坐标作为 query 坐标。同一 mask 的有效 query 必然具有有效 key，直接使用原 mask；全空样本仍经原 dummy key 和输出清零隔离。严格按对象身份判断，不凭数值相等、形状或存储地址合并；不同图来源、不同 mask、通用固定记忆投影保留独立准备。独立 Q/K/V 权重、原生 autocast、全部 key、动态空间偏置、Dropout、分块及整层 checkpoint、无效边梯度隔离保持，不新增持久状态、参数、配置或 schema。专项实际观察同集合特征存储2→1、坐标存储2→1；默认 Fine 1024×96 的 FP32 局部每次准备少一份特征及坐标，按形状为405504字节（BF16 特征时208896字节），非 allocator/整网峰值。共享 VJP 可改变 FP32/BF16 累加舍入；推理时共享特征可能持有至读完全部块，真实设备资源/性能及学习统一待验。 直接相关回归18项（17通过、1目标CUDA BF16跳过、0失败/错误，23.932秒）。
 
 历史 EC-161 依据 DESIGN §3.5 / §8.3，在至少两层 Structure Encoder 的每次编码中仅准备一次固定 Observation Memory 的特征屏蔽、key 有效性和安全掩码、FP32 屏蔽坐标；各层及 checkpoint 重放显式复用同一份 live 输入。每层独立 K/V、原生 autocast、动态 U 查询与每层空间偏置、结构自注意力、输出掩码及空记忆梯度隔离保持不变。零/单层保留原路径，不新增参数、buffer、配置或文件字段。三层实际 Cross-Attention 的 K/V 输入存储由3份变为1份；两项 CPU 专项通过，含 FP32/CPU BF16、分段及整层 checkpoint、冻结、NaN padding、空记忆、随机状态和动态 U。共享节点可能改变梯度加法末位；关闭 checkpoint 时减少重复输入保存，启用时需保留原可重算的准备输入。目标 CUDA 资源、实际学习及全部旧待验集中完成。 直接相关回归89项（85通过、4目标CUDA BF16跳过、0失败/错误，151.740秒）。
 
@@ -111,7 +113,7 @@ EC-123 修复 CPU float64 评价相对旋转系数的舍入余量在窄相位丢
 | `tools/check_package.py` | 标准库联调材料核验脚本（不是模型实现或生产数据审查器） |
 | `PACKAGE_CHECK.txt` | 原施工包静态/人工样例检查记录 |
 | `FINAL_PACKAGE_CHECK.txt` | 本次施工及交付核验结果（非模型验收报告） |
-| `CONSTRUCTION_REPORT.md` | 当前施工证据、关键历史实测及最新 EC-162 记录 |
+| `CONSTRUCTION_REPORT.md` | 当前施工证据、关键历史实测及最新 EC-163 记录 |
 | `DEFERRED_VALIDATION.md` | 累计环境待验证事项及后续联调要求 |
 | `VERSION` | 工程交付版本（独立于技术规范版本） |
 | `SHA256SUMS.txt` | 当前施工快照完整性清单 |
@@ -291,4 +293,4 @@ JSONL 为完整事件记录；CSV/TensorBoard 不重新计算指标。训练更�
 4. 小规模学习链路确认后，再使用原默认容量、真实数据库和真实板数执行第4节独立性能诊断。先不启用 profiler 记录实际峰值/墙钟/数据等待，然后另开目录记录 SDPA 实际算子。单样本/少量样本、默认容量资源、正式随机训练按此顺序推进，不能用 CPU 时间推断目标 GPU。
 5. 最后正式训练及独立部署：在新 run 中使用指向实际快照的正式配置；保存 `events.jsonl`、CSV、TensorBoard events、模型来源、独立 `metrics.json` / `run.json`、必要预测与环境信息。真实失败时回传日志与可复现配置，按问题修复。无训练恢复功能，不覆盖已完成 run。
 
-有效待验要求集中在 DEFERRED_VALIDATION.md；关键历史实测及最新 EC-162 证据见 CONSTRUCTION_REPORT.md。完整历史详见原始 ZIP。正式配置未被调整为 CPU 或缩减容量；实际依赖版本与驱动兼容性在目标设备确认后记录。
+有效待验要求集中在 DEFERRED_VALIDATION.md；关键历史实测及最新 EC-163 证据见 CONSTRUCTION_REPORT.md。完整历史详见原始 ZIP。正式配置未被调整为 CPU 或缩减容量；实际依赖版本与驱动兼容性在目标设备确认后记录。

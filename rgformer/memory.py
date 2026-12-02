@@ -204,6 +204,35 @@ class ObservationMemory(nn.Module):
         combined = zero_invalid(torch.cat((fine, coarse), dim=1), mask)
         return zero_invalid(self.output_norm(combined), mask)
 
+    def _prepare_interpolation_plans(self, levels, fine, compute):
+        """Share only static geometry for identical, ordered source sets.
+
+        Equal-capacity Encoder transitions preserve the exact xyz/mask
+        objects. Their learned features may differ in width and values,
+        but their KNN indices, FP32 weights and level validity do not.
+        The fine source stage alone uses its saved anchor indices; even
+        another stage on that same set must still use interpolation.
+        """
+        # Local to this forward: fine anchors and compute settings are
+        # constant, and levels keep both source objects alive. Do not
+        # compare tensor values, infer identity from shape/storage, or
+        # keep plans across samples/forwards. No device read for lookup.
+        by_source = {}
+        plans = []
+        for i, stage in enumerate(levels):
+            if i == self.fine_source_stage:
+                plans.append(None)
+                continue
+            key = (id(stage.xyz), id(stage.mask))
+            if key not in by_source:
+                by_source[key] = prepare_interpolation(
+                    fine.points, fine.mask, stage.xyz, stage.mask,
+                    neighbors=self.neighbors,
+                    query_chunk=compute["knn_query_chunk"],
+                    distance_mode=compute["knn_distance_mode"])
+            plans.append(by_source[key])
+        return tuple(plans)
+
     def forward(self, levels, *, sampling_seed, grid_resolution, compute,
                 use_checkpoint=False):
         if len(levels) != self.stage_count:
@@ -214,10 +243,7 @@ class ObservationMemory(nn.Module):
                               grid_resolution, derive_seed(sampling_seed, "memory/fine"))
         coarse = sample_batched(coarse_src.xyz, coarse_src.mask, self.coarse_tokens,
                                 grid_resolution, derive_seed(sampling_seed, "memory/coarse"))
-        plans = tuple(None if i == self.fine_source_stage else prepare_interpolation(
-            fine.points, fine.mask, stage.xyz, stage.mask, neighbors=self.neighbors,
-            query_chunk=compute["knn_query_chunk"], distance_mode=compute["knn_distance_mode"])
-            for i, stage in enumerate(levels))
+        plans = self._prepare_interpolation_plans(levels, fine, compute)
         # Static sampling and KNN plans stay outside checkpoint recomputation.
         args = (tuple(s.features for s in levels), tuple(s.mask for s in levels),
                 fine.indices, fine.mask, coarse.indices, coarse.mask, plans,
