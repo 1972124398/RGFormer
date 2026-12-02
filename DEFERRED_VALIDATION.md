@@ -1,10 +1,10 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.117 / EC-117。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.118 / EC-118。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-本轮仅新增 EC-117 的 CPU 定向证据，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
+本轮仅新增 EC-118 的 CPU 定向证据，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -697,3 +697,11 @@ py -3.11 diagnose.py infer --checkpoint model.pt --input scan.txt --timeout-seco
 - 目标 Windows/Python3.11/实际 NumPy：执行 `tests.geometry_metrics.TestSurfaceMetrics.test_rounded_face_contact_preserves_positive_surface_distance`、`tests.geometry_metrics.TestVolumeMetrics.test_rounded_face_contact_preserves_material_first_cover`、完整 `tests.geometry_metrics tests.fixed_evaluation`，最终统一 `test_core`。当前 Linux CPU 相关56项（55通过、1 CUDA跳过），真实固定评价、独立 JSON CLI 与正式小容量训练通过。核对相等面的正负残差、真实边界包含、正负轴/D4 置换、宽指数、渐进下溢、分块/筛选下界/取消；原四项工作计数断言及实际取消保持。目标 NumPy 浮点行为及真实训练数据尚未验收。
 - DESIGN §7.1–7.3：共享窄相位在原最终局部坐标的绝对值恰等于半尺寸时恢复 FastTwoSum 最终加法低字；中面与材料成员关系共用，保持原 normal 距离、包围区间、源点/板顺序、积分采样、有限性、失败处理及 best 规则。非相等残差及投影/中心位移各自内部舍入不变；不承诺所有数值边界精确。已复现真实 C=1→0.5、材料 IoU 修复及独立参考一致，属于合成极端尺度诊断。
 - 真实工业对象默认网格与积分选项测量增加的 projection 生命周期、残差/边界掩码、候选稠密索引和临时向量的 CPU RSS、窄相位与整组评价时延；未进行本轮性能测量，不承诺加速。EC-113未完成联合回归、EC-116等原累计待验、真实数据学习与正常 EOS、目标 CUDA BF16 和 v4.1.111 历史学习证据保持。
+
+## EC-118 · CPU float64 中心位移投影近抵消低字恢复
+
+当前 Linux CPU 新增2项通过、相关58项（57通过、1 CUDA跳过、0失败/错误）；未重跑全量。
+
+- 目标 Windows/Python3.11/实际 NumPy：执行 `tests.geometry_metrics.TestSurfaceMetrics.test_center_projection_cancellation_preserves_normal_gap`、`tests.geometry_metrics.TestVolumeMetrics.test_center_projection_cancellation_preserves_disjoint_thin_material`，完整 `tests.geometry_metrics tests.fixed_evaluation`，最终统一 `test_core`。核对真实相消、乘积低字、正负方向、轴置换、宽二进制尺度、相同轴与正常距离、真实材料首覆盖、原筛选与取消；目标 NumPy einsum/ldexp 与 Python fsum 的实际行为待验。
+- DESIGN §7.1–7.3：共享 `_center_projection` 普通 einsum 结果在候选带外原样保留；有界候选为投影绝对值不超过最大中心差分量乘16个 float64 eps 且含异号非零乘积。候选用标准 Dekker TwoProduct 的尾数乘积及 fsum，指数跨度<=900使用共同工作单位，否则使用物理单位低字；范围不确定保留原结果。此为内部计算策略，不是几何接触容差、板数限制或新配置。中心差已经舍入、相对旋转及点投影内部误差、极端次正规/宽指数低字下溢及最终非候选舍入未由本轮处理，不承诺任意输入正确舍入。原 EC-117 最终盒面低字恢复继续启用。
+- 实际旋转薄板诊断（g=1，极小正容差，K=513）：旧完整 C/Q/F=1、平均距离0、IoU=0.49255952380952384；新 C/Q/F=0、平均距离6.133173666733497e-19、IoU=0。此为人为宽尺度测试，不代表真实工业对象尺寸分布或实际学习收益。目标用真实数据和默认积分规则测中心投影候选密度、额外临时数组及 fsum 调度、CPU RSS、评价时延、整网训练评价开销；本轮未测性能，不承诺加速。EC-113未完成联合回归、目标 CUDA BF16、真实工业学习/正常 EOS 及全部旧待验、v4.1.111历史学习证据保持。

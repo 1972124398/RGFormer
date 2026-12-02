@@ -1,14 +1,14 @@
-RGFormer v4.1.117 / EC-117 · 施工交付核验
+RGFormer v4.1.118 / EC-118 · 施工交付核验
 
-输入包：002-b4e31a29-e37d-4327-9768-9f46364e8c23-RGFormer_Construction_116_v4.1.116.zip
-输入 SHA256：2b85b3b75fa58bca5390019bcf1b3ace5f31185dbd1b7d8c132c7708a95e7cbb
-输入 Git HEAD：b04fc801c3c34faf4fd89f9f5da2a21d4bdbf6fd
-本轮：CPU float64 有限矩形中面与材料盒面伪接触的最终加法低字恢复。
-正式技术/数据/施工规范、网络、训练目标、配置保持不变；工程版本递增为4.1.117。
-实际原版跨边缘细板 C=1.0，修复后 C=0.5；真实首覆盖材料积分与独立参考一致。
+输入包：003-816b8278-5442-4ace-b9b8-617c10ebeda4-RGFormer_Construction_117_v4.1.117.zip
+输入 SHA256：2f4ac9fbf68b18988475968d8cb81d619cd6104df83af5ff4afd9b61e2d7e287
+输入 Git HEAD：a0d60ab3ec5949eb4a2eae7f35721db403138069
+本轮：CPU float64 中心位移投影近抵消低字恢复（共享中面与材料评分）。
+正式技术/数据/施工规范、网络、训练目标、配置保持不变；工程版本递增为4.1.118。
+实际原版旋转薄板错评 C/Q/F=1、mean_distance=0、volume_iou=0.49255952380952384；修复 C/Q/F=0、mean_distance=6.133173666733497e-19、volume_iou=0。
 Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5，CUDA available=False。
-实际相关56项：55通过、1 CUDA跳过、0失败、0错误；新增2项通过。
+实际相关58项：57通过、1 CUDA跳过、0失败、0错误；新增2项通过。
 未重跑全量test_core；EC-113未完成联合回归及目标Windows/CUDA、真实数据学习、正常EOS、默认容量等原累计待验保持。
-本轮不宣称性能提升；额外保留投影、边界掩码、候选索引等实际资源代价待验。仅恢复最终加法边界低字，非相等残差及内部投影舍入不变。
+未测性能；额外候选判断、尾数临时数组及fsum调度实际成本待验。中心相减、相对旋转及点投影内部舍入不在本轮修复范围。
 v4.1.111历史学习证据原样保留在ZIP外层MD/JSON，非本轮重跑。
 功能实测及完整性核验见 CONSTRUCTION_REPORT.md、SHA256SUMS.txt。

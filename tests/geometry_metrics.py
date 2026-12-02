@@ -482,6 +482,60 @@ class TestSurfaceMetrics(unittest.TestCase):
                                      2 * math.ulp(expected))
                 self.assertEqual(result["F"], 0.)
 
+    def test_center_projection_cancellation_preserves_normal_gap(self):
+        from fractions import Fraction
+        from rgformer import metrics
+
+        a = math.sqrt(.5)
+        # Exact cancelling x/z contributions and a real y contribution.
+        R = np.array([[a, .5, .5], [0., -a, a], [a, -.5, -.5]])
+        R2 = np.array([[a, 0., a], [0., -1., 0.], [a, 0., -a]])
+        # The second frame also exercises rounding inside a product,
+        # rather than only cancellation in the sum of rounded products.
+        for exponent in (-450, 0, 450):
+            unit = math.ldexp(1., exponent)
+            vectors = np.array([[unit, math.ldexp(unit, -60), unit],
+                                [unit, -math.ldexp(unit, -60), unit],
+                                [math.nextafter(unit, math.inf), 0., unit],
+                                [unit, 0., unit]])
+            frames = np.stack((R, R, R2, R2))
+            for sign in (-1., 1.):
+                values = vectors * sign
+                exact = np.array([float(sum(
+                    Fraction(x)*Fraction(y) for x, y in zip(d, frame[:, 2])))
+                    for d, frame in zip(values, frames)])
+                got = metrics._center_projection(values, frames)
+                np.testing.assert_array_equal(got[:, 2], exact)
+                # The ordinary large tangential component is unchanged.
+                old = np.einsum("bi,bij->bj", values, frames)
+                np.testing.assert_array_equal(got[:, 0], old[:, 0])
+
+        # A small third product far below the common binary working
+        # exponent must not vanish when the two leading products cancel.
+        wide = np.array([[1., 2.**-1000, 1.]])
+        self.assertEqual(metrics._center_projection(wide, R[None])[0, 2],
+                         a*2.**-1000)
+        # Actual shared-frame narrow phase and full two-way area scoring.
+        gap = a*2.**-60
+        ref = geometry(board(sizes=(4., 4., gap/2), rotation=R))
+        pred = geometry(board((1., 2.**-60, 1.), (4., 4., gap/2), R))
+        cfg = rules(surface_grid_size=1,
+                    surface_tolerance_ratio=gap/(2*math.hypot(4., 4.)))
+        source, target = map(metrics._PlateSet.read, (pred, ref))
+        center, relative = metrics._local_transform(
+            source.center[0], source.rotation[0], target.center, target.rotation)
+        self.assertEqual(center[0, 2], gap)
+        local = np.zeros((1, 3))
+        distance = metrics._surface_distances(local, center, relative,
+                                             target.extent*.5)
+        self.assertEqual(distance[0, 0], gap)
+        for chunks in (SMALL, GeometryChunks()):
+            got = evaluate_geometry(pred, ref, cfg, chunks=chunks)
+            self.assertEqual((got["C"], got["Q"], got["F"]), (0., 0., 0.))
+            self.assertEqual(got["mean_distance"], gap)
+            self.assertAlmostEqual(got["mean_normalized_distance"] /
+                                   (gap/math.hypot(4., 4.)), 1.)
+
     def test_rounded_face_contact_preserves_positive_surface_distance(self):
         from fractions import Fraction
         from rgformer import metrics
@@ -994,6 +1048,40 @@ class TestSurfaceMetrics(unittest.TestCase):
 
 
 class TestVolumeMetrics(unittest.TestCase):
+    def test_center_projection_cancellation_preserves_disjoint_thin_material(self):
+        from rgformer import metrics
+
+        a = math.sqrt(.5)
+        R = np.array([[a, .5, .5], [0., -a, a], [a, -.5, -.5]])
+        gap = a*2.**-60
+        h = gap/2
+        cfg = rules(surface_grid_size=1, volume_iou=True,
+                    volume_samples_per_plate=513)
+        # Real boxes overlap tangentially, but their normal intervals
+        # are strictly separated. No random draw can be in both.
+        for sign in (-1., 1.):
+            # Signed axis permutation preserves the physical box and
+            # reverses the normal sign of the target coordinate system.
+            target_frame = R[:, [1, 0, 2]].copy()
+            target_frame[:, 2] *= -1.
+            ref = geometry(board(sizes=(4., 4., h), rotation=target_frame))
+            pred = geometry(board((sign, sign*2.**-60, sign), (4., 4., h), R))
+            src, dst = map(metrics._PlateSet.read, (pred, ref))
+            member = metrics._MaterialMembership(
+                np.concatenate((src.center, dst.center)),
+                np.concatenate((src.rotation, dst.rotation)),
+                np.concatenate((src.sizes, dst.sizes))*.5,
+                0, 1, None)
+            points = np.array([[0., 0., 0.], [0., 0., h/2],
+                               [0., 0., -h/2]])
+            np.testing.assert_array_equal(member.uncovered(points, 1, 2), points)
+            for chunks in (GeometryChunks(points=37, plates=1, corners=2),
+                           GeometryChunks()):
+                got = evaluate_geometry(pred, ref, cfg, chunks=chunks)
+                self.assertEqual(got["geometry_status"], "scored")
+                self.assertEqual(got["volume_iou"], 0.)
+                self.assertEqual(got["mean_distance"], gap)
+
     def test_rounded_face_contact_preserves_material_first_cover(self):
         from rgformer import metrics
 

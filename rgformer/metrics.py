@@ -354,9 +354,85 @@ def _relative_frame(source_rotation, rotation):
     return np.where(shared, exact, relative)
 
 
+def _center_projection(delta, rotation):
+    """Project rounded center differences, retaining near-cancelling dot tails.
+
+    The ordinary einsum remains the answer outside the cancellation band.
+    In particular, a thin tilted board can have a real normal separation
+    even when the three rounded products sum to zero. Repair only signed
+    competing products, using float64 mantissa TwoProduct and fsum, not
+    a geometry tolerance or a change to the stored rotation.
+
+    Work is bounded by the current target block (three axes per target).
+    In a common binary unit the product error words cannot overflow.
+    Very widely separated exponents use physical-unit words instead, so
+    a tiny third term can survive exact cancellation of the leading pair.
+    This does not recover errors already made in the center subtraction,
+    nor promise correctly rounded dots at every subnormal/range boundary.
+    """
+    ordinary = np.einsum("bi,bij->bj", delta, rotation)
+    # A rotation coefficient has magnitude at most one (up to the
+    # existing rotation-input precision). This conservative band selects
+    # potential cancellation, not a zero-distance or equality threshold.
+    scale = np.abs(delta).max(axis=1, keepdims=True)
+    candidate = (np.isfinite(ordinary) & (scale > 0.)
+                 & (np.abs(ordinary) <= scale * (16. * np.finfo(np.float64).eps)))
+    rows, axes = np.nonzero(candidate)
+    if not len(rows):
+        return ordinary
+    left, right = delta[rows], rotation[rows, :, axes]
+    active = (left != 0.) & (right != 0.)
+    negative = np.signbit(left) ^ np.signbit(right)
+    mixed = ((active & negative).any(axis=1)
+             & (active & ~negative).any(axis=1))
+    if not mixed.any():
+        return ordinary
+    rows, axes = rows[mixed], axes[mixed]
+    left, right, active = left[mixed], right[mixed], active[mixed]
+
+    # Split bounded mantissas rather than the physical values: Dekker's
+    # splitter (2**27+1) and all partial products stay in float64 range.
+    lm, le = np.frexp(left)
+    rm, re = np.frexp(right)
+
+    def split(x):
+        temp = (2.**27 + 1.) * x
+        high = temp - (temp - x)
+        return high, x - high
+
+    lh, ll = split(lm)
+    rh, rl = split(rm)
+    high = lm * rm
+    error = ((high - lh * rh) - ll * rh) - lh * rl
+    low = ll * rl - error
+    powers = le.astype(np.int64) + re.astype(np.int64)
+    largest = np.where(active, powers, -4096).max(axis=1)
+    smallest = np.where(active, powers, 4096).min(axis=1)
+    # Leave room for the full product low word in the shared unit.
+    # If the spread is wider, materialize the words in physical units.
+    # This keeps, for example, 1 + 2**-1000 - 1 nonzero.
+    unit = np.where(largest - smallest <= 900, largest, 0)
+    shifts = np.where(active, powers - unit[:, None], 0)
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        high = np.ldexp(high, shifts)
+        low = np.ldexp(low, shifts)
+    finite = np.isfinite(high).all(axis=1) & np.isfinite(low).all(axis=1)
+    for i in np.flatnonzero(finite):
+        # fsum resolves cancellation among the six actual product words.
+        # Do not turn an uncertain range or an existing nonfinite result
+        # into a finite answer merely to keep evaluation running.
+        try:
+            value = math.ldexp(math.fsum((*high[i], *low[i])), int(unit[i]))
+        except (OverflowError, ValueError):
+            continue
+        if math.isfinite(value):
+            ordinary[rows[i], axes[i]] = value
+    return ordinary
+
+
 def _local_transform(source_center, source_rotation, center, rotation):
-    """The two unchanged coefficients of the source-to-target transform."""
-    center_local = np.einsum("bi,bij->bj", source_center - center, rotation)
+    """Source-to-target transform shared by surface and material evaluation."""
+    center_local = _center_projection(source_center - center, rotation)
     relative = _relative_frame(source_rotation, rotation)
     return center_local, relative
 
