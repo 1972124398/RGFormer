@@ -1,10 +1,10 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.119 / EC-119。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.120 / EC-120。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-本轮仅新增 EC-119 的 CPU 定向证据，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
+本轮仅新增 EC-120 的 CPU 定向证据，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -711,3 +711,10 @@ py -3.11 diagnose.py infer --checkpoint model.pt --input scan.txt --timeout-seco
 - 当前 Linux CPU 相关60项（59通过、1 CUDA跳过），两项新增功能测试通过。入口 `py -3.11 -m unittest -v tests.geometry_metrics tests.fixed_evaluation`；特别核查 `TestSurfaceMetrics.test_relative_rotation_cancellation_preserves_thin_axis_coupling`、`TestVolumeMetrics.test_relative_rotation_cancellation_preserves_material_first_cover`。目标 Windows/NumPy 下复核异号乘积尾字、近正交/共享轴身份、符号置换、宽指数、点/板分块与独立首覆盖计数；保持全部既有几何与固定评价回归。
 - 真实工业旋转板分布下评估候选密度、CPU 评价时延、补偿临时数组和整体资源；无本轮性能基准，不承诺加速。不恢复后续局部采样点积或中心差已丢失的精度，也不保证任意极端指数正确舍入。
 - 未执行全量 test_core、目标 CUDA BF16 正式评价/训练、真实工业学习与正常 EOS、默认容量资源、真实 TensorBoard/第三方 PLY；EC-113 联合回归及全部原有效待验依原统一顺序继续，不要求用户本轮验证。
+
+## EC-120 · CPU float64 局部采样点投影与盒面组合残差低字恢复
+
+- 当前 Linux CPU 新增2项通过、相关62项（61通过、1 CUDA跳过）。目标 Windows/Python3.11/NumPy 执行 `py -3.11 -m unittest -v tests.geometry_metrics tests.fixed_evaluation`，重点核对 `TestSurfaceMetrics.test_local_projection_tails_preserve_normal_and_face_distances` 与 `TestVolumeMetrics.test_local_projection_tails_preserve_material_first_cover`。验证浮点乘积尾字、中心抵消、符号反转、同平面正负盒面、宽指数、共享轴、点/板分块、真实PCG64首覆盖以及原保守筛选/协作取消。
+- DESIGN §7.1–7.3：共享窄相位以实际存储三项乘积、中心位移和有符号−half 的共同补偿和恢复近抵消，不改变阈值、样本和积分。已舍入中心差、旋转系数及局部点自身的误差不在本轮范围；非候选与超宽/次正规边界不保证全域正确舍入。独立 Fraction 算例用于证明故障，不代表真实工业发生率。
+- 目标实际旋转板分布和正式积分配置测量候选密度、筛选的点×板块临时矩阵、4096候选工作组、索引/尾字内存、fsum调度、CPU RSS、整体评价时延；本轮未测性能，不承诺加速。全量 test_core、目标 CUDA BF16、真实工业学习和正常 EOS、默认容量、真实 TensorBoard/第三方 PLY、EC-113 未完成联合回归以及原有全部待验保留。按 README §7 / DESIGN §11.2 集中执行，不要求用户本轮验证。
+

@@ -132,6 +132,88 @@ def scalar_volume(pred, ref, cfg):
 
 
 class TestSurfaceMetrics(unittest.TestCase):
+    def test_local_projection_tails_preserve_normal_and_face_distances(self):
+        from fractions import Fraction
+        from rgformer import metrics
+
+        def exact_dot(p, r):
+            return sum(Fraction(float(x))*Fraction(float(y))
+                       for x, y in zip(p, r))
+
+        # A true stored rotation; its two rounded products coincide,
+        # but the exact difference is not zero.
+        S = np.array([[.8, 0., -.6], [0., 1., 0.], [.6, 0., .8]])
+        for power in (-300, 0, 300):
+            unit = 2.**power
+            for sign in (-1., 1.):
+                point = sign * unit * np.array([[1.1, 0., -.825]])
+                expected = float(exact_dot(point[0], S[2]))
+                self.assertNotEqual(expected, 0.)
+                relative = S.T[None].copy()
+                original = relative.copy()
+                actual = metrics._local_box_residual(
+                    point, np.zeros((1, 3)), relative, np.array([[8., 8.]])*unit)
+                self.assertEqual(actual[0, 0, 2], expected)
+                np.testing.assert_array_equal(relative, original)
+
+                # Normal projection + center cancellation, including a
+                # sign crossing at a very thin *material* face.
+                point = sign * unit * np.array([[1.1, 0., 0.]])
+                shift = np.array([[0., 0., -(point[0, 0]*.6)]])
+                normal = exact_dot(point[0], S[2])+Fraction(float(shift[0, 2]))
+                self.assertNotEqual(normal, 0)
+                face = abs(float(normal)) / 4
+                actual = metrics._local_box_residual(
+                    point, shift, relative, np.array([[8.*unit, 8.*unit, face]]))
+                self.assertEqual(actual[0, 0, 2],
+                                 float(abs(normal)-Fraction(face)))
+
+            # Real surface grids, normal separation at two of four
+            # source samples. No threshold inflation or world round-trip.
+            x = 1.1*unit
+            pred = geometry(board((0., 0., -x*.6),
+                                  (4*x, 2*unit, 2.**-65*unit), S))
+            ref = geometry(board(sizes=(8*unit, 8*unit, 2.**-65*unit)))
+            cfg = rules(surface_grid_size=2, surface_tolerance_ratio=2.**-64)
+            for chunks in (SMALL, GeometryChunks()):
+                got = evaluate_geometry(pred, ref, cfg, chunks=chunks)
+                self.assertEqual((got["C"], got["Q"], got["F"]), (0., 0., 0.))
+                self.assertEqual(got["geometry_status"], "scored")
+                delta, rot = metrics._local_transform(
+                    pred["center"][0], S, ref["center"], ref["rotation"])
+                sample = np.array([[x, -.5*unit, 0.], [x, .5*unit, 0.]])
+                expected = abs(float(Fraction(x)*Fraction(.6)-Fraction(x*.6)))
+                actual = metrics._surface_distances(
+                    sample, delta, rot, ref["extent"]*.5)
+                np.testing.assert_array_equal(actual[:, 0], [expected, expected])
+
+            # In-plane rotation: both signed x faces of a very narrow
+            # rectangle are rounded to contact by the ordinary projection.
+            R = np.array([[.8, -.6, 0.], [.6, .8, 0.], [0., 0., 1.]])
+            pred = geometry(board(sizes=(4*x, 2.**-65*unit, 2.**-65*unit),
+                                  rotation=R))
+            ref = geometry(board(sizes=(2*(x*.8), 8*unit, 2.**-65*unit)))
+            cfg = rules(surface_grid_size=2, surface_tolerance_ratio=2.**-63)
+            local = np.array([[sx*x, sy*2.**-67*unit, 0.]
+                              for sx in (-1., 1.) for sy in (-1., 1.)])
+            expected = [float(abs(exact_dot(p, R[0]))-Fraction(x*.8)) for p in local]
+            self.assertTrue(all(v > 0. for v in expected))
+            for chunks in (SMALL, GeometryChunks()):
+                got = evaluate_geometry(pred, ref, cfg, chunks=chunks)
+                self.assertEqual(got["Q"], 0.)
+                actual = metrics._surface_distances(
+                    local, np.zeros((1, 3)), R.T[None], ref["extent"]*.5)
+                np.testing.assert_array_equal(actual[:, 0], expected)
+
+        # Shared frames must retain their exact axis identity and ordinary
+        # noncompeting distances; no new correction on those rows.
+        local = np.array([[.25, -.5, .75], [0., 0., 0.]])
+        center = np.array([[.25, .5, -.75]])
+        half = np.ones((1, 3))
+        expected = np.abs(local[:, None]+center)-half
+        np.testing.assert_array_equal(metrics._local_box_residual(
+            local, center, np.eye(3)[None], half), expected)
+
     def test_relative_rotation_cancellation_preserves_thin_axis_coupling(self):
         from fractions import Fraction
         from rgformer import metrics
@@ -1132,6 +1214,58 @@ class TestSurfaceMetrics(unittest.TestCase):
 
 
 class TestVolumeMetrics(unittest.TestCase):
+    def test_local_projection_tails_preserve_material_first_cover(self):
+        from fractions import Fraction
+        import hashlib
+        from rgformer import metrics
+
+        # Construct a real PCG64 material sample whose rounded normal
+        # projection equals the negative center shift. The actual stored
+        # products have a gap many times greater than the thin target.
+        S = np.array([[.8, 0., -.6], [0., 1., 0.], [.6, 0., .8]])
+        cfg = rules(volume_iou=True, volume_samples_per_plate=1,
+                    surface_grid_size=2, surface_tolerance_ratio=2.**-62)
+        digest = hashlib.sha256(f'{cfg["seed"]}:eval_integral'.encode()).digest()
+        seed = int.from_bytes(digest[:8], "little") & ((1 << 63)-1)
+        for power in (-300, 0, 300):
+            unit = 2.**power
+            sizes = np.array([4.4, 2., 2.**-65])*unit
+            other_sizes = np.array([8., 8., 2.**-65])*unit
+            rng = np.random.Generator(np.random.PCG64(seed))
+            point = (rng.random((1, 3))-.5)*sizes
+            other = (rng.random((1, 3))-.5)*other_sizes
+            shift = -(point[0, 0]*.6)
+            gap = sum(Fraction(float(x))*Fraction(float(y))
+                      for x, y in zip(point[0], S[2]))+Fraction(float(shift))
+            self.assertGreater(abs(gap), Fraction(float(other_sizes[2]*.5)))
+
+            # Independent exact rational membership on the two real
+            # samples in source order, without calling the narrow phase.
+            def member(p, delta, rel, dims):
+                for axis in range(3):
+                    q = sum(Fraction(float(x))*Fraction(float(y))
+                            for x, y in zip(p, rel[:, axis]))+delta[axis]
+                    if abs(q) > Fraction(float(dims[axis]*.5)):
+                        return False
+                return True
+
+            fshift = Fraction(float(shift))
+            self.assertFalse(member(point[0], [0, 0, fshift], S.T, other_sizes))
+            reverse_shift = [-fshift*Fraction(float(v)) for v in S[2]]
+            self.assertFalse(member(other[0], reverse_shift, S, sizes))
+            pred = geometry(board((0., 0., shift), sizes, S))
+            ref = geometry(board(sizes=other_sizes))
+            for chunks in (SMALL, GeometryChunks()):
+                got = evaluate_geometry(pred, ref, cfg, chunks=chunks)
+                self.assertEqual(got["geometry_status"], "scored")
+                self.assertEqual(got["volume_iou"], 0.)
+                delta, rot = metrics._local_transform(
+                    pred["center"][0], S, ref["center"], ref["rotation"])
+                residual = metrics._local_box_residual(
+                    point, delta, rot, np.concatenate((ref["extent"], ref["thickness"]), axis=1)*.5)
+                self.assertEqual(residual[0, 0, 2],
+                                 float(abs(gap)-Fraction(float(other_sizes[2]*.5))))
+
     def test_relative_rotation_cancellation_preserves_material_first_cover(self):
         from fractions import Fraction
         import hashlib

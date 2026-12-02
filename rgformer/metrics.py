@@ -332,18 +332,24 @@ def _reference_diameter(ref: _PlateSet, chunk: int, cancelled=None) -> float:
     return diameter
 
 
-def _restore_dot_tails(ordinary, left, right):
+def _restore_dot_tails(ordinary, left, right, *, addends=None):
     """Recover small finite three-term dots of stored float64 operands.
 
     Inputs are compact candidate arrays: one value and two length-three
     vectors per candidate. Keep ordinary values for noncompeting terms
     and uncertain range boundaries. The returned array is privately owned
     by the caller (advanced indexing); neither operand is modified.
+    Optional stored scalar addends join the same compensated sum, rather
+    than first rounding the dot and then adding the shift or face.
     """
     active = (left != 0.) & (right != 0.)
     negative = np.signbit(left) ^ np.signbit(right)
-    mixed = ((active & negative).any(axis=1)
-             & (active & ~negative).any(axis=1))
+    has_negative = (active & negative).any(axis=1)
+    has_positive = (active & ~negative).any(axis=1)
+    if addends is not None:
+        has_negative |= (addends < 0.).any(axis=1)
+        has_positive |= (addends > 0.).any(axis=1)
+    mixed = has_negative & has_positive
     if not mixed.any():
         return ordinary
     indices = np.flatnonzero(mixed)
@@ -367,6 +373,11 @@ def _restore_dot_tails(ordinary, left, right):
     powers = le.astype(np.int64) + re.astype(np.int64)
     largest = np.where(active, powers, -4096).max(axis=1)
     smallest = np.where(active, powers, 4096).min(axis=1)
+    if addends is not None:
+        am, ae = np.frexp(addends[mixed])
+        add_active = am != 0.
+        largest = np.maximum(largest, np.where(add_active, ae, -4096).max(axis=1))
+        smallest = np.minimum(smallest, np.where(add_active, ae, 4096).min(axis=1))
     # Leave room for the full product low word in the shared unit.
     # If the spread is wider, materialize the words in physical units.
     # This keeps, for example, 1 + 2**-1000 - 1 nonzero.
@@ -375,13 +386,20 @@ def _restore_dot_tails(ordinary, left, right):
     with np.errstate(over="ignore", under="ignore", invalid="ignore"):
         high = np.ldexp(high, shifts)
         low = np.ldexp(low, shifts)
+        if addends is not None:
+            extra = np.ldexp(am, np.where(add_active, ae - unit[:, None], 0))
     finite = np.isfinite(high).all(axis=1) & np.isfinite(low).all(axis=1)
+    if addends is not None:
+        finite &= np.isfinite(extra).all(axis=1)
     for i in np.flatnonzero(finite):
         # fsum resolves cancellation among the six actual product words.
         # Do not turn an uncertain range or an existing nonfinite result
         # into a finite answer merely to keep evaluation running.
         try:
-            value = math.ldexp(math.fsum((*high[i], *low[i])), int(unit[i]))
+            words = (*high[i], *low[i])
+            if addends is not None:
+                words += tuple(extra[i])
+            value = math.ldexp(math.fsum(words), int(unit[i]))
         except (OverflowError, ValueError):
             continue
         if math.isfinite(value):
@@ -505,6 +523,100 @@ def _local_abs_lower(center_local, relative, source_half):
     return lower, certain
 
 
+def _restore_local_residuals(local, center_local, relative, half, q, residual):
+    """Repair signed cancellation in the actual point/box narrow phase.
+
+    The source-local projection may lose product or sum tails *before*
+    the final translation. For example, a rounded p*r equal to -center
+    gives a false zero normal distance. Likewise a rounded projection
+    can land exactly on a planar or material face. In the small residual
+    band, evaluate the stored products, center shift and (for a face)
+    signed half-size as one compensated sum. This is not a contact
+    tolerance and does not change any frame or source sample.
+
+    Work stays within the existing point/target block; use per-axis
+    screening and compact, bounded groups of candidates. An exact
+    shared/axis-aligned projection (at most one nonzero unit product)
+    needs no extra compensation: EC-117 already preserves its addition
+    tail at a face, and near-zero subtraction of stored values is exact.
+    """
+    if not len(local) or not len(center_local):
+        return
+    eps = 16. * np.finfo(np.float64).eps
+    local_abs = np.abs(local)
+    point_scale = local_abs.max(axis=1)
+    # Exclude identically zero source components, e.g. midplane z.
+    used = (local != 0.).any(axis=0)
+    for axis in range(3):
+        coeff = relative[:, :, axis]
+        effective = coeff[:, used]
+        nontrivial = ((np.count_nonzero(effective, axis=1) > 1)
+                      | ((effective != 0.) & (np.abs(effective) != 1.)).any(axis=1))
+        targets = np.flatnonzero(nontrivial)
+        if not len(targets):
+            continue
+        face_axis = axis < half.shape[1]
+        dest = residual[..., axis] if face_axis else q[..., axis]
+        offset = center_local[targets, axis]
+        coeff_scale = np.abs(coeff[targets]).max(axis=1)
+        # A cheap separable upper bound, then a tighter test using the
+        # actual three products only for compact candidates. Neither
+        # bound depends on other points in the current chunk.
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            scale = point_scale[:, None] * coeff_scale[None, :]
+            np.maximum(scale, np.abs(offset)[None, :], out=scale)
+            if face_axis:
+                np.maximum(scale, half[targets, axis][None, :], out=scale)
+            scale *= eps
+        rows, cols = np.nonzero(np.abs(dest[:, targets]) <= scale)
+        del scale
+        for first in range(0, len(rows), 4096):
+            sl = slice(first, first + 4096)
+            point, target = rows[sl], targets[cols[sl]]
+            left, right = local[point], coeff[target]
+            shift = center_local[target, axis]
+            ordinary = dest[point, target]
+            active = (left != 0.) & (right != 0.)
+            complex_dot = (active.sum(axis=1) > 1) | (
+                active & (np.abs(right) != 1.)).any(axis=1)
+            with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                magnitude = np.maximum((np.abs(left) * np.abs(right)).max(axis=1),
+                                       np.abs(shift))
+                if face_axis:
+                    magnitude = np.maximum(magnitude, half[target, axis])
+                keep = (complex_dot & np.isfinite(magnitude)
+                        & (np.abs(ordinary) <= magnitude * eps))
+            if not keep.any():
+                continue
+            point, target = point[keep], target[keep]
+            left, right, shift = left[keep], right[keep], shift[keep]
+            ordinary = ordinary[keep]
+            if not face_axis:
+                dest[point, target] = _restore_dot_tails(
+                    ordinary, left, right, addends=shift[:, None])
+                continue
+
+            # |q| - half = max(q - half, -q - half). Normally the
+            # original coordinate chooses the correct side. If the
+            # corrected signed coordinate crossed zero, recompute the
+            # other face directly, never by subtracting two rounded
+            # residuals (which could erase its small positive gap).
+            face = half[target, axis]
+            side = np.where(q[point, target, axis] < 0., -1., 1.)
+            signed_right = right * side[:, None]
+            signed_shift = shift * side
+            restored = _restore_dot_tails(
+                ordinary.copy(), left, signed_right,
+                addends=np.column_stack((signed_shift, -face)))
+            crossed = restored < -face
+            if crossed.any():
+                other = _restore_dot_tails(
+                    ordinary[crossed].copy(), left[crossed], -signed_right[crossed],
+                    addends=np.column_stack((-signed_shift[crossed], -face[crossed])))
+                restored[crossed] = np.maximum(restored[crossed], other)
+            dest[point, target] = restored
+
+
 def _local_box_residual(local, center_local, relative, half):
     """Local signed box residuals, preserving the final addition's boundary tail.
 
@@ -517,7 +629,9 @@ def _local_box_residual(local, center_local, relative, half):
     the addition's low word to distinguish inside, contact and outside.
     FastTwoSum with magnitude-ordered operands recovers that word without
     forming an absolute world point or changing the transform coefficients.
-    All nonboundary residuals retain the ordinary float64 arithmetic.
+    EC-120 additionally repairs near cancellation in the combined
+    projection/translation/face expression, including the normal axis.
+    Outside these small candidate bands the ordinary arithmetic remains.
     """
     projection = np.einsum("pi,bij->pbj", local, relative)
     q = _finite(projection + center_local[None], "local coordinates")
@@ -539,6 +653,7 @@ def _local_box_residual(local, center_local, relative, half):
         # At a zero face a finite sum rounded to zero is exact in IEEE
         # float64 with gradual underflow; the recovered low word is zero.
         residual[point, target, axis] = np.where(high < 0., -low, low)
+    _restore_local_residuals(local, center_local, relative, half, q, residual)
     box[...] = residual
     return q
 
