@@ -101,6 +101,100 @@ def fp32_softplus(x: torch.Tensor) -> torch.Tensor:
 
 
 
+
+class RangeSafeLayerNorm(nn.LayerNorm):
+    """Last-axis LayerNorm with a finite wide-input range guard.
+
+    Keep native LayerNorm for ordinary and genuinely non-finite rows,
+    including its autocast/output dtype, affine parameters and checkpoint
+    names. Only finite rows at risk of overflowing FP32 moment reductions
+    use an equivalent translated and binary-scaled population variance.
+
+    This is deliberately a row-local feature operation: no CUDA host decision,
+    cross-token statistics, persistent state or alternative model backend.
+    """
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # RGFormer uses a single normalized feature dimension and positive
+        # native epsilon. Preserve the native implementation for any other
+        # use of the inherited LayerNorm interface.
+        if (x.dtype not in (torch.float32, torch.bfloat16)
+                or len(self.normalized_shape) != 1
+                or x.ndim == 0 or x.shape[-1] != self.normalized_shape[0]
+                or x.numel() == 0 or not math.isfinite(self.eps)
+                or self.eps <= 0.0
+                or any(p is not None and p.dtype not in
+                       (torch.float32, torch.bfloat16)
+                       for p in (self.weight, self.bias))):
+            return super().forward(x)
+
+        with fp32(x):
+            # A conservative bound for an implementation accumulating
+            # squared differences of up to twice the largest magnitude.
+            # Detached extrema only select a numerically safe representation;
+            # they are not part of the mathematical normalization.
+            limit = math.sqrt(torch.finfo(torch.float32).max /
+                              (16.0 * self.normalized_shape[0]))
+            lo, hi = torch.aminmax(x.detach(), dim=-1, keepdim=True)
+            wide = (torch.isfinite(lo) & torch.isfinite(hi)
+                    & (torch.maximum(lo.abs(), hi.abs()) > limit))
+
+        # CPU is already synchronous; avoid building the unused recovery
+        # graph on ordinary CPU workloads. Do not make a device-to-host
+        # decision on CUDA (especially in the incremental decoder).
+        if x.device.type == "cpu" and not bool(wide.any()):
+            return super().forward(x)
+
+        # Never evaluate the native moment/backward kernels on a wide
+        # row: masking their *output* would not isolate 0*Inf in backward.
+        # Keep the call in the caller's autocast scope.
+        native = super().forward(x.masked_fill(wide, 0.0))
+
+        with fp32(x):
+            # The other branch must likewise never see an inactive
+            # NaN/Inf. For a near-constant same-sign row, translate by a
+            # stored channel before computing the moments. The subtraction
+            # is exact by Sterbenz, and it handles huge constant rows
+            # without squaring their common offset.
+            value = x.float().masked_fill(~wide, 0.0)
+            with torch.no_grad():
+                close = ((lo >= 0.5 * hi) & (hi > 0.0)
+                         | (hi <= 0.5 * lo) & (lo < 0.0))
+                pivot = torch.where(wide & close, value[..., :1], 0.0)
+            delta = value - pivot
+            with torch.no_grad():
+                # A normal power-of-two work unit, capped at 2**120
+                # so its reciprocal is also normal on the device. The
+                # scaled magnitude is then < 256 even at FP32 max.
+                # Use the translated range, NOT the original magnitude:
+                # constant rows must keep epsilon in its original units.
+                largest = delta.detach().abs().amax(dim=-1, keepdim=True)
+                _, exponent = torch.frexp(largest)
+                unit = torch.ldexp(torch.ones_like(largest),
+                                   (exponent - 1).clamp(0, 120))
+            scaled = delta / unit
+            centered = scaled - scaled.mean(dim=-1, keepdim=True)
+            # var(delta) + eps = unit**2 * (var(scaled) + eps/unit**2).
+            # Form sqrt(eps)/unit first to avoid an overflowing unit**2.
+            # If that square underflows on a nonconstant wide row, it is
+            # negligible relative to its scaled variance. Constant rows
+            # use unit=1 and keep the native positive epsilon.
+            eps_scaled = math.sqrt(self.eps) / unit
+            denom = (centered.square().mean(dim=-1, keepdim=True)
+                     + eps_scaled.square()).sqrt()
+            normalized = centered / denom
+            if self.weight is not None:
+                weight = self.weight.float()
+                if self.bias is not None:
+                    normalized = torch.addcmul(self.bias.float(), normalized, weight)
+                else:
+                    normalized = normalized * weight
+            elif self.bias is not None:
+                normalized = normalized + self.bias.float()
+            corrected = normalized.to(native.dtype)
+        return torch.where(wide, corrected, native)
+
+
 class _LearnedTanh(torch.autograd.Function):
     """Shared native tanh forward and input-based FP32 VJP for FP32/BF16."""
 

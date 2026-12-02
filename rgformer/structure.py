@@ -13,7 +13,8 @@ from torch.utils.checkpoint import checkpoint
 from .attention import (SpatialAttention, prepare_attention_features,
                         prepare_attention_keys)
 from .components import (ChannelAttention, GroupResidualGate, LayerScale, MLP,
-                         SwiGLU, fp32, fp32_geometry_tanh, masked_mean, zero_invalid)
+                         RangeSafeLayerNorm, SwiGLU, fp32, fp32_geometry_tanh,
+                         masked_mean, zero_invalid)
 from .config import effective_module_gc
 from .convolution import ContinuousGeometryConvolution
 from .geometry_ema import GeometryEMA
@@ -47,26 +48,26 @@ class StructureLayer(nn.Module):
         self.local_active = bool(cfg["geometry_conv_layers"] or
                                  cfg["channel_attention"]["enabled"] or ema_cfg["enabled"])
         if self.local_active:
-            self.local_norm = nn.LayerNorm(dim)
+            self.local_norm = RangeSafeLayerNorm(dim)
             self.local_gc = stack(cfg["geometry_conv_layers"])
             self.ca = ChannelAttention(dim, cfg["channel_attention"])
             self.ema = GeometryEMA(dim, cfg["ema_groups"], ema_cfg, conv)
             self.local_gate = GroupResidualGate(dim, cfg["gate"])
             self.local_scale = LayerScale(dim, scale)
 
-        self.cross_norm = nn.LayerNorm(dim)
+        self.cross_norm = RangeSafeLayerNorm(dim)
         self.cross_attention = SpatialAttention(dim, observation_dim, cfg["heads"], cfg["attention"])
         self.cross_gate = GroupResidualGate(dim, cfg["gate"])
         self.cross_scale = LayerScale(dim, scale)
 
-        self.self_norm = nn.LayerNorm(dim)
+        self.self_norm = RangeSafeLayerNorm(dim)
         self.pre_gc = stack(cfg["attention_pre_conv_layers"])
         self.self_attention = SpatialAttention(dim, dim, cfg["heads"], cfg["attention"])
         self.post_gc = stack(cfg["attention_post_conv_layers"])
         self.self_gate = GroupResidualGate(dim, cfg["gate"])
         self.self_scale = LayerScale(dim, scale)
 
-        self.ffn_norm = nn.LayerNorm(dim)
+        self.ffn_norm = RangeSafeLayerNorm(dim)
         self.ffn = SwiGLU(dim, cfg["ffn"])
         self.ffn_scale = LayerScale(dim, scale)
         self.dropout = nn.Dropout(cfg["dropout"])
@@ -193,7 +194,7 @@ class StructureEncoder(nn.Module):
         gc = effective_module_gc(model_cfg, "structure_encoder")
         self.layers = nn.ModuleList(StructureLayer(cfg, gc, observation_dim)
                                     for _ in range(cfg["layers"]))
-        self.output_norm = nn.LayerNorm(dim) if cfg["output_norm"] else nn.Identity()
+        self.output_norm = RangeSafeLayerNorm(dim) if cfg["output_norm"] else nn.Identity()
         self._spatial_bias = cfg["attention"]["spatial_bias"]
 
     def initial_tokens(self, observation: MemoryBank):

@@ -813,6 +813,65 @@ class TestObservationMemory(unittest.TestCase):
         self.assertTrue((out.features[1] == 0).all())
 
 
+    def test_wide_finite_observation_output_norm_checkpoint(self):
+        """The real fine/coarse banks retain wide but finite feature signal."""
+        from contextlib import nullcontext
+        from rgformer.components import RangeSafeLayerNorm
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for device in devices:
+            modes = [False]
+            if device == "cpu" or torch.cuda.is_bf16_supported():
+                modes.append(True)
+            for amp in modes:
+                with self.subTest(device=device, bf16=amp):
+                    cfg = configuration()
+                    model = cfg["model"]
+                    model["encoder"]["stages"] = [
+                        dict(model["encoder"]["stages"][0], channels=4)]
+                    model["memory"].update(dim=4, output_norm=True,
+                        fine_tokens=2, coarse_tokens=2, fine_source_stage=0,
+                        coarse_source_stage=0, fusion_hidden_dims=[])
+                    module = ObservationMemory(model).to(device).train()
+                    self.assertIsInstance(module.output_norm, RangeSafeLayerNorm)
+                    with torch.no_grad():
+                        for p in (*module.stage_projections, module.coarse_projection):
+                            p.weight.copy_(torch.eye(4, device=device))
+                            p.bias.zero_()
+                        for p in module.fusion.parameters():
+                            p.zero_()
+                        module.type_embedding.zero_()
+                    # One real source; all other source/anchor rows are padding.
+                    feat = torch.tensor([[[1e20, -1e20, 1e20, -1e20],
+                                          [float("nan")]*4]],
+                                        device=device, requires_grad=True)
+                    xyz = torch.zeros(1, 2, 3, device=device)
+                    mask = torch.tensor([[True, False]], device=device)
+                    ctx = (torch.autocast(device_type=device, dtype=torch.bfloat16)
+                           if amp else nullcontext())
+                    with ctx:
+                        out = module((tokens(feat, xyz, mask),),
+                            sampling_seed=41, grid_resolution=32,
+                            compute=cfg["compute"], use_checkpoint=True)
+                    self.assertEqual(int(out.mask.sum()), 2)
+                    self.assertTrue(torch.isfinite(out.features).all())
+                    self.assertTrue((out.features[~out.mask] == 0).all())
+                    target = torch.tensor([[1., -1., 1., -1.]], device=device)
+                    torch.testing.assert_close(out.features[out.mask].float(),
+                                               target.expand(2, -1), rtol=1e-5, atol=1e-5)
+                    upstream = torch.tensor([1., 2., 3., 4.], device=device)
+                    (out.features.float()*upstream).sum().backward()
+                    self.assertTrue(torch.isfinite(feat.grad).all())
+                    self.assertTrue((feat.grad[~mask] == 0).all())
+                    expected = torch.tensor([-2., -2., 2., 2.], device=device)
+                    torch.testing.assert_close(feat.grad[0,0]*1e20, expected,
+                                               rtol=.02 if amp else 3e-5,
+                                               atol=.02 if amp else 3e-5)
+                    torch.testing.assert_close(module.output_norm.weight.grad,
+                                               2*upstream*target[0])
+                    torch.testing.assert_close(module.output_norm.bias.grad, 2*upstream)
+                    self.assertTrue(all(p.grad is None or torch.isfinite(p.grad).all()
+                                        for p in module.parameters()))
+
     def test_fusion_and_normalization_ignore_padding_in_backward(self):
         # Same parameters and real anchors, but physically remove all
         # ignored rows/empty samples in the reference. Include a missing

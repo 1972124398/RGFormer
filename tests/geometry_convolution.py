@@ -20,7 +20,7 @@ from rgformer._defaults import DEFAULT_CONFIG
 from rgformer.components import (ChannelAttention, masked_softmax, masked_mean,
                                  masked_mean_std, zero_masked_mean, four_corner_mean, fp32_geometry_tanh,
                                  learned_gate_sigmoid, GroupResidualGate, learned_silu,
-                                 learned_gelu, learned_tanh, fp32_softmax, SwiGLU, MLP)
+                                 learned_gelu, learned_tanh, fp32_softmax, SwiGLU, MLP, RangeSafeLayerNorm)
 from rgformer.convolution import (GeometryConvolution, ContinuousGeometryConvolution,
                                   DynamicEdgeMLP, _sum_edge_affine, _mask_owned_edges,
                                   _cgc_log_weights,
@@ -4724,6 +4724,82 @@ class TestConvolutions(unittest.TestCase):
 
 
 class TestComponents(unittest.TestCase):
+
+    def test_range_safe_layer_norm_wide_rows_and_affine_vjp(self):
+        """A finite wide row is not an empty/constant row; preserve epsilon."""
+        from contextlib import nullcontext
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for device in devices:
+            modes = [False]
+            if device == "cpu" or torch.cuda.is_bf16_supported():
+                modes.append(True)
+            for amp in modes:
+                with self.subTest(device=device, bf16=amp):
+                    dtype = torch.bfloat16 if amp else torch.float32
+                    raw = torch.tensor([
+                        [1., 2., -3., 4.],
+                        [1e20, -1e20, 1e20, -1e20],
+                        [3e38, -3e38, -3e38, 3e38],
+                        [1e20, 1e20, 1e20, 1e20],
+                        [1e20, 1e20, 1.01e20, 1.02e20],
+                        [-1e20, -1e20, -1.01e20, -1.02e20],
+                    ], device=device).to(dtype)
+                    # Noncontiguous layout, with independent learned affine.
+                    x = raw.T.contiguous().T.detach().requires_grad_()
+                    norm = RangeSafeLayerNorm(4).to(device)
+                    native = torch.nn.LayerNorm(4).to(device)
+                    with torch.no_grad():
+                        norm.weight.copy_(torch.tensor([.75, 1.25, -1., .5], device=device))
+                        norm.bias.copy_(torch.tensor([.125, -.25, .5, -.125], device=device))
+                    native.load_state_dict(norm.state_dict(), strict=True)
+                    self.assertEqual(tuple(norm.state_dict()), ("weight", "bias"))
+                    ctx = (torch.autocast(device_type=device, dtype=torch.bfloat16)
+                           if amp else nullcontext())
+                    with ctx:
+                        out = norm(x)
+                        regular = native(x[:1])
+                        self.assertEqual(out.dtype, regular.dtype)
+                        torch.testing.assert_close(out[:1], regular, rtol=0, atol=0)
+                    self.assertTrue(torch.isfinite(out).all())
+
+                    # FP64 reference from the actual stored feature words.
+                    # Translate only for independent numerical evaluation,
+                    # keep the population denominator and original epsilon.
+                    xr = x.detach().double().requires_grad_()
+                    wr = norm.weight.detach().double().requires_grad_()
+                    br = norm.bias.detach().double().requires_grad_()
+                    delta = xr - xr[..., :1].detach()
+                    center = delta - delta.mean(-1, keepdim=True)
+                    ref = center / (center.square().mean(-1, keepdim=True)
+                                    + norm.eps).sqrt() * wr + br
+                    expected = ref.to(out.dtype)
+                    tol = 8e-3 if out.dtype == torch.bfloat16 else 2e-5
+                    torch.testing.assert_close(out, expected, rtol=tol, atol=tol)
+                    g = torch.tensor([1., -.5, 2., 3.], device=device).expand_as(out)
+                    got = torch.autograd.grad(out, (x, norm.weight, norm.bias), g)
+                    truth = torch.autograd.grad(ref, (xr, wr, br), g.double())
+                    self.assertTrue(all(torch.isfinite(v).all() for v in got))
+                    # Compare small VJPs in a normal per-row unit, not with
+                    # an absolute 1e-6 tolerance that hides underflow to zero.
+                    expected_dx = truth[0].to(dtype).float()
+                    unit = expected_dx.abs().amax(-1, keepdim=True).clamp_min(
+                        torch.finfo(torch.float32).tiny)
+                    torch.testing.assert_close(got[0].float()/unit, expected_dx/unit,
+                                               rtol=1.6e-2 if amp else 3e-5,
+                                               atol=1.6e-2 if amp else 3e-6)
+                    for actual, reference in zip(got[1:], truth[1:]):
+                        torch.testing.assert_close(actual, reference.float(),
+                                                   rtol=1e-2 if amp else 3e-5,
+                                                   atol=1e-2 if amp else 3e-6)
+
+                    # Genuine non-finite inputs are not converted to finite
+                    # normalized rows. No-grad uses the same guard.
+                    bad = raw[:1].clone()
+                    bad[0, 0] = float("inf")
+                    with torch.no_grad():
+                        self.assertFalse(torch.isfinite(norm(bad)).all())
+                        self.assertTrue(torch.isfinite(norm(raw[1:])).all())
+
     def test_weighted_all_tiny_contractions_single_rounding(self):
         """Tiny stored products are rounded only after their exact sum."""
         from torch.utils.checkpoint import checkpoint

@@ -1,4 +1,33 @@
-# RGFormer 施工证据 · v4.1.202 / EC-202
+# RGFormer 施工证据 · v4.1.203 / EC-203
+
+## EC-203 · 共享 LayerNorm 有限宽特征归一化范围保护
+
+**状态：** 本轮生产源码整改完成，直接相关 CPU 功能回归通过；目标设备和整网/真实数据集中验收。输入 v4.1.202 / Git `475605f60ca6512c168fdd936c4e03e661ace63b`；输入 ZIP SHA256 `59fabcd773edc651caa8fd420278baa225e7e1c1f957e64966bf3272152f84da`。
+
+### 缺陷与生产实现
+
+依据 DESIGN §3.3–3.5、§4（残差与逐 token LayerNorm）、§8.3（混合精度）及 §9.1（初始化），EC-203 自主选择并修复共享 LayerNorm 在有限宽特征上的真实范围缺陷。基线 PyTorch CPU FP32 对存储 [1e20,-1e20,1e20,-1e20]、默认 affine 返回全零及全零输入 VJP；对 [3e38,-3e38,3e38,-3e38] 或同值 [1e20]*4 返回 NaN。新增继承 nn.LayerNorm 的 RangeSafeLayerNorm，并将 Encoder（含 Transition/GRC）、Observation/Structure 双记忆及增量 Decoder 的全部现有一轴 LayerNorm 实例接入共享实现。按每行实际存储有限极值及 sqrt(FP32_max/(16*C)) 保守选择宽幅行；普通及真实非有限行保留原生 LayerNorm。CPU 无候选时直接调用原生实现；CUDA 使用张量级掩码，不为候选判断引入设备主机同步。在原生分支计算前将已选行置零，在恢复分支计算前将非选中行置零，隔离未使用非有限统计及反向 0*Inf。同号且幅度在两倍内的候选先以存储首通道作 detached Sterbenz 平移，再按平移后幅度选择正常二进制工作单位（指数0至120），其余候选不平移；单位及候选与数学梯度隔离，按真实总体方差与原 epsilon 的缩放关系求归一化，将 sqrt(eps)/unit 先求值再平方，避免直接构造 unit**2。真实常值大行工作单位为1，保留 epsilon 及非零方向输入梯度。恢复分支的学习 affine 与前后向均显式 FP32，最终按实际 native 输出 dtype 回写；普通/真实非有限路径仍由 native 自身执行，保持 FP32/BF16 autocast、mask、checkpoint、原参数名称/初始化/state_dict、权重 schema、配置和模型数学。实测首例输出恢复 [1,-1,1,-1]，上游 [1,2,3,4] 的输入 VJP 恢复约 [-1e-20,-1e-20,1e-20,1e-20]；上端有限例恢复正常归一化及 CPU 次正规 VJP；同值行输出为 bias，输入方向梯度保留。不增加 FP64 生产设备计算、持久参数、跨 token 归约或新配置。
+
+- `rgformer/components.py`：共享 RangeSafeLayerNorm，保留普通 native 路径与原 affine 状态；对有限宽行使用独立隔离的 FP32 工作单位、平移及方差公式。
+- `rgformer/encoder.py`、`rgformer/memory.py`、`rgformer/structure.py`、`rgformer/decoder.py`：全部已有 LayerNorm 构造接入同一 primitive；不修改模块归属或参数路径。
+- `tests/geometry_convolution.py`、`tests/dual_memory.py`：独立公式、真实细粗双记忆输出及可微 checkpoint 专项。
+
+### 实际验证
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项真实功能专项与4项既有直接相关回归同次全部通过（6项，3.400秒，0失败、0错误、0跳过，退出码0）。覆盖普通行 native 前向逐值相等、宽幅异号/同号近常值/真常值、FP32 上端及次正规方向、非连续布局、实际存储 FP32/BF16 输入和独立 FP64 公式参考、学习 affine 参数和输入 VJP、真实非有限、no_grad、真实 Observation Memory 细粗双 bank 及 padding、非重入 checkpoint、CPU BF16 autocast，以及原 Encoder、双记忆及增量 Decoder CPU BF16 整体组件回归。CUDA 不可用。解释器有与工程无关的 spreadsheet runtime warmup 警告，未影响实际测试及退出码。
+
+实际同次运行入口：
+
+- `tests.geometry_convolution.TestComponents.test_range_safe_layer_norm_wide_rows_and_affine_vjp`
+- `tests.dual_memory.TestObservationMemory.test_wide_finite_observation_output_norm_checkpoint`
+- `tests.dual_memory.TestObservationMemory.test_fusion_and_normalization_ignore_padding_in_backward`
+- `tests.dual_memory.TestDualMemoryIntegration.test_cpu_bf16`
+- `tests.observation_encoder.TestObservationHierarchy.test_cpu_bf16`
+- `tests.incremental_decoder.TestIncrementalIntegration.test_cpu_bf16`
+
+### 适用边界与后续验收
+
+本轮是有限宽输入的 LayerNorm 范围保护，并非普通行舍入整改或全域正确舍入承诺。极端上游与 affine 权重乘积、微小径向/中心残差、前序 BF16/FTZ 已丢失的位、任意高阶方向及最终超 dtype 的真实结果不在恢复承诺内。CUDA 无候选主机同步，但每次 normalizer 需要额外逐行 extrema、掩码、工作单位与向量化恢复分支；即便全为普通行也存在额外设备算子/临时张量及训练图，实际正式容量峰值、长 Decoder 序列吞吐和 CPU/GPU 差异待实测，不宣称加速。目标 Windows/Python3.11/CUDA BF16、FTZ、设备 autocast/aminmax/ldexp/次正规回写及权重兼容性继续集中验收。本轮未重新执行全量 test_core/CLI、完整训练、真实工业学习、正常 EOS/P5、真实 TensorBoard、第三方 PLY；EC-01 至 EC-202 全部历史有效待验（含 EC-200 未完成的扩展28项回归）保留，不要求用户逐轮分散验证。
 
 ## EC-202 · 共享 FP32 Softplus 正半轴提前饱和与非线性曲率恢复
 
