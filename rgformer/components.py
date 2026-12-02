@@ -103,12 +103,13 @@ def fp32_softplus(x: torch.Tensor) -> torch.Tensor:
 
 
 class RangeSafeLayerNorm(nn.LayerNorm):
-    """Last-axis LayerNorm with a finite wide-input range guard.
+    """Last-axis LayerNorm with finite range and common-offset guards.
 
     Keep native LayerNorm for ordinary and genuinely non-finite rows,
     including its autocast/output dtype, affine parameters and checkpoint
-    names. Only finite rows at risk of overflowing FP32 moment reductions
-    use an equivalent translated and binary-scaled population variance.
+    names. Finite rows at risk of overflowing FP32 moment reductions or
+    losing their centered signal under a large common offset use an
+    equivalent translated and binary-scaled population variance.
 
     This is deliberately a row-local feature operation: no CUDA host decision,
     cross-token statistics, persistent state or alternative model backend.
@@ -136,19 +137,38 @@ class RangeSafeLayerNorm(nn.LayerNorm):
             limit = math.sqrt(torch.finfo(torch.float32).max /
                               (16.0 * self.normalized_shape[0]))
             lo, hi = torch.aminmax(x.detach(), dim=-1, keepdim=True)
-            wide = (torch.isfinite(lo) & torch.isfinite(hi)
-                    & (torch.maximum(lo.abs(), hi.abs()) > limit))
+            # Compare the actual stored extrema in FP32, even for BF16
+            # features: do not quantize the selection thresholds to BF16.
+            lo, hi = lo.float(), hi.float()
+            finite = torch.isfinite(lo) & torch.isfinite(hi)
+            largest = torch.maximum(lo.abs(), hi.abs())
+            wide = finite & (largest > limit)
+
+            # A large common offset can destroy x-mean(x) in the native
+            # forward, and can also amplify cancellation in the native
+            # VJP even when its forward happens to round correctly.
+            # For same-sign rows, min(abs(x)) >= (63/64)*max(abs(x))
+            # is equivalent to span <= max(abs(x))/64 without forming
+            # a potentially overflowing difference on opposite-sign rows.
+            # Require the offset to dominate sqrt(eps) as well; epsilon-
+            # dominated small rows do not need the translated path.
+            close = (finite & (((lo >= 0.5 * hi) & (hi > 0.0))
+                               | ((hi <= 0.5 * lo) & (lo < 0.0))))
+            near = (close
+                    & (torch.minimum(lo.abs(), hi.abs()) >= largest * (63.0 / 64.0))
+                    & (largest >= 64.0 * math.sqrt(self.eps)))
+            protect = wide | near
 
         # CPU is already synchronous; avoid building the unused recovery
         # graph on ordinary CPU workloads. Do not make a device-to-host
         # decision on CUDA (especially in the incremental decoder).
-        if x.device.type == "cpu" and not bool(wide.any()):
+        if x.device.type == "cpu" and not bool(protect.any()):
             return super().forward(x)
 
-        # Never evaluate the native moment/backward kernels on a wide
-        # row: masking their *output* would not isolate 0*Inf in backward.
+        # Isolate protected rows before native moment/backward kernels:
+        # masking their *output* would not isolate 0*Inf in backward.
         # Keep the call in the caller's autocast scope.
-        native = super().forward(x.masked_fill(wide, 0.0))
+        native = super().forward(x.masked_fill(protect, 0.0))
 
         with fp32(x):
             # The other branch must likewise never see an inactive
@@ -156,11 +176,9 @@ class RangeSafeLayerNorm(nn.LayerNorm):
             # stored channel before computing the moments. The subtraction
             # is exact by Sterbenz, and it handles huge constant rows
             # without squaring their common offset.
-            value = x.float().masked_fill(~wide, 0.0)
+            value = x.float().masked_fill(~protect, 0.0)
             with torch.no_grad():
-                close = ((lo >= 0.5 * hi) & (hi > 0.0)
-                         | (hi <= 0.5 * lo) & (lo < 0.0))
-                pivot = torch.where(wide & close, value[..., :1], 0.0)
+                pivot = torch.where(protect & close, value[..., :1], 0.0)
             delta = value - pivot
             with torch.no_grad():
                 # A normal power-of-two work unit, capped at 2**120
@@ -192,7 +210,7 @@ class RangeSafeLayerNorm(nn.LayerNorm):
             elif self.bias is not None:
                 normalized = normalized + self.bias.float()
             corrected = normalized.to(native.dtype)
-        return torch.where(wide, corrected, native)
+        return torch.where(protect, corrected, native)
 
 
 class _LearnedTanh(torch.autograd.Function):

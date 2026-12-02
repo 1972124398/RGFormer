@@ -4725,6 +4725,107 @@ class TestConvolutions(unittest.TestCase):
 
 class TestComponents(unittest.TestCase):
 
+    def test_layer_norm_common_offset_centering_and_live_vjp(self):
+        """Recover centered features and VJPs before the wide-range limit."""
+        from contextlib import nullcontext
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for device in devices:
+            modes = [False]
+            if device == "cpu" or torch.cuda.is_bf16_supported():
+                modes.append(True)
+            for amp in modes:
+                with self.subTest(device=device, bf16=amp):
+                    dtype = torch.bfloat16 if amp else torch.float32
+                    # First and last rows are outside the common-offset
+                    # guard (ordinary sign-changing / ordinary spread).
+                    if amp:
+                        offset = [32768., 32768., 33024., 33280.]
+                        small = [100., 100.5, 101., 101.5]
+                        constant = [32768.]*4
+                    else:
+                        offset = [1e8, 1e8+8, 1e8+16, 1e8+24]
+                        small = [100., 100.001, 100.002, 100.003]
+                        constant = [1e8]*4
+                    raw = torch.tensor([
+                        [1., 2., -3., 4.],
+                        offset, [-v for v in offset], small, constant,
+                        [63., 63.25, 63.5, 64.],  # exact 1/64 span boundary
+                        [100., 102., 104., 106.],
+                    ], device=device, dtype=dtype)
+                    # Preserve the stored BF16 words, not the unrounded
+                    # source literals; test a genuinely noncontiguous view.
+                    x = raw.T.contiguous().T.detach().requires_grad_()
+                    norm = RangeSafeLayerNorm(4).to(device)
+                    native = torch.nn.LayerNorm(4).to(device)
+                    with torch.no_grad():
+                        norm.weight.copy_(torch.tensor([.75, 1.25, -1., .5], device=device))
+                        norm.bias.copy_(torch.tensor([.125, -.25, .5, -.125], device=device))
+                    native.load_state_dict(norm.state_dict())
+                    context = lambda: (torch.autocast(device_type=device, dtype=torch.bfloat16)
+                                       if amp else nullcontext())
+                    with context():
+                        out = norm(x)
+                        ordinary = native(x[[0, -1]])
+                    torch.testing.assert_close(out[[0, -1]], ordinary, rtol=0, atol=0)
+                    self.assertEqual(out.dtype, ordinary.dtype)
+
+                    xr = x.detach().double().requires_grad_()
+                    wr = norm.weight.detach().double().requires_grad_()
+                    br = norm.bias.detach().double().requires_grad_()
+                    # Independent reference centered in FP64, from
+                    # actual input storage, with unmodified epsilon.
+                    delta = xr - xr[..., :1].detach()
+                    center = delta - delta.mean(-1, keepdim=True)
+                    normalized = center / (center.square().mean(-1, keepdim=True)
+                                           + norm.eps).sqrt()
+                    ref = normalized*wr + br
+                    tol = 8e-3 if amp else 3e-6
+                    torch.testing.assert_close(out[1:6], ref.to(out.dtype)[1:6],
+                                               rtol=tol, atol=tol)
+                    # A nonuniform upstream isolates the learning signal;
+                    # no squared-norm objective that hides a wrong center.
+                    g = torch.tensor([1., 2., 4., 8.], device=device,
+                                     dtype=out.dtype).expand_as(out).clone()
+                    g[[0, -1]] = 0
+                    actual = torch.autograd.grad(out, (x, norm.weight, norm.bias), g,
+                                                 create_graph=True)
+                    truth = torch.autograd.grad(ref, (xr, wr, br), g.double(),
+                                                create_graph=True)
+                    expected = truth[0].to(dtype).float()
+                    scale = expected.abs().amax(-1, keepdim=True).clamp_min(1e-30)
+                    torch.testing.assert_close(actual[0].float()/scale, expected/scale,
+                                               rtol=1.6e-2 if amp else 3e-5,
+                                               atol=1.6e-2 if amp else 3e-6)
+                    for got, want in zip(actual[1:], truth[1:]):
+                        torch.testing.assert_close(got, want.float(),
+                                                   rtol=tol, atol=tol)
+
+                    # Detached pivot/scale are a representation choice,
+                    # not a detached feature path. Check a live mixed
+                    # direction at a small but nonzero translated variance.
+                    if not amp:
+                        direction = torch.tensor([.25, -1., .5, 2.], device=device)
+                        hv = torch.autograd.grad((actual[0][3]*direction).sum(),
+                                                 (x, norm.weight))
+                        hv_ref = torch.autograd.grad((truth[0][3]*direction.double()).sum(),
+                                                     (xr, wr))
+                        for got, want in zip(hv, hv_ref):
+                            unit = want.abs().amax().clamp_min(1e-30)
+                            torch.testing.assert_close(got.double()/unit, want/unit,
+                                                       rtol=5e-5, atol=5e-6)
+                    with torch.no_grad(), context():
+                        torch.testing.assert_close(norm(x.detach()), out.detach(),
+                                                   rtol=0, atol=0)
+                        bad = raw[1:2].clone()
+                        bad[0, 0] = float("inf")
+                        mixed = norm(torch.cat((raw[1:2], bad)))
+                        self.assertTrue(torch.isfinite(mixed[0]).all())
+                        self.assertFalse(torch.isfinite(mixed[1]).all())
+                        no_affine = RangeSafeLayerNorm(4, elementwise_affine=False).to(device)
+                        plain = no_affine(raw[1:6])
+                        torch.testing.assert_close(plain, normalized[1:6].to(plain.dtype),
+                                                   rtol=tol, atol=tol)
+
     def test_range_safe_layer_norm_wide_rows_and_affine_vjp(self):
         """A finite wide row is not an empty/constant row; preserve epsilon."""
         from contextlib import nullcontext

@@ -1,10 +1,10 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.203 / EC-203。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.204 / EC-204。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-本轮新增 EC-203 共享 LayerNorm 有限宽特征归一化范围保护及相关专项，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
+本轮新增 EC-204 共享 LayerNorm 大公共偏移近常值行的中心化与梯度恢复及相关专项，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -1252,3 +1252,10 @@ py -3.11 diagnose.py infer --checkpoint model.pt --input scan.txt --timeout-seco
 - Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项真实功能专项与4项既有直接相关回归同次全部通过（6项，3.400秒，0失败、0错误、0跳过，退出码0）。覆盖普通行 native 前向逐值相等、宽幅异号/同号近常值/真常值、FP32 上端及次正规方向、非连续布局、实际存储 FP32/BF16 输入和独立 FP64 公式参考、学习 affine 参数和输入 VJP、真实非有限、no_grad、真实 Observation Memory 细粗双 bank 及 padding、非重入 checkpoint、CPU BF16 autocast，以及原 Encoder、双记忆及增量 Decoder CPU BF16 整体组件回归。CUDA 不可用。解释器有与工程无关的 spreadsheet runtime warmup 警告，未影响实际测试及退出码。
 - 目标环境复跑本轮两项新增专项及四项已有回归。使用设备实际存储 FP32/BF16 特征和 FP64 独立参考，核对普通/宽幅混合行、同值大行 epsilon、正负极值、非连续、真实非有限、padding、输入及 affine VJP、no_grad、非重入 checkpoint 和三个真实网络组件。记录 GPU BF16 autocast 输出 dtype、aminmax/ldexp 支持、次正规消费/FTZ、正式容量显存和长序列耗时，尤其测量无宽幅候选时逐层新增向量化工作区与吞吐开销。
 - 本轮是有限宽输入的 LayerNorm 范围保护，并非普通行舍入整改或全域正确舍入承诺。极端上游与 affine 权重乘积、微小径向/中心残差、前序 BF16/FTZ 已丢失的位、任意高阶方向及最终超 dtype 的真实结果不在恢复承诺内。CUDA 无候选主机同步，但每次 normalizer 需要额外逐行 extrema、掩码、工作单位与向量化恢复分支；即便全为普通行也存在额外设备算子/临时张量及训练图，实际正式容量峰值、长 Decoder 序列吞吐和 CPU/GPU 差异待实测，不宣称加速。目标 Windows/Python3.11/CUDA BF16、FTZ、设备 autocast/aminmax/ldexp/次正规回写及权重兼容性继续集中验收。本轮未重新执行全量 test_core/CLI、完整训练、真实工业学习、正常 EOS/P5、真实 TensorBoard、第三方 PLY；EC-01 至 EC-202 全部历史有效待验（含 EC-200 未完成的扩展28项回归）保留，不要求用户逐轮分散验证。
+
+
+## EC-204 · 共享 LayerNorm 大公共偏移近常值行的中心化与梯度恢复
+
+- Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项真实功能专项与 EC-203 的6项直接相关既有回归同次全部通过（8项，10.022秒，0失败、0错误、0跳过，退出码0）。覆盖正负公共偏移、正常及近 epsilon 尺度的有限行、真常值、1/64 选择边界、实际存储 FP32/BF16、非连续布局、普通行 native 逐值相等、输入与 affine VJP、独立 FP64 参考、混合高阶、无 affine、no_grad、真实非有限，及真实 Observation Memory 细粗双 bank 学习输出/两独立投影权重梯度、NaN padding、非重入 checkpoint/RNG、原 EC-203 宽幅保护及 Encoder、双记忆、增量 Decoder CPU BF16 联调。CUDA 不可用。解释器有与工程无关的 spreadsheet runtime warmup 警告，不影响 unittest 结果及退出码。
+- 目标环境执行 CONSTRUCTION_REPORT.md 中本轮8项入口，特别是 `tests.geometry_convolution.TestComponents.test_layer_norm_common_offset_centering_and_live_vjp` 与 `tests.dual_memory.TestObservationMemory.test_common_offset_observation_output_norm_checkpoint`；使用设备实际存储字和独立 FP64 参考，覆盖正负公共偏移、1/64 与 64*sqrt(eps) 两个触发条件及相邻边界、同号常值、BF16 极值比较、未选行与宽幅混合、真实非有限及 mask、实际双 bank 学习参数、混合 VJP、checkpoint/RNG。核对 FP32/BF16 设备输出与回写、FTZ、普通和近常值候选的峰值工作区及真实长序列吞吐。
+- 本轮只对已选近常值/宽幅行实施数值保护；1/64 与 64*sqrt(eps) 是自主选定的保守触发条件，不是全域误差界，未选普通行保留原生舍入；不保证极端上游与 affine 乘积、微小径向/中心残差、任意高阶方向、前序 BF16/FTZ 已丢失位或最终超 dtype 结果的恢复。CUDA 仍无候选主机同步，额外逐行比较和更多近常值行进入原 EC-203 恢复分支，目标 Windows/Python3.11/CUDA BF16、FTZ、实际存储字、autocast、真实正式容量 allocator 峰值、长序列训练/推理吞吐及设备差异集中待验，不声称加速。未重跑全量 test_core/CLI、完整训练、真实工业数据学习、正常 EOS/P5、真实 TensorBoard、第三方 PLY；EC-01 至 EC-203 的全部历史有效待验（含 EC-200 未完成的扩展28项回归）继续集中保留，不要求用户逐轮分散验证。

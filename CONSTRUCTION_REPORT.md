@@ -1,5 +1,36 @@
 # RGFormer 施工证据 · v4.1.203 / EC-203
 
+## EC-204 · 共享 LayerNorm 大公共偏移近常值行的中心化与梯度恢复
+
+**状态：** 本轮生产源码整改完成，直接相关 CPU 功能回归通过；目标设备和整网/真实数据集中验收。输入 v4.1.203 / Git `8d87a7a2319340852a27e8c5f50cf541b0fe4edc`；输入 ZIP SHA256 `622acf3ece7ccaeee3826d0524eba776da1ad216cd6934ef8002b927ba2b5d2f`。
+
+### 缺陷与生产实现
+
+依据 DESIGN §3.3–3.5、§4（逐 token LayerNorm）、§8.3 和 §9.1，EC-204 自主选择修复 EC-203 有限宽范围保护之外的实际中心化失真。在基线 CPU FP32 存储行 [100000000,100000008,100000016,100000024]、默认 affine 和上游 [1,2,4,8] 下，原输出为 [-1.78885436,-0.89442718,0,0.89442718]、输入 VJP 为 [-0.25,-0.1875,0,0.4375]；独立 FP64 参考转 FP32 分别为 [-1.34164071,-0.44721356,0.44721356,1.34164071] 与 [0.07826233,-0.06708205,-0.10062303,0.08944276]。在 [10000,10001,10002,10003] 上，原前向已接近参考，反向仍有公共偏移相关误差；因此不能仅依赖原宽范围阈值或只修前向。扩展共享 RangeSafeLayerNorm 的逐行 detached 选择：保留 EC-203 宽幅保护；对真实有限同号行，若 min(abs(x)) >= (63/64)*max(abs(x)) 且 max(abs(x)) >= 64*sqrt(eps)，启用同一恢复分支。该保守条件表示存储行相对跨度不超过约 1/64，且公共偏移相对于 epsilon 工作尺度足够大；不构造可能在异号极值上溢的 hi-lo，BF16 极值先转 FP32 再比较，避免阈值量化。已选近常值行在原生 LayerNorm 之前隔离，先以首个存储通道为 detached pivot 作满足 Sterbenz 的平移，再复用原二进制工作单位、总体方差和原 epsilon 公式；从中心化工作坐标直接构建 live VJP，保留输入、affine 学习和混合高阶图。普通行与真实非有限行仍沿原生路径，EC-203 宽幅异号与同号恢复保持。所有 Encoder/Transition/GRC、Observation/Structure 双记忆及 Decoder 现有共享实例自动获得整改。不增加 FP64 生产设备计算、参数、状态、配置、额外设备主机同步或跨 token 统计；保持原数学、初始化、参数名称、权重 schema、模型结构及 FP32/BF16 dtype 契约。
+
+- `rgformer/components.py`：扩展共享 `RangeSafeLayerNorm` 选择规则及近常值中心化，复用 EC-203 隔离和 FP32 工作尺度分支。
+- `tests/geometry_convolution.py`：实际存储字、独立 FP64 参考、原生普通路径及 live 混合导数专项。
+- `tests/dual_memory.py`：真实细粗双 bank、投影及归一化学习参数、padding、checkpoint/RNG 专项。
+
+### 实际验证
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项真实功能专项与 EC-203 的6项直接相关既有回归同次全部通过（8项，10.022秒，0失败、0错误、0跳过，退出码0）。覆盖正负公共偏移、正常及近 epsilon 尺度的有限行、真常值、1/64 选择边界、实际存储 FP32/BF16、非连续布局、普通行 native 逐值相等、输入与 affine VJP、独立 FP64 参考、混合高阶、无 affine、no_grad、真实非有限，及真实 Observation Memory 细粗双 bank 学习输出/两独立投影权重梯度、NaN padding、非重入 checkpoint/RNG、原 EC-203 宽幅保护及 Encoder、双记忆、增量 Decoder CPU BF16 联调。CUDA 不可用。解释器有与工程无关的 spreadsheet runtime warmup 警告，不影响 unittest 结果及退出码。
+
+实际同次运行入口：
+
+- `tests.geometry_convolution.TestComponents.test_layer_norm_common_offset_centering_and_live_vjp`
+- `tests.dual_memory.TestObservationMemory.test_common_offset_observation_output_norm_checkpoint`
+- `tests.geometry_convolution.TestComponents.test_range_safe_layer_norm_wide_rows_and_affine_vjp`
+- `tests.dual_memory.TestObservationMemory.test_wide_finite_observation_output_norm_checkpoint`
+- `tests.dual_memory.TestObservationMemory.test_fusion_and_normalization_ignore_padding_in_backward`
+- `tests.dual_memory.TestDualMemoryIntegration.test_cpu_bf16`
+- `tests.observation_encoder.TestObservationHierarchy.test_cpu_bf16`
+- `tests.incremental_decoder.TestIncrementalIntegration.test_cpu_bf16`
+
+### 适用边界与后续验收
+
+本轮只对已选近常值/宽幅行实施数值保护；1/64 与 64*sqrt(eps) 是自主选定的保守触发条件，不是全域误差界，未选普通行保留原生舍入；不保证极端上游与 affine 乘积、微小径向/中心残差、任意高阶方向、前序 BF16/FTZ 已丢失位或最终超 dtype 结果的恢复。CUDA 仍无候选主机同步，额外逐行比较和更多近常值行进入原 EC-203 恢复分支，目标 Windows/Python3.11/CUDA BF16、FTZ、实际存储字、autocast、真实正式容量 allocator 峰值、长序列训练/推理吞吐及设备差异集中待验，不声称加速。未重跑全量 test_core/CLI、完整训练、真实工业数据学习、正常 EOS/P5、真实 TensorBoard、第三方 PLY；EC-01 至 EC-203 的全部历史有效待验（含 EC-200 未完成的扩展28项回归）继续集中保留，不要求用户逐轮分散验证。
+
 ## EC-203 · 共享 LayerNorm 有限宽特征归一化范围保护
 
 **状态：** 本轮生产源码整改完成，直接相关 CPU 功能回归通过；目标设备和整网/真实数据集中验收。输入 v4.1.202 / Git `475605f60ca6512c168fdd936c4e03e661ace63b`；输入 ZIP SHA256 `59fabcd773edc651caa8fd420278baa225e7e1c1f957e64966bf3272152f84da`。

@@ -1,14 +1,14 @@
-RGFormer v4.1.203 / EC-203 · 本轮施工交付记录
+RGFormer v4.1.204 / EC-204 · 本轮施工交付记录
 
-输入包：088-1644de60-03be-4311-8cb4-c825cbe43bed-RGFormer_Construction_202_v4.1.202.zip
-输入 SHA256：59fabcd773edc651caa8fd420278baa225e7e1c1f957e64966bf3272152f84da
-输入 Git HEAD：475605f60ca6512c168fdd936c4e03e661ace63b
-本轮：EC-203 · 共享 LayerNorm 有限宽特征归一化范围保护
+输入包：089-d8274970-dace-4211-8041-ff63125a20fc-RGFormer_Construction_203_v4.1.203.zip
+输入 SHA256：622acf3ece7ccaeee3826d0524eba776da1ad216cd6934ef8002b927ba2b5d2f
+输入 Git HEAD：8d87a7a2319340852a27e8c5f50cf541b0fe4edc
+本轮：EC-204 · 共享 LayerNorm 大公共偏移近常值行的中心化与梯度恢复
 
-依据 DESIGN §3.3–3.5、§4（残差与逐 token LayerNorm）、§8.3（混合精度）及 §9.1（初始化），EC-203 自主选择并修复共享 LayerNorm 在有限宽特征上的真实范围缺陷。基线 PyTorch CPU FP32 对存储 [1e20,-1e20,1e20,-1e20]、默认 affine 返回全零及全零输入 VJP；对 [3e38,-3e38,3e38,-3e38] 或同值 [1e20]*4 返回 NaN。新增继承 nn.LayerNorm 的 RangeSafeLayerNorm，并将 Encoder（含 Transition/GRC）、Observation/Structure 双记忆及增量 Decoder 的全部现有一轴 LayerNorm 实例接入共享实现。按每行实际存储有限极值及 sqrt(FP32_max/(16*C)) 保守选择宽幅行；普通及真实非有限行保留原生 LayerNorm。CPU 无候选时直接调用原生实现；CUDA 使用张量级掩码，不为候选判断引入设备主机同步。在原生分支计算前将已选行置零，在恢复分支计算前将非选中行置零，隔离未使用非有限统计及反向 0*Inf。同号且幅度在两倍内的候选先以存储首通道作 detached Sterbenz 平移，再按平移后幅度选择正常二进制工作单位（指数0至120），其余候选不平移；单位及候选与数学梯度隔离，按真实总体方差与原 epsilon 的缩放关系求归一化，将 sqrt(eps)/unit 先求值再平方，避免直接构造 unit**2。真实常值大行工作单位为1，保留 epsilon 及非零方向输入梯度。恢复分支的学习 affine 与前后向均显式 FP32，最终按实际 native 输出 dtype 回写；普通/真实非有限路径仍由 native 自身执行，保持 FP32/BF16 autocast、mask、checkpoint、原参数名称/初始化/state_dict、权重 schema、配置和模型数学。实测首例输出恢复 [1,-1,1,-1]，上游 [1,2,3,4] 的输入 VJP 恢复约 [-1e-20,-1e-20,1e-20,1e-20]；上端有限例恢复正常归一化及 CPU 次正规 VJP；同值行输出为 bias，输入方向梯度保留。不增加 FP64 生产设备计算、持久参数、跨 token 归约或新配置。
+依据 DESIGN §3.3–3.5、§4（逐 token LayerNorm）、§8.3 和 §9.1，EC-204 自主选择修复 EC-203 有限宽范围保护之外的实际中心化失真。在基线 CPU FP32 存储行 [100000000,100000008,100000016,100000024]、默认 affine 和上游 [1,2,4,8] 下，原输出为 [-1.78885436,-0.89442718,0,0.89442718]、输入 VJP 为 [-0.25,-0.1875,0,0.4375]；独立 FP64 参考转 FP32 分别为 [-1.34164071,-0.44721356,0.44721356,1.34164071] 与 [0.07826233,-0.06708205,-0.10062303,0.08944276]。在 [10000,10001,10002,10003] 上，原前向已接近参考，反向仍有公共偏移相关误差；因此不能仅依赖原宽范围阈值或只修前向。扩展共享 RangeSafeLayerNorm 的逐行 detached 选择：保留 EC-203 宽幅保护；对真实有限同号行，若 min(abs(x)) >= (63/64)*max(abs(x)) 且 max(abs(x)) >= 64*sqrt(eps)，启用同一恢复分支。该保守条件表示存储行相对跨度不超过约 1/64，且公共偏移相对于 epsilon 工作尺度足够大；不构造可能在异号极值上溢的 hi-lo，BF16 极值先转 FP32 再比较，避免阈值量化。已选近常值行在原生 LayerNorm 之前隔离，先以首个存储通道为 detached pivot 作满足 Sterbenz 的平移，再复用原二进制工作单位、总体方差和原 epsilon 公式；从中心化工作坐标直接构建 live VJP，保留输入、affine 学习和混合高阶图。普通行与真实非有限行仍沿原生路径，EC-203 宽幅异号与同号恢复保持。所有 Encoder/Transition/GRC、Observation/Structure 双记忆及 Decoder 现有共享实例自动获得整改。不增加 FP64 生产设备计算、参数、状态、配置、额外设备主机同步或跨 token 统计；保持原数学、初始化、参数名称、权重 schema、模型结构及 FP32/BF16 dtype 契约。
 
-Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项真实功能专项与4项既有直接相关回归同次全部通过（6项，3.400秒，0失败、0错误、0跳过，退出码0）。覆盖普通行 native 前向逐值相等、宽幅异号/同号近常值/真常值、FP32 上端及次正规方向、非连续布局、实际存储 FP32/BF16 输入和独立 FP64 公式参考、学习 affine 参数和输入 VJP、真实非有限、no_grad、真实 Observation Memory 细粗双 bank 及 padding、非重入 checkpoint、CPU BF16 autocast，以及原 Encoder、双记忆及增量 Decoder CPU BF16 整体组件回归。CUDA 不可用。解释器有与工程无关的 spreadsheet runtime warmup 警告，未影响实际测试及退出码。
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项真实功能专项与 EC-203 的6项直接相关既有回归同次全部通过（8项，10.022秒，0失败、0错误、0跳过，退出码0）。覆盖正负公共偏移、正常及近 epsilon 尺度的有限行、真常值、1/64 选择边界、实际存储 FP32/BF16、非连续布局、普通行 native 逐值相等、输入与 affine VJP、独立 FP64 参考、混合高阶、无 affine、no_grad、真实非有限，及真实 Observation Memory 细粗双 bank 学习输出/两独立投影权重梯度、NaN padding、非重入 checkpoint/RNG、原 EC-203 宽幅保护及 Encoder、双记忆、增量 Decoder CPU BF16 联调。CUDA 不可用。解释器有与工程无关的 spreadsheet runtime warmup 警告，不影响 unittest 结果及退出码。
 
-本轮是有限宽输入的 LayerNorm 范围保护，并非普通行舍入整改或全域正确舍入承诺。极端上游与 affine 权重乘积、微小径向/中心残差、前序 BF16/FTZ 已丢失的位、任意高阶方向及最终超 dtype 的真实结果不在恢复承诺内。CUDA 无候选主机同步，但每次 normalizer 需要额外逐行 extrema、掩码、工作单位与向量化恢复分支；即便全为普通行也存在额外设备算子/临时张量及训练图，实际正式容量峰值、长 Decoder 序列吞吐和 CPU/GPU 差异待实测，不宣称加速。目标 Windows/Python3.11/CUDA BF16、FTZ、设备 autocast/aminmax/ldexp/次正规回写及权重兼容性继续集中验收。本轮未重新执行全量 test_core/CLI、完整训练、真实工业学习、正常 EOS/P5、真实 TensorBoard、第三方 PLY；EC-01 至 EC-202 全部历史有效待验（含 EC-200 未完成的扩展28项回归）保留，不要求用户逐轮分散验证。
+本轮只对已选近常值/宽幅行实施数值保护；1/64 与 64*sqrt(eps) 是自主选定的保守触发条件，不是全域误差界，未选普通行保留原生舍入；不保证极端上游与 affine 乘积、微小径向/中心残差、任意高阶方向、前序 BF16/FTZ 已丢失位或最终超 dtype 结果的恢复。CUDA 仍无候选主机同步，额外逐行比较和更多近常值行进入原 EC-203 恢复分支，目标 Windows/Python3.11/CUDA BF16、FTZ、实际存储字、autocast、真实正式容量 allocator 峰值、长序列训练/推理吞吐及设备差异集中待验，不声称加速。未重跑全量 test_core/CLI、完整训练、真实工业数据学习、正常 EOS/P5、真实 TensorBoard、第三方 PLY；EC-01 至 EC-203 的全部历史有效待验（含 EC-200 未完成的扩展28项回归）继续集中保留，不要求用户逐轮分散验证。
 
-完整生产源码、现有 Git 历史、正式规范、配置、测试及人工联调数据保留。同步 VERSION、包内 __version__、施工状态、报告与累计待验。未扩大为第二个 EC。
+完整生产源码、当前 Git 历史、正式规范、配置、测试及人工联调数据保留。同步 VERSION、包内 __version__、施工状态、报告与累计待验。未扩大为第二个 EC。

@@ -813,6 +813,112 @@ class TestObservationMemory(unittest.TestCase):
         self.assertTrue((out.features[1] == 0).all())
 
 
+    def test_common_offset_observation_output_norm_checkpoint(self):
+        """Exercise the actual dual-bank normalization and learned gradients."""
+        from contextlib import nullcontext
+        from rgformer.components import RangeSafeLayerNorm
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for device in devices:
+            modes = [False]
+            if device == "cpu" or torch.cuda.is_bf16_supported():
+                modes.append(True)
+            for amp in modes:
+                with self.subTest(device=device, bf16=amp):
+                    cfg = configuration()
+                    model = cfg["model"]
+                    model["encoder"]["stages"] = [
+                        dict(model["encoder"]["stages"][0], channels=4)]
+                    model["memory"].update(dim=4, output_norm=True,
+                        fine_tokens=2, coarse_tokens=2, fine_source_stage=0,
+                        coarse_source_stage=0, fusion_hidden_dims=[])
+                    module = ObservationMemory(model).to(device).train()
+                    self.assertIsInstance(module.output_norm, RangeSafeLayerNorm)
+                    with torch.no_grad():
+                        for projection in (*module.stage_projections, module.coarse_projection):
+                            projection.weight.copy_(torch.eye(4, device=device))
+                            projection.bias.zero_()
+                        for p in module.fusion.parameters():
+                            p.zero_()
+                        module.type_embedding.zero_()
+                        module.output_norm.weight.copy_(
+                            torch.tensor([.75, 1.25, -1., .5], device=device))
+                        module.output_norm.bias.copy_(
+                            torch.tensor([.125, -.25, .5, -.125], device=device))
+                    # Distinct FP32 words near 1e8; the BF16 case uses
+                    # a separate representable narrow row, not lost bits.
+                    row = ([32768., 32768., 33024., 33280.] if amp
+                           else [1e8, 1e8+8, 1e8+16, 1e8+24])
+                    xyz = torch.zeros(1, 2, 3, device=device)
+                    mask = torch.tensor([[True, False]], device=device)
+                    upstream = torch.tensor([1., 2., 4., 8.], device=device)
+                    # Each bank receives an identity projection from the
+                    # one real source. Derive expected outputs and VJPs
+                    # independently in FP64 from those actual stored words.
+                    ref_x = torch.tensor(row, device=device,
+                        dtype=torch.bfloat16 if amp else torch.float32).double().requires_grad_()
+                    ref_w = module.output_norm.weight.detach().double().requires_grad_()
+                    ref_b = module.output_norm.bias.detach().double().requires_grad_()
+                    delta = ref_x-ref_x[:1].detach()
+                    center = delta-delta.mean()
+                    ref_y = center/(center.square().mean()+module.output_norm.eps).sqrt()
+                    ref_y = ref_y*ref_w+ref_b
+                    dx, dw, db = torch.autograd.grad(ref_y, (ref_x, ref_w, ref_b),
+                                                     upstream.double())
+                    if amp:
+                        dx = dx.to(torch.bfloat16).float()
+                    else:
+                        dx = dx.float()
+                    # Direct and real non-reentrant checkpoint paths must
+                    # produce the same results, including RNG and VJPs.
+                    results = []
+                    params = (module.output_norm.weight, module.output_norm.bias,
+                              module.stage_projections[0].weight,
+                              module.coarse_projection.weight)
+                    for use_checkpoint in (False, True):
+                        feat = torch.tensor([[row, [float("nan")]*4]], device=device,
+                                            requires_grad=True)
+                        ctx = (torch.autocast(device_type=device, dtype=torch.bfloat16)
+                               if amp else nullcontext())
+                        with ctx:
+                            out = module((tokens(feat, xyz, mask),),
+                                sampling_seed=41, grid_resolution=32,
+                                compute=cfg["compute"], use_checkpoint=use_checkpoint)
+                        self.assertEqual(int(out.mask.sum()), 2)
+                        self.assertTrue((out.features[~out.mask] == 0).all())
+                        self.assertTrue(torch.isfinite(out.features).all())
+                        torch.testing.assert_close(out.features[out.mask].float(),
+                                                   ref_y.float().expand(2, -1),
+                                                   rtol=3e-6, atol=3e-6)
+                        rng = torch.random.get_rng_state()
+                        cuda_rng = (torch.cuda.get_rng_state(device) if device == "cuda"
+                                    else None)
+                        grads = torch.autograd.grad(
+                            (out.features.float()*upstream).sum(), (feat, *params))
+                        self.assertTrue(torch.equal(torch.random.get_rng_state(), rng))
+                        if cuda_rng is not None:
+                            self.assertTrue(torch.equal(torch.cuda.get_rng_state(device), cuda_rng))
+                        self.assertTrue(all(torch.isfinite(v).all() for v in grads))
+                        self.assertTrue((grads[0][~mask] == 0).all())
+                        scale = dx.abs().amax().clamp_min(1e-30)
+                        tol = .02 if amp else 3e-5
+                        torch.testing.assert_close(grads[0][0,0]/scale, 2*dx/scale,
+                                                   rtol=tol, atol=tol)
+                        torch.testing.assert_close(grads[1], (2*dw).float(),
+                                                   rtol=3e-5, atol=3e-6)
+                        torch.testing.assert_close(grads[2], (2*db).float(),
+                                                   rtol=0, atol=0)
+                        # Check both trainable projections, not just the
+                        # shared norm; BF16 rounds the real GEMM product.
+                        ref_proj = dx[:, None]*ref_x.detach().float()[None, :]
+                        if amp:
+                            ref_proj = ref_proj.to(torch.bfloat16).float()
+                        for grad in grads[3:]:
+                            torch.testing.assert_close(grad, ref_proj,
+                                                       rtol=tol, atol=tol)
+                        results.append((out.features.detach(), *grads))
+                    for direct, replay in zip(*results):
+                        torch.testing.assert_close(direct, replay, rtol=0, atol=0)
+
     def test_wide_finite_observation_output_norm_checkpoint(self):
         """The real fine/coarse banks retain wide but finite feature signal."""
         from contextlib import nullcontext
