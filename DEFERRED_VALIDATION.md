@@ -1,10 +1,10 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.175 / EC-175。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.178 / EC-178。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-本轮新增 EC-175 空间 Attention 可微位移工作区与已屏蔽描述符直读及相关专项，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
+本轮新增 EC-178 GC 五通道几何描述符直接构造与原始边工作区复用及相关专项，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -1070,3 +1070,9 @@ py -3.11 diagnose.py infer --checkpoint model.pt --input scan.txt --timeout-seco
 - [ ] 目标 Windows/Python3.11/CUDA BF16：执行 `tests.geometry_convolution.TestConvolutions.test_gc_owned_edge_mask_arithmetic_and_derivatives` 和 `test_gc_shared_masked_descriptor_real_forward_backward` 的实际设备等价场景，并执行 GC/CGC、Encoder/GRC 的直接相关回归。核查连续及非连续结果 storage/stride、FP32/FTZ、屏蔽后真实边、组维和多尺度、真实 kernel/position 首层输入身份、未修改 descriptor/cache/源操作数、空 bank/NaN padding、极宽有限值、冻结、真实坐标及参数 VJP、checkpoint/RNG；若实际使用 forward AD，核查三种局部算术 primal/tangent。CPU16项通过不替代目标验收。
 - [ ] 正式 stem 及 Fine/Coarse 的不同 B/G/Q/K/d：实测三种自有结果 contiguous 比例、descriptor 共用后的 autograd 保存和生命周期、native autocast dtype 转换、allocator 峰值、重放代价及整网吞吐。单尺度单块按形状避免的40 B/边与条件上的 G×(2d+1)×4 B/边重复分配不等于实测显存降低或加速，不改变缓存预算。
 - [ ] EC-01 至 EC-176 的全部历史有效待验（完整 test_core、整模块/CLI、真实 TensorBoard、第三方 PLY、目标 Windows/CUDA、真实工业数据、正常 EOS、P5 与默认容量）继续按 README §7 / DESIGN §11.2 最后统一验收，无需本轮分散用户验收。
+
+## EC-178 · GC 五通道几何描述符直接构造与原始边工作区复用
+
+- [ ] 目标 Windows/Python3.11/CUDA BF16：执行 `tests.geometry_convolution.TestConvolutions.test_observation_descriptor_owned_storage_and_live_derivatives`、`test_gc_descriptor_direct_construction_real_replay` 的实际设备等价场景与既有 Neighborhood/GC/GRC 直接相关回归。核查真实原位写与连续/非连续布局、FP32/FTZ、signed zero、不同 dtype 输入转换、极宽有限值、NaN/Inf 无效边、radius-rejected 真实邻居、全空 bank、原 refined physical distance、RMS 及 radial、静态缓存与流式路径、各尺度独立参数、autocast、checkpoint/RNG 和完整输入/参数梯度；如使用 forward AD，核查局部 descriptor primal/tangent 与禁止 dual 进入静态 scratch/cache 的边界。本轮局部 dual 对照不表示整个 KNN/GC 图均已支持 forward-mode AD。
+- [ ] 正式 Stem 及 Fine/Coarse 各 B/Q/K 组合：实测五通道 stride=5 视图的 copy、mask、div 与原连续临时张量路径的实际 kernel/allocator 开销，测量真实 raw-edge 重算、autograd 保存/生命周期、静态缓存持有与峰值显存、端到端吞吐；不强制后端或牺牲模型数学。静态 canonical FP32 描述符按显式形状减少 52 B/边的中间量，连续 raw delta 另减少 12 B/原始边（各尺度共用一次 raw pass）；live 连续 cat 最终屏蔽减少 20 B/边。以上不计 kernel 内部临时空间，不代表峰值显存或加速实测。静态路径未改变既有缓存字节预算。
+- [ ] 保留 EC-01 至 EC-177 全部历史有效待验；完整 test_core/整模块/CLI、真实 TensorBoard、第三方 PLY、目标 Windows/CUDA、真实工业数据、正常 EOS、P5 与默认容量资源/学习统一按 README §7 / DESIGN §11.2 最后完成。

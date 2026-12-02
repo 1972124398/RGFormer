@@ -1249,6 +1249,171 @@ class TestNeighborhood(unittest.TestCase):
 
 
 class TestConvolutions(unittest.TestCase):
+    def test_observation_descriptor_owned_storage_and_live_derivatives(self):
+        from rgformer.neighborhood import observation_descriptor, _plain_geometry
+
+        def reference(delta, distance, mask, rms):
+            d = delta.float().masked_fill(~mask[..., None], 0)
+            n = distance.float().masked_fill(~mask, 0)
+            r = rms.float()[..., None]
+            return torch.cat((d / r, n[..., None] / r,
+                              (r + EPS).log().expand(*n.shape, 1)), -1).masked_fill(
+                                  ~mask[..., None], 0)
+
+        generator = torch.Generator().manual_seed(178)
+        for strided in (False, True):
+            d = torch.randn(2, 5, 7, 3, generator=generator)
+            n = torch.rand(2, 5, 7, generator=generator)
+            m = torch.rand(2, 5, 7, generator=generator) > .35
+            m[1, 0] = False
+            m[0, 0, 0] = True
+            d[0, 0, 0] = torch.tensor([-0., 0., -1.e-30])
+            n[0, 0, 0] = 1.e-30
+            d[~m] = float("nan")
+            n[~m] = float("inf")
+            r = torch.rand(2, 5, 1, generator=generator) + .1
+            if strided:
+                d = d.transpose(1, 2).contiguous().transpose(1, 2)
+                n = n.transpose(1, 2).contiguous().transpose(1, 2)
+                r = r.transpose(0, 1).contiguous().transpose(0, 1)
+            originals = tuple(x.clone() for x in (d, n, r))
+            for dtype in (torch.float32, torch.bfloat16, torch.float64):
+                with self.subTest(strided=strided, dtype=dtype):
+                    args = tuple(x.to(dtype) for x in (d, n, r))
+                    out = observation_descriptor(args[0], args[1], m, args[2])
+                    expected = reference(args[0], args[1], m, args[2])
+                    self.assertEqual(out.dtype, torch.float32)
+                    self.assertTrue(out.is_contiguous())
+                    self.assertEqual(out.untyped_storage().nbytes(), out.numel()*4)
+                    self.assertTrue(torch.equal(out.view(torch.int32),
+                                                expected.view(torch.int32)))
+                    for x in args:
+                        self.assertNotEqual(out.untyped_storage().data_ptr(),
+                                            x.untyped_storage().data_ptr())
+            for x, saved in zip((d, n, r), originals):
+                torch.testing.assert_close(x, saved, rtol=0, atol=0, equal_nan=True)
+
+            def derivatives(fn, live):
+                args = tuple(x.clone().requires_grad_(i in live)
+                             for i, x in enumerate((d, n, r)))
+                result = fn(args[0], args[1], m, args[2])
+                inputs = tuple(args[i] for i in live)
+                # Deliberately nonzero upstream on rejected edges.
+                grads = torch.autograd.grad(result.square().sum() + result.sum(),
+                                            inputs, create_graph=True)
+                second = torch.autograd.grad(sum(g.square().sum() for g in grads),
+                                             inputs)
+                return result, grads, second
+
+            for live in ((0, 1, 2), (0,), (1,), (2,)):
+                with self.subTest(strided=strided, live=live):
+                    actual = derivatives(observation_descriptor, live)
+                    expected = derivatives(reference, live)
+                    torch.testing.assert_close(actual[0], expected[0], rtol=0, atol=0)
+                    for a, b in zip(actual[1]+actual[2], expected[1]+expected[2]):
+                        self.assertTrue(torch.isfinite(a).all())
+                        torch.testing.assert_close(a, b, rtol=0, atol=0)
+            with torch.autograd.forward_ad.dual_level():
+                args = tuple(torch.autograd.forward_ad.make_dual(x, torch.ones_like(x))
+                             for x in (d, n, r))
+                self.assertFalse(_plain_geometry(*args))
+                actual = observation_descriptor(args[0], args[1], m, args[2])
+                expected = reference(args[0], args[1], m, args[2])
+                a = torch.autograd.forward_ad.unpack_dual(actual)
+                b = torch.autograd.forward_ad.unpack_dual(expected)
+                torch.testing.assert_close(a.primal, b.primal, rtol=0, atol=0)
+                torch.testing.assert_close(a.tangent, b.tangent, rtol=0, atol=0)
+                self.assertEqual(a.tangent[~m].count_nonzero().item(), 0)
+
+    def test_gc_descriptor_direct_construction_real_replay(self):
+        import rgformer.neighborhood as nb
+
+        def legacy_descriptor(delta, distance, mask, rms):
+            with nb.fp32(delta):
+                delta = delta.float().masked_fill(~mask[..., None], 0)
+                distance = distance.float().masked_fill(~mask, 0)
+                r = rms.float()[..., None]
+                return torch.cat((delta / r, distance[..., None] / r,
+                                  (r + EPS).log().expand(*distance.shape, 1)), -1).masked_fill(
+                                      ~mask[..., None], 0)
+
+        def legacy_edges(g, start, end, k=None):
+            k = g.indices.shape[-1] if k is None else min(k, g.indices.shape[-1])
+            idx = g.indices[:, start:end, :k]
+            valid = g.valid[:, start:end, :k]
+            with nb.fp32(g.source_xyz):
+                delta = (nb.gather_tokens(g.source_xyz, idx) -
+                         g.anchor_xyz[:, start:end, None, :]).masked_fill(~valid[..., None], 0)
+                distance = torch.where(g.refined_distance_mask[:, start:end, :k],
+                                       g.distances[:, start:end, :k], spatial_norm(delta))
+            return idx, delta, distance, valid
+
+        for live, bf16, reuse, replay in (
+                (False, False, True, False), (False, True, True, True),
+                (False, False, False, True), (True, False, False, True),
+                (True, True, False, True)):
+            with self.subTest(live=live, bf16=bf16, reuse=reuse, replay=replay):
+                torch.manual_seed(178)
+                cfg = gc_config(dropout=.2, use_eigenvalues=False, radius_factor=.7)
+                model = GeometryConvolution(4, 6, [2, 4, 6], cfg).train()
+                legacy_model = deepcopy(model)
+                src, sm, dst, dm, ids = example()
+                # Keep the second sample empty; the first includes valid but
+                # radius-rejected neighbors as well as safe-index padding.
+                sm[1] = False
+                dm[1] = False
+                src[~sm] = float("nan")
+                dst[~dm] = float("nan")
+                x = torch.randn(2, 2, 6, 4)
+                x.masked_fill_(~sm[:, None, :, None], float("nan"))
+                upstream = torch.randn(2, 2, 4, 6)
+
+                def evaluate(module, legacy):
+                    a = src.clone().requires_grad_(live)
+                    b = dst.clone().requires_grad_(live)
+                    f = x.clone().requires_grad_()
+                    g = Neighborhood(a, sm, b, dm, ids, max_neighbors=6,
+                                     query_chunk=3, cache_static_messages=reuse)
+                    with ExitStack() as stack:
+                        if legacy:
+                            stack.enter_context(patch.object(nb, "observation_descriptor",
+                                                             legacy_descriptor))
+                            stack.enter_context(patch.object(Neighborhood, "raw_edges",
+                                                             legacy_edges))
+                        prepared = module.prepare(g, 3)
+                        _, raw, _, valid = g.raw_edges(0, 3, 6)
+                        self.assertTrue((valid[..., :2] & ~prepared.scales[0].mask[:, :3]).any()
+                                        or (valid & ~prepared.scales[-1].mask[:, :3]).any())
+                        self.assertTrue(torch.isfinite(raw).all())
+                        # Verify real per-scale geometry and cache values,
+                        # not just output agreement after learned layers.
+                        edges = tuple(g.iter_message_geometry(prepared, 0, 3, 6))
+                        if reuse:
+                            for first, second in zip(edges, g.iter_message_geometry(prepared, 0, 3, 6)):
+                                self.assertIs(first[0], second[0])
+                        else:
+                            self.assertFalse(g._message_geometry)
+                        torch.manual_seed(179)
+                        with torch.autocast("cpu", dtype=torch.bfloat16, enabled=bf16):
+                            out = module(f, g, message_chunk=3, checkpoint_chunks=replay)
+                        rng_fwd = torch.get_rng_state().clone()
+                        inputs = (f,) + ((a,b) if live else ()) + tuple(module.parameters())
+                        grads = torch.autograd.grad(out, inputs, upstream.to(out.dtype))
+                        rng_bwd = torch.get_rng_state().clone()
+                    return out, grads, edges, rng_fwd, rng_bwd
+
+                actual = evaluate(model, False)
+                expected = evaluate(legacy_model, True)
+                torch.testing.assert_close(actual[0], expected[0], rtol=0, atol=0)
+                for a, b in zip(actual[1], expected[1]):
+                    self.assertTrue(torch.isfinite(a).all())
+                    torch.testing.assert_close(a, b, rtol=0, atol=0)
+                for a, b in zip(actual[2], expected[2]):
+                    for x1, x2 in zip(a, b):
+                        self.assertTrue(torch.equal(x1.view(torch.int32), x2.view(torch.int32)))
+                for a, b in zip(actual[3:], expected[3:]):
+                    self.assertTrue(torch.equal(a, b))
+
     def test_gc_owned_edge_mask_arithmetic_and_derivatives(self):
         # Test the exact three freshly allocated arithmetic results used
         # by GC. Preserve the original contiguous fallback on strided

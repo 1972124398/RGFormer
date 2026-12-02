@@ -621,8 +621,7 @@ class Neighborhood:
         # The encoder constructs one static object per ordered anchor set.
         # Do not keep an autograd graph or cache across independent inputs.
         self._cache_static_messages = (
-            cache_static_messages and not source_xyz.requires_grad
-            and not anchor_xyz.requires_grad)
+            cache_static_messages and _plain_geometry(source_xyz, anchor_xyz))
         self._message_geometry = {}
         self._message_elements = 0
         self._message_inference_mode = torch.is_inference_mode_enabled()
@@ -679,7 +678,12 @@ class Neighborhood:
         with fp32(self.source_xyz):
             delta = (gather_tokens(self.source_xyz, idx)
                      - self.anchor_xyz[:, start:end, None, :])
-            delta = delta.masked_fill(~valid[..., None], 0)
+            # The subtraction owns its storage; no consumer has saved it yet.
+            # A strided result retains the old mask's output layout for norm.
+            if delta.is_contiguous():
+                delta.masked_fill_(~valid[..., None], 0)
+            else:
+                delta = delta.masked_fill(~valid[..., None], 0)
             distance = spatial_norm(delta)
             # Reuse safely restored physical norms. Recomputing only a
             # rounded FP32 delta would otherwise lose the key correction.
@@ -721,7 +725,7 @@ class Neighborhood:
                     radial = torch.exp(-0.5 * eta[..., 3].square())
                 pair = (eta, radial)
                 elements = eta.numel() + radial.numel()
-                if (reusable and not eta.requires_grad and not radial.requires_grad
+                if (reusable and _plain_geometry(eta, radial)
                         and self._message_elements + elements <= _STATIC_MESSAGE_CACHE_ELEMENTS):
                     self._message_geometry[key] = pair
                     self._message_elements += elements
@@ -791,15 +795,54 @@ class Neighborhood:
         return prepared
 
 
+def _plain_geometry(*tensors):
+    """No reverse graph or forward tangent may enter static scratch writes."""
+    return all(not tensor.requires_grad
+               and torch.autograd.forward_ad.unpack_dual(tensor).tangent is None
+               for tensor in tensors)
+
+
 def observation_descriptor(delta, distance, mask, rms):
-    """FP32 [delta/r, d/r, log(r+EPS)], invalid edge descriptor zero."""
+    """FP32 [delta/r, d/r, log(r+EPS)], invalid edge descriptor zero.
+
+    For the canonical static GC block, the five-channel allocation itself
+    is the scratch space. The first four channels are isolated before
+    division, including radius-rejected *real* neighbors. Live coordinates
+    or RMS retain the original differentiable operands and divisions.
+    """
     with fp32(delta):
-        delta = delta.float().masked_fill(~mask[..., None], 0)
-        distance = distance.float().masked_fill(~mask, 0)
+        invalid = ~mask
         r = rms.float()[..., None]
-        eta = torch.cat((delta / r, distance[..., None] / r,
-                         (r + EPS).log().expand(*distance.shape, 1)), dim=-1)
-        return eta.masked_fill(~mask[..., None], 0)
+        if (delta.shape == (*distance.shape, 3)
+                and mask.shape == distance.shape
+                and rms.shape == (*distance.shape[:-1], 1)
+                and _plain_geometry(delta, distance, rms)):
+            # These views are disjoint, are not published until complete,
+            # and never alias the raw edges shared by other scales.
+            eta = delta.new_empty((*distance.shape, 5), dtype=torch.float32)
+            relative = eta[..., :3]
+            relative.copy_(delta)
+            relative.masked_fill_(invalid[..., None], 0)
+            relative.div_(r)
+            normalized_distance = eta[..., 3:4]
+            normalized_distance.copy_(distance[..., None])
+            normalized_distance.masked_fill_(invalid[..., None], 0)
+            normalized_distance.div_(r)
+            eta[..., 4:5].copy_((r + EPS).log().expand(*distance.shape, 1))
+        else:
+            # Mask operands before division: a zero final VJP alone is
+            # insufficient to isolate NaN/Inf rejected edges from rms's VJP.
+            delta = delta.float().masked_fill(invalid[..., None], 0)
+            distance = distance.float().masked_fill(invalid, 0)
+            eta = torch.cat((delta / r, distance[..., None] / r,
+                             (r + EPS).log().expand(*distance.shape, 1)), dim=-1)
+        # Both branches own their final storage. Cat's backward needs its
+        # input sizes, not the unmasked output. Keep this mask in the live
+        # graph (including forward-mode AD), and preserve the old layout
+        # if a nonstandard input memory format yields a strided cat.
+        if eta.is_contiguous():
+            return eta.masked_fill_(invalid[..., None], 0)
+        return eta.masked_fill(invalid[..., None], 0)
 
 
 class ContinuousGeometry:

@@ -1,6 +1,48 @@
-# RGFormer 施工证据 · v4.1.177 / EC-177
+# RGFormer 施工证据 · v4.1.178 / EC-178
 
-本文件记录现行施工证据及关键历史实测。EC-176 及更早记录保留；历史策略以各轮当时实现为准。
+本文件记录现行施工证据及关键历史实测。EC-177 及更早记录保留；历史策略以各轮当时实现为准。
+
+## EC-178 · GC 五通道几何描述符直接构造与原始边工作区复用
+
+**状态：** 生产实现完成，定向 CPU 功能回归通过。输入基线 v4.1.177 / Git `969bcb0482cecd90f2be535dbfb6ce64fb13ea10`，输入 ZIP SHA256 `87ac94265860411edf910538ac67216066cd7dbe37392905643b2e3e8e6d4104`。本轮自主选题：消除真实 GC 邻域描述符生产端的确定性重复整块分配，并保持可微及静态路径的边界；不是已证实的工业学习缺陷。
+
+### 生产实现
+
+依据 DESIGN §3.2 / §8.3 / §9.2，EC-178 在 EC-177 消费端直读的基础上优化真实 GC 几何生产端：对无反向梯度、无 forward-mode tangent 的标准形状静态逐边描述符，将位移、距离及 log(RMS+EPS) 直接写入独立连续 FP32 五通道最终存储，在除法前屏蔽 radius-rejected 真实边与 padding，再完成原最终五通道屏蔽；不改写跨尺度共享 raw edges、RMS、mask 或缓存。可微坐标/距离/RMS 保留原防御性 operand mask、除法和 cat，仅对连续自有 cat 结果原位最终屏蔽，非连续结果保留原 out-of-place 路径。raw_edges 也仅对连续自有减法结果原位屏蔽，保持稳定 spatial_norm、refined physical distance 恢复及非连续布局回退。现有静态消息缓存额外排除 forward dual，缓存预算、KNN、全尺度和径向权重、独立学习分支、FP32 关键算术、autocast、完整梯度、checkpoint/RNG、CGC 原路径与全部权重/配置/数据契约保持。新增两项专项及直接相关16项 CPU 功能回归同次全部通过（9.204秒，0失败/错误/跳过）；目标 Windows/CUDA BF16、真实整网资源及学习和全部历史有效待验集中完成。
+
+- `rgformer/neighborhood.py`：新增内部 `_plain_geometry` 检查反向梯度和 forward AD tangent，不依赖 detach/no_grad 获得静态资格；仅标准 `delta[...,3]`、`distance`、`mask` 与逐 query 单通道 RMS 的形状进入静态路径。新建 FP32 五通道连续张量，其前三通道及第四通道的互不重叠视图依次 copy、真实 scale mask 原位隔离、原 FP32 除法；第五通道直接复制原 `log(rms+EPS)`。最终 mask 仍清除全部无效通道。共享 raw geometry、缓存、源坐标、RMS、mask 全部只读。不能只在最终屏蔽，因为可微路径必须在除法前隔离被拒绝的非有限操作数，避免其进入 RMS 的 VJP。
+- 非标准形状或任一 live 输入保留原 masked operands、div、cat 的可微计算；连续 cat 为自有新存储且 CatBackward 不保存其输出，最终原位 mask 保留原生 VJP、二阶与 forward tangent。非连续 cat 保持旧 mask 的输出布局。`raw_edges` 同样仅对连续新减法结果原位屏蔽，先于 stable spatial_norm；原 `refined_distance_mask`/`distances` 恢复语义不变。静态消息缓存的入口及发布检查排除 forward dual；未修改缓存身份、预算、尺度或读取策略。不宣称整个 cdist/KNN/GC 支持 forward AD。
+- 标准静态 FP32 每边旧路径显式分配 masked delta 3、masked distance 1、除法结果 4、cat 5、final mask 5 个 FP32 元素，新路径仅显式构造最终5通道，差13个 FP32元素，即52 B/边（不计逐 query 的 log/RMS 和布尔 mask）。连续 live cat 省5个 FP32 元素即20 B/边；连续 raw delta 省3个即12 B/原始边。raw pass 在原最大K前缀内跨尺度共享，不能把同一 raw pass 按尺度重复累加。这是形状上的显式中间分配，不代表实际 GPU allocator 峰值、速度或端到端训练收益。stride=5 视图操作可能有额外调度/布局成本。
+
+### 实际功能证据
+
+- `test_observation_descriptor_owned_storage_and_live_derivatives`：独立 EC-177 原 descriptor 公式，连续及转置非连续源、FP32/BF16/FP64 转 FP32、signed zero、NaN/Inf 无效边及全空行，位模式/独立 backing storage、源值不修改；任一或所有 delta/distance/RMS live 的 VJP、二阶 VJP 和局部 forward dual 对照零容差通过。
+- `test_gc_descriptor_direct_construction_real_replay`：以实际 EC-177 descriptor 和 raw_edges 对照真实多尺度 grouped GC；FP32/CPU BF16、静态缓存与流式、radius-rejected 真实边、NaN padding、全空 bank、不同 chunk 与短尾、Dropout、checkpoint、独立参数梯度、live 坐标梯度及 RNG；实际几何和 radial FP32 位模式、全部输出和梯度零容差一致。
+- 新增2项预跑1.258秒通过；最终含这2项的同次16项定向回归9.204秒，0失败、0错误、0跳过，退出0。重叠运行不重复统计。Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，CUDA unavailable，OMP/MKL threads=1；解释器启动存在无关 spreadsheet runtime warning、已有 torch.jit deprecation warning，未影响测试执行。
+
+```text
+python -m unittest -v \
+  tests.geometry_convolution.TestConvolutions.test_observation_descriptor_owned_storage_and_live_derivatives \
+  tests.geometry_convolution.TestConvolutions.test_gc_descriptor_direct_construction_real_replay \
+  tests.geometry_convolution.TestNeighborhood.test_rounded_tie_restores_physical_radius_and_raw_edges \
+  tests.geometry_convolution.TestNeighborhood.test_wide_finite_knn_recovers_before_topk_and_gc \
+  tests.geometry_convolution.TestNeighborhood.test_global_radius_and_statistics \
+  tests.geometry_convolution.TestNeighborhood.test_overlapping_scale_cache_and_independent_gc_parameters \
+  tests.geometry_convolution.TestNeighborhood.test_large_finite_neighborhood_rms_and_radius \
+  tests.geometry_convolution.TestConvolutions.test_gc_owned_edge_mask_arithmetic_and_derivatives \
+  tests.geometry_convolution.TestConvolutions.test_gc_shared_masked_descriptor_real_forward_backward \
+  tests.geometry_convolution.TestConvolutions.test_gc_forward_backward_direct \
+  tests.geometry_convolution.TestConvolutions.test_gc_rejected_edge_hidden_and_message_gradients \
+  tests.geometry_convolution.TestConvolutions.test_gc_padding_anchor_does_not_read_safe_index_feature \
+  tests.geometry_convolution.TestConvolutions.test_empty_neighborhood_and_invalid_padding \
+  tests.geometry_convolution.TestConvolutions.test_cpu_bf16 \
+  tests.observation_encoder.TestObservationHierarchy.test_gc_residual_chunk_checkpoint_matches_whole_residual \
+  tests.observation_encoder.TestObservationHierarchy.test_grc_static_chunk_replay_matches_residual_checkpoints
+```
+
+### 验收边界
+
+本轮不重跑完整 test_core、完整 CLI 或真实训练；目标 Windows/Python3.11/CUDA BF16 的 strided copy/div、真实设备舍入/FTZ、实际资源、学习质量与正常 EOS 仍待验。全部累计有效待验保留，统一见 DEFERRED_VALIDATION.md；正式技术、数据、配置和权重文件契约未更改。
 
 ## EC-177 · GC 已屏蔽描述符共享与逐边消息工作区复用
 
