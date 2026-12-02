@@ -1,6 +1,30 @@
-# RGFormer 施工证据 · v4.1.139 / EC-139
+# RGFormer 施工证据 · v4.1.140 / EC-140
 
-本文件集中记录当前施工证据与关键历史实测。EC-139 的生产实现及 CPU 证据如下，EC-138 及更早记录保留。
+本文件集中记录当前施工证据与关键历史实测。EC-140 的生产实现及 CPU 证据如下，EC-139 及更早记录保留。
+
+## EC-140 · 选中厚度极小代价与阶段 Plate 权重联合恢复
+
+**状态：** 生产源码整改完成，直接相关 CPU 监督模块通过。自主选题依据 DESIGN §5.1–5.3、§6.1、§8.3；只修复匹配后极小厚度项进入阶段 Plate 权重的数值断点，不修改正式损失、匹配、几何、网络或配置。输入 Git `4f385c1f7809fd8f31205823783c69271dfd92ba`，输入 ZIP SHA256 `ef76f6864c1a8fc0f70f27a4b1807b449663ecdaff123a0820b5682c7017d4a4`。
+
+### 真实缺陷与生产实现
+
+- 单板真实几何，板厚参考 .04、预测 .0425、h0=.01、beta=.02、厚度权重 u=2**-149（均按实际 FP32 存储值），阶段 Plate 权重2**100。旧生产矩阵及物理 matched 成本合法舍入为0，EC-139 阶段值仍为0；独立 binary64 参考约4.263258900072961e-16，本轮实际匹配加权值约4.263259230945151e-16，原/新厚度 VJP 均为1.7763568394002505e-13。这是合成数值范围诊断，不是推荐超参数或实际工业学习证据。
+- `rgformer/losses.py`：从现有 `_weighted_thickness_forward` 抽取 `_weighted_thickness_binary_value`，保持公开物理厚度成本的原普通及范围保护算法和操作顺序。二次区直接保存 w*r²/(2*beta) 的尾数与指数，线性区保存 w*r*(1-beta/(2*r))；不先恢复 normalized ratio、radial 或未加权物理厚度成本。仅在原 EC-139 匹配后 stage-only 请求中，从有限正的已存储 FP32 绝对厚度差、有限且小于2**-125 的非负存储厚度成本恢复2**-160工作单位，拒绝非有限或无效修复。
+- 私有 `_PlateStageUnits` 独立保存角点与厚度的工作值和有效掩码；只有至少一项可恢复的行才分项合并，未恢复伴随项以原存储物理值转换到相同单位，普通行保留原存储总成本。整样本有限非负且原均值处于原风险带时，工作单位均值与实际存储 FP32 阶段权重合并后一次恢复物理量。禁用厚度不计算其工作区。公开 `PlateCostTerms`、`PlateMatch`、D4 首最小、global Hungarian、矩阵并列、未加权日志和旧普通路径均不变。
+- 仍采用已同步 CPU 匹配选中值保守预筛，仅实际阶段 Plate 权重>1 的小均值样本进入；不在 N×N tile 新增计算或 host-device 同步。工作区为匹配后 O(N)，无新增 autograd 保存；`_RecoveredForwardValue` 继续传递原 live VJP，不修改原厚度解析反向、原角点反向、完整跨步梯度、EOS 或优化器。已有 EC-139 厚度伴随项的加权目标参考更新为独立未舍入厚度公式，公开物理成本/metric断言保留。
+
+### 实际功能证据
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，CPU线程2。新增2项及调整后的 EC-139 伴随项用例定向3项通过（7.301秒）。最终完整 `tests.set_supervision` 53项（52通过、1目标CUDA BF16跳过、0失败/错误，26.158秒）。
+
+- `tests.set_supervision.TestPlateSetMath.test_stage_weight_recovers_unrounded_selected_thickness`：单板、多板、正负厚度差、真零、正常 beta 的线性/二次、极小有效厚度权重、宽 h0 的小归一化量、角点/厚度共同恢复、D4八等价、三种 pair tile、原 public 矩阵/配对及物理日志、独立 binary64 参考、厚度/中心 VJP、CPU BF16 非重入 checkpoint/no_grad、禁用项及普通预筛。
+- `tests.set_supervision.TestRealSampleSupervision.test_real_stage_weight_recovers_zero_stored_thickness`：实际小容量 RGFormer 双板 N+1 FP32/CPU BF16 checkpoint、自身预测历史、相同存储几何与实际不同厚度参考，二次和线性项均合法舍入为0；实际矩阵全零，匹配并列不变，真实阶段加权 Plate 及总 loss 非零，厚度输出/厚度预测头偏置梯度及非零有限权重梯度通过。未用替代模型或额外监督。
+- 本轮只执行直接相关功能回归，不重跑全量 test_core、training_engine、完整 CLI 或真实工业训练。
+
+### 边界及待验
+
+- 只恢复匹配后候选的前向数值，从已存储 FP32 厚度差及原已恢复角点差出发；不恢复更早的原始参数/差值舍入、矩阵中分别量化的角点和厚度或普通非候选成本。不改变原匹配并列与 D4 首最小；没有全域正确舍入证明。公共单位近中点、真实次正规/FTZ、原有梯度/非有限及不可表示边界仍存在。只在实际有效阶段权重>1 时收集工作区。
+- 目标 Windows/CUDA BF16 的 `frexp/ldexp`、位模式与实际 FTZ、真实权重/候选率、O(N) 匹配后临时工作区及实际整网训练资源仍待验。未测性能，不承诺提速或学习收益。所有 EC-01–EC-139 原有效待验和 v4.1.111 历史学习证据保持，按 README §7 / DESIGN §11.2 最后统一验证，无需用户本轮逐项验证。
 
 ## EC-139 · D4 选中角点极小代价的阶段权重联合恢复
 

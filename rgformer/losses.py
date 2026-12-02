@@ -194,6 +194,18 @@ def _weighted_thickness_forward(distance, beta, h0, weight):
                & ((ratio < tiny) | ~torch.isfinite(ratio)
                   | (radial < tiny) | ~torch.isfinite(radial)
                   | ~torch.isfinite(ordinary)))
+    mantissa, exponent = _weighted_thickness_binary_value(
+        distance, beta, h0, weight, recover)
+    alternate = _restore_fp32_units(mantissa, exponent)
+    return torch.where(recover, alternate, ordinary)
+
+
+def _weighted_thickness_binary_value(distance, beta, h0, weight, recover):
+    """Unrounded weighted radial term as FP32 mantissa and binary exponent.
+
+    Used both for the physical thickness cost's range repair and for the
+    selected stage-only workspace. Inactive lanes represent zero.
+    """
     rm, re, bm, be, _, _, wm, we, small = _thickness_binary_parts(
         distance, beta, h0, weight, recover)
 
@@ -208,10 +220,8 @@ def _weighted_thickness_forward(distance, beta, h0, weight):
         (be - re).masked_fill(small, 0).clamp(-126, 2))
     linear_m = wm * rm * (1. - correction)
     linear_e = we + re
-    alternate = _restore_fp32_units(
-        torch.where(small, quad_m, linear_m),
-        torch.where(small, quad_e, linear_e))
-    return torch.where(recover, alternate, ordinary)
+    return (torch.where(small, quad_m, linear_m),
+            torch.where(small, quad_e, linear_e))
 
 
 class _WeightedThicknessRho(torch.autograd.Function):
@@ -545,22 +555,27 @@ def _repair_tiny_d4_means(delta, means, beta, corner_indices, permutations):
     return values.reshape_as(means)
 
 
-# Keep the stage-only working unit below the smallest unweighted cost
-# that any finite FP32 stage coefficient could restore. A cost which can
-# yield a nonzero FP32 weighted result has useful normal working units
-# here, even with the largest legal coefficient. This is not the unit of
-# the detached Hungarian matrix or of the public matched cost.
-_STAGE_CORNER_UNIT_EXPONENT = -160
+# Keep potentially restorable unweighted costs in normal working units.
+# Even the smallest positive cost that could yield a nonzero FP32
+# result after the largest finite stage coefficient is about 2**-278;
+# relative to 2**-160 it lies within the normal FP32 range. This unit
+# belongs only to the stage workspace, not the matrix or public costs.
+_STAGE_PLATE_UNIT_EXPONENT = -160
 
 
-class _CornerStageUnits(NamedTuple):
+class _TermStageUnits(NamedTuple):
     valid: torch.Tensor
-    mean: torch.Tensor
+    value: torch.Tensor
+
+
+class _PlateStageUnits(NamedTuple):
+    corner: _TermStageUnits
+    thickness: _TermStageUnits | None
 
 
 class _CornerCost(NamedTuple):
     value: torch.Tensor
-    stage_units: _CornerStageUnits | None
+    stage_units: _TermStageUnits | None
 
 
 @torch.no_grad()
@@ -575,11 +590,31 @@ def _selected_corner_stage_units(chosen, physical, beta):
              & torch.isfinite(chosen).all(dim=(-2, -1)))
     radial = _corner_radial_work_units(
         chosen.masked_fill(~valid[..., None, None], 0.), beta,
-        unit_exponent=_STAGE_CORNER_UNIT_EXPONENT)
+        unit_exponent=_STAGE_PLATE_UNIT_EXPONENT)
     a, b, c, d = radial.unbind(-1)
     mean = ((a + c) + (b + d)) * 0.25
     valid &= torch.isfinite(mean)
-    return _CornerStageUnits(valid, mean.masked_fill(~valid, 0.))
+    return _TermStageUnits(valid, mean.masked_fill(~valid, 0.))
+
+
+@torch.no_grad()
+def _selected_thickness_stage_units(distance, physical, beta, h0, weight):
+    """Keep a selected tiny thickness penalty before physical rounding.
+
+    `distance` is the original stored FP32 absolute thickness difference;
+    the public matching cost and its analytic VJP remain unchanged.
+    A disabled term is never evaluated by this helper. Only finite,
+    positive differences with a finite tiny physical cost are eligible.
+    """
+    valid = (torch.isfinite(distance) & (distance > 0.)
+             & (physical >= 0.) & (physical < _CORNER_MEAN_REPAIR_BAND))
+    b, h, w = (distance.new_tensor(v) for v in (beta, h0, weight))
+    mantissa, exponent = _weighted_thickness_binary_value(
+        distance, b, h, w, valid)
+    working = _restore_fp32_units(
+        mantissa, exponent - _STAGE_PLATE_UNIT_EXPONENT)
+    valid &= torch.isfinite(working) & (working >= 0.)
+    return _TermStageUnits(valid, working.masked_fill(~valid, 0.))
 
 
 def _d4_corner_result(delta, beta, corner_indices, permutations, *,
@@ -1008,7 +1043,7 @@ def _pair_terms(pred_centers: torch.Tensor, ref_centers: torch.Tensor,
                 corner_indices: torch.Tensor, permutations: torch.Tensor,
                 beta: float, h0: float, thickness_weight: float,
                 protect_wide: bool = False,
-                collect_stage_units: bool = False) -> tuple[PlateCostTerms, _CornerStageUnits | None]:
+                collect_stage_units: bool = False) -> tuple[PlateCostTerms, _PlateStageUnits | None]:
     """Broadcast over paired dimensions; last corner dimensions are [4,3].
 
     Form D[k,l] only once, never an eight-permutation distance tensor.
@@ -1046,7 +1081,19 @@ def _pair_terms(pred_centers: torch.Tensor, ref_centers: torch.Tensor,
         # intermediate ratio or radial derivative need not fit in FP32
         # when the actual weighted cost and VJP do.
         weighted_h = _weighted_thickness_rho(abs_h, beta, h0, thickness_weight)
-    return PlateCostTerms(corner.value, weighted_h, abs_h), corner.stage_units
+    terms = PlateCostTerms(corner.value, weighted_h, abs_h)
+    if not collect_stage_units:
+        return terms, None
+    # Only after the existing CPU matching prefilter, never in a matrix
+    # tile. The two terms have independent eligibility: one can be tiny
+    # while the other is an ordinary stored cost or a disabled term.
+    thickness_units = (_selected_thickness_stage_units(
+        abs_h, weighted_h, beta, h0, thickness_weight)
+        if thickness_weight != 0.0 else None)
+    # Both D4 paths always collect the selected corner workspace when
+    # requested, even when the selected corner is ineligible.
+    assert corner.stage_units is not None
+    return terms, _PlateStageUnits(corner.stage_units, thickness_units)
 
 
 @torch.no_grad()
@@ -1224,15 +1271,16 @@ def _weighted_plate_values(values: torch.Tensor, weight: float):
 
 
 def _weighted_matched_plate_values(terms: PlateCostTerms, weight: float,
-                                   stage_units: _CornerStageUnits | None):
-    """Recover a stage-scaled tiny selected corner before physical rounding.
+                                   stage_units: _PlateStageUnits | None):
+    """Recover tiny selected Plate terms before the stage multiplication.
 
-    Public per-pair costs, the assignment, and the unweighted log metric
-    remain FP32. Only the weighted objective of an eligible sample uses
-    the selected corner's unrounded working-unit mean. Its thickness
-    contribution is the existing stored weighted thickness cost. Ordinary
-    rows retain their stored total. The original live loss supplies the
-    derivative, including the selected permutation's analytic radial VJP.
+    The assignment, D4 minimum, public per-pair costs and unweighted
+    metric still use physical FP32 values. On eligible samples either
+    selected term may retain its own unrounded binary working units;
+    its companion is converted from the original stored physical value
+    if it has no valid recovery. Unselected rows retain their stored total.
+    The original live objective supplies the derivative, including both
+    analytic radial VJPs and the original complete autoregressive graph.
     """
     values = terms.total
     metric, live = _weighted_plate_values(values, weight)
@@ -1241,22 +1289,32 @@ def _weighted_matched_plate_values(terms: PlateCostTerms, weight: float,
 
     with torch.no_grad():
         active = (torch.isfinite(values).all() & (values >= 0.).all()
-                  & torch.isfinite(metric) & (metric < _CORNER_MEAN_REPAIR_BAND)
-                  & stage_units.valid.any())
-        chosen = stage_units.valid & active
-        # Inactive samples must not be converted to a very small unit.
-        # In an active sample the finite nonnegative mean bounds the sum,
-        # so the work-unit reduction also fits FP32 for any addressable N.
-        shift = torch.full_like(values, -_STAGE_CORNER_UNIT_EXPONENT,
+                  & torch.isfinite(metric) & (metric < _CORNER_MEAN_REPAIR_BAND))
+        corner = stage_units.corner
+        thickness = stage_units.thickness
+        chosen_c = corner.valid & active
+        chosen_h = (thickness.valid & active if thickness is not None
+                    else torch.zeros_like(chosen_c))
+        chosen = chosen_c | chosen_h
+        # Only split rows where at least one term has valid recovery.
+        # Keep ordinary rows' stored total, including its original rounding.
+        # Neutralize unused values before converting to the tiny unit.
+        shift = torch.full_like(values, -_STAGE_PLATE_UNIT_EXPONENT,
                                 dtype=torch.int32)
         stored = _restore_fp32_units(values.masked_fill(~active, 0.), shift)
-        thickness = _restore_fp32_units(
-            terms.weighted_thickness.masked_fill(~chosen, 0.), shift)
-        working = torch.where(chosen, stage_units.mean + thickness, stored)
+        stored_c = _restore_fp32_units(
+            terms.corner.masked_fill(~(chosen & ~chosen_c), 0.), shift)
+        stored_h = _restore_fp32_units(
+            terms.weighted_thickness.masked_fill(~(chosen & ~chosen_h), 0.), shift)
+        work_c = torch.where(chosen_c, corner.value, stored_c)
+        work_h = (torch.where(chosen_h, thickness.value, stored_h)
+                  if thickness is not None else stored_h)
+        working = torch.where(chosen, work_c + work_h, stored)
         wm, we = math.frexp(float(np.float32(weight)))
-        exponent = shift.new_full((), we + _STAGE_CORNER_UNIT_EXPONENT)
+        exponent = shift.new_full((), we + _STAGE_PLATE_UNIT_EXPONENT)
         restored = _restore_fp32_units(working.mean() * wm, exponent)
-        value = torch.where(active & torch.isfinite(restored), restored, live)
+        value = torch.where(active & chosen.any() & torch.isfinite(restored),
+                            restored, live)
     if torch.is_grad_enabled() and live.requires_grad:
         value = _RecoveredForwardValue.apply(live, value)
     return metric, value
