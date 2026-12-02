@@ -1,6 +1,35 @@
-# RGFormer 施工证据 · v4.1.143 / EC-143
+# RGFormer 施工证据 · v4.1.144 / EC-144
 
-本文件集中记录当前施工证据与关键历史实测。EC-143 的生产实现及 CPU 证据如下，EC-142 及更早记录保留。
+本文件集中记录当前施工证据与关键历史实测。EC-144 的生产实现及 CPU 证据如下，EC-143 及更早记录保留。
+
+## EC-144 · D4/Hungarian 极小角点与厚度联合代价整改
+
+**状态：** 生产源码整改完成，直接相关 CPU 监督模块通过。自主选择已实际复现的匹配代价提前舍入缺陷，依据 DESIGN §5.1–5.5、§6.1、§8.3；不改变正式训练目标、网络结构、匹配算法或计算精度。输入 Git `2c215a277bec002b9e5ae32a035e08818513a00d`；输入 ZIP SHA256 `4a3465ab979ddf045b14cfa81d9356769096ce0f601042db5c0475525f229ab1`。
+
+### 实际缺陷与生产修复
+
+- 实际两个轴对齐板件，正常 .8×.35 完整尺寸、beta=.02、h0=.01、厚度 .04/.0436、厚度权重 u=2**-149。两板中心法向差取 sqrt(2*beta*.35*u)，参考顺序与预测交换。独立 binary64 按实际存储 FP32 参数计算非对应的角点与厚度代价分别为约 0.3500000211u 和 0.3500001418u，分别写回均为0，原生产矩阵全零，Hungarian 错配 [0,1]。数学联合成本约 .7000001629u，一次写回为1u；新版生产矩阵 [[1,0],[0,1]]u、实际正确配对 [1,0]。另有两项约 .55u 的实际错误2u→1u 算例。此为合成范围诊断，不是推荐的训练参数或真实工业学习证据。
+- `rgformer/losses.py`：原 `_repair_tiny_d4_means` 的 compact 候选、4096工作块、原角点差与 opposite-pair 归约保持。厚度开启且存在已选 tiny 角点候选时，复用实际已存储绝对厚度差、已有 `_weighted_thickness_binary_value`，按每板对在共同 2**-126 工作单位计算有限正的极小厚度代价，与原未物理舍入的四角均值相加后一次恢复物理 FP32。只对有限正的两项、各自原物理值低于2**-125的候选恢复；零贡献、禁用项、普通及真实非有限路径保留。没有第二次 `nonzero` 或新增设备主机标量同步、FP64设备计算、持久模型状态；新增临时 detached 工作区按原 pair tile 约束，复用联合候选缓冲区执行最小选择。
+- `_select_d4_mean` 保留原严格角点 FP32 最小；原角点并列内仅在联合成本能区分时选择较小联合成本，联合仍并列保留首最小。D4 等价小正方形的原角点全零并列可因此恢复正确零角点梯度。普通与 extended 路径共用该选择，矩阵及匹配后重算一致，仍是一次全局 Hungarian，不使用贪心或新的匹配目标。
+- `PlateCostTerms` 保留原三个 tuple 字段、解包、字段替换及独立物理组件。新增私有 detached 联合值（仅在候选路径），`total` 属性通过既有 `_RecoveredForwardValue` 以原 live 角点+厚度导数传回；一般 `_replace` 不携带已失效的私有恢复值，内部仅 detach 厚度导数时显式保留同一前向。阶段 EC-139/140 数值恢复与 EC-141/143 解析 VJP 接线保持。联合 Plate 指标可以与两个已量化的独立组件指标之和不同，这是已修复的提前舍入，不另增损失。
+- 正式设计、数据契约、施工方案、配置、权重 schema、模型参数、N+1 自身历史、跨步梯度、EOS 和优化器均不改。
+
+### 实际功能证据
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，CPU线程2。新增两项通过（3.797秒）。最终完整 `tests.set_supervision` 分两组执行：
+- `TestPlateSetMath`：43项通过，13.556秒。
+- `TestTrainingSequence` 与 `TestRealSampleSupervision`：18项，17通过、1目标 CUDA BF16跳过，25.445秒。
+- 合计61项（60通过、1跳过、0失败/错误），两组实际进程退出0。子进程有无关 spreadsheet runtime warmup 警告，unittest 实际正常退出，工程不依赖该运行时。
+
+新增实际功能测试：
+- `TestPlateSetMath.test_joint_tiny_corner_thickness_cost_preserves_matching`：真实两板 Hungarian 交换顺序、假零/假非零、厚度二次及线性分支、正常和宽 h0、正常及极小厚度权重、独立 binary64 实际存储参考、D4 八等价、三种 pair tile、三个公开字段与联合 total、原中心/厚度 VJP、内部厚度 detach 保持同一前向、宽中心 extended 路径、CPU BF16 非重入 checkpoint/no_grad、小正方形真实 D4 并列及非有限/禁用项。
+- `TestRealSampleSupervision.test_real_joint_tiny_plate_cost_reaches_training_loss`：包内双板扫描 fixture 和真实小容量 RGFormer，FP32 与 CPU BF16 checkpoint。仅校准实际最终 affine 以构造确定几何；完整 N+1 自身历史、实际匹配和原 Plate/EOS 损失不替换。实际联合匹配矩阵全部为1u，两个独立物理组件指标均为0，未加权 Plate 指标为1u；阶段权重2**100时按独立未舍入参考恢复实际加权损失，两个 ADD 的中心/厚度输出 VJP、实际 FP32 预测头偏置及终止几何排除均通过。不是工业学习验收。
+
+### 边界及累计待验
+
+- 本轮范围是原 tiny D4 候选中有限正角点与厚度两项联合求和的 FP32 舍入；不宣称全域 nearest-even、任意中点、已丢失的更早角点/厚度差、非候选混合尺度、单项自身舍入或所有后续阶段梯度均已恢复。现行三字段接口的联合 total 与组件之和在修复区不保证逐位相等；一般字段替换后不复用原私有联合值。实际存储极小权重仅为诊断条件。
+- 目标 Windows/Python3.11/CUDA BF16 需检查真实 FTZ、frexp/ldexp、原有候选 `nonzero` 与新工作区、CUDA scatter/gather 和 `where(out=...)`、D4 并列、实际预测头与 checkpoint。若设备冲刷，记录真实失败阶段，不降低正式精度。新增候选资源为原 tile 内临时工作区，不增加生成或匹配板数限制；未测目标性能、峰值资源或真实学习。
+- 未重跑全量 test_core、training_engine、完整 CLI、真实工业训练或目标设备验收。EC-01 至 EC-143 全部原有效待验、真实 TensorBoard/第三方 PLY、正常 EOS、P5、默认容量和 v4.1.111 历史学习证据保持，按 README §7 / DESIGN §11.2 最后统一验证。
 
 ## EC-143 · 阶段 Plate 极小四角系数的联合解析反向恢复
 

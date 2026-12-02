@@ -90,6 +90,126 @@ def full_graph_d4_reference(delta, beta, corner_indices, permutations):
 
 class TestPlateSetMath(unittest.TestCase):
 
+    def test_joint_tiny_corner_thickness_cost_preserves_matching(self):
+        """EC-144: match the full cost, not two separately rounded terms."""
+        from rgformer import losses
+        from torch.utils.checkpoint import checkpoint
+
+        u = 2.**-149
+        beta = float(torch.tensor(.02))
+        # False zero, false extra quantum, quadratic thickness, and a
+        # unit thickness weight with a wide but representable h0.
+        for cc, hc, h0, tw in ((.35, .35, .01, u),
+                                (.55, .55, .01, u),
+                                (.35, .35, .01, 140*u),
+                                (.35, .35, 2.**70, 1.)):
+            h0, tw = float(torch.tensor(h0)), float(torch.tensor(tw))
+            rho_h = hc*u/tw
+            ratio = ((2*beta*rho_h)**.5 if rho_h < beta/2 else rho_h+beta/2)
+            base = axis_plates([0., 0.])
+            center = base.center.clone()
+            center[1, 2] = (2*beta*cc*u)**.5
+            center.requires_grad_()
+            thickness = base.thickness.clone()
+            thickness[1, 0] += h0*ratio
+            thickness.requires_grad_()
+            pred = Plate(center, base.rotation, base.extent, thickness)
+            # The two exact correspondences are deliberately swapped.
+            raw_target = take_plates(Plate(center.detach(), base.rotation,
+                                           base.extent, thickness.detach()),
+                                     torch.tensor([1, 0]))
+            dz = center.detach().double()[:, None, 2] - raw_target.center.double()[None, :, 2]
+            dh = thickness.detach().double()[:, None, 0] - raw_target.thickness.double()[None, :, 0]
+            rh = dh.abs()/h0
+            corner64 = dz.square()/(2*beta)
+            thick64 = tw*torch.where(rh<beta, rh.square()/(2*beta), rh-beta/2)
+            expected = (corner64+thick64).float()
+            self.assertEqual(expected[0, 0].item(), u)
+            self.assertTrue((expected.diag() !=
+                             (corner64.float()+thick64.float()).diag()).all())
+            for target in d4_representations(raw_target):
+                for chunk in (1, 3, 8192):
+                    matrix = plate_cost_matrix(pred, target, beta, h0, tw,
+                                                pair_chunk=chunk)
+                    torch.testing.assert_close(matrix, expected, rtol=0., atol=0.)
+                    match = match_plate_set(pred, target, beta, h0, tw,
+                                             pair_chunk=chunk)
+                    self.assertEqual(match.col_indices.tolist(), [1, 0])
+                    self.assertTrue(match.terms.total.eq(0.).all())
+
+                # Also check the deliberately mismatched pairs, where the
+                # separately stored terms cannot reconstruct the total.
+                terms = matched_plate_terms(pred, target, beta, h0, tw)
+                self.assertEqual(len(terms), 3)
+                torch.testing.assert_close(terms.corner, corner64.diag().float(),
+                                           rtol=0., atol=0.)
+                torch.testing.assert_close(terms.weighted_thickness,
+                                           thick64.diag().float(), rtol=0., atol=0.)
+                torch.testing.assert_close(terms.total, expected.diag(), rtol=0., atol=0.)
+                # Its numerical correction must not replace either live
+                # analytic derivative edge. A large finite upstream makes
+                # both derivatives observable without changing the cost.
+                g = 2.**70
+                gc, gh = torch.autograd.grad(terms.total.sum()*g, (center, thickness),
+                                              retain_graph=True)
+                torch.testing.assert_close(gc[:, 2], (g*dz.diag()/beta).float(),
+                                           rtol=4e-6, atol=0.)
+                torch.testing.assert_close(gh[:, 0],
+                    (g*tw/h0*dh.diag().sign()*(rh.diag()/beta).clamp_max(1.)).float(),
+                    rtol=4e-6, atol=0.)
+                frozen_h = terms._detach_weighted_thickness()
+                torch.testing.assert_close(frozen_h.total, terms.total, rtol=0., atol=0.)
+                self.assertIsNone(torch.autograd.grad(frozen_h.total.sum(), thickness,
+                    allow_unused=True, retain_graph=True)[0])
+                with torch.no_grad():
+                    detached = matched_plate_cost(pred, target, beta, h0, tw)
+                torch.testing.assert_close(detached, expected.diag(), rtol=0., atol=0.)
+                self.assertFalse(detached.requires_grad)
+
+            # Non-reentrant checkpoint must replay the very same selected
+            # cost, including when the wide center path is necessary.
+            wide_center = center.detach().clone()
+            wide_center[:, 0] = 2.**126
+            wide_center.requires_grad_()
+            ref_center = raw_target.center.clone()
+            ref_center[:, 0] = 2.**126
+            wide_target = Plate(ref_center, raw_target.rotation, raw_target.extent,
+                                raw_target.thickness)
+            def calculate(c, h):
+                return matched_plate_cost(Plate(c, base.rotation, base.extent, h),
+                                          wide_target, beta, h0, tw)
+            with torch.autocast("cpu", dtype=torch.bfloat16):
+                result = checkpoint(calculate, wide_center, thickness,
+                                    use_reentrant=False)
+            torch.testing.assert_close(result, expected.diag(), rtol=0., atol=0.)
+            gc, gh = torch.autograd.grad(result.sum()*g, (wide_center, thickness))
+            torch.testing.assert_close(gc[:, 2], (g*dz.diag()/beta).float(),
+                                       rtol=4e-6, atol=0.)
+            torch.testing.assert_close(gh[:, 0],
+                (g*tw/h0*dh.diag().sign()*(rh.diag()/beta).clamp_max(1.)).float(),
+                rtol=4e-6, atol=0.)
+
+        # A real tiny square has D4 corner permutations whose rounded
+        # costs all tie at zero. The joint cost distinguishes the exact
+        # geometric correspondence from the other permutations.
+        base = axis_plates([0.])
+        extent = torch.full_like(base.extent, (.45*u*beta)**.5).requires_grad_()
+        pred = Plate(base.center, base.rotation, extent, base.thickness)
+        same = Plate(base.center, base.rotation, extent.detach(),
+                     base.thickness + .0046)
+        for target in d4_representations(same):
+            terms = matched_plate_terms(pred, target, beta, .01, u)
+            self.assertEqual(terms.total.item(), 0.)
+            grad, = torch.autograd.grad(terms.total.sum(), extent)
+            self.assertTrue(grad.eq(0.).all())
+
+        # Nonfinite and disabled thickness retain their original behavior.
+        invalid = Plate(base.center, base.rotation, base.extent,
+                        torch.full_like(base.thickness, float("inf")))
+        self.assertTrue(torch.isinf(matched_plate_cost(base, invalid, beta, .01, u)).all())
+        self.assertEqual(matched_plate_cost(base, base, beta, .01, 0.).item(), 0.)
+
+
     def test_stage_corner_vjp_preserves_subnormal_coefficients(self):
         """Actual matched corner gradients, before their FP32 geometry sums."""
         from rgformer import losses
@@ -2481,6 +2601,99 @@ class TestTrainingSequence(unittest.TestCase):
 
 
 class TestRealSampleSupervision(unittest.TestCase):
+
+    def test_real_joint_tiny_plate_cost_reaches_training_loss(self):
+        """EC-144: the corrected metric and selected VJP reach real N+1."""
+        from rgformer.geometry import stack_plates
+
+        cfg = load_training_config(ROOT / "configs/smoke.yaml")
+        u, beta, stage = 2.**-149, float(torch.tensor(.02)), 2.**100
+        seed = derive_seed(cfg["train"]["seed"], "space_sampling")
+        with SnapshotIndex(cfg["data"]["database"]) as index:
+            h0 = index.metadata.thickness_scale(cfg["geometry"]["size_floor_normalized"])
+            sample = PlateDataset(index, cfg["data"]["num_points"],
+                cfg["data"]["sampling"]["grid_resolution"], seed)[1]
+        h0 = float(torch.tensor(h0))
+        points, mask = sample["points"][None], sample["point_mask"][None]
+        effective = dict(plate=stage, eos=1e-30, smooth_l1_beta=beta,
+                         thickness_weight=u)
+        for amp, cp in (("fp32", False), ("bf16", True)):
+            with self.subTest(amp=amp, checkpoint=cp):
+                torch.manual_seed(144)
+                model = RGFormer(cfg["model"], cfg["geometry"]).train()
+                model.initialize_for_training(h0)
+                model.set_runtime(sampling_seed=seed,
+                    grid_resolution=cfg["data"]["sampling"]["grid_resolution"],
+                    compute=cfg["compute"],
+                    checkpoint=dict.fromkeys(("encoder", "structure", "decoder"), cp))
+                heads = model.prediction_heads
+                # Only calibrate actual final affine maps, so both ADD
+                # predictions have identical deterministic geometry.
+                # The real own-history encoder/decoder and EOS stay live.
+                with torch.no_grad():
+                    for name in ("center", "rotation", "extent", "thickness", "eos"):
+                        getattr(heads, name).last.weight.zero_()
+                    heads.center.last.bias.zero_()
+                rng = torch.random.get_rng_state()
+                with torch.no_grad(), torch.autocast(
+                        "cpu", dtype=torch.bfloat16, enabled=amp == "bf16"):
+                    memory = model.encode(points, mask)
+                    state = model.init_decode_state(memory)
+                    prev, plates = None, []
+                    for _ in range(2):
+                        out, state = model.decode_step(memory, state, prev_plate=prev)
+                        prev = out.plate
+                        plates.append(prev)
+                    baseline = stack_plates(plates)
+                del memory, state, out, prev, plates
+                target_c = baseline.center.clone()
+                target_c[:, 2] += (2*beta*.35*u)**.5
+                target_h = baseline.thickness + h0*.36
+                target = Plate(target_c, baseline.rotation, baseline.extent, target_h)
+                dz = (baseline.center.double()-target_c.double())[:, 2]
+                ratio = (baseline.thickness.double()-target_h.double()).abs()/h0
+                cc = dz.square()/(2*beta)
+                hc = u*(ratio-beta/2)
+                expected = ((cc[:,None]+hc).mean()*stage).float()
+                self.assertTrue(cc.float().eq(0.).all())
+                self.assertTrue(hc.float().eq(0.).all())
+                self.assertTrue(plate_cost_matrix(baseline, target, beta, h0, u).eq(u).all())
+                torch.random.set_rng_state(rng)
+                seen = []
+                def capture(_module, _args, output):
+                    output.plate.center.retain_grad()
+                    output.plate.thickness.retain_grad()
+                    seen.append(output)
+                handle = heads.register_forward_hook(capture)
+                try:
+                    result = sample_training_loss(model, points, mask, target,
+                        amp=amp, h0=h0, effective_loss=effective)
+                    self.assertEqual(len(seen), 3)
+                    self.assertEqual(result.metrics["loss_plate"].item(), u)
+                    self.assertEqual(result.metrics["corner_loss"].item(), 0.)
+                    self.assertEqual(result.metrics["weighted_thickness_loss"].item(), 0.)
+                    torch.testing.assert_close(result.loss,
+                        expected+result.metrics["loss_eos"]*effective["eos"],
+                        rtol=4e-6, atol=0.)
+                    result.loss.backward()
+                    gc = torch.cat([out.plate.center.grad for out in seen[:2]])
+                    gh = torch.cat([out.plate.thickness.grad for out in seen[:2]])
+                    expected_c = (dz*stage/(2*beta)).float()
+                    expected_h = torch.full_like(gh, -u*stage/(2*h0))
+                    torch.testing.assert_close(gc[:, 2], expected_c, rtol=4e-6, atol=0.)
+                    torch.testing.assert_close(gh, expected_h, rtol=4e-6, atol=0.)
+                    self.assertTrue(gc[:, :2].eq(0.).all())
+                    self.assertIsNone(seen[2].plate.center.grad)
+                    self.assertIsNone(seen[2].plate.thickness.grad)
+                    torch.testing.assert_close(heads.center.last.bias.grad[2],
+                                               expected_c.sum(), rtol=4e-6, atol=0.)
+                    raw = seen[0].geometry_raw.detach()[0,-1].double()
+                    slope = 1. if raw > 20. else torch.sigmoid(raw)
+                    torch.testing.assert_close(heads.thickness.last.bias.grad[0],
+                        (expected_h.double().sum()*slope).float(), rtol=4e-6, atol=0.)
+                finally:
+                    handle.remove()
+
     def _sample(self, device, amp, cp):
         torch.manual_seed(419)
         cfg = load_training_config(ROOT/"configs/smoke.yaml")

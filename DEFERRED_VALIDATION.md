@@ -1,10 +1,10 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.140 / EC-140。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.144 / EC-144。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-本轮仅新增 EC-138 的 CPU 定向及完整监督模块回归证据，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
+本轮仅新增 EC-144 的 CPU 定向及完整监督模块回归证据，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -858,3 +858,9 @@ py -3.11 diagnose.py infer --checkpoint model.pt --input scan.txt --timeout-seco
 - [ ] 目标 Windows/Python3.11/CUDA BF16 统一运行 `py -3.11 -m unittest -v tests.set_supervision tests.training_engine`，重点 `test_stage_corner_vjp_preserves_subnormal_coefficients`、`test_real_subnormal_stage_corner_vjp_reaches_fp32_head`，将当前 CPU/CPU BF16 算例扩展到目标设备；CPU 完整监督模块分组59项（58通过、1目标CUDA BF16跳过、0失败/错误）。
 - [ ] 核对实际存储阶段权重/(4N)、次正规/FTZ、frexp/ldexp、真零/非有限、普通/half/eighth 单位、线性/二次分支、原始 D4/Hungarian 与加权前向、既有厚度 VJP、选中角点差到中心/旋转/尺寸及实际 FP32 预测头梯度汇合、checkpoint。若设备冲刷，记录实际失败阶段，不降低正式精度；不把选中角点差的单次舍入当作整个梯度图正确舍入。
 - [ ] 实际候选率、O(N) 匹配后工作区、默认容量和长历史显存/耗时、真实训练学习和正常 EOS、全量 test_core/CLI、真实 TensorBoard/第三方 PLY、P5 及 EC-01 至 EC-142 全部原有效待验按 README §7 / DESIGN §11.2 集中完成；本轮没有性能或真实学习基准。
+
+## EC-144 · D4/Hungarian 极小角点与厚度联合代价整改
+
+- [ ] 目标 Windows/Python3.11/CUDA BF16 统一运行 `py -3.11 -m unittest -v tests.set_supervision tests.training_engine`，重点 `test_joint_tiny_corner_thickness_cost_preserves_matching`、`test_real_joint_tiny_plate_cost_reaches_training_loss`，将当前 CPU / CPU BF16 校准算例扩展到目标设备。CPU 完整监督模块61项（60通过、1目标CUDA BF16跳过）。
+- [ ] 检查实际存储角点/厚度差、两项极小联合值、独立组件与 total、真零及非有限、D4 角点并列及联合首最小、矩阵/Hungarian/分块、普通及 extended 路径、原中心和厚度 VJP、EC-139/140 阶段工作单位及 EC-141/143 联合反向、实际 FP32 head 和 BF16 checkpoint。目标 CUDA frexp/ldexp、FTZ、scatter/gather、where(out=...) 与实际最近偶数边界待验；不保证全域正确舍入，若冲刷记录实际失败阶段，不降正式精度。
+- [ ] 实测原候选同步、联合缓冲区（按原 pair tile）、候选率、真实板数下矩阵和整网前后向/重算资源。没有本轮性能或真实学习基准。目标 Windows/CUDA、全量 test_core、training_engine、CLI、真实 TensorBoard/第三方 PLY、工业数据、正常 EOS、P5、默认容量及 EC-01 至 EC-143 全部原有效待验保持，按 README §7 / DESIGN §11.2 集中完成，无需本轮单独验证。

@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和历史勾选状态保留；[x] 仅代表条目明确描述的既有测试范围，绝不意味着目标 GPU 或真实数据验收完成。EC-01 至 EC-140 的既有功能与专项测试保持，EC-141 追加阶段 Plate 极小均值系数的厚度解析反向恢复及两项定向功能测试。专项尚待验证事项集中在 DEFERRED_VALIDATION.md，关键历史证据及最新 EC-141 记录见 CONSTRUCTION_REPORT.md。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和历史勾选状态保留；[x] 仅代表条目明确描述的既有测试范围，绝不意味着目标 GPU 或真实数据验收完成。EC-01 至 EC-143 的既有功能与专项测试保持，EC-144 追加 D4/Hungarian 极小角点与厚度联合代价整改及两项定向功能测试。专项尚待验证事项集中在 DEFERRED_VALIDATION.md，关键历史证据及最新 EC-144 记录见 CONSTRUCTION_REPORT.md。
 
 ## P0 · 数据与基础接口
 
@@ -255,3 +255,6 @@ EC-91 整理版不取消任何未完成的验收条款。统一用户验证顺�
 
 - [x] EC-143：实际 D4/Hungarian 极小四角阶段系数 VJP、假零/假非零、独立 binary64 参考、普通/宽物理范数及溢出角点分量、原前向、联合厚度边、CPU BF16 checkpoint、真实双板 N+1 FP32 中心预测头；完整 set_supervision 分组59项（58通过、1目标CUDA BF16跳过）。
 - [ ] EC-143：目标 Windows/CUDA BF16、FTZ、原角点差与后续几何/网络梯度汇合、实际 checkpoint 和资源、完整实机回归及全部旧待验统一完成。
+
+- [x] EC-144：真实两板极小联合成本、假零/假非零、D4并列与等价、全局 Hungarian、三种 tile、独立 binary64 参考、原组件/联合 total、中心/厚度 VJP、宽中心、CPU BF16 checkpoint/no_grad、真实双板 N+1 与两预测头；完整 set_supervision 61项（60通过、1目标CUDA BF16跳过）。
+- [ ] EC-144：目标 Windows/CUDA BF16、次正规/FTZ、实际设备联合成本与 D4 并列、真实 checkpoint、矩阵和整网资源、完整实机回归及全部旧待验统一完成。
