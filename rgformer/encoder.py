@@ -14,7 +14,7 @@ import torch
 from torch import nn
 from torch.utils.checkpoint import checkpoint
 
-from .attention import SpatialAttention
+from .attention import AttentionKeyLayout, SpatialAttention, prepare_attention_keys
 from .components import (ChannelAttention, DropPath, GroupResidualGate,
                          LayerScale, MLP, SwiGLU, fp32, gather_tokens,
                          learned_gate_sigmoid, zero_invalid)
@@ -119,6 +119,37 @@ class GCResidual(nn.Module):
         return self._residual(x, geometry, message_chunk, False)
 
 
+class _SharedEncoderAttention:
+    """One forward's immutable key preparation for one ordered anchor set.
+
+    This holder is orchestration-only: checkpoint frames receive the layout,
+    never the mutable holder. Feature tensors, K/V and pairwise bias are not
+    cached. Different resampled sets get different holders, and equal-capacity
+    stages share only when they actually keep the same coordinate/mask objects.
+    """
+
+    def __init__(self, spatial_bias: bool):
+        self.spatial_bias = spatial_bias
+        self.xyz = self.mask = None
+        self.layout: AttentionKeyLayout | None = None
+        self.mask_only: AttentionKeyLayout | None = None
+
+    def layout_for(self, xyz, mask, *, spatial_bias: bool) -> AttentionKeyLayout:
+        if spatial_bias and not self.spatial_bias:
+            raise ValueError("encoder attention preparation is missing planned spatial coordinates")
+        if self.layout is None:
+            self.xyz, self.mask = xyz, mask
+            self.layout = prepare_attention_keys(
+                xyz, mask, spatial_bias=self.spatial_bias)
+            self.mask_only = (self.layout._replace(positions=None)
+                              if self.spatial_bias else self.layout)
+        elif xyz is not self.xyz or mask is not self.mask:
+            raise ValueError("encoder attention preparation belongs to a different anchor set")
+        # A bias-disabled block does not need to retain the coordinate tensor
+        # in its checkpoint input. Both layouts share the exact same masks.
+        return self.layout if spatial_bias else self.mask_only
+
+
 class GRCBlock(nn.Module):
     """Local GC→CA→EMA, global GC→SDPA→GC, then SwiGLU residual."""
     def __init__(self, cfg, drop_path):
@@ -189,20 +220,22 @@ class GRCBlock(nn.Module):
             local = local * gate.to(local.dtype)
         return self._residual(x, local, self.local_scale, mask)
 
-    def _global_attention(self, a, xyz, mask, attention_chunk):
-        return self.attention(a, xyz, mask, a, xyz, mask, query_chunk=attention_chunk)
+    def _global_attention(self, a, xyz, mask, attention_chunk, attention_keys=None):
+        return self.attention(a, xyz, mask, a, xyz, mask,
+                              query_chunk=attention_chunk, key_layout=attention_keys)
 
     def _global_residual(self, x, xyz, mask, geometry, message_chunk, attention_chunk,
-                         checkpoint_parts=False):
+                         checkpoint_parts=False, attention_keys=None):
         normalized = zero_invalid(self.global_norm(x), mask)
         a = _stack(self.pre_gc, normalized, geometry, message_chunk,
                    checkpoint_chunks=checkpoint_parts)
         if checkpoint_parts and a.shape[1] > attention_chunk:
             a = self.attention(a, xyz, mask, a, xyz, mask,
-                               query_chunk=attention_chunk, checkpoint_chunks=True)
+                               query_chunk=attention_chunk, checkpoint_chunks=True,
+                               key_layout=attention_keys)
         else:
             a = _run(self._global_attention, a, xyz, mask, attention_chunk,
-                     enabled=checkpoint_parts)
+                     attention_keys, enabled=checkpoint_parts)
         a = _stack(self.post_gc, a, geometry, message_chunk,
                    checkpoint_chunks=checkpoint_parts)
         a = self.global_gate(normalized, a, valid=mask)
@@ -213,7 +246,7 @@ class GRCBlock(nn.Module):
                               self.ffn_scale, mask)
 
     def forward(self, x, xyz, mask, geometry, message_chunk, attention_chunk,
-                *, use_checkpoint=False):
+                *, use_checkpoint=False, attention_keys=None):
         # For static multi-chunk geometry, rematerialize each learned GC
         # query block independently, sharing its live point projections.
         # Local CA/EMA pooling, gates and residuals still see all tokens.
@@ -235,10 +268,12 @@ class GRCBlock(nn.Module):
         if self.global_active:
             if split and (self.pre_gc or self.post_gc):
                 x = self._global_residual(x, xyz, mask, geometry,
-                                          message_chunk, attention_chunk, True)
+                                          message_chunk, attention_chunk, True,
+                                          attention_keys)
             else:
                 x = _run(self._global_residual, x, xyz, mask, geometry,
-                         message_chunk, attention_chunk, enabled=use_checkpoint)
+                         message_chunk, attention_chunk, False, attention_keys,
+                         enabled=use_checkpoint)
         return _run(self._ffn_residual, x, mask, enabled=use_checkpoint)
 
 
@@ -309,9 +344,11 @@ class EncoderStage(nn.Module):
         self.same_max_k = max(_block_max_k(cfg),
                               max(self.neighbors) if len(self.transition_rest) else 0)
         self.blocks = nn.ModuleList(GRCBlock(cfg, p) for p in probabilities)
+        self._attention_users = len(self.blocks) if cfg["global_attention"]["enabled"] else 0
+        self._attention_spatial_bias = cfg["global_attention"]["spatial_bias"]
 
     def forward(self, tokens, same, *, same_max_k, seed, grid_resolution, compute,
-                use_checkpoint):
+                use_checkpoint, attention_preparation=None):
         x, xyz, mask = tokens.features, tokens.xyz, tokens.mask
         chunk = compute["geometry_message_chunk"]
         if self.cross_set:
@@ -327,9 +364,21 @@ class EncoderStage(nn.Module):
         else:
             x = zero_invalid(self.transition(zero_invalid(x, mask)), mask)
             tokens = tokens._replace(features=x, source_indices=_identity_indices(mask))
+        # Coordinates and masks are fixed after the transition, including
+        # when a same-capacity stage changes feature width. Build only if
+        # there is a real repeated consumer; stand-alone single-block calls
+        # retain SpatialAttention's self-contained preparation.
+        attention_keys = None
+        if self._attention_users:
+            if attention_preparation is None and self._attention_users > 1:
+                attention_preparation = _SharedEncoderAttention(self._attention_spatial_bias)
+            if attention_preparation is not None:
+                attention_keys = attention_preparation.layout_for(
+                    tokens.xyz, tokens.mask, spatial_bias=self._attention_spatial_bias)
         for block in self.blocks:
             x = block(x, tokens.xyz, tokens.mask, same, chunk,
-                      compute["attention_query_chunk"], use_checkpoint=use_checkpoint)
+                      compute["attention_query_chunk"], use_checkpoint=use_checkpoint,
+                      attention_keys=attention_keys)
         return tokens._replace(features=x), same
 
 
@@ -347,6 +396,7 @@ class Encoder(nn.Module):
         # All equal-capacity consecutive stages share the ordered anchors,
         # so plan the union of their SAME-SET K needs before any forward.
         max_by_capacity = {capacity: 0}
+        attention_by_capacity = {}
         for cfg in stages:
             probs = [enc["drop_path_max"] * (i / max(1, total-1))
                      for i in range(ordinal, ordinal + cfg["depth"])]
@@ -355,20 +405,38 @@ class Encoder(nn.Module):
             ordinal += cfg["depth"]
             capacity, dim = cfg["tokens"], cfg["channels"]
             max_by_capacity[capacity] = max(max_by_capacity.get(capacity, 0), stage.same_max_k)
+            users, spatial_bias = attention_by_capacity.get(capacity, (0, False))
+            attention_by_capacity[capacity] = (
+                users + stage._attention_users,
+                spatial_bias or bool(stage._attention_users and stage._attention_spatial_bias))
         self.stem_max_neighbors = max_by_capacity[stem_capacity]
         self.stage_max_neighbors = tuple(max_by_capacity[s.capacity] for s in self.stages)
+        # Like maximum-K planning, capacities are non-increasing, so each
+        # capacity describes one contiguous ordered set, not a shape-based
+        # match across unrelated samples. Keep only host-side immutable flags.
+        self._stage_attention_plans = tuple(
+            attention_by_capacity[s.capacity] for s in self.stages)
 
     def forward(self, stem_tokens, stem_geometry, *, sampling_seed, grid_resolution,
                 compute, use_checkpoint=False):
         tokens, same = stem_tokens, stem_geometry
         outputs = []
+        attention_preparation = None
         for i, (stage, max_k) in enumerate(zip(self.stages, self.stage_max_neighbors)):
+            if i == 0 or stage.cross_set:
+                users, spatial_bias = self._stage_attention_plans[i]
+                # A new anchor set must not consume a previous layout, even
+                # when coordinate values happen to coincide. The old holder
+                # can be released; autograd owns any live saved tensors.
+                attention_preparation = (_SharedEncoderAttention(spatial_bias)
+                                         if users > 1 else None)
             if not stage.cross_set and max_k and (same is None or same.max_neighbors < max_k):
                 raise ValueError("Stem/previous stage did not prepare the planned same-set maximum K")
             tokens, same = stage(tokens, same, same_max_k=max_k,
                                  seed=derive_seed(sampling_seed, f"encoder/stage/{i}"),
                                  grid_resolution=grid_resolution, compute=compute,
-                                 use_checkpoint=use_checkpoint)
+                                 use_checkpoint=use_checkpoint,
+                                 attention_preparation=attention_preparation)
             outputs.append(tokens)
         return tuple(outputs)
 

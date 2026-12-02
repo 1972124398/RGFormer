@@ -1,12 +1,11 @@
-RGFormer v4.1.164 / EC-164 · 施工交付记录
+RGFormer v4.1.165 / EC-165 · 施工交付记录
 
-输入包：049-846c1a2a-2f8d-4c3e-a3dc-90322bfe2244-RGFormer_Construction_163_v4.1.163.zip
-输入 SHA256：511970a266ceb90007260ffc94c9b74e2ca347e030f112e78609da98d0cc72bc
-输入 Git HEAD：0d8a740a17a8b1948695336135e6212c5a8cbd8e
-本轮：EC-164 · Structure Encoder 与 Decoder 同源 Observation Memory 输入跨模块复用
-依据 DESIGN §3.5 / §4.4 / §8.3，RGFormer.encode 对同一次构建的 Observation Memory 在两个注意力消费者之前仅准备一份保留原 dtype 与 autograd 的屏蔽特征，以及一份 key 有效性与安全掩码。FP32 屏蔽坐标按两侧空间偏置需求的并集准备，关闭偏置的一侧不持有坐标；两侧均关闭时不构造坐标。Structure 的动态 U、Decoder 的逐步查询、每层独立 Q/K/V 与偏置、原生 autocast、真实边 mask、空记忆隔离、checkpoint 与完整跨步梯度均保留。共享仅在本次 encode 内，由明确的同一 MemoryBank 来源建立，不按数值或存储地址判断，不新增持久状态、模型参数、配置或文件 schema。正式默认多层配置中原两个模块各自准备一次，合为一次；默认 FP32 512×256 观测特征少构造一份 512 KiB 局部输入，另有必要的 512×3 FP32 坐标与 mask 准备复用。共享节点可能改变低位梯度累加顺序，更长的特征持有生命周期与实际 autocast、checkpoint 保存/重算策略可能抵消资源收益；不承诺整网峰值或加速。
-本轮新增两项专项，直接相关7项 CPU 测试全部通过（29.971秒，0失败/错误）。
-VERSION / rgformer.__version__ 均为4.1.164。
+输入包：050-5405dbec-81bf-45f5-b618-d56c27f5ede9-RGFormer_Construction_164_v4.1.164.zip
+输入 SHA256：c31ba8754489aa662530da1d2e73bea50d54c1988d02f21a0d4ea267eb695928
+输入 Git HEAD：de9d8d5782e4c2a735b8db2d76099aa72ca68ea9
+本轮：EC-165 · Encoder 同一有序观测集合的空间注意力 key 布局跨 GRC Block 复用
+依据 DESIGN §3.3 / §8.3 / §9.2，Encoder 在一次前向内按连续同容量且实际保留同一 xyz/mask 对象的 stage 组，仅为至少两个全局 Attention 消费者准备一份 key 有效性、安全掩码及按需 FP32 屏蔽坐标。跨容量采样切换新布局；独立单块、无 Attention、全组关闭空间偏置均保留必要的最小路径。混合空间偏置按组内启用消费者的并集准备坐标，关闭偏置的块只接收 mask 布局。各块独立的特征、Q/K/V、空间偏置 MLP、全 key SDPA、真实边 mask、Dropout/DropPath、分块和原生 autocast 不变；非重入 checkpoint 显式接收原 live 布局，不闭包捕获可变 holder，不 detach 连续坐标。无模型参数、buffer、配置或文件 schema 改动，不缓存完整逐边几何或注意力矩阵，不跨 encode 保留布局。实际七块四 stage、三有序集合 CPU 专项的布局准备由7次降至3次，checkpoint 反向不增加共享准备次数；正式默认九块三容量按路径推导为9→3（非默认容量实测）。布局持有周期改变及共享节点梯度累加舍入可能影响实际资源和末位精度，不承诺整网峰值、吞吐或学习收益。本轮新增两项专项，直接相关9项 CPU 测试全部通过（30.877秒，0失败/错误）。
+VERSION / rgformer.__version__ 均为4.1.165。
 未重跑全量 test_core、完整 CLI/training_engine；目标 Windows/CUDA BF16、实际工业训练、整网资源、真实 TensorBoard/第三方 PLY 仍待统一验收。
 全部原有效待验及历史学习证据保留。详细证据见 CONSTRUCTION_REPORT.md、DEFERRED_VALIDATION.md。
 正式技术设计、数据规范、整体方案及原 YAML 配置与输入包逐字节一致。

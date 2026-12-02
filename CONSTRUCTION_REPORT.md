@@ -1,7 +1,39 @@
-# RGFormer 施工证据 · v4.1.164 / EC-164
+# RGFormer 施工证据 · v4.1.165 / EC-165
 
-本文件集中记录当前施工证据与关键历史实测。EC-164 的生产实现及 CPU 证据如下，EC-163 及更早记录保留；历史算法描述以现行源码为准。
+本文件集中记录当前施工证据与关键历史实测。EC-165 的生产实现及 CPU 证据如下，EC-164 及更早记录保留；历史算法描述以现行源码为准。
 
+
+## EC-165 · Encoder 同一有序观测集合的空间注意力 key 布局跨 GRC Block 复用
+
+**状态：** 生产功能改进已实施，两个新增专项及直接相关回归通过。原正式施工方案未指定本 EC；基于当前实际 Encoder 路径选择重复静态输入消除，不声明旧路径存在数学错误。
+输入 v4.1.164 / Git `de9d8d5782e4c2a735b8db2d76099aa72ca68ea9`，输入 ZIP SHA256 `c31ba8754489aa662530da1d2e73bea50d54c1988d02f21a0d4ea267eb695928`。
+
+### 生产实现
+
+依据 DESIGN §3.3 / §8.3 / §9.2，Encoder 在一次前向内按连续同容量且实际保留同一 xyz/mask 对象的 stage 组，仅为至少两个全局 Attention 消费者准备一份 key 有效性、安全掩码及按需 FP32 屏蔽坐标。跨容量采样切换新布局；独立单块、无 Attention、全组关闭空间偏置均保留必要的最小路径。混合空间偏置按组内启用消费者的并集准备坐标，关闭偏置的块只接收 mask 布局。各块独立的特征、Q/K/V、空间偏置 MLP、全 key SDPA、真实边 mask、Dropout/DropPath、分块和原生 autocast 不变；非重入 checkpoint 显式接收原 live 布局，不闭包捕获可变 holder，不 detach 连续坐标。无模型参数、buffer、配置或文件 schema 改动，不缓存完整逐边几何或注意力矩阵，不跨 encode 保留布局。实际七块四 stage、三有序集合 CPU 专项的布局准备由7次降至3次，checkpoint 反向不增加共享准备次数；正式默认九块三容量按路径推导为9→3（非默认容量实测）。布局持有周期改变及共享节点梯度累加舍入可能影响实际资源和末位精度，不承诺整网峰值、吞吐或学习收益。本轮新增两项专项，直接相关9项 CPU 测试全部通过（30.877秒，0失败/错误）。
+
+- `rgformer/encoder.py`：新增仅供单次编码编排的 `_SharedEncoderAttention`；第一次真实使用时才建立布局，检查原始 xyz/mask 对象身份，按需要提供带/不带坐标的两个共享视图。`Encoder` 构造时只记录各连续容量组的实际注意力消费者数与空间偏置需求，forward 在首次 stage 或跨容量采样时建立新组；`EncoderStage` 独立调用同样支持本 stage 多块复用。`GRCBlock` 将不可变 `AttentionKeyLayout` 传入现有全局 residual、独立 attention checkpoint 或分块 checkpoint 路径，参数、学习型投影及计算顺序保持。无新增跨样本 cache。
+- `tests/observation_encoder.py`：真实 Stem/Encoder 4 stage、7 GRC，含相同容量不同宽度、混合偏置、全组关闭偏置、重复点、NaN padding、FP32 及 CPU BF16 checkpoint；与关闭共享的原生产路径比较各级输出、输入及全部参数梯度、RNG、实际准备次数与布局身份。另一专项验证独立 Encoder 的 live FP32 坐标与特征、冻结参数、全空样本、禁用 attention stage、无/单消费者、inference_mode 及新 encode。初次测试误将 stage depth=0 作为正式输入，被原配置验证正确拒绝；将测试改为合法 depth=1 且关闭全局 Attention，无生产配置变更。
+- 正式默认 stage 深度2/3/4，容量1024/384/128，理论 key 准备次数9→3；本轮仅测小容量路径，不作默认模型性能结论。共享仅为 O(BM) 布局，不改变每块逐边计算或增加 O(BM²) 持久缓存。
+
+### 实际回归
+
+```text
+python -m unittest -v \\
+  tests.observation_encoder.TestObservationHierarchy.test_encoder_attention_layout_reuse_real_hierarchy \\
+  tests.observation_encoder.TestObservationHierarchy.test_encoder_attention_layout_live_coordinates_and_isolation \\
+  tests.observation_encoder.TestObservationHierarchy.test_max_k_source_identity_and_fixed_capacity \\
+  tests.observation_encoder.TestObservationHierarchy.test_grc_chunk_checkpoint_single_chunk_and_live_geometry_fallback \\
+  tests.observation_encoder.TestObservationHierarchy.test_grc_static_chunk_replay_matches_residual_checkpoints \\
+  tests.observation_encoder.TestObservationHierarchy.test_checkpoint_and_runtime_chunks \\
+  tests.observation_encoder.TestSpatialAttention.test_same_set_attention_shares_live_preparation_and_replay \\
+  tests.observation_encoder.TestSpatialAttention.test_same_set_attention_requires_identity_not_storage_or_equal_masks \\
+  tests.incremental_decoder.TestIncrementalIntegration.test_cross_module_observation_inputs_formal_supervision
+Ran 9 tests in 30.877s
+OK
+```
+
+本轮未重跑完整 test_core、training_engine 或 CLI；目标 CUDA BF16、默认容量实际资源、完整训练学习及旧待验保留于 DEFERRED_VALIDATION.md。测试环境为本次 Linux CPU 诊断环境，不替代正式目标环境验收。
 
 ## EC-164 · Structure Encoder 与 Decoder 同源 Observation Memory 输入跨模块复用
 

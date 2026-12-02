@@ -931,6 +931,228 @@ class TestObservationHierarchy(unittest.TestCase):
         self.assertTrue(torch.equal(before,torch.random.get_rng_state()))
         self.assertFalse(set(map(id,stem.parameters())) & set(map(id,encoder.parameters())))
 
+
+    def test_encoder_attention_layout_reuse_real_hierarchy(self):
+        from contextlib import nullcontext
+        from rgformer import attention, encoder as implementation
+
+        # Three different anchor sets, including two equal-capacity stages
+        # with independent widths and different spatial-bias settings.
+        model = deepcopy(self.model)
+        stages = model["encoder"]["stages"]
+        stages[0].update(depth=2, global_attention={"spatial_bias": False})
+        stages.insert(1, dict(tokens=16, channels=40, depth=1,
+                              neighbors=[4, 8], heads=5))
+        stages[2].update(depth=2, global_attention={"spatial_bias": False})
+        stages[3]["depth"] = 2
+        model["encoder"]["block"]["dropout"] = .1
+        model["encoder"]["block"]["global_attention"]["dropout"] = .1
+        model["encoder"]["drop_path_max"] = .15
+        model, _ = resolve_model_config(model, self.cfg["geometry"])
+        torch.manual_seed(16501)
+        stem, encoder = Stem(model), Encoder(model)
+        self.assertEqual(encoder._stage_attention_plans,
+                         ((3, True), (3, True), (2, False), (2, True)))
+        compute = dict(self.compute, geometry_message_chunk=5,
+                       attention_query_chunk=3, knn_query_chunk=7)
+        xyz0 = self.xyz.clone()
+        xyz0[0, 1] = xyz0[0, 0]
+        parameters = tuple(stem.parameters()) + tuple(encoder.parameters())
+        original = attention.prepare_attention_keys
+
+        for bf16, cp in ((False, False), (True, True)):
+            with self.subTest(bf16=bf16, checkpoint=cp):
+                results = []
+                for reuse in (False, True):
+                    stem.zero_grad(set_to_none=True)
+                    encoder.zero_grad(set_to_none=True)
+                    xyz = xyz0.detach().clone().requires_grad_()
+                    preparations, reads = [], []
+
+                    def prepare(positions, mask, **kwargs):
+                        layout = original(positions, mask, **kwargs)
+                        preparations.append((positions, mask, layout))
+                        return layout
+
+                    def observe(module, args, kwargs):
+                        reads.append((module, args[1], args[2], kwargs["key_layout"]))
+
+                    handles = [
+                        block.attention.register_forward_pre_hook(observe, with_kwargs=True)
+                        for stage in encoder.stages for block in stage.blocks]
+                    # The reference executes the actual original GRC-local
+                    # preparation at every read, including checkpoint replay.
+                    policy = (nullcontext() if reuse else
+                              patch.object(implementation._SharedEncoderAttention,
+                                           "layout_for", return_value=None))
+                    torch.manual_seed(16502)
+                    try:
+                        with (policy,
+                              patch.object(implementation, "prepare_attention_keys", prepare),
+                              patch.object(attention, "prepare_attention_keys", prepare)):
+                            with torch.autocast("cpu", dtype=torch.bfloat16, enabled=bf16):
+                                levels = encode_observation_levels(
+                                    stem, encoder, xyz, self.mask, sampling_seed=42,
+                                    grid_resolution=32, compute=compute, use_checkpoint=cp)
+                            self.assertEqual(len(preparations), 3 if reuse else 7)
+                            self.assertEqual(len(reads), 7)
+                            self.assertIs(levels[0].xyz, levels[1].xyz)
+                            self.assertIs(levels[0].mask, levels[1].mask)
+                            if reuse:
+                                a, b, c, d, e, f, g = (entry[3] for entry in reads)
+                                self.assertIs(a, b)
+                                self.assertIs(a.safe_keys, c.safe_keys)
+                                self.assertIs(a.has_key, c.has_key)
+                                self.assertIsNone(a.positions)
+                                self.assertIsNotNone(c.positions)
+                                self.assertIs(d, e)
+                                self.assertIsNone(d.positions)
+                                self.assertIs(f, g)
+                                self.assertIsNotNone(f.positions)
+                                self.assertIsNot(c.safe_keys, d.safe_keys)
+                                self.assertIsNot(d.safe_keys, f.safe_keys)
+                                for idx, level in zip((0, 1, 2), (levels[0], levels[2], levels[3])):
+                                    self.assertIs(preparations[idx][0], level.xyz)
+                                    self.assertIs(preparations[idx][1], level.mask)
+                            else:
+                                self.assertTrue(all(entry[3] is None for entry in reads))
+                            fwd_rng = torch.get_rng_state().clone()
+                            loss = sum((t.features.float() * torch.linspace(
+                                -.6, .7, t.features.numel()).reshape_as(t.features)).mean()
+                                       for t in levels)
+                            loss.backward()
+                            if reuse:
+                                self.assertEqual(len(preparations), 3)
+                                # Replay receives exactly the original
+                                # layout for that independent attention.
+                                by_module = {m: layout for m, _, _, layout in reads[:7]}
+                                self.assertTrue(all(layout is by_module[m]
+                                                    for m, _, _, layout in reads[7:]))
+                    finally:
+                        for h in handles:
+                            h.remove()
+                    self.assertTrue(torch.isfinite(xyz.grad).all())
+                    self.assertTrue((xyz.grad[~self.mask] == 0).all())
+                    for level in levels:
+                        self.assertTrue(torch.isfinite(level.features).all())
+                        self.assertTrue((level.features[~level.mask] == 0).all())
+                    results.append((tuple(t.features.detach() for t in levels),
+                                    xyz.grad.clone(),
+                                    tuple(None if p.grad is None else p.grad.clone()
+                                          for p in parameters),
+                                    fwd_rng, torch.get_rng_state().clone()))
+                old, new = results
+                for a, b in zip(old[0], new[0]):
+                    torch.testing.assert_close(a, b, rtol=0, atol=0)
+                torch.testing.assert_close(old[1], new[1], rtol=3e-3, atol=2e-5)
+                for a, b in zip(old[2], new[2]):
+                    self.assertEqual(a is None, b is None)
+                    if a is not None:
+                        self.assertTrue(torch.isfinite(b).all())
+                        torch.testing.assert_close(a, b, rtol=3e-3, atol=2e-5)
+                self.assertTrue(torch.equal(old[3], new[3]))
+                self.assertTrue(torch.equal(old[4], new[4]))
+
+    def test_encoder_attention_layout_live_coordinates_and_isolation(self):
+        from contextlib import nullcontext
+        from rgformer import attention, encoder as implementation
+        from rgformer.encoder import TokenSet
+
+        model = deepcopy(self.model)
+        block = model["encoder"]["block"]
+        block.update(local_conv_layers=0, attention_pre_conv_layers=0,
+                     attention_post_conv_layers=0, dropout=.1)
+        block["channel_attention"]["enabled"] = False
+        block["geometry_ema"]["enabled"] = False
+        block["global_attention"].update(spatial_bias=True, dropout=.1)
+        model["encoder"]["stages"] = [
+            dict(tokens=16, channels=32, depth=1, neighbors=[4], heads=4),
+            dict(tokens=16, channels=32, depth=1, neighbors=[4], heads=4,
+                 global_attention={"enabled": False}),
+            dict(tokens=16, channels=32, depth=1, neighbors=[4], heads=4)]
+        model["memory"].update(fine_source_stage=0, coarse_source_stage=-1)
+        model, _ = resolve_model_config(model, self.cfg["geometry"])
+        torch.manual_seed(16503)
+        encoder = Encoder(model)
+        self.assertEqual(encoder.stem_max_neighbors, 0)
+        mask = torch.arange(16)[None] < torch.tensor([[9], [0]])
+        xyz0 = torch.randn(2, 16, 3)
+        x0 = torch.randn(2, 16, 32)
+        xyz0[~mask] = float("nan")
+        x0[~mask] = float("nan")
+        indices = torch.arange(16).expand_as(mask).masked_fill(~mask, 0)
+        kwargs = dict(sampling_seed=42, grid_resolution=32,
+                      compute=dict(self.compute, attention_query_chunk=4),
+                      use_checkpoint=True)
+        original = attention.prepare_attention_keys
+
+        # Frozen learned weights still need live VJPs to the input
+        # features and coordinates across independent biased blocks.
+        encoder.requires_grad_(False)
+        results = []
+        for reuse in (False, True):
+            x = x0.detach().clone().requires_grad_()
+            xyz = xyz0.detach().clone().requires_grad_()
+            tokens = TokenSet(x, xyz, mask, indices, indices)
+            calls = []
+
+            def prepare(positions, valid, **kw):
+                layout = original(positions, valid, **kw)
+                calls.append(layout)
+                return layout
+
+            policy = (nullcontext() if reuse else
+                      patch.object(implementation._SharedEncoderAttention,
+                                   "layout_for", return_value=None))
+            torch.manual_seed(16504)
+            with (policy,
+                  patch.object(implementation, "prepare_attention_keys", prepare),
+                  patch.object(attention, "prepare_attention_keys", prepare)):
+                with torch.autocast("cpu", dtype=torch.bfloat16):
+                    out = encoder(tokens, None, **kwargs)[-1].features
+                self.assertEqual(len(calls), 1 if reuse else 2)
+                if reuse:
+                    self.assertTrue(calls[0].positions.requires_grad)
+                loss = (out.float() * torch.linspace(-.4, .8, out.numel()).reshape_as(out)).mean()
+                loss.backward()
+                if reuse:
+                    self.assertEqual(len(calls), 1)
+            for tensor in (out, x.grad, xyz.grad):
+                self.assertTrue(torch.isfinite(tensor).all())
+                self.assertTrue((tensor[~mask] == 0).all())
+            self.assertGreater(xyz.grad.abs().sum().item(), 0.)
+            self.assertTrue(all(p.grad is None for p in encoder.parameters()))
+            results.append((out.detach(), x.grad, xyz.grad, torch.get_rng_state().clone()))
+        torch.testing.assert_close(results[0][0], results[1][0], rtol=0, atol=0)
+        for a, b in zip(results[0][1:3], results[1][1:3]):
+            torch.testing.assert_close(a, b, rtol=2e-3, atol=2e-6)
+        self.assertTrue(torch.equal(results[0][3], results[1][3]))
+
+        # Repeated forwards, even with identical values, never retain an
+        # earlier sequence's layout or live coordinate graph.
+        encoder.eval()
+        with (torch.inference_mode(),
+              patch.object(implementation, "prepare_attention_keys",
+                           wraps=original) as shared):
+            encoder(TokenSet(x0, xyz0, mask, indices, indices), None, **kwargs)
+            encoder(TokenSet(x0.clone(), xyz0.clone(), mask.clone(), indices, indices),
+                    None, **kwargs)
+        self.assertEqual(shared.call_count, 2)
+        self.assertIsNot(shared.call_args_list[0].args[0], shared.call_args_list[1].args[0])
+
+        # One/no consumer retains the original independent/no-op path.
+        for users in (0, 1):
+            single = deepcopy(model)
+            single["encoder"]["stages"][-1]["global_attention"] = {"enabled": False}
+            single["encoder"]["stages"][0]["global_attention"] = {"enabled": bool(users)}
+            module = Encoder(single).eval()
+            with (torch.inference_mode(),
+                  patch.object(implementation, "prepare_attention_keys",
+                               side_effect=AssertionError("unexpected shared preparation")),
+                  patch.object(attention, "prepare_attention_keys", wraps=original) as local):
+                module(TokenSet(x0, xyz0, mask, indices, indices), None, **kwargs)
+            self.assertEqual(local.call_count, users)
+
     def test_disabled_and_gate_only(self):
         from rgformer.config import effective_encoder_stage
         cfg = effective_encoder_stage(self.model,0)
