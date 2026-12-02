@@ -1,6 +1,53 @@
-# RGFormer 施工证据 · v4.1.180 / EC-180
+# RGFormer 施工证据 · v4.1.181 / EC-181
 
-本文件记录现行施工证据及关键历史实测。EC-179 及更早记录保留；历史策略以各轮当时实现为准。
+本文件记录现行施工证据及关键历史实测。EC-180 及更早记录保留；历史策略以各轮当时实现为准。
+
+## EC-181 · GC/CGC 有限宽特征差的消息前向与解析反向范围保护
+
+**状态：** 生产缺陷整改完成；直接相关 CPU 功能回归通过。输入基线 v4.1.180 / Git `9c5f7e27d0a8b58b231ba957edd647c68002bcf4`，输入 ZIP SHA256 `c0f6527cbb15d36a85cc5ea58b4e6e354980d366881695e893891c4c91e2f757`。依据正式数学与既有 EC-93 fused 消息路径自主选题，在真实旧生产消息计算中复现前向与反向的有限范围缺陷；不将定向极端算例视为已证实的工业训练故障。
+
+### 缺陷与生产实现
+
+依据 DESIGN §3.2 / §3.5 / §8.3，EC-181 修复 GC/CGC 共用消息 `k*(v_j-v_i)+p` 中有限反号特征的 FP32 差先溢出、但真实消息或 VJP 仍可表示的缺陷。每个源点瓶颈 bank 只做一次 2**127 幅值风险判定；普通 bank/边保留原 FP32 addcmul。仅在有风险的块内筛选已溢出且中心、邻居、核和位置均有限的真实边，使用半尺度位移与两倍核进行原生 FP32 乘加；普通分支在乘加前隔离已选宽差，选中项使用原解析 feature/kernel/position VJP，避免反向中间溢出或 0*Inf。广播组、FP32/BF16 投影、独立尺度、mask、缓存、checkpoint、RNG、原动态权重路径、模型参数及正式配置/权重/数据契约不变。新增2项实际功能测试，21项定向 CPU 回归全部通过（12.152秒，0失败/错误/跳过）。目标 CUDA/FTZ、同步及实际资源与学习质量继续累计待验；不声称任意宽差精确舍入或实机加速。
+
+- 旧真实 `addcmul(p,k,n-c)`：存储 FP32 `c=-Fmax, n=Fmax, k=.25, p=-Fmax/4`，得到 Inf；有限数学参考和当前结果均为 `8.5070586659632215e37`。上游 `.25` 下旧核 VJP 为 Inf，新核 VJP 为 `1.7014117331926443e38`；feature VJP 为 `-.0625` / `.0625`，position VJP `.25`，均与独立参考一致。零核场景旧 `0*Inf` 产生 NaN，当前有限宽差路径恢复原位置项。
+- `rgformer/convolution.py`：增加源点 bank 风险判定 `_may_have_wide_message_difference`，FP32/BF16 精确阈值 2**127，不用每个普通块再次遍历边。GC 保留原 `_aggregate_chunk` 最后三个分块参数语义，风险 flag 随原 checkpoint 输入传递；CGC 同样在所有尺度和块共用一个判定。普通路径仍以 native addcmul 计算原已屏蔽差。
+- `_edge_message` 仅选中有限操作数的实际溢出差，先从普通 addcmul 中隔离这些差，避免其 backward 保存 Inf；以广播 view 收集异常项，每块最多65536行。`_WideEdgeMessage` 在 FP32 中计算 `(n*.5-c*.5)`、`2*k` 及 native addcmul，解析反向直接使用 `g*k`、`-(g*k)`、`(g*half_delta)*2`、`g`。避免例如冻结单位核且最大有限上游时，中间 `g*(2*k)` 溢出。高阶混合反向重建 live 端点差。一次索引写入新消息结果；普通边保持原 VJP，异常项经 live gather 和广播归约。真实非有限操作数不选中；无效边先屏蔽，不重新启用。
+- 不修改 DynamicEdgeMLP/EC-180、几何描述符、缓存预算、网络拓扑、权重/配置 schema、训练或生成策略；不引入 FP64 设备生产算术。半尺度差仍以 FP32 舍入，不是精确实数差或全域正确舍入保证；真实消息溢出、真实非有限和不可表示的逐边/归约梯度不伪造成有限值。大批异常项的总索引/图存储仍可能增长，65536仅限制每块收集/计算；不承诺资源或吞吐改善。
+
+### 实际功能证据
+
+- 新 `test_wide_message_finite_forward_and_native_derivatives` 使用独立 binary64 原公式和 VJP，涵盖正负宽差、零核、普通边、真实 Inf/NaN、NaN padding、拒绝的真实有限宽差、非连续输入、共享组/位置、强制小块、冻结单位核与最大上游、混合二阶导数及 FP32/BF16 阈值。
+- 新 `test_wide_message_real_gc_cgc_and_checkpoint` 以实际 GC/CGC 模块、原瓶颈投影、tanh kernel、径向/学习权重和完整输出投影，使用精确可表示的 ±2**127 特征及两个共享组，原分支产生非有限，现行 FP32/CPU BF16 各分块与非重入 checkpoint 输出、核/源特征 VJP 与独立参考一致；GC 包含真实 padding。其他极端参数冻结以隔离消息缺陷。
+- 环境：Linux / Python 3.13.5 / PyTorch 2.10.0+cpu；CUDA unavailable，OMP/MKL/OpenBLAS=1。最终同次21项定向 CPU 功能回归全部通过（12.152秒，0失败、0错误、0跳过，退出0）。初次扩展回归发现私有 chunk 尾部参数位置变化与 strided 测试构造错误，已修正后重新执行，未降低旧断言。解释器附带非项目 spreadsheet warmup warning 和 torch.jit deprecation warning 未影响最终 unittest。
+
+```text
+tests.geometry_convolution.TestConvolutions.test_wide_message_finite_forward_and_native_derivatives
+tests.geometry_convolution.TestConvolutions.test_wide_message_real_gc_cgc_and_checkpoint
+tests.geometry_convolution.TestConvolutions.test_fused_message_residual_reaches_real_gc_cgc_and_gradients
+tests.geometry_convolution.TestConvolutions.test_dynamic_affine_narrow_midpoint_sticky_rounding
+tests.geometry_convolution.TestConvolutions.test_dynamic_affine_wide_exponent_exact_rounding_and_mask
+tests.geometry_convolution.TestConvolutions.test_dynamic_affine_finite_cancellation_and_native_vjp
+tests.geometry_convolution.TestConvolutions.test_dynamic_affine_residual_reaches_real_gc_and_cgc
+tests.geometry_convolution.TestConvolutions.test_gc_forward_backward_direct
+tests.geometry_convolution.TestConvolutions.test_cgc_forward_backward_and_references
+tests.geometry_convolution.TestConvolutions.test_gc_rejected_edge_hidden_and_message_gradients
+tests.geometry_convolution.TestConvolutions.test_gc_padding_anchor_does_not_read_safe_index_feature
+tests.geometry_convolution.TestConvolutions.test_empty_neighborhood_and_invalid_padding
+tests.geometry_convolution.TestConvolutions.test_shared_groups_and_chunks
+tests.geometry_convolution.TestConvolutions.test_cpu_bf16
+tests.geometry_convolution.TestConvolutions.test_gc_descriptor_direct_construction_real_replay
+tests.geometry_convolution.TestConvolutions.test_gc_shared_masked_descriptor_real_forward_backward
+tests.geometry_convolution.TestConvolutions.test_cgc_saturated_distance_kernel_checkpoint_autocast
+tests.geometry_convolution.TestConvolutions.test_finite_large_gc_normalized_and_optional_mean
+tests.geometry_convolution.TestConvolutions.test_gc_owned_edge_mask_arithmetic_and_derivatives
+tests.observation_encoder.TestObservationHierarchy.test_gc_residual_chunk_checkpoint_matches_whole_residual
+tests.observation_encoder.TestObservationHierarchy.test_grc_static_chunk_replay_matches_residual_checkpoints
+```
+
+### 边界与累计待验
+
+保留 EC-01 至 EC-180 全部有效待验。目标 Windows/Python3.11/CUDA BF16、FTZ、索引/共享归约、额外源 bank 判定同步及异常工作区、真实工业数据学习和默认容量资源待集中验证；本轮未重跑全量 test_core、整模块 CLI 或真实训练。所有原技术/数据/施工规范、配置、人工联调材料及 Git 历史保持。详见 DEFERRED_VALIDATION.md。
 
 ## EC-180 · GC/CGC 动态权重首层选中抵消项的一次精确舍入
 

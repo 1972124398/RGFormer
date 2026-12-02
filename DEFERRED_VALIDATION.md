@@ -1,10 +1,10 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.180 / EC-180。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.181 / EC-181。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-本轮新增 EC-180 GC/CGC 动态权重首层选中抵消项的一次精确舍入及相关专项，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
+本轮新增 EC-181 GC/CGC 有限宽特征差的消息前向与解析反向范围保护及相关专项，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -1088,3 +1088,9 @@ py -3.11 diagnose.py infer --checkpoint model.pt --input scan.txt --timeout-seco
 - [ ] 目标 Windows/Python3.11/CUDA BF16：执行 `tests.geometry_convolution.TestConvolutions.test_dynamic_affine_narrow_midpoint_sticky_rounding`、`test_dynamic_affine_wide_exponent_exact_rounding_and_mask`、`test_dynamic_affine_finite_cancellation_and_native_vjp`、`test_dynamic_affine_residual_reaches_real_gc_and_cgc` 的实际设备等价场景及既有 GC/CGC、Encoder/GRC、Structure 回归。核查窄/宽指数有限投影项的正负中点、sticky、tie-to-even、次正规数与 FTZ、原候选/真实边隔离、整数位模式、原生 autocast、共享组与几何/偏置 VJP、checkpoint/RNG；不改变真实非有限传播或未选中的普通加法。CPU 16项通过不替代目标设备。
 - [ ] 正式 Stem、各观测 stage 和连续 Structure 的不同 B/G/Q/K/H 下实测原候选占比、全部已选候选改用精确整数求和后实际 scatter/carry、原工作块上限、总索引/临时存储、CUDA allocator 峰值、候选选择同步、完整训练/推理吞吐。删除原窄补偿和宽二次筛选不意味着实际加速；不将局部整数位模式与定向语料当作整网性能或工业学习证据。
 - [ ] EC-01 至 EC-179 全部历史有效待验继续保留；原 EC-179 宽分支验证中的窄/宽分流描述以 EC-180 现行实现为准。完整 test_core/整模块/CLI、真实 TensorBoard、第三方 PLY、目标 Windows/CUDA、真实工业数据、正常 EOS、P5 与默认容量资源/学习按 README §7 / DESIGN §11.2 最后统一验收。
+
+## EC-181 · GC/CGC 有限宽特征差的消息前向与解析反向范围保护
+
+- [ ] 目标 Windows/Python3.11/CUDA BF16：执行 `tests.geometry_convolution.TestConvolutions.test_wide_message_finite_forward_and_native_derivatives` 和 `test_wide_message_real_gc_cgc_and_checkpoint` 的实际设备分支；复测原 GC/CGC、Encoder/GRC、Structure 正式训练与推理。覆盖 FP32/BF16 2**127 临界探测、宽反号差、零核、有限与真实不可表示消息、宽上游、已屏蔽/半径拒绝/NaN padding、共享组、跨组/跨边梯度累加、连续/非连续输出、设备 FTZ、冻结与高阶反向、checkpoint/RNG。CPU 定向证据不能替代 CUDA。此路径不新增整个 GC/CGC 的 forward AD 支持承诺。
+- [ ] 正式 Stem/Fine/Coarse 与 Structure 各 B/G/Q/K/d：量测每次卷积新增的 bank 幅值判定及 CUDA 主机同步、罕见候选块的布尔 mask/索引和分块收集、索引写入/反向归约、实际峰值及吞吐。65536 限制每次异常项收集计算块，不限制该查询块内全部异常索引或保留的梯度路径总量。实际发生率、性能和工业学习待实测。半尺度差仍按 FP32 舍入，未对原特征投影、极端核 VJP 跨边归约或整个公式提供全域精确舍入保证。
+- [ ] EC-01 至 EC-180 所有历史有效待验继续保留；完整 test_core/整模块/CLI、真实 TensorBoard、第三方 PLY、目标 Windows/CUDA、真实工业数据、正常 EOS、P5 及默认容量资源/学习统一按 README §7 / DESIGN §11.2 最终验收。
