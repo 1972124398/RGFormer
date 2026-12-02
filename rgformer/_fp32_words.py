@@ -465,8 +465,21 @@ def _round_fp32_std_vjp(signed_sum, n, variance, token, grad_std, seed):
     denominator = _unsigned_radix_product(
         _unsigned_radix_product(n, n), variance)[:, :28]
 
+    result[ix] = _round_signed_std_ratio(numerator, denominator,
+                                         (hneg ^ cneg)[ix], seed[ix])
+    return result
+
+
+def _round_signed_std_ratio(numerator, denominator, negative, seed):
+    """Round a signed sqrt(numerator/denominator)/2 in minsub units.
+
+    Exact midpoint comparisons include subnormals and the overflow
+    threshold. The FP32 seed only accelerates the search; it never
+    decides the result.
+    """
     max_word, inf_word = 0x7f7fffff, 0x7f800000
-    estimate, _ = words(seed[ix])
+    estimate = (seed.resolve_neg().contiguous().view(torch.int32).to(torch.int64)
+                & 0x7fffffff)
     estimate = estimate.clamp_max(inf_word)
     lo = (estimate - 4).clamp_min(0)
     hi = (estimate + 4).clamp_max(inf_word)
@@ -487,9 +500,45 @@ def _round_fp32_std_vjp(signed_sum, n, variance, token, grad_std, seed):
         up = above(mid) & (lo < hi)
         hi = torch.where(up, hi, mid)
         lo = torch.where(up, mid + 1, lo)
-    negative = (hneg ^ cneg)[ix]
-    result[ix] = (lo | (negative.to(torch.int64) << 31)).to(torch.int32).view(torch.float32)
+    return (lo | (negative.to(torch.int64) << 31)).to(torch.int32).view(torch.float32)
+
+
+@torch.no_grad()
+def _round_fp32_std_jvp(sum_x, sum_d, squares, cross, count, seed):
+    """Exact selected population-std directional derivative.
+
+    With X,D in minsub units, V=n*sum(X^2)-sum(X)^2 and
+    C=n*sum(X*D)-sum(X)*sum(D), the derivative in minsub units is
+    C/(n*sqrt(V)). A constant primal row uses the zero subgradient.
+    All sums come from the actual stored operands, not from centered
+    or scaled float products. Squaring 2*C removes the irrational
+    denominator for a single nearest-even FP32 rounding.
+    """
+    signed_x, n, variance = _population_integer_moments(sum_x, squares, count)
+    magnitude_d, negative_d = _radix_magnitude(sum_d)
+    d = ((magnitude_d[:, :12] >> 25)
+         | ((magnitude_d[:, 1:13] & ((1 << 25) - 1)) << 5))
+    cross_magnitude, cross_negative = _radix_magnitude(cross)
+    nc = _unsigned_radix_product(n, cross_magnitude)
+    xd = _unsigned_radix_product(signed_x.abs(), d)
+    xd_negative = (signed_x < 0).any(-1) ^ negative_d
+    covariance, negative = _radix_magnitude(
+        torch.where(cross_negative[:, None], -nc, nc)
+        - torch.where(xd_negative[:, None], -xd, xd))
+    result = torch.zeros_like(seed)
+    ix = (variance.any(-1) & covariance.any(-1)).nonzero(as_tuple=True)[0]
+    if ix.numel() == 0:
+        return result
+    # For finite FP32 words and a legal int64 count, |C| has at most
+    # 682 bits. The 24-limb bank includes the doubling and signed carry.
+    twice = covariance[ix] * 2
+    _carry_product_digits(twice)
+    numerator = _unsigned_radix_product(twice, twice)
+    denominator = _unsigned_radix_product(
+        _unsigned_radix_product(n[ix], n[ix]), variance[ix])[:, :28]
+    result[ix] = _round_signed_std_ratio(numerator, denominator, negative[ix], seed[ix])
     return result
+
 
 
 @torch.no_grad()

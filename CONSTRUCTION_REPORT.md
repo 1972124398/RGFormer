@@ -1,4 +1,61 @@
-# RGFormer 施工证据 · v4.1.215 / EC-215
+# RGFormer 施工证据 · v4.1.216 / EC-216
+
+## EC-216 · 共享 FP32 特征池化稳定 JVP 与实际通道注意力
+
+**状态：** 生产源码施工完成，直接相关 CPU 功能专项通过，目标设备及其他累计验收待验证。输入 v4.1.215 / Git `8816321828ceeef2bff869f7fe434e6481bf9fcb`；输入 ZIP SHA256 `224e0d43b3b4c7522a5dda5442c09650921f7e7901e00809eddaad9a9ad646f1`。
+
+### 缺陷与生产实现
+
+依据 DESIGN §3.2–3.5、§4.2、§8.3 和既有施工约束，不改变网络设计。
+
+EC-216 自主选择 EC-215 明确保留的共享池化 forward AD 缺口。基线 v4.1.215 实测 `masked_mean`、`masked_mean_std`、`four_corner_mean` 在有反向图的实际 dual 调用均报 `NotImplementedError`；在 no_grad 下，对原始特征 [2,-2,0,0] 的全一方向，三种均值方向原返回0（正确值1）。`rgformer/components.py` 为 `_PooledMean` 与 `_PooledMeanStd` 补齐局部 JVP 和实际 dual 分流（含 no_grad），均值方向复用原 FP32 稳定归约、实际 count 和 D4 对角树；标准差方向先按解析式 `sum((x-mean)*dx)/(sqrt(n)*||x-mean||)` 在独立二进制方向工作单位内计算，异常行回读原始存储的特征及方向。`rgformer/_fp32_words.py` 复用原13/21-limb radix-2**30 累加及方差整数构造，流式精确累计 Sx、Sd、Qxx、Qxd，构造 `C=n*Qxd-Sx*Sd` 和 `V=n*Qxx-Sx**2`，用原 VJP 的有符号平方比 midpoint 搜索（抽为共享函数）对 `C/(n*sqrt(V))` 作一次 FP32 最近偶数舍入。真实常值、单 token 和全空行 std 方向为零；真实非有限不进整数恢复；NaN padding 从两银行隔离。通过 `_SelectedGradientValues` 保持活的解析混合导数图；普通前向及现有 VJP 算术、D4 语义、模型数学、配置、参数和权重 schema 保持，无新增 FP64 生产算子或持久状态。
+
+### 实际验证
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项功能专项与33项直接相关回归同次全部通过（35项，28.733秒，0失败、0错误、0跳过，退出码0）。独立 Python 整数 midpoint 参考核对实际存储 FP32/BF16 的宽幅混合方向、极小残差、正负次正规及 ties-to-even、原始方差低于 FP32 范围、有限最大值、真常值与全空；非连续分组、实际 mask 孔、强制跨行/term 分块、no_grad/带图/无反向图、GC 形状广播 count、D4 均值方向和普通解析方向均通过。独立 FP64 参考验证实际 mixed AD 依赖两原始银行。真实 ECA 与含 GELU 隐藏层 MLP ChannelAttention 从实际输入 dual 出发，四个 2**100 量级方向抵消后向另一特征通道传递真实 1/3（ECA）及 1/6（MLP）门控导数，FP32/BF16、no_grad、NaN padding 与全空样本均通过，正常训练反向有限。旧独立/联合 std VJP 的逐位测试、真实 CA/GC 门控、四角历史特征、Geometry EMA、既有 checkpoint 训练反向和 Encoder/双记忆/增量 Decoder CPU BF16、观测融合及共享激活 JVP 回归保持通过。CUDA 不可用；解释器启动时与项目无关的 spreadsheet runtime warmup 警告未影响 unittest 退出码。
+
+实际同次运行入口：
+
+- `tests.geometry_convolution.TestConvolutions.test_cpu_bf16`
+- `tests.geometry_convolution.TestComponents.test_saturated_mlp_ca_gate`
+- `tests.geometry_convolution.TestComponents.test_pooling_stable_forward_ad`
+- `tests.geometry_convolution.TestComponents.test_channel_attention_pooling_forward_ad`
+- `tests.geometry_convolution.TestComponents.test_pooling_independent_std_vjp_single_rounding`
+- `tests.geometry_convolution.TestComponents.test_mlp_ca_independent_std_vjp_reaches_real_gate`
+- `tests.geometry_convolution.TestComponents.test_pooling_joint_moment_vjp_single_rounding`
+- `tests.geometry_convolution.TestComponents.test_mlp_ca_joint_moment_vjp_reaches_real_gate`
+- `tests.geometry_convolution.TestComponents.test_pooling_std_exact_upper_and_tiny_rounding`
+- `tests.geometry_convolution.TestComponents.test_mlp_ca_finite_upper_std_reaches_real_gate`
+- `tests.geometry_convolution.TestComponents.test_pooling_std_wide_centered_gradient_recovery`
+- `tests.geometry_convolution.TestComponents.test_mlp_ca_wide_centered_gradient_reaches_real_gate`
+- `tests.geometry_convolution.TestComponents.test_pooling_exact_stored_mean_wide_span_and_rounding`
+- `tests.geometry_convolution.TestComponents.test_wide_span_mean_reaches_real_ca_and_gc`
+- `tests.geometry_convolution.TestComponents.test_pooling_preserves_signed_mean_and_std_center`
+- `tests.geometry_convolution.TestComponents.test_channel_attention_retains_cancelling_mean_in_learned_gate`
+- `tests.geometry_convolution.TestComponents.test_pooling_vjp_grouped_extreme_scales_and_padding`
+- `tests.geometry_convolution.TestComponents.test_pooling_std_retains_near_mean_mixed_sign_token`
+- `tests.geometry_convolution.TestComponents.test_mlp_ca_std_near_mean_gradient_checkpoint`
+- `tests.geometry_convolution.TestComponents.test_pooling_gc_mean_layout_and_higher_order`
+- `tests.geometry_convolution.TestComponents.test_eca_pooling_vjp_real_gate`
+- `tests.geometry_convolution.TestComponents.test_ca_nonfinite_padding_cannot_contaminate_gate_gradient`
+- `tests.geometry_convolution.TestComponents.test_ca_identity_padding_and_zero_variance`
+- `tests.incremental_decoder.TestDecoderMath.test_history_corner_mean_finite_and_d4_consistent`
+- `tests.incremental_decoder.TestDecoderMath.test_history_corner_signed_mean_reaches_real_history_projection`
+- `tests.incremental_decoder.TestDecoderMath.test_four_corner_mean_vjp_and_no_grad`
+- `tests.incremental_decoder.TestDecoderMath.test_history_corner_pool_real_geometry_gradient`
+- `tests.incremental_decoder.TestIncrementalIntegration.test_cpu_bf16`
+- `tests.observation_encoder.TestGeometryEMA.test_saturated_geometry_ema_gate`
+- `tests.observation_encoder.TestObservationPaddingIsolation.test_mlp_ca_and_geometry_ema_ignored_hidden_rows`
+- `tests.observation_encoder.TestObservationHierarchy.test_cpu_bf16`
+- `tests.dual_memory.TestObservationMemory.test_hidden_gelu_observation_memory_forward_ad`
+- `tests.dual_memory.TestDualMemoryIntegration.test_cpu_bf16`
+- `tests.geometry_convolution.TestComponents.test_shared_activation_stable_forward_ad`
+- `tests.dual_memory.TestObservationMemory.test_multilevel_observation_memory_full_forward_ad`
+
+### 边界及集中待验
+
+本轮自主范围为共享特征池化及真实 CA 的 `torch.autograd.forward_ad` 局部特征方向，非整网任意配置、坐标/离散采样索引、非重入 checkpoint forward AD、`torch.func.jvp` 或 vmap 的验收。其他自定义几何、GC 权重归一化、监督算子仍有局部 JVP 缺口，不宣称整网 forward AD 已支持。std JVP 的候选沿用现行二进制工作单位（绝对 frexp 指数阈值32、范围[-96,96]），并以32×FP32 epsilon 相对抵消、末端极小/上 binade、非有限中间结果或丢失 norm 为自主选择的保守触发；仅入选有限存储因子保证单次正确舍入，未选行维持 FP32 解析近似。不承诺任意极端高阶导数、已丢失 BF16/FTZ 位、极大实际 count 下原 FP32 均值 count 近似或跨模块累计恢复；真实非有限沿解析传播。JVP 增加方向工作银行、候选 nonzero、整数累加和 midpoint 搜索（设备同步可能）；65536项分块是局部工作预算而非全局内存上限，无 dual 路径新增公开 unpack_dual 查询，不声称加速。目标 Windows/Python3.11/CUDA FP32/BF16、FTZ、存储字、整数 scatter/reduction、实际方向与设备资源、正式容量与长序列吞吐及真实数据学习统一待验。未重跑全量 test_core/CLI、完整训练、真实 TensorBoard、第三方 PLY、正常 EOS/P5；EC-01 至 EC-215 全部历史有效待验（含 EC-200 未完成扩展28项回归）继续保留，不要求用户逐轮分散验证。
+
 
 ## EC-215 · 共享稳定激活函数的局部 JVP 与默认 GELU 观测融合
 

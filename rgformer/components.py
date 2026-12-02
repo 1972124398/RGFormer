@@ -18,7 +18,7 @@ from ._fp32_words import (_mantissa_product_parts, _two_sum, add_words, sum_word
                           _accumulate_fp32_mean_terms, _round_fp32_mean_digits,
                           _normalized_fp32_radix, _round_fp32_population_std,
                           _population_integer_moments, _round_fp32_joint_moment_vjp,
-                          _round_fp32_std_vjp)
+                          _round_fp32_std_vjp, _round_fp32_std_jvp)
 
 
 def fp32(x: torch.Tensor):
@@ -2055,12 +2055,16 @@ def _scaled_mean(values: torch.Tensor, count: torch.Tensor, *,
 
 
 class _PooledMean(torch.autograd.Function):
-    """Numerically scaled forward, analytic mean VJP in the input units."""
+    """Numerically scaled forward, analytic mean VJP and JVP in input units."""
 
     @staticmethod
     def forward(ctx, values, count, opposite_pairs, rescale):
         ctx.save_for_backward(count)
+        ctx.save_for_forward(count)
         ctx.input_shape = values.shape
+        ctx.opposite_pairs = opposite_pairs
+        ctx.rescale = rescale
+        ctx.set_materialize_grads(False)
         if rescale:
             return _scaled_mean(values, count, opposite_pairs=opposite_pairs)
         return _mean_in_units_forward(values, count, opposite_pairs)
@@ -2068,18 +2072,31 @@ class _PooledMean(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output):
         (count,) = ctx.saved_tensors
+        if grad_output is None:
+            return None, None, None, None
         with fp32(grad_output):
             # Count is static geometry/mask metadata. Neither numerical
             # units, candidate selection nor low words enter the Jacobian.
             grad = (grad_output / count).unsqueeze(-2).expand(ctx.input_shape)
             return grad, None, None, None
 
+    @staticmethod
+    def jvp(ctx, dvalues, _dcount, _dpairs, _drescale):
+        if dvalues is None:
+            return None
+        (count,) = ctx.saved_tensors
+        with fp32(dvalues):
+            # The mean is linear in the input, not in its numerical
+            # scale or discrete count. Apply the same stable reduction
+            # to the actual tangent and retain its analytic reverse graph.
+            return _PooledMean.apply(dvalues, count, ctx.opposite_pairs, ctx.rescale)
+
 
 def _mean_in_units(values, count):
     # The moment path is already scaled. During higher-order backward
     # recomputation it needs the true linear mean derivative, not the
     # derivative of frexp, indexed repair, or rounding-error arithmetic.
-    if torch.is_grad_enabled() and values.requires_grad:
+    if _activation_needs_analytic_ad(values):
         return _PooledMean.apply(values, count, False, False)
     return _mean_in_units_forward(values, count, False)
 
@@ -2087,7 +2104,7 @@ def _mean_in_units(values, count):
 def _stable_mean(values, count, *, opposite_pairs=False):
     with fp32(values):
         safe = values.float()
-        if torch.is_grad_enabled() and safe.requires_grad:
+        if _activation_needs_analytic_ad(safe):
             return _PooledMean.apply(safe, count, opposite_pairs, True)
         return _scaled_mean(safe, count, opposite_pairs=opposite_pairs)
 
@@ -2523,6 +2540,95 @@ def _scaled_token_moments(safe, mask, count, *, repair_std=True):
     return mean, std, centered, length, units
 
 
+@torch.no_grad()
+def _std_direction_repairs(safe, tangent, mask, candidates, seed):
+    """Stream the selected original feature/tangent rows into exact moments.
+
+    The 13-limb sums and 21-limb product banks share the existing bounded
+    token workspace. One result per channel is recovered, not an expanded
+    Jacobian or per-token rounded derivative. Invalid tokens are already
+    zero on both banks. Genuine nonfinite rows retain the analytic path.
+    """
+    selected = candidates.reshape(-1).nonzero(as_tuple=True)[0]
+    if selected.numel() == 0:
+        return None, None
+    bank = safe.transpose(-2, -1)
+    directions = tangent.transpose(-2, -1)
+    shape, width = bank.shape[:-1], bank.shape[-1]
+    counts = mask.sum(-1, dtype=torch.int64).clamp_min(1)
+    row_chunk = max(1, min(_MEAN_REPAIR_ITEMS // width,
+                           _MEAN_REPAIR_ITEMS // 48))
+    output_indices, output_values = [], []
+    for start in range(0, selected.numel(), row_chunk):
+        flat = selected[start:start + row_chunk]
+        ix = torch.unravel_index(flat, shape)
+        rows = flat.numel()
+        sums = bank.new_zeros((rows, 13), dtype=torch.int64)
+        dsums = torch.zeros_like(sums)
+        squares = bank.new_zeros((rows, 21), dtype=torch.int64)
+        cross = torch.zeros_like(squares)
+        finite = torch.ones(rows, dtype=torch.bool, device=bank.device)
+        term_chunk = max(1, _MEAN_REPAIR_ITEMS // rows)
+        for k in range(0, width, term_chunk):
+            if k:
+                for digits in (sums, dsums, squares, cross):
+                    _carry_product_digits(digits)
+            sel = ix + (slice(k, min(k + term_chunk, width)),)
+            x, d = bank[sel], directions[sel]
+            good = torch.isfinite(x) & torch.isfinite(d)
+            finite &= good.all(-1)
+            x, d = x.masked_fill(~good, 0.), d.masked_fill(~good, 0.)
+            _accumulate_fp32_mean_terms(sums, x)
+            _accumulate_fp32_mean_terms(dsums, d)
+            _accumulate_fp32_products(squares, x, x)
+            _accumulate_fp32_products(cross, x, d)
+        keep = finite.nonzero(as_tuple=True)[0]
+        if keep.numel() == 0:
+            continue
+        dest = tuple(i[keep] for i in ix)
+        values = _round_fp32_std_jvp(
+            sums[keep], dsums[keep], squares[keep], cross[keep],
+            counts[dest[0]], seed[dest])
+        output_indices.append(flat[keep])
+        output_values.append(values)
+    if not output_indices:
+        return None, None
+    return torch.cat(output_indices), torch.cat(output_values)
+
+
+def _std_direction(safe, tangent, mask, count, centered, length, scale):
+    """Population std JVP, using the same analytic direction as the VJP.
+
+    Work in independent binary tangent units to avoid overflow in the
+    contraction. For extreme scales, cancellation, tiny/upper results or
+    a lost norm, reconstruct the exact covariance numerator from original
+    stored features and directions. Value-only repair retains the live
+    analytic mixed-derivative graph, as in the existing VJP.
+    """
+    tangent = zero_invalid(tangent, mask)
+    zero = length == 0
+    coeff = (centered / length.masked_fill(zero, 1).unsqueeze(-2)
+             ).masked_fill(zero.unsqueeze(-2), 0.) / count.sqrt().unsqueeze(-2)
+    units = _reduction_scale(tangent)
+    terms = coeff * (tangent / units)
+    total = terms.sum(dim=-2)
+    result = total * units.squeeze(-2)
+    with torch.no_grad():
+        info = torch.finfo(torch.float32)
+        absolute = terms.abs().sum(dim=-2)
+        active = _stored_fp32_nonzero(tangent.resolve_neg()).any(dim=-2)
+        candidates = active & (
+            (scale.squeeze(-2) != 1.) | (units.squeeze(-2) != 1.)
+            | (total.abs() <= absolute * (32 * info.eps))
+            | (result.abs() <= 2 * info.tiny) | (result.abs() >= 2.**127)
+            | ~torch.isfinite(result) | ~torch.isfinite(absolute) | zero)
+        indices, values = _std_direction_repairs(
+            safe, tangent, mask, candidates, result)
+    if indices is not None:
+        result = _SelectedGradientValues.apply(result, indices, values)
+    return result
+
+
 class _PooledMeanStd(torch.autograd.Function):
     """FP32 population moments without scale arithmetic in their VJP.
 
@@ -2538,6 +2644,7 @@ class _PooledMeanStd(torch.autograd.Function):
     def forward(ctx, safe, mask, count):
         mean, std, centered, length, scale = _scaled_token_moments(safe, mask, count)
         ctx.save_for_backward(safe, mask, count, centered, length, scale)
+        ctx.save_for_forward(safe, mask, count, centered, length, scale)
         ctx.set_materialize_grads(False)
         return mean, std
 
@@ -2587,9 +2694,29 @@ class _PooledMeanStd(torch.autograd.Function):
                         grad.transpose(-2, -1), indices, values).transpose(-2, -1)
             return (None if grad is None else zero_invalid(grad, mask)), None, None
 
+    @staticmethod
+    def jvp(ctx, dsafe, _dmask, _dcount):
+        if dsafe is None:
+            return None, None
+        safe, mask, count, centered, length, scale = ctx.saved_tensors
+        with fp32(safe):
+            dsafe = zero_invalid(dsafe, mask)
+            mean = _PooledMean.apply(dsafe, count, False, True)
+            # Recompute the live centered direction only for mixed AD.
+            # In no_grad use the already saved forward numerical units.
+            if torch.is_grad_enabled():
+                _, _, centered, length, scale = _scaled_token_moments(
+                    safe, mask, count, repair_std=False)
+            std = _std_direction(safe, dsafe, mask, count, centered, length, scale)
+            return mean, std
+
 
 def masked_mean_std(x: torch.Tensor, mask: torch.Tensor):
-    """FP32 valid-token mean and population std; zero std has zero gradient.
+    """FP32 valid-token mean and population std with analytic VJP/JVP.
+
+    True constant rows use the zero std subgradient. Forward directions
+    use the linear mean and centered covariance contraction, including
+    exact selected stored-factor recovery before final FP32 rounding.
 
     Forward retains signed mean tails in safe numerical units, translating clustered rows
     by a real token only when every valid subtraction is exact. Broad
@@ -2608,7 +2735,7 @@ def masked_mean_std(x: torch.Tensor, mask: torch.Tensor):
     with fp32(x):
         safe = zero_invalid(x.float(), mask)
         count = _token_count(x, mask)
-        if torch.is_grad_enabled() and safe.requires_grad:
+        if _activation_needs_analytic_ad(safe):
             return _PooledMeanStd.apply(safe, mask, count)
         mean, std, _, _, _ = _scaled_token_moments(safe, mask, count)
         return mean, std

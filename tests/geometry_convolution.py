@@ -9456,6 +9456,226 @@ class TestComponents(unittest.TestCase):
         self.assertTrue(torch.isfinite(x.grad).all())
 
 
+
+    def test_pooling_stable_forward_ad(self):
+        """Stable linear mean and exact selected covariance JVP, with live AD."""
+        import struct
+        from torch.autograd import forward_ad
+
+        def std_reference_bits(row, direction):
+            # Independent Python-integer midpoint comparison, no production
+            # radix limbs or floating variance/dot product.
+            def integer(v):
+                return int(Fraction.from_float(float(v)) * (1 << 149))
+
+            x, d = list(map(integer, row)), list(map(integer, direction))
+            n = len(x)
+            sx, sd = sum(x), sum(d)
+            variance = n * sum(v*v for v in x) - sx*sx
+            covariance = n * sum(a*b for a, b in zip(x, d)) - sx*sd
+            if not variance or not covariance:
+                return 0
+            numerator = (2*covariance)**2
+            lo, hi = 0, 0x7f800000
+            while lo < hi:
+                mid = (lo+hi)//2
+                a = struct.unpack("<f", struct.pack("<I", mid))[0]
+                b = (2.**128 if mid == 0x7f7fffff else
+                     struct.unpack("<f", struct.pack("<I", mid+1))[0])
+                threshold = (n*(integer(a)+integer(b)))**2 * variance
+                if numerator > threshold or (numerator == threshold and mid & 1):
+                    lo = mid+1
+                else:
+                    hi = mid
+            return lo-(1 << 31) if covariance < 0 else lo
+
+        a, t, u = 2.**100, 2.**-100, 2.**-149
+        high = torch.finfo(torch.float32).max
+        cases = [
+            ([a,-a,1.,-1.], [a,a,1.,-1.]),    # covariance lost in wide products
+            ([1.,-1.,1.,-1.], [a,a,t,0.]),   # tiny residual after cancellation
+            ([1.,-1.,1.,-1.], [a,a,0.,t]),   # negative residual
+            ([-1.,1.], [0.,u]),             # exact half-minsub (even zero)
+            ([-1.,1.], [0.,3*u]),           # exact odd/even midpoint
+            ([-1.,1.], [0.,-5*u]),          # negative midpoint
+            ([u,0.], [2.,0.]),             # primal variance below FP32 range
+            ([high,-high], [high,-high]),   # finite upper endpoint
+            ([a,a,a], [a,-a,t]),            # true constant, nonzero mean tail
+            ([0.,-0.,0.], [1.,2.,3.]),
+            ([2.], [t]),                    # singleton
+            ([], []),                       # all padding
+        ]
+        # Distinct channels, both signs, non-contiguous group layout, and
+        # a hole in the valid mask. FP32 bits are compared after exact
+        # midpoint search; BF16 is tested from its actual stored operands.
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            for dtype in ([torch.float32,torch.bfloat16] if device=="cpu" or
+                          torch.cuda.is_bf16_supported() else [torch.float32]):
+                width = 6
+                bank = torch.full((len(cases),2,1,width),float("nan"),dtype=dtype)
+                direction = torch.full_like(bank,float("nan"))
+                mask = torch.zeros(len(cases),width,dtype=torch.bool)
+                em = torch.zeros(len(cases),2,1,dtype=torch.int32)
+                es = torch.zeros_like(em)
+                for i,(row,delta) in enumerate(cases):
+                    # The FP32 maximum is not finite when stored in BF16.
+                    if dtype == torch.bfloat16 and i == 7:
+                        row,delta = [2.**127,-2.**127],[2.**127,-2.**127]
+                    cols = [0]+list(range(2,len(row)+1)) if row else []
+                    mask[i,cols] = True
+                    for g,sign in enumerate((1.,-1.)):
+                        bank[i,g,0,cols] = torch.tensor(row,dtype=dtype)
+                        direction[i,g,0,cols] = torch.tensor(
+                            [sign*v for v in delta],dtype=dtype)
+                        xs = bank[i,g,0,cols].tolist()
+                        ds = direction[i,g,0,cols].tolist()
+                        em[i,g,0] = _rational_reference_bits(
+                            sum(Fraction.from_float(v) for v in ds)/max(1,len(ds)))
+                        es[i,g,0] = std_reference_bits(xs,ds)
+                x = bank.to(device).transpose(-2,-1)
+                d = direction.to(device).transpose(-2,-1)
+                valid = mask.to(device)
+                expected = masked_mean_std(x,valid)
+                # Force multiple row AND token blocks (four accumulators).
+                with patch("rgformer.components._MEAN_REPAIR_ITEMS", 5):
+                    for reverse, grad_mode in ((True,True),(False,True),(False,False)):
+                        with torch.set_grad_enabled(grad_mode), forward_ad.dual_level():
+                            dual = forward_ad.make_dual(x.detach().requires_grad_(reverse),d)
+                            m,s = masked_mean_std(dual,valid)
+                            p_m, dm = forward_ad.unpack_dual(m)
+                            p_s, ds = forward_ad.unpack_dual(s)
+                            mean_only = forward_ad.unpack_dual(masked_mean(dual,valid)).tangent
+                        torch.testing.assert_close(p_m,expected[0],rtol=0.,atol=0.)
+                        torch.testing.assert_close(p_s,expected[1],rtol=0.,atol=0.)
+                        self.assertTrue(torch.equal(dm.cpu().contiguous().view(torch.int32),em))
+                        self.assertTrue(torch.equal(mean_only,dm))
+                        # True zero subgradients may have either zero sign.
+                        bits = ds.cpu().contiguous().view(torch.int32)
+                        self.assertTrue(torch.equal(bits[es!=0],es[es!=0]))
+                        self.assertEqual(ds.cpu()[es==0].count_nonzero().item(),0)
+
+        # GC supplies an already-masked rank-five bank and a broadcast count
+        # rather than a token mask. Its direction still uses the actual
+        # count, not the padded neighbor width.
+        x = torch.zeros(1,2,3,4,2)
+        d = torch.tensor([a,t,-a,0.]).reshape(1,1,1,4,1).expand_as(x)
+        count = torch.full((1,1,3,1),3.)
+        with torch.no_grad(),forward_ad.dual_level():
+            mean = zero_masked_mean(forward_ad.make_dual(x,d),count)
+            dm = forward_ad.unpack_dual(mean).tangent
+        torch.testing.assert_close(dm,torch.full_like(dm,t/3),rtol=0.,atol=0.)
+
+        # Well-conditioned std contraction (not an exceptional row)
+        # agrees with the direct population formula.
+        x = torch.tensor([[[1.,-2.],[3.,1.],[6.,4.]]],requires_grad=True)
+        d = torch.tensor([[[.5,2.],[1.,-.5],[3.,-1.]]])
+        valid = torch.ones(1,3,dtype=torch.bool)
+        with forward_ad.dual_level():
+            m,s = masked_mean_std(forward_ad.make_dual(x,d),valid)
+            dm,ds = (forward_ad.unpack_dual(v).tangent for v in (m,s))
+        xc = x.detach().double()-x.detach().double().mean(-2,keepdim=True)
+        ref = (xc*d.double()).mean(-2)/xc.square().mean(-2).sqrt()
+        torch.testing.assert_close(dm,d.double().mean(-2).float())
+        torch.testing.assert_close(ds,ref.float())
+
+        # D4 mean follows the same opposite-pair ordering on the direction.
+        x = torch.zeros(1,4,1)
+        d = torch.tensor([a,t,-a,0.]).reshape_as(x)
+        for flip,shift in itertools.product((False,True),range(4)):
+            delta = (d.flip(-2) if flip else d).roll(shift,-2)
+            with torch.no_grad(), forward_ad.dual_level():
+                y = four_corner_mean(forward_ad.make_dual(x,delta))
+                self.assertEqual(forward_ad.unpack_dual(y).tangent.item(),2.**-102)
+
+        # Exact correction is value-only: reverse-over-forward derivatives
+        # of a zero covariance still see both original live input banks.
+        x = torch.tensor([[[-1.],[0.],[1.]]],requires_grad=True)
+        d = torch.tensor([[[1.],[0.],[1.]]],requires_grad=True)
+        valid = torch.ones(1,3,dtype=torch.bool)
+        with forward_ad.dual_level():
+            m,s = masked_mean_std(forward_ad.make_dual(x,d),valid)
+            dm = forward_ad.unpack_dual(m).tangent
+            ds = forward_ad.unpack_dual(s).tangent
+        self.assertEqual(ds.item(),0.)
+        dx,dd = torch.autograd.grad((dm+ds).sum(),(x,d))
+        rx = x.detach().double().requires_grad_()
+        rd = d.detach().double().requires_grad_()
+        center = rx-rx.mean(-2,keepdim=True)
+        ref = rd.mean(-2)+(center*rd).mean(-2)/center.square().mean(-2).sqrt()
+        gx,gd = torch.autograd.grad(ref.sum(),(rx,rd))
+        torch.testing.assert_close(dx,gx.float())
+        torch.testing.assert_close(dd,gd.float())
+
+        # Real nonfinite values must not be reinterpreted by integer words.
+        x = torch.tensor([[[float("inf")],[1.]],[[1.],[-1.]],
+                          [[float("nan")],[float("nan")]]])
+        d = torch.tensor([[[1.],[1.]],[[float("inf")],[1.]],
+                          [[float("nan")],[float("nan")]]])
+        valid = torch.tensor([[True,True],[True,True],[False,False]])
+        with torch.no_grad(),forward_ad.dual_level():
+            m,s = masked_mean_std(forward_ad.make_dual(x,d),valid)
+            dm,ds = (forward_ad.unpack_dual(y).tangent for y in (m,s))
+        self.assertFalse(torch.isfinite(ds[:2]).any())
+        self.assertTrue(torch.isinf(dm[1]))
+        self.assertEqual(dm[2].item(),0.)
+        self.assertEqual(ds[2].item(),0.)
+
+    def test_channel_attention_pooling_forward_ad(self):
+        """Actual ECA and hidden GELU MLP-CA consume the recovered direction."""
+        from torch.autograd import forward_ad
+
+        cfg = deepcopy(DEFAULT_CONFIG["model"]["encoder"]["block"]["channel_attention"])
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            for dtype in ([torch.float32,torch.bfloat16] if device=="cpu" or
+                          torch.cuda.is_bf16_supported() else [torch.float32]):
+                for kind in ("eca","mlp"):
+                    ca = ChannelAttention(2,{**cfg,"enabled":True,"type":kind,
+                                            "kernel_size":3,"hidden_dims":[4],
+                                            "activation":"gelu"}).to(device)
+                    with torch.no_grad():
+                        for param in ca.parameters():
+                            param.zero_()
+                        if kind=="eca":
+                            ca.conv.weight[0,0,0] = 1.
+                        else:
+                            ca.mlp.first.weight[0,2] = .5
+                            ca.mlp.first.bias[0] = -.5
+                            ca.mlp.last.weight[1,0] = 2.
+                    # The shared mean and std of channel zero both have a
+                    # 1/3 derivative, only visible after cancelling four
+                    # very large stored directions. Channel one has no
+                    # direct input direction, so its JVP isolates the gate.
+                    a = 2.**100
+                    bank = [[1.,2.],[-1.,2.],[1.,2.],[-1.,2.],[1.,2.],[-1.,2.],
+                            [float("nan")]*2]
+                    delta = [[a,0.],[a,0.],[-a,0.],[-a,0.],[2.,0.],[0.,0.],
+                             [float("nan")]*2]
+                    x = torch.tensor([bank,[[float("nan")]*2]*7],
+                                     device=device,dtype=dtype).requires_grad_()
+                    d = torch.tensor([delta,[[float("nan")]*2]*7],
+                                     device=device,dtype=dtype)
+                    valid = torch.tensor([[True]*6+[False],[False]*7],device=device)
+                    with torch.autocast(device,dtype=torch.bfloat16,enabled=dtype==torch.bfloat16):
+                        expected = ca(x,valid)
+                        for grad_mode in (True,False):
+                            with torch.set_grad_enabled(grad_mode),forward_ad.dual_level():
+                                out = ca(forward_ad.make_dual(x,d),valid)
+                                primal,jvp = forward_ad.unpack_dual(out)
+                            torch.testing.assert_close(primal,expected,rtol=0.,atol=0.)
+                            # ECA slope: 2 * x1 * sigmoid'(0) = 1.
+                            # MLP slope: .5 * GELU'(0) * 2 = .5.
+                            ref = 1./(3 if kind=="eca" else 6)
+                            torch.testing.assert_close(
+                                jvp[0,:6,1],torch.full_like(jvp[0,:6,1],ref),
+                                rtol=.015 if dtype==torch.bfloat16 else 2e-6,atol=0.)
+                            self.assertEqual(jvp[~valid].count_nonzero().item(),0)
+                            self.assertTrue(torch.isfinite(jvp).all())
+                    expected[0,:6,1].sum().backward()
+                    self.assertTrue(torch.isfinite(x.grad).all())
+                    self.assertEqual(x.grad[~valid].count_nonzero().item(),0)
+                    self.assertTrue(all(torch.isfinite(param.grad).all()
+                                        for param in ca.parameters()))
+
     def test_pooling_independent_std_vjp_single_rounding(self):
         import struct
         from torch.utils.checkpoint import checkpoint
