@@ -1,0 +1,77 @@
+"""Geometry EMA for observation GC and structure CGC (DESIGN §3.3).
+
+A convolution factory builds the correct per-group geometry operator.
+Both paths share one geometry object; no learned tensors or pooled
+statistics are retained across calls. Independent group parameters are
+registered separately; pooling and gating remain batched over groups.
+"""
+from __future__ import annotations
+
+import torch
+from torch import nn
+
+from .components import (MLP, fp32, fp32_softmax, fp32_weighted_sum,
+                         learned_gate_sigmoid, masked_mean, zero_invalid)
+
+
+class GeometryEMA(nn.Module):
+    def __init__(self, dim: int, groups: int, cfg: dict, conv_factory):
+        super().__init__()
+        self.enabled = cfg["enabled"]
+        self.groups = groups
+        if groups < 1 or dim % groups:
+            raise ValueError("EMA groups must divide residual channels")
+        self.group_dim = dim // groups
+        if not self.enabled:
+            return
+        self.shared = cfg["share_group_weights"]
+        banks = 1 if self.shared else groups
+        self.pointwise = nn.ModuleList(
+            MLP(self.group_dim, cfg["pointwise_hidden_dims"], self.group_dim)
+            for _ in range(banks))
+        self.geometry = nn.ModuleList(nn.ModuleList(
+            conv_factory(self.group_dim) for _ in range(cfg["geometry_conv_layers"]))
+            for _ in range(banks))
+        self.gate_scale = nn.Parameter(torch.full((groups,), float(cfg["gate_scale_init"])))
+        self.gate_bias = nn.Parameter(torch.full((groups,), float(cfg["gate_bias_init"])))
+        self.out = nn.Linear(dim, dim)
+
+    @staticmethod
+    def _convolve(x, layers, geometry, message_chunk):
+        for layer in layers:
+            x = layer(x, geometry, message_chunk=message_chunk)
+        return x
+
+    def forward(self, x, mask, geometry, *, message_chunk: int):
+        if not self.enabled:
+            return x
+        b, m, c = x.shape
+        grouped = zero_invalid(x, mask).reshape(b, m, self.groups, self.group_dim).transpose(1, 2)
+        if self.shared:
+            a = self.pointwise[0](grouped, valid=mask[:, None, :])
+            z = self._convolve(grouped, self.geometry[0], geometry, message_chunk)
+        else:
+            a = torch.stack([layer(grouped[:, g], valid=mask)
+                             for g, layer in enumerate(self.pointwise)], dim=1)
+            z = torch.stack([self._convolve(grouped[:, g], layers, geometry, message_chunk)
+                             for g, layers in enumerate(self.geometry)], dim=1)
+        with fp32(x):
+            a = zero_invalid(a.float(), mask)
+            z = zero_invalid(z.float(), mask)
+            a_pool = fp32_softmax(masked_mean(a, mask), dim=-1)
+            z_pool = fp32_softmax(masked_mean(z, mask), dim=-1)
+            # Pool probabilities are shared across all real tokens of a
+            # group. Treat channels as the item axis and tokens as the
+            # feature axis, so the shared reduction also computes the
+            # probability VJP across tokens without expanding probabilities
+            # to [B,G,M,C/G]. Preserve the two original cross-branch dots.
+            score = (fp32_weighted_sum(a_pool, z.transpose(-2, -1)) +
+                     fp32_weighted_sum(z_pool, a.transpose(-2, -1)))
+            gate = learned_gate_sigmoid(score * self.gate_scale.float()[None, :, None] +
+                                        self.gate_bias.float()[None, :, None])[..., None]
+            # The two branch coefficients are the actual stored gate and
+            # its complement. Use the same stable FP32 reduction as GC/CGC
+            # and observation fusion, including a valid zero coefficient.
+            fused = fp32_weighted_sum(torch.cat((1.0 - gate, gate), dim=-1),
+                                      torch.stack((a, z), dim=-2))
+        return zero_invalid(self.out(fused.transpose(1, 2).reshape(b, m, c)), mask)

@@ -1,0 +1,781 @@
+import math
+import unittest
+
+import torch
+
+from rgformer.geometry import (
+    Plate, D4_PERMUTATIONS, rotation_6d_to_matrix, positive_size, size_initial_bias,
+    parameterize_plate, midplane_corners, solid_corners, stack_plates, take_plates,
+    local_to_world, world_to_local, history_geometry, geometry_is_finite,
+    require_finite_predictions, spatial_norm,
+)
+
+
+def _stored_axis_rotation_reference(raw):
+    """Independent FP64 cross reference at the DESIGN's represented FP32 axes.
+
+    The raw-to-unit FP32 rounding is deliberately not changed: test the
+    cross determinant and its fallback, not a different precision policy.
+    Derivatives of the two input normalizations use the analytical FP64
+    normalized-vector expression evaluated at the original raw coordinates.
+    """
+    a, b = raw[..., :3], raw[..., 3:]
+
+    def unit32(x, fallback):
+        d = x.abs().amax(-1, keepdim=True).clamp_min(1e-6)
+        y = x / d
+        small = y.norm(dim=-1, keepdim=True) < 1e-6 / d
+        safe = torch.where(small, fallback, y)
+        return safe / safe.norm(dim=-1, keepdim=True), small
+
+    def unit64(x):
+        return x / x.norm(dim=-1, keepdim=True)
+
+    with torch.no_grad():
+        x_axis = torch.zeros_like(a)
+        x_axis[..., 0] = 1
+        u32, a_small = unit32(a, x_axis)
+        axis = torch.nn.functional.one_hot(u32.abs().argmin(-1), 3).float()
+        b32, b_small = unit32(b, axis)
+        q = torch.cross(u32.double(), b32.double(), dim=-1)
+        # Retain the specified FP32 vector_norm and strict threshold.
+        parallel = q.float().norm(dim=-1, keepdim=True) < 1e-6
+
+    ua = unit64(torch.where(a_small, x_axis.double(), a.double()))
+    ub = unit64(torch.where(b_small, axis.double(), b.double()))
+    u = ua + (u32.double() - ua).detach()
+    bhat = ub + (b32.double() - ub).detach()
+    bhat = torch.where(parallel, axis.double(), bhat)
+    n0 = unit64(torch.cross(u, bhat, dim=-1))
+    v = unit64(torch.cross(n0, u, dim=-1))
+    return (torch.stack((u, v, torch.cross(u, v, dim=-1)), -1),
+            parallel.squeeze(-1), u32, b32, q)
+
+
+def _near_collinear_rotation_cases():
+    # Real represented raw 6D vectors near the strict threshold, including
+    # the two opposite kinds of incorrect old fallback decisions.
+    raw = torch.tensor([
+        [-0.9614366292953491, -0.13522200286388397, 0.23948845267295837,
+         -0.96143639087677, -0.1352221816778183, 0.23948940634727478],
+        [0.8043416142463684, 0.5319147706031799, 0.2647665739059448,
+         0.8043420910835266, 0.5319138765335083, 0.2647668421268463],
+    ], dtype=torch.float32)
+    return torch.cat((raw, -raw, torch.tensor([
+        [1., 0., 0., 1., 0., 0.], [0., 0., 0., 0., 0., 0.]])), dim=0)
+
+
+class TestPlateGeometry(unittest.TestCase):
+    def assert_rotation(self, r):
+        self.assertEqual(r.dtype,torch.float32)
+        self.assertTrue(torch.isfinite(r).all())
+        eye=torch.eye(3).expand_as(r)
+        torch.testing.assert_close(r.transpose(-1,-2)@r,eye,rtol=1e-5,atol=1e-5)
+        torch.testing.assert_close(torch.linalg.det(r),torch.ones(r.shape[:-2]),rtol=1e-5,atol=1e-5)
+
+    def test_spatial_norm_scaled_fp32_and_gradients(self):
+        # Independent float64 reference; the final norms are FP32-representable
+        # even when the unscaled FP32 sum of squares is not.
+        x = torch.tensor([[0., 0., 0.], [1e-30, -2e-30, 2e-30],
+                          [1e20, -2e20, 2e20], [3., 4., 0.]],
+                         dtype=torch.float32, requires_grad=True)
+        ref = x.detach().double().requires_grad_()
+        expected = torch.linalg.vector_norm(ref, dim=-1)
+        expected.sum().backward()
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            actual = spatial_norm(x)
+        self.assertEqual(actual.dtype, torch.float32)
+        torch.testing.assert_close(actual, expected.float(), rtol=2e-6, atol=0.)
+        actual.sum().backward()
+        torch.testing.assert_close(x.grad, ref.grad.float(), rtol=2e-6, atol=2e-7)
+        self.assertEqual(spatial_norm(x, keepdim=True).shape, (4, 1))
+        bad = torch.tensor([[float("nan"), 0., 0.],
+                            [float("inf"), 0., 0.], [3e38, 3e38, 0.]])
+        self.assertTrue((~torch.isfinite(spatial_norm(bad))).all())
+
+    def test_spatial_norm_vjp_keeps_representable_gradients(self):
+        x = torch.tensor([[[3e-25, 4e-25, 0.], [3e25, -4e25, 0.],
+                           [0., 0., 0.], [1., -1., 1.]],
+                          [[1e-20, -2e-20, 3e-20], [-3e20, 4e20, 0.],
+                           [4e-40, -3e-40, 0.], [-2., 3., 4.]]],
+                         dtype=torch.float32, requires_grad=True)
+        upstream = torch.tensor([[[1e-25], [1e25], [1.], [-.75]],
+                                 [[-1e-20], [1e20], [1e-10], [2.]]],
+                                dtype=torch.float32)
+        # Compute a separate double-precision mathematical reference,
+        # including the chosen zero subgradient, on the represented input.
+        ref = x.detach().double().requires_grad_()
+        expected = torch.linalg.vector_norm(ref, dim=-1, keepdim=True)
+        expected.backward(upstream.double())
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            actual = spatial_norm(x, keepdim=True)
+        self.assertEqual(actual.dtype, torch.float32)
+        torch.testing.assert_close(actual, expected.float(), rtol=2e-6, atol=0.)
+        actual.backward(upstream)
+        self.assertTrue(torch.isfinite(x.grad).all())
+        torch.testing.assert_close(x.grad, ref.grad.float(), rtol=3e-6, atol=0.)
+        self.assertEqual(x.grad[0, 2].count_nonzero().item(), 0)
+        with torch.no_grad():
+            torch.testing.assert_close(spatial_norm(x), actual.squeeze(-1),
+                                       rtol=0., atol=0.)
+
+    def test_spatial_norm_vjp_recovers_tiny_direction_components(self):
+        # The direction x_i / ||x|| may be smaller than the least FP32
+        # subnormal although the *final* upstream-weighted gradient is not.
+        # Compare the actual shared kernel against a separate FP64 norm.
+        info = torch.finfo(torch.float32)
+        unit = torch.nextafter(torch.tensor(0.), torch.tensor(1.)).item()
+        x = torch.tensor([
+            [[1e30, 1e-30, -2e-30], [1e20, 1e-20, 2e-24],
+             [info.max, unit, -unit], [1e-5, unit, -unit]],
+            [[-1e-30, 1e-10, unit], [1e-20, 0., 0.],
+             [0., 0., 0.], [.3, -.4, .8]],
+        ], requires_grad=True)
+        g = torch.tensor([[[1e30], [-1e20], [info.max], [1e30]],
+                          [[0.], [-1.], [1.], [.7]]])
+        ref = x.detach().double().requires_grad_()
+        expected = torch.linalg.vector_norm(ref, dim=-1, keepdim=True)
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            actual = spatial_norm(x, keepdim=True)
+        with torch.no_grad():
+            torch.testing.assert_close(actual, spatial_norm(x, keepdim=True),
+                                       rtol=0., atol=0.)
+        torch.testing.assert_close(actual, expected.float(), rtol=2e-6, atol=0.)
+        expected_grad, = torch.autograd.grad(expected, ref, g.double())
+        actual_grad, = torch.autograd.grad(actual, x, g)
+        torch.testing.assert_close(actual_grad, expected_grad.float(),
+                                   rtol=3e-6, atol=0.)
+        self.assertEqual(actual_grad[0, 2, 1].item(), unit)
+        self.assertEqual(actual_grad[0, 2, 2].item(), -unit)
+        self.assertEqual(actual_grad[1, 0].count_nonzero().item(), 0)
+        self.assertEqual(actual_grad[1, 2].count_nonzero().item(), 0)
+
+    def test_spatial_norm_tiny_direction_mixed_nonfinite_rows(self):
+        # A genuinely invalid input must remain visible; inactive fallback
+        # arithmetic must not affect other rows or the zero convention.
+        x = torch.tensor([[1e30, -1e-30, 0.],
+                          [float("nan"), 0., 0.],
+                          [float("inf"), 1., 0.],
+                          [0., 0., 0.]], requires_grad=True)
+        g = torch.tensor([-1e30, 1., 1., 1.])
+        distance = spatial_norm(x)
+        self.assertTrue((~torch.isfinite(distance[1:3])).all())
+        grad, = torch.autograd.grad(distance, x, g)
+        torch.testing.assert_close(grad[0], torch.tensor([-1e30, 1e-30, 0.]),
+                                   rtol=2e-6, atol=0.)
+        self.assertTrue((~torch.isfinite(grad[1:3])).any(dim=-1).all())
+        torch.testing.assert_close(grad[3], torch.zeros(3), rtol=0., atol=0.)
+
+    def test_continuous_geometry_tiny_direction_reference_gradient(self):
+        from rgformer.neighborhood import ContinuousGeometry
+
+        # Actual CGC continuous references and descriptor, not a replacement
+        # neighborhood. Only one directed distance receives a gradient.
+        refs = torch.tensor([[[0., 0., 0.], [1e30, 1e-30, -2e-30]]],
+                            requires_grad=True)
+        geometry = ContinuousGeometry(refs)
+        delta, distance = geometry.raw_edges(0, 1)
+        eta = geometry.descriptor(delta, distance, 1.)
+        g = torch.zeros_like(eta)
+        g[0, 0, 1, 3] = 1e30
+        actual, = torch.autograd.grad(eta, refs, g)
+        ref = refs.detach().double().requires_grad_()
+        d = torch.linalg.vector_norm(ref[:, 1] - ref[:, 0], dim=-1)
+        expected, = torch.autograd.grad(d, ref, torch.tensor([1e30]).double())
+        torch.testing.assert_close(actual, expected.float(), rtol=3e-6, atol=0.)
+        self.assertTrue((actual[0, 1, 1:] != 0).all())
+
+    def test_spatial_norm_higher_order_ordinary_nonzero_reference(self):
+        x = torch.tensor([[.3, -.4, .8], [1., 1., -1.]], requires_grad=True)
+        ref = x.detach().double().requires_grad_()
+        g = torch.tensor([.7, -1.2])
+        direction = torch.tensor([[.4, .2, -.1], [-.2, .9, .6]])
+        actual, = torch.autograd.grad(spatial_norm(x), x, g, create_graph=True)
+        expected, = torch.autograd.grad(torch.linalg.vector_norm(ref, dim=-1),
+                                        ref, g.double(), create_graph=True)
+        hess_vec, = torch.autograd.grad((actual * direction).sum(), x)
+        expected_hess_vec, = torch.autograd.grad((expected * direction.double()).sum(), ref)
+        torch.testing.assert_close(actual, expected.float(), rtol=2e-6, atol=2e-7)
+        torch.testing.assert_close(hess_vec, expected_hess_vec.float(), rtol=3e-6, atol=2e-7)
+
+    def test_rotation_6d_and_fallback(self):
+        x=torch.tensor([[1.,0,0,0,1,0],[0,1,0,0,0,1],
+                        [0,0,0,0,0,0],[1e-20,0,0,1,0,0],
+                        [1,0,0,1,1e-8,0],[1e30,1e30,0,0,1e30,1e30]])
+        r=rotation_6d_to_matrix(x)
+        self.assert_rotation(r)
+        torch.testing.assert_close(r[0],torch.eye(3))
+        torch.testing.assert_close(r[1],torch.tensor([[0.,0,1],[1,0,0],[0,1,0]]))
+        torch.testing.assert_close(r[2],torch.eye(3))
+        torch.testing.assert_close(r[4],torch.eye(3))
+
+    def test_nondegenerate_gradient(self):
+        # Gradients are compared to a separate standard Gram-Schmidt reference.
+        x=torch.tensor([[.6,-.3,.7,.1,1.1,-.5],[.3,.7,.2,-.5,.2,.9]],requires_grad=True)
+        weights=torch.arange(18,dtype=torch.float32).reshape(2,3,3)/13
+        r=rotation_6d_to_matrix(x)
+        grad,=torch.autograd.grad((r*weights).sum(),x)
+        y=x.detach().clone().requires_grad_()
+        a,b=y[:,:3],y[:,3:]
+        u=a/torch.linalg.vector_norm(a,dim=-1,keepdim=True)
+        v=b-(b*u).sum(-1,keepdim=True)*u
+        v=v/torch.linalg.vector_norm(v,dim=-1,keepdim=True)
+        ref=torch.stack((u,v,torch.cross(u,v,dim=-1)),-1)
+        refgrad,=torch.autograd.grad((ref*weights).sum(),y)
+        torch.testing.assert_close(r,ref,rtol=1e-5,atol=2e-6)
+        torch.testing.assert_close(grad,refgrad,rtol=1e-4,atol=3e-6)
+
+    def test_rotation_cross_retains_near_collinear_fallback(self):
+        from rgformer.geometry import _rotation_cross
+
+        # Exercise actual parameterization for a substantial set of
+        # ordinary-scale near-parallel inputs, not just the private operator.
+        gen = torch.Generator().manual_seed(7101)
+        a = torch.randn(16384, 3, generator=gen)
+        a = a / a.norm(dim=-1, keepdim=True)
+        d = torch.randn(a.shape, generator=gen)
+        d = d - (d * a).sum(-1, keepdim=True) * a
+        d = d / d.norm(dim=-1, keepdim=True)
+        b = a + d * (0.90 + 0.2 * torch.rand((len(a), 1), generator=gen)) * 1e-6
+        raw = torch.cat((torch.cat((a, b), -1), _near_collinear_rotation_cases()))
+        expected, parallel, u32, b32, q = _stored_axis_rotation_reference(raw)
+        actual_q = _rotation_cross(u32, b32)
+        torch.testing.assert_close(actual_q, q.float(), rtol=2e-7, atol=1e-13)
+        torch.testing.assert_close(actual_q.norm(dim=-1) < 1e-6, parallel)
+        self.assertTrue(parallel[:len(a)].any())
+        self.assertTrue((~parallel[:len(a)]).any())
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            actual = rotation_6d_to_matrix(raw)
+        self.assert_rotation(actual)
+        torch.testing.assert_close(actual, expected.float(), rtol=4e-6, atol=6e-7)
+        torch.testing.assert_close(actual, rotation_6d_to_matrix(raw), rtol=0., atol=0.)
+
+    def test_rotation_cross_vjp_and_near_collinear_corners_checkpoint(self):
+        from rgformer.geometry import _rotation_cross
+        from torch.utils.checkpoint import checkpoint
+
+        cases = _near_collinear_rotation_cases()
+        # Directly exercise the production bilinear VJP, including a near
+        # radial upstream, its exact-zero self cross, and wide finite
+        # upstream scaling. FP64 products fit exactly for FP32 operands.
+        _, _, u32, b32, _ = _stored_axis_rotation_reference(cases[:4])
+        left = u32.clone().requires_grad_()
+        right = b32.clone().requires_grad_()
+        scales = torch.tensor([1., -1., 2.**100, -2.**-100])[:, None]
+        upstream = u32 * scales
+        actual = _rotation_cross(left, right)
+        da, db = torch.autograd.grad(actual, (left, right), upstream)
+        expected_da = torch.cross(right.detach().double(), upstream.double(), dim=-1)
+        expected_db = torch.cross(upstream.double(), left.detach().double(), dim=-1)
+        torch.testing.assert_close(da, expected_da.float(), rtol=2e-7, atol=0.)
+        torch.testing.assert_close(db, expected_db.float(), rtol=0., atol=0.)
+        self.assertEqual(db.count_nonzero().item(), 0)
+
+        bad_a = torch.tensor([[float("nan"), 1., 0.],
+                              [float("inf"), 1., 0.], [0., 0., 1.]])
+        bad_b = torch.tensor([[0., 0., 1.], [0., 0., 1.], [0., 0., 1.]])
+        torch.testing.assert_close(_rotation_cross(bad_a, bad_b),
+                                   torch.cross(bad_a, bad_b, dim=-1),
+                                   equal_nan=True, rtol=0., atol=0.)
+
+        # Real 12D predicted plates, positive sizes and relative corners.
+        base = torch.cat((torch.zeros(len(cases), 3), cases,
+                          torch.tensor([.4, .1, -2.]).expand(len(cases), 3)), -1)
+        weights = torch.randn(len(cases), 4, 3,
+                              generator=torch.Generator().manual_seed(7102))
+        signs = torch.tensor([[-1., -1.], [1., -1.],
+                              [1., 1.], [-1., 1.]], dtype=torch.float64)
+        ref_raw = base.clone().requires_grad_()
+        ref_rotation, parallel, _, _, _ = _stored_axis_rotation_reference(ref_raw[:, 3:9])
+        ref_sizes = torch.nn.functional.softplus(ref_raw[:, 9:11].double()) + 1e-6
+        ref_corners = ((signs[None] * ref_sizes[:, None] * .5)
+                       @ ref_rotation[..., :2].transpose(-1, -2))
+        ref_grad, = torch.autograd.grad(ref_corners, ref_raw, weights.double())
+
+        def corners_fn(raw):
+            return midplane_corners(parameterize_plate(raw, 1e-6), relative=True)
+
+        for amp in (False, True):
+            for recompute in (False, True):
+                with self.subTest(bf16=amp, checkpoint=recompute):
+                    raw = base.clone().requires_grad_()
+                    with torch.autocast("cpu", dtype=torch.bfloat16, enabled=amp):
+                        corners = (checkpoint(corners_fn, raw, use_reentrant=False)
+                                   if recompute else corners_fn(raw))
+                    grad, = torch.autograd.grad(corners, raw, weights)
+                    self.assertEqual(corners.dtype, torch.float32)
+                    self.assertTrue(torch.isfinite(grad).all())
+                    torch.testing.assert_close(corners, ref_corners.float(),
+                                               rtol=4e-6, atol=5e-7)
+                    torch.testing.assert_close(grad, ref_grad,
+                                               rtol=4e-5, atol=4e-6)
+                    # The true fallback disconnects the raw b branch;
+                    # the nearby valid rotation retains its actual gradient.
+                    self.assertEqual(grad[parallel, 6:9].count_nonzero().item(), 0)
+                    self.assertTrue((grad[:4, 6:9][~parallel[:4]].norm(dim=-1) > 0).all())
+                    with torch.no_grad():
+                        torch.testing.assert_close(corners, corners_fn(raw), rtol=0., atol=0.)
+
+    def test_rotation_unitize_near_radial_determinants(self):
+        # Ordinary represented raw vectors and an upstream just one ULP
+        # away from radial. The old mantissa products could round to the
+        # same value, erasing the tangent even before exponent restoration.
+        gen = torch.Generator().manual_seed(7201)
+        a = torch.rand(8192, 3, generator=gen) * 1.5 + .25
+        g = torch.nextafter(a, torch.full_like(a, float("inf")))
+        b = torch.tensor([0., 0., 1.]).expand_as(a)
+        raw = torch.cat((a, b), -1).requires_grad_()
+        matrix = rotation_6d_to_matrix(raw)
+        actual, = torch.autograd.grad(matrix[..., 0], raw, g)
+
+        def reference(a, g):
+            # Products of represented FP32 inputs are exact in FP64.
+            # Use pair determinants, not a radial dot subtraction.
+            aa, gg = a.double(), g.double()
+            return ((aa[:, None, :] * (gg[:, :, None] * aa[:, None, :]
+                     - aa[:, :, None] * gg[:, None, :])).sum(-1)
+                    / aa.norm(dim=-1, keepdim=True)**3).float()
+
+        expected = reference(a, g)
+        self.assertTrue(torch.isfinite(actual).all())
+        self.assertTrue(((expected == 0) | (actual[:, :3] != 0)).all())
+        torch.testing.assert_close(actual[:, :3], expected, rtol=3e-5, atol=1e-14)
+        self.assertEqual(actual[:, 3:].count_nonzero().item(), 0)
+
+        # Exponent alignment must happen before physical products:
+        # the wide row's products overflow FP32 and the small row's
+        # products are subnormal, yet their final tangents are representable.
+        aa = a[:1].expand(6, 3).clone()
+        gg = g[:1].expand_as(aa).clone()
+        aa *= torch.tensor([1., -1., 2.**100, 2.**-18, 1., 1.])[:, None]
+        gg *= torch.tensor([1., 1., -2.**100, 2.**-120, 1., 1.])[:, None]
+        aa[4, 1] *= -1
+        gg[4, 1] *= -1
+        gg[5] = aa[5]  # exact radial: zero, not a fabricated residual
+        raw = torch.cat((aa, torch.tensor([0., 0., 1.]).expand_as(aa)), -1)
+        raw.requires_grad_()
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            matrix = rotation_6d_to_matrix(raw)
+        actual, = torch.autograd.grad(matrix[..., 0], raw, gg)
+        expected = reference(aa, gg)
+        self.assert_rotation(matrix)
+        self.assertTrue(torch.isfinite(actual).all())
+        torch.testing.assert_close(actual[:, :3], expected, rtol=5e-6,
+                                   atol=0.)
+        self.assertEqual(actual[-1].count_nonzero().item(), 0)
+        self.assertEqual(actual[:, 3:].count_nonzero().item(), 0)
+        self.assertTrue((expected[:5].abs().sum(-1) > 0).all())
+        with torch.no_grad():
+            torch.testing.assert_close(matrix, rotation_6d_to_matrix(raw),
+                                       rtol=0., atol=0.)
+
+    def test_rotation_unitize_near_radial_history_corner_checkpoint(self):
+        from torch.utils.checkpoint import checkpoint
+
+        # The first cyclic history edge is L*u. Use the actual size
+        # parameterization with an exactly representable unit length,
+        # and the same near-radial upstream that previously gave zero
+        # on all three raw a coordinates.
+        a = torch.tensor([1.4369550943374634, .4667697846889496,
+                          .6345815658569336])
+        g = torch.nextafter(a, torch.full_like(a, float("inf")))
+        length_raw = size_initial_bias(torch.tensor(1.), 1e-6)
+        self.assertEqual(positive_size(length_raw, 1e-6).item(), 1.)
+        base = torch.cat((torch.zeros(3), a, torch.tensor([0., 0., 1.]),
+                          length_raw.reshape(1), torch.tensor([.1, -2.])))[None]
+        aa, gg = a.double(), g.double()
+        expected = ((aa[None, :] * (gg[:, None] * aa[None, :]
+                     - aa[:, None] * gg[None, :])).sum(-1) / aa.norm()**3).float()
+        self.assertTrue((expected != 0).all())
+
+        def history_edge(raw):
+            _, corners = history_geometry(parameterize_plate(raw, 1e-6))
+            return corners[:, 1] - corners[:, 0]
+
+        for amp in (False, True):
+            for recompute in (False, True):
+                with self.subTest(bf16=amp, checkpoint=recompute):
+                    raw = base.clone().requires_grad_()
+                    with torch.autocast("cpu", dtype=torch.bfloat16, enabled=amp):
+                        edge = (checkpoint(history_edge, raw, use_reentrant=False)
+                                if recompute else history_edge(raw))
+                    grad, = torch.autograd.grad(edge, raw, g[None])
+                    self.assertEqual(edge.dtype, torch.float32)
+                    self.assertTrue(torch.isfinite(grad).all())
+                    torch.testing.assert_close(grad[0, 3:6], expected,
+                                               rtol=5e-6, atol=0.)
+                    self.assertEqual(grad[0, :3].count_nonzero().item(), 0)
+                    self.assertEqual(grad[0, 6:9].count_nonzero().item(), 0)
+                    self.assertEqual(grad[0, 10:].count_nonzero().item(), 0)
+                    self.assertGreater(grad[0, 9].item(), 0.)
+                    with torch.no_grad():
+                        torch.testing.assert_close(edge, history_edge(raw),
+                                                   rtol=0., atol=0.)
+
+        # Compensated near lanes also participate in ordinary mixed
+        # second derivatives. Differentiate the actual u VJP with
+        # respect to the upstream, where the analytical Jacobian is
+        # independent of the numerical determinant selection.
+        raw = base.clone().requires_grad_()
+        upstream = g[None].clone().requires_grad_()
+        u = rotation_6d_to_matrix(raw[:, 3:9])[..., 0]
+        vjp, = torch.autograd.grad(u, raw, upstream, create_graph=True)
+        direction = torch.tensor([[.2, -.3, .4]])
+        mixed, = torch.autograd.grad(vjp[:, 3:6], upstream, direction)
+        unit = aa / aa.norm()
+        expected_mixed = ((direction.double() -
+                           (direction.double()*unit).sum(-1, keepdim=True)*unit)
+                          / aa.norm())
+        torch.testing.assert_close(mixed, expected_mixed.float(),
+                                   rtol=5e-6, atol=2e-7)
+
+    def test_rotation_unitize_retains_extreme_tangent_components(self):
+        # Actual 6D parameterization, not a substitute normalization.
+        # Some transverse forward components round to zero; their
+        # contribution to the upstream-weighted tangent can remain finite.
+        unit = torch.nextafter(torch.tensor(0.), torch.tensor(1.)).item()
+        a = torch.tensor([[1e20, 1e-27, 0.],
+                          [1e30, 1e-20, 0.],
+                          [-1e20, -1e-27, unit],
+                          [1e-5, 1e-15, 0.],
+                          [1., 1., 0.],
+                          [1e30, 1e30, 0.],
+                          [1e30, 1e30, 1e30],
+                          [0., 0., 0.]])
+        g = torch.tensor([[0., 1e38, 0.],
+                          [0., 1e38, 0.],
+                          [0., -1e38, 0.],
+                          [1e38, 0., 0.],
+                          [3e38, -3e38, 0.],
+                          [3e38, -3e38, 0.],
+                          [1e-10, 2e-10, 3e-10],
+                          [1., 2., 3.]])
+        b = torch.tensor([0., 0., 1.]).expand_as(a)
+        raw = torch.cat((a, b), -1).requires_grad_()
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            matrix = rotation_6d_to_matrix(raw)
+        self.assert_rotation(matrix)
+        with torch.no_grad():
+            torch.testing.assert_close(matrix, rotation_6d_to_matrix(raw),
+                                       rtol=0., atol=0.)
+            d = a.abs().amax(dim=-1, keepdim=True).clamp_min(1e-6)
+            y = a / d
+            safe = torch.where(y.norm(dim=-1, keepdim=True) < 1e-6 / d,
+                               torch.tensor([1., 0., 0.]), y)
+            torch.testing.assert_close(matrix[..., 0],
+                                       safe / safe.norm(dim=-1, keepdim=True),
+                                       rtol=0., atol=0.)
+            # Independent FP64 pairwise expression, rather than a dot
+            # subtraction that could itself lose a tiny tangent term.
+            aa, gg = a[:-1].double(), g[:-1].double()
+            terms = aa[:, None, :] * (gg[:, :, None] * aa[:, None, :]
+                                      - aa[:, :, None] * gg[:, None, :])
+            expected = terms.sum(-1) / aa.norm(dim=-1, keepdim=True)**3
+        actual, = torch.autograd.grad(matrix[..., 0], raw, g)
+        self.assertTrue(torch.isfinite(actual).all())
+        torch.testing.assert_close(actual[:-1, :3], expected.float(),
+                                   rtol=3e-6, atol=0.)
+        self.assertNotEqual(actual[0, 0].item(), 0.)
+        self.assertNotEqual(actual[1, 0].item(), 0.)
+        self.assertEqual(actual[-1].count_nonzero().item(), 0)
+        self.assertEqual(actual[:, 3:].count_nonzero().item(), 0)
+
+    def test_rotation_unitize_hessian_and_invalid_rows(self):
+        # All four unitizations participate, including a tied maximum and
+        # zero components. Compare against independent Gram-Schmidt.
+        raw = torch.tensor([[[.6, -.3, .7, .1, 1.1, -.5],
+                             [1., 0., 0., 0., 1., 0.]],
+                            [[.7, .7, .2, -.5, .2, .9],
+                             [0., 1., 0., 0., 0., 1.]]],
+                           requires_grad=True)
+        ref = raw.detach().double().requires_grad_()
+        a, b = ref[..., :3], ref[..., 3:]
+        u = a / a.norm(dim=-1, keepdim=True)
+        v = b - (b*u).sum(-1, keepdim=True)*u
+        v = v / v.norm(dim=-1, keepdim=True)
+        expected = torch.stack((u, v, torch.cross(u, v, dim=-1)), -1)
+        g = torch.arange(36, dtype=torch.float32).reshape(2,2,3,3)/29
+        direction = torch.arange(24, dtype=torch.float32).reshape(2,2,6)/23
+        actual = rotation_6d_to_matrix(raw)
+        vjp, = torch.autograd.grad(actual, raw, g, create_graph=True)
+        ref_vjp, = torch.autograd.grad(expected, ref, g.double(), create_graph=True)
+        second, = torch.autograd.grad(vjp, raw, direction)
+        ref_second, = torch.autograd.grad(ref_vjp, ref, direction.double())
+        torch.testing.assert_close(actual, expected.float(), rtol=2e-6, atol=2e-7)
+        torch.testing.assert_close(vjp, ref_vjp.float(), rtol=5e-6, atol=5e-7)
+        torch.testing.assert_close(second, ref_second.float(), rtol=1e-5, atol=2e-6)
+
+        bad = torch.tensor([[1., 0., 0., 0., 1., 0.],
+                            [float("nan"), 0., 0., 0., 1., 0.],
+                            [float("inf"), 1., 0., 0., 1., 0.],
+                            [0., 0., 0., 1., 0., 0.],
+                            [1., 0., 0., 1., 1e-9, 0.],
+                            [1., 0., 0., 0., 1., 0.]],
+                           requires_grad=True)
+        matrix = rotation_6d_to_matrix(bad)
+        upstream = torch.zeros_like(matrix)
+        upstream[:, 1, 0] = 2.
+        upstream[-1, 1, 0] = float("inf")
+        grad, = torch.autograd.grad(matrix, bad, upstream)
+        torch.testing.assert_close(grad[0], torch.tensor([0., 2., 0., 0., 0., 0.]),
+                                   rtol=0., atol=0.)
+        self.assertTrue((~torch.isfinite(matrix[1:3])).any(dim=(-1, -2)).all())
+        self.assertTrue((~torch.isfinite(grad[1:3])).any(dim=-1).all())
+        self.assertTrue((~torch.isfinite(grad[-1])).any())
+        self.assertEqual(grad[3, :3].count_nonzero().item(), 0)
+        self.assertEqual(grad[4, 3:].count_nonzero().item(), 0)
+        torch.testing.assert_close(matrix[3:5], torch.eye(3).expand(2,3,3),
+                                   rtol=0., atol=0.)
+
+    def test_rotation_tiny_tangent_through_plate_corners_checkpoint(self):
+        from torch.utils.checkpoint import checkpoint
+
+        def edge(raw):
+            plate = parameterize_plate(raw, 1e-6)
+            corners = midplane_corners(plate, relative=True)
+            return corners[:, 1] - corners[:, 0]
+
+        for amp in (False, True):
+            for recompute in (False, True):
+                with self.subTest(bf16=amp, checkpoint=recompute):
+                    raw = torch.tensor([[0., 0., 0., 1e20, 1e-27, 0.,
+                                         0., 1., 0., 1.8, .6, -2.]],
+                                       requires_grad=True)
+                    with torch.autocast("cpu", dtype=torch.bfloat16, enabled=amp):
+                        value = (checkpoint(edge, raw, use_reentrant=False)
+                                 if recompute else edge(raw))
+                    g = torch.tensor([[0., 5e37, 0.]])
+                    grad, = torch.autograd.grad(value, raw, g)
+                    # The actual cyclic corner difference equals L*u.
+                    aa = raw.detach()[0, 3:6].double()
+                    length = positive_size(raw.detach()[0, 9], 1e-6).double()
+                    gg = g[0].double() * length
+                    expected = (aa[None, :] * (gg[:, None]*aa[None, :]
+                                                - aa[:, None]*gg[None, :])).sum(-1)
+                    expected = expected / aa.norm()**3
+                    self.assertTrue(torch.isfinite(grad).all())
+                    self.assertNotEqual(grad[0, 3].item(), 0.)
+                    torch.testing.assert_close(grad[0, 3:6], expected.float(),
+                                               rtol=3e-6, atol=0.)
+                    self.assertEqual(grad[0, :3].count_nonzero().item(), 0)
+                    self.assertEqual(grad[0, 6:].count_nonzero().item(), 0)
+                    with torch.no_grad():
+                        torch.testing.assert_close(value, edge(raw), rtol=0., atol=0.)
+
+    def test_size_floor_and_bias(self):
+        floor=1e-6
+        x=torch.tensor([.6,.3,.02,1e-10,1e4])
+        bias=size_initial_bias(x,floor)
+        torch.testing.assert_close(positive_size(bias,floor),(x-floor).clamp_min(floor)+floor,rtol=1e-5,atol=1e-7)
+        with self.assertRaises(ValueError):
+            positive_size(torch.tensor([-1000.]),1e-100)
+        raw=torch.tensor([-1000.,0,1000],requires_grad=True)
+        s=positive_size(raw,floor)
+        self.assertTrue((s>0).all())
+        s.sum().backward()
+        self.assertTrue(torch.isfinite(raw.grad).all())
+
+    def test_size_softplus_vjp_full_range(self):
+        # Finite positive sizes can have an overflowing or prematurely
+        # rounded native SoftplusBackward derivative. Test the actual
+        # geometry API against a double-precision analytic reference.
+        raw = torch.tensor([[-80., -81., -90., -100., -110., -150.],
+                            [-170., -190., -192., -200., 20., 21.],
+                            [-3e38, 3e38, -2., 0., 2., 19.]],
+                           requires_grad=True)
+        g = torch.tensor([[1e30, -1e30, 1e30, -1e30, 1e30, -1e30],
+                          [3e38, -3e38, 3e38, 3e38, -1e30, 1e30],
+                          [3e38, -3e38, 1e-30, -3e38, 3e38, 1e30]])
+        floor = 1e-6
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            size = positive_size(raw, floor)
+        self.assertEqual(size.dtype, torch.float32)
+        with torch.no_grad():
+            expected_size = torch.nn.functional.softplus(raw) + floor
+            torch.testing.assert_close(size, expected_size, rtol=0., atol=0.)
+            torch.testing.assert_close(positive_size(raw, floor), expected_size,
+                                       rtol=0., atol=0.)
+            x64 = raw.double()
+            slope = torch.where(x64 > 20., 1., torch.sigmoid(x64))
+            expected = (g.double() * slope).float()
+        actual, = torch.autograd.grad(size, raw, g)
+        self.assertTrue(torch.isfinite(actual).all())
+        torch.testing.assert_close(actual, expected, rtol=3e-6, atol=0.)
+        self.assertTrue((actual[0, 1:] != 0).all())
+        self.assertTrue((actual[1, :3] != 0).all())
+        self.assertEqual(actual[1, 3].item(), 0.)
+
+    def test_size_softplus_ordinary_second_derivative_and_nonfinite(self):
+        raw = torch.tensor([-3., -.4, 0., .7, 4., 21.], requires_grad=True)
+        ref = raw.detach().double().requires_grad_()
+        g = torch.tensor([.3, -.7, 1.2, -1., .9, .5])
+        direction = torch.tensor([.5, .9, -.3, .2, -.1, .6])
+        actual, = torch.autograd.grad(positive_size(raw, 1e-6), raw, g,
+                                       create_graph=True)
+        expected, = torch.autograd.grad(torch.nn.functional.softplus(ref), ref,
+                                         g.double(), create_graph=True)
+        second, = torch.autograd.grad((actual * direction).sum(), raw)
+        expected_second, = torch.autograd.grad(
+            (expected * direction.double()).sum(), ref)
+        torch.testing.assert_close(actual, expected.float(), rtol=2e-6, atol=0.)
+        torch.testing.assert_close(second, expected_second.float(),
+                                   rtol=3e-6, atol=1e-8)
+
+        # Keep non-finite forward semantics and do not sanitize a
+        # non-finite upstream gradient. The caller still guards raw sizes.
+        bad = torch.tensor([float("nan"), -float("inf"), float("inf"),
+                            -110., 20., -3.], requires_grad=True)
+        g = torch.tensor([1., 1., 1., float("inf"), float("nan"), 2.])
+        size = positive_size(bad, 1e-6)
+        with torch.no_grad():
+            native = torch.nn.functional.softplus(bad) + 1e-6
+        torch.testing.assert_close(size, native, rtol=0., atol=0., equal_nan=True)
+        grad, = torch.autograd.grad(size, bad, g)
+        self.assertFalse(torch.isfinite(grad[[0, 3, 4]]).any())
+        self.assertEqual(grad[1].item(), 0.)
+        self.assertEqual(grad[2].item(), 1.)
+        torch.testing.assert_close(grad[5], 2 * torch.sigmoid(bad[5]))
+
+    @staticmethod
+    def plate():
+        return Plate(torch.tensor([[1.,2,3]]),torch.tensor([[[0.,0,1],[1,0,0],[0,1,0]]]),
+                     torch.tensor([[2.,4]]),torch.tensor([[.2]]))
+
+    def test_corners_column_axes_and_thickness(self):
+        p=self.plate(); p.validate_shapes()
+        expected=torch.tensor([[[1.,1,1],[1,3,1],[1,3,5],[1,1,5]]])
+        torch.testing.assert_close(midplane_corners(p),expected)
+        solid=solid_corners(p)
+        torch.testing.assert_close(solid[:,:4,0],torch.full((1,4),.9))
+        torch.testing.assert_close(solid[:,4:,0],torch.full((1,4),1.1))
+        q=torch.tensor([[[.5,-1,.04],[-.2,2,-.1]]])
+        torch.testing.assert_close(world_to_local(p,local_to_world(p,q)),q)
+
+    def test_rotated_corner_cancellation_and_bilinear_vjp(self):
+        """Real rotated corner coordinates, D4 symmetry and the live geometry VJP."""
+        from torch.utils.checkpoint import checkpoint
+
+        # Ordinary represented rotation/size with a rounded product tie.
+        r0 = torch.tensor([
+            [-.4058901071548462, .8370125889778137, .366964727640152],
+            [-.6247488260269165, -.5471744537353516, .5570359230041504],
+            [.6670398116111755, -.003165437839925289, .7450153231620789],
+        ])
+        e0 = torch.tensor([1., .48492711782455444])
+        scales = torch.tensor([2.**-120, 2.**-100, 1., 2.**60, 2.**120, 2.**126])
+        extent = scales[:, None] * e0
+        rotation = r0.expand(len(scales), 3, 3).clone()
+        center = torch.zeros(len(scales), 3)
+        thickness = torch.full((len(scales), 1), .04)
+        plate = Plate(center, rotation, extent, thickness)
+        signs = torch.tensor([[-1., -1.], [1., -1.], [1., 1.], [-1., 1.]],
+                             dtype=torch.float64)
+
+        def reference(e, r):
+            return (e.double()[:, None, :] * signs * .5) @ r.double()[:, :, :2].transpose(-1, -2)
+
+        ref = reference(extent, rotation)
+        with torch.autocast("cpu", dtype=torch.bfloat16), torch.no_grad():
+            corners = midplane_corners(plate, relative=True)
+        self.assertEqual(corners.dtype, torch.float32)
+        # Both rounded products agree at ordinary scale; the real x
+        # coordinate is -2.39948e-9, not zero. The same cancellation is
+        # tested across the exponent range, including a subnormal result.
+        torch.testing.assert_close(corners[:, 2, 0], ref[:, 2, 0].float(), rtol=0, atol=0)
+        self.assertTrue((corners[:, 2, 0] != 0).all())
+        self.assertTrue(torch.equal(corners[:, 0], -corners[:, 2]))
+        self.assertTrue(torch.equal(corners[:, 1], -corners[:, 3]))
+        torch.testing.assert_close(corners, ref.float(), rtol=2e-6, atol=0.)
+        for swap in (False, True):
+            for su in (-1., 1.):
+                for sv in (-1., 1.):
+                    u, v, n = rotation.unbind(-1)
+                    er = extent
+                    if swap:
+                        u, v, er = v, u, er.flip(-1)
+                    rr = torch.stack((su*u, sv*v, su*sv*(-1. if swap else 1.)*n), -1)
+                    cr = midplane_corners(Plate(center, rr, er, thickness), relative=True)
+                    self.assertTrue(any(torch.equal(corners, cr[:, list(perm)])
+                                        for perm in D4_PERMUTATIONS))
+        # Exact cancellation is still zero; true nonfinite input is not
+        # mapped to a finite geometry by the recovery branch.
+        rr = torch.tensor([[[.70710677, -.70710677, 0.],
+                            [.70710677, .70710677, 0.], [0., 0., 1.]]])
+        unit = Plate(center[:1], rr, torch.ones(1, 2), thickness[:1])
+        self.assertEqual(midplane_corners(unit, relative=True)[0, 2, 0].item(), 0.)
+        bad_r = rotation[2:3].clone()
+        bad_r[0, 0, 0] = float("inf")
+        self.assertFalse(torch.isfinite(midplane_corners(
+            Plate(center[:1], bad_r, e0[None], thickness[:1]), relative=True)).all())
+
+        # First and mixed second derivatives are those of the original
+        # bilinear corner map, including the recovered coordinate.
+        e = e0[None].clone().requires_grad_()
+        r = r0[None].clone().requires_grad_()
+        er, rr = (t.detach().double().requires_grad_() for t in (e, r))
+        g = torch.tensor([[[.5, -.25, 1.], [-2., .75, .125],
+                           [1.5, -.5, -.25], [.125, 1., -.75]]])
+
+        def evaluate(e, r):
+            return midplane_corners(Plate(center[:1], r, e, thickness[:1]), relative=True)
+
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            result = checkpoint(evaluate, e, r, use_reentrant=False)
+        expected = reference(er, rr)
+        ge, gr = torch.autograd.grad(result, (e, r), g, create_graph=True)
+        re, rr_grad = torch.autograd.grad(expected, (er, rr), g.double(), create_graph=True)
+        torch.testing.assert_close(ge, re.float(), rtol=2e-6, atol=2e-7)
+        torch.testing.assert_close(gr, rr_grad.float(), rtol=2e-6, atol=2e-7)
+        mixed, = torch.autograd.grad(ge.sum(), r)
+        expected_mixed, = torch.autograd.grad(re.sum(), rr)
+        torch.testing.assert_close(mixed, expected_mixed.float(), rtol=2e-6, atol=2e-7)
+        with torch.no_grad():
+            self.assertTrue(torch.equal(result, evaluate(e, r)))
+
+    def test_d4_invariant_geometry(self):
+        p=self.plate()
+        r=p.rotation
+        q=Plate(p.center,torch.stack((r[:,:,1],r[:,:,0],-r[:,:,2]),-1),
+                p.extent.flip(-1),p.thickness)
+        a,ca=history_geometry(p); b,cb=history_geometry(q)
+        self.assertEqual(a.shape,(1,12))
+        torch.testing.assert_close(a,b)
+        self.assertEqual(len(set(D4_PERMUTATIONS)),8)
+        self.assertTrue(any(torch.allclose(ca,cb[:,list(perm)]) for perm in D4_PERMUTATIONS))
+
+    def test_stack_and_take_preserve_grad(self):
+        a=torch.tensor([[.1,.2,.3,1,0,0,0,1,0,.5,.2,-2]],requires_grad=True)
+        b=torch.tensor([[.2,.3,.4,0,1,0,0,0,1,.4,.1,-3]],requires_grad=True)
+        p=stack_plates([parameterize_plate(a,1e-6),parameterize_plate(b,1e-6)])
+        p=take_plates(p,torch.tensor([1,0]))
+        (midplane_corners(p).square().sum()+p.thickness.sum()).backward()
+        for raw in (a,b):
+            self.assertIsNotNone(raw.grad)
+            self.assertTrue(torch.isfinite(raw.grad).all())
+            self.assertGreater(raw.grad.abs().sum().item(),0)
+
+    def test_raw_finite_guard_and_terminal_exclusion(self):
+        raw=torch.tensor([[0.,0,0,1,0,0,0,1,0,0,0,0]])
+        p=parameterize_plate(raw,1e-6)
+        self.assertTrue(geometry_is_finite(raw,p))
+        invalid=raw.clone(); invalid[:,9]=-float("inf")
+        # Softplus maps -inf to the floor; raw must still reject it.
+        mapped=parameterize_plate(invalid,1e-6)
+        self.assertTrue(torch.isfinite(mapped.extent).all())
+        self.assertFalse(geometry_is_finite(invalid,mapped))
+        require_finite_predictions([raw],[p],[torch.tensor([-2.]),torch.tensor([1.])])
+        with self.assertRaises(FloatingPointError):
+            require_finite_predictions([invalid],[mapped],[torch.tensor([-2.]),torch.tensor([1.])])
+        with self.assertRaises(FloatingPointError):
+            require_finite_predictions([raw],[p],[torch.tensor([-2.]),torch.tensor([float("nan")])])
+
+    def test_fp32_inside_cpu_autocast(self):
+        x=torch.tensor([[0.,0,0,1,0,0,0,1,0,0,0,0]],requires_grad=True)
+        with torch.autocast("cpu",dtype=torch.bfloat16):
+            p=parameterize_plate(x,1e-6)
+            y=midplane_corners(p)
+            z=solid_corners(p)
+        self.assertEqual(y.dtype,torch.float32)
+        self.assertEqual(z.dtype,torch.float32)
+        (y.square().sum()+z.square().sum()).backward()
+        self.assertTrue(torch.isfinite(x.grad).all())

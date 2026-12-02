@@ -1,0 +1,556 @@
+"""GC and CGC, DESIGN §3.2 and §3.5.
+
+One implementation for ordinary features and shared-weight groups:
+[B,M,C] or [B,G,M,C]. Geometry and static kernel/position messages are
+computed once per scale/chunk and broadcast over G. Each group retains its
+own dynamic weights, messages and scale gate. Learned tensors are never
+cached between layer calls.
+"""
+from __future__ import annotations
+
+from collections.abc import Sequence
+import math
+import struct
+
+import torch
+from torch import nn
+from torch.nn import functional as F
+
+from .components import (MLP, fp32, fp32_geometry_tanh, gather_tokens,
+                         learned_gate_sigmoid, fp32_softmax, masked_softmax, zero_invalid,
+                         zero_masked_mean, fp32_weighted_sum as _weighted_message_sum,
+                         _compensated_product_words, _WEIGHTED_REPAIR_ITEMS)
+from ._fp32_words import _two_sum
+from .geometry import EPS
+from .numeric_contract import require_fp32_scalar
+from .measurement import geometry_phase
+from .neighborhood import (Neighborhood, PreparedNeighborhood, ContinuousGeometry,
+                           observation_descriptor)
+
+
+def _bottleneck(out_dim: int, cfg: dict) -> int:
+    explicit = cfg["bottleneck_dim"]
+    return explicit if explicit is not None else max(1, math.floor(out_dim * cfg["bottleneck_ratio"]))
+
+
+class DynamicEdgeMLP(nn.Module):
+    """Original affine parameters for [v_i, v_j-v_i, eta].
+
+    Split only the first Linear into three terms; no independently learned
+    substitute projections. Both projected point banks are computed once
+    per scale per layer, before gathering edges. Weight subtraction and the
+    affine sum are FP32, even inside BF16 autocast.
+    """
+    def __init__(self, dim: int, hidden_dims: Sequence[int], *, act, dropout):
+        super().__init__()
+        self.dim = dim
+        self.mlp = MLP(2 * dim + 5, hidden_dims, 1, act=act, dropout=dropout)
+
+    def project_points(self, v: torch.Tensor):
+        first = self.mlp.first
+        with fp32(v):
+            w1, w2, _ = first.weight.float().split((self.dim, self.dim, 5), dim=1)
+            wdiff = w1 - w2
+        # Return point projections in the current feature autocast dtype.
+        return F.linear(v, wdiff), F.linear(v, w2)
+
+    def from_projections(self, left, right, eta, *, valid=None):
+        """left [B,G,Q,1,H], right [B,G,Q or 1,K,H], eta [B,Q,K,5].
+
+        GC supplies [B,1,Q,K] validity. The split affine sum may be
+        unrepresentable on a rejected pair even with finite point banks.
+        Mask it before any hidden nonlinearities or subsequent Linear.
+        CGC reads all pairs and supplies no mask.
+        """
+        first = self.mlp.first
+        w3 = first.weight[:, 2*self.dim:]
+        geometric = F.linear(eta, w3)
+        with fp32(eta):
+            first_value = (left.float() + right.float() +
+                           geometric[:, None].float() + first.bias.float())
+        return self.mlp.after_first(first_value, valid=valid).squeeze(-1)
+
+
+class _ScaleMessages(nn.Module):
+    def __init__(self, dim, cfg, weight_hidden_dims):
+        super().__init__()
+        options = {"act": cfg["activation"], "dropout": cfg["dropout"]}
+        self.kernel = MLP(5, cfg["kernel_hidden_dims"], dim, **options)
+        self.position = MLP(5, cfg["position_hidden_dims"], dim, **options)
+        self.weight = DynamicEdgeMLP(dim, weight_hidden_dims, **options)
+
+    def message(self, center, neighbor, eta, *, valid=None):
+        # Spatial kernel and position branch are shared across groups;
+        # keep the group dimension out of these learned edge MLPs.
+        # GC's valid mask is [B,Q,K]; continuous CGC has no ignored pairs.
+        raw_kernel = self.kernel(eta, valid=valid)
+        position = self.position(eta, valid=valid)
+        with fp32(eta):
+            kernel = fp32_geometry_tanh(raw_kernel)[:, None]
+            difference = neighbor.float() - center.float()[..., None, :]
+            if valid is not None:
+                # Subtraction itself has a constant Jacobian. Erase unused
+                # differences immediately, before multiplying by the learned
+                # kernel. A rejected neighbor or safe-index placeholder
+                # can have a very different real feature from the anchor.
+                difference = difference.masked_fill(~valid[:, None, ..., None], 0)
+            return kernel * difference + position.float()[:, None]
+
+
+def _as_grouped(x: torch.Tensor, channels: int):
+    if x.ndim not in (3, 4) or x.shape[-1] != channels:
+        raise ValueError("features must be [B,M,C] or [B,G,M,C] with configured channels")
+    return (x[:, None], True) if x.ndim == 3 else (x, False)
+
+
+# The formal epsilon is a decimal scalar. Its FP32 low word matters
+# when a true near-root numerator cancels even the epsilon contribution.
+# Split once on the host; all tensor arithmetic below remains FP32.
+_GC_EPS_HIGH = struct.unpack("f", struct.pack("f", EPS))[0]
+_GC_EPS_LOW = EPS - _GC_EPS_HIGH
+
+
+def _gc_pairwise_vjp(weights, g, target, denominator, ordinary):
+    """Selected GC quotient derivatives from stored weights and upstreams.
+
+    numerator = sum_j w_j * (g_i - g_j) + EPS * g_i.
+    Retain subtraction/product/accumulation tails in shared binary units.
+    Divide twice in those units before restoring the exponent, avoiding
+    materializing either D**2 or a prematurely rounded tiny numerator.
+    The saved FP32 denominator is sufficient for the final quotient scale;
+    unlike the rounded normalized weights, it cannot change the sign of
+    the numerator or erase its cancellation residual.
+    """
+    high, low = _two_sum(target, -g)
+    # A zero-weight edge contributes no product, even if its otherwise
+    # finite difference is wider than FP32. Real nonfinite rows are not
+    # selected by the caller.
+    zero = weights == 0
+    high = high.masked_fill(zero, 0.)
+    low = low.masked_fill(zero, 0.)
+    eps = torch.full_like(target, _GC_EPS_HIGH)
+    tail = torch.full_like(target, _GC_EPS_LOW)
+    sh, sl, exponent, safe = _compensated_product_words(
+        torch.cat((weights, weights, eps, tail), dim=-1),
+        torch.cat((high, low, target, target), dim=-1))
+    units = ((sh + sl) / denominator) / denominator
+    outer = exponent.clamp(-126, 126)
+    recovered = torch.ldexp(torch.ldexp(units, exponent - outer), outer)
+    return torch.where(safe & torch.isfinite(recovered), recovered, ordinary)
+
+
+def _repair_gc_weight_vjp(weights, g, denominator, ordinary, candidates):
+    """Bound candidate contractions; reuse identical upstreams within rows.
+
+    Most near-root rows have only one distinct near-mean upstream. Evaluate
+    that value once, then share its derivative with every selected equal
+    upstream. Other selected lanes use the same pairwise formula in bounded
+    blocks. Never materialize a full K-by-K matrix or copy a feature bank.
+    """
+    row_ids = candidates.any(-1, keepdim=True).nonzero(as_tuple=True)
+    if row_ids[-1].numel() == 0:
+        return ordinary
+    # A singleton row axis also handles rank-one and strided tensors.
+    wbank, gbank = weights.unsqueeze(-2), g.unsqueeze(-2)
+    first = candidates.to(torch.uint8).argmax(-1, keepdim=True)
+    targets = g.gather(-1, first)
+    shared = ordinary.gather(-1, first).clone()
+    chunk = max(1, _WEIGHTED_REPAIR_ITEMS // (2 * weights.shape[-1] + 2))
+    for start in range(0, row_ids[-1].numel(), chunk):
+        index = tuple(i[start:start+chunk] for i in row_ids)
+        shared[index] = _gc_pairwise_vjp(
+            wbank[index], gbank[index], targets[index].unsqueeze(-1),
+            denominator[index], shared[index])
+    equal = g == targets
+    result = torch.where(candidates & equal, shared, ordinary)
+    remaining = (candidates & ~equal).nonzero(as_tuple=True)
+    for start in range(0, remaining[-1].numel(), chunk):
+        index = tuple(i[start:start+chunk] for i in remaining)
+        row = (*index[:-1], torch.zeros_like(index[-1]))
+        result[index] = _gc_pairwise_vjp(
+            wbank[row], gbank[row], g[index].unsqueeze(-1),
+            denominator[row], ordinary[index])
+    return result
+
+
+class _RepairedGCWeightVJP(torch.autograd.Function):
+    """Evaluate the original analytic quotient VJP with repaired rounding.
+
+    The ordinary expression retains its differentiable denominator and
+    probabilities. Higher derivatives follow that same expression rather
+    than differentiating candidate selection or compensated word arithmetic.
+    """
+
+    @staticmethod
+    def forward(ctx, ordinary, repaired):
+        return repaired
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        return grad_output, None
+
+
+class _GCWeightNormalization(torch.autograd.Function):
+    """Normalize nonnegative masked edge weights with the specified EPS mass.
+
+    For D = EPS + sum(w) and p = w / D, the exact VJP is
+    (g_i - sum_j p_j*g_j) / D. Unlike Softmax, a constant upstream
+    is NOT a null direction: its derivative is EPS*g_i / D**2.
+    Keep that contribution explicit instead of subtracting two nearly
+    equal FP32 values (or assuming that the rounded p sums to one).
+    """
+
+    @staticmethod
+    def forward(ctx, weights, valid):
+        denominator = EPS + weights.sum(dim=-1, keepdim=True)
+        normalized = weights / denominator
+        ctx.save_for_backward(weights, valid, denominator, normalized)
+        return normalized
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        weights, valid, denominator, normalized = ctx.saved_tensors
+        with fp32(weights):
+            if torch.is_grad_enabled():
+                # Preserve the differentiable denominator and probabilities
+                # for ordinary higher derivatives; saved forward temporaries
+                # alone do not carry this graph.
+                denominator = EPS + weights.sum(dim=-1, keepdim=True)
+                normalized = weights / denominator
+            g = grad_output.float().masked_fill(~valid, 0)
+            lo = g.masked_fill(~valid, torch.inf).amin(dim=-1, keepdim=True)
+            hi = g.masked_fill(~valid, -torch.inf).amax(dim=-1, keepdim=True)
+            # The original least-magnitude reference is a safe fallback
+            # for same-sign rows, especially when EPS is a substantial
+            # fraction of D or the final division can amplify a tiny g.
+            # A zero reference is safer for strongly cancelling mixed rows.
+            anchor = torch.where(lo >= 0, lo, torch.where(hi <= 0, hi, 0.0))
+            anchor = torch.where(torch.isfinite(anchor), anchor, 0.0)
+
+            # A low-weight outlier can make the minimum-magnitude reference
+            # very far from the messages carrying almost all the mass.
+            # Then delta - dot again loses the dominant lanes' EPS/weak-edge
+            # gradients. Estimate a better origin from the actual weighted
+            # upstream, then RECOMPUTE the centered dot from the original g.
+            # The estimate need not be accurate: any common origin has the
+            # same analytic VJP when the EPS term is kept explicitly.
+            contribution = normalized * g
+            estimate = contribution.sum(dim=-1, keepdim=True)
+            candidate = torch.maximum(torch.minimum(estimate, hi), lo)
+            same_sign = (lo >= 0) | (hi <= 0)
+            # Center mixed signs only when the estimated mean is well away
+            # from the cancellation region relative to its own sign's
+            # extreme. Retain the zero origin for opposing large terms.
+            coherent_mixed = (((estimate > 0) & (estimate >= 0.5 * hi))
+                              | ((estimate < 0) & (estimate <= 0.5 * lo)))
+            # A wide opposite-sign outlier need not veto this reference:
+            # its weighted difference can be computed before subtraction.
+            # This matters even at D < 1 when an effective zero-weight
+            # edge has an enormous opposite message.
+            finite_endpoints = torch.isfinite(lo) & torch.isfinite(hi)
+            wide_candidate = (finite_endpoints
+                              & (torch.isinf(lo - candidate)
+                                 | torch.isinf(hi - candidate)))
+            # D < 1 does not by itself make the least-magnitude origin
+            # safe: weak/zero-weight outliers can move it far from the
+            # actual mean, losing or even reversing a small residual.
+            # Permit the same centered expression when real weights
+            # carry at least half the denominator and the explicit EPS
+            # numerator at the candidate is normal. For EPS-dominated
+            # or very tiny messages retain the previous small-D origin;
+            # the existing combined-numerator path below still handles
+            # large upstreams before dividing by a small D.
+            eps_fraction = EPS / denominator
+            small_center = ((denominator < 1.)
+                            & (eps_fraction <= .5)
+                            & ((candidate.abs() * eps_fraction)
+                               >= torch.finfo(torch.float32).tiny))
+            use_estimate = (((denominator >= 1.) | wide_candidate | small_center)
+                            & torch.isfinite(denominator)
+                            & torch.isfinite(estimate)
+                            & torch.isfinite(candidate)
+                            & (same_sign | coherent_mixed)
+                            & finite_endpoints)
+            anchor = torch.where(use_estimate, candidate, anchor)
+            delta = (g - anchor).masked_fill(~valid, 0)
+            wide_delta = (valid & torch.isinf(delta)
+                          & torch.isfinite(g) & torch.isfinite(anchor))
+            # For a wide difference at this coherent reference, weighting
+            # first avoids the false Inf (and zero * Inf on zero weights).
+            # Preserve tiny ordinary deltas by not distributing their
+            # products. Do not sanitize genuinely non-finite real inputs.
+            weighted = normalized * delta.masked_fill(wide_delta, 0.)
+            weighted = torch.where(wide_delta,
+                                   contribution - normalized * anchor, weighted)
+            # Normally divide the residual and EPS contribution separately,
+            # so a tiny common gradient is rounded only at the final scale.
+            # For a small D and very large upstream, combine in numerator
+            # units first to avoid two overflowing, cancelling quotients.
+            limit = (torch.finfo(torch.float32).max * .25) * denominator.clamp(max=1.)
+            wide = (denominator < 1.) & (torch.maximum(lo.abs(), hi.abs()) > limit)
+            first_divisor = torch.where(wide, 1., denominator)
+            last_divisor = torch.where(wide, denominator, 1.)
+            # A small D amplifies its numerator. When all centered
+            # weighted products are subnormal (or rounded to zero),
+            # forming their dot before division can erase a representable
+            # quotient. Recompute those products in final quotient units:
+            # p/D is bounded since 0 <= p <= 1 and D >= EPS. Ordinary
+            # products, normal-product cancellation and the wide
+            # combined-numerator path retain their original arithmetic.
+            tiny_products = (weighted.abs().amax(dim=-1, keepdim=True)
+                             < torch.finfo(torch.float32).tiny)
+            amplified = ((denominator < 1.) & (denominator > 0.)
+                         & torch.isfinite(denominator) & ~wide
+                         & finite_endpoints & tiny_products
+                         & ~wide_delta.any(dim=-1, keepdim=True))
+            # Neutralize unused operands before arithmetic, including
+            # nonfinite inputs on other rows, for higher-order backward.
+            amplified_d = torch.where(amplified, denominator, 1.)
+            amplified_delta = delta.masked_fill(~amplified, 0.)
+            amplified_p = normalized.masked_fill(~amplified, 0.)
+            # A quotient product can itself be subnormal while many
+            # such terms have a representable sum. Carry the dot in
+            # binary units of 2**-24 until after the reduction. Even the
+            # largest p/D times 2**24 is bounded by 2**24 / EPS;
+            # selected products have tiny magnitude by construction.
+            quotient_weighted = ((amplified_p / amplified_d) * (2.**24)
+                                 * amplified_delta)
+            # Both branches use one neighbor-axis dot reduction.
+            dot = torch.where(amplified, quotient_weighted, weighted).sum(
+                dim=-1, keepdim=True)
+            dot = torch.where(amplified, dot * (2.**-24), dot)
+            centered = torch.where(amplified, amplified_delta / amplified_d,
+                                   delta) - dot
+            # A finite centered difference may exceed FP32 *before* the
+            # division by D, even though the final quotient is finite.
+            # This occurs, for example, when one positive message competes
+            # with many negative messages and D > 1. Recover only those
+            # lanes. Their numerator is already enormous, so the original
+            # (uncentered) weighted estimate is well conditioned here;
+            # keep the centered/EPS expression on all small residuals.
+            # Halve both original operands AND D, rather than materializing
+            # the overflowing difference. No clipping or change to p.
+            wide_residual = (valid & (denominator > 0.)
+                             & torch.isfinite(denominator)
+                             & (wide_delta | (torch.isinf(centered)
+                                             & torch.isfinite(delta)))
+                             & torch.isfinite(dot)
+                             & torch.isfinite(g) & torch.isfinite(estimate))
+            # Neutralize the unused quotient before division. In particular
+            # its Inf numerator must not enter a higher-order D derivative.
+            residual_divisor = torch.where(amplified, 1., first_divisor)
+            residual = centered.masked_fill(wide_residual, 0.) / residual_divisor
+            common = anchor * (eps_fraction / first_divisor)
+            grad = (residual + common.masked_fill(wide_residual, 0.)) / last_divisor
+            half_g = g.masked_fill(~wide_residual, 0.) * .5
+            half_estimate = estimate.masked_fill(~wide_residual, 0.) * .5
+            half_d = torch.where(wide_residual, denominator * .5, 1.)
+            recovered = (half_g - half_estimate) / half_d
+            grad = torch.where(wide_residual, recovered, grad)
+            if weights.shape[-1] > 1:
+                # A nearly cancelled numerator may lose the weighted-dot
+                # tail, the final centered residual, or the explicit EPS
+                # term. Compare to the *centered* absolute contribution
+                # scale so equal messages with ordinary EPS gradients do
+                # not all become expensive repair candidates.
+                with torch.no_grad():
+                    scale = ((delta.abs() + weighted.abs().sum(-1, keepdim=True))
+                             / denominator + common.abs())
+                    eligible = (finite_endpoints & torch.isfinite(denominator)
+                                & (denominator > 0.) & ~wide & ~amplified
+                                & ~tiny_products & ~wide_delta.any(-1, keepdim=True)
+                                & ~wide_residual.any(-1, keepdim=True)
+                                & torch.isfinite(weights).all(-1, keepdim=True)
+                                & (weights >= 0.).all(-1, keepdim=True))
+                    candidates = (valid & eligible & (scale > 0.)
+                                  & torch.isfinite(scale) & torch.isfinite(grad)
+                                  & (grad.abs() <= scale * (32 * torch.finfo(torch.float32).eps)))
+                    repaired = _repair_gc_weight_vjp(
+                        weights, g, denominator, grad, candidates)
+                if repaired is not grad:
+                    grad = (_RepairedGCWeightVJP.apply(grad, repaired)
+                            if torch.is_grad_enabled() and grad.requires_grad else repaired)
+            return grad.masked_fill(~valid, 0), None
+
+
+def _normalize_gc_weights(weights: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
+    """FP32 GC normalization; caller has already zeroed invalid weights."""
+    if torch.is_grad_enabled() and weights.requires_grad:
+        return _GCWeightNormalization.apply(weights, valid)
+    return weights / (EPS + weights.sum(dim=-1, keepdim=True))
+
+
+class GeometryConvolution(nn.Module):
+    """True spatial multiscale GC. No residual/normalization inside GC.
+
+    Source indices are always provided by Neighborhood, not inferred
+    using nearest positions (coincident points can carry distinct features).
+    """
+    def __init__(self, in_dim: int, out_dim: int, neighbors: Sequence[int], cfg: dict):
+        super().__init__()
+        self.in_dim = in_dim
+        self.out_dim = out_dim
+        self.neighbors = tuple(neighbors)
+        if not self.neighbors or min(self.neighbors) < 1:
+            raise ValueError("GC requires positive configured neighbor counts")
+        self.radius_factor = cfg["radius_factor"]
+        self.use_eigenvalues = cfg["use_eigenvalues"]
+        self.include_unweighted_mean = cfg["include_unweighted_mean"]
+        d = self.bottleneck_dim = _bottleneck(out_dim, cfg)
+        options = {"act": cfg["activation"], "dropout": cfg["dropout"]}
+        self.source = nn.Linear(in_dim, d)
+        self.scales = nn.ModuleList(_ScaleMessages(d, cfg, cfg["weight_hidden_dims"])
+                                    for _ in self.neighbors)
+        s = len(self.neighbors)
+        self.statistics = MLP(s * (15 if self.use_eigenvalues else 12),
+                              cfg["stats_hidden_dims"], d, **options)
+        self.scale_gate = MLP((s + 1) * d, cfg["scale_gate_hidden_dims"], s, **options)
+        self.out = nn.Linear((4 if self.include_unweighted_mean else 3) * d, out_dim)
+
+    def prepare(self, geometry: Neighborhood, message_chunk: int) -> PreparedNeighborhood:
+        return geometry.prepare(self.neighbors, radius_factor=self.radius_factor,
+                                use_eigenvalues=self.use_eigenvalues, message_chunk=message_chunk)
+
+    @geometry_phase("gc")
+    def forward(self, features: torch.Tensor, geometry: Neighborhood, *, message_chunk: int):
+        if message_chunk < 1:
+            raise ValueError("message_chunk must be positive")
+        x, ungrouped = _as_grouped(features, self.in_dim)
+        if x.shape[0] != geometry.source_mask.shape[0] or x.shape[-2] != geometry.source_mask.shape[1]:
+            raise ValueError("GC features do not match source geometry")
+        prepared = self.prepare(geometry, message_chunk)
+        v = zero_invalid(self.source(zero_invalid(x, geometry.source_mask)), geometry.source_mask)
+        # A padding anchor's safe index zero may be a real source token.
+        # It must not enter the scale gate or the final output projection.
+        center_v = zero_invalid(gather_tokens(v, geometry.center_indices), geometry.anchor_mask)
+        # One point-projection pair per scale, shared over anchor chunks.
+        projected = tuple(scale.weight.project_points(v) for scale in self.scales)
+        outputs = []
+        max_k = max(self.neighbors)
+        for start in range(0, geometry.anchor_count, message_chunk):
+            end = min(start + message_chunk, geometry.anchor_count)
+            indices, delta, distance, _ = geometry.raw_edges(start, end, max_k)
+            center = center_v[:, :, start:end]
+            neighbor = gather_tokens(v, indices)
+            center_idx = geometry.center_indices[:, start:end]
+            messages, means, validity, stats = [], [], [], []
+            for scale, static, (left_bank, right_bank) in zip(
+                    self.scales, prepared.scales, projected):
+                length = static.mask.shape[-1]
+                mask = static.mask[:, start:end]
+                rms = static.rms[:, start:end]
+                eta = observation_descriptor(delta[..., :length, :],
+                                             distance[..., :length], mask, rms)
+                m = scale.message(center, neighbor[..., :length, :], eta, valid=mask)
+                left = gather_tokens(left_bank, center_idx)[..., None, :]
+                right = gather_tokens(right_bank, indices[..., :length])
+                logits = scale.weight.from_projections(left, right, eta, valid=mask[:, None])
+                with fp32(eta):
+                    valid_edge = mask[:, None]
+                    # Invalid values do not enter any reduction; in particular
+                    # the empty case has a finite denominator EPS.
+                    m = m.masked_fill(~valid_edge[..., None], 0)
+                    w = (torch.exp(-0.5 * eta[..., 3].square())[:, None] *
+                         learned_gate_sigmoid(logits.float())).masked_fill(~valid_edge, 0)
+                    # Normalize before multiplying/reducing messages:
+                    # an unnormalized weighted numerator can overflow even
+                    # when the specified normalized aggregate is finite.
+                    # Keep the exact epsilon denominator and gradients to w.
+                    normalized = _normalize_gc_weights(w, valid_edge)
+                    messages.append(_weighted_message_sum(normalized, m))
+                    if self.include_unweighted_mean:
+                        count = mask.sum(dim=-1).clamp_min(1)[:, None, :, None].float()
+                        means.append(zero_masked_mean(m, count))
+                validity.append(mask.any(dim=-1))
+                stats.append(static.stats[:, start:end])
+            valid_scale = torch.stack(validity, dim=-1)[:, None]
+            # Neither the gate nor the statistics branch contributes on a
+            # fully empty row. Mask before their learned transforms too.
+            # A valid anchor with no neighbors still retains its center
+            # feature in the final W_o[v_i,0,0].
+            has_scale = valid_scale.any(dim=-1)
+            logits = self.scale_gate(torch.cat((center.float(), *messages), dim=-1),
+                                     valid=has_scale)
+            stat = self.statistics(torch.cat(stats, dim=-1), valid=has_scale[:, 0])
+            with fp32(v):
+                alpha = masked_softmax(logits, valid_scale)
+                fused = _weighted_message_sum(alpha, torch.stack(messages, dim=-2))
+                # A biased stats MLP must not introduce a nonzero empty-neighborhood feature.
+                stat = stat.float().masked_fill(~valid_scale[:, 0].any(dim=-1)[..., None], 0)
+                stat = stat[:, None].expand(-1, x.shape[1], -1, -1)
+                parts = [center.float(), fused, stat]
+                if self.include_unweighted_mean:
+                    parts.append(_weighted_message_sum(alpha, torch.stack(means, dim=-2)))
+            y = self.out(torch.cat(parts, dim=-1))
+            outputs.append(zero_invalid(y, geometry.anchor_mask[:, start:end]))
+        result = torch.cat(outputs, dim=-2)
+        return result[:, 0] if ungrouped else result
+
+
+class ContinuousGeometryConvolution(nn.Module):
+    """All-pairs differentiable continuous kernel, without discrete KNN.
+
+    No observation-specific radius, eigenvalue, density or unweighted
+    mean path is constructed. The geometry object can be shared by all
+    CGCs using current-layer references U; replace it after reference update.
+    """
+    def __init__(self, in_dim: int, out_dim: int, kernel_scales: Sequence[float],
+                 cfg: dict, bias_hidden_dims: Sequence[int]):
+        super().__init__()
+        self.in_dim = in_dim
+        self.out_dim = out_dim
+        self.kernel_scales = tuple(kernel_scales)
+        if not self.kernel_scales:
+            raise ValueError("CGC requires nonempty continuous kernel scales")
+        for i, scale in enumerate(self.kernel_scales):
+            require_fp32_scalar(scale, f"CGC kernel scale[{i}]", positive=True)
+        d = self.bottleneck_dim = _bottleneck(out_dim, cfg)
+        options = {"act": cfg["activation"], "dropout": cfg["dropout"]}
+        self.source = nn.Linear(in_dim, d)
+        self.scales = nn.ModuleList(_ScaleMessages(d, cfg, bias_hidden_dims)
+                                    for _ in self.kernel_scales)
+        self.scale_gate = MLP((len(self.scales) + 1) * d, cfg["scale_gate_hidden_dims"],
+                              len(self.scales), **options)
+        self.out = nn.Linear(2 * d, out_dim)
+
+    @geometry_phase("cgc")
+    def forward(self, features: torch.Tensor, geometry: ContinuousGeometry, *, message_chunk: int):
+        if message_chunk < 1:
+            raise ValueError("message_chunk must be positive")
+        x, ungrouped = _as_grouped(features, self.in_dim)
+        if x.shape[0] != geometry.references.shape[0] or x.shape[-2] != geometry.token_count:
+            raise ValueError("CGC features do not match continuous references")
+        v = self.source(x)
+        projected = tuple(scale.weight.project_points(v) for scale in self.scales)
+        outputs = []
+        for start in range(0, geometry.token_count, message_chunk):
+            end = min(start + message_chunk, geometry.token_count)
+            delta, distance = geometry.raw_edges(start, end)
+            center = v[:, :, start:end]
+            neighbor = v[:, :, None, :, :]
+            messages = []
+            for radius, scale, (left, right) in zip(self.kernel_scales, self.scales, projected):
+                eta = geometry.descriptor(delta, distance, radius)
+                m = scale.message(center, neighbor, eta)
+                bias = scale.weight.from_projections(left[:, :, start:end, None],
+                                                    right[:, :, None], eta)
+                with fp32(eta):
+                    # Sum squared relative coordinates directly (no bare sqrt
+                    # backward at the coincident/self-pair distance).
+                    # Use the product form: its VJP first multiplies each
+                    # finite coordinate by the incoming logit gradient.
+                    # square() may form 2*x before multiplying by that
+                    # gradient, producing 0*Inf on a saturated distance
+                    # kernel even when the exact contribution is zero.
+                    relative = eta[..., :3]
+                    squared_distance = (relative * relative).sum(-1)
+                    log_weight = -squared_distance[:, None] + bias.float()
+                    weights = fp32_softmax(log_weight, dim=-1)
+                    messages.append(_weighted_message_sum(weights, m))
+            logits = self.scale_gate(torch.cat((center.float(), *messages), dim=-1))
+            with fp32(v):
+                alpha = fp32_softmax(logits, dim=-1)
+                fused = _weighted_message_sum(alpha, torch.stack(messages, dim=-2))
+            outputs.append(self.out(torch.cat((center.float(), fused), dim=-1)))
+        result = torch.cat(outputs, dim=-2)
+        return result[:, 0] if ungrouped else result

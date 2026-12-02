@@ -1,0 +1,7 @@
+# Python 3.11；先按 README 单独安装 torch==2.10.0 官方 cu128 wheel。
+# 以下为原设计指定的其余依赖；真实 Windows 环境验证后记录实际版本。
+numpy
+scipy
+plyfile
+pyyaml
+tensorboard

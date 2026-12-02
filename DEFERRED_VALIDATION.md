@@ -1,0 +1,529 @@
+# RGFormer 当前待验证事项
+
+工程版本 v4.1.91 / EC-91。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+
+## 一、已实施，目标环境待验证
+
+| 来源 | 验证项目 | 当前证据 / 剩余工作 |
+| --- | --- | --- |
+| EC-01 | Windows 原生 Python/PyTorch 与 SQLite spawn | Linux CPU 与实际 spawn 通过；目标 Windows 路径（中文、空格、独立 worker）、loader 预取待验 |
+| EC-01 | GPU 网格采样与源索引 | CPU 独立参考通过；CUDA 上重复点、稳定排序、padding、独立 generator 及固定层级采样待验 |
+| EC-01 | CUDA FP32 板件几何 | CPU/autocast 前后向与退化路径通过；GPU 实际非退化/近退化/有限值及 FP32 几何待验 |
+| EC-02 | CUDA KNN/GC/CGC/CA BF16 | CPU FP32 直接公式与梯度、CPU BF16 通过；`tests.geometry_convolution.TestConvolutions.test_cuda_bf16` 因无设备明确跳过 |
+| EC-02 | CUDA cdist 模式和分块一致性 | 默认 direct 在 CPU 通过；目标 GPU 上 direct/mm/auto 及距离并列舍入、半径/RMS/统计、可选 eigvalsh、共享组梯度待验 |
+| EC-02 | GC/CGC 目标资源表现 | 无默认容量 GPU 测量。待观察最大 K 缓存、静态统计缓存、message chunks、CGC 连续参考反向、FP32/BF16 计算及实际显存/耗时 |
+| EC-03 | CUDA BF16 观测编码 / EMA / SDPA | CPU FP32 独立公式、CPU BF16 含激活检查点前后向通过；`tests.observation_encoder.TestObservationHierarchy.test_cuda_bf16` 因无设备跳过。实机检查实际 SDPA 后端、空间 bias、全空 key、GC/CGC 组共享及独立组性能 |
+| EC-03 | 固定容量层级及资源 | CPU 小容量验证同容量复用、跨容量采样、最大 K 查询次数、真实源索引、padding、运行 chunk 调整；目标 GPU 验证稳定采样、默认容量峰值与耗时、检查点重计算/显存收益；独立 EMA 组使用独立参数模块、共享邻域/静态统计，实际性能待测 |
+| EC-04 | CUDA BF16 双记忆与结构参考梯度 | CPU FP32 公式/源索引/插值与梯度、CPU BF16 含检查点通过；`tests.dual_memory.TestDualMemoryIntegration.test_cuda_bf16` 因无设备跳过。目标 GPU 检查多级采样、零距离/不足 K、实际 SDPA 后端、结构参考更新及连续核梯度。 |
+| EC-04 | 双记忆目标资源与距离模式 | CPU 小容量 direct 分块一致性通过；待测默认容量插值/融合和结构编码显存、耗时、checkpoint 重算、mm/auto 最近邻距离并列与舍入。插值按配置模式选邻居，选定候选重新计算 FP32 相对距离用于零距离和逆距离权重。 |
+| EC-05 | 目标 CUDA BF16 增量 Decoder / 整网 | CPU FP32 直接卷积/关系 Attention、D4、一次 K/V、跨步梯度及 CPU BF16 三 checkpoint 通过；`tests.incremental_decoder.TestIncrementalIntegration.test_cuda_bf16` 无设备跳过。实机复查 FP32 raw/几何/EOS、BF16 SDPA、各层固定 K/V 与历史增长、卷积缓存/梯度、启停检查点和冻结时跨步梯度。 |
+| EC-05 | 默认容量和长历史资源 | 默认结构 CPU 实际构造 33,642,375 参数；未测默认容量 encode/decode、长序列完整反向、峰值显存或吞吐。目标 GPU 检查固定 K/V 一次投影、历史 K/V cat 和逐单元缓存的实际开销、SDPA 后端及全序列梯度保留；不设置板数上限。 |
+| EC-06 | CUDA BF16 正式 Plate/EOS 监督 | CPU 独立 D4 公式、Hungarian 全局匹配、匹配后梯度、平衡 EOS、实际人工库样本 FP32/BF16 三 checkpoint 前后向通过；`tests.set_supervision.TestRealSampleSupervision.test_cuda_bf16_checkpoint` 因无设备跳过。目标 GPU 复查 FP32 4×4 代价矩阵/CPU 传输、匹配后梯度、h0 与 beta 倍率及正式 EOS 路径。 |
+| EC-06 | 长板件序列正式损失与资源 | 内部二维 pair_chunk=8192 仅限制单次板对临时张量，完整 N×N 矩阵仍必须保存；未测真实板数分布下 GPU 匹配矩阵构造/同步传输、CPU Hungarian 耗时、完整序列前后向与峰值。无固定板数上限。 |
+| EC-07 | CUDA BF16 累积窗口、AdamW 与 Weight EMA | CPU 独立均值梯度/clip/AdamW、FP32/BF16 真实三阶段4 update/7次样本反向通过；`tests.training_engine.TestTrainingEngine.test_cuda_bf16_real_update` 因无设备跳过。目标 GPU 检查实际 BF16 前后向、FP32 参数/动量及 EMA、非有限梯度拒绝、GPU/CPU EMA 设备配置、冻结/解冻与优化器状态继承/重置。 |
+| EC-07 | 阶段 DataLoader 生命周期与实际资源 | 现有 Linux spawn 数据层测试通过；本轮真实三阶段训练使用 workers=0，目标 Windows 需实测 persistent_workers/prefetch/pin_memory/non_blocking、阶段重建及异常关闭、实际消费抽样顺序与 RNG 隔离；`_stage_batches` 使用 PyTorch 2.10 iterator 的 `_shutdown_workers` 明确释放 worker。正式默认容量 AdamW/EMA/多阶段峰值与数据等待待测。 |
+| EC-08 | CUDA BF16 自主生成及运行保护 | CPU 实际小容量网络 FP32/BF16（固定 K/V、真实几何、仅动作注入以控制测试序列）、513 ADD 控制流、正常/空 EOS、超时/取消/数值/OOM/运行异常及 CPU 快照通过；`tests.generation.TestRealGeneration.test_cuda_bf16` 无设备跳过。目标 GPU 验证编码 stream 同步、解码/几何检查和 CPU snapshot 的实际同步延迟、长序列缓存资源、真实 OOM 后上下文复用、不可恢复 CUDA 错误停止及取消。运行保护不保证抢占 kernel；真实设备上的故障恢复不以注入测试代替。 |
+| EC-09 | CPU 大板数几何评价与真实数据 | 已通过 CPU 原始 float64、6组解析样例、独立旋转板/面积积分及固定 PCG64 逐板首覆盖积分参考；待真实工业板数、默认网格/材料采样量、跨平台数值边界和评分资源耗时。无板件数上限；临时点对板/角点对按块计算，材料 IoU 默认关闭。目标 Windows 的路径、严格 JSON 和冲突保护随整体验收复查。 |
+| EC-10 | 正式评价事务 CUDA BF16 / Windows loader / CPU-GPU 权重交换 | 已实施正式基础配置、独立 loader、固定 K、完整 raw/EMA/模式/runtime/RNG 恢复及取消语义。CPU 真实训练更新与自主生成/评分联调见 CONSTRUCTION_REPORT.md。`tests.fixed_evaluation.TestFormalTrainingIntegration.test_cuda_real_formal_training` 目标 GPU 验证真实训练/评价切换、CUDA RNG、EMA/raw CPU 快照及恢复开销、模型/优化器引用、同步/OOM 与不可恢复上下文；Windows 验证并存的训练和评价 loader、persistent workers、pin/prefetch/non_blocking 及失败/退出时资源释放。大板数/真实数据评价质量、耗时与 CPU 双快照内存未实测。 |
+| EC-11 | schema2 模型文件及独立 checkpoint 评价目标 Windows/CUDA | CPU 小容量真实 AdamW 更新后的 last/best、raw/EMA 权重选择、实际文件读回、改名迁移、原子写入故障注入及独立固定评价已通过。目标 Windows 复查同目录临时文件关闭/flush/fsync/replace、中文空格路径、真实磁盘权限/锁/写满异常、默认容量文件大小、保存/加载峰值主存与耗时；目标 CUDA 验证 CPU 加载后唯一 live model 移至 GPU、BF16 自主生成/评分及实际输出。独立 checkpoint 评价 CLI 默认 CUDA:0；CPU 内部显式诊断不替代目标 CLI 实机验收。 |
+| EC-12 | 独立推理 CLI、PLY 与目标 Windows/CUDA | 小容量真实 CPU 模型严格加载、实际 ADD/EOS、空 EOS、部分失败、超时/取消及采样异常诊断，schema1/PLY 独立字节读回与可选输出已通过。目标 Windows/Python3.11/CUDA BF16 验证生产 `infer.py`（默认 CUDA:0）、中文空格路径、磁盘/文件权限、完整输入与大板数导出内存耗时、第三方 `plyfile`/可视化软件读回（当前缺少 plyfile），真实模型学习质量与资源异常恢复待验。CPU 内部显式诊断不替代目标 CLI。 |
+| EC-13 | 训练 CLI 日志、TensorBoard、目标环境异常关闭 | CPU 真实小容量两阶段 train.main、固定评价、last 写入、JSONL/CSV 读回、中文空格目录、取消保留先前 last 及日志失败退出已验证。当前缺 TensorBoard；使用测试替身核对实际标量调用与缺失值处理，未验证真实 event 文件。安装原依赖后执行 `tests.training_cli.TestTrainingCLI.test_actual_tensorboard_event_readback`，再在 Windows/Python3.11/CUDA 环境运行 smoke CLI，检查 TensorBoard 读回、日志刷新、Ctrl+C/worker 退出、真实磁盘权限与写满异常、阶段及评价长时间运行。A10 已完成 CPU 实际训练→独立评价→独立推理→JSON 评价，目标 CLI 待验；不以注入测试代替真实设备验收。 |
+| EC-14 | A10 目标环境完整 CLI 闭环与恢复边界 | CPU 使用 smoke 配置副本完成真实训练、正式固定评价、实际 last、独立 EMA 评价、移名权重推理和实际 JSON/PLY 再评价（2 update、4 draws、K=5；真实 timeout，未伪造 best）；1 秒诊断保护仅用于本次 CPU 测试。目标 Windows/CUDA 默认 CLI、原配置运行保护、真实 TensorBoard、实际 EOS/学习质量及 GPU RNG/权重恢复故障仍待验；恢复失败的 CPU 注入专项已通过。 |
+| EC-15 | 大型 TXT 紧凑读取、重叠静态邻域尺度与稳定 FP32 RMS | 同一500,000行文件的 CPU 前后 FP32 字节摘要完全一致；单机读取耗时和进程峰值增量实测降低；重叠 K 静态张量字节数与准备耗时对比见施工报告。CPU 新增极端有限 RMS/溢出半径、缓存配置隔离和实际 GC 梯度测试通过。目标 Windows/Python3.11、真实大型工业文件、并行 worker/预取内存与持续吞吐，CUDA direct/mm/auto、可选特征值、相同/重叠 K、半径检查同步代价与稳定 RMS/整网 BF16 checkpoint 前后向仍待验。不要把 CPU 缓存微测量当成整网 GPU 加速。 |
+| EC-16 | 真实性能诊断与目标 CUDA/Windows | `diagnose.py train`、`diagnose.py infer` 已实现；CPU 真实小容量 update、真实独立 checkpoint 推理、自然 timeout 及 CPU dispatcher SDPA profiling 已验证，测量开启/关闭的真实 update 结果一致。目标 CUDA 验证实际 event elapsed、设备峰值/多设备 EMA 归属、长序列 pending event 回收、GC/CGC checkpoint 重算子区间、SDPA dispatcher 算子及 profiler 支持、实际同步成本/时间保护。真实默认容量按 DESIGN §11.2 顺序实测；Profiler 额外开销须单独报告；Windows worker 启停/异常同时清理仍待实机。 |
+
+## 二、已接通的集成链路及仍待实测的项目
+
+- 固定双记忆、Decoder 每层固定 K/V、缓存和最终 Memory 接口已实施；真实网络后续 raw/EOS 对早期 ADD、双记忆及末层 U 已有 CPU 梯度证据；EC-06 已用正式 Plate/EOS 监督在 CPU FP32/BF16 联调，目标 CUDA 与真实长序列待验。
+- 整网激活检查点、跨步梯度已通过小容量 CPU 验证；正式损失及单样本未缩放 backward 已通过 CPU 联调；EC-07 已完成窗口梯度归约/非有限 clip、AdamW、阶段 compute/冻结/EMA 的 CPU 真实训练更新；EC-10 已联调真实固定评价事务及 CPU 训练/评价恢复；EC-11 实际权重文件保存/加载及独立 checkpoint 评价已接通；EC-13 已接通实际训练 CLI 和持久化日志。
+- 统一生成结束与失败语义已实现且 CPU 测试通过；CPU 几何评价和独立 JSON CLI 已完成；固定评价归约/完整 raw/EMA/RNG 恢复已实施；模型文件和独立 checkpoint 评价已接通；EC-12 已接通 PLY 与独立推理，EC-13 已完成训练持久化日志及 train.py 接线，EC-14 已执行 smoke 副本的 CPU 完整链路；原配置目标 CUDA CLI 和真实 TensorBoard 待验。
+- DESIGN §11.2：单样本学习、少量真实工业配对、默认容量参数量/峰值显存/编码解码匹配反向耗时/数据等待/SDPA 后端、正式随机训练与独立部署。
+- `plyfile`、`tensorboard` 等最终运行依赖的真实环境兼容性与整网使用。
+
+## 三、累计验证入口
+
+EC-16 可运行的目标环境测试（不是现在要求用户执行；可在整体施工结束统一执行）：
+
+```powershell
+py -3.11 -m unittest -v test_core
+py -3.11 -m unittest -v tests.foundation_data tests.geometry_convolution.TestNeighborhood
+py -3.11 -m unittest -v tests.geometry_convolution.TestConvolutions.test_cuda_bf16
+py -3.11 -m unittest -v tests.observation_encoder.TestObservationHierarchy.test_cuda_bf16
+py -3.11 -m unittest -v tests.dual_memory.TestDualMemoryIntegration.test_cuda_bf16
+py -3.11 -m unittest -v tests.incremental_decoder.TestIncrementalIntegration.test_cuda_bf16
+py -3.11 -m unittest -v tests.set_supervision.TestRealSampleSupervision.test_cuda_bf16_checkpoint
+py -3.11 -m unittest -v tests.training_engine.TestTrainingEngine.test_cuda_bf16_real_update
+py -3.11 -m unittest -v tests.generation.TestRealGeneration.test_cuda_bf16
+py -3.11 -m unittest -v tests.geometry_metrics
+py -3.11 -m unittest -v tests.fixed_evaluation
+py -3.11 -m unittest -v tests.fixed_evaluation.TestFormalTrainingIntegration.test_cuda_real_formal_training
+py -3.11 -m unittest -v tests.checkpoint_files
+py -3.11 -m unittest -v tests.inference_exports
+py -3.11 -m unittest -v tests.training_cli
+py -3.11 -m unittest -v tests.full_workflow
+py -3.11 -m unittest -v tests.performance_diagnostics
+```
+
+EC-16 已补齐整网性能诊断；在真实数据和目标环境齐备且完成 DESIGN §11.2 前三步后，使用新目录统一执行并回传原始 `performance.json`，区分无 profiler 基准和启用 profiler 的后端证据：
+
+```powershell
+py -3.11 diagnose.py train --config config.yaml --updates 2 --skip-generation --output runs/diagnostics/perf_train
+py -3.11 diagnose.py train --config config.yaml --updates 1 --skip-generation --profile-sdpa --output runs/diagnostics/perf_sdpa
+py -3.11 diagnose.py infer --checkpoint model.pt --input scan.txt --timeout-seconds 10 --output runs/diagnostics/perf_infer
+```
+
+独立 infer 需要实际训练生成的 schema2 文件，不提供伪造权重。按实际显存、配置和板数记录测量条件；如使用不同 EMA 设备，另行实测其内存。遇到 timeout 如实回传非 EOS 报告，不将部分 ADD 当作成功。CPU 诊断已完成，不能代替 CUDA 实测。现有测试不会人为减少模型正式容量或将异常当成功。真正规范冲突或现有代码失败仍需施工解决，不归入环境待验。
+
+## EC-17 增补
+
+本轮 FP32 标量范围和正式 seed/EMA 契约已在代码中统一。后续目标 Windows/CUDA 实机验证沿用 P1/P3 真实训练：确认合法常规配置下 FP32 几何、损失、跨步梯度及 AdamW/EMA 正常；接近 FP32 表示边界的次正规数可能受设备 flush-to-zero 或后续算术影响，范围校验不是极端参数计算稳定性的保证。保留此前全部待验项目（TensorBoard 实际事件、默认容量性能、真实数据和学习质量等）。无需本轮用户单独验证。
+
+## EC-18 增补
+
+已实现共享 FP32 缩放范数、有效空间边隔离与增量缓存元数据检查；CPU 实际回归见 CONSTRUCTION_REPORT.md。目标 Windows/Python3.11/CUDA BF16 上复测 GC/CGC、跨级插值、空间偏置、D4 监督、重复/零距离、完整跨步梯度及 activation checkpoint；确认目标设备的次正规数/flush-to-zero 表现、实际大/小坐标距离以及新增缩放和 mask 在默认容量中的时间、峰值显存、SDPA 后端及 checkpoint 重算开销。KNN 选择和半径仍使用正式 cdist/topk，不能保证极端坐标下 cdist 或所有后续 FP32 算术均可表示，未引入数值裁剪或 FP64 网络后端。正常 FP32 范数可能有舍入差异及匹配并列选择差异，目标性能不以 CPU 回归推定。此前所有 TensorBoard、目标 CUDA/Windows、真实数据、学习质量及默认容量待验事项继续保留，无需当前用户逐轮验收。
+
+## EC-19 增补
+
+固定样本身份冲突、RNG/运行设置恢复、独立模型构造 CPU RNG 隔离、取消后不发布完整评价及部署异常输出的代码已整改。目标 Windows/Python 3.11/CUDA BF16 上仍需随统一实测核对：多 worker spawn 的固定身份变化和普通文件错误区分、正式评价中断后 raw/EMA/模式/运行设置/CPU 与全部 CUDA RNG 的恢复、独立 checkpoint 评估和生成期间 CUDA OOM/不可恢复错误的传播（不得人为制造破坏性故障）、实际已 ADD 前缀输出及退出码、Windows index/输出文件句柄关闭。CUDA 不可用时不得推定其行为；真实 TensorBoard 事件读回、默认容量资源与实际数据库学习质量等前轮待验保持不变。无需用户本轮分别验收。
+
+## EC-20 最终增补与统一实机路线
+
+- 监督：CPU 已实际验证禁用厚度权重仍保留 MAE/零梯度、有限大 SmoothL1 二次项和平均、真实 D4 匹配及平衡 EOS。目标 Windows/Python 3.11/CUDA BF16 上按 P1–P3 再验证 FP32 张量除数、极小正 h0/beta 的设备次正规数处理、有限梯度、实际匹配与完整训练，以及新增张量算术的默认容量代价。数学等价允许 FP32 舍入不同；不保证所有极端正值的后续乘加都可表示。不裁剪真正不可表示结果，不用 FP64 代替正式监督。
+- 评价：CPU 实际分块取消在中面与材料积分发生时保留真实 EOS 和已有诊断行，正式/独立评价不发布完整结果；正常空 EOS 计少板但仍是零分/无距离/无 best 资格。目标环境复测真实长序列 CPU 评分期间的取消、输出和训练恢复；协作取消只能在分块边界检查，不能抢占正在运行的 NumPy/PyTorch/系统调用。独立 JSON CLI 的 Ctrl+C 仍沿原退出语义；不新增生成或评分运行保护字段。
+- 前述 EC-01 至 EC-19 全部目标设备、真实依赖、数据与性能待验仍有效。特别是 TensorBoard 与 plyfile 当前未安装，不能声称真实事件文件或第三方 PLY 兼容性已实测；测试替身或自有字节读回不是这些依赖的实机通过。
+- 最终用户统一验证入口见 README §3、§4 和 §7：安装官方目标环境 → 一次 `test_core`（确认真实 CUDA 和 TensorBoard 相关项实际运行）→ 小容量实际 CLI 闭环 → 单真实对象学习 → 少量真实对象 → 默认容量性能 → 正式随机训练与独立部署。保存实际日志、配置、模型来源及诊断原始报告。若目标环境发现代码缺陷，应按复现内容整改而不是将其标记为通过。
+
+## EC-21 增补
+
+- 进程本地 SQLite 连接与固定快照绑定已实施。目标 Windows/Python 3.11 上随原 P0/P3 验证独立 worker spawn、persistent worker、阶段切换、评价 loader 并存时原快照一致读取；用临时副本（不要修改实际正式运行中的数据库）验证阶段间新 ID/计数/厚度统计变化导致整体停止、无后续 update 或伪完整评价。确认真实中文/空格路径与文件句柄释放。
+- 固定身份建立仅查询主键和 sample_id；普通文件路径/读取/解析错误保留 K，索引/身份不可确认则整体中止。目标环境仍按原固定评价/独立 checkpoint 评价回归；新连接只校验 metadata，不持续监控已打开连接及外部几何文件变动，也不做全库验证。数据方保持 DATA_SPEC §5.5 不可变快照。
+- 之前 EC-01 至 EC-20 全部目标 Windows/CUDA BF16、真实 TensorBoard、第三方 PLY、真实数据、学习质量、默认容量资源及性能待验保持有效。本轮未要求用户执行分散验收，统一按 README §7。
+
+## EC-22 增补
+
+- 目标 Windows/Python 3.11/CUDA BF16 统一按 P1–P3 验证实际 GC 权重预归一化、可选未加权邻域均值、ECA/MLP CA、共享/独立 Geometry EMA、Structure 池化和完整 activation checkpoint 反向。重点检查有效/全空 mask、重复点、实际极端有限值、零方差与 padding 梯度、`frexp/ldexp` 的 FP32 CUDA 行为、归约的次正规数/flush-to-zero；新增专项随 `test_core` 执行，不需要本轮用户单独运行。
+- 新的二进制单位选择和标准差平移会增加特征池化归约与逐元素运算；未测默认容量 GPU 运行时间、峰值显存或重计算代价。沿用 EC-16/README §7 性能诊断，区分实际网络与局部数值测试。GC 默认不启用可选均值，不引入全部边的额外 FP64 缓冲或 CUDA 主机同步。
+- 这是有限中间求和和中心化稳定性整改，并非全 FP32 动态范围保证：普通舍入与匹配并列可能不同；次正规数、极小归一化权重和满量程舍入仍有边界（CPU 的交替正负 FP32 最大有限值、8 个有效 token 的 std 可因最后舍入为 inf）。不夹紧真实特征、梯度或结果，不隐藏实际非有限算术。先前 EC-01 至 EC-21 的目标 Windows/CUDA、真实 TensorBoard/plyfile、真实数据学习及默认容量待验全部保留。
+
+## EC-23 增补
+
+- 随 P1–P3/test_core 在目标 Windows/Python 3.11/CUDA BF16 上复测 GC 无效源/锚点、半径拒绝边、极端有限特征、空邻域、共享/独立组、空及多层隐藏 MLP、实际 encoder/Geometry EMA 和 activation checkpoint 反向。核对有效边梯度、padding 梯度与隔离自邻边参考一致，CGC 连续 U 梯度保持。
+- 新增 dense mask 逐元素操作不改变分块、参数布局、Dropout 次序或主机同步；实际默认容量运行时及峰值显存、重计算代价未测。仍采用 EC-16 性能诊断，不使用 CPU 局部测试推定目标设备性能。
+- 不承诺任意极端有效特征、点投影、参数或后续 FP32 运算均有限；本轮只消除被明确拒绝的边/行对有效梯度的污染，不对真实有效边裁剪、修复或跳过。此前全部目标环境、实际依赖、真实数据库学习及性能待验继续保留。
+
+## EC-24 增补
+
+- 随 P1/P2/P3/test_core 在目标 Windows/Python 3.11/CUDA BF16 上复测空间 Attention 的真实有效查询、padding、全空 key、无空间偏置/带空间偏置、MLP 多隐藏层，以及实际 Decoder query-reference 与固定 K/V 读取。检查无贡献输入/坐标梯度为零、共享参数梯度有限、有效参考与自身历史跨步梯度保留、activation checkpoint 与 Dropout/RNG 回归。
+- 原 dense SDPA 的无效查询仍读取 safe key mask，只清零 Q 与空间 bias 并屏蔽输出；不进行动态 query 压紧或额外 dummy token 扩容。真实有效 K/V 和极端设备算术不在本轮有限性保证内。按 EC-16/README §7 记录目标实际 SDPA 后端、额外 mask/any 的默认容量运行时间、峰值显存和重计算成本。
+- 保留 EC-01 至 EC-23 所有目标环境、真实依赖、真实数据库学习和默认容量待验。新增专项随统一 test_core 执行，无需用户本轮单独验证。
+
+## EC-25 增补
+
+- 随 P1–P3/test_core 在目标 Windows/Python 3.11/CUDA BF16 上复测观测 Stem/Transition/GRC 的非前缀/全空 padding，局部与全局门、SwiGLU、MLP CA、共享/独立 Geometry EMA pointwise 隐藏层、细粗记忆源索引与缺失级、有效级融合、输出 LayerNorm，以及实际 encoder/structure/decoder 完整反向和 activation checkpoint/Dropout RNG。新增专项是 CPU 有效输出及参数/特征梯度证据，不替代目标设备测试。
+- mask 保持 dense shape、原参数和 Dropout 调用，不新增主机同步或 FP64 网络路径。观测残差与投影增加逐元素 mask，EMA pointwise/MLP CA 在全有效 Structure 路径也执行 mask；实际默认容量运行时间、峰值显存、checkpoint 重算代价随 EC-16/README §7 统一测量。真实有效行中的不可表示中间算术、目标 BF16/FP32 舍入及次正规数边界不在无效行隔离保证内。
+- 保留 EC-01 至 EC-24 全部目标 Windows/CUDA、真实 TensorBoard、第三方 PLY、真实数据学习及默认容量资源待验，不要求当前用户分轮执行。
+
+## EC-26 增补
+
+- 随 P1–P3/test_core 在目标 Windows/Python 3.11/CUDA BF16 上复测 Structure 观测 cross read、Decoder 两路记忆读取的混合有效/空 key、外层 PreNorm 与多隐藏层门控，核对零读取不改变真实 token、共享参数与实际有效参考/特征梯度有限、padding 梯度为零。保持固定 K/V、连续 U、串联顺序、自身历史与 activation checkpoint/Dropout RNG。
+- 本轮新增逐元素 mask 与 `any` 在全有效生产路径同样执行，未测默认容量运行时间、峰值显存或 checkpoint 重算开销，按 EC-16/README §7 统一实测。只保证所述无贡献行隔离，不承诺任意真实有效数据、权重或设备极端算术均有限。
+- 保留 EC-01 至 EC-25 全部目标 Windows/CUDA、真实 TensorBoard、第三方 PLY、真实数据库学习和默认容量待验。本轮无需用户单独执行测试。
+
+## EC-27 增补
+
+- 随 P3/test_core 在目标 Windows/Python 3.11/CUDA BF16 复测 D4 中心差与相对角点差、普通及微小尺寸/公共平移、不同旋转、反序匹配、真实中心位移、分块代价与匹配后重算、原始厚度项、真实 N+1 训练和 checkpoint 梯度。新增专项提供独立 FP64 世界角点参考的 CPU 证据，不代表 GPU 验收。
+- 保持 FP32 监督和原二维 pair_chunk，不对中心作对齐或归一化。已舍入的输入位移无法恢复，极端相反中心差/相对角点差及后续算术仍有 FP32 表示边界；实际非有限代价仍明确拒绝。普通舍入和并列匹配可变化。新增中心差及广播加法的默认容量性能与峰值显存沿用 EC-16/README §7 实测。
+- EC-01 至 EC-26 全部目标设备、真实 TensorBoard/第三方 PLY、真实数据学习和默认容量性能待验保持有效。本轮不要求用户单独运行验证。
+
+## EC-28 增补
+
+- 随 P4/P5/test_core 和 README §7 在目标 Windows/Python 3.11/CPU NumPy 上复测小中面、不同旋转、公共平移、真实中心偏移、超薄材料、拆/合板、重复板、容差边界、分块直径、中点积分及 PCG64 首覆盖积分；正式固定评价与独立 JSON 共用核，核对失败分母、空 EOS、取消、真实距离与 best 比较。三项新增定向功能测试已在施工 Linux CPU 实际执行；不要求用户逐轮运行。
+- 仍使用原始 float64 参考和 CPU 已 ADD FP32 参数的 float64 提升。没有重新归一化、全局重心对齐或额外容差。已舍入输入、极端相反中心差、面积/体积乘积、旋转近退化、极端长宽厚比及其他浮点乘加仍有表示限制；实际不可表示直径继续失败。普通舍入、阈值和实体边界命中及选优结果可能与旧版不同，不自动回写历史权重记录或报告。
+- 直径阶段增加线性规模的中心数组及每个角点块的一次中心差计算；仍只使用原 corners/points/plates 分块，无全局两两距离矩阵。长板数实际 CPU 墙钟、峰值主存与正式评价耗时尚待真实对象统一测量。
+- EC-01 至 EC-27 全部目标 Windows/CUDA BF16、真实 TensorBoard/第三方 PLY、真实数据库学习及默认容量资源待验保持有效。本轮不增加 GPU 网络操作。
+
+## EC-29 增补
+
+- 随 P4/P5、`test_core` 和 README §7，在目标 Windows/Python 3.11/NumPy 上复测面积及体积跨二进制指数的相对权重、极端面积与距离组合、非零微小 C/Q/F、正常旋转板和拆合重复板的原积分、PCG64 首覆盖及分块一致性；正式固定评价及独立 JSON 继续共用评分核。施工 Linux CPU 三项新增专项及相关功能回归实际通过。
+- 新的尾数/指数及缩放归约仅作用于 CPU 每板积分的权重及 F，不重新缩放输入几何。最终比例仍按 float64 表示，低于可表示范围的结果可以归零；实际不可表示的参考直径、容差、距离或其他几何中间算术继续按原语义失败。不保证所有极端几何、次正规数、半尺寸、旋转或局部坐标可精确表示。每板平均距离仍采用原积分归约，普通舍入和近并列选优可能变化；不追溯修改历史结果。
+- 新增线性规模的每板尾数/指数和积分归约临时数组，不扩大点×板或角点×角点分块。实际长板数 CPU 时间和峰值主存未实测；沿用 EC-16/README §7 统一测量。
+- EC-01 至 EC-28 全部目标 Windows/CUDA BF16、真实 TensorBoard/第三方 PLY、真实数据库学习和默认容量资源待验继续保留。本轮不要求用户逐轮执行验证。
+
+## EC-30 增补
+
+- 随 P4/P5、test_core 与 README §7 在目标 Windows/Python 3.11/NumPy 上统一复测旋转薄板同框架、实际 FP32 生成旋转提升、精确 D4 等价交换/反向轴、共法向但不同平面内姿态、实际非零微小转角、中心偏移和有限边界；比较直接局部 PCG64 首覆盖参考、正常尺寸标量参考及原分块。施工 Linux CPU 三项定向功能及相关评价/权重回归实际通过。
+- 精确轴处理依赖数据/预测的正交旋转契约，仅用于相对框架系数，不改输入旋转或给几何增加容差。近似共轴、旋转正交误差、极端中心差和局部算术仍有 float64 表示限制；常规浮点舍入、阈值及成员命中与近并列选优可能变化，不回写历史结果。
+- 每个板块新增小型相对旋转及精确轴比较，保留 points/plates/corners 原容量；未实测目标 NumPy 后端在真实长板数上的 CPU 时间/峰值主存，按 EC-16/README §7 统一测量。
+- EC-01 至 EC-29 目标 Windows/CUDA BF16、真实 TensorBoard/第三方 PLY、实际数据库学习及默认容量资源待验全部保留。本轮不要求用户逐轮验证。
+
+## EC-31 增补
+
+- 随 P4/P5、`test_core` 和 README §7 在目标 Windows/Python 3.11/NumPy 上统一复测每点/每板/双向中面距离、极小非零误差、大有限距离、归一化距离先于绝对值舍入、EC-29/30 的面积/体积与局部参考系、固定 K 指标及成功距离子集、正常 EOS/取消/失败及 checkpoint 选优。新增四项定向功能及相关实际 CPU 回归已完成（49通过、1 CUDA跳过）；无需本轮逐个执行验证。
+- 本轮只改变 CPU 距离积分和等权指标归约的数值实现；不变更几何、采样、容差或训练网络。绝对距离舍入为0时归一化距离可合法保持非零；真实局部距离/直径/容差不可表示及最终比值不可表示仍存在边界。普通 float64 舍入、阈值附近及近并列选优可能变化，不自动重算历史结果。
+- 新增点块缩放求和和每板/点块归约记录，原分块容量不变。真实长板数的评价时间/峰值主存及目标 NumPy 行为未实测，沿用 EC-16/README §7。EC-01 至 EC-30 所有 Windows/CUDA BF16、真实 TensorBoard/第三方 PLY、实际数据库学习质量及默认容量性能待验全部保留。
+
+## EC-32 增补
+
+- 随 P4/P5、test_core 与 README §7 在目标 Windows/Python 3.11/NumPy 上复测预测在前的材料首覆盖积分，涵盖重复、内含、部分重叠、分离、旋转/超薄板、板顺序及多种 points/plates 分块；核对独立标量 PCG64 参考、固定随机序列、实际取消和固定评价/独立 JSON 共用入口。施工 Linux CPU 相关51项实际回归50通过、1 CUDA跳过。
+- 已命中点只在后续材料成员判定中删除，未改几何、采样预算、容差或评分公式；仅需原合法几何契约。无贡献的关系不再执行，因此不要求保留其旧无用算术异常；真正参与判定的数值失败保持原处理。有效成员边界及极端浮点表示仍有限。
+- 重复板合成案例实际点—板对减少88.18%，不是工业对象的性能承诺；实际非重复、重叠分布、长板数 CPU 时间/峰值主存与默认容量资源沿用 EC-16/README §7 统一测量。EC-01 至 EC-31 所有 Windows/CUDA BF16、真实 TensorBoard/第三方 PLY、实际数据库学习和性能待验保持有效。本轮无需用户逐项执行。
+
+## EC-33 增补
+
+- 随 P4/P5、test_core 和 README §7 在目标 Windows/Python 3.11/NumPy 上复测材料 IoU 保守目标局部区间、精确相切/近边界、不同旋转及 D4 等价、薄板/公共平移、分离和内含重叠、原 PCG64 首覆盖及多种分块。确保不确定区间回退原包含判断、固定评价和独立 JSON 共用核、评分取消及失败行为。施工 Linux CPU 相关53项中52通过、1真实 CUDA训练跳过。
+- 区间仅排除严格分离目标，不对成员谓词增加容差；外向舍入依赖实际 float64 乘加及保存的相对参考系系数，仍存在输入、真实局部几何与平台浮点限制。无贡献目标不再计算点级坐标，不要求保持其旧无用算术异常；参与成员判定的真正数值失败仍沿原路径。没有重新定义积分或改写旧权重、历史评价。
+- 实际合成分离板与混合板点—目标板对分别由909312降至32768、92997降至9414，重复案例不变且本次时间略增加。当前源板新增线性规模的懒缓存；按 EC-16/README §7 实测实际板数与重叠分布、CPU 墙钟与峰值主存、目标 NumPy 后端。不可由合成测试推断真实工业数据速度。
+- EC-01 至 EC-32 全部目标 Windows/CUDA BF16、真实 TensorBoard、第三方 PLY、实际数据库学习质量和默认容量资源待验继续保留；本轮无需用户单独验证。
+
+## EC-34 增补
+
+- 随 P4/P5、test_core 和 README §7 在目标 Windows/Python 3.11/NumPy 上复测双向中面最短距离，涵盖分离与重叠、拆合板、不同旋转与 D4、公共平移、近边界和相切、极小非零距离、非零但已满足 epsilon、多个 points/plates 分块及真实协作取消。比较未剪枝的原有限矩形距离逐点最小值和独立解析/标量评分；材料首覆盖共用区间函数仍须保持原结果。施工 Linux CPU 相关56项55通过、1 CUDA BF16 训练跳过。
+- 剪枝使用实际存储局部变换系数、外向舍入区间及坐标残差下界，与实际已计算距离比较；不增加几何容差。下界再向0舍入以保护浮点 hypot 比较边界，仍须在目标 NumPy 平台复测；不确定区间不剪枝。真实参与的局部变换或距离不可表示仍明确失败；已确定无贡献的点级关系不再执行，不要求重现其无用数值异常。输入舍入、极端几何表示和正常浮点边界仍有限，不追溯重写历史评分与权重。
+- 当前源板缓存为目标板数线性规模，原 pair chunk 上限保持；每源板至少检查全部目标系数，最坏点—板计算复杂度仍不变。实际分离与重复合成案例减至原点—板对的1/32，默认分块的混合案例墙钟略增，不是普遍加速承诺。按 EC-16/README §7 在真实板数、真实重叠分布下统一测 CPU 墙钟、峰值主存及正式评价端到端时间。
+- EC-01 至 EC-33 的所有 Windows/CUDA BF16、真实 TensorBoard、第三方 PLY、真实数据库学习质量与默认容量资源待验全部保留。本轮不要求用户单独验证。
+
+## EC-35 增补
+
+- 随 P4/P5、test_core 和 README §7 在目标 Windows/Python 3.11/NumPy 上复测参考中面角点直径及派生容差，涵盖不同旋转、D4、重复/拆合板、乱序与多种 corners 分块、极小非零尺寸及大公共平移、接近 float64 上限的可表示直径、真实不可表示的距离和协作取消。与未剪枝原相对角点距离穷举和独立解析参考对照。施工 Linux CPU 三项新增专项及相关功能共59项（58通过、1真实 CUDA BF16训练跳过）。
+- 上界基于实际存储中心/相对角点偏移及原浮点减加顺序；两个 hypot 阶段有向上舍入裕量，仍须在目标 NumPy/libm 上验证舍入边界与向量实现。排序仅调整访问次序，不替代实际距离，不新增几何容差。不确定或不可表示的上界不剪枝，真正参与的不可表示窄相距离仍明确失败。已舍入的输入、角点偏移乘加及极端几何表示仍有限；不追溯修改历史报告与权重。
+- 新增线性规模排序、独立分块极值及单行候选工作区，不增加 corners 角点对容量，不保存全局块对矩阵；最坏仍为二次块对检查及窄相计算。默认分块的合成分离案例计算对数降低90%，密集混合案例墙钟本次略增；真实长板数、乱序/密集程度、CPU 墙钟/峰值主存、正式评价整体时间按 EC-16/README §7 统一实测，不以合成数据承诺真实工业场景加速。
+- EC-01 至 EC-34 全部目标 Windows/CUDA BF16、真实 TensorBoard、第三方 PLY、实际数据库学习质量与默认容量资源待验保持有效。本轮不要求用户单独执行验证。
+
+## EC-36 新增 / 继续待验证
+
+| 项目 | 当前证据与剩余工作 |
+| --- | --- |
+| 共享 FP32 欧氏距离 VJP | CPU 极端尺度和上游梯度、普通二阶导数、零点、CPU BF16 autocast、实际 D4/Hungarian 匹配梯度，以及六个相关功能模块共87项（82通过、5 CUDA跳过）已验证。目标 Windows/Python 3.11/CUDA BF16 重新运行相关模块和完整 test_core；特别检查设备次正规数/FTZ、不同算子后端与 checkpoint 重算下的实际梯度。 |
+| 真实训练及资源 | 统一验证时检查实际损失梯度、有限性、权重更新、默认容量峰值显存和耗时；未测 GPU 上自定义 VJP 的性能。极端方向分量自身舍入/下溢与实际 FP32 不可表示边界不属于已消除的限制。 |
+
+继续保留 EC-01 至 EC-35 的累计待验事项；不将未运行的目标测试标记为通过。
+
+## EC-37 新增 / 继续待验证
+
+- 随 P1–P3、README §7 与 `test_core` 在目标 Windows/Python 3.11/CUDA BF16 统一验证共享 FP32 池化：实际 GC 可选未加权消息均值、ECA/MLP CA、共享/独立 Geometry EMA、Structure 全局观测均值、分组/非前缀 padding、全空、单有效 token、零方差、极端有限特征与上游梯度、真实 checkpoint 重算及完整训练 update。新增三个定向功能及相关模块 93 项在 Linux CPU 实际执行（87通过、6 CUDA跳过）。
+- 新的解析反向不再乘除前向数值单位，保留实际标准差、有效 mask、真实零梯度与非有限前向。实际 FP32 方向系数舍入、次正规数/FTZ、原前向最终表示边界和真实非有限梯度仍须如实处理；不将普通点高阶梯度测试推广到退化点或任意极端值。
+- 目标 GPU 默认容量的 autograd 保存张量、反向峰值显存/耗时、checkpoint 重计算和真实学习质量按既有诊断路径统一实测；不以 CPU 局部数值案例宣称真实设备加速。保留 EC-01 至 EC-36 全部待验，不要求用户本轮逐项运行。
+
+## EC-38 新增 / 继续待验证
+
+- 随 P3/P5、README §7 和 `test_core` 在目标 Windows/Python 3.11/CUDA BF16 统一验证径向 SmoothL1 与非负监督均值的解析 VJP，重点为正常/次正规 beta、正负上游梯度、`frexp/ldexp` 的 CUDA 行为、FTZ、D4/Hungarian 匹配后重算、真实厚度项、平衡 EOS、N+1 完整跨步反向与 activation checkpoint。新增三个专项及相关模块74项在 Linux CPU 实际执行（70通过、4 CUDA跳过）。定向边界案例目前为 CPU 测试；目标 GPU 次正规数须另做等价设备张量对照。
+- 本轮保留原前向与 FP32 语义，不保证所有极端值的最终损失、其他乘除或高阶导数可表示。新增尾数/指数备用运算的实际 GPU 开销、保存距离的反向显存、checkpoint 重算、真实学习质量和默认容量资源按既有性能诊断统一测量。无梯度匹配成本仍执行原前向；不以 CPU 回归推定目标设备性能或极端数值表现。
+- 继续保留 EC-01 至 EC-37 全部累计待验事项（目标 Windows/CUDA、TensorBoard、第三方 PLY、真实数据和学习质量等）。无需用户当前逐轮验证。
+
+## EC-39 新增 / 继续待验证
+
+- 随 P1–P3、README §7 与 `test_core` 在目标 Windows/Python 3.11/CUDA BF16 统一验证共享距离的极端方向比例、实际次正规 FP32 分量和上游梯度、`frexp/ldexp` CUDA 行为、FTZ、零向量与混合非有限行、真实 CGC 连续参考/Attention/Decoder 历史、D4/Hungarian 重算及带 activation checkpoint 的完整反向和训练 update。新增四项定向及相关模块111项在 Linux CPU 实际执行（105通过、6 CUDA跳过）。边界定向目前是 CPU 证据，目标设备需另做等价设备张量对照。
+- 保留原前向及正常方向 VJP，不承诺恢复输入/上游已舍入的信息、极端备用路径高阶导数或数学上不可表示的结果。新增 dense 尾数/指数备用计算及每距离尺度保存的实际 GPU 峰值显存/时间、checkpoint 重算、默认容量资源和学习质量按原诊断统一实测；不能由 CPU 回归外推 GPU 性能。
+- EC-01 至 EC-38 全部累计 Windows/CUDA、真实 TensorBoard、第三方 PLY、真实数据和学习质量待验继续保留。当前无需用户逐轮执行验证。
+
+## EC-40 新增 / 继续待验证
+
+- 随 P1–P3、README §7 与 `test_core` 在目标 Windows/Python 3.11/CUDA BF16 统一复测历史四角 FP32 归约、真实 D4 等价表示、corner_hidden_dims 空/非空、正常及极端有限编码、非有限传播、解析 g/4、max 及后续历史 MLP、实际预测旋转/尺寸和完整跨步梯度。新增三项定向在 Linux CPU 实际通过；相关功能回归100项（94通过、6 CUDA跳过）。
+- 仍按相对中面的循环角点契约；D4 对称归约不消除输入/MLP 已发生的舍入、任意相消、极端浮点表示或目标设备次正规数/FTZ 限制。按既有性能诊断测量默认容量长序列、activation checkpoint 重算及新增归约实际代价；CPU 功能证据不代表目标设备性能。
+- 继续保留 EC-01 至 EC-39 所有目标 Windows/CUDA、真实 TensorBoard、第三方 PLY、真实数据学习与资源待验，不要求本轮用户分开运行验证。
+
+## EC-41 新增 / 继续待验证
+
+- 随 P1–P3、README §7 与 `test_core` 在目标 Windows/Python 3.11/CUDA BF16 复测真实 CGC 饱和距离核：普通及极端有限归一化相对坐标、混合近/远真实 key、自邻边、共享/独立组、多尺度、正常和很小的配置尺度、连续 U 的非零梯度、BF16 autocast 和 activation checkpoint 重算。两项新增 Linux CPU 定向测试通过，相关六模块89项（84通过、5 CUDA跳过）；目标设备需另做等价设备张量对照。
+- 本轮无新增裁剪、掩码、离散选择、FP64 网络或自定义 CUDA；不保证真正不可表示的几何/梯度、次正规数、FTZ、其他有效算术及所有高阶导数。乘积 VJP 的累加、目标 GPU 默认容量反向峰值显存/耗时、真实训练和 checkpoint 开销按既有性能诊断统一实测。
+- EC-01 至 EC-40 全部目标环境、真实 TensorBoard、第三方 PLY、真实数据库和学习质量待验保持有效，本轮不要求用户单独验证。
+
+## EC-42 新增 / 继续待验证
+
+- 随 P1–P3、README §7 与 `test_core` 在目标 Windows/Python 3.11/CUDA BF16 统一复测正尺寸与 EOS 共享 FP32 Softplus：普通区间与 threshold=20、极负尾、正负大上游、最终正常/次正规/不可表示的梯度、非有限输入、真实尺寸 raw 和 D4/Hungarian 匹配重算、平衡 EOS、多步自身预测及 activation checkpoint。新增四项 Linux CPU 定向和相关四模块70项（67通过、3 CUDA BF16跳过），目标设备应另做等价设备张量对照。
+- 保持原 F.softplus 前向、floor 与原 EOS 损失权重；不保证已经舍入的上游、极端高阶导数和真正不可表示的结果。目标设备的 sigmoid/exp 次正规数、FTZ、四因子 VJP 舍入及执行成本、保存输入的反向显存、checkpoint 重算、默认容量资源和真实数据学习质量按既有诊断统一实测。
+- EC-01 至 EC-41 全部目标环境、真实 TensorBoard/第三方 PLY、真实数据库和学习质量待验保持有效。本轮不要求用户单独验证。
+
+## EC-43 新增 / 继续待验证
+
+- 在目标 Windows/Python 3.11/CUDA BF16 上验证 `fp32_geometry_tanh` 的原生前向一致性、常规输入和饱和输入的解析梯度，特别是 BF16 输出回传时的舍入、FP32 次正规数/FTZ、±80 分支边界及最大有限上游。随后验证 GC/CGC 的实际 kernel MLP 梯度、分组/分块及无效邻边隔离，以及 Structure 的真实连续参考更新、跨层梯度与非重入 activation checkpoint。当前 Linux CPU 的定向验证不等同于目标设备通过。
+- 两处几何 FP32 调用路径保留原前向；本轮未更改普通可配置特征激活中的 `nn.Tanh` 或其他门控。新反向保存原始 FP32 输入并增加逐元素指数与乘除算术；目标默认容量显存、训练吞吐、CUDA 算子性能及实际学习效果仍须按既有统一诊断验证。已舍入/非有限的上游梯度、BF16 回传和设备次正规数限制不能由本改动消除。
+- EC-01 至 EC-42 全部目标环境、实际依赖、真实数据及资源/学习质量待验事项完整保留，不要求用户本轮单独验证。
+
+## EC-44 新增 / 继续待验证
+
+- 在目标 Windows/Python 3.11/CUDA BF16 统一运行 `test_core` 与相关生产模块；验证 `learned_gate_sigmoid` FP32/BF16 原生前向及 dtype、饱和正负 logit、有限大上游、设备次正规数/FTZ 和梯度返回 BF16 时的舍入。重点核对真实 GC 邻边动态权重、ECA/MLP CA、共享/独立 Geometry EMA、GRC 局部门、Encoder/Structure/Decoder 分组门、Decoder 通道门、padding/全空 key、非重入 checkpoint、多步完整反向与真实训练 update。当前 Linux CPU 的七项新增功能均通过；相关七模块117项（111通过、6 CUDA BF16跳过）不等同于目标平台通过。
+- 原前向、特征 autocast、门控位置、原公式和 schema 保持。真实不可表示值、已发生的 BF16 量化及设备次正规数限制不由本次实现消除。新增指数、除法及乘积反向和 FP32 临时张量的目标 GPU 默认容量时间、峰值显存、checkpoint 重算及实际学习质量按既有诊断方法统一实测，不宣称 CPU 验证代表 GPU 性能收益。
+- EC-01 至 EC-43 全部累计目标环境、实际依赖、第三方 PLY、TensorBoard、真实数据库及学习质量待验保持有效。本轮无需用户单独验证。
+
+## EC-45 新增 / 继续待验证
+
+- 随 `test_core`、P1–P3 及 README §7 在目标 Windows/Python 3.11/CUDA BF16 上复测 `learned_silu` 的 FP32/BF16 原生前向、极负尾和普通区间、-80 分支边界、正负有限上游、次正规数/FTZ、真实不可表示和非有限值、仿射层 BF16 梯度舍入。用实际 CUDA 张量复测 `tests.geometry_convolution.TestComponents` 四项 EC-45 功能案例，并验证真实 GRC、Structure、Decoder FFN、配置 SiLU 的 MLP、padding/全空行、checkpoint 多步反向及正式训练 update。Linux CPU 四项新增定向及相关七模块121项（115通过、6真实 CUDA BF16跳过）不是目标平台通过证据。
+- 保持原 F.silu 前向；其负尾输出仍可能舍入为零，不承诺恢复已量化/下溢的上游、驻点附近的任意相消、所有极端高阶导数、真实不可表示值或设备 FTZ 行为。新 VJP 额外保存输入，并使用 FP32 指数、逐元素分支、除法及乘积。默认容量长序列、checkpoint 重算、反向显存、吞吐与真实学习质量沿用既有性能诊断；本轮未实测目标 GPU 资源，不声称有加速。
+- EC-01 至 EC-44 所有累计 Windows/CUDA、TensorBoard、第三方 PLY、真实数据库、真实学习及默认容量资源待验保持有效，不要求用户本轮单独验证。
+
+## EC-46 新增 / 继续待验证
+
+- 随 `test_core`、P1–P3 及 README §7 在目标 Windows/Python 3.11/CUDA BF16 上统一验证 `learned_gelu` 的原生前向、dtype、`torch.special.erfcx` CUDA 后端、普通点和负尾解析 VJP、-10 计算顺序切换、正负及零上游、极端有限尺度和实际次正规数/FTZ。复测 `tests.geometry_convolution.TestComponents` 中三项 EC-46 定向、`tests.incremental_decoder.TestDecoderMath.test_causal_gelu_preserves_gradient_through_cached_input`，以及实际 GC/CGC、Encoder、双记忆、预测头、历史编码、因果卷积缓存和整网非重入 checkpoint 完整跨步反向与训练 update。当前 Linux CPU 四项新增功能及七模块125项（119通过、6 CUDA BF16跳过）并非目标平台通过证据。
+- 原 F.gelu exact 前向保持；原前向舍入、极端正向中间溢出、驻点附近消去、已量化上游、非有限或真实不可表示值及极端高阶导数不在本轮保证范围。新 VJP 保存实际输入，增加 FP32 erfcx、指数及逐元素运算；目标默认容量下的反向显存、耗时、checkpoint 重算、吞吐和真实学习质量按既有诊断统一实测。本轮未测 GPU 性能，不保证加速。
+- EC-01 至 EC-45 的全部累计 Windows/CUDA、实际依赖、TensorBoard、第三方 PLY、真实数据库、真实学习及默认容量待验完整保留，无需用户本轮单独验证。
+
+## EC-47 新增 / 继续待验证
+
+- 随 `test_core`、P1–P3 及 README §7 在目标 Windows/Python 3.11/CUDA BF16 验证显式 `fp32_softmax`：FP32 原生前向、普通与主概率饱和行、0.5 分支附近、同上游公共分量、正负大有限上游与次正规概率/FTZ、掩码广播、单 key、全空、非有限传播及原生 SDPA 独立路径。用实际 CUDA 张量复测 `tests.geometry_convolution.TestComponents` 中两项 EC-47 定向；复测真实 `TestConvolutions.test_cgc_peaked_softmax_weight_gradient_checkpoint`、`tests.dual_memory.TestObservationMemory.test_peaked_fusion_softmax_preserves_both_level_gradients`、GC 尺度门、共享/独立 Geometry EMA 通道池化、Structure 的真实 CGC 连续参考及整网非重入 checkpoint、多步反向和真实训练 update。
+- 本轮仅对显式 FP32 Softmax 使用基于原生概率的解析 VJP，不恢复已舍入为零的前向概率，不改变原生 SDPA 后端，也不承诺所有有限大归约、微小概率、极端高阶导数、BF16 仿射及连续参考累加的可表示性。首次 CGC 专项构造观察到大自邻位置项与微小竞争项在 BF16 反向的坐标累加中相消；最终专项将消息设为仅随真实特征变化以隔离 Softmax/距离权重 VJP，而不是宣称解决该独立累加边界。目标设备需复测实际真实网络中的坐标梯度与学习。
+- 新增 `max/gather`、点积及若干稠密逐元素反向操作，按原分块执行，无额外两两雅可比矩阵、主机数据同步或 FP64 边缓冲。目标 GPU 默认容量反向显存、吞吐、checkpoint 重算及实际训练效果未测，沿用 EC-16/README §7 诊断。EC-01 至 EC-46 全部累计目标环境、实际依赖、TensorBoard、第三方 PLY、真实数据库与学习质量和性能待验继续保留，本轮无需用户单独运行。
+
+## EC-48 新增 / 继续待验证
+
+- 随 `test_core`、P1–P3 及 README §7 在目标 Windows/Python 3.11/PyTorch 2.10.0 cu128/RTX 50 上复测共享 `learned_tanh` 和原几何 `fp32_geometry_tanh`，包括 BF16/FP32 的原生前向及 dtype、普通和饱和区、大有限上游、次正规数/FTZ、非有限传播和普通点高阶反向。实际 CUDA 张量复测 `tests.geometry_convolution.TestComponents` 的 EC-48 三项功能及 `tests.incremental_decoder.TestDecoderMath.test_causal_tanh_preserves_gradient_through_cached_input` 中的 FP32/BF16、非重入 checkpoint、mask、跨步缓存；独立构造已有合法 `activation=tanh` 配置的 GC/CGC、CA/融合、历史/预测头与因果卷积进行真实整网训练及部署一致性实测，默认 YAML 不修改。
+- 该改动仅使用真实存储 logit 的解析 VJP，不恢复 BF16 量化已丢失的输入信息，不消除仿射层/缓存梯度累加相消或不可表示的最终梯度。新增特征 Tanh 反向使用 FP32 逐元素计算及原 dtype 回写；目标 GPU 资源代价、设备内核及真实数据学习未测。原 EC-01 至 EC-47 的环境、整网、真实数据、TensorBoard、第三方 PLY 与性能待验完整保留。本轮无需用户单独验证，累计至最终实测。
+
+## EC-49 新增 / 继续待验证
+
+- 随 `test_core`、P1–P3 及 README §7，在目标 Windows/Python 3.11/PyTorch 2.10.0 cu128/RTX 50 上复测共享 6D 安全单位化：原前向及右手矩阵、近零/近共线及并列轴回退、实际有限极端旋转向量和上游、恢复的次正规及正常微小切向梯度、`frexp/ldexp` CUDA/FTZ、混合非有限行、普通二阶导数。用实际 CUDA 张量复测 `tests.foundation_geometry.TestPlateGeometry` 三项 EC-49 定向，尤其实际板件角点、FP32/BF16 autocast 和非重入 checkpoint；随后随原验收验证真实 Decoder 头、历史几何、D4/Hungarian、N+1 训练及统一生成。当前 Linux CPU 五模块89项（85通过、4 CUDA BF16跳过）不代表目标平台通过。
+- 新反向保持原几何 FP32 前向及回退，不保证两个近等乘积的消去、真实不可表示梯度、输入/上游量化、所有极端高阶或后续叉积/仿射/历史累加的精确性。每步四处单位化的配对尾数/指数操作、额外保存张量、CUDA 算子发射开销、反向时间/显存和 checkpoint 重算按既有默认容量诊断统一实测，真实训练学习质量待实际数据库；本轮未测目标 GPU 性能，不宣称加速或学习收益。
+- EC-01 至 EC-48 的全部累计 Windows/CUDA、实际依赖、TensorBoard、第三方 PLY、真实数据及学习质量、默认容量待验保持有效。无需用户逐轮单独运行。
+
+## EC-50 增补
+
+- 随 P1–P3/test_core 在目标 Windows/Python 3.11/CUDA BF16 上统一复测显式 FP32 Softmax 非主导均匀/近均匀权重、共同/近共同同向有限上游、零概率及全空 mask、极大正负上游、EC-47 主权重路径和非主导混合符号路径；核对实际 GC/CGC、Geometry EMA、观测记忆融合、FP32/BF16 checkpoint 和真实训练。施工 Linux CPU 两项新增专项和相关135项功能回归已实际完成。
+- 保持原生概率，不恢复前向已下溢信息；混合符号极端加权归约及相消、其他仿射/梯度累加、真实不可表示结果、设备次正规数/FTZ 和极端高阶导数仍受限制。新增两次按权重轴的符号存在性归约及 mask 的目标默认容量开销、显存、checkpoint 重算与实际学习质量按 EC-16/README §7 集中测量；不增加全量两两雅可比或替换 SDPA。
+- 完整保留 EC-01 至 EC-49 的目标 Windows/CUDA、真实 TensorBoard、第三方 PLY、真实数据库学习及默认容量资源待验。本轮无需用户单独运行验证。
+
+## EC-51 新增 / 继续待验证
+
+- 随 P1–P3、`test_core` 与 README §7 在目标 Windows/Python 3.11/PyTorch 2.10.0 cu128/RTX 50 上复测 GC 含 ε 邻边归一化：相同/近相同消息、16/32/64/128 邻边、同向及混合符号上游、有效零权重、无效边和全空行、正负大有限上游及小分母、次正规梯度和 FTZ。用实际 CUDA 张量复测 `tests.geometry_convolution.TestComponents.test_gc_weight_normalization_epsilon_vjp`、`test_gc_weight_normalization_hessian_and_invalid_rows`，以及 `TestConvolutions.test_gc_equal_messages_retain_epsilon_weight_gradient` 的共享组、FP32/BF16、分块和非重入 checkpoint。随后验证真实 Stem/Transition/GRC、共享/独立 Geometry EMA、整网 N+1 反向与 AdamW/EMA update。当前 Linux CPU 相关138项（132通过、6 CUDA BF16跳过）不是目标设备通过证据。
+- 保留原 FP32 前向、权重 ε 分母和可选均值；不将 GC 当作 Softmax、也不修改 CGC/SDPA。极端混合符号点积/差值、真正不可表示的梯度、已发生的消息/上游量化、仿射累加、设备 FTZ 及任意极端高阶仍有精度边界。新增行级 min/max 和加权归约、若干逐元素 FP32 反向操作、保存张量及 checkpoint 重算的真实 GPU 显存/耗时和默认容量吞吐按 EC-16 诊断统一测量；真实数据库学习质量待测。
+- EC-01 至 EC-50 全部累计 Windows/CUDA、真实 TensorBoard、第三方 PLY、真实数据、学习质量及默认容量资源待验保持有效。无需本轮用户单独验证。
+
+## EC-52 新增 / 继续待验证
+
+- 随 P1–P3、`test_core` 和 README §7，在目标 Windows/Python 3.11/PyTorch 2.10.0 cu128/RTX 50 上复测 GC ε 权重归一化的弱权重异消息行：16/64/128 强边、有效零/近零权重、正负同向和受保护混合符号、普通及大有限上游、小分母 EC-51 回退、非有限/无效槽及普通二阶导数。复测 `tests.geometry_convolution.TestComponents.test_gc_weight_normalization_weak_outlier_vjp` 与 `TestConvolutions.test_gc_weak_outlier_retains_strong_edge_gradient`，包括真实共享组、分块、FP32/BF16、非重入 checkpoint，再随统一验证检查实际 Stem/Transition/GRC、Geometry EMA、整网 N+1 和 AdamW/EMA update。新增测试当前使用 CPU FP32/BF16；目标 CUDA 专项应在实际 CUDA 张量上复测。Linux CPU 七模块140项（134通过、6 CUDA BF16跳过）不代表目标平台通过。
+- 新数值参考只重排真实商式反向，不修复前向已经舍入的概率/消息，不保证极端强相消混合符号、差值或点积溢出、输入/上游/仿射累加量化、真实不可表示值、设备次正规数/FTZ 或全部极端高阶导数。对 D<1 的原 EC-51 小分母计算顺序保持。本轮增加一次 FP32 邻边轴乘积归约和行级参考选择，仍按原分块、线性邻边复杂度，无全量两两雅可比或主机数据同步；实际 CUDA 峰值显存、吞吐、checkpoint 重算及真实数据学习质量按 EC-16 统一诊断，未声称目标 GPU 性能收益。
+- EC-01 至 EC-51 的全部累计 Windows/CUDA、实际依赖、TensorBoard、第三方 PLY、真实数据库、学习质量及默认容量资源待验保持有效。用户无需本轮单独执行。
+
+## EC-53 新增 / 继续待验证
+
+- 随 P1–P3、`test_core` 与 README §7 在目标 Windows/Python 3.11/PyTorch 2.10.0 cu128/RTX 50 上复测显式 FP32 Softmax 非主导混合行：真实弱反向竞争、加权贡献占优/强相消选择边界、64/128 等多 key、正负方向、最大有限上游与宽差、次正规数/FTZ、零概率和有效 mask、普通二阶导数。用实际 CUDA 张量复测 `tests.geometry_convolution.TestComponents.test_fp32_softmax_diffuse_weak_opposing_messages` 与 `TestConvolutions.test_cgc_diffuse_weak_opposing_message_retains_strong_gradient`，检查真实共享组、分块、BF16、非重入 checkpoint，再随原验收检查 CGC 连续参考、GC/CGC 尺度门、Geometry EMA、双记忆、N+1 完整训练及 AdamW/EMA。当前 Linux CPU 七模块142项（136通过、6 CUDA BF16跳过）不代表目标设备通过。
+- 本次参考选择不是对所有混合行的精确求和保证；强相消、不确定或代表上游远离估计的行保留原零参考。原生前向概率舍入、极端归约与梯度累加、不可表示的值、设备 FTZ 及任意极端高阶仍有限。新增两次权重轴归约及 FP32 临时张量的目标设备默认容量反向峰值显存、耗时、checkpoint 重算、实际吞吐及真实数据学习按 EC-16/README §7 统一实测，不承诺加速。
+- EC-01 至 EC-52 的全部累计目标环境、真实 TensorBoard、第三方 PLY、真实数据库、学习质量及默认容量资源待验完整保留。本轮无需用户逐轮单独验证。
+
+## EC-54 新增 / 继续待验证
+
+1. 目标 Windows/Python 3.11/CUDA BF16：在 RTX 50 系列目标设备复测 GC ε 权重归一化宽差反向、相干混合行有效零权重边、分母大于/小于1、真实不可表示梯度和无效 mask。以 `tests.geometry_convolution` 中两个 EC-54 专项的独立参考及真实 GC 参数/输入梯度为依据，检查 CUDA FP32、BF16 autocast、非重入 checkpoint 及实际 FTZ/舍入行为。现有新增测试用 CPU 张量及 CPU BF16 autocast；目标测试需使用对应 CUDA 张量，而不是将 CPU 专项结果当作 GPU 验收。
+2. 对大规模邻域评估新增有限性判断、逐边宽差加权差、半单位商式及其临时张量的 GPU 显存/吞吐影响；实际长序列训练、梯度累加和学习质量尚未测量。不保证任意混合符号归约、上游或下游梯度累加、所有极端高阶梯度均可表示或精确。
+3. EC-01 至 EC-53 的全部目标设备、真实数据、依赖及资源待验原样保留。本轮仅执行五项定向和七个相关功能模块的 CPU 回归；无全量 `test_core` 或目标 GPU 验收结论。
+
+## EC-55 新增 / 继续待验证
+
+- 随 P1–P3、`test_core`、README §7 在目标 Windows/Python 3.11/PyTorch 2.10.0 cu128/RTX 50 上复测 GC 小分母参考选择：D<1、EPS 占优与 EPS/D=0.5 附近、正规/次正规候选 ε 分子、同向及相干混合符号、近抵消边的真实方向、零/弱权重有效边、无效槽、宽差及大上游。使用实际 CUDA 张量复测 `tests.geometry_convolution` 两项 EC-55 定向的独立 FP64 参考、真实 GC 动态权重特征/参数梯度、共享组、chunk、BF16 autocast 和非重入 checkpoint。随后复查真实观测 Encoder、Geometry EMA、完整 N+1 反向及 AdamW/EMA update。当前 Linux CPU 七模块146项（140通过、6 CUDA BF16跳过）不代表目标设备验收。
+- 新参考选择仅重排原解析 VJP，不保证任意近根相消、高阶极端值、设备 FTZ、输入/上游/梯度累加量化或真不可表示梯度。新增行级判定和实际 CUDA 默认容量反向显存/耗时、checkpoint 重算、真实数据学习按 EC-16 诊断统一实测，不承诺加速或学习收益。
+- EC-01 至 EC-54 所有累计目标设备、真实 TensorBoard、第三方 PLY、实际数据库、学习质量及资源待验完整保留；本轮无需用户单独验证。
+
+## EC-56 新增 / 继续待验证
+
+- 随 P1–P3、`test_core` 与 README §7 在目标 Windows/Python 3.11/PyTorch 2.10.0 cu128/RTX 50 上验证 GC ε 归一化小分母、次正规乘积与多项微小贡献：D<1、EPS占优、有限正负混合/同向上游、有效零/弱权重边、无效 mask、FP32 二进制工作尺度、CUDA 次正规数与 FTZ。以实际 CUDA 张量复测 `tests.geometry_convolution.TestComponents.test_gc_small_denominator_amplifies_tiny_weighted_products` 及 `TestConvolutions.test_gc_tiny_weighted_products_retain_accumulated_feature_gradient`，分离归一化 FP32 VJP 与真实 BF16 仿射梯度量化，再统一验证共享组、chunk、非重入 checkpoint、真实 Encoder/Geometry EMA、N+1 监督和 AdamW/EMA 更新。当前 Linux CPU 七模块148项（142通过、6 CUDA BF16跳过）不是目标设备验收。
+- 本轮保持原前向及原 EPS 语义，不修复前向权重/消息、上游或后续 BF16 已量化的数值、混合正常量级积的强相消、设备 FTZ、真实不可表示结果或所有极端高阶导数。新增行级判定、稠密备用算术的实际 CUDA 时间、显存、checkpoint 重算及真实学习质量按 EC-16 统一诊断；未测目标 GPU，不宣称加速或学习收益。
+- EC-01 至 EC-55 所有目标设备、真实 TensorBoard、第三方 PLY、实际数据库、学习质量和默认容量资源的待验完整保留，本轮不需要用户单独执行。
+
+## EC-57 新增 / 继续待验证
+
+- 随 P1–P3、`test_core` 与 README §7 在目标 Windows/Python 3.11/PyTorch 2.10.0 cu128/RTX 50 验证共享 `_weighted_message_sum`：实际存储概率/消息、正常和全微小乘积通道、正负及混合符号、有效零权重、无效 mask、非有限传播、FP32 次正规数/FTZ、BF16 投影与回写，训练/推理一致及双线性 VJP。用实际 CUDA 张量复测 `tests.geometry_convolution.TestComponents.test_weighted_message_sum_tiny_products_and_bilinear_vjp`、`TestConvolutions.test_gc_tiny_weighted_products_retain_accumulated_feature_gradient`、`test_cgc_tiny_neighbor_aggregate_shared_groups_checkpoint` 的共享组、分块、真实梯度及非重入 checkpoint，再检查真实 Encoder/Geometry EMA、Structure 连续参考、完整 N+1 监督和 AdamW/EMA update。Linux CPU 相关150项（144通过、6 CUDA BF16跳过）不是目标设备验收。
+- 新增每块逐通道最大值、备用乘积与选择临时张量，实际 CUDA 默认容量的训练/推理峰值显存、吞吐、checkpoint 重算及真实学习质量按 EC-16 统一诊断。只解决归一化后的全微小乘积通道，未恢复权重、消息或后续 BF16 量化、设备 FTZ、正常量级混合项任意相消及跨尺度/其他归约，不声称性能收益。
+- EC-01 至 EC-56 的全部目标设备、真实 TensorBoard、第三方 PLY、真实数据库、学习质量及默认容量资源待验继续完整保留。本轮不要求用户逐轮验证。
+
+## EC-58 新增 / 继续待验证
+
+- 随 P1–P3、`test_core` 与 README §7，在目标 Windows/Python 3.11/PyTorch 2.10.0 cu128/RTX 50 上复测 `components.fp32_weighted_sum` 在 GC/CGC 邻边和尺度融合、GC 可选均值融合、观测记忆静态插值和多级融合中的行为：正规/全微小乘积通道、正负实际特征、有效零权重、无效 mask、缺失级、全空行、零距离优先、正常及极端权重、设备 FP32 次正规数/FTZ、BF16 投影及回写。用实际 CUDA 张量复测 `tests.geometry_convolution.TestConvolutions.test_multiscale_tiny_fusion_shared_groups_checkpoint`、`tests.dual_memory.TestObservationMemory.test_tiny_interpolation_preserves_selected_feature_sum` 和 `test_tiny_multilevel_fusion_retains_interpolated_features_checkpoint` 的真实梯度、共享组、chunk 和非重入 checkpoint。随后验证整网双记忆、N+1 自主监督及 AdamW/EMA 更新。当前 Linux CPU 七模块153项（147通过、6 CUDA BF16跳过）不是目标设备通过证据。
+- 新增逐通道极值与备用乘积计算、临时缓冲和选择；实际 GPU 训练/推理峰值显存、吞吐、checkpoint 重算及真实学习质量随 EC-16 与 README §7 统一实测。静态插值权重只保存 feature VJP 所需权重。未修复前序量化、真实不可表示值、普通量级混合项的任意相消、设备 FTZ 或其他独立归约；不宣称加速。未执行全量 test_core。
+- EC-01 至 EC-57 全部目标设备、实际依赖、真实 TensorBoard、第三方 PLY、真实数据库、学习质量及默认容量资源待验保持有效；用户本轮无需逐项验证。
+
+## EC-59 新增 / 继续待验证
+
+- 随 P1–P3、`test_core` 与 README §7 在目标 Windows/Python 3.11/PyTorch 2.10.0 cu128/RTX 50 上验证共享 `fp32_weighted_sum` 的 weight VJP 通道点积：普通/全微小乘积、正负混合、有效零权重、最大有限上游与零消息、次正规数/FTZ、真实非有限传播、普通高阶导数及实际 BF16 仿射回写。以真实 CUDA 张量复测 `tests.geometry_convolution.TestComponents.test_weighted_message_sum_tiny_channel_weight_vjp` 和 `TestConvolutions.test_gc_cgc_tiny_channel_weight_gradient_checkpoint`，独立 FP64 参考、共享组、GC 无效和空行、连续参考、chunk、非重入 checkpoint；继续按既有入口统一复测实际观测/结构双记忆、N+1 监督及 AdamW/EMA update。当前 Linux CPU 相关155项（149通过、6目标 CUDA BF16跳过）不是目标环境验收。
+- 新增每个 item 的极值、逐通道安全放大因子、稠密备用 FP32 乘积与选择缓冲（仅需权重 VJP 时执行）。目标 GPU 默认容量的峰值显存、反向时间/吞吐、checkpoint 重算与真实数据学习效果按 EC-16 诊断集中实测。未修复含正常量级项的强相消、极端溢出、设备 FTZ、前序或后续 BF16 量化、实际不可表示结果或任意极端高阶导数；不宣称加速。
+- EC-01 至 EC-58 的全部目标设备、实际依赖、真实 TensorBoard、第三方 PLY、真实数据库、学习质量及默认容量资源待验完整保留。未重跑全量 test_core；用户无需本轮逐项验证。
+
+## EC-60 新增 / 继续待验证
+
+- 随 P1–P3、`test_core` 与 README §7 在目标 Windows/Python 3.11/PyTorch 2.10.0 cu128/RTX 50 上验证共享 `fp32_weighted_sum` 权重 VJP 宽范围：实际有限乘积/归约溢出后的正负抵消、真实不可表示梯度、最大有限乘数和零积、有效零权重、实际非有限输入、EC-59 微小乘积、FP32/BF16 dtype、`frexp/ldexp` CUDA 与设备 FTZ。用实际 CUDA 张量复测 `tests.geometry_convolution.TestComponents.test_weighted_message_sum_wide_channel_weight_vjp` 和 `TestConvolutions.test_gc_cgc_wide_channel_weight_gradient_checkpoint` 的独立参考、真实动态权重仿射、共享组、chunk、padding/空行及非重入 checkpoint。随后统一验证真实观测/结构双记忆、完整 N+1 反向及 AdamW/EMA update。现有 CPU 定向及七模块157项（151通过、6 CUDA BF16跳过）不是目标平台验收。
+- 新增稠密尾数/指数、行极值、逐通道放缩及备用归约（仅权重 VJP 路径，仍在设备端按原 chunk 执行）；目标 GPU 默认容量的反向显存、时间、checkpoint 重算、实际吞吐与真实数据学习按 EC-16 统一诊断。范围保护不修复任意强相消、工作单位中极小残差、普通有限但不准确的点积、BF16 量化、设备 FTZ、真实不可表示或任意极端高阶，不宣称加速。
+- EC-01 至 EC-59 全部累计 Windows/CUDA、实际依赖、TensorBoard、第三方 PLY、真实数据库、学习质量及默认容量资源待验完整保留。本轮未重跑全量 test_core，用户无需逐项执行。
+
+## EC-61 新增 / 继续待验证
+
+- 随 P1–P3、`test_core` 与 README §7 在目标 Windows/Python 3.11/PyTorch 2.10.0 cu128/RTX 50 上验证 Geometry EMA 的共享 FP32 通道得分及双分支融合。用实际 CUDA 张量复测 `tests.observation_encoder.TestGeometryEMA.test_tiny_channel_scores_retain_gate_scale_gradient`、`test_two_branch_tiny_fusion_keeps_actual_feature` 与扩展的 `test_gate_formula_zero_layers_and_disabled`：正负次正规数、设备 FTZ、原生通道 softmax、普通及微小/宽动态范围权重 VJP、零系数、共享/独立组、mask、零深度、非重入 checkpoint、FP32/BF16 dtype 回写；随后统一复测实际 GC/CGC 分支、观测与结构双记忆、完整 N+1 监督及 AdamW/EMA update。当前新增专项用 CPU 张量，CPU 七模块159项（153通过、6 CUDA BF16跳过）不是目标设备通过证据。
+- 共享通道得分以转置视图传入，不显式为各 token 扩展概率；双分支融合增加 stack、系数和共享归约临时张量。实际目标 GPU 默认容量训练/推理峰值、耗时、吞吐与 checkpoint 重算按 EC-16 统一诊断，真实学习质量待实际数据库。未修复独立得分相加、门控仿射、补数和其他梯度累加的任意极端误差、设备 FTZ、真实不可表示值或已量化信息，不承诺加速。
+- EC-01 至 EC-60 的全部目标设备、实际依赖、真实 TensorBoard、第三方 PLY、真实数据库、学习质量及默认容量资源继续累计。用户无需本轮单独验证。
+
+## EC-62 新增 / 继续待验证
+
+- 随 P1–P3、`test_core` 与 README §7 在目标 Windows/Python 3.11/PyTorch 2.10.0 cu128/RTX 50 上使用实际 CUDA 张量复测 `tests.geometry_convolution.TestComponents.test_fp32_softmax_tiny_competition_vjp`、`TestConvolutions.test_cgc_tiny_competition_retains_reference_gradient` 及既有 Softmax 普通/混合/宽差 VJP：单/双强项、正负次正规数、设备 FTZ、FP32 几何坐标梯度、实际 BF16 动态权重仿射回写、共享组、chunk、非重入 checkpoint、零概率及全空 mask。随后统一复测真实观测/结构双记忆、完整 N+1 监督及 AdamW/EMA update。新增专项在本环境为 CPU 实际张量；七模块161项（155通过、6 CUDA BF16跳过）不能当作目标设备验收。
+- 评估全微小加权差行的极值判断、二进制工作单位、稠密备用 VJP 对目标设备默认容量反向时间、峰值显存、吞吐及 checkpoint 重算的影响；真实数据及学习质量按 EC-16 统一诊断。不保证任意强相消、普通点积溢出、真实不可表示梯度、前序量化或硬件 FTZ，不宣称性能改善。
+- EC-01 至 EC-61 全部累计 Windows/CUDA、实际依赖、真实 TensorBoard、第三方 PLY、真实数据库、学习质量及默认容量资源待验完整保留。本轮未重跑全量 test_core，用户无需逐项执行。
+
+## EC-63 新增 / 继续待验证
+
+- 在目标 Windows/Python 3.11/PyTorch 2.10.0 cu128/RTX 50 使用实际 CUDA 张量统一复测 `tests.geometry_convolution.TestComponents.test_pooling_std_retains_near_mean_mixed_sign_token` 和 `test_mlp_ca_std_near_mean_gradient_checkpoint` 及既有池化/CA 专项；检查真实 FP32/BF16 特征、非重入 checkpoint、普通二阶梯度、极端量级、设备次正规数/FTZ、padding、零方差与全空样本。当前 CPU 相关七模块 163 项（157 通过、6 CUDA BF16 跳过，0 失败、0 错误），不作为目标设备验收。
+- 实测可选 MLP CA 的逐特征平移判定新增布尔工作张量、归约耗时、峰值显存及 checkpoint 重算影响。ECA 默认路径没有此新增判断。原 FP32 均值求和仍有普通舍入和强相消边界；不将本轮局部精度修复外推为所有排列或真实学习质量改善。
+- EC-01 至 EC-62 全部累计目标设备、实际依赖、真实 TensorBoard、第三方 PLY、真实数据库、学习质量与默认容量资源待验完整保留。未重跑全量 test_core；用户本轮无需单独验证。
+
+## EC-64 新增 / 继续待验证
+
+- 在目标 Windows/Python 3.11/PyTorch 2.10.0 cu128/RTX 50 上用真实 CUDA 张量复测 `tests.set_supervision.TestPlateSetMath.test_weighted_thickness_range_protection_real_hungarian` 和 `test_weighted_thickness_zero_nonfinite_and_higher_derivatives`：FP32 次正规数、FTZ、frexp/ldexp、正常与极端归一化比值、二次代价和最终权重、正负实际厚度 VJP、零差、真不可表示结果、CPU Hungarian 矩阵传输、FP32/BF16 autocast、匹配 pair_chunk 及非重入 checkpoint；随后统一实测真实 N+1 训练、AdamW/EMA 和固定评价。当前 CPU 相关七模块 165 项（159 通过、6 CUDA BF16 跳过，0 失败、0 错误），24.496s，退出 0，不作为目标设备验收。
+- 新增备用 FP32 尾数/整数指数与选择张量在原 pair_chunk 内工作，不添加主机同步、FP64 网络路径或额外匹配。本轮不恢复输入、厚度差、后续总损失/梯度累加已经量化的信息，不保证任意极端高阶导数或设备 FTZ。实际匹配/反向耗时、峰值显存、真实数据库学习质量随 EC-16/README §7 集中实测，不宣称加速。
+- EC-01 至 EC-63 全部累计 Windows/CUDA、实际依赖、TensorBoard、第三方 PLY、真实数据库、学习质量与默认容量资源待验保留。本轮不要求用户逐项执行验证。
+
+## EC-65 新增 / 继续待验证
+
+- 在目标 Windows/Python 3.11/PyTorch 2.10.0 cu128/RTX 50 使用实际 CUDA 张量复测 `tests.set_supervision.TestPlateSetMath.test_wide_corner_distance_preserves_real_hungarian_and_vjp` 和 `test_wide_corner_distance_selection_nonfinite_and_higher_derivatives`：有限超范围 3D 范数、beta 大小、普通及宽 D4 候选、实际有限/真不可表示代价、原坐标极小方向、FTZ、大正负上游、FP32/BF16 autocast、pair_chunk、非重入 checkpoint、CPU Hungarian 与实际 N+1 训练、AdamW/EMA 更新。当前 CPU 八模块186项（180通过、6 CUDA BF16跳过，0失败、0错误）不作为目标设备验收。
+- 新增单位标记、候选共同半单位与恢复操作，保持单次缩放范数和单次四角归约及原 pair_chunk；实际匹配/反向峰值显存、耗时、checkpoint 重算和真实数据库学习按 EC-16/README §7 集中实测。本轮不恢复中心差、角点偏移差或合成差向量中已溢出/舍入的信息，不保证实际不可表示值、设备 FTZ、任意极端高阶导数或性能收益。
+- EC-01 至 EC-64 全部累计 Windows/CUDA、实际依赖、TensorBoard、第三方 PLY、真实数据库、学习质量及默认容量资源待验完整保留；未重跑全量 test_core，用户本轮无需单独验证。
+
+## EC-66 新增 / 继续待验证
+
+- 随 P1–P3、`test_core` 和 README §7，在目标 Windows/Python 3.11/PyTorch 2.10.0 cu128/RTX 50 上使用实际 CUDA 张量复测 `tests.set_supervision.TestPlateSetMath.test_corner_cancellation_preserves_real_hungarian_and_vjp` 和 `test_corner_cancellation_low_tail_and_higher_derivatives`：有限异号近抵消、单/双减法低位、余量和尾数、真零差、正负实际梯度、默认及小 beta、FP32/BF16 autocast、设备舍入/次正规数/FTZ、真实 D4/Hungarian、pair_chunk、非重入 checkpoint、中心/尺寸/旋转梯度及正常二阶导数；随后统一实测实际 N+1、AdamW/EMA 及固定评价。当前 CPU 三模块 63 项（61通过、2目标 CUDA BF16跳过，0失败、0错误）不代表目标设备验收。
+- 评估新增每块 4×4 三维角点差的 FP32 余量、有限性/近抵消条件及临时张量对实际匹配、反向时间/峰值、checkpoint 重算和真实数据库学习的影响。保持原 pair_chunk、模型和配置。仅补偿已有有限中心/偏移差的选定近抵消区域，不恢复已经溢出或量化的角点/梯度、不保证任意强相消和设备 FTZ，不宣称加速或学习收益。
+- EC-01 至 EC-65 的全部目标设备、实际依赖、真实 TensorBoard、第三方 PLY、真实数据库、学习质量及默认容量资源待验完整保留。未重跑全量 test_core，本轮无需用户逐项验证。
+
+## EC-67 新增 / 继续待验证
+
+- 随 P1–P3、`test_core` 和 README §7，在目标 Windows/Python 3.11/PyTorch 2.10.0 cu128/RTX 50 上以真实 CUDA 张量复测 `tests.set_supervision.TestPlateSetMath.test_d4_nonzero_cost_is_invariant_under_cyclic_reindexing` 与 `test_d4_invariant_matching_and_vjp_in_ordinary_and_half_units`：普通归一化非零代价、八种预测及参考 D4 表示、实际径向项重新编号与构造舍入的区分、宽范数半单位、真非有限和零差、次正规数/FTZ、正负中心/尺寸 VJP、FP32/BF16 autocast、pair_chunk、非重入 checkpoint、真实 CPU Hungarian 与完整 N+1 监督/AdamW/EMA 更新。当前 Linux CPU 三模块65项（63通过、2目标 CUDA BF16跳过，0失败、0错误）不是目标设备验收；新增测试 CPU 张量及 CPU autocast 不可直接当作 CUDA 证据。
+- 按 EC-16/README §7 实测对角配对显式加法、净均值尺度恢复的实际 GPU 匹配时间、峰值显存、checkpoint 重算与真实数据库学习质量。该修复针对相同实际有限径向项的 D4 重排，不保证不同旋转/角点构造或并列梯度选择逐位一致、实际不可表示值、设备 FTZ、任意强相消或所有排列正确舍入；不宣称加速或学习收益。
+- EC-01 至 EC-66 所有累计 Windows/CUDA、实际依赖、真实 TensorBoard、第三方 PLY、真实数据库、学习质量及默认容量资源待验完整保留。未重跑全量 test_core，用户本轮无需逐项验证。
+
+## EC-68 新增 / 继续待验证
+
+- 随 P3、P5、`test_core` 和 README §7 在目标 Windows/Python 3.11/PyTorch 2.10.0 cu128/RTX 50 上，以实际 CUDA 参数及浮点/整数 buffer 复测 `tests.training_engine.TestOptimization.test_weight_ema_constant_state_and_convex_blend` 和 `test_real_default_decay_frozen_then_unfrozen_ema` 的等值保持、默认及近端点系数、宽异号、次正规/FTZ、调度、冻结/解冻、真实 CUDA FP32/BF16 AdamW/EMA 更新及独立 checkpoint 读回；原新增测试实际使用 CPU，不直接作为 CUDA 证据。当前相关五模块44项（41通过、2 CUDA BF16与1 TensorBoard跳过、0失败、0错误）。
+- 按 EC-16/README §7 实测单参数两路图外临时张量及新增条件对实际默认容量 GPU/CPU shadow 的 EMA 峰值资源、耗时、kernel 启动和真实学习的影响；不宣称加速或学习收益，不保证异号任意强相消、极小 decay 标量量化、符号零位模式和设备 FTZ。
+- EC-01 至 EC-67 的全部累计 Windows/CUDA、实际依赖、真实 TensorBoard、第三方 PLY、真实数据库、学习质量及默认容量资源待验完整保留；未重跑全量 test_core，本轮无需用户逐项验证。
+
+## EC-69 新增 / 继续待验证
+
+- 在目标 Windows/Python 3.11/PyTorch 2.10.0 cu128/RTX 50 使用真实 CUDA FP32 参数、实际宽有限梯度、真实 AdamW 状态，复测 `tests.training_engine.TestOptimization.test_wide_finite_global_gradient_clipping`、`test_wide_gradient_failure_preserves_existing_adamw_state` 的同等 CUDA 案例：可表示宽范数、范数超 FP32、正负、真实 Inf/NaN 混合梯度、实际累积样本除法及裁剪系数、冻结参数、FP32 状态、更新/EMA 计数。随后随 P3/P5 统一复测真实 N+1 FP32/BF16 训练和 checkpoint 往返；当前新专项为 CPU，不代表目标 CUDA 验收。
+- 安装目标 TensorBoard 后执行 `tests.training_cli.TestTrainingCLI.test_actual_tensorboard_event_readback`；读取真实 `train/grad_norm` tensor scalar（float64）与 JSONL/CSV 对照，确认超 FP32 范数仍有限，TensorBoard scalar 插件显示正常。`test_wide_finite_gradient_update_and_durable_logs` 已实际 CPU 训练、AdamW/EMA、固定评价及 last 保存，TensorBoard 为记录接口替身，不是实际事件读回。本轮相关三模块 31 项（29通过、1 CUDA BF16 与1 TensorBoard 跳过，0失败、0错误）。
+- 依 EC-16/README §7 实测正常路径原生两个组成操作和 Inf 范数备用路径的同步、GPU FP64 逐参数临时缓冲、峰值资源与耗时；正常原生范数有限时不分配 float64 梯度副本。仍不恢复样本 backward/FP32 累积中已出现的非有限梯度，不改变正常原生范数舍入及极小范数下溢，不承诺实际数据学习或资源收益。
+- EC-01 至 EC-68 的全部累计 Windows/CUDA、实际依赖、真实 TensorBoard、第三方 PLY、真实数据库、学习质量及默认容量资源待验完整保留；未重跑全量 test_core，用户本轮无需单独验证。
+
+## EC-70 新增 / 继续待验证
+
+- 随 P1–P3/P5、`test_core` 与 README §7，在目标 Windows/Python 3.11/PyTorch 2.10.0 cu128/RTX 50 上使用实际 CUDA FP32 旋转、尺寸和板件，复测 `tests.foundation_geometry.TestPlateGeometry.test_rotated_corner_cancellation_and_bilinear_vjp` 与 `tests.set_supervision.TestPlateSetMath.test_rotated_corner_residual_in_real_d4_matching_and_gradient` 的同等 CUDA 案例：普通近抵消、真零/非有限、八种等价表示、正负大小尺度、TwoProduct 乘积余量、设备 `frexp`/`ldexp`、次正规数/FTZ、真实 D4/Hungarian 与配对 VJP、FP32/BF16 autocast、pair_chunk、非重入 checkpoint；随后统一实测 HistoryEncoder、完整 N+1、AdamW/EMA 及固定评价。当前新增测试为实际 CPU；四模块90项（87通过、3目标 CUDA BF16跳过，0失败、0错误）不代替目标验收。
+- 按 EC-16/README §7 实测每板三轴对角线工作张量、拆分尾数和指数算子的 GPU kernel 启动、HistoryEncoder 每步成本、匹配及反向峰值/耗时、checkpoint 重算及真实数据库学习。保持原配置、pair_chunk 和模型规模。该修复仅涉及选定有限正常乘积的近抵消，不恢复已量化输入、先前半尺寸下溢、普通非抵消角点舍入造成的全部微小角点差或任意强相消梯度；不宣称加速或学习收益。
+- EC-01 至 EC-69 的全部累计 Windows/CUDA、实际依赖、真实 TensorBoard、第三方 PLY、真实数据库、学习质量及默认容量资源待验完整保留。未重跑全量 test_core，本轮无需用户逐项验证。
+
+## EC-71 新增 / 继续待验证
+
+- 随 P1–P3/P5、`test_core` 与 README §7，在目标 Windows/Python 3.11/PyTorch 2.10.0 cu128/RTX 50 上使用实际 CUDA FP32 raw 6D、单位轴及板件，复测 `tests.foundation_geometry.TestPlateGeometry.test_rotation_cross_retains_near_collinear_fallback` 和 `test_rotation_cross_vjp_and_near_collinear_corners_checkpoint` 的同等 CUDA 案例：基于实际存储 FP32 单位轴的独立 FP64 叉积参考、双向错误退化回退、严格阈值附近 vector_norm 舍入、正负/宽小上游、真实零与非有限、TwoProduct 与设备 frexp/ldexp、次正规数/FTZ、BF16 autocast、非重入 checkpoint、普通高阶导数；随后统一实测实际 HistoryEncoder、完整 N+1、D4/Hungarian、AdamW/EMA、固定评价与生成。当前新增定向为 CPU 实际张量，四模块 92 项（89 通过、3 CUDA BF16 跳过，0 失败、0 错误）不能作为目标设备验收。
+- 依 EC-16/README §7 实测每次旋转叉积及 VJP 新增的三组两乘积工作张量、稠密尾数/指数操作及 kernel 启动成本，尤其默认容量 Decoder 逐步执行、整体训练峰值与耗时、checkpoint 重算及真实数据库学习。保持原模型结构、几何、配置、监督和状态。只补偿已经存储的有限正常近抵消乘积，不恢复 raw 或前序单位化的舍入/下溢，不保证向量范数阈值处任意设备逐位一致、设备 FTZ、任意强相消/极端梯度或学习与性能收益。
+- EC-01 至 EC-70 的全部累计 Windows/CUDA、实际依赖、真实 TensorBoard、第三方 PLY、真实数据库、学习质量和默认容量资源待验完整保留。本轮未重跑全量 test_core，用户无需逐项验证。
+
+## EC-72 新增 / 继续待验证
+
+- 随 P1–P3/P5、`test_core` 与 README §7，在目标 Windows/Python 3.11/PyTorch 2.10.0 cu128/RTX 50 使用实际 CUDA FP32 raw 6D 和上游梯度复测 `tests.foundation_geometry.TestPlateGeometry.test_rotation_unitize_near_radial_determinants`、`test_rotation_unitize_near_radial_history_corner_checkpoint` 的同等 CUDA 案例：近径向真实非零切向、公共尾数/指数、宽物理乘积、次正规数/FTZ、真径向零及非有限、FP32/BF16 autocast、非重入 checkpoint、普通一阶及混合二阶导数；随后统一实测真实 HistoryEncoder、N+1、D4/Hungarian、AdamW/EMA、固定评价与生成。当前新增测试使用 CPU 实际张量；四模块94项（91通过、3 CUDA BF16跳过，0失败、0错误）不是目标 CUDA 验收。
+- 按 EC-16/README §7 实测四处安全单位化的 VJP 额外三维/两邻项尾数工作张量、指数运算及 kernel 启动对默认容量训练、反向峰值/耗时、checkpoint 重算和真实数据库学习的影响。只补偿有限近抵消尾数行列式，不保证后续任意强相消、真实不可表示结果、前序量化、设备 FTZ 或极端高阶导数。无前向几何、网络状态及监督语义改变，不宣称加速或学习收益。
+- EC-01 至 EC-71 的全部目标 Windows/CUDA、实际依赖、真实 TensorBoard、第三方 PLY、真实数据学习及默认容量资源待验完整保留；未重跑全量 test_core，用户本轮无需逐项验证。
+
+## EC-73 新增 / 继续待验证
+
+- 随 P1–P3/P5、`test_core` 与 README §7，在目标 Windows/Python 3.11/PyTorch 2.10.0 cu128/RTX 50 上以实际 CUDA 张量复测 `tests.incremental_decoder.TestDecoderMath.test_history_relation_near_plane_and_orthogonal_projections` 和 `test_history_projection_vjp_in_actual_incremental_relation_bias` 的同等 CUDA 案例：普通近共面/近正交、实际 FP32 法向和中心差、三项有符号投影、真零与非有限、D4 法向翻转、三乘积的共同单位/TwoProduct/TwoSum、次正规数/FTZ、实际中心与旋转 VJP、BF16 autocast、非重入 checkpoint、真实 N+1、AdamW/EMA、固定评价与生成。当前新增定向使用 CPU，四模块96项（93通过、3目标 CUDA BF16跳过、0失败、0错误）不替代目标验收。
+- 按 EC-16/README §7 实测每新增历史位置一次批量三项投影的额外 `[B,t,3,3]` 工作形状、尾数/加法余量、掩码和指数运算的 GPU kernel 启动、长历史训练及生成时间、反向与 checkpoint 峰值资源和真实数据库学习。仅补偿有限正常近抵消且指数对齐范围安全的乘积，未改变模型结构、配置和监督；不恢复先前中心差/法向量化、极端尺度不安全的乘积或设备 FTZ，不宣称加速或学习收益。
+- EC-01 至 EC-72 的全部累计 Windows/CUDA、实际依赖、真实 TensorBoard、第三方 PLY、真实数据学习及默认容量资源待验完整保留；未重跑全量 test_core，本轮用户无需分散验证。
+
+## EC-74 新增 / 继续待验证
+
+- 随 P0–P3/P5、`test_core` 和 README §7 在目标 Windows/Python 3.11/PyTorch 2.10.0 cu128/RTX 50 复测 `tests.foundation_data.TestSampling.test_near_grid_center_distance_ordering`（CUDA 可用时包含实际 CUDA 输入）和 `test_refined_grid_candidates_across_sampling_adapters` 的同等 GPU 层级案例：原 FP32 网格/中心、近距伪并列与非并列排序反向、中心差低位、真正等距与独立重复记录、共同二进制单位、TwoProduct/TwoSum、frexp/ldexp、稳定 argsort/scatter_reduce、跨补偿块、随机抽取/补足、实际 BF16 autocast、设备次正规数/FTZ、源索引及 padding。随后统一实测真实 Stem/Encoder、双记忆、完整 N+1 训练、评价及独立生成。当前 Linux CPU 相关三模块57项（55通过、2目标 CUDA BF16跳过，0失败、0错误），不是目标验收。
+- 按 EC-16/README §7 实测每次超容量采样新增的全点布尔候选/按组计数、近候选压缩与两字键缓冲、最大位移归约和分块尾数工作张量，对真实超大扫描 CPU 内存/耗时、目标 GPU 层级锚点和细/粗记忆采样 kernel 启动、默认容量训练与推理峰值资源的影响。采用固定65536候选临时块，原真实点、容量、随机源和参数保持；不保证任意极端指数差、不可表示距离、网格键本身舍入或 FTZ 的精确排序，不宣称加速或学习收益。
+- EC-01 至 EC-73 的全部累计 Windows/CUDA、实际依赖、真实 TensorBoard、第三方 PLY、真实数据库、学习质量及默认容量资源待验完整保留；未重跑全量 test_core，用户本轮无需分散验证。
+
+## EC-75 新增 / 继续待验证
+
+- 随 P0–P3/P5、`test_core` 及 README §7 在目标 Windows/Python 3.11/PyTorch 2.10.0 cu128/RTX 50 运行 `tests.geometry_convolution.TestNeighborhood.test_near_coincident_knn_before_topk_and_radius` 与 `tests.dual_memory.TestObservationMemory.test_near_coincident_interpolation_selects_correct_feature_and_gradient` 的真实 CUDA 分支，覆盖普通归一化近重合与极小正距离、direct/mm/auto、highest/high/medium matmul、auto 查询块阈值与尾块、实际 BF16 autocast、近候选覆盖、真正并列与独立重复记录、padding/全空、原非有限错误、最大 K 前缀/半径/统计、实际插值特征及梯度、设备次正规数/FTZ。当前 Linux CPU 相关三模块 106 项（103通过、3目标 CUDA BF16跳过，0失败、0错误），不是目标设备验收。
+- 按 EC-16/README §7 实测 direct 几何对预检同步，mm/auto 的近候选带、全距离矩阵布尔筛选及一维候选索引压缩、每块 65536 对坐标/范数工作张量和 kernel 启动；包含大量近重合/重复坐标的真实层级、默认容量 GC 与双记忆、训练/推理时间与峰值资源。保留原 cdist 模式和 topk，不保证任意后端近零候选带完全覆盖或任意非零近等距离精确排序，不恢复已量化坐标或设备 FTZ，不宣称加速或学习收益。
+- EC-01 至 EC-74 的全部累计 Windows/CUDA、实际依赖、真实 TensorBoard、第三方 PLY、真实数据库学习及默认容量资源待验完整保留；未重跑全量 test_core，用户本轮无需逐项验证。
+
+## EC-76 新增 / 继续待验证
+
+- 在目标 Windows/Python 3.11/PyTorch 2.10.0 cu128/RTX 50，随 P0–P5 及 README §7 实测 `tests.geometry_convolution.TestNeighborhood.test_wide_finite_knn_recovers_before_topk_and_gc`、`tests.dual_memory.TestObservationMemory.test_wide_finite_interpolation_weights_and_feature_vjp`、更新后的 `test_knn_numeric_failure_not_padding`。覆盖 direct/mm/auto（包括实际查询块/尾块跨过25）、highest/high/medium matmul、普通路径保持、CUDA BF16 autocast 下 FP32 几何、设备 FTZ、宽坐标及近上限真实可表示距离、真正不可表示/非有限仍报错、有效/无效源、半径/RMS/统计和实际 GC/跨级特征与反向。当前 Linux CPU 相关三个模块 108 项（105 通过、3 目标 CUDA BF16 跳过，0 失败、0 错误），不是目标环境验收。
+- 按 EC-16/README §7 实测 direct 宽坐标预检、mm/auto 与触发 direct 非有限候选筛选及一维索引压缩、最多65536对坐标/范数临时工作块；密集宽候选的索引总量、设备同步、峰值及时间。不得将本次特殊宽输入的成功外推到所有采样网格/半径/特征可表示范围，不承诺任意近等距精确排序或学习/性能收益。局部协方差公式本轮未改。
+- EC-01 至 EC-75 全部既有 Windows/CUDA、实际 TensorBoard、第三方 PLY、真实数据库学习、默认容量资源等待验保留。未运行全量 test_core，本轮不要求用户分散验证。
+
+## EC-77 新增 / 继续待验证
+
+- 在目标 Windows/Python 3.11/PyTorch 2.10.0 cu128/RTX 50，随 P0–P5、test_core 及 README §7 实测 `tests.geometry_convolution.TestNeighborhood.test_local_covariance_retains_thin_axis_variance` 与 `test_local_covariance_independent_of_feature_matmul_precision` 的实际 CUDA 分支。覆盖普通薄轴和恒定轴、真实近共面点集、有效邻边的两次中心化、六独立矩与 FP32 eigvalsh、highest/high/medium 的实际后端精度（含 TF32）、BF16 autocast、不同 chunk、padding/全空、真实 GC/Encoder/双记忆及特征与参数反向。当前 Linux CPU 相关三模块110项（107通过、3 CUDA BF16跳过，0失败、0错误），不是目标环境验收。
+- 按 EC-16/README §7 实测静态几何残余再中心化、显式六矩归约的 kernel 启动、正常默认 K、可选 eigvalsh、默认容量 CPU/GPU 编码和整网训练/推理峰值/耗时；随后统一测实际数据库学习。无边级3×3全量矩阵，不恢复已量化的相对坐标或任意强相消/FTZ，不保证严格非负最小特征值、逐位一致、加速或学习收益。
+- EC-01 至 EC-76 的所有累计 Windows/CUDA、真实 TensorBoard、第三方 PLY、真实数据库学习及默认容量资源待验完整保留；未重跑全量 test_core，本轮无需单独验证。
+
+## EC-78 新增 / 继续待验证
+
+- 在目标 Windows/Python 3.11/PyTorch 2.10.0 cu128/RTX 50 随 P0–P5、test_core、README §7 运行 `tests.geometry_convolution.TestNeighborhood.test_positive_rounded_knn_ties_at_cutoff_and_inside_prefix` 与 `tests.dual_memory.TestObservationMemory.test_positive_rounded_tie_interpolation_uses_true_neighbors` 的实际 CUDA 分支。重点覆盖 ordinary direct/mm/auto（查询及源容量跨过25的实际块）、最高/高/中 matmul 精度、正有限舍入伪并列的内部前缀和 K 截止、组内公共单位、减法/平方低位、真实并列和重复记录、稳定排序、分块、BF16 autocast、padding/全空、FTZ，实测真实 GC/Encoder/双记忆与特征/参数反向。当前 Linux CPU 直接相关三个模块112项（109通过、3 CUDA BF16跳过，0失败、0错误）不代替目标环境验收；实际不同 matmul 精度下 tie 分布/结果仍待验。
+- 按 EC-16/README §7 实测每查询块末组稠密 bool 比较和 scatter、动态非零候选索引压缩（可能同步）、每组两字补偿键、全候选稳定排序、正常默认 K 与密集真并列/重复扫描、默认容量训练/推理峰值和耗时。候选坐标与补偿临时块最多65536对，候选索引/键及排序总量不以65536为上限。只细化现有距离完全相等的正有限组，不保证原距离不同的错误排序、极限指数差、已经量化坐标、FTZ 或任意精确排序；不承诺加速或学习收益。
+- EC-01 至 EC-77 所有既有 Windows/CUDA、真实 TensorBoard、第三方 PLY、真实数据库学习、默认容量资源等累计待验完整保留。未运行全量 test_core，本轮无需用户分散验证。
+
+## EC-79 新增 / 继续待验证
+
+- 在目标 Windows/Python 3.11/PyTorch 2.10.0 cu128/RTX 50 随 P0–P5、test_core、README §7 运行 `tests.geometry_convolution.TestNeighborhood.test_close_unequal_knn_order_and_physical_radius` 和 `tests.dual_memory.TestObservationMemory.test_close_unequal_knn_interpolation_routes_actual_feature` 的实际 CUDA 分支。重点覆盖 direct/mm/实际 auto MM 与 direct 尾块、highest/high/medium、TF32/BF16 下候选带覆盖、原距离不同的反序与原同值精化、K 截止与内部前缀、共同二进制单位、两字平方/sqrt 余量、设备次正规数/FTZ、原真实非有限、mask、实际半径、GC/Encoder/双记忆及特征参数反向。当前 Linux CPU 三模块114项（111通过、3 CUDA BF16跳过、0失败、0错误）不是目标环境验收。
+- 按 EC-16/README §7 测量普通窄带、实际 MM 幅值候选带、密集近距离/重复点、动态索引和分组、每块最多65536对坐标及尾数/范数临时工作、条件第二次 topk、稳定排序、GPU 同步/峰值/时间及真实默认容量训练和推理。候选带不是任意后端误差保证，候选总量不限于单个补偿块；不保证带外错误、设备 FTZ、已量化坐标或任意 sqrt 逐位精确，不宣称性能或学习收益。
+- EC-01 至 EC-78 的全部既有 Windows/CUDA、真实 TensorBoard、第三方 PLY、真实数据库学习和默认容量资源等累计待验完整保留。未运行全量 test_core，本轮无需用户分散验证。
+
+## EC-80 新增 / 继续待验证
+
+- 在目标 Windows/Python 3.11/PyTorch 2.10.0 cu128/RTX 50，随 P0–P5、test_core、README §7 实测 `tests.geometry_convolution.TestNeighborhood.test_rounded_tie_restores_physical_radius_and_raw_edges` 与 `tests.dual_memory.TestObservationMemory.test_rounded_tie_interpolation_reuses_restored_physical_distance`。覆盖真实归一化坐标、direct/mm/实际 auto MM、同值/混合候选、最终源索引的恢复标识、真实半径/GC 排除边 VJP、RMS/描述及跨级权重与特征 VJP、BF16 autocast、候选/query/message 分块、真同值/重复记录、无效和全空 mask。当前 Linux CPU 116项（113通过、3 CUDA BF16跳过，0失败、0错误）不是目标验收。
+- 按 EC-16/README §7 在 highest/high/medium、目标 CUDA 实际 matmul 精度与 FTZ 环境中实测原候选带覆盖、不同舍入值和同值组恢复、条件第二次 topk、全组选中身份的布尔标识；每查询块仅候选存在时新增一份稠密 bool 临时标识，持久新增 [B,Q,K] bool 选中边标识；补偿及范数临时块最多65536对，候选索引总量不限于块大小。测量真实默认容量的显存、时间、密集同值候选以及完整训练/推理；不保证带外排序或任意极端舍入精确、已量化坐标恢复或性能/学习收益。
+- 原 EC-01 至 EC-79 的所有 Windows/CUDA、真实 TensorBoard/PLY、实际数据库、学习质量及资源待验原样保留。本轮不要求用户单独验证；未重跑全量 test_core。
+
+## EC-81 新增 / 继续待验证
+
+- 在目标 Windows/Python 3.11/PyTorch 2.10.0 cu128/RTX 50 随最终 `test_core` 运行 `tests.geometry_convolution.TestNeighborhood.test_binary_unit_covariance_preserves_predivision_thin_variation` 与 `test_binary_unit_covariance_real_gc_cross_axis_signal`，覆盖实际 CUDA FP32/BF16、二进制尺度生成及除法、EPS floor、宽有限坐标、薄轴/跨轴变化、恒定轴、分块、padding/全空、真实 GC 统计分支及梯度。Linux CPU 三模块 118 项（115 通过、3 CUDA BF16 跳过、0 失败、0 错误）不代替目标验收。
+- 依原 EC-16/README §7 测量新增尺度与恢复操作在默认容量下的真实时间、临时显存、实际薄板几何与数据学习。当前方案不保证任意抵消精度、FTZ/次正规数或恢复输入及相对坐标计算已丢失的信息。
+- EC-01 至 EC-80 全部累计事项原样保留；本轮未重跑全量 test_core，无需用户分散验证。
+
+## EC-82 新增 / 继续待验证
+
+- 随 P0–P5、最终 `test_core` 及 README §7，在目标 Windows/Python 3.11/PyTorch 2.10.0 cu128/RTX 50 实测 `tests.geometry_convolution.TestNeighborhood.test_cross_covariance_compensates_cancelling_products_and_residual_mean` 和 `test_cross_covariance_signal_reaches_real_gc_statistics_branch`。覆盖真实 CUDA FP32/BF16、近抵消正负跨轴总体矩、有限正常产品、TwoSum/TwoProduct、设备 frexp/ldexp、FTZ、对称/常量轴/无效与全空邻域、候选/message 分块、实际 GC 统计 MLP 与参数/特征 VJP。Linux CPU 三模块 120 项（117 通过、3 CUDA BF16 跳过、0 失败、0 错误）不代替目标验收。
+- 依 EC-16/README §7 实测三组绝对乘积归约、候选行压缩可能引发的设备同步、按最多 65536 邻边（至少一整行）分块的补偿工作张量、工作坐标延长存活的实际峰值、时间及真实几何/学习。该修复只针对有限近抵消候选；不保证任意强抵消、带外误差、次正规数/FTZ 或先前坐标差已经丢失的信息可恢复，不宣称性能或学习收益。
+- EC-01 至 EC-81 全部累计待验保留；未重跑全量 test_core，本轮无需用户分散验证。
+
+## EC-83 新增 / 继续待验证
+
+- 目标 Windows/Python 3.11/PyTorch CUDA BF16 环境，随原 P0–P5、最终 `test_core` 及 README §7 运行 `tests.geometry_convolution.TestNeighborhood.test_gc_mean_cancellation_keeps_stored_signed_residual` 与 `test_gc_mean_cancellation_reaches_real_statistics_mlp_and_vjp` 的实际 CUDA 分支。验证不同设备的 FP32 加法规约、frexp/ldexp、TwoSum 正负小残差与候选阈值、次正规数/FTZ、真实含自邻居 KNN、GC 统计 MLP 前向和梯度、BF16、mask/空邻域、query/message chunk。当前 Linux CPU 122项（119通过、3 CUDA BF16跳过）不替代目标环境验收。
+- 按 EC-16/README §7 观察普通/高抵消邻域的额外绝对值归约、非零候选压缩（可能引发 CUDA 同步）和有界两字临时张量在默认容量训练/推理的显存、时间、设备利用率。近抵消选取带并非任意输入长度或设备的严格误差界，不承诺完全消除数值问题、性能提高或真实数据学习收益；原数据量化已丢失的信号不可恢复。
+- EC-01 至 EC-82 原全部累积待验、未验证的 TensorBoard/PLY、真实数据学习、目标 GPU/Windows 验收和默认容量资源问题继续保留。本轮没有要求用户单独分散验证；全量 `test_core` 尚未在当前环境重跑。
+
+## EC-84 新增 / 继续待验证
+
+- 目标 Windows/Python 3.11/PyTorch CUDA BF16 环境随原 P0–P5、最终 test_core 与 README §7 实测 `tests.geometry_convolution.TestComponents.test_weighted_message_sum_cancelling_product_and_reduction_tails`、`tests.geometry_convolution.TestConvolutions.test_gc_cgc_signed_message_residual_reaches_output_and_vjp`、`tests.dual_memory.TestObservationMemory.test_interpolation_retains_cancelling_weighted_feature_residual` 的实际 CUDA 分支。覆盖 TwoSum/TwoProduct、frexp/ldexp、有限普通正负抵消、奇数项、转置/分组、真零、零权重、真实非有限、宽指数差回退、FTZ、BF16、非重入 checkpoint、双线性 VJP、真实 GC/CGC 和插值、mask 与 query/message chunk。当前 Linux CPU 三模块125项（122通过、3目标 CUDA BF16跳过）与既有小容量实际完整工作流1项通过，不替代目标验收。
+- 依 EC-16/README §7 观察额外绝对值归约、候选通道压缩及可能的设备同步、最多65536项（至少一整通道）的双字工作张量与候选索引总量，实测默认容量训练/推理显存、时间、设备利用率及真实数据库学习。正常路径、全微小路径及原权重 VJP 保持；有限候选带和76指数差非任意强抵消、次正规数/FTZ或带外误差的完整保证，不宣称性能提高或学习收益。
+- EC-01 至 EC-83 原累计待验、实际 Windows/CUDA、TensorBoard、PLY、真实数据库学习与默认容量资源全部保留。未重跑全量 test_core，本轮无需用户分散验证。
+
+## EC-85 新增 / 继续待验证
+
+- 目标 Windows/Python 3.11/PyTorch CUDA BF16 环境随原 P0–P5、最终 `test_core` 与 README §7 运行 `tests.geometry_convolution.TestComponents.test_weighted_message_sum_cancelling_channel_weight_vjp` 和 `tests.geometry_convolution.TestConvolutions.test_gc_cgc_cancelling_channel_vjp_reaches_learned_edge_weights` 的真实 CUDA 分支。覆盖有限近抵消通道点积、TwoProduct/TwoSum、frexp/ldexp、正负/奇数项/真零/零权重、超指数跨度回退、真实非有限、FTZ、BF16、实际 GC/CGC 动态边权 MLP 与源特征梯度、padding、候选/message chunk、非重入 checkpoint 及混合二阶导数。当前 Linux CPU 127项（124通过、3目标 CUDA BF16跳过）和小容量真实完整工作流1项通过不是目标设备验收。
+- 按 EC-16/README §7 实测普通反向新增绝对和归约、动态候选压缩可能引起的设备同步、最多65536项（至少完整一通道点积）的补偿工作张量、候选总量及高阶图资源，观察默认容量训练耗时/峰值显存、真实数据学习。该修复不扩展全微小和宽范围点积原处理边界；有限候选带与76指数差限制不是任意强抵消/任意归约长度/设备 FTZ 的正确舍入保证。无性能或学习收益承诺。
+- EC-01 至 EC-84 原累计待验、实际 Windows/CUDA、TensorBoard、第三方 PLY、真实数据库学习及默认容量资源全部保留。未重跑全量 test_core，本轮无需用户分散验证。
+
+## EC-86 新增 / 继续待验证
+
+- 目标 Windows/Python 3.11/PyTorch CUDA BF16 环境随原 P0–P5、最终 test_core 与 README §7 执行 `tests.geometry_convolution.TestComponents.test_pooling_preserves_signed_mean_and_std_center`、`test_channel_attention_retains_cancelling_mean_in_learned_gate`、`tests.geometry_convolution.TestConvolutions.test_gc_unweighted_mean_retains_signed_message_tail` 和 `tests.incremental_decoder.TestDecoderMath.test_history_corner_signed_mean_reaches_real_history_projection` 的实际 CUDA 分支。覆盖二进制工作单位、TwoSum、frexp/ldexp、真零、非有限、次正规数/FTZ、近抵消符号、D4 顺序、padding/全空、实际 ECA/MLP CA、GC、HistoryEncoder、Geometry EMA 的整网训练和增量生成、BF16、checkpoint 与高阶反向。当前 Linux CPU 功能结果不是目标设备验收。
+- 按 EC-16/README §7 测量额外绝对和归约、动态候选压缩可能引发的同步、最多65536项（至少完整一行）的两字工作张量、总体标准差原始/平移后的两个均值候选处理、全部候选索引总量及默认容量训练/推理时间、显存、真实数据库学习。有限绝对和候选和100指数差保护不是任意长度、任意强相消的精确舍入保证；不能恢复输入量化、前序工作单位转换已丢失信息或设备 FTZ。无性能或学习收益承诺。
+- EC-01 至 EC-85 全部累计待验原样保留；未重跑全量 test_core，本轮无需用户分散验证。
+
+## EC-87 新增 / 继续待验证
+
+- 目标 Windows/Python 3.11/PyTorch CUDA BF16 环境随原 P0–P5、最终 test_core、README §7 运行 `tests.geometry_convolution.TestComponents.test_fp32_softmax_centered_dot_preserves_signed_tails` 和 `tests.geometry_convolution.TestConvolutions.test_cgc_signed_competition_reaches_dynamic_edge_weight` 的实际 CUDA 分支。覆盖实际 native FP32 概率、中心选择、TwoSum 减法低字、TwoProduct/成对归约、正负近抵消、非末轴/1D、mask/全空、跨度回退、FTZ、BF16、checkpoint、高阶反向、真实 CGC 动态权重参数及源/参考梯度，并核对 GC/CGC 多尺度、Geometry EMA 和观测融合整网消费。当前 Linux CPU 相关156项（152通过、4目标 CUDA BF16跳过）不是目标环境验收。
+- 依 EC-16/README §7 实测新增绝对和归约、宽差判定、动态索引可能设备同步、每块最多65536个双字乘积项（至少完整一行）及全部候选索引/高阶图资源，观察实际默认容量训练和推理时间、峰值显存、设备利用率及真实数据库学习。有限候选带/76指数差非任意强相消或任意归约长度的正确舍入保证；原全微小/宽差、输入量化/原生概率/设备 FTZ 的边界保持，无性能或学习收益承诺。
+- EC-01 至 EC-86 全部既有累计待验完整保留。未重跑全量 test_core，本轮无需用户分散验证。
+
+## EC-88 · Softmax 最终中心化残差的追加待验
+
+- 在目标 Windows/Python 3.11/CUDA BF16 上执行 `tests.geometry_convolution.TestComponents.test_fp32_softmax_final_residual_retains_near_mean_gradient`、`tests.geometry_convolution.TestConvolutions.test_cgc_near_mean_competition_reaches_dynamic_edge_weight`，确认实际 FP32/BF16、非末轴、mask/全空、原生概率、真零、真实非有限、跨度回退、checkpoint 与高阶导数，以及真实 CGC 参数/连续参考梯度。
+- 在默认容量实测逐通道候选带、行级非零压缩/同步、双字乘积及残差工作块（最多 65536 个双字乘积项，至少完整一行）的触发分布、显存和耗时；确认次正规数/FTZ 与指数边界。该补偿并非任意跨度或相消精确性保证；不承诺加速或学习收益。
+- 当前 Linux CPU 五模块 158 项（154 通过、4 CUDA BF16 跳过）、既有小容量工作流 1 项通过。短训练模型固定评价与独立推理仍 timeout，不作为正常 EOS 或学习质量验收。全量 test_core、实际 Windows/CUDA、默认容量及真实数据学习随原 EC-01 至 EC-87 累计事项统一实测。
+
+## EC-89 · GC 含 EPS 权重归一化近抵消 VJP 补偿的追加待验
+
+- 在目标 Windows/Python 3.11/PyTorch 2.10.0 cu128/RTX 50 随 P0–P5、最终 test_core 与 README §7 执行 `tests.geometry_convolution.TestComponents.test_gc_weight_vjp_preserves_pairwise_cancellation_and_epsilon` 和 `tests.geometry_convolution.TestConvolutions.test_gc_cancelling_neighbor_vjp_reaches_learned_weight` 的真实 CUDA 分支。确认正常有限候选、真零/零权重、原始权重的高低字乘积、EPS 低字、相等/相邻上游、跨度回退与次正规数/FTZ、FP32/BF16、分块、真实 GC 参数/源特征梯度、mask/空行、checkpoint 和高阶反向。当前 Linux CPU 五模块 160 项（156 通过、4 CUDA BF16 跳过）与小容量工作流 1 项通过不是目标环境验收。
+- 依 EC-16/README §7 观察新增绝对贡献尺度和候选行检查、动态索引可能同步、每块最多 65536 项（至少一完整目标）的补偿工作张量、相同首目标复用和多不同目标逐项重算的最坏二次计算量、全部索引与默认容量 GPU 峰值及耗时；实测真实数据库学习和完整模型。有限候选带、指数保护、原分母舍入及设备 FTZ 并非任意精度保证，不宣称速度或学习收益。
+- EC-01 至 EC-88 全部原累计事项完整保留：实际 Windows/CUDA、TensorBoard、第三方 PLY、真实数据库学习/正常 EOS、默认容量资源和全量 test_core 统一验收。本轮不要求用户分散验证。
+
+## EC-90 · Weight EMA 异号凸组合跨零残差补偿追加待验
+
+- 目标 Windows/Python 3.11/PyTorch 2.10.0 cu128/RTX 50 随最终 P0–P5、test_core 与 README §7 执行 `tests.training_engine.TestOptimization.test_weight_ema_cross_zero_coefficient_and_product_tails`、`test_weight_ema_cross_zero_boundaries_and_ordinary_path`。检查真实 CUDA 分支与实际 CPU/GPU shadow，FP32 系数尾数/TwoProduct/TwoSum/二进制指数恢复、FTZ/次正规数、真零、非有限、同号与普通异号路径、真实训练跨零更新、raw/EMA 权重切换及保存加载。CPU 次正规数及宽指数边界的定向结果需在目标设备另实测，不默认逐位一致。
+- Linux CPU / Python 3.13.5 / PyTorch 2.10.0+cpu，直接相关 22 项：21 通过、1 目标 CUDA BF16 跳过、0 失败、0 错误（16.760s）。 未重跑全量 test_core 或完整 CLI 工作流；不替代真实目标设备、实际数据与学习质量验收。
+- 边界：有限候选带与两阶段76指数跨度保护不保证任意宽差、任意强相消及任意次正规数正确舍入；超范围或非有限恢复保留原值。未改变原同号极端系数及普通非候选计算。候选布尔判断、每个浮点状态的 `nonzero` 可能引起 CUDA 同步，候选索引总量不限于单块，双字临时计算按块约束；实际默认容量 GPU/CPU shadow 开销、设备 FTZ、真实数据训练及学习质量集中待验，不宣称加速。
+
+## EC-91 · 全局 L2 梯度裁剪有限系数与小范数范围保护追加待验
+
+- 目标 Windows/Python 3.11/PyTorch 2.10.0 cu128/RTX 50 随最终 P0–P5、test_core 与 README §7 执行 `tests.training_engine.TestOptimization.test_finite_norm_clipping_preserves_tiny_coefficient_products`、`test_small_global_gradient_norm_recovers_squared_reduction`。测试包含真实 CUDA 可用时的实际分支；核对多元素与跨参数组 L2、正常及异常 FP32 范数、极小/超范围配置阈值、非零次正规系数、FP64 临时范数及单次写回、真实非有限、实际累积反向、FP32 AdamW 参数/矩和 raw/EMA 保存加载、CPU/GPU FTZ。此轮未在目标设备执行。
+- 依 EC-16/README §7 实测普通路径新增的主机元素计数与标量判定；异常路径逐参数 FP64 临时范数、全局归约、host 同步和逐参数双精度乘法/回写在默认容量下的额外时间与峰值（单参数最大临时大小，不承诺固定小块上限）。风险带不是任意混合尺度归约的精确保证；不恢复已经由实际累积或 FP32 平均丢失的梯度，不改变 native AdamW 自身精度或范围边界，不宣称学习或加速收益。
+- Linux CPU / Python 3.13.5 / PyTorch 2.10.0+cpu，直接相关 24 项：23 通过、1 目标 CUDA BF16 跳过、0 失败、0 错误（16.929s）。 未重跑全量 test_core 或完整 CLI 工作流。EC-01 至 EC-90 原累计待验全部保留；实际 Windows/CUDA、TensorBoard、第三方 PLY、真实数据库学习/正常 EOS 和默认容量资源集中验证。当前无需用户分散验证。

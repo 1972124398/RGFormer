@@ -1,0 +1,10 @@
+# Preserve LF for text, including on Windows. The initial SHA-256 manifest
+# describes the exact original text bytes.
+* text=auto eol=lf
+*.sqlite3 binary
+*.sqlite binary
+*.db binary
+*.pt binary
+*.pth binary
+*.ckpt binary
+*.safetensors binary

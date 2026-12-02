@@ -1,0 +1,42 @@
+{
+  "schema_version": 1,
+  "frame": "normalized_input",
+  "primitive_type": "thick_rectangle",
+  "target_semantics": "thin_plate_simplification",
+  "reference_plane": "midplane",
+  "rotation_convention": "local_to_world_matrix_columns_u_v_n",
+  "size_convention": "full_dimensions",
+  "generation": "autoregressive",
+  "termination": "eos",
+  "patches": [
+    {
+      "patch_id": 0,
+      "center": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "rotation": [
+        [
+          0.0,
+          -1.0,
+          0.0
+        ],
+        [
+          1.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          0.0,
+          1.0
+        ]
+      ],
+      "length": 0.8,
+      "width": 2.0,
+      "thickness": 0.02,
+      "step": 1
+    }
+  ]
+}

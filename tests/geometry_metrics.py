@@ -1,0 +1,1085 @@
+"""Direct geometric references and real independent evaluation I/O (EC-09)."""
+from __future__ import annotations
+
+from contextlib import redirect_stderr
+import io
+import json
+import math
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+import torch
+
+import evaluate
+from rgformer.config import load_json_evaluation_config
+from rgformer.data import GEOMETRY_METADATA, derive_seed, read_geometry_json
+from rgformer.export import write_json_result
+from rgformer.geometry import Plate
+from rgformer.metrics import (GeometryChunks, GeometryEvaluationError,
+                              evaluate_geometry, parameters_from_plates,
+                              run_json_evaluation)
+
+
+ROOT = Path(__file__).resolve().parents[1]
+GEOM = ROOT / "examples" / "geometry"
+REF = ROOT / "examples" / "database" / "references" / "sample_001.json"
+SMALL = GeometryChunks(points=3, plates=1, corners=2)
+
+
+def geometry(*plates):
+    """(center, full L/W/h, rotation matrix) tuples; no production conversion."""
+    return {
+        "center": np.array([p[0] for p in plates], dtype=np.float64).reshape(-1, 3),
+        "rotation": np.array([p[2] for p in plates], dtype=np.float64).reshape(-1, 3, 3),
+        "extent": np.array([p[1][:2] for p in plates], dtype=np.float64).reshape(-1, 2),
+        "thickness": np.array([[p[1][2]] for p in plates], dtype=np.float64).reshape(-1, 1),
+    }
+
+
+def board(center=(0, 0, 0), sizes=(2, 2, .25), rotation=None):
+    return (center, sizes, np.eye(3) if rotation is None else rotation)
+
+
+def rules(**overrides):
+    result = load_json_evaluation_config(ROOT / "config.yaml")
+    result.update(overrides)
+    return result
+
+
+def rotation(a, b):
+    """Non-symmetric two-axis rotation, independent of model parameterization."""
+    ca, sa, cb, sb = math.cos(a), math.sin(a), math.cos(b), math.sin(b)
+    return np.array([[ca, -sa, 0.], [sa, ca, 0.], [0., 0., 1.]]) @ np.array(
+        [[cb, 0., sb], [0., 1., 0.], [-sb, 0., cb]])
+
+
+def scalar_reference(pred, ref, cfg):
+    """Small literal §7 reference: loops over points and individual boards."""
+    g = cfg["surface_grid_size"]
+    corners = [c + R @ np.array([u*size[0]/2, v*size[1]/2, 0.])
+               for c, size, R in ref for u in (-1, 1) for v in (-1, 1)]
+    D = max(math.dist(a, b) for a in corners for b in corners)
+    eps = D * cfg["surface_tolerance_ratio"]
+
+    def dist(point, b):
+        c, sizes, R = b
+        q = R.T @ (point-c)
+        return math.sqrt(max(abs(q[0])-sizes[0]/2, 0.)**2 +
+                         max(abs(q[1])-sizes[1]/2, 0.)**2 + q[2]**2)
+
+    def direction(src, dst):
+        hits, distances, total = [], [], []
+        for c, sizes, R in src:
+            weight = sizes[0]*sizes[1]/(g*g)
+            for i in range(g):
+                for j in range(g):
+                    x = c + R @ np.array([((i+.5)/g-.5)*sizes[0],
+                                          ((j+.5)/g-.5)*sizes[1], 0.])
+                    nearest = min(dist(x, b) for b in dst)
+                    hits.append(weight*int(nearest <= eps))
+                    distances.append(weight*nearest)
+                    total.append(weight)
+        return math.fsum(hits)/math.fsum(total), math.fsum(distances)/math.fsum(total)
+
+    C, forward = direction(ref, pred)
+    Q, reverse = direction(pred, ref)
+    mean = (forward+reverse)/2
+    return dict(C=C, Q=Q, F=2*C*Q/(C+Q) if C+Q else 0.,
+                mean_distance=mean, mean_normalized_distance=mean/D,
+                reference_diameter=D, surface_tolerance=eps)
+
+
+def scalar_volume(pred, ref, cfg):
+    joint = pred+ref
+    # Independent seed computation, exactly one [K,3] draw per board.
+    import hashlib
+    digest = hashlib.sha256(f'{cfg["seed"]}:eval_integral'.encode()).digest()
+    seed = int.from_bytes(digest[:8], "little") & ((1 << 63)-1)
+    rng = np.random.Generator(np.random.PCG64(seed))
+    K = cfg["volume_samples_per_plate"]
+
+    def member(x, b):
+        c, size, R = b
+        q = R.T @ (x-c)
+        return all(abs(v) <= s/2 for v, s in zip(q, size))
+
+    union, intersection = 0., 0.
+    for i, (c, size, R) in enumerate(joint):
+        volume = math.prod(size)
+        local = (rng.random((K, 3))-.5)*np.array(size)
+        m = n = 0
+        for point in local:
+            x = c+R @ point
+            if any(member(x, b) for b in joint[:i]):
+                continue
+            m += 1
+            n += int(any(member(x, b) for b in pred) and any(member(x, b) for b in ref))
+        union += volume*m/K
+        intersection += volume*n/K
+    return intersection/union
+
+
+class TestSurfaceMetrics(unittest.TestCase):
+    def test_all_bundled_analytic_cases(self):
+        cases = json.loads((GEOM/"cases.json").read_text(encoding="utf-8"))
+        cfg = rules(volume_iou=True, surface_tolerance_ratio=cases["surface_tolerance_ratio"])
+        for case in cases["cases"]:
+            with self.subTest(case=case["case"]):
+                pred = read_geometry_json(GEOM/case["prediction"], reference=False)
+                ref = read_geometry_json(GEOM/case["reference"])
+                actual = evaluate_geometry(pred.parameters, ref.parameters, cfg,
+                                           termination=pred.document.get("termination"))
+                for key, expected in case["expected"].items():
+                    if expected is None:
+                        self.assertIsNone(actual[key])
+                    else:
+                        self.assertAlmostEqual(actual[key], expected, places=12)
+
+    def test_unequal_areas_reference_diameter_and_finite_edges(self):
+        a = board()
+        b = board((4, 0, 0), (1, 1, .25))
+        got = evaluate_geometry(geometry(a), geometry(a, b), rules(surface_grid_size=2),
+                                chunks=SMALL)
+        self.assertAlmostEqual(got["C"], .8)
+        self.assertEqual(got["Q"], 1.)
+        self.assertAlmostEqual(got["F"], 8/9)
+        self.assertAlmostEqual(got["mean_distance"], .3)
+        self.assertAlmostEqual(got["reference_diameter"], math.hypot(5.5, 1.5))
+        self.assertAlmostEqual(got["mean_normalized_distance"], .3/math.hypot(5.5, 1.5))
+
+    def test_rotated_unequal_sets_vs_literal_reference_and_chunks(self):
+        R = rotation(.45, -.81)
+        ref = [board((.1, .2, -.1), (2., .8, .3), R),
+               board((1.3, -.1, .4), (.6, 1.3, .2), rotation(-.3, .4))]
+        pred = [board((.16, .3, -.15), (1.5, .65, .1), R),
+                board((.7, .8, -.1), (.9, .7, .4), rotation(.8, .1)),
+                board((1.3, -.1, .4), (.6, 1.3, .25), ref[1][2])]
+        cfg = rules(surface_grid_size=7, surface_tolerance_ratio=.08)
+        expected = scalar_reference(pred, ref, cfg)
+        for chunks in (GeometryChunks(), SMALL, GeometryChunks(11, 2, 5)):
+            actual = evaluate_geometry(geometry(*pred), geometry(*ref), cfg, chunks=chunks)
+            for k, v in expected.items():
+                self.assertAlmostEqual(actual[k], v, places=13, msg=k)
+
+    def test_split_merge_and_duplicates_no_surface_penalty(self):
+        ref = geometry(board(sizes=(4, 2, .25)))
+        a, b = board((-1, 0, 0), (2, 2, .25)), board((1, 0, 0), (2, 2, .25))
+        for pred in (geometry(a, b), geometry(a, b, b)):
+            for x, y in ((pred, ref), (ref, pred)):
+                got = evaluate_geometry(x, y, rules(surface_grid_size=5, volume_iou=True,
+                                                     volume_samples_per_plate=127))
+                self.assertEqual((got["C"], got["Q"], got["F"], got["volume_iou"]),
+                                 (1., 1., 1., 1.))
+                self.assertEqual(got["mean_distance"], 0.)
+
+    def test_exact_threshold_inclusive_thickness_irrelevant(self):
+        ref = geometry(board(sizes=(3, 4, .125)))
+        pred = geometry(board((0, 0, .125), (3, 4, .5)))
+        cfg = rules(surface_grid_size=3, surface_tolerance_ratio=.025)
+        got = evaluate_geometry(pred, ref, cfg)
+        self.assertEqual(got["surface_tolerance"], .125)
+        self.assertEqual((got["C"], got["Q"], got["F"]), (1., 1., 1.))
+        self.assertAlmostEqual(got["mean_distance"], .125)
+        self.assertNotIn("volume_iou", got)
+        cfg["surface_tolerance_ratio"] = math.nextafter(.025, 0.)
+        got = evaluate_geometry(pred, ref, cfg)
+        self.assertEqual(got["F"], 0.)
+
+    def test_failure_metrics_do_not_score_partial_or_infer_eos(self):
+        ref = geometry(board())
+        cfg = rules(volume_iou=True)
+        for termination in ("timeout", "cancelled", "numerical_error",
+                            "resource_error", "runtime_error", "unknown_non_eos"):
+            with self.subTest(termination=termination), patch(
+                    "rgformer.metrics._surface_direction", side_effect=AssertionError("partial scoring")), patch(
+                    "rgformer.metrics._volume_integral", side_effect=AssertionError("partial IoU")):
+                got = evaluate_geometry(ref, ref, cfg, termination=termination)
+                self.assertEqual(got["geometry_status"], "generation_failed")
+                self.assertEqual((got["C"], got["Q"], got["F"], got["volume_iou"]), (0.,)*4)
+                self.assertIsNone(got["mean_distance"])
+                self.assertIsNone(got["mean_normalized_distance"])
+        for termination in (None, "eos"):
+            got = evaluate_geometry(geometry(), ref, cfg, termination=termination)
+            self.assertEqual(got["geometry_status"], "empty_prediction")
+            self.assertEqual(got["F"], 0.)
+            self.assertIsNone(got["mean_distance"])
+        scored = evaluate_geometry(geometry(board((0, 0, 5))), ref, cfg)
+        self.assertEqual(scored["geometry_status"], "scored")
+        self.assertEqual(scored["F"], 0.)
+        self.assertAlmostEqual(scored["mean_distance"], 5.)
+
+    def test_cpu_generation_snapshot_promotion_and_reference_precision(self):
+        # Distinction below one FP32 ULP would disappear if the reference were
+        # reconstructed from training_tensors() instead of original JSON.
+        offset = 2.0**-30
+        ref = geometry(board((0, 0, 1.+offset)))
+        pred = geometry(board((0, 0, 1.)))
+        snapshot = Plate.from_mapping({k: torch.tensor(v, dtype=torch.float32)
+                                       for k, v in pred.items()})
+        promoted = parameters_from_plates((snapshot,))
+        self.assertTrue(all(v.dtype == np.float64 for v in promoted.values()))
+        self.assertEqual(evaluate_geometry(promoted, ref, rules())["mean_distance"], offset)
+        promoted["center"][0, 2] = 7.
+        self.assertEqual(snapshot.center[0, 2].item(), 1.)
+        self.assertEqual(parameters_from_plates(())["rotation"].shape, (0, 3, 3))
+
+    def test_sub_ulp_extents_survive_common_translation(self):
+        # Scale an ordinary rotated model by an exact binary factor. All
+        # dimensions remain positive and FP32-representable even though its
+        # corners round to the center in absolute float64 world coordinates.
+        r = [board((0., 0., 0.), (2., 1., .4), rotation(.41, -.27)),
+             board((0., 0., 0.), (.7, 1.2, .3), rotation(-.21, .5))]
+        p = [board((0., 0., 0.), (1.5, .8, .2), rotation(.32, -.23)),
+             board((0., 0., 0.), (.6, 1.1, .4), rotation(-.21, .5))]
+        cfg = rules(surface_grid_size=7, surface_tolerance_ratio=.08,
+                    volume_iou=True, volume_samples_per_plate=137, seed=731)
+        expected = scalar_reference(p, r, cfg)
+        expected["volume_iou"] = scalar_volume(p, r, cfg)
+        scale = 2.**-56
+        for key in ("mean_distance", "reference_diameter", "surface_tolerance"):
+            expected[key] *= scale
+        for shift in ((1., 1., 1.), (0., 0., 0.)):
+            def small(boards):
+                return geometry(*[board(shift, tuple(scale*x for x in sizes), R)
+                                  for _, sizes, R in boards])
+            for chunks in (GeometryChunks(), SMALL, GeometryChunks(11, 3, 5)):
+                with self.subTest(shift=shift, chunks=chunks):
+                    got = evaluate_geometry(small(p), small(r), cfg, chunks=chunks)
+                    self.assertEqual(got["geometry_status"], "scored")
+                    for key, value in expected.items():
+                        self.assertTrue(math.isclose(got[key], value, rel_tol=2e-13,
+                                                     abs_tol=0.), (key, got[key], value))
+
+    def test_center_separation_and_local_offsets_both_contribute(self):
+        # Center separations are exact multiples of the ULP at 1. The
+        # rotated local midpoint/corner offsets need not be multiples.
+        r = [board((0., 0., 0.), (2., 1.1, .4), rotation(.2, -.3)),
+             board((1., 1., 0.), (.9, 1.2, .5), rotation(-.3, .4))]
+        p = [board((0., 0., 1.), (1.6, 1., .3), rotation(.2, -.3)),
+             board((1., 1., 0.), (.7, 1.1, .45), rotation(-.3, .4))]
+        cfg = rules(surface_grid_size=7, surface_tolerance_ratio=.12,
+                    volume_iou=True, volume_samples_per_plate=137, seed=42)
+        expected = scalar_reference(p, r, cfg)
+        expected["volume_iou"] = scalar_volume(p, r, cfg)
+        scale = 2.**-51
+        for key in ("mean_distance", "reference_diameter", "surface_tolerance"):
+            expected[key] *= scale
+        def shifted(boards):
+            return geometry(*[board(tuple(1. + scale*x for x in center),
+                                    tuple(scale*x for x in sizes), R)
+                              for center, sizes, R in boards])
+        for chunks in (SMALL, GeometryChunks()):
+            got = evaluate_geometry(shifted(p), shifted(r), cfg, chunks=chunks)
+            for key, value in expected.items():
+                self.assertTrue(math.isclose(got[key], value, rel_tol=2e-13,
+                                             abs_tol=0.), (key, got[key], value))
+
+    def test_area_volume_ratios_survive_common_binary_scale(self):
+        # Independent ordinary-scale scalar reference. A positive uniform
+        # change of units preserves C/Q/F/IoU and normalized distance.
+        ref = [board((0., 0., 0.), (2., 1., .4), rotation(.41, -.27)),
+               board((1., .3, .2), (.7, 1.2, .3), rotation(-.21, .5))]
+        pred = [board((.1, 0., .1), (1.5, .8, .2), rotation(.32, -.23)),
+                board((1., .3, .2), (.6, 1.1, .4), rotation(-.21, .5))]
+        cfg = rules(surface_grid_size=7, surface_tolerance_ratio=.08,
+                    volume_iou=True, volume_samples_per_plate=137, seed=731)
+        expected = scalar_reference(pred, ref, cfg)
+        expected["volume_iou"] = scalar_volume(pred, ref, cfg)
+        for exponent in (-600, -400, 400, 600):
+            factor = math.ldexp(1., exponent)
+            def scaled(boards):
+                return geometry(*[board(tuple(factor*x for x in c),
+                                        tuple(factor*x for x in sizes), R)
+                                  for c, sizes, R in boards])
+            for chunks in (GeometryChunks(), SMALL):
+                with self.subTest(exponent=exponent, chunks=chunks):
+                    actual = evaluate_geometry(scaled(pred), scaled(ref), cfg,
+                                               chunks=chunks)
+                    self.assertEqual(actual["geometry_status"], "scored")
+                    for k, v in expected.items():
+                        if k in ("mean_distance", "reference_diameter", "surface_tolerance"):
+                            v *= factor
+                        self.assertTrue(math.isclose(actual[k], v, rel_tol=3e-13,
+                                                     abs_tol=0.), (k, actual[k], v))
+
+    def test_tiny_area_weight_can_have_representable_distance_contribution(self):
+        # Relative area 2^-1100 underflows, but its distance-weighted
+        # contribution 2^-600 does not. The big board matches exactly.
+        large = board(sizes=(2.**100, 2.**100, 1.))
+        small = board((2.**500, 0., 0.), (2.**-450, 2.**-450, 1.))
+        for chunks in (SMALL, GeometryChunks()):
+            with self.subTest(chunks=chunks):
+                got = evaluate_geometry(geometry(large), geometry(large, small),
+                                        rules(surface_grid_size=3), chunks=chunks)
+                self.assertEqual(got["C"], 1.)
+                self.assertEqual(got["Q"], 1.)
+                self.assertTrue(math.isclose(got["mean_distance"], 2.**-601,
+                                             rel_tol=2e-15, abs_tol=0.))
+                # The normalized ratio itself really is below float64 range.
+                self.assertEqual(got["mean_normalized_distance"], 0.)
+
+    def test_small_positive_coverages_do_not_erase_f_score(self):
+        shared = board(sizes=(2.**-300, 2.**-300, 1.))
+        pred = geometry(shared, board((4., 0., 0.), (1., 1., 1.)))
+        ref = geometry(shared, board((-4., 0., 0.), (1., 1., 1.)))
+        cfg = rules(surface_grid_size=3, surface_tolerance_ratio=.01)
+        got = evaluate_geometry(pred, ref, cfg, chunks=SMALL)
+        self.assertEqual(got["C"], 2.**-600)
+        self.assertEqual(got["Q"], 2.**-600)
+        self.assertEqual(got["F"], 2.**-600)
+
+
+    def test_identical_rotated_thin_plates_preserve_source_local_coordinates(self):
+        # Exact same stored frame: by the rotation contract, R^T R is I.
+        # Evaluate both original FP64 rotations and rotations produced by
+        # the actual FP32 network parameterization, promoted without repair.
+        from rgformer.geometry import rotation_6d_to_matrix
+        raw = torch.tensor([[.31, -.74, .55, .29, .61, .72]], dtype=torch.float32)
+        R32 = rotation_6d_to_matrix(raw)[0].numpy().astype(np.float64)
+        cfg = rules(surface_grid_size=7, surface_tolerance_ratio=1.e-18,
+                    volume_iou=True, volume_samples_per_plate=257, seed=731)
+        # Signed axis exchange is a right-handed D4-equivalent frame:
+        # u'=v, v'=u, n'=-n; extents are swapped, thickness is unchanged.
+        for R, h in ((rotation(.45, -.81), 2.**-55), (R32, 1.e-7)):
+            a = board((.25, -.5, .75), (2., .8, h), R)
+            equivalent = board(a[0], (.8, 2., h), R[:, [1, 0, 2]] * [1., 1., -1.])
+            ref = geometry(a)
+            for prediction in (geometry(a), geometry(equivalent), geometry(a, equivalent)):
+                for chunks in (GeometryChunks(), GeometryChunks(31, 1, 3)):
+                    with self.subTest(h=h, count=len(prediction["center"]), chunks=chunks):
+                        got = evaluate_geometry(prediction, ref, cfg, chunks=chunks)
+                        self.assertEqual(got["geometry_status"], "scored")
+                        self.assertEqual((got["C"], got["Q"], got["F"], got["volume_iou"]),
+                                         (1., 1., 1., 1.))
+                        self.assertEqual(got["mean_distance"], 0.)
+                        self.assertEqual(got["mean_normalized_distance"], 0.)
+
+    def test_shared_normal_and_nested_thickness_preserve_first_cover_integral(self):
+        # Exact common normal, different in-plane axes. A thin material
+        # interval must not acquire a spurious normal component from u/v.
+        R = rotation(.45, -.81)
+        turn = np.array([[.6, -.8, 0.], [.8, .6, 0.], [0., 0., 1.]])
+        S = R @ turn
+        np.testing.assert_array_equal(R[:, 2], S[:, 2])
+        cfg = rules(surface_grid_size=7, surface_tolerance_ratio=1.e-18,
+                    volume_iou=True, volume_samples_per_plate=313, seed=907)
+        h = 2.**-54
+        # The small square is strictly inside the large square in both
+        # local frames. Its thick interval is half as wide. The prediction
+        # is first in the joint list. The second board's PCG64 samples
+        # must exclude exactly those lying inside the first board.
+        p = board((0., 0., 0.), (.5, .5, h/2), S)
+        r = board((0., 0., 0.), (2., 2., h), R)
+        seed = derive_seed(cfg["seed"], "eval_integral")
+        rng = np.random.Generator(np.random.PCG64(seed))
+        K = cfg["volume_samples_per_plate"]
+        rng.random((K, 3))  # all first-board samples belong to both boards
+        local = (rng.random((K, 3)) - .5) * np.array(r[1])
+        # Independent in-plane change of basis and exact shared normal.
+        in_small = ((np.abs(local[:, :2] @ turn[:2, :2]) <= .25).all(axis=1)
+                    & (np.abs(local[:, 2]) <= h/4))
+        small_volume = math.prod(p[1])
+        large_volume = math.prod(r[1])
+        expected = small_volume / (small_volume + large_volume *
+                                   int((~in_small).sum()) / K)
+        for chunks in (GeometryChunks(), GeometryChunks(29, 1, 2)):
+            with self.subTest(chunks=chunks):
+                got = evaluate_geometry(geometry(p), geometry(r), cfg, chunks=chunks)
+                self.assertEqual(got["Q"], 1.)
+                self.assertAlmostEqual(got["volume_iou"], expected, places=15)
+
+    def test_exact_frame_still_preserves_real_center_and_extent_differences(self):
+        # Reusing an exactly shared axis is not center alignment or geometry
+        # deduplication. Actual center shifts and finite rectangle edges
+        # must still contribute to the distances and material membership.
+        R = rotation(.45, -.81)
+        cfg = rules(surface_grid_size=5, surface_tolerance_ratio=.01,
+                    volume_iou=True, volume_samples_per_plate=257, seed=321)
+        ref = board((0., 0., 0.), (2., 1., .125), R)
+        pred = board(tuple(.25 * R[:, 2]), (2., 1., .125), R)
+        got = evaluate_geometry(geometry(pred), geometry(ref), cfg, chunks=SMALL)
+        self.assertEqual((got["C"], got["Q"], got["F"], got["volume_iou"]), (0.,)*4)
+        self.assertAlmostEqual(got["mean_distance"], .25, places=14)
+        angle = 1.e-10
+        # An exactly shared y-axis does NOT make the other two axes equal.
+        tilted = board((0., 0., 0.), (2., 2., .125), rotation(0., angle))
+        flat = board((0., 0., 0.), (2., 2., .125))
+        strict = rules(surface_grid_size=4, surface_tolerance_ratio=1.e-14)
+        got = evaluate_geometry(geometry(tilted), geometry(flat), strict, chunks=SMALL)
+        self.assertEqual((got["C"], got["Q"], got["F"]), (0.,)*3)
+        self.assertTrue(math.isclose(got["mean_distance"], .5 * math.sin(angle),
+                                     rel_tol=1.e-14, abs_tol=0.))
+        # Same center/frame but a finite rectangle that covers just half
+        # the midplane. An odd grid has a midpoint on the inclusive edge.
+        # Use independent scalar scoring for these ordinary dimensions.
+        narrow = board((0., 0., 0.), (1., 1., .125), R)
+        cfg["surface_tolerance_ratio"] = .03
+        expected = scalar_reference([narrow], [ref], cfg)
+        expected["volume_iou"] = scalar_volume([narrow], [ref], cfg)
+        got = evaluate_geometry(geometry(narrow), geometry(ref), cfg, chunks=SMALL)
+        for key, value in expected.items():
+            self.assertAlmostEqual(got[key], value, places=13, msg=key)
+
+    def test_subnormal_distances_survive_point_and_direction_means(self):
+        # Parallel equal rectangles: every nearest distance is exactly
+        # the smallest positive float64. Both directional means equal d.
+        s = math.ldexp(1., -1020)
+        d = math.ulp(0.)
+        cfg = rules(surface_grid_size=3, surface_tolerance_ratio=.01,
+                    volume_iou=False)
+        ref = geometry(board(sizes=(s, s, s)))
+        pred = geometry(board(center=(0., 0., d), sizes=(s, s, s)))
+        for chunk in (1, 4, 9):
+            with self.subTest(chunk=chunk):
+                result = evaluate_geometry(pred, ref, cfg, chunks=GeometryChunks(
+                    points=chunk, plates=1, corners=3))
+                self.assertEqual(result["mean_distance"], d)
+                self.assertEqual(result["mean_normalized_distance"], d / math.hypot(s, s))
+                self.assertEqual(result["C"], 1.)
+                self.assertEqual(result["Q"], 1.)
+                self.assertEqual(result["F"], 1.)
+
+    def test_normalized_distance_before_absolute_rounding(self):
+        # Two equal-area reference boards at z=0 and z=d, one prediction
+        # at z=0. Forward mean=d/2, reverse=0, symmetric mean=d/4.
+        # The absolute result rounds to zero, but d/(4*D) is representable.
+        s = math.ldexp(1., -1020)
+        d = math.ulp(0.)
+        cfg = rules(surface_grid_size=3, surface_tolerance_ratio=.01,
+                    volume_iou=False)
+        ref = geometry(board(sizes=(s, s, s)),
+                       board(center=(0., 0., d), sizes=(s, s, s)))
+        pred = geometry(board(sizes=(s, s, s)))
+        expected = (d / math.hypot(s, s)) / 4
+        for chunks in (SMALL, GeometryChunks(points=9, plates=2, corners=8)):
+            with self.subTest(chunks=chunks):
+                result = evaluate_geometry(pred, ref, cfg, chunks=chunks)
+                self.assertEqual(result["mean_distance"], 0.)
+                self.assertGreater(result["mean_normalized_distance"], 0.)
+                self.assertEqual(result["mean_normalized_distance"], expected)
+                self.assertEqual(result["F"], 1.)
+
+    def test_large_finite_distances_survive_integral_sum(self):
+        # Every nearest distance equals the largest finite float64.
+        # The point sum and the sum of two directions cannot be represented,
+        # but their average and its normalized distance can.
+        d = float(np.finfo(np.float64).max)
+        cfg = rules(surface_grid_size=3, volume_iou=False)
+        ref = geometry(board())
+        pred = geometry(board(center=(0., 0., d)))
+        for chunk in (1, 4, 9):
+            with self.subTest(chunk=chunk):
+                result = evaluate_geometry(pred, ref, cfg, chunks=GeometryChunks(
+                    points=chunk, plates=1, corners=3))
+                # Finite float64 sum/ratio may differ by ordinary rounding
+                # at the largest representable value, but cannot be Inf.
+                self.assertLessEqual(abs(result["mean_distance"] - d), math.ulp(d))
+                expected = d / math.hypot(2., 2.)
+                self.assertLessEqual(abs(result["mean_normalized_distance"] - expected),
+                                     2 * math.ulp(expected))
+                self.assertEqual(result["F"], 0.)
+
+    def test_surface_bounds_preserve_unpruned_point_minimum(self):
+        from rgformer import metrics
+        # Compare every point and every target bound to the actual original
+        # narrow phase, not merely aggregate F or an epsilon classification.
+        # Include different orientations, exact shared axes, touching/near
+        # edges, public translations and widely separated float64 scales.
+        R = rotation(.37, -.64)
+        axes = R[:, [1, 0, 2]].copy()
+        axes[:, 2] *= -1
+        for exponent in (-450, 0, 450):
+            scale = math.ldexp(1., exponent)
+            c = np.array([2.**35, -2.**34, 2.**33]) * scale
+            src = geometry(board(c, (2*scale, scale, .2*scale), R))
+            specs = [
+                board(c + np.array([5., -3., 2.])*scale,
+                      (2*scale, scale, .1*scale), rotation(-.7, .3)),
+                board(c + .125*scale*R[:, 2],
+                      (scale, 2*scale, .1*scale), axes),
+                board(c + .5*scale*R[:, 0],
+                      (scale, scale, .1*scale), R),
+                board(c + 3.*scale*R[:, 1],
+                      (scale, scale, .1*scale), R),
+                board(c, (scale, scale, .1*scale), R),
+                board(c, (2*scale, scale, .1*scale), rotation(.37, -.64+1.e-10)),
+            ]
+            # Include the actual source rectangle edges as well as midpoints.
+            uv = np.array([(u, v, 0.) for u in (-1., -.75, -.5, 0., .5, .75, 1.)
+                           for v in (-.5, -.25, 0., .25, .5)]) * scale
+            source = metrics._PlateSet.read(src)
+            for order in (specs, specs[::-1]):
+                target = metrics._PlateSet.read(geometry(*order))
+                for chunk in (1, 2, 16):
+                    with self.subTest(exponent=exponent, chunk=chunk):
+                        search = metrics._SurfaceDistance(source, 0, target, chunk, None)
+                        expected = np.full(len(uv), np.inf)
+                        for b, first in zip(search.blocks, range(0, len(target), chunk)):
+                            sl = slice(first, first+chunk)
+                            q = metrics._local_coordinates(
+                                source.center[0], uv, source.rotation[0],
+                                target.center[sl], target.rotation[sl])
+                            q[:, :, :2] = np.maximum(
+                                np.abs(q[:, :, :2])-target.extent[None, sl, :]*.5, 0.)
+                            distances = np.hypot(np.hypot(q[..., 0], q[..., 1]), q[..., 2])
+                            self.assertTrue(np.all(b[3] <= distances.min(axis=0)))
+                            np.minimum(expected, distances.min(axis=1), out=expected)
+                        np.testing.assert_array_equal(search.nearest(uv), expected)
+                        np.testing.assert_array_equal(
+                            np.concatenate([search.nearest(uv[i:i+3])
+                                            for i in range(0, len(uv), 3)]), expected)
+
+        # A subnormal *positive* normal distance must never be treated as
+        # zero, even if another target's conservative bound rounds to zero.
+        s = math.ldexp(1., -1020)
+        d = math.ulp(0.)
+        source = metrics._PlateSet.read(geometry(board(sizes=(s, s, s))))
+        target = metrics._PlateSet.read(geometry(
+            board((0., 0., 3*d), (s, s, s)),
+            board((0., 0., d), (s, s, s))))
+        points = np.array([[0., 0., 0.], [s*.25, -s*.25, 0.]])
+        search = metrics._SurfaceDistance(source, 0, target, 1, None)
+        np.testing.assert_array_equal(search.nearest(points), np.full(2, d))
+
+    def test_surface_nonzero_minimum_prunes_separated_target_pairs(self):
+        from rgformer import metrics
+        n, g, offset = 12, 7, .125
+        source = metrics._PlateSet.read(geometry(*[
+            board((8.*i, 0., 0.)) for i in range(n)]))
+        target = metrics._PlateSet.read(geometry(*[
+            board((8.*i, 0., offset)) for i in reversed(range(n))]))
+        # Nonzero distances are important: a zero-only shortcut or an
+        # epsilon-hit shortcut would not implement this exact minimum.
+        for chunks in (GeometryChunks(points=11, plates=3, corners=8),
+                       GeometryChunks(points=1024, plates=128, corners=8)):
+            pairs = transforms = 0
+            original = metrics._apply_local_transform
+            original_transform = metrics._local_transform
+            def observe(local, center_local, relative):
+                nonlocal pairs
+                pairs += len(local)*len(center_local)
+                return original(local, center_local, relative)
+            def observe_transform(c, R, centers, rotations):
+                nonlocal transforms
+                transforms += len(centers)
+                return original_transform(c, R, centers, rotations)
+            with (patch.object(metrics, "_apply_local_transform", side_effect=observe),
+                  patch.object(metrics, "_local_transform", side_effect=observe_transform)):
+                hit, mean = metrics._surface_direction(
+                    source, target, g=g, epsilon=.25, chunks=chunks)
+            self.assertEqual(hit, 1.)
+            self.assertEqual(math.ldexp(*mean), offset)
+            self.assertEqual(pairs, n*g*g)
+            self.assertEqual(transforms, n*n)
+
+    def test_surface_partial_zero_and_cooperative_cancel(self):
+        from rgformer import metrics
+        source = metrics._PlateSet.read(geometry(board()))
+        target = metrics._PlateSet.read(geometry(
+            board((-.5, 0., 0.), (1., 2., .25)),
+            board((.5, 0., .125), (1., 2., .25))))
+        points = np.array([[-.75, 0., 0.], [-.25, 0., 0.],
+                           [.25, 0., 0.], [.75, 0., 0.]])
+        original = metrics._apply_local_transform
+        pairs = 0
+        def observe(local, center_local, relative):
+            nonlocal pairs
+            pairs += len(local)*len(center_local)
+            return original(local, center_local, relative)
+        with patch.object(metrics, "_apply_local_transform", side_effect=observe):
+            search = metrics._SurfaceDistance(source, 0, target, 2, None)
+            np.testing.assert_array_equal(search.nearest(points), [0., 0., .125, .125])
+        self.assertEqual(pairs, 6)  # only two unresolved points see target 2
+        # Cancel after the first real seed point transform. This is a true
+        # midplane integration interruption, not a geometry failure score.
+        pairs = 0
+        with patch.object(metrics, "_apply_local_transform", side_effect=observe):
+            with self.assertRaisesRegex(KeyboardInterrupt, "geometry evaluation cancelled"):
+                evaluate_geometry(geometry(board()),
+                                  geometry(board((-.5, 0., 0.), (1., 2., .25)),
+                                           board((.5, 0., .125), (1., 2., .25))),
+                                  rules(volume_iou=False, surface_grid_size=4),
+                                  chunks=GeometryChunks(points=4, plates=1, corners=3),
+                                  cancelled=lambda: pairs > 0)
+        self.assertGreater(pairs, 0)
+
+    @staticmethod
+    def _unpruned_reference_diameter(params):
+        """EC-34 relative-corner formula, exhaustively evaluated for small sets."""
+        signs = np.array([[-1., -1.], [-1., 1.], [1., -1.], [1., 1.]])
+        uv = params["extent"][:, None, :] * .5 * signs[None]
+        offsets = np.einsum("nki,nji->nkj", uv,
+                            params["rotation"][:, :, :2]).reshape(-1, 3)
+        centers = np.repeat(params["center"], 4, axis=0)
+        delta = (offsets[:, None] - offsets[None]) + (centers[:, None] - centers[None])
+        return float(np.hypot(np.hypot(delta[..., 0], delta[..., 1]),
+                              delta[..., 2]).max())
+
+    def test_reference_diameter_pruning_preserves_exhaustive_corner_maximum(self):
+        from rgformer import metrics
+        rng = np.random.default_rng(3501)
+        plates = [board(tuple(rng.normal(size=3)), tuple(rng.uniform(.05, 2., size=3)),
+                        rotation(*rng.uniform(-2., 2., size=2))) for _ in range(35)]
+        # Include a D4-equivalent swapped frame and exact duplicates.
+        c, size, R = plates[7]
+        equivalent = R[:, [1, 0, 2]].copy()
+        equivalent[:, 2] *= -1
+        plates.extend([board(c, (size[1], size[0], size[2]), equivalent), plates[7]])
+        base = geometry(*plates)
+        # Separate center/offset arithmetic also at large common translations
+        # with sub-ULP dimensions, and at extreme but finite binary scales.
+        cases = [base]
+        for exponent in (-1070, -450, 450, 970):
+            params = {k: v.copy() for k, v in base.items()}
+            for k in ("center", "extent", "thickness"):
+                params[k] = np.ldexp(params[k], exponent)
+            # Very small positive dimensions must remain positive.
+            params["extent"] = np.maximum(params["extent"], np.nextafter(0., 1.))
+            params["thickness"] = np.maximum(params["thickness"], np.nextafter(0., 1.))
+            cases.append(params)
+        common = {k: v.copy() for k, v in base.items()}
+        common["center"][:] = [2.**500, -2.**499, 2.**498]
+        cases.append(common)
+        perm = rng.permutation(len(plates))
+        with np.errstate(over="raise", invalid="raise", under="ignore"):
+            for i, case in enumerate(cases):
+                want = self._unpruned_reference_diameter(case)
+                self.assertGreater(want, 0.)
+                for ordered in (case, {k: v[perm] for k, v in case.items()}):
+                    ref = metrics._PlateSet.read(ordered, reference=True)
+                    for chunk in (1, 7, 16, 64, 512):
+                        with self.subTest(case=i, chunk=chunk):
+                            self.assertEqual(metrics._reference_diameter(ref, chunk), want)
+        # The production public entry must retain the exact same diameter
+        # and tolerance, even when a generation failed and is not scored.
+        expected = self._unpruned_reference_diameter(base)
+        cfg = rules(surface_grid_size=2)
+        result = evaluate_geometry(geometry(), base, cfg, termination="timeout",
+                                   chunks=GeometryChunks(corners=16))
+        self.assertEqual(result["reference_diameter"], expected)
+        self.assertEqual(result["surface_tolerance"],
+                         expected * cfg["surface_tolerance_ratio"])
+        self.assertEqual(result["geometry_status"], "generation_failed")
+
+    def test_reference_diameter_uncertain_bounds_use_exact_narrow_phase(self):
+        from rgformer import metrics
+        # A bounding box may combine mutually exclusive axis extrema.
+        # Actual axis-cluster separations fit, but the box diagonal does not.
+        fmax = np.finfo(np.float64).max
+        high = fmax * .7
+        size = (2.**970, 2.**969, 2.**968)
+        plates = [board((0., 0., 0.), size)]
+        for axis in range(3):
+            center = np.zeros(3)
+            center[axis] = high
+            plates.extend(board(center, size, rotation(.2*i, .1*i))
+                          for i in range(8))
+        params = geometry(*plates)
+        ref = metrics._PlateSet.read(params, reference=True)
+        with np.errstate(over="raise", invalid="raise", under="ignore"):
+            expected = self._unpruned_reference_diameter(params)
+            self.assertTrue(math.isfinite(expected))
+            original_upper = metrics._corner_block_upper
+            uncertain = [0]
+
+            def tracked_upper(left, right):
+                upper = original_upper(left, right)
+                uncertain[0] += np.count_nonzero(np.isinf(upper))
+                return upper
+
+            with patch.object(metrics, "_corner_block_upper", tracked_upper):
+                self.assertEqual(metrics._reference_diameter(ref, 13), expected)
+            self.assertGreater(uncertain[0], 0)
+            # If the exact arithmetic really overflows, it is still an error,
+            # not an approximate finite diameter accepted by pruning.
+            invalid = {k: v.copy() for k, v in params.items()}
+            invalid["center"][-1] = [-high, 0., 0.]
+            bad = metrics._PlateSet.read(invalid, reference=True)
+            with self.assertRaises(GeometryEvaluationError):
+                metrics._reference_diameter(bad, 13)
+            # Direct interval comparison on near-cancelling center/offset
+            # pairs: separate extrema must bound the original rounded sum.
+            left_c = np.array([[2.**500, 0., 0.], [2.**500, 2.**-450, 0.]])
+            left_o = np.array([[-2.**499, 2.**-450, 0.], [-2.**499, 0., 0.]])
+            right_c = np.array([[2.**499, 0., 0.], [2.**499, -2.**-450, 0.]])
+            right_o = np.array([[0., 0., 2.**-450], [0., 0., -2.**-450]])
+            bound = metrics._corner_block_upper(
+                metrics._corner_block_bounds(left_c, left_o),
+                metrics._corner_block_bounds(right_c, right_o))
+            exact = metrics._corner_block_diameter(left_c, left_o, right_c, right_o)
+            self.assertGreater(exact, 0.)
+            self.assertGreaterEqual(float(bound), exact)
+
+    def test_reference_diameter_prunes_shuffled_clusters_and_cancels(self):
+        from rgformer import metrics
+        rng = np.random.default_rng(3502)
+        plates = [board((float(i)*2., .04*math.sin(i), .03*math.cos(i)),
+                        (1.2, .8, .2), rotation(.1*i, .02*i))
+                  for i in rng.permutation(128)]
+        params = geometry(*plates)
+        ref = metrics._PlateSet.read(params, reference=True)
+        expected = self._unpruned_reference_diameter(params)
+        original = metrics._corner_block_diameter
+        for chunk in (16, 128):
+            calls = []
+
+            def measured(lc, lo, rc, ro):
+                self.assertLessEqual(len(lc), chunk)
+                self.assertLessEqual(len(rc), chunk)
+                calls.append(len(lc)*len(rc))
+                return original(lc, lo, rc, ro)
+
+            with patch.object(metrics, "_corner_block_diameter", measured):
+                self.assertEqual(metrics._reference_diameter(ref, chunk), expected)
+            count = 4 * len(plates)
+            old_pairs = (count*count + count*chunk)//2  # divisible here
+            self.assertLess(sum(calls), old_pairs//4)
+            self.assertGreater(sum(calls), 0)
+        # Cancel after an actual narrow phase completes, rather than by a
+        # brittle count of how many times the callback happens to be polled.
+        stop = [False]
+
+        def cancel_after_distance(*args):
+            value = original(*args)
+            stop[0] = True
+            return value
+
+        with patch.object(metrics, "_corner_block_diameter", cancel_after_distance):
+            with self.assertRaises(KeyboardInterrupt):
+                evaluate_geometry(geometry(), params, rules(),
+                                  chunks=GeometryChunks(corners=16),
+                                  cancelled=lambda: stop[0])
+
+    def test_invalid_reference_diameter_not_replaced(self):
+        # The true separation itself exceeds float64, not merely the
+        # resolution of an absolute corner at a large common translation.
+        invalid = geometry(board((1e308, 0., 0.)), board((-1e308, 0., 0.)))
+        for pred in (geometry(), geometry(board())):
+            with self.assertRaisesRegex(GeometryEvaluationError, "diameter"):
+                evaluate_geometry(pred, invalid, rules())
+        with self.assertRaises(GeometryEvaluationError):
+            evaluate_geometry(geometry(board()), geometry(), rules())
+        bad = geometry(board())
+        bad["extent"][0, 0] = np.nan
+        with self.assertRaises(GeometryEvaluationError):
+            evaluate_geometry(bad, geometry(board()), rules())
+        with self.assertRaises(GeometryEvaluationError):
+            evaluate_geometry(geometry(board((1e308, 0, 0))),
+                              geometry(board((-1e308, 0, 0))), rules())
+
+
+class TestVolumeMetrics(unittest.TestCase):
+    def test_cooperative_cancel_inside_volume_integral(self):
+        # Score identical real boxes; stop during the actual material loop.
+        # Counting is tied to the real local-coordinate function, not to
+        # simulated metrics or wall time.
+        from rgformer import metrics
+        cfg = rules(volume_iou=True, surface_grid_size=2, volume_samples_per_plate=17)
+        pred = geometry(board(), board(center=(.5, 0., 0.)))
+        ref = geometry(board())
+        baseline = evaluate_geometry(pred, ref, cfg, chunks=SMALL)
+        self.assertEqual(baseline, evaluate_geometry(
+            pred, ref, cfg, chunks=SMALL, cancelled=lambda: False))
+        in_volume = False
+        calls = 0
+        original = metrics._volume_integral
+        def integral(*args, **kwargs):
+            nonlocal in_volume
+            in_volume = True
+            return original(*args, **kwargs)
+        def cancelled():
+            nonlocal calls
+            if in_volume:
+                calls += 1
+                return calls >= 3
+            return False
+        with patch("rgformer.metrics._volume_integral", side_effect=integral):
+            with self.assertRaisesRegex(KeyboardInterrupt, "geometry evaluation cancelled"):
+                evaluate_geometry(pred, ref, cfg, chunks=SMALL, cancelled=cancelled)
+        self.assertEqual(calls, 3)
+
+
+    def test_ordered_joint_union_matches_literal_pcg64(self):
+        pred = [board((.15, 0., .04), (2., .8, .5), rotation(.1, .2)),
+                board((.5, .15, .1), (1., 1., .4), rotation(-.2, .15))]
+        ref = [board((0, 0, 0), (1.8, 1., .4), rotation(.3, -.1)),
+               board((.6, .2, .1), (1., .6, .5))]
+        cfg = rules(volume_iou=True, volume_samples_per_plate=137,
+                    surface_grid_size=3, seed=731)
+        state = np.random.get_state()
+        for p, r in ((pred, ref), (pred[::-1], ref[::-1]), (ref, pred)):
+            expected = scalar_volume(p, r, cfg)
+            for chunks in (GeometryChunks(), SMALL, GeometryChunks(17, 3, 5)):
+                actual = evaluate_geometry(geometry(*p), geometry(*r), cfg, chunks=chunks)
+                self.assertAlmostEqual(actual["volume_iou"], expected, places=14)
+        after = np.random.get_state()
+        self.assertEqual(state[0], after[0])
+        np.testing.assert_array_equal(state[1], after[1])
+        self.assertEqual(state[2:], after[2:])
+
+    def test_first_cover_skips_resolved_points_without_changing_integral(self):
+        from rgformer import metrics
+        # A duplicated prediction, an entirely contained reference, partial
+        # overlap and a reference-only region exercise both estimator cases.
+        a = board((.1, -.2, .05), (2., 1.4, .5), rotation(.25, -.15))
+        b = board((.9, .1, .1), (1.3, .9, .4), rotation(-.2, .35))
+        c = board((.1, -.2, .05), (.7, .4, .2), a[2])
+        d = board((2.4, .1, .3), (.8, 1., .6), rotation(.3, .1))
+        pred = [a, a, b]
+        ref = [c, b, d, d]
+        cfg = rules(volume_iou=True, volume_samples_per_plate=193,
+                    surface_grid_size=3, seed=183)
+        for p, r in ((pred, ref), (pred[::-1], ref[::-1]), (ref, pred)):
+            expected = scalar_volume(p, r, cfg)
+            self.assertGreater(expected, 0.)
+            self.assertLess(expected, 1.)
+            for chunks in (GeometryChunks(), GeometryChunks(19, 2, 5),
+                           GeometryChunks(37, 1, 7)):
+                with self.subTest(chunks=chunks, prediction_first=p[0][0]):
+                    actual = evaluate_geometry(geometry(*p), geometry(*r), cfg,
+                                               chunks=chunks)
+                    self.assertAlmostEqual(actual["volume_iou"], expected, places=14)
+
+        # Observe the real membership transforms of a fully repeated solid.
+        # One first prediction queries reference, later duplicates are
+        # eliminated by the first earlier box. No source consumes extra RNG.
+        repeated = metrics._PlateSet.read(geometry(a, a, a))
+        sizes_seen = []
+        apply_transform = metrics._apply_local_transform
+        def observe(local, center_local, relative):
+            sizes_seen.append((len(local), len(center_local)))
+            return apply_transform(local, center_local, relative)
+        with patch("rgformer.metrics._apply_local_transform", side_effect=observe):
+            iou = metrics._volume_integral(
+                repeated, repeated, samples=23, seed=183,
+                chunks=GeometryChunks(7, 1, 2))
+        self.assertEqual(iou, 1.)
+        self.assertEqual(sum(p * b for p, b in sizes_seen), 6 * 23)
+
+    def test_material_candidate_bounds_preserve_exact_inclusive_membership(self):
+        from rgformer import metrics
+        # Directly compare screened membership against the complete original
+        # transform, including source corners and boundary-adjacent points.
+        # Do not infer membership from approximate geometric overlap.
+        rng = np.random.Generator(np.random.PCG64(523))
+        for scale, translation in ((1., 0.), (2.**-450, 0.), (2.**450, 0.),
+                                   (2.**-20, 2.**20)):
+            c = np.array([translation, -translation, translation])
+            source_rotation = rotation(.31, -.27)
+            source_half = scale * np.array([1., .5, 2.**-15])
+            points = np.concatenate((
+                (rng.random((513, 3)) * 2. - 1.) * source_half,
+                np.array([[i, j, k] for i in (-1., 1.)
+                          for j in (-1., 1.) for k in (-1., 1.)]) * source_half,
+                np.zeros((1, 3))))
+            # Exact shared frame, a D4 signed permutation, distinct frame,
+            # near-touching boxes, coincident/contained and far targets.
+            permuted = source_rotation[:, [1, 0, 2]].copy()
+            permuted[:, 2] *= -1.
+            shifts = [
+                [0., 0., 0.], [0., 0., 0.], [.75, .1, 0.],
+                [2., 0., 0.], [np.nextafter(2., np.inf), 0., 0.],
+                [np.nextafter(2., 0.), 0., 0.], [10., 0., 0.],
+                [0., -17., 9.]]
+            centers = np.vstack((c, c + np.asarray(shifts) * scale))
+            rotations = np.stack((source_rotation, source_rotation, permuted,
+                                  rotation(-.7, .2), np.eye(3), np.eye(3),
+                                  np.eye(3), rotation(.9, -.3), np.eye(3)))
+            half = np.vstack((source_half, source_half * .4,
+                              source_half[[1, 0, 2]],
+                              np.tile(scale * np.array([1., .6, .2]), (6, 1))))
+            # Check each target separately: a false rejection must not be
+            # hidden by another target already covering that point.
+            with np.errstate(over="raise", invalid="raise", under="ignore"):
+                q = metrics._local_coordinates(c, points, source_rotation,
+                                               centers[1:], rotations[1:])
+                hit = (np.abs(q) <= half[None, 1:, :]).all(axis=-1)
+                for j in range(1, len(centers)):
+                    with self.subTest(scale=scale, translation=translation, target=j):
+                        member = metrics._MaterialMembership(
+                            centers, rotations, half, 0, 3, None)
+                        remaining = member.uncovered(points, j, j+1)
+                        np.testing.assert_array_equal(remaining, points[~hit[:, j-1]])
+                member = metrics._MaterialMembership(centers, rotations, half, 0, 3, None)
+                np.testing.assert_array_equal(
+                    member.uncovered(points, 1, len(centers)),
+                    points[~hit.any(axis=1)])
+
+        # Axis-aligned exact contact at a single source corner must survive.
+        # The next representable displacement is tested against the literal
+        # narrow phase (not assumed to be separated after float rounding).
+        points = np.array([[1., 0., 0.], [-1., 0., 0.], [0., 0., 0.]])
+        centers = np.array([[0., 0., 0.], [2., 0., 0.],
+                            [np.nextafter(2., np.inf), 0., 0.]])
+        rotations = np.repeat(np.eye(3)[None], 3, axis=0)
+        half = np.ones((3, 3))
+        member = metrics._MaterialMembership(centers, rotations, half, 0, 2, None)
+        np.testing.assert_array_equal(member.uncovered(points, 1, 2), points[1:])
+        q = metrics._local_coordinates(centers[0], points, rotations[0],
+                                       centers[2:], rotations[2:])
+        np.testing.assert_array_equal(member.uncovered(points, 2, 3),
+                                      points[~(np.abs(q) <= 1.).all(axis=-1).any(axis=1)])
+
+    def test_separated_material_groups_skip_point_plate_pairs(self):
+        from rgformer import metrics
+        # Each prediction matches a different, spatially separated solid.
+        # Reversing the reference order exercises first-cover ordering
+        # without changing the exact union/intersection in this case.
+        boards = [board((5. * i, .1 * i, -.2 * i), (1.5, .9, .3),
+                        rotation(.1 * i, -.17)) for i in range(12)]
+        pred = metrics._PlateSet.read(geometry(*boards))
+        ref = metrics._PlateSet.read(geometry(*boards[::-1]))
+        pairs, setups = [], []
+        apply_transform = metrics._apply_local_transform
+        local_transform = metrics._local_transform
+        def observe(local, center_local, relative):
+            pairs.append(len(local) * len(center_local))
+            return apply_transform(local, center_local, relative)
+        def setup(source_center, source_rotation, center, rotation):
+            setups.append(len(center))
+            return local_transform(source_center, source_rotation, center, rotation)
+        with (patch("rgformer.metrics._apply_local_transform", side_effect=observe),
+              patch("rgformer.metrics._local_transform", side_effect=setup)):
+            actual = metrics._volume_integral(
+                pred, ref, samples=97, seed=183, chunks=GeometryChunks(11, 4, 7))
+        self.assertEqual(actual, 1.)
+        # Only the corresponding reference and earlier prediction can
+        # contain samples. Both exact membership checks are still executed.
+        self.assertEqual(sum(pairs), 2 * len(boards) * 97)
+        # Reuse coefficients over nine point chunks rather than performing
+        # the same target frame preparation nine times.
+        self.assertLessEqual(sum(setups), 2 * len(boards) * (2 * len(boards)-1))
+
+    def test_sub_ulp_thickness_is_not_erased_in_material_membership(self):
+        # Ordinary midplane extents, but both half-thicknesses are smaller
+        # than a world-coordinate rounding interval at z=1. The thin board
+        # must not be treated as covering every point of the thicker one.
+        h = 2.**-55
+        p = [board(sizes=(2., 1., h))]
+        r = [board(sizes=(2., 1., 2*h))]
+        cfg = rules(surface_grid_size=3, volume_iou=True,
+                    volume_samples_per_plate=257, seed=731)
+        expected = scalar_volume(p, r, cfg)
+        self.assertTrue(.4 < expected < .6)
+        for chunks in (SMALL, GeometryChunks()):
+            actual = evaluate_geometry(
+                geometry(board((0., 0., 1.), p[0][1])),
+                geometry(board((0., 0., 1.), r[0][1])), cfg, chunks=chunks)
+            self.assertEqual(actual["F"], 1.)
+            self.assertAlmostEqual(actual["volume_iou"], expected, places=14)
+
+    def test_same_midplane_different_thickness_and_disjoint(self):
+        p = geometry(board(sizes=(2., 2., .25)))
+        r = geometry(board(sizes=(2., 2., .5)))
+        cfg = rules(volume_iou=True, volume_samples_per_plate=20000,
+                    surface_grid_size=2)
+        got = evaluate_geometry(p, r, cfg)
+        self.assertEqual(got["F"], 1.)
+        # The finite ordered-volume estimate, not an analytic box IoU.
+        self.assertAlmostEqual(got["volume_iou"], .5, delta=.015)
+        self.assertEqual(evaluate_geometry(
+            geometry(board((0, 0, 1))), r, cfg)["volume_iou"], 0.)
+        with patch("rgformer.metrics._volume_integral", side_effect=AssertionError):
+            self.assertNotIn("volume_iou", evaluate_geometry(p, r, rules(volume_iou=False)))
+
+
+class TestIndependentGeometryCLI(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.cfg = self.root / "rules.yaml"
+        # Intentionally unusable unrelated configuration: JSON mode ignores
+        # training structure and database path, reads only evaluation rules.
+        self.cfg.write_text("data: {database: absent.sqlite3}\nmodel: ignored\n"
+                            "evaluation: {volume_iou: true, volume_samples_per_plate: 17}\n",
+                            encoding="utf-8")
+        self.pred = GEOM / "predictions" / "identical.json"
+        self.out = self.root / "out"
+
+    def argv(self, pred=None, ref=REF):
+        return ["--config", str(self.cfg), "--prediction", str(pred or self.pred),
+                "--reference", str(ref), "--output", str(self.out)]
+
+    def load(self):
+        return json.loads((self.out/"metrics.json").read_text(encoding="utf-8"))
+
+    def test_real_json_cli_and_no_overwrite(self):
+        self.assertEqual(evaluate.main(self.argv()), 0)
+        result = self.load()
+        self.assertEqual(result["termination"], "eos")
+        self.assertEqual(result["F"], 1.)
+        self.assertEqual(result["volume_iou"], 1.)
+        self.assertEqual(result["prediction_plate_count"], 1)
+        self.assertEqual(result["eval_integral_seed"], derive_seed(42, "eval_integral"))
+        self.assertEqual(result["evaluation_rules"]["volume_samples_per_plate"], 17)
+        previous = (self.out/"metrics.json").read_bytes()
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(evaluate.main(self.argv()), 1)
+        self.assertEqual(previous, (self.out/"metrics.json").read_bytes())
+
+    def test_unenabled_reference_ply_reserved_before_reading(self):
+        self.out.mkdir()
+        (self.out/"reference.ply").write_bytes(b"existing")
+        with self.assertRaises(FileExistsError):
+            run_json_evaluation(config=self.root/"missing.yaml",
+                                prediction=self.root/"absent.json",
+                                reference=REF, output=self.out)
+        self.assertFalse((self.out/"metrics.json").exists())
+        self.assertEqual((self.out/"reference.ply").read_bytes(), b"existing")
+
+    def test_plain_json_and_partial_termination(self):
+        plain = self.root/"plain.json"
+        doc = json.loads(self.pred.read_text(encoding="utf-8"))
+        doc.pop("generation")
+        doc.pop("termination")
+        plain.write_text(json.dumps(doc), encoding="utf-8")
+        self.assertEqual(evaluate.main(self.argv(plain)), 0)
+        got = self.load()
+        self.assertIsNone(got["termination"])
+        self.assertIsNone(got["generation"])
+        self.assertEqual(got["geometry_status"], "scored")
+        self.out = self.root/"partial"
+        self.assertEqual(evaluate.main(self.argv(GEOM/"predictions"/"timeout_partial.json")), 0)
+        got = self.load()
+        self.assertEqual(got["termination"], "timeout")
+        self.assertEqual(got["prediction_plate_count"], 1)
+        self.assertEqual(got["F"], 0.)
+        self.assertIsNone(got["mean_normalized_distance"])
+        self.assertIn('"mean_distance": null', (self.out/"metrics.json").read_text())
+
+    def test_missing_termination_and_invalid_diameter_fail(self):
+        malformed = self.root/"malformed.json"
+        doc = json.loads(self.pred.read_text(encoding="utf-8"))
+        doc.pop("termination")
+        malformed.write_text(json.dumps(doc), encoding="utf-8")
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(evaluate.main(self.argv(malformed)), 1)
+        self.assertFalse((self.out/"metrics.json").exists())
+        invalid = self.root/"bad_ref.json"
+        ref = dict(GEOMETRY_METADATA, patches=[{
+            "center": [x, 0., 0.], "rotation": np.eye(3).tolist(),
+            "length": 1, "width": 1, "thickness": 1}
+            for x in (-1e308, 1e308)])
+        invalid.write_text(json.dumps(ref), encoding="utf-8")
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(evaluate.main(self.argv(ref=invalid)), 1)
+        result = self.load()
+        self.assertEqual(result["termination"], "eos")
+        self.assertEqual(result["geometry_status"], "numerical_error")
+        self.assertIsNone(result["reference_diameter"])
+        self.assertEqual(result["F"], 0.)
+        self.assertIn("diameter", result["error_message"])
+
+    def test_strict_json_writer_exclusive_creation(self):
+        file = self.root/"result.json"
+        with self.assertRaises(ValueError):
+            write_json_result(file, {"value": float("nan")})
+        self.assertFalse(file.exists())
+        write_json_result(file, {"value": None})
+        with self.assertRaises(FileExistsError):
+            write_json_result(file, {"value": 2})
+        self.assertEqual(json.loads(file.read_text()), {"value": None})

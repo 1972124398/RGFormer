@@ -1,0 +1,12 @@
+RGFormer construction package static verification
+
+PASS Original uploaded documents read directly; revised copies use v4.1.1 / v1.1.1.
+PASS Formal default YAML extracted without semantic or textual changes; parses with PyYAML.
+PASS Diagnostic YAML parses; database path resolves to bundled fixture; channel/head/group dimensions and 4-draw budget checked.
+PASS Document fenced blocks and display math delimiters balanced; legacy manifest/epoch/resume CLI and PLY-input examples absent.
+PASS SQLite schema and standalone fixture database generated; geometry/termination examples generated.
+PASS fixture SQLite: 5 paired records, read-only indexed lookup, exact point/plate counts, alignment, median h0=0.02
+PASS geometry expectations: 6 cases (identity, D4, offset, empty EOS, timeout, duplicate)
+PASS construction materials only; RGFormer model/Windows/CUDA tests remain pending.
+
+Not tested: RGFormer neural network, model training/inference, production data, target Windows/Blackwell CUDA environment, performance/memory.

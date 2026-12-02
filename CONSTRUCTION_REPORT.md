@@ -1,0 +1,281 @@
+# RGFormer 施工证据 · v4.1.91 / EC-91
+
+本文件是当前有效施工证据与关键历史实测的集中记录，不是从 EC-01 开始逐轮累加的完整日志。原始 EC-91 ZIP 保存完整 91 轮报告、原测试输出及 Git 历史。整理版不重新实现功能、不提高版本、不将未运行的测试标为通过。
+
+## 已有成果概览
+
+| 范围 | 现行工程成果 |
+| --- | --- |
+| EC-01–EC-14 | 数据、完整网络、监督、训练、统一生成、评价、权重、独立推理与导出、小容量 CPU 完整链路 |
+| EC-15–EC-20 | 大型 TXT 与静态邻域、真实性能诊断、配置及数值契约、状态事务、原整体施工方案源码收口 |
+| EC-21–EC-35 | 固定数据身份、无效 token/邻边梯度隔离、D4 与几何评价、保守积分与剪枝 |
+| EC-36–EC-63 | FP32 距离、池化、激活、Softmax、GC 含 EPS 归一化及加权消息前后向 |
+| EC-64–EC-83 | 厚度、D4 角点、EMA/裁剪、6D 旋转、采样/KNN、插值与协方差 |
+| EC-84–EC-91 | 有限近抵消的加权聚合、权重 VJP、均值/标准差、Softmax/GC、Weight EMA 和 L2 裁剪 |
+
+源码、原测试、正式及诊断 YAML、技术/数据/整体施工规范、依赖和样例全部保留。当前验证边界见 CONSTRUCTION_CHECKLIST.md 和 DEFERRED_VALIDATION.md；具体模块职责见 PROJECT_STATUS.md。
+
+## 关键历史实测证据
+
+以下为原施工报告保留的实测记录，不是本次整理重新测得。旧轮次的环境与基线编号属于当时记录。
+
+
+### EC-14 / v4.1.14：A10 完整功能链路与评价恢复边界
+
+基线提交 `68ccd3c33c7ec8d2fdb6c73ac3ba6dcf89825b35`。仅完成本轮 A10，未改正式设计 v4.1.1、数据契约 v1.1.1、施工方案 v3.1、AGENTS 或正式/烟雾 YAML。
+
+#### 实际代码施工
+
+- 三个 CLI 统一 `rgformer.cli.report_failure`，将正式后端导入也置于运行异常边界，保留异常类型、附注和取消/失败退出码；移除不再使用的未实现异常脚手架。没有增加生产 CPU CLI 或其他推理后端。
+- `generate` 统一提供协作取消及超时原因，正式/独立固定评价和推理共用失败信息。仍仅以有限 EOS 为正常结束，不设板件上限。
+- 评价事务覆盖 CPU 快照、EMA 加载、raw 和 RNG 恢复边界：尝试恢复所有 RNG，保留原异常与附加恢复错误；在恢复失败或取消时，仅保留已实际获得的样本行作为中止诊断，不允许发布可选优结果。checkpoint 与独立评价的中止日志保留异常附注。独立固定评价输出补充实际 device、amp 和 timeout_seconds。
+- `tests/full_workflow.py` 串联现有真实生产后端，使用正式 smoke 网络结构、训练预算和完整固定集合；训练 CLI、真实 AdamW/EMA、正式评价、last 文件、移动/改名后的严格加载、独立 checkpoint 评价、独立推理、实际生成 JSON 再评价及 PLY 均实际执行。没有控制预测动作或构造训练权重。只在测试中替代缺失 TensorBoard 的 writer，不改变生产日志依赖。
+
+#### 实际结果
+
+Linux / Python 3.13.5 / CPU，缺少 CUDA、TensorBoard 和 plyfile。诊断配置副本明确将 train.device 和 train.ema.device 设 CPU，生成/评价运行保护设为 1 秒（原两份 YAML 不改）；其余训练与模型配置、采样及固定集合保持。原 smoke 2 update / 4 样本，实际全部完成；固定集合 K=5，产生真实 last，未产生 best。独立评价 EMA 的 5 个样本均实际 timeout；独立推理 timeout 前实际接受 215 个 ADD 板（受墙钟影响，不是固定数量），输出 patches.json、run.json 和 PLY；独立 JSON 评价实际读取该预测，F=0，距离 null。此结果是功能闭环证据，不是模型学习效果。
+
+实际相关回归：
+`python -m unittest -v tests.full_workflow tests.fixed_evaluation tests.generation tests.inference_exports test_core.TestCLIContracts`
+38 项，36 通过，2 个目标 CUDA 用例跳过；另单独运行新增 `tests.fixed_evaluation.TestFixedEvaluation.test_restore_failure_preserves_diagnostic_rows` 1 项通过，验证恢复失败保留诊断但不产生可发布报告。合计 39 项执行结果，37 通过、2 跳过。宿主电子表格预热报错为环境启动附带信息，unittest 实际退出码均 0。未重复运行全部核心套件。
+
+#### 剩余边界与下一轮
+
+真实 TensorBoard event 文件、原生 Windows/CUDA CLI 完整链路、GPU BF16 与第三方 PLY 读回、实际数据和学习/资源验收继续累计待验；不能用 CPU 诊断替代。下一轮 EC-15 进入阶段 B，依据设计逐项检查实际功能和数值/资源问题，优先修复并准备必要性能测量，不以重复工程性自动校验作为施工主体。
+
+### EC-15 / v4.1.15：阶段 B 数据读取、邻域静态复用与 FP32 数值完善
+
+基线提交 `4f1df35497010ac78e0c6c9cf29cf3dd3b692c11`。本轮选择数据和观测邻域实际资源/数值问题作为一个功能闭环；正式技术 v4.1.1、数据 v1.1.1、施工方案 v3.1、AGENTS、正式与 smoke YAML 不改。无需新增正式配置、网络参数、训练损失或替代后端。
+
+#### 核心施工
+
+- `rgformer/data.py` 的共享 TXT 读取：原实现为每个点保留 Python tuple 和三个 float，读完后再一次性转换为 FP32。改为 `_xyz_values` 逐行执行同一 ASCII 正则、十进制/科学计数法转换及范围检查，`np.fromiter(dtype=np.float32)` 紧凑增长，最终 `torch.from_numpy` 共享连续 `[M,3]` 缓冲区。每行仅保留当前解析对象；原换行、错误行号、原始顺序、重复点、符号零和 FP32 舍入语义保持，不计数二次读文件、不容忍非法字段、不做提前截断。原采样、数据库及导出调用点不改。
+- `rgformer/neighborhood.py`：原静态缓存仅按整组 K 列表命中；GRC/EMA/Stem 等同一邻域但有部分重叠尺度时，重算相同半径、mask、RMS、统计并分别持有。现在使用每尺度键 `(configured K, radius_factor, use_eigenvalues)`，整组 `PreparedNeighborhood` 仅为按调用顺序的共享尺度引用。只缺失的尺度构造共享最大前缀；全部新增尺度完成后再发布。保留 configured K 而不是截断后的 K（密度不同），保持重复 K 原位置与独立学习型尺度参数，半径因子或统计模式不同不误共享。每个 Neighborhood 的生命周期仍为一次编码内对应有序空间集合，静态 prepare 明确 no_grad，不缓存学习型输出或 CGC 连续参考；不改变网络参数、固定容量、KNN 模式或全样本半径定义。
+- 原 RMS 先求距离向量 L2 范数再除 sqrt(count)：个别距离有限且真实 RMS 可表示时，中间平方和仍可能溢出。改为用最大有效距离缩放，归一距离的 L2 范数除 sqrt(count)，最后恢复尺度、clamp_min(EPS)；比例上限1只约束浮点舍入，数学等价且全程 FP32，零邻域/全零有安全除数。允许普通 FP32 舍入差异；不声称可处理任何超出 FP32 KNN 距离范围的输入。非有限半径显式 `FloatingPointError`（每批新增尺度一次标量同步），不静默扩大邻域；已有缓存不受失败的新尺度影响。
+- 在已有 `tests.foundation_data` 和 `tests.geometry_convolution` 加入三项直接回归，覆盖完整 FP32 字节（含符号零、次正规、科学计数、重复行）、后段非法行、重叠/重复 K、不同半径/统计、相同截断长度但不同密度、实际 GC 独立学习参数和梯度，以及个别距离有限而原 RMS 溢出的情况。测试仍由原 test_core 入口加载，无额外通用校验框架。
+
+#### 实际 CPU 对比与相关回归
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0，OMP/MKL/OpenBLAS 线程1；无 CUDA。用基线 Git 源码与当前源码分别读取同一 500,000 行、7,750,000 字节人工 TXT（4种记录循环）。独立进程在导入后计时单次 `read_xyz`；Linux `ru_maxrss` 读取前后的高水位增量并非绝对进程内存或逐点分配精确值。实际：旧 1.4235 s、峰值增量 100.39 MiB；新 0.9545 s、8.38 MiB。两侧 FP32 输出 SHA256 完全相同 `a1052c32570f74b73d26ff7441e0f1767c5156c473ea3154d7731d62871ff68f`。此为一次 CPU 文件读取对比，不是重复统计或整库吞吐承诺。
+
+静态邻域比较：固定同一随机种子123，1×1024个 FP32 点，全有效，最大 K64，KNN query chunk256，消息 chunk128，半径因子3，无特征值；只计已有 KNN 后依次准备 [16,32,64]、[8,16,32]、[32,64] 的耗时（8次独立准备，前2次热身，余6次中位数）。旧 0.024556 s，新 0.013673 s；按不同张量 data_ptr 去重后的 radius/mask/RMS/stats 总字节数旧696,352，新335,888。该数不含 KNN、Python 对象、学习型特征、计算工作区或整个网络峰值；只证明有重叠配置时该实际静态路径收益，不能推广到默认全部网络或目标 GPU。
+
+真实相关回归：
+
+```text
+python -m unittest -v tests.foundation_data tests.geometry_convolution tests.observation_encoder tests.dual_memory tests.incremental_decoder
+Ran 60 tests in 9.061s
+OK (skipped=4)
+
+python -m unittest -v tests.set_supervision.TestRealSampleSupervision tests.training_engine.TestTrainingEngine.test_real_multistage_updates
+Ran 4 tests in 4.586s
+OK (skipped=1)
+```
+
+64项合计59通过、5 CUDA 跳过。实际覆盖 strict TXT、SQLite/CPU spawn、采样、GC/CGC 直接数学与前后向、Geometry EMA、SDPA、观测层级、双记忆、整网增量与检查点等价、CPU BF16、真实 Plate/EOS N+1/反向及多阶段 AdamW/EMA 更新。未重复执行全量 test_core。没有生成训练成果权重或临时输出随包交付。
+
+#### 边界与下一轮
+
+本轮不宣称真实工业文件/并行预取、Windows、CUDA BF16、目标 GPU 资源/同步成本或学习质量已经验收；旧有全部待验及本轮新增项累计在 DEFERRED_VALIDATION.md。下一轮 EC-16 继续阶段 B 的整网诊断/性能测量和剩余关键资源路径，随后阶段 C 综合检查及交付整理。用户无需现在协助测试。
+
+### EC-16 / v4.1.16：阶段 B 独立整网性能诊断及资源生命周期
+
+基线提交 `a3f31cba91928f58e70ac50fdfb950b8b2a765c5`。选择真实整网测量为本轮单一 EC，完成 `diagnose.py train/infer`、独立测量上下文、生产调用点接线及阶段 loader 清理边界；不修改正式 DESIGN、DATA_SPEC、整体施工方案、AGENTS 或两份正式/诊断 YAML。
+
+#### 功能施工
+
+- `rgformer/measurement.py` 使用独立 ContextVar 作用域和 opt-in phase；无 collector 的原有路径不增加 CUDA events、额外同步或 profiler。用 perf_counter 记录实际主机经过时间，用 CUDA events 记录模型当前 stream 的实际经过时间，区间末完成同步/回收与 allocator 峰值；待完成 event 上限2048，只有诊断中可能为背压同步，次数有记录。父子区间、CPU等待和设备执行可能重叠，不作为可加和分项。非 reentrant checkpoint 内部提前停止记为 interrupted，未完整结束的 event 不伪造耗时。
+- 真实 DataLoader 启动/交付、输入传输、编码/GC/CGC/每层固定 K/V、完整 N+1/增量单步、有限值同步、D4 代价矩阵、CPU 传输、Hungarian、匹配后可微重算、Plate/EOS 归约、反向、AdamW/EMA 均已接线；真实生成编码、增量步、logit/几何有限性/CPU 快照阻塞亦接线。不改变计算、梯度、动作、缓存或同步顺序。`--profile-sdpa` 使用真实 CPU dispatcher profiler，采集实际观察到的 SDPA 算子名/次数；首个训练窗口各指定阶段首次调用及推理首次编码/解码；没有测到的后端不猜测。Profiler 会显著扰动速度与时间保护，建议与无 profiler 基准分别执行。
+- `rgformer/diagnostics.py` 的训练诊断复用正式 TrainingEngine 初始化、stage 设置、真实 bounded loader 和完整 `_window`；诊断只执行所选阶段的预算前缀，保持原始 U 和实际 LR 公式，所选阶段从新模型/optimizer/EMA 开始，不假装继承前阶段。没有正式评价、best、训练恢复、额外损失或权重保存。默认以最后实际抽到的对象和基础推理配置进行 raw 自主生成；允许指定主键或关闭生成。释放 optimizer/EMA 后使用 live model；不把保留 allocator cache 当作当前 allocated。独立 infer 模式复用严格 checkpoint 加载、TXT、共享采样和生成，不读取训练库/参考。
+- 每次独立输出 `performance.json`，记录实际环境/配置/权重来源、六组参数量、实际样本/计数、各阶段时间、模型设备 allocator baseline/peak/end、SDPA 算子、真实终止/错误。CPU 的 CUDA 指标为 null；不同 EMA 设备/进程总显存不冒充模型设备 allocator。取消/错误保留已完成行与部分证据；不可恢复执行异常不继续同步潜在故障 GPU；非 EOS 是失败退出，不增加任何板件上限。
+- `_stage_batches` 的 worker shutdown / dataset.close 均覆盖 BaseException，尽力完成两项清理并保留原异常及附注，不让清理取消覆盖实际失败原因。其余已经正确的增量缓存、完整跨步图、匹配矩阵生命周期等不为未经测量的收益而重写。
+
+#### 实际验证
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0；OMP/MKL/OpenBLAS 线程1，CUDA 不可用。新增4项诊断专项，真实 update 测量关闭/开启对比的权重、EMA、各指标及 Torch RNG 逐值一致；实际 stage prefix 和正常空 EOS、严格 checkpoint 独立加载及真实 timeout、结果不覆盖；测试用正 EOS bias/诊断 checkpoint 只作为明确测试条件，未改变原正式 YAML、未提交权重。目标 CUDA 峰值专项明确跳过。
+
+```text
+python -m unittest -v tests.performance_diagnostics tests.set_supervision tests.training_engine tests.generation
+Ran 40 tests in 9.516s
+OK (skipped=4)
+```
+
+36 项通过，4 项 CUDA 设备相关跳过。未重复执行全量 test_core。
+
+原样 smoke 配置的独立无 profiler CPU 诊断（显式 `--device cpu --ema-device cpu --updates 1 --timeout-seconds 0.5`）实际完成 1 update、2 micro-batches、2 draws、2 次反向，真实模型参数量 995,171。首个真实窗口墙钟 0.716216s，DataLoader 等待 0.007524s、编码 0.181487s（含 GC 0.127278s / CGC 0.018804s）、N+1 解码 0.041856s、匹配 0.002062s、反向 0.406949s、AdamW 0.053399s、EMA 0.013508s。真实自主生成在 0.501630s 的墙钟保护后 timeout，111 次尝试、110 块已 ADD，退出码1；无伪造 EOS，不代表实际学习。无 profiler 诊断采集结果为单次 CPU 时间，不是统计均值或目标 GPU 性能，区间可能重叠。
+
+另一次显式 `--profile-sdpa` CPU 诊断真实完成相同 1 update / 2 draws，实际记录训练编码 `aten::_scaled_dot_product_attention_math` 6 次、解码 12 次、反向重算 18 次；推理编码 `aten::_scaled_dot_product_flash_attention_for_cpu` 6 次。该次 profiler 扰动使 0.5s 保护在编码后实际 timeout、未进入解码，不能由此推断推理解码后端或 CUDA 后端。该次测量在本轮加入更细单步/KV 子区间前执行，属于同一后端的实际 profiler 证据；最终源码另有无 profiler 真正测量及回归。宿主电子表格启动预热错误为非项目环境附带信息，unittest 实际退出码0。
+
+#### 剩余及下一轮
+
+目标 Windows/Python3.11、CUDA BF16、真实 TensorBoard、真实数据与学习质量、默认容量 CUDA event/allocator 峰值、SDPA 后端和时间保护的实际同步成本尚未验收，累计到 DEFERRED_VALIDATION.md。未宣称实际 GPU 性能收益。本轮完成阶段 B 主要诊断入口，下一轮 EC-17 转阶段 C 规范一致性/功能综合检查和整改；不要求用户现在协助验证，不将真实数据/目标设备实测替换成自动工程校验。
+
+### EC-20 · 阶段 C 最后综合功能整改与交付整理（工程 v4.1.20）
+
+基线 Git：`ba41dafd0eb6328a5fb831a06791f6f1b7e7f1ac`（EC-19）。本轮集中于实际监督数学、长几何评价的取消边界与最终功能闭环，不增加独立模型路线、训练损失、板数上限或工程性门禁。
+
+#### 实际发现及修复
+
+1. 合法 FP32 径向 SmoothL1 的中间平方可能溢出，而最终二次项可表示；原始测试示例 x=1e20、beta=1e30 得到 inf。共享 `_rho` 先隔离线性分支，二次项用 `x*(0.5*(x/beta))`，标量除数使用同 dtype 张量，避免反向先形成不必要的倒数。D4 无梯度匹配与可微重算保持同一公式，真实不可表示的结果仍不冒充有限代价。
+2. 厚度权重为零时，不再计算可能溢出的厚度比值，避免 `0*inf` 产生 NaN；保留原始绝对误差诊断与零梯度连接。非零权重仍遵从 h0 归一化和原公式。实际 EOS logits `[2e38,2e38,-2e38]` 的旧等权归约溢出；改为两组先乘半权再加。非负均值仅在可能中间求和溢出时使用二进制缩放，缩放控制量不引入无意义梯度。普通值允许 FP32 舍入差异。
+3. CPU 几何转换、参考直径、双向中面评分及材料积分分块支持协作取消。若生成已真实 EOS，保留生成终态及板数，评分取消作为诊断，整组固定评价不可发布完整指标或参与 best。未改变生成超时定义、积分采样、评分公式或参考身份。
+4. 按“两侧板数已知且正常完成”的板数统计契约，正常空 EOS 计入有效板数比较及少板；仍保持零几何分数、无距离、非空完成率不增加、不能由全空 EOS 单独产生 best。非 EOS、未知板数或评分失败不参与有效板数比较。checkpoint 诊断事件写入的二次异常不掩盖原始失败/取消。
+5. 保留正式设计 v4.1.1、数据规范 v1.1.1、施工方案 v3.1、AGENTS、正式及 smoke YAML 原字节；网络参数布局、D4/Hungarian、N+1 自身历史、Plate/EOS 监督、冻结/解冻、checkpoint 和几何 schema 不变。
+
+#### 实际验证
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu；OMP/MKL/OpenBLAS=2。无 CUDA、TensorBoard、plyfile。新增三项定向功能测试（极端可表示的监督值与梯度、真实 CPU 评分取消、真实材料积分分块取消），并更新空 EOS 板数统计预期。中间专项回归 52 项，50 通过、2 CUDA 跳过。进一步完善缩放后，首次全量回归发现单元素 `squeeze` 视图在 no_grad 中仍保留 requires_grad，导致训练日志拒绝；修复为真实均值归约，未放宽梯度隔离要求。对最终源码重新运行：
+
+```text
+python -m unittest -v test_core
+Ran 193 tests in 62.834s
+OK (skipped=10)
+```
+
+183 项通过、9 项 CUDA（其中 8 项要求 BF16）、1 项真实 TensorBoard 事件读回跳过，退出码0。小容量真实训练/固定评价/权重载入/独立推理/JSON 评价串联实际运行：2 update、4 draws、K=5、5 个固定评价样本均 timeout、未产生 best；独立推理 timeout，已 ADD 199 板，独立 JSON F=0.0。这里的 timeout 是真实诊断结果，不是学习质量通过，也未将部分预测当作正常 EOS。PLY 内置导出及自有字节读取回归通过，第三方 plyfile 尚未安装验证。
+
+#### 交付与剩余验收
+
+原计划阶段 A、B、C 的源码建设及本轮综合整改收口；保留完整源码、Git 历史、规范、配置、联调材料、测试及施工记录。不包含临时运行结果和测试权重。README §7 给出统一实机验证顺序；DEFERRED_VALIDATION.md 保留全部累计项目。目标 Windows/CUDA BF16、真实 TensorBoard 和第三方 PLY、真实数据学习及默认容量资源/性能仍待实测，不能以本次 CPU 回归替代。下一步为统一实机验证，依据实际缺陷决定是否追加整改 EC，不机械增加施工轮数。
+
+### EC-90 · Weight EMA 异号凸组合跨零残差补偿（工程 v4.1.90）
+
+基线 v4.1.89 / Git `c6f8353e25cf338e447b5394aa5296e330f739b3`。原整体方案 EC-20 已源码收口；本轮自主选择 EC-68 已记录的异号路径边界，依据 DESIGN §8.3 的 FP32 Weight EMA 公式与成功 update 规则。EC-89 的 GC 修复及其他原代码不变。
+
+#### 缺陷与生产实现
+
+- `rgformer/optimization.py` 保留 EC-68 有限同号插值及普通异号乘加；仅有限异号非零端点的近抵消候选及极小乘积候选，按较小原配置系数及其数学补数的 FP32 多字尾数、TwoProduct、TwoSum 重新计算。先合并主乘积并重新选择残余二进制工作单位，再加系数修正，避免真抵消后较小的有效修正被原主项指数排除；结果只写回 EMA shadow。按最多65536个候选元素分块，普通行及真实非有限传播不改。不引入 FP64 设备运算或持久状态，不改配置、网络参数、权重文件 schema、warmup、update_every、raw/EMA 评价及阶段继承。
+- 默认 decay=.999，FP32 存储端点 [.001,-.999] 的原异号计算为约 -2.04416e-11，独立 Fraction 公式参考及修复后为约 +3.45753e-11；`decay=.9, shadow=1, raw=-9` 从约 -3.72529e-8 恢复为 +2.220446e-16。原系数语义为 Python 存储的 binary64 decay 与数学补数 1-decay，不把 .999 当成精确有理数 999/1000。近端点精确主项抵消例 `decay=2**-100, shadow=2**100, raw=-1` 恢复 +2**-100。真实非有限不伪造有限值。
+- 六组各4096个定向存储 FP32 端点（固定 seed=9001，decay=.999/.9/.1/.123456789/2**-30/1-2**-30；最近及相邻 FP32 根）中，旧乘加共有4955个非零参考符号不一致（含误归零），24576个与 Fraction 参考转 FP32 不等；修复后同语料两项均为0。这是刻意构造的近抵消语料，不代表实际训练发生率、全输入正确舍入或学习收益。
+- 新增两项实际功能测试覆盖真实 WeightEMA 参数/浮点及整数 buffer、标量/非连续布局、调度、存储身份、raw 不变、独立快照、候选分块、正负根/真零、普通路径、最大有限值、CPU 次正规数及宽系数精确主项抵消；目标 CUDA 存在时测试包含实际 CUDA 分支。
+
+#### 实际功能证据
+
+Linux CPU / Python 3.13.5 / PyTorch 2.10.0+cpu，直接相关 22 项：21 通过、1 目标 CUDA BF16 跳过、0 失败、0 错误（16.760s）。 执行等价于以下 unittest 范围（当前解释器直接执行，Torch CPU 线程2）：
+
+```text
+tests.training_engine
+tests.checkpoint_files.TestCheckpointFiles.test_real_update_publication_and_detached_model_roundtrip
+tests.fixed_evaluation.TestFixedEvaluation.test_raw_selection_and_independent_snapshots
+```
+
+新增 `test_weight_ema_cross_zero_coefficient_and_product_tails`、`test_weight_ema_cross_zero_boundaries_and_ordinary_path` 两项通过（0.210s）。已有真实小容量多阶段更新、冻结/解冻、CPU BF16、实际权重发布与独立加载、评价 raw/EMA 状态选择通过。不以定向算例或已有小容量随机模型代替实机学习验收；未重跑全量 test_core、完整 CLI 工作流、TensorBoard/PLY 第三方读回或目标 Windows/CUDA。
+
+#### 边界与累计待验
+
+- 边界：有限候选带与两阶段76指数跨度保护不保证任意宽差、任意强相消及任意次正规数正确舍入；超范围或非有限恢复保留原值。未改变原同号极端系数及普通非候选计算。候选布尔判断、每个浮点状态的 `nonzero` 可能引起 CUDA 同步，候选索引总量不限于单块，双字临时计算按块约束；实际默认容量 GPU/CPU shadow 开销、设备 FTZ、真实数据训练及学习质量集中待验，不宣称加速。
+
+原技术/数据/整体施工规范、正式与 smoke YAML、依赖、人工样例和 Git 历史保留。全部 EC-01 至 EC-89 累计待验继续保留。
+
+## EC-91 · 全局 L2 梯度裁剪有限系数与小范数范围保护（工程 v4.1.91）
+
+**状态：** 正式源码整改完成，直接相关 CPU 功能测试通过。以 `24e3b2f41a14c98e64b1c8d45974f009e60a373b` 为本轮基线。自主选择 EC-69 原生有限范数路径的范围缺口；依据 DESIGN §8.3 原全局 L2 裁剪公式，不调整正式模型和训练算法。
+
+### 缺陷与生产实现
+
+- `rgformer/optimization.py`：扩展 EC-69 的全局 L2 范围保护。普通 FP32 范数及裁剪系数仍使用原生 `get_total_norm` / `clip_grads_with_norm_`；只有原生范数非有限、落入平方下溢风险带（`sqrt(FP32 tiny × 实际梯度元素数)`）、正裁剪系数低于 FP32 正规范围或配置阈值超出 FP32 正规范围时，才按原公式逐参数使用 FP64 临时范数、全局范数、主机标量系数及一次最终 FP32 回写。NaN 与真实 Inf 在 AdamW 前拒绝；不改变梯度存储、实际样本数平均、EPS=1e-6、全局系数上限1、优化器、状态或模型配置。
+- 实际 CPU 原生算例：存储 FP32 梯度约 `1e18`、合法裁剪阈值 `1e-30` 时原系数下溢导致梯度为0，而数学裁剪参考为约 `1e-30`；阈值 `1e-22` 时原结果约 `9.999946e-23`，参考为约 `1.00000003e-22`。五个 `1e-23` 存储梯度的原生 L2 为0，独立 FP64 参考约 `2.236067977e-23`。新版功能测试覆盖多元素梯度和跨参数组范数、实际逐样本反向及累积、正负和零、极小系数及阈值、超 FP32 阈值、真实 AdamW 参数和矩、原位梯度身份。
+- 两项新增实际功能测试通过；Linux CPU / Python 3.13.5 / PyTorch 2.10.0+cpu，直接相关 24 项：23 通过、1 目标 CUDA BF16 跳过、0 失败、0 错误（16.929s）。
+- 普通路径仍保留原生舍入；低范数风险带是保守候选而非对任意混合幅值归约的精确误差界。异常路径使用逐参数 FP64 临时计算及额外全局归约，未新增持久 FP64 状态；目标 CUDA/FTZ、默认容量资源及真实数据库学习继续累计待验。未重跑全量 `test_core` 或完整 CLI 工作流。
+
+### 实际功能证据
+
+执行 `tests.training_engine` 全模块及以下已有真实功能测试（Torch CPU 线程2）：
+
+```text
+tests.checkpoint_files.TestCheckpointFiles.test_real_update_publication_and_detached_model_roundtrip
+tests.fixed_evaluation.TestFixedEvaluation.test_raw_selection_and_independent_snapshots
+```
+
+新增 `test_finite_norm_clipping_preserves_tiny_coefficient_products` 和 `test_small_global_gradient_norm_recovers_squared_reduction` 两项通过（1.103s）。相关回归：Linux CPU / Python 3.13.5 / PyTorch 2.10.0+cpu，直接相关 24 项：23 通过、1 目标 CUDA BF16 跳过、0 失败、0 错误（16.929s）。 既有真实小容量训练、多阶段冻结与解冻、非有限梯度拒绝、实际 EMA 与权重发布/独立加载通过。未重跑全量 test_core、完整 CLI 工作流或真实数据学习。测试进程的一次无关 spreadsheet runtime startup 警告未影响 unittest，退出0；工程不依赖该运行时。
+
+### 边界与累计待验
+
+低范数带依据 FP32 正常平方阈值和实际梯度元素数选择，不能证明带外混合幅值归约完全没有下溢或舍入误差；实际样本数 FP32 平均之前已经溢出/下溢的累积量也不能由本修复恢复。异常路径的 FP64 临时张量最大仍按单参数大小（非固定小块）约束，另有每参数范数与全局归约、设备同步；目标 GPU 的实际代价及 FTZ 继续待验。保持 native AdamW 的矩与参数精度及其自身范围边界，不声称任意超范围配置都能正常训练、学习或加速。
+
+原技术/数据/整体施工规范、AGENTS、正式与 smoke YAML、依赖、人工样例及全部既有生产实现和测试保持。EC-01 至 EC-90 有效待验要求集中保留；原完整历史见原始 ZIP。
+
+## 既有数值专项定位索引（原施工标题）
+
+用于定位当前源码和待验场景；完整原始报告保存在原 EC-91 ZIP。
+
+### EC-21–EC-35
+
+- EC-21 · 固定数据库快照重连与评价身份整改
+- EC-22 · FP32 特征归约与 CA 无效 token 梯度整改
+- EC-23 · GC 无效邻边、动态权重及锚点反向隔离
+- EC-24 · 空记忆、无效查询及空间偏置/参考 MLP 的反向隔离
+- EC-25 · 观测编码与记忆融合无效 token 的反向隔离
+- EC-26 · 双记忆空 key 的外层归一化与残差门控隔离
+- EC-27 · D4 角点监督公共平移精度整改
+- EC-28 · CPU float64 几何评价的公共平移精度整改
+- EC-29 · CPU float64 面积/体积权重与 F 值稳定归约
+- EC-30 · CPU float64 旋转薄板局部参考系精度整改
+- EC-31 · CPU float64 中面距离积分与固定集合稳定均值
+- EC-32 · CPU float64 材料 IoU 首覆盖积分等价短路
+- EC-33 · CPU float64 材料 IoU 保守局部区间候选筛选与变换复用
+- EC-34 · CPU float64 双向中面最短距离的保守剪枝与变换复用
+- EC-35 · CPU float64 参考中面角点直径的保守上界剪枝
+
+### EC-36–EC-63
+
+- EC-36 · FP32 欧氏距离反向稳定性
+- EC-37 · FP32 特征池化解析反向
+- EC-38 · FP32 径向 SmoothL1 与非负监督均值解析反向
+- EC-39 · FP32 欧氏距离极小方向分量的反向精度
+- EC-40 · Decoder 历史四角 FP32 稳定均值与 D4 一致归约
+- EC-41 · CGC 饱和距离核的连续参考梯度整改
+- EC-42 · 正尺寸与 EOS 的共享 FP32 Softplus 稳定反向
+- EC-43 — FP32 几何 tanh 饱和区梯度保留
+- EC-44 · FP32/BF16 学习型 Sigmoid 门控稳定反向
+- EC-45 · SwiGLU 与可配置 SiLU 的负尾稳定反向
+- EC-46 · 默认精确 GELU 稳定解析反向
+- EC-47 · 显式 FP32 Softmax 的主权重饱和稳定反向
+- EC-48 · 可配置 FP32/BF16 特征 Tanh 的饱和反向整改
+- EC-49 · 6D 安全旋转单位化的稳定切向反向
+- EC-50 · 显式 FP32 Softmax 非主导行公共方向反向
+- EC-51 · GC 含 ε 邻边权重归一化的解析反向
+- EC-52 · GC 弱权重异消息的中心化解析反向
+- EC-53 · 显式 FP32 Softmax 非主导行弱反向消息的中心化 VJP
+- EC-54 · GC ε 权重归一化宽差反向
+- EC-55 · GC 小分母下近抵消梯度方向整改
+- EC-56 · GC 小分母极小加权项反向
+- EC-57 · GC/CGC 邻边极小加权消息前向聚合
+- EC-58 · GC/CGC 多尺度与观测记忆稳定加权融合
+- EC-59 · 共享加权特征归约的权重反向通道点积
+- EC-60 · 共享加权归约权重反向宽动态范围
+- EC-61 · Geometry EMA 稳定通道得分与双分支融合
+- EC-62 · 显式 FP32 Softmax 极小竞争梯度
+- EC-63 · MLP Channel Attention 总体标准差的近均值梯度整改
+
+### EC-64–EC-83
+
+- EC-64 · 加权归一化厚度监督的 FP32 范围保护
+- EC-65 · D4 角点监督的有限宽距离与候选均值范围保护
+- EC-66 · D4 角点监督近抵消差向量的 FP32 补偿
+- EC-67 · D4 等价板件非零监督代价的一致归约
+- EC-68 · Weight EMA 的恒值保持与同号稳定凸组合
+- EC-69 · 全局 L2 梯度裁剪有限宽范数保护
+- EC-70 · 旋转板件角点构造的 FP32 近抵消补偿
+- EC-71 · 6D 旋转叉积的 FP32 近抵消补偿及严格回退精度
+- EC-72 · 6D 旋转单位化近径向切向梯度的 FP32 行列式补偿
+- EC-73 · Decoder 历史关系近共面与近正交投影的 FP32 补偿
+- EC-74 · 空间均衡采样近距离候选的 FP32 补偿排序
+- EC-75 · 近重合点 KNN 与跨级插值的 FP32 距离恢复
+- EC-76 · 观测 KNN 与跨级插值有限宽距离的范围保护
+- EC-77 · 观测 GC 局部总体协方差的 FP32 精度隔离与残余再中心化
+- EC-78 · 观测 KNN 非零距离伪并列与跨级插值邻居排序
+- EC-79 · 观测 KNN 非并列近距离反序与物理距离同步
+- EC-80 · 同值 KNN 候选物理距离恢复与下游一致消费
+- EC-81 · GC 局部协方差二进制工作尺度与薄轴几何精度
+- EC-82 · GC 局部跨轴总体协方差抵消补偿
+- EC-83 · GC 局部均值近抵消补偿
+
+### EC-84–EC-89
+
+- EC-84 · 共享 FP32 加权特征聚合近抵消补偿
+- EC-85 · 共享 FP32 加权特征聚合权重 VJP 近抵消补偿
+- EC-86 · 共享 FP32 特征均值与总体标准差中心化近抵消补偿
+- EC-87 · 共享 FP32 Softmax 中心化竞争项近抵消补偿
+- EC-88 · 共享 FP32 Softmax 最终中心化残差近抵消补偿
+- EC-89 · GC 含 EPS 权重归一化近抵消 VJP 补偿

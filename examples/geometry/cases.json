@@ -1,0 +1,84 @@
+{
+  "description": "Analytic test expectations; volume_iou is expected when enabled; numeric tolerance 1e-6; no RGFormer model executed.",
+  "surface_tolerance_ratio": 0.01,
+  "cases": [
+    {
+      "case": "identical",
+      "prediction": "predictions/identical.json",
+      "reference": "../database/references/sample_001.json",
+      "expected": {
+        "C": 1.0,
+        "Q": 1.0,
+        "F": 1.0,
+        "mean_distance": 0.0,
+        "mean_normalized_distance": 0.0,
+        "volume_iou": 1.0
+      }
+    },
+    {
+      "case": "d4_equivalent",
+      "prediction": "predictions/d4_equivalent.json",
+      "reference": "../database/references/sample_001.json",
+      "expected": {
+        "C": 1.0,
+        "Q": 1.0,
+        "F": 1.0,
+        "mean_distance": 0.0,
+        "mean_normalized_distance": 0.0,
+        "volume_iou": 1.0
+      }
+    },
+    {
+      "case": "normal_offset",
+      "prediction": "predictions/normal_offset.json",
+      "reference": "../database/references/sample_001.json",
+      "expected": {
+        "C": 0.0,
+        "Q": 0.0,
+        "F": 0.0,
+        "mean_distance": 0.2,
+        "mean_normalized_distance": 0.09284766908852594,
+        "volume_iou": 0.0
+      }
+    },
+    {
+      "case": "empty_eos",
+      "prediction": "predictions/empty_eos.json",
+      "reference": "../database/references/sample_001.json",
+      "expected": {
+        "C": 0.0,
+        "Q": 0.0,
+        "F": 0.0,
+        "mean_distance": null,
+        "mean_normalized_distance": null,
+        "volume_iou": 0.0
+      }
+    },
+    {
+      "case": "timeout_partial",
+      "prediction": "predictions/timeout_partial.json",
+      "reference": "../database/references/sample_001.json",
+      "expected": {
+        "C": 0.0,
+        "Q": 0.0,
+        "F": 0.0,
+        "mean_distance": null,
+        "mean_normalized_distance": null,
+        "volume_iou": 0.0
+      }
+    },
+    {
+      "case": "duplicate",
+      "prediction": "predictions/duplicate.json",
+      "reference": "../database/references/sample_001.json",
+      "expected": {
+        "C": 1.0,
+        "Q": 1.0,
+        "F": 1.0,
+        "mean_distance": 0.0,
+        "mean_normalized_distance": 0.0,
+        "volume_iou": 1.0
+      }
+    }
+  ]
+}

@@ -1,0 +1,741 @@
+"""Read-only snapshot access, deterministic space sampling and loaders.
+
+The dataset never enumerates the snapshot. Geometry quality and normalization
+are the data provider's responsibility (DATA_SPEC v1.1.1).
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import random
+import re
+import sqlite3
+from typing import NamedTuple
+
+import numpy as np
+import torch
+from torch.utils.data import DataLoader, Dataset, Sampler
+
+from .geometry import spatial_squared_distance_key
+from .runtime_errors import classify_execution_error
+from .numeric_contract import MAX_SEED
+
+
+class DataError(ValueError):
+    """A data-interface, read, or required numeric conversion failure."""
+
+
+class SnapshotIdentityError(DataError):
+    """The fixed snapshot or selected sample identity cannot be established.
+
+    Unlike a bad scan/reference path, this is an overall evaluation failure.
+    """
+
+
+def _integer(value, name, minimum=0, maximum=None):
+    if type(value) is not int or value < minimum or (
+        maximum is not None and value > maximum
+    ):
+        raise DataError(f"{name}: invalid integer {value!r}")
+    return value
+
+
+def derive_seed(seed: int, tag: str) -> int:
+    """DESIGN §8.2, independent of Python's process-local hash."""
+    _integer(seed, "seed", maximum=MAX_SEED)
+    if not isinstance(tag, str) or not tag:
+        raise ValueError("seed tag must be a nonempty string")
+    digest = hashlib.sha256(f"{seed}:{tag}".encode("utf-8")).digest()
+    return int.from_bytes(digest[:8], "little") & MAX_SEED
+
+
+def seed_model_rng(seed: int) -> None:
+    _integer(seed, "seed", maximum=MAX_SEED)
+    random.seed(seed)
+    np.random.seed(seed % (1 << 32))
+    torch.manual_seed(seed)
+
+
+class SpaceSample(NamedTuple):
+    points: torch.Tensor
+    mask: torch.Tensor
+    indices: torch.Tensor
+
+
+_GRID_REFINEMENT_CHUNK = 65536
+
+
+def _grid_representatives(points, centers, groups, group_count):
+    """Nearest real point per grid, with stable source-order tie breaking.
+
+    Most groups have an unambiguous FP32 minimum and retain the inexpensive
+    squared-distance path. A small conservative band also admits close
+    rounded non-ties: rounding each subtraction, square and sum can invert
+    the order, not just produce an equal value. Refine only groups with
+    multiple contenders, in common binary units and with two FP32 words.
+    """
+    device = points.device
+    n = points.shape[0]
+    delta = points - centers
+    dist2 = delta.square().sum(dim=-1)
+    if not bool(torch.isfinite(dist2).all()):
+        raise DataError("non-finite distance to sampling grid center")
+    minima = torch.full((group_count,), float("inf"), device=device, dtype=torch.float32)
+    minima.scatter_reduce_(0, groups, dist2, reduce="amin", include_self=True)
+    pos = torch.arange(n, device=device)
+    candidate = torch.where(dist2 == minima[groups], pos, n)
+    representatives = torch.full((group_count,), n, device=device, dtype=torch.long)
+    representatives.scatter_reduce_(0, groups, candidate, reduce="amin", include_self=True)
+
+    # The band covers rounding of three FP32 coordinate differences,
+    # three squares, and their two additions, including a small absolute
+    # allowance at the subnormal boundary. It is not a distance tie
+    # tolerance: all admitted candidates are compared by their refined key.
+    info = torch.finfo(torch.float32)
+    band = (minima * (8.0 * info.eps)).clamp_min(8.0 * info.tiny * info.eps)
+    near = dist2 <= (minima + band)[groups]
+    # Exact duplicate records have identical keys. Only their first stable
+    # occurrence can be a representative. This does NOT remove them from
+    # the scan or the later random-fill population, and prevents a grid of
+    # repeated measurements from forcing a large compensated calculation.
+    near[1:] &= ((groups[1:] != groups[:-1]) |
+                 (points[1:] != points[:-1]).any(dim=-1))
+    counts = torch.zeros(group_count, dtype=torch.long, device=device)
+    counts.scatter_add_(0, groups, near.long())
+    selected = pos[near & (counts[groups] > 1)]
+    if selected.numel() == 0:
+        return representatives
+
+    group = groups[selected]
+    largest = torch.zeros(group_count, device=device, dtype=torch.float32)
+    # Bound the temporary compensation storage even when a large scan has
+    # many distinct equidistant candidates. Units and the final reduction
+    # remain global per grid; no chunk can choose its own representative.
+    chunk = _GRID_REFINEMENT_CHUNK
+    for start in range(0, selected.numel(), chunk):
+        sl = slice(start, start + chunk)
+        largest.scatter_reduce_(0, group[sl], delta[selected[sl]].abs().amax(-1),
+                                reduce="amax", include_self=True)
+    power = torch.frexp(largest)[1]
+    high = torch.empty(selected.shape, device=device, dtype=torch.float32)
+    low = torch.empty_like(high)
+    for start in range(0, selected.numel(), chunk):
+        sl = slice(start, start + chunk)
+        idx = selected[sl]
+        high[sl], low[sl] = spatial_squared_distance_key(
+            points[idx], centers[idx], power[group[sl]])
+    # Compare two words in order. For equal keys use the first position
+    # in the original stable grid/XYZ ordering, not the scatter order.
+    best_high = torch.full_like(minima, float("inf"))
+    best_high.scatter_reduce_(0, group, high, reduce="amin", include_self=True)
+    high_match = high == best_high[group]
+    best_low = torch.full_like(minima, float("inf"))
+    best_low.scatter_reduce_(0, group, low.masked_fill(~high_match, float("inf")),
+                             reduce="amin", include_self=True)
+    winners = torch.where(high_match & (low == best_low[group]), selected, n)
+    representatives.scatter_reduce_(0, group, winners, reduce="amin", include_self=False)
+    return representatives
+
+
+@torch.no_grad()
+def spatial_sample(points: torch.Tensor, capacity: int, grid_resolution: int,
+                   seed: int, mask: torch.Tensor | None = None) -> SpaceSample:
+    """Select real points, returning fixed capacity and source-local indices.
+
+    Stable lexicographic order is (grid_x, grid_y, grid_z, x, y, z, source index).
+    Uses only a local generator on the input device. Does not normalize data.
+    """
+    _integer(capacity, "capacity", 1)
+    _integer(grid_resolution, "grid_resolution", 1)
+    _integer(seed, "sampling seed", maximum=MAX_SEED)
+    if points.ndim != 2 or points.shape[1] != 3:
+        raise DataError("spatial_sample expects [M,3] points")
+    if mask is None:
+        mask = torch.ones(points.shape[0], device=points.device, dtype=torch.bool)
+    if mask.shape != (points.shape[0],) or mask.dtype != torch.bool or mask.device != points.device:
+        raise DataError("invalid sampling mask")
+    with torch.autocast(device_type=points.device.type, enabled=False):
+        points = points.float()
+        device = points.device
+        ids = torch.nonzero(mask, as_tuple=False).flatten()
+        chosen = ids
+        n = ids.numel()
+        if n:
+            xyz = points[ids]
+            # Guard the integer conversion before it can silently wrap. Do not
+            # clamp, discard or renormalize an otherwise valid record.
+            grid_fp = torch.floor(xyz * grid_resolution / 2)
+            if not bool(torch.isfinite(xyz).all() & torch.isfinite(grid_fp).all()):
+                raise DataError("non-finite sampling coordinates or grid keys")
+            if bool(((grid_fp < -(2.0 ** 63)) | (grid_fp >= 2.0 ** 63)).any()):
+                raise DataError("sampling grid key exceeds signed int64 range")
+            grid = grid_fp.to(torch.int64)
+            order = torch.arange(n, device=device)
+            # Least-significant stable sorts first. No packed integer hash,
+            # which could alias distant or negative grid coordinates.
+            for column in (xyz[:, 2], xyz[:, 1], xyz[:, 0],
+                           grid[:, 2], grid[:, 1], grid[:, 0]):
+                order = order[torch.argsort(column[order], stable=True)]
+            if n <= capacity:
+                chosen = ids[order]
+            else:
+                sx, sg = xyz[order], grid[order]
+                starts = torch.ones(n, dtype=torch.bool, device=device)
+                starts[1:] = (sg[1:] != sg[:-1]).any(dim=-1)
+                groups = starts.long().cumsum(0) - 1
+                group_count = int(starts.sum().item())
+                center = (sg.float() + 0.5) * 2 / grid_resolution
+                representatives = _grid_representatives(sx, center, groups, group_count)
+                pos = torch.arange(n, device=device)
+                g = torch.Generator(device=device).manual_seed(seed)
+                if group_count > capacity:
+                    take = representatives[torch.randperm(group_count, generator=g,
+                                                          device=device)[:capacity]]
+                elif group_count < capacity:
+                    other = torch.ones(n, device=device, dtype=torch.bool)
+                    other[representatives] = False
+                    remaining = pos[other]
+                    extra = remaining[torch.randperm(remaining.numel(), generator=g,
+                                                    device=device)[:capacity-group_count]]
+                    take = torch.cat((representatives, extra))
+                else:
+                    take = representatives
+                chosen = ids[order[take.sort().values]]
+        out = torch.zeros((capacity, 3), device=device, dtype=torch.float32)
+        out_mask = torch.zeros(capacity, device=device, dtype=torch.bool)
+        indices = torch.zeros(capacity, device=device, dtype=torch.long)
+        k = chosen.numel()
+        if k:
+            out[:k] = points[chosen]
+            out_mask[:k] = True
+            indices[:k] = chosen
+        return SpaceSample(out, out_mask, indices)
+
+
+@torch.no_grad()
+def sample_batched(points: torch.Tensor, mask: torch.Tensor, capacity: int,
+                   grid_resolution: int, seed: int) -> SpaceSample:
+    """Batched adapter using precisely the same per-sample sampling rule."""
+    if points.ndim != 3 or points.shape[-1] != 3 or points.shape[0] == 0:
+        raise DataError("sample_batched expects nonempty [B,M,3]")
+    if mask.shape != points.shape[:2] or mask.dtype != torch.bool or mask.device != points.device:
+        raise DataError("invalid batched sampling mask")
+    samples = [spatial_sample(x, capacity, grid_resolution, seed, m)
+               for x, m in zip(points, mask)]
+    return SpaceSample(*(torch.stack(parts) for parts in zip(*samples)))
+
+
+# Strict TXT grammar: ASCII separators, finite decimal/scientific tokens only.
+_DECIMAL = rb"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?"
+_XYZ_LINE = re.compile(rb"[ \t]*(" + _DECIMAL + rb")[ \t]+(" + _DECIMAL
+                       + rb")[ \t]+(" + _DECIMAL + rb")[ \t]*")
+
+
+def _xyz_values(stream, path):
+    """Yield validated scalars in file order; retain at most one parsed row."""
+    max_fp32 = float(np.finfo(np.float32).max)
+    for number, raw in enumerate(stream, 1):
+        if raw.endswith(b"\n"):
+            raw = raw[:-1]
+            if raw.endswith(b"\r"):
+                raw = raw[:-1]
+        match = _XYZ_LINE.fullmatch(raw)
+        if match is None:
+            raise DataError(f"{path}:{number}: expected exactly three ASCII decimal fields")
+        try:
+            xyz = tuple(float(v) for v in match.groups())
+        except (ValueError, OverflowError) as exc:
+            raise DataError(f"{path}:{number}: invalid number") from exc
+        if not all(math.isfinite(v) and abs(v) <= max_fp32 for v in xyz):
+            raise DataError(f"{path}:{number}: number outside finite FP32 range")
+        yield from xyz
+
+
+def read_xyz(path: str | Path) -> torch.Tensor:
+    """Read all normalized XYZ as FP32 [M,3], with compact numeric storage.
+
+    NumPy grows one flat FP32 buffer from the validated scalar iterator.
+    In particular, do not retain M Python tuples/floats, count lines in a
+    second pass, or trust a permissive bulk text parser. The returned tensor
+    shares the contiguous numeric allocation, preserving order/duplicates.
+    """
+    path = Path(path)
+    try:
+        with path.open("rb") as stream:
+            values = np.fromiter(_xyz_values(stream, path), dtype=np.float32)
+    except OSError as exc:
+        raise DataError(f"{path}: {exc}") from exc
+    if values.size == 0:
+        raise DataError(f"{path}: empty XYZ")
+    return torch.from_numpy(values.reshape(-1, 3))
+
+
+GEOMETRY_METADATA = {
+    "schema_version": 1,
+    "frame": "normalized_input",
+    "primitive_type": "thick_rectangle",
+    "target_semantics": "thin_plate_simplification",
+    "reference_plane": "midplane",
+    "rotation_convention": "local_to_world_matrix_columns_u_v_n",
+    "size_convention": "full_dimensions",
+}
+
+
+def _unique_keys(pairs):
+    obj = {}
+    for k, v in pairs:
+        if k in obj:
+            raise DataError(f"duplicate JSON key: {k!r}")
+        obj[k] = v
+    return obj
+
+
+def _reject_constant(value):
+    raise DataError(f"nonstandard JSON number: {value}")
+
+
+def _parse_json_float(value):
+    result = float(value)
+    if not math.isfinite(result):
+        raise DataError("JSON number outside finite float64 range")
+    return result
+
+
+def _number(value, name, positive=False):
+    if type(value) not in (int, float):
+        raise DataError(f"{name}: expected real number")
+    try:
+        out = float(value)
+    except (OverflowError, ValueError) as exc:
+        raise DataError(f"{name}: number outside float64 range") from exc
+    if not math.isfinite(out) or (positive and out <= 0):
+        raise DataError(f"{name}: invalid finite{' positive' if positive else ''} number")
+    return out
+
+
+def _vector(value, n, name):
+    if type(value) is not list or len(value) != n:
+        raise DataError(f"{name}: expected array of length {n}")
+    return [_number(x, name) for x in value]
+
+
+@dataclass(frozen=True)
+class GeometryRecord:
+    """Original float64 parameters; metadata remains ordinary JSON values."""
+    parameters: dict[str, np.ndarray]
+    document: dict
+
+    def training_tensors(self) -> dict[str, torch.Tensor]:
+        if len(self.parameters["center"]) == 0:
+            raise DataError("training reference must be nonempty")
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            arrays = {k: np.array(v, dtype=np.float32, copy=True)
+                      for k, v in self.parameters.items()}
+        if not all(np.isfinite(v).all() for v in arrays.values()):
+            raise DataError("reference has non-finite FP32 conversion")
+        if not (np.all(arrays["extent"] > 0) and np.all(arrays["thickness"] > 0)):
+            raise DataError("reference size becomes nonpositive in FP32")
+        return {k: torch.from_numpy(v) for k, v in arrays.items()}
+
+
+def read_geometry_json(path: str | Path, *, reference: bool = True) -> GeometryRecord:
+    """Read strict schema-1 geometry, preserving float64 reference precision.
+
+    No rotation correction or geometric quality filter. A prediction may be
+    empty, and its termination metadata is retained for the evaluation layer.
+    """
+    path = Path(path)
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"),
+                         object_pairs_hook=_unique_keys, parse_constant=_reject_constant,
+                         parse_float=_parse_json_float)
+        if type(doc) is not dict:
+            raise DataError("expected JSON object")
+        for key, value in GEOMETRY_METADATA.items():
+            if type(doc.get(key)) is not type(value) or doc.get(key) != value:
+                raise DataError(f"invalid/missing {key}")
+        if reference and any(k in doc for k in ("generation", "termination", "step")):
+            raise DataError("reference cannot contain generation/termination/step")
+        if not reference:
+            if doc.get("generation") == "autoregressive" and "termination" not in doc:
+                raise DataError("autoregressive prediction requires termination")
+            for key in ("generation", "termination"):
+                if key in doc and (type(doc[key]) is not str or not doc[key]):
+                    raise DataError(f"invalid {key}")
+        patches = doc.get("patches")
+        if type(patches) is not list or (reference and not patches):
+            raise DataError("invalid patches array")
+        centers, rotations, extents, thicknesses = [], [], [], []
+        ids = set()
+        for i, patch in enumerate(patches):
+            if type(patch) is not dict:
+                raise DataError(f"patches[{i}]: expected object")
+            if reference and any(k in patch for k in ("generation", "termination", "step")):
+                raise DataError("reference cannot contain generation/termination/step")
+            if "patch_id" in patch:
+                pid = patch["patch_id"]
+                if type(pid) is not int or pid in ids:
+                    raise DataError(f"patches[{i}]: invalid/duplicate patch_id")
+                ids.add(pid)
+            if "step" in patch and type(patch["step"]) is not int:
+                raise DataError(f"patches[{i}]: step must be integer")
+            centers.append(_vector(patch.get("center"), 3, f"patches[{i}].center"))
+            r = patch.get("rotation")
+            if type(r) is not list or len(r) != 3:
+                raise DataError(f"patches[{i}].rotation: expected 3x3 array")
+            rotations.append([_vector(row, 3, f"patches[{i}].rotation") for row in r])
+            extents.append([_number(patch.get(k), f"patches[{i}].{k}", True)
+                            for k in ("length", "width")])
+            thicknesses.append([_number(patch.get("thickness"), f"patches[{i}].thickness", True)])
+        n = len(patches)
+        params = {
+            "center": np.array(centers, dtype=np.float64).reshape(n, 3),
+            "rotation": np.array(rotations, dtype=np.float64).reshape(n, 3, 3),
+            "extent": np.array(extents, dtype=np.float64).reshape(n, 2),
+            "thickness": np.array(thicknesses, dtype=np.float64).reshape(n, 1),
+        }
+        return GeometryRecord(params, doc)
+    except (OSError, UnicodeError, ValueError, RecursionError) as exc:
+        raise DataError(f"{path}: {exc}") from exc
+
+
+@dataclass(frozen=True)
+class SnapshotMetadata:
+    schema_version: int
+    database_id: str
+    sample_count: int
+    thickness_median_normalized: float
+
+    def thickness_scale(self, size_floor: float) -> float:
+        return max(self.thickness_median_normalized, _number(size_floor, "size_floor", True))
+
+
+@dataclass(frozen=True)
+class SampleRecord:
+    sample_index: int
+    sample_id: str
+    scan: Path
+    model: Path
+
+
+def _connect_readonly(path: Path) -> sqlite3.Connection:
+    try:
+        return sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+    except (OSError, sqlite3.Error) as exc:
+        raise DataError(f"{path}: cannot open read-only database: {exc}") from exc
+
+
+def _read_snapshot_metadata(connection: sqlite3.Connection) -> SnapshotMetadata:
+    """Read only the single metadata row of an already open connection."""
+    rows = connection.execute(
+        "SELECT schema_version, database_id, sample_count, "
+        "thickness_median_normalized FROM metadata"
+    ).fetchmany(2)
+    if len(rows) != 1:
+        raise DataError("metadata must contain exactly one row")
+    version, ident, count, median = rows[0]
+    if type(version) is not int or version != 1:
+        raise DataError("metadata schema_version must be integer 1")
+    if not isinstance(ident, str) or not ident:
+        raise DataError("metadata database_id must be nonempty text")
+    _integer(count, "metadata.sample_count", 1, (1 << 63) - 1)
+    return SnapshotMetadata(version, ident, count,
+                            _number(median, "metadata thickness median", True))
+
+
+class SnapshotIndex:
+    """One immutable metadata snapshot, with lazy process-local connections.
+
+    The metadata captured at construction also travels with a spawned worker.
+    Closing/reopening the index (e.g. at a stage boundary) never adopts new
+    metadata: every newly opened connection must refer to the same snapshot.
+    The data provider must still keep the published database and files
+    immutable for the run; this is not a whole-database integrity scanner.
+    """
+    def __init__(self, database: str | Path):
+        self.path = Path(database).resolve()
+        connection = _connect_readonly(self.path)
+        try:
+            self.metadata = _read_snapshot_metadata(connection)
+        except (sqlite3.Error, DataError) as exc:
+            raise DataError(f"{self.path}: {exc}") from exc
+        finally:
+            connection.close()
+        self._connection = None
+        self._pid = None
+
+    def __len__(self):
+        return self.metadata.sample_count
+
+    def _get_connection(self):
+        pid = os.getpid()
+        if self._pid != pid:
+            self.close()
+        if self._connection is None:
+            # Verify the actual handle, not a second connection to the path.
+            # A replacement can have all the old sample IDs yet a different
+            # database ID, sample count or thickness statistic. Never publish
+            # that handle or recompute h0 inside this run.
+            connection = None
+            try:
+                connection = _connect_readonly(self.path)
+                actual = _read_snapshot_metadata(connection)
+                if actual != self.metadata:
+                    raise SnapshotIdentityError(
+                        f"{self.path}: snapshot metadata changed on connection open: "
+                        f"expected {self.metadata!r}, found {actual!r}")
+            except BaseException as exc:
+                if connection is not None:
+                    try:
+                        connection.close()
+                    except BaseException as cleanup_error:
+                        exc.add_note(f"unbound snapshot connection cleanup also failed: {cleanup_error!r}")
+                if isinstance(exc, SnapshotIdentityError):
+                    raise
+                if isinstance(exc, (sqlite3.Error, DataError)):
+                    error = SnapshotIdentityError(
+                        f"{self.path}: cannot establish snapshot identity on connection open: {exc}")
+                    for note in getattr(exc, "__notes__", ()):
+                        error.add_note(note)
+                    raise error from exc
+                raise
+            self._connection = connection
+            self._pid = pid
+        return self._connection
+
+    def _lookup_row(self, index: int, *, identity_only: bool,
+                    expected_sample_id: str | None = None):
+        _integer(index, "sample_index", 0, len(self) - 1)
+        query = ("SELECT sample_id FROM samples WHERE sample_index = ?"
+                 if identity_only else
+                 "SELECT sample_id, scan, model FROM samples WHERE sample_index = ?")
+        try:
+            row = self._get_connection().execute(query, (index,)).fetchone()
+        except sqlite3.Error as exc:
+            # We could not establish the selected row's actual identity.
+            # Do not convert an index/SQL failure into an ordinary bad file.
+            raise SnapshotIdentityError(
+                f"{self.path}: cannot query identity at sample_index={index}: {exc}") from exc
+        if row is None or not isinstance(row[0], str) or not row[0] or "\x00" in row[0]:
+            raise SnapshotIdentityError(f"{self.path}: missing/invalid identity at sample_index={index}")
+        ident = row[0]
+        if expected_sample_id is not None and ident != expected_sample_id:
+            raise SnapshotIdentityError(
+                f"fixed evaluation identity changed at sample_index={index}: "
+                f"expected {expected_sample_id!r}, found {ident!r}")
+        return row
+
+    def lookup_id(self, index: int) -> str:
+        """Establish a fixed evaluation slot without interpreting file paths."""
+        return self._lookup_row(index, identity_only=True)[0]
+
+    def lookup(self, index: int, *, expected_sample_id: str | None = None) -> SampleRecord:
+        ident, scan, model = self._lookup_row(
+            index, identity_only=False, expected_sample_id=expected_sample_id)
+        if not all(isinstance(x, str) and x and "\x00" not in x for x in (scan, model)):
+            raise DataError(f"{self.path}: invalid sample paths at sample_index={index}")
+        return SampleRecord(index, ident, self.path.parent / scan, self.path.parent / model)
+
+    def close(self):
+        conn = getattr(self, "_connection", None)
+        self._connection = None
+        self._pid = None
+        if conn is not None:
+            conn.close()
+
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        state["_connection"] = None
+        state["_pid"] = None
+        return state
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        # Closing a read-only index must not hide a primary evaluation error
+        # or cancellation, and a close failure after success is still fatal.
+        try:
+            self.close()
+        except BaseException as cleanup_error:
+            if exc is None:
+                raise
+            exc.add_note(f"snapshot index cleanup also failed: {cleanup_error!r}")
+
+    def __del__(self):
+        # Interpreter teardown can already have removed sqlite3 internals.
+        try:
+            self.close()
+        except (AttributeError, sqlite3.Error):
+            pass
+
+
+class PlateDataset(Dataset):
+    """Map-style training dataset; targets are ordinary CPU tensor dicts."""
+    def __init__(self, index: SnapshotIndex, num_points: int, grid_resolution: int,
+                 sampling_seed: int):
+        self.index = index
+        self.num_points = _integer(num_points, "num_points", 1)
+        self.grid_resolution = _integer(grid_resolution, "grid_resolution", 1)
+        self.input_seed = derive_seed(sampling_seed, "input")
+
+    def __len__(self):
+        return len(self.index)
+
+    def _sample_scan(self, record: SampleRecord):
+        xyz = read_xyz(record.scan)
+        return spatial_sample(xyz, self.num_points, self.grid_resolution, self.input_seed)
+
+    def _load(self, record: SampleRecord):
+        try:
+            sample = self._sample_scan(record)
+            ref = read_geometry_json(record.model)
+            return {"points": sample.points, "point_mask": sample.mask,
+                    "sample_index": record.sample_index, "sample_id": record.sample_id,
+                    "target_plates": ref.training_tensors()}
+        except (DataError, OSError) as exc:
+            raise DataError(f"sample_index={record.sample_index}, sample_id={record.sample_id!r}: {exc}") from exc
+
+    def __getitem__(self, index):
+        return self._load(self.index.lookup(index))
+
+    def close(self):
+        self.index.close()
+
+
+def fixed_evaluation_source(index: SnapshotIndex, count: int, seed: int,
+                            saved: dict | None = None) -> dict:
+    """Select (or verify and reuse) the ordered fixed evaluation identity set."""
+    _integer(count, "evaluation.sample_count", 1)
+    meta = index.metadata
+    k = min(count, len(index))
+    if saved is not None and type(saved) is not dict:
+        raise DataError("saved evaluation source must be a mapping")
+    same = saved is not None and saved.get("database_id") == meta.database_id
+    if same:
+        if (type(saved.get("sample_count")) is not int
+                or type(saved.get("actual_count")) is not int
+                or saved["sample_count"] != len(index) or saved["actual_count"] != k):
+            raise DataError("saved evaluation source count mismatch")
+        indices = saved.get("sample_indices")
+        ids = saved.get("sample_ids")
+        if (type(indices) is not list or len(indices) != k
+                or any(type(i) is not int or not 0 <= i < len(index) for i in indices)
+                or indices != sorted(set(indices))
+                or type(ids) is not list or len(ids) != k):
+            raise DataError("invalid saved evaluation source")
+    else:
+        indices = sorted(random.Random(derive_seed(seed, "eval_draw")).sample(range(len(index)), k))
+    # Only the selected identities are part of establishment. A malformed
+    # path or unreadable file is a failure of that existing evaluation slot,
+    # not a reason to reject the entire fixed set or redraw it.
+    found = [index.lookup_id(i) for i in indices]
+    if len(set(found)) != k:
+        raise DataError("duplicate sample_id in fixed evaluation source")
+    if same and found != ids:
+        raise DataError("saved evaluation sample_id mismatch")
+    return {"database_id": meta.database_id, "sample_count": len(index), "actual_count": k,
+            "sample_indices": list(indices), "sample_ids": found}
+
+
+class EvaluationDataset(PlateDataset):
+    """Position-indexed fixed evaluation set; recoverable reads occupy a slot."""
+    def __init__(self, index, num_points, grid_resolution, sampling_seed, source):
+        super().__init__(index, num_points, grid_resolution, sampling_seed)
+        self.indices = tuple(source["sample_indices"])
+        self.ids = tuple(source["sample_ids"])
+        if len(self.indices) != len(self.ids):
+            raise DataError("invalid evaluation source identity lengths")
+
+    def __len__(self):
+        return len(self.indices)
+
+    def __getitem__(self, position):
+        i, ident = self.indices[position], self.ids[position]
+        reference_count = None
+        try:
+            # Verify identity before validating paths or reading geometry.
+            # A changed snapshot is not a failed read of the selected sample.
+            record = self.index.lookup(i, expected_sample_id=ident)
+            # The evaluator needs the original FP64 reference only. Do not
+            # allocate FP32 training targets or reject FP64-valid reference
+            # values solely because they cannot be converted to training FP32.
+            ref = read_geometry_json(record.model)
+            reference_count = len(ref.parameters["center"])
+            sample = self._sample_scan(record)
+            return {"sample_index": i, "sample_id": ident,
+                    "points": sample.points, "point_mask": sample.mask,
+                    "reference_plates": ref.parameters,
+                    "reference_count": reference_count}
+        except SnapshotIdentityError:
+            raise
+        except (DataError, OSError, MemoryError, RuntimeError, FloatingPointError) as exc:
+            if isinstance(exc, (DataError, OSError)):
+                status = "input_error"
+            else:
+                status, _ = classify_execution_error(exc, torch.device("cpu"))
+                # Known per-object allocation/numeric failures can be
+                # recorded; an unexpected loader/sampling bug must abort.
+                if status not in ("resource_error", "numerical_error"):
+                    raise
+            return {"sample_index": i, "sample_id": ident,
+                    "reference_count": reference_count, "termination": status,
+                    "error_type": type(exc).__name__, "error": str(exc)}
+
+
+class RandomBatchSampler(Sampler):
+    """Exactly updates*accum_steps batches; no array of the entire budget."""
+    def __init__(self, sample_count, batch_size, accum_steps, updates, seed, stage_index):
+        self.sample_count = _integer(sample_count, "sample_count", 1, (1 << 63) - 1)
+        self.batch_size = _integer(batch_size, "batch_size", 1)
+        self.batches = _integer(updates, "updates", 1) * _integer(accum_steps, "accum_steps", 1)
+        _integer(stage_index, "stage_index")
+        self.generator = torch.Generator(device="cpu").manual_seed(
+            derive_seed(seed, f"train_draw/stage/{stage_index}"))
+
+    def __len__(self):
+        return self.batches
+
+    def __iter__(self):
+        for _ in range(self.batches):
+            yield torch.randint(0, self.sample_count, (self.batch_size,),
+                                generator=self.generator, device="cpu").tolist()
+
+
+def collate_fn(samples):
+    return samples
+
+
+def worker_init(worker_id, *, threads):
+    """Module-level and picklable for Windows spawn."""
+    torch.set_num_threads(threads)
+
+
+def _loader_options(loader: dict, seed: int) -> dict:
+    from functools import partial
+    workers = loader["num_workers"]
+    result = dict(num_workers=workers, pin_memory=loader["pin_memory"],
+                  persistent_workers=loader["persistent_workers"] if workers else False,
+                  collate_fn=collate_fn, generator=torch.Generator(device="cpu").manual_seed(seed),
+                  worker_init_fn=partial(worker_init, threads=loader["worker_threads"]),
+                  in_order=True)
+    if workers:
+        result["prefetch_factor"] = loader["prefetch_factor"]
+    return result
+
+
+def make_train_loader(dataset: PlateDataset, config: dict, updates: int, stage_index: int):
+    t = config["train"]
+    sampler = RandomBatchSampler(len(dataset), t["batch_size"], t["accum_steps"],
+                                 updates, t["seed"], stage_index)
+    return DataLoader(dataset, batch_sampler=sampler,
+                      **_loader_options(config["loader"], derive_seed(t["seed"], f"train_loader/stage/{stage_index}")))
+
+
+def make_eval_loader(dataset: EvaluationDataset, loader: dict, seed: int):
+    return DataLoader(dataset, batch_size=1, shuffle=False,
+                      **_loader_options(loader, derive_seed(seed, "eval_loader")))

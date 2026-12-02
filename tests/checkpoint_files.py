@@ -1,0 +1,332 @@
+"""EC-11: real CPU model checkpoints and fixed evaluation integration."""
+from contextlib import closing
+from copy import deepcopy
+from pathlib import Path
+import json
+import shutil
+import sqlite3
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import torch
+
+from rgformer.checkpoint import (CheckpointError, CheckpointWriter, atomic_save_checkpoint,
+                                 load_checkpoint_model, prepare_training_directory)
+from rgformer.config import ConfigError, inference_config, evaluation_config
+from rgformer.data import SnapshotIndex, fixed_evaluation_source, read_xyz
+from rgformer.evaluation import evaluate_formal, EvaluationCancelled, EvaluationAborted
+from rgformer.generation import generate, generation_session, sample_inference_input, GenerationResult
+from rgformer.model import RGFormer
+from rgformer.training import TrainingEngine, run_checkpoint_evaluation
+from tests.training_engine import smoke_config
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def read_file(path):
+    return torch.load(path, map_location="cpu", weights_only=True)
+
+
+def equal_state(test, got, expected):
+    test.assertEqual(set(got), set(expected))
+    for key, value in got.items():
+        test.assertTrue(torch.equal(value.cpu(), expected[key].cpu()), key)
+
+
+def make_last(cfg, *, ema=False):
+    # Complete real empty-EOS fixed report. No pretended training state.
+    model = RGFormer(cfg["model"], cfg["geometry"])
+    cfg["train"]["ema"]["enabled"] = ema
+    from rgformer.optimization import WeightEMA
+    shadow = WeightEMA(model, cfg["train"]["ema"]) if ema else None
+    with SnapshotIndex(cfg["data"]["database"]) as index:
+        source = fixed_evaluation_source(index, cfg["evaluation"]["sample_count"],
+                                         cfg["evaluation"]["seed"])
+        # Set a real constant EOS head; all other network computations remain real.
+        with torch.no_grad():
+            model.prediction_heads.eos.last.weight.zero_()
+            model.prediction_heads.eos.last.bias.fill_(5.)
+        if ema:
+            shadow = WeightEMA(model, cfg["train"]["ema"])
+        formal = evaluate_formal(model, index, source, cfg, device="cpu", ema=shadow)
+    return dict(schema_version=2, checkpoint_type="last", run_id="diagnostic-only",
+                inference_config=inference_config(cfg), evaluation_config=evaluation_config(cfg),
+                raw=formal.raw, ema=formal.ema, weights_kind=formal.evaluation.weights_kind,
+                stage="fixture", stage_index=0, global_update=1, stage_update=1,
+                evaluation_source=source, evaluation_metrics=formal.evaluation.metrics)
+
+
+class TestCheckpointFiles(unittest.TestCase):
+    def setUp(self):
+        self.cfg = smoke_config()
+        self.cfg["evaluation"].update(sample_count=1, surface_grid_size=4)
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.tmp = Path(self.temp.name)
+
+    def test_schema_load_and_strict_rejections(self):
+        last = make_last(self.cfg)
+        path = self.tmp / "best-looking-name.pt"  # Actual serialized type is last.
+        atomic_save_checkpoint(path, last)
+        with patch.object(RGFormer, "initialize_for_training",
+                          side_effect=AssertionError("h0 initialization during loading")):
+            loaded = load_checkpoint_model(path, device="cpu")
+        self.assertEqual(loaded.metadata["checkpoint_type"], "last")
+        self.assertEqual(loaded.weights_kind, "raw")
+        self.assertEqual(loaded.inference_config, last["inference_config"])
+        self.assertEqual(loaded.evaluation_config, last["evaluation_config"])
+        equal_state(self, loaded.model.state_dict(), last["raw"])
+        with self.assertRaises(CheckpointError):
+            load_checkpoint_model(path, weights="ema", device="cpu")
+        key = next(iter(last["raw"]))
+        for case in ("schema", "type", "optimizer", "missing_config", "db_path",
+                     "missing_weight", "extra_weight", "shape", "dtype", "kind",
+                     "source", "metrics"):
+            with self.subTest(case=case):
+                bad = deepcopy(last)
+                if case == "schema": bad["schema_version"] = 1
+                elif case == "type": bad["checkpoint_type"] = "best"
+                elif case == "optimizer": bad["optimizer"] = {}
+                elif case == "missing_config": del bad["inference_config"]["data"]["num_points"]
+                elif case == "db_path": bad["inference_config"]["data"]["database"] = "old.db"
+                elif case == "missing_weight": del bad["raw"][key]
+                elif case == "extra_weight": bad["raw"]["unexpected"] = torch.zeros(1)
+                elif case == "shape": bad["raw"][key] = torch.zeros(1)
+                elif case == "dtype": bad["raw"][key] = bad["raw"][key].double()
+                elif case == "kind": bad["weights_kind"] = "ema"
+                elif case == "source": bad["evaluation_source"]["sample_indices"] = [999]
+                elif case == "metrics": bad["evaluation_metrics"]["mean_f"] = float("nan")
+                # Bypass the writer to exercise actual file-load rejection.
+                torch.save(bad, path)
+                with self.assertRaises((CheckpointError, ConfigError)):
+                    load_checkpoint_model(path, device="cpu")
+
+    def test_checkpoint_construction_is_cpu_and_rng_isolated(self):
+        path = self.tmp / "rng.pt"
+        payload = make_last(self.cfg)
+        atomic_save_checkpoint(path, payload)
+        before = torch.get_rng_state().clone()
+        # A caller's non-CPU default must not affect CPU construction.
+        with torch.device("meta"):
+            loaded = load_checkpoint_model(path, device="cpu")
+        self.assertTrue(torch.equal(torch.get_rng_state(), before))
+        equal_state(self, loaded.model.state_dict(), payload["raw"])
+        self.assertTrue(all(p.device.type == "cpu" for p in loaded.model.parameters()))
+        broken = deepcopy(payload)
+        key = next(iter(broken["raw"]))
+        broken["raw"][key] = torch.zeros(1)
+        torch.save(broken, path)
+        with self.assertRaises(CheckpointError):
+            load_checkpoint_model(path, device="cpu")
+        self.assertTrue(torch.equal(torch.get_rng_state(), before))
+
+    def test_independent_index_close_failure_never_reports_complete(self):
+        path = self.tmp / "close.pt"
+        atomic_save_checkpoint(path, make_last(self.cfg))
+        external = self.tmp / "external.yaml"
+        external.write_text("data:\n  database: " +
+                            json.dumps(str(self.cfg["data"]["database"])) + "\n",
+                            encoding="utf-8")
+        real_close = SnapshotIndex.close
+        # First index is caller-owned; the fixed evaluation creates its own.
+        first = None
+        original_init = SnapshotIndex.__init__
+        def track_init(index, *args, **kwargs):
+            nonlocal first
+            original_init(index, *args, **kwargs)
+            if first is None:
+                first = index
+        def fail_outer_close(index):
+            had_connection = index._connection is not None
+            real_close(index)
+            if index is first and had_connection:
+                raise RuntimeError("injected outer index close failure")
+        out = self.tmp / "aborted"
+        with patch.object(SnapshotIndex, "__init__", track_init), \
+             patch.object(SnapshotIndex, "close", fail_outer_close):
+            with self.assertRaisesRegex(EvaluationAborted, "outer index close failure"):
+                run_checkpoint_evaluation(config=external, checkpoint=path, output=out, device="cpu")
+        document = json.loads((out / "metrics.json").read_text())
+        self.assertEqual(document["status"], "aborted")
+        self.assertIsNone(document["metrics"])
+        self.assertEqual(len(document["samples"]), 1)
+        self.assertEqual(document["samples"][0]["termination"], "eos")
+
+    def test_atomic_write_failure_preserves_previous_file(self):
+        payload = make_last(self.cfg)
+        path = self.tmp / "last.pt"
+        atomic_save_checkpoint(path, payload)
+        before = path.read_bytes()
+        def interrupted(document, stream):
+            stream.write(b"partial")
+            raise OSError("disk write failed")
+        for target, failure in (("rgformer.checkpoint.torch.save", interrupted),
+                                ("rgformer.checkpoint.os.fsync", OSError("fsync failed")),
+                                ("rgformer.checkpoint.os.replace", OSError("replace failed"))):
+            with self.subTest(target=target):
+                with patch(target, side_effect=failure):
+                    with self.assertRaises(OSError):
+                        atomic_save_checkpoint(path, payload)
+                self.assertEqual(path.read_bytes(), before)
+                self.assertEqual(list(self.tmp.iterdir()), [path])
+        with self.assertRaises(FileExistsError):
+            prepare_training_directory(self.tmp)
+        self.assertFalse((self.tmp / "best.pt").exists())
+
+    def test_real_update_publication_and_detached_model_roundtrip(self):
+        cfg = self.cfg
+        cfg["train"]["stages"] = [{"name": "two", "updates": 2,
+                                    "train": {"eval_every_updates": 1},
+                                    "data": {"num_points": 32}}]
+        cfg["train"]["ema"].update(enabled=True, decay=.7, warmup_steps=0, update_every=1)
+        engine = TrainingEngine(cfg)
+        events = []
+        writer = CheckpointWriter(self.tmp / "run", engine.run_id, on_event=events.append)
+        states = {}
+        def callback(e, record):
+            states[record.global_update] = (
+                {k: v.detach().cpu().clone() for k,v in e.model.state_dict().items()},
+                e.ema.snapshot())
+            calls = 0
+            def eos_only(module, args, output):
+                nonlocal calls
+                calls += 1
+                # First update: actual geometry ADD then EOS. Second: empty
+                # EOS -> no improvement, last still must advance.
+                value = -5. if record.global_update == 1 and calls == 1 else 5.
+                return output._replace(eos_logits=torch.full_like(output.eos_logits, value))
+            handle = e.model.prediction_heads.register_forward_hook(eos_only)
+            try:
+                writer(e, record)
+            finally:
+                handle.remove()
+            equal_state(self, e.model.state_dict(), states[record.global_update][0])
+        engine.run(on_evaluation=callback)
+        best_path, last_path = writer.output / "best.pt", writer.output / "last.pt"
+        best, last = read_file(best_path), read_file(last_path)
+        self.assertEqual(best["global_update"], 1)
+        self.assertEqual(last["global_update"], 2)
+        self.assertEqual(best["weights_kind"], "ema")
+        self.assertEqual(last["weights_kind"], "ema")
+        self.assertNotIn("raw", best)
+        self.assertNotIn("ema", best)
+        self.assertNotIn("weights", last)
+        equal_state(self, best["weights"], states[1][1])
+        equal_state(self, last["raw"], states[2][0])
+        equal_state(self, last["ema"], states[2][1])
+        self.assertEqual(last["inference_config"]["data"]["num_points"], 64)
+        self.assertEqual([ev["checkpoint_type"] for ev in events if ev["event"]=="checkpoint_saved"],
+                         ["best", "last", "last"])
+        self.assertEqual(last["evaluation_metrics"]["nonempty_completion_rate"], 0.)
+        self.assertGreater(best["evaluation_metrics"]["nonempty_completion_rate"], 0.)
+        relocated = self.tmp / "relocated"
+        relocated.mkdir()
+        renamed_last = relocated / "renamed.pt"
+        renamed_best = relocated / "last.pt"  # File name must not control type.
+        shutil.move(last_path, renamed_last)
+        shutil.move(best_path, renamed_best)
+        shutil.rmtree(writer.output)
+        raw = load_checkpoint_model(renamed_last, device="cpu")
+        ema = load_checkpoint_model(renamed_last, weights="ema", device="cpu")
+        deploy = load_checkpoint_model(renamed_best, device="cpu")
+        self.assertEqual(raw.weights_kind, "raw")
+        self.assertEqual(deploy.weights_kind, "ema")
+        equal_state(self, raw.model.state_dict(), states[2][0])
+        equal_state(self, ema.model.state_dict(), states[2][1])
+        equal_state(self, deploy.model.state_dict(), states[1][1])
+        for choice in ("raw", "ema"):
+            with self.assertRaises(CheckpointError):
+                load_checkpoint_model(renamed_best, weights=choice, device="cpu")
+        # Use only the relocated model and a new TXT. No database index or
+        # training YAML lookup is allowed in the loading/generation path.
+        with patch("rgformer.data.SnapshotIndex.__init__", side_effect=AssertionError("opened DB")), \
+             patch("rgformer.config.read_yaml", side_effect=AssertionError("opened YAML")):
+            loaded = load_checkpoint_model(renamed_best, device="cpu")
+            sampled = sample_inference_input(read_xyz(ROOT/"examples/database/scans/sample_001.txt"),
+                                             loaded.inference_config)
+            calls = []
+            def stop(module, args, output):
+                calls.append(1)
+                return output._replace(eos_logits=torch.full_like(output.eos_logits,
+                                            -5. if len(calls)==1 else 5.))
+            handle = loaded.model.prediction_heads.register_forward_hook(stop)
+            try:
+                with generation_session(loaded.model, loaded.inference_config):
+                    result = generate(loaded.model, sampled.points.unsqueeze(0),
+                                      sampled.mask.unsqueeze(0), amp=loaded.inference_config["amp"],
+                                      eos_threshold=.5, timeout_seconds=30.)
+            finally:
+                handle.remove()
+            self.assertEqual(result.termination, "eos")
+            self.assertEqual(result.plate_count, 1)
+
+    def test_independent_evaluation_uses_saved_rules_and_database_identity(self):
+        path = self.tmp / "renamed.pt"
+        payload = make_last(self.cfg)
+        atomic_save_checkpoint(path, payload)
+        db = self.tmp / "db"
+        shutil.copytree(ROOT / "examples/database", db)
+        external = self.tmp / "external.yaml"
+        # Even invalid unrelated model/evaluation values do not override the
+        # model file's saved configuration in independent checkpoint scoring.
+        external.write_text("data:\n  database: db/index.sqlite3\n"
+                            "model: not-used\nevaluation: not-used\n", encoding="utf-8")
+        out = self.tmp / "evaluation"
+        run_checkpoint_evaluation(config=external, checkpoint=path, output=out,
+                                  eos_threshold=.6, device="cpu")
+        report = json.loads((out/"metrics.json").read_text())
+        self.assertEqual(report["status"], "completed")
+        self.assertEqual(report["evaluation_source"], payload["evaluation_source"])
+        self.assertEqual(report["evaluation_rules"], payload["evaluation_config"]["rules"])
+        self.assertEqual(report["eos_threshold"], .6)
+        self.assertEqual(report["metrics"]["sample_count"], 1)
+        self.assertEqual(report["samples"][0]["termination"], "eos")
+        self.assertEqual(report["metrics"]["nonempty_completion_rate"], 0.)
+        with self.assertRaises(FileExistsError):
+            run_checkpoint_evaluation(config=external, checkpoint=path, output=out, device="cpu")
+        # Same database ID but changed fixed identity: reject before generation.
+        i = payload["evaluation_source"]["sample_indices"][0]
+        with closing(sqlite3.connect(db/"index.sqlite3")) as conn, conn:
+            conn.execute("UPDATE samples SET sample_id=? WHERE sample_index=?", ("changed-id",i))
+        from rgformer.data import DataError
+        with self.assertRaises(DataError):
+            run_checkpoint_evaluation(config=external, checkpoint=path,
+                                      output=self.tmp/"wrong-id", device="cpu")
+        # A different database ID gets its own deterministic fixed source.
+        with closing(sqlite3.connect(db/"index.sqlite3")) as conn, conn:
+            conn.execute("UPDATE metadata SET database_id='new-database'")
+        out2 = self.tmp/"new-db"
+        run_checkpoint_evaluation(config=external, checkpoint=path, output=out2, device="cpu")
+        report2 = json.loads((out2/"metrics.json").read_text())
+        self.assertEqual(report2["evaluation_source"]["database_id"], "new-database")
+        self.assertEqual(report2["evaluation_source"]["sample_ids"], ["changed-id"])
+
+    def test_all_failed_evaluation_and_cancel_preserve_files(self):
+        cfg = self.cfg
+        cfg["train"]["ema"]["enabled"] = False
+        cfg["train"]["stages"] = [{"name":"two","updates":2,"train":{"eval_every_updates":1}}]
+        engine = TrainingEngine(cfg)
+        events = []
+        writer = CheckpointWriter(self.tmp/"run", engine.run_id, on_event=events.append)
+        before = None
+        def callback(e, record):
+            nonlocal before
+            if record.global_update == 1:
+                with patch("rgformer.evaluation.generate",
+                           return_value=GenerationResult((), "eos", .1, 1)):
+                    writer(e, record)
+                before = (writer.output/"last.pt").read_bytes()
+                self.assertFalse((writer.output/"best.pt").exists())
+            else:
+                with patch("rgformer.evaluation.generate", return_value=GenerationResult(
+                        (), "cancelled", .1, 1, recoverable=False)):
+                    writer(e, record)
+        with self.assertRaises(EvaluationCancelled):
+            engine.run(on_evaluation=callback)
+        self.assertEqual(engine.status, "cancelled")
+        self.assertEqual((writer.output/"last.pt").read_bytes(), before)
+        self.assertIsNone(read_file(writer.output/"last.pt")["ema"])
+        self.assertFalse((writer.output/"best.pt").exists())
+        self.assertEqual([ev["event"] for ev in events],
+                         ["evaluation", "checkpoint_saved", "evaluation_aborted"])

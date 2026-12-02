@@ -1,0 +1,534 @@
+from copy import deepcopy
+from contextlib import closing
+import hashlib
+import json
+from pathlib import Path
+import pickle
+import random
+import shutil
+import sqlite3
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+import torch
+from torch.utils.data import DataLoader
+
+from rgformer import data
+from rgformer.config import load_training_config, resolve_stages, inference_config
+
+ROOT = Path(__file__).resolve().parents[1]
+DB = ROOT / "examples/database/index.sqlite3"
+
+
+class TestStrictData(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+
+    def write(self, content, suffix=".txt"):
+        p = self.root / ("test" + suffix)
+        p.write_bytes(content if isinstance(content, bytes) else content.encode("utf-8"))
+        return p
+
+    def test_txt_valid_and_duplicate(self):
+        p = self.write(b" -1.25e-1\t+2.0  .5 \r\n0 0 0\n0 0 0")
+        x = data.read_xyz(p)
+        self.assertEqual(x.dtype, torch.float32)
+        torch.testing.assert_close(x, torch.tensor([[-.125,2,.5],[0,0,0],[0,0,0]]))
+
+    def test_txt_single_point(self):
+        self.assertEqual(data.read_xyz(self.write(b"1 2 3\n")).shape, (1,3))
+
+    def test_txt_invalid_grammar(self):
+        for v in (b"", b"\xef\xbb\xbf1 2 3", b"1 2", b"1 2 3 4", b"1 2 3\n\n",
+                  b"1 2 3\r", b"1 2 3 #x", b"nan 1 2", b"1e100 1 2", b"1_0 1 2",
+                  b"1\v2 3", "1\u00a02 3", b"inf 0 0", b"1,0 2 3"):
+            with self.subTest(content=v), self.assertRaises(data.DataError):
+                data.read_xyz(self.write(v))
+
+    def test_streamed_xyz_exact_fp32_order_and_late_error(self):
+        # Cover signed zero, underflow, subnormal/normal rounding, scientific
+        # notation, duplicate rows and a final line without newline. Compare
+        # bits, not just approximate numeric equality.
+        lines = [b"-0 1e-46 -1e-46", b"1.401298464324817e-45 0.123456789 3.4028234663852886e38",
+                 b"-1.25e-1 +2.0 .5", b"0 0 0"] * 4097
+        raw = b"\r\n".join(lines)
+        expected = np.asarray([[float(x) for x in line.split()] for line in lines],
+                              dtype=np.float32)
+        actual = data.read_xyz(self.write(raw))
+        self.assertTrue(actual.is_contiguous())
+        np.testing.assert_array_equal(actual.numpy().view(np.uint32), expected.view(np.uint32))
+        # Fail on the actual offending line even after a large valid prefix;
+        # the streaming parser must not silently return a partial tensor.
+        with self.assertRaisesRegex(data.DataError, rf":{len(lines)+1}: expected exactly three"):
+            data.read_xyz(self.write(raw + b"\n1 2 invalid"))
+
+    def test_reference_precision(self):
+        doc = json.loads((DB.parent/"references/sample_001.json").read_text())
+        doc["patches"][0]["center"][0] = 0.123456789012345
+        p = self.write(json.dumps(doc), ".json")
+        g = data.read_geometry_json(p)
+        self.assertEqual(g.parameters["center"].dtype, np.float64)
+        self.assertEqual(g.parameters["center"][0,0], .123456789012345)
+        tensors = g.training_tensors()
+        self.assertEqual(tensors["center"].dtype, torch.float32)
+        self.assertNotEqual(float(tensors["center"][0,0]), float(g.parameters["center"][0,0]))
+        self.assertEqual(tensors["thickness"].shape, (1,1))
+
+    def test_json_invalid(self):
+        base = json.loads((DB.parent/"references/sample_001.json").read_text())
+        bad = []
+        for key, value in [("length",0),("width",True),("thickness",1e-100),
+                           ("rotation",[[1,0,0],[0,1,0]]),("center",[0,0,float("inf")])]:
+            doc = deepcopy(base); doc["patches"][0][key] = value; bad.append(json.dumps(doc))
+        doc = deepcopy(base); doc["patches"] = []; bad.append(json.dumps(doc))
+        doc = deepcopy(base); doc["schema_version"] = True; bad.append(json.dumps(doc))
+        doc = deepcopy(base); doc["generation"] = "autoregressive"; bad.append(json.dumps(doc))
+        doc = deepcopy(base); doc["patches"][0]["step"] = 1; bad.append(json.dumps(doc))
+        doc = deepcopy(base); doc["patches"].append(deepcopy(doc["patches"][0])); bad.append(json.dumps(doc))
+        bad.extend(['{"schema_version":1,"schema_version":1}', '\ufeff'+json.dumps(base),
+                    json.dumps(base).replace('"length": 2.0','"length": 1e400')])
+        for i, value in enumerate(bad):
+            with self.subTest(i=i), self.assertRaises(data.DataError):
+                data.read_geometry_json(self.write(value, ".json")).training_tensors()
+
+    def test_non_symmetric_rotation_preserved(self):
+        p = DB.parent/"references/sample_002.json"
+        doc = json.loads(p.read_text())
+        r = data.read_geometry_json(p)
+        np.testing.assert_array_equal(r.parameters["rotation"], [x["rotation"] for x in doc["patches"]])
+        self.assertTrue(any(not np.allclose(m,m.T) for m in r.parameters["rotation"]))
+
+    def test_predictions_empty_and_termination(self):
+        files = sorted((ROOT/"examples/geometry/predictions").glob("*.json"))
+        self.assertEqual(len(files),6)
+        empty = 0
+        for path in files:
+            record = data.read_geometry_json(path, reference=False)
+            if not len(record.parameters["center"]):
+                empty += 1
+                self.assertEqual(record.parameters["rotation"].shape,(0,3,3))
+        self.assertGreater(empty,0)
+        d = deepcopy(record.document); d["generation"] = "autoregressive"; d.pop("termination",None)
+        with self.assertRaises(data.DataError):
+            data.read_geometry_json(self.write(json.dumps(d),".json"),reference=False)
+
+
+class TestSnapshot(unittest.TestCase):
+    def test_metadata_and_lazy_sql(self):
+        traces = []
+        real = data._connect_readonly
+        def connect(path):
+            conn = real(path); conn.set_trace_callback(traces.append); return conn
+        with patch("rgformer.data._connect_readonly", side_effect=connect):
+            with data.SnapshotIndex(DB) as index:
+                self.assertEqual(len(index),5)
+                self.assertEqual(index.metadata.thickness_scale(1e-6),.02)
+                self.assertEqual(len(traces),1)
+                self.assertIn("FROM metadata",traces[0])
+                a = index.lookup(2)
+                self.assertEqual(a.sample_id,"sample_003")
+                self.assertIn("WHERE sample_index = 2",traces[-1])
+                with self.assertRaises(sqlite3.OperationalError):
+                    index._get_connection().execute("DELETE FROM samples")
+                restored = pickle.loads(pickle.dumps(index))
+                self.assertIsNone(restored._connection)
+                self.assertEqual(restored.lookup(2),a)
+                restored.close()
+
+    def test_connection_reopen_is_bound_to_original_metadata(self):
+        # The source IDs are unchanged: checking only a selected sample_id
+        # cannot detect that a new run's thickness statistic/identity entered
+        # an existing run. Exercise the actual SQLite close/reopen path.
+        changes = (
+            ("database_id", "replacement"),
+            ("sample_count", 6),
+            ("thickness_median_normalized", .125),
+        )
+        with tempfile.TemporaryDirectory() as td:
+            for field, value in changes:
+                with self.subTest(field=field):
+                    p = Path(td) / f"{field}.sqlite3"
+                    shutil.copy2(DB, p)
+                    with data.SnapshotIndex(p) as index:
+                        old = index.metadata
+                        ident = index.lookup_id(0)
+                        index.close()
+                        serialized = pickle.dumps(index)
+                        with closing(sqlite3.connect(p)) as con, con:
+                            con.execute(f"UPDATE metadata SET {field}=?", (value,))
+                        with self.assertRaisesRegex(data.SnapshotIdentityError,
+                                                    "snapshot metadata changed"):
+                            index.lookup(0)
+                        self.assertIsNone(index._connection)
+                        self.assertIsNone(index._pid)
+                        self.assertEqual(index.metadata, old)
+                        with pickle.loads(serialized) as restored:
+                            with self.assertRaises(data.SnapshotIdentityError):
+                                restored.lookup_id(0)
+                            self.assertIsNone(restored._connection)
+                        # A different independent run can explicitly choose
+                        # the new snapshot; no global caching of old metadata.
+                        with data.SnapshotIndex(p) as new:
+                            self.assertEqual(getattr(new.metadata, field), value)
+                            self.assertEqual(new.lookup_id(0), ident)
+
+    def test_fixed_source_uses_identity_only_and_keeps_bad_path_slot(self):
+        with tempfile.TemporaryDirectory() as td:
+            dst = Path(td) / "db"
+            shutil.copytree(DB.parent, dst)
+            p = dst / DB.name
+            with closing(sqlite3.connect(p)) as con, con:
+                con.execute("UPDATE samples SET scan=? WHERE sample_index=0",
+                            ("bad\x00path.txt",))
+            traces = []
+            real = data._connect_readonly
+
+            def connect(path):
+                conn = real(path)
+                conn.set_trace_callback(traces.append)
+                return conn
+
+            with patch("rgformer.data._connect_readonly", side_effect=connect):
+                with data.SnapshotIndex(p) as index:
+                    source = data.fixed_evaluation_source(index, 5, 42)
+                    queries = [q for q in traces if "FROM samples" in q]
+                    self.assertEqual(len(queries), 5)
+                    self.assertTrue(all(q.startswith("SELECT sample_id FROM samples WHERE sample_index")
+                                        for q in queries))
+                    self.assertEqual(sum("FROM metadata" in q for q in traces), 2)
+                    self.assertEqual(source["sample_indices"], list(range(5)))
+                    self.assertEqual(source["sample_ids"][0], "sample_001")
+                    self.assertEqual(data.fixed_evaluation_source(index, 5, 42, saved=source),
+                                     source)
+                    dataset = data.EvaluationDataset(index, 16, 32, 7, source)
+                    first = dataset[0]
+                    self.assertEqual(first["termination"], "input_error")
+                    self.assertEqual(first["sample_id"], "sample_001")
+                    self.assertIsNone(first["reference_count"])
+                    self.assertEqual(dataset[1]["sample_id"], "sample_002")
+                    with self.assertRaises(data.DataError) as cm:
+                        data.PlateDataset(index, 16, 32, 7)[0]
+                    self.assertNotIsInstance(cm.exception, data.SnapshotIdentityError)
+                    # Reuse the existing handle for subsequent primary-key
+                    # queries: no per-draw metadata scan or reconnection.
+                    self.assertEqual(sum("FROM metadata" in q for q in traces), 2)
+                    # An index query failure, unlike a path error, makes the
+                    # fixed identity unknown and must abort the set.
+                    with closing(sqlite3.connect(p)) as con, con:
+                        con.execute("DROP TABLE samples")
+                    with self.assertRaisesRegex(data.SnapshotIdentityError, "cannot query identity"):
+                        dataset[1]
+
+    def test_spawn_worker_rejects_different_snapshot(self):
+        cfg = load_training_config(ROOT / "configs/smoke.yaml")
+        with tempfile.TemporaryDirectory() as td:
+            dst = Path(td) / "db"
+            shutil.copytree(DB.parent, dst)
+            p = dst / DB.name
+            with data.SnapshotIndex(p) as index:
+                source = data.fixed_evaluation_source(index, 5, 42)
+                dataset = data.EvaluationDataset(index, 16, 32, 7, source)
+                index.close()
+                with closing(sqlite3.connect(p)) as con, con:
+                    con.execute("UPDATE metadata SET database_id='new-worker-snapshot'")
+                opts = dict(cfg["loader"], num_workers=1, persistent_workers=False)
+                loader = DataLoader(
+                    dataset, batch_size=1, shuffle=False, multiprocessing_context="spawn",
+                    **data._loader_options(opts, data.derive_seed(7, "eval_loader")))
+                iterator = iter(loader)
+                try:
+                    with self.assertRaisesRegex(data.SnapshotIdentityError,
+                                                "snapshot metadata changed"):
+                        next(iterator)
+                finally:
+                    iterator._shutdown_workers()
+
+    def test_large_index_is_not_enumerated(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)/"中文 空格.sqlite3"
+            with closing(sqlite3.connect(p)) as con, con:
+                con.executescript((DB.parent/"schema.sql").read_text())
+                con.execute("INSERT INTO metadata VALUES(1,'large',10000000000,.02)")
+                con.execute("INSERT INTO samples VALUES(0,'one',?,?)",
+                            (str(DB.parent/"scans/sample_001.txt"),str(DB.parent/"references/sample_001.json")))
+            with data.SnapshotIndex(p) as index:
+                self.assertEqual(len(index),10_000_000_000)
+                self.assertEqual(data.read_xyz(index.lookup(0).scan).shape,(8,3))
+                with self.assertRaisesRegex(data.DataError,"sample_index=999"):
+                    index.lookup(999)
+                with self.assertRaises(data.DataError):
+                    index.lookup(-1)
+
+    def test_bad_metadata(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)/"index.sqlite3"
+            with closing(sqlite3.connect(p)) as con, con:
+                con.executescript("CREATE TABLE metadata(schema_version,database_id,sample_count,thickness_median_normalized);"
+                                  "INSERT INTO metadata VALUES(1,'bad',1,1e400);")
+            with self.assertRaises(data.DataError):
+                data.SnapshotIndex(p)
+
+    def test_fixed_evaluation_identity_and_failures(self):
+        with tempfile.TemporaryDirectory() as td:
+            dst = Path(td)/"中文 空格"
+            shutil.copytree(DB.parent,dst)
+            with data.SnapshotIndex(dst/DB.name) as index:
+                source = data.fixed_evaluation_source(index,3,42)
+                expected = sorted(random.Random(data.derive_seed(42,"eval_draw")).sample(range(5),3))
+                self.assertEqual(source["sample_indices"],expected)
+                self.assertEqual(source,data.fixed_evaluation_source(index,3,42,saved=source))
+                wrong = deepcopy(source); wrong["sample_ids"][0] = "wrong"
+                with self.assertRaises(data.DataError):
+                    data.fixed_evaluation_source(index,3,42,saved=wrong)
+                wrong = deepcopy(source); wrong["sample_count"] += 1
+                with self.assertRaises(data.DataError):
+                    data.fixed_evaluation_source(index,3,42,saved=wrong)
+                different = deepcopy(source); different["database_id"]="other"
+                self.assertEqual(data.fixed_evaluation_source(index,3,42,saved=different),source)
+                bad = expected[0]
+                index.lookup(bad).scan.unlink()
+                dataset=data.EvaluationDataset(index,64,32,123,source)
+                first=dataset[0]
+                self.assertEqual(first["sample_index"],bad)
+                self.assertEqual(first["termination"],"input_error")
+                self.assertEqual(first["sample_id"],source["sample_ids"][0])
+                self.assertEqual(dataset[1]["reference_plates"]["center"].dtype,np.float64)
+                with self.assertRaises(data.DataError):
+                    data.PlateDataset(index,64,32,123)[bad]
+                loader = data.make_eval_loader(dataset,load_training_config(ROOT/"configs/smoke.yaml")["loader"],42)
+                batches = list(loader)
+                self.assertEqual([b[0]["sample_index"] for b in batches],expected)
+
+    def test_five_fixture_samples_and_loader(self):
+        c = load_training_config(ROOT/"configs/smoke.yaml")
+        stage=resolve_stages(c)[0]
+        with data.SnapshotIndex(DB) as index:
+            dataset = data.PlateDataset(index,64,32,inference_config(c)["sampling_seed"])
+            for i, (count, n) in enumerate([(8,1),(8,2),(1,1),(64,1),(3,2)]):
+                x=dataset[i]
+                self.assertEqual(x["points"].shape,(64,3))
+                self.assertEqual(int(x["point_mask"].sum()),count)
+                self.assertEqual(x["target_plates"]["rotation"].shape,(n,3,3))
+                self.assertEqual(x["target_plates"]["center"].dtype,torch.float32)
+                self.assertTrue(torch.equal(x["points"][~x["point_mask"]],torch.zeros_like(x["points"][~x["point_mask"]])))
+            c["loader"]["persistent_workers"]=True  # workers=0 must ignore it
+            loader=data.make_train_loader(dataset,c,stage.updates,stage.index)
+            self.assertEqual(len(loader),4)
+            self.assertFalse(loader.persistent_workers)
+            self.assertIsNone(loader.prefetch_factor)
+            rng=torch.get_rng_state().clone()
+            batches=list(loader)
+            self.assertEqual(len(batches),4)
+            self.assertEqual(sum(map(len,batches)),4)
+            self.assertTrue(torch.equal(rng,torch.get_rng_state()))
+
+    def test_spawn_worker(self):
+        c=load_training_config(ROOT/"configs/smoke.yaml")
+        with data.SnapshotIndex(DB) as index:
+            dataset=data.PlateDataset(index,16,32,10)
+            index.lookup(0)  # a live connection must not be pickled
+            opts=dict(c["loader"],num_workers=1,persistent_workers=False)
+            sampler=data.RandomBatchSampler(5,2,1,2,7,0)
+            expected=list(data.RandomBatchSampler(5,2,1,2,7,0))
+            loader=DataLoader(dataset,batch_sampler=sampler,multiprocessing_context="spawn",
+                              **data._loader_options(opts,data.derive_seed(7,"train_loader/stage/0")))
+            actual=[[r["sample_index"] for r in batch] for batch in loader]
+            self.assertEqual(actual,expected)
+
+
+class TestSampling(unittest.TestCase):
+    def test_seed_and_sampler_exact(self):
+        seed=42; tag="train_draw/stage/0"
+        digest=hashlib.sha256(b"42:train_draw/stage/0").digest()
+        expected=int.from_bytes(digest[:8],"little")&((1<<63)-1)
+        self.assertEqual(data.derive_seed(seed,tag),expected)
+        g=torch.Generator().manual_seed(expected)
+        sampler=data.RandomBatchSampler(5,3,2,4,seed,0)
+        state=torch.get_rng_state().clone()
+        self.assertEqual(len(sampler),8)
+        self.assertEqual(list(sampler),[torch.randint(0,5,(3,),generator=g).tolist() for _ in range(8)])
+        self.assertTrue(torch.equal(state,torch.get_rng_state()))
+        self.assertEqual(list(data.RandomBatchSampler(1,3,1,2,seed,0)),[[0,0,0],[0,0,0]])
+
+    @staticmethod
+    def reference(x, capacity, res, seed):
+        # Independent small Python grouping, using exact binary-fraction fixtures.
+        keys=[tuple(np.floor(a*res/2).astype(np.int64)) for a in x]
+        order=sorted(range(len(x)),key=lambda i:(keys[i],tuple(x[i]),i))
+        if len(order)<=capacity: return order
+        groups={}
+        for i in order: groups.setdefault(keys[i],[]).append(i)
+        reps=[min(group,key=lambda i: sum((x[i]-(np.asarray(key)+.5)*2/res)**2))
+              for key,group in groups.items()]
+        g=torch.Generator().manual_seed(seed)
+        if len(reps)>capacity:
+            chosen=[reps[j] for j in torch.randperm(len(reps),generator=g)[:capacity].tolist()]
+        else:
+            rest=[i for i in order if i not in reps]
+            chosen=reps+[rest[j] for j in torch.randperm(len(rest),generator=g)[:capacity-len(reps)].tolist()]
+        return [i for i in order if i in chosen]
+
+    def test_grid_representative_and_random_fill(self):
+        x=torch.tensor([[-.875,0.,0.],[-.625,0.,0.],[-.75,0.,0.],
+                        [0.,0.,0.],[.25,0.,0.],[.25,0.,0.],[.75,0.,0.],[1.,0.,0.]])
+        for cap in (1,3,4,6,8,10):
+            with self.subTest(capacity=cap):
+                r=data.spatial_sample(x,cap,4,123)
+                expected=self.reference(x.numpy(),cap,4,123)
+                self.assertEqual(r.indices[r.mask].tolist(),expected)
+                torch.testing.assert_close(r.points[r.mask],x[expected])
+                self.assertTrue((r.indices[~r.mask]==0).all())
+                self.assertTrue((r.points[~r.mask]==0).all())
+
+    def test_reorder_and_rng_isolation(self):
+        x=torch.tensor([[0.,0.,0.],[.25,0,0],[-.75,0,0],[.75,0,0],[.25,0,0],[1.,0,0]])
+        state=torch.get_rng_state().clone()
+        a=data.spatial_sample(x,4,4,9)
+        b=data.spatial_sample(x.flip(0),4,4,9)
+        torch.testing.assert_close(a.points,b.points,rtol=0,atol=0)
+        self.assertTrue(torch.equal(state,torch.get_rng_state()))
+
+    def test_mask_and_overflow(self):
+        x=torch.tensor([[float("nan"),0,0],[.25,0,0],[.5,0,0]])
+        m=torch.tensor([False,True,True])
+        out=data.spatial_sample(x,4,32,3,m)
+        self.assertEqual(out.indices.tolist(),[1,2,0,0])
+        empty=data.spatial_sample(x,4,32,3,torch.zeros(3,dtype=torch.bool))
+        self.assertEqual(int(empty.mask.sum()),0)
+        with self.assertRaises(data.DataError):
+            data.spatial_sample(torch.tensor([[1e20,0,0]]),1,32,3)
+        b=data.sample_batched(x.unsqueeze(0),m.unsqueeze(0),4,32,3)
+        self.assertEqual(b.points.shape,(1,4,3))
+        torch.testing.assert_close(b.points[0],out.points)
+
+
+    def test_near_grid_center_distance_ordering(self):
+        # Ordinary coordinates, default grid resolution. Test both false
+        # ties and actual reversal of unequal rounded squared distances.
+        center = torch.full((3,), 1/32)
+        previous = torch.nextafter(center[0], torch.tensor(-float("inf")))
+        cases = (
+            (torch.tensor([[previous.item(), .01, .02],
+                           [center[0].item(), .01, .02]]), 1),
+            (torch.tensor([[.026985999196767807, .015474237501621246,
+                            .03189665824174881],
+                           [.026986001059412956, .015474236570298672,
+                            .03189665824174881]]), 0),
+            # Coordinate subtraction itself rounds to the same delta.
+            (torch.tensor([[2.**-31, .01, .02],
+                           [2.**-30, .01, .02]]), 1),
+        )
+        # Many separate real cells in an ordinary normalized scan. Moving
+        # only x one representable step toward the center must improve
+        # the squared distance, even if the other axes dominate the norm.
+        generator = torch.Generator().manual_seed(7401)
+        grid = torch.cartesian_prod(torch.arange(-8, 8), torch.arange(-8, 8),
+                                    torch.arange(-4, 4))
+        centers = (grid.float() + .5) / 16
+        offset = (torch.rand(centers.shape, generator=generator)*.8 + .1)/32
+        left = centers - offset
+        nearer = left.clone()
+        nearer[:, 0] = torch.nextafter(left[:, 0], centers[:, 0])
+        pair = torch.stack((left, nearer), dim=1)
+        reference = (pair.double() - centers[:, None].double()).square().sum(-1)
+        ordinary = (pair - centers[:, None]).square().sum(-1)
+        self.assertTrue((reference[:, 1] < reference[:, 0]).all())
+        self.assertGreater(int((ordinary[:, 0] == ordinary[:, 1]).sum()), 0)
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for device in devices:
+            for i, (x, index) in enumerate(cases):
+                exact = (x.double() - center.double()).square().sum(-1)
+                self.assertEqual(exact.argmin().item(), index)
+                native = (x - center).square().sum(-1)
+                self.assertEqual(native.argmin().item(), 1-index)
+                for ordered, expected in ((x, index), (x.flip(0), 1-index)):
+                    with self.subTest(device=device, case=i, expected=expected):
+                        result = data.spatial_sample(ordered.to(device), 1, 32, 17)
+                        self.assertEqual(result.indices.cpu().tolist(), [expected])
+                        torch.testing.assert_close(result.points.cpu(),
+                                                   ordered[expected:expected+1],
+                                                   atol=0., rtol=0.)
+            xyz = pair.reshape(-1, 3).to(device)
+            with torch.autocast(device, dtype=torch.bfloat16,
+                                enabled=(device == "cpu" or torch.cuda.is_bf16_supported())):
+                out = data.spatial_sample(xyz, len(grid), 32, 7401)
+            expected = torch.arange(1, len(xyz), 2)
+            torch.testing.assert_close(out.indices.cpu(), expected, atol=0, rtol=0)
+            torch.testing.assert_close(out.points.cpu(), nearer, atol=0., rtol=0.)
+            self.assertTrue(out.mask.all())
+
+
+    def test_refined_grid_candidates_across_sampling_adapters(self):
+        from rgformer.generation import sample_inference_input
+        c = torch.full((3,), 1/32)
+        lower = torch.nextafter(c[0], torch.tensor(-float("inf")))
+        x = torch.tensor([
+            [lower.item(), .01, .02], [c[0].item(), .01, .02],
+            [c[0].item(), .01, .02],  # independent duplicate record
+            [-.125, -.02, -.02],
+            [.20, .01, .02],
+        ])
+        # Exact equal distance with permuted signed offsets. The earlier
+        # grid/XYZ record wins regardless of input order or chunking.
+        tied = c + torch.tensor([.125, 0., 0.]) + torch.tensor([
+            [-.015625, .0078125, .00390625],
+            [.0078125, -.015625, .00390625],
+        ])
+        x = torch.cat((x, tied))
+        seed = 43
+        input_seed = data.derive_seed(seed, "input")
+        state = torch.get_rng_state().clone()
+        # Force candidates of one group to cross the internal temporary
+        # chunk boundary. Compare the real public sampling result against
+        # an independent stable FP64 distance reference.
+        with patch("rgformer.data._GRID_REFINEMENT_CHUNK", 1):
+            for cap in (1, 3, 4, 6, 7, 9):
+                expected = self.reference(x.numpy(), cap, 32, input_seed)
+                a = data.spatial_sample(x, cap, 32, input_seed)
+                self.assertEqual(a.indices[a.mask].tolist(), expected)
+                torch.testing.assert_close(a.points[a.mask], x[expected],
+                                           atol=0., rtol=0.)
+                self.assertTrue((a.indices[~a.mask] == 0).all())
+                self.assertTrue((a.points[~a.mask] == 0).all())
+            expected = self.reference(x.numpy(), 4, 32, input_seed)
+            cfg = {"data": {"num_points": 4, "sampling": {"grid_resolution": 32}},
+                   "sampling_seed": seed}
+            direct = sample_inference_input(x, cfg)
+            self.assertEqual(direct.indices.tolist(), expected)
+            # The exact same sampler supplies GPU hierarchy anchors, with
+            # independent source identities and invalid padding isolated.
+            pad = torch.full((1, 3), float("nan"))
+            batch = torch.stack((torch.cat((x, pad)), torch.cat((x.flip(0), pad))))
+            mask = torch.ones(batch.shape[:2], dtype=torch.bool)
+            mask[:, -1] = False
+            b = data.sample_batched(batch, mask, 4, 32, input_seed)
+            for i in range(2):
+                torch.testing.assert_close(b.points[i], direct.points,
+                                           atol=0., rtol=0.)
+                torch.testing.assert_close(b.points[i], batch[i, b.indices[i]],
+                                           atol=0., rtol=0.)
+            # Real read-only training and evaluation datasets must agree
+            # with independent inference for the same scan and saved seed.
+            with tempfile.TemporaryDirectory() as td:
+                path = Path(td)
+                scan = path / "near_ties.txt"
+                np.savetxt(scan, x.numpy(), fmt="%.17g")
+                db = path / "index.sqlite3"
+                with closing(sqlite3.connect(db)) as con, con:
+                    con.executescript((DB.parent / "schema.sql").read_text())
+                    con.execute("INSERT INTO metadata VALUES(1,'near-ties',1,.02)")
+                    con.execute("INSERT INTO samples VALUES(0,'sample',?,?)",
+                                (str(scan), str(DB.parent / "references/sample_001.json")))
+                with data.SnapshotIndex(db) as index:
+                    train = data.PlateDataset(index, 4, 32, seed)[0]
+                    source = data.fixed_evaluation_source(index, 1, seed)
+                    evaluate = data.EvaluationDataset(index, 4, 32, seed, source)[0]
+                    for sample in (train, evaluate):
+                        torch.testing.assert_close(sample["points"], direct.points,
+                                                   atol=0., rtol=0.)
+                        torch.testing.assert_close(sample["point_mask"], direct.mask)
+        self.assertTrue(torch.equal(state, torch.get_rng_state()))

@@ -1,0 +1,352 @@
+"""EC-12: independent deployment and normalized geometry file round trips."""
+from contextlib import redirect_stderr
+from copy import deepcopy
+import io
+import json
+from pathlib import Path
+import struct
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+import torch
+
+import evaluate
+import infer
+from rgformer.checkpoint import atomic_save_checkpoint, CheckpointError
+from rgformer.data import read_geometry_json, read_xyz
+from rgformer.export import (INFERENCE_FILENAMES, prediction_document,
+                     write_json_result, write_plate_ply, write_xyz_ply)
+from rgformer.generation import GenerationResult
+from rgformer.model import RGFormer, run_inference
+from tests.checkpoint_files import make_last
+from tests.training_engine import smoke_config
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def read_ply(path):
+    """Independent PLY reader for this file contract using Python struct.
+
+    Check actual bytes, header counts, scalar types and triangle index lists;
+    no reuse of writer dtype, face templates or corner implementation.
+    """
+    with Path(path).open("rb") as stream:
+        if stream.readline() != b"ply\n":
+            raise AssertionError("not PLY")
+        if stream.readline() != b"format binary_little_endian 1.0\n":
+            raise AssertionError("unexpected PLY encoding")
+        lines = []
+        while True:
+            raw = stream.readline()
+            if not raw:
+                raise AssertionError("unterminated PLY header")
+            line = raw.decode("ascii").strip()
+            if line == "end_header":
+                break
+            lines.append(line)
+        n = int(next(x.split()[-1] for x in lines if x.startswith("element vertex ")))
+        m = int(next(x.split()[-1] for x in lines if x.startswith("element face ")))
+        assert all("property double " + axis in lines for axis in "xyz")
+        assert "property list uchar int vertex_indices" in lines
+        colored = "property uchar red" in lines
+        fmt = struct.Struct("<dddBBB" if colored else "<ddd")
+        vertices = [fmt.unpack(stream.read(fmt.size)) for _ in range(n)]
+        facefmt = struct.Struct("<Biii")
+        faces = [facefmt.unpack(stream.read(facefmt.size)) for _ in range(m)]
+        assert all(f[0] == 3 for f in faces)
+        assert stream.read() == b""
+        coords = np.asarray([v[:3] for v in vertices], dtype=np.float64).reshape(n, 3)
+        rgb = (np.asarray([v[3:] for v in vertices], dtype=np.uint8).reshape(n, 3)
+               if colored else None)
+        triangles = np.asarray([f[1:] for f in faces], dtype=np.int64).reshape(m, 3)
+        return coords, triangles, rgb
+
+
+def geometry():
+    angle = 0.37
+    c, s = np.cos(angle), np.sin(angle)
+    # Non-symmetric column-axis rotation with a nontrivial normal.
+    r = np.array([[0., 0., 1.], [c, -s, 0.], [s, c, 0.]])
+    return dict(center=np.array([[.1234567890123456, -2., .3], [-3., .5, 2.]]),
+                rotation=np.stack([r, np.eye(3)]),
+                extent=np.array([[2., .9], [1.1, 3.]]),
+                thickness=np.array([[.075], [.21]]))
+
+
+class TestPLYGeometry(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.out = Path(self.tmp.name)
+
+    def test_solid_midplane_topology_and_rotation(self):
+        params = geometry()
+        for mid, count, nfaces in ((False, 8, 12), (True, 4, 2)):
+            path = self.out / ("mid.ply" if mid else "solid.ply")
+            # Force separate chunks so plate indices must retain their offsets.
+            with patch("rgformer.export._CHUNK", 1):
+                write_plate_ply(path, params, midplanes=mid, color_by_patch=True)
+            vertices, faces, rgb = read_ply(path)
+            self.assertEqual(vertices.shape, (2 * count, 3))
+            self.assertEqual(faces.shape, (2 * nfaces, 3))
+            self.assertTrue(np.all(rgb[:count] == rgb[0]))
+            self.assertTrue(np.all(rgb[count:] == rgb[count]))
+            self.assertFalse(np.array_equal(rgb[0], rgb[count]))
+            for i in range(2):
+                v = vertices[i*count:(i+1)*count]
+                f = faces[i*nfaces:(i+1)*nfaces] - i*count
+                self.assertTrue(np.all((f >= 0) & (f < count)))
+                center = params["center"][i]
+                r = params["rotation"][i]
+                size = np.r_[params["extent"][i], params["thickness"][i]]
+                # Independent local-axis coordinate check for all corner signs.
+                local = (v - center) @ r
+                np.testing.assert_allclose(np.abs(local[:, :2]),
+                                           np.broadcast_to(size[:2]/2, (count, 2)), atol=1e-14)
+                np.testing.assert_allclose(np.abs(local[:, 2]), 0 if mid else size[2]/2, atol=1e-14)
+                self.assertEqual(len(np.unique(v, axis=0)), count)
+                a, b, c = v[f[:, 0]], v[f[:, 1]], v[f[:, 2]]
+                normals = np.cross(b-a, c-a)
+                directions = np.broadcast_to(r[:, 2], normals.shape) if mid else (a+b+c)/3-center
+                self.assertTrue(np.all(np.sum(normals*directions, axis=1) > 0))
+                if not mid:
+                    # Closed manifold: each undirected triangle edge twice,
+                    # with opposite directions; no extra duplicated faces.
+                    from collections import Counter
+                    edges = Counter((int(x), int(y)) for face in f
+                                    for x, y in zip(face, np.roll(face, -1)))
+                    self.assertTrue(all(n == 1 and edges[y, x] == 1
+                                        for (x, y), n in edges.items()))
+
+    def test_schema_empty_uncolored_exclusive(self):
+        params = geometry()
+        doc = prediction_document(params, "timeout")
+        self.assertEqual([p["step"] for p in doc["patches"]], [1, 2])
+        self.assertEqual([p["patch_id"] for p in doc["patches"]], [0, 1])
+        path = self.out / "patches.json"
+        write_json_result(path, doc)
+        record = read_geometry_json(path, reference=False)
+        self.assertEqual(record.document["termination"], "timeout")
+        for key in params:
+            np.testing.assert_array_equal(record.parameters[key], params[key])
+        empty = {k: v[:0] for k, v in params.items()}
+        for mid in (False, True):
+            path = self.out / f"empty_{mid}.ply"
+            write_plate_ply(path, empty, midplanes=mid)
+            v, f, rgb = read_ply(path)
+            self.assertEqual((v.shape, f.shape, rgb), ((0, 3), (0, 3), None))
+            before = path.read_bytes()
+            with self.assertRaises(FileExistsError):
+                write_plate_ply(path, params)
+            self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(prediction_document(empty, "eos")["patches"], [])
+        bad = deepcopy(params)
+        bad["thickness"][0, 0] = np.nan
+        with self.assertRaises(ValueError):
+            write_plate_ply(self.out/"bad.ply", bad)
+        self.assertFalse((self.out/"bad.ply").exists())
+
+    def test_all_original_xyz_and_reference_option(self):
+        scan = ROOT/"examples/database/scans/sample_004.txt"
+        xyz = read_xyz(scan).numpy()
+        self.assertGreater(len(xyz), 64)
+        self.assertLess(len(np.unique(xyz, axis=0)), len(xyz))
+        cloud = self.out/"input.ply"
+        with patch("rgformer.export._CHUNK", 7):
+            write_xyz_ply(cloud, xyz)
+        v, f, rgb = read_ply(cloud)
+        np.testing.assert_array_equal(v, xyz)
+        self.assertEqual(len(f), 0)
+        self.assertIsNone(rgb)
+
+        cfg = self.out/"rules.yaml"
+        cfg.write_text("evaluation: {surface_grid_size: 4}\n", encoding="utf-8")
+        pred = self.out/"pred.json"
+        ref = self.out/"ref.json"
+        doc = prediction_document(geometry(), "eos")
+        write_json_result(pred, doc)
+        doc.pop("generation")
+        doc.pop("termination")
+        for item in doc["patches"]:
+            item.pop("step")
+        write_json_result(ref, doc)
+        result = self.out/"evaluation"
+        args = ["--config", str(cfg), "--prediction", str(pred),
+                "--reference", str(ref), "--output", str(result)]
+        self.assertEqual(evaluate.main(args + ["--export-reference"]), 0)
+        self.assertEqual(set(p.name for p in result.iterdir()), {"metrics.json", "reference.ply"})
+        self.assertEqual(json.loads((result/"metrics.json").read_text())["F"], 1.)
+        v, f, _ = read_ply(result/"reference.ply")
+        self.assertEqual((len(v), len(f)), (16, 24))
+        np.testing.assert_allclose(v[:8].mean(axis=0), geometry()["center"][0], atol=1e-15)
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            evaluate.main(["--config", str(cfg), "--checkpoint", "absent",
+                           "--output", str(result), "--export-reference"])
+
+
+class TestRealInference(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cfg = smoke_config()
+        cfg["evaluation"].update(sample_count=1, surface_grid_size=4)
+        cls.payload = make_last(cfg, ema=True)
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.model = self.root/"moved and renamed.pt"
+        self.scan = self.root/"new scan.txt"
+        # No reference or database is available through the deployment API.
+        self.scan.write_bytes((ROOT/"examples/database/scans/sample_004.txt").read_bytes())
+
+    def deploy(self, out, **overrides):
+        with patch("rgformer.data.SnapshotIndex.__init__", side_effect=AssertionError("DB access")), \
+             patch("rgformer.config.read_yaml", side_effect=AssertionError("YAML access")), \
+             patch.object(RGFormer, "initialize_for_training", side_effect=AssertionError("h0 access")):
+            return run_inference(checkpoint=self.model, input_path=self.scan,
+                                 output=out, device="cpu", **overrides)
+
+    def test_real_empty_eos_defaults_optional_files_and_conflict(self):
+        payload = deepcopy(self.payload)
+        payload["inference_config"]["runtime"]["sample_timeout_seconds"] = 10.
+        atomic_save_checkpoint(self.model, payload)
+        out = self.root/"empty"
+        result = self.deploy(out)
+        self.assertTrue(result.normal_eos)
+        self.assertEqual(result.plate_count, 0)
+        run = json.loads((out/"run.json").read_text())
+        self.assertEqual(run["checkpoint"], str(self.model))
+        self.assertEqual(run["weights_kind"], "raw")  # last defaults to raw
+        self.assertEqual(run["timeout_seconds"], 10.)
+        self.assertEqual(run["eos_threshold"], payload["inference_config"]["infer"]["eos_threshold"])
+        self.assertEqual(run["input_point_count"], 100)
+        self.assertLess(run["sampled_point_count"], run["input_point_count"])
+        self.assertEqual(set(p.name for p in out.iterdir()), set(INFERENCE_FILENAMES))
+        self.assertEqual(len(read_ply(out/"model.ply")[0]), 0)
+        np.testing.assert_array_equal(read_ply(out/"input_xyz.ply")[0],
+                                      read_xyz(self.scan).numpy())
+        self.assertEqual(read_geometry_json(out/"patches.json", reference=False).document["patches"], [])
+
+        # Even disabled optional names conflict before model or TXT access.
+        payload["inference_config"]["infer"].update(export_midplanes=False,
+                      export_input_xyz=False, color_by_patch=False)
+        atomic_save_checkpoint(self.model, payload)
+        disabled = self.root/"disabled"
+        disabled.mkdir()
+        (disabled/"unrelated.txt").write_text("preserve")
+        (disabled/"midplanes.ply").write_bytes(b"existing")
+        with patch("rgformer.inference.load_checkpoint_model", side_effect=AssertionError("loaded")):
+            with self.assertRaises(FileExistsError):
+                self.deploy(disabled)
+        self.assertEqual((disabled/"midplanes.ply").read_bytes(), b"existing")
+        new = self.root/"no_optional"
+        self.deploy(new, weights="ema", eos_threshold=.8, timeout_seconds=20.)
+        run = json.loads((new/"run.json").read_text())
+        self.assertEqual(run["weights_kind"], "ema")
+        self.assertEqual(run["eos_threshold"], .8)
+        self.assertEqual(run["timeout_seconds"], 20.)
+        self.assertEqual(set(p.name for p in new.iterdir()), {"model.ply", "patches.json", "run.json"})
+        self.assertIsNone(read_ply(new/"model.ply")[2])
+        self.assertEqual(torch.load(self.model, weights_only=True)["inference_config"],
+                         payload["inference_config"])
+
+    def test_actual_add_and_partial_numerical_error(self):
+        atomic_save_checkpoint(self.model, self.payload)
+        original = RGFormer.decode_step
+        for terminal, expected in ((5., "eos"), (float("nan"), "numerical_error")):
+            calls = 0
+            def action_only(model, *args, **kwargs):
+                nonlocal calls
+                output, state = original(model, *args, **kwargs)
+                calls += 1
+                return output._replace(eos_logits=torch.full_like(
+                    output.eos_logits, -5. if calls <= 2 else terminal)), state
+            out = self.root/expected
+            with patch.object(RGFormer, "decode_step", action_only):
+                result = self.deploy(out, timeout_seconds=10.)
+            self.assertEqual(result.termination, expected)
+            self.assertEqual((calls, result.plate_count), (3, 2))
+            doc = read_geometry_json(out/"patches.json", reference=False)
+            self.assertEqual(doc.document["termination"], expected)
+            self.assertEqual([p["step"] for p in doc.document["patches"]], [1, 2])
+            for i, plate in enumerate(result.plates):
+                for key, tensor in plate.as_dict().items():
+                    np.testing.assert_array_equal(doc.parameters[key][i], tensor[0].numpy())
+            v, f, _ = read_ply(out/"model.ply")
+            self.assertEqual((len(v), len(f)), (16, 24))
+            self.assertEqual(len(read_ply(out/"midplanes.ply")[0]), 8)
+            run = json.loads((out/"run.json").read_text())
+            self.assertEqual(run["termination"], expected)
+            self.assertEqual(run["plate_count"], 2)
+            if expected != "eos":
+                self.assertEqual(run["error_type"], "FloatingPointError")
+                self.assertIn("EOS", run["error_message"])
+
+    def test_runtime_restore_failure_keeps_primary_cancel_and_partial_result(self):
+        from contextlib import contextmanager
+        from rgformer.generation import generation_session
+        from rgformer.geometry import Plate
+        atomic_save_checkpoint(self.model, self.payload)
+        plate = Plate.from_mapping({
+            "center": torch.zeros(1, 3),
+            "rotation": torch.eye(3)[None],
+            "extent": torch.ones(1, 2),
+            "thickness": torch.ones(1, 1) * .02,
+        })
+        @contextmanager
+        def failing_session(model, cfg):
+            with generation_session(model, cfg):
+                yield model
+            raise RuntimeError("injected restore failure")
+        for term in ("cancelled", "timeout", "eos"):
+            with self.subTest(termination=term):
+                out = self.root / ("restore_" + term)
+                primary = GenerationResult((plate,), term, .2, 2,
+                                           None, "primary stop" if term != "eos" else None,
+                                           term != "cancelled")
+                with patch("rgformer.inference.generation_session", failing_session), \
+                     patch("rgformer.inference.generate", return_value=primary):
+                    result = self.deploy(out)
+                expected = term if term != "eos" else "runtime_error"
+                self.assertEqual(result.termination, expected)
+                self.assertEqual(result.plate_count, 1)
+                self.assertFalse(result.recoverable)
+                run = json.loads((out / "run.json").read_text())
+                self.assertEqual(run["previous_generation_termination"], term)
+                self.assertEqual(run["runtime_restore_error"]["error_message"], "injected restore failure")
+                self.assertEqual(run["failure_phase"], "runtime_restore")
+                self.assertEqual(json.loads((out / "patches.json").read_text())["termination"], expected)
+
+    def test_failure_exit_codes_and_preparation_diagnostics(self):
+        atomic_save_checkpoint(self.model, self.payload)
+        # Public CLI uses CUDA; route to the same real adapter with an explicit
+        # CPU device only in the diagnostic test.
+        def cpu_adapter(**kwargs):
+            return run_inference(**kwargs, device="cpu")
+        for name, flags, status in (("timeout", ["--timeout-seconds", "1e-9"], 1),
+                                    ("eos", [], 0)):
+            out = self.root/name
+            with patch("rgformer.model.run_inference", side_effect=cpu_adapter), redirect_stderr(io.StringIO()):
+                code = infer.main(["--checkpoint", str(self.model), "--input", str(self.scan),
+                                   "--output", str(out)] + flags)
+            self.assertEqual(code, status)
+            self.assertEqual(json.loads((out/"run.json").read_text())["termination"], name)
+        cancelled = self.root/"cancelled"
+        result = self.deploy(cancelled, cancelled=lambda: True)
+        self.assertEqual(result.termination, "cancelled")
+        self.assertEqual(result.plate_count, 0)
+        with patch("rgformer.model.run_inference", return_value=result), redirect_stderr(io.StringIO()):
+            self.assertEqual(infer.main(["--checkpoint", str(self.model), "--input", str(self.scan),
+                                         "--output", str(self.root/"cli")]), 130)
+        failed = self.root/"sampling_failure"
+        with patch("rgformer.inference.sample_inference_input", side_effect=MemoryError("no memory")):
+            result = self.deploy(failed)
+        self.assertEqual(result.termination, "resource_error")
+        run = json.loads((failed/"run.json").read_text())
+        self.assertEqual(run["failure_phase"], "sampling")
+        self.assertEqual(run["error_type"], "MemoryError")
+        self.assertIsNone(run["sampled_point_count"])
+        self.assertEqual(run["elapsed_seconds"], 0.)

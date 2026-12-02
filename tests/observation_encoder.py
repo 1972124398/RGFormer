@@ -1,0 +1,662 @@
+"""Small actual-math tests of EC-03; no alternate production backend."""
+from copy import deepcopy
+from pathlib import Path
+import unittest
+from unittest.mock import patch
+
+import torch
+
+from rgformer._defaults import DEFAULT_CONFIG
+from rgformer.attention import SpatialAttention
+from rgformer.config import load_training_config, resolve_model_config
+from rgformer.convolution import GeometryConvolution, ContinuousGeometryConvolution
+from rgformer.encoder import Stem, Encoder, GRCBlock, encode_observation_levels
+from rgformer.geometry_ema import GeometryEMA
+from rgformer.neighborhood import Neighborhood, ContinuousGeometry
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class TestSpatialAttention(unittest.TestCase):
+    def test_direct_full_key_and_gradient(self):
+        torch.manual_seed(42)
+        cfg = deepcopy(DEFAULT_CONFIG["model"]["encoder"]["block"]["global_attention"])
+        cfg.update(head_dim=3, qkv_bias=False)
+        module = SpatialAttention(5, 7, 2, cfg).eval()
+        q = torch.randn(2, 4, 5, requires_grad=True)
+        k = torch.randn(2, 6, 7, requires_grad=True)
+        qp = torch.randn(2, 4, 3, requires_grad=True)
+        kp = torch.randn(2, 6, 3, requires_grad=True)
+        qm = torch.tensor([[1,1,0,1],[1,1,1,1]], dtype=torch.bool)
+        km = torch.tensor([[1,0,1,1,0,1],[0,0,0,0,0,0]], dtype=torch.bool)
+        y = module(q, qp, qm, k, kp, km, query_chunk=2)
+        # Independent direct formula, only valid keys; no production SDPA.
+        qi = module.q(q[0]).reshape(4, 2, 3).transpose(0, 1)
+        ki = module.k(k[0, km[0]]).reshape(-1, 2, 3).transpose(0, 1)
+        vi = module.v(k[0, km[0]]).reshape(-1, 2, 3).transpose(0, 1)
+        delta = qp[0,:,None] - kp[0,km[0]][None]
+        bias = module.bias(torch.cat([delta, torch.linalg.vector_norm(delta, dim=-1, keepdim=True)],-1))
+        w = (qi @ ki.transpose(-2,-1) / (3**.5) + bias.permute(2,0,1)).softmax(-1)
+        direct = module.out((w @ vi).transpose(0,1).reshape(4,6))
+        direct = direct.masked_fill(~qm[0,:,None],0)
+        ref = torch.stack([direct, torch.zeros_like(direct)])
+        torch.testing.assert_close(y, ref, rtol=2e-5, atol=2e-6)
+        variables = (q, k, qp, kp, *module.parameters())
+        grads = torch.autograd.grad(y.square().sum(), variables, retain_graph=True)
+        expected = torch.autograd.grad(ref.square().sum(), variables)
+        for g, e in zip(grads, expected):
+            torch.testing.assert_close(g, e, rtol=3e-4, atol=5e-6)
+        torch.testing.assert_close(
+            y, module.attend_projected(q, qp, qm, kp, km, module.project_kv(k,km), query_chunk=8))
+
+    def test_invalid_spatial_edges_do_not_contaminate_backward(self):
+        torch.manual_seed(48)
+        cfg = deepcopy(DEFAULT_CONFIG["model"]["encoder"]["block"]["global_attention"])
+        cfg.update(head_dim=2, spatial_bias=True)
+        module = SpatialAttention(4, 4, 2, cfg).eval()
+        q = torch.randn(2, 2, 4, requires_grad=True)
+        k = torch.randn(2, 2, 4, requires_grad=True)
+        # Valid real pair has zero relative distance. Padding and the dummy
+        # key must never create a giant relative coordinate for bias MLP.
+        qp = torch.tensor([[[3e38, 0., 0.], [float("nan"), 0., 0.]],
+                           [[3e38, 3e38, 0.], [3e38, 0., 0.]]], requires_grad=True)
+        kp = torch.tensor([[[3e38, 0., 0.], [float("nan"), 0., 0.]],
+                           [[float("nan"), 0., 0.], [float("nan"), 0., 0.]]],
+                          requires_grad=True)
+        qm = torch.tensor([[1, 0], [1, 1]], dtype=torch.bool)
+        km = torch.tensor([[1, 0], [0, 0]], dtype=torch.bool)
+        y = module(q, qp, qm, k, kp, km, query_chunk=1)
+        expected = module.out(module.v(k[:1, :1]))
+        torch.testing.assert_close(y[:1, :1], expected)
+        self.assertTrue((y[0, 1] == 0).all() and (y[1] == 0).all())
+        variables = (q, k, qp, kp, *module.parameters())
+        for g in torch.autograd.grad(y.square().sum(), variables):
+            self.assertTrue(torch.isfinite(g).all())
+
+    def test_inactive_query_projection_matches_removed_rows(self):
+        # Real queries with an empty memory and padding queries have no
+        # contribution. The old path could return [finite, zero, ...]
+        # while SDPA and its projections produced NaN parameter gradients.
+        cfg = deepcopy(DEFAULT_CONFIG["model"]["encoder"]["block"]["global_attention"])
+        cfg.update(head_dim=1, qkv_bias=True, spatial_bias=False,
+                   dropout=0.0, projection_dropout=0.0)
+        for amp in (False, True):
+            for chunk in (1, 4):
+                with self.subTest(amp=amp, chunk=chunk):
+                    module = SpatialAttention(1, 1, 1, cfg).eval()
+                    with torch.no_grad():
+                        module.q.weight.fill_(1.)
+                        module.q.bias.fill_(2e38)
+                        module.k.weight.fill_(2.)
+                        module.k.bias.zero_()
+                        module.v.weight.fill_(1.)
+                        module.v.bias.zero_()
+                        module.out.weight.fill_(1.)
+                        module.out.bias.fill_(.125)
+                    ref = deepcopy(module)
+                    q = torch.tensor([[[-2e38], [float("nan")]],
+                                      [[2e38], [float("inf")]]], requires_grad=True)
+                    k = torch.tensor([[[1.], [2.], [float("nan")]],
+                                      [[float("inf")], [float("nan")], [0.]]],
+                                     requires_grad=True)
+                    qm = torch.tensor([[True, False], [True, True]])
+                    km = torch.tensor([[True, True, False], [False, False, False]])
+                    qr = q[:1, :1].detach().clone().requires_grad_()
+                    kr = k[:1, :2].detach().clone().requires_grad_()
+                    with torch.autocast("cpu", dtype=torch.bfloat16, enabled=amp):
+                        kv = module.project_kv(k, km)
+                        y = module.attend_projected(q, None, qm, None, km, kv,
+                                                    query_chunk=chunk)
+                        yr = ref(qr, None, qm[:1, :1], kr, None, km[:1, :2],
+                                 query_chunk=chunk)
+                    torch.testing.assert_close(y[:1, :1], yr)
+                    self.assertTrue((y[0, 1] == 0).all() and (y[1] == 0).all())
+                    # A nonzero upstream gradient on ignored outputs is
+                    # still zeroed; do not hide failures using a loss mask.
+                    y.float().sum().backward()
+                    yr.float().sum().backward()
+                    for actual, expected in zip(module.parameters(), ref.parameters()):
+                        self.assertTrue(torch.isfinite(actual.grad).all())
+                        torch.testing.assert_close(actual.grad, expected.grad,
+                                                   rtol=.02 if amp else 2e-5, atol=1e-6)
+                    for full, part, valid in ((q, qr, qm & km.any(-1)[:, None]),
+                                               (k, kr, km)):
+                        self.assertTrue(torch.isfinite(full.grad).all())
+                        torch.testing.assert_close(full.grad[valid], part.grad.flatten(0, 1),
+                                                   rtol=.02 if amp else 2e-5, atol=1e-6)
+                        self.assertTrue((full.grad[~valid] == 0).all())
+
+    def test_spatial_bias_ignored_hidden_rows_match_removed_edges(self):
+        # All real pairs have a large finite delta cancelling the first
+        # affine bias. A rejected pair has zero geometry but would run
+        # 2e38 through the second affine/activation, overflowing.
+        torch.manual_seed(49)
+        cfg = deepcopy(DEFAULT_CONFIG["model"]["encoder"]["block"]["global_attention"])
+        cfg.update(head_dim=1, spatial_bias=True, bias_hidden_dims=[1, 1],
+                   dropout=0.0, projection_dropout=0.0)
+        module = SpatialAttention(1, 1, 1, cfg).eval()
+        with torch.no_grad():
+            module.bias.first.weight.zero_()
+            module.bias.first.weight[0, 0] = 1.
+            module.bias.first.bias.fill_(2e38)
+            module.bias.linears[1].weight.fill_(2.)
+            module.bias.linears[1].bias.zero_()
+            module.bias.last.weight.fill_(1.)
+            module.bias.last.bias.zero_()
+        ref = deepcopy(module)
+        q = torch.tensor([[[float("nan")], [.2]], [[.3], [.4]]], requires_grad=True)
+        k = torch.tensor([[[float("inf")], [.5], [1.]], [[.2], [.3], [.4]]],
+                         requires_grad=True)
+        qp = torch.tensor([[[float("nan"), 0., 0.], [-2e38, 0., 0.]],
+                           [[2e38, 0., 0.], [3e38, 0., 0.]]], requires_grad=True)
+        kp = torch.tensor([[[float("nan"), 0., 0.], [0., 0., 0.], [0., 0., 0.]],
+                           [[float("nan"), 0., 0.]] * 3], requires_grad=True)
+        qm = torch.tensor([[False, True], [True, True]])
+        km = torch.tensor([[False, True, True], [False, False, False]])
+        qr, qpr, kr, kpr = [x.detach().clone().requires_grad_() for x in
+                            (q[:1, 1:], qp[:1, 1:], k[:1, 1:], kp[:1, 1:])]
+        y = module(q, qp, qm, k, kp, km, query_chunk=1)
+        yr = ref(qr, qpr, qm[:1, 1:], kr, kpr, km[:1, 1:], query_chunk=2)
+        torch.testing.assert_close(y[:1, 1:], yr)
+        y.sum().backward()
+        yr.sum().backward()
+        for a, b in zip(module.parameters(), ref.parameters()):
+            self.assertTrue(torch.isfinite(a.grad).all())
+            torch.testing.assert_close(a.grad, b.grad, rtol=2e-5, atol=2e-6)
+        active = qm & km.any(-1)[:, None]
+        for a, b, valid in ((q, qr, active), (qp, qpr, active),
+                            (k, kr, km), (kp, kpr, km)):
+            self.assertTrue(torch.isfinite(a.grad).all())
+            torch.testing.assert_close(a.grad[valid], b.grad.flatten(0, 1),
+                                       rtol=2e-5, atol=2e-6)
+            self.assertTrue((a.grad[~valid] == 0).all())
+        self.assertTrue((y[~active] == 0).all())
+        self.assertGreater(kp.grad[0, 1:].abs().sum().item(), 0.)
+
+    def test_no_bias_and_bf16(self):
+        cfg = deepcopy(DEFAULT_CONFIG["model"]["structure_encoder"]["attention"])
+        cfg["spatial_bias"] = False
+        cfg["dropout"] = .7
+        module = SpatialAttention(8, 6, 2, cfg).eval()
+        q = torch.randn(2, 3, 8, requires_grad=True)
+        k = torch.randn(2, 4, 6, requires_grad=True)
+        qm = torch.tensor([[1,0,1],[1,1,1]], dtype=torch.bool)
+        km = torch.tensor([[1,0,1,0],[0,0,0,0]], dtype=torch.bool)
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            y = module(q, None, qm, k, None, km, query_chunk=1)
+            z = module(q, None, qm, k, None, km, query_chunk=4)
+        torch.testing.assert_close(y, z, atol=.008, rtol=.02)
+        self.assertEqual(y.dtype, torch.bfloat16)
+        self.assertTrue((y[1] == 0).all() and (y[0,1] == 0).all())
+        y.float().square().sum().backward()
+        self.assertTrue(torch.isfinite(q.grad).all() and torch.isfinite(k.grad).all())
+
+
+class TestGeometryEMA(unittest.TestCase):
+    @staticmethod
+    def _zero_depth_ema(width, groups, shared, scale, biases):
+        cfg = deepcopy(DEFAULT_CONFIG["model"]["encoder"]["block"]["geometry_ema"])
+        cfg.update(enabled=True, geometry_conv_layers=0, pointwise_hidden_dims=[],
+                   share_group_weights=shared, gate_scale_init=scale,
+                   gate_bias_init=0.)
+        module = GeometryEMA(width, groups, cfg, lambda _: None)
+        with torch.no_grad():
+            for layer in module.pointwise:
+                layer.last.weight.zero_()
+                layer.last.bias.copy_(biases)
+            module.out.weight.copy_(torch.eye(width))
+            module.out.bias.zero_()
+        return module
+
+    def test_tiny_channel_scores_retain_gate_scale_gradient(self):
+        from torch.utils.checkpoint import checkpoint
+
+        # Both pooled distributions are genuine learned-channel softmaxes.
+        # A has alternating normal-scale +/-1 channels, B has tiny equal
+        # channels. A dot b_pool cancels exactly; every B*a_pool product
+        # rounds to zero in the old formula, despite a representable score.
+        width = 128
+        tiny = 2. ** -145
+        scale = 2. ** 127
+        a = torch.tensor([1., -1.] * (width // 2))
+        mask = torch.tensor([[True, False], [False, False]])
+        for shared in (True, False):
+            for amp in ("fp32", "bf16"):
+                for recompute in (False, True):
+                    with self.subTest(shared=shared, amp=amp, checkpoint=recompute):
+                        module = self._zero_depth_ema(width * 2, 2, shared, scale, a)
+                        x = torch.full((2, 2, width * 2), float("nan"))
+                        x[0, 0, :width] = tiny
+                        x[0, 0, width:] = -tiny
+                        x.requires_grad_()
+                        def run(values):
+                            return module(values, mask, None, message_chunk=1)
+                        with torch.autocast("cpu", dtype=torch.bfloat16,
+                                            enabled=amp == "bf16"):
+                            y = (checkpoint(run, x, use_reentrant=False)
+                                 if recompute else run(x))
+                        # Analytic reference uses the original formula with
+                        # actual FP32 values; no production reduction helper.
+                        aa = a.double()
+                        bb = torch.stack((torch.full((width,), tiny, dtype=torch.float64),
+                                          torch.full((width,), -tiny, dtype=torch.float64)))
+                        score = (bb * aa.softmax(-1)).sum(-1) + (
+                            aa * bb.softmax(-1)).sum(-1)
+                        gate = (scale * score).sigmoid()
+                        expected = ((1 - gate[:, None]) * aa +
+                                    gate[:, None] * bb).reshape(-1).to(y.dtype)
+                        torch.testing.assert_close(y[0, 0], expected, rtol=0, atol=0)
+                        self.assertTrue((y[~mask] == 0).all())
+                        (y[0, 0, 0].float() + y[0, 0, width].float()).backward()
+                        expected_grad = ((bb[:, 0] - aa[0]) * gate *
+                                         (1 - gate) * score).float()
+                        self.assertTrue((expected_grad != 0).all())
+                        torch.testing.assert_close(module.gate_scale.grad, expected_grad,
+                                                   rtol=0, atol=0)
+                        self.assertTrue(torch.isfinite(x.grad).all())
+                        self.assertTrue((x.grad[~mask] == 0).all())
+                        self.assertTrue(all(p.grad is not None and torch.isfinite(p.grad).all()
+                                            for p in module.parameters()))
+                        with torch.no_grad(), torch.autocast("cpu", dtype=torch.bfloat16,
+                                                            enabled=amp == "bf16"):
+                            torch.testing.assert_close(run(x), y, rtol=0, atol=0)
+
+    def test_two_branch_tiny_fusion_keeps_actual_feature(self):
+        from torch.utils.checkpoint import checkpoint
+
+        # At gate=1/2 both products independently round to zero for a
+        # minimum subnormal; the convex combination of identical branches
+        # must still equal that stored feature, with the original VJP.
+        t = 2. ** -149
+        a = torch.tensor([t, -t])
+        mask = torch.tensor([[True, False], [False, False]])
+        for shared in (True, False):
+            for recompute in (False, True):
+                with self.subTest(shared=shared, checkpoint=recompute):
+                    module = self._zero_depth_ema(4, 2, shared, 0., a)
+                    x = torch.full((2, 2, 4), float("nan"))
+                    x[0, 0] = a.repeat(2)
+                    x.requires_grad_()
+                    def run(values):
+                        return module(values, mask, None, message_chunk=1)
+                    y = (checkpoint(run, x, use_reentrant=False)
+                         if recompute else run(x))
+                    expected = x.detach().masked_fill(~mask[..., None], 0.)
+                    torch.testing.assert_close(y, expected, rtol=0, atol=0)
+                    y.sum().backward()
+                    torch.testing.assert_close(x.grad, torch.full_like(x, .5).masked_fill(
+                        ~mask[..., None], 0.), rtol=0, atol=0)
+                    self.assertTrue((module.gate_bias.grad == 0).all())
+                    self.assertTrue((module.gate_scale.grad == 0).all())
+                    for layer in module.pointwise:
+                        torch.testing.assert_close(layer.last.bias.grad,
+                                                   torch.full_like(a, 1. if shared else .5),
+                                                   rtol=0, atol=0)
+                    with torch.no_grad():
+                        torch.testing.assert_close(run(x), expected, rtol=0, atol=0)
+
+    def test_saturated_geometry_ema_gate(self):
+        cfg = deepcopy(DEFAULT_CONFIG["model"]["encoder"]["block"]["geometry_ema"])
+        cfg.update(enabled=True, geometry_conv_layers=0, pointwise_hidden_dims=[],
+                   gate_scale_init=0., gate_bias_init=20.)
+        for shared in (True,False):
+            with self.subTest(shared=shared):
+                cfg["share_group_weights"] = shared
+                module = GeometryEMA(4,2,cfg,lambda _: self.fail("unexpected GC"))
+                with torch.no_grad():
+                    for layer in module.pointwise:
+                        layer.last.weight.zero_()
+                        layer.last.bias.fill_(.5)
+                    module.out.weight.copy_(torch.eye(4))
+                    module.out.bias.zero_()
+                    module.gate_bias[1] = -20.
+                x = torch.tensor([[[2.,3.,4.,5.],[9.,9.,9.,9.],[6.,7.,8.,9.]]],
+                                 requires_grad=True)
+                mask = torch.tensor([[True,False,True]])
+                y = module(x,mask,None,message_chunk=2)
+                bias = module.gate_bias.detach().double().requires_grad_()
+                g = bias.sigmoid().repeat_interleave(2)
+                expected = ((1-g)*.5 + g*x.detach().double()).masked_fill(
+                    ~mask[...,None],0)
+                expected.sum().backward()
+                torch.testing.assert_close(y,expected.float(),rtol=2e-6,atol=0)
+                y.sum().backward()
+                torch.testing.assert_close(module.gate_bias.grad,bias.grad.float(),
+                                           rtol=3e-6,atol=0)
+                self.assertGreater(module.gate_bias.grad[0].item(),0.)
+                self.assertTrue((x.grad[~mask]==0).all())
+
+    def test_gate_formula_zero_layers_and_disabled(self):
+        cfg = deepcopy(DEFAULT_CONFIG["model"]["encoder"]["block"]["geometry_ema"])
+        cfg.update(geometry_conv_layers=0, gate_scale_init=.7, gate_bias_init=-.3)
+        def forbidden(_):
+            raise AssertionError("zero-depth EMA constructed GC")
+        for shared in (True, False):
+            cfg["share_group_weights"] = shared
+            module = GeometryEMA(6, 2, cfg, forbidden)
+            x = torch.randn(2,5,6, requires_grad=True)
+            mask = torch.tensor([[1,1,0,1,0],[0,0,0,0,0]], dtype=torch.bool)
+            actual = module(x, mask, None, message_chunk=2)
+            expected = torch.zeros_like(actual)
+            banks = []
+            for g in range(2):
+                b = x[0,mask[0],g*3:(g+1)*3]
+                a = module.pointwise[0 if shared else g](b)
+                ag, bg = a.mean(0).softmax(0), b.mean(0).softmax(0)
+                gate = torch.sigmoid(module.gate_scale[g]*(b @ ag + a @ bg) + module.gate_bias[g])
+                banks.append((1-gate[:,None])*a + gate[:,None]*b)
+            expected[0,mask[0]] = module.out(torch.cat(banks,-1))
+            torch.testing.assert_close(actual, expected)
+            params = (x, *module.parameters())
+            reference_grads = torch.autograd.grad(expected.square().sum(), params)
+            actual.square().sum().backward()
+            for param, reference in zip(params, reference_grads):
+                torch.testing.assert_close(param.grad, reference, rtol=3e-5, atol=3e-6)
+            self.assertTrue(torch.isfinite(x.grad).all())
+            self.assertTrue((x.grad[~mask] == 0).all())
+            self.assertIsNotNone(module.gate_scale.grad)
+        cfg["enabled"] = False
+        disabled = GeometryEMA(6,2,cfg,forbidden)
+        self.assertIs(disabled(x,mask,None,message_chunk=1), x)
+        self.assertEqual(sum(p.numel() for p in disabled.parameters()),0)
+
+    def test_shared_and_independent_gc(self):
+        cfg = deepcopy(DEFAULT_CONFIG["model"]["encoder"]["block"]["geometry_ema"])
+        gc = deepcopy(DEFAULT_CONFIG["model"]["gc"])
+        cfg.update(geometry_conv_layers=2, share_group_weights=True)
+        factory = lambda width: GeometryConvolution(width,width,[2,3],gc)
+        shared = GeometryEMA(8,2,cfg,factory)
+        cfg["share_group_weights"] = False
+        independent = GeometryEMA(8,2,cfg,factory)
+        for i in range(2):
+            independent.pointwise[i].load_state_dict(shared.pointwise[0].state_dict())
+            independent.geometry[i].load_state_dict(shared.geometry[0].state_dict())
+        independent.out.load_state_dict(shared.out.state_dict())
+        with torch.no_grad():
+            independent.gate_scale.copy_(shared.gate_scale)
+            independent.gate_bias.copy_(shared.gate_bias)
+        points = torch.randn(1,4,3)
+        mask = torch.tensor([[1,1,1,0]],dtype=torch.bool)
+        geometry = Neighborhood.same_set(points,mask,max_neighbors=3,query_chunk=2)
+        x = torch.randn(1,4,8,requires_grad=True)
+        a = shared(x,mask,geometry,message_chunk=1)
+        b = independent(x,mask,geometry,message_chunk=4)
+        torch.testing.assert_close(a,b,rtol=2e-5,atol=2e-6)
+        a.square().sum().backward(retain_graph=True)
+        grad = x.grad.clone()
+        x.grad = None
+        b.square().sum().backward()
+        torch.testing.assert_close(x.grad,grad,rtol=2e-4,atol=2e-6)
+        for p, p0, p1 in zip(shared.geometry[0].parameters(),
+                              independent.geometry[0].parameters(), independent.geometry[1].parameters()):
+            self.assertIsNot(p0,p1)
+            torch.testing.assert_close(p.grad,p0.grad+p1.grad,rtol=3e-4,atol=3e-6)
+
+    def test_continuous_reference_gradient(self):
+        cfg = deepcopy(DEFAULT_CONFIG["model"]["structure_encoder"]["geometry_ema"])
+        gc = DEFAULT_CONFIG["model"]["gc"]
+        module = GeometryEMA(8,2,cfg,lambda w: ContinuousGeometryConvolution(w,w,[.2,.6],gc,[5]))
+        u = torch.randn(1,4,3,requires_grad=True)
+        x = torch.randn(1,4,8,requires_grad=True)
+        mask = torch.ones(1,4,dtype=torch.bool)
+        y = module(x,mask,ContinuousGeometry(u),message_chunk=2)
+        y.square().sum().backward()
+        self.assertTrue(torch.isfinite(u.grad).all())
+        self.assertGreater(u.grad.abs().sum().item(),0)
+
+
+class TestObservationPaddingIsolation(unittest.TestCase):
+    """Discarded rows must not poison otherwise finite real-token gradients."""
+
+    @staticmethod
+    def _large_ignored_hidden(mlp):
+        # A real row with first feature +1 makes this hidden branch inactive.
+        # An ignored zero row instead produces 2e38, then an overflowing
+        # second affine. Other hidden channels still exercise learned gates.
+        with torch.no_grad():
+            mlp.first.weight[0].zero_()
+            mlp.first.weight[0, 0] = -3e38
+            mlp.first.bias[0] = 2e38
+            mlp.linears[1].weight[:, 0] = 2.
+
+    def _compare(self, module, run, features, mask):
+        reference = deepcopy(module)
+        real = features[0, mask[0]].detach().unsqueeze(0).clone().requires_grad_()
+        actual = run(module, features, mask)
+        expected = run(reference, real, torch.ones_like(real[..., 0], dtype=torch.bool))
+        self.assertTrue((actual[~mask] == 0).all())
+        self.assertTrue(torch.isfinite(actual).all())
+        torch.testing.assert_close(actual[0, mask[0]], expected[0])
+        weight = torch.linspace(.25, 1., actual.shape[-1])
+        (actual * weight).sum().backward()
+        (expected * weight).sum().backward()
+        self.assertTrue(torch.isfinite(features.grad).all())
+        torch.testing.assert_close(features.grad[0, mask[0]], real.grad[0],
+                                   rtol=3e-4, atol=3e-6)
+        self.assertTrue((features.grad[~mask] == 0).all())
+        for (name, p), (_, q) in zip(module.named_parameters(), reference.named_parameters()):
+            with self.subTest(parameter=name):
+                self.assertIsNotNone(p.grad)
+                self.assertIsNotNone(q.grad)
+                self.assertTrue(torch.isfinite(p.grad).all())
+                torch.testing.assert_close(p.grad, q.grad, rtol=3e-4, atol=3e-6)
+
+    @staticmethod
+    def _features(dim):
+        # Non-prefix padding and an entirely empty sample.
+        mask = torch.tensor([[False, True, False], [False, False, False]])
+        x = torch.full((2, 3, dim), float("nan"))
+        x[..., 1::2] = float("inf")
+        x[0, 1] = torch.tensor([1., -1.] * (dim // 2))
+        return x.requires_grad_(), mask
+
+    def test_grc_ffn_and_local_global_gate_ignored_rows(self):
+        from rgformer.config import effective_encoder_stage
+        cfg = load_training_config(ROOT / "configs/smoke.yaml")
+        for branch in ("ffn", "local", "global"):
+            with self.subTest(branch=branch):
+                torch.manual_seed(125)
+                c = effective_encoder_stage(cfg["model"], 0)
+                c.update(local_conv_layers=0, attention_pre_conv_layers=0,
+                         attention_post_conv_layers=0, neighbors=[1], dropout=0.)
+                c["channel_attention"]["enabled"] = branch == "local"
+                c["geometry_ema"]["enabled"] = False
+                c["global_attention"]["enabled"] = branch == "global"
+                c["local_gate"].update(enabled=True, hidden_dims=[2,2])
+                c["global_gate"].update(enabled=True, hidden_dims=[2,2])
+                c["ffn"].update(hidden_dim=2, dropout=0.)
+                module = GRCBlock(c, 0.).eval()
+                if branch == "ffn":
+                    with torch.no_grad():
+                        module.ffn.gate.weight[0].zero_()
+                        module.ffn.gate.weight[0,0] = -2e20
+                        module.ffn.gate.bias[0] = 1e20
+                        module.ffn.value.weight[0].zero_()
+                        module.ffn.value.bias[0] = 1e20
+                elif branch == "local":
+                    self._large_ignored_hidden(module.local_gate)
+                else:
+                    self._large_ignored_hidden(module.global_gate.mlp)
+
+                def run(m, x, mask):
+                    xyz = torch.zeros((*mask.shape, 3))
+                    geometry = (Neighborhood.same_set(xyz, mask, max_neighbors=1,
+                                                       query_chunk=2)
+                                if branch == "local" else None)
+                    return m(x, xyz, mask, geometry, 2, 2)
+
+                self._compare(module, run, *self._features(c["channels"]))
+
+    def test_mlp_ca_and_geometry_ema_ignored_hidden_rows(self):
+        from rgformer.components import ChannelAttention
+        base = DEFAULT_CONFIG["model"]["encoder"]["block"]
+        torch.manual_seed(126)
+        ca_cfg = deepcopy(base["channel_attention"])
+        ca_cfg.update(enabled=True, type="mlp", hidden_dims=[2,2])
+        ca = ChannelAttention(4, ca_cfg).eval()
+        self._large_ignored_hidden(ca.mlp)
+        self._compare(ca, lambda m,x,mask: m(x,mask), *self._features(4))
+        for shared in (True, False):
+            with self.subTest(shared=shared):
+                ema_cfg = deepcopy(base["geometry_ema"])
+                ema_cfg.update(enabled=True, geometry_conv_layers=0,
+                               pointwise_hidden_dims=[2,2], share_group_weights=shared)
+                module = GeometryEMA(4, 2, ema_cfg, lambda _: self.fail("unexpected GC")).eval()
+                for mlp in module.pointwise:
+                    self._large_ignored_hidden(mlp)
+                self._compare(module, lambda m,x,mask: m(x,mask,None,message_chunk=2),
+                              *self._features(4))
+
+
+class TestObservationHierarchy(unittest.TestCase):
+    def test_saturated_grc_local_residual_gate(self):
+        from rgformer.config import effective_encoder_stage
+        cfg = effective_encoder_stage(self.model,0)
+        cfg.update(local_conv_layers=0, neighbors=[1], dropout=0.)
+        cfg["channel_attention"].update(enabled=True,type="eca")
+        cfg["geometry_ema"]["enabled"] = False
+        cfg["global_attention"]["enabled"] = False
+        cfg["local_gate"].update(enabled=True,hidden_dims=[],bias_init=20.)
+        module = GRCBlock(cfg,0.).eval()
+        with torch.no_grad():
+            module.local_gate.last.weight.zero_()
+            module.ffn_scale.weight.zero_()
+        dim = cfg["channels"]
+        x = torch.arange(dim,dtype=torch.float32)[None,None].repeat(1,3,1)
+        x.requires_grad_()
+        mask = torch.tensor([[True,False,True]])
+        xyz = torch.zeros(1,3,3)
+        geometry = Neighborhood.same_set(xyz,mask,max_neighbors=1,query_chunk=1)
+        y = module(x,xyz,mask,geometry,1,1)
+        weights = torch.linspace(-.5,1.,dim)
+        with torch.no_grad():
+            normalized = module.local_norm(x).masked_fill(~mask[...,None],0)
+            update = module.ca(normalized,mask) * module.local_scale.weight
+        bias = module.local_gate.last.bias.detach().double().requires_grad_()
+        expected = x.detach().double().masked_fill(~mask[...,None],0) + update.double()*bias.sigmoid()
+        (expected*weights.double()).sum().backward()
+        torch.testing.assert_close(y,expected.float(),rtol=2e-6,atol=2e-7)
+        (y*weights).sum().backward()
+        torch.testing.assert_close(module.local_gate.last.bias.grad,bias.grad.float(),
+                                   rtol=3e-6,atol=0)
+        self.assertGreater(module.local_gate.last.bias.grad.abs().item(),0.)
+        self.assertTrue((x.grad[~mask]==0).all())
+
+    def setUp(self):
+        torch.manual_seed(19)
+        self.cfg = load_training_config(ROOT/"configs/smoke.yaml")
+        self.model = self.cfg["model"]
+        self.compute = self.cfg["compute"]
+        self.xyz = torch.randn(2,20,3)
+        self.mask = torch.arange(20)[None] < torch.tensor([[20],[3]])
+        self.xyz[1,3:] = float("nan")  # padding is not input data
+
+    def forward(self, stem, encoder, **kw):
+        return encode_observation_levels(stem,encoder,self.xyz,self.mask,
+                                          sampling_seed=42,grid_resolution=32,
+                                          compute=self.compute,**kw)
+
+    def test_max_k_source_identity_and_fixed_capacity(self):
+        stages = self.model["encoder"]["stages"]
+        stages[0]["geometry_ema"] = {"neighbors":[11,19]}
+        # Add another equal-capacity stage with a larger K; no new KNN.
+        stages.insert(1,dict(tokens=16,channels=40,depth=1,neighbors=[23],heads=5))
+        stages[2]["transition_conv_layers"] = 2
+        self.model["encoder"]["drop_path_max"] = .2
+        model,_ = resolve_model_config(self.model,self.cfg["geometry"])
+        stem, encoder = Stem(model).eval(), Encoder(model).eval()
+        self.assertEqual(encoder.stem_max_neighbors,23)
+        self.assertEqual(encoder.stage_max_neighbors[:2],(23,23))
+        self.assertEqual([b.drop_path.probability for s in encoder.stages for b in s.blocks],
+                         [0.,.2/3,.4/3,.2])
+        before = torch.random.get_rng_state().clone()
+        with patch.object(Neighborhood,"__init__",autospec=True,side_effect=Neighborhood.__init__) as init:
+            levels = self.forward(stem,encoder)
+        # Stem cross + shared same set; two reducing stages each cross + same.
+        self.assertEqual(init.call_count,6)
+        self.assertEqual([tuple(t.features.shape) for t in levels],
+                         [(2,16,32),(2,16,40),(2,8,48),(2,4,64)])
+        self.assertIs(levels[0].xyz,levels[1].xyz)
+        self.assertIs(levels[0].mask,levels[1].mask)
+        for t in levels:
+            self.assertTrue(torch.isfinite(t.features).all())
+            self.assertTrue((t.features[~t.mask]==0).all())
+            for b in range(2):
+                torch.testing.assert_close(t.xyz[b,t.mask[b]],
+                                           self.xyz[b,t.input_indices[b,t.mask[b]]])
+            self.assertEqual(int(t.mask[1].sum()),3)
+        self.assertTrue(torch.equal(before,torch.random.get_rng_state()))
+        self.assertFalse(set(map(id,stem.parameters())) & set(map(id,encoder.parameters())))
+
+    def test_disabled_and_gate_only(self):
+        from rgformer.config import effective_encoder_stage
+        cfg = effective_encoder_stage(self.model,0)
+        cfg["local_conv_layers"] = 0
+        cfg["geometry_ema"]["enabled"] = False
+        cfg["global_attention"]["enabled"] = False
+        cfg["channel_attention"]["enabled"] = False
+        x = torch.randn(1,4,32)
+        xyz = torch.randn(1,4,3)
+        mask = torch.tensor([[1,1,1,0]],dtype=torch.bool)
+        b = GRCBlock(cfg,0).eval()
+        out = b(x,xyz,mask,None,2,2)
+        safe = x.masked_fill(~mask[...,None],0)
+        torch.testing.assert_close(out,(safe+b.ffn_scale(b.ffn(b.ffn_norm(safe)))).masked_fill(~mask[...,None],0))
+        self.assertFalse(hasattr(b,"local_norm"))
+        self.assertFalse(hasattr(b,"attention"))
+        cfg["channel_attention"]["enabled"] = True
+        b = GRCBlock(cfg,0).eval()
+        geometry = Neighborhood.same_set(xyz,mask,max_neighbors=max(cfg["neighbors"]),query_chunk=2)
+        self.assertEqual(len(b.local_gc),0)
+        out = b(x,xyz,mask,geometry,2,2)
+        out.square().sum().backward()
+        self.assertIsNotNone(b.local_gate.first.weight.grad)
+
+    def test_checkpoint_and_runtime_chunks(self):
+        self.model["encoder"]["block"]["dropout"] = .1
+        self.model["encoder"]["drop_path_max"] = .1
+        stem, encoder = Stem(self.model), Encoder(self.model)
+        stem2, encoder2 = deepcopy(stem), deepcopy(encoder)
+        torch.manual_seed(91)
+        levels = self.forward(stem,encoder)
+        loss = sum(t.features.square().mean() for t in levels)
+        loss.backward()
+        torch.manual_seed(91)
+        other = self.forward(stem2,encoder2,use_checkpoint=True)
+        sum(t.features.square().mean() for t in other).backward()
+        for a,b in zip(levels,other):
+            torch.testing.assert_close(a.features,b.features)
+        for p,q in zip(list(stem.parameters())+list(encoder.parameters()),
+                       list(stem2.parameters())+list(encoder2.parameters())):
+            self.assertEqual(p.grad is None,q.grad is None)
+            if p.grad is not None:
+                self.assertTrue(torch.isfinite(p.grad).all())
+                torch.testing.assert_close(p.grad,q.grad,rtol=3e-4,atol=5e-6)
+        stem.eval();encoder.eval()
+        with torch.no_grad():
+            base = self.forward(stem,encoder)
+            self.compute = dict(self.compute,geometry_message_chunk=3,attention_query_chunk=5,knn_query_chunk=4)
+            changed = self.forward(stem,encoder)
+        for a,b in zip(base,changed):
+            torch.testing.assert_close(a.features,b.features,rtol=2e-5,atol=5e-6)
+
+    def _bf16(self, device):
+        self.xyz, self.mask = self.xyz.to(device), self.mask.to(device)
+        stem, encoder = Stem(self.model).to(device), Encoder(self.model).to(device)
+        with torch.autocast(device,dtype=torch.bfloat16):
+            levels = self.forward(stem,encoder,use_checkpoint=True)
+        loss = sum(t.features.float().square().mean() for t in levels)
+        loss.backward()
+        for p in list(stem.parameters()) + list(encoder.parameters()):
+            if p.grad is not None:
+                self.assertTrue(torch.isfinite(p.grad).all())
+        self.assertTrue(torch.isfinite(levels[-1].features).all())
+        self.assertGreater(stem.input_projection.weight.grad.abs().sum().item(),0)
+
+    def test_cpu_bf16(self):
+        self._bf16("cpu")
+
+    @unittest.skipUnless(torch.cuda.is_available() and torch.cuda.is_bf16_supported(),
+                         "target CUDA BF16 device unavailable")
+    def test_cuda_bf16(self):
+        self._bf16("cuda")

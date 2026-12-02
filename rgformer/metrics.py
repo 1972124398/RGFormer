@@ -1,0 +1,791 @@
+"""Shared CPU float64 geometry evaluation (DESIGN §7.1–7.3).
+
+The only inputs to scoring are normalized plate parameters and evaluation
+rules. No scan, training thickness scale, correspondence, or geometry repair.
+All midpoint and material integrals retain source plate order and area/volume
+weights. Bounded temporary pair blocks do not alter the mathematical rule.
+"""
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+import math
+from pathlib import Path
+
+import numpy as np
+
+from .config import load_json_evaluation_config
+from .data import derive_seed, read_geometry_json
+from .export import (JSON_EVALUATION_FILENAMES, prepare_result_directory,
+                     write_json_result, write_plate_ply)
+from .geometry import Plate
+
+
+class GeometryEvaluationError(ValueError):
+    """Geometry cannot be scored with finite, valid float64 arithmetic."""
+
+
+@dataclass(frozen=True)
+class GeometryChunks:
+    """Internal resource controls, not evaluation rules or sample limits."""
+    points: int = 1024
+    plates: int = 128
+    corners: int = 512
+
+    def __post_init__(self):
+        for name in ("points", "plates", "corners"):
+            value = getattr(self, name)
+            if type(value) is not int or value < 1:
+                raise ValueError(f"geometry chunk {name} must be a positive integer")
+
+
+_DEFAULT_CHUNKS = GeometryChunks()
+_FIELDS = ("center", "rotation", "extent", "thickness")
+_MIDPLANE_SIGNS = np.array([[-1., -1.], [-1., 1.],
+                            [1., -1.], [1., 1.]], dtype=np.float64)
+
+
+@dataclass(frozen=True)
+class _PlateSet:
+    """CPU evaluation view of the existing four-field Plate contract."""
+    center: np.ndarray
+    rotation: np.ndarray
+    extent: np.ndarray
+    thickness: np.ndarray
+
+    @classmethod
+    def read(cls, parameters: Mapping, *, reference: bool = False):
+        if not isinstance(parameters, Mapping):
+            raise GeometryEvaluationError("expected plate parameter mapping")
+        arrays = []
+        for key, tail in zip(_FIELDS, ((3,), (3, 3), (2,), (1,))):
+            if key not in parameters:
+                raise GeometryEvaluationError(f"missing plate field {key}")
+            # Do not accept GPU tensors or silently evaluate FP32 arrays in
+            # FP32. Prediction conversion and original reference are explicit.
+            v = np.asarray(parameters[key])
+            if v.dtype.kind not in "fiu":
+                raise GeometryEvaluationError(f"{key}: expected real numeric array")
+            v = np.asarray(v, dtype=np.float64)
+            if v.ndim != len(tail) + 1 or v.shape[1:] != tail:
+                raise GeometryEvaluationError(f"{key}: invalid shape {v.shape}")
+            if arrays and len(v) != len(arrays[0]):
+                raise GeometryEvaluationError("inconsistent plate counts")
+            if not np.isfinite(v).all():
+                raise GeometryEvaluationError(f"{key}: non-finite geometry")
+            arrays.append(v)
+        if reference and len(arrays[0]) == 0:
+            raise GeometryEvaluationError("reference plates must be nonempty")
+        if not (np.all(arrays[2] > 0) and np.all(arrays[3] > 0)):
+            raise GeometryEvaluationError("plate dimensions must be positive")
+        # Rotation correctness is the data contract; no projection to SO(3),
+        # filtering, clipping, or canonicalization is performed.
+        return cls(*arrays)
+
+    def __len__(self):
+        return len(self.center)
+
+    @property
+    def sizes(self):
+        return np.concatenate((self.extent, self.thickness), axis=1)
+
+
+def _check_cancelled(cancelled):
+    if cancelled is not None and cancelled():
+        # Fixed evaluation retains the actual EOS and any completed rows.
+        # Cancellation is not a recoverable geometry error or a timeout.
+        raise KeyboardInterrupt("geometry evaluation cancelled")
+
+
+def parameters_from_plates(plates: Sequence[Plate], *,
+                           cancelled=None) -> dict[str, np.ndarray]:
+    """Promote accepted CPU FP32 generation snapshots without reparameterizing.
+
+    The reference must instead come directly from GeometryRecord.parameters.
+    Empty generation has correctly shaped empty float64 fields.
+    """
+    fields = {key: [] for key in _FIELDS}
+    for plate in plates:
+        _check_cancelled(cancelled)
+        plate.validate_shapes()
+        if plate.center.device.type != "cpu" or len(plate.center) != 1:
+            raise ValueError("expected one accepted CPU plate per ADD")
+        for key, value in plate.as_dict().items():
+            fields[key].append(value.detach().numpy().astype(np.float64))
+    return {key: (np.concatenate(fields[key], axis=0) if fields[key]
+                  else np.empty((0, *tail), dtype=np.float64))
+            for key, tail in zip(_FIELDS, ((3,), (3, 3), (2,), (1,)))}
+
+
+def _finite(a, what):
+    if not np.isfinite(a).all():
+        raise GeometryEvaluationError(f"non-finite {what}")
+    return a
+
+
+def _measure_parts(sizes):
+    """Area/volume as float64 mantissa and integer binary exponent.
+
+    Only ratios of measures are needed by DESIGN §7. Multiplying full
+    dimensions first can overflow or underflow even when every required
+    ratio is representable. Each mantissa product has just two or three
+    factors in [0.5, 1); no geometry or coordinate is rescaled.
+    """
+    mantissa, exponent = np.frexp(sizes)
+    product, shift = np.frexp(np.prod(mantissa, axis=1))
+    return product, exponent.sum(axis=1, dtype=np.int64) + shift
+
+
+def _sum_parts(mantissas, exponents):
+    """Sum nonnegative binary-scaled terms without materializing their scale.
+
+    Zero terms do not choose the common exponent. Products of mantissas
+    need not already be normalized (e.g. area times distance sum).
+    """
+    mantissas = np.asarray(mantissas, dtype=np.float64)
+    exponents = np.asarray(exponents, dtype=np.int64)
+    active = mantissas > 0
+    if not np.any(active):
+        return 0.0, 0
+    powers = exponents[active]
+    largest = int(powers.max())
+    total = math.fsum(np.ldexp(mantissas[active], powers - largest))
+    mantissa, shift = math.frexp(total)
+    return mantissa, largest + shift
+
+
+def _measure_sum(parts, values):
+    """Represent sum(measure_i * value_i) without materializing either.
+
+    Keep the exponent of each actual weighted term until the reduction.
+    In particular an area ratio below float64 range may still contribute
+    to a representable mean distance. Absolute sums need not fit in float64.
+    """
+    measure, exponent = parts
+    values = _finite(np.asarray(values, dtype=np.float64), "integral contributions")
+    if np.any(values < 0):
+        raise GeometryEvaluationError("negative integral contribution")
+    factor, shift = np.frexp(values)
+    return _sum_parts(measure * factor, exponent + shift)
+
+
+def _ratio_parts(numerator, denominator):
+    """Represent a ratio of two nonnegative sums with positive denominator."""
+    n, ne = numerator
+    d, de = denominator
+    if d <= 0:
+        raise GeometryEvaluationError("integral denominator must be positive")
+    if not n:
+        return 0.0, 0
+    mantissa, shift = math.frexp(n / d)
+    return mantissa, int(ne) - int(de) + shift
+
+
+def _measure_ratio(numerator, denominator):
+    return math.ldexp(*_ratio_parts(numerator, denominator))
+
+
+def _distance_sum(distances):
+    """Represent one point chunk's sum of finite nonnegative distances.
+
+    Scaling by an exact power of two before summation protects both tiny
+    distances (dividing each by the grid size could erase them) and large
+    distances (their sum need not be representable). No geometry is scaled.
+    """
+    largest = float(distances.max())
+    if largest == 0.0:
+        return 0.0, 0
+    _, power = math.frexp(largest)
+    total = float(np.sum(np.ldexp(distances, -power), dtype=np.float64))
+    mantissa, shift = math.frexp(total)
+    return mantissa, power + shift
+
+
+def _norm3(v):
+    # Hypot avoids unnecessary squared-distance overflow/underflow.
+    return np.hypot(np.hypot(v[..., 0], v[..., 1]), v[..., 2])
+
+
+def _corner_block_diameter(left_centers, left_offsets,
+                           right_centers, right_offsets) -> float:
+    """Original relative-corner narrow phase; neither input is an absolute corner."""
+    try:
+        delta = left_offsets[:, None, :] - right_offsets[None, :, :]
+        delta += left_centers[:, None, :] - right_centers[None, :, :]
+        dist = _finite(_norm3(delta), "reference corner distance")
+    except FloatingPointError as exc:
+        raise GeometryEvaluationError(
+            f"float64 reference diameter arithmetic failed: {exc}") from exc
+    return float(dist.max())
+
+
+def _corner_block_bounds(centers, offsets):
+    """Keep independent center and relative-corner bounds for each block."""
+    return (centers.min(axis=0), centers.max(axis=0),
+            offsets.min(axis=0), offsets.max(axis=0))
+
+
+def _corner_block_upper(left, right):
+    """Upper bounds for the *rounded* narrow-phase distances to right blocks.
+
+    Subtraction and addition in float64 are monotone. Applying the same
+    ordered arithmetic as _corner_block_diameter to the component extrema
+    therefore encloses every rounded delta (including small offsets at a
+    large common center). Do not bound rounded absolute world corners.
+    The two hypot stages are padded upward to guard their rounding; a
+    nonfinite interval or bound is uncertain, never a pruning decision.
+    """
+    c_lo, c_hi, o_lo, o_hi = left
+    rc_lo, rc_hi, ro_lo, ro_hi = right
+    with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+        lower = (o_lo - ro_hi) + (c_lo - rc_hi)
+        upper = (o_hi - ro_lo) + (c_hi - rc_lo)
+        absolute = np.maximum(np.abs(lower), np.abs(upper))
+        # An overflowing intermediate subtraction cannot be hidden by
+        # the following addition (it remains inf or becomes nan).
+        xy = np.hypot(absolute[..., 0], absolute[..., 1])
+        xy = np.nextafter(np.nextafter(xy, np.inf), np.inf)
+        bound = np.hypot(xy, absolute[..., 2])
+        bound = np.nextafter(np.nextafter(bound, np.inf), np.inf)
+    certain = (np.isfinite(lower).all(axis=-1) &
+               np.isfinite(upper).all(axis=-1) & np.isfinite(bound))
+    return np.where(certain, bound, np.inf)
+
+
+def _corner_search_order(centers, offsets):
+    """Group spatially close corners for pruning, not for distance arithmetic.
+
+    Half-scaled, centered keys avoid avoidable overflow and loss of small
+    offsets under a common translation. Key rounding/ties can only affect
+    search efficiency: the paired original center and offset are retained.
+    """
+    with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+        lo, hi = centers.min(axis=0), centers.max(axis=0)
+        anchor = lo * 0.5 + hi * 0.5
+        keys = (centers * 0.5 - anchor * 0.5) + offsets * 0.5
+        # Also scale the span computation so opposing finite keys cannot
+        # overflow when choosing the sort axis.
+        span = keys.max(axis=0) * 0.5 - keys.min(axis=0) * 0.5
+    if not np.isfinite(span).all() or not np.isfinite(keys).all():
+        return np.arange(len(centers))
+    axis = int(np.argmax(span))
+    return np.argsort(keys[:, axis], kind="stable")
+
+
+def _reference_diameter(ref: _PlateSet, chunk: int, cancelled=None) -> float:
+    # Keep the parent center and the relative corner separate. Forming
+    # absolute corners first can collapse a valid small rectangle when
+    # its dimensions are below the spacing of its world coordinates.
+    _check_cancelled(cancelled)
+    uv = ref.extent[:, None, :] * 0.5 * _MIDPLANE_SIGNS[None, :, :]
+    offsets = _finite(np.einsum("nki,nji->nkj", uv, ref.rotation[:, :, :2]),
+                      "reference midplane corner offsets").reshape(-1, 3)
+    centers = np.repeat(ref.center, len(_MIDPLANE_SIGNS), axis=0)
+    _check_cancelled(cancelled)
+    # For a small search, the original direct triangular traversal avoids
+    # sorting and bounding overhead. No data or chunk limit is introduced.
+    prune = len(offsets) > max(2 * chunk, 64)
+    if prune:
+        order = _corner_search_order(centers, offsets)
+        centers, offsets = centers[order], offsets[order]
+        _check_cancelled(cancelled)
+    blocks = [slice(i, i+chunk) for i in range(0, len(offsets), chunk)]
+
+    def exact(a, b):
+        _check_cancelled(cancelled)
+        left, right = blocks[a], blocks[b]
+        return _corner_block_diameter(
+            centers[left], offsets[left], centers[right], offsets[right])
+
+    diameter = 0.0
+    seed = None
+    if prune:
+        # A real opposite-end block pair supplies an initial lower bound,
+        # never an approximate projected/box distance used as the answer.
+        seed = (0, len(blocks)-1)
+        diameter = exact(*seed)
+        bounds = []
+        for sl in blocks:
+            _check_cancelled(cancelled)
+            bounds.append(_corner_block_bounds(centers[sl], offsets[sl]))
+        bounds = np.asarray(bounds, dtype=np.float64)
+
+    for a in range(len(blocks)):
+        _check_cancelled(cancelled)
+        if prune:
+            # One row of block bounds only: O(number of blocks) workspace,
+            # not a global block-pair or corner-pair distance matrix.
+            upper = _corner_block_upper(bounds[a], bounds[a:].transpose(1, 0, 2))
+            _check_cancelled(cancelled)
+            candidates = np.flatnonzero(upper >= diameter)
+            for relative_b in candidates:
+                b = a + int(relative_b)
+                # An earlier candidate may have improved the lower bound.
+                if (a, b) != seed and upper[relative_b] >= diameter:
+                    diameter = max(diameter, exact(a, b))
+        else:
+            for b in range(a, len(blocks)):
+                diameter = max(diameter, exact(a, b))
+    _check_cancelled(cancelled)
+    if not math.isfinite(diameter) or diameter <= 0:
+        raise GeometryEvaluationError("reference diameter must be finite and positive")
+    return diameter
+
+
+def _relative_frame(source_rotation, rotation):
+    """Source-local to target-local row-vector coefficients, R_s^T R_t.
+
+    Both inputs represent orthonormal frames under the geometry contract.
+    Exact shared (or opposite) stored axes have dot product +1 (or -1)
+    and are perpendicular to all other axes of either frame. Exploit that
+    identity, including signed axis permutations, without using a tolerance,
+    fitting/projecting rotations, or treating merely close axes as equal.
+    In particular, a generated FP32 rotation promoted to float64 must not
+    introduce spurious normal offsets when evaluated in its own frame.
+    """
+    relative = np.einsum("wi,bwj->bij", source_rotation, rotation)
+    source_axes = source_rotation.T[None, :, None, :]
+    target_axes = rotation.transpose(0, 2, 1)[:, None, :, :]
+    same = (source_axes == target_axes).all(axis=-1)
+    opposite = (source_axes == -target_axes).all(axis=-1)
+    matches = same | opposite
+    shared = matches.any(axis=1, keepdims=True) | matches.any(axis=2, keepdims=True)
+    exact = same.astype(np.float64) - opposite.astype(np.float64)
+    return np.where(shared, exact, relative)
+
+
+def _local_transform(source_center, source_rotation, center, rotation):
+    """The two unchanged coefficients of the source-to-target transform."""
+    center_local = np.einsum("bi,bij->bj", source_center - center, rotation)
+    relative = _relative_frame(source_rotation, rotation)
+    return center_local, relative
+
+
+def _apply_local_transform(local, center_local, relative):
+    return _finite(np.einsum("pi,bij->pbj", local, relative) + center_local[None],
+                   "local coordinates")
+
+
+def _local_coordinates(source_center, local, source_rotation, center, rotation):
+    """Transform original source-local samples directly to target frames.
+
+    q = (c_source-c_target)^T R_t + local^T R_s^T R_t (row vectors).
+    Do not form absolute world points or round-trip the sample through a
+    world offset: both can erase very thin local dimensions. Keep actual
+    center displacement separate and use the actual relative orientation.
+    No geometry, distances, half-extents or membership tolerances are changed.
+    """
+    return _apply_local_transform(
+        local, *_local_transform(source_center, source_rotation, center, rotation))
+
+
+def _local_abs_lower(center_local, relative, source_half):
+    """Conservative lower bounds on |q| for |p_i| <= source_half_i.
+
+    Outward-round each nonnegative product and addition, including all
+    three associations of a length-three sum, then round |center|-reach
+    downward. This bounds the rounded local transform as well as its
+    exact counterpart. An unrepresentable interval is uncertain: callers
+    must not use it to reject a target.
+    """
+    def add_up(a, b):
+        return np.nextafter(a + b, np.inf)
+
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        products = np.nextafter(
+            np.abs(relative) * source_half[None, :, None], np.inf)
+        a, b, c = products[:, 0], products[:, 1], products[:, 2]
+        reach = np.maximum(
+            np.maximum(add_up(add_up(a, b), c), add_up(add_up(a, c), b)),
+            add_up(add_up(b, c), a))
+        lower = np.nextafter(np.abs(center_local) - reach, -np.inf)
+    certain = np.isfinite(reach).all(axis=1) & np.isfinite(lower).all(axis=1)
+    return lower, certain
+
+
+def _surface_distances(local, center_local, relative, half):
+    """The original finite-rectangle narrow phase, in the target frames."""
+    q = _apply_local_transform(local, center_local, relative)
+    q[:, :, :2] = np.maximum(np.abs(q[:, :, :2]) - half[None, :, :], 0.0)
+    return _finite(_norm3(q), "finite rectangle distance")
+
+
+class _SurfaceDistance:
+    """Per-source exact minimum over finite target rectangles.
+
+    Store only one source's target transforms and conservative bounds.
+    Seed the point-wise upper bounds with one promising real rectangle,
+    then visit all remaining target blocks in their original order.
+    A zero minimum is final; a target whose lower bound is strictly
+    greater than every unresolved upper bound cannot improve any point.
+    """
+
+    def __init__(self, source: _PlateSet, i: int, target: _PlateSet,
+                 plate_chunk: int, cancelled):
+        self.cancelled = cancelled
+        self.blocks = []
+        self.seed = None
+        best_lower = math.inf
+        target_count = len(target)
+        source_half = np.array([source.extent[i, 0] * 0.5,
+                                source.extent[i, 1] * 0.5, 0.0], dtype=np.float64)
+        for first in range(0, target_count, plate_chunk):
+            _check_cancelled(cancelled)
+            sl = slice(first, first + plate_chunk)
+            center_local, relative = _local_transform(
+                source.center[i], source.rotation[i],
+                target.center[sl], target.rotation[sl])
+            _finite(center_local, "local center displacement")
+            _finite(relative, "relative rotation")
+            half = target.extent[sl] * 0.5
+            if target_count == 1:
+                # No competing rectangle: no bounding arithmetic needed.
+                lower = np.zeros(1, dtype=np.float64)
+            else:
+                local_lower, certain = _local_abs_lower(
+                    center_local, relative, source_half)
+                # Each coordinate residual is a lower bound on the
+                # Euclidean distance. Clamp the in-plane lower bounds
+                # before subtracting half extents to avoid spurious
+                # overflow on negative lower bounds. Round down again
+                # for the residual arithmetic; no tolerance is added.
+                with np.errstate(under="ignore"):
+                    residual = np.maximum(
+                        np.maximum(local_lower[:, :2], 0.0) - half, 0.0)
+                    axis_bound = np.maximum(residual.max(axis=1),
+                                            np.maximum(local_lower[:, 2], 0.0))
+                    # One further downward step before comparing against
+                    # the float64 hypot result, including subnormal bounds.
+                    lower = np.nextafter(axis_bound, 0.0)
+                lower = np.where(certain, lower, 0.0)
+            j = int(np.argmin(lower))
+            if lower[j] < best_lower:
+                best_lower = float(lower[j])
+                self.seed = len(self.blocks), j
+            self.blocks.append((center_local, relative, half, lower))
+        if self.seed is None:
+            raise GeometryEvaluationError("target midplanes must be nonempty")
+
+    def nearest(self, local):
+        _check_cancelled(self.cancelled)
+        block_index, j = self.seed
+        center_local, relative, half, _ = self.blocks[block_index]
+        sl = slice(j, j + 1)
+        nearest = _surface_distances(
+            local, center_local[sl], relative[sl], half[sl])[:, 0]
+        # In the common single-target case the seed is the entire set.
+        if len(self.blocks) == 1 and len(half) == 1:
+            _check_cancelled(self.cancelled)
+            return nearest
+        for i, (center_local, relative, half, lower) in enumerate(self.blocks):
+            _check_cancelled(self.cancelled)
+            active = nearest > 0.0
+            if not active.any():
+                break
+            keep = lower <= nearest.max()
+            if i == block_index:
+                # The actual seed distances are already included.
+                keep[j] = False
+            if not keep.any():
+                continue
+            if not keep.all():
+                center_local, relative, half = (
+                    center_local[keep], relative[keep], half[keep])
+            if active.all():
+                distances = _surface_distances(local, center_local, relative, half)
+                np.minimum(nearest, distances.min(axis=1), out=nearest)
+            else:
+                distances = _surface_distances(
+                    local[active], center_local, relative, half)
+                nearest[active] = np.minimum(nearest[active], distances.min(axis=1))
+        return nearest
+
+
+def _surface_direction(source: _PlateSet, target: _PlateSet, *,
+                       g: int, epsilon: float, chunks: GeometryChunks,
+                       cancelled=None):
+    # Each board's own midpoint integral, then source area weighting.
+    # Retain positive measures as mantissa/exponent pairs; a tiny relative
+    # area must not disappear before multiplying by its mean distance.
+    measures = _measure_parts(source.extent)
+    total = _measure_sum(measures, np.ones(len(source), dtype=np.float64))
+    count = g * g
+    hits_by_plate, distance_sums = [], []
+    for i in range(len(source)):
+        hits = 0
+        chunk_sums = []
+        distance = _SurfaceDistance(source, i, target, chunks.plates, cancelled)
+        for start in range(0, count, chunks.points):
+            index = np.arange(start, min(start+chunks.points, count), dtype=np.int64)
+            uv = np.column_stack((index // g, index % g)).astype(np.float64)
+            uv = ((uv + 0.5) / g - 0.5) * source.extent[i]
+            local = np.zeros((len(index), 3), dtype=np.float64)
+            local[:, :2] = uv
+            distances = distance.nearest(local)
+            hits += int(np.count_nonzero(distances <= epsilon))
+            chunk_sums.append(_distance_sum(distances))
+        hits_by_plate.append(hits / count)
+        distance_sums.append(_sum_parts(*zip(*chunk_sums)))
+    coverage = _measure_ratio(_measure_sum(measures, hits_by_plate), total)
+    # Sum(A_i * sum_j d_ij) / (sum(A_i) * g^2), still in binary-scaled
+    # form. Do not round an individual board's average (or a tiny area
+    # contribution) before the directional and normalized reductions.
+    mantissas, powers = zip(*distance_sums)
+    numerator = _sum_parts(measures[0] * np.asarray(mantissas),
+                           measures[1] + np.asarray(powers, dtype=np.int64))
+    count_m, count_e = math.frexp(count)
+    denominator = (total[0] * count_m, total[1] + count_e)
+    return coverage, _ratio_parts(numerator, denominator)
+
+
+def _material_block(source_center, source_rotation, source_half,
+                    center, rotation, half):
+    """Conservative source-box rejection in the actual target local frames.
+
+    Only a strict separation on at least one axis can reject a target:
+    touching boxes remain candidates. No world AABB, tolerance, approximate
+    rotation comparison or change to the narrow-phase test. Reuse the
+    same transform coefficients after candidate compaction.
+    """
+    center_local, relative = _local_transform(
+        source_center, source_rotation, center, rotation)
+    _finite(center_local, "local center displacement")
+    _finite(relative, "relative rotation")
+    lower, certain = _local_abs_lower(center_local, relative, source_half)
+    separated = certain & (lower > half).any(axis=1)
+    keep = ~separated
+    if keep.all():
+        return center_local, relative, half
+    return center_local[keep], relative[keep], half[keep]
+
+
+class _MaterialMembership:
+    """Lazy, per-source candidate blocks for the ordered first-cover integral.
+
+    A block is prepared only if an unresolved sample reaches it, then reused
+    for this source board's remaining point chunks. At most a linear number
+    of target coefficients is retained, never a source×target or point×target
+    global matrix. Preserve the original half-open ranges and plate order.
+    """
+
+    def __init__(self, center, rotation, half, source, plate_chunk, cancelled):
+        self.center = center
+        self.rotation = rotation
+        self.half = half
+        self.source = source
+        self.plate_chunk = plate_chunk
+        self.cancelled = cancelled
+        self.blocks = {}
+
+    def uncovered(self, local, start, stop):
+        """Return source-local samples outside every box in [start, stop)."""
+        remaining = local
+        for first in range(start, stop, self.plate_chunk):
+            _check_cancelled(self.cancelled)
+            if not len(remaining):
+                break
+            end = min(first + self.plate_chunk, stop)
+            key = first, end
+            block = self.blocks.get(key)
+            if block is None:
+                i = self.source
+                block = _material_block(
+                    self.center[i], self.rotation[i], self.half[i],
+                    self.center[first:end], self.rotation[first:end],
+                    self.half[first:end])
+                self.blocks[key] = block
+            center_local, relative, half = block
+            if not len(half):
+                continue
+            q = _apply_local_transform(remaining, center_local, relative)
+            hit = (np.abs(q) <= half[None, :, :]).all(axis=-1).any(axis=1)
+            # Preserve EC-32 point short-circuit: solved points never
+            # enter later blocks, and disjoint blocks need no point copy.
+            if hit.any():
+                remaining = remaining[~hit]
+        return remaining
+
+
+def _volume_integral(pred: _PlateSet, ref: _PlateSet, *, samples: int,
+                     seed: int, chunks: GeometryChunks, cancelled=None) -> float:
+    """Ordered first-cover union and intersection estimates, common points.
+
+    PCG64 is reset once per object; every source board consumes its original
+    K triples in order, including fully covered boards. A source sample
+    belongs to its own local box by construction.
+
+    With prediction boxes first, unique samples of a prediction board are
+    already in the prediction union; only the reference union remains to
+    be queried for intersection. Unique samples of a reference board are
+    outside *all* prediction boxes (otherwise an earlier box covers them),
+    so they can contribute to the union but never to the intersection.
+    This is the original first-cover estimator, not a new integration rule.
+    """
+    center = np.concatenate((pred.center, ref.center), axis=0)
+    rotation = np.concatenate((pred.rotation, ref.rotation), axis=0)
+    sizes = np.concatenate((pred.sizes, ref.sizes), axis=0)
+    half = sizes * 0.5
+    measures = _measure_parts(sizes)
+    rng = np.random.Generator(np.random.PCG64(derive_seed(seed, "eval_integral")))
+    split = len(pred)
+    union_parts, intersection_parts = [], []
+    for i in range(len(center)):
+        union_count = intersection_count = 0
+        membership = _MaterialMembership(center, rotation, half, i,
+                                         chunks.plates, cancelled)
+        for start in range(0, samples, chunks.points):
+            # Even if every point is covered, consume exactly the original
+            # random block. Never skip a source board's RNG draws.
+            _check_cancelled(cancelled)
+            n = min(chunks.points, samples-start)
+            local = (rng.random((n, 3), dtype=np.float64) - 0.5) * sizes[i]
+            unique = membership.uncovered(local, 0, i)
+            union_count += len(unique)
+            if i < split and len(unique):
+                outside_reference = membership.uncovered(unique, split, len(center))
+                intersection_count += len(unique) - len(outside_reference)
+        union_parts.append(union_count / samples)
+        intersection_parts.append(intersection_count / samples)
+    union = _measure_sum(measures, union_parts)
+    intersection = _measure_sum(measures, intersection_parts)
+    if union[0] <= 0:
+        raise GeometryEvaluationError("material union estimate must be finite and positive")
+    _check_cancelled(cancelled)
+    return _measure_ratio(intersection, union)
+
+
+def _validate_rules(rules: Mapping):
+    for key in ("surface_grid_size", "volume_samples_per_plate", "seed"):
+        value = rules[key]
+        if type(value) is not int or value < (0 if key == "seed" else 1):
+            raise ValueError(f"invalid evaluation {key}")
+    ratio = rules["surface_tolerance_ratio"]
+    if (type(ratio) not in (float, int) or not math.isfinite(ratio)
+            or ratio <= 0):
+        raise ValueError("invalid surface_tolerance_ratio")
+    if type(rules["volume_iou"]) is not bool:
+        raise ValueError("volume_iou must be boolean")
+
+
+def failed_geometry_metrics(rules: Mapping, *, status: str) -> dict:
+    """Common zero/null failure record for independent and fixed evaluation.
+
+    Termination and board counts are owned by the caller, not inferred from
+    these metrics. In particular, F=0 does not imply a failed generation.
+    """
+    if status not in ("empty_prediction", "generation_failed", "input_error",
+                      "numerical_error", "resource_error", "runtime_error"):
+        raise ValueError("invalid failed geometry status")
+    result = {
+        "geometry_status": status,
+        "C": 0.0, "Q": 0.0, "F": 0.0,
+        "mean_distance": None, "mean_normalized_distance": None,
+        "reference_diameter": None, "surface_tolerance": None,
+    }
+    if rules["volume_iou"]:
+        result["volume_iou"] = 0.0
+    return result
+
+
+def evaluate_geometry(prediction: Mapping, reference: Mapping, rules: Mapping,
+                      *, termination: str | None = None,
+                      chunks: GeometryChunks = _DEFAULT_CHUNKS,
+                      cancelled=None) -> dict:
+    """Evaluate the same geometry for generated snapshots and independent JSON.
+
+    `termination=None` denotes pure geometry (no EOS assumption).
+    Non-EOS and empty predictions receive zero/null metrics without scoring
+    the partial geometry. A reference diameter is still checked. A geometry
+    numeric failure raises GeometryEvaluationError; the evaluator can record
+    a failed sample while retaining its actual generation termination.
+    """
+    _validate_rules(rules)
+    if cancelled is not None and not callable(cancelled):
+        raise TypeError("cancelled must be callable or None")
+    _check_cancelled(cancelled)
+    if termination is not None and (type(termination) is not str or not termination):
+        raise ValueError("termination must be a nonempty string or None")
+    try:
+        with np.errstate(over="raise", divide="raise", invalid="raise", under="ignore"):
+            pred = _PlateSet.read(prediction)
+            ref = _PlateSet.read(reference, reference=True)
+            diameter = _reference_diameter(ref, chunks.corners, cancelled)
+            epsilon = float(rules["surface_tolerance_ratio"]) * diameter
+            if not math.isfinite(epsilon) or epsilon <= 0:
+                raise GeometryEvaluationError("surface tolerance is not finite and positive")
+            if termination is not None and termination != "eos":
+                result = failed_geometry_metrics(rules, status="generation_failed")
+            elif len(pred) == 0:
+                result = failed_geometry_metrics(rules, status="empty_prediction")
+            else:
+                g = rules["surface_grid_size"]
+                C, d_forward = _surface_direction(
+                    ref, pred, g=g, epsilon=epsilon, chunks=chunks, cancelled=cancelled)
+                Q, d_reverse = _surface_direction(
+                    pred, ref, g=g, epsilon=epsilon, chunks=chunks, cancelled=cancelled)
+                # Stable harmonic mean: C*Q can underflow even when F
+                # is positive and representable. Do not change its rule.
+                lo, hi = min(C, Q), max(C, Q)
+                F = lo * (2.0 / (1.0 + lo / hi)) if hi else 0.0
+                # Average the two represented directional distances before
+                # materializing float64. Normalize the same mathematical
+                # mean independently: it can be representable even when
+                # the unnormalized distance rounds to zero.
+                mean_m, mean_e = _sum_parts(
+                    (d_forward[0], d_reverse[0]), (d_forward[1], d_reverse[1]))
+                mean_parts = (mean_m, mean_e - 1)
+                result = {
+                    "geometry_status": "scored", "C": C, "Q": Q, "F": F,
+                    "mean_distance": math.ldexp(*mean_parts),
+                    "mean_normalized_distance": _measure_ratio(
+                        mean_parts, math.frexp(diameter)),
+                }
+                if rules["volume_iou"]:
+                    result["volume_iou"] = _volume_integral(
+                        pred, ref, samples=rules["volume_samples_per_plate"],
+                        seed=rules["seed"], chunks=chunks, cancelled=cancelled)
+            result.update(reference_diameter=diameter, surface_tolerance=epsilon)
+            for key, value in result.items():
+                if isinstance(value, float) and not math.isfinite(value):
+                    raise GeometryEvaluationError(f"non-finite metric {key}")
+            _check_cancelled(cancelled)
+            return result
+    except (FloatingPointError, OverflowError) as exc:
+        raise GeometryEvaluationError(f"float64 geometry arithmetic failed: {exc}") from exc
+
+
+def run_json_evaluation(*, config: Path, prediction: Path,
+                        reference: Path, output: Path, export_reference: bool = False) -> None:
+    """Independent evaluation, no database, weights, scan, or training config.
+
+    Reference PLY is an explicit optional diagnostic, preserving original
+    float64 geometry; it is never used in scoring.
+    """
+    output = prepare_result_directory(output, JSON_EVALUATION_FILENAMES)
+    rules = load_json_evaluation_config(config)
+    pred = read_geometry_json(prediction, reference=False)
+    ref = read_geometry_json(reference, reference=True)
+    termination = pred.document.get("termination")
+    record = {
+        "prediction": str(Path(prediction).resolve()),
+        "reference": str(Path(reference).resolve()),
+        "generation": pred.document.get("generation"),
+        "termination": termination,
+        "prediction_plate_count": len(pred.parameters["center"]),
+        "reference_plate_count": len(ref.parameters["center"]),
+        "evaluation_rules": rules,
+    }
+    if rules["volume_iou"]:
+        record["eval_integral_seed"] = derive_seed(rules["seed"], "eval_integral")
+    try:
+        record.update(evaluate_geometry(pred.parameters, ref.parameters, rules,
+                                        termination=termination))
+    except GeometryEvaluationError as exc:
+        # Preserve actual EOS metadata even when geometry cannot be scored.
+        record.update(failed_geometry_metrics(rules, status="numerical_error"))
+        record.update(error_type=type(exc).__name__, error_message=str(exc))
+        write_json_result(output / "metrics.json", record)
+        raise
+    if export_reference:
+        write_plate_ply(output / "reference.ply", ref.parameters)
+    write_json_result(output / "metrics.json", record)

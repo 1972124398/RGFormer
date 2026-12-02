@@ -1,0 +1,803 @@
+"""Differentiable FP32 plate geometry (DESIGN §1.1, §4.1–4.3, §5.2).
+
+The reference reader preserves its original float64 arrays separately for
+CPU evaluation. No geometry is clipped to a scan bounding box.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
+
+import torch
+from torch.nn import functional as F
+
+from .components import fp32_softplus
+from ._fp32_words import _two_sum, _mantissa_product_parts
+from .numeric_contract import require_fp32_scalar
+
+EPS = 1e-6
+
+
+def _scaled_norm_parts(x: torch.Tensor):
+    """FP32 numerical units and scaled Euclidean length, trailing dim kept."""
+    # The scale is a choice of units, not a geometric parameter. Its
+    # derivative cancels in the exact homogeneous norm.
+    scale = x.detach().abs().amax(dim=-1, keepdim=True).clamp_min(
+        torch.finfo(torch.float32).tiny)
+    scaled = x / scale
+    length = torch.linalg.vector_norm(scaled, dim=-1, keepdim=True)
+    return scale, scaled, length
+
+
+def _norm_direction(scaled: torch.Tensor, length: torch.Tensor) -> torch.Tensor:
+    # A real zero vector uses the same zero subgradient as vector_norm.
+    # Do not turn non-finite lengths into zero or hide invalid coordinates.
+    zero = length == 0
+    return (scaled / length.masked_fill(zero, 1)).masked_fill(zero, 0)
+
+
+def _norm_vjp(x: torch.Tensor, scale: torch.Tensor, scaled: torch.Tensor,
+              length: torch.Tensor, upstream: torch.Tensor) -> torch.Tensor:
+    """Compute g*x/||x|| without prematurely rounding a tiny direction.
+
+    The normal direction is bounded and is the inexpensive numerical
+    expression for ordinary components. A nonzero component of a very
+    anisotropic vector can, however, have a subnormal (even rounded-to-zero)
+    direction. Its product with g can still be representable. On those
+    lanes combine the original component, g and the forward units in
+    mantissa/exponent form before rounding the final FP32 gradient.
+    """
+    direction = _norm_direction(scaled, length)
+    normal = upstream * direction
+    # Preserve the existing zero-vector convention and the propagation
+    # of genuinely non-finite operands. Only finite nonzero components
+    # with a subnormal direction need the alternate expression.
+    finite_row = ((length > 0) & torch.isfinite(length)
+                  & torch.isfinite(scale) & torch.isfinite(upstream))
+    recover = (finite_row & (x != 0)
+               & (direction.abs() < torch.finfo(torch.float32).tiny))
+    active = recover.any(dim=-1, keepdim=True)
+
+    # Decompose the shared per-vector units and upstream once, not once
+    # per component. Inactive rows use finite neutral values, including
+    # when another row in the same batch has non-finite geometry.
+    xm, xe = torch.frexp(x.masked_fill(~recover, 0.0))
+    gm, ge = torch.frexp(upstream.masked_fill(~active, 0.0))
+    sm, se = torch.frexp(scale.masked_fill(~active, 1.0))
+    safe_length = length.masked_fill(~active, 1.0)
+    mantissa = (xm * gm) / (sm * safe_length)
+    exponent = (xe + ge - se).masked_fill(~recover, 0)
+    # For a tiny direction and finite g the final magnitude is bounded
+    # by a few units. Split the exponent so ldexp does not first round
+    # a subnormal power of two; only the final product may be subnormal.
+    tail = exponent.clamp(-126, 0)
+    recovered = torch.ldexp(torch.ldexp(mantissa, exponent - tail), tail)
+    return torch.where(recover, recovered, normal)
+
+
+class _SpatialNorm(torch.autograd.Function):
+    """Scaled FP32 forward with a scale-independent Euclidean VJP.
+
+    Differentiating scale * norm(x / scale) through ordinary FP32
+    intermediates first multiplies the incoming gradient by scale, then
+    divides by scale. That intermediate may underflow or overflow even
+    when every final gradient component is representable. Differentiating
+    the amax scale additionally creates a numerical cancellation on its
+    winning component. Instead apply the exact derivative g * x / ||x||
+    via the already scaled, bounded direction, recovering very small\n    nonzero directional components before the final product is rounded.\n    No FP64 network path,
+    gradient clipping, or additional epsilon in the norm.
+    """
+
+    @staticmethod
+    def forward(ctx, x):
+        scale, scaled, length = _scaled_norm_parts(x)
+        ctx.save_for_backward(x, scale, scaled, length)
+        return length * scale
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        x, scale, scaled, length = ctx.saved_tensors
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            # Saved intermediates from custom forward do not carry an
+            # autograd graph. Recompute only for higher-order derivatives,
+            # so ordinary training reuses the forward numerical units.
+            if torch.is_grad_enabled():
+                scale, scaled, length = _scaled_norm_parts(x)
+            return _norm_vjp(x, scale, scaled, length, grad_output)
+
+
+def spatial_norm(delta: torch.Tensor, *, keepdim: bool = False) -> torch.Tensor:
+    """FP32 Euclidean norm and stable first derivative along the last axis.
+
+    Scale before vector_norm to avoid unnecessary squared-component
+    under/overflow. For a differentiable input, use the homogeneous norm's
+    analytic VJP rather than backpropagating through the scale arithmetic.
+    Zero vectors have zero gradient. Subnormal directions are combined\n    with the upstream gradient before final rounding. Actual FP32 input\n    and result limits still apply; non-finite forward values remain visible.
+    This does not replace the configured cdist/topk neighbor selection.
+    """
+    with torch.autocast(device_type=delta.device.type, enabled=False):
+        x = delta.float()
+        if torch.is_grad_enabled() and x.requires_grad:
+            result = _SpatialNorm.apply(x)
+        else:
+            scale, _, length = _scaled_norm_parts(x)
+            result = length * scale
+        return result if keepdim else result.squeeze(-1)
+
+
+
+def _norm_with_half_units(scale, length):
+    """Keep an overflowing finite norm in half units, not as a saturated value."""
+    ordinary = length * scale
+    # With finite x and three components, length <= sqrt(3) (up to
+    # rounding), so half the norm fits even if the actual norm does not.
+    # Nonfinite input must not be disguised as an extended finite distance.
+    half_units = (torch.isposinf(ordinary) & torch.isfinite(scale)
+                  & torch.isfinite(length))
+    value = torch.where(half_units, length * (scale * 0.5), ordinary)
+    return value, half_units
+
+
+class _SpatialNormHalfUnits(torch.autograd.Function):
+    """Per-vector numerical units for a downstream range-safe reduction."""
+
+    @staticmethod
+    def forward(ctx, x):
+        scale, scaled, length = _scaled_norm_parts(x)
+        value, half_units = _norm_with_half_units(scale, length)
+        ctx.save_for_backward(x, scale, scaled, length, half_units)
+        ctx.mark_non_differentiable(half_units)
+        return value, half_units
+
+    @staticmethod
+    def backward(ctx, grad_output, _grad_units):
+        x, scale, scaled, length, half_units = ctx.saved_tensors
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            if torch.is_grad_enabled():
+                scale, scaled, length = _scaled_norm_parts(x)
+            # Use the original components, including tiny directions that
+            # could disappear if the actual input vector were halved.
+            upstream = torch.where(half_units, grad_output * 0.5, grad_output)
+            return _norm_vjp(x, scale, scaled, length, upstream)
+
+
+def spatial_norm_half_units(delta: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """FP32 3D norm, with a bool identifying exceptional half-unit results.
+
+    Only a finite vector whose original norm overflows uses half units.
+    The caller must restore the units in its reduction; these packed
+    values are not standalone physical distances. The ordinary public
+    spatial_norm contract, neighbor selection and other callers are unchanged.
+    """
+    if delta.shape[-1] != 3:
+        raise ValueError("half-unit spatial norm requires three components")
+    with torch.autocast(device_type=delta.device.type, enabled=False):
+        x = delta.float()
+        if torch.is_grad_enabled() and x.requires_grad:
+            value, half_units = _SpatialNormHalfUnits.apply(x)
+        else:
+            scale, _, length = _scaled_norm_parts(x)
+            value, half_units = _norm_with_half_units(scale, length)
+        return value.squeeze(-1), half_units.squeeze(-1)
+
+
+def _validate_floor(size_floor: float) -> None:
+    require_fp32_scalar(size_floor, "size_floor", positive=True)
+MIDPLANE_CORNER_SIGNS = ((-1, -1), (1, -1), (1, 1), (-1, 1))
+D4_PERMUTATIONS = tuple(
+    tuple((start + direction * k) % 4 for k in range(4))
+    for direction in (1, -1) for start in range(4)
+)
+
+
+@dataclass(frozen=True)
+class Plate:
+    center: torch.Tensor
+    rotation: torch.Tensor
+    extent: torch.Tensor
+    thickness: torch.Tensor
+
+    @classmethod
+    def from_mapping(cls, value: Mapping[str, torch.Tensor]) -> Plate:
+        return cls(*(value[k] for k in ("center", "rotation", "extent", "thickness")))
+
+    def as_dict(self) -> dict[str, torch.Tensor]:
+        return {k: getattr(self, k) for k in ("center", "rotation", "extent", "thickness")}
+
+    def to(self, device, *, non_blocking=False) -> Plate:
+        return Plate(*(x.to(device=device, dtype=torch.float32, non_blocking=non_blocking)
+                       for x in self.as_dict().values()))
+
+    def validate_shapes(self) -> None:
+        if self.center.ndim != 2 or self.center.shape[-1] != 3:
+            raise ValueError("plate center must have shape [N,3]")
+        n = self.center.shape[0]
+        if (self.rotation.shape != (n, 3, 3) or self.extent.shape != (n, 2)
+                or self.thickness.shape != (n, 1)):
+            raise ValueError("invalid plate tensor shapes")
+        if any(v.device != self.center.device or v.dtype != torch.float32
+               for v in self.as_dict().values()):
+            raise ValueError("plate parameters must be FP32 on one device")
+
+
+def _add_binary_terms(left, le, right, re):
+    """Add two signed mantissa/exponent terms without materializing their scale.
+
+    Zero terms must not select the numerical units of a nonzero term.
+    An inactive zero mantissa can have an arbitrary larger exponent;
+    bound its shift to avoid 0 * inf. Ordinary shifts also retain the
+    differentiable zero terms needed for higher-order derivatives.
+    """
+    common = torch.maximum(torch.where(left != 0, le, re),
+                           torch.where(right != 0, re, le))
+    a = torch.ldexp(left, (le - common).clamp_max(126))
+    b = torch.ldexp(right, (re - common).clamp_max(126))
+    return a + b, common
+
+
+def _unitize_binary_determinant(a, b, ab_e, c, d, cd_e):
+    """Difference of two mantissa products in common binary units.
+
+    Do not materialize g_i*x_j or x_i*g_j in physical units: either
+    can overflow or underflow although the final tangent is representable.
+    In the near-radial region the rounded mantissa products themselves
+    may agree, losing the determinant even in these scaled units.
+    Recover the two product tails before multiplication by x_j.
+
+    The returned exponent and the ordinary differentiable expression
+    retain _add_binary_terms' handling of zero factors. In the selected
+    region only the numerical value is corrected, not the bilinear VJP.
+    """
+    ab, cd = a * b, c * d
+    det, common = _add_binary_terms(ab, ab_e, -cd, cd_e)
+    with torch.no_grad():
+        # Nonzero frexp mantissas have magnitude in [1/2, 1), so close
+        # products can differ by at most two in their physical exponent.
+        # Bound the inactive shifts as well; avoid scaling the original
+        # raw inputs and keep all selected factors normal.
+        sa, sc = ab_e - common, cd_e - common
+        aa = torch.ldexp(a, sa.clamp(-2, 0))
+        cc = torch.ldexp(c, sc.clamp(-2, 0))
+        p, q = aa * b, cc * d
+        ap, aq = p.abs(), q.abs()
+        smaller = torch.minimum(ap, aq)
+        near = ((sa >= -2) & (sa <= 0) & (sc >= -2) & (sc <= 0)
+                & (smaller > 0)
+                & (torch.signbit(p) == torch.signbit(q))
+                & ((ap - aq).abs() <= smaller))
+        # Reuse the same FP32 TwoProduct implementation as the cross
+        # and corner paths. Its result is in the common *mantissa*
+        # units, not the potentially extreme physical product units.
+        recovered = _recover_product_pair(
+            torch.stack((aa, cc), -1), torch.stack((b, d), -1), near, True)
+    if torch.is_grad_enabled() and det.requires_grad:
+        # Near lanes contain only finite small mantissas. The live zero
+        # retains the original first and higher derivatives without
+        # differentiating numerical masks, frexp tails or rounding.
+        live = det.masked_fill(~near, 0.0)
+        recovered = recovered + (live - live.detach())
+    return torch.where(near, recovered, det), common
+
+
+def _unitize_vjp(x, units, length, grad):
+    """Three-dimensional tangent projection, with original FP32 components.
+
+    For nonzero x the i-th derivative is
+
+        sum_{j != i} x_j * (g_i*x_j - g_j*x_i) / ||x||**3.
+
+    The pair form avoids subtracting the full radial component from g_i.
+    In particular, the winning axis retains the contribution of tiny
+    transverse components even if x_j/units rounded to zero in forward.
+    Keep the two pair contributions in binary units until their sum is
+    divided by the scaled norm. This also avoids a large, unrepresentable
+    intermediate derivative of the arbitrary forward units. Only the
+    final component is rounded at its actual exponent.
+    """
+    finite = (torch.isfinite(x).all(dim=-1, keepdim=True)
+              & torch.isfinite(grad).all(dim=-1, keepdim=True)
+              & torch.isfinite(length) & (length > 0)
+              & torch.isfinite(units) & (units > 0))
+    # Non-finite rows use the ordinary projection to preserve invalid
+    # arithmetic; keep them out of the exponent decomposition.
+    xm, xe = torch.frexp(x.masked_fill(~finite, 0))
+    gm, ge = torch.frexp(grad.masked_fill(~finite, 0))
+    dm, de = torch.frexp(units.masked_fill(~finite, 1))
+    norm = dm * length.masked_fill(~finite, 1)
+
+    # The two cyclic neighbors of each component are exactly j != i.
+    # Their mantissas/exponents are paired, not a full 3x3 Jacobian.
+    def neighbors(t):
+        return torch.stack((t.roll(1, dims=-1), t.roll(-1, dims=-1)), dim=-1)
+
+    mj, ej = neighbors(xm), neighbors(xe)
+    gj, gje = neighbors(gm), neighbors(ge)
+    det, det_e = _unitize_binary_determinant(
+        gm.unsqueeze(-1), mj, ge.unsqueeze(-1) + ej,
+        xm.unsqueeze(-1), gj, xe.unsqueeze(-1) + gje,
+    )
+    terms, terms_e = det * mj, det_e + ej
+    numerator, exponent = _add_binary_terms(
+        terms[..., 0], terms_e[..., 0], terms[..., 1], terms_e[..., 1],
+    )
+    # ||x|| = norm * 2**de. norm stays in ordinary FP32 range.
+    mantissa, shift = torch.frexp(numerator / (norm * norm * norm))
+    exponent = exponent - 3 * de + shift
+    # ldexp can overflow an intermediate power of two, or round it to
+    # zero, before multiplying by the mantissa. Split at normal powers.
+    tail = exponent.clamp(-126, 126)
+    head = exponent - tail
+    head = torch.where(mantissa == 0, head.clamp(-126, 126), head)
+    tangent = torch.ldexp(torch.ldexp(mantissa, head), tail)
+
+    bad_x = x.masked_fill(finite, 0)
+    bad_g = grad.masked_fill(finite, 0)
+    bad_units = units.masked_fill(finite, 1)
+    bad_length = length.masked_fill(finite, 1)
+    bad_u = (bad_x / bad_units) / bad_length
+    bad = (bad_g - bad_u * (bad_g * bad_u).sum(-1, keepdim=True))
+    bad = (bad / bad_length) / bad_units
+    return torch.where(finite, tangent, bad)
+
+
+class _ScaledUnitize(torch.autograd.Function):
+    """Original scaled forward, analytic tangent VJP in the input units."""
+
+    @staticmethod
+    def forward(ctx, x, units, safe):
+        length = torch.linalg.vector_norm(safe, dim=-1, keepdim=True)
+        ctx.save_for_backward(x, units, length)
+        return safe / length
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        x, units, length = ctx.saved_tensors
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            if torch.is_grad_enabled():
+                # Forward intermediates are detached inside custom autograd.
+                # Recompute the norm for ordinary higher-order derivatives.
+                length = torch.linalg.vector_norm(x / units, dim=-1, keepdim=True)
+            return _unitize_vjp(x, units, length, grad_output), None, None
+
+
+def _safe_unitize(x: torch.Tensor, fallback: torch.Tensor) -> torch.Tensor:
+    # Preserve the DESIGN's scale, strict epsilon test and fallback axis.
+    # The units and discrete fallback choice are numerical, not learned
+    # geometry. The analytic VJP acts directly on the selected input.
+    with torch.no_grad():
+        d = x.abs().amax(dim=-1, keepdim=True).clamp_min(EPS)
+        y = x / d
+        small = torch.linalg.vector_norm(y, dim=-1, keepdim=True) < EPS / d
+        safe = torch.where(small, fallback, y)
+    if torch.is_grad_enabled() and (x.requires_grad or fallback.requires_grad):
+        selected = torch.where(small, fallback, x)
+        units = d.masked_fill(small, 1)
+        return _ScaledUnitize.apply(selected, units, safe)
+    return safe / torch.linalg.vector_norm(safe, dim=-1, keepdim=True)
+
+
+def rotation_6d_to_matrix(raw: torch.Tensor) -> torch.Tensor:
+    """Columns are u, v, n; ties in fallback axes are resolved x/y/z."""
+    if raw.ndim < 1 or raw.shape[-1] != 6:
+        raise ValueError("rotation raw must end in six components")
+    with torch.autocast(device_type=raw.device.type, enabled=False):
+        raw = raw.float()
+        a, b = raw[..., :3], raw[..., 3:]
+        x_axis = torch.zeros_like(a)
+        x_axis[..., 0] = 1
+        u = _safe_unitize(a, x_axis)
+        # argmin returns the first occurrence. For non-finite raw input, the
+        # outer guard checks raw; parameterization must not throw on an
+        # otherwise unused terminal geometry candidate.
+        axis = F.one_hot(u.abs().argmin(dim=-1), num_classes=3).to(u.dtype)
+        bhat = _safe_unitize(b, axis)
+        # The first cross is solely a discrete fallback decision. In the
+        # differentiable path recompute with the selected b, as before.
+        # This keeps the unselected direction out of the live cross VJP.
+        with torch.no_grad():
+            q = _rotation_cross(u, bhat)
+            parallel = torch.linalg.vector_norm(q, dim=-1, keepdim=True) < EPS
+        bhat = torch.where(parallel, axis, bhat)
+        q = _rotation_cross(u, bhat)
+        # For a finite u, selecting the least-parallel coordinate axis makes
+        # the recomputed cross product nondegenerate.
+        n0 = _safe_unitize(q, axis)
+        v = _safe_unitize(_rotation_cross(n0, u), axis)
+        n = _rotation_cross(u, v)
+        return torch.stack((u, v, n), dim=-1)
+
+
+def positive_size(raw: torch.Tensor, size_floor: float) -> torch.Tensor:
+    _validate_floor(size_floor)
+    with torch.autocast(device_type=raw.device.type, enabled=False):
+        return fp32_softplus(raw) + size_floor
+
+
+def size_initial_bias(size: torch.Tensor, size_floor: float) -> torch.Tensor:
+    """Stable inverse Softplus with the specified floor-relative bias."""
+    _validate_floor(size_floor)
+    with torch.autocast(device_type=size.device.type, enabled=False):
+        size = size.float()
+        if not bool(torch.isfinite(size).all() & (size > 0).all()):
+            raise ValueError("initial sizes must be finite and positive")
+        x = (size - size_floor).clamp_min(size_floor)
+        return x + torch.log(-torch.expm1(-x))
+
+
+def parameterize_plate(raw: torch.Tensor, size_floor: float) -> Plate:
+    """Raw order: center3, rotation a/b6, extent2, thickness1.
+
+    Keep raw in the caller for the finite guard; terminal geometry is unused.
+    """
+    if raw.ndim != 2 or raw.shape[-1] != 12:
+        raise ValueError("geometry_raw must be [B,12]")
+    with torch.autocast(device_type=raw.device.type, enabled=False):
+        raw = raw.float()
+        return Plate(raw[:, :3], rotation_6d_to_matrix(raw[:, 3:9]),
+                     positive_size(raw[:, 9:11], size_floor),
+                     positive_size(raw[:, 11:12], size_floor))
+
+
+def stack_plates(plates: Sequence[Plate]) -> Plate:
+    """Concatenate ADD results along plate dimension without detaching."""
+    if not plates:
+        raise ValueError("stack_plates requires at least one plate")
+    return Plate(*(torch.cat([getattr(p, key) for p in plates], dim=0)
+                   for key in ("center", "rotation", "extent", "thickness")))
+
+
+def take_plates(plates: Plate, indices: torch.Tensor) -> Plate:
+    return Plate(*(value[indices] for value in plates.as_dict().values()))
+
+
+def local_to_world(plate: Plate, points: torch.Tensor) -> torch.Tensor:
+    """Local points [...,K,3] to world; R stores column axes."""
+    with torch.autocast(device_type=points.device.type, enabled=False):
+        return points.float() @ plate.rotation.float().transpose(-1, -2) + plate.center.float().unsqueeze(-2)
+
+
+def world_to_local(plate: Plate, points: torch.Tensor) -> torch.Tensor:
+    with torch.autocast(device_type=points.device.type, enabled=False):
+        return (points.float() - plate.center.float().unsqueeze(-2)) @ plate.rotation.float()
+
+
+def _recover_product_pair(left: torch.Tensor, right: torch.Tensor,
+                          active: torch.Tensor, subtract: bool | torch.Tensor):
+    """Recover a cancelling pair of finite normal products in common units.
+
+    The final dimension of left/right indexes the two products. `active`
+    identifies their close-magnitude cancellation, not a learned mask.
+    `subtract` may be a fixed operation or a per-coordinate choice. Inactive
+    lanes are neutralized before the exponent/TwoProduct arithmetic.
+    """
+    mask = active[..., None]
+    high, low, exponent = _mantissa_product_parts(
+        torch.where(mask, left, 0.0), right.masked_fill(~mask, 0.0))
+    common = exponent.amax(-1)
+    shift = exponent - common[..., None]
+    hi0, hi1 = torch.ldexp(high, shift).unbind(-1)
+    lo0, lo1 = torch.ldexp(low, shift).unbind(-1)
+    if isinstance(subtract, bool):
+        if subtract:
+            hi1, lo1 = -hi1, -lo1
+    else:
+        hi1 = torch.where(subtract, -hi1, hi1)
+        lo1 = torch.where(subtract, -lo1, lo1)
+    # High terms in the selected region have a close, opposing magnitude.
+    # Add their exact subtraction to the low-part difference before one
+    # restoration of the original scale.
+    mantissa = (hi0 + hi1) + (lo0 + lo1)
+    outer = common.clamp(-126, 126)
+    return torch.ldexp(torch.ldexp(mantissa, common - outer), outer)
+
+
+@torch.no_grad()
+def spatial_squared_distance_key(points: torch.Tensor, centers: torch.Tensor,
+                                 power: torch.Tensor):
+    """Two-word FP32 squared-distance key in shared per-group binary units.
+
+    Used to order close candidates in the static spatial sampler and
+    close positive-distance groups in static KNN. ``power`` is a
+    common frexp exponent for the group's displacement scale (from the
+    largest candidate displacement in sampling, or the common positive
+    rounded distance scale in KNN). Every candidate uses the SAME units; returning
+    a single rounded squared norm would recreate the original false tie.
+
+    TwoSum retains the low part of the subtraction from the stored FP32
+    grid center. TwoProduct retains the three square tails. The final
+    normalized high/low pair can be compared lexicographically without
+    converting either word to FP64. Sorting the absolute components (and
+    their signed corrections) makes axis permutations use the same sum
+    order. This is a compensated key, not arbitrary precision arithmetic.
+    """
+    with torch.autocast(device_type=points.device.type, enabled=False):
+        delta, tail = _two_sum(points.float(), -centers.float())
+        shift = -power[..., None]
+        outer = shift.clamp(-126, 126)
+
+        def scaled(value):
+            return torch.ldexp(torch.ldexp(value, outer), shift - outer)
+
+        d = scaled(delta)
+        e = scaled(tail)
+        # Use a canonical positive coordinate representation, including
+        # the sign of the low word when the rounded coordinate is negative.
+        negative = torch.signbit(d)
+        e = torch.where(negative, -e, e)
+        d = d.abs()
+        order = e.argsort(dim=-1, stable=True)
+        order = order.gather(-1, d.gather(-1, order).argsort(dim=-1, stable=True))
+        d, e = d.gather(-1, order), e.gather(-1, order)
+
+        def product_parts(left, right):
+            mantissa, remainder, exponent = _mantissa_product_parts(left, right)
+            outer = exponent.clamp(-126, 126)
+            return (torch.ldexp(torch.ldexp(mantissa, exponent - outer), outer),
+                    torch.ldexp(torch.ldexp(remainder, exponent - outer), outer))
+
+        square, square_tail = product_parts(d, d)
+        # (d+e)^2 = d^2 + 2*d*e + e^2. Keep subtraction and product
+        # corrections separate until the final compensated sum. The cross
+        # term is already small, but its product rounding can still matter
+        # in a two-word comparison.
+        cross, cross_tail = product_parts(2.0 * d, e)
+        tiny_square = e.square()
+        h0, h1, h2 = square.unbind(-1)
+        main, a0 = _two_sum(h0, h1)
+        main, a1 = _two_sum(main, h2)
+        terms = (*square_tail.unbind(-1), *cross.unbind(-1),
+                 *cross_tail.unbind(-1), *tiny_square.unbind(-1), a0, a1)
+        correction = torch.zeros_like(main)
+        remainder = torch.zeros_like(main)
+        for term in terms:
+            correction, rounding = _two_sum(correction, term)
+            remainder = remainder + rounding
+        high, low = _two_sum(main, correction)
+        high, low = _two_sum(high, low + remainder)
+        return high, low
+
+
+@torch.no_grad()
+def spatial_distance_from_key(high: torch.Tensor, low: torch.Tensor,
+                              power: torch.Tensor) -> torch.Tensor:
+    """Restore a compensated static squared-distance key to physical FP32 units.
+
+    Near KNN candidates share a binary unit in which their squared
+    distances are ordinary finite numbers. The high word alone is
+    insufficient near a square-root rounding boundary. Correct its root
+    with the residual against the *two-word* square of that root, then
+    restore the exponent in stages. This is a local FP32 refinement, not
+    an arbitrary-precision or differentiable distance implementation.
+    The caller rejects unsafe keys as a group; do not clamp a real norm.
+    """
+    with torch.autocast(device_type=high.device.type, enabled=False):
+        h = high.float()
+        valid = (h > 0) & torch.isfinite(h) & torch.isfinite(low)
+        h = torch.where(valid, h, 1.0)
+        l = low.float().masked_fill(~valid, 0)
+        r = h.sqrt()
+        main, tail, exponent = _mantissa_product_parts(r, r)
+        square = torch.ldexp(main, exponent)
+        square_tail = torch.ldexp(tail, exponent)
+        correction = ((h - square) + (l - square_tail)) / (2.0 * r)
+        refined = r + correction
+        outer = power.clamp(-126, 126)
+        distance = torch.ldexp(torch.ldexp(refined, power - outer), outer)
+        return distance.masked_fill(~valid, float("nan"))
+
+
+def spatial_dot3(left: torch.Tensor, right: torch.Tensor) -> torch.Tensor:
+    """FP32 three-component dot, protecting finite near cancellation.
+
+    The absolute normal projections used by the historical relation bias
+    are sensitive to a wrong zero or sign: abs has a zero subgradient at
+    zero and changes the sign of its derivative across it. A dot of
+    stored FP32 geometry can have a nonzero residual even when the three
+    separately rounded products sum to zero.
+
+    Repair close, mixed-sign rows with normal finite products in shared
+    binary units. TwoProduct gives the product tails; TwoSum also retains
+    the rounding of the two additions and of the correction sum. Do not
+    rescale physical coordinates or replace the dot's bilinear VJP.
+    Nonfinite operands/results, underflowed products and very disparate
+    product scales retain ordinary FP32 arithmetic.
+    """
+    if left.shape[-1] != 3 or right.shape[-1] != 3:
+        raise ValueError("spatial_dot3 requires three-component vectors")
+    with torch.autocast(device_type=left.device.type, enabled=False):
+        a, b = left.float(), right.float()
+        products = a * b
+        ordinary = products.sum(dim=-1)
+        with torch.no_grad():
+            nonzero = (a != 0) & (b != 0)
+            magnitude = products.abs()
+            normal = (~nonzero) | (magnitude >= torch.finfo(torch.float32).tiny)
+            near = (torch.isfinite(products).all(-1) & torch.isfinite(ordinary)
+                    & normal.all(-1) & (products > 0).any(-1)
+                    & (products < 0).any(-1)
+                    & (ordinary.abs() <= magnitude.amax(-1) * 0.5))
+            active = near[..., None] & nonzero
+            high, low, exponent = _mantissa_product_parts(
+                a.masked_fill(~active, 0.0), b.masked_fill(~active, 0.0))
+            # A zero product cannot set the common units. Nonzero FP32
+            # frexp product exponents lie strictly above -512.
+            common = exponent.masked_fill(~active, -512).amax(-1)
+            common = common.masked_fill(~near, 0)
+            shift = (exponent - common[..., None]).masked_fill(~active, 0)
+            # Each exact product of FP32 frexp mantissas is a multiple
+            # of 2**-48. Within this range even its smallest nonzero low
+            # part stays normal in the common units. Outside it, keep
+            # the original dot rather than discard a tiny third term.
+            near = near & (shift >= -78).all(-1)
+            shift = shift.clamp(-78, 0)
+            h0, h1, h2 = torch.ldexp(high, shift).unbind(-1)
+            l0, l1, l2 = torch.ldexp(low, shift).unbind(-1)
+
+            main, e0 = _two_sum(h0, h1)
+            main, e1 = _two_sum(main, h2)
+            # The main sum and these five corrections describe the
+            # exact dot in the chosen units. Compensate the correction
+            # itself to avoid reintroducing a zero after cancellation.
+            correction, f0 = _two_sum(l0, l1)
+            correction, f1 = _two_sum(correction, l2)
+            correction, f2 = _two_sum(correction, e0)
+            correction, f3 = _two_sum(correction, e1)
+            value, f4 = _two_sum(main, correction)
+            value = value + ((f0 + f1) + (f2 + f3) + f4)
+            outer = common.clamp(-126, 126)
+            recovered = torch.ldexp(torch.ldexp(value, common - outer), outer)
+        if torch.is_grad_enabled() and ordinary.requires_grad:
+            # The selected ordinary dot is finite. Keep the original
+            # dot derivative (and its ordinary higher derivatives),
+            # independently of the numerical masks and product tails.
+            live = ordinary.masked_fill(~near, 0.0)
+            recovered = recovered + (live - live.detach())
+        return torch.where(near, recovered, ordinary)
+
+def _cross_value(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """Three-dimensional FP32 cross product with close determinants repaired.
+
+    A native cross product may round the two products separately (or fuse
+    only one). Near collinearity this error can dominate the small determinant
+    and change the DESIGN's strict fallback decision. Use the same finite,
+    normal product-pair compensation as the rotated rectangle corners.
+    Retain native arithmetic for all other components, including nonfinite
+    inputs and truly out-of-range products.
+    """
+    ordinary = torch.cross(a, b, dim=-1)
+    # For component i, j=i+1 and k=i+2 (cyclic): a_j*b_k - a_k*b_j.
+    left = torch.stack((a.roll(-1, -1), a.roll(1, -1)), dim=-1)
+    right = torch.stack((b.roll(1, -1), b.roll(-1, -1)), dim=-1)
+    p0, p1 = (left * right).unbind(-1)
+    ap0, ap1 = p0.abs(), p1.abs()
+    smaller = torch.minimum(ap0, ap1)
+    near = (torch.isfinite(p0) & torch.isfinite(p1)
+            & (torch.signbit(p0) == torch.signbit(p1))
+            & (smaller >= torch.finfo(torch.float32).tiny)
+            & ((ap0 - ap1).abs() <= smaller))
+    recovered = _recover_product_pair(left, right, near, True)
+    return torch.where(near, recovered, ordinary)
+
+
+class _RotationCross(torch.autograd.Function):
+    """Bilinear cross product; keep the analytic VJP independent of rounding."""
+
+    @staticmethod
+    def forward(ctx, a, b):
+        ctx.save_for_backward(a, b)
+        return _cross_value(a, b)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        a, b = ctx.saved_tensors
+        with torch.autocast(device_type=a.device.type, enabled=False):
+            # g·(da×b + a×db) = da·(b×g) + db·(g×a).
+            # Reuse the compensated operation for finite cancelling VJPs;
+            # apply recursively only through autograd when a higher
+            # derivative is requested. No derivative of the numerical
+            # selection or of the mantissa decomposition is introduced.
+            da = _rotation_cross(b, grad_output) if ctx.needs_input_grad[0] else None
+            db = _rotation_cross(grad_output, a) if ctx.needs_input_grad[1] else None
+        return da, db
+
+
+def _rotation_cross(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    # Internal equal-shape FP32 vectors; all callers are inside the explicit
+    # geometry FP32 context. The backward also enters that context.
+    if torch.is_grad_enabled() and (a.requires_grad or b.requires_grad):
+        return _RotationCross.apply(a, b)
+    return _cross_value(a, b)
+
+
+def _corner_diagonals(half_extent: torch.Tensor, axes: torch.Tensor):
+    """The two signed diagonals of the relative four-corner rectangle.
+
+    For a normal finite near-cancellation, two rounded axis products can
+    agree although the actual represented inputs give a nonzero
+    residual. Recover their low parts in common binary units before
+    rounding the cancelled diagonal. This protects real rotated
+    rectangles at ordinary normalized scales, not only wide geometry.
+    Ordinary components retain the FP32 two-product sum/difference.
+
+    The numerical correction is graph-free; the derivative remains that
+    of the original bilinear expression in the two extents and axes.
+    Explicit signed pairs also give central symmetry and equivariance to
+    signed axis exchange, independently of the chosen matmul precision.
+    """
+    half = half_extent[:, None, :]
+    products = half * axes
+    u, v = products.unbind(-1)
+    plus, minus = u + v, u - v
+
+    with torch.no_grad():
+        au, av = u.abs(), v.abs()
+        smaller = torch.minimum(au, av)
+        # Both products must be finite and normal. In the close range the
+        # subtraction of magnitudes is exact (Sterbenz); a signed diagonal
+        # is the cancelling one, irrespective of which axis is listed first.
+        near = (torch.isfinite(products).all(-1)
+                & (smaller >= torch.finfo(torch.float32).tiny)
+                & ((au - av).abs() <= smaller))
+        opposite = torch.signbit(u) != torch.signbit(v)
+        recovered = _recover_product_pair(half, axes, near, ~opposite)
+
+    if torch.is_grad_enabled() and products.requires_grad:
+        # Attach exactly the ordinary signed-product VJP (and its higher
+        # derivatives). Subtract identical finite values, not a rounded
+        # correction from the recovered answer. Inactive nonfinite lanes
+        # must never enter the auxiliary zero-valued expression.
+        live = torch.where(opposite, plus, minus).masked_fill(~near, 0.0)
+        recovered = recovered + (live - live.detach())
+    return (torch.where(near & opposite, recovered, plus),
+            torch.where(near & ~opposite, recovered, minus))
+
+
+def midplane_corners(plate: Plate, *, relative: bool = False) -> torch.Tensor:
+    """[N,4,3], cyclic (-,-),(+,-),(+,+),(-,+)."""
+    with torch.autocast(device_type=plate.center.device.type, enabled=False):
+        plus, minus = _corner_diagonals(
+            plate.extent.float() * 0.5, plate.rotation.float()[..., :, :2])
+        corners = torch.stack((-plus, minus, plus, -minus), dim=-2)
+        return corners if relative else corners + plate.center.float().unsqueeze(-2)
+
+
+def solid_corners(plate: Plate) -> torch.Tensor:
+    """[N,8,3]: cyclic four corners on -normal side, then +normal side."""
+    with torch.autocast(device_type=plate.center.device.type, enabled=False):
+        middle = midplane_corners(plate)
+        offset = 0.5 * plate.thickness.float() * plate.rotation.float()[..., :, 2]
+        return torch.cat((middle - offset.unsqueeze(-2),
+                          middle + offset.unsqueeze(-2)), dim=-2)
+
+
+def history_geometry(plate: Plate) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fixed invariant 12 features and the four relative corners, §4.1."""
+    with torch.autocast(device_type=plate.center.device.type, enabled=False):
+        n = plate.rotation.float()[..., :, 2]
+        nx, ny, nz = n.unbind(dim=-1)
+        normal_outer = torch.stack((nx*nx, ny*ny, nz*nz, nx*ny, nx*nz, ny*nz), dim=-1)
+        fixed = torch.cat((plate.center.float(),
+                           plate.extent.float().sort(dim=-1, descending=True).values,
+                           plate.thickness.float(), normal_outer), dim=-1)
+        return fixed, midplane_corners(plate, relative=True)
+
+
+@torch.no_grad()
+def geometry_is_finite(raw: torch.Tensor, plate: Plate) -> bool:
+    checks = [torch.isfinite(raw).all()]
+    checks.extend(torch.isfinite(v).all() for v in plate.as_dict().values())
+    return bool(torch.stack(checks).all().item())
+
+
+@torch.no_grad()
+def require_finite_predictions(raw: Sequence[torch.Tensor], plates: Sequence[Plate],
+                               eos_logits: Sequence[torch.Tensor]) -> None:
+    """Only actual ADD geometries and every EOS logit are passed here."""
+    if len(raw) != len(plates) or len(eos_logits) != len(plates) + 1:
+        raise ValueError("expected N ADD predictions and N+1 EOS logits")
+    checks = [torch.isfinite(v).all() for v in eos_logits]
+    for r, p in zip(raw, plates):
+        checks.append(torch.isfinite(r).all())
+        checks.extend(torch.isfinite(v).all() for v in p.as_dict().values())
+    if not bool(torch.stack(checks).all().item()):
+        raise FloatingPointError("non-finite ADD geometry or EOS logit")

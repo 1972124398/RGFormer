@@ -1,0 +1,307 @@
+"""Performance measurements of the existing training and deployment backends.
+
+This is a separate diagnostic run, never a formal train/evaluation run. A
+selected stage is started with fresh weights/optimizer/EMA, using its real
+sampler, effective config and original LR schedule for a prefix of windows.
+No diagnostic weights, best scores, alternate losses or plate limits exist.
+"""
+from __future__ import annotations
+
+from contextlib import ExitStack, contextmanager
+from copy import deepcopy
+from dataclasses import asdict, replace
+from pathlib import Path
+import platform
+import sys
+
+import numpy as np
+import scipy
+import torch
+
+from . import __version__
+from .checkpoint import load_checkpoint_model
+from .config import inference_config, load_training_config
+from .data import read_xyz
+from .export import prepare_result_directory, write_json_result
+from .generation import (eos_logit_threshold, generate, generation_session,
+                         sample_inference_input)
+from .inference import _timeout
+from .measurement import Measurement, phase
+from .runtime_errors import execution_device
+from .training import TrainingEngine, _stage_batches
+
+
+def _environment():
+    return {
+        "rgformer": __version__, "python": sys.version.split()[0],
+        "platform": platform.platform(), "torch": str(torch.__version__),
+        "numpy": np.__version__, "scipy": scipy.__version__,
+        "torch_cuda_build": torch.version.cuda,
+        "cuda_available": torch.cuda.is_available(),
+        "torch_cpu_threads": torch.get_num_threads(),
+        "torch_interop_threads": torch.get_num_interop_threads(),
+    }
+
+
+def _device_info(device):
+    info = {"device": str(device)}
+    if device.type == "cuda":
+        p = torch.cuda.get_device_properties(device)
+        info.update(name=p.name, capability=[p.major, p.minor],
+                    total_memory_bytes=p.total_memory)
+    return info
+
+
+def _model_info(model):
+    groups = {name: {
+        "parameters": sum(p.numel() for p in module.parameters()),
+        "trainable": sum(p.numel() for p in module.parameters() if p.requires_grad),
+    } for name, module in model.parameter_modules()}
+    return {
+        "parameters": sum(p.numel() for p in model.parameters()),
+        "trainable_parameters": sum(p.numel() for p in model.parameters() if p.requires_grad),
+        "parameter_bytes": sum(p.numel() * p.element_size() for p in model.parameters()),
+        "buffer_bytes": sum(b.numel() * b.element_size() for b in model.buffers()),
+        "groups": groups,
+    }
+
+
+@contextmanager
+def _interval(report, name, device, *, profile_sdpa=False):
+    """Publish partial host evidence on failure, without querying a bad GPU."""
+    m = Measurement(device, profile_sdpa=profile_sdpa)
+    row = {"name": name}
+    report["measurements"].append(row)
+    try:
+        m.begin()
+        with m.activate():
+            yield m
+        m.finish()
+    finally:
+        row.update(m.report())
+
+
+@contextmanager
+def _publish(output, mode, profile_sdpa):
+    output = prepare_result_directory(output, ("performance.json",))
+    report = {
+        "schema_version": 1, "mode": mode, "status": "running",
+        "environment": {}, "measurements": [],
+        "measurement_contract": {
+            "profile_sdpa": profile_sdpa,
+            "host_seconds": "host elapsed interval, includes launch, CPU work and any wait",
+            "device_stream_seconds": "CUDA events on the model current stream; elapsed, not summed kernel time",
+            "wall_seconds": "interval wall time including final device synchronization",
+            "nested_intervals": "inclusive and overlapping; do not sum host/device/child timings",
+            "cuda_memory": "PyTorch model-device allocator bytes, baseline and peak; not whole process/driver or other EMA device",
+            "sdpa_operator_events": "observed CPU dispatcher operator names/counts; first occurrence of selected phases only; no inference from enable flags",
+            "instrumentation": "extra events, interval boundaries and optional profiler perturb time; compare like settings; generation guard uses actual instrumented wall time",
+        },
+    }
+    try:
+        report["environment"] = _environment()
+        yield report
+        if report["status"] == "running":
+            report["status"] = "completed"
+    except BaseException as exc:
+        report.update(status="cancelled" if isinstance(exc, KeyboardInterrupt) else "failed",
+                      error_type=type(exc).__name__, error_message=str(exc),
+                      error_notes=list(getattr(exc, "__notes__", ())))
+        try:
+            write_json_result(output / "performance.json", report)
+        except BaseException as write_error:
+            exc.add_note(f"diagnostic report publication also failed: {write_error!r}")
+        raise
+    else:
+        write_json_result(output / "performance.json", report)
+
+
+def _generation(report, model, device, cfg, scan, *, threshold=None,
+                timeout_seconds=None, profile_sdpa=False):
+    threshold = cfg["infer"]["eos_threshold"] if threshold is None else threshold
+    eos_logit_threshold(threshold)
+    timeout = _timeout(cfg["runtime"]["sample_timeout_seconds"]
+                       if timeout_seconds is None else timeout_seconds)
+    info = report["generation"] = {
+        "input": str(Path(scan).resolve()), "amp": cfg["amp"],
+        "eos_threshold": float(threshold), "timeout_seconds": timeout,
+        "config": cfg, "termination": None,
+    }
+    with _interval(report, "inference_input", device):
+        with phase("infer.read_xyz", device_time=False):
+            xyz = read_xyz(scan)
+        info["input_points"] = int(xyz.shape[0])
+        with phase("infer.input_sampling", device_time=False):
+            sampled = sample_inference_input(xyz, cfg)
+        del xyz
+        info["allocated_points"] = int(sampled.points.shape[0])
+        info["valid_points"] = int(sampled.mask.sum().item())
+        with phase("infer.transfer"):
+            points = sampled.points.unsqueeze(0).to(device)
+            mask = sampled.mask.unsqueeze(0).to(device)
+        del sampled
+    with _interval(report, "autonomous_generation", device, profile_sdpa=profile_sdpa):
+        with generation_session(model, cfg):
+            result = generate(model, points, mask, amp=cfg["amp"],
+                              eos_threshold=threshold, timeout_seconds=timeout)
+            info.update(
+                termination=result.termination, normal_eos=result.normal_eos,
+                elapsed_seconds=result.elapsed_seconds, decode_steps=result.decode_steps,
+                accepted_plates=result.plate_count, recoverable=result.recoverable,
+                error_type=result.error_type, error_message=result.error_message,
+            )
+            del result  # do not retain accepted geometry or model caches for reporting
+        if info["termination"] == "cancelled":
+            raise KeyboardInterrupt(info["error_message"])
+        if not info["recoverable"]:
+            # Avoid synchronizing/collecting allocator peaks from an unsafe
+            # execution context. The original generation diagnosis is retained.
+            raise RuntimeError(f"generation aborted: {info['error_type']}: {info['error_message']}")
+    if not info["normal_eos"]:
+        report["status"] = "generation_failed"
+
+
+@contextmanager
+def _training_cleanup(engine):
+    """Keep the original exception; close the DB and restore global precision."""
+    old_precision = torch.get_float32_matmul_precision()
+    original = None
+    try:
+        yield
+    except BaseException as exc:
+        original = exc
+        raise
+    finally:
+        cleanup_failure = None
+        for cleanup in (
+            lambda: engine.index.close() if engine.index is not None else None,
+            lambda: torch.set_float32_matmul_precision(old_precision),
+        ):
+            try:
+                cleanup()
+            except BaseException as exc:
+                if original is not None:
+                    original.add_note(f"diagnostic cleanup also failed: {exc!r}")
+                elif cleanup_failure is None:
+                    cleanup_failure = exc
+                else:
+                    cleanup_failure.add_note(f"additional diagnostic cleanup failure: {exc!r}")
+        if cleanup_failure is not None:
+            raise cleanup_failure
+
+
+def run_training_diagnostic(*, config: Path, output: Path, stage_index=0,
+                            updates=1, device=None, ema_device=None,
+                            skip_generation=False, infer_sample_index=None,
+                            timeout_seconds=None, profile_sdpa=False):
+    """One fresh, bounded training diagnostic plus optional raw inference.
+
+    `updates` is a diagnostic prefix of the selected stage, NOT a generation
+    limit or a changed stage LR budget. A later stage is intentionally not an
+    inherited state; this fact is written into the report.
+    """
+    with _publish(output, "training", profile_sdpa) as report:
+        base = load_training_config(config)
+        if device is not None:
+            base["train"]["device"] = str(device)
+        if ema_device is not None:
+            base["train"]["ema"]["device"] = str(ema_device)
+        if skip_generation and (infer_sample_index is not None or timeout_seconds is not None):
+            raise ValueError("generation options require generation to be enabled")
+        _timeout(timeout_seconds)
+        engine = TrainingEngine(base)
+        if type(stage_index) is not int or not 0 <= stage_index < len(engine.stages):
+            raise ValueError("stage_index must select an existing zero-based stage")
+        stage = engine.stages[stage_index]
+        if type(updates) is not int or not 1 <= updates <= stage.updates:
+            raise ValueError("updates must be a positive prefix of the configured stage budget")
+        report.update(
+            config_path=str(Path(config).resolve()), base_config=deepcopy(base),
+            stage_config=deepcopy(stage.config), stage_index=stage.index,
+            stage=stage.name, original_stage_updates=stage.updates,
+            requested_updates=updates, requested_draws=updates *
+            stage.config["train"]["batch_size"] * stage.config["train"]["accum_steps"],
+            fresh_diagnostic_state=True, effective_loss=stage.effective_loss,
+            generation_requested=not skip_generation, completed_updates=[],
+        )
+        target = execution_device(
+            base["train"]["device"],
+            bf16=base["train"]["amp"] == "bf16" or any(
+                s.config["train"]["amp"] == "bf16" for s in engine.stages))
+        report["execution_device"] = _device_info(target)
+        with _training_cleanup(engine):
+            try:
+                with _interval(report, "training_setup", target):
+                    with phase("train.initialize"):
+                        engine._initialize()
+                    with phase("train.stage_setup"):
+                        engine._begin_stage(stage)
+                    report.update(
+                        model=_model_info(engine.model), h0=engine.h0,
+                        database_id=engine.index.metadata.database_id,
+                        database_samples=len(engine.index),
+                        ema_device=str(engine.ema.device) if engine.ema is not None else None,
+                        sampling_seed=engine.sampling_seed,
+                    )
+                # Bound worker prefetch to the requested prefix, but keep the
+                # original stage on the engine for LR and effective settings.
+                prefix = replace(stage, updates=updates)
+                last_index = None
+                with ExitStack() as stack:
+                    with _interval(report, "training_loader_start", target):
+                        batches = stack.enter_context(
+                            _stage_batches(engine.index, prefix, engine.sampling_seed))
+                    for i in range(updates):
+                        with _interval(report, f"training_update_{i+1}", target,
+                                       profile_sdpa=profile_sdpa and i == 0) as m:
+                            record = engine._window(batches, stage.effective_loss)
+                            report["completed_updates"].append(asdict(record))
+                            last_index = m.samples[-1]["sample_index"]
+                    with _interval(report, "training_loader_close", target):
+                        stack.close()
+                    del batches
+                if not skip_generation:
+                    selected = last_index if infer_sample_index is None else infer_sample_index
+                    record = engine.index.lookup(selected)
+                    report["generation_source"] = {
+                        "sample_index": record.sample_index, "sample_id": record.sample_id,
+                        "weights_kind": "fresh_diagnostic_raw_after_updates",
+                    }
+                    # No training graphs or optimizer/EMA tensors are needed
+                    # for deployment. Reserved allocator cache may remain;
+                    # baseline allocated/reserved bytes make that explicit.
+                    engine.optimizer = None
+                    engine.ema = None
+                    engine.index.close()
+                    _generation(report, engine.model, target, inference_config(base),
+                                record.scan, timeout_seconds=timeout_seconds,
+                                profile_sdpa=profile_sdpa)
+            finally:
+                report["progress"] = asdict(engine.progress)
+    return report
+
+
+def run_inference_diagnostic(*, checkpoint: Path, input_path: Path, output: Path,
+                             weights=None, device="cuda:0", eos_threshold=None,
+                             timeout_seconds=None, profile_sdpa=False):
+    """Strict real checkpoint deployment measurement, without a database."""
+    with _publish(output, "inference", profile_sdpa) as report:
+        report.update(checkpoint=str(Path(checkpoint).resolve()),
+                      input=str(Path(input_path).resolve()), requested_weights=weights)
+        if eos_threshold is not None:
+            eos_logit_threshold(eos_threshold)
+        _timeout(timeout_seconds)
+        target = execution_device(device)
+        report["execution_device"] = _device_info(target)
+        with _interval(report, "checkpoint_load", target):
+            with phase("infer.checkpoint_load"):
+                loaded = load_checkpoint_model(checkpoint, weights=weights, device=target)
+            report.update(model=_model_info(loaded.model),
+                          weights_kind=loaded.weights_kind,
+                          checkpoint_type=loaded.metadata["checkpoint_type"],
+                          checkpoint_run_id=loaded.metadata["run_id"],
+                          checkpoint_global_update=loaded.metadata["global_update"])
+        _generation(report, loaded.model, loaded.device, loaded.inference_config,
+                    input_path, threshold=eos_threshold, timeout_seconds=timeout_seconds,
+                    profile_sdpa=profile_sdpa)
+    return report

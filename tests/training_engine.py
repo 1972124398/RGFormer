@@ -1,0 +1,827 @@
+"""EC-07: real AdamW/EMA math, state transitions and bounded training.
+
+Only fault injection and the not-yet-implemented evaluation callback use
+test substitutes. The successful update integration uses the real network,
+real bundled data and the formal N+1 loss/backward.
+"""
+from copy import deepcopy
+from pathlib import Path
+import math
+import shutil
+import sqlite3
+import tempfile
+from contextlib import closing
+from fractions import Fraction
+import random
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+import torch
+from torch import nn
+
+from rgformer.config import MODULE_GROUPS, load_training_config
+from rgformer.data import derive_seed
+from rgformer.optimization import (METRIC_NAMES, WeightEMA, WindowMetrics,
+                                   adamw_window_step, apply_stage_freeze,
+                                   configure_adamw, stage_learning_rate)
+from rgformer.training import TrainingEngine, backward_training_sample, seed_model_rng
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def smoke_config(device="cpu", amp="fp32"):
+    base = load_training_config(ROOT / "configs/smoke.yaml")
+    base["train"].update(device=device, amp=amp, batch_size=1, accum_steps=1,
+                         log_every_updates=1, eval_every_updates=0)
+    base["train"]["ema"].update(device=device)
+    base["loader"].update(num_workers=0, pin_memory=False)
+    base["train"]["stages"] = [{"name": "one", "updates": 1}]
+    return base
+
+
+class SixModules(nn.Module):
+    """Small independent optimizer-math fixture, not an RGFormer backend."""
+    def __init__(self):
+        super().__init__()
+        for i, name in enumerate(MODULE_GROUPS):
+            module = nn.Linear(1, 1, bias=False)
+            with torch.no_grad():
+                module.weight.fill_(i / 10 + 1)
+            self.add_module(name, module)
+        self.register_buffer("floating", torch.tensor([2.0]))
+        self.register_buffer("integer", torch.tensor(7, dtype=torch.long))
+
+    def parameter_modules(self):
+        return tuple((name, getattr(self, name)) for name in MODULE_GROUPS)
+
+    def forward(self, x):
+        for _, module in self.parameter_modules():
+            x = module(x)
+        return x
+
+
+class TestOptimization(unittest.TestCase):
+    def test_seed_and_ema_invalid_boundaries(self):
+        with self.assertRaisesRegex(ValueError, "seed"):
+            seed_model_rng(1 << 63)
+        with self.assertRaisesRegex(ValueError, "seed"):
+            derive_seed(1 << 63, "test")
+        cfg = smoke_config()["train"]["ema"]
+        cfg["decay"] = 1.0
+        with self.assertRaisesRegex(ValueError, "decay"):
+            WeightEMA(SixModules(), cfg)
+
+    def test_lr_boundaries_and_exact_cosine(self):
+        train = smoke_config()["train"]
+        train["optimizer"]["lr"] = .02
+        train["scheduler"].update(warmup_ratio=0., min_lr_ratio=.1)
+        self.assertEqual(stage_learning_rate(1, 1, train), .02)
+        for k in range(1, 7):
+            want = .002 + .009 * (1 + math.cos(math.pi * (k - 1) / 5))
+            self.assertAlmostEqual(stage_learning_rate(6, k, train), want)
+        train["scheduler"]["warmup_ratio"] = .4
+        for k, expected in enumerate([.01, .02, .0155, .0065, .002], 1):
+            self.assertAlmostEqual(stage_learning_rate(5, k, train), expected)
+        train["scheduler"]["warmup_ratio"] = 1.
+        self.assertAlmostEqual(stage_learning_rate(4, 3, train), .02)
+        self.assertAlmostEqual(stage_learning_rate(4, 4, train), .002)
+        with self.assertRaises(ValueError):
+            stage_learning_rate(4, 0, train)
+
+    def test_equal_sample_gradients_and_real_adamw(self):
+        m = SixModules()
+        reference = deepcopy(m)
+        train = smoke_config()["train"]
+        train["optimizer"].update(lr=.01, weight_decay=.2, grad_clip=.3)
+        train["module_lr_multipliers"] = {"stem": .5, "decoder": 2.}
+        opt = configure_adamw(m, train)
+        ref_opt = torch.optim.AdamW(
+            [{"params": list(module.parameters()),
+              "lr": .01 * train["module_lr_multipliers"].get(name, 1.)}
+             for name, module in reference.parameter_modules()],
+            lr=.01, betas=tuple(train["optimizer"]["betas"]), weight_decay=.2)
+        xs = [torch.tensor([[v]]) for v in (1., -2., .4)]
+        ys = [torch.tensor([[v]]) for v in (.1, -.5, .2)]
+        for x, y in zip(xs, ys):
+            (m(x)-y).square().mean().backward()
+        torch.stack([(reference(x)-y).square().mean() for x,y in zip(xs,ys)]).mean().backward()
+        expected_norm = torch.nn.utils.clip_grad_norm_(reference.parameters(), .3)
+        ref_opt.step()
+        norm, rates = adamw_window_step(opt, sample_count=len(xs), base_lr=.01, train=train)
+        self.assertAlmostEqual(norm, expected_norm.item(), places=5)
+        self.assertEqual(rates["stem"], .005)
+        self.assertEqual(rates["decoder"], .02)
+        for p, q in zip(m.parameters(), reference.parameters()):
+            torch.testing.assert_close(p, q)
+            torch.testing.assert_close(opt.state[p]["exp_avg"], ref_opt.state[q]["exp_avg"])
+            torch.testing.assert_close(opt.state[p]["exp_avg_sq"], ref_opt.state[q]["exp_avg_sq"])
+
+    def test_wide_finite_global_gradient_clipping(self):
+        # First case: true norm fits FP32, but the native squared sum
+        # overflows. Second: even the true L2 norm exceeds FP32. Both
+        # have a perfectly finite, representable clipped gradient.
+        maximum = torch.finfo(torch.float32).max
+        for values, count in (
+            ([1e20, -2e20, 3e20, -4e20, 5e20, -6e20], 2),
+            ([maximum, -maximum, maximum, -maximum, 1., -1.], 1),
+        ):
+            with self.subTest(count=count, values=values):
+                model = SixModules()
+                reference = deepcopy(model)
+                train = smoke_config()["train"]
+                train["optimizer"].update(grad_clip=.3, weight_decay=.02)
+                optimizer = configure_adamw(model, train)
+                ref_optimizer = configure_adamw(reference, train)
+                for p, value in zip(model.parameters(), values, strict=True):
+                    p.grad = torch.full_like(p, value)
+                averaged = [p.grad.clone().div_(count) for p in model.parameters()]
+                # Independent dense float64 L2 and coefficient, not the
+                # production per-parameter reduction or native clip.
+                flattened = torch.cat([g.reshape(-1).double() for g in averaged])
+                expected_norm = flattened.square().sum().sqrt().item()
+                self.assertTrue(torch.isinf(torch.linalg.vector_norm(flattened.float())))
+                expected_coef = .3 / (expected_norm + 1e-6)
+                for p, g in zip(reference.parameters(), averaged, strict=True):
+                    p.grad = (g.double() * expected_coef).float()
+                ref_optimizer.step()
+                actual_norm, _ = adamw_window_step(
+                    optimizer, sample_count=count, base_lr=train["optimizer"]["lr"],
+                    train=train)
+                self.assertAlmostEqual(actual_norm / expected_norm, 1., places=14)
+                for p, q in zip(model.parameters(), reference.parameters(), strict=True):
+                    torch.testing.assert_close(p.grad, q.grad, rtol=0, atol=0)
+                    torch.testing.assert_close(p, q, rtol=0, atol=0)
+                    for key in ("exp_avg", "exp_avg_sq", "step"):
+                        torch.testing.assert_close(
+                            optimizer.state[p][key], ref_optimizer.state[q][key],
+                            rtol=0, atol=0)
+                    self.assertTrue(torch.isfinite(p.grad).all())
+                actual_clipped = torch.cat(
+                    [p.grad.flatten().double() for p in model.parameters()]).norm().item()
+                self.assertAlmostEqual(actual_clipped, .3, places=6)
+
+    def _assert_range_safe_window(self, device, rows, limit, count):
+        model = SixModules()
+        # Exercise both the per-parameter vector norm and the outer
+        # reduction across parameter groups, not just scalar norm fast paths.
+        model.stem = nn.Linear(len(rows[0]), 1, bias=False)
+        model = model.to(device)
+        reference = deepcopy(model)
+        train = smoke_config()["train"]
+        train["optimizer"].update(grad_clip=limit, weight_decay=.02)
+        optimizer = configure_adamw(model, train)
+        ref_optimizer = configure_adamw(reference, train)
+        params = list(model.parameters())
+        ref_params = list(reference.parameters())
+        targets = [torch.tensor(row, dtype=p.dtype, device=device).reshape_as(p)
+                   for p, row in zip(params, rows, strict=True)]
+        # Actual sample-wise backward and the prescribed FP32 averaging.
+        for _ in range(count):
+            sum((p * target).sum() for p, target in zip(params, targets)).backward()
+        storage = [p.grad for p in params]
+        averaged = [g.detach().cpu().clone().div_(count) for g in storage]
+        flat = torch.cat([g.reshape(-1).double() for g in averaged])
+        want_norm = flat.square().sum().sqrt().item()
+        coefficient = min(1., limit / (want_norm + 1e-6))
+        for p, g in zip(ref_params, averaged, strict=True):
+            p.grad = (g.double() * coefficient).float().to(device)
+        ref_optimizer.step()
+
+        norm, _ = adamw_window_step(
+            optimizer, sample_count=count,
+            base_lr=train["optimizer"]["lr"], train=train)
+        if want_norm == 0.:
+            self.assertEqual(norm, 0.)
+        else:
+            self.assertAlmostEqual(norm / want_norm, 1., places=14)
+        for p, q, original in zip(params, ref_params, storage, strict=True):
+            self.assertIs(p.grad, original)
+            torch.testing.assert_close(p.grad, q.grad, rtol=0, atol=0)
+            torch.testing.assert_close(p, q, rtol=0, atol=0)
+            for key in ("exp_avg", "exp_avg_sq", "step"):
+                torch.testing.assert_close(optimizer.state[p][key],
+                                           ref_optimizer.state[q][key],
+                                           rtol=0, atol=0)
+        return want_norm
+
+    def test_finite_norm_clipping_preserves_tiny_coefficient_products(self):
+        # The native L2 can be finite while a positive FP32 coefficient
+        # underflows, or has only a handful of significant subnormal bits.
+        # A wide coefficient multiplied by the original FP32 gradients
+        # must still produce the representable final clipped gradients.
+        wide = [[1e18, -3e17, 0., 2e17, -1e18], [1e17], [-2e17],
+                [1e-5], [0.], [-1e17]]
+        ordinary = [[1e-6, -2e-6, 0., 3e-6, -1e-6], [2e-6], [-1e-6],
+                    [1e-7], [0.], [-2e-6]]
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            for rows, limit, count in (
+                (wide, 1e-30, 2), (wide, 1e-22, 1),
+                (ordinary, 1.2e-40, 2),
+                (ordinary, 1e-46, 1),
+                (ordinary, 1e100, 1),
+            ):
+                with self.subTest(device=device, limit=limit, count=count):
+                    norm = self._assert_range_safe_window(device, rows, limit, count)
+                    self.assertTrue(0. < norm < torch.finfo(torch.float32).max)
+
+    def test_small_global_gradient_norm_recovers_squared_reduction(self):
+        # A zero or inaccurate native squared sum is not a zero gradient.
+        # Cover both levels of L2 reduction, legitimate zero windows,
+        # and clipping with the original denominator epsilon.
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            for scale, limit, count in (
+                (1e-23, 1., 1), (1e-20, 1., 2), (1e-19, 1e-8, 1),
+                (1e-23, 1e-10, 2), (0., 1., 1),
+            ):
+                rows = [[scale, -scale, 0., 2*scale, -scale],
+                        [-scale], [scale], [0.], [-scale], [scale]]
+                with self.subTest(device=device, scale=scale, limit=limit):
+                    norm = self._assert_range_safe_window(device, rows, limit, count)
+                    self.assertEqual(norm == 0., scale == 0.)
+
+    def test_wide_gradient_failure_preserves_existing_adamw_state(self):
+        model = SixModules()
+        train = smoke_config()["train"]
+        optimizer = configure_adamw(model, train)
+        model(torch.ones(1, 1)).sum().backward()
+        adamw_window_step(optimizer, sample_count=1, base_lr=.001, train=train)
+        params = list(model.parameters())
+        previous = [p.detach().clone() for p in params]
+        states = [{k: v.clone() for k, v in optimizer.state[p].items()} for p in params]
+        for bad in (float("inf"), -float("inf"), float("nan")):
+            with self.subTest(bad=bad):
+                for p in params:
+                    p.grad = torch.full_like(p, 1e25)
+                params[-1].grad.fill_(bad)
+                before = [p.grad.clone() for p in params]
+                with self.assertRaisesRegex(RuntimeError, "non-finite"):
+                    adamw_window_step(optimizer, sample_count=1, base_lr=.001, train=train)
+                for p, raw, grad, state in zip(params, previous, before, states, strict=True):
+                    torch.testing.assert_close(p, raw, rtol=0, atol=0)
+                    torch.testing.assert_close(p.grad, grad, rtol=0, atol=0, equal_nan=True)
+                    for key, value in state.items():
+                        torch.testing.assert_close(optimizer.state[p][key], value,
+                                                   rtol=0, atol=0)
+
+    def test_frozen_moments_and_reset(self):
+        m = SixModules()
+        train = smoke_config()["train"]
+        opt = configure_adamw(m, train)
+        m(torch.ones(1,1)).sum().backward()
+        adamw_window_step(opt, sample_count=1, base_lr=.01, train=train)
+        p = m.decoder.weight
+        saved_param = p.detach().clone()
+        state = opt.state[p]
+        saved_moment = state["exp_avg"].clone()
+        apply_stage_freeze(m, ["decoder"])
+        self.assertFalse(m.decoder.training)
+        self.assertFalse(p.requires_grad)
+        self.assertIsNone(p.grad)
+        train["optimizer"]["weight_decay"] = .4
+        self.assertIs(configure_adamw(m, train, opt), opt)
+        self.assertEqual(tuple(g["name"] for g in opt.param_groups), MODULE_GROUPS)
+        self.assertTrue(any(q is p for g in opt.param_groups for q in g["params"]))
+        m(torch.ones(1,1)).sum().backward()
+        self.assertIsNotNone(m.stem.weight.grad)  # upstream of frozen decoder
+        self.assertIsNone(p.grad)
+        adamw_window_step(opt, sample_count=1, base_lr=.01, train=train)
+        torch.testing.assert_close(p, saved_param, rtol=0, atol=0)
+        self.assertIs(opt.state[p], state)
+        torch.testing.assert_close(state["exp_avg"], saved_moment, rtol=0, atol=0)
+        self.assertEqual(state["step"].item(), 1)
+        apply_stage_freeze(m, [])
+        self.assertTrue(m.decoder.training and p.requires_grad)
+        self.assertIs(configure_adamw(m, train, opt), opt)
+        m(torch.ones(1,1)).sum().backward()
+        adamw_window_step(opt, sample_count=1, base_lr=.01, train=train)
+        self.assertEqual(state["step"].item(), 2)
+        train["optimizer"]["betas"] = [.8, .95]
+        with self.assertRaisesRegex(ValueError, "reset_optimizer"):
+            configure_adamw(m, train, opt)
+        raw = p.detach().clone()
+        reset = configure_adamw(m, train, opt, reset=True)
+        self.assertIsNot(reset, opt)
+        self.assertFalse(reset.state)
+        torch.testing.assert_close(p, raw, rtol=0, atol=0)
+        self.assertEqual(tuple(reset.param_groups[4]["betas"]), (.8,.95))
+
+    def test_no_grad_and_nonfinite_reject_before_step(self):
+        m = SixModules()
+        train = smoke_config()["train"]
+        opt = configure_adamw(m, train)
+        with self.assertRaisesRegex(RuntimeError, "has a gradient"):
+            adamw_window_step(opt, sample_count=2, base_lr=.01, train=train)
+        p = m.stem.weight
+        before = p.detach().clone()
+        for bad in (float("inf"), float("nan")):
+            p.grad = torch.full_like(p, bad)
+            with self.assertRaises(RuntimeError):
+                adamw_window_step(opt, sample_count=2, base_lr=.01, train=train)
+            self.assertFalse(opt.state)
+            torch.testing.assert_close(p, before, rtol=0, atol=0)
+
+    def test_weight_ema_warmup_global_cadence_and_buffers(self):
+        m = SixModules()
+        cfg = dict(enabled=True, device="cpu", decay=.75, update_every=3, warmup_steps=2)
+        ema = WeightEMA(m, cfg)
+        initial = ema.snapshot()
+        previous = initial["stem.weight"].item()
+        expected_buffer = 2.
+        expected_int = 7
+        for k in range(1,7):
+            with torch.no_grad():
+                m.stem.weight.fill_(10+k)
+                m.floating.fill_(20+k)
+                m.integer.fill_(30+k)
+            scheduled = k <= 2 or k % 3 == 0
+            if k <= 2:
+                previous, expected_buffer, expected_int = 10+k,20+k,30+k
+            elif scheduled:
+                previous = .75 * previous + .25 * (10+k)
+                expected_buffer = .75 * expected_buffer + .25 * (20+k)
+                expected_int = 30+k
+            self.assertEqual(ema.update(m,k), scheduled)
+            shadow = ema.state_dict()
+            self.assertAlmostEqual(shadow["stem.weight"].item(),previous)
+            self.assertAlmostEqual(shadow["floating"].item(),expected_buffer)
+            self.assertEqual(shadow["integer"].item(),expected_int)
+            self.assertEqual(shadow["integer"].dtype,torch.long)
+        self.assertEqual(initial["stem.weight"].item(),1.)
+        snap = ema.snapshot()
+        snap["stem.weight"].zero_()
+        self.assertAlmostEqual(ema.state_dict()["stem.weight"].item(),previous)
+        self.assertFalse(ema.state_dict()["stem.weight"].requires_grad)
+        with self.assertRaises(ValueError):
+            ema.update(m,6)
+
+    def test_weight_ema_constant_state_and_convex_blend(self):
+        # Default decay used to alter ordinary weights even when raw and
+        # shadow agreed exactly. Include actual parameters, floating buffers,
+        # frozen parameters and a scheduled integer buffer in the same EMA.
+        for decay in (.999, .99, .5, 2.0**-30, 1.0 - 2.0**-30):
+            with self.subTest(decay=decay):
+                m = nn.Module()
+                values = torch.randn(10000, generator=torch.Generator().manual_seed(1))
+                m.register_parameter("weight", nn.Parameter(values.clone(), requires_grad=False))
+                m.register_buffer("floating", values[::3].clone())
+                m.register_buffer("integer", torch.tensor(7))
+                cfg = dict(enabled=True, device="cpu", decay=decay,
+                           warmup_steps=0, update_every=2)
+                ema = WeightEMA(m, cfg)
+                initial = ema.snapshot()
+                borrowed = ema.state_dict()["weight"]
+                for step in range(1, 9):
+                    m.integer.fill_(step)
+                    self.assertEqual(ema.update(m, step), step % 2 == 0)
+                    state = ema.state_dict()
+                    for name in ("weight", "floating"):
+                        torch.testing.assert_close(state[name], initial[name], rtol=0, atol=0)
+                        torch.testing.assert_close(m.state_dict()[name], initial[name], rtol=0, atol=0)
+                        self.assertFalse(state[name].requires_grad)
+                    self.assertIs(state["weight"], borrowed)
+                    self.assertEqual(state["integer"].item(), 7 if step == 1 else step // 2 * 2)
+                self.assertEqual(ema.last_update, 8)
+
+        # Compare an actual one-step EMA to the independent real formula.
+        # The sign-changing wide differences would overflow native lerp;
+        # near endpoints must use the small coefficient without subtracting
+        # a rounded FP32 value from one. Nonfinite inputs remain nonfinite.
+        maximum = torch.finfo(torch.float32).max
+        minimum = torch.nextafter(torch.tensor(0.), torch.tensor(1.)).item()
+        before = torch.tensor([.1, -.1, 0., 1., 0., maximum, -maximum,
+                               maximum, -maximum, minimum, -minimum, 3., float("inf"), 2.])
+        after = torch.tensor([.1001, -.1001, 1., 0., maximum, maximum, -maximum,
+                              -maximum, maximum, minimum, -minimum, -3., 1., float("nan")])
+        for decay in (.999, .5, .125, 2.0**-30, 1.0 - 2.0**-30):
+            with self.subTest(wide_decay=decay):
+                m = nn.Module()
+                m.register_parameter("weight", nn.Parameter(before.clone()))
+                m.register_buffer("floating", before.clone())
+                ema = WeightEMA(m, dict(enabled=True, device="cpu", decay=decay,
+                                        warmup_steps=0, update_every=1))
+                with torch.no_grad():
+                    m.weight.copy_(after)
+                    m.floating.copy_(after)
+                self.assertTrue(ema.update(m, 1))
+                expected = decay * before[:-2].double() + (1. - decay) * after[:-2].double()
+                for name in ("weight", "floating"):
+                    actual = ema.state_dict()[name]
+                    self.assertTrue(torch.isfinite(actual[:-2]).all())
+                    torch.testing.assert_close(actual[:-2], expected.float(), rtol=3e-7, atol=minimum)
+                    self.assertTrue(torch.isinf(actual[-2]))
+                    self.assertTrue(torch.isnan(actual[-1]))
+                    self.assertTrue((actual[:-2] >= torch.minimum(before[:-2], after[:-2])).all())
+                    self.assertTrue((actual[:-2] <= torch.maximum(before[:-2], after[:-2])).all())
+                    for i in (5, 6, 9, 10):
+                        self.assertEqual(actual[i].item(), before[i].item())
+                if decay == .5:
+                    self.assertEqual(ema.state_dict()["weight"][[7, 8, 11]].abs().sum().item(), 0.)
+                torch.testing.assert_close(m.weight.detach(), after, rtol=0, atol=0, equal_nan=True)
+
+    @staticmethod
+    def _exact_ema_reference(before, after, decay):
+        # Fraction retains the stored host coefficient and its mathematical
+        # complement even when the FP64 two-product sum itself cancels.
+        d = Fraction.from_float(decay)
+        values = [float(d * Fraction.from_float(a) + (1 - d) * Fraction.from_float(b))
+                  for a, b in zip(before.reshape(-1).tolist(), after.reshape(-1).tolist())]
+        return torch.tensor(values, dtype=torch.float32).reshape(before.shape)
+
+    def test_weight_ema_cross_zero_coefficient_and_product_tails(self):
+        # Actual WeightEMA state, not just the helper. Exercise both sides of
+        # 1/2, default decay, non-dyadic and near-endpoint coefficients.
+        # Each case uses nearest and neighboring stored FP32 opposite signs.
+        rng = torch.Generator().manual_seed(9001)
+        devices = ["cpu"] + (["cuda:0"] if torch.cuda.is_available() else [])
+        for decay in (.999, .9, .1, .123456789, 2.**-30, 1. - 2.**-30):
+            a = (torch.rand(4096, generator=rng) + .5) * torch.where(
+                torch.arange(4096) % 2 == 0, 1., -1.)
+            b = (-a.double() * decay / (1. - decay)).float()
+            b[1::3] = torch.nextafter(b[1::3], torch.full_like(b[1::3], float("inf")))
+            b[2::3] = torch.nextafter(b[2::3], torch.full_like(b[2::3], -float("inf")))
+            # Deliberately noncontiguous parameter and floating buffer.
+            a, b = a.reshape(64, 64).T, b.reshape(64, 64).T
+            expected = self._exact_ema_reference(a, b, decay)
+            for device in devices:
+                with self.subTest(decay=decay, device=device):
+                    m = nn.Module()
+                    m.register_parameter("weight", nn.Parameter(a.to(device).clone()))
+                    m.register_buffer("floating", a[:3, :5].to(device).clone())
+                    m.register_buffer("scalar", a[0, 0].to(device).clone())
+                    m.register_buffer("integer", torch.tensor(2, device=device))
+                    ema = WeightEMA(m, dict(enabled=True, device=device, decay=decay,
+                                            warmup_steps=0, update_every=2))
+                    borrowed = ema.state_dict()
+                    initial = ema.snapshot()
+                    with torch.no_grad():
+                        m.weight.copy_(b.to(device))
+                        m.floating.copy_(b[:3, :5].to(device))
+                        m.scalar.copy_(b[0, 0].to(device))
+                        m.integer.fill_(9)
+                    self.assertFalse(ema.update(m, 1))
+                    # Force multiple exceptional blocks while retaining the
+                    # real math; compare the main parameter and all buffers.
+                    # Use a reasonably sized block on CUDA to avoid hundreds
+                    # of tiny kernels in this diagnostic.
+                    with patch("rgformer.optimization._EMA_REPAIR_CHUNK", 257):
+                        self.assertTrue(ema.update(m, 2))
+                    state = ema.state_dict()
+                    for name, want in (("weight", expected),
+                                       ("floating", expected[:3, :5]),
+                                       ("scalar", expected[0, 0])):
+                        self.assertIs(state[name], borrowed[name])
+                        self.assertEqual(state[name].dtype, torch.float32)
+                        self.assertFalse(state[name].requires_grad)
+                        torch.testing.assert_close(state[name].cpu(), want, rtol=0, atol=0)
+                    self.assertEqual(state["integer"].item(), 9)
+                    self.assertEqual(ema.last_update, 2)
+                    torch.testing.assert_close(m.weight.detach().cpu(), b, rtol=0, atol=0)
+                    torch.testing.assert_close(initial["weight"], a, rtol=0, atol=0)
+                    snap = ema.snapshot()
+                    snap["weight"].zero_()
+                    torch.testing.assert_close(state["weight"].cpu(), expected, rtol=0, atol=0)
+
+    def test_weight_ema_cross_zero_boundaries_and_ordinary_path(self):
+        from rgformer.optimization import _blend_weight_ema_
+
+        maximum = torch.finfo(torch.float32).max
+        minimum = torch.nextafter(torch.tensor(0.), torch.tensor(1.)).item()
+        # Fixed ordinary near-root examples include a sign reversal under
+        # default decay, a true zero, opposite extrema and subnormal tails.
+        cases = (
+            (.999, [.001, -.001, 1., -1.], [-.999, .999, -999., 999.]),
+            (.9, [1., -1.], [-9., 9.]),
+            (.1, [9., -9.], [-1., 1.]),
+            (.75, [1., -1.], [-3., 3.]),
+            (.5, [maximum, -maximum, minimum, -minimum],
+             [-maximum, maximum, -3 * minimum, 3 * minimum]),
+        )
+        for decay, a, b in cases:
+            with self.subTest(decay=decay):
+                before, after = torch.tensor(a), torch.tensor(b)
+                expected = self._exact_ema_reference(before, after, decay)
+                actual = before.clone()
+                _blend_weight_ema_(actual, after, decay)
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+        # Ordinary lanes outside the repair band retain the prior lerp or
+        # direct multiply-add, including nonfinite propagation and zero
+        # endpoints. No repaired value may alter the actual source.
+        a = torch.tensor([1., -1., 3., -2., 0., -0., maximum, -maximum,
+                          float("inf"), float("-inf"), float("nan"), 2.])
+        b = torch.tensor([-1., 1., 4., -5., -2., 2., -maximum, maximum,
+                          2., float("inf"), 1., float("nan")])
+        for decay in (.999, .1, .25):
+            with self.subTest(ordinary_decay=decay):
+                near, far, f = ((b, a, decay) if decay <= .5 else (a, b, 1.-decay))
+                same = (torch.signbit(a) == torch.signbit(b)) & torch.isfinite(a) & torch.isfinite(b)
+                ordinary = torch.where(same, torch.lerp(near, far, f),
+                                       a.mul(decay).add_(b, alpha=1.-decay))
+                result = a.clone()
+                _blend_weight_ema_(result, b, decay)
+                torch.testing.assert_close(result, ordinary, rtol=0, atol=0, equal_nan=True)
+
+        # The two leading products may cancel exactly even when the
+        # complement correction is more than 76 exponents smaller.
+        # Rebase the zero residual so that correction stays representable.
+        decay = 2.**-100
+        a, b = torch.tensor([2.**100, -2.**100]), torch.tensor([-1., 1.])
+        expected = self._exact_ema_reference(a, b, decay)
+        _blend_weight_ema_(a, b, decay)
+        torch.testing.assert_close(a, expected, rtol=0, atol=0)
+
+    def test_metrics_equal_per_sample_and_rng_seed(self):
+        stats = WindowMetrics()
+        for v in [1., 4., 10.]:
+            stats.add({name:torch.tensor(v) for name in METRIC_NAMES})
+        self.assertEqual(stats.count,3)
+        self.assertEqual(stats.mean(),dict.fromkeys(METRIC_NAMES,5.))
+        seed = (1<<63)-1
+        seed_model_rng(seed)
+        first = (random.random(), np.random.rand(), torch.rand(4))
+        seed_model_rng(seed)
+        self.assertEqual(first[:2],(random.random(),np.random.rand()))
+        torch.testing.assert_close(first[2],torch.rand(4),rtol=0,atol=0)
+
+
+class TestTrainingEngine(unittest.TestCase):
+    def test_metadata_h0_rejected_even_with_explicit_head_init(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg = smoke_config()
+            database = Path(td)/"database"
+            shutil.copytree(ROOT/"examples/database", database)
+            index = database/"index.sqlite3"
+            with closing(sqlite3.connect(index)) as conn:
+                with conn:
+                    conn.execute("UPDATE metadata SET thickness_median_normalized=?", (1e100,))
+            cfg["data"]["database"] = str(index)
+            cfg["model"]["prediction_heads"]["thickness"]["init_normalized"] = .03
+            engine = TrainingEngine(cfg)
+            with self.assertRaisesRegex(ValueError, "database metadata h0.*FP32"):
+                engine.run(on_evaluation=lambda *args: self.fail("evaluation must not run"))
+            self.assertIsNone(engine.model)
+            self.assertEqual(engine.progress.global_update, 0)
+
+    def test_real_stage_cannot_adopt_replacement_snapshot(self):
+        from rgformer.data import SnapshotIdentityError
+        with tempfile.TemporaryDirectory() as td:
+            cfg = smoke_config()
+            database = Path(td) / "database"
+            shutil.copytree(ROOT / "examples/database", database)
+            index = database / "index.sqlite3"
+            cfg["data"]["database"] = str(index)
+            cfg["train"]["stages"] = [
+                {"name": "first", "updates": 1},
+                {"name": "second", "updates": 1},
+            ]
+            engine = TrainingEngine(cfg)
+            completed = []
+
+            def on_event(event):
+                if event["event"] == "stage_complete" and event["stage_index"] == 0:
+                    # Stage one really trained and closed its loader/index.
+                    # Publish new metadata at exactly the connection boundary.
+                    with closing(sqlite3.connect(index)) as con, con:
+                        con.execute("UPDATE metadata SET database_id=?, "
+                                    "thickness_median_normalized=?", ("replacement", .125))
+
+            with self.assertRaisesRegex(SnapshotIdentityError, "snapshot metadata changed"):
+                engine.run(on_evaluation=lambda e, rec: completed.append(rec.global_update),
+                           on_event=on_event)
+            self.assertEqual(completed, [1])
+            self.assertEqual(engine.status, "failed")
+            self.assertEqual(engine.progress.global_update, 1)
+            self.assertEqual(engine.progress.global_draws, 1)
+            self.assertEqual(engine.progress.global_backward_samples, 1)
+            self.assertEqual(engine.progress.stage_index, 1)
+            self.assertEqual(engine.progress.stage_update, 0)
+            self.assertEqual(engine.ema.last_update, 1)
+            self.assertAlmostEqual(engine.h0, .02)
+            self.assertTrue(all(p.grad is None for p in engine.model.parameters()))
+            self.assertIsNone(engine.index._connection)
+
+    def test_real_multistage_updates(self):
+        cfg = smoke_config()
+        cfg["train"]["ema"].update(decay=.5, warmup_steps=1, update_every=2)
+        cfg["train"]["stages"] = [
+            {"name":"first","updates":1,"train":{"batch_size":2,"accum_steps":2}},
+            {"name":"frozen","updates":2,"data":{"num_points":32},
+             "train":{"freeze_modules":["decoder"],"eval_every_updates":1,
+                      "optimizer":{"lr":.0001,"weight_decay":.02},
+                      "module_lr_multipliers":{"stem":.25},
+                      "scheduler":{"warmup_ratio":0.,"min_lr_ratio":.2}}},
+            {"name":"reset","updates":1,"reset_optimizer":True,
+             "train":{"optimizer":{"betas":[.8,.95]},"amp":"bf16"}}
+        ]
+        original = deepcopy(cfg)
+        engine = TrainingEngine(cfg)
+        events, evals, draws, model_ids, opts = [], [], [], [], []
+        snapshots = []
+        def on_event(event):
+            events.append(event)
+            if event["event"] == "stage_start":
+                model_ids.append(id(engine.model))
+                opts.append(engine.optimizer)
+                self.assertEqual(tuple(g["name"] for g in engine.optimizer.param_groups), MODULE_GROUPS)
+                if engine.stage.index == 2:
+                    self.assertFalse(engine.optimizer.state)
+                    self.assertTrue(engine.model.decoder.training)
+                    self.assertEqual(engine.model.runtime_settings()["compute"], cfg["compute"])
+        def evaluate_boundary(e, record):
+            # Test-only integration boundary. No fabricated evaluation/checkpoint.
+            self.assertTrue(all(p.grad is None for p in e.model.parameters()))
+            self.assertEqual(record.global_update,e.ema.last_update)
+            self.assertEqual(record.stage_update,e.progress.stage_update)
+            p = next(e.model.decoder.parameters())
+            state = e.optimizer.state[p]
+            # This parameter must have a gradient in ordinary non-frozen updates.
+            self.assertIn("exp_avg",state)
+            raw = p.detach().cpu().clone()
+            shadow_name = next(n for n,q in e.model.named_parameters() if q is p)
+            ema = e.ema.state_dict()[shadow_name].cpu().clone()
+            snapshots.append((raw,ema,state["exp_avg"].cpu().clone(),state["step"].item()))
+            evals.append((record.stage, record.stage_update, record.global_update))
+            self.assertTrue(all(math.isfinite(v) for v in record.metrics.values()))
+            if record.stage == "frozen":
+                self.assertFalse(e.model.decoder.training)
+                self.assertFalse(p.requires_grad)
+                self.assertEqual(record.module_lrs["stem"],record.base_lr*.25)
+            if record.stage == "reset":
+                self.assertTrue(p.requires_grad and e.model.decoder.training)
+                self.assertEqual(record.module_lrs["stem"],record.base_lr)
+        def observed(model,sample,**kwargs):
+            draws.append(sample["sample_index"])
+            return backward_training_sample(model,sample,**kwargs)
+        old_precision = torch.get_float32_matmul_precision()
+        with patch("rgformer.training.backward_training_sample", side_effect=observed):
+            self.assertIs(engine.run(on_evaluation=evaluate_boundary,on_event=on_event),engine)
+        self.assertEqual(engine.status,"completed")
+        self.assertEqual(cfg,original)
+        self.assertEqual(len(set(model_ids)),1)
+        self.assertIs(opts[0],opts[1])
+        self.assertIsNot(opts[1],opts[2])
+        self.assertEqual(evals,[("first",1,1),("frozen",1,2),("frozen",2,3),("reset",1,4)])
+        expected=[]
+        for stage in engine.stages:
+            t=stage.config["train"]
+            g=torch.Generator().manual_seed(derive_seed(t["seed"],f"train_draw/stage/{stage.index}"))
+            for _ in range(stage.updates*t["accum_steps"]):
+                expected.extend(torch.randint(0,5,(t["batch_size"],),generator=g).tolist())
+        self.assertEqual(draws,expected)
+        self.assertEqual(engine.progress.global_update,4)
+        self.assertEqual(engine.progress.global_micro_batches,5)
+        self.assertEqual(engine.progress.global_draws,7)
+        self.assertEqual(engine.progress.global_backward_samples,7)
+        self.assertEqual(engine.evaluation_source["actual_count"],5)
+        self.assertAlmostEqual(engine.h0,.02)
+        torch.testing.assert_close(snapshots[0][0],snapshots[0][1],rtol=0,atol=0)
+        for i in (1,2):
+            torch.testing.assert_close(snapshots[i][0],snapshots[0][0],rtol=0,atol=0)
+            torch.testing.assert_close(snapshots[i][2],snapshots[0][2],rtol=0,atol=0)
+            self.assertEqual(snapshots[i][3],snapshots[0][3])
+        torch.testing.assert_close(snapshots[2][1],snapshots[1][1],rtol=0,atol=0)
+        torch.testing.assert_close(snapshots[3][1],.5*snapshots[2][1]+.5*snapshots[3][0])
+        self.assertEqual(snapshots[3][3],1)
+        self.assertEqual(torch.get_float32_matmul_precision(),old_precision)
+        updates=[x for x in events if x["event"]=="update"]
+        self.assertEqual([x["window_samples"] for x in updates],[4,1,1,1])
+        self.assertEqual([x["ema_updated"] for x in updates],[True,True,False,True])
+        self.assertEqual(len([x for x in events if x["event"]=="stage_complete"]),3)
+        self.assertEqual(events[-1]["event"],"run_complete")
+        with self.assertRaisesRegex(RuntimeError,"single-use"):
+            engine.run(on_evaluation=evaluate_boundary)
+
+    def test_real_default_decay_frozen_then_unfrozen_ema(self):
+        # Real bundled database, N+1 loss, optimizer steps and stage boundary.
+        # The initially frozen Stem must not move in the EMA solely because
+        # other modules train; after unfreezing it must follow the same EMA.
+        cfg = smoke_config()
+        cfg["train"]["ema"].update(decay=.999, warmup_steps=0, update_every=1)
+        cfg["train"]["stages"] = [
+            {"name": "frozen", "updates": 2,
+             "train": {"freeze_modules": ["stem"], "eval_every_updates": 1}},
+            {"name": "unfrozen", "updates": 1, "train": {"amp": "bf16"}},
+        ]
+        engine = TrainingEngine(cfg)
+        initial = {}
+        previous = {}
+        frozen_names = []
+        seen = []
+
+        def on_event(event):
+            if event["event"] == "stage_start" and event["stage_index"] == 0:
+                initial.update(engine.ema.snapshot())
+                previous.update(initial)
+                frozen_names.extend("stem." + n for n, _ in engine.model.stem.named_parameters())
+                self.assertTrue(frozen_names)
+
+        def on_evaluation(e, record):
+            self.assertEqual(e.ema.last_update, record.global_update)
+            shadow = e.ema.snapshot()
+            raw = e.model.state_dict()
+            self.assertTrue(all(p.grad is None for p in e.model.parameters()))
+            # An independently evaluated convex expression in FP64 is used
+            # only for comparison, not by the production EMA implementation.
+            for name, value in shadow.items():
+                if not value.is_floating_point():
+                    torch.testing.assert_close(value, raw[name], rtol=0, atol=0)
+                    continue
+                old, src = previous[name].double(), raw[name].detach().double()
+                expected = .999 * old + .001 * src
+                bound = 4 * torch.finfo(torch.float32).eps * (.999 * old.abs() + .001 * src.abs())
+                self.assertTrue(((value.double() - expected).abs() <= bound + 1e-45).all(), name)
+            if record.stage == "frozen":
+                for name in frozen_names:
+                    torch.testing.assert_close(raw[name], initial[name], rtol=0, atol=0)
+                    torch.testing.assert_close(shadow[name], initial[name], rtol=0, atol=0)
+            else:
+                self.assertTrue(any(not torch.equal(raw[n], initial[n]) for n in frozen_names))
+                self.assertTrue(any(not torch.equal(shadow[n], initial[n]) for n in frozen_names))
+            self.assertTrue(any(not torch.equal(shadow[n], initial[n]) for n in shadow
+                                if n not in frozen_names and shadow[n].is_floating_point()))
+            previous.update(shadow)
+            seen.append((record.stage, record.global_update))
+
+        engine.run(on_evaluation=on_evaluation, on_event=on_event)
+        self.assertEqual(engine.status, "completed")
+        self.assertEqual(seen, [("frozen", 1), ("frozen", 2), ("unfrozen", 3)])
+        self.assertEqual(engine.progress.global_update, 3)
+
+    def test_failed_window_never_steps_or_replaces_sample(self):
+        cfg=smoke_config()
+        cfg["train"]["accum_steps"]=2
+        engine=TrainingEngine(cfg)
+        calls,events,evals=[],[],[]
+        def fail_second(model,sample,**kwargs):
+            calls.append(sample["sample_index"])
+            if len(calls)==2:
+                raise ValueError("injected second-sample failure")
+            return backward_training_sample(model,sample,**kwargs)
+        with patch("rgformer.training.backward_training_sample",side_effect=fail_second):
+            with self.assertRaisesRegex(ValueError,"second-sample"):
+                engine.run(on_evaluation=lambda *a:evals.append(a),on_event=events.append)
+        self.assertEqual(engine.status,"failed")
+        self.assertEqual(len(calls),2)
+        self.assertEqual(engine.progress.global_draws,2)
+        self.assertEqual(engine.progress.global_backward_samples,1)
+        self.assertEqual(engine.progress.global_update,0)
+        self.assertFalse(engine.optimizer.state)
+        self.assertEqual(engine.ema.last_update,0)
+        self.assertFalse(evals)
+        self.assertTrue(all(p.grad is None for p in engine.model.parameters()))
+        self.assertEqual(events[-1]["event"],"run_failed")
+
+    def test_nonfinite_gradient_aborts_update(self):
+        cfg=smoke_config()
+        engine=TrainingEngine(cfg)
+        events=[]
+        def corrupt(model,sample,**kwargs):
+            values=backward_training_sample(model,sample,**kwargs)
+            p=next(p for p in model.parameters() if p.grad is not None)
+            p.grad.fill_(float("inf"))
+            return values
+        with patch("rgformer.training.backward_training_sample",side_effect=corrupt):
+            with self.assertRaisesRegex(RuntimeError,"non-finite"):
+                engine.run(on_evaluation=lambda *a:self.fail("invalid evaluation"),on_event=events.append)
+        self.assertEqual(engine.progress.global_update,0)
+        self.assertEqual(engine.ema.last_update,0)
+        self.assertFalse(engine.optimizer.state)
+        self.assertTrue(all(p.grad is None for p in engine.model.parameters()))
+        self.assertFalse(any(x["event"]=="update" for x in events))
+
+    def test_evaluation_failure_stops_at_completed_update(self):
+        cfg=smoke_config()
+        cfg["train"]["ema"]["enabled"]=False
+        cfg["train"]["stages"].append({"name":"never","updates":1})
+        engine=TrainingEngine(cfg)
+        events=[]
+        def fail_eval(e,record):
+            self.assertEqual(record.global_update,1)
+            self.assertIsNone(e.ema)
+            raise KeyboardInterrupt("evaluation cancelled")
+        with self.assertRaises(KeyboardInterrupt):
+            engine.run(on_evaluation=fail_eval,on_event=events.append)
+        self.assertEqual(engine.status,"cancelled")
+        self.assertEqual(engine.progress.global_update,1)
+        self.assertEqual(engine.progress.stage_index,0)
+        self.assertFalse(any(x["event"]=="stage_complete" for x in events))
+
+    @unittest.skipUnless(torch.cuda.is_available() and torch.cuda.is_bf16_supported(),
+                         "target CUDA BF16 device unavailable")
+    def test_cuda_bf16_real_update(self):
+        cfg=smoke_config("cuda:0","bf16")
+        cfg["train"]["accum_steps"]=2
+        engine=TrainingEngine(cfg)
+        records=[]
+        engine.run(on_evaluation=lambda e,r:records.append(r))
+        self.assertEqual(engine.progress.global_update,1)
+        self.assertEqual(engine.progress.global_draws,2)
+        self.assertEqual(engine.ema.last_update,1)
+        self.assertEqual(len(records),1)
+        self.assertTrue(all(p.dtype==torch.float32 and p.is_cuda for p in engine.model.parameters()))
+        self.assertTrue(all(x.device.type=="cuda" for x in engine.ema.state_dict().values()))
+
+
+if __name__ == "__main__":
+    unittest.main()

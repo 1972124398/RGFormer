@@ -1,0 +1,73 @@
+"""Shared recoverability policy for sample execution, not process/loader failures."""
+from __future__ import annotations
+
+import torch
+
+
+def restore_actions(actions, failure: BaseException | None = None) -> None:
+    """Attempt every independent restoration, without masking the primary error.
+
+    A failed restore is fatal to a surrounding transaction even if its body
+    completed. During unwinding, retain the original exception (including
+    KeyboardInterrupt) and attach secondary failures as diagnostic notes.
+    Actions are named so callers can distinguish the affected state.
+    """
+    cleanup_failure = None
+    for name, restore in actions:
+        try:
+            restore()
+        except BaseException as exc:
+            if failure is not None:
+                failure.add_note(f"{name} also failed: {exc!r}")
+            elif cleanup_failure is None:
+                cleanup_failure = exc
+                cleanup_failure.add_note(f"{name} failed")
+            else:
+                cleanup_failure.add_note(f"{name} also failed: {exc!r}")
+    if cleanup_failure is not None:
+        raise cleanup_failure
+
+
+def classify_execution_error(exc: BaseException, device: torch.device) -> tuple[str, bool]:
+    if isinstance(exc, KeyboardInterrupt):
+        return "cancelled", False
+    if isinstance(exc, FloatingPointError):
+        return "numerical_error", True
+    if isinstance(exc, (MemoryError, torch.OutOfMemoryError)):
+        return "resource_error", True
+    if isinstance(exc, RuntimeError):
+        message = str(exc).lower()
+        # CPU allocator failures and older runtime backends can report a
+        # plain RuntimeError instead of the PyTorch OOM subclass.
+        if any(marker in message for marker in (
+                "out of memory", "can't allocate memory", "cannot allocate memory",
+                "not enough memory", "std::bad_alloc", "cublas_status_alloc_failed",
+                "cudnn_status_alloc_failed")):
+            return "resource_error", True
+        # An unclassified CUDA execution error may leave a poisoned device
+        # context (e.g. illegal address/device assert). Do not keep evaluating
+        # on that context or falsely mark the fixed evaluation complete.
+        return "runtime_error", device.type == "cpu"
+    # Unexpected contract/programming errors are recorded with the partial
+    # result, but never treated as a recoverable single-object failure.
+    return "runtime_error", False
+
+
+def execution_device(value, *, bf16=False):
+    device = torch.device(value)
+    if device.type == "cpu":
+        # Explicit CPU diagnostic only. Never silently substitute for CUDA.
+        return torch.device("cpu")
+    if device.type != "cuda":
+        raise ValueError("RGFormer supports CUDA or explicit CPU diagnostics")
+    if not torch.cuda.is_available():
+        raise RuntimeError(f"configured device {value!r} requires CUDA")
+    device = torch.device("cuda", device.index if device.index is not None else 0)
+    if device.index >= torch.cuda.device_count():
+        raise RuntimeError(f"configured CUDA device does not exist: {device}")
+    if bf16:
+        with torch.cuda.device(device):
+            if not torch.cuda.is_bf16_supported(including_emulation=False):
+                raise RuntimeError(f"native BF16 is unavailable on {device}")
+    return device
+

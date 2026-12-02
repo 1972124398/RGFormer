@@ -1,0 +1,65 @@
+# Python / local environment
+__pycache__/
+*.py[cod]
+*.pyd
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+.venv/
+venv/
+env/
+build/
+dist/
+*.egg-info/
+.env
+.env.*
+!.env.example
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Real industrial datasets, generated outputs and model weights.
+# Keep the bundled examples/database and examples/geometry fixtures.
+# Place real data under data/ or outside the repository.
+/data/
+/database/
+/datasets/
+/runs/
+/outputs/
+/output/
+/checkpoints/
+/weights/
+/logs/
+/artifacts/
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.sqlite
+*.sqlite3
+*.db
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite3-wal
+*.sqlite3-shm
+*.db-wal
+*.db-shm
+*.ply
+*.pcd
+*.las
+*.laz
+*.xyz
+!examples/database/index.sqlite3
+
+# Machine-specific YAML (local dataset paths and experiment settings)
+/config.local.yaml
+/config.local.yml
+/configs/*.local.yaml
+/configs/*.local.yml

@@ -1,0 +1,196 @@
+data:
+  database: data/index.sqlite3
+  num_points: 8192
+  sampling: {grid_resolution: 32}
+loader:
+  num_workers: 4
+  prefetch_factor: 2
+  persistent_workers: true
+  pin_memory: true
+  non_blocking: true
+  worker_threads: 1
+
+model:
+  # 输入为用户已归一化的 XYZ，固定3维。
+  gc:
+    bottleneck_ratio: 0.5
+    bottleneck_dim: null
+    kernel_hidden_dims: [32, 32]
+    position_hidden_dims: [32, 32]
+    weight_hidden_dims: [32]  # 第一层等价分解，FP32 求和（§3.2）
+    stats_hidden_dims: [32]
+    scale_gate_hidden_dims: [64]
+    include_unweighted_mean: false
+    use_eigenvalues: false
+    radius_factor: 3.0
+    activation: gelu
+    dropout: 0.0
+  stem:
+    tokens: 1024
+    dim: 64
+    input_projection_dim: 32
+    conv_layers: 3  # GC 单元数
+    neighbors: [16, 32, 64]
+    layer_scale_init: 0.1
+    gc: {}
+  encoder:
+    drop_path_max: 0.05
+    transition_conv_layers: 1  # 目标 stage 可覆盖；仅配置容量减小时使用
+    block:
+      local_conv_layers: 1
+      attention_pre_conv_layers: 1
+      attention_post_conv_layers: 1
+      ema_groups: 8
+      gc: {}
+      channel_attention: {enabled: true, type: eca, kernel_size: 3, reduction: 4, layers: 2, hidden_dims: null, activation: gelu}
+      geometry_ema:
+        enabled: true
+        pointwise_hidden_dims: []
+        geometry_conv_layers: 1
+        neighbors: null
+        share_group_weights: true
+        gate_scale_init: 1.0
+        gate_bias_init: 0.0
+      global_attention: {enabled: true, head_dim: null, spatial_bias: true, bias_hidden_dims: [16], qkv_bias: true, dropout: 0.0, projection_dropout: 0.0}
+      local_gate: {enabled: true, hidden_dims: [32], bias_init: 0.0}
+      global_gate: {enabled: true, groups: 8, hidden_ratio: 0.5, hidden_dims: null, bias_init: 0.0}
+      ffn: {expansion: 4, hidden_dim: null, activation: swiglu, dropout: 0.1}
+      layer_scale_init: 0.1
+      dropout: 0.1
+    stages:
+      - {tokens: 1024, channels: 96, depth: 2, neighbors: [16, 32, 64], heads: 4}
+      - {tokens: 384, channels: 192, depth: 3, neighbors: [16, 32], heads: 6}
+      - {tokens: 128, channels: 256, depth: 4, neighbors: [8, 16], heads: 8}
+  memory:
+    dim: 256
+    output_norm: true
+    fine_tokens: 384
+    coarse_tokens: 128
+    fine_source_stage: 0
+    coarse_source_stage: -1
+    interpolation_neighbors: 3
+    fusion_hidden_dims: [128]
+    activation: gelu
+    dropout: 0.0
+  structure_encoder:
+    tokens: 64
+    dim: 256
+    output_norm: true
+    layers: 4
+    heads: 8
+    geometry_conv_layers: 1
+    attention_pre_conv_layers: 1
+    attention_post_conv_layers: 1
+    continuous_kernel_scales: [0.15, 0.4, 0.8]
+    continuous_bias_hidden_dims: [32]
+    gc: {}
+    channel_attention: {enabled: true, type: eca, kernel_size: 3, reduction: 4, layers: 2, hidden_dims: null, activation: gelu}
+    ema_groups: 8
+    geometry_ema: {enabled: true, pointwise_hidden_dims: [], geometry_conv_layers: 1, share_group_weights: true, gate_scale_init: 1.0, gate_bias_init: 0.0}
+    attention: {head_dim: null, spatial_bias: true, bias_hidden_dims: [16], qkv_bias: true, dropout: 0.0, projection_dropout: 0.0}
+    gate: {enabled: true, groups: 8, hidden_ratio: 0.5, hidden_dims: null, bias_init: 0.0}
+    ffn: {expansion: 4, hidden_dim: null, activation: swiglu, dropout: 0.1}
+    reference_init_scale: 0.5
+    reference_init_hidden_dims: [128]
+    reference_update_hidden_dims: [128]
+    reference_step: 0.25
+    layer_scale_init: 0.1
+    dropout: 0.1
+  decoder:
+    dim: 256
+    layers: 6
+    heads: 8
+    head_dim: null
+    qkv_bias: true
+    history_encoder: {hidden_dims: [128, 256], corner_hidden_dims: [32, 64], activation: gelu, dropout: 0.0}
+    causal_conv: {pre_layers: 2, post_layers: 1, kernel_size: 3, dilation: 1, groups: depthwise, pointwise_hidden_dims: [], activation: gelu, dropout: 0.0}
+    channel_gate: {enabled: true, reduction: 4, layers: 2, hidden_dims: null}
+    relation_bias: {enabled: true, hidden_dims: [64, 32]}
+    self_attention_gate: {enabled: true, groups: 8, hidden_dims: [128], bias_init: 0.0}
+    cross_attention: {spatial_bias: true, bias_hidden_dims: [16], reference_hidden_dims: [128]}
+    memory_gate: {enabled: true, groups: 8, hidden_ratio: 0.5, hidden_dims: null, bias_init: 0.0}
+    ffn: {expansion: 4, hidden_dim: null, activation: swiglu, dropout: 0.1}
+    layer_scale_init: 0.1
+    attention_dropout: 0.0
+    dropout: 0.1
+  prediction_heads:
+    shared_hidden_dims: [256]
+    activation: gelu
+    dropout: 0.0
+    center: {hidden_dims: [256, 128]}
+    rotation: {hidden_dims: [256, 128]}  # 非退化初始化见 §4.3
+    extent: {hidden_dims: [256, 128], init_normalized: [0.6, 0.3]}
+    thickness: {hidden_dims: [128, 64], init_normalized: null}
+    eos: {hidden_dims: [128, 64], bias_init: -2.0}
+
+geometry:
+  size_floor_normalized: 0.000001
+
+loss:
+  plate: 1.0
+  eos: 0.1
+  smooth_l1_beta: 0.02
+  thickness_weight: 0.02  # §5.2
+
+train:
+  device: cuda:0
+  amp: bf16
+  batch_size: 1
+  accum_steps: 4
+  reset_optimizer_default: false
+  optimizer: {lr: 0.0002, weight_decay: 0.01, betas: [0.9, 0.999], grad_clip: 1.0}
+  scheduler: {name: cosine_annealing, warmup_ratio: 0.05, min_lr_ratio: 0.1}
+  checkpoint: {encoder: true, structure: true, decoder: true}
+  ema: {enabled: true, decay: 0.999, update_every: 1, warmup_steps: 0, device: cuda:0}
+  freeze_modules: []
+  module_lr_multipliers: {}
+  loss_scale: {}
+  smooth_l1_beta_multiplier: 1.0
+  eval_every_updates: 1000
+  log_every_updates: 20
+  seed: 42  # 空间采样与训练样本顺序使用独立派生种子
+  output: runs/rgformer
+  # updates 为 optimizer.step 次数；以下为示例预算，不由数据库大小推导。
+  stages:
+    - name: stage_1
+      updates: 3000
+      data: {num_points: 8192}
+      train:
+        optimizer: {lr: 0.0002}
+        scheduler: {warmup_ratio: 0.05, min_lr_ratio: 0.1}
+        smooth_l1_beta_multiplier: 2.0
+    - name: stage_2
+      updates: 7000
+      reset_optimizer: false
+      data: {num_points: 8192}
+      train:
+        optimizer: {lr: 0.0001}
+        scheduler: {warmup_ratio: 0.05, min_lr_ratio: 0.1}
+        smooth_l1_beta_multiplier: 1.0
+
+compute:
+  knn_query_chunk: 256
+  geometry_message_chunk: 256
+  attention_query_chunk: 128
+  knn_distance_mode: direct
+  matmul_precision: highest
+
+evaluation:
+  use_ema: true
+  sample_count: 128  # 同一 run 固定无放回抽样评价；不限制训练样本池。
+  surface_grid_size: 16
+  surface_tolerance_ratio: 0.01
+  volume_iou: false  # 独立辅助报告，不参与 best 排序
+  volume_samples_per_plate: 2048
+  sample_timeout_seconds: 120
+  ranking_decimals: 4
+  seed: 42
+
+runtime:
+  sample_timeout_seconds: null  # 可选外部运行保护，不是 EOS 或板数限制
+
+infer:
+  eos_threshold: 0.5  # 同一 run 正式评价固定
+  export_midplanes: true
+  export_input_xyz: true
+  color_by_patch: true

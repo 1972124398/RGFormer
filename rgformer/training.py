@@ -1,0 +1,500 @@
+"""Training update engine, staged execution and formal evaluation boundary.
+
+The update engine is production code. The actual evaluation implementation
+is rgformer.evaluation.evaluate_training_update. The callback additionally
+owns persistence and logging; no production no-op or fabricated best exists.
+"""
+from __future__ import annotations
+
+from contextlib import contextmanager
+from copy import deepcopy
+from dataclasses import asdict, dataclass
+import logging
+from pathlib import Path
+import uuid
+
+import torch
+
+from .config import StageConfig, load_training_config, resolve_stages
+from .data import (PlateDataset, SnapshotIndex, derive_seed,
+                   fixed_evaluation_source, make_train_loader, seed_model_rng)
+from .geometry import Plate
+from .numeric_contract import require_fp32_scalar
+from .losses import sample_training_loss
+from .measurement import phase, observe_sample
+from .model import RGFormer
+from .runtime_errors import execution_device as _execution_device
+from .optimization import (WeightEMA, WindowMetrics, adamw_window_step,
+                           apply_stage_freeze, configure_adamw, stage_learning_rate)
+
+
+def backward_training_sample(model, sample, *, device, amp: str, h0: float,
+                             effective_loss, non_blocking: bool = False):
+    """Transfer and backpropagate one Dataset sample, returning detached metrics.
+
+    Do not divide the loss, clear gradients, clip, step or advance counters
+    here. The accumulation window normalizes gradients by the
+    actual number of successfully backpropagated samples (§8.3).
+    """
+    try:
+        with phase("train.transfer"):
+            points = sample["points"].to(device=device, non_blocking=non_blocking).unsqueeze(0)
+            point_mask = sample["point_mask"].to(device=device, non_blocking=non_blocking).unsqueeze(0)
+            target = Plate.from_mapping(sample["target_plates"]).to(
+                device, non_blocking=non_blocking)
+        result = sample_training_loss(
+            model, points, point_mask, target, amp=amp, h0=h0,
+            effective_loss=effective_loss)
+        with phase("train.backward"):
+            result.loss.backward()
+        return result.metrics
+    except Exception as exc:
+        # Preserve the error type (e.g. CUDA OOM or FloatingPointError) and
+        # identity; the caller must abort the window, not skip or redraw.
+        exc.add_note(f"training sample_index={sample.get('sample_index')!r}, "
+                     f"sample_id={sample.get('sample_id')!r}")
+        raise
+
+
+@dataclass
+class TrainingProgress:
+    """In-memory counters only; this is not a resumable checkpoint state.
+
+    Draws count samples in full micro-batches delivered to the main process,
+    including repeated indices. Prefetch and failed reads are not reported
+    as consumed batches. Backward counts distinguish interrupted windows.
+    """
+    global_update: int = 0
+    global_micro_batches: int = 0
+    global_draws: int = 0
+    global_backward_samples: int = 0
+    stage_index: int = -1
+    stage_update: int = 0
+    stage_micro_batches: int = 0
+    stage_draws: int = 0
+    stage_backward_samples: int = 0
+
+    def begin_stage(self, index: int) -> None:
+        self.stage_index = index
+        self.stage_update = 0
+        self.stage_micro_batches = 0
+        self.stage_draws = 0
+        self.stage_backward_samples = 0
+
+    def consume_batch(self, size: int) -> None:
+        self.global_micro_batches += 1
+        self.stage_micro_batches += 1
+        self.global_draws += size
+        self.stage_draws += size
+
+    def backward_done(self) -> None:
+        self.global_backward_samples += 1
+        self.stage_backward_samples += 1
+
+    def update_done(self) -> None:
+        self.global_update += 1
+        self.stage_update += 1
+
+
+@dataclass(frozen=True)
+class UpdateRecord:
+    """One successful optimizer step and its actual window statistics."""
+    stage: str
+    stage_index: int
+    global_update: int
+    stage_update: int
+    global_micro_batches: int
+    stage_micro_batches: int
+    global_draws: int
+    stage_draws: int
+    window_samples: int
+    window_micro_batches: int
+    base_lr: float
+    module_lrs: dict[str, float]
+    grad_norm: float
+    metrics: dict[str, float]
+    ema_updated: bool
+
+
+def evaluation_due(stage: StageConfig, update: int) -> bool:
+    interval = stage.config["train"]["eval_every_updates"]
+    return update == stage.updates or (interval > 0 and update % interval == 0)
+
+
+@contextmanager
+def _stage_batches(index, stage, sampling_seed):
+    """Own one bounded DataLoader/iterator for the stage, also on failure."""
+    config = stage.config
+    dataset = PlateDataset(index, config["data"]["num_points"],
+                           config["data"]["sampling"]["grid_resolution"], sampling_seed)
+    loader = iterator = None
+    failure = None
+    try:
+        # No persistent SQLite connection is inherited by worker processes.
+        index.close()
+        with phase("train.loader_start", device_time=False):
+            loader = make_train_loader(dataset, config, stage.updates, stage.index)
+            iterator = iter(loader)
+        yield iterator
+    except BaseException as exc:
+        failure = exc
+        raise
+    finally:
+        cleanup_failure = None
+        try:
+            # PyTorch has no public close for persistent DataLoader workers.
+            # Explicitly release workers, including failure/cancellation.
+            shutdown = getattr(iterator, "_shutdown_workers", None)
+            if shutdown is not None:
+                with phase("train.loader_shutdown", device_time=False):
+                    shutdown()
+        except BaseException as exc:
+            cleanup_failure = exc
+        finally:
+            del iterator, loader
+            try:
+                dataset.close()
+            except BaseException as exc:
+                if cleanup_failure is None:
+                    cleanup_failure = exc
+                else:
+                    cleanup_failure.add_note(f"dataset cleanup also failed: {exc!r}")
+        if cleanup_failure is not None:
+            if failure is None:
+                raise cleanup_failure
+            failure.add_note(f"DataLoader cleanup also failed: {cleanup_failure!r}")
+            for note in getattr(cleanup_failure, "__notes__", ()):
+                failure.add_note(note)
+
+
+class TrainingEngine:
+    """Single-use in-memory training run with a required formal evaluation hook.
+
+    Construct with a fully resolved base config from load_training_config().
+    `run(on_evaluation=..., on_event=...)` builds the real model once. The
+    evaluator is called at exact successful-update boundaries and must return
+    only after the fixed evaluation and any required saves complete, restoring
+    raw weights, modes, runtime settings and RNG (§7.3). Exceptions abort the
+    run. No dummy evaluator is supplied by production code.
+
+    Event payloads contain only plain metadata and detached scalar values.
+    Use evaluation.evaluate_training_update within the callback. The CLI
+    owns durable logs; CheckpointWriter owns model file publication
+    and new-run directory protection. No training-resume data is written here.
+    """
+    def __init__(self, base_config: dict):
+        self.base_config = deepcopy(base_config)
+        self.stages = resolve_stages(self.base_config)
+        self.run_id = uuid.uuid4().hex
+        self.progress = TrainingProgress()
+        self.status = "created"
+        self.model = None
+        self.optimizer = None
+        self.ema = None
+        self.index = None
+        self.h0 = None
+        self.evaluation_source = None
+        self.device = None
+        self.stage = None
+        self.sampling_seed = derive_seed(self.base_config["train"]["seed"], "space_sampling")
+
+    def _initialize(self):
+        base = self.base_config
+        train = base["train"]
+        self.device = _execution_device(
+            train["device"], bf16=(train["amp"] == "bf16" or any(
+                stage.config["train"]["amp"] == "bf16" for stage in self.stages)))
+        ema_config = deepcopy(train["ema"])
+        if ema_config["enabled"]:
+            ema_config["device"] = str(_execution_device(ema_config["device"]))
+        self.index = SnapshotIndex(base["data"]["database"])
+        self.h0 = self.index.metadata.thickness_scale(
+            base["geometry"]["size_floor_normalized"])
+        # Explicit thickness-head initialization is not a bypass: h0 is
+        # still the run-wide FP32 denominator in Hungarian/Plate loss.
+        require_fp32_scalar(self.h0, "database metadata h0", positive=True)
+        rules = base["evaluation"]
+        self.evaluation_source = fixed_evaluation_source(
+            self.index, rules["sample_count"], rules["seed"])
+        seed_model_rng(train["seed"])
+        self.model = RGFormer(base["model"], base["geometry"]).to(
+            device=self.device, dtype=torch.float32)
+        self.model.initialize_for_training(self.h0)
+        if ema_config["enabled"]:
+            self.ema = WeightEMA(self.model, ema_config)
+
+    def _begin_stage(self, stage):
+        self.stage = stage
+        self.progress.begin_stage(stage.index)
+        cfg, train = stage.config, stage.config["train"]
+        torch.set_float32_matmul_precision(cfg["compute"]["matmul_precision"])
+        self.model.set_runtime(
+            sampling_seed=self.sampling_seed,
+            grid_resolution=cfg["data"]["sampling"]["grid_resolution"],
+            compute=cfg["compute"], checkpoint=train["checkpoint"])
+        apply_stage_freeze(self.model, train["freeze_modules"])
+        self.optimizer = configure_adamw(
+            self.model, train, self.optimizer, reset=stage.reset_optimizer)
+
+    def _window(self, batches, effective_loss) -> UpdateRecord:
+        stage = self.stage
+        train = stage.config["train"]
+        loader = stage.config["loader"]
+        p = self.progress
+        metrics = WindowMetrics()
+        batch_size, accum_steps = train["batch_size"], train["accum_steps"]
+        for _ in range(accum_steps):
+            try:
+                with phase("train.data_wait", device_time=False):
+                    batch = next(batches)
+            except StopIteration as exc:
+                raise RuntimeError("training loader ended before the update budget") from exc
+            if not isinstance(batch, list) or len(batch) != batch_size:
+                raise RuntimeError("training requires a full micro-batch")
+            p.consume_batch(len(batch))
+            for sample in batch:
+                observe_sample(sample)
+                values = backward_training_sample(
+                    self.model, sample, device=self.device, amp=train["amp"],
+                    h0=self.h0, effective_loss=effective_loss,
+                    non_blocking=loader["non_blocking"])
+                p.backward_done()
+                metrics.add(values)
+            # Release CPU tensors before fetching another micro-batch.
+            del batch, sample, values
+
+        if metrics.count != batch_size * accum_steps:
+            raise RuntimeError("incomplete accumulation window")
+        means = metrics.mean()
+        base_lr = stage_learning_rate(stage.updates, p.stage_update + 1, train)
+        with phase("train.adamw"):
+            norm, rates = adamw_window_step(
+                self.optimizer, sample_count=metrics.count, base_lr=base_lr, train=train)
+        p.update_done()  # Only after AdamW step returns successfully.
+        try:
+            with phase("train.weight_ema"):
+                updated = self.ema.update(self.model, p.global_update) if self.ema is not None else False
+        finally:
+            self.optimizer.zero_grad(set_to_none=True)
+        return UpdateRecord(
+            stage=stage.name, stage_index=stage.index,
+            global_update=p.global_update, stage_update=p.stage_update,
+            global_micro_batches=p.global_micro_batches, stage_micro_batches=p.stage_micro_batches,
+            global_draws=p.global_draws, stage_draws=p.stage_draws,
+            window_samples=metrics.count, window_micro_batches=accum_steps,
+            base_lr=base_lr, module_lrs=rates, grad_norm=norm,
+            metrics=means, ema_updated=updated)
+
+    def _run_stage(self, stage, on_evaluation, emit):
+        self._begin_stage(stage)
+        train = stage.config["train"]
+        effective_loss = stage.effective_loss
+        emit("stage_start", stage=stage.name, stage_index=stage.index,
+             updates=stage.updates, planned_draws=stage.draws,
+             reset_optimizer=stage.reset_optimizer, config=deepcopy(stage.config),
+             effective_loss=deepcopy(effective_loss))
+        with _stage_batches(self.index, stage, self.sampling_seed) as batches:
+            for _ in range(stage.updates):
+                record = self._window(batches, effective_loss)
+                if (record.stage_update % train["log_every_updates"] == 0
+                        or record.stage_update == stage.updates):
+                    emit("update", **asdict(record))
+                if evaluation_due(stage, record.stage_update):
+                    on_evaluation(self, record)
+            # The sampler's finite budget contains exactly U*A batches;
+            # no additional sample is requested to detect a dataset tail.
+        if (self.progress.stage_update != stage.updates
+                or self.progress.stage_micro_batches != stage.updates * train["accum_steps"]
+                or self.progress.stage_draws != stage.draws
+                or self.progress.stage_backward_samples != stage.draws):
+            raise RuntimeError("stage training budget did not complete")
+        emit("stage_complete", stage=stage.name, **asdict(self.progress))
+
+    def run(self, *, on_evaluation, on_event=None):
+        if self.status != "created":
+            raise RuntimeError("TrainingEngine is single-use; no training resume")
+        if not callable(on_evaluation):
+            raise TypeError("a formal evaluation callback is required")
+        if on_event is not None and not callable(on_event):
+            raise TypeError("on_event must be callable")
+
+        def emit(event, **fields):
+            record = {"event": event, "run_id": self.run_id, **fields}
+            if on_event is not None:
+                on_event(record)
+            else:
+                logging.getLogger(__name__).info("%s", record)
+
+        previous_precision = torch.get_float32_matmul_precision()
+        self.status = "running"
+        try:
+            failure = None
+            try:
+                self._initialize()
+                emit("run_start", config=deepcopy(self.base_config),
+                     h0=self.h0, evaluation_source=deepcopy(self.evaluation_source),
+                     database=str(self.index.path), database_id=self.index.metadata.database_id,
+                     sample_count=len(self.index), sampling_seed=self.sampling_seed,
+                     planned_updates=sum(s.updates for s in self.stages),
+                     planned_draws=sum(s.draws for s in self.stages))
+                for stage in self.stages:
+                    self._run_stage(stage, on_evaluation, emit)
+            except BaseException as exc:
+                failure = exc
+                raise
+            finally:
+                # Cleanup belongs to the run's success boundary. Preserve an
+                # original failure if cleanup also fails, and restore precision
+                # even when closing the index fails.
+                cleanup_failure = None
+                for cleanup in (
+                    lambda: self.index.close() if self.index is not None else None,
+                    lambda: torch.set_float32_matmul_precision(previous_precision),
+                ):
+                    try:
+                        cleanup()
+                    except BaseException as exc:
+                        if failure is not None:
+                            failure.add_note(f"run cleanup also failed: {exc!r}")
+                        elif cleanup_failure is None:
+                            cleanup_failure = exc
+                        else:
+                            cleanup_failure.add_note(f"additional run cleanup failure: {exc!r}")
+                if cleanup_failure is not None:
+                    raise cleanup_failure
+            emit("run_complete", **asdict(self.progress))
+            self.status = "completed"
+            return self
+        except BaseException as exc:
+            self.status = "cancelled" if isinstance(exc, KeyboardInterrupt) else "failed"
+            if self.optimizer is not None:
+                try:
+                    self.optimizer.zero_grad(set_to_none=True)
+                except BaseException as cleanup_error:
+                    exc.add_note(f"gradient cleanup also failed: {cleanup_error!r}")
+            exc.add_note(f"run_id={self.run_id}, stage_index={self.progress.stage_index}, "
+                         f"global_update={self.progress.global_update}, "
+                         f"stage_update={self.progress.stage_update}, "
+                         f"global_draws={self.progress.global_draws}")
+            try:
+                emit("run_failed", status=self.status, error_type=type(exc).__name__,
+                     error=str(exc), notes=list(getattr(exc, "__notes__", ())),
+                     **asdict(self.progress))
+            except BaseException as log_error:
+                exc.add_note(f"failure logging also failed: {log_error!r}")
+            raise
+
+
+def run_training(*, config: Path, output: Path | None = None) -> None:
+    """Execute a new, real training run with durable diagnostics and last/best.
+
+    Resolve configuration/paths before touching output. Construct the writer
+    while the directory is empty, then claim it through the exclusive log.
+    No resume, external weight injection, or alternate training backend.
+    """
+    from .checkpoint import CheckpointWriter
+    from .run_logging import RunLog
+
+    base = load_training_config(config, output=output)
+    engine = TrainingEngine(base)
+    writer = CheckpointWriter(base["train"]["output"], engine.run_id)
+    with RunLog(writer.output, engine.run_id) as logs:
+        try:
+            logs({"event": "run_created", "run_id": engine.run_id,
+                  "config_path": str(Path(config).resolve()), "output": str(writer.output),
+                  "config": deepcopy(engine.base_config),
+                  "planned_updates": sum(s.updates for s in engine.stages),
+                  "planned_draws": sum(s.draws for s in engine.stages)})
+            logs.start_scalar_logs()
+            writer.on_event = logs
+            engine.run(on_evaluation=writer, on_event=logs)
+        except BaseException as exc:
+            try:
+                logs.record_failure(engine, exc)
+            except BaseException as log_error:
+                exc.add_note(f"failure logging also failed: {log_error!r}")
+            raise
+
+
+def run_checkpoint_evaluation(
+    *,
+    config: Path,
+    checkpoint: Path,
+    output: Path,
+    weights: str | None = None,
+    eos_threshold: float | None = None,
+    device: str | torch.device = "cuda:0",
+    cancelled=None,
+) -> None:
+    """Independent checkpoint evaluation, with no training-directory dependency.
+
+    The CLI chooses CUDA:0. Explicit CPU is available to in-process diagnostic
+    callers; never fall back silently. External YAML chooses ONLY the DB.
+    """
+    from .checkpoint import load_checkpoint_model
+    from .config import load_checkpoint_database
+    from .evaluation import evaluate_fixed, EvaluationAborted, EvaluationCancelled
+    from .export import prepare_result_directory, write_json_result
+    from .generation import eos_logit_threshold
+
+    output = prepare_result_directory(output, ("metrics.json",))
+    database = load_checkpoint_database(config)
+    loaded = load_checkpoint_model(checkpoint, weights=weights, device=device)
+    inference, evaluation = loaded.inference_config, loaded.evaluation_config
+    rules = evaluation["rules"]
+    threshold = inference["infer"]["eos_threshold"] if eos_threshold is None else eos_threshold
+    eos_logit_threshold(threshold)
+    meta = loaded.metadata
+    provenance = {
+        "checkpoint": str(loaded.checkpoint), "checkpoint_type": meta["checkpoint_type"],
+        "run_id": meta["run_id"], "weights_kind": loaded.weights_kind,
+        "stage": meta["stage"], "stage_index": meta["stage_index"],
+        "global_update": meta["global_update"], "stage_update": meta["stage_update"],
+        "database": str(database), "eos_threshold": float(threshold),
+        "device": str(loaded.device), "amp": inference["amp"],
+        "timeout_seconds": rules["sample_timeout_seconds"],
+        "evaluation_rules": rules, "evaluation_loader": evaluation["loader"],
+    }
+    if rules["volume_iou"]:
+        provenance["eval_integral_seed"] = derive_seed(rules["seed"], "eval_integral")
+    source = report = None
+    try:
+        with SnapshotIndex(database) as index:
+            source = fixed_evaluation_source(index, rules["sample_count"], rules["seed"],
+                                             saved=meta["evaluation_source"])
+            provenance["evaluation_source"] = source
+            report = evaluate_fixed(
+                loaded.model, index, source, inference, evaluation, device=loaded.device,
+                weights_kind=loaded.weights_kind, eos_threshold=threshold, cancelled=cancelled)
+        # The caller-owned index is also part of the success boundary.
+        if cancelled is not None and cancelled():
+            raise EvaluationCancelled("fixed evaluation cancelled before publication",
+                                      report.source, report.samples)
+    except (Exception, KeyboardInterrupt) as exc:
+        if source is None:
+            # An invalid database/fixed identity set cannot be represented
+            # as a sample-level failure of an established evaluation.
+            raise
+        if isinstance(exc, (EvaluationAborted, EvaluationCancelled)):
+            error = exc
+        else:
+            cls = EvaluationCancelled if isinstance(exc, KeyboardInterrupt) else EvaluationAborted
+            error = cls(f"{type(exc).__name__}: {exc}", source,
+                        report.samples if report is not None else ())
+            for note in getattr(exc, "__notes__", ()):
+                error.add_note(note)
+        # Even if all rows ran, failed index cleanup/cancellation makes them
+        # diagnostic only. A failed diagnostic write must not replace the
+        # execution failure (especially KeyboardInterrupt).
+        try:
+            write_json_result(output / "metrics.json", dict(
+                provenance, status="cancelled" if isinstance(error, EvaluationCancelled) else "aborted",
+                metrics=None, samples=list(error.samples), error_type=type(error).__name__,
+                error_message=str(error), error_notes=list(getattr(error, "__notes__", ()))))
+        except BaseException as write_error:
+            error.add_note(f"evaluation diagnostic write also failed: {write_error!r}")
+        if error is exc:
+            raise
+        raise error from exc
+    write_json_result(output / "metrics.json", dict(
+        provenance, status="completed", metrics=report.metrics, samples=list(report.samples)))

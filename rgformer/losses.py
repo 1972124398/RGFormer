@@ -1,0 +1,660 @@
+"""FP32 unordered plate supervision and balanced EOS (DESIGN §5, §6.1).
+
+The assignment is a discrete, per-sample CPU decision. Both its detached
+cost matrix and the differentiable matched costs use the same 4x4 corner
+distance kernel and D4 reduction. No geometric auxiliary targets are used.
+"""
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import NamedTuple
+
+import numpy as np
+from scipy.optimize import linear_sum_assignment
+import torch
+
+from .components import fp32_softplus
+from .measurement import phase
+from .numeric_contract import require_fp32_scalar
+from .geometry import (D4_PERMUTATIONS, Plate, midplane_corners,
+                       require_finite_predictions, stack_plates, take_plates,
+                       spatial_norm_half_units)
+
+
+# Internal scratch-space budget (plate pairs, not a plate-count limit).
+# The N x N assignment matrix itself is required by the Hungarian solver.
+DEFAULT_PAIR_CHUNK = 8192
+
+
+class PlateCostTerms(NamedTuple):
+    corner: torch.Tensor
+    weighted_thickness: torch.Tensor
+    thickness_mae_normalized: torch.Tensor
+
+    @property
+    def total(self) -> torch.Tensor:
+        return self.corner + self.weighted_thickness
+
+
+class PlateMatch(NamedTuple):
+    row_indices: torch.Tensor
+    col_indices: torch.Tensor
+    terms: PlateCostTerms
+
+
+@dataclass(frozen=True)
+class SampleLoss:
+    """One live, unscaled loss and detached FP32 scalar logging values.
+
+    Only `loss` needs to survive until backward. Metrics do not keep the
+    sample's autoregressive computation graph alive across accumulation.
+    """
+    loss: torch.Tensor
+    metrics: dict[str, torch.Tensor]
+
+
+def _cost_parameters(beta: float, h0: float, thickness_weight: float):
+    # FP32 tensor arithmetic can otherwise turn a finite Python scalar
+    # into zero or infinity without raising, silently changing supervision.
+    beta = require_fp32_scalar(beta, "smooth_l1_beta", positive=True)
+    h0 = require_fp32_scalar(h0, "h0", positive=True)
+    thickness_weight = require_fp32_scalar(
+        thickness_weight, "thickness_weight", nonnegative=True)
+    return beta, h0, thickness_weight
+
+
+def _validate_pair(pred: Plate, target: Plate, *, matched: bool = False):
+    pred.validate_shapes()
+    target.validate_shapes()
+    n, m = pred.center.shape[0], target.center.shape[0]
+    if n == 0 or m == 0:
+        raise ValueError("plate supervision requires nonempty predictions and targets")
+    if pred.center.device != target.center.device:
+        raise ValueError("predicted and target plates must be on the same device")
+    if matched and n != m:
+        raise ValueError("one-to-one plate supervision requires equal plate counts")
+    return n, m
+
+
+def _d4_indices(device: torch.device):
+    return (torch.arange(4, device=device, dtype=torch.long),
+            torch.tensor(D4_PERMUTATIONS, device=device, dtype=torch.long))
+
+
+def _rho_forward(distance: torch.Tensor, beta_t: torch.Tensor) -> torch.Tensor:
+    """Original stable FP32 radial SmoothL1 forward."""
+    small = distance < beta_t
+    x = torch.where(small, distance, 0.0)
+    quadratic = x * (0.5 * (x / beta_t))
+    linear = distance - 0.5 * beta_t
+    return torch.where(small, quadratic, linear)
+
+
+def _quadratic_vjp(x: torch.Tensor, beta: torch.Tensor,
+                   upstream: torch.Tensor) -> torch.Tensor:
+    """Evaluate upstream*x/beta, including very small nonzero slopes.
+
+    Normally form the bounded slope before multiplying by the incoming
+    gradient. If the slope itself is subnormal (or rounded to zero),
+    exponent arithmetic postpones that rounding until the final product.
+    The inactive fallback lanes use x=beta and upstream=0, so the extra
+    arithmetic has no contribution. No device-to-host branch is needed.
+    """
+    slope = x / beta
+    tiny = (x != 0) & (slope.abs() < torch.finfo(torch.float32).tiny)
+    xm, xe = torch.frexp(torch.where(tiny, x, beta))
+    gm, ge = torch.frexp(upstream.masked_fill(~tiny, 0))
+    bm, be = torch.frexp(beta)
+    mantissa = (xm * gm) / bm
+    exponent = xe + ge - be
+    # In a tiny-slope lane a finite FP32 upstream gives an exponent at
+    # most a few units above zero. Split off a normal power of two so
+    # ldexp does not round a subnormal *scale* before multiplying by the
+    # mantissa. Values below final FP32 representability may still be zero.
+    tail = exponent.clamp(-126, 0)
+    recovered = torch.ldexp(torch.ldexp(mantissa, exponent - tail), tail)
+    return torch.where(tiny, recovered, upstream * slope)
+
+
+class _RadialSmoothL1(torch.autograd.Function):
+    """Analytic radial derivative, not the VJP of forward factorization."""
+
+    @staticmethod
+    def forward(ctx, distance, beta_t):
+        ctx.save_for_backward(distance, beta_t)
+        return _rho_forward(distance, beta_t)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        distance, beta_t = ctx.saved_tensors
+        with torch.autocast(device_type=distance.device.type, enabled=False):
+            small = distance < beta_t
+            x = distance.masked_fill(~small, 0)
+            upstream = grad_output.masked_fill(~small, 0)
+            quadratic = _quadratic_vjp(x, beta_t, upstream)
+            return torch.where(small, quadratic, grad_output), None
+
+
+def _rho(distance: torch.Tensor, beta: float) -> torch.Tensor:
+    """Radial SmoothL1 for nonnegative FP32 distances.
+
+    Keep the stable forward x*(x/beta)/2, with the inactive quadratic
+    branch masked before division. Its factorized floating-point VJP is
+    not reliable for extreme inputs: half-products may round away a
+    representable derivative. The analytic derivative is x/beta below
+    beta and 1 otherwise, including the continuous slope at beta.
+    """
+    beta_t = distance.new_tensor(beta)
+    if torch.is_grad_enabled() and distance.requires_grad:
+        return _RadialSmoothL1.apply(distance, beta_t)
+    return _rho_forward(distance, beta_t)
+
+
+def _restore_thickness_units(mantissa, exponent):
+    """Restore signed FP32 terms with one final range-limited rounding.
+
+    Normalize first so an exponent outside [-150,129] can only give
+    a genuine zero or overflow. Split normal powers of two: ldexp must
+    not construct an infinite or subnormal power before multiplication.
+    """
+    m, shift = torch.frexp(mantissa)
+    e = (exponent + shift).clamp(-150, 129)
+    e = e.masked_fill(m == 0, 0)
+    tail = e.clamp(-126, 126)
+    return torch.ldexp(torch.ldexp(m, e - tail), tail)
+
+
+def _thickness_binary_parts(distance, beta, h0, weight, recover):
+    """Binary units for the actual stored FP32 ratio and coefficients.
+
+    Only finite selected lanes enter the alternate calculation. No
+    normalized ratio or squared ratio is materialized in original units.
+    The branch comparison also works for ratios outside FP32 range.
+    """
+    dm, de = torch.frexp(distance.masked_fill(~recover, 0.))
+    hm, he = torch.frexp(h0)
+    bm, be = torch.frexp(beta)
+    wm, we = torch.frexp(weight)
+    rm, adjust = torch.frexp(dm / hm)
+    re = de - he + adjust
+    small = (rm == 0) | (re < be) | ((re == be) & (rm < bm))
+    return rm, re, bm, be, hm, he, wm, we, small
+
+
+def _weighted_thickness_forward(distance, beta, h0, weight):
+    """Evaluate w*rho_beta(distance/h0) without a false range failure."""
+    ratio = distance / h0
+    radial = _rho_forward(ratio, beta)
+    ordinary = weight * radial
+    tiny = torch.finfo(torch.float32).tiny
+    recover = (torch.isfinite(distance) & (distance > 0)
+               & ((ratio < tiny) | ~torch.isfinite(ratio)
+                  | (radial < tiny) | ~torch.isfinite(radial)
+                  | ~torch.isfinite(ordinary)))
+    rm, re, bm, be, _, _, wm, we, small = _thickness_binary_parts(
+        distance, beta, h0, weight, recover)
+
+    # Quadratic: w*r^2/(2*beta). Linear: w*r*(1-beta/(2*r)).
+    # The latter correction is at most 1/2. A shift below -126 cannot
+    # affect the FP32 subtraction from one. Neutralize the quadratic
+    # lanes before division, including zero distance and unused lanes.
+    quad_m = (0.5 * wm * rm * rm) / bm
+    quad_e = we + 2 * re - be
+    correction = torch.ldexp(
+        0.5 * bm / rm.masked_fill(small, 1.),
+        (be - re).masked_fill(small, 0).clamp(-126, 2))
+    linear_m = wm * rm * (1. - correction)
+    linear_e = we + re
+    alternate = _restore_thickness_units(
+        torch.where(small, quad_m, linear_m),
+        torch.where(small, quad_e, linear_e))
+    return torch.where(recover, alternate, ordinary)
+
+
+class _WeightedThicknessRho(torch.autograd.Function):
+    """Analytic VJP of the *whole* weighted normalized thickness cost.
+
+    The ordinary expression uses the original FP32 operations. A finite
+    upstream can overflow or underflow when multiplied by the weight or
+    the radial slope, before division by h0 recovers the actual gradient.
+    Keep those products and quotients in binary units until the result.
+    """
+
+    @staticmethod
+    def forward(ctx, distance, beta, h0, weight):
+        ctx.save_for_backward(distance, beta, h0, weight)
+        return _weighted_thickness_forward(distance, beta, h0, weight)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        distance, beta, h0, weight = ctx.saved_tensors
+        with torch.autocast(device_type=distance.device.type, enabled=False):
+            ratio = distance / h0
+            small = ratio < beta
+            slope = torch.where(small, ratio.masked_fill(~small, 0.) / beta, 1.)
+            weighted = grad_output * weight
+            radial = weighted * slope
+            ordinary = radial / h0
+            tiny = torch.finfo(torch.float32).tiny
+            recover = (torch.isfinite(distance) & torch.isfinite(grad_output)
+                       & ((~torch.isfinite(ratio))
+                          | ((distance > 0) & ((ratio < tiny) | (slope < tiny)))
+                          | (~torch.isfinite(weighted)) | (~torch.isfinite(radial))
+                          | ((grad_output != 0) & (weighted.abs() < tiny))
+                          | ((distance > 0) & (grad_output != 0)
+                             & (radial.abs() < tiny))
+                          | (~torch.isfinite(ordinary))))
+            rm, re, bm, be, hm, he, wm, we, small = _thickness_binary_parts(
+                distance, beta, h0, weight, recover)
+            gm, ge = torch.frexp(grad_output.masked_fill(~recover, 0.))
+            # g*w/h0 times min(distance/(h0*beta), 1).
+            # All nonzero mantissas have ordinary magnitude; no reciprocal
+            # h0, weighted upstream or tiny slope is rounded separately.
+            base_m = gm * wm / hm
+            base_e = ge + we - he
+            alternate = _restore_thickness_units(
+                torch.where(small, base_m * rm / bm, base_m),
+                torch.where(small, base_e + re - be, base_e))
+            return torch.where(recover, alternate, ordinary), None, None, None
+
+
+def _weighted_thickness_rho(distance: torch.Tensor, beta: float, h0: float,
+                            weight: float) -> torch.Tensor:
+    """Shared FP32 thickness term for matching and differentiable recompute.
+
+    Positive scalars have already passed _cost_parameters. The disabled
+    term is handled by its caller; this helper never evaluates weight=0.
+    """
+    b, h, w = (distance.new_tensor(v) for v in (beta, h0, weight))
+    if torch.is_grad_enabled() and distance.requires_grad:
+        return _WeightedThicknessRho.apply(distance, b, h, w)
+    return _weighted_thickness_forward(distance, b, h, w)
+
+
+def _scaled_nonnegative_mean(values: torch.Tensor, dim: int, *,
+                             opposite_pairs: bool = False) -> torch.Tensor:
+    """FP32 nonnegative mean, optionally invariant to cyclic D4 reindexing."""
+    count = values.shape[dim]
+    # At this conservative threshold, even FP32 reduction rounding has
+    # ample headroom. Scale only the affected reduction, not other rows.
+    # A power of two preserves the significand of normal FP32 terms.
+    high = torch.amax(values.detach(), dim=dim, keepdim=True) > (
+        torch.finfo(torch.float32).max / (2 * count))
+    factor = float(1 << (count - 1).bit_length())
+    scale = 1.0 + high.to(dtype=values.dtype) * (factor - 1.0)
+    scaled = values / scale
+    if opposite_pairs:
+        # The four terms follow the *prediction's* cyclic corner order.
+        # Every D4 reindexing either swaps members of an opposite pair or
+        # swaps the two pairs. Both operations preserve the finite FP32
+        # sum, unlike a generic reduction whose grouping depends on order.
+        # Keep the same overflow protection, and apply the net mean scale
+        # once. With four terms scale is 1 or 4, so the final multiplier
+        # is exactly 1/4 or 1. No sort, new permutation or extra matching.
+        a, b, c, d = scaled.unbind(dim)
+        return ((a + c) + (b + d)) * (scale.squeeze(dim) * 0.25)
+    return scaled.mean(dim=dim) * scale.squeeze(dim)
+
+
+class _NonnegativeMean(torch.autograd.Function):
+    """Keep the forward reduction units out of the mathematical mean VJP."""
+
+    @staticmethod
+    def forward(ctx, values, dim):
+        ctx.dim = dim
+        ctx.shape = values.shape
+        return _scaled_nonnegative_mean(values, dim)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        with torch.autocast(device_type=grad_output.device.type, enabled=False):
+            grad = grad_output / ctx.shape[ctx.dim]
+            return grad.unsqueeze(ctx.dim).expand(ctx.shape), None
+
+
+def _mean_nonnegative(values: torch.Tensor, dim: int) -> torch.Tensor:
+    """Stable FP32 nonnegative mean and direct equal-weight derivative."""
+    if values.shape[dim] == 1:
+        # A squeeze view can retain requires_grad inside no_grad (the metric
+        # path). A true reduction preserves the caller's autograd mode.
+        return values.mean(dim=dim)
+    if torch.is_grad_enabled() and values.requires_grad:
+        return _NonnegativeMean.apply(values, dim)
+    return _scaled_nonnegative_mean(values, dim)
+
+
+
+def _corner_mean_in_original_units(values, half_units):
+    """Four radial terms per D4 candidate; restore units only after mean."""
+    # In a wide candidate, every term is in common half units. A finite
+    # norm of a three-component FP32 vector is at most sqrt(3)*FP32_MAX;
+    # hence each half term is representable. Ordinary candidates keep
+    # their original units and the same mathematical mean. The final mean
+    # can still legitimately overflow and is not clipped.
+    wide = half_units.any(dim=-1, keepdim=True)
+    common_values = torch.where(wide & ~half_units, values * 0.5, values)
+    # Unit selection and the scale are permutation invariant; pair
+    # opposite corners after converting to common units. The analytic
+    # _MixedUnitCornerMean VJP below is still g/4 or g/2 per input.
+    mean = _scaled_nonnegative_mean(common_values, -1, opposite_pairs=True)
+    return torch.where(wide.squeeze(-1), mean * 2., mean)
+
+
+class _MixedUnitCornerMean(torch.autograd.Function):
+    """The mathematical mean VJP, not a derivative of the unit changes."""
+
+    @staticmethod
+    def forward(ctx, values, half_units):
+        ctx.save_for_backward(half_units)
+        return _corner_mean_in_original_units(values, half_units)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        half_units, = ctx.saved_tensors
+        with torch.autocast(device_type=grad_output.device.type, enabled=False):
+            g = grad_output.unsqueeze(-1)
+            # Avoid multiplying g by 2 before dividing by the four
+            # corners: that can overflow for an otherwise finite VJP.
+            # The half-unit norm's VJP restores the remaining factor 1/2.
+            return torch.where(half_units, g * 0.5, g * 0.25), None
+
+
+def _d4_corner_cost(delta, beta, corner_indices, permutations):
+    """Shared D4 loss with overflow-aware, per-distance FP32 units."""
+    distance, half_units = spatial_norm_half_units(delta)
+    # A finite norm that overflowed FP32 necessarily lies in the linear
+    # segment (beta itself is representable). In half units the radial
+    # cost is distance/2 - beta/4, including the actual beta correction.
+    radial = torch.where(half_units, distance - 0.25 * beta, _rho(distance, beta))
+    selected = radial[..., corner_indices, permutations]
+    units = half_units[..., corner_indices, permutations]
+    if torch.is_grad_enabled() and selected.requires_grad:
+        means = _MixedUnitCornerMean.apply(selected, units)
+    else:
+        means = _corner_mean_in_original_units(selected, units)
+    return means.min(dim=-1).values
+
+
+def _difference_roundoff(left, right, difference):
+    """Low part of a finite FP32 subtraction (error-free TwoDiff).
+
+    Under ordinary round-to-nearest arithmetic, left - right is the
+    exact real sum of difference and this residual. The caller limits
+    recovery to finite intermediates; overflow/FTZ are not repaired here.
+    """
+    virtual_right = left - difference
+    virtual_left = difference + virtual_right
+    return (left - virtual_left) - (right - virtual_right)
+
+
+def _corner_delta(pred_centers, ref_centers, pred_offsets, ref_offsets):
+    """World-space corner differences with cancellation-aware FP32 sums.
+
+    Keep the original translation-invariant relative geometry. When a
+    rounded center difference almost cancels a rounded offset difference,
+    either subtraction may have discarded the remaining corner error.
+    For opposite-sign differences within a factor of two the addition
+    itself is exact (Sterbenz); recover the low parts of both preceding
+    subtractions, not a new world-coordinate subtraction.
+
+    The low parts are numerical corrections only. The VJP remains that
+    of (pred_center-ref_center)+(pred_offset-ref_offset), including
+    gradients to rotation/extent through the original relative corners.
+    """
+    center_delta = pred_centers - ref_centers
+    pred_local = pred_offsets.unsqueeze(-2)
+    ref_local = ref_offsets.unsqueeze(-3)
+    offset_delta = pred_local - ref_local
+    center = center_delta[..., None, None, :]
+    delta = center + offset_delta
+    with torch.no_grad():
+        # Retain the ordinary expression outside the cancellation region.
+        # Opposite signs and |a+b| <= min(|a|,|b|) are the factor-two
+        # condition; require finite, nonzero operands. No host branch.
+        a, b = center.abs(), offset_delta.abs()
+        cancels = ((center < 0) != (offset_delta < 0)) & (a > 0) & (b > 0)
+        cancels = cancels & torch.isfinite(delta) & (delta.abs() <= torch.minimum(a, b))
+        center_low = _difference_roundoff(
+            pred_centers, ref_centers, center_delta)[..., None, None, :]
+        offset_low = _difference_roundoff(pred_local, ref_local, offset_delta)
+        low = center_low + offset_low
+        # Preserve a residual of the low-part addition as well: if its
+        # rounded high part cancels delta, a smaller low part can remain.
+        tail = _difference_roundoff(center_low, -offset_low, low)
+        recover = cancels & torch.isfinite(low) & torch.isfinite(tail)
+        low = low.masked_fill(~recover, 0.)
+        tail = tail.masked_fill(~recover, 0.)
+    return (delta + low) + tail
+
+
+def _pair_terms(pred_centers: torch.Tensor, ref_centers: torch.Tensor,
+                pred_offsets: torch.Tensor, ref_offsets: torch.Tensor,
+                pred_h: torch.Tensor, ref_h: torch.Tensor, *,
+                corner_indices: torch.Tensor, permutations: torch.Tensor,
+                beta: float, h0: float, thickness_weight: float) -> PlateCostTerms:
+    """Broadcast over paired dimensions; last corner dimensions are [4,3].
+
+    Form D[k,l] only once, never an eight-permutation distance tensor.
+    `min(dim=...)` selects one minimum in a tie (permitted by §5.3).
+    Caller explicitly disables autocast and supplies FP32 tensors.
+    """
+    # Each corner is center + relative corner. Subtract the centers and
+    # the local offsets separately before combining them; forming absolute
+    # FP32 corners first can erase small extents/orientation differences
+    # when two plates share a large common translation. This is exactly
+    # the same world-space corner difference, not a center-aligned loss.
+    delta = _corner_delta(pred_centers, ref_centers, pred_offsets, ref_offsets)
+    # [...,4,4] radial SmoothL1, NOT componentwise. A finite corner
+    # norm may exceed FP32 although the selected four-corner mean fits.
+    corner = _d4_corner_cost(delta, beta, corner_indices, permutations)
+    abs_h = (pred_h - ref_h).abs()
+    if thickness_weight == 0.0:
+        # A disabled loss must not evaluate an unneeded, potentially
+        # unrepresentable ratio. Keep a zero-gradient edge to thickness so
+        # direct callers can still backpropagate to the disabled head.
+        # abs_h is finite for finite positive FP32 plate dimensions.
+        weighted_h = abs_h * 0.0
+    else:
+        # Keep the whole weighted normalized term together: the
+        # intermediate ratio or radial derivative need not fit in FP32
+        # when the actual weighted cost and VJP do.
+        weighted_h = _weighted_thickness_rho(abs_h, beta, h0, thickness_weight)
+    return PlateCostTerms(corner, weighted_h, abs_h)
+
+
+@torch.no_grad()
+def plate_cost_matrix(pred: Plate, target: Plate, beta: float, h0: float,
+                      thickness_weight: float, *,
+                      pair_chunk: int = DEFAULT_PAIR_CHUNK) -> torch.Tensor:
+    """Detached FP32 [N,M] costs on the input device.
+
+    Tile both axes so each call to the common kernel handles at most
+    pair_chunk plate pairs, including when the reference set exceeds the
+    scratch-space budget. Corner geometry is constructed once per set.
+    """
+    n, m = _validate_pair(pred, target)
+    beta, h0, thickness_weight = _cost_parameters(beta, h0, thickness_weight)
+    if type(pair_chunk) is not int or pair_chunk < 1:
+        raise ValueError("pair_chunk must be a positive integer")
+    with torch.autocast(device_type=pred.center.device.type, enabled=False):
+        a = midplane_corners(pred, relative=True)
+        b = midplane_corners(target, relative=True)
+        pred_h, ref_h = pred.thickness[:, 0], target.thickness[:, 0]
+        corner_indices, permutations = _d4_indices(a.device)
+        costs = a.new_empty((n, m), dtype=torch.float32)
+        cols = min(m, pair_chunk)
+        rows = max(1, pair_chunk // cols)
+        for i in range(0, n, rows):
+            for j in range(0, m, cols):
+                si, sj = slice(i, i + rows), slice(j, j + cols)
+                terms = _pair_terms(
+                    pred.center[si, None], target.center[None, sj],
+                    a[si, None], b[None, sj], pred_h[si, None], ref_h[None, sj],
+                    corner_indices=corner_indices, permutations=permutations,
+                    beta=beta, h0=h0, thickness_weight=thickness_weight)
+                costs[si, sj] = terms.total
+        return costs
+
+
+def matched_plate_terms(pred: Plate, target: Plate, beta: float, h0: float,
+                        thickness_weight: float) -> PlateCostTerms:
+    """Elementwise paired costs [N], retaining gradients to original plates."""
+    _validate_pair(pred, target, matched=True)
+    beta, h0, thickness_weight = _cost_parameters(beta, h0, thickness_weight)
+    with torch.autocast(device_type=pred.center.device.type, enabled=False):
+        corner_indices, permutations = _d4_indices(pred.center.device)
+        return _pair_terms(
+            pred.center, target.center,
+            midplane_corners(pred, relative=True), midplane_corners(target, relative=True),
+            pred.thickness[:, 0], target.thickness[:, 0],
+            corner_indices=corner_indices, permutations=permutations,
+            beta=beta, h0=h0, thickness_weight=thickness_weight)
+
+
+def matched_plate_cost(pred: Plate, target: Plate, beta: float, h0: float,
+                       thickness_weight: float) -> torch.Tensor:
+    return matched_plate_terms(pred, target, beta, h0, thickness_weight).total
+
+
+def match_plate_set(pred: Plate, target: Plate, beta: float, h0: float,
+                    thickness_weight: float, *,
+                    pair_chunk: int = DEFAULT_PAIR_CHUNK) -> PlateMatch:
+    """Exactly one global Hungarian assignment, then differentiable recompute.
+
+    Only the cost matrix crosses to CPU; its graph does not exist. The
+    matched gather reads original FP32 plate parameters, not detached copies.
+    """
+    _validate_pair(pred, target, matched=True)
+    with torch.no_grad():
+        with phase("match.cost_matrix"):
+            cost = plate_cost_matrix(pred, target, beta, h0, thickness_weight,
+                                     pair_chunk=pair_chunk)
+        with phase("match.to_cpu", device_time=False):
+            cost_cpu = cost.cpu().numpy()
+            del cost
+        with phase("match.hungarian", device_time=False):
+            if not np.isfinite(cost_cpu).all():
+                raise FloatingPointError("non-finite matching cost")
+            row, col = linear_sum_assignment(cost_cpu)
+            del cost_cpu
+        with phase("match.indices_to_device"):
+            row_idx = torch.as_tensor(row, device=pred.center.device, dtype=torch.long)
+            col_idx = torch.as_tensor(col, device=pred.center.device, dtype=torch.long)
+    with phase("match.matched_recompute"):
+        terms = matched_plate_terms(take_plates(pred, row_idx),
+                                    take_plates(target, col_idx),
+                                    beta, h0, thickness_weight)
+    return PlateMatch(row_idx, col_idx, terms)
+
+
+def _eos_vector(eos_logits: Sequence[torch.Tensor]) -> torch.Tensor:
+    if len(eos_logits) < 2 or any(x.numel() != 1 for x in eos_logits):
+        raise ValueError("expected N+1 single-sample EOS logits with N >= 1")
+    return torch.stack([x.float().reshape(()) for x in eos_logits])
+
+
+def _balanced_eos(logits: torch.Tensor) -> torch.Tensor:
+    # Separate half weights before adding; the sum of two finite group
+    # losses may overflow even when their balanced mean is representable.
+    return (0.5 * _mean_nonnegative(fp32_softplus(logits[:-1]), 0)
+            + 0.5 * fp32_softplus(-logits[-1]))
+
+
+def balanced_eos_bce(eos_logits: Sequence[torch.Tensor]) -> torch.Tensor:
+    """Equal weight for the ADD group and the single terminal EOS."""
+    if len(eos_logits) < 2:
+        raise ValueError("balanced EOS requires at least one ADD and one EOS")
+    with torch.autocast(device_type=eos_logits[0].device.type, enabled=False):
+        return _balanced_eos(_eos_vector(eos_logits))
+
+
+def sample_training_loss(model, points: torch.Tensor, point_mask: torch.Tensor,
+                         target_plates: Plate, *, amp: str, h0: float,
+                         effective_loss: Mapping[str, float],
+                         pair_chunk: int = DEFAULT_PAIR_CHUNK) -> SampleLoss:
+    """One sample's only formal objective (DESIGN §6.1).
+
+    `effective_loss` is StageConfig.effective_loss: beta and the two loss
+    weights already include stage multipliers. The caller controls train/
+    freeze modes, runtime configuration and backward/optimizer lifecycle.
+    `h0` comes from the run's database metadata, never the current sample.
+
+    N determines only the loop length. Neither targets nor the EOS decision
+    feed back into the model. The terminal candidate is not an ADD.
+    """
+    target_plates.validate_shapes()
+    n = target_plates.center.shape[0]
+    if n < 1:
+        raise ValueError("training requires at least one reference plate")
+    if (points.ndim != 3 or points.shape[0] != 1 or points.shape[-1] != 3
+            or points.dtype != torch.float32 or point_mask.shape != points.shape[:2]
+            or point_mask.dtype != torch.bool or point_mask.device != points.device
+            or target_plates.center.device != points.device):
+        raise ValueError("expected one FP32 [1,M,3] sample, bool mask and FP32 targets on one device")
+    if amp not in ("fp32", "bf16"):
+        raise ValueError("amp must be fp32 or bf16")
+    beta, h0, thickness_weight = _cost_parameters(
+        effective_loss["smooth_l1_beta"], h0, effective_loss["thickness_weight"])
+    lambda_plate = require_fp32_scalar(effective_loss["plate"], "effective loss.plate",
+                                       positive=True)
+    lambda_eos = require_fp32_scalar(effective_loss["eos"], "effective loss.eos",
+                                     positive=True)
+
+    pred_plates, pred_raw, eos_logits = [], [], []
+    # A fresh autocast scope for exactly one encode and all N+1 steps.
+    # The same implementation also runs small CPU diagnostics.
+    with torch.autocast(device_type=points.device.type, dtype=torch.bfloat16,
+                        enabled=(amp == "bf16")):
+        with phase("train.encode"):
+            memory = model.encode(points, point_mask)
+            state = model.init_decode_state(memory)
+        with phase("train.decode"):
+            prev = None
+            for t in range(n + 1):
+                with phase("train.decode_step"):
+                    out, state = model.decode_step(memory, state, prev_plate=prev)
+                eos_logits.append(out.eos_logits)
+                if t < n:
+                    prev = out.plate
+                    pred_plates.append(prev)
+                    pred_raw.append(out.geometry_raw)
+    # Do not inspect terminal geometry: even a non-finite unused terminal
+    # candidate is not an ADD. Every EOS logit is checked, including t=N.
+    with phase("train.finite_sync", device_time=False):
+        require_finite_predictions(pred_raw, pred_plates, eos_logits)
+    # Drop the outer references to the final cache and unused terminal head.
+    # The autograd graph still owns everything needed by the actual losses.
+    del memory, state, out, prev, pred_raw
+
+    with torch.autocast(device_type=points.device.type, enabled=False):
+        pred = stack_plates(pred_plates)
+        del pred_plates
+        with phase("train.match"):
+            match = match_plate_set(pred, target_plates, beta, h0, thickness_weight,
+                                    pair_chunk=pair_chunk)
+        with phase("train.loss_reduce"):
+            terms = match.terms
+            plate_loss = _mean_nonnegative(terms.total, 0)
+            logits = _eos_vector(eos_logits)
+            eos_loss = _balanced_eos(logits)
+            loss = lambda_plate * plate_loss + lambda_eos * eos_loss
+            if not bool(torch.isfinite(loss).item()):
+                raise FloatingPointError("non-finite training loss")
+            if not loss.requires_grad:
+                raise RuntimeError("training loss has no gradient path")
+
+            # Metrics are sample means, not plate-count-weighted window means.
+            # The fixed 0-logit logging threshold does not affect the loss.
+            with torch.no_grad():
+                metrics = {
+                    "loss": loss.detach(),
+                    "loss_plate": plate_loss.detach(),
+                    "loss_eos": eos_loss.detach(),
+                    "corner_loss": _mean_nonnegative(terms.corner, 0),
+                    "weighted_thickness_loss": _mean_nonnegative(terms.weighted_thickness, 0),
+                    "thickness_mae_normalized": _mean_nonnegative(terms.thickness_mae_normalized, 0),
+                    "add_accuracy": (logits[:-1] < 0).float().mean(),
+                    "eos_accuracy": (logits[-1] >= 0).float(),
+                }
+    return SampleLoss(loss, metrics)

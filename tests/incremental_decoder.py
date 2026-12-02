@@ -1,0 +1,906 @@
+"""EC-05: real incremental Decoder math, fixed caches and cross-step gradients."""
+from copy import deepcopy
+from pathlib import Path
+import math
+import unittest
+from unittest.mock import patch
+
+import torch
+from torch.nn import functional as F
+
+from rgformer.config import load_training_config, MODULE_GROUPS
+from rgformer.decoder import (CausalConvUnit, Decoder, HistoryEncoder, HistoryAttention,
+                              PredictionHeads, MemoryRead, ChannelGate, history_relations, sinusoidal_position)
+from rgformer.geometry import (Plate, history_geometry, parameterize_plate,
+                               rotation_6d_to_matrix, spatial_dot3)
+from rgformer.components import four_corner_mean, fp32
+from rgformer.memory import MemoryBank, MemoryBanks
+from rgformer.model import RGFormer
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def configuration():
+    return load_training_config(ROOT / "configs/smoke.yaml")
+
+
+def synthetic_plates(batch=2):
+    raw = torch.tensor([[0.1, -0.2, 0.3, 1., 2., 3., -2., 1., 1.,
+                         0.8, -0.4, -2.3]]).repeat(batch,1)
+    raw[:,0] += torch.arange(batch)*0.4
+    return parameterize_plate(raw, 1e-6)
+
+
+def banks(model, device="cpu"):
+    torch.manual_seed(67)
+    b, m, n = 2, 5, 3
+    def bank(count, dim, mask):
+        return MemoryBank(torch.randn(b,count,dim,device=device,requires_grad=True),
+                          torch.randn(b,count,3,device=device,requires_grad=True),
+                          torch.tensor(mask,device=device,dtype=torch.bool))
+    return MemoryBanks(bank(m,model["memory"]["dim"],[[1,1,0,1,0],[0]*m]),
+                       bank(n,model["structure_encoder"]["dim"],[[1]*n,[1]*n]))
+
+
+class TestDecoderMath(unittest.TestCase):
+    def test_saturated_decoder_channel_gate(self):
+        cfg = dict(enabled=True, hidden_dims=[], reduction=1, layers=1)
+        module = ChannelGate(2,cfg)
+        with torch.no_grad():
+            module.mlp.last.weight.zero_()
+            module.mlp.last.bias.copy_(torch.tensor([20.,-20.]))
+        x = torch.tensor([[[2.,3.]]],requires_grad=True)
+        y = module(x)
+        bias = module.mlp.last.bias.detach().double().requires_grad_()
+        ref = 2*x.detach().double()*bias.sigmoid()
+        ref.sum().backward()
+        torch.testing.assert_close(y,ref.float(),rtol=2e-6,atol=0)
+        y.sum().backward()
+        torch.testing.assert_close(module.mlp.last.bias.grad,bias.grad.float(),
+                                   rtol=3e-6,atol=0)
+        self.assertGreater(module.mlp.last.bias.grad[0].item(),0.)
+
+    def setUp(self):
+        torch.manual_seed(35)
+        self.cfg = configuration()
+        self.dec = self.cfg["model"]["decoder"]
+
+    def test_d4_history_and_odd_position(self):
+        # All eight rectangle representations including a sign flip of n.
+        cfg = self.dec["history_encoder"]
+        cfg["dropout"] = 0.4
+        enc = HistoryEncoder(15,cfg).train()
+        plate = synthetic_plates()
+        result = []
+        for swap in (False,True):
+            for sign0 in (-1,1):
+                for sign1 in (-1,1):
+                    u,v = plate.rotation[:,:,0],plate.rotation[:,:,1]
+                    extent = plate.extent
+                    if swap:
+                        u,v = v,u
+                        extent = extent.flip(-1)
+                    u,v = u*sign0,v*sign1
+                    p = Plate(plate.center,torch.stack((u,v,torch.cross(u,v,dim=-1)),dim=-1),
+                              extent,plate.thickness)
+                    torch.manual_seed(7)
+                    result.append(enc(p))
+        for x in result:
+            torch.testing.assert_close(x,result[0],atol=2e-6,rtol=2e-5)
+        for t in (0,1,193,123456):
+            pe = sinusoidal_position(t,15,plate.center)
+            i = torch.arange(15)
+            angles = t / 10000**(2*(i//2)/15)
+            expected = torch.where(i%2==0,angles.sin(),angles.cos())
+            torch.testing.assert_close(pe,expected,rtol=0,atol=0.003 if t>10000 else 1e-5)
+        cfg["corner_hidden_dims"] = []
+        self.assertEqual(HistoryEncoder(15,cfg).history.first.in_features,18)
+
+    def test_history_corner_mean_finite_and_d4_consistent(self):
+        # Actual learned corner affine and history projection. Every encoded
+        # value, mathematical mean, max and final token is representable.
+        # Ordinary FP32 mean overflows the first lane; in the second lane
+        # cyclic orders of [large,1,-large,1] lose different residuals.
+        cfg = dict(corner_hidden_dims=[2], hidden_dims=[],
+                   activation="identity", dropout=0.0)
+        module = HistoryEncoder(2, cfg).eval()
+        with torch.no_grad():
+            module.corners.first.weight.copy_(
+                torch.tensor([[1e29, 0., 0.], [1., 1., 0.]]))
+            module.corners.first.bias.copy_(torch.tensor([1e38, 1.]))
+            module.history.first.weight.zero_()
+            module.history.first.bias.zero_()
+            module.history.first.weight[0, 12] = 1e-38
+            module.history.first.weight[1, 13] = 1.
+        plate = Plate(torch.zeros(1, 3), torch.eye(3)[None],
+                      torch.tensor([[2e8, 2e8]]), torch.ones(1, 1))
+        results = []
+        with torch.no_grad():
+            for swap in (False, True):
+                for su in (-1, 1):
+                    for sv in (-1, 1):
+                        u, v = plate.rotation[..., 0], plate.rotation[..., 1]
+                        extent = plate.extent
+                        if swap:
+                            u, v = v, u
+                            extent = extent.flip(-1)
+                        u, v = u * su, v * sv
+                        q = Plate(plate.center, torch.stack(
+                            (u, v, torch.cross(u, v, dim=-1)), dim=-1),
+                            extent, plate.thickness)
+                        fixed, corners = history_geometry(q)
+                        encoded = module.corners(corners)
+                        self.assertTrue(torch.isfinite(encoded).all())
+                        mean_ref = encoded.double().mean(dim=-2).float()
+                        self.assertEqual(mean_ref[0, 1].item(), .5)
+                        expected = module.history(torch.cat(
+                            (fixed, mean_ref, encoded.amax(dim=-2)), dim=-1))
+                        actual = module(q)
+                        self.assertTrue(torch.isfinite(actual).all())
+                        torch.testing.assert_close(actual, expected, rtol=2e-6, atol=0.)
+                        results.append(actual)
+        for actual in results[1:]:
+            torch.testing.assert_close(actual, results[0], rtol=0., atol=0.)
+
+    def test_history_corner_signed_mean_reaches_real_history_projection(self):
+        from torch.utils.checkpoint import checkpoint
+
+        # A real two-layer corner MLP with one ReLU detector per physical
+        # corner. The actual stored features in cyclic order are
+        # [1, -1, 2**-25, 0]: opposite pairs lose the small residual unless
+        # their addition tails survive the final pair addition.
+        cfg = dict(corner_hidden_dims=[4, 1], hidden_dims=[],
+                   activation="relu", dropout=0.)
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for device in devices:
+            for bf16 in (False, True):
+                if device == "cuda" and bf16 and not torch.cuda.is_bf16_supported():
+                    continue
+                for swap in (False, True):
+                    for su in (-1., 1.):
+                        for sv in (-1., 1.):
+                            with self.subTest(device=device, bf16=bf16, swap=swap,
+                                              su=su, sv=sv):
+                                module = HistoryEncoder(1, cfg).to(device)
+                                t = 2. ** -25
+                                with torch.no_grad():
+                                    module.corners.first.weight.copy_(torch.tensor(
+                                        [[-1., -1., 0.], [1., -1., 0.],
+                                         [1., 1., 0.], [-1., 1., 0.]], device=device))
+                                    module.corners.first.bias.fill_(-1.)
+                                    module.corners.last.weight.copy_(torch.tensor(
+                                        [[1., -1., t, 0.]], device=device))
+                                    module.corners.last.bias.zero_()
+                                    module.history.first.weight.zero_()
+                                    module.history.first.weight[0, 12] = 1.
+                                    module.history.first.bias.zero_()
+                                eye = torch.eye(3, device=device)[None]
+                                u, v = eye[..., 0], eye[..., 1]
+                                if swap:
+                                    u, v = v, u
+                                u, v = u * su, v * sv
+                                extent = torch.tensor([[2., 2.]], device=device,
+                                                      requires_grad=True)
+                                plate = Plate(torch.zeros(1, 3, device=device),
+                                              torch.stack((u, v, torch.cross(u, v, dim=-1)),
+                                                          dim=-1),
+                                              extent, torch.ones(1, 1, device=device))
+                                _, corners = history_geometry(plate)
+                                stored = module.corners(corners)
+                                ref = stored.double().mean(-2).float()
+                                self.assertEqual(ref.item(), t / 4)
+                                with torch.autocast(device, dtype=torch.bfloat16, enabled=bf16):
+                                    out = checkpoint(module, plate, use_reentrant=False)
+                                torch.testing.assert_close(out.float(), ref,
+                                                           rtol=0., atol=0.)
+                                out.sum().backward()
+                                self.assertEqual(module.history.first.weight.grad[0, 12].item(),
+                                                 t / 4)
+                                torch.testing.assert_close(
+                                    module.corners.last.weight.grad,
+                                    torch.full_like(module.corners.last.weight, .25),
+                                    rtol=0., atol=0.)
+                                self.assertTrue(torch.isfinite(extent.grad).all())
+                                with torch.no_grad(), torch.autocast(
+                                        device, dtype=torch.bfloat16, enabled=bf16):
+                                    torch.testing.assert_close(module(plate), out,
+                                                               rtol=0., atol=0.)
+
+    def test_four_corner_mean_vjp_and_no_grad(self):
+        # Scale and summation order must not enter the mathematical
+        # Jacobian. Include two signs, subnormal features and large g.
+        tiny = torch.nextafter(torch.tensor(0.), torch.tensor(1.)).item()
+        x = torch.tensor([[[1e38, 2e8, tiny], [1e38, 1., 2*tiny],
+                           [1e38, -2e8, 3*tiny], [1e38, 1., 2*tiny]],
+                          [[-1e38, -2e8, -tiny], [-1e38, -1., -2*tiny],
+                           [-1e38, 2e8, -3*tiny], [-1e38, -1., -2*tiny]]],
+                         requires_grad=True)
+        g = torch.tensor([[1e38, -4e30, 1e-30], [-1e38, 4e30, -1e-30]])
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            actual = four_corner_mean(x)
+        self.assertEqual(actual.dtype, torch.float32)
+        expected = x.detach().double().mean(dim=-2).float()
+        torch.testing.assert_close(actual, expected, rtol=0., atol=0.)
+        with torch.no_grad():
+            torch.testing.assert_close(four_corner_mean(x), actual, rtol=0., atol=0.)
+        actual.backward(g)
+        torch.testing.assert_close(x.grad, (g / 4).unsqueeze(-2).expand_as(x),
+                                   rtol=0., atol=0.)
+        invalid = x.detach().clone()
+        invalid[0, 0, 0] = float("inf")
+        self.assertFalse(torch.isfinite(four_corner_mean(invalid)[0, 0]))
+        torch.testing.assert_close(four_corner_mean(invalid)[1], expected[1],
+                                   rtol=0., atol=0.)
+
+    def test_history_corner_pool_real_geometry_gradient(self):
+        # Real nontrivial corner MLP, max and mean, final history MLP,
+        # and actual raw rotation/extent parameterization. Reference
+        # replaces only the mean with an independent FP64 reduction.
+        cfg = dict(self.dec["history_encoder"], dropout=0.)
+        module = HistoryEncoder(15, cfg).train()
+        reference = deepcopy(module)
+        raw = torch.tensor([[.1, -.2, .3, 1., 2., 3., -2., 1., 1.,
+                             .8, -.4, -2.3],
+                            [-.3, .1, .4, 2., -1., 1., 1., 3., -2.,
+                             .3, .9, -1.4]], requires_grad=True)
+        other = raw.detach().clone().requires_grad_()
+        q = parameterize_plate(other, 1e-6)
+        actual = module(parameterize_plate(raw, 1e-6))
+        with fp32(q.center):
+            fixed, corners = history_geometry(q)
+            encoded = reference.corners(corners)
+            pooled = torch.cat((fixed, encoded.double().mean(dim=-2).float(),
+                                encoded.amax(dim=-2)), dim=-1)
+        expected = reference.history(pooled)
+        torch.testing.assert_close(actual, expected, rtol=2e-5, atol=2e-6)
+        upstream = torch.randn_like(actual)
+        actual.backward(upstream)
+        expected.backward(upstream)
+        torch.testing.assert_close(raw.grad, other.grad, rtol=3e-4, atol=3e-6)
+        self.assertGreater(raw.grad[:, 3:11].abs().sum().item(), 0.)
+        for a, b in zip(module.parameters(), reference.parameters()):
+            self.assertTrue(torch.isfinite(a.grad).all())
+            torch.testing.assert_close(a.grad, b.grad, rtol=3e-4, atol=3e-6)
+
+    def test_causal_tanh_preserves_gradient_through_cached_input(self):
+        from torch.utils.checkpoint import checkpoint
+
+        # Real two-step causal convolution, not a simulated cache.
+        # Its second output uses the previous token and both saturated
+        # channels must transmit their mathematically nonzero gradients.
+        for bf16 in (False, True):
+            with self.subTest(bf16=bf16):
+                cfg = dict(self.dec["causal_conv"], kernel_size=2, dilation=1,
+                           groups="depthwise", pointwise_hidden_dims=[],
+                           activation="tanh", dropout=0.)
+                unit = CausalConvUnit(2, cfg)
+                with torch.no_grad():
+                    unit.conv.weight.copy_(torch.tensor([[[1., 0.]], [[1., 0.]]]))
+                    unit.conv.bias.copy_(torch.tensor([3., -12.]))
+                    unit.pointwise.last.weight.copy_(torch.eye(2))
+                    unit.pointwise.last.bias.zero_()
+                first = torch.tensor([[[1., 2.]]], requires_grad=True)
+                second = torch.tensor([[[3., 4.]]], requires_grad=True)
+                with torch.no_grad(), torch.autocast(
+                        "cpu", dtype=torch.bfloat16, enabled=bf16):
+                    _, old_cache = unit(first, unit.empty(1, first))
+                    native, _ = unit(second, old_cache)
+                    stored = unit.conv(torch.cat((old_cache, second.transpose(1, 2)),
+                                                  -1)).flatten()
+                with torch.autocast("cpu", dtype=torch.bfloat16, enabled=bf16):
+                    _, cache = checkpoint(unit, first, unit.empty(1, first),
+                                          use_reentrant=False)
+                    y, new_cache = checkpoint(unit, second, cache, use_reentrant=False)
+                torch.testing.assert_close(y, native, rtol=0, atol=0)
+                self.assertTrue(cache.requires_grad)
+                self.assertEqual(new_cache.shape, (1, 2, 1))
+                torch.testing.assert_close(new_cache, second.transpose(1, 2))
+                g = y.new_tensor([[[1., -1.5]]])
+                e = torch.exp(-2.0 * stored.double().abs())
+                expected = (g.flatten().double() * 4.0 * e / (1.0 + e).square()).to(y.dtype)
+                y.backward(g)
+                tol = .008 if bf16 else 3e-6
+                torch.testing.assert_close(first.grad.flatten(), expected.float(),
+                                           rtol=tol, atol=0)
+                torch.testing.assert_close(unit.conv.bias.grad, expected.float(),
+                                           rtol=tol, atol=0)
+                inputs = torch.stack((first.detach().flatten(), second.detach().flatten()), -1)
+                want = (expected[:, None] * inputs.to(y.dtype)).float()[:, None]
+                torch.testing.assert_close(unit.conv.weight.grad, want, rtol=tol, atol=0)
+                self.assertTrue((first.grad != 0).all())
+                self.assertEqual(second.grad.count_nonzero().item(), 0)
+
+    def test_causal_gelu_preserves_gradient_through_cached_input(self):
+        from torch.utils.checkpoint import checkpoint
+        # The second output depends on the first token via the actual
+        # causal-conv input cache. Use a default exact GELU in its tail.
+        for bf16 in (False, True):
+            with self.subTest(bf16=bf16):
+                cfg = dict(self.dec["causal_conv"], kernel_size=2, dilation=1,
+                           groups="depthwise", pointwise_hidden_dims=[],
+                           activation="gelu", dropout=0.)
+                unit = CausalConvUnit(2, cfg)
+                with torch.no_grad():
+                    unit.conv.weight.copy_(torch.tensor([[[1., 0.]], [[1., 0.]]]))
+                    unit.conv.bias.copy_(torch.tensor([-8., -16.]))
+                    unit.pointwise.last.weight.copy_(torch.eye(2))
+                    unit.pointwise.last.bias.zero_()
+                first = torch.tensor([[[1., 2.]]], requires_grad=True)
+                second = torch.tensor([[[3., 4.]]], requires_grad=True)
+                with torch.no_grad(), torch.autocast(
+                        "cpu", dtype=torch.bfloat16, enabled=bf16):
+                    with patch("rgformer.components.learned_gelu", F.gelu):
+                        _, old_cache = unit(first, unit.empty(1, first))
+                        native, _ = unit(second, old_cache)
+                    stored = unit.conv(torch.cat((old_cache, second.transpose(1, 2)),
+                                                  -1)).flatten()
+                with torch.autocast("cpu", dtype=torch.bfloat16, enabled=bf16):
+                    _, cache = checkpoint(unit, first, unit.empty(1, first),
+                                          use_reentrant=False)
+                    y, new_cache = checkpoint(unit, second, cache, use_reentrant=False)
+                torch.testing.assert_close(y, native, rtol=0, atol=0)
+                self.assertTrue(cache.requires_grad)
+                self.assertEqual(new_cache.shape, (1, 2, 1))
+                torch.testing.assert_close(new_cache, second.transpose(1, 2))
+                g = y.new_tensor([[[1., -1e30]]])
+                x = stored.double()
+                slope = (.5 * torch.special.erfc(-x / 2.**.5)
+                         + x * torch.exp(-.5*x.square()) / (2*torch.pi)**.5)
+                expected = (g.flatten().double() * slope).to(y.dtype)
+                y.backward(g)
+                tol = .008 if bf16 else 2e-5
+                torch.testing.assert_close(first.grad.flatten(), expected.float(),
+                                           rtol=tol, atol=0)
+                torch.testing.assert_close(unit.conv.bias.grad, expected.float(),
+                                           rtol=tol, atol=0)
+                inputs = torch.stack((first.detach().flatten(), second.detach().flatten()), -1)
+                want = (expected[:, None] * inputs.to(y.dtype)).float()[:, None]
+                torch.testing.assert_close(unit.conv.weight.grad, want, rtol=tol, atol=0)
+                self.assertTrue((first.grad != 0).all())
+                self.assertEqual(second.grad.count_nonzero().item(), 0)
+
+    def test_incremental_causal_stack_matches_full_and_gradients(self):
+        for k,d,g in ((1,1,1),(3,2,"depthwise"),(4,2,2)):
+            with self.subTest(kernel=k,dilation=d,groups=g):
+                cfg = dict(self.dec["causal_conv"], kernel_size=k,dilation=d,
+                           groups=g,pointwise_hidden_dims=[7])
+                a = torch.nn.ModuleList(CausalConvUnit(8,cfg) for _ in range(3)).eval()
+                b = deepcopy(a)
+                x = torch.randn(2,7,8,requires_grad=True)
+                xx = x.detach().clone().requires_grad_()
+                full = xx
+                for unit in b:
+                    y = F.pad(full.transpose(1,2),(unit.context,0))
+                    full = unit.pointwise(unit.activation(unit.conv(y).transpose(1,2)))
+                caches = [unit.empty(2,x) for unit in a]
+                pieces = []
+                for t in range(x.shape[1]):
+                    y = x[:,t:t+1]
+                    old = tuple(caches)
+                    for i,unit in enumerate(a):
+                        y,caches[i] = unit(y,caches[i])
+                        self.assertEqual(caches[i].shape,(2,8,unit.context))
+                    self.assertTrue(all(o is not n for o,n in zip(old,caches)))
+                    pieces.append(y)
+                inc = torch.cat(pieces,dim=1)
+                torch.testing.assert_close(inc,full,rtol=2e-5,atol=2e-6)
+                inc.square().sum().backward()
+                full.square().sum().backward()
+                torch.testing.assert_close(x.grad,xx.grad,rtol=3e-4,atol=2e-6)
+                for p,q in zip(a.parameters(),b.parameters()):
+                    torch.testing.assert_close(p.grad,q.grad,rtol=3e-4,atol=5e-6)
+
+    def test_empty_memory_reference_mlp_isolated_from_valid_read(self):
+        # Test the actual Decoder memory read, including its reference
+        # MLP, preprojected K/V and differentiable spatial bias.
+        cfg = deepcopy(self.dec)
+        cfg.update(heads=1, head_dim=1, qkv_bias=True, attention_dropout=0.)
+        cfg["cross_attention"].update(spatial_bias=True, bias_hidden_dims=[],
+                                      reference_hidden_dims=[1, 1])
+        module = MemoryRead(1, 1, cfg).eval()
+        with torch.no_grad():
+            module.reference.first.weight.fill_(2.)
+            module.reference.first.bias.zero_()
+            module.reference.linears[1].weight.fill_(1.)
+            module.reference.linears[1].bias.zero_()
+            module.reference.last.weight.zero_()
+            module.reference.last.weight[0, 0] = 1.
+            module.reference.last.bias.zero_()
+            attn = module.attention
+            for projection in (attn.q, attn.k, attn.v, attn.out):
+                projection.weight.fill_(1.)
+                projection.bias.zero_()
+            attn.bias.first.weight.zero_()
+            attn.bias.first.weight[0, 3] = .5
+            attn.bias.first.bias.zero_()
+        ref = deepcopy(module)
+        x = torch.tensor([[[.25], [float("nan")]], [[2e38], [2e38]]],
+                         requires_grad=True)
+        f = torch.tensor([[[1.], [2.]], [[float("nan")], [float("inf")]]],
+                         requires_grad=True)
+        xyz = torch.tensor([[[-1., 0., 0.], [1., 0., 0.]],
+                            [[float("nan"), 0., 0.], [float("inf"), 0., 0.]]],
+                           requires_grad=True)
+        mask = torch.tensor([[True, True], [False, False]])
+        qm = torch.tensor([[True, False], [True, True]])
+        bank = MemoryBank(f, xyz, mask)
+        xr, fr, xyzr = [t.detach().clone().requires_grad_() for t in
+                        (x[:1, :1], f[:1], xyz[:1])]
+        bank_ref = MemoryBank(fr, xyzr, mask[:1])
+        y = module(x, bank, module.project(bank), qm, 1)
+        yr = ref(xr, bank_ref, ref.project(bank_ref), qm[:1, :1], 2)
+        torch.testing.assert_close(y[:1, :1], yr)
+        y.sum().backward()
+        yr.sum().backward()
+        active = qm & mask.any(-1)[:, None]
+        self.assertTrue((y[~active] == 0).all())
+        for a, b in zip(module.parameters(), ref.parameters()):
+            self.assertTrue(torch.isfinite(a.grad).all())
+            torch.testing.assert_close(a.grad, b.grad, rtol=2e-5, atol=2e-6)
+        for a, b, valid in ((x, xr, active), (f, fr, mask), (xyz, xyzr, mask)):
+            self.assertTrue(torch.isfinite(a.grad).all())
+            torch.testing.assert_close(a.grad[valid], b.grad.flatten(0, 1),
+                                       rtol=2e-5, atol=2e-6)
+            self.assertTrue((a.grad[~valid] == 0).all())
+        self.assertGreater(module.reference.first.weight.grad.abs().sum().item(), 0.)
+
+    def test_width_one_cache_has_no_input_storage_or_autograd_edge(self):
+        cfg = dict(self.dec["causal_conv"], kernel_size=1)
+        unit = CausalConvUnit(8, cfg)
+        x = torch.randn(2, 1, 8, requires_grad=True)
+        out, cache = unit(x, unit.empty(2, x))
+        self.assertEqual(cache.shape, (2, 8, 0))
+        self.assertEqual(cache.untyped_storage().nbytes(), 0)
+        self.assertFalse(cache.requires_grad)
+        out.sum().backward()
+        self.assertTrue(torch.isfinite(x.grad).all())
+
+    def test_history_relation_near_plane_and_orthogonal_projections(self):
+        # All normals below come from the real 6D parameterization.
+        # fsum of float64 products is an independent reference for the
+        # exact dot of the stored FP32 components (no FP64 network path).
+        def reference(a, b):
+            return torch.tensor([
+                [math.fsum(x * y for x, y in zip(av, bv))
+                 for av, bv in zip(ar, br)]
+                for ar, br in zip(a.tolist(), b.tolist())], dtype=torch.float32)
+
+        with torch.no_grad():
+            generator = torch.Generator().manual_seed(7301)
+            n = rotation_6d_to_matrix(torch.randn(8192, 6, generator=generator))[..., 2]
+            factor = torch.rand(8192, 1, generator=generator) * 1.5 + .25
+            delta = torch.stack((n[:, 1], -n[:, 0], torch.zeros_like(n[:, 0])), -1) * factor
+            centers = torch.stack((delta, torch.zeros_like(delta)), 1)
+            normals = torch.stack((n, n), 1)
+            signed = reference(n[:, None, :], delta[:, None, :])[:, 0]
+            self.assertTrue((signed != 0).all())
+            result = history_relations(centers, normals)
+            torch.testing.assert_close(result[:, 0, 5], signed.abs(), rtol=2e-6, atol=0)
+            torch.testing.assert_close(result[:, 0, 6], signed.abs(), rtol=2e-6, atol=0)
+
+            # Three nonzero terms, including the normal/normal relation.
+            # The second frame is made from the first normal as a raw
+            # in-plane axis. Use its actual stored geometry, not ideal
+            # mathematical orthogonality, as the reference.
+            generator = torch.Generator().manual_seed(7302)
+            ni = rotation_6d_to_matrix(torch.randn(8192, 6, generator=generator))[..., 2]
+            other = rotation_6d_to_matrix(torch.cat(
+                (ni, torch.randn(8192, 3, generator=generator)), -1))
+            nj = other[..., 2]
+            delta = other[..., 1] * (torch.rand(8192, 1, generator=generator) * 1.5 + .25)
+            normals = torch.stack((nj, ni), 1)
+            for scale in (1., 2.**100, -2.**-90):
+                offset = delta * scale
+                centers = torch.stack((offset, torch.zeros_like(offset)), 1)
+                a = torch.stack((ni, ni, nj), -2)
+                b = torch.stack((nj, offset, -offset), -2)
+                signed = reference(a, b)
+                actual = history_relations(centers, normals)
+                torch.testing.assert_close(actual[:, 0, 4:], signed.abs(), rtol=2e-6, atol=0)
+                self.assertTrue(torch.equal(actual[:, 1, 5:], torch.zeros_like(actual[:, 1, 5:])))
+                # Signed normal flips are equivalent plate representations;
+                # the three absolute relations must retain that invariance.
+                for flips in ((-1., 1.), (1., -1.), (-1., -1.)):
+                    flipped = normals * normals.new_tensor(flips)[None, :, None]
+                    torch.testing.assert_close(history_relations(centers, flipped),
+                                               actual, rtol=0, atol=0)
+                with torch.autocast("cpu", dtype=torch.bfloat16):
+                    autocast = history_relations(centers, normals)
+                self.assertEqual(autocast.dtype, torch.float32)
+                torch.testing.assert_close(autocast, actual, rtol=0, atol=0)
+
+        # True cancellation, zero factors with huge unused exponents,
+        # disparate terms outside the compensation region, and ordinary
+        # nonfinite propagation. Never turn these into a made-up distance.
+        left = torch.tensor([[.5, .25, .75], [1., -1., 2.**-100],
+                             [0.5, .25, 0.], [1., 2., 3.],
+                             [float("inf"), 1., 0.]])
+        right = torch.tensor([[1., 1., -1.], [1., 1., 1.],
+                              [.5, -1., torch.finfo(torch.float32).max],
+                              [1., 2., 3.], [0., 2., 1.]])
+        value = spatial_dot3(left, right)
+        torch.testing.assert_close(value[:4], torch.tensor([0., 2.**-100, 0., 14.]),
+                                   rtol=0, atol=0)
+        self.assertTrue(value[4].isnan())
+        # Preserve the ordinary bilinear VJP and mixed second derivative
+        # in a selected near-cancellation lane.
+        a = n[0].clone().requires_grad_()
+        b = torch.tensor([.8476597666740417, .4519519805908203, 0.],
+                         requires_grad=True)
+        dot = spatial_dot3(a, b)
+        da, db = torch.autograd.grad(dot, (a, b), create_graph=True)
+        torch.testing.assert_close(da, b, rtol=0, atol=0)
+        torch.testing.assert_close(db, a, rtol=0, atol=0)
+        mixed = torch.autograd.grad(da.sum(), b)[0]
+        torch.testing.assert_close(mixed, torch.ones_like(b), rtol=0, atol=0)
+        zero_a = left[0].clone().requires_grad_()
+        zero_b = right[0].clone().requires_grad_()
+        zero_grads = torch.autograd.grad(spatial_dot3(zero_a, zero_b).abs(), (zero_a, zero_b))
+        for grad in zero_grads:
+            torch.testing.assert_close(grad, torch.zeros_like(grad), rtol=0, atol=0)
+
+    def test_history_projection_vjp_in_actual_incremental_relation_bias(self):
+        # Fixed normal and displacement that previously rounded to a false
+        # zero, so abs erased both center and rotation VJPs.
+        raw6 = torch.tensor([-1.6515936851501465, 1.6541931629180908,
+                             1.8150622844696045, 1.6759140491485596,
+                             1.6454375982284546, .5383928418159485])
+        delta = torch.tensor([.8476597666740417, .4519519805908203, 0.])
+        for use_checkpoint in (False, True):
+            with self.subTest(checkpoint=use_checkpoint):
+                cfg = deepcopy(self.cfg["model"])
+                cfg["decoder"]["layers"] = 1
+                cfg["decoder"]["relation_bias"]["enabled"] = True
+                cfg["decoder"]["relation_bias"]["hidden_dims"] = []
+                decoder = Decoder(cfg).eval()
+                relation = decoder.layers[0].self_attention.relation
+                with torch.no_grad():
+                    relation.last.weight.zero_()
+                    relation.last.bias.zero_()
+                    # Use a genuine relation MLP in the decoder. Isolate
+                    # its first head's latest-normal projection feature.
+                    relation.last.weight[0, 5] = 1.
+                prior_raw = torch.cat((torch.stack((delta, -delta)), raw6.repeat(2, 1),
+                                       torch.ones(2, 3)), -1).requires_grad_()
+                latest_raw = torch.cat((torch.zeros(2, 3), raw6.repeat(2, 1),
+                                        torch.ones(2, 3)), -1).requires_grad_()
+                prior = parameterize_plate(prior_raw, 1e-6)
+                latest = parameterize_plate(latest_raw, 1e-6)
+                n = latest.rotation[..., 2]
+                reference_delta = prior.center.detach().double() - latest.center.detach().double()
+                signed = (n.detach().double() * reference_delta).sum(-1)
+                self.assertTrue((signed != 0).all())
+                sign = signed.sign().float()[:, None]
+                expected_rotation = torch.autograd.grad(
+                    n, latest_raw, grad_outputs=sign * reference_delta.float(),
+                    retain_graph=True)[0][:, 3:9]
+
+                captured = []
+                with torch.autocast("cpu", dtype=torch.bfloat16, enabled=use_checkpoint):
+                    memory = decoder.prepare_memory(banks(cfg))
+                    initial = decoder.init_decode_state(memory)
+                    _, bos_state = decoder(memory, initial, None, query_chunk=1,
+                                           use_checkpoint=use_checkpoint)
+                    _, prior_state = decoder(memory, bos_state, prior, query_chunk=1,
+                                             use_checkpoint=use_checkpoint)
+                    hook = relation.register_forward_hook(
+                        lambda module, args, value: captured.append(value))
+                    try:
+                        output, state = decoder(memory, prior_state, latest, query_chunk=1,
+                                                use_checkpoint=use_checkpoint)
+                    finally:
+                        hook.remove()
+                self.assertEqual(len(captured), 1)
+                self.assertEqual(state.next_index, 3)
+                self.assertEqual(state.centers.shape, (2, 2, 3))
+                self.assertEqual(state.layers[0].key.shape[-2], 3)
+                self.assertTrue(torch.isfinite(output).all())
+                bias = captured[0][:, 0, 0]
+                self.assertEqual(bias.dtype, torch.float32)
+                torch.testing.assert_close(bias, signed.abs().float(), rtol=2e-6, atol=0)
+                g_prior, g_latest = torch.autograd.grad(bias.sum(), (prior_raw, latest_raw))
+                expected_center = sign * n.detach()
+                torch.testing.assert_close(g_prior[:, :3], expected_center, rtol=0, atol=0)
+                torch.testing.assert_close(g_latest[:, :3], -expected_center, rtol=0, atol=0)
+                torch.testing.assert_close(g_latest[:, 3:9], expected_rotation, rtol=2e-6, atol=0)
+                self.assertGreater(g_latest[:, 3:9].abs().sum().item(), 0.)
+                torch.testing.assert_close(g_prior[:, 3:], torch.zeros_like(g_prior[:, 3:]),
+                                           rtol=0, atol=0)
+                torch.testing.assert_close(g_latest[:, 9:], torch.zeros_like(g_latest[:, 9:]),
+                                           rtol=0, atol=0)
+
+    def test_relation_direction_and_direct_attention(self):
+        c = torch.tensor([[[1.,2.,3.],[-2.,4.,5.],[0.,0.,0.]]],requires_grad=True)
+        n = torch.tensor([[[1.,0.,0.],[0.,0.,1.],[0.,1.,0.]]],requires_grad=True)
+        rel = history_relations(c,n)
+        expected = torch.tensor([[[1.,2.,3.,14**.5,0.,2.,1.],
+                                  [-2.,4.,5.,45**.5,0.,4.,5.],
+                                  [0.,0.,0.,0.,1.,0.,0.]]])
+        torch.testing.assert_close(rel,expected)
+        cfg = dict(self.dec,heads=2,head_dim=3,qkv_bias=False)
+        m = HistoryAttention(8,cfg).eval()
+        with torch.no_grad():
+            m.bos_bias.copy_(torch.tensor([0.4,-0.8]))
+        x = torch.randn(1,4,8,requires_grad=True)
+        k = x.new_empty(1,2,0,3)
+        v = k.clone()
+        out = []
+        for i in range(4):
+            rr = history_relations(c[:,:i],n[:,:i]) if i else None
+            y,k,v = m(x[:,i:i+1],k,v,rr)
+            out.append(y)
+        qf,kf,vf = [p(x).reshape(1,4,2,3).transpose(1,2)
+                    for p in (m.q,m.k,m.v)]
+        ref = []
+        for i in range(4):
+            if not i:
+                bias = m.bos_bias[None,:,None,None]
+            else:
+                rr = history_relations(c[:,:i],n[:,:i])
+                bias = torch.cat((m.bos_bias[None,:,None,None],
+                                  m.relation(rr).transpose(1,2).unsqueeze(2)),dim=-1)
+            weights = (qf[:,:,i:i+1]@kf[:,:,:i+1].transpose(-1,-2)/3**.5+bias).softmax(-1)
+            ref.append(m.out((weights@vf[:,:,:i+1]).transpose(1,2).reshape(1,1,6)))
+        torch.testing.assert_close(torch.cat(out,dim=1),torch.cat(ref,dim=1),rtol=2e-5,atol=2e-6)
+        torch.testing.assert_close(k,kf)
+        torch.testing.assert_close(v,vf)
+        out[-1].square().sum().backward()
+        for t in (c,n,x,m.bos_bias):
+            self.assertIsNotNone(t.grad)
+            self.assertTrue(torch.isfinite(t.grad).all())
+            self.assertGreater(t.grad.abs().sum().item(),0)
+
+    def test_inconsistent_incremental_cache_rejected_before_attention(self):
+        decoder = Decoder(self.cfg["model"]).eval()
+        mem = decoder.prepare_memory(banks(self.cfg["model"]))
+        state = decoder.init_decode_state(mem)
+        _, state = decoder(mem, state, None, query_chunk=1)
+        layer = state.layers[0]
+        broken = [
+            layer._replace(key=layer.key[:, :, :0]),
+            layer._replace(value=layer.value[:, :, :0]),
+        ]
+        if layer.pre_conv:
+            broken.extend([layer._replace(pre_conv=()),
+                           layer._replace(pre_conv=(layer.pre_conv[0][..., :0],
+                                                    *layer.pre_conv[1:]))])
+        if layer.post_conv:
+            broken.append(layer._replace(post_conv=()))
+        for invalid in broken:
+            with self.subTest(invalid=tuple(x.shape for x in (invalid.key, invalid.value))):
+                with self.assertRaisesRegex(ValueError, "cache"):
+                    decoder(mem, state._replace(layers=(invalid, *state.layers[1:])),
+                            synthetic_plates(), query_chunk=1)
+        # A valid state remains immutable and usable after the rejection.
+        _, new = decoder(mem, state, synthetic_plates(), query_chunk=1)
+        self.assertEqual(state.next_index, 1)
+        self.assertEqual(new.next_index, 2)
+
+    def test_branch_order_and_disabled_configuration(self):
+        model = self.cfg["model"]
+        model["decoder"].update(dim=15,heads=2,head_dim=4,layers=2,dropout=0.)
+        for name in ("self_attention_gate","memory_gate"):
+            model["decoder"][name].update(groups=1,enabled=False)
+        model["decoder"]["causal_conv"].update(pre_layers=0,post_layers=0)
+        model["decoder"]["relation_bias"]["enabled"] = False
+        model["decoder"]["cross_attention"]["spatial_bias"] = False
+        decoder = Decoder(model).eval()
+        mem = decoder.prepare_memory(banks(model))
+        state = decoder.init_decode_state(mem)
+        result,new_state = decoder(mem,state,None,query_chunk=1)
+        # Independent residual composition; check observation actually sees
+        # the structure-updated token, no additional normalization or gates.
+        x = (decoder.bos+sinusoidal_position(0,15,decoder.bos))[None,None].expand(2,1,-1)
+        qm = torch.ones(2,1,dtype=torch.bool)
+        for l,old,kv in zip(decoder.layers,state.layers,mem.layer_kv):
+            self.assertIsNone(l.self_attention.relation)
+            self.assertIsNone(l.structure_read.reference)
+            self.assertEqual(list(l.self_gate.parameters()),[])
+            y,_,_ = l.self_attention(l.self_norm(x),old.key,old.value,None)
+            x = x+l.self_scale(y)
+            y = l.structure_read(l.structure_norm(x),mem.structure,kv.structure,qm,1)
+            x = x+l.structure_scale(y)
+            y = l.observation_read(l.observation_norm(x),mem.observation,kv.observation,qm,1)
+            self.assertTrue((y[1]==0).all())
+            x = x+l.observation_scale(y)
+            x = x+l.ffn_scale(l.ffn(l.ffn_norm(x)))
+        torch.testing.assert_close(result,x[:,0])
+        self.assertEqual(new_state.layers[0].pre_conv,())
+        self.assertEqual(new_state.layers[0].post_conv,())
+        self.assertEqual(new_state.layers[0].key.shape,(2,2,1,4))
+
+    def test_prediction_head_initialization_and_fp32(self):
+        cfg = self.cfg["model"]["prediction_heads"]
+        cfg["shared_hidden_dims"] = []
+        for name in ("center","rotation","extent","thickness","eos"):
+            cfg[name]["hidden_dims"] = []
+        head = PredictionHeads(12,cfg,self.cfg["geometry"])
+        head.initialize_for_training(0.071)
+        x = torch.zeros(2,12,requires_grad=True)
+        with torch.autocast("cpu",dtype=torch.bfloat16):
+            out = head(x)
+        self.assertEqual(out.geometry_raw.dtype,torch.float32)
+        self.assertEqual(out.eos_logits.dtype,torch.float32)
+        torch.testing.assert_close(out.plate.center,torch.zeros(2,3))
+        torch.testing.assert_close(out.plate.rotation,torch.eye(3).expand(2,3,3))
+        torch.testing.assert_close(out.plate.extent,torch.tensor([[.6,.3]]).expand(2,2))
+        torch.testing.assert_close(out.plate.thickness,torch.full((2,1),.071))
+        torch.testing.assert_close(out.eos_logits,torch.full((2,),-2.))
+        # Strict deployment construction needs no database h0 or special init.
+        other = PredictionHeads(12,cfg,self.cfg["geometry"])
+        other.load_state_dict(head.state_dict(),strict=True)
+        torch.testing.assert_close(other(x).geometry_raw,out.geometry_raw)
+        cfg["thickness"]["init_normalized"] = .09
+        head = PredictionHeads(12,cfg,self.cfg["geometry"])
+        head.initialize_for_training(.04)
+        torch.testing.assert_close(head(x).plate.thickness,torch.full((2,1),.09))
+
+
+class TestIncrementalIntegration(unittest.TestCase):
+    def setUp(self):
+        torch.manual_seed(82)
+        self.cfg = configuration()
+        self.cfg["model"]["decoder"]["layers"] = 2
+        self.cfg["model"]["decoder"]["dropout"] = .1
+        self.cfg["model"]["decoder"]["causal_conv"]["dropout"] = .1
+        self.cfg["model"]["decoder"]["history_encoder"]["dropout"] = .1
+
+    def model(self,device="cpu",cp=False):
+        m = RGFormer(self.cfg["model"],self.cfg["geometry"]).to(device)
+        m.initialize_for_training(.05)
+        m.set_runtime(sampling_seed=72,grid_resolution=32,compute=self.cfg["compute"],
+                      checkpoint=dict.fromkeys(("encoder","structure","decoder"),cp))
+        return m
+
+    def inputs(self,device="cpu"):
+        x = torch.randn(2,20,3,device=device)
+        mask = torch.arange(20,device=device)[None]<torch.tensor([[20],[5]],device=device)
+        return x.masked_fill(~mask[...,None],float("nan")),mask
+
+    def sequence(self,model,xyz,mask):
+        memory = model.encode(xyz,mask)
+        state = model.init_decode_state(memory)
+        states=[state]
+        outputs=[]
+        prev=None
+        for i in range(3):
+            out,state = model.decode_step(memory,state,prev)
+            outputs.append(out)
+            states.append(state)
+            prev=out.plate
+        # A later output alone, no direct loss on earlier ADDs or memories.
+        loss = outputs[-1].geometry_raw.square().mean()+outputs[-1].eos_logits.mean()
+        return loss, memory, states, outputs
+
+    def test_fixed_kv_history_and_cross_step_gradients(self):
+        model=self.model()
+        xyz,mask=self.inputs()
+        calls=[]
+        handles=[]
+        for l in model.decoder.layers:
+            for branch in (l.structure_read,l.observation_read):
+                for p in (branch.attention.k,branch.attention.v):
+                    handles.append(p.register_forward_hook(lambda *a: calls.append(1)))
+        try:
+            loss,mem,states,outs=self.sequence(model,xyz,mask)
+        finally:
+            for h in handles:
+                h.remove()
+        self.assertEqual(len(calls),4*len(model.decoder.layers))
+        for t,state in enumerate(states):
+            self.assertEqual(state.next_index,t)
+            self.assertEqual(state.centers.shape,(2,max(0,t-1),3))
+            for layer,ls in zip(model.decoder.layers,state.layers):
+                self.assertEqual(ls.key.shape[-2],t)
+                self.assertEqual(ls.value.shape[-2],t)
+                for unit,cache in zip(layer.pre_conv,ls.pre_conv):
+                    self.assertEqual(cache.shape[-1],unit.context if t else 0)
+        # Only previously accepted plates, never the last candidate.
+        torch.testing.assert_close(states[-1].centers,
+            torch.stack([o.plate.center for o in outs[:-1]],dim=1))
+        torch.testing.assert_close(states[-1].normals,
+            torch.stack([o.plate.rotation[:,:,2] for o in outs[:-1]],dim=1))
+        for t in range(1,len(states)-1):
+            for a,b in zip(states[t].layers,states[t+1].layers):
+                torch.testing.assert_close(a.key,b.key[:,:,:t])
+        with self.assertRaises(ValueError):
+            model.decode_step(mem,states[-1])
+        with self.assertRaises(ValueError):
+            model.decode_step(mem,states[0],outs[0].plate)
+        # All these are non-leaf tensors. Retain only in test.
+        tracked = [outs[0].geometry_raw,states[1].layers[0].key,
+                   mem.observation.features,mem.structure.features,mem.structure.xyz,
+                   mem.layer_kv[0].structure[0],mem.layer_kv[0].observation[1]]
+        for x in tracked:
+            x.retain_grad()
+        loss.backward()
+        for x in tracked:
+            self.assertIsNotNone(x.grad)
+            self.assertTrue(torch.isfinite(x.grad).all())
+            self.assertGreater(x.grad.abs().sum().item(),0)
+        seen=set()
+        self.assertEqual(tuple(n for n,_ in model.parameter_modules()),MODULE_GROUPS)
+        for name,m in model.parameter_modules():
+            ids=set(map(id,m.parameters()))
+            self.assertFalse(ids&seen)
+            seen|=ids
+            grads=[p.grad for p in m.parameters() if p.grad is not None]
+            self.assertTrue(grads,name)
+            self.assertTrue(all(torch.isfinite(g).all() for g in grads),name)
+            self.assertTrue(any(g.abs().sum()>0 for g in grads),name)
+        self.assertEqual(seen,set(map(id,model.parameters())))
+        last_ref=model.structure_encoder.layers[-1].reference_update.last.weight
+        self.assertGreater(last_ref.grad.abs().sum().item(),0)
+
+    def test_checkpoint_equivalence(self):
+        self._checkpoint_equivalence(freeze_decoder=False)
+
+    def test_checkpoint_equivalence_frozen_decoder(self):
+        self._checkpoint_equivalence(freeze_decoder=True)
+
+    def _checkpoint_equivalence(self, freeze_decoder):
+        a=self.model()
+        b=deepcopy(a)
+        r=b.runtime_settings()
+        r["checkpoint"]=dict.fromkeys(r["checkpoint"],True)
+        b.set_runtime(**r)
+        xyz,mask=self.inputs()
+        # Frozen Decoder remains differentiable with respect to its inputs.
+        if freeze_decoder:
+            for m in (a,b):
+                m.decoder.requires_grad_(False).eval()
+        torch.manual_seed(73)
+        loss,_,_,outs_a=self.sequence(a,xyz,mask)
+        loss.backward()
+        rng_a=torch.random.get_rng_state()
+        torch.manual_seed(73)
+        loss,_,_,outs_b=self.sequence(b,xyz,mask)
+        loss.backward()
+        self.assertTrue(torch.equal(rng_a,torch.random.get_rng_state()))
+        for u,v in zip(outs_a,outs_b):
+            torch.testing.assert_close(u.geometry_raw,v.geometry_raw)
+            torch.testing.assert_close(u.eos_logits,v.eos_logits)
+        for (name,p),q in zip(a.named_parameters(),b.parameters()):
+            self.assertEqual(p.grad is None,q.grad is None,name)
+            if p.grad is not None:
+                self.assertTrue(torch.isfinite(p.grad).all(),name)
+                torch.testing.assert_close(p.grad,q.grad,rtol=8e-4,atol=8e-6,msg=name)
+        self.assertTrue(any(p.grad is not None and p.grad.abs().sum()>0
+                            for p in b.structure_encoder.parameters()))
+        if freeze_decoder:
+            self.assertTrue(all(p.grad is None for p in b.decoder.parameters()))
+        else:
+            self.assertTrue(any(p.grad is not None and p.grad.abs().sum()>0
+                                for p in b.decoder.parameters()))
+
+    def _bf16(self,device):
+        model=self.model(device,cp=True)
+        xyz,mask=self.inputs(device)
+        with torch.autocast(device,dtype=torch.bfloat16):
+            loss,mem,states,outs=self.sequence(model,xyz,mask)
+        for o in outs:
+            self.assertEqual(o.geometry_raw.dtype,torch.float32)
+            self.assertEqual(o.eos_logits.dtype,torch.float32)
+            self.assertTrue(torch.isfinite(o.geometry_raw).all())
+            self.assertTrue(torch.isfinite(o.eos_logits).all())
+        self.assertEqual(states[-1].centers.dtype,torch.float32)
+        self.assertEqual(states[-1].layers[0].key.dtype,torch.bfloat16)
+        self.assertEqual(mem.layer_kv[0].structure[0].dtype,torch.bfloat16)
+        loss.backward()
+        for name,m in model.parameter_modules():
+            grads=[p.grad for p in m.parameters() if p.grad is not None]
+            self.assertTrue(grads,name)
+            self.assertTrue(all(torch.isfinite(g).all() for g in grads),name)
+            self.assertTrue(any(g.abs().sum()>0 for g in grads),name)
+
+    def test_cpu_bf16(self):
+        self._bf16("cpu")
+
+    @unittest.skipUnless(torch.cuda.is_available() and torch.cuda.is_bf16_supported(),
+                         "target CUDA BF16 device unavailable")
+    def test_cuda_bf16(self):
+        self._bf16("cuda")
+
+
+if __name__ == "__main__":
+    unittest.main()
