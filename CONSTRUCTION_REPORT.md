@@ -1,6 +1,73 @@
-# RGFormer 施工证据 · v4.1.187 / EC-187
+# RGFormer 施工证据 · v4.1.188 / EC-188
 
-本文件记录现行施工证据及关键历史实测。EC-186 及更早记录保留；历史策略以各轮当时实现为准。
+本文件记录现行施工证据及关键历史实测。EC-187 及更早记录保留；历史策略以各轮当时实现为准。
+
+## EC-188 · Softmax 近均值完整 VJP 的一次精确舍入
+
+**状态：** 本轮生产代码整改完成。输入 v4.1.187 / Git `347bd033510f9a2a38dab2fe2bb9bf510cda08d4`；输入 ZIP SHA256 `6666e3bc5aeb75b7b1bbbf9e220e9b66a5884f90f3dd2d85d88fe58d84855d93`。自主选择真实可复现的末端舍入缺陷，不改变正式设计。
+
+### 生产缺陷与修复
+
+依据 DESIGN §3.2–3.5 / §8.3，EC-188 修复共享 FP32 Softmax 已选有限近均值残差先舍入、再乘实际存储概率 p_i 引发的二次舍入和假零。沿用 EC-187 每行一次的 21-limb radix-2**30 精确点积及残差候选，不重复归约；每个已选 lane 将未舍入残差整数先带符号进位，再乘 p_i 的存储整数 significand，以逐行二进制单位吸收指数，扩展2个高 limb（23个）直接 nearest-even 舍入完整 p_i*((g_i-a)-sum_j p_j*(g_j-a))。通过紧凑有限候选索引/值，在原 live 解析乘法图之后独立写回；仍保留已修复 residual 对高阶乘法导数的贡献，保留局部 VJP/JVP、native 概率、中心、mask、普通/all-tiny/wide 未选路径和真实非有限传播。输入 v4.1.187 的实际均匀四键例梯度由有符号零恢复为±2**-149；非均匀真实概率例修正1 ULP；真实双组 CGC 学习几何偏置/参考坐标梯度分别恢复为反号的±2**-148。新增2项与原42项直接相关 CPU 功能回归同次通过（44项，19.676秒，0失败/错误/跳过）。保持单次乘积工作块65536项与原分片，新增紧凑候选值/索引及完整结果克隆另计。不改模型参数、数据、权重、配置、训练目标或前向数学，不承诺未选路径、设备 FTZ 或全网全域正确舍入；目标实机及全部累计待验保留。
+
+- 基线实际 `fp32_softmax`：四个相同 logits 的 native p 均为 0.25，取 m=2**-149、A=2**-125，g=[0,A,A+2*m,2*A+8*m]。lane 1 精确 residual=-2.5*m，旧残差舍入=-2*m，再乘 0.25 得 -0；实际完整 VJP=-0.625*m，正确舍入为 -m（int32 位模式 -2147483647）。反号得到 +m。非均匀 logits 与上游存储因子见新增专项；基线 lane 1 位模式 832323755，独立 Fraction 参考 832323756，本轮修复。
+- `rgformer/_fp32_words.py`：新增 `_round_scaled_fp32_radix`，归一化自有 signed limb 后以实际存储 significand 乘未舍入整数，每 limb 乘积最多54位；指数保留为逐行单位，复用 `_round_fp32_radix` 做 guard/sticky/tie-to-even，含正负次正规数、精确零和真实溢出，不引入设备 FP64。两额外高 limb 保障乘积及邻接舍入位，不改变既有普通点积。
+- `rgformer/components.py`：原 `_ExactSoftmaxResidual` 可选择同时返回紧凑的有限候选完整 VJP 位值；不复制整行点积、不对真实非有限行写回。`_ExactSoftmaxGradient` 在 live `p*centered` 等原分支形成后只纠正有限候选值，恒等 VJP/JVP；保留之前 residual 的 live 修复图，避免对高阶导数使用未修复残差或把整数工作当导数。
+- `tests/geometry_convolution.py`：扩展独立 Fraction 位模式参考以支持三因子精确值；新增真实均匀/非均匀概率、正负半最小次正规中点、宽指数、存储次正规概率、多 lane、非末轴、非连续、块预算小于轴、真非有限、混合高阶和局部 JVP；新增真实双组 CGC +x learned bias 与 -d**2 恰抵消场景，FP32/两种 chunk/非重入 checkpoint 的参数与参考坐标梯度分别为 ±2*m，符号相反。保留原 EC-187 BF16 和全部其他直接相关测试。
+
+### 实际测试
+
+Linux x86_64 / Python 3.13.5 / PyTorch 2.10.0+cpu；CUDA 不可用。新增2项与既有近均值2项独立执行共4项通过（1.313秒）；最终以下44项同次通过（19.676秒，0失败/错误/跳过，退出码0）。外部 Python spreadsheet warmup 警告非 RGFormer 测试错误。使用 OMP_NUM_THREADS=1、MKL_NUM_THREADS=1；执行 `python -m unittest -v` 及以下实际入口。
+
+- `tests.geometry_convolution.TestConvolutions.test_gc_tiny_weighted_products_retain_accumulated_feature_gradient`
+- `tests.geometry_convolution.TestConvolutions.test_gc_small_denominator_retains_near_root_feature_gradient`
+- `tests.geometry_convolution.TestConvolutions.test_gc_forward_backward_direct`
+- `tests.geometry_convolution.TestConvolutions.test_gc_unweighted_mean_retains_signed_message_tail`
+- `tests.geometry_convolution.TestConvolutions.test_cgc_diffuse_equal_messages_have_no_weight_gradient`
+- `tests.geometry_convolution.TestConvolutions.test_cgc_tiny_competition_retains_reference_gradient`
+- `tests.geometry_convolution.TestConvolutions.test_cgc_diffuse_weak_opposing_message_retains_strong_gradient`
+- `tests.geometry_convolution.TestConvolutions.test_cgc_signed_competition_reaches_dynamic_edge_weight`
+- `tests.geometry_convolution.TestConvolutions.test_cgc_near_mean_competition_reaches_dynamic_edge_weight`
+- `tests.geometry_convolution.TestConvolutions.test_cgc_peaked_softmax_weight_gradient_checkpoint`
+- `tests.geometry_convolution.TestConvolutions.test_cgc_common_logit_offset_exact_max_and_derivatives`
+- `tests.geometry_convolution.TestConvolutions.test_cgc_common_logit_offset_real_grouped_scales_and_checkpoint`
+- `tests.geometry_convolution.TestConvolutions.test_cgc_forward_backward_and_references`
+- `tests.geometry_convolution.TestConvolutions.test_shared_groups_and_chunks`
+- `tests.geometry_convolution.TestConvolutions.test_cpu_bf16`
+- `tests.geometry_convolution.TestComponents.test_weighted_message_sum_wide_channel_weight_vjp`
+- `tests.geometry_convolution.TestComponents.test_weighted_message_sum_tiny_channel_weight_vjp`
+- `tests.geometry_convolution.TestComponents.test_weighted_message_sum_cancelling_channel_weight_vjp`
+- `tests.geometry_convolution.TestComponents.test_selected_weighted_reduction_wide_span_streamed_exact`
+- `tests.geometry_convolution.TestComponents.test_cgc_wide_span_residual_reaches_real_output_and_dynamic_weight`
+- `tests.geometry_convolution.TestComponents.test_weighted_message_sum_cancelling_product_and_reduction_tails`
+- `tests.geometry_convolution.TestComponents.test_weighted_message_sum_tiny_products_and_bilinear_vjp`
+- `tests.geometry_convolution.TestComponents.test_gc_weight_vjp_preserves_pairwise_cancellation_and_epsilon`
+- `tests.geometry_convolution.TestComponents.test_gc_small_denominator_amplifies_tiny_weighted_products`
+- `tests.geometry_convolution.TestComponents.test_gc_small_denominator_centered_vjp`
+- `tests.geometry_convolution.TestComponents.test_fp32_softmax_centered_vjp_and_native_forward`
+- `tests.geometry_convolution.TestComponents.test_fp32_softmax_diffuse_null_direction_and_wide_range`
+- `tests.geometry_convolution.TestComponents.test_fp32_softmax_tiny_competition_vjp`
+- `tests.geometry_convolution.TestComponents.test_fp32_softmax_diffuse_weak_opposing_messages`
+- `tests.geometry_convolution.TestComponents.test_fp32_softmax_masks_higher_derivatives_and_nonfinite`
+- `tests.geometry_convolution.TestComponents.test_fp32_softmax_centered_dot_preserves_signed_tails`
+- `tests.geometry_convolution.TestComponents.test_fp32_softmax_final_residual_retains_near_mean_gradient`
+- `tests.dual_memory.TestObservationMemory.test_interpolation_retains_cancelling_weighted_feature_residual`
+- `tests.dual_memory.TestStructureMemory.test_layer_geometry_reuse_real_gradients_rng_and_checkpoint`
+- `tests.dual_memory.TestStructureMemory.test_structure_residual_checkpoint_matches_whole_layer`
+- `tests.dual_memory.TestDualMemoryIntegration.test_checkpoint_rng_gradients_and_chunks`
+- `tests.geometry_convolution.TestComponents.test_softmax_final_residual_exact_wide_span_streamed`
+- `tests.geometry_convolution.TestComponents.test_cgc_softmax_final_residual_reaches_geometry_bias_and_reference`
+- `tests.geometry_convolution.TestComponents.test_masked_softmax_all_empty`
+- `tests.observation_encoder.TestObservationHierarchy.test_grc_residual_checkpoints_match_whole_block`
+- `tests.geometry_convolution.TestConvolutions.test_cgc_tiny_neighbor_aggregate_shared_groups_checkpoint`
+- `tests.geometry_convolution.TestConvolutions.test_multiscale_tiny_fusion_shared_groups_checkpoint`
+- `tests.geometry_convolution.TestComponents.test_softmax_final_product_single_rounding`
+- `tests.geometry_convolution.TestComponents.test_cgc_softmax_final_product_retains_subnormal_geometry_gradient`
+
+### 仍待验证
+
+保留全部历史有效待验。目标 Windows/CUDA BF16、FTZ、实际精确整数/紧凑写回工作区与同步、峰值和吞吐、完整 test_core/CLI、真实 TensorBoard/PLY、真实数据学习及正常 EOS 尚待统一验收。仅对原已选有限近均值完整 VJP 提供一次舍入，不覆盖未选普通/all-tiny/wide 分支、原有概率/上游投影舍入或目标设备已经冲刷的低位。实际 BF16 梯度转换仍按原契约，不承诺 FP32 最小次正规可由 BF16 存储。参见 DEFERRED_VALIDATION.md。
+
 
 ## EC-187 · Softmax 最终近均值残差的行共享精确累加
 

@@ -228,6 +228,30 @@ def _round_fp32_radix(digits, unit_exponent):
 
 
 @torch.no_grad()
+def _round_scaled_fp32_radix(digits, factor, unit_exponent):
+    """Round a signed, unrounded radix sum times one stored finite FP32.
+
+    ``digits`` is an owned scratch accumulator with enough high limbs for
+    its signed sum; ``factor`` contains one finite scalar per row. Carry
+    first so multiplying each limb by a 24-bit significand fits int64.
+    Keep the factor's exponent as a per-row binary unit instead of shifting
+    the entire integer bank. Two extra high limbs accommodate the product
+    and its rounding digit. No residual is rounded to FP32 before scaling.
+    The input scratch is normalized in place, never an operand/cache view.
+    """
+    _carry_product_digits(digits)
+    bits = factor.contiguous().view(torch.int32).to(torch.int64)
+    exponent = (bits >> 23) & 255
+    significand = ((bits & ((1 << 23) - 1))
+                   | ((exponent != 0).to(torch.int64) << 23))
+    significand = torch.where(bits < 0, -significand, significand)
+    product = torch.cat((digits * significand[:, None],
+                         digits.new_zeros((digits.shape[0], 2))), dim=-1)
+    return _round_fp32_radix(
+        product, unit_exponent + exponent.clamp_min(1) - 150)
+
+
+@torch.no_grad()
 def _exact_weight_ema_blend(shadow: torch.Tensor, source: torch.Tensor,
                             decay: float) -> torch.Tensor:
     """One FP32 rounding of source + decay*(shadow-source).

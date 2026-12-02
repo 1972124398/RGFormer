@@ -14,7 +14,7 @@ from torch.nn import functional as F
 
 from ._fp32_words import (_mantissa_product_parts, _two_sum, add_words, sum_words,
                           _accumulate_fp32_products, _carry_product_digits,
-                          _round_fp32_radix)
+                          _round_fp32_radix, _round_scaled_fp32_radix)
 
 
 def fp32(x: torch.Tensor):
@@ -530,6 +530,7 @@ class _FP32Softmax(torch.autograd.Function):
             # If the finite difference overflows, use the distributed
             # product. Non-finite upstreams/probabilities are not repaired.
             centered = delta - dot
+            exact_lanes = exact_values = None
             if p.shape[dim] > 1:
                 # A nonzero dot can be correctly rounded and still erase
                 # a lane's gradient when it rounds to that lane's delta.
@@ -541,13 +542,23 @@ class _FP32Softmax(torch.autograd.Function):
                         & torch.isfinite(centered)
                         & (centered.detach().abs()
                            <= dot.detach().abs() * (32 * torch.finfo(torch.float32).eps)))
-                centered = _repair_softmax_residual(p, g, anchor, centered, near, dim)
+                centered, exact_lanes, exact_values = _repair_softmax_residual(
+                    p, g, anchor, centered, near, dim, weighted=True)
             wide = wide_delta | (torch.isinf(centered)
                                  & torch.isfinite(delta)
                                  & torch.isfinite(dot))
             grad = p * centered.masked_fill(wide, 0.0)
             ordinary = torch.where(wide, weighted - p * dot, grad)
-            return torch.where(tiny, tiny_grad, ordinary), None
+            result = torch.where(tiny, tiny_grad, ordinary)
+            if exact_lanes is not None and exact_lanes.numel():
+                # The exact selected product must not round the residual
+                # before multiplying by p_i. Preserve the complete live
+                # analytic product graph (including its corrected residual)
+                # for higher-order derivatives.
+                result = _ExactSoftmaxGradient.apply(
+                    result.movedim(dim, -1), exact_lanes, exact_values
+                ).movedim(-1, dim)
+            return result, None
 
 
 def fp32_softmax(logits: torch.Tensor, dim: int = -1) -> torch.Tensor:
@@ -687,71 +698,104 @@ def _repair_softmax_dot_cancellation(p, g, anchor, dot, candidates, dim):
 
 
 class _ExactSoftmaxResidual(torch.autograd.Function):
-    """One FP32 rounding of a selected (g_i-a)-sum_j p_j*(g_j-a).
+    """Selected centered residuals and optional single-rounded VJP values.
 
     Accumulate the two signed dots only once per exceptional row. Add
     the actual stored g_i and -a to copies of its *unrounded* limbs
-    for selected lanes, without first rounding a difference or dot.
-    The ordinary input already carries the analytic residual's graph;
-    integer work changes values only, including for higher-order AD.
+    for selected lanes. When requested, multiply those same limbs by
+    the stored p_i before rounding the final gradient, avoiding a
+    second rounding of a tiny or midpoint residual.
+    The corrected residual remains live through the original expression's
+    analytic graph; compact gradient values are numerical metadata only.
     """
 
     @staticmethod
-    def forward(ctx, ordinary, candidates, indices, p, g, anchor):
+    def forward(ctx, ordinary, candidates, indices, p, g, anchor, weighted):
         result = ordinary.clone()
         width = ordinary.shape[-1]
         banks = (p, g, p, (-anchor).expand_as(p))
         row_chunk = max(1, _WEIGHTED_REPAIR_ITEMS // width)
+        lane_indices, lane_values = [], []
         for start in range(0, indices.numel(), row_chunk):
-            ix = torch.unravel_index(indices[start:start + row_chunk],
-                                     ordinary.shape[:-1])
+            selected_rows = indices[start:start + row_chunk]
+            ix = torch.unravel_index(selected_rows, ordinary.shape[:-1])
             digits, finite = _product_row_digits(banks, ix, width, ordinary.device)
-            # Do not repeat the dot for every selected lane. Bound the
-            # candidate gather even for a legal axis wider than the
-            # normal work budget. Each lane adds two single products.
+            # Bound each gather even when a legal axis exceeds the work
+            # budget. Each selected lane adds two single products. Rows
+            # containing any genuine nonfinite factor stay entirely native.
             lane_chunk = max(1, _WEIGHTED_REPAIR_ITEMS // (2 * ix[0].numel()))
             for k in range(0, width, lane_chunk):
-                rows, keys = candidates[
-                    ix + (slice(k, min(k + lane_chunk, width)),)
-                ].nonzero(as_tuple=True)
+                eligible = candidates[ix + (slice(k, min(k + lane_chunk, width)),)]
+                rows, keys = (eligible & finite[:, None]).nonzero(as_tuple=True)
                 if rows.numel() == 0:
                     continue
                 at_row = tuple(i[rows] for i in ix)
                 at = at_row + (keys + k,)
-                good = finite[rows]
                 terms = torch.stack((g[at], -anchor[at_row + (0,)]), -1)
-                terms = terms.masked_fill(~good[:, None], 0.)
                 residual_digits = -digits[rows]
                 _accumulate_fp32_products(residual_digits, terms, torch.ones_like(terms))
-                value = _round_fp32_radix(residual_digits, -298)
-                result[at] = torch.where(good, value, ordinary[at])
+                result[at] = _round_fp32_radix(residual_digits, -298)
+                if weighted:
+                    lane_indices.append(selected_rows[rows] * width + keys + k)
+                    lane_values.append(_round_scaled_fp32_radix(
+                        residual_digits, p[at], -298))
+        flat = (torch.cat(lane_indices) if lane_indices
+                else indices.new_empty(0))
+        values = (torch.cat(lane_values) if lane_values
+                  else ordinary.new_empty(0))
+        ctx.mark_non_differentiable(flat, values)
+        return result, flat, values
+
+    @staticmethod
+    def backward(ctx, grad_output, _indices, _values):
+        return grad_output, None, None, None, None, None, None
+
+    @staticmethod
+    def jvp(ctx, dordinary, _candidates, _indices, _p, _g, _anchor, _weighted):
+        return dordinary, None, None
+
+
+class _ExactSoftmaxGradient(torch.autograd.Function):
+    """Write compact exact values while preserving the live analytic VJP."""
+
+    @staticmethod
+    def forward(ctx, ordinary, indices, values):
+        result = ordinary.clone()
+        result[torch.unravel_index(indices, result.shape)] = values
         return result
 
     @staticmethod
     def backward(ctx, grad_output):
-        return grad_output, None, None, None, None, None
+        return grad_output, None, None
 
     @staticmethod
-    def jvp(ctx, dordinary, _candidates, _indices, _p, _g, _anchor):
+    def jvp(ctx, dordinary, _indices, _values):
         return dordinary
 
 
-def _repair_softmax_residual(p, g, anchor, ordinary, candidates, dim):
-    """Recover selected near-mean residuals from actual stored operands."""
+def _repair_softmax_residual(p, g, anchor, ordinary, candidates, dim, *,
+                             weighted=False):
+    """Recover selected residuals, optionally with compact exact products.
+
+    The final product uses the same unrounded row digits; the caller writes
+    it only after constructing the original live analytic gradient. The
+    compact indices address the original shape with its item axis last.
+    """
     with torch.no_grad():
         # Retain a singleton row axis for rank-one softmax. Select only
         # on primal metadata; the numerical factors are read-only views.
         lanes = candidates.detach().movedim(dim, -1).unsqueeze(-2)
         indices = lanes.any(-1).reshape(-1).nonzero(as_tuple=True)[0]
     if indices.numel() == 0:
-        return ordinary
+        return (ordinary, None, None) if weighted else ordinary
     original = ordinary.movedim(dim, -1).unsqueeze(-2)
-    result = _ExactSoftmaxResidual.apply(
+    result, flat, values = _ExactSoftmaxResidual.apply(
         original, lanes, indices,
         p.detach().movedim(dim, -1).unsqueeze(-2),
         g.detach().movedim(dim, -1).unsqueeze(-2),
-        anchor.detach().movedim(dim, -1).unsqueeze(-2))
-    return result.squeeze(-2).movedim(-1, dim)
+        anchor.detach().movedim(dim, -1).unsqueeze(-2), weighted)
+    result = result.squeeze(-2).movedim(-1, dim)
+    return (result, flat, values) if weighted else result
 
 
 def _weighted_sum_forward(weights: torch.Tensor, messages: torch.Tensor):

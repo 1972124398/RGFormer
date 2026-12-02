@@ -1,10 +1,10 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.187 / EC-187。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.188 / EC-188。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-本轮新增 EC-187 Softmax 最终近均值残差行共享精确累加及相关专项，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
+本轮新增 EC-188 Softmax 近均值完整 VJP 的一次精确舍入及相关专项，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -1132,3 +1132,10 @@ py -3.11 diagnose.py infer --checkpoint model.pt --input scan.txt --timeout-seco
 - 目标 Windows/Python3.11/CUDA BF16：将上述新增专项输入移至目标 CUDA 执行，对照存储概率与上游位模式、正/负宽指数、精确中点/sticky/最小次正规、非零 anchor、非末轴/非连续布局、多个选中 lane、超宽分块、真实 NaN/Inf、FTZ、混合高阶、局部 JVP、实际共享组与参考坐标、checkpoint/RNG，以及 GC/CGC、EMA、Observation/Structure 融合的实际链路。
 - 新路径用 21-limb 共享整数点积，每行只累加一次，选中 lane 单独复制并增加两项；点积工作块不超过65536乘积，lane 分片按每 lane 两个乘积约束。实测实际候选行/lane 比例、integer scatter/carry、nonzero 同步、row/lane 临时存储与完整候选索引和输出克隆、真实 allocator 峰值与完整训练吞吐，不宣称 CPU 证据等于性能提升。
 - 仅针对原有限近均值候选的完整残差一次舍入。native 概率、原始 upstream、centered dot 候选、其它 ordinary/all-tiny/wide 分支及末端 p_i*residual 的二次舍入保持；不承诺全域正确舍入、设备已发生的 FTZ 恢复或整网 forward AD 支持。未重跑完整 test_core/CLI、目标设备、TensorBoard、第三方 PLY、真实工业学习和正常 EOS；保留 EC-01 至 EC-186 全部有效待验，按 README §7 / DESIGN §11.2 最终统一验收。
+
+## EC-188 · Softmax 近均值完整 VJP 的一次精确舍入
+
+- 实际 Linux/Python 3.13.5/PyTorch 2.10.0+cpu 定向44项同次通过。新增 `tests.geometry_convolution.TestComponents.test_softmax_final_product_single_rounding`、`tests.geometry_convolution.TestComponents.test_cgc_softmax_final_product_retains_subnormal_geometry_gradient` 当前为 CPU 专项；EC-187 原专项继续保留，现行选中末端乘法以 EC-188 一次舍入为准。
+- 目标 Windows/Python3.11/CUDA BF16：将新专项输入移至目标设备复核真实存储概率、三因子精确位模式、正负次正规/中点/sticky、真实非有限、原非末轴/分片、紧凑索引写回、局部 JVP 和混合高阶、共享组、FP32/BF16 实际投影与 checkpoint/RNG；核查最小次正规是否在候选形成、写回后消费或其他算子/梯度累加被 FTZ 冲刷，BF16 本身不可表示最小 FP32 次正规，不以 FP32 算例承诺 BF16 存储。
+- 目标正式容量实测实际候选 row/lane 比率、带符号进位和23-limb 标量乘法/舍入、分片/非零索引同步、紧凑候选值/索引拼接与完整结果 clone、真实 CUDA allocator 峰值、整网训练/推理吞吐。65536 限制单次乘积项数而非全部候选索引、紧凑值或总内存。不承诺实机性能提升。
+- 仅原有限近均值候选的完整中心化 VJP 一次 FP32 舍入；native 概率、原上游投影和其它未选 ordinary/all-tiny/wide 路径保持，不承诺全域正确舍入、全网 forward AD、设备先前 FTZ 恢复。保留 EC-01 至 EC-187 所有历史有效待验，完整 test_core/CLI、真实 TensorBoard/第三方 PLY、目标设备、真实工业学习/正常 EOS/P5 按 README §7 / DESIGN §11.2 统一验收。

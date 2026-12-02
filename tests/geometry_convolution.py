@@ -53,12 +53,12 @@ def _affine_sum_reference_bits(row):
     return bits - (1 << 31) if value < 0 else bits
 
 
-def _product_reference_bits(value):
+def _product_reference_bits(value, unit_exponent=-298):
     """Round an independent Fraction of stored FP32 products to FP32."""
-    magnitude = abs(value) * (1 << 298)
+    magnitude = abs(value) * (1 << -unit_exponent)
     assert magnitude.denominator == 1
     n = magnitude.numerator
-    cut = max(n.bit_length() - 24, 149)
+    cut = max(n.bit_length() - 24, -149 - unit_exponent)
     q, tail = divmod(n, 1 << cut)
     if 2*tail > (1 << cut) or (2*tail == (1 << cut) and q & 1):
         q += 1
@@ -66,7 +66,7 @@ def _product_reference_bits(value):
         q >>= 1
         cut += 1
     if q >= 1 << 23:
-        exponent = cut - 148
+        exponent = cut + unit_exponent + 150
         bits = ((exponent << 23) | (q & ((1 << 23)-1))
                 if exponent < 255 else 255 << 23)
     else:
@@ -6604,8 +6604,7 @@ class TestComponents(unittest.TestCase):
                     self.assertTrue(torch.equal(actual.view(torch.int32),expected))
 
         # Real native probabilities, FP32/CPU BF16 and checkpoint.
-        # Omit the subnormal lane here: the final native p_i*residual
-        # is intentionally separate from the residual rounding.
+        # EC-188 additionally rounds the complete selected VJP once.
         for dtype in (torch.float32,torch.bfloat16):
             for replay in (False,True):
                 for sign in (1.,-1.):
@@ -6620,9 +6619,8 @@ class TestComponents(unittest.TestCase):
                     dx, = torch.autograd.grad(prob,x,row,create_graph=True)
                     f = [Fraction.from_float(float(v)) for v in row.detach()]
                     dot = sum(f)/16
-                    bits = _product_reference_bits(f[1]-dot)
-                    residual = torch.tensor(bits,dtype=torch.int32).view(torch.float32)
-                    expected_dx = (residual/16).to(dtype)
+                    bits = _product_reference_bits((f[1]-dot)/16, -447)
+                    expected_dx = torch.tensor(bits,dtype=torch.int32).view(torch.float32).to(dtype)
                     self.assertEqual(dx[1].item(),expected_dx.item())
                     self.assertNotEqual(dx[1].item(),0.)
                     mixed, = torch.autograd.grad(dx[1],row)
@@ -6646,6 +6644,157 @@ class TestComponents(unittest.TestCase):
             primal,jvp = torch.autograd.forward_ad.unpack_dual(result)
         self.assertEqual(primal[1].item(),-2.**-44)
         torch.testing.assert_close(jvp,tangent-tangent.mean(),rtol=0.,atol=0.)
+
+    def test_softmax_final_product_single_rounding(self):
+        """Selected VJP has one rounding after its actual stored probability."""
+        from torch.utils.checkpoint import checkpoint
+        from rgformer.components import (_repair_softmax_residual,
+                                         _ExactSoftmaxGradient)
+
+        m = 2.**-149
+        a = 2.**-125
+        # Uniform stored probabilities: residual -2.5*m rounds to -2*m;
+        # a second multiplication by .25 then rounds to -0. The exact
+        # product is -0.625*m and must instead retain -m.
+        logits = torch.tensor([[0.,0.,0.,0.],
+                               [.25,-.11988723278045654,
+                                -.07888907194137573,.14713585376739502]])
+        upstream = torch.tensor([[0.,a,a+2*m,2*a+8*m],
+                                 [0.,.6457300782203674,1.092221736907959,
+                                  1.005253553390503]])
+        for sign in (1.,-1.):
+            for dim in (-1,0):
+                for replay in (False,True):
+                    x = logits.clone()
+                    g = sign*upstream.clone()
+                    if dim == 0:
+                        x,g = x.T,g.T
+                    x.requires_grad_()
+                    g.requires_grad_()
+                    fn = lambda t: fp32_softmax(t,dim=dim)
+                    with patch("rgformer.components._WEIGHTED_REPAIR_ITEMS",3):
+                        p = (checkpoint(fn,x,use_reentrant=False)
+                             if replay else fn(x))
+                        dx, = torch.autograd.grad(p,x,g,create_graph=True)
+                    self.assertTrue(torch.equal(p,x.detach().softmax(dim)))
+                    pr = p.detach() if dim == -1 else p.detach().T
+                    gr = g.detach() if dim == -1 else g.detach().T
+                    dr = dx if dim == -1 else dx.T
+                    for row in range(2):
+                        f = [Fraction.from_float(float(v)) for v in gr[row]]
+                        q = [Fraction.from_float(float(v)) for v in pr[row]]
+                        expected = _product_reference_bits(
+                            q[1]*(f[1]-sum(v*w for v,w in zip(f,q))),-447)
+                        self.assertEqual(dr[row,1].view(torch.int32).item(),expected)
+                    self.assertEqual(dr[0,1].item(),-sign*m)
+                    mixed, = torch.autograd.grad(dr[0,1],g,retain_graph=True)
+                    mr = mixed if dim == -1 else mixed.T
+                    torch.testing.assert_close(mr[0],torch.tensor(
+                        [-.0625,.1875,-.0625,-.0625]),rtol=0.,atol=0.)
+                    # The value-only correction retains the live residual
+                    # graph for differentiating with respect to logits.
+                    h, = torch.autograd.grad(dr[1,1],x)
+                    self.assertTrue(torch.isfinite(h).all())
+
+        # Selected rows with extreme exponent spreads, subnormal stored
+        # probabilities, midpoint signs, multiple lanes, nonzero anchors
+        # and genuine nonfinite factors. Compare the actual triple-factor
+        # sum with an independent Fraction oracle, not FP64 intermediates.
+        p = torch.tensor([[.25,.25,.25,.25],
+                          [.25,.25,.25,.25],
+                          [.5,m,.25,.25],
+                          [.5,.125,.125,.25],
+                          [.25,.25,.25,.25],
+                          [.25,.25,.25,.25]])
+        g = torch.tensor([[0.,a,a+2*m,2*a+8*m],
+                          [0.,-a,-a-2*m,-2*a-8*m],
+                          [2.**100,2.**100,2.**100,2.**-100],
+                          [2.**100,2.**100,2.**-100,-2.**100],
+                          [0.,1.,2.,float("inf")],
+                          [0.,a,a,2*a+8*m]])
+        ar = torch.tensor([[0.],[0.],[2.**100],[2.**100],[0.],[0.]])
+        selected = torch.zeros_like(g,dtype=torch.bool)
+        selected[:,1:3] = True
+        ordinary = (g-ar)-(p*(g-ar)).sum(-1,keepdim=True)
+        for budget in (3,7,65536):
+            for dim in (-1,0):
+                args = (p,g,ar,ordinary,selected)
+                if dim == 0:
+                    args = tuple(t.T for t in args)
+                with patch("rgformer.components._WEIGHTED_REPAIR_ITEMS",budget):
+                    residual,ix,values = _repair_softmax_residual(
+                        *args,dim,weighted=True)
+                    native = args[0]*residual
+                    result = _ExactSoftmaxGradient.apply(
+                        native.movedim(dim,-1),ix,values).movedim(-1,dim)
+                rr = result if dim == -1 else result.T
+                ref = (p*ordinary).view(torch.int32).clone()
+                for row in (0,1,2,3,5):
+                    q = [Fraction.from_float(float(v)) for v in p[row]]
+                    f = [Fraction.from_float(float(v)) for v in g[row]]
+                    origin = Fraction.from_float(float(ar[row,0]))
+                    dot = sum(w*(v-origin) for v,w in zip(f,q))
+                    for lane in (1,2):
+                        ref[row,lane] = _product_reference_bits(
+                            q[lane]*(f[lane]-origin-dot),-447)
+                self.assertTrue(torch.equal(rr.view(torch.int32),ref))
+                self.assertEqual(ix.numel(),10)
+        # Row 5 is an exact signed half-minsub tie (even zero).
+        self.assertEqual(ref[5,1].item(),-(1<<31))
+
+        # Local forward-mode AD: both value-only steps must retain the
+        # analytic tangent through the actual multiplication.
+        q = p[0]
+        row = g[0]
+        tangent = torch.tensor([0.,1.,0.,0.])
+        with torch.autograd.forward_ad.dual_level():
+            dual = torch.autograd.forward_ad.make_dual(row,tangent)
+            origin = dual[:1]
+            native = (dual-origin)-(q*(dual-origin)).sum()
+            res,ix,values = _repair_softmax_residual(
+                q,dual,origin,native,selected[0],-1,weighted=True)
+            fixed = _ExactSoftmaxGradient.apply(q*res,ix,values)
+            primal,jvp = torch.autograd.forward_ad.unpack_dual(fixed)
+        self.assertEqual(primal[1].item(),-m)
+        torch.testing.assert_close(jvp,q*(tangent-tangent.mean()),rtol=0.,atol=0.)
+
+    def test_cgc_softmax_final_product_retains_subnormal_geometry_gradient(self):
+        """The repaired VJP reaches real grouped CGC parameters/references."""
+        from torch.utils.checkpoint import checkpoint
+        cfg = gc_config(bottleneck_dim=1,kernel_hidden_dims=[],
+                        position_hidden_dims=[],weight_hidden_dims=[],
+                        scale_gate_hidden_dims=[],activation="identity",dropout=0.)
+        m = 2.**-149
+        a = 2.**-125
+        for sign in (1.,-1.):
+            for chunk,replay in ((1,False),(3,True)):
+                net = ContinuousGeometryConvolution(1,1,[1.],cfg,[]).eval()
+                with torch.no_grad():
+                    for param in net.parameters():
+                        param.zero_()
+                    net.source.weight.fill_(1.)
+                    scale = net.scales[0]
+                    scale.kernel.last.bias.fill_(20.)
+                    # The learned bias cancels -d**2 exactly at key 1.
+                    scale.weight.mlp.first.weight[0,2] = 1.
+                    net.out.weight[0,1] = 1.
+                row = sign*torch.tensor([0.,a,a+2*m,2*a+8*m])
+                x = row.view(1,1,4,1).expand(1,2,4,1).clone().requires_grad_()
+                u = torch.zeros(1,4,3)
+                u[0,1,0] = 1.
+                u.requires_grad_()
+                def compute(f,r):
+                    return net(f,ContinuousGeometry(r),message_chunk=chunk)
+                out = (checkpoint(compute,x,u,use_reentrant=False)
+                       if replay else compute(x,u))
+                out[0,:,0,0].sum().backward()
+                self.assertEqual(scale.weight.mlp.first.weight.grad[0,2].item(),
+                                 -sign*2*m)
+                self.assertEqual(u.grad[0,1,0].item(),sign*2*m)
+                self.assertTrue(torch.isfinite(x.grad).all())
+                self.assertTrue(torch.isfinite(u.grad).all())
+                self.assertTrue(all(v.grad is None or torch.isfinite(v.grad).all()
+                                    for v in net.parameters()))
 
     def test_cgc_softmax_final_residual_reaches_geometry_bias_and_reference(self):
         """A near-mean key competes through the real CGC weight and geometry."""
