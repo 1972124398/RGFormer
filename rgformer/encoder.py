@@ -69,9 +69,17 @@ def _identity_indices(mask):
     return torch.arange(mask.shape[1], device=mask.device).expand_as(mask).masked_fill(~mask, 0)
 
 
-def _stack(layers, x, geometry, message_chunk):
+def _checkpoint_static_chunks(geometry, message_chunk, enabled):
+    return (enabled and torch.is_grad_enabled() and geometry is not None
+            and geometry.anchor_count > message_chunk
+            and not geometry.source_xyz.requires_grad
+            and not geometry.anchor_xyz.requires_grad)
+
+
+def _stack(layers, x, geometry, message_chunk, *, checkpoint_chunks=False):
     for layer in layers:
-        x = layer(x, geometry, message_chunk=message_chunk)
+        x = layer(x, geometry, message_chunk=message_chunk,
+                  checkpoint_chunks=checkpoint_chunks)
     return x
 
 
@@ -105,9 +113,7 @@ class GCResidual(nn.Module):
             # learned edge/aggregation graph of the requested chunk.
             # For a single block (or externally supplied live coordinates)
             # preserve the previous whole-residual checkpoint policy.
-            if (geometry.anchor_count > message_chunk
-                    and not geometry.source_xyz.requires_grad
-                    and not geometry.anchor_xyz.requires_grad):
+            if _checkpoint_static_chunks(geometry, message_chunk, True):
                 return self._residual(x, geometry, message_chunk, True)
             return _run(self._residual, x, geometry, message_chunk, False, enabled=True)
         return self._residual(x, geometry, message_chunk, False)
@@ -164,11 +170,14 @@ class GRCBlock(nn.Module):
         update = zero_invalid(update, mask)
         return zero_invalid(x + scale(self.drop_path(self.dropout(update))), mask)
 
-    def _local_residual(self, x, mask, geometry, message_chunk):
+    def _local_residual(self, x, mask, geometry, message_chunk,
+                        checkpoint_parts=False):
         normalized = zero_invalid(self.local_norm(x), mask)
-        local = _stack(self.local_gc, normalized, geometry, message_chunk)
+        local = _stack(self.local_gc, normalized, geometry, message_chunk,
+                       checkpoint_chunks=checkpoint_parts)
         local = self.ca(local, mask)
-        local = self.ema(local, mask, geometry, message_chunk=message_chunk)
+        local = self.ema(local, mask, geometry, message_chunk=message_chunk,
+                         checkpoint_chunks=checkpoint_parts)
         if self.local_gate is not None:
             stat = geometry.prepare(self.neighbors, radius_factor=self.gc_radius_factor,
                                     use_eigenvalues=self.gc_use_eigenvalues,
@@ -180,11 +189,18 @@ class GRCBlock(nn.Module):
             local = local * gate.to(local.dtype)
         return self._residual(x, local, self.local_scale, mask)
 
-    def _global_residual(self, x, xyz, mask, geometry, message_chunk, attention_chunk):
+    def _global_attention(self, a, xyz, mask, attention_chunk):
+        return self.attention(a, xyz, mask, a, xyz, mask, query_chunk=attention_chunk)
+
+    def _global_residual(self, x, xyz, mask, geometry, message_chunk, attention_chunk,
+                         checkpoint_parts=False):
         normalized = zero_invalid(self.global_norm(x), mask)
-        a = _stack(self.pre_gc, normalized, geometry, message_chunk)
-        a = self.attention(a, xyz, mask, a, xyz, mask, query_chunk=attention_chunk)
-        a = _stack(self.post_gc, a, geometry, message_chunk)
+        a = _stack(self.pre_gc, normalized, geometry, message_chunk,
+                   checkpoint_chunks=checkpoint_parts)
+        a = _run(self._global_attention, a, xyz, mask, attention_chunk,
+                 enabled=checkpoint_parts)
+        a = _stack(self.post_gc, a, geometry, message_chunk,
+                   checkpoint_chunks=checkpoint_parts)
         a = self.global_gate(normalized, a, valid=mask)
         return self._residual(x, a, self.global_scale, mask)
 
@@ -194,20 +210,30 @@ class GRCBlock(nn.Module):
 
     def forward(self, x, xyz, mask, geometry, message_chunk, attention_chunk,
                 *, use_checkpoint=False):
-        # Separate the existing residual branches at their true activation
-        # boundaries. A whole-block checkpoint can reconstruct the local
-        # GC/EMA, global GC/attention and FFN saved tensors at once during
-        # backward. With separate non-reentrant checkpoints, only the
-        # requested branch is replayed and owns that reconstruction.
-        # Retain complete differentiable residual inputs, explicit geometry
-        # and RNG preservation; do not checkpoint disabled branches.
+        # For static multi-chunk geometry, rematerialize each learned GC
+        # query block independently, sharing its live point projections.
+        # Local CA/EMA pooling, gates and residuals still see all tokens.
+        # Global attention has its own checkpoint and reads every key.
+        # Do not wrap these finer checkpoints in another residual frame.
+        # Single-chunk/live-coordinate or geometry-free branches keep
+        # the existing residual checkpoint policy.
+        split = _checkpoint_static_chunks(geometry, message_chunk, use_checkpoint)
         x = zero_invalid(x, mask)
         if self.local_active:
-            x = _run(self._local_residual, x, mask, geometry, message_chunk,
-                     enabled=use_checkpoint)
+            local_has_gc = bool(self.local_gc) or (
+                self.ema.enabled and any(len(bank) for bank in self.ema.geometry))
+            if split and local_has_gc:
+                x = self._local_residual(x, mask, geometry, message_chunk, True)
+            else:
+                x = _run(self._local_residual, x, mask, geometry, message_chunk,
+                         enabled=use_checkpoint)
         if self.global_active:
-            x = _run(self._global_residual, x, xyz, mask, geometry,
-                     message_chunk, attention_chunk, enabled=use_checkpoint)
+            if split and (self.pre_gc or self.post_gc):
+                x = self._global_residual(x, xyz, mask, geometry,
+                                          message_chunk, attention_chunk, True)
+            else:
+                x = _run(self._global_residual, x, xyz, mask, geometry,
+                         message_chunk, attention_chunk, enabled=use_checkpoint)
         return _run(self._ffn_residual, x, mask, enabled=use_checkpoint)
 
 

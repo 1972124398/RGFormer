@@ -1,6 +1,47 @@
-# RGFormer 施工证据 · v4.1.104 / EC-104
+# RGFormer 施工证据 · v4.1.105 / EC-105
 
-本文件是当前有效施工证据与关键历史实测的集中记录，不是从 EC-01 开始逐轮累加的完整日志。原始 EC-91 ZIP 保存完整 91 轮施工报告及旧 Git 历史。EC-104 实际生产优化及其验证如下；v4.1.91 恢复基线全量回归与旧轮次关键实测作为历史证据。
+本文件是当前有效施工证据与关键历史实测的集中记录，不是从 EC-01 开始逐轮累加的完整日志。原始 EC-91 ZIP 保存完整 91 轮施工报告及旧 Git 历史。EC-105 实际生产优化及其验证如下；v4.1.91 恢复基线全量回归与旧轮次关键实测作为历史证据。
+
+## EC-105 · 观测 GRC 静态多分块 GC 及独立 Attention 重算
+
+输入包 `RGFormer_Construction_104_v4.1.104.zip`，SHA256 `ee2d68ba8e5f448165672ea7de3e0bcab033b0140589c71faea1d2c1b07831b7`，Git HEAD `73121f5da9dc96772f67250e86d176ae3aa75353`。依据 DESIGN §3.2–3.3、§8.3、§11.2 的原几何分块、完整有效Token池化、独立学习和激活检查点规则。正式技术、数据、整体施工方案、YAML、网络参数、损失和生成规则不变。
+
+**生产优化。** EC-101 将原 GRC 整块 checkpoint 细化为三个残差边界，EC-104 进一步为 Stem/Transition 提供原 GC 查询块独立重算。观测 GRC 的局部和全局残差仍可能在同一次反向重放中集中重建多个 GC 和 Attention 的中间状态。EC-105 在 `rgformer/encoder.py` 提取共用 `_checkpoint_static_chunks` 条件，与原GCResidual策略一致：原checkpoint开启、梯度启用、几何存在且源/锚坐标均静态、anchor_count大于message_chunk。GRC中有实际GC的局部或全局分支满足该条件时，直接执行原残差主体，各GC使用EC-104 `_aggregate_chunk` 的独立非重入checkpoint。局部 CA、Geometry EMA、局部gate与残差仍遵循原顺序；全局 Pre-GC、全键Attention、Post-GC、global gate与残差仍遵循原顺序，全键Attention整体单独checkpoint，避免与前后GC集中重放。FFN保留原checkpoint。每个实际GC保留原一次可微源投影及各尺度动态权重首层源投影，所有原查询块显式接收同一live投影并计算完整邻域/全部尺度；仅拼接Token结果。无需重复源投影或detach。
+
+`rgformer/geometry_ema.py` 为观测GRC调用增加可选 `checkpoint_chunks=False`，原共享组一次向量化GC及独立组各自GC都可消费EC-104路径。原组内点变换、完整有效Token池化、FP32 softmax/加权归约/组门、融合及输出投影不分割、不改变公式。CGC调用默认不启用此选项，保持原接口和现行StructureLayer策略。无外层整局部/整全局checkpoint嵌套上述细分支。单块、live坐标、无GC的局部或全局分支保留EC-101原残差级checkpoint；关闭/no_grad直接执行原数学。保留完整源、全部学习参数、mask/邻域、几何缓存、残差及随机调用顺序。没有新增参数、配置、数据规则、近似Attention或历史截断。源投影、完整Token小型图及更多checkpoint元数据持有和调度增加一定成本。检查点粒度为实际资源问题选择的内部实现，不保证所有规模都获益。
+
+**实际正式 Fine 单 GRC CPU 资源对照。** 直接加载EC-104原 `encoder.py` 的GRCBlock，旧路径原局部/全局/FFN残差checkpoint；EC-105使用实际新策略。共用EC-104查询块GC计算（本轮convolution.py未改）；GeometryEMA默认关闭新分块选项时执行原行为。正式config.yaml Fine 1024 Token/96通道、16/32/64邻域、原geometry chunk256及attention chunk128、原共享EMA，B=1、1007有效点及17非有限padding。CPU两线程，seed=10501初始化和输入、seed=10502训练随机态，DropPath=.02，原配置Dropout，BF16 autocast前向、退出autocast后实际加权特征诊断目标反向（非新增正式损失）。相同静态邻域缓存688128个FP32值，初始KNN在计时前完成。old/new/new/old各版两个独立进程；Linux `resource.getrusage(RUSAGE_SELF).ru_maxrss` 记录进程累计峰值RSS（KiB）。
+
+| 版本 | 前向前峰值 KiB | 前向后峰值 KiB | 前后向总峰值 KiB | 前向ms | 反向ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| old | 277376 | 477204 | 1030460 | 2219.720 | 4796.234 |
+| new | 276992 | 479756 | 658608 | 2121.349 | 5099.229 |
+| new | 278272 | 479416 | 652176 | 2098.087 | 5708.599 |
+| old | 277248 | 480588 | 1041568 | 1816.002 | 5235.784 |
+
+峰值RSS中位数 1011.73242→640.03125 MiB，相对降低 36.74%，绝对减少 371.70 MiB。四次真实前后向均完成，诊断损失均 -0.0004591656324919313，输入梯度L2均 0.0015308294678106904，所有输出及实际输入/参数梯度有限。正式容量只比较这些标量及有限性，不宣称全部梯度逐位一致。反向时间中位数约 5016.009→5403.914ms，部分资源运行与小容量专项有CPU竞争，四次局部计时非稳定吞吐基准，不能宣称完整训练的加速或减速比例。RSS包含CPU运行时、模型、分配器等实际进程占用，不等于激活字节数、目标显存或完整训练峰值。当前资源证据支持降低集中重算压力，目标整网实际时间/空间取舍仍待测。
+
+**功能专项。** 新增 `test_grc_static_chunk_replay_matches_residual_checkpoints`：真实GRC，B=2、11点，4/4/3查询块、共享/独立EMA、训练/冻结权重、局部无GC或全局无GC的配置、重复坐标、NaN padding、可选未加权均值、训练Dropout/DropPath/SDPA dropout。CPU FP32/BF16比较原残差级策略与实际新分块策略，观察所有实际GC的查询块checkpoint、独立Attention边界及回退残差边界，原non-reentrant/preserve_rng_state=True；各GC源投影调用次数含重放旧2新1，共用live源和尺度点投影不复制不detach。CPU输出与诊断损失精确一致，所有输入/参数梯度按原同后端容差比较通过，padding输入梯度为零、冻结输入梯度非零而冻结参数无梯度；前后向CPU RNG一致。含CUDA可用时设备分支，当前未执行。新增 `test_grc_chunk_checkpoint_single_chunk_and_live_geometry_fallback`：单块或live坐标保留原局部/全局/FFN三个残差checkpoint、真实输入及可微坐标反向，静态多块no_grad不调用任何checkpoint，直接值一致。原EC-101整块/残差专项固定原残差策略，保留原回归意义；初次三项合计11.131s全部通过，随后完善静态多块no_grad场景并纳入最终回归。保留所有旧GC/CGC数值、组共享、连续结构几何、完整自回归和实际训练部署专项。
+
+**实际相关功能回归。** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，CUDA available=False。
+
+```text
+python -m unittest -v tests.geometry_convolution tests.observation_encoder tests.dual_memory tests.incremental_decoder tests.set_supervision tests.full_workflow
+Ran 212 tests in 78.385s
+OK (skipped=5)
+EC-14 workflow: updates=2 draws=4 K=5 best=False fixed={'timeout': 5} inference=timeout plates=153 JSON_F=0.0
+```
+
+相关六模块212项（207通过、5跳过、0失败、0错误），新增2项计入总数。未重跑全量 test_core。实际跳过项：
+- test_cuda_bf16 (tests.geometry_convolution.TestConvolutions.test_cuda_bf16) ... skipped 'target CUDA BF16 device unavailable'
+- test_cuda_bf16 (tests.observation_encoder.TestObservationHierarchy.test_cuda_bf16) ... skipped 'target CUDA BF16 device unavailable'
+- test_cuda_bf16 (tests.dual_memory.TestDualMemoryIntegration.test_cuda_bf16) ... skipped 'target CUDA BF16 device unavailable'
+- test_cuda_bf16 (tests.incremental_decoder.TestIncrementalIntegration.test_cuda_bf16) ... skipped 'target CUDA BF16 device unavailable'
+- test_cuda_bf16_checkpoint (tests.set_supervision.TestRealSampleSupervision.test_cuda_bf16_checkpoint) ... skipped 'target CUDA BF16 device unavailable'
+
+真实小容量工作流2次update、4次draw、固定评价K=5均timeout，独立推理timeout、已ADD153块、无best、JSON F=0。仅证明实际训练/评价/推理/部署链路执行，不代表正常EOS或真实学习；ADD数受墙钟保护影响，不是板数上限。宿主 spreadsheet runtime 启动警告未影响实际测试退出码，不是项目依赖。
+
+**边界及待验。** 目标CUDA GRC各阶段实际查询块、共享/独立EMA及独立Attention重放、完整梯度和随机态、源投影及小型图生命周期、allocator峰值与训练吞吐待统一实测。局部36.74% CPU RSS节省非目标显存保证；原冻结、单块/可微/无GC配置与checkpoint-off的资源取舍仍需真实数据验证。正式规范和全部历史待验保持。真实学习、正常EOS及目标资源为后续核心验收，之后生产EC应由具体缺陷或实机证据驱动，不虚增施工轮次。
 
 ## EC-104 · Stem/Transition 静态多分块 GCResidual 激活重算
 

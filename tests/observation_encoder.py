@@ -996,7 +996,12 @@ class TestObservationHierarchy(unittest.TestCase):
                                 self.assertFalse(kw["use_reentrant"])
                                 self.assertTrue(kw["preserve_rng_state"])
                                 return checkpoint(fn, *a, **kw)
-                            with patch.object(implementation, "checkpoint", observed):
+                            # Preserve the EC-101 residual-level comparison
+                            # as a separate regression from EC-105's finer
+                            # static multi-chunk policy.
+                            with (patch.object(implementation, "_checkpoint_static_chunks",
+                                               return_value=False),
+                                  patch.object(implementation, "checkpoint", observed)):
                                 with torch.autocast(device, dtype=torch.bfloat16, enabled=bf16):
                                     out = (module(*args, use_checkpoint=True) if split
                                            else checkpoint(module, *args, use_reentrant=False,
@@ -1044,6 +1049,183 @@ class TestObservationHierarchy(unittest.TestCase):
                         else:
                             self.assertTrue(any(v is not None and v.abs().sum().item() > 0.
                                                 for v in b[3]))
+
+    def test_grc_static_chunk_replay_matches_residual_checkpoints(self):
+        from rgformer import encoder as implementation, convolution
+        from rgformer.config import effective_encoder_stage
+        from torch.utils.checkpoint import checkpoint
+
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for device in devices:
+            modes = [False]
+            if device == "cpu" or torch.cuda.is_bf16_supported():
+                modes.append(True)
+            for bf16 in modes:
+                for shared, frozen, local_gc, global_gc in (
+                        (True, False, True, True),
+                        (False, False, True, True),
+                        (True, True, True, True),
+                        (False, False, False, True),
+                        (True, False, True, False)):
+                    with self.subTest(device=device, bf16=bf16, shared=shared,
+                                      frozen=frozen, local_gc=local_gc,
+                                      global_gc=global_gc):
+                        cfg = effective_encoder_stage(self.model, 0)
+                        cfg["dropout"] = .15
+                        cfg["gc"].update(dropout=.1, include_unweighted_mean=True)
+                        cfg["ffn"]["dropout"] = .2
+                        cfg["global_attention"]["dropout"] = .1
+                        cfg["geometry_ema"]["share_group_weights"] = shared
+                        if not local_gc:
+                            cfg["local_conv_layers"] = 0
+                            cfg["geometry_ema"]["geometry_conv_layers"] = 0
+                        if not global_gc:
+                            cfg["attention_pre_conv_layers"] = 0
+                            cfg["attention_post_conv_layers"] = 0
+                        torch.manual_seed(10503)
+                        module = GRCBlock(cfg, .1).to(device).train(not frozen)
+                        module.requires_grad_(not frozen)
+                        xyz = self.xyz[:, :11].to(device).clone()
+                        xyz[:, 1] = xyz[:, 0]
+                        mask = self.mask[:, :11].to(device)
+                        xyz = xyz.masked_fill(~mask[..., None], float("nan"))
+                        x0 = torch.randn(2, 11, cfg["channels"], device=device)
+                        x0 = x0.masked_fill(~mask[..., None], float("nan"))
+                        upstream = torch.randn_like(x0)
+                        gc_layers = tuple(m for m in module.modules()
+                                          if isinstance(m, convolution.GeometryConvolution))
+                        results = []
+                        for split in (False, True):
+                            module.zero_grad(set_to_none=True)
+                            x = x0.detach().clone().requires_grad_()
+                            geom = Neighborhood.same_set(xyz, mask,
+                                max_neighbors=max(cfg["neighbors"]), query_chunk=4,
+                                cache_static_messages=True)
+                            args = (x, xyz, mask, geom, 4, 3)
+                            calls, edge_calls = [], []
+                            sources = dict.fromkeys(gc_layers, 0)
+                            def record_source(layer):
+                                def hook(*args):
+                                    sources[layer] += 1
+                                return hook
+                            handles = [layer.source.register_forward_hook(
+                                record_source(layer)) for layer in gc_layers]
+                            def residual_cp(fn, *args, **kwargs):
+                                calls.append(fn.__name__)
+                                self.assertFalse(kwargs["use_reentrant"])
+                                self.assertTrue(kwargs["preserve_rng_state"])
+                                return checkpoint(fn, *args, **kwargs)
+                            def chunk_cp(fn, *args, **kwargs):
+                                self.assertEqual(fn.__name__, "_aggregate_chunk")
+                                self.assertFalse(kwargs["use_reentrant"])
+                                self.assertTrue(kwargs["preserve_rng_state"])
+                                edge_calls.append((fn.__self__, args))
+                                return checkpoint(fn, *args, **kwargs)
+                            policy = implementation._checkpoint_static_chunks
+                            torch.manual_seed(10504)
+                            try:
+                                with (patch.object(implementation, "_checkpoint_static_chunks",
+                                    side_effect=policy if split else lambda *a: False),
+                                    patch.object(implementation, "checkpoint", residual_cp),
+                                    patch.object(convolution, "checkpoint", chunk_cp)):
+                                    with torch.autocast(device, dtype=torch.bfloat16, enabled=bf16):
+                                        y = module(*args, use_checkpoint=True)
+                                    self.assertTrue(all(v == 1 for v in sources.values()))
+                                    if split:
+                                        wanted = ([] if local_gc else ["_local_residual"]) + (
+                                            ["_global_attention"] if global_gc else
+                                            ["_global_residual"]) + ["_ffn_residual"]
+                                        self.assertEqual(calls, wanted)
+                                        self.assertEqual(len(edge_calls), len(gc_layers)*3)
+                                        for layer in gc_layers:
+                                            entries = [a for m,a in edge_calls if m is layer]
+                                            self.assertEqual([a[-3:-1] for a in entries],
+                                                             [(0,4),(4,8),(8,11)])
+                                            self.assertTrue(all(a[0] is entries[0][0]
+                                                                and a[2] is entries[0][2]
+                                                                for a in entries))
+                                            self.assertTrue(entries[0][0].requires_grad)
+                                    else:
+                                        self.assertEqual(calls, ["_local_residual",
+                                            "_global_residual","_ffn_residual"])
+                                        self.assertEqual(edge_calls, [])
+                                    fwd_rng = torch.get_rng_state().clone()
+                                    fwd_cuda = (torch.cuda.get_rng_state().clone()
+                                                if device=="cuda" else None)
+                                    loss = (y.float()*upstream).mean()
+                                    loss.backward()
+                            finally:
+                                for h in handles:
+                                    h.remove()
+                            self.assertTrue(all(v == (1 if split else 2)
+                                                for v in sources.values()))
+                            self.assertTrue(torch.isfinite(y).all().item())
+                            self.assertTrue(torch.isfinite(x.grad).all().item())
+                            self.assertTrue((x.grad[~mask] == 0).all().item())
+                            self.assertGreater(x.grad.abs().sum().item(),0.)
+                            results.append((y.detach(),loss.detach(),x.grad.clone(),
+                                {name:(p.grad.clone() if p.grad is not None else None)
+                                 for name,p in module.named_parameters()},
+                                (fwd_rng,fwd_cuda,torch.get_rng_state().clone(),
+                                 torch.cuda.get_rng_state().clone() if device=="cuda" else None)))
+                        old,new = results
+                        value_tol = (dict(rtol=0,atol=0) if device=="cpu" else
+                                     dict(rtol=.02 if bf16 else 2e-5,atol=2e-6))
+                        grad_tol = dict(rtol=.02 if bf16 else 5e-5,
+                                        atol=2e-5 if bf16 else 2e-6)
+                        for a,b in zip(old[:2],new[:2]):
+                            torch.testing.assert_close(a,b,**value_tol)
+                        torch.testing.assert_close(old[2],new[2],**grad_tol)
+                        for name,a in old[3].items():
+                            b = new[3][name]
+                            self.assertEqual(a is None,b is None,name)
+                            if a is not None:
+                                self.assertTrue(torch.isfinite(b).all().item(),name)
+                                torch.testing.assert_close(a,b,**grad_tol,msg=name)
+                        for a,b in zip(old[4],new[4]):
+                            self.assertEqual(a is None,b is None)
+                            if a is not None:
+                                self.assertTrue(torch.equal(a,b))
+                        if frozen:
+                            self.assertTrue(all(p.grad is None for p in module.parameters()))
+                        else:
+                            self.assertTrue(any(p.grad is not None and p.grad.abs().sum()>0
+                                                for p in module.parameters()))
+
+    def test_grc_chunk_checkpoint_single_chunk_and_live_geometry_fallback(self):
+        from rgformer import encoder as implementation, convolution
+        from rgformer.config import effective_encoder_stage
+        from torch.utils.checkpoint import checkpoint
+
+        cfg = effective_encoder_stage(self.model, 0)
+        module = GRCBlock(cfg,0.).eval()
+        xyz = self.xyz[:, :5]
+        mask = self.mask[:, :5]
+        for live,chunk in ((False,5),(True,2)):
+            u = xyz.detach().clone().requires_grad_(live)
+            geom = Neighborhood.same_set(u,mask,max_neighbors=max(cfg["neighbors"]),
+                                         query_chunk=2)
+            x = torch.randn(2,5,cfg["channels"],requires_grad=True)
+            with (patch.object(implementation,"checkpoint",wraps=checkpoint) as cp,
+                  patch.object(convolution,"checkpoint",
+                      side_effect=AssertionError("chunk checkpoint on fallback"))):
+                y = module(x,u,mask,geom,chunk,2,use_checkpoint=True)
+                self.assertEqual([call.args[0].__name__ for call in cp.call_args_list],
+                    ["_local_residual","_global_residual","_ffn_residual"])
+                (y.float()*torch.linspace(-.5,.7,y.numel()).reshape_as(y)).mean().backward()
+                self.assertTrue(torch.isfinite(x.grad).all().item())
+                if live:
+                    self.assertIsNotNone(u.grad)
+                    self.assertTrue(torch.isfinite(u.grad).all().item())
+        geom = Neighborhood.same_set(xyz,mask,max_neighbors=max(cfg["neighbors"]),
+                                     query_chunk=2,cache_static_messages=True)
+        with (torch.no_grad(),patch.object(implementation,"checkpoint",
+                side_effect=AssertionError("checkpoint in no_grad")),
+              patch.object(convolution,"checkpoint",
+                side_effect=AssertionError("chunk checkpoint in no_grad"))):
+            y = module(x,xyz,mask,geom,2,2,use_checkpoint=True)
+            ref = module(x,xyz,mask,geom,2,2)
+        torch.testing.assert_close(y,ref,rtol=0,atol=0)
 
     def test_grc_checkpoint_no_grad_does_not_replay(self):
         from rgformer import encoder as implementation

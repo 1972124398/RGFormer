@@ -1,13 +1,13 @@
-RGFormer v4.1.104 / EC-104 · 施工交付核验
+RGFormer v4.1.105 / EC-105 · 施工交付核验
 
-输入包：RGFormer_Construction_103_v4.1.103.zip
-输入 SHA256：3c440a6bbb16a217ef4e343380cb7df63a1ead211449a694087abbb71b0f3327
-输入 Git HEAD：ab4cc04f68b9cd6bd5a99b4eea0789feb20dc49e
-本轮：Stem/Transition 静态多查询块GCResidual激活重算，保持原完整邻域、全部尺度、真实可微共享源投影、完整梯度及随机顺序；单块/可微坐标原整残差回退。
-正式规范与配置不变；工程版本递增为4.1.104。
-实际相关六模块：210项，205通过、5跳过、0失败、0错误（70.753s），含新增2项专项。
-CPU FP32/BF16整残差/分块专项的输出、全梯度及RNG对照通过。正式8192→1024点Stem首个GCResidual单层BF16独立进程峰值RSS中位数510.79→417.27MiB（18.31%降低），非CUDA显存或整网性能。
+输入包：RGFormer_Construction_104_v4.1.104.zip
+输入 SHA256：ee2d68ba8e5f448165672ea7de3e0bcab033b0140589c71faea1d2c1b07831b7
+输入 Git HEAD：73121f5da9dc96772f67250e86d176ae3aa75353
+本轮：观测GRC静态多查询块GC及独立Attention重算，保留共享/独立EMA、完整有效Token池化、源投影全梯度和随机顺序；单块/live坐标/无GC分支原残差回退。
+正式规范与配置不变；工程版本递增为4.1.105。
+实际相关六模块：212项，207通过、5跳过、0失败、0错误（78.385s），含新增2项专项。
+CPU FP32/BF16真实GRC原残差/新分块全值、梯度及RNG专项通过；正式Fine 1024×96 单GRC BF16独立进程峰值RSS中位数1011.73→640.03MiB（36.74%降低），非目标CUDA显存或完整训练；局部反向重算存在额外耗时。
 Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，无 CUDA。
-实际小容量链路：EC-14 workflow: updates=2 draws=4 K=5 best=False fixed={'timeout': 5} inference=timeout plates=127 JSON_F=0.0
-未重跑全量 test_core；目标Windows/CUDA、实际分块重放和源投影图资源、真实数据学习/正常EOS、TensorBoard、第三方PLY及累计待验保留。
-实际功能证据与完整性核验分别见 CONSTRUCTION_REPORT.md、SHA256SUMS.txt。
+实际小容量链路：EC-14 workflow: updates=2 draws=4 K=5 best=False fixed={'timeout': 5} inference=timeout plates=153 JSON_F=0.0
+未重跑全量 test_core；目标Windows/CUDA、实际整网峰值与重算资源、真实数据学习/正常EOS、TensorBoard、第三方PLY及累计待验保留。
+功能实测及完整性核验分别见 CONSTRUCTION_REPORT.md、SHA256SUMS.txt。

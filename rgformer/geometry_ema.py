@@ -37,23 +37,33 @@ class GeometryEMA(nn.Module):
         self.out = nn.Linear(dim, dim)
 
     @staticmethod
-    def _convolve(x, layers, geometry, message_chunk):
+    def _convolve(x, layers, geometry, message_chunk, checkpoint_chunks):
         for layer in layers:
-            x = layer(x, geometry, message_chunk=message_chunk)
+            # Only the static observation GRC caller opts into the GC
+            # chunk policy. Continuous CGC retains its existing interface
+            # and layer-local differentiable geometry checkpointing.
+            if checkpoint_chunks:
+                x = layer(x, geometry, message_chunk=message_chunk,
+                          checkpoint_chunks=True)
+            else:
+                x = layer(x, geometry, message_chunk=message_chunk)
         return x
 
-    def forward(self, x, mask, geometry, *, message_chunk: int):
+    def forward(self, x, mask, geometry, *, message_chunk: int,
+                checkpoint_chunks: bool = False):
         if not self.enabled:
             return x
         b, m, c = x.shape
         grouped = zero_invalid(x, mask).reshape(b, m, self.groups, self.group_dim).transpose(1, 2)
         if self.shared:
             a = self.pointwise[0](grouped, valid=mask[:, None, :])
-            z = self._convolve(grouped, self.geometry[0], geometry, message_chunk)
+            z = self._convolve(grouped, self.geometry[0], geometry, message_chunk,
+                               checkpoint_chunks)
         else:
             a = torch.stack([layer(grouped[:, g], valid=mask)
                              for g, layer in enumerate(self.pointwise)], dim=1)
-            z = torch.stack([self._convolve(grouped[:, g], layers, geometry, message_chunk)
+            z = torch.stack([self._convolve(grouped[:, g], layers, geometry, message_chunk,
+                                           checkpoint_chunks)
                              for g, layers in enumerate(self.geometry)], dim=1)
         with fp32(x):
             a = zero_invalid(a.float(), mask)
