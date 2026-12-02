@@ -852,3 +852,9 @@ py -3.11 diagnose.py infer --checkpoint model.pt --input scan.txt --timeout-seco
 
 - [ ] 目标 Windows/Python 3.11/CUDA BF16：复测实际存储阶段权重/(2N) 次正规路径、frexp/ldexp、FTZ、Softplus 极负尾部及非有限保护；重点核对 `TestPlateSetMath.test_balanced_eos_stage_vjp_preserves_subnormal_group_coefficients`（含可用 CUDA 条件分支）及 `TestRealSampleSupervision.test_real_subnormal_eos_group_vjp_reaches_fp32_head` 的目标设备实际 FP32 预测头与 BF16 checkpoint 梯度。CPU 已通过直接相关57项（56通过、1目标 CUDA BF16 跳过）。
 - [ ] 整网真实数据训练、默认容量资源/时延、完整 test_core、training_engine 和 CLI 按原统一入口实测；本轮未测性能或真实学习。不因 CPU 数值修复删除 EC-01 至 EC-141 的有效待验或 v4.1.111 历史证据。正常阶段系数下其他极端上游、全域正确舍入及任意高阶导数不在本轮修复范围。
+
+## EC-143 · 阶段 Plate 极小四角系数的联合解析反向恢复
+
+- [ ] 目标 Windows/Python3.11/CUDA BF16 统一运行 `py -3.11 -m unittest -v tests.set_supervision tests.training_engine`，重点 `test_stage_corner_vjp_preserves_subnormal_coefficients`、`test_real_subnormal_stage_corner_vjp_reaches_fp32_head`，将当前 CPU/CPU BF16 算例扩展到目标设备；CPU 完整监督模块分组59项（58通过、1目标CUDA BF16跳过、0失败/错误）。
+- [ ] 核对实际存储阶段权重/(4N)、次正规/FTZ、frexp/ldexp、真零/非有限、普通/half/eighth 单位、线性/二次分支、原始 D4/Hungarian 与加权前向、既有厚度 VJP、选中角点差到中心/旋转/尺寸及实际 FP32 预测头梯度汇合、checkpoint。若设备冲刷，记录实际失败阶段，不降低正式精度；不把选中角点差的单次舍入当作整个梯度图正确舍入。
+- [ ] 实际候选率、O(N) 匹配后工作区、默认容量和长历史显存/耗时、真实训练学习和正常 EOS、全量 test_core/CLI、真实 TensorBoard/第三方 PLY、P5 及 EC-01 至 EC-142 全部原有效待验按 README §7 / DESIGN §11.2 集中完成；本轮没有性能或真实学习基准。

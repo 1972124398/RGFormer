@@ -568,14 +568,24 @@ class _TermStageUnits(NamedTuple):
     value: torch.Tensor
 
 
+class _SelectedCornerVJP(NamedTuple):
+    """The original live D4 selection, only for the joint stage VJP."""
+    delta: torch.Tensor
+    beta: float
+    scaled: torch.Tensor | None = None
+    wide: torch.Tensor | None = None
+
+
 class _PlateStageUnits(NamedTuple):
-    corner: _TermStageUnits
+    corner: _TermStageUnits | None
     thickness: _TermStageUnits | None
+    corner_vjp: _SelectedCornerVJP | None = None
 
 
 class _CornerCost(NamedTuple):
     value: torch.Tensor
     stage_units: _TermStageUnits | None
+    stage_vjp: _SelectedCornerVJP | None = None
 
 
 @torch.no_grad()
@@ -618,7 +628,7 @@ def _selected_thickness_stage_units(distance, physical, beta, h0, weight):
 
 
 def _d4_corner_result(delta, beta, corner_indices, permutations, *,
-                      collect_stage_units=False):
+                      collect_stage_units=False, collect_stage_vjp=False):
     """Select the exact D4 minimum; differentiate only its four corners.
 
     The discrete permutation has no derivative (DESIGN §5.3). Keep the
@@ -650,6 +660,11 @@ def _d4_corner_result(delta, beta, corner_indices, permutations, *,
                    if collect_stage_units else None)
     if not live_required:
         return _CornerCost(best.values, stage_units)
+    if collect_stage_vjp:
+        # Keep the actual selected geometry edge, not a rounded per-pair
+        # gradient. The complete weighted sample reduction attaches it.
+        return _CornerCost(best.values, stage_units,
+                           _SelectedCornerVJP(chosen, beta))
 
     # Use the original norm, SmoothL1, mixed-unit mean and analytic VJPs.
     # All chosen values are read from live delta; selection alone is
@@ -978,7 +993,7 @@ class _ExtendedSelectedCornerMean(torch.autograd.Function):
 
 
 def _extended_d4_corner_result(delta, scaled, wide, beta, corner_indices, permutations,
-                               *, collect_stage_units=False):
+                               *, collect_stage_units=False, collect_stage_vjp=False):
     """Same D4 selection, including the first-minimum rule, in physical units."""
     with torch.no_grad():
         ordinary, half, eighth = _extended_corner_radials(delta, scaled, wide, beta)
@@ -1003,6 +1018,9 @@ def _extended_d4_corner_result(delta, scaled, wide, beta, corner_indices, permut
     chosen_wide = _gather_d4_corners(
         wide[..., None].expand(*wide.shape, 3), best.indices,
         corner_indices, permutations)[..., 0]
+    if collect_stage_vjp:
+        return _CornerCost(best.values, stage_units,
+                           _SelectedCornerVJP(chosen, beta, chosen_scaled, chosen_wide))
 
     # A wide input may select four ordinary corners (e.g. identical very
     # large rectangles). Keep their original graph, not an inactive wide
@@ -1043,7 +1061,8 @@ def _pair_terms(pred_centers: torch.Tensor, ref_centers: torch.Tensor,
                 corner_indices: torch.Tensor, permutations: torch.Tensor,
                 beta: float, h0: float, thickness_weight: float,
                 protect_wide: bool = False,
-                collect_stage_units: bool = False) -> tuple[PlateCostTerms, _PlateStageUnits | None]:
+                collect_stage_units: bool = False,
+                collect_stage_vjp: bool = False) -> tuple[PlateCostTerms, _PlateStageUnits | None]:
     """Broadcast over paired dimensions; last corner dimensions are [4,3].
 
     Form D[k,l] only once, never an eight-permutation distance tensor.
@@ -1065,10 +1084,11 @@ def _pair_terms(pred_centers: torch.Tensor, ref_centers: torch.Tensor,
             delta, pred_centers, ref_centers, pred_offsets, ref_offsets)
         corner = _extended_d4_corner_result(
             delta, scaled, wide, beta, corner_indices, permutations,
-            collect_stage_units=collect_stage_units)
+            collect_stage_units=collect_stage_units, collect_stage_vjp=collect_stage_vjp)
     else:
         corner = _d4_corner_result(delta, beta, corner_indices, permutations,
-                                   collect_stage_units=collect_stage_units)
+                                   collect_stage_units=collect_stage_units,
+                                   collect_stage_vjp=collect_stage_vjp)
     abs_h = (pred_h - ref_h).abs()
     if thickness_weight == 0.0:
         # A disabled loss must not evaluate an unneeded, potentially
@@ -1083,6 +1103,8 @@ def _pair_terms(pred_centers: torch.Tensor, ref_centers: torch.Tensor,
         weighted_h = _weighted_thickness_rho(abs_h, beta, h0, thickness_weight)
     terms = PlateCostTerms(corner.value, weighted_h, abs_h)
     if not collect_stage_units:
+        if corner.stage_vjp is not None:
+            return terms, _PlateStageUnits(None, None, corner.stage_vjp)
         return terms, None
     # Only after the existing CPU matching prefilter, never in a matrix
     # tile. The two terms have independent eligibility: one can be tiny
@@ -1093,7 +1115,7 @@ def _pair_terms(pred_centers: torch.Tensor, ref_centers: torch.Tensor,
     # Both D4 paths always collect the selected corner workspace when
     # requested, even when the selected corner is ineligible.
     assert corner.stage_units is not None
-    return terms, _PlateStageUnits(corner.stage_units, thickness_units)
+    return terms, _PlateStageUnits(corner.stage_units, thickness_units, corner.stage_vjp)
 
 
 @torch.no_grad()
@@ -1137,7 +1159,8 @@ def plate_cost_matrix(pred: Plate, target: Plate, beta: float, h0: float,
 
 
 def _matched_plate_terms(pred: Plate, target: Plate, beta: float, h0: float,
-                         thickness_weight: float, *, collect_stage_units=False):
+                         thickness_weight: float, *, collect_stage_units=False,
+                         collect_stage_vjp=False):
     """Elementwise paired costs, optionally with private stage working units."""
     _validate_pair(pred, target, matched=True)
     beta, h0, thickness_weight = _cost_parameters(beta, h0, thickness_weight)
@@ -1153,7 +1176,7 @@ def _matched_plate_terms(pred: Plate, target: Plate, beta: float, h0: float,
             corner_indices=corner_indices, permutations=permutations,
             beta=beta, h0=h0, thickness_weight=thickness_weight,
             protect_wide=_corner_range_risk(pred.center, target.center, a, b),
-            collect_stage_units=collect_stage_units)
+            collect_stage_units=collect_stage_units, collect_stage_vjp=collect_stage_vjp)
 
 
 def matched_plate_terms(pred: Plate, target: Plate, beta: float, h0: float,
@@ -1169,13 +1192,19 @@ def matched_plate_cost(pred: Plate, target: Plate, beta: float, h0: float,
 
 def _match_plate_set(pred: Plate, target: Plate, beta: float, h0: float,
                      thickness_weight: float, *, pair_chunk: int,
-                     collect_stage_units=False):
+                     collect_stage_units=False, corner_stage_weight: float | None = None):
     """Exactly one global Hungarian assignment, then differentiable recompute.
 
     Only the cost matrix crosses to CPU; its graph does not exist. The
     matched gather reads original FP32 plate parameters, not detached copies.
     """
-    _validate_pair(pred, target, matched=True)
+    n, _ = _validate_pair(pred, target, matched=True)
+    # Only the formal weighted training objective supplies this weight.
+    # The public per-pair API keeps its original independent live graph.
+    collect_stage_vjp = (
+        corner_stage_weight is not None and torch.is_grad_enabled()
+        and 0.0 < float(np.float32(corner_stage_weight)) / (4 * n)
+                  < torch.finfo(torch.float32).tiny)
     with torch.no_grad():
         with phase("match.cost_matrix"):
             cost = plate_cost_matrix(pred, target, beta, h0, thickness_weight,
@@ -1203,7 +1232,8 @@ def _match_plate_set(pred: Plate, target: Plate, beta: float, h0: float,
     with phase("match.matched_recompute"):
         terms, stage_units = _matched_plate_terms(
             take_plates(pred, row_idx), take_plates(target, col_idx),
-            beta, h0, thickness_weight, collect_stage_units=collect_stage_units)
+            beta, h0, thickness_weight, collect_stage_units=collect_stage_units,
+            collect_stage_vjp=collect_stage_vjp)
     return PlateMatch(row_idx, col_idx, terms), stage_units
 
 
@@ -1271,6 +1301,85 @@ def _weighted_plate_values(values: torch.Tensor, weight: float):
 
 
 
+class _StageCornerVJP(torch.autograd.Function):
+    """Selected physical corner derivative with an unrounded stage coefficient.
+
+    For a selected corner difference d, the derivative of radial SmoothL1
+    is d / max(beta, ||d||), including zero at the origin. The complete
+    sample coefficient is upstream * lambda_p / (4*N). Keep its factors
+    together with the numerator and denominator in binary units until the
+    individual physical corner-difference gradient is stored as FP32.
+    This does not change D4, matching, forward values or geometry's live
+    Jacobian. Subsequent geometry and network gradient sums remain FP32.
+    """
+
+    @staticmethod
+    def forward(ctx, value, delta, scaled, wide, beta, stage_weight):
+        ctx.save_for_backward(delta, scaled, wide)
+        ctx.beta = float(np.float32(beta))
+        ctx.stage_weight = float(np.float32(stage_weight))
+        ctx.count = delta.shape[0]
+        return value
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        delta, scaled, wide = ctx.saved_tensors
+        with torch.autocast(device_type=delta.device.type, enabled=False):
+            # Reuse exactly the same selected eighth-unit vector for
+            # overflowing components as the original extended D4 VJP.
+            # Its units affect the slope, not the physical gradient edge.
+            if wide is None:
+                vector = delta
+                shift = 0
+            else:
+                vector = torch.where(wide[..., None], scaled, delta)
+                shift = wide[..., None].to(torch.int32) * 3
+            scale, units, length = _scaled_norm_parts(vector)
+            finite = (torch.isfinite(scale) & torch.isfinite(length)
+                      & torch.isfinite(grad_output))
+
+            # Work with a normalized representation of the physical norm.
+            # A norm may exceed FP32 or lie in its subnormal range. Never
+            # round it to a physical value before comparing with beta.
+            sm, se = torch.frexp(scale.masked_fill(~finite, 1.))
+            lm, le = torch.frexp(sm * length.masked_fill(~finite, 0.))
+            norm_e = se + le + shift
+            bm, be = math.frexp(ctx.beta)
+            small = ((length == 0.) | (norm_e < be)
+                     | ((norm_e == be) & (lm < bm)))
+            # Neutralize nonfinite rows for the binary arithmetic; those
+            # rows explicitly use the nonfinite propagation below.
+            dm = torch.where(small, bm, lm).masked_fill(~finite, 1.)
+            de = torch.where(small, be, norm_e).masked_fill(~finite, 0)
+
+            gm, ge = torch.frexp(grad_output.masked_fill(
+                ~torch.isfinite(grad_output), 0.))
+            wm, we = math.frexp(ctx.stage_weight)
+            nm, ne = math.frexp(ctx.count)
+            xm, xe = torch.frexp(vector.masked_fill(~finite, 0.))
+            recovered = _restore_fp32_units(
+                ((gm * wm) * xm) / (nm * dm),
+                ge + we - ne - 2 + xe + shift - de)
+
+            # Nonfinite inputs/upstreams must not be repaired into a
+            # finite answer. The formal sample rejects nonfinite costs;
+            # preserve an ordinary analytic propagation for this edge.
+            beta = delta.new_tensor(ctx.beta)
+            direction = units / length.masked_fill(length == 0., 1.)
+            if wide is None:
+                ratio = vector / beta
+            else:
+                ratio = torch.where(wide[..., None], (vector / beta) * 8.,
+                                    vector / beta)
+            slope = torch.where(small & torch.isfinite(length), ratio, direction)
+            ordinary = (((grad_output * ctx.stage_weight) / ctx.count) * .25) * slope
+            gradient = torch.where(finite, recovered, ordinary)
+        # Only the physical delta has a first-order geometry edge. The
+        # selected scaled vector is numerical information, not a second
+        # contribution to the same predicted/reference geometry.
+        return grad_output, gradient, None, None, None, None
+
+
 class _StageThicknessVJP(torch.autograd.Function):
     """Attach the thickness derivative before a tiny sample-mean VJP rounds.
 
@@ -1324,12 +1433,12 @@ class _StageThicknessVJP(torch.autograd.Function):
 def _weighted_matched_plate_values(terms: PlateCostTerms, weight: float,
                                    stage_units: _PlateStageUnits | None, *,
                                    thickness_parameters: tuple[float, float, float] | None = None):
-    """Formal weighted Plate reduction with an optional joint thickness VJP.
+    """Formal weighted Plate reduction with optional joint selected VJPs.
 
-    A subnormal lambda/N may lose its entire significand in the ordinary
-    mean backward, even when the later w/h0 makes the exact derivative
-    normal. Select this path using only host configuration and plate count;
-    ordinary weights and the public unweighted matching graph stay intact.
+    A subnormal lambda/N can lose its significand before the thickness
+    w/h0; a subnormal lambda/(4*N) can likewise round before the corner
+    radial slope. The paths are selected using host configuration and
+    plate count; ordinary weights and public unweighted matching stay intact.
     """
     distance = terms.thickness_mae_normalized
     joint = (thickness_parameters is not None
@@ -1337,17 +1446,25 @@ def _weighted_matched_plate_values(terms: PlateCostTerms, weight: float,
              and torch.is_grad_enabled() and distance.requires_grad
              and float(np.float32(weight)) / distance.numel()
                  < torch.finfo(torch.float32).tiny)
-    if not joint:
-        return _weighted_matched_plate_reduction(terms, weight, stage_units)
+    if joint:
+        # Detach only the thickness penalty's old derivative edge, not the
+        # actual selected distance or the corner/own-history computation.
+        # Reuse exactly the same forward, including any stage recovery.
+        metric, live = _weighted_matched_plate_reduction(
+            terms._replace(weighted_thickness=terms.weighted_thickness.detach()),
+            weight, stage_units)
+        live = _StageThicknessVJP.apply(live, distance, weight, *thickness_parameters)
+    else:
+        metric, live = _weighted_matched_plate_reduction(terms, weight, stage_units)
 
-    # Detach only the thickness penalty's old derivative edge, not the
-    # actual selected distance or the corner/own-history computation.
-    # Reuse exactly the same forward, including any stage recovery.
-    metric, live = _weighted_matched_plate_reduction(
-        terms._replace(weighted_thickness=terms.weighted_thickness.detach()),
-        weight, stage_units)
-    return metric, _StageThicknessVJP.apply(
-        live, distance, weight, *thickness_parameters)
+    # Matched recompute has retained only the selected live delta for this
+    # path; its original per-pair value is detached. Attach precisely one
+    # corner VJP, alongside any ordinary or joint thickness edge.
+    if stage_units is not None and stage_units.corner_vjp is not None:
+        selected = stage_units.corner_vjp
+        live = _StageCornerVJP.apply(
+            live, selected.delta, selected.scaled, selected.wide, selected.beta, weight)
+    return metric, live
 
 
 def _weighted_matched_plate_reduction(terms: PlateCostTerms, weight: float,
@@ -1364,7 +1481,7 @@ def _weighted_matched_plate_reduction(terms: PlateCostTerms, weight: float,
     """
     values = terms.total
     metric, live = _weighted_plate_values(values, weight)
-    if stage_units is None:
+    if stage_units is None or stage_units.corner is None:
         return metric, live
 
     with torch.no_grad():
@@ -1610,7 +1727,8 @@ def sample_training_loss(model, points: torch.Tensor, point_mask: torch.Tensor,
         with phase("train.match"):
             match, stage_units = _match_plate_set(
                 pred, target_plates, beta, h0, thickness_weight,
-                pair_chunk=pair_chunk, collect_stage_units=float(np.float32(lambda_plate)) > 1.0)
+                pair_chunk=pair_chunk, collect_stage_units=float(np.float32(lambda_plate)) > 1.0,
+                corner_stage_weight=lambda_plate)
         with phase("train.loss_reduce"):
             terms = match.terms
             plate_loss, weighted_plate = _weighted_matched_plate_values(
