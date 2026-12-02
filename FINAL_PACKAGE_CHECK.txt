@@ -1,14 +1,14 @@
-RGFormer v4.1.124 / EC-124 · 施工交付记录
+RGFormer v4.1.125 / EC-125 · 施工交付记录
 
-输入包：009-f80d5092-01c5-4817-9c15-95368961239c-RGFormer_Construction_123_v4.1.123.zip
-输入 SHA256：439fb1b9a3b01b36444f2feb6c7ac49f5381754fde7e9c2b36dea125e248a4bc
-输入 Git HEAD：ba3253ff88701f058beb9d120502fa389d0c6264
-本轮：CPU float64 宽指数补偿的精确二进制归约回退。
-正式技术/数据/施工规范、网络、训练目标、配置保持不变；工程版本递增为4.1.124。
-实际原/新评分：Q=0.5→0.25，材料 IoU=2.1e-322→0；独立 Fraction/PCG64 对照。
+输入包：010-31aef44b-cff9-41a4-b927-889932eed303-RGFormer_Construction_124_v4.1.124.zip
+输入 SHA256：ec80b062fd8b3036a974d9aa9c1428d163c027eba6f3dbc10bca86dc7835c679
+输入 Git HEAD：187fd2ac21ddec1c1d6d43dec505608442f7205a
+本轮：CPU float64 PLY 完整世界角点抵消与次正规恢复。
+正式技术/数据/施工规范、网络、训练目标、评价及配置保持不变；工程版本递增为4.1.125。
+实际 PLY 中面 x=0→-1.3322676295501878e-17；实体 +n x=4e-18→-9.322676295501878e-18；独立 Fraction 对照。
 Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5，CUDA available=False。
-直接相关70项：69通过、1 CUDA跳过、0失败、0错误；新增2项通过。相关回归8.921s，退出0。
-未重跑全量test_core；目标 Windows/CUDA、真实工业数据/正常EOS、默认容量、EC-113未完成联合回归等累计待验保持。
-未测性能；仅已选范围风险候选使用精确整数归约，非候选及其他既有数值边界保留。
+直接相关79项：78通过、1 CUDA跳过、0失败、0错误；新增2项通过。相关回归13.885s，退出0。
+未重跑全量test_core；目标 Windows/CUDA、真实工业数据/正常EOS、默认容量、第三方 PLY、EC-113未完成联合回归等累计待验保持。
+未测性能；仅选中风险候选恢复完整角点坐标，普通舍入及 double 绝对坐标表示边界保留。
 v4.1.111历史学习证据原样保留于ZIP外层MD/JSON，非本轮重跑。
 功能实测及文件摘要见 CONSTRUCTION_REPORT.md、SHA256SUMS.txt。

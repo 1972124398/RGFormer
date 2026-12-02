@@ -1,6 +1,7 @@
 """EC-12: independent deployment and normalized geometry file round trips."""
 from contextlib import redirect_stderr
 from copy import deepcopy
+from fractions import Fraction
 import io
 import json
 from pathlib import Path
@@ -119,6 +120,71 @@ class TestPLYGeometry(unittest.TestCase):
                                     for x, y in zip(face, np.roll(face, -1)))
                     self.assertTrue(all(n == 1 and edges[y, x] == 1
                                         for (x, y), n in edges.items()))
+
+    def test_complete_corner_cancellation_survives_ply_export(self):
+        # A valid rotated reference at ordinary normalized center/extent
+        # scales. The rounded +u midpoint x was zero, although the stored
+        # operands give a negative residual larger than the thickness offset.
+        r = np.array([[.6, 0., .8], [0., 1., 0.], [-.8, 0., .6]])
+        params = dict(
+            center=np.array([[-.36, 0., 0.], [.36, 0., 0.]]),
+            rotation=np.stack([r, r]),
+            extent=np.array([[1.2, .7], [1.2, .7]]),
+            thickness=np.array([[1e-17], [1e-17]]))
+        # Independent corner order and exact rational reference based on
+        # the stored values (not decimal idealizations or the writer kernel).
+        planar = [(-1, -1), (1, -1), (1, 1), (-1, 1)]
+        for mid in (True, False):
+            signs = [(a, b, 0) for a, b in planar] if mid else [
+                (a, b, n) for n in (-1, 1) for a, b in planar]
+            path = self.out / f"cancel_{mid}.ply"
+            with patch("rgformer.export._CHUNK", 1):
+                write_plate_ply(path, params, midplanes=mid, color_by_patch=True)
+            vertices, faces, rgb = read_ply(path)
+            count = len(signs)
+            self.assertEqual(vertices.shape, (2 * count, 3))
+            self.assertEqual(len(faces), 2 * (2 if mid else 12))
+            self.assertTrue(np.all(rgb[:count] == rgb[0]))
+            for i in range(2):
+                sizes = np.r_[params["extent"][i], params["thickness"][i]]
+                for j, sign in enumerate(signs):
+                    exact = float(Fraction(float(params["center"][i, 0])) +
+                                  sum(Fraction(float(sizes[k])) *
+                                      Fraction(float(r[0, k])) * sign[k] / 2
+                                      for k in range(3)))
+                    if sign[0] == (1 if i == 0 else -1):
+                        self.assertEqual(vertices[i * count + j, 0], exact)
+                        self.assertNotEqual(exact, 0.)
+                        self.assertEqual(np.signbit(exact), i == 0)
+            # Correcting the selected components must not reorder indices
+            # or change the topology for an ordinary multi-plate export.
+            self.assertTrue(np.all(faces[:len(faces)//2] < count))
+            self.assertTrue(np.all(faces[len(faces)//2:] >= count))
+
+    def test_vertex_range_recovery_and_true_overflow(self):
+        u = float(np.nextafter(0., 1.))
+        params = dict(center=np.array([[u, 0., 0.]]),
+                      rotation=np.eye(3)[None],
+                      extent=np.array([[u, 1.]]),
+                      thickness=np.array([[1.]]))
+        # The original half-size rounded to zero before adding the center.
+        # One rounding of u +/- u/2 gives 2u and 0, respectively.
+        for mid in (True, False):
+            path = self.out / f"subnormal_{mid}.ply"
+            write_plate_ply(path, params, midplanes=mid)
+            vertices, _, _ = read_ply(path)
+            expected = [float(Fraction(u) + sign * Fraction(u) / 2)
+                        for sign in (-1, 1, 1, -1)]
+            if not mid:
+                expected *= 2
+            np.testing.assert_array_equal(vertices[:, 0], expected)
+        # A truly unrepresentable corner must remain an explicit export
+        # failure, rather than be clamped or turned into finite geometry.
+        huge = deepcopy(params)
+        huge["center"][0, 0] = np.finfo(np.float64).max
+        huge["extent"][0, 0] = np.finfo(np.float64).max
+        with self.assertRaises(FloatingPointError):
+            write_plate_ply(self.out / "overflow.ply", huge)
 
     def test_schema_empty_uncolored_exclusive(self):
         params = geometry()

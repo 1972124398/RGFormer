@@ -14,6 +14,7 @@ from pathlib import Path
 
 import numpy as np
 
+from ._fp64_words import exact_dyadic_dot as _exact_dyadic_dot
 from .config import load_json_evaluation_config
 from .data import derive_seed, read_geometry_json
 from .export import (JSON_EVALUATION_FILENAMES, prepare_result_directory,
@@ -330,39 +331,6 @@ def _reference_diameter(ref: _PlateSet, chunk: int, cancelled=None) -> float:
     if not math.isfinite(diameter) or diameter <= 0:
         raise GeometryEvaluationError("reference diameter must be finite and positive")
     return diameter
-
-
-def _exact_dyadic_dot(left, right, addends=None):
-    """Round an exact sum of stored binary64 products and scalar addends once.
-
-    Each finite float is an integer divided by a power of two. Multiply
-    the integer numerators, align the denominator exponents, then sum
-    signed integers before converting the single ratio to float64.
-    This bounded fallback is only for selected compensation candidates:
-    the longest product expansion has six products and three addends.
-    It avoids both physical-word underflow and intermediate fsum overflow.
-    """
-    terms = []
-
-    def parts(value):
-        numerator, denominator = float(value).as_integer_ratio()
-        return numerator, denominator.bit_length() - 1
-
-    for x, y in zip(left, right):
-        if x == 0. or y == 0.:
-            continue
-        xn, xe = parts(x)
-        yn, ye = parts(y)
-        terms.append((xn * yn, xe + ye))
-    if addends is not None:
-        terms.extend(parts(value) for value in addends if value != 0.)
-    if not terms:
-        return 0.
-    exponent = max(power for _, power in terms)
-    numerator = sum(n << (exponent - power) for n, power in terms)
-    # Python integer true division rounds the ratio directly to binary64;
-    # converting the numerator or denominator independently could overflow.
-    return numerator / (1 << exponent)
 
 
 def _restore_dot_tails(ordinary, left, right, *, addends=None, include_unmixed=None):

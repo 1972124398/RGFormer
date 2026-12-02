@@ -1,10 +1,10 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.124 / EC-124。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.125 / EC-125。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-本轮仅新增 EC-124 的 CPU 定向证据，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
+本轮仅新增 EC-125 的 CPU 定向证据，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -741,3 +741,9 @@ py -3.11 diagnose.py infer --checkpoint model.pt --input scan.txt --timeout-seco
 - 当前 Linux CPU 新增2项通过，直接相关70项（69通过、1 CUDA跳过、0失败/错误）。目标 Windows/Python3.11/NumPy 运行 `py -3.11 -m unittest -v tests.geometry_metrics tests.fixed_evaluation`，重点核对 `TestSurfaceMetrics.test_wide_exponent_compensation_preserves_subnormal_surface_gap` 与 `TestVolumeMetrics.test_wide_exponent_compensation_preserves_material_first_cover`，包括宽指数抵消、最终次正规舍入、实际 PCG64 首覆盖、分块及正常积分。统一执行 `test_core`。
 - DESIGN §7.1–7.3：仅针对已有补偿候选的宽指数跨度（>900）或最终次正规舍入风险；用 Python 内置任意精度整数按实际 float64 操作数精确合并有符号 dyadic 乘积/加项，再一次舍入。不恢复已经丢失的源采样、中心或旋转两字之外的信息，不修改候选带、几何容差或积分规则，不保证整个几何链对任意极端输入全域正确舍入。真正超出 float64 的值不伪造有限恢复。同号极小项仅在已经进入候选的次正规边界允许归约。
 - 回退为短向量逐候选运算，不引入新的外部依赖、全局缓存或模型参数。目标实测真实板分布的回退频率、CPU RSS 与整体评价时间；本轮没有性能基准。极端次正规算例是独立 FP64 评价诊断，不是符合训练 FP32 尺寸范围的工业数据或学习证据。目标 Windows/CUDA BF16、真实工业学习及正常 EOS、默认容量、真实 TensorBoard/第三方 PLY、EC-113 未完成联合回归、所有原有效待验保留，按 README §7 / DESIGN §11.2 统一执行。
+
+## EC-125 · CPU float64 PLY 完整世界角点抵消与次正规恢复
+
+- 当前 Linux CPU 新增2项通过、直接相关79项（78通过、1目标CUDA跳过、0失败/错误）。目标 Windows/Python3.11/NumPy 执行 `py -3.11 -m unittest -v tests.inference_exports tests.geometry_metrics tests.fixed_evaluation`，重点核对 `TestPLYGeometry.test_complete_corner_cancellation_survives_ply_export`、`test_vertex_range_recovery_and_true_overflow`。验证实际 PLY 中面/实体顶点、完整尺寸的精确半因子、符号、分块/索引/着色、次正规舍入及真实超范围拒绝。继续执行第三方 PLY 读回与统一 `test_core`。
+- DESIGN §10.2：普通 float64 顶点路径保持；仅选中近抵消、有效次正规或非有限中间坐标，使用原中心、旋转和完整尺寸一次舍入的二进制整数归约。EC-124 评价原语仅抽取共用，不改变评分规则及原候选。非候选普通舍入、double 绝对坐标本身不能区分的顶点、源参数精度及真正超范围仍受原表示边界限制。本轮没有对几何作拟合、平移、裁剪或网格修改。
+- 在真实工业旋转、尺寸和板数分布下实测选中候选比例、4096板导出块的临时掩码/索引、Python 整数归约、CPU RSS 与导出时延；本轮未测性能，不承诺加速。目标 Windows/CUDA BF16、真实工业学习与正常 EOS、默认容量、真实 TensorBoard/第三方 PLY、EC-113 未完成联合回归、全部原有效待验均保留，按 README §7 / DESIGN §11.2 统一执行。无需用户本轮独立验证。

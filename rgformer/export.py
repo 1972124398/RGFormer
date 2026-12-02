@@ -7,6 +7,7 @@ from pathlib import Path
 
 import numpy as np
 
+from ._fp64_words import exact_dyadic_dot
 from .geometry import MIDPLANE_CORNER_SIGNS
 
 
@@ -53,6 +54,10 @@ _SHAPES = ((3,), (3, 3), (2,), (1,))
 # vertices of a solid are followed by the upper four. All face normals
 # point outward for right-handed R; the midplane faces point along +n.
 _SIGNS = np.asarray(MIDPLANE_CORNER_SIGNS, dtype=np.float64)
+_SOLID_SIGNS = np.concatenate((
+    np.column_stack((_SIGNS, -np.ones(4))),
+    np.column_stack((_SIGNS, np.ones(4))),
+), axis=0)
 _MID_FACES = np.array([[0, 1, 2], [0, 2, 3]], dtype=np.int64)
 _SOLID_FACES = np.array([
     [0, 2, 1], [0, 3, 2],  # -n
@@ -134,17 +139,65 @@ def _write_vertices(stream, points: np.ndarray, colors: np.ndarray | None = None
     stream.write(result.tobytes())
 
 
+def _restore_vertex_coordinates(vertices, center, rotation, sizes, signs):
+    """Recover selected world coordinates using the entire corner expression.
+
+    A rounded planar dot or midplane vertex is not an exact operand for the
+    final solid vertex. When the complete sum is small relative to its terms,
+    the lost planar/center residual can dominate the normal displacement.
+    Reevaluate those components from the original stored full dimensions,
+    rotation coefficients and center, with an exact binary factor of 1/2.
+    Keep the ordinary vectorized result outside the cancellation/range band.
+
+    All candidate arrays and scalar reductions belong to the current export
+    chunk. This is arithmetic recovery, not geometric snapping or a change
+    of the PLY coordinate system, vertex order or size convention.
+    """
+    axes = rotation[:, :, :sizes.shape[1]]
+    tiny = np.finfo(np.float64).tiny
+    with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+        # Use full dimensions for a conservative cancellation scale. Do
+        # not halve an extreme dimension before deciding if it is active.
+        scale = np.maximum(np.abs(center),
+                           (np.abs(axes) * sizes[:, None, :]).max(axis=-1))
+        active = (center != 0.) | (axes != 0.).any(axis=-1)
+        absolute = np.abs(vertices)
+        candidates = (~np.isfinite(vertices) |
+                      (active[:, None, :] &
+                       ((absolute <= scale[:, None, :] * (16. * np.finfo(np.float64).eps)) |
+                        (absolute <= tiny))))
+    plates, corners, components = np.nonzero(candidates)
+    for i, j, k in zip(plates, corners, components):
+        try:
+            value = exact_dyadic_dot(
+                sizes[i], axes[i, k] * signs[j], (center[i, k],),
+                product_shift=-1)
+        except OverflowError as exc:
+            raise FloatingPointError("non-finite PLY vertex coordinates") from exc
+        if not np.isfinite(value):
+            raise FloatingPointError("non-finite PLY vertex coordinates")
+        vertices[i, j, k] = value
+    return vertices
+
+
 def _vertices(center, rotation, extent, thickness, midplanes):
-    # Export coordinates in float64 (reference is original float64, prediction
-    # FP32 promoted exactly). This also avoids overflowing FP32 while forming
-    # vertices of a finite, very large predicted plate.
-    with np.errstate(over="raise", invalid="raise"):
+    # Ordinary export coordinates remain float64 (reference is original
+    # float64, prediction FP32 promoted exactly). Defer a non-finite
+    # intermediate to the same complete-expression range recovery; a
+    # genuinely unrepresentable vertex still raises, never clips.
+    with np.errstate(over="ignore", invalid="ignore", under="ignore"):
         local = (extent[:, None, :] * .5) * _SIGNS
         mid = local @ rotation[:, :, :2].swapaxes(-1, -2) + center[:, None, :]
         if midplanes:
-            return mid
-        offset = (thickness * .5) * rotation[:, :, 2]
-        return np.concatenate((mid - offset[:, None, :], mid + offset[:, None, :]), axis=1)
+            vertices = mid
+            sizes, signs = extent, _SIGNS
+        else:
+            offset = (thickness * .5) * rotation[:, :, 2]
+            vertices = np.concatenate(
+                (mid - offset[:, None, :], mid + offset[:, None, :]), axis=1)
+            sizes = np.concatenate((extent, thickness), axis=1)
+            signs = _SOLID_SIGNS
+    return _restore_vertex_coordinates(vertices, center, rotation, sizes, signs)
 
 
 def write_plate_ply(path: str | Path, parameters: Mapping, *,
