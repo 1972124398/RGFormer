@@ -21,7 +21,7 @@ from .components import (MLP, fp32, fp32_geometry_tanh, gather_tokens,
                          learned_gate_sigmoid, fp32_softmax, masked_softmax, zero_invalid,
                          zero_masked_mean, fp32_weighted_sum as _weighted_message_sum,
                          _product_row_digits, _accumulate_probability_mass_product,
-                         _WEIGHTED_REPAIR_ITEMS)
+                         _WEIGHTED_REPAIR_ITEMS, _stored_fp32_nonzero)
 from ._fp32_words import (_two_sum, _exact_four_term_sum, _exact_six_product_sum,
                           _accumulate_fp32_products, _carry_product_digits,
                           _round_fp32_radix_divide_square)
@@ -427,8 +427,21 @@ def _gc_exact_quotient(dot_digits, mass, target, denominator):
     return _round_fp32_radix_divide_square(digits, denominator)
 
 
+def _gc_distinct_stored_upstream(a, b):
+    """Distinguish stored FP32 values without flushing subnormals.
+
+    Signed zeros are the same upstream for the exact numerator. Inputs
+    are finite on selected rows; resolve a lazy negative view before
+    reinterpreting its bits.
+    """
+    ai = a.detach().resolve_neg().view(torch.int32)
+    bi = b.detach().resolve_neg().view(torch.int32)
+    return ((ai != bi)
+            & (((ai | bi) & 0x7fffffff) != 0))
+
+
 def _repair_gc_weight_vjp(weights, g, denominator, ordinary, candidates):
-    """Recover selected near-root quotient VJPs in bounded work blocks.
+    """Recover selected near-root and all-tiny quotient VJPs in bounded blocks.
 
     Share each row's exact weight mass and weighted-upstream sum across
     its selected lanes. The first selected upstream also supplies the
@@ -478,7 +491,8 @@ def _repair_gc_weight_vjp(weights, g, denominator, ordinary, candidates):
             at_row = tuple(i[rr] for i in ix)
             target = gbank[at_row + (keys + k,)]
             value = shared[rr]
-            different = (target != first_target[rr]).nonzero(as_tuple=True)[0]
+            different = _gc_distinct_stored_upstream(
+                target, first_target[rr]).nonzero(as_tuple=True)[0]
             if different.numel():
                 r = rr[different]
                 value[different] = _gc_exact_quotient(
@@ -661,29 +675,50 @@ class _GCWeightNormalization(torch.autograd.Function):
             half_d = torch.where(wide_residual, denominator * .5, 1.)
             recovered = (half_g - half_estimate) / half_d
             grad = torch.where(wide_residual, recovered, grad)
-            if weights.shape[-1] > 1:
-                # A nearly cancelled numerator may lose the weighted-dot
-                # tail, the final centered residual, or the explicit EPS
-                # term. Compare to the *centered* absolute contribution
-                # scale so equal messages with ordinary EPS gradients do
-                # not all become expensive repair candidates.
-                with torch.no_grad():
+            # The scaled all-tiny expression above remains the live analytic
+            # graph, but it still rounds p/D, each enlarged product, their
+            # sum and the final quotient separately. Even opposite equal
+            # products can erase a representable signed tail. Use the same
+            # exact stored-factor quotient as the near-root repair for
+            # meaningful all-tiny rows, including D >= 1 (no amplification).
+            # Exclude structural zero upstreams and ordinary constant rows
+            # with no centered product or tiny EPS contribution; they need
+            # no expensive integer reduction. A valid zero-weight lane can
+            # still have a nonzero derivative and must not be masked out.
+            with torch.no_grad():
+                finite_row = (finite_endpoints & torch.isfinite(denominator)
+                              & (denominator > 0.) & ~wide
+                              & ~wide_delta.any(-1, keepdim=True)
+                              & ~wide_residual.any(-1, keepdim=True)
+                              & torch.isfinite(weights).all(-1, keepdim=True)
+                              & (weights >= 0.).all(-1, keepdim=True))
+                nonzero_g = _stored_fp32_nonzero(g)
+                competition = (valid & _stored_fp32_nonzero(weights.resolve_neg())
+                               & _gc_distinct_stored_upstream(g, anchor)).any(
+                                   -1, keepdim=True)
+                tiny = torch.finfo(torch.float32).tiny
+                tiny_upstream = (g.abs().amax(-1, keepdim=True) <= 2 * tiny)
+                tiny_common = ((common.abs() <= 2 * tiny)
+                               & _stored_fp32_nonzero(anchor))
+                tiny_rows = (finite_row & tiny_products
+                             & (valid & nonzero_g).any(-1, keepdim=True)
+                             & (competition | tiny_upstream | tiny_common))
+                candidates = valid & tiny_rows
+                if weights.shape[-1] > 1:
+                    # The original near-root selection is unchanged. Use
+                    # the centered scale rather than the raw common origin.
                     scale = ((delta.abs() + weighted.abs().sum(-1, keepdim=True))
                              / denominator + common.abs())
-                    eligible = (finite_endpoints & torch.isfinite(denominator)
-                                & (denominator > 0.) & ~wide & ~amplified
-                                & ~tiny_products & ~wide_delta.any(-1, keepdim=True)
-                                & ~wide_residual.any(-1, keepdim=True)
-                                & torch.isfinite(weights).all(-1, keepdim=True)
-                                & (weights >= 0.).all(-1, keepdim=True))
-                    candidates = (valid & eligible & (scale > 0.)
-                                  & torch.isfinite(scale) & torch.isfinite(grad)
-                                  & (grad.abs() <= scale * (32 * torch.finfo(torch.float32).eps)))
-                    repaired = _repair_gc_weight_vjp(
-                        weights, g, denominator, grad, candidates)
-                if repaired is not grad:
-                    grad = (_RepairedGCWeightVJP.apply(grad, repaired)
-                            if torch.is_grad_enabled() and grad.requires_grad else repaired)
+                    eligible = finite_row & ~amplified & ~tiny_products
+                    candidates = candidates | (
+                        valid & eligible & (scale > 0.)
+                        & torch.isfinite(scale) & torch.isfinite(grad)
+                        & (grad.abs() <= scale * (32 * torch.finfo(torch.float32).eps)))
+                repaired = _repair_gc_weight_vjp(
+                    weights, g, denominator, grad, candidates)
+            if repaired is not grad:
+                grad = (_RepairedGCWeightVJP.apply(grad, repaired)
+                        if torch.is_grad_enabled() and grad.requires_grad else repaired)
             return grad.masked_fill(~valid, 0), None
 
 
