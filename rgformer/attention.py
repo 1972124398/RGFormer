@@ -125,7 +125,8 @@ class SpatialAttention(nn.Module):
     def attend_projected(self, query_features, query_xyz, query_mask,
                          key_xyz, key_mask, kv, *, query_chunk: int,
                          checkpoint_chunks: bool = False,
-                         key_layout: AttentionKeyLayout | None = None):
+                         key_layout: AttentionKeyLayout | None = None,
+                         _prepared_query_features: torch.Tensor | None = None):
         """Read pre-projected K/V; no learned cache mutation or detach.
 
         For a sequence-fixed bank, reuse its prepared key layout. Ordinary
@@ -146,18 +147,31 @@ class SpatialAttention(nn.Module):
         if key_layout is None:
             key_layout = prepare_attention_keys(
                 key_xyz, key_mask, spatial_bias=self.bias is not None)
-        active = query_mask & key_layout.has_key[:, None]
+        # When the exact same mask is used on both sides, every valid
+        # query itself proves that its sample has a valid key. This also
+        # holds for the wholly empty sample (all queries are inactive).
+        # Do not infer sameness from values, aliases or equal shapes.
+        same_mask = query_mask is key_mask
+        active = query_mask if same_mask else query_mask & key_layout.has_key[:, None]
         # An ignored query (padding OR an empty memory) must not enter
         # the dot product with an overflowing projection. Mask before
         # Linear for its weight gradient and after it for its bias.
-        q = self._heads(zero_invalid(
-            self.q(zero_invalid(query_features, active)), active))
+        # The private prepared input is supplied only by forward when
+        # both the feature object and mask are identical to the K/V bank.
+        q = self._heads(zero_invalid(self.q(
+            _prepared_query_features if _prepared_query_features is not None
+            else zero_invalid(query_features, active)), active))
         safe_keys = key_layout.safe_keys
         qpos = kpos = None
         if self.bias is not None:
             with fp32(query_xyz):
-                qpos = zero_invalid(query_xyz.float(), active)
                 kpos = key_layout.positions
+                # Same live coordinate tensor and mask: use its existing
+                # FP32 preparation on both sides of every relative edge.
+                # Both query and key contributions still reach the source
+                # coordinates through autograd, including chunk replay.
+                qpos = (kpos if same_mask and query_xyz is key_xyz
+                        else zero_invalid(query_xyz.float(), active))
         outputs = []
         replay = (checkpoint_chunks and torch.is_grad_enabled()
                   and q.shape[-2] > query_chunk)
@@ -182,13 +196,22 @@ class SpatialAttention(nn.Module):
                 checkpoint_chunks: bool = False,
                 key_layout: AttentionKeyLayout | None = None,
                 prepared_features: torch.Tensor | None = None):
-        # Fixed-bank callers may share only the input preparation. Each
-        # attention still owns and evaluates its independent K/V and bias.
+        # Fixed-bank callers may share only the input preparation. For
+        # same-set attention, Q can consume this exact live input too:
+        # its active mask is identical to the key mask. Require tensor
+        # identity, not equality or shared storage (distinct graph edges
+        # or masks must retain their independent sanitization).
+        same_input = query_features is key_features and query_mask is key_mask
+        if same_input and prepared_features is None:
+            prepared_features = prepare_attention_features(key_features, key_mask)
         if prepared_features is None:
             kv = self.project_kv(key_features, key_mask)
         else:
             kv = self._project_prepared_kv(prepared_features, key_mask)
+        # Independent learned Q/K/V, output masks, spatial bias, and native
+        # autocast are unchanged. Never store this input on the module.
         return self.attend_projected(query_features, query_xyz, query_mask,
                                      key_xyz, key_mask, kv, query_chunk=query_chunk,
                                      checkpoint_chunks=checkpoint_chunks,
-                                     key_layout=key_layout)
+                                     key_layout=key_layout,
+                                     _prepared_query_features=prepared_features if same_input else None)

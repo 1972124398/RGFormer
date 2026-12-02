@@ -968,3 +968,9 @@ py -3.11 diagnose.py infer --checkpoint model.pt --input scan.txt --timeout-seco
 - [ ] 目标 Windows/Python3.11/CUDA BF16 运行 `tests.dual_memory.TestStructureMemory.test_fixed_observation_inputs_shared_across_structure_layers`、`tests.dual_memory.TestStructureMemory.test_fixed_observation_inputs_disabled_bias_single_and_inference`，以及双记忆、空间 Attention、正式监督相关回归。检查原始 Observation 特征及坐标 VJP、每层独立 K/V、动态 U、无效 key 和空记忆、原生 autocast、分段及整层 checkpoint 显式输入和 RNG、冻结、无空间偏置、零/单层与 inference_mode。共享节点可能改变低位梯度加法顺序，按正式数值容差与真实学习验收，不降低精度。
 - [ ] 在默认及合法扩宽容量、真实数据上测量固定 Observation 准备的局部保存张量、checkpoint 新保留的共享输入、重算、实际 CUDA allocator 峰值及整网吞吐。默认4层、512×256 的 FP32 特征按形状计算，每份512 KiB，独立屏蔽输入4份→1份；这只是输入存储上限的局部形状估算，非整网显存/耗时实测，autocast/冻结/设备保存策略会改变结果。不承诺提速或学习收益。
 - [ ] EC-01 至 EC-160 所有原有效待验、完整 test_core/training_engine/CLI、真实 TensorBoard/第三方 PLY、目标 Windows/CUDA、真实工业数据、正常 EOS、P5 和默认容量按 README §7 / DESIGN §11.2 集中完成。无需用户本轮逐项操作。
+
+## EC-162 · 同集合 SpatialAttention 的 Q/K/V 输入与 FP32 坐标共享
+
+- [ ] 目标 Windows/Python3.11/CUDA BF16 运行 `tests.observation_encoder.TestSpatialAttention.test_same_set_attention_shares_live_preparation_and_replay`、`tests.observation_encoder.TestSpatialAttention.test_same_set_attention_requires_identity_not_storage_or_equal_masks`，以及 GRC、Structure、双记忆和正式监督的原相关用例。核对同对象/异对象及 alias 独立梯度、混合 padding 与全空样本、不同 mask、预投影、无空间偏置、连续和非连续输入、原 Q/K/V、全键 SDPA、FP32 坐标和各块 VJP、原生 autocast/Dropout/RNG、冻结、整层及块级非重入 checkpoint、inference_mode；共享节点可能改变累加末位，按正式容差及实际学习验收，不降精度。
+- [ ] 目标默认容量及真实数据测量 GRC/Structure 同集合共享准备的实际 dtype、saved tensors、autocast 转换、共享特征持有至读取完毕的推理代价、重算、设备 allocator 峰值及整网吞吐。每次准备少一份特征和坐标并非峰值节省的保证。没有本轮目标 GPU 性能或真实学习实测。
+- [ ] EC-01 至 EC-161 全部有效待验、完整 test_core/training_engine/CLI、真实 TensorBoard/第三方 PLY、目标 Windows/CUDA、真实工业数据、正常 EOS、P5 和默认容量按 README §7 / DESIGN §11.2 集中验证，无需本轮用户逐项验证。

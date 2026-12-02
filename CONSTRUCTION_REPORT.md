@@ -1,6 +1,33 @@
-# RGFormer 施工证据 · v4.1.161 / EC-161
+# RGFormer 施工证据 · v4.1.162 / EC-162
 
-本文件集中记录当前施工证据与关键历史实测。EC-161 的生产实现及 CPU 证据如下，EC-160 及更早记录保留；历史算法描述以现行源码为准。
+本文件集中记录当前施工证据与关键历史实测。EC-162 的生产实现及 CPU 证据如下，EC-161 及更早记录保留；历史算法描述以现行源码为准。
+
+## EC-162 · 同集合 SpatialAttention 的 Q/K/V 输入与 FP32 坐标共享
+
+**状态：** 正式源码整改完成，两项新增专项及真实相关功能回归通过。自主选题依据 DESIGN §3.3 / §3.5 / §8.3 / §9.2。
+输入 v4.1.161 / Git `77a2f46dc91ca2ddd0f4ef0f01e5690231079e0d`，输入 ZIP SHA256 `998a490253197735ec22e55d784229cecbfd15edd0c76e013cd601586f9580ff`。
+
+### 原问题与生产实现
+
+真实同集合自注意力原来在 K/V 投影前屏蔽一次特征，在 Q 投影前再独立屏蔽一次相同特征；query/key 的 FP32 坐标同样分别屏蔽。两侧 mask 相同，则每个有效 query 本身就是一个有效 key；全空样本的 query 全部无效。因此原独立屏蔽数学正确，但重复构造相同的输入和 VJP 图。GRC 全局自注意力及 Structure 自注意力均直接使用 SpatialAttention 的同集合接口。
+
+- `rgformer/attention.py`：严格以原特征及 mask 的 Python 对象身份选择共享 Q/K/V 输入，复用 EC-160/161 的 live sanitized features；坐标及 mask 同对象时复用 key layout 的 live FP32 positions。同一 mask 时 active 直接使用原 mask，安全 dummy key 与真实边 mask 仍分别维护。不同对象即使同存储地址或同数值也不合并；不同 mask 不共享两侧准备。外部预投影 K/V 仍由其独立输入决定，不能推断 Q 特征身份。
+- 独立学习型 Q/K/V、原生 autocast、所有输出屏蔽、空间 bias MLP、全键 SDPA、分块边界、Dropout/RNG 及原 checkpoint 策略均保持。无 detach、额外持久 cache、参数、buffer、配置、Memory/权重 schema 或模型结构变化。
+- 局部专项通过 Linear pre-hook 与实际 attention chunk 参数验证相同特征输入存储2→1、相同坐标存储2→1；原独立路径以不同但同值 mask 对象触发，保持同一原始特征及坐标叶子。默认 Fine GRC 1024×96，单个 batch 每次少构造一份特征及坐标，FP32 特征时按形状393216+12288=405504字节，BF16 特征时196608+12288=208896字节。此为局部准备量估计，不是 saved-tensors/allocator/整网峰值测量；原生 autocast 可能独立转换输入。推理时新共享特征可能保留至整个读操作结束。共享 VJP 可能改变 FP32/BF16 梯度加法舍入，不承诺全域逐位一致或加速。
+
+### 功能证据
+
+- `test_same_set_attention_shares_live_preparation_and_replay`：真实 SpatialAttention，非连续输入、混合 NaN padding、全空样本、重合坐标、完整7键与3/3/1查询块、FP32/CPU BF16、空间偏置开关、冻结、直接/整层/块级 checkpoint；观察 Q/K/V 实际输入身份、相对坐标 live 共享存储、参数/特征/坐标梯度、输出清零及 RNG；CPU 前向逐位一致，梯度按数值容差比较。
+- `test_same_set_attention_requires_identity_not_storage_or_equal_masks`：同存储独立 leaf 梯度、相同输入不同 mask、独立预投影 K/V、外部合法 prepared features/layout、inference_mode；真实前向及反向通过。
+- 最终源码实际相关回归范围：
+
+```text
+python -m unittest -v tests.observation_encoder.TestSpatialAttention tests.observation_encoder.TestObservationHierarchy.test_grc_residual_checkpoints_match_whole_block tests.observation_encoder.TestObservationHierarchy.test_grc_static_chunk_replay_matches_residual_checkpoints tests.observation_encoder.TestObservationHierarchy.test_checkpoint_and_runtime_chunks tests.dual_memory.TestStructureMemory.test_fixed_observation_inputs_shared_across_structure_layers tests.dual_memory.TestStructureMemory.test_structure_residual_checkpoint_matches_whole_layer tests.dual_memory.TestDualMemoryIntegration tests.set_supervision.TestRealSampleSupervision.test_cpu_bf16_checkpoint
+Ran 18 tests in 23.932s
+OK (skipped=1)
+```
+
+17项通过、1项目标 CUDA BF16 跳过，0失败、0错误。包含实际空间 Attention、GRC 整块/分段与静态块重算、观测层级、Structure 固定观测共享及分段重算、双记忆整网 FP32/BF16 和正式 N+1 监督反向。Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，CPU 线程2；解释器启动的无关 spreadsheet runtime warmup 警告不影响测试，项目无该依赖。未重跑全量 test_core、完整 CLI/training_engine；目标 Windows/CUDA、真实学习/正常 EOS、TensorBoard/PLY 兼容及实际默认容量资源均继续待验。
 
 ## EC-161 · Structure Encoder 固定 Observation Memory 输入跨层复用
 

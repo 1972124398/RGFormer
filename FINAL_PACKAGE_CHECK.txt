@@ -1,13 +1,13 @@
-RGFormer v4.1.161 / EC-161 · 施工交付记录
+RGFormer v4.1.162 / EC-162 · 施工交付记录
 
-输入包：046-0641862e-b597-48da-9e53-c7bf8de5bac8-RGFormer_Construction_160_v4.1.160.zip
-输入 SHA256：dd94b23f85f3ef8b7a462a5ccf905634a895f77d28f0f07183011a6b7f037fbf
-输入 Git HEAD：42fb6fea35b74d657dbddc8ef9a1b15a9cc7973e
-本轮：EC-161 · Structure Encoder 固定 Observation Memory 输入跨层复用
-EC-161 依据 DESIGN §3.5 / §8.3，在至少两层 Structure Encoder 的每次编码中仅准备一次固定 Observation Memory 的特征屏蔽、key 有效性和安全掩码、FP32 屏蔽坐标；各层及 checkpoint 重放显式复用同一份 live 输入。每层独立 K/V、原生 autocast、动态 U 查询与每层空间偏置、结构自注意力、输出掩码及空记忆梯度隔离保持不变。零/单层保留原路径，不新增参数、buffer、配置或文件字段。三层实际 Cross-Attention 的 K/V 输入存储由3份变为1份；两项 CPU 专项通过，含 FP32/CPU BF16、分段及整层 checkpoint、冻结、NaN padding、空记忆、随机状态和动态 U。共享节点可能改变梯度加法末位；关闭 checkpoint 时减少重复输入保存，启用时需保留原可重算的准备输入。目标 CUDA 资源、实际学习及全部旧待验集中完成。
-直接相关回归89项（85通过、4目标CUDA BF16跳过、0失败/错误，151.740秒）。
+输入包：047-162c994e-661f-4f2c-ab13-8bd749c46f6d-RGFormer_Construction_161_v4.1.161.zip
+输入 SHA256：998a490253197735ec22e55d784229cecbfd15edd0c76e013cd601586f9580ff
+输入 Git HEAD：77a2f46dc91ca2ddd0f4ef0f01e5690231079e0d
+本轮：EC-162 · 同集合 SpatialAttention 的 Q/K/V 输入与 FP32 坐标共享
+EC-162 依据 DESIGN §3.3 / §3.5 / §8.3 / §9.2，将 GRC 全局自注意力及 Structure Encoder 自注意力中相同对象、相同 mask 的 Q/K/V 投影前特征屏蔽合并为一份 live 输入；相同坐标对象及 mask 复用已屏蔽的 FP32 key 坐标作为 query 坐标。同一 mask 的有效 query 必然具有有效 key，直接使用原 mask；全空样本仍经原 dummy key 和输出清零隔离。严格按对象身份判断，不凭数值相等、形状或存储地址合并；不同图来源、不同 mask、通用固定记忆投影保留独立准备。独立 Q/K/V 权重、原生 autocast、全部 key、动态空间偏置、Dropout、分块及整层 checkpoint、无效边梯度隔离保持，不新增持久状态、参数、配置或 schema。专项实际观察同集合特征存储2→1、坐标存储2→1；默认 Fine 1024×96 的 FP32 局部每次准备少一份特征及坐标，按形状为405504字节（BF16 特征时208896字节），非 allocator/整网峰值。共享 VJP 可改变 FP32/BF16 累加舍入；推理时共享特征可能持有至读完全部块，真实设备资源/性能及学习统一待验。
+直接相关回归18项（17通过、1目标CUDA BF16跳过、0失败/错误，23.932秒）。
 Linux CPU / Python 3.13.5 / PyTorch 2.10.0+cpu；OMP/MKL/OpenBLAS 线程2。
-VERSION / rgformer.__version__ 均为4.1.161。
+VERSION / rgformer.__version__ 均为4.1.162。
 正式技术设计、数据规范、整体方案及两份 YAML 与输入包逐字节一致。
-未重跑全量 test_core、完整 CLI/training_engine、目标 Windows/CUDA BF16、真实工业训练或实际整网性能验收。真实 TensorBoard/第三方 PLY 验收仍待统一执行。
+未重跑全量 test_core、完整 CLI/training_engine；目标 Windows/CUDA BF16、实际工业训练、整网资源、真实 TensorBoard/第三方 PLY 仍待统一验收。
 全部原有效待验及历史学习证据保留。详细证据见 CONSTRUCTION_REPORT.md、DEFERRED_VALIDATION.md。

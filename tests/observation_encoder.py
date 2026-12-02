@@ -318,6 +318,204 @@ class TestSpatialAttention(unittest.TestCase):
                 b = module(x,xyz,mask,x,xyz,mask,query_chunk=2)
             torch.testing.assert_close(a,b,rtol=0,atol=0)
 
+
+    def test_same_set_attention_shares_live_preparation_and_replay(self):
+        from torch.utils.checkpoint import checkpoint
+
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for device in devices:
+            modes = [False, True] if (device == "cpu" or
+                                      torch.cuda.is_bf16_supported()) else [False]
+            for bf16 in modes:
+                for bias, replay, frozen in ((True, "direct", False),
+                                              (True, "whole", False),
+                                              (True, "chunks", False),
+                                              (False, "chunks", True)):
+                    with self.subTest(device=device, bf16=bf16, bias=bias,
+                                      replay=replay, frozen=frozen):
+                        torch.manual_seed(16201)
+                        cfg = deepcopy(DEFAULT_CONFIG["model"]["encoder"]["block"]["global_attention"])
+                        cfg.update(head_dim=4, spatial_bias=bias, dropout=.15,
+                                   projection_dropout=.2)
+                        module = SpatialAttention(8, 8, 2, cfg).to(device)
+                        module.train(not frozen).requires_grad_(not frozen)
+                        mask = torch.tensor([[1, 0, 1, 1, 0, 1, 1],
+                                             [0, 0, 0, 0, 0, 0, 0]],
+                                            dtype=torch.bool, device=device)
+                        # Non-contiguous input plus mixed/fully empty banks.
+                        # Padding cannot enter any affine or spatial bias.
+                        x0 = torch.randn(2, 8, 7, device=device).transpose(1, 2)
+                        x0.masked_fill_(~mask[..., None], float("nan"))
+                        if bf16:
+                            x0 = x0.to(torch.bfloat16)
+                        self.assertFalse(x0.is_contiguous())
+                        p0 = torch.randn(2, 7, 3, device=device)
+                        p0[:, 2] = p0[:, 0]
+                        p0 = p0.masked_fill(~mask[..., None], float("nan"))
+                        upstream = torch.randn(2, 7, 8, device=device)
+                        outcomes = []
+                        for shared in (False, True):
+                            module.zero_grad(set_to_none=True)
+                            x = x0.detach().clone().requires_grad_()
+                            pos = p0.detach().clone().requires_grad_()
+                            # Distinct mask objects select the original
+                            # independent path without changing its values
+                            # or the feature/coordinate autograd leaves.
+                            km = mask if shared else mask.clone()
+                            inputs = {}
+                            def record(name):
+                                def hook(_, args):
+                                    inputs.setdefault(name, []).append(args[0])
+                                return hook
+                            handles = [getattr(module, name).register_forward_pre_hook(record(name))
+                                       for name in ("q", "k", "v")]
+                            args = (x, pos, mask, x, pos, km)
+                            torch.manual_seed(16202)
+                            if device == "cuda":
+                                torch.cuda.manual_seed_all(16202)
+                            try:
+                                with patch.object(module, "_attend_chunk",
+                                                  wraps=module._attend_chunk) as chunks:
+                                    with torch.autocast(device, dtype=torch.bfloat16, enabled=bf16):
+                                        if replay == "whole":
+                                            y = checkpoint(module, *args, query_chunk=3,
+                                                           use_reentrant=False, preserve_rng_state=True)
+                                        else:
+                                            y = module(*args, query_chunk=3,
+                                                       checkpoint_chunks=replay == "chunks")
+                                    q, k, v = (inputs[n][0] for n in ("q", "k", "v"))
+                                    self.assertIs(k, v)
+                                    self.assertEqual(q is k, shared)
+                                    self.assertEqual(q.dtype, x.dtype)
+                                    self.assertTrue((q[~mask] == 0).all())
+                                    forward_chunks = [c.args for c in chunks.call_args_list]
+                                    self.assertEqual([a[0].shape[-2] for a in forward_chunks],
+                                                     [3, 3, 1])
+                                    self.assertTrue(all(a[1].shape[-2] == 7 for a in forward_chunks))
+                                    if bias:
+                                        for a in forward_chunks:
+                                            self.assertEqual(a[3].dtype, torch.float32)
+                                            self.assertEqual(a[4].dtype, torch.float32)
+                                            self.assertEqual(
+                                                a[3].untyped_storage().data_ptr() ==
+                                                a[4].untyped_storage().data_ptr(), shared)
+                                            self.assertTrue(a[3].requires_grad and a[4].requires_grad)
+                                    else:
+                                        self.assertTrue(all(a[3] is None and a[4] is None
+                                                            for a in forward_chunks))
+                                    rng = torch.get_rng_state().clone()
+                                    cuda_rng = (torch.cuda.get_rng_state().clone()
+                                                if device == "cuda" else None)
+                                    loss = (y.float() * upstream).sum()
+                                    loss.backward()
+                                    self.assertTrue(torch.equal(rng, torch.get_rng_state()))
+                                    if cuda_rng is not None:
+                                        self.assertTrue(torch.equal(cuda_rng, torch.cuda.get_rng_state()))
+                                    # Chunk replay does not reconstruct Q/K/V
+                                    # or the full masked coordinate tensor.
+                                    self.assertTrue(all(len(vs) == (2 if replay == "whole" else 1)
+                                                        for vs in inputs.values()))
+                                    if replay == "whole":
+                                        self.assertEqual(inputs["q"][1] is inputs["k"][1], shared)
+                            finally:
+                                for h in handles:
+                                    h.remove()
+                            self.assertTrue(torch.isfinite(y).all())
+                            self.assertTrue((y[~mask] == 0).all())
+                            self.assertTrue(torch.isfinite(x.grad).all())
+                            self.assertTrue((x.grad[~mask] == 0).all())
+                            self.assertGreater(x.grad[mask].abs().sum().item(), 0.)
+                            if bias:
+                                self.assertTrue(torch.isfinite(pos.grad).all())
+                                self.assertTrue((pos.grad[~mask] == 0).all())
+                                self.assertGreater(pos.grad[mask].abs().sum().item(), 0.)
+                            else:
+                                self.assertIsNone(pos.grad)
+                            grads = [v.grad for v in (x, pos, *module.parameters())]
+                            if not frozen:
+                                for projection in (module.q, module.k, module.v):
+                                    self.assertGreater(projection.weight.grad.abs().sum().item(), 0.)
+                            self.assertTrue(all(g is None or torch.isfinite(g).all() for g in grads))
+                            outcomes.append((y.detach(), tuple(g.clone() if g is not None else None
+                                                               for g in grads), rng, cuda_rng))
+                        old, new = outcomes
+                        torch.testing.assert_close(old[0], new[0], rtol=0 if device == "cpu" else 2e-5,
+                                                   atol=0 if device == "cpu" else 2e-6)
+                        tol = dict(rtol=.04 if bf16 else 5e-5, atol=.016 if bf16 else 3e-6)
+                        for a, b in zip(old[1], new[1]):
+                            self.assertEqual(a is None, b is None)
+                            if a is not None:
+                                torch.testing.assert_close(a, b, **tol)
+                        for a, b in zip(old[2:], new[2:]):
+                            self.assertEqual(a is None, b is None)
+                            if a is not None:
+                                self.assertTrue(torch.equal(a, b))
+
+    def test_same_set_attention_requires_identity_not_storage_or_equal_masks(self):
+        from rgformer.attention import prepare_attention_features, prepare_attention_keys
+
+        torch.manual_seed(16203)
+        cfg = deepcopy(DEFAULT_CONFIG["model"]["encoder"]["block"]["global_attention"])
+        cfg.update(head_dim=4, spatial_bias=True, dropout=0., projection_dropout=0.)
+        module = SpatialAttention(8, 8, 2, cfg).eval()
+        mask = torch.tensor([[True, True, False, True]])
+        other_mask = torch.tensor([[False, True, True, False]])
+        x = torch.randn(1, 4, 8, requires_grad=True)
+        pos = torch.randn(1, 4, 3, requires_grad=True)
+        # Distinct leaves sharing storage must never share the Q/KV graph.
+        k = x.detach().requires_grad_()
+        kp = pos.detach().requires_grad_()
+        self.assertEqual(x.data_ptr(), k.data_ptr())
+        self.assertEqual(pos.data_ptr(), kp.data_ptr())
+        captured = {}
+        def hook(name):
+            def record(_, args):
+                captured[name] = args[0]
+            return record
+        handles = [getattr(module, n).register_forward_pre_hook(hook(n)) for n in ("q", "k", "v")]
+        try:
+            with patch.object(module, "_attend_chunk", wraps=module._attend_chunk) as chunks:
+                y = module(x, pos, mask, k, kp, mask, query_chunk=2)
+                self.assertIsNot(captured["q"], captured["k"])
+                self.assertIs(captured["k"], captured["v"])
+                a = chunks.call_args.args
+                self.assertNotEqual(a[3].untyped_storage().data_ptr(),
+                                    a[4].untyped_storage().data_ptr())
+                y.square().sum().backward()
+                for v in (x, k, pos, kp):
+                    self.assertTrue(torch.isfinite(v.grad).all())
+                    self.assertGreater(v.grad[mask].abs().sum().item(), 0.)
+                    self.assertTrue((v.grad[~mask] == 0).all())
+
+            # Identical feature/coordinate objects but different masks:
+            # each projection and spatial side uses its own real tokens.
+            with torch.no_grad():
+                actual = module(x, pos, mask, x, pos, other_mask, query_chunk=2)
+                self.assertIsNot(captured["q"], captured["k"])
+                self.assertTrue((captured["q"][~mask] == 0).all())
+                self.assertTrue((captured["k"][~other_mask] == 0).all())
+                expected = module(x, pos, mask, x.clone(), pos.clone(),
+                                  other_mask.clone(), query_chunk=2)
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+            # A caller-supplied live preparation can be reused by true
+            # self-attention, but projected reads alone cannot assume
+            # the key features and query features have common identity.
+            with torch.inference_mode():
+                features = prepare_attention_features(x, mask)
+                layout = prepare_attention_keys(pos, mask, spatial_bias=True)
+                actual = module(x, pos, mask, x, pos, mask, query_chunk=2,
+                                prepared_features=features, key_layout=layout)
+                self.assertTrue(all(v is features for v in captured.values()))
+                kv = module.project_kv(k, mask)
+                expected = module.attend_projected(x, pos, mask, kp, mask, kv,
+                                                   query_chunk=2)
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+                self.assertIsNot(captured["q"], captured["k"])
+        finally:
+            for h in handles:
+                h.remove()
+
     def test_no_bias_and_bf16(self):
         cfg = deepcopy(DEFAULT_CONFIG["model"]["structure_encoder"]["attention"])
         cfg["spatial_bias"] = False
