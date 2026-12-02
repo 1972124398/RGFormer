@@ -1,6 +1,61 @@
-# RGFormer 施工证据 · v4.1.181 / EC-181
+# RGFormer 施工证据 · v4.1.182 / EC-182
 
-本文件记录现行施工证据及关键历史实测。EC-180 及更早记录保留；历史策略以各轮当时实现为准。
+本文件记录现行施工证据及关键历史实测。EC-181 及更早记录保留；历史策略以各轮当时实现为准。
+
+## EC-182 · GC/CGC 消息端点低位残差与选中核 VJP 精确舍入
+
+**状态：** 生产缺陷整改完成，直接相关 CPU 功能回归通过。输入基线 v4.1.181 / Git `cd7a3557d1153e361af9486edd42ed65765506ca`；输入 ZIP SHA256 `0ccd496095fbecd7ce3a32f52c5d125e11a0251784239bb35365d17ce2f4efef`。根据 DESIGN §3.2 / §3.5 / §8.3、EC-93 及 EC-181 自主选择消息计算的实际残余缺陷。只完成本 EC，不修改正式规范或其他模型模块。
+
+### 缺陷与生产实现
+
+依据 DESIGN §3.2 / §3.5 / §8.3，EC-182 修复 GC/CGC 共用消息 `k*(v_j-v_i)+p` 在有限差或 EC-181 半尺度宽差舍入后发生强抵消、丢失真实端点低位的缺陷。保留普通 native FP32 addcmul 及原 bank 宽差风险判定；仅对原有限宽差及位置项非零、原消息绝对值不超过 |p|×2**-8 的有效有限非零乘积候选，复用既有19个 radix-2**30 int64 limb 的精确乘积和内核，按原存储端点、核及位置项一次舍入。原宽差仍在 native 乘加前隔离；选中消息解析 feature/position VJP 不变，核 VJP 按 g*v_j-g*v_i 一次舍入，保留混合高阶反向和选中消息局部 forward AD。未选中普通路径、真实非有限传播、原 mask、广播组、独立尺度、FP32/BF16 投影、checkpoint、RNG、参数、配置、缓存、数据及权重契约保持。新增2项功能专项，21项直接相关 CPU 回归全部通过（21.390秒，0失败/错误/跳过）。新普通候选筛选与整数工作区、CUDA/FTZ、真实整网资源及工业学习继续累计待验；不承诺未选中项的全域正确舍入或整网加速。
+
+- 旧实际 `_edge_message`：存储 FP32 `center=1, neighbor=2**25, k=.5, p=-2**24`，因差先舍入得到0；独立数学参考和当前实际结果为 -0.5；相反符号为 +0.5。有限差 `center=3, neighbor=2**25, k=.5, p=-2**24` 的消息恢复为 -1.5，核上游 .75 的精确舍入 VJP 为25165822。EC-181 实际半尺度宽差 `center=-2**127, neighbor=2**127+2**104, k=.25, p=-2**126` 产生0，真实结果为 `2**102`（约 5.0706024e30）；本轮独立 Fraction 测试恢复该残差及反号。定向构造只证明生产数学边界缺陷，不等于实际工业数据中已知发生率。
+- `rgformer/convolution.py`：`_edge_message` 保留原 2**127 bank 风险判定以及 native addcmul。宽差在普通乘加前以有限端点/核/位置及真实边条件屏蔽；原普通消息有限且满足位置项非零、差及核非零、`abs(message) <= abs(position)*2**-8` 时选中有限真实边。候选阈值为本轮沿用 EC-180 强抵消尺度的内部工程选择，非新增正式配置。真实边 mask 从 `_ScaleMessages.message` 显式传入。按原65536项上限收集候选，每次计算复用既有 `_exact_six_product_sum`（19个 radix-2**30 limbs）；`_SelectedEdgeMessage` 对三个存储项 `k*n`, `-k*c`, `p*1` 一次精确舍入。普通未选边保留 native 关联、舍入和 VJP。真实不可表示结果仍为 Inf，非有限操作数不修复；不将真实异常变为有限值。
+- `_SelectedDifferenceProduct` 以两个存储 FP32 乘积精确求和计算核 VJP `g*n-g*c`，特征 VJP 仍为 `±g*k`，位置 VJP 为 `g`。非有限上游沿原 IEEE 表达式传播。解析混合反向不穿过整数计算；选中消息局部 JVP 对有限切向量累加原微分的五项，真实非有限切向量走原表达式。自有消息工作区一次 index copy，非连续保留多维写入；无改写源操作数或 descriptor/cache。普通路径保持原 FP32 投影后舍入、权重归约和完整反向。
+- 未增加 FP64 设备算术、可训练参数、持久状态、权重 schema、配置字段或新依赖。普通块新增候选筛选与 `nonzero`；整数候选工作区按块限制但全部索引、pieces、反向保存总量不由65536限制。实际 GPU 同步、吞吐及峰值待测。局部正确舍入仅针对已选有限存储操作数与有限核上游；不修复先前 BF16/FP32 投影或跨边/组梯度累加的误差。
+
+### 实际功能证据
+
+Linux CPU / Python 3.13.5 / PyTorch 2.10.0+cpu；CUDA unavailable；OMP/MKL/OpenBLAS=1。
+
+新增 `test_message_endpoint_residual_exact_rounding_and_vjp`、`test_message_endpoint_residual_real_gc_cgc`，与 EC-181 两项专项合计4项先行通过（1.112秒）。最终同次21项定向 CPU 回归全部通过（21.390秒，0失败、0错误、0跳过）。
+
+- 独立 `Fraction` 精确乘积和及相邻 FP32 格点判定覆盖正负普通/宽差、真零、最小次正规中点与 sticky、实际不可表示输出、有限被拒绝宽差、普通边、强制分块；验证前向位模式、核梯度位模式、特征/位置 VJP、混合二阶导数和局部 forward-mode tangent。旧 EC-181 的共享组、非连续、非有限传播、零核、冻结及宽上游测试保持。
+- 真正 GC 和 CGC 各使用原瓶颈投影、实际 tanh kernel（raw=20、存储核为1）、原位置 MLP、动态权重和输出投影。两个共享组的中心特征为1和3，邻居为2**25，位置项抵消大端点；真实聚合保持各组 -1/-3 消息，反向边保持相反符号。FP32/CPU BF16、真实 padding、不同 query chunk、GC 分块及 CGC 非重入 checkpoint、原 source VJP 和饱和 tanh 核参数梯度与独立参考一致。其他参数冻结仅用于隔离此缺陷。
+- 最终执行范围（各项均为实际功能测试，而非仅包检查）：
+
+```text
+tests.geometry_convolution.TestConvolutions.test_message_endpoint_residual_exact_rounding_and_vjp
+tests.geometry_convolution.TestConvolutions.test_message_endpoint_residual_real_gc_cgc
+tests.geometry_convolution.TestConvolutions.test_wide_message_finite_forward_and_native_derivatives
+tests.geometry_convolution.TestConvolutions.test_wide_message_real_gc_cgc_and_checkpoint
+tests.geometry_convolution.TestConvolutions.test_fused_message_residual_reaches_real_gc_cgc_and_gradients
+tests.geometry_convolution.TestConvolutions.test_dynamic_affine_finite_cancellation_and_native_vjp
+tests.geometry_convolution.TestConvolutions.test_dynamic_affine_wide_exponent_exact_rounding_and_mask
+tests.geometry_convolution.TestConvolutions.test_dynamic_affine_narrow_midpoint_sticky_rounding
+tests.geometry_convolution.TestConvolutions.test_dynamic_affine_residual_reaches_real_gc_and_cgc
+tests.geometry_convolution.TestConvolutions.test_gc_descriptor_direct_construction_real_replay
+tests.geometry_convolution.TestConvolutions.test_gc_owned_edge_mask_arithmetic_and_derivatives
+tests.geometry_convolution.TestConvolutions.test_gc_shared_masked_descriptor_real_forward_backward
+tests.geometry_convolution.TestConvolutions.test_gc_forward_backward_direct
+tests.geometry_convolution.TestConvolutions.test_cgc_forward_backward_and_references
+tests.geometry_convolution.TestConvolutions.test_shared_groups_and_chunks
+tests.geometry_convolution.TestConvolutions.test_empty_neighborhood_and_invalid_padding
+tests.geometry_convolution.TestConvolutions.test_cpu_bf16
+tests.observation_encoder.TestObservationHierarchy.test_gc_residual_chunk_checkpoint_matches_whole_residual
+tests.observation_encoder.TestObservationHierarchy.test_grc_static_chunk_replay_matches_residual_checkpoints
+tests.dual_memory.TestStructureMemory.test_layer_geometry_reuse_real_gradients_rng_and_checkpoint
+tests.dual_memory.TestStructureMemory.test_structure_residual_checkpoint_matches_whole_layer
+```
+
+未重跑全量 test_core、完整 CLI、真实学习、TensorBoard 或第三方 PLY。运行解释器曾输出无关 spreadsheet runtime startup 警告及 TorchScript 弃用警告；unittest 实际退出0，工程不依赖该 spreadsheet runtime。
+
+### 交付及剩余边界
+
+完整保留输入包的 Git 历史、正式技术/数据/施工规范、配置、例程、既有源码及测试。版本递增 v4.1.182，当前轮 EC-182。全部 EC-01 至 EC-181 历史有效待验继续保留；EC-182 新目标设备/资源/真实数据项目已累计登记在 DEFERRED_VALIDATION.md。依 README §7 / DESIGN §11.2 统一实机验收。不以定向算例或 CPU 功能测试替代工业学习或资源结论。
+
+---
 
 ## EC-181 · GC/CGC 有限宽特征差的消息前向与解析反向范围保护
 

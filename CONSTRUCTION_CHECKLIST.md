@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和历史勾选状态保留；[x] 仅代表条目明确描述的既有测试范围，绝不意味着目标 GPU 或真实数据验收完成。EC-01 至 EC-180 的既有功能与专项测试保持，EC-181 追加 GC/CGC 有限宽特征差消息与解析 VJP、真实模块/分块/checkpoint 的功能对照。专项尚待验证事项集中在 DEFERRED_VALIDATION.md，关键历史证据及最新 EC-181 记录见 CONSTRUCTION_REPORT.md。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和历史勾选状态保留；[x] 仅代表条目明确描述的既有测试范围，绝不意味着目标 GPU 或真实数据验收完成。EC-01 至 EC-181 的既有功能与专项测试保持，EC-182 追加 GC/CGC 消息端点低位残差、精确核 VJP、局部 forward AD 与真实模块/分块/checkpoint 的功能对照。专项尚待验证事项集中在 DEFERRED_VALIDATION.md，关键历史证据及最新 EC-182 记录见 CONSTRUCTION_REPORT.md。
 
 ## P0 · 数据与基础接口
 
@@ -356,3 +356,6 @@ EC-91 整理版不取消任何未完成的验收条款。统一用户验证顺�
 
 - [x] EC-181：有限宽特征差的消息前向和解析 VJP（正负宽差、零核、宽上游、共享组、非连续工作区、无效边、真实非有限传播、FP32/CPU BF16、实际 GC/CGC、checkpoint 和 GRC 回归）；21项定向 CPU 功能测试通过。
 - [ ] EC-181：目标 Windows/CUDA BF16、FTZ、实际候选和同步/分配/吞吐、真实数据与历史累计待验。
+
+- [x] EC-182：有限普通差和宽差的端点残差、正负抵消、真零及有符号次正规中点、真实溢出、独立 Fraction 位模式、原普通路径、被拒绝宽边、解析核 VJP、混合高阶反向、局部 forward AD、实际共享组 GC/CGC、FP32/CPU BF16、分块与 checkpoint、真实 GRC/Structure；21项直接相关 CPU 功能回归全部通过。
+- [ ] EC-182：目标 Windows/CUDA BF16 的位模式、FTZ、整数归约与实际工作区/同步、默认容量及真实工业训练与全部累计待验，见 DEFERRED_VALIDATION.md。
