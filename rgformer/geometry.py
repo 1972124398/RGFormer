@@ -12,7 +12,8 @@ import torch
 from torch.nn import functional as F
 
 from .components import fp32_softplus
-from ._fp32_words import _two_sum, _mantissa_product_parts, add_words, sum_words
+from ._fp32_words import (_two_sum, _mantissa_product_parts, add_words, sum_words,
+                          _exact_six_product_sum)
 from .numeric_contract import require_fp32_scalar
 
 EPS = 1e-6
@@ -609,7 +610,10 @@ def spatial_dot3(left: torch.Tensor, right: torch.Tensor, *,
     Exact cancellation also covers a
     representable subnormal third product on backends with gradual
     underflow. A nonzero contribution from right_tail must not be dropped
-    by these separate recoveries. Other out-of-range rows and nonfinite
+    by these separate recoveries. For finite mixed-sign rows whose
+    effective center tail cannot use the bounded joint compensation,
+    reduce all six stored products exactly in device-local integer units
+    and round once to FP32. Other out-of-range rows and nonfinite
     arithmetic retain the original fallback.
 
     ``right_tail`` is optional detached rounding metadata from the original
@@ -733,8 +737,37 @@ def spatial_dot3(left: torch.Tensor, right: torch.Tensor, *,
                 combined_h, combined_l = add_words(base_h, base_l, tail_h, tail_l)
                 combined = torch.ldexp(torch.ldexp(combined_h + combined_l,
                                                    common - outer), outer)
-                recovered = torch.where(joint & torch.isfinite(combined),
-                                        combined, recovered)
+                joint_ok = joint & torch.isfinite(combined)
+                recovered = torch.where(joint_ok, combined, recovered)
+                # A real center-subtraction low word may be much smaller
+                # than the leading products. Scaling it before cancellation
+                # would discard it (or clamp it to the wrong units).
+                # Unlike the no-tail wide-pair shortcuts, these rows need
+                # one joint reduction of all six products. Only compact the
+                # unsafe finite candidates; ordinary and bounded joint rows
+                # keep their existing arithmetic and rounding.
+                exact_tail = (finite_mixed & torch.isfinite(tail).all(-1)
+                              & tail_nonzero.any(-1) & ~joint_ok
+                              & torch.isfinite(a).all(-1)
+                              & torch.isfinite(b).all(-1))
+                indices = exact_tail.reshape(-1).nonzero(as_tuple=True)[0]
+                if indices.numel():
+                    # Bound integer workspace even for arbitrary history
+                    # length. Expand only views before gathering rows.
+                    aa = a.expand_as(products).reshape(-1, 3)
+                    bb = b.expand_as(products).reshape(-1, 3)
+                    tt = tail.expand_as(products).reshape(-1, 3)
+                    flat = recovered.reshape(-1).clone()
+                    for ids in indices.split(4096):
+                        av = aa.index_select(0, ids)
+                        bv = bb.index_select(0, ids)
+                        tv = tt.index_select(0, ids)
+                        exact = _exact_six_product_sum(
+                            torch.cat((av, av), dim=-1),
+                            torch.cat((bv, tv), dim=-1))
+                        flat.index_copy_(0, ids, exact)
+                    recovered = flat.reshape_as(recovered)
+                near = near | exact_tail
             recovered = torch.where(wide_exact, wide_value, recovered)
             recovered = torch.where(wide_residual, pair_physical, recovered)
             selected = near | wide_exact | wide_residual

@@ -1040,6 +1040,172 @@ class TestDecoderMath(unittest.TestCase):
                 self.assertEqual(gp[:, 9:].count_nonzero().item(), 0)
                 self.assertEqual(gc[:, 9:].count_nonzero().item(), 0)
 
+    def test_wide_center_tail_joint_projection(self):
+        # Stored finite operands: the original mixed-sign high-word dot
+        # is finite, but the main and center-tail products cannot all be
+        # represented in the bounded shared mantissa units.
+        from itertools import permutations
+        from rgformer._fp32_words import _exact_six_product_sum
+
+        tiny = 2.**-100
+        unit = 2.**-149
+        rows = [
+            ([1., 1., 0.], [1., -1., 0.], [0., -tiny, 0.]),
+            ([1., 1., tiny], [1., -1., 1.], [0., -tiny, 0.]),
+            ([1., 1., tiny], [1., -1., 1.], [0., -tiny/2, 0.]),
+            ([1., 1., tiny], [1., -1., 1.], [0., -2*tiny, 0.]),
+            # Same rounded leading product, different exact tails;
+            # the extra center tail cancels the main residual exactly.
+            ([1.+2.**-23, 1., tiny], [1.-2.**-23, -1., 1.],
+             [0., 2.**-46, 0.]),
+            # Gradual underflow, final tie at half of one subnormal.
+            ([1., 1., .5], [1., -1., 0.], [0., unit, unit]),
+            ([1., 1., .5], [1., -1., 0.], [0., 0., unit]),
+            # Ordinary/bounded joint and no-tail lanes in the same batch.
+            ([.75, .5, .25], [1., -1., 1.], [0., 0., 0.]),
+            ([1., 1., 0.], [1., -1., 0.], [0., 2.**-25, 0.]),
+            ([1., 1., tiny], [1., -1., 1.], [0., 0., 0.]),
+        ]
+        permuted = [(tuple(a[i] for i in p),
+                     tuple(sign*b[i] for i in p),
+                     tuple(sign*t[i] for i in p))
+                    for a,b,t in rows for p in permutations(range(3))
+                    for sign in (-1., 1.)]
+        a = torch.tensor([x[0] for x in permuted])
+        b = torch.tensor([x[1] for x in permuted])
+        tail = torch.tensor([x[2] for x in permuted])
+        expected = torch.tensor([float(sum(Fraction(x)*(Fraction(y)+Fraction(z))
+                                           for x,y,z in zip(u,v,w)))
+                                 for u,v,w in zip(a.tolist(),b.tolist(),tail.tolist())])
+        # Direct integer rounding: a low product above a halfway point
+        # must change the result even if double rounding through FP64
+        # would hide it. Check normal and minimum-normal/subnormal ties.
+        ex_a = torch.tensor([[1., 1., 1., 0., 0., 0.],
+                             [1., 1., 1., 0., 0., 0.],
+                             [2.**-126, unit, unit, 0., 0., 0.],
+                             [unit, unit, 0., 0., 0., 0.],
+                             [torch.finfo(torch.float32).max, 1., 0., 0., 0., 0.],
+                             [torch.finfo(torch.float32).max, 1., 0., 0., 0., 0.]])
+        ex_b = torch.tensor([[1., 2.**-24, tiny, 0., 0., 0.],
+                             [1., 2.**-24, -tiny, 0., 0., 0.],
+                             [1., -.5, -2.**-100, 0., 0., 0.],
+                             [.5, 1., 0., 0., 0., 0.],
+                             [1., 2.**103, 0., 0., 0., 0.],
+                             [1., -(2.**103), 0., 0., 0., 0.]])
+        want_bits = torch.tensor([0x3f800001, 0x3f800000, 0x007fffff,
+                                  2, 0x7f800000, 0x7f7ffffe], dtype=torch.int32)
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for device in devices:
+            with self.subTest(device=device):
+                got = _exact_six_product_sum(ex_a.to(device), ex_b.to(device))
+                torch.testing.assert_close(got.cpu().view(torch.int32), want_bits,
+                                           rtol=0, atol=0)
+                # Subnormal inputs on FTZ devices remain a target-specific
+                # numeric boundary for the existing floating candidate
+                # detector. The integer helper above tests stored bits.
+                valid = torch.ones(len(a), dtype=torch.bool)
+                if device == "cuda":
+                    valid = tail.abs().ne(unit).all(-1)
+                av = a[valid].to(device).requires_grad_()
+                bv = b[valid].to(device).requires_grad_()
+                tv = tail[valid].to(device)
+                exp = expected[valid].to(device)
+                for bf16 in (False, True):
+                    if device == "cuda" and bf16 and not torch.cuda.is_bf16_supported():
+                        continue
+                    with torch.autocast(device, dtype=torch.bfloat16, enabled=bf16):
+                        got = spatial_dot3(av, bv, right_tail=tv)
+                    torch.testing.assert_close(got, exp, rtol=0, atol=0)
+                    ga, gb = torch.autograd.grad(got.abs().sum(), (av,bv))
+                    torch.testing.assert_close(ga, exp.sign()[:,None]*bv.detach(),
+                                               rtol=0, atol=0)
+                    torch.testing.assert_close(gb, exp.sign()[:,None]*av.detach(),
+                                               rtol=0, atol=0)
+
+    def test_wide_center_tail_in_actual_incremental_relation_bias(self):
+        # Actual BOS and two ADDs using a 6D rotation with equal nonzero
+        # x/y normal components. Both stored centers have ordinary
+        # coordinates; the subtraction loses a much smaller displacement.
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for device in devices:
+            for replay in (False, True):
+                if device == "cuda" and replay and not torch.cuda.is_bf16_supported():
+                    continue
+                with self.subTest(device=device, checkpoint=replay):
+                    cfg = deepcopy(self.cfg["model"])
+                    cfg["decoder"]["layers"] = 1
+                    cfg["decoder"]["relation_bias"]["enabled"] = True
+                    cfg["decoder"]["relation_bias"]["hidden_dims"] = []
+                    decoder = Decoder(cfg).to(device).eval()
+                    relation = decoder.layers[0].self_attention.relation
+                    with torch.no_grad():
+                        relation.last.weight.zero_()
+                        relation.last.bias.zero_()
+                        relation.last.weight[0, 5] = 1.
+                        relation.last.weight[1, 6] = 1.
+                    raw6 = torch.tensor([[1.,-1.,0.,0.,0.,-1.],
+                                         [1.,-1.,0.,0.,0.,-1.]], device=device)
+                    prior_center = torch.tensor([[1.,-1.,0.],[-1.,1.,0.]], device=device)
+                    latest_center = torch.tensor([[0.,2.**-100,0.],
+                                                  [0.,-2.**-100,0.]], device=device)
+                    prior_raw = torch.cat((prior_center,raw6,torch.ones(2,3,device=device)),
+                                          -1).requires_grad_()
+                    latest_raw = torch.cat((latest_center,raw6,torch.ones(2,3,device=device)),
+                                           -1).requires_grad_()
+                    prior = parameterize_plate(prior_raw,1e-6)
+                    current = parameterize_plate(latest_raw,1e-6)
+                    n = current.rotation[...,2]
+                    signed = torch.tensor([
+                        float(sum(Fraction(a)*(Fraction(b)-Fraction(c))
+                                  for a,b,c in zip(u,v,w)))
+                        for u,v,w in zip(n.detach().cpu().tolist(),
+                                         prior_center.cpu().tolist(),
+                                         latest_center.cpu().tolist())], device=device)
+                    delta = prior_center - latest_center
+                    self.assertTrue((signed != 0).all())
+                    self.assertTrue(((n.detach()*delta).sum(-1) == 0).all())
+                    sign = signed.sign()[:,None]
+                    want_prior = torch.autograd.grad(
+                        prior.rotation[...,2], prior_raw, grad_outputs=sign*delta,
+                        retain_graph=True)[0]
+                    want_latest = torch.autograd.grad(
+                        n, latest_raw, grad_outputs=sign*delta,
+                        retain_graph=True)[0]
+                    captured = []
+                    with torch.autocast(device, dtype=torch.bfloat16, enabled=replay):
+                        memory = decoder.prepare_memory(banks(cfg,device=device))
+                        state = decoder.init_decode_state(memory)
+                        _,state = decoder(memory,state,None,query_chunk=1,
+                                          use_checkpoint=replay)
+                        _,state = decoder(memory,state,prior,query_chunk=1,
+                                          use_checkpoint=replay)
+                        hook = relation.register_forward_hook(
+                            lambda module,args,value: captured.append(value))
+                        try:
+                            output,state = decoder(memory,state,current,query_chunk=1,
+                                                   use_checkpoint=replay)
+                        finally:
+                            hook.remove()
+                    self.assertEqual(state.next_index,3)
+                    self.assertEqual(state.layers[0].key.shape[-2],3)
+                    self.assertTrue(torch.isfinite(output).all())
+                    self.assertEqual(len(captured),1)
+                    bias = captured[0][:,0,:2]
+                    torch.testing.assert_close(bias,signed.abs()[:,None].expand(-1,2),
+                                               rtol=0,atol=0)
+                    gp,gc = torch.autograd.grad(bias.sum(),(prior_raw,latest_raw))
+                    center_grad = 2*sign*n.detach()
+                    torch.testing.assert_close(gp[:,:3],center_grad,rtol=0,atol=0)
+                    torch.testing.assert_close(gc[:,:3],-center_grad,rtol=0,atol=0)
+                    torch.testing.assert_close(gp[:,3:9],want_prior[:,3:9],
+                                               rtol=2e-6,atol=0)
+                    torch.testing.assert_close(gc[:,3:9],want_latest[:,3:9],
+                                               rtol=2e-6,atol=0)
+                    self.assertGreater(gp[:,3:9].abs().sum().item(),0.)
+                    self.assertGreater(gc[:,3:9].abs().sum().item(),0.)
+                    self.assertEqual(gp[:,9:].count_nonzero().item(),0)
+                    self.assertEqual(gc[:,9:].count_nonzero().item(),0)
+
     def test_relation_direction_and_direct_attention(self):
         c = torch.tensor([[[1.,2.,3.],[-2.,4.,5.],[0.,0.,0.]]],requires_grad=True)
         n = torch.tensor([[[1.,0.,0.],[0.,0.,1.],[0.,1.,0.]]],requires_grad=True)

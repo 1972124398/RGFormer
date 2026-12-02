@@ -1,6 +1,29 @@
-# RGFormer 施工证据 · v4.1.129 / EC-129
+# RGFormer 施工证据 · v4.1.130 / EC-130
 
-本文件是当前有效施工证据与关键历史实测的集中记录。EC-129 实际生产整改及验证如下，旧轮次关键实测与恢复基线继续作为历史证据。
+本文件是当前有效施工证据与关键历史实测的集中记录。EC-130 实际生产整改及验证如下，旧轮次关键实测与恢复基线继续作为历史证据。
+
+## EC-130 · Decoder 历史法向投影宽跨度中心差低字的联合精确归约
+
+基线 v4.1.129 / Git `28e664f2a252390728b7b028bf333ca6107af4ed`。输入 ZIP SHA256 `75c98ba17e92d8d079a19393ee383ef05fba40ef9cd30a5782946a7b7e81b2b6`。依据 DESIGN §4.2 和 §8.3；本轮仅一项生产功能整改，不改变模型结构、正式技术/数据/整体施工规范、配置、训练损失、匹配或生成语义。
+
+### 已复现生产缺陷
+
+实际 `rotation_6d_to_matrix([1,-1,0,0,0,-1])` 的法向两非零分量相等（约0.70710677）；历史中心 `[1,-1,0]` 与当前中心 `[0,2**-100,0]` 的 FP32 差高字 `[1,-1,0]`，第二分量低字 `-2**-100`。高字法向投影精确互抵，但低字与法向的非零乘积超出 EC-127 安全共同单位跨度。EC-129 的独立宽跨度恢复又明确禁止有效中心低字。实际旧 `history_relations` 两条法向距离均为0，中心 VJP 为全零。独立 Fraction 对存储 FP32 法向及原存储中心的精确投影为约 -5.578088859482432e-31。新实际关系两条法向距离均恢复为该绝对值，二者合计的中心 VJP 为 `[[-1.4142135,-1.4142135,0],[1.4142135,1.4142135,0]]`（显示近似）；实际两头关系 MLP 的中心及旋转 VJP 恢复。
+
+### 生产实现
+
+- `rgformer/_fp32_words.py` 增加内部 `_exact_six_product_sum`，仅针对有限存储 FP32 的最多六项乘积。按位读取 24 位 significand、符号和有效指数；以 2**-298 为整数单位，用19个 radix-2**30 limb 累积。每项拆成最多三个有界 radix digit；int64 scatter 和逐 limb 进位不溢出。整数符号、最高位、guard/sticky/tie-even 决定一次 FP32 位模式写回；包含正常、次正规、零及实际溢出舍入，不依赖 FP64 设备运算、CPU 几何运算或新的持久状态。
+- `rgformer/geometry.py::spatial_dot3`：仅原 `finite_mixed` 近抵消候选中、有实际中心低字贡献、操作数及低字有限且原有界联合归约不可用的行触发精确六项联合归约。高字和尾字按同一精确物理单位相加后再舍入，避免先舍弃远小项再发生主项抵消。候选压缩后每块最多4096行；原普通点积、EC-127 有界联合、EC-128/129 无有效尾字宽跨度恢复不变。前向数值选择在 no_grad，沿用原 live 双线性 VJP 及 abs 符号；不把整数状态纳入 autograd、不 detach 原历史。
+- 范围：仅修复上述候选，非候选（包括原乘积或原和非有限、不能被原浮点候选识别的极端 FTZ 行）保留旧边界；不宣称所有几何或梯度均正确舍入。原 VJP 语义仍使用原 live FP32 高字。`nonzero` 对传入 right_tail 的路径可能引入 CUDA host-device 同步，即使没有候选；稀有候选的整数 scatter/carry 与索引缓冲的实际资源和长历史耗时尚未测量，不宣称加速或实际学习增益。
+
+### 实际功能证据
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5，CPU 两线程，CUDA unavailable。
+- 新增 `tests.incremental_decoder.TestDecoderMath.test_wide_center_tail_joint_projection` 与 `test_wide_center_tail_in_actual_incremental_relation_bias`。两项首次定向回归均通过（0.953秒），覆盖符号、轴置换、主/尾联合真零、非零残差、次正规及舍入中点、普通/原有界/无尾字路径、原双线性 VJP、实际 BOS/两次 ADD 的两头 MLP 及 FP32/CPU BF16 checkpoint、中心和旋转 VJP。
+- 独立诊断：固定种子1500组有限 FP32 六乘积（前500组含刻意互抵）对照 Python Fraction，并以精确有理数距离选择 nearest-even FP32 位模式；另5个边界算例；均0不一致。此为本轮实际运行的局部数学证据，不代表 CUDA 或任意输入的整体模型验收。
+- 直接相关15项 unittest 全部通过（11.435秒，0失败/错误、0跳过），涵盖新增2项、既有 EC-73/127/128/129 历史投影/实际偏置、历史池化、固定 K/V 跨步梯度及完整序列关系 checkpoint、skip 路径。未重跑完整 incremental_decoder、set_supervision、generation、test_core 或实际训练。运行宿主 Python 启动时有与项目无关的 spreadsheet runtime warmup 警告，unittest 实际退出码0。
+- 目标 Windows/CUDA、真实工业学习/正常 EOS、默认容量、全部旧待验集中于 DEFERRED_VALIDATION.md。v4.1.111 历史学习证据原样保留，非本轮重新训练。
+
 
 ## EC-129 · Decoder 历史法向投影宽指数下不等乘积尾字恢复
 

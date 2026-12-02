@@ -1,10 +1,10 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.129 / EC-129。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.130 / EC-130。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-本轮仅新增 EC-128 的 CPU 定向及相关回归证据，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
+本轮仅新增 EC-130 的 CPU 定向及相关回归证据，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -772,3 +772,10 @@ py -3.11 diagnose.py infer --checkpoint model.pt --input scan.txt --timeout-seco
 - 当前 Linux CPU 最终7项定向测试全部通过（新增2项）；完整 `tests.incremental_decoder` 子进程40秒超时，未完成。目标 Windows/Python3.11/CUDA BF16 统一执行 `py -3.11 -m unittest -v tests.incremental_decoder tests.set_supervision tests.generation`，重点核对 `test_wide_history_projection_recovers_unequal_product_tails` 和 `test_wide_unequal_product_tails_in_actual_incremental_relation_bias`。实际设备存储法向/中心作为独立高精度参考，检查主导高字相等而尾字不同、相邻指数、轴置换、符号、宽尺度、精确互抵第三项及 EC-127 有效低字隔离、双线性 VJP、真实关系偏置、跨步梯度和 checkpoint。
 - DESIGN §4.2/§8.3：有限异号近抵消、恰一项超跨度、两主导高字互抵且无有效中心差低字，恢复严格大于 FP32 最低正规值的有限不等尾字和。非等高字、宽跨度有效中心低字、次正规/最低正规边界、不可表示、真实 FTZ、普通梯度舍入仍走原边界。
 - 目标默认容量和长历史实测新增掩码、低字和及物理单位恢复的前向/完整反向/重算耗时、临时显存和真实触发率。本轮未测资源，不承诺速度或学习改善。按 README §7 / DESIGN §11.2 集中执行全量 test_core、真实工业学习及正常 EOS、默认容量、真实 TensorBoard/第三方 PLY、EC-113 联合回归及全部此前有效待验。历史 v4.1.111 学习证据保持，无需用户本轮独立验证。
+
+
+## EC-130 · Decoder 历史法向投影宽跨度中心差低字的联合精确归约
+
+- Linux CPU 新增2项及直接相关15项回归均通过；未执行完整 incremental_decoder、set_supervision、generation、test_core 或实际训练。目标 Windows/Python3.11/CUDA 统一运行 `py -3.11 -m unittest -v tests.incremental_decoder tests.set_supervision tests.generation`；重点 `test_wide_center_tail_joint_projection` 与 `test_wide_center_tail_in_actual_incremental_relation_bias`，检查实际存储法向、中心差低字、六项联合真零/非零、符号与轴置换、整数位模式、FP32/BF16 checkpoint、真实关系偏置及完整跨步梯度。
+- CUDA 验证 int64 bitcast、scatter_add_、位移/进位及舍入边界；原浮点候选检测的 FTZ、次正规中心差/输出、设备实际梯度及溢出边界仍待实测。仅原有限异号且有效中心低字无法用原有界联合补偿的候选使用精确归约，不覆盖其他非候选。
+- 目标默认容量/长历史实际测量新增 `nonzero` 同步（包括空候选）、候选率、最多4096行的局部整数归约及完整索引缓冲、scatter/carry 开销、显存与 checkpoint 重算；未承诺加速、显存收益或学习改善。全部此前待验与 P5 按 DESIGN §11.2 统一完成，无需本轮用户分散验证。

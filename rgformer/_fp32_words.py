@@ -61,3 +61,108 @@ def sum_words(high, low):
             l = torch.cat((l, low[..., -1:]), dim=-1)
         high, low = h, l
     return high.squeeze(-1), low.squeeze(-1)
+
+
+@torch.no_grad()
+def _exact_six_product_sum(left: torch.Tensor, right: torch.Tensor) -> torch.Tensor:
+    """Round a finite, stored-FP32 dot of at most six terms exactly once.
+
+    Internal exceptional-path helper. Inputs are equal-shaped contiguous
+    rows [R,T], 1 <= T <= 6, on one device, with finite FP32 entries.
+    Use integer significands only for the rounding calculation; no FP64
+    device operations, CPU geometry conversion, or differentiable state.
+
+    A finite FP32 value is signed M * 2**(E-150), with E=1 for a
+    subnormal and E in [1,254] otherwise. Each exact product is therefore
+    a signed <=48-bit integer in units of 2**-298, shifted by E_a+E_b-2.
+    Six such products fit in 19 radix-2**30 limbs (570 bits). Splitting
+    each shifted product into at most three radix digits bounds every
+    scatter sum by 6*(2**30-1), well within signed int64.
+    """
+    radix_bits = 30
+    radix = 1 << radix_bits
+    mask = radix - 1
+    count = 19
+
+    def unpack(x):
+        bits = x.contiguous().view(torch.int32).to(torch.int64)
+        exponent = (bits >> 23) & 255
+        significand = (bits & ((1 << 23) - 1)) | ((exponent != 0).to(torch.int64) << 23)
+        return significand, exponent.clamp_min(1), bits < 0
+
+    ma, ea, sa = unpack(left)
+    mb, eb, sb = unpack(right)
+    product = ma * mb
+    shift = ea + eb - 2
+    index = shift // radix_bits
+    offset = shift % radix_bits
+    lo = (product & mask) << offset
+    hi = (product >> radix_bits) << offset
+    # The low and high parts in the middle digit occupy disjoint bits.
+    d0 = lo & mask
+    d1 = (lo >> radix_bits) | (hi & mask)
+    d2 = hi >> radix_bits
+    sign = torch.where(sa ^ sb, -1, 1)
+    digits = torch.zeros((left.shape[0], count), dtype=torch.int64, device=left.device)
+    digits.scatter_add_(1, torch.cat((index, index + 1, index + 2), dim=-1),
+                        torch.cat((d0 * sign, d1 * sign, d2 * sign), dim=-1))
+
+    # Canonical signed radix representation. Arithmetic right shift is
+    # floor division, including for negative digits. The extra high bits
+    # ensure the final carry is exactly 0 (nonnegative) or -1 (negative).
+    carry = torch.zeros_like(digits[:, 0])
+    canonical = []
+    for limb in digits.unbind(-1):
+        total = limb + carry
+        canonical.append(total & mask)
+        carry = total >> radix_bits
+    digits = torch.stack(canonical, dim=-1)
+    negative = carry < 0
+    positions = torch.arange(count, dtype=torch.int64, device=left.device)
+    # Magnitude of a negative two's-complement number: below the first
+    # nonzero limb the digits remain zero, at it take radix-digit, above
+    # it take radix-1-digit. No second sequential carry chain is needed.
+    first = torch.where(digits != 0, positions, count).amin(-1, keepdim=True)
+    neg_digits = torch.where(positions < first, 0,
+                             torch.where(positions == first, radix - digits, mask - digits))
+    magnitude = torch.where(negative[:, None], neg_digits, digits)
+
+    # Locate the leading bit with integer operations; converting a limb
+    # to float would mislocate a value just below a power of two.
+    top = torch.where(magnitude != 0, positions, 0).amax(-1)
+    leading = magnitude.gather(1, top[:, None]).squeeze(-1)
+    bit = torch.zeros_like(top)
+    for step in (16, 8, 4, 2, 1):
+        advance = torch.where(leading >= (1 << step), step, 0)
+        leading = leading >> advance
+        bit = bit + advance
+    highest = top * radix_bits + bit
+
+    # For a normal FP32 output retain 24 significant bits. For a
+    # subnormal retain integer multiples of 2**-149 (= bit 149 in our
+    # units). This performs one direct rounding even at the normal /
+    # subnormal boundary; no floating intermediate can double-round it.
+    cut = (highest - 23).clamp_min(149)
+    k, offset = cut // radix_bits, cut % radix_bits
+    q = ((magnitude.gather(1, k[:, None]).squeeze(-1) >> offset)
+         | (magnitude.gather(1, (k + 1)[:, None]).squeeze(-1) << (radix_bits - offset)))
+    q = q & ((1 << 24) - 1)
+    guard_pos = cut - 1
+    gk, go = guard_pos // radix_bits, guard_pos % radix_bits
+    guard_limb = magnitude.gather(1, gk[:, None]).squeeze(-1)
+    guard = ((guard_limb >> go) & 1) != 0
+    sticky = ((magnitude != 0) & (positions < gk[:, None])).any(-1)
+    sticky = sticky | ((guard_limb & ((1 << go) - 1)) != 0)
+    q = q + (guard & (sticky | ((q & 1) != 0))).to(torch.int64)
+
+    normal = highest >= 172
+    rounded_up = q == (1 << 24)
+    exponent = highest - 171 + rounded_up.to(torch.int64)
+    significand = torch.where(rounded_up, q >> 1, q)
+    normal_bits = ((exponent.clamp(1, 255) << 23)
+                   | (significand & ((1 << 23) - 1)))
+    normal_bits = torch.where(exponent >= 255, 255 << 23, normal_bits)
+    # q == 2**23 on the subnormal path is exactly the minimum normal.
+    result = torch.where(normal, normal_bits, q)
+    result = result | (negative.to(torch.int64) << 31)
+    return result.to(torch.int32).view(torch.float32)

@@ -1,14 +1,14 @@
-RGFormer v4.1.129 / EC-129 · 施工交付记录
+RGFormer v4.1.130 / EC-130 · 施工交付记录
 
-输入包：014-90f95e5f-50f7-435a-995b-d49a7b5afc86-RGFormer_Construction_128_v4.1.128.zip
-输入 SHA256：5dafc361f9faf6d9afa1ba552dace45405d8b0433725eb7d886c1b6c032fc507
-输入 Git HEAD：28d8fbddb0d85cc739d3770769b2d32e836bc72c
-本轮：Decoder 历史法向投影宽指数下不等乘积尾字恢复。
-正式技术/数据/施工规范、模型参数、训练目标、评价及配置保持不变；工程版本递增为4.1.129。
-真实 6D 法向、历史中心差实际两条法向距离 0→2.665600717932648e-8，恢复中心/旋转 VJP。
+输入包：015-e023019e-1a4c-4083-9e16-b411926a136a-RGFormer_Construction_129_v4.1.129.zip
+输入 SHA256：75c98ba17e92d8d079a19393ee383ef05fba40ef9cd30a5782946a7b7e81b2b6
+输入 Git HEAD：28e664f2a252390728b7b028bf333ca6107af4ed
+本轮：Decoder 历史法向投影宽跨度中心差低字联合精确归约。
+正式技术/数据/施工规范、模型参数、训练目标、评价及配置保持不变；工程版本递增为4.1.130。
+实际两条法向距离 0→5.578088859482432e-31，恢复中心/旋转 VJP。
 Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5，CUDA available=False。
-最终7项定向通过（新增2项），0失败/错误，1.661秒。首次样例构造错误已修正；完整 incremental_decoder 回归触及40秒子进程时限未完成。未重跑 set_supervision、generation、test_core。
-目标 Windows/CUDA、真实工业数据/正常EOS、默认容量、第三方 PLY、EC-113未完成联合回归等累计待验保持。
-仅修复恰一项超跨度且主导高字互抵、无有效低字贡献、非零严格正规残差的行；其他宽跨度和真实FTZ等边界保留。
-未测长历史资源及真实学习效果。v4.1.111历史学习证据原样保留于ZIP外层MD/JSON，非本轮重跑。
-功能实测及文件摘要见 CONSTRUCTION_REPORT.md、SHA256SUMS.txt。
+新增2项、直接相关15项定向通过（11.435秒，0失败/错误、0跳过）；1500组独立有理数位模式及另5组边界对照无不一致。
+未重跑完整 incremental_decoder、set_supervision、generation、test_core、实际训练或目标设备验收。
+仅原有限混合候选且有效中心低字无法使用有界联合补偿的行使用整数归约；其余原路径保持。
+候选 nonzero CUDA 同步、整数工作区、FTZ 与实际长历史资源待验；全部旧待验保留。v4.1.111 历史学习证据原样保留。
+详细功能证据与边界见 CONSTRUCTION_REPORT.md、DEFERRED_VALIDATION.md。
