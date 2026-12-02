@@ -1,12 +1,18 @@
-# RGFormer 工程 v4.1.213 · 技术 v4.1.1 / 数据 v1.1.1 / 施工 v3.1
+# RGFormer 工程 v4.1.214 · 技术 v4.1.1 / 数据 v1.1.1 / 施工 v3.1
 
-**当前状态：EC-213 源码施工交付候选。** 原整体方案阶段 A–C 的数据、网络、监督、训练、评价、权重、统一生成、导出及诊断链路已接通，EC-21 至 EC-213 的数值与工程整改均保留于当前源码和测试。小容量 CPU 功能已联调；目标 Windows/Python 3.11/CUDA BF16、真实 TensorBoard、第三方 PLY 读回、真实数据学习、正常 EOS 与默认容量性能尚未完整验收。本包不是已训练模型产品，不含真实工业数据库或预训练权重。
+**当前状态：EC-214 源码施工交付候选。** 原整体方案阶段 A–C 的数据、网络、监督、训练、评价、权重、统一生成、导出及诊断链路已接通，EC-21 至 EC-214 的数值与工程整改均保留于当前源码和测试。小容量 CPU 功能已联调；目标 Windows/Python 3.11/CUDA BF16、真实 TensorBoard、第三方 PLY 读回、真实数据学习、正常 EOS 与默认容量性能尚未完整验收。本包不是已训练模型产品，不含真实工业数据库或预训练权重。
 
-本包在 v4.1.212 / EC-212 基线上完成 EC-213，工程版本递增为 v4.1.213；技术、数据、整体施工规范和配置保持不变。以 `RGFormer_CONSTRUCTION_PLAN_ONE_PASS_v3.1.md` 为正式施工方案；继续施工以 `AGENTS.md`、当前源码、`CONSTRUCTION_CHECKLIST.md` 和 `DEFERRED_VALIDATION.md` 为准。用户仍按实际需要逐轮推进，交付完整 ZIP。
+本包在 v4.1.213 / EC-213 基线上完成 EC-214，工程版本递增为 v4.1.214；技术、数据、整体施工规范和配置保持不变。以 `RGFormer_CONSTRUCTION_PLAN_ONE_PASS_v3.1.md` 为正式施工方案；继续施工以 `AGENTS.md`、当前源码、`CONSTRUCTION_CHECKLIST.md` 和 `DEFERRED_VALIDATION.md` 为准。用户仍按实际需要逐轮推进，交付完整 ZIP。
 
-本地 Git main 延续上一精简包的 Git 基线，本次追加 EC-213 共享 LayerNorm 保护行 affine JVP 物理范围恢复提交，不恢复精简前的旧施工提交、reflog 或历史对象。原 EC-91 Git HEAD 为 `2e4a9c4712c9e384c9180202eaf8b500a85c6a07`；原始 ZIP 是完整历史备份。已存在远端历史时不得用此整理版强制覆盖，详见 `GITHUB_SETUP.md`。
+本地 Git main 延续上一精简包的 Git 基线，本次追加 EC-214 共享 FP32 Softmax 与加权特征融合的稳定局部 JVP提交，不恢复精简前的旧施工提交、reflog 或历史对象。原 EC-91 Git HEAD 为 `2e4a9c4712c9e384c9180202eaf8b500a85c6a07`；原始 ZIP 是完整历史备份。已存在远端历史时不得用此整理版强制覆盖，详见 `GITHUB_SETUP.md`。
 
-EC-213 自主选择 EC-212 明确保留的 affine 局部 JVP 后乘范围缺陷。`rgformer/components.py::_layer_norm_post_affine` 在已选保护行的无 affine 裸导数非有限或非正规时，分离有限实际存储 numerator、denominator 与输出学习权重的正常二进制工作单位，组合整数指数后回写物理值。保持 JVP=weight*J(x)*dx 的正确权重位置，不将其误写为 VJP 的 J(x)*(weight*dx)。常值行复用 EC-211/212 有界整数中心化恢复器，将每通道输出权重的存储 mantissa/指数并入末端物理回写，包括混合宽指数中心化及局部非有限权重的原传播；径向恢复在裸物理和不正常时对横向与 epsilon 径向分量分别作输出权重范围保护。保留原生普通行、前向、训练 VJP、学习 affine 参数 VJP、参数切向和 bias 切向的原解析规则、配置、模型数学、权重 schema。未新增 FP64 生产设备算子或持久状态。仅 affine JVP 增加计算，复用原有候选 nonzero。
+EC-214 自主选择 EC-213 已记录的 Observation Memory 前向自动微分阻塞。基线 v4.1.213 在带反向图的实际 `fp32_softmax` 和 `fp32_weighted_sum` 上分别触发 `NotImplementedError`（未实现 `jvp`）。`rgformer/components.py` 抽取 `_softmax_jacobian_action`，使原 VJP 与新增 JVP 共用同一个对称 Softmax 雅可比动作，保持原生 FP32 概率、中心化、宽范围、微小竞争、整数残差及选中值写回规则；补齐原生支持的标量轴行为。加权特征聚合新增 `_weighted_sum_direction`，按 `sum_k(dw_k*m_k+w_k*dm_k)` 实现双线性 JVP：单方向复用原精确异常归约，双方向对实际存储的两个因子对联合选择并复用有界整数分块累加，避免分别舍入、提前溢出或半次正规乘积丢失。不物化未传入的方向，保留静态插值权重语义；真实非有限因子沿原表达式传播。两个包装器识别实际 dual，故无反向图或 no_grad 时也能正确执行局部 JVP；无 dual 的普通前向、已有训练反向及 checkpoint VJP、模型结构、数学、正式配置和权重 schema 均不变。没有新增 FP64 生产设备算子、持久状态或新参数。
+
+实际 Linux / Python 3.13.5 / PyTorch 2.10.0+cpu、Torch CPU 线程2：新增3项功能测试与19项直接相关旧回归同次全部通过（22项，7.397秒，0失败、0错误、0跳过，退出码0）。基线 `[0,-40]` Softmax 在切向 `[1,-1]` 时异常，现恢复交替约 ±8.4967e-18；联合加权 JVP 的两个有限因子乘积可单独超 FP32，实际例 `w=[.5,.5]`、`dw=[2**40,-2**40]`、`m=[[2**100,2**60],[2**100,2**60]]`、`dm=[[1,-2],[1,-4]]` 的真实结果 `[1,-3]` 已逐值恢复。两项各为半个最小次正规数的乘积联合恢复正负最小次正规 FP32 存储字。覆盖非末轴、非连续布局、实际 FP32/BF16 Softmax、零权重、空轴、真非有限、no_grad、live 混合导数及真实双 bank。真实 `ObservationMemory` 测试从编码器特征银行注入 dual，经实际采样、两点插值、缺失层 mask、饱和学习融合、独立粗投影、可选 output LayerNorm 得到实际细粗输出；有 NaN padding 与全空样本，CPU FP32/BF16 对独立 FP64 公式通过，普通训练反向也保持有限。该测试使用合法 `fusion_hidden_dims=[]`、`use_checkpoint=False`。首次22项回归有1项旧测试导入基线已不存在的 `_ExactSoftmaxGradient`，将其改为现行 `_SelectedGradientValues` 后，原 Fraction 参考、分块与 AD 断言全部保留且通过。原有 Encoder、双记忆、增量 Decoder BF16 训练回归及 checkpoint 回归通过。解释器无关的 spreadsheet runtime warmup 警告和 Torch JIT 弃用警告不影响最终 unittest 退出码。
+
+本轮范围为两个共享显式 FP32 算子的 `torch.autograd.forward_ad` 局部 JVP 与合法线性 fusion 的真实 Observation Memory 特征方向；不宣称正式默认 `fusion_hidden_dims=[128]` / GELU 或整网任意配置已经支持 forward AD。现行 `_LearnedGELU` 等自定义激活、池化及其他算子尚缺局部 JVP，默认隐藏激活路径及更完整 forward AD 需后续按真实缺陷处理；不宣称 `torch.func.jvp`、vmap、坐标/采样索引微分或非重入 checkpoint 的 forward AD 支持。双方向候选沿用共享归约的全微小存储因子与32×FP32 epsilon 相对抵消/非有限中间结果判据；仅入选实际存储因子的一次精确舍入，不是全域精度保证，原 Softmax 的存储概率和各候选边界均沿用，上游 BF16/FTZ 已丢失位、未选残差、任意高阶极端数值、真实最终超范围均不作有限化。新增 JVP 的两个乘积银行、候选索引、65536项分块整数恢复的工作量和可能的 CUDA nonzero 主机同步待实测；分块预算非全局内存上限。无 dual 普通路径增加公开 dual 状态检查的 Python 开销，未宣称加速。目标 Windows/Python3.11/CUDA BF16、FTZ、存储字、设备整数累加、正式容量 allocator 峰值与长序列吞吐、真实工业数据学习集中待验。未重跑全量 test_core/CLI、完整训练、真实 TensorBoard、第三方 PLY、正常 EOS/P5；EC-01 至 EC-213 的全部历史有效待验（含 EC-200 未完成扩展28项回归）保留。EC-213 中 Softmax/加权聚合未实现 jvp 的阻塞由本轮在上述范围内解除，其他历史边界不取消；不要求用户逐轮分散验证。
+
+历史 EC-213（保留）：EC-213 自主选择 EC-212 明确保留的 affine 局部 JVP 后乘范围缺陷。`rgformer/components.py::_layer_norm_post_affine` 在已选保护行的无 affine 裸导数非有限或非正规时，分离有限实际存储 numerator、denominator 与输出学习权重的正常二进制工作单位，组合整数指数后回写物理值。保持 JVP=weight*J(x)*dx 的正确权重位置，不将其误写为 VJP 的 J(x)*(weight*dx)。常值行复用 EC-211/212 有界整数中心化恢复器，将每通道输出权重的存储 mantissa/指数并入末端物理回写，包括混合宽指数中心化及局部非有限权重的原传播；径向恢复在裸物理和不正常时对横向与 epsilon 径向分量分别作输出权重范围保护。保留原生普通行、前向、训练 VJP、学习 affine 参数 VJP、参数切向和 bias 切向的原解析规则、配置、模型数学、权重 schema。未新增 FP64 生产设备算子或持久状态。仅 affine JVP 增加计算，复用原有候选 nonzero。
 
 基线 v4.1.212 实测 x=[65536]*4、eps=1e-5、dx=[2**125,-2**125,2**125,-2**125]、w=[2**-80]*4 的实际 LayerNorm 局部 forward AD 返回交替 Inf；新版使用等幅正/负及零输出权重的定向反例，恢复前两通道 +1.1126275989045248e16，第三通道真实零，第四通道 w=1 的真实最终 -Inf；独立 Decimal 220位公式前两通道转 FP32 为 +1.1126274915303424e16。另实测非恒值 x=[1e20,-1e20,1e20,-1e20]、dx=[2**-125,2**-125,-2**-125,-2**-125]、w=[2**120]*4 修复后横向幅度 3.124999900829758e-22，与独立参考相同；相同 x、dx=[1,-1,1,-1] 的 epsilon 径向幅度 1.329227947051076e-29，与独立参考相同。最终新增专项对二进制精确非恒值输入和实际 CPU BF16 同样通过。
 
@@ -460,4 +466,4 @@ JSONL 为完整事件记录；CSV/TensorBoard 不重新计算指标。训练更�
 4. 小规模学习链路确认后，再使用原默认容量、真实数据库和真实板数执行第4节独立性能诊断。先不启用 profiler 记录实际峰值/墙钟/数据等待，然后另开目录记录 SDPA 实际算子。单样本/少量样本、默认容量资源、正式随机训练按此顺序推进，不能用 CPU 时间推断目标 GPU。
 5. 最后正式训练及独立部署：在新 run 中使用指向实际快照的正式配置；保存 `events.jsonl`、CSV、TensorBoard events、模型来源、独立 `metrics.json` / `run.json`、必要预测与环境信息。真实失败时回传日志与可复现配置，按问题修复。无训练恢复功能，不覆盖已完成 run。
 
-有效待验要求集中在 DEFERRED_VALIDATION.md；关键历史实测及最新 EC-212 证据见 CONSTRUCTION_REPORT.md。完整历史详见原始 ZIP。正式配置未被调整为 CPU 或缩减容量；实际依赖版本与驱动兼容性在目标设备确认后记录。
+有效待验要求集中在 DEFERRED_VALIDATION.md；关键历史实测及最新 EC-214 证据见 CONSTRUCTION_REPORT.md。完整历史详见原始 ZIP。正式配置未被调整为 CPU 或缩减容量；实际依赖版本与驱动兼容性在目标设备确认后记录。

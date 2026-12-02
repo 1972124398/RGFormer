@@ -1,10 +1,10 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.213 / EC-213。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.214 / EC-214。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-本轮新增 EC-213 共享 LayerNorm 保护行 affine JVP 物理范围恢复及相关专项，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
+本轮新增 EC-214 共享 FP32 Softmax 与加权特征融合的稳定局部 JVP及相关专项，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -1384,3 +1384,20 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项实�
 - `tests.dual_memory.TestObservationMemory.test_post_affine_jvp_real_observation_output_norm`
 
 目标环境重点检查实际 CUDA FP32/BF16 输出导数、零权重、极端物理指数、真非有限隔离、次正规 FTZ、整数恢复和正式容量资源；整网 forward AD 的既有 Softmax 支持缺口另行整改或明确范围，非本轮完成项。其余24项直接相关回归入口见 CONSTRUCTION_REPORT.md；所有历史有效待验保持。
+
+
+## EC-214 · 共享 FP32 Softmax 与加权特征融合的稳定局部 JVP
+
+EC-214 自主选择 EC-213 已记录的 Observation Memory 前向自动微分阻塞。基线 v4.1.213 在带反向图的实际 `fp32_softmax` 和 `fp32_weighted_sum` 上分别触发 `NotImplementedError`（未实现 `jvp`）。`rgformer/components.py` 抽取 `_softmax_jacobian_action`，使原 VJP 与新增 JVP 共用同一个对称 Softmax 雅可比动作，保持原生 FP32 概率、中心化、宽范围、微小竞争、整数残差及选中值写回规则；补齐原生支持的标量轴行为。加权特征聚合新增 `_weighted_sum_direction`，按 `sum_k(dw_k*m_k+w_k*dm_k)` 实现双线性 JVP：单方向复用原精确异常归约，双方向对实际存储的两个因子对联合选择并复用有界整数分块累加，避免分别舍入、提前溢出或半次正规乘积丢失。不物化未传入的方向，保留静态插值权重语义；真实非有限因子沿原表达式传播。两个包装器识别实际 dual，故无反向图或 no_grad 时也能正确执行局部 JVP；无 dual 的普通前向、已有训练反向及 checkpoint VJP、模型结构、数学、正式配置和权重 schema 均不变。没有新增 FP64 生产设备算子、持久状态或新参数。
+
+实际 Linux / Python 3.13.5 / PyTorch 2.10.0+cpu、Torch CPU 线程2：新增3项功能测试与19项直接相关旧回归同次全部通过（22项，7.397秒，0失败、0错误、0跳过，退出码0）。基线 `[0,-40]` Softmax 在切向 `[1,-1]` 时异常，现恢复交替约 ±8.4967e-18；联合加权 JVP 的两个有限因子乘积可单独超 FP32，实际例 `w=[.5,.5]`、`dw=[2**40,-2**40]`、`m=[[2**100,2**60],[2**100,2**60]]`、`dm=[[1,-2],[1,-4]]` 的真实结果 `[1,-3]` 已逐值恢复。两项各为半个最小次正规数的乘积联合恢复正负最小次正规 FP32 存储字。覆盖非末轴、非连续布局、实际 FP32/BF16 Softmax、零权重、空轴、真非有限、no_grad、live 混合导数及真实双 bank。真实 `ObservationMemory` 测试从编码器特征银行注入 dual，经实际采样、两点插值、缺失层 mask、饱和学习融合、独立粗投影、可选 output LayerNorm 得到实际细粗输出；有 NaN padding 与全空样本，CPU FP32/BF16 对独立 FP64 公式通过，普通训练反向也保持有限。该测试使用合法 `fusion_hidden_dims=[]`、`use_checkpoint=False`。首次22项回归有1项旧测试导入基线已不存在的 `_ExactSoftmaxGradient`，将其改为现行 `_SelectedGradientValues` 后，原 Fraction 参考、分块与 AD 断言全部保留且通过。原有 Encoder、双记忆、增量 Decoder BF16 训练回归及 checkpoint 回归通过。解释器无关的 spreadsheet runtime warmup 警告和 Torch JIT 弃用警告不影响最终 unittest 退出码。
+
+本轮范围为两个共享显式 FP32 算子的 `torch.autograd.forward_ad` 局部 JVP 与合法线性 fusion 的真实 Observation Memory 特征方向；不宣称正式默认 `fusion_hidden_dims=[128]` / GELU 或整网任意配置已经支持 forward AD。现行 `_LearnedGELU` 等自定义激活、池化及其他算子尚缺局部 JVP，默认隐藏激活路径及更完整 forward AD 需后续按真实缺陷处理；不宣称 `torch.func.jvp`、vmap、坐标/采样索引微分或非重入 checkpoint 的 forward AD 支持。双方向候选沿用共享归约的全微小存储因子与32×FP32 epsilon 相对抵消/非有限中间结果判据；仅入选实际存储因子的一次精确舍入，不是全域精度保证，原 Softmax 的存储概率和各候选边界均沿用，上游 BF16/FTZ 已丢失位、未选残差、任意高阶极端数值、真实最终超范围均不作有限化。新增 JVP 的两个乘积银行、候选索引、65536项分块整数恢复的工作量和可能的 CUDA nonzero 主机同步待实测；分块预算非全局内存上限。无 dual 普通路径增加公开 dual 状态检查的 Python 开销，未宣称加速。目标 Windows/Python3.11/CUDA BF16、FTZ、存储字、设备整数累加、正式容量 allocator 峰值与长序列吞吐、真实工业数据学习集中待验。未重跑全量 test_core/CLI、完整训练、真实 TensorBoard、第三方 PLY、正常 EOS/P5；EC-01 至 EC-213 的全部历史有效待验（含 EC-200 未完成扩展28项回归）保留。EC-213 中 Softmax/加权聚合未实现 jvp 的阻塞由本轮在上述范围内解除，其他历史边界不取消；不要求用户逐轮分散验证。
+
+目标设备新增专项入口（最终集中验证）：
+
+- `tests.geometry_convolution.TestComponents.test_fp32_softmax_stable_forward_ad`
+- `tests.geometry_convolution.TestComponents.test_fp32_weighted_sum_bilinear_forward_ad`
+- `tests.dual_memory.TestObservationMemory.test_multilevel_observation_memory_full_forward_ad`
+
+其余19项直接相关回归入口见 CONSTRUCTION_REPORT.md。目标设备重点核查实际 FP32/BF16 方向、FTZ、选中联合乘积累加、真实插值与缺失层、输出归一化、训练反向与资源；所有历史有效待验保持。

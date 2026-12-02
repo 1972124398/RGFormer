@@ -7313,6 +7313,191 @@ class TestComponents(unittest.TestCase):
         self.assertFalse(torch.isfinite(grad[:,:2]).any())
         self.assertEqual(grad[:,2].count_nonzero().item(),0)
 
+    def test_fp32_softmax_stable_forward_ad(self):
+        """One Jacobian action for real forward AD and the trained VJP."""
+        from torch.autograd import forward_ad
+
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for device in devices:
+            largest = torch.finfo(torch.float32).max
+            for bf16 in ([False, True] if device == "cpu" or
+                         torch.cuda.is_bf16_supported() else [False]):
+                dtype = torch.bfloat16 if bf16 else torch.float32
+                # Rows include a saturated winner, a finite wide direction,
+                # and a genuine constant direction. Transpose the softmax axis.
+                x = torch.tensor([[0., -40., -80.], [0., 0., -2.],
+                                  [1., -1., 2.]], device=device, dtype=dtype).T
+                wide = 2.**126 if bf16 else largest
+                h = torch.tensor([[1., -1., 0.], [wide, -wide, 0.],
+                                  [3., 3., 3.]], device=device, dtype=dtype).T
+                xref = x.float().detach().requires_grad_()
+                pref = fp32_softmax(xref, 0)
+                reverse, = torch.autograd.grad(pref, xref, h.float())
+                # Pairwise form in an independent FP64 reference. Unlike
+                # a rounded dot, it retains the peaked winner's gradient.
+                pr, dr = pref.detach().double().T, h.double().T
+                expected = (pr * (pr[:, None, :] *
+                            (dr[:, :, None] - dr[:, None, :])).sum(-1)).T.float()
+                torch.testing.assert_close(reverse, expected, rtol=4e-6, atol=0.)
+                self.assertNotEqual(float(reverse[0, 0]), 0.)
+                for requires_grad in (False, True):
+                    for grad_enabled in (False, True):
+                        with self.subTest(device=device,bf16=bf16,
+                                          requires_grad=requires_grad,
+                                          grad_enabled=grad_enabled):
+                            primal = x.detach().requires_grad_(requires_grad)
+                            with torch.set_grad_enabled(grad_enabled), \
+                                    forward_ad.dual_level(), torch.autocast(
+                                        device, dtype=torch.bfloat16, enabled=bf16):
+                                p, j = forward_ad.unpack_dual(fp32_softmax(
+                                    forward_ad.make_dual(primal, h), 0))
+                            torch.testing.assert_close(p, pref.detach(), rtol=0., atol=0.)
+                            torch.testing.assert_close(j, reverse, rtol=0., atol=0.)
+                            self.assertTrue((j[:, 2] == 0).all())
+
+            # Masked invalid tangents, including an entirely empty row,
+            # must not enter the softmax Jacobian or leak NaNs.
+            x = torch.tensor([[0., -40., float("nan")],
+                              [float("nan")]*3], device=device, requires_grad=True)
+            h = torch.tensor([[1., -1., float("nan")],
+                              [float("nan")]*3], device=device)
+            valid = torch.tensor([[True, True, False], [False]*3], device=device)
+            with forward_ad.dual_level():
+                p, j = forward_ad.unpack_dual(masked_softmax(
+                    forward_ad.make_dual(x, h), valid))
+            self.assertTrue(torch.isfinite(j).all())
+            self.assertTrue((j[~valid] == 0).all())
+            self.assertTrue((p[~valid] == 0).all())
+            q = torch.tensor(math.exp(-40.), device=device)
+            torch.testing.assert_close(j[0,:2], torch.stack((2*q,-2*q)),
+                                       rtol=3e-6, atol=0.)
+
+            # A nonfinite actual direction is not repaired into a finite one.
+            with forward_ad.dual_level():
+                x = torch.zeros(2,device=device,requires_grad=True)
+                _, j = forward_ad.unpack_dual(fp32_softmax(forward_ad.make_dual(
+                    x, torch.tensor([float("inf"),1.],device=device))))
+                self.assertFalse(torch.isfinite(j).all())
+            for shape, dim in [((),0), ((2,0),1), ((0,3),1)]:
+                x = torch.ones(shape,device=device,requires_grad=True)
+                h = torch.ones_like(x)
+                with forward_ad.dual_level():
+                    p,j = forward_ad.unpack_dual(fp32_softmax(
+                        forward_ad.make_dual(x,h),dim))
+                self.assertEqual(p.shape,x.shape)
+                self.assertEqual(j.shape,x.shape)
+                self.assertTrue((j == 0).all())
+                reverse, = torch.autograd.grad(fp32_softmax(x,dim),x,h)
+                self.assertTrue((reverse == 0).all())
+
+        # Preserve actual stored subnormal competition and the reverse graph
+        # of a normal mixed derivative; use FP64 only in the reference.
+        x = torch.zeros(2,requires_grad=True)
+        h = torch.tensor([2.**-148,-2.**-148])
+        with forward_ad.dual_level():
+            _,j = forward_ad.unpack_dual(fp32_softmax(forward_ad.make_dual(x,h)))
+        self.assertEqual(j.view(torch.int32).tolist(),[1,-2147483647])
+        x = torch.tensor([.2,-.6,1.3],requires_grad=True)
+        h = torch.tensor([-.5,.25,.8],requires_grad=True)
+        v = torch.tensor([.75,-1.,.5])
+        with forward_ad.dual_level():
+            _,j = forward_ad.unpack_dual(fp32_softmax(forward_ad.make_dual(x,h)))
+        actual = torch.autograd.grad((j*v).sum(),(x,h))
+        xd,hd = x.detach().double().requires_grad_(),h.detach().double().requires_grad_()
+        p = xd.softmax(-1)
+        expected = torch.autograd.grad((p*(hd-(p*hd).sum())*v.double()).sum(),(xd,hd))
+        for a,b in zip(actual,expected):
+            torch.testing.assert_close(a,b.float(),rtol=5e-6,atol=1e-7)
+
+    def test_fp32_weighted_sum_bilinear_forward_ad(self):
+        """Joint range recovery must precede rounding either direction."""
+        from torch.autograd import forward_ad
+        from rgformer.components import fp32_weighted_sum
+
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for device in devices:
+            # In each case the primal weights are genuine normalized weights.
+            # The first two signed products overflow; the feature tangent
+            # nevertheless contributes a finite unit. The second channel
+            # exposes a normal-scale cancellation with a small signed tail.
+            w = torch.tensor([.5,.5],device=device)
+            m = torch.tensor([[2.**100,2.**60],[2.**100,2.**60]],device=device)
+            dw = torch.tensor([2.**40,-2.**40],device=device)
+            dm = torch.tensor([[1.,-2.],[1.,-4.]],device=device)
+            for req in (False,True):
+                for grad_enabled in (False,True):
+                    with self.subTest(device=device,req=req,grad_enabled=grad_enabled):
+                        weight = w.detach().requires_grad_(req)
+                        message = m.detach().requires_grad_(req)
+                        with torch.set_grad_enabled(grad_enabled),forward_ad.dual_level():
+                            p,j = forward_ad.unpack_dual(fp32_weighted_sum(
+                                forward_ad.make_dual(weight,dw),
+                                forward_ad.make_dual(message,dm)))
+                        torch.testing.assert_close(p,m[0],rtol=0.,atol=0.)
+                        torch.testing.assert_close(j,torch.tensor([1.,-3.],device=device),
+                                                   rtol=0.,atol=0.)
+            # Both direction banks can be noncontiguous; zero effective
+            # weight still differentiates with respect to that weight.
+            w = torch.tensor([[1.,0.],[.5,.5]],device=device).T
+            m = torch.arange(12.,device=device).reshape(2,3,2).transpose(1,2)
+            dw = torch.tensor([[0.,1.],[-.5,.5]],device=device).T
+            dm = -torch.ones_like(m)
+            for use_dw,use_dm in [(True,False),(False,True),(True,True)]:
+                with forward_ad.dual_level():
+                    wd = forward_ad.make_dual(w,dw) if use_dw else w
+                    md = forward_ad.make_dual(m,dm) if use_dm else m
+                    _,j = forward_ad.unpack_dual(fp32_weighted_sum(wd,md))
+                ref = torch.zeros_like(j)
+                if use_dw:
+                    ref += (dw[...,None].double()*m.double()).sum(-2).float()
+                if use_dm:
+                    ref += (w[...,None].double()*dm.double()).sum(-2).float()
+                torch.testing.assert_close(j,ref,rtol=0.,atol=0.)
+            # True nonfinite input factors must retain native propagation.
+            with forward_ad.dual_level():
+                _,j = forward_ad.unpack_dual(fp32_weighted_sum(
+                    forward_ad.make_dual(torch.ones(1,device=device),
+                                         torch.tensor([float("inf")],device=device)),
+                    forward_ad.make_dual(torch.ones(1,1,device=device),
+                                         torch.tensor([[-float("inf")]],device=device))))
+                self.assertTrue(torch.isnan(j).all())
+            w = torch.empty(2,0,device=device)
+            m = torch.empty(2,0,3,device=device)
+            with forward_ad.dual_level():
+                p,j = forward_ad.unpack_dual(fp32_weighted_sum(
+                    forward_ad.make_dual(w,w),forward_ad.make_dual(m,m)))
+            self.assertEqual(j.shape,(2,3))
+            self.assertTrue((j == 0).all())
+            self.assertTrue((p == 0).all())
+
+        # Each half-minsub product rounds to zero on its own; the combined
+        # signed stored-product contraction must round exactly once.
+        w = torch.tensor([.5])
+        m = torch.tensor([[.5,-.5]])
+        dw = torch.tensor([2.**-149])
+        dm = torch.tensor([[2.**-149,-2.**-149]])
+        with forward_ad.dual_level():
+            _,j = forward_ad.unpack_dual(fp32_weighted_sum(
+                forward_ad.make_dual(w,dw),forward_ad.make_dual(m,dm)))
+        self.assertEqual(j.view(torch.int32).tolist(),[1,-2147483647])
+
+        # Check a live mixed derivative of both directional terms, not
+        # just their numerical replacement.
+        w = torch.tensor([.25,.75],requires_grad=True)
+        m = torch.tensor([[1.,-2.],[3.,.5]],requires_grad=True)
+        dw = torch.tensor([.5,-.25],requires_grad=True)
+        dm = torch.tensor([[-.5,1.],[.25,-1.]],requires_grad=True)
+        v = torch.tensor([1.,-2.])
+        with forward_ad.dual_level():
+            _,j = forward_ad.unpack_dual(fp32_weighted_sum(
+                forward_ad.make_dual(w,dw),forward_ad.make_dual(m,dm)))
+        actual = torch.autograd.grad((j*v).sum(),(w,m,dw,dm))
+        wr,mr,dwr,dmr = [x.detach().double().requires_grad_() for x in (w,m,dw,dm)]
+        ref = ((dwr[:,None]*mr+wr[:,None]*dmr).sum(-2)*v.double()).sum()
+        expected = torch.autograd.grad(ref,(wr,mr,dwr,dmr))
+        for a,b in zip(actual,expected):
+            torch.testing.assert_close(a,b.float(),rtol=0.,atol=0.)
+
     def test_fp32_softmax_centered_vjp_and_native_forward(self):
         largest = torch.finfo(torch.float32).max
         rows = [[0., -20., -40.], [-16., 0., -80.],
@@ -8969,7 +9154,7 @@ class TestComponents(unittest.TestCase):
         """Selected VJP has one rounding after its actual stored probability."""
         from torch.utils.checkpoint import checkpoint
         from rgformer.components import (_repair_softmax_residual,
-                                         _ExactSoftmaxGradient)
+                                         _SelectedGradientValues)
 
         m = 2.**-149
         a = 2.**-125
@@ -9045,7 +9230,7 @@ class TestComponents(unittest.TestCase):
                     residual,ix,values = _repair_softmax_residual(
                         *args,dim,weighted=True)
                     native = args[0]*residual
-                    result = _ExactSoftmaxGradient.apply(
+                    result = _SelectedGradientValues.apply(
                         native.movedim(dim,-1),ix,values).movedim(-1,dim)
                 rr = result if dim == -1 else result.T
                 ref = (p*ordinary).view(torch.int32).clone()
@@ -9073,7 +9258,7 @@ class TestComponents(unittest.TestCase):
             native = (dual-origin)-(q*(dual-origin)).sum()
             res,ix,values = _repair_softmax_residual(
                 q,dual,origin,native,selected[0],-1,weighted=True)
-            fixed = _ExactSoftmaxGradient.apply(q*res,ix,values)
+            fixed = _SelectedGradientValues.apply(q*res,ix,values)
             primal,jvp = torch.autograd.forward_ad.unpack_dual(fixed)
         self.assertEqual(primal[1].item(),-m)
         torch.testing.assert_close(jvp,q*(tangent-tangent.mean()),rtol=0.,atol=0.)

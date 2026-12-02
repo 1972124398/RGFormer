@@ -1239,183 +1239,205 @@ def gather_tokens(x: torch.Tensor, indices: torch.Tensor) -> torch.Tensor:
     return x.transpose(1, 2)[batch, indices].movedim(-2, 1)
 
 
+def _softmax_jacobian_action(p, direction, dim):
+    """Apply the symmetric softmax Jacobian in stable FP32 coordinates.
+
+    The same stored probabilities and numerical recovery rules serve VJP
+    and JVP. A direction is never used to alter the primal probabilities.
+    """
+    with fp32(p):
+        g = direction.float()
+        if p.numel() == 0:
+            # Match native empty-axis/batch behavior. Shape metadata
+            # requires no synchronization or data-dependent branching.
+            return g
+        if p.ndim == 0:
+            # Native scalar softmax has value one for finite logits. Retain
+            # native propagation for genuinely nonfinite stored factors.
+            return p * (g - p * g)
+        # The exact Jacobian action is p_i * (g_i - sum_j(p_j*g_j)).
+        # Subtracting a common upstream scalar does not change it.
+        # Peaked rows must be centered at their maximum-probability
+        # component to retain small competitors. Diffuse rows also
+        # need centering when their contributing upstreams share a
+        # sign: even an exactly constant upstream can otherwise
+        # create a spurious gradient (or overflow the weighted dot).
+        # Mixed signs alone do not imply cancellation: many equally
+        # strong keys can carry one message, with a tiny probability
+        # on an opposite message. A zero origin then loses the strong
+        # keys' genuine competition gradient.
+        peak, index = p.max(dim=dim, keepdim=True)
+        active = p > 0
+        mixed = ((active & (g > 0)).any(dim=dim, keepdim=True)
+                 & (active & (g < 0)).any(dim=dim, keepdim=True))
+        representative = g.gather(dim, index)
+
+        # Only extend centering to diffuse mixed rows when the actual
+        # weighted upstream has a coherent sign and its estimate is
+        # close to the representative. Use the actual upstream value,
+        # NOT the rounded estimate, as the origin, and recompute the
+        # dot below. This preserves even tiny opposite competitors.
+        # Strongly cancelling/uncertain rows retain the zero origin.
+        # The two half-magnitude tests select numerical coordinates,
+        # not a change to the analytic Jacobian or the probabilities.
+        contribution = p * g
+        estimate = contribution.sum(dim=dim, keepdim=True)
+        mass = contribution.abs().sum(dim=dim, keepdim=True)
+        coherent = (torch.isfinite(estimate) & torch.isfinite(mass)
+                    & (estimate.abs() > 0)
+                    & (estimate.abs() >= 0.5 * mass)
+                    & ((estimate - representative).abs()
+                       <= 0.5 * estimate.abs()))
+        anchor = torch.where((peak >= 0.5) | ~mixed | coherent,
+                             representative, 0.0)
+        delta = g - anchor
+
+        # Same-sign contributing upstreams have representable
+        # differences, even in a diffuse row. Opposite finite
+        # upstreams can still exceed FP32 range in centered mixed
+        # rows or zero-probability lanes. Weight before subtraction:
+        # every non-anchor p in a peaked row and every p in a
+        # diffuse row is <= 1/2.
+        # Non-finite upstreams are not repaired.
+        wide_delta = (torch.isinf(delta) & torch.isfinite(g)
+                      & torch.isfinite(anchor))
+        weighted = p * delta.masked_fill(wide_delta, 0.0)
+        weighted = torch.where(wide_delta, contribution - p * anchor, weighted)
+
+        # All weighted differences may be tiny, including products
+        # that already rounded to zero. Enlarging FP32 products and
+        # later restoring their units still permits double rounding
+        # and cancellation across a subnormal midpoint. Use the same
+        # exact shared-row residual/product repair as the near-mean
+        # path below, with the unscaled analytic expression as AD.
+        info = torch.finfo(torch.float32)
+        magnitude = weighted.detach().abs()
+        tiny = magnitude.amax(dim=dim, keepdim=True) < info.tiny
+        absolute_sum = (magnitude.sum(dim=dim, keepdim=True)
+                        if p.shape[dim] > 1 else None)
+        del magnitude
+        with torch.no_grad():
+            stored_active = _stored_fp32_nonzero(p)
+            # Compare stored upstreams, not the rounded delta (which
+            # may itself have been flushed). Signed zeros are equal.
+            g_bits = g.detach().resolve_neg().view(torch.int32)
+            a_bits = anchor.detach().view(torch.int32)
+            different = ((g_bits != a_bits)
+                         & (((g_bits | a_bits) & 0x7fffffff) != 0))
+            competing = (stored_active & different).any(
+                dim=dim, keepdim=True)
+            tiny_lanes = tiny & competing & stored_active
+            del g_bits, a_bits, different, competing
+        # A wide finite difference at a zero-probability key does not
+        # participate in a tiny row. Isolate its distributed product
+        # in the live graph as the old scaled path did.
+        weighted = weighted.masked_fill(tiny & wide_delta & ~stored_active, 0.)
+        dot = weighted.sum(dim=dim, keepdim=True)
+        if absolute_sum is not None:
+            wide_row = wide_delta.any(dim=dim, keepdim=True)
+            # Preserve the existing normal-scale dot candidates.
+            candidate = (~tiny & ~wide_row
+                         & (absolute_sum > 0) & torch.isfinite(absolute_sum)
+                         & torch.isfinite(dot)
+                         & (dot.detach().abs()
+                            <= absolute_sum * (32 * info.eps)))
+            del absolute_sum
+            dot = _repair_softmax_dot_cancellation(
+                p, g, anchor, dot, candidate, dim)
+
+        # Prefer one final product after centering (rather than
+        # subtracting two already weighted, possibly tiny products).
+        # If the finite difference overflows, use the distributed
+        # product. Non-finite upstreams/probabilities are not repaired.
+        centered = delta - dot
+        # Preserve the distributed analytic expression wherever the
+        # native centered difference already exceeded FP32 range.
+        wide = wide_delta | (torch.isinf(centered)
+                             & torch.isfinite(delta)
+                             & torch.isfinite(dot))
+        exact_lanes = exact_values = None
+        if p.shape[dim] > 1:
+            # A nonzero dot can be correctly rounded and still erase
+            # a lane's gradient when it rounds to that lane's delta.
+            # Recover the entire residual directly from the stored
+            # probabilities and upstreams for finite near-equality
+            # candidates, without a rounded intermediate dot.
+            near = (~tiny & ~wide_row
+                    & active & torch.isfinite(dot) & (dot != 0)
+                    & torch.isfinite(centered)
+                    & (centered.detach().abs()
+                       <= dot.detach().abs() * (32 * torch.finfo(torch.float32).eps)))
+            # Weight-before-subtract prevents an intermediate overflow,
+            # but its rounded products and dot can still erase a real
+            # competing gradient. A single wide key also used to exclude
+            # *every* other key from the near-mean repair. Reuse the
+            # unrounded row accumulator for all active lanes of a range
+            # row, including finite centered overflow without wide_delta.
+            # If the native dot is nonfinite, include zero-probability
+            # lanes as well: finite inputs must not create 0*Inf NaNs.
+            # The repair itself rejects rows with any genuine NaN/Inf.
+            with torch.no_grad():
+                bad_dot = ~torch.isfinite(dot)
+                range_row = ~tiny & (wide.any(dim=dim, keepdim=True) | bad_dot)
+                range_lanes = range_row & (stored_active | bad_dot)
+            centered, exact_lanes, exact_values = _repair_softmax_residual(
+                p, g, anchor, centered, near | tiny_lanes | range_lanes,
+                dim, weighted=True, pairwise_rows=range_row)
+        # A correctly rounded recovered residual can itself overflow
+        # even when its probability-scaled value is finite. Keep the
+        # live distributed product for these lanes too.
+        wide = wide | (torch.isinf(centered)
+                       & torch.isfinite(delta)
+                       & torch.isfinite(dot))
+        grad = p * centered.masked_fill(wide, 0.0)
+        result = torch.where(wide, weighted - p * dot, grad)
+        if exact_lanes is not None and exact_lanes.numel():
+            # The exact selected product must not round the residual
+            # before multiplying by p_i. Preserve the complete live
+            # analytic product graph (including its corrected residual)
+            # for higher-order derivatives.
+            result = _SelectedGradientValues.apply(
+                result.movedim(dim, -1), exact_lanes, exact_values
+            ).movedim(-1, dim)
+        return result
+
+
+
 class _FP32Softmax(torch.autograd.Function):
-    """Native FP32 softmax with a centered analytic vector-Jacobian product."""
+    """Native FP32 probabilities with a shared stable VJP and local JVP."""
 
     @staticmethod
     def forward(ctx, logits, dim):
         probabilities = torch.softmax(logits, dim=dim)
         ctx.save_for_backward(probabilities)
+        ctx.save_for_forward(probabilities)
         ctx.dim = dim
         return probabilities
 
     @staticmethod
     def backward(ctx, grad_output):
         (p,) = ctx.saved_tensors
-        dim = ctx.dim
-        with fp32(p):
-            g = grad_output.float()
-            if p.numel() == 0:
-                # Match native empty-axis/batch behavior. Shape metadata
-                # requires no synchronization or data-dependent branching.
-                return g, None
-            # The exact VJP is p_i * (g_i - sum_j(p_j*g_j)).
-            # Subtracting a common upstream scalar does not change it.
-            # Peaked rows must be centered at their maximum-probability
-            # component to retain small competitors. Diffuse rows also
-            # need centering when their contributing upstreams share a
-            # sign: even an exactly constant upstream can otherwise
-            # create a spurious gradient (or overflow the weighted dot).
-            # Mixed signs alone do not imply cancellation: many equally
-            # strong keys can carry one message, with a tiny probability
-            # on an opposite message. A zero origin then loses the strong
-            # keys' genuine competition gradient.
-            peak, index = p.max(dim=dim, keepdim=True)
-            active = p > 0
-            mixed = ((active & (g > 0)).any(dim=dim, keepdim=True)
-                     & (active & (g < 0)).any(dim=dim, keepdim=True))
-            representative = g.gather(dim, index)
+        return _softmax_jacobian_action(p, grad_output, ctx.dim), None
 
-            # Only extend centering to diffuse mixed rows when the actual
-            # weighted upstream has a coherent sign and its estimate is
-            # close to the representative. Use the actual upstream value,
-            # NOT the rounded estimate, as the origin, and recompute the
-            # dot below. This preserves even tiny opposite competitors.
-            # Strongly cancelling/uncertain rows retain the zero origin.
-            # The two half-magnitude tests select numerical coordinates,
-            # not a change to the analytic Jacobian or the probabilities.
-            contribution = p * g
-            estimate = contribution.sum(dim=dim, keepdim=True)
-            mass = contribution.abs().sum(dim=dim, keepdim=True)
-            coherent = (torch.isfinite(estimate) & torch.isfinite(mass)
-                        & (estimate.abs() > 0)
-                        & (estimate.abs() >= 0.5 * mass)
-                        & ((estimate - representative).abs()
-                           <= 0.5 * estimate.abs()))
-            anchor = torch.where((peak >= 0.5) | ~mixed | coherent,
-                                 representative, 0.0)
-            delta = g - anchor
-
-            # Same-sign contributing upstreams have representable
-            # differences, even in a diffuse row. Opposite finite
-            # upstreams can still exceed FP32 range in centered mixed
-            # rows or zero-probability lanes. Weight before subtraction:
-            # every non-anchor p in a peaked row and every p in a
-            # diffuse row is <= 1/2.
-            # Non-finite upstreams are not repaired.
-            wide_delta = (torch.isinf(delta) & torch.isfinite(g)
-                          & torch.isfinite(anchor))
-            weighted = p * delta.masked_fill(wide_delta, 0.0)
-            weighted = torch.where(wide_delta, contribution - p * anchor, weighted)
-
-            # All weighted differences may be tiny, including products
-            # that already rounded to zero. Enlarging FP32 products and
-            # later restoring their units still permits double rounding
-            # and cancellation across a subnormal midpoint. Use the same
-            # exact shared-row residual/product repair as the near-mean
-            # path below, with the unscaled analytic expression as AD.
-            info = torch.finfo(torch.float32)
-            magnitude = weighted.detach().abs()
-            tiny = magnitude.amax(dim=dim, keepdim=True) < info.tiny
-            absolute_sum = (magnitude.sum(dim=dim, keepdim=True)
-                            if p.shape[dim] > 1 else None)
-            del magnitude
-            with torch.no_grad():
-                stored_active = _stored_fp32_nonzero(p)
-                # Compare stored upstreams, not the rounded delta (which
-                # may itself have been flushed). Signed zeros are equal.
-                g_bits = g.detach().resolve_neg().view(torch.int32)
-                a_bits = anchor.detach().view(torch.int32)
-                different = ((g_bits != a_bits)
-                             & (((g_bits | a_bits) & 0x7fffffff) != 0))
-                competing = (stored_active & different).any(
-                    dim=dim, keepdim=True)
-                tiny_lanes = tiny & competing & stored_active
-                del g_bits, a_bits, different, competing
-            # A wide finite difference at a zero-probability key does not
-            # participate in a tiny row. Isolate its distributed product
-            # in the live graph as the old scaled path did.
-            weighted = weighted.masked_fill(tiny & wide_delta & ~stored_active, 0.)
-            dot = weighted.sum(dim=dim, keepdim=True)
-            if absolute_sum is not None:
-                wide_row = wide_delta.any(dim=dim, keepdim=True)
-                # Preserve the existing normal-scale dot candidates.
-                candidate = (~tiny & ~wide_row
-                             & (absolute_sum > 0) & torch.isfinite(absolute_sum)
-                             & torch.isfinite(dot)
-                             & (dot.detach().abs()
-                                <= absolute_sum * (32 * info.eps)))
-                del absolute_sum
-                dot = _repair_softmax_dot_cancellation(
-                    p, g, anchor, dot, candidate, dim)
-
-            # Prefer one final product after centering (rather than
-            # subtracting two already weighted, possibly tiny products).
-            # If the finite difference overflows, use the distributed
-            # product. Non-finite upstreams/probabilities are not repaired.
-            centered = delta - dot
-            # Preserve the distributed analytic expression wherever the
-            # native centered difference already exceeded FP32 range.
-            wide = wide_delta | (torch.isinf(centered)
-                                 & torch.isfinite(delta)
-                                 & torch.isfinite(dot))
-            exact_lanes = exact_values = None
-            if p.shape[dim] > 1:
-                # A nonzero dot can be correctly rounded and still erase
-                # a lane's gradient when it rounds to that lane's delta.
-                # Recover the entire residual directly from the stored
-                # probabilities and upstreams for finite near-equality
-                # candidates, without a rounded intermediate dot.
-                near = (~tiny & ~wide_row
-                        & active & torch.isfinite(dot) & (dot != 0)
-                        & torch.isfinite(centered)
-                        & (centered.detach().abs()
-                           <= dot.detach().abs() * (32 * torch.finfo(torch.float32).eps)))
-                # Weight-before-subtract prevents an intermediate overflow,
-                # but its rounded products and dot can still erase a real
-                # competing gradient. A single wide key also used to exclude
-                # *every* other key from the near-mean repair. Reuse the
-                # unrounded row accumulator for all active lanes of a range
-                # row, including finite centered overflow without wide_delta.
-                # If the native dot is nonfinite, include zero-probability
-                # lanes as well: finite inputs must not create 0*Inf NaNs.
-                # The repair itself rejects rows with any genuine NaN/Inf.
-                with torch.no_grad():
-                    bad_dot = ~torch.isfinite(dot)
-                    range_row = ~tiny & (wide.any(dim=dim, keepdim=True) | bad_dot)
-                    range_lanes = range_row & (stored_active | bad_dot)
-                centered, exact_lanes, exact_values = _repair_softmax_residual(
-                    p, g, anchor, centered, near | tiny_lanes | range_lanes,
-                    dim, weighted=True, pairwise_rows=range_row)
-            # A correctly rounded recovered residual can itself overflow
-            # even when its probability-scaled value is finite. Keep the
-            # live distributed product for these lanes too.
-            wide = wide | (torch.isinf(centered)
-                           & torch.isfinite(delta)
-                           & torch.isfinite(dot))
-            grad = p * centered.masked_fill(wide, 0.0)
-            result = torch.where(wide, weighted - p * dot, grad)
-            if exact_lanes is not None and exact_lanes.numel():
-                # The exact selected product must not round the residual
-                # before multiplying by p_i. Preserve the complete live
-                # analytic product graph (including its corrected residual)
-                # for higher-order derivatives.
-                result = _SelectedGradientValues.apply(
-                    result.movedim(dim, -1), exact_lanes, exact_values
-                ).movedim(-1, dim)
-            return result, None
+    @staticmethod
+    def jvp(ctx, dlogits, _ddim):
+        (p,) = ctx.saved_tensors
+        if dlogits is None:
+            return torch.zeros_like(p)
+        return _softmax_jacobian_action(p, dlogits, ctx.dim)
 
 
 def fp32_softmax(logits: torch.Tensor, dim: int = -1) -> torch.Tensor:
     """Explicit FP32 learned weights; native forward and no-grad path.
 
     Preserve the original probability values, including masked -Inf
-    logits. Only the VJP is reordered; do not clip/renormalize weights
-    or replace the separate native SDPA attention backend.
+    logits. Only derivative actions are reordered; do not clip/renormalize
+    weights or replace the separate native SDPA attention backend.
     """
     with fp32(logits):
         logits = logits.float()
-        if torch.is_grad_enabled() and logits.requires_grad:
+        if (torch.is_grad_enabled() and logits.requires_grad
+                or torch.autograd.forward_ad.unpack_dual(logits).tangent is not None):
             return _FP32Softmax.apply(logits, dim)
         return torch.softmax(logits, dim=dim)
 
@@ -1771,8 +1793,53 @@ def _weighted_sum_weight_vjp(upstream: torch.Tensor, messages: torch.Tensor):
     return _weighted_product_reduction(upstream, messages, -1)
 
 
+def _weighted_sum_direction(weights, messages, dweights, dmessages):
+    """Bilinear JVP, with one selected contraction across both directions.
+
+    In the two-direction case summing independently rounded contractions
+    can lose a real residual (or form Inf-Inf). Keep their live combined
+    expression, but recover selected values from both stored factor pairs
+    before the final FP32 rounding. Single-direction/static-weight
+    interpolation uses the existing shared product-reduction path.
+    """
+    if dweights is None:
+        if dmessages is None:
+            return torch.zeros_like(_weighted_sum_forward(weights, messages))
+        return _weighted_sum_forward(weights, dmessages)
+    if dmessages is None:
+        return _weighted_sum_forward(dweights, messages)
+
+    dw = dweights.unsqueeze(-1)
+    w = weights.unsqueeze(-1)
+    left, right = dw * messages, w * dmessages
+    ordinary = (left + right).sum(dim=-2)
+    if left.shape[-2] == 0:
+        return ordinary
+
+    # Select using the two original products, not their rounded sum.
+    # In particular, both tiny products or two individually overflowing
+    # contractions may still have a representable combined derivative.
+    info = torch.finfo(torch.float32)
+    with torch.no_grad():
+        lm, rm = left.detach().abs(), right.detach().abs()
+        peak = torch.maximum(lm.amax(-2), rm.amax(-2))
+        mass = lm.sum(-2) + rm.sum(-2)
+        active = ((_stored_fp32_nonzero(dw) & _stored_fp32_nonzero(messages))
+                  | (_stored_fp32_nonzero(w) & _stored_fp32_nonzero(dmessages))).any(-2)
+        tiny = peak < info.tiny
+        total = ordinary.detach()
+        candidates = ((tiny & active)
+                      | (~tiny & (~torch.isfinite(mass) | ~torch.isfinite(total)
+                                 | ((mass > 0) &
+                                    (total.abs() <= mass * (32 * info.eps))))))
+    del left, right, lm, rm, peak, mass, active, tiny, total
+    return _repair_selected_product_sum(
+        ordinary, candidates, dw.movedim(-2, -1), messages.movedim(-2, -1),
+        w.movedim(-2, -1), dmessages.movedim(-2, -1))
+
+
 class _FP32WeightedSum(torch.autograd.Function):
-    """Analytic VJP of sum_k p_k*m_k, independent of working units."""
+    """Analytic VJP and JVP of sum_k p_k*m_k, independent of working units."""
 
     @staticmethod
     def forward(ctx, weights, messages):
@@ -1780,10 +1847,17 @@ class _FP32WeightedSum(torch.autograd.Function):
         # that case retain only the weights, not the gathered feature bank.
         ctx.save_for_backward(weights if ctx.needs_input_grad[1] else None,
                               messages if ctx.needs_input_grad[0] else None)
+        # Forward-mode directions have independent requirements from
+        # requires_grad; keep both primals for the local JVP only. Do not
+        # materialize absent tangents: interpolation has static weights.
+        ctx.set_materialize_grads(False)
+        ctx.save_for_forward(weights, messages)
         return _weighted_sum_forward(weights, messages)
 
     @staticmethod
     def backward(ctx, grad_output):
+        if grad_output is None:
+            return None, None
         weights, messages = ctx.saved_tensors
         with fp32(grad_output):
             g = grad_output.unsqueeze(-2)
@@ -1797,6 +1871,12 @@ class _FP32WeightedSum(torch.autograd.Function):
             dm = g * weights.unsqueeze(-1) if ctx.needs_input_grad[1] else None
         return dw, dm
 
+    @staticmethod
+    def jvp(ctx, dweights, dmessages):
+        weights, messages = ctx.saved_tensors
+        with fp32(messages):
+            return _weighted_sum_direction(weights, messages, dweights, dmessages)
+
 
 def fp32_weighted_sum(weights: torch.Tensor, messages: torch.Tensor):
     """Weighted FP32 feature sum, inputs [...,K] and [...,K,C].
@@ -1806,7 +1886,9 @@ def fp32_weighted_sum(weights: torch.Tensor, messages: torch.Tensor):
     masking and interpolation's zero-distance selection remain caller policy.
     """
     with fp32(messages):
-        if torch.is_grad_enabled() and (weights.requires_grad or messages.requires_grad):
+        if (torch.is_grad_enabled() and (weights.requires_grad or messages.requires_grad)
+                or torch.autograd.forward_ad.unpack_dual(weights).tangent is not None
+                or torch.autograd.forward_ad.unpack_dual(messages).tangent is not None):
             return _FP32WeightedSum.apply(weights, messages)
         return _weighted_sum_forward(weights, messages)
 
