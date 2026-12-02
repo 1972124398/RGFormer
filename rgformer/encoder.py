@@ -87,15 +87,30 @@ class GCResidual(nn.Module):
         self.cross_set = cross_set
         self.scale = LayerScale(out_dim, scale)
 
-    def forward(self, x, geometry, message_chunk):
+    def _residual(self, x, geometry, message_chunk, checkpoint_chunks):
         x = zero_invalid(x, geometry.source_mask)
         # A padding anchor can gather a real source at safe index zero.
         # Remove that placeholder before the learned skip projection.
         center = (zero_invalid(gather_tokens(x, geometry.center_indices), geometry.anchor_mask)
                   if self.cross_set else x)
         y = self.skip(center) + self.scale(self.gc(
-            self.norm(x), geometry, message_chunk=message_chunk))
+            self.norm(x), geometry, message_chunk=message_chunk,
+            checkpoint_chunks=checkpoint_chunks))
         return zero_invalid(y, geometry.anchor_mask)
+
+    def forward(self, x, geometry, message_chunk, *, use_checkpoint=False):
+        if use_checkpoint and torch.is_grad_enabled():
+            # For a multi-chunk static neighborhood, keep the small live
+            # point-projection graph and rematerialize only the expensive
+            # learned edge/aggregation graph of the requested chunk.
+            # For a single block (or externally supplied live coordinates)
+            # preserve the previous whole-residual checkpoint policy.
+            if (geometry.anchor_count > message_chunk
+                    and not geometry.source_xyz.requires_grad
+                    and not geometry.anchor_xyz.requires_grad):
+                return self._residual(x, geometry, message_chunk, True)
+            return _run(self._residual, x, geometry, message_chunk, False, enabled=True)
+        return self._residual(x, geometry, message_chunk, False)
 
 
 class GRCBlock(nn.Module):
@@ -236,11 +251,11 @@ class Stem(nn.Module):
         geometry = _cross_geometry(points, mask, sample, max(self.neighbors), compute)
         x = zero_invalid(self.input_projection(zero_invalid(points.float(), mask)), mask)
         chunk = compute["geometry_message_chunk"]
-        x = _run(self.first, x, geometry, chunk, enabled=use_checkpoint)
+        x = self.first(x, geometry, chunk, use_checkpoint=use_checkpoint)
         tokens = TokenSet(x, sample.points, sample.mask, sample.indices, sample.indices)
         same = _same_geometry(tokens, max(self.same_max_k, downstream_max_k), compute)
         for layer in self.rest:
-            x = _run(layer, x, same, chunk, enabled=use_checkpoint)
+            x = layer(x, same, chunk, use_checkpoint=use_checkpoint)
         return tokens._replace(features=x), same
 
 
@@ -271,13 +286,13 @@ class EncoderStage(nn.Module):
         if self.cross_set:
             sample = sample_batched(xyz, mask, self.capacity, grid_resolution, seed)
             cross = _cross_geometry(xyz, mask, sample, max(self.neighbors), compute)
-            x = _run(self.transition, x, cross, chunk, enabled=use_checkpoint)
+            x = self.transition(x, cross, chunk, use_checkpoint=use_checkpoint)
             input_indices = gather_tokens(tokens.input_indices[..., None], sample.indices).squeeze(-1)
             tokens = TokenSet(x, sample.points, sample.mask, sample.indices,
                               input_indices.masked_fill(~sample.mask, 0))
             same = _same_geometry(tokens, same_max_k, compute)
             for layer in self.transition_rest:
-                x = _run(layer, x, same, chunk, enabled=use_checkpoint)
+                x = layer(x, same, chunk, use_checkpoint=use_checkpoint)
         else:
             x = zero_invalid(self.transition(zero_invalid(x, mask)), mask)
             tokens = tokens._replace(features=x, source_indices=_identity_indices(mask))

@@ -1,6 +1,6 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.103 / EC-103。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.104 / EC-104。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
@@ -611,3 +611,9 @@ py -3.11 diagnose.py infer --checkpoint model.pt --input scan.txt --timeout-seco
 - 目标 Windows/Python 3.11/PyTorch 2.10.0 cu128/RTX 50：执行 `tests.incremental_decoder.TestIncrementalIntegration.test_shared_history_relation_checkpoint_full_sequence`、`test_shared_history_relation_checkpoint_skip_paths`，及 `tests.incremental_decoder`、`tests.set_supervision`、`tests.training_engine`、`tests.generation`、`tests.fixed_evaluation`、`tests.full_workflow`，最终统一 `test_core`。新增真实7步整网自回归专项含 CUDA 可用时的设备分支，当前仅 CPU FP32/BF16；比较原直接关系构造（各层原checkpoint仍启用）与实际独立关系checkpoint，核对每步原FP32七维完整历史关系与共享一次构造/一次反向重放、补偿投影及范数、BOS/最新板自身关系、完整K/V及原历史缓存、各层关系MLP、较晚损失到早期预测/双记忆/结构参考/全参数的梯度及RNG，含冻结Decoder。另验证关系禁用、BOS、不可微历史、checkpoint-off/no_grad及自主推理不增加关系重算；原 EC-73 历史近抵消和有限梯度专项均保留。目标设备允许同后端舍入差异，不要求跨设备逐位一致。
 - 原 `train.checkpoint.decoder` 控制不变；仅当关系启用、use_checkpoint=True、梯度启用且中心或法向有真实梯度时，独立使用 non-reentrant/preserve_rng_state=True checkpoint 重算原 `history_relations`，显式传递完整历史前缀，不detach、不截断、不改七维公式、缓存布局、独立各层关系MLP、Attention或生成语义。没有新的配置/容量阈值。完整前缀、每步关系结果及各层K/V仍可能随训练图累积，不消除自回归历史的二次级资源项。新增每步checkpoint元数据与实际反向重算成本须计入。
 - 按 `diagnose.py train` / DESIGN §8.3、§11.2 比较原EC-102与EC-103真实默认容量及不同实际板数的 `train.decode`、`train.backward`、整窗时间、CUDA peak allocated/reserved，衡量关系重放/完整训练开销及原checkpoint-off的取舍；当前CPU长前缀专项为真实参数化板产生的中心/法向与原关系函数，不是完整网络生成2048板。32/128/512/1024步的saved_tensors_hooks记录关系构造保存逻辑字节减少80.33%（不含诊断损失、重复存储按调用计）；2048步各两独立进程RSS中位数796.75→594.1875MiB，内含运行时及CPU allocator，原/新诊断损失和输入梯度范数一致。局部反向重算时间显著上升，小序列额外调度成本不一定值得；仅在既有checkpoint选项开启时使用，实际目标显存及整体吞吐待测，不保证净收益或固定百分比。真实学习、正常EOS及全部既有待验保留。
+
+## EC-104 · Stem/Transition 静态多分块 GCResidual 激活重算
+
+- 目标 Windows/Python 3.11/PyTorch 2.10.0 cu128/RTX 50：执行 `tests.observation_encoder.TestObservationHierarchy.test_gc_residual_chunk_checkpoint_matches_whole_residual`、`test_gc_residual_checkpoint_fallback_and_no_grad`，及 `tests.geometry_convolution`、`tests.observation_encoder`、`tests.dual_memory`、`tests.incremental_decoder`、`tests.set_supervision`、`tests.full_workflow`，最终统一 `test_core`。新增真实GCResidual专项含 CUDA 可用时设备分支，目前只执行CPU FP32/BF16；核对静态同集合/跨集合、不同有效数、重复坐标源身份、非有限padding、非整除原分块、源投影一次执行/真实可微共享、各尺度/原归约、冻结权重时输入梯度、全部实际参数与输入梯度及前后向RNG。目标按同后端容差验证而非要求跨设备逐位一致；原GC高范围/稳定归约、组共享、静态几何复用及其它checkpoint专项继续有效。
+- `train.checkpoint.encoder` 原布尔控制不变。仅 Stem 和跨集合/后续同集合 Transition 的 GCResidual 在梯度启用、静态源/锚坐标且存在多于一个消息分块时使用 chunk checkpoint：先执行原残差输入处理、源瓶颈与动态首层源投影，按原查询块显式传入共享 live v/center_v/projected 及原 prepared geometry、start/end/maxK；每块完整原尺度与邻域计算、输出投影，拼接 Token 输出。非重入/preserve_rng_state=True，源投影原梯度保留，不重新执行其前向，不截断图；仅静态几何既有缓存可按原规则复用，无新的学习型边缓存。单块或可微坐标仍整残差checkpoint，关闭/no_grad直接执行；GRC/CGC/结构/Decoder策略不变。原模型数学、配置、状态键、分块容量及学习参数不改。
+- 按 `diagnose.py train` / DESIGN §8.3、§11.2 比较 EC-103 整残差重算与 EC-104 原查询块重算，实际正式Stem、各Transition以及完整真实样本/整窗 CUDA peak allocated/reserved、源投影图持有和释放、重放耗时、冻结阶段、不同输入数量及原分块设置。现有CPU证据为实际正式Stem首个8192→1024点、输入通道32/输出64、16/32/64邻域、256锚点分块、BF16单残差各两独立进程；RSS中位数510.791015625→417.26953125MiB（18.31%），相同损失及输入梯度范数；不含整Stem/整网，RSS包括运行时、分配器及模型而非GPU显存。跨查询块共享源投影图会增加一定常驻输入/投影激活及checkpoint调度成本，实际整网收益受其它保留图和allocator影响，局部节省并非普适显存比例。真实学习、正常EOS、目标性能及全部既有待验保留。

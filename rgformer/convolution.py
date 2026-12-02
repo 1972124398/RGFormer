@@ -15,6 +15,7 @@ import struct
 import torch
 from torch import nn
 from torch.nn import functional as F
+from torch.utils.checkpoint import checkpoint
 
 from .components import (MLP, fp32, fp32_geometry_tanh, gather_tokens,
                          learned_gate_sigmoid, fp32_softmax, masked_softmax, zero_invalid,
@@ -491,8 +492,65 @@ class GeometryConvolution(nn.Module):
         return geometry.prepare(self.neighbors, radius_factor=self.radius_factor,
                                 use_eigenvalues=self.use_eigenvalues, message_chunk=message_chunk)
 
+    def _aggregate_chunk(self, v, center_v, projected, geometry, prepared,
+                         start, end, max_k):
+        """All scales, full neighbor prefixes and output for one anchor block."""
+        indices = geometry.indices[:, start:end, :max_k]
+        center = center_v[:, :, start:end]
+        neighbor = gather_tokens(v, indices)
+        center_idx = geometry.center_indices[:, start:end]
+        messages, means, validity, stats = [], [], [], []
+        scale_geometry = geometry.iter_message_geometry(prepared, start, end, max_k)
+        for (eta, radial), scale, static, (left_bank, right_bank) in zip(
+                scale_geometry, self.scales, prepared.scales, projected):
+            length = static.mask.shape[-1]
+            mask = static.mask[:, start:end]
+            m = scale.message(center, neighbor[..., :length, :], eta, valid=mask)
+            left = gather_tokens(left_bank, center_idx)[..., None, :]
+            right = gather_tokens(right_bank, indices[..., :length])
+            logits = scale.weight.from_projections(left, right, eta, valid=mask[:, None])
+            with fp32(eta):
+                valid_edge = mask[:, None]
+                # Invalid values do not enter any reduction; in particular
+                # the empty case has a finite denominator EPS.
+                m = m.masked_fill(~valid_edge[..., None], 0)
+                w = (radial[:, None] *
+                     learned_gate_sigmoid(logits.float())).masked_fill(~valid_edge, 0)
+                # Normalize before multiplying/reducing messages:
+                # an unnormalized weighted numerator can overflow even
+                # when the specified normalized aggregate is finite.
+                # Keep the exact epsilon denominator and gradients to w.
+                normalized = _normalize_gc_weights(w, valid_edge)
+                messages.append(_weighted_message_sum(normalized, m))
+                if self.include_unweighted_mean:
+                    count = mask.sum(dim=-1).clamp_min(1)[:, None, :, None].float()
+                    means.append(zero_masked_mean(m, count))
+            validity.append(mask.any(dim=-1))
+            stats.append(static.stats[:, start:end])
+        valid_scale = torch.stack(validity, dim=-1)[:, None]
+        # Neither the gate nor the statistics branch contributes on a
+        # fully empty row. Mask before their learned transforms too.
+        # A valid anchor with no neighbors still retains its center
+        # feature in the final W_o[v_i,0,0].
+        has_scale = valid_scale.any(dim=-1)
+        logits = self.scale_gate(torch.cat((center.float(), *messages), dim=-1),
+                                 valid=has_scale)
+        stat = self.statistics(torch.cat(stats, dim=-1), valid=has_scale[:, 0])
+        with fp32(v):
+            alpha = masked_softmax(logits, valid_scale)
+            fused = _weighted_message_sum(alpha, torch.stack(messages, dim=-2))
+            # A biased stats MLP must not introduce a nonzero empty-neighborhood feature.
+            stat = stat.float().masked_fill(~valid_scale[:, 0].any(dim=-1)[..., None], 0)
+            stat = stat[:, None].expand(-1, v.shape[1], -1, -1)
+            parts = [center.float(), fused, stat]
+            if self.include_unweighted_mean:
+                parts.append(_weighted_message_sum(alpha, torch.stack(means, dim=-2)))
+        y = self.out(torch.cat(parts, dim=-1))
+        return zero_invalid(y, geometry.anchor_mask[:, start:end])
+
     @geometry_phase("gc")
-    def forward(self, features: torch.Tensor, geometry: Neighborhood, *, message_chunk: int):
+    def forward(self, features: torch.Tensor, geometry: Neighborhood, *, message_chunk: int,
+                checkpoint_chunks: bool = False):
         if message_chunk < 1:
             raise ValueError("message_chunk must be positive")
         x, ungrouped = _as_grouped(features, self.in_dim)
@@ -504,63 +562,20 @@ class GeometryConvolution(nn.Module):
         # It must not enter the scale gate or the final output projection.
         center_v = zero_invalid(gather_tokens(v, geometry.center_indices), geometry.anchor_mask)
         # One point-projection pair per scale, shared over anchor chunks.
+        # These live point banks are inputs to each chunk's checkpoint;
+        # do not recompute the banks separately for each anchor block.
         projected = tuple(scale.weight.project_points(v) for scale in self.scales)
         outputs = []
         max_k = max(self.neighbors)
+        replay_chunks = checkpoint_chunks and torch.is_grad_enabled()
         for start in range(0, geometry.anchor_count, message_chunk):
             end = min(start + message_chunk, geometry.anchor_count)
-            indices = geometry.indices[:, start:end, :max_k]
-            center = center_v[:, :, start:end]
-            neighbor = gather_tokens(v, indices)
-            center_idx = geometry.center_indices[:, start:end]
-            messages, means, validity, stats = [], [], [], []
-            scale_geometry = geometry.iter_message_geometry(prepared, start, end, max_k)
-            for (eta, radial), scale, static, (left_bank, right_bank) in zip(
-                    scale_geometry, self.scales, prepared.scales, projected):
-                length = static.mask.shape[-1]
-                mask = static.mask[:, start:end]
-                m = scale.message(center, neighbor[..., :length, :], eta, valid=mask)
-                left = gather_tokens(left_bank, center_idx)[..., None, :]
-                right = gather_tokens(right_bank, indices[..., :length])
-                logits = scale.weight.from_projections(left, right, eta, valid=mask[:, None])
-                with fp32(eta):
-                    valid_edge = mask[:, None]
-                    # Invalid values do not enter any reduction; in particular
-                    # the empty case has a finite denominator EPS.
-                    m = m.masked_fill(~valid_edge[..., None], 0)
-                    w = (radial[:, None] *
-                         learned_gate_sigmoid(logits.float())).masked_fill(~valid_edge, 0)
-                    # Normalize before multiplying/reducing messages:
-                    # an unnormalized weighted numerator can overflow even
-                    # when the specified normalized aggregate is finite.
-                    # Keep the exact epsilon denominator and gradients to w.
-                    normalized = _normalize_gc_weights(w, valid_edge)
-                    messages.append(_weighted_message_sum(normalized, m))
-                    if self.include_unweighted_mean:
-                        count = mask.sum(dim=-1).clamp_min(1)[:, None, :, None].float()
-                        means.append(zero_masked_mean(m, count))
-                validity.append(mask.any(dim=-1))
-                stats.append(static.stats[:, start:end])
-            valid_scale = torch.stack(validity, dim=-1)[:, None]
-            # Neither the gate nor the statistics branch contributes on a
-            # fully empty row. Mask before their learned transforms too.
-            # A valid anchor with no neighbors still retains its center
-            # feature in the final W_o[v_i,0,0].
-            has_scale = valid_scale.any(dim=-1)
-            logits = self.scale_gate(torch.cat((center.float(), *messages), dim=-1),
-                                     valid=has_scale)
-            stat = self.statistics(torch.cat(stats, dim=-1), valid=has_scale[:, 0])
-            with fp32(v):
-                alpha = masked_softmax(logits, valid_scale)
-                fused = _weighted_message_sum(alpha, torch.stack(messages, dim=-2))
-                # A biased stats MLP must not introduce a nonzero empty-neighborhood feature.
-                stat = stat.float().masked_fill(~valid_scale[:, 0].any(dim=-1)[..., None], 0)
-                stat = stat[:, None].expand(-1, x.shape[1], -1, -1)
-                parts = [center.float(), fused, stat]
-                if self.include_unweighted_mean:
-                    parts.append(_weighted_message_sum(alpha, torch.stack(means, dim=-2)))
-            y = self.out(torch.cat(parts, dim=-1))
-            outputs.append(zero_invalid(y, geometry.anchor_mask[:, start:end]))
+            args = (v, center_v, projected, geometry, prepared, start, end, max_k)
+            if replay_chunks:
+                outputs.append(checkpoint(self._aggregate_chunk, *args,
+                                          use_reentrant=False, preserve_rng_state=True))
+            else:
+                outputs.append(self._aggregate_chunk(*args))
         result = torch.cat(outputs, dim=-2)
         return result[:, 0] if ungrouped else result
 

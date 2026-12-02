@@ -1,6 +1,47 @@
-# RGFormer 施工证据 · v4.1.103 / EC-103
+# RGFormer 施工证据 · v4.1.104 / EC-104
 
-本文件是当前有效施工证据与关键历史实测的集中记录，不是从 EC-01 开始逐轮累加的完整日志。原始 EC-91 ZIP 保存完整 91 轮施工报告及旧 Git 历史。EC-103 实际生产优化及其验证如下；v4.1.91 恢复基线全量回归与旧轮次关键实测作为历史证据。
+本文件是当前有效施工证据与关键历史实测的集中记录，不是从 EC-01 开始逐轮累加的完整日志。原始 EC-91 ZIP 保存完整 91 轮施工报告及旧 Git 历史。EC-104 实际生产优化及其验证如下；v4.1.91 恢复基线全量回归与旧轮次关键实测作为历史证据。
+
+## EC-104 · Stem/Transition 静态多分块 GCResidual 激活重算
+
+输入包 `RGFormer_Construction_103_v4.1.103.zip`，SHA256 `3c440a6bbb16a217ef4e343380cb7df63a1ead211449a694087abbb71b0f3327`，Git HEAD `ab4cc04f68b9cd6bd5a99b4eea0789feb20dc49e`。依据 DESIGN §3.2–3.3、§8.3、§11.2 的原消息分块、独立学习、完整梯度及检查点资源规则。正式技术、数据、整体施工方案、YAML、网络参数、损失和生成规则不变。
+
+**实际生产优化。** 原 Stem 和 EncoderStage 的 GCResidual 使用 `_run` 包住整个残差单元，尽管 GC 前向按查询锚点分块，整残差 checkpoint 的反向重放仍可能集中重建多块边消息、权重及归约激活，且重放源点瓶颈与各尺度动态首层源投影。EC-104 在 `rgformer/convolution.py` 提取原每块全部尺度/消息/聚合/输出投影的共用 `_aggregate_chunk`，保留原逐块计算顺序、mask、统计、源身份、FP32 归一化、EPS、补偿归约、动态学习参数、多尺度门及可选未加权均值。`GeometryConvolution.forward` 保留原一次 `prepare`、源点投影、真实锚点中心投影及各尺度 `project_points`；可选 `checkpoint_chunks` 在梯度启用时把每个原查询块独立置于 `checkpoint(use_reentrant=False,preserve_rng_state=True)`，显式输入 live v、center_v、projected、geometry、prepared、start/end/maxK。各块仍读取完整原邻域前缀，执行全部尺度并输出 Token；仅沿原轴拼接输出，无近似、稀疏替代、历史截断或 detach。共享源投影及其可微计算图在重算边界之外保持，不重建源投影，不复制学习型投影给每个查询块。原静态几何缓存规则保持，无新增学习型边缓存。
+
+`rgformer/encoder.py` 将原 GCResidual 内容整理为 `_residual`，`Stem` 的 first/rest 和 `EncoderStage` 跨集合 transition/rest 显式传入原 `use_checkpoint`。仅当原 checkpoint 开启、梯度启用、静态源及锚坐标、anchor_count 大于 message_chunk 时启用独立分块重算；单块或可微坐标沿用原整残差 checkpoint。关闭 checkpoint 或 no_grad 采用原直接计算。冻结权重仍支持输入梯度。GRC 的原残差级策略、CGC/Structure/Decoder 的现行检查点策略、参数结构及配置保持。检查点粒度为内部资源实现选择；源投影图常驻、多个检查点元数据和调度可能产生额外成本，不将局部收益视为整网普适收益。
+
+**实际正式 Stem 首层 CPU 资源对照。** 直接从 EC-103 原 convolution.py、encoder.py 加载实际 GCResidual 与 GC 实现，旧路径采用原整残差 checkpoint，新路径执行实际 EC-104 静态多分块逻辑。正式 config.yaml 的8192输入点、1024锚点、输入通道32/输出64、邻域16/32/64、原 query chunk=256；B=1，8175有效输入点与17个NaN padding，真实空间采样及 KNN。相同模型初始化/输入 seed=10401、采样 seed=10402、训练随机态 seed=10403，CPU两线程、BF16 autocast 前向，退出 autocast 后对实际加权特征诊断目标反向（不是新增正式损失）。原/新各两个独立进程，old/new/new/old 顺序。共同采样、KNN 及输入构造在计时前完成；以 Linux `resource.getrusage(RUSAGE_SELF).ru_maxrss` 记录累计进程峰值 RSS（KiB）。
+
+| 版本 | 前向前峰值 KiB | 前向后峰值 KiB | 前后向总峰值 KiB | 前向ms | 反向ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| old | 296256 | 372004 | 523428 | 911.978 | 847.702 |
+| new | 296228 | 373052 | 426972 | 838.705 | 859.189 |
+| new | 296360 | 373912 | 427596 | 864.181 | 872.100 |
+| old | 296148 | 371812 | 522672 | 878.708 | 813.249 |
+
+峰值RSS中位数 510.79102→417.26953 MiB，相对减少 18.31%，绝对减少 93.52 MiB。四次实际前后向均完成，诊断损失均 -0.0020038438960909843，输入梯度 L2 范数均 0.001049469574354589，输出及输入和现有参数梯度全部有限。正式容量仅对照这些实际标量，不宣称全部梯度逐位一致；小容量专项另核对全部梯度。RSS包含运行时、CPU分配器、模型及其它进程内占用；不是实际CUDA峰值或激活字节数，不是整Stem/整网训练。两次独立进程/版的计时仅参考，不能保证加速。
+
+**功能专项。** 新增 `test_gc_residual_chunk_checkpoint_matches_whole_residual`：实际GCResidual，B=2、11源点、同集合或7跨集合锚点、3/尾部分块、三尺度2/5/7，真实重复坐标的源身份、padding NaN、训练Dropout、可选未加权均值，CPU FP32/BF16、训练权重或冻结权重。对比现行等价数学整残差 checkpoint 与实际新分块路径；观察真实独立块及其非重入/RNG参数，确认各块显式传入同一 live 源投影、各尺度点投影对象，源 Linear 前向执行次数旧2新1（含重放）。输出、诊断损失、全部输入/参数梯度按同后端容差（CPU输出精确）对照通过，padding 输入梯度为零，冻结输入梯度非零，冻结参数无梯度；前后向RNG一致。包含CUDA可用时设备分支，目前未执行。新增 `test_gc_residual_checkpoint_fallback_and_no_grad`：真实单块及可微坐标多块保持整残差checkpoint，实际反向至输入/可微坐标；no_grad不调用checkpoint且直接值一致。两项实际通过（2.095s）。原 GC/CGC 数值与梯度、组共享、GRC、跨层几何及完整自回归训练专项均保留。
+
+**实际相关功能回归。** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，CUDA available=False。
+
+```text
+python -m unittest -v tests.geometry_convolution tests.observation_encoder tests.dual_memory tests.incremental_decoder tests.set_supervision tests.full_workflow
+Ran 210 tests in 70.753s
+OK (skipped=5)
+EC-14 workflow: updates=2 draws=4 K=5 best=False fixed={'timeout': 5} inference=timeout plates=127 JSON_F=0.0
+```
+
+相关六模块210项（205通过、5跳过、0失败、0错误），新增2项计入总数。未重跑全量 test_core。实际跳过项：
+- test_cuda_bf16 (tests.geometry_convolution.TestConvolutions.test_cuda_bf16) ... skipped 'target CUDA BF16 device unavailable'
+- test_cuda_bf16 (tests.observation_encoder.TestObservationHierarchy.test_cuda_bf16) ... skipped 'target CUDA BF16 device unavailable'
+- test_cuda_bf16 (tests.dual_memory.TestDualMemoryIntegration.test_cuda_bf16) ... skipped 'target CUDA BF16 device unavailable'
+- test_cuda_bf16 (tests.incremental_decoder.TestIncrementalIntegration.test_cuda_bf16) ... skipped 'target CUDA BF16 device unavailable'
+- test_cuda_bf16_checkpoint (tests.set_supervision.TestRealSampleSupervision.test_cuda_bf16_checkpoint) ... skipped 'target CUDA BF16 device unavailable'
+
+真实小容量工作流2次update、4次draw、固定评价K=5均timeout，独立推理timeout、已ADD127块、无best、JSON F=0。证明实际训练/评价/推理/部署链路执行，不证明真实学习或正常EOS；ADD数由墙钟保护影响并非板数上限。宿主 spreadsheet runtime 启动警告未影响 unittest 退出码，不是项目依赖。
+
+**待验边界。** 目标CUDA分块checkpoint重放、可微源投影及其共享反向图的实际生命周期、BF16舍入、冻结/可微回退、CUDA peak allocated/reserved、各Transition及完整真实样本吞吐尚待统一实测。保留的源投影图及新checkpoint调度存在额外成本，局部18.31% CPU RSS节省不是整网显存保证。原正式规范、真实学习/正常EOS及全部历史待验保留在 DEFERRED_VALIDATION.md；后续施工以明确生产问题及实机证据驱动。
 
 ## EC-103 · Decoder 共享历史关系独立激活检查点
 
