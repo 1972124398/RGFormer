@@ -1,6 +1,33 @@
-# RGFormer 施工证据 · v4.1.151 / EC-151
+# RGFormer 施工证据 · v4.1.152 / EC-152
 
-本文件集中记录当前施工证据与关键历史实测。EC-151 的生产实现及 CPU 证据如下，EC-150 及更早记录保留；历史算法描述以现行源码为准。
+本文件集中记录当前施工证据与关键历史实测。EC-152 的生产实现及 CPU 证据如下，EC-151 及更早记录保留；历史算法描述以现行源码为准。
+
+## EC-152 · Weight EMA 同号局部首次可表示更新的舍入边界恢复
+
+**状态：** 正式生产源码整改完成，直接相关 CPU 功能回归通过。依据 DESIGN §8.3–8.5 的 FP32 Weight EMA 凸组合、成功更新及部署契约。本轮自主选择正常同号局部更新的真实误舍入问题，而非增加验证工具或更改正式公式。输入 Git `9162d679a6b78aca20b4be9398a0915d719adf0b`，输入 ZIP SHA256 `524b5aee8c7cb668119de324b76cdb3d6cc315489a298e5d53a3306b6eff914e`。
+
+**实际缺陷与修复。** EC-152 修复正常 decay 下同号 FP32 插值的首次半间距误判：decay=.99、shadow=1、raw=1+50*2**-23，旧结果1，新结果1+2**-23；decay=.9、shadow=1、raw=1+5*2**-23，旧结果1+2**-23，新结果1。跨 binade 算例 decay=.99、shadow 位模式0x3f7ffff4、raw 0x3f800013，旧结果0x3f7ffff4、新结果0x3f7ffff5。正常系数路径对有限同号同 binade、精确修正量不超过一个格点间距的行，利用实际 binary64 较小系数的整数比与 FP32 存储尾数距离，直接判定半间距及 nearest-even 奇偶，按位恢复主端点或朝远端的相邻值。跨 binade 且原结果在主端点一相邻值内的有限同号候选，并入原近抵消/极小结果掩码，复用每块至多4096行的精确 radix 核。同 binade 正常局部修复不需要 radix 或浮点乘积；原极小路径仍可复用精确核。其余非候选、原 EC-151 特殊端点、非有限传播、正式 EMA 公式、FP32 影子原地存储、pack、调度及部署 schema 保持；不增加设备 FP64 或持久状态。新增2项专项，直接相关31项 CPU 回归全部通过（5.940秒），含真实 RGFormer 默认 EMA 多阶段冻结/解冻。目标 Windows/CUDA、FTZ、实际候选率/工作区及真实工业学习与全部累计待验统一完成。
+
+**整数判定。** 对同号且存储指数相同的两个有限端点，以主端点绝对值位模式为 n，远端为 f，整数格点距离 k=abs(f-n)，较小的实际 binary64 系数 t=p/q（`as_integer_ratio`）。当 0<k 且 k*p<=q，结果必为主端点或向远端的一个相邻格点；若 2*k*p>q 则移动，若 2*k*p<q 则保持；等号按主端点最低位奇偶选择偶数。host 预先算 `divmod(q,2*p)` 及 `q//p`，设备侧只比较存储整数距离并写回位模式，避免设备浮点系数舍入、FMA/非 FMA 差异及中间乘积的额外舍入。相同存储指数的次正规格点同样等距，既有极小结果候选保持。不同指数时邻距可不均匀，使用原 native 结果位模式在主端点相邻范围的候选并入既有精确写回。两种路径均不修改原 raw。不存在新增持久状态、配置字段、设备 FP64 或重复候选压缩。
+
+**实测证据（Linux CPU / Python 3.13.5 / PyTorch 2.10.0+cpu，OMP/MKL 2线程）。**
+
+| 真实调用输入 | v4.1.151 CPU | v4.1.152 CPU / 独立 Fraction nearest-even |
+| --- | --- | --- |
+| .99, 1, 1+50*2**-23 | 0x3f800000 | 0x3f800001 |
+| .9, 1, 1+5*2**-23 | 0x3f800001 | 0x3f800000 |
+| .99, 0x3f7ffff4, 0x3f800013 | 0x3f7ffff4 | 0x3f7ffff5 |
+| .9, 0x3f7fffff, 0x3f800002 | 0x3f800000 | 0x3f7fffff |
+
+新增 `TestOptimization.test_weight_ema_same_sign_first_update_rounding`、`test_weight_ema_first_update_cross_binade_real_state`：以独立 Fraction 邻值距离比较检查同 binade 及跨 binade、实际 .99/.9/.999 等系数、正负方向、奇偶、中点、正常至次正规尺度、非连续存储、正常行隔离、实际 WeightEMA 参数/缓冲 pack、warmup、调度、独立快照与原地存储。新专项2项独立执行通过。随后执行：
+
+```text
+python -m unittest -v tests.training_engine.TestOptimization tests.training_engine.TestTrainingEngine.test_real_default_decay_frozen_then_unfrozen_ema
+Ran 31 tests in 5.940s
+OK
+```
+
+**边界与待验。** 本轮只恢复同 binade 的首格点范围及 native 结果在主端点一相邻值内的跨 binade 候选，不宣称其余普通插值的全域正确舍入或学习收益。新增全状态整数比较与临时张量的实际资源、跨 binade 候选率、Windows/Python 3.11/CUDA BF16、FTZ、目标设备位模式与跨设备 pack、完整 test_core/CLI/真实工业学习及正常 EOS 尚未实测。原有效待验及 v4.1.111 历史学习证据全部保持，按 DEFERRED_VALIDATION.md 统一验证。本轮未将工程性校验作为主要施工内容。
 
 ## EC-151 · Weight EMA 主系数舍入为 1 的对称端点更新恢复
 

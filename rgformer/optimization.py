@@ -377,6 +377,47 @@ def _blend_near_endpoint_ema_(shadow, source, decay):
     a.copy_(result)
 
 
+def _repair_ema_first_step(near_bits, far_bits, result_bits, use_delta, fraction):
+    """Resolve the first same-sign FP32 update from the actual coefficient.
+
+    Within one stored exponent binade the endpoints lie on a uniform
+    integer lattice (also true for subnormals). If their exact weighted
+    separation is at most one spacing, the rounded result is either the
+    dominant endpoint or its neighbor toward the other endpoint. Compare
+    the integer separation with the exact binary64 half-spacing threshold
+    and apply nearest-even by the dominant endpoint's stored parity.
+    No floating product, device FP64, or radix work is needed for these
+    lanes; in particular the native interpolation must not decide a tie.
+
+    Across binades the spacing is not uniform. Return a conservative mask
+    for the existing exact kernel when the native result is within one
+    stored neighbor of the dominant endpoint. The caller merges this
+    with the other repair masks into the same bounded candidate pass.
+    """
+    numerator, denominator = fraction.as_integer_ratio()
+    first, remainder = divmod(denominator, 2 * numerator)
+    last = denominator // numerator
+    near_mag = near_bits & 0x7fffffff
+    far_mag = far_bits & 0x7fffffff
+    offset = far_mag - near_mag
+    distance = offset.abs()
+    same_binade = ((near_bits ^ far_bits) & 0x7f800000) == 0
+    # For a common binade distance is at most 2**23-1; the host
+    # thresholds also fit int32 in the ordinary-coefficient branch.
+    local = use_delta & same_binade & (distance != 0) & (distance <= last)
+    move = distance > first
+    if remainder == 0:
+        move = move | ((distance == first) & ((near_bits & 1) != 0))
+    expected = near_bits + torch.where(move, offset.sign(), 0)
+    result_bits.copy_(torch.where(local, expected, result_bits))
+    # The exact kernel also handles a boundary at a power of two where
+    # the smaller adjacent spacing is half the larger one. Compare
+    # magnitudes so negative FP32 bit patterns never overflow subtraction.
+    result_mag = result_bits & 0x7fffffff
+    return (use_delta & ~same_binade
+            & ((result_mag - near_mag).abs() <= 1))
+
+
 @torch.no_grad()
 def _blend_weight_ema_(shadow: torch.Tensor, source: torch.Tensor, decay: float) -> None:
     """FP32 convex update, preserving constant states and cancelling tails.
@@ -389,8 +430,11 @@ def _blend_weight_ema_(shadow: torch.Tensor, source: torch.Tensor, decay: float)
     residual. For the existing cancellation band and tiny result lanes
     (including same-sign tiny blends), use stored bits and exact integer
     rounding. This preserves even sticky bits below two FP32 words.
-    Nonfinite inputs retain the original propagation semantics for positive
-    decay. State remains FP32; no device FP64 arithmetic is introduced.
+    For same-sign local updates resolve the first rounding boundary from
+    the exact coefficient and stored FP32 lattice, including cross-binade
+    candidates. Nonfinite inputs retain the original propagation semantics
+    for positive decay. State remains FP32; no device FP64 arithmetic is
+    introduced.
     """
     if decay == 0.0:
         shadow.copy_(source)
@@ -435,12 +479,15 @@ def _blend_weight_ema_(shadow: torch.Tensor, source: torch.Tensor, decay: float)
     # native signed-zero convention for pairs of exact zero endpoints,
     # and avoid the integer workspace for unchanged constant lanes.
     abits, bbits, rbits = (x.view(torch.int32) for x in (shadow, source, result))
+    near_bits, far_bits = ((bbits, abits) if decay <= 0.5 else (abits, bbits))
+    cross_binade = _repair_ema_first_step(
+        near_bits, far_bits, rbits, use_delta, fraction)
     nonzero = ((abits | bbits) & 0x7fffffff) != 0
     changed = (rbits != abits) | (rbits != bbits)
     tiny_result = (finite & nonzero & changed
                    & (result.abs() <= _EMA_TINY_RESULT_LIMIT))
-    _repair_ema_candidates(shadow, source, result, candidates | tiny_result,
-                           decay)
+    _repair_ema_candidates(shadow, source, result,
+                           candidates | tiny_result | cross_binade, decay)
     shadow.copy_(result)
 
 

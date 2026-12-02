@@ -907,3 +907,8 @@ py -3.11 diagnose.py infer --checkpoint model.pt --input scan.txt --timeout-seco
 - [ ] 目标设备实测极端 decay 的真实候选率、全状态预筛和4096行精确工作区、默认容量下的峰值及时间；默认 decay 保持普通路径，不宣称性能或真实学习提升。若 FTZ 发生，记录实际后端与失败阶段，不降低正式精度。
 - [ ] EC-01 至 EC-150 全部原有效待验、完整 test_core / CLI、真实 TensorBoard、第三方 PLY、真实工业数据、正常 EOS、P5、默认容量与资源实测保留，按 README §7 / DESIGN §11.2 集中完成，无需本轮分散验证。
 
+## EC-152 · Weight EMA 同号局部首次可表示更新的舍入边界恢复
+
+- [ ] 目标 Windows/Python3.11/CUDA BF16，执行 `tests.training_engine.TestOptimization.test_weight_ema_same_sign_first_update_rounding`、`tests.training_engine.TestOptimization.test_weight_ema_first_update_cross_binade_real_state` 及原真实默认 EMA 多阶段网络回归；检查实际 binary64 系数、FP32 位模式、同 binade 首格点、跨 binade 邻距、奇偶中点、正负、次正规/FTZ、非连续、跨设备、整数运算和 radix 工作块、原 pack/调度/独立快照。CPU 31项相关回归已通过；目标设备条件分支未执行。
+- [ ] 实测正常/default decay 的全状态整数比较及工作区、跨 binade 近端候选实际发生率、极端普通系数与4096行精确工作块、真实整网显存/耗时及学习。本轮不承诺其余普通插值全域正确舍入、性能或学习收益；若 FTZ 发生，记录实际设备失败阶段，不降低正式精度。
+- [ ] EC-01 至 EC-151 全部原有效待验、完整 test_core / CLI、真实 TensorBoard、第三方 PLY、真实工业数据、正常 EOS、P5、默认容量及资源实测保持，按 README §7 / DESIGN §11.2 统一完成。无需用户本轮逐项验证。
