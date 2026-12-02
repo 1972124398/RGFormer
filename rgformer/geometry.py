@@ -600,8 +600,13 @@ def spatial_dot3(left: torch.Tensor, right: torch.Tensor, *,
     binary units. TwoProduct gives the product tails; TwoSum also retains
     the rounding of the two additions and of the correction sum. Do not
     rescale physical coordinates or replace the dot's bilinear VJP.
-    Nonfinite operands/results, underflowed products and very disparate
-    product scales retain ordinary FP32 arithmetic.
+    If the two leading exact products cancel and the third lies outside
+    the shared working range, retain that third product in its original
+    physical units. This also covers a representable subnormal third
+    product on backends with gradual underflow. A nonzero contribution
+    from right_tail must not be dropped by this separate recovery.
+    Other out-of-range rows and nonfinite arithmetic retain the original
+    fallback.
 
     ``right_tail`` is optional detached rounding metadata from the original
     subtraction of stored FP32 coordinates, not an additional live input.
@@ -621,26 +626,46 @@ def spatial_dot3(left: torch.Tensor, right: torch.Tensor, *,
             nonzero = (a != 0) & (b != 0)
             magnitude = products.abs()
             normal = (~nonzero) | (magnitude >= torch.finfo(torch.float32).tiny)
-            near = (torch.isfinite(products).all(-1) & torch.isfinite(ordinary)
-                    & normal.all(-1) & (products > 0).any(-1)
-                    & (products < 0).any(-1)
-                    & (ordinary.abs() <= magnitude.amax(-1) * 0.5))
-            active = near[..., None] & nonzero
+            finite_mixed = (torch.isfinite(products).all(-1)
+                            & torch.isfinite(ordinary)
+                            & (products > 0).any(-1)
+                            & (products < 0).any(-1)
+                            & (ordinary.abs() <= magnitude.amax(-1) * 0.5))
+            near = finite_mixed & normal.all(-1)
+            # Include the potentially subnormal third product in the
+            # exponent metadata. The original bounded compensation still
+            # requires normal products; only exact leading cancellation
+            # may use this extra candidate.
+            active = finite_mixed[..., None] & nonzero
             high, low, exponent = _mantissa_product_parts(
                 a.masked_fill(~active, 0.0), b.masked_fill(~active, 0.0))
             # A zero product cannot set the common units. Nonzero FP32
             # frexp product exponents lie strictly above -512.
             common = exponent.masked_fill(~active, -512).amax(-1)
-            common = common.masked_fill(~near, 0)
+            common = common.masked_fill(~finite_mixed, 0)
             shift = (exponent - common[..., None]).masked_fill(~active, 0)
             # Each exact product of FP32 frexp mantissas is a multiple
             # of 2**-48. Within this range even its smallest nonzero low
-            # part stays normal in the common units. Outside it, keep
-            # the original dot rather than discard a tiny third term.
-            near = near & (shift >= -78).all(-1)
+            # part stays normal in the common units.
+            small = active & (shift < -78)
+            near = near & ~small.any(-1)
             shift = shift.clamp(-78, 0)
-            h0, h1, h2 = torch.ldexp(high, shift).unbind(-1)
-            l0, l1, l2 = torch.ldexp(low, shift).unbind(-1)
+            scaled_high = torch.ldexp(high, shift)
+            scaled_low = torch.ldexp(low, shift)
+            h0, h1, h2 = scaled_high.unbind(-1)
+            l0, l1, l2 = scaled_low.unbind(-1)
+
+            # A wide third term must never be scaled by the leading pair's
+            # units before their cancellation. Prove exact cancellation
+            # using *both* product words, not equality of rounded products.
+            # There are exactly two retained terms, so each of these sums
+            # compares two opposite finite FP32 values without loss.
+            wide_exact = (finite_mixed & (small.sum(-1) == 1)
+                          & (scaled_high.masked_fill(small, 0.0).sum(-1) == 0)
+                          & (scaled_low.masked_fill(small, 0.0).sum(-1) == 0))
+            # Only one product survives. Its native FP32 multiplication
+            # already rounded in physical units, not in the large units.
+            wide_value = products.masked_fill(~small, 0.0).sum(-1)
 
             main, e0 = _two_sum(h0, h1)
             main, e1 = _two_sum(main, h2)
@@ -658,6 +683,11 @@ def spatial_dot3(left: torch.Tensor, right: torch.Tensor, *,
             if right_tail is not None:
                 tail = right_tail.float()
                 tail_nonzero = (a != 0) & (tail != 0)
+                # EC-127's joint compensation is unchanged. Outside its
+                # common-unit range, do not claim an exact wide-pair
+                # reduction if an additional low-word product contributes.
+                wide_exact = (wide_exact & torch.isfinite(tail).all(-1)
+                              & ~tail_nonzero.any(-1))
                 joint = (near & torch.isfinite(tail).all(-1)
                          & tail_nonzero.any(-1))
                 tail_active = joint[..., None] & tail_nonzero
@@ -683,13 +713,15 @@ def spatial_dot3(left: torch.Tensor, right: torch.Tensor, *,
                                                    common - outer), outer)
                 recovered = torch.where(joint & torch.isfinite(combined),
                                         combined, recovered)
+            recovered = torch.where(wide_exact, wide_value, recovered)
+            selected = near | wide_exact
         if torch.is_grad_enabled() and ordinary.requires_grad:
             # The selected ordinary dot is finite. Keep the original
             # dot derivative (and its ordinary higher derivatives),
             # independently of the numerical masks and product tails.
-            live = ordinary.masked_fill(~near, 0.0)
+            live = ordinary.masked_fill(~selected, 0.0)
             recovered = recovered + (live - live.detach())
-        return torch.where(near, recovered, ordinary)
+        return torch.where(selected, recovered, ordinary)
 
 def _cross_value(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     """Three-dimensional FP32 cross product with close determinants repaired.

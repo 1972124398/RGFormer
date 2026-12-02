@@ -1,14 +1,14 @@
-RGFormer v4.1.127 / EC-127 · 施工交付记录
+RGFormer v4.1.128 / EC-128 · 施工交付记录
 
-输入包：012-c45f2f97-650e-4754-8296-b03bbebdebb1-RGFormer_Construction_126_v4.1.126.zip
-输入 SHA256：a10be6a873d3620db522a92b681c02e70df76227c7fa72123570d48a03d9efd5
-输入 Git HEAD：cb384e09b30916d11b8809fa4fb5c7c9e6e697bd
-本轮：Decoder 历史中心差低字与法向投影联合补偿。
-正式技术/数据/施工规范、模型参数、训练目标、评价及配置保持不变；工程版本递增为4.1.127。
-实际两条法向距离 0→1.053671194739536e-8，中心梯度恢复；联合抵消例修正符号，独立 Fraction 参考。实际 BOS/ADD 两头关系 MLP 及 CPU BF16 checkpoint 梯度通过。
+输入包：013-4976a6ed-2cf9-48ba-8095-efcec3854472-RGFormer_Construction_127_v4.1.127.zip
+输入 SHA256：6f408582d339917ce9b290048038f4a5ddf03402d61b619f7ac7b24ce4002cea
+输入 Git HEAD：9685305072718dc9d1cea89bb05c1609a2bc1634
+本轮：Decoder 历史法向投影宽指数精确抵消残差恢复。
+正式技术/数据/施工规范、模型参数、训练目标、评价及配置保持不变；工程版本递增为4.1.128。
+实际历史两条法向距离 0→5.84905010392065e-25，恢复中心 VJP；独立 Fraction、轴置换、符号、真零、CPU 次正规第三项及真实 BOS/ADD 两头关系 MLP/CPU BF16 checkpoint 梯度通过。
 Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5，CUDA available=False。
-直接相关85项：82通过、3 CUDA跳过、0失败、0错误；新增2项通过。相关回归50.148s，退出0。
+直接相关87项：84通过、3 CUDA跳过、0失败、0错误；新增2项通过。相关回归38.351s，退出0。
 未重跑全量test_core；目标 Windows/CUDA、真实工业数据/正常EOS、默认容量、第三方 PLY、EC-113未完成联合回归等累计待验保持。
-未测长历史性能；仅修复选中近抵消候选，非候选、宽指数跨度、FP32表示范围及普通VJP舍入边界保留。
+仅修复恰一项超跨度且主导乘积精确互抵、无有效尾字贡献的行；非选中、真实 FTZ、普通 VJP 舍入边界保留。未测长历史资源和真实学习效果。
 v4.1.111历史学习证据原样保留于ZIP外层MD/JSON，非本轮重跑。
 功能实测及文件摘要见 CONSTRUCTION_REPORT.md、SHA256SUMS.txt。
