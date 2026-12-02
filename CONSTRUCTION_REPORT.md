@@ -1,6 +1,49 @@
-# RGFormer 施工证据 · v4.1.99 / EC-99
+# RGFormer 施工证据 · v4.1.100 / EC-100
 
-本文件是当前有效施工证据与关键历史实测的集中记录，不是从 EC-01 开始逐轮累加的完整日志。原始 EC-91 ZIP 保存完整 91 轮施工报告及旧 Git 历史。EC-99 实际生产优化及其验证如下；v4.1.91 恢复基线全量回归与旧轮次关键实测作为历史证据。
+本文件是当前有效施工证据与关键历史实测的集中记录，不是从 EC-01 开始逐轮累加的完整日志。原始 EC-91 ZIP 保存完整 91 轮施工报告及旧 Git 历史。EC-100 实际生产优化及其验证如下；v4.1.91 恢复基线全量回归与旧轮次关键实测作为历史证据。
+
+## EC-100 · 观测编码同集合静态消息几何有界复用
+
+输入包 `RGFormer_Construction_99_v4.1.99.zip`，SHA256 `8920dad320957469977121a32fab57baa1c7834ca2f9bd1feeab711dd1d3c058`，Git HEAD `30e4b037e55cdd22cc33945202014b60ab5a666d`。依据 DESIGN §3.2 的同源点/锚点原始几何按需复用、尺度独立学习及分块规则、§3.3 和 §11.2。正式技术、数据、整体施工方案、YAML、模型架构及监督规则不变。
+
+**实际问题与生产整改。** 原同集合 Neighborhood 已共享最大K邻域、全局半径、有效mask、局部RMS和统计量，但各 GC 仍在相同查询块内重建相同相对坐标/物理距离，并对各尺度重复构造 eta 与固定径向核 exp(-0.5*eta[...,3].square())。EC-100 在 `rgformer/neighborhood.py` 新增有界 `iter_message_geometry`，每块未命中尺度共用原最大K raw_edges；按原准备尺度对象的 mask/RMS 生成描述与径向因子，保留恢复物理距离、无效边零描述和原FP32计算。只有 encoder `_same_geometry` 创建的当前静态同集合对象显式启用缓存，原跨集合、普通独立对象、可微坐标及不匹配 inference mode 使用流式重算。缓存以实际由该对象拥有的 ScaleGeometry 身份、start/end 和截断原始最大K 为键，避免不同半径、统计模式、K或分块的错误复用。`GeometryConvolution` 使用相同源索引前缀并消费 eta/radial；独立 kernel/position/dynamic MLP、源投影、权重、EPS归一化、多尺度门、可选未加权均值及全部参数/特征梯度不改。保留全部既有数值补偿和非有限处理。缓存只属于一次编码的不可变静态邻域，可被checkpoint保持至反向结束；不在模块/全局持久化，不跨样本。每对象缓存数值元素预算1048576（4MiB FP32逻辑数组）是本次工程内部选择；预算不容纳的块/尺度沿用流式计算，部分命中仍合法。多个对象、原特征反向状态及临时分配另计，不是总显存上限或容量限制。EC-99可微连续结构几何复用路径不变。
+
+**实际默认容量局部对照。** CPU两线程，seed=10001，按正式 config.yaml 的 Fine 配置（1024 Token、96通道、16/32/64邻域，geometry chunk=256、attention chunk=128）构造两个独立真实 GRCBlock，eval/inference_mode，1007有效点及17个非有限padding，依次运行相同几何对象上的两块。以生产 `cache_static_messages=False/True` 隔离复用（不宣称是整版训练计时）；首次静态prepare计入，初始共同KNN不计时。实际 hook 计数：
+
+| 项目 | 不复用 | EC-100 |
+| --- | ---: | ---: |
+| raw_edges（含prepare） | 36 | 8 |
+| observation_descriptor | 96 | 12 |
+| 固定径向核 | 96 | 12 |
+| 缓存数组元素 | 0 | 688128 |
+| 缓存条目 | 0 | 12 |
+| 两块前向时间中位数 ms | 2632.896 | 2311.998 |
+
+输出完全一致。三组交替计时原始值（ms）：不复用 [2468.731,2669.057,2632.896]；复用 [2311.998,2259.675,2552.157]。96→12 的实际 descriptor 调用对应87.5%减少，固定径向核为一一对应生产公式的计算次数；缓存为688128×4B=2.625MiB。CPU局部耗时减少约12.2%，不是完整训练或目标 CUDA 性能证据，不承诺净显存降低。缓存饱和可能增加局部重算，单消费者可能不获益。
+
+**原生产实现独立比较。** 从EC-99原始neighborhood.py、convolution.py、encoder.py加载实际生产类和编排，对相同小容量 Stem/Encoder 严格加载同一状态，使用相同B=2的20点样本（20/3有效点、重复记录和非有限padding）、相同参数、固定seed=10004/10005、训练Dropout、非整除分块5/5/7，实际执行CPU FP32普通路径及BF16非重入checkpoint。两场景所有TokenSet的特征、坐标、mask、源/原始索引、损失、897个参数梯度条目（含None状态）、最终CPU RNG均逐位一致。此为真实编码子系统参考，不声称所有真实数据/设备的完整训练轨迹必然一致。
+
+**功能专项。** 新增 `test_static_message_geometry_reuse_real_encoder_gradients`：实际同集合Stem/Encoder跨多个GC、独立EMA组及不同K列表、源身份、非有限padding、Dropout和RNG；预算禁用/启用的FP32及BF16 checkpoint、全部参数梯度和完整编码输出精确比较；真实记录原始边/描述的前向及含重放次数，核查每对象预算、实际缓存FP32无梯度、跨集合不缓存。包含目标CUDA可用时的真实设备分支，当前CPU执行。新增 `test_static_message_geometry_budget_and_scale_identity`：24元素预算恰好首块、剩余流式，半径/统计/最大K/分区隔离、padding eta零和径向1、inference mode隔离、可微坐标显式 opt-in 仍不缓存并执行实际backward。两项专项实际通过，9.774s。旧GC、CGC、KNN、恢复距离、数值/梯度补偿及真实模型测试全部保留。
+
+**实际相关功能回归。** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，CUDA available=False。
+
+```text
+python -m unittest -v tests.geometry_convolution tests.observation_encoder tests.dual_memory tests.incremental_decoder tests.set_supervision tests.full_workflow
+Ran 202 tests in 54.206s
+OK (skipped=5)
+EC-14 workflow: updates=2 draws=4 K=5 best=False fixed={'timeout': 5} inference=timeout plates=157 JSON_F=0.0
+```
+
+相关六模块202项（197通过、5跳过、0失败、0错误），新增2项专项计入总数。未重跑全量 test_core。跳过项：
+- test_cuda_bf16 (tests.geometry_convolution.TestConvolutions.test_cuda_bf16) ... skipped 'target CUDA BF16 device unavailable'
+- test_cuda_bf16 (tests.observation_encoder.TestObservationHierarchy.test_cuda_bf16) ... skipped 'target CUDA BF16 device unavailable'
+- test_cuda_bf16 (tests.dual_memory.TestDualMemoryIntegration.test_cuda_bf16) ... skipped 'target CUDA BF16 device unavailable'
+- test_cuda_bf16 (tests.incremental_decoder.TestIncrementalIntegration.test_cuda_bf16) ... skipped 'target CUDA BF16 device unavailable'
+- test_cuda_bf16_checkpoint (tests.set_supervision.TestRealSampleSupervision.test_cuda_bf16_checkpoint) ... skipped 'target CUDA BF16 device unavailable'
+
+真实小容量训练/评价/部署闭环完成2次update、4次draw、固定评价K=5均timeout、独立推理timeout、已ADD157块、未生成best、JSON F=0。该结果证明功能链路执行，未证明真实学习或正常EOS，ADD数受墙钟保护影响并非上限。宿主 spreadsheet runtime 启动警告未影响 unittest 实际退出码，不是项目依赖。
+
+**边界与施工收束。** 目标 Windows/CUDA 的静态 cache 使用、真实同后端梯度/舍入、checkpoint 生命周期、多邻域并存显存与实际性能仍待测。各对象4MiB缓存预算并非总资源上限；新增缓存可能在单消费者或特定配置无净收益。累计未完成验证均保留在 DEFERRED_VALIDATION.md。当前正式设计的核心源码和完整功能路径已经实现，后续优先以真实目标数据、正常 EOS、训练收敛、默认资源测量和明确缺陷驱动整改，而不是无条件无限递增 EC。尚未宣称完成目标环境或真实数据验收。
 
 ## EC-99 · 结构层内连续几何的有界可微复用
 

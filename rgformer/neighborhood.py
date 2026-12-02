@@ -2,8 +2,11 @@
 
 A Neighborhood belongs to ONE ordered source/anchor pair in one encoding,
 not to a network layer or a persistent module. Query once at maximum K;
-cache only indices/distances, masks (including restored-distance flags),\nlocal scales and token statistics.
-Relative edge coordinates are reconstructed in bounded query chunks.
+cache indices/distances, masks (including restored-distance flags),
+local scales and token statistics. Encoder-owned static same-set geometry
+may additionally retain bounded FP32 message descriptors/radial factors.
+Relative edge coordinates are reconstructed in bounded query chunks on
+cache misses; learned edge quantities are never cached here.
 """
 from __future__ import annotations
 
@@ -577,6 +580,12 @@ def _scale_statistics(delta, distance, mask, k, use_eigenvalues):
     return rms, stats.masked_fill(count == 0, 0)
 
 
+# Budget for the coordinate-only message cache of one static same-set
+# Neighborhood. Each cached edge has five FP32 descriptor values and
+# one fixed radial factor. This is not a model capacity or VRAM limit.
+_STATIC_MESSAGE_CACHE_ELEMENTS = 1048576
+
+
 class Neighborhood:
     """One maximum-K query. Inputs [B,M,3] and [B,M] bool masks.
 
@@ -587,7 +596,7 @@ class Neighborhood:
     """
     def __init__(self, source_xyz, source_mask, anchor_xyz, anchor_mask,
                  center_indices, *, max_neighbors: int, query_chunk: int,
-                 distance_mode: str = "direct"):
+                 distance_mode: str = "direct", cache_static_messages: bool = False):
         if (source_xyz.ndim != 3 or source_xyz.shape[-1] != 3
                 or anchor_xyz.ndim != 3 or anchor_xyz.shape[-1] != 3
                 or anchor_xyz.shape[0] != source_xyz.shape[0]
@@ -608,6 +617,14 @@ class Neighborhood:
         self.max_neighbors = max_neighbors
         self._prepared: dict[tuple, PreparedNeighborhood] = {}
         self._scales: dict[tuple[int, float, bool], ScaleGeometry] = {}
+        # The encoder constructs one static object per ordered anchor set.
+        # Do not keep an autograd graph or cache across independent inputs.
+        self._cache_static_messages = (
+            cache_static_messages and not source_xyz.requires_grad
+            and not anchor_xyz.requires_grad)
+        self._message_geometry = {}
+        self._message_elements = 0
+        self._message_inference_mode = torch.is_inference_mode_enabled()
         with fp32(source_xyz):
             self.source_xyz = source_xyz.float().masked_fill(~source_mask[..., None], 0)
             self.anchor_xyz = anchor_xyz.float().masked_fill(~anchor_mask[..., None], 0)
@@ -642,10 +659,12 @@ class Neighborhood:
             self.refined_distance_mask = torch.cat(refined_masks, dim=1)
 
     @classmethod
-    def same_set(cls, xyz, mask, *, max_neighbors, query_chunk, distance_mode="direct"):
+    def same_set(cls, xyz, mask, *, max_neighbors, query_chunk, distance_mode="direct",
+                 cache_static_messages=False):
         idx = torch.arange(xyz.shape[1], device=xyz.device).expand(xyz.shape[0], -1)
         return cls(xyz, mask, xyz, mask, idx, max_neighbors=max_neighbors,
-                   query_chunk=query_chunk, distance_mode=distance_mode)
+                   query_chunk=query_chunk, distance_mode=distance_mode,
+                   cache_static_messages=cache_static_messages)
 
     @property
     def anchor_count(self):
@@ -666,6 +685,46 @@ class Neighborhood:
             distance = torch.where(self.refined_distance_mask[:, start:end, :k],
                                    self.distances[:, start:end, :k], distance)
         return idx, delta, distance, valid
+
+    def iter_message_geometry(self, prepared: PreparedNeighborhood, start: int,
+                              end: int, max_k: int):
+        """Yield each scale's original descriptor and fixed radial factor.
+
+        Reuse only static coordinates of the same owned Neighborhood and
+        scale object (including its prepared mask/RMS). Cache misses share
+        one raw-edge pass at the configured maximum K. The budget covers
+        actual retained arrays; excess or nonstatic consumers stream as
+        before, without changing the requested scales or chunk sizes.
+        """
+        cache = (self._cache_static_messages and
+                 torch.is_inference_mode_enabled() == self._message_inference_mode)
+        # ScaleGeometry instances are owned by _scales for the lifetime of
+        # this Neighborhood, so their identity cannot be recycled here.
+        # Restrict reuse to those instances, not arbitrary caller metadata.
+        owned = {id(scale) for scale in self._scales.values()} if cache else ()
+        delta = distance = None
+        edge_count = min(max_k, self.indices.shape[-1])
+        for static in prepared.scales:
+            key = (id(static), start, end, edge_count)
+            reusable = cache and id(static) in owned
+            pair = self._message_geometry.get(key) if reusable else None
+            if pair is None:
+                if delta is None:
+                    _, delta, distance, _ = self.raw_edges(start, end, max_k)
+                length = static.mask.shape[-1]
+                eta = observation_descriptor(delta[..., :length, :],
+                                             distance[..., :length],
+                                             static.mask[:, start:end],
+                                             static.rms[:, start:end])
+                with fp32(eta):
+                    radial = torch.exp(-0.5 * eta[..., 3].square())
+                pair = (eta, radial)
+                elements = eta.numel() + radial.numel()
+                if (reusable and not eta.requires_grad and not radial.requires_grad
+                        and self._message_elements + elements <= _STATIC_MESSAGE_CACHE_ELEMENTS):
+                    self._message_geometry[key] = pair
+                    self._message_elements += elements
+            yield pair
 
     @torch.no_grad()
     def prepare(self, neighbors: Sequence[int], *, radius_factor: float,

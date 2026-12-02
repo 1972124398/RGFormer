@@ -56,7 +56,7 @@ def _same_geometry(tokens, max_k, compute):
         return None
     with torch.no_grad():
         return Neighborhood.same_set(tokens.xyz, tokens.mask, max_neighbors=max_k,
-                                     **_query_kwargs(compute))
+                                     cache_static_messages=True, **_query_kwargs(compute))
 
 
 def _cross_geometry(xyz, mask, sample, max_k, compute):

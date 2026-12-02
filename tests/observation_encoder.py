@@ -612,6 +612,193 @@ class TestObservationHierarchy(unittest.TestCase):
         out.square().sum().backward()
         self.assertIsNotNone(b.local_gate.first.weight.grad)
 
+    def test_static_message_geometry_reuse_real_encoder_gradients(self):
+        from rgformer import neighborhood as nb
+
+        original_raw = Neighborhood.raw_edges
+        original_desc = nb.observation_descriptor
+        budget = nb._STATIC_MESSAGE_CACHE_ELEMENTS
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            modes = [(False, False)]
+            if device == "cpu" or torch.cuda.is_bf16_supported():
+                modes.append((True, True))
+            for bf16, cp in modes:
+                with self.subTest(device=device, bf16=bf16, checkpoint=cp):
+                    model = deepcopy(self.model)
+                    # Reuse the same ordered set through multiple real
+                    # stem and stage convolutions; independent EMA groups
+                    # exercise distinct learned consumers of the geometry.
+                    model["stem"]["conv_layers"] = 3
+                    model["encoder"]["stages"][0]["depth"] = 2
+                    model["encoder"]["stages"][0]["geometry_ema"] = {
+                        "share_group_weights": False, "neighbors": [3, 7]}
+                    model["encoder"]["block"]["dropout"] = .1
+                    model["encoder"]["drop_path_max"] = .1
+                    model["gc"]["dropout"] = .1
+                    model, _ = resolve_model_config(model, self.cfg["geometry"])
+                    torch.manual_seed(10002)
+                    stem, encoder = Stem(model).to(device), Encoder(model).to(device)
+                    xyz = self.xyz.to(device)
+                    mask = self.mask.to(device)
+                    # Coincident real records retain their own source
+                    # identity; padding contains genuine nonfinite data.
+                    xyz = xyz.clone()
+                    xyz[:, 1] = xyz[:, 0]
+                    compute = dict(self.compute, geometry_message_chunk=5,
+                                   attention_query_chunk=5, knn_query_chunk=7)
+                    results = []
+                    for reuse in (False, True):
+                        for module in (stem, encoder):
+                            module.zero_grad(set_to_none=True)
+                        calls = {}
+                        desc_count = [0]
+                        def raw(g, *args, **kwargs):
+                            calls[g] = calls.get(g, 0) + 1
+                            return original_raw(g, *args, **kwargs)
+                        def descriptor(*args, **kwargs):
+                            desc_count[0] += 1
+                            return original_desc(*args, **kwargs)
+                        torch.manual_seed(10003)
+                        with (patch.object(nb, "_STATIC_MESSAGE_CACHE_ELEMENTS",
+                                           budget if reuse else 0),
+                              patch.object(Neighborhood, "raw_edges", raw),
+                              patch.object(nb, "observation_descriptor", descriptor)):
+                            with torch.autocast(device, dtype=torch.bfloat16, enabled=bf16):
+                                levels = encode_observation_levels(
+                                    stem, encoder, xyz, mask, sampling_seed=42,
+                                    grid_resolution=32, compute=compute, use_checkpoint=cp)
+                            # Not the nearly constant square of normalized
+                            # activations. Exercise actual feature gradients.
+                            loss = sum((t.features.float() * torch.linspace(
+                                -.6, .7, t.features.numel(), device=device).reshape_as(
+                                    t.features)).mean() for t in levels)
+                            forward_count = (sum(calls.values()), desc_count[0])
+                            fwd_rng = torch.get_rng_state().clone()
+                            fwd_cuda = (torch.cuda.get_rng_state().clone()
+                                        if device == "cuda" else None)
+                            loss.backward()
+                            complete_count = (sum(calls.values()), desc_count[0])
+                        same_sets = [g for g in calls if g._cache_static_messages]
+                        cross_sets = [g for g in calls if not g._cache_static_messages]
+                        self.assertTrue(same_sets)
+                        self.assertTrue(cross_sets)
+                        for g in cross_sets:
+                            self.assertEqual(g._message_elements, 0)
+                            self.assertEqual(g._message_geometry, {})
+                        for g in same_sets:
+                            self.assertLessEqual(g._message_elements, budget if reuse else 0)
+                            self.assertEqual(g._message_elements, sum(
+                                a.numel()+b.numel() for a,b in g._message_geometry.values()))
+                            for eta, radial in g._message_geometry.values():
+                                self.assertEqual(eta.dtype, torch.float32)
+                                self.assertEqual(radial.dtype, torch.float32)
+                                self.assertFalse(eta.requires_grad)
+                                self.assertFalse(radial.requires_grad)
+                        if reuse:
+                            self.assertTrue(any(g._message_elements > 0 for g in same_sets))
+                        grads = {}
+                        for prefix, module in (("stem", stem), ("encoder", encoder)):
+                            for name,p in module.named_parameters():
+                                if p.grad is not None:
+                                    self.assertTrue(torch.isfinite(p.grad).all().item(), name)
+                                grads[prefix+"."+name] = (None if p.grad is None else
+                                                           p.grad.detach().clone())
+                        self.assertGreater(stem.input_projection.weight.grad.abs().sum().item(), 0.)
+                        for t in levels:
+                            self.assertTrue(torch.isfinite(t.features).all().item())
+                            self.assertTrue((t.features[~t.mask] == 0).all().item())
+                        results.append((tuple(tuple(v.detach().clone() for v in t) for t in levels),
+                            grads, forward_count, complete_count,
+                            (fwd_rng,fwd_cuda,torch.get_rng_state().clone(),
+                             torch.cuda.get_rng_state().clone() if device == "cuda" else None)))
+                    old,new = results
+                    self.assertLess(new[2][0], old[2][0])
+                    self.assertLess(new[2][1], old[2][1])
+                    self.assertLess(new[3][0], old[3][0])
+                    self.assertLess(new[3][1], old[3][1])
+                    for a,b in zip(old[0],new[0]):
+                        for x,y in zip(a,b):
+                            if x.is_floating_point():
+                                torch.testing.assert_close(x,y,
+                                    rtol=0 if device=="cpu" else 2e-5,
+                                    atol=0 if device=="cpu" else 2e-6)
+                            else:
+                                self.assertTrue(torch.equal(x,y))
+                    for name,a in old[1].items():
+                        b = new[1][name]
+                        self.assertEqual(a is None,b is None,name)
+                        if a is not None:
+                            torch.testing.assert_close(a,b,
+                                rtol=0 if device=="cpu" else (2e-2 if bf16 else 3e-4),
+                                atol=0 if device=="cpu" else 5e-6,msg=name)
+                    for a,b in zip(old[4],new[4]):
+                        self.assertEqual(a is None,b is None)
+                        if a is not None:
+                            self.assertTrue(torch.equal(a,b))
+
+    def test_static_message_geometry_budget_and_scale_identity(self):
+        from rgformer import neighborhood as nb
+        xyz = torch.tensor([[[0.,0.,0.],[0.,0.,0.],[.1,.3,0.],
+                             [.2,0.,.1],[float("nan")]*3]])
+        mask = torch.tensor([[True,True,True,True,False]])
+        opts = dict(radius_factor=1.5,use_eigenvalues=False,message_chunk=2)
+        def make(reuse):
+            return Neighborhood.same_set(xyz,mask,max_neighbors=4,query_chunk=2,
+                                         cache_static_messages=reuse)
+        # A 2-query, 2-key cache entry takes exactly 24 FP32 values.
+        with patch.object(nb,"_STATIC_MESSAGE_CACHE_ELEMENTS",24):
+            cached = make(True)
+            uncached = make(False)
+            p = cached.prepare([2,4],**opts)
+            q = uncached.prepare([2,4],**opts)
+            a = tuple(cached.iter_message_geometry(p,0,2,4))
+            b = tuple(cached.iter_message_geometry(p,0,2,4))
+            expected = tuple(uncached.iter_message_geometry(q,0,2,4))
+            self.assertEqual(cached._message_elements,24)
+            self.assertIs(a[0][0],b[0][0])
+            self.assertIs(a[0][1],b[0][1])
+            self.assertIsNot(a[1][0],b[1][0])
+            for av,bv,ev in zip(a,b,expected):
+                for x,y,z in zip(av,bv,ev):
+                    torch.testing.assert_close(x,y,rtol=0,atol=0)
+                    torch.testing.assert_close(x,z,rtol=0,atol=0)
+            # Distinct scale configuration or maxK/chunk must not read
+            # a cached array of incompatible geometry.
+            for altered, start, end, k in (
+                    (cached.prepare([2,4],**dict(opts,radius_factor=.5)),0,2,4),
+                    (cached.prepare([2,4],**dict(opts,use_eigenvalues=True)),0,2,4),
+                    (cached.prepare([2],**opts),0,2,2),
+                    (p,2,4,4),(p,0,1,4)):
+                result = tuple(cached.iter_message_geometry(altered,start,end,k))
+                self.assertIsNot(result[0][0],a[0][0])
+                for static,(eta,radial) in zip(altered.scales,result):
+                    self.assertEqual(eta.shape[:3],static.mask[:,start:end].shape)
+                    self.assertTrue(torch.isfinite(eta).all().item())
+                    self.assertTrue(torch.isfinite(radial).all().item())
+                self.assertEqual(cached._message_elements,24)
+            # The padded anchor's eta stays finite zero; the radial value
+            # follows the original formula, with mask applied in GC.
+            eta,radial = tuple(cached.iter_message_geometry(p,4,5,4))[0]
+            self.assertTrue((eta==0).all().item())
+            self.assertTrue((radial==1).all().item())
+            with torch.inference_mode():
+                other = tuple(cached.iter_message_geometry(p,0,2,4))
+                self.assertIsNot(other[0][0],a[0][0])
+            self.assertEqual(cached._message_elements,24)
+        # An explicit request to cache differentiable coordinates must
+        # not cause a detached or stale coordinate graph.
+        u = xyz[:,:4].clone().requires_grad_()
+        dynamic = Neighborhood.same_set(u,mask[:,:4],max_neighbors=4,
+                                        query_chunk=2,cache_static_messages=True)
+        p = dynamic.prepare([2,4],**opts)
+        a = tuple(dynamic.iter_message_geometry(p,0,2,4))
+        self.assertFalse(dynamic._cache_static_messages)
+        self.assertEqual(dynamic._message_geometry,{})
+        self.assertTrue(all(x.requires_grad for pair in a for x in pair))
+        sum(v.sum() for pair in a for v in pair).backward()
+        self.assertTrue(torch.isfinite(u.grad).all().item())
+        self.assertGreater(u.grad.abs().sum().item(),0.)
+
     def test_checkpoint_and_runtime_chunks(self):
         self.model["encoder"]["block"]["dropout"] = .1
         self.model["encoder"]["drop_path_max"] = .1

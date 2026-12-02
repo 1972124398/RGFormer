@@ -1,6 +1,6 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.99 / EC-99。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.100 / EC-100。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
@@ -586,3 +586,10 @@ py -3.11 diagnose.py infer --checkpoint model.pt --input scan.txt --timeout-seco
 - 目标 Windows/Python 3.11/PyTorch 2.10.0 cu128/RTX 50：执行 `tests.dual_memory.TestStructureMemory.test_layer_geometry_reuse_real_gradients_rng_and_checkpoint`、`test_layer_geometry_cache_budget_modes_and_standalone`，以及 `tests.geometry_convolution`、`tests.dual_memory`、`tests.incremental_decoder`、`tests.set_supervision`、`tests.full_workflow`，最终统一 `test_core`。真实多层共享/独立 EMA 组与 FP32/BF16 非重入 checkpoint 专项含 CUDA 可用时实际设备分支，目前仅 CPU 执行；直接预算/模式/无状态 helper 专项为 CPU。核查目标设备的逐块几何值、每尺度平方距离乘积、真实 reference_init/learned U/上层参考更新的完整梯度、共享图各消费者、Dropout 与 RNG、更新后新建缓存、同设备舍入及 checkpoint 重放。cache 启用与原逐CGC计算的数学一致，U 梯度先沿共享中间图汇合，FP32 累加次序和 BF16 上游舍入可不同；当前 CPU 原层对照普通值差异极小，不承诺所有设备/极端输入逐位一致。重点实测有限超范围上游梯度经多分支共享范数/尺度/距离核合并后的中间溢出、相消、FTZ 和真实非有限传播；已有单 CGC 稳定 VJP 未替换，跨分支累加不是任意范围的精确归约。
 - 按 `diagnose.py train` / `diagnose.py infer` 及 README §7 测量正式 structure 编码和完整 train/eval/infer 时间、GPU 分配器峰值与 checkpoint 资源，分别对照原 EC-98、EC-99 启用复用及超预算回退。在 EC-99 实际生产层以 `_reuse_continuous_geometry=False/True` 隔离复用路径，正式64结构/512观测 Token 的单层 CPU 记录 raw_edges4→1、描述12→3，固定距离核随描述一同计算；saved_tensors_hooks 保存逻辑字节数206771096→205493072，计时见施工报告。不是唯一存储或峰值显存，不保证整网或 CUDA 同幅加速；首次仅描述缓存实验有局部变慢，最终版增加固定距离核共用后局部前向改善，计时仍有环境噪声。
 - 仅缓存当前层的可微坐标描述及平方距离数组（每边每尺度6个 FP32 数值），内部262144元素/1MiB预算由本轮选择；超过预算、单次消费者或不匹配的分块/尺度/执行模式沿用流式计算，不限制模型 Token/尺度或生成板数。当前层最后 CGC 后清空，下一层与 checkpoint 重新构造；无持久参数或 buffer、无跨样本缓存、无学习型 MLP/特征/权重共用、无 U detach。整个层的反向图可能保留消费者所需几何；预算仅针对可见缓存数组。正式规范、配置、旧专项及所有待验、真实学习/正常EOS均保留。
+
+## EC-100 · 观测编码同集合静态消息几何的有界复用
+
+- 目标 Windows/Python 3.11/PyTorch 2.10.0 cu128/RTX 50：执行 `tests.observation_encoder.TestObservationHierarchy.test_static_message_geometry_reuse_real_encoder_gradients`、`test_static_message_geometry_budget_and_scale_identity`，及 `tests.geometry_convolution`、`tests.observation_encoder`、`tests.dual_memory`、`tests.incremental_decoder`、`tests.set_supervision`、`tests.full_workflow`，最终统一 `test_core`。真实 Stem/Encoder 专项包含 CUDA 可用时的 FP32 和 BF16 checkpoint 设备分支，当前仅 CPU；预算/身份/可微回退专项为 CPU。目标核对相同设备下源索引、mask、尺度描述、固定径向核、全部特征/参数梯度及 Dropout/RNG 与原 EC-99 逐块路径一致性；覆盖同集合跨 stage、独立/共享EMA、邻域配置差异、部分缓存/超预算、不同分块、非有限padding、EC-80恢复物理距离、原高范围与补偿。无跨设备逐位一致要求。
+- 以 `diagnose.py train` / `diagnose.py infer` 和 DESIGN §11.2 实测默认真实数据的 Stem/Encoder、checkpoint重放、完整update/生成、显存峰值及allocator生命周期，对照禁用复用与启用。EC-100 每个静态同集合 Neighborhood 最多保留1048576个 FP32 值（4MiB），缓存条目按实际 ScaleGeometry 身份、start/end 和截断后的原始最大K隔离；每边eta5项、径向因子1项。默认 Fine 的缓存688128元素/2.625MiB；多个邻域与checkpoint可同时保留，4MiB不是总显存限制，亦非模型容量上限；缓存饱和可能只复用部分尺度/块，剩余原流式计算。实际额外占用、节省的重复计算、前后向吞吐、长序列资源收益由目标设备决定，不保证净显存下降或所有规模加速。
+- CPU正式 Fine 两实际GRC Block 的不复用/复用对照：包含首次静态prepare、不含共同KNN，raw_edges36→8，描述/径向核各96→12，三组交替计时中位数2632.896→2311.998ms，完全一致输出。该结果是局部CPU推理态前向，不代表默认完整训练、CUDA kernel、物理同步或端到端速度。小容量实际 EC-99 原生产 Stem/Encoder 的 FP32/BF16 checkpoint 全部输出、损失、897个参数梯度条目及RNG一致。
+- 仅原编码所有的当前静态坐标对象可复用；构造后按原不变几何契约使用，禁止跨样本或原位修改其数据。普通Neighborhood、跨集合、可微坐标及不匹配执行模式不缓存。几何描述/固定径向核之外的所有学习参数、消息、动态权重、归一化、聚合、随机调用及原模型状态保持，EC-99连续可微结构缓存亦不改。目标真实训练/正常EOS、TensorBoard、PLY和原全部待验继续集中处理。100轮源码施工不等于实机验收完成；此后的生产EC应由真实问题或目标验证证据驱动。

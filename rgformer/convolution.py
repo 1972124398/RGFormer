@@ -24,8 +24,7 @@ from ._fp32_words import _two_sum, sum_words
 from .geometry import EPS
 from .numeric_contract import require_fp32_scalar
 from .measurement import geometry_phase
-from .neighborhood import (Neighborhood, PreparedNeighborhood, ContinuousGeometry,
-                           observation_descriptor)
+from .neighborhood import (Neighborhood, PreparedNeighborhood, ContinuousGeometry)
 
 
 def _bottleneck(out_dim: int, cfg: dict) -> int:
@@ -510,18 +509,16 @@ class GeometryConvolution(nn.Module):
         max_k = max(self.neighbors)
         for start in range(0, geometry.anchor_count, message_chunk):
             end = min(start + message_chunk, geometry.anchor_count)
-            indices, delta, distance, _ = geometry.raw_edges(start, end, max_k)
+            indices = geometry.indices[:, start:end, :max_k]
             center = center_v[:, :, start:end]
             neighbor = gather_tokens(v, indices)
             center_idx = geometry.center_indices[:, start:end]
             messages, means, validity, stats = [], [], [], []
-            for scale, static, (left_bank, right_bank) in zip(
-                    self.scales, prepared.scales, projected):
+            scale_geometry = geometry.iter_message_geometry(prepared, start, end, max_k)
+            for (eta, radial), scale, static, (left_bank, right_bank) in zip(
+                    scale_geometry, self.scales, prepared.scales, projected):
                 length = static.mask.shape[-1]
                 mask = static.mask[:, start:end]
-                rms = static.rms[:, start:end]
-                eta = observation_descriptor(delta[..., :length, :],
-                                             distance[..., :length], mask, rms)
                 m = scale.message(center, neighbor[..., :length, :], eta, valid=mask)
                 left = gather_tokens(left_bank, center_idx)[..., None, :]
                 right = gather_tokens(right_bank, indices[..., :length])
@@ -531,7 +528,7 @@ class GeometryConvolution(nn.Module):
                     # Invalid values do not enter any reduction; in particular
                     # the empty case has a finite denominator EPS.
                     m = m.masked_fill(~valid_edge[..., None], 0)
-                    w = (torch.exp(-0.5 * eta[..., 3].square())[:, None] *
+                    w = (radial[:, None] *
                          learned_gate_sigmoid(logits.float())).masked_fill(~valid_edge, 0)
                     # Normalize before multiplying/reducing messages:
                     # an unnormalized weighted numerator can overflow even
