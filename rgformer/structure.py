@@ -17,7 +17,8 @@ from .config import effective_module_gc
 from .convolution import ContinuousGeometryConvolution
 from .geometry_ema import GeometryEMA
 from .memory import MemoryBank
-from .neighborhood import _LayerContinuousGeometry
+from .neighborhood import (_LayerContinuousGeometry,
+                           _prepare_continuous_checkpoint_geometry)
 
 
 def _stack(layers, x, geometry, chunk):
@@ -83,18 +84,15 @@ class StructureLayer(nn.Module):
     def _residual(self, x, update, scale):
         return x + scale(self.dropout(update))
 
-    def forward(self, z, u, mask, observation_features, observation_xyz,
-                observation_mask, message_chunk, attention_chunk):
-        geometry = _LayerContinuousGeometry(
-            u, self._continuous_scales, message_chunk,
-            reuse=self._reuse_continuous_geometry)
-        if self.local_active:
-            normalized = self.local_norm(z)
-            local = _stack(self.local_gc, normalized, geometry, message_chunk)
-            local = self.ca(local, mask)
-            local = self.ema(local, mask, geometry, message_chunk=message_chunk)
-            z = self._residual(z, self.local_gate(normalized, local), self.local_scale)
+    def _local_residual(self, z, mask, geometry, message_chunk):
+        normalized = self.local_norm(z)
+        local = _stack(self.local_gc, normalized, geometry, message_chunk)
+        local = self.ca(local, mask)
+        local = self.ema(local, mask, geometry, message_chunk=message_chunk)
+        return self._residual(z, self.local_gate(normalized, local), self.local_scale)
 
+    def _cross_residual(self, z, u, mask, observation_features,
+                        observation_xyz, observation_mask, attention_chunk):
         # A real structure token can have no observation keys. Its cross
         # residual is identically zero, including the gate and norm gradients.
         # Mask before normalization and the gate's hidden affines, not only
@@ -105,17 +103,18 @@ class StructureLayer(nn.Module):
         cross = self.cross_attention(normalized, u, mask, observation_features,
                                      observation_xyz, observation_mask,
                                      query_chunk=attention_chunk)
-        z = self._residual(z, self.cross_gate(normalized, cross, valid=cross_active),
-                           self.cross_scale)
+        return self._residual(z, self.cross_gate(normalized, cross, valid=cross_active),
+                              self.cross_scale)
 
+    def _self_residual(self, z, u, mask, geometry, message_chunk, attention_chunk):
         normalized = self.self_norm(z)
         local = _stack(self.pre_gc, normalized, geometry, message_chunk)
         local = self.self_attention(local, u, mask, local, u, mask,
                                     query_chunk=attention_chunk)
         local = _stack(self.post_gc, local, geometry, message_chunk)
-        geometry.release_scale_geometry()
-        z = self._residual(z, self.self_gate(normalized, local), self.self_scale)
+        return self._residual(z, self.self_gate(normalized, local), self.self_scale)
 
+    def _ffn_and_reference(self, z, u):
         z = self._residual(z, self.ffn(self.ffn_norm(z)), self.ffn_scale)
         # The reference MLP follows feature autocast; the actual coordinate
         # update (including tanh and addition) is FP32. No detach or clipping.
@@ -123,6 +122,48 @@ class StructureLayer(nn.Module):
         with fp32(u):
             u = u.float() + self.reference_step * fp32_geometry_tanh(delta)
         return z, u
+
+    def _whole_layer(self, z, u, mask, observation_features, observation_xyz,
+                     observation_mask, message_chunk, attention_chunk):
+        geometry = _LayerContinuousGeometry(
+            u, self._continuous_scales, message_chunk,
+            reuse=self._reuse_continuous_geometry)
+        if self.local_active:
+            z = self._local_residual(z, mask, geometry, message_chunk)
+        z = self._cross_residual(z, u, mask, observation_features,
+                                 observation_xyz, observation_mask, attention_chunk)
+        z = self._self_residual(z, u, mask, geometry, message_chunk, attention_chunk)
+        geometry.release_scale_geometry()
+        return self._ffn_and_reference(z, u)
+
+    def forward(self, z, u, mask, observation_features, observation_xyz,
+                observation_mask, message_chunk, attention_chunk, *,
+                use_checkpoint=False):
+        args = (z, u, mask, observation_features, observation_xyz,
+                observation_mask, message_chunk, attention_chunk)
+        if not (use_checkpoint and torch.is_grad_enabled()):
+            return self._whole_layer(*args)
+        # Keep the original whole-layer streaming checkpoint for large
+        # geometry or a layer without multiple geometry consumers. For
+        # eligible layers, separate geometry construction and residuals
+        # so the local and self CGC graphs need not be reconstructed at
+        # once. Never pass a mutable lazy cache between checkpoint frames.
+        candidate = _LayerContinuousGeometry(
+            u, self._continuous_scales, message_chunk,
+            reuse=self._reuse_continuous_geometry)
+        def cp(fn, *inputs):
+            return checkpoint(fn, *inputs, use_reentrant=False, preserve_rng_state=True)
+        if not candidate._reuse:
+            return cp(self._whole_layer, *args)
+        del candidate
+        geometry = cp(_prepare_continuous_checkpoint_geometry, u,
+                      self._continuous_scales, message_chunk)
+        if self.local_active:
+            z = cp(self._local_residual, z, mask, geometry, message_chunk)
+        z = cp(self._cross_residual, z, u, mask, observation_features,
+               observation_xyz, observation_mask, attention_chunk)
+        z = cp(self._self_residual, z, u, mask, geometry, message_chunk, attention_chunk)
+        return cp(self._ffn_and_reference, z, u)
 
 
 class StructureEncoder(nn.Module):
@@ -156,12 +197,7 @@ class StructureEncoder(nn.Module):
     def forward(self, observation: MemoryBank, *, compute, use_checkpoint=False):
         z, u, mask = self.initial_tokens(observation)
         for layer in self.layers:
-            # Explicit inputs to non-reentrant checkpoint; no closure over
-            # a reference variable that could later be rebound.
-            args = (z, u, mask, observation.features, observation.xyz, observation.mask,
-                    compute["geometry_message_chunk"], compute["attention_query_chunk"])
-            if use_checkpoint and torch.is_grad_enabled():
-                z, u = checkpoint(layer, *args, use_reentrant=False, preserve_rng_state=True)
-            else:
-                z, u = layer(*args)
+            z, u = layer(z, u, mask, observation.features, observation.xyz,
+                         observation.mask, compute["geometry_message_chunk"],
+                         compute["attention_query_chunk"], use_checkpoint=use_checkpoint)
         return MemoryBank(self.output_norm(z), u, mask)

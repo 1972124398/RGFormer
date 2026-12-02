@@ -971,6 +971,160 @@ class TestStructureMemory(unittest.TestCase):
                             else:
                                 self.assertTrue(torch.equal(a, b))
 
+    def test_structure_residual_checkpoint_matches_whole_layer(self):
+        from rgformer import structure, neighborhood
+        from torch.utils.checkpoint import checkpoint
+
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for device in devices:
+            modes = [False]
+            if device == "cpu" or torch.cuda.is_bf16_supported():
+                modes.append(True)
+            for bf16 in modes:
+                for shared, frozen, empty in ((True, False, False),
+                                               (False, False, True),
+                                               (True, True, False)):
+                    with self.subTest(device=device, bf16=bf16, shared=shared,
+                                      frozen=frozen, empty=empty):
+                        cfg = deepcopy(self.model)
+                        st = cfg["structure_encoder"]
+                        st.update(tokens=5, ema_groups=4, dropout=.15)
+                        st["geometry_ema"]["share_group_weights"] = shared
+                        st["attention"]["dropout"] = .1
+                        st["ffn"]["dropout"] = .2
+                        st["gc"]["dropout"] = .1
+                        torch.manual_seed(10203)
+                        layer = StructureEncoder(cfg).layers[0].to(device)
+                        layer.train(not frozen).requires_grad_(not frozen)
+                        z0 = torch.randn(2, 5, st["dim"], device=device)
+                        u0 = torch.randn(2, 5, 3, device=device) * .3
+                        # Real coincident continuous reference pairs.
+                        u0[:, 1] = u0[:, 0]
+                        mask = torch.ones(2, 5, dtype=torch.bool, device=device)
+                        obs = self.observation(device)
+                        om = obs.mask.clone()
+                        if empty:
+                            om[1].zero_()
+                        xyz0 = obs.xyz.masked_fill(~om[..., None], float("nan"))
+                        f0 = obs.features.detach().masked_fill(~om[..., None], float("nan"))
+                        weights = (torch.randn_like(z0), torch.randn_like(u0))
+                        states = []
+                        for split in (False, True):
+                            layer.zero_grad(set_to_none=True)
+                            inputs = [v.detach().clone().requires_grad_()
+                                      for v in (z0, u0, f0, xyz0)]
+                            z, u, f, xyz = inputs
+                            args = (z, u, mask, f, xyz, om, 2, 3)
+                            names, prepared, consumers = [], [], []
+
+                            def observe(fn, *a, **kw):
+                                names.append(fn.__name__)
+                                self.assertFalse(kw["use_reentrant"])
+                                self.assertTrue(kw["preserve_rng_state"])
+                                if fn.__name__ in ("_local_residual", "_self_residual"):
+                                    consumers.append(a[2] if fn.__name__ == "_local_residual"
+                                                     else a[3])
+                                out = checkpoint(fn, *a, **kw)
+                                if fn.__name__ == "_prepare_continuous_checkpoint_geometry":
+                                    prepared.append(out)
+                                return out
+
+                            torch.manual_seed(10204)
+                            with patch.object(structure, "checkpoint", observe):
+                                with torch.autocast(device, dtype=torch.bfloat16, enabled=bf16):
+                                    out = (layer(*args, use_checkpoint=True) if split else
+                                           checkpoint(layer, *args, use_reentrant=False,
+                                                      preserve_rng_state=True))
+                                fwd_rng = torch.get_rng_state().clone()
+                                fwd_cuda = (torch.cuda.get_rng_state().clone()
+                                            if device == "cuda" else None)
+                                loss = sum((v.float()*w).mean() for v,w in zip(out, weights))
+                                loss.backward()
+                            if split:
+                                self.assertEqual(names, [
+                                    "_prepare_continuous_checkpoint_geometry",
+                                    "_local_residual", "_cross_residual", "_self_residual",
+                                    "_ffn_and_reference"])
+                                self.assertEqual(len(prepared), 1)
+                                bank = prepared[0]
+                                self.assertIsInstance(bank, neighborhood._PreparedContinuousGeometry)
+                                self.assertIs(consumers[0], bank)
+                                self.assertIs(consumers[1], bank)
+                                self.assertIs(bank.references, u)
+                                self.assertEqual(len(bank.chunks), 3)  # 2/2/1
+                                for chunk in bank.chunks:
+                                    for eta, radial in chunk:
+                                        self.assertEqual(eta.dtype, torch.float32)
+                                        self.assertEqual(radial.dtype, torch.float32)
+                                        self.assertTrue(eta.requires_grad)
+                                        self.assertTrue(radial.requires_grad)
+                            else:
+                                self.assertEqual(names, [])
+                            self.assertTrue(all(v.grad is not None and
+                                                torch.isfinite(v.grad).all().item()
+                                                for v in inputs))
+                            self.assertTrue((f.grad[~om] == 0).all().item())
+                            self.assertTrue((xyz.grad[~om] == 0).all().item())
+                            self.assertGreater(u.grad.abs().sum().item(), 0.)
+                            states.append((tuple(v.detach().clone() for v in out),
+                                loss.detach(), tuple(v.grad.clone() for v in inputs),
+                                {name: (p.grad.clone() if p.grad is not None else None)
+                                 for name,p in layer.named_parameters()},
+                                (fwd_rng,fwd_cuda,torch.get_rng_state().clone(),
+                                 torch.cuda.get_rng_state().clone() if device == "cuda" else None)))
+                        a,b = states
+                        # Shared geometry is live in both paths. Splitting
+                        # frames can change the FP32 gradient sum order.
+                        for v,w in zip(a[0],b[0]):
+                            torch.testing.assert_close(v,w,
+                                rtol=0 if device=="cpu" else 2e-5,
+                                atol=0 if device=="cpu" else 2e-6)
+                        torch.testing.assert_close(a[1],b[1],
+                            rtol=0 if device=="cpu" else 2e-5,
+                            atol=0 if device=="cpu" else 2e-6)
+                        tolerance = dict(rtol=.02 if bf16 else 5e-5,
+                                         atol=2e-5 if bf16 else 2e-6)
+                        for v,w in zip(a[2],b[2]):
+                            torch.testing.assert_close(v,w,**tolerance)
+                        for name,v in a[3].items():
+                            w = b[3][name]
+                            self.assertEqual(v is None,w is None,name)
+                            if v is not None:
+                                self.assertTrue(torch.isfinite(w).all().item(),name)
+                                torch.testing.assert_close(v,w,**tolerance,msg=name)
+                        for v,w in zip(a[4],b[4]):
+                            self.assertEqual(v is None,w is None)
+                            if v is not None:
+                                self.assertTrue(torch.equal(v,w))
+                        if frozen:
+                            self.assertTrue(all(v is None for v in b[3].values()))
+                            self.assertGreater(b[2][0].abs().sum().item(),0.)
+                        else:
+                            self.assertGreater(layer.reference_update.last.weight.grad.abs().sum().item(),0.)
+
+    def test_structure_checkpoint_budget_fallback_and_no_grad(self):
+        from rgformer import structure, neighborhood
+        from torch.utils.checkpoint import checkpoint
+
+        module = StructureEncoder(self.model).eval()
+        obs = self.observation()
+        z,u,mask = module.initial_tokens(obs)
+        layer = module.layers[0]
+        args = (z,u,mask,*obs,2,2)
+        with (patch.object(neighborhood,"_CONTINUOUS_GEOMETRY_CACHE_ELEMENTS",0),
+              patch.object(structure,"checkpoint",wraps=checkpoint) as cp):
+            a = layer(*args,use_checkpoint=True)
+            self.assertEqual(cp.call_count,1)
+            self.assertEqual(cp.call_args.args[0].__name__,"_whole_layer")
+            (a[0].square().mean()+a[1].square().mean()).backward()
+            self.assertTrue(torch.isfinite(module.learned_references.grad).all().item())
+        with (torch.no_grad(),patch.object(structure,"checkpoint",
+                side_effect=AssertionError("checkpoint in no_grad"))):
+            a = layer(*args,use_checkpoint=True)
+            b = layer(*args,use_checkpoint=False)
+        for v,w in zip(a,b):
+            torch.testing.assert_close(v,w,rtol=0,atol=0)
+
     def test_layer_geometry_cache_budget_modes_and_standalone(self):
         from rgformer import neighborhood
 

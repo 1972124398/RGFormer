@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from collections.abc import Sequence
+from typing import NamedTuple
 
 import math
 
@@ -893,3 +894,49 @@ class _LayerContinuousGeometry(ContinuousGeometry):
     def release_scale_geometry(self):
         self._scale_geometry.clear()
         self._reuse = False
+
+class _PreparedContinuousGeometry(NamedTuple):
+    """Immutable live geometry inputs for separate residual checkpoints.
+
+    The tuple is owned by a single StructureLayer forward graph. Unlike
+    the lazy layer cache, no checkpoint consumer can publish or clear its
+    entries during replay. The original differentiable reference graph is
+    shared by all consumers; no detached geometry or learned feature
+    becomes part of this object.
+    """
+    references: torch.Tensor
+    scales: tuple
+    message_chunk: int
+    chunks: tuple
+
+    @property
+    def token_count(self):
+        return self.references.shape[1]
+
+    def iter_scale_geometry(self, start, end, scales):
+        if (tuple(scales) == self.scales and start >= 0
+                and start < self.token_count
+                and start % self.message_chunk == 0
+                and end == min(start + self.message_chunk, self.token_count)):
+            yield from self.chunks[start // self.message_chunk]
+        else:
+            # Keep an unexpected partition/scale on the original live
+            # streaming path. Never mutate the checkpoint's input bank.
+            yield from ContinuousGeometry(self.references).iter_scale_geometry(
+                start, end, scales)
+
+
+def _prepare_continuous_checkpoint_geometry(references, scales, message_chunk):
+    """Produce the bounded, differentiable bank once per layer.
+
+    Called inside its own non-reentrant checkpoint. Backward may replay
+    this construction, but not any of the learned CGC/attention branches.
+    Only the caller's budget-eligible layer invokes this function.
+    """
+    geometry = _LayerContinuousGeometry(references, scales, message_chunk, reuse=True)
+    chunks = tuple(tuple(geometry.iter_scale_geometry(
+        start, min(start + message_chunk, geometry.token_count), scales))
+        for start in range(0, geometry.token_count, message_chunk))
+    geometry.release_scale_geometry()
+    return _PreparedContinuousGeometry(geometry.references, tuple(scales),
+                                       message_chunk, chunks)
