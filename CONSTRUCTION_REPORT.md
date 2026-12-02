@@ -1,6 +1,31 @@
-# RGFormer 施工证据 · v4.1.113 / EC-113
+# RGFormer 施工证据 · v4.1.114 / EC-114
 
-本文件是当前有效施工证据与关键历史实测的集中记录，不是从 EC-01 开始逐轮累加的完整日志。原始 EC-91 ZIP 保存完整 91 轮施工报告及旧 Git 历史。EC-113 实际生产优化及其验证如下；v4.1.91 恢复基线全量回归与旧轮次关键实测作为历史证据。
+本文件是当前有效施工证据与关键历史实测的集中记录，不是从 EC-01 开始逐轮累加的完整日志。原始 EC-91 ZIP 保存完整 91 轮施工报告及旧 Git 历史。EC-114 实际生产优化及其验证如下；v4.1.91 恢复基线全量回归与旧轮次关键实测作为历史证据。
+
+## EC-114 · 自回归历史编码及预测头学习型激活重算
+
+输入包 `RGFormer_Construction_113_v4.1.113.zip`，SHA256 `bf3f704db712a9fc6759ae625df2262474bb299194b40064e8df3a90931f3363`，Git HEAD `46618eed684fa2154916b64d207c78b6d6dc9286`。依据 DESIGN §4.1、§4.3–4.4、§6.1、§8.3。正式技术 v4.1.1、数据 v1.1.1、整体施工 v3.1、正式与 smoke 配置、训练目标及生成行为保持。
+
+**生产实现。** 原 decoder checkpoint 已覆盖各层和共享历史关系，但每一步历史板件编码及五预测头的直接调用仍为反向保留中间量。本轮选择同一自回归链路的两个端点作为一个资源改进闭环：
+
+- `rgformer/decoder.py`：`HistoryEncoder` 将原 FP32 固定几何、相对角点、corner MLP、对称 mean/max pooling 与后续特征 MLP 封装为 `_encode_fields`。已 ADD 的 center/rotation/extent/thickness 四个 live 张量作为显式输入，在原 `use_checkpoint` 且梯度启用、有输入或参数梯度需求时执行 `checkpoint(use_reentrant=False, preserve_rng_state=True)`；没有 detach，不使用参考几何，BOS 不运行历史编码，原中心/法向追加及关系构造在外。直接路径使用完全相同的函数。
+- 同文件 `PredictionHeads` 将原 shared 与 center/rotation/extent/thickness/EOS 独立学习型头封装为 `_predict_raw`，保留原特征 autocast 及各最终 Linear FP32。检查点仅重算该函数，保留 raw12 及 EOS 输出，原 `parameterize_plate` 在外直接运行并使用原解析梯度。终端候选几何、ADD/EOS 判定、训练有限值检查与 loss 语义不变。
+- `rgformer/model.py`：`decode_step` 将原 `train.checkpoint.decoder` 开关解析一次并传给 Decoder 及 PredictionHeads；无新配置、无参数/buffer/schema 变化，冻结模块只要仍有输入梯度需求就重算，参数独立需梯度时也重算。关闭选项、无梯度及端点无梯度需求时直接执行。回放不重新追加 cache、调用外部 `decode_step`、重做编码/匹配或生成新动作。原随机数消耗和跨步梯度不截断。将预测头学习型计算纳入原 decoder 检查点属于本轮自主选择的资源执行范围，不改变预测头参数组或冻结/LR 归属。
+
+**真实生产路径对照。** Linux/Python 3.13.5/PyTorch 2.10.0+cpu，CPU 两线程，无 CUDA。采用现行 smoke 诊断网络及正式预测头宽度（history encoder 原宽度保留），仅诊断副本将历史/Decoder/预测头 dropout 设 .1；固定 24 个合成输入点、12 块轴向合成参考板、N+1=13 步、CPU BF16，种子 11401/11402/11403。正式 `sample_training_loss` 执行实际编码、增量自身预测、D4/Hungarian、Plate/EOS 和完整 backward。原策略对照只在实际 checkpoint 调用点直接执行两个新端点函数，其余所有原 checkpoint 完全相同；两次使用同一网络权重、输入与 RNG 初值。没有替换模型或损失，无实际优化器更新，不是学习验收。
+
+| 指标 | 原 checkpoint 策略 | EC-114 |
+| --- | ---: | ---: |
+| 反向前可观察去重非参数保存存储（字节） | 1,335,655 | 226,359 |
+| 上述唯一存储数 | 1,262 | 665 |
+| 反向前仍存活的外层 saved-tensor payload 数 | 1,905 | 911 |
+| 总损失 | 0.545180082321 | 0.545180082321 |
+| Plate loss | 0.432468682528 | 0.432468682528 |
+| EOS loss | 1.12711429596 | 1.12711429596 |
+
+所有正式日志标量、全部参数梯度（含 None 状态）、forward/backward RNG 逐位一致，实际梯度均有限。12 个历史编码及 13 个预测头调用点符合正式展开长度。测量通过 `saved_tensors_hooks` 对外层 pack 的 detached payload 仅保存 weakref，在正式 loss 前向结束时统计仍存活的张量，按实际 storage data_ptr 去重、取 storage.nbytes，排除原参数及 buffer 存储（因此可能含 autocast 权重副本、输入/cache 等非原权重存储）。可观察范围内减少 1,109,296 字节（83.05%），不是全部计算图、分配器峰值、CPU RSS、显存或整个模型所节省的独立净内存；只统计外层 hook 可见保存状态。单次含 hook CPU 前向/反向时间分别为 0.798/1.281s 与 0.601/1.371s，测量次数不足，不声明速度收益。检查点反向重算增加计算，目标默认容量与 CUDA 实际取舍待测。
+
+**实际功能回归。** 当前 Linux CPU 两线程进程，分组执行完整 `tests.incremental_decoder`（17 个 math + 9 个 integration）和 `tests.set_supervision.TestRealSampleSupervision`（4 项），共 30 项，28 通过、2 跳过、0 失败、0 错误。两项新增测试为 `test_decoder_endpoint_checkpoint_preserves_formal_multiplate_gradients`、`test_decoder_endpoint_checkpoint_parameter_only_and_no_grad`，2/2 通过（13.274s）。实际五块合成参考板 N+1 完整监督的旧/新策略对照覆盖 CPU FP32、CPU BF16、冻结 Decoder/PredictionHeads 的 CPU BF16；检查实际回放、显式张量输入、raw/EOS/参数化输出、终端 EOS 到首块 ADD raw 的独立 VJP、正式 backward 及全部参数梯度、冻结状态、结构编码器梯度、RNG，CPU 对照逐位一致。终端未使用 raw 几何没有梯度；重算不触发新的外部预测头 forward hook。另覆盖仅参数需要梯度、关闭选项、no_grad、inference_mode、全冻结且输入不需梯度。原共享历史关系检查点、完整增量/固定 K/V、真实数据库 fixture 多板监督及 BF16 测试通过。跳过的两项为 `TestIncrementalIntegration.test_cuda_bf16` 和 `TestRealSampleSupervision.test_cuda_bf16_checkpoint`，无目标 CUDA BF16；新增测试的 CUDA 分支亦未执行。未重跑全量 test_core、真实多板学习或正式默认容量峰值；EC-113 的联合回归未完成项与原累计待验继续保留。原 v4.1.111 学习证据逐字节继承。
 
 ## EC-113 · 大 CPU 点云先抽占用网格、后稳定排序所选完整点段
 

@@ -832,6 +832,194 @@ class TestIncrementalIntegration(unittest.TestCase):
         last_ref=model.structure_encoder.layers[-1].reference_update.last.weight
         self.assertGreater(last_ref.grad.abs().sum().item(),0)
 
+    def test_decoder_endpoint_checkpoint_preserves_formal_multiplate_gradients(self):
+        from rgformer import decoder as implementation
+        from rgformer.losses import sample_training_loss
+        from torch.utils.checkpoint import checkpoint
+
+        # Keep every pre-existing checkpoint unchanged. Bypass only the
+        # two new endpoint frames to reproduce the original policy.
+        self.cfg["model"]["prediction_heads"]["dropout"] = .1
+        cases = [("cpu", "fp32", False), ("cpu", "bf16", False),
+                 ("cpu", "bf16", True)]
+        if torch.cuda.is_available():
+            cases.append(("cuda", "fp32", False))
+            if torch.cuda.is_bf16_supported():
+                cases.extend([("cuda", "bf16", False), ("cuda", "bf16", True)])
+        n = 5
+        for device, amp, frozen in cases:
+            with self.subTest(device=device, amp=amp, frozen=frozen):
+                torch.manual_seed(11411)
+                m = self.model(device, cp=True).train()
+                if frozen:
+                    m.decoder.requires_grad_(False).eval()
+                    m.prediction_heads.requires_grad_(False).eval()
+                xyz, mask = self.inputs(device)
+                xyz, mask = xyz[:1], mask[:1]
+                center = torch.zeros(n, 3, device=device)
+                center[:, 0] = torch.linspace(-.8, .8, n, device=device)
+                target = Plate(center, torch.eye(3, device=device).repeat(n, 1, 1),
+                               center.new_tensor([.8, .35]).repeat(n, 1),
+                               center.new_full((n, 1), .05))
+                runs = []
+                for replay in (False, True):
+                    m.zero_grad(set_to_none=True)
+                    torch.manual_seed(11412)
+                    frames, history_calls, head_calls, outputs = [], [], [], []
+
+                    def observe(fn, *args, **kwargs):
+                        name = getattr(fn, "__name__", "")
+                        if name in ("_encode_fields", "_predict_raw"):
+                            frames.append(name)
+                            self.assertFalse(kwargs["use_reentrant"])
+                            self.assertTrue(kwargs["preserve_rng_state"])
+                            self.assertTrue(all(isinstance(x, torch.Tensor) for x in args))
+                            if name == "_encode_fields":
+                                self.assertEqual(len(args), 4)
+                                self.assertTrue(all(x.dtype == torch.float32 for x in args))
+                                self.assertTrue(any(x.requires_grad for x in args))
+                            else:
+                                self.assertEqual(len(args), 1)
+                            if not replay:
+                                return fn(*args)
+                        return checkpoint(fn, *args, **kwargs)
+
+                    def capture(_module, _inputs, output):
+                        outputs.append(output)
+                        output.geometry_raw.retain_grad()
+
+                    handles = [
+                        m.decoder.history_encoder.corners.register_forward_pre_hook(
+                            lambda *_: history_calls.append(1)),
+                        m.prediction_heads.shared.register_forward_pre_hook(
+                            lambda *_: head_calls.append(1)),
+                        m.prediction_heads.register_forward_hook(capture),
+                    ]
+                    try:
+                        with patch.object(implementation, "checkpoint", observe):
+                            result = sample_training_loss(
+                                m, xyz, mask, target, amp=amp, h0=.05,
+                                effective_loss=self.cfg["loss"])
+                            self.assertEqual(frames.count("_encode_fields"), n)
+                            self.assertEqual(frames.count("_predict_raw"), n+1)
+                            self.assertEqual((len(history_calls), len(head_calls)), (n, n+1))
+                            self.assertEqual(len(outputs), n+1)
+                            # Independent later-only VJP verifies a live
+                            # path from terminal EOS to the first ADD.
+                            first, = torch.autograd.grad(outputs[-1].eos_logits.sum(),
+                                                         outputs[0].geometry_raw,
+                                                         retain_graph=True)
+                            self.assertTrue(torch.isfinite(first).all())
+                            self.assertGreater(first.abs().sum().item(), 0.)
+                            # autograd.grad may also populate retain_grad
+                            # on the intermediate; clear those test-only
+                            # values before the actual formal backward.
+                            for out in outputs:
+                                out.geometry_raw.grad = None
+                            rng_before = torch.get_rng_state().clone()
+                            cuda_before = (torch.cuda.get_rng_state().clone()
+                                           if device == "cuda" else None)
+                            result.loss.backward()
+                            if replay:
+                                self.assertGreater(len(history_calls), n)
+                                self.assertGreater(len(head_calls), n+1)
+                            else:
+                                self.assertEqual((len(history_calls), len(head_calls)), (n, n+1))
+                    finally:
+                        for handle in handles:
+                            handle.remove()
+                    self.assertEqual(len(outputs), n+1)  # replay is not a new decode
+                    self.assertIsNone(outputs[-1].geometry_raw.grad)
+                    for out in outputs[:-1]:
+                        self.assertIsNotNone(out.geometry_raw.grad)
+                        self.assertTrue(torch.isfinite(out.geometry_raw.grad).all())
+                    if frozen:
+                        self.assertTrue(all(p.grad is None for p in m.decoder.parameters()))
+                        self.assertTrue(all(p.grad is None for p in m.prediction_heads.parameters()))
+                    self.assertTrue(any(p.grad is not None and p.grad.abs().sum() > 0
+                                        for p in m.structure_encoder.parameters()))
+                    runs.append((
+                        {k: v.detach().clone() for k, v in result.metrics.items()},
+                        [(o.geometry_raw.detach().clone(), o.eos_logits.detach().clone(),
+                          *(v.detach().clone() for v in o.plate.as_dict().values()))
+                         for o in outputs],
+                        first.detach().clone(),
+                        [o.geometry_raw.grad.detach().clone() for o in outputs[:-1]],
+                        {k: p.grad.detach().clone() if p.grad is not None else None
+                         for k, p in m.named_parameters()},
+                        (rng_before, torch.get_rng_state().clone(), cuda_before,
+                         torch.cuda.get_rng_state().clone() if device == "cuda" else None)))
+                a, b = runs
+                tol = (dict(rtol=0., atol=0.) if device == "cpu" else
+                       dict(rtol=.02 if amp == "bf16" else 4e-4,
+                            atol=2e-5 if amp == "bf16" else 5e-6))
+                for key in a[0]:
+                    torch.testing.assert_close(a[0][key], b[0][key], **tol, msg=key)
+                for old, new in zip(a[1], b[1]):
+                    for x, y in zip(old, new):
+                        torch.testing.assert_close(x, y, **tol)
+                torch.testing.assert_close(a[2], b[2], **tol)
+                for x, y in zip(a[3], b[3]):
+                    torch.testing.assert_close(x, y, **tol)
+                for key, x in a[4].items():
+                    y = b[4][key]
+                    self.assertEqual(x is None, y is None, key)
+                    if x is not None:
+                        self.assertTrue(torch.isfinite(y).all(), key)
+                        torch.testing.assert_close(x, y, **tol, msg=key)
+                for x, y in zip(a[5], b[5]):
+                    self.assertEqual(x is None, y is None)
+                    if x is not None:
+                        self.assertTrue(torch.equal(x, y))
+
+    def test_decoder_endpoint_checkpoint_parameter_only_and_no_grad(self):
+        from rgformer import decoder as implementation
+        from torch.utils.checkpoint import checkpoint
+
+        # A live parameter gradient does not require a live input.
+        m = self.model(cp=True).train()
+        encoder, heads = m.decoder.history_encoder, m.prediction_heads
+        plate = synthetic_plates()
+        self.assertFalse(any(x.requires_grad for x in plate.as_dict().values()))
+        calls = []
+
+        def observe(fn, *args, **kwargs):
+            calls.append(fn.__name__)
+            self.assertTrue(all(not x.requires_grad for x in args))
+            return checkpoint(fn, *args, **kwargs)
+
+        with patch.object(implementation, "checkpoint", observe):
+            feature = encoder(plate, use_checkpoint=True)
+            out = heads(feature.detach(), use_checkpoint=True)
+            (feature.square().mean() + out.geometry_raw.square().mean()
+             + out.eos_logits.mean()).backward()
+        self.assertEqual(calls, ["_encode_fields", "_predict_raw"])
+        for module in (encoder, heads):
+            self.assertTrue(any(p.grad is not None and p.grad.abs().sum() > 0
+                                for p in module.parameters()))
+            self.assertTrue(all(torch.isfinite(p.grad).all()
+                                for p in module.parameters() if p.grad is not None))
+
+        # No inference replay, disabled option or useless frame for an
+        # entirely frozen endpoint with detached inputs.
+        m.eval()
+        feature = feature.detach()
+        with patch.object(implementation, "checkpoint",
+                          side_effect=AssertionError("unexpected endpoint checkpoint")):
+            for guard in (torch.no_grad, torch.inference_mode):
+                with guard():
+                    a = encoder(plate, use_checkpoint=True)
+                    b = heads(feature, use_checkpoint=True)
+                    torch.testing.assert_close(a, encoder(plate), rtol=0., atol=0.)
+                    torch.testing.assert_close(b.geometry_raw,
+                                               heads(feature).geometry_raw, rtol=0., atol=0.)
+            encoder(plate, use_checkpoint=False)
+            heads(feature, use_checkpoint=False)
+            encoder.requires_grad_(False)
+            heads.requires_grad_(False)
+            self.assertFalse(encoder(plate, use_checkpoint=True).requires_grad)
+            self.assertFalse(heads(feature, use_checkpoint=True).geometry_raw.requires_grad)
+
     def test_shared_history_relation_checkpoint_full_sequence(self):
         from rgformer import decoder as implementation
         from torch.utils.checkpoint import checkpoint

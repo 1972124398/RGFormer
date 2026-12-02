@@ -1,13 +1,13 @@
-RGFormer v4.1.113 / EC-113 · 施工交付核验
+RGFormer v4.1.114 / EC-114 · 施工交付核验
 
-输入包：RGFormer_Construction_112_v4.1.112.zip
-输入 SHA256：86749d44b8a3a3628423833cf1c3add508a79ae251ed4e7afcda0c290edad12d
-输入 Git HEAD：f50a5db77236750c34d32d341b6d6c07182b3dbf
-本轮：大 CPU 点云超网格容量时有界占用计数先选网格、后排序完整所选点段，沿用原精确代表点及稳定源索引；宽/稀疏/近容量/补足/GPU 原路径。
-正式规范、模型及配置不变；工程版本递增为4.1.113。
-实际采样定向测试：12项，12通过，0失败、0错误（0.347s），含新增两项。
-三类50万点输入，原/新全部采样索引、mask、FP32点位逐位一致；三维适合场景CPU中位342.99→119.85ms，平面及近容量回退场景未获益。非整网/GPU性能。
+输入包：RGFormer_Construction_113_v4.1.113.zip
+输入 SHA256：bf3f704db712a9fc6759ae625df2262474bb299194b40064e8df3a90931f3363
+输入 Git HEAD：46618eed684fa2154916b64d207c78b6d6dc9286
+本轮：原 decoder checkpoint 下历史板件编码及预测头 raw/EOS 学习型激活重算，显式 live 张量、原 FP32 几何参数化、完整跨步梯度及 RNG 保持。
+正式规范、模型结构及配置不变；工程版本递增为4.1.114。
+实际相关 30 项：28通过、2 CUDA跳过、0失败、0错误；新增两项均通过。
+12板合成参考、smoke 诊断网络及正式预测头宽度、CPU BF16，原/新正式损失、全部参数梯度和 RNG 逐位一致；反向前外层hook可观察去重非参数保存存储 1335655→226359 字节，非整网峰值/GPU显存。
 Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，CUDA available=False。
-四模块联合回归触及40秒执行限制，未完成；未重跑全量test_core。目标Windows/CUDA、真实数据/多板学习、真实EOS及资源和所有原累计待验保留。
-v4.1.111学习证据原样保留在ZIP外层MD/JSON，非本轮重跑。
-功能实测及完整性核验分别见 CONSTRUCTION_REPORT.md、SHA256SUMS.txt。
+未重跑全量test_core；EC-113未完成联合回归及真实Windows/CUDA、真实数据/多板学习、正常EOS及资源等原累计待验保持。
+v4.1.111历史学习证据原样保留在ZIP外层MD/JSON，非本轮重跑。
+功能实测及完整性核验见 CONSTRUCTION_REPORT.md、SHA256SUMS.txt。

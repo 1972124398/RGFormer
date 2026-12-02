@@ -120,10 +120,11 @@ class RGFormer(nn.Module):
         return self.decoder.init_decode_state(memory)
 
     def decode_step(self, memory: Memory, state: DecodeState, prev_plate: Plate | None = None):
+        use_checkpoint = self._checkpoint_enabled("decoder")
         features, new_state = self.decoder(
             memory, state, prev_plate, query_chunk=self._runtime["compute"]["attention_query_chunk"],
-            use_checkpoint=self._checkpoint_enabled("decoder"))
-        return self.prediction_heads(features), new_state
+            use_checkpoint=use_checkpoint)
+        return self.prediction_heads(features, use_checkpoint=use_checkpoint), new_state
 
 
 def run_inference(

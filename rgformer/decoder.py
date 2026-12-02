@@ -52,15 +52,29 @@ class HistoryEncoder(nn.Module):
         self.history = MLP(12 + 2 * corner_dim, cfg["hidden_dims"], dim,
                            act=cfg["activation"], dropout=cfg["dropout"])
 
-    def forward(self, plate: Plate):
+    def _encode_fields(self, center, rotation, extent, thickness):
         # FP32 invariant geometry, corner encoding and mean/max pooling.
         # Only the pooled ordinary history MLP uses feature autocast/dropout.
-        with fp32(plate.center):
+        plate = Plate(center, rotation, extent, thickness)
+        with fp32(center):
             fixed, corners = history_geometry(plate)
             encoded = self.corners(corners.float())
             pooled = torch.cat((fixed, four_corner_mean(encoded),
                                 encoded.amax(dim=-2)), dim=-1)
         return self.history(pooled)
+
+    def forward(self, plate: Plate, *, use_checkpoint=False):
+        fields = (plate.center, plate.rotation, plate.extent, plate.thickness)
+        # The previously accepted plate is still live geometry. Explicit
+        # tensor inputs avoid hiding it inside a changing decode state or
+        # requiring a reference plate to reconstruct the token.
+        # Frozen modules can still need input gradients.
+        if (use_checkpoint and torch.is_grad_enabled()
+                and (any(x.requires_grad for x in fields)
+                     or any(p.requires_grad for p in self.parameters()))):
+            return checkpoint(self._encode_fields, *fields,
+                              use_reentrant=False, preserve_rng_state=True)
+        return self._encode_fields(*fields)
 
 
 def sinusoidal_position(index: int, dim: int, like: torch.Tensor):
@@ -392,7 +406,7 @@ class Decoder(nn.Module):
             prev_plate.validate_shapes()
             if prev_plate.center.shape[0] != b or prev_plate.center.device != centers.device:
                 raise ValueError("previous ADD plate must match the memory batch and device")
-            token = self.history_encoder(prev_plate)
+            token = self.history_encoder(prev_plate, use_checkpoint=use_checkpoint)
             with fp32(centers):
                 centers = torch.cat((centers, prev_plate.center[:, None, :]), dim=1)
                 normals = torch.cat((normals, prev_plate.rotation[:, None, :, 2]), dim=1)
@@ -464,9 +478,22 @@ class PredictionHeads(nn.Module):
         with fp32(x):
             return head.last(x.float())
 
-    def forward(self, x):
+    def _predict_raw(self, x):
         x = self.shared(x)
         raw = torch.cat(tuple(self._head(head, x) for head in
                              (self.center, self.rotation, self.extent, self.thickness)), dim=-1)
         eos = self._head(self.eos, x).squeeze(-1)
+        return raw, eos
+
+    def forward(self, x, *, use_checkpoint=False):
+        # Recompute the shared and independent learned head activations,
+        # not the autoregressive action or the accepted geometry history.
+        # Keep raw/EOS outputs and their original FP32 parameterization
+        # live outside the frame, including its analytic geometry VJPs.
+        if (use_checkpoint and torch.is_grad_enabled()
+                and (x.requires_grad or any(p.requires_grad for p in self.parameters()))):
+            raw, eos = checkpoint(self._predict_raw, x,
+                                  use_reentrant=False, preserve_rng_state=True)
+        else:
+            raw, eos = self._predict_raw(x)
         return DecodeOutput(raw, parameterize_plate(raw, self.size_floor), eos)
