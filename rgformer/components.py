@@ -25,77 +25,94 @@ def fp32(x: torch.Tensor):
     return torch.autocast(device_type=x.device.type, enabled=False)
 
 
+def _activation_needs_analytic_ad(x: torch.Tensor) -> bool:
+    """A local dual needs the stable derivative even without a reverse graph."""
+    return ((torch.is_grad_enabled() and x.requires_grad)
+            or torch.autograd.forward_ad.unpack_dual(x).tangent is not None)
+
+
+def _softplus_jacobian_action(x, grad_output):
+    """Shared diagonal Jacobian action for reverse and forward AD."""
+    with fp32(x):
+        # Match the default Softplus linear branch (x > 20).
+        # Form the bounded slope before multiplying by g: exp(x)*g
+        # can overflow in SoftplusBackward even if g*sigmoid(x) fits.
+        slope = torch.where(x > 20.0, 1.0, torch.sigmoid(x))
+        normal = grad_output * slope
+
+        # On the positive, still nonlinear branch, sigma(x) =
+        # 1 - exp(-x)/(1+exp(-x)). Native sigmoid first rounds its
+        # denominator 1+exp(-x); that can round the slope to one
+        # prematurely and erase its live curvature. Apply the small
+        # complement to the incoming gradient *before* subtraction.
+        # Restrict this evaluation to the well-conditioned upper
+        # branch (complement <= exp(-8)), so there is no large
+        # cancellation of the incoming gradient. Keep the exact
+        # native Softplus threshold: x==20 is nonlinear, x>20 linear.
+        # Nonfinite upstream values retain the original propagation;
+        # neutralize inactive operands before the extra arithmetic.
+        upper = ((x >= 8.0) & (x <= 20.0)
+                 & torch.isfinite(grad_output))
+        upper_x = torch.where(upper, x, 8.0)
+        upper_g = torch.where(upper, grad_output, 0.0)
+        t = torch.exp(-upper_x)
+        complement = t / (1.0 + t)
+        corrected = torch.addcmul(upper_g, upper_g, complement,
+                                 value=-1.0)
+        # A subtraction of equal signed zeros may produce +0. Use
+        # the equivalent product at zero to preserve its sign and
+        # the live derivative with respect to the upstream gradient.
+        corrected = torch.where(upper_g == 0.0,
+                                upper_g * (1.0 - complement),
+                                corrected)
+        normal = torch.where(upper, corrected, normal)
+
+        # In the very negative tail, sigmoid(x) == exp(x) to far
+        # better than FP32 precision, but exp(x) can itself round
+        # to zero before a large finite upstream gradient is applied.
+        # Quarter the exponent (exact binary scaling) and multiply
+        # the upstream first. Each factor is <= 1, so no intermediate
+        # overflows; if the final product is representable, the
+        # earlier products have larger magnitude. For x so negative
+        # that even exp(x/4) underflows, any finite FP32 g*exp(x)
+        # is already unrepresentable. Neutral inactive lanes keep
+        # large positive x out of the exponential.
+        tail = x < -80.0
+        factor = torch.exp(torch.where(tail, x, 0.0) * 0.25)
+        recovered = (((grad_output * factor) * factor) * factor) * factor
+        return torch.where(tail, recovered, normal)
+
+
 class _FP32Softplus(torch.autograd.Function):
-    """Default Softplus forward, with a bounded and range-safe analytic VJP."""
+    """Default Softplus forward, with a bounded and range-safe analytic VJP and JVP."""
 
     @staticmethod
     def forward(ctx, x):
         ctx.save_for_backward(x)
+        ctx.save_for_forward(x)
         return F.softplus(x)
 
     @staticmethod
     def backward(ctx, grad_output):
         (x,) = ctx.saved_tensors
-        with fp32(x):
-            # Match the default Softplus linear branch (x > 20).
-            # Form the bounded slope before multiplying by g: exp(x)*g
-            # can overflow in SoftplusBackward even if g*sigmoid(x) fits.
-            slope = torch.where(x > 20.0, 1.0, torch.sigmoid(x))
-            normal = grad_output * slope
+        return _softplus_jacobian_action(x, grad_output)
 
-            # On the positive, still nonlinear branch, sigma(x) =
-            # 1 - exp(-x)/(1+exp(-x)). Native sigmoid first rounds its
-            # denominator 1+exp(-x); that can round the slope to one
-            # prematurely and erase its live curvature. Apply the small
-            # complement to the incoming gradient *before* subtraction.
-            # Restrict this evaluation to the well-conditioned upper
-            # branch (complement <= exp(-8)), so there is no large
-            # cancellation of the incoming gradient. Keep the exact
-            # native Softplus threshold: x==20 is nonlinear, x>20 linear.
-            # Nonfinite upstream values retain the original propagation;
-            # neutralize inactive operands before the extra arithmetic.
-            upper = ((x >= 8.0) & (x <= 20.0)
-                     & torch.isfinite(grad_output))
-            upper_x = torch.where(upper, x, 8.0)
-            upper_g = torch.where(upper, grad_output, 0.0)
-            t = torch.exp(-upper_x)
-            complement = t / (1.0 + t)
-            corrected = torch.addcmul(upper_g, upper_g, complement,
-                                     value=-1.0)
-            # A subtraction of equal signed zeros may produce +0. Use
-            # the equivalent product at zero to preserve its sign and
-            # the live derivative with respect to the upstream gradient.
-            corrected = torch.where(upper_g == 0.0,
-                                    upper_g * (1.0 - complement),
-                                    corrected)
-            normal = torch.where(upper, corrected, normal)
-
-            # In the very negative tail, sigmoid(x) == exp(x) to far
-            # better than FP32 precision, but exp(x) can itself round
-            # to zero before a large finite upstream gradient is applied.
-            # Quarter the exponent (exact binary scaling) and multiply
-            # the upstream first. Each factor is <= 1, so no intermediate
-            # overflows; if the final product is representable, the
-            # earlier products have larger magnitude. For x so negative
-            # that even exp(x/4) underflows, any finite FP32 g*exp(x)
-            # is already unrepresentable. Neutral inactive lanes keep
-            # large positive x out of the exponential.
-            tail = x < -80.0
-            factor = torch.exp(torch.where(tail, x, 0.0) * 0.25)
-            recovered = (((grad_output * factor) * factor) * factor) * factor
-            return torch.where(tail, recovered, normal)
+    @staticmethod
+    def jvp(ctx, tangent):
+        (x,) = ctx.saved_tensors
+        return _softplus_jacobian_action(x, tangent)
 
 
 def fp32_softplus(x: torch.Tensor) -> torch.Tensor:
     """Shared FP32 Softplus for positive geometry sizes and EOS BCE.
 
     Keep PyTorch's default forward (beta=1, threshold=20), including its
-    rounding, no-grad behavior and non-finite input semantics. Only the
-    VJP is reordered to preserve finite upstream-weighted derivatives.
+    rounding, no-grad behavior and non-finite input semantics. The local
+    VJP and JVP are reordered to preserve finite upstream-weighted derivatives.
     """
     with fp32(x):
         x = x.float()
-        if torch.is_grad_enabled() and x.requires_grad:
+        if _activation_needs_analytic_ad(x):
             return _FP32Softplus.apply(x)
         return F.softplus(x)
 
@@ -840,50 +857,61 @@ class RangeSafeLayerNorm(nn.LayerNorm):
         return torch.where(protect, corrected, native)
 
 
+def _tanh_jacobian_action(stored, grad_output):
+    """Shared diagonal Jacobian action for reverse and forward AD."""
+    with fp32(stored):
+        x = stored.float()
+        g = grad_output.float()
+        # sech(x)^2 = [2*exp(-|x|)/(1+exp(-2*|x|))]^2.
+        # Unlike 1 - tanh(x)^2, this retains the nonzero slope after
+        # the native forward has rounded to +/-1. Form the bounded
+        # factors before applying the incoming gradient.
+        magnitude = x.abs()
+        half_exp = torch.exp(-0.5 * magnitude)
+        exp_neg = half_exp * half_exp
+        sech = (2.0 * exp_neg) / (1.0 + exp_neg * exp_neg)
+
+        # Beyond 80 the denominator differs from 1 by far less than
+        # FP32 precision. exp(-|x|) may be subnormal there; keeping
+        # exp(-|x|/2) as four factors preserves a representable
+        # upstream-weighted derivative. The factors are <= 1 on
+        # this tail, and no large 4*g intermediate is formed.
+        tail = magnitude > 80.0
+        first = torch.where(tail, 2.0 * half_exp, sech)
+        last = torch.where(tail, half_exp, 1.0)
+        grad = (((g * first) * first) * last) * last
+
+        if torch.is_grad_enabled():
+            # For higher derivatives around zero, use the smooth
+            # ordinary formula instead of differentiating abs(x)
+            # at its cusp. In this interval it is well conditioned.
+            ordinary = magnitude <= 1.0
+            safe_x = torch.where(ordinary, x, 0.0)
+            y = torch.tanh(safe_x)
+            grad = torch.where(ordinary,
+                               g * (1.0 - y * y), grad)
+        # The affine/conv backward must receive the original input dtype.
+        return grad.to(stored.dtype)
+
+
 class _LearnedTanh(torch.autograd.Function):
-    """Shared native tanh forward and input-based FP32 VJP for FP32/BF16."""
+    """Shared native tanh forward and input-based FP32 VJP/JVP/JVP for FP32/BF16."""
 
     @staticmethod
     def forward(ctx, x):
         ctx.save_for_backward(x)
+        ctx.save_for_forward(x)
         return torch.tanh(x)
 
     @staticmethod
     def backward(ctx, grad_output):
         (stored,) = ctx.saved_tensors
-        with fp32(stored):
-            x = stored.float()
-            g = grad_output.float()
-            # sech(x)^2 = [2*exp(-|x|)/(1+exp(-2*|x|))]^2.
-            # Unlike 1 - tanh(x)^2, this retains the nonzero slope after
-            # the native forward has rounded to +/-1. Form the bounded
-            # factors before applying the incoming gradient.
-            magnitude = x.abs()
-            half_exp = torch.exp(-0.5 * magnitude)
-            exp_neg = half_exp * half_exp
-            sech = (2.0 * exp_neg) / (1.0 + exp_neg * exp_neg)
+        return _tanh_jacobian_action(stored, grad_output)
 
-            # Beyond 80 the denominator differs from 1 by far less than
-            # FP32 precision. exp(-|x|) may be subnormal there; keeping
-            # exp(-|x|/2) as four factors preserves a representable
-            # upstream-weighted derivative. The factors are <= 1 on
-            # this tail, and no large 4*g intermediate is formed.
-            tail = magnitude > 80.0
-            first = torch.where(tail, 2.0 * half_exp, sech)
-            last = torch.where(tail, half_exp, 1.0)
-            grad = (((g * first) * first) * last) * last
-
-            if torch.is_grad_enabled():
-                # For higher derivatives around zero, use the smooth
-                # ordinary formula instead of differentiating abs(x)
-                # at its cusp. In this interval it is well conditioned.
-                ordinary = magnitude <= 1.0
-                safe_x = torch.where(ordinary, x, 0.0)
-                y = torch.tanh(safe_x)
-                grad = torch.where(ordinary,
-                                   g * (1.0 - y * y), grad)
-            # The affine/conv backward must receive the original input dtype.
-            return grad.to(stored.dtype)
+    @staticmethod
+    def jvp(ctx, tangent):
+        (stored,) = ctx.saved_tensors
+        return _tanh_jacobian_action(stored, tangent)
 
 
 def learned_tanh(x: torch.Tensor) -> torch.Tensor:
@@ -895,7 +923,7 @@ def learned_tanh(x: torch.Tensor) -> torch.Tensor:
     dtypes retain their native behavior; no feature autocast override.
     """
     if (x.dtype in (torch.float32, torch.bfloat16)
-            and torch.is_grad_enabled() and x.requires_grad):
+            and _activation_needs_analytic_ad(x)):
         return _LearnedTanh.apply(x)
     return torch.tanh(x)
 
@@ -918,126 +946,148 @@ class _LearnedTanhActivation(nn.Module):
         return learned_tanh(x)
 
 
+def _sigmoid_jacobian_action(logits, grad_output):
+    """Shared diagonal Jacobian action for reverse and forward AD."""
+    with fp32(logits):
+        x = logits.float()
+        # sigma'(x) = exp(-|x|)/(1+exp(-|x|))**2.
+        # Use its square-root factor, so a finite incoming gradient
+        # reaches the tail before the small slope is rounded to zero.
+        # Both factors are <= 1/2. No large exp(+|x|), reciprocal,
+        # clamping, or differentiation of a saturated forward output.
+        #
+        # Choose a signed half-line, rather than abs() at its cusp:
+        # each branch is a smooth representation of the same slope
+        # and gives the correct ordinary higher derivatives at zero.
+        negative_magnitude = torch.where(x >= 0, -x, x)
+        half_exp = torch.exp(0.5 * negative_magnitude)
+        factor = half_exp / (1.0 + half_exp * half_exp)
+        grad = (grad_output.float() * factor) * factor
+        # Respect the actual affine/logit dtype. In particular, do not
+        # silently replace feature autocast by an FP32 forward gate.
+        return grad.to(logits.dtype)
+
+
 class _LearnedGateSigmoid(torch.autograd.Function):
-    """Native sigmoid forward; input-based VJP for FP32/BF16 learned gates."""
+    """Native sigmoid forward; input-based VJP/JVP for FP32/BF16 learned gates."""
 
     @staticmethod
     def forward(ctx, logits):
         ctx.save_for_backward(logits)
+        ctx.save_for_forward(logits)
         return torch.sigmoid(logits)
 
     @staticmethod
     def backward(ctx, grad_output):
         (logits,) = ctx.saved_tensors
-        with fp32(logits):
-            x = logits.float()
-            # sigma'(x) = exp(-|x|)/(1+exp(-|x|))**2.
-            # Use its square-root factor, so a finite incoming gradient
-            # reaches the tail before the small slope is rounded to zero.
-            # Both factors are <= 1/2. No large exp(+|x|), reciprocal,
-            # clamping, or differentiation of a saturated forward output.
-            #
-            # Choose a signed half-line, rather than abs() at its cusp:
-            # each branch is a smooth representation of the same slope
-            # and gives the correct ordinary higher derivatives at zero.
-            negative_magnitude = torch.where(x >= 0, -x, x)
-            half_exp = torch.exp(0.5 * negative_magnitude)
-            factor = half_exp / (1.0 + half_exp * half_exp)
-            grad = (grad_output.float() * factor) * factor
-            # Respect the actual affine/logit dtype. In particular, do not
-            # silently replace feature autocast by an FP32 forward gate.
-            return grad.to(logits.dtype)
+        return _sigmoid_jacobian_action(logits, grad_output)
+
+    @staticmethod
+    def jvp(ctx, tangent):
+        (logits,) = ctx.saved_tensors
+        return _sigmoid_jacobian_action(logits, tangent)
 
 
 def learned_gate_sigmoid(logits: torch.Tensor) -> torch.Tensor:
     """Sigmoid for learned scalar/group/channel/edge gates.
 
     Preserve native forward and dtype, including no-grad inference.
-    FP32/BF16 backward uses the analytic slope of the stored logits rather
+    FP32/BF16 VJP and JVP use the analytic slope of the stored logits rather
     than y*(1-y) of a rounded y. This is not a straight-through estimator.
     Other dtypes retain native behavior (e.g. FP64 reference calculations).
     Explicit FP32 callers remain responsible for their forward scope.
     """
     if (logits.dtype in (torch.float32, torch.bfloat16)
-            and torch.is_grad_enabled() and logits.requires_grad):
+            and _activation_needs_analytic_ad(logits)):
         return _LearnedGateSigmoid.apply(logits)
     return torch.sigmoid(logits)
 
 
+def _silu_jacobian_action(stored, grad_output):
+    """Shared diagonal Jacobian action for reverse and forward AD."""
+    with fp32(stored):
+        x = stored.float()
+        g = grad_output.float()
+        # SiLU'(x) = sigma(x) * (1 + x * (1 - sigma(x))).
+        # Avoid 1-sigma(x) on the positive side, and avoid exp(-x)
+        # overflow on the negative side. The two half-line formulas
+        # agree at zero, including ordinary higher derivatives.
+        tail = x < -80.0
+        ordinary_x = torch.where(tail, 0.0, x)
+        positive = ordinary_x >= 0
+        t = torch.exp(torch.where(positive, -ordinary_x, ordinary_x))
+        den = 1.0 + t
+        sigmoid = torch.where(positive, 1.0 / den, t / den)
+        # The negative numerator N(x)=1+x+exp(x) has a unique
+        # stationary-root zero r=-1-W(exp(-1)). Directly adding its
+        # O(1) terms loses the slope at nearby stored FP32 inputs.
+        # Since N(r)=0, N(r+d)=d+exp(r)*expm1(d) exactly. Split r
+        # into its nearest FP32 word and the residual; x-root_hi
+        # is exact in the local interval (Sterbenz). The two new
+        # terms have the same sign, including at the closest word.
+        # This is the same analytic slope, with a live derivative
+        # through expm1; no forward or feature-dtype change.
+        root_hi = -1.2784645557403564
+        root_lo = 1.2979282650203141e-8
+        exp_root = 0.2784645427610738
+        offset = ordinary_x - root_hi
+        near = offset.abs() <= 0.03125
+        # Neutralize inactive lanes before expm1 to prevent
+        # overflow/NaN from the unused local branch in higher VJPs.
+        d = torch.where(near, offset - root_lo, 0.0)
+        local_numerator = d + exp_root * torch.expm1(d)
+        negative_numerator = torch.where(
+            near, local_numerator, 1.0 + ordinary_x + t)
+        term = torch.where(positive, 1.0 + (ordinary_x * t) / den,
+                           negative_numerator / den)
+        normal = g * (sigmoid * term)
+
+        # For x < -80, SiLU'(x) = (1+x)*exp(x) to FP32
+        # precision. Even x*exp(x) may underflow before a large
+        # upstream gradient arrives. Split the exponent into four
+        # factors, and pair the polynomial with one factor: both
+        # exp(x/4) and |(1+x)*exp(x/4)| are <= 1 on this tail.
+        # This avoids both g*x overflow and early slope underflow.
+        # Neutral inactive lanes avoid an unbounded exp(+x/4).
+        tail_x = torch.where(tail, x, 0.0)
+        factor = torch.exp(0.25 * tail_x)
+        polynomial = (1.0 + tail_x) * factor
+        recovered = (((g * factor) * polynomial) * factor) * factor
+        # Native SiLU's non-finite behavior is not sanitized:
+        # +/-Inf logits still encounter the undefined Inf*0 term.
+        return torch.where(tail, recovered, normal).to(stored.dtype)
+
+
 class _LearnedSiLU(torch.autograd.Function):
-    """Native SiLU forward with an input-based, range-safe analytic VJP."""
+    """Native SiLU forward with an input-based, range-safe analytic VJP/JVP."""
 
     @staticmethod
     def forward(ctx, x):
         ctx.save_for_backward(x)
+        ctx.save_for_forward(x)
         return F.silu(x)
 
     @staticmethod
     def backward(ctx, grad_output):
         (stored,) = ctx.saved_tensors
-        with fp32(stored):
-            x = stored.float()
-            g = grad_output.float()
-            # SiLU'(x) = sigma(x) * (1 + x * (1 - sigma(x))).
-            # Avoid 1-sigma(x) on the positive side, and avoid exp(-x)
-            # overflow on the negative side. The two half-line formulas
-            # agree at zero, including ordinary higher derivatives.
-            tail = x < -80.0
-            ordinary_x = torch.where(tail, 0.0, x)
-            positive = ordinary_x >= 0
-            t = torch.exp(torch.where(positive, -ordinary_x, ordinary_x))
-            den = 1.0 + t
-            sigmoid = torch.where(positive, 1.0 / den, t / den)
-            # The negative numerator N(x)=1+x+exp(x) has a unique
-            # stationary-root zero r=-1-W(exp(-1)). Directly adding its
-            # O(1) terms loses the slope at nearby stored FP32 inputs.
-            # Since N(r)=0, N(r+d)=d+exp(r)*expm1(d) exactly. Split r
-            # into its nearest FP32 word and the residual; x-root_hi
-            # is exact in the local interval (Sterbenz). The two new
-            # terms have the same sign, including at the closest word.
-            # This is the same analytic slope, with a live derivative
-            # through expm1; no forward or feature-dtype change.
-            root_hi = -1.2784645557403564
-            root_lo = 1.2979282650203141e-8
-            exp_root = 0.2784645427610738
-            offset = ordinary_x - root_hi
-            near = offset.abs() <= 0.03125
-            # Neutralize inactive lanes before expm1 to prevent
-            # overflow/NaN from the unused local branch in higher VJPs.
-            d = torch.where(near, offset - root_lo, 0.0)
-            local_numerator = d + exp_root * torch.expm1(d)
-            negative_numerator = torch.where(
-                near, local_numerator, 1.0 + ordinary_x + t)
-            term = torch.where(positive, 1.0 + (ordinary_x * t) / den,
-                               negative_numerator / den)
-            normal = g * (sigmoid * term)
+        return _silu_jacobian_action(stored, grad_output)
 
-            # For x < -80, SiLU'(x) = (1+x)*exp(x) to FP32
-            # precision. Even x*exp(x) may underflow before a large
-            # upstream gradient arrives. Split the exponent into four
-            # factors, and pair the polynomial with one factor: both
-            # exp(x/4) and |(1+x)*exp(x/4)| are <= 1 on this tail.
-            # This avoids both g*x overflow and early slope underflow.
-            # Neutral inactive lanes avoid an unbounded exp(+x/4).
-            tail_x = torch.where(tail, x, 0.0)
-            factor = torch.exp(0.25 * tail_x)
-            polynomial = (1.0 + tail_x) * factor
-            recovered = (((g * factor) * polynomial) * factor) * factor
-            # Native SiLU's non-finite behavior is not sanitized:
-            # +/-Inf logits still encounter the undefined Inf*0 term.
-            return torch.where(tail, recovered, normal).to(stored.dtype)
+    @staticmethod
+    def jvp(ctx, tangent):
+        (stored,) = ctx.saved_tensors
+        return _silu_jacobian_action(stored, tangent)
 
 
 def learned_silu(x: torch.Tensor) -> torch.Tensor:
     """SiLU for SwiGLU and configurable MLPs, with native forward/dtype.
 
-    Preserve the FP32/BF16 feature autocast boundary. The only change is
-    the analytic VJP for the stored input, including its negative tail.
+    Preserve the FP32/BF16 feature autocast boundary. The shared
+    analytic VJP/JVP is evaluated for the stored input, including its negative tail.
     FP64 reference and other dtypes, as well as no-grad inference, keep
     native SiLU. This is not a straight-through gradient estimator.
     """
     if (x.dtype in (torch.float32, torch.bfloat16)
-            and torch.is_grad_enabled() and x.requires_grad):
+            and _activation_needs_analytic_ad(x)):
         return _LearnedSiLU.apply(x)
     return F.silu(x)
 
@@ -1079,58 +1129,69 @@ def _gelu_stationary_slope(x: torch.Tensor, ordinary: torch.Tensor):
     return torch.where(near, d * polynomial, ordinary)
 
 
+def _gelu_jacobian_action(stored, grad_output):
+    """Shared diagonal Jacobian action for reverse and forward AD."""
+    with fp32(stored):
+        x = stored.float()
+        g = grad_output.float()
+        # For m >= 0, GELU'(-m) = Phi(-m) - m*phi(m)
+        # = exp(-m*m/2) * (erfcx(m/sqrt(2))/2 - m/sqrt(2*pi)).
+        # erfcx avoids both the cancellation of 1-erf and division
+        # by an already underflowed Gaussian density. The positive
+        # half-line follows GELU'(m) = 1 - GELU'(-m).
+        # A signed half-line (not abs) also keeps the correct smooth
+        # derivatives at zero when create_graph=True.
+        positive = x >= 0
+        m = torch.where(positive, x, -x)
+        f = torch.exp((-0.125 * m) * m)
+        polynomial = (0.5 * torch.special.erfcx(m * math.sqrt(0.5))
+                      - m * (1.0 / math.sqrt(2.0 * math.pi))) * f
+        negative_slope = ((polynomial * f) * f) * f
+        slope = torch.where(positive, 1.0 - negative_slope, negative_slope)
+        slope = _gelu_stationary_slope(x, slope)
+        normal = g * slope
+
+        # In the negative tail the full slope may be subnormal or
+        # zero, even though its product with g is representable.
+        # Keep four Gaussian factors and apply g before completing
+        # the small product. f <= 1 and |polynomial| <= 1 for finite
+        # m, so there is no overflowing g*m intermediate. For huge
+        # finite m, exp(-Inf) correctly yields zero; +/-Inf inputs
+        # still have the undefined Inf*0 derivative, as in native GELU.
+        recovered = (((g * f) * polynomial) * f) * f
+        return torch.where(x < -10.0, recovered, normal).to(stored.dtype)
+
+
 class _LearnedGELU(torch.autograd.Function):
-    """Exact GELU forward, with a stable input-based analytic VJP."""
+    """Exact GELU forward, with a stable input-based analytic VJP/JVP."""
 
     @staticmethod
     def forward(ctx, x):
         ctx.save_for_backward(x)
+        ctx.save_for_forward(x)
         return F.gelu(x, approximate="none")
 
     @staticmethod
     def backward(ctx, grad_output):
         (stored,) = ctx.saved_tensors
-        with fp32(stored):
-            x = stored.float()
-            g = grad_output.float()
-            # For m >= 0, GELU'(-m) = Phi(-m) - m*phi(m)
-            # = exp(-m*m/2) * (erfcx(m/sqrt(2))/2 - m/sqrt(2*pi)).
-            # erfcx avoids both the cancellation of 1-erf and division
-            # by an already underflowed Gaussian density. The positive
-            # half-line follows GELU'(m) = 1 - GELU'(-m).
-            # A signed half-line (not abs) also keeps the correct smooth
-            # derivatives at zero when create_graph=True.
-            positive = x >= 0
-            m = torch.where(positive, x, -x)
-            f = torch.exp((-0.125 * m) * m)
-            polynomial = (0.5 * torch.special.erfcx(m * math.sqrt(0.5))
-                          - m * (1.0 / math.sqrt(2.0 * math.pi))) * f
-            negative_slope = ((polynomial * f) * f) * f
-            slope = torch.where(positive, 1.0 - negative_slope, negative_slope)
-            slope = _gelu_stationary_slope(x, slope)
-            normal = g * slope
+        return _gelu_jacobian_action(stored, grad_output)
 
-            # In the negative tail the full slope may be subnormal or
-            # zero, even though its product with g is representable.
-            # Keep four Gaussian factors and apply g before completing
-            # the small product. f <= 1 and |polynomial| <= 1 for finite
-            # m, so there is no overflowing g*m intermediate. For huge
-            # finite m, exp(-Inf) correctly yields zero; +/-Inf inputs
-            # still have the undefined Inf*0 derivative, as in native GELU.
-            recovered = (((g * f) * polynomial) * f) * f
-            return torch.where(x < -10.0, recovered, normal).to(stored.dtype)
+    @staticmethod
+    def jvp(ctx, tangent):
+        (stored,) = ctx.saved_tensors
+        return _gelu_jacobian_action(stored, tangent)
 
 
 def learned_gelu(x: torch.Tensor) -> torch.Tensor:
     """Exact GELU for feature MLPs and causal Conv1d activations.
 
     Keep native exact GELU forward, dtype and inference path; only FP32
-    and BF16 differentiable inputs use the range-safe analytic VJP.
+    and BF16 differentiable inputs use the range-safe analytic VJP/JVP.
     Other dtypes keep their native forward and backward. No parameters,
     approximation mode, clipping or straight-through estimator is added.
     """
     if (x.dtype in (torch.float32, torch.bfloat16)
-            and torch.is_grad_enabled() and x.requires_grad):
+            and _activation_needs_analytic_ad(x)):
         return _LearnedGELU.apply(x)
     return F.gelu(x, approximate="none")
 

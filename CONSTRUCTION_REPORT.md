@@ -1,4 +1,76 @@
-# RGFormer 施工证据 · v4.1.214 / EC-214
+# RGFormer 施工证据 · v4.1.215 / EC-215
+
+## EC-215 · 共享稳定激活函数的局部 JVP 与默认 GELU 观测融合
+
+**状态：** 本轮生产源码施工完成，直接相关 CPU 功能专项通过，目标设备及其他累计验收待验证。输入 v4.1.214 / Git `73da04212ce9aea9b7b9738bcb2228597e42d03e`；输入 ZIP SHA256 `1ed04030ab5229ad750e4b86a10d1e195845972a39086fb6143df4d2447ed1bd`。
+
+### 缺陷与生产实现
+
+依据 DESIGN §3.2–3.5、§4.2、§8.3 及现有施工约束，不改变模型设计。
+
+EC-215 自主选择 EC-214 明确记录的默认 GELU 隐藏层 forward AD 阻塞，并同时补齐同一共享逐元素激活接口的五种自定义算子。基线 v4.1.214 实测 `_LearnedGELU`、`_LearnedSiLU`、`_LearnedTanh`、`_LearnedGateSigmoid`、`_FP32Softplus` 在带反向图的实际 dual 调用均抛出 `NotImplementedError`。`rgformer/components.py` 抽取五个局部对角 Jacobian action，原 VJP 与新增 JVP 共用原有解析算术：GELU/SiLU 驻点局部恢复、负尾分解指数、tanh 饱和 sech²、sigmoid 有界平方根因子及 Softplus 默认阈值/上侧补量。每个自定义 Function 保存 forward AD 所需的实际存储输入，不从舍入后的饱和输出反推斜率；共享 `_activation_needs_analytic_ad` 在有真实 dual 时即使无反向图或 no_grad 也走稳定局部导数。普通前向仍使用原 native 算子，普通 VJP 保持原算术和 grad-mode 分支，保持特征 FP32/BF16 边界及显式 FP32 Softplus 语义。原模型数学、正式配置、参数名、权重 schema、采样与训练链路不变，无新参数/持久状态、无新增 FP64 生产算子或 CUDA 主机同步。
+
+### 实际验证
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2，新增2项功能专项与48项直接相关回归同次全部通过（50项，8.524秒，0失败、0错误、0跳过，退出码0）。局部测试使用真实 FP32/BF16 非连续特征、正负大方向、GELU/SiLU 最近驻点存储值、饱和尾部、真实零、非有限传播、native primal 逐值不变、no_grad/无反向图及独立 FP64 mixed AD 参考；原 tanh 在 grad-enabled 与普通 VJP 的良态区使用不同等价公式，初次新增专项的跨模式逐值比较出现约1.52e-7相对差异，改为同一 create_graph 模式逐值比较，独立参考仍保留，未修改原 tanh 数学。真实 `ObservationMemory` 用默认 `fusion_hidden_dims=[128]` 和 `activation=gelu`，从真实 stage 特征 dual 经过独立投影、采样、两点插值、缺失层 mask、GELU(-8/-2) 隐藏层、学习 logits、共享 Softmax/加权融合及可选输出归一化，含 NaN padding 与全空样本；CPU FP32/BF16 对独立解析 GELU 方向和存储精度下的双 bank 参考通过，no_grad 的整段特征 JVP 与带反向图的结果逐值一致，训练反向有限。原 EC-214 的22项回归全部保留通过，另覆盖既有激活驻点/尾部、MLP/SwiGLU、GroupResidualGate、结构记忆参考更新、Decoder 因果缓存、真实 Hungarian 几何及 EOS Softplus 监督与非重入 checkpoint 的训练反向。CUDA 不可用；无关 spreadsheet runtime warmup 警告与 Torch JIT 弃用警告未影响退出码。
+
+实际同次运行入口：
+
+- `tests.geometry_convolution.TestComponents.test_shared_activation_stable_forward_ad`
+- `tests.dual_memory.TestObservationMemory.test_hidden_gelu_observation_memory_forward_ad`
+- `tests.geometry_convolution.TestComponents.test_fp32_softmax_stable_forward_ad`
+- `tests.geometry_convolution.TestComponents.test_fp32_weighted_sum_bilinear_forward_ad`
+- `tests.dual_memory.TestObservationMemory.test_multilevel_observation_memory_full_forward_ad`
+- `tests.geometry_convolution.TestComponents.test_fp32_softmax_centered_vjp_and_native_forward`
+- `tests.geometry_convolution.TestComponents.test_fp32_softmax_diffuse_null_direction_and_wide_range`
+- `tests.geometry_convolution.TestComponents.test_fp32_softmax_masks_higher_derivatives_and_nonfinite`
+- `tests.geometry_convolution.TestComponents.test_fp32_softmax_tiny_competition_vjp`
+- `tests.geometry_convolution.TestComponents.test_softmax_all_tiny_vjp_single_rounding`
+- `tests.geometry_convolution.TestComponents.test_softmax_finite_range_vjp_single_rounding`
+- `tests.geometry_convolution.TestComponents.test_softmax_final_product_single_rounding`
+- `tests.geometry_convolution.TestComponents.test_weighted_all_tiny_contractions_single_rounding`
+- `tests.geometry_convolution.TestComponents.test_weighted_message_sum_tiny_products_and_bilinear_vjp`
+- `tests.geometry_convolution.TestComponents.test_weighted_message_sum_cancelling_product_and_reduction_tails`
+- `tests.dual_memory.TestObservationMemory.test_peaked_fusion_softmax_preserves_both_level_gradients`
+- `tests.dual_memory.TestObservationMemory.test_tiny_multilevel_fusion_retains_interpolated_features_checkpoint`
+- `tests.dual_memory.TestObservationMemory.test_shared_interpolation_plans_real_encoder_and_checkpoint`
+- `tests.dual_memory.TestObservationMemory.test_fusion_and_normalization_ignore_padding_in_backward`
+- `tests.dual_memory.TestObservationMemory.test_post_affine_jvp_real_observation_output_norm`
+- `tests.geometry_convolution.TestComponents.test_layer_norm_protected_post_affine_jvp_range`
+- `tests.dual_memory.TestDualMemoryIntegration.test_cpu_bf16`
+- `tests.observation_encoder.TestObservationHierarchy.test_cpu_bf16`
+- `tests.incremental_decoder.TestIncrementalIntegration.test_cpu_bf16`
+- `tests.geometry_convolution.TestComponents.test_learned_gelu_stationary_slope_and_mixed_derivatives`
+- `tests.geometry_convolution.TestComponents.test_default_mlp_gelu_stationary_gradient_checkpoint_and_padding`
+- `tests.geometry_convolution.TestComponents.test_learned_gelu_range_and_dtype`
+- `tests.geometry_convolution.TestComponents.test_learned_gelu_higher_derivatives_and_nonfinite`
+- `tests.geometry_convolution.TestComponents.test_default_mlp_gelu_tail_checkpoint_and_padding`
+- `tests.geometry_convolution.TestComponents.test_learned_silu_stationary_slope_and_mixed_derivatives`
+- `tests.geometry_convolution.TestComponents.test_silu_stationary_gradient_real_swiglu_and_mlp`
+- `tests.geometry_convolution.TestComponents.test_learned_silu_range_and_dtype`
+- `tests.geometry_convolution.TestComponents.test_learned_silu_higher_derivatives_and_nonfinite`
+- `tests.geometry_convolution.TestComponents.test_swiglu_saturated_tail_checkpoint_and_padding`
+- `tests.geometry_convolution.TestComponents.test_configurable_mlp_silu_tail`
+- `tests.geometry_convolution.TestComponents.test_learned_sigmoid_range_dtype_and_higher_derivatives`
+- `tests.geometry_convolution.TestComponents.test_saturated_group_gate_bf16_checkpoint_and_mask`
+- `tests.geometry_convolution.TestComponents.test_learned_tanh_range_native_dtype_and_fallback`
+- `tests.geometry_convolution.TestComponents.test_learned_tanh_higher_derivatives_and_nonfinite`
+- `tests.geometry_convolution.TestComponents.test_configurable_mlp_tanh_checkpoint_padding`
+- `tests.geometry_convolution.TestComponents.test_geometric_tanh_saturation_vjp`
+- `tests.geometry_convolution.TestComponents.test_geometric_tanh_ordinary_higher_order_and_nonfinite`
+- `tests.dual_memory.TestStructureMemory.test_reference_update_saturated_tanh_checkpoint_autocast`
+- `tests.incremental_decoder.TestDecoderMath.test_causal_tanh_preserves_gradient_through_cached_input`
+- `tests.incremental_decoder.TestDecoderMath.test_causal_gelu_preserves_gradient_through_cached_input`
+- `tests.set_supervision.TestPlateSetMath.test_size_softplus_vjp_after_real_hungarian_match`
+- `tests.set_supervision.TestPlateSetMath.test_balanced_eos_softplus_vjp_checkpoint_autocast`
+- `tests.foundation_geometry.TestPlateGeometry.test_size_softplus_vjp_full_range`
+- `tests.foundation_geometry.TestPlateGeometry.test_size_softplus_positive_tail_vjp_and_curvature`
+- `tests.foundation_geometry.TestPlateGeometry.test_size_softplus_ordinary_second_derivative_and_nonfinite`
+
+### 边界及集中待验
+
+本轮的自主范围是五个共享逐元素激活的 `torch.autograd.forward_ad` 局部方向，以及默认隐藏宽度/激活的小容量真实 ObservationMemory 固定几何特征方向（`use_checkpoint=False`）；不是正式全部容量或整网任意配置 forward AD 验收，不宣称 `torch.func.jvp`、vmap、坐标/离散采样索引方向、非重入 checkpoint 的 forward AD 或剩余池化/其他自定义算子已支持。原 VJP 的工作区、指数/驻点阈值、原生前向舍入及有限数值保护边界保持；JVP 复用同一 FP32 近似公式，非全域正确舍入，不恢复上游 BF16/FTZ 已丢失位，不有限化真实非有限，也不承诺任意极端高阶导数。新增保存是对同一输入的 forward AD 引用，普通无 dual 反向路径短路；无反向图普通前向增加公开 unpack_dual 查询的 Python 开销，未声称性能提升。目标 Windows/Python3.11/CUDA FP32/BF16、FTZ、设备激活/erfcx/exp、实际 affine 舍入及默认容量资源、长序列吞吐和真实工业数据学习统一待验。未重跑全量 test_core/CLI、完整训练、真实 TensorBoard、第三方 PLY、正常 EOS/P5；EC-01 至 EC-214 所有历史有效待验（含 EC-200 未完成扩展28项回归）继续保留。EC-214 所记五种激活缺少 jvp 及默认 GELU 隐藏融合阻塞在本轮上述范围内解除，其他边界不取消；不要求用户逐轮分散验证。
+
 
 ## EC-214 · 共享 FP32 Softmax 与加权特征融合的稳定局部 JVP
 

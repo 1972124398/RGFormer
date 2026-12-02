@@ -7313,6 +7313,103 @@ class TestComponents(unittest.TestCase):
         self.assertFalse(torch.isfinite(grad[:,:2]).any())
         self.assertEqual(grad[:,2].count_nonzero().item(),0)
 
+    def test_shared_activation_stable_forward_ad(self):
+        """Native primals, stored-input tail/root slopes, and live mixed AD."""
+        from torch.autograd import forward_ad
+        from rgformer.components import fp32_softplus
+
+        # Independent double-precision derivatives, including tails in which
+        # native FP32 slopes are already zero before a large direction arrives.
+        def reference(name, x):
+            t = torch.exp(-x.abs())
+            if name == "gelu":
+                return (.5 * torch.erfc(-x / math.sqrt(2.))
+                        + x * torch.exp(-.5*x*x) / math.sqrt(2.*math.pi))
+            if name == "silu":
+                p = torch.where(x >= 0, 1./(1.+t), t/(1.+t))
+                return p * (1.+x*torch.where(x >= 0,t/(1.+t),1./(1.+t)))
+            if name == "tanh":
+                return (2.*t/(1.+t*t)).square()
+            if name == "sigmoid":
+                return t/(1.+t).square()
+            return torch.where(x > 20., 1., torch.sigmoid(x))
+
+        cases = (
+            ("gelu", learned_gelu, F.gelu,
+             [-16., -12., -0.7517915368080139, -1., 0., 1., 4., 16.]),
+            ("silu", learned_silu, F.silu,
+             [-130., -90., -1.2784645557403564, -2., 0., 1., 80., 130.]),
+            ("tanh", learned_tanh, torch.tanh,
+             [-60., -20., -1., -.5, 0., 1., 20., 60.]),
+            ("sigmoid", learned_gate_sigmoid, torch.sigmoid,
+             [-120., -90., -1., -.5, 0., 1., 90., 120.]),
+            ("softplus", fp32_softplus, lambda x: F.softplus(x.float()),
+             [-130., -100., -1., 0., 8., 16., 20., 21.]),
+        )
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for device in devices:
+            dtypes = [torch.float32] + ([torch.bfloat16] if device == "cpu" or
+                                       torch.cuda.is_bf16_supported() else [])
+            for dtype in dtypes:
+                for name, activation_fn, native_fn, values in cases:
+                    with self.subTest(device=device,dtype=dtype,activation=name):
+                        # Strided feature lanes, large signed tail directions,
+                        # ordinary directions and a real zero.
+                        x = torch.tensor(values,device=device,dtype=dtype).repeat(2,1).T
+                        ds = [2.**110,-2.**100,1.,-2.,0.,.5,-1.,2.]
+                        if name in ("tanh","sigmoid"):
+                            ds[-1] = -2.**110
+                            ds[-2] = 2.**100
+                        d = torch.tensor(ds,device=device,dtype=dtype).repeat(2,1).T
+                        self.assertFalse(x.is_contiguous())
+                        native = native_fn(x)
+                        expected = reference(name,x.double()) * d.double()
+                        expected = expected.to(native.dtype)
+                        for reverse, no_grad in ((True,False),(False,False),(True,True)):
+                            xlive = x.detach().requires_grad_(reverse)
+                            with torch.set_grad_enabled(not no_grad),forward_ad.dual_level():
+                                y = activation_fn(forward_ad.make_dual(xlive,d))
+                                primal,jvp = forward_ad.unpack_dual(y)
+                            torch.testing.assert_close(primal,native,rtol=0.,atol=0.)
+                            torch.testing.assert_close(jvp,expected,
+                                rtol=.012 if dtype == torch.bfloat16 else 4e-4,atol=0.)
+                            self.assertEqual(jvp.dtype,native.dtype)
+                            self.assertTrue((jvp[4] == expected[4]).all())
+                            if reverse and not no_grad:
+                                vjp, = torch.autograd.grad(primal,xlive,d.to(primal.dtype),
+                                                           create_graph=True)
+                                torch.testing.assert_close(jvp.to(dtype),vjp,rtol=0.,atol=0.)
+                        self.assertTrue((expected[:2] != 0).all())
+                        # Verify reverse-over-forward derivatives independently,
+                        # not just equality of the two shared implementations.
+                        a = torch.tensor([-1.25,-.3,.4,1.5],device=device,
+                                         requires_grad=True)
+                        b = torch.tensor([1.25,-.5,2.,-1.],device=device,
+                                         requires_grad=True)
+                        with forward_ad.dual_level():
+                            _, direction = forward_ad.unpack_dual(
+                                activation_fn(forward_ad.make_dual(a,b)))
+                        actual = torch.autograd.grad(direction.sum(),(a,b))
+                        aa = a.detach().double().requires_grad_()
+                        bb = b.detach().double().requires_grad_()
+                        exact = torch.autograd.grad((reference(name,aa)*bb).sum(),(aa,bb))
+                        for got,want in zip(actual,exact):
+                            torch.testing.assert_close(got,want.float(),rtol=4e-5,atol=2e-7)
+
+                        # Preserve the original non-finite derivative policy;
+                        # forward AD must not turn genuine NaN/Inf into a
+                        # finite number or couple independent element lanes.
+                        bad = torch.tensor([float("nan"),float("inf"),-float("inf"),
+                                            1.,-1.,0.],device=device,requires_grad=True)
+                        dbad = torch.tensor([1.,1.,1.,float("inf"),float("nan"),2.],
+                                            device=device)
+                        with forward_ad.dual_level():
+                            primal,jvp = forward_ad.unpack_dual(
+                                activation_fn(forward_ad.make_dual(bad,dbad)))
+                        vjp, = torch.autograd.grad(primal,bad,dbad)
+                        torch.testing.assert_close(jvp,vjp,rtol=0.,atol=0.,equal_nan=True)
+                        self.assertTrue(torch.isfinite(jvp[-1]))
+
     def test_fp32_softmax_stable_forward_ad(self):
         """One Jacobian action for real forward AD and the trained VJP."""
         from torch.autograd import forward_ad

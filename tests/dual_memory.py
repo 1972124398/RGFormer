@@ -1006,6 +1006,151 @@ class TestObservationMemory(unittest.TestCase):
                         self.assertTrue(all(p.grad is None or torch.isfinite(p.grad).all()
                                             for p in module.parameters()))
 
+    def test_hidden_gelu_observation_memory_forward_ad(self):
+        """Default-width GELU fusion between actual interpolation and output norm.
+
+        Start the duals at actual Encoder feature banks, not a hook after
+        the fusion. Geometry and sampling stay fixed (as in this memory's
+        normal contract); both weight and feature tangents must contribute.
+        """
+        from torch.autograd import forward_ad
+
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for device in devices:
+            modes = [False] + ([True] if device == "cpu" or
+                               torch.cuda.is_bf16_supported() else [])
+            for amp in modes:
+                for use_norm in (False,True):
+                    with self.subTest(device=device,bf16=amp,output_norm=use_norm):
+                        cfg = configuration()
+                        model = cfg["model"]
+                        for stage in model["encoder"]["stages"]:
+                            stage["channels"] = 4
+                        model["memory"].update(dim=4,output_norm=use_norm,
+                            fine_tokens=2,coarse_tokens=1,fine_source_stage=0,
+                            coarse_source_stage=0,interpolation_neighbors=2,
+                            fusion_hidden_dims=[128],activation="gelu",dropout=0.)
+                        module = ObservationMemory(model).to(device).eval()
+                        with torch.no_grad():
+                            for projection in (*module.stage_projections,module.coarse_projection):
+                                projection.weight.copy_(torch.eye(4,device=device))
+                                projection.bias.zero_()
+                            module.fusion.first.weight.zero_()
+                            module.fusion.first.bias.zero_()
+                            module.fusion.first.weight[0,0] = 1.
+                            module.fusion.first.bias[0] = -9.
+                            module.fusion.first.weight[1,4] = 1.
+                            module.fusion.first.bias[1] = -2.
+                            module.fusion.last.weight.zero_()
+                            # A very small but representable GELU slope is
+                            # amplified by a real learned final affine.
+                            module.fusion.last.weight[0,0] = 2.**40
+                            module.fusion.last.weight[1,1] = 8.
+                            module.fusion.last.bias.copy_(
+                                torch.tensor([0.,-25.,0.],device=device))
+                            module.type_embedding.zero_()
+                        xyz = torch.zeros(2,2,3,device=device)
+                        # Sample zero: one exact fine token, two coincident
+                        # interpolation sources, a wholly missing level.
+                        # Sample one: all levels empty, with NaN storage.
+                        masks = [torch.tensor([[True,False],[False,False]],device=device),
+                                 torch.tensor([[True,True],[False,False]],device=device),
+                                 torch.zeros(2,2,device=device,dtype=torch.bool)]
+                        v0 = torch.tensor([1.,2.,3.,-1.],device=device)
+                        v1 = torch.tensor([0.,-2.,1.,4.],device=device)
+                        d0 = torch.tensor([1.,0.,2.,0.],device=device)
+                        d1 = torch.tensor([-1.,0.,-2.,0.],device=device)
+                        feats = [torch.full((2,2,4),float("nan"),device=device)
+                                 for _ in masks]
+                        dirs = [torch.full_like(f,float("nan")) for f in feats]
+                        feats[0][0,0],dirs[0][0,0] = v0,d0
+                        # Distinct source values and directions force true
+                        # interpolation instead of an exact-source shortcut.
+                        feats[1][0] = torch.stack((v1-1.,v1+1.))
+                        dirs[1][0] = torch.stack((d1-1.,d1+1.))
+                        feats = [f.requires_grad_() for f in feats]
+                        kw = dict(sampling_seed=215,grid_resolution=32,
+                                  compute=cfg["compute"],use_checkpoint=False)
+                        levels = [tokens(f,xyz,mask) for f,mask in zip(feats,masks)]
+                        with torch.no_grad(),torch.autocast(
+                                device,dtype=torch.bfloat16,enabled=amp):
+                            native = module(levels,**kw)
+                        with forward_ad.dual_level(),torch.autocast(
+                                device,dtype=torch.bfloat16,enabled=amp):
+                            dual_levels = [tokens(forward_ad.make_dual(f,d),xyz,mask)
+                                           for f,d,mask in zip(feats,dirs,masks)]
+                            bank = module(dual_levels,**kw)
+                            primal,jvp = forward_ad.unpack_dual(bank.features)
+                        torch.testing.assert_close(primal,native.features,rtol=0.,atol=0.)
+                        self.assertEqual(bank.mask.tolist(),
+                                         [[True,False,True],[False]*3])
+                        self.assertTrue(torch.isfinite(jvp).all())
+                        self.assertTrue((jvp[~bank.mask] == 0).all())
+
+                        # Independent double-precision math with the actual
+                        # FP32 softmax values, exact binary projected values,
+                        # and two equally weighted interpolation sources.
+                        # The reference uses native forward rounding at the
+                        # two learned affine boundaries, but computes the
+                        # derivative of exact GELU independently in FP64.
+                        from torch.nn import functional as F
+                        import math
+                        storage = torch.bfloat16 if amp else torch.float32
+                        hidden = torch.tensor([-8.,-2.],device=device,dtype=storage)
+                        with torch.no_grad(),torch.autocast(
+                                device,dtype=torch.bfloat16,enabled=amp):
+                            hv = F.gelu(hidden,approximate="none")
+                            logits = (hv.float()*torch.tensor([2.**40,8.],device=device)
+                                      + torch.tensor([0.,-25.],device=device)).to(storage)
+                        p = logits.float().softmax(0).double()
+                        values = torch.stack((v0,v1)).double()
+                        directions = torch.stack((d0,d1)).double()
+                        xx = hidden.double()
+                        slope = (.5*torch.erfc(-xx/math.sqrt(2.))
+                                 + xx*torch.exp(-.5*xx.square())/math.sqrt(2.*math.pi))
+                        dh = (slope * torch.tensor([1.,-1.],device=device)).to(storage)
+                        h = (dh.float()*torch.tensor([2.**40,8.],device=device)
+                             ).to(storage).double()
+                        dp = p*(p[None,:]*(h[:,None]-h[None,:])).sum(-1)
+                        fine = (p[:,None]*values).sum(0).float().double()
+                        dfine = ((dp[:,None]*values)+(p[:,None]*directions)).sum(0)
+                        expected = torch.stack((dfine,d0.double()))
+                        if use_norm:
+                            val = torch.stack((fine,v0.double()))
+                            centered = val-val.mean(-1,keepdim=True)
+                            scale = (centered.square().mean(-1,keepdim=True)
+                                     + module.output_norm.eps).sqrt()
+                            normalized = centered/scale
+                            expected = ((expected-expected.mean(-1,keepdim=True)
+                                         -normalized*(normalized*expected).mean(-1,keepdim=True))
+                                        /scale)
+                        torch.testing.assert_close(jvp[bank.mask],expected.to(jvp.dtype),
+                                                   rtol=.02 if amp else 4e-6,
+                                                   atol=2e-7 if use_norm else 0.)
+                        if not use_norm:
+                            self.assertTrue((jvp[0,0,[1,3]] != 0).all())
+                        # A forward-only caller must use the same stable
+                        # activation derivative despite the missing VJP graph.
+                        with torch.no_grad(),forward_ad.dual_level(),torch.autocast(
+                                device,dtype=torch.bfloat16,enabled=amp):
+                            dual_levels = [tokens(forward_ad.make_dual(f.detach(),d),xyz,mask)
+                                           for f,d,mask in zip(feats,dirs,masks)]
+                            only = module(dual_levels,**kw)
+                            no_primal,no_jvp = forward_ad.unpack_dual(only.features)
+                        torch.testing.assert_close(no_primal,primal,rtol=0.,atol=0.)
+                        torch.testing.assert_close(no_jvp,jvp,rtol=0.,atol=0.)
+                        # The ordinary training graph remains live through
+                        # the same full forward, including all projections.
+                        loss = (primal * torch.tensor([1.,-.5,.25,2.],
+                                                       device=device)).sum()
+                        loss.backward()
+                        for f,mask in zip(feats,masks):
+                            self.assertIsNotNone(f.grad)
+                            self.assertTrue(torch.isfinite(f.grad).all())
+                            self.assertTrue((f.grad[~mask] == 0).all())
+                        self.assertTrue(all(p.grad is None or torch.isfinite(p.grad).all()
+                                            for p in module.parameters()))
+
     def test_post_affine_jvp_real_observation_output_norm(self):
         """Both real bank projections enter a locally range-safe affine JVP.
 
