@@ -292,6 +292,16 @@ def _layer_norm_work_direction(delta, unit, eps, upstream, affine_weight=None):
         # for the feature reductions while retaining more small lanes
         # than normalizing the largest direction all the way to one.
         direction_shift = (exponent - 64).clamp(0, 64)
+        # Uniformly tiny *stored* directions also need their own unit.
+        # A subnormal mean can round away the common component before
+        # division by a small physical standard deviation amplifies it.
+        # And a tiny but representable radial VJP must not miss EC-209's
+        # recovery merely because the entire direction is small. Bring
+        # such a row toward exponent -32 using a normal power of two.
+        # The negative shift is detached; the scaled direction stays live.
+        tiny_direction = (peak > 0.0) & (exponent <= -64)
+        direction_shift = torch.where(
+            tiny_direction, (exponent + 32).clamp(-120, 0), direction_shift)
         direction_unit = torch.ldexp(torch.ones_like(peak), direction_shift)
     direction = upstream / direction_unit
     centered = direction - direction.mean(dim=-1, keepdim=True)
@@ -301,30 +311,31 @@ def _layer_norm_work_direction(delta, unit, eps, upstream, affine_weight=None):
     # it also prevents rounding of sum(normalized) from leaking the
     # common upstream direction into the physical VJP.
     tangent = tangent - tangent.mean(dim=-1, keepdim=True)
-    # Both work units are normal powers of two. Their ratio lies in
-    # [2**-120, 2**64]; never restore the large upstream before removing
-    # the feature unit. The final multiplication may genuinely overflow.
-    if affine_weight is None:
-        ordinary = (tangent / denom) * (direction_unit / unit)
-        return _layer_norm_radial_recovery(
-            ordinary, scaled, normalized, denom, unit, direction, centered,
-            tangent, direction_shift, affine_shift, eps)
-
-    # A product work exponent can exceed the representable FP32 scale.
-    # Combine all exponents before restoring the physical direction, then
-    # use at most two normal powers. Never form 2**affine_shift itself or
-    # shrink by the feature unit before restoring a wide affine product.
-    # For positive final exponents both factors are >=1, so a zero tangent
-    # stays zero even when the combined multiplier alone would overflow.
-    # For uniformly tiny affine products the negative work exponent is
-    # applied only here, after inverse-standard-deviation amplification.
+    # Restore all physical units after the centered/radial projection
+    # and inverse-standard-deviation amplification. For ordinary bare
+    # rows the combined exponent is in [-120, 64], equivalent to the
+    # previous exact power-of-two ratio. Affine rows keep their previous
+    # first/second-factor order unless the new tiny-direction unit is
+    # active. The combined negative exponent can now reach -360
+    # (affine, direction, feature units), so two factors are insufficient.
+    # Never materialize a subnormal/zero scale independently of its
+    # live multiplicand. For newly scaled tiny rows defer the largest
+    # remaining attenuation until the last nontrivial factor to reduce
+    # premature subnormal rounding.
     with torch.no_grad():
         feature_shift = torch.frexp(unit)[1] - 1
-        physical_shift = affine_shift + direction_shift - feature_shift
-        first_shift = physical_shift.clamp(-120, 120)
+        physical_shift = direction_shift - feature_shift
+        if affine_shift is not None:
+            physical_shift = physical_shift + affine_shift
+        first_shift = torch.where(
+            tiny_direction, (physical_shift + 120).clamp(-120, 0),
+            physical_shift.clamp(-120, 120))
+        remaining = physical_shift - first_shift
+        second_shift = remaining.clamp(-120, 120)
         first = torch.ldexp(torch.ones_like(unit), first_shift)
-        second = torch.ldexp(torch.ones_like(unit), physical_shift - first_shift)
-    ordinary = ((tangent / denom) * first) * second
+        second = torch.ldexp(torch.ones_like(unit), second_shift)
+        third = torch.ldexp(torch.ones_like(unit), remaining - second_shift)
+    ordinary = (((tangent / denom) * first) * second) * third
     return _layer_norm_radial_recovery(
         ordinary, scaled, normalized, denom, unit, direction, centered,
         tangent, direction_shift, affine_shift, eps)

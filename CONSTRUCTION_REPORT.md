@@ -1,4 +1,47 @@
-# RGFormer 施工证据 · v4.1.209 / EC-209
+# RGFormer 施工证据 · v4.1.210 / EC-210
+
+## EC-210 · 共享 LayerNorm 保护行极小方向工作尺度与中心化梯度恢复
+
+**状态：** 正式生产源码整改完成，直接相关 CPU 功能回归通过；目标设备及真实数据集中待验。输入 v4.1.209 / Git `7398b93f3294849458eabefb54b1cafe203f0138`；输入 ZIP SHA256 `1797e2da4fbb36cf829dbb24ac912ca67e1e8c8087920e29be5df3427d10a1d2`。
+
+### 缺陷与生产实现
+
+依据 DESIGN §3.3–3.5、§4、§8.3 和 §9.1。
+
+基线 v4.1.209 实测无 affine LayerNorm，x=[1e8,1e8+128,1e8,1e8+128]，g=[-1e-25,1e-25,-1e-25,1e-25]：旧 VJP 全零；本轮恢复交替正负约 3.814697277721698e-36，与独立 Decimal 180位物理 Jacobian 转 FP32 一致。常值 x=[1e8]*4、g=[2**-149,0,0,0]：旧结果 [4.428103147266422e-43,0,0,0]；修复后 [3.3210773604498165e-43,-1.1070257868166055e-43,-1.1070257868166055e-43,-1.1070257868166055e-43]，与独立参考的 FP32 存储字逐位一致。
+
+EC-210 自主选择修复 EC-209 已明确记录的微小工作方向边界：共享 `_layer_norm_work_direction` 对全微小、非零且有限的实际 FP32 工作方向（frexp 指数≤-64）增加正常二进制工作单位，目标工作指数 -32，最多放大120位；保留 live 方向，先完成中心化、径向投影、逆标准差及 EC-209 epsilon 径向恢复，再组合 affine/方向/特征指数回写。普通方向原计算顺序保持，原生普通行及前向保护选择不变。联合物理指数可低至 -360，使用最多三个正常二进制因子，微小方向延后主要衰减，减少提前次正规舍入。不新增 FP64 生产算子、持久状态或候选主机同步；原共享 Encoder/双记忆/Decoder 调用、模型数学、配置、参数名和权重 schema 保持。
+
+### 实际验证
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU线程2；本轮新增2项实际功能测试与 EC-209 的18项直接相关回归同次通过（20项，6.330秒，0失败、0错误、0跳过，退出码0）。覆盖 FP32/BF16、非连续布局、正负微小径向及常值中心化、真实零方向、普通 native 行精确不变、真实非有限隔离、no_grad、live 上游混合导数、无 affine JVP、CPU 次正规字、联合三工作单位下的真实零、实际 Observation Memory 细粗独立学习投影、输入/weight/bias/归一化参数梯度、NaN padding、非重入 checkpoint/RNG，及既有 Encoder、双记忆、增量 Decoder CPU BF16 回归。CUDA 不可用。无关 spreadsheet runtime warmup 警告及 Torch JIT 弃用警告不影响实际 unittest 结果。
+
+实际同次运行入口：
+
+- `tests.geometry_convolution.TestComponents.test_layer_norm_protected_tiny_direction_vjp_and_jvp`
+- `tests.dual_memory.TestObservationMemory.test_tiny_direction_observation_output_norm_checkpoint`
+- `tests.geometry_convolution.TestComponents.test_layer_norm_protected_radial_epsilon_vjp`
+- `tests.dual_memory.TestObservationMemory.test_radial_epsilon_observation_output_norm_checkpoint`
+- `tests.geometry_convolution.TestComponents.test_layer_norm_affine_tiny_product_vjp`
+- `tests.dual_memory.TestObservationMemory.test_tiny_affine_product_observation_output_norm_checkpoint`
+- `tests.geometry_convolution.TestComponents.test_layer_norm_protected_affine_parameter_reductions`
+- `tests.dual_memory.TestObservationMemory.test_affine_parameter_observation_output_norm_checkpoint`
+- `tests.geometry_convolution.TestComponents.test_layer_norm_affine_product_range_vjp`
+- `tests.dual_memory.TestObservationMemory.test_affine_product_observation_output_norm_checkpoint`
+- `tests.geometry_convolution.TestComponents.test_layer_norm_protected_wide_direction_vjp_and_jvp`
+- `tests.dual_memory.TestObservationMemory.test_wide_direction_observation_output_norm_checkpoint`
+- `tests.geometry_convolution.TestComponents.test_layer_norm_common_offset_centering_and_live_vjp`
+- `tests.geometry_convolution.TestComponents.test_range_safe_layer_norm_wide_rows_and_affine_vjp`
+- `tests.dual_memory.TestObservationMemory.test_common_offset_observation_output_norm_checkpoint`
+- `tests.dual_memory.TestObservationMemory.test_wide_finite_observation_output_norm_checkpoint`
+- `tests.dual_memory.TestObservationMemory.test_fusion_and_normalization_ignore_padding_in_backward`
+- `tests.dual_memory.TestDualMemoryIntegration.test_cpu_bf16`
+- `tests.observation_encoder.TestObservationHierarchy.test_cpu_bf16`
+- `tests.incremental_decoder.TestIncrementalIntegration.test_cpu_bf16`
+
+### 适用边界与后续验收
+
+本轮仅扩展已选保护行的全微小工作方向，-64、-32、120位为自主选定的保守工作边界。不保证混合宽指数方向的小分量、已丢失的 affine 乘积/FTZ 位、极端 epsilon、任意高阶或最后次正规值的全域正确舍入；原 EC-209 候选条件、整数恢复器资源边界及非候选径向残差限制仍有效。增加逐行指数筛选、物理尺度和逐元素乘法，未声称性能提升；目标 Windows/Python3.11/CUDA BF16、FTZ、存储字/frexp/ldexp、实际长序列及正式容量资源、整网训练与真实数据学习统一待验。未重跑全量 test_core/CLI、完整训练、真实 TensorBoard、第三方 PLY、正常 EOS/P5。EC-01 至 EC-209 全部历史有效待验（含 EC-200 未完成扩展28项回归）继续保留。
 
 ## EC-209 · 共享 LayerNorm 保护行近径向抵消与 epsilon 梯度恢复
 

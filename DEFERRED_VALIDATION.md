@@ -1,10 +1,10 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.209 / EC-209。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.210 / EC-210。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-本轮新增 EC-209 共享 LayerNorm 保护行近径向抵消与 epsilon 梯度恢复及相关专项，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
+本轮新增 EC-210 共享 LayerNorm 保护行极小方向工作尺度与中心化梯度恢复及相关专项，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -1317,3 +1317,18 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项功�
 - `tests.dual_memory.TestObservationMemory.test_radial_epsilon_observation_output_norm_checkpoint`
 
 目标设备补验非对称多值及纯径向/近径向，独立 Decimal 参考、实际 CUDA FP32/BF16/FTZ、真实双 bank 投影、checkpoint/RNG、设备指数恢复与候选整数工作区、正式容量资源及吞吐。其余所有历史验收不取消。
+
+## EC-210 · 共享 LayerNorm 保护行极小方向工作尺度与中心化梯度恢复
+
+EC-210 自主选择修复 EC-209 已明确记录的微小工作方向边界：共享 `_layer_norm_work_direction` 对全微小、非零且有限的实际 FP32 工作方向（frexp 指数≤-64）增加正常二进制工作单位，目标工作指数 -32，最多放大120位；保留 live 方向，先完成中心化、径向投影、逆标准差及 EC-209 epsilon 径向恢复，再组合 affine/方向/特征指数回写。普通方向原计算顺序保持，原生普通行及前向保护选择不变。联合物理指数可低至 -360，使用最多三个正常二进制因子，微小方向延后主要衰减，减少提前次正规舍入。不新增 FP64 生产算子、持久状态或候选主机同步；原共享 Encoder/双记忆/Decoder 调用、模型数学、配置、参数名和权重 schema 保持。
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU线程2；本轮新增2项实际功能测试与 EC-209 的18项直接相关回归同次通过（20项，6.330秒，0失败、0错误、0跳过，退出码0）。覆盖 FP32/BF16、非连续布局、正负微小径向及常值中心化、真实零方向、普通 native 行精确不变、真实非有限隔离、no_grad、live 上游混合导数、无 affine JVP、CPU 次正规字、联合三工作单位下的真实零、实际 Observation Memory 细粗独立学习投影、输入/weight/bias/归一化参数梯度、NaN padding、非重入 checkpoint/RNG，及既有 Encoder、双记忆、增量 Decoder CPU BF16 回归。CUDA 不可用。无关 spreadsheet runtime warmup 警告及 Torch JIT 弃用警告不影响实际 unittest 结果。
+
+本轮仅扩展已选保护行的全微小工作方向，-64、-32、120位为自主选定的保守工作边界。不保证混合宽指数方向的小分量、已丢失的 affine 乘积/FTZ 位、极端 epsilon、任意高阶或最后次正规值的全域正确舍入；原 EC-209 候选条件、整数恢复器资源边界及非候选径向残差限制仍有效。增加逐行指数筛选、物理尺度和逐元素乘法，未声称性能提升；目标 Windows/Python3.11/CUDA BF16、FTZ、存储字/frexp/ldexp、实际长序列及正式容量资源、整网训练与真实数据学习统一待验。未重跑全量 test_core/CLI、完整训练、真实 TensorBoard、第三方 PLY、正常 EOS/P5。EC-01 至 EC-209 全部历史有效待验（含 EC-200 未完成扩展28项回归）继续保留。
+
+目标设备专项入口：
+
+- `tests.geometry_convolution.TestComponents.test_layer_norm_protected_tiny_direction_vjp_and_jvp`
+- `tests.dual_memory.TestObservationMemory.test_tiny_direction_observation_output_norm_checkpoint`
+
+其余直接相关18项入口见 CONSTRUCTION_REPORT.md；在目标环境统一执行完整回归。

@@ -4861,6 +4861,111 @@ class TestComponents(unittest.TestCase):
                     for a, n in zip(ga, gn):
                         torch.testing.assert_close(a, n, rtol=0, atol=0)
 
+    def test_layer_norm_protected_tiny_direction_vjp_and_jvp(self):
+        """Tiny stored directions retain both centering and radial epsilon."""
+        from contextlib import nullcontext
+        from decimal import Decimal, localcontext
+
+        def reference(x, g, weight, eps):
+            result = []
+            with localcontext() as ctx:
+                ctx.prec = 180
+                e = Decimal.from_float(eps)
+                w = [Decimal.from_float(float(v)) for v in weight.detach().cpu()]
+                for row, direction in zip(x.detach().cpu(), g.detach().cpu()):
+                    a = [Decimal.from_float(float(v)) for v in row]
+                    b = [Decimal.from_float(float(v))*k for v,k in zip(direction,w)]
+                    k = Decimal(len(a))
+                    ma, mb = sum(a)/k, sum(b)/k
+                    a, b = [v-ma for v in a], [v-mb for v in b]
+                    variance = sum(v*v for v in a)/k + e
+                    dot = sum(u*v for u,v in zip(a,b))/k
+                    result.append([float((v*variance-u*dot)/(variance*variance.sqrt()))
+                                   for u,v in zip(a,b)])
+            return torch.tensor(result,dtype=x.dtype)
+
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for device in devices:
+            modes = [False] + ([True] if device == "cpu" or
+                               torch.cuda.is_bf16_supported() else [])
+            for amp in modes:
+                with self.subTest(device=device,bf16=amp):
+                    dtype = torch.bfloat16 if amp else torch.float32
+                    context = lambda: (torch.autocast(device_type=device,dtype=dtype)
+                                       if amp else nullcontext())
+                    # 512 is exactly representable at this BF16 common offset.
+                    features = [[65536,66048,65536,66048],
+                                [65536,66048,65536,66048],
+                                [65536]*4, [65536]*4, [65536]*4,
+                                [1.,-2.,3.,-4.]]
+                    g0 = 2.**-80
+                    directions = [[-g0,g0,-g0,g0],[g0,-g0,g0,-g0],
+                                  [g0,0.,0.,0.],[g0]*4,[0.]*4,
+                                  [g0,-g0,2*g0,-2*g0]]
+                    x = torch.tensor(features,device=device,dtype=dtype)
+                    x = x.T.contiguous().T.detach().requires_grad_()
+                    g = torch.tensor(directions,device=device,dtype=dtype,
+                                     requires_grad=True)
+                    for affine in (False, True):
+                        m = RangeSafeLayerNorm(4,elementwise_affine=affine,
+                                               bias=False).to(device,dtype=dtype)
+                        weight = m.weight if affine else torch.ones(4,device=device,dtype=dtype)
+                        if affine:
+                            with torch.no_grad():
+                                weight.fill_(2.**-4)
+                        with context():
+                            y = m(x)
+                            native = F.layer_norm(x[-1:], (4,), m.weight, None, m.eps)
+                        dx = torch.autograd.grad(y,x,g,create_graph=not amp)[0]
+                        want = reference(x[:5],g[:5],weight,m.eps)
+                        self.assertTrue((dx[:3] != 0).all())
+                        self.assertTrue((dx[3:5] == 0).all())
+                        torch.testing.assert_close(dx[:5].cpu().double(),want.double(),
+                            rtol=.025 if amp else 8e-6,atol=0.)
+                        native_dx = torch.autograd.grad(native,x,g[-1:])[0][-1]
+                        torch.testing.assert_close(dx[-1],native_dx,rtol=0,atol=0)
+                        with torch.no_grad(),context():
+                            torch.testing.assert_close(m(x),y.detach(),rtol=0,atol=0)
+                        if not amp:
+                            probe = torch.tensor([1.,-2.,3.,-4.],device=device)
+                            mixed = torch.autograd.grad((dx[:3]*probe).sum(),g)[0][:3]
+                            expected = reference(x[:3],probe.expand(3,-1),weight,m.eps)
+                            torch.testing.assert_close(mixed.cpu(),expected,rtol=1e-5,atol=1e-10)
+                            if not affine:
+                                with torch.autograd.forward_ad.dual_level(), context():
+                                    dual = torch.autograd.forward_ad.make_dual(x.detach(),g.detach())
+                                    _, jvp = torch.autograd.forward_ad.unpack_dual(m(dual))
+                                torch.testing.assert_close(jvp[:5].cpu(),want,rtol=8e-6,atol=0.)
+                        bad = g.detach().clone()
+                        bad[0,0] = float("inf")
+                        with context():
+                            bad_y = m(x)
+                        bad_dx = torch.autograd.grad(bad_y,x,bad)[0]
+                        self.assertFalse(torch.isfinite(bad_dx[0]).all())
+                        self.assertTrue(torch.isfinite(bad_dx[1:]).all())
+
+        # Actual CPU subnormal words: centering before amplification
+        # must not round a mean to zero. Device FTZ is a separate check.
+        x = torch.full((3,4),1e8,requires_grad=True)
+        u = 2.**-149
+        g = torch.tensor([[u,0.,0.,0.],[u,u,0.,0.],[-u,0.,0.,0.]])
+        for affine in (False,True):
+            m = RangeSafeLayerNorm(4,elementwise_affine=affine,bias=False)
+            weight = m.weight if affine else torch.ones(4)
+            got = torch.autograd.grad(m(x),x,g)[0]
+            want = reference(x,g,weight,m.eps)
+            self.assertTrue(torch.equal(got.view(torch.int32),want.view(torch.int32)))
+        # The paired affine and direction shifts can together exceed
+        # two normal binary powers, but a genuine final zero stays zero.
+        m = RangeSafeLayerNorm(4,bias=False)
+        with torch.no_grad():
+            m.weight.fill_(2.**-120)
+        x = torch.tensor([[1e20,-1e20,1e20,-1e20]],requires_grad=True)
+        got = torch.autograd.grad(m(x),x,
+                 torch.tensor([[2.**-140,-2.**-140,2.**-140,-2.**-140]]))[0]
+        self.assertTrue(torch.isfinite(got).all())
+        self.assertTrue((got == 0).all())
+
     def test_layer_norm_protected_radial_epsilon_vjp(self):
         """Near-radial cancellation must retain the physical epsilon derivative."""
         from contextlib import nullcontext
