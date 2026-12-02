@@ -179,8 +179,16 @@ class SpatialAttention(nn.Module):
 
     def forward(self, query_features, query_xyz, query_mask,
                 key_features, key_xyz, key_mask, *, query_chunk: int,
-                checkpoint_chunks: bool = False):
-        kv = self.project_kv(key_features, key_mask)
+                checkpoint_chunks: bool = False,
+                key_layout: AttentionKeyLayout | None = None,
+                prepared_features: torch.Tensor | None = None):
+        # Fixed-bank callers may share only the input preparation. Each
+        # attention still owns and evaluates its independent K/V and bias.
+        if prepared_features is None:
+            kv = self.project_kv(key_features, key_mask)
+        else:
+            kv = self._project_prepared_kv(prepared_features, key_mask)
         return self.attend_projected(query_features, query_xyz, query_mask,
                                      key_xyz, key_mask, kv, query_chunk=query_chunk,
-                                     checkpoint_chunks=checkpoint_chunks)
+                                     checkpoint_chunks=checkpoint_chunks,
+                                     key_layout=key_layout)

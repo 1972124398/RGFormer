@@ -717,6 +717,177 @@ class TestStructureMemory(unittest.TestCase):
         xyz = xyz.masked_fill(~mask[...,None], float("nan"))
         return MemoryBank(f, xyz, mask)
 
+    def test_fixed_observation_inputs_shared_across_structure_layers(self):
+        from contextlib import nullcontext
+        from rgformer import attention, neighborhood, structure
+
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for device in devices:
+            modes = [(False, False, False, False), (False, True, False, False),
+                     (False, True, True, True)]
+            if device == "cpu" or torch.cuda.is_bf16_supported():
+                modes.append((True, True, False, False))
+            for bf16, replay, whole, frozen in modes:
+                with self.subTest(device=device, bf16=bf16, replay=replay,
+                                  whole=whole, frozen=frozen):
+                    cfg = deepcopy(self.model)
+                    st = cfg["structure_encoder"]
+                    st.update(layers=3, tokens=3, dropout=.12)
+                    st["attention"]["dropout"] = .1
+                    torch.manual_seed(16101)
+                    module = StructureEncoder(cfg).to(device).train()
+                    if frozen:
+                        module.requires_grad_(False)
+                    obs = self.observation(device)
+                    om = obs.mask.clone()
+                    # A real query with no keys, plus partially padded keys.
+                    om[0, -1] = False
+                    om[1].zero_()
+                    f0 = obs.features.detach().masked_fill(~om[..., None], float("nan"))
+                    xyz0 = obs.xyz.masked_fill(~om[..., None], float("nan"))
+                    compute = dict(self.compute, geometry_message_chunk=2,
+                                   attention_query_chunk=2)
+                    outcomes = []
+                    for shared in (False, True):
+                        module.zero_grad(set_to_none=True)
+                        f, xyz = [v.detach().clone().requires_grad_()
+                                  for v in (f0, xyz0)]
+                        bank = MemoryBank(f, xyz, om)
+                        calls, projections = [], []
+                        def record_read(_, args, kw):
+                            calls.append((args[1], kw.get("key_layout"),
+                                          kw.get("prepared_features")))
+                        def record_projection(_, args):
+                            projections.append(args[0])
+                        handles = []
+                        for layer in module.layers:
+                            handles.append(layer.cross_attention.register_forward_pre_hook(
+                                record_read, with_kwargs=True))
+                            for projection in (layer.cross_attention.k, layer.cross_attention.v):
+                                handles.append(projection.register_forward_pre_hook(record_projection))
+                        torch.manual_seed(16102)
+                        if device == "cuda":
+                            torch.cuda.manual_seed_all(16102)
+                        budget = (patch.object(neighborhood, "_CONTINUOUS_GEOMETRY_CACHE_ELEMENTS", 0)
+                                  if whole else nullcontext())
+                        try:
+                            with (budget,
+                                  patch.object(structure, "prepare_attention_keys",
+                                               wraps=attention.prepare_attention_keys) as key_prep,
+                                  patch.object(structure, "prepare_attention_features",
+                                               wraps=attention.prepare_attention_features) as feat_prep):
+                                with torch.autocast(device, dtype=torch.bfloat16, enabled=bf16):
+                                    if shared:
+                                        out = module(bank, compute=compute, use_checkpoint=replay)
+                                    else:
+                                        # Original independent preparation in every layer.
+                                        z, u, mask = module.initial_tokens(bank)
+                                        for layer in module.layers:
+                                            z, u = layer(z, u, mask, *bank,
+                                                compute["geometry_message_chunk"],
+                                                compute["attention_query_chunk"],
+                                                use_checkpoint=replay)
+                                        out = MemoryBank(module.output_norm(z), u, mask)
+                                self.assertEqual(len(calls), 3)
+                                self.assertEqual(len(projections), 6)
+                                self.assertFalse(torch.equal(calls[0][0], calls[1][0]))
+                                self.assertFalse(torch.equal(calls[1][0], calls[2][0]))
+                                if shared:
+                                    self.assertIsNotNone(calls[0][1])
+                                    self.assertIsNotNone(calls[0][2])
+                                    self.assertTrue(all(c[1] is calls[0][1] and
+                                                        c[2] is calls[0][2] for c in calls))
+                                    self.assertTrue(all(p is calls[0][2] for p in projections))
+                                else:
+                                    self.assertTrue(all(c[1] is None and c[2] is None for c in calls))
+                                    self.assertEqual(len({p.data_ptr() for p in projections}), 3)
+                                rng = torch.get_rng_state().clone()
+                                cuda_rng = (torch.cuda.get_rng_state().clone()
+                                            if device == "cuda" else None)
+                                loss = weighted_loss(out) + out.xyz.square().mean()
+                                loss.backward()
+                                self.assertEqual(key_prep.call_count, int(shared))
+                                self.assertEqual(feat_prep.call_count, int(shared))
+                                if shared:
+                                    # Replayed cross reads must still receive the same
+                                    # live prepared objects, not recompute from raw keys.
+                                    self.assertTrue(all(c[1] is calls[0][1] and
+                                                        c[2] is calls[0][2] for c in calls))
+                                    self.assertTrue(all(p is calls[0][2] for p in projections))
+                                    if replay:
+                                        self.assertGreater(len(calls), 3)
+                                self.assertTrue(torch.equal(rng, torch.get_rng_state()))
+                                if cuda_rng is not None:
+                                    self.assertTrue(torch.equal(cuda_rng, torch.cuda.get_rng_state()))
+                        finally:
+                            for handle in handles:
+                                handle.remove()
+                        self.assertTrue(torch.isfinite(out.features).all())
+                        self.assertTrue(torch.isfinite(out.xyz).all())
+                        for v in (f, xyz):
+                            self.assertTrue(torch.isfinite(v.grad).all())
+                            self.assertTrue((v.grad[~om] == 0).all())
+                            self.assertGreater(v.grad[om].abs().sum().item(), 0.)
+                        grads = {n: p.grad.clone() if p.grad is not None else None
+                                 for n,p in module.named_parameters()}
+                        if not frozen:
+                            for i in range(3):
+                                for part in ("k", "v"):
+                                    g = grads[f"layers.{i}.cross_attention.{part}.weight"]
+                                    self.assertGreater(g.abs().sum().item(), 0.)
+                            self.assertGreater(module.layers[0].reference_update.last.weight.grad.abs().sum().item(), 0.)
+                        outcomes.append((out.features.detach(), out.xyz.detach(), loss.detach(),
+                                         f.grad.clone(), xyz.grad.clone(), grads, rng, cuda_rng))
+                    a, b = outcomes
+                    for x,y in zip(a[:3],b[:3]):
+                        torch.testing.assert_close(x,y, rtol=0 if device=="cpu" else 2e-5,
+                                                  atol=0 if device=="cpu" else 2e-6)
+                    tol = dict(rtol=.02 if bf16 else 5e-5, atol=2e-5 if bf16 else 2e-6)
+                    for x,y in zip(a[3:5],b[3:5]):
+                        torch.testing.assert_close(x,y,**tol)
+                    for n,x in a[5].items():
+                        y = b[5][n]
+                        self.assertEqual(x is None,y is None,n)
+                        if x is not None:
+                            self.assertTrue(torch.isfinite(y).all(),n)
+                            torch.testing.assert_close(x,y,**tol,msg=n)
+                    self.assertTrue(torch.equal(a[6],b[6]))
+                    if device == "cuda":
+                        self.assertTrue(torch.equal(a[7],b[7]))
+
+    def test_fixed_observation_inputs_disabled_bias_single_and_inference(self):
+        from rgformer import attention, structure
+        for layers in (0, 1, 3):
+            for spatial in (False, True):
+                with self.subTest(layers=layers, spatial=spatial):
+                    cfg = deepcopy(self.model)
+                    st = cfg["structure_encoder"]
+                    st["layers"] = layers
+                    st["attention"]["spatial_bias"] = spatial
+                    module = StructureEncoder(cfg).eval()
+                    obs = self.observation()
+                    f = obs.features.detach().masked_fill(~obs.mask[..., None], float("nan"))
+                    bank = MemoryBank(f, obs.xyz, obs.mask)
+                    with (torch.inference_mode(),
+                          patch.object(structure, "prepare_attention_keys",
+                                       wraps=attention.prepare_attention_keys) as keys,
+                          patch.object(structure, "prepare_attention_features",
+                                       wraps=attention.prepare_attention_features) as features,
+                          patch.object(structure, "checkpoint",
+                                       side_effect=AssertionError("inference checkpoint"))):
+                        actual = module(bank, compute=self.compute, use_checkpoint=True)
+                        self.assertEqual(keys.call_count, int(layers > 1))
+                        self.assertEqual(features.call_count, int(layers > 1))
+                        z, u, mask = module.initial_tokens(bank)
+                        for layer in module.layers:
+                            z, u = layer(z, u, mask, *bank,
+                                self.compute["geometry_message_chunk"],
+                                self.compute["attention_query_chunk"])
+                        torch.testing.assert_close(actual.features, module.output_norm(z), rtol=0, atol=0)
+                        torch.testing.assert_close(actual.xyz, u, rtol=0, atol=0)
+                        self.assertTrue(torch.isfinite(actual.features).all())
+                        self.assertTrue(torch.isfinite(actual.xyz).all())
+
     def test_initialization_layer_order_and_reference_formula(self):
         module = StructureEncoder(self.model).eval()
         obs = self.observation()

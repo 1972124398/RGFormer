@@ -1,6 +1,33 @@
-# RGFormer 施工证据 · v4.1.160 / EC-160
+# RGFormer 施工证据 · v4.1.161 / EC-161
 
-本文件集中记录当前施工证据与关键历史实测。EC-160 的生产实现及 CPU 证据如下，EC-159 及更早记录保留；历史算法描述以现行源码为准。
+本文件集中记录当前施工证据与关键历史实测。EC-161 的生产实现及 CPU 证据如下，EC-160 及更早记录保留；历史算法描述以现行源码为准。
+
+## EC-161 · Structure Encoder 固定 Observation Memory 输入跨层复用
+
+**状态：** 已完成正式生产代码，两项新增 CPU 功能专项通过。自主选题依据 DESIGN §3.5 / §8.3。
+输入 v4.1.160 / Git `42fb6fea35b74d657dbddc8ef9a1b15a9cc7973e`，输入 ZIP SHA256 `dd94b23f85f3ef8b7a462a5ccf905634a895f77d28f0f07183011a6b7f037fbf`。
+
+### 生产问题及修复
+
+原结构编码各层在读取固定 Observation Memory 时重复屏蔽原始特征、计算 key 有效性/安全掩码及 FP32 key 坐标，每层独立 K/V 投影原本正确。三层真实模型以独立调用原 `StructureLayer` 对照，两个投影共享该层内一份特征，但三层分别产生3份独立存储。原 checkpoint 还会在重放时重复固定输入准备。
+
+- `rgformer/attention.py`：通用 `SpatialAttention.forward` 可接收固定 bank 的 live prepared features/key layout，缺省仍执行原自包含准备；继续每层独立 K/V、输出 mask、原生 autocast、全 key SDPA 和动态 query bias。
+- `rgformer/structure.py`：至少两层时在编码开始准备一次观测输入。整层及分段非重入 checkpoint 均显式传入共享张量；不闭包引用变化状态，不改变 CGC 或 Geometry EMA。每层仍根据自身当前 U 计算 query 位置及相对几何、自注意力和最终参考更新，所有梯度保留；空观测分支沿用原有 mask/gate 隔离。零层、单层以及独立 `StructureLayer` 保留原路径。无持久 cache、参数、buffer、Memory schema、配置或正式数学变化。
+- 局部形状估算：默认4层、观测512×256 的 FP32 特征输入，每份524288字节，独立屏蔽输入4→1。关闭 checkpoint 时可减少重复保存；启用时需要保留原可重算的共享输入及布局。此估算不是整网峰值/加速测量，实际保存策略、dtype/冻结状态及后端需实测；共享 mask VJP 可能改变 FP32/BF16 的末位加法顺序。
+
+### 功能证据
+
+- `test_fixed_observation_inputs_shared_across_structure_layers`：实际三层 Structure Encoder，独立宽度和显式 head_dim；对照原逐层独立准备。验证每层 K/V 前向仅各一次、共用准备对象及重放身份，原各层 query U 实际更新，输出/损失、观测特征/坐标梯度、参考更新及独立投影参数梯度、全部参数梯度、RNG；含 CPU FP32、CPU BF16、分段和整层重算（含冻结）、混合 NaN padding 与空观测。CPU 输出和损失逐位一致，梯度按原精度容差比较。
+- `test_fixed_observation_inputs_disabled_bias_single_and_inference`：零/单/三层及空间偏置开关，实际 inference_mode，无 checkpoint；原独立层路径与新输出逐位一致。两个新增测试共 7.887 秒，通过。
+- 直接相关回归实际执行：
+
+```text
+python -m unittest -v tests.dual_memory tests.memory_residuals tests.observation_encoder tests.incremental_decoder.TestIncrementalIntegration tests.set_supervision.TestRealSampleSupervision
+Ran 89 tests in 151.740s
+OK (skipped=4)
+```
+
+85项通过、4项目标 CUDA BF16 跳过、0失败/错误。包含双记忆、空记忆残差、Observation Encoder、空间 Attention、Decoder 增量集成和真实 N+1 样本监督/预测头反向。目标 Windows/CUDA、实际资源和真实工业学习未测，全部历史待验保留。环境 Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，无 CUDA。
 
 ## EC-160 · Decoder 固定双记忆投影输入跨层复用
 

@@ -10,7 +10,8 @@ import torch
 from torch import nn
 from torch.utils.checkpoint import checkpoint
 
-from .attention import SpatialAttention
+from .attention import (SpatialAttention, prepare_attention_features,
+                        prepare_attention_keys)
 from .components import (ChannelAttention, GroupResidualGate, LayerScale, MLP,
                          SwiGLU, fp32, fp32_geometry_tanh, masked_mean, zero_invalid)
 from .config import effective_module_gc
@@ -92,17 +93,22 @@ class StructureLayer(nn.Module):
         return self._residual(z, self.local_gate(normalized, local), self.local_scale)
 
     def _cross_residual(self, z, u, mask, observation_features,
-                        observation_xyz, observation_mask, attention_chunk):
+                        observation_xyz, observation_mask, attention_chunk,
+                        observation_keys=None, observation_input=None):
         # A real structure token can have no observation keys. Its cross
         # residual is identically zero, including the gate and norm gradients.
         # Mask before normalization and the gate's hidden affines, not only
         # the attention output; an ignored 0 * NaN is still NaN.
-        cross_active = mask & observation_mask.any(dim=-1)[:, None]
+        has_key = (observation_mask.any(dim=-1) if observation_keys is None
+                   else observation_keys.has_key)
+        cross_active = mask & has_key[:, None]
         normalized = zero_invalid(
             self.cross_norm(zero_invalid(z, cross_active)), cross_active)
         cross = self.cross_attention(normalized, u, mask, observation_features,
                                      observation_xyz, observation_mask,
-                                     query_chunk=attention_chunk)
+                                     query_chunk=attention_chunk,
+                                     key_layout=observation_keys,
+                                     prepared_features=observation_input)
         return self._residual(z, self.cross_gate(normalized, cross, valid=cross_active),
                               self.cross_scale)
 
@@ -124,23 +130,26 @@ class StructureLayer(nn.Module):
         return z, u
 
     def _whole_layer(self, z, u, mask, observation_features, observation_xyz,
-                     observation_mask, message_chunk, attention_chunk):
+                     observation_mask, message_chunk, attention_chunk,
+                     observation_keys=None, observation_input=None):
         geometry = _LayerContinuousGeometry(
             u, self._continuous_scales, message_chunk,
             reuse=self._reuse_continuous_geometry)
         if self.local_active:
             z = self._local_residual(z, mask, geometry, message_chunk)
         z = self._cross_residual(z, u, mask, observation_features,
-                                 observation_xyz, observation_mask, attention_chunk)
+                                 observation_xyz, observation_mask, attention_chunk,
+                                 observation_keys, observation_input)
         z = self._self_residual(z, u, mask, geometry, message_chunk, attention_chunk)
         geometry.release_scale_geometry()
         return self._ffn_and_reference(z, u)
 
     def forward(self, z, u, mask, observation_features, observation_xyz,
                 observation_mask, message_chunk, attention_chunk, *,
-                use_checkpoint=False):
+                use_checkpoint=False, observation_keys=None, observation_input=None):
         args = (z, u, mask, observation_features, observation_xyz,
-                observation_mask, message_chunk, attention_chunk)
+                observation_mask, message_chunk, attention_chunk,
+                observation_keys, observation_input)
         if not (use_checkpoint and torch.is_grad_enabled()):
             return self._whole_layer(*args)
         # Keep the original whole-layer streaming checkpoint for large
@@ -161,7 +170,8 @@ class StructureLayer(nn.Module):
         if self.local_active:
             z = cp(self._local_residual, z, mask, geometry, message_chunk)
         z = cp(self._cross_residual, z, u, mask, observation_features,
-               observation_xyz, observation_mask, attention_chunk)
+               observation_xyz, observation_mask, attention_chunk,
+               observation_keys, observation_input)
         z = cp(self._self_residual, z, u, mask, geometry, message_chunk, attention_chunk)
         return cp(self._ffn_and_reference, z, u)
 
@@ -184,6 +194,7 @@ class StructureEncoder(nn.Module):
         self.layers = nn.ModuleList(StructureLayer(cfg, gc, observation_dim)
                                     for _ in range(cfg["layers"]))
         self.output_norm = nn.LayerNorm(dim) if cfg["output_norm"] else nn.Identity()
+        self._spatial_bias = cfg["attention"]["spatial_bias"]
 
     def initial_tokens(self, observation: MemoryBank):
         global_feature = masked_mean(observation.features, observation.mask)
@@ -196,8 +207,21 @@ class StructureEncoder(nn.Module):
 
     def forward(self, observation: MemoryBank, *, compute, use_checkpoint=False):
         z, u, mask = self.initial_tokens(observation)
+        # Observation keys never move across structure layers. In contrast,
+        # U is updated by each layer and must remain a live per-layer query.
+        # Share only the immutable bank preparation, not projections, query
+        # geometry, learned bias or the structure self-attention layout.
+        # Explicit checkpoint inputs retain the upstream mask VJP.
+        observation_keys = observation_input = None
+        if len(self.layers) > 1:
+            observation_keys = prepare_attention_keys(
+                observation.xyz, observation.mask, spatial_bias=self._spatial_bias)
+            observation_input = prepare_attention_features(
+                observation.features, observation.mask)
         for layer in self.layers:
             z, u = layer(z, u, mask, observation.features, observation.xyz,
                          observation.mask, compute["geometry_message_chunk"],
-                         compute["attention_query_chunk"], use_checkpoint=use_checkpoint)
+                         compute["attention_query_chunk"], use_checkpoint=use_checkpoint,
+                         observation_keys=observation_keys,
+                         observation_input=observation_input)
         return MemoryBank(self.output_norm(z), u, mask)

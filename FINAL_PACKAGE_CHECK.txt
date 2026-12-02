@@ -1,12 +1,13 @@
-RGFormer v4.1.160 / EC-160 · 施工交付记录
+RGFormer v4.1.161 / EC-161 · 施工交付记录
 
-输入包：045-ab9061db-3bad-4a4d-b522-7bae869f79c0-RGFormer_Construction_159_v4.1.159.zip
-输入 SHA256：e210a7d6103aa19f96cf17e2ee57e2e2184012a98592fb70c42396ea84f51742
-输入 Git HEAD：3496cbe5eb466445a271d47390430793f3bfcf85
-本轮：EC-160 · Decoder 固定双记忆投影输入跨层复用
-EC-160 依据 DESIGN §4.4 / §8.3，将至少两层 Decoder 的固定 Observation/Structure 特征输入屏蔽移到每序列一次的准备阶段。共享两份保留原 dtype 和 autograd 的 sanitized features，独立层 K/V 权重、输出 padding mask、原生 autocast、EC-159 坐标布局及每步读取保持不变；checkpoint 显式使用相同输入，反向不再重复该输入屏蔽。单层及通用 SpatialAttention 保留原自包含路径，不修改 Memory 字段、参数/buffer、训练配置、历史、生成或文件 schema。真实两层三板 N+1 监督对照和混合 NaN padding/冻结/推理两项 CPU 专项通过。按默认六层、512/64×256 的合成 FP32 固定记忆投影，独立输入存储12→2，无 checkpoint 的该输入保存存储3,538,944→589,824字节；checkpoint 下原输入屏蔽可重算，新路径额外保存589,824字节，换取共享计算。这是局部存储证据，非 CUDA/整网峰值、加速或学习收益。共享输入节点可改变梯度加法末位；目标 Windows/CUDA 和实际资源、全部旧待验集中完成。
-直接相关 CPU 回归62项（59通过、3目标CUDA BF16跳过、0失败/错误，68.113秒）。
+输入包：046-0641862e-b597-48da-9e53-c7bf8de5bac8-RGFormer_Construction_160_v4.1.160.zip
+输入 SHA256：dd94b23f85f3ef8b7a462a5ccf905634a895f77d28f0f07183011a6b7f037fbf
+输入 Git HEAD：42fb6fea35b74d657dbddc8ef9a1b15a9cc7973e
+本轮：EC-161 · Structure Encoder 固定 Observation Memory 输入跨层复用
+EC-161 依据 DESIGN §3.5 / §8.3，在至少两层 Structure Encoder 的每次编码中仅准备一次固定 Observation Memory 的特征屏蔽、key 有效性和安全掩码、FP32 屏蔽坐标；各层及 checkpoint 重放显式复用同一份 live 输入。每层独立 K/V、原生 autocast、动态 U 查询与每层空间偏置、结构自注意力、输出掩码及空记忆梯度隔离保持不变。零/单层保留原路径，不新增参数、buffer、配置或文件字段。三层实际 Cross-Attention 的 K/V 输入存储由3份变为1份；两项 CPU 专项通过，含 FP32/CPU BF16、分段及整层 checkpoint、冻结、NaN padding、空记忆、随机状态和动态 U。共享节点可能改变梯度加法末位；关闭 checkpoint 时减少重复输入保存，启用时需保留原可重算的准备输入。目标 CUDA 资源、实际学习及全部旧待验集中完成。
+直接相关回归89项（85通过、4目标CUDA BF16跳过、0失败/错误，151.740秒）。
 Linux CPU / Python 3.13.5 / PyTorch 2.10.0+cpu；OMP/MKL/OpenBLAS 线程2。
-VERSION / rgformer.__version__ 均为4.1.160。
+VERSION / rgformer.__version__ 均为4.1.161。
+正式技术设计、数据规范、整体方案及两份 YAML 与输入包逐字节一致。
 未重跑全量 test_core、完整 CLI/training_engine、目标 Windows/CUDA BF16、真实工业训练或实际整网性能验收。真实 TensorBoard/第三方 PLY 验收仍待统一执行。
 全部原有效待验及历史学习证据保留。详细证据见 CONSTRUCTION_REPORT.md、DEFERRED_VALIDATION.md。

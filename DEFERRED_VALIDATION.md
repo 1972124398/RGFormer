@@ -1,10 +1,10 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.160 / EC-160。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.161 / EC-161。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-本轮新增 EC-160 固定双记忆投影输入跨层复用及真实多板训练/推理 CPU 功能证据，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
+本轮新增 EC-161 Structure Encoder 固定观测输入跨层复用、动态 U、分段/整层 checkpoint 及 CPU 功能证据，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -962,3 +962,9 @@ py -3.11 diagnose.py infer --checkpoint model.pt --input scan.txt --timeout-seco
 - [ ] 目标 Windows/Python3.11/CUDA BF16 执行 `tests.incremental_decoder.TestIncrementalIntegration.test_shared_fixed_projection_inputs_in_formal_supervision`、`tests.incremental_decoder.TestIncrementalIntegration.test_shared_fixed_projection_inputs_padding_and_frozen_paths`，以及现有固定双记忆布局、投影 checkpoint、冻结、双记忆无效边、真实生成与全量监督相关测试。核对真实设备 FP32/BF16、原始 bank 特征/坐标及早期预测 VJP、独立层投影梯度、原生 autocast、显式共享输入的 checkpoint 重放、NaN padding、全空分支、参数或输入单侧可微、单层及 inference_mode。共享节点可能改变低位加法顺序；以正式数值容差与真实学习验收，不降精度。
 - [ ] 目标设备实测真实默认容量及不同板数的固定投影前后向、原生 autocast 转换、mask 分配、checkpoint 重算、整网显存和吞吐。默认尺寸合成 FP32 局部投影中输入存储12→2，无 checkpoint 的该输入保存存储3,538,944→589,824字节；checkpoint 时新路径需要持有原来可重算的589,824字节。该权衡可能随 dtype、冻结状态和实际后端变化，非整网峰值，不承诺加速。
 - [ ] EC-01 至 EC-159 全部原有效待验、完整 test_core/training_engine/CLI、真实 TensorBoard、第三方 PLY、目标 Windows/CUDA、真实工业数据、正常 EOS、P5 和默认容量按 README §7 / DESIGN §11.2 统一验证，无需用户本轮逐项验证。
+
+## EC-161 · Structure Encoder 固定 Observation Memory 输入跨层复用
+
+- [ ] 目标 Windows/Python3.11/CUDA BF16 运行 `tests.dual_memory.TestStructureMemory.test_fixed_observation_inputs_shared_across_structure_layers`、`tests.dual_memory.TestStructureMemory.test_fixed_observation_inputs_disabled_bias_single_and_inference`，以及双记忆、空间 Attention、正式监督相关回归。检查原始 Observation 特征及坐标 VJP、每层独立 K/V、动态 U、无效 key 和空记忆、原生 autocast、分段及整层 checkpoint 显式输入和 RNG、冻结、无空间偏置、零/单层与 inference_mode。共享节点可能改变低位梯度加法顺序，按正式数值容差与真实学习验收，不降低精度。
+- [ ] 在默认及合法扩宽容量、真实数据上测量固定 Observation 准备的局部保存张量、checkpoint 新保留的共享输入、重算、实际 CUDA allocator 峰值及整网吞吐。默认4层、512×256 的 FP32 特征按形状计算，每份512 KiB，独立屏蔽输入4份→1份；这只是输入存储上限的局部形状估算，非整网显存/耗时实测，autocast/冻结/设备保存策略会改变结果。不承诺提速或学习收益。
+- [ ] EC-01 至 EC-160 所有原有效待验、完整 test_core/training_engine/CLI、真实 TensorBoard/第三方 PLY、目标 Windows/CUDA、真实工业数据、正常 EOS、P5 和默认容量按 README §7 / DESIGN §11.2 集中完成。无需用户本轮逐项操作。
