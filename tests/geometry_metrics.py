@@ -575,6 +575,156 @@ class TestSurfaceMetrics(unittest.TestCase):
             self.assertEqual(pairs, n*g*g)
             self.assertEqual(transforms, n*n)
 
+    def test_surface_tile_bounds_and_full_minimum(self):
+        from rgformer import metrics
+        rng = np.random.default_rng(11002)
+        R = rotation(.37, -.64)
+        # Every candidate bound must enclose the original rounded narrow
+        # phase. Exercise nonidentical frames, exact shared/opposite axes,
+        # finite edges, a large common translation and extreme units.
+        for exponent in (-1020, -450, 0, 450):
+            scale = math.ldexp(1., exponent)
+            c = np.array([2.**25, -2.**24, 2.**23]) * scale
+            src = metrics._PlateSet.read(geometry(board(
+                c, (2*scale, .5*scale, .02*scale), R)))
+            specs = []
+            for j in range(40):
+                delta = rng.uniform(-1,1,3) * scale
+                Rt = (R if j % 3 == 0 else
+                      rotation(float(rng.uniform(-1,1)),float(rng.uniform(-1,1))))
+                specs.append(board(c + delta,
+                    (.03*scale,.04*scale,.02*scale), Rt))
+            target = metrics._PlateSet.read(geometry(*specs))
+            center_local, relative = metrics._local_transform(
+                src.center[0],src.rotation[0],target.center,target.rotation)
+            half = target.extent * .5
+            uv = rng.uniform(-.2,.2,(32,3)) * scale
+            uv[:,2] = 0.
+            uv[0,:2] = -0.
+            lower = metrics._surface_tile_lower(uv,center_local,relative,half)
+            with self.subTest(exponent=exponent):
+                self.assertIsNotNone(lower)
+                actual = metrics._surface_distances(uv,center_local,relative,half)
+                self.assertTrue(np.all(lower <= actual.min(axis=0)))
+
+        # A real refinement block with rotated relative coefficients,
+        # enough small targets to enter the new path, and the original
+        # exact point order. Compare all minima to the unpruned kernel.
+        src = metrics._PlateSet.read(geometry(board(sizes=(2.,.5,.02))))
+        targets = geometry(*[
+            board((float(rng.uniform(-1.,1.)),float(rng.uniform(-.25,.25)),
+                   float(rng.uniform(-.01,.01))),
+                  (.035,.04,.02),
+                  rotation(float(rng.uniform(-.7,.7)),float(rng.uniform(-.3,.3))))
+            for _ in range(127)],
+            board((0.,0.,0.),(.04,.04,.02)))
+        target = metrics._PlateSet.read(targets)
+        c0, r0 = metrics._local_transform(src.center[0],src.rotation[0],
+                                          target.center,target.rotation)
+        h0 = target.extent*.5
+        local = rng.uniform(-1.,1.,(256,3))*np.array([1.,.25,0.])
+        local[0] = 0.
+        upper = np.full(len(local),2.)
+        exhaustive = np.minimum(upper,metrics._surface_distances(
+            local,c0,r0,h0).min(axis=1))
+        with patch.object(metrics,"_surface_tile_lower",
+                          wraps=metrics._surface_tile_lower) as screen:
+            actual = metrics._surface_block_minimum(
+                local,upper.copy(),c0,r0,h0,None)
+        self.assertGreater(screen.call_count,0)
+        np.testing.assert_array_equal(actual,exhaustive)
+        self.assertTrue(np.any(actual==0.))
+        self.assertTrue(np.any(actual>0.))
+
+        # Actual split/merge evaluation, not only synthetic lower bounds.
+        # There are positive distances and varying nearest targets; no
+        # zero-only or tolerance-based shortcut can produce this result.
+        source = geometry(board((0.,0.,0.),(2.,.5,.02)))
+        tiles = [board(((i+.5)/16-1,(j+.5)/16-.25,
+                        .002+.0001*((i+j)%7)),(.06,.06,.02))
+                 for i in range(32) for j in range(8)]
+        target = geometry(*(tiles[i] for i in rng.permutation(len(tiles))))
+        cfg = rules(volume_iou=False,surface_grid_size=16)
+        original = metrics._surface_distances
+        pairs = [0,0]
+        def observe(mode):
+            def call(local,c,r,h):
+                pairs[mode] += len(local)*len(h)
+                return original(local,c,r,h)
+            return call
+        with (patch.object(metrics,"_SURFACE_TILE_MIN_PAIRS",10**12),
+              patch.object(metrics,"_surface_distances",side_effect=observe(0))):
+            expected = evaluate_geometry(target,source,cfg)
+        with patch.object(metrics,"_surface_distances",side_effect=observe(1)):
+            actual = evaluate_geometry(target,source,cfg)
+        self.assertEqual(actual,expected)
+        self.assertGreater(actual["mean_distance"],0.)
+        self.assertLess(pairs[1],pairs[0])
+        # Compare individual minima (and order) for a source whose
+        # target order is shuffled.
+        sset = metrics._PlateSet.read(source)
+        tset = metrics._PlateSet.read(target)
+        points = np.array([((i+.5)/8-1,(j+.5)/32-.25,0.)
+                           for i in range(16) for j in range(16)])
+        for chunk in (64,128,257):
+            search = metrics._SurfaceDistance(sset,0,tset,chunk,None)
+            exhaustive = np.full(len(points),np.inf)
+            for c,r,h,_ in search.blocks:
+                np.minimum(exhaustive,original(points,c,r,h).min(axis=1),
+                           out=exhaustive)
+            np.testing.assert_array_equal(search.nearest(points),exhaustive)
+        # Directional values retain the existing point chunk/reduction
+        # conventions. Different outer chunks can have ordinary rounding.
+        for chunks in (GeometryChunks(points=128,plates=64,corners=32),
+                       GeometryChunks(points=1024,plates=128,corners=512)):
+            with patch.object(metrics,"_SURFACE_TILE_MIN_PAIRS",10**12):
+                expected = evaluate_geometry(target,source,cfg,chunks=chunks)
+            self.assertEqual(evaluate_geometry(target,source,cfg,chunks=chunks),
+                             expected)
+
+    def test_surface_tile_uncertain_ranges_and_cancel(self):
+        from rgformer import metrics
+        local = np.column_stack((np.linspace(-1.,1.,256),
+                                 np.zeros((256,2))))
+        c = np.zeros((64,3),dtype=np.float64)
+        r = np.broadcast_to(np.eye(3),(64,3,3)).copy()
+        h = np.full((64,2),.01)
+        c[:,0] = np.finfo(np.float64).max
+        # Outward rounding at the range boundary is uncertain even when
+        # the actual narrow phase remains finite. All candidates must be
+        # visited, and no newly chosen seed may hide an invalid transform.
+        self.assertIsNone(metrics._surface_tile_lower(local[:32],c,r,h))
+        nearest = np.full(len(local),1.)
+        original = metrics._surface_distances
+        pairs = 0
+        def observe(p,c,r,h):
+            nonlocal pairs
+            pairs += len(p)*len(h)
+            return original(p,c,r,h)
+        with (np.errstate(over="raise",invalid="raise",under="ignore"),
+              patch.object(metrics,"_surface_distances",side_effect=observe)):
+            actual = metrics._surface_block_minimum(
+                local,nearest.copy(),c,r,h,None)
+        np.testing.assert_array_equal(actual,nearest)
+        self.assertEqual(pairs,len(local)*len(h))
+        # Actual overflow must still fail instead of returning the
+        # existing finite nearest value from an uncertain interval.
+        bad = local * 1.e307
+        with np.errstate(over="raise",invalid="raise",under="ignore"):
+            with self.assertRaises((FloatingPointError,GeometryEvaluationError)):
+                metrics._surface_block_minimum(bad,nearest.copy(),c,r,h,None)
+
+        # Cancellation after a real tile seed transform must not publish
+        # partial midpoint integration results.
+        c[:,0] = np.linspace(-1.,1.,len(c))
+        c[:,2] = .002
+        pairs = 0
+        with patch.object(metrics,"_surface_distances",side_effect=observe):
+            with self.assertRaisesRegex(KeyboardInterrupt,"geometry evaluation cancelled"):
+                metrics._surface_block_minimum(
+                    local,nearest.copy(),c,r,h,lambda: pairs > 0)
+        self.assertGreater(pairs,0)
+
     def test_surface_partial_zero_and_cooperative_cancel(self):
         from rgformer import metrics
         source = metrics._PlateSet.read(geometry(board()))

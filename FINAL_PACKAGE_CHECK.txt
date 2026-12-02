@@ -1,15 +1,14 @@
-RGFormer v4.1.109 / EC-109 · 施工交付核验
+RGFormer v4.1.110 / EC-110 · 施工交付核验
 
-输入包：RGFormer_Construction_108_v4.1.108.zip
-输入 SHA256：ca3c3dc2e124f78f0ed851620629e5da5ffc592e20faa827046739b9d4264cb8
-输入 Git HEAD：f0bad1b657ed9f8a256a64ae843f3a0e99716cb6
-本轮：训练固定大扫描的进程独立有界LRU，每worker最多64项/8MiB张量有效载荷，文件>=1MiB准入；原主键、参考、采样、独立存储和随机规则保持，评价/推理不使用。
-正式规范、模型及配置不变；工程版本递增为4.1.109。
-实际相关五模块：87项，84通过、3跳过、0失败、0错误（49.745s），含新增3项专项及Linux实际spawn DataLoader。
-合成百万点共享扫描，原/新四次真实Dataset累计耗时中位8.955→2.202s，重复读取中位2201.26→0.204ms；全部样本输出及RNG一致。非真实大库或完整GPU训练加速。
-缓存预算和准入是内部工程选择；仍要求不可变快照，文件签名非内容校验，不保证发现相同签名改写或命中时潜在读错误。
-Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，无 CUDA。
-实际小容量链路：EC-14 workflow: updates=2 draws=4 K=5 best=False fixed={'timeout': 5} inference=timeout plates=143 JSON_F=0.0
-未重跑全量 test_core；目标Windows/CUDA、真实命中率/worker资源、真实数据学习/正常EOS、TensorBoard、第三方PLY及累计待验保留。
-临时合成TXT/SQLite、运行日志及权重不交付。
+输入包：RGFormer_Construction_109_v4.1.109.zip
+输入 SHA256：25a2940a454791924ca5033974bdf8c49a2303b72ccc4505b8124e3633c59528
+输入 Git HEAD：a3b040183cf2d4cd41e71348d949645469055c7e
+本轮：CPU float64 中面有限矩形精确局部点tile筛选，原整板筛选、全部采样点、真实距离、原点序/面积积分及指标保持；范围不确定完整回退。
+正式规范、模型及配置不变；工程版本递增为4.1.110。
+实际相关三模块：55项，54通过、1跳过、0失败、0错误（21.865s），含新增2项专项。
+合成大板/256细分板实际双向精确距离对131072→81824（减少37.57%），完整评价每次中位35.113→32.564ms（7.26%降低）；密集/分离场景对数不变，耗时波动。全部完整指标一致，不保证普遍评价或整网加速。
+内部tile粒度与准入阈值为资源实现选择，不增加数据或板数限制。
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5，无 CUDA。
+实际小容量链路：EC-14 workflow: updates=2 draws=4 K=5 best=False fixed={'timeout': 5} inference=timeout plates=124 JSON_F=0.0
+未重跑全量 test_core；目标Windows/CUDA、NumPy区间后端及真实评价资源、真实数据学习/正常EOS、TensorBoard、第三方PLY及累计待验保留。
 功能实测及完整性核验分别见 CONSTRUCTION_REPORT.md、SHA256SUMS.txt。

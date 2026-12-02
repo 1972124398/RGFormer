@@ -410,6 +410,113 @@ def _surface_distances(local, center_local, relative, half):
     return _finite(_norm3(q), "finite rectangle distance")
 
 
+# Internal resource policy only. The formal midpoint grid, point/plate
+# chunks and reductions are unchanged. Avoid extra interval work for
+# small blocks or similarly sized overlapping plates.
+_SURFACE_TILE_POINTS = 32
+_SURFACE_TILE_MIN_PAIRS = 8192
+
+
+def _surface_tile_lower(local, center_local, relative, half):
+    """Conservative bounds for a source-local *midplane* point tile.
+
+    The caller supplies z=0. Bound the two actual products and their
+    sum outward, then add the unchanged center displacement outward.
+    This encloses the rounded narrow phase, including a fused product
+    and sum. Do not construct world coordinates or change the rotation.
+    Return None for any uncertain range, preserving the full narrow phase.
+    """
+    lo, hi = local[:, :2].min(axis=0), local[:, :2].max(axis=0)
+    with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+        a = lo[None, :, None] * relative[:, :2, :]
+        b = hi[None, :, None] * relative[:, :2, :]
+        low = np.nextafter(np.minimum(a, b), -np.inf)
+        high = np.nextafter(np.maximum(a, b), np.inf)
+        lower = np.nextafter(low[:, 0] + low[:, 1], -np.inf)
+        upper = np.nextafter(high[:, 0] + high[:, 1], np.inf)
+        lower = np.nextafter(lower + center_local, -np.inf)
+        upper = np.nextafter(upper + center_local, np.inf)
+        # If the actual coordinate or norm could overflow, retain the
+        # original full tile computation rather than mask an error with
+        # a newly chosen seed or pruning decision.
+        max_abs = np.maximum(np.abs(lower), np.abs(upper))
+        norm_upper = np.nextafter(_norm3(max_abs), np.inf)
+        certain = (np.isfinite(low).all() and np.isfinite(high).all()
+                   and np.isfinite(lower).all() and np.isfinite(upper).all()
+                   and np.isfinite(norm_upper).all())
+        if not certain:
+            return None
+        # The interval's minimum absolute value is zero if it crosses
+        # zero, otherwise the nearer endpoint. Each residual coordinate
+        # bounds the Euclidean distance from below.
+        absolute = np.maximum(np.maximum(lower, -upper), 0.)
+        planar = np.maximum(
+            np.nextafter(absolute[:, :2] - half, -np.inf), 0.)
+        bound = np.maximum(planar.max(axis=1), absolute[:, 2])
+        return np.nextafter(bound, 0.)
+
+
+def _surface_block_minimum(local, nearest, center_local, relative, half, cancelled):
+    """Update exact minima for one already screened target block.
+
+    For broad source surfaces and many small target rectangles, use
+    bounded spatially coherent query tiles. Each tile first reads one
+    real target to tighten its point-wise upper bounds, then reads
+    every target still capable of improving any unresolved point.
+    Only search order/work changes, never sample order or distance math.
+    """
+    # This heuristic controls work, not correctness. Small target
+    # extents relative to the local sample spread are where an entire
+    # source-board bound is most likely to be overly loose.
+    if (len(local) * len(half) < _SURFACE_TILE_MIN_PAIRS
+            or len(local) <= _SURFACE_TILE_POINTS
+            or len(half) < 32
+            or np.any(local[:, 2] != 0.)):
+        return np.minimum(nearest, _surface_distances(
+            local, center_local, relative, half).min(axis=1), out=nearest)
+    with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+        span = local[:, :2].max(axis=0) - local[:, :2].min(axis=0)
+        # Compare in half units to avoid scaling up large finite extents.
+        useful = (np.isfinite(span).all()
+                  and np.count_nonzero(half.max(axis=1) < span.max() * .125)
+                  >= len(half) // 2)
+    if not useful:
+        return np.minimum(nearest, _surface_distances(
+            local, center_local, relative, half).min(axis=1), out=nearest)
+
+    order = np.argsort(local[:, int(np.argmax(span))], kind="stable")
+    result = nearest
+    for start in range(0, len(order), _SURFACE_TILE_POINTS):
+        _check_cancelled(cancelled)
+        ids = order[start:start + _SURFACE_TILE_POINTS]
+        points = local[ids]
+        current = result[ids]
+        lower = _surface_tile_lower(points, center_local, relative, half)
+        if lower is None:
+            # Uncertain arithmetic must not change the error contract.
+            result[ids] = np.minimum(current, _surface_distances(
+                points, center_local, relative, half).min(axis=1))
+            continue
+        keep = lower <= current.max()
+        if not keep.any():
+            continue
+        seed = int(np.argmin(lower))
+        sl = slice(seed, seed+1)
+        np.minimum(current, _surface_distances(
+            points, center_local[sl], relative[sl], half[sl])[:, 0], out=current)
+        _check_cancelled(cancelled)
+        active = current > 0.
+        if active.any():
+            keep &= lower <= current.max()
+            keep[seed] = False
+            if keep.any():
+                distances = _surface_distances(
+                    points[active], center_local[keep], relative[keep], half[keep])
+                current[active] = np.minimum(current[active], distances.min(axis=1))
+        result[ids] = current
+    return result
+
+
 class _SurfaceDistance:
     """Per-source exact minimum over finite target rectangles.
 
@@ -492,12 +599,12 @@ class _SurfaceDistance:
                 center_local, relative, half = (
                     center_local[keep], relative[keep], half[keep])
             if active.all():
-                distances = _surface_distances(local, center_local, relative, half)
-                np.minimum(nearest, distances.min(axis=1), out=nearest)
+                nearest = _surface_block_minimum(
+                    local, nearest, center_local, relative, half, self.cancelled)
             else:
-                distances = _surface_distances(
-                    local[active], center_local, relative, half)
-                nearest[active] = np.minimum(nearest[active], distances.min(axis=1))
+                nearest[active] = _surface_block_minimum(
+                    local[active], nearest[active], center_local, relative, half,
+                    self.cancelled)
         return nearest
 
 
