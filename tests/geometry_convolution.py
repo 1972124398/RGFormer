@@ -4861,6 +4861,123 @@ class TestComponents(unittest.TestCase):
                     for a, n in zip(ga, gn):
                         torch.testing.assert_close(a, n, rtol=0, atol=0)
 
+    def test_layer_norm_constant_near_mean_recovery(self):
+        """Same-sign centering and rounded affine products must not erase VJPs."""
+        from contextlib import nullcontext
+        from decimal import Decimal, localcontext
+
+        def reference(g, w, eps):
+            with localcontext() as ctx:
+                ctx.prec = 200
+                d = Decimal.from_float(eps).sqrt()
+                weights = [Decimal.from_float(float(v)) for v in w.detach().cpu()]
+                values = []
+                for row in g.detach().cpu():
+                    h = [Decimal.from_float(float(v))*a for v,a in zip(row,weights)]
+                    mean = sum(h)/len(h)
+                    values.append([float((v-mean)/d) for v in h])
+            return torch.tensor(values,dtype=g.dtype)
+
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for device in devices:
+            modes = [False] + ([True] if device == "cpu" or
+                               torch.cuda.is_bf16_supported() else [])
+            for amp in modes:
+                dtype = torch.bfloat16 if amp else torch.float32
+                context = lambda: (torch.autocast(device_type=device,dtype=dtype)
+                                   if amp else nullcontext())
+                for width in (4,5):
+                    for affine in (False,True):
+                        with self.subTest(device=device,bf16=amp,width=width,affine=affine):
+                            # Affine parameters remain FP32 in mixed-precision
+                            # training. The actual BF16 upstream is not simulated.
+                            m = RangeSafeLayerNorm(width,elementwise_affine=affine,
+                                                   bias=False).to(device)
+                            w = m.weight if affine else torch.ones(width,device=device)
+                            if affine:
+                                if amp:
+                                    common, next_value, ratio = 128.,129.,128./129.
+                                else:
+                                    common, next_value, ratio = 2.**20,2.**20+.125,1.-2.**-23
+                                with torch.no_grad():
+                                    w.copy_(torch.tensor([1.,ratio]+[1.]*(width-2),device=device))
+                                positive = [common,next_value]+[common]*(width-2)
+                                # The ordinary FP32 product has erased its
+                                # residual even though the original factors differ.
+                                self.assertTrue(((torch.tensor(positive,device=device,dtype=dtype)
+                                                  .float()*w) == common).all())
+                            else:
+                                positive = [2.**90,1.]+[2.**89]*(width-2)
+                            negative = [-v for v in positive]
+                            rows = [positive,negative,[0.]*width,
+                                    [float(i+1) for i in range(width)]]
+                            g = torch.tensor(rows,device=device,dtype=dtype).requires_grad_()
+                            x = torch.full_like(g,65536.)
+                            x[-1] = torch.arange(1,width+1,device=device,dtype=dtype)
+                            x = x.T.contiguous().T.detach().requires_grad_()
+                            with context():
+                                y = m(x)
+                                native = F.layer_norm(x[-1:],(width,),m.weight,None,m.eps)
+                            with patch("rgformer.components._WEIGHTED_REPAIR_ITEMS",3):
+                                dx = torch.autograd.grad(y,x,g,create_graph=not amp)[0]
+                            want = reference(g[:-1],w,m.eps)
+                            torch.testing.assert_close(dx[:-1].cpu().double(),want.double(),
+                                rtol=.025 if amp else 3e-6,atol=0.)
+                            self.assertNotEqual(float(dx[0,-1].detach()),0.)
+                            self.assertTrue((dx[2] == 0).all())
+                            native_dx = torch.autograd.grad(native,x,g[-1:])[0][-1]
+                            torch.testing.assert_close(dx[-1],native_dx,rtol=0,atol=0)
+                            if not amp:
+                                probe = torch.tensor([1.,-2.,4.,-8.,16.][:width],device=device)
+                                mixed = torch.autograd.grad((dx[0]*probe).sum(),g)[0][0]
+                                expected = (reference(probe[None],torch.ones_like(w),m.eps)[0]
+                                            *w.detach().cpu())
+                                torch.testing.assert_close(mixed.cpu(),expected,rtol=3e-6,atol=2e-5)
+                            if not affine:
+                                with torch.autograd.forward_ad.dual_level(),context():
+                                    dual = torch.autograd.forward_ad.make_dual(x.detach(),g.detach())
+                                    _,jvp = torch.autograd.forward_ad.unpack_dual(m(dual))
+                                torch.testing.assert_close(jvp[:-1].cpu().double(),want.double(),
+                                    rtol=.025 if amp else 3e-6,atol=0.)
+                            with torch.no_grad(),context():
+                                torch.testing.assert_close(m(x),y.detach(),rtol=0,atol=0)
+                            bad = g.detach().clone()
+                            bad[0,0] = float("inf")
+                            with context():
+                                bad_y = m(x)
+                            bad_dx = torch.autograd.grad(bad_y,x,bad)[0]
+                            self.assertFalse(torch.isfinite(bad_dx[0]).all())
+                            torch.testing.assert_close(bad_dx[1:-1],dx[1:-1].detach(),
+                                                       rtol=0,atol=0.)
+
+                # A varied pair of factors can be exactly constant too.
+                # Recovery must preserve the true zero, not invent a residual.
+                m = RangeSafeLayerNorm(4,bias=False).to(device)
+                with torch.no_grad():
+                    m.weight.copy_(torch.tensor([1.,.5,.25,.125],device=device))
+                x = torch.full((1,4),65536.,device=device,dtype=dtype,requires_grad=True)
+                g = torch.tensor([[1.,2.,4.,8.]],device=device,dtype=dtype)
+                with context():
+                    y = m(x)
+                dx = torch.autograd.grad(y,x,g)[0]
+                self.assertTrue((dx == 0).all())
+
+        # Wide original affine products need not fit in FP32; their
+        # small near-mean residuals must still be recovered.
+        m = RangeSafeLayerNorm(4,bias=False)
+        with torch.no_grad():
+            m.weight.copy_(torch.tensor([2.**50,1.,2.**50,2.**50]))
+        x = torch.full((2,4),65536.,requires_grad=True)
+        g = torch.tensor([[2.**110,1.,2.**109,2.**109],
+                          [-2.**110,-1.,-2.**109,-2.**109]])
+        with patch("rgformer.components._WEIGHTED_REPAIR_ITEMS",3):
+            dx = torch.autograd.grad(m(x),x,g)[0]
+        want = reference(g,m.weight,m.eps)
+        torch.testing.assert_close(dx,want,rtol=3e-6,atol=0.)
+        self.assertTrue(torch.isinf(dx[:,:2]).all())
+        self.assertTrue(torch.isfinite(dx[:,2:]).all())
+        self.assertTrue((dx[:,2:] != 0).all())
+
     def test_layer_norm_constant_mixed_scale_vjp_and_jvp(self):
         """A true constant feature row must retain a mixed-scale centered VJP."""
         from contextlib import nullcontext

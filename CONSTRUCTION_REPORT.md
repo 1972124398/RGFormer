@@ -1,4 +1,51 @@
-# RGFormer 施工证据 · v4.1.211 / EC-211
+# RGFormer 施工证据 · v4.1.212 / EC-212
+
+## EC-212 · 共享 LayerNorm 保护常值行近均值抵消及 affine 乘积残差恢复
+
+**状态：** 正式生产源码整改完成，直接相关 CPU 功能回归通过；目标设备及真实数据集中待验。输入 v4.1.211 / Git `07b1d8a0db792584a016faa0ab55aab3c25926c9`；输入 ZIP SHA256 `3f49fd69f1897d1fc34475835665aa20a90ea2c28a8a2ca60b8607c1af756b72`。
+
+### 缺陷与生产实现
+
+依据 DESIGN §3.3–3.5、§4、§8.3 和 §9.1。
+
+基线 v4.1.211 实测无 affine，x=[65536]*4，g=[2**90,1,2**89,2**89]，原最后两通道 VJP=[0,0]，本轮恢复 [-79.05694580078125,-79.05694580078125]，独立 Decimal 200 位物理公式转 FP32 为 [-79.05693817138672,-79.05693817138672]；全负方向符号反转。有 affine 时 g=[1048576,1048576.125,1048576,1048576]，w=[1,1-2**-23,1,1]，旧整行 VJP 为零，修复后为 [1.178040292870719e-06,-3.534120878612157e-06,1.178040292870719e-06,1.178040292870719e-06]，与独立参考 [1.1780401791838813e-06,-3.5341206512384815e-06,1.1780401791838813e-06,1.1780401791838813e-06] 一致到 FP32 舍入误差。实际 BF16 可存储 g=[128,129,128,128] 与 FP32 学习权重 w=[1,float32(128/129),1,1] 的旧乘积均舍入为128；新 VJP 恢复约 [3.769729e-05,-1.130919e-04,3.769729e-05,3.769729e-05]，并通过真实双 bank 梯度验证。
+
+EC-212 自主选择修复 EC-211 明确记录的同号混合近中心抵消缺陷，并覆盖舍入后看似恒定的 affine 方向。在 `rgformer/components.py::_layer_norm_constant_recovery` 保留 EC-211 异号宽范围候选，新增实际保护常值特征行中的近均值候选：以已经二次中心化的工作 tangent 最小绝对值与同一工作单位的方向峰值比较，阈值为 64×FP32 epsilon；对有 affine 的行检查原始实际存储 g 与 w 是否跨通道变化，不把舍入后的恒定乘积误判为真实恒定方向。继续从原始 FP32 存储因子精确累积 `C*h_i-sum(h)`（h=g 或 g*w），复用 EC-211 的 21-limb radix-2**30 分块及标准差指数/倒数 mantissa 物理回写，通过 `_SelectedGradientValues` 保留原 live 解析图。真实恒定精确乘积保持零，真实超范围保留 Inf，非有限原始因子不恢复。前向、原生普通行、非候选保护行、原有 EC-209/210/211 保护、学习 affine 参数 VJP、配置、模型数学、参数名及权重 schema 不变；没有新增 FP64 生产设备算子、持久状态、候选 nonzero 或主机同步调用。
+
+### 实际验证
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项实际功能专项及 EC-211 的22项直接相关回归同次通过（24项，14.742秒，0失败、0错误、0跳过，退出码0）。覆盖实际 FP32/BF16（混合精度 FP32 affine）、4/5通道、非连续布局、同号正负宽指数、舍入后恒值的 affine 乘积、真实精确恒定乘积、原始配对乘积超 FP32 且最终部分真实 Inf、强制跨分块、真实零、非有限隔离、普通 native 输入 VJP 逐值不变、no_grad、live 上游混合导数、无 affine 局部 JVP、真实 Observation Memory 细粗独立学习投影的输入/weight/bias/归一化参数梯度、NaN padding、非重入 checkpoint/RNG，以及原 Encoder、双记忆、增量 Decoder CPU BF16。CUDA 不可用。与项目无关的 spreadsheet runtime warmup 警告及 Torch JIT 弃用警告未影响实际 unittest 退出码。
+
+实际同次运行入口：
+
+- `tests.geometry_convolution.TestComponents.test_layer_norm_constant_near_mean_recovery`
+- `tests.dual_memory.TestObservationMemory.test_constant_near_mean_observation_output_norm_checkpoint`
+- `tests.geometry_convolution.TestComponents.test_layer_norm_constant_mixed_scale_vjp_and_jvp`
+- `tests.dual_memory.TestObservationMemory.test_constant_mixed_scale_observation_output_norm_checkpoint`
+- `tests.geometry_convolution.TestComponents.test_layer_norm_protected_tiny_direction_vjp_and_jvp`
+- `tests.dual_memory.TestObservationMemory.test_tiny_direction_observation_output_norm_checkpoint`
+- `tests.geometry_convolution.TestComponents.test_layer_norm_protected_radial_epsilon_vjp`
+- `tests.dual_memory.TestObservationMemory.test_radial_epsilon_observation_output_norm_checkpoint`
+- `tests.geometry_convolution.TestComponents.test_layer_norm_affine_tiny_product_vjp`
+- `tests.dual_memory.TestObservationMemory.test_tiny_affine_product_observation_output_norm_checkpoint`
+- `tests.geometry_convolution.TestComponents.test_layer_norm_protected_affine_parameter_reductions`
+- `tests.dual_memory.TestObservationMemory.test_affine_parameter_observation_output_norm_checkpoint`
+- `tests.geometry_convolution.TestComponents.test_layer_norm_affine_product_range_vjp`
+- `tests.dual_memory.TestObservationMemory.test_affine_product_observation_output_norm_checkpoint`
+- `tests.geometry_convolution.TestComponents.test_layer_norm_protected_wide_direction_vjp_and_jvp`
+- `tests.dual_memory.TestObservationMemory.test_wide_direction_observation_output_norm_checkpoint`
+- `tests.geometry_convolution.TestComponents.test_layer_norm_common_offset_centering_and_live_vjp`
+- `tests.geometry_convolution.TestComponents.test_range_safe_layer_norm_wide_rows_and_affine_vjp`
+- `tests.dual_memory.TestObservationMemory.test_common_offset_observation_output_norm_checkpoint`
+- `tests.dual_memory.TestObservationMemory.test_wide_finite_observation_output_norm_checkpoint`
+- `tests.dual_memory.TestObservationMemory.test_fusion_and_normalization_ignore_padding_in_backward`
+- `tests.dual_memory.TestDualMemoryIntegration.test_cpu_bf16`
+- `tests.observation_encoder.TestObservationHierarchy.test_cpu_bf16`
+- `tests.incremental_decoder.TestIncrementalIntegration.test_cpu_bf16`
+
+### 适用边界与后续验收
+
+新增候选仅作用于 EC-203/204 已选择的真实常值特征行，64×FP32 epsilon 为自主选择的保守相对抵消判据，沿用 EC-211 宽度 2 至 2**24、标准差 frexp 指数 [-64,64] 及65536项分块工作预算。对入选实际存储因子精确累计整数中心化分子，标准差倒数 mantissa 仍为 FP32 近似；不保证全域正确舍入、带外残差、非恒值行、此前投影/BF16/FTZ 已丢失位、极端 epsilon、任意高阶数值、有 affine 局部 JVP 后乘范围、native/保护参数梯度合并或跨模块/样本累计。增加逐行选择计算并可能扩大既有紧凑候选索引及整数工作区；复用原 nonzero（CUDA 仍可能同步），工作预算非全局内存上限，不声称加速。目标 Windows/Python3.11/CUDA BF16、FTZ、设备整数 scatter/reduction、实际存储位及 frexp/ldexp、候选同步和工作区、默认容量资源/长序列吞吐、真实整网训练及数据学习集中待验。未重跑全量 test_core/CLI、完整训练、真实 TensorBoard、第三方 PLY、正常 EOS/P5；EC-01 至 EC-211 全部历史有效待验（含 EC-200 未完成扩展28项回归）继续保留，不要求用户逐轮分散验证。
 
 ## EC-211 · 共享 LayerNorm 保护常值行宽指数混合方向中心化恢复
 

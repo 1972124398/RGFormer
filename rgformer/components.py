@@ -271,12 +271,17 @@ def _layer_norm_radial_recovery(ordinary, scaled, normalized, denom, unit,
 
 
 def _layer_norm_constant_recovery(ordinary, delta, denom, work_direction,
-                                  upstream, affine_weight):
+                                  tangent, direction_peak, upstream, affine_weight):
     """Repair the centered Jacobian of selected constant feature rows.
 
     A true constant row has J(h)_i = (C*h_i - sum(h))/(C*sqrt(eps)).
     When large opposite-sign directions coexist with tiny lanes, two
     floating point centerings may both lose the small common component.
+    The same loss occurs for same-sign directions with a lane close to
+    their mean, even if no opposite-sign cancellation is present. Rounded
+    affine products can also make a genuinely nonconstant direction look
+    exactly constant. Select on the centered residual in its working
+    unit, not on the rounded physical VJP (which can itself overflow).
     Recover the signed numerator from the original stored factors, not
     from the rounded/scaled h. With affine, h_i is the exact product
     g_i*w_i, which need not itself be representable in FP32.
@@ -298,18 +303,36 @@ def _layer_norm_constant_recovery(ordinary, delta, denom, work_direction,
         h = work_direction.detach()
         lo, hi = torch.aminmax(h, dim=-1, keepdim=True)
         peak = torch.maximum(lo.abs(), hi.abs())
-        # Only actual constant rows, finite factors, opposite signs and
-        # a broad lane spread. Ordinary constant/zero or nonconstant
-        # rows retain the previous evaluation and its rounding.
+        # Preserve EC-211's opposite-sign, wide-lane-spread selection.
+        mixed = ((lo < 0.) & (hi > 0.)
+                 & (h.abs().amin(-1, keepdim=True) <= peak * 2.**-16))
+
+        # Centering is also ill-conditioned when *any* lane is close to
+        # the mean relative to the direction peak. Use the already
+        # projected tangent and peak in the same binary working unit so
+        # large/small physical exponents do not affect the comparison.
+        # A uniform rounded product is not proof of a constant exact
+        # product: inspect the original live factors before excluding
+        # an otherwise trivial row. Equal source AND weight across the
+        # feature axis really do imply a constant direction.
+        source = upstream.detach()
+        varies = lo != hi
+        if affine_weight is not None:
+            w = affine_weight.detach()
+            varies = (varies | (source != source[..., :1]).any(-1, keepdim=True)
+                      | (w != w[:1]).any())
+        near_center = (varies & (direction_peak > 0.)
+                       & torch.isfinite(direction_peak)
+                       & (tangent.detach().abs().amin(-1, keepdim=True)
+                          <= direction_peak * (64 * torch.finfo(torch.float32).eps)))
         _, de = torch.frexp(denom.detach())
         candidates = ((delta.detach() == 0).all(-1, keepdim=True)
-                      & (lo < 0.) & (hi > 0.) & torch.isfinite(peak)
-                      & (h.abs().amin(-1, keepdim=True) <= peak * 2.**-16)
+                      & (mixed | near_center) & torch.isfinite(peak)
                       & torch.isfinite(denom.detach()) & (denom.detach() > 0.)
                       & (de >= -64) & (de <= 64)
-                      & torch.isfinite(upstream.detach()).all(-1, keepdim=True))
+                      & torch.isfinite(source).all(-1, keepdim=True))
         if affine_weight is not None:
-            candidates &= torch.isfinite(affine_weight.detach()).all()
+            candidates &= torch.isfinite(w).all()
         rows = candidates.reshape(-1).nonzero(as_tuple=True)[0]
         if rows.numel() == 0:
             return ordinary
@@ -437,7 +460,8 @@ def _layer_norm_work_direction(delta, unit, eps, upstream, affine_weight=None):
         third = torch.ldexp(torch.ones_like(unit), remaining - second_shift)
     ordinary = (((tangent / denom) * first) * second) * third
     ordinary = _layer_norm_constant_recovery(
-        ordinary, delta, denom, upstream, source_upstream, affine_weight)
+        ordinary, delta, denom, upstream, tangent, peak / direction_unit,
+        source_upstream, affine_weight)
     return _layer_norm_radial_recovery(
         ordinary, scaled, normalized, denom, unit, direction, centered,
         tangent, direction_shift, affine_shift, eps)

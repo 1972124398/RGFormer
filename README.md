@@ -1,12 +1,20 @@
-# RGFormer 工程 v4.1.211 · 技术 v4.1.1 / 数据 v1.1.1 / 施工 v3.1
+# RGFormer 工程 v4.1.212 · 技术 v4.1.1 / 数据 v1.1.1 / 施工 v3.1
 
-**当前状态：EC-211 源码施工交付候选。** 原整体方案阶段 A–C 的数据、网络、监督、训练、评价、权重、统一生成、导出及诊断链路已接通，EC-21 至 EC-211 的数值与工程整改均保留于当前源码和测试。小容量 CPU 功能已联调；目标 Windows/Python 3.11/CUDA BF16、真实 TensorBoard、第三方 PLY 读回、真实数据学习、正常 EOS 与默认容量性能尚未完整验收。本包不是已训练模型产品，不含真实工业数据库或预训练权重。
+**当前状态：EC-212 源码施工交付候选。** 原整体方案阶段 A–C 的数据、网络、监督、训练、评价、权重、统一生成、导出及诊断链路已接通，EC-21 至 EC-212 的数值与工程整改均保留于当前源码和测试。小容量 CPU 功能已联调；目标 Windows/Python 3.11/CUDA BF16、真实 TensorBoard、第三方 PLY 读回、真实数据学习、正常 EOS 与默认容量性能尚未完整验收。本包不是已训练模型产品，不含真实工业数据库或预训练权重。
 
-本包在 v4.1.210 / EC-210 基线上完成 EC-211，工程版本递增为 v4.1.211；技术、数据、整体施工规范和配置保持不变。以 `RGFormer_CONSTRUCTION_PLAN_ONE_PASS_v3.1.md` 为正式施工方案；继续施工以 `AGENTS.md`、当前源码、`CONSTRUCTION_CHECKLIST.md` 和 `DEFERRED_VALIDATION.md` 为准。用户仍按实际需要逐轮推进，交付完整 ZIP。
+本包在 v4.1.211 / EC-211 基线上完成 EC-212，工程版本递增为 v4.1.212；技术、数据、整体施工规范和配置保持不变。以 `RGFormer_CONSTRUCTION_PLAN_ONE_PASS_v3.1.md` 为正式施工方案；继续施工以 `AGENTS.md`、当前源码、`CONSTRUCTION_CHECKLIST.md` 和 `DEFERRED_VALIDATION.md` 为准。用户仍按实际需要逐轮推进，交付完整 ZIP。
 
-本地 Git main 延续上一精简包的 Git 基线，本次追加 EC-211 共享 LayerNorm 保护常值行宽指数混合方向中心化恢复提交，不恢复精简前的旧施工提交、reflog 或历史对象。原 EC-91 Git HEAD 为 `2e4a9c4712c9e384c9180202eaf8b500a85c6a07`；原始 ZIP 是完整历史备份。已存在远端历史时不得用此整理版强制覆盖，详见 `GITHUB_SETUP.md`。
+本地 Git main 延续上一精简包的 Git 基线，本次追加 EC-212 共享 LayerNorm 保护常值行近均值抵消及 affine 乘积残差恢复提交，不恢复精简前的旧施工提交、reflog 或历史对象。原 EC-91 Git HEAD 为 `2e4a9c4712c9e384c9180202eaf8b500a85c6a07`；原始 ZIP 是完整历史备份。已存在远端历史时不得用此整理版强制覆盖，详见 `GITHUB_SETUP.md`。
 
-EC-211 自主选择修复 EC-210 已记录的混合宽指数方向遗留缺陷，限定在 EC-203/204 已选保护分支的真实常值特征行。共享 `rgformer/components.py::_layer_norm_constant_recovery` 从原始存储 FP32 上游 g（有 affine 时同时读取实际学习权重 w）恢复 h_i=g_i 或 g_i*w_i 的精确带符号整数乘积。利用常值行的解析 Jacobian `(C*h_i-sum(h))/(C*sqrt(eps))`，每行仅精确累计一次 sum(h)，复用21-limb radix-2**30 累加器，在有界 lane 块中构造 C*h_i-sum(h)，将工作标准差的二进制指数与正常 reciprocal mantissa 直接作用于整数分子，避免共同工作单位或中心化先丢失低位，以及先舍入中心化分量再由 epsilon 放大。通过 `_SelectedGradientValues` 保留原 live 解析 VJP/混合导数图。非候选保护行、原生普通行、前向保护选择、EC-209 径向及 EC-210 全微小方向恢复、学习 affine 参数归约均保留，不新增 FP64 生产设备算子、持久状态、配置或参数；共享 Encoder/双记忆/Decoder 调用、数学、参数名及权重 schema 不变。
+EC-212 自主选择修复 EC-211 明确记录的同号混合近中心抵消缺陷，并覆盖舍入后看似恒定的 affine 方向。在 `rgformer/components.py::_layer_norm_constant_recovery` 保留 EC-211 异号宽范围候选，新增实际保护常值特征行中的近均值候选：以已经二次中心化的工作 tangent 最小绝对值与同一工作单位的方向峰值比较，阈值为 64×FP32 epsilon；对有 affine 的行检查原始实际存储 g 与 w 是否跨通道变化，不把舍入后的恒定乘积误判为真实恒定方向。继续从原始 FP32 存储因子精确累积 `C*h_i-sum(h)`（h=g 或 g*w），复用 EC-211 的 21-limb radix-2**30 分块及标准差指数/倒数 mantissa 物理回写，通过 `_SelectedGradientValues` 保留原 live 解析图。真实恒定精确乘积保持零，真实超范围保留 Inf，非有限原始因子不恢复。前向、原生普通行、非候选保护行、原有 EC-209/210/211 保护、学习 affine 参数 VJP、配置、模型数学、参数名及权重 schema 不变；没有新增 FP64 生产设备算子、持久状态、候选 nonzero 或主机同步调用。
+
+基线 v4.1.211 实测无 affine，x=[65536]*4，g=[2**90,1,2**89,2**89]，原最后两通道 VJP=[0,0]，本轮恢复 [-79.05694580078125,-79.05694580078125]，独立 Decimal 200 位物理公式转 FP32 为 [-79.05693817138672,-79.05693817138672]；全负方向符号反转。有 affine 时 g=[1048576,1048576.125,1048576,1048576]，w=[1,1-2**-23,1,1]，旧整行 VJP 为零，修复后为 [1.178040292870719e-06,-3.534120878612157e-06,1.178040292870719e-06,1.178040292870719e-06]，与独立参考 [1.1780401791838813e-06,-3.5341206512384815e-06,1.1780401791838813e-06,1.1780401791838813e-06] 一致到 FP32 舍入误差。实际 BF16 可存储 g=[128,129,128,128] 与 FP32 学习权重 w=[1,float32(128/129),1,1] 的旧乘积均舍入为128；新 VJP 恢复约 [3.769729e-05,-1.130919e-04,3.769729e-05,3.769729e-05]，并通过真实双 bank 梯度验证。
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项实际功能专项及 EC-211 的22项直接相关回归同次通过（24项，14.742秒，0失败、0错误、0跳过，退出码0）。覆盖实际 FP32/BF16（混合精度 FP32 affine）、4/5通道、非连续布局、同号正负宽指数、舍入后恒值的 affine 乘积、真实精确恒定乘积、原始配对乘积超 FP32 且最终部分真实 Inf、强制跨分块、真实零、非有限隔离、普通 native 输入 VJP 逐值不变、no_grad、live 上游混合导数、无 affine 局部 JVP、真实 Observation Memory 细粗独立学习投影的输入/weight/bias/归一化参数梯度、NaN padding、非重入 checkpoint/RNG，以及原 Encoder、双记忆、增量 Decoder CPU BF16。CUDA 不可用。与项目无关的 spreadsheet runtime warmup 警告及 Torch JIT 弃用警告未影响实际 unittest 退出码。
+
+新增候选仅作用于 EC-203/204 已选择的真实常值特征行，64×FP32 epsilon 为自主选择的保守相对抵消判据，沿用 EC-211 宽度 2 至 2**24、标准差 frexp 指数 [-64,64] 及65536项分块工作预算。对入选实际存储因子精确累计整数中心化分子，标准差倒数 mantissa 仍为 FP32 近似；不保证全域正确舍入、带外残差、非恒值行、此前投影/BF16/FTZ 已丢失位、极端 epsilon、任意高阶数值、有 affine 局部 JVP 后乘范围、native/保护参数梯度合并或跨模块/样本累计。增加逐行选择计算并可能扩大既有紧凑候选索引及整数工作区；复用原 nonzero（CUDA 仍可能同步），工作预算非全局内存上限，不声称加速。目标 Windows/Python3.11/CUDA BF16、FTZ、设备整数 scatter/reduction、实际存储位及 frexp/ldexp、候选同步和工作区、默认容量资源/长序列吞吐、真实整网训练及数据学习集中待验。未重跑全量 test_core/CLI、完整训练、真实 TensorBoard、第三方 PLY、正常 EOS/P5；EC-01 至 EC-211 全部历史有效待验（含 EC-200 未完成扩展28项回归）继续保留，不要求用户逐轮分散验证。
+
+历史 EC-211（保留）：EC-211 自主选择修复 EC-210 已记录的混合宽指数方向遗留缺陷，限定在 EC-203/204 已选保护分支的真实常值特征行。共享 `rgformer/components.py::_layer_norm_constant_recovery` 从原始存储 FP32 上游 g（有 affine 时同时读取实际学习权重 w）恢复 h_i=g_i 或 g_i*w_i 的精确带符号整数乘积。利用常值行的解析 Jacobian `(C*h_i-sum(h))/(C*sqrt(eps))`，每行仅精确累计一次 sum(h)，复用21-limb radix-2**30 累加器，在有界 lane 块中构造 C*h_i-sum(h)，将工作标准差的二进制指数与正常 reciprocal mantissa 直接作用于整数分子，避免共同工作单位或中心化先丢失低位，以及先舍入中心化分量再由 epsilon 放大。通过 `_SelectedGradientValues` 保留原 live 解析 VJP/混合导数图。非候选保护行、原生普通行、前向保护选择、EC-209 径向及 EC-210 全微小方向恢复、学习 affine 参数归约均保留，不新增 FP64 生产设备算子、持久状态、配置或参数；共享 Encoder/双记忆/Decoder 调用、数学、参数名及权重 schema 不变。
 
 基线 v4.1.210 实测无 affine RangeSafeLayerNorm(4)，x=[1e8]*4、eps=1e-5、g=[1e30,1,-1e30,0]：旧小通道 VJP 为 [316.227783203125,0]，修复后为 [237.17083740234375,-79.05694580078125]；独立 Decimal 180位物理公式转 FP32 为 [237.1708221435547,-79.05693817138672]，均在正常 FP32 舍入误差内。另实测 g=[2**120,2**-149,-2**120,2**-149] 的两个小通道修复后为 2.214051573633211e-43，与独立参考的 CPU FP32 字相同；两大通道真实超范围仍为正负 Inf。新增专项覆盖 affine 原始配对乘积超 FP32 及混合工作单位丢位后的小通道恢复，未将真实最终超范围裁剪为有限。
 
@@ -264,7 +272,7 @@ EC-123 修复 CPU float64 评价相对旋转系数的舍入余量在窄相位丢
 | `tools/check_package.py` | 标准库联调材料核验脚本（不是模型实现或生产数据审查器） |
 | `PACKAGE_CHECK.txt` | 原施工包静态/人工样例检查记录 |
 | `FINAL_PACKAGE_CHECK.txt` | 本次施工及交付核验结果（非模型验收报告） |
-| `CONSTRUCTION_REPORT.md` | 当前施工证据、关键历史实测及最新 EC-211 记录 |
+| `CONSTRUCTION_REPORT.md` | 当前施工证据、关键历史实测及最新 EC-212 记录 |
 | `DEFERRED_VALIDATION.md` | 累计环境待验证事项及后续联调要求 |
 | `VERSION` | 工程交付版本（独立于技术规范版本） |
 | `SHA256SUMS.txt` | 当前施工快照完整性清单 |
@@ -444,4 +452,4 @@ JSONL 为完整事件记录；CSV/TensorBoard 不重新计算指标。训练更�
 4. 小规模学习链路确认后，再使用原默认容量、真实数据库和真实板数执行第4节独立性能诊断。先不启用 profiler 记录实际峰值/墙钟/数据等待，然后另开目录记录 SDPA 实际算子。单样本/少量样本、默认容量资源、正式随机训练按此顺序推进，不能用 CPU 时间推断目标 GPU。
 5. 最后正式训练及独立部署：在新 run 中使用指向实际快照的正式配置；保存 `events.jsonl`、CSV、TensorBoard events、模型来源、独立 `metrics.json` / `run.json`、必要预测与环境信息。真实失败时回传日志与可复现配置，按问题修复。无训练恢复功能，不覆盖已完成 run。
 
-有效待验要求集中在 DEFERRED_VALIDATION.md；关键历史实测及最新 EC-211 证据见 CONSTRUCTION_REPORT.md。完整历史详见原始 ZIP。正式配置未被调整为 CPU 或缩减容量；实际依赖版本与驱动兼容性在目标设备确认后记录。
+有效待验要求集中在 DEFERRED_VALIDATION.md；关键历史实测及最新 EC-212 证据见 CONSTRUCTION_REPORT.md。完整历史详见原始 ZIP。正式配置未被调整为 CPU 或缩减容量；实际依赖版本与驱动兼容性在目标设备确认后记录。
