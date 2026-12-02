@@ -510,6 +510,95 @@ class TestPlateSetMath(unittest.TestCase):
                                     self.assertEqual(grad[0][0,0].item(),0.)
                                     self.assertEqual(grad[1][0,0].item(),upstream*.5)
 
+    def test_corner_delta_private_scratch_preserves_value_and_vjp(self):
+        from rgformer import losses
+        from torch.utils.checkpoint import checkpoint
+
+        def previous(pc, rc, po, ro):
+            def two_diff(left, right, difference):
+                vr = left - difference
+                vl = difference + vr
+                return (left - vl) - (right - vr)
+            dc = pc - rc
+            pl, rl = po.unsqueeze(-2), ro.unsqueeze(-3)
+            do = pl - rl
+            c = dc[..., None, None, :]
+            delta = c + do
+            with torch.no_grad():
+                a, b = c.abs(), do.abs()
+                cancels = ((c < 0) != (do < 0)) & (a > 0) & (b > 0)
+                cancels = cancels & torch.isfinite(delta) & (
+                    delta.abs() <= torch.minimum(a, b))
+                cl = two_diff(pc, rc, dc)[..., None, None, :]
+                ol = two_diff(pl, rl, do)
+                low = cl + ol
+                tail = two_diff(cl, -ol, low)
+                recover = cancels & torch.isfinite(low) & torch.isfinite(tail)
+                low = low.masked_fill(~recover, 0.)
+                tail = tail.masked_fill(~recover, 0.)
+            return (delta + low) + tail
+
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            g = torch.Generator(device=device).manual_seed(11203)
+            # Strided, broadcast pair banks, not expanded contiguous
+            # inputs. Actual residuals include signed zeros and close
+            # cancellation at normal and wide exponents.
+            pc = torch.randn((3,6),generator=g,device=device)[:,::2]
+            rc = torch.randn((5,6),generator=g,device=device)[:,::2]
+            po = torch.randn((3,4,6),generator=g,device=device)[...,::2]
+            ro = torch.randn((5,4,6),generator=g,device=device)[...,::2]
+            pc[0] = torch.tensor([2.**24, -0., 2.**-100],device=device)
+            rc[0] = torch.tensor([1., 0., 0.],device=device)
+            po[0,0] = torch.tensor([-2.**24, -0., -2.**-100],device=device)
+            ro[0,0] = torch.tensor([0., 0., 0.],device=device)
+            pc[1,0] = 2.**120
+            rc[1,0] = 2.**96
+            po[1,1,0] = -2.**120
+            args = (pc[:,None],rc[None],po[:,None],ro[None])
+            saved = [x.clone() for x in args]
+            expected = previous(*args)
+            # Both detached modes must give the exact same rounded
+            # result, including the sign of zero, without editing inputs.
+            for context in (torch.no_grad, torch.inference_mode):
+                with context():
+                    actual = losses._corner_delta(*args)
+                self.assertTrue(torch.equal(actual.view(torch.int32),
+                                            expected.view(torch.int32)))
+            for x,y in zip(args,saved):
+                self.assertTrue(torch.equal(x.view(torch.int32),y.view(torch.int32)))
+            # Invalid lanes preserve the previous failure behavior.
+            bad = args[0].clone()
+            bad[0,0,0] = float("inf")
+            bad[1,0,1] = float("nan")
+            bad_args = (bad,*args[1:])
+            torch.testing.assert_close(losses._corner_delta(*bad_args),
+                                       previous(*bad_args),rtol=0.,atol=0.,
+                                       equal_nan=True)
+            # Live matched path: preserve the original affine VJP and
+            # the second derivative of a nonlinear consumer. Exercise
+            # ordinary and non-reentrant replay with BF16 outer scope.
+            live = tuple(x.detach().requires_grad_() for x in args)
+            upstream = torch.randn(expected.shape,generator=g,device=device)
+            for use_checkpoint in (False,True):
+                with torch.autocast(device,dtype=torch.bfloat16,
+                                    enabled=device=="cpu" or torch.cuda.is_bf16_supported()):
+                    v = (checkpoint(losses._corner_delta,*live,
+                                    use_reentrant=False,preserve_rng_state=True)
+                         if use_checkpoint else losses._corner_delta(*live))
+                    ref = previous(*live)
+                self.assertTrue(torch.equal(v.view(torch.int32),ref.view(torch.int32)))
+                # Bounded nonlinear consumer, avoiding unrelated wide
+                # squared intermediates for the extreme lanes.
+                def derivatives(value):
+                    out = (value * 2.**-60).square().sum() + (value * upstream).sum()
+                    first = torch.autograd.grad(out,live,create_graph=True)
+                    second = torch.autograd.grad(sum(x.sum() for x in first),live)
+                    return first,second
+                for got,want in zip(derivatives(v),derivatives(ref)):
+                    for a,b in zip(got,want):
+                        torch.testing.assert_close(a,b,rtol=0.,atol=0.)
+                        self.assertTrue(torch.isfinite(a).all())
+
     def test_corner_cancellation_low_tail_and_higher_derivatives(self):
         from rgformer.geometry import midplane_corners
         from rgformer.losses import _corner_delta

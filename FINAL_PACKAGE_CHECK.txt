@@ -1,14 +1,14 @@
-RGFormer v4.1.111 / EC-111 · 施工交付核验
+RGFormer v4.1.112 / EC-112 · 施工交付核验
 
-输入包：RGFormer_Construction_110_v4.1.110.zip
-输入 SHA256：424e4066ab0dff594c1bd94d73a0613b545720cf0bd1c777ed450a0fe68e85df
-输入 Git HEAD：89debb5d95ea717ea38b346324219536a12d4c92
-本轮：原生AdamW实际参数/一二阶矩/step按设备/dtype有限性归约，失败不推进update/EMA或评价，不回滚/重试；原优化数学保持。
-正式规范、模型及配置不变；工程版本递增为4.1.111。
-实际相关五模块：86项，83通过、3跳过、0失败、0错误（52.703s），含新增3项专项。
-真实小容量N+1极端合法诊断损失：EC-110/111均写入2个非有限二阶矩张量，原成功计数/EMA=1且进入评价回调，新失败计数/EMA=0且不评价，梯度清理。非默认配置故障证据。
-正式模型真实原生状态CPU只读guard五次中位239.608ms（与功能回归并发）；新增每次状态读取/同步开销，非速度优化；目标实际代价待验。
-Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，无 CUDA。
-实际正常小容量链路：EC-14 workflow: updates=2 draws=4 K=5 best=False fixed={'timeout': 5} inference=timeout plates=153 JSON_F=0.0
-未重跑全量 test_core；目标Windows/CUDA、原生归约和资源、真实数据学习/正常EOS、TensorBoard、第三方PLY及累计待验保留。
+输入包：RGFormer_v4.1.111_Full_Candidate_with_Learning_Evidence.zip
+输入 SHA256：62ea385bb324d9cb0b7815beebf56b7a83838ef89f8dad052645dc3c2e9028a0
+输入 Git HEAD：81c4569c09c94edeccc60feb4c4c481384144a9a
+本轮：D4角点差补偿私有scratch复用，原TwoDiff运算顺序、取消判据、低/尾补偿、匹配及可微图保持，不写输入。
+正式规范、模型及配置不变；工程版本递增为4.1.112。
+实际相关三模块：65项，63通过、2跳过、0失败、0错误（34.699s），含新增1项专项。
+实际合成512×512矩阵、分配、损失与四类预测输入梯度逐位一致。CPU累计峰值311.57→302.06MiB，完整匹配反向501.90→535.70ms未获益；非GPU显存或整网性能证据。
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，CUDA available=False。
+实际小容量链路：EC-14 workflow: updates=2 draws=4 K=5 best=False fixed={'timeout': 5} inference=timeout plates=151 JSON_F=0.0
+未重跑全量 test_core；目标Windows/CUDA、真实多板学习、正常EOS及资源、TensorBoard、第三方PLY和全部累计待验保留。
+上一轮v4.1.111合成单板80 update学习证据（正常EOS及F=1）原样保留在ZIP外层MD/JSON，非本轮重跑。
 功能实测及完整性核验分别见 CONSTRUCTION_REPORT.md、SHA256SUMS.txt。

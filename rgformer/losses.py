@@ -410,16 +410,25 @@ def _d4_corner_cost(delta, beta, corner_indices, permutations):
 
 
 
+@torch.no_grad()
 def _difference_roundoff(left, right, difference):
     """Low part of a finite FP32 subtraction (error-free TwoDiff).
 
     Under ordinary round-to-nearest arithmetic, left - right is the
     exact real sum of difference and this residual. The caller limits
     recovery to finite intermediates; overflow/FTZ are not repaired here.
+
+    The two scratch tensors are private and have the broadcast output
+    shape. Reuse their storage for the last three subtractions, instead
+    of allocating three further full pair/corner arrays. Preserve the
+    exact operation order (including left minus right, not neg/add).
+    Inputs may be broadcast views or live geometry: never write to them.
     """
     virtual_right = left - difference
     virtual_left = difference + virtual_right
-    return (left - virtual_left) - (right - virtual_right)
+    torch.sub(left, virtual_left, out=virtual_left)
+    torch.sub(right, virtual_right, out=virtual_right)
+    return virtual_left.sub_(virtual_right)
 
 
 def _corner_delta(pred_centers, ref_centers, pred_offsets, ref_offsets):
@@ -448,17 +457,30 @@ def _corner_delta(pred_centers, ref_centers, pred_offsets, ref_offsets):
         # condition; require finite, nonzero operands. No host branch.
         a, b = center.abs(), offset_delta.abs()
         cancels = ((center < 0) != (offset_delta < 0)) & (a > 0) & (b > 0)
-        cancels = cancels & torch.isfinite(delta) & (delta.abs() <= torch.minimum(a, b))
+        cancels &= torch.isfinite(delta)
+        cancels &= delta.abs() <= torch.minimum(a, b)
+        del a, b
         center_low = _difference_roundoff(
             pred_centers, ref_centers, center_delta)[..., None, None, :]
         offset_low = _difference_roundoff(pred_local, ref_local, offset_delta)
+        del offset_delta
         low = center_low + offset_low
         # Preserve a residual of the low-part addition as well: if its
         # rounded high part cancels delta, a smaller low part can remain.
-        tail = _difference_roundoff(center_low, -offset_low, low)
-        recover = cancels & torch.isfinite(low) & torch.isfinite(tail)
-        low = low.masked_fill(~recover, 0.)
-        tail = tail.masked_fill(~recover, 0.)
+        # offset_low is a private, detached scratch array. Its positive
+        # form is no longer needed after the sum.
+        tail = _difference_roundoff(center_low, offset_low.neg_(), low)
+        del center_low, offset_low
+        cancels &= torch.isfinite(low)
+        cancels &= torch.isfinite(tail)
+        rejected = ~cancels
+        low.masked_fill_(rejected, 0.)
+        tail.masked_fill_(rejected, 0.)
+    if not (torch.is_grad_enabled() and delta.requires_grad):
+        # Only the detached cost matrix (or a genuinely detached caller)
+        # owns this writable result. The matched path retains its
+        # original additive graph, including higher derivatives.
+        return delta.add_(low).add_(tail)
     return (delta + low) + tail
 
 

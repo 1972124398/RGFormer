@@ -1,6 +1,45 @@
-# RGFormer 施工证据 · v4.1.111 / EC-111
+# RGFormer 施工证据 · v4.1.112 / EC-112
 
-本文件是当前有效施工证据与关键历史实测的集中记录，不是从 EC-01 开始逐轮累加的完整日志。原始 EC-91 ZIP 保存完整 91 轮施工报告及旧 Git 历史。EC-111 实际生产修复及其验证如下；v4.1.91 恢复基线全量回归与旧轮次关键实测作为历史证据。
+本文件是当前有效施工证据与关键历史实测的集中记录，不是从 EC-01 开始逐轮累加的完整日志。原始 EC-91 ZIP 保存完整 91 轮施工报告及旧 Git 历史。EC-112 实际生产优化及其验证如下；v4.1.91 恢复基线全量回归与旧轮次关键实测作为历史证据。
+
+## EC-112 · D4角点差补偿私有工作空间复用
+
+输入包 `RGFormer_v4.1.111_Full_Candidate_with_Learning_Evidence.zip`，SHA256 `62ea385bb324d9cb0b7815beebf56b7a83838ef89f8dad052645dc3c2e9028a0`，Git HEAD `81c4569c09c94edeccc60feb4c4c481384144a9a`。上一轮独立合成单板80 update学习诊断不改生产版本，本轮基线仍EC-111。依据 DESIGN §5.3、§8.3、§11.2，完整集合监督与资源分块规则保持。正式技术、数据、整体施工方案、YAML、网络/训练/生成规则不变。
+
+**生产优化。** `rgformer/losses.py` 原 `_difference_roundoff` 为有限FP32 subtraction的TwoDiff低位补偿，仅由 `_corner_delta` 在no_grad区域调用，内部连续分配5次减/加输出。EC-112 在完全相同的运算顺序中保留两个私有scratch `virtual_right=left-difference` 和 `virtual_left=difference+virtual_right`，使用 `torch.sub(...,out=private_tensor)` 完成 `left-virtual_left` 和 `right-virtual_right`，再用 `sub_` 求低位差，不以neg/add替换减法，不写入输入或广播视图。helper显式no_grad。`_corner_delta` 复用私有cancellation mask，在最后使用后提前释放a/b、offset_delta和低位暂存，低位合并后将私有offset_low原位取负供尾部TwoDiff，低/尾项共用rejected mask并原位清零。无梯度delta直接按原顺序加low、tail；实际有梯度的delta保留原两次非原位加法，原完整加法图和高阶导数不变。原有限近抵消判据、TwoDiff条件、低尾补偿、非有限行为及范围边界保持。没有新增精度、同步、持久缓存、分块或板数限制，没有修改匹配公式、D4候选、Hungarian选择、可微重算、EOS或网络。仅为大集合代价矩阵减少重复scratch分配及工作区存活时间的局部优化，不宣称核心网络缺陷修复或已测GPU收益。
+
+**实际原/新对照。** 首先试验私有TwoDiff存储复用及无梯度delta复用，实际64/256/512板完整代价矩阵逐位一致；初步CPU各3次交替观察时延均下降（非最终独立进程基准）。最终直接加载EC-111原losses.py与最终EC-112生产模块，seed11202，CPU两线程，32×32实际矩阵预热，生成512预测/512目标：中心均匀[-1,1]、实际rotation_6d_to_matrix、尺寸.03至.93、厚度.005至.025，正式beta=.02,h0=.02,thickness_weight=.02,pair_chunk8192。预测中心、6D旋转原始量、extent、thickness均为live可微张量。独立进程old/new/new/old，每进程先真实完整 `plate_cost_matrix`，再真实 `match_plate_set`（包含再次构造矩阵、CPU Hungarian及可微重算）与mean loss backward。检查全部262144矩阵元素、分配索引、mean loss和四类输入梯度，全部字节SHA256一致且有限。不是整网训练或真实工业数据。
+
+| 次序 | 版本 | 预热后进程累计峰值MiB | 完整矩阵ms | 矩阵后累计峰值MiB | 完整匹配与反向ms | 最终累计峰值MiB |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | old | 292.125 | 729.310 | 310.445 | 496.428 | 311.301 |
+| 2 | new | 291.500 | 496.808 | 300.375 | 627.384 | 301.898 |
+| 3 | new | 291.375 | 658.142 | 301.309 | 444.014 | 302.219 |
+| 4 | old | 291.750 | 532.136 | 310.887 | 507.379 | 311.844 |
+
+各版两次中位：矩阵630.723→577.475ms，矩阵后进程累计峰值310.666→300.842MiB；完整匹配/反向501.904→535.699ms，最终累计峰值311.572→302.059MiB，约9.514MiB降低。两次观测数少，时延有波动，完整匹配反向未获时间收益。不推断普遍加速或整体训练峰值降低；CPU进程RSS包括解释器/库/分配器/实际输入等，非CUDA allocator显存。真实目标设备及板数分布资源收益待验。实际mean loss 0.34338364005088806。
+矩阵 SHA256 `c3d4ba5a0d42ea3ef2023a1da317dd2ba0eb9e2cee67f04be9e189996f543a64`；分配 SHA256 `533e2c4cf76f746e4f57f2a78074e117c62b3e6485bed4c747be458ee02abda9`；四类预测输入梯度SHA256（中心/6D旋转原始量/尺寸/厚度）：
+- `945a2fe8562d7697c3a494b51cd5cb3f125ca2817370ee7fe6d12c460aff3f87`
+- `5602611b3d76d1e11b8390dc4e3db08e2010e73ed0b8b6314b92559d6f68851f`
+- `e8987045693843edf65d97a879116a9c939f0967f86ddfa435174b06f448adec`
+- `8f6d6b23807c94a49c657669b9177bdff8d9dffb371c9ecd64d903f48c7ce895`
+
+**功能专项。** 新增 `tests.set_supervision.TestPlateSetMath.test_corner_delta_private_scratch_preserves_value_and_vjp`，保留独立原TwoDiff及corner_delta表达式，验证3×5广播非连续输入、signed zero、近抵消、宽指数、NaN/Inf传播、原输入位模式不改、no_grad/inference_mode的精确值、实际live VJP及非重入checkpoint/BF16外层作用域下的一二阶导数对照。实际CPU通过（0.829s），CUDA分支待验。既有真实D4/Hungarian、低尾补偿、宽距离、匹配与完整自回归监督专项保持。
+
+**实际相关功能回归。** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，CUDA available=False。
+
+```text
+python -m unittest -v tests.set_supervision tests.training_engine tests.full_workflow
+Ran 65 tests in 34.699s
+OK (skipped=2)
+EC-14 workflow: updates=2 draws=4 K=5 best=False fixed={'timeout': 5} inference=timeout plates=151 JSON_F=0.0
+```
+
+相关三模块65项（63通过、2跳过、0失败、0错误），含新增1项。未重跑全量 test_core。实际跳过项：
+- test_cuda_bf16_checkpoint (tests.set_supervision.TestRealSampleSupervision.test_cuda_bf16_checkpoint) ... skipped 'target CUDA BF16 device unavailable'
+- test_cuda_bf16_real_update (tests.training_engine.TestTrainingEngine.test_cuda_bf16_real_update) ... skipped 'target CUDA BF16 device unavailable'
+
+实际短工作流2次update、4次draw，固定评价K=5均timeout，独立推理timeout、已ADD151块、无best、JSON F=0，仅证明实际训练/部署链路执行，ADD数由墙钟保护而非板数上限。前一轮v4.1.111独立合成单板80 update学习诊断真实完成、40/60/80 update自主1 ADD+EOS且F=1，原始 `LEARNING_EVIDENCE.md` 和 `.json` 作为包外层历史证据逐字节继承（不是本轮重跑）；真实工业学习与变长多板验收尚未完成。当前宿主spreadsheet runtime启动警告不影响实际测试退出码，不是项目依赖。目标Windows/CUDA、原FP32范围、实际匹配显存和完整吞吐、所有累计待验保留。后续优先真实数据/目标资源验收，不把局部CPU峰值改善等同正式模型质量提升。
 
 ## EC-111 · AdamW 实际写入状态的有限更新边界
 
