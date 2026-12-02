@@ -152,7 +152,7 @@ def _rho(distance: torch.Tensor, beta: float) -> torch.Tensor:
     return _rho_forward(distance, beta_t)
 
 
-def _restore_thickness_units(mantissa, exponent):
+def _restore_fp32_units(mantissa, exponent):
     """Restore signed FP32 terms with one final range-limited rounding.
 
     Normalize first so an exponent outside [-150,129] can only give
@@ -207,7 +207,7 @@ def _weighted_thickness_forward(distance, beta, h0, weight):
         (be - re).masked_fill(small, 0).clamp(-126, 2))
     linear_m = wm * rm * (1. - correction)
     linear_e = we + re
-    alternate = _restore_thickness_units(
+    alternate = _restore_fp32_units(
         torch.where(small, quad_m, linear_m),
         torch.where(small, quad_e, linear_e))
     return torch.where(recover, alternate, ordinary)
@@ -254,7 +254,7 @@ class _WeightedThicknessRho(torch.autograd.Function):
             # h0, weighted upstream or tiny slope is rounded separately.
             base_m = gm * wm / hm
             base_e = ge + we - he
-            alternate = _restore_thickness_units(
+            alternate = _restore_fp32_units(
                 torch.where(small, base_m * rm / bm, base_m),
                 torch.where(small, base_e + re - be, base_e))
             return torch.where(recover, alternate, ordinary), None, None, None
@@ -779,12 +779,13 @@ def _eos_vector(eos_logits: Sequence[torch.Tensor]) -> torch.Tensor:
     return torch.stack([x.float().reshape(()) for x in eos_logits])
 
 
-class _BalancedEOSValue(torch.autograd.Function):
-    """Select a repaired FP32 value without changing the live BCE VJP.
+class _RecoveredLossValue(torch.autograd.Function):
+    """Select a range-recovered loss value while retaining its live VJP.
 
-    The ordinary graph already has the analytic, range-protected Softplus
-    derivative (including upstream loss weights) and equal group weights.
-    The recovery is purely a forward rounding operation, not a new loss.
+    The ordinary graph already implements the mathematical equal-weight
+    derivative and the original analytic geometric or Softplus VJP.
+    Recovery changes only the forward rounding of the objective, never
+    its gradient formula or the discrete matching decision.
     """
 
     @staticmethod
@@ -794,6 +795,54 @@ class _BalancedEOSValue(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output):
         return grad_output, None
+
+
+def _weighted_plate_values(values: torch.Tensor, weight: float):
+    """Return the ordinary Plate metric and its live stage-weighted mean.
+
+    The detached Hungarian matrix and matched per-plate costs are FP32.
+    A mean of those finite nonnegative stored costs can round to zero (or
+    lose most of its significand) before a nonunit stage weight restores
+    a representable contribution. Keep that contribution in binary
+    working units until *after* the mean and the stage multiplication.
+
+    Only subnormal unweighted means are eligible. Normal means, a unit
+    weight, a single stored cost, true all-zero costs and nonfinite costs
+    retain the original path. The metric is still the original rounded
+    unweighted mean. This does not recover information already lost in
+    a corner, thickness term or matched cost, change matching, or
+    promise correctly rounded results at every FP32 midpoint.
+    """
+    ordinary = _mean_nonnegative(values, 0)
+    stored_weight = float(np.float32(weight))
+    if stored_weight == 1.0:
+        return ordinary.detach(), ordinary
+    live = ordinary * weight
+    if values.shape[0] == 1:
+        return ordinary.detach(), live
+
+    with torch.no_grad():
+        peak = values.amax()
+        active = (torch.isfinite(peak) & (peak > 0)
+                  & torch.isfinite(ordinary)
+                  & (ordinary < torch.finfo(torch.float32).tiny))
+        # Neutral inactive lanes, including NaN and Inf. The entire
+        # candidate is device-local: no per-sample host scalar decision.
+        safe_peak = torch.where(active, peak, 1.0)
+        _, exponent = torch.frexp(safe_peak)
+        shift = -exponent
+        first = shift.clamp(-126, 126)
+        safe_values = torch.where(active, values, 0.0)
+        scaled = torch.ldexp(torch.ldexp(safe_values, first), shift - first)
+        # Each scaled term is < 1; mean cannot overflow and the largest
+        # selected term is >= 1/2. No subnormal mean is formed here.
+        mean = scaled.mean()
+        wm, we = math.frexp(stored_weight)
+        restored = _restore_fp32_units(mean * wm, exponent + we)
+        value = torch.where(active, restored, live)
+    if torch.is_grad_enabled() and live.requires_grad:
+        value = _RecoveredLossValue.apply(live, value)
+    return ordinary.detach(), value
 
 
 def _eos_tail_value(mantissa, exponent, weight):
@@ -853,7 +902,7 @@ def _balanced_eos_values(logits: torch.Tensor, weight: float = 1.0):
             value = torch.where(weighted_risk,
                                 _eos_tail_value(mantissa, exponent, weight), live)
     if torch.is_grad_enabled() and live.requires_grad:
-        value = _BalancedEOSValue.apply(live, value)
+        value = _RecoveredLossValue.apply(live, value)
     return metric, value
 
 
@@ -935,10 +984,10 @@ def sample_training_loss(model, points: torch.Tensor, point_mask: torch.Tensor,
                                     pair_chunk=pair_chunk)
         with phase("train.loss_reduce"):
             terms = match.terms
-            plate_loss = _mean_nonnegative(terms.total, 0)
+            plate_loss, weighted_plate = _weighted_plate_values(terms.total, lambda_plate)
             logits = _eos_vector(eos_logits)
             eos_loss, weighted_eos = _balanced_eos_values(logits, lambda_eos)
-            loss = lambda_plate * plate_loss + weighted_eos
+            loss = weighted_plate + weighted_eos
             if not bool(torch.isfinite(loss).item()):
                 raise FloatingPointError("non-finite training loss")
             if not loss.requires_grad:

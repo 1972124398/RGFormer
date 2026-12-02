@@ -804,3 +804,9 @@ py -3.11 diagnose.py infer --checkpoint model.pt --input scan.txt --timeout-seco
 - Linux CPU 新增2项通过；完整 `tests.set_supervision` 41项（40通过、1目标 CUDA BF16 跳过、0失败/错误，12.777秒）。目标 Windows/Python3.11/CUDA BF16 统一执行 `py -3.11 -m unittest -v tests.set_supervision tests.training_engine`，重点 `test_balanced_eos_joint_tail_and_stage_weight`、`test_real_weighted_eos_tail_reaches_training_loss` 及既有真实 CUDA BF16；后一新增测试的真实网络校准当前为 CPU FP32/BF16，目标设备需用实际 CUDA 存储 logits、正式训练 loss 与 VJP 作相同独立参考核对。
 - 检查 `frexp/ldexp/exp` 的目标设备、次正规及 FTZ 行为、极小 ADD/EOS 平衡组均值、有效阶段权重恢复、真零和非有限传播；仅全部有限负尾且原未加权/加权值处于风险带时恢复，不宣称全域正确舍入或已解决任意极小系数梯度、Plate loss、混合尺度/近中点问题。若原生后端冲刷，明确失败阶段，不伪造有限结果、不降正式精度。
 - 实测普通路径中性候选计算、局部指数归约/数值选择及真实长序列资源、日志语义（舍入后的未加权 metric 可能为0而真实加权项非零）、实际训练学习与正常 EOS。未测本轮开销，不承诺速度或学习收益。原 EC-01 至 EC-133 全部待验、完整 test_core/CLI、真实 TensorBoard/第三方 PLY、真实工业数据、默认容量及 P5 按 README §7 / DESIGN §11.2 集中实测，无需本轮用户单独验证。
+
+## EC-135 · 匹配后 Plate 均值与阶段权重范围保护
+
+- Linux CPU 新增两项通过；完整 `tests.set_supervision` 43项（42通过、1目标CUDA BF16跳过、0失败/错误）。目标 Windows/Python3.11/CUDA BF16 统一运行 `py -3.11 -m unittest -v tests.set_supervision tests.training_engine`，重点 `test_weighted_plate_mean_preserves_subnormal_matched_cost` 和 `test_real_weighted_plate_tail_reaches_training_loss`；后一项 CPU 两精度校准需在 CUDA 以同一 live/checkpoint 路径及实际存储代价扩展核对；首项已有 CUDA 条件分支。
+- 核对 FP32 次正规代价、`frexp/ldexp`、真实 FTZ、非有限传播、接近最近偶数舍入中点、混合尺度均值、真实有效阶段权重、原匹配与完整跨步 VJP。未加权 metric 可舍入为零而加权 loss 非零，不用 metric 重建已恢复的损失。仅恢复匹配后有限代价的次正规样本均值，不声称修复更早角点/厚度损失或全部次正规算术。
+- 实测非单位 Plate 权重多板样本的候选率、O(N) 设备工作区、前后向/重算、日志及默认容量资源。单位权重与单板原路径保持。本轮未测性能或真实学习。EC-01 至 EC-134 全部原有效待验、全量 test_core/CLI、真实 TensorBoard/第三方 PLY、Windows/CUDA、工业数据、正常 EOS、P5 与默认容量按 README §7 / DESIGN §11.2 集中完成，无需本轮单独验证。

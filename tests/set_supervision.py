@@ -17,7 +17,8 @@ from rgformer.geometry import Plate, parameterize_plate, take_plates
 from rgformer.losses import (balanced_eos_bce, match_plate_set, matched_plate_cost,
                              matched_plate_terms, plate_cost_matrix,
                              sample_training_loss, _rho, _mean_nonnegative,
-                             _weighted_thickness_rho, _balanced_eos_values)
+                             _weighted_thickness_rho, _balanced_eos_values,
+                             _weighted_plate_values)
 from rgformer.model import RGFormer
 from rgformer.training import backward_training_sample
 
@@ -1438,6 +1439,86 @@ class TestPlateSetMath(unittest.TestCase):
         gb, = torch.autograd.grad(b.terms.total.mean(),p.center)
         torch.testing.assert_close(ga,gb)
 
+    def test_weighted_plate_mean_preserves_subnormal_matched_cost(self):
+        # Real D4/Hungarian: one translated plate costs exactly one
+        # subnormal FP32 unit; the other is an exact match. The old
+        # mean rounds to zero before the stage coefficient is applied.
+        unit = 2.0 ** -149
+        beta = .01
+        weight = 2.0 ** 100
+        shift = (2.0 * beta * unit) ** .5
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for device in devices:
+            with self.subTest(device=device):
+                p = axis_plates([0., 1.], H0).to(device)
+                centers = p.center.detach().clone().requires_grad_()
+                p = Plate(centers, p.rotation, p.extent, p.thickness)
+                ref_center = centers.detach().clone()
+                ref_center[0, 2] = shift
+                target = Plate(ref_center, p.rotation, p.extent, p.thickness)
+                match = match_plate_set(p, target, beta, H0, 0.)
+                self.assertEqual(match.col_indices.tolist(), [0, 1])
+                costs = match.terms.total
+                self.assertEqual(costs.detach().view(torch.int32).tolist(), [1, 0])
+                old = _mean_nonnegative(costs, 0) * weight
+                metric, value = _weighted_plate_values(costs, weight)
+                expected = (costs.detach().double().mean() * weight).float()
+                self.assertEqual(metric.item(), 0.)
+                self.assertFalse(metric.requires_grad)
+                self.assertEqual(old.item(), 0.)
+                self.assertGreater(expected.item(), 0.)
+                torch.testing.assert_close(value, expected, rtol=0., atol=0.)
+                old_grad, = torch.autograd.grad(old, centers, retain_graph=True)
+                actual_grad, = torch.autograd.grad(value, centers)
+                torch.testing.assert_close(actual_grad, old_grad, rtol=0., atol=0.)
+                expected_z = -float(ref_center[0, 2]) / float(
+                    torch.tensor(beta)) * weight / 2.
+                torch.testing.assert_close(actual_grad[0, 2],
+                    actual_grad.new_tensor(expected_z), rtol=3e-6, atol=0.)
+                self.assertTrue(torch.isfinite(actual_grad).all())
+
+        # A mixed row can contain normal FP32 costs even though its
+        # sample mean is subnormal. Test independently from geometry,
+        # using the exact stored inputs and coefficients in binary64.
+        tiny = torch.finfo(torch.float32).tiny
+        cases = [
+            ([unit, 0., 0.], 2. ** 80, True),
+            ([3 * unit, unit, 0., 0.], 2. ** 90, True),
+            ([tiny, 0., 0., 0.], 2. ** 80, True),
+            ([3 * unit, 0.], 2. ** 100, True),
+            ([3 * unit, 0.], .4, True),
+            ([tiny, tiny, 0.], 3., True),
+            ([unit, 0.], 1., False),
+            ([unit], 2. ** 100, False),
+            ([0., 0.], 2. ** 100, False),
+            ([.03125, .0625, .125], 1.7, False),
+            ([torch.finfo(torch.float32).max, 0.], .5, False),
+        ]
+        for items, w, active in cases:
+            with self.subTest(items=items, weight=w):
+                costs = torch.tensor(items, requires_grad=True)
+                base = _mean_nonnegative(costs, 0)
+                old = base * w
+                metric, value = _weighted_plate_values(costs, w)
+                torch.testing.assert_close(metric, base.detach(), rtol=0., atol=0.)
+                ref = (costs.detach().double().mean()
+                       * torch.tensor(w).double()).float() if active else old.detach()
+                torch.testing.assert_close(value, ref, rtol=3e-7, atol=0.)
+                with torch.no_grad():
+                    other_metric, other_value = _weighted_plate_values(costs, w)
+                torch.testing.assert_close(other_value, value.detach(), rtol=0., atol=0.)
+                self.assertFalse(other_metric.requires_grad)
+                self.assertFalse(other_value.requires_grad)
+                g = torch.tensor(-.75)
+                a, = torch.autograd.grad(value, costs, g)
+                b, = torch.autograd.grad(old, costs, g)
+                torch.testing.assert_close(a, b, rtol=0., atol=0.)
+        for invalid in (float("inf"), float("nan")):
+            costs = torch.tensor([invalid, 0.])
+            metric, value = _weighted_plate_values(costs, 2.)
+            self.assertFalse(torch.isfinite(metric))
+            self.assertFalse(torch.isfinite(value))
+
     def test_balanced_eos_joint_tail_and_stage_weight(self):
         from torch.utils.checkpoint import checkpoint
 
@@ -1703,6 +1784,98 @@ class TestRealSampleSupervision(unittest.TestCase):
         u = m.structure_encoder.layers[-1].reference_update.last.weight
         self.assertIsNotNone(u.grad)
         self.assertGreater(u.grad.abs().sum().item(),0.)
+
+    def test_real_weighted_plate_tail_reaches_training_loss(self):
+        # Actual two-plate RGFormer and actual resolved stage coefficient.
+        # Create a deterministic near-exact synthetic reference from its
+        # own predicted geometry, with one controlled tiny translation.
+        # No production path is replaced; this is a precision diagnostic,
+        # not an industrial object or evidence of learning quality.
+        from rgformer.geometry import stack_plates
+        cfg = load_training_config(ROOT / "configs/smoke.yaml")
+        weight = 2.0 ** 100
+        cfg["train"]["stages"][0]["train"] = {
+            "loss_scale": {"plate": weight / cfg["loss"]["plate"],
+                           "eos": 1e-30 / cfg["loss"]["eos"]}}
+        effective = resolve_stages(cfg)[0].effective_loss
+        self.assertEqual(effective["plate"], weight)
+        beta = effective["smooth_l1_beta"]
+        shift = (2. * float(torch.tensor(beta)) * 2. ** -149) ** .5
+        seed = derive_seed(cfg["train"]["seed"], "space_sampling")
+        with SnapshotIndex(cfg["data"]["database"]) as index:
+            h0 = index.metadata.thickness_scale(cfg["geometry"]["size_floor_normalized"])
+            sample = PlateDataset(index, cfg["data"]["num_points"],
+                cfg["data"]["sampling"]["grid_resolution"], seed)[1]
+        points, mask = sample["points"][None], sample["point_mask"][None]
+        for amp, cp in (("fp32", False), ("bf16", True)):
+            with self.subTest(amp=amp, checkpoint=cp):
+                torch.manual_seed(135)
+                model = RGFormer(cfg["model"], cfg["geometry"]).train()
+                model.initialize_for_training(h0)
+                model.set_runtime(sampling_seed=seed,
+                    grid_resolution=cfg["data"]["sampling"]["grid_resolution"],
+                    compute=cfg["compute"],
+                    checkpoint=dict.fromkeys(("encoder", "structure", "decoder"), cp))
+                last = model.prediction_heads.center.last
+                with torch.no_grad():
+                    # Exactly zero centers allow a representable tiny
+                    # reference offset without loss on assignment.
+                    last.weight.zero_()
+                    last.bias.zero_()
+                # A no-grad calibration can use different native kernels.
+                # Build the reference on the same live, checkpoint-enabled
+                # execution path, then detach and release its whole graph.
+                rng = torch.random.get_rng_state()
+                with torch.autocast("cpu", dtype=torch.bfloat16, enabled=amp == "bf16"):
+                    memory = model.encode(points, mask)
+                    state = model.init_decode_state(memory)
+                    prev = None
+                    plates = []
+                    for _ in range(2):
+                        out, state = model.decode_step(memory, state, prev_plate=prev)
+                        prev = out.plate
+                        plates.append(Plate(*(v.detach() for v in prev.as_dict().values())))
+                del memory, state, out, prev
+                with torch.no_grad():
+                    baseline = stack_plates(plates)
+                    target_center = baseline.center.clone()
+                    target_center[0, 2] = shift
+                    target = Plate(target_center, baseline.rotation,
+                                   baseline.extent, baseline.thickness)
+                    match = match_plate_set(baseline, target, beta, h0,
+                                            effective["thickness_weight"])
+                    costs = match.terms.total
+                    self.assertEqual(sorted(costs.view(torch.int32).tolist()), [0, 1])
+                    expected_plate = (costs.double().mean() * weight).float()
+                torch.random.set_rng_state(rng)
+                seen = []
+                def capture(_module, _args, output):
+                    output.plate.center.retain_grad()
+                    seen.append(output.plate.center)
+                handle = model.prediction_heads.register_forward_hook(capture)
+                try:
+                    result = sample_training_loss(model, points, mask, target,
+                        amp=amp, h0=h0, effective_loss=effective)
+                    self.assertEqual(len(seen), 3)
+                    self.assertEqual(result.metrics["loss_plate"].item(), 0.)
+                    eos = result.metrics["loss_eos"] * effective["eos"]
+                    self.assertGreater(expected_plate.item(), 0.)
+                    torch.testing.assert_close(result.loss, expected_plate + eos,
+                                               rtol=3e-7, atol=0.)
+                    result.loss.backward()
+                    self.assertTrue(torch.isfinite(last.bias.grad).all())
+                    self.assertTrue(torch.isfinite(last.weight.grad).all())
+                    self.assertGreater(last.bias.grad.abs().max().item(), 0.)
+                    expected_z = -float(target_center[0, 2]) / float(
+                        torch.tensor(beta)) * weight / 2.
+                    torch.testing.assert_close(last.bias.grad[2],
+                        last.bias.grad.new_tensor(expected_z), rtol=5e-6, atol=0.)
+                    self.assertIsNotNone(seen[0].grad)
+                    self.assertIsNotNone(seen[1].grad)
+                    self.assertTrue(torch.isfinite(seen[0].grad).all())
+                    self.assertTrue(torch.isfinite(seen[1].grad).all())
+                finally:
+                    handle.remove()
 
     def test_real_weighted_eos_tail_reaches_training_loss(self):
         # Use the actual model and actual two-plate fixture. Calibrate only

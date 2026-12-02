@@ -1,6 +1,33 @@
-# RGFormer 施工证据 · v4.1.134 / EC-134
+# RGFormer 施工证据 · v4.1.135 / EC-135
 
-本文件集中记录当前施工证据与关键历史实测。EC-134 的生产实现与实际 CPU 证据如下；EC-133 及之前的历史证据原样保留。
+本文件集中记录当前施工证据与关键历史实测。EC-135 的生产实现与实际 CPU 证据如下；EC-134 及之前的历史证据原样保留。
+
+## EC-135 · 匹配后 Plate 均值与阶段权重范围保护
+
+**状态：** 正式生产源码完成，直接相关 CPU 功能测试通过。自主选题依据 DESIGN §5.3、§6.1、§8.3 的无序匹配、样本均值、阶段加权两项监督及 FP32 路径。输入 Git HEAD `1f2a9ce4542fc0c4adfc6e554584ca62460dfb3d`。
+
+### 真实缺陷与生产实现
+
+- 实际 D4/Hungarian 两板算例：第一块中心法向偏移约5.2939559203393774e-24，beta=.01，第二块完全重合，禁用厚度项。实际匹配代价的 FP32 位模式 [1,0]。旧 `_mean_nonnegative(costs,0)*2**100` 将半个最小次正规单位提前舍入为0；独立 binary64 按实际存储代价先均值再乘权重的参考为8.881784197001252e-16。旧中心 z 梯度为-335544320，前向丢失目标贡献而 VJP 非零。
+- `rgformer/losses.py` 新增 `_weighted_plate_values`：保留 `_mean_nonnegative` 日志与原 live 加权图；对多板、非单位实际 FP32 权重、有限正峰值且原均值低于 FP32 最低正规值的候选，以峰值 `frexp` 二进制指数建立工作单位。两段正常范围 `ldexp` 缩放匹配代价，归约非负均值，合并权重尾数/指数，再复用原厚度恢复原语 `_restore_fp32_units`。单板、单位权重、正常均值、真零及非有限值保留原路径。恢复计算在 no_grad、当前设备 FP32，候选判断不新增主机同步。
+- 原 EOS 数值选择 Function 更名为共用 `_RecoveredLossValue`，VJP 不变；`sample_training_loss` 实际总损失使用 recovered weighted Plate + weighted EOS。日志 `loss_plate` 仍是原舍入的未加权均值，可为0而实际加权贡献非零。匹配矩阵、配对代价、D4、梯度公式、两项监督和阶段配置语义保持；旧/新中心 VJP 逐位一致。
+- 不恢复角点、厚度、单板代价或匹配中已丢失的信息，不宣称任意舍入中点正确舍入、目标设备 FTZ 或上游极小梯度已解决。不新增持久状态、模型参数或依赖，正式与 smoke YAML 不变。
+
+### 实际功能证据
+
+Linux CPU / Python 3.13.5 / PyTorch 2.10.0+cpu，CUDA unavailable，Torch CPU 线程2。最终定向两项通过（2.680秒）。完整 `tests.set_supervision` 43项：42通过、1目标 CUDA BF16 跳过、0失败/错误（11.067秒）。
+
+```text
+tests.set_supervision.TestPlateSetMath.test_weighted_plate_mean_preserves_subnormal_matched_cost
+tests.set_supervision.TestRealSampleSupervision.test_real_weighted_plate_tail_reaches_training_loss
+tests.set_supervision
+```
+
+实际匹配、三/四板混合正常与次正规代价、非单位系数小于1和大于1、单位权重、单板、真零、普通/宽值、非有限传播、无梯度值与旧 live VJP 均核对。实际双板 RGFormer 使用包内点云、阶段解析器、完整 N+1 自身预测/匹配/两项监督，在 FP32 及 CPU BF16 非重入 checkpoint 下由实时训练路径的几何输出构造极小偏移参考，核对总损失、中心输出与最终线性层反向。首次新测试以 no_grad 校准，原生路径与 live 训练出现舍入差异而失败；修正为同一 live/checkpoint 前向、分离目标、释放校准图及恢复 RNG，最终两项与完整模块通过，未修改生产网络以使测试通过。人为近精确参考是精度诊断，不是实际工业学习证据。子进程有无关 spreadsheet runtime startup 警告；最终 unittest 退出0，工程不依赖该运行时。
+
+### 边界与累计待验
+
+仅未加权次正规均值候选，采用有界 FP32 尾数/指数而非精确有理归约；近舍入中点、CUDA/FTZ、已舍入代价及其源、普通和超范围乘积、真实训练资源仍有原边界。非单位权重且多板时增加设备内 O(N) 候选扫描及局部工作单位计算；单位权重（默认）和单板保持原快速路径。未测性能，不承诺加速、显存或学习改善。未重跑全量 test_core、完整 training_engine、完整 CLI、实际训练或 Windows/CUDA。原 EC-01 至 EC-134 的全部有效待验、P5 与历史 v4.1.111 学习证据保留。
 
 ## EC-134 · 平衡 EOS BCE 极小组归约与阶段权重范围保护
 
