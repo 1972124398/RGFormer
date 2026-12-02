@@ -406,6 +406,134 @@ class TestSampling(unittest.TestCase):
         torch.testing.assert_close(b.points[0],out.points)
 
 
+    def test_over_capacity_selects_only_needed_grid_runs(self):
+        # Default grid and network input capacity; two actual records per
+        # occupied grid, in arbitrary source order. The first record is
+        # precisely at its grid center, so the independent expected
+        # representative and source identity need no distance routine.
+        grid = torch.cartesian_prod(torch.arange(-16, 16), torch.arange(-16, 16),
+                                    torch.arange(-16, 16))
+        centers = (grid.float() + .5) / 16
+        far = centers + torch.tensor([1/128, -1/64, 1/128])
+        cloud = torch.stack((centers, far), dim=1).reshape(-1, 3)
+        permutation = torch.randperm(len(cloud), generator=torch.Generator().manual_seed(9501))
+        inverse = torch.argsort(permutation)
+        cloud = cloud[permutation]
+        cloud = torch.cat((cloud, torch.full((1, 3), float("nan"))))
+        mask = torch.ones(len(cloud), dtype=torch.bool)
+        mask[-1] = False
+        capacity, seed = 8192, 9502
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for device in devices:
+            with self.subTest(device=device):
+                x, m = cloud.to(device), mask.to(device)
+                selected = torch.randperm(len(grid),
+                    generator=torch.Generator(device=device).manual_seed(seed),
+                    device=device)[:capacity].sort().values.cpu()
+                expected = inverse[2*selected]
+                # Record the actual geometry work, not a simulated
+                # representative. It must receive only these whole runs.
+                with patch.object(data, "_grid_representatives",
+                                  wraps=data._grid_representatives) as refined:
+                    result = data.spatial_sample(x, capacity, 32, seed, m)
+                refined.assert_called_once()
+                points, grid_centers, groups, count = refined.call_args.args
+                self.assertEqual((len(points), count), (2*capacity, capacity))
+                torch.testing.assert_close(grid_centers.cpu(),
+                                           centers[selected].repeat_interleave(2, dim=0),
+                                           rtol=0, atol=0)
+                self.assertTrue(torch.equal(groups.cpu(),
+                                            torch.arange(capacity).repeat_interleave(2)))
+                self.assertTrue(torch.equal(result.indices.cpu(), expected))
+                torch.testing.assert_close(result.points.cpu(), centers[selected],
+                                           rtol=0, atol=0)
+                self.assertTrue(result.mask.all().item())
+
+    def test_over_capacity_compaction_preserves_ties_duplicates_and_singletons(self):
+        # Irregular grid-run lengths, some near ties and exact duplicates.
+        # Select grid ordinals from the same independent device RNG; use
+        # Python stable grouping and binary64 distances as the reference.
+        centers = (torch.arange(-8, 8).float() + .5) / 16
+        cloud = []
+        for i, cx in enumerate(centers.tolist()):
+            c = torch.tensor([cx, .03125, .03125])
+            a = c + torch.tensor([-.015625, .0078125, .00390625])
+            b = c + torch.tensor([.0078125, -.015625, .00390625])
+            # In some runs, choose the nearer point at a one-ULP
+            # difference, even if the ordinary square sum ties.
+            near = c + torch.tensor([-.00390625, -.015625, -.0078125])
+            closer = near.clone()
+            closer[0] = torch.nextafter(near[0], c[0])
+            variants = ([c] if i % 4 == 0 else
+                        [a, b, a] if i % 4 == 1 else
+                        [near, closer, near] if i % 4 == 2 else
+                        [a, b, c, c])
+            cloud.extend(variants)
+        x = torch.stack(cloud)
+        permutation = torch.randperm(len(x), generator=torch.Generator().manual_seed(9503))
+        x = x[permutation]
+        keys = [tuple(np.floor(v*32/2).astype(np.int64)) for v in x.numpy()]
+        order = sorted(range(len(x)), key=lambda i: (keys[i], tuple(x[i].tolist()), i))
+        groups = {}
+        for i in order:
+            groups.setdefault(keys[i], []).append(i)
+        reps = [min(group, key=lambda i: float(
+                ((x[i].double()-torch.tensor((np.asarray(key)+.5)/16,
+                                              dtype=torch.float64))**2).sum()))
+                for key, group in groups.items()]
+        # Compare all branches, including exact capacity, random fill,
+        # all-valid retention and padding. Preserve source identity and
+        # model RNG; selected run refinement can cross chunk boundaries.
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            xx = x.to(device)
+            rng_before = (torch.get_rng_state().clone(),
+                          torch.cuda.get_rng_state() if device == "cuda" else None)
+            with patch.object(data, "_GRID_REFINEMENT_CHUNK", 1):
+                for cap in (1, 5, 15, 16, 17, len(x)-1, len(x), len(x)+2):
+                    for seed in (0, 9504):
+                        with self.subTest(device=device, cap=cap, seed=seed):
+                            gen = torch.Generator(device=device).manual_seed(seed)
+                            if len(order) <= cap:
+                                expected = order
+                            elif len(reps) > cap:
+                                draws = torch.randperm(len(reps), generator=gen,
+                                                       device=device)[:cap].cpu().tolist()
+                                chosen = {reps[j] for j in draws}
+                                expected = [i for i in order if i in chosen]
+                            else:
+                                rest = [i for i in order if i not in reps]
+                                draws = torch.randperm(len(rest), generator=gen,
+                                                       device=device)[:cap-len(reps)].cpu().tolist()
+                                chosen = set(reps) | {rest[j] for j in draws}
+                                expected = [i for i in order if i in chosen]
+                            result = data.spatial_sample(xx, cap, 32, seed)
+                            self.assertEqual(result.indices[result.mask].cpu().tolist(), expected)
+                            torch.testing.assert_close(result.points[result.mask].cpu(),
+                                                       x[expected], atol=0, rtol=0)
+                            self.assertTrue((result.indices[~result.mask] == 0).all().item())
+                            self.assertTrue((result.points[~result.mask] == 0).all().item())
+            # All occupied cells are singletons: do not compute a distance.
+            singletons = torch.stack((centers, torch.zeros_like(centers),
+                                      torch.zeros_like(centers)), dim=-1).to(device)
+            cap, seed = 5, 9505
+            chosen = torch.randperm(len(singletons),
+                generator=torch.Generator(device=device).manual_seed(seed),
+                device=device)[:cap].sort().values
+            with patch.object(data, "_grid_representatives",
+                              side_effect=AssertionError("singleton distance is unnecessary")):
+                result = data.spatial_sample(singletons, cap, 32, seed)
+                self.assertTrue(torch.equal(result.indices, chosen))
+                # Only the drawn cells are singletons; other cells contain
+                # extra records. Their geometry still must not be evaluated.
+                extra_mask = torch.ones(len(singletons), dtype=torch.bool, device=device)
+                extra_mask[chosen] = False
+                mixed = torch.cat((singletons, singletons[extra_mask]))
+                result = data.spatial_sample(mixed, cap, 32, seed)
+                self.assertTrue(torch.equal(result.indices, chosen))
+            self.assertTrue(torch.equal(rng_before[0], torch.get_rng_state()))
+            if device == "cuda":
+                self.assertTrue(torch.equal(rng_before[1], torch.cuda.get_rng_state()))
+
     def test_near_grid_center_distance_ordering(self):
         # Ordinary coordinates, default grid resolution. Test both false
         # ties and actual reversal of unequal rounded squared distances.

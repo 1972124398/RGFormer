@@ -1,6 +1,6 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.94 / EC-94。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.95 / EC-95。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
@@ -557,3 +557,9 @@ py -3.11 diagnose.py infer --checkpoint model.pt --input scan.txt --timeout-seco
 - 目标 Windows/Python 3.11/PyTorch 2.10.0 cu128/RTX 50：运行 `tests.generation`、`tests.fixed_evaluation`、`tests.inference_exports`、`tests.checkpoint_files`、`tests.performance_diagnostics` 与 `tests.full_workflow`，最终统一执行正式 `test_core`。重点检查真实 CUDA FP32/BF16 的 EOS logit 优先读取、27项几何合并阻塞读回、所有原始/参数化几何的有限性检测、15项独立 CPU 快照的逐位一致性/非连续布局、真实 GPU 历史候选不改变、连续 ADD 与部分结果、超时/取消/资源/不可恢复错误。在真实设备检查 D2H 及异步错误传播，确认 EOS 不访问未采用几何、CUDA stream 同步边界合法、取消/超时发生于传输或 CPU 检查/快照时不接受未完成候选。现有 CPU 真实模型与控制流专项通过；无目标 CUDA。
 - 使用 `diagnose.py infer` 和真实固定评价测量长序列的解码、逐步阻塞传输、主机检查与快照构造、实际端到端耗时、显存及 CPU 输出存储。EC-94 从原有 logit、GPU 几何有限标量和四个参数 D2H 的显式同步边界改为 logit 和单次合并 D2H（ADD 两次显式读回边界，EOS 仍仅 logit），但新增小型 CUDA 打包操作及 CPU 复制；实际设备 kernel/transfer/sync 次数、物理带宽及净收益依实测，不等同于边界数量。`infer.snapshot_sync` 现涵盖合并打包/读回，`infer.geometry_sync` 现仅 CPU 检查，`infer.snapshot_commit` 为独立快照；旧同名区间工作内容不同。CPU profiler 对同一真实模型输出的 32 次后处理只证明实际算子调用计数变化，不代表 CUDA 实测或端到端提速。
 - 新旧的真实网络 FP32 几何与动作阈值不变。合并传输在 ADD 前检查元数据，异常形状/dtype/device 属内部接口错误；正常 EOS 不检查候选。每个已接受快照独立拥有 15 个 FP32 参数的 CPU 存储，同一快照的四个字段为互不重叠的视图，不保留原始12项/临时缓冲；原始 GPU plate 仍作为下一步历史。CPU 有限检查在传输后完成；运行保护在完整检查后及最终提交前复查，不承诺预占正在执行的 CUDA kernel 或完全一致的墙钟停止位置。此前各轮待验项目、目标资源及真实学习/正常 EOS 全部保留。
+
+## EC-95 · 容量感知空间均衡采样
+
+- 目标 Windows/Python 3.11/PyTorch 2.10.0 cu128/RTX 50：统一执行 `tests.foundation_data.TestSampling`（包含新增 `test_over_capacity_selects_only_needed_grid_runs`、`test_over_capacity_compaction_preserves_ties_duplicates_and_singletons`），及相关编码、双记忆、监督/训练和生成/评价模块，最终执行正式 `test_core`。检查 CUDA 同设备局部 Generator 的固定抽样、全网格/所选网格单点快速路径、不规则连续点段、近距离精算、真实重复记录及源索引、随机补足、非有限 padding 隔离和模型随机源不消费；不可要求 CPU 与 CUDA 随机排列跨设备逐位一致。
+- 使用原诊断入口在实际扫描规模与正式容量下测量 CPU worker 读取/采样等待、GPU 层级锚点选择及显存。EC-95 仍对全部有效点进行网格键与稳定排序；仅在网格过容量时避免未抽中网格的代表点距离和精算。`nonzero`/`repeat_interleave` 的动态形状、所选点段及索引可能带来额外设备同步或工作区，不能从 CPU 合成扫描推断目标 GPU 速度。CPU 计时为同输入新旧代码的交替七次中位数；不包括 TXT/JSON 读入、完整编码、DataLoader 预取或正式训练。网格不足容量仍需要全部代表点和补足人口；小容量或集中分布不承诺净收益，个别早期重复计时有噪声或变慢。
+- 不改正式模型、网格公式、FP32 最近点精算、稳定排序、局部随机源及数据身份；无新增缓存、数据库扫描、重抽、去重或过滤。真实大规模数据库、学习质量、正常 EOS 和全部既有目标环境待验仍保留。
