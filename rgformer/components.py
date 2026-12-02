@@ -16,7 +16,7 @@ from ._fp32_words import (_mantissa_product_parts, _two_sum, add_words, sum_word
                           _accumulate_fp32_products, _carry_product_digits,
                           _round_fp32_radix, _round_scaled_fp32_radix,
                           _accumulate_fp32_mean_terms, _round_fp32_mean_digits,
-                          _normalized_fp32_radix)
+                          _normalized_fp32_radix, _round_fp32_population_std)
 
 
 def fp32(x: torch.Tensor):
@@ -1277,7 +1277,86 @@ def _std_gradient_repairs(safe, mask, count, root_count, centered, length,
     return torch.cat(output_indices), torch.cat(output_values)
 
 
-def _scaled_token_moments(safe, mask, count):
+@torch.no_grad()
+def _repair_std_rows(result, safe, mask, length, first):
+    """Restore finite population std at the upper and tiny FP32 boundaries.
+
+    The native vector_norm, sqrt(count) and rescaling can round in
+    different directions. Even alternating +/-max finite may yield Inf;
+    a subnormal result at an exact midpoint can round to the odd word.
+    Recompute only selected finite rows from the original stored tokens.
+    A true nonfinite token is never interpreted as a finite significand.
+    """
+    info = torch.finfo(torch.float32)
+    upper = (result >= 2.**127) | ~torch.isfinite(result)
+    tiny = result <= 2 * info.tiny
+    bank = safe.transpose(-2, -1)
+    counts = mask.sum(dim=-1, dtype=torch.int64).clamp_min(1)
+    shape = bank.shape[:-1]
+    n_view = counts.reshape((counts.shape[0],) + (1,) * (len(shape) - 1))
+    # A finite singleton has exactly zero population variance. Keep
+    # nonfinite native results for separate filtering instead of silently
+    # replacing them with zero.
+    candidates = upper | (tiny & (n_view > 1))
+    selected = candidates.reshape(-1).nonzero(as_tuple=True)[0]
+    if selected.numel() == 0:
+        return result
+    width = bank.shape[-1]
+    # Bound both the gathered token terms and the integer row workspace.
+    row_chunk = max(1, min(_MEAN_REPAIR_ITEMS // width,
+                           _MEAN_REPAIR_ITEMS // 26))
+    for start in range(0, selected.numel(), row_chunk):
+        ix = torch.unravel_index(selected[start:start + row_chunk], shape)
+        # A zero native norm may be a true constant or a rounded/FTZ
+        # zero. Inspect stored token words only for those selected rows,
+        # in bounded blocks, rather than allocating a full-bank mask on
+        # every ordinary CA call. Treat signed zeros as equal.
+        active = upper[ix] | (length[ix] > 0)
+        check = (~active).nonzero(as_tuple=True)[0]
+        if check.numel():
+            check_ix = tuple(i[check] for i in ix)
+            batch = check_ix[0]
+            anchor = bank[check_ix + (first[batch, 0],)]
+            anchor = anchor.resolve_neg().contiguous().view(torch.int32)[:, None]
+            distinct = torch.zeros_like(check, dtype=torch.bool)
+            check_chunk = max(1, _MEAN_REPAIR_ITEMS // check.numel())
+            for k in range(0, width, check_chunk):
+                stop = min(k + check_chunk, width)
+                terms = bank[check_ix + (slice(k, stop),)]
+                bits = terms.resolve_neg().contiguous().view(torch.int32)
+                differs = ((bits != anchor) & (((bits | anchor) & 0x7fffffff) != 0)
+                           & mask[batch, k:stop])
+                distinct |= differs.any(-1)
+            active[check] = distinct
+        active_rows = active.nonzero(as_tuple=True)[0]
+        if active_rows.numel() == 0:
+            continue
+        ix = tuple(i[active_rows] for i in ix)
+        rows = ix[0].numel()
+        finite = torch.ones(rows, dtype=torch.bool, device=safe.device)
+        sums = torch.zeros((rows, 13), dtype=torch.int64, device=safe.device)
+        squares = torch.zeros((rows, 21), dtype=torch.int64, device=safe.device)
+        term_chunk = max(1, _MEAN_REPAIR_ITEMS // rows)
+        for k in range(0, width, term_chunk):
+            if k:
+                _carry_product_digits(sums)
+                _carry_product_digits(squares)
+            terms = bank[ix + (slice(k, min(k + term_chunk, width)),)]
+            good = torch.isfinite(terms)
+            finite &= good.all(-1)
+            terms = terms.masked_fill(~good, 0.)
+            _accumulate_fp32_mean_terms(sums, terms)
+            _accumulate_fp32_products(squares, terms, terms)
+        valid_rows = finite.nonzero(as_tuple=True)[0]
+        if valid_rows.numel() == 0:
+            continue
+        dest = tuple(i[valid_rows] for i in ix)
+        result[dest] = _round_fp32_population_std(
+            sums[valid_rows], squares[valid_rows], counts[dest[0]], result[dest])
+    return result
+
+
+def _scaled_token_moments(safe, mask, count, *, repair_std=True):
     """Original stable forward, plus bounded-direction inputs for the VJP."""
     scale = _reduction_scale(safe)
     scaled = safe / scale
@@ -1315,7 +1394,10 @@ def _scaled_token_moments(safe, mask, count):
     length = torch.linalg.vector_norm(centered, dim=-2)
     std = length / count.sqrt()
     units = scale.squeeze(-2)
-    return mean, std * units, centered, length, units
+    std = std * units
+    if repair_std:
+        std = _repair_std_rows(std, safe, mask, length, first)
+    return mean, std, centered, length, units
 
 
 class _PooledMeanStd(torch.autograd.Function):
@@ -1347,7 +1429,8 @@ class _PooledMeanStd(torch.autograd.Function):
                 # Saved forward intermediates have no autograd graph.
                 # Recompute only when constructing higher-order derivatives.
                 if torch.is_grad_enabled():
-                    _, _, centered, length, scale = _scaled_token_moments(safe, mask, count)
+                    _, _, centered, length, scale = _scaled_token_moments(
+                        safe, mask, count, repair_std=False)
                 zero = length == 0
                 direction = centered / length.masked_fill(zero, 1).unsqueeze(-2)
                 direction = direction.masked_fill(zero.unsqueeze(-2), 0)
@@ -1376,6 +1459,8 @@ def masked_mean_std(x: torch.Tensor, mask: torch.Tensor):
     by a real token only when every valid subtraction is exact. Broad
     or mixed-sign rows retain the original scaled coordinates. Backward uses the
     homogeneous population-moment derivatives in the original units.
+    Selected upper-range and tiny standard deviations use exact stored
+    variance midpoint comparisons; the ordinary vector_norm stays native.
     Near-mean std gradients recover the original stored centered numerator
     before applying the upstream in separate binary units. True nonfinite
     inputs retain the native path; FP32 norm and final-result limits apply.

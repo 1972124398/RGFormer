@@ -1,10 +1,10 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.195 / EC-195。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.197 / EC-197。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-本轮新增 EC-195 共享 FP32 均值池化宽指数残差与精确商恢复及相关专项，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
+本轮新增 EC-197 共享 FP32 总体标准差池化上端量程与次正规中点精确舍入及相关专项，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -1202,3 +1202,13 @@ py -3.11 diagnose.py infer --checkpoint model.pt --input scan.txt --timeout-seco
 - 正式容量测量候选 lane/row 比例、额外 mask/索引同步、21-limb 归约、正常尾数与指数算术、紧凑写回和实际 CUDA allocator 峰值/训练吞吐。
 - 适用边界：中心整数分子对实际存储 FP32 token 和 count 精确，之后的尾数乘除、sqrt(count) 和原 norm 仍为 FP32，不声明总体标准差或 VJP 全域正确舍入；原未选普通 lane、mean/std 合并梯度舍入、真实 count 转 FP32 之前的精度、前序 FTZ/投影丢失及后续 BF16 消费不在恢复承诺内。保留原 live 高阶导数图，不保证极端近均值方向的高阶数值准确或整网 forward AD。65536仅限制单次整数 term/lane 工作块，完整近均值 mask、行索引、紧凑值及结果 clone 另计；额外候选判断、nonzero 同步、21-limb 工作区及实机吞吐须测量，不承诺加速。Windows/CUDA BF16、FTZ、真实默认容量资源、真实工业数据学习、正常 EOS/P5、完整 test_core/CLI、TensorBoard、第三方 PLY 以及全部历史有效待验继续集中验收。
 - 不要求用户逐轮分散验证；并入最后统一验收。
+
+
+## EC-197 · 共享 FP32 总体标准差池化上端量程与次正规中点精确舍入
+
+- Linux / Python 3.13.5 / PyTorch 2.10.0+cpu；新增2项及前轮32项直接相关功能回归同次全部通过（34项，15.662秒，0失败、0错误、0跳过，退出码0）。CUDA 不可用。
+- 目标 Windows/Python3.11/CUDA BF16：移植并复跑 `tests.geometry_convolution.TestComponents.test_pooling_std_exact_upper_and_tiny_rounding`、`tests.geometry_convolution.TestComponents.test_mlp_ca_finite_upper_std_reaches_real_gate` 和原32项相关回归。按实际存储 token 与独立整数/Fraction 参考核对上端有限端点、正负次正规、中点和 sticky、实际有效 count、非连续/分组、真 NaN/Inf、mask、零方差、宽行分块及 fallback；验证 int64 scatter/carry/乘积/比较、FTZ 前后消费、原 norm 反向、真实 MLP CA 门控和 checkpoint/RNG。最大 FP32 本身不能有限转换为 BF16，目标 BF16 使用其可表示的上端输入。
+- 正式容量测量候选行比例、普通候选形成及 nonzero 同步、零 norm 候选检查、整数分块和近估计/全域搜索工作量、真实 allocator 峰值、吞吐和工业学习。不得将 CPU 定向结果视作实机验收。
+- 适用边界：仅对已选有限存储 token 的总体标准差前向保证精确 nearest-even 舍入，以真实有效 count 为分母；原未选普通行、EC-196 的 norm/尾数 VJP 及高阶方向、极端真实 count 的旧 FP32 反向计数、上游 FTZ/投影丢失和 BF16 后续消费不在该承诺内。13/21-limb 分块矩、24-limb 方差分子与26-limb比较空间、候选索引及额外整数平方/中点搜索开销须在目标 GPU 正式容量实测；65536约束工作块而非全局内存。目标 Windows/CUDA BF16、FTZ、实际默认容量资源/吞吐、真实工业学习、正常 EOS/P5、完整 test_core/CLI、TensorBoard、第三方 PLY 及全部历史有效待验集中验收。
+- 不要求用户逐轮分散验证，以上并入最终统一验收。EC-01 至 EC-196 全部历史有效待验保留。
+

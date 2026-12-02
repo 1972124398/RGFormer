@@ -321,6 +321,121 @@ def _round_fp32_mean_digits(digits, count):
             (negative.to(torch.int32) << 31)).view(torch.float32)
 
 
+
+def _unsigned_radix_product(left, right):
+    """Multiply two canonical nonnegative radix-2**30 integers per row.
+
+    Split every 60-bit limb product before accumulation. Even the largest
+    bank used by the moment repair has only 24 limbs, so the sum of the
+    split contributions is far below signed int64 capacity. Keep the
+    output's extra high limb for carries.
+    """
+    out = left.new_zeros((left.shape[0], left.shape[1] + right.shape[1]))
+    mask = (1 << 30) - 1
+    width = right.shape[1]
+    for i in range(left.shape[1]):
+        product = left[:, i:i + 1] * right
+        out[:, i:i + width].add_(product & mask)
+        out[:, i + 1:i + width + 1].add_(product >> 30)
+    _carry_product_digits(out)
+    return out
+
+
+def _std_above_midpoint(numerator, count_square, lower_bits):
+    """Compare exact variance with the square of a positive FP32 midpoint.
+
+    ``numerator`` is 4*(n*sum(x*x)-sum(x)**2) in integer units, where x
+    is measured in 2**-149. For float word b, the midpoint to b+1 is
+    (2*M+1)*2**(E-151), including zero, subnormals and binade boundaries.
+    Compare nonnegative integers, choosing the even word on exact ties.
+    """
+    radix_mask = (1 << 30) - 1
+    exponent = ((lower_bits >> 23) & 255).clamp_min(1)
+    significand = ((lower_bits & ((1 << 23) - 1))
+                   | (((lower_bits >> 23) != 0).to(torch.int64) << 23))
+    middle_square = (2 * significand + 1).square()
+    multiplier = torch.stack((middle_square & radix_mask, middle_square >> 30), -1)
+    # Only two limbs in the multiplier; the count square is shared across
+    # the midpoint comparisons. No floating sqrt or divide is involved.
+    rhs = _unsigned_radix_product(multiplier, count_square)
+    shift = 2 * (exponent - 1)
+    offset = (shift % 30)[:, None]
+    words = rhs << offset
+    index = (shift // 30)[:, None] + torch.arange(
+        rhs.shape[1], device=rhs.device, dtype=torch.int64)
+    threshold = torch.zeros_like(numerator)
+    threshold.scatter_add_(1, index, words & radix_mask)
+    threshold.scatter_add_(1, index + 1, words >> 30)
+    # The shifted low/high pieces occupy disjoint bit ranges. The highest
+    # differing canonical limb decides the unsigned integer comparison.
+    different = numerator != threshold
+    positions = torch.arange(numerator.shape[1], device=rhs.device, dtype=torch.int64)
+    highest = torch.where(different, positions, 0).amax(-1, keepdim=True)
+    a = numerator.gather(1, highest).squeeze(-1)
+    b = threshold.gather(1, highest).squeeze(-1)
+    return (a > b) | ((a == b) & ((lower_bits & 1) != 0))
+
+
+@torch.no_grad()
+def _round_fp32_population_std(sum_digits, square_digits, count, seed):
+    """Round selected finite stored-token population std to nearest-even.
+
+    The signed sum has unit 2**-174, its low 25 bits are zero; the square
+    sum has unit 2**-298. Recover both in units of the smallest FP32
+    subnormal and its square, respectively. With the actual int64 valid
+    count n, the exact variance is (n*Q-S*S)/n**2 * 2**-298.
+    A finite FP32 token has at most 277 bits in these units, and a legal
+    tensor axis at most 63 count bits; 24 limbs cover 4*(n*Q-S*S).
+    Use 26 limbs for midpoint scratch to allow the highest scatter
+    address even when the corresponding high pieces are zero.
+
+    Search adjacent FP32 words around the native norm estimate first;
+    the exact midpoint comparisons establish the bracket. Fall back to
+    the full finite positive word range if the estimate is farther away.
+    No approximation or upper-end clipping decides the returned word.
+    """
+    mask = (1 << 30) - 1
+    signed_sum, _ = _radix_magnitude(sum_digits)
+    # Remove the 25 extra low bits from the mean accumulator. A sum
+    # magnitude needs at most 340 bits, hence twelve radix limbs.
+    s = (signed_sum[:, :12] >> 25) | ((signed_sum[:, 1:13] & ((1 << 25) - 1)) << 5)
+    q, _ = _radix_magnitude(square_digits)
+    n = torch.stack((count & mask, (count >> 30) & mask, count >> 60), -1)
+    nq = _unsigned_radix_product(n, q)
+    ss = _unsigned_radix_product(s, s)
+    numerator = (nq - ss) * 4
+    _carry_product_digits(numerator)
+    numerator = torch.cat((numerator, numerator.new_zeros((count.numel(), 2))), -1)
+    count_square = _unsigned_radix_product(n, n)
+
+    max_word = 0x7f7fffff
+    estimate = (seed.resolve_neg().contiguous().view(torch.int32).to(torch.int64)
+                & 0x7fffffff).clamp_max(max_word)
+    lo = (estimate - 4).clamp_min(0)
+    hi = (estimate + 4).clamp_max(max_word)
+
+    def above(bits):
+        return _std_above_midpoint(numerator, count_square, bits)
+
+    bracketed = ((lo == 0) | above((lo - 1).clamp_min(0))) & (
+        (hi == max_word) | ~above(hi))
+    # The usual exceptional estimate is within a few ulps. Limit the
+    # cost to four binary decisions in that case; any unexpectedly
+    # inaccurate estimate gets a proven full-range bracket instead.
+    if bool(bracketed.all()):
+        steps = 4
+    else:
+        lo = torch.where(bracketed, lo, 0)
+        hi = torch.where(bracketed, hi, max_word)
+        steps = 31
+    for _ in range(steps):
+        mid = (lo + hi) >> 1
+        go_up = above(mid) & (lo < hi)
+        hi = torch.where(go_up, hi, mid)
+        lo = torch.where(go_up, mid + 1, lo)
+    return lo.to(torch.int32).view(torch.float32)
+
+
 @torch.no_grad()
 def _round_fp32_radix_divide_square(digits, denominator):
     """Round a signed 2**-298-unit sum divided by stored FP32 D squared.
