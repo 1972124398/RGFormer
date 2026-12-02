@@ -56,6 +56,15 @@ def rotation(a, b):
         [[cb, 0., sb], [0., 1., 0.], [-sb, 0., cb]])
 
 
+def near_orthogonal_frames(delta):
+    """Right-handed stored frames with a tiny, non-shared normal coupling."""
+    a = math.sqrt(.5)
+    source = np.array([[.5, -a, .5], [a, 0., -a], [.5, a, .5]])
+    target = np.column_stack(([a, 0., a], [delta*a, -1., -delta*a],
+                              [a, delta, -a]))
+    return source, target
+
+
 def scalar_reference(pred, ref, cfg):
     """Small literal §7 reference: loops over points and individual boards."""
     g = cfg["surface_grid_size"]
@@ -123,6 +132,81 @@ def scalar_volume(pred, ref, cfg):
 
 
 class TestSurfaceMetrics(unittest.TestCase):
+    def test_relative_rotation_cancellation_preserves_thin_axis_coupling(self):
+        from fractions import Fraction
+        from rgformer import metrics
+
+        # Exact sums of the *stored* coefficients, not a fitted rotation
+        # or a world-coordinate round trip.
+        def dot(u, v):
+            return float(sum(Fraction(float(x))*Fraction(float(y))
+                             for x, y in zip(u, v)))
+
+        for power in (-60, -450, -1000):
+            for sign in (-1., 1.):
+                S, T = near_orthogonal_frames(sign*2.**power)
+                # A D4-equivalent target: swap planar axes, reverse normal.
+                P = T[:, [1, 0, 2]].copy()
+                P[:, 2] *= -1.
+                targets = np.stack((T, P, S))
+                before = targets.copy()
+                actual = metrics._relative_frame(S, targets)
+                for i, frame in enumerate((T, P)):
+                    for source_axis in (0, 2):
+                        expected = dot(S[:, source_axis], frame[:, 2])
+                        self.assertNotEqual(expected, 0.)
+                        self.assertEqual(actual[i, source_axis, 2], expected)
+                    for target_axis in (0, 1):
+                        self.assertEqual(actual[i, 1, target_axis],
+                                         dot(S[:, 1], frame[:, target_axis]))
+                    # Ordinary large couplings must remain unchanged.
+                    ordinary = np.einsum("wi,wj->ij", S, frame)
+                    large = np.abs(ordinary) > 1.e-12
+                    np.testing.assert_array_equal(actual[i][large], ordinary[large])
+                # Shared-axis override is stronger than stored dot tails.
+                np.testing.assert_array_equal(actual[2], np.eye(3))
+                np.testing.assert_array_equal(targets, before)
+
+        # Individual products can round identically even when their
+        # mathematical difference is nonzero. These are stored sin/cos
+        # coefficients of two adjacent binary64 angles, sharing z exactly.
+        c, s = .9810389403319842, .1938107261022916
+        s2 = .19381072610229164
+        S2 = np.array([[c, -s, 0.], [s, c, 0.], [0., 0., 1.]])
+        T2 = np.array([[c, -s2, 0.], [s2, c, 0.], [0., 0., 1.]])
+        expected = dot(S2[:, 0], T2[:, 1])
+        self.assertNotEqual(expected, 0.)
+        actual = metrics._relative_frame(S2, T2[None])[0]
+        self.assertEqual(actual[0, 1], expected)
+        np.testing.assert_array_equal(actual[2], [0., 0., 1.])
+        np.testing.assert_array_equal(actual[:, 2], [0., 0., 1.])
+
+        # Real midplane points: x samples ±1 would all be reported
+        # within tolerance if the tiny normal coupling were erased.
+        for power in (-300, 0, 300):
+            unit = 2.**power
+            S, T = near_orthogonal_frames(2.**-60)
+            pred = geometry(board(sizes=(4*unit, 2.**-65*unit,
+                                         2.**-65*unit), rotation=S))
+            ref = geometry(board(sizes=(8*unit, 8*unit, 2.**-64*unit),
+                                 rotation=T))
+            cfg = rules(surface_grid_size=2, surface_tolerance_ratio=2.**-68)
+            src, dst = map(metrics._PlateSet.read, (pred, ref))
+            normal_x = dot(S[:, 0], T[:, 2])
+            normal_y = dot(S[:, 1], T[:, 2])
+            expected_mean = math.fsum(abs(x*unit*normal_x + y*unit*normal_y)
+                                      for x in (-1., 1.)
+                                      for y in (-2.**-67, 2.**-67))/4
+            for chunks in (SMALL, GeometryChunks()):
+                coverage, distance = metrics._surface_direction(
+                    src, dst, g=2, epsilon=2.**-65*unit, chunks=chunks)
+                self.assertEqual(coverage, 0.)
+                self.assertAlmostEqual(math.ldexp(*distance)/expected_mean, 1.,
+                                       places=14)
+                got = evaluate_geometry(pred, ref, cfg, chunks=chunks)
+                self.assertEqual((got["C"], got["Q"], got["F"]), (0., 0., 0.))
+                self.assertEqual(got["geometry_status"], "scored")
+
     def test_all_bundled_analytic_cases(self):
         cases = json.loads((GEOM/"cases.json").read_text(encoding="utf-8"))
         cfg = rules(volume_iou=True, surface_tolerance_ratio=cases["surface_tolerance_ratio"])
@@ -1048,6 +1132,56 @@ class TestSurfaceMetrics(unittest.TestCase):
 
 
 class TestVolumeMetrics(unittest.TestCase):
+    def test_relative_rotation_cancellation_preserves_material_first_cover(self):
+        from fractions import Fraction
+        import hashlib
+        from rgformer import metrics
+
+        S, T = near_orthogonal_frames(2.**-60)
+        sizes = ((4., 2.**-65, 2.**-65), (8., 8., 2.**-64))
+        pred, ref = (geometry(board(sizes=size, rotation=frame))
+                     for size, frame in zip(sizes, (S, T)))
+        cfg = rules(volume_iou=True, volume_samples_per_plate=513,
+                    surface_grid_size=2, surface_tolerance_ratio=2.**-68)
+
+        def membership(points, source, target, target_sizes):
+            # Independent exact rational transform of the stored frames
+            # and actual binary64 PCG64 source-local samples.
+            coeff = [[sum(Fraction(float(source[k, i])) *
+                          Fraction(float(target[k, j])) for k in range(3))
+                      for i in range(3)] for j in range(3)]
+            half = [Fraction(v)/2 for v in target_sizes]
+            return np.array([all(abs(sum(Fraction(float(p[i]))*col[i]
+                                         for i in range(3))) <= limit
+                                 for col, limit in zip(coeff, half))
+                             for p in points], dtype=bool)
+
+        digest = hashlib.sha256(f'{cfg["seed"]}:eval_integral'.encode()).digest()
+        seed = int.from_bytes(digest[:8], "little") & ((1 << 63)-1)
+        rng = np.random.Generator(np.random.PCG64(seed))
+        K = cfg["volume_samples_per_plate"]
+        points = [(rng.random((K, 3))-.5)*np.asarray(size) for size in sizes]
+        included = membership(points[0], S, T, sizes[1])
+        reverse = membership(points[1], T, S, sizes[0])
+        hits = int(included.sum())
+        self.assertTrue(0 < hits < K)
+        self.assertFalse(reverse.any())
+        volume = [math.prod(size) for size in sizes]
+        expected = (hits/K)*volume[0]/(volume[0]+volume[1])
+
+        centers = np.concatenate((pred["center"], ref["center"]))
+        rotations = np.stack((S, T))
+        half = np.array(sizes)*.5
+        for chunks in (GeometryChunks(points=37, plates=1, corners=2),
+                       GeometryChunks()):
+            member = metrics._MaterialMembership(
+                centers, rotations, half, 0, chunks.plates, None)
+            np.testing.assert_array_equal(member.uncovered(points[0], 1, 2),
+                                          points[0][~included])
+            got = evaluate_geometry(pred, ref, cfg, chunks=chunks)
+            self.assertEqual(got["geometry_status"], "scored")
+            self.assertAlmostEqual(got["volume_iou"]/expected, 1., places=14)
+
     def test_center_projection_cancellation_preserves_disjoint_thin_material(self):
         from rgformer import metrics
 

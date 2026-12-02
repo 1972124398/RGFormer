@@ -332,62 +332,21 @@ def _reference_diameter(ref: _PlateSet, chunk: int, cancelled=None) -> float:
     return diameter
 
 
-def _relative_frame(source_rotation, rotation):
-    """Source-local to target-local row-vector coefficients, R_s^T R_t.
+def _restore_dot_tails(ordinary, left, right):
+    """Recover small finite three-term dots of stored float64 operands.
 
-    Both inputs represent orthonormal frames under the geometry contract.
-    Exact shared (or opposite) stored axes have dot product +1 (or -1)
-    and are perpendicular to all other axes of either frame. Exploit that
-    identity, including signed axis permutations, without using a tolerance,
-    fitting/projecting rotations, or treating merely close axes as equal.
-    In particular, a generated FP32 rotation promoted to float64 must not
-    introduce spurious normal offsets when evaluated in its own frame.
+    Inputs are compact candidate arrays: one value and two length-three
+    vectors per candidate. Keep ordinary values for noncompeting terms
+    and uncertain range boundaries. The returned array is privately owned
+    by the caller (advanced indexing); neither operand is modified.
     """
-    relative = np.einsum("wi,bwj->bij", source_rotation, rotation)
-    source_axes = source_rotation.T[None, :, None, :]
-    target_axes = rotation.transpose(0, 2, 1)[:, None, :, :]
-    same = (source_axes == target_axes).all(axis=-1)
-    opposite = (source_axes == -target_axes).all(axis=-1)
-    matches = same | opposite
-    shared = matches.any(axis=1, keepdims=True) | matches.any(axis=2, keepdims=True)
-    exact = same.astype(np.float64) - opposite.astype(np.float64)
-    return np.where(shared, exact, relative)
-
-
-def _center_projection(delta, rotation):
-    """Project rounded center differences, retaining near-cancelling dot tails.
-
-    The ordinary einsum remains the answer outside the cancellation band.
-    In particular, a thin tilted board can have a real normal separation
-    even when the three rounded products sum to zero. Repair only signed
-    competing products, using float64 mantissa TwoProduct and fsum, not
-    a geometry tolerance or a change to the stored rotation.
-
-    Work is bounded by the current target block (three axes per target).
-    In a common binary unit the product error words cannot overflow.
-    Very widely separated exponents use physical-unit words instead, so
-    a tiny third term can survive exact cancellation of the leading pair.
-    This does not recover errors already made in the center subtraction,
-    nor promise correctly rounded dots at every subnormal/range boundary.
-    """
-    ordinary = np.einsum("bi,bij->bj", delta, rotation)
-    # A rotation coefficient has magnitude at most one (up to the
-    # existing rotation-input precision). This conservative band selects
-    # potential cancellation, not a zero-distance or equality threshold.
-    scale = np.abs(delta).max(axis=1, keepdims=True)
-    candidate = (np.isfinite(ordinary) & (scale > 0.)
-                 & (np.abs(ordinary) <= scale * (16. * np.finfo(np.float64).eps)))
-    rows, axes = np.nonzero(candidate)
-    if not len(rows):
-        return ordinary
-    left, right = delta[rows], rotation[rows, :, axes]
     active = (left != 0.) & (right != 0.)
     negative = np.signbit(left) ^ np.signbit(right)
     mixed = ((active & negative).any(axis=1)
              & (active & ~negative).any(axis=1))
     if not mixed.any():
         return ordinary
-    rows, axes = rows[mixed], axes[mixed]
+    indices = np.flatnonzero(mixed)
     left, right, active = left[mixed], right[mixed], active[mixed]
 
     # Split bounded mantissas rather than the physical values: Dekker's
@@ -426,7 +385,74 @@ def _center_projection(delta, rotation):
         except (OverflowError, ValueError):
             continue
         if math.isfinite(value):
-            ordinary[rows[i], axes[i]] = value
+            ordinary[indices[i]] = value
+    return ordinary
+
+
+def _relative_frame(source_rotation, rotation):
+    """Source-local to target-local row-vector coefficients, R_s^T R_t.
+
+    Both inputs represent orthonormal frames under the geometry contract.
+    Exact shared (or opposite) stored axes have dot product +1 (or -1)
+    and are perpendicular to all other axes of either frame. Exploit that
+    identity, including signed axis permutations, without using a tolerance,
+    fitting/projecting rotations, or treating merely close axes as equal.
+    In particular, a generated FP32 rotation promoted to float64 must not
+    introduce spurious normal offsets when evaluated in its own frame.
+    """
+    relative = np.einsum("wi,bwj->bij", source_rotation, rotation)
+    source_axes = source_rotation.T[None, :, None, :]
+    target_axes = rotation.transpose(0, 2, 1)[:, None, :, :]
+    same = (source_axes == target_axes).all(axis=-1)
+    opposite = (source_axes == -target_axes).all(axis=-1)
+    matches = same | opposite
+    shared = matches.any(axis=1, keepdims=True) | matches.any(axis=2, keepdims=True)
+    exact = same.astype(np.float64) - opposite.astype(np.float64)
+    # The shared-axis identity takes precedence over stored-product
+    # arithmetic: even an FP32 frame promoted to float64 is exactly
+    # aligned with its own stored axes under the geometry contract.
+    # For other axes, do not discard a real tiny coupling just because
+    # the ordinary three-product sum cancels. Only repair the small
+    # finite signed competing dots, without a geometric tolerance.
+    scale = np.abs(source_rotation).max(axis=0)[None, :, None]
+    candidate = (~shared & np.isfinite(relative) & (scale > 0.)
+                 & (np.abs(relative) <= scale * (16. * np.finfo(np.float64).eps)))
+    rows, source_axis, target_axis = np.nonzero(candidate)
+    if len(rows):
+        relative[rows, source_axis, target_axis] = _restore_dot_tails(
+            relative[rows, source_axis, target_axis],
+            source_rotation.T[source_axis], rotation[rows, :, target_axis])
+    return np.where(shared, exact, relative)
+
+
+def _center_projection(delta, rotation):
+    """Project rounded center differences, retaining near-cancelling dot tails.
+
+    The ordinary einsum remains the answer outside the cancellation band.
+    In particular, a thin tilted board can have a real normal separation
+    even when the three rounded products sum to zero. Repair only signed
+    competing products, using float64 mantissa TwoProduct and fsum, not
+    a geometry tolerance or a change to the stored rotation.
+
+    Work is bounded by the current target block (three axes per target).
+    In a common binary unit the product error words cannot overflow.
+    Very widely separated exponents use physical-unit words instead, so
+    a tiny third term can survive exact cancellation of the leading pair.
+    This does not recover errors already made in the center subtraction,
+    nor promise correctly rounded dots at every subnormal/range boundary.
+    """
+    ordinary = np.einsum("bi,bij->bj", delta, rotation)
+    # A rotation coefficient has magnitude at most one (up to the
+    # existing rotation-input precision). This conservative band selects
+    # potential cancellation, not a zero-distance or equality threshold.
+    scale = np.abs(delta).max(axis=1, keepdims=True)
+    candidate = (np.isfinite(ordinary) & (scale > 0.)
+                 & (np.abs(ordinary) <= scale * (16. * np.finfo(np.float64).eps)))
+    rows, axes = np.nonzero(candidate)
+    if not len(rows):
+        return ordinary
+    ordinary[rows, axes] = _restore_dot_tails(
+        ordinary[rows, axes], delta[rows], rotation[rows, :, axes])
     return ordinary
 
 
