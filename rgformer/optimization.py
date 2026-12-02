@@ -208,12 +208,56 @@ def _clip_window_gradients(params, max_norm: float) -> float:
     return norm
 
 
+@torch.no_grad()
+def _require_finite_adamw_update(optimizer, params) -> None:
+    """Reject a non-finite native AdamW result before committing an update.
+
+    A finite gradient and a finite global norm do not imply finite FP32
+    moments or parameters after AdamW. In particular an unrepresentable
+    second moment can silently suppress future updates while the loss
+    remains finite. Check the actual written state, not a predicted
+    magnitude bound or a modified optimizer formula.
+
+    The infinity norm is just max(abs(x)); unlike a squared L2 reduction,
+    it cannot overflow for finite FP32 values or erase a nonfinite value
+    by a scaling factor. Use the public native grouped norm operation.
+    Group by device and dtype so CPU step counters never cause thousands
+    of scalar transfers to the training GPU. No full-sized packed state,
+    graph, persistent extra tensors or per-parameter host reads.
+    """
+    groups = {}
+    for param in params:
+        state = optimizer.state[param]
+        values = (param, state["exp_avg"], state["exp_avg_sq"], state["step"])
+        for value in values:
+            if value.numel():
+                groups.setdefault((value.device, value.dtype), []).append(value)
+    for tensors in groups.values():
+        maximum = torch.nn.utils.get_total_norm(
+            tensors, norm_type=math.inf, error_if_nonfinite=False)
+        if not math.isfinite(float(maximum.item())):
+            # Native step is in-place. Do not retry or publish a corrupted
+            # partial update; the single-use engine must abort this run.
+            # Detailed scalar inspection happens only on the failure path.
+            for param in params:
+                state = optimizer.state[param]
+                for name, value in (("parameter", param), *state.items()):
+                    if value.numel() and not bool(torch.isfinite(value).all().item()):
+                        raise FloatingPointError(
+                            f"non-finite AdamW {name} after step; "
+                            "update not committed; training must stop")
+            raise FloatingPointError(
+                "non-finite AdamW result after step; update not committed; training must stop")
+
+
 def adamw_window_step(optimizer, *, sample_count: int, base_lr: float,
                       train: dict) -> tuple[float, dict[str, float]]:
     """Reduce and clip a complete window, then perform exactly one AdamW step.
 
-    The caller counts success only after this returns and advances EMA, then
-    clears gradients. Any exception aborts the run; never retry this window.
+    Return success only after the native step and its finite-result guard.
+    The caller then advances counters/EMA and clears gradients. Any
+    exception aborts the run; native in-place writes are not rolled back,
+    and this window must never be retried.
     """
     if type(sample_count) is not int or sample_count < 1:
         raise ValueError("positive actual accumulated sample count required")
@@ -238,6 +282,7 @@ def adamw_window_step(optimizer, *, sample_count: int, base_lr: float,
     # Small finite norms/coefficients also need range-safe arithmetic.
     grad_norm = _clip_window_gradients(params, train["optimizer"]["grad_clip"])
     optimizer.step()
+    _require_finite_adamw_update(optimizer, params)
     return grad_norm, rates
 
 

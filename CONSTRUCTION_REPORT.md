@@ -1,6 +1,43 @@
-# RGFormer 施工证据 · v4.1.110 / EC-110
+# RGFormer 施工证据 · v4.1.111 / EC-111
 
-本文件是当前有效施工证据与关键历史实测的集中记录，不是从 EC-01 开始逐轮累加的完整日志。原始 EC-91 ZIP 保存完整 91 轮施工报告及旧 Git 历史。EC-110 实际生产优化及其验证如下；v4.1.91 恢复基线全量回归与旧轮次关键实测作为历史证据。
+本文件是当前有效施工证据与关键历史实测的集中记录，不是从 EC-01 开始逐轮累加的完整日志。原始 EC-91 ZIP 保存完整 91 轮施工报告及旧 Git 历史。EC-111 实际生产修复及其验证如下；v4.1.91 恢复基线全量回归与旧轮次关键实测作为历史证据。
+
+## EC-111 · AdamW 实际写入状态的有限更新边界
+
+输入包 `RGFormer_Construction_110_v4.1.110.zip`，SHA256 `424e4066ab0dff594c1bd94d73a0613b545720cf0bd1c777ed450a0fe68e85df`，Git HEAD `89debb5d95ea717ea38b346324219536a12d4c92`。依据 DESIGN §6.1、§8.3 的有限梯度、原生AdamW、成功更新计数及EMA/评价规则。正式技术、数据、整体施工方案、YAML、模型结构、监督和生成规则保持。
+
+**真实缺陷复现。** 原 `adamw_window_step` 完成有限梯度归约/裁剪后只以 `optimizer.step()`正常返回判断成功。原生FP32 AdamW对有限但过大的梯度仍可写入非有限二阶矩，并正常返回，参数甚至仍有限；后续正常梯度更新可能被无穷二阶矩抑制。直接用EC-110真实函数、SixModules小参数fixture、grad_clip=1e30、所有有限梯度1e21、LR=.001，返回全局梯度范数2.4494897918731013e21且exp_avg_sq=Inf。另设全部参数10、有限梯度.1、LR=1e19、weight_decay=1e19、grad_clip=1，原函数正常返回，六参数均为-Inf。这两个极端但当前标量范围允许的诊断案例不是默认配置已损坏的证据。
+
+**生产修复。** `rgformer/optimization.py` 增加 `_require_finite_adamw_update`。原窗口平均/学习率/全局L2裁剪/原生AdamW调用保持。step返回后检查本次实际参与更新的参数及实际state中的exp_avg/exp_avg_sq/step，按(device,dtype)分组调用公开 `torch.nn.utils.get_total_norm` 的无穷范数（最大绝对值），避免平方和伪溢出，有限FP32最大值也合法。正常每组一次标量读取，CPU step与GPU参数分开；无全量拼接副本、无持久缓存、无每参数主机同步、不改变实际参数或矩值。非有限时检查字段定位并抛FloatingPointError。原TrainingEngine仅在函数成功返回之后推进计数、EMA及后续评价，因此失败仍经现有run异常退出并清除梯度，不需另改引擎。原参数对象、冻结/无梯度状态、优化器继承及重置逻辑保持。原生step已原位写入，发现异常不是事务回滚；失败run不可继续/重试/发布本次更新，已成功文件不因本次未进入评价而替换。此修复拒绝非有限实际写入，不修改原生AdamW公式、缩减梯度或强行恢复不可表示的状态。
+
+**实际端到端复现与修复。** 直接加载EC-110原optimization.py，仅在对照脚本切换真实 `training.adamw_window_step` 的原/新入口；均使用同一实际smoke RGFormer、真实fixture SQLite及严格数据、正式N+1自身预测、实际Hungarian及唯一Plate/EOS损失、真实逐样本反向、原生AdamW。独立诊断配置仅prediction_heads可训练、loss_scale.eos=1e23、grad_clip=1e30、CPU FP32、1样本/1次更新预算。有效EOS权重1e22。没有故障注入、替换损失或人工改写真实梯度。原/新均完成1次draw及backward并产生2个非有限二阶矩张量；原版错误计数并进入评价回调（此对照只观察回调是否到达，不宣称实际发布了坏checkpoint），新版在成功边界抛错，EMA及计数不推进，无评价回调。
+
+| 版本 | run状态 | draws | backward | update | EMA编号 | 评价回调编号 | 非有限矩/step张量数(exp_avg, exp_avg_sq, step) | 参数有限 | 梯度已清理 |
+| --- | --- | ---: | ---: | ---: | ---: | --- | --- | --- | --- |
+| old | completed | 1 | 1 | 1 | 1 | [1] | [0, 2, 0] | True | True |
+| new | failed | 1 | 1 | 0 | 0 | [] | [0, 2, 0] | True | True |
+
+新版实际错误：`FloatingPointError: non-finite AdamW exp_avg_sq after step; update not committed; training must stop`。
+
+**新增功能专项。** `test_native_adamw_nonfinite_written_state_rejects_update` 在原生AdamW已建立有限历史后，分别以有限大梯度和极端衰减造成二阶矩/参数溢出，验证实际只执行一次step、已发生原位写入及明确失败；`test_adamw_finite_result_guard_preserves_range_and_frozen_state` 覆盖最大有限FP32、真实NaN/正负Inf四类状态、分组归约、参数身份和冻结矩状态、无梯度参数不创建状态；上述两项含CUDA可用时设备分支，目前CPU。`test_real_finite_loss_adamw_overflow_aborts_before_ema_and_evaluation` 使用上述真实合法极端诊断训练配置，不改梯度，验证run失败、未推进stage/global update/EMA、未评价、梯度清理、状态确有非有限矩、禁止重试。三个专项实际通过（1.265s）。保留既有原生正常AdamW对照、梯度/裁剪范围、阶段冻结和EMA专项。
+
+**资源取舍。** 每次成功step后须读取实际更新的参数及一/二阶矩，并执行按组标量同步；这是生产成功边界而非速度优化。正式config构造实际33642375参数/4177参数张量，以有限常量梯度执行原生AdamW分配全部实际状态，CPU两线程，seed11101，预热后单独计时只读guard五次（毫秒）：228.802, 239.608, 451.058, 238.192, 244.564；中位239.608ms。实际完整参数和两阶矩共403708500字节有效载荷（约385.01MiB），另有step及原生归约资源。不构造完整模型副本。计时与功能回归并发、有CPU竞争，不是稳定吞吐基准；目标CUDA额外资源和每步代价须实测，不保证整网加速。
+
+**实际相关功能回归。** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，CUDA available=False。
+
+```text
+python -m unittest -v tests.training_engine tests.set_supervision tests.fixed_evaluation tests.checkpoint_files tests.full_workflow
+Ran 86 tests in 52.703s
+OK (skipped=3)
+EC-14 workflow: updates=2 draws=4 K=5 best=False fixed={'timeout': 5} inference=timeout plates=153 JSON_F=0.0
+```
+
+相关五模块86项（83通过、3跳过、0失败、0错误），含新增3项。未重跑全量 test_core。实际跳过项：
+- test_cuda_bf16_real_update (tests.training_engine.TestTrainingEngine.test_cuda_bf16_real_update) ... skipped 'target CUDA BF16 device unavailable'
+- test_cuda_bf16_checkpoint (tests.set_supervision.TestRealSampleSupervision.test_cuda_bf16_checkpoint) ... skipped 'target CUDA BF16 device unavailable'
+- test_cuda_real_formal_training (tests.fixed_evaluation.TestFormalTrainingIntegration.test_cuda_real_formal_training) ... skipped 'target CUDA BF16 device unavailable'
+
+实际正常小容量工作流2次update、4次draw，固定评价K=5均timeout，独立推理timeout、已ADD153块，无best、JSON F=0。仅证明真实功能链路执行，不是正常EOS或真实学习验收；ADD数由墙钟保护影响而非板数上限。宿主spreadsheet runtime启动警告不影响测试退出码，不是项目依赖。目标CUDA native无穷范数后端、状态检查资源、真实学习/正常EOS及所有历史待验保留。核心代码链路已实施，后续优先P5真实数据/目标设备验收，以真实缺陷或实机证据驱动后续生产EC。
 
 ## EC-110 · 有限矩形中面评价精确局部点tile筛选
 

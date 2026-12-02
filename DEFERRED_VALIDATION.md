@@ -1,6 +1,6 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.110 / EC-110。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.111 / EC-111。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
@@ -652,3 +652,10 @@ py -3.11 diagnose.py infer --checkpoint model.pt --input scan.txt --timeout-seco
 - 目标Windows/Python3.11/实际NumPy版本：执行 `tests.geometry_metrics.TestSurfaceMetrics.test_surface_tile_bounds_and_full_minimum`、`test_surface_tile_uncertain_ranges_and_cancel`、原中面/IoU/参考直径/固定评价事务与部署专项，最终统一 `test_core`。当前Linux实际CPU float64已验证局部区间下界不高于原narrow phase逐点最小值、旋转/共享轴/非零与零距离、宽指数范围、原点索引顺序、完整拆合板指标、外部分块变化、范围不确定回退/真实overflow及取消。目标NumPy einsum/hypot/nextafter后端下继续核对同设备精确对照。
 - 仅中面评分的已完成原整板筛选后候选块启用。内部条件：至少32个目标候选、查询点多于32、点板对至少8192、source-local z=0、有限局部跨度且至少半数目标的最大半尺寸小于最大局部点跨度的1/8。按最大局部跨度轴稳定排序为最多32点tile，向外舍入实际两项相对坐标乘积、和及中心位移，计算每轴残差的保守距离下界；若坐标/距离范围不确定则整tile完整精确计算。每tile一个真实最小下界候选提供新的点级上界，剩余候选仅在下界严格超过当前所有未解决点上界时排除；零距离保持原已解决规则。结果写回原点索引，不改变中点网格、面积加权归约、参考直径、厚度/材料IoU、失败指标、best和模型配置。tile大小及启用阈值是内部资源取舍，不是容量限制。额外区间计算、排序和更多narrow phase调用可能抵消部分收益。
 - 当前合成大板/256细分板，原/新双向完整评价精确点板对131072→81824（37.57%减少），每版3组、每组12次无计数instrumentation计时，完整评价中位35.113→32.564ms（7.26%降低）；128重叠板和24分离板精确对数不变，所有完整指标逐项一致。部分后两类计时与功能回归有CPU竞争，时间波动明显，不推断稳定加速或减速。目标真实大板与细分板、不同尺寸/旋转/重叠的真实对象和默认积分设置下测实际精确对数、CPU峰值/评价时间、取消响应；不宣称训练或任意数据整体加速。全部既有待验、真实学习/正常EOS及目标CUDA保留。
+
+## EC-111 · AdamW 实际写入状态的有限更新边界
+
+- 目标 Windows/Python3.11/PyTorch2.10.0 cu128/RTX50：执行 `tests.training_engine.TestOptimization.test_native_adamw_nonfinite_written_state_rejects_update`、`test_adamw_finite_result_guard_preserves_range_and_frozen_state`、`tests.training_engine.TestTrainingEngine.test_real_finite_loss_adamw_overflow_aborts_before_ema_and_evaluation`，及原训练/集合监督/固定评价/权重/部署专项，最终统一 `test_core`。前两项包含CUDA可用时的设备分支；目前仅CPU。特别核对目标CUDA native get_total_norm(inf)及其自动foreach后端对NaN、正负Inf、最大有限FP32值的实际归约，实际参数、exp_avg、exp_avg_sq、step按设备/dtype分组、CPU step标量不跨GPU批量逐项传输、冻结/无梯度参数及既有状态继承；检查正常更新的原参数及优化器状态不受只读归约改变。实际小容量诊断失败专项目前为CPU FP32；目标还需验证真实CUDA/BF16失败隔离。
+- 按 DESIGN §6.1、§8.3，原生AdamW、原FP32状态/累积平均/全局裁剪/阶段LR保持；`optimizer.step()`正常返回之后、调用方成功计数和EMA/评价之前，检查本次实际参与更新的参数及其一/二阶矩和step。使用公开原生 `torch.nn.utils.get_total_norm(...,norm_type=math.inf,error_if_nonfinite=False)`，按相同设备/dtype分组，正常每组一次标量读取，无整网状态副本/新持久张量；非有限时进一步定位字段后抛出FloatingPointError。仅参与更新的参数及原生状态被检查；不改变未参与更新/冻结状态，不增加训练恢复或回滚。原位step已执行，失败run的内存状态可能已损坏；不得重试、恢复训练或将该失败更新用于评价/权重发布。原先已成功保存的文件不会因本次未进入评价而被替换。此保护不是修复异常AdamW矩值或保证任意超大合法超参可训练。
+- 当前CPU实际原EC-110和新EC-111小容量真实模型/数据/N+1损失对照：仅prediction_heads可训练，独立极端诊断loss_scale.eos=1e23、grad_clip=1e30，实际各完成一次样本反向，均写入2个非有限exp_avg_sq张量、参数有限；旧run完成并推进update/EMA至1且进入评价回调，新run失败、update/EMA保持0且无评价、梯度清理。另以小参数原生AdamW复现权重衰减参数溢出。均为极端诊断输入，不代表默认配置发生该故障。
+- 按 `diagnose.py train` / DESIGN §11.2 在目标实测正常更新的额外状态扫描耗时、foreach资源、CPU/CUDA同步及完整吞吐。正式模型33642375参数、4177参数张量、真实native AdamW全部状态已分配，CPU两线程只读guard五次耗时中位约239.608ms；与功能回归同时运行、有CPU竞争，不是独立稳定性能基准。目标GPU读取参数和两个FP32矩的额外流量约385MiB（不含step/归约中间量），并有按组标量同步开销；实际时延和完整训练代价待测，不宣称性能优化。正式规范、默认配置、真实学习、正常EOS和全部历史待验保持。
