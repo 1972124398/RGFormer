@@ -9,6 +9,7 @@ from __future__ import annotations
 import torch
 from torch import nn
 from torch.nn import functional as F
+from torch.utils.checkpoint import checkpoint
 
 from .components import MLP, fp32, zero_invalid
 from .geometry import spatial_norm
@@ -42,9 +43,49 @@ class SpatialAttention(nn.Module):
         return (self._heads(zero_invalid(self.k(x), key_mask)),
                 self._heads(zero_invalid(self.v(x), key_mask)))
 
+    def _attend_chunk(self, q, k, v, qpos, kpos, active, key_mask, safe_keys):
+        """One query block reads ALL keys; retain the original bias and SDPA."""
+        if self.bias is None:
+            attn_mask = safe_keys[:, None, None, :]
+        else:
+            with fp32(qpos):
+                # Only real query/key pairs have geometry. Zero invalid
+                # edges before norm and the learned bias, rather than
+                # masking a potentially non-finite bias after the MLP.
+                # In particular the dummy key is not a real spatial
+                # position. This also protects its backward path.
+                pair_valid = (active[:, :, None] &
+                              key_mask[:, None, :])
+                delta = (qpos[:, :, None, :] - kpos[:, None, :, :]
+                         ).masked_fill(~pair_valid[..., None], 0)
+                dist = spatial_norm(delta, keepdim=True)
+                # Also mask ignored affine rows before hidden
+                # activations: zero geometry alone does not remove
+                # learned biases or their potentially overflowing MLP.
+                spatial = self.bias(torch.cat((delta, dist), dim=-1),
+                                    valid=pair_valid).permute(0, 3, 1, 2)
+                attn_mask = spatial.to(q.dtype).masked_fill(
+                    ~safe_keys[:, None, None, :], -torch.inf)
+        result = F.scaled_dot_product_attention(
+            q, k, v, attn_mask=attn_mask,
+            dropout_p=self.dropout if self.training else 0.0, is_causal=False)
+        # Ignored queries must also be absent from the output Linear's
+        # weight gradient, not just zeroed after its bias/dropout.
+        result = result.transpose(1, 2).reshape(
+            q.shape[0], q.shape[-2], self.heads*self.head_dim)
+        return zero_invalid(result, active)
+
     def attend_projected(self, query_features, query_xyz, query_mask,
-                         key_xyz, key_mask, kv, *, query_chunk: int):
-        """Read pre-projected K/V; no learned cache mutation or detach."""
+                         key_xyz, key_mask, kv, *, query_chunk: int,
+                         checkpoint_chunks: bool = False):
+        """Read pre-projected K/V; no learned cache mutation or detach.
+
+        The optional training-only chunk policy keeps Q/K/V and the
+        sanitized positions live outside the rematerialization frames.
+        Each frame reads all keys and reconstructs only its query block.
+        A single query block retains the ordinary direct path so callers
+        can use their existing whole-attention checkpoint instead.
+        """
         if query_chunk < 1:
             raise ValueError("attention query_chunk must be positive")
         k, v = kv
@@ -61,47 +102,34 @@ class SpatialAttention(nn.Module):
         # an all-masked row to SDPA. Other samples retain their real keys.
         first = torch.arange(key_mask.shape[1], device=key_mask.device) == 0
         safe_keys = key_mask | (~has_key[:, None] & first[None])
+        qpos = kpos = None
         if self.bias is not None:
             with fp32(query_xyz):
                 qpos = zero_invalid(query_xyz.float(), active)
                 kpos = zero_invalid(key_xyz.float(), key_mask)
         outputs = []
+        replay = (checkpoint_chunks and torch.is_grad_enabled()
+                  and q.shape[-2] > query_chunk)
         for start in range(0, q.shape[-2], query_chunk):
             end = min(start + query_chunk, q.shape[-2])
-            if self.bias is None:
-                attn_mask = safe_keys[:, None, None, :]
+            args = (q[:, :, start:end], k, v,
+                    qpos[:, start:end] if qpos is not None else None, kpos,
+                    active[:, start:end], key_mask, safe_keys)
+            # All blocks use the same live K/V projections. The positional
+            # bias and SDPA saved states are reconstructed only for the
+            # block requested by backward, not for all query blocks.
+            if replay:
+                outputs.append(checkpoint(self._attend_chunk, *args,
+                                          use_reentrant=False, preserve_rng_state=True))
             else:
-                with fp32(qpos):
-                    # Only real query/key pairs have geometry. Zero invalid
-                    # edges before norm and the learned bias, rather than
-                    # masking a potentially non-finite bias after the MLP.
-                    # In particular the dummy key is not a real spatial
-                    # position. This also protects its backward path.
-                    pair_valid = (active[:, start:end, None] &
-                                  key_mask[:, None, :])
-                    delta = (qpos[:, start:end, None, :] - kpos[:, None, :, :]
-                             ).masked_fill(~pair_valid[..., None], 0)
-                    dist = spatial_norm(delta, keepdim=True)
-                    # Also mask ignored affine rows before hidden
-                    # activations: zero geometry alone does not remove
-                    # learned biases or their potentially overflowing MLP.
-                    spatial = self.bias(torch.cat((delta, dist), dim=-1),
-                                        valid=pair_valid).permute(0, 3, 1, 2)
-                    attn_mask = spatial.to(q.dtype).masked_fill(
-                        ~safe_keys[:, None, None, :], -torch.inf)
-            result = F.scaled_dot_product_attention(
-                q[:, :, start:end], k, v, attn_mask=attn_mask,
-                dropout_p=self.dropout if self.training else 0.0, is_causal=False)
-            # Ignored queries must also be absent from the output Linear's
-            # weight gradient, not just zeroed after its bias/dropout.
-            result = result.transpose(1, 2).reshape(
-                q.shape[0], end-start, self.heads*self.head_dim)
-            outputs.append(zero_invalid(result, active[:, start:end]))
+                outputs.append(self._attend_chunk(*args))
         y = self.projection_dropout(self.out(torch.cat(outputs, dim=1)))
         return zero_invalid(y, active)
 
     def forward(self, query_features, query_xyz, query_mask,
-                key_features, key_xyz, key_mask, *, query_chunk: int):
+                key_features, key_xyz, key_mask, *, query_chunk: int,
+                checkpoint_chunks: bool = False):
         kv = self.project_kv(key_features, key_mask)
         return self.attend_projected(query_features, query_xyz, query_mask,
-                                     key_xyz, key_mask, kv, query_chunk=query_chunk)
+                                     key_xyz, key_mask, kv, query_chunk=query_chunk,
+                                     checkpoint_chunks=checkpoint_chunks)

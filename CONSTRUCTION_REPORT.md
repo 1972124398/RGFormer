@@ -1,6 +1,49 @@
-# RGFormer 施工证据 · v4.1.105 / EC-105
+# RGFormer 施工证据 · v4.1.106 / EC-106
 
-本文件是当前有效施工证据与关键历史实测的集中记录，不是从 EC-01 开始逐轮累加的完整日志。原始 EC-91 ZIP 保存完整 91 轮施工报告及旧 Git 历史。EC-105 实际生产优化及其验证如下；v4.1.91 恢复基线全量回归与旧轮次关键实测作为历史证据。
+本文件是当前有效施工证据与关键历史实测的集中记录，不是从 EC-01 开始逐轮累加的完整日志。原始 EC-91 ZIP 保存完整 91 轮施工报告及旧 Git 历史。EC-106 实际生产优化及其验证如下；v4.1.91 恢复基线全量回归与旧轮次关键实测作为历史证据。
+
+## EC-106 · 观测空间Attention原查询块独立重算
+
+输入包 `RGFormer_Construction_105_v4.1.105.zip`，SHA256 `6da48ca2e0011b5e75a0898c4da69347e8c8e2028f75c531c1edec4884ce3c2b`，Git HEAD `f65fb5faf89a548f2f19d1c44c198308a8d39673`。依据 DESIGN §3.3、§8.3、§11.2 的全键查询分块、完整可微计算及激活检查点规则。正式技术、数据、整体施工方案、YAML、参数及训练/生成规则不变。
+
+**生产改进。** EC-105 的全局细分分支将全键SpatialAttention作为独立整体checkpoint；其中多个查询块的空间bias/SDPA中间状态仍可在同一次反向重放集中重建。EC-106 在 `rgformer/attention.py` 提取原 `_attend_chunk`，保留 query-key 差、原 FP32 spatial_norm、有效pair mask、FP32 bias MLP、空记忆dummy key、原全键SDPA及无效查询隔离。`attend_projected` 与 `forward` 增加默认False的可选 `checkpoint_chunks`，仅梯度开启且 query_count>query_chunk 时以各原查询块独立 `checkpoint(use_reentrant=False,preserve_rng_state=True)`；显式传入当前Q块、同一完整可微K/V、可微位置块/位置库及原mask。Q/K/V投影、位置隔离和原输出Linear/projection dropout留在重算边界外，前向仍各执行一次，只有Token输出按原轴拼接；不保存学习型边缓存、不引入近似或detach。`rgformer/encoder.py` 仅在原EC-105静态多GC查询块的全局细分分支且Attention有多个查询块时启用，单Attention块仍使用原整Attention checkpoint，其他单GC块/live坐标/无GC分支保持原残差策略，无外层嵌套重算。关闭/no_grad原直接路径不变。Structure/Decoder的调用默认不启用新选项，保持其原策略、固定KV与完整梯度。额外可微投影图持有及checkpoint元数据为本轮内部资源取舍。
+
+**实际正式Fine资源对照。** 直接加载 EC-105 原 attention.py/encoder.py，旧路径使用原整Attention checkpoint（或实际原GRC），新路径使用实际EC-106。正式Fine 1024 Token/96通道/4头，attention chunk128，GRC原GC chunk256及共享EMA。B=1、1007有效点、17 NaN padding，CPU两线程，seed=10601初始化和输入、seed=10602训练随机态，BF16 autocast前向及退出autocast后的真实加权特征诊断损失反向；GRC DropPath=.02，原配置随机层。单Attention/完整GRC各执行old/new/new/old四个独立进程。共同初始化及GRC初始KNN不计入计时，Linux `resource.getrusage(RUSAGE_SELF).ru_maxrss`记录进程累计峰值RSS（KiB）。
+
+| 模块 | 版本 | 前向前峰值 KiB | 前向后峰值 KiB | 前后向总峰值 KiB | 前向ms | 反向ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| attention | old | 270336 | 366740 | 592984 | 1079.733 | 1137.720 |
+| attention | new | 270720 | 365492 | 436724 | 1130.182 | 781.138 |
+| attention | new | 270976 | 367488 | 435240 | 1000.926 | 837.164 |
+| attention | old | 270592 | 368508 | 591300 | 841.289 | 1253.272 |
+| grc | old | 278272 | 478816 | 650776 | 2260.845 | 5790.707 |
+| grc | new | 277376 | 480376 | 648868 | 2326.642 | 5527.793 |
+| grc | new | 277632 | 480116 | 643660 | 2381.719 | 5269.591 |
+| grc | old | 277760 | 479232 | 651984 | 1818.313 | 5551.636 |
+
+独立Attention峰值RSS中位数 578.26367→425.76367 MiB，降低 26.37%，绝对减少152.50 MiB；其损失 -0.0002434695343254134、输入梯度L2 4.332885509938933e-05 在四次运行一致。完整GRC峰值中位数 636.11328→631.11719 MiB，降低仅 0.79%，可能属于测量波动；损失 0.00043754043872468174、输入梯度L2 0.001530856708995998 一致。八次实际前后向完成，全部输出及实际参数/输入梯度有限。正式容量只核对这些标量和有限性，不声称所有梯度逐位一致。独立Attention局部内存收益明确，整GRC峰值并未获得同等改善，不能据此承诺整网显存节省。CPU RSS包含运行时、分配器、模型及其它进程内开销，不是实际CUDA峰值。每版仅两次测量，部分GRC运行与小容量专项存在CPU竞争，时间只作参考，不宣称稳定加速。
+
+**功能专项。** 新增 `test_attention_query_checkpoint_matches_whole_attention`：真实B=2、7查询/9键、3/3/1查询块、query_dim8/key_dim6/head_dim3，FP32/BF16、偏置开关、训练或冻结、可微坐标、重合点、NaN padding、第二样本空记忆、真实SDPA及输出dropout。原整Attention与新查询块checkpoint共享相同参数/输入/RNG；检查真实非重入及RNG参数，确认各块读取同一完整可微K/V、Q/K/V投影调用旧2新1（含重放）。CPU输出/损失逐位一致，全部输入/坐标/参数梯度与None状态按同后端容差对照通过，未使用坐标保持无梯度，padding/空记忆梯度为零，冻结时保留输入梯度，前后向RNG一致。专项含CUDA可用时设备分支，目前未执行。新增 `test_attention_query_checkpoint_inactive_paths` 核对单块及no_grad不增加查询块checkpoint；扩展EC-105真实GRC对照观察各Attention查询块及完整键共享，单Attention块保留原整模块checkpoint。四项专项实际通过（8.596s）。保留原直接数学参考、无效边隔离、双记忆及完整自回归梯度等既有测试。
+
+**实际相关功能回归。** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，CUDA available=False。
+
+```text
+python -m unittest -v tests.geometry_convolution tests.observation_encoder tests.dual_memory tests.incremental_decoder tests.set_supervision tests.full_workflow
+Ran 214 tests in 75.975s
+OK (skipped=5)
+EC-14 workflow: updates=2 draws=4 K=5 best=False fixed={'timeout': 5} inference=timeout plates=140 JSON_F=0.0
+```
+
+相关六模块214项（209通过、5跳过、0失败、0错误），新增2项计入总数。未重跑全量 test_core。实际跳过项：
+- test_cuda_bf16 (tests.geometry_convolution.TestConvolutions.test_cuda_bf16) ... skipped 'target CUDA BF16 device unavailable'
+- test_cuda_bf16 (tests.observation_encoder.TestObservationHierarchy.test_cuda_bf16) ... skipped 'target CUDA BF16 device unavailable'
+- test_cuda_bf16 (tests.dual_memory.TestDualMemoryIntegration.test_cuda_bf16) ... skipped 'target CUDA BF16 device unavailable'
+- test_cuda_bf16 (tests.incremental_decoder.TestIncrementalIntegration.test_cuda_bf16) ... skipped 'target CUDA BF16 device unavailable'
+- test_cuda_bf16_checkpoint (tests.set_supervision.TestRealSampleSupervision.test_cuda_bf16_checkpoint) ... skipped 'target CUDA BF16 device unavailable'
+
+实际小容量工作流完成2次update、4次draw；固定评价K=5均timeout，独立推理timeout、已ADD140块，无best，JSON F=0。仅证明实际功能链路运行，不证明学习或正常EOS，ADD数受墙钟保护影响而非板数上限。宿主 spreadsheet runtime 启动警告未影响实际测试退出码，不是项目依赖。
+
+**边界。** 目标CUDA SDPA自动后端、实际空间bias/QKV图生命周期、分块重放、冻结及整网资源和吞吐仍需真实设备统一测量；整GRC峰值仅0.79%变化，不外推为实际整网收益。正式规范、真实学习/正常EOS、原全部待验保持于 DEFERRED_VALIDATION.md。后续生产整改以真实缺陷或实机证据驱动。
 
 ## EC-105 · 观测 GRC 静态多分块 GC 及独立 Attention 重算
 

@@ -197,8 +197,12 @@ class GRCBlock(nn.Module):
         normalized = zero_invalid(self.global_norm(x), mask)
         a = _stack(self.pre_gc, normalized, geometry, message_chunk,
                    checkpoint_chunks=checkpoint_parts)
-        a = _run(self._global_attention, a, xyz, mask, attention_chunk,
-                 enabled=checkpoint_parts)
+        if checkpoint_parts and a.shape[1] > attention_chunk:
+            a = self.attention(a, xyz, mask, a, xyz, mask,
+                               query_chunk=attention_chunk, checkpoint_chunks=True)
+        else:
+            a = _run(self._global_attention, a, xyz, mask, attention_chunk,
+                     enabled=checkpoint_parts)
         a = _stack(self.post_gc, a, geometry, message_chunk,
                    checkpoint_chunks=checkpoint_parts)
         a = self.global_gate(normalized, a, valid=mask)
@@ -213,7 +217,8 @@ class GRCBlock(nn.Module):
         # For static multi-chunk geometry, rematerialize each learned GC
         # query block independently, sharing its live point projections.
         # Local CA/EMA pooling, gates and residuals still see all tokens.
-        # Global attention has its own checkpoint and reads every key.
+        # Global attention rematerializes its query blocks independently
+        # when possible; every block still reads every key.
         # Do not wrap these finer checkpoints in another residual frame.
         # Single-chunk/live-coordinate or geometry-free branches keep
         # the existing residual checkpoint policy.

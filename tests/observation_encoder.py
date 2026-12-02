@@ -173,6 +173,151 @@ class TestSpatialAttention(unittest.TestCase):
         self.assertTrue((y[~active] == 0).all())
         self.assertGreater(kp.grad[0, 1:].abs().sum().item(), 0.)
 
+    def test_attention_query_checkpoint_matches_whole_attention(self):
+        from rgformer import attention
+        from torch.utils.checkpoint import checkpoint
+
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for device in devices:
+            modes = [False]
+            if device == "cpu" or torch.cuda.is_bf16_supported():
+                modes.append(True)
+            for bf16 in modes:
+                for bias, frozen in ((True, False), (False, False), (True, True)):
+                    with self.subTest(device=device, bf16=bf16,
+                                      bias=bias, frozen=frozen):
+                        cfg = deepcopy(DEFAULT_CONFIG["model"]["encoder"]["block"]["global_attention"])
+                        cfg.update(head_dim=3, spatial_bias=bias, dropout=.15,
+                                   projection_dropout=.2)
+                        torch.manual_seed(10603)
+                        module = SpatialAttention(8, 6, 2, cfg).to(device)
+                        module.train(not frozen).requires_grad_(not frozen)
+                        qm = torch.tensor([[1,1,0,1,1,0,1],
+                                           [1,1,1,1,1,1,1]],dtype=torch.bool,device=device)
+                        km = torch.tensor([[1,0,1,1,0,1,1,1,0],
+                                           [0,0,0,0,0,0,0,0,0]],dtype=torch.bool,device=device)
+                        x0 = torch.randn(2,7,8,device=device).masked_fill(~qm[...,None],float("nan"))
+                        y0 = torch.randn(2,9,6,device=device).masked_fill(~km[...,None],float("nan"))
+                        qp0 = torch.randn(2,7,3,device=device)
+                        kp0 = torch.randn(2,9,3,device=device)
+                        # Coincident valid pair, plus padding and a whole
+                        # empty sample: no spurious geometry/bias gradients.
+                        kp0[0,0] = qp0[0,0]
+                        qp0 = qp0.masked_fill(~qm[...,None],float("nan"))
+                        kp0 = kp0.masked_fill(~km[...,None],float("nan"))
+                        upstream = torch.randn(2,7,8,device=device)
+                        results = []
+                        for split in (False, True):
+                            inputs = [v.detach().clone().requires_grad_()
+                                      for v in (x0,y0,qp0,kp0)]
+                            x,y,qp,kp = inputs
+                            module.zero_grad(set_to_none=True)
+                            calls, counts = [], dict.fromkeys(("q","k","v"),0)
+                            def hook(name):
+                                def record(*args):
+                                    counts[name] += 1
+                                return record
+                            handles = [getattr(module,n).register_forward_hook(hook(n))
+                                       for n in counts]
+                            def observe(fn,*args,**kw):
+                                self.assertEqual(fn.__name__,"_attend_chunk")
+                                self.assertFalse(kw["use_reentrant"])
+                                self.assertTrue(kw["preserve_rng_state"])
+                                calls.append(args)
+                                return checkpoint(fn,*args,**kw)
+                            torch.manual_seed(10604)
+                            try:
+                                with patch.object(attention,"checkpoint",observe):
+                                    with torch.autocast(device,dtype=torch.bfloat16,enabled=bf16):
+                                        args = (x,qp,qm,y,kp,km)
+                                        if split:
+                                            out = module(*args,query_chunk=3,checkpoint_chunks=True)
+                                        else:
+                                            out = checkpoint(module,*args,query_chunk=3,
+                                                use_reentrant=False,preserve_rng_state=True)
+                                    self.assertTrue(all(n==1 for n in counts.values()))
+                                    if split:
+                                        self.assertEqual([a[0].shape[-2] for a in calls],[3,3,1])
+                                        self.assertTrue(all(a[1] is calls[0][1] and
+                                            a[2] is calls[0][2] and a[1].shape[-2]==9
+                                            and a[2].shape[-2]==9 for a in calls))
+                                        self.assertTrue(all(a[0].requires_grad and
+                                            a[1].requires_grad and a[2].requires_grad for a in calls))
+                                        if bias:
+                                            self.assertTrue(all(a[3].requires_grad and
+                                                a[4] is calls[0][4] for a in calls))
+                                        else:
+                                            self.assertTrue(all(a[3] is None and a[4] is None
+                                                                for a in calls))
+                                    else:
+                                        self.assertEqual(calls,[])
+                                    fwd_rng = torch.get_rng_state().clone()
+                                    fwd_cuda = (torch.cuda.get_rng_state().clone()
+                                                if device=="cuda" else None)
+                                    loss = (out.float()*upstream).mean()
+                                    loss.backward()
+                            finally:
+                                for h in handles:
+                                    h.remove()
+                            self.assertTrue(all(n==(1 if split else 2) for n in counts.values()))
+                            active = qm & km.any(-1)[:,None]
+                            self.assertTrue(torch.isfinite(out).all().item())
+                            self.assertTrue((out[~active]==0).all().item())
+                            self.assertTrue((x.grad[~active]==0).all().item())
+                            self.assertTrue((y.grad[~km]==0).all().item())
+                            if bias:
+                                self.assertTrue((qp.grad[~active]==0).all().item())
+                                self.assertTrue((kp.grad[~km]==0).all().item())
+                                self.assertGreater(qp.grad.abs().sum().item(),0.)
+                            else:
+                                self.assertIsNone(qp.grad)
+                                self.assertIsNone(kp.grad)
+                            self.assertGreater(x.grad.abs().sum().item(),0.)
+                            self.assertGreater(y.grad.abs().sum().item(),0.)
+                            grads = [v.grad for v in (*inputs,*module.parameters())]
+                            self.assertTrue(all(g is None or torch.isfinite(g).all().item()
+                                                for g in grads))
+                            results.append((out.detach(),loss.detach(),
+                                tuple(g.detach().clone() if g is not None else None for g in grads),
+                                (fwd_rng,fwd_cuda,torch.get_rng_state().clone(),
+                                 torch.cuda.get_rng_state().clone() if device=="cuda" else None)))
+                        old,new = results
+                        value_tol = (dict(rtol=0,atol=0) if device=="cpu" else
+                                     dict(rtol=.02 if bf16 else 2e-5,atol=2e-6))
+                        grad_tol = dict(rtol=.02 if bf16 else 5e-5,
+                                        atol=2e-5 if bf16 else 2e-6)
+                        for a,b in zip(old[:2],new[:2]):
+                            torch.testing.assert_close(a,b,**value_tol)
+                        for a,b in zip(old[2],new[2]):
+                            self.assertEqual(a is None,b is None)
+                            if a is not None:
+                                torch.testing.assert_close(a,b,**grad_tol)
+                        for a,b in zip(old[3],new[3]):
+                            self.assertEqual(a is None,b is None)
+                            if a is not None:
+                                self.assertTrue(torch.equal(a,b))
+                        if frozen:
+                            self.assertTrue(all(p.grad is None for p in module.parameters()))
+
+    def test_attention_query_checkpoint_inactive_paths(self):
+        from rgformer import attention
+        cfg = deepcopy(DEFAULT_CONFIG["model"]["encoder"]["block"]["global_attention"])
+        module = SpatialAttention(8,8,2,cfg).eval()
+        x = torch.randn(1,5,8,requires_grad=True)
+        xyz = torch.randn(1,5,3)
+        mask = torch.ones(1,5,dtype=torch.bool)
+        with patch.object(attention,"checkpoint",
+                          side_effect=AssertionError("unnecessary checkpoint")):
+            # The public flag does not introduce an extra frame for a
+            # single query block. The caller can retain whole-module cp.
+            a = module(x,xyz,mask,x,xyz,mask,query_chunk=5,checkpoint_chunks=True)
+            a.square().mean().backward()
+            self.assertTrue(torch.isfinite(x.grad).all().item())
+            with torch.no_grad():
+                a = module(x,xyz,mask,x,xyz,mask,query_chunk=2,checkpoint_chunks=True)
+                b = module(x,xyz,mask,x,xyz,mask,query_chunk=2)
+            torch.testing.assert_close(a,b,rtol=0,atol=0)
+
     def test_no_bias_and_bf16(self):
         cfg = deepcopy(DEFAULT_CONFIG["model"]["structure_encoder"]["attention"])
         cfg["spatial_bias"] = False
@@ -1051,7 +1196,7 @@ class TestObservationHierarchy(unittest.TestCase):
                                                 for v in b[3]))
 
     def test_grc_static_chunk_replay_matches_residual_checkpoints(self):
-        from rgformer import encoder as implementation, convolution
+        from rgformer import encoder as implementation, convolution, attention
         from rgformer.config import effective_encoder_stage
         from torch.utils.checkpoint import checkpoint
 
@@ -1102,7 +1247,7 @@ class TestObservationHierarchy(unittest.TestCase):
                                 max_neighbors=max(cfg["neighbors"]), query_chunk=4,
                                 cache_static_messages=True)
                             args = (x, xyz, mask, geom, 4, 3)
-                            calls, edge_calls = [], []
+                            calls, edge_calls, attention_calls = [], [], []
                             sources = dict.fromkeys(gc_layers, 0)
                             def record_source(layer):
                                 def hook(*args):
@@ -1121,21 +1266,34 @@ class TestObservationHierarchy(unittest.TestCase):
                                 self.assertTrue(kwargs["preserve_rng_state"])
                                 edge_calls.append((fn.__self__, args))
                                 return checkpoint(fn, *args, **kwargs)
+                            def attention_cp(fn, *args, **kwargs):
+                                self.assertEqual(fn.__name__, "_attend_chunk")
+                                self.assertFalse(kwargs["use_reentrant"])
+                                self.assertTrue(kwargs["preserve_rng_state"])
+                                attention_calls.append(args)
+                                return checkpoint(fn, *args, **kwargs)
                             policy = implementation._checkpoint_static_chunks
                             torch.manual_seed(10504)
                             try:
                                 with (patch.object(implementation, "_checkpoint_static_chunks",
                                     side_effect=policy if split else lambda *a: False),
                                     patch.object(implementation, "checkpoint", residual_cp),
-                                    patch.object(convolution, "checkpoint", chunk_cp)):
+                                    patch.object(convolution, "checkpoint", chunk_cp),
+                                    patch.object(attention, "checkpoint", attention_cp)):
                                     with torch.autocast(device, dtype=torch.bfloat16, enabled=bf16):
                                         y = module(*args, use_checkpoint=True)
                                     self.assertTrue(all(v == 1 for v in sources.values()))
                                     if split:
                                         wanted = ([] if local_gc else ["_local_residual"]) + (
-                                            ["_global_attention"] if global_gc else
-                                            ["_global_residual"]) + ["_ffn_residual"]
+                                            [] if global_gc else ["_global_residual"]) + ["_ffn_residual"]
                                         self.assertEqual(calls, wanted)
+                                        self.assertEqual([a[0].shape[-2] for a in attention_calls],
+                                                         [3,3,3,2] if global_gc else [])
+                                        if global_gc:
+                                            self.assertTrue(all(
+                                                a[1] is attention_calls[0][1] and
+                                                a[2] is attention_calls[0][2] and
+                                                a[1].shape[-2] == 11 for a in attention_calls))
                                         self.assertEqual(len(edge_calls), len(gc_layers)*3)
                                         for layer in gc_layers:
                                             entries = [a for m,a in edge_calls if m is layer]
@@ -1149,6 +1307,7 @@ class TestObservationHierarchy(unittest.TestCase):
                                         self.assertEqual(calls, ["_local_residual",
                                             "_global_residual","_ffn_residual"])
                                         self.assertEqual(edge_calls, [])
+                                        self.assertEqual(attention_calls, [])
                                     fwd_rng = torch.get_rng_state().clone()
                                     fwd_cuda = (torch.cuda.get_rng_state().clone()
                                                 if device=="cuda" else None)
@@ -1193,7 +1352,7 @@ class TestObservationHierarchy(unittest.TestCase):
                                                 for p in module.parameters()))
 
     def test_grc_chunk_checkpoint_single_chunk_and_live_geometry_fallback(self):
-        from rgformer import encoder as implementation, convolution
+        from rgformer import encoder as implementation, convolution, attention
         from rgformer.config import effective_encoder_stage
         from torch.utils.checkpoint import checkpoint
 
@@ -1219,6 +1378,15 @@ class TestObservationHierarchy(unittest.TestCase):
                     self.assertTrue(torch.isfinite(u.grad).all().item())
         geom = Neighborhood.same_set(xyz,mask,max_neighbors=max(cfg["neighbors"]),
                                      query_chunk=2,cache_static_messages=True)
+        with (patch.object(implementation,"checkpoint",wraps=checkpoint) as cp,
+              patch.object(attention,"checkpoint",
+                           side_effect=AssertionError("single attention block replay"))):
+            y = module(x,xyz,mask,geom,2,5,use_checkpoint=True)
+            self.assertEqual([c.args[0].__name__ for c in cp.call_args_list],
+                             ["_global_attention","_ffn_residual"])
+            y.square().mean().backward()
+            self.assertTrue(torch.isfinite(x.grad).all().item())
+
         with (torch.no_grad(),patch.object(implementation,"checkpoint",
                 side_effect=AssertionError("checkpoint in no_grad")),
               patch.object(convolution,"checkpoint",
