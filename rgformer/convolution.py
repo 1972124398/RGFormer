@@ -441,7 +441,7 @@ def _gc_distinct_stored_upstream(a, b):
 
 
 def _repair_gc_weight_vjp(weights, g, denominator, ordinary, candidates):
-    """Recover selected near-root and all-tiny quotient VJPs in bounded blocks.
+    """Recover selected near-root, all-tiny and finite-range VJPs in blocks.
 
     Share each row's exact weight mass and weighted-upstream sum across
     its selected lanes. The first selected upstream also supplies the
@@ -686,12 +686,26 @@ class _GCWeightNormalization(torch.autograd.Function):
             # no expensive integer reduction. A valid zero-weight lane can
             # still have a nonzero derivative and must not be masked out.
             with torch.no_grad():
-                finite_row = (finite_endpoints & torch.isfinite(denominator)
-                              & (denominator > 0.) & ~wide
+                finite_inputs = (finite_endpoints & torch.isfinite(denominator)
+                                 & (denominator > 0.)
+                                 & torch.isfinite(weights).all(-1, keepdim=True)
+                                 & (weights >= 0.).all(-1, keepdim=True))
+                # The half-scale and combined-numerator paths protect the
+                # range of individual operations, not cancellation in the
+                # weighted sum or the EPS pseudo-mass. A wide lane can also
+                # invalidate a *different*, otherwise small lane in its row.
+                # Recover the whole valid row with the stored-factor quotient
+                # (including zero weights), even if its true VJP overflows.
+                # A nonfinite denominator or actual nonfinite input is not
+                # recoverable under the stored-D contract.
+                range_row = (wide | wide_delta.any(-1, keepdim=True)
+                             | wide_residual.any(-1, keepdim=True)
+                             | ~torch.isfinite(estimate)
+                             | ~torch.isfinite(dot)
+                             | (valid & ~torch.isfinite(grad)).any(-1, keepdim=True))
+                finite_row = (finite_inputs & ~wide
                               & ~wide_delta.any(-1, keepdim=True)
-                              & ~wide_residual.any(-1, keepdim=True)
-                              & torch.isfinite(weights).all(-1, keepdim=True)
-                              & (weights >= 0.).all(-1, keepdim=True))
+                              & ~wide_residual.any(-1, keepdim=True))
                 nonzero_g = _stored_fp32_nonzero(g)
                 competition = (valid & _stored_fp32_nonzero(weights.resolve_neg())
                                & _gc_distinct_stored_upstream(g, anchor)).any(
@@ -714,6 +728,10 @@ class _GCWeightNormalization(torch.autograd.Function):
                         valid & eligible & (scale > 0.)
                         & torch.isfinite(scale) & torch.isfinite(grad)
                         & (grad.abs() <= scale * (32 * torch.finfo(torch.float32).eps)))
+                # Keep the original near-root and all-tiny selection, then
+                # add finite-range rows. The integer repair is value-only;
+                # the original live analytic VJP above still owns derivatives.
+                candidates = candidates | (valid & finite_inputs & range_row)
                 repaired = _repair_gc_weight_vjp(
                     weights, g, denominator, grad, candidates)
             if repaired is not grad:

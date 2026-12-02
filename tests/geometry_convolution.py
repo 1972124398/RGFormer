@@ -5612,6 +5612,170 @@ class TestComponents(unittest.TestCase):
                     self.assertEqual(y[1].count_nonzero().item(),0)
                     self.assertEqual(y[0,:,1].count_nonzero().item(),0)
 
+    def test_gc_finite_range_quotient_exact_rounding(self):
+        """Finite range failures must not erase another lane's quotient."""
+        from torch.utils.checkpoint import checkpoint
+        import rgformer.convolution as conv
+
+        maximum = torch.finfo(torch.float32).max
+        # D<1 combined numerator, wide centered difference, overflowing
+        # residual, nonfinite weighted estimate, valid zero weights and
+        # very large D. Each row has one invalid NaN upstream.
+        rows = [
+            ([.125]*4, [0.,2.**126,2.**60,-2.**126]),
+            ([.125]*4, [0.,maximum,2.**60,-maximum]),
+            ([.5,.5,.5,0.], [maximum,maximum,maximum,-maximum]),
+            ([.5]*4, [maximum,maximum,maximum,-maximum]),
+            ([.7]*10, [maximum]*10),
+            ([2.**126,2.**126,0.,0.], [maximum,-maximum,1.,-maximum]),
+            ([.125,.125,0.,.125,.125], [0.,2.**126,0.,2.**60,-2.**126]),
+        ]
+        width = 11
+        w0 = torch.tensor([w+[0.]*(width-len(w)) for w,g in rows])
+        g0 = torch.tensor([g+[float("nan")]*(width-len(g)) for w,g in rows])
+        mask = torch.tensor([[True]*len(w)+[False]*(width-len(w))
+                             for w,g in rows]).unsqueeze(1)
+        for sign in (1.,-1.):
+            for budget,replay in ((3,True),(65536,False)):
+                with self.subTest(sign=sign,budget=budget,replay=replay):
+                    w = w0.repeat(2,1,1).transpose(0,1).requires_grad_()
+                    g = (sign*g0).repeat(2,1,1).transpose(0,1).requires_grad_()
+                    d = EPS + w.detach().sum(-1,keepdim=True)
+                    fn = lambda x: conv._normalize_gc_weights(x,mask)
+                    with patch("rgformer.convolution._WEIGHTED_REPAIR_ITEMS",budget), patch(
+                            "rgformer.components._WEIGHTED_REPAIR_ITEMS",budget):
+                        with torch.autocast("cpu",dtype=torch.bfloat16):
+                            p = checkpoint(fn,w,use_reentrant=False) if replay else fn(w)
+                            a, = torch.autograd.grad(p,w,g,create_graph=True)
+                    self.assertTrue(torch.equal(p,w.detach()/d))
+                    for i,(ww,gg) in enumerate(rows):
+                        mass = [Fraction.from_float(float(v)) for v in w0[i,:len(ww)]]
+                        vals = [Fraction.from_float(float(v)) for v in g[i,0,:len(gg)].detach()]
+                        divisor = Fraction.from_float(float(d[i,0,0]))**2
+                        bits = [_rational_reference_bits((
+                            sum(x*(v-b) for x,b in zip(mass,vals))
+                            + Fraction.from_float(EPS)*v)/divisor) for v in vals]
+                        for group in (0,1):
+                            self.assertEqual(a[i,group,:len(ww)].view(torch.int32).tolist(),bits)
+                    self.assertEqual(a.masked_select(~mask.expand_as(a)).count_nonzero().item(),0)
+                    # The selected small-D lane still differentiates through
+                    # the original live quotient with respect to upstream.
+                    mixed, = torch.autograd.grad(a[0,0,0],g)
+                    rw = w[0,0,:4].detach().double().requires_grad_()
+                    rg = g[0,0,:4].detach().double().requires_grad_()
+                    rp = rw/(EPS+rw.sum())
+                    ra, = torch.autograd.grad(rp,rw,rg,create_graph=True)
+                    rm, = torch.autograd.grad(ra[0],rg)
+                    torch.testing.assert_close(mixed[0,0,:4],rm.float(),rtol=4e-6,atol=0.)
+                    self.assertEqual(mixed.masked_select(~mask.expand_as(mixed)).count_nonzero().item(),0)
+
+        # Actual Inf upstream and denominator overflow are outside the
+        # finite stored-factor contract. Neither is sent to integer repair.
+        w = torch.tensor([[.125,.125],[maximum,maximum]],requires_grad=True)
+        g = torch.tensor([[float("inf"),0.],[1.,-1.]])
+        live = torch.ones_like(w,dtype=torch.bool)
+        original = conv._repair_gc_weight_vjp
+        def observe(weights,g,denominator,ordinary,candidates):
+            self.assertFalse(candidates.any())
+            return original(weights,g,denominator,ordinary,candidates)
+        with patch("rgformer.convolution._repair_gc_weight_vjp",observe):
+            a, = torch.autograd.grad(conv._normalize_gc_weights(w,live),w,g)
+        self.assertFalse(torch.isfinite(a[0]).all())
+
+    def test_gc_finite_range_quotient_real_grouped_edge_vjp(self):
+        """Real GC edge weights receive the rescued small competitive lane."""
+        from torch.utils.checkpoint import checkpoint
+        import rgformer.convolution as conv
+
+        cfg = gc_config(bottleneck_dim=2,kernel_hidden_dims=[],
+                        position_hidden_dims=[],weight_hidden_dims=[],
+                        stats_hidden_dims=[],scale_gate_hidden_dims=[],
+                        include_unweighted_mean=False,use_eigenvalues=False)
+        for bf16 in (False,True):
+            for replay in (False,True):
+                with self.subTest(bf16=bf16,replay=replay):
+                    net = GeometryConvolution(2,1,[6],cfg).eval()
+                    with torch.no_grad():
+                        for parameter in net.parameters():
+                            parameter.zero_()
+                        net.source.weight.copy_(torch.eye(2))
+                        net.scales[0].kernel.last.bias[0] = 20.
+                        net.scales[0].weight.mlp.first.bias[0] = -3.
+                        net.out.weight[0,2] = 1.
+                    xyz = torch.zeros(2,6,3)
+                    mask = torch.tensor([[True]*5+[False],[False]*6])
+                    xyz[~mask] = float("nan")
+                    ids = torch.zeros(2,2,dtype=torch.long)
+                    am = torch.tensor([[True,False],[False,False]])
+                    anchors = torch.zeros(2,2,3)
+                    anchors[~am] = float("nan")
+                    geom = geometry((xyz,mask,anchors,am,ids),6,1)
+                    target,a,b,c = [int(i) for i in geom.indices[0,0].tolist()
+                                    if i not in (0,5)]
+                    x = torch.zeros(2,2,6,2)
+                    x[0,:,target,1] = 1.
+                    x[0,:,a,0] = 1.
+                    x[0,:,b,0] = 2.**-65
+                    x[0,:,c,0] = -1.
+                    x = x.masked_fill(~mask[:,None,:,None],float("nan")).requires_grad_()
+                    records = []
+                    original = conv._normalize_gc_weights
+                    def observe(w,valid):
+                        p = original(w,valid)
+                        if w.requires_grad and p.requires_grad:
+                            w.retain_grad()
+                            p.retain_grad()
+                            records.append((w,p,valid))
+                        return p
+                    fn = lambda f: net(f,geom,message_chunk=2)
+                    with patch("rgformer.convolution._normalize_gc_weights",observe):
+                        with torch.autocast("cpu",dtype=torch.bfloat16,enabled=bf16):
+                            y = checkpoint(fn,x,use_reentrant=False) if replay else fn(x)
+                        grad = torch.zeros_like(y)
+                        grad[0,:,0,0] = 2.**125
+                        y.backward(grad)
+                    checked = 0
+                    expected_parameter = None
+                    for w,p,valid in records:
+                        if w.grad is None or p.grad is None:
+                            continue
+                        d = EPS + w.detach().sum(-1,keepdim=True)
+                        target_terms = []
+                        for group in (0,1):
+                            live = valid[0,0,0]
+                            mass = [Fraction.from_float(float(v)) for v in w[0,group,0,live].detach()]
+                            vals = [Fraction.from_float(float(v)) for v in p.grad[0,group,0,live]]
+                            divisor = Fraction.from_float(float(d[0,group,0,0]))**2
+                            self.assertLess(float(d[0,group,0,0]),1.)
+                            self.assertGreater(max(abs(float(v)) for v in vals),
+                                               torch.finfo(torch.float32).max*.25*float(d[0,group,0,0]))
+                            expected = [_rational_reference_bits((
+                                sum(a*(v-b) for a,b in zip(mass,vals))
+                                + Fraction.from_float(EPS)*v)/divisor) for v in vals]
+                            self.assertEqual(w.grad[0,group,0,live].view(torch.int32).tolist(),expected)
+                            key = (geom.indices[0,0,live] == target).nonzero(as_tuple=True)[0].item()
+                            target_terms.append(float(torch.tensor(expected[key],dtype=torch.int32).view(torch.float32)))
+                            checked += 1
+                        # The one nonzero target-only input equals 1. The
+                        # radial weight is 1 at these coincident coordinates.
+                        sigmoid = 1./(1.+math.exp(3.))
+                        expected_parameter = sum(target_terms)*sigmoid*(1.-sigmoid)
+                        self.assertEqual(w.grad.masked_select(~valid.expand_as(w)).count_nonzero().item(),0)
+                    self.assertGreaterEqual(checked,2)
+                    # The target-only feature drives this learned weight
+                    # coefficient, so its gradient cannot be an erased zero.
+                    parameter_grad = net.scales[0].weight.mlp.first.weight.grad[0,3]
+                    self.assertTrue(torch.isfinite(parameter_grad))
+                    self.assertLess(parameter_grad.item(),0.)
+                    self.assertIsNotNone(expected_parameter)
+                    torch.testing.assert_close(parameter_grad,parameter_grad.new_tensor(expected_parameter),
+                                               rtol=.01 if bf16 else 4e-6,atol=0.)
+                    self.assertTrue(torch.isfinite(x.grad).all())
+                    self.assertEqual(x.grad.masked_select(
+                        ~mask[:,None,:,None].expand_as(x)).count_nonzero().item(),0)
+                    self.assertEqual(y[1].count_nonzero().item(),0)
+                    self.assertEqual(y[0,:,1].count_nonzero().item(),0)
+
     def test_gc_weight_vjp_preserves_pairwise_cancellation_and_epsilon(self):
         from torch.utils.checkpoint import checkpoint
 
