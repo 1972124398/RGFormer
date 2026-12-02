@@ -362,6 +362,84 @@ class _MixedUnitCornerMean(torch.autograd.Function):
             return torch.where(half_units, g * 0.5, g * 0.25), None
 
 
+# In this band the rounded norm can have very few significant bits.
+# Above the beta cutoff, every quadratic value in the band rounds to
+# zero even before the corner mean; the detached matrix need not perform
+# additional work. The live VJP can still be representable.
+_TINY_CORNER_UNIT = 2.0 ** -126
+_TINY_CORNER_BAND = 2.0 ** -125
+_TINY_CORNER_FORWARD_BETA = 2.0 ** -100
+
+
+def _tiny_corner_mask(delta, distance, half_units):
+    return ((distance < _TINY_CORNER_BAND) & ~half_units
+            & (delta != 0).any(dim=-1))
+
+
+def _tiny_corner_work(delta, active, beta):
+    """Normal working units for finite nonzero near-subnormal vectors."""
+    x = delta.masked_fill(~active[..., None], 0.0)
+    work = x / _TINY_CORNER_UNIT
+    # On active rows each coordinate has magnitude < 2 and every
+    # nonzero stored coordinate is at least 2**-23 in these units.
+    # A large beta is necessarily on the quadratic branch; capping the
+    # comparison value above the entire band avoids overflowing beta/u.
+    beta_units = min(float(np.float32(beta)) / _TINY_CORNER_UNIT, 4.0)
+    return x, work, beta_units
+
+
+def _tiny_corner_forward(delta, active, beta):
+    """Evaluate rho of the unrounded length in common binary units.
+
+    In the quadratic region use sum(x_i**2)/(2*beta), not a rounded
+    physical norm followed by a square. In the linear region subtract
+    half beta in work units before restoring the physical result.
+    """
+    _, work, beta_units = _tiny_corner_work(delta, active, beta)
+    squares = work.square().sum(dim=-1)
+    length = squares.sqrt()
+    bm, be = math.frexp(float(np.float32(beta)))
+    quadratic = _restore_fp32_units(
+        squares / (2.0 * bm),
+        torch.full_like(squares, -252 - be, dtype=torch.int32))
+    linear = (length - 0.5 * beta_units) * _TINY_CORNER_UNIT
+    return torch.where(length < beta_units, quadratic, linear)
+
+
+def _tiny_corner_vjp(delta, active, beta, upstream):
+    """Physical radial VJP without a rounded subnormal norm or slope."""
+    x, work, beta_units = _tiny_corner_work(delta, active, beta)
+    length = torch.linalg.vector_norm(work, dim=-1, keepdim=True)
+    small = length < beta_units
+    g = upstream.masked_fill(~active[..., None], 0.0)
+    beta_t = x.new_tensor(beta)
+    # d rho(||x||)/dx = x/beta in the quadratic region, including
+    # the origin. No norm or unit direction is needed for that branch.
+    quad = _quadratic_vjp(x.masked_fill(~small, 0.0), beta_t,
+                          g.expand_as(x).masked_fill(~small, 0.0))
+    direction = work / length.masked_fill(length == 0, 1.0)
+    return torch.where(small, quad, g * direction)
+
+
+class _TinyCornerRadial(torch.autograd.Function):
+    """Replace only selected values and VJPs; preserve ordinary live graph."""
+
+    @staticmethod
+    def forward(ctx, delta, radial, active, beta):
+        ctx.save_for_backward(delta, active)
+        ctx.beta = beta
+        if beta > _TINY_CORNER_FORWARD_BETA:
+            return radial
+        return torch.where(active, _tiny_corner_forward(delta, active, beta), radial)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        delta, active = ctx.saved_tensors
+        with torch.autocast(device_type=delta.device.type, enabled=False):
+            grad = _tiny_corner_vjp(delta, active, ctx.beta, grad_output[..., None])
+            return grad, grad_output.masked_fill(active, 0.0), None, None
+
+
 def _radial_corner_terms(delta, beta):
     """The same FP32 radial cost and numerical units for every corner."""
     distance, half_units = spatial_norm_half_units(delta)
@@ -369,6 +447,14 @@ def _radial_corner_terms(delta, beta):
     # segment (beta itself is representable). In half units the radial
     # cost is distance/2 - beta/4, including the actual beta correction.
     radial = torch.where(half_units, distance - 0.25 * beta, _rho(distance, beta))
+    live = torch.is_grad_enabled() and delta.requires_grad
+    if live or beta <= _TINY_CORNER_FORWARD_BETA:
+        with torch.no_grad():
+            active = _tiny_corner_mask(delta, distance, half_units)
+        if live:
+            radial = _TinyCornerRadial.apply(delta, radial, active, beta)
+        else:
+            radial = torch.where(active, _tiny_corner_forward(delta, active, beta), radial)
     return radial, half_units
 
 
@@ -720,6 +806,10 @@ class _ExtendedSelectedCornerMean(torch.autograd.Function):
                 upstream.expand_as(physical).masked_fill(~small, 0.0))
             radial_grad = torch.where(small, quadratic, upstream)
             grad = _norm_vjp(vector, scale, direction_units, length, radial_grad)
+            with torch.no_grad():
+                active = _tiny_corner_mask(delta, physical.squeeze(-1), wide)
+            tiny_grad = _tiny_corner_vjp(delta, active, ctx.beta, upstream)
+            grad = torch.where(active[..., None], tiny_grad, grad)
             return grad, None, None, None
 
 

@@ -1,6 +1,37 @@
-# RGFormer 施工证据 · v4.1.136 / EC-136
+# RGFormer 施工证据 · v4.1.137 / EC-137
 
-本文件集中记录当前施工证据与关键历史实测。EC-136 的生产实现与实际 CPU 证据如下；EC-135 及之前的历史证据保留。
+本文件集中记录当前施工证据与关键历史实测。EC-137 的生产实现与实际 CPU 证据如下；EC-136 及之前的历史证据保留。
+
+## EC-137 · D4 次正规角点径向代价与解析梯度恢复
+
+**状态：** 生产代码完成，直接相关 CPU 功能测试通过。自主选择已复现的 D4/SmoothL1 数学偏差，依据 DESIGN §5.1–5.3、§6.1、§8.3；保持正式几何、匹配、两项损失、FP32 网络关键路径及配置。输入 Git `868523acb25b1d77348acf3fdbe1e7124dab7d14`，输入 ZIP SHA256 `13f88009d925e2d745353532a2a48be4279c69dc5fd5a573958998eda5bea402`。
+
+### 已复现生产缺陷
+
+- 令 u=2**-149，两个实际板件的第一块对应角点中心差为 (u,u,u)，第二块完全重合，正常板长宽、轴对齐、参考顺序倒置，禁用厚度项。实际范数为 sqrt(3)*u，而旧物理 FP32 范数已先舍入为 2u。beta=2u 时，旧矩阵/匹配后代价为1u，但旧中心 VJP 为每轴0.5773502588272095，独立解析二次区参考为0.5；修复后值仍为1u，梯度为0.5。beta=3u 时旧匹配代价为1u、中心 VJP 为每轴0.38490018248558044；实际二次代价恰为0.5u，应最近偶数舍入为0，修复后代价0、梯度0.3333333432674408。beta=4u 时旧梯度0.28867512941360474，修复后0.25。上述为正常板件尺寸、极小中心偏移及极小合法 beta 的范围诊断，并非真实数据分布或推荐超参数。
+- 线性区同样不能先对物理范数与半 beta 单独进行次正规舍入。beta=u、原中心差三分量各为 u 时，修复后的对应四角代价为1u，方向 VJP 为1/sqrt(3)。
+
+### 生产实现
+
+- `rgformer/losses.py` 新增 `_tiny_corner_mask`、`_tiny_corner_work`、`_tiny_corner_forward`、`_tiny_corner_vjp` 和 `_TinyCornerRadial`。风险带为原物理距离严格低于2**-125的有限非零普通单位向量；排除 half/wide 输入和真零。将实际 FP32 分量除以2**-126，令非零分量进入正常工作尺度；二次区直接对工作向量平方和除以实际存储 beta 的尾数并恢复二进制指数，避免平方已舍入的范数；线性区先在共同单位扣除半 beta，再恢复物理值。`_radial_corner_terms` 仍是矩阵及匹配后重算的共用入口；`_ExtendedSelectedCornerMean.backward` 也对同一选中宽行中的普通极小向量复用直接 VJP。
+- 对匹配后选中角点，在二次区直接用 `g*delta/beta`，复用现有小斜率指数恢复；线性区使用工作单位方向 `g*delta/||delta||`。自定义函数将校正梯度直接交还原 live delta，仅非候选将上游传回原 norm/rho 图；不对选择掩码求导，不 detach 中心/旋转/尺寸，不改变 D4 首最小、Hungarian、原四角均值、真实非有限传播或跨步训练。
+- 当 beta > 2**-100，风险带内所有对应二次代价必舍入为零，故无梯度矩阵保持原计算，不新增本轮候选扫描；匹配后活图仍执行候选筛选及直接 VJP。其他合法 beta 的矩阵在现有 tile 中使用设备内掩码和 FP32 工作单位，无额外 host scalar 决策、不新增持久缓存、FP64 网络运算或依赖。普通 forward、half/wide 路径及既有修复保持。该实现是局部 FP32 范围恢复而非全域精确平方和/开方、比值及最近偶数舍入保证；四角及样本均值仍保留原存储代价边界。
+
+### 实际功能证据
+
+Linux CPU / Python 3.13.5 / PyTorch 2.10.0+cpu，CUDA unavailable，torch CPU 两线程。新增两项定向测试实际通过（3.118秒）；最终完整 `tests.set_supervision` 47项（46通过、1 CUDA BF16 跳过、0失败/错误，15.881秒）。
+
+```text
+tests.set_supervision.TestPlateSetMath.test_subnormal_corner_norm_uses_unrounded_radial_and_vjp
+tests.set_supervision.TestRealSampleSupervision.test_real_subnormal_corner_radius_reaches_center_head
+tests.set_supervision
+```
+
+测试涵盖实际两板矩阵/反序 Hungarian、D4八等价、不同 pair tile、次正规 beta 的线性/二次分支、精确半单位中点、符号与真零、普通 beta 大上游下的极小分量 VJP、FP32/CPU BF16 非重入 checkpoint；独立参考来自实际存储分量的 binary64 平方和及解析方向，而非调用被测损失。真实两板 RGFormer 使用包内点云、完整 N+1 自身历史、实际 FP32 最后预测 Linear、实际参数化和目标中心校准；一个目标偏移、另一个完全匹配，配合既有 EC-135 多板非单位权重修复，未加权 Plate metric=0 而实际加权 Plate=2**-50，两个 ADD 中心 VJP 之和与最终中心偏置梯度为 (+,-,+)2**98。FP32 与 CPU BF16 checkpoint 两路实际总损失和反向均通过。固定几何头及极端参数仅为诊断，不是工业学习结果。
+
+### 边界与累计待验
+
+本轮未执行目标 Windows/CUDA BF16、FTZ、默认容量及真实数据/训练资源实测，未重跑全量 test_core、training_engine 或完整 CLI。原 FP32 相减及位模式在 FTZ 后端可能已冲刷；三项平方和、平方根和比值在工作单位仍有常规舍入，近中点、后续均值、极小上游梯度和非候选舍入不宣称全域修复。普通 beta 不增加无梯度矩阵额外计算，但匹配后活图增加候选掩码/局部 VJP 运算；极小 beta 矩阵也增加 tile 内工作区。未测性能，不承诺训练吞吐、学习或正常 EOS 改善。全部 EC-01 至 EC-136 原有效待验与历史 v4.1.111 学习证据保持，按 README §7 / DESIGN §11.2 集中完成，无需用户本轮单独验证。
 
 ## EC-136 · D4 薄板角点差原始乘积残差恢复
 
