@@ -132,6 +132,73 @@ def scalar_volume(pred, ref, cfg):
 
 
 class TestSurfaceMetrics(unittest.TestCase):
+    def test_center_subtraction_tails_preserve_normal_gap(self):
+        from fractions import Fraction
+        from rgformer import metrics
+
+        a = math.sqrt(.5)
+        frame = np.array([[a, 0., a], [0., -1., 0.], [a, 0., -a]])
+
+        def exact_projection(source, target, axis):
+            return float(sum((Fraction(float(s))-Fraction(float(t))) * Fraction(float(r))
+                             for s, t, r in zip(source, target, axis)))
+
+        # The high difference alone is (1, 0, 1) and its normal
+        # projection is exactly zero. The original center operands
+        # instead imply a signed gap. Test both subtraction orders,
+        # signs, different binary units, and the ordinary zero-tail row.
+        for power in (-300, 0, 300):
+            unit = 2.**power
+            tiny = unit * 2.**-60
+            source = np.array([unit, 0., unit])
+            targets = np.array([[tiny, 0., 0.], [-tiny, 0., 0.],
+                                [0., 0., 0.], [unit, 0., unit]])
+            rotations = np.repeat(frame[None], len(targets), axis=0)
+            expected = [exact_projection(source, target, frame[:, 2])
+                        for target in targets]
+            saved = targets.copy()
+            got, relative = metrics._local_transform(source, frame, targets, rotations)
+            np.testing.assert_array_equal(got[:, 2], expected)
+            np.testing.assert_array_equal(relative, np.repeat(np.eye(3)[None], len(targets), axis=0))
+            np.testing.assert_array_equal(targets, saved)
+            ordinary = metrics._center_projection(source-targets, rotations)
+            np.testing.assert_array_equal(got[:, :2], ordinary[:, :2])
+            self.assertEqual(ordinary[0, 2], 0.)
+            self.assertNotEqual(expected[0], 0.)
+            for target, expected_gap in zip(targets, expected):
+                reverse, _ = metrics._local_transform(target, frame, source[None], frame[None])
+                self.assertEqual(reverse[0, 2], -expected_gap)
+
+            size = (4.*unit, 4.*unit, 2.**-64*unit)
+            pred = geometry(board(source, size, frame))
+            ref = geometry(board(targets[0], size, frame))
+            cfg = rules(surface_grid_size=1, surface_tolerance_ratio=2.**-65,
+                        volume_iou=False)
+            actual = evaluate_geometry(pred, ref, cfg, chunks=SMALL)
+            self.assertEqual((actual["C"], actual["Q"], actual["F"]), (0., 0., 0.))
+            self.assertEqual(actual["mean_distance"], abs(expected[0]))
+            self.assertEqual(actual["mean_normalized_distance"],
+                             abs(expected[0])/actual["reference_diameter"])
+
+        # A very wide exponent spread retains the third low term;
+        # exact common-center cancellation must still produce zero.
+        source = np.array([1., 0., 1.])
+        target = np.array([[2.**-1000, 0., 0.]])
+        got, _ = metrics._local_transform(source, frame, target, frame[None])
+        self.assertEqual(got[0, 2], exact_projection(source, target[0], frame[:, 2]))
+        translated = np.array([2.**50, 0., 2.**50])
+        got, _ = metrics._local_transform(translated+source, frame,
+                                          translated[None], frame[None])
+        self.assertEqual(got[0, 2], 0.)
+
+        # Nonzero product low words and subtraction low words must be
+        # summed together, not rounded in two independent projections.
+        frame2 = np.array([[.8, 0., .6], [0., 1., 0.], [-.6, 0., .8]])
+        source = np.array([1.1, 0., -.825])
+        target = np.array([[2.**-60, 0., 0.]])
+        got, _ = metrics._local_transform(source, frame2, target, frame2[None])
+        self.assertEqual(got[0, 2], exact_projection(source, target[0], frame2[:, 2]))
+
     def test_local_projection_tails_preserve_normal_and_face_distances(self):
         from fractions import Fraction
         from rgformer import metrics
@@ -1214,6 +1281,36 @@ class TestSurfaceMetrics(unittest.TestCase):
 
 
 class TestVolumeMetrics(unittest.TestCase):
+    def test_center_subtraction_tails_preserve_disjoint_material(self):
+        from fractions import Fraction
+        from rgformer import metrics
+
+        a = math.sqrt(.5)
+        frame = np.array([[a, 0., a], [0., -1., 0.], [a, 0., -a]])
+        for power in (-300, 0, 300):
+            unit = 2.**power
+            size = (4.*unit, 4.*unit, 2.**-64*unit)
+            half = Fraction(float(size[2])) / 2
+            centers = np.array([[unit, 0., unit], [2.**-60*unit, 0., 0.]])
+            # Independent proof for every PCG64 sample, not a rounded
+            # absolute-world reconstruction: the signed normal gap is
+            # greater than both boxes' combined half-thickness.
+            gap = sum((Fraction(float(x))-Fraction(float(y))) * Fraction(float(r))
+                      for x, y, r in zip(centers[0], centers[1], frame[:, 2]))
+            self.assertGreater(abs(gap), 2*half)
+            pred = geometry(board(centers[0], size, frame))
+            ref = geometry(board(centers[1], size, frame))
+            cfg = rules(surface_grid_size=1, surface_tolerance_ratio=2.**-65,
+                        volume_iou=True, volume_samples_per_plate=513, seed=3)
+            for chunks in (GeometryChunks(points=37, plates=1, corners=4),
+                           GeometryChunks(points=1024, plates=8, corners=32)):
+                for first, second in ((pred, ref), (ref, pred)):
+                    actual = evaluate_geometry(first, second, cfg, chunks=chunks)
+                    self.assertEqual(actual["volume_iou"], 0.)
+                    self.assertEqual(actual["mean_distance"], abs(float(gap)))
+                # Exact shared-axis identity and true overlap remain.
+                self.assertEqual(evaluate_geometry(ref, ref, cfg, chunks=chunks)["volume_iou"], 1.)
+
     def test_local_projection_tails_preserve_material_first_cover(self):
         from fractions import Fraction
         import hashlib

@@ -333,10 +333,10 @@ def _reference_diameter(ref: _PlateSet, chunk: int, cancelled=None) -> float:
 
 
 def _restore_dot_tails(ordinary, left, right, *, addends=None):
-    """Recover small finite three-term dots of stored float64 operands.
+    """Recover small finite dots of stored float64 operands.
 
-    Inputs are compact candidate arrays: one value and two length-three
-    vectors per candidate. Keep ordinary values for noncompeting terms
+    Inputs are compact candidate arrays: one value and two equal-width
+    vectors per candidate (three products, or six for a center difference). Keep ordinary values for noncompeting terms
     and uncertain range boundaries. The returned array is privately owned
     by the caller (advanced indexing); neither operand is modified.
     Optional stored scalar addends join the same compensated sum, rather
@@ -392,7 +392,7 @@ def _restore_dot_tails(ordinary, left, right, *, addends=None):
     if addends is not None:
         finite &= np.isfinite(extra).all(axis=1)
     for i in np.flatnonzero(finite):
-        # fsum resolves cancellation among the six actual product words.
+        # fsum resolves cancellation among the actual product words.
         # Do not turn an uncertain range or an existing nonfinite result
         # into a finite answer merely to keep evaluation running.
         try:
@@ -443,21 +443,22 @@ def _relative_frame(source_rotation, rotation):
     return np.where(shared, exact, relative)
 
 
-def _center_projection(delta, rotation):
-    """Project rounded center differences, retaining near-cancelling dot tails.
+def _center_projection(delta, rotation, *, centers=None):
+    """Project center differences, retaining near-cancelling product tails.
 
     The ordinary einsum remains the answer outside the cancellation band.
-    In particular, a thin tilted board can have a real normal separation
-    even when the three rounded products sum to zero. Repair only signed
-    competing products, using float64 mantissa TwoProduct and fsum, not
-    a geometry tolerance or a change to the stored rotation.
+    A thin tilted board can have a real normal separation even if the
+    three rounded products sum to zero. If original centers are available
+    (the production transform), recover each center subtraction's low
+    word as well. Evaluate the high and low differences in one compensated
+    dot rather than rounding their projections separately.
 
-    Work is bounded by the current target block (three axes per target).
-    In a common binary unit the product error words cannot overflow.
-    Very widely separated exponents use physical-unit words instead, so
-    a tiny third term can survive exact cancellation of the leading pair.
-    This does not recover errors already made in the center subtraction,
-    nor promise correctly rounded dots at every subnormal/range boundary.
+    Work is bounded by the current target block, with subtraction tails
+    constructed only for candidate axes. Using the difference expansion
+    rather than six absolute-center products preserves small differences
+    under common translations. No geometry tolerance or rotation fitting
+    is introduced. This does not retain a two-word projected center for
+    later point/face arithmetic or guarantee every subnormal/range case.
     """
     ordinary = np.einsum("bi,bij->bj", delta, rotation)
     # A rotation coefficient has magnitude at most one (up to the
@@ -469,14 +470,42 @@ def _center_projection(delta, rotation):
     rows, axes = np.nonzero(candidate)
     if not len(rows):
         return ordinary
-    ordinary[rows, axes] = _restore_dot_tails(
-        ordinary[rows, axes], delta[rows], rotation[rows, :, axes])
+    high = delta[rows]
+    coeff = rotation[rows, :, axes]
+    restored = ordinary[rows, axes]
+    if centers is None:
+        restored = _restore_dot_tails(restored, high, coeff)
+    else:
+        # FastTwoSum on (source + (-target)), ordered by magnitude.
+        # For a finite rounded subtraction, major and minor retain the
+        # original operands; minor - (high - major) is its signed tail.
+        source_center, target_centers = centers
+        neg_target = -target_centers[rows]
+        source_major = np.abs(source_center) >= np.abs(neg_target)
+        major = np.where(source_major, source_center, neg_target)
+        minor = np.where(source_major, neg_target, source_center)
+        low = minor - (high - major)
+        # Zero-tail rows still use the original EC-118 three-product
+        # repair. Include every nonzero subtraction tail in the same
+        # fsum as the original products, including tails that are the
+        # sole surviving term of an otherwise exact cancellation.
+        extended = (low != 0.).any(axis=1)
+        if (~extended).any():
+            restored[~extended] = _restore_dot_tails(
+                restored[~extended], high[~extended], coeff[~extended])
+        if extended.any():
+            values = np.concatenate((high[extended], low[extended]), axis=1)
+            coefficients = np.concatenate((coeff[extended], coeff[extended]), axis=1)
+            restored[extended] = _restore_dot_tails(
+                restored[extended], values, coefficients)
+    ordinary[rows, axes] = restored
     return ordinary
 
 
 def _local_transform(source_center, source_rotation, center, rotation):
     """Source-to-target transform shared by surface and material evaluation."""
-    center_local = _center_projection(source_center - center, rotation)
+    center_local = _center_projection(source_center - center, rotation,
+                                      centers=(source_center, center))
     relative = _relative_frame(source_rotation, rotation)
     return center_local, relative
 
