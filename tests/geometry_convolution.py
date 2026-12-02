@@ -4861,6 +4861,91 @@ class TestComponents(unittest.TestCase):
                     for a, n in zip(ga, gn):
                         torch.testing.assert_close(a, n, rtol=0, atol=0)
 
+    def test_layer_norm_affine_tiny_product_vjp(self):
+        """Do not round a tiny affine direction before inverse-std amplification."""
+        from contextlib import nullcontext
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for device in devices:
+            modes = [False] + ([True] if device == "cpu" or
+                               torch.cuda.is_bf16_supported() else [])
+            for amp in modes:
+                with self.subTest(device=device, bf16=amp):
+                    dtype = torch.bfloat16 if amp else torch.float32
+                    context = lambda: (torch.autocast(device_type=device, dtype=torch.bfloat16)
+                                       if amp else nullcontext())
+                    norm = RangeSafeLayerNorm(4, bias=False).to(device, dtype=dtype)
+                    with torch.no_grad():
+                        norm.weight.fill_(2.**-80)
+                    # The FP32 case has products below half a subnormal.
+                    # BF16 uses larger factors to keep dx at its feature
+                    # storage boundary representable (normal even in FP32).
+                    scale = 2.**(-54 if amp else -70)
+                    near = [1., 1., 1.+2.**-7, 1.]
+                    raw = torch.tensor([[1e20]*4, near, [1e20]*4, [1., -2., 3., 4.]],
+                                       device=device, dtype=dtype)
+                    x = raw.T.contiguous().T.detach().requires_grad_()
+                    g = torch.tensor([[scale, -scale, scale, -scale],
+                                      [scale, -scale, 0., scale], [0.]*4,
+                                      [1., -2., 3., 4.]],
+                                     device=device, dtype=dtype).requires_grad_()
+                    with context():
+                        y = norm(x)
+                        native = F.layer_norm(x[-1:], (4,), norm.weight, None, norm.eps)
+                    xr = x.detach().double().requires_grad_()
+                    wr = norm.weight.detach().double().requires_grad_()
+                    gr = g.detach().double().requires_grad_()
+                    d = xr - xr[..., :1].detach()
+                    c = d - d.mean(-1, keepdim=True)
+                    ref = c / (c.square().mean(-1, keepdim=True) + norm.eps).sqrt() * wr
+                    dx = torch.autograd.grad(y, x, g, create_graph=True)[0]
+                    truth = torch.autograd.grad(ref, xr, gr, create_graph=True)[0]
+                    expected = truth.detach().to(dtype)
+                    # Read final stored words on CPU, so a device float
+                    # comparison cannot silently treat a lost subnormal as 0.
+                    got_cpu = dx[:3].detach().cpu().float().double()
+                    want_cpu = expected[:3].cpu().float().double()
+                    self.assertTrue((got_cpu[0] != 0).all())
+                    torch.testing.assert_close(got_cpu, want_cpu, rtol=.025 if amp else 4e-6,
+                                               atol=0. if amp else 2.**-149)
+                    torch.testing.assert_close(y[-1:], native, rtol=0, atol=0)
+                    native_dx = torch.autograd.grad(native, x, g[-1:])[0]
+                    torch.testing.assert_close(dx[-1], native_dx[-1], rtol=0, atol=0)
+                    self.assertTrue((dx[2] == 0).all())
+                    with torch.no_grad(), context():
+                        torch.testing.assert_close(norm(x), y.detach(), rtol=0, atol=0)
+                    if not amp:
+                        v = torch.tensor([1., -.5, .25, -1.], device=device)
+                        mixed = torch.autograd.grad((dx[0]*v).sum(), (g, norm.weight))
+                        reference = torch.autograd.grad((truth[0]*v.double()).sum(), (gr, wr))
+                        for got, want in zip(mixed, reference):
+                            torch.testing.assert_close(got, want.float(), rtol=6e-6, atol=0)
+
+                    # A zero pair can have an arbitrarily large *other*
+                    # finite operand. Scaling it up would produce 0*Inf.
+                    with torch.no_grad():
+                        norm.weight.copy_(torch.tensor([2.**-80, 2.**-80, 2.**120, 0.],
+                                                       device=device))
+                    z = raw[:1].detach().requires_grad_()
+                    h = torch.tensor([[scale, -scale, 0., 2.**120]],
+                                     device=device, dtype=dtype)
+                    with context():
+                        out = norm(z)
+                    actual = torch.autograd.grad(out, z, h)[0]
+                    expected = (h.double() * norm.weight.detach().double()
+                                / math.sqrt(norm.eps)).to(dtype)
+                    self.assertTrue(torch.isfinite(actual).all())
+                    self.assertTrue((actual[0, :2].detach().cpu().float() != 0).all())
+                    torch.testing.assert_close(actual.cpu().double(), expected.cpu().double(),
+                                               rtol=.025 if amp else 4e-6,
+                                               atol=0. if amp else 2.**-149)
+
+                    # Genuine non-finite upstream is not reclassified as
+                    # a recoverable zero pair.
+                    h[0, 2] = float("inf")
+                    with context():
+                        bad = norm(z)
+                    self.assertFalse(torch.isfinite(torch.autograd.grad(bad, z, h)[0]).all())
+
     def test_layer_norm_affine_product_range_vjp(self):
         """A protected row can have finite physical dx even when g*w cannot fit."""
         from contextlib import nullcontext

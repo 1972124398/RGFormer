@@ -1,4 +1,43 @@
-# RGFormer 施工证据 · v4.1.207 / EC-207
+# RGFormer 施工证据 · v4.1.208 / EC-208
+
+## EC-208 · 共享 LayerNorm 保护行微小 affine 输入 VJP 范围恢复
+
+**状态：** 生产源码整改完成，直接相关 CPU 功能回归通过；目标设备及真实数据集中验收。输入 v4.1.207 / Git `959a721fa903e19bd7561cfa60e4b29d7139f124`；输入 ZIP SHA256 `9a8674f497397e199a0d6f6e395ec157b3df344eff4e534124b02552a02eb6ec`。
+
+### 缺陷与生产实现
+
+依据 DESIGN §3.3–3.5、§4、§8.3 和 §9.1，基线 v4.1.207 实测 RangeSafeLayerNorm(4)，x=[1e20]*4，w=[2**-80]*4，g=[2**-70,-2**-70,2**-70,-2**-70]，默认 eps=1e-5：原输入 VJP 为全零。本轮恢复 [±2.2141e-43] 交替符号，CPU FP32 存储正幅度字为158，负幅度字为0x8000009e，与独立 FP64 公式 g*w/sqrt(eps) 转 FP32 的各字一致。
+
+EC-208 自主选择修复 EC-206/207 已记录的保护行输入反向范围遗留问题：有限微小上游 g 与学习 affine 权重 w 的乘积在进入归一化 Jacobian 前下溢，即使真实物理输入 VJP 可表示也会错误清零。保留原前向、保护行选择、普通 native 路径、EC-206 宽乘积保护与 EC-207 参数 VJP。对有限且实际非零配对指数峰值<=-120 的全微小行，在乘积形成前分配正常二进制工作单位放大两个 live 操作数，工作指数目标 -32、总放大最多120位；中心/径向投影及逆标准差完成后才联合回写物理指数。零配对的全部放大分配到零操作数，避免其任意大有限另一因子产生假 0*Inf；真实非有限行不修补。保留原参数名、权重 schema、模型数学、配置及 live 混合导数，不新增 FP64 生产计算、持久状态或额外设备主机同步。
+
+`rgformer/components.py` 修改 `_layer_norm_affine_direction`：对实际存储 FP32 因子用 `_stored_fp32_nonzero` 识别正负零，以低于两最小非零 FP32 frexp 指数和的哨兵 -512 排除零配对；真实全零行及普通行保留工作指数0。原宽乘积指数>128路径保持。全微小候选采用负工作指数 `clamp(peak_exponent+32,-120,0)`，把该指数分配到两个正常二进制除数，按实际配对指数平衡非零 live 因子；零配对单独将全部负指数分配给零操作数，另一操作数除数1。现有 `_layer_norm_work_direction` 在物理指数中直接合并新的负 affine_shift、方向指数与 feature_shift，逆标准差之后才恢复尺度；两正常幂回写仍覆盖最小组合指数 -240。未修改 `_RangeSafeAffineNormalized` 前向、JVP、EC-207 精确参数收缩或普通 native LayerNorm。
+
+### 实际验证
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项功能专项与 EC-207 的14项直接相关回归同次全部通过（16项，5.349秒，0失败、0错误、0跳过，退出码0）。覆盖原错误零、正负方向、真常值和近常值、非连续布局、实际 FP32/BF16 特征和 affine 存储、零方向、零配对的大有限另一因子、真实非有限上游、普通 native 行前向与输入 VJP 逐值不变、no_grad、live 混合导数，真实 Observation Memory 细粗双 bank 学习型投影的输入/权重/bias 梯度、NaN padding、非重入 checkpoint/RNG、原 EC-203–207 及 Encoder/双记忆/增量 Decoder CPU BF16。CUDA 不可用。解释器与项目无关的 spreadsheet runtime warmup 警告及 Torch JIT 弃用警告未影响实际测试或退出码。
+
+实际同次运行入口：
+
+- `tests.geometry_convolution.TestComponents.test_layer_norm_affine_tiny_product_vjp`
+- `tests.dual_memory.TestObservationMemory.test_tiny_affine_product_observation_output_norm_checkpoint`
+- `tests.geometry_convolution.TestComponents.test_layer_norm_protected_affine_parameter_reductions`
+- `tests.dual_memory.TestObservationMemory.test_affine_parameter_observation_output_norm_checkpoint`
+- `tests.geometry_convolution.TestComponents.test_layer_norm_affine_product_range_vjp`
+- `tests.dual_memory.TestObservationMemory.test_affine_product_observation_output_norm_checkpoint`
+- `tests.geometry_convolution.TestComponents.test_layer_norm_protected_wide_direction_vjp_and_jvp`
+- `tests.dual_memory.TestObservationMemory.test_wide_direction_observation_output_norm_checkpoint`
+- `tests.geometry_convolution.TestComponents.test_layer_norm_common_offset_centering_and_live_vjp`
+- `tests.geometry_convolution.TestComponents.test_range_safe_layer_norm_wide_rows_and_affine_vjp`
+- `tests.dual_memory.TestObservationMemory.test_common_offset_observation_output_norm_checkpoint`
+- `tests.dual_memory.TestObservationMemory.test_wide_finite_observation_output_norm_checkpoint`
+- `tests.dual_memory.TestObservationMemory.test_fusion_and_normalization_ignore_padding_in_backward`
+- `tests.dual_memory.TestDualMemoryIntegration.test_cpu_bf16`
+- `tests.observation_encoder.TestObservationHierarchy.test_cpu_bf16`
+- `tests.incremental_decoder.TestIncrementalIntegration.test_cpu_bf16`
+
+### 适用边界与后续验收
+
+本轮仅恢复 EC-203/204 已选保护行中的全微小有限 affine 输入方向；-120、-32 与最多120位是自主选定的保守工作边界，不是全域正确舍入保证。混合大/小配对指数行的极小项、缩放前已被 FTZ 或投影丢失的存储位、极端近中心/径向抵消、次正规末端二次舍入、最终超 dtype 范围、任意高阶方向、极端 epsilon、原 native 与保护分支参数梯度合并及跨模块/样本累积不在本轮恢复承诺内。增加存储非零位判断、带符号工作指数及零配对选择等向量算子和临时量；不新增候选主机同步，但 EC-207 原参数候选同步仍在，目标 Windows/Python3.11/CUDA BF16、FTZ、frexp/ldexp/存储位、设备最终次正规回写、实际投影梯度、正式容量 allocator 峰值和长序列吞吐集中待验，不声称加速。本轮未重跑全量 test_core/CLI、完整训练、真实工业数据学习、正常 EOS/P5、真实 TensorBoard、第三方 PLY；EC-01 至 EC-207 的全部历史有效待验（含 EC-200 未完成的扩展28项回归）继续集中保留，不要求用户逐轮分散验证。
 
 ## EC-207 · 共享 LayerNorm 保护分支学习 affine 参数归约范围与抵消恢复
 

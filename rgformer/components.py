@@ -115,30 +115,53 @@ def _layer_norm_work_moments(delta, unit, eps):
 
 
 def _layer_norm_affine_direction(upstream, weight):
-    """Represent a finite wide g*weight using a shared row power of two.
+    """Represent finite wide or uniformly tiny g*weight in a row unit.
 
-    Select by the actual paired operand exponents, not by the product of
-    separate maxima (which may belong to different channels). No product
-    is formed before this decision. Only possible FP32 product overflow
-    enters the extra work unit. Scale both live factors before multiplying;
-    distributing the shift per channel avoids needlessly underflowing one
-    of two very differently sized factors.
+    Select by actual paired operand exponents, not separate maxima. No
+    product is formed before the decision. A large product is scaled down
+    before multiplication; uniformly tiny nonzero products are scaled up
+    before they can lose bits that the inverse standard deviation would
+    otherwise amplify. Keep both factors live for mixed derivatives.
     """
     with torch.no_grad():
-        _, ge = torch.frexp(upstream.detach().abs())
-        _, we = torch.frexp(weight.detach().abs())
-        nonzero = (upstream.detach() != 0) & (weight.detach() != 0)
-        finite = (torch.isfinite(upstream.detach()).all(dim=-1, keepdim=True)
-                  & torch.isfinite(weight.detach()).all())
-        product_exponent = torch.where(nonzero, ge + we, 0)
+        g = upstream.detach()
+        w = weight.detach()
+        _, ge = torch.frexp(g.abs())
+        _, we = torch.frexp(w.abs())
+        gn = _stored_fp32_nonzero(g)
+        wn = _stored_fp32_nonzero(w)
+        nonzero = gn & wn
+        finite = (torch.isfinite(g).all(dim=-1, keepdim=True)
+                  & torch.isfinite(w).all())
+        # A zero pair must not set the maximum of a negative exponent
+        # bank to zero. -512 is below the sum of any two stored FP32
+        # nonzero frexp exponents, including subnormals.
+        product_exponent = torch.where(nonzero, ge + we, -512)
         peak_exponent = product_exponent.amax(dim=-1, keepdim=True)
         shift = torch.where(finite & (peak_exponent > 128),
                             (peak_exponent - 64).clamp(0, 192), 0)
-        # The two divisors must themselves be normal FP32 powers of two.
-        # Balance the scaled operand exponents wherever possible.
+        # The paired exponent sum bounds the product from above. Only
+        # uniformly small products enter this recovery; ordinary rows
+        # and true zero directions retain their old arithmetic. Aim for
+        # a work exponent of -32, with at most 120 bits of amplification.
+        # The cap also lets a structural-zero pair assign the *entire*
+        # scale to its zero operand without overflowing its other factor.
+        tiny = finite & (peak_exponent != -512) & (peak_exponent <= -120)
+        shift = torch.where(tiny, (peak_exponent + 32).clamp(-120, 0), shift)
+
+        # The two divisors must be normal FP32 powers of two. Balance
+        # live nonzero operands wherever possible. Negative shifts use
+        # divisors <= 1, positive shifts divisors >= 1.
         gshift = torch.div(shift + ge - we, 2, rounding_mode="floor")
-        gshift = torch.maximum(gshift, (shift - 120).clamp_min(0))
-        gshift = torch.minimum(gshift, shift.clamp_max(120))
+        lower = torch.where(shift < 0, shift, (shift - 120).clamp_min(0))
+        upper = torch.where(shift < 0, 0, shift.clamp_max(120))
+        gshift = torch.maximum(gshift, lower)
+        gshift = torch.minimum(gshift, upper)
+        # In the tiny bank a zero pair may contain an arbitrarily large
+        # finite other operand. Scale only the zero, not that operand:
+        # this avoids a false 0*Inf and retains both live AD operands.
+        gshift = torch.where(tiny & ~gn, shift, gshift)
+        gshift = torch.where(tiny & gn & ~wn, 0, gshift)
         gunit = torch.ldexp(torch.ones_like(upstream), gshift)
         wunit = torch.ldexp(torch.ones_like(upstream), shift - gshift)
     return (upstream / gunit) * (weight / wunit), shift
@@ -185,6 +208,8 @@ def _layer_norm_work_direction(delta, unit, eps, upstream, affine_weight=None):
     # shrink by the feature unit before restoring a wide affine product.
     # For positive final exponents both factors are >=1, so a zero tangent
     # stays zero even when the combined multiplier alone would overflow.
+    # For uniformly tiny affine products the negative work exponent is
+    # applied only here, after inverse-standard-deviation amplification.
     with torch.no_grad():
         feature_shift = torch.frexp(unit)[1] - 1
         physical_shift = affine_shift + direction_shift - feature_shift
