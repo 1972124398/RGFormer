@@ -810,3 +810,10 @@ py -3.11 diagnose.py infer --checkpoint model.pt --input scan.txt --timeout-seco
 - Linux CPU 新增两项通过；完整 `tests.set_supervision` 43项（42通过、1目标CUDA BF16跳过、0失败/错误）。目标 Windows/Python3.11/CUDA BF16 统一运行 `py -3.11 -m unittest -v tests.set_supervision tests.training_engine`，重点 `test_weighted_plate_mean_preserves_subnormal_matched_cost` 和 `test_real_weighted_plate_tail_reaches_training_loss`；后一项 CPU 两精度校准需在 CUDA 以同一 live/checkpoint 路径及实际存储代价扩展核对；首项已有 CUDA 条件分支。
 - 核对 FP32 次正规代价、`frexp/ldexp`、真实 FTZ、非有限传播、接近最近偶数舍入中点、混合尺度均值、真实有效阶段权重、原匹配与完整跨步 VJP。未加权 metric 可舍入为零而加权 loss 非零，不用 metric 重建已恢复的损失。仅恢复匹配后有限代价的次正规样本均值，不声称修复更早角点/厚度损失或全部次正规算术。
 - 实测非单位 Plate 权重多板样本的候选率、O(N) 设备工作区、前后向/重算、日志及默认容量资源。单位权重与单板原路径保持。本轮未测性能或真实学习。EC-01 至 EC-134 全部原有效待验、全量 test_core/CLI、真实 TensorBoard/第三方 PLY、Windows/CUDA、工业数据、正常 EOS、P5 与默认容量按 README §7 / DESIGN §11.2 集中完成，无需本轮单独验证。
+
+
+## EC-136 · D4 薄板角点差原始乘积残差恢复
+
+- Linux CPU 新增2项及完整 `tests.set_supervision` 45项（44通过、1目标 CUDA BF16 跳过）通过。目标 Windows/Python3.11/CUDA BF16 统一运行 `py -3.11 -m unittest -v tests.set_supervision tests.training_engine`，重点 `test_narrow_rotated_corner_products_preserve_hungarian_and_vjp`、`test_real_narrow_rotated_width_residual_reaches_prediction_head`；两项新专项目前使用 CPU 张量与 CPU autocast，需在目标 CUDA 扩展相同实际存储几何、矩阵/Hungarian、D4 等价及完整双板监督/反向独立参考。
+- 目标设备 `nonzero`、高级索引、原整数六乘积 `scatter_add_`、位模式与 nearest-even、真实 FTZ、零/少量/密集候选及分块一致性；测量矩阵每 tile 的同步、索引与单工作块资源、长序列匹配和训练吞吐。正常局部尺度近零候选、精确半尺寸之外不宣称全域精确；后续范数和损失仍遵循原 FP32 表示边界。
+- 全部 EC-01 至 EC-135 原有效待验、完整 test_core/CLI、真实 TensorBoard/第三方 PLY、Windows/CUDA、工业数据、正常 EOS、P5 与默认容量按 README §7 / DESIGN §11.2 集中完成，无需本轮用户单独验证。

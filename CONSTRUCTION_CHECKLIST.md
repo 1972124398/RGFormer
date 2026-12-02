@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和历史勾选状态保留；[x] 仅代表条目明确描述的既有测试范围，绝不意味着目标 GPU 或真实数据验收完成。EC-01 至 EC-134 的既有功能与专项测试保持，EC-135 追加匹配后 Plate 样本均值与阶段权重范围整改和两项定向功能测试。专项尚待验证事项集中在 DEFERRED_VALIDATION.md，关键历史证据及最新 EC-135 记录见 CONSTRUCTION_REPORT.md。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和历史勾选状态保留；[x] 仅代表条目明确描述的既有测试范围，绝不意味着目标 GPU 或真实数据验收完成。EC-01 至 EC-135 的既有功能与专项测试保持，EC-136 追加 D4 薄板角点差原始乘积残差恢复和两项定向功能测试。专项尚待验证事项集中在 DEFERRED_VALIDATION.md，关键历史证据及最新 EC-136 记录见 CONSTRUCTION_REPORT.md。
 
 ## P0 · 数据与基础接口
 
@@ -234,3 +234,7 @@ EC-91 整理版不取消任何未完成的验收条款。统一用户验证顺�
 
 - [x] EC-135：实际 D4/Hungarian 次正规匹配代价、阶段权重、混合尺度、普通/非有限路径、原 VJP、完整两板 RGFormer FP32/CPU BF16 checkpoint、实际加权总损失与反向；完整 set_supervision 43项（42通过、1 CUDA跳过）。
 - [ ] EC-135：目标 Windows/CUDA BF16、FTZ、近舍入中点、真实阶段权重与完整训练、实际资源和全量回归；全部旧待验保持。
+
+
+- [x] EC-136：实际旋转薄板相邻 FP32 宽度、实际矩阵与 Hungarian、D4八等价、矩阵和修复分块、独立 Fraction 完整中心及原四项乘积、真零、原 live VJP、FP32/CPU BF16 checkpoint、真实两板 N+1 监督和预测头反向；完整 set_supervision 45项（44通过、1 CUDA跳过）。
+- [ ] EC-136：目标 Windows/CUDA BF16、整数位模式/FTZ、候选率及每 tile 同步、矩阵/匹配和实际训练资源、全量回归及全部原有效待验保持。

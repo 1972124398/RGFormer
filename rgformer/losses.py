@@ -16,9 +16,10 @@ from scipy.optimize import linear_sum_assignment
 import torch
 
 from .components import fp32_softplus
+from ._fp32_words import _exact_six_product_sum
 from .measurement import phase
 from .numeric_contract import require_fp32_scalar
-from .geometry import (D4_PERMUTATIONS, Plate, midplane_corners,
+from .geometry import (D4_PERMUTATIONS, MIDPLANE_CORNER_SIGNS, Plate, midplane_corners,
                        require_finite_predictions, stack_plates, take_plates,
                        spatial_norm_half_units, _scaled_norm_parts, _norm_vjp)
 
@@ -490,6 +491,130 @@ def _corner_delta(pred_centers, ref_centers, pred_offsets, ref_offsets):
     return (delta + low) + tail
 
 
+
+class _RecoveredForwardValue(torch.autograd.Function):
+    """Select a corrected FP32 value while retaining the original live VJP.
+
+    The ordinary graph implements the mathematical corner difference or
+    the original weighted reduction. Downstream calculations (including
+    D4 selection and Hungarian matching) see the corrected forward value.
+    Gradients follow the original differentiable formula, not the detached
+    numerical recovery. No recovery intermediates are saved for backward.
+    """
+
+    @staticmethod
+    def forward(ctx, live, value):
+        return value
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        return grad_output, None
+
+
+# Scalar corner-component candidates, not a limit on plates or D4 pairs.
+_CORNER_PRODUCT_REPAIR_CHUNK = 4096
+
+
+class _CornerProducts(NamedTuple):
+    """Detached original local factors, shared by all pair tiles."""
+    half_extent: torch.Tensor
+    axes: torch.Tensor
+    scale: torch.Tensor
+    risky: torch.Tensor
+    valid: torch.Tensor
+
+    def select(self, index):
+        return _CornerProducts(*(field[index] for field in self))
+
+
+@torch.no_grad()
+def _prepare_corner_products(plate: Plate) -> _CornerProducts:
+    half = plate.extent * 0.5
+    axes = plate.rotation[..., :2]
+    scale = (axes * half[:, None, :]).abs().amax(dim=-1)
+    # A coordinate with only zero or one signed unit-axis contribution
+    # has an exact relative offset whenever halving the extent is exact.
+    # Such pairs need no extra local-product correction.
+    risky = ((axes != 0).sum(dim=-1) > 1) | (
+        (axes != 0) & (axes.abs() != 1)).any(dim=-1)
+    valid = (torch.isfinite(plate.center).all(dim=-1)
+             & torch.isfinite(axes).all(dim=(-2, -1))
+             & torch.isfinite(plate.extent).all(dim=-1)
+             & (plate.extent > 0).all(dim=-1)
+             & (half * 2 == plate.extent).all(dim=-1))
+    return _CornerProducts(half, axes.detach(), scale, risky, valid)
+
+
+def _recover_corner_products(delta, pred_centers, ref_centers,
+                             pred_products, ref_products):
+    """Recover small finite world-corner differences from original factors.
+
+    Even a compensated difference of rounded *relative* corners can
+    discard a narrow side change or a small rotation/extent residual.
+    Select only finite near-cancellation components whose original
+    signed axis products or local sums can have incurred rounding.
+    Both halves must exactly represent half the original stored extent.
+    For each selected scalar, reduce the two centers and the four signed
+    local products together and round once to FP32. The integer fallback
+    is bounded by scalar candidates and shared with the existing history
+    geometry numerical kernel. No FP64 network arithmetic.
+
+    The original D4 offsets, ordinary paths, nonfinite and wide-component
+    handling stay live. Only the forward value changes; its VJP is the
+    original affine/bilinear corner difference, not an integer derivative.
+    """
+    live = torch.is_grad_enabled() and delta.requires_grad
+    with torch.no_grad():
+        p, r = pred_products, ref_products
+        scale = torch.maximum(p.scale, r.scale)
+        # The local-product roundoff is proportional to the largest
+        # original local term, not the rounded offset (which may itself
+        # have cancelled) or a large common world translation.
+        bound = scale * (8 * torch.finfo(torch.float32).eps)
+        eligible = (p.valid & r.valid)[..., None] & (p.risky | r.risky)
+        eligible &= torch.isfinite(scale) & (scale >= torch.finfo(torch.float32).tiny)
+        candidates = (eligible[..., None, None, :]
+                      & torch.isfinite(delta)
+                      & (delta.abs() <= bound[..., None, None, :]))
+
+        # Identical local factors at the same corner cancel exactly.
+        # Skip this common case (including self-pairs) even if the centers
+        # differ. The ordinary center subtraction already has its own path.
+        same = ((p.half_extent == r.half_extent).all(dim=-1)[..., None]
+                & (p.axes == r.axes).all(dim=-1))
+        diagonal = torch.eye(4, dtype=torch.bool, device=delta.device)
+        candidates &= ~(same[..., None, None, :] & diagonal[..., None])
+        indices = candidates.nonzero(as_tuple=True)
+        if indices[0].numel() == 0:
+            return delta
+
+        pair_shape = delta.shape[:-3]
+        pc = pred_centers.expand(*pair_shape, 3)
+        rc = ref_centers.expand(*pair_shape, 3)
+        pa = p.axes.expand(*pair_shape, 3, 2)
+        ra = r.axes.expand(*pair_shape, 3, 2)
+        ph = p.half_extent.expand(*pair_shape, 2)
+        rh = r.half_extent.expand(*pair_shape, 2)
+        signs = delta.new_tensor(MIDPLANE_CORNER_SIGNS)
+        result = delta.detach().clone() if live else delta
+        for start in range(0, indices[0].numel(), _CORNER_PRODUCT_REPAIR_CHUNK):
+            stop = start + _CORNER_PRODUCT_REPAIR_CHUNK
+            ix = tuple(index[start:stop] for index in indices)
+            pair, i, j, axis = ix[:-3], ix[-3], ix[-2], ix[-1]
+            cp = pc[(*pair, axis)]
+            cr = rc[(*pair, axis)]
+            ap = pa[(*pair, axis)] * signs[i]
+            ar = ra[(*pair, axis)] * signs[j]
+            hp, hr = ph[pair], rh[pair]
+            left = torch.cat((cp[:, None], -cr[:, None], ap, -ar), dim=-1)
+            right = torch.cat((torch.ones_like(left[:, :2]), hp, hr), dim=-1)
+            result[ix] = _exact_six_product_sum(left, right)
+
+    if live:
+        return _RecoveredForwardValue.apply(delta, result)
+    return result
+
+
 def _corner_range_risk(*fields):
     """One per-set decision, not a synchronization for every pair tile.
 
@@ -645,6 +770,7 @@ def _extended_d4_corner_cost(delta, scaled, wide, beta, corner_indices, permutat
 def _pair_terms(pred_centers: torch.Tensor, ref_centers: torch.Tensor,
                 pred_offsets: torch.Tensor, ref_offsets: torch.Tensor,
                 pred_h: torch.Tensor, ref_h: torch.Tensor, *,
+                pred_products: _CornerProducts, ref_products: _CornerProducts,
                 corner_indices: torch.Tensor, permutations: torch.Tensor,
                 beta: float, h0: float, thickness_weight: float,
                 protect_wide: bool = False) -> PlateCostTerms:
@@ -660,6 +786,8 @@ def _pair_terms(pred_centers: torch.Tensor, ref_centers: torch.Tensor,
     # when two plates share a large common translation. This is exactly
     # the same world-space corner difference, not a center-aligned loss.
     delta = _corner_delta(pred_centers, ref_centers, pred_offsets, ref_offsets)
+    delta = _recover_corner_products(delta, pred_centers, ref_centers,
+                                     pred_products, ref_products)
     # [...,4,4] radial SmoothL1, NOT componentwise. A finite corner
     # norm may exceed FP32 although the selected four-corner mean fits.
     if protect_wide:
@@ -704,6 +832,8 @@ def plate_cost_matrix(pred: Plate, target: Plate, beta: float, h0: float,
         pred_h, ref_h = pred.thickness[:, 0], target.thickness[:, 0]
         corner_indices, permutations = _d4_indices(a.device)
         protect_wide = _corner_range_risk(pred.center, target.center, a, b)
+        pred_products = _prepare_corner_products(pred)
+        ref_products = _prepare_corner_products(target)
         costs = a.new_empty((n, m), dtype=torch.float32)
         cols = min(m, pair_chunk)
         rows = max(1, pair_chunk // cols)
@@ -713,6 +843,8 @@ def plate_cost_matrix(pred: Plate, target: Plate, beta: float, h0: float,
                 terms = _pair_terms(
                     pred.center[si, None], target.center[None, sj],
                     a[si, None], b[None, sj], pred_h[si, None], ref_h[None, sj],
+                    pred_products=pred_products.select((si, None)),
+                    ref_products=ref_products.select((None, sj)),
                     corner_indices=corner_indices, permutations=permutations,
                     beta=beta, h0=h0, thickness_weight=thickness_weight,
                     protect_wide=protect_wide)
@@ -732,6 +864,8 @@ def matched_plate_terms(pred: Plate, target: Plate, beta: float, h0: float,
         return _pair_terms(
             pred.center, target.center, a, b,
             pred.thickness[:, 0], target.thickness[:, 0],
+            pred_products=_prepare_corner_products(pred),
+            ref_products=_prepare_corner_products(target),
             corner_indices=corner_indices, permutations=permutations,
             beta=beta, h0=h0, thickness_weight=thickness_weight,
             protect_wide=_corner_range_risk(pred.center, target.center, a, b))
@@ -779,23 +913,6 @@ def _eos_vector(eos_logits: Sequence[torch.Tensor]) -> torch.Tensor:
     return torch.stack([x.float().reshape(()) for x in eos_logits])
 
 
-class _RecoveredLossValue(torch.autograd.Function):
-    """Select a range-recovered loss value while retaining its live VJP.
-
-    The ordinary graph already implements the mathematical equal-weight
-    derivative and the original analytic geometric or Softplus VJP.
-    Recovery changes only the forward rounding of the objective, never
-    its gradient formula or the discrete matching decision.
-    """
-
-    @staticmethod
-    def forward(ctx, live, value):
-        return value
-
-    @staticmethod
-    def backward(ctx, grad_output):
-        return grad_output, None
-
 
 def _weighted_plate_values(values: torch.Tensor, weight: float):
     """Return the ordinary Plate metric and its live stage-weighted mean.
@@ -841,7 +958,7 @@ def _weighted_plate_values(values: torch.Tensor, weight: float):
         restored = _restore_fp32_units(mean * wm, exponent + we)
         value = torch.where(active, restored, live)
     if torch.is_grad_enabled() and live.requires_grad:
-        value = _RecoveredLossValue.apply(live, value)
+        value = _RecoveredForwardValue.apply(live, value)
     return ordinary.detach(), value
 
 
@@ -902,7 +1019,7 @@ def _balanced_eos_values(logits: torch.Tensor, weight: float = 1.0):
             value = torch.where(weighted_risk,
                                 _eos_tail_value(mantissa, exponent, weight), live)
     if torch.is_grad_enabled() and live.requires_grad:
-        value = _RecoveredLossValue.apply(live, value)
+        value = _RecoveredForwardValue.apply(live, value)
     return metric, value
 
 

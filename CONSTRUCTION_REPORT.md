@@ -1,6 +1,33 @@
-# RGFormer 施工证据 · v4.1.135 / EC-135
+# RGFormer 施工证据 · v4.1.136 / EC-136
 
-本文件集中记录当前施工证据与关键历史实测。EC-135 的生产实现与实际 CPU 证据如下；EC-134 及之前的历史证据原样保留。
+本文件集中记录当前施工证据与关键历史实测。EC-136 的生产实现与实际 CPU 证据如下；EC-135 及之前的历史证据保留。
+
+## EC-136 · D4 薄板角点差原始乘积残差恢复
+
+**状态：** 生产实现完成，直接相关 CPU 功能测试通过。依据 DESIGN §1.1、§5.2–5.3、§6.1 的原几何、D4/Hungarian 与两项监督；本轮自主选题为已复现的正常归一化尺寸薄板几何差异丢失。输入 Git `62de8089c87b297f39369d9ff911db576d444791`，输入 ZIP SHA256 `d81d93818203617c26164aade3fab311573f94bfb92d5d083beb0b7c5d9c5bcc`。
+
+### 真实缺陷与生产实现
+
+- 实际正交45°旋转、长1、宽约1e-5 的矩形中面，宽度从9.999999747378752e-6变为1.0000000656873453e-5（相差一个 FP32 ULP，即9.094947017729282e-13）。原生产相对四角逐位相同；D4/Hungarian 匹配代价为0，宽度 VJP 为0。beta=.01、禁用厚度项；独立实际存储几何参考约1.0339757302998019e-23（以 Python .01 为 beta）。本轮修复后实际代价1.033975686805194e-23，宽度 VJP -2.2737367544323206e-11。两板同中心、三种相邻宽度组成的矩阵旧四个代价均为0，无法区分宽度；修复后代价比例符合独立解析参考，Hungarian 列顺序为[1,0]而非平局默认[0,1]。
+- `rgformer/losses.py` 新增 `_CornerProducts`、`_prepare_corner_products`、`_recover_corner_products`。每集合构造一次原半尺寸、旋转列轴、局部乘积尺度及有效性；按现有 pair_chunk 切片，匹配后实际配对使用同一内核。只对有限原中心/旋转/正尺寸、精确半尺寸、最大局部乘积至少最低正规且原角点差绝对值不超过8倍 FP32 epsilon×该尺度的风险分量恢复。结构上精确的单一单位轴/零轴局部项及同角点完全相同因素可略过。筛选依据原局部乘积，不使用大的共同世界中心扩大候选。
+- 以原行号压缩标量分量，在每个最多4096分量的工作块中，从实际存储中心、两块板各自有符号的旋转列轴和原半尺寸构造六个乘积；复用 `_exact_six_product_sum` 原设备内整数实现，按 nearest-even 一次写回 FP32。原低字角点差、D4 宽分量恢复、非候选路径及原非有限传播不变。共同数值选择器 `_RecoveredForwardValue`（原 `_RecoveredLossValue`）直接返回校正值并传递原 live VJP；后续距离和 D4 选择使用实际校正值，匹配后仍对原 center/rotation/extent 可微。没有新增模型参数、持久缓存、依赖、FP64 网络后端、损失或生成限制；正式与 smoke YAML 不变。
+- 本轮只处理已识别的局部乘积及相对角点舍入风险；并非全域精确 D4。半尺寸不能精确表示、局部尺度全次正规、已非有限角点、非候选常规舍入及后续范数/损失/梯度的 FP32 边界保留现有路径。候选 nonzero 每个 pair tile 有可能引入目标 CUDA 同步，且多候选有整数工作区开销；4096是单工作块的分量数，不是板数限制或整网显存保证。
+
+### 实际功能证据
+
+Linux CPU / Python 3.13.5 / PyTorch 2.10.0+cpu，CUDA unavailable，OMP/MKL 线程2。新增2项定向通过（2.827秒），随后最终完整 `tests.set_supervision` 45项：44通过、1 CUDA BF16 跳过、0失败/错误（13.422秒）。同模块在添加专项前的43项也通过（42通过、1跳过、12.057秒）。
+
+```text
+tests.set_supervision.TestPlateSetMath.test_narrow_rotated_corner_products_preserve_hungarian_and_vjp
+tests.set_supervision.TestRealSampleSupervision.test_real_narrow_rotated_width_residual_reaches_prediction_head
+tests.set_supervision
+```
+
+实际两板矩阵/Hungarian、D4八等价、不同 pair_chunk、强制小修复块、真零、原存储中心和四项乘积的独立 Fraction 残差、FP32/CPU BF16 checkpoint 及一阶/高阶 VJP 均核对。真实双板 RGFormer 通过实际预测头参数化产生旋转窄板，以实际预测为精度诊断参考、仅令一个目标宽度增加一 ULP；完整 N+1 自身预测、匹配、总损失及反向均执行，两个 ADD 的宽度梯度和与独立解析参考一致，预测头宽度偏置梯度为负。固定头校准和人工近等宽板是诊断手段，不是真实工业学习证据。运行子进程有无关 spreadsheet runtime warmup 警告；unittest 退出0，工程不依赖该运行时。
+
+### 边界与累计待验
+
+未测试目标 Windows/CUDA 整数位模式、候选压缩同步、FTZ、默认容量实际矩阵/匹配反向资源及真实薄板分布；未重跑全量 test_core、training_engine、CLI、实际训练。本轮不承诺吞吐/峰值显存或学习改善。原 EC-01 至 EC-135 的全部有效待验、P5 与历史 v4.1.111 学习证据保持。
 
 ## EC-135 · 匹配后 Plate 均值与阶段权重范围保护
 
