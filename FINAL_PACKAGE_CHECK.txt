@@ -1,24 +1,27 @@
-RGFormer v4.1.91 · EC-91 施工包精简核验
+RGFormer v4.1.91 / EC-91 · 恢复施工基线核验
 
-本次是文档与交付包整理，不是 EC-92；模型及工程版本不变。
-原始包：RGFormer_Construction_91_v4.1.91.zip
-原始 ZIP SHA256：77175a93ac5bc4e46693314b568b06395dc15a912c1b2687dbc6363a0fe0c9fe
-原 EC-91 Git HEAD：2e4a9c4712c9e384c9180202eaf8b500a85c6a07
-原始 ZIP CRC 完整性及 97 项 SHA256 均已通过。
+本次为恢复前整理与实际全量回归，不是 EC-92；模型及工程版本不变。
+输入包：RGFormer_Construction_91_v4.1.91_Compact.zip
+输入包 SHA256：8f3f718eeb8e16434a27db3a066202c29dec91b8d903f6c7b440f889a4a2f865
+输入精简 Git HEAD：3b85310a0fbf8854d09d15bf11d8bd009c6c26cc
+精简前原 EC-91 HEAD：2e4a9c4712c9e384c9180202eaf8b500a85c6a07
 
 整理范围：
-- 生产源码、测试、CLI、正式/诊断配置、技术/数据/施工规范、AGENTS、AUDIT、依赖、CI、人工数据库与几何样例均逐字节保留；共有 89 个未改文件。
-- README / PROJECT_STATUS 保留现行使用入口与接口契约；CONSTRUCTION_CHECKLIST 保留 P0–P5 正式验收项；CONSTRUCTION_REPORT 保留关键实测、EC-91 最新报告及定位索引；DEFERRED_VALIDATION 保留具体待验事项，去除纯重复说明。
-- 删除已失效的结构初始化记录 STRUCTURE_CHECK.txt；保留 AUDIT.md 引用的原始 PACKAGE_CHECK.txt；本文件替换旧累计整合日志。
-- 新建单提交 main 基线，不保留原历史对象、旧 reflog、旧 Git index、远端或凭据。完整历史仍可从原始 ZIP 获取；不可向已有远端直接强推。
-- 未改 VERSION、__version__、生产代码、测试代码和配置。没有新增训练、评估或推理结果。
+- 保留全部生产源码、测试、CLI、正式与诊断 YAML、技术/数据/施工规范、依赖、CI、人工样例；88 个文件逐字节一致。
+- AGENTS、README 与 PROJECT_STATUS 统一为 EC-91 接续入口；下一次实际生产施工为 EC-92。
+- CONSTRUCTION_REPORT 记录本次实际全量回归并清除已过时的下一轮建议；CONSTRUCTION_CHECKLIST 只增加实际 CPU 回归记录，不改变目标验收状态。
+- DEFERRED_VALIDATION 增加按主题导航，原待验正文完整保留；不再分轮重复验收。
+- Git 延续输入精简基线并追加一项纯整理提交，不恢复旧历史，不含真实数据库、训练输出、缓存、模型权重或临时测试日志。
 
-本次实际核验（linux / Python 3.13.5）：
-PASS 原包 SHA256 清单 97 项、ZIP CRC。
-PASS 89 个保护文件与原包逐字节一致。
-PASS 56 个 Python 源码/测试/工具文件语法编译（不生成 pyc）。
-PASS fixture SQLite: 5 paired records, read-only indexed lookup, exact point/plate counts, alignment, median h0=0.02
-PASS geometry expectations: 6 cases (identity, D4, offset, empty EOS, timeout, duplicate)
-PASS construction materials only; RGFormer model/Windows/CUDA tests remain pending.
+实际核验：
+PASS 输入 ZIP CRC、96 项 SHA256、Git clean/fsck。
+PASS VERSION / __version__ 均为 4.1.91。
+PASS 88 个受保护文件原样保留，56 个 Python 文件语法编译。
+PASS 5 组人工数据库与 6 组几何样例。
+PASS 完整 test_core：376 项，366 通过、10 跳过、0 失败、0 错误，97.858s，退出码0。
+环境：Linux / Python 3.13.5 / PyTorch 2.10.0+cpu；NumPy 2.3.5 / SciPy 1.17.0 / PyYAML 6.0.3；线程2。无 CUDA，TensorBoard 和 plyfile 未安装。
+9 项 CUDA（8 项 BF16）与 1 项 TensorBoard 跳过；宿主运行时附带警告未影响退出码。
+真实小容量链路：EC-14 workflow: updates=2 draws=4 K=5 best=False fixed={'timeout': 5} inference=timeout plates=153 JSON_F=0.0
+功能测试通过不代表正常 EOS、真实学习或目标设备通过。目标验收与全部原待验保留。
 
-最终归档同时执行重新生成的 SHA256 清单核验、Git clean/单提交及 ZIP CRC 核验。目标 Windows/CUDA、全量 test_core、真实学习、TensorBoard/第三方 PLY 未因本次整理而重新执行或视为通过；保留 DEFERRED_VALIDATION.md。
+交付归档再执行新 SHA256 清单、Git clean/fsck 与全新解压检查。具体实测证据见 CONSTRUCTION_REPORT.md。

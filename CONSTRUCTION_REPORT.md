@@ -1,6 +1,42 @@
 # RGFormer 施工证据 · v4.1.91 / EC-91
 
-本文件是当前有效施工证据与关键历史实测的集中记录，不是从 EC-01 开始逐轮累加的完整日志。原始 EC-91 ZIP 保存完整 91 轮报告、原测试输出及 Git 历史。整理版不重新实现功能、不提高版本、不将未运行的测试标为通过。
+本文件是当前有效施工证据与关键历史实测的集中记录，不是从 EC-01 开始逐轮累加的完整日志。原始 EC-91 ZIP 保存完整 91 轮施工报告及旧 Git 历史。本次恢复整理不重新实现功能、不提高版本；实际新执行的回归证据如下，旧轮次记录仅作历史参考。
+
+## 恢复施工基线实测（v4.1.91，不计入 EC）
+
+输入为上传的精简包 `RGFormer_Construction_91_v4.1.91_Compact.zip`，基线 Git `3b85310a0fbf8854d09d15bf11d8bd009c6c26cc`。原包 CRC、96 项 SHA256、Git clean/fsck、5 组人工数据库及 6 组几何样例核验通过。执行回归时全部生产源码、测试、规范和配置与该输入包逐字节一致。
+
+实际环境：Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0 / PyYAML 6.0.3；OMP/MKL/OpenBLAS=2；无 CUDA，TensorBoard 和 plyfile 未安装。
+
+实际执行：
+```text
+python -m unittest -v test_core
+Ran 376 tests in 97.858s
+OK (skipped=10)
+```
+
+结果：**366 通过、10 跳过、0 失败、0 错误；退出码 0。** 全量测试入口已实际执行；9 个 CUDA（含 8 个 BF16）和 1 个真实 TensorBoard 用例跳过，不计为通过。宿主 spreadsheet runtime 启动附带警告未导致 unittest 失败，项目不依赖该运行时。
+
+跳过的具体用例：
+
+- `tests.geometry_convolution.TestConvolutions.test_cuda_bf16`：target CUDA BF16 device unavailable
+- `tests.observation_encoder.TestObservationHierarchy.test_cuda_bf16`：target CUDA BF16 device unavailable
+- `tests.dual_memory.TestDualMemoryIntegration.test_cuda_bf16`：target CUDA BF16 device unavailable
+- `tests.incremental_decoder.TestIncrementalIntegration.test_cuda_bf16`：target CUDA BF16 device unavailable
+- `tests.set_supervision.TestRealSampleSupervision.test_cuda_bf16_checkpoint`：target CUDA BF16 device unavailable
+- `tests.training_engine.TestTrainingEngine.test_cuda_bf16_real_update`：target CUDA BF16 device unavailable
+- `tests.generation.TestRealGeneration.test_cuda_bf16`：target CUDA BF16 device unavailable
+- `tests.fixed_evaluation.TestFormalTrainingIntegration.test_cuda_real_formal_training`：target CUDA BF16 device unavailable
+- `tests.training_cli.TestTrainingCLI.test_actual_tensorboard_event_readback`：TensorBoard not installed
+- `tests.performance_diagnostics.TestPerformanceDiagnostics.test_cuda_actual_timing_and_peaks`：target CUDA unavailable
+
+完整小容量工作流实际输出：
+```text
+EC-14 workflow: updates=2 draws=4 K=5 best=False fixed={'timeout': 5} inference=timeout plates=153 JSON_F=0.0
+```
+2 次真实 update、4 次 draw、固定评价 K=5 全部 timeout；产生实际 last、未产生 best。独立推理 timeout，已 ADD 153 块，独立 JSON F=0.0。该测试通过的是功能链路、严格加载、失败语义与真实导出/评分，不是模型正常 EOS、学习质量或正式训练验收；ADD 数受运行保护墙钟影响，不是固定上限。
+
+本轮未增加生产修复、不改变工程版本。下次正式施工从 EC-92 继续。目标 Windows/CUDA、真实 TensorBoard/第三方 PLY、默认容量资源、真实学习及所有原专项待验仍按 DEFERRED_VALIDATION.md、README §7 与 DESIGN §11.2 执行。
 
 ## 已有成果概览
 
@@ -39,9 +75,9 @@ Linux / Python 3.13.5 / CPU，缺少 CUDA、TensorBoard 和 plyfile。诊断配�
 `python -m unittest -v tests.full_workflow tests.fixed_evaluation tests.generation tests.inference_exports test_core.TestCLIContracts`
 38 项，36 通过，2 个目标 CUDA 用例跳过；另单独运行新增 `tests.fixed_evaluation.TestFixedEvaluation.test_restore_failure_preserves_diagnostic_rows` 1 项通过，验证恢复失败保留诊断但不产生可发布报告。合计 39 项执行结果，37 通过、2 跳过。宿主电子表格预热报错为环境启动附带信息，unittest 实际退出码均 0。未重复运行全部核心套件。
 
-#### 剩余边界与下一轮
+#### 当时的剩余边界
 
-真实 TensorBoard event 文件、原生 Windows/CUDA CLI 完整链路、GPU BF16 与第三方 PLY 读回、实际数据和学习/资源验收继续累计待验；不能用 CPU 诊断替代。下一轮 EC-15 进入阶段 B，依据设计逐项检查实际功能和数值/资源问题，优先修复并准备必要性能测量，不以重复工程性自动校验作为施工主体。
+真实 TensorBoard event 文件、原生 Windows/CUDA CLI 完整链路、GPU BF16 与第三方 PLY 读回、实际数据和学习/资源验收继续累计待验；不能用 CPU 诊断替代。
 
 ### EC-15 / v4.1.15：阶段 B 数据读取、邻域静态复用与 FP32 数值完善
 
@@ -74,9 +110,9 @@ OK (skipped=1)
 
 64项合计59通过、5 CUDA 跳过。实际覆盖 strict TXT、SQLite/CPU spawn、采样、GC/CGC 直接数学与前后向、Geometry EMA、SDPA、观测层级、双记忆、整网增量与检查点等价、CPU BF16、真实 Plate/EOS N+1/反向及多阶段 AdamW/EMA 更新。未重复执行全量 test_core。没有生成训练成果权重或临时输出随包交付。
 
-#### 边界与下一轮
+#### 当时的剩余边界
 
-本轮不宣称真实工业文件/并行预取、Windows、CUDA BF16、目标 GPU 资源/同步成本或学习质量已经验收；旧有全部待验及本轮新增项累计在 DEFERRED_VALIDATION.md。下一轮 EC-16 继续阶段 B 的整网诊断/性能测量和剩余关键资源路径，随后阶段 C 综合检查及交付整理。用户无需现在协助测试。
+本轮不宣称真实工业文件/并行预取、Windows、CUDA BF16、目标 GPU 资源/同步成本或学习质量已经验收；旧有全部待验及本轮新增项累计在 DEFERRED_VALIDATION.md。
 
 ### EC-16 / v4.1.16：阶段 B 独立整网性能诊断及资源生命周期
 
@@ -106,9 +142,9 @@ OK (skipped=4)
 
 另一次显式 `--profile-sdpa` CPU 诊断真实完成相同 1 update / 2 draws，实际记录训练编码 `aten::_scaled_dot_product_attention_math` 6 次、解码 12 次、反向重算 18 次；推理编码 `aten::_scaled_dot_product_flash_attention_for_cpu` 6 次。该次 profiler 扰动使 0.5s 保护在编码后实际 timeout、未进入解码，不能由此推断推理解码后端或 CUDA 后端。该次测量在本轮加入更细单步/KV 子区间前执行，属于同一后端的实际 profiler 证据；最终源码另有无 profiler 真正测量及回归。宿主电子表格启动预热错误为非项目环境附带信息，unittest 实际退出码0。
 
-#### 剩余及下一轮
+#### 当时的剩余边界
 
-目标 Windows/Python3.11、CUDA BF16、真实 TensorBoard、真实数据与学习质量、默认容量 CUDA event/allocator 峰值、SDPA 后端和时间保护的实际同步成本尚未验收，累计到 DEFERRED_VALIDATION.md。未宣称实际 GPU 性能收益。本轮完成阶段 B 主要诊断入口，下一轮 EC-17 转阶段 C 规范一致性/功能综合检查和整改；不要求用户现在协助验证，不将真实数据/目标设备实测替换成自动工程校验。
+目标 Windows/Python3.11、CUDA BF16、真实 TensorBoard、真实数据与学习质量、默认容量 CUDA event/allocator 峰值、SDPA 后端和时间保护的实际同步成本尚未验收，累计到 DEFERRED_VALIDATION.md。未宣称实际 GPU 性能收益。本轮完成阶段 B 主要诊断入口，不要求用户现在协助验证，不将真实数据/目标设备实测替换成自动工程校验。
 
 ### EC-20 · 阶段 C 最后综合功能整改与交付整理（工程 v4.1.20）
 
