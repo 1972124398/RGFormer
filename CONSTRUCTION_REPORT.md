@@ -1,6 +1,43 @@
-# RGFormer 施工证据 · v4.1.97 / EC-97
+# RGFormer 施工证据 · v4.1.98 / EC-98
 
-本文件是当前有效施工证据与关键历史实测的集中记录，不是从 EC-01 开始逐轮累加的完整日志。原始 EC-91 ZIP 保存完整 91 轮施工报告及旧 Git 历史。EC-97 实际生产优化及其验证如下；v4.1.91 恢复基线全量回归与旧轮次关键实测作为历史证据。
+本文件是当前有效施工证据与关键历史实测的集中记录，不是从 EC-01 开始逐轮累加的完整日志。原始 EC-91 ZIP 保存完整 91 轮施工报告及旧 Git 历史。EC-98 实际生产优化及其验证如下；v4.1.91 恢复基线全量回归与旧轮次关键实测作为历史证据。
+
+## EC-98 · D4 最优排列径向计算图优化
+
+输入包 `RGFormer_Construction_97_v4.1.97.zip`，SHA256 `bb5d31b9c49bd908f9fd310ecfd7e179276b0b697b57f2c05057f27d0df16e94`，Git HEAD `03522f813e3d33a99405ffcd1f7382ec0c461cd6`。依据 DESIGN §5.1–5.3、§6.1、§8.3、§11.2 以及整体施工方案阶段 B。正式技术、数据、施工方案、YAML、模型架构和监督公式不变。
+
+**实际问题与生产优化。** 原匹配后 `_d4_corner_cost` 构造全部4×4角点差的可微范数及径向代价，索引八种排列并以 `min` 选择最优项。尽管非最优排列不贡献数学梯度，原反向仍持有全部16组径向中间状态及8×4混合单位选择状态。EC-98 提取共用 `_radial_corner_terms`（原FP32 `spatial_norm_half_units`、原径向SmoothL1与混合单位修正）。仍以完整4×4、八种排列、原对角配对一致归约及 `min` 首个并列项规则完成离散选优；选优过程 no_grad。无梯度代价矩阵直接返回原完整选择结果，保持原二维分块和每样本一次CPU全局Hungarian。匹配后的可微路径仅按选中排列从原live delta索引四组角点差，重新执行同一径向公式与 `_MixedUnitCornerMean`。选优不需要梯度，实际选中角点差仍保留原中心、旋转、尺寸梯度以及既有抵消低位修正，厚度项和EOS原样保留。释放离散选择临时引用后重建所选径向图，无新增主机同步、辅助损失、近似匹配、板数限制或整网detach。全量角点差仍被计算；优化仅针对匹配后径向可微计算，未缩小完整 N×N 匹配矩阵。
+
+**实际新旧生产实现 CPU 对照。** 同一进程从 EC-97 原 `losses.py` 加载完整生产实现，与 EC-98 现行实现比较；torch.Generator seed=9801，CPU两线程，实际 `parameterize_plate` 构建归一化随机板，四个预测板参数为可微叶张量，beta=.02、h0=.05、thickness_weight=.02，使用同一随机上游梯度。`saved_tensors_hooks` 记录每次保存张量的逻辑字节数（numel×element_size，重复保存按调用计数；不等于唯一存储或实际 allocator 峰值）。另七组交替计时，各取前向与反向中位数；计时仅包含匹配后损失及其四参数VJP，不包含整网训练或全局匹配开销。
+
+| 已匹配板件数 | 原保存逻辑字节 | 新保存逻辑字节 | 原前向ms | 新前向ms | 原反向ms | 新反向ms |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 8 | 5904 | 2032 | 1.346 | 1.488 | 0.853 | 0.783 |
+| 64 | 45104 | 15920 | 1.706 | 1.956 | 1.196 | 0.972 |
+| 256 | 179504 | 63536 | 2.451 | 2.611 | 1.449 | 1.069 |
+| 1024 | 717104 | 254000 | 3.858 | 4.123 | 2.519 | 1.677 |
+| 4096 | 2867504 | 1015856 | 10.598 | 11.048 | 7.075 | 3.785 |
+
+五种规模每组原/新损失值和四组参数梯度逐项完全一致，4096板保存逻辑字节减少约64.57%。另外真实64×64全局Hungarian（pair_chunk=64）新旧索引、所有配对代价及梯度完全一致。该优化有额外径向前向重算，小规模总耗时未必更低；当前未验证目标CUDA实际峰值或完整训练加速。4096板测试是已经配对的几何损失，不是4096板完整解码、全局匹配或训练。
+
+**实际功能验证。** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，CUDA available=False。新增 `test_selected_d4_radial_graph_all_permutations_ties_and_units`：八种唯一最优、精确并列首项、宽及混合单位选择；真实观察16角点对无梯度径向选择及4角点对可微重算；与EC-97完整径向图参考精确比较值、梯度、未选梯度支持和非重入checkpoint，普通二阶导数对照。新增 `test_selected_d4_real_hungarian_and_matched_gradients`：真实24×24全局匹配、重复参考、FP32/BF16 autocast、二维分块、仅一次CPU求解、匹配索引、板参数和代价对照。两项专项当前CPU均通过（0.916s）；含CUDA可用时分支，未在当前环境执行。既有独立FP64几何参考、D4不变性、近抵消、半单位、真非有限拒绝、真实FP32/BF16 checkpoint N+1训练和跨步梯度测试不删除。
+
+```text
+python -m unittest -v tests.foundation_geometry tests.set_supervision tests.incremental_decoder tests.training_engine tests.fixed_evaluation tests.full_workflow
+Ran 124 tests in 44.372s
+OK (skipped=4)
+EC-14 workflow: updates=2 draws=4 K=5 best=False fixed={'timeout': 5} inference=timeout plates=136 JSON_F=0.0
+```
+
+实际相关六模块共124项，120通过、4跳过、0失败、0错误，新增专项包含在总数；未重跑全量 test_core。跳过项：
+- test_cuda_bf16_checkpoint (tests.set_supervision.TestRealSampleSupervision.test_cuda_bf16_checkpoint) ... skipped 'target CUDA BF16 device unavailable'
+- test_cuda_bf16 (tests.incremental_decoder.TestIncrementalIntegration.test_cuda_bf16) ... skipped 'target CUDA BF16 device unavailable'
+- test_cuda_bf16_real_update (tests.training_engine.TestTrainingEngine.test_cuda_bf16_real_update) ... skipped 'target CUDA BF16 device unavailable'
+- test_cuda_real_formal_training (tests.fixed_evaluation.TestFormalTrainingIntegration.test_cuda_real_formal_training) ... skipped 'target CUDA BF16 device unavailable'
+
+真实小容量训练、正式评价、last加载推理、导出与独立JSON评价闭环：2次update、4次draw，固定评价K=5均timeout，独立推理timeout、已ADD136块，未生成best，JSON F=0。证明功能链路执行，不代表正常EOS或真实学习，ADD数受墙钟保护影响并非上限。宿主 spreadsheet runtime 启动警告未影响实际unittest退出码，不是项目依赖。
+
+**待验边界。** 目标CUDA的不同kernel布局舍入、索引反向、次正规数、实际默认容量资源、额外重算与前后向性能尚未验证；无梯度选优和可微重算使用相同数学及单位规则，不承诺任意输入在所有后端逐位一致。仍需真实数据库学习/正常EOS与原全部目标环境待验。详见 DEFERRED_VALIDATION.md。
 
 ## EC-97 · 长序列训练监督有界 FP32 合并检查
 

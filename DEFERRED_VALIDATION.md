@@ -1,6 +1,6 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.97 / EC-97。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.98 / EC-98。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
@@ -575,3 +575,8 @@ py -3.11 diagnose.py infer --checkpoint model.pt --input scan.txt --timeout-seco
 - 目标 Windows/Python 3.11/PyTorch 2.10.0 cu128/RTX 50：执行 `tests.foundation_geometry.TestPlateGeometry.test_packed_prediction_guard_boundaries_and_all_fields`、`test_packed_prediction_guard_rejects_bad_metadata_before_promotion`、`tests.set_supervision.TestRealSampleSupervision.test_real_loss_and_gradients_unchanged_by_packed_guard`，以及 `tests.set_supervision`、`tests.training_engine`、`tests.fixed_evaluation`、`tests.checkpoint_files`、`tests.performance_diagnostics`、`tests.full_workflow`，最终统一 `test_core`。新增513板专项包含 CUDA 可用时的设备分支，当前仅 CPU 执行；另在目标 CUDA FP32/BF16 checkpoint 的真实模型上对照原逐张量 guard 的指标及全部参数梯度（同输入/参数/RNG，考虑 CUDA 非确定性舍入，不要求跨设备逐位一致）。核查全部 ADD raw/四参数及 N+1 EOS logits、raw -inf 经 Softplus 映射有限参数仍拒绝、终止未采用几何排除、分块边界/最后块、非连续旋转、错误元数据、单次主机判定及实际非有限值/异常时不进入匹配或更新。保留 EC-06 的 Hungarian、完整跨步可微重算及全部正式损失规则。
 - `_PREDICTION_CHECK_STEPS=256` 为内部临时 pack 长度；每个全 ADD block 7168 FP32 值（28项/步，约28 KiB），不是 N 上限。原每步小张量检查变为 `cat`/`isfinite`/`all` 分块及一次最终 scalar 同步；实际 CPU profiler 中 isfinite 调用从 6N+1 变为 ceil((N+1)/256)，不是 CUDA kernel/同步实测。目标用 `diagnose.py train` 的 `train.finite_sync`、`train.match` 和完整前后向评估真实板数、GPU `cat`/reshape 调度、额外临时工作区、异步失败传播、单次主机等待及端到端训练性能。pack 不参与梯度；GPU allocator 峰值还取决于排队操作与原预测/缓存，不保证全部临时分配仅为28 KiB。当前 CPU benchmark 仅检查实际128步 smoke 输出和其重复扩展至2048板的局部 guard，非完整2048板训练或真实数据学习。
 - 元数据按原 B=1 FP32 输出契约检查，不接受非 FP32、混合设备或每步多板输出；不对数据质量、模型几何有效性进行新筛选，不改正式数学、训练/推理规则或配置。无需提前逐轮执行目标验证。所有历史待验、真实学习、正常 EOS、默认容量资源与真实部署依旧保留。
+
+## EC-98 · D4 匹配后最优排列径向计算图优化
+
+- 目标 Windows/Python 3.11/PyTorch 2.10.0 cu128/RTX 50：执行 `tests.set_supervision.TestPlateSetMath.test_selected_d4_radial_graph_all_permutations_ties_and_units`、`test_selected_d4_real_hungarian_and_matched_gradients`，以及完整 `tests.set_supervision`、`tests.foundation_geometry`、`tests.incremental_decoder`、`tests.training_engine`、`tests.fixed_evaluation`、`tests.full_workflow`，最终统一 `test_core`。新增专项包含 CUDA 可用时的实际设备分支，当前仅 CPU 实测。核查原完整4×4距离/八种D4最优选择、首个并列项、无梯度矩阵、原一对一 Hungarian、宽距离/混合数值单位、正常及次正规梯度、原非有限拒绝规则、最优四组角点的可微径向重算与完整跨步反向；目标 FP32/BF16 checkpoint 下与旧完整径向图同后端对照值和梯度，并考虑设备 kernel 布局、归约舍入和索引反向非确定性。不要求跨设备逐位一致。
+- 以 `diagnose.py train` 的 `match.cost_matrix`、`match.matched_recompute`、`train.match` 和实际 N+1 训练前后向，在真实板数分布下测量峰值显存、GPU kernel、额外径向重算时间和整体更新成本。优化只缩减匹配后的径向范数/代价 autograd 状态；仍需完整4×4角点差、8候选及 N×N 矩阵，未限制 N 或改变 pair_chunk。CPU 比较 8/64/256/1024/4096 个已配对板的 saved_tensors_hooks 保存逻辑字节数、前后向中位数，不是 allocator 峰值或4096板整网训练；前向有少量额外重算，性能收益依规模/后端。保持正式数学、配置及梯度语义，原待验项目和真实学习/正常EOS依旧有效。

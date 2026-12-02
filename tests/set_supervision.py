@@ -76,7 +76,135 @@ def d4_representations(p):
                 yield Plate(p.center, rotation, e, p.thickness)
 
 
+def full_graph_d4_reference(delta, beta, corner_indices, permutations):
+    """EC-97 full radial graph, retained only as a regression reference."""
+    from rgformer import losses
+    distance, half_units = losses.spatial_norm_half_units(delta)
+    radial = torch.where(half_units, distance - .25 * beta,
+                         losses._rho(distance, beta))
+    selected = radial[..., corner_indices, permutations]
+    units = half_units[..., corner_indices, permutations]
+    return losses._MixedUnitCornerMean.apply(selected, units).min(dim=-1).values
+
+
 class TestPlateSetMath(unittest.TestCase):
+    def test_selected_d4_radial_graph_all_permutations_ties_and_units(self):
+        from rgformer import losses
+        from torch.utils.checkpoint import checkpoint
+
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for device in devices:
+            row, perm = losses._d4_indices(torch.device(device))
+            # Eight unique minima, one exact tie and one wide/mixed-unit
+            # winner. The first eight cases also expose the exact support
+            # of the gradient, independent of the old graph implementation.
+            base = torch.full((10, 4, 4, 3), 2., device=device)
+            for i in range(8):
+                base[i, row, perm[i]] = torch.tensor([.1, .2, .3], device=device)
+            base[8].fill_(.125)
+            # Wide corner 0 is finite in components but requires half
+            # units in its norm. Other three selected corners are ordinary.
+            base[9].fill_(3.2e38)
+            base[9, row, perm[6]] = torch.tensor([.1, .2, .3], device=device)
+            base[9, 0, perm[6, 0]] = torch.tensor([3e38, 3e38, .1], device=device)
+            # Beta large enough that every candidate mean stays finite,
+            # including the all-wide nonwinners for the final case.
+            for batch, beta in ((base[:9], .7), (base[9:], 3.3e38)):
+                x = batch.clone().requires_grad_()
+                y = batch.clone().requires_grad_()
+                calls = []
+                original = losses.spatial_norm_half_units
+
+                def observe(delta):
+                    calls.append((tuple(delta.shape), torch.is_grad_enabled()))
+                    return original(delta)
+
+                with self.subTest(device=device, beta=beta):
+                    amp = device == "cpu" or torch.cuda.is_bf16_supported()
+                    with torch.autocast(device, dtype=torch.bfloat16, enabled=amp):
+                        with patch.object(losses, "spatial_norm_half_units", side_effect=observe):
+                            # Direct helper follows the same disabled-AMP
+                            # numerical context used by matched_plate_terms.
+                            with torch.autocast(device, enabled=False):
+                                actual = losses._d4_corner_cost(x, beta, row, perm)
+                        with torch.autocast(device, enabled=False):
+                            expected = full_graph_d4_reference(y, beta, row, perm)
+                            replay = checkpoint(
+                                lambda v: losses._d4_corner_cost(v, beta, row, perm),
+                                x, use_reentrant=False)
+                    self.assertEqual(calls, [((len(batch), 4, 4, 3), False),
+                                             ((len(batch), 4, 3), True)])
+                    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+                    torch.testing.assert_close(replay, actual, rtol=0, atol=0)
+                    upstream = torch.arange(1, len(batch)+1, device=device).float()
+                    upstream[::2] *= -1
+                    g, = torch.autograd.grad(actual, x, upstream, create_graph=True)
+                    want, = torch.autograd.grad(expected, y, upstream, create_graph=True)
+                    replay_g, = torch.autograd.grad(replay, x, upstream, retain_graph=True)
+                    torch.testing.assert_close(g, want, rtol=0, atol=0)
+                    torch.testing.assert_close(replay_g, g, rtol=0, atol=0)
+                    self.assertTrue(torch.isfinite(g).all().item())
+                    if len(batch) == 9:
+                        # Verify all eight unique permutation supports and
+                        # min's first occurrence for the exact eight-permutation
+                        # tie. A selected nonzero
+                        # radial direction has nonzero derivative.
+                        for i in range(9):
+                            support = torch.zeros(4, 4, dtype=torch.bool, device=device)
+                            support[row, perm[i if i < 8 else 0]] = True
+                            self.assertTrue(torch.equal(g[i].ne(0).any(-1), support))
+                        # A higher derivative of the true chosen branch
+                        # must remain live, not be an opaque detached VJP.
+                        h, = torch.autograd.grad(g.square().sum(), x)
+                        ref_h, = torch.autograd.grad(want.square().sum(), y)
+                        torch.testing.assert_close(h, ref_h, rtol=2e-6, atol=2e-7)
+
+    def test_selected_d4_real_hungarian_and_matched_gradients(self):
+        from rgformer import losses
+        rng = torch.Generator().manual_seed(9802)
+        raw_p = torch.randn(24, 12, generator=rng)
+        raw_q = torch.randn(24, 12, generator=rng)
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for device in devices:
+            # Use the actual raw-to-plate geometry and match all reference
+            # plates, including duplicates and exact-cost ties.
+            p0 = parameterize_plate(raw_p.to(device), 1e-6)
+            q0 = parameterize_plate(raw_q.to(device), 1e-6)
+            q = take_plates(q0, torch.tensor([0, 0] + list(range(2, 24)), device=device))
+            for amp in (False, True):
+                if amp and device == "cuda" and not torch.cuda.is_bf16_supported():
+                    continue
+                with self.subTest(device=device, bf16=amp):
+                    # Direct gradients to all four stored plate tensors.
+                    values = tuple(v.detach().requires_grad_() for v in p0.as_dict().values())
+                    p = Plate(*values)
+                    with torch.autocast(device, dtype=torch.bfloat16, enabled=amp):
+                        matrix = plate_cost_matrix(p, q, .02, .05, .02, pair_chunk=77)
+                        with patch.object(losses, "linear_sum_assignment",
+                                          wraps=linear_sum_assignment) as solve:
+                            actual = match_plate_set(p, q, .02, .05, .02, pair_chunk=77)
+                        solve.assert_called_once()
+                        # Replace only the matched-cost D4 kernel with the
+                        # old full live graph. The reference matrix uses
+                        # precisely the same detached numerical formula.
+                        with patch.object(losses, "_d4_corner_cost", full_graph_d4_reference):
+                            expected = match_plate_set(p, q, .02, .05, .02, pair_chunk=77)
+                    self.assertEqual(actual.terms.total.dtype, torch.float32)
+                    self.assertTrue(torch.equal(actual.row_indices, expected.row_indices))
+                    self.assertTrue(torch.equal(actual.col_indices, expected.col_indices))
+                    torch.testing.assert_close(actual.terms.total,
+                        matrix[actual.row_indices, actual.col_indices], rtol=0, atol=0)
+                    for v, w in zip(actual.terms, expected.terms):
+                        torch.testing.assert_close(v, w, rtol=0, atol=0)
+                    upstream = torch.linspace(-1., 2., len(raw_p), device=device)
+                    gradients = torch.autograd.grad(actual.terms.total, values, upstream)
+                    ref = torch.autograd.grad(expected.terms.total, values, upstream)
+                    for got, want in zip(gradients, ref):
+                        self.assertTrue(torch.isfinite(got).all().item())
+                        torch.testing.assert_close(got, want, rtol=0 if device == 'cpu' else 3e-6,
+                                                   atol=0 if device == 'cpu' else 2e-7)
+
+
     def test_rotated_corner_residual_in_real_d4_matching_and_gradient(self):
         """Two distinct ordinary squares must not become a zero-cost match."""
         from torch.utils.checkpoint import checkpoint

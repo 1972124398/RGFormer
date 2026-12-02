@@ -1,13 +1,13 @@
-RGFormer v4.1.97 / EC-97 · 施工交付核验
+RGFormer v4.1.98 / EC-98 · 施工交付核验
 
-输入包：RGFormer_Construction_96_v4.1.96.zip
-输入 SHA256：2a518c887e91c10052cbc3b48d06d415f23c5e4fbd978cfa8902220e98c5593c
-输入 Git HEAD：e0cf7bd8128caf3c2cdeaac7535da8c834992932
-本轮：长序列训练监督有界 FP32 合并有限性检查及元数据保护。
-正式规范、配置及匹配/损失/梯度语义不变；工程版本递增为 4.1.97。
-实际相关七模块：111 项，107 通过、4 CUDA 跳过、0失败、0错误（56.437s）；新增3项专项含在总数。
-真实 CPU FP32/BF16 checkpoint 原/新 guard 全部指标与参数梯度一致。128板实际网络输出的 isfinite 调用769→1，2048板重复扩展检查12289→9；局部 CPU 实测，非目标GPU或整网训练速度。
+输入包：RGFormer_Construction_97_v4.1.97.zip
+输入 SHA256：bb5d31b9c49bd908f9fd310ecfd7e179276b0b697b57f2c05057f27d0df16e94
+输入 Git HEAD：03522f813e3d33a99405ffcd1f7382ec0c461cd6
+本轮：D4 最优排列径向可微计算图优化，保持完整全局匹配及原损失/梯度规则。
+正式规范与配置不变；工程版本递增为4.1.98。
+实际相关六模块：124项，120通过、4 CUDA BF16跳过、0失败、0错误（44.372s），含新增2项专项。
+CPU新旧生产对照：五种配对规模损失及四参数梯度一致，64×64真实全局匹配一致；4096组配对损失保存逻辑字节2867504→1015856，不是实际峰值显存；前向有额外重算。
 Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，无 CUDA。
-实际小容量链路：EC-14 workflow: updates=2 draws=4 K=5 best=False fixed={'timeout': 5} inference=timeout plates=128 JSON_F=0.0
-未重跑全量 test_core；目标 Windows/CUDA、TensorBoard、第三方PLY、真实学习/正常EOS及默认容量资源等累计待验保留。
+实际小容量链路：EC-14 workflow: updates=2 draws=4 K=5 best=False fixed={'timeout': 5} inference=timeout plates=136 JSON_F=0.0
+未重跑全量 test_core；目标Windows/CUDA、真实学习/正常EOS、TensorBoard、第三方PLY、默认容量资源及原累计待验保留。
 实际功能证据与完整性核验分别见 CONSTRUCTION_REPORT.md、SHA256SUMS.txt。

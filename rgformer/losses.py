@@ -360,20 +360,54 @@ class _MixedUnitCornerMean(torch.autograd.Function):
             return torch.where(half_units, g * 0.5, g * 0.25), None
 
 
-def _d4_corner_cost(delta, beta, corner_indices, permutations):
-    """Shared D4 loss with overflow-aware, per-distance FP32 units."""
+def _radial_corner_terms(delta, beta):
+    """The same FP32 radial cost and numerical units for every corner."""
     distance, half_units = spatial_norm_half_units(delta)
     # A finite norm that overflowed FP32 necessarily lies in the linear
     # segment (beta itself is representable). In half units the radial
     # cost is distance/2 - beta/4, including the actual beta correction.
     radial = torch.where(half_units, distance - 0.25 * beta, _rho(distance, beta))
-    selected = radial[..., corner_indices, permutations]
-    units = half_units[..., corner_indices, permutations]
-    if torch.is_grad_enabled() and selected.requires_grad:
-        means = _MixedUnitCornerMean.apply(selected, units)
-    else:
+    return radial, half_units
+
+
+def _d4_corner_cost(delta, beta, corner_indices, permutations):
+    """Select the exact D4 minimum; differentiate only its four corners.
+
+    The discrete permutation has no derivative (DESIGN §5.3). Keep the
+    complete 4x4 selection, original opposite-pair reduction, range units
+    and first-minimum tie rule, but do not retain radial/norm autograd
+    state for the twelve unselected corner pairs. This applies only to
+    matched differentiable recompute; detached matrix construction still
+    executes exactly the original numerical work.
+    """
+    with torch.no_grad():
+        radial, half_units = _radial_corner_terms(delta, beta)
+        selected = radial[..., corner_indices, permutations]
+        units = half_units[..., corner_indices, permutations]
         means = _corner_mean_in_original_units(selected, units)
-    return means.min(dim=-1).values
+        best = means.min(dim=-1)
+    if not (torch.is_grad_enabled() and delta.requires_grad):
+        return best.values
+    del radial, half_units, selected, units, means
+
+    # The permutation belongs to the original live relative-corner
+    # difference, including its cancellation correction. Advanced indexing
+    # saves indices rather than a second copy of the full delta for its VJP.
+    # Reshape just the leading pair axes, so the helper also works on a
+    # broadcast matrix of pairs if called differentiably.
+    shape = delta.shape[:-3]
+    flat = delta.reshape(-1, 4, 4, 3)
+    columns = permutations[best.indices.reshape(-1)]
+    rows = torch.arange(flat.shape[0], device=delta.device)[:, None]
+    chosen = flat[rows, corner_indices, columns, :].reshape(*shape, 4, 3)
+
+    # Use the original norm, SmoothL1, mixed-unit mean and analytic VJPs.
+    # All chosen values are read from live delta; selection alone is
+    # detached. No derivative of the permutation, no detach of geometry,
+    # no approximation to the global assignment or to the corner loss.
+    radial, half_units = _radial_corner_terms(chosen, beta)
+    return _MixedUnitCornerMean.apply(radial, half_units)
+
 
 
 def _difference_roundoff(left, right, difference):
