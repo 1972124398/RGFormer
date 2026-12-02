@@ -131,7 +131,80 @@ def scalar_volume(pred, ref, cfg):
     return intersection/union
 
 
+
+def _residual_frames():
+    # Fixed binary64 values of rotations about the shared y axis.
+    a, b = 0.9323273456060345, 0.361615431964962
+    c, d = 0.6137457494888116, 0.7895037396899505
+    return (np.array([[a, 0., b], [0., 1., 0.], [-b, 0., a]]),
+            np.array([[c, 0., d], [0., 1., 0.], [-d, 0., c]]))
+
+
+def _exact_stored_projection(center, point, source_frame, target_center, target_frame):
+    """Independent rational oracle for the two stored y-axis rotations."""
+    from fractions import Fraction
+    f = lambda x: Fraction(float(x))
+    delta = [f(center[w]) - f(target_center[w]) +
+             sum(f(point[i]) * f(source_frame[w, i]) for i in range(3))
+             for w in range(3)]
+    return [sum(delta[w] * f(target_frame[w, j]) for w in range(3))
+            for j in range(3)]
+
+
 class TestSurfaceMetrics(unittest.TestCase):
+
+    def test_relative_rotation_residual_reaches_surface_narrow_phase(self):
+        from fractions import Fraction
+        from rgformer import metrics
+        source_frame, target_frame = _residual_frames()
+        cfg = rules(surface_grid_size=2, surface_tolerance_ratio=2.**-68,
+                    volume_iou=False)
+        for power in (-300, 0, 300):
+            unit = 2.**power
+            for sign in (-1., 1.):
+                with self.subTest(power=power, sign=sign):
+                    center = -sign * .5 * unit * source_frame[:, 0]
+                    points = np.array([[sign*.5, -.25, 0.], [sign*.5, .25, 0.],
+                                       [-sign*.5, -.25, 0.], [-sign*.5, .25, 0.]]) * unit
+                    zero = np.zeros(3)
+                    c, r, ct, rt = metrics._local_transform(
+                        center, source_frame, zero[None], target_frame[None],
+                        with_tails=True)
+                    dot = sum(Fraction(float(x))*Fraction(float(y))
+                              for x, y in zip(source_frame[:, 0], target_frame[:, 2]))
+                    self.assertEqual(Fraction(float(r[0, 0, 2])) +
+                                     Fraction(float(rt[0, 0, 2])), dot)
+                    self.assertNotEqual(rt[0, 0, 2], 0.)
+                    np.testing.assert_array_equal(rt[0, 1, :], 0.)
+                    np.testing.assert_array_equal(rt[0, :, 1], 0.)
+                    expected = []
+                    for point in points:
+                        q = _exact_stored_projection(center, point, source_frame,
+                                                     zero, target_frame)
+                        self.assertLessEqual(abs(q[0]), Fraction(unit))
+                        self.assertLessEqual(abs(q[1]), Fraction(unit))
+                        expected.append(float(abs(q[2])))
+                    self.assertEqual(expected[:2], [0., 0.])
+                    half = np.array([[unit, unit]])
+                    distances = metrics._surface_distances(points, c, r, half, ct, rt)
+                    np.testing.assert_allclose(distances[:, 0], expected,
+                                               rtol=4*np.finfo(np.float64).eps, atol=0.)
+                    src = geometry(board(center, (2*unit, unit, .25*unit), source_frame))
+                    target = geometry(board(zero, (2*unit, 2*unit, .25*unit), target_frame))
+                    for chunks in (SMALL, GeometryChunks(1024, 64, 64)):
+                        actual = evaluate_geometry(src, target, cfg, chunks=chunks)
+                        self.assertEqual(actual["Q"], .5)
+                    # The corrected contact must survive target-block selection.
+                    targets = metrics._PlateSet.read(geometry(
+                        board((10*unit, 0., 0.), (unit, unit, unit)),
+                        board(zero, (2*unit, 2*unit, .25*unit), target_frame),
+                        board((-10*unit, 0., 0.), (unit, unit, unit))))
+                    source = metrics._PlateSet.read(src)
+                    for chunk in (1, 2, 3):
+                        search = metrics._SurfaceDistance(source, 0, targets, chunk, None)
+                        np.testing.assert_array_equal(search.nearest(points), distances[:, 0])
+
+
     def test_center_projection_residual_reaches_surface_narrow_phase(self):
         from fractions import Fraction
         from rgformer import metrics
@@ -147,7 +220,7 @@ class TestSurfaceMetrics(unittest.TestCase):
                 centers = np.array([[-sign*tiny, 0., 0.], [0., 0., 0.],
                                     [sign*tiny, 0., 0.]])
                 frames = np.repeat(np.eye(3)[None], 3, axis=0)
-                high, relative, tail = metrics._local_transform(
+                high, relative, tail, relative_tail = metrics._local_transform(
                     source, np.eye(3), centers, frames, with_tails=True)
                 expected = np.array([float(abs(Fraction(float(source[0])) -
                     Fraction(float(c[0]))) - Fraction(unit)) for c in centers])
@@ -192,7 +265,7 @@ class TestSurfaceMetrics(unittest.TestCase):
         source_frame = frame[:, [2, 1, 0]].copy()
         source_frame[:, 1] *= -1.
         source = np.array([1.+2.**-52, 0., 0.])
-        high, relative, tail = metrics._local_transform(
+        high, relative, tail, relative_tail = metrics._local_transform(
             source, source_frame, np.zeros((1, 3)), frame[None], with_tails=True)
         point = np.array([[-high[0, 2], 0., 0.]])
         expected = float(Fraction(float(source[0])) * Fraction(a) -
@@ -963,8 +1036,13 @@ class TestSurfaceMetrics(unittest.TestCase):
                                 target.center[sl], target.rotation[sl])
                             q[:, :, :2] = np.maximum(
                                 np.abs(q[:, :, :2])-target.extent[None, sl, :]*.5, 0.)
-                            distances = np.hypot(np.hypot(q[..., 0], q[..., 1]), q[..., 2])
-                            self.assertTrue(np.all(b[3] <= distances.min(axis=0)))
+                            rounded = np.hypot(np.hypot(q[..., 0], q[..., 1]), q[..., 2])
+                            self.assertTrue(np.all(b[3] <= rounded.min(axis=0)))
+                            # Compare pruning with the current compensated
+                            # narrow phase, not the high-only diagnostic.
+                            c0, r0, h0, bound, ct, rt = b
+                            distances = metrics._surface_distances(uv, c0, r0, h0, ct, rt)
+                            self.assertTrue(np.all(bound <= distances.min(axis=0)))
                             np.minimum(expected, distances.min(axis=1), out=expected)
                         np.testing.assert_array_equal(search.nearest(uv), expected)
                         np.testing.assert_array_equal(
@@ -1034,42 +1112,44 @@ class TestSurfaceMetrics(unittest.TestCase):
                 specs.append(board(c + delta,
                     (.03*scale,.04*scale,.02*scale), Rt))
             target = metrics._PlateSet.read(geometry(*specs))
-            center_local, relative = metrics._local_transform(
-                src.center[0],src.rotation[0],target.center,target.rotation)
+            center_local, relative, ct, rt = metrics._local_transform(
+                src.center[0],src.rotation[0],target.center,target.rotation,
+                with_tails=True)
             half = target.extent * .5
             uv = rng.uniform(-.2,.2,(32,3)) * scale
             uv[:,2] = 0.
             uv[0,:2] = -0.
-            lower = metrics._surface_tile_lower(uv,center_local,relative,half)
+            lower = metrics._surface_tile_lower(uv,center_local,relative,half,ct,rt)
             with self.subTest(exponent=exponent):
                 self.assertIsNotNone(lower)
-                actual = metrics._surface_distances(uv,center_local,relative,half)
+                actual = metrics._surface_distances(uv,center_local,relative,half,ct,rt)
                 self.assertTrue(np.all(lower <= actual.min(axis=0)))
 
         # A real refinement block with rotated relative coefficients,
         # enough small targets to enter the new path, and the original
         # exact point order. Compare all minima to the unpruned kernel.
-        src = metrics._PlateSet.read(geometry(board(sizes=(2.,.5,.02))))
+        src = metrics._PlateSet.read(geometry(board((0.,0.,0.),(2.,.5,.02),R)))
         targets = geometry(*[
             board((float(rng.uniform(-1.,1.)),float(rng.uniform(-.25,.25)),
                    float(rng.uniform(-.01,.01))),
                   (.035,.04,.02),
                   rotation(float(rng.uniform(-.7,.7)),float(rng.uniform(-.3,.3))))
             for _ in range(127)],
-            board((0.,0.,0.),(.04,.04,.02)))
+            board((0.,0.,0.),(.04,.04,.02),R))
         target = metrics._PlateSet.read(targets)
-        c0, r0 = metrics._local_transform(src.center[0],src.rotation[0],
-                                          target.center,target.rotation)
+        c0, r0, ct, rt = metrics._local_transform(src.center[0],src.rotation[0],
+                                          target.center,target.rotation,with_tails=True)
+        self.assertTrue(np.any(rt != 0.))
         h0 = target.extent*.5
         local = rng.uniform(-1.,1.,(256,3))*np.array([1.,.25,0.])
         local[0] = 0.
         upper = np.full(len(local),2.)
         exhaustive = np.minimum(upper,metrics._surface_distances(
-            local,c0,r0,h0).min(axis=1))
+            local,c0,r0,h0,ct,rt).min(axis=1))
         with patch.object(metrics,"_surface_tile_lower",
                           wraps=metrics._surface_tile_lower) as screen:
             actual = metrics._surface_block_minimum(
-                local,upper.copy(),c0,r0,h0,None)
+                local,upper.copy(),c0,r0,h0,None,ct,rt)
         self.assertGreater(screen.call_count,0)
         np.testing.assert_array_equal(actual,exhaustive)
         self.assertTrue(np.any(actual==0.))
@@ -1108,8 +1188,8 @@ class TestSurfaceMetrics(unittest.TestCase):
         for chunk in (64,128,257):
             search = metrics._SurfaceDistance(sset,0,tset,chunk,None)
             exhaustive = np.full(len(points),np.inf)
-            for c,r,h,_,tail in search.blocks:
-                np.minimum(exhaustive,original(points,c,r,h,tail).min(axis=1),
+            for c,r,h,_,tail,rtail in search.blocks:
+                np.minimum(exhaustive,original(points,c,r,h,tail,rtail).min(axis=1),
                            out=exhaustive)
             np.testing.assert_array_equal(search.nearest(points),exhaustive)
         # Directional values retain the existing point chunk/reduction
@@ -1361,6 +1441,48 @@ class TestSurfaceMetrics(unittest.TestCase):
 
 
 class TestVolumeMetrics(unittest.TestCase):
+
+    def test_relative_rotation_residual_reaches_material_first_cover(self):
+        from fractions import Fraction
+        source_frame, target_frame = _residual_frames()
+        cfg = rules(surface_grid_size=2, surface_tolerance_ratio=2.**-68,
+                    volume_iou=True, volume_samples_per_plate=1, seed=42)
+        rng = np.random.Generator(np.random.PCG64(
+            derive_seed(cfg["seed"], "eval_integral")))
+        first = rng.random((1, 3))[0] - .5
+        second = rng.random((1, 3))[0] - .5
+        source_size = np.array([.5/abs(first[0]), 1., 2.**-70])
+        target_size = np.array([2., 2., 2.**-64])
+        for power in (-300, 0, 300):
+            unit = 2.**power
+            with self.subTest(power=power):
+                sizes, target_sizes = source_size*unit, target_size*unit
+                point = first*sizes
+                self.assertEqual(point[0], .5*unit)
+                center = -point[0]*source_frame[:, 0]
+                zero = np.zeros(3)
+                inside = _exact_stored_projection(center, point, source_frame,
+                                                   zero, target_frame)
+                outside = _exact_stored_projection(zero, second*target_sizes,
+                                                    target_frame, center, source_frame)
+                self.assertTrue(all(abs(x) <= Fraction(float(s))/2
+                                    for x, s in zip(inside, target_sizes)))
+                self.assertTrue(any(abs(x) > Fraction(float(s))/2
+                                    for x, s in zip(outside, sizes)))
+                # One real prediction draw is in both boxes; the reference
+                # draw is outside the prediction, so it adds union only.
+                pred_volume = math.prod(Fraction(float(s)) for s in sizes)
+                ref_volume = math.prod(Fraction(float(s)) for s in target_sizes)
+                expected = float(pred_volume/(pred_volume+ref_volume))
+                pred = geometry(board(center, sizes, source_frame))
+                ref = geometry(board(zero, target_sizes, target_frame))
+                for chunks in (SMALL, GeometryChunks(1024, 64, 64)):
+                    actual = evaluate_geometry(pred, ref, cfg, chunks=chunks)
+                    self.assertAlmostEqual(actual["volume_iou"]/expected, 1., places=14)
+                self.assertEqual(evaluate_geometry(pred, pred, cfg,
+                                                   chunks=SMALL)["volume_iou"], 1.)
+
+
     def test_center_projection_residual_reaches_material_first_cover(self):
         from fractions import Fraction
 

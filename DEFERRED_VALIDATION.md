@@ -1,10 +1,10 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.121 / EC-121。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.123 / EC-123。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-本轮仅新增 EC-121 的 CPU 定向证据，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
+本轮仅新增 EC-123 的 CPU 定向证据，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -729,3 +729,9 @@ py -3.11 diagnose.py infer --checkpoint model.pt --input scan.txt --timeout-seco
 - 当前 Linux CPU 新增2项通过，直接相关66项（65通过、1 CUDA跳过、0失败/错误）。目标 Windows/Python3.11/NumPy 执行 `py -3.11 -m unittest -v tests.geometry_metrics tests.fixed_evaluation`，重点核对 `TestSurfaceMetrics.test_center_projection_residual_reaches_surface_narrow_phase`、`TestVolumeMetrics.test_center_projection_residual_reaches_material_first_cover`。覆盖符号/共享轴置换、实际中心乘积低字、宽尺度、板级和 tile 筛选、点/板块、PCG64首覆盖、原取消及固定评价恢复；统一重跑 `test_core`。
 - DESIGN §7.1–7.3：保留原中心投影高字和一个残差字，评分近残差候选统一处理原中心两字与局部乘积/盒面，候选筛选区间保守扩大。不改阈值或几何积分。非候选、不可表示中心差、超宽指数/次正规、已舍入相对旋转及采样点的数值边界仍在，不保证全域正确舍入。
 - 实际旋转板分布及正式积分规则下评估每目标额外24字节缓存、非单位轴的补偿归约、候选密度、CPU RSS、整体评价和正式训练时延。本轮无性能基准。目标 CUDA BF16、真实工业学习与正常 EOS、默认容量、TensorBoard/第三方 PLY、EC-113 未完成联合回归及全部既有待验继续保留，按 README §7 / DESIGN §11.2 集中实测。无需用户现在逐轮验证。
+
+## EC-123 · CPU float64 相对旋转残差字贯通中面与材料窄相位
+
+- 当前 Linux CPU 新增2项通过，直接相关68项（67通过、1 CUDA跳过、0失败/错误）。目标 Windows/Python3.11/NumPy 执行 `py -3.11 -m unittest -v tests.geometry_metrics tests.fixed_evaluation`，重点核对 `TestSurfaceMetrics.test_relative_rotation_residual_reaches_surface_narrow_phase`、`TestVolumeMetrics.test_relative_rotation_residual_reaches_material_first_cover`，共享轴、相对旋转/中心两字抵消、正负方向、宽尺度、板级和点 tile 保守下界、分块及实际 PCG64 首覆盖。统一重跑 `test_core`。
+- DESIGN §7.1–7.3：非共享轴相对旋转残差及中心残差与局部点、盒面联合补偿。保留精确共享轴身份和正式积分规则；非候选、不可表示数值、超宽指数/次正规、采样点已舍入及两字有限精度仍不保证全域正确舍入。
+- 在真实旋转板分布及正式积分配置下测每目标额外72字节相对旋转低字缓存（另有 EC-122 的24字节中心低字）、补偿准备/候选密度、临时数组、CPU RSS 与正式评价时延。本轮没有性能基准。目标 Windows/CUDA BF16、真实工业学习与正常 EOS、默认容量、真实 TensorBoard/第三方 PLY、EC-113 未完成联合回归及全部既有待验保持，按 README §7 / DESIGN §11.2 统一实测。无需用户本轮单独验证。
