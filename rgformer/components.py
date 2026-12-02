@@ -15,7 +15,8 @@ from torch.nn import functional as F
 from ._fp32_words import (_mantissa_product_parts, _two_sum, add_words, sum_words,
                           _accumulate_fp32_products, _carry_product_digits,
                           _round_fp32_radix, _round_scaled_fp32_radix,
-                          _accumulate_fp32_mean_terms, _round_fp32_mean_digits)
+                          _accumulate_fp32_mean_terms, _round_fp32_mean_digits,
+                          _normalized_fp32_radix)
 
 
 def fp32(x: torch.Tensor):
@@ -580,7 +581,7 @@ class _FP32Softmax(torch.autograd.Function):
                 # before multiplying by p_i. Preserve the complete live
                 # analytic product graph (including its corrected residual)
                 # for higher-order derivatives.
-                result = _ExactSoftmaxGradient.apply(
+                result = _SelectedGradientValues.apply(
                     result.movedim(dim, -1), exact_lanes, exact_values
                 ).movedim(-1, dim)
             return result, None
@@ -839,8 +840,8 @@ class _ExactSoftmaxResidual(torch.autograd.Function):
         return dordinary, None, None
 
 
-class _ExactSoftmaxGradient(torch.autograd.Function):
-    """Write compact exact values while preserving the live analytic VJP."""
+class _SelectedGradientValues(torch.autograd.Function):
+    """Write compact repaired values while preserving the live analytic VJP."""
 
     @staticmethod
     def forward(ctx, ordinary, indices, values):
@@ -1166,6 +1167,116 @@ def masked_mean(x: torch.Tensor, mask: torch.Tensor):
         return zero_masked_mean(zero_invalid(x.float(), mask), _token_count(x, mask))
 
 
+def _stored_fp32_frexp(value):
+    """Normalize finite stored FP32, including subnormals, by bit decoding."""
+    bits = value.resolve_neg().contiguous().view(torch.int32).to(torch.int64)
+    stored_exponent = (bits >> 23) & 255
+    exponent = stored_exponent.clamp_min(1)
+    significand = ((bits & ((1 << 23) - 1))
+                   | ((stored_exponent != 0).to(torch.int64) << 23))
+    # The integer conversion is exact (at most 24 bits) and normal.
+    mantissa, shift = torch.frexp(significand.float())
+    return torch.where(bits < 0, -mantissa, mantissa), shift.to(torch.int64) + exponent - 150
+
+
+def _std_gradient_from_numerator(digits, upstream, count, root_count,
+                                 length, scale):
+    """Combine an exact centered numerator with bounded FP32 mantissas.
+
+    N = count*x_i - sum(x). The analytic std VJP is
+    g*N/(count*sqrt(count)*length*scale), where length and scale are the
+    existing forward numerical units. The exact integer N need not be
+    representable in FP32, nor need its unweighted direction be nonzero
+    in FP32. Do all multiply/divide operations on normal mantissas,
+    combine exponents separately, and scale only the final result.
+    The saved norm and mantissa arithmetic remain FP32, so this is a
+    range/cancellation repair, not a correctly-rounded irrational VJP.
+    """
+    nm, ne = _normalized_fp32_radix(digits, -298)
+    gm, ge = _stored_fp32_frexp(upstream)
+    cm, ce = _stored_fp32_frexp(count)
+    rm, re = _stored_fp32_frexp(root_count)
+    lm, le = _stored_fp32_frexp(length)
+    sm, se = _stored_fp32_frexp(scale)
+    value = (nm * gm) / ((cm * rm) * (lm * sm))
+    mantissa, exponent = torch.frexp(value)
+    exponent = (exponent.to(torch.int64) + ne + ge - ce - re - le - se)
+    # Keep the first ldexp strictly normal and the second factor finite.
+    # Exponents outside this interval necessarily round to zero or Inf.
+    exponent = exponent.clamp(-151, 129)
+    first = exponent.clamp(-100, 100)
+    return torch.ldexp(torch.ldexp(mantissa, first), exponent - first)
+
+
+@torch.no_grad()
+def _std_gradient_repairs(safe, mask, count, root_count, centered, length,
+                          scale, grad_std):
+    """Gather compact selected std VJP values from original token storage.
+
+    Near the mean, the original numerical-unit conversion or rounded
+    center can erase a nonzero direction even when applying a finite
+    upstream makes the final gradient representable. Sum -x once per
+    selected feature row, then add count*x_i separately for each selected
+    lane. Avoid K-by-K differences, FP64 arithmetic and repeated full
+    row sums. Both term and lane work blocks are bounded.
+    """
+    valid = mask[:, None, :, None] if safe.ndim == 4 else mask[..., None]
+    active = (torch.isfinite(length) & (length > 0)
+              & torch.isfinite(grad_std)
+              & _stored_fp32_nonzero(grad_std.resolve_neg()))
+    near = centered.abs() <= (length * (32 * torch.finfo(torch.float32).eps)).unsqueeze(-2)
+    lanes = (valid & near & active.unsqueeze(-2)).transpose(-2, -1)
+    bank = safe.transpose(-2, -1)
+    width = bank.shape[-1]
+    row_shape = bank.shape[:-1]
+    selected = lanes.any(-1).reshape(-1).nonzero(as_tuple=True)[0]
+    if selected.numel() == 0:
+        return None, None
+    count = count.expand_as(length)
+    root_count = root_count.expand_as(length)
+    row_chunk = max(1, _MEAN_REPAIR_ITEMS // width)
+    output_indices, output_values = [], []
+    for start in range(0, selected.numel(), row_chunk):
+        flat = selected[start:start + row_chunk]
+        ix = torch.unravel_index(flat, row_shape)
+        rows = flat.numel()
+        term_chunk = max(1, _MEAN_REPAIR_ITEMS // rows)
+        c, r, l, sc, g = (v[ix] for v in (count, root_count, length, scale, grad_std))
+        finite = (torch.isfinite(c) & (c >= 1.) & torch.isfinite(r)
+                  & (r > 0.) & torch.isfinite(sc) & (sc > 0.))
+        digits = torch.zeros((rows, 21), dtype=torch.int64, device=safe.device)
+        for k in range(0, width, term_chunk):
+            if k:
+                _carry_product_digits(digits)
+            terms = bank[ix + (slice(k, min(k + term_chunk, width)),)]
+            good = torch.isfinite(terms)
+            finite &= good.all(-1)
+            terms = terms.masked_fill(~good, 0.)
+            _accumulate_fp32_products(digits, terms,
+                                       terms.new_full((), -1.).expand_as(terms))
+        _carry_product_digits(digits)
+        # Gather only the eligible lanes, in the same bounded token
+        # blocks even when a legal row is wider than the work limit.
+        for k in range(0, width, term_chunk):
+            stop = min(k + term_chunk, width)
+            row, col = (lanes[ix + (slice(k, stop),)]
+                        & finite[:, None]).nonzero(as_tuple=True)
+            if row.numel() == 0:
+                continue
+            col = col + k
+            lane_ix = tuple(i[row] for i in ix) + (col,)
+            values = bank[lane_ix]
+            numerator = digits[row]  # independent lane scratch
+            _accumulate_fp32_products(numerator, values[:, None], c[row, None])
+            repaired = _std_gradient_from_numerator(
+                numerator, g[row], c[row], r[row], l[row], sc[row])
+            output_indices.append(flat[row] * width + col)
+            output_values.append(repaired)
+    if not output_indices:
+        return None, None
+    return torch.cat(output_indices), torch.cat(output_values)
+
+
 def _scaled_token_moments(safe, mask, count):
     """Original stable forward, plus bounded-direction inputs for the VJP."""
     scale = _reduction_scale(safe)
@@ -1204,7 +1315,7 @@ def _scaled_token_moments(safe, mask, count):
     length = torch.linalg.vector_norm(centered, dim=-2)
     std = length / count.sqrt()
     units = scale.squeeze(-2)
-    return mean, std * units, centered, length
+    return mean, std * units, centered, length, units
 
 
 class _PooledMeanStd(torch.autograd.Function):
@@ -1220,14 +1331,14 @@ class _PooledMeanStd(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, safe, mask, count):
-        mean, std, centered, length = _scaled_token_moments(safe, mask, count)
-        ctx.save_for_backward(safe, mask, count, centered, length)
+        mean, std, centered, length, scale = _scaled_token_moments(safe, mask, count)
+        ctx.save_for_backward(safe, mask, count, centered, length, scale)
         ctx.set_materialize_grads(False)
         return mean, std
 
     @staticmethod
     def backward(ctx, grad_mean, grad_std):
-        safe, mask, count, centered, length = ctx.saved_tensors
+        safe, mask, count, centered, length, scale = ctx.saved_tensors
         with fp32(safe):
             grad = None
             if grad_mean is not None:
@@ -1236,14 +1347,24 @@ class _PooledMeanStd(torch.autograd.Function):
                 # Saved forward intermediates have no autograd graph.
                 # Recompute only when constructing higher-order derivatives.
                 if torch.is_grad_enabled():
-                    _, _, centered, length = _scaled_token_moments(safe, mask, count)
+                    _, _, centered, length, scale = _scaled_token_moments(safe, mask, count)
                 zero = length == 0
                 direction = centered / length.masked_fill(zero, 1).unsqueeze(-2)
                 direction = direction.masked_fill(zero.unsqueeze(-2), 0)
                 # Form the bounded coefficient before multiplying upstream:
                 # no extraneous scale or large reciprocal enters backward.
-                coeff = direction / count.sqrt().unsqueeze(-2)
+                root_count = count.sqrt()
+                coeff = direction / root_count.unsqueeze(-2)
                 std_grad = coeff * grad_std.unsqueeze(-2)
+                # Only numerical values are repaired. Higher derivatives
+                # retain the original live analytic graph, including the
+                # dependence of the centered norm on the source features.
+                indices, values = _std_gradient_repairs(
+                    safe, mask, count, root_count, centered, length,
+                    scale, grad_std)
+                if indices is not None:
+                    std_grad = _SelectedGradientValues.apply(
+                        std_grad.transpose(-2, -1), indices, values).transpose(-2, -1)
                 grad = std_grad if grad is None else grad + std_grad
             return (None if grad is None else zero_invalid(grad, mask)), None, None
 
@@ -1255,15 +1376,16 @@ def masked_mean_std(x: torch.Tensor, mask: torch.Tensor):
     by a real token only when every valid subtraction is exact. Broad
     or mixed-sign rows retain the original scaled coordinates. Backward uses the
     homogeneous population-moment derivatives in the original units.
-    True non-finite forward values are not repaired; FP32 input, direction
-    and final-result representability limits still apply.
+    Near-mean std gradients recover the original stored centered numerator
+    before applying the upstream in separate binary units. True nonfinite
+    inputs retain the native path; FP32 norm and final-result limits apply.
     """
     with fp32(x):
         safe = zero_invalid(x.float(), mask)
         count = _token_count(x, mask)
         if torch.is_grad_enabled() and safe.requires_grad:
             return _PooledMeanStd.apply(safe, mask, count)
-        mean, std, _, _ = _scaled_token_moments(safe, mask, count)
+        mean, std, _, _, _ = _scaled_token_moments(safe, mask, count)
         return mean, std
 
 

@@ -1193,3 +1193,12 @@ py -3.11 diagnose.py infer --checkpoint model.pt --input scan.txt --timeout-seco
 - 实测默认容量候选比例、位掩码、同步、实际索引、13-limb 长除工作区、CUDA allocator 峰值和训练/推理吞吐，不以 CPU 时间或合成反例推断实机学习质量。
 - 只对选中的有限存储 FP32 均值（原存储 count>=1）保证一次 nearest-even 舍入；普通未选行、原 count 转 FP32 之前的精度、上游投影/设备 FTZ 已丢失的位、后续 BF16 消费及总体标准差的极端中心方向/高阶数值不属于全域恢复承诺。每次整数累加工作块至多65536项，超宽行按项分片并带符号进位；候选索引、原始张量、结果及每行13-limb长除等资源另计。正常路径新增存储位掩码、候选判断与同步，实际目标资源及吞吐须实测。保留目标 Windows/CUDA BF16、FTZ、实际默认容量资源、真实数据学习、正常 EOS/P5、完整 test_core/CLI、TensorBoard/第三方 PLY 与全部历史有效待验。
 - 不要求用户逐轮分散验证；本轮并入最终统一验收。
+
+
+## EC-196 · 共享 FP32 标准差池化近均值中心残差与宽指数反向恢复
+
+- Linux / Python 3.13.5 / PyTorch 2.10.0+cpu；新增2项与前轮30项直接相关功能回归同次全部通过（32项，21.400秒，0失败、0错误、0跳过，退出码0）。CUDA 不可用。
+- 目标 Windows/Python3.11/CUDA BF16：移植并复跑 `tests.geometry_convolution.TestComponents.test_pooling_std_wide_centered_gradient_recovery` 与 `tests.geometry_convolution.TestComponents.test_mlp_ca_wide_centered_gradient_reaches_real_gate`，按实际存储 token、count、上游和独立高精度参考验证宽指数、近均值、整数进位、正负次正规/FTZ、真实零、真实 NaN/Inf、mask、分组/非连续、分片、真实 MLP CA 权重和输入梯度、原生 BF16 autocast 与 checkpoint/RNG；复核原普通及混合高阶回归。
+- 正式容量测量候选 lane/row 比例、额外 mask/索引同步、21-limb 归约、正常尾数与指数算术、紧凑写回和实际 CUDA allocator 峰值/训练吞吐。
+- 适用边界：中心整数分子对实际存储 FP32 token 和 count 精确，之后的尾数乘除、sqrt(count) 和原 norm 仍为 FP32，不声明总体标准差或 VJP 全域正确舍入；原未选普通 lane、mean/std 合并梯度舍入、真实 count 转 FP32 之前的精度、前序 FTZ/投影丢失及后续 BF16 消费不在恢复承诺内。保留原 live 高阶导数图，不保证极端近均值方向的高阶数值准确或整网 forward AD。65536仅限制单次整数 term/lane 工作块，完整近均值 mask、行索引、紧凑值及结果 clone 另计；额外候选判断、nonzero 同步、21-limb 工作区及实机吞吐须测量，不承诺加速。Windows/CUDA BF16、FTZ、真实默认容量资源、真实工业数据学习、正常 EOS/P5、完整 test_core/CLI、TensorBoard、第三方 PLY 以及全部历史有效待验继续集中验收。
+- 不要求用户逐轮分散验证；并入最后统一验收。

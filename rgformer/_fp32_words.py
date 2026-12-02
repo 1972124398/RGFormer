@@ -241,6 +241,35 @@ def _round_fp32_radix(digits, unit_exponent, extra_sticky=None):
     return result.to(torch.int32).view(torch.float32)
 
 
+@torch.no_grad()
+def _normalized_fp32_radix(digits, unit_exponent):
+    """Return a signed FP32 mantissa and a separate integer exponent.
+
+    For the centered-numerator accumulator the nonzero integer has at
+    least 24 significant bit positions (its lowest possible set bit is
+    149 in 2**-298 units). Rescale the *integer rounding unit*, rather
+    than rounding the possibly unrepresentable value and then using
+    frexp. A zero sum has an explicit safe rounding unit. The mantissa
+    can round to +/-1; its separate exponent still represents the value.
+    """
+    magnitude, _ = _radix_magnitude(digits)
+    positions = torch.arange(digits.shape[-1], device=digits.device,
+                             dtype=torch.int64)
+    top = torch.where(magnitude != 0, positions, 0).amax(-1)
+    leading = magnitude.gather(1, top[:, None]).squeeze(-1)
+    nonzero = leading != 0
+    bit = torch.zeros_like(top)
+    for step in (16, 8, 4, 2, 1):
+        advance = torch.where(leading >= (1 << step), step, 0)
+        leading = leading >> advance
+        bit = bit + advance
+    highest = top * 30 + bit
+    normalized_unit = torch.where(nonzero, -highest - 1, -150)
+    mantissa = _round_fp32_radix(digits, normalized_unit)
+    exponent = torch.where(nonzero, highest + 1 + unit_exponent, 0)
+    return mantissa, exponent
+
+
 def _accumulate_fp32_mean_terms(digits, values):
     """Accumulate finite stored FP32 terms in units of 2**-174.
 

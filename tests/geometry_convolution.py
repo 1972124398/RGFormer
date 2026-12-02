@@ -7785,6 +7785,118 @@ class TestComponents(unittest.TestCase):
         y.square().sum().backward()
         self.assertTrue(torch.isfinite(x.grad).all())
 
+    def test_pooling_std_wide_centered_gradient_recovery(self):
+        from decimal import Decimal, localcontext
+        from torch.utils.checkpoint import checkpoint
+
+        a, t, u = 2.**100, 2.**-100, 2.**-149
+        rows = [
+            [a, t, -a, 0.],                 # lost during unit conversion
+            [a, 2.**-49, -a, 0.],          # direction itself can underflow
+            [a, -a, 0., 0.],                # exact centered zeros
+            [2.**20, 2.**-100, -2.**20, 0.],  # subnormal final derivative
+            [a, u, -a, 0.],                 # stored FP32 subnormal token
+            [3., 4., 5., 4.],              # ordinary exact mean lane
+            [7., 7., 7., 7.],              # constant row
+        ]
+        weights = [a, -a, a, 2.**-10, a, 2., -3.]
+        bank = torch.tensor(rows, dtype=torch.float32)
+        bank = torch.stack((bank, -bank), dim=0).unsqueeze(0)
+        bank = torch.cat((bank, torch.full_like(bank[..., :1], float("nan"))), -1)
+        bank = torch.cat((bank, torch.full_like(bank, float("nan"))), 0)
+        x = bank.transpose(-2, -1).requires_grad_()
+        mask = torch.tensor([[True]*4 + [False], [False]*5])
+        upstream = torch.tensor(weights).expand(2, 2, len(rows))
+        expected = torch.zeros_like(x)
+        with localcontext() as ctx:
+            ctx.prec = 220
+            for group in range(2):
+                for feature, row in enumerate(bank[0, group, :, :4].tolist()):
+                    tokens = [Decimal.from_float(v) for v in row]
+                    n = Decimal(len(tokens))
+                    mu = sum(tokens)/n
+                    sd = (sum((v-mu)**2 for v in tokens)/n).sqrt()
+                    g = Decimal.from_float(weights[feature])
+                    if sd:
+                        expected[0, group, :4, feature] = torch.tensor(
+                            [float(g*(v-mu)/(n*sd)) for v in tokens])
+        # Exercise multiple selected row blocks and token chunks, as
+        # well as the actual noncontiguous grouped and padding layouts.
+        with patch("rgformer.components._MEAN_REPAIR_ITEMS", 3):
+            for autocast in (False, True):
+                with torch.autocast("cpu", dtype=torch.bfloat16, enabled=autocast):
+                    mean, std = checkpoint(masked_mean_std, x, mask, use_reentrant=False)
+                grad, = torch.autograd.grad(std, x, upstream)
+                torch.testing.assert_close(grad, expected, rtol=4e-6, atol=2.**-149)
+                self.assertTrue(torch.equal(grad[expected == 0], expected[expected == 0]))
+                self.assertNotEqual(grad[0, 0, 1, 0].item(), 0.)
+                self.assertNotEqual(grad[0, 0, 3, 0].item(), 0.)
+                self.assertNotEqual(grad[0, 0, 1, 1].item(), 0.)
+                self.assertNotEqual(grad[0, 0, 1, 3].item(), 0.)
+                self.assertEqual(grad[~mask[:, None, :, None].expand_as(x)].count_nonzero().item(), 0)
+                self.assertEqual(mean[1].count_nonzero().item(), 0)
+                self.assertEqual(std[1].count_nonzero().item(), 0)
+        # Actual NaN in a valid token is not interpreted as a finite bit word.
+        bad = torch.tensor([[[float("inf")], [1.], [0.]]], requires_grad=True)
+        _, bad_std = masked_mean_std(bad, torch.ones((1, 3), dtype=torch.bool))
+        self.assertFalse(torch.isfinite(bad_std).all())
+        bad_grad, = torch.autograd.grad(bad_std.sum(), bad)
+        self.assertFalse(torch.isfinite(bad_grad).all())
+
+
+    def test_mlp_ca_wide_centered_gradient_reaches_real_gate(self):
+        from decimal import Decimal, localcontext
+        from torch.utils.checkpoint import checkpoint
+
+        cfg = deepcopy(DEFAULT_CONFIG["model"]["encoder"]["block"]["channel_attention"])
+        a, t = 2.**70, 2.**-82
+        # Two identical channels with opposite std weights keep the
+        # actual gate at its nonsaturated origin despite very wide input.
+        # A finite upstream keeps the learned weight gradients in range.
+        mask = torch.tensor([[True]*4 + [False], [False]*5])
+        loss_scale = 2.**-16
+        with localcontext() as ctx:
+            ctx.prec = 180
+            row = [Decimal.from_float(v) for v in (a, t, -a, 0.)]
+            n = Decimal(len(row))
+            mu = sum(row)/n
+            sd = (sum((v-mu)**2 for v in row)/n).sqrt()
+            gg = Decimal.from_float(a * loss_scale * .5)
+            direction = torch.tensor([float(gg*(v-mu)/(n*sd)) for v in row])
+            ref_weight = torch.tensor([float(mu*gg), float(mu*gg),
+                                       float(sd*gg), float(sd*gg)])
+        for autocast, dtype in ((False, torch.float32), (True, torch.float32),
+                                (True, torch.bfloat16)):
+            with self.subTest(autocast=autocast, dtype=dtype):
+                ca = ChannelAttention(2, {**cfg, "type": "mlp", "hidden_dims": []})
+                with torch.no_grad():
+                    ca.mlp.first.weight.copy_(torch.tensor([[0., 0., 1., -1.],
+                                                            [0., 0., 0., 0.]]))
+                    ca.mlp.first.bias.zero_()
+                bank = torch.tensor([[a, a], [t, t], [-a, -a], [0., 0.],
+                                     [float("nan"), float("nan")]], dtype=dtype)
+                x = torch.stack((bank, torch.full_like(bank, float("nan")))).requires_grad_()
+                rng = torch.random.get_rng_state().clone()
+                with torch.autocast("cpu", dtype=torch.bfloat16, enabled=autocast):
+                    out = checkpoint(ca, x, mask, use_reentrant=False,
+                                     preserve_rng_state=True)
+                (out[0, 0, 0].float()*loss_scale).backward()
+                expected = torch.stack((direction, -direction), dim=-1)
+                expected[0, 0] += loss_scale
+                tol = .016 if autocast else 4e-6
+                torch.testing.assert_close(x.grad[0, :4], expected.to(dtype),
+                                           rtol=tol, atol=0.)
+                torch.testing.assert_close(ca.mlp.first.weight.grad[0], ref_weight,
+                                           rtol=tol, atol=0.)
+                self.assertTrue(torch.isfinite(ca.mlp.first.weight.grad).all())
+                self.assertEqual(out[0, 0, 0].item(), a)
+                self.assertNotEqual(x.grad[0, 1, 1].item(), 0.)
+                self.assertNotEqual(x.grad[0, 3, 1].item(), 0.)
+                self.assertEqual(out[~mask].count_nonzero().item(), 0)
+                self.assertEqual(x.grad[~mask].count_nonzero().item(), 0)
+                self.assertTrue(torch.equal(torch.random.get_rng_state(), rng))
+
+
     def test_pooling_exact_stored_mean_wide_span_and_rounding(self):
         from torch.utils.checkpoint import checkpoint
 

@@ -1,4 +1,61 @@
-# RGFormer 施工证据 · v4.1.195 / EC-195
+# RGFormer 施工证据 · v4.1.196 / EC-196
+
+## EC-196 · 共享 FP32 标准差池化近均值中心残差与宽指数反向恢复
+
+**状态：** 正式生产源码整改完成，目标设备与真实数据待统一验收。输入 v4.1.195 / Git `ac54fc350287a774324499fe65caabff6076448d`；输入 ZIP SHA256 `7033a79964822fc8e22a4f1805e3842734a72f280836610cffd526aec3080f03`。
+
+### 缺陷与生产实现
+
+依据 DESIGN §3.3（MLP Channel Attention）/ §8.3，EC-196 修复 EC-195 后共享总体标准差 VJP 的真实缺陷：工作单位转换、舍入中心以及归一化方向可能先将有效近均值残差归零，后续有限上游再大也无法恢复。保留原 FP32 mean/std 前向、近常值 Sterbenz 平移、原解析普通 VJP、mask 和零方差约定。仅对有效、非恒定、有限范数和有限非零上游的近均值 lane，从原始存储 FP32 token 以21个 radix-2**30 int64 limb、2**-298 单位分块累计一次每行的 -sum(x_j)，再独立加入 count*x_i，得到精确整数中心分子 N_i。将 N_i 的有符号 FP32 尾数与整数指数分离，和实际存储 upstream、count、sqrt(count)、scaled length、scale 的正常尾数相乘相除，合并指数并最终分两步正常量程 ldexp，避免中间方向下溢或乘除溢出。保留原 live 解析高阶图，修复只替换选中的一阶梯度数值，不新增 FP64 设备运算、参数、配置、持久状态或模型数学。原四键 [2**100,2**-100,-2**100,0] 在上游 2**100 下两个错误零梯度恢复为约 +2.0917835e-31 与 -6.9726111e-32；独立 Decimal 参考分别为 +2.0917833e-31 与 -6.9726111e-32。真实双通道 MLP CA 学习门控、FP32/CPU BF16、输入/权重梯度、非重入 checkpoint、RNG、分组/非连续及无效 padding 专项均通过。
+
+- `rgformer/_fp32_words.py`：新增精确有符号 radix 整数到正常 FP32 尾数及独立指数的转换，不先将宽量程分子写为可能溢出/归零的 FP32 数值。
+- `rgformer/components.py`：共享标准差反向增加近均值候选、一次行共享整数和、分块 lane 中心分子、存储位尾数/指数运算及紧凑值写回；复用一般化的 `_SelectedGradientValues`，原 Softmax 用法保持。仅额外保存行尺度，原前向不变。
+- `tests/geometry_convolution.py`：两项实际专项以独立 Decimal 参考检验宽指数、次正规、真零、恒定行、真实非有限、mask、非连续分组、超宽分片及真实 MLP CA 参数/输入梯度和 checkpoint/RNG。
+
+### 实际验证
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu；新增2项与前轮30项直接相关功能回归同次全部通过（32项，21.400秒，0失败、0错误、0跳过，退出码0）。CUDA 不可用。
+
+直接相关回归入口（实际同次运行）：
+
+- `tests.geometry_convolution.TestComponents.test_pooling_std_wide_centered_gradient_recovery`
+- `tests.geometry_convolution.TestComponents.test_mlp_ca_wide_centered_gradient_reaches_real_gate`
+- `tests.geometry_convolution.TestComponents.test_pooling_exact_stored_mean_wide_span_and_rounding`
+- `tests.geometry_convolution.TestComponents.test_wide_span_mean_reaches_real_ca_and_gc`
+- `tests.geometry_convolution.TestComponents.test_pooling_preserves_signed_mean_and_std_center`
+- `tests.geometry_convolution.TestComponents.test_channel_attention_retains_cancelling_mean_in_learned_gate`
+- `tests.geometry_convolution.TestComponents.test_pooling_vjp_grouped_extreme_scales_and_padding`
+- `tests.geometry_convolution.TestComponents.test_pooling_std_retains_near_mean_mixed_sign_token`
+- `tests.geometry_convolution.TestComponents.test_mlp_ca_std_near_mean_gradient_checkpoint`
+- `tests.geometry_convolution.TestComponents.test_pooling_gc_mean_layout_and_higher_order`
+- `tests.geometry_convolution.TestComponents.test_eca_pooling_vjp_real_gate`
+- `tests.geometry_convolution.TestComponents.test_scaled_masked_token_statistics_and_gradients`
+- `tests.geometry_convolution.TestComponents.test_ca_nonfinite_padding_cannot_contaminate_gate_gradient`
+- `tests.geometry_convolution.TestComponents.test_ca_identity_padding_and_zero_variance`
+- `tests.geometry_convolution.TestConvolutions.test_gc_unweighted_mean_retains_signed_message_tail`
+- `tests.geometry_convolution.TestConvolutions.test_finite_large_gc_normalized_and_optional_mean`
+- `tests.geometry_convolution.TestConvolutions.test_gc_forward_backward_direct`
+- `tests.geometry_convolution.TestConvolutions.test_empty_neighborhood_and_invalid_padding`
+- `tests.geometry_convolution.TestConvolutions.test_cpu_bf16`
+- `tests.incremental_decoder.TestDecoderMath.test_d4_history_and_odd_position`
+- `tests.incremental_decoder.TestDecoderMath.test_history_corner_mean_finite_and_d4_consistent`
+- `tests.incremental_decoder.TestDecoderMath.test_history_corner_signed_mean_reaches_real_history_projection`
+- `tests.incremental_decoder.TestDecoderMath.test_four_corner_mean_vjp_and_no_grad`
+- `tests.incremental_decoder.TestDecoderMath.test_history_corner_pool_real_geometry_gradient`
+- `tests.incremental_decoder.TestIncrementalIntegration.test_fixed_kv_history_and_cross_step_gradients`
+- `tests.incremental_decoder.TestIncrementalIntegration.test_checkpoint_equivalence`
+- `tests.incremental_decoder.TestIncrementalIntegration.test_cpu_bf16`
+- `tests.observation_encoder.TestObservationHierarchy.test_gc_residual_chunk_checkpoint_matches_whole_residual`
+- `tests.observation_encoder.TestObservationHierarchy.test_grc_residual_checkpoints_match_whole_block`
+- `tests.observation_encoder.TestObservationHierarchy.test_cpu_bf16`
+- `tests.dual_memory.TestDualMemoryIntegration.test_checkpoint_rng_gradients_and_chunks`
+- `tests.dual_memory.TestDualMemoryIntegration.test_cpu_bf16`
+
+测试解释器启动时出现与 RGFormer 无关的电子表格 runtime warmup 警告；unittest 正常执行并返回0。未运行全量 test_core、完整训练 CLI 或目标 GPU。
+
+### 边界与累计待验
+
+适用边界：中心整数分子对实际存储 FP32 token 和 count 精确，之后的尾数乘除、sqrt(count) 和原 norm 仍为 FP32，不声明总体标准差或 VJP 全域正确舍入；原未选普通 lane、mean/std 合并梯度舍入、真实 count 转 FP32 之前的精度、前序 FTZ/投影丢失及后续 BF16 消费不在恢复承诺内。保留原 live 高阶导数图，不保证极端近均值方向的高阶数值准确或整网 forward AD。65536仅限制单次整数 term/lane 工作块，完整近均值 mask、行索引、紧凑值及结果 clone 另计；额外候选判断、nonzero 同步、21-limb 工作区及实机吞吐须测量，不承诺加速。Windows/CUDA BF16、FTZ、真实默认容量资源、真实工业数据学习、正常 EOS/P5、完整 test_core/CLI、TensorBoard、第三方 PLY 以及全部历史有效待验继续集中验收。
 
 ## EC-195 · 共享 FP32 均值池化宽指数残差与精确商恢复
 
