@@ -420,6 +420,88 @@ class TestSampling(unittest.TestCase):
             chosen=reps+[rest[j] for j in torch.randperm(len(rest),generator=g)[:capacity-len(reps)].tolist()]
         return [i for i in order if i in chosen]
 
+    def test_cpu_grid_rank_exact_order_and_overflow_fallback(self):
+        # Grid order is exact integer lexicographic order, not a hash.
+        # Include a box with 2**63 ranks (maximum rank 2**63-1),
+        # large negative offsets, repeated cells, and overflowing spans.
+        lo, hi = -(1 << 63), (1 << 63)-1
+        cases = [
+            ([[-7,3,-2], [-7,3,-1], [-6,1,4], [-7,3,-2]], True),
+            ([[lo,lo,lo], [lo+1,lo+2,lo+3], [lo,lo,lo]], True),
+            ([[hi-3,hi-2,hi-1], [hi,hi,hi], [hi-3,hi-2,hi-1]], True),
+            ([[0,0,0], [(1<<21)-1]*3, [0,1,0], [1,0,0]], True),
+            ([[lo,0,0], [hi,0,0], [lo,0,0]], False),
+            ([[0,0,0], [1<<21,1<<21,1<<21], [0,1,0]], False),
+            ([[lo,0,0], [-1,0,0], [lo,1,0]], False),
+        ]
+        for rows, fits in cases:
+            with self.subTest(rows=rows):
+                grid = torch.tensor(rows,dtype=torch.long)
+                rank = data._cpu_grid_rank(grid)
+                expected_grid = sorted(range(len(rows)),key=lambda i:tuple(rows[i]))
+                if fits:
+                    self.assertIsNotNone(rank)
+                    self.assertEqual(rank.dtype,torch.int64)
+                    lower = [min(row[j] for row in rows) for j in range(3)]
+                    spans = [max(row[j] for row in rows)-lower[j]+1 for j in range(3)]
+                    expected_rank = [((r[0]-lower[0])*spans[1]+r[1]-lower[1])*spans[2]
+                                     +r[2]-lower[2] for r in rows]
+                    self.assertEqual(rank.tolist(),expected_rank)
+                    self.assertEqual(torch.argsort(rank,stable=True).tolist(),expected_grid)
+                else:
+                    self.assertIsNone(rank)
+                xyz = torch.tensor([[0.,0.,0.],[.25,-.125,.5],
+                                    [-.25,0.,.5],[0.,0.,0.]])[:len(rows)]
+                expected = sorted(range(len(rows)),
+                                  key=lambda i:(tuple(rows[i]),tuple(xyz[i].tolist()),i))
+                with patch.object(data,"_CPU_GRID_RANK_MIN_POINTS",1):
+                    self.assertEqual(data._stable_point_order(xyz,grid).tolist(),expected)
+
+    def test_cpu_rank_sampler_preserves_source_indices_and_rng(self):
+        g = torch.Generator().manual_seed(10805)
+        # Different occupied-grid counts, actual repeated points, signed
+        # zero, masked NaN padding and a wide valid integer-coordinate box.
+        x = torch.rand((8231,3),generator=g)*2-1
+        x[0] = torch.tensor([-0.,0.,0.])
+        x[1] = torch.tensor([0.,-0.,0.])
+        x[2] = x[0]
+        x[3] = x[4]
+        x[5] = torch.tensor([.125,.25,.5])
+        x[6] = torch.nextafter(x[5],torch.zeros(3))
+        mask = torch.ones(len(x),dtype=torch.bool)
+        mask[::211] = False
+        x[~mask] = float("nan")
+        planar = x.clone()
+        planar[mask,2] = .01
+        wide = x.clone()
+        # grid_resolution=2; these signed int64 coordinates are valid
+        # but their span exceeds a signed rank. No range approximation.
+        wide[7] = torch.tensor([-(2.**63),0.,0.])
+        wide[8] = torch.tensor([2.**62,0.,0.])
+        rng = torch.get_rng_state().clone()
+        for points,res in ((x,32),(planar,32),(wide,2)):
+            for cap in (3,100,8192,len(x)+1):
+                with self.subTest(res=res,capacity=cap):
+                    # The original six stable sorts are the exact
+                    # production reference; representative and RNG rules
+                    # run identically in both modes.
+                    with patch.object(data,"_CPU_GRID_RANK_MIN_POINTS",10**9):
+                        reference = data.spatial_sample(points,cap,res,10806,mask)
+                    with patch.object(data,"_CPU_GRID_RANK_MIN_POINTS",1):
+                        actual = data.spatial_sample(points,cap,res,10806,mask)
+                    self.assertTrue(torch.equal(actual.indices,reference.indices))
+                    self.assertTrue(torch.equal(actual.mask,reference.mask))
+                    self.assertTrue(torch.equal(actual.points.view(torch.int32),
+                                                reference.points.view(torch.int32)))
+                    self.assertTrue(torch.equal(torch.get_rng_state(),rng))
+        # Small CPU inputs must not build the rank; CUDA (when available)
+        # never uses the CPU-only fast path, even above its threshold.
+        with patch.object(data,"_cpu_grid_rank",
+                          side_effect=AssertionError("unexpected rank construction")):
+            data.spatial_sample(x[:10],4,32,10806,mask[:10])
+            if torch.cuda.is_available():
+                data.spatial_sample(x.cuda(),8192,32,10806,mask.cuda())
+
     def test_grid_representative_and_random_fill(self):
         x=torch.tensor([[-.875,0.,0.],[-.625,0.,0.],[-.75,0.,0.],
                         [0.,0.,0.],[.25,0.,0.],[.25,0.,0.],[.75,0.,0.],[1.,0.,0.]])

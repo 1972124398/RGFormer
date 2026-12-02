@@ -1,6 +1,62 @@
-# RGFormer 施工证据 · v4.1.107 / EC-107
+# RGFormer 施工证据 · v4.1.108 / EC-108
 
-本文件是当前有效施工证据与关键历史实测的集中记录，不是从 EC-01 开始逐轮累加的完整日志。原始 EC-91 ZIP 保存完整 91 轮施工报告及旧 Git 历史。EC-107 实际生产优化及其验证如下；v4.1.91 恢复基线全量回归与旧轮次关键实测作为历史证据。
+本文件是当前有效施工证据与关键历史实测的集中记录，不是从 EC-01 开始逐轮累加的完整日志。原始 EC-91 ZIP 保存完整 91 轮施工报告及旧 Git 历史。EC-108 实际生产优化及其验证如下；v4.1.91 恢复基线全量回归与旧轮次关键实测作为历史证据。
+
+## EC-108 · 大CPU点云稳定网格排序
+
+输入包 `RGFormer_Construction_107_v4.1.107.zip`，SHA256 `f9d913645440c58052ca90165a7a570cf52460756839b02222ab4d859e6711b6`，Git HEAD `ae1809d75bd750a87da535c5436f622d858312a3`。依据 DESIGN §2.3 的原网格稳定字典序、代表点与固定随机采样，及 §2.1、§11.2 的真实数据供给资源规则。正式技术、数据、整体施工方案、YAML、网络参数及训练/生成规则不变。
+
+**生产优化及数值证明。** 原 `spatial_sample` 对已验证的有效点执行XYZ三次、整数网格三次稳定排序。EC-108 在 `rgformer/data.py` 提取 `_stable_point_order` 和 `_cpu_grid_rank`。保留三次XYZ稳定排序；至少8192个有效CPU点时，计算每轴实际整数网格下界与上界，转为Python整数后计算 span=hi-lo+1。仅当每轴span<=2^63-1且三轴乘积<=2^63时，构造 rank=((gx-lox)*span_y+(gy-loy))*span_z+(gz-loz)。各偏移、乘数、部分积及最终rank均在非负signed int64范围内；最大可能rank为乘积减1。混合进制的唯一性及顺序性保证一个rank稳定排序与三个网格键稳定排序完全等价，而非哈希、截断或近似。保留原XYZ及重复记录源索引顺序。跨度检查发生在整数张量减法之前，不能安全编码就不构造rank；小CPU输入及所有非CPU设备（包括CUDA）走原六次排序，无CUDA额外主机同步、无新依赖。原FP32网格计算、int64范围拒绝、最近中心距离及补偿排序、原EC-95超容量选择、随机补足、设备独立生成器和最终输出均不修改。内部8192阈值及保守跨度限制是资源实现选择，非模型配置或数据容量限制。额外min/max和rank临时数组可能增加部分CPU开销。
+
+**实际性能证据。** 先对比原稳定排序与NumPy lexsort：百万点排序中位数549.276→568.250ms，无稳定收益，未采用。随后实际严格混合进制Torch序号预实验，百万均匀点排序525.382→453.776ms、百万平面点436.076→340.183ms（各三次交替），排序源索引一致。最终直接加载EC-107原data.py与EC-108实际生产模块，测量完整 `spatial_sample` 而非单独排序。CPU两线程，seed=10803构造合成均匀100万点、平面100万点（z=.01）、密集30万点（坐标乘.075）；每103点设置真实重复记录，每137点标为无效并填NaN。正式capacity8192、grid32、采样seed10804。各输入old/new/new/old/old/new六次交替。每次检查实际返回points的FP32 int32位模式、mask、源indices、全局Torch RNG均一致；没有替换距离、采样或其他生产步骤。
+
+| 分布 | 分配点数 | 有效点数 | EC-107中位ms | EC-108中位ms | 耗时降低 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| uniform | 1000000 | 992700 | 626.285 | 549.501 | 12.26% |
+| planar | 1000000 | 992700 | 546.261 | 500.814 | 8.32% |
+| clustered | 300000 | 297810 | 153.669 | 156.388 | -1.77% |
+
+| 分布 | 次序 | 版本 | 完整采样ms |
+| --- | ---: | --- | ---: |
+| uniform | 1 | old | 1022.297 |
+| uniform | 2 | new | 642.736 |
+| uniform | 3 | new | 549.501 |
+| uniform | 4 | old | 626.285 |
+| uniform | 5 | old | 596.434 |
+| uniform | 6 | new | 526.529 |
+| planar | 1 | old | 528.782 |
+| planar | 2 | new | 500.814 |
+| planar | 3 | new | 474.231 |
+| planar | 4 | old | 547.948 |
+| planar | 5 | old | 546.261 |
+| planar | 6 | new | 522.740 |
+| clustered | 1 | old | 153.669 |
+| clustered | 2 | new | 156.388 |
+| clustered | 3 | new | 150.596 |
+| clustered | 4 | old | 153.495 |
+| clustered | 5 | old | 169.186 |
+| clustered | 6 | new | 161.166 |
+
+百万点均匀及平面完整采样耗时降低12.26%、8.32%，30万密集分布增加1.77%；密集分布未获益，局部测量存在运行波动。额外rank范围检查与整数数组不能保证任意数据分布都获益。当前只是合成数据CPU局部实测，不是实际工业数据或整网训练性能；未测目标机器线程、worker并发、CPU峰值内存、真实数据等待或CUDA资源。本轮保留同一Torch采样算法，不采用NumPy替代排序或跨设备数据处理。
+
+**功能专项。** 新增 `tests.foundation_data.TestSampling.test_cpu_grid_rank_exact_order_and_overflow_fallback`：实际有符号int64两端的坐标偏移、重复网格、三轴跨度乘积恰好2^63及最大rank、单轴跨度/乘积越界时回退，使用Python任意精度整数参考比较rank及稳定字典序；验证不使用压缩键时与原排序一致。新增 `test_cpu_rank_sampler_preserves_source_indices_and_rng`：8231点、重复、signed zero、相邻FP32值、NaN padding、平面和宽整数网格，四种容量（超容量代表选择、随机补足、全点与padding）比较实际原六次排序与新策略；源索引、mask、FP32位模式及全局RNG精确一致。小输入不得构造rank；含CUDA可用时不使用CPU rank的检查，目前未运行该设备分支。两项实际通过（0.086s）。正式内部阈值保持8192，专项使用patch强制覆盖新旧路径而不改变采样数学。
+
+**实际相关功能回归。** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，CUDA available=False。
+
+```text
+python -m unittest -v tests.foundation_data tests.observation_encoder tests.generation tests.fixed_evaluation tests.training_engine tests.full_workflow
+Ran 113 tests in 66.487s
+OK (skipped=4)
+EC-14 workflow: updates=2 draws=4 K=5 best=False fixed={'timeout': 5} inference=timeout plates=154 JSON_F=0.0
+```
+
+相关六模块113项（109通过、4跳过、0失败、0错误），新增2项计入总数。未重跑全量 test_core。实际跳过项：
+- test_cuda_bf16 (tests.observation_encoder.TestObservationHierarchy.test_cuda_bf16) ... skipped 'target CUDA BF16 device unavailable'
+- test_cuda_bf16 (tests.generation.TestRealGeneration.test_cuda_bf16) ... skipped 'target CUDA BF16 device unavailable'
+- test_cuda_real_formal_training (tests.fixed_evaluation.TestFormalTrainingIntegration.test_cuda_real_formal_training) ... skipped 'target CUDA BF16 device unavailable'
+- test_cuda_bf16_real_update (tests.training_engine.TestTrainingEngine.test_cuda_bf16_real_update) ... skipped 'target CUDA BF16 device unavailable'
+
+实际小容量工作流完成2次update、4次draw，固定评价K=5均timeout，独立推理timeout、已ADD154块，无best，JSON F=0。仅证明实际功能链路执行，不代表真实学习或正常EOS；ADD数受墙钟保护影响而非板数上限。宿主spreadsheet runtime启动警告未影响实际unittest退出码，不是项目依赖。目标Windows/CUDA、真实CPU点云分布、多worker主机内存及供数、真实学习/正常EOS和全部历史待验继续保留。后续由真实生产缺陷及实机验收证据驱动，不继续仅为轮次增加而开展细小排序优化。
 
 ## EC-107 · 严格XYZ解析及数据供给优化
 

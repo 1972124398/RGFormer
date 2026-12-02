@@ -1,15 +1,14 @@
-RGFormer v4.1.107 / EC-107 · 施工交付核验
+RGFormer v4.1.108 / EC-108 · 施工交付核验
 
-输入包：RGFormer_Construction_106_v4.1.106.zip
-输入 SHA256：82eddfdeb792580c36b831b6ea8bc1827c87d18528fb93dc018ade8132c9d93a
-输入 Git HEAD：1f6ead264811af7f8fb93d40a537142af9630f82
-本轮：严格XYZ逐行转换/范围检查优化，原ASCII语法、float64→FP32、错误行号、点序及固定采样保持。
-正式规范、模型及配置不变；工程版本递增为4.1.107。
-实际相关六模块：89项，86通过、3跳过、0失败、0错误（49.377s），含新增1项专项。
-实际合成百万点TXT原/新全部FP32位模式及实际Dataset[0]采样/参考/身份一致。
-CPU各三次测量中位数：读取2266.10→1592.62ms（29.72%），Dataset3045.95→2299.36ms（24.51%）。不等于完整GPU训练加速。
-Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5，无 CUDA。
-实际小容量链路：EC-14 workflow: updates=2 draws=4 K=5 best=False fixed={'timeout': 5} inference=timeout plates=138 JSON_F=0.0
-未重跑全量 test_core；目标Windows/CUDA、真实多worker供数与磁盘、真实数据学习/正常EOS、TensorBoard、第三方PLY及累计待验保留。
-临时合成TXT、数据库、日志及运行产物不交付。
+输入包：RGFormer_Construction_107_v4.1.107.zip
+输入 SHA256：f9d913645440c58052ca90165a7a570cf52460756839b02222ab4d859e6711b6
+输入 Git HEAD：ae1809d75bd750a87da535c5436f622d858312a3
+本轮：大CPU点云有界int64唯一字典序网格排序；原三次XYZ稳定排序、代表距离、源点身份、随机抽取/补足保持，超范围/小输入/CUDA原路径。
+正式规范、模型及配置不变；工程版本递增为4.1.108。
+实际相关六模块：113项，109通过、4跳过、0失败、0错误（66.487s），含新增2项专项。
+实际完整CPU采样各三次中位数：100万均匀626.285→549.501ms（12.26%），100万平面546.261→500.814ms（8.32%），30万密集153.669→156.388ms（增加1.77%）。三种分布采样位模式、源indices、mask与全局RNG均一致。
+内部8192有效CPU点阈值与严格跨度条件为工程选择，不增加容量限制。非普适加速，非真实工业数据或整网性能。
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，无 CUDA。
+实际小容量链路：EC-14 workflow: updates=2 draws=4 K=5 best=False fixed={'timeout': 5} inference=timeout plates=154 JSON_F=0.0
+未重跑全量 test_core；目标Windows/CUDA、实际CPU峰值与worker供数、真实数据学习/正常EOS、TensorBoard、第三方PLY及累计待验保留。
 功能实测及完整性核验分别见 CONSTRUCTION_REPORT.md、SHA256SUMS.txt。

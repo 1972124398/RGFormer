@@ -141,6 +141,54 @@ def _grid_representatives(points, centers, groups, group_count):
     return representatives
 
 
+# Keep small inputs and all CUDA anchor sets on the original stable sorts.
+# The CPU fast path is useful for large raw scans, not for tiny token sets.
+_CPU_GRID_RANK_MIN_POINTS = 8192
+_INT64_MAX = (1 << 63) - 1
+
+
+def _cpu_grid_rank(grid):
+    """Exact lexicographic int64 key for a bounded CPU grid, or None.
+
+    This is a mixed-radix order encoding, never a hash. If the observed
+    coordinate box cannot be encoded without overflow, do not attempt
+    packing: the caller retains the original three stable grid sorts.
+    """
+    lower = grid.amin(dim=0)
+    upper = grid.amax(dim=0)
+    # Subtract in Python integers first, since hi-lo could itself overflow
+    # signed int64. The product bounds every intermediate and final rank.
+    spans = [hi - lo + 1 for lo, hi in zip(lower.tolist(), upper.tolist())]
+    if (max(spans) > _INT64_MAX
+            or spans[0] * spans[1] * spans[2] > _INT64_MAX + 1):
+        return None
+    # Each coordinate difference is nonnegative and fits int64. Both
+    # radices also fit as scalar operands; every partial rank is bounded.
+    rank = grid[:, 0] - lower[0]
+    rank.mul_(spans[1]).add_(grid[:, 1] - lower[1])
+    rank.mul_(spans[2]).add_(grid[:, 2] - lower[2])
+    return rank
+
+
+def _stable_point_order(xyz, grid):
+    """Order by (grid_x,grid_y,grid_z,x,y,z,source position)."""
+    order = torch.arange(xyz.shape[0], device=xyz.device)
+    # IDs/xyz are already in ascending source order. Stable XYZ sorts
+    # preserve identity for completely coincident records.
+    for column in (xyz[:, 2], xyz[:, 1], xyz[:, 0]):
+        order = order[torch.argsort(column[order], stable=True)]
+    if (xyz.device.type == "cpu"
+            and xyz.shape[0] >= _CPU_GRID_RANK_MIN_POINTS):
+        rank = _cpu_grid_rank(grid)
+        if rank is not None:
+            return order[torch.argsort(rank[order], stable=True)]
+    # Unbounded coordinate boxes and CUDA require no packed key or host
+    # synchronization. Preserve the original exact lexicographic order.
+    for column in (grid[:, 2], grid[:, 1], grid[:, 0]):
+        order = order[torch.argsort(column[order], stable=True)]
+    return order
+
+
 @torch.no_grad()
 def spatial_sample(points: torch.Tensor, capacity: int, grid_resolution: int,
                    seed: int, mask: torch.Tensor | None = None) -> SpaceSample:
@@ -174,12 +222,7 @@ def spatial_sample(points: torch.Tensor, capacity: int, grid_resolution: int,
             if bool(((grid_fp < -(2.0 ** 63)) | (grid_fp >= 2.0 ** 63)).any()):
                 raise DataError("sampling grid key exceeds signed int64 range")
             grid = grid_fp.to(torch.int64)
-            order = torch.arange(n, device=device)
-            # Least-significant stable sorts first. No packed integer hash,
-            # which could alias distant or negative grid coordinates.
-            for column in (xyz[:, 2], xyz[:, 1], xyz[:, 0],
-                           grid[:, 2], grid[:, 1], grid[:, 0]):
-                order = order[torch.argsort(column[order], stable=True)]
+            order = _stable_point_order(xyz, grid)
             if n <= capacity:
                 chosen = ids[order]
             else:
