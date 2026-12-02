@@ -602,11 +602,15 @@ def spatial_dot3(left: torch.Tensor, right: torch.Tensor, *,
     rescale physical coordinates or replace the dot's bilinear VJP.
     If the two leading exact products cancel and the third lies outside
     the shared working range, retain that third product in its original
-    physical units. This also covers a representable subnormal third
-    product on backends with gradual underflow. A nonzero contribution
-    from right_tail must not be dropped by this separate recovery.
-    Other out-of-range rows and nonfinite arithmetic retain the original
-    fallback.
+    physical units. If only their rounded high words cancel, contract the
+    two low words before restoring the normal physical residual. Their
+    nonzero sum is exactly representable in the common units and the
+    distant third product cannot change its normal FP32 rounding.
+    Exact cancellation also covers a
+    representable subnormal third product on backends with gradual
+    underflow. A nonzero contribution from right_tail must not be dropped
+    by these separate recoveries. Other out-of-range rows and nonfinite
+    arithmetic retain the original fallback.
 
     ``right_tail`` is optional detached rounding metadata from the original
     subtraction of stored FP32 coordinates, not an additional live input.
@@ -656,17 +660,27 @@ def spatial_dot3(left: torch.Tensor, right: torch.Tensor, *,
             l0, l1, l2 = scaled_low.unbind(-1)
 
             # A wide third term must never be scaled by the leading pair's
-            # units before their cancellation. Prove exact cancellation
-            # using *both* product words, not equality of rounded products.
-            # There are exactly two retained terms, so each of these sums
-            # compares two opposite finite FP32 values without loss.
-            wide_exact = (finite_mixed & (small.sum(-1) == 1)
-                          & (scaled_high.masked_fill(small, 0.0).sum(-1) == 0)
-                          & (scaled_low.masked_fill(small, 0.0).sum(-1) == 0))
-            # Only one product survives. Its native FP32 multiplication
-            # already rounded in physical units, not in the large units.
+            # units before their cancellation. First prove that their
+            # rounded high words are opposite, then inspect both low words.
+            wide_pair = (finite_mixed & (small.sum(-1) == 1)
+                         & (scaled_high.masked_fill(small, 0.0).sum(-1) == 0))
+            pair_value = scaled_low.masked_fill(small, 0.0).sum(-1)
+            wide_exact = wide_pair & (pair_value == 0)
+            # Only one product survives exact cancellation. Its native
+            # multiplication already rounded in physical units.
             wide_value = products.masked_fill(~small, 0.0).sum(-1)
 
+            # Equal nonzero leading high words have mantissa exponents
+            # differing by at most one. With equal exponents the product
+            # tails are multiples of 2**-48 and their sum has magnitude
+            # at most one high-word ULP (<= 2**-24). With adjacent
+            # exponents the common high word is < 0.5 in magnitude;
+            # the corresponding bounds are 2**-49 and 2**-25.
+            # Consequently the two-tail sum fits exactly in FP32.
+            # Its nonzero magnitude is >= 2**-49, while the third term
+            # is < 2**-79 in these units. The latter cannot change the
+            # rounding of an exactly representable normal residual.
+            # Do not extend this proof to subnormal physical results.
             main, e0 = _two_sum(h0, h1)
             main, e1 = _two_sum(main, h2)
             # The main sum and these five corrections describe the
@@ -680,14 +694,22 @@ def spatial_dot3(left: torch.Tensor, right: torch.Tensor, *,
             outer = common.clamp(-126, 126)
             rounded = value + ((f0 + f1) + (f2 + f3) + f4)
             recovered = torch.ldexp(torch.ldexp(rounded, common - outer), outer)
+            pair_physical = torch.ldexp(
+                torch.ldexp(pair_value, common - outer), outer)
+            # Exclude the lowest normal boundary as well: a subnormal
+            # exact residual could round upward to tiny during scaling.
+            wide_residual = (wide_pair & (pair_value != 0)
+                             & torch.isfinite(pair_physical)
+                             & (pair_physical.abs() > torch.finfo(torch.float32).tiny))
             if right_tail is not None:
                 tail = right_tail.float()
                 tail_nonzero = (a != 0) & (tail != 0)
                 # EC-127's joint compensation is unchanged. Outside its
-                # common-unit range, do not claim an exact wide-pair
-                # reduction if an additional low-word product contributes.
-                wide_exact = (wide_exact & torch.isfinite(tail).all(-1)
-                              & ~tail_nonzero.any(-1))
+                # common-unit range, neither separate wide-pair recovery
+                # may discard an additional low-word product.
+                no_tail = torch.isfinite(tail).all(-1) & ~tail_nonzero.any(-1)
+                wide_exact = wide_exact & no_tail
+                wide_residual = wide_residual & no_tail
                 joint = (near & torch.isfinite(tail).all(-1)
                          & tail_nonzero.any(-1))
                 tail_active = joint[..., None] & tail_nonzero
@@ -714,7 +736,8 @@ def spatial_dot3(left: torch.Tensor, right: torch.Tensor, *,
                 recovered = torch.where(joint & torch.isfinite(combined),
                                         combined, recovered)
             recovered = torch.where(wide_exact, wide_value, recovered)
-            selected = near | wide_exact
+            recovered = torch.where(wide_residual, pair_physical, recovered)
+            selected = near | wide_exact | wide_residual
         if torch.is_grad_enabled() and ordinary.requires_grad:
             # The selected ordinary dot is finite. Keep the original
             # dot derivative (and its ordinary higher derivatives),

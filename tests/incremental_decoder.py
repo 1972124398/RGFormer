@@ -916,6 +916,130 @@ class TestDecoderMath(unittest.TestCase):
                 for g in (g_prior, g_latest):
                     self.assertEqual(g[:, 9:].count_nonzero().item(), 0)
 
+    def test_wide_history_projection_recovers_unequal_product_tails(self):
+        from itertools import permutations
+
+        # Real 6D normal, ordinary-scale centers and a wide third product.
+        # The two dominant *rounded* products cancel but their exact tails
+        # differ; the old exact-pair-only fallback returns a false zero.
+        raw6 = torch.tensor([[2., 0., -1., 2.**-95, 1., 2.**-95]])
+        normal = rotation_6d_to_matrix(raw6)[0, :, 2]
+        lower = torch.nextafter(normal[2], normal.new_tensor(0.))
+        delta = torch.stack((lower, normal.new_tensor(.5), -normal[0]))
+        rounded = normal * delta
+        self.assertEqual(rounded[0].item(), -rounded[2].item())
+        self.assertEqual(rounded.sum().item(), 0.)
+        pairs = [(normal, delta), (normal, -delta),
+                 (torch.tensor([1. + 2.**-23, 2.**-100, 1.]),
+                  torch.tensor([1. - 2.**-23, 1., -1.])),
+                 # Same rounded product with different mantissa exponents.
+                 (torch.tensor([.75, 2.**-100, 1.5]),
+                  torch.tensor([.75, 1., -.375])),
+                 # Different product tails with adjacent exponent metadata.
+                 (torch.tensor([0.5891769528388977, 2.**-100, 0.9741314053535461]),
+                  torch.tensor([0.5541378855705261, 1., -0.33515527844429016]))]
+        for a, b in pairs:
+            products = a * b
+            self.assertEqual(products[0].item(), -products[2].item())
+        rows = [(a[list(p)], b[list(p)] * scale) for a, b in pairs
+                for p in permutations(range(3)) for scale in (2.**-20, 1., 2.**20)]
+        left = torch.stack([a for a, _ in rows]).requires_grad_()
+        right = torch.stack([b for _, b in rows]).requires_grad_()
+        exact = torch.tensor([
+            float(sum(Fraction(a) * Fraction(b) for a, b in zip(x, y)))
+            for x, y in zip(left.detach().tolist(), right.detach().tolist())])
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            actual = spatial_dot3(left, right, right_tail=torch.zeros_like(right))
+        torch.testing.assert_close(actual, exact, rtol=0., atol=0.)
+        gl, gr = torch.autograd.grad(actual.abs().sum(), (left, right))
+        torch.testing.assert_close(gl, exact.sign()[:, None] * right.detach(),
+                                   rtol=0., atol=0.)
+        torch.testing.assert_close(gr, exact.sign()[:, None] * left.detach(),
+                                   rtol=0., atol=0.)
+        # Effective tail metadata must not be ignored by the new branch.
+        tail = torch.tensor([2.**-26, 0., 0.])
+        self.assertNotEqual(spatial_dot3(normal, delta, right_tail=tail).item(),
+                            spatial_dot3(normal, delta).item())
+
+    def test_wide_unequal_product_tails_in_actual_incremental_relation_bias(self):
+        # Exercise real BOS / two ADDs, independent relation heads, FP32
+        # and CPU BF16 with checkpoint replay and the actual raw VJP.
+        raw6 = torch.tensor([[2., 0., -1., 2.**-95, 1., 2.**-95],
+                             [2., 0., -1., -2.**-95, 1., -2.**-95]])
+        n0 = rotation_6d_to_matrix(raw6)[..., 2]
+        prior_center = torch.stack((
+            torch.nextafter(n0[:, 2], torch.zeros(2)),
+            torch.full((2,), .5), -n0[:, 0]), dim=-1)
+        prior_center[1] *= -1.
+        latest_center = torch.zeros_like(prior_center)
+        for use_checkpoint in (False, True):
+            with self.subTest(checkpoint=use_checkpoint):
+                cfg = deepcopy(self.cfg["model"])
+                cfg["decoder"]["layers"] = 1
+                cfg["decoder"]["relation_bias"]["enabled"] = True
+                cfg["decoder"]["relation_bias"]["hidden_dims"] = []
+                decoder = Decoder(cfg).eval()
+                relation = decoder.layers[0].self_attention.relation
+                with torch.no_grad():
+                    relation.last.weight.zero_()
+                    relation.last.bias.zero_()
+                    relation.last.weight[0, 5] = 1.
+                    relation.last.weight[1, 6] = 1.
+                prior_raw = torch.cat((prior_center, raw6, torch.ones(2, 3)),
+                                      -1).requires_grad_()
+                latest_raw = torch.cat((latest_center, raw6, torch.ones(2, 3)),
+                                       -1).requires_grad_()
+                prior = parameterize_plate(prior_raw, 1e-6)
+                current = parameterize_plate(latest_raw, 1e-6)
+                n = current.rotation[..., 2]
+                signed = torch.tensor([
+                    float(sum(Fraction(a) * Fraction(b) for a, b in zip(u, v)))
+                    for u, v in zip(n.detach().tolist(), prior_center.tolist())])
+                self.assertTrue((signed != 0).all())
+                self.assertTrue(((n.detach() * prior_center).sum(-1) == 0).all())
+                sign = signed.sign()[:, None]
+                want_prior = torch.autograd.grad(
+                    prior.rotation[..., 2], prior_raw,
+                    grad_outputs=sign * prior_center, retain_graph=True)[0]
+                want_latest = torch.autograd.grad(
+                    n, latest_raw, grad_outputs=sign * prior_center,
+                    retain_graph=True)[0]
+                captured = []
+                with torch.autocast("cpu", dtype=torch.bfloat16, enabled=use_checkpoint):
+                    memory = decoder.prepare_memory(banks(cfg))
+                    state = decoder.init_decode_state(memory)
+                    _, state = decoder(memory, state, None, query_chunk=1,
+                                       use_checkpoint=use_checkpoint)
+                    _, state = decoder(memory, state, prior, query_chunk=1,
+                                       use_checkpoint=use_checkpoint)
+                    hook = relation.register_forward_hook(
+                        lambda module, args, value: captured.append(value))
+                    try:
+                        output, state = decoder(memory, state, current, query_chunk=1,
+                                                use_checkpoint=use_checkpoint)
+                    finally:
+                        hook.remove()
+                self.assertEqual(len(captured), 1)
+                self.assertEqual(state.next_index, 3)
+                self.assertEqual(state.layers[0].key.shape[-2], 3)
+                self.assertTrue(torch.isfinite(output).all())
+                bias = captured[0][:, 0, :2]
+                self.assertEqual(bias.dtype, torch.float32)
+                torch.testing.assert_close(bias, signed.abs()[:, None].expand(-1, 2),
+                                           rtol=0., atol=0.)
+                gp, gc = torch.autograd.grad(bias.sum(), (prior_raw, latest_raw))
+                center_grad = 2 * sign * n.detach()
+                torch.testing.assert_close(gp[:, :3], center_grad, rtol=0., atol=0.)
+                torch.testing.assert_close(gc[:, :3], -center_grad, rtol=0., atol=0.)
+                torch.testing.assert_close(gp[:, 3:9], want_prior[:, 3:9],
+                                           rtol=2e-6, atol=0.)
+                torch.testing.assert_close(gc[:, 3:9], want_latest[:, 3:9],
+                                           rtol=2e-6, atol=0.)
+                self.assertGreater(gp[:, 3:9].abs().sum().item(), 0.)
+                self.assertGreater(gc[:, 3:9].abs().sum().item(), 0.)
+                self.assertEqual(gp[:, 9:].count_nonzero().item(), 0)
+                self.assertEqual(gc[:, 9:].count_nonzero().item(), 0)
+
     def test_relation_direction_and_direct_attention(self):
         c = torch.tensor([[[1.,2.,3.],[-2.,4.,5.],[0.,0.,0.]]],requires_grad=True)
         n = torch.tensor([[[1.,0.,0.],[0.,0.,1.],[0.,1.,0.]]],requires_grad=True)

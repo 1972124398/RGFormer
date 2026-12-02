@@ -1,6 +1,6 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.128 / EC-128。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.129 / EC-129。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
@@ -766,3 +766,9 @@ py -3.11 diagnose.py infer --checkpoint model.pt --input scan.txt --timeout-seco
 - 当前 Linux CPU 新增两项定向测试通过；相关87项（84通过、3 CUDA跳过、0失败/错误）。详见 CONSTRUCTION_REPORT.md。目标 Windows/Python3.11/CUDA BF16 执行 `py -3.11 -m unittest -v tests.incremental_decoder tests.set_supervision tests.generation`，重点核对 `TestDecoderMath.test_wide_history_projection_preserves_exact_pair_residual` 与 `test_wide_history_projection_in_actual_incremental_relation_bias`。CUDA 应以实际设备存储法向及中心为参考，验证正负、轴置换、真正零、正常尺度中心、非零宽指数第三项、原中心低字安全隔离、双线性 VJP、真实 BOS/ADD、跨步梯度及 checkpoint。次正规算例的 FTZ 行为单列记录，不假定跨后端逐位一致。
 - DESIGN §4.2：仅在原有限异号近抵消候选中验证恰一个乘积超共同单位安全跨度且另两项的高/低字分别精确互抵；若无有效中心差尾字，恢复第三项原物理 FP32 乘积。不改变正式七维关系、缓存及监督。未精确抵消的主导项、附加非零中心差低字的宽指数行、其他超跨度与不可表示结果、普通梯度乘积舍入仍受旧边界，不保证全域正确舍入。
 - 真实默认容量、长历史及目标 CUDA 评估新增候选掩码、两词判定与归约的临时显存、前向/反向/重算耗时及真实触发率。本轮未测资源，不承诺加速。按 README §7 / DESIGN §11.2 集中执行全量 test_core、Windows/CUDA BF16、真实工业学习与正常 EOS、默认容量、真实 TensorBoard/第三方 PLY、EC-113 未完成联合回归及全部此前有效待验。v4.1.111 历史学习证据保留，不要求用户本轮独立验证。
+
+## EC-129 · Decoder 历史法向投影宽指数下不等乘积尾字恢复
+
+- 当前 Linux CPU 最终7项定向测试全部通过（新增2项）；完整 `tests.incremental_decoder` 子进程40秒超时，未完成。目标 Windows/Python3.11/CUDA BF16 统一执行 `py -3.11 -m unittest -v tests.incremental_decoder tests.set_supervision tests.generation`，重点核对 `test_wide_history_projection_recovers_unequal_product_tails` 和 `test_wide_unequal_product_tails_in_actual_incremental_relation_bias`。实际设备存储法向/中心作为独立高精度参考，检查主导高字相等而尾字不同、相邻指数、轴置换、符号、宽尺度、精确互抵第三项及 EC-127 有效低字隔离、双线性 VJP、真实关系偏置、跨步梯度和 checkpoint。
+- DESIGN §4.2/§8.3：有限异号近抵消、恰一项超跨度、两主导高字互抵且无有效中心差低字，恢复严格大于 FP32 最低正规值的有限不等尾字和。非等高字、宽跨度有效中心低字、次正规/最低正规边界、不可表示、真实 FTZ、普通梯度舍入仍走原边界。
+- 目标默认容量和长历史实测新增掩码、低字和及物理单位恢复的前向/完整反向/重算耗时、临时显存和真实触发率。本轮未测资源，不承诺速度或学习改善。按 README §7 / DESIGN §11.2 集中执行全量 test_core、真实工业学习及正常 EOS、默认容量、真实 TensorBoard/第三方 PLY、EC-113 联合回归及全部此前有效待验。历史 v4.1.111 学习证据保持，无需用户本轮独立验证。

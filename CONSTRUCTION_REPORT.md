@@ -1,6 +1,50 @@
-# RGFormer 施工证据 · v4.1.128 / EC-128
+# RGFormer 施工证据 · v4.1.129 / EC-129
 
-本文件是当前有效施工证据与关键历史实测的集中记录。EC-128 实际生产整改及验证如下，旧轮次关键实测与恢复基线继续作为历史证据。
+本文件是当前有效施工证据与关键历史实测的集中记录。EC-129 实际生产整改及验证如下，旧轮次关键实测与恢复基线继续作为历史证据。
+
+## EC-129 · Decoder 历史法向投影宽指数下不等乘积尾字恢复
+
+基线 v4.1.128 / Git `28d8fbddb0d85cc739d3770769b2d32e836bc72c`。输入 ZIP SHA256 `5dafc361f9faf6d9afa1ba552dace45405d8b0433725eb7d886c1b6c032fc507`。依据 DESIGN §4.2 历史七维关系与 §8.3 FP32 关键几何和完整跨步梯度。只完成一个 EC，不改变正式技术、数据、施工规范、模型参数、训练监督、评价及正式/smoke YAML。
+
+### 已复现生产缺陷
+
+原 `rgformer/geometry.py::spatial_dot3` 的 EC-128 宽跨度特殊分支要求两主导乘积的高字与低字都精确互抵。实际 6D 原始旋转 `[2, 0, -1, 2**-95, 1, 2**-95]` 生成存储法向 `[0.4472135901451111, -3.3867775989337815e-29, 0.8944271802902222]`。历史中心差 `[0.8944271206855774, 0.5, -0.4472135901451111]` 完全在正常尺度内。两主导 FP32 乘积舍入后互抵；第三项超原共同单位安全跨度。旧生产 `spatial_dot3` 返回 0，独立 Fraction 对实际存储值的精确和为约 -2.665600717932648e-8。七维历史两条法向距离因此假零，abs 选中零次梯度。修复后实际 signed 投影 -2.665600717932648e-8，与参考的 FP32 舍入一致，中心 VJP 恢复为有符号法向；实际 `history_relations` 两条距离均恢复。
+
+### 生产实现
+
+- 保留有限、异号、近抵消候选、原普通点积、共同单位内的补偿、EC-127 联合中心低字、EC-128 精确抵消第三项及原非有限传播。
+- 仅宽跨度且恰一项超出安全共同单位、另两个主导高字精确互为相反数时，用原 TwoProduct 的两个已安全缩放的低字求和。主导产品尾数指数同阶时尾字为 2**-48 的倍数且残差不超过 2**-24；相邻阶且高字相等时公共高字绝对值低于 0.5，尾字为 2**-49 的倍数且残差不超过 2**-25。故非零低字和在公共单位内可精确表示。超跨度第三项小于 2**-79，不能改变该非零正规残差的 FP32 舍入。
+- 按原两段 ldexp 恢复物理单位；只有有限且绝对值严格大于 FP32 最低正规值才启用不等低字恢复，避免把次正规及最低正规边界的缩放舍入误作精确。两主导高低字皆抵消仍保留 EC-128 的唯一第三项物理乘积。有效 `right_tail` 贡献或非有限尾字仍禁止独立宽恢复。
+- 数值选择全部在 no_grad；原 live 点积的双线性 VJP、历史中心相减、法向、abs、BOS、自关系、层级 K/V、注意力、N+1 监督及跨步梯度均不改变。新增局部张量和逐元素操作，不新增持久缓存、外部依赖、CPU 同步、FP64 网络几何或配置。未测长历史实际资源，不能宣称加速。
+
+### 本轮实际功能证据
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5，CPU 两线程，CUDA 不可用。
+
+新增 `tests.incremental_decoder.TestDecoderMath.test_wide_history_projection_recovers_unequal_product_tails` 及 `test_wide_unequal_product_tails_in_actual_incremental_relation_bias`。前者独立 Fraction 对照真实法向、符号、轴置换、2**±20 尺度、真实精确互抵、不等低字、相邻指数、有效中心低字隔离、FP32/BF16 外层及双线性 VJP。后者实际 Decoder BOS/两次 ADD，两个独立关系偏置输出，FP32 与 CPU BF16 checkpoint 开启路径，检查中心/原 6D 旋转梯度及历史形状。原测试保留。
+
+首次新增2项运行中，真实 Decoder 用例通过，数学用例的一个人工因子对未满足主导高字互抵的前提，导致18/90对照失败。以实际 FP32 高字相等、相邻指数且不等尾字的因子对替换错误样例，并显式检查前提。随后模块回归 `python -m unittest -v tests.incremental_decoder` 触及40秒子进程时限，未完成，不能视作通过。最终在当前 Python 进程中以相同生产源码执行以下7项：
+
+```text
+test_wide_history_projection_recovers_unequal_product_tails (tests.incremental_decoder.TestDecoderMath.test_wide_history_projection_recovers_unequal_product_tails) ... ok
+test_wide_unequal_product_tails_in_actual_incremental_relation_bias (tests.incremental_decoder.TestDecoderMath.test_wide_unequal_product_tails_in_actual_incremental_relation_bias) ... ok
+test_wide_history_projection_preserves_exact_pair_residual (tests.incremental_decoder.TestDecoderMath.test_wide_history_projection_preserves_exact_pair_residual) ... ok
+test_wide_history_projection_in_actual_incremental_relation_bias (tests.incremental_decoder.TestDecoderMath.test_wide_history_projection_in_actual_incremental_relation_bias) ... ok
+test_history_center_subtraction_tail_and_joint_product_cancellation (tests.incremental_decoder.TestDecoderMath.test_history_center_subtraction_tail_and_joint_product_cancellation) ... ok
+test_history_center_subtraction_tail_in_actual_incremental_relation_bias (tests.incremental_decoder.TestDecoderMath.test_history_center_subtraction_tail_in_actual_incremental_relation_bias) ... ok
+test_relation_direction_and_direct_attention (tests.incremental_decoder.TestDecoderMath.test_relation_direction_and_direct_attention) ... ok
+
+----------------------------------------------------------------------
+Ran 7 tests in 1.661s
+
+OK
+```
+
+7通过、0失败/错误/跳过，包含新增2项、EC-127/128 既有定向及普通关系直接注意力。未重跑完整 set_supervision、generation 或 test_core。完整相关回归、目标设备、真实学习和资源验证集中登记，不伪造通过。
+
+### 边界及累计待验
+
+非等高字的宽指数主导乘积、有效中心差低字的宽指数组合、不可表示/次正规及最低正规边界的非零主导残差、真实 FTZ、普通 VJP 乘积舍入仍受原边界限制；不宣称全域正确舍入或真实学习收益。新场景是合成但使用真实 6D 法向和正常尺度中心的生产路径复现，不代表工业数据发生率。全部原待验（包含 EC-113 未完成联合回归）保持。v4.1.111 历史学习证据原样保留，非本轮重跑。
 
 ## EC-128 · Decoder 历史法向投影宽指数精确抵消残差恢复
 
