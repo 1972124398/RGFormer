@@ -781,6 +781,182 @@ class TestOptimization(unittest.TestCase):
                     self.assertEqual(initial["integer"].item(), 7)
                     self.assertEqual(ema.last_update, 4)
 
+    def test_weight_ema_cross_binade_all_update_distances(self):
+        from rgformer import optimization as opt
+
+        # Actual failures beyond the first-step repair, including the
+        # production default decay. The final binade can differ from
+        # either input's binade; rounding the fine-grid correction first
+        # would also fail at a coarse-grid midpoint with a sticky tail.
+        explicit = (
+            (.999, 0x3c059ffb, 0x3cdf5d23, 0x3c05f022),
+            (.999, 0x3c578635, 0x408bbba4, 0x3c8f6d0e),
+            (.999, 0x3c3079fc, 0x4171448d, 0x3cd3adda),
+            (.99, 0x3f7f7a80, 0x3f80a04d, 0x3f7f7f0b),
+            (.9, 0x3f7fa275, 0x3f804726, 0x3f7fba0a),
+            (.5, 0x3f7fffff, 0x3f800002, 0x3f800001),
+            (.5, 0x3f7ffffe, 0x3f800002, 0x3f800000),
+            (.5, 0x3f7ffffe, 0x3f800004, 0x3f800002),
+            (.5, 0x3f7fffff, 0x3f800000, 0x3f800000),
+        )
+        for decay, n, f, want in explicit:
+            for sign in (0, -(1 << 31)):
+                a = torch.tensor(n+sign, dtype=torch.int32).view(torch.float32)
+                b = torch.tensor(f+sign, dtype=torch.int32).view(torch.float32)
+                opt._blend_weight_ema_(a, b, decay)
+                self.assertEqual(a.view(torch.int32).item(), want+sign)
+
+        # Adjacent and nonadjacent grids, zero/subnormal/normal boundary,
+        # largest legal local distance and first wider fallback span,
+        # very wide exponents and maximum finite values.
+        pairs = [(n, f) for _, n, f, _ in explicit] + [
+            (0, 0x00800000), (1, 0x00800000),
+            (0x7fffff, 0x00800001), (0x7fffff, 0x01000000),
+            (0, 0x057fffff), (1, 0x057fffff),
+            (0, 0x04ffffff), (1, 0x04ffffff),
+            (0x00800000, 0x057fffff),
+            (0x3f800000, 0x447fffff), (0x3f800000, 0x44ffffff),
+            (0x7effffff, 0x7f7fffff), (0x7a800000, 0x7f7fffff),
+            (0, 0x7f7fffff), (1, 0x7f7fffff),
+            (0x00800000, 0x7f7fffff),
+        ]
+        g = torch.Generator().manual_seed(154)
+        for exponent in (1, 2, 30, 120, 127, 200, 244):
+            for gap in (1, 2, 9, 10):
+                for mantissas in torch.randint(0, 1 << 23, (3, 2),
+                                               generator=g).tolist():
+                    pairs.append(((exponent << 23) | mantissas[0],
+                                  ((exponent+gap) << 23) | mantissas[1]))
+        rows = [(n+sign, f+sign) for a, b in pairs
+                for n, f in ((a, b), (b, a))
+                for sign in (0, -(1 << 31))]
+        near, far = (torch.tensor([row[i] for row in rows], dtype=torch.int32)
+                     .view(torch.float32) for i in (0, 1))
+        ne = ((near.view(torch.int32) >> 23) & 255).clamp_min(1)
+        fe = ((far.view(torch.int32) >> 23) & 255).clamp_min(1)
+        local_count = int(((ne-fe).abs() <= opt._EMA_CROSS_LATTICE_SPAN).sum())
+        wide_count = near.numel() - local_count
+        self.assertGreater(local_count, 37)
+        self.assertGreater(wide_count, 19)
+        devices = ["cpu"] + (["cuda:0"] if torch.cuda.is_available() else [])
+        for decay in (.999, .99, .9, .5, .01, .1, .25,
+                      math.nextafter(.5, 0.), math.nextafter(.5, 1.),
+                      2.**-24, 1.-2.**-24,
+                      2.**-24*(1.+2.**-52), 2.**-25*(1.+2.**-26)):
+            d = Fraction(decay)
+            a, b = (near, far) if decay >= .5 else (far, near)
+            want = torch.tensor([
+                self._nearest_fp32_rational(d*Fraction(float(x))
+                                             +(1-d)*Fraction(float(y)))
+                for x, y in zip(a, b)], dtype=torch.float32).reshape(-1, 4).T
+            for device in devices:
+                with self.subTest(decay=decay, device=device):
+                    shadow = a.reshape(-1, 4).T.to(device).clone()
+                    raw = b.reshape(-1, 4).T.to(device).clone()
+                    original = shadow.data_ptr(), shadow.stride()
+                    local_sizes, wide_sizes = [], []
+                    local_kernel = opt._round_ema_cross_lattice
+                    wide_kernel = opt._exact_weight_ema_blend
+
+                    def local(x, y, p, k):
+                        local_sizes.append(x.numel())
+                        return local_kernel(x, y, p, k)
+
+                    def wide(x, y, coefficient):
+                        wide_sizes.append(x.numel())
+                        return wide_kernel(x, y, coefficient)
+
+                    with patch.object(opt, "_EMA_CROSS_LATTICE_CHUNK", 37), \
+                            patch.object(opt, "_EMA_EXACT_CHUNK", 19), \
+                            patch.object(opt, "_round_ema_cross_lattice", side_effect=local), \
+                            patch.object(opt, "_exact_weight_ema_blend", side_effect=wide):
+                        opt._blend_weight_ema_(shadow, raw, decay)
+                    self.assertEqual(sum(local_sizes), local_count)
+                    self.assertEqual(sum(wide_sizes), wide_count)
+                    self.assertLessEqual(max(local_sizes), 37)
+                    self.assertLessEqual(max(wide_sizes), 19)
+                    self.assertTrue(torch.equal(shadow.cpu().view(torch.int32),
+                                                want.view(torch.int32)))
+                    self.assertTrue(torch.equal(raw.cpu().view(torch.int32),
+                                                b.reshape(-1, 4).T.view(torch.int32)))
+                    self.assertEqual((shadow.data_ptr(), shadow.stride()), original)
+
+    def test_weight_ema_cross_binade_real_scheduled_state(self):
+        from rgformer import optimization as opt
+
+        # Actual WeightEMA update, with local and wide cross-binade rows,
+        # an ordinary common-binade row and an unchanged parameter lane.
+        # Subsequent scheduled updates can change which kernel owns a row.
+        near_bits = torch.tensor([
+            0x3c059ffb, 0x3c578635, 0x3c3079fc, 0x3f7fffff,
+            0x00800000, 0x7effffff, 0x3f800001, 0x3f900001],
+            dtype=torch.int32)
+        far_bits = torch.tensor([
+            0x3cdf5d23, 0x408bbba4, 0x4171448d, 0x3f800002,
+            0x7f7fffff, 0x7f7fffff, 0x3f8000a5, 0x3f900001],
+            dtype=torch.int32)
+        sign = torch.tensor([0, -2147483648, 0, -2147483648,
+                             -2147483648, 0, -2147483648, 0],
+                            dtype=torch.int32)
+        near, far = ((bits | sign).view(torch.float32)
+                     for bits in (near_bits, far_bits))
+        devices = [("cpu", "cpu")]
+        if torch.cuda.is_available():
+            devices.extend((("cuda:0", "cuda:0"), ("cuda:0", "cpu"),
+                            ("cpu", "cuda:0")))
+        for decay in (.999, .99, .1, .5):
+            d = Fraction(decay)
+            a, b = (near, far) if decay >= .5 else (far, near)
+            for raw_device, ema_device in devices:
+                with self.subTest(decay=decay, raw=raw_device, ema=ema_device):
+                    model = nn.Module()
+                    model.register_parameter("weight", nn.Parameter(
+                        a.reshape(2, 4).T.to(raw_device).clone(), requires_grad=False))
+                    model.register_buffer("aux", a[:4].to(raw_device).clone())
+                    model.register_buffer("scalar", a[4].to(raw_device).clone())
+                    model.register_buffer("integer", torch.tensor(7, device=raw_device))
+                    ema = WeightEMA(model, dict(enabled=True, device=ema_device,
+                                                decay=decay, warmup_steps=1,
+                                                update_every=2))
+                    self.assertTrue(ema.update(model, 1))
+                    initial = ema.snapshot()
+                    borrowed = ema.state_dict()
+                    identity = {name: (value.data_ptr(), value.stride())
+                                for name, value in borrowed.items()}
+                    with torch.no_grad():
+                        model.weight.copy_(b.reshape(2, 4).T)
+                        model.aux.copy_(b[:4])
+                        model.scalar.copy_(b[4])
+                        model.integer.fill_(9)
+                    raw = {name: value.detach().cpu().clone()
+                           for name, value in model.state_dict().items()}
+                    expected = initial
+                    for step in (2, 3, 4):
+                        with patch.object(opt, "_EMA_PACK_ELEMENTS", 6), \
+                                patch.object(opt, "_EMA_CROSS_LATTICE_CHUNK", 2), \
+                                patch.object(opt, "_EMA_EXACT_CHUNK", 1):
+                            self.assertEqual(ema.update(model, step), step % 2 == 0)
+                        if step % 2 == 0:
+                            expected = {name: (
+                                torch.tensor([
+                                    self._nearest_fp32_rational(
+                                        d*Fraction(float(x))+(1-d)*Fraction(float(y)))
+                                    for x, y in zip(expected[name].flatten(),
+                                                    raw[name].flatten())],
+                                    dtype=torch.float32).reshape(raw[name].shape)
+                                if raw[name].is_floating_point() else raw[name].clone())
+                                for name in raw}
+                        for name, value in borrowed.items():
+                            actual, want = value.cpu(), expected[name]
+                            if value.is_floating_point():
+                                actual, want = actual.view(torch.int32), want.view(torch.int32)
+                            self.assertTrue(torch.equal(actual, want), name)
+                            self.assertEqual((value.data_ptr(), value.stride()), identity[name])
+                            self.assertTrue(torch.equal(model.state_dict()[name].cpu(), raw[name]))
+                    self.assertTrue(torch.equal(initial["weight"], a.reshape(2, 4).T))
+                    self.assertEqual(initial["integer"].item(), 7)
+                    self.assertEqual(ema.last_update, 4)
+
     def test_weight_ema_first_update_cross_binade_real_state(self):
         from rgformer import optimization as opt
 

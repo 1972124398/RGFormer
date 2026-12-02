@@ -383,30 +383,28 @@ def _blend_near_endpoint_ema_(shadow, source, decay):
 _EMA_LATTICE_CHUNK = 262144
 
 
-def _round_ema_lattice(near_bits, far_bits, numerator, shift):
-    """Exact nearest-even blend on one signed FP32 exponent lattice.
+# A cross-binade pair with an effective exponent gap <= 9 has
+# aligned magnitudes and a distance below 2**33. Multiplication by
+# one 30-bit coefficient word is strictly below signed int64 max.
+_EMA_CROSS_LATTICE_SPAN = 9
+_EMA_CROSS_LATTICE_CHUNK = 65536
 
-    Both inputs have the same sign and stored exponent (including zero
-    exponent for subnormals). The magnitude moves by D * numerator / 2**shift
-    grid spacings, where D <= 2**23-1. A binary64 numerator has at most
-    53 bits. Two radix-2**30 product words retain all 76 possible bits;
-    neither the products nor their carries approach signed int64 overflow.
 
-    Round the *final* stored mantissa, not the correction in isolation:
-    at a tie the parity is that of the near endpoint plus/minus the
-    integer part of the correction. This works in either direction and
-    for either sign, even if the rounded correction is zero.
+def _ema_lattice_quotient(distance, numerator, shift):
+    """Exact integer part and half/sticky tests of D*p/2**shift.
+
+    D < 2**33, p has at most 53 bits, and 1 <= shift <= 77 in the
+    normal-coefficient branch. Splitting p at bit 30 avoids int64
+    overflow even for an aligned distance spanning nine binades.
     """
-    offset = far_bits - near_bits
-    distance = offset.abs().to(torch.int64)
     if shift <= 30:
-        # Small dyadic coefficients need only one exact product.
         product = distance * numerator
         integer = product >> shift
         remainder = product & ((1 << shift) - 1)
         half = 1 << (shift - 1)
         above = remainder > half
         tie = remainder == half
+        nonzero = remainder != 0
     else:
         mask = (1 << 30) - 1
         low_product = distance * (numerator & mask)
@@ -416,33 +414,110 @@ def _round_ema_lattice(near_bits, far_bits, numerator, shift):
         integer = high >> upper_shift
         remainder = high & ((1 << upper_shift) - 1)
         half = 1 << (upper_shift - 1)
-        # The low word is a sticky word below the half-spacing bit.
-        above = (remainder > half) | ((remainder == half) & (low != 0))
-        tie = (remainder == half) & (low == 0)
+        sticky = low != 0
+        above = (remainder > half) | ((remainder == half) & sticky)
+        tie = (remainder == half) & ~sticky
+        nonzero = (remainder != 0) | sticky
+    return integer, above, tie, nonzero
+
+
+def _round_ema_lattice(near_bits, far_bits, numerator, shift):
+    """Exact nearest-even blend on one signed FP32 exponent lattice.
+
+    Both inputs have the same sign and stored exponent (including zero
+    exponent for subnormals). Round the *final* stored mantissa, not
+    the correction in isolation: at a tie parity is that of the near
+    endpoint plus/minus the integer part of the correction.
+    """
+    offset = far_bits - near_bits
+    distance = offset.abs().to(torch.int64)
+    integer, above, tie, _ = _ema_lattice_quotient(distance, numerator, shift)
     odd = ((near_bits & 1) ^ (integer & 1)) != 0
     rounded = integer + (above | (tie & odd)).to(torch.int64)
     return near_bits + (offset.sign() * rounded).to(torch.int32)
 
 
-def _repair_ema_lattice(near_bits, far_bits, result_bits, mask, fraction):
-    """Write finite common-binade rows in bounded integer work blocks.
+def _round_ema_cross_lattice(near_bits, far_bits, numerator, shift):
+    """Round a finite same-sign blend across nearby FP32 exponent grids.
+
+    Use the smaller effective endpoint exponent as the integer unit.
+    The local span is at most nine, so aligned magnitudes fit in 33
+    bits. The exact magnitude is n +/- D*p/2**shift. Keep its integer
+    floor and fractional half/sticky tests, including the reversed
+    fraction for downward motion. No rounded endpoint subtraction,
+    floating product, or preliminary rounding to the finer grid.
+
+    Choose the output grid from the exact integer floor, then perform
+    a single nearest-even rounding at that grid. The fraction below
+    the local unit can decide an output midpoint even when the output
+    spacing is coarser. Handle a carry into the next exponent and the
+    subnormal/normal transition directly in the stored bit pattern.
+    """
+    def unpack(bits):
+        exponent = (bits >> 23) & 255
+        significand = ((bits & 0x7fffff).to(torch.int64)
+                       | ((exponent != 0).to(torch.int64) << 23))
+        return significand, exponent.clamp_min(1)
+
+    nm, ne = unpack(near_bits)
+    fm, fe = unpack(far_bits)
+    base = torch.minimum(ne, fe)
+    n = nm << (ne - base)
+    f = fm << (fe - base)
+    distance = (f - n).abs()
+    integer, above, tie, fractional = _ema_lattice_quotient(
+        distance, numerator, shift)
+    down = f < n
+    # For a downward noninteger correction, n - (integer + r) has
+    # floor n-integer-1 and fractional part 1-r, not r.
+    floor = n + torch.where(down, -integer - fractional.to(torch.int64), integer)
+    above = torch.where(down, fractional & ~above & ~tie, above)
+
+    # Locate the required coarser output grid without a floating log2.
+    # floor < 2**33, so the maximum drop is nine. A result below
+    # 2**23 has drop zero (possible only at the lowest exponent).
+    q = floor
+    drop = torch.zeros_like(floor)
+    for step in (8, 4, 2, 1):
+        advance = torch.where(q >= (1 << (23 + step)), step, 0)
+        q = q >> advance
+        drop = drop + advance
+    low = floor & ((1 << drop) - 1)
+    half = 1 << (drop - 1).clamp_min(0)
+    odd = (q & 1) != 0
+    round_fine = above | (tie & odd)
+    round_coarse = (low > half) | ((low == half) & (fractional | odd))
+    q = q + torch.where(drop == 0, round_fine, round_coarse).to(torch.int64)
+    carry = q == (1 << 24)
+    q = torch.where(carry, q >> 1, q)
+    exponent = base + drop + carry.to(torch.int64)
+    magnitude = torch.where(q >= (1 << 23),
+                            (exponent << 23) | (q & 0x7fffff), q)
+    return magnitude.to(torch.int32) | (near_bits & -(1 << 31))
+
+
+def _repair_ema_lattice(near_bits, far_bits, result_bits, mask, fraction,
+                        *, cross=False):
+    """Write selected finite same-sign rows in bounded integer work blocks.
 
     The normal-coefficient branch has fraction > 2**-25 and <= 1/2,
-    so its reduced binary64 denominator needs at most 77 bits. Shifts
-    within the high product word are therefore <= 47. The endpoint
-    branch separately handles all smaller coefficients.
+    so its reduced binary64 denominator needs at most 77 bits. The
+    cross-binade kernel is restricted by its caller to the proven
+    effective exponent span; wider rows use the general exact kernel.
 
-    Compact once, without flattening writable non-contiguous storage.
-    No floating arithmetic or further rounding is used for these rows.
+    Compact once per mask, without flattening writable non-contiguous
+    storage. No floating arithmetic or further rounding is used.
     """
     numerator, denominator = fraction.as_integer_ratio()
     shift = denominator.bit_length() - 1
     near, far, out, selected = map(torch.atleast_1d,
                                  (near_bits, far_bits, result_bits, mask))
     indices = selected.nonzero(as_tuple=True)
-    for start in range(0, indices[0].numel(), _EMA_LATTICE_CHUNK):
-        index = tuple(i[start:start + _EMA_LATTICE_CHUNK] for i in indices)
-        out[index] = _round_ema_lattice(near[index], far[index], numerator, shift)
+    kernel = _round_ema_cross_lattice if cross else _round_ema_lattice
+    chunk = _EMA_CROSS_LATTICE_CHUNK if cross else _EMA_LATTICE_CHUNK
+    for start in range(0, indices[0].numel(), chunk):
+        index = tuple(i[start:start + chunk] for i in indices)
+        out[index] = kernel(near[index], far[index], numerator, shift)
 
 
 @torch.no_grad()
@@ -459,8 +534,10 @@ def _blend_weight_ema_(shadow: torch.Tensor, source: torch.Tensor, decay: float)
     rounding. This preserves even sticky bits below two FP32 words.
     For finite same-sign endpoints on one stored exponent lattice,
     round the entire interpolation exactly from the binary64 coefficient
-    and stored FP32 bits. Cross-binade first-step candidates still use
-    the exceptional radix kernel. Nonfinite inputs retain the original propagation semantics
+    and stored FP32 bits. Across different exponents, use the local
+    integer lattice where its aligned distance fits the proven bound,
+    and the general exact radix kernel elsewhere. Nonfinite inputs
+    retain the original propagation semantics
     for positive decay. State remains FP32; no device FP64 arithmetic is
     introduced.
     """
@@ -517,15 +594,23 @@ def _blend_weight_ema_(shadow: torch.Tensor, source: torch.Tensor, decay: float)
     # bits (e.g. an implementation flushing a subnormal).
     _repair_ema_lattice(near_bits, far_bits, rbits,
                         lattice & changed, fraction)
-    # Same-binade lanes have already been rounded once, even in the tiny
-    # band. Do not compact or round them again in the radix path.
-    tiny_result = (finite & nonzero & changed & ~lattice
+    # All finite same-sign cross-binade rows need a single rounding,
+    # not just native results within one stored step of the near end.
+    # Stored exponent zero shares its physical grid with exponent one.
+    cross_binade = use_delta & ~same_binade & nonzero
+    ne = ((near_bits >> 23) & 255).clamp_min(1)
+    fe = ((far_bits >> 23) & 255).clamp_min(1)
+    cross_local = cross_binade & ((ne - fe).abs() <= _EMA_CROSS_LATTICE_SPAN)
+    _repair_ema_lattice(near_bits, far_bits, rbits, cross_local, fraction,
+                        cross=True)
+    # Same-sign local rows are already rounded, even in the tiny band.
+    # Route only the remaining wide same-sign and existing opposite-sign
+    # candidates through the general exact radix kernel.
+    tiny_result = (finite & nonzero & changed & ~use_delta
                    & (result.abs() <= _EMA_TINY_RESULT_LIMIT))
-    near_mag, result_mag = (near_bits & 0x7fffffff, rbits & 0x7fffffff)
-    cross_binade = (use_delta & ~same_binade
-                    & ((result_mag - near_mag).abs() <= 1))
     _repair_ema_candidates(shadow, source, result,
-                           candidates | tiny_result | cross_binade, decay)
+                           candidates | tiny_result | (cross_binade & ~cross_local),
+                           decay)
     shadow.copy_(result)
 
 

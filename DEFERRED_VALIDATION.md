@@ -1,10 +1,10 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.151 / EC-151。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.154 / EC-154。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-本轮仅新增 EC-151 的 CPU 定向及优化器/实际 EMA 回归证据，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
+本轮仅新增 EC-154 的 CPU 定向及优化器/实际 EMA 回归证据，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -918,3 +918,9 @@ py -3.11 diagnose.py infer --checkpoint model.pt --input scan.txt --timeout-seco
 - [ ] 目标 Windows/Python3.11/CUDA BF16，统一执行 `tests.training_engine.TestOptimization.test_weight_ema_common_binade_all_update_distances`、`tests.training_engine.TestOptimization.test_weight_ema_common_binade_real_scheduled_state` 及默认 EMA 实际网络回归。核对实际 binary64 系数、FP32 存储位模式、正负/奇偶/双向、全部同指数格点、次正规/FTZ、guard/sticky、int64 乘积与位移、非连续、跨设备及原 pack/调度/独立快照。CPU 33项相关回归通过；目标设备条件分支未执行。
 - [ ] 目标实测正常/default decay 同指数候选率、额外压缩/同步/索引数组、262144行整数算术工作区及原4096行 radix 工作区、实际整网显存/耗时。块上限不是总峰值，不宣称其余跨指数/异号普通路径全域正确舍入、性能或真实学习收益；如 FTZ 发生，记录实际阶段，不降低正式精度。
 - [ ] EC-01 至 EC-152 全部原有效待验、完整 test_core/CLI、真实 TensorBoard、第三方 PLY、真实工业数据、正常 EOS、P5、默认容量及资源实测保持，按 README §7 / DESIGN §11.2 统一完成。无需用户本轮分散验证。
+
+## EC-154 · Weight EMA 同号跨指数全区间精确舍入
+
+- [ ] 目标 Windows/Python3.11/CUDA BF16，统一执行 `tests.training_engine.TestOptimization.test_weight_ema_cross_binade_all_update_distances`、`tests.training_engine.TestOptimization.test_weight_ema_cross_binade_real_scheduled_state` 及 `tests.training_engine.TestTrainingEngine.test_real_default_decay_frozen_then_unfrozen_ema`。核对实际默认与正常 binary64 decay、FP32 存储位模式、有效指数差0/1/2/9和>9分流、下降分数1-r、最终格点 half/sticky、次正规/正规进位、最大有限端点、int64 乘积/位移、FTZ、非连续/跨设备、实际 pack/调度/独立快照。CPU 35项相关回归通过；目标设备条件分支未执行。
+- [ ] 目标实测正常/default decay 同指数/局部跨指数/宽指数候选率、额外压缩/设备同步、完整索引数组、65536行局部算术、262144行同指数及4096行通用 radix 工作区、实际整网显存/耗时；块上限不是总峰值。宽指数行增加可能提高通用 radix 成本，普通异号非候选仍保留原路径。不得把定向 CPU 功能证据当作全域设备舍入、性能或学习保证。
+- [ ] EC-01 至 EC-153 全部原有效待验、完整 test_core/CLI、真实 TensorBoard、第三方 PLY、真实工业数据、正常 EOS、P5、默认容量及资源实测保持，按 README §7 / DESIGN §11.2 统一完成。无需用户本轮分散验证。
