@@ -4861,6 +4861,109 @@ class TestComponents(unittest.TestCase):
                     for a, n in zip(ga, gn):
                         torch.testing.assert_close(a, n, rtol=0, atol=0)
 
+    def test_layer_norm_constant_mixed_scale_vjp_and_jvp(self):
+        """A true constant feature row must retain a mixed-scale centered VJP."""
+        from contextlib import nullcontext
+        from decimal import Decimal, localcontext
+
+        def reference(g, weight, eps):
+            result = []
+            with localcontext() as ctx:
+                ctx.prec = 200
+                d = Decimal.from_float(eps).sqrt()
+                w = [Decimal.from_float(float(v)) for v in weight.detach().cpu()]
+                for row in g.detach().cpu():
+                    h = [Decimal.from_float(float(v))*a for v,a in zip(row,w)]
+                    mean = sum(h)/len(h)
+                    result.append([float((v-mean)/d) for v in h])
+            return torch.tensor(result,dtype=g.dtype)
+
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for device in devices:
+            modes = [False] + ([True] if device == "cpu" or
+                               torch.cuda.is_bf16_supported() else [])
+            for amp in modes:
+                dtype = torch.bfloat16 if amp else torch.float32
+                context = lambda: (torch.autocast(device_type=device,dtype=dtype)
+                                   if amp else nullcontext())
+                for width in (4,5):
+                    for affine in (False,True):
+                        with self.subTest(device=device,bf16=amp,width=width,affine=affine):
+                            m = RangeSafeLayerNorm(width,elementwise_affine=affine,
+                                                   bias=False).to(device,dtype=dtype)
+                            w = (m.weight if affine else
+                                 torch.ones(width,device=device,dtype=dtype))
+                            if affine:
+                                with torch.no_grad():
+                                    w.copy_(torch.tensor([2.,1.,2.,.5]+[1.]*(width-4),
+                                                         device=device,dtype=dtype))
+                            rows = [[2.**90,1.,-2.**90,0.],
+                                    [2.**90,-2.**90,1.,1.],
+                                    [-2.**90,-1.,2.**90,0.],
+                                    [2.**90,2.**-90,-2.**90,2.**-90],
+                                    [0.,0.,0.,0.]]
+                            rows = [r+[0.]*(width-4) for r in rows]
+                            rows.append([float(i+1) for i in range(width)])
+                            x = torch.full((len(rows),width),65536.,device=device,dtype=dtype)
+                            x[-1] = torch.arange(1,width+1,device=device,dtype=dtype)
+                            x = x.T.contiguous().T.detach().requires_grad_()
+                            g = torch.tensor(rows,device=device,dtype=dtype,requires_grad=True)
+                            with context():
+                                y = m(x)
+                                native = F.layer_norm(x[-1:],(width,),m.weight,None,m.eps)
+                            dx = torch.autograd.grad(y,x,g,create_graph=not amp)[0]
+                            want = reference(g[:-1],w,m.eps)
+                            torch.testing.assert_close(dx[:-1].cpu().double(),want.double(),
+                                rtol=.025 if amp else 3e-6,atol=0.)
+                            self.assertNotEqual(float(dx[0,3].detach()),0.)
+                            self.assertTrue((dx[4] == 0).all())
+                            native_dx = torch.autograd.grad(native,x,g[-1:])[0][-1]
+                            torch.testing.assert_close(dx[-1],native_dx,rtol=0,atol=0)
+                            if not amp:
+                                probe = torch.tensor([1.,-2.,4.,-8.,16.][:width],
+                                                     device=device,dtype=dtype)
+                                mixed = torch.autograd.grad((dx[0]*probe).sum(),g)[0][0]
+                                # dx=J*diag(w)*g; the mixed derivative
+                                # with respect to g is diag(w)*J*probe.
+                                expected = (reference(probe[None],torch.ones_like(w),m.eps)[0]
+                                            * w.detach().cpu())
+                                torch.testing.assert_close(mixed.cpu(),expected,rtol=3e-6,atol=2e-5)
+                            if not affine:
+                                with torch.autograd.forward_ad.dual_level(),context():
+                                    dual = torch.autograd.forward_ad.make_dual(x.detach(),g.detach())
+                                    _,jvp = torch.autograd.forward_ad.unpack_dual(m(dual))
+                                torch.testing.assert_close(jvp[:-1].cpu().double(),want.double(),
+                                    rtol=.025 if amp else 3e-6,atol=0.)
+                            bad = g.detach().clone()
+                            bad[0,0] = float("inf")
+                            with context():
+                                bad_y = m(x)
+                            bad_dx = torch.autograd.grad(bad_y,x,bad)[0]
+                            self.assertFalse(torch.isfinite(bad_dx[0]).all())
+                            torch.testing.assert_close(bad_dx[1:-1],dx[1:-1].detach(),
+                                                       rtol=0,atol=0.)
+
+        # Original stored factor pairs are needed even when the common
+        # affine/direction unit has erased a lane before centering.
+        m = RangeSafeLayerNorm(4,bias=False)
+        with torch.no_grad():
+            m.weight.copy_(torch.tensor([2.**20,1.,2.**20,1.]))
+        x = torch.full((3,4),1e8,requires_grad=True)
+        u = 2.**-149
+        g = torch.tensor([[2.**115,1.,-2.**115,0.],
+                          [2.**100,u,-2.**100,u],
+                          [2.**100,2.**-130,-2.**100,0.]])
+        want = reference(g,m.weight,m.eps)
+        # Force row/lane block boundaries without changing the formula.
+        with patch("rgformer.components._WEIGHTED_REPAIR_ITEMS",3):
+            dx = torch.autograd.grad(m(x),x,g)[0]
+        torch.testing.assert_close(dx,want,rtol=3e-6,atol=0.)
+        self.assertTrue(torch.equal(dx[1,[1,3]].view(torch.int32),
+                                    want[1,[1,3]].view(torch.int32)))
+        self.assertTrue(torch.isinf(dx[0,[0,2]]).all())
+        self.assertLess(float(dx[0,3]),0.)
+        self.assertNotEqual(float(dx[2,3]),0.)
+
     def test_layer_norm_protected_tiny_direction_vjp_and_jvp(self):
         """Tiny stored directions retain both centering and radial epsilon."""
         from contextlib import nullcontext

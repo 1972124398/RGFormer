@@ -270,6 +270,103 @@ def _layer_norm_radial_recovery(ordinary, scaled, normalized, denom, unit,
     return ordinary.reshape(-1, width).index_copy(0, rows, recovered).reshape_as(ordinary)
 
 
+def _layer_norm_constant_recovery(ordinary, delta, denom, work_direction,
+                                  upstream, affine_weight):
+    """Repair the centered Jacobian of selected constant feature rows.
+
+    A true constant row has J(h)_i = (C*h_i - sum(h))/(C*sqrt(eps)).
+    When large opposite-sign directions coexist with tiny lanes, two
+    floating point centerings may both lose the small common component.
+    Recover the signed numerator from the original stored factors, not
+    from the rounded/scaled h. With affine, h_i is the exact product
+    g_i*w_i, which need not itself be representable in FP32.
+
+    The row sum is accumulated once. Reuse its signed radix digits in
+    bounded lane blocks; multiply each exact lane product by C before
+    subtracting the sum. Apply a normal reciprocal mantissa and its
+    separate exponent directly to the integer numerator. This avoids
+    rounding the centered direction before epsilon amplification.
+    Keep the existing analytic VJP graph for mixed derivatives/JVP.
+    """
+    width = delta.shape[-1]
+    # The production feature widths are much smaller. The integer count
+    # must be exactly representable in FP32 and in the limb products.
+    if width < 2 or width > 2**24:
+        return ordinary
+
+    with torch.no_grad():
+        h = work_direction.detach()
+        lo, hi = torch.aminmax(h, dim=-1, keepdim=True)
+        peak = torch.maximum(lo.abs(), hi.abs())
+        # Only actual constant rows, finite factors, opposite signs and
+        # a broad lane spread. Ordinary constant/zero or nonconstant
+        # rows retain the previous evaluation and its rounding.
+        _, de = torch.frexp(denom.detach())
+        candidates = ((delta.detach() == 0).all(-1, keepdim=True)
+                      & (lo < 0.) & (hi > 0.) & torch.isfinite(peak)
+                      & (h.abs().amin(-1, keepdim=True) <= peak * 2.**-16)
+                      & torch.isfinite(denom.detach()) & (denom.detach() > 0.)
+                      & (de >= -64) & (de <= 64)
+                      & torch.isfinite(upstream.detach()).all(-1, keepdim=True))
+        if affine_weight is not None:
+            candidates &= torch.isfinite(affine_weight.detach()).all()
+        rows = candidates.reshape(-1).nonzero(as_tuple=True)[0]
+        if rows.numel() == 0:
+            return ordinary
+
+        source = upstream.detach().resolve_neg().reshape(-1, width)
+        weight = (None if affine_weight is None else
+                  affine_weight.detach().resolve_neg())
+        std = denom.detach().reshape(-1)
+        # As in the shared product accumulator, this is a term budget,
+        # not a global allocator bound. Stream both row and lane axes.
+        budget = _WEIGHTED_REPAIR_ITEMS
+        row_chunk = max(1, budget // width)
+        repaired = []
+        locations = []
+        for start in range(0, rows.numel(), row_chunk):
+            ids = rows[start:start + row_chunk]
+            count = ids.numel()
+            term_chunk = max(1, budget // count)
+            sums = torch.zeros((count, 21), dtype=torch.int64,
+                               device=source.device)
+            for k in range(0, width, term_chunk):
+                stop = min(k + term_chunk, width)
+                g = source[ids, k:stop]
+                w = (torch.ones_like(g) if weight is None else
+                     weight[k:stop].expand_as(g))
+                _accumulate_fp32_products(sums, g, w)
+                _carry_product_digits(sums)
+
+            dm, dex = torch.frexp(std[ids])
+            reciprocal = 1. / (width * dm)
+            for k in range(0, width, term_chunk):
+                stop = min(k + term_chunk, width)
+                g = source[ids, k:stop]
+                w = (torch.ones_like(g) if weight is None else
+                     weight[k:stop].expand_as(g))
+                lanes = stop - k
+                numerators = sums.new_zeros((count * lanes, 21))
+                _accumulate_fp32_products(numerators, g.reshape(-1, 1),
+                                           w.reshape(-1, 1))
+                _carry_product_digits(numerators)
+                # 21 limbs cover two finite FP32 factors, the exact
+                # count (<=2**24), and the signed difference.
+                numerators.mul_(width)
+                numerators.sub_(sums[:, None, :].expand(-1, lanes, -1)
+                                .reshape(-1, 21))
+                factor = reciprocal[:, None].expand(-1, lanes).reshape(-1)
+                exponent = dex[:, None].expand(-1, lanes).reshape(-1)
+                values = _round_scaled_fp32_radix(numerators, factor,
+                                                   -298 - exponent)
+                keys = torch.arange(k, stop, device=source.device)
+                locations.append((ids[:, None] * width + keys).reshape(-1))
+                repaired.append(values)
+        indices = torch.cat(locations)
+        values = torch.cat(repaired)
+    return _SelectedGradientValues.apply(ordinary, indices, values)
+
+
 def _layer_norm_work_direction(delta, unit, eps, upstream, affine_weight=None):
     """Evaluate the protected row's Jacobian in two binary work units.
 
@@ -280,6 +377,9 @@ def _layer_norm_work_direction(delta, unit, eps, upstream, affine_weight=None):
     """
     normalized, denom, scaled = _layer_norm_work_moments(
         delta, unit, eps, return_scaled=True)
+    # Retain original stored factors for selected constant-row recovery.
+    # The common work product may already have lost mixed-scale lanes.
+    source_upstream = upstream
     affine_shift = None
     if affine_weight is not None:
         upstream, affine_shift = _layer_norm_affine_direction(upstream, affine_weight)
@@ -336,6 +436,8 @@ def _layer_norm_work_direction(delta, unit, eps, upstream, affine_weight=None):
         second = torch.ldexp(torch.ones_like(unit), second_shift)
         third = torch.ldexp(torch.ones_like(unit), remaining - second_shift)
     ordinary = (((tangent / denom) * first) * second) * third
+    ordinary = _layer_norm_constant_recovery(
+        ordinary, delta, denom, upstream, source_upstream, affine_weight)
     return _layer_norm_radial_recovery(
         ordinary, scaled, normalized, denom, unit, direction, centered,
         tangent, direction_shift, affine_shift, eps)

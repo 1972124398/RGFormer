@@ -1,4 +1,49 @@
-# RGFormer 施工证据 · v4.1.210 / EC-210
+# RGFormer 施工证据 · v4.1.211 / EC-211
+
+## EC-211 · 共享 LayerNorm 保护常值行宽指数混合方向中心化恢复
+
+**状态：** 正式生产源码整改完成，直接相关 CPU 功能回归通过；目标设备及真实数据集中待验。输入 v4.1.210 / Git `c7e032f58a8a97f2ebc28317606e5ec553f4ac9c`；输入 ZIP SHA256 `829868962a7a8dd28695e1618f2ba101965fb60ac51bd1f40af2ec7794000a14`。
+
+### 缺陷与生产实现
+
+依据 DESIGN §3.3–3.5、§4、§8.3 和 §9.1。
+
+基线 v4.1.210 实测无 affine RangeSafeLayerNorm(4)，x=[1e8]*4、eps=1e-5、g=[1e30,1,-1e30,0]：旧小通道 VJP 为 [316.227783203125,0]，修复后为 [237.17083740234375,-79.05694580078125]；独立 Decimal 180位物理公式转 FP32 为 [237.1708221435547,-79.05693817138672]，均在正常 FP32 舍入误差内。另实测 g=[2**120,2**-149,-2**120,2**-149] 的两个小通道修复后为 2.214051573633211e-43，与独立参考的 CPU FP32 字相同；两大通道真实超范围仍为正负 Inf。新增专项覆盖 affine 原始配对乘积超 FP32 及混合工作单位丢位后的小通道恢复，未将真实最终超范围裁剪为有限。
+
+EC-211 自主选择修复 EC-210 已记录的混合宽指数方向遗留缺陷，限定在 EC-203/204 已选保护分支的真实常值特征行。共享 `rgformer/components.py::_layer_norm_constant_recovery` 从原始存储 FP32 上游 g（有 affine 时同时读取实际学习权重 w）恢复 h_i=g_i 或 g_i*w_i 的精确带符号整数乘积。利用常值行的解析 Jacobian `(C*h_i-sum(h))/(C*sqrt(eps))`，每行仅精确累计一次 sum(h)，复用21-limb radix-2**30 累加器，在有界 lane 块中构造 C*h_i-sum(h)，将工作标准差的二进制指数与正常 reciprocal mantissa 直接作用于整数分子，避免共同工作单位或中心化先丢失低位，以及先舍入中心化分量再由 epsilon 放大。通过 `_SelectedGradientValues` 保留原 live 解析 VJP/混合导数图。非候选保护行、原生普通行、前向保护选择、EC-209 径向及 EC-210 全微小方向恢复、学习 affine 参数归约均保留，不新增 FP64 生产设备算子、持久状态、配置或参数；共享 Encoder/双记忆/Decoder 调用、数学、参数名及权重 schema 不变。
+
+### 实际验证
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU线程2；本轮新增2项功能专项与 EC-210 的20项直接相关 CPU 回归同次全部通过（22项，4.575秒，0失败、0错误、0跳过，退出码0）。覆盖实际 FP32/BF16、4/5通道、非连续布局、正负混合宽指数、原始 affine 因子对、真实最终 Inf、CPU 次正规字、强制跨分块、真实零和非有限隔离、普通 native 行逐值不变、live 上游混合导数、无 affine JVP、实际 Observation Memory 细粗独立学习投影的输入/weight/bias/归一化参数梯度、NaN padding、非重入 checkpoint/RNG，以及既有 Encoder、双记忆、增量 Decoder CPU BF16。CUDA 不可用。无关 spreadsheet runtime warmup 与 Torch JIT 弃用警告不影响 unittest 结果。
+
+实际同次运行入口：
+
+- `tests.geometry_convolution.TestComponents.test_layer_norm_constant_mixed_scale_vjp_and_jvp`
+- `tests.dual_memory.TestObservationMemory.test_constant_mixed_scale_observation_output_norm_checkpoint`
+- `tests.geometry_convolution.TestComponents.test_layer_norm_protected_tiny_direction_vjp_and_jvp`
+- `tests.dual_memory.TestObservationMemory.test_tiny_direction_observation_output_norm_checkpoint`
+- `tests.geometry_convolution.TestComponents.test_layer_norm_protected_radial_epsilon_vjp`
+- `tests.dual_memory.TestObservationMemory.test_radial_epsilon_observation_output_norm_checkpoint`
+- `tests.geometry_convolution.TestComponents.test_layer_norm_affine_tiny_product_vjp`
+- `tests.dual_memory.TestObservationMemory.test_tiny_affine_product_observation_output_norm_checkpoint`
+- `tests.geometry_convolution.TestComponents.test_layer_norm_protected_affine_parameter_reductions`
+- `tests.dual_memory.TestObservationMemory.test_affine_parameter_observation_output_norm_checkpoint`
+- `tests.geometry_convolution.TestComponents.test_layer_norm_affine_product_range_vjp`
+- `tests.dual_memory.TestObservationMemory.test_affine_product_observation_output_norm_checkpoint`
+- `tests.geometry_convolution.TestComponents.test_layer_norm_protected_wide_direction_vjp_and_jvp`
+- `tests.dual_memory.TestObservationMemory.test_wide_direction_observation_output_norm_checkpoint`
+- `tests.geometry_convolution.TestComponents.test_layer_norm_common_offset_centering_and_live_vjp`
+- `tests.geometry_convolution.TestComponents.test_range_safe_layer_norm_wide_rows_and_affine_vjp`
+- `tests.dual_memory.TestObservationMemory.test_common_offset_observation_output_norm_checkpoint`
+- `tests.dual_memory.TestObservationMemory.test_wide_finite_observation_output_norm_checkpoint`
+- `tests.dual_memory.TestObservationMemory.test_fusion_and_normalization_ignore_padding_in_backward`
+- `tests.dual_memory.TestDualMemoryIntegration.test_cpu_bf16`
+- `tests.observation_encoder.TestObservationHierarchy.test_cpu_bf16`
+- `tests.incremental_decoder.TestIncrementalIntegration.test_cpu_bf16`
+
+### 适用边界与后续验收
+
+本轮仅恢复保护分支真实常值行中实际有限工作方向同时含正负且最小幅度不超过峰值 2**-16 的混合范围情形；宽度 2 至 2**24、标准差 frexp 指数 [-64,64] 是自主选定的保守实现边界。整数中心化分子对实际存储原始因子精确；倒数 mantissa 仍为 FP32 近似，不宣称对真实 sqrt(eps) 全域正确舍入。非候选/非恒值行、同号混合近中心抵消、极端 epsilon、前序 BF16/FTZ 已丢失位、任意高阶数值、affine 参数的 native/保护分支合并及跨模块/样本累积不在本轮恢复承诺内。新增逐行选择与一次 nonzero 紧凑索引（CUDA 可能额外同步，即使无候选），使用65536项工作预算的分块整数处理，但候选索引、非连续银行复制、整数 limb 临时量及修复值列表不是全局内存上限。不声称加速。目标 Windows/Python3.11/CUDA BF16、FTZ、存储字及设备整数 scatter/reduction、frexp、候选同步和实际工作区、正式容量与长序列吞吐、真实整网训练和数据学习集中待验。未重跑全量 test_core/CLI、完整训练、真实 TensorBoard、第三方 PLY、正常 EOS/P5；EC-01 至 EC-210 全部历史有效待验（含 EC-200 未完成扩展28项回归）继续保留。
 
 ## EC-210 · 共享 LayerNorm 保护行极小方向工作尺度与中心化梯度恢复
 
