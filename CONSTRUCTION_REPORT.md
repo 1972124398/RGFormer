@@ -1,4 +1,47 @@
-# RGFormer 施工证据 · v4.1.208 / EC-208
+# RGFormer 施工证据 · v4.1.209 / EC-209
+
+## EC-209 · 共享 LayerNorm 保护行近径向抵消与 epsilon 梯度恢复
+
+**状态：** 生产源码整改完成，直接相关 CPU 功能回归通过；目标设备及真实数据集中验收。输入 v4.1.208 / Git `eb3a7797c2d4206b88bb19ead47f98288c82e1b1`；输入 ZIP SHA256 `16ba4285094ff9e9dd7a6b95ec9776726690ad4b1ef2dd77239489dd05c80d57`。
+
+### 缺陷与生产实现
+
+依据 DESIGN §3.3–3.5、§4、§8.3 和 §9.1。基线 v4.1.208 实测 RangeSafeLayerNorm(4)，x=[1e20,-1e20,1e20,-1e20]，默认 weight=1、bias=0、eps=1e-5，g=[1e38,-1e38,1e38,-1e38]：原输入 VJP 全零；独立解析物理值幅度约 9.999999079059416e-28，现恢复交替正负幅度 9.999998346522067e-28。原归一化方向舍入为 ±1 后，径向投影丢失了非零 epsilon 导数。
+
+EC-209 自主选择修复 EC-208 已记录的保护行近径向抵消缺陷，不扩展 LayerNorm 前向保护行选择。共享 `_layer_norm_work_direction` 保留普通结果，对有限、严重抵消且工作尺度满足边界的行紧凑选择，在实际存储的缩放特征 v 与方向 h 的两个特征极值锚点之间作 h=r+a*v+常数的分解；横向残差分子使用六项带符号存储 FP32 乘积的精确累加与一次 FP32 舍入，复用原分块整数恢复器，保持 live 解析表达式；独立计算 epsilon 径向分量，将 epsilon、特征单位的三次幂、方向单位及 affine 单位的指数联合回写，不以舍入后 1-mean(n*n) 作为真实非零径向因子。原前向、普通 native 路径、非候选保护行、已有 affine 输入/参数 VJP、配置、参数名、权重 schema 与模型数学保持；共享 Encoder、双记忆、Decoder 调用点无需改动，无新增 FP64 生产设备算子或持久状态。
+
+`rgformer/components.py` 的 `_layer_norm_work_moments` 可向共享方向核心返回相同的缩放特征，不改变前向公式。`_layer_norm_radial_recovery` 按行选取最小/最大 v 锚点 v0、v1 及其对应 h0、h1。设 d 为工作标准差，n=(v-mean(v))/d，a=(h1-h0)/(v1-v0)，则 r=h-h0-a*(v-v0)。使用六项 h*v1-h*v0-h0*v1-h1*v+h1*v0+h0*v 的精确存储因子收缩计算 r 的分子；原 live 行列式表达式由 `_SelectedProductReduction` 保留 AD。横向项为 (center(r)-n*mean(n*center(r)))/(unit*d)，径向项为 a*n*eps/(unit**3*d**2)，两项均按原末端中心投影处理并联合工作指数恢复。`_layer_norm_restore_work` 以 mantissa/exponent 分离和两个正常 FP32 幂回写，避免直接形成 unit**3 或先舍入 eps/unit**2；非候选行原输出计算顺序不变。对无 affine 核心的局部 JVP 与学习 affine 输入 VJP 共用修复。原 affine 参数 VJP 保持；有 affine JVP 的后乘范围边界未单独扩展。
+
+### 实际验证
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项功能专项与 EC-208 的16项直接相关 CPU 回归同次全部通过（18项，3.980秒，0失败、0错误、0跳过，退出码0）。覆盖正负纯径向、非对称多值、近径向非零横向残差、公共偏移、非连续实际 FP32/BF16、真实常方向零、真实非有限隔离、no_grad、live 上游混合导数、无 affine 局部 JVP、实际 Observation Memory 细粗独立投影及学习 affine 梯度、NaN padding、非重入 checkpoint/RNG，以及 EC-203–208、Encoder/双记忆/增量 Decoder CPU BF16 既有回归。CUDA 不可用。与项目无关的 spreadsheet runtime 启动警告和 Torch JIT 弃用警告不影响上述 unittest 结果。
+
+独立 Decimal 180位直接物理 Jacobian 参考用于避免 FP64 本身的 epsilon 抵消；真实 Observation Memory 测试从两独立学习投影的真实存储大 bias 构造对称宽幅特征，使用可表示的上游与源特征，比较实际输入、投影 weight/bias 及归一化 affine 梯度。直接与非重入 checkpoint 同结果，RNG 保持。
+
+实际同次运行入口：
+
+- `tests.geometry_convolution.TestComponents.test_layer_norm_protected_radial_epsilon_vjp`
+- `tests.dual_memory.TestObservationMemory.test_radial_epsilon_observation_output_norm_checkpoint`
+- `tests.geometry_convolution.TestComponents.test_layer_norm_affine_tiny_product_vjp`
+- `tests.dual_memory.TestObservationMemory.test_tiny_affine_product_observation_output_norm_checkpoint`
+- `tests.geometry_convolution.TestComponents.test_layer_norm_protected_affine_parameter_reductions`
+- `tests.dual_memory.TestObservationMemory.test_affine_parameter_observation_output_norm_checkpoint`
+- `tests.geometry_convolution.TestComponents.test_layer_norm_affine_product_range_vjp`
+- `tests.dual_memory.TestObservationMemory.test_affine_product_observation_output_norm_checkpoint`
+- `tests.geometry_convolution.TestComponents.test_layer_norm_protected_wide_direction_vjp_and_jvp`
+- `tests.dual_memory.TestObservationMemory.test_wide_direction_observation_output_norm_checkpoint`
+- `tests.geometry_convolution.TestComponents.test_layer_norm_common_offset_centering_and_live_vjp`
+- `tests.geometry_convolution.TestComponents.test_range_safe_layer_norm_wide_rows_and_affine_vjp`
+- `tests.dual_memory.TestObservationMemory.test_common_offset_observation_output_norm_checkpoint`
+- `tests.dual_memory.TestObservationMemory.test_wide_finite_observation_output_norm_checkpoint`
+- `tests.dual_memory.TestObservationMemory.test_fusion_and_normalization_ignore_padding_in_backward`
+- `tests.dual_memory.TestDualMemoryIntegration.test_cpu_bf16`
+- `tests.observation_encoder.TestObservationHierarchy.test_cpu_bf16`
+- `tests.incremental_decoder.TestIncrementalIntegration.test_cpu_bf16`
+
+### 适用边界与后续验收
+
+本轮仅恢复 EC-203/204 已选保护行中实际存储工作方向的严重径向抵消；64*FP32 epsilon 相对抵消筛选、中心方向幅度>=2**-64、缩放特征跨度与工作标准差>=2**-16 为自主选择的保守工作边界。六乘积行列式对已存储工作因子精确累加一次舍入，不保证原始未缩放因子的全域精确性、已丢失的 affine/FTZ 位、极端中心化残差、非候选普通行、极端 epsilon、任意高阶方向、物理两分量分别超范围后的抵消或最终次正规一次正确舍入。新增逐行候选选择和一次 nonzero 紧凑索引，CUDA 可能产生主机同步（无候选时亦可能），只在候选中 gather 工作银行并复用65536项预算的整数分块恢复；索引与候选银行不是全局内存上限。目标 Windows/Python3.11/CUDA BF16、FTZ、存储字及 frexp/ldexp、实际整数工作区、候选同步、正式容量峰值与长序列吞吐、整网真实训练及全部历史有效待验统一执行，不声称加速。未重跑全量 test_core/CLI、完整训练、真实工业数据学习、正常 EOS/P5、真实 TensorBoard 或第三方 PLY；EC-01 至 EC-208 的全部历史有效待验（含 EC-200 未完成扩展28项回归）继续保留，不要求用户逐轮分散验证。
 
 ## EC-208 · 共享 LayerNorm 保护行微小 affine 输入 VJP 范围恢复
 

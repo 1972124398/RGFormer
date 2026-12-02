@@ -895,6 +895,88 @@ class TestObservationMemory(unittest.TestCase):
                     for direct,replayed in zip(*results):
                         torch.testing.assert_close(direct,replayed,rtol=0,atol=0)
 
+    def test_radial_epsilon_observation_output_norm_checkpoint(self):
+        """A nonzero radial VJP reaches the actual learned fine/coarse projections."""
+        from contextlib import nullcontext
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for device in devices:
+            modes = [False] + ([True] if device == "cpu" or
+                               torch.cuda.is_bf16_supported() else [])
+            for amp in modes:
+                with self.subTest(device=device, bf16=amp):
+                    cfg = configuration()
+                    model = cfg["model"]
+                    model["encoder"]["stages"] = [
+                        dict(model["encoder"]["stages"][0], channels=4)]
+                    model["memory"].update(dim=4, output_norm=True,
+                        fine_tokens=2, coarse_tokens=2, fine_source_stage=0,
+                        coarse_source_stage=0, fusion_hidden_dims=[])
+                    module = ObservationMemory(model).to(device).train()
+                    signs = torch.tensor([1.,-1.,1.,-1.], device=device)
+                    amplitude = 2.**64
+                    with torch.no_grad():
+                        for projection in (*module.stage_projections, module.coarse_projection):
+                            projection.weight.copy_(torch.eye(4, device=device))
+                            projection.bias.copy_(amplitude * signs)
+                        for p in module.fusion.parameters():
+                            p.zero_()
+                        module.type_embedding.zero_()
+                        module.output_norm.weight.fill_(2.**4)
+                        module.output_norm.bias.zero_()
+                    source = torch.tensor([1.,-2.,3.,.5], device=device)
+                    xyz = torch.zeros(1,2,3,device=device)
+                    mask = torch.tensor([[True,False]],device=device)
+                    upstream = 2.**110 * signs
+                    params = (module.output_norm.weight, module.output_norm.bias,
+                              module.stage_projections[0].weight,
+                              module.stage_projections[0].bias,
+                              module.coarse_projection.weight,
+                              module.coarse_projection.bias)
+                    results = []
+                    for use_checkpoint in (False, True):
+                        feat = torch.stack((source,torch.full_like(source,float("nan"))))[None]
+                        feat = feat.detach().requires_grad_()
+                        context = (torch.autocast(device_type=device,dtype=torch.bfloat16)
+                                   if amp else nullcontext())
+                        with context:
+                            out = module((tokens(feat,xyz,mask),),
+                                sampling_seed=41,grid_resolution=32,
+                                compute=cfg["compute"],use_checkpoint=use_checkpoint)
+                        self.assertEqual(int(out.mask.sum()),2)
+                        self.assertTrue((out.features[~out.mask] == 0).all())
+                        g = torch.zeros_like(out.features)
+                        g[out.mask] = upstream.to(g.dtype)
+                        rng = torch.random.get_rng_state()
+                        cuda_rng = (torch.cuda.get_rng_state(device) if device == "cuda" else None)
+                        grads = torch.autograd.grad(out.features,(feat,*params),g)
+                        self.assertTrue(torch.equal(torch.random.get_rng_state(),rng))
+                        if cuda_rng is not None:
+                            self.assertTrue(torch.equal(torch.cuda.get_rng_state(device),cuda_rng))
+                        self.assertTrue(all(torch.isfinite(v).all() for v in grads))
+                        self.assertTrue((grads[0][~mask] == 0).all())
+                        # Symmetric stored row: the exact radial derivative
+                        # is g*w*eps/(amplitude**2+eps)**1.5, not zero.
+                        dx = (upstream.double()*16*module.output_norm.eps /
+                              (amplitude**2+module.output_norm.eps)**1.5).float()
+                        if amp:
+                            dx = dx.to(torch.bfloat16).float()
+                        ref_proj = dx[:,None]*source[None,:]
+                        if amp:
+                            ref_proj = ref_proj.to(torch.bfloat16).float()
+                        def check(got,want):
+                            self.assertTrue((got.detach().cpu().float() != 0).all())
+                            torch.testing.assert_close(got.cpu().double(),want.cpu().double(),
+                                                       rtol=.025 if amp else 8e-6,atol=0.)
+                        check(grads[0][0,0],2*dx)
+                        for wgrad,bgrad in ((grads[3],grads[4]),(grads[5],grads[6])):
+                            check(wgrad,ref_proj)
+                            check(bgrad,dx)
+                        torch.testing.assert_close(grads[1],2*upstream*signs,rtol=0,atol=0)
+                        torch.testing.assert_close(grads[2],2*upstream,rtol=0,atol=0)
+                        results.append((out.features.detach(),*grads))
+                    for direct,replay in zip(*results):
+                        torch.testing.assert_close(direct.cpu(),replay.cpu(),rtol=0,atol=0)
+
     def test_tiny_affine_product_observation_output_norm_checkpoint(self):
         """The recovered direction reaches both learned memory projections."""
         from contextlib import nullcontext

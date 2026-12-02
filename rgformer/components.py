@@ -102,7 +102,7 @@ def fp32_softplus(x: torch.Tensor) -> torch.Tensor:
 
 
 
-def _layer_norm_work_moments(delta, unit, eps):
+def _layer_norm_work_moments(delta, unit, eps, *, return_scaled=False):
     """Same FP32 translated population moments used by the protected path."""
     scaled = delta / unit
     centered = scaled - scaled.mean(dim=-1, keepdim=True)
@@ -111,7 +111,10 @@ def _layer_norm_work_moments(delta, unit, eps):
     eps_scaled = math.sqrt(eps) / unit
     denom = (centered.square().mean(dim=-1, keepdim=True)
              + eps_scaled.square()).sqrt()
-    return centered / denom, denom
+    normalized = centered / denom
+    if return_scaled:
+        return normalized, denom, scaled
+    return normalized, denom
 
 
 def _layer_norm_affine_direction(upstream, weight):
@@ -167,6 +170,106 @@ def _layer_norm_affine_direction(upstream, weight):
     return (upstream / gunit) * (weight / wunit), shift
 
 
+def _layer_norm_restore_work(value, shift):
+    """Combine a finite work mantissa with a physical binary exponent.
+
+    Split the final exponent into normal FP32 powers, including when the
+    total scale itself cannot be represented. Clamp only beyond the
+    rounding range of the normalized mantissa, not the value's magnitude.
+    """
+    mantissa, exponent = torch.frexp(value)
+    exponent = (exponent + shift).clamp(-151, 129)
+    first = exponent.clamp(-100, 100)
+    return torch.ldexp(torch.ldexp(mantissa, first), exponent - first)
+
+
+def _layer_norm_radial_recovery(ordinary, scaled, normalized, denom, unit,
+                                direction, centered, tangent, direction_shift,
+                                affine_shift, eps):
+    """Recover severely cancelled protected-row radial directions.
+
+    For v=delta/unit, c=v-mean(v), d=sqrt(mean(c*c)+eps/unit**2),
+    write the working direction h as r + a*v + constant. Then
+
+      J(h) = (r_center - n*mean(n*r_center))/(unit*d)
+             + a*n*eps/(unit**3*d**2),  n=c/d.
+
+    The second term must not be formed from 1-mean(n*n): the stored
+    n may already have rounded away every bit of epsilon. Anchor a at
+    the extrema of v. Recover the numerator of r from a six-product
+    determinant of the actual stored working operands, rather than
+    subtracting two rounded nearly equal directions. The original live
+    determinant expression supplies its analytic derivatives.
+
+    Only severely cancelled, finite, well-scaled rows enter this path.
+    One compact row selection avoids running integer contractions on
+    every protected or inactive row.
+    """
+    with torch.no_grad():
+        cpeak = centered.detach().abs().amax(-1, keepdim=True)
+        tpeak = tangent.detach().abs().amax(-1, keepdim=True)
+        lo, hi = torch.aminmax(scaled.detach(), dim=-1, keepdim=True)
+        candidate = (torch.isfinite(cpeak) & torch.isfinite(tpeak)
+                     & torch.isfinite(denom) & torch.isfinite(lo)
+                     & torch.isfinite(hi)
+                     & (cpeak >= 2.**-64)
+                     & (tpeak <= cpeak * (64 * torch.finfo(torch.float32).eps))
+                     & (hi - lo >= 2.**-16) & (denom >= 2.**-16))
+        rows = candidate.reshape(-1).nonzero(as_tuple=True)[0]
+    if rows.numel() == 0:
+        return ordinary
+
+    width = scaled.shape[-1]
+    def row_bank(value):
+        return value.reshape(-1, value.shape[-1]).index_select(0, rows)
+
+    v, h = row_bank(scaled), row_bank(direction)
+    n, d = row_bank(normalized), row_bank(denom)
+    with torch.no_grad():
+        low = v.detach().argmin(-1, keepdim=True)
+        high = v.detach().argmax(-1, keepdim=True)
+    v0, v1 = v.gather(-1, low), v.gather(-1, high)
+    h0, h1 = h.gather(-1, low), h.gather(-1, high)
+    span, hspan = v1 - v0, h1 - h0
+
+    # (h-h0)*(v1-v0) - (h1-h0)*(v-v0)
+    # = h*v1 - h*v0 - h0*v1 - h1*v + h1*v0 + h0*v.
+    # Keep the analytic graph; only the first-order stored value of
+    # this determinant is repaired by the shared bounded integer sum.
+    det = (h - h0) * span - hspan * (v - v0)
+    with torch.no_grad():
+        lanes = torch.arange(det.numel(), device=det.device)
+        factors = tuple(x.detach().unsqueeze(-1) for x in
+                        (h, v1, -h, v0, -h0, v1,
+                         -h1, v, h1, v0, h0, v))
+    det = _SelectedProductReduction.apply(det, lanes, *factors)
+    residual = det / span
+    residual = residual - residual.mean(-1, keepdim=True)
+    residual = residual - n * (residual * n).mean(-1, keepdim=True)
+    residual = residual - residual.mean(-1, keepdim=True)
+
+    with torch.no_grad():
+        feature_shift = torch.frexp(row_bank(unit))[1] - 1
+        work_shift = row_bank(direction_shift)
+        if affine_shift is not None:
+            work_shift = work_shift + row_bank(affine_shift)
+        eps_mantissa, eps_shift = math.frexp(eps)
+
+    transverse = _layer_norm_restore_work(residual / d,
+                                          work_shift - feature_shift)
+    # Epsilon is a normal mantissa plus an integer exponent. Its square
+    # scaled by the feature unit would underflow for large feature rows.
+    # Restore the complete physical exponent only after computing the
+    # bounded working radial coefficient. Re-center n as in the original
+    # final projection, preventing a common-direction leakage.
+    radial = (((hspan / span) / d) / d) * eps_mantissa
+    radial = radial * (n - n.mean(-1, keepdim=True))
+    radial = _layer_norm_restore_work(
+        radial, work_shift - 3 * feature_shift + eps_shift)
+    recovered = transverse + radial
+    return ordinary.reshape(-1, width).index_copy(0, rows, recovered).reshape_as(ordinary)
+
+
 def _layer_norm_work_direction(delta, unit, eps, upstream, affine_weight=None):
     """Evaluate the protected row's Jacobian in two binary work units.
 
@@ -175,7 +278,9 @@ def _layer_norm_work_direction(delta, unit, eps, upstream, affine_weight=None):
     standard deviation. A large finite direction must not overflow either
     reduction before the (potentially very large) feature unit is applied.
     """
-    normalized, denom = _layer_norm_work_moments(delta, unit, eps)
+    normalized, denom, scaled = _layer_norm_work_moments(
+        delta, unit, eps, return_scaled=True)
+    affine_shift = None
     if affine_weight is not None:
         upstream, affine_shift = _layer_norm_affine_direction(upstream, affine_weight)
     with torch.no_grad():
@@ -200,7 +305,10 @@ def _layer_norm_work_direction(delta, unit, eps, upstream, affine_weight=None):
     # [2**-120, 2**64]; never restore the large upstream before removing
     # the feature unit. The final multiplication may genuinely overflow.
     if affine_weight is None:
-        return (tangent / denom) * (direction_unit / unit)
+        ordinary = (tangent / denom) * (direction_unit / unit)
+        return _layer_norm_radial_recovery(
+            ordinary, scaled, normalized, denom, unit, direction, centered,
+            tangent, direction_shift, affine_shift, eps)
 
     # A product work exponent can exceed the representable FP32 scale.
     # Combine all exponents before restoring the physical direction, then
@@ -216,7 +324,10 @@ def _layer_norm_work_direction(delta, unit, eps, upstream, affine_weight=None):
         first_shift = physical_shift.clamp(-120, 120)
         first = torch.ldexp(torch.ones_like(unit), first_shift)
         second = torch.ldexp(torch.ones_like(unit), physical_shift - first_shift)
-    return ((tangent / denom) * first) * second
+    ordinary = ((tangent / denom) * first) * second
+    return _layer_norm_radial_recovery(
+        ordinary, scaled, normalized, denom, unit, direction, centered,
+        tangent, direction_shift, affine_shift, eps)
 
 
 class _RangeSafeNormalized(torch.autograd.Function):

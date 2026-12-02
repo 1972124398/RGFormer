@@ -4861,6 +4861,95 @@ class TestComponents(unittest.TestCase):
                     for a, n in zip(ga, gn):
                         torch.testing.assert_close(a, n, rtol=0, atol=0)
 
+    def test_layer_norm_protected_radial_epsilon_vjp(self):
+        """Near-radial cancellation must retain the physical epsilon derivative."""
+        from contextlib import nullcontext
+        from decimal import Decimal, localcontext
+
+        def reference(x, g, w, eps):
+            # Direct analytic Jacobian in high-precision physical coordinates.
+            # FP64 subtraction would also lose epsilon on the widest rows.
+            result = []
+            with localcontext() as ctx:
+                ctx.prec = 180
+                e = Decimal.from_float(eps)
+                for row, grad in zip(x.detach().cpu().double().tolist(),
+                                     g.detach().cpu().double().tolist()):
+                    a = [Decimal.from_float(v) for v in row]
+                    b = [Decimal.from_float(u) * Decimal.from_float(v)
+                         for u, v in zip(grad, w.detach().cpu().double().tolist())]
+                    k = Decimal(len(a))
+                    ma, mb = sum(a)/k, sum(b)/k
+                    a, b = [v-ma for v in a], [v-mb for v in b]
+                    variance = sum(v*v for v in a)/k + e
+                    dot = sum(u*v for u, v in zip(a, b))/k
+                    result.append([float((v*variance-u*dot)/(variance*variance.sqrt()))
+                                   for u, v in zip(a, b)])
+            return torch.tensor(result, dtype=x.dtype)
+
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for device in devices:
+            modes = [False] + ([True] if device == "cpu" or
+                               torch.cuda.is_bf16_supported() else [])
+            for amp in modes:
+                with self.subTest(device=device, bf16=amp):
+                    dtype = torch.bfloat16 if amp else torch.float32
+                    context = lambda: (torch.autocast(device_type=device, dtype=torch.bfloat16)
+                                       if amp else nullcontext())
+                    norm = RangeSafeLayerNorm(4, bias=False).to(device, dtype=dtype)
+                    with torch.no_grad():
+                        norm.weight.fill_(2.**4)
+                    x = torch.tensor([[2.**64,-2.**64,2.**64,-2.**64],
+                                      [2.**64,-2.**64,2.**65,-2.**65],
+                                      [2.**30,2.**30+2.**23,2.**30+2.**23,2.**30],
+                                      [2.**64,-2.**64,2.**65,-2.**65],
+                                      [2.**64,-2.**64,2.**64,-2.**64]],
+                                     device=device, dtype=dtype)
+                    direction = torch.tensor([[2.**110,-2.**110,2.**110,-2.**110],
+                                              [-2.**100,2.**100,-2.**101,2.**101],
+                                              [-2.**100,2.**100,2.**100,-2.**100],
+                                              [2.**100,-2.**100,2.**101,-2.**101],
+                                              [2.**100]*4], device=device,dtype=dtype)
+                    if not amp:
+                        # A small non-proportional direction must survive
+                        # along with the epsilon radial component.
+                        direction[3, 0] += 2.**80
+                    x = x.T.contiguous().T.detach().requires_grad_()
+                    g = direction.detach().requires_grad_()
+                    with context():
+                        y = norm(x)
+                    dx = torch.autograd.grad(y, x, g, create_graph=True)[0]
+                    want = reference(x, g, norm.weight, norm.eps)
+                    self.assertTrue(torch.isfinite(dx).all())
+                    self.assertTrue((dx[:4].detach().cpu().float() != 0).all())
+                    self.assertTrue((dx[4] == 0).all())
+                    torch.testing.assert_close(dx.cpu().double(), want.double(),
+                                               rtol=.025 if amp else 8e-6, atol=0.)
+                    with torch.no_grad(), context():
+                        torch.testing.assert_close(norm(x), y.detach(), rtol=0, atol=0)
+                    if not amp:
+                        # Live derivative with respect to incoming direction
+                        # on a translated row, using a transverse probe.
+                        probe = torch.tensor([1., -1., 2., -2.], device=device)
+                        mixed = torch.autograd.grad((dx[2]*probe).sum(), g)[0][2]
+                        expected = reference(x[2:3], probe[None],
+                                             norm.weight, norm.eps)[0]
+                        torch.testing.assert_close(mixed.cpu(), expected, rtol=1e-5, atol=1e-12)
+                        bare = RangeSafeLayerNorm(4, elementwise_affine=False).to(device)
+                        with torch.autograd.forward_ad.dual_level(), context():
+                            dual = torch.autograd.forward_ad.make_dual(x.detach(), g.detach())
+                            _, jvp = torch.autograd.forward_ad.unpack_dual(bare(dual))
+                        expected = reference(x, g, torch.ones_like(norm.weight), bare.eps)
+                        torch.testing.assert_close(jvp.cpu(), expected, rtol=8e-6, atol=0.)
+
+                    bad = g.detach().clone()
+                    bad[0, 0] = float("inf")
+                    with context():
+                        out = norm(x)
+                    bad_dx = torch.autograd.grad(out, x, bad)[0]
+                    self.assertFalse(torch.isfinite(bad_dx[0]).all())
+                    self.assertTrue(torch.isfinite(bad_dx[1:]).all())
+
     def test_layer_norm_affine_tiny_product_vjp(self):
         """Do not round a tiny affine direction before inverse-std amplification."""
         from contextlib import nullcontext
