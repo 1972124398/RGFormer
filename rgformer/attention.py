@@ -31,7 +31,9 @@ class _StaticAttentionPairs(NamedTuple):
     positions: torch.Tensor
     mask: torch.Tensor
     query_chunk: int
-    chunks: tuple[_AttentionPairChunk, ...]
+    # Original query partition, including holes for streamed chunks.
+    # Partial reuse must never change the SDPA or dropout chunk boundaries.
+    chunks: tuple[_AttentionPairChunk | None, ...]
 
 
 class AttentionKeyLayout(NamedTuple):
@@ -89,23 +91,38 @@ def _spatial_edge_features(qpos, kpos, active, key_mask) -> _AttentionPairChunk:
 
 def _prepare_static_attention_pairs(layout: AttentionKeyLayout, key_mask, *,
                                     query_chunk: int) -> _StaticAttentionPairs | None:
-    """Bounded, immutable descriptors for one static ordered anchor set.
+    """Bounded static descriptors for the ORIGINAL attention query partition.
 
-    Live coordinates retain the ordinary differentiable streaming path.
-    Never detach them to qualify for reuse. Count the actual dense FP32
-    descriptor (four words) AND boolean mask, including padded edges.
+    Cache complete query chunks in order while they fit the per-set budget;
+    leave other chunks streamed. A short final chunk may fit even when a
+    preceding full chunk does not. The bound counts every allocated FP32
+    descriptor word and real-edge bool, including padded edges. Nothing is
+    approximated or detached: live coordinate graphs keep the old path.
     """
     positions = layout.positions
     count = key_mask.shape[1]
-    if (positions is None or positions.requires_grad or query_chunk < 1 or count == 0
-            or key_mask.shape[0] * count * count * 17 > _STATIC_ATTENTION_PAIR_BYTES):
+    if positions is None or positions.requires_grad or query_chunk < 1 or count == 0:
         return None
+    batch = key_mask.shape[0]
+    # Even the shortest partition would not fit: do not allocate geometry.
+    smallest = count % query_chunk or min(query_chunk, count)
+    if batch * count * smallest * 17 > _STATIC_ATTENTION_PAIR_BYTES:
+        return None
+    remaining = _STATIC_ATTENTION_PAIR_BYTES
+    chunks: list[_AttentionPairChunk | None] = []
     with fp32(positions):
-        chunks = tuple(
-            _spatial_edge_features(positions[:, start:start + query_chunk], positions,
-                                   key_mask[:, start:start + query_chunk], key_mask)
-            for start in range(0, count, query_chunk))
-    return _StaticAttentionPairs(positions, key_mask, query_chunk, chunks)
+        for start in range(0, count, query_chunk):
+            length = min(query_chunk, count - start)
+            bytes_needed = batch * length * count * 17
+            if bytes_needed <= remaining:
+                chunks.append(_spatial_edge_features(
+                    positions[:, start:start + length], positions,
+                    key_mask[:, start:start + length], key_mask))
+                remaining -= bytes_needed
+            else:
+                chunks.append(None)
+    return (_StaticAttentionPairs(positions, key_mask, query_chunk, tuple(chunks))
+            if any(chunk is not None for chunk in chunks) else None)
 
 
 class SpatialAttention(nn.Module):
@@ -233,9 +250,9 @@ class SpatialAttention(nn.Module):
             args = (q[:, :, start:end], k, v,
                     qpos[:, start:end] if qpos is not None else None, kpos,
                     active[:, start:end], key_mask, safe_keys)
-            if pairs is not None:
-                # Pass immutable chunk data explicitly through checkpoint,
-                # rather than capturing a mutable encoder cache.
+            if pairs is not None and pairs[start // query_chunk] is not None:
+                # Pass only the eligible immutable chunk through checkpoint.
+                # Other chunks use the unchanged live streaming path.
                 args += (pairs[start // query_chunk],)
             # All blocks use the same live K/V projections. The positional
             # bias and SDPA saved states are reconstructed only for the

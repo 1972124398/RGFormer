@@ -1,6 +1,37 @@
-# RGFormer 施工证据 · v4.1.166 / EC-166
+# RGFormer 施工证据 · v4.1.167 / EC-167
 
-本文件集中记录当前施工证据与关键历史实测。EC-166 的生产实现及 CPU 证据如下，EC-165 及更早记录保留；历史算法描述以现行源码为准。
+本文件记录当前施工证据与关键历史实测。EC-167 的生产实现及 CPU 证据如下；EC-166 及更早记录保留。历史描述以现行源码为准。
+
+## EC-167 · Encoder 静态同集合 Attention 原查询块有界部分复用
+
+**状态：** 生产优化完成。源版本 v4.1.166、Git `104d4548c54e9fb89d0b98d494c6229645847092`，输入 ZIP SHA256 `041987c3759371d180f0d7640a0b7e94036f06a12022aaf82d42115fe1a10369`。依 DESIGN §3.3 / §8.3 / §9.2 保留原空间 Attention 数学及合法配置；EC-166 原整集合缓存超预算时一律放弃，本轮将该性能机会限定为完整查询块的预算内部分重用。不是新算法分支，也不宣称旧实现数学错误。
+
+### 生产实现与资源界限
+
+- `rgformer/attention.py`：`_prepare_static_attention_pairs` 对原 query_chunk 切分中每一块按 `B×当前Q×K×(4×4+1)` 字节计算真实 FP32 几何描述符及 bool 有效边占用；按查询顺序缓存能装进剩余 1 MiB 的完整块，未缓存位置保留 `None`，末尾较短的块允许在前方完整块超预算时单独缓存。即使满集合超预算，也不创建新的 SDPA 子块、不裁掉 key、不改变查询次序或最终 dropout 消费。整块不可容纳时仍完全流式；缓存部分仅作被动显式输入，没有模型级或跨 encode 持久状态。
+- `SpatialAttention.attend_projected` 按原分块索引读取非空缓存块；缓存缺口照常运行 `_spatial_edge_features`；两种路径共用原 FP32 描述符构造、真实边屏蔽、独立 learned bias MLP、SDPA、原生 autocast、投影与 Dropout/DropPath。仍必须满足同一 xyz/mask 对象、原 key 位置与 mask 身份、完全相同 query_chunk，且不允许缓存 live 可微坐标；非重入 checkpoint 显式携带被缓存的块，不捕获可变 holder。原 `AttentionKeyLayout` 字段数量、所有配置与 state_dict/checkpoint/JSON/PLY schema 不变。
+- 真实原/新 CPU 3块同集合 EncoderStage（B=2、M=7、chunk=3、人工 1000 字节预算，分别缓存第0及末尾第2块）中，静态几何调用前向 `9→5`、完整残差 checkpoint 前向和反向重算 `18→8`。两项新增专项覆盖实际 FP32/CPU BF16 输出、模型和输入 VJP、padding NaN、空样本、重复点、逐块 SDPA/RNG、动态部分回退、查询/掩码对象与 partition 身份、合法预算及短尾块独立入选；原测试同步维护整/部分/全回退预算断言。数值逐元素对照与功能回归通过。
+- 正式 B=1、M=384、query_chunk=128 单块占 `1×128×384×17=835584` 字节，1 MiB 预算可保留首块。另以真实 CPU B=1、M=384、宽度8、3个独立 SpatialAttention 调用，同一组静态 xyz/mask 实际观测原/新构造 `9→7` 次，缓存槽位 `[True, False, False]`，3组输出逐位相同，缓存实占835584字节；这不是正式默认宽度192的完整 Encoder/训练性能测试。默认3个 GRC 偏置块采用相同形状时理论构造次数同为 `9→7`。M=1024 同块需2228224字节，不能装入预算，保持全流式；M=128 描述符与 mask 共278528字节，仍整集合共享。多个 stage/集合的累计持有量、临时工作区及 CUDA 设备 allocator 不在单集合上限内；实际吞吐/峰值是否受益须实机测量，不承诺加速。
+
+### 本轮实际 CPU 回归及未完成项
+
+Linux CPU / PyTorch 2.10.0+cpu，`OMP_NUM_THREADS=MKL_NUM_THREADS=OPENBLAS_NUM_THREADS=1`。以下10项定向真实测试在一个 unittest 进程中全部通过、0失败/错误（20.218s）：
+
+```text
+tests.observation_encoder.TestSpatialAttention.test_static_attention_pairs_budget_identity_and_live_fallback
+tests.observation_encoder.TestSpatialAttention.test_partial_static_pairs_preserve_partition_rng_and_backward  [新增]
+tests.observation_encoder.TestObservationHierarchy.test_encoder_static_attention_pair_geometry_reuse
+tests.observation_encoder.TestObservationHierarchy.test_encoder_stage_partial_attention_pairs_with_checkpoint  [新增]
+tests.observation_encoder.TestObservationHierarchy.test_encoder_attention_layout_reuse_real_hierarchy
+tests.observation_encoder.TestObservationHierarchy.test_encoder_attention_layout_live_coordinates_and_isolation
+tests.observation_encoder.TestSpatialAttention.test_attention_query_checkpoint_matches_whole_attention
+tests.observation_encoder.TestSpatialAttention.test_invalid_spatial_edges_do_not_contaminate_backward
+tests.incremental_decoder.TestIncrementalIntegration.test_cross_module_observation_inputs_formal_supervision
+tests.dual_memory.TestDualMemoryIntegration.test_checkpoint_rng_gradients_and_chunks
+Ran 10 tests in 20.218s: OK
+```
+
+进一步尝试整个 `tests.observation_encoder` 模块，已逐项输出的早期测试均通过，`test_cuda_bf16` 因无目标设备跳过；执行在既有 `test_static_message_geometry_reuse_real_encoder_gradients` 附近超过本地命令时间限制，整个模块**未完成**，不将其标记为通过或视作新代码失败。未重跑完整 `test_core`、整套训练 CLI、TensorBoard/PLY 第三方读回及真实数据库。未产生/修改模型训练权重。目标 Windows/CUDA BF16、实机 allocator/峰值、缓存显存和实际性能、真实工业训练、正常 EOS 及 EC-01～166 所有有效待验继续集中保留。
 
 
 ## EC-166 · Encoder 静态同集合空间注意力逐边几何有界复用

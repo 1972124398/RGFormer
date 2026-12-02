@@ -1,11 +1,12 @@
-RGFormer v4.1.166 / EC-166 · 施工交付记录
+RGFormer v4.1.167 / EC-167 · 本轮施工交付记录
 
-输入包：051-9625d365-9018-4211-a6b9-8325fa78927b-RGFormer_Construction_165_v4.1.165.zip
-输入 SHA256：8c06b0d86c7131be1ba62c3b453589686feefbce086c125779c82b4b57b5f6fe
-输入 Git HEAD：0b676ff3923b30e30801073dd5750d6115316361
-本轮：EC-166 · Encoder 静态同集合空间注意力逐边几何有界复用
-依据 DESIGN §3.3 / §8.3 / §9.2，在 EC-165 key 布局复用基础上，仅对一次 Encoder 编码中同一有序静态 xyz/mask 集合、至少两个启用空间偏置的 GRC Block，以原 attention_query_chunk 划分共享 FP32 Δxyz、距离及真实边 bool mask。按完整分配容量 B×M×M×17 字节判定单集合 1 MiB 缓存预算（含 padding）；超限、live 坐标、无偏置及单偏置消费者保留原流式计算，不通过 detach 获取资格。每块独立 Q/K/V、学习型偏置 MLP、全 key SDPA、Dropout/DropPath、无效边隔离及原生 autocast 保持。不可变描述符显式传入原 checkpoint 帧，不在 module、跨集合或跨 encode 保存，不增加参数、buffer 或配置；AttentionKeyLayout 仅增加一个带默认 None 的运行时字段，权重及文件 schema 不变。真实五 stage 六块小容量对照中逐边准备按集合 16/8/4 分别由 8/2/2 降至 4/2/1（总12→7），缓存集合 checkpoint 反向不再构造；FP32/CPU BF16 前向逐元素一致，梯度及 RNG 对照通过。正式 B=1 默认容量1024/384/128、深度2/3/4、query_chunk=128 时，前两级超预算保留流式，第三级逐边准备由4次降至1次，静态描述符与掩码共278528字节（272 KiB）；该结论为路径与张量大小推导，不是默认整网吞吐或显存实测。缓存可能延长几何持有生命周期，1 MiB 是单集合描述符上限，不是累计显存或临时算子上限。
-新增2项专项及直接相关回归共11项通过（8项13.482秒 + 3项14.287秒，0失败/错误）。VERSION / rgformer.__version__ 均为4.1.166。
-未重跑全量 test_core、完整 CLI/training_engine；目标 Windows/CUDA BF16、实际工业训练、整网资源、真实 TensorBoard/第三方 PLY 仍待统一验收。
-全部原有效待验及历史学习证据保留。详细证据见 CONSTRUCTION_REPORT.md、DEFERRED_VALIDATION.md。
-正式技术设计、数据规范、整体方案及原 YAML 配置与输入包保持一致。
+输入包：052-9abac444-b99b-4f96-8826-8da9e29248e0-RGFormer_Construction_166_v4.1.166.zip
+输入 SHA256：041987c3759371d180f0d7640a0b7e94036f06a12022aaf82d42115fe1a10369
+输入 Git HEAD：104d4548c54e9fb89d0b98d494c6229645847092
+本轮：EC-167 · Encoder 静态同集合 Attention 原查询块有界部分复用
+原 EC-166 超预算整组放弃；现在只保存满足单集合1 MiB预算的原始查询分块，缺口沿原代码流式重算。末尾短块可独立保留。原 SDPA 分块、全 key、真实边遮罩、空间偏置 MLP、Q/K/V、Dropout/DropPath、RNG、autocast、训练/推理与文件 schema 均不变；不会 detach live 坐标，也不在模块保存跨前向缓存。
+实际 B=2、M=7、3层 EncoderStage 局部静态几何构造次数：原/新普通前向9→5，整残差 checkpoint 前向+重放18→8。FP32/CPU BF16、mask/重复点/全空样本、输入与参数反向、RNG 对照通过。真实 CPU B=1、M=384、chunk=128、3个独立宽度8的 SpatialAttention 逐边构造9→7、输出逐位相同，缓存835584字节；不是默认整网实测。
+新增2项专项，合计10项定向 CPU 功能回归通过（20.218秒）；进一步完整 tests.observation_encoder 尝试在既有静态消息几何测试处长时运行并超时，整模块未完成，不作为通过或失败结论。未重跑完整 test_core、CLI/training_engine。
+VERSION / rgformer.__version__ 均更新为4.1.167。设计、数据与原正式/smoke YAML、依赖、Git 既有历史、人工样例全部保留。
+目标 Windows/CUDA BF16、默认整网真实峰值与吞吐、真实工业数据训练、EOS 学习质量、TensorBoard/第三方 PLY 及原累积待验，按 README §7 统一执行；不能以本轮局部 CPU 结果替代。
+施工细节见 CONSTRUCTION_REPORT.md、DEFERRED_VALIDATION.md。

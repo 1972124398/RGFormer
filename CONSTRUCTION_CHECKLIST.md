@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和历史勾选状态保留；[x] 仅代表条目明确描述的既有测试范围，绝不意味着目标 GPU 或真实数据验收完成。EC-01 至 EC-165 的既有功能与专项测试保持，EC-166 追加 Encoder 静态同集合空间注意力逐边几何有界复用及前后向回归。专项尚待验证事项集中在 DEFERRED_VALIDATION.md，关键历史证据及最新 EC-166 记录见 CONSTRUCTION_REPORT.md。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和历史勾选状态保留；[x] 仅代表条目明确描述的既有测试范围，绝不意味着目标 GPU 或真实数据验收完成。EC-01 至 EC-166 的既有功能与专项测试保持，EC-167 追加 Encoder 静态同集合 Attention 部分查询块有界复用及前后向对照。专项尚待验证事项集中在 DEFERRED_VALIDATION.md，关键历史证据及最新 EC-167 记录见 CONSTRUCTION_REPORT.md。
 
 ## P0 · 数据与基础接口
 
@@ -313,3 +313,6 @@ EC-91 整理版不取消任何未完成的验收条款。统一用户验证顺�
 
 - [x] EC-166：真实五 stage 六块逐边几何准备12→7；静态同集合、混合偏置、独立容量、单偏置消费者、FP32/CPU BF16、NaN padding、空样本、重复点、全 key、梯度、RNG、两种 checkpoint、预算及不同 query/mask/partition/live 坐标回退专项通过。
 - [ ] EC-166：目标 Windows/CUDA BF16、不同容量与批量、默认整网显存/吞吐、真实数据学习及历史待验统一完成。
+
+- [x] EC-167：实际三层 EncoderStage 部分缓存，原9→5次前向逐边准备及 checkpoint 18→8次重算合计；FP32/CPU BF16、真实 mask/padding/空样本、逐块 full-key Attention、dropout/RNG、VJP、查询/掩码身份、原分块与预算、短尾缓存及缺口回退。两项新增和合计10项直接相关 CPU 回归通过。
+- [ ] EC-167：目标 Windows/CUDA BF16、真实默认 B/M/attention_chunk、SDPA 后端、不同采样集合缓存生命周期、总峰值显存/吞吐、工业学习与累计待验；整模块及完整 test_core 未在本轮跑完。
