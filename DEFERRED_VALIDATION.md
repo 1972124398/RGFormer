@@ -1,6 +1,6 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.100 / EC-100。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.101 / EC-101。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
@@ -593,3 +593,9 @@ py -3.11 diagnose.py infer --checkpoint model.pt --input scan.txt --timeout-seco
 - 以 `diagnose.py train` / `diagnose.py infer` 和 DESIGN §11.2 实测默认真实数据的 Stem/Encoder、checkpoint重放、完整update/生成、显存峰值及allocator生命周期，对照禁用复用与启用。EC-100 每个静态同集合 Neighborhood 最多保留1048576个 FP32 值（4MiB），缓存条目按实际 ScaleGeometry 身份、start/end 和截断后的原始最大K隔离；每边eta5项、径向因子1项。默认 Fine 的缓存688128元素/2.625MiB；多个邻域与checkpoint可同时保留，4MiB不是总显存限制，亦非模型容量上限；缓存饱和可能只复用部分尺度/块，剩余原流式计算。实际额外占用、节省的重复计算、前后向吞吐、长序列资源收益由目标设备决定，不保证净显存下降或所有规模加速。
 - CPU正式 Fine 两实际GRC Block 的不复用/复用对照：包含首次静态prepare、不含共同KNN，raw_edges36→8，描述/径向核各96→12，三组交替计时中位数2632.896→2311.998ms，完全一致输出。该结果是局部CPU推理态前向，不代表默认完整训练、CUDA kernel、物理同步或端到端速度。小容量实际 EC-99 原生产 Stem/Encoder 的 FP32/BF16 checkpoint 全部输出、损失、897个参数梯度条目及RNG一致。
 - 仅原编码所有的当前静态坐标对象可复用；构造后按原不变几何契约使用，禁止跨样本或原位修改其数据。普通Neighborhood、跨集合、可微坐标及不匹配执行模式不缓存。几何描述/固定径向核之外的所有学习参数、消息、动态权重、归一化、聚合、随机调用及原模型状态保持，EC-99连续可微结构缓存亦不改。目标真实训练/正常EOS、TensorBoard、PLY和原全部待验继续集中处理。100轮源码施工不等于实机验收完成；此后的生产EC应由真实问题或目标验证证据驱动。
+
+## EC-101 · 观测 GRC 残差级激活检查点
+
+- 目标 Windows/Python 3.11/PyTorch 2.10.0 cu128/RTX 50：执行 `tests.observation_encoder.TestObservationHierarchy.test_grc_residual_checkpoints_match_whole_block`、`test_grc_checkpoint_no_grad_does_not_replay`，及 `tests.observation_encoder`、`tests.dual_memory`、`tests.incremental_decoder`、`tests.set_supervision`、`tests.training_engine`、`tests.full_workflow`，最终统一 `test_core`。新增整块/残差级专项含 CUDA 可用时的设备分支，当前只在 CPU FP32/BF16 运行；覆盖分支启闭、冻结权重但上游有梯度、非有限padding、Dropout/DropPath/SDPA dropout与RNG、非重入checkpoint及实际参数/输入梯度，核查同后端原整块checkpoint与残差级前后向一致性（CUDA 归约/SDPA 后端可非逐位一致）。另验证配置关闭、no_grad及正式推理不触发checkpoint；Stem/Transition/结构/Decoder 原检查点保持。
+- `train.checkpoint.encoder` 原布尔开关及运行语义不变；EC-101 仅将 GRCBlock 从整块 checkpoint 改为原局部/全局/FFN 残差边界，依次执行每个启用分支的 non-reentrant/preserve_rng_state=True checkpoint。完整可微 residual input 留在边界；不截断任何历史/图、不改数学/参数/模块冻结。边界粒度由本次内部实现选择，额外残差输入及 checkpoint/RNG 元数据会产生一定开销；实际峰值取决于各分支的图、allocator、BF16 kernel/SDPA 和其它整网状态。
+- 目标按 `diagnose.py train`、DESIGN §8.3/§11.2 测量正式容量、不同真实板数及样本，比较 EC-100 整块与 EC-101 三残差检查点，记录 `train.encode`、`train.backward`、实际 CUDA peak allocated/reserved、GC/CGC重放、整窗时间及CPU/GPU资源；同时保留原 checkpoint-off、真实输入、冻结/解冻及其他历史待验。当前 CPU 测试使用正式Fine单 GRCBlock（1024 Token、96通道、1007有效点、17 padding），BF16 前后向、两独立进程/版，峰值RSS中位数1380.80→1014.32 MiB。RSS包括运行时/CPU分配器与模型，不等于激活字节数或GPU显存，不是全网正式训练；计时受环境噪声及部分同期专项测试影响，不宣称加速。真实数据学习、正常EOS、正式目标资源及之前全部待验仍保留。

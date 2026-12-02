@@ -149,32 +149,51 @@ class GRCBlock(nn.Module):
         update = zero_invalid(update, mask)
         return zero_invalid(x + scale(self.drop_path(self.dropout(update))), mask)
 
-    def forward(self, x, xyz, mask, geometry, message_chunk, attention_chunk):
-        x = zero_invalid(x, mask)
-        if self.local_active:
-            normalized = zero_invalid(self.local_norm(x), mask)
-            local = _stack(self.local_gc, normalized, geometry, message_chunk)
-            local = self.ca(local, mask)
-            local = self.ema(local, mask, geometry, message_chunk=message_chunk)
-            if self.local_gate is not None:
-                stat = geometry.prepare(self.neighbors, radius_factor=self.gc_radius_factor,
-                                        use_eigenvalues=self.gc_use_eigenvalues,
-                                        message_chunk=message_chunk).local_gate_features
-                logits = self.local_gate(torch.cat((normalized, stat), dim=-1),
-                                         valid=mask)
-                with fp32(logits):
-                    gate = learned_gate_sigmoid(logits.float())
-                local = local * gate.to(local.dtype)
-            x = self._residual(x, local, self.local_scale, mask)
-        if self.global_active:
-            normalized = zero_invalid(self.global_norm(x), mask)
-            a = _stack(self.pre_gc, normalized, geometry, message_chunk)
-            a = self.attention(a, xyz, mask, a, xyz, mask, query_chunk=attention_chunk)
-            a = _stack(self.post_gc, a, geometry, message_chunk)
-            a = self.global_gate(normalized, a, valid=mask)
-            x = self._residual(x, a, self.global_scale, mask)
+    def _local_residual(self, x, mask, geometry, message_chunk):
+        normalized = zero_invalid(self.local_norm(x), mask)
+        local = _stack(self.local_gc, normalized, geometry, message_chunk)
+        local = self.ca(local, mask)
+        local = self.ema(local, mask, geometry, message_chunk=message_chunk)
+        if self.local_gate is not None:
+            stat = geometry.prepare(self.neighbors, radius_factor=self.gc_radius_factor,
+                                    use_eigenvalues=self.gc_use_eigenvalues,
+                                    message_chunk=message_chunk).local_gate_features
+            logits = self.local_gate(torch.cat((normalized, stat), dim=-1),
+                                     valid=mask)
+            with fp32(logits):
+                gate = learned_gate_sigmoid(logits.float())
+            local = local * gate.to(local.dtype)
+        return self._residual(x, local, self.local_scale, mask)
+
+    def _global_residual(self, x, xyz, mask, geometry, message_chunk, attention_chunk):
+        normalized = zero_invalid(self.global_norm(x), mask)
+        a = _stack(self.pre_gc, normalized, geometry, message_chunk)
+        a = self.attention(a, xyz, mask, a, xyz, mask, query_chunk=attention_chunk)
+        a = _stack(self.post_gc, a, geometry, message_chunk)
+        a = self.global_gate(normalized, a, valid=mask)
+        return self._residual(x, a, self.global_scale, mask)
+
+    def _ffn_residual(self, x, mask):
         return self._residual(x, self.ffn(self.ffn_norm(x), valid=mask),
                               self.ffn_scale, mask)
+
+    def forward(self, x, xyz, mask, geometry, message_chunk, attention_chunk,
+                *, use_checkpoint=False):
+        # Separate the existing residual branches at their true activation
+        # boundaries. A whole-block checkpoint can reconstruct the local
+        # GC/EMA, global GC/attention and FFN saved tensors at once during
+        # backward. With separate non-reentrant checkpoints, only the
+        # requested branch is replayed and owns that reconstruction.
+        # Retain complete differentiable residual inputs, explicit geometry
+        # and RNG preservation; do not checkpoint disabled branches.
+        x = zero_invalid(x, mask)
+        if self.local_active:
+            x = _run(self._local_residual, x, mask, geometry, message_chunk,
+                     enabled=use_checkpoint)
+        if self.global_active:
+            x = _run(self._global_residual, x, xyz, mask, geometry,
+                     message_chunk, attention_chunk, enabled=use_checkpoint)
+        return _run(self._ffn_residual, x, mask, enabled=use_checkpoint)
 
 
 def _block_max_k(cfg):
@@ -263,8 +282,8 @@ class EncoderStage(nn.Module):
             x = zero_invalid(self.transition(zero_invalid(x, mask)), mask)
             tokens = tokens._replace(features=x, source_indices=_identity_indices(mask))
         for block in self.blocks:
-            x = _run(block, x, tokens.xyz, tokens.mask, same, chunk,
-                     compute["attention_query_chunk"], enabled=use_checkpoint)
+            x = block(x, tokens.xyz, tokens.mask, same, chunk,
+                      compute["attention_query_chunk"], use_checkpoint=use_checkpoint)
         return tokens._replace(features=x), same
 
 

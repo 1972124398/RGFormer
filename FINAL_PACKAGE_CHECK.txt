@@ -1,14 +1,13 @@
-RGFormer v4.1.100 / EC-100 · 施工交付核验
+RGFormer v4.1.101 / EC-101 · 施工交付核验
 
-输入包：RGFormer_Construction_99_v4.1.99.zip
-输入 SHA256：8920dad320957469977121a32fab57baa1c7834ca2f9bd1feeab711dd1d3c058
-输入 Git HEAD：30e4b037e55cdd22cc33945202014b60ab5a666d
-本轮：观测编码同集合静态边描述/固定径向核有界复用，保持独立学习和完整梯度。
-正式规范与配置不变；工程版本递增为4.1.100。
-实际相关六模块：202项，197通过、5 CUDA BF16跳过、0失败、0错误（54.206s），含新增2项专项。
-原EC-99生产编码器FP32/BF16 checkpoint全部输出、损失、897个梯度条目及RNG一致。
-实际默认Fine两GRC块CPU对照 raw_edges36→8、描述96→12，输出一致；局部计时2632.896→2311.998ms，不是完整训练/目标CUDA性能。新增缓存预算每对象4MiB，不是总显存限制。
+输入包：RGFormer_Construction_100_v4.1.100.zip
+输入 SHA256：978b3d7d456879f9c64b729f5b71eab5f9664099f3ce316aa4a886997da4bebf
+输入 Git HEAD：e94111c1053f1483b4aea0623d314aa99aaac91d
+本轮：观测 GRC 三残差级激活检查点，降低整块重算集中内存压力，保持原数学、完整梯度与随机行为。
+正式规范与配置不变；工程版本递增为4.1.101。
+实际相关六模块：129项，124通过、5跳过、0失败、0错误（65.114s），含新增2项专项。
+CPU FP32/BF16整块与残差级checkpoint专项输出、梯度、RNG一致；正式Fine 1024×96 单块BF16独立进程峰值RSS中位数1380.80→1014.32MiB（26.54%降低），不是CUDA显存或完整训练；不承诺加速。
 Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，无 CUDA。
-实际小容量链路：EC-14 workflow: updates=2 draws=4 K=5 best=False fixed={'timeout': 5} inference=timeout plates=157 JSON_F=0.0
-未重跑全量 test_core；目标Windows/CUDA、真实数据学习/正常EOS、缓存实际资源、TensorBoard、第三方PLY及累计待验均保留。
+实际小容量链路：EC-14 workflow: updates=2 draws=4 K=5 best=False fixed={'timeout': 5} inference=timeout plates=140 JSON_F=0.0
+未重跑全量 test_core；目标Windows/CUDA、实际重算/显存、真实数据学习/正常EOS、TensorBoard、第三方PLY及累计待验均保留。
 实际功能证据与完整性核验分别见 CONSTRUCTION_REPORT.md、SHA256SUMS.txt。
