@@ -832,6 +832,166 @@ class TestIncrementalIntegration(unittest.TestCase):
         last_ref=model.structure_encoder.layers[-1].reference_update.last.weight
         self.assertGreater(last_ref.grad.abs().sum().item(),0)
 
+    def test_shared_history_relation_checkpoint_full_sequence(self):
+        from rgformer import decoder as implementation
+        from torch.utils.checkpoint import checkpoint
+
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for device in devices:
+            modes = [False]
+            if device == "cpu" or torch.cuda.is_bf16_supported():
+                modes.append(True)
+            for bf16 in modes:
+                for frozen in (False, True):
+                    with self.subTest(device=device, bf16=bf16, frozen=frozen):
+                        torch.manual_seed(10303)
+                        model = self.model(device, cp=True).train()
+                        if frozen:
+                            model.decoder.requires_grad_(False).eval()
+                        xyz, mask = self.inputs(device)
+                        states = []
+                        for rematerialize in (False, True):
+                            model.zero_grad(set_to_none=True)
+                            torch.manual_seed(10304)
+                            calls, replay = [], []
+                            original_relation = implementation.history_relations
+
+                            def relation(c, n):
+                                replay.append((c.shape[1], c.requires_grad, n.requires_grad))
+                                return original_relation(c, n)
+
+                            def observe(fn, *args, **kwargs):
+                                if fn is relation:
+                                    calls.append(args)
+                                    self.assertFalse(kwargs["use_reentrant"])
+                                    self.assertTrue(kwargs["preserve_rng_state"])
+                                    if not rematerialize:
+                                        return fn(*args)
+                                return checkpoint(fn, *args, **kwargs)
+
+                            with (patch.object(implementation,"history_relations",relation),
+                                  patch.object(implementation,"checkpoint",observe)):
+                                with torch.autocast(device,dtype=torch.bfloat16,enabled=bf16):
+                                    memory = model.encode(xyz, mask)
+                                    state = model.init_decode_state(memory)
+                                    prev = None
+                                    outputs = []
+                                    for step in range(7):
+                                        out,state = model.decode_step(memory,state,prev)
+                                        outputs.append(out)
+                                        prev = out.plate
+                                    # Latest output alone must train earlier
+                                    # accepted geometry, full K/V and both banks.
+                                    loss = (outputs[-1].geometry_raw.square().mean()
+                                            + outputs[-1].eos_logits.mean())
+                                self.assertEqual(len(calls),6)
+                                self.assertEqual([c.shape[1] for c,n in calls],list(range(1,7)))
+                                self.assertTrue(all(c.requires_grad and n.requires_grad
+                                                    for c,n in calls))
+                                self.assertEqual([t for t,_,_ in replay],list(range(1,7)))
+                                self.assertTrue(all(c.dtype == n.dtype == torch.float32
+                                                    for c,n in calls))
+                                self.assertEqual(state.next_index,7)
+                                torch.testing.assert_close(state.centers,
+                                    torch.stack([o.plate.center for o in outputs[:-1]],1))
+                                torch.testing.assert_close(state.normals,
+                                    torch.stack([o.plate.rotation[:,:,2] for o in outputs[:-1]],1))
+                                tracked = [outputs[0].geometry_raw, memory.observation.features,
+                                           memory.structure.features, memory.structure.xyz,
+                                           *calls[0]]
+                                for v in tracked:
+                                    v.retain_grad()
+                                fwd_rng = torch.get_rng_state().clone()
+                                fwd_cuda = (torch.cuda.get_rng_state().clone()
+                                            if device=="cuda" else None)
+                                loss.backward()
+                                if rematerialize:
+                                    self.assertEqual(sorted(t for t,_,_ in replay[6:]),
+                                                     list(range(1,7)))
+                                else:
+                                    self.assertEqual(len(replay),6)
+                            for v in tracked:
+                                self.assertIsNotNone(v.grad)
+                                self.assertTrue(torch.isfinite(v.grad).all().item())
+                            # Relation heads and the history token provide
+                            # different paths from later loss to prior geometry.
+                            self.assertGreater(tracked[0].grad.abs().sum().item(),0.)
+                            self.assertGreater(memory.structure.xyz.grad.abs().sum().item(),0.)
+                            states.append((
+                                tuple((o.geometry_raw.detach().clone(),
+                                       o.eos_logits.detach().clone()) for o in outputs),
+                                tuple(v.grad.clone() for v in tracked),
+                                {name:(p.grad.clone() if p.grad is not None else None)
+                                 for name,p in model.named_parameters()},
+                                (fwd_rng,fwd_cuda,torch.get_rng_state().clone(),
+                                 torch.cuda.get_rng_state().clone() if device=="cuda" else None)))
+                        a,b=states
+                        tol=(dict(rtol=0,atol=0) if device=="cpu" else
+                             dict(rtol=.02 if bf16 else 3e-4,
+                                  atol=2e-5 if bf16 else 5e-6))
+                        for pair_a,pair_b in zip(a[0],b[0]):
+                            for v,w in zip(pair_a,pair_b):
+                                torch.testing.assert_close(v,w,**tol)
+                        for v,w in zip(a[1],b[1]):
+                            torch.testing.assert_close(v,w,**tol)
+                        for name,v in a[2].items():
+                            w=b[2][name]
+                            self.assertEqual(v is None,w is None,name)
+                            if v is not None:
+                                self.assertTrue(torch.isfinite(w).all().item(),name)
+                                torch.testing.assert_close(v,w,**tol,msg=name)
+                        for v,w in zip(a[3],b[3]):
+                            self.assertEqual(v is None,w is None)
+                            if v is not None:
+                                self.assertTrue(torch.equal(v,w))
+                        if frozen:
+                            self.assertTrue(all(p.grad is None for p in model.decoder.parameters()))
+
+    def test_shared_history_relation_checkpoint_skip_paths(self):
+        from rgformer import decoder as implementation
+        from torch.utils.checkpoint import checkpoint
+
+        for enabled in (False,True):
+            cfg=deepcopy(self.cfg["model"])
+            cfg["decoder"]["relation_bias"]["enabled"]=enabled
+            decoder=Decoder(cfg).eval()
+            calls=[]
+            original=implementation.history_relations
+
+            def observe(fn,*args,**kwargs):
+                if fn is original:
+                    calls.append(1)
+                return checkpoint(fn,*args,**kwargs)
+
+            with patch.object(implementation,"checkpoint",observe):
+                # Fixed non-differentiable geometry still permits parameter
+                # gradients in the layer MLPs, but needs no geometry replay.
+                memory=decoder.prepare_memory(banks(cfg))
+                state=decoder.init_decode_state(memory)
+                _,state=decoder(memory,state,None,query_chunk=2,use_checkpoint=True)
+                out,state=decoder(memory,state,synthetic_plates(),query_chunk=2,
+                                  use_checkpoint=True)
+                out.square().mean().backward()
+                self.assertEqual(calls,[])
+                # No checkpoint, either for layers or shared geometry,
+                # in formal inference/no_grad.
+                with (torch.no_grad(),patch.object(implementation,"checkpoint",
+                            side_effect=AssertionError("checkpoint in no_grad"))):
+                    m=decoder.prepare_memory(banks(cfg))
+                    st=decoder.init_decode_state(m)
+                    _,st=decoder(m,st,None,query_chunk=2,use_checkpoint=True)
+                    out,st=decoder(m,st,synthetic_plates(),query_chunk=2,use_checkpoint=True)
+                    self.assertTrue(torch.isfinite(out).all().item())
+                # With live ADD geometry, a disabled relation branch must
+                # not build or checkpoint a relation vector.
+                if not enabled:
+                    raw=torch.randn(2,12,requires_grad=True)
+                    with patch.object(implementation,"history_relations",
+                                      side_effect=AssertionError("disabled relation")):
+                        out,_=decoder(memory,state,parameterize_plate(raw,1e-6),
+                                      query_chunk=2,use_checkpoint=True)
+                    torch.autograd.grad(out.square().mean(),raw)
+
     def test_checkpoint_equivalence(self):
         self._checkpoint_equivalence(freeze_decoder=False)
 

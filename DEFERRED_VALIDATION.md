@@ -1,6 +1,6 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.102 / EC-102。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.103 / EC-103。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
@@ -605,3 +605,9 @@ py -3.11 diagnose.py infer --checkpoint model.pt --input scan.txt --timeout-seco
 - 目标 Windows/Python 3.11/PyTorch 2.10.0 cu128/RTX 50：执行 `tests.dual_memory.TestStructureMemory.test_structure_residual_checkpoint_matches_whole_layer`、`test_structure_checkpoint_budget_fallback_and_no_grad`，及 `tests.dual_memory`、`tests.geometry_convolution`、`tests.incremental_decoder`、`tests.set_supervision`、`tests.training_engine`、`tests.full_workflow`，最终统一 `test_core`。新增整层/分支专项含 CUDA 可用时的设备分支，目前仅 CPU FP32/BF16；真实多分支共享/独立EMA、非整除几何分块、重合连续参考、冻结、空观测与非有限padding、Dropout/RNG、真实 U/观测/特征及全部参数梯度、非重入重放；目标验证同后端数值与梯度、前后向 RNG 和实际学习链路，考虑 CUDA 舍入/非确定性，不要求跨设备逐位一致。既有 EC-99 极端共享梯度累加、FTZ 等待验继续有效。
 - 保留 `train.checkpoint.structure` 原布尔控制。仅当多个几何消费者、完整 FP32 描述/固定平方距离数组满足原262144元素（1MiB）预算时采用独立几何 checkpoint，输出私有不可变 `_PreparedContinuousGeometry` 容器，显式包含同层可微 U 及每分块各尺度张量；各残差checkpoint读取同一容器，不执行缓存写入/清空。重放几何构造重新建立对象。无新增 learned 特征或权重缓存、无 detach，真实梯度沿各消费者汇合；关闭或 no_grad 保持原层内 lazy reuse，超预算/单或无消费者保留原整层 checkpoint。原预算不变且只约束可见几何数组，不是总显存限制。各残差边界及跨checkpoint几何图会额外持有小型输入、RNG及中间状态；需实测释放时机和峰值，不保证每种容量均获益。
 - 目标按 `diagnose.py train` / DESIGN §8.3、§11.2 比较 EC-101 整层和 EC-102 预算内分支重算，测量结构编码、真实参考梯度、CGC及Attention重放、CUDA peak allocated/reserved、完整update及真实板数资源；覆盖超预算回退、原 checkpoint-off 与冻结阶段。当前 CPU 正式64结构/512观测 Token、256通道单层BF16各两独立进程实测峰值RSS中位数531.14→487.52MiB（8.21%）；同一损失及四组输入梯度范数，全梯度有限；小容量整层/分支专项另检查所有梯度。RSS含运行时/分配器/模型，不等于激活字节数或CUDA显存，不是整网完整训练；额外调度和几何持有成本及速度取舍须目标实测。真实数据学习、正常EOS和全部历史待验保留。
+
+## EC-103 · Decoder 共享历史关系独立激活检查点
+
+- 目标 Windows/Python 3.11/PyTorch 2.10.0 cu128/RTX 50：执行 `tests.incremental_decoder.TestIncrementalIntegration.test_shared_history_relation_checkpoint_full_sequence`、`test_shared_history_relation_checkpoint_skip_paths`，及 `tests.incremental_decoder`、`tests.set_supervision`、`tests.training_engine`、`tests.generation`、`tests.fixed_evaluation`、`tests.full_workflow`，最终统一 `test_core`。新增真实7步整网自回归专项含 CUDA 可用时的设备分支，当前仅 CPU FP32/BF16；比较原直接关系构造（各层原checkpoint仍启用）与实际独立关系checkpoint，核对每步原FP32七维完整历史关系与共享一次构造/一次反向重放、补偿投影及范数、BOS/最新板自身关系、完整K/V及原历史缓存、各层关系MLP、较晚损失到早期预测/双记忆/结构参考/全参数的梯度及RNG，含冻结Decoder。另验证关系禁用、BOS、不可微历史、checkpoint-off/no_grad及自主推理不增加关系重算；原 EC-73 历史近抵消和有限梯度专项均保留。目标设备允许同后端舍入差异，不要求跨设备逐位一致。
+- 原 `train.checkpoint.decoder` 控制不变；仅当关系启用、use_checkpoint=True、梯度启用且中心或法向有真实梯度时，独立使用 non-reentrant/preserve_rng_state=True checkpoint 重算原 `history_relations`，显式传递完整历史前缀，不detach、不截断、不改七维公式、缓存布局、独立各层关系MLP、Attention或生成语义。没有新的配置/容量阈值。完整前缀、每步关系结果及各层K/V仍可能随训练图累积，不消除自回归历史的二次级资源项。新增每步checkpoint元数据与实际反向重算成本须计入。
+- 按 `diagnose.py train` / DESIGN §8.3、§11.2 比较原EC-102与EC-103真实默认容量及不同实际板数的 `train.decode`、`train.backward`、整窗时间、CUDA peak allocated/reserved，衡量关系重放/完整训练开销及原checkpoint-off的取舍；当前CPU长前缀专项为真实参数化板产生的中心/法向与原关系函数，不是完整网络生成2048板。32/128/512/1024步的saved_tensors_hooks记录关系构造保存逻辑字节减少80.33%（不含诊断损失、重复存储按调用计）；2048步各两独立进程RSS中位数796.75→594.1875MiB，内含运行时及CPU allocator，原/新诊断损失和输入梯度范数一致。局部反向重算时间显著上升，小序列额外调度成本不一定值得；仅在既有checkpoint选项开启时使用，实际目标显存及整体吞吐待测，不保证净收益或固定百分比。真实学习、正常EOS及全部既有待验保留。

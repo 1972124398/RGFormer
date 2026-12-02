@@ -1,13 +1,13 @@
-RGFormer v4.1.102 / EC-102 · 施工交付核验
+RGFormer v4.1.103 / EC-103 · 施工交付核验
 
-输入包：RGFormer_Construction_101_v4.1.101.zip
-输入 SHA256：d3a9a22ba912b3a087779574d25355835b7ecec5a3007e47c078ee01cf84fc75
-输入 Git HEAD：25dd4a74bd02a93fe761e86bbb92272e093d08ad
-本轮：结构层可微几何独立checkpoint及残差级重算，保留原同层共享、完整梯度、随机顺序及超预算整层回退。
-正式规范与配置不变；工程版本递增为4.1.102。
-实际相关六模块：207项，202通过、5跳过、0失败、0错误（62.658s），含新增2项专项。
-CPU FP32/BF16整层/分支专项输出、全梯度与RNG对照通过。正式64/512 Token、256通道BF16单层独立进程峰值RSS中位数531.14→487.52MiB（8.21%降低），不是CUDA显存或整网性能。
+输入包：RGFormer_Construction_102_v4.1.102.zip
+输入 SHA256：5293fb183c210a3aaf9e7bdf5e546f391c512890ec47f941031f96da64bf2b62
+输入 Git HEAD：76e28145a42e124c83d32f04f6af4fa94aef172c
+本轮：Decoder共享FP32历史关系独立非重入checkpoint；完整前缀、原补偿公式、学习层、全梯度、随机顺序及推理直接路径保持。
+正式规范与配置不变；工程版本递增为4.1.103。
+实际相关六模块：116项，111通过、5跳过、0失败、0错误（51.763s），含新增2项专项。
+CPU真实7步自回归FP32/BF16、冻结/非冻结输出及全梯度、RNG对照一致。实际长前缀关系子图保存逻辑字节减少80.33%；2048步各两独立进程峰值RSS中位数796.75→594.19MiB，反向重算时间显著增加，非整网训练或目标显存。
 Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，无 CUDA。
-实际小容量链路：EC-14 workflow: updates=2 draws=4 K=5 best=False fixed={'timeout': 5} inference=timeout plates=134 JSON_F=0.0
-未重跑全量 test_core；目标Windows/CUDA、可微共享图、真实重算资源、真实数据学习/正常EOS、TensorBoard、第三方PLY及累计待验保留。
+实际小容量链路：EC-14 workflow: updates=2 draws=4 K=5 best=False fixed={'timeout': 5} inference=timeout plates=154 JSON_F=0.0
+未重跑全量 test_core；目标Windows/CUDA、长序列实际资源、真实数据学习/正常EOS、TensorBoard、第三方PLY及累计待验均保留。
 实际功能证据与完整性核验分别见 CONSTRUCTION_REPORT.md、SHA256SUMS.txt。

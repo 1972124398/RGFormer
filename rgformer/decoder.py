@@ -397,7 +397,19 @@ class Decoder(nn.Module):
                 centers = torch.cat((centers, prev_plate.center[:, None, :]), dim=1)
                 normals = torch.cat((normals, prev_plate.rotation[:, None, :, 2]), dim=1)
                 if self.relation_enabled:
-                    relations = history_relations(centers, normals)
+                    # This shared FP32 geometry is built once per forward
+                    # step, outside the independent learned layer reads.
+                    # With decoder checkpointing, rematerialize its
+                    # internal dot/norm/abs state on backward as well.
+                    # Keep the original live prefixes and relation output;
+                    # neither history nor the shared gradient is detached.
+                    if (use_checkpoint and torch.is_grad_enabled()
+                            and (centers.requires_grad or normals.requires_grad)):
+                        relations = checkpoint(
+                            history_relations, centers, normals,
+                            use_reentrant=False, preserve_rng_state=True)
+                    else:
+                        relations = history_relations(centers, normals)
         x = (token + sinusoidal_position(index, self.dim, token)).unsqueeze(1)
         query_mask = torch.ones((b, 1), dtype=torch.bool, device=x.device)
         updated = []

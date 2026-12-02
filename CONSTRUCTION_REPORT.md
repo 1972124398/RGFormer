@@ -1,6 +1,56 @@
-# RGFormer 施工证据 · v4.1.102 / EC-102
+# RGFormer 施工证据 · v4.1.103 / EC-103
 
-本文件是当前有效施工证据与关键历史实测的集中记录，不是从 EC-01 开始逐轮累加的完整日志。原始 EC-91 ZIP 保存完整 91 轮施工报告及旧 Git 历史。EC-102 实际生产优化及其验证如下；v4.1.91 恢复基线全量回归与旧轮次关键实测作为历史证据。
+本文件是当前有效施工证据与关键历史实测的集中记录，不是从 EC-01 开始逐轮累加的完整日志。原始 EC-91 ZIP 保存完整 91 轮施工报告及旧 Git 历史。EC-103 实际生产优化及其验证如下；v4.1.91 恢复基线全量回归与旧轮次关键实测作为历史证据。
+
+## EC-103 · Decoder 共享历史关系独立激活检查点
+
+输入包 `RGFormer_Construction_102_v4.1.102.zip`，SHA256 `5293fb183c210a3aaf9e7bdf5e546f391c512890ec47f941031f96da64bf2b62`，Git HEAD `76e28145a42e124c83d32f04f6af4fa94aef172c`。依据 DESIGN §4.2、§4.4、§8.3、§11.2 的历史关系、完整增量前缀、全可微计算及检查点资源规则。正式技术、数据、整体施工方案、YAML、网络参数、损失及训练/生成规则保持不变。
+
+**实际生产问题与整改。** 原 Decoder.forward 在每个非BOS位置追加真实中心/法向历史，执行原 FP32 `history_relations`，再进入各学习层的 checkpoint。关系函数的可微 dot/norm/abs 状态在层checkpoint之外保存，随完整前缀长度累积。EC-103 只修改 `rgformer/decoder.py` 中这一调用：关系启用、原 `use_checkpoint` 为真、梯度启用且中心或法向需要梯度时，使用 `checkpoint(history_relations, centers, normals, use_reentrant=False, preserve_rng_state=True)`；否则保持原直接路径。显式传入两份完整历史，仍在各学习层外构造共享七维关系一次；反向需要时独立重算其内部张量。保留原补偿 FP32 点积、范数VJP、绝对值、几何方向、关系顺序、BOS专用偏置及各层独立关系MLP。原可微历史、真实预测板、双记忆、函数式K/V追加、因果卷积缓存及完整自回归梯度均不detach；不做截断、近似或原位写入。BOS、关系禁用、不可微历史、checkpoint-off/no_grad及正式推理保持原行为，不新增阈值、容量限制或配置项。关系输出和历史前缀仍须保留，各层历史K/V亦不变；不是消除所有二次增长的历史资源。该优化为现有激活重算模式内的内存/时间取舍，短序列额外 checkpoint 元数据及调度可能无净内存收益。
+
+**实际长前缀子图资源证据。** CPU两线程，seed=10301，按原 `parameterize_plate` 从真实FP32 raw 构造32/128/512/1024块板，以其中心及法向为可微叶张量，按真实前缀函数式cat逐步追加，对原生产 `history_relations` 直接计算及独立非重入checkpoint进行实际对照。这里两条路径使用完全相同的函数（EC-103未改该函数），只改变生产调用的重算边界；使用所有关系输出的平方均值诊断目标并执行中心/法向反向，不是新增正式损失。`saved_tensors_hooks` 仅记录关系前向保存调用逻辑字节（numel×element_size；可能重复存储，不含后续诊断损失），不是唯一存储或实际峰值。四种规模原/新损失和两类完整输入梯度精确一致。
+
+| 前缀步数 | 保存调用原→新 | 原逻辑字节 | 新逻辑字节 | 前向ms原→新 | 反向ms原→新 |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 | 288→96 | 64416 | 12672 | 13.628→765.969 | 9.320→29.158 |
+| 128 | 1152→384 | 1007232 | 198144 | 73.732→86.566 | 41.159→117.657 |
+| 512 | 4608→1536 | 16022016 | 3151872 | 378.221→376.902 | 201.119→564.645 |
+| 1024 | 9216→3072 | 64025600 | 12595200 | 966.019→966.085 | 472.637→1387.073 |
+
+1024步逻辑字节64025600→12595200，减少80.33%；其它测试规模比例一致。32步的首次checkpoint运行包含运行时冷启动，计时仅用于展示重算取舍而非稳定性能基准。
+
+另使用 seed=10302、2048步完整前缀，同一生产函数及真实前后向，在两个版本各两个独立进程（old/new/new/old）实际测量 Linux `resource.getrusage(RUSAGE_SELF).ru_maxrss`。两种模式均提前初始化checkpoint运行时；前向RSS含诊断目标。前后向不包含整个网络、关系MLP/Attention或真实整网训练；部分运行与小容量专项同时执行，耗时受CPU竞争影响。
+
+| 版本 | 前向前峰值 KiB | 前向后峰值 KiB | 前后向总峰值 KiB | 前向ms | 反向ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| old | 329856 | 743808 | 816000 | 2380.097 | 1039.683 |
+| new | 330624 | 535808 | 608512 | 2995.180 | 3313.748 |
+| new | 330368 | 535680 | 608384 | 2901.557 | 3551.045 |
+| old | 330240 | 743552 | 815744 | 2590.666 | 1266.013 |
+
+峰值RSS中位数 796.75000→594.18750 MiB，降低 25.42%，减少 202.56 MiB。四次诊断损失均 2.326948404312134，中心/法向梯度L2均 [0.06560830771923065, 0.04322420433163643]，所有实际输入梯度有限。反向时间中位数约 1152.848→3432.397ms，有明确额外重算成本；不是完整训练变慢倍数。RSS包含运行时、分配器和其它进程内状态，不等于GPU峰值；2048步是实际关系子图扩展负载而非2048板整网学习。实际整网及目标CUDA净收益未知。
+
+**功能专项。** 新增 `test_shared_history_relation_checkpoint_full_sequence`：真实 RGFormer 小容量七步完整自回归（B=2），各层与编码原checkpoint均开启，仅通过实际调用边界直接/重算历史关系比较旧行为与新行为。FP32/BF16、冻结Decoder或训练Decoder、真实早期预测反馈、两记忆、Dropout/RNG及完整上游。观察每个非BOS位置只构造一次共享关系和新路径反向各一次重放，输入为真实FP32可微中心/法向前缀；核对每步原始几何/EOS、最终中心/法向历史、仅末步损失对早期raw、双记忆/结构参考、首个历史前缀及所有参数的梯度/None，CPU两精度及冻结场景精确一致，前后向CPU RNG一致。CUDA可用时包含设备分支，目前未执行。新增 `test_shared_history_relation_checkpoint_skip_paths`：真实不可微历史仍训练学习层但不重算关系、禁用关系时真实可微板也不构造关系、no_grad不建立checkpoint；BOS原语义保持。两项实际通过（9.210s）。保留原近抵消历史法向投影、真实关系偏置VJP、D4历史编码、因果卷积、固定KV及完整跨步梯度专项。
+
+**实际相关功能回归。** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，CUDA available=False。
+
+```text
+python -m unittest -v tests.incremental_decoder tests.set_supervision tests.training_engine tests.generation tests.fixed_evaluation tests.full_workflow
+Ran 116 tests in 51.763s
+OK (skipped=5)
+EC-14 workflow: updates=2 draws=4 K=5 best=False fixed={'timeout': 5} inference=timeout plates=154 JSON_F=0.0
+```
+
+相关六模块116项（111通过、5跳过、0失败、0错误），含新增2项专项。未重跑全量 test_core。实际跳过项：
+- test_cuda_bf16 (tests.incremental_decoder.TestIncrementalIntegration.test_cuda_bf16) ... skipped 'target CUDA BF16 device unavailable'
+- test_cuda_bf16_checkpoint (tests.set_supervision.TestRealSampleSupervision.test_cuda_bf16_checkpoint) ... skipped 'target CUDA BF16 device unavailable'
+- test_cuda_bf16_real_update (tests.training_engine.TestTrainingEngine.test_cuda_bf16_real_update) ... skipped 'target CUDA BF16 device unavailable'
+- test_cuda_bf16 (tests.generation.TestRealGeneration.test_cuda_bf16) ... skipped 'target CUDA BF16 device unavailable'
+- test_cuda_real_formal_training (tests.fixed_evaluation.TestFormalTrainingIntegration.test_cuda_real_formal_training) ... skipped 'target CUDA BF16 device unavailable'
+
+小容量真实工作流2次update、4次draw、固定评价K=5均timeout，独立推理timeout、已ADD154块、无best、JSON F=0。只表示实际链路执行，不证明正常EOS或真实学习，ADD数受墙钟保护影响并非板数上限。宿主 spreadsheet runtime 启动警告未影响实际unittest退出码，不是项目依赖。
+
+**边界。** 本轮无新增模型算法；保留所有正式数学、参数、精度及既有优化。目标CUDA实际重算开销、共享关系图生命周期、FP32补偿/舍入、完整长序列梯度及真实默认容量训练资源/吞吐须统一实测。检查点开启时以内存优先，短序列可能得不偿失；不能把局部80.33%逻辑字节或25.42%RSS下降视作整网显存节省，或声称推理/训练加速。真实数据学习、正常EOS及全部历史待验继续保留在 DEFERRED_VALIDATION.md。后续EC以明确生产问题及实机验收证据驱动。
 
 ## EC-102 · 结构层可微几何独立检查点及残差级重算
 
