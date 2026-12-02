@@ -63,26 +63,16 @@ def sum_words(high, low):
     return high.squeeze(-1), low.squeeze(-1)
 
 
-@torch.no_grad()
-def _exact_six_product_sum(left: torch.Tensor, right: torch.Tensor) -> torch.Tensor:
-    """Round a finite, stored-FP32 dot of at most six terms exactly once.
+def _accumulate_fp32_products(digits: torch.Tensor, left: torch.Tensor,
+                              right: torch.Tensor) -> None:
+    """Add one bounded block of finite stored-FP32 products to signed limbs.
 
-    Internal exceptional-path helper. Inputs are equal-shaped contiguous
-    rows [R,T], 1 <= T <= 6, on one device, with finite FP32 entries.
-    Use integer significands only for the rounding calculation; no FP64
-    device operations, CPU geometry conversion, or differentiable state.
-
-    A finite FP32 value is signed M * 2**(E-150), with E=1 for a
-    subnormal and E in [1,254] otherwise. Each exact product is therefore
-    a signed <=48-bit integer in units of 2**-298, shifted by E_a+E_b-2.
-    Six such products fit in 19 radix-2**30 limbs (570 bits). Splitting
-    each shifted product into at most three radix digits bounds every
-    scatter sum by 6*(2**30-1), well within signed int64.
+    The accumulator uses radix 2**30 in units of 2**-298. Inputs have
+    shape [R,T]. Each product occupies at most three adjacent digits.
+    The caller bounds T and propagates carries between successive blocks.
     """
     radix_bits = 30
-    radix = 1 << radix_bits
-    mask = radix - 1
-    count = 19
+    mask = (1 << radix_bits) - 1
 
     def unpack(x):
         bits = x.contiguous().view(torch.int32).to(torch.int64)
@@ -98,17 +88,40 @@ def _exact_six_product_sum(left: torch.Tensor, right: torch.Tensor) -> torch.Ten
     offset = shift % radix_bits
     lo = (product & mask) << offset
     hi = (product >> radix_bits) << offset
-    # The low and high parts in the middle digit occupy disjoint bits.
     d0 = lo & mask
     d1 = (lo >> radix_bits) | (hi & mask)
     d2 = hi >> radix_bits
     sign = torch.where(sa ^ sb, -1, 1)
-    digits = torch.zeros((left.shape[0], count), dtype=torch.int64, device=left.device)
     digits.scatter_add_(1, torch.cat((index, index + 1, index + 2), dim=-1),
                         torch.cat((d0 * sign, d1 * sign, d2 * sign), dim=-1))
 
-    return _round_fp32_radix(digits, -298)
 
+def _carry_product_digits(digits: torch.Tensor) -> None:
+    """Bound the lower digits between blocks, keeping the top limb signed.
+
+    Dropping the last signed carry would turn a negative partial sum into
+    a large positive integer. Keep that sign until the shared final round.
+    """
+    for i in range(digits.shape[-1] - 1):
+        limb = digits[:, i]
+        carry = limb >> 30
+        limb.bitwise_and_((1 << 30) - 1)
+        digits[:, i + 1].add_(carry)
+
+
+@torch.no_grad()
+def _exact_six_product_sum(left: torch.Tensor, right: torch.Tensor) -> torch.Tensor:
+    """Round a finite, stored-FP32 dot of at most six terms exactly once.
+
+    Internal exceptional-path helper. Inputs are equal-shaped contiguous
+    rows [R,T], 1 <= T <= 6, on one device, with finite FP32 entries.
+    Use integer significands only; no FP64 device operations or transfers.
+    Six products fit in 19 radix-2**30 limbs (570 bits), including the
+    adjacent rounding digit. The original small-dot workspace is unchanged.
+    """
+    digits = torch.zeros((left.shape[0], 19), dtype=torch.int64, device=left.device)
+    _accumulate_fp32_products(digits, left, right)
+    return _round_fp32_radix(digits, -298)
 
 
 @torch.no_grad()

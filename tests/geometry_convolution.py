@@ -4859,10 +4859,9 @@ class TestComponents(unittest.TestCase):
                                                      create_graph=True)
                     expected = torch.tensor([[[2.**-25, -2.**-25, 0., 15., 0.]]],
                                             device=device)
-                    # The last row exceeds the compensation exponent span;
-                    # preserve the original reduction rather than claiming
-                    # exact arbitrary-span arithmetic.
-                    expected[..., -1] = (stored[-1] * upstream.detach()[0, 0]).sum()
+                    # The last row exceeds the old two-word exponent span.
+                    # Its selected stored-product dot is now rounded once.
+                    expected[..., -1] = 2.**-100
                     torch.testing.assert_close(dw, expected, atol=0., rtol=0.)
                     torch.testing.assert_close(dm, weights[..., None] * upstream[..., None, :],
                                                atol=0., rtol=0.)
@@ -4883,6 +4882,130 @@ class TestComponents(unittest.TestCase):
                                                    p_bad, bad_g)
                     self.assertTrue(torch.isnan(bad_dw[0, 0]))
                     self.assertEqual(bad_dw[0, 1].item(), 5.)
+
+    def test_selected_weighted_reduction_wide_span_streamed_exact(self):
+        """Stored-product sums survive wide cancellation, ties and true overflow."""
+        from torch.utils.checkpoint import checkpoint
+        from rgformer.components import _repair_selected_product_sum
+
+        def bits(a, b):
+            return _product_reference_bits(sum(
+                Fraction.from_float(float(x)) * Fraction.from_float(float(y))
+                for x, y in zip(a, b)))
+
+        # The largest finite products cancel with a tiny residue well
+        # outside the old common-unit span; sticky bits decide a midpoint.
+        f = torch.finfo(torch.float32).max
+        rows = torch.tensor([
+            [2.**120, 2.**-100, -2.**120, 0., 0., 0., 0., 0., 0.],
+            [-2.**120, -2.**-100, 2.**120, 0., 0., 0., 0., 0., 0.],
+            [2.**100, 1., 2.**-24, 2.**-100, -2.**100, 0., 0., 0., 0.],
+            [-2.**100, -1., -2.**-24, -2.**-100, 2.**100, 0., 0., 0., 0.],
+            [f, -f, 2.**-146, 0., 0., 0., 0., 0., 0.],
+            [1., 2., 3., 4., 5., 6., 7., 8., 0.],
+        ])
+        weights = torch.tensor([.125]*8+[0.])
+        expected = torch.tensor([bits(weights, row) for row in rows],
+                                dtype=torch.int32)
+        # Transposed/grouped broadcast, odd width, both carry signs,
+        # and a work budget smaller than a single legal reduction axis.
+        for bf16 in (False, True):
+            for budget in (3, 17, 65536):
+                with self.subTest(bf16=bf16,budget=budget):
+                    bank = rows[None,None].expand(2,2,-1,-1).transpose(-2,-1)
+                    bank = bank.clone().requires_grad_()
+                    w = weights[None,None].expand(2,1,-1).clone().requires_grad_()
+                    with patch("rgformer.components._WEIGHTED_REPAIR_ITEMS",budget):
+                        with torch.autocast("cpu",dtype=torch.bfloat16,enabled=bf16):
+                            out = checkpoint(_weighted_message_sum,w,bank,
+                                             use_reentrant=False)
+                        self.assertTrue(torch.equal(out.view(torch.int32),
+                                                    expected.expand_as(out)))
+                        with torch.no_grad():
+                            self.assertTrue(torch.equal(_weighted_message_sum(w,bank),
+                                                        out))
+                        # Bilinear feature VJP and its broadcast reduction.
+                        g = torch.full_like(out,.25)
+                        dm, = torch.autograd.grad(out,bank,g)
+                        torch.testing.assert_close(dm,g.unsqueeze(-2)*w.unsqueeze(-1),
+                                                   atol=0.,rtol=0.)
+
+        upstream = torch.tensor([2.**120,2.**120,1.,1.,1.,1.,1.],
+                                requires_grad=True)
+        m = torch.tensor([[2.**120,-2.**120,2.**-100,0.,0.,0.,0.],
+                          [-2.**120,2.**120,-2.**-100,0.,0.,0.,0.],
+                          [2.**120,2.**120,0.,0.,0.,0.,0.],
+                          [-2.**120,-2.**120,0.,0.,0.,0.,0.],
+                          [0.,0.,1.,2.,3.,4.,5.],
+                          [0.,0.,float("inf"),0.,0.,0.,0.]],
+                         requires_grad=True)
+        w = torch.zeros(len(m),requires_grad=True)
+        with patch("rgformer.components._WEIGHTED_REPAIR_ITEMS",3):
+            dw, = torch.autograd.grad(_weighted_message_sum(w,m),w,upstream,
+                                      create_graph=True)
+        expected = torch.tensor([bits(upstream.detach(),row.detach()) for row in m[:5]],
+                                dtype=torch.int32)
+        self.assertTrue(torch.equal(dw[:5].view(torch.int32),expected))
+        self.assertTrue(torch.isposinf(dw[5]))
+        # Use a finite bank for the bilinear higher-order derivative.
+        # Genuine nonfinite rows retain native nonfinite propagation.
+        finite_bank = m[:5].detach().clone().requires_grad_()
+        wf = torch.zeros(len(finite_bank),requires_grad=True)
+        with patch("rgformer.components._WEIGHTED_REPAIR_ITEMS",3):
+            dwf, = torch.autograd.grad(_weighted_message_sum(wf,finite_bank),wf,
+                                       upstream,create_graph=True)
+        dg, db = torch.autograd.grad(dwf[0],(upstream,finite_bank))
+        torch.testing.assert_close(dg,finite_bank[0],rtol=0.,atol=0.)
+        torch.testing.assert_close(db[0],upstream,rtol=0.,atol=0.)
+        self.assertEqual(db[1:].count_nonzero().item(),0)
+
+        # Local correction's JVP follows its native differentiable dot.
+        a = torch.tensor([[1.,2.**-100,-1.]])
+        b = torch.ones_like(a)
+        with torch.autograd.forward_ad.dual_level():
+            dual = torch.autograd.forward_ad.make_dual(a,torch.ones_like(a))
+            out = _repair_selected_product_sum((dual*b).sum(-1),
+                                               torch.tensor([True]),dual,b)
+            primal, tangent = torch.autograd.forward_ad.unpack_dual(out)
+        self.assertEqual(primal.item(),2.**-100)
+        self.assertEqual(tangent.item(),3.)
+
+    def test_cgc_wide_span_residual_reaches_real_output_and_dynamic_weight(self):
+        """The same exact signed contraction is needed in the softmax VJP."""
+        from torch.utils.checkpoint import checkpoint
+        cfg = gc_config(bottleneck_dim=2,kernel_hidden_dims=[],
+                        position_hidden_dims=[],weight_hidden_dims=[],
+                        scale_gate_hidden_dims=[],activation="identity",dropout=0.)
+        for bf16 in (False,True):
+            for sign in (1.,-1.):
+                for chunk,replay in ((1,False),(3,True)):
+                    with self.subTest(bf16=bf16,sign=sign,chunk=chunk,replay=replay):
+                        net = ContinuousGeometryConvolution(2,1,[1.],cfg,[]).eval()
+                        with torch.no_grad():
+                            for p in net.parameters():
+                                p.zero_()
+                            net.source.weight.copy_(torch.eye(2))
+                            net.scales[0].kernel.last.bias[0] = 20.
+                            net.out.weight[0,2] = 1.
+                        x = torch.zeros(1,2,8,2)
+                        x[0,:,:4,0] = sign*torch.tensor([0.,1.,2.**-100,-1.])
+                        x[0,:,4,1] = 1.
+                        x.requires_grad_()
+                        u = torch.zeros(1,8,3,requires_grad=True)
+                        def compute(f,r):
+                            return net(f,ContinuousGeometry(r),message_chunk=chunk)
+                        with torch.autocast("cpu",dtype=torch.bfloat16,enabled=bf16):
+                            out = (checkpoint(compute,x,u,use_reentrant=False)
+                                   if replay else compute(x,u))
+                        out[0,:,0,0].float().sum().backward()
+                        self.assertEqual(out[0,0,0,0].item(),sign*2.**-103)
+                        self.assertEqual(
+                            net.scales[0].weight.mlp.first.weight.grad[0,3].item(),
+                            -sign*2.**-105)
+                        self.assertTrue(torch.isfinite(x.grad).all())
+                        self.assertTrue(torch.isfinite(u.grad).all())
+                        self.assertTrue(all(p.grad is None or torch.isfinite(p.grad).all()
+                                            for p in net.parameters()))
 
     def test_weighted_message_sum_cancelling_product_and_reduction_tails(self):
         # Exact independent double products of the stored FP32 operands.
@@ -4937,15 +5060,15 @@ class TestComponents(unittest.TestCase):
                     d2, = torch.autograd.grad(dm.sum(), weights)
                     torch.testing.assert_close(d2, g.sum(-1, keepdim=True).expand_as(weights),
                                                atol=0., rtol=0.)
-                    # Retain the ordinary path for true nonfinite products
-                    # and rows outside the conservative exponent-spread limit.
+                    # Real nonfinite products keep their native result.
+                    # Finite wide-spread cancellation now retains the tail.
                     bad = torch.tensor([[float("inf")], [1.]], device=device)
                     self.assertTrue(torch.isnan(_weighted_message_sum(
                         torch.tensor([0., 1.], device=device), bad)).all())
                     wide_p = torch.full((3,), .25, device=device)
                     wide_m = torch.tensor([[1.], [2.**-100], [-1.]], device=device)
                     torch.testing.assert_close(_weighted_message_sum(wide_p, wide_m),
-                                               (wide_p[:, None] * wide_m).sum(-2),
+                                               torch.tensor([2.**-102], device=device),
                                                atol=0., rtol=0.)
 
     def test_weighted_message_sum_tiny_products_and_bilinear_vjp(self):
@@ -6302,8 +6425,8 @@ class TestComponents(unittest.TestCase):
             self.assertEqual(dx[~valid].count_nonzero().item(), 0)
             self.assertTrue(torch.isfinite(dx).all())
 
-            # Exponent-spread fallback must preserve the original path
-            # (the selected candidate is outside the compensation domain).
+            # A selected centered dot outside the old two-word exponent
+            # span now preserves the actual stored-product residual.
             import rgformer.components as components
             p = torch.full((1, 4), .25, device=d)
             g = torch.tensor([[0., 1., 2.**-110, -1.]], device=d)
@@ -6311,7 +6434,8 @@ class TestComponents(unittest.TestCase):
             restored = components._repair_softmax_dot_cancellation(
                 p, g, torch.zeros_like(ordinary), ordinary,
                 torch.ones_like(ordinary, dtype=torch.bool), -1)
-            torch.testing.assert_close(restored, ordinary, atol=0., rtol=0.)
+            torch.testing.assert_close(restored, torch.full_like(ordinary,2.**-112),
+                                       atol=0.,rtol=0.)
 
     def test_fp32_softmax_final_residual_retains_near_mean_gradient(self):
         # EC-87 repairs a near-zero dot; here the dot itself is ordinary

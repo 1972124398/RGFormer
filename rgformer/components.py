@@ -12,7 +12,9 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from ._fp32_words import _mantissa_product_parts, _two_sum, add_words, sum_words
+from ._fp32_words import (_mantissa_product_parts, _two_sum, add_words, sum_words,
+                          _accumulate_fp32_products, _carry_product_digits,
+                          _round_fp32_radix)
 
 
 def fp32(x: torch.Tensor):
@@ -595,82 +597,82 @@ def _compensated_product_words(left, right):
     return high, low, common.squeeze(-1), safe
 
 
-def _compensated_product_sum(left, right):
-    """Selected finite dots in common binary units; return value and safety.
+class _SelectedProductReduction(torch.autograd.Function):
+    """Exact selected dot values, with the original analytic expression's AD.
 
-    Both item-axis and channel-axis contractions use these same words.
-    Inputs are the stored FP32 operands, with the reduction axis last.
-    The caller owns candidate selection and the fallback for unsafe spans.
+    All factor banks are detached stored FP32 values. They broadcast as
+    views to [*ordinary.shape, K]; each pair contributes one signed dot.
+    Select only exceptional output lanes and gather their terms in bounded
+    blocks. Real nonfinite factors retain the native result, including
+    zero times infinity. A true finite-input overflow remains signed Inf.
     """
-    high, low, common, safe = _compensated_product_words(left, right)
-    outer = common.clamp(-126, 126)
-    recovered = torch.ldexp(torch.ldexp(high + low, common - outer), outer)
-    return recovered, safe & torch.isfinite(recovered)
-
-
-def _compensated_centered_dot(probabilities, upstream, anchor):
-    """Recover sum(p * (g - a)) without rounding away the subtraction tail.
-
-    The candidate selector has excluded nonfinite and overflowing centered
-    differences. TwoSum retains the low word of each stored g - a. Treat
-    both words as products in the same binary units, so their cancellation
-    with one another survives until the final rounding. Unsafe exponent
-    spans (or any nonfinite intermediate) fall back to the original dot.
-    """
-    high, low = _two_sum(upstream, -anchor)
-    return _compensated_product_sum(
-        torch.cat((probabilities, probabilities), dim=-1),
-        torch.cat((high, low), dim=-1))
-
-
-class _CompensatedCenteredDot(torch.autograd.Function):
-    """Centered dot with its analytic VJP for differentiable backward."""
 
     @staticmethod
-    def forward(ctx, probabilities, upstream, anchor, ordinary):
-        recovered, safe = _compensated_centered_dot(probabilities, upstream, anchor)
-        ctx.save_for_backward(probabilities, upstream, anchor, safe)
-        return torch.where(safe, recovered, ordinary)
+    def forward(ctx, ordinary, indices, *factors):
+        ctx.factor_count = len(factors)
+        repaired = ordinary.clone()
+        width = max(x.shape[-1] for x in factors)
+        banks = tuple(x.expand(*ordinary.shape, width) for x in factors)
+        row_chunk = max(1, _WEIGHTED_REPAIR_ITEMS // width)
+        for start in range(0, indices.numel(), row_chunk):
+            ix = torch.unravel_index(indices[start:start + row_chunk], ordinary.shape)
+            rows = ix[0].numel()
+            term_chunk = max(1, _WEIGHTED_REPAIR_ITEMS // rows)
+            # A finite product occupies at most 554 bits in 2**-298
+            # units. Even two dots of a tensor's maximum signed-int64
+            # axis length fit in 21 limbs, with an adjacent rounding digit.
+            digits = torch.zeros((rows, 21), dtype=torch.int64, device=ordinary.device)
+            finite = torch.ones(rows, dtype=torch.bool, device=ordinary.device)
+            first = True
+            for left, right in zip(banks[::2], banks[1::2]):
+                for k in range(0, width, term_chunk):
+                    if not first:
+                        _carry_product_digits(digits)
+                    first = False
+                    at = ix + (slice(k, min(k + term_chunk, width)),)
+                    a, b = left[at], right[at]
+                    good = torch.isfinite(a) & torch.isfinite(b)
+                    finite &= good.all(-1)
+                    # Never decode the exponent bits of real NaN/Inf.
+                    # The affected output lane retains its native value.
+                    _accumulate_fp32_products(digits, a.masked_fill(~good, 0.),
+                                               b.masked_fill(~good, 0.))
+            value = _round_fp32_radix(digits, -298)
+            repaired[ix] = torch.where(finite, value, ordinary[ix])
+        return repaired
 
     @staticmethod
     def backward(ctx, grad_output):
-        p, g, anchor, safe = ctx.saved_tensors
-        with fp32(p):
-            factor = grad_output.masked_fill(~safe, 0.).unsqueeze(-1)
-            weighted = factor * p
-            return (factor * (g - anchor), weighted,
-                    -weighted.sum(dim=-1, keepdim=True),
-                    grad_output.masked_fill(safe, 0.))
+        return (grad_output, None, *(None,) * ctx.factor_count)
+
+    @staticmethod
+    def jvp(ctx, dordinary, _indices, *dfactors):
+        return dordinary
+
+
+def _repair_selected_product_sum(ordinary, candidates, *factors):
+    """One final rounding for selected signed reductions, native graph AD."""
+    with torch.no_grad():
+        indices = candidates.detach().reshape(-1).nonzero(as_tuple=True)[0]
+    if indices.numel() == 0:
+        return ordinary
+    return _SelectedProductReduction.apply(
+        ordinary, indices, *(x.detach() for x in factors))
 
 
 def _repair_softmax_dot_cancellation(p, g, anchor, dot, candidates, dim):
-    """Recompute only candidate softmax rows in bounded FP32 working blocks.
+    """Recover the centered dot from stored p*g and -p*a, without loss of
+    an upstream subtraction low word or a small signed product residual.
 
-    Keep a singleton reduction axis in the index bank: even a one-dimensional
-    softmax has a one-dimensional candidate mask. Moving the axis and adding
-    an item dimension are views, including for non-contiguous upstreams.
+    The native centered dot still supplies its analytic derivative.
+    Keep the singleton output axis for rank-one and nonfinal-axis softmax.
     """
-    ids = candidates.movedim(dim, -1).nonzero(as_tuple=True)
-    if ids[-1].numel() == 0:
-        return dot
-    p = p.movedim(dim, -1).unsqueeze(-2)
-    g = g.movedim(dim, -1).unsqueeze(-2)
-    anchor = anchor.movedim(dim, -1)
-    original = dot.movedim(dim, -1)
-    result = original.clone()
-    # Two words per input term. At least one entire softmax row is needed.
-    chunk = max(1, _WEIGHTED_REPAIR_ITEMS // (2 * p.shape[-1]))
-    differentiable = torch.is_grad_enabled()
-    for start in range(0, ids[-1].numel(), chunk):
-        index = tuple(i[start:start+chunk] for i in ids)
-        pr, gr, ar = p[index], g[index], anchor[index].unsqueeze(-1)
-        ordinary = original[index]
-        if differentiable and (pr.requires_grad or gr.requires_grad or ar.requires_grad):
-            repaired = _CompensatedCenteredDot.apply(pr, gr, ar, ordinary)
-        else:
-            recovered, safe = _compensated_centered_dot(pr, gr, ar)
-            repaired = torch.where(safe, recovered, ordinary)
-        result[index] = repaired
+    pr = p.movedim(dim, -1).unsqueeze(-2)
+    gr = g.movedim(dim, -1).unsqueeze(-2)
+    ar = anchor.movedim(dim, -1).unsqueeze(-1)
+    result = _repair_selected_product_sum(
+        dot.movedim(dim, -1), candidates.movedim(dim, -1),
+        pr, gr, pr, -ar)
     return result.movedim(-1, dim)
 
 
@@ -755,42 +757,14 @@ def _repair_softmax_residual(p, g, anchor, ordinary, candidates, dim):
     return result.squeeze(-2).movedim(-1, dim)
 
 
-def _repair_weighted_cancellation(weights, messages, result, candidates):
-    """Recompute selected signed sums from the actual stored operands.
-
-    A rounded product can lose its tail before a positive and a negative
-    term cancel. Even exact FP32 products can lose a small intervening
-    term during their reduction. Work in a common binary unit per output
-    channel, keep the TwoProduct tail, and reduce both words together.
-    No full copy of a (possibly transposed) feature bank is needed.
-    """
-    ids = candidates.nonzero(as_tuple=True)
-    if ids[-1].numel() == 0:
-        return result
-
-    # Broadcasting creates views, including for shared group weights.
-    # Move the item axis last so advanced indexing gathers just [R,K]
-    # candidate terms, regardless of the original tensor strides.
-    k = messages.shape[-2]
-    bank = messages.transpose(-2, -1)
-    chunk = max(1, _WEIGHTED_REPAIR_ITEMS // k)
-    for start in range(0, ids[-1].numel(), chunk):
-        index = tuple(x[start:start+chunk] for x in ids)
-        m = bank[index]
-        w = weights[index[:-1]] if index[:-1] else weights.expand_as(m)
-        recovered, safe = _compensated_product_sum(w, m)
-        result[index] = torch.where(safe, recovered, result[index])
-    return result
-
-
 def _weighted_sum_forward(weights: torch.Tensor, messages: torch.Tensor):
     """Reduce stored FP32 normalized weights times features over the item axis.
 
     Keep ordinary products on normal-scale channels. If all products of a
     channel are tiny (possibly already rounded to zero), carry that channel
     in exact binary units until after the item reduction. For finite normal
-    mixed-sign near-cancellation, repair product and addition tails on
-    compact candidate channels. Weights are nonnegative, bounded by one;
+    mixed-sign near-cancellation or wide absolute sums, repair selected
+    channels from their stored factors with one exact integer reduction. Weights are nonnegative, bounded by one;
     their sum need not be one (GC epsilon mass and fully masked rows).
     """
     p = weights.unsqueeze(-1)
@@ -809,110 +783,18 @@ def _weighted_sum_forward(weights: torch.Tensor, messages: torch.Tensor):
     result = torch.where(tiny.squeeze(-2), total * (2. ** -24), total)
     if absolute_sum is None:
         return result
-    # Preserve the original tiny path and true nonfinite products. The
-    # finite absolute-sum band selects work, not a tolerance on outputs.
-    candidate = (~tiny.squeeze(-2) & (absolute_sum > 0)
-                 & torch.isfinite(absolute_sum) & torch.isfinite(total)
-                 & (total.abs() <= absolute_sum * (32 * torch.finfo(torch.float32).eps)))
-    weights = weights.expand(products.shape[:-1])
-    messages = messages.expand(products.shape)
+    # An overflowing absolute sum can hide a finite signed contraction.
+    # The selected helper checks the actual stored factors; it never
+    # sanitizes real nonfinite inputs. Ordinary and all-tiny lanes keep
+    # their original arithmetic.
+    candidate = (~tiny.squeeze(-2) &
+                 (~torch.isfinite(absolute_sum) |
+                  ((absolute_sum > 0) & torch.isfinite(total) &
+                   (total.abs() <= absolute_sum * (32 * torch.finfo(torch.float32).eps)))))
     del products, scaled, total, absolute_sum
-    return _repair_weighted_cancellation(weights, messages, result, candidate)
-
-
-def _wide_weight_dot(upstream: torch.Tensor, messages: torch.Tensor,
-                     ordinary: torch.Tensor) -> torch.Tensor:
-    """Recover finite channel dots whose FP32 product or sum overflowed.
-
-    Use the exponent of the largest *actual nonzero product* in each
-    affected item, not the separate maxima of g and m (which can belong
-    to different channels). Keep enough headroom for the full channel
-    reduction, then restore the original binary units. No new clipping,
-    tolerance, FP64 feature tensor or host/device synchronization.
-
-    This is range protection, not exact summation of arbitrary severely
-    cancelling products. Nonfinite operands retain the original result.
-    """
-    wide = (~torch.isfinite(ordinary)
-            & torch.isfinite(upstream).all(dim=-1)
-            & torch.isfinite(messages).all(dim=-1))
-    active = wide.any(dim=-1, keepdim=True).unsqueeze(-1)
-    # Use finite neutral values outside the selected rows. The upstream
-    # is shared over items, so its decomposition stays singleton-sized.
-    gm, ge = torch.frexp(upstream.masked_fill(~active, 0.))
-    mm, me = torch.frexp(messages.masked_fill(~wide.unsqueeze(-1), 0.))
-    exponent = ge + me
-    # Zero products must not select the common exponent. For C terms
-    # with mantissas below one, this upper bound also protects partial
-    # same-sign sums, not just the final signed result.
-    largest = exponent.masked_fill((gm == 0) | (mm == 0), -512).amax(
-        dim=-1, keepdim=True)
-    headroom = (messages.shape[-1] - 1).bit_length()
-    units = (largest - (126 - headroom)).clamp_min(0)
-    # FP32 products in these units have exponent at most 126. Extremely
-    # small shifted terms below 2^-150 cannot round to a nonzero FP32
-    # product. Split ldexp into normal powers so the implementation never
-    # first constructs an overflowing or prematurely rounded power of two.
-    shift = (exponent - units).clamp(-151, 126)
-    tail = shift.clamp(-126, 126)
-    scaled = torch.ldexp(torch.ldexp(gm * mm, shift - tail), tail)
-    reduced = scaled.sum(dim=-1)
-    units = units.squeeze(-1)
-    tail = units.clamp_max(126)
-    restored = torch.ldexp(torch.ldexp(reduced, units - tail), tail)
-    return torch.where(wide, restored, ordinary)
-
-
-class _CompensatedChannelDot(torch.autograd.Function):
-    """Numerical repair of selected weight VJP dots with a bilinear Jacobian.
-
-    Only used when backward itself is differentiable. Neither the selected
-    binary working units nor frexp/TwoProduct rounding are part of the
-    derivative. Unsafe candidates keep their original value and graph.
-    """
-
-    @staticmethod
-    def forward(ctx, left, right, ordinary):
-        recovered, safe = _compensated_product_sum(left, right)
-        ctx.save_for_backward(left, right, safe)
-        return torch.where(safe, recovered, ordinary)
-
-    @staticmethod
-    def backward(ctx, grad_output):
-        left, right, safe = ctx.saved_tensors
-        with fp32(grad_output):
-            repaired = grad_output.masked_fill(~safe, 0.).unsqueeze(-1)
-            return (repaired * right, repaired * left,
-                    grad_output.masked_fill(safe, 0.))
-
-
-def _repair_weight_dot_cancellation(upstream, messages, result, candidates):
-    """Repair compact [...,K] candidate channel dots, not the full bank.
-
-    The upstream broadcasts over item rows. Expanding to the result's
-    shape is a view; advanced indexing materializes only a bounded block
-    of candidate channel vectors. First-order backward saves no extra
-    graph. Higher-order backward uses the same bilinear dot derivative.
-    """
-    ids = candidates.nonzero(as_tuple=True)
-    if ids[-1].numel() == 0:
-        return result
-    shape = (*result.shape, messages.shape[-1])
-    upstream = upstream.expand(shape)
-    messages = messages.expand(shape)
-    chunk = max(1, _WEIGHTED_REPAIR_ITEMS // messages.shape[-1])
-    differentiable = torch.is_grad_enabled()
-    for start in range(0, ids[-1].numel(), chunk):
-        index = tuple(i[start:start+chunk] for i in ids)
-        g, m = upstream[index], messages[index]
-        ordinary = result[index]
-        if differentiable and (g.requires_grad or m.requires_grad):
-            repaired = _CompensatedChannelDot.apply(g, m, ordinary)
-        else:
-            recovered, safe = _compensated_product_sum(g, m)
-            repaired = torch.where(safe, recovered, ordinary)
-        result[index] = repaired
-    return result
+    return _repair_selected_product_sum(result, candidate,
+                                        weights.unsqueeze(-2),
+                                        messages.transpose(-2, -1))
 
 
 def _weighted_sum_weight_vjp(upstream: torch.Tensor, messages: torch.Tensor):
@@ -925,8 +807,8 @@ def _weighted_sum_weight_vjp(upstream: torch.Tensor, messages: torch.Tensor):
     the upstream is not bounded by one: choose which multiplicand to
     enlarge independently per channel, without overflowing a large
     finite upstream (including a valid zero-message channel).
-    Finite normal near-cancellation dots additionally retain the stored
-    operands' multiplication and addition tails in bounded common units.
+    Selected cancellation and wide-range dots are rounded directly from
+    the exact stored products, including genuine finite-input overflow.
     """
     products = upstream * messages
     if messages.shape[-1] == 0:
@@ -958,20 +840,14 @@ def _weighted_sum_weight_vjp(upstream: torch.Tensor, messages: torch.Tensor):
     scaled.mul_(enlarged_upstream)
     total = torch.where(tiny, scaled, products).sum(dim=-1)
     ordinary = torch.where(tiny.squeeze(-1), total * (1. / scale), total)
-    # Ordinary finite near-cancelling rows can lose actual product and
-    # addition tails just as in the forward item reduction. Leave all-tiny
-    # rows, nonfinite operands and the separate wide-dot path unchanged.
-    if absolute_sum is not None:
-        candidate = (~tiny.squeeze(-1) & (absolute_sum > 0)
-                     & torch.isfinite(absolute_sum) & torch.isfinite(total)
-                     & (total.detach().abs() <= absolute_sum * (32 * info.eps)))
-    # These dense buffers are no longer needed by first-order backward.
-    del products, scaled, total
-    if absolute_sum is not None:
-        del absolute_sum
-        ordinary = _repair_weight_dot_cancellation(upstream, messages,
-                                                   ordinary, candidate)
-    return _wide_weight_dot(upstream, messages, ordinary)
+    if absolute_sum is None:
+        return ordinary
+    candidate = (~tiny.squeeze(-1) &
+                 (~torch.isfinite(absolute_sum) | ~torch.isfinite(total) |
+                  ((absolute_sum > 0) &
+                   (total.detach().abs() <= absolute_sum * (32 * info.eps)))))
+    del products, scaled, total, absolute_sum
+    return _repair_selected_product_sum(ordinary, candidate, upstream, messages)
 
 
 class _FP32WeightedSum(torch.autograd.Function):

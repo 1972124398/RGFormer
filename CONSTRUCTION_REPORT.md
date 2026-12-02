@@ -1,6 +1,64 @@
-# RGFormer 施工证据 · v4.1.185 / EC-185
+# RGFormer 施工证据 · v4.1.186 / EC-186
 
-本文件记录现行施工证据及关键历史实测。EC-184 及更早记录保留；历史策略以各轮当时实现为准。
+本文件记录现行施工证据及关键历史实测。EC-185 及更早记录保留；历史策略以各轮当时实现为准。
+
+## EC-186 · 共享加权归约与 Softmax 中心点积的宽指数精确乘积累加
+
+**状态：** 本轮生产缺陷整改完成，36项直接相关 CPU 功能回归同次全部通过。输入 v4.1.185 / Git `8460d2caac9c39502220416d0551e3363a20b889`；输入 ZIP SHA256 `f8f947ab43b9e1e05da4b1c3968932e131f7ee0d43d7476b1fca809b731456d0`。按恢复施工要求自主选择具有可复现真实 CGC 缺陷的一项 EC；不修改技术规范。
+
+### 缺陷与生产实现
+
+依据 DESIGN §3.2–3.5 / §8.3，EC-186 修复共享 FP32 加权聚合及其权重 VJP、Softmax VJP 中心点积在强抵消/宽范围时丢失仍可表示的存储乘积残差。原普通及 all-tiny 路径保留；对原选中近抵消候选及共享加权归约非有限绝对和候选，按实际存储 FP32 因子，以 21 个 radix-2**30 int64 limb、2**-298 单位累计并一次 nearest-even 舍入，真实非有限因子保持原结果，真实溢出保留有符号 Inf。中心点积按 p*g-p*anchor 两个乘积和联合归约；不改原生 softmax 概率或中心选择。每个乘积工作块至多65536项，合法超宽轴按项分片，块间有符号进位；候选总索引与输出存储不受该数字限制。共享纠正函数通过独立输出及 native 表达式恒等 VJP/JVP 保留原解析导数、广播归约和混合高阶反向，不新增参数、持久状态、FP64 设备计算、配置或数据/权重字段。真实双组 CGC 合成例输出 0→2**-103，动态权重梯度 0→-2**-105；新增2项专项及34项直接相关 CPU 回归同次全部通过（36项，15.834秒，0失败/错误/跳过）。未选中普通路径、原 all-tiny 缩放和独立 Softmax 最终近均值残差补偿不承诺全域正确舍入；目标 CUDA/FTZ、实际候选比例/资源、真实数据与全部历史有效待验集中保留。
+
+- 基线实测：四个权重 .25、消息 `[1,2**-100,-1,0]` 的生产共享加权和为0，独立 Fraction 参考为2**-102。实际共享双组 CGC、8个重合参考、特征 `[0,1,2**-100,-1,0,0,0,0]` 的第一个 query 输出为0，独立参考2**-103；标记独立零消息 source 的真实动态权重梯度为0，参考 -2**-105。修复后的真实模型输出和权重梯度逐值一致；正负、FP32/CPU BF16、query 分块与非重入 checkpoint 均测试。
+- `rgformer/_fp32_words.py`：复用原六项精确乘积和的 FP32 位解码、整数乘积、radix 散加及末端舍入；抽取共享累加和块间进位函数，保持原19-limb六项接口不变。新通用归约使用21 limbs，存储有限 FP32 乘积最多554位，两个合法 signed-int64 轴长的绝对和最多618位，630位空间包含末端舍入相邻字。每块原始散加最多65536×(2**30−1)，进位保持低 limb 有界，最高 limb 保持有符号，避免负部分和被误解释为正。
+- `rgformer/components.py`：共享加权 item 归约及其 channel weight VJP 从选中实际因子一次舍入；去除原仅支持有界指数跨度的 fallback 与原宽 VJP 的独立缩放。Softmax VJP 的既有正常近抵消中心点积也用同一内核累计两个带符号的乘积和，消除旧指数跨度限制；最终近均值 residual 仍保留旧补偿策略。未选普通及原 all-tiny 路径、真实概率和 learned 参数均保持。整数选择不进入梯度图，独立结果传递原 native 表达式导数。
+- `tests/geometry_convolution.py`：独立 Fraction nearest-even 位参考，含正/负宽残差、sticky、次正规、真实溢出、非有限、分片工作预算小于实际归约轴、广播与混合高阶导数、局部 JVP、真实双组 CGC；三个原断言从明确依赖旧宽跨度 fallback 改为独立精确值，不放宽容差。初次回归的唯一失败是旧 Softmax fallback 断言，改为 2**-112 后完整定向回归通过。
+
+### 实际测试
+
+Linux x86_64 / Python 3.13.5 / PyTorch 2.10.0+cpu；CUDA unavailable。新增两项独立运行通过（1.374秒）；以下36项在最终同一进程通过（15.834秒，0失败、0错误、0跳过，退出码0）。Python 启动的外部 spreadsheet runtime warmup 警告与 RGFormer 无关。
+
+- `tests.geometry_convolution.TestConvolutions.test_gc_tiny_weighted_products_retain_accumulated_feature_gradient`
+- `tests.geometry_convolution.TestConvolutions.test_gc_small_denominator_retains_near_root_feature_gradient`
+- `tests.geometry_convolution.TestConvolutions.test_gc_forward_backward_direct`
+- `tests.geometry_convolution.TestConvolutions.test_gc_unweighted_mean_retains_signed_message_tail`
+- `tests.geometry_convolution.TestConvolutions.test_cgc_diffuse_equal_messages_have_no_weight_gradient`
+- `tests.geometry_convolution.TestConvolutions.test_cgc_tiny_competition_retains_reference_gradient`
+- `tests.geometry_convolution.TestConvolutions.test_cgc_diffuse_weak_opposing_message_retains_strong_gradient`
+- `tests.geometry_convolution.TestConvolutions.test_cgc_signed_competition_reaches_dynamic_edge_weight`
+- `tests.geometry_convolution.TestConvolutions.test_cgc_near_mean_competition_reaches_dynamic_edge_weight`
+- `tests.geometry_convolution.TestConvolutions.test_cgc_peaked_softmax_weight_gradient_checkpoint`
+- `tests.geometry_convolution.TestConvolutions.test_cgc_common_logit_offset_exact_max_and_derivatives`
+- `tests.geometry_convolution.TestConvolutions.test_cgc_common_logit_offset_real_grouped_scales_and_checkpoint`
+- `tests.geometry_convolution.TestConvolutions.test_cgc_forward_backward_and_references`
+- `tests.geometry_convolution.TestConvolutions.test_shared_groups_and_chunks`
+- `tests.geometry_convolution.TestConvolutions.test_cpu_bf16`
+- `tests.geometry_convolution.TestComponents.test_weighted_message_sum_wide_channel_weight_vjp`
+- `tests.geometry_convolution.TestComponents.test_weighted_message_sum_tiny_channel_weight_vjp`
+- `tests.geometry_convolution.TestComponents.test_weighted_message_sum_cancelling_channel_weight_vjp`
+- `tests.geometry_convolution.TestComponents.test_selected_weighted_reduction_wide_span_streamed_exact`
+- `tests.geometry_convolution.TestComponents.test_cgc_wide_span_residual_reaches_real_output_and_dynamic_weight`
+- `tests.geometry_convolution.TestComponents.test_weighted_message_sum_cancelling_product_and_reduction_tails`
+- `tests.geometry_convolution.TestComponents.test_weighted_message_sum_tiny_products_and_bilinear_vjp`
+- `tests.geometry_convolution.TestComponents.test_gc_weight_vjp_preserves_pairwise_cancellation_and_epsilon`
+- `tests.geometry_convolution.TestComponents.test_gc_small_denominator_amplifies_tiny_weighted_products`
+- `tests.geometry_convolution.TestComponents.test_gc_small_denominator_centered_vjp`
+- `tests.geometry_convolution.TestComponents.test_fp32_softmax_centered_vjp_and_native_forward`
+- `tests.geometry_convolution.TestComponents.test_fp32_softmax_diffuse_null_direction_and_wide_range`
+- `tests.geometry_convolution.TestComponents.test_fp32_softmax_tiny_competition_vjp`
+- `tests.geometry_convolution.TestComponents.test_fp32_softmax_diffuse_weak_opposing_messages`
+- `tests.geometry_convolution.TestComponents.test_fp32_softmax_masks_higher_derivatives_and_nonfinite`
+- `tests.geometry_convolution.TestComponents.test_fp32_softmax_centered_dot_preserves_signed_tails`
+- `tests.geometry_convolution.TestComponents.test_fp32_softmax_final_residual_retains_near_mean_gradient`
+- `tests.dual_memory.TestObservationMemory.test_interpolation_retains_cancelling_weighted_feature_residual`
+- `tests.dual_memory.TestStructureMemory.test_layer_geometry_reuse_real_gradients_rng_and_checkpoint`
+- `tests.dual_memory.TestStructureMemory.test_structure_residual_checkpoint_matches_whole_layer`
+- `tests.dual_memory.TestDualMemoryIntegration.test_checkpoint_rng_gradients_and_chunks`
+
+### 边界与集中待验
+
+本轮不宣称任意输入全域正确舍入；保留独立 all-tiny 路径、Softmax 最终近均值残差补偿及普通未选中路径，也不修复上游投影和原概率舍入。候选索引、输出 clone、每个乘积块的21-limb累加/进位实际资源、CUDA scatter/carry/FTZ、真实数据学习与正常 EOS 均待实机测量。未重跑全量 test_core、CLI 或目标 Windows/CUDA。历史所有有效待验保持，按 DEFERRED_VALIDATION.md 统一验收。
 
 ## EC-185 · CGC 连续核公共分数偏移与精确最大键相对分数恢复
 
