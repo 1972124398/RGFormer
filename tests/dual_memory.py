@@ -852,6 +852,188 @@ class TestStructureMemory(unittest.TestCase):
         out.xyz.square().mean().backward()
         self.assertGreater(module.layers[-1].reference_update.first.weight.grad.abs().sum().item(),0)
 
+    def test_layer_geometry_reuse_real_gradients_rng_and_checkpoint(self):
+        from rgformer import neighborhood
+
+        original_raw = ContinuousGeometry.raw_edges
+        original_descriptor = ContinuousGeometry.descriptor
+        limit = neighborhood._CONTINUOUS_GEOMETRY_CACHE_ELEMENTS
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for device in devices:
+            modes = ((False, False), (True, True)) if (
+                device == "cpu" or torch.cuda.is_bf16_supported()) else ((False, True),)
+            for shared in (True, False):
+                for bf16, cp in modes:
+                    with self.subTest(device=device, shared=shared, bf16=bf16, cp=cp):
+                        cfg = deepcopy(self.model)
+                        st = cfg["structure_encoder"]
+                        st.update(tokens=5, ema_groups=4, dropout=.15)
+                        st["geometry_ema"]["share_group_weights"] = shared
+                        st["attention"]["dropout"] = .1
+                        st["ffn"]["dropout"] = .1
+                        st["gc"]["dropout"] = .1
+                        torch.manual_seed(9902)
+                        module = StructureEncoder(cfg).to(device).train()
+                        obs = self.observation(device)
+                        compute = dict(self.compute, geometry_message_chunk=2,
+                                       attention_query_chunk=2)
+                        # 5 tokens, chunks 2/2/1, 2 layers, 3 scales.
+                        chunks = 3
+                        cgc_calls = 3 + (1 if shared else 4)
+                        scale_count = len(st["continuous_kernel_scales"])
+                        results = []
+                        keys_before = tuple(module.state_dict())
+                        for reuse in (False, True):
+                            raw_calls, desc_calls = [], []
+                            def raw_edges(geometry, start, end):
+                                raw_calls.append((geometry, start, end))
+                                return original_raw(geometry, start, end)
+                            def descriptor(delta, distance, scale):
+                                value = original_descriptor(delta, distance, scale)
+                                desc_calls.append((scale, value.requires_grad))
+                                return value
+                            features = obs.features.detach().clone().requires_grad_()
+                            xyz = obs.xyz.detach().clone().requires_grad_()
+                            memory = obs._replace(features=features, xyz=xyz)
+                            module.zero_grad(set_to_none=True)
+                            torch.manual_seed(9903)
+                            with (patch.object(neighborhood, "_CONTINUOUS_GEOMETRY_CACHE_ELEMENTS",
+                                               limit if reuse else 0),
+                                  patch.object(ContinuousGeometry, "raw_edges", raw_edges),
+                                  patch.object(ContinuousGeometry, "descriptor",
+                                               staticmethod(descriptor))):
+                                with torch.autocast(device, dtype=torch.bfloat16, enabled=bf16):
+                                    out = module(memory, compute=compute, use_checkpoint=cp)
+                                forward_raw = list(raw_calls)
+                                forward_desc = list(desc_calls)
+                                expected = len(module.layers) * chunks * (1 if reuse else cgc_calls)
+                                self.assertEqual(len(forward_raw), expected)
+                                self.assertEqual(len(forward_desc), expected * scale_count)
+                                self.assertTrue(all(live for _, live in forward_desc))
+                                # All CGCs in each layer use that layer's
+                                # reference, and the cache is released
+                                # before the next reference is constructed.
+                                geometries = list(dict.fromkeys(g for g, _, _ in forward_raw))
+                                self.assertEqual(len(geometries), len(module.layers))
+                                self.assertIsNot(geometries[0].references, geometries[1].references)
+                                self.assertFalse(torch.equal(geometries[0].references,
+                                                             geometries[1].references))
+                                for g in geometries:
+                                    self.assertEqual(g._scale_geometry, {})
+                                    self.assertFalse(g._reuse)
+                                rng_forward = torch.get_rng_state().clone()
+                                cuda_forward = (torch.cuda.get_rng_state().clone()
+                                                if device == "cuda" else None)
+                                objective = weighted_loss(out) + out.xyz.square().mean()
+                                objective.backward()
+                                if cp:
+                                    replay = raw_calls[len(forward_raw):]
+                                    self.assertTrue(replay)
+                                    self.assertTrue(all(g not in geometries for g, _, _ in replay))
+                                else:
+                                    self.assertEqual(len(raw_calls), len(forward_raw))
+                            self.assertEqual(tuple(module.state_dict()), keys_before)
+                            self.assertTrue(torch.isfinite(features.grad).all().item())
+                            self.assertTrue(torch.isfinite(xyz.grad).all().item())
+                            self.assertTrue((features.grad[~memory.mask] == 0).all().item())
+                            self.assertTrue((xyz.grad[~memory.mask] == 0).all().item())
+                            # Learned references and earlier reference
+                            # updates must still receive real gradients.
+                            self.assertGreater(module.learned_references.grad.abs().sum().item(), 0.)
+                            self.assertGreater(module.layers[0].reference_update.last.weight.grad.abs().sum().item(), 0.)
+                            results.append((
+                                (out.features.detach(), out.xyz.detach(), objective.detach()),
+                                {name: (p.grad.detach().clone() if p.grad is not None else None)
+                                 for name, p in module.named_parameters()},
+                                (features.grad.detach(), xyz.grad.detach()),
+                                (rng_forward, cuda_forward, torch.get_rng_state().clone(),
+                                 torch.cuda.get_rng_state().clone() if device == "cuda" else None)))
+                        old, new = results
+                        for a, b in zip(old[0], new[0]):
+                            torch.testing.assert_close(a, b,
+                                rtol=0 if device == "cpu" else (2e-2 if bf16 else 1e-5),
+                                atol=0 if device == "cpu" else 2e-6)
+                        # Sharing the geometry graph changes where the
+                        # FP32 U contributions are added. Ordinary
+                        # rounding (and BF16 cast-back) may differ.
+                        rtol, atol = ((.02, 2e-5) if bf16 else (5e-5, 2e-6))
+                        for name, a in old[1].items():
+                            b = new[1][name]
+                            self.assertEqual(a is None, b is None, name)
+                            if a is not None:
+                                self.assertTrue(torch.isfinite(b).all().item(), name)
+                                torch.testing.assert_close(a, b, rtol=rtol, atol=atol, msg=name)
+                        for a, b in zip(old[2], new[2]):
+                            torch.testing.assert_close(a, b, rtol=rtol, atol=atol)
+                        for a, b in zip(old[3], new[3]):
+                            if a is None:
+                                self.assertIsNone(b)
+                            else:
+                                self.assertTrue(torch.equal(a, b))
+
+    def test_layer_geometry_cache_budget_modes_and_standalone(self):
+        from rgformer import neighborhood
+
+        cls = neighborhood._LayerContinuousGeometry
+        u = torch.tensor([[[0., 0., 0.], [0., 0., 0.],
+                           [.2, -.3, .4], [.3, .2, -.1], [.6, 0., .1]]],
+                         requires_grad=True)
+        scales = (.15, .4, .8)
+        elements = u.shape[0] * u.shape[1]**2 * len(scales) * 6
+        with patch.object(neighborhood, "_CONTINUOUS_GEOMETRY_CACHE_ELEMENTS", elements):
+            g = cls(u, scales, 2, reuse=True)
+            first = tuple(g.iter_scale_geometry(0, 2, scales))
+            same = tuple(g.iter_scale_geometry(0, 2, scales))
+            for a, b in zip(first, same):
+                self.assertIs(a[0], b[0])
+                self.assertIs(a[1], b[1])
+                self.assertTrue(a[0].requires_grad)
+                self.assertTrue(a[1].requires_grad)
+            # Alternate chunk partitions or scales and grad modes are
+            # never inserted into this layer's bounded cache.
+            alternate = tuple(g.iter_scale_geometry(0, 1, scales))
+            other_scales = tuple(g.iter_scale_geometry(0, 2, (.4,)))
+            self.assertEqual(len(alternate), len(scales))
+            self.assertEqual(len(other_scales), 1)
+            with torch.no_grad():
+                ignored = tuple(g.iter_scale_geometry(0, 2, scales))
+            self.assertTrue(all(not v.requires_grad for pair in ignored for v in pair))
+            self.assertEqual(tuple(g._scale_geometry), ((0, 2),))
+            for a, b in zip(first, ignored):
+                for x, y in zip(a, b):
+                    self.assertIsNot(x, y)
+                    torch.testing.assert_close(x, y, rtol=0, atol=0)
+            g.release_scale_geometry()
+            self.assertEqual(g._scale_geometry, {})
+            self.assertFalse(g._reuse)
+            after = tuple(g.iter_scale_geometry(0, 2, scales))
+            self.assertIsNot(after[0][0], first[0][0])
+            # No external reference is needed for the original live
+            # tensors to retain gradients after cache release.
+            sum(x.sum() for pair in first for x in pair).backward()
+            self.assertTrue(torch.isfinite(u.grad).all().item())
+            self.assertGreater(u.grad.abs().sum().item(), 0.)
+        with patch.object(neighborhood, "_CONTINUOUS_GEOMETRY_CACHE_ELEMENTS", elements - 1):
+            big = cls(u, scales, 2, reuse=True)
+            self.assertFalse(big._reuse)
+            a = tuple(big.iter_scale_geometry(0, 2, scales))
+            b = tuple(big.iter_scale_geometry(0, 2, scales))
+            self.assertEqual(big._scale_geometry, {})
+            self.assertIsNot(a[0][0], b[0][0])
+            for av, bv in zip(a, b):
+                for x, y in zip(av, bv):
+                    torch.testing.assert_close(x, y, rtol=0, atol=0)
+        # Ordinary public geometry remains stateless across independent
+        # backward calls using the same leaf references.
+        plain = ContinuousGeometry(u)
+        gradients = []
+        for _ in range(2):
+            u.grad = None
+            vals = tuple(plain.iter_scale_geometry(0, 2, scales))
+            sum(x.sum() for pair in vals for x in pair).backward()
+            gradients.append(u.grad.clone())
+        torch.testing.assert_close(*gradients, rtol=0, atol=0)
+
     def test_zero_local_disabled_gates_and_empty_observation(self):
         st = self.model["structure_encoder"]
         st.update(geometry_conv_layers=0,attention_pre_conv_layers=0,attention_post_conv_layers=0,

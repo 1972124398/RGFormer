@@ -606,25 +606,16 @@ class ContinuousGeometryConvolution(nn.Module):
         outputs = []
         for start in range(0, geometry.token_count, message_chunk):
             end = min(start + message_chunk, geometry.token_count)
-            delta, distance = geometry.raw_edges(start, end)
             center = v[:, :, start:end]
             neighbor = v[:, :, None, :, :]
             messages = []
-            for radius, scale, (left, right) in zip(self.kernel_scales, self.scales, projected):
-                eta = geometry.descriptor(delta, distance, radius)
+            scale_geometry = geometry.iter_scale_geometry(start, end, self.kernel_scales)
+            for (eta, squared_distance), scale, (left, right) in zip(
+                    scale_geometry, self.scales, projected):
                 m = scale.message(center, neighbor, eta)
                 bias = scale.weight.from_projections(left[:, :, start:end, None],
                                                     right[:, :, None], eta)
                 with fp32(eta):
-                    # Sum squared relative coordinates directly (no bare sqrt
-                    # backward at the coincident/self-pair distance).
-                    # Use the product form: its VJP first multiplies each
-                    # finite coordinate by the incoming logit gradient.
-                    # square() may form 2*x before multiplying by that
-                    # gradient, producing 0*Inf on a saturated distance
-                    # kernel even when the exact contribution is zero.
-                    relative = eta[..., :3]
-                    squared_distance = (relative * relative).sum(-1)
                     log_weight = -squared_distance[:, None] + bias.float()
                     weights = fp32_softmax(log_weight, dim=-1)
                     messages.append(_weighted_message_sum(weights, m))

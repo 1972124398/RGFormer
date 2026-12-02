@@ -758,6 +758,20 @@ class ContinuousGeometry:
             delta = self.references[:, None, :, :] - self.references[:, start:end, None, :]
             return delta, spatial_norm(delta)
 
+    def iter_scale_geometry(self, start, end, scales):
+        """One raw-edge pass; yield FP32 descriptor and squared distance per scale."""
+        delta, distance = self.raw_edges(start, end)
+        for scale in scales:
+            eta = self.descriptor(delta, distance, scale)
+            with fp32(eta):
+                relative = eta[..., :3]
+                # Keep the original product form: its VJP multiplies
+                # each coordinate by the incoming gradient before adding
+                # both contributions. square() may form 2*x first and
+                # produce 0*Inf on a saturated continuous distance kernel.
+                squared_distance = (relative * relative).sum(-1)
+            yield eta, squared_distance
+
     @staticmethod
     def descriptor(delta, distance, scale):
         with fp32(delta):
@@ -765,3 +779,58 @@ class ContinuousGeometry:
             eta = torch.cat((delta / r, distance[..., None] / r,
                              (r + EPS).log().expand(*distance.shape, 1)), dim=-1)
             return eta
+
+# Limit the visible FP32 geometry arrays retained by the layer-local
+# reuse path to 1 MiB. This does not bound the actual autograd/allocator
+# footprint and is not a limit on legal token counts or kernel scales.
+_CONTINUOUS_GEOMETRY_CACHE_ELEMENTS = 262144
+
+
+class _LayerContinuousGeometry(ContinuousGeometry):
+    """Coordinate-only reuse for exactly one StructureLayer invocation.
+
+    All consumers use the same live U, configured scales and query chunk
+    partition. No learned features, bias, weights, or detached geometry
+    are cached. A new layer call (including checkpoint replay) constructs
+    a new instance. Standalone ContinuousGeometry deliberately remains
+    stateless, since it can be reused by callers across separate graphs.
+    """
+    def __init__(self, references, scales, message_chunk, *, reuse):
+        super().__init__(references)
+        self._scales = tuple(scales)
+        self._message_chunk = message_chunk
+        elements = references.shape[0] * self.token_count**2 * len(self._scales) * 6
+        self._reuse = reuse and elements <= _CONTINUOUS_GEOMETRY_CACHE_ELEMENTS
+        self._scale_geometry = {}
+        # The layer owns this object only until its reference update.
+        # Record execution mode as well so an incidental different-mode
+        # call cannot consume tensors from an incompatible graph.
+        self._grad_enabled = torch.is_grad_enabled()
+        self._inference_mode = torch.is_inference_mode_enabled()
+
+    def iter_scale_geometry(self, start, end, scales):
+        scales = tuple(scales)
+        # Only the layer's configured partition participates in reuse.
+        # A different scale list, mode, or partition follows the ordinary
+        # streaming path without adding arbitrary cache entries.
+        if (not self._reuse or scales != self._scales
+                or self._message_chunk < 1
+                or start < 0 or start % self._message_chunk != 0
+                or start >= self.token_count
+                or end != min(start + self._message_chunk, self.token_count)
+                or torch.is_grad_enabled() != self._grad_enabled
+                or torch.is_inference_mode_enabled() != self._inference_mode):
+            yield from super().iter_scale_geometry(start, end, scales)
+            return
+        key = (start, end)
+        geometry = self._scale_geometry.get(key)
+        if geometry is None:
+            # Publish only a complete tuple; keep the genuine FP32
+            # reference graph, including the stable spatial norm VJP.
+            geometry = tuple(super().iter_scale_geometry(start, end, scales))
+            self._scale_geometry[key] = geometry
+        yield from geometry
+
+    def release_scale_geometry(self):
+        self._scale_geometry.clear()
+        self._reuse = False

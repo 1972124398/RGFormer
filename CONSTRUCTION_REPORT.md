@@ -1,6 +1,53 @@
-# RGFormer 施工证据 · v4.1.98 / EC-98
+# RGFormer 施工证据 · v4.1.99 / EC-99
 
-本文件是当前有效施工证据与关键历史实测的集中记录，不是从 EC-01 开始逐轮累加的完整日志。原始 EC-91 ZIP 保存完整 91 轮施工报告及旧 Git 历史。EC-98 实际生产优化及其验证如下；v4.1.91 恢复基线全量回归与旧轮次关键实测作为历史证据。
+本文件是当前有效施工证据与关键历史实测的集中记录，不是从 EC-01 开始逐轮累加的完整日志。原始 EC-91 ZIP 保存完整 91 轮施工报告及旧 Git 历史。EC-99 实际生产优化及其验证如下；v4.1.91 恢复基线全量回归与旧轮次关键实测作为历史证据。
+
+## EC-99 · 结构层内连续几何的有界可微复用
+
+输入包 `RGFormer_Construction_98_v4.1.98.zip`，SHA256 `a8395222df43a6c7e6b7bf08bc3a09121128b909aa8e033cefcb891a7cc0706a`，Git HEAD `0a02b3ffa996cb8c16fc0be4fd5cbeac2828b682`。依据 DESIGN §3.2 的连续 U 同层复用规则、§3.5 结构编码层分支、§8.3 和 §11.2。正式技术、数据及施工方案、YAML、模型参数与数学规则保持不变。
+
+**实际问题及生产优化。** 原 StructureLayer 的局部CGC、Geometry EMA、Attention 前CGC和后CGC均获得同一个 ContinuousGeometry(U)，但各自对相同分块重复执行 raw_edges（相对坐标/稳定范数）、各尺度描述和固定平方距离。EC-99 在 `rgformer/neighborhood.py` 为普通无状态 ContinuousGeometry 新增 `iter_scale_geometry`，每块共用原始边，按尺度产生原 FP32 eta 及 `(eta[..., :3]*eta[..., :3]).sum(-1)`，保留原乘积式距离核 VJP。私有 `_LayerContinuousGeometry` 在单次结构层调用内仅对完全相同尺度列表、查询块分区和执行模式复用这些坐标数组；不缓存或共享独立核/位置/动态偏置 MLP、源投影、门、特征、学习权重或 softmax。`ContinuousGeometryConvolution.forward` 消费同一数学规则的 eta 和 squared_distance；`StructureLayer` 按实际启用的局部/前后 CGC 和共享或独立 EMA 组消费者数决定是否复用，最后一个 CGC 后释放缓存。每次 layer、参考更新后的下一层及非重入 checkpoint replay 新建对象。普通 ContinuousGeometry 仍可跨独立前后向调用，无持久图缓存。
+
+有界条件为 `B*M*M*S*6 <= 262144` 个 FP32 数值（每边每尺度5项描述及1项固定平方距离），且存在多个消费者。上限1MiB为工程内部选择，仅约束可见的缓存几何数组；不是总显存、可训练 Token/生成板数上限。超预算或单一消费者、不同模式/尺度/分区时使用原逐块流式计算。缓存保留真实可微 U，无 detach 或额外主机同步；全部独立学习与随机调用顺序不变。共享中间图改变 U 梯度汇合位置及 FP32 加法次序，普通舍入差异允许，极端范围的跨分支梯度累加并非任意精度。
+
+**实际 CPU 单层复用对照。** 按未修改 smoke.yaml/config.yaml 构造真实 StructureLayer 与实际 StructureEncoder 初始化的 z/U，B=1，分别4结构/12观测及64结构/512观测 Token；CPU两线程，seed=9901，相同 eval 状态参数、输入、上游，梯度开启。通过实际生产层 `_reuse_continuous_geometry=False/True` 隔离复用路径（不是完整两版训练计时），真实观察原始边和描述调用。每次描述同时计算对应固定平方距离。`saved_tensors_hooks` 记录保存调用的逻辑字节数（numel×element_size，重复保存按调用计数，不是独占存储/allocator峰值），另5组交替运行取前反向时间中位数。
+
+| 场景 | raw_edges 原→新 | 描述/距离核 原→新（各） | 保存张量次数 原→新 | 保存逻辑字节 原→新 | 前向ms 原→新 | 反向ms 原→新 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| smoke | 4→1 | 12→3 | 663→615 | 1349412→1344348 | 20.648→18.869 | 32.276→29.678 |
+| 正式默认 | 4→1 | 12→3 | 663→615 | 206771096→205493072 | 125.158→94.581 | 364.979→364.496 |
+
+两容量 forward 完全一致，全部梯度满足同一普通数值容差；各有一个梯度张量非逐位一致，最大绝对差分别1.1920928955078125e-7及2.384185791015625e-7。前向收益仅是当前CPU局部计时；首次仅缓存eta的试验曾出现默认反向变慢，最终版同时复用固定距离核后的实际结果如表，不能保证所有后端/规模加速。默认层64×64×3×6缓存数组为73728元素、294912字节；不包括消费者保存张量、其他临时空间或完整模型。反向仍由全部实际分支参与。
+
+**原生产源代码独立对照。** 另从 EC-98 原始 neighborhood.py、convolution.py、structure.py 加载实际 ContinuousGeometry/CGC/StructureLayer，并严格将其状态加载到 EC-99 同容量层；相同随机输入、含非有限 padding 的观测位置、相同训练态参数、Dropout RNG seed=9905（初始化 seed=9904）和上游，分别真实执行 CPU FP32/BF16 前后向。两容量两精度的 forward 与最终 CPU RNG 均完全一致；所有层参数及 z、观测特征、观测坐标梯度逐位一致，只有 U 梯度发生普通浮点累加舍入变化：
+
+| 场景 | U梯度最大绝对差 |
+| --- | ---: |
+| smoke FP32 | 2.384185791015625e-7 |
+| smoke BF16 | 1.1920928955078125e-7 |
+| 默认 FP32 | 2.384185791015625e-7 |
+| 默认 BF16 | 4.76837158203125e-7 |
+
+这是实际结构层对照，不声称完整整网优化轨迹逐位相等。
+
+**功能验证。** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，CUDA available=False。新增 `test_layer_geometry_reuse_real_gradients_rng_and_checkpoint` 使用实际两层 StructureEncoder、B=2、5结构Token、2/2/1分块、共享及四独立EMA组、训练 Dropout、FP32普通与BF16非重入checkpoint，对比预算关闭/启用。验证实际 raw_edges/descriptor 次数、相邻层不同可微 U、最后CGC后缓存清空、checkpoint新对象、所有参数及输入/参考梯度、padding隔离、旧状态键和前后向RNG。含CUDA可用时的设备分支，目前CPU执行。新增 `test_layer_geometry_cache_budget_modes_and_standalone` 验证恰好预算/少一个元素的回退、不同分块/尺度/no_grad模式、真实相同张量复用、释放及普通无状态对象的两次独立 backward。两项专项均通过（5.906s）。保留旧 GC/CGC 范围与补偿、真实双记忆、参考更新和完整跨步梯度专项。
+
+```text
+python -m unittest -v tests.geometry_convolution tests.dual_memory tests.incremental_decoder tests.set_supervision tests.full_workflow
+Ran 181 tests in 44.081s
+OK (skipped=4)
+EC-14 workflow: updates=2 draws=4 K=5 best=False fixed={'timeout': 5} inference=timeout plates=140 JSON_F=0.0
+```
+
+实际相关五模块181项（177通过、4跳过、0失败、0错误），新增专项计入总数。未重跑全量 test_core。跳过项：
+- test_cuda_bf16 (tests.geometry_convolution.TestConvolutions.test_cuda_bf16) ... skipped 'target CUDA BF16 device unavailable'
+- test_cuda_bf16 (tests.dual_memory.TestDualMemoryIntegration.test_cuda_bf16) ... skipped 'target CUDA BF16 device unavailable'
+- test_cuda_bf16 (tests.incremental_decoder.TestIncrementalIntegration.test_cuda_bf16) ... skipped 'target CUDA BF16 device unavailable'
+- test_cuda_bf16_checkpoint (tests.set_supervision.TestRealSampleSupervision.test_cuda_bf16_checkpoint) ... skipped 'target CUDA BF16 device unavailable'
+
+真实小容量闭环完成2次update、4次draw、固定评价K=5均timeout，独立推理timeout、已ADD140块、未生成best、JSON F=0。仅证明训练、评价、权重、独立推理及导出路径执行，不代表真实学习或正常EOS通过，ADD数受墙钟保护影响并非上限。宿主 spreadsheet runtime 启动警告未影响 unittest 退出码，不是项目依赖。
+
+**边界与累计待验。** 目标 CUDA 同/跨分支几何图、BF16舍入/FTZ、极端范围多分支有限梯度汇合、实际显存/性能及整网真实学习待验。共享图不保证任意 FP32 极端梯度与旧逐分支 VJP 完全一致；真实默认容量和目标设备仍按既有统一验收流程实测。所有历史待验保留，见 DEFERRED_VALIDATION.md。
 
 ## EC-98 · D4 最优排列径向计算图优化
 

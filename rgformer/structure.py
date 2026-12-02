@@ -17,7 +17,7 @@ from .config import effective_module_gc
 from .convolution import ContinuousGeometryConvolution
 from .geometry_ema import GeometryEMA
 from .memory import MemoryBank
-from .neighborhood import ContinuousGeometry
+from .neighborhood import _LayerContinuousGeometry
 
 
 def _stack(layers, x, geometry, chunk):
@@ -70,13 +70,24 @@ class StructureLayer(nn.Module):
         self.dropout = nn.Dropout(cfg["dropout"])
         self.reference_update = MLP(dim, cfg["reference_update_hidden_dims"], 3)
         self.reference_step = cfg["reference_step"]
+        self._continuous_scales = tuple(cfg["continuous_kernel_scales"])
+        # Only coordinate geometry is shared. Every configured GC/EMA
+        # still has its own learned parameters and feature computation.
+        ema_calls = (ema_cfg["geometry_conv_layers"] *
+                     (1 if ema_cfg["share_group_weights"] else cfg["ema_groups"])
+                     if ema_cfg["enabled"] else 0)
+        self._reuse_continuous_geometry = (
+            len(self.pre_gc) + len(self.post_gc) +
+            (len(self.local_gc) if self.local_active else 0) + ema_calls > 1)
 
     def _residual(self, x, update, scale):
         return x + scale(self.dropout(update))
 
     def forward(self, z, u, mask, observation_features, observation_xyz,
                 observation_mask, message_chunk, attention_chunk):
-        geometry = ContinuousGeometry(u)
+        geometry = _LayerContinuousGeometry(
+            u, self._continuous_scales, message_chunk,
+            reuse=self._reuse_continuous_geometry)
         if self.local_active:
             normalized = self.local_norm(z)
             local = _stack(self.local_gc, normalized, geometry, message_chunk)
@@ -102,6 +113,7 @@ class StructureLayer(nn.Module):
         local = self.self_attention(local, u, mask, local, u, mask,
                                     query_chunk=attention_chunk)
         local = _stack(self.post_gc, local, geometry, message_chunk)
+        geometry.release_scale_geometry()
         z = self._residual(z, self.self_gate(normalized, local), self.self_scale)
 
         z = self._residual(z, self.ffn(self.ffn_norm(z)), self.ffn_scale)
