@@ -1,4 +1,41 @@
-# RGFormer 施工证据 · v4.1.205 / EC-205
+# RGFormer 施工证据 · v4.1.206 / EC-206
+
+## EC-206 · 共享 LayerNorm 保护分支学习 affine 乘积反向范围恢复
+
+**状态：** 生产源码整改完成，直接相关 CPU 功能回归通过；目标设备及真实数据集中验收。输入 v4.1.205 / Git `821503b2a2750e78d0d55e3bc0e867c15e21c244`；输入 ZIP SHA256 `18d1773b80c6e019cd8dbecc01bbcb45ba5a9f9527ce81cec1cff8e1df3cf628`。
+
+### 缺陷与生产实现
+
+依据 DESIGN §3.3–3.5、§4、§8.3 和 §9.1 的逐 Token LayerNorm 与精度契约，基线 v4.1.205 实测存储 FP32 x=[1e20,-1e20,1e20,-1e20]、w=[1e20,-2e20,1e20,2e20]、bias=0、g=[1e20,1e20,2e20,1e20] 的前向为有限值，学习 weight/bias VJP 均有限，但输入 VJP 为四个 NaN。独立 FP64 公式参考转 FP32 为 [-5.000000100204387e19,-2.0000000400817547e20,5.000000100204387e19,2.0000000400817547e20]；本轮实测恢复值与该参考逐值相等。
+
+`rgformer/components.py` 引入 `_layer_norm_affine_direction` 和 `_RangeSafeAffineNormalized`。按实际存储非零配对 g_i、w_i 的 frexp 指数和 e_i 计算逐行 e_max；仅当整行上游和 affine weight 均有限且 e_max>128 时，取附加二进制工作指数 S=clamp(e_max-64,0,192)。对每通道将 S 按实际操作数指数差平衡分配为两个非负指数（各不超过120），以两个正常 FP32 二进制除数分别缩放 live g 和 w 后才形成乘积。非候选 S=0；不按不同通道的两个独立最大值假造超范围乘积；真实非有限输入保留传播。复用 EC-205 解析中心和径向投影，并在最终物理回写前联合附加指数 S、原方向指数及特征单位指数，按两个正常二进制乘数恢复，不单独构造超 FP32 的 2**S 或物理总乘数。正向恢复倍数不会在真零方向上制造 0*Inf。原 addcmul 或无 bias 乘法、普通行 native LayerNorm、无 affine 保护核心、输入/输出存储 dtype、epsilon、row mask、所有共享调用点及参数和状态名称保持。affine VJP 使用原数学乘积与 broadcast 归约；需学习 weight 时从 live delta 重算 EC-205 保护归一化，保留 weight VJP 对输入的混合梯度；局部 JVP 保持原 affine 微分规则。不新增 FP64 生产设备计算、持久参数、缓存、额外设备主机同步、训练目标或配置。
+
+真实双记忆专项用已有独立细粗投影的大有限 bias 和小源特征产生宽幅存储行，保证真实投影梯度仍可表示，而非以无法表示的参数梯度作为修复标准。覆盖两个投影、学习归一化参数、NaN padding、原 mask、checkpoint 重放及 RNG。
+
+### 实际验证
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；最终源码新增2项功能专项与 EC-205 的10项直接相关回归同次全部通过（12项，3.976秒，0失败、0错误、0跳过，退出码0）。覆盖实际 FP32/BF16 特征及 affine 存储、有限超范围 g*w、配对指数不同通道、正负公共偏移/宽幅/真常值、总物理指数超过127的真零方向、普通行逐值原生 VJP、bias=False、no_grad、真实非有限、非连续布局、独立 FP64 参考、live 混合导数、局部 JVP、真实细粗双 bank 学习 affine/独立投影权重和 bias、NaN padding、非重入 checkpoint/RNG 及 Encoder/双记忆/增量 Decoder CPU BF16。CUDA 不可用。解释器出现与项目无关的 spreadsheet runtime warmup 警告和 Torch JIT 弃用警告，不影响实际 unittest 结果及退出码。
+
+最终新增的配对算例首次扩展断言误将两个真实零切向通道要求为非零；修正测试输入第四通道的符号后四通道均为非零，并按独立参考重新验证。最终同次12项均通过，未改生产代码来迎合错误断言。
+
+实际同次运行入口：
+
+- `tests.geometry_convolution.TestComponents.test_layer_norm_affine_product_range_vjp`
+- `tests.dual_memory.TestObservationMemory.test_affine_product_observation_output_norm_checkpoint`
+- `tests.geometry_convolution.TestComponents.test_layer_norm_protected_wide_direction_vjp_and_jvp`
+- `tests.dual_memory.TestObservationMemory.test_wide_direction_observation_output_norm_checkpoint`
+- `tests.geometry_convolution.TestComponents.test_layer_norm_common_offset_centering_and_live_vjp`
+- `tests.geometry_convolution.TestComponents.test_range_safe_layer_norm_wide_rows_and_affine_vjp`
+- `tests.dual_memory.TestObservationMemory.test_common_offset_observation_output_norm_checkpoint`
+- `tests.dual_memory.TestObservationMemory.test_wide_finite_observation_output_norm_checkpoint`
+- `tests.dual_memory.TestObservationMemory.test_fusion_and_normalization_ignore_padding_in_backward`
+- `tests.dual_memory.TestDualMemoryIntegration.test_cpu_bf16`
+- `tests.observation_encoder.TestObservationHierarchy.test_cpu_bf16`
+- `tests.incremental_decoder.TestIncrementalIntegration.test_cpu_bf16`
+
+### 适用边界与后续验收
+
+本轮仅恢复 EC-203/204 已选保护行中潜在 FP32 乘积溢出的有限 g*w 输入 VJP；配对指数和>128、工作峰值指数64及各操作数工作指数至120为自主选择的保守范围边界，不保证所有极端指数宽差小项、次正规/FTZ、近径向/中心抵消、先前乘积下溢、affine 参数梯度乘积与归约、未选普通行 native VJP、affine 后乘的极端 JVP、极端 epsilon、任意高阶方向或最终真实超 dtype 的恢复。普通未选行及保护分支前向不变；有限非候选乘积的缩放因子为1，仍使用 EC-205 的方向保护。新增逐通道 frexp/整数工作指数/缩放临时量与重算，CUDA 无新增候选主机同步，但即使全为普通行也有原双分支及新增保护反向算子，实际正式容量 allocator 峰值、训练/推理长序列吞吐仍待测，不声称加速。目标 Windows/Python3.11/CUDA BF16、FTZ、设备实际存储/回写、局部 forward AD、checkpoint 以及全部历史有效待验集中保留。本轮未重跑全量 test_core/CLI、完整训练、真实工业数据学习、正常 EOS/P5、真实 TensorBoard、第三方 PLY；EC-01 至 EC-205 全部历史有效待验（含 EC-200 未完成的扩展28项回归）继续保留，不要求用户逐轮分散验证。
 
 ## EC-205 · 共享 LayerNorm 保护分支有限宽反向方向的范围恢复
 

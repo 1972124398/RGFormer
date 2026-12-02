@@ -4725,6 +4725,149 @@ class TestConvolutions(unittest.TestCase):
 
 class TestComponents(unittest.TestCase):
 
+    def test_layer_norm_affine_product_range_vjp(self):
+        """A protected row can have finite physical dx even when g*w cannot fit."""
+        from contextlib import nullcontext
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for device in devices:
+            modes = [False] + ([True] if device == "cpu" or
+                               torch.cuda.is_bf16_supported() else [])
+            for amp in modes:
+                with self.subTest(device=device, bf16=amp):
+                    dtype = torch.bfloat16 if amp else torch.float32
+                    context = lambda: (torch.autocast(device_type=device, dtype=torch.bfloat16)
+                                       if amp else nullcontext())
+                    norm = RangeSafeLayerNorm(4).to(device)
+                    native = torch.nn.LayerNorm(4).to(device)
+                    with torch.no_grad():
+                        norm.weight.copy_(torch.tensor([2.**68, -2.**69,
+                                                       2.**68, 2.**69], device=device))
+                        norm.bias.copy_(torch.tensor([.5, -1., 2., -3.], device=device))
+                        native.load_state_dict(norm.state_dict())
+                    near = ([32768., 32768., 33024., 33280.] if amp else
+                            [1e8, 1e8+8, 1e8+16, 1e8+24])
+                    raw = torch.tensor([
+                        [1., -2., 3., 4.],
+                        [1e20, -1e20, 1e20, -1e20],
+                        near,
+                        [1e20]*4,
+                        [1e38, -1e38, 1e38, -1e38],
+                    ], device=device, dtype=dtype)
+                    x = raw.T.contiguous().T.detach().requires_grad_()
+                    with context():
+                        y = norm(x)
+                        ordinary = native(x[:1])
+                    g = torch.tensor([
+                        [1., 2., -3., 4.],
+                        [1e20, 1e20, 2e20, 1e20],
+                        [2e18, -2e18, 1e18, 1e18],
+                        [2.**65, -2.**64, 2.**65, 2.**64],
+                        [2e37, 1e37, -1e37, 1e37],
+                    ], device=device, dtype=y.dtype).requires_grad_()
+                    xr = x.detach().double().requires_grad_()
+                    wr = norm.weight.detach().double().requires_grad_()
+                    br = norm.bias.detach().double().requires_grad_()
+                    gr = g.detach().double().requires_grad_()
+                    delta = xr - xr[..., :1].detach()
+                    center = delta - delta.mean(-1, keepdim=True)
+                    ref = center / (center.square().mean(-1, keepdim=True)
+                                    + norm.eps).sqrt() * wr + br
+                    actual = torch.autograd.grad(y, (x, norm.weight, norm.bias), g,
+                                                 create_graph=True)
+                    truth = torch.autograd.grad(ref, (xr, wr, br), gr, create_graph=True)
+                    tol = .025 if amp else 6e-6
+                    expected = truth[0].to(dtype).float()
+                    scale = expected.abs().amax(-1, keepdim=True).clamp_min(1e-30)
+                    self.assertTrue(all(torch.isfinite(v).all() for v in actual))
+                    torch.testing.assert_close(y[:1], ordinary, rtol=0, atol=0)
+                    native_dx = torch.autograd.grad(ordinary, x, g[:1])[0]
+                    torch.testing.assert_close(actual[0][:1], native_dx[:1], rtol=0, atol=0)
+                    torch.testing.assert_close(actual[0][1:].float()/scale[1:],
+                                               expected[1:]/scale[1:], rtol=tol, atol=tol)
+                    self.assertTrue((actual[0][3] == 0).all())
+                    torch.testing.assert_close(y[1:].float(), ref[1:].to(y.dtype).float(),
+                                               rtol=tol, atol=1e-5)
+                    for got, want in zip(actual[1:], truth[1:]):
+                        torch.testing.assert_close(got, want.float(), rtol=tol, atol=0)
+                    with torch.no_grad(), context():
+                        torch.testing.assert_close(norm(x.detach()), y.detach(), rtol=0, atol=0)
+                    self.assertEqual(set(norm.state_dict()), {"weight", "bias"})
+
+                    if not amp:
+                        # Mixed derivative in the near-constant candidate,
+                        # with live x, incoming direction, and learned weight.
+                        vector = torch.tensor([.25, -1., .5, 2.], device=device)
+                        hv = torch.autograd.grad((actual[0][2]/1e30*vector).sum(),
+                                                 (x, g, norm.weight))
+                        hv_ref = torch.autograd.grad((truth[0][2]/1e30*vector.double()).sum(),
+                                                     (xr, gr, wr))
+                        for got, want in zip(hv, hv_ref):
+                            magnitude = want.abs().amax().clamp_min(1e-38)
+                            torch.testing.assert_close(got.double()/magnitude, want/magnitude,
+                                                       rtol=2e-4, atol=2e-5)
+                        # Local JVP still applies the learned affine AFTER
+                        # the normalization Jacobian, unlike the input VJP.
+                        tangent = torch.ones_like(x)
+                        tangent[1:] = vector
+                        with torch.autograd.forward_ad.dual_level(), context():
+                            dual = torch.autograd.forward_ad.make_dual(x.detach(), tangent)
+                            primal, jvp = torch.autograd.forward_ad.unpack_dual(norm(dual))
+                        _, jvp_ref = torch.autograd.functional.jvp(
+                            lambda a: ((a-a.mean(-1, keepdim=True)) /
+                                       ((a-a.mean(-1, keepdim=True)).square().mean(-1, keepdim=True)
+                                        + norm.eps).sqrt()*wr.detach()+br.detach()),
+                            xr.detach(), tangent.double())
+                        torch.testing.assert_close(primal, y.detach(), rtol=0, atol=0)
+                        torch.testing.assert_close(jvp[1:], jvp_ref[1:].float(),
+                                                   rtol=2e-5, atol=1e-16)
+
+                    # A genuinely non-finite upstream remains non-finite,
+                    # without contaminating an independent finite input row.
+                    xb = raw[1:3].detach().requires_grad_()
+                    with context():
+                        yb = norm(xb)
+                    bad = g[1:3].detach().clone()
+                    bad[0, 0] = float("inf")
+                    gb = torch.autograd.grad(yb, xb, bad)[0]
+                    self.assertFalse(torch.isfinite(gb[0]).all())
+                    self.assertTrue(torch.isfinite(gb[1]).all())
+
+                    # Split physical multiplier >2**127: exact common
+                    # affine direction must remain zero, not 0*Inf.
+                    # Bias-free variant and explicit BF16 affine storage.
+                    upper = RangeSafeLayerNorm(4, bias=False).to(device, dtype=dtype)
+                    with torch.no_grad():
+                        upper.weight.fill_(2.**120)
+                    xu = torch.tensor([[1e20]*4], device=device,
+                                      dtype=dtype, requires_grad=True)
+                    with context():
+                        yu = upper(xu)
+                    gu = torch.full_like(yu, 2.**120)
+                    du, dw = torch.autograd.grad(yu, (xu, upper.weight), gu)
+                    self.assertTrue((du == 0).all())
+                    self.assertTrue((dw == 0).all())
+
+                    # Separate operand maxima are enormous, but each
+                    # actual paired product fits: do not scale by their
+                    # hypothetical product and erase the physical VJP.
+                    paired = RangeSafeLayerNorm(4).to(device)
+                    with torch.no_grad():
+                        paired.weight.copy_(torch.tensor(
+                            [2.**120, 2.**-100, -2.**120, 2.**-100], device=device))
+                    xp = raw[1:2].detach().requires_grad_()
+                    with context():
+                        yp = paired(xp)
+                    gp = torch.tensor([[2.**-100, 2.**120, 2.**-100, -2.**120]],
+                                      device=device, dtype=yp.dtype)
+                    dp = torch.autograd.grad(yp, xp, gp)[0]
+                    cp = xp.detach().double().requires_grad_()
+                    cc = cp - cp.mean(-1, keepdim=True)
+                    rp = cc/(cc.square().mean(-1, keepdim=True)+paired.eps).sqrt()
+                    rp = rp*paired.weight.detach().double()
+                    dp_ref = torch.autograd.grad(rp, cp, gp.double())[0].to(dtype)
+                    self.assertTrue((dp != 0).all())
+                    torch.testing.assert_close(dp.float(), dp_ref.float(), rtol=tol, atol=0)
+
     def test_layer_norm_protected_wide_direction_vjp_and_jvp(self):
         """The finite physical VJP must not inherit work-unit overflow."""
         from contextlib import nullcontext

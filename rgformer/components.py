@@ -114,7 +114,37 @@ def _layer_norm_work_moments(delta, unit, eps):
     return centered / denom, denom
 
 
-def _layer_norm_work_direction(delta, unit, eps, upstream):
+def _layer_norm_affine_direction(upstream, weight):
+    """Represent a finite wide g*weight using a shared row power of two.
+
+    Select by the actual paired operand exponents, not by the product of
+    separate maxima (which may belong to different channels). No product
+    is formed before this decision. Only possible FP32 product overflow
+    enters the extra work unit. Scale both live factors before multiplying;
+    distributing the shift per channel avoids needlessly underflowing one
+    of two very differently sized factors.
+    """
+    with torch.no_grad():
+        _, ge = torch.frexp(upstream.detach().abs())
+        _, we = torch.frexp(weight.detach().abs())
+        nonzero = (upstream.detach() != 0) & (weight.detach() != 0)
+        finite = (torch.isfinite(upstream.detach()).all(dim=-1, keepdim=True)
+                  & torch.isfinite(weight.detach()).all())
+        product_exponent = torch.where(nonzero, ge + we, 0)
+        peak_exponent = product_exponent.amax(dim=-1, keepdim=True)
+        shift = torch.where(finite & (peak_exponent > 128),
+                            (peak_exponent - 64).clamp(0, 192), 0)
+        # The two divisors must themselves be normal FP32 powers of two.
+        # Balance the scaled operand exponents wherever possible.
+        gshift = torch.div(shift + ge - we, 2, rounding_mode="floor")
+        gshift = torch.maximum(gshift, (shift - 120).clamp_min(0))
+        gshift = torch.minimum(gshift, shift.clamp_max(120))
+        gunit = torch.ldexp(torch.ones_like(upstream), gshift)
+        wunit = torch.ldexp(torch.ones_like(upstream), shift - gshift)
+    return (upstream / gunit) * (weight / wunit), shift
+
+
+def _layer_norm_work_direction(delta, unit, eps, upstream, affine_weight=None):
     """Evaluate the protected row's Jacobian in two binary work units.
 
     The normalization Jacobian is symmetric. Center the incoming direction,
@@ -123,6 +153,8 @@ def _layer_norm_work_direction(delta, unit, eps, upstream):
     reduction before the (potentially very large) feature unit is applied.
     """
     normalized, denom = _layer_norm_work_moments(delta, unit, eps)
+    if affine_weight is not None:
+        upstream, affine_shift = _layer_norm_affine_direction(upstream, affine_weight)
     with torch.no_grad():
         peak = upstream.detach().abs().amax(dim=-1, keepdim=True)
         peak = torch.where(torch.isfinite(peak), peak, 0.0)
@@ -131,8 +163,8 @@ def _layer_norm_work_direction(delta, unit, eps, upstream):
         # to put the largest magnitude below 2**64 leaves ample headroom
         # for the feature reductions while retaining more small lanes
         # than normalizing the largest direction all the way to one.
-        direction_unit = torch.ldexp(torch.ones_like(peak),
-                                     (exponent - 64).clamp(0, 64))
+        direction_shift = (exponent - 64).clamp(0, 64)
+        direction_unit = torch.ldexp(torch.ones_like(peak), direction_shift)
     direction = upstream / direction_unit
     centered = direction - direction.mean(dim=-1, keepdim=True)
     radial = (centered * normalized).mean(dim=-1, keepdim=True)
@@ -144,7 +176,22 @@ def _layer_norm_work_direction(delta, unit, eps, upstream):
     # Both work units are normal powers of two. Their ratio lies in
     # [2**-120, 2**64]; never restore the large upstream before removing
     # the feature unit. The final multiplication may genuinely overflow.
-    return (tangent / denom) * (direction_unit / unit)
+    if affine_weight is None:
+        return (tangent / denom) * (direction_unit / unit)
+
+    # A product work exponent can exceed the representable FP32 scale.
+    # Combine all exponents before restoring the physical direction, then
+    # use at most two normal powers. Never form 2**affine_shift itself or
+    # shrink by the feature unit before restoring a wide affine product.
+    # For positive final exponents both factors are >=1, so a zero tangent
+    # stays zero even when the combined multiplier alone would overflow.
+    with torch.no_grad():
+        feature_shift = torch.frexp(unit)[1] - 1
+        physical_shift = affine_shift + direction_shift - feature_shift
+        first_shift = physical_shift.clamp(-120, 120)
+        first = torch.ldexp(torch.ones_like(unit), first_shift)
+        second = torch.ldexp(torch.ones_like(unit), physical_shift - first_shift)
+    return ((tangent / denom) * first) * second
 
 
 class _RangeSafeNormalized(torch.autograd.Function):
@@ -178,6 +225,63 @@ class _RangeSafeNormalized(torch.autograd.Function):
             return torch.zeros_like(delta)
         with fp32(delta):
             return _layer_norm_work_direction(delta, unit, ctx.eps, ddelta)
+
+
+class _RangeSafeAffineNormalized(torch.autograd.Function):
+    """Protected normalization and learned affine, fused only for the VJP.
+
+    The forward is the original FP32 normalization followed by addcmul
+    (or multiplication without bias). Weight/bias gradients retain the
+    ordinary affine reduction, while the input VJP can represent g*weight
+    outside FP32 until the physical feature scale has been applied.
+    """
+
+    @staticmethod
+    def forward(delta, unit, eps, weight, bias):
+        normalized = _layer_norm_work_moments(delta, unit, eps)[0]
+        if bias is not None:
+            return torch.addcmul(bias, normalized, weight)
+        return normalized * weight
+
+    @staticmethod
+    def setup_context(ctx, inputs, output):
+        delta, unit, eps, weight, bias = inputs
+        ctx.eps = eps
+        ctx.save_for_backward(delta, unit, weight)
+        ctx.save_for_forward(delta, unit, weight)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        delta, unit, weight = ctx.saved_tensors
+        with fp32(delta):
+            dx = dw = db = None
+            if ctx.needs_input_grad[0]:
+                dx = _layer_norm_work_direction(delta, unit, ctx.eps,
+                                                grad_output, weight)
+            if ctx.needs_input_grad[3]:
+                # Recompute a live normalized feature, with EC-205's
+                # protected VJP for mixed derivatives of the weight grad.
+                normalized = _RangeSafeNormalized.apply(delta, unit, ctx.eps)
+                dw = (grad_output * normalized).sum_to_size(weight.shape)
+            if ctx.needs_input_grad[4]:
+                db = grad_output.sum_to_size(weight.shape)
+        return dx, None, None, dw, db
+
+    @staticmethod
+    def jvp(ctx, ddelta, _dunit, _deps, dweight, dbias):
+        delta, unit, weight = ctx.saved_tensors
+        with fp32(delta):
+            # Preserve the previous local forward-mode affine rule. The
+            # wide-product recovery above concerns the input VJP, whose
+            # multiplication occurs before the normalization Jacobian.
+            tangent = (_layer_norm_work_direction(delta, unit, ctx.eps, ddelta)
+                       * weight if ddelta is not None else torch.zeros_like(delta))
+            if dweight is not None:
+                normalized = _layer_norm_work_moments(delta, unit, ctx.eps)[0]
+                tangent = tangent + normalized * dweight
+            if dbias is not None:
+                tangent = tangent + dbias
+            return tangent
 
 
 class RangeSafeLayerNorm(nn.LayerNorm):
@@ -269,15 +373,14 @@ class RangeSafeLayerNorm(nn.LayerNorm):
                 _, exponent = torch.frexp(largest)
                 unit = torch.ldexp(torch.ones_like(largest),
                                    (exponent - 1).clamp(0, 120))
-            normalized = _RangeSafeNormalized.apply(delta, unit, self.eps)
             if self.weight is not None:
-                weight = self.weight.float()
+                bias = self.bias.float() if self.bias is not None else None
+                normalized = _RangeSafeAffineNormalized.apply(
+                    delta, unit, self.eps, self.weight.float(), bias)
+            else:
+                normalized = _RangeSafeNormalized.apply(delta, unit, self.eps)
                 if self.bias is not None:
-                    normalized = torch.addcmul(self.bias.float(), normalized, weight)
-                else:
-                    normalized = normalized * weight
-            elif self.bias is not None:
-                normalized = normalized + self.bias.float()
+                    normalized = normalized + self.bias.float()
             corrected = normalized.to(native.dtype)
         return torch.where(protect, corrected, native)
 
