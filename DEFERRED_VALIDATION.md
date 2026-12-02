@@ -1,10 +1,10 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.197 / EC-197。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.198 / EC-198。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-本轮新增 EC-197 共享 FP32 总体标准差池化上端量程与次正规中点精确舍入及相关专项，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
+本轮新增 EC-198 共享 FP32 mean/std 联合 VJP 的精确一次舍入及相关专项，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -1212,3 +1212,10 @@ py -3.11 diagnose.py infer --checkpoint model.pt --input scan.txt --timeout-seco
 - 适用边界：仅对已选有限存储 token 的总体标准差前向保证精确 nearest-even 舍入，以真实有效 count 为分母；原未选普通行、EC-196 的 norm/尾数 VJP 及高阶方向、极端真实 count 的旧 FP32 反向计数、上游 FTZ/投影丢失和 BF16 后续消费不在该承诺内。13/21-limb 分块矩、24-limb 方差分子与26-limb比较空间、候选索引及额外整数平方/中点搜索开销须在目标 GPU 正式容量实测；65536约束工作块而非全局内存。目标 Windows/CUDA BF16、FTZ、实际默认容量资源/吞吐、真实工业学习、正常 EOS/P5、完整 test_core/CLI、TensorBoard、第三方 PLY 及全部历史有效待验集中验收。
 - 不要求用户逐轮分散验证，以上并入最终统一验收。EC-01 至 EC-196 全部历史有效待验保留。
 
+## EC-198 · 共享 FP32 mean/std 联合 VJP 的精确一次舍入
+
+- Linux / Python 3.13.5 / PyTorch 2.10.0+cpu；新增2项专项与前轮34项直接相关功能回归同次全部通过（36项，22.112秒，0失败、0错误、0跳过，退出码0）。CUDA 不可用。
+- 目标 Windows/Python3.11/CUDA BF16：移植并复跑 `tests.geometry_convolution.TestComponents.test_pooling_joint_moment_vjp_single_rounding` 与 `tests.geometry_convolution.TestComponents.test_mlp_ca_joint_moment_vjp_reaches_real_gate` 及前轮34项直接相关回归；按实际存储 FP32 token、上游及有效 int64 count 的独立 host 任意精度整数参考，核对联合微小结果、精确中点/负零、无理方向与宽指数强抵消、上端量程、真常值/单 token/空 mask、真实非有限、非连续分组及跨块、零 norm 的真实存储 token 检查、局部/全域中点搜索、真实 MLP CA 输入与学习权重、BF16 autocast、checkpoint/RNG 和混合高阶。复核目标设备 int64 scatter/carry/乘积与比较、native FTZ 以及整数值写回后实际下游消费。
+- 正式容量测量联合候选比例、普通候选形成及同步、每行矩累加、整数平方与中点搜索次数、48-limb lane 银行的并存内存、完整索引和输出 clone、实际 allocator 峰值与训练/推理吞吐。CPU 定向证据不替代目标环境实测。
+- 适用边界：仅保证已选有限存储 token、两路有限非零存储上游、实际有效 count>1 的联合一阶 VJP 按真实总体方差一次 nearest-even 舍入；原未选普通 lane、独立 mean-only/std-only 分支、真实非有限因子、高阶 live 图的极端数值、上游已丢失的位和后续 BF16/FTZ 消费不在恢复承诺内。新增 row/lane 候选、非零索引同步、整数平方/进位与多次中点比较可能增加设备资源代价；65536仅限制单次 token 工作块及每个48-limb 比较银行，不是全部索引、完整结果 clone、并存整数银行或全局峰值上限。目标 Windows/CUDA BF16、FTZ、实际默认容量资源/吞吐、真实工业数据学习、正常 EOS/P5、完整 test_core/CLI、真实 TensorBoard、第三方 PLY 及全部历史有效待验集中验收。
+- 不要求用户逐轮分散验证；EC-01 至 EC-197 全部历史有效待验保留，以上并入最后统一验收。

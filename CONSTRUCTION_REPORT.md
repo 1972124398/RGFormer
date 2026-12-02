@@ -1,4 +1,69 @@
-# RGFormer 施工证据 · v4.1.197 / EC-197
+# RGFormer 施工证据 · v4.1.198 / EC-198
+
+## EC-198 · 共享 FP32 mean/std 联合 VJP 的精确一次舍入
+
+**状态：** 本轮生产源码整改完成，目标环境与真实数据待统一验收。输入 v4.1.197 / Git `766656c8a2d4ed12040964a1f9493bd7ff8b7929`；输入 ZIP SHA256 `0c77f162550123eb6b93f584dbcd1bd725b91056fadf59ea8d043d4c50f22d0e`。
+
+### 缺陷与生产实现
+
+依据 DESIGN §3.3（MLP Channel Attention）/ §8.3，EC-198 修复共享 mean/std 两个输出的联合反向在分别舍入、近抵消与范围边界下丢失可表示梯度的问题。原 x=[-1,1]、g_mean=g_std=2**-149，实际基线梯度字为 [0,0]；现恢复为 [0,1]（即 [0,2**-149]），负向同样恢复。保留既有前向及 EC-196/197 的标准差恢复、独立 mean-only/std-only 路径和普通 live FP32 VJP。仅当实际存储两路上游均有限非零、有效 count>1，且联合结果处于微小区、强抵消区、上端量程、非有限中间值或可能丢失的 native 零 norm 时，选择有效 lane 恢复。对零 norm 且无其他异常的候选先分块检查真实有效 token 存储位，普通常值行不做整数方差与搜索。按实际存储 FP32 token 分块累计精确 S=sum(X)、Q=sum(X**2)，n 为实际有效 int64 count，V=n*Q-S**2，C=n*X_i-S；X、G、H 均以最小次正规 2**-149 为整数单位。联合 VJP 在该单位内为 (G+H*C/sqrt(V))/n。针对 FP32 相邻字的中点 T，先判符号，再比较 (2*G-2*n*T)**2*V 与 (2*H*C)**2 的整数大小，实现有理/无理联合梯度一次 nearest-even 舍入，精确处理符号、负零、次正规及中点 sticky；真常值行沿零 std 子梯度约定。原 native 结果只作为搜索种子，精确中点建立局部 bracket，必要时完整字域搜索。行共享 13/21-limb 累加与 24-limb 方差；每个比较 lane 最大单个整数银行为48个 radix-2**30 int64 limb，分块限制 token 工作项及每个 lane 银行，无 FP64 设备计算、无 K×K 张量。紧凑恢复值覆盖旧联合梯度的一阶数值；原 live 图保留混合高阶导数和 checkpoint/RNG。真实 MLP CA 的学习型均值/std 权重联合梯度恢复，实际 FP32 与 CPU BF16 autocast、有效 mask 及无效 padding 保持；不修改正式数学、参数布局、数据、权重或配置。
+
+- `rgformer/_fp32_words.py`：共享实际存储整数总体矩；新增有限 FP32 字解包、符号优先的整数根式比较、真实联合 VJP 中点判定与完整有限/Inf 字域 bracket 搜索。原 EC-197 前向标准差复用同一矩构造，保留原比较和舍入逻辑。
+- `rgformer/components.py`：仅在两路上游均存在并符合有限异常候选时，从有效原始 token 重算每行矩，分块恢复被选联合梯度并在原 live VJP 的出口紧凑写回；保留独立分支、普通常值、原 mask 和混合高阶图。
+- `tests/geometry_convolution.py`：新增独立 host 任意精度整数参考及真实 MLP CA 学习门控测试，覆盖原反例、负向、signed zero、midpoint、无理方向、宽指数高精度抵消、非连续布局、真实 count、异常 seed、真实非有限、CPU BF16 与 checkpoint/RNG、高阶图。
+
+### 实际验证
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu；新增2项专项与前轮34项直接相关功能回归同次全部通过（36项，22.112秒，0失败、0错误、0跳过，退出码0）。CUDA 不可用。
+
+实际同次执行的定向回归入口：
+
+- `tests.geometry_convolution.TestComponents.test_pooling_joint_moment_vjp_single_rounding`
+- `tests.geometry_convolution.TestComponents.test_mlp_ca_joint_moment_vjp_reaches_real_gate`
+- `tests.geometry_convolution.TestComponents.test_pooling_std_exact_upper_and_tiny_rounding`
+- `tests.geometry_convolution.TestComponents.test_mlp_ca_finite_upper_std_reaches_real_gate`
+- `tests.geometry_convolution.TestComponents.test_pooling_std_wide_centered_gradient_recovery`
+- `tests.geometry_convolution.TestComponents.test_mlp_ca_wide_centered_gradient_reaches_real_gate`
+- `tests.geometry_convolution.TestComponents.test_pooling_exact_stored_mean_wide_span_and_rounding`
+- `tests.geometry_convolution.TestComponents.test_wide_span_mean_reaches_real_ca_and_gc`
+- `tests.geometry_convolution.TestComponents.test_pooling_preserves_signed_mean_and_std_center`
+- `tests.geometry_convolution.TestComponents.test_channel_attention_retains_cancelling_mean_in_learned_gate`
+- `tests.geometry_convolution.TestComponents.test_pooling_vjp_grouped_extreme_scales_and_padding`
+- `tests.geometry_convolution.TestComponents.test_pooling_std_retains_near_mean_mixed_sign_token`
+- `tests.geometry_convolution.TestComponents.test_mlp_ca_std_near_mean_gradient_checkpoint`
+- `tests.geometry_convolution.TestComponents.test_pooling_gc_mean_layout_and_higher_order`
+- `tests.geometry_convolution.TestComponents.test_eca_pooling_vjp_real_gate`
+- `tests.geometry_convolution.TestComponents.test_scaled_masked_token_statistics_and_gradients`
+- `tests.geometry_convolution.TestComponents.test_ca_nonfinite_padding_cannot_contaminate_gate_gradient`
+- `tests.geometry_convolution.TestComponents.test_ca_identity_padding_and_zero_variance`
+- `tests.geometry_convolution.TestConvolutions.test_gc_unweighted_mean_retains_signed_message_tail`
+- `tests.geometry_convolution.TestConvolutions.test_finite_large_gc_normalized_and_optional_mean`
+- `tests.geometry_convolution.TestConvolutions.test_gc_forward_backward_direct`
+- `tests.geometry_convolution.TestConvolutions.test_empty_neighborhood_and_invalid_padding`
+- `tests.geometry_convolution.TestConvolutions.test_cpu_bf16`
+- `tests.incremental_decoder.TestDecoderMath.test_d4_history_and_odd_position`
+- `tests.incremental_decoder.TestDecoderMath.test_history_corner_mean_finite_and_d4_consistent`
+- `tests.incremental_decoder.TestDecoderMath.test_history_corner_signed_mean_reaches_real_history_projection`
+- `tests.incremental_decoder.TestDecoderMath.test_four_corner_mean_vjp_and_no_grad`
+- `tests.incremental_decoder.TestDecoderMath.test_history_corner_pool_real_geometry_gradient`
+- `tests.incremental_decoder.TestIncrementalIntegration.test_fixed_kv_history_and_cross_step_gradients`
+- `tests.incremental_decoder.TestIncrementalIntegration.test_checkpoint_equivalence`
+- `tests.incremental_decoder.TestIncrementalIntegration.test_cpu_bf16`
+- `tests.observation_encoder.TestObservationHierarchy.test_gc_residual_chunk_checkpoint_matches_whole_residual`
+- `tests.observation_encoder.TestObservationHierarchy.test_grc_residual_checkpoints_match_whole_block`
+- `tests.observation_encoder.TestObservationHierarchy.test_cpu_bf16`
+- `tests.dual_memory.TestDualMemoryIntegration.test_checkpoint_rng_gradients_and_chunks`
+- `tests.dual_memory.TestDualMemoryIntegration.test_cpu_bf16`
+
+测试解释器启动出现与 RGFormer 无关的电子表格 runtime warmup 警告，未影响 unittest 执行及退出码。未重跑全量 test_core、完整训练 CLI 或目标 GPU。
+
+### 边界与后续
+
+适用边界：仅保证已选有限存储 token、两路有限非零存储上游、实际有效 count>1 的联合一阶 VJP 按真实总体方差一次 nearest-even 舍入；原未选普通 lane、独立 mean-only/std-only 分支、真实非有限因子、高阶 live 图的极端数值、上游已丢失的位和后续 BF16/FTZ 消费不在恢复承诺内。新增 row/lane 候选、非零索引同步、整数平方/进位与多次中点比较可能增加设备资源代价；65536仅限制单次 token 工作块及每个48-limb 比较银行，不是全部索引、完整结果 clone、并存整数银行或全局峰值上限。目标 Windows/CUDA BF16、FTZ、实际默认容量资源/吞吐、真实工业数据学习、正常 EOS/P5、完整 test_core/CLI、真实 TensorBoard、第三方 PLY 及全部历史有效待验集中验收。
+
+后续施工边界：EC-197 记载的联合 VJP 缺陷本轮已整改。独立 std-only 的 EC-196 尾数/norm 路径和未选普通联合 lane 尚不承诺全域正确舍入；后续按正式规范继续定位可复现的真实生产缺陷，不把本轮扩大为第二个 EC。
+
+---
 
 ## EC-197 · 共享 FP32 总体标准差池化上端量程与次正规中点精确舍入
 

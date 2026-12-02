@@ -16,7 +16,8 @@ from ._fp32_words import (_mantissa_product_parts, _two_sum, add_words, sum_word
                           _accumulate_fp32_products, _carry_product_digits,
                           _round_fp32_radix, _round_scaled_fp32_radix,
                           _accumulate_fp32_mean_terms, _round_fp32_mean_digits,
-                          _normalized_fp32_radix, _round_fp32_population_std)
+                          _normalized_fp32_radix, _round_fp32_population_std,
+                          _population_integer_moments, _round_fp32_joint_moment_vjp)
 
 
 def fp32(x: torch.Tensor):
@@ -1277,6 +1278,121 @@ def _std_gradient_repairs(safe, mask, count, root_count, centered, length,
     return torch.cat(output_indices), torch.cat(output_values)
 
 
+
+@torch.no_grad()
+def _joint_moment_gradient_repairs(safe, mask, length, grad_mean, grad_std,
+                                   mean_grad, std_grad, ordinary):
+    """Repair exceptional combined mean/std VJP lanes from stored operands.
+
+    Both outputs must have finite, nonzero stored upstreams. Select a
+    tiny joint result, severe cancellation, a nonfinite intermediate, or
+    a possible lost variance (zero native norm with multiple real tokens).
+    Outside these candidates keep the original fast, live FP32 VJP.
+    Real nonfinite tokens/upstreams retain their native semantics. Each
+    selected feature row shares its exact S, Q and count across lanes;
+    both token gathering and wide integer lane scratch are streamed.
+    """
+    valid = mask[:, None, :, None] if safe.ndim == 4 else mask[..., None]
+    count = mask.sum(-1, dtype=torch.int64)
+    count_view = count.reshape((count.shape[0],) + (1,) * (length.ndim - 1))
+    active = ((count_view > 1) & torch.isfinite(grad_mean) & torch.isfinite(grad_std)
+              & _stored_fp32_nonzero(grad_mean.resolve_neg())
+              & _stored_fp32_nonzero(grad_std.resolve_neg()))
+    if not bool(active.any()):
+        return None, None
+    info = torch.finfo(torch.float32)
+    magnitude = torch.maximum(mean_grad.abs(), std_grad.abs())
+    near = ordinary.abs() <= magnitude * (32 * info.eps)
+    tiny = ordinary.abs() <= 2 * info.tiny
+    wide = ((ordinary.abs() >= 2.**127) | ~torch.isfinite(ordinary)
+            | ~torch.isfinite(mean_grad) | ~torch.isfinite(std_grad))
+    exceptional = valid & active.unsqueeze(-2) & (tiny | near | wide)
+    exceptional_rows = exceptional.any(-2)
+    lost_norm = (length == 0).unsqueeze(-2)
+    lanes = (exceptional | (valid & active.unsqueeze(-2) & lost_norm)).transpose(-2, -1)
+    bank = safe.transpose(-2, -1)
+    estimate = ordinary.transpose(-2, -1)
+    shape, width = bank.shape[:-1], bank.shape[-1]
+    selected = lanes.any(-1).reshape(-1).nonzero(as_tuple=True)[0]
+    if selected.numel() == 0:
+        return None, None
+
+    # Limit each moment bank and each surd-comparison bank separately.
+    # The largest comparison bank has 48 limbs per lane.
+    lane_chunk = max(1, _MEAN_REPAIR_ITEMS // 48)
+    row_chunk = max(1, min(_MEAN_REPAIR_ITEMS // width, lane_chunk))
+    output_indices, output_values = [], []
+    for start in range(0, selected.numel(), row_chunk):
+        flat = selected[start:start + row_chunk]
+        ix = torch.unravel_index(flat, shape)
+        # Only a lost-norm candidate needs a stored distinctness check.
+        # Ordinary constant feature rows keep their zero std subgradient
+        # without running the expensive integer variance/search.
+        check = ((length[ix] == 0) & ~exceptional_rows[ix]).nonzero(as_tuple=True)[0]
+        if check.numel():
+            check_ix = tuple(i[check] for i in ix)
+            batch = check_ix[0]
+            first = mask.to(torch.int32).argmax(-1)
+            anchor = bank[check_ix + (first[batch],)]
+            anchor = anchor.resolve_neg().contiguous().view(torch.int32)[:, None]
+            distinct = torch.zeros_like(check, dtype=torch.bool)
+            check_chunk = max(1, _MEAN_REPAIR_ITEMS // check.numel())
+            for k in range(0, width, check_chunk):
+                stop = min(k + check_chunk, width)
+                values = bank[check_ix + (slice(k, stop),)]
+                bits = values.resolve_neg().contiguous().view(torch.int32)
+                distinct |= ((bits != anchor)
+                             & (((bits | anchor) & 0x7fffffff) != 0)
+                             & mask[batch, k:stop]).any(-1)
+            keep = torch.ones_like(flat, dtype=torch.bool)
+            keep[check] = distinct
+            keep = keep.nonzero(as_tuple=True)[0]
+            if keep.numel() == 0:
+                continue
+            ix = tuple(i[keep] for i in ix)
+            flat = flat[keep]
+        rows = flat.numel()
+        term_chunk = max(1, _MEAN_REPAIR_ITEMS // rows)
+        finite = torch.ones(rows, dtype=torch.bool, device=safe.device)
+        sums = torch.zeros((rows, 13), dtype=torch.int64, device=safe.device)
+        squares = torch.zeros((rows, 21), dtype=torch.int64, device=safe.device)
+        for k in range(0, width, term_chunk):
+            if k:
+                _carry_product_digits(sums)
+                _carry_product_digits(squares)
+            terms = bank[ix + (slice(k, min(k + term_chunk, width)),)]
+            good = torch.isfinite(terms)
+            finite &= good.all(-1)
+            terms = terms.masked_fill(~good, 0.)
+            _accumulate_fp32_mean_terms(sums, terms)
+            _accumulate_fp32_products(squares, terms, terms)
+        keep = finite.nonzero(as_tuple=True)[0]
+        if keep.numel() == 0:
+            continue
+        ix = tuple(i[keep] for i in ix)
+        flat = flat[keep]
+        signed_sum, n, variance = _population_integer_moments(
+            sums[keep], squares[keep], count[ix[0]])
+        gm, gs = grad_mean[ix], grad_std[ix]
+
+        for k in range(0, width, term_chunk):
+            stop = min(k + term_chunk, width)
+            row, col = lanes[ix + (slice(k, stop),)].nonzero(as_tuple=True)
+            col = col + k
+            for offset in range(0, row.numel(), lane_chunk):
+                rr = row[offset:offset + lane_chunk]
+                cc = col[offset:offset + lane_chunk]
+                lane_ix = tuple(i[rr] for i in ix) + (cc,)
+                repaired = _round_fp32_joint_moment_vjp(
+                    signed_sum[rr], n[rr], variance[rr], bank[lane_ix],
+                    gm[rr], gs[rr], estimate[lane_ix])
+                output_indices.append(flat[rr] * width + cc)
+                output_values.append(repaired)
+    if not output_indices:
+        return None, None
+    return torch.cat(output_indices), torch.cat(output_values)
+
+
 @torch.no_grad()
 def _repair_std_rows(result, safe, mask, length, first):
     """Restore finite population std at the upper and tiny FP32 boundaries.
@@ -1448,7 +1564,17 @@ class _PooledMeanStd(torch.autograd.Function):
                 if indices is not None:
                     std_grad = _SelectedGradientValues.apply(
                         std_grad.transpose(-2, -1), indices, values).transpose(-2, -1)
-                grad = std_grad if grad is None else grad + std_grad
+                if grad is None:
+                    grad = std_grad
+                else:
+                    mean_grad = grad
+                    grad = mean_grad + std_grad
+                    indices, values = _joint_moment_gradient_repairs(
+                        safe, mask, length, grad_mean, grad_std,
+                        mean_grad, std_grad, grad)
+                    if indices is not None:
+                        grad = _SelectedGradientValues.apply(
+                            grad.transpose(-2, -1), indices, values).transpose(-2, -1)
             return (None if grad is None else zero_invalid(grad, mask)), None, None
 
 
@@ -1462,8 +1588,11 @@ def masked_mean_std(x: torch.Tensor, mask: torch.Tensor):
     Selected upper-range and tiny standard deviations use exact stored
     variance midpoint comparisons; the ordinary vector_norm stays native.
     Near-mean std gradients recover the original stored centered numerator
-    before applying the upstream in separate binary units. True nonfinite
-    inputs retain the native path; FP32 norm and final-result limits apply.
+    before applying the upstream in separate binary units. Selected tiny,
+    cancelling or range-exceptional joint mean/std gradients compare the
+    exact stored-token surd to FP32 midpoints before a single rounding.
+    True nonfinite inputs retain the native path; unselected lanes keep
+    the ordinary FP32 norm and final-result limits.
     """
     with fp32(x):
         safe = zero_invalid(x.float(), mask)

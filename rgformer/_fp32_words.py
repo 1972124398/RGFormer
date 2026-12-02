@@ -376,6 +376,150 @@ def _std_above_midpoint(numerator, count_square, lower_bits):
     return (a > b) | ((a == b) & ((lower_bits & 1) != 0))
 
 
+
+def _population_integer_moments(sum_digits, square_digits, count):
+    """Exact S, n and n*Q-S**2 in units of minsub and minsub squared.
+
+    Twelve limbs cover signed S for a legal int64 token count, three
+    cover n and twenty-four cover the nonnegative variance numerator.
+    The mean accumulator has 25 extra low bits, all zero here.
+    """
+    mask = (1 << 30) - 1
+    magnitude, negative = _radix_magnitude(sum_digits)
+    s = ((magnitude[:, :12] >> 25)
+         | ((magnitude[:, 1:13] & ((1 << 25) - 1)) << 5))
+    q, _ = _radix_magnitude(square_digits)
+    n = torch.stack((count & mask, (count >> 30) & mask, count >> 60), -1)
+    variance = _unsigned_radix_product(n, q) - _unsigned_radix_product(s, s)
+    _carry_product_digits(variance)
+    signed_sum = torch.where(negative[:, None], -s, s)
+    return signed_sum, n, variance
+
+
+def _fp32_word_integer(word, *, twice=False, midpoint=False):
+    """Decode finite FP32 magnitude in 2**-149 integer units.
+
+    For midpoint, return twice the midpoint between word and word+1.
+    The last finite word uses the virtual 2**128 endpoint: its midpoint
+    is the IEEE overflow rounding threshold, not infinity itself.
+    """
+    exponent = (word >> 23) & 255
+    significand = ((word & ((1 << 23) - 1))
+                   | ((exponent != 0).to(torch.int64) << 23))
+    if twice or midpoint:
+        significand = 2 * significand + int(midpoint)
+    shift = exponent.clamp_min(1) - 1
+    index = (shift // 30)[:, None]
+    shifted = significand << (shift % 30)
+    digits = word.new_zeros((word.numel(), 10))
+    digits.scatter_(1, index, (shifted & ((1 << 30) - 1))[:, None])
+    digits.scatter_(1, index + 1, (shifted >> 30)[:, None])
+    return digits
+
+
+def _compare_unsigned_radix(left, right):
+    """Return the sign of the difference of equal-width canonical banks."""
+    positions = torch.arange(left.shape[-1], device=left.device, dtype=torch.int64)
+    top = torch.where(left != right, positions, 0).amax(-1, keepdim=True)
+    a = left.gather(1, top).squeeze(-1)
+    b = right.gather(1, top).squeeze(-1)
+    return (a > b).to(torch.int64) - (a < b).to(torch.int64)
+
+
+@torch.no_grad()
+def _round_fp32_joint_moment_vjp(signed_sum, n, variance, token,
+                                 grad_mean, grad_std, seed):
+    """Correctly round selected *joint* mean/population-std VJP lanes.
+
+    Let delta=2**-149; X, G, H are stored token and upstreams in delta
+    units, S=sum(X), V=n*sum(X**2)-S**2, C=n*X-S. The joint derivative
+    in delta units is (G + H*C/sqrt(V))/n. At a constant row C=0, use
+    V=1 to express the existing zero std subgradient without 0/0.
+
+    To compare with a candidate midpoint T, compare the sign of
+    (2*G - 2*n*T)*sqrt(V) + 2*H*C. Compare magnitudes by squaring only
+    after recording the signs. This avoids both premature rounding of
+    the two branches and loss of an arbitrarily small cancellation
+    residual, even at a subnormal/overflow tie. The largest scratch
+    (48 radix limbs) covers A**2*V: |A|<2**342 and V<2**680.
+    No floating sqrt, division, signed overflow or FP64 arithmetic
+    participates in the rounding decision. The native seed merely
+    narrows a bracket; the full word search is a correctness fallback.
+    """
+    def words(value):
+        bits = value.resolve_neg().contiguous().view(torch.int32).to(torch.int64)
+        return bits & 0x7fffffff, bits < 0
+
+    xword, xneg = words(token)
+    gword, gneg = words(grad_mean)
+    hword, hneg = words(grad_std)
+    x = _fp32_word_integer(xword)
+    nx = _unsigned_radix_product(n, x)[:, :12]
+    c, cneg = _radix_magnitude(torch.where(xneg[:, None], -nx, nx) - signed_sum)
+    h = _fp32_word_integer(hword, twice=True)
+    b = _unsigned_radix_product(h, c)
+    bsign = torch.where(b.any(-1), torch.where(hneg ^ cneg, -1, 1), 0)
+    b_square = _unsigned_radix_product(b, b)
+    b_square = torch.cat((b_square, b_square.new_zeros((b.shape[0], 4))), -1)
+    constant = ~variance.any(-1)
+    # Clone: each lane owns its comparison scratch; shared row moments
+    # remain unchanged for other selected lanes.
+    variance = variance.clone()
+    variance[:, 0] = torch.where(constant, 1, variance[:, 0])
+
+    g = _fp32_word_integer(gword, twice=True)
+    g = torch.cat((g, g.new_zeros((g.shape[0], 2))), -1)
+    g = torch.where(gneg[:, None], -g, g)
+
+    def sign_of_surd(a, sign_b):
+        a, aneg = _radix_magnitude(a)
+        sign_a = torch.where(a.any(-1), torch.where(aneg, -1, 1), 0)
+        a_square = _unsigned_radix_product(a, a)
+        av = _unsigned_radix_product(a_square, variance)
+        cmp = _compare_unsigned_radix(av, b_square)
+        # Equal signs need no magnitude comparison. For opposite
+        # signs the larger squared magnitude determines the sign.
+        return torch.where(sign_a == sign_b, sign_a,
+                           torch.where(sign_a == 0, sign_b,
+                                       torch.where(sign_b == 0, sign_a, cmp * sign_a)))
+
+    sign = sign_of_surd(g, bsign)
+    if bool((sign == 0).all()):
+        return torch.zeros_like(seed)
+    negative = sign < 0
+    g = torch.where(negative[:, None], -g, g)
+    bsign = torch.where(negative, -bsign, bsign)
+    max_word, inf_word = 0x7f7fffff, 0x7f800000
+
+    def above(lower_bits):
+        # The upper search endpoint is the infinity word. Evaluate its
+        # unused midpoint at the last finite word instead of decoding Inf.
+        middle = _fp32_word_integer(lower_bits.clamp_max(max_word), midpoint=True)
+        threshold = _unsigned_radix_product(n, middle)[:, :12]
+        cmp = sign_of_surd(g - threshold, bsign)
+        return (cmp > 0) | ((cmp == 0) & ((lower_bits & 1) != 0))
+
+    estimate, _ = words(seed)
+    estimate = estimate.clamp_max(inf_word)
+    estimate = torch.where(sign == 0, 0, estimate)
+    lo = (estimate - 4).clamp_min(0)
+    hi = (estimate + 4).clamp_max(inf_word)
+    bracketed = ((lo == 0) | above((lo - 1).clamp_min(0))) & (
+        (hi == inf_word) | ~above(hi))
+    if bool(bracketed.all()):
+        steps = 4
+    else:
+        lo = torch.where(bracketed, lo, 0)
+        hi = torch.where(bracketed, hi, inf_word)
+        steps = 31
+    for _ in range(steps):
+        mid = (lo + hi) >> 1
+        up = above(mid) & (lo < hi)
+        hi = torch.where(up, hi, mid)
+        lo = torch.where(up, mid + 1, lo)
+    return (lo | (negative.to(torch.int64) << 31)).to(torch.int32).view(torch.float32)
+
+
 @torch.no_grad()
 def _round_fp32_population_std(sum_digits, square_digits, count, seed):
     """Round selected finite stored-token population std to nearest-even.
@@ -394,16 +538,8 @@ def _round_fp32_population_std(sum_digits, square_digits, count, seed):
     the full finite positive word range if the estimate is farther away.
     No approximation or upper-end clipping decides the returned word.
     """
-    mask = (1 << 30) - 1
-    signed_sum, _ = _radix_magnitude(sum_digits)
-    # Remove the 25 extra low bits from the mean accumulator. A sum
-    # magnitude needs at most 340 bits, hence twelve radix limbs.
-    s = (signed_sum[:, :12] >> 25) | ((signed_sum[:, 1:13] & ((1 << 25) - 1)) << 5)
-    q, _ = _radix_magnitude(square_digits)
-    n = torch.stack((count & mask, (count >> 30) & mask, count >> 60), -1)
-    nq = _unsigned_radix_product(n, q)
-    ss = _unsigned_radix_product(s, s)
-    numerator = (nq - ss) * 4
+    _, n, variance = _population_integer_moments(sum_digits, square_digits, count)
+    numerator = variance * 4
     _carry_product_digits(numerator)
     numerator = torch.cat((numerator, numerator.new_zeros((count.numel(), 2))), -1)
     count_square = _unsigned_radix_product(n, n)
