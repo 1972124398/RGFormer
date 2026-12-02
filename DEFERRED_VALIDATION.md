@@ -1,10 +1,10 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.165 / EC-165。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.166 / EC-166。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-本轮新增 EC-165 Encoder 同一有序观测集合的空间注意力 key 布局跨 GRC Block 复用及相关功能专项，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
+本轮新增 EC-166 Encoder 静态同集合空间注意力逐边几何有界复用及相关功能专项，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -992,3 +992,10 @@ py -3.11 diagnose.py infer --checkpoint model.pt --input scan.txt --timeout-seco
 - [ ] 目标 Windows/Python3.11/CUDA BF16 执行 `tests.observation_encoder.TestObservationHierarchy.test_encoder_attention_layout_reuse_real_hierarchy`、`tests.observation_encoder.TestObservationHierarchy.test_encoder_attention_layout_live_coordinates_and_isolation` 及实际 GRC、双记忆、正式 N+1 相关回归；新增专项当前 CPU 实测，实机应补充 CUDA 参数化场景。确认同一有序坐标/mask 身份、跨采样隔离、混合/关闭偏置、无/单消费者、NaN padding/全空样本、连续坐标/特征 VJP、独立学习权重及完整跨步反向，原生 autocast/Dropout/DropPath/RNG 和整 residual/分块 checkpoint。共享梯度累加末位按正式容差实测。
 - [ ] 目标默认容量、同容量合法配置及真实数据，测量布局创建与保存张量、实际 CUDA autocast/SDPA 后端、跨块生命周期、allocator 峰值及完整前后向/推理吞吐。实际小容量7→3及默认理论9→3仅为布局准备次数，非整网性能保证。
 - [ ] EC-01 至 EC-164 全部有效待验、完整 test_core/training_engine/CLI、真实 TensorBoard/第三方 PLY、Windows/CUDA、真实工业数据、正常 EOS、P5 和默认容量按 README §7 / DESIGN §11.2 集中完成，无需用户逐轮验证。
+
+
+## EC-166 · Encoder 静态同集合空间注意力逐边几何有界复用
+
+- 在目标 Windows/Python 3.11/CUDA BF16 执行 `tests.observation_encoder.TestObservationHierarchy.test_encoder_static_attention_pair_geometry_reuse` 和 `tests.observation_encoder.TestSpatialAttention.test_static_attention_pairs_budget_identity_and_live_fallback` 的目标设备等价测试，核对每个原始 query 分块的 FP32 描述符、真实边掩码、各级特征、模型/输入梯度、独立 learned bias、Dropout/DropPath 和 RNG；包含全空/混合样本、重复点、padding、同容量多 stage、降采样、大容量回退、live 坐标回退、完整残差及分块 checkpoint。
+- 目标默认 B=1、1024/384/128、深度2/3/4、query_chunk=128 路径预期仅第三级共享静态逐边描述符（4→1），单集合描述符与真实边 mask 为 278528 字节；测实际分配/保存生命周期、临时工作区、前后向峰值显存及吞吐。B=4×128 已超过 1 MiB；另测合法改配的不同容量/批量/分块以及多独立集合的累计持有成本。大容量集合仍完整分块、非近似，不将静态缓存预算当作模型 token 上限。
+- 重点核对目标 GPU FP32/BF16 数值、SDPA 实际后端与 checkpoint 重放，原始输入变更/下一次 encode 不得读取旧布局。真实工业训练、正常 EOS、默认容量资源、TensorBoard/第三方 PLY 和历史各 EC 全部有效待验保留。CPU 小容量对照与理论张量大小不等于目标 GPU 学习或性能验收。

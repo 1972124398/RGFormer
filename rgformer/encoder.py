@@ -14,7 +14,8 @@ import torch
 from torch import nn
 from torch.utils.checkpoint import checkpoint
 
-from .attention import AttentionKeyLayout, SpatialAttention, prepare_attention_keys
+from .attention import (AttentionKeyLayout, SpatialAttention, prepare_attention_keys,
+                        _prepare_static_attention_pairs)
 from .components import (ChannelAttention, DropPath, GroupResidualGate,
                          LayerScale, MLP, SwiGLU, fp32, gather_tokens,
                          learned_gate_sigmoid, zero_invalid)
@@ -123,18 +124,22 @@ class _SharedEncoderAttention:
     """One forward's immutable key preparation for one ordered anchor set.
 
     This holder is orchestration-only: checkpoint frames receive the layout,
-    never the mutable holder. Feature tensors, K/V and pairwise bias are not
-    cached. Different resampled sets get different holders, and equal-capacity
-    stages share only when they actually keep the same coordinate/mask objects.
+    never the mutable holder. Feature tensors, K/V and learned pairwise bias
+    are not cached. Only budget-eligible static coordinate descriptors can
+    accompany the layout. Different resampled sets get different holders,
+    and equal-capacity stages share only the same coordinate/mask objects.
     """
 
-    def __init__(self, spatial_bias: bool):
+    def __init__(self, spatial_bias: bool, *, spatial_users: int):
         self.spatial_bias = spatial_bias
+        self.spatial_users = spatial_users
+        self._pairs_attempted = False
         self.xyz = self.mask = None
         self.layout: AttentionKeyLayout | None = None
         self.mask_only: AttentionKeyLayout | None = None
 
-    def layout_for(self, xyz, mask, *, spatial_bias: bool) -> AttentionKeyLayout:
+    def layout_for(self, xyz, mask, *, spatial_bias: bool,
+                   query_chunk: int) -> AttentionKeyLayout:
         if spatial_bias and not self.spatial_bias:
             raise ValueError("encoder attention preparation is missing planned spatial coordinates")
         if self.layout is None:
@@ -145,8 +150,15 @@ class _SharedEncoderAttention:
                               if self.spatial_bias else self.layout)
         elif xyz is not self.xyz or mask is not self.mask:
             raise ValueError("encoder attention preparation belongs to a different anchor set")
-        # A bias-disabled block does not need to retain the coordinate tensor
-        # in its checkpoint input. Both layouts share the exact same masks.
+        # Build bounded coordinate-only pairs lazily at the first biased
+        # consumer, and only if another biased consumer will reuse them.
+        # A no-bias block must not retain these arrays in its checkpoint.
+        if spatial_bias and self.spatial_users > 1 and not self._pairs_attempted:
+            pairs = _prepare_static_attention_pairs(
+                self.layout, mask, query_chunk=query_chunk)
+            if pairs is not None:
+                self.layout = self.layout._replace(same_set_pairs=pairs)
+            self._pairs_attempted = True
         return self.layout if spatial_bias else self.mask_only
 
 
@@ -346,6 +358,8 @@ class EncoderStage(nn.Module):
         self.blocks = nn.ModuleList(GRCBlock(cfg, p) for p in probabilities)
         self._attention_users = len(self.blocks) if cfg["global_attention"]["enabled"] else 0
         self._attention_spatial_bias = cfg["global_attention"]["spatial_bias"]
+        self._spatial_attention_users = (self._attention_users
+                                         if self._attention_spatial_bias else 0)
 
     def forward(self, tokens, same, *, same_max_k, seed, grid_resolution, compute,
                 use_checkpoint, attention_preparation=None):
@@ -371,10 +385,12 @@ class EncoderStage(nn.Module):
         attention_keys = None
         if self._attention_users:
             if attention_preparation is None and self._attention_users > 1:
-                attention_preparation = _SharedEncoderAttention(self._attention_spatial_bias)
+                attention_preparation = _SharedEncoderAttention(
+                    self._attention_spatial_bias, spatial_users=self._spatial_attention_users)
             if attention_preparation is not None:
                 attention_keys = attention_preparation.layout_for(
-                    tokens.xyz, tokens.mask, spatial_bias=self._attention_spatial_bias)
+                    tokens.xyz, tokens.mask, spatial_bias=self._attention_spatial_bias,
+                    query_chunk=compute["attention_query_chunk"])
         for block in self.blocks:
             x = block(x, tokens.xyz, tokens.mask, same, chunk,
                       compute["attention_query_chunk"], use_checkpoint=use_checkpoint,
@@ -397,6 +413,7 @@ class Encoder(nn.Module):
         # so plan the union of their SAME-SET K needs before any forward.
         max_by_capacity = {capacity: 0}
         attention_by_capacity = {}
+        spatial_users_by_capacity = {}
         for cfg in stages:
             probs = [enc["drop_path_max"] * (i / max(1, total-1))
                      for i in range(ordinal, ordinal + cfg["depth"])]
@@ -409,6 +426,8 @@ class Encoder(nn.Module):
             attention_by_capacity[capacity] = (
                 users + stage._attention_users,
                 spatial_bias or bool(stage._attention_users and stage._attention_spatial_bias))
+            spatial_users_by_capacity[capacity] = (
+                spatial_users_by_capacity.get(capacity, 0) + stage._spatial_attention_users)
         self.stem_max_neighbors = max_by_capacity[stem_capacity]
         self.stage_max_neighbors = tuple(max_by_capacity[s.capacity] for s in self.stages)
         # Like maximum-K planning, capacities are non-increasing, so each
@@ -416,6 +435,8 @@ class Encoder(nn.Module):
         # match across unrelated samples. Keep only host-side immutable flags.
         self._stage_attention_plans = tuple(
             attention_by_capacity[s.capacity] for s in self.stages)
+        self._stage_spatial_users = tuple(
+            spatial_users_by_capacity[s.capacity] for s in self.stages)
 
     def forward(self, stem_tokens, stem_geometry, *, sampling_seed, grid_resolution,
                 compute, use_checkpoint=False):
@@ -428,8 +449,10 @@ class Encoder(nn.Module):
                 # A new anchor set must not consume a previous layout, even
                 # when coordinate values happen to coincide. The old holder
                 # can be released; autograd owns any live saved tensors.
-                attention_preparation = (_SharedEncoderAttention(spatial_bias)
-                                         if users > 1 else None)
+                attention_preparation = (
+                    _SharedEncoderAttention(spatial_bias,
+                                            spatial_users=self._stage_spatial_users[i])
+                    if users > 1 else None)
             if not stage.cross_set and max_k and (same is None or same.max_neighbors < max_k):
                 raise ValueError("Stem/previous stage did not prepare the planned same-set maximum K")
             tokens, same = stage(tokens, same, same_max_k=max_k,

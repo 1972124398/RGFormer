@@ -1,6 +1,44 @@
-# RGFormer 施工证据 · v4.1.165 / EC-165
+# RGFormer 施工证据 · v4.1.166 / EC-166
 
-本文件集中记录当前施工证据与关键历史实测。EC-165 的生产实现及 CPU 证据如下，EC-164 及更早记录保留；历史算法描述以现行源码为准。
+本文件集中记录当前施工证据与关键历史实测。EC-166 的生产实现及 CPU 证据如下，EC-165 及更早记录保留；历史算法描述以现行源码为准。
+
+
+## EC-166 · Encoder 静态同集合空间注意力逐边几何有界复用
+
+**状态：** 生产功能优化已实施，两个新增专项及直接相关回归通过。本 EC 由上一轮已建立的同集合 key 布局机制接续，针对实际重复构造的静态逐边几何；不是新的模型数学或技术规范变更。
+
+输入 v4.1.165 / Git `0b676ff3923b30e30801073dd5750d6115316361`，输入 ZIP SHA256 `8c06b0d86c7131be1ba62c3b453589686feefbce086c125779c82b4b57b5f6fe`。
+
+### 生产实现
+
+依据 DESIGN §3.3 / §8.3 / §9.2，在 EC-165 key 布局复用基础上，仅对一次 Encoder 编码中同一有序静态 xyz/mask 集合、至少两个启用空间偏置的 GRC Block，以原 attention_query_chunk 划分共享 FP32 Δxyz、距离及真实边 bool mask。按完整分配容量 B×M×M×17 字节判定单集合 1 MiB 缓存预算（含 padding）；超限、live 坐标、无偏置及单偏置消费者保留原流式计算，不通过 detach 获取资格。每块独立 Q/K/V、学习型偏置 MLP、全 key SDPA、Dropout/DropPath、无效边隔离及原生 autocast 保持。不可变描述符显式传入原 checkpoint 帧，不在 module、跨集合或跨 encode 保存，不增加参数、buffer 或配置；AttentionKeyLayout 仅增加一个带默认 None 的运行时字段，权重及文件 schema 不变。真实五 stage 六块小容量对照中逐边准备按集合 16/8/4 分别由 8/2/2 降至 4/2/1（总12→7），缓存集合 checkpoint 反向不再构造；FP32/CPU BF16 前向逐元素一致，梯度及 RNG 对照通过。正式 B=1 默认容量1024/384/128、深度2/3/4、query_chunk=128 时，前两级超预算保留流式，第三级逐边准备由4次降至1次，静态描述符与掩码共278528字节（272 KiB）；该结论为路径与张量大小推导，不是默认整网吞吐或显存实测。缓存可能延长几何持有生命周期，1 MiB 是单集合描述符上限，不是累计显存或临时算子上限。
+
+- `rgformer/attention.py`：将原来的 FP32 位移、距离及真实边 mask 构造抽成同一个内部实现；静态有界准备与原流式路径共用它。`_StaticAttentionPairs` 只保存同一布局的 positions/mask 身份、原 query 分块及只读的描述符 tuple。`SpatialAttention` 仅在 query/key 坐标与 mask 身份、布局 positions/mask 身份及分块一致时读取缓存；逐块原有的 MLP、SDPA 和投影独立执行。dummy key 始终不是真实几何边；NaN padding 在原来的位置清零。
+- `rgformer/encoder.py`：构造阶段规划每个连续容量组中真正启用空间偏置的消费者数。单次 forward 的 `_SharedEncoderAttention` 在第一个偏置消费者处尝试一次有界准备；同组多个偏置块共享，关闭偏置的块只拿 mask-only 布局。不同降采样集合重新建立 holder；独立 EncoderStage 同样支持本 stage 多块。训练 checkpoint 显式接收不可变布局或对应 query chunk，重放不捕获可变缓存。live 坐标保留原 autograd 路径。
+- `tests/observation_encoder.py`：新增 `test_encoder_static_attention_pair_geometry_reuse` 和 `test_static_attention_pairs_budget_identity_and_live_fallback`；比较保留 EC-165 key 布局但关闭本轮逐边复用的真实生产路径。覆盖有重复点、padding 及全空样本的 Stem/Encoder，多同容量 stage、不同通道宽度与混合偏置、独立降采样、单偏置消费者、FP32/CPU BF16、全残差及分块 checkpoint；直接验证完整预算、不同 query/mask 身份和分块回退、live 坐标及梯度。
+
+### 实际 CPU 证据
+
+环境：Python 3.13.5 / PyTorch 2.10.0+cpu，CUDA available=False；`OMP_NUM_THREADS=1`、`MKL_NUM_THREADS=1`。两组 `python -m unittest -v ...` 共 11 项通过、0 失败、0 错误（8 项 13.482 秒，3 项 14.287 秒；合计 unittest 计时 27.769 秒）。解释器启动时环境自带 spreadsheet warmup 报出无关提示，实际两组测试均以退出码 0 完成；未改变模型实现或以该提示代替测试结论。
+
+直接专项与原注意力回归：
+- `tests.observation_encoder.TestObservationHierarchy.test_encoder_static_attention_pair_geometry_reuse`：PASS
+- `tests.observation_encoder.TestSpatialAttention.test_static_attention_pairs_budget_identity_and_live_fallback`：PASS
+- `tests.observation_encoder.TestObservationHierarchy.test_encoder_attention_layout_reuse_real_hierarchy`：PASS
+- `tests.observation_encoder.TestObservationHierarchy.test_encoder_attention_layout_live_coordinates_and_isolation`：PASS
+- `tests.observation_encoder.TestSpatialAttention.test_direct_full_key_and_gradient`：PASS
+- `tests.observation_encoder.TestSpatialAttention.test_invalid_spatial_edges_do_not_contaminate_backward`：PASS
+- `tests.observation_encoder.TestSpatialAttention.test_attention_query_checkpoint_matches_whole_attention`：PASS
+- `tests.observation_encoder.TestSpatialAttention.test_same_set_attention_requires_identity_not_storage_or_equal_masks`：PASS
+
+双记忆与正式多板监督回归：
+- `tests.dual_memory.TestDualMemoryIntegration.test_checkpoint_rng_gradients_and_chunks`：PASS
+- `tests.incremental_decoder.TestIncrementalIntegration.test_cross_module_observation_inputs_formal_supervision`：PASS
+- `tests.incremental_decoder.TestIncrementalIntegration.test_fixed_memory_key_layout_reuse_in_formal_multiplate_training`：PASS
+
+### 边界与继续验收
+
+这不是已证明的默认整网速度提升；缓存以额外持有的静态几何换取重复计算消除。预算仅对描述符和真实边 mask 生效，多个集合的累计保存及 learned MLP/SDPA 中间张量另计。正式 Windows/CUDA BF16、不同容量及批量、默认整网峰值显存/吞吐、真实数据学习、正常 EOS、真实 TensorBoard/第三方 PLY 等集中保留在 DEFERRED_VALIDATION.md。未重跑全部 test_core 或完整 CLI/training_engine。原技术设计、数据契约、整体施工方案和正式/smoke YAML 不变。
 
 
 ## EC-165 · Encoder 同一有序观测集合的空间注意力 key 布局跨 GRC Block 复用

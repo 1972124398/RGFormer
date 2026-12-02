@@ -1,11 +1,11 @@
-RGFormer v4.1.165 / EC-165 · 施工交付记录
+RGFormer v4.1.166 / EC-166 · 施工交付记录
 
-输入包：050-5405dbec-81bf-45f5-b618-d56c27f5ede9-RGFormer_Construction_164_v4.1.164.zip
-输入 SHA256：c31ba8754489aa662530da1d2e73bea50d54c1988d02f21a0d4ea267eb695928
-输入 Git HEAD：de9d8d5782e4c2a735b8db2d76099aa72ca68ea9
-本轮：EC-165 · Encoder 同一有序观测集合的空间注意力 key 布局跨 GRC Block 复用
-依据 DESIGN §3.3 / §8.3 / §9.2，Encoder 在一次前向内按连续同容量且实际保留同一 xyz/mask 对象的 stage 组，仅为至少两个全局 Attention 消费者准备一份 key 有效性、安全掩码及按需 FP32 屏蔽坐标。跨容量采样切换新布局；独立单块、无 Attention、全组关闭空间偏置均保留必要的最小路径。混合空间偏置按组内启用消费者的并集准备坐标，关闭偏置的块只接收 mask 布局。各块独立的特征、Q/K/V、空间偏置 MLP、全 key SDPA、真实边 mask、Dropout/DropPath、分块和原生 autocast 不变；非重入 checkpoint 显式接收原 live 布局，不闭包捕获可变 holder，不 detach 连续坐标。无模型参数、buffer、配置或文件 schema 改动，不缓存完整逐边几何或注意力矩阵，不跨 encode 保留布局。实际七块四 stage、三有序集合 CPU 专项的布局准备由7次降至3次，checkpoint 反向不增加共享准备次数；正式默认九块三容量按路径推导为9→3（非默认容量实测）。布局持有周期改变及共享节点梯度累加舍入可能影响实际资源和末位精度，不承诺整网峰值、吞吐或学习收益。本轮新增两项专项，直接相关9项 CPU 测试全部通过（30.877秒，0失败/错误）。
-VERSION / rgformer.__version__ 均为4.1.165。
+输入包：051-9625d365-9018-4211-a6b9-8325fa78927b-RGFormer_Construction_165_v4.1.165.zip
+输入 SHA256：8c06b0d86c7131be1ba62c3b453589686feefbce086c125779c82b4b57b5f6fe
+输入 Git HEAD：0b676ff3923b30e30801073dd5750d6115316361
+本轮：EC-166 · Encoder 静态同集合空间注意力逐边几何有界复用
+依据 DESIGN §3.3 / §8.3 / §9.2，在 EC-165 key 布局复用基础上，仅对一次 Encoder 编码中同一有序静态 xyz/mask 集合、至少两个启用空间偏置的 GRC Block，以原 attention_query_chunk 划分共享 FP32 Δxyz、距离及真实边 bool mask。按完整分配容量 B×M×M×17 字节判定单集合 1 MiB 缓存预算（含 padding）；超限、live 坐标、无偏置及单偏置消费者保留原流式计算，不通过 detach 获取资格。每块独立 Q/K/V、学习型偏置 MLP、全 key SDPA、Dropout/DropPath、无效边隔离及原生 autocast 保持。不可变描述符显式传入原 checkpoint 帧，不在 module、跨集合或跨 encode 保存，不增加参数、buffer 或配置；AttentionKeyLayout 仅增加一个带默认 None 的运行时字段，权重及文件 schema 不变。真实五 stage 六块小容量对照中逐边准备按集合 16/8/4 分别由 8/2/2 降至 4/2/1（总12→7），缓存集合 checkpoint 反向不再构造；FP32/CPU BF16 前向逐元素一致，梯度及 RNG 对照通过。正式 B=1 默认容量1024/384/128、深度2/3/4、query_chunk=128 时，前两级超预算保留流式，第三级逐边准备由4次降至1次，静态描述符与掩码共278528字节（272 KiB）；该结论为路径与张量大小推导，不是默认整网吞吐或显存实测。缓存可能延长几何持有生命周期，1 MiB 是单集合描述符上限，不是累计显存或临时算子上限。
+新增2项专项及直接相关回归共11项通过（8项13.482秒 + 3项14.287秒，0失败/错误）。VERSION / rgformer.__version__ 均为4.1.166。
 未重跑全量 test_core、完整 CLI/training_engine；目标 Windows/CUDA BF16、实际工业训练、整网资源、真实 TensorBoard/第三方 PLY 仍待统一验收。
 全部原有效待验及历史学习证据保留。详细证据见 CONSTRUCTION_REPORT.md、DEFERRED_VALIDATION.md。
-正式技术设计、数据规范、整体方案及原 YAML 配置与输入包逐字节一致。
+正式技术设计、数据规范、整体方案及原 YAML 配置与输入包保持一致。
