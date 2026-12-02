@@ -1,6 +1,31 @@
-# RGFormer 施工证据 · v4.1.149 / EC-149
+# RGFormer 施工证据 · v4.1.150 / EC-150
 
-本文件集中记录当前施工证据与关键历史实测。EC-149 的生产实现及 CPU 证据如下，EC-148 及更早记录保留。
+本文件集中记录当前施工证据与关键历史实测。EC-150 的生产实现及 CPU 证据如下，EC-149 及更早记录保留；历史算法描述以现行源码为准。
+
+## EC-150 · Weight EMA 近抵消候选统一精确归约
+
+**状态：** 正式生产源码整改完成，直接相关 CPU 功能回归通过。依据 DESIGN §8.4 / §8.5，不改变 EMA 定义和部署契约。自主选题：上一轮保留的双字补偿安全分支仍存在可复现舍入错误，避免继续叠加局部启发式修补。
+输入 Git `816cb76937f3dbdc8e3af182ef2e9976adbd3708`，输入 ZIP SHA256 `9f4d1a89da1fea4645a838eab6dccf413a32744094ee3928912decbb2bc1777d`。
+
+### 生产实现与实际缺陷
+
+EC-150 修复原双字补偿即使通过公共指数跨度检查，仍可能因第三个低位被舍弃而错误选择正常 FP32 中点邻值的问题。在 decay=2**-72*(1+2**-25+2**-48)、shadow=2**72、raw=-1+2**-24 时，原结果为3*2**-25（8.940696716308594e-8），正确值为3*2**-25+2**-47（8.94069742685133e-8）；负向对称，2**-73 至 2**-75 的系数亦复现。将原有限近抵消候选及极小结果候选统一交给 EC-147 的精确 binary64 系数/FP32 存储端点 radix 整数归约，一次 nearest-even 恢复；合并候选压缩，精确工作块上限4096行，移除旧 EMA 私有双字系数拆分和近抵消近似归约路径；极小 decay 预筛复用相同候选写回入口。普通 lerp/乘加、非有限传播、候选带、正式配置、FP32 影子存储、原地状态、调度及 pack 不变；无设备 FP64 或持久状态增加。新增2项，直接相关27项 CPU 测试全部通过（unittest 4.815秒），含真实默认 EMA 多阶段网络回归。目标 Windows/CUDA、FTZ、候选率和实际资源、真实工业学习及全部累计待验集中完成。
+
+- 原 EC-149 实际执行：power=72、73、74、75 的 `decay=2**-power*(1+2**-25+2**-48)`，`shadow=2**power`、`raw=-1+2**-24`；旧 `_ema_cancelling_pair` 对正负输入均返回 `safe=True`，但旧 `_blend_weight_ema_` 的物理 FP32 写回为 ±8.940696716308594e-8；共享精确整数核给出 ±8.94069742685133e-8。这个风险不是公共指数跨度不安全，而是两字归约丢失决定最后舍入的尾部；再扩大/缩小单一跨度阈值不能证明所有选中行正确。
+- `rgformer/optimization.py`：普通 decay 的候选仍使用旧 `candidates | tiny_result`，直接把真实 shadow/raw 与原 binary64 decay 交给 `_exact_weight_ema_blend`；保留单次全状态候选压缩，每块不超过 `_EMA_EXACT_CHUNK=4096`，无第二次候选分流。极小 decay 使用原严格预筛和同一写回函数。删除不再使用的 EMA 私有双字辅助函数，不改共享 `_fp32_words.py` 整数数学或其他调用方。原正规结果候选由双字近似改为精确整数工作区；成本取舍由目标实测确认，不宣称更快。
+- 仅保证被选入精确核的有限存储 FP32 端点及合法 decay 凸组合的一次最近偶数舍入，不承诺原候选带以外的全域正确舍入、FTZ 后端完整行为或学习收益。
+- `VERSION` 与 `rgformer.__version__` 均更新为 4.1.150；输入包的后者仍为 4.1.148，此次一并消除版本元数据不一致。正式设计、数据、配置、网络、优化器公式、损失和生成策略未改变。
+
+### 实测
+
+环境：Linux CPU，Python 3.13.5，PyTorch 2.10.0+cpu，OMP/MKL 线程2，CUDA 不可用。
+
+`python -m unittest -v tests.training_engine.TestOptimization tests.training_engine.TestTrainingEngine.test_real_default_decay_frozen_then_unfrozen_ema`
+
+实际 27 项全部通过、0失败、0错误、0跳过，unittest 4.815秒（含解释器启动的墙钟约11.567秒）。启动时宿主 artifact_tool spreadsheet warmup 输出一个无关的宿主警告；RGFormer 测试进程退出码0。新增：
+- `test_weight_ema_safe_word_cancellation_rounds_sticky_once`：独立 Fraction/相邻 FP32 oracle，四个系数尺度、符号反转、4100 个实际候选跨4096行块、普通行隔离、非连续原地存储与 raw 不变。
+- `test_weight_ema_safe_word_cancellation_real_scheduled_state`：实际 WeightEMA 参数与浮点/整数 buffer、warmup、跳过步、调度、原存储、独立快照。保留原25项测试，私有块常量更名时同步旧测试入口。
+- 未重跑全量 test_core、完整 CLI、CUDA 或真实训练；未进行默认容量资源基准。全部旧待验保留，详见 DEFERRED_VALIDATION.md。
 
 ## EC-149 · Weight EMA 正常结果的宽指数近抵消精确回退
 

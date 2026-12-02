@@ -586,7 +586,7 @@ class TestOptimization(unittest.TestCase):
                     shadow = before.reshape(4, 4).T.to(device).clone()
                     raw = after.reshape(4, 4).T.to(device).clone()
                     ptr = shadow.data_ptr()
-                    with patch.object(opt, "_EMA_SMALL_DECAY_CHUNK", 3):
+                    with patch.object(opt, "_EMA_EXACT_CHUNK", 3):
                         opt._blend_weight_ema_(shadow, raw, decay)
                     self.assertEqual(shadow.data_ptr(), ptr)
                     torch.testing.assert_close(shadow.cpu(), expected.reshape(4, 4).T,
@@ -706,7 +706,7 @@ class TestOptimization(unittest.TestCase):
                 with self.subTest(decay=decay, device=device):
                     shadow, raw = a.to(device).clone(), b.to(device).clone()
                     ptr = shadow.data_ptr()
-                    with patch.object(opt, "_EMA_SMALL_DECAY_CHUNK", 113):
+                    with patch.object(opt, "_EMA_EXACT_CHUNK", 113):
                         opt._blend_weight_ema_(shadow, raw, decay)
                     self.assertEqual(shadow.data_ptr(), ptr)
                     self.assertTrue(torch.equal(shadow.cpu().view(torch.int32),
@@ -802,6 +802,115 @@ class TestOptimization(unittest.TestCase):
                 self.assertEqual(ema.last_update, 3)
                 self.assertTrue(torch.equal(ema.snapshot()["weight"], expected))
 
+    def test_weight_ema_safe_word_cancellation_rounds_sticky_once(self):
+        from rgformer import optimization as opt
+
+        # In EC-149 the old common-exponent safety check accepted these
+        # normal residuals. Two-word accumulation retained the midpoint,
+        # but lost the tiny positive complement, producing the even lower
+        # neighbor rather than the correctly rounded upper neighbor.
+        devices = ["cpu"] + (["cuda:0"] if torch.cuda.is_available() else [])
+        for power in (72, 73, 74, 75):
+            decay = 2.**-power * (1. + 2.**-25 + 2.**-48)
+            a = torch.tensor([2.**power, -2.**power,
+                              2.**power, -2.**power, 1., -2., 1., -1.])
+            b = torch.tensor([-1.+2.**-24, 1.-2.**-24,
+                              -1.-2.**-23, 1.+2.**-23, 2., -3., -2., 2.])
+            d = Fraction(decay)
+            expected = torch.tensor([
+                self._nearest_fp32_rational(d*Fraction(float(x))
+                                             +(1-d)*Fraction(float(y)))
+                for x, y in zip(a[:4], b[:4])], dtype=torch.float32)
+            self.assertEqual(expected[0].item(), 3*2.**-25 + 2.**-47)
+            self.assertEqual(expected[1].item(), -expected[0].item())
+            self.assertTrue((expected.abs() > opt._EMA_TINY_RESULT_LIMIT).all())
+            # More than one actual integer workspace, with interleaved
+            # ordinary lanes, both signs and non-contiguous state.
+            a, b = a.repeat(1025, 1).T, b.repeat(1025, 1).T
+            for device in devices:
+                with self.subTest(power=power, device=device):
+                    shadow, raw = a.to(device).clone(), b.to(device).clone()
+                    native = torch.where(
+                        torch.signbit(shadow) == torch.signbit(raw),
+                        torch.lerp(raw, shadow, decay),
+                        shadow.mul(decay).add_(raw, alpha=1.-decay))
+                    want = native.clone()
+                    want[:4] = expected.to(device)[:, None]
+                    ptr, stride = shadow.data_ptr(), shadow.stride()
+                    sizes = []
+                    kernel = opt._exact_weight_ema_blend
+
+                    def exact(x, y, coefficient):
+                        sizes.append(x.numel())
+                        self.assertEqual(coefficient, decay)
+                        return kernel(x, y, coefficient)
+
+                    with patch.object(opt, "_exact_weight_ema_blend",
+                                      side_effect=exact):
+                        opt._blend_weight_ema_(shadow, raw, decay)
+                    self.assertEqual(sum(sizes), 4100)
+                    self.assertGreater(len(sizes), 1)
+                    self.assertLessEqual(max(sizes), opt._EMA_EXACT_CHUNK)
+                    self.assertTrue(torch.equal(shadow.view(torch.int32),
+                                                want.view(torch.int32)))
+                    self.assertEqual(shadow.data_ptr(), ptr)
+                    self.assertEqual(shadow.stride(), stride)
+                    self.assertTrue(torch.equal(raw.cpu().view(torch.int32),
+                                                b.view(torch.int32)))
+
+    def test_weight_ema_safe_word_cancellation_real_scheduled_state(self):
+        # Include the previously "safe" normal midpoint, a real zero,
+        # ordinary same-sign state and non-floating buffer. Verify warmup,
+        # skipped steps, packed state identity and independent snapshots.
+        decay = 2.**-73 * (1. + 2.**-25 + 2.**-48)
+        before = torch.tensor([2.**73, -2.**73, 0., 1.])
+        after = torch.tensor([-1.+2.**-24, 1.-2.**-24, 0., 2.])
+        d = Fraction(decay)
+        expected = torch.tensor([
+            self._nearest_fp32_rational(d*Fraction(float(x))
+                                         +(1-d)*Fraction(float(y)))
+            for x, y in zip(before, after)], dtype=torch.float32)
+        devices = [("cpu", "cpu")]
+        if torch.cuda.is_available():
+            devices.extend((("cuda:0", "cuda:0"), ("cpu", "cuda:0"),
+                            ("cuda:0", "cpu")))
+        for raw_device, ema_device in devices:
+            with self.subTest(raw=raw_device, ema=ema_device):
+                model = nn.Module()
+                model.register_parameter("weight", nn.Parameter(before.to(raw_device).clone()))
+                model.register_buffer("scalar", before[0].to(raw_device).clone())
+                model.register_buffer("floating", before[1:3].to(raw_device).clone())
+                model.register_buffer("integer", torch.tensor(3, device=raw_device))
+                ema = WeightEMA(model, dict(enabled=True, device=ema_device,
+                                            decay=decay, warmup_steps=1, update_every=3))
+                self.assertTrue(ema.update(model, 1))
+                borrowed = ema.state_dict()
+                original = ema.snapshot()
+                pointers = {name: value.data_ptr() for name, value in borrowed.items()}
+                with torch.no_grad():
+                    model.weight.copy_(after.to(raw_device))
+                    model.scalar.copy_(after[0].to(raw_device))
+                    model.floating.copy_(after[1:3].to(raw_device))
+                    model.integer.fill_(9)
+                self.assertFalse(ema.update(model, 2))
+                self.assertTrue(torch.equal(borrowed["weight"].cpu(), before))
+                self.assertTrue(ema.update(model, 3))
+                for name, want in (("weight", expected), ("scalar", expected[0]),
+                                   ("floating", expected[1:3])):
+                    self.assertTrue(torch.equal(borrowed[name].cpu().view(torch.int32),
+                                                want.view(torch.int32)))
+                self.assertEqual(borrowed["integer"].item(), 9)
+                self.assertEqual(ema.last_update, 3)
+                self.assertTrue(torch.equal(model.weight.detach().cpu(), after))
+                self.assertTrue(torch.equal(original["weight"], before))
+                for name, value in ema.state_dict().items():
+                    self.assertIs(value, borrowed[name])
+                    self.assertEqual(value.data_ptr(), pointers[name])
+                    self.assertFalse(value.requires_grad)
+                copy = ema.snapshot()
+                copy["weight"].zero_()
+                self.assertTrue(torch.equal(borrowed["weight"].cpu(), expected))
+
     def test_weight_ema_wide_normal_cancellation_exact_fallback(self):
         from rgformer import optimization as opt
 
@@ -858,7 +967,7 @@ class TestOptimization(unittest.TestCase):
                         opt._blend_weight_ema_(shadow, raw, decay)
                     self.assertEqual(sum(batches), 4100)
                     self.assertGreater(len(batches), 1)
-                    self.assertLessEqual(max(batches), opt._EMA_SMALL_DECAY_CHUNK)
+                    self.assertLessEqual(max(batches), opt._EMA_EXACT_CHUNK)
                     self.assertEqual(shadow.data_ptr(), ptr)
                     self.assertEqual(shadow.stride(), stride)
                     self.assertTrue(torch.equal(shadow.cpu().view(torch.int32),
@@ -907,7 +1016,7 @@ class TestOptimization(unittest.TestCase):
                 # Cover both direct state and packed scalar buffers, with
                 # more than one exact chunk without changing production bounds.
                 with (patch.object(opt, "_EMA_PACK_ELEMENTS", 3),
-                      patch.object(opt, "_EMA_SMALL_DECAY_CHUNK", 2)):
+                      patch.object(opt, "_EMA_EXACT_CHUNK", 2)):
                     self.assertTrue(ema.update(m, 3))
                 for name, want in (("weight", expected),
                                    ("scalar", expected[0, 0]),
@@ -962,7 +1071,7 @@ class TestOptimization(unittest.TestCase):
                     # real math; compare the main parameter and all buffers.
                     # Use a reasonably sized block on CUDA to avoid hundreds
                     # of tiny kernels in this diagnostic.
-                    with patch("rgformer.optimization._EMA_REPAIR_CHUNK", 257):
+                    with patch("rgformer.optimization._EMA_EXACT_CHUNK", 257):
                         self.assertTrue(ema.update(m, 2))
                     state = ema.state_dict()
                     for name, want in (("weight", expected),
@@ -1114,7 +1223,7 @@ class TestOptimization(unittest.TestCase):
 
                 with (patch.object(opt, "_EMA_PACK_ELEMENTS", 17),
                       patch.object(opt, "_EMA_PACK_TENSORS", 3),
-                      patch.object(opt, "_EMA_REPAIR_CHUNK", 2),
+                      patch.object(opt, "_EMA_EXACT_CHUNK", 2),
                       patch.object(opt, "_blend_ema_pack_", side_effect=record_pack)):
                     self.assertTrue(ema.update(m, 2))
                 self.assertGreater(len(packed), 1)

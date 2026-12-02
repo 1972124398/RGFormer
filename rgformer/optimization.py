@@ -6,13 +6,12 @@ here. The same FP32 parameters are retained across all training stages.
 from __future__ import annotations
 
 import math
-import struct
 from collections.abc import Mapping
 
 import torch
 
 from .config import MODULE_GROUPS
-from ._fp32_words import _mantissa_product_parts, add_words, _exact_weight_ema_blend
+from ._fp32_words import _exact_weight_ema_blend
 
 
 def stage_learning_rate(updates: int, update: int, train: dict) -> float:
@@ -286,162 +285,34 @@ def adamw_window_step(optimizer, *, sample_count: int, base_lr: float,
     return grad_norm, rates
 
 
-# Bound the exceptional contraction by elements, not parameter tensor size.
-_EMA_REPAIR_CHUNK = 65536
-
-
-def _float32_scalar(value: float) -> float:
-    return struct.unpack("f", struct.pack("f", value))[0]
-
-
-def _scalar_binary_words(value: float):
-    """A host binary64 scalar as up to three FP32 mantissas and an exponent.
-
-    Keep the exponent separate so a very small configured coefficient does
-    not disappear during conversion to the tensor's FP32 scalar type.
-    Three words suffice for the stored binary64 significand.
-    """
-    mantissa, exponent = math.frexp(value)
-    words = []
-    for _ in range(3):
-        if mantissa == 0.:
-            break
-        head = _float32_scalar(mantissa)
-        words.append((head, exponent))
-        mantissa -= head
-    return words
-
-
-def _ema_coefficient_words(fraction: float):
-    """Split f and (1-f) without losing the complement's small correction.
-
-    The smaller endpoint coefficient f is the run's decay or its exact
-    binary64 complement (decay >= 1/2). Compute the residual of 1-f from
-    the rounded *FP32* high word; subtracting f from 1 first could erase
-    it when f is tiny. Keep both primary products first so their
-    cancellation is resolved before the smaller coefficient corrections.
-    """
-    near_high = _float32_scalar(1. - fraction)
-    near_tail = (1. - near_high) - fraction
-    near = [(near_high, 0)] + _scalar_binary_words(near_tail)
-    far = _scalar_binary_words(fraction)
-    terms = []
-    for k in range(max(len(near), len(far))):
-        for i, words in enumerate((near, far)):
-            if k < len(words):
-                word, exponent = words[k]
-                terms.append((i, word, exponent))
-    return terms
-
-
-def _sum_ema_words(parts):
-    """Sum product words in a common exponent, ignoring exact zero terms."""
-    active = [(high != 0.) | (low != 0.) for high, low, _ in parts]
-    common = parts[0][2].masked_fill(~active[0], -4096)
-    for (_, _, exponent), used in zip(parts[1:], active[1:]):
-        common = torch.maximum(common, exponent.masked_fill(~used, -4096))
-    common = common.masked_fill(common == -4096, 0)
-    safe = torch.ones_like(active[0])
-    total_high = torch.zeros_like(parts[0][0])
-    total_low = torch.zeros_like(total_high)
-    for (high, low, exponent), used in zip(parts, active):
-        shift = torch.where(used, exponent - common, 0)
-        # Leave room for the low word of a full FP32 mantissa product.
-        safe &= shift >= -76
-        shift = shift.clamp_min(-76)
-        total_high, total_low = add_words(
-            total_high, total_low, torch.ldexp(high, shift),
-            torch.ldexp(low, shift))
-    return total_high, total_low, common, safe
-
-
-def _ema_cancelling_pair(near, far, coefficients):
-    """Evaluate a finite, sign-changing convex combination in FP32 words.
-
-    The input values are the stored FP32 endpoints, not rounded products.
-    TwoProduct retains each product's error; add_words retains the
-    cancellation residual in a shared binary unit. First contract the two
-    leading products. Renormalize that residual before adding coefficient
-    corrections: if the leading products cancel exactly, a much smaller
-    complement correction must not be excluded by their old exponent.
-    """
-    parts = []
-    for endpoint, coefficient, shift in coefficients:
-        value = near if endpoint == 0 else far
-        high, low, exponent = _mantissa_product_parts(
-            value, value.new_tensor(coefficient))
-        parts.append((high, low, exponent + shift))
-    high, low, common, safe = _sum_ema_words(parts[:2])
-    if len(parts) > 2:
-        mantissa, exponent = torch.frexp(high)
-        # add_words returns a leading word (or exact zero). The difference
-        # of two bounded FP32 mantissa products at comparable exponents
-        # can cancel at product precision; the leading word determines
-        # the new working exponent without rounding away the low word.
-        residual = (mantissa, torch.ldexp(low, -exponent), common + exponent)
-        high, low, common, safe_tail = _sum_ema_words([residual] + parts[2:])
-        safe &= safe_tail
-    outer = common.clamp(-126, 126)
-    recovered = torch.ldexp(torch.ldexp(high + low, common - outer), outer)
-    return recovered, safe & torch.isfinite(recovered)
-
-
-# Independent of the ordinary EMA cancellation and packing bounds.
-# The widest legal binary64 decay needs at most 47 radix limbs per row.
-_EMA_SMALL_DECAY_CHUNK = 4096
+# Bound the exact integer workspace independently of the full state and
+# the EMA pack. The widest legal binary64 decay needs at most 47 limbs.
+_EMA_EXACT_CHUNK = 4096
 # Include the lowest normal binade as well as the subnormal range.
 _EMA_TINY_RESULT_LIMIT = 2.0 ** -125
 
 
-def _repair_ema_candidates(near, far, ordinary, cancellation, tiny_result,
-                           fraction, decay):
-    """Preserve the original cancellation repair and round tiny blends once.
+def _repair_ema_candidates(shadow, source, result, candidates, decay):
+    """Round every selected finite blend once from its stored operands.
 
-    Share one full-state candidate compaction. Partition only within the
-    bounded candidate chunks: ordinary opposite-sign cancellations retain
-    the existing word arithmetic while its shared-exponent bounds hold.
-    If those bounds fail, the ordinary rounded blend is not a valid
-    replacement for the compensated residual: a distant coefficient tail
-    can invalidate the bound even when other, closer tails change a normal
-    result substantially. Use the exact stored endpoint/decay contraction
-    for those unsafe rows as well as tiny results (including a tiny
-    residual discovered by compensation). Never perform physical FP32
-    arithmetic on the integer-rounded result.
+    A common-exponent safety bound only proves that product words survive
+    scaling; summing them into two FP32 words can still erase a third,
+    rounding-critical sticky bit. Use the already bounded integer kernel
+    for all selected near-cancellations and tiny results, including those
+    that previously passed the approximate compensation check.
+
+    Compact the mask once and process bounded blocks on the shadow device.
+    Unselected lanes retain the native blend bit patterns. The kernel uses
+    the actual binary64 decay and stored FP32 endpoints, not the rounded
+    scalar coefficient or an approximate complement. Its result is copied
+    without further floating arithmetic.
     """
-    near, far, ordinary, cancellation, tiny_result = map(
-        torch.atleast_1d, (near, far, ordinary, cancellation, tiny_result))
-    indices = (cancellation | tiny_result).nonzero(as_tuple=True)
-    size = indices[-1].numel()
-    if size == 0:
-        return
-    coefficients = _ema_coefficient_words(fraction)
-    for start in range(0, size, _EMA_REPAIR_CHUNK):
-        index = tuple(i[start:start + _EMA_REPAIR_CHUNK] for i in indices)
-        n, f = near[index], far[index]
-        values = ordinary[index]
-        exact = tiny_result[index]
-        # Initial tiny candidates need no approximate product arithmetic.
-        regular = (~exact).nonzero(as_tuple=True)[0]
-        if regular.numel():
-            recovered, safe = _ema_cancelling_pair(
-                n[regular], f[regular], coefficients)
-            values[regular] = torch.where(safe, recovered, values[regular])
-            # A failed common-exponent proof must not discard the
-            # coefficient/product corrections and silently fall back to
-            # direct. Even normal results can be wrong by many ulps.
-            # The same bounded exact kernel covers both risk classes.
-            exact[regular] = (~safe
-                              | (values[regular].abs() <= _EMA_TINY_RESULT_LIMIT))
-
-        rows = exact.nonzero(as_tuple=True)[0]
-        for offset in range(0, rows.numel(), _EMA_SMALL_DECAY_CHUNK):
-            selected = rows[offset:offset + _EMA_SMALL_DECAY_CHUNK]
-            # The integer kernel uses the actual configured decay, not
-            # the rounded FP32 fraction or an approximate complement.
-            a, b = ((f[selected], n[selected]) if decay <= 0.5
-                    else (n[selected], f[selected]))
-            values[selected] = _exact_weight_ema_blend(a, b, decay)
-        ordinary[index] = values
+    a, b, out, mask = map(torch.atleast_1d,
+                          (shadow, source, result, candidates))
+    indices = mask.nonzero(as_tuple=True)
+    for start in range(0, indices[0].numel(), _EMA_EXACT_CHUNK):
+        index = tuple(i[start:start + _EMA_EXACT_CHUNK] for i in indices)
+        out[index] = _exact_weight_ema_blend(a[index], b[index], decay)
 
 
 @torch.no_grad()
@@ -472,10 +343,7 @@ def _blend_small_decay_ema_(shadow, source, decay):
     half_gap = (be - 152).clamp_min(-150)
     zero_source = (bbits & 0x7fffffff) == 0
     candidates = finite & (abits != bbits) & ((upper > half_gap) | zero_source)
-    indices = candidates.nonzero(as_tuple=True)
-    for start in range(0, indices[0].numel(), _EMA_SMALL_DECAY_CHUNK):
-        index = tuple(i[start:start + _EMA_SMALL_DECAY_CHUNK] for i in indices)
-        result[index] = _exact_weight_ema_blend(a[index], b[index], decay)
+    _repair_ema_candidates(a, b, result, candidates, decay)
     a.copy_(result)
 
 
@@ -488,10 +356,9 @@ def _blend_weight_ema_(shadow: torch.Tensor, source: torch.Tensor, decay: float)
     two-term convex formula for opposite signs to avoid a wide endpoint
     subtraction. For finite opposite-sign near-cancellations, the rounded
     first product and scalar coefficients can erase or reverse the real
-    residual. Repair only selected lanes, keeping coefficient and product
-    low words through the final addition. If the common-exponent bounds
-    fail, or for tiny result lanes, use stored bits and exact integer
-    rounding (including same-sign tiny blends).
+    residual. For the existing cancellation band and tiny result lanes
+    (including same-sign tiny blends), use stored bits and exact integer
+    rounding. This preserves even sticky bits below two FP32 words.
     Nonfinite inputs retain the original propagation semantics for positive
     decay. State remains FP32; no device FP64 arithmetic is introduced.
     """
@@ -538,8 +405,8 @@ def _blend_weight_ema_(shadow: torch.Tensor, source: torch.Tensor, decay: float)
     changed = (rbits != abits) | (rbits != bbits)
     tiny_result = (finite & nonzero & changed
                    & (result.abs() <= _EMA_TINY_RESULT_LIMIT))
-    _repair_ema_candidates(near, far, result, candidates, tiny_result,
-                           fraction, decay)
+    _repair_ema_candidates(shadow, source, result, candidates | tiny_result,
+                           decay)
     shadow.copy_(result)
 
 
