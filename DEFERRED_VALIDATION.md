@@ -841,3 +841,9 @@ py -3.11 diagnose.py infer --checkpoint model.pt --input scan.txt --timeout-seco
 - Linux CPU 新增2项通过，完整 `tests.set_supervision` 53项（52通过、1目标CUDA BF16跳过、0失败/错误，26.158秒）。目标 Windows/Python3.11/CUDA BF16 统一运行 `py -3.11 -m unittest -v tests.set_supervision tests.training_engine`，重点 `test_stage_weight_recovers_unrounded_selected_thickness`、`test_real_stage_weight_recovers_zero_stored_thickness`；当前专项为 CPU / CPU autocast，目标 GPU 用实际设备存储厚度、角点、原矩阵/匹配、未加权日志、加权总损失及真实 N+1 厚度预测头 VJP 复核。
 - 目标设备确认 `frexp/ldexp`、次正规权重和厚度差、线性/二次分支、宽 h0、2**-160 工作单位、真零、近舍入中点、原 public 成本及匹配并列、原解析反向/FTZ；若设备原生冲刷记录实际失败阶段，不降正式精度。不保证全域正确舍入，不恢复更早已丢失的差值、矩阵量化信息或非候选。
 - 实测真实阶段权重和近重合分布、既有 CPU 预筛及匹配后 O(N) 工作区、前后向/重算时延和整网显存。无本轮性能或学习基准。目标 Windows/CUDA、全量 test_core、training_engine、CLI、真实 TensorBoard/第三方 PLY、实际工业数据、正常 EOS、P5、默认容量与 EC-01 至 EC-139 全部原有效待验保持，按 README §7 / DESIGN §11.2 统一完成。
+
+## EC-141 · 阶段 Plate 极小均值系数的厚度解析反向恢复
+
+- Linux CPU 新增2项通过；完整 `tests.set_supervision` 55项（54通过、1目标CUDA BF16跳过、0失败/错误，29.004秒）。目标 Windows/Python3.11/CUDA BF16 统一执行 `py -3.11 -m unittest -v tests.set_supervision tests.training_engine`，重点 `test_stage_mean_thickness_vjp_preserves_tiny_coefficient`、`test_real_tiny_stage_mean_thickness_vjp_reaches_head`，将相同实际存储几何、h0、权重和真实双板 FP32/BF16 checkpoint 监督扩展至 CUDA 核对。
+- 目标设备验证 `frexp/ldexp`、次正规及 FTZ、实际存储阶段权重/N、正常/小 h0、线性/二次、正负与零上游、原始前向与日志、原角点梯度及厚度预测头反向。若原生后端冲刷，记录实际失败阶段，不降正式精度；本轮不宣称修复角点/EOS 的极小阶段梯度、任意上游或高阶导数、后续量化及非候选。
+- 测量候选实际发生率、O(N) 反向工作区、前后向/重算时延及整网显存；本轮未测性能或实际学习。EC-01 至 EC-140 全部原有效待验、完整 test_core、training_engine、CLI、目标 Windows/CUDA、真实 TensorBoard/第三方 PLY、实际工业数据、正常 EOS、P5 和默认容量按 README §7 / DESIGN §11.2 集中验证，无需本轮用户逐项验证。

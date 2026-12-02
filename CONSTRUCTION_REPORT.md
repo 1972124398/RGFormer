@@ -1,6 +1,29 @@
-# RGFormer 施工证据 · v4.1.140 / EC-140
+# RGFormer 施工证据 · v4.1.141 / EC-141
 
-本文件集中记录当前施工证据与关键历史实测。EC-140 的生产实现及 CPU 证据如下，EC-139 及更早记录保留。
+本文件集中记录当前施工证据与关键历史实测。EC-141 的生产实现及 CPU 证据如下，EC-140 及更早记录保留。
+
+## EC-141 · 阶段 Plate 极小均值系数的厚度解析反向恢复
+
+**状态：** 生产源码整改完成，直接相关 CPU 功能测试通过。自主选择已实际复现的阶段加权厚度 VJP 缺陷，依据 DESIGN §5.1–5.3、§6.1、§8.3；保持原匹配、正式目标和精度。输入 Git `a223e3cf7af5e4c1eb8bb19ee89dacaf991f3193`；输入 ZIP SHA256 `e0f36d3096847413350a034a472f7e35b4729a8e90a7f8c6e0c2069a17d639a7`。
+
+### 实际缺陷与修复
+
+- 两块轴对齐板，中心 x=0/2，参考厚度 .04，预测 .05/.03，合法有效 Plate 权重 2**-149、h0=2**-70、beta=.02、厚度权重1。旧生产 `match_plate_set` 实际匹配 [0,1]，物理成本 [1.1805918142314578e19,1.1805915943291322e19]，实际加权 loss 1.654361342202596e-26；但阶段权重除以2在 FP32 反向先舍入为0，导致厚度梯度 [0,0]，数学参考 [8.271806125530277e-25,-8.271806125530277e-25]。本轮恢复为参考值，前向 loss 不变。正常 h0=.02 与较大合法厚度权重也可复现同类缺陷；不是实际工业超参数推荐。
+- `rgformer/losses.py`：在正式 `sample_training_loss` 的匹配后归约传入已有 beta/h0/thickness_weight。仅在 host 可知的实际存储阶段系数 / N 低于 FP32 tiny、厚度开启且 live 厚度差有梯度时，替换该厚度项的原梯度边。复用同一物理前向及 EC-135/139/140 恢复，角点等原 live graph 仍接收原 grad_output；由 `_StageThicknessVJP` 从实际选中 `abs_h` 联合归约 `g*lambda/N*w/h0*min(abs_h/(h0*beta),1)`，借用既有 `_thickness_binary_parts` 和 `_restore_fp32_units`，保留符号由原 abs/相减图传回，不重复累积旧厚度梯度。真零、禁用、冻结、no_grad 与非有限上游按原语义。
+- 新增数值工作仅在匹配后的反向 O(N)，不增加成本矩阵计算、额外设备同步、FP64 设备算术或持久缓存。公开 `PlateCostTerms`/`PlateMatch`、匹配/重算、正式模型、配置、推理及评价不变。普通权重路径仅增加 host 条件检查，不替换其原图。
+
+### 实际功能证据
+
+Linux CPU / PyTorch 2.10.0+cpu，CPU线程2。最终新增2项通过（3.458秒）；完整 `tests.set_supervision` 55项（54通过、1目标CUDA BF16跳过、0失败/错误，29.004秒，退出0）。
+
+- `TestPlateSetMath.test_stage_mean_thickness_vjp_preserves_tiny_coefficient`：实际 D4/Hungarian、普通及小 h0、不同实际阶段权重和板数、线性/二次、正负/真零、两种 tile、参考厚度反向、外部正负及零上游、CPU BF16 非重入 checkpoint、no_grad。核对原前向逐位相同、独立 binary64 VJP、原角点 VJP、普通路径、禁用/冻结与非有限上游。
+- `TestRealSampleSupervision.test_real_tiny_stage_mean_thickness_vjp_reaches_head`：包内真实小容量 RGFormer FP32/CPU BF16 checkpoint、实际数据库 fixture 的 h0、双板自身预测历史及 N+1 正式监督，正常 h0、阶段权重2**-149、厚度权重2**100，核对独立加权 loss、两次 ADD 实际厚度梯度、终止步厚度排除、厚度预测头 bias/weight 反向。校准头权重隔离直接 VJP，不宣称真实学习或已测任意跨步梯度数值。
+- Python 子进程存在无关 spreadsheet runtime warmup 警告，unittest 正常退出0；工程不依赖该运行时。未重跑全量 test_core、training_engine、完整 CLI、真实工业训练或目标设备验收。
+
+### 边界及待验
+
+- 只针对阶段权重/N 的次正规风险修复选中厚度解析一阶 VJP；不修改角点或 EOS 的阶段梯度、已丢失的原厚度差、正常系数下任意极端上游、后续参数化/特征乘加的下溢或真正不可表示的结果。不保证全域正确舍入、任意高阶导数或实际 FTZ。
+- 目标 Windows/CUDA BF16 的 `frexp/ldexp`、实际设备存储值、次正规数、反向与 checkpoint、O(N) 反向工作区、时延/整网显存及实际数据学习集中实测。本轮无性能或学习基准，不承诺加速或真实学习改善。EC-01 至 EC-140 全部原有效待验与 v4.1.111 学习证据保留。
 
 ## EC-140 · 选中厚度极小代价与阶段 Plate 权重联合恢复
 

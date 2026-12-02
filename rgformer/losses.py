@@ -1270,8 +1270,88 @@ def _weighted_plate_values(values: torch.Tensor, weight: float):
     return ordinary.detach(), value
 
 
+
+class _StageThicknessVJP(torch.autograd.Function):
+    """Attach the thickness derivative before a tiny sample-mean VJP rounds.
+
+    `value` already contains the complete original weighted Plate forward,
+    but its weighted-thickness input is detached. The original live corner
+    graph still receives grad_output unchanged. This edge differentiates
+    the same selected thickness differences, with the stage coefficient
+    and the plate count retained in binary units through the whole VJP.
+    No matching, metric, or public per-pair forward value is changed.
+    """
+
+    @staticmethod
+    def forward(ctx, value, distance, stage_weight, beta, h0, weight):
+        ctx.save_for_backward(distance, *(distance.new_tensor(v)
+                                          for v in (beta, h0, weight)))
+        ctx.stage_weight = float(np.float32(stage_weight))
+        ctx.count = distance.numel()
+        return value
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        distance, beta, h0, weight = ctx.saved_tensors
+        with torch.autocast(device_type=distance.device.type, enabled=False):
+            finite = torch.isfinite(distance) & torch.isfinite(grad_output)
+            rm, re, bm, be, hm, he, wm, we, small = _thickness_binary_parts(
+                distance, beta, h0, weight, finite)
+            gm, ge = torch.frexp(torch.where(finite, grad_output, 0.))
+            sm, se = math.frexp(ctx.stage_weight)
+            nm, ne = math.frexp(ctx.count)
+            # g * lambda / N * w / h0 * min(distance/(h0*beta), 1).
+            # The stage factor and N never form a physical FP32 quotient.
+            # Products of normalized mantissas stay comfortably in range.
+            base_m = ((gm * sm) * wm) / (nm * hm)
+            base_e = ge + se - ne + we - he
+            recovered = _restore_fp32_units(
+                torch.where(small, base_m * rm / bm, base_m),
+                torch.where(small, base_e + re - be, base_e))
+
+            # Nonfinite inputs retain the original propagation instead
+            # of being converted into a finite derivative. Actual finite
+            # training samples use the joint expression above.
+            ratio = distance / h0
+            quadratic = ratio < beta
+            slope = torch.where(quadratic, ratio.masked_fill(~quadratic, 0.) / beta, 1.)
+            original = (((grad_output * ctx.stage_weight) / ctx.count)
+                        * weight * slope) / h0
+            derivative = torch.where(finite, recovered, original)
+        return grad_output, derivative, None, None, None, None
+
+
 def _weighted_matched_plate_values(terms: PlateCostTerms, weight: float,
-                                   stage_units: _PlateStageUnits | None):
+                                   stage_units: _PlateStageUnits | None, *,
+                                   thickness_parameters: tuple[float, float, float] | None = None):
+    """Formal weighted Plate reduction with an optional joint thickness VJP.
+
+    A subnormal lambda/N may lose its entire significand in the ordinary
+    mean backward, even when the later w/h0 makes the exact derivative
+    normal. Select this path using only host configuration and plate count;
+    ordinary weights and the public unweighted matching graph stay intact.
+    """
+    distance = terms.thickness_mae_normalized
+    joint = (thickness_parameters is not None
+             and thickness_parameters[2] > 0.
+             and torch.is_grad_enabled() and distance.requires_grad
+             and float(np.float32(weight)) / distance.numel()
+                 < torch.finfo(torch.float32).tiny)
+    if not joint:
+        return _weighted_matched_plate_reduction(terms, weight, stage_units)
+
+    # Detach only the thickness penalty's old derivative edge, not the
+    # actual selected distance or the corner/own-history computation.
+    # Reuse exactly the same forward, including any stage recovery.
+    metric, live = _weighted_matched_plate_reduction(
+        terms._replace(weighted_thickness=terms.weighted_thickness.detach()),
+        weight, stage_units)
+    return metric, _StageThicknessVJP.apply(
+        live, distance, weight, *thickness_parameters)
+
+
+def _weighted_matched_plate_reduction(terms: PlateCostTerms, weight: float,
+                                      stage_units: _PlateStageUnits | None):
     """Recover tiny selected Plate terms before the stage multiplication.
 
     The assignment, D4 minimum, public per-pair costs and unweighted
@@ -1461,7 +1541,8 @@ def sample_training_loss(model, points: torch.Tensor, point_mask: torch.Tensor,
         with phase("train.loss_reduce"):
             terms = match.terms
             plate_loss, weighted_plate = _weighted_matched_plate_values(
-                terms, lambda_plate, stage_units)
+                terms, lambda_plate, stage_units,
+                thickness_parameters=(beta, h0, thickness_weight))
             logits = _eos_vector(eos_logits)
             eos_loss, weighted_eos = _balanced_eos_values(logits, lambda_eos)
             loss = weighted_plate + weighted_eos
