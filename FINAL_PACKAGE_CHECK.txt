@@ -1,14 +1,14 @@
-RGFormer v4.1.116 / EC-116 · 施工交付核验
+RGFormer v4.1.117 / EC-117 · 施工交付核验
 
-输入包：RGFormer_Construction_115_v4.1.115.zip
-输入 SHA256：7c3d2c14aaa388da64d35a0d27c8d8e3daabdc39be5c53d716432485ffdb6ebf
-输入 Git HEAD：de4f579088cdf782f07f6b1228b86e3fc940af3f
-本轮：D4 有限宽角点差范围保护、候选物理平均及选中宽角点物理 VJP。
-正式技术/数据/施工规范、网络、训练目标、配置保持不变；工程版本递增为4.1.116。
-实际原版同板及可表示四角平均均NaN，修复后分别为0及约2.5521e38。
-Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，CUDA available=False。
-实际相关39项：38通过、1 CUDA跳过、0失败、0错误；新增2项通过。
+输入包：002-b4e31a29-e37d-4327-9768-9f46364e8c23-RGFormer_Construction_116_v4.1.116.zip
+输入 SHA256：2b85b3b75fa58bca5390019bcf1b3ace5f31185dbd1b7d8c132c7708a95e7cbb
+输入 Git HEAD：b04fc801c3c34faf4fd89f9f5da2a21d4bdbf6fd
+本轮：CPU float64 有限矩形中面与材料盒面伪接触的最终加法低字恢复。
+正式技术/数据/施工规范、网络、训练目标、配置保持不变；工程版本递增为4.1.117。
+实际原版跨边缘细板 C=1.0，修复后 C=0.5；真实首覆盖材料积分与独立参考一致。
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5，CUDA available=False。
+实际相关56项：55通过、1 CUDA跳过、0失败、0错误；新增2项通过。
 未重跑全量test_core；EC-113未完成联合回归及目标Windows/CUDA、真实数据学习、正常EOS、默认容量等原累计待验保持。
-本轮不宣称性能提升；正常范围每次矩阵/配对重算各一次范围判定标量读取，异常范围有额外计算和工作区；极小分量缩放/FTZ及最大值边界待验。
+本轮不宣称性能提升；额外保留投影、边界掩码、候选索引等实际资源代价待验。仅恢复最终加法边界低字，非相等残差及内部投影舍入不变。
 v4.1.111历史学习证据原样保留在ZIP外层MD/JSON，非本轮重跑。
 功能实测及完整性核验见 CONSTRUCTION_REPORT.md、SHA256SUMS.txt。

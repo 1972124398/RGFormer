@@ -482,6 +482,78 @@ class TestSurfaceMetrics(unittest.TestCase):
                                      2 * math.ulp(expected))
                 self.assertEqual(result["F"], 0.)
 
+    def test_rounded_face_contact_preserves_positive_surface_distance(self):
+        from fractions import Fraction
+        from rgformer import metrics
+
+        # The source is a real positive-area rectangle centred on a target
+        # edge. Its samples lie on both sides of the edge, although their
+        # absolute target coordinates all round to the same face.
+        for power in (-450, 0, 450):
+            unit = math.ldexp(1., power)
+            tiny = math.ldexp(unit, -56)
+            local = np.array([[-tiny/4, 0., 0.], [0., 0., 0.],
+                              [tiny/4, 0., 0.]])
+            # Signed faces and an exact signed axis permutation: correction
+            # must follow the target axis, not the source coordinate sign.
+            for sign in (-1., 1.):
+                for swapped in (False, True):
+                    R = np.eye(3)
+                    if swapped:
+                        R = R[:, [1, 0, 2]]
+                        R[:, 2] *= -1.
+                    center = np.array([sign*unit, 0., 0.])
+                    source = metrics._PlateSet.read(geometry(board(
+                        center, (tiny, tiny, tiny))))
+                    target = metrics._PlateSet.read(geometry(
+                        board(sizes=(2*unit, 2*unit, 2*unit), rotation=R),
+                        board((4*unit, 0., 0.),
+                              (unit, unit, unit), R)))
+                    c, r = metrics._local_transform(
+                        source.center[0], source.rotation[0],
+                        target.center, target.rotation)
+                    half = target.extent * .5
+                    expected = np.array([
+                        float(max(Fraction(0), abs(Fraction(sign*unit)
+                              + Fraction(x)) - Fraction(unit)))
+                        for x in local[:, 0]])
+                    with self.subTest(power=power, sign=sign, swapped=swapped):
+                        got = metrics._surface_distances(local, c[:1], r[:1], half[:1])
+                        np.testing.assert_array_equal(got[:, 0], expected)
+                        # The same corrected narrow phase is consumed by the
+                        # original whole-board and point-tile bound searches.
+                        for chunk in (1, 2):
+                            search = metrics._SurfaceDistance(source, 0, target, chunk, None)
+                            np.testing.assert_array_equal(search.nearest(local), expected)
+                        bound = metrics._surface_tile_lower(local, c, r, half)
+                        self.assertTrue(np.all(bound <=
+                            metrics._surface_distances(local, c, r, half).min(axis=0)))
+
+        tiny = 2.**-56
+        points = np.array([[1., 0., 0.], [-1., 0., 0.],
+                           [2., 0., 0.], [0., 0., 0.]])
+        got = metrics._surface_distances(
+            points, np.array([[tiny/4, 0., 0.]]),
+            np.eye(3)[None], np.ones((1, 2)))
+        np.testing.assert_array_equal(got[:, 0], [tiny/4, 0., 1., 0.])
+
+        ref = geometry(board((1., 0., 0.), (tiny, tiny, tiny)))
+        pred = geometry(board(sizes=(2., 2., 2.)))
+        cfg = rules(surface_grid_size=2, surface_tolerance_ratio=.01,
+                    volume_iou=False)
+        # C must distinguish the two strictly outside midpoint samples;
+        # the rounded contact was formerly counted as a zero distance.
+        for chunks in (SMALL, GeometryChunks()):
+            scored = evaluate_geometry(pred, ref, cfg, chunks=chunks)
+            self.assertEqual(scored["C"], .5)
+            self.assertEqual(scored["geometry_status"], "scored")
+        source = metrics._PlateSet.read(ref)
+        target = metrics._PlateSet.read(pred)
+        coverage, distance_parts = metrics._surface_direction(
+            source, target, g=2, epsilon=tiny*.01, chunks=SMALL)
+        self.assertEqual(coverage, .5)
+        self.assertEqual(math.ldexp(*distance_parts), tiny/8)
+
     def test_surface_bounds_preserve_unpruned_point_minimum(self):
         from rgformer import metrics
         # Compare every point and every target bound to the actual original
@@ -556,17 +628,17 @@ class TestSurfaceMetrics(unittest.TestCase):
         for chunks in (GeometryChunks(points=11, plates=3, corners=8),
                        GeometryChunks(points=1024, plates=128, corners=8)):
             pairs = transforms = 0
-            original = metrics._apply_local_transform
+            original = metrics._local_box_residual
             original_transform = metrics._local_transform
-            def observe(local, center_local, relative):
+            def observe(local, center_local, relative, half):
                 nonlocal pairs
                 pairs += len(local)*len(center_local)
-                return original(local, center_local, relative)
+                return original(local, center_local, relative, half)
             def observe_transform(c, R, centers, rotations):
                 nonlocal transforms
                 transforms += len(centers)
                 return original_transform(c, R, centers, rotations)
-            with (patch.object(metrics, "_apply_local_transform", side_effect=observe),
+            with (patch.object(metrics, "_local_box_residual", side_effect=observe),
                   patch.object(metrics, "_local_transform", side_effect=observe_transform)):
                 hit, mean = metrics._surface_direction(
                     source, target, g=g, epsilon=.25, chunks=chunks)
@@ -733,20 +805,20 @@ class TestSurfaceMetrics(unittest.TestCase):
             board((.5, 0., .125), (1., 2., .25))))
         points = np.array([[-.75, 0., 0.], [-.25, 0., 0.],
                            [.25, 0., 0.], [.75, 0., 0.]])
-        original = metrics._apply_local_transform
+        original = metrics._local_box_residual
         pairs = 0
-        def observe(local, center_local, relative):
+        def observe(local, center_local, relative, half):
             nonlocal pairs
             pairs += len(local)*len(center_local)
-            return original(local, center_local, relative)
-        with patch.object(metrics, "_apply_local_transform", side_effect=observe):
+            return original(local, center_local, relative, half)
+        with patch.object(metrics, "_local_box_residual", side_effect=observe):
             search = metrics._SurfaceDistance(source, 0, target, 2, None)
             np.testing.assert_array_equal(search.nearest(points), [0., 0., .125, .125])
         self.assertEqual(pairs, 6)  # only two unresolved points see target 2
         # Cancel after the first real seed point transform. This is a true
         # midplane integration interruption, not a geometry failure score.
         pairs = 0
-        with patch.object(metrics, "_apply_local_transform", side_effect=observe):
+        with patch.object(metrics, "_local_box_residual", side_effect=observe):
             with self.assertRaisesRegex(KeyboardInterrupt, "geometry evaluation cancelled"):
                 evaluate_geometry(geometry(board()),
                                   geometry(board((-.5, 0., 0.), (1., 2., .25)),
@@ -922,6 +994,51 @@ class TestSurfaceMetrics(unittest.TestCase):
 
 
 class TestVolumeMetrics(unittest.TestCase):
+    def test_rounded_face_contact_preserves_material_first_cover(self):
+        from rgformer import metrics
+
+        tiny = 2.**-56
+        # Every target face, both signs, and exact face points: only the
+        # positive outward residual excludes a point. Interior and exact
+        # boundary samples retain the inclusive membership contract.
+        for axis in range(3):
+            for sign in (-1., 1.):
+                centers = np.zeros((2, 3))
+                centers[0, axis] = sign
+                rotations = np.repeat(np.eye(3)[None], 2, axis=0)
+                half = np.array([[tiny/2]*3, [1.]*3])
+                points = np.zeros((3, 3))
+                points[:, axis] = [-tiny/4, 0., tiny/4]
+                member = metrics._MaterialMembership(
+                    centers, rotations, half, 0, 1, None)
+                np.testing.assert_array_equal(
+                    member.uncovered(points, 1, 2),
+                    points[points[:, axis]*sign > 0.])
+        # A complete material evaluation of two valid boxes, with the
+        # independently reproduced PCG64 draws and exact axis membership.
+        # The small prediction contributes its full volume to the union;
+        # only its inward half contributes to the sampled intersection.
+        samples = 513
+        cfg = rules(volume_iou=True, volume_samples_per_plate=samples,
+                    surface_grid_size=2)
+        pred = geometry(board((1., 0., 0.), (tiny, tiny, tiny)))
+        ref = geometry(board(sizes=(2., 2., 2.)))
+        import hashlib
+        digest = hashlib.sha256(f'{cfg["seed"]}:eval_integral'.encode()).digest()
+        seed = int.from_bytes(digest[:8], "little") & ((1 << 63)-1)
+        rng = np.random.Generator(np.random.PCG64(seed))
+        points = (rng.random((samples, 3))-.5)*tiny
+        hits = int(np.count_nonzero(points[:, 0] <= 0.))
+        self.assertTrue(0 < hits < samples)
+        big = (rng.random((samples, 3))-.5)*2.
+        # None of the large-board draws lies in the small first box.
+        self.assertFalse(np.any((np.abs(big - [1., 0., 0.]) <= tiny/2).all(axis=1)))
+        expected = (hits/samples)*tiny**3/(8.+tiny**3)
+        for chunks in (GeometryChunks(points=37, plates=1, corners=2),
+                       GeometryChunks(points=1024, plates=8, corners=16)):
+            got = evaluate_geometry(pred, ref, cfg, chunks=chunks)
+            self.assertAlmostEqual(got["volume_iou"]/expected, 1., places=14)
+
     def test_cooperative_cancel_inside_volume_integral(self):
         # Score identical real boxes; stop during the actual material loop.
         # Counting is tied to the real local-coordinate function, not to
@@ -998,11 +1115,11 @@ class TestVolumeMetrics(unittest.TestCase):
         # eliminated by the first earlier box. No source consumes extra RNG.
         repeated = metrics._PlateSet.read(geometry(a, a, a))
         sizes_seen = []
-        apply_transform = metrics._apply_local_transform
-        def observe(local, center_local, relative):
+        apply_transform = metrics._local_box_residual
+        def observe(local, center_local, relative, half):
             sizes_seen.append((len(local), len(center_local)))
-            return apply_transform(local, center_local, relative)
-        with patch("rgformer.metrics._apply_local_transform", side_effect=observe):
+            return apply_transform(local, center_local, relative, half)
+        with patch("rgformer.metrics._local_box_residual", side_effect=observe):
             iou = metrics._volume_integral(
                 repeated, repeated, samples=23, seed=183,
                 chunks=GeometryChunks(7, 1, 2))
@@ -1083,15 +1200,15 @@ class TestVolumeMetrics(unittest.TestCase):
         pred = metrics._PlateSet.read(geometry(*boards))
         ref = metrics._PlateSet.read(geometry(*boards[::-1]))
         pairs, setups = [], []
-        apply_transform = metrics._apply_local_transform
+        apply_transform = metrics._local_box_residual
         local_transform = metrics._local_transform
-        def observe(local, center_local, relative):
+        def observe(local, center_local, relative, half):
             pairs.append(len(local) * len(center_local))
-            return apply_transform(local, center_local, relative)
+            return apply_transform(local, center_local, relative, half)
         def setup(source_center, source_rotation, center, rotation):
             setups.append(len(center))
             return local_transform(source_center, source_rotation, center, rotation)
-        with (patch("rgformer.metrics._apply_local_transform", side_effect=observe),
+        with (patch("rgformer.metrics._local_box_residual", side_effect=observe),
               patch("rgformer.metrics._local_transform", side_effect=setup)):
             actual = metrics._volume_integral(
                 pred, ref, samples=97, seed=183, chunks=GeometryChunks(11, 4, 7))

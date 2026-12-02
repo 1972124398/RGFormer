@@ -1,10 +1,10 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.116 / EC-116。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.117 / EC-117。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-本轮仅新增 EC-116 的 CPU 定向证据，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
+本轮仅新增 EC-117 的 CPU 定向证据，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -691,3 +691,9 @@ py -3.11 diagnose.py infer --checkpoint model.pt --input scan.txt --timeout-seco
 - 目标 Windows/Python3.11/PyTorch2.10.0 cu128：执行 `tests.set_supervision.TestPlateSetMath.test_component_overflow_d4_equivalence_and_mixed_assignment`、`test_component_overflow_selected_mean_physical_vjp`、完整 `tests.set_supervision` 和统一 `test_core`。当前 Linux CPU 新增2项通过，相关39项（38通过、1 CUDA跳过）；目标实际 CUDA FP32/BF16 外层、有限/非有限传播、D4 选优、原矩阵分块与真实 Hungarian、普通/扩展混合行、全部板参数梯度、大上游、中心高阶方向、FTZ及宽指数边界均需复查。
 - DESIGN §5.2–5.3、§8.3：仅当输入集合中心/相对角点有绝对值大于 FP32_MAX/8 时进入宽路径；只有有限原操作数的非有限角点向量使用八分之一单位恢复，统一候选四角归约后恢复物理量。真实非有限及最终不可表示代价不裁剪。选中宽角点在原可微相对差图返回物理 VJP，普通选中行保留原图。未改变正式数学、模型、配置、梯度或生成机制。缩放原极小分量可能下溢，不承诺所有极端指数与近最大值正确舍入。
 - 按 DESIGN §11.2 实测正常矩阵/重算各一次额外范围判定的 CUDA 标量同步、O(N+M) 临时检查、宽 tile 额外补偿/工作区和选中行压缩，实际默认容量匹配时间、整网峰值及吞吐；当前仅功能诊断，未测性能，不宣称加速。原 EC-115 等全部历史待验、EC-113 未完成联合回归、真实工业学习及正常 EOS 保留；v4.1.111 学习证据原样继承，非本轮重跑。
+
+## EC-117 · CPU float64 盒面伪接触的最终加法低字恢复
+
+- 目标 Windows/Python3.11/实际 NumPy：执行 `tests.geometry_metrics.TestSurfaceMetrics.test_rounded_face_contact_preserves_positive_surface_distance`、`tests.geometry_metrics.TestVolumeMetrics.test_rounded_face_contact_preserves_material_first_cover`、完整 `tests.geometry_metrics tests.fixed_evaluation`，最终统一 `test_core`。当前 Linux CPU 相关56项（55通过、1 CUDA跳过），真实固定评价、独立 JSON CLI 与正式小容量训练通过。核对相等面的正负残差、真实边界包含、正负轴/D4 置换、宽指数、渐进下溢、分块/筛选下界/取消；原四项工作计数断言及实际取消保持。目标 NumPy 浮点行为及真实训练数据尚未验收。
+- DESIGN §7.1–7.3：共享窄相位在原最终局部坐标的绝对值恰等于半尺寸时恢复 FastTwoSum 最终加法低字；中面与材料成员关系共用，保持原 normal 距离、包围区间、源点/板顺序、积分采样、有限性、失败处理及 best 规则。非相等残差及投影/中心位移各自内部舍入不变；不承诺所有数值边界精确。已复现真实 C=1→0.5、材料 IoU 修复及独立参考一致，属于合成极端尺度诊断。
+- 真实工业对象默认网格与积分选项测量增加的 projection 生命周期、残差/边界掩码、候选稠密索引和临时向量的 CPU RSS、窄相位与整组评价时延；未进行本轮性能测量，不承诺加速。EC-113未完成联合回归、EC-116等原累计待验、真实数据学习与正常 EOS、目标 CUDA BF16 和 v4.1.111 历史学习证据保持。

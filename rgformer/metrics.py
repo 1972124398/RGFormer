@@ -403,10 +403,48 @@ def _local_abs_lower(center_local, relative, source_half):
     return lower, certain
 
 
+def _local_box_residual(local, center_local, relative, half):
+    """Local signed box residuals, preserving the final addition's boundary tail.
+
+    A target face is inclusive, but a rounded coordinate equal to a face
+    does not establish contact. For example, 1 + 2**-58 rounds to 1:
+    the actual residual to the positive unit face is still 2**-58.
+
+    Keep the two original float64 transform terms until the boundary
+    comparison. Only coordinates rounded exactly onto a box face need
+    the addition's low word to distinguish inside, contact and outside.
+    FastTwoSum with magnitude-ordered operands recovers that word without
+    forming an absolute world point or changing the transform coefficients.
+    All nonboundary residuals retain the ordinary float64 arithmetic.
+    """
+    projection = np.einsum("pi,bij->pbj", local, relative)
+    q = _finite(projection + center_local[None], "local coordinates")
+    # For a midplane, only the two planar axes have box faces. Leave the
+    # signed normal coordinate untouched. Material membership uses all three.
+    box = q[..., :half.shape[-1]]
+    residual = np.abs(box) - half[None, :, :]
+    boundary = residual == 0.
+    if boundary.any():
+        point, target, axis = np.nonzero(boundary)
+        high = box[point, target, axis]
+        left = projection[point, target, axis]
+        right = center_local[target, axis]
+        left_major = np.abs(left) >= np.abs(right)
+        major = np.where(left_major, left, right)
+        minor = np.where(left_major, right, left)
+        low = minor - (high - major)
+        # At a negative face abs(q) reverses the signed low word.
+        # At a zero face a finite sum rounded to zero is exact in IEEE
+        # float64 with gradual underflow; the recovered low word is zero.
+        residual[point, target, axis] = np.where(high < 0., -low, low)
+    box[...] = residual
+    return q
+
+
 def _surface_distances(local, center_local, relative, half):
-    """The original finite-rectangle narrow phase, in the target frames."""
-    q = _apply_local_transform(local, center_local, relative)
-    q[:, :, :2] = np.maximum(np.abs(q[:, :, :2]) - half[None, :, :], 0.0)
+    """Finite-rectangle narrow phase, including rounded face contacts."""
+    q = _local_box_residual(local, center_local, relative, half)
+    np.maximum(q[..., :2], 0., out=q[..., :2])
     return _finite(_norm3(q), "finite rectangle distance")
 
 
@@ -422,8 +460,9 @@ def _surface_tile_lower(local, center_local, relative, half):
 
     The caller supplies z=0. Bound the two actual products and their
     sum outward, then add the unchanged center displacement outward.
-    This encloses the rounded narrow phase, including a fused product
-    and sum. Do not construct world coordinates or change the rotation.
+    This encloses both the rounded narrow phase and the final addition's
+    exact boundary residual, including a fused product and sum. Do not
+    construct world coordinates or change the rotation.
     Return None for any uncertain range, preserving the full narrow phase.
     """
     lo, hi = local[:, :2].min(axis=0), local[:, :2].max(axis=0)
@@ -704,8 +743,8 @@ class _MaterialMembership:
             center_local, relative, half = block
             if not len(half):
                 continue
-            q = _apply_local_transform(remaining, center_local, relative)
-            hit = (np.abs(q) <= half[None, :, :]).all(axis=-1).any(axis=1)
+            residual = _local_box_residual(remaining, center_local, relative, half)
+            hit = (residual <= 0.).all(axis=-1).any(axis=1)
             # Preserve EC-32 point short-circuit: solved points never
             # enter later blocks, and disjoint blocks need no point copy.
             if hit.any():
