@@ -1,5 +1,6 @@
 import math
 import unittest
+from unittest.mock import patch
 
 import torch
 
@@ -768,6 +769,117 @@ class TestPlateGeometry(unittest.TestCase):
             require_finite_predictions([invalid],[mapped],[torch.tensor([-2.]),torch.tensor([1.])])
         with self.assertRaises(FloatingPointError):
             require_finite_predictions([raw],[p],[torch.tensor([-2.]),torch.tensor([float("nan")])])
+
+    def test_packed_prediction_guard_boundaries_and_all_fields(self):
+        from rgformer import geometry
+
+        n = 513
+        devices = ["cpu"] + (["cuda:0"] if torch.cuda.is_available() else [])
+        for device in devices:
+            with self.subTest(device=device):
+                raw_bank = torch.tensor([[.1, -.2, .3, 1., 0., 0., 0., 1., 0.,
+                                          .4, .2, -3.]], device=device).repeat(n, 1)
+                raw_bank.requires_grad_()
+                whole = parameterize_plate(raw_bank, 1e-6)
+                # Noncontiguous rotation views are legal FP32 geometry.
+                # Identity rotations stay identical on transpose.
+                rotation = whole.rotation.transpose(1, 2)
+                self.assertFalse(rotation.is_contiguous())
+                raw = [raw_bank[i:i+1] for i in range(n)]
+                plates = [Plate(whole.center[i:i+1], rotation[i:i+1],
+                                whole.extent[i:i+1], whole.thickness[i:i+1])
+                          for i in range(n)]
+                logit_bank = torch.linspace(-3., 3., n+1, device=device,
+                                             requires_grad=True)
+                logits = list(logit_bank.unbind())
+                seen = []
+                original_isfinite = torch.isfinite
+
+                def check(value):
+                    seen.append((value.numel(), value.dtype, str(value.device),
+                                 value.requires_grad))
+                    return original_isfinite(value)
+
+                # Execute the genuine guard under the same possible AMP
+                # context as a caller. Every checked value is still FP32.
+                amp = device == "cpu" or torch.cuda.is_bf16_supported()
+                with patch.object(torch, "isfinite", side_effect=check):
+                    with torch.autocast(device_type=torch.device(device).type,
+                                        dtype=torch.bfloat16, enabled=amp):
+                        require_finite_predictions(raw, plates, logits)
+                self.assertEqual([x[0] for x in seen], [7168, 7168, 29])
+                self.assertTrue(all(dt == torch.float32 and dev == str(raw_bank.device)
+                                    and not grad for _, dt, dev, grad in seen))
+                self.assertIsNone(raw_bank.grad)
+                self.assertIsNone(logit_bank.grad)
+
+                # Cross both the real default pack boundary and the last
+                # partial block. Non-finiteness in every field must
+                # reject, even when a raw -inf maps to a finite size.
+                for step, field, bad in (
+                        (0, "raw", -float("inf")),
+                        (255, "center", float("nan")),
+                        (256, "rotation", float("inf")),
+                        (256, "extent", -float("inf")),
+                        (512, "thickness", float("nan")),
+                        (256, "logit", -float("inf")),
+                        (513, "logit", float("nan"))):
+                    with self.subTest(step=step, field=field):
+                        r, p, e = list(raw), list(plates), list(logits)
+                        if field == "raw":
+                            r[step] = raw[step].detach().clone()
+                            r[step][0, 9] = bad
+                            p[step] = parameterize_plate(r[step], 1e-6)
+                            self.assertTrue(torch.isfinite(p[step].extent).all().item())
+                        elif field == "logit":
+                            e[step] = logits[step].detach().new_tensor(bad)
+                        else:
+                            values = p[step].as_dict()
+                            values[field] = values[field].detach().clone()
+                            values[field][(..., 0)] = bad
+                            p[step] = Plate.from_mapping(values)
+                        seen.clear()
+                        with patch.object(torch, "isfinite", side_effect=check):
+                            with self.assertRaisesRegex(
+                                    FloatingPointError, "non-finite ADD geometry or EOS"):
+                                require_finite_predictions(r, p, e)
+                        # No early per-block host branch or skipped terminal
+                        # logit, even for the first block's invalid value.
+                        self.assertEqual([x[0] for x in seen], [7168, 7168, 29])
+
+                # The guard does not change the live original predictions.
+                self.assertTrue(torch.isfinite(raw_bank).all().item())
+                self.assertTrue(torch.isfinite(logit_bank).all().item())
+                stacked = stack_plates(plates)
+                (stacked.center.sum() + stacked.extent.sum() +
+                 stacked.thickness.sum() + logit_bank.sum()).backward()
+                self.assertTrue(torch.isfinite(raw_bank.grad).all().item())
+                self.assertTrue((raw_bank.grad[:, :3] == 1).all().item())
+                self.assertTrue((raw_bank.grad[:, 9:] > 0).all().item())
+                self.assertTrue((logit_bank.grad == 1).all().item())
+
+    def test_packed_prediction_guard_rejects_bad_metadata_before_promotion(self):
+        raw = torch.tensor([[0., 0., 0., 1., 0., 0., 0., 1., 0., .2, .3, -3.]])
+        plate = parameterize_plate(raw, 1e-6)
+        logits = [torch.tensor([-2.]), torch.tensor([1.])]
+        require_finite_predictions([raw], [plate], logits)
+        # A scalar logit is equivalent to the decoder's single-element
+        # tensor; retain this helper's zero-ADD boundary as well.
+        require_finite_predictions([], [], [torch.tensor(1.)])
+        for r, p, e in (
+                ([raw.double()], [plate], logits),
+                ([raw.reshape(12)], [plate], logits),
+                ([raw.repeat(2, 1)], [plate], logits),
+                ([raw], [Plate(plate.center.double(), plate.rotation,
+                               plate.extent, plate.thickness)], logits),
+                ([raw], [Plate(plate.center, plate.rotation,
+                               plate.extent[:, :1], plate.thickness)], logits),
+                ([raw], [plate], [logits[0].double(), logits[1]]),
+                ([raw], [plate], [torch.zeros(2), logits[1]]),
+                ([], [plate], logits),
+                ([raw], [plate], logits[:1])):
+            with self.assertRaises(ValueError):
+                require_finite_predictions(r, p, e)
 
     def test_fp32_inside_cpu_autocast(self):
         x=torch.tensor([[0.,0,0,1,0,0,0,1,0,0,0,0]],requires_grad=True)

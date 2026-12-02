@@ -1,6 +1,43 @@
-# RGFormer 施工证据 · v4.1.96 / EC-96
+# RGFormer 施工证据 · v4.1.97 / EC-97
 
-本文件是当前有效施工证据与关键历史实测的集中记录，不是从 EC-01 开始逐轮累加的完整日志。原始 EC-91 ZIP 保存完整 91 轮施工报告及旧 Git 历史。EC-96 实际生产优化及其验证如下；v4.1.91 恢复基线全量回归与旧轮次关键实测作为历史证据。
+本文件是当前有效施工证据与关键历史实测的集中记录，不是从 EC-01 开始逐轮累加的完整日志。原始 EC-91 ZIP 保存完整 91 轮施工报告及旧 Git 历史。EC-97 实际生产优化及其验证如下；v4.1.91 恢复基线全量回归与旧轮次关键实测作为历史证据。
+
+## EC-97 · 长序列训练监督有界 FP32 合并检查
+
+输入包 `RGFormer_Construction_96_v4.1.96.zip`，SHA256 `2a518c887e91c10052cbc3b48d06d415f23c5e4fbd978cfa8902220e98c5593c`，Git HEAD `e0cf7bd8128caf3c2cdeaac7535da8c834992932`。依据 DESIGN §4.3、§5、§6.1、§8.3、§11.2 的增量自回归、训练有限性保护、完整可微匹配和实际资源要求。正式技术、数据、施工方案、YAML、模型结构、损失公式及训练算法均保持不变。
+
+**实际问题及生产优化。** 旧 `require_finite_predictions` 在 N+1 步解码后，对 N 个 raw、N 块板的四个参数张量以及 N+1 个 EOS logit 分别运行 isfinite/all，再合并所有标量并一次 item 主机判定。虽然没有逐板 host 同步，却需 6N+1 次有限性算子和相应小规约。EC-97 在 `rgformer/geometry.py` 保留原函数接口、调用位置及所有检查数据，逐步按 B=1 FP32 契约核查 raw [1,12]、单板四参数及单元素 logit 的形状/dtype/device，再将有效字段以原值 flatten/cat 为 FP32 pack，每块最多256步（全 ADD 块7168值，28 KiB）。仅对各块执行 isfinite/all，最终合并每块布尔标量并保持全序列一次主机 item；即使先前块有无效值也检查其余块。无额外算术、dtype提升或异常清洗；终止未采用几何不进入检查，最后 EOS logit 仍检查。元数据错误明确拒绝，raw/parameterized/logit 真实非有限仍报原 FloatingPointError。检查在 no_grad、autocast disabled 中，仅检查用临时张量不参与图；原可微 plate、raw、eos 和历史缓存不修改，后续堆叠、D4/Hungarian、配对重算、Plate/EOS、AdamW/EMA 与完整 N+1 梯度不变。256步为内部 scratch 选择，不是 N/生成板数上限。单样本契约不接受异常形状/设备/精度。
+
+**真实新旧 CPU 生产代码对照。** 同一进程加载 EC-96 原 `geometry.py` 和 EC-97 现行函数，CPU 两线程、torch.manual_seed(97)。按原 smoke.yaml 真实构造 RGFormer、从人工索引读取 sample[1] 和 h0，真实单次编码与连续129次 decode_step（128次 ADD 历史反馈，另收最后 logit），诊断固定步长不代表自主正常 EOS。捕获真实 FP32 网络输出，在其前缀2/32/128板及重复扩展至512/2048板的 guard 测试中保持同一输入；后两项仅扩展检查负载，不声称实际完成512/2048板训练。真实 CPU profiler 记录 `aten::isfinite`、`aten::all`、`aten::cat`、`aten::item` 等算子调用；预运行后九组交替计时中位数如下，计时仅涵盖检查函数，非网络前后向或匹配吞吐。
+
+| 监督板数 N | 原 isfinite | 新 isfinite | 原 all | 新 all | 原 CPU ms | 新 CPU ms |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2 | 13 | 1 | 14 | 2 | 0.0772 | 0.0332 |
+| 32 | 193 | 1 | 194 | 2 | 1.0803 | 0.2683 |
+| 128 | 769 | 1 | 770 | 2 | 5.4241 | 1.4248 |
+| 512 | 3073 | 3 | 3074 | 4 | 19.2762 | 4.1338 |
+| 2048 | 12289 | 9 | 12290 | 10 | 71.4895 | 14.5807 |
+
+新旧主机 item 均1次。新路径额外包含 per-field reshape 与合并 cat（CPU profiler 含最终布尔 stack 的 cat，N=128时2次，N=2048时10次）；计数并非目标 GPU kernel 数/物理同步次数。性能数据只代表当前 CPU 局部测试，不承诺目标 CUDA 或完整训练加速。
+
+**实际功能测试。** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，CUDA available=False。新增 `test_packed_prediction_guard_boundaries_and_all_fields` 实际513板参数化、非连续旋转、三块7168/7168/29元素 FP32 pack、AMP、每种原始/参数化几何及不同块的 EOS 非有限故障、raw -inf 经 Softplus 映射有限仍拒绝、终止 logit、所有块均完成检查、未修改原预测及可微梯度；CUDA 可用时包含实际目标设备分支。新增 `test_packed_prediction_guard_rejects_bad_metadata_before_promotion` 核查异常 raw/plate/logit 形状/dtype及序列长度，保留 scalar logit/空 ADD helper 边界。新增 `test_real_loss_and_gradients_unchanged_by_packed_guard` 使用同一真实 smoke 模型、fixture sample[1]、相同 RNG/参数、原逐张量检查参考和新生产函数（强制1步分块），实际 FP32 不用 checkpoint 和 BF16 启用 checkpoint 的完整 sample_training_loss/backward；全部8项 metrics、每个模型参数的梯度及 None 位置精确一致，存在非零梯度。新增3项专项均通过（3.830s）。保留原 D4、匹配、终止候选排除、真实网络前后向与完整跨步梯度测试。
+
+```text
+python -m unittest -v tests.foundation_geometry tests.set_supervision tests.training_engine tests.fixed_evaluation tests.checkpoint_files tests.performance_diagnostics tests.full_workflow
+Ran 111 tests in 56.437s
+OK (skipped=4)
+EC-14 workflow: updates=2 draws=4 K=5 best=False fixed={'timeout': 5} inference=timeout plates=128 JSON_F=0.0
+```
+
+相关七模块共111项（107通过、4跳过、0失败、0错误），包含新增专项；未重跑全量 test_core。实际跳过项：
+- test_cuda_bf16_checkpoint (tests.set_supervision.TestRealSampleSupervision.test_cuda_bf16_checkpoint) ... skipped 'target CUDA BF16 device unavailable'
+- test_cuda_bf16_real_update (tests.training_engine.TestTrainingEngine.test_cuda_bf16_real_update) ... skipped 'target CUDA BF16 device unavailable'
+- test_cuda_real_formal_training (tests.fixed_evaluation.TestFormalTrainingIntegration.test_cuda_real_formal_training) ... skipped 'target CUDA BF16 device unavailable'
+- test_cuda_actual_timing_and_peaks (tests.performance_diagnostics.TestPerformanceDiagnostics.test_cuda_actual_timing_and_peaks) ... skipped 'target CUDA unavailable'
+
+真实小容量训练/评价/独立加载推理/导出/JSON评价闭环完成2次 update、4次 draw，固定评价K=5均timeout、独立推理timeout、已ADD128块、无best、JSON F=0；只表示功能链路已执行，不代表真实学习及正常EOS，ADD数量受墙钟保护影响并非上限。宿主 spreadsheet runtime 启动警告未影响相关 unittest 退出码，不是本项目依赖。
+
+**待验边界。** 当前 CPU 证明实际监督功能、梯度一致性和局部 guard 调用/耗时改善；目标设备 CUDA FP32/BF16、非连续布局的 cat/reshape、异步错误、真实 kernel/同步成本及实际默认容量整网资源仍待实测。单块 pack 仅限制检查数据长度，整体峰值还包括临时张量、排队工作与原预测/缓存。此轮未修改既有 D4/Hungarian 数值公式，不新增辅助损失，不将有限检查视为几何质量判定。所有累计目标环境、真实学习和正常EOS待验保留于 DEFERRED_VALIDATION.md。
 
 ## EC-96 · Weight EMA 有界状态打包与元数据预检
 

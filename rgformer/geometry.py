@@ -789,15 +789,54 @@ def geometry_is_finite(raw: torch.Tensor, plate: Plate) -> bool:
     return bool(torch.stack(checks).all().item())
 
 
+# One guard block contains at most 256 decode steps, or 7168 FP32
+# values (raw12 + parameterized15 + logit1 per ADD). This is a scratch
+# bound, not a maximum number of supervised or generated plates.
+_PREDICTION_CHECK_STEPS = 256
+
+
 @torch.no_grad()
 def require_finite_predictions(raw: Sequence[torch.Tensor], plates: Sequence[Plate],
                                eos_logits: Sequence[torch.Tensor]) -> None:
-    """Only actual ADD geometries and every EOS logit are passed here."""
-    if len(raw) != len(plates) or len(eos_logits) != len(plates) + 1:
+    """Check all ADD geometries and all N+1 logits with one host decision.
+
+    Coalesce the many tiny device checks into bounded FP32 packs. No
+    arithmetic or dtype conversion precedes isfinite, no checked values
+    enter the loss through the detached pack, and terminal geometry is
+    absent. The caller still stacks the original differentiable plates.
+    """
+    n = len(plates)
+    if len(raw) != n or len(eos_logits) != n + 1:
         raise ValueError("expected N ADD predictions and N+1 EOS logits")
-    checks = [torch.isfinite(v).all() for v in eos_logits]
-    for r, p in zip(raw, plates):
-        checks.append(torch.isfinite(r).all())
-        checks.extend(torch.isfinite(v).all() for v in p.as_dict().values())
-    if not bool(torch.stack(checks).all().item()):
+    device = eos_logits[0].device
+    checks = []
+    with torch.autocast(device_type=device.type, enabled=False):
+        for start in range(0, n + 1, _PREDICTION_CHECK_STEPS):
+            stop = min(start + _PREDICTION_CHECK_STEPS, n + 1)
+            values = []
+            for t in range(start, stop):
+                logit = eos_logits[t]
+                if (logit.numel() != 1 or logit.dtype != torch.float32
+                        or logit.device != device):
+                    raise ValueError("expected one FP32 EOS logit per step on one device")
+                values.append(logit.reshape(-1))
+                if t == n:
+                    continue
+                r, p = raw[t], plates[t]
+                # Validate metadata before cat can promote an invalid dtype
+                # or flatten away an invalid per-step tensor shape.
+                p.validate_shapes()
+                if (r.shape != (1, 12) or r.dtype != torch.float32
+                        or r.device != device or p.center.shape[0] != 1
+                        or p.center.device != device):
+                    raise ValueError("expected one FP32 ADD prediction per step on one device")
+                values.append(r.reshape(-1))
+                values.extend(v.reshape(-1) for v in p.as_dict().values())
+            checks.append(torch.isfinite(torch.cat(values)).all())
+            del values
+        # Keep only one scalar per block, and perform one blocking read
+        # for the whole sequence, just as before. All blocks are checked
+        # even if an earlier block contains an invalid value.
+        finite = torch.stack(checks).all()
+    if not bool(finite.item()):
         raise FloatingPointError("non-finite ADD geometry or EOS logit")

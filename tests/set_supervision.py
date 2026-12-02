@@ -1295,6 +1295,61 @@ class TestRealSampleSupervision(unittest.TestCase):
         self.assertIsNotNone(u.grad)
         self.assertGreater(u.grad.abs().sum().item(),0.)
 
+    def test_real_loss_and_gradients_unchanged_by_packed_guard(self):
+        # Actual N+1 model, same immutable raw parameters, input and RNG.
+        # The reference uses the preceding per-tensor finite predicate,
+        # not a substitute loss or model. Force multiple new guard packs.
+        from rgformer import geometry
+
+        def reference_guard(raw, plates, eos_logits):
+            with torch.no_grad():
+                checks = [torch.isfinite(v).all() for v in eos_logits]
+                for r, p in zip(raw, plates):
+                    checks.append(torch.isfinite(r).all())
+                    checks.extend(torch.isfinite(v).all() for v in p.as_dict().values())
+                if not torch.stack(checks).all().item():
+                    raise FloatingPointError("non-finite ADD geometry or EOS logit")
+
+        cfg = load_training_config(ROOT / "configs/smoke.yaml")
+        seed = derive_seed(cfg["train"]["seed"], "space_sampling")
+        with SnapshotIndex(cfg["data"]["database"]) as index:
+            h0 = index.metadata.thickness_scale(cfg["geometry"]["size_floor_normalized"])
+            sample = PlateDataset(index, cfg["data"]["num_points"],
+                                  cfg["data"]["sampling"]["grid_resolution"], seed)[1]
+        eff = resolve_stages(cfg)[0].effective_loss
+        for amp, cp in (("fp32", False), ("bf16", True)):
+            with self.subTest(amp=amp, checkpoint=cp):
+                torch.manual_seed(9701)
+                m = RGFormer(cfg["model"], cfg["geometry"]).train()
+                m.initialize_for_training(h0)
+                m.set_runtime(sampling_seed=seed,
+                              grid_resolution=cfg["data"]["sampling"]["grid_resolution"],
+                              compute=cfg["compute"],
+                              checkpoint=dict.fromkeys(("encoder", "structure", "decoder"), cp))
+                results = []
+                for guard in (reference_guard, geometry.require_finite_predictions):
+                    torch.manual_seed(9702)
+                    m.zero_grad(set_to_none=True)
+                    with (patch("rgformer.losses.require_finite_predictions", guard),
+                          patch.object(geometry, "_PREDICTION_CHECK_STEPS", 1)):
+                        metrics = backward_training_sample(
+                            m, sample, device="cpu", amp=amp, h0=h0, effective_loss=eff)
+                    results.append((metrics, {name: (p.grad.detach().clone()
+                        if p.grad is not None else None) for name, p in m.named_parameters()}))
+                for name, value in results[0][0].items():
+                    torch.testing.assert_close(value, results[1][0][name],
+                                               rtol=0, atol=0)
+                for name, value in results[0][1].items():
+                    actual = results[1][1][name]
+                    if value is None:
+                        self.assertIsNone(actual, name)
+                    else:
+                        self.assertIsNotNone(actual, name)
+                        torch.testing.assert_close(actual, value, rtol=0, atol=0,
+                                                   msg=name)
+                self.assertTrue(any(p is not None and p.abs().sum() > 0
+                                    for p in results[1][1].values()))
+
     def test_cpu_fp32(self):
         self._sample("cpu","fp32",False)
 
