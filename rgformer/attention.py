@@ -36,18 +36,29 @@ class _AttentionDistanceChunk(NamedTuple):
     distance: torch.Tensor  # [B,Q,K,1], FP32; no delta or mask retained
 
 
+class _AttentionSuffixDistanceChunk(NamedTuple):
+    # [B,Q,K-start,1]. The missing prefix is exactly covered by earlier
+    # cached rows; the diagonal block and every later column are retained.
+    distance: torch.Tensor
+
+
 class _AttentionDistanceSegment(NamedTuple):
     start: int
     end: int
     # Existing cached query rows, or an uncached key interval. A view of
     # a full chunk's distance channel owns no additional backing storage.
     rows: torch.Tensor | None
+    # First key column of rows. Full and legacy distance rows start at 0.
+    key_start: int = 0
 
 
 class _AttentionMirroredChunk(NamedTuple):
     start: int
     end: int
     segments: tuple[_AttentionDistanceSegment, ...]
+    # For a compact cached block the segments cover only keys before
+    # start; its own directed suffix covers all remaining keys.
+    suffix: torch.Tensor | None = None
 
 
 class _StaticAttentionPairs(NamedTuple):
@@ -55,9 +66,11 @@ class _StaticAttentionPairs(NamedTuple):
     mask: torch.Tensor
     query_chunk: int
     # Original query partition: full descriptors, standalone distances,
-    # or holes. Reuse never changes the SDPA or dropout chunk boundaries.
-    chunks: tuple[_AttentionPairChunk | _AttentionDistanceChunk | None, ...]
-    # One plan for all holes, in original key order; no extra pair storage.
+    # compact suffix distances, or holes. SDPA/dropout partition is fixed.
+    chunks: tuple[_AttentionPairChunk | _AttentionDistanceChunk
+                  | _AttentionSuffixDistanceChunk | None, ...]
+    # One plan in key order. Compact rows use its cached prefix; holes
+    # use the whole plan. References own no extra pair storage.
     mirror_segments: tuple[_AttentionDistanceSegment, ...] = ()
 
 
@@ -140,10 +153,16 @@ def _spatial_edge_features(qpos, kpos, active, key_mask, *,
             dist = spatial_norm(
                 delta[:, :, segment.start:segment.end, :], keepdim=True)
         else:
-            # Cached [B, key_rows, all_keys, 1] -> [B, queries, key_rows, 1].
+            # Cached [B, key_rows, key_suffix, 1] -> [B, queries, key_rows, 1].
             # Both real-edge masks are identical after transposition.
-            dist = segment.rows[:, :, mirror.start:mirror.end, :].transpose(1, 2)
+            # A compact row retains every later column, including this
+            # query. Legacy/full rows use the original zero offset.
+            lo = mirror.start - segment.key_start
+            hi = mirror.end - segment.key_start
+            dist = segment.rows[:, :, lo:hi, :].transpose(1, 2)
         features[:, :, segment.start:segment.end, 3:4].copy_(dist)
+    if mirror.suffix is not None:
+        features[:, :, mirror.start:, 3:4].copy_(mirror.suffix)
     return _AttentionPairChunk(features, pair_valid)
 
 
@@ -153,10 +172,12 @@ def _prepare_mirror_segments(chunks, count, query_chunk):
     No tensor allocation: the full-descriptor distance channel is a view
     of already budgeted storage. Consecutive holes form a single norm
     interval; each hole's replay uses the same immutable segment plan.
+    Compact cached rows also need the prefix of this plan when all rows fit.
     A fragmented plan falls back to ordinary whole-chunk norms, avoiding
     unbounded per-hole launches for legal tiny query partitions.
     """
-    if not any(chunk is None for chunk in chunks):
+    compact = any(isinstance(chunk, _AttentionSuffixDistanceChunk) for chunk in chunks)
+    if not compact and not any(chunk is None for chunk in chunks):
         return ()
     segments = []
     for index, chunk in enumerate(chunks):
@@ -170,10 +191,55 @@ def _prepare_mirror_segments(chunks, count, query_chunk):
         else:
             rows = (chunk.features[..., 3:4] if isinstance(chunk, _AttentionPairChunk)
                     else chunk.distance)
-            segments.append(_AttentionDistanceSegment(start, end, rows))
+            key_start = start if isinstance(chunk, _AttentionSuffixDistanceChunk) else 0
+            segments.append(_AttentionDistanceSegment(start, end, rows, key_start))
         if len(segments) > _MAX_MIRROR_SEGMENTS:
             return ()
     return tuple(segments)
+
+
+def _compact_distance_count(chunks, batch, count, query_chunk, remaining):
+    """Choose an upper block-triangle only when it extends cache coverage.
+
+    Restrict the new policy to equal original query blocks and at most
+    _MAX_MIRROR_SEGMENTS blocks. The first-tier choices then form a prefix,
+    and each selected lower-tier row needs only its own and later columns:
+    earlier columns are already present as reverse edges. This also bounds
+    all reconstruction plans (including when every row is cached) without
+    changing the legacy short-tail/fragmented fallback or adding launches
+    just to save a few bytes at unchanged row coverage.
+    """
+    if (batch <= 0 or count % query_chunk or len(chunks) > _MAX_MIRROR_SEGMENTS
+            or len(chunks) < 2):
+        return 0
+    first = sum(chunk is not None for chunk in chunks)
+    vacant = len(chunks) - first
+    legacy = min(vacant, remaining // (batch * query_chunk * count * 4))
+    if legacy == vacant:
+        return 0
+    selected = 0
+    for index in range(first, len(chunks)):
+        needed = batch * query_chunk * (count - index * query_chunk) * 4
+        if needed > remaining:
+            break
+        remaining -= needed
+        selected += 1
+    return selected if selected > legacy else 0
+
+
+def _prepared_static_chunk(pairs, start, end):
+    """Resolve an original query block into its immutable consumption plan."""
+    index = start // pairs.query_chunk
+    chunk = pairs.chunks[index]
+    if isinstance(chunk, _AttentionSuffixDistanceChunk):
+        # The compact policy guarantees a cached prefix and at most eight
+        # segments. All prefix sources contain [start:end] in their own
+        # retained key suffix; this row supplies the rest directly.
+        return _AttentionMirroredChunk(
+            start, end, pairs.mirror_segments[:index], chunk.distance)
+    if chunk is None and pairs.mirror_segments:
+        return _AttentionMirroredChunk(start, end, pairs.mirror_segments)
+    return chunk
 
 
 def _prepare_static_attention_pairs(layout: AttentionKeyLayout, key_mask, *,
@@ -184,6 +250,8 @@ def _prepare_static_attention_pairs(layout: AttentionKeyLayout, key_mask, *,
     Then use remaining budget for the FP32 distance of unfilled chunks
     (4 bytes/edge), without retaining their delta or mask. A short tail can
     fit independently at either tier. All sizes include padded edges.
+    When equal-sized blocks admit strictly more cached rows, the second
+    tier stores only the uncovered key suffix of each selected row.
     A chunk that fits neither tier rebuilds its directed descriptor,
     reusing mirrored scalar distances where the bounded plan permits.
     Live coordinates are never detached. The bound is retained tensor
@@ -198,7 +266,8 @@ def _prepare_static_attention_pairs(layout: AttentionKeyLayout, key_mask, *,
     if batch * count * smallest * 4 > _STATIC_ATTENTION_PAIR_BYTES:
         return None
     remaining = _STATIC_ATTENTION_PAIR_BYTES
-    chunks: list[_AttentionPairChunk | _AttentionDistanceChunk | None] = []
+    chunks: list[_AttentionPairChunk | _AttentionDistanceChunk
+                 | _AttentionSuffixDistanceChunk | None] = []
     with fp32(positions):
         # Preserve the full-cache priority, including the original tail
         # rule, before spending any bytes on the lower-cost fallback.
@@ -212,6 +281,29 @@ def _prepare_static_attention_pairs(layout: AttentionKeyLayout, key_mask, *,
                 remaining -= bytes_needed
             else:
                 chunks.append(None)
+        compact_count = _compact_distance_count(
+            chunks, batch, count, query_chunk, remaining)
+        if compact_count:
+            first = sum(chunk is not None for chunk in chunks)
+            for index in range(first, first + compact_count):
+                start = index * query_chunk
+                end = start + query_chunk
+                # Compute just the stored rectangle, not a view into a
+                # full distance row. Earlier columns are already covered.
+                delta, pair_valid = _spatial_edge_delta(
+                    positions[:, start:end], positions[:, start:],
+                    key_mask[:, start:end], key_mask[:, start:])
+                del pair_valid
+                distance = spatial_norm(delta, keepdim=True)
+                del delta
+                chunks[index] = (_AttentionSuffixDistanceChunk(distance) if start
+                                 else _AttentionDistanceChunk(distance))
+                del distance
+            # The compact plan replaces the whole second-tier selection;
+            # remaining holes will reuse the same reverse-edge sources.
+            return _StaticAttentionPairs(
+                positions, key_mask, query_chunk, tuple(chunks),
+                _prepare_mirror_segments(chunks, count, query_chunk))
         for index, start in enumerate(range(0, count, query_chunk)):
             if chunks[index] is not None:
                 continue
@@ -370,13 +462,10 @@ class SpatialAttention(nn.Module):
                     qpos[:, start:end] if qpos is not None else None, kpos,
                     active[:, start:end], key_mask, safe_keys)
             if pairs is not None:
-                prepared_pair = pairs.chunks[start // query_chunk]
-                if prepared_pair is None and pairs.mirror_segments:
-                    prepared_pair = _AttentionMirroredChunk(
-                        start, end, pairs.mirror_segments)
+                prepared_pair = _prepared_static_chunk(pairs, start, end)
                 if prepared_pair is not None:
                     # Explicit immutable input to checkpoint, including the
-                    # mirror plan's existing cached rows for a vacant slot.
+                    # existing rows for compact or vacant slots.
                     args += (prepared_pair,)
             # All blocks use the same live K/V projections. The positional
             # bias and SDPA saved states are reconstructed only for the

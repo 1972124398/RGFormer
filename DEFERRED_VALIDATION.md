@@ -1,10 +1,10 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.169 / EC-169。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.170 / EC-170。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-本轮新增 EC-169 Encoder 静态同集合 Attention 反向边距离复用及相关专项，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
+本轮新增 EC-170 Encoder 静态同集合 Attention 对称距离后缀压缩复用及相关专项，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -1021,3 +1021,10 @@ py -3.11 diagnose.py infer --checkpoint model.pt --input scan.txt --timeout-seco
 - [ ] 目标 Windows/Python3.11/CUDA BF16 执行 `tests.observation_encoder.TestSpatialAttention.test_static_mirrored_distances_exact_directed_geometry_and_storage`、`tests.observation_encoder.TestObservationHierarchy.test_encoder_stage_mixed_static_distance_chunks_with_checkpoint` 的目标设备等价场景及已有空间 Attention/Encoder/双记忆/正式 N+1 相关回归。核对原方向 Δxyz、FP32 reverse-edge 距离、真实边 mask、签名零/次正规/宽尺度及 FTZ、NaN padding、重复点、全空样本、两级缓存/空缺/短尾/无缓存/全缓存/碎片回退、同对象与异源/alias/mask/partition 隔离及 live 坐标 VJP；核查目标 norm 后端不同切片布局的精度、实际 native SDPA、autocast、Dropout/DropPath/RNG、冻结、两种非重入 checkpoint 和 inference_mode。CPU 位模式和输出证据不直接代替 CUDA。
 - [ ] 按默认 B=1、M=1024/384/128、chunk=128、深度2/3/4 及合法改配的不同批量/容量/分块，在目标设备确认 EC-168 缓存 backing storage 完全不增、实际镜像视图/非连续访存、copy/分段 kernel launch、临时工作区、全部集合生命周期、allocator 峰值和真实整网前后向/推理吞吐。理论含准备范数向量数1835008→1441792、245760→147456、16384→16384 仅为形状推导，不作为实机性能承诺。极小 chunk 及区间数>8时验证原完整/距离缓存和原流式 fallback。
 - [ ] EC-01 至 EC-168 全部有效待验、完整 `test_core`、完整 observation_encoder/training_engine、训练部署 CLI、真实 TensorBoard/第三方 PLY、目标 Windows/CUDA、真实工业数据、正常 EOS、P5 及默认容量按 README §7 / DESIGN §11.2 集中完成。不要求用户本轮分散验证。
+
+
+## EC-170 · Encoder 静态同集合 Attention 对称距离后缀压缩复用
+
+- [ ] 目标 Windows/Python3.11/CUDA BF16 执行 `tests.observation_encoder.TestSpatialAttention.test_compact_static_distance_suffix_geometry_and_replay`、`tests.observation_encoder.TestObservationHierarchy.test_encoder_stage_compact_static_distance_suffix_with_checkpoint` 的实际设备等价场景，以及原空间 Attention/Encoder/双记忆/正式 N+1 相关回归。核对等长块2–8、完整优先、仅严格覆盖增加时启用、全/部分压缩缓存、原不规则尾块/碎片/无增益回退、前缀源偏移、真实 FP32 位模式与 FTZ（包括次正规、宽尺度、signed zero、重复点、NaN padding、全空样本），相同对象和异源/alias/mask/partition 隔离、live 坐标 VJP、独立 learned bias、原全键 SDPA、autocast/Dropout/DropPath/RNG、原两种非重入 checkpoint 和 inference_mode。CPU 位模式和 VJP 证据不代替 GPU。
+- [ ] 实测默认 B=1、M=1024/384/128、chunk=128、depth=2/3/4 和合法改配批量/容量/分块，目标实际缓存类型、真实 backing storage、镜像读取/分段 copy 与临时工作区、各集合持有及 allocator 峰值和整网吞吐。默认 M=384 的预算内实际缓存1032192字节覆盖2→3块；含准备 norm 向量数理论147456→98304（完整重放196608→98304），不是默认整网 CUDA 实测。新路径可能在某些形状内增加实际缓存字节（不超单集合预算）及 copy 启动次数；实际吞吐和峰值不承诺改善。
+- [ ] EC-01 至 EC-169 所有原有效待验、完整 `test_core`、observation_encoder/training_engine、训练部署 CLI、真实 TensorBoard/第三方 PLY、Windows/CUDA、真实工业数据、正常 EOS、P5 及默认容量按 README §7 / DESIGN §11.2 统一完成，不要求用户本轮分散验证。

@@ -1,6 +1,31 @@
-# RGFormer 施工证据 · v4.1.169 / EC-169
+# RGFormer 施工证据 · v4.1.170 / EC-170
 
-本文件记录当前施工证据与关键历史实测。EC-169 的生产实现及 CPU 证据如下；EC-168 及更早记录保留。历史描述以现行源码为准。
+本文件记录当前施工证据与关键历史实测。EC-170 的生产实现及 CPU 证据如下；EC-169 及更早记录保留。历史描述以现行源码为准。
+
+## EC-170 · Encoder 静态同集合 Attention 对称距离后缀压缩复用
+
+**状态：** 生产功能优化完成。输入基线 v4.1.169 / Git `fd45bbd124628151c689b67971c3a1f8d3d7b29e`；输入 ZIP SHA256 `826822ed2ea30a1f9b214fa35b9ef72d4020adaeca2e293d6cd1ecc75d7ff42f`。本轮自主选择默认中间观测集合的重复对称距离存储问题；不是模型公式变化或已证明的真实学习缺陷。
+
+### 生产实现
+
+依据 DESIGN §3.3 / §8.3 / §9.2，EC-170 在 EC-169 反向边复用基础上，针对等长原查询块且块数不超过8的静态同一有序锚点集合，保留完整描述符优先选择，仅当能够比原距离缓存覆盖更多查询块时启用对称距离后缀压缩。第 i 个已选距离块仅独立保存自身及后续 key 的 FP32 距离矩形，前缀由更早已缓存行的反向边恢复，缺失块仍按原镜像区间复用/重算。各块直接重建原方向 Δxyz 和真实边 mask，保持全 key SDPA、独立 Q/K/V 和 learned bias、原 query_chunk、原生 autocast、Dropout/DropPath、RNG、live 坐标 VJP、padding、非重入 checkpoint 及单集合1 MiB backing storage 上限；不规则尾块、超过8块、覆盖无增益等保留 EC-169 路径。默认 B=1、M=384、chunk=128 的缓存由1完整+1距离+1空缺变为1完整+2距离后缀，实际缓存存储仍为1032192字节；M=1024/128 路径保持。实际三层 EncoderStage B=2、M=12、chunk=4、2016字节缓存中，EC-169→170 范数向量数前向288→192、含完整 residual checkpoint 重放384→192，FP32/CPU BF16 输出逐元素一致、输入/参数 VJP 与 RNG 对照通过。新增2项专项、扩展原预算专项，最终20项定向 CPU 测试全部通过（13.629秒）。未改变正式参数、配置、模型/数据文件契约；减少范数向量不等于整体加速或显存改善，目标 Windows/CUDA BF16、真实工业数据及累计待验集中完成。
+
+- `rgformer/attention.py`：新增 `_AttentionSuffixDistanceChunk`（独立连续 FP32 距离存储 `[B,Q,K-start,1]`），原 `_AttentionDistanceSegment` 记录其实际 key 起点，`_AttentionMirroredChunk` 可持有当前行的后缀。`_compact_distance_count` 在完整优先选择后以主机整数计算原完整距离行数与对称后缀方案可覆盖行数；仅当规则等长分块数2–8、严格新增覆盖时使用后者。完整块优先保证已缓存行前缀连续；每个紧凑块只直接计算真实后缀，不先分配完整距离再切片。缓存视图和镜像计划不增加 backing storage。整行距离从前缀源的相应列区间转置恢复，局部偏移 `start-key_start` 正确；本行后缀直接复制，空缺仅在未覆盖 key 区间调用原 norm。原有几何方向、mask、MLP、SDPA 与原完整查询 partition 不变。
+- `_prepared_static_chunk` 统一解析完整/原距离/后缀/空缺槽；显式把同一 immutable plan 交给原非重入 checkpoint。紧凑路径全缓存时仍保留前缀来源描述（无额外几何 tensor），无缓存或旧全缓存保持旧路径。原静态身份、live 回退、多消费者资格及每次 encode 生命周期保持。
+- 正式默认 B=1、M=384、Q=128：原1完整块835584字节、1整距196608字节；现1完整块835584、后缀128×256×4=131072、后缀128×128×4=65536，合计1032192字节，原3块均有距离来源。准备 norm 向量总数98304；含三层前向由 EC-169 的147456降至98304，含三层全部重放理论196608→98304。默认 B=1 M=1024/128 策略不变（分别两整距和一完整），范数向量数与 EC-169 相同。实际 CPU 核对默认形状的缓存类型和 backing storage，以上默认工作量是形状推导，不是默认整网运行或 CUDA 性能实测。选择标准是覆盖增加而非总字节必然下降；其他合法形状可能在原预算内持有更多字节。镜像复制/非连续访存与 descriptor 重建仍有成本。
+
+### 实际 CPU 证据
+
+Python 3.13.5 / PyTorch 2.10.0+cpu，CUDA unavailable，OMP/MKL threads=1。首轮6项定向测试通过；扩展默认容量预算验证后，最终 `unittest -v` 20项（0失败、0错误，13.629秒，进程退出0）。解释器启动的容器内置 spreadsheet warmup 提示与模型无关，测试实际执行且通过。
+
+- `tests.observation_encoder.TestSpatialAttention.test_compact_static_distance_suffix_geometry_and_replay`：B=2、M=12、Q=4，多个精确预算和一字节不足、只距离、混合完整/后缀、空缺/全缓存、±1e30、次正规、signed zero、重复点、NaN padding、全空样本；重建的四通道逐位和真实 mask 与直接 FP32 一致，actual backing storage 精确，缺失区间范数计数正确。实际独立 SpatialAttention 的全流式、EC-169、EC-170 FP32/CPU BF16 前向、梯度和 RNG 对照通过（含原 query block checkpoint），并核对不同对象/alias/mask/partition 和 live 坐标回退。
+- `tests.observation_encoder.TestObservationHierarchy.test_encoder_stage_compact_static_distance_suffix_with_checkpoint`：真实三层 EncoderStage，B=2 M=12 Q=4，2016字节同预算，原完整+整距+空缺对比新完整+两后缀。三种生产路径流式/EC-169/EC-170 范数向量数前向864/288/192、含完整 residual checkpoint 重放1728/384/192。输出逐元素一致；全参数和输入梯度按原容差一致、空样本/padding 零、RNG 一致，同一次 layout 跨三层及重放复用。
+- 最终回归入口：`python -m unittest -v tests.observation_encoder.TestSpatialAttention tests.observation_encoder.TestObservationHierarchy.test_encoder_stage_compact_static_distance_suffix_with_checkpoint tests.observation_encoder.TestObservationHierarchy.test_encoder_stage_mixed_static_distance_chunks_with_checkpoint tests.observation_encoder.TestObservationHierarchy.test_encoder_stage_partial_attention_pairs_with_checkpoint tests.observation_encoder.TestObservationHierarchy.test_encoder_static_attention_pair_geometry_reuse tests.observation_encoder.TestObservationHierarchy.test_encoder_attention_layout_reuse_real_hierarchy tests.observation_encoder.TestObservationHierarchy.test_encoder_attention_layout_live_coordinates_and_isolation`。原预算测试扩展默认1024/384/128形状及紧凑类型计数，旧不规则/碎片路径专项保持。
+
+### 未完成验收
+
+未重跑完整 `test_core`、observation_encoder 整模块、training_engine、CLI。目标 Windows/Python3.11/CUDA BF16、真实数据与 P5 未提供，设备 norm 不同布局的末位/FTZ、实际额外 copy 与同步、目标吞吐/峰值以及真实学习不能用 CPU 对照代替。全部待验累积至 DEFERRED_VALIDATION.md，按 README §7 / DESIGN §11.2 统一完成，不要求用户本轮分散验证。
+
 
 ## EC-169 · Encoder 静态同集合 Attention 反向边距离复用
 
