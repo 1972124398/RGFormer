@@ -1,12 +1,13 @@
-RGFormer v4.1.93 / EC-93 · 施工交付核验
+RGFormer v4.1.94 / EC-94 · 施工交付核验
 
-输入包：RGFormer_Construction_92_v4.1.92.zip
-输入 SHA256：d6333cbf259d5e4f32d5291cb144105b1a5eafaf056a8110cbd6cfdf5705c881
-输入 Git HEAD：38a4d5a718a66bbb44b7641c27dd13f3af879679
-本轮：GC/CGC 共用几何消息原生 FP32 乘加，恢复实际有限近抵消残差。
-正式规范与 YAML 保持原样；工程版本递增为 4.1.93。
-实际测试：相关六模块 195 项，190 通过、5 CUDA BF16 跳过、0 失败、0 错误（38.647s），新增专项已包含于回归中。
+输入包：RGFormer_Construction_93_v4.1.93.zip
+输入 SHA256：2db603a593dc206e8b23389b6a4487cce1893898e9579ff6a636b19fc61020e0
+输入 Git HEAD：79883bcd2c6701ddfa715581dde692ec13ea7aae
+本轮：统一生成 ADD 几何合并读回、CPU 完整有限性检查和独立快照。
+正式规范及 YAML 不变；工程版本递增为 4.1.94。
+实际测试：相关六模块 50 项，47 通过、3 CUDA 跳过、0 失败、0 错误（43.527s）；新增专项已包含。
 Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，无 CUDA。
-实际小容量链路：EC-14 workflow: updates=2 draws=4 K=5 best=False fixed={'timeout': 5} inference=timeout plates=155 JSON_F=0.0
-未重跑全量 test_core；目标 CUDA/Windows、融合与 FTZ、真实学习、正常 EOS、TensorBoard、第三方 PLY 与默认容量资源仍待验证。
-完整性核验与实际功能证据分别由 SHA256SUMS.txt、CONSTRUCTION_REPORT.md 记录。
+实际小容量链路：EC-14 workflow: updates=2 draws=4 K=5 best=False fixed={'timeout': 5} inference=timeout plates=142 JSON_F=0.0
+CPU profiler 的实际算子对照见 CONSTRUCTION_REPORT.md，不代表目标 GPU 的性能。
+未重跑全量 test_core；目标 CUDA/Windows、同步与资源、真实学习、正常 EOS、TensorBoard、第三方 PLY 仍待验证。
+完整性核验及实际功能证据分别由 SHA256SUMS.txt、CONSTRUCTION_REPORT.md 记录。

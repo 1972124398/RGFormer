@@ -1,13 +1,13 @@
-# RGFormer 项目状态 · EC-93
+# RGFormer 项目状态 · EC-94
 
 ## 当前基线
 
-- 工程交付版本：**v4.1.93**（第九十三轮，EC-93）。
+- 工程交付版本：**v4.1.94**（第九十四轮，EC-94）。
 - 正式技术设计 **v4.1.1**、数据契约 **v1.1.1**、整体施工方案 **v3.1**、正式与 smoke YAML 均保持原样。工程版本号不是技术规范修订号。
-- 原 EC-91 源码提交 `2e4a9c4712c9e384c9180202eaf8b500a85c6a07`。上一精简包重建 Git 单提交基线；恢复整理形成 v4.1.91 接续基线 `0864100567b51b1e80e87e48afbfaf2563421a02`；其后完成 EC-92；本轮由 EC-92 提交 `38a4d5a718a66bbb44b7641c27dd13f3af879679` 接续完成 EC-93。原始 ZIP 保留完整历史。
+- 原 EC-91 源码提交 `2e4a9c4712c9e384c9180202eaf8b500a85c6a07`。上一精简包重建 Git 单提交基线；恢复整理形成 v4.1.91 接续基线 `0864100567b51b1e80e87e48afbfaf2563421a02`；其后完成 EC-92、EC-93；本轮由 EC-93 提交 `79883bcd2c6701ddfa715581dde692ec13ea7aae` 接续完成 EC-94。原始 ZIP 保留完整历史。
 - 用户要求一轮只完成一个 EC，交付完整 ZIP；按实际依赖划定功能闭环，不恢复旧固定轮数制度。未具备的验证集中登记在 `DEFERRED_VALIDATION.md`。
 
-- EC-93 实测：相关六模块 195 项（190 通过、5 CUDA BF16 跳过），含真实小容量工作流；未重跑全量。固定评价与独立推理仍 timeout，目标设备与真实学习待验，详见施工报告。
+- EC-94 实测：相关六模块 50 项（47 通过、3 CUDA 跳过），含真实小容量工作流；未重跑全量。固定评价与独立推理仍 timeout，目标设备与真实学习待验，详见施工报告。
 
 ## 已实现
 
@@ -29,7 +29,7 @@
 | `rgformer/losses.py`（EC-06） | 统一 FP32 4×4 角点距离与 D4 最小代价、h0 厚度 SmoothL1、二维分块无梯度矩阵、每样本一次 CPU Hungarian、原预测参数可微重算、平衡 EOS、N+1 自身预测展开与唯一总损失、有限值保护、脱图逐样本日志；EC-64 共用加权归一化厚度 SmoothL1 的二进制范围保护与整体解析 VJP；EC-65 角点径向代价的候选级混合单位归约与直接平均 VJP；EC-66 有限近抵消中心/角点偏移差的低位补偿及原解析梯度路径；EC-67 四角非负代价采用安全单位的对角配对一致归约，保留半单位 VJP |
 | `rgformer/optimization.py`（EC-07） | 六固定 AdamW 参数组、冻结/解冻、状态继承与重置、阶段精确 LR 公式、实际样本数梯度归约与非有限剪裁、独立 FP32 Weight EMA（warmup/全局周期/浮点和非浮点 buffer）、等权窗口日志；EC-68 保持相同有限 raw/shadow 的稳定插值，异号保留原凸组合，修复冻结状态的虚假 EMA 漂移；EC-90 对有限异号近抵消候选保留系数及乘积低字，先主项相消再恢复补数修正；EC-91 扩展全局 L2 裁剪范围保护至有限低范数和极小裁剪系数，保留原普通 FP32 与 AdamW 状态 |
 | `rgformer/training.py`（EC-06/07） | `backward_training_sample` 唯一正式逐样本反向；`TrainingEngine` 一次构造固定网络、run 固定 h0 和评价集合、独立模型 RNG、阶段 DataLoader/计算设置/冻结、完整累积窗口、实际 micro-batch/draw/update 计数、严格评价触发与事件日志、异常停止与资源清理；真实正式评价通过 EC-10 回调接口接通，EC-11 已接通权重保存回调及独立 checkpoint 评价；EC-13 已接通训练 CLI 和持久化日志 |
-| `rgformer/generation.py`（EC-08） | 单样本一次编码/固定双记忆、直接 logit 阈值、无限板数 ADD/EOS、单调时钟/协作取消、同步边界保护、有限检查、CPU 独立已 ADD 板快照及异常分类；共用输入采样及 eval/compute/checkpoint 模式作用域 |
+| `rgformer/generation.py`（EC-08） | 单样本一次编码/固定双记忆、直接 logit 阈值、无限板数 ADD/EOS、单调时钟/协作取消、同步边界保护、有限检查、CPU 独立已 ADD 板快照及异常分类；共用输入采样及 eval/compute/checkpoint 模式作用域；EC-94 ADD 原始12项/参数15项 FP32 合并阻塞读回、CPU 完整有限性检查、独立15项快照，EOS 不读取几何 |
 | `rgformer/metrics.py`（EC-09） | CPU float64 有限矩形距离、参考全部中面角点精确分块直径、各板面积权重中点积分 C/Q/F、双向与归一化距离；可选 PCG64 材料并集/交集首覆盖积分；失败/空预测零分及 null；独立 JSON 评价与 CPU 已 ADD Plate 转换共用评分内核 |
 | `rgformer/evaluation.py`（EC-10） | 固定身份单样本基础 loader、生成/读取/评分失败保留、K 等权归约、有效距离与板数、舍入字典序 best、raw/EMA 独立 CPU 快照、原位严格权重加载、训练模式/运行设置/Python/NumPy/Torch CPU/CUDA RNG finally 恢复、取消/不可恢复异常仅诊断、不返回可选优报告；同一内核已供独立 checkpoint 评价 |
 | `rgformer/checkpoint.py`（EC-11） | schema2 last/best、同目录原子写入、run 目录保护、真实正式评价保存回调、严格 weights-only CPU 加载与 raw/EMA 选择、自包含配置及来源校验、模型改名迁移 |
@@ -62,7 +62,7 @@
 
 `rgformer.generation.sample_inference_input(xyz, inference_config)` 使用与训练/评价 Dataset 相同的 CPU 网格采样和 `input` 派生种子。调用者负责读取 TXT、传输采样结果至模型设备、选择权重；生成不读取数据库、参考或 h0。`generation_session(model, inference_config)` 统一使用基础计算/采样配置，关闭全部激活检查点、设置 eval，在 finally 恢复各模块原 training 标志（包括冻结子模块）、模型 runtime 及全局 matmul precision。它不选择或交换权重；正式评价的完整 RNG 恢复由 EC-10 外层事务承担。
 
-`generate(model, points, point_mask, amp=..., eos_threshold=..., timeout_seconds=..., cancelled=...)` 接收已经准备好的 B=1 FP32 XYZ/bool mask。返回 `GenerationResult`，含按 ADD 顺序排列的独立 CPU FP32 `Plate` 元组、`termination`、`elapsed_seconds`、`decode_steps`、错误类型/信息、`recoverable`；`plate_count`、`normal_eos` 为属性。零板 EOS 是正常生成动作（评价时仍计失败）；只有正常 EOS 可以报告正常结束。CPU 快照仅用于输出，GPU 原候选仍作为下一步历史；不做去重、拟合或后处理，不保留全部 GPU 输出或旧缓存。`decode_steps` 统计尝试调用数，含终止或异常步。生成计时从已准备输入的编码前开始，CUDA 编码后同步当前 stream，解码用 logit/几何标量同步，最终 ADD 前再次检查保护；不保证中断正在运行的 kernel。
+`generate(model, points, point_mask, amp=..., eos_threshold=..., timeout_seconds=..., cancelled=...)` 接收已经准备好的 B=1 FP32 XYZ/bool mask。返回 `GenerationResult`，含按 ADD 顺序排列的独立 CPU FP32 `Plate` 元组、`termination`、`elapsed_seconds`、`decode_steps`、错误类型/信息、`recoverable`；`plate_count`、`normal_eos` 为属性。零板 EOS 是正常生成动作（评价时仍计失败）；只有正常 EOS 可以报告正常结束。CPU 快照仅用于输出，GPU 原候选仍作为下一步历史；不做去重、拟合或后处理，不保留全部 GPU 输出或旧缓存。`decode_steps` 统计尝试调用数，含终止或异常步。生成计时从已准备输入的编码前开始，CUDA 编码后同步当前 stream，解码先同步 logit；EC-94 仅 ADD 合并阻塞读回27个 FP32 值并在 CPU 检查有限性，通过保护后只保留独立15项参数快照，最终 ADD 前再次检查保护；不保证中断正在运行的 kernel。
 
 取消（含生成期间 KeyboardInterrupt）及 `recoverable=False` 必须由后续整体评价/CLI 当作停止信号，不能继续形成完整固定评价或更新 best。超时、数值异常、明确 OOM 为可恢复单对象失败；普通 CPU RuntimeError 保留错误并允许继续；未分类 CUDA RuntimeError 及非预期契约异常保守视为不可恢复。错误只存文本，不保留 traceback 和 GPU 图。独立 JSON 非 EOS 部分预测不评分并输出零分/null；独立推理异常部分输出已于 EC-12 完成；正式固定评价失败归约已在 EC-10 接通。
 
@@ -114,8 +114,8 @@
 
 ## 当前重点与继续施工
 
-- EC-93：GC/CGC 共用几何消息以原生 FP32 乘加保留有限乘积近抵消残差；原参数、原生梯度及 EC-92 补偿不变，实际证据见 CONSTRUCTION_REPORT.md。
-- EC-21 至 EC-93 的身份、无效边隔离、稳定几何/归约、损失、优化与数值补偿成果保留在当前生产源码和全部测试中。已解决的问题不再逐轮追加到本状态文件。
-- 下一次正式施工从 EC-94 开始，以 AGENTS.md 的恢复施工入口为准；按实际缺陷和正式规范选题，不重新实施已完成功能，不通过增加日志或轮数替代真实整改。
+- EC-94：统一生成 ADD 几何合并阻塞读回、CPU 一次有限性检查和独立快照，保留动作、保护、部分结果与原候选反馈语义；目标设备实测边界见 CONSTRUCTION_REPORT.md。
+- EC-21 至 EC-94 的身份、无效边隔离、稳定几何/归约、损失、优化与数值补偿成果保留在当前生产源码和全部测试中。已解决的问题不再逐轮追加到本状态文件。
+- 下一次正式施工从 EC-95 开始，以 AGENTS.md 的恢复施工入口为准；按实际缺陷和正式规范选题，不重新实施已完成功能，不通过增加日志或轮数替代真实整改。
 - 正式默认网络参数量为历史 CPU 构造实测 33,642,375；目标默认容量前后向、资源与真实数据学习未验收。
 - 按 README §7 / DESIGN §11.2 依次完成目标小容量整网、单样本学习、少量真实对象、默认容量性能、正式随机训练及独立部署。待验项不因本轮 CPU 施工删除或视为通过。

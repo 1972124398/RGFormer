@@ -16,7 +16,7 @@ from typing import Literal
 import torch
 
 from .data import derive_seed, spatial_sample
-from .geometry import Plate, geometry_is_finite
+from .geometry import Plate
 from .measurement import phase
 from .runtime_errors import classify_execution_error as _classify_error, restore_actions
 
@@ -177,14 +177,43 @@ def _sync_encoding(device: torch.device):
         torch.cuda.current_stream(device).synchronize()
 
 
-def _accepted_snapshot(plate: Plate) -> Plate:
-    # Keep only the last GPU plate for the next decoder step; completed
-    # output geometry is small, independent CPU storage, not decoder history.
-    # Blocking copies finish before the final pre-ADD guard check.
-    return Plate.from_mapping({
-        name: value.detach().to(device="cpu", copy=True)
-        for name, value in plate.as_dict().items()
-    })
+def _copy_add_geometry(raw: torch.Tensor, plate: Plate,
+                       device: torch.device) -> torch.Tensor:
+    """One blocking host transfer of the complete, unchanged FP32 ADD payload.
+
+    The action has already been decided from its synchronized EOS logit.
+    Transfer the raw geometry and all four parameter tensors together:
+    [raw12, center3, rotation9 (row-major), extent2, thickness1].
+    Validate metadata first so concatenation cannot hide an invalid shape,
+    dtype or device through implicit promotion. The resulting CPU tensor is
+    private storage, including when the diagnostic model runs on CPU.
+    """
+    plate.validate_shapes()
+    if plate.center.shape[0] != 1 or plate.center.device != device:
+        raise ValueError("an ADD candidate must contain one plate on the generation device")
+    if raw.shape != (1, 12) or raw.dtype != torch.float32 or raw.device != device:
+        raise ValueError("ADD raw geometry must be FP32 [1,12] on the generation device")
+    packed = torch.cat((raw.reshape(-1), plate.center.reshape(-1),
+                        plate.rotation.reshape(-1), plate.extent.reshape(-1),
+                        plate.thickness.reshape(-1)))
+    # cat owns fresh storage even on CPU. No dtype conversion, asynchronous
+    # host read, per-field D2H copy, or separate GPU finite-check scalar.
+    return packed.detach().to(device="cpu", non_blocking=False)
+
+
+def _geometry_payload_is_finite(payload: torch.Tensor) -> bool:
+    # Exactly the same raw and parameterized values as geometry_is_finite,
+    # checked once after the blocking transfer, not in the CUDA stream.
+    return bool(torch.isfinite(payload).all().item())
+
+
+def _accepted_snapshot(payload: torch.Tensor) -> Plate:
+    # Keep only the 15 accepted parameter values in independent host storage.
+    # The raw 12 values and temporary transfer buffer must not be retained
+    # through views of their storage in a long generated sequence.
+    center, rotation, extent, thickness = payload[12:].clone().split((3, 9, 2, 1))
+    return Plate(center.reshape(1, 3), rotation.reshape(1, 3, 3),
+                 extent.reshape(1, 2), thickness.reshape(1, 1))
 
 
 
@@ -245,27 +274,29 @@ def generate(model, points: torch.Tensor, point_mask: torch.Tensor, *,
                     if logit >= threshold:
                         termination = "eos"
                         break
+                    # Only an ADD reads candidate geometry. The blocking
+                    # packed transfer includes everything needed for both
+                    # finite validation and the independent CPU snapshot.
+                    # Neither a rejected candidate nor its raw geometry
+                    # enters the history or survives in the result.
+                    with phase("infer.snapshot_sync", device_time=False):
+                        payload = _copy_add_geometry(out.geometry_raw, out.plate,
+                                                     points.device)
                     with phase("infer.geometry_sync", device_time=False):
-                        if not geometry_is_finite(out.geometry_raw, out.plate):
+                        if not _geometry_payload_is_finite(payload):
                             raise FloatingPointError("non-finite ADD raw or parameterized geometry")
-                    out.plate.validate_shapes()
-                    if out.plate.center.shape[0] != 1:
-                        raise ValueError("an ADD candidate must contain exactly one plate")
-                    # First check after finite geometry, then check again
-                    # after copying; a timeout/cancellation cannot commit
-                    # a candidate while synchronizing its snapshot.
                     termination = guard.check()
                     if termination is not None:
                         break
-                    with phase("infer.snapshot_sync", device_time=False):
-                        snapshot = _accepted_snapshot(out.plate)
+                    with phase("infer.snapshot_commit", device_time=False):
+                        snapshot = _accepted_snapshot(payload)
                     termination = guard.check()
                     if termination is not None:
                         break
                     plates.append(snapshot)
                     prev = out.plate
                     # No prior decoder outputs or state versions retained.
-                    del out, snapshot
+                    del out, payload, snapshot
     except (Exception, KeyboardInterrupt) as exc:
         termination, recoverable = _classify_error(exc, points.device)
         error_type = type(exc).__name__

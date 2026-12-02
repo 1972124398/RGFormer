@@ -13,7 +13,7 @@ from rgformer.data import PlateDataset, SnapshotIndex, read_xyz
 from rgformer.decoder import DecodeOutput
 from rgformer.generation import (eos_logit_threshold, generate,
                                  generation_session, sample_inference_input)
-from rgformer.geometry import parameterize_plate
+from rgformer.geometry import Plate, parameterize_plate
 from rgformer.model import RGFormer
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -165,7 +165,7 @@ class TestGeneration(unittest.TestCase):
 
     def test_guard_after_geometry_and_after_snapshot_prevents_add(self):
         from rgformer import generation as gen
-        for boundary in ("geometry_is_finite", "_accepted_snapshot"):
+        for boundary in ("_copy_add_geometry", "_geometry_payload_is_finite", "_accepted_snapshot"):
             with self.subTest(boundary=boundary):
                 clock = Clock()
                 original = getattr(gen, boundary)
@@ -178,6 +178,127 @@ class TestGeneration(unittest.TestCase):
                     result = self.run_model(model, timeout_seconds=1.)
                 self.assertEqual((result.termination, result.plate_count, result.decode_steps),
                                  ("timeout", 0, 1))
+
+    def test_packed_add_geometry_exact_cpu_storage_and_metadata(self):
+        from rgformer import generation as gen
+        # The raw values and all four parameter tensors survive transport
+        # exactly, including signed zero, a tiny finite value and a
+        # non-contiguous rotation matrix. No precision conversion.
+        for device in [torch.device("cpu")] + (
+                [torch.device("cuda:0")] if torch.cuda.is_available() else []):
+            with self.subTest(device=device), torch.inference_mode():
+                raw = torch.arange(12, dtype=torch.float32, device=device).reshape(1, 12)
+                raw[0, 1] = -0.
+                raw[0, 2] = 2.**-100
+                plate = Plate(
+                    torch.tensor([[-0., .125, -2.**-100]], device=device),
+                    torch.tensor([[[0., -1., 0.], [1., 0., 0.], [0., 0., 1.]]],
+                                 device=device).transpose(1, 2),
+                    torch.tensor([[.125, .25]], device=device),
+                    torch.tensor([[.015625]], device=device))
+                self.assertFalse(plate.rotation.is_contiguous())
+                expected = torch.cat((raw.flatten(),
+                                      *(v.flatten() for v in plate.as_dict().values()))).cpu()
+                payload = gen._copy_add_geometry(raw, plate, device)
+                self.assertEqual((payload.device.type, payload.dtype, payload.shape),
+                                 ("cpu", torch.float32, torch.Size([27])))
+                self.assertTrue(gen._geometry_payload_is_finite(payload))
+                self.assertTrue(torch.equal(payload.view(torch.int32),
+                                            expected.view(torch.int32)))
+                saved = gen._accepted_snapshot(payload)
+                saved.validate_shapes()
+                saved_values = torch.cat(tuple(v.flatten() for v in saved.as_dict().values()))
+                self.assertTrue(torch.equal(saved_values.view(torch.int32),
+                                            expected[12:].view(torch.int32)))
+                for v in saved.as_dict().values():
+                    self.assertFalse(v.requires_grad)
+                    self.assertEqual(v.untyped_storage().nbytes(), 15*4)
+                    self.assertNotEqual(v.untyped_storage().data_ptr(),
+                                        payload.untyped_storage().data_ptr())
+                # Each accepted candidate owns its own storage, not the raw
+                # payload, input tensors or a later accepted candidate.
+                second = gen._accepted_snapshot(payload)
+                raw.zero_()
+                for v in plate.as_dict().values():
+                    v.zero_()
+                payload.fill_(float("nan"))
+                self.assertTrue(torch.equal(
+                    torch.cat(tuple(v.flatten() for v in saved.as_dict().values())).view(torch.int32),
+                    expected[12:].view(torch.int32)))
+                saved.center.fill_(9.)
+                self.assertTrue(torch.equal(second.center.flatten().view(torch.int32),
+                                            expected[12:15].view(torch.int32)))
+                self.assertTrue(torch.equal(saved.rotation.flatten().view(torch.int32),
+                                            expected[15:24].view(torch.int32)))
+                # A bad raw dtype/shape or malformed parameter tensor
+                # cannot become an apparently valid packed FP32 candidate.
+                for bad_raw in (raw.double(), raw[:, :11], raw.reshape(12)):
+                    with self.assertRaises(ValueError):
+                        gen._copy_add_geometry(bad_raw, plate, device)
+                malformed = Plate(plate.center, plate.rotation, plate.extent[:, :1],
+                                  plate.thickness)
+                with self.assertRaises(ValueError):
+                    gen._copy_add_geometry(raw, malformed, device)
+
+    def test_packed_add_checks_every_field_and_never_reads_terminal_candidate(self):
+        from rgformer import generation as gen
+        # Actual shared generator: one packed transfer and one CPU finite
+        # check per ADD; terminal geometry is not copied or inspected.
+        model = ScriptedDecoder(lambda i: (-1., None) if i < 2 else (1., "raw"))
+        with patch.object(gen, "_copy_add_geometry", wraps=gen._copy_add_geometry) as copied, \
+             patch.object(gen, "_geometry_payload_is_finite",
+                          wraps=gen._geometry_payload_is_finite) as checked, \
+             patch.object(gen, "_accepted_snapshot", wraps=gen._accepted_snapshot) as accepted:
+            result = self.run_model(model)
+        self.assertEqual((result.termination, result.plate_count, result.decode_steps),
+                         ("eos", 2, 3))
+        self.assertEqual((copied.call_count, checked.call_count, accepted.call_count), (2, 2, 2))
+        for call in checked.call_args_list:
+            self.assertEqual(call.args[0].device.type, "cpu")
+            self.assertEqual(call.args[0].numel(), 27)
+        # Inject each type of actual non-finite FP32 output on the second
+        # ADD. The first accepted plate remains intact, and no invalid
+        # candidate is committed or becomes history.
+        for field in ("raw", "center", "rotation", "extent", "thickness"):
+            with self.subTest(field=field):
+                model = ScriptedDecoder(lambda i: (-1., None))
+                step = model.decode_step
+                def bad_second(*args, **kwargs):
+                    out, state = step(*args, **kwargs)
+                    if state == 2:
+                        value = out.geometry_raw if field == "raw" else getattr(out.plate, field)
+                        value.fill_(float("inf"))
+                    return out, state
+                with patch.object(model, "decode_step", side_effect=bad_second):
+                    result = self.run_model(model)
+                self.assertEqual((result.termination, result.plate_count, result.decode_steps),
+                                 ("numerical_error", 1, 2))
+                self.assertEqual(result.error_type, "FloatingPointError")
+                self.assertEqual(result.plates[0].center[0, 0].item(), 0.)
+
+    def test_packed_transfer_failure_and_cancellation_keep_prior_add(self):
+        from rgformer import generation as gen
+        for failure in ("oom", "cancel"):
+            with self.subTest(failure=failure):
+                event = Event()
+                calls = 0
+                real_copy = gen._copy_add_geometry
+                def second_copy(*args):
+                    nonlocal calls
+                    calls += 1
+                    if calls == 2 and failure == "oom":
+                        raise torch.OutOfMemoryError("injected packed transfer failure")
+                    payload = real_copy(*args)
+                    if calls == 2:
+                        event.set()
+                    return payload
+                model = ScriptedDecoder(lambda i: (-1., None))
+                with patch.object(gen, "_copy_add_geometry", side_effect=second_copy):
+                    result = self.run_model(model, cancelled=event.is_set)
+                self.assertEqual((result.termination, result.plate_count, result.decode_steps),
+                                 ("resource_error" if failure == "oom" else "cancelled", 1, 2))
+                self.assertEqual(result.recoverable, failure == "oom")
+                self.assertEqual(result.plates[0].center[0, 0].item(), 0.)
 
     def test_cancellation_after_decode_and_keyboard_interrupt(self):
         event = Event()
@@ -280,7 +401,8 @@ class TestRealGeneration(unittest.TestCase):
             self.assertEqual(torch.is_autocast_enabled(device), amp == "bf16")
             self.assertEqual(output.geometry_raw.dtype, torch.float32)
             self.assertEqual(output.eos_logits.dtype, torch.float32)
-            actual_geometries.append(output.plate.center.detach().cpu().clone())
+            actual_geometries.append({k: v.detach().cpu().clone()
+                                      for k, v in output.plate.as_dict().items()})
             logit = -2. if len(actual_geometries) <= 2 else 2.
             return output._replace(eos_logits=torch.full_like(output.eos_logits, logit))
         handles.append(model.prediction_heads.register_forward_hook(control_eos))
@@ -296,8 +418,10 @@ class TestRealGeneration(unittest.TestCase):
                 handle.remove()
         self.assertEqual(len(projection_calls), 4 * len(model.decoder.layers))
         self.assertEqual(len(actual_geometries), 3)
-        for plate, center in zip(result.plates, actual_geometries):
-            torch.testing.assert_close(plate.center, center)
+        for plate, geometry in zip(result.plates, actual_geometries):
+            for name, value in plate.as_dict().items():
+                self.assertTrue(torch.equal(value.contiguous().view(torch.int32),
+                                            geometry[name].contiguous().view(torch.int32)), name)
             self.assertEqual(plate.center.device.type, "cpu")
             self.assertFalse(plate.center.requires_grad)
         self.assertEqual(model.runtime_settings(), runtime)

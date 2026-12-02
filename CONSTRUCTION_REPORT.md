@@ -1,6 +1,37 @@
-# RGFormer 施工证据 · v4.1.93 / EC-93
+# RGFormer 施工证据 · v4.1.94 / EC-94
 
-本文件是当前有效施工证据与关键历史实测的集中记录，不是从 EC-01 开始逐轮累加的完整日志。原始 EC-91 ZIP 保存完整 91 轮施工报告及旧 Git 历史。EC-93 实际生产修复及其验证如下；v4.1.91 恢复基线全量回归与旧轮次关键实测作为历史证据。
+本文件是当前有效施工证据与关键历史实测的集中记录，不是从 EC-01 开始逐轮累加的完整日志。原始 EC-91 ZIP 保存完整 91 轮施工报告及旧 Git 历史。EC-94 实际生产优化及其验证如下；v4.1.91 恢复基线全量回归与旧轮次关键实测作为历史证据。
+
+## EC-94 · 统一生成 ADD 几何合并传输与独立快照
+
+输入包 `RGFormer_Construction_93_v4.1.93.zip`，SHA256 `2db603a593dc206e8b23389b6a4487cce1893898e9579ff6a636b19fc61020e0`，Git HEAD `79883bcd2c6701ddfa715581dde692ec13ea7aae`。依据 DESIGN §6.2、§11.2 及整体施工方案阶段 B 的统一生成、资源和同步成本要求，正式技术、数据、施工方案、模型配置均不修改。
+
+**实际问题与生产实现。** 原 `generate` 在每步读取 EOS logit 后，对 ADD 候选运行 GPU 原始/参数化几何有限性检查并读回标量，再分别阻塞复制 center、rotation、extent、thickness。每个 ADD 在 CUDA 路径有六个显式阻塞读回边界（含 logit）。现仅在 ADD 时验证 raw 的 FP32 [1,12] 和单板全部参数的 FP32 形状及设备，以一次 `torch.cat` 组成 27 个原值并阻塞传至 CPU。CPU 单次完整 `isfinite` 检查后复查保护，独立复制后15项并以不重叠视图恢复四个参数形状，复查保护后提交 ADD。每块独立存储60字节的板参数，不以视图保留原始12项或27项临时缓冲；仅当前原 GPU plate 回馈解码，不改变缓存、板数、阈值、EOS 或失败评分。EOS 不访问未采用几何。真实 CUDA 路径显式读回边界从六处减为两处，不将该结构变化等同于实际物理同步或性能提升。
+
+**实际 CPU 算子对照。** 同一随机种子94、同一 smoke 模型、同一 sample_002 的真实 BOS 解码输出，分别在 EC-93/EC-94 执行32次 ADD 有限性检查及独立快照构造，用 PyTorch CPU profiler 统计；不计编码、解码或 EOS 读取。无 CUDA，不能从这些算子统计推断物理 D2H 次数或目标吞吐。
+
+| 算子 | EC-93 | EC-94 |
+| --- | ---: | ---: |
+| aten::isfinite | 160 | 32 |
+| aten::_to_copy | 288 | 32 |
+| aten::copy_ | 320 | 64 |
+| aten::cat | 32 | 32 |
+| aten::item | 32 | 32 |
+
+新路径在 CPU 另有32次 `aten::clone`，用于隔离15项接受参数；不留原始缓冲。诊断保留 `infer.logit_sync`、`infer.snapshot_sync`（现为合并打包传输）及 `infer.geometry_sync`（现为CPU有限检查），增加 `infer.snapshot_commit`（CPU独立快照）。分项含义变化已同步 README。
+
+**实际功能回归。** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，CUDA available=False。新增三项测试：原值/非连续旋转/有符号零/独立存储及元数据拒绝；每项原始/参数化几何的非有限故障、每 ADD 一次传输及终止几何不访问；第二次传输失败/取消保留首块结果。原保护测试扩展覆盖合并传输、CPU有限检查、快照三个边界；真实模型 FP32/BF16 的两块 ADD 全部板参数逐位对照原候选，而非仅中心。保留513块长序列、阈值、一次编码及真实模型训练/评价/部署测试。单独 `tests.generation` 实际16项（15通过、1 CUDA BF16跳过，1.708s）。
+
+```text
+python -m unittest -v tests.generation tests.fixed_evaluation tests.inference_exports tests.checkpoint_files tests.performance_diagnostics tests.full_workflow
+Ran 50 tests in 43.527s
+OK (skipped=3)
+EC-14 workflow: updates=2 draws=4 K=5 best=False fixed={'timeout': 5} inference=timeout plates=142 JSON_F=0.0
+```
+
+相关六模块共50项（47通过、3跳过、0失败、0错误），专项包含在总数中。跳过为真实生成 CUDA BF16、正式训练 CUDA BF16、CUDA 性能诊断。未重跑全量 test_core。宿主 spreadsheet runtime 启动警告未影响执行，项目不依赖该运行时。真实小容量完成2次 update、4次 draw、固定K=5全部timeout、独立推理timeout、已ADD142块、未产生best、JSON F=0。这是功能、状态、失败输出及严格加载闭环，不是学习质量或正常EOS验收，ADD数受运行保护时间影响且不构成固定上限。
+
+**范围与待验。** 合并传输以原 FP32 存储值进行完整检查，不改精度或原网络参数；错误的 raw 形状/dtype/device 在打包前显式拒绝。运行保护仍在 logit 后、完整几何检查后及最终提交前复查；传输已合并，实际墙钟停止位置可变化。未测 CUDA 真实同步、异步错误传播、默认容量资源或净性能收益；打包仍需小型设备操作，CPU 还需快照复制，性能必须实测。旧待验全部保留，见 DEFERRED_VALIDATION.md。
 
 ## EC-93 · GC/CGC 几何消息原生 FP32 乘加
 
