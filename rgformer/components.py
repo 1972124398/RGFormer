@@ -363,8 +363,17 @@ class MLP(nn.Module):
                 x = x.masked_fill(~valid[..., None], 0)
         return x
 
-    def forward(self, x: torch.Tensor, *, valid: torch.Tensor | None = None) -> torch.Tensor:
-        if valid is not None:
+    def forward(self, x: torch.Tensor, *, valid: torch.Tensor | None = None,
+                _input_masked: bool = False) -> torch.Tensor:
+        """Apply the dense MLP with optional ignored-row isolation.
+
+        Internal producers of already masked geometry may certify that
+        every ignored input row is exactly zero with an isolated gradient.
+        Only the redundant input mask is skipped; every affine output
+        still passes through the usual mask before any activation.
+        Ordinary callers retain the original defensive input mask.
+        """
+        if valid is not None and not _input_masked:
             x = x.masked_fill(~valid[..., None], 0)
         return self.after_first(self.first(x), valid=valid)
 

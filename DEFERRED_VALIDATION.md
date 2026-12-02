@@ -1,10 +1,10 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.174 / EC-174。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.175 / EC-175。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-本轮新增 EC-174 静态流式 Attention 描述符直写与距离工作区复用及相关专项，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
+本轮新增 EC-175 空间 Attention 可微位移工作区与已屏蔽描述符直读及相关专项，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -1052,3 +1052,9 @@ py -3.11 diagnose.py infer --checkpoint model.pt --input scan.txt --timeout-seco
 - [ ] 目标 Windows/Python3.11/CUDA BF16：独立 query/key、无缓存及缓存回退的静态 descriptor 直接写入、stride=4 norm 视图的 FP32/FTZ 位模式、原真实边 mask、live query/key（含单侧、冻结）VJP；复测本轮三项专项、原 Attention/Encoder/Structure/Decoder 集成、两类 checkpoint、RNG、推理。若实际使用 forward AD，复测设备 tangent 回退及不建立静态 cache；不新增其他变换后端承诺。
 - [ ] 实际默认 Fine 与合法批量/容量/query_chunk、结构与 Decoder 独立读路径：测量本轮直接构造和距离 scratch 原位屏蔽的真实 CUDA allocator 峰值、额外判定开销、非连续写/读及原稳定范数的吞吐；单集合缓存预算不变，CPU 局部累计分配不代表整网峰值/速度。
 - [ ] 保留 EC-01 至 EC-173 全部有效待验；完整 test_core、相关整模块及 CLI、真实工业数据、正常 EOS、P5 与正式默认容量按 README §7 / DESIGN §11.2 最后统一验收。
+
+## EC-175 · 空间 Attention 可微位移工作区与已屏蔽描述符直读
+
+- [ ] 目标 Windows/Python3.11/CUDA BF16：执行 `tests.observation_encoder.TestSpatialAttention.test_live_attention_owned_displacement_preserves_autograd` 和 `test_attention_bias_uses_owned_masked_descriptor` 的实际设备等价场景及 Attention、Encoder、Structure、Decoder 多板正式训练回归。核查连续与非连续回退、单侧/双侧 live、FP32/FTZ、NaN padding、空 bank、实际首层输入 storage、全部缓存与独立 cross-read、全 key、独立 learned bias、autocast、Dropout/DropPath、两类 checkpoint、RNG、源坐标/参数 VJP 与二阶导数；如实际使用 forward AD，核查 primal/tangent 路径。CPU 28项通过不替代目标设备。
+- [ ] 目标默认 Fine B=1 Q=128 K=1024 及合法批量/分块，Structure/Decoder 的 live 几何路径：量测实际连续 mask 与首层已屏蔽输入直读的 CUDA allocation、autograd 保存/重放、各集合生命周期、allocator 峰值和真实吞吐；非连续结果保持原连续化，缓存预算不变。局部按形状避免的12 B/边及16 B/边分配不能视为整网峰值或加速实测。
+- [ ] 保留 EC-01 至 EC-174 全部有效待验；完整 test_core、相关整模块及 CLI、真实 TensorBoard/第三方 PLY、Windows/CUDA BF16、真实工业数据、正常 EOS、P5 及默认容量资源/学习按 README §7 / DESIGN §11.2 最后统一验收。

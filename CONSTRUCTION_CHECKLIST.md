@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和历史勾选状态保留；[x] 仅代表条目明确描述的既有测试范围，绝不意味着目标 GPU 或真实数据验收完成。EC-01 至 EC-172 的既有功能与专项测试保持，EC-173 追加静态描述符最终存储直接构造及前后向对照。专项尚待验证事项集中在 DEFERRED_VALIDATION.md，关键历史证据及最新 EC-173 记录见 CONSTRUCTION_REPORT.md。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和历史勾选状态保留；[x] 仅代表条目明确描述的既有测试范围，绝不意味着目标 GPU 或真实数据验收完成。EC-01 至 EC-174 的既有功能与专项测试保持，EC-175 追加可微 Attention 自有位移屏蔽及已屏蔽描述符首层直读的前后向对照。专项尚待验证事项集中在 DEFERRED_VALIDATION.md，关键历史证据及最新 EC-175 记录见 CONSTRUCTION_REPORT.md。
 
 ## P0 · 数据与基础接口
 
@@ -336,3 +336,6 @@ EC-91 整理版不取消任何未完成的验收条款。统一用户验证顺�
 
 - [x] EC-174：无缓存及异源静态 descriptor 直接写最终存储；普通/镜像缺口/紧凑距离准备原位屏蔽自有位移；实际 backing storage、FP32 位模式、宽/极小、NaN padding、空 bank、单侧 live VJP、forward dual 回退、FP32/CPU BF16、inference_mode、全 key、两类 checkpoint 与 RNG；26项相关 CPU 功能测试全通过。默认 Fine 局部流式描述符与距离位移子步骤正 self CPU 分配累计分别少3145728 B及1572864 B。
 - [ ] EC-174：目标 Windows/CUDA BF16、真实 FP32 norm/FTZ、stride=4 非连续读写/判定/分配代价、实际吞吐与整网真实学习及全部累计待验。
+
+- [x] EC-175：连续自有可微位移原位 mask、非连续原布局回退、单侧/双侧 live VJP、二阶导数、forward dual、原源坐标位模式、已屏蔽 descriptor 与首层 Linear 实际 storage 同一、静态/普通/紧凑/镜像/无缓存、真实边隔离、全 key、FP32/CPU BF16、两类 checkpoint、RNG、完整多板梯度；最终28项定向 CPU 回归全部通过。
+- [ ] EC-175：目标 Windows/CUDA BF16、真实设备 layout/FTZ、前后向保留量及 allocator 峰值、实际整网吞吐、真实工业学习及全部累计待验。

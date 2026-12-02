@@ -129,16 +129,21 @@ def _static_positions(*positions: torch.Tensor) -> bool:
                for pos in positions)
 
 
-def _spatial_edge_delta(qpos, kpos, active, key_mask, *, static: bool = False):
-    """The same masked FP32 displacement for every descriptor path."""
-    # Real edges only, including for an empty bank's dummy key.
-    # Mask BEFORE the norm and learned MLP to protect their VJPs.
+def _spatial_edge_delta(qpos, kpos, active, key_mask):
+    """Masked FP32 displacement in newly owned, differentiable storage.
+
+    The subtraction always creates a fresh tensor (including with live
+    query/key coordinates). If contiguous, mask it before any consumer
+    saves the value. SubBackward does not need the unmasked result, and
+    masked_fill_ supplies its own ordinary autograd/forward-AD mask.
+    For noncontiguous subtraction results retain the original out-of-place
+    mask: it produces the original contiguous layout for the norm, whose
+    floating-point reduction can depend on stride. Neither path writes
+    source coordinates or cached geometry, nor uses out= on live tensors.
+    """
     pair_valid = active[:, :, None] & key_mask[:, None, :]
     delta = qpos[:, :, None, :] - kpos[:, None, :, :]
-    if static and _static_positions(qpos, kpos):
-        # Distance-only preparation needs a contiguous three-channel
-        # scratch, not a second allocation for its masked copy. The
-        # subtraction owns this storage; neither input is ever modified.
+    if delta.is_contiguous():
         delta.masked_fill_(~pair_valid[..., None], 0)
     else:
         delta = delta.masked_fill(~pair_valid[..., None], 0)
@@ -271,7 +276,7 @@ def _prepare_dense_distance(positions, key_mask, start, end, mirror):
     active = key_mask[:, start:end]
     if mirror is None:
         delta, valid = _spatial_edge_delta(
-            qpos, positions, active, key_mask, static=True)
+            qpos, positions, active, key_mask)
         del valid
         return spatial_norm(delta, keepdim=True)
     distance = positions.new_empty((positions.shape[0], end - start,
@@ -280,8 +285,7 @@ def _prepare_dense_distance(positions, key_mask, start, end, mirror):
         lo, hi = segment.start, segment.end
         if segment.rows is None:
             delta, valid = _spatial_edge_delta(
-                qpos, positions[:, lo:hi], active, key_mask[:, lo:hi],
-                static=True)
+                qpos, positions[:, lo:hi], active, key_mask[:, lo:hi])
             del valid
             dist = spatial_norm(delta, keepdim=True)
             del delta
@@ -424,8 +428,7 @@ def _prepare_static_attention_pairs(layout: AttentionKeyLayout, key_mask, *,
                 # and a possible full short tail own the excluded columns.
                 delta, pair_valid = _spatial_edge_delta(
                     positions[:, start:end], positions[:, start:key_end],
-                    key_mask[:, start:end], key_mask[:, start:key_end],
-                    static=True)
+                    key_mask[:, start:end], key_mask[:, start:key_end])
                 del pair_valid
                 distance = spatial_norm(delta, keepdim=True)
                 del delta
@@ -518,7 +521,14 @@ class SpatialAttention(nn.Module):
                 # Mask ignored affine rows before hidden activations:
                 # zero geometry alone cannot remove learned biases.
                 # Each layer STILL runs its own learned spatial MLP.
-                spatial = self.bias(pair.features, valid=pair.valid).permute(0, 3, 1, 2)
+                # Every builder masks the displacement before the norm,
+                # and static distance sources have the identical real-edge
+                # mask. Thus all four channels of ignored rows are already
+                # zero, even for a dummy key. Do not allocate another full
+                # descriptor merely to mask those same rows. Continue to
+                # mask EVERY affine output, before activation and dropout.
+                spatial = self.bias(pair.features, valid=pair.valid,
+                                    _input_masked=True).permute(0, 3, 1, 2)
                 attn_mask = spatial.to(q.dtype).masked_fill(
                     ~safe_keys[:, None, None, :], -torch.inf)
         result = F.scaled_dot_product_attention(

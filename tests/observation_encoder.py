@@ -1243,8 +1243,10 @@ class TestSpatialAttention(unittest.TestCase):
         original = attention._spatial_edge_delta
         norm = attention.spatial_norm
         original_mask = torch.Tensor.masked_fill_
-        def legacy(*args, **kwargs):
-            return original(*args, **dict(kwargs, static=False))
+        def legacy(q, k, active, km):
+            valid = active[:, :, None] & km[:, None, :]
+            delta = q[:, :, None, :] - k[:, None, :, :]
+            return delta.masked_fill(~valid[..., None], 0), valid
         # Dense first row, mirrored dense row, and compact suffix/short tail.
         for budget, compact in ((320, False), (1600, False), (1600, True)):
             with self.subTest(budget=budget, compact=compact):
@@ -1264,7 +1266,6 @@ class TestSpatialAttention(unittest.TestCase):
                 def check_delta(*args, **kwargs):
                     before = len(seen)
                     d, v = original(*args, **kwargs)
-                    self.assertTrue(kwargs["static"])
                     self.assertEqual(len(seen), before + 1)
                     self.assertEqual(seen[-1], (d.untyped_storage().data_ptr(), d.numel()))
                     self.assertTrue((d[~v] == 0).all())
@@ -1289,6 +1290,219 @@ class TestSpatialAttention(unittest.TestCase):
                         self.assertTrue(torch.equal(x.view(torch.int32) if x.dtype == torch.float32 else x,
                                                     y.view(torch.int32) if y.dtype == torch.float32 else y))
 
+
+    def test_live_attention_owned_displacement_preserves_autograd(self):
+        from rgformer import attention
+
+        torch.manual_seed(17501)
+        qm = torch.tensor([[True, False, True, True], [True] * 4])
+        km = torch.tensor([[True, True, False, True, False], [False] * 5])
+        active = qm & km.any(-1, keepdim=True)
+        # Noncontiguous positions, one empty bank and ignored nonfinite
+        # coordinates. Keep the actual source storage untouched.
+        q0 = torch.randn(2, 3, 4).transpose(1, 2)
+        k0 = torch.randn(2, 3, 5).transpose(1, 2)
+        q0[~active], k0[~km] = float("nan"), float("nan")
+        upstream = torch.randn(2, 4, 5, 4)
+        builder = attention._spatial_edge_features
+        original = attention._spatial_edge_delta
+        original_mask = torch.Tensor.masked_fill_
+
+        def legacy(q, k, active, km):
+            valid = active[:, :, None] & km[:, None, :]
+            delta = q[:, :, None, :] - k[:, None, :, :]
+            return delta.masked_fill(~valid[..., None], 0), valid
+
+        def run(old, live_query, live_key, contiguous):
+            q = (q0.contiguous() if contiguous else q0.clone()).requires_grad_(live_query)
+            k = (k0.contiguous() if contiguous else k0.clone()).requires_grad_(live_key)
+            # Both layouts are legitimate; determine whether the original
+            # subtraction has the dense layout that can be reused.
+            reuse = (q[:, :, None, :] - k[:, None, :, :]).is_contiguous()
+            variables = tuple(x for x in (q, k) if x.requires_grad)
+            before = tuple(x.detach().contiguous().view(torch.int32).clone()
+                           for x in (q, k))
+            seen = []
+            def mask_inplace(self, *args, **kwargs):
+                if self.shape == (2, 4, 5, 3):
+                    seen.append(self.untyped_storage().data_ptr())
+                return original_mask(self, *args, **kwargs)
+            def inspect(*args):
+                delta, valid = original(*args)
+                if reuse:
+                    self.assertEqual(seen[-1], delta.untyped_storage().data_ptr())
+                    self.assertNotIn(seen[-1], (q.untyped_storage().data_ptr(),
+                                                k.untyped_storage().data_ptr()))
+                else:
+                    self.assertFalse(seen)
+                self.assertTrue(delta.requires_grad and delta.is_contiguous())
+                return delta, valid
+            policy = (patch.object(attention, "_spatial_edge_delta", legacy)
+                      if old else patch.object(attention, "_spatial_edge_delta", inspect))
+            with (policy, patch.object(torch.Tensor, "masked_fill_", mask_inplace),
+                  patch.object(torch, "sub", side_effect=AssertionError("live out="))):
+                pair = builder(q, k, active, km, static=True)
+            self.assertEqual(len(seen), int(not old and reuse))
+            self.assertTrue((pair.features[~pair.valid] == 0).all())
+            for x, bits in zip((q, k), before):
+                self.assertTrue(torch.equal(x.detach().contiguous().view(torch.int32), bits))
+            # Actual descriptor VJP and second derivative. Use a finite
+            # nonlinear loss with nonzero valid displacements.
+            grads = torch.autograd.grad(
+                ((pair.features * upstream).square()).sum(), variables,
+                create_graph=True)
+            second = torch.autograd.grad(sum(g.square().sum() for g in grads),
+                                         variables)
+            for g, h, mask in zip(grads, second,
+                                  [m for enabled, m in ((live_query, active),
+                                   (live_key, km)) if enabled]):
+                self.assertTrue(torch.isfinite(g).all() and torch.isfinite(h).all())
+                self.assertTrue((g[~mask] == 0).all() and (h[~mask] == 0).all())
+            return pair.features.detach(), *[g.detach() for g in grads], *second
+
+        for contiguous in (True, False):
+            for live_query, live_key in ((True, False), (False, True), (True, True)):
+                with self.subTest(live_query=live_query, live_key=live_key,
+                                  contiguous=contiguous):
+                    old = run(True, live_query, live_key, contiguous)
+                    new = run(False, live_query, live_key, contiguous)
+                    for expected, actual in zip(old, new):
+                        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+        # Pure forward duals must keep their tangent even though reverse
+        # requires_grad is False. Compare against the actual old mask.
+        fad = torch.autograd.forward_ad
+        for contiguous in (True, False):
+            with fad.dual_level():
+                q = fad.make_dual(q0.contiguous() if contiguous else q0,
+                                  torch.randn_like(q0))
+                k = fad.make_dual(k0.contiguous() if contiguous else k0,
+                                  torch.randn_like(k0))
+                with patch.object(attention, "_spatial_edge_delta", legacy):
+                    old = builder(q, k, active, km, static=True)
+                new = builder(q, k, active, km, static=True)
+                p, d = fad.unpack_dual(new.features)
+                ep, ed = fad.unpack_dual(old.features)
+                self.assertIsNotNone(d)
+                torch.testing.assert_close(p, ep, rtol=0, atol=0)
+                torch.testing.assert_close(d, ed, rtol=0, atol=0)
+                self.assertTrue((d[~new.valid] == 0).all())
+
+    def test_attention_bias_uses_owned_masked_descriptor(self):
+        from contextlib import nullcontext
+        from rgformer import attention
+
+        torch.manual_seed(17502)
+        cfg = deepcopy(DEFAULT_CONFIG["model"]["encoder"]["block"]["global_attention"])
+        cfg.update(head_dim=2, spatial_bias=True, bias_hidden_dims=[7, 5],
+                   dropout=.2, projection_dropout=.1)
+        module = SpatialAttention(4, 4, 2, cfg).train()
+        qm = torch.tensor([[True, False, True, True, True], [True] * 5])
+        km = torch.tensor([[True, True, False, True, True, False, True],
+                           [False] * 7])
+        q0, k0 = torch.randn(2, 5, 4), torch.randn(2, 7, 4)
+        qp0, kp0 = torch.randn(2, 5, 3), torch.randn(2, 7, 3)
+        q0[~qm], k0[~km] = float("nan"), float("nan")
+        qp0[~qm], kp0[~km] = float("nan"), float("nan")
+        bias = module.bias
+        original_forward = bias.forward
+        def legacy_bias(x, *, valid=None, _input_masked=False):
+            return original_forward(x, valid=valid)
+        def legacy_delta(q, k, active, km):
+            valid = active[:, :, None] & km[:, None, :]
+            delta = q[:, :, None, :] - k[:, None, :, :]
+            return delta.masked_fill(~valid[..., None], 0), valid
+
+        # Static streamed/cached and live independent cross-memory reads.
+        # A 3/3/1 partition exercises a short tail as well as both
+        # complete and distance-only cache sources, under the old budget.
+        for same, live, amp, cp, budget in (
+                (False, False, False, False, 0),
+                (False, True, False, False, 0),
+                (False, True, True, True, 0),
+                (True, False, False, False, 2000),
+                (True, False, True, True, 700),
+                (True, False, True, True, 500),
+                (True, False, False, False, 400)):
+            with self.subTest(same=same, live=live, amp=amp, cp=cp, budget=budget):
+                outcomes = []
+                for old in (True, False):
+                    module.zero_grad(set_to_none=True)
+                    q, k = (x.clone().requires_grad_() for x in (q0, k0))
+                    qp, kp = (x.clone().requires_grad_(live) for x in (qp0, kp0))
+                    if same:
+                        q, qp = k, kp
+                        query_mask = km
+                        layout = attention.prepare_attention_keys(kp, km, spatial_bias=True)
+                        with patch.object(attention, "_STATIC_ATTENTION_PAIR_BYTES", budget):
+                            pairs = attention._prepare_static_attention_pairs(
+                                layout, km, query_chunk=3)
+                        self.assertIsNotNone(pairs)
+                        types = tuple(type(chunk).__name__ if chunk is not None else None
+                                      for chunk in pairs.chunks)
+                        self.assertEqual(types, {
+                            2000: ("_AttentionPairChunk",) * 3,
+                            700: ("_AttentionDistanceChunk", "_AttentionDistanceChunk",
+                                  "_AttentionPairChunk"),
+                            500: ("_AttentionSuffixDistanceChunk",
+                                  "_AttentionSuffixDistanceChunk", "_AttentionPairChunk"),
+                            400: ("_AttentionSuffixDistanceChunk", None,
+                                  "_AttentionPairChunk"),
+                        }[budget])
+                        layout = layout._replace(same_set_pairs=pairs)
+                    else:
+                        query_mask = qm
+                        layout = None
+                    seen, pointers = [], []
+                    def before_bias(_module, args, kwargs):
+                        x, = args
+                        valid = kwargs["valid"]
+                        self.assertTrue(kwargs["_input_masked"])
+                        self.assertTrue((x[~valid] == 0).all())
+                        # Keep the descriptor live only until its first
+                        # affine, so allocator reuse cannot fool the test.
+                        pointers.append(x)
+                    def before_first(_module, args):
+                        x, = args
+                        desc = pointers.pop()
+                        same_storage = (desc.untyped_storage().data_ptr()
+                                        == x.untyped_storage().data_ptr())
+                        seen.append(same_storage)
+                        self.assertEqual(same_storage, not old)
+                    h1 = bias.register_forward_pre_hook(before_bias, with_kwargs=True)
+                    h2 = bias.first.register_forward_pre_hook(before_first)
+                    torch.manual_seed(17503)
+                    try:
+                        with (patch.object(bias, "forward", legacy_bias) if old else nullcontext(),
+                              patch.object(attention, "_spatial_edge_delta", legacy_delta)
+                              if old else nullcontext()):
+                            with torch.autocast("cpu", dtype=torch.bfloat16, enabled=amp):
+                                y = module(q, qp, query_mask, k, kp, km, query_chunk=3,
+                                           checkpoint_chunks=cp, key_layout=layout)
+                            state = torch.get_rng_state().clone()
+                            y.float().square().sum().backward()
+                            after = torch.get_rng_state().clone()
+                    finally:
+                        h1.remove()
+                        h2.remove()
+                    self.assertEqual(len(seen), 2 * (2 if cp else 1) if not same
+                                     else 3 * (2 if cp else 1))
+                    self.assertFalse(pointers)
+                    variables = ((k,) if same else (q, k)) + (
+                        (qp, kp) if live else ()) + tuple(module.parameters())
+                    grads = tuple(v.grad for v in variables)
+                    self.assertTrue(all(g is not None and torch.isfinite(g).all()
+                                        for g in grads))
+                    self.assertTrue((y[~(query_mask & km.any(-1, keepdim=True))] == 0).all())
+                    outcomes.append((y.detach(), tuple(g.clone() for g in grads),
+                                     state, after))
+                old, new = outcomes
+                self.assertTrue(torch.equal(old[0], new[0]))
+                for a, b in zip(old[1], new[1]):
+                    torch.testing.assert_close(a, b, rtol=.02 if amp else 2e-5,
+                                               atol=.001 if amp else 2e-6)
+                self.assertTrue(torch.equal(old[2], new[2]))
+                self.assertTrue(torch.equal(old[3], new[3]))
 
     def test_static_distance_chunks_exact_storage_identity_and_fallback(self):
         from rgformer import attention

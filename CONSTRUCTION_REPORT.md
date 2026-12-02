@@ -1,6 +1,36 @@
-# RGFormer 施工证据 · v4.1.174 / EC-174
+# RGFormer 施工证据 · v4.1.175 / EC-175
 
-本文件记录现行施工证据及关键历史实测。EC-173 及更早记录保留；历史缓存策略描述以各轮当时实现为准。
+本文件记录现行施工证据及关键历史实测。EC-174 及更早记录保留；历史缓存策略描述以各轮当时实现为准。
+
+## EC-175 · 空间 Attention 可微位移工作区与已屏蔽描述符直读
+
+**状态：** 生产实现完成，定向 CPU 功能回归通过。输入基线 v4.1.174 / Git `5e31530be0a91a8f1ec570f560f1343bb74fa8c2`，输入 ZIP SHA256 `2ae0f3927be4572c431a9e3b2e823cfd7d47f86d9db071f9502ff47975170dfa`。本轮自主选题：减少实际可微 Attention 及所有空间偏置读路径中已明确存在的重复屏蔽分配，不修改模型数学，不宣称真实工业学习缺陷或已证实的学习收益。
+
+### 生产实现
+
+依据 DESIGN §3.3 / §3.5 / §4.4 / §8.3 / §9.2，EC-175 在 EC-174 静态描述符直写基础上，将普通可微空间 Attention 的连续自有减法结果直接原位屏蔽；非连续减法结果保留原 out-of-place 连续化路径，避免改变原范数归约布局。所有现有静态/可微、完整/普通距离/紧凑/镜像/无缓存描述符均在构造时将无效四通道边清零，空间偏置 MLP 直接读取该已屏蔽输入，不再构造相同的整块 descriptor masked copy；每层 affine 输出仍按真实边 mask 屏蔽，普通 MLP 调用保持原防御性输入 mask。保留有向位移、稳定 FP32 norm、真实边和 dummy key 隔离、全 key SDPA、逐层独立 learned bias/Q/K/V、原生 autocast、Dropout/DropPath、两类非重入 checkpoint、完整跨步梯度及1 MiB单集合缓存预算。不通过 detach 或关闭梯度复用工作区，不改源坐标、参数、配置、持久状态、数据/权重 schema。仅在内部生产者已保证输入 mask 及 VJP 隔离时启用 MLP 私有直读提示，不修改其他 MLP 入口。
+
+- `rgformer/attention.py`：`_spatial_edge_delta` 对减法新拥有的连续张量执行 `masked_fill_`，在任何 norm/MLP 保存前完成。SubBackward 不需要原未屏蔽结果；原位 mask 自身仍有 autograd 及 forward AD 规则。初次对照中发现非连续输入产生的减法结果 stride `(60,5,1,20)`，EC-174 普通可微路径的 out-of-place mask 返回 `(60,15,3,1)`，直接原位保留非连续 layout 使一处 FP32 norm 差异为 2.384185791015625e-7。因此最终在非连续减法结果时保留原 out-of-place mask；实际 prepare_attention_keys/zero_invalid 常规位置返回连续张量。没有以减小容差掩盖初次失败。静态 descriptor 的最终四通道 out= 路径及静态资格检查仍保持 EC-174。
+- `rgformer/components.py`：MLP 的私有 `_input_masked` 默认 False，只有生产者保证无效输入严格零且有 mask VJP 时可跳过输入 masked copy。`SpatialAttention._attend_chunk` 只对由现有构建器获得的四通道 descriptor 启用；真实边 mask 仍传入 `after_first` 并屏蔽每次 affine 输出（不是仅屏蔽最终输出）。不改变其他 MLP 的默认语义，不绕过 module forward hooks，不合并不同层或改变独立权重。
+- 按实际张量形状，默认 Fine B=1 Q=128 K=1024 的每次 bias 首层输入可避免额外 2,097,152 B FP32 四通道 descriptor 分配；在连续 live 路径另避免 12 B/边的位移 masked copy（例如 B=1 Q=1 K=512 的 Decoder Observation read 为6,144 B，其四通道首层输入另为8,192 B）。此为局部独立分配及实际 storage 直读证据，并非 CUDA allocator 峰值、吞吐或学习改善实测；共享原 descriptor 可能改变持有生命周期。
+
+### 实际功能证据
+
+- `tests.observation_encoder.TestSpatialAttention.test_live_attention_owned_displacement_preserves_autograd`：分别使用真实旧 out-of-place 参考与新路径，对单侧、双侧 live 及连续/非连续源进行实际 backing storage、源坐标位模式、NaN padding/空 bank、FP32 descriptor、VJP、二阶导数和 forward dual primal/tangent 对照；最终两种 layout 均以零容差通过，invalid 行梯度为零。
+- `test_attention_bias_uses_owned_masked_descriptor`：真实独立投影的 static/live cross-read、完整/普通距离/紧凑/空缺镜像同集合缓存，核查缓存类型、实际首层 Linear 输入与 descriptor 的 backing storage、无效边为零、每块独立 bias、FP32/CPU BF16、checkpoint 重放、输入和全部参数 VJP、前后向 RNG、输出等价。原路径仍由实际 MLP 默认 mask 与显式旧位移计算执行。
+- 既有 `test_static_distance_preparation_masks_owned_displacement` 的旧参考改为显式 out-of-place 减法及 mask（不再依赖被删除的 private static 参数），原实际 storage/位模式检查保持。
+- 初次定向3项运行有4个 subtest/断言失败（非连续 norm 末位）；增加非连续回退后3项通过（1.256秒）。最终扩大静态缓存对照后，以下28项定向 unittest 同次运行通过（25.393秒，退出0，无失败、错误、跳过）。两次运行存在重叠，不能加总为31项。
+
+Python 3.13.5 / PyTorch 2.10.0+cpu，CUDA unavailable，OMP/MKL threads=1。环境自带 spreadsheet startup 警告不属于工程依赖，未影响实际结果。
+
+```text
+python -m unittest -v tests.observation_encoder.TestSpatialAttention tests.observation_encoder.TestObservationHierarchy.test_encoder_stage_compact_static_distance_suffix_with_checkpoint tests.observation_encoder.TestObservationHierarchy.test_encoder_stage_mixed_static_distance_chunks_with_checkpoint tests.dual_memory.TestDualMemoryIntegration.test_checkpoint_rng_gradients_and_chunks tests.dual_memory.TestStructureMemory.test_structure_residual_checkpoint_matches_whole_layer tests.incremental_decoder.TestIncrementalIntegration.test_fixed_memory_key_layout_reuse_in_formal_multiplate_training tests.incremental_decoder.TestIncrementalIntegration.test_fixed_kv_history_and_cross_step_gradients
+```
+
+### 未完成验收及边界
+
+未重跑完整 test_core、完整 observation_encoder/training_engine 或训练部署 CLI。实际目标 CUDA BF16、内核布局/FTZ、原位 mask 与首层保存的真实显存/吞吐、目标平台真实工业数据学习和正常 EOS 尚无实测。现行配置、技术及数据规范未变；本轮仅局部张量证据，不能承诺整网显存、性能或学习收益。全部累计有效待验按 README §7 / DESIGN §11.2 最后统一完成。
+
 
 ## EC-174 · 静态流式 Attention 描述符直写与距离工作区复用
 
