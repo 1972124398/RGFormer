@@ -132,6 +132,86 @@ def scalar_volume(pred, ref, cfg):
 
 
 class TestSurfaceMetrics(unittest.TestCase):
+    def test_center_projection_residual_reaches_surface_narrow_phase(self):
+        from fractions import Fraction
+        from rgformer import metrics
+
+        # A rounded non-cancelling center difference lies exactly on
+        # a face. Verify both signs and the inverse subtraction order,
+        # true contact and interior, using the actual stored operands.
+        for power in (-300, 0, 300):
+            unit = 2.**power
+            tiny = unit * 2.**-58
+            for sign in (-1., 1.):
+                source = np.array([sign*unit, 0., 0.])
+                centers = np.array([[-sign*tiny, 0., 0.], [0., 0., 0.],
+                                    [sign*tiny, 0., 0.]])
+                frames = np.repeat(np.eye(3)[None], 3, axis=0)
+                high, relative, tail = metrics._local_transform(
+                    source, np.eye(3), centers, frames, with_tails=True)
+                expected = np.array([float(abs(Fraction(float(source[0])) -
+                    Fraction(float(c[0]))) - Fraction(unit)) for c in centers])
+                np.testing.assert_array_equal(high[:, 0], np.full(3, sign*unit))
+                np.testing.assert_array_equal(tail[:, 0], sign*expected)
+                points = np.zeros((1, 3))
+                half = np.full((3, 2), unit)
+                residual = metrics._local_box_residual(
+                    points, high, relative, half, tail)
+                np.testing.assert_array_equal(residual[0, :, 0], expected)
+                distances = metrics._surface_distances(
+                    points, high, relative, half, tail)
+                np.testing.assert_array_equal(distances[0], np.maximum(expected, 0.))
+                # Both source-box and tile screens must remain lower
+                # bounds when the correction decreases the distance.
+                lower, certain = metrics._local_abs_lower(
+                    high, relative, np.zeros(3), tail)
+                self.assertTrue(certain.all())
+                self.assertTrue(np.all(lower[:, 0]-unit <= distances[0]))
+                tile = metrics._surface_tile_lower(points, high, relative, half, tail)
+                self.assertTrue(np.all(tile <= distances[0]))
+
+                pred = geometry(board(source, (tiny/2, unit, unit/4)))
+                ref = geometry(board(centers[0], (2*unit, unit, unit/4)))
+                cfg = rules(surface_grid_size=1, surface_tolerance_ratio=2.**-65,
+                            volume_iou=False)
+                actual = evaluate_geometry(pred, ref, cfg, chunks=SMALL)
+                self.assertEqual((actual["C"], actual["Q"], actual["F"]), (0., 0., 0.))
+                src = metrics._PlateSet.read(pred)
+                dst = metrics._PlateSet.read(geometry(
+                    board((4*unit, 0., 0.), (unit, unit, unit/4)),
+                    board(centers[0], (2*unit, unit, unit/4)),
+                    board((-4*unit, 0., 0.), (unit, unit, unit/4))))
+                for block in (1, 2, 3):
+                    search = metrics._SurfaceDistance(src, 0, dst, block, None)
+                    np.testing.assert_array_equal(search.nearest(points), [tiny])
+
+        # Even with an exact shared-axis permutation, the center dot's
+        # product rounding (not just subtraction) can erase a normal gap.
+        a = math.sqrt(.5)
+        frame = np.array([[a, 0., a], [0., -1., 0.], [a, 0., -a]])
+        source_frame = frame[:, [2, 1, 0]].copy()
+        source_frame[:, 1] *= -1.
+        source = np.array([1.+2.**-52, 0., 0.])
+        high, relative, tail = metrics._local_transform(
+            source, source_frame, np.zeros((1, 3)), frame[None], with_tails=True)
+        point = np.array([[-high[0, 2], 0., 0.]])
+        expected = float(Fraction(float(source[0])) * Fraction(a) -
+                         Fraction(float(high[0, 2])))
+        self.assertNotEqual(expected, 0.)
+        self.assertEqual(tail[0, 2], expected)
+        actual = metrics._surface_distances(
+            point, high, relative, np.full((1, 2), 2.), tail)
+        self.assertEqual(actual[0, 0], abs(expected))
+        # Exercise the actual source-local midpoint grid, not a
+        # replacement scoring routine or artificially injected distance.
+        src = metrics._PlateSet.read(geometry(board(
+            source, (4*high[0, 2], 1., .25), source_frame)))
+        dst = metrics._PlateSet.read(geometry(board(
+            (0., 0., 0.), (4., 4., .25), frame)))
+        hit, _ = metrics._surface_direction(src, dst, g=2,
+            epsilon=abs(expected)/2, chunks=SMALL)
+        self.assertEqual(hit, 0.)
+
     def test_center_subtraction_tails_preserve_normal_gap(self):
         from fractions import Fraction
         from rgformer import metrics
@@ -917,14 +997,14 @@ class TestSurfaceMetrics(unittest.TestCase):
             pairs = transforms = 0
             original = metrics._local_box_residual
             original_transform = metrics._local_transform
-            def observe(local, center_local, relative, half):
+            def observe(local, center_local, relative, half, *args, **kwargs):
                 nonlocal pairs
                 pairs += len(local)*len(center_local)
-                return original(local, center_local, relative, half)
-            def observe_transform(c, R, centers, rotations):
+                return original(local, center_local, relative, half, *args, **kwargs)
+            def observe_transform(c, R, centers, rotations, **kwargs):
                 nonlocal transforms
                 transforms += len(centers)
-                return original_transform(c, R, centers, rotations)
+                return original_transform(c, R, centers, rotations, **kwargs)
             with (patch.object(metrics, "_local_box_residual", side_effect=observe),
                   patch.object(metrics, "_local_transform", side_effect=observe_transform)):
                 hit, mean = metrics._surface_direction(
@@ -1007,9 +1087,9 @@ class TestSurfaceMetrics(unittest.TestCase):
         original = metrics._surface_distances
         pairs = [0,0]
         def observe(mode):
-            def call(local,c,r,h):
+            def call(local,c,r,h,*args,**kwargs):
                 pairs[mode] += len(local)*len(h)
-                return original(local,c,r,h)
+                return original(local,c,r,h,*args,**kwargs)
             return call
         with (patch.object(metrics,"_SURFACE_TILE_MIN_PAIRS",10**12),
               patch.object(metrics,"_surface_distances",side_effect=observe(0))):
@@ -1028,8 +1108,8 @@ class TestSurfaceMetrics(unittest.TestCase):
         for chunk in (64,128,257):
             search = metrics._SurfaceDistance(sset,0,tset,chunk,None)
             exhaustive = np.full(len(points),np.inf)
-            for c,r,h,_ in search.blocks:
-                np.minimum(exhaustive,original(points,c,r,h).min(axis=1),
+            for c,r,h,_,tail in search.blocks:
+                np.minimum(exhaustive,original(points,c,r,h,tail).min(axis=1),
                            out=exhaustive)
             np.testing.assert_array_equal(search.nearest(points),exhaustive)
         # Directional values retain the existing point chunk/reduction
@@ -1056,10 +1136,10 @@ class TestSurfaceMetrics(unittest.TestCase):
         nearest = np.full(len(local),1.)
         original = metrics._surface_distances
         pairs = 0
-        def observe(p,c,r,h):
+        def observe(p,c,r,h,*args,**kwargs):
             nonlocal pairs
             pairs += len(p)*len(h)
-            return original(p,c,r,h)
+            return original(p,c,r,h,*args,**kwargs)
         with (np.errstate(over="raise",invalid="raise",under="ignore"),
               patch.object(metrics,"_surface_distances",side_effect=observe)):
             actual = metrics._surface_block_minimum(
@@ -1094,10 +1174,10 @@ class TestSurfaceMetrics(unittest.TestCase):
                            [.25, 0., 0.], [.75, 0., 0.]])
         original = metrics._local_box_residual
         pairs = 0
-        def observe(local, center_local, relative, half):
+        def observe(local, center_local, relative, half, *args, **kwargs):
             nonlocal pairs
             pairs += len(local)*len(center_local)
-            return original(local, center_local, relative, half)
+            return original(local, center_local, relative, half, *args, **kwargs)
         with patch.object(metrics, "_local_box_residual", side_effect=observe):
             search = metrics._SurfaceDistance(source, 0, target, 2, None)
             np.testing.assert_array_equal(search.nearest(points), [0., 0., .125, .125])
@@ -1281,6 +1361,40 @@ class TestSurfaceMetrics(unittest.TestCase):
 
 
 class TestVolumeMetrics(unittest.TestCase):
+    def test_center_projection_residual_reaches_material_first_cover(self):
+        from fractions import Fraction
+
+        # Narrow board just outside a wide board's face. All actual
+        # source samples have positive gap, but their rounded center
+        # difference equals the wide board half extent in EC-121.
+        for sign in (-1., 1.):
+            tiny = 2.**-58
+            pred_board = board((sign, 0., 0.), (tiny/2, 1., .25))
+            ref_board = board((-sign*tiny, 0., 0.), (2., 1., .25))
+            cfg = rules(surface_grid_size=1, surface_tolerance_ratio=2.**-65,
+                        volume_iou=True, volume_samples_per_plate=513)
+            # Independent PCG64 draws, exact membership of the stored
+            # local samples and centers; no rounded world coordinates.
+            rng = np.random.Generator(np.random.PCG64(
+                derive_seed(cfg["seed"], "eval_integral")))
+            count = cfg["volume_samples_per_plate"]
+            for source, target in ((pred_board, ref_board), (ref_board, pred_board)):
+                samples = (rng.random((count, 3))-.5) * np.array(source[1])
+                for sample in samples:
+                    x = Fraction(float(source[0][0])) + Fraction(float(sample[0]))
+                    dx = x-Fraction(float(target[0][0]))
+                    self.assertGreater(abs(dx), Fraction(float(target[1][0]))/2)
+            for chunks in (GeometryChunks(7, 1, 2), GeometryChunks(1024, 64, 64)):
+                actual = evaluate_geometry(geometry(pred_board), geometry(ref_board),
+                                           cfg, chunks=chunks)
+                self.assertEqual(actual["volume_iou"], 0.)
+                self.assertEqual(actual["Q"], 0.)
+            # Exact coincident boards must still yield complete
+            # material coverage in the original ordered integral.
+            same = evaluate_geometry(geometry(pred_board), geometry(pred_board),
+                                     cfg, chunks=SMALL)
+            self.assertEqual(same["volume_iou"], 1.)
+
     def test_center_subtraction_tails_preserve_disjoint_material(self):
         from fractions import Fraction
         from rgformer import metrics
@@ -1569,9 +1683,9 @@ class TestVolumeMetrics(unittest.TestCase):
         repeated = metrics._PlateSet.read(geometry(a, a, a))
         sizes_seen = []
         apply_transform = metrics._local_box_residual
-        def observe(local, center_local, relative, half):
+        def observe(local, center_local, relative, half, *args, **kwargs):
             sizes_seen.append((len(local), len(center_local)))
-            return apply_transform(local, center_local, relative, half)
+            return apply_transform(local, center_local, relative, half, *args, **kwargs)
         with patch("rgformer.metrics._local_box_residual", side_effect=observe):
             iou = metrics._volume_integral(
                 repeated, repeated, samples=23, seed=183,
@@ -1655,12 +1769,12 @@ class TestVolumeMetrics(unittest.TestCase):
         pairs, setups = [], []
         apply_transform = metrics._local_box_residual
         local_transform = metrics._local_transform
-        def observe(local, center_local, relative, half):
+        def observe(local, center_local, relative, half, *args, **kwargs):
             pairs.append(len(local) * len(center_local))
-            return apply_transform(local, center_local, relative, half)
-        def setup(source_center, source_rotation, center, rotation):
+            return apply_transform(local, center_local, relative, half, *args, **kwargs)
+        def setup(source_center, source_rotation, center, rotation, **kwargs):
             setups.append(len(center))
-            return local_transform(source_center, source_rotation, center, rotation)
+            return local_transform(source_center, source_rotation, center, rotation, **kwargs)
         with (patch("rgformer.metrics._local_box_residual", side_effect=observe),
               patch("rgformer.metrics._local_transform", side_effect=setup)):
             actual = metrics._volume_integral(

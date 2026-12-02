@@ -332,7 +332,7 @@ def _reference_diameter(ref: _PlateSet, chunk: int, cancelled=None) -> float:
     return diameter
 
 
-def _restore_dot_tails(ordinary, left, right, *, addends=None):
+def _restore_dot_tails(ordinary, left, right, *, addends=None, include_unmixed=None):
     """Recover small finite dots of stored float64 operands.
 
     Inputs are compact candidate arrays: one value and two equal-width
@@ -350,6 +350,10 @@ def _restore_dot_tails(ordinary, left, right, *, addends=None):
         has_negative |= (addends < 0.).any(axis=1)
         has_positive |= (addends > 0.).any(axis=1)
     mixed = has_negative & has_positive
+    if include_unmixed is not None:
+        # A supplied center residual can be the only surviving term,
+        # even when the original stored high terms were all zero.
+        mixed |= include_unmixed & (has_negative | has_positive)
     if not mixed.any():
         return ordinary
     indices = np.flatnonzero(mixed)
@@ -502,11 +506,61 @@ def _center_projection(delta, rotation, *, centers=None):
     return ordinary
 
 
-def _local_transform(source_center, source_rotation, center, rotation):
-    """Source-to-target transform shared by surface and material evaluation."""
-    center_local = _center_projection(source_center - center, rotation,
+def _center_projection_tail(source, target, delta, rotation, projected):
+    """One residual word of the stored center difference and its projection.
+
+    Keep the existing projected high word (including EC-121 recovery).
+    Compute the residual of that high word, not a separately rounded
+    projection of the subtraction tail. A single signed unit coefficient
+    needs only the subtraction tail; other axes use the same compensated
+    product reduction as the center projection. Work is per target block,
+    independent of the number of sampled points.
+    """
+    neg_target = -target
+    source_major = np.abs(source) >= np.abs(neg_target)
+    major = np.where(source_major, source, neg_target)
+    minor = np.where(source_major, neg_target, source)
+    low = minor - (delta - major)
+    coeff = rotation.transpose(0, 2, 1)
+    nonzero = coeff != 0.
+    unit = ((nonzero.sum(axis=-1) == 1)
+            & (np.abs(coeff).max(axis=-1) == 1.))
+    tail = np.zeros_like(projected)
+    rows, axes = np.nonzero(unit)
+    if len(rows):
+        component = np.argmax(np.abs(coeff[rows, axes]), axis=1)
+        tail[rows, axes] = low[rows, component] * coeff[rows, axes, component]
+    # A zero center difference is exactly zero for every target axis.
+    # For other non-unit axes include both difference words and subtract
+    # the actual stored high projection in one compensated reduction.
+    rows, axes = np.nonzero(~unit & ((delta != 0.) | (low != 0.)).any(axis=1)[:, None])
+    if len(rows):
+        r = coeff[rows, axes]
+        tail[rows, axes] = _restore_dot_tails(
+            tail[rows, axes],
+            np.concatenate((delta[rows], low[rows]), axis=1),
+            np.concatenate((r, r), axis=1),
+            addends=-projected[rows, axes, None],
+            include_unmixed=projected[rows, axes] == 0.)
+    return tail
+
+
+def _local_transform(source_center, source_rotation, center, rotation, *,
+                     with_tails=False):
+    """Source-to-target transform shared by surface and material evaluation.
+
+    Scoring requests the center residual word; ordinary coordinate-only
+    callers retain the original two-array interface and rounded values.
+    """
+    delta = source_center - center
+    center_local = _center_projection(delta, rotation,
                                       centers=(source_center, center))
     relative = _relative_frame(source_rotation, rotation)
+    if with_tails:
+        _finite(center_local, "local center displacement")
+        tail = _center_projection_tail(
+            source_center, center, delta, rotation, center_local)
+        return center_local, relative, tail
     return center_local, relative
 
 
@@ -528,7 +582,7 @@ def _local_coordinates(source_center, local, source_rotation, center, rotation):
         local, *_local_transform(source_center, source_rotation, center, rotation))
 
 
-def _local_abs_lower(center_local, relative, source_half):
+def _local_abs_lower(center_local, relative, source_half, center_tail=None):
     """Conservative lower bounds on |q| for |p_i| <= source_half_i.
 
     Outward-round each nonnegative product and addition, including all
@@ -548,11 +602,18 @@ def _local_abs_lower(center_local, relative, source_half):
             np.maximum(add_up(add_up(a, b), c), add_up(add_up(a, c), b)),
             add_up(add_up(b, c), a))
         lower = np.nextafter(np.abs(center_local) - reach, -np.inf)
+        if center_tail is not None:
+            # Enclose the high-only and high+tail narrow phases. The
+            # rounded center residual is never grounds for a rejection.
+            lower = np.where(center_tail != 0.,
+                             np.nextafter(lower - np.abs(center_tail), -np.inf),
+                             lower)
     certain = np.isfinite(reach).all(axis=1) & np.isfinite(lower).all(axis=1)
     return lower, certain
 
 
-def _restore_local_residuals(local, center_local, relative, half, q, residual):
+def _restore_local_residuals(local, center_local, relative, half, q, residual,
+                             center_tail=None):
     """Repair signed cancellation in the actual point/box narrow phase.
 
     The source-local projection may lose product or sum tails *before*
@@ -566,8 +627,10 @@ def _restore_local_residuals(local, center_local, relative, half, q, residual):
     Work stays within the existing point/target block; use per-axis
     screening and compact, bounded groups of candidates. An exact
     shared/axis-aligned projection (at most one nonzero unit product)
-    needs no extra compensation: EC-117 already preserves its addition
-    tail at a face, and near-zero subtraction of stored values is exact.
+    needs no extra compensation unless the center has a residual word:
+    EC-117 already preserves its addition tail at a face. EC-122 includes
+    that center word even for unit/zero point projections, so a rounded
+    center coordinate cannot manufacture contact.
     """
     if not len(local) or not len(center_local):
         return
@@ -581,6 +644,8 @@ def _restore_local_residuals(local, center_local, relative, half, q, residual):
         effective = coeff[:, used]
         nontrivial = ((np.count_nonzero(effective, axis=1) > 1)
                       | ((effective != 0.) & (np.abs(effective) != 1.)).any(axis=1))
+        if center_tail is not None:
+            nontrivial |= center_tail[:, axis] != 0.
         targets = np.flatnonzero(nontrivial)
         if not len(targets):
             continue
@@ -597,6 +662,12 @@ def _restore_local_residuals(local, center_local, relative, half, q, residual):
             if face_axis:
                 np.maximum(scale, half[targets, axis][None, :], out=scale)
             scale *= eps
+            if center_tail is not None:
+                # A center dot outside the original near-zero band can
+                # still have a residual larger than eps * its high word.
+                # Screen by that actual word as well, never by a contact
+                # tolerance. Any sign-changing correction must be read.
+                scale += np.abs(center_tail[targets, axis])[None, :]
         rows, cols = np.nonzero(np.abs(dest[:, targets]) <= scale)
         del scale
         for first in range(0, len(rows), 4096):
@@ -605,24 +676,28 @@ def _restore_local_residuals(local, center_local, relative, half, q, residual):
             left, right = local[point], coeff[target]
             shift = center_local[target, axis]
             ordinary = dest[point, target]
+            tail = (center_tail[target, axis] if center_tail is not None
+                    else np.zeros_like(shift))
             active = (left != 0.) & (right != 0.)
             complex_dot = (active.sum(axis=1) > 1) | (
                 active & (np.abs(right) != 1.)).any(axis=1)
+            complex_dot |= tail != 0.
             with np.errstate(over="ignore", under="ignore", invalid="ignore"):
                 magnitude = np.maximum((np.abs(left) * np.abs(right)).max(axis=1),
-                                       np.abs(shift))
+                                       np.maximum(np.abs(shift), np.abs(tail)))
                 if face_axis:
                     magnitude = np.maximum(magnitude, half[target, axis])
                 keep = (complex_dot & np.isfinite(magnitude)
-                        & (np.abs(ordinary) <= magnitude * eps))
+                        & (np.abs(ordinary) <= magnitude * eps + np.abs(tail)))
             if not keep.any():
                 continue
             point, target = point[keep], target[keep]
-            left, right, shift = left[keep], right[keep], shift[keep]
+            left, right, shift, tail = left[keep], right[keep], shift[keep], tail[keep]
             ordinary = ordinary[keep]
             if not face_axis:
                 dest[point, target] = _restore_dot_tails(
-                    ordinary, left, right, addends=shift[:, None])
+                    ordinary, left, right, addends=np.column_stack((shift, tail)),
+                    include_unmixed=tail != 0.)
                 continue
 
             # |q| - half = max(q - half, -q - half). Normally the
@@ -634,19 +709,23 @@ def _restore_local_residuals(local, center_local, relative, half, q, residual):
             side = np.where(q[point, target, axis] < 0., -1., 1.)
             signed_right = right * side[:, None]
             signed_shift = shift * side
+            signed_tail = tail * side
             restored = _restore_dot_tails(
                 ordinary.copy(), left, signed_right,
-                addends=np.column_stack((signed_shift, -face)))
+                addends=np.column_stack((signed_shift, signed_tail, -face)),
+                include_unmixed=tail != 0.)
             crossed = restored < -face
             if crossed.any():
                 other = _restore_dot_tails(
                     ordinary[crossed].copy(), left[crossed], -signed_right[crossed],
-                    addends=np.column_stack((-signed_shift[crossed], -face[crossed])))
+                    addends=np.column_stack((-signed_shift[crossed],
+                                             -signed_tail[crossed], -face[crossed])),
+                    include_unmixed=tail[crossed] != 0.)
                 restored[crossed] = np.maximum(restored[crossed], other)
             dest[point, target] = restored
 
 
-def _local_box_residual(local, center_local, relative, half):
+def _local_box_residual(local, center_local, relative, half, center_tail=None):
     """Local signed box residuals, preserving the final addition's boundary tail.
 
     A target face is inclusive, but a rounded coordinate equal to a face
@@ -682,14 +761,15 @@ def _local_box_residual(local, center_local, relative, half):
         # At a zero face a finite sum rounded to zero is exact in IEEE
         # float64 with gradual underflow; the recovered low word is zero.
         residual[point, target, axis] = np.where(high < 0., -low, low)
-    _restore_local_residuals(local, center_local, relative, half, q, residual)
+    _restore_local_residuals(local, center_local, relative, half, q, residual,
+                             center_tail)
     box[...] = residual
     return q
 
 
-def _surface_distances(local, center_local, relative, half):
+def _surface_distances(local, center_local, relative, half, center_tail=None):
     """Finite-rectangle narrow phase, including rounded face contacts."""
-    q = _local_box_residual(local, center_local, relative, half)
+    q = _local_box_residual(local, center_local, relative, half, center_tail)
     np.maximum(q[..., :2], 0., out=q[..., :2])
     return _finite(_norm3(q), "finite rectangle distance")
 
@@ -701,7 +781,7 @@ _SURFACE_TILE_POINTS = 32
 _SURFACE_TILE_MIN_PAIRS = 8192
 
 
-def _surface_tile_lower(local, center_local, relative, half):
+def _surface_tile_lower(local, center_local, relative, half, center_tail=None):
     """Conservative bounds for a source-local *midplane* point tile.
 
     The caller supplies z=0. Bound the two actual products and their
@@ -721,6 +801,11 @@ def _surface_tile_lower(local, center_local, relative, half):
         upper = np.nextafter(high[:, 0] + high[:, 1], np.inf)
         lower = np.nextafter(lower + center_local, -np.inf)
         upper = np.nextafter(upper + center_local, np.inf)
+        if center_tail is not None:
+            lower = np.where(center_tail < 0.,
+                             np.nextafter(lower + center_tail, -np.inf), lower)
+            upper = np.where(center_tail > 0.,
+                             np.nextafter(upper + center_tail, np.inf), upper)
         # If the actual coordinate or norm could overflow, retain the
         # original full tile computation rather than mask an error with
         # a newly chosen seed or pruning decision.
@@ -741,7 +826,8 @@ def _surface_tile_lower(local, center_local, relative, half):
         return np.nextafter(bound, 0.)
 
 
-def _surface_block_minimum(local, nearest, center_local, relative, half, cancelled):
+def _surface_block_minimum(local, nearest, center_local, relative, half, cancelled,
+                           center_tail=None):
     """Update exact minima for one already screened target block.
 
     For broad source surfaces and many small target rectangles, use
@@ -750,6 +836,9 @@ def _surface_block_minimum(local, nearest, center_local, relative, half, cancell
     every target still capable of improving any unresolved point.
     Only search order/work changes, never sample order or distance math.
     """
+    def tail_at(index):
+        return None if center_tail is None else center_tail[index]
+
     # This heuristic controls work, not correctness. Small target
     # extents relative to the local sample spread are where an entire
     # source-board bound is most likely to be overly loose.
@@ -758,7 +847,7 @@ def _surface_block_minimum(local, nearest, center_local, relative, half, cancell
             or len(half) < 32
             or np.any(local[:, 2] != 0.)):
         return np.minimum(nearest, _surface_distances(
-            local, center_local, relative, half).min(axis=1), out=nearest)
+            local, center_local, relative, half, center_tail).min(axis=1), out=nearest)
     with np.errstate(over="ignore", invalid="ignore", under="ignore"):
         span = local[:, :2].max(axis=0) - local[:, :2].min(axis=0)
         # Compare in half units to avoid scaling up large finite extents.
@@ -767,7 +856,7 @@ def _surface_block_minimum(local, nearest, center_local, relative, half, cancell
                   >= len(half) // 2)
     if not useful:
         return np.minimum(nearest, _surface_distances(
-            local, center_local, relative, half).min(axis=1), out=nearest)
+            local, center_local, relative, half, center_tail).min(axis=1), out=nearest)
 
     order = np.argsort(local[:, int(np.argmax(span))], kind="stable")
     result = nearest
@@ -776,11 +865,11 @@ def _surface_block_minimum(local, nearest, center_local, relative, half, cancell
         ids = order[start:start + _SURFACE_TILE_POINTS]
         points = local[ids]
         current = result[ids]
-        lower = _surface_tile_lower(points, center_local, relative, half)
+        lower = _surface_tile_lower(points, center_local, relative, half, center_tail)
         if lower is None:
             # Uncertain arithmetic must not change the error contract.
             result[ids] = np.minimum(current, _surface_distances(
-                points, center_local, relative, half).min(axis=1))
+                points, center_local, relative, half, center_tail).min(axis=1))
             continue
         keep = lower <= current.max()
         if not keep.any():
@@ -788,7 +877,7 @@ def _surface_block_minimum(local, nearest, center_local, relative, half, cancell
         seed = int(np.argmin(lower))
         sl = slice(seed, seed+1)
         np.minimum(current, _surface_distances(
-            points, center_local[sl], relative[sl], half[sl])[:, 0], out=current)
+            points, center_local[sl], relative[sl], half[sl], tail_at(sl))[:, 0], out=current)
         _check_cancelled(cancelled)
         active = current > 0.
         if active.any():
@@ -796,7 +885,7 @@ def _surface_block_minimum(local, nearest, center_local, relative, half, cancell
             keep[seed] = False
             if keep.any():
                 distances = _surface_distances(
-                    points[active], center_local[keep], relative[keep], half[keep])
+                    points[active], center_local[keep], relative[keep], half[keep], tail_at(keep))
                 current[active] = np.minimum(current[active], distances.min(axis=1))
         result[ids] = current
     return result
@@ -824,9 +913,9 @@ class _SurfaceDistance:
         for first in range(0, target_count, plate_chunk):
             _check_cancelled(cancelled)
             sl = slice(first, first + plate_chunk)
-            center_local, relative = _local_transform(
+            center_local, relative, center_tail = _local_transform(
                 source.center[i], source.rotation[i],
-                target.center[sl], target.rotation[sl])
+                target.center[sl], target.rotation[sl], with_tails=True)
             _finite(center_local, "local center displacement")
             _finite(relative, "relative rotation")
             half = target.extent[sl] * 0.5
@@ -835,7 +924,7 @@ class _SurfaceDistance:
                 lower = np.zeros(1, dtype=np.float64)
             else:
                 local_lower, certain = _local_abs_lower(
-                    center_local, relative, source_half)
+                    center_local, relative, source_half, center_tail)
                 # Each coordinate residual is a lower bound on the
                 # Euclidean distance. Clamp the in-plane lower bounds
                 # before subtracting half extents to avoid spurious
@@ -854,22 +943,22 @@ class _SurfaceDistance:
             if lower[j] < best_lower:
                 best_lower = float(lower[j])
                 self.seed = len(self.blocks), j
-            self.blocks.append((center_local, relative, half, lower))
+            self.blocks.append((center_local, relative, half, lower, center_tail))
         if self.seed is None:
             raise GeometryEvaluationError("target midplanes must be nonempty")
 
     def nearest(self, local):
         _check_cancelled(self.cancelled)
         block_index, j = self.seed
-        center_local, relative, half, _ = self.blocks[block_index]
+        center_local, relative, half, _, center_tail = self.blocks[block_index]
         sl = slice(j, j + 1)
         nearest = _surface_distances(
-            local, center_local[sl], relative[sl], half[sl])[:, 0]
+            local, center_local[sl], relative[sl], half[sl], center_tail[sl])[:, 0]
         # In the common single-target case the seed is the entire set.
         if len(self.blocks) == 1 and len(half) == 1:
             _check_cancelled(self.cancelled)
             return nearest
-        for i, (center_local, relative, half, lower) in enumerate(self.blocks):
+        for i, (center_local, relative, half, lower, center_tail) in enumerate(self.blocks):
             _check_cancelled(self.cancelled)
             active = nearest > 0.0
             if not active.any():
@@ -881,15 +970,16 @@ class _SurfaceDistance:
             if not keep.any():
                 continue
             if not keep.all():
-                center_local, relative, half = (
-                    center_local[keep], relative[keep], half[keep])
+                center_local, relative, half, center_tail = (
+                    center_local[keep], relative[keep], half[keep], center_tail[keep])
             if active.all():
                 nearest = _surface_block_minimum(
-                    local, nearest, center_local, relative, half, self.cancelled)
+                    local, nearest, center_local, relative, half, self.cancelled,
+                    center_tail)
             else:
                 nearest[active] = _surface_block_minimum(
                     local[active], nearest[active], center_local, relative, half,
-                    self.cancelled)
+                    self.cancelled, center_tail)
         return nearest
 
 
@@ -939,16 +1029,16 @@ def _material_block(source_center, source_rotation, source_half,
     rotation comparison or change to the narrow-phase test. Reuse the
     same transform coefficients after candidate compaction.
     """
-    center_local, relative = _local_transform(
-        source_center, source_rotation, center, rotation)
+    center_local, relative, center_tail = _local_transform(
+        source_center, source_rotation, center, rotation, with_tails=True)
     _finite(center_local, "local center displacement")
     _finite(relative, "relative rotation")
-    lower, certain = _local_abs_lower(center_local, relative, source_half)
+    lower, certain = _local_abs_lower(center_local, relative, source_half, center_tail)
     separated = certain & (lower > half).any(axis=1)
     keep = ~separated
     if keep.all():
-        return center_local, relative, half
-    return center_local[keep], relative[keep], half[keep]
+        return center_local, relative, half, center_tail
+    return center_local[keep], relative[keep], half[keep], center_tail[keep]
 
 
 class _MaterialMembership:
@@ -986,10 +1076,10 @@ class _MaterialMembership:
                     self.center[first:end], self.rotation[first:end],
                     self.half[first:end])
                 self.blocks[key] = block
-            center_local, relative, half = block
+            center_local, relative, half, center_tail = block
             if not len(half):
                 continue
-            residual = _local_box_residual(remaining, center_local, relative, half)
+            residual = _local_box_residual(remaining, center_local, relative, half, center_tail)
             hit = (residual <= 0.).all(axis=-1).any(axis=1)
             # Preserve EC-32 point short-circuit: solved points never
             # enter later blocks, and disjoint blocks need no point copy.

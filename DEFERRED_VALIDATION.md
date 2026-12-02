@@ -723,3 +723,9 @@ py -3.11 diagnose.py infer --checkpoint model.pt --input scan.txt --timeout-seco
 - 当前 Linux CPU 新增2项通过，相关64项（63通过、1 CUDA跳过、0失败/错误）。目标 Windows/Python3.11/NumPy 执行 `py -3.11 -m unittest -v tests.geometry_metrics tests.fixed_evaluation`，重点核对 `TestSurfaceMetrics.test_center_subtraction_tails_preserve_normal_gap` 和 `TestVolumeMetrics.test_center_subtraction_tails_preserve_disjoint_material`，涵盖原中心差 FastTwoSum 低字、两种减法幅值顺序、正负号、共享轴、共同平移、实际乘积尾字、宽指数、完整中面与 PCG64 材料首覆盖；统一 `test_core` 及原保守筛选/取消回归。
 - DESIGN §7.1–7.3：共享 `_local_transform` 仅在原中心投影近抵消候选内从实际存储源/目标中心恢复相减低字；复用尾数 TwoProduct 与 fsum，原高/低中心差的最多六项乘积联合求和。保留普通中心投影、零尾字原路径和 EC-117–120。此轮不保留投影输出的第二个字至后续局部采样/盒面，不修复非候选、不可表示中心差及所有超宽指数/次正规舍入问题。
 - 实际正式尺度分布下测候选密度、目标块小型临时数组、CPU RSS 和完整评价时间；未测本轮性能，不承诺加速。全量 test_core、目标 CUDA BF16、真实工业学习/正常 EOS、默认容量、真实 TensorBoard/第三方 PLY、EC-113 未完成联合回归和原有效待验保持。按 README §7 / DESIGN §11.2 集中执行，不要求用户本轮验证。
+
+## EC-122 · CPU float64 中心投影残差字贯通中面与材料窄相位
+
+- 当前 Linux CPU 新增2项通过，直接相关66项（65通过、1 CUDA跳过、0失败/错误）。目标 Windows/Python3.11/NumPy 执行 `py -3.11 -m unittest -v tests.geometry_metrics tests.fixed_evaluation`，重点核对 `TestSurfaceMetrics.test_center_projection_residual_reaches_surface_narrow_phase`、`TestVolumeMetrics.test_center_projection_residual_reaches_material_first_cover`。覆盖符号/共享轴置换、实际中心乘积低字、宽尺度、板级和 tile 筛选、点/板块、PCG64首覆盖、原取消及固定评价恢复；统一重跑 `test_core`。
+- DESIGN §7.1–7.3：保留原中心投影高字和一个残差字，评分近残差候选统一处理原中心两字与局部乘积/盒面，候选筛选区间保守扩大。不改阈值或几何积分。非候选、不可表示中心差、超宽指数/次正规、已舍入相对旋转及采样点的数值边界仍在，不保证全域正确舍入。
+- 实际旋转板分布及正式积分规则下评估每目标额外24字节缓存、非单位轴的补偿归约、候选密度、CPU RSS、整体评价和正式训练时延。本轮无性能基准。目标 CUDA BF16、真实工业学习与正常 EOS、默认容量、TensorBoard/第三方 PLY、EC-113 未完成联合回归及全部既有待验继续保留，按 README §7 / DESIGN §11.2 集中实测。无需用户现在逐轮验证。
