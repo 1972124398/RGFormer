@@ -1,4 +1,33 @@
-# RGFormer 施工证据 · v4.1.199 / EC-199
+# RGFormer 施工证据 · v4.1.200 / EC-200
+
+## EC-200 · 默认精确 GELU 驻点附近的稳定解析反向
+
+**状态：** 本轮生产源码整改完成，目标环境和未完成回归集中验收。输入 v4.1.199 / Git `6967a429bc045eec9df66eef440d08f1e617aa9f`；输入 ZIP SHA256 `24c325283695e0d34ecc42c3fee96bd52b84a277e888ce49c8918245c52624d7`。
+
+### 缺陷与生产实现
+
+依据 DESIGN §9.1（默认 GELU）/ §8.3 精度契约，EC-200 修复共享默认精确 GELU 反向在负半轴驻点附近的严重相消。原 erfcx 形式在最接近真根的存储 FP32 输入 −0.7517915368080139、单位上游时返回 −8.986290822576848e−8，独立 FP64 解析参考为 −5.227312166455889e−9，本轮恢复为 −5.227312360744918e−9。以真根 r≈−0.75179152469356445746 的 FP32 高字和残差低字计算 d=(x−r_hi)−r_lo，在 |x−r_hi|≤1/32 的局部区间以 6 阶 Horner 多项式评价同一解析导数 Φ(x)+xφ(x)，系数为该导数在 r 处的 1 至 6 阶导数除以阶乘。局部首减法满足 Sterbenz，避免两个 O(1) 项近抵消和把真根错误替换成单一 FP32 字。不活动 lane 先隔离，保留 native 精确 GELU 前向、普通 erfcx/负尾 VJP、真实非有限语义、FP32/BF16 存储边界和 live 混合高阶求导；无 FP64 设备计算、参数、持久状态、配置、训练目标或模型接口变更。作用于真实默认 MLP、因果卷积及其它使用 shared learned_gelu 的生产路径。
+
+- `rgformer/components.py`：新增 `_gelu_stationary_slope`，只在真实负驻点附近替换原斜率计算；保留原 forward、普通与负尾分支。
+- `tests/geometry_convolution.py`：新增两项真实功能专项，覆盖驻点两侧相邻存储字、切换边界、非连续、正负大上游、FP32/BF16、混合高阶和真实默认 MLP 学习梯度。
+
+### 实际验证
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu；新增2项真实专项及5项直接相关回归同次全部通过（7项，0.849秒，0失败、0错误、0跳过，退出码0）。扩展28项回归运行超过40秒工具时限，未计为通过；本轮不逐项追加大规模验证。解释器出现与项目无关的 spreadsheet runtime warmup 警告，未影响已完成测试及退出码。CUDA 不可用。
+
+实际同次运行的定向回归入口：
+
+- `tests.geometry_convolution.TestComponents.test_learned_gelu_stationary_slope_and_mixed_derivatives`
+- `tests.geometry_convolution.TestComponents.test_default_mlp_gelu_stationary_gradient_checkpoint_and_padding`
+- `tests.geometry_convolution.TestComponents.test_learned_gelu_range_and_dtype`
+- `tests.geometry_convolution.TestComponents.test_learned_gelu_higher_derivatives_and_nonfinite`
+- `tests.geometry_convolution.TestComponents.test_default_mlp_gelu_tail_checkpoint_and_padding`
+- `tests.incremental_decoder.TestDecoderMath.test_causal_gelu_preserves_gradient_through_cached_input`
+- `tests.incremental_decoder.TestDecoderMath.test_incremental_causal_stack_matches_full_and_gradients`
+
+### 适用边界与后续验收
+
+局部多项式是同一 GELU 解析斜率的有限精度评价，不承诺全域正确舍入、所有次正规最终乘积或任意阶高阶导数精确。BF16 在实际已存储输入和上游处求值，不恢复先前投影丢失的信息。向量化局部判断与 Horner 会增加反向临时张量和运算，不新增设备主机同步、整数搜索或持久缓存；实际目标 GPU 工作区、吞吐和 FTZ/BF16 行为待实测。其余全量 test_core/CLI、真实 TensorBoard、第三方 PLY、真实工业学习、正常 EOS/P5及 EC-01 至 EC-199 全部历史有效待验统一保留。
 
 ## EC-199 · 共享 FP32 独立总体标准差 VJP 的精确一次舍入
 

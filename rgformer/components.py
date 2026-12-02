@@ -263,6 +263,36 @@ class _LearnedSiLUActivation(nn.Module):
         return learned_silu(x)
 
 
+def _gelu_stationary_slope(x: torch.Tensor, ordinary: torch.Tensor):
+    """Evaluate the exact-GELU slope near its negative stationary point.
+
+    Phi(x) + x*phi(x) has a unique finite zero r near -0.75179.
+    Subtracting the two O(1) terms (even via erfcx) loses most of the
+    slope there. Use a local Taylor expansion of that same analytic
+    slope, with r split into a nearest FP32 word and its residual.
+    The first subtraction is exact by Sterbenz; the low word keeps the
+    nonzero slope of the FP32 input nearest the mathematical root.
+
+    Coefficients are derivatives of Phi(x)+x*phi(x) at r divided by
+    k!, k=1..6. Within 1/32 of r the omitted terms are below FP32
+    relative precision for the slope. This is a differentiable local
+    evaluation, not a new activation or a straight-through derivative.
+    """
+    root_hi = -0.7517915368080139
+    root_lo = 1.211444945855772e-8
+    offset = x - root_hi
+    near = offset.abs() <= 0.03125
+    # Inactive lanes must not evaluate a polynomial on huge/Inf/NaN
+    # inputs: even a masked infinity can contaminate higher derivatives.
+    d = torch.where(near, offset, 0.0) - root_lo
+    polynomial = (0.4314939923140469 + d * (
+        0.3882849829905520 + d * (
+            -0.01819967639867109 + d * (
+                -0.1140082332972217 + d * (
+                    -0.01477152214824434 + d * 0.01942167983818907)))))
+    return torch.where(near, d * polynomial, ordinary)
+
+
 class _LearnedGELU(torch.autograd.Function):
     """Exact GELU forward, with a stable input-based analytic VJP."""
 
@@ -291,6 +321,7 @@ class _LearnedGELU(torch.autograd.Function):
                           - m * (1.0 / math.sqrt(2.0 * math.pi))) * f
             negative_slope = ((polynomial * f) * f) * f
             slope = torch.where(positive, 1.0 - negative_slope, negative_slope)
+            slope = _gelu_stationary_slope(x, slope)
             normal = g * slope
 
             # In the negative tail the full slope may be subnormal or

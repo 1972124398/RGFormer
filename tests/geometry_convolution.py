@@ -6722,6 +6722,118 @@ class TestComponents(unittest.TestCase):
         pdf = torch.exp(-.5 * x.square()) / math.sqrt(2. * math.pi)
         return g * (cdf + x * pdf)
 
+    def test_learned_gelu_stationary_slope_and_mixed_derivatives(self):
+        # The closest FP32 input to the exact stationary point still has
+        # a nonzero derivative. Include both sides and the Taylor switch.
+        root_word = torch.tensor(-0.7517915368080139).view(torch.int32).item()
+        close = torch.arange(root_word - 32, root_word + 33,
+                             dtype=torch.int32).view(torch.float32)
+        local = torch.linspace(-0.03125, 0.03125, 65) + close[32]
+        edges = torch.stack([
+            torch.nextafter(local[0], torch.tensor(-float("inf"))),
+            torch.nextafter(local[-1], torch.tensor(float("inf"))),
+            torch.tensor(-0.8), torch.tensor(-0.7)])
+        values = torch.cat((close, local, edges))
+        # Use a strided tensor and signed upstreams, including large
+        # finite upstreams for which the relative error becomes material.
+        for dtype in (torch.float32, torch.bfloat16):
+            with self.subTest(dtype=dtype):
+                if dtype == torch.bfloat16:
+                    values_d = torch.linspace(-0.79, -0.71, 41).to(dtype)
+                else:
+                    values_d = values
+                x = torch.stack((values_d, values_d), dim=1).t().requires_grad_()
+                self.assertFalse(x.is_contiguous())
+                g = torch.empty_like(x)
+                g[0] = 2.**100
+                g[1] = -2.**90
+                with torch.autocast("cpu", dtype=torch.bfloat16):
+                    y = learned_gelu(x)
+                torch.testing.assert_close(y, F.gelu(x.detach()), rtol=0, atol=0)
+                got, = torch.autograd.grad(y, x, g)
+                expected = self._gelu_reference(x, g).to(dtype)
+                self.assertTrue((got != 0).all())
+                self.assertTrue((got.sign() == expected.sign()).all())
+                tol = 5e-7 if dtype == torch.float32 else .008
+                # Outside the local interval retain the original erfcx
+                # path and its normal FP32 error, rather than globally
+                # changing the analytic backward.
+                if dtype == torch.float32:
+                    torch.testing.assert_close(got[:, :-4], expected[:, :-4],
+                                               rtol=tol, atol=0)
+                    torch.testing.assert_close(got[:, -4:], expected[:, -4:],
+                                               rtol=2e-5, atol=0)
+                else:
+                    torch.testing.assert_close(got, expected, rtol=tol, atol=0)
+
+        # A differentiable upstream must retain its VJP; derivatives
+        # through the local expansion are not detached numerical patches.
+        x = close[::8].clone().requires_grad_()
+        g = torch.linspace(-2., 3., x.numel(), requires_grad=True)
+        ref = x.detach().double().requires_grad_()
+        ref_g = g.detach().double().requires_grad_()
+        y = learned_gelu(x)
+        z = .5 * ref * torch.special.erfc(-ref / math.sqrt(2.))
+        dx, = torch.autograd.grad(y, x, g, create_graph=True)
+        dz, = torch.autograd.grad(z, ref, ref_g, create_graph=True)
+        torch.testing.assert_close(dx, dz.float(), rtol=5e-7, atol=0)
+        dg, = torch.autograd.grad(dx.sum(), g, retain_graph=True)
+        ref_dg, = torch.autograd.grad(dz.sum(), ref_g, retain_graph=True)
+        torch.testing.assert_close(dg, ref_dg.float(), rtol=5e-7, atol=0)
+        for _ in range(2):
+            dx, = torch.autograd.grad(dx.sum(), x, create_graph=True)
+            dz, = torch.autograd.grad(dz.sum(), ref, create_graph=True)
+            torch.testing.assert_close(dx, dz.float(), rtol=2e-6, atol=2e-7)
+
+    def test_default_mlp_gelu_stationary_gradient_checkpoint_and_padding(self):
+        from torch.utils.checkpoint import checkpoint
+        for bf16 in (False, True):
+            with self.subTest(bf16=bf16):
+                # Real default MLP, not a mocked derivative. Identity
+                # affines expose the slope at actual stored preactivations
+                # to both learning parameters and input features.
+                mlp = MLP(2, [2], 2, dropout=0.0)
+                with torch.no_grad():
+                    mlp.first.weight.copy_(torch.eye(2))
+                    mlp.first.bias.zero_()
+                    mlp.last.weight.copy_(torch.eye(2))
+                    mlp.last.bias.zero_()
+                x = torch.tensor([[[-0.7517915368080139, -0.7517914772033691],
+                                   [float("nan"), float("inf")]],
+                                  [[float("inf"), float("nan")],
+                                   [float("nan"), float("inf")]]],
+                                 requires_grad=True)
+                valid = torch.tensor([[True, False], [False, False]])
+                with torch.no_grad(), torch.autocast(
+                        "cpu", dtype=torch.bfloat16, enabled=bf16):
+                    with patch("rgformer.components.learned_gelu", F.gelu):
+                        native = mlp(x, valid=valid)
+                    stored = mlp.first(x.detach()[0, :1])[0]
+                rng = torch.random.get_rng_state().clone()
+                with torch.autocast("cpu", dtype=torch.bfloat16, enabled=bf16):
+                    y = checkpoint(lambda a: mlp(a, valid=valid), x,
+                                   use_reentrant=False)
+                torch.testing.assert_close(y, native, rtol=0, atol=0)
+                g = torch.zeros_like(y)
+                g[0, 0] = g.new_tensor([2.**100, -2.**90])
+                expected = self._gelu_reference(stored, g[0, 0]).to(y.dtype)
+                y.backward(g)
+                tol = .008 if bf16 else 5e-7
+                torch.testing.assert_close(mlp.first.bias.grad, expected.float(),
+                                           rtol=tol, atol=0)
+                want_weight = (expected[:, None] *
+                               x.detach()[0, 0].to(y.dtype)).float()
+                torch.testing.assert_close(mlp.first.weight.grad, want_weight,
+                                           rtol=tol, atol=0)
+                torch.testing.assert_close(x.grad[0, 0], expected.float(),
+                                           rtol=tol, atol=0)
+                self.assertTrue((expected != 0).all())
+                self.assertEqual(x.grad[~valid].count_nonzero().item(), 0)
+                self.assertTrue(torch.isfinite(x.grad).all())
+                self.assertTrue(all(torch.isfinite(p.grad).all()
+                                    for p in mlp.parameters()))
+                self.assertTrue(torch.equal(torch.random.get_rng_state(), rng))
+
     def test_learned_gelu_range_and_dtype(self):
         for dtype in (torch.float32, torch.bfloat16):
             with self.subTest(dtype=dtype):
