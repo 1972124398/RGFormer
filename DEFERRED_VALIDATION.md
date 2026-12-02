@@ -1,10 +1,10 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.157 / EC-157。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.158 / EC-158。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-本轮仅新增 EC-157 的 CPU 定向及优化器/实际 EMA 回归证据，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
+本轮新增 EC-158 的调度器及完整训练引擎 CPU 回归证据，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -944,3 +944,9 @@ py -3.11 diagnose.py infer --checkpoint model.pt --input scan.txt --timeout-seco
 - [ ] 目标 Windows/Python3.11/CUDA BF16 运行 `tests.training_engine.TestOptimization.test_weight_ema_finite_tile_skips_native_blend_and_inert_write`、`tests.training_engine.TestOptimization.test_weight_ema_inert_packs_and_lagged_frozen_state` 及原真实默认 EMA 多阶段冻结/解冻回归。核对 FP32 位模式、次正规/FTZ、原形状 native NaN/Inf 和符号零、整数分流、跨设备/异精度、非连续视图、独立影子、pack 免写回、完整 tile、实际 warmup 和 cadence。若设备冲刷，记录真实失败阶段，不降精度。
 - [ ] 实测默认及合法扩宽结构的恒值/活跃/例外比例、前置主机读取、候选 nonzero 同步、原生临时张量、实际 pack/转换传输、峰值显存及吞吐。CPU 合成局部对照不等于 CUDA 或整网加速，极端 decay 路径未优化，恒值 pack 仍需打包和比较。
 - [ ] 原 EC-01 至 EC-156 全部有效待验、全量 test_core/training_engine/CLI、真实 TensorBoard/第三方 PLY、Windows/CUDA、真实工业数据、正常 EOS、P5、默认容量按 README §7 / DESIGN §11.2 集中完成，无需本轮逐项操作。
+
+## EC-158 · 阶段余弦退火末端精度与极小学习率范围保护
+
+- [ ] 目标 Windows/Python3.11/CUDA BF16 执行 `python -m unittest -v tests.training_engine`，重点 `test_cosine_schedule_preserves_long_tail_and_tiny_range`、`test_cosine_tail_reaches_native_adamw_group_update`，确认普通及长预算实际 host 调度、原模块倍率、冻结状态、CUDA 原生 AdamW 对非零 LR 的实际参数写入、正常阶段末和实际 FP32/BF16 多阶段训练。CPU 完整模块51项（50通过、1目标CUDA BF16跳过）。
+- [ ] 不宣称全域 binary64 正确舍入、任意极小 LR 的设备可表示性或长预算实际训练效果；合成单步测试并非运行10**9次 update。目标设备的实际训练状态、资源和学习按原联合验收安排实测。
+- [ ] EC-01 至 EC-157 所有既有有效待验、完整 test_core/CLI、真实 TensorBoard、第三方 PLY、真实工业数据、正常 EOS、P5、默认容量及历史学习证据保持，按 README §7 / DESIGN §11.2 集中完成。无需用户本轮分散验证。

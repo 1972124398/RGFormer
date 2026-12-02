@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping
+from fractions import Fraction
 
 import torch
 
@@ -18,19 +19,40 @@ def stage_learning_rate(updates: int, update: int, train: dict) -> float:
     """Learning rate used *before* the given 1-based stage optimizer step."""
     if not 1 <= update <= updates:
         raise ValueError("stage update must be in [1, updates]")
-    maximum = train["optimizer"]["lr"]
+    maximum = float(train["optimizer"]["lr"])
     if updates == 1:
-        return float(maximum)
+        return maximum
     schedule = train["scheduler"]
-    minimum = maximum * schedule["min_lr_ratio"]
+    ratio = float(schedule["min_lr_ratio"])
     warmup = min(updates - 1, round(updates * schedule["warmup_ratio"]))
     if update <= warmup:
         return maximum * (update / warmup)
     if update == updates:
-        return float(minimum)
-    u = ((update - warmup) / (updates - warmup) if warmup
-         else (update - 1) / (updates - 1))
-    return minimum + 0.5 * (maximum - minimum) * (1.0 + math.cos(math.pi * u))
+        return maximum * ratio
+
+    # The cosine fraction is cos(pi*u/2)**2. Compute its small
+    # complement at the peak and its small value at the floor. In
+    # particular, form the remaining update count *before* division:
+    # neither 1-cos near zero nor 1-u near one preserves the tail of a
+    # long integer budget. Apply the LR scale only at the end; halving
+    # a tiny LR range first can prematurely round it to zero.
+    duration = updates - warmup if warmup else updates - 1
+    elapsed = update - warmup if warmup else update - 1
+    if elapsed == 0 or ratio == 1.0:
+        return maximum
+    if 2 * elapsed == duration:
+        # The exact cosine fraction at the midpoint is 1/2. This is
+        # reached at most once per stage. Use the stored host scalars
+        # as exact rationals here, including a subnormal half-ulp tie.
+        return float(Fraction(maximum) * (1 + Fraction(ratio)) / 2)
+    elif 2 * elapsed < duration:
+        lost = math.sin((math.pi / 2) * (elapsed / duration)) ** 2
+        factor = 1.0 - (1.0 - ratio) * lost
+    else:
+        remaining = duration - elapsed
+        kept = math.sin((math.pi / 2) * (remaining / duration)) ** 2
+        factor = ratio + (1.0 - ratio) * kept
+    return maximum * factor
 
 
 def _fixed_groups(model):

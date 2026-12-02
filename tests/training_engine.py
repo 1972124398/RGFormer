@@ -89,6 +89,115 @@ class TestOptimization(unittest.TestCase):
         with self.assertRaises(ValueError):
             stage_learning_rate(4, 0, train)
 
+    def test_cosine_schedule_preserves_long_tail_and_tiny_range(self):
+        train = smoke_config()["train"]
+        train["optimizer"]["lr"] = .02
+        train["scheduler"].update(warmup_ratio=0., min_lr_ratio=0.)
+        # An independent high-precision Taylor reference of the prescribed
+        # cosine, evaluated from integer progress (not the new half-angle
+        # implementation). The old 1+cos rounded to zero in this region.
+        from decimal import Decimal, localcontext
+
+        def reference(updates, update, warmup, maximum, ratio):
+            with localcontext() as ctx:
+                ctx.prec = 100
+                pi = Decimal("3.14159265358979323846264338327950288419716939937510"
+                             "5820974944592307816406286208998628034825342117068")
+                if updates == 1:
+                    return maximum
+                if update <= warmup:
+                    return float(Fraction(maximum) * update / warmup)
+                if update == updates:
+                    return float(Fraction(maximum) * Fraction(ratio))
+                duration = updates - warmup if warmup else updates - 1
+                elapsed = update - warmup if warmup else update - 1
+                # Evaluate exact midpoint separately, including subnormal
+                # host rounding ties. Otherwise use a convergent cosine series.
+                if 2 * elapsed == duration:
+                    return float(Fraction(maximum) * (1 + Fraction(ratio)) / 2)
+                angle = pi * elapsed / duration
+                term = cosine = Decimal(1)
+                for j in range(1, 90):
+                    term *= -angle * angle / ((2*j-1)*(2*j))
+                    cosine += term
+                low = Decimal.from_float(ratio)
+                return float(Decimal.from_float(maximum)
+                             * (low + (1-low)*(1+cosine)/2))
+
+        for n, warm_ratio, floor in (
+            (10_000, 0., 0.), (10**9, 0., 0.), (10**9, .05, 0.),
+            (2**54+17, .25, 0.), (10**9, 0., 1e-25),
+            (7000, .05, .1), (7000, .05, 1.),
+        ):
+            train["scheduler"].update(warmup_ratio=warm_ratio, min_lr_ratio=floor)
+            w = min(n-1, round(n*warm_ratio))
+            indices = sorted({1, max(1,w), w+1, (w+n)//2,
+                              n-100, n-3, n-2, n-1, n})
+            actual = []
+            for k in indices:
+                with self.subTest(n=n, warmup=w, k=k, floor=floor):
+                    got = stage_learning_rate(n, k, train)
+                    expected = reference(n, k, w, .02, floor)
+                    self.assertTrue(math.isclose(got, expected, rel_tol=2e-14, abs_tol=0.))
+                    actual.append(got)
+            annealing = [v for k,v in zip(indices, actual) if k > w]
+            self.assertTrue(all(a >= b for a,b in zip(annealing, annealing[1:])))
+            if floor == 0.:
+                self.assertGreater(stage_learning_rate(n, n-1, train), 0.)
+                self.assertEqual(stage_learning_rate(n, n, train), 0.)
+
+        # Host-only range case: the old 0.5*(maximum-minimum) could
+        # round away a representable positive scheduled LR.
+        unit = math.ulp(0.)
+        for maximum in (unit, 3*unit, 17*unit):
+            train["optimizer"]["lr"] = maximum
+            for floor in (0., unit, .25, .5, 1.):
+                train["scheduler"].update(warmup_ratio=0., min_lr_ratio=floor)
+                for k in (1, 2, 3, 4, 5):
+                    with self.subTest(maximum=maximum, floor=floor, k=k):
+                        self.assertEqual(stage_learning_rate(5, k, train),
+                                         reference(5, k, 0, maximum, floor))
+
+    def test_cosine_tail_reaches_native_adamw_group_update(self):
+        train = smoke_config()["train"]
+        train["optimizer"].update(lr=.02, grad_clip=1., weight_decay=0.)
+        train["scheduler"].update(warmup_ratio=.05, min_lr_ratio=0.)
+        train["module_lr_multipliers"] = {"stem": 2., "decoder": .25}
+        n = 10**9
+        w = min(n-1, round(n*.05))
+        k = n-1
+        # First nonzero term of the cosine tail is sufficient at this
+        # scale (relative next-term error < 1e-17).
+        expected_lr = .02 * math.pi**2 / (4 * (n-w)**2)
+        for device in ("cpu", "cuda") if torch.cuda.is_available() else ("cpu",):
+            with self.subTest(device=device):
+                model = SixModules().to(device)
+                apply_stage_freeze(model, ["encoder"])
+                with torch.no_grad():
+                    for p in model.parameters():
+                        p.zero_()
+                optimizer = configure_adamw(model, train)
+                for p in model.parameters():
+                    if p.requires_grad:
+                        p.grad = torch.ones_like(p)
+                base_lr = stage_learning_rate(n, k, train)
+                norm, rates = adamw_window_step(
+                    optimizer, sample_count=1, base_lr=base_lr, train=train)
+                self.assertGreater(norm, 0.)
+                self.assertTrue(math.isclose(base_lr, expected_lr, rel_tol=1e-14))
+                for name, module in model.parameter_modules():
+                    p = module.weight
+                    if name == "encoder":
+                        self.assertEqual(p.item(), 0.)
+                        self.assertNotIn(p, optimizer.state)
+                    else:
+                        expected_group = expected_lr * train["module_lr_multipliers"].get(name, 1.)
+                        self.assertTrue(math.isclose(rates[name], expected_group, rel_tol=1e-14))
+                        self.assertLess(p.item(), 0.)
+                        self.assertTrue(math.isclose(-p.item(), expected_group, rel_tol=2e-6))
+                        self.assertEqual(optimizer.state[p]["step"].item(), 1.)
+                self.assertEqual(stage_learning_rate(n, n, train), 0.)
+
     def test_equal_sample_gradients_and_real_adamw(self):
         m = SixModules()
         reference = deepcopy(m)
