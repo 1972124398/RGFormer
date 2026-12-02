@@ -332,12 +332,47 @@ def _reference_diameter(ref: _PlateSet, chunk: int, cancelled=None) -> float:
     return diameter
 
 
+def _exact_dyadic_dot(left, right, addends=None):
+    """Round an exact sum of stored binary64 products and scalar addends once.
+
+    Each finite float is an integer divided by a power of two. Multiply
+    the integer numerators, align the denominator exponents, then sum
+    signed integers before converting the single ratio to float64.
+    This bounded fallback is only for selected compensation candidates:
+    the longest product expansion has six products and three addends.
+    It avoids both physical-word underflow and intermediate fsum overflow.
+    """
+    terms = []
+
+    def parts(value):
+        numerator, denominator = float(value).as_integer_ratio()
+        return numerator, denominator.bit_length() - 1
+
+    for x, y in zip(left, right):
+        if x == 0. or y == 0.:
+            continue
+        xn, xe = parts(x)
+        yn, ye = parts(y)
+        terms.append((xn * yn, xe + ye))
+    if addends is not None:
+        terms.extend(parts(value) for value in addends if value != 0.)
+    if not terms:
+        return 0.
+    exponent = max(power for _, power in terms)
+    numerator = sum(n << (exponent - power) for n, power in terms)
+    # Python integer true division rounds the ratio directly to binary64;
+    # converting the numerator or denominator independently could overflow.
+    return numerator / (1 << exponent)
+
+
 def _restore_dot_tails(ordinary, left, right, *, addends=None, include_unmixed=None):
     """Recover small finite dots of stored float64 operands.
 
     Inputs are compact candidate arrays: one value and two equal-width
-    vectors per candidate (three products, or six for a center difference). Keep ordinary values for noncompeting terms
-    and uncertain range boundaries. The returned array is privately owned
+    vectors per candidate (three or six products). Keep ordinary values
+    for noncompeting normal terms. Wide exponent spans and final subnormal
+    rounding use a single exact dyadic reduction; genuinely out-of-range
+    results retain the existing failure semantics. The returned array is privately owned
     by the caller (advanced indexing); neither operand is modified.
     Optional stored scalar addends join the same compensated sum, rather
     than first rounding the dot and then adding the shift or face.
@@ -354,6 +389,12 @@ def _restore_dot_tails(ordinary, left, right, *, addends=None, include_unmixed=N
         # A supplied center residual can be the only surviving term,
         # even when the original stored high terms were all zero.
         mixed |= include_unmixed & (has_negative | has_positive)
+    # Same-sign tiny products can individually round to zero even when
+    # their sum is representable. Only consider this at the subnormal
+    # boundary of an already selected candidate, never for normal dots.
+    mixed |= ((np.abs(ordinary) < np.finfo(np.float64).tiny)
+              & (has_negative | has_positive))
+    mixed &= np.isfinite(ordinary)
     if not mixed.any():
         return ordinary
     indices = np.flatnonzero(mixed)
@@ -382,29 +423,46 @@ def _restore_dot_tails(ordinary, left, right, *, addends=None, include_unmixed=N
         add_active = am != 0.
         largest = np.maximum(largest, np.where(add_active, ae, -4096).max(axis=1))
         smallest = np.minimum(smallest, np.where(add_active, ae, 4096).min(axis=1))
-    # Leave room for the full product low word in the shared unit.
-    # If the spread is wider, materialize the words in physical units.
-    # This keeps, for example, 1 + 2**-1000 - 1 nonzero.
-    unit = np.where(largest - smallest <= 900, largest, 0)
-    shifts = np.where(active, powers - unit[:, None], 0)
+    # A common binary unit preserves both words exactly for bounded
+    # exponent spans. For wider spans, materializing each word in physical
+    # units can lose subnormal products BEFORE large terms cancel. Use a
+    # dyadic integer sum for those rare rows rather than discarding tails.
+    wide = largest - smallest > 900
+    unit = largest
+    shifts = np.where(active & ~wide[:, None], powers - unit[:, None], 0)
     with np.errstate(over="ignore", under="ignore", invalid="ignore"):
         high = np.ldexp(high, shifts)
         low = np.ldexp(low, shifts)
         if addends is not None:
-            extra = np.ldexp(am, np.where(add_active, ae - unit[:, None], 0))
+            extra = np.ldexp(am, np.where(add_active & ~wide[:, None],
+                                         ae - unit[:, None], 0))
     finite = np.isfinite(high).all(axis=1) & np.isfinite(low).all(axis=1)
     if addends is not None:
         finite &= np.isfinite(extra).all(axis=1)
+    selected_addends = None if addends is None else addends[mixed]
+    tiny = np.finfo(np.float64).tiny
     for i in np.flatnonzero(finite):
-        # fsum resolves cancellation among the actual product words.
-        # Do not turn an uncertain range or an existing nonfinite result
-        # into a finite answer merely to keep evaluation running.
         try:
-            words = (*high[i], *low[i])
-            if addends is not None:
-                words += tuple(extra[i])
-            value = math.ldexp(math.fsum(words), int(unit[i]))
+            if wide[i]:
+                value = _exact_dyadic_dot(
+                    left[i], right[i],
+                    None if selected_addends is None else selected_addends[i])
+            else:
+                words = (*high[i], *low[i])
+                if addends is not None:
+                    words += tuple(extra[i])
+                scaled = math.fsum(words)
+                value = math.ldexp(scaled, int(unit[i]))
+                # Scaling a rounded 53-bit sum into the subnormal range
+                # can round a second time (including just at min-normal).
+                # Recover the final physical result with ONE rounding.
+                if scaled != 0. and abs(value) <= tiny:
+                    value = _exact_dyadic_dot(
+                        left[i], right[i],
+                        None if selected_addends is None else selected_addends[i])
         except (OverflowError, ValueError):
+            # Do not turn an uncertain or truly unrepresentable result
+            # into a fabricated finite value.
             continue
         if math.isfinite(value):
             ordinary[indices[i]] = value

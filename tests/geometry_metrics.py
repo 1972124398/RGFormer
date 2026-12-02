@@ -153,6 +153,63 @@ def _exact_stored_projection(center, point, source_frame, target_center, target_
 
 class TestSurfaceMetrics(unittest.TestCase):
 
+    def test_wide_exponent_compensation_preserves_subnormal_surface_gap(self):
+        from fractions import Fraction
+        from rgformer import metrics
+
+        tiny = float(np.nextafter(0., 1.))
+        # Verify mixed and unmixed products, bounded-span double rounding,
+        # wide-span cancellation, and an ordinary noncandidate value.
+        rows = [
+            ([1., 1., tiny, tiny], [1., -1., .5, .5]),
+            ([1., 1., tiny, tiny], [-1., 1., -.5, -.5]),
+            ([tiny, tiny, 0., 0.], [.5, 2.**-55, 0., 0.]),
+            ([tiny, tiny, 0., 0.], [-.5, -2.**-55, 0., 0.]),
+            ([tiny, tiny, 0., 0.], [.5, -2.**-55, 0., 0.]),
+            ([1., 1., 2.**-1000, 0.], [1., -1., 1., 0.]),
+            ([1., 2., 3., 0.], [1., 1., 1., 0.]),
+        ]
+        left, right = (np.array([row[i] for row in rows]) for i in range(2))
+        ordinary = np.einsum("bi,bi->b", left, right)
+        expected = np.array([float(sum(Fraction(float(a))*Fraction(float(b))
+                                       for a, b in zip(x, y)))
+                             for x, y in rows])
+        np.testing.assert_array_equal(metrics._restore_dot_tails(
+            ordinary.copy(), left, right), expected)
+        np.testing.assert_array_equal(expected, [tiny, -tiny, tiny, -tiny, 0.,
+                                                 2.**-1000, 6.])
+        # All operands are the actual stored parameters of proper frames.
+        # The center subtraction carries +tiny as its low word. At x=1,
+        # y=+tiny and y=-tiny the two midpoint normals are respectively
+        # 1.5*tiny and .5*tiny, which round to 2*tiny and zero.
+        a = math.sqrt(.5)
+        frame = np.array([[0., -a, a], [a, .5, .5], [-a, .5, .5]]).T
+        cfg = rules(surface_grid_size=2, surface_tolerance_ratio=tiny,
+                    volume_iou=False)
+        for sign in (1., -1.):
+            with self.subTest(sign=sign):
+                center = np.array([0., 0., -sign*a])
+                target = np.array([0., -sign*a, -sign*tiny])
+                points = np.array([[sign, tiny, 0.], [sign, -tiny, 0.]])
+                c, r, ct, rt = metrics._local_transform(
+                    center, frame, target[None], np.eye(3)[None], with_tails=True)
+                np.testing.assert_array_equal(ct[:, 2], [sign*tiny])
+                exact = [_exact_stored_projection(center, p, frame, target,
+                                                  np.eye(3)) for p in points]
+                expected = [float(abs(q[2])) for q in exact]
+                self.assertEqual(sorted(expected), [0., 2*tiny])
+                half = np.array([[.5, .5]])
+                distances = metrics._surface_distances(points, c, r, half, ct, rt)
+                np.testing.assert_array_equal(distances[:, 0], expected)
+                pred = geometry(board(center, (4., 4*tiny, 4*tiny), frame))
+                ref = geometry(board(target, (1., 1., 2*tiny)))
+                for chunks in (GeometryChunks(1, 1, 2), SMALL,
+                               GeometryChunks(1024, 64, 64)):
+                    actual = evaluate_geometry(pred, ref, cfg, chunks=chunks)
+                    self.assertEqual(actual["surface_tolerance"], tiny)
+                    self.assertEqual(actual["Q"], .25)
+
+
     def test_relative_rotation_residual_reaches_surface_narrow_phase(self):
         from fractions import Fraction
         from rgformer import metrics
@@ -1441,6 +1498,50 @@ class TestSurfaceMetrics(unittest.TestCase):
 
 
 class TestVolumeMetrics(unittest.TestCase):
+
+    def test_wide_exponent_compensation_preserves_material_first_cover(self):
+        from fractions import Fraction
+        from rgformer import metrics
+
+        tiny = float(np.nextafter(0., 1.))
+        a = math.sqrt(.5)
+        frame = np.array([[0., -a, a], [a, .5, .5], [-a, .5, .5]]).T
+        cfg = rules(surface_grid_size=1, volume_iou=True,
+                    volume_samples_per_plate=1, seed=46)
+        rng = np.random.Generator(np.random.PCG64(
+            derive_seed(cfg["seed"], "eval_integral")))
+        first, second = rng.random((2, 3)) - .5
+        sizes = np.array([1./first[0], round(1./first[1])*tiny,
+                          round(1./first[2])*tiny])
+        target_sizes = np.array([1., 1., 2*tiny])
+        point = first*sizes
+        np.testing.assert_array_equal(point, [1., tiny, tiny])
+        center = np.array([0., 0., -a])
+        target = np.array([0., -a, -tiny])
+        q = _exact_stored_projection(center, point, frame, target, np.eye(3))
+        self.assertEqual(q[2], 2*Fraction(tiny))
+        self.assertTrue(all(abs(q[i]) <= Fraction(float(target_sizes[i]))/2
+                            for i in (0, 1)))
+        # The prediction sample is genuinely outside the reference by one
+        # min-subnormal. The two individually unrepresentable products
+        # must combine BEFORE rounding or first-cover membership is wrong.
+        other = _exact_stored_projection(target, second*target_sizes, np.eye(3),
+                                         center, frame)
+        self.assertTrue(any(abs(x) > Fraction(float(s))/2 for x, s in zip(other, sizes)))
+        c, r, ct, rt = metrics._local_transform(
+            center, frame, target[None], np.eye(3)[None], with_tails=True)
+        residual = metrics._local_box_residual(point[None], c, r,
+                                              (target_sizes*.5)[None], ct, rt)
+        self.assertEqual(residual[0, 0, 2], tiny)
+        pred = geometry(board(center, sizes, frame))
+        ref = geometry(board(target, target_sizes))
+        for chunks in (GeometryChunks(1, 1, 2), SMALL,
+                       GeometryChunks(1024, 64, 64)):
+            actual = evaluate_geometry(pred, ref, cfg, chunks=chunks)
+            self.assertEqual(actual["volume_iou"], 0.)
+            self.assertEqual(evaluate_geometry(pred, pred, cfg,
+                                               chunks=chunks)["volume_iou"], 1.)
+
 
     def test_relative_rotation_residual_reaches_material_first_cover(self):
         from fractions import Fraction
