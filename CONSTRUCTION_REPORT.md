@@ -1,6 +1,37 @@
-# RGFormer 施工证据 · v4.1.114 / EC-114
+# RGFormer 施工证据 · v4.1.115 / EC-115
 
-本文件是当前有效施工证据与关键历史实测的集中记录，不是从 EC-01 开始逐轮累加的完整日志。原始 EC-91 ZIP 保存完整 91 轮施工报告及旧 Git 历史。EC-114 实际生产优化及其验证如下；v4.1.91 恢复基线全量回归与旧轮次关键实测作为历史证据。
+本文件是当前有效施工证据与关键历史实测的集中记录，不是从 EC-01 开始逐轮累加的完整日志。原始 EC-91 ZIP 保存完整 91 轮施工报告及旧 Git 历史。EC-115 实际生产优化及其验证如下；v4.1.91 恢复基线全量回归与旧轮次关键实测作为历史证据。
+
+## EC-115 · Decoder 固定双记忆 K/V 投影激活重算
+
+**依据与施工原因。** DESIGN §4.4、§8.3（分块与激活检查点）、§11.2。原 EC-114 的 `encode` 中每层两份固定记忆投影始终直接执行，即使 decoder checkpoint 已开启；原生 Linear 反向保存独立掩码后的特征/低精度副本及 autocast 权重，所有自回归步共用输出却一直持有这些额外激活至样本反向。正式六层、256 通道、Observation 512 / Structure 64 Token 的独立投影实测存在约 6.39 MiB BF16 额外保存存储（见下表）。这是已观察到的局部资源优化机会，不是错误数学或已发生的 GPU OOM。
+
+**实际生产变更。** `RGFormer.encode` 将已有 decoder checkpoint 的训练运行判定传给 `Decoder.prepare_memory` → `DecoderBlock.project_memory` → `MemoryRead.project`。对独立 `SpatialAttention.project_kv` 调用 `checkpoint(use_reentrant=False, preserve_rng_state=True)`，显式传入原 live bank.features 与 bool mask，仍使用原 K/V 投影、输入/输出 padding 隔离及外层 autocast。前向每层每份记忆仅执行一次投影，输出 K/V 仍由原 immutable Memory 存储并被全部步骤共用；只在真正需要反向的投影帧中重放内部操作，保持 live K/V 到双记忆和投影参数的梯度。关闭选项、no_grad/inference_mode、输入及 K/V 参数都不需要梯度时直接执行（其他 query/out/reference 参数不触发无用重算）。冻结 Decoder 时若 bank 仍需梯度则保留重算，不能 detach。每层/两记忆的独立参数、FP32 权重、历史、缓存增长、EOS、训练损失、默认容量、模型 state_dict/schema、正式 YAML 与技术数据规范均不改变；不新增配置、持久缓存、模型结构或生成限制。EC-103/114 原重算继续生效。
+
+**实际局部保存状态测量。** Linux/Python 3.13.5/PyTorch 2.10.0+cpu，两线程，使用正式 `config.yaml` 的 Decoder（6 层、256 维，512+64 个记忆 Token，B=1，含 padding），同一模型/输入，仅切换新 K/V 重算；FP32 和 BF16 各先一次测量，再交错执行各路径三次。外层 `saved_tensors_hooks` 按实际存储身份去重，排除原有 FP32 参数、原输入 bank 和最终 K/V 存储后统计额外保存字节。额外计数不包括仍然必须存在的输入/最终 K/V、临时工作区、计算图元数据或 allocator 保留内存；所有输出与特征/全部参数梯度 SHA256 在同一精度内一致。
+
+| 局部指标 | 原直接投影 | EC-115 重算 |
+| --- | ---: | ---: |
+| FP32 额外保存存储 | 3,549,312 B | 0 B |
+| BF16 额外保存存储 | 6,695,040 B | 0 B |
+| FP32 全部可观察非原参数保存存储（含原输入） | 3,549,312 B | 590,400 B |
+| BF16 全部可观察非原参数保存存储（含原输入） | 6,695,040 B | 590,400 B |
+| FP32 前向 / 反向中位 ms（局部） | 11.376 / 35.055 | 17.133 / 45.024 |
+| BF16 前向 / 反向中位 ms（局部） | 7.875 / 12.040 | 11.723 / 29.170 |
+
+上述计时含 hook/检查点运行开销、反向只用局部 K/V 平方均值诊断目标，不是正式整网损失计时；每路径仅三次，同进程，CPU 时间有波动。重算以计算时间交换保存状态，不宣称加速；不可将该局部存储数字直接相加到 EC-114 的节省或作为 GPU peak allocated/reserved 保证。
+
+**实际功能验证。** 两项新增测试均通过（6.433s），完整相关回归如下：
+
+```text
+python -m unittest -v tests.incremental_decoder tests.set_supervision.TestRealSampleSupervision
+Ran 32 tests in 33.333s
+OK (skipped=2)
+```
+
+30 通过、2 CUDA 跳过、0 失败/错误；跳过 `test_cuda_bf16` 与 `test_cuda_bf16_checkpoint`。`test_fixed_memory_projection_checkpoint_formal_supervision` 仅切换新投影重算帧，其他检查点保持原策略，真实小容量四板 N+1 正式 D4/Hungarian + Plate/EOS 监督分别检查 CPU FP32、BF16、冻结 Decoder 的 BF16：单次 prepare_memory，每层四个独立投影 forward pre-hook 在前向各一次，实际 backward 重放而不创建新 Memory/候选；原 K/V 及 bank 存储值不变；全部候选 raw/EOS、指标、双记忆与每层 K/V 梯度、全参数梯度以及 RNG 逐位一致。`test_fixed_memory_projection_checkpoint_parameter_only_and_skip` 覆盖仅 K/V 参数需要梯度、部分和全空 key、NaN padding、FP32/BF16、no_grad/inference_mode、关闭选项及其他参数仍 trainable 但投影完全冻结的跳过路径。新增测试均保留 CUDA FP32/BF16 分支。原完整跨步梯度、历史关系/头重算、完整监督 CPU 回归通过。子进程启动时出现环境附带的 spreadsheet runtime warmup 警告，unittest 正常执行且退出码 0，与 RGFormer 无关。
+
+**待验与继承。** 未重跑全量 test_core、默认容量整网 GPU 或实际多板训练；目标 Windows/CUDA 下重验重放、autocast/SDPA、冻结/解冻、K/V 一次前向与完整梯度，以及实际峰值和整网时间取舍。EC-113 未完成联合回归、真实 TensorBoard、PLY/真实工业学习及全部累计待验保持。包外层 v4.1.111 学习证据逐字节继承，不视为本轮重跑。
 
 ## EC-114 · 自回归历史编码及预测头学习型激活重算
 

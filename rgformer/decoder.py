@@ -226,8 +226,20 @@ class MemoryRead(nn.Module):
         self.reference = (MLP(dim, cross["reference_hidden_dims"], 3)
                           if cross["spatial_bias"] else None)
 
-    def project(self, bank):
-        return self.attention.project_kv(bank.features, bank.mask)
+    def project(self, bank, *, use_checkpoint=False):
+        # Fixed K/V are produced once in the sequence forward and shared
+        # by every decode step. Only the projection's saved intermediates
+        # (masked feature copies, autocast inputs/weights, etc.) are replayed
+        # on backward. Keep both the original live bank and its K/V graph;
+        # never reproject inside a decoder step or mutate a memory cache.
+        attention = self.attention
+        if (use_checkpoint and torch.is_grad_enabled()
+                and (bank.features.requires_grad or any(
+                    p.requires_grad for projection in (attention.k, attention.v)
+                    for p in projection.parameters()))):
+            return checkpoint(attention.project_kv, bank.features, bank.mask,
+                              use_reentrant=False, preserve_rng_state=True)
+        return attention.project_kv(bank.features, bank.mask)
 
     def forward(self, x, bank, kv, query_mask, query_chunk):
         pos = None
@@ -276,9 +288,10 @@ class DecoderBlock(nn.Module):
         self.ffn_scale = LayerScale(dim, scale)
         self.dropout = nn.Dropout(cfg["dropout"])
 
-    def project_memory(self, banks):
-        return LayerMemoryKV(self.structure_read.project(banks.structure),
-                             self.observation_read.project(banks.observation))
+    def project_memory(self, banks, *, use_checkpoint=False):
+        return LayerMemoryKV(
+            self.structure_read.project(banks.structure, use_checkpoint=use_checkpoint),
+            self.observation_read.project(banks.observation, use_checkpoint=use_checkpoint))
 
     def initial_state(self, kv):
         k, v = kv.structure
@@ -369,9 +382,10 @@ class Decoder(nn.Module):
                                                 model_cfg["memory"]["dim"])
                                     for _ in range(cfg["layers"]))
 
-    def prepare_memory(self, banks: MemoryBanks) -> Memory:
+    def prepare_memory(self, banks: MemoryBanks, *, use_checkpoint=False) -> Memory:
         return Memory(banks.observation, banks.structure,
-                      tuple(layer.project_memory(banks) for layer in self.layers))
+                      tuple(layer.project_memory(banks, use_checkpoint=use_checkpoint)
+                            for layer in self.layers))
 
     def init_decode_state(self, memory: Memory) -> DecodeState:
         if len(memory.layer_kv) != len(self.layers):

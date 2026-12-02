@@ -114,7 +114,8 @@ class RGFormer(nn.Module):
             checkpoint_encoder=self._checkpoint_enabled("encoder"),
             checkpoint_structure=self._checkpoint_enabled("structure"))
         with phase("encode.fixed_memory_kv"):
-            return self.decoder.prepare_memory(banks)
+            return self.decoder.prepare_memory(
+                banks, use_checkpoint=self._checkpoint_enabled("decoder"))
 
     def init_decode_state(self, memory: Memory) -> DecodeState:
         return self.decoder.init_decode_state(memory)

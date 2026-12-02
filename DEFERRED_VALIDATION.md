@@ -1,6 +1,6 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.114 / EC-114。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.115 / EC-115。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
@@ -679,3 +679,9 @@ py -3.11 diagnose.py infer --checkpoint model.pt --input scan.txt --timeout-seco
 - 当前 CPU 相关 30 项中 28 通过、2 CUDA 跳过；新增端点两项实际 CPU 通过。目标 Windows/Python3.11/PyTorch2.10.0 cu128 重跑 `tests.incremental_decoder`、`tests.set_supervision.TestRealSampleSupervision` 及统一 `test_core`，验证两项新增测试 CUDA FP32/BF16 分支、实际 checkpoint replay、dropout RNG、冻结 Decoder/PredictionHeads 的完整上游梯度、仅参数梯度、no_grad/inference_mode、全量 N+1 和终端 raw 排除。旧 EC-103 历史关系、EC-113 未完成联合回归和全部原待验保留。
 - 现行原 `train.checkpoint.decoder` 同时控制 Decoder 内学习型历史编码及预测头 raw/EOS 重算，预测头仍独立参数组，参数化、缓存更新及生成判定在外；无梯度、关闭开关、端点输入和参数均不需要梯度时直接执行。目标真实多阶段冻结/解冻及训练/部署共享接口重验，不增加任何梯度截断或改变模型结构。
 - 12 板合成诊断、smoke 网络及正式预测头宽度、CPU BF16 与原策略指标/参数梯度/RNG 完全一致，反向前外层 hook 可观察去重非参数保存存储 1,335,655→226,359 字节（83.05%）；不等于 GPU allocator 峰值或整网独立节省。真实板数分布下测量默认容量 decoder checkpoint 开/关的实际 GPU peak allocated/reserved、步耗时、重算代价、长序列梯度及整网吞吐；不以 CPU hook 或单次计时替代。真实工业多板学习、自主 EOS 及 P5 其他项目仍待验。
+
+## EC-115 · 固定双记忆 K/V 投影激活重算
+
+- 当前 Linux CPU 两项新增定向用例 2/2 通过，相关回归 `python -m unittest -v tests.incremental_decoder tests.set_supervision.TestRealSampleSupervision` 32 项（30 通过、2 CUDA 跳过、0失败/错误）。目标 Windows/Python3.11/PyTorch2.10.0 cu128 重跑这两模块及统一 `test_core`；实际执行 `test_fixed_memory_projection_checkpoint_formal_supervision` 和 `test_fixed_memory_projection_checkpoint_parameter_only_and_skip` 的 CUDA FP32/BF16 分支，核对仅前向一次投影、独立 K/V 参数、checkpoint backward 重放、实际 autocast/SDPA、完整 K/V 及上游梯度、冻结 Decoder/仅参数需梯度、padding/空记忆、RNG、不改变生成状态，实测多阶段冻结/解冻。正式/独立评价和推理仍关闭全部检查点。
+- 正式六层 256 维 Decoder、512+64 记忆 Token 的局部 CPU BF16 saved-tensor hook 去重额外保存存储（不含原 bank/参数及最终 K/V）6,695,040→0 B，FP32 3,549,312→0 B；输入与输出仍存在，非总显存/零内存，前向/反向有重算成本。按 DESIGN §11.2 在实际默认容量、真实板数分布下记录 GPU peak allocated/reserved、局部与完整编码/解码/训练耗时、训练吞吐、重算代价；不以局部保存状态替代整网峰值或承诺速度提升。
+- 原 EC-114/103 历史编码、预测头及关系的重算策略保持；EC-113 未完成联合回归、EC-111 历史单板合成学习证据及所有旧目标环境/真实工业数据/P5 项目继续保留。未重跑全量。

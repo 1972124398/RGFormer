@@ -1,12 +1,12 @@
-RGFormer v4.1.114 / EC-114 · 施工交付核验
+RGFormer v4.1.115 / EC-115 · 施工交付核验
 
-输入包：RGFormer_Construction_113_v4.1.113.zip
-输入 SHA256：bf3f704db712a9fc6759ae625df2262474bb299194b40064e8df3a90931f3363
-输入 Git HEAD：46618eed684fa2154916b64d207c78b6d6dc9286
-本轮：原 decoder checkpoint 下历史板件编码及预测头 raw/EOS 学习型激活重算，显式 live 张量、原 FP32 几何参数化、完整跨步梯度及 RNG 保持。
-正式规范、模型结构及配置不变；工程版本递增为4.1.114。
-实际相关 30 项：28通过、2 CUDA跳过、0失败、0错误；新增两项均通过。
-12板合成参考、smoke 诊断网络及正式预测头宽度、CPU BF16，原/新正式损失、全部参数梯度和 RNG 逐位一致；反向前外层hook可观察去重非参数保存存储 1335655→226359 字节，非整网峰值/GPU显存。
+输入包：RGFormer_Construction_114_v4.1.114.zip
+输入 SHA256：e564695e4fb0b07dd328a35f69a4fc91f470ca9b9d1475fa3a43db286c4cc2fc
+输入 Git HEAD：a6d9217d610ad963f56cebe3c34912c64171edd5
+本轮：原 decoder checkpoint 下固定双记忆 K/V 投影独立非重入重算，保留一次前向投影、固定 Memory、跨步梯度及 RNG。
+正式技术/数据/施工规范、模型结构及配置不变；工程版本递增为4.1.115。
+实际相关 32 项：30通过、2 CUDA跳过、0失败、0错误；新增两项通过。
+正式六层256维 Decoder 局部CPU BF16额外保存存储（外层hook，排除输入/参数/最终K/V）6695040→0字节；FP32 3549312→0字节；同精度输出及梯度逐位一致。非总内存、整网峰值或GPU显存，局部重算增加耗时。
 Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，CUDA available=False。
 未重跑全量test_core；EC-113未完成联合回归及真实Windows/CUDA、真实数据/多板学习、正常EOS及资源等原累计待验保持。
 v4.1.111历史学习证据原样保留在ZIP外层MD/JSON，非本轮重跑。

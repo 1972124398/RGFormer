@@ -832,6 +832,219 @@ class TestIncrementalIntegration(unittest.TestCase):
         last_ref=model.structure_encoder.layers[-1].reference_update.last.weight
         self.assertGreater(last_ref.grad.abs().sum().item(),0)
 
+    def test_fixed_memory_projection_checkpoint_formal_supervision(self):
+        """The new frame changes saved activations, not fixed memory semantics."""
+        from rgformer import decoder as implementation
+        from rgformer.losses import sample_training_loss
+        from torch.utils.checkpoint import checkpoint
+
+        cases = [("cpu", "fp32", False), ("cpu", "bf16", False),
+                 ("cpu", "bf16", True)]
+        if torch.cuda.is_available():
+            cases.append(("cuda", "fp32", False))
+            if torch.cuda.is_bf16_supported():
+                cases.extend([("cuda", "bf16", False), ("cuda", "bf16", True)])
+        n = 4
+        for device, amp, frozen in cases:
+            with self.subTest(device=device, amp=amp, frozen=frozen):
+                torch.manual_seed(11501)
+                m = self.model(device, cp=True).train()
+                if frozen:
+                    m.decoder.requires_grad_(False).eval()
+                xyz, mask = self.inputs(device)
+                xyz, mask = xyz[:1], mask[:1]
+                center = torch.zeros(n, 3, device=device)
+                center[:, 0] = torch.linspace(-.75, .75, n, device=device)
+                target = Plate(center, torch.eye(3, device=device).repeat(n, 1, 1),
+                               center.new_tensor([.7, .3]).repeat(n, 1),
+                               center.new_full((n, 1), .05))
+                runs = []
+                for replay in (False, True):
+                    m.zero_grad(set_to_none=True)
+                    torch.manual_seed(11502)
+                    frames, calls, memories, outputs = [], [], [], []
+                    prepare = m.decoder.prepare_memory
+
+                    def observe(fn, *args, **kwargs):
+                        if getattr(fn, "__name__", "") == "project_kv":
+                            frames.append(fn)
+                            self.assertEqual(len(args), 2)
+                            self.assertIsInstance(args[0], torch.Tensor)
+                            self.assertEqual(args[1].dtype, torch.bool)
+                            self.assertFalse(kwargs["use_reentrant"])
+                            self.assertTrue(kwargs["preserve_rng_state"])
+                            if not replay:
+                                return fn(*args)
+                        return checkpoint(fn, *args, **kwargs)
+
+                    def capture_memory(*args, **kwargs):
+                        mem = prepare(*args, **kwargs)
+                        memories.append(mem)
+                        for bank in (mem.observation, mem.structure):
+                            bank.features.retain_grad()
+                        for kv in mem.layer_kv:
+                            for t in (*kv.structure, *kv.observation):
+                                t.retain_grad()
+                        return mem
+
+                    def capture_output(_module, _inputs, output):
+                        outputs.append(output)
+
+                    handles = [m.prediction_heads.register_forward_hook(capture_output)]
+                    for layer in m.decoder.layers:
+                        for read in (layer.structure_read, layer.observation_read):
+                            for projection in (read.attention.k, read.attention.v):
+                                handles.append(projection.register_forward_pre_hook(
+                                    lambda module, _args: calls.append(module)))
+                    try:
+                        with (patch.object(implementation, "checkpoint", observe),
+                              patch.object(m.decoder, "prepare_memory", capture_memory)):
+                            result = sample_training_loss(
+                                m, xyz, mask, target, amp=amp, h0=.05,
+                                effective_loss=self.cfg["loss"])
+                            layers = len(m.decoder.layers)
+                            self.assertEqual(len(frames), 2 * layers)
+                            self.assertEqual(len(calls), 4 * layers)
+                            self.assertEqual(len(set(calls)), len(calls))
+                            self.assertEqual(len(memories), 1)
+                            self.assertEqual(len(outputs), n + 1)
+                            mem = memories[0]
+                            live = [mem.observation.features, mem.structure.features]
+                            for kv in mem.layer_kv:
+                                live.extend((*kv.structure, *kv.observation))
+                            before = [t.detach().clone() for t in live]
+                            rng_before = torch.get_rng_state().clone()
+                            cuda_before = (torch.cuda.get_rng_state().clone()
+                                           if device == "cuda" else None)
+                            result.loss.backward()
+                            # Backward only rematerializes projection internals,
+                            # never a new Memory or a new candidate plate.
+                            self.assertEqual(len(frames), 2 * layers)
+                            self.assertEqual(len(memories), 1)
+                            self.assertEqual(len(outputs), n + 1)
+                            if replay:
+                                self.assertGreater(len(calls), 4 * layers)
+                                for module in set(calls):
+                                    self.assertGreaterEqual(calls.count(module), 2)
+                            else:
+                                self.assertEqual(len(calls), 4 * layers)
+                            for t, original in zip(live, before):
+                                torch.testing.assert_close(t, original, rtol=0., atol=0.)
+                                self.assertIsNotNone(t.grad)
+                                self.assertTrue(torch.isfinite(t.grad).all())
+                                self.assertGreater(t.grad.abs().sum().item(), 0.)
+                    finally:
+                        for handle in handles:
+                            handle.remove()
+                    if frozen:
+                        self.assertTrue(all(p.grad is None for p in m.decoder.parameters()))
+                    else:
+                        self.assertTrue(all(p.grad is not None
+                                            for layer in m.decoder.layers
+                                            for read in (layer.structure_read,
+                                                         layer.observation_read)
+                                            for module in (read.attention.k,
+                                                           read.attention.v)
+                                            for p in module.parameters()))
+                    runs.append((
+                        {k: v.detach().clone() for k, v in result.metrics.items()},
+                        before, [t.grad.detach().clone() for t in live],
+                        [(o.geometry_raw.detach().clone(), o.eos_logits.detach().clone())
+                         for o in outputs],
+                        {k: p.grad.detach().clone() if p.grad is not None else None
+                         for k, p in m.named_parameters()},
+                        (rng_before, torch.get_rng_state().clone(), cuda_before,
+                         torch.cuda.get_rng_state().clone() if device == "cuda" else None)))
+                a, b = runs
+                tol = (dict(rtol=0., atol=0.) if device == "cpu" else
+                       dict(rtol=.02 if amp == "bf16" else 4e-4,
+                            atol=2e-5 if amp == "bf16" else 5e-6))
+                for key in a[0]:
+                    torch.testing.assert_close(a[0][key], b[0][key], **tol, msg=key)
+                for left, right in ((a[1], b[1]), (a[2], b[2])):
+                    for x, y in zip(left, right):
+                        torch.testing.assert_close(x, y, **tol)
+                for old, new in zip(a[3], b[3]):
+                    for x, y in zip(old, new):
+                        torch.testing.assert_close(x, y, **tol)
+                for key, x in a[4].items():
+                    y = b[4][key]
+                    self.assertEqual(x is None, y is None, key)
+                    if x is not None:
+                        self.assertTrue(torch.isfinite(y).all(), key)
+                        torch.testing.assert_close(x, y, **tol, msg=key)
+                for x, y in zip(a[5], b[5]):
+                    self.assertEqual(x is None, y is None)
+                    if x is not None:
+                        self.assertTrue(torch.equal(x, y))
+
+    def test_fixed_memory_projection_checkpoint_parameter_only_and_skip(self):
+        from rgformer import decoder as implementation
+        from torch.utils.checkpoint import checkpoint
+
+        cfg = self.cfg["model"]["decoder"]
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for device in devices:
+            for bf16 in (False, True):
+                if device == "cuda" and bf16 and not torch.cuda.is_bf16_supported():
+                    continue
+                with self.subTest(device=device, bf16=bf16):
+                    read = MemoryRead(cfg["dim"], 9, cfg).to(device)
+                    # Valid points mixed with NaN padding and an entirely
+                    # empty memory sample. No key coordinate is used by K/V.
+                    mask = torch.tensor([[True, False, True], [False] * 3],
+                                        device=device)
+                    x = torch.randn(2, 3, 9, device=device).masked_fill(
+                        ~mask[..., None], float("nan"))
+                    bank = MemoryBank(x, x.new_zeros((2, 3, 3)), mask)
+                    calls = []
+
+                    def observe(fn, *args, **kwargs):
+                        calls.append(fn.__name__)
+                        self.assertFalse(args[0].requires_grad)
+                        return checkpoint(fn, *args, **kwargs)
+
+                    results = []
+                    with patch.object(implementation, "checkpoint", observe):
+                        for replay in (False, True):
+                            read.zero_grad(set_to_none=True)
+                            with torch.autocast(device, dtype=torch.bfloat16,
+                                                enabled=bf16):
+                                k, v = read.project(bank, use_checkpoint=replay)
+                            for t in (k, v):
+                                self.assertTrue(torch.isfinite(t).all())
+                                self.assertEqual(t.masked_select(
+                                    (~mask)[:, None, :, None]).count_nonzero().item(), 0)
+                            (k.float().square().mean() + v.float().square().mean()).backward()
+                            results.append(((k.detach().clone(), v.detach().clone()),
+                                            {name: p.grad.clone() if p.grad is not None
+                                             else None for name, p in read.named_parameters()}))
+                    self.assertEqual(calls, ["project_kv"])
+                    for a, b in zip(results[0][0], results[1][0]):
+                        torch.testing.assert_close(a, b, rtol=0., atol=0.)
+                    for name, a in results[0][1].items():
+                        b = results[1][1][name]
+                        self.assertEqual(a is None, b is None)
+                        if a is not None:
+                            self.assertTrue(torch.isfinite(b).all())
+                            torch.testing.assert_close(a, b, rtol=0., atol=0.)
+                    with patch.object(implementation, "checkpoint",
+                                      side_effect=AssertionError("unneeded projection checkpoint")):
+                        for guard in (torch.no_grad, torch.inference_mode):
+                            with guard():
+                                a = read.project(bank, use_checkpoint=True)
+                                b = read.project(bank, use_checkpoint=False)
+                                for left, right in zip(a, b):
+                                    torch.testing.assert_close(left, right, rtol=0., atol=0.)
+                        read.project(bank, use_checkpoint=False)
+                        # Other trainable query/output/reference parameters
+                        # cannot create a graph in these frozen projections.
+                        read.attention.k.requires_grad_(False)
+                        read.attention.v.requires_grad_(False)
+                        self.assertTrue(any(p.requires_grad for p in read.parameters()))
+                        self.assertTrue(all(not t.requires_grad for t in
+                                            read.project(bank, use_checkpoint=True)))
+
     def test_decoder_endpoint_checkpoint_preserves_formal_multiplate_gradients(self):
         from rgformer import decoder as implementation
         from rgformer.losses import sample_training_loss
