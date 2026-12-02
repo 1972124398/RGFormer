@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和历史勾选状态保留；[x] 仅代表条目明确描述的既有测试范围，绝不意味着目标 GPU 或真实数据验收完成。EC-01 至 EC-188 的既有功能与专项测试保持，EC-189 追加共享加权聚合前向和权重 VJP 全微小乘积的精确累加/一次舍入及真实 CGC 输出恢复。专项尚待验证事项集中在 DEFERRED_VALIDATION.md，关键历史证据及最新 EC-201 记录见 CONSTRUCTION_REPORT.md。EC-190 全微小竞争及 EC-191 有限范围成对 VJP 恢复与真实 CGC 梯度专项均保留。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和历史勾选状态保留；[x] 仅代表条目明确描述的既有测试范围，绝不意味着目标 GPU 或真实数据验收完成。EC-01 至 EC-188 的既有功能与专项测试保持，EC-189 追加共享加权聚合前向和权重 VJP 全微小乘积的精确累加/一次舍入及真实 CGC 输出恢复。专项尚待验证事项集中在 DEFERRED_VALIDATION.md，关键历史证据及最新 EC-202 记录见 CONSTRUCTION_REPORT.md。EC-190 全微小竞争及 EC-191 有限范围成对 VJP 恢复与真实 CGC 梯度专项均保留。
 
 ## P0 · 数据与基础接口
 
@@ -441,3 +441,8 @@ EC-91 整理版不取消任何未完成的验收条款。统一用户验证顺�
 
 - [x] 共享 SiLU 驻点解析分子稳定评价，覆盖相邻存储字、区间边界、原生前向、非连续布局、正负大上游、FP32/CPU BF16、混合高阶、真实 SwiGLU 与可配置 MLP 权重/输入梯度、无效 mask、checkpoint/RNG；新增2项专项及6项直接相关回归通过。
 - [ ] 目标 Windows/CUDA BF16、FTZ、正式容量资源/吞吐、整网与真实数据及全部历史有效待验见 DEFERRED_VALIDATION.md。
+
+## EC-202 · 共享 FP32 Softplus 正半轴提前饱和与非线性曲率恢复
+
+- [x] 共享 Softplus 正半轴稳定补数 VJP、实际 extent/thickness、实际 ADD/EOS 平衡损失、CPU BF16 autocast、非连续、区间边界、signed zero、非有限与 checkpoint；新增2项专项及4项原直接相关 CPU 回归全部通过（6项，0.816秒）。
+- [ ] 目标 Windows/CUDA BF16、FTZ、addcmul 舍入、正式容量资源/吞吐、真实数据及全部历史有效待验见 DEFERRED_VALIDATION.md。

@@ -43,6 +43,33 @@ class _FP32Softplus(torch.autograd.Function):
             slope = torch.where(x > 20.0, 1.0, torch.sigmoid(x))
             normal = grad_output * slope
 
+            # On the positive, still nonlinear branch, sigma(x) =
+            # 1 - exp(-x)/(1+exp(-x)). Native sigmoid first rounds its
+            # denominator 1+exp(-x); that can round the slope to one
+            # prematurely and erase its live curvature. Apply the small
+            # complement to the incoming gradient *before* subtraction.
+            # Restrict this evaluation to the well-conditioned upper
+            # branch (complement <= exp(-8)), so there is no large
+            # cancellation of the incoming gradient. Keep the exact
+            # native Softplus threshold: x==20 is nonlinear, x>20 linear.
+            # Nonfinite upstream values retain the original propagation;
+            # neutralize inactive operands before the extra arithmetic.
+            upper = ((x >= 8.0) & (x <= 20.0)
+                     & torch.isfinite(grad_output))
+            upper_x = torch.where(upper, x, 8.0)
+            upper_g = torch.where(upper, grad_output, 0.0)
+            t = torch.exp(-upper_x)
+            complement = t / (1.0 + t)
+            corrected = torch.addcmul(upper_g, upper_g, complement,
+                                     value=-1.0)
+            # A subtraction of equal signed zeros may produce +0. Use
+            # the equivalent product at zero to preserve its sign and
+            # the live derivative with respect to the upstream gradient.
+            corrected = torch.where(upper_g == 0.0,
+                                    upper_g * (1.0 - complement),
+                                    corrected)
+            normal = torch.where(upper, corrected, normal)
+
             # In the very negative tail, sigmoid(x) == exp(x) to far
             # better than FP32 precision, but exp(x) can itself round
             # to zero before a large finite upstream gradient is applied.

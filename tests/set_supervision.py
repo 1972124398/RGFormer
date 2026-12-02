@@ -2004,6 +2004,42 @@ class TestPlateSetMath(unittest.TestCase):
                 torch.testing.assert_close(actual, expected.float(), rtol=4e-6, atol=0.)
                 torch.testing.assert_close(ckpt_grad, actual, rtol=0., atol=0.)
 
+    def test_balanced_eos_positive_tail_curvature_checkpoint(self):
+        from torch.utils.checkpoint import checkpoint
+
+        def eos(logits):
+            return balanced_eos_bce(tuple(logits.unbind()))
+
+        # Three ADDs and one EOS: the latter uses Softplus(-logit).
+        # The upstream makes ADD coefficients exactly one and the
+        # terminal coefficient exactly three, independent of reduction.
+        logits = torch.tensor([16.5, 17., 17.25, -20.], requires_grad=True)
+        upstream = torch.tensor(6.)
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            direct = eos(logits)
+            replay = checkpoint(eos, logits, use_reentrant=False,
+                                preserve_rng_state=True)
+        self.assertEqual(direct.dtype, torch.float32)
+        torch.testing.assert_close(direct, replay, rtol=0., atol=0.)
+        native = .5 * (F.softplus(logits[:-1]).mean()
+                       + F.softplus(-logits[-1]))
+        torch.testing.assert_close(direct, native, rtol=0., atol=0.)
+        t = torch.exp(-torch.cat((logits[:-1], -logits[-1:])).detach().double())
+        coeff = torch.tensor([1., 1., 1., -3.], dtype=torch.float64)
+        expected = (coeff - coeff * t / (1. + t)).float()
+        expected_curvature = (coeff.abs() * t / (1. + t).square()).float()
+
+        grad, = torch.autograd.grad(direct, logits, upstream, create_graph=True)
+        curv, = torch.autograd.grad(grad.sum(), logits)
+        replay_grad, = torch.autograd.grad(replay, logits, upstream,
+                                            create_graph=True)
+        replay_curv, = torch.autograd.grad(replay_grad.sum(), logits)
+        torch.testing.assert_close(grad, expected, rtol=0., atol=0.)
+        torch.testing.assert_close(curv, expected_curvature, rtol=2e-6, atol=0.)
+        torch.testing.assert_close(replay_grad, grad, rtol=0., atol=0.)
+        torch.testing.assert_close(replay_curv, curv, rtol=0., atol=0.)
+        self.assertTrue((curv > 0).all())
+
     def test_radial_vjp_preserves_subnormal_and_tiny_slope_gradients(self):
         unit = torch.nextafter(torch.tensor(0.), torch.tensor(1.)).item()
         cases = [

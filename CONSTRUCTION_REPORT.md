@@ -1,4 +1,34 @@
-# RGFormer 施工证据 · v4.1.201 / EC-201
+# RGFormer 施工证据 · v4.1.202 / EC-202
+
+## EC-202 · 共享 FP32 Softplus 正半轴提前饱和与非线性曲率恢复
+
+**状态：** 本轮生产源码整改完成；目标设备和整网/真实数据集中验收。输入 v4.1.201 / Git `5d468970ae9c5bc78b5fe4231b51ce6dabaf1dad`；输入 ZIP SHA256 `fb58dbfdac3febde16a738c70aa519f5dc87180207fa22fa1015067d8a27e3a9`。
+
+### 缺陷与生产实现
+
+依据 DESIGN §4.4（正尺寸参数化）、§6.1/§8.2（平衡 EOS BCE）及 §8.3 精度契约，EC-202 修复共享 fp32_softplus 的正半轴反向提前饱和。原 native sigmoid 在正半轴先将 1+exp(-x) 舍入，导致仍处于 Softplus 非线性分支的梯度过早变为 1，并在 live 高阶图中令真实非零曲率消失。存储 FP32 x=17、单位上游时，基线 VJP=1、曲率=0；独立 FP64 解析参考转 FP32 与修复值均为 0.9999999403953552、4.139937459513021e-8。x=20 时一阶值仍正确舍入为 1，但曲率由 0 恢复为 2.06115369216775e-9；x>20 的原线性分支仍为梯度 1、曲率 0。保留 PyTorch native Softplus 前向（beta=1, threshold=20）、原普通及 EC-42 负尾反向。在 8<=x<=20 且上游有限时，使用 t=exp(-x)、q=t/(1+t)，以 addcmul(g,g,q,value=-1) 直接计算同一解析 VJP g-g*q，避免先把斜率舍入为 1 再乘上游；q<=exp(-8)，不引入强相消。非活动 lane 先中和，正负零上游使用等价乘积保留符号及混合导数，真实非有限上游沿原路径传播。保持 FP32 几何/损失边界、原 forward/no_grad、尺寸下限、EOS 平衡权重、原模型及配置；不新增 FP64 设备运算、参数、持久状态或设备主机同步。
+
+- `rgformer/components.py`：在 `_FP32Softplus.backward` 内增加非线性上端解析补数路径；保留负尾、原前向及 threshold=20 的线性分支。
+- `tests/foundation_geometry.py`：新增正半轴一阶与曲率专项，并经过真实 `parameterize_plate` 的两轴 extent 与 thickness。
+- `tests/set_supervision.py`：新增真实平衡 EOS 损失、checkpoint 与曲率专项。
+
+### 实际验证
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu；新增2项真实功能专项及4项直接相关原回归同次全部通过（6项，0.816秒，0失败、0错误、0跳过，退出码0）。覆盖原反例、8和20切换边界（含相邻存储字）、非连续布局、正负大上游、signed zero、真实非有限、CPU BF16 autocast 下的显式 FP32、真实两轴尺寸及厚度参数化、真实 ADD/EOS 平衡损失的一阶与二阶导数、非重入 checkpoint，以及原负尾、Hungarian 匹配、Softplus 普通导数与非有限专项。CUDA 不可用。解释器出现与工程无关的 spreadsheet runtime warmup 警告，不影响实际测试与退出码。
+
+实际同次运行入口：
+
+- `tests.foundation_geometry.TestPlateGeometry.test_size_softplus_positive_tail_vjp_and_curvature`
+- `tests.set_supervision.TestPlateSetMath.test_balanced_eos_positive_tail_curvature_checkpoint`
+- `tests.foundation_geometry.TestPlateGeometry.test_size_softplus_vjp_full_range`
+- `tests.foundation_geometry.TestPlateGeometry.test_size_softplus_ordinary_second_derivative_and_nonfinite`
+- `tests.set_supervision.TestPlateSetMath.test_size_softplus_vjp_after_real_hungarian_match`
+- `tests.set_supervision.TestPlateSetMath.test_balanced_eos_softplus_vjp_checkpoint_autocast`
+
+### 适用边界与后续验收
+
+本轮仅整改选中正半轴的解析 VJP 与 live 曲率；不承诺 addcmul 在所有设备融合为 FMA、任意次正规最终乘积或全域正确舍入、任意高阶/混合方向精确性。BF16 autocast 下几何与损失仍显式 FP32，不恢复上游投影/FTZ 已丢失的位。额外逐元素 mask、exp、addcmul 和临时张量的目标 CUDA 资源及实际吞吐待测，不声称加速。未重新执行全量 test_core/CLI、完整训练及真实工业数据学习、正常 EOS/P5、真实 TensorBoard、第三方 PLY；EC-01 至 EC-201 全部历史有效待验（含 EC-200 未完成的扩展28项回归）集中保留，不要求用户逐轮分散验证。
+
 
 ## EC-201 · 共享 SiLU 驻点附近的稳定解析反向
 
