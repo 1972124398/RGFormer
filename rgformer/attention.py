@@ -21,6 +21,10 @@ from .geometry import spatial_norm
 # and, for full chunks, the real-edge mask are retained. The budget is
 # per ordered anchor set, not a limit on attention capacity.
 _STATIC_ATTENTION_PAIR_BYTES = 1024 * 1024
+# Limit device slice/copy launches per vacant block. Very small legal
+# query chunks can leave dozens of separately allocated cached rows;
+# retain the EC-168 streamed fallback rather than issue that many copies.
+_MAX_MIRROR_SEGMENTS = 8
 
 
 class _AttentionPairChunk(NamedTuple):
@@ -32,6 +36,20 @@ class _AttentionDistanceChunk(NamedTuple):
     distance: torch.Tensor  # [B,Q,K,1], FP32; no delta or mask retained
 
 
+class _AttentionDistanceSegment(NamedTuple):
+    start: int
+    end: int
+    # Existing cached query rows, or an uncached key interval. A view of
+    # a full chunk's distance channel owns no additional backing storage.
+    rows: torch.Tensor | None
+
+
+class _AttentionMirroredChunk(NamedTuple):
+    start: int
+    end: int
+    segments: tuple[_AttentionDistanceSegment, ...]
+
+
 class _StaticAttentionPairs(NamedTuple):
     positions: torch.Tensor
     mask: torch.Tensor
@@ -39,6 +57,8 @@ class _StaticAttentionPairs(NamedTuple):
     # Original query partition: full descriptors, standalone distances,
     # or holes. Reuse never changes the SDPA or dropout chunk boundaries.
     chunks: tuple[_AttentionPairChunk | _AttentionDistanceChunk | None, ...]
+    # One plan for all holes, in original key order; no extra pair storage.
+    mirror_segments: tuple[_AttentionDistanceSegment, ...] = ()
 
 
 class AttentionKeyLayout(NamedTuple):
@@ -94,16 +114,66 @@ def _spatial_edge_delta(qpos, kpos, active, key_mask):
 
 
 def _spatial_edge_features(qpos, kpos, active, key_mask, *,
-                           distance: torch.Tensor | None = None) -> _AttentionPairChunk:
+                           distance: torch.Tensor | None = None,
+                           mirror: _AttentionMirroredChunk | None = None) -> _AttentionPairChunk:
     """Original edge descriptor; caller supplies FP32 positions/context.
 
     A distance-only cache is valid exclusively for the exact same static
     query partition and ordered key bank. Rebuild the original displacement
     and real-edge mask, but do not repeat the stable FP32 norm.
+    The mirrored path similarly reuses only scalar distances from the
+    reverse edges of already cached static query rows.
     """
     delta, pair_valid = _spatial_edge_delta(qpos, kpos, active, key_mask)
-    dist = spatial_norm(delta, keepdim=True) if distance is None else distance
-    return _AttentionPairChunk(torch.cat((delta, dist), dim=-1), pair_valid)
+    if mirror is None:
+        dist = spatial_norm(delta, keepdim=True) if distance is None else distance
+        return _AttentionPairChunk(torch.cat((delta, dist), dim=-1), pair_valid)
+    # Only the scalar distance is symmetric. Reconstruct the original
+    # directed delta and real-edge mask above; never negate/reuse a full
+    # descriptor or reuse learned bias. Write directly into the contiguous
+    # four-channel descriptor to avoid an extra full distance temporary.
+    # This branch is reachable only for static, same-set coordinates.
+    features = delta.new_empty((*delta.shape[:-1], 4))
+    features[..., :3].copy_(delta)
+    for segment in mirror.segments:
+        if segment.rows is None:
+            dist = spatial_norm(
+                delta[:, :, segment.start:segment.end, :], keepdim=True)
+        else:
+            # Cached [B, key_rows, all_keys, 1] -> [B, queries, key_rows, 1].
+            # Both real-edge masks are identical after transposition.
+            dist = segment.rows[:, :, mirror.start:mirror.end, :].transpose(1, 2)
+        features[:, :, segment.start:segment.end, 3:4].copy_(dist)
+    return _AttentionPairChunk(features, pair_valid)
+
+
+def _prepare_mirror_segments(chunks, count, query_chunk):
+    """Index existing rows and coalesce gaps, once per static anchor set.
+
+    No tensor allocation: the full-descriptor distance channel is a view
+    of already budgeted storage. Consecutive holes form a single norm
+    interval; each hole's replay uses the same immutable segment plan.
+    A fragmented plan falls back to ordinary whole-chunk norms, avoiding
+    unbounded per-hole launches for legal tiny query partitions.
+    """
+    if not any(chunk is None for chunk in chunks):
+        return ()
+    segments = []
+    for index, chunk in enumerate(chunks):
+        start = index * query_chunk
+        end = min(start + query_chunk, count)
+        if chunk is None:
+            if segments and segments[-1].rows is None:
+                segments[-1] = _AttentionDistanceSegment(segments[-1].start, end, None)
+            else:
+                segments.append(_AttentionDistanceSegment(start, end, None))
+        else:
+            rows = (chunk.features[..., 3:4] if isinstance(chunk, _AttentionPairChunk)
+                    else chunk.distance)
+            segments.append(_AttentionDistanceSegment(start, end, rows))
+        if len(segments) > _MAX_MIRROR_SEGMENTS:
+            return ()
+    return tuple(segments)
 
 
 def _prepare_static_attention_pairs(layout: AttentionKeyLayout, key_mask, *,
@@ -114,8 +184,10 @@ def _prepare_static_attention_pairs(layout: AttentionKeyLayout, key_mask, *,
     Then use remaining budget for the FP32 distance of unfilled chunks
     (4 bytes/edge), without retaining their delta or mask. A short tail can
     fit independently at either tier. All sizes include padded edges.
-    A chunk that fits neither tier is streamed; live coordinates are
-    never detached. The bound is retained tensor storage, not workspace.
+    A chunk that fits neither tier rebuilds its directed descriptor,
+    reusing mirrored scalar distances where the bounded plan permits.
+    Live coordinates are never detached. The bound is retained tensor
+    storage, not workspace.
     """
     positions = layout.positions
     count = key_mask.shape[1]
@@ -157,8 +229,10 @@ def _prepare_static_attention_pairs(layout: AttentionKeyLayout, key_mask, *,
                 spatial_norm(delta, keepdim=True))
             del delta
             remaining -= bytes_needed
-    return (_StaticAttentionPairs(positions, key_mask, query_chunk, tuple(chunks))
-            if any(chunk is not None for chunk in chunks) else None)
+    if not any(chunk is not None for chunk in chunks):
+        return None
+    return _StaticAttentionPairs(positions, key_mask, query_chunk, tuple(chunks),
+                                 _prepare_mirror_segments(chunks, count, query_chunk))
 
 
 class SpatialAttention(nn.Module):
@@ -196,7 +270,8 @@ class SpatialAttention(nn.Module):
                 self._heads(zero_invalid(self.v(features), key_mask)))
 
     def _attend_chunk(self, q, k, v, qpos, kpos, active, key_mask, safe_keys,
-                      prepared_pair: _AttentionPairChunk | _AttentionDistanceChunk | None = None):
+                      prepared_pair: _AttentionPairChunk | _AttentionDistanceChunk
+                      | _AttentionMirroredChunk | None = None):
         """One query block reads ALL keys; retain the original bias and SDPA."""
         if self.bias is None:
             attn_mask = safe_keys[:, None, None, :]
@@ -207,6 +282,9 @@ class SpatialAttention(nn.Module):
                 elif isinstance(prepared_pair, _AttentionDistanceChunk):
                     pair = _spatial_edge_features(
                         qpos, kpos, active, key_mask, distance=prepared_pair.distance)
+                elif isinstance(prepared_pair, _AttentionMirroredChunk):
+                    pair = _spatial_edge_features(
+                        qpos, kpos, active, key_mask, mirror=prepared_pair)
                 else:
                     pair = _spatial_edge_features(qpos, kpos, active, key_mask)
                 # Mask ignored affine rows before hidden activations:
@@ -282,7 +360,7 @@ class SpatialAttention(nn.Module):
                         and candidate.positions is kpos and candidate.mask is key_mask
                         and candidate.query_chunk == query_chunk
                         and not qpos.requires_grad):
-                    pairs = candidate.chunks
+                    pairs = candidate
         outputs = []
         replay = (checkpoint_chunks and torch.is_grad_enabled()
                   and q.shape[-2] > query_chunk)
@@ -291,10 +369,15 @@ class SpatialAttention(nn.Module):
             args = (q[:, :, start:end], k, v,
                     qpos[:, start:end] if qpos is not None else None, kpos,
                     active[:, start:end], key_mask, safe_keys)
-            if pairs is not None and pairs[start // query_chunk] is not None:
-                # Pass only the eligible immutable chunk through checkpoint.
-                # Distance-only chunks rebuild delta/mask; holes stream all geometry.
-                args += (pairs[start // query_chunk],)
+            if pairs is not None:
+                prepared_pair = pairs.chunks[start // query_chunk]
+                if prepared_pair is None and pairs.mirror_segments:
+                    prepared_pair = _AttentionMirroredChunk(
+                        start, end, pairs.mirror_segments)
+                if prepared_pair is not None:
+                    # Explicit immutable input to checkpoint, including the
+                    # mirror plan's existing cached rows for a vacant slot.
+                    args += (prepared_pair,)
             # All blocks use the same live K/V projections. The positional
             # bias and SDPA saved states are reconstructed only for the
             # block requested by backward, not for all query blocks.

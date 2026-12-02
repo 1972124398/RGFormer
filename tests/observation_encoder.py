@@ -534,6 +534,80 @@ class TestSpatialAttention(unittest.TestCase):
         self.assertGreater(live.grad[mask].abs().sum().item(), 0.)
         self.assertTrue((live.grad[~mask] == 0).all())
 
+    def test_static_mirrored_distances_exact_directed_geometry_and_storage(self):
+        from rgformer import attention
+
+        # Wide, tiny, duplicate and signed-zero coordinates exercise the
+        # original scaled FP32 norm as well as masked and reversed edges.
+        xyz = torch.tensor([[
+            [1e30, -1e30, 0.], [1e-40, -0., 2e-40], [1e30, -1e30, 0.],
+            [0., 0., 0.], [-1e-40, 1e-40, -0.], [float("nan")] * 3,
+            [-1e30, 1e30, 1e20], [-0., -0., 0.], [1., -2., 3.], [3., 2., -1.]],
+            [[float("nan")] * 3] * 10], dtype=torch.float32)
+        mask = torch.tensor([[True, True, True, True, True, False, True, True, True, True],
+                             [False] * 10])
+        layout = attention.prepare_attention_keys(xyz, mask, spatial_bias=True)
+        norm = attention.spatial_norm
+        # A tail-only distance/full cache, nonadjacent full caches, a
+        # mixed plan, no cache, and an entirely cached anchor set.
+        for budget in (0, 80, 340, 1360, 1600, 3400):
+            with self.subTest(budget=budget), patch.object(
+                    attention, "_STATIC_ATTENTION_PAIR_BYTES", budget):
+                bank = attention._prepare_static_attention_pairs(layout, mask, query_chunk=3)
+                if budget == 0:
+                    self.assertIsNone(bank)
+                    continue
+                owned = {t.untyped_storage().data_ptr(): t.untyped_storage().nbytes()
+                         for chunk in bank.chunks if chunk is not None for t in chunk}
+                if all(chunk is not None for chunk in bank.chunks):
+                    self.assertEqual(bank.mirror_segments, ())
+                    continue
+                covered = []
+                for segment in bank.mirror_segments:
+                    covered.extend(range(segment.start, segment.end))
+                    if segment.rows is not None:
+                        storage = segment.rows.untyped_storage()
+                        self.assertIn(storage.data_ptr(), owned)
+                        self.assertEqual(storage.nbytes(), owned[storage.data_ptr()])
+                        self.assertFalse(segment.rows.requires_grad)
+                self.assertEqual(covered, list(range(10)))
+                self.assertLessEqual(sum(owned.values()), budget)
+                missing = sum(seg.end - seg.start for seg in bank.mirror_segments
+                              if seg.rows is None)
+                self.assertLess(missing, 10)
+                for i, chunk in enumerate(bank.chunks):
+                    if chunk is not None:
+                        continue
+                    start, end = i * 3, min(i * 3 + 3, 10)
+                    args = (layout.positions[:, start:end], layout.positions,
+                            mask[:, start:end], mask)
+                    direct = attention._spatial_edge_features(*args)
+                    with patch.object(attention, "spatial_norm", wraps=norm) as calls:
+                        mirrored = attention._spatial_edge_features(
+                            *args, mirror=attention._AttentionMirroredChunk(
+                                start, end, bank.mirror_segments))
+                    self.assertEqual(sum(c.args[0].numel() // 3 for c in calls.call_args_list),
+                                     2 * (end - start) * missing)
+                    self.assertTrue(mirrored.features.is_contiguous())
+                    self.assertTrue(torch.equal(mirrored.features.view(torch.int32),
+                                                direct.features.view(torch.int32)))
+                    self.assertTrue(torch.equal(mirrored.valid, direct.valid))
+                    self.assertTrue((mirrored.features[~direct.valid] == 0).all())
+
+        # Very small legal query partitions can create too many distinct
+        # cached storages. Keep their original two-tier cache, but leave
+        # vacant slots on the original whole-chunk streamed path.
+        xyz = torch.randn(1, 33, 3)
+        mask = torch.ones(1, 33, dtype=torch.bool)
+        layout = attention.prepare_attention_keys(xyz, mask, spatial_bias=True)
+        with patch.object(attention, "_STATIC_ATTENTION_PAIR_BYTES", 10 * 33 * 17):
+            bank = attention._prepare_static_attention_pairs(layout, mask, query_chunk=1)
+        self.assertEqual(sum(chunk is not None for chunk in bank.chunks), 10)
+        self.assertEqual(bank.mirror_segments, ())
+        self.assertEqual(sum(t.untyped_storage().nbytes()
+                             for chunk in bank.chunks if chunk is not None for t in chunk),
+                         10 * 33 * 17)
+
     def test_static_distance_chunks_exact_storage_identity_and_fallback(self):
         from rgformer import attention
 
@@ -1248,12 +1322,17 @@ class TestObservationHierarchy(unittest.TestCase):
         # Budget 1360 reproduces EC-167's exact cache contents.
         for amp, cp in ((False, False), (True, True)):
             outcomes = []
-            for policy, budget in (("stream", 1600), ("full", 1360), ("mixed", 1600)):
+            for policy, budget in (("stream", 1600), ("full", 1360),
+                                   ("legacy_mixed", 1600), ("mixed", 1600)):
                 stage.zero_grad(set_to_none=True)
                 x = source.clone().requires_grad_()
                 tokens = TokenSet(x, xyz, mask, indices, indices)
                 fallback = (patch.object(implementation, "_prepare_static_attention_pairs",
                                          return_value=None) if policy == "stream" else nullcontext())
+                # Disable only the new mirror plan to exercise the real EC-168
+                # two-tier production path, with identical cache allocation.
+                legacy = (patch.object(attention, "_prepare_mirror_segments",
+                                       return_value=()) if policy == "legacy_mixed" else nullcontext())
                 layouts = []
                 def observe(_, args, kwargs):
                     layouts.append(kwargs["key_layout"])
@@ -1262,7 +1341,8 @@ class TestObservationHierarchy(unittest.TestCase):
                 torch.manual_seed(16804)
                 try:
                     with (patch.object(attention, "_STATIC_ATTENTION_PAIR_BYTES", budget),
-                          fallback, patch.object(attention, "spatial_norm", wraps=norm) as calls):
+                          fallback, legacy,
+                          patch.object(attention, "spatial_norm", wraps=norm) as calls):
                         with torch.autocast("cpu", dtype=torch.bfloat16, enabled=amp):
                             level, geometry = stage(
                                 tokens, None, same_max_k=0, seed=5,
@@ -1270,8 +1350,17 @@ class TestObservationHierarchy(unittest.TestCase):
                             self.assertIsNone(geometry)
                             fwd_rng = torch.get_rng_state().clone()
                             level.features.float().square().sum().backward()
-                        expected = {"stream": (12, 24), "full": (8, 14), "mixed": (6, 9)}
+                        expected = {"stream": (12, 24), "full": (8, 14),
+                                    "legacy_mixed": (6, 9), "mixed": (6, 9)}
                         self.assertEqual(calls.call_count, expected[policy][int(cp)])
+                        # Count vector rows, not just Python norm invocations.
+                        # Mixed cache preparation covers 140 directed edges;
+                        # each hole previously evaluated 60, now only 18.
+                        edges = {"stream": (600, 1200), "full": (296, 512),
+                                 "legacy_mixed": (320, 500), "mixed": (194, 248)}
+                        self.assertEqual(sum(c.args[0].numel() // 3
+                                             for c in calls.call_args_list),
+                                         edges[policy][int(cp)])
                 finally:
                     for handle in handles:
                         handle.remove()
@@ -1282,7 +1371,8 @@ class TestObservationHierarchy(unittest.TestCase):
                     self.assertIsNone(bank)
                 else:
                     full = attention._AttentionPairChunk
-                    middle = attention._AttentionDistanceChunk if policy == "mixed" else type(None)
+                    middle = (attention._AttentionDistanceChunk
+                              if policy in ("legacy_mixed", "mixed") else type(None))
                     self.assertEqual([type(p) for p in bank.chunks],
                                      [full, middle, type(None), full])
                     self.assertEqual(sum(t.untyped_storage().nbytes()

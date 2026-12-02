@@ -1,6 +1,44 @@
-# RGFormer 施工证据 · v4.1.168 / EC-168
+# RGFormer 施工证据 · v4.1.169 / EC-169
 
-本文件记录当前施工证据与关键历史实测。EC-168 的生产实现及 CPU 证据如下；EC-167 及更早记录保留。历史描述以现行源码为准。
+本文件记录当前施工证据与关键历史实测。EC-169 的生产实现及 CPU 证据如下；EC-168 及更早记录保留。历史描述以现行源码为准。
+
+## EC-169 · Encoder 静态同集合 Attention 反向边距离复用
+
+**状态：** 生产功能优化完成。输入基线 v4.1.168 / Git `026aa74cb14e31319dd929730b0c64e13d7ca417`，输入 ZIP SHA256 `2c7388d92aa7106869209a69b50aca02f5022b42b2c49f297a732d641ee46aa0`。
+本轮自主选取 EC-168 在实际同集合 Attention 未缓存查询块中重复计算已缓存反向边距离的问题。属于不改变模型数学的有界资源优化，不是新的网络或已证明的工业训练缺陷。
+
+### 生产实现
+
+依据 DESIGN §3.3 / §8.3 / §9.2，EC-169 保持 EC-168 原有完整块优先、独立 FP32 距离二级缓存和单集合 1 MiB 预算。对尚未入选的原 query_chunk，使用同一静态有序锚点集合已缓存查询行的反向边距离：欧氏距离对称，但仍直接重建原方向 Δxyz 与真实边 mask，仅对没有缓存来源的 key 区间计算原稳定 FP32 spatial_norm。完整缓存的距离通道只建立已预算存储的视图，独立距离缓存直接引用，不新增持久张量存储；连续空缺合并为区间，计划超过8个区间则回退 EC-168 原整块范数，避免合法极小 query_chunk 引入无界零散复制。原四通道描述符按当前块一次构造，所有 key、独立 learned bias、Q/K/V、SDPA、autocast、Dropout/DropPath、RNG、live 坐标 VJP、padding 和非重入 checkpoint 保持，不修改参数、配置、模型文件或数据 schema。真实三层 EncoderStage B=2、M=10、chunk=3、1600字节缓存的 EC-168→EC-169 稳定范数向量数前向320→194，含完整 residual checkpoint 重放500→248；CPU FP32/BF16 前向一致，输入及参数梯度、RNG 对照通过。新增直接几何与存储专项一项，扩展真实三层专项并保留既有回归；本轮最终定向 CPU 11项全部通过（15.314秒）。向量数减少不等于时间或峰值显存改善；目标 Windows/CUDA BF16、真实数据及全部原有效待验集中完成。
+
+- `rgformer/attention.py`：新增私有 `_AttentionDistanceSegment` / `_AttentionMirroredChunk`，在原缓存选择之后建立同一 key 顺序的镜像距离区间计划。缓存拥有的 tensor 保持不变，full 行的 `features[...,3:4]` 仅是已有 backing storage 视图；缺失行连续区间合并。计划超过8个区间则保留既有完整/距离缓存、缺失块回退整块范数；全缓存或无缓存时不建立镜像计划。只有原静态同集合、坐标/mask/partition 身份条件成立时才消费。每个缺失块直接按原方向生成 `delta` 和真实边 mask，一次分配当前块四通道输出；从已有反向边取标量距离，未知区间使用原 `spatial_norm`，逐段写入对应 key 位置。禁止把反向位移取负作为原位移的替代；live 坐标不 detach、不使用镜像，保留原连续 VJP。
+- 原 `SpatialAttention` 只为合格空缺块将不可变镜像计划作为显式 checkpoint 参数；缓存行已有引用，不新增持久几何数组。不改变 Encoder 的作用域、缓存字节策略或其他模块的数学和接口。缓存仅供静态坐标，切片 copy 与临时 FP32 描述符在该块内消费。
+- `tests/observation_encoder.py`：新增 `test_static_mirrored_distances_exact_directed_geometry_and_storage`，扩展 `test_encoder_stage_mixed_static_distance_chunks_with_checkpoint`，以仅禁用镜像计划的 EC-168 生产路径为独立对照（原两个缓存 tier 完全相同）。
+
+### 实际 CPU 证据
+
+Python 3.13.5 / PyTorch 2.10.0+cpu，CUDA unavailable；OMP/MKL threads=1。最终 `unittest -v` 11项通过、0失败、0错误（15.314秒）。首次扩展测试运行中 EC-168 对照 patch 未接入 `with`，导致对照仍执行新实现并报告194≠320；修正测试接线后全组通过，未修改生产逻辑来迎合错误期望。之后补齐碎片化计划防御和直接测试，最终再次执行11项全部通过。解释器启动的环境内置 spreadsheet warmup 提示与模型无关，测试进程实际退出0。
+
+- 直接几何：预算0/80/340/1360/1600/3400字节，覆盖无缓存、短尾 distance/full、非相邻完整缓存、混合缓存、全缓存；±1e30、次正规、签名零、重复点、NaN padding、全空样本，镜像重建四通道 FP32 与原直接构造按 int32 位模式一致，真实边 mask 一致；镜像引用的 storage 地址均属于原有缓存，未增加 backing storage。B=1、M=33、chunk=1、10块完整缓存的碎片化计划触发回退，原缓存不丢弃。
+- 真实三层 EncoderStage B=2、M=10、chunk=3、混合缓存1600字节，原 query 分区 3/3/3/1。完整块0、3，距离块1，缺失块2；原缓存准备计算140个向量，缺失块原来每层60个，现仅未缓存3个 key×3个 query×B=2，即18个。前向含准备 320→194，完整 residual checkpoint 前向+重放 500→248；稳定范数调用次数分别保持6和9（变化是每次工作量）。同一 cache storage、相同层独立 learned bias、输出逐元素一致，原输入及参数 VJP 按原正式测试容差、RNG 均通过；该小容量真实模块不是默认整网性能测量。
+- 直接相关测试实际列表：
+  - `tests.observation_encoder.TestSpatialAttention.test_static_mirrored_distances_exact_directed_geometry_and_storage`：PASS
+  - `tests.observation_encoder.TestObservationHierarchy.test_encoder_stage_mixed_static_distance_chunks_with_checkpoint`：PASS
+  - `tests.observation_encoder.TestSpatialAttention.test_static_distance_chunks_exact_storage_identity_and_fallback`：PASS
+  - `tests.observation_encoder.TestSpatialAttention.test_partial_static_pairs_preserve_partition_rng_and_backward`：PASS
+  - `tests.observation_encoder.TestObservationHierarchy.test_encoder_stage_partial_attention_pairs_with_checkpoint`：PASS
+  - `tests.observation_encoder.TestSpatialAttention.test_static_attention_pairs_budget_identity_and_live_fallback`：PASS
+  - `tests.observation_encoder.TestObservationHierarchy.test_encoder_static_attention_pair_geometry_reuse`：PASS
+  - `tests.observation_encoder.TestSpatialAttention.test_same_set_attention_requires_identity_not_storage_or_equal_masks`：PASS
+  - `tests.observation_encoder.TestSpatialAttention.test_attention_query_checkpoint_matches_whole_attention`：PASS
+  - `tests.observation_encoder.TestObservationHierarchy.test_encoder_attention_layout_reuse_real_hierarchy`：PASS
+  - `tests.observation_encoder.TestObservationHierarchy.test_encoder_attention_layout_live_coordinates_and_isolation`：PASS
+
+### 资源边界与目标待验
+
+原默认 B=1、chunk=128、M=1024/384/128、深度2/3/4 的缓存内容保持 EC-168 的2距离块/1完整+1距离块/全部1完整块，实际预算仍为1048576/1032192/278528字节。按原形状推导含准备前向范数向量数 EC-168→EC-169 分别为1835008→1441792、245760→147456、16384→16384。此处为理论工作量而非真实默认整网运行、耗时或显存证据。镜像转置读取、非连续 delta 切片、多个 copy 及最终特征初始化均有资源成本，可能抵消局部范数节省；8区间上限是内部工程策略、并非正式容量或精度限制。设备 norm 后端及 FTZ、非连续访存与 allocator、原生 SDPA、实际学习仍须目标设备实测。
+
+未重跑完整 `test_core`、完整 `observation_encoder`、训练/部署 CLI；无目标 CUDA、真实工业数据或目标 Windows 环境。原设计/数据/整体施工规范、正式和 smoke 配置、全部历史有效待验及实际证据保留；按 `DEFERRED_VALIDATION.md` 和 README §7 统一完成，不要求用户本轮分散验证。
 
 ## EC-168 · Encoder 静态同集合 Attention FP32 距离二级有界复用
 
