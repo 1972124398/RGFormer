@@ -1,6 +1,44 @@
-# RGFormer 施工证据 · v4.1.173 / EC-173
+# RGFormer 施工证据 · v4.1.174 / EC-174
 
-本文件记录现行施工证据及关键历史实测。EC-172 及更早记录保留；历史缓存策略描述以各轮当时实现为准。
+本文件记录现行施工证据及关键历史实测。EC-173 及更早记录保留；历史缓存策略描述以各轮当时实现为准。
+
+## EC-174 · 静态流式 Attention 描述符直写与距离工作区复用
+
+**状态：** 生产实现完成，相关 CPU 功能测试通过。输入基线 v4.1.173 / Git `81a0bc35b38c3cb9c42c11e4f6524768f775b0e9`，输入 ZIP SHA256 `622dd81c06f521cfdcddef7b4441959667cfe57e247d0bf1d5b982db0e560a02`。本轮自主选择 EC-173 尚未覆盖的实际几何临时分配路径；不改变模型数学，不宣称存在已证实的工业数据学习缺陷。
+
+### 生产实现
+
+依据 DESIGN §3.3 / §8.3 / §9.2，EC-174 补齐 EC-173 的静态几何工作路径：普通流式 Attention（包括未缓存的同集合及独立 query/key 记忆）在两侧坐标均无反向梯度且无 forward-mode tangent 时，直接写最终连续 FP32 四通道描述符；完整、普通距离、镜像与紧凑缓存沿用原选择及消费逻辑。距离缓存准备中的普通整行、镜像缺口和紧凑矩形改为对本次减法新分配的三通道位移原地屏蔽，不再保留独立 masked copy。真实边 mask、FP32 稳定 spatial_norm、全 key SDPA、逐层独立 learned bias、Q/K/V、autocast、Dropout/DropPath、两类非重入 checkpoint 与 RNG、1 MiB 单集合缓存预算均保持。任一侧可微坐标保留原 out-of-place 计算图；forward dual 也不允许静态缓存及 out= 直写，不 detach。不修改参数、配置、持久状态及文件字段。默认 Fine 局部 B=1 Q=128 K=1024 的 CPU profiler 正 self 分配累计：普通流式描述符 10747904→7602176 B；距离准备的位移与 mask 子步骤 3407872→1835008 B。这仅是局部累计分配而非 allocator 峰值、整网速度或 CUDA 显存实测。新增3项 CPU 功能专项，最终26项相关 CPU 测试全部通过（17.752秒，0失败/错误）；目标 Windows/CUDA BF16、真实数据学习及全部旧待验统一完成。
+
+- `rgformer/attention.py`：`_attend_chunk` 的普通流式分支显式允许静态描述符直写，不依赖缓存命中，也不以同集合身份推断不同 query/key 可共享缓存。`_static_positions` 同时检查 `requires_grad` 和 `torch.autograd.forward_ad.unpack_dual(...).tangent`；只有普通静态位置才走 out=。`_prepare_static_attention_pairs` 拒绝带前向微分 tangent 的位置，避免静态化连续坐标。任一侧 live 时保留 `_spatial_edge_delta` 的非原位屏蔽和原 `spatial_norm` 可微图；没有通过 detach、禁用梯度或临时改变训练模式获得资格。只针对现有 eager 实现，不新增 torch.func/vmap/compile 支持承诺。
+- `_spatial_edge_delta(..., static=True)` 在确认静态时对本次减法自有三通道存储执行 `masked_fill_`。`_prepare_dense_distance` 的整行和镜像缺口以及紧凑矩形的距离准备使用该路径。不会修改输入位置、mask、其他缓存或持久张量；有效距离及独立 FP32 缓存 backing storage 保持，未更换范数算法。其余普通可微调用默认路径保持原样。
+- 无缓存流式路径通过 EC-173 的四通道最终存储直接构造；原 query_chunk、全 key、real-edge mask、空间偏置及 SDPA 调用保持。静态判定与缓存身份/预算资格独立；异源集合仅可独立构造，不获得同集合缓存复用资格。
+
+### 功能证据
+
+- `tests.observation_encoder.TestSpatialAttention.test_uncached_static_attention_direct_geometry_and_live_fallback`：非连续异源坐标、独立掩码、宽尺度和次正规、signed zero、空 bank、NaN padding、实际 out 与最终 descriptor 同 backing storage；CPU BF16 autocast/inference_mode；一侧 live 的实际 VJP、无效行零梯度及前向 dual 的 primal/tangent 保持，并拒绝 dual cache。
+- `test_uncached_static_attention_real_forward_backward_and_rng`：独立真实 K/V 投影和跨记忆 Attention，无缓存的三块原分区，每块全7 key；实际 FP32/CPU BF16 checkpoint、Dropout、输出、Q/K 输入及全部参数 VJP、空 bank、原 RNG。对照保留 EC-173 普通流式构造；3次直接写入（checkpoint 含重放6次）。
+- `test_static_distance_preparation_masks_owned_displacement`：普通首距、镜像缺口、紧凑矩形及完整短尾策略；比较原 out-of-place 路径，实际 mask 原位写入和返回位移 storage 同一，缓存类型、字节、FP32 位模式与真实边 mask 一致，输入未改写。
+
+Python 3.13.5 / PyTorch 2.10.0+cpu，CUDA unavailable，OMP/MKL threads=1。新增3项定向测试 1.331秒，全部通过；最终包含该3项及此前相关回归的26项测试 17.752秒，退出0，无失败、错误或跳过。两次运行不是两组不重叠的测试数。环境内置 spreadsheet warmup 启动警告与工程无关，不影响实际测试。
+
+最终回归入口：
+
+```text
+python -m unittest -v tests.observation_encoder.TestSpatialAttention tests.observation_encoder.TestObservationHierarchy.test_encoder_stage_compact_static_distance_suffix_with_checkpoint tests.observation_encoder.TestObservationHierarchy.test_encoder_stage_mixed_static_distance_chunks_with_checkpoint tests.observation_encoder.TestObservationHierarchy.test_encoder_stage_partial_attention_pairs_with_checkpoint tests.observation_encoder.TestObservationHierarchy.test_encoder_static_attention_pair_geometry_reuse tests.observation_encoder.TestObservationHierarchy.test_encoder_attention_layout_reuse_real_hierarchy tests.observation_encoder.TestObservationHierarchy.test_encoder_attention_layout_live_coordinates_and_isolation
+```
+
+### 局部资源证据及边界
+
+CPU profiler `profile_memory=True`，对各 `prof.events()` 正 `self_cpu_memory_usage` 求和。原 EC-173 与新路径以相同 B=1、Q=128、K=1024 及尾24 key padding 的随机坐标形状分别执行局部函数（未固定跨进程随机坐标；分配形状相同）。独立功能测试在同一具体输入上验证位模式、输出与梯度。
+
+| 子步骤 | EC-173 | EC-174 | 减少字节 |
+| --- | ---: | ---: | ---: |
+| 无缓存 descriptor（含 spatial_norm，不含 MLP/SDPA） | 10747904 | 7602176 | 3145728 |
+| 距离缓存准备的位移 + mask（不含 norm） | 3407872 | 1835008 | 1572864 |
+
+不把两个不同子步骤的数字相加视作每个 Attention 块的节省；不等同于实际 allocator 峰值或整网加速。streamed norm 输入为末维3、边 stride=4 的视图，设备后端和 FTZ 可能存在不同舍入或代价。最终 descriptor 大小、缓存预算和学习路径不变；完整最终分配发生在 norm 前，不能承诺各场景峰值都下降。未重跑完整 test_core、训练/部署 CLI 或整个 observation_encoder 模块。目标 Windows/Python3.11/CUDA BF16、真实数据及此前全部有效待验统一保留。
+
 
 ## EC-173 · Encoder 静态 Attention 描述符最终存储直接构造
 

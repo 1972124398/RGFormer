@@ -333,3 +333,6 @@ EC-91 整理版不取消任何未完成的验收条款。统一用户验证顺�
 
 - [x] EC-173：完整缓存准备及普通距离/镜像/紧凑消费直接写最终 FP32 描述符、原真实边 mask、实际 backing storage、位模式、宽/极小坐标、空样本和 padding、live VJP、FP32/CPU BF16、inference_mode、原两类 checkpoint 与 RNG；23项相关 CPU 测试分两次通过。默认 Fine 局部已缓存距离消费正 self CPU 分配累计5505024→2359296 B，最终输出存储保持。
 - [ ] EC-173：目标 Windows/CUDA BF16、非连续 stride=4 写入及 norm、实际 FTZ/allocator/吞吐、整网真实数据学习及全部累计待验。
+
+- [x] EC-174：无缓存及异源静态 descriptor 直接写最终存储；普通/镜像缺口/紧凑距离准备原位屏蔽自有位移；实际 backing storage、FP32 位模式、宽/极小、NaN padding、空 bank、单侧 live VJP、forward dual 回退、FP32/CPU BF16、inference_mode、全 key、两类 checkpoint 与 RNG；26项相关 CPU 功能测试全通过。默认 Fine 局部流式描述符与距离位移子步骤正 self CPU 分配累计分别少3145728 B及1572864 B。
+- [ ] EC-174：目标 Windows/CUDA BF16、真实 FP32 norm/FTZ、stride=4 非连续读写/判定/分配代价、实际吞吐与整网真实学习及全部累计待验。

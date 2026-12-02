@@ -1,12 +1,12 @@
-# RGFormer 工程 v4.1.173 · 技术 v4.1.1 / 数据 v1.1.1 / 施工 v3.1
+# RGFormer 工程 v4.1.174 · 技术 v4.1.1 / 数据 v1.1.1 / 施工 v3.1
 
-**当前状态：EC-173 源码施工交付候选。** 原整体方案阶段 A–C 的数据、网络、监督、训练、评价、权重、统一生成、导出及诊断链路已接通，EC-21 至 EC-173 的数值与工程整改均保留于当前源码和测试。小容量 CPU 功能已联调；目标 Windows/Python 3.11/CUDA BF16、真实 TensorBoard、第三方 PLY 读回、真实数据学习、正常 EOS 与默认容量性能尚未完整验收。本包不是已训练模型产品，不含真实工业数据库或预训练权重。
+**当前状态：EC-174 源码施工交付候选。** 原整体方案阶段 A–C 的数据、网络、监督、训练、评价、权重、统一生成、导出及诊断链路已接通，EC-21 至 EC-174 的数值与工程整改均保留于当前源码和测试。小容量 CPU 功能已联调；目标 Windows/Python 3.11/CUDA BF16、真实 TensorBoard、第三方 PLY 读回、真实数据学习、正常 EOS 与默认容量性能尚未完整验收。本包不是已训练模型产品，不含真实工业数据库或预训练权重。
 
-本包在 v4.1.172 / EC-172 基线上完成 EC-173，工程版本递增为 v4.1.173；技术、数据、整体施工规范和配置保持不变。以 `RGFormer_CONSTRUCTION_PLAN_ONE_PASS_v3.1.md` 为正式施工方案；继续施工以 `AGENTS.md`、当前源码、`CONSTRUCTION_CHECKLIST.md` 和 `DEFERRED_VALIDATION.md` 为准。用户仍按实际需要逐轮推进，交付完整 ZIP。
+本包在 v4.1.173 / EC-173 基线上完成 EC-174，工程版本递增为 v4.1.174；技术、数据、整体施工规范和配置保持不变。以 `RGFormer_CONSTRUCTION_PLAN_ONE_PASS_v3.1.md` 为正式施工方案；继续施工以 `AGENTS.md`、当前源码、`CONSTRUCTION_CHECKLIST.md` 和 `DEFERRED_VALIDATION.md` 为准。用户仍按实际需要逐轮推进，交付完整 ZIP。
 
-本地 Git main 延续上一精简包的 Git 基线，本次追加 EC-173 Encoder 静态 Attention 描述符最终存储直接构造提交，不恢复精简前的旧施工提交、reflog 或历史对象。原 EC-91 Git HEAD 为 `2e4a9c4712c9e384c9180202eaf8b500a85c6a07`；原始 ZIP 是完整历史备份。已存在远端历史时不得用此整理版强制覆盖，详见 `GITHUB_SETUP.md`。
+本地 Git main 延续上一精简包的 Git 基线，本次追加 EC-174 静态流式 Attention 描述符直写与距离工作区复用提交，不恢复精简前的旧施工提交、reflog 或历史对象。原 EC-91 Git HEAD 为 `2e4a9c4712c9e384c9180202eaf8b500a85c6a07`；原始 ZIP 是完整历史备份。已存在远端历史时不得用此整理版强制覆盖，详见 `GITHUB_SETUP.md`。
 
-依据 DESIGN §3.3 / §8.3 / §9.2，EC-173 将静态 Attention 已缓存/镜像距离路径及完整缓存构建中的有向 Δxyz 直接写入最终连续 FP32 四通道描述符的前三通道视图，使用 out= 减法与原地有效边屏蔽，距离写入第四通道；不再分配独立三通道位移及其 masked copy，也不再拼接/复制独立位移。仅由现有静态缓存构建或距离/镜像消费入口启用，且 query/key 坐标均不需要反向梯度；普通流式/live 坐标保持原可微构造。保留 EC-167–172 缓存选择、1 MiB 单集合 backing storage 预算、原 FP32 有向位移/稳定范数、真实边 mask、全 key SDPA、独立 learned bias/Q/K/V、原生 autocast、Dropout/DropPath、两类非重入 checkpoint 与 RNG。无模型参数、配置、持久状态或文件字段变化。实际默认 Fine 局部 B=1 Q=128 K=1024 的已缓存距离消费（不含距离准备、MLP/SDPA、整网），CPU profiler 的正 self_cpu_memory_usage 累计分配 5505024→2359296 B，减少3145728 B（3 MiB）；四通道输出2048 KiB及 mask 逐位一致，cache storage 不变。全/镜像缓存在计算范数时读取步长4的前三通道视图；局部累计分配减少不等于 allocator 峰值或实际吞吐改善，尤其完整新建描述符会在范数归约前分配第四通道，目标布局代价待测。22项既有相关 CPU 回归（13.270秒）及新增1项专项（0.020秒）分别通过，共23项，0失败/错误；目标 Windows/CUDA BF16、真实工业数据及全部累计待验集中完成。
+依据 DESIGN §3.3 / §8.3 / §9.2，EC-174 补齐 EC-173 的静态几何工作路径：普通流式 Attention（包括未缓存的同集合及独立 query/key 记忆）在两侧坐标均无反向梯度且无 forward-mode tangent 时，直接写最终连续 FP32 四通道描述符；完整、普通距离、镜像与紧凑缓存沿用原选择及消费逻辑。距离缓存准备中的普通整行、镜像缺口和紧凑矩形改为对本次减法新分配的三通道位移原地屏蔽，不再保留独立 masked copy。真实边 mask、FP32 稳定 spatial_norm、全 key SDPA、逐层独立 learned bias、Q/K/V、autocast、Dropout/DropPath、两类非重入 checkpoint 与 RNG、1 MiB 单集合缓存预算均保持。任一侧可微坐标保留原 out-of-place 计算图；forward dual 也不允许静态缓存及 out= 直写，不 detach。不修改参数、配置、持久状态及文件字段。默认 Fine 局部 B=1 Q=128 K=1024 的 CPU profiler 正 self 分配累计：普通流式描述符 10747904→7602176 B；距离准备的位移与 mask 子步骤 3407872→1835008 B。这仅是局部累计分配而非 allocator 峰值、整网速度或 CUDA 显存实测。新增3项 CPU 功能专项，最终26项相关 CPU 测试全部通过（17.752秒，0失败/错误）；目标 Windows/CUDA BF16、真实数据学习及全部旧待验统一完成。
 
 历史 EC-172：依据 DESIGN §3.3 / §8.3 / §9.2，EC-172 将 EC-169–171 的静态同集合反向边距离复用前移到完整描述符及普通 FP32 距离缓存的构建阶段。缓存构建按原两级优先级、预算和 query_chunk 选择同样的槽位；在不超过8个原查询块时，已建立的完整或普通距离行（包括独立完整短尾）为后续块提供反向距离视图，缺失区间才调用原稳定 spatial_norm。完整块仍按原方向生成 Δxyz 及真实边 mask，普通距离块仅对缺失区间构造位移，直接写入独立连续 FP32 距离张量。无来源、超过8块、live 坐标、异源集合保留原有路径，EC-171 紧凑矩形和消费策略不变。不新增模型参数、持久状态、配置或文件字段，不修改学习型 bias、独立 Q/K/V、全 key SDPA、原生 autocast、Dropout/DropPath、checkpoint 和跨步梯度。单集合 backing storage 预算仍为1 MiB，新增路径不改变缓存类型、覆盖或实际保留字节。真实三层 EncoderStage B=2、M=10、Q=3 下，全完整缓存的前向及含重放范数向量均200→128（3400 B）；EC-171 紧凑策略134→128（1576 B），原普通混合策略前向194→164、含重放248→218（1600 B）。默认 Fine 的实际静态几何缓存构建 B=1、M=1024、Q=128、1 MiB 普通距离两行，范数向量262144→245760，缓存字节不变。FP32/CPU BF16 前向、梯度、RNG、真实 backing storage 和极端坐标的 FP32 位模式对照通过。直接相关22项 CPU 测试全部通过（12.124秒，0失败、0错误）；目标 Windows/CUDA BF16、真实数据与全部旧待验统一完成。
 
@@ -129,7 +129,7 @@ EC-123 修复 CPU float64 评价相对旋转系数的舍入余量在窄相位丢
 | `tools/check_package.py` | 标准库联调材料核验脚本（不是模型实现或生产数据审查器） |
 | `PACKAGE_CHECK.txt` | 原施工包静态/人工样例检查记录 |
 | `FINAL_PACKAGE_CHECK.txt` | 本次施工及交付核验结果（非模型验收报告） |
-| `CONSTRUCTION_REPORT.md` | 当前施工证据、关键历史实测及最新 EC-173 记录 |
+| `CONSTRUCTION_REPORT.md` | 当前施工证据、关键历史实测及最新 EC-174 记录 |
 | `DEFERRED_VALIDATION.md` | 累计环境待验证事项及后续联调要求 |
 | `VERSION` | 工程交付版本（独立于技术规范版本） |
 | `SHA256SUMS.txt` | 当前施工快照完整性清单 |
@@ -165,7 +165,7 @@ py -3.11 -m venv .venv
 
 可直接使用以下开工指令：
 
-> 以本包 v4.1.173 / EC-173 为当前基线接续施工。通读 AGENTS.md、DESIGN、DATA_SPEC、整体施工方案、当前状态、最新实测证据及待验事项；继承全部现有实现，按正式规范选择一个有明确证据、实际价值的工程问题必要时完成下一项 EC-174。先复现再修复，执行真实相关回归，保留设计、配置、数据契约、完整跨步梯度、统一生成及既有测试。记录实际结果和边界；完成生产修复后同步工程版本并交付完整精简 ZIP。若仅完成诊断、尚无真实修复或环境受限，如实记录，不虚增 EC。目标设备和真实数据库实测按 DESIGN §11.2 统一推进。
+> 以本包 v4.1.174 / EC-174 为当前基线接续施工。通读 AGENTS.md、DESIGN、DATA_SPEC、整体施工方案、当前状态、最新实测证据及待验事项；继承全部现有实现，按正式规范选择一个有明确证据、实际价值的工程问题必要时完成下一项 EC-175。先复现再修复，执行真实相关回归，保留设计、配置、数据契约、完整跨步梯度、统一生成及既有测试。记录实际结果和边界；完成生产修复后同步工程版本并交付完整精简 ZIP。若仅完成诊断、尚无真实修复或环境受限，如实记录，不虚增 EC。目标设备和真实数据库实测按 DESIGN §11.2 统一推进。
 
 当前训练优化执行引擎、自主生成、几何评分、固定集合正式评价及权重文件闭环已实现。训练、独立 JSON、checkpoint 评价及推理 CLI 均已接通正式后端；失败路径以非零退出码结束，不生成虚假的模型、预测或指标。包内不包含预训练权重或真实数据。
 
@@ -178,7 +178,7 @@ py -3.11 -m venv .venv
 .\.venv\Scripts\python.exe infer.py --help
 ```
 
-现有统一测试入口覆盖数据、几何、各级网络及缓存、完整跨步梯度、正式监督、训练优化、评价事务、权重、推理、导出、日志和诊断，并保留截至 EC-173 的全部专项回归代码。正式模型测试应依据 DESIGN §11 和验收清单完整补齐；目标设备/真实数据未测项与未完成代码须明确区分。
+现有统一测试入口覆盖数据、几何、各级网络及缓存、完整跨步梯度、正式监督、训练优化、评价事务、权重、推理、导出、日志和诊断，并保留截至 EC-174 的全部专项回归代码。正式模型测试应依据 DESIGN §11 和验收清单完整补齐；目标设备/真实数据未测项与未完成代码须明确区分。
 
 正式网络接口供训练与生成外层调用：`RGFormer(model, geometry)`；新训练显式 `initialize_for_training(h0)`（部署严格加载不执行）；`set_runtime(sampling_seed=..., grid_resolution=..., compute=..., checkpoint=...)`；样本 autocast 内依次 `encode(points, point_mask)`、`init_decode_state(memory)`、`decode_step(memory, state, prev_plate)`。输入 FP32 XYZ 和 bool mask，第一次传 `None`，仅在外层 ADD 后把候选 Plate 传入下一步。网络不作 EOS 判定或限制历史长度；阶段全局 matmul precision、冻结由训练引擎负责，生成运行保护由已实现的统一生成外层负责；正式训练损失与单样本反向已实现。
 
@@ -309,4 +309,4 @@ JSONL 为完整事件记录；CSV/TensorBoard 不重新计算指标。训练更�
 4. 小规模学习链路确认后，再使用原默认容量、真实数据库和真实板数执行第4节独立性能诊断。先不启用 profiler 记录实际峰值/墙钟/数据等待，然后另开目录记录 SDPA 实际算子。单样本/少量样本、默认容量资源、正式随机训练按此顺序推进，不能用 CPU 时间推断目标 GPU。
 5. 最后正式训练及独立部署：在新 run 中使用指向实际快照的正式配置；保存 `events.jsonl`、CSV、TensorBoard events、模型来源、独立 `metrics.json` / `run.json`、必要预测与环境信息。真实失败时回传日志与可复现配置，按问题修复。无训练恢复功能，不覆盖已完成 run。
 
-有效待验要求集中在 DEFERRED_VALIDATION.md；关键历史实测及最新 EC-173 证据见 CONSTRUCTION_REPORT.md。完整历史详见原始 ZIP。正式配置未被调整为 CPU 或缩减容量；实际依赖版本与驱动兼容性在目标设备确认后记录。
+有效待验要求集中在 DEFERRED_VALIDATION.md；关键历史实测及最新 EC-174 证据见 CONSTRUCTION_REPORT.md。完整历史详见原始 ZIP。正式配置未被调整为 CPU 或缩减容量；实际依赖版本与驱动兼容性在目标设备确认后记录。

@@ -118,13 +118,30 @@ def prepare_attention_features(key_features, key_mask):
     return zero_invalid(key_features, key_mask)
 
 
-def _spatial_edge_delta(qpos, kpos, active, key_mask):
+def _static_positions(*positions: torch.Tensor) -> bool:
+    """Only plain coordinates may use non-differentiable scratch writes.
+
+    A forward-mode dual can carry a tangent even with requires_grad=False.
+    Keep it on the ordinary live path too; never detach to gain eligibility.
+    """
+    return all(not pos.requires_grad
+               and torch.autograd.forward_ad.unpack_dual(pos).tangent is None
+               for pos in positions)
+
+
+def _spatial_edge_delta(qpos, kpos, active, key_mask, *, static: bool = False):
     """The same masked FP32 displacement for every descriptor path."""
     # Real edges only, including for an empty bank's dummy key.
     # Mask BEFORE the norm and learned MLP to protect their VJPs.
     pair_valid = active[:, :, None] & key_mask[:, None, :]
-    delta = (qpos[:, :, None, :] - kpos[:, None, :, :]
-             ).masked_fill(~pair_valid[..., None], 0)
+    delta = qpos[:, :, None, :] - kpos[:, None, :, :]
+    if static and _static_positions(qpos, kpos):
+        # Distance-only preparation needs a contiguous three-channel
+        # scratch, not a second allocation for its masked copy. The
+        # subtraction owns this storage; neither input is ever modified.
+        delta.masked_fill_(~pair_valid[..., None], 0)
+    else:
+        delta = delta.masked_fill(~pair_valid[..., None], 0)
     return delta, pair_valid
 
 
@@ -140,18 +157,18 @@ def _spatial_edge_features(qpos, kpos, active, key_mask, *,
     The mirrored path similarly reuses only scalar distances from the
     reverse edges of already cached static query rows.
     """
-    # A cache-owned descriptor (including preparation of a full row) has
-    # static coordinates. Construct its directed displacement in the FINAL
+    # A static streamed descriptor or a cache-owned descriptor may form
+    # its directed displacement in the FINAL
     # contiguous four-channel allocation. The three-channel view is never
     # returned or retained separately; both the subtraction and the
     # padding mask write it in place. This removes a full delta allocation,
     # its masked copy, and the delta copy into the final descriptor.
     #
-    # The out= operation is deliberately confined to the static cache
-    # path. Ordinary streamed/live geometry retains its original graph,
-    # including differentiable coordinates with a frozen attention block.
+    # Both cached and uncached readers can opt in, but live geometry
+    # retains its original graph, including differentiable coordinates
+    # with a frozen attention block. A forward dual is also live.
     direct = ((static or distance is not None or mirror is not None)
-              and not qpos.requires_grad and not kpos.requires_grad)
+              and _static_positions(qpos, kpos))
     features = None
     if direct:
         pair_valid = active[:, :, None] & key_mask[:, None, :]
@@ -253,7 +270,8 @@ def _prepare_dense_distance(positions, key_mask, start, end, mirror):
     qpos = positions[:, start:end]
     active = key_mask[:, start:end]
     if mirror is None:
-        delta, valid = _spatial_edge_delta(qpos, positions, active, key_mask)
+        delta, valid = _spatial_edge_delta(
+            qpos, positions, active, key_mask, static=True)
         del valid
         return spatial_norm(delta, keepdim=True)
     distance = positions.new_empty((positions.shape[0], end - start,
@@ -262,7 +280,8 @@ def _prepare_dense_distance(positions, key_mask, start, end, mirror):
         lo, hi = segment.start, segment.end
         if segment.rows is None:
             delta, valid = _spatial_edge_delta(
-                qpos, positions[:, lo:hi], active, key_mask[:, lo:hi])
+                qpos, positions[:, lo:hi], active, key_mask[:, lo:hi],
+                static=True)
             del valid
             dist = spatial_norm(delta, keepdim=True)
             del delta
@@ -369,7 +388,8 @@ def _prepare_static_attention_pairs(layout: AttentionKeyLayout, key_mask, *,
     """
     positions = layout.positions
     count = key_mask.shape[1]
-    if positions is None or positions.requires_grad or query_chunk < 1 or count == 0:
+    if (positions is None or not _static_positions(positions)
+            or query_chunk < 1 or count == 0):
         return None
     batch = key_mask.shape[0]
     smallest = count % query_chunk or min(query_chunk, count)
@@ -404,7 +424,8 @@ def _prepare_static_attention_pairs(layout: AttentionKeyLayout, key_mask, *,
                 # and a possible full short tail own the excluded columns.
                 delta, pair_valid = _spatial_edge_delta(
                     positions[:, start:end], positions[:, start:key_end],
-                    key_mask[:, start:end], key_mask[:, start:key_end])
+                    key_mask[:, start:end], key_mask[:, start:key_end],
+                    static=True)
                 del pair_valid
                 distance = spatial_norm(delta, keepdim=True)
                 del delta
@@ -489,7 +510,11 @@ class SpatialAttention(nn.Module):
                     pair = _spatial_edge_features(
                         qpos, kpos, active, key_mask, mirror=prepared_pair)
                 else:
-                    pair = _spatial_edge_features(qpos, kpos, active, key_mask)
+                    # Cache eligibility and scratch-write eligibility are
+                    # distinct. Even uncached/cross-bank rows can build
+                    # directly if both coordinate inputs are static.
+                    pair = _spatial_edge_features(
+                        qpos, kpos, active, key_mask, static=True)
                 # Mask ignored affine rows before hidden activations:
                 # zero geometry alone cannot remove learned biases.
                 # Each layer STILL runs its own learned spatial MLP.
