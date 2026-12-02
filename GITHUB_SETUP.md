@@ -1,6 +1,6 @@
 # GitHub 初始化及首次推送
 
-本 ZIP 包含现行本地 Git 仓库（`.git/`）及 `main` 分支的 v4.1.91 精简基线、恢复整理、EC-92 至 EC-178（现行 v4.1.178）提交。原 EC-91 HEAD 为 `2e4a9c4712c9e384c9180202eaf8b500a85c6a07`；完整旧提交及历史记录仍在原 ZIP，本包不是原历史的快进后继。不包含 GitHub 账号、访问令牌、远程地址、真实工业数据库或模型权重。
+本 ZIP 包含现行本地 Git 仓库（`.git/`）及 `main` 分支的 v4.1.91 精简基线、恢复整理、EC-92 至 EC-180（现行 v4.1.180）提交。原 EC-91 HEAD 为 `2e4a9c4712c9e384c9180202eaf8b500a85c6a07`；完整旧提交及历史记录仍在原 ZIP，本包不是原历史的快进后继。不包含 GitHub 账号、访问令牌、远程地址、真实工业数据库或模型权重。
 
 ## 1. 解压与核对
 
@@ -41,7 +41,7 @@ git push -u origin main
 ```powershell
 git init -b main
 git add .
-git commit -m "Initialize RGFormer construction package v4.1.178"
+git commit -m "Initialize RGFormer construction package v4.1.180"
 ```
 
 后续提交前如尚未设置本地 Git 身份，请以真实名称及 GitHub 认可的邮箱设置 `git config user.name` 和 `git config user.email`。本包初始提交使用不关联用户账号的中性本地作者 `RGFormer Bootstrap <bootstrap@local.invalid>`；没有写入用户级 Git 配置。

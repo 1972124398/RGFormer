@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和历史勾选状态保留；[x] 仅代表条目明确描述的既有测试范围，绝不意味着目标 GPU 或真实数据验收完成。EC-01 至 EC-178 的既有功能与专项测试保持，EC-179 追加 GC/CGC 动态权重首层宽指数抵消精确恢复、原 VJP 与真实前后向的实际功能对照。专项尚待验证事项集中在 DEFERRED_VALIDATION.md，关键历史证据及最新 EC-179 记录见 CONSTRUCTION_REPORT.md。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和历史勾选状态保留；[x] 仅代表条目明确描述的既有测试范围，绝不意味着目标 GPU 或真实数据验收完成。EC-01 至 EC-179 的既有功能与专项测试保持，EC-180 追加 GC/CGC 动态权重首层选中抵消项一次精确舍入、窄指数 sticky/tie-to-even、原 VJP 与真实前后向的实际功能对照。专项尚待验证事项集中在 DEFERRED_VALIDATION.md，关键历史证据及最新 EC-180 记录见 CONSTRUCTION_REPORT.md。
 
 ## P0 · 数据与基础接口
 
@@ -350,3 +350,6 @@ EC-91 整理版不取消任何未完成的验收条款。统一用户验证顺�
 
 - [x] EC-179：GC/CGC 动态权重首层宽指数候选精确求和、正负次正规数、中间溢出、tie-to-even、原屏蔽、广播 VJP/高阶方向、FP32/CPU BF16、实际 GC/CGC 参数梯度、checkpoint 与真实 GRC；15项定向 CPU 功能测试通过。
 - [ ] EC-179：目标 Windows/CUDA BF16、真实设备位模式/FTZ、整数 scatter/carry 与额外同步、实际峰值/吞吐、真实数据及全部累计待验。
+
+- [x] EC-180：选中有限四项的精确舍入（窄/宽指数、正负中点与 sticky、精确偶数舍入、原真实边隔离、分块、原 VJP、FP32/CPU BF16、实际 DynamicEdgeMLP、GC/CGC 参数梯度、checkpoint 与 GRC）；16项定向 CPU 功能测试通过。
+- [ ] EC-180：目标 Windows/CUDA BF16、存储位模式/FTZ、全部已选候选的整数工作区与实际同步/吞吐、真实数据和全部累计待验。

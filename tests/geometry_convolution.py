@@ -31,6 +31,26 @@ from rgformer._fp32_words import _exact_four_term_sum
 EPS = 1e-6
 
 
+def _affine_sum_reference_bits(row):
+    value = sum(Fraction.from_float(x) for x in row)
+    n = int(abs(value) * (1 << 149))
+    cut = max(n.bit_length() - 24, 0)
+    q, tail = divmod(n, 1 << cut)
+    half = 1 << cut
+    if 2*tail > half or (2*tail == half and q & 1):
+        q += 1
+    if q == 1 << 24:
+        q >>= 1
+        cut += 1
+    if q >= 1 << 23:
+        exponent = cut + 1
+        bits = ((exponent << 23) | (q & ((1 << 23)-1))
+                if exponent < 255 else 255 << 23)
+    else:
+        bits = q
+    return bits - (1 << 31) if value < 0 else bits
+
+
 def gc_config(**overrides):
     cfg = deepcopy(DEFAULT_CONFIG["model"]["gc"])
     cfg.update(bottleneck_dim=3, kernel_hidden_dims=[5], position_hidden_dims=[4],
@@ -1819,24 +1839,6 @@ class TestConvolutions(unittest.TestCase):
         # integer multiples of 2**-149. Round the signed exact sum directly
         # to FP32 bits (including ties-to-even and overflow). Do not round
         # through binary64, which can lose the low term at a midpoint.
-        def bits_reference(row):
-            value = sum(Fraction.from_float(x) for x in row)
-            n = int(abs(value) * (1 << 149))
-            cut = max(n.bit_length() - 24, 0)
-            q, tail = divmod(n, 1 << cut)
-            half = 1 << cut
-            if 2*tail > half or (2*tail == half and q & 1):
-                q += 1
-            if q == 1 << 24:
-                q >>= 1
-                cut += 1
-            if q >= 1 << 23:
-                exponent = cut + 1
-                bits = ((exponent << 23) | (q & ((1 << 23)-1))
-                        if exponent < 255 else 255 << 23)
-            else:
-                bits = q
-            return bits - (1 << 31) if value < 0 else bits
 
         rows = []
         # All associations, signed minimum subnormal, a nonzero fourth
@@ -1860,7 +1862,7 @@ class TestConvolutions(unittest.TestCase):
             rng.shuffle(row)
             rows.append(row)
         terms = torch.tensor(rows, dtype=torch.float32)
-        expected = torch.tensor([bits_reference(row) for row in terms.tolist()],
+        expected = torch.tensor([_affine_sum_reference_bits(row) for row in terms.tolist()],
                                 dtype=torch.int32)
         for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
             with self.subTest(device=device):
@@ -1868,9 +1870,8 @@ class TestConvolutions(unittest.TestCase):
                 exact = _exact_four_term_sum(data)
                 torch.testing.assert_close(exact.cpu().view(torch.int32),
                                            expected, rtol=0, atol=0)
-                # Production candidate policy stays unchanged. Only
-                # previously selected finite lanes with wide exponents
-                # use the exact exceptional fallback.
+                # Production candidate policy stays unchanged; every
+                # selected finite lane now uses the exact bounded sum.
                 ordinary = sum(data.unbind(-1)[1:], data[:,0])
                 largest = data.abs().amax(-1)
                 selected = ((ordinary.abs() <= largest * 2.**-8)
@@ -1906,6 +1907,86 @@ class TestConvolutions(unittest.TestCase):
                     torch.testing.assert_close(actual, reference, rtol=0, atol=0)
                 second = torch.autograd.grad(sum(v.sum() for v in g), upstream)[0]
                 torch.testing.assert_close(second, want*4, rtol=0, atol=0)
+
+
+    def test_dynamic_affine_narrow_midpoint_sticky_rounding(self):
+        # For A=1 and B=-1+2**-24, the third term is the midpoint
+        # between two adjacent FP32 residuals. The fourth decides the
+        # direction, despite fitting the old <=100 exponent-span limit.
+        rows = []
+        for exponent in (-70, -30, 0, 20, 60, 100):
+            for offset in (1, 2, 3, 7):
+                a = math.ldexp(1., exponent)
+                b = -a + math.ldexp(float(offset), exponent-24)
+                half_ulp = math.ldexp(1., exponent-48+offset.bit_length()-1)
+                for tail in (0., math.ldexp(1., exponent-80),
+                             -math.ldexp(1., exponent-80)):
+                    for sign in (1., -1.):
+                        rows.extend(itertools.permutations(
+                            (sign*a, sign*b, sign*half_ulp, sign*tail)))
+        terms = torch.tensor(rows, dtype=torch.float32)
+        expected_bits = torch.tensor(
+            [_affine_sum_reference_bits(row) for row in terms.tolist()],
+            dtype=torch.int32)
+        # Use actual production selection, small candidate blocks, and
+        # a real invalid-edge mask. In the selected valid lanes compare
+        # the stored bits, not a relative tolerance that hides the bug.
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            with self.subTest(device=device):
+                data = terms.to(device)
+                a, b, c, d = data.unbind(-1)
+                ordinary = a+b+c+d
+                largest = data.abs().amax(-1)
+                selected = ((largest > 0) & torch.isfinite(largest)
+                            & ((ordinary.abs() <= largest * 2.**-8)
+                               | ~torch.isfinite(ordinary)))
+                self.assertTrue(selected.all().item())
+                valid = (torch.arange(a.numel(), device=device) % 7 != 0)
+                with patch("rgformer.convolution._EDGE_AFFINE_REPAIR_ITEMS", 71):
+                    result = _sum_edge_affine(a[:, None], b[:, None],
+                                              c[:, None], d[:, None],
+                                              valid=valid).flatten()
+                expected = torch.where(valid, expected_bits.to(device),
+                                       ordinary.view(torch.int32))
+                # Nonzero selected residuals: all bit differences matter.
+                torch.testing.assert_close(result.view(torch.int32), expected,
+                                           rtol=0, atol=0)
+                # The actual learned first affine, not just a scalar helper:
+                # feature projections, geometry Linear, bias, checkpoint,
+                # and original parameter VJP. BF16's adjacent value below
+                # 1 is 1-2**-8 rather than 1-2**-24.
+                for bf16 in ([False, True] if device == "cpu"
+                             or torch.cuda.is_bf16_supported() else [False]):
+                    residual = 2.**(-8 if bf16 else -24)
+                    half = residual*2.**-24
+                    sticky = residual*2.**-52
+                    edge = DynamicEdgeMLP(2, [], act="gelu", dropout=0.).to(device)
+                    with torch.no_grad():
+                        w = edge.mlp.first.weight
+                        w.zero_()
+                        w[0,0] = 1.
+                        w[0,1] = w[0,3] = -1.+residual
+                        w[0,4] = half
+                        edge.mlp.first.bias.fill_(sticky)
+                    v = torch.tensor([[[[1.,0.],[0.,1.]]]], device=device,
+                                     requires_grad=True)
+                    eta = torch.tensor([[[[1.,0.,0.,0.,0.]]]], device=device,
+                                       requires_grad=True)
+                    def run(v, eta):
+                        left, right = edge.project_points(v)
+                        return edge.from_projections(
+                            left[..., :1, None, :], right[..., None, 1:2, :], eta)
+                    from torch.utils.checkpoint import checkpoint
+                    with torch.autocast(device, dtype=torch.bfloat16, enabled=bf16):
+                        logit = checkpoint(run, v, eta, use_reentrant=False)
+                    want = _affine_sum_reference_bits(
+                        (1., -1.+residual, half, sticky))
+                    self.assertEqual(logit.float().view(torch.int32).item(), want)
+                    logit.sum().backward()
+                    self.assertEqual(edge.mlp.first.bias.grad.item(), 1.)
+                    self.assertEqual(edge.mlp.first.weight.grad[0,4].item(), 1.)
+                    self.assertEqual(eta.grad[...,0].item(), half)
+                    self.assertTrue(torch.isfinite(v.grad).all().item())
 
     def test_dynamic_affine_residual_reaches_real_gc_and_cgc(self):
         # Distinct feature projections create the cancellation on a real

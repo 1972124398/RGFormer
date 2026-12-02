@@ -21,7 +21,7 @@ from .components import (MLP, fp32, fp32_geometry_tanh, gather_tokens,
                          learned_gate_sigmoid, fp32_softmax, masked_softmax, zero_invalid,
                          zero_masked_mean, fp32_weighted_sum as _weighted_message_sum,
                          _compensated_product_words, _WEIGHTED_REPAIR_ITEMS)
-from ._fp32_words import _two_sum, sum_words, _exact_four_term_sum
+from ._fp32_words import _two_sum, _exact_four_term_sum
 from .geometry import EPS
 from .numeric_contract import require_fp32_scalar
 from .measurement import geometry_phase
@@ -60,12 +60,12 @@ def _sum_edge_affine(left, right, geometric, bias, valid=None):
     """FP32 split-affine sum with bounded cancellation repair (§3.2).
 
     Normal lanes retain the original association and rounding. For
-    selected finite lanes, sum four terms as two-word expansions in
-    shared binary units, then restore the physical scale. Nonfinite
-    input projections are not sanitized; rejected GC edges are not
-    repaired. The 100-exponent span bounds only the fast compensation
-    arithmetic. Wider finite candidates use an exact, bounded integer sum
-    of the four stored terms, rounded once to FP32.
+    selected finite lanes, sum the four stored FP32 terms exactly in a
+    bounded integer accumulator, then round once to FP32. A double-word
+    expansion can lose a sticky bit at a rounding midpoint even when its
+    exponent span is small enough to avoid underflow in common units.
+    Nonfinite input projections are not sanitized; rejected GC edges
+    are not repaired. This repairs the sum, not the individual projections.
     """
     ordinary = left + right + geometric + bias
     with torch.no_grad():
@@ -88,28 +88,11 @@ def _sum_edge_affine(left, right, geometric, bias, valid=None):
             ix = torch.unravel_index(
                 indices[start:start + _EDGE_AFFINE_REPAIR_ITEMS], ordinary.shape)
             terms = torch.stack(tuple(term[ix] for term in operands), dim=-1)
-            mantissa, exponent = torch.frexp(terms)
-            nonzero = terms != 0
-            common = exponent.masked_fill(~nonzero, -512).amax(-1)
-            shift = (exponent - common[..., None]).masked_fill(~nonzero, 0)
-            safe = (shift >= -100).all(-1)
-            # A scaled significand has at most 24 binary places.
-            # The restricted exponent span keeps its lowest bit in
-            # the normal range of these working units.
-            units = torch.ldexp(mantissa, shift.clamp_min(-100))
-            high, low = sum_words(units, torch.zeros_like(units))
-            value = high + low
-            outer = common.clamp(-126, 126)
-            recovered = torch.ldexp(torch.ldexp(value, common - outer), outer)
-            # The common-unit expansion cannot represent arbitrarily
-            # separated significands. A large pair can cancel exactly while
-            # a much smaller stored term (even subnormal) is the entire
-            # affine value. Do not discard those rows or attempt to scale
-            # all terms into one FP32 exponent. Repair only the exceptional
-            # finite subset, in the existing bounded candidate block.
-            wide = (~safe).nonzero(as_tuple=True)[0]
-            if wide.numel():
-                recovered[wide] = _exact_four_term_sum(terms[wide])
+            # Use the same exact rounding for every selected finite
+            # row. Exponent span alone cannot certify a double-word
+            # expansion: a third, smaller residual can decide a tie.
+            # The existing chunk bounds all integer scratch allocations.
+            recovered = _exact_four_term_sum(terms)
             # Preserve the existing behavior for genuinely unrepresentable
             # results. This changes neither projection rounding nor the
             # additive autograd path below.

@@ -1,10 +1,10 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.178 / EC-178。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.180 / EC-180。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-本轮新增 EC-178 GC 五通道几何描述符直接构造与原始边工作区复用及相关专项，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
+本轮新增 EC-180 GC/CGC 动态权重首层选中抵消项的一次精确舍入及相关专项，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -1082,3 +1082,9 @@ py -3.11 diagnose.py infer --checkpoint model.pt --input scan.txt --timeout-seco
 - [ ] 目标 Windows/Python3.11/CUDA BF16：执行 `tests.geometry_convolution.TestConvolutions.test_dynamic_affine_wide_exponent_exact_rounding_and_mask`、扩展的 `test_dynamic_affine_finite_cancellation_and_native_vjp` 和 `test_dynamic_affine_residual_reaches_real_gc_and_cgc`，及真实 GC/CGC、Encoder/GRC、Structure 的相关回归。核查 FP32 存储项的精确位模式、frexp/候选选择/次正规数及 FTZ、整数 shift/scatter_add/进位、tie-to-even/真实溢出、padding/半径屏蔽、独立尺度与共享组、原生 autocast、参数/输入 VJP、checkpoint 与 RNG；不降低正式精度或更换后端。15项 CPU 定向通过不替代目标设备。
 - [ ] 在正式 Stem、各观测 stage 与连续 Structure 的不同 B/G/Q/K/H 下测量原候选数量、宽指数子集数量、每个候选块内额外 nonzero 同步与整数临时工作区、实际 CUDA allocator 峰值、完整训练/推理吞吐。仅对原已选跨度超过100的有限候选启用，不声称全域正确舍入或实机加速。真实数据学习、正常 EOS 与实际宽指数问题发生率待实测。
 - [ ] 保留 EC-01 至 EC-178 全部历史有效待验；完整 test_core/整模块/CLI、真实 TensorBoard、第三方 PLY、目标 Windows/CUDA、真实工业数据、正常 EOS、P5 与默认容量资源/学习统一按 README §7 / DESIGN §11.2 最终验收。
+
+## EC-180 · GC/CGC 动态权重首层选中抵消项的一次精确舍入
+
+- [ ] 目标 Windows/Python3.11/CUDA BF16：执行 `tests.geometry_convolution.TestConvolutions.test_dynamic_affine_narrow_midpoint_sticky_rounding`、`test_dynamic_affine_wide_exponent_exact_rounding_and_mask`、`test_dynamic_affine_finite_cancellation_and_native_vjp`、`test_dynamic_affine_residual_reaches_real_gc_and_cgc` 的实际设备等价场景及既有 GC/CGC、Encoder/GRC、Structure 回归。核查窄/宽指数有限投影项的正负中点、sticky、tie-to-even、次正规数与 FTZ、原候选/真实边隔离、整数位模式、原生 autocast、共享组与几何/偏置 VJP、checkpoint/RNG；不改变真实非有限传播或未选中的普通加法。CPU 16项通过不替代目标设备。
+- [ ] 正式 Stem、各观测 stage 和连续 Structure 的不同 B/G/Q/K/H 下实测原候选占比、全部已选候选改用精确整数求和后实际 scatter/carry、原工作块上限、总索引/临时存储、CUDA allocator 峰值、候选选择同步、完整训练/推理吞吐。删除原窄补偿和宽二次筛选不意味着实际加速；不将局部整数位模式与定向语料当作整网性能或工业学习证据。
+- [ ] EC-01 至 EC-179 全部历史有效待验继续保留；原 EC-179 宽分支验证中的窄/宽分流描述以 EC-180 现行实现为准。完整 test_core/整模块/CLI、真实 TensorBoard、第三方 PLY、目标 Windows/CUDA、真实工业数据、正常 EOS、P5 与默认容量资源/学习按 README §7 / DESIGN §11.2 最后统一验收。
