@@ -544,6 +544,135 @@ class TestOptimization(unittest.TestCase):
                   for a, b in zip(before.reshape(-1).tolist(), after.reshape(-1).tolist())]
         return torch.tensor(values, dtype=torch.float32).reshape(before.shape)
 
+    @staticmethod
+    def _nearest_fp32_rational(value):
+        # Neighbour comparison in exact rational arithmetic, not a
+        # binary64 reference followed by an unchecked FP32 midpoint.
+        approximate = np.float32(float(value))
+        with np.errstate(over="ignore", under="ignore"):
+            neighbours = (approximate,
+                          np.nextafter(approximate, np.float32(-np.inf)),
+                          np.nextafter(approximate, np.float32(np.inf)))
+        finite = [x for x in neighbours if np.isfinite(x)]
+        return float(min(finite, key=lambda x: (
+            abs(Fraction(float(x)) - value),
+            int(np.asarray(x, dtype=np.float32).view(np.uint32)) & 1)))
+
+    def test_weight_ema_subnormal_decay_exact_finite_blend(self):
+        from rgformer import optimization as opt
+
+        u = 2. ** -149
+        largest = torch.finfo(torch.float32).max
+        # Normal nonzero recovered products, cancellation, halfway
+        # rounding with a very distant sticky contribution, signed
+        # subnormals, ordinary equal endpoints and opposite extremes.
+        before = torch.tensor([2.**100, -2.**100, 2.**100, 2.**100,
+                               2.**127, -2.**127, largest, -largest,
+                               u, -u, 0., 0., 1., -1., 3., -3.])
+        after = torch.tensor([0., 0., 2.**-140, -2.**-140,
+                              -1., 1., -largest, largest,
+                              0., 0., u, -u, 1., -1., 4., -4.])
+        devices = ["cpu"] + (["cuda:0"] if torch.cuda.is_available() else [])
+        for decay in (2.**-160, (1.+2.**-24)*2.**-160, 2.**-127,
+                      math.nextafter(2.**-126, 0.), 2.**-149,
+                      2.**-278, 2.**-1074):
+            d = Fraction(decay)
+            expected = torch.tensor([
+                self._nearest_fp32_rational(d*Fraction(float(x))
+                                             +(1-d)*Fraction(float(y)))
+                for x, y in zip(before, after)], dtype=torch.float32)
+            for device in devices:
+                with self.subTest(decay=decay, device=device):
+                    shadow = before.reshape(4, 4).T.to(device).clone()
+                    raw = after.reshape(4, 4).T.to(device).clone()
+                    ptr = shadow.data_ptr()
+                    with patch.object(opt, "_EMA_SMALL_DECAY_CHUNK", 3):
+                        opt._blend_weight_ema_(shadow, raw, decay)
+                    self.assertEqual(shadow.data_ptr(), ptr)
+                    torch.testing.assert_close(shadow.cpu(), expected.reshape(4, 4).T,
+                                               rtol=0, atol=0)
+                    torch.testing.assert_close(raw.cpu(), after.reshape(4, 4).T,
+                                               rtol=0, atol=0)
+        # Explicit reproducer, and opposite sides of an exact midpoint.
+        actual = before.clone()
+        opt._blend_weight_ema_(actual, after, 2.**-160)
+        self.assertEqual(actual[0].item(), 2.**-60)
+        actual = before.clone()
+        opt._blend_weight_ema_(actual, after, (1.+2.**-24)*2.**-160)
+        self.assertEqual(actual[0].item(), 2.**-60)
+        self.assertEqual(actual[2].item(), 2.**-60 + 2.**-83)
+        self.assertEqual(actual[3].item(), 2.**-60)
+
+        # Finite nonzero sources far from the tiny correction should
+        # never enter the bounded radix workspace. Default decay never
+        # enters the new path at all.
+        for decay in (2.**-160, .999):
+            a = torch.tensor([1., -2., 3., -4.])
+            b = torch.tensor([2., -1., 4., -3.])
+            with patch.object(opt, "_exact_small_decay_ema",
+                              side_effect=AssertionError("unneeded exact work")):
+                opt._blend_weight_ema_(a, b, decay)
+            if decay == 2.**-160:
+                torch.testing.assert_close(a, b, rtol=0, atol=0)
+
+        # Nonfinite inputs retain native propagation; the formal AdamW
+        # guard separately rejects corrupted optimizer state.
+        a = torch.tensor([float("inf"), float("nan"), 1., -1.])
+        b = torch.tensor([1., 2., float("inf"), float("nan")])
+        d = 2.**-160
+        expected = a.mul(d).add_(b, alpha=1.-d)
+        opt._blend_weight_ema_(a, b, d)
+        torch.testing.assert_close(a, expected, rtol=0, atol=0, equal_nan=True)
+
+    def test_weight_ema_subnormal_decay_real_state_schedule(self):
+        from rgformer import optimization as opt
+
+        devices = [("cpu", "cpu")]
+        if torch.cuda.is_available():
+            devices.extend((("cuda:0", "cuda:0"), ("cuda:0", "cpu"),
+                            ("cpu", "cuda:0")))
+        for raw_device, ema_device in devices:
+            with self.subTest(raw=raw_device, ema=ema_device):
+                m = nn.Module()
+                m.register_parameter("weight", nn.Parameter(
+                    torch.tensor([[2.**100, -2.**100], [1., 2.]],
+                                 device=raw_device).T))
+                m.register_buffer("scalar", torch.tensor(2.**100, device=raw_device))
+                m.register_buffer("scalar2", torch.tensor(-2.**100, device=raw_device))
+                m.register_buffer("integer", torch.tensor(7, device=raw_device))
+                m.register_buffer("empty", torch.empty(0, device=raw_device))
+                ema = WeightEMA(m, dict(enabled=True, device=ema_device,
+                                        decay=2.**-160, warmup_steps=1,
+                                        update_every=2))
+                self.assertTrue(ema.update(m, 1))
+                before = ema.snapshot()
+                borrowed = ema.state_dict()
+                pointers = {name: value.data_ptr() for name, value in borrowed.items()}
+                with torch.no_grad():
+                    m.weight.zero_()
+                    m.scalar.zero_()
+                    m.scalar2.zero_()
+                    m.integer.fill_(9)
+                # Exercise both bounded multi-entry packing and the individual path.
+                with patch.object(opt, "_EMA_PACK_ELEMENTS", 4):
+                    self.assertTrue(ema.update(m, 2))
+                expected = torch.tensor([[2.**-60, -2.**-60], [0., 0.]]).T
+                torch.testing.assert_close(borrowed["weight"].cpu(), expected, rtol=0, atol=0)
+                self.assertEqual(borrowed["scalar"].item(), 2.**-60)
+                self.assertEqual(borrowed["scalar2"].item(), -2.**-60)
+                self.assertEqual(borrowed["integer"].item(), 9)
+                self.assertEqual(m.weight.detach().count_nonzero().item(), 0)
+                self.assertEqual(before["scalar"].item(), 2.**100)
+                with torch.no_grad():
+                    m.scalar.fill_(1.)
+                self.assertFalse(ema.update(m, 3))
+                self.assertEqual(borrowed["scalar"].item(), 2.**-60)
+                self.assertEqual(ema.last_update, 3)
+                for name, value in ema.state_dict().items():
+                    self.assertIs(value, borrowed[name])
+                    self.assertEqual(value.data_ptr(), pointers[name])
+                    self.assertFalse(value.requires_grad)
+
     def test_weight_ema_cross_zero_coefficient_and_product_tails(self):
         # Actual WeightEMA state, not just the helper. Exercise both sides of
         # 1/2, default decay, non-dyadic and near-endpoint coefficients.

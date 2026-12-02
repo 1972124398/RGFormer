@@ -107,6 +107,20 @@ def _exact_six_product_sum(left: torch.Tensor, right: torch.Tensor) -> torch.Ten
     digits.scatter_add_(1, torch.cat((index, index + 1, index + 2), dim=-1),
                         torch.cat((d0 * sign, d1 * sign, d2 * sign), dim=-1))
 
+    return _round_fp32_radix(digits, -298)
+
+
+def _round_fp32_radix(digits, unit_exponent):
+    """Round signed radix-2**30 sums in units of 2**unit_exponent.
+
+    The caller supplies sufficient high limbs for signed carries, the
+    rounding cut, and its adjacent digit. All input rows are finite
+    integer sums; no floating intermediate participates in rounding.
+    """
+    radix_bits = 30
+    radix = 1 << radix_bits
+    mask = radix - 1
+    count = digits.shape[-1]
     # Canonical signed radix representation. Arithmetic right shift is
     # floor division, including for negative digits. The extra high bits
     # ensure the final carry is exactly 0 (nonnegative) or -1 (negative).
@@ -118,7 +132,7 @@ def _exact_six_product_sum(left: torch.Tensor, right: torch.Tensor) -> torch.Ten
         carry = total >> radix_bits
     digits = torch.stack(canonical, dim=-1)
     negative = carry < 0
-    positions = torch.arange(count, dtype=torch.int64, device=left.device)
+    positions = torch.arange(count, dtype=torch.int64, device=digits.device)
     # Magnitude of a negative two's-complement number: below the first
     # nonzero limb the digits remain zero, at it take radix-digit, above
     # it take radix-1-digit. No second sequential carry chain is needed.
@@ -139,10 +153,9 @@ def _exact_six_product_sum(left: torch.Tensor, right: torch.Tensor) -> torch.Ten
     highest = top * radix_bits + bit
 
     # For a normal FP32 output retain 24 significant bits. For a
-    # subnormal retain integer multiples of 2**-149 (= bit 149 in our
-    # units). This performs one direct rounding even at the normal /
+    # subnormal retain integer multiples of 2**-149 in the given units. This performs one direct rounding even at the normal /
     # subnormal boundary; no floating intermediate can double-round it.
-    cut = (highest - 23).clamp_min(149)
+    cut = (highest - 23).clamp_min(-149 - unit_exponent)
     k, offset = cut // radix_bits, cut % radix_bits
     q = ((magnitude.gather(1, k[:, None]).squeeze(-1) >> offset)
          | (magnitude.gather(1, (k + 1)[:, None]).squeeze(-1) << (radix_bits - offset)))
@@ -155,9 +168,9 @@ def _exact_six_product_sum(left: torch.Tensor, right: torch.Tensor) -> torch.Ten
     sticky = sticky | ((guard_limb & ((1 << go) - 1)) != 0)
     q = q + (guard & (sticky | ((q & 1) != 0))).to(torch.int64)
 
-    normal = highest >= 172
+    normal = highest >= -126 - unit_exponent
     rounded_up = q == (1 << 24)
-    exponent = highest - 171 + rounded_up.to(torch.int64)
+    exponent = highest + unit_exponent + 127 + rounded_up.to(torch.int64)
     significand = torch.where(rounded_up, q >> 1, q)
     normal_bits = ((exponent.clamp(1, 255) << 23)
                    | (significand & ((1 << 23) - 1)))
@@ -166,3 +179,61 @@ def _exact_six_product_sum(left: torch.Tensor, right: torch.Tensor) -> torch.Ten
     result = torch.where(normal, normal_bits, q)
     result = result | (negative.to(torch.int64) << 31)
     return result.to(torch.int32).view(torch.float32)
+
+
+@torch.no_grad()
+def _exact_small_decay_ema(shadow: torch.Tensor, source: torch.Tensor,
+                           decay: float) -> torch.Tensor:
+    """One FP32 rounding of source + decay*(shadow-source).
+
+    Exceptional Weight EMA path only: finite, equal-shaped 1-D FP32
+    rows, 0 < decay < minimum normal FP32. The validated Python float
+    decay is binary64; keep its exact integer numerator and denominator
+    instead of first converting the coefficient to FP32. Work is local
+    to the caller's bounded chunk and stays on the shadow device.
+
+    Each stored FP32 endpoint is signed M*2**(E-150), with 1<=E<=254.
+    If decay=D/2**k, use integer units 2**(-149-k). The source term is
+    M_source shifted by E_source-1+k; the two correction terms multiply
+    M by D and shift by E-1. D has at most 53 bits, so two radix-2**30
+    words suffice. Each word product fits signed int64; all scatter
+    contributions and carries are bounded independently of tensor size.
+    """
+    numerator, denominator = decay.as_integer_ratio()
+    k = denominator.bit_length() - 1
+    radix_bits = 30
+    mask = (1 << radix_bits) - 1
+    # The convex result is finite. Allocate enough limbs for each signed
+    # term before cancellation, plus a spare for the split and rounding.
+    count = (k + 277 + radix_bits - 1) // radix_bits + 1
+    digits = torch.zeros((shadow.numel(), count), dtype=torch.int64,
+                         device=shadow.device)
+
+    def unpack(x):
+        bits = x.contiguous().view(torch.int32).to(torch.int64)
+        exponent = (bits >> 23) & 255
+        significand = ((bits & ((1 << 23) - 1))
+                       | ((exponent != 0).to(torch.int64) << 23))
+        sign = torch.where(bits < 0, -1, 1)
+        return significand, exponent.clamp_min(1) - 1, sign
+
+    def accumulate(product, shift, sign):
+        index, offset = shift // radix_bits, shift % radix_bits
+        lo = (product & mask) << offset
+        hi = (product >> radix_bits) << offset
+        d0 = lo & mask
+        d1 = (lo >> radix_bits) | (hi & mask)
+        d2 = hi >> radix_bits
+        digits.scatter_add_(1, torch.stack((index, index + 1, index + 2), -1),
+                            torch.stack((d0 * sign, d1 * sign, d2 * sign), -1))
+
+    sm, se, ss = unpack(source)
+    hm, he, hs = unpack(shadow)
+    accumulate(sm, se + k, ss)
+    # Use exact source + d*shadow - d*source, without rounding 1-d to 1.
+    for i, word in enumerate((numerator & mask, numerator >> radix_bits)):
+        if word:
+            shift = i * radix_bits
+            accumulate(hm * word, he + shift, hs)
+            accumulate(sm * word, se + shift, -ss)
+    return _round_fp32_radix(digits, -149 - k)

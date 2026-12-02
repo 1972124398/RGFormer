@@ -12,7 +12,7 @@ from collections.abc import Mapping
 import torch
 
 from .config import MODULE_GROUPS
-from ._fp32_words import _mantissa_product_parts, add_words
+from ._fp32_words import _mantissa_product_parts, add_words, _exact_small_decay_ema
 
 
 def stage_learning_rate(updates: int, update: int, train: dict) -> float:
@@ -402,6 +402,46 @@ def _repair_ema_cancellation(near, far, ordinary, candidates, fraction):
         ordinary[index] = torch.where(safe, recovered, ordinary[index])
 
 
+# Independent of the ordinary EMA cancellation and packing bounds.
+# The widest legal binary64 decay needs at most 47 radix limbs per row.
+_EMA_SMALL_DECAY_CHUNK = 4096
+
+
+@torch.no_grad()
+def _blend_small_decay_ema_(shadow, source, decay):
+    """Preserve representable contributions of a tiny configured decay.
+
+    Do not let native scalar conversion round the decay to zero or a
+    different subnormal before multiplying a finite FP32 endpoint.
+    Retain the old nonfinite propagation, and commit the new shadow only
+    after processing the finite rows. Scalar/strided state works without
+    flattening or replacing the owned shadow storage.
+    """
+    a, b = torch.atleast_1d(shadow), torch.atleast_1d(source)
+    finite = torch.isfinite(a) & torch.isfinite(b)
+    result = a.mul(decay).add_(b, alpha=1.0 - decay)
+    result = torch.where(finite, b, result)
+    # For nonzero source, skip only when the exact correction is strictly
+    # below half the smaller adjacent FP32 spacing. With stored exponent E
+    # (subnormal E=1), |x| < 2**(E-126). Therefore
+    # |d*(a-b)| < 2**(max(Ea,Eb)-125+frexp(d).exponent).
+    # The source's half-gap is at least 2**max(-150,Eb-152).
+    # Equality of these bounds is safe because the correction bound is
+    # strict. Zero sources remain candidates to preserve underflow sign.
+    abits, bbits = a.view(torch.int32), b.view(torch.int32)
+    ae = ((abits >> 23) & 255).clamp_min(1)
+    be = ((bbits >> 23) & 255).clamp_min(1)
+    upper = torch.maximum(ae, be) - 125 + math.frexp(decay)[1]
+    half_gap = (be - 152).clamp_min(-150)
+    zero_source = (bbits & 0x7fffffff) == 0
+    candidates = finite & (abits != bbits) & ((upper > half_gap) | zero_source)
+    indices = candidates.nonzero(as_tuple=True)
+    for start in range(0, indices[0].numel(), _EMA_SMALL_DECAY_CHUNK):
+        index = tuple(i[start:start + _EMA_SMALL_DECAY_CHUNK] for i in indices)
+        result[index] = _exact_small_decay_ema(a[index], b[index], decay)
+    a.copy_(result)
+
+
 @torch.no_grad()
 def _blend_weight_ema_(shadow: torch.Tensor, source: torch.Tensor, decay: float) -> None:
     """FP32 convex update, preserving constant states and cancelling tails.
@@ -415,6 +455,12 @@ def _blend_weight_ema_(shadow: torch.Tensor, source: torch.Tensor, decay: float)
     low words through the final addition. Nonfinite inputs retain the
     original propagation semantics. All state and device arithmetic is FP32.
     """
+    # Only an exceptional host configuration enters exact radix work.
+    # The default and all normal FP32 decay values retain the original
+    # lerp/cancellation kernels and their existing device work.
+    if 0.0 < decay < torch.finfo(torch.float32).tiny:
+        _blend_small_decay_ema_(shadow, source, decay)
+        return
     if decay <= 0.5:
         near, far, fraction = source, shadow, decay
     else:

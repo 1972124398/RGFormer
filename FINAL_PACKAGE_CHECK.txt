@@ -1,11 +1,11 @@
-RGFormer v4.1.146 / EC-146 · 施工交付记录
+RGFormer v4.1.147 / EC-147 · 施工交付记录
 
-输入包：031-13582d7c-f7dc-4056-8360-49c98a437243-RGFormer_Construction_145_v4.1.145.zip
-输入 SHA256：19995592e218df84511f404c8c9fd9b6c8f52d091e7f73371ef07116799796bf
-输入 Git HEAD：2ea398ac7adecf2b1fe701c6dd9333593c62afb4
-本轮：EC-146 · 极小阶段 Plate/EOS 总损失联合归约恢复。
-EC-146 修复已加权 Plate 与 EOS 分别恢复为物理 FP32 后再相加造成的假零或额外量化单位。在原 EC-145 的真实双板 N+1 算例中，Plate 实际样本贡献为0.625u，EOS 贡献为ln(2)u（u=2**-149），旧总损失2u，按联合归约应为1u；另一单板算例的0.25u与Softplus(-1)u分别舍入为0，联合后恢复为u。新版利用原 Hungarian CPU 已选代价及实际存储阶段 Plate 权重预筛，仅对可能处于极小总损失带的样本，保留两项独立的2**-160工作单位并在总和后一次恢复FP32。单板单位权重也可收集私有工作值；EOS 极负尾部复用原二进制恢复，普通未加权指标与小阶段权重的乘积先在工作单位形成。原公开组件/未加权样本日志、匹配矩阵、D4/Hungarian、N+1 自身历史、解析 VJP、正常样本和非有限拒绝保持。新增1项独立专项并更新原真实网络回归；完整监督模块64项（63通过、1目标CUDA BF16跳过、0失败/错误）。目标设备、真实工业学习及全部既有待验集中验证。
-Linux CPU / Python 3.13.5 / PyTorch 2.10.0+cpu，CPU线程2。两项直接专项通过（3.345秒）；完整 tests.set_supervision 分组64项（63通过、1目标CUDA BF16跳过、0失败/错误；15.007+26.909秒）。
-未重跑全量 test_core、training_engine、完整 CLI、真实工业训练或目标设备验收；未测性能。
+输入包：032-341cc2d3-de7b-4760-a865-1722256885bd-RGFormer_Construction_146_v4.1.146.zip
+输入 SHA256：ef56cb0314119085874243b294613b01f16744a91f06c3bfa7d03775ae82cff7
+输入 Git HEAD：a728acbc5deadda6425665d7671e1b7ba07b3331
+本轮：EC-147 · Weight EMA 极小 decay 的有限权重贡献恢复。
+EC-147 修复合法极小 Weight EMA decay 在转换为 FP32 标量时提前下溢、使可表示的历史权重贡献错误丢失的问题。实际输入 decay=2**-160、shadow=2**100、raw=0，旧结果0，新结果2**-60。仅当 0<decay<2**-126 时启用异常路径；以已存储 FP32 位模式和实际 Python binary64 配置系数的精确整数比，在设备内计算 raw+decay*(shadow-raw)，最后一次 nearest-even 恢复 FP32。利用指数与最小相邻 FP32 半间距的严格界排除无舍入影响的非零 raw，仅对剩余有限候选每4096行处理；复用共享 radix-2**30 舍入内核，最多47个 limb，不增加设备 FP64、持久状态、网络参数或配置。默认 decay=0.999、正常系数、原非有限传播、warmup/全局调度、整数 buffer 复制、原地影子存储及独立 raw/EMA 快照保持。新增2项专项，实际优化器和真实模型 EMA 相关21项 CPU 测试全部通过。目标 Windows/CUDA、FTZ、实际资源、真实学习及全部既有待验集中验证。
+Linux CPU / Python 3.13.5 / PyTorch 2.10.0+cpu，CPU线程2；直接相关21项测试通过（4.676秒，退出0）。
+未重跑全量 test_core、完整训练/CLI、真实工业训练或目标设备验收；未测性能。
 全部原有效待验及 v4.1.111 历史学习证据保留。
-详细实测、实际修复与边界见 CONSTRUCTION_REPORT.md、DEFERRED_VALIDATION.md。
+详细实测、修复与边界见 CONSTRUCTION_REPORT.md、DEFERRED_VALIDATION.md。

@@ -1,6 +1,31 @@
-# RGFormer 施工证据 · v4.1.146 / EC-146
+# RGFormer 施工证据 · v4.1.147 / EC-147
 
-本文件集中记录当前施工证据与关键历史实测。EC-146 的生产实现及 CPU 证据如下，EC-145 及更早记录保留。
+本文件集中记录当前施工证据与关键历史实测。EC-147 的生产实现及 CPU 证据如下，EC-146 及更早记录保留。
+
+## EC-147 · Weight EMA 极小 decay 的有限权重贡献恢复
+
+**状态：** 生产源码整改完成，直接相关 CPU 功能回归通过。依据 DESIGN §8.4、§8.5、§9 的 Weight EMA FP32 状态及 decay∈[0,1) 契约；本轮自主选择实际复现的合法配置范围缺陷。输入 Git `a728acbc5deadda6425665d7671e1b7ba07b3331`；输入 ZIP SHA256 `ef56cb0314119085874243b294613b01f16744a91f06c3bfa7d03775ae82cff7`。
+
+### 实际缺陷及实现
+
+- EC-147 修复合法极小 Weight EMA decay 在转换为 FP32 标量时提前下溢、使可表示的历史权重贡献错误丢失的问题。实际输入 decay=2**-160、shadow=2**100、raw=0，旧结果0，新结果2**-60。仅当 0<decay<2**-126 时启用异常路径；以已存储 FP32 位模式和实际 Python binary64 配置系数的精确整数比，在设备内计算 raw+decay*(shadow-raw)，最后一次 nearest-even 恢复 FP32。利用指数与最小相邻 FP32 半间距的严格界排除无舍入影响的非零 raw，仅对剩余有限候选每4096行处理；复用共享 radix-2**30 舍入内核，最多47个 limb，不增加设备 FP64、持久状态、网络参数或配置。默认 decay=0.999、正常系数、原非有限传播、warmup/全局调度、整数 buffer 复制、原地影子存储及独立 raw/EMA 快照保持。新增2项专项，实际优化器和真实模型 EMA 相关21项 CPU 测试全部通过。目标 Windows/CUDA、FTZ、实际资源、真实学习及全部既有待验集中验证。
+- `rgformer/_fp32_words.py`：从原 `_exact_six_product_sum` 提取共用 `_round_fp32_radix`，以工作单位指数表达正规/次正规舍入边界；旧调用继续使用2**-298，原整数乘积和及输出公式等价。新增 `_exact_small_decay_ema`，利用 decay 的精确 `as_integer_ratio()`；每个 FP32 端点为 signed M*2**(E-150)，在2**(-149-k)单位累加 raw、decay*shadow、-decay*raw。53位系数分为两个30位字，与24位端点乘积均安全落在 int64；按有界 limb scatter、进位、guard/sticky/nearest-even 一次构造 FP32。最大 k=1074，最多47个 limb；真实零及有限凸组合不会引入非有限值。
+- `rgformer/optimization.py`：异常分支仅由 host decay 范围启用，原默认路径不增加候选扫描或同步。对非零 raw，以 stored exponent E 推出 `|decay*(shadow-raw)| < 2**(max(Ea,Eb)-125+frexp(decay).exponent)`，而 raw 的较小相邻半间距至少为 `2**max(-150,Eb-152)`。仅在严格保证不跨舍入边界时直接保留 raw；等位模式直接保留，零 raw 保留候选以处理符号。非有限输入沿原 native 传播；每4096候选处理，不改变 pack 边界或状态所有权。此异常工作区仅在极小配置下出现，非默认训练建议。
+- 保留 AdamW 原生更新、完整损失、原模型、训练阶段、全局更新编号、warmup/调度、整数 buffer、CPU/GPU EMA 设备归属、正式配置、技术及数据规范。没有改变正式目标。
+
+### 本轮实际功能证据
+
+Linux CPU / Python 3.13.5 / PyTorch 2.10.0+cpu，CPU 线程2；CUDA不可用。
+
+- `tests.training_engine.TestOptimization.test_weight_ema_subnormal_decay_exact_finite_blend`：七种合法极小系数（包含最小正 binary64），正常非零恢复、正负、真正舍入中点及远处 sticky、最大有限端点、次正规、原普通路径与非有限传播；独立 Fraction 比较相邻 FP32 数值，强制小块及 strided 真实内核。
+- `tests.training_engine.TestOptimization.test_weight_ema_subnormal_decay_real_state_schedule`：实际 WeightEMA 参数、标量及空/整数 buffer、独立快照、warmup、scheduled/unscheduled、原地存储及真实多项 pack。
+- 完整 TestOptimization 与 TestTrainingEngine.test_real_default_decay_frozen_then_unfrozen_ema 合计 **21项全部通过**（4.676秒，退出0）。另外直接独立 Fraction 对共用六乘积舍入内核的128组随机位模式中58组有限可表示结果全部一致；其他70组未在该对照中断言。子进程启动有无关 spreadsheet runtime warmup 警告，工程不依赖该运行时；测试实际退出0。
+- 目标 CUDA 分支未执行。未重跑全量 test_core、完整训练/CLI、默认容量性能或真实工业学习；不将合成参数范围诊断当作真实学习效果证据。
+
+### 待验与边界
+
+- 目标 Windows/Python3.11/CUDA BF16 验证 int64 scatter/carry/位模式转换及次正规值存储、不同 EMA 设备/pack 与实际峰值耗时；目标 CUDA 可能存在 FTZ 或后续算术差异，需如实记录。异常路径只修复极小 decay 的有限端点凸组合，不宣称正常 decay 全域正确舍入、后续训练数值或真实数据性能。
+- 共用六项乘积归约的整网 Decoder 历史关系专项及此前全部待验集中验证。保留 EC-01 至 EC-146 的有效待验及 v4.1.111 历史学习证据。
 
 ## EC-146 · 极小阶段 Plate/EOS 总损失联合归约恢复
 
