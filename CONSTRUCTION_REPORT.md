@@ -1,6 +1,49 @@
-# RGFormer 施工证据 · v4.1.154 / EC-154
+# RGFormer 施工证据 · v4.1.155 / EC-155
 
-本文件集中记录当前施工证据与关键历史实测。EC-154 的生产实现及 CPU 证据如下，EC-153 及更早记录保留；历史算法描述以现行源码为准。
+本文件集中记录当前施工证据与关键历史实测。EC-155 的生产实现及 CPU 证据如下，EC-154 及更早记录保留；历史算法描述以现行源码为准。
+
+## EC-155 · Weight EMA 异号全区间精确舍入
+
+**状态：** 正式生产源码整改完成，直接相关 CPU 功能回归通过。依据 DESIGN §8.3–8.5 的 FP32 Weight EMA 凸组合、成功更新及部署契约。本轮自主选择 EC-154 仍保留的异号普通乘加误舍入，不改变网络结构或优化公式。输入 Git `dc56edba06ec2e81603cc0ad07434fe90cca0484`，输入 ZIP SHA256 `e53fb6d35e1e55af90f15e18cdc484ab3109a8f9495dae2d2da51e97c414edd7`。
+
+**生产修复。** EC-155 补齐正常 decay 下异号 FP32 凸组合的全区间舍入缺口。实际默认 decay=.999、shadow/raw 位模式0x173cd541/0x9498fdfb 时旧结果0x173ca3b1，新值及独立参考0x173ca3b0；另一默认算例0x45c66d56/0xcab13046 从0x44064cef恢复为0x44064cf3。异号有效指数差≤8的有限非零端点对（允许一端为零）复用两字整数乘积和共享最终格点舍入，对齐后距离为两端幅值之和，严格小于2**33；先判定跨零方向、精确幅值下界及分数 half/sticky，再一次 nearest-even 写回。真正抵消为+0，非零残差舍入为零保留其符号。若抵消后需低于局部正规网格的更细格点，则由原端点的精确 radix 归约恢复；有效指数差>8的异号行与原宽同号行共享原4096行通用 radix 工作块，局部工作块最多65536行。移除原异号近抵消/极小结果候选带的依赖，保留同号、极端主系数、非有限传播、零对原约定及 decay=0 直接复制。不增加设备 FP64、持久状态、配置或部署 schema，不改正式 EMA 公式、AdamW、原位影子、pack、调度及独立快照。新增2项专项，37项直接相关 CPU 功能回归全部通过（6.253秒），含真实 RGFormer 默认 EMA 多阶段冻结/解冻。目标 Windows/CUDA、FTZ、跨设备、异号候选及 finer 回退工作区和同步、整网资源、真实工业学习与全部累计待验统一完成。
+
+### 数值实现与范围
+
+- `rgformer/optimization.py`：正常系数分支将全部有限异号且至少一端实际存储非零的行纳入精确舍入，而非只修复原近抵消及极小结果带。保留同号同指数及跨指数修复，极端主系数的严格半间距预筛、非有限传播、两端零的原生约定和 decay=0 原复制路径。按实际 Python binary64 decay 及数学补数解释公式，不以十进制理想化系数替代。
+- 局部异号有效指数差≤8；两端24位有效尾数对齐至较小指数 E，`D=n+f < (2**8+1)*2**24 < 2**33`，与30位系数低字相乘严格小于 signed int64 上限；跨度9可能超过该界，走通用 radix。复用 `_ema_lattice_quotient` 的整数商及 half/sticky。令 `D*t=i+r`，相对主端符号的结果为 `n-i-r`；若 `n-i-(r!=0)<0` 则已经跨零，幅值为 `i-n+r`，否则幅值为 `n-i-(r!=0)+(1-r)`（r=0 时余量为0）。符号由未舍入的精确方向决定，真零为+0，非零残差舍入为零保留其符号。
+- 抽出共享 `_ema_aligned_magnitudes`、`_round_ema_magnitude_floor`，同号跨指数和异号局部路径共享最终输出网格选择、粗格点 sticky、奇偶与进位逻辑。若抵消产生低于局部正常 binade 的非零幅值（`base>1` 且幅值下界<2**23），仅这些 finer 行以原存储端点重新执行 `_exact_weight_ema_blend`；绝不使用已量化占位值推导细网格。交换 near/far 后的较小系数对 decay>1/2 是精确的 binary64 `1-decay`（Sterbenz），故数学结果不变。局部块最多65536行，内层及宽指数通用 radix 最多4096行。原同指数262144行工作块、非连续写回与 pack 保留。
+- 取消原异号正常候选带并移除不再需要的 `_EMA_TINY_RESULT_LIMIT`；历史测试对旧风险带使用显式阈值。原测试中曾把普通异号原生乘加当作期望值的两处改为独立精确有理数参考，不放宽误差、不取消原非有限/零对及早期修复回归。未改 `_fp32_words.py`、AdamW、数据、模型、监督、正式 YAML 或规范。
+
+### 实际缺陷与独立参考
+
+Linux CPU / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2。下列为实际旧生产函数与新生产函数的存储位模式，独立参考按 `Fraction` 实际 binary64 decay 和已存储 FP32 两端，比较相邻 FP32 的精确距离及偶数位。
+
+| decay | shadow | raw | v4.1.154 CPU | v4.1.155 CPU / 独立参考 |
+| --- | --- | --- | --- | --- |
+| .999 | 0x4ac90689 | 0xd2ea9adb | 0xcded18f9 | 0xcded18f8 |
+| .999 | 0x45c66d56 | 0xcab13046 | 0x44064cef | 0x44064cf3 |
+| .999 | 0x173cd541 | 0x9498fdfb | 0x173ca3b1 | 0x173ca3b0 |
+| .99 | 0x631147b6 | 0xdfb71cdf | 0x630fd021 | 0x630fd022 |
+| .9 | 0x698585a5 | 0xeaa17002 | 0x68de611a | 0x68de611c |
+| .1 | 0x46550dcf | 0xcb883db0 | 0xcb753682 | 0xcb753683 |
+| .123456789 | 0x7754b946 | 0xfcab3b0e | 0xfc96140a | 0xfc961409 |
+
+另外，固定 seed=155 的 8 种正常系数各2000行混合指数和两种异号方向的 CPU 定向语料，新实现对独立相邻格点 Fraction 参考16000行均一致；非穷举或真实数据分布。新增 `test_weight_ema_opposite_sign_all_update_distances` 与 `test_weight_ema_opposite_sign_real_scheduled_state`，覆盖实际旧失败、局部跨度上界/宽回退、finer 行数量独立参考、精确抵消和符号零、最低正规和最大有限端点、非连续及强制小工作块、raw 隔离、pack/调度/快照。
+
+### 实际功能证据
+
+```text
+python -m unittest -v tests.training_engine.TestOptimization tests.training_engine.TestTrainingEngine.test_real_default_decay_frozen_then_unfrozen_ema
+Ran 37 tests in 6.253s
+OK
+```
+
+37通过、0失败、0错误、0跳过；新增测试的 CUDA 条件分支未执行。原实际小容量 RGFormer 训练、两阶段冻结/解冻、默认 decay EMA 状态检查通过。解释器启动出现无关 spreadsheet runtime 警告，unittest 退出0，工程不依赖该运行时。未重跑全量 test_core、完整 CLI、目标 Windows/CUDA BF16、真实数据或性能基准。
+
+### 边界及累计待验
+
+局部、finer 及宽指数异号行增加整数算术和压缩工作，finer 每局部块另有动态索引及可能的设备同步。局部工作块不是整网显存上限。目标 CUDA 位模式、FTZ、跨设备及默认容量实际代价未测；不将 CPU 定向数学证据解释为全域设备保证、加速或学习收益。EC-01 至 EC-154 全部原有效待验、P5 及 v4.1.111 历史学习证据继续保留，依 README §7 / DESIGN §11.2 集中验收。正式技术/数据/施工规范和配置保持原字节。
 
 ## EC-154 · Weight EMA 同号跨指数全区间精确舍入
 
