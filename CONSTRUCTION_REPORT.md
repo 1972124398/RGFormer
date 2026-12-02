@@ -1,6 +1,60 @@
-# RGFormer 施工证据 · v4.1.183 / EC-183
+# RGFormer 施工证据 · v4.1.184 / EC-184
 
-本文件记录现行施工证据及关键历史实测。EC-182 及更早记录保留；历史策略以各轮当时实现为准。
+本文件记录现行施工证据及关键历史实测。EC-183 及更早记录保留；历史策略以各轮当时实现为准。
+
+## EC-184 · GC/CGC 动态权重分解仿射 FP32 上限舍入与局部 JVP 恢复
+
+**状态：** 本轮生产缺陷整改完成，26项直接相关 CPU 功能回归全部通过。输入 v4.1.183 / Git `ee086e228d1301bcd9e33ca201cc7d7d3852fae2`；输入 ZIP SHA256 `46c998202871caa0958e3f8001b88940598beb4f0241f1326ce44d0e89be40c8`。依据原包恢复施工指令自主选择该真实缺陷；无预设 EC-184 固定选题，不修改技术规范。
+
+### 缺陷与生产实现
+
+依据 DESIGN §3.2 / §3.5 / §8.3，EC-184 修复 GC/CGC 共用 DynamicEdgeMLP 四项分解仿射求和在 FP32 上限附近连续舍入导致真实溢出误判为有限值的缺陷，并恢复既有精确补偿路径的局部 forward AD。保留原普通四项加法、强抵消及中间溢出候选；新增 abs(ordinary) >= FP32.max - 2**105 的保守上限候选（两个最高 binade ULP），仅对真实边且四个已存储操作数均有限时复用原65536项分块、10-limb 精确整数累加与一次 FP32 舍入，允许真实溢出返回有符号 Inf，不掩盖真实非有限输入。候选只读 primal；自定义 Function 内一次独立结果拷贝并分块写回，VJP/JVP 沿原 native 加法及广播归约，保留混合高阶反向、原 mask、参数布局、FP32/BF16 投影、独立尺度/共享组、checkpoint/RNG、配置与数据/权重契约。未选中项保持原舍入，不承诺先前投影或全域正确舍入。
+
+- 基线实测：令 `f=FP32.max, u=2**104`，四个有限存储操作数 `(f,u/4,u/4,u/4)` 的原输出为 f，精确一次舍入为 +Inf；反号为 -Inf。`(f-u,u/2,u/2,u/2)` 的原输出甚至低于 f 一个 ULP，精确和达到溢出中点。`(f,u/2,-u/4,0)` 则从中间溢出恢复为 f（原恢复能力保留）。旧选中强抵消路径的 forward AD 实际抛出 NotImplementedError；新版对相同输入返回原 native 加法的切向量。均已在真实生产 `_sum_edge_affine` 上先复现后修复。
+- 采用上限候选 `FP32.max - 2**105`：三次有限 FP32 加法在最高 binade 各至多半个 ULP 的绝对舍入误差；保守纳入距 max 两个 ULP 的有限结果。若中间已经溢出，仍使用原非有限 ordinary 候选。对所有四项有限且真实边有效的选中项，精确结果可为有限值或有符号 Inf；不再用原有限结果代替精确真溢出。真正非有限投影、无效边和未选中普通路径保持原含义。
+- `rgformer/convolution.py`：离散判断读取 detach 的存储 primal（no_grad 并不能禁止 forward AD），选中索引按原块上限处理。释放候选临时量后在 `_EdgeAffineForward.forward` 中只克隆一次 ordinary 并直接分块写入精确值，不返回 detached 参数的别名；既有 VJP 和新增 JVP 仅通过 native 四项加法图，保持其广播归约和原 tangent 舍入次序。既无额外持久状态，亦无全量 FP64 计算。沿用原10-limb 整数内核，不改变投影本身、权重参数和模型数学。
+- 新增两项专项：第一项覆盖正负最高 binade、两种误判、精确溢出中点及 sticky、普通项、真实非有限输入、无效边、强制小块、inference_mode、非连续广播、局部 JVP、native VJP 与混合高阶；第二项在实际 DynamicEdgeMLP 点投影、几何 Linear、FP32 bias 上验证 FP32 与 CPU BF16 存储操作数的精确结果，并通过非重入 checkpoint 对照输入/权重/偏置原生梯度，FP32 实际投影局部 JVP 对照。原 EC-179/180、EC-181/182/183、实际 GC/CGC、Encoder/GRC 和 Structure 回归保留。
+
+### 实际功能验证
+
+Linux CPU / Python 3.13.5 / PyTorch 2.10.0+cpu，CUDA unavailable；OMP/MKL/OpenBLAS=2。新增2项专项单独通过（2.041秒）。最终26项直接相关功能回归同次通过（31.925秒，0失败、0错误、0跳过，退出码0），实际执行：
+
+```text
+tests.geometry_convolution.TestConvolutions.test_dynamic_affine_upper_range_rounding_and_forward_ad
+tests.geometry_convolution.TestConvolutions.test_dynamic_affine_upper_range_real_projection_and_checkpoint
+tests.geometry_convolution.TestConvolutions.test_message_range_boundary_exact_rounding_and_vjp
+tests.geometry_convolution.TestConvolutions.test_message_range_boundary_real_gc_cgc
+tests.geometry_convolution.TestConvolutions.test_message_range_boundary_bf16_midpoint_real_cgc
+tests.geometry_convolution.TestConvolutions.test_message_endpoint_residual_exact_rounding_and_vjp
+tests.geometry_convolution.TestConvolutions.test_message_endpoint_residual_real_gc_cgc
+tests.geometry_convolution.TestConvolutions.test_wide_message_finite_forward_and_native_derivatives
+tests.geometry_convolution.TestConvolutions.test_wide_message_real_gc_cgc_and_checkpoint
+tests.geometry_convolution.TestConvolutions.test_fused_message_residual_reaches_real_gc_cgc_and_gradients
+tests.geometry_convolution.TestConvolutions.test_dynamic_affine_finite_cancellation_and_native_vjp
+tests.geometry_convolution.TestConvolutions.test_dynamic_affine_wide_exponent_exact_rounding_and_mask
+tests.geometry_convolution.TestConvolutions.test_dynamic_affine_narrow_midpoint_sticky_rounding
+tests.geometry_convolution.TestConvolutions.test_dynamic_affine_residual_reaches_real_gc_and_cgc
+tests.geometry_convolution.TestConvolutions.test_gc_descriptor_direct_construction_real_replay
+tests.geometry_convolution.TestConvolutions.test_gc_owned_edge_mask_arithmetic_and_derivatives
+tests.geometry_convolution.TestConvolutions.test_gc_shared_masked_descriptor_real_forward_backward
+tests.geometry_convolution.TestConvolutions.test_gc_forward_backward_direct
+tests.geometry_convolution.TestConvolutions.test_cgc_forward_backward_and_references
+tests.geometry_convolution.TestConvolutions.test_shared_groups_and_chunks
+tests.geometry_convolution.TestConvolutions.test_empty_neighborhood_and_invalid_padding
+tests.geometry_convolution.TestConvolutions.test_cpu_bf16
+tests.observation_encoder.TestObservationHierarchy.test_gc_residual_chunk_checkpoint_matches_whole_residual
+tests.observation_encoder.TestObservationHierarchy.test_grc_static_chunk_replay_matches_residual_checkpoints
+tests.dual_memory.TestStructureMemory.test_layer_geometry_reuse_real_gradients_rng_and_checkpoint
+tests.dual_memory.TestStructureMemory.test_structure_residual_checkpoint_matches_whole_layer
+```
+
+解释器启动出现与工程无关的 spreadsheet runtime warmup 警告及既有 TorchScript 弃用警告；实际 unittest 退出0。未重跑全量 test_core、完整 CLI 或真实训练。
+
+### 交付与剩余边界
+
+仅修改本 EC 对应生产模块及专项测试，工程版本/记录同步；原技术、数据、施工规范、正式和 smoke YAML、原网络参数、权重 schema、人工联调材料、全部历史实现及有效待验保持。额外上限比较、候选索引和整数恢复的目标设备实际资源、FTZ、投影位模式及真实数据学习待验证。局部 JVP 支持不是整个网络的 forward AD 支持声明；不承诺候选外普通求和、各投影自身或后续聚合的全域正确舍入，不宣称目标 CUDA 加速。所有有效待验统一按 README §7 / DESIGN §11.2 执行。
+
+---
 
 ## EC-183 · GC/CGC 消息 FP32 量程边界与 BF16 中点舍入恢复
 

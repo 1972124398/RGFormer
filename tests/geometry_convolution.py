@@ -2473,15 +2473,16 @@ class TestConvolutions(unittest.TestCase):
                 exact = _exact_four_term_sum(data)
                 torch.testing.assert_close(exact.cpu().view(torch.int32),
                                            expected, rtol=0, atol=0)
-                # Production candidate policy stays unchanged; every
-                # selected finite lane now uses the exact bounded sum.
+                # Every selected finite lane uses the exact bounded
+                # sum, including the upper FP32 range guard (EC-184).
                 ordinary = sum(data.unbind(-1)[1:], data[:,0])
                 largest = data.abs().amax(-1)
                 selected = ((ordinary.abs() <= largest * 2.**-8)
-                            | ~torch.isfinite(ordinary))
+                            | ~torch.isfinite(ordinary)
+                            | (ordinary.abs() >=
+                               torch.finfo(torch.float32).max - 2.**105))
                 ref = expected.to(device).view(torch.float32)
-                expected_production = torch.where(selected & torch.isfinite(ref),
-                                                  ref, ordinary)
+                expected_production = torch.where(selected, ref, ordinary)
                 with patch("rgformer.convolution._EDGE_AFFINE_REPAIR_ITEMS", 29):
                     got = _sum_edge_affine(*data.unbind(-1))
                 # Exact zero sign is not part of the original repair contract.
@@ -2590,6 +2591,177 @@ class TestConvolutions(unittest.TestCase):
                     self.assertEqual(edge.mlp.first.weight.grad[0,4].item(), 1.)
                     self.assertEqual(eta.grad[...,0].item(), half)
                     self.assertTrue(torch.isfinite(v.grad).all().item())
+
+    def test_dynamic_affine_upper_range_rounding_and_forward_ad(self):
+        # Three additions can each lose a fraction of the final ULP.
+        # In particular, (max-ULP)+half+half+half stays below max
+        # natively (even significand), but the exact sum is the overflow
+        # midpoint. Compare actual stored bits against the independent
+        # Fraction/integer oracle, never binary64 double rounding.
+        f = torch.finfo(torch.float32).max
+        ulp = 2.**104
+        rows = []
+        for sign in (1., -1.):
+            for row in ((f, ulp/4, ulp/4, ulp/4),
+                        (f-ulp, ulp/2, ulp/2, ulp/2),
+                        (f-ulp, ulp/2, ulp/2, ulp/4),
+                        (f, ulp/2, -ulp/4, 0.),
+                        (f, ulp/4, ulp/4, 0.),
+                        (f, ulp/4, ulp/4, -2.**-149),
+                        (f, ulp/4, ulp/4, 2.**-149),
+                        (f-2*ulp, ulp/4, ulp/4, ulp/4),
+                        (2.**127, 2.**127, -ulp, 0.),
+                        (2.**127, 2.**127, 0., 0.)):
+                rows.extend(itertools.permutations(tuple(sign*x for x in row)))
+        terms = torch.tensor(rows, dtype=torch.float32)
+        bits = torch.tensor([_affine_sum_reference_bits(row)
+                             for row in terms.tolist()], dtype=torch.int32)
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            with self.subTest(device=device):
+                # Include invalid lanes, actual nonfinite projections and
+                # ordinary lanes in the same production call. CUDA FTZ
+                # may affect arithmetic but not the integer oracle itself.
+                data = terms.to(device)
+                a, b, c, d = data.unbind(-1)
+                ordinary = a+b+c+d
+                expected = bits.to(device).view(torch.float32)
+                self.assertTrue((torch.isfinite(ordinary) &
+                                 torch.isinf(expected)).any().item())
+                self.assertTrue((torch.isinf(ordinary) &
+                                 torch.isfinite(expected)).any().item())
+                mask = torch.arange(a.numel(), device=device) % 9 != 0
+                with patch("rgformer.convolution._EDGE_AFFINE_REPAIR_ITEMS", 17):
+                    got = _sum_edge_affine(a[:,None], b[:,None],
+                                          c[:,None], d[:,None], mask).flatten()
+                torch.testing.assert_close(got.view(torch.int32),
+                    torch.where(mask, bits.to(device), ordinary.view(torch.int32)),
+                    rtol=0, atol=0)
+                with torch.inference_mode():
+                    inferred = _sum_edge_affine(a,b,c,d)
+                torch.testing.assert_close(inferred.view(torch.int32),
+                                           bits.to(device), rtol=0, atol=0)
+                mixed = torch.tensor([[1.,2.,3.,4.], [f,ulp/4,ulp/4,ulp/4],
+                                      [float("inf"),-float("inf"),0.,1.],
+                                      [float("inf"),1.,0.,0.],
+                                      [float("nan"),1.,0.,0.]], device=device)
+                value = _sum_edge_affine(*mixed.unbind(-1))
+                native = sum(mixed.unbind(-1)[1:], mixed[:,0])
+                self.assertTrue(torch.isposinf(value[1]).item())
+                torch.testing.assert_close(value[[0,2,3,4]], native[[0,2,3,4]],
+                                           rtol=0, atol=0, equal_nan=True)
+
+                # Real shared-group and geometric broadcasting, with a
+                # non-contiguous source, masked lanes and mixed selected/
+                # ordinary rows. Derivatives are the native four additions,
+                # not derivatives through the integer bits or selection.
+                a = torch.tensor([f, 1., -f], device=device).reshape(
+                    1,1,3,1,1).expand(1,2,3,1,1).clone().requires_grad_()
+                b = torch.full((1,1,1,4,1), ulp/4, device=device,
+                               requires_grad=True)
+                c = torch.zeros((1,1,4,3,1), device=device).transpose(2,3)
+                c[...,0,:] = ulp/4
+                c[...,2,:] = -ulp/4
+                c.requires_grad_()
+                d = torch.full((1,), ulp/4, device=device, requires_grad=True)
+                values = (a,b,c,d)
+                valid = torch.ones((1,1,3,4), device=device, dtype=torch.bool)
+                valid[..., -1] = False
+                tangents = tuple(torch.arange(x.numel(), device=device,
+                    dtype=x.dtype).reshape(x.shape) + 1. for x in values)
+                with torch.autograd.forward_ad.dual_level():
+                    dual = tuple(torch.autograd.forward_ad.make_dual(x, dx)
+                                 for x,dx in zip(values,tangents))
+                    actual, tangent = torch.autograd.forward_ad.unpack_dual(
+                        _sum_edge_affine(*dual, valid=valid).masked_fill(
+                            ~valid[...,None], 0.))
+                    ref_primal = _sum_edge_affine(*values, valid=valid).masked_fill(
+                        ~valid[...,None], 0.)
+                    ref_tangent = sum(tangents[1:],tangents[0]).masked_fill(
+                        ~valid[...,None], 0.)
+                    torch.testing.assert_close(actual, ref_primal, rtol=0, atol=0)
+                    torch.testing.assert_close(tangent, ref_tangent, rtol=0, atol=0)
+                y = _sum_edge_affine(*values, valid=valid).masked_fill(~valid[...,None],0.)
+                native_y = (a+b+c+d).masked_fill(~valid[...,None],0.)
+                g = torch.ones_like(y, requires_grad=True)
+                grads = torch.autograd.grad(y, values, g, create_graph=True)
+                native_grads = torch.autograd.grad(native_y, values, g,
+                                                    create_graph=True)
+                for x, ref in zip(grads,native_grads):
+                    torch.testing.assert_close(x, ref, rtol=0, atol=0)
+                grad_g = torch.autograd.grad(sum(x.sum() for x in grads),g)[0]
+                torch.testing.assert_close(grad_g, valid[...,None].expand_as(g)*4.,
+                                           rtol=0, atol=0)
+
+
+    def test_dynamic_affine_upper_range_real_projection_and_checkpoint(self):
+        # Real point Linear, geometric Linear, bias and original parameter
+        # gradients, with no artificial injection into the learned logits.
+        # BF16 projections round independently, while the bias and sum
+        # retain FP32 as prescribed by DESIGN §3.2.
+        from torch.utils.checkpoint import checkpoint
+        f = torch.finfo(torch.float32).max
+        u = 2.**104
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            modes = [False, True] if device == "cpu" or torch.cuda.is_bf16_supported() else [False]
+            for bf16 in modes:
+                cases = ([(float(torch.finfo(torch.bfloat16).max),2.**120,-u,u/4),
+                          (float(torch.finfo(torch.bfloat16).max),2.**120,-u,u/2)]
+                         if bf16 else [(f,u/4,u/4,u/4),(f,u/2,-u/4,0.)])
+                for sign in (1.,-1.):
+                    for case in cases:
+                        with self.subTest(device=device,bf16=bf16,sign=sign,case=case):
+                            terms = tuple(sign*x for x in case)
+                            a,b,c,d = terms
+                            edge = DynamicEdgeMLP(2, [], act="gelu", dropout=0.).to(device)
+                            with torch.no_grad():
+                                w = edge.mlp.first.weight
+                                w.zero_()
+                                w[0,0] = a
+                                w[0,1] = w[0,3] = b
+                                w[0,4] = c
+                                edge.mlp.first.bias.fill_(d)
+                            v = torch.tensor([[[[1.,0.],[0.,1.]]]], device=device,
+                                             requires_grad=True)
+                            eta = torch.tensor([[[[1.,0.,0.,0.,0.]]]], device=device,
+                                               requires_grad=True)
+                            def compute(v, eta):
+                                left,right = edge.project_points(v)
+                                return edge.from_projections(left[...,:1,None,:],
+                                    right[...,None,1:2,:], eta)
+                            def native(v,eta):
+                                left,right = edge.project_points(v)
+                                w3 = edge.mlp.first.weight[:,4:]
+                                geometry = F.linear(eta,w3)
+                                return (left[...,:1,None,:].float()
+                                    + right[...,None,1:2,:].float()
+                                    + geometry[:,None].float()
+                                    + edge.mlp.first.bias.float()).squeeze(-1)
+                            with torch.autocast(device,dtype=torch.bfloat16,enabled=bf16):
+                                actual = checkpoint(compute,v,eta,use_reentrant=False)
+                                baseline = native(v,eta)
+                            want = _affine_sum_reference_bits(terms)
+                            self.assertEqual(actual.view(torch.int32).item(),want)
+                            args = (v,eta,edge.mlp.first.weight,edge.mlp.first.bias)
+                            upstream = torch.full_like(actual,.25)
+                            ref_grad = torch.autograd.grad(baseline,args,upstream)
+                            got_grad = torch.autograd.grad(actual,args,upstream)
+                            for got,ref in zip(got_grad,ref_grad):
+                                self.assertTrue(torch.isfinite(got).all().item())
+                                torch.testing.assert_close(got,ref,rtol=0,atol=0)
+                            if not bf16:
+                                with torch.autograd.forward_ad.dual_level():
+                                    dv = torch.autograd.forward_ad.make_dual(
+                                        v,torch.full_like(v,.125))
+                                    de = torch.autograd.forward_ad.make_dual(
+                                        eta,torch.full_like(eta,.25))
+                                    value,tangent = torch.autograd.forward_ad.unpack_dual(
+                                        compute(dv,de))
+                                    _,native_tangent = torch.autograd.forward_ad.unpack_dual(
+                                        native(dv,de))
+                                    self.assertEqual(value.view(torch.int32).item(),want)
+                                    torch.testing.assert_close(tangent,native_tangent,
+                                                               rtol=0,atol=0)
+
 
     def test_dynamic_affine_residual_reaches_real_gc_and_cgc(self):
         # Distinct feature projections create the cancellation on a real

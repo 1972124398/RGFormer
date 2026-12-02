@@ -33,72 +33,81 @@ def _bottleneck(out_dim: int, cfg: dict) -> int:
     return explicit if explicit is not None else max(1, math.floor(out_dim * cfg["bottleneck_ratio"]))
 
 
-# Repair only strong cancellation (or intermediate overflow) of finite
-# *stored* projection terms. The three projections themselves, including
-# their optional BF16 rounding, remain exactly the prescribed projections.
+# Repair strong cancellation, intermediate overflow and the finite upper
+# range boundary of the four *stored* projection terms. The three projections
+# themselves, including their optional BF16 rounding, remain exactly the
+# prescribed projections.
 _EDGE_AFFINE_REPAIR_ITEMS = 65536
+# Three finite FP32 additions have at most three half-ULPs of absolute
+# rounding error at the top binade. Include two ULPs below max as a
+# conservative guard for a true sum that reaches the overflow midpoint.
+_EDGE_AFFINE_UPPER_BOUND = torch.finfo(torch.float32).max - 2.**105
 
 
 class _EdgeAffineForward(torch.autograd.Function):
-    """Use a repaired forward value with the original additive VJP.
+    """Selected exact forward values with the original additive derivative.
 
-    The four-term sum has a constant Jacobian, even when an intermediate
-    rounded sum overflows. Keep its native autograd graph (including the
-    broadcast reductions) rather than differentiating candidate selection
-    or the floating-point error compensation.
+    Only the ordinary sum carries derivatives. The detached stored operands
+    and lane indices are used solely for the primal correction. Construct
+    independent output storage here (not a returned view of a detached
+    argument), so both VJP and JVP can pass through the native addition
+    graph, including the original broadcast reductions and tangent order.
     """
     @staticmethod
-    def forward(ctx, ordinary, repaired):
+    def forward(ctx, ordinary, indices, left, right, geometric, bias):
+        repaired = ordinary.clone()
+        operands = torch.broadcast_tensors(left, right, geometric, bias)
+        for start in range(0, indices.numel(), _EDGE_AFFINE_REPAIR_ITEMS):
+            ix = torch.unravel_index(
+                indices[start:start + _EDGE_AFFINE_REPAIR_ITEMS], ordinary.shape)
+            terms = torch.stack(tuple(term[ix] for term in operands), dim=-1)
+            # Every selected operand is finite. The exact result may be
+            # finite OR genuinely overflow; neither is replaced by a
+            # misleading value from the original rounded association.
+            repaired[ix] = _exact_four_term_sum(terms)
         return repaired
 
     @staticmethod
     def backward(ctx, grad_output):
-        return grad_output, None
+        return grad_output, None, None, None, None, None
+
+    @staticmethod
+    def jvp(ctx, dordinary, _indices, _left, _right, _geometric, _bias):
+        return dordinary
 
 
 def _sum_edge_affine(left, right, geometric, bias, valid=None):
-    """FP32 split-affine sum with bounded cancellation repair (§3.2).
+    """FP32 split-affine sum with bounded cancellation/range repair (§3.2).
 
     Normal lanes retain the original association and rounding. For
-    selected finite lanes, sum the four stored FP32 terms exactly in a
-    bounded integer accumulator, then round once to FP32. A double-word
-    expansion can lose a sticky bit at a rounding midpoint even when its
-    exponent span is small enough to avoid underflow in common units.
+    selected finite operands, sum the four stored FP32 terms exactly in a
+    bounded integer accumulator, then round once to FP32 (including true
+    overflow). Even an entirely finite native sum can miss overflow when
+    several increments individually round away near FP32.max.
     Nonfinite input projections are not sanitized; rejected GC edges
     are not repaired. This repairs the sum, not the individual projections.
     """
     ordinary = left + right + geometric + bias
     with torch.no_grad():
+        # no_grad alone does not disable forward-mode AD. Use only the
+        # primal values for the discrete candidate selection and recovery.
+        operands = tuple(x.detach() for x in (left, right, geometric, bias))
+        a, b, c, d = operands
         largest = torch.maximum(
-            torch.maximum(left.abs(), right.abs()),
-            torch.maximum(geometric.abs(), bias.abs()))
+            torch.maximum(a.abs(), b.abs()),
+            torch.maximum(c.abs(), d.abs()))
+        magnitude = ordinary.detach().abs()
         selected = (torch.isfinite(largest) & (largest > 0) &
-                    ((ordinary.abs() <= largest * (2.0 ** -8)) |
-                     ~torch.isfinite(ordinary)))
+                    ((magnitude <= largest * (2.0 ** -8)) |
+                     ~torch.isfinite(magnitude) |
+                     (magnitude >= _EDGE_AFFINE_UPPER_BOUND)))
         if valid is not None:
             selected &= valid[..., None]
-        # Broadcast views, not materialized copies of the projection banks.
         indices = selected.reshape(-1).nonzero(as_tuple=True)[0]
-        count = indices.numel()
-        if count == 0:
-            return ordinary
-        operands = torch.broadcast_tensors(left, right, geometric, bias)
-        repaired = ordinary.detach().clone()
-        for start in range(0, count, _EDGE_AFFINE_REPAIR_ITEMS):
-            ix = torch.unravel_index(
-                indices[start:start + _EDGE_AFFINE_REPAIR_ITEMS], ordinary.shape)
-            terms = torch.stack(tuple(term[ix] for term in operands), dim=-1)
-            # Use the same exact rounding for every selected finite
-            # row. Exponent span alone cannot certify a double-word
-            # expansion: a third, smaller residual can decide a tie.
-            # The existing chunk bounds all integer scratch allocations.
-            recovered = _exact_four_term_sum(terms)
-            # Preserve the existing behavior for genuinely unrepresentable
-            # results. This changes neither projection rounding nor the
-            # additive autograd path below.
-            repaired[ix] = torch.where(torch.isfinite(recovered),
-                                       recovered, ordinary[ix])
-    return _EdgeAffineForward.apply(ordinary, repaired)
+        del largest, magnitude, selected
+    if indices.numel() == 0:
+        return ordinary
+    return _EdgeAffineForward.apply(ordinary, indices, *operands)
 
 
 class DynamicEdgeMLP(nn.Module):

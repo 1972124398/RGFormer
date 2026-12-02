@@ -1,10 +1,10 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.182 / EC-182。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.184 / EC-184。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-本轮新增 EC-182 GC/CGC 消息端点低位残差与选中核 VJP 精确舍入及相关专项，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
+本轮新增 EC-184 GC/CGC 动态权重分解仿射 FP32 上限舍入与局部 JVP 恢复及相关专项，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -1106,3 +1106,9 @@ py -3.11 diagnose.py infer --checkpoint model.pt --input scan.txt --timeout-seco
 - [ ] 目标 Windows/Python3.11/CUDA BF16 运行 `tests.geometry_convolution.TestConvolutions.test_message_range_boundary_exact_rounding_and_vjp`、`test_message_range_boundary_real_gc_cgc`、`test_message_range_boundary_bf16_midpoint_real_cgc` 及 EC-182、EC-181 原专项与直接相关 GC/CGC、Encoder/GRC、Structure 回归。覆盖原生 FP32/BF16 端点、真实正负次正规与 tie、最低正规 binade、误有限/误溢出及真实非有限、零核/零差、原 mask、共享组与原独立尺度、非连续路径、整数位模式、FTZ、native autocast、解析 VJP、高阶及局部 forward AD、checkpoint/RNG。CPU 24项通过不替代目标设备。若设备已将非零输入/差或比较结果冲刷为零，本轮候选不提供全域 FTZ 恢复。
 - [ ] 正式 Stem/Fine/Coarse 与 Structure 各 B/G/Q/K/d 下，量测量程边界候选比例、额外比较/筛选和 CUDA nonzero 同步、65536项精确计算块及累计索引/反向持有、实际 allocator 峰值、吞吐和真实学习影响。普通未选项保留原舍入；不保证候选带外、此前投影、跨边归约全域正确舍入或实际加速。
 - [ ] EC-01 至 EC-182 所有历史有效待验保留；完整 test_core/整模块/CLI、真实 TensorBoard/第三方 PLY、Windows/CUDA BF16、真实工业数据、正常 EOS、P5 及默认容量按 README §7 / DESIGN §11.2 统一验收，无需用户逐轮分散验证。
+
+## EC-184 · GC/CGC 动态权重分解仿射 FP32 上限舍入与局部 JVP 恢复
+
+- [ ] 目标 Windows/Python3.11/CUDA BF16 实际运行 `tests.geometry_convolution.TestConvolutions.test_dynamic_affine_upper_range_rounding_and_forward_ad` 与 `test_dynamic_affine_upper_range_real_projection_and_checkpoint` 及原 EC-179/180/183 专项、实际 GC/CGC、GRC、Structure 相关回归。核对最高 binade ULP、正负真实溢出/有限恢复、精确中点与 sticky、真实非有限投影、无效边、共享组/几何广播、普通路径、非连续布局、FP32/BF16 实际投影、局部 forward AD、VJP/混合高阶与 checkpoint/RNG；设备 FTZ 与 native projection 的真实存储舍入另行确认。本轮仅保证分解仿射求和选中项，不是全网 forward AD 支持声明。
+- [ ] 目标正式容量按 README §7 / DESIGN §11.2 记录新增上限比较、候选数量和 nonzero 同步、整数恢复与独立输出存储的实际 allocator 峰值和吞吐；与既有动态权重补偿共同测量，不把 CPU 定向数值测试当成 GPU 性能或真实学习证据。不恢复原三个投影本身的误差，不承诺未选中的普通求和全域正确舍入。
+- [ ] 保留 EC-01 至 EC-183 所有有效累计待验；全量 test_core、完整 CLI、真实 TensorBoard/第三方 PLY、目标 Windows/CUDA、真实工业数据及正常 EOS/P5/正式容量统一验收。
