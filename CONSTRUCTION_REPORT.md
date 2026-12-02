@@ -1,4 +1,41 @@
-# RGFormer 施工证据 · v4.1.206 / EC-206
+# RGFormer 施工证据 · v4.1.207 / EC-207
+
+## EC-207 · 共享 LayerNorm 保护分支学习 affine 参数归约范围与抵消恢复
+
+**状态：** 生产源码整改完成，直接相关 CPU 功能回归通过；目标设备及真实数据集中验收。输入 v4.1.206 / Git `dc87ba15950762743bbf08edb946d33f818dd605`；输入 ZIP SHA256 `6cb4e4c3fd5052f0507b7bd6253aa503e7da9dea7e0c1389d6f5545e9330d74e`。
+
+### 缺陷与生产实现
+
+依据 DESIGN §3.3–3.5、§4、§8.3 和 §9.1，基线 v4.1.206 实测默认 affine、三个相同保护行 x=[3e20,-1e20,-1e20,-1e20]，仅首通道上游按 [FP32_max,1,-FP32_max] 排列：原 weight VJP 首通道 NaN、bias VJP 首通道 0，实际存储归一化因子为 1.7320507764816284；精确存储因子收缩的正确 weight/bias VJP 分别为 1.7320507764816284 和 1.0，本轮生产实测均恢复。顺序 [FP32_max,-FP32_max,1] 的 weight VJP 同样恢复。
+
+`rgformer/components.py` 新增 `_layer_norm_affine_sum_candidates` 和 `_layer_norm_affine_parameter_vjps`，接入 `_RangeSafeAffineNormalized.backward`。保留原先乘后 sum_to_size 的 live 图及原归约布局；仅在 weight 需要梯度时重算 live normalized。weight 和 bias 共用候选索引，对选中通道将实际存储 g/z 转为通道×token 银行，bias 以广播的单位因子复用 `_SelectedProductReduction`、21个 radix-2**30 int64 limb、2**-298 单位的精确带符号产品累加与一次 FP32 nearest-even 回写。选择判断依据原逐项乘积幅度、存储非零位、绝对和与普通结果；不以已溢出或已舍入乘积作为精确因子。共享候选索引允许两路复用，最终分别按各自 mask 回写，不改变未选通道数值。原精确恢复器只替换一阶值并保持原解析图的 AD；无新增 FP64 生产设备运算、参数、持久状态或配置。
+
+### 实际验证
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项功能专项与 EC-206 的12项直接相关回归同次全部通过（14项，5.769秒，0失败、0错误、0跳过，退出码0）。覆盖有限逐项乘积溢出、有限 bias 抵消、FP32 次正规乘积联合一次舍入、非连续双 token 轴、实际 FP32/BF16、冻结 weight、bias=False、真实非有限和真实最终溢出、普通通道原归约及原生普通行、live 混合导数、真实双 bank 学习参数与独立投影、NaN padding、非重入 checkpoint/RNG、原 EC-203–206 及 Encoder/双记忆/增量 Decoder CPU BF16。CUDA 不可用。解释器与项目无关的 spreadsheet runtime warmup 警告及 Torch JIT 弃用警告未影响实际测试或退出码。
+
+专项以 Fraction 对实际存储 FP32 因子独立求和；原始正反例及真实 ObservationMemory 独立细粗投影使用有限大 bias 与小源特征，检查 weight/bias 非零残差及投影梯度、padding、checkpoint/RNG。初次 BF16 测试普通通道参考张量布局不同，出现1 ULP 差异；改用同一实际执行路径中原始 product/sum_to_size 表达式作基线对照，未修改生产实现迎合断言。最终14项同次通过。
+
+实际同次运行入口：
+
+- `tests.geometry_convolution.TestComponents.test_layer_norm_protected_affine_parameter_reductions`
+- `tests.dual_memory.TestObservationMemory.test_affine_parameter_observation_output_norm_checkpoint`
+- `tests.geometry_convolution.TestComponents.test_layer_norm_affine_product_range_vjp`
+- `tests.dual_memory.TestObservationMemory.test_affine_product_observation_output_norm_checkpoint`
+- `tests.geometry_convolution.TestComponents.test_layer_norm_protected_wide_direction_vjp_and_jvp`
+- `tests.dual_memory.TestObservationMemory.test_wide_direction_observation_output_norm_checkpoint`
+- `tests.geometry_convolution.TestComponents.test_layer_norm_common_offset_centering_and_live_vjp`
+- `tests.geometry_convolution.TestComponents.test_range_safe_layer_norm_wide_rows_and_affine_vjp`
+- `tests.dual_memory.TestObservationMemory.test_common_offset_observation_output_norm_checkpoint`
+- `tests.dual_memory.TestObservationMemory.test_wide_finite_observation_output_norm_checkpoint`
+- `tests.dual_memory.TestObservationMemory.test_fusion_and_normalization_ignore_padding_in_backward`
+- `tests.dual_memory.TestDualMemoryIntegration.test_cpu_bf16`
+- `tests.observation_encoder.TestObservationHierarchy.test_cpu_bf16`
+- `tests.incremental_decoder.TestIncrementalIntegration.test_cpu_bf16`
+
+### 适用边界与后续验收
+
+仅对保护分支中选中的有限实际存储 FP32 因子收缩保证一次 nearest-even 舍入；不恢复原归一化因子自身舍入误差、未选普通通道、原 native 与保护分支的独立参数梯度合并、跨模块/跨样本参数累积、输入 VJP 的其他极端方向、任意阶高阶数值或后续 BF16/FTZ 消费。候选为全微小且有非零存储因子对，或多 token 的非有限中间归约/强抵消（32*FP32 epsilon 相对绝对和）；真实非有限因子保留原传播，真实最终超范围保留 Inf。新增逐通道候选判断及一次共享 nonzero 索引提取（CUDA 可能引入设备主机同步，即使无实际候选），有候选才展开 token 银行并复用65536项分块整数累加；此预算非全局内存上限。目标 Windows/Python3.11/CUDA BF16、FTZ、实际设备回写、候选同步/工作区、正式容量资源/吞吐及全部历史有效待验继续集中验收，不声称加速。本轮未重跑全量 test_core/CLI、完整训练、真实工业数据学习、正常 EOS/P5、真实 TensorBoard、第三方 PLY；EC-01 至 EC-206 的历史有效待验（含 EC-200 未完成的扩展28项回归）保留，不要求用户逐轮分散验证。
 
 ## EC-206 · 共享 LayerNorm 保护分支学习 affine 乘积反向范围恢复
 

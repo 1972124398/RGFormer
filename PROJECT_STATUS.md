@@ -1,6 +1,12 @@
-# RGFormer 项目状态 · EC-206
+# RGFormer 项目状态 · EC-207
 
 ## 当前基线
+
+- 输入 Git `dc87ba15950762743bbf08edb946d33f818dd605`。EC-207 自主选择修复 EC-206 已记录的保护分支学习 affine 参数 VJP 缺陷：有限上游与归一化特征的逐项乘积、token 归约可提前溢出、下溢或吞掉抵消残差。保留原前向、逐行选择、输入 VJP、局部 JVP、普通 native 路径及原 affine 参数名；对选中异常通道从实际存储 FP32 上游和归一化因子复用21-limb有符号精确乘积累加与一次 nearest-even 舍入，bias 使用单位因子。保留未选通道原 product/sum_to_size 归约顺序及 live 混合导数图；正式数学、模型、配置及权重 schema 不变。
+- Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项功能专项与 EC-206 的12项直接相关回归同次全部通过（14项，5.769秒，0失败、0错误、0跳过，退出码0）。覆盖有限逐项乘积溢出、有限 bias 抵消、FP32 次正规乘积联合一次舍入、非连续双 token 轴、实际 FP32/BF16、冻结 weight、bias=False、真实非有限和真实最终溢出、普通通道原归约及原生普通行、live 混合导数、真实双 bank 学习参数与独立投影、NaN padding、非重入 checkpoint/RNG、原 EC-203–206 及 Encoder/双记忆/增量 Decoder CPU BF16。CUDA 不可用。解释器与项目无关的 spreadsheet runtime warmup 警告及 Torch JIT 弃用警告未影响实际测试或退出码。
+- 仅对保护分支中选中的有限实际存储 FP32 因子收缩保证一次 nearest-even 舍入；不恢复原归一化因子自身舍入误差、未选普通通道、原 native 与保护分支的独立参数梯度合并、跨模块/跨样本参数累积、输入 VJP 的其他极端方向、任意阶高阶数值或后续 BF16/FTZ 消费。候选为全微小且有非零存储因子对，或多 token 的非有限中间归约/强抵消（32*FP32 epsilon 相对绝对和）；真实非有限因子保留原传播，真实最终超范围保留 Inf。新增逐通道候选判断及一次共享 nonzero 索引提取（CUDA 可能引入设备主机同步，即使无实际候选），有候选才展开 token 银行并复用65536项分块整数累加；此预算非全局内存上限。目标 Windows/Python3.11/CUDA BF16、FTZ、实际设备回写、候选同步/工作区、正式容量资源/吞吐及全部历史有效待验继续集中验收，不声称加速。本轮未重跑全量 test_core/CLI、完整训练、真实工业数据学习、正常 EOS/P5、真实 TensorBoard、第三方 PLY；EC-01 至 EC-206 的历史有效待验（含 EC-200 未完成的扩展28项回归）保留，不要求用户逐轮分散验证。
+
+## 历史 EC-206 基线（保留）
 
 - 输入 Git `821503b2a2750e78d0d55e3bc0e867c15e21c244`。EC-206 自主选择修复 EC-205 已记录的保护行中有限上游 g 与学习 affine 权重 w 的乘积提前溢出缺陷。保持原前向、逐行选择、普通 native 路径、原 epsilon 和 affine 参数名；按实际配对指数选择候选，在形成乘积前以分配到两个 live 操作数的二进制工作单位缩放，完成中心/径向投影后联合恢复物理指数，避免先形成超 FP32 的 g*w 或总工作乘数。保留学习参数 VJP、局部 JVP 和混合高阶图；原正式数学、模型结构、配置及权重 schema 不变。
 - Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；最终源码新增2项功能专项与 EC-205 的10项直接相关回归同次全部通过（12项，3.976秒，0失败、0错误、0跳过，退出码0）。覆盖实际 FP32/BF16 特征及 affine 存储、有限超范围 g*w、配对指数不同通道、正负公共偏移/宽幅/真常值、总物理指数超过127的真零方向、普通行逐值原生 VJP、bias=False、no_grad、真实非有限、非连续布局、独立 FP64 参考、live 混合导数、局部 JVP、真实细粗双 bank 学习 affine/独立投影权重和 bias、NaN padding、非重入 checkpoint/RNG 及 Encoder/双记忆/增量 Decoder CPU BF16。CUDA 不可用。解释器出现与项目无关的 spreadsheet runtime warmup 警告和 Torch JIT 弃用警告，不影响实际 unittest 结果及退出码。

@@ -4725,6 +4725,142 @@ class TestConvolutions(unittest.TestCase):
 
 class TestComponents(unittest.TestCase):
 
+    def test_layer_norm_protected_affine_parameter_reductions(self):
+        """Selected stored-product sums recover learnable affine gradients."""
+        from contextlib import nullcontext
+        from fractions import Fraction
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for device in devices:
+            modes = [False] + ([True] if device == "cpu" or
+                               torch.cuda.is_bf16_supported() else [])
+            for amp in modes:
+                with self.subTest(device=device, bf16=amp):
+                    dtype = torch.bfloat16 if amp else torch.float32
+                    context = lambda: (torch.autocast(device, dtype=torch.bfloat16)
+                                       if amp else nullcontext())
+                    norm = RangeSafeLayerNorm(4).to(device)
+                    # All rows are protected; input and upstream both have
+                    # a noncontiguous layout and two token reduction axes.
+                    row = torch.tensor([3e20, -1e20, -2e20, 0.],
+                                       device=device, dtype=dtype)
+                    raw = row.expand(2, 3, 4).clone()
+                    x = raw.transpose(0, 2).contiguous().transpose(0, 2).requires_grad_()
+                    with context():
+                        y = norm(x)
+                    maximum = torch.finfo(y.dtype).max
+                    # Two channels trigger different defects: an individual
+                    # product overflows; a finite sum has a lost residual.
+                    direction = torch.tensor([
+                        [maximum, maximum, 0., 1.],
+                        [1., maximum, 0., 2.],
+                        [-maximum, -maximum, 0., 3.],
+                        [0., -maximum, 0., 4.],
+                        [0., 3., 0., 5.],
+                        [0., 0., 0., 6.],
+                    ], dtype=y.dtype, device=device).reshape_as(raw)
+                    if device == "cpu" and not amp:
+                        # The exact sum of three tiny products is not
+                        # necessarily the sum of three rounded products.
+                        direction.reshape(-1, 4)[:3, 2] = 2.**-149
+                    g = direction.transpose(0, 2).contiguous().transpose(0, 2)
+                    g.requires_grad_()
+                    dx, dw, db = torch.autograd.grad(
+                        y, (x, norm.weight, norm.bias), g, create_graph=True)
+                    # Reference: independent exact integer/rational sums
+                    # of the *actual FP32 normalized factors*, before
+                    # any BF16 output conversion or rounded g*factor.
+                    with torch.no_grad():
+                        stored_norm = norm(x.detach().float()).detach().cpu()
+                    z_rows = stored_norm.reshape(-1, 4).tolist()
+                    g_rows = g.detach().float().cpu().reshape(-1, 4).tolist()
+                    weight_reference = torch.tensor([
+                        float(sum(Fraction(a[j])*Fraction(b[j])
+                                  for a, b in zip(z_rows, g_rows)))
+                        for j in range(4)], device=device)
+                    bias_reference = torch.tensor([
+                        float(sum(Fraction(b[j]) for b in g_rows))
+                        for j in range(4)], device=device)
+                    torch.testing.assert_close(dw[:3], weight_reference[:3], rtol=0, atol=0)
+                    torch.testing.assert_close(db, bias_reference, rtol=0, atol=0)
+                    # Ordinary noncandidate channel retains the original
+                    # reduction order, not a different flattened sum.
+                    from unittest.mock import patch
+                    def original_affine(upstream, normalized, shape, need_bias):
+                        return ((upstream*normalized).sum_to_size(shape),
+                                upstream.sum_to_size(shape) if need_bias else None)
+                    with patch("rgformer.components._layer_norm_affine_parameter_vjps",
+                               side_effect=original_affine):
+                        with context():
+                            original = norm(x.detach())
+                        original_dw = torch.autograd.grad(
+                            original, norm.weight, g.detach())[0]
+                    torch.testing.assert_close(dw[3], original_dw[3], rtol=0, atol=0)
+                    self.assertTrue(torch.isfinite(dx).all())
+                    # Finite, physically representable result despite an
+                    # infinite rounded product in the original graph.
+                    self.assertTrue(torch.isinf(g.float()[0,0,0]*stored_norm.to(device)[0,0,0]))
+                    self.assertEqual(set(norm.state_dict()), {"weight", "bias"})
+
+                    if not amp:
+                        # The value-only repair must not detach the mixed
+                        # derivatives of weight with respect to upstream
+                        # and input. Scale the test cotangent to keep the
+                        # analytic mixed VJP representable.
+                        gg = torch.autograd.grad(dw[0]+db[0], g, retain_graph=True)[0]
+                        expected_g = torch.zeros_like(g)
+                        expected_g[..., 0] = stored_norm.to(device)[..., 0]+1
+                        torch.testing.assert_close(gg, expected_g, rtol=0, atol=0)
+                        mixed = torch.autograd.grad(dw[0]/2.**120, x)[0]
+                        xr = x.detach().double().requires_grad_()
+                        centered = xr-xr.mean(-1, keepdim=True)
+                        zr = centered/(centered.square().mean(-1, keepdim=True)+norm.eps).sqrt()
+                        dref = torch.autograd.grad(zr, xr, g.detach().double().masked_fill(
+                            torch.arange(4, device=device) != 0, 0)/2.**120)[0]
+                        torch.testing.assert_close(mixed, dref.float(), rtol=1e-5, atol=1e-30)
+
+                    # Frozen weight and bias-free paths must not need an
+                    # unused normalized bank or an unused bias reduction.
+                    bias_only = RangeSafeLayerNorm(4).to(device)
+                    bias_only.weight.requires_grad_(False)
+                    no_bias = RangeSafeLayerNorm(4, bias=False).to(device)
+                    with context():
+                        yb = bias_only(x.detach())
+                        yw = no_bias(x.detach())
+                    got_b = torch.autograd.grad(yb, bias_only.bias, g.detach())[0]
+                    got_w = torch.autograd.grad(yw, no_bias.weight, g.detach())[0]
+                    torch.testing.assert_close(got_b, db.detach(), rtol=0, atol=0)
+                    torch.testing.assert_close(got_w, dw.detach(), rtol=0, atol=0)
+
+                    # Preserve genuinely nonfinite upstream and a genuine
+                    # unrepresentable final sum. Never clip an overflow.
+                    bad = g.detach().clone()
+                    bad[0, 0, 0] = float("inf")
+                    with context():
+                        ybad = norm(x.detach())
+                    bad_w, bad_b = torch.autograd.grad(ybad, (norm.weight,norm.bias), bad)
+                    self.assertFalse(torch.isfinite(bad_w[0]))
+                    self.assertFalse(torch.isfinite(bad_b[0]))
+                    overflow = torch.zeros_like(g)
+                    overflow[..., 0] = maximum
+                    with context():
+                        yover = norm(x.detach())
+                    ow, ob = torch.autograd.grad(yover, (norm.weight,norm.bias), overflow)
+                    self.assertTrue(torch.isposinf(ow[0]))
+                    self.assertTrue(torch.isposinf(ob[0]))
+
+                    # Completely ordinary rows keep the native path,
+                    # including learning both affine parameters.
+                    ordinary = torch.tensor([[1., -2., 3., 4.]], device=device,
+                                            dtype=dtype)
+                    native = torch.nn.LayerNorm(4).to(device)
+                    with context():
+                        ya, yn = norm(ordinary), native(ordinary)
+                    small_g = torch.arange(1,5,device=device,dtype=ya.dtype)[None]
+                    ga = torch.autograd.grad(ya, (norm.weight,norm.bias), small_g)
+                    gn = torch.autograd.grad(yn, (native.weight,native.bias), small_g)
+                    for a, n in zip(ga, gn):
+                        torch.testing.assert_close(a, n, rtol=0, atol=0)
+
     def test_layer_norm_affine_product_range_vjp(self):
         """A protected row can have finite physical dx even when g*w cannot fit."""
         from contextlib import nullcontext

@@ -1,18 +1,18 @@
-RGFormer v4.1.206 / EC-206 · 本轮施工交付记录
+RGFormer v4.1.207 / EC-207 · 本轮施工交付记录
 
-输入包：091-a911f9da-a483-4cf1-aab8-81e9b3007845-RGFormer_Construction_205_v4.1.205.zip
-输入 SHA256：18d1773b80c6e019cd8dbecc01bbcb45ba5a9f9527ce81cec1cff8e1df3cf628
-输入 Git HEAD：821503b2a2750e78d0d55e3bc0e867c15e21c244
-本轮：EC-206 · 共享 LayerNorm 保护分支学习 affine 乘积反向范围恢复
+输入包：092-48984817-f071-4f92-8542-6b3bc40380f7-RGFormer_Construction_206_v4.1.206.zip
+输入 SHA256：6cb4e4c3fd5052f0507b7bd6253aa503e7da9dea7e0c1389d6f5545e9330d74e
+输入 Git HEAD：dc87ba15950762743bbf08edb946d33f818dd605
+本轮：EC-207 · 共享 LayerNorm 保护分支学习 affine 参数归约范围与抵消恢复
 
-依据 DESIGN §3.3–3.5、§4、§8.3 和 §9.1 的逐 Token LayerNorm 与精度契约，基线 v4.1.205 实测存储 FP32 x=[1e20,-1e20,1e20,-1e20]、w=[1e20,-2e20,1e20,2e20]、bias=0、g=[1e20,1e20,2e20,1e20] 的前向为有限值，学习 weight/bias VJP 均有限，但输入 VJP 为四个 NaN。独立 FP64 公式参考转 FP32 为 [-5.000000100204387e19,-2.0000000400817547e20,5.000000100204387e19,2.0000000400817547e20]；本轮实测恢复值与该参考逐值相等。
+依据 DESIGN §3.3–3.5、§4、§8.3 和 §9.1，基线 v4.1.206 实测默认 affine、三个相同保护行 x=[3e20,-1e20,-1e20,-1e20]，仅首通道上游按 [FP32_max,1,-FP32_max] 排列：原 weight VJP 首通道 NaN、bias VJP 首通道 0，实际存储归一化因子为 1.7320507764816284；精确存储因子收缩的正确 weight/bias VJP 分别为 1.7320507764816284 和 1.0，本轮生产实测均恢复。顺序 [FP32_max,-FP32_max,1] 的 weight VJP 同样恢复。
 
-`rgformer/components.py` 引入 `_layer_norm_affine_direction` 和 `_RangeSafeAffineNormalized`。按实际存储非零配对 g_i、w_i 的 frexp 指数和 e_i 计算逐行 e_max；仅当整行上游和 affine weight 均有限且 e_max>128 时，取附加二进制工作指数 S=clamp(e_max-64,0,192)。对每通道将 S 按实际操作数指数差平衡分配为两个非负指数（各不超过120），以两个正常 FP32 二进制除数分别缩放 live g 和 w 后才形成乘积。非候选 S=0；不按不同通道的两个独立最大值假造超范围乘积；真实非有限输入保留传播。复用 EC-205 解析中心和径向投影，并在最终物理回写前联合附加指数 S、原方向指数及特征单位指数，按两个正常二进制乘数恢复，不单独构造超 FP32 的 2**S 或物理总乘数。正向恢复倍数不会在真零方向上制造 0*Inf。原 addcmul 或无 bias 乘法、普通行 native LayerNorm、无 affine 保护核心、输入/输出存储 dtype、epsilon、row mask、所有共享调用点及参数和状态名称保持。affine VJP 使用原数学乘积与 broadcast 归约；需学习 weight 时从 live delta 重算 EC-205 保护归一化，保留 weight VJP 对输入的混合梯度；局部 JVP 保持原 affine 微分规则。不新增 FP64 生产设备计算、持久参数、缓存、额外设备主机同步、训练目标或配置。
+`rgformer/components.py` 新增 `_layer_norm_affine_sum_candidates` 和 `_layer_norm_affine_parameter_vjps`，接入 `_RangeSafeAffineNormalized.backward`。保留原先乘后 sum_to_size 的 live 图及原归约布局；仅在 weight 需要梯度时重算 live normalized。weight 和 bias 共用候选索引，对选中通道将实际存储 g/z 转为通道×token 银行，bias 以广播的单位因子复用 `_SelectedProductReduction`、21个 radix-2**30 int64 limb、2**-298 单位的精确带符号产品累加与一次 FP32 nearest-even 回写。选择判断依据原逐项乘积幅度、存储非零位、绝对和与普通结果；不以已溢出或已舍入乘积作为精确因子。共享候选索引允许两路复用，最终分别按各自 mask 回写，不改变未选通道数值。原精确恢复器只替换一阶值并保持原解析图的 AD；无新增 FP64 生产设备运算、参数、持久状态或配置。
 
-真实双记忆专项用已有独立细粗投影的大有限 bias 和小源特征产生宽幅存储行，保证真实投影梯度仍可表示，而非以无法表示的参数梯度作为修复标准。覆盖两个投影、学习归一化参数、NaN padding、原 mask、checkpoint 重放及 RNG。
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项功能专项与 EC-206 的12项直接相关回归同次全部通过（14项，5.769秒，0失败、0错误、0跳过，退出码0）。覆盖有限逐项乘积溢出、有限 bias 抵消、FP32 次正规乘积联合一次舍入、非连续双 token 轴、实际 FP32/BF16、冻结 weight、bias=False、真实非有限和真实最终溢出、普通通道原归约及原生普通行、live 混合导数、真实双 bank 学习参数与独立投影、NaN padding、非重入 checkpoint/RNG、原 EC-203–206 及 Encoder/双记忆/增量 Decoder CPU BF16。CUDA 不可用。解释器与项目无关的 spreadsheet runtime warmup 警告及 Torch JIT 弃用警告未影响实际测试或退出码。
 
-Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；最终源码新增2项功能专项与 EC-205 的10项直接相关回归同次全部通过（12项，3.976秒，0失败、0错误、0跳过，退出码0）。覆盖实际 FP32/BF16 特征及 affine 存储、有限超范围 g*w、配对指数不同通道、正负公共偏移/宽幅/真常值、总物理指数超过127的真零方向、普通行逐值原生 VJP、bias=False、no_grad、真实非有限、非连续布局、独立 FP64 参考、live 混合导数、局部 JVP、真实细粗双 bank 学习 affine/独立投影权重和 bias、NaN padding、非重入 checkpoint/RNG 及 Encoder/双记忆/增量 Decoder CPU BF16。CUDA 不可用。解释器出现与项目无关的 spreadsheet runtime warmup 警告和 Torch JIT 弃用警告，不影响实际 unittest 结果及退出码。
+专项以 Fraction 对实际存储 FP32 因子独立求和；原始正反例及真实 ObservationMemory 独立细粗投影使用有限大 bias 与小源特征，检查 weight/bias 非零残差及投影梯度、padding、checkpoint/RNG。初次 BF16 测试普通通道参考张量布局不同，出现1 ULP 差异；改用同一实际执行路径中原始 product/sum_to_size 表达式作基线对照，未修改生产实现迎合断言。最终14项同次通过。
 
-本轮仅恢复 EC-203/204 已选保护行中潜在 FP32 乘积溢出的有限 g*w 输入 VJP；配对指数和>128、工作峰值指数64及各操作数工作指数至120为自主选择的保守范围边界，不保证所有极端指数宽差小项、次正规/FTZ、近径向/中心抵消、先前乘积下溢、affine 参数梯度乘积与归约、未选普通行 native VJP、affine 后乘的极端 JVP、极端 epsilon、任意高阶方向或最终真实超 dtype 的恢复。普通未选行及保护分支前向不变；有限非候选乘积的缩放因子为1，仍使用 EC-205 的方向保护。新增逐通道 frexp/整数工作指数/缩放临时量与重算，CUDA 无新增候选主机同步，但即使全为普通行也有原双分支及新增保护反向算子，实际正式容量 allocator 峰值、训练/推理长序列吞吐仍待测，不声称加速。目标 Windows/Python3.11/CUDA BF16、FTZ、设备实际存储/回写、局部 forward AD、checkpoint 以及全部历史有效待验集中保留。本轮未重跑全量 test_core/CLI、完整训练、真实工业数据学习、正常 EOS/P5、真实 TensorBoard、第三方 PLY；EC-01 至 EC-205 全部历史有效待验（含 EC-200 未完成的扩展28项回归）继续保留，不要求用户逐轮分散验证。
+仅对保护分支中选中的有限实际存储 FP32 因子收缩保证一次 nearest-even 舍入；不恢复原归一化因子自身舍入误差、未选普通通道、原 native 与保护分支的独立参数梯度合并、跨模块/跨样本参数累积、输入 VJP 的其他极端方向、任意阶高阶数值或后续 BF16/FTZ 消费。候选为全微小且有非零存储因子对，或多 token 的非有限中间归约/强抵消（32*FP32 epsilon 相对绝对和）；真实非有限因子保留原传播，真实最终超范围保留 Inf。新增逐通道候选判断及一次共享 nonzero 索引提取（CUDA 可能引入设备主机同步，即使无实际候选），有候选才展开 token 银行并复用65536项分块整数累加；此预算非全局内存上限。目标 Windows/Python3.11/CUDA BF16、FTZ、实际设备回写、候选同步/工作区、正式容量资源/吞吐及全部历史有效待验继续集中验收，不声称加速。本轮未重跑全量 test_core/CLI、完整训练、真实工业数据学习、正常 EOS/P5、真实 TensorBoard、第三方 PLY；EC-01 至 EC-206 的历史有效待验（含 EC-200 未完成的扩展28项回归）保留，不要求用户逐轮分散验证。
 
 保留完整生产源码、当前 Git 历史、正式规范、配置、测试及人工联调数据。同步 VERSION、包内 __version__、施工状态、报告、清单和累计待验。未扩大为第二个 EC。

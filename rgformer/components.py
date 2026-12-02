@@ -227,13 +227,97 @@ class _RangeSafeNormalized(torch.autograd.Function):
             return _layer_norm_work_direction(delta, unit, ctx.eps, ddelta)
 
 
+def _layer_norm_affine_sum_candidates(ordinary, terms, active, axes, count):
+    """Select exceptional parameter contractions in their original layout.
+
+    ``active`` means at least one nonzero stored factor pair, not a
+    nonzero rounded product. Preserve normal native reductions and avoid
+    selecting the structural zeros of the unused protected branch.
+    """
+    info = torch.finfo(torch.float32)
+    magnitude = terms.detach().abs()
+    peak = magnitude.amax(dim=axes) if axes else magnitude
+    tiny = peak < info.tiny
+    candidate = tiny & active
+    if count > 1:
+        absolute_sum = magnitude.sum(dim=axes)
+        total = ordinary.detach()
+        candidate |= (~tiny &
+                      (~torch.isfinite(absolute_sum) | ~torch.isfinite(total) |
+                       ((absolute_sum > 0) &
+                        (total.abs() <= absolute_sum * (32 * info.eps)))))
+    return candidate
+
+
+def _layer_norm_affine_parameter_vjps(upstream, normalized, shape, need_bias):
+    """Learned protected-row affine VJPs with selected exact FP32 sums.
+
+    Keep the original product/broadcast-sum graph and its reduction order
+    for ordinary channels. For exceptional channels only, reuse the
+    bounded signed-product accumulator on the actual stored normalized
+    factor and upstream, not on already rounded/overflowed products.
+    Bias is the same contraction with a unit factor. Both parameters
+    share one candidate-index extraction; flatten the token banks only
+    if recovery is necessary. The exact value replacement is identity
+    in AD, so the original mixed-derivative graph remains live.
+    """
+    channels = shape[0]
+    axes = tuple(range(upstream.ndim - 1))
+    count = upstream.numel() // channels
+    dw = db = None
+    weight_candidate = bias_candidate = None
+    if normalized is not None:
+        products = upstream * normalized
+        dw = products.sum_to_size(shape)
+        with torch.no_grad():
+            active = (_stored_fp32_nonzero(upstream)
+                      & _stored_fp32_nonzero(normalized))
+            if axes:
+                active = active.any(dim=axes)
+            weight_candidate = _layer_norm_affine_sum_candidates(
+                dw, products, active, axes, count)
+        del products, active
+    if need_bias:
+        db = upstream.sum_to_size(shape)
+        # Without a token reduction the bias VJP already is the incoming
+        # stored value; there is no intermediate to recover.
+        if count > 1:
+            with torch.no_grad():
+                active = _stored_fp32_nonzero(upstream).any(dim=axes)
+                bias_candidate = _layer_norm_affine_sum_candidates(
+                    db, upstream, active, axes, count)
+            del active
+
+    with torch.no_grad():
+        if weight_candidate is None and bias_candidate is None:
+            return dw, db
+        candidate = (bias_candidate if weight_candidate is None else
+                     weight_candidate if bias_candidate is None else
+                     weight_candidate | bias_candidate)
+        indices = candidate.nonzero(as_tuple=True)[0]
+    if indices.numel() == 0:
+        return dw, db
+
+    bank = upstream.detach().reshape(-1, channels).transpose(0, 1)
+    if weight_candidate is not None:
+        factor = normalized.detach().reshape(-1, channels).transpose(0, 1)
+        recovered = _SelectedProductReduction.apply(dw, indices, bank, factor)
+        dw = torch.where(weight_candidate, recovered, dw)
+    if bias_candidate is not None:
+        recovered = _SelectedProductReduction.apply(
+            db, indices, bank, bank.new_ones((1, 1)))
+        db = torch.where(bias_candidate, recovered, db)
+    return dw, db
+
+
 class _RangeSafeAffineNormalized(torch.autograd.Function):
     """Protected normalization and learned affine, fused only for the VJP.
 
     The forward is the original FP32 normalization followed by addcmul
     (or multiplication without bias). Weight/bias gradients retain the
-    ordinary affine reduction, while the input VJP can represent g*weight
-    outside FP32 until the physical feature scale has been applied.
+    ordinary affine reduction except for selected exceptional contractions;
+    the input VJP can represent g*weight outside FP32 until the physical
+    feature scale has been applied.
     """
 
     @staticmethod
@@ -258,13 +342,13 @@ class _RangeSafeAffineNormalized(torch.autograd.Function):
             if ctx.needs_input_grad[0]:
                 dx = _layer_norm_work_direction(delta, unit, ctx.eps,
                                                 grad_output, weight)
-            if ctx.needs_input_grad[3]:
-                # Recompute a live normalized feature, with EC-205's
-                # protected VJP for mixed derivatives of the weight grad.
-                normalized = _RangeSafeNormalized.apply(delta, unit, ctx.eps)
-                dw = (grad_output * normalized).sum_to_size(weight.shape)
-            if ctx.needs_input_grad[4]:
-                db = grad_output.sum_to_size(weight.shape)
+            if ctx.needs_input_grad[3] or ctx.needs_input_grad[4]:
+                # Recompute a live normalized feature only if learning
+                # weight, retaining EC-205's VJP for mixed derivatives.
+                normalized = (_RangeSafeNormalized.apply(delta, unit, ctx.eps)
+                              if ctx.needs_input_grad[3] else None)
+                dw, db = _layer_norm_affine_parameter_vjps(
+                    grad_output, normalized, weight.shape, ctx.needs_input_grad[4])
         return dx, None, None, dw, db
 
     @staticmethod
