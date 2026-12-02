@@ -1,10 +1,10 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.194 / EC-194。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.195 / EC-195。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-本轮新增 EC-194 GC ε 权重归一化有限范围异常行的精确商 VJP 恢复及相关专项，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
+本轮新增 EC-195 共享 FP32 均值池化宽指数残差与精确商恢复及相关专项，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -1185,3 +1185,11 @@ py -3.11 diagnose.py infer --checkpoint model.pt --input scan.txt --timeout-seco
 - 目标 Windows/Python3.11/CUDA BF16：复跑 `tests.geometry_convolution.TestComponents.test_gc_finite_range_quotient_exact_rounding` 与 `tests.geometry_convolution.TestComponents.test_gc_finite_range_quotient_real_grouped_edge_vjp`；将专项张量移至目标设备，以实际存储 FP32 权重、上游和 D 的 Fraction 参考核对小 D 合并分子、宽差/宽残差、非有限中心估计、零权重、真正 Inf、正负次正规、无效 mask、非连续布局、跨块、整数长除以及真实 grouped GC 学习边权和 checkpoint。CPU BF16 不替代目标设备实测。
 - 正式容量测量范围行比例、整个有效行的整数恢复、两次每行归约、长除、相同上游商复用、索引/同步、完整输出 clone、实际 allocator 峰值与训练/推理吞吐。无需用户逐轮分散验证。
 - 只对已选有限范围行及既有已选近根/all-tiny lane 保证存储因子分子除以存储 D 平方的一次 FP32 舍入。未选路径、真实未舍入分母、非有限 D、上游已丢失信息、设备 FTZ 不属于恢复承诺；真实不可表示梯度保留有符号 Inf。原 wide/live 解析图保持高阶求导能力，但极端范围行或非有限中间归约的高阶值并不保证有限或正确舍入，不承诺整网 forward AD。选中整行增加整数归约、长除及候选存储，65536 只约束单次乘积工作块，不限制总候选索引、clone 或全局 allocator 峰值。目标 Windows/CUDA BF16、FTZ、实际资源/吞吐、真实工业学习、正常 EOS/P5、完整 test_core/CLI、TensorBoard/第三方 PLY 和全部历史有效待验继续集中验收。
+
+## EC-195 · 共享 FP32 均值池化宽指数残差与精确商恢复
+
+- Linux / Python 3.13.5 / PyTorch 2.10.0+cpu；新增2项与28项直接相关 CPU 功能回归同次全部通过（30项，14.891秒，0失败、0错误、0跳过，退出码0）。CUDA 不可用。
+- 目标 Windows/Python3.11/CUDA BF16：复跑 `tests.geometry_convolution.TestComponents.test_pooling_exact_stored_mean_wide_span_and_rounding` 与 `tests.geometry_convolution.TestComponents.test_wide_span_mean_reaches_real_ca_and_gc`，将新增 CPU 专项输入/模块移至 CUDA 并以设备实际存储 FP32 token 与 count 的 Fraction 参考核对，覆盖 int64 scatter/carry/除法、跨块、宽指数、normal/subnormal 中点和 sticky、有符号零、最大有限端点、非连续布局、D4、真实 CA/GC 权重与输入梯度、BF16 autocast、checkpoint/RNG；区分前序 FTZ 与整数恢复后的下游消费。
+- 实测默认容量候选比例、位掩码、同步、实际索引、13-limb 长除工作区、CUDA allocator 峰值和训练/推理吞吐，不以 CPU 时间或合成反例推断实机学习质量。
+- 只对选中的有限存储 FP32 均值（原存储 count>=1）保证一次 nearest-even 舍入；普通未选行、原 count 转 FP32 之前的精度、上游投影/设备 FTZ 已丢失的位、后续 BF16 消费及总体标准差的极端中心方向/高阶数值不属于全域恢复承诺。每次整数累加工作块至多65536项，超宽行按项分片并带符号进位；候选索引、原始张量、结果及每行13-limb长除等资源另计。正常路径新增存储位掩码、候选判断与同步，实际目标资源及吞吐须实测。保留目标 Windows/CUDA BF16、FTZ、实际默认容量资源、真实数据学习、正常 EOS/P5、完整 test_core/CLI、TensorBoard/第三方 PLY 与全部历史有效待验。
+- 不要求用户逐轮分散验证；本轮并入最终统一验收。

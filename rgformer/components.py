@@ -14,7 +14,8 @@ from torch.nn import functional as F
 
 from ._fp32_words import (_mantissa_product_parts, _two_sum, add_words, sum_words,
                           _accumulate_fp32_products, _carry_product_digits,
-                          _round_fp32_radix, _round_scaled_fp32_radix)
+                          _round_fp32_radix, _round_scaled_fp32_radix,
+                          _accumulate_fp32_mean_terms, _round_fp32_mean_digits)
 
 
 def fp32(x: torch.Tensor):
@@ -1006,19 +1007,52 @@ def _reduction_scale(values: torch.Tensor) -> torch.Tensor:
     return torch.ldexp(torch.ones_like(magnitude), shift)
 
 
-# Limit the gathered repair bank, not the number of actual tokens or
-# candidates. At least one whole reduction row is required.
+# Bound the gathered term workspace, not the number of real tokens or
+# candidate channels. Very wide rows are streamed in term blocks too.
 _MEAN_REPAIR_ITEMS = 65536
 
 
-def _mean_in_units_forward(values, count, opposite_pairs):
-    """Mean in the caller's FP32 working units, preserving signed tails.
+@torch.no_grad()
+def _repair_mean_rows(result, original, count, candidates):
+    """Evaluate selected means of original stored operands, not scaled tails."""
+    ids = candidates.nonzero(as_tuple=True)
+    if ids[-1].numel() == 0:
+        return result
+    bank = original.transpose(-2, -1)
+    counts = count.expand_as(result)
+    width = bank.shape[-1]
+    row_chunk = max(1, _MEAN_REPAIR_ITEMS // width)
+    for start in range(0, ids[-1].numel(), row_chunk):
+        ix = tuple(i[start:start + row_chunk] for i in ids)
+        rows = ix[0].numel()
+        d = counts[ix]
+        finite = torch.isfinite(d) & (d >= 1.)
+        digits = torch.zeros((rows, 13), dtype=torch.int64,
+                             device=original.device)
+        term_chunk = max(1, _MEAN_REPAIR_ITEMS // rows)
+        for k in range(0, width, term_chunk):
+            if k:
+                _carry_product_digits(digits)
+            terms = bank[ix + (slice(k, min(k + term_chunk, width)),)]
+            good = torch.isfinite(terms)
+            finite &= good.all(-1)
+            _accumulate_fp32_mean_terms(digits, terms.masked_fill(~good, 0.))
+        repaired = _round_fp32_mean_digits(digits, torch.where(finite, d, 1.))
+        # Do not reinterpret genuinely nonfinite real tokens as numbers.
+        result[ix] = torch.where(finite, repaired, result[ix])
+    return result
 
-    The ordinary reduction stays in place outside the finite cancellation
-    band. For selected channels, sum the stored operands (not the rounded
-    total) in common binary units with a second word. Four cyclic corners
-    use the same opposite-pair tree for both selection and repair, so the
-    correction cannot introduce a D4-dependent reduction order.
+
+def _mean_in_units_forward(values, count, opposite_pairs, *, original=None,
+                           units=None):
+    """Native scaled mean, exact stored-factor recovery on exceptional rows.
+
+    Keep the original opposite-pair tree for ordinary cyclic corner means.
+    Strong cancellation may have erased a tail even *before* summation
+    during working-unit conversion. Repair selected means directly from
+    original FP32 tokens, dividing the exact sum before rounding. Tiny
+    or upper-binade final results also need a single rounding, not
+    scale/divide/rescale.
     """
     def reduce(x):
         if opposite_pairs:
@@ -1028,48 +1062,33 @@ def _mean_in_units_forward(values, count, opposite_pairs):
 
     total = reduce(values)
     result = total / count
-    items = values.shape[-2]
-    if items <= 2:
-        return result
+    if units is not None:
+        result = result * units
+    source = values if original is None else original
+    info = torch.finfo(torch.float32)
     absolute_sum = reduce(values.abs())
-    candidates = ((absolute_sum > 0) & torch.isfinite(absolute_sum)
-                  & torch.isfinite(total)
-                  & (total.abs() <= absolute_sum * (32 * torch.finfo(torch.float32).eps)))
-    ids = candidates.nonzero(as_tuple=True)
-    if ids[-1].numel() == 0:
-        return result
-
-    bank = values.transpose(-2, -1)
-    counts = count.expand_as(result)
-    chunk = max(1, _MEAN_REPAIR_ITEMS // items)
-    for start in range(0, ids[-1].numel(), chunk):
-        index = tuple(i[start:start+chunk] for i in ids)
-        row = bank[index]
-        if opposite_pairs:
-            row = row[..., (0, 2, 1, 3)]
-        mantissa, exponent = torch.frexp(row)
-        active = row != 0
-        common = exponent.masked_fill(~active, -512).amax(-1, keepdim=True)
-        shift = torch.where(active, exponent - common, 0)
-        # A single FP32 significand has at most 24 bits. Bound the
-        # exponent alignment so its low bit remains in normal units.
-        safe = (shift >= -100).all(-1) & torch.isfinite(row).all(-1)
-        high = torch.ldexp(mantissa, shift.clamp_min(-100))
-        high, low = sum_words(high, torch.zeros_like(high))
-        mean = (high + low) / counts[index]
-        common = common.squeeze(-1)
-        outer = common.clamp(-126, 126)
-        repaired = torch.ldexp(torch.ldexp(mean, common - outer), outer)
-        result[index] = torch.where(safe & torch.isfinite(repaired),
-                                    repaired, result[index])
-    return result
+    candidates = ((absolute_sum > 0.)
+                  & (total.abs() <= absolute_sum * (32 * info.eps)))
+    candidates |= (~torch.isfinite(total) | ~torch.isfinite(absolute_sum)
+                   | ~torch.isfinite(result))
+    # Include tiny or rounded-to-zero results, but exclude structural
+    # zero rows. Read stored magnitude bits (including subnormals) rather
+    # than relying on an arithmetic nonzero test on an FTZ device.
+    tiny_result = result.abs() <= 2 * info.tiny
+    candidates |= tiny_result & _stored_fp32_nonzero(
+        source.resolve_neg()).any(dim=-2)
+    # At the upper FP32 binade, even a same-sign finite sum followed by
+    # division may lose an endpoint (e.g. five copies of max float).
+    # Keep that rare boundary in the same exact quotient path.
+    candidates |= result.abs() >= 2.**127
+    return _repair_mean_rows(result, source, count, candidates)
 
 
 def _scaled_mean(values: torch.Tensor, count: torch.Tensor, *,
                  opposite_pairs: bool = False) -> torch.Tensor:
     scale = _reduction_scale(values)
-    return (_mean_in_units_forward(values / scale, count, opposite_pairs)
-            * scale.squeeze(-2))
+    return _mean_in_units_forward(values / scale, count, opposite_pairs,
+                                  original=values, units=scale.squeeze(-2))
 
 
 class _PooledMean(torch.autograd.Function):
@@ -1116,7 +1135,7 @@ def zero_masked_mean(values: torch.Tensor, count: torch.Tensor) -> torch.Tensor:
     `count` is nondifferentiable mask metadata, broadcasts over the reduced
     result and is at least one. This also serves GC's optional unweighted
     neighbor mean without materializing a repeated group/channel mask.
-    Scaling and selected two-word cancellation repair protect the forward sum,\n    while the VJP divides the incoming
+    Scaling and exact selected mean recovery protect the forward result,\n    while the VJP divides the incoming
     gradient directly by count instead of multiplying/dividing by scale.
     The caller's existing mask supplies zero gradient to invalid entries.
     """
@@ -1151,7 +1170,12 @@ def _scaled_token_moments(safe, mask, count):
     """Original stable forward, plus bounded-direction inputs for the VJP."""
     scale = _reduction_scale(safe)
     scaled = safe / scale
-    mean = _mean_in_units(scaled, count)
+    # The public mean must use original tokens: converting to numerical
+    # units can underflow a small term before the centered sum cancels.
+    # Its derivative is provided by _PooledMeanStd, not this recomputation.
+    with torch.no_grad():
+        mean = _mean_in_units_forward(scaled, count, False, original=safe,
+                                      units=scale.squeeze(-2))
     first = mask.to(torch.int32).argmax(dim=-1, keepdim=True)
     detached = scaled.detach()
     origin = gather_tokens(detached, first)
@@ -1180,7 +1204,7 @@ def _scaled_token_moments(safe, mask, count):
     length = torch.linalg.vector_norm(centered, dim=-2)
     std = length / count.sqrt()
     units = scale.squeeze(-2)
-    return mean * units, std * units, centered, length
+    return mean, std * units, centered, length
 
 
 class _PooledMeanStd(torch.autograd.Function):

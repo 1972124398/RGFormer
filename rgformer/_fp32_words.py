@@ -241,6 +241,57 @@ def _round_fp32_radix(digits, unit_exponent, extra_sticky=None):
     return result.to(torch.int32).view(torch.float32)
 
 
+def _accumulate_fp32_mean_terms(digits, values):
+    """Accumulate finite stored FP32 terms in units of 2**-174.
+
+    Each value occupies at most two radix-2**30 limbs. With thirteen
+    limbs, even the signed sum over a maximum int64 tensor axis fits
+    (302 significant bits per term, plus at most 63 count bits).
+    The 25 extra low bits below minsub permit a subsequent exact division
+    by the stored count's 24-bit significand with a sticky remainder.
+    The caller bounds term blocks and carries between them.
+    """
+    bits = values.resolve_neg().contiguous().view(torch.int32).to(torch.int64)
+    exponent = (bits >> 23) & 255
+    significand = ((bits & ((1 << 23) - 1))
+                   | ((exponent != 0).to(torch.int64) << 23))
+    shift = exponent.clamp_min(1) + 24
+    index, offset = shift // 30, shift % 30
+    shifted = significand << offset
+    sign = torch.where(bits < 0, -1, 1)
+    digits.scatter_add_(1, torch.cat((index, index + 1), dim=-1),
+                        torch.cat(((shifted & ((1 << 30) - 1)) * sign,
+                                   (shifted >> 30) * sign), dim=-1))
+
+
+@torch.no_grad()
+def _round_fp32_mean_digits(digits, count):
+    """One FP32 nearest-even rounding of the exact stored sum / count.
+
+    ``count`` is finite stored FP32 metadata >= 1. Divide the unsigned
+    magnitude by its integer significand in radix 2**30; a partial
+    dividend is below 2**54, so int64 long division is exact. Absorb
+    the count's binary exponent into the result unit (<= 2**-151).
+    The fractional remainder is sticky, and the original sum sign is
+    retained even for a quotient rounded to signed zero.
+    """
+    magnitude, negative = _radix_magnitude(digits)
+    bits = count.contiguous().view(torch.int32).to(torch.int64)
+    exponent = (bits >> 23) & 255
+    divisor = (bits & ((1 << 23) - 1)) | (1 << 23)
+    remainder = torch.zeros_like(divisor)
+    quotient = torch.empty_like(magnitude)
+    for i in range(magnitude.shape[-1] - 1, -1, -1):
+        dividend = (remainder << 30) | magnitude[:, i]
+        q = torch.div(dividend, divisor, rounding_mode="floor")
+        remainder = dividend - q * divisor
+        quotient[:, i] = q
+    rounded = _round_fp32_radix(quotient, -24 - exponent,
+                                extra_sticky=remainder != 0)
+    return (rounded.view(torch.int32) |
+            (negative.to(torch.int32) << 31)).view(torch.float32)
+
+
 @torch.no_grad()
 def _round_fp32_radix_divide_square(digits, denominator):
     """Round a signed 2**-298-unit sum divided by stored FP32 D squared.
