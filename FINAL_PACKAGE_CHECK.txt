@@ -1,11 +1,11 @@
-RGFormer v4.1.147 / EC-147 · 施工交付记录
+RGFormer v4.1.148 / EC-148 · 施工交付记录
 
-输入包：032-341cc2d3-de7b-4760-a865-1722256885bd-RGFormer_Construction_146_v4.1.146.zip
-输入 SHA256：ef56cb0314119085874243b294613b01f16744a91f06c3bfa7d03775ae82cff7
-输入 Git HEAD：a728acbc5deadda6425665d7671e1b7ba07b3331
-本轮：EC-147 · Weight EMA 极小 decay 的有限权重贡献恢复。
-EC-147 修复合法极小 Weight EMA decay 在转换为 FP32 标量时提前下溢、使可表示的历史权重贡献错误丢失的问题。实际输入 decay=2**-160、shadow=2**100、raw=0，旧结果0，新结果2**-60。仅当 0<decay<2**-126 时启用异常路径；以已存储 FP32 位模式和实际 Python binary64 配置系数的精确整数比，在设备内计算 raw+decay*(shadow-raw)，最后一次 nearest-even 恢复 FP32。利用指数与最小相邻 FP32 半间距的严格界排除无舍入影响的非零 raw，仅对剩余有限候选每4096行处理；复用共享 radix-2**30 舍入内核，最多47个 limb，不增加设备 FP64、持久状态、网络参数或配置。默认 decay=0.999、正常系数、原非有限传播、warmup/全局调度、整数 buffer 复制、原地影子存储及独立 raw/EMA 快照保持。新增2项专项，实际优化器和真实模型 EMA 相关21项 CPU 测试全部通过。目标 Windows/CUDA、FTZ、实际资源、真实学习及全部既有待验集中验证。
-Linux CPU / Python 3.13.5 / PyTorch 2.10.0+cpu，CPU线程2；直接相关21项测试通过（4.676秒，退出0）。
+输入包：033-5db3af4a-fc6c-4f79-82d2-86f8d373a037-RGFormer_Construction_147_v4.1.147.zip
+输入 SHA256：e9c46df22ee3a85c30bfa1fc38c1929cfd90c17bc6b8743fc5a6ec5b37df5a73
+输入 Git HEAD：f7c4e34c10313e43dd6e23a8ce6ecda863587d84
+本轮：EC-148 · 正常 decay 下 Weight EMA 极小凸组合的联合精确舍入。
+EC-148 修复正常 decay 下 Weight EMA 极小凸组合的物理 FP32 提前舍入。令 u=2**-149，decay=.3、shadow=-10u、raw=5u 时旧结果0、新结果u；默认 decay=.999、shadow=-8089677u、raw=14443881u 时旧结果-8067144u、新结果-8067143u。对初始或既有补偿后绝对值不大于2**-125的有限候选，复用 EC-147 的精确 binary64 系数与 FP32 位模式整数归约，一次 nearest-even 写回。原正常尺度 lerp、异号补偿、非有限传播、极小 decay 路径、调度及影子存储保持；原全状态候选压缩合并，候选内分流，精确工作块最多4096行；不增加设备 FP64 或持久状态。新增2项，直接相关23项 CPU 测试全部通过（22项优化器2.677秒，1项真实网络9.716秒）。CUDA/FTZ、实际资源、真实工业学习和全部旧待验集中验证。
+Linux CPU / Python 3.13.5 / PyTorch 2.10.0+cpu，CPU线程2；直接相关23项测试通过。
 未重跑全量 test_core、完整训练/CLI、真实工业训练或目标设备验收；未测性能。
 全部原有效待验及 v4.1.111 历史学习证据保留。
 详细实测、修复与边界见 CONSTRUCTION_REPORT.md、DEFERRED_VALIDATION.md。

@@ -1,6 +1,29 @@
-# RGFormer 施工证据 · v4.1.147 / EC-147
+# RGFormer 施工证据 · v4.1.148 / EC-148
 
-本文件集中记录当前施工证据与关键历史实测。EC-147 的生产实现及 CPU 证据如下，EC-146 及更早记录保留。
+本文件集中记录当前施工证据与关键历史实测。EC-148 的生产实现及 CPU 证据如下，EC-147 及更早记录保留。
+
+## EC-148 · 正常 decay 下 Weight EMA 极小凸组合的联合精确舍入
+
+**状态：** 生产源码整改完成，直接相关 CPU 功能回归通过。依据 DESIGN §8.4、§8.5 的 FP32 影子状态与凸组合契约；用户要求每轮一个 EC，本轮自主选择实际复现的正常系数极小结果缺陷。输入 Git `f7c4e34c10313e43dd6e23a8ce6ecda863587d84`，输入 ZIP SHA256 `e9c46df22ee3a85c30bfa1fc38c1929cfd90c17bc6b8743fc5a6ec5b37df5a73`。
+
+### 生产实现
+
+- EC-148 修复正常 decay 下 Weight EMA 极小凸组合的物理 FP32 提前舍入。令 u=2**-149，decay=.3、shadow=-10u、raw=5u 时旧结果0、新结果u；默认 decay=.999、shadow=-8089677u、raw=14443881u 时旧结果-8067144u、新结果-8067143u。对初始或既有补偿后绝对值不大于2**-125的有限候选，复用 EC-147 的精确 binary64 系数与 FP32 位模式整数归约，一次 nearest-even 写回。原正常尺度 lerp、异号补偿、非有限传播、极小 decay 路径、调度及影子存储保持；原全状态候选压缩合并，候选内分流，精确工作块最多4096行；不增加设备 FP64 或持久状态。新增2项，直接相关23项 CPU 测试全部通过（22项优化器2.677秒，1项真实网络9.716秒）。CUDA/FTZ、实际资源、真实工业学习和全部旧待验集中验证。
+- `rgformer/_fp32_words.py` 将原私有 `_exact_small_decay_ema` 通用化为 `_exact_weight_ema_blend`，合法范围为 0<decay<1；原整数比、radix-2**30、guard/sticky、一次舍入实现保持。正常 decay 的最大整数比分母指数不超过178，最多17个 limb；极小 decay 的原47个 limb 上界不变。
+- `rgformer/optimization.py` 从原 lerp/direct 输出和实际存储位模式选择有限、非全零且结果/端点位模式不全相同的极小候选；与原异号近抵消候选共用一次全状态 nonzero。原补偿对其余候选继续执行；补偿发现的极小残差也进入精确归约。候选内额外分流与同步、逐4096行精确归约、原位更新；普通非候选数学路径、非有限传播、公开 decay=0 复制、整数 buffer、跨设备状态和原 pack 上界保持。
+- 初始结果或安全补偿结果的绝对值带为2**-125（含边界），是选择范围，不是全域误差证明。若既有补偿无法发现实际极小结果，或者误差使初始与补偿值均落在带外，不承诺修复；不保证带外普通结果全域正确舍入。未改变 AdamW、网络、训练监督或正式配置。
+
+### 实际证据
+
+Linux CPU / Python 3.13.5 / PyTorch 2.10.0+cpu，CPU线程2；CUDA不可用。
+- `test_weight_ema_normal_decay_tiny_result_exact_blend`：640个端点组合，七种正常 decay，独立 Fraction 最近偶数、存储位模式、同/异号、正负下溢、零端点、最低正规边界、真实非连续输入、跨块、补偿后极小残差、普通路径与非有限。
+- `test_weight_ema_normal_decay_tiny_real_state_schedule`：默认 decay=.999 的实际参数与标量 buffer，独立参考、warmup、调度、pack、存储地址与 raw/EMA 快照隔离。
+- 新增2项通过（0.213秒）；完整 TestOptimization 22项通过（2.677秒），TestTrainingEngine.test_real_default_decay_frozen_then_unfrozen_ema 1项通过（9.716秒），合计23项，无失败/错误。额外5000组默认 decay 小值随机对照，旧556组不符、新0组不符（参考使用最小次正规单位的有理数最近偶数）。
+- 子进程启动出现环境自身 spreadsheet runtime warmup 警告，工程不依赖该运行时，相关测试均退出0。未重跑全量 test_core、完整 CLI、真实数据学习或目标实机；未测资源或性能。
+
+### 集中待验
+
+目标 Windows/Python3.11/CUDA BF16、跨设备 EMA、int64 scatter/carry、次正规位模式及 FTZ、实际候选率/候选内 compaction/额外掩码成本、全量回归和实际学习。保留 EC-01 至 EC-147 全部有效待验及 v4.1.111 历史学习证据，按原统一流程验收。
 
 ## EC-147 · Weight EMA 极小 decay 的有限权重贡献恢复
 

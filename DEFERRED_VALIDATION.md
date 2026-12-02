@@ -1,10 +1,10 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.147 / EC-147。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.148 / EC-148。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-本轮仅新增 EC-147 的 CPU 定向及优化器/实际 EMA 回归证据，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
+本轮仅新增 EC-148 的 CPU 定向及优化器/实际 EMA 回归证据，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -882,3 +882,9 @@ py -3.11 diagnose.py infer --checkpoint model.pt --input scan.txt --timeout-seco
 - [ ] 目标 Windows/Python3.11/CUDA BF16，运行 `tests.training_engine.TestOptimization.test_weight_ema_subnormal_decay_exact_finite_blend` 与 `tests.training_engine.TestOptimization.test_weight_ema_subnormal_decay_real_state_schedule`；复核 CPU/GPU 或跨设备 EMA、stored FP32 位模式、正规/次正规、int64 scatter/carry、guard/sticky、零/符号、预筛、分块、原地存储、warmup/调度与 raw 隔离。默认配置不触发新整数路径。
 - [ ] 复测共享 `_exact_six_product_sum` 的 Decoder 历史关系既有专项及实际 FP32/BF16 checkpoint。目标 FTZ 和整网后续运算仍需实测。异常 decay 下的候选率、临时工作区、实际默认容量资源、真实工业学习未测，不将合成算例解释为性能或学习收益。
 - [ ] 全量 test_core、训练/CLI、Windows/CUDA、真实 TensorBoard/第三方 PLY、实际工业数据、正常 EOS、P5、默认容量及 EC-01 至 EC-146 全部有效待验保留，按 README §7 / DESIGN §11.2 集中验收。不要求本轮用户单独执行。
+
+## EC-148 · 正常 decay 下 Weight EMA 极小凸组合的联合精确舍入
+
+- [ ] 目标 Windows/Python3.11/CUDA BF16，统一运行 `tests.training_engine.TestOptimization.test_weight_ema_normal_decay_tiny_result_exact_blend`、`tests.training_engine.TestOptimization.test_weight_ema_normal_decay_tiny_real_state_schedule` 和原真实网络默认 EMA 回归。复核实际存储端点、实际 binary64 decay、同/异号及零端点、位模式/次正规/FTZ、补偿后极小残差、近最低正规边界、跨设备和 int64 scatter/carry；若设备原生冲刷记录实际阶段，不降正式精度。CPU 直接相关23项已通过。
+- [ ] 目标实际训练核对全状态候选掩码、合并 nonzero、候选内分流/同步、4096行工作区、峰值/时间、跨设备 EMA 与原 pack，真实工业学习、默认容量和正常 EOS。结果带外与原补偿未发现的极小值不承诺全域正确舍入；未测本轮性能或实际学习。
+- [ ] 全量 test_core/CLI、真实 TensorBoard/第三方 PLY、目标 Windows/CUDA、真实工业数据、P5及 EC-01 至 EC-147 全部有效待验保持，按 README §7 / DESIGN §11.2 统一验收，无需本轮单独操作。

@@ -182,12 +182,12 @@ def _round_fp32_radix(digits, unit_exponent):
 
 
 @torch.no_grad()
-def _exact_small_decay_ema(shadow: torch.Tensor, source: torch.Tensor,
-                           decay: float) -> torch.Tensor:
+def _exact_weight_ema_blend(shadow: torch.Tensor, source: torch.Tensor,
+                            decay: float) -> torch.Tensor:
     """One FP32 rounding of source + decay*(shadow-source).
 
-    Exceptional Weight EMA path only: finite, equal-shaped 1-D FP32
-    rows, 0 < decay < minimum normal FP32. The validated Python float
+    Exceptional Weight EMA paths only: finite, equal-shaped 1-D FP32
+    rows, 0 < decay < 1. The validated Python float
     decay is binary64; keep its exact integer numerator and denominator
     instead of first converting the coefficient to FP32. Work is local
     to the caller's bounded chunk and stays on the shadow device.

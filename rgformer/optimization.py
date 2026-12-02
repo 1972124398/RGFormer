@@ -12,7 +12,7 @@ from collections.abc import Mapping
 import torch
 
 from .config import MODULE_GROUPS
-from ._fp32_words import _mantissa_product_parts, add_words, _exact_small_decay_ema
+from ._fp32_words import _mantissa_product_parts, add_words, _exact_weight_ema_blend
 
 
 def stage_learning_rate(updates: int, update: int, train: dict) -> float:
@@ -386,25 +386,53 @@ def _ema_cancelling_pair(near, far, coefficients):
     return recovered, safe & torch.isfinite(recovered)
 
 
-def _repair_ema_cancellation(near, far, ordinary, candidates, fraction):
-    # Use views for scalar buffers as well as arbitrary strided tensors;
-    # flattening a noncontiguous source would copy a whole parameter.
-    near, far, ordinary, candidates = map(
-        torch.atleast_1d, (near, far, ordinary, candidates))
-    indices = candidates.nonzero(as_tuple=True)
-    if indices[-1].numel() == 0:
-        return
-    coefficients = _ema_coefficient_words(fraction)
-    for start in range(0, indices[-1].numel(), _EMA_REPAIR_CHUNK):
-        index = tuple(i[start:start+_EMA_REPAIR_CHUNK] for i in indices)
-        recovered, safe = _ema_cancelling_pair(
-            near[index], far[index], coefficients)
-        ordinary[index] = torch.where(safe, recovered, ordinary[index])
-
-
 # Independent of the ordinary EMA cancellation and packing bounds.
 # The widest legal binary64 decay needs at most 47 radix limbs per row.
 _EMA_SMALL_DECAY_CHUNK = 4096
+# Include the lowest normal binade as well as the subnormal range.
+_EMA_TINY_RESULT_LIMIT = 2.0 ** -125
+
+
+def _repair_ema_candidates(near, far, ordinary, cancellation, tiny_result,
+                           fraction, decay):
+    """Preserve the original cancellation repair and round tiny blends once.
+
+    Share one full-state candidate compaction. Partition only within the
+    bounded candidate chunks: ordinary opposite-sign cancellations retain
+    the existing word arithmetic; tiny results (including a tiny residual
+    discovered by that arithmetic) use the exact stored endpoint/decay
+    contraction from EC-147. Never convert a tiny result back through
+    physical FP32 arithmetic after the integer nearest-even rounding.
+    """
+    near, far, ordinary, cancellation, tiny_result = map(
+        torch.atleast_1d, (near, far, ordinary, cancellation, tiny_result))
+    indices = (cancellation | tiny_result).nonzero(as_tuple=True)
+    size = indices[-1].numel()
+    if size == 0:
+        return
+    coefficients = _ema_coefficient_words(fraction)
+    for start in range(0, size, _EMA_REPAIR_CHUNK):
+        index = tuple(i[start:start + _EMA_REPAIR_CHUNK] for i in indices)
+        n, f = near[index], far[index]
+        values = ordinary[index]
+        exact = tiny_result[index]
+        # Initial tiny candidates need no approximate product arithmetic.
+        regular = (~exact).nonzero(as_tuple=True)[0]
+        if regular.numel():
+            recovered, safe = _ema_cancelling_pair(
+                n[regular], f[regular], coefficients)
+            values[regular] = torch.where(safe, recovered, values[regular])
+            exact[regular] = values[regular].abs() <= _EMA_TINY_RESULT_LIMIT
+
+        rows = exact.nonzero(as_tuple=True)[0]
+        for offset in range(0, rows.numel(), _EMA_SMALL_DECAY_CHUNK):
+            selected = rows[offset:offset + _EMA_SMALL_DECAY_CHUNK]
+            # The integer kernel uses the actual configured decay, not
+            # the rounded FP32 fraction or an approximate complement.
+            a, b = ((f[selected], n[selected]) if decay <= 0.5
+                    else (n[selected], f[selected]))
+            values[selected] = _exact_weight_ema_blend(a, b, decay)
+        ordinary[index] = values
 
 
 @torch.no_grad()
@@ -438,7 +466,7 @@ def _blend_small_decay_ema_(shadow, source, decay):
     indices = candidates.nonzero(as_tuple=True)
     for start in range(0, indices[0].numel(), _EMA_SMALL_DECAY_CHUNK):
         index = tuple(i[start:start + _EMA_SMALL_DECAY_CHUNK] for i in indices)
-        result[index] = _exact_small_decay_ema(a[index], b[index], decay)
+        result[index] = _exact_weight_ema_blend(a[index], b[index], decay)
     a.copy_(result)
 
 
@@ -452,12 +480,17 @@ def _blend_weight_ema_(shadow: torch.Tensor, source: torch.Tensor, decay: float)
     subtraction. For finite opposite-sign near-cancellations, the rounded
     first product and scalar coefficients can erase or reverse the real
     residual. Repair only selected lanes, keeping coefficient and product
-    low words through the final addition. Nonfinite inputs retain the
-    original propagation semantics. All state and device arithmetic is FP32.
+    low words through the final addition. For tiny result lanes, use
+    stored bits and exact integer rounding, including same-sign blends.
+    Nonfinite inputs retain the original propagation semantics for positive
+    decay. State remains FP32; no device FP64 arithmetic is introduced.
     """
-    # Only an exceptional host configuration enters exact radix work.
-    # The default and all normal FP32 decay values retain the original
-    # lerp/cancellation kernels and their existing device work.
+    if decay == 0.0:
+        shadow.copy_(source)
+        return
+    # A tiny host coefficient needs the EC-147 exponent prefilter.
+    # Normal decays instead use the usual blend and only repair selected
+    # low-range results or existing opposite-sign cancellation candidates.
     if 0.0 < decay < torch.finfo(torch.float32).tiny:
         _blend_small_decay_ema_(shadow, source, decay)
         return
@@ -482,8 +515,22 @@ def _blend_weight_ema_(shadow: torch.Tensor, source: torch.Tensor, decay: float)
     candidates = (~same_sign & finite & (shadow != 0.) & (source != 0.)
                   & ((direct.abs() <= magnitude * tolerance)
                      | ((magnitude < tiny) & (direct.abs() < tiny))))
-    _repair_ema_cancellation(near, far, direct, candidates, fraction)
-    shadow.copy_(torch.where(use_delta, interpolated, direct))
+    result = torch.where(use_delta, interpolated, direct)
+    # A normal configured decay does not guarantee a normal product or
+    # result. Lerp and the multiply-add can discard a half-ulp, including
+    # with same-sign endpoints or one zero endpoint. Use stored bit
+    # identities, not a floating zero/equality test: an FTZ backend may
+    # otherwise mistake nonzero subnormal endpoints for zero. Keep the
+    # native signed-zero convention for pairs of exact zero endpoints,
+    # and avoid the integer workspace for unchanged constant lanes.
+    abits, bbits, rbits = (x.view(torch.int32) for x in (shadow, source, result))
+    nonzero = ((abits | bbits) & 0x7fffffff) != 0
+    changed = (rbits != abits) | (rbits != bbits)
+    tiny_result = (finite & nonzero & changed
+                   & (result.abs() <= _EMA_TINY_RESULT_LIMIT))
+    _repair_ema_candidates(near, far, result, candidates, tiny_result,
+                           fraction, decay)
+    shadow.copy_(result)
 
 
 # Batch small independent FP32 states to amortize launch/compaction
@@ -499,7 +546,7 @@ def _blend_ema_pack_(pairs, decay):
 
     Each pair is (owned shadow, borrowed raw). Packing is temporary:
     neither shadow objects nor their storage/layout are replaced. All
-    lanes still use the original EC-90 coefficient and product repair.
+    lanes still use the same blend and selected numerical repairs.
     No reduction or numerical decision is shared between state entries.
     """
     if len(pairs) == 1:
