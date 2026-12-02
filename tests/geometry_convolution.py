@@ -5926,6 +5926,161 @@ class TestComponents(unittest.TestCase):
                 self.assertTrue(all(v.grad is None or torch.isfinite(v.grad).all()
                                     for v in net.parameters()))
 
+    def test_softmax_finite_range_vjp_single_rounding(self):
+        """Finite wide centered differences must not erase another key's VJP."""
+        from torch.utils.checkpoint import checkpoint
+        a = 2.**127
+        maximum = torch.finfo(torch.float32).max
+        # Exact native binary probabilities in the first three rows.
+        # Row 1 has only a zero-probability wide key; row 2 is a true
+        # near-mean null; row 3 has a wide final residual but no wide
+        # original delta (its mixed upstreams use the zero origin).
+        logits = torch.tensor([[math.log(2.),0.,0.,-torch.inf],
+                               [math.log(2.),0.,0.,-torch.inf],
+                               [math.log(2.),0.,0.,-torch.inf],
+                               [0.,0.,0.,0.]])
+        g = torch.tensor([[a,-a,a/3,0.],
+                          [a,0.,2*a/3,-a],
+                          [maximum,-maximum,maximum/3,0.],
+                          [maximum,maximum,maximum,-maximum]])
+        for sign in (1.,-1.):
+            for dim in (-1,0):
+                for replay in (False,True):
+                    with self.subTest(sign=sign,dim=dim,replay=replay):
+                        x = logits.clone()
+                        upstream = sign*g.clone()
+                        if dim == 0:
+                            x,upstream = x.T,upstream.T
+                        x.requires_grad_()
+                        upstream.requires_grad_()
+                        fn = lambda z: fp32_softmax(z,dim)
+                        # A budget smaller than one row also exercises
+                        # streamed term and selected lane accumulation.
+                        with patch("rgformer.components._WEIGHTED_REPAIR_ITEMS",3):
+                            with torch.autocast("cpu",dtype=torch.bfloat16):
+                                p = (checkpoint(fn,x,use_reentrant=False)
+                                     if replay else fn(x))
+                            dx, = torch.autograd.grad(p,x,upstream,create_graph=True)
+                        self.assertTrue(torch.equal(p,x.detach().softmax(dim)))
+                        pr = p.detach() if dim == -1 else p.detach().T
+                        gr = upstream.detach() if dim == -1 else upstream.detach().T
+                        dr = dx if dim == -1 else dx.T
+                        for row in range(len(g)):
+                            q = [Fraction.from_float(float(v)) for v in pr[row]]
+                            f = [Fraction.from_float(float(v)) for v in gr[row]]
+                            # The stored probabilities here sum to exactly 1,
+                            # so the pairwise and centered formulas coincide.
+                            self.assertEqual(sum(q),1)
+                            dot = sum(w*v for w,v in zip(q,f))
+                            for lane in range(4):
+                                value = q[lane]*(f[lane]-dot)
+                                if value:
+                                    self.assertEqual(dr[row,lane].view(torch.int32).item(),
+                                                     _product_reference_bits(value,-447))
+                                else:
+                                    self.assertEqual(dr[row,lane].item(),0.)
+                        self.assertEqual(dr[0,2].item(),sign*2.**98)
+                        self.assertEqual(dr[1,2].item(),sign*2.**99)
+                        mixed, = torch.autograd.grad(dr[0,2],upstream,retain_graph=True)
+                        mr = mixed if dim == -1 else mixed.T
+                        torch.testing.assert_close(mr[0],torch.tensor(
+                            [-.125,-.0625,.1875,0.]),atol=0.,rtol=0.)
+                        self.assertEqual(mr[1:].count_nonzero().item(),0)
+                        h, = torch.autograd.grad(dr[0,2],x)
+                        self.assertTrue(torch.isfinite(h).all())
+
+        # Nonuniform probabilities can sum slightly above one in stored
+        # FP32. Even the distributed centered dot may then overflow.
+        # Use the stored-p pairwise formula, which does not falsely
+        # assume that the stored probability mass is exactly one.
+        for padding in (False,True):
+            for sign in (1.,-1.):
+                values = [1.3586349487304688,-.8920370936393738,
+                          -.9734323024749756,.4842311143875122,.3922768235206604]
+                if padding:
+                    values.append(-torch.inf)
+                x = torch.tensor(values,requires_grad=True)
+                p = fp32_softmax(x)
+                self.assertGreaterEqual(p[0].item(),.5)
+                upstream = torch.full_like(p,-sign*maximum)
+                upstream[0] = sign*maximum
+                dx, = torch.autograd.grad(p,x,upstream)
+                q = [Fraction.from_float(float(v)) for v in p.detach()]
+                f = [Fraction.from_float(float(v)) for v in upstream]
+                dot = sum(w*v for w,v in zip(q,f))
+                for lane in range(len(values)):
+                    expected = q[lane]*(f[lane]*sum(q)-dot)
+                    if expected:
+                        self.assertEqual(dx[lane].view(torch.int32).item(),
+                                         _product_reference_bits(expected,-447))
+                    else:
+                        self.assertEqual(dx[lane].item(),0.)
+                self.assertTrue(torch.isfinite(dx).all())
+
+        # The two equal stored strong probabilities have opposite
+        # upstreams. A tiny third probability must not acquire a false
+        # gradient merely because p.sum() is not exactly 1 in real units.
+        x = torch.tensor([0.,0.,-30.],requires_grad=True)
+        p = fp32_softmax(x)
+        self.assertGreater(p[2].item(),0.)
+        self.assertEqual(p[0].item(),p[1].item())
+        dx, = torch.autograd.grad(p,x,torch.tensor([maximum,-maximum,0.]))
+        self.assertEqual(dx[2].item(),0.)
+        self.assertEqual(dx[0].item(),-dx[1].item())
+
+        # A masked nonfinite upstream is isolated by masked_softmax;
+        # a genuine nonfinite factor still propagates on a valid key.
+        x = torch.tensor([[math.log(2.),0.,0.,0.],
+                          [0.,0.,0.,0.],[0.,0.,0.,0.]],requires_grad=True)
+        valid = torch.tensor([[True,True,True,False],
+                              [False]*4,[True]*4])
+        upstream = torch.tensor([[a,-a,a/3,float("nan")],
+                                 [float("inf")]*4,[a,-a,float("inf"),0.]])
+        dx, = torch.autograd.grad(masked_softmax(x,valid),x,upstream)
+        self.assertEqual(dx[0,2].item(),2.**98)
+        self.assertEqual(dx[~valid].count_nonzero().item(),0)
+        self.assertFalse(torch.isfinite(dx[2]).all())
+
+    def test_cgc_softmax_finite_range_reaches_bias_and_reference(self):
+        """Exercise the real continuous weight graph with finite features."""
+        from torch.utils.checkpoint import checkpoint
+        cfg = gc_config(bottleneck_dim=1,kernel_hidden_dims=[],
+                        position_hidden_dims=[],weight_hidden_dims=[],
+                        scale_gate_hidden_dims=[],activation="identity",dropout=0.)
+        for sign in (1.,-1.):
+            for chunk,replay in ((1,False),(3,True)):
+                net = ContinuousGeometryConvolution(1,1,[1.],cfg,[]).eval()
+                with torch.no_grad():
+                    for param in net.parameters():
+                        param.zero_()
+                    net.source.weight.fill_(1.)
+                    scale = net.scales[0]
+                    scale.kernel.last.bias.fill_(20.)
+                    # At query 0: logits [0,ln4,ln2,0], p=[1/8,1/2,1/4,1/8].
+                    # The z-only edge isolates the near-mean gradient.
+                    scale.weight.mlp.first.weight[0,2:5] = torch.tensor(
+                        [1.+math.log(4.),1.+math.log(2.),1.])
+                    net.out.weight[0,1] = 1.
+                x = torch.tensor([[[0.],[1.],[-1.],[2./7.]]],requires_grad=True)
+                u = torch.tensor([[[0.,0.,0.],[1.,0.,0.],[0.,1.,0.],[0.,0.,1.]]],
+                                 requires_grad=True)
+                def compute(f,r):
+                    return net(f,ContinuousGeometry(r),message_chunk=chunk)
+                out = (checkpoint(compute,x,u,use_reentrant=False)
+                       if replay else compute(x,u))
+                self.assertTrue(torch.isfinite(out).all())
+                out[0,0,0].backward(torch.tensor(sign*2.**127))
+                # The forward features are ordinary. Only dL/dweight has
+                # an overflowing finite center difference. For stored x3,
+                # the exact residual product at z is sign*3*2**96.
+                self.assertEqual(scale.weight.mlp.first.weight.grad[0,4].item(),
+                                 sign*3*2.**96)
+                self.assertEqual(u.grad[0,3,2].item(),-sign*3*2.**96)
+                self.assertTrue(torch.isfinite(x.grad).all())
+                self.assertTrue(torch.isfinite(u.grad).all())
+                self.assertTrue(all(v.grad is None or torch.isfinite(v.grad).all()
+                                    for v in net.parameters()))
+
     def test_fp32_softmax_diffuse_weak_opposing_messages(self):
         # In diffuse rows with coherent weighted signs, a weak opposite
         # message is genuine competition, not a cancelling mixed row.

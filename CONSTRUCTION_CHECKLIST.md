@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和历史勾选状态保留；[x] 仅代表条目明确描述的既有测试范围，绝不意味着目标 GPU 或真实数据验收完成。EC-01 至 EC-188 的既有功能与专项测试保持，EC-189 追加共享加权聚合前向和权重 VJP 全微小乘积的精确累加/一次舍入及真实 CGC 输出恢复。专项尚待验证事项集中在 DEFERRED_VALIDATION.md，关键历史证据及最新 EC-189 记录见 CONSTRUCTION_REPORT.md。 EC-190 新增共享 FP32 Softmax 全微小竞争完整 VJP 一次舍入及真实 CGC 梯度专项。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和历史勾选状态保留；[x] 仅代表条目明确描述的既有测试范围，绝不意味着目标 GPU 或真实数据验收完成。EC-01 至 EC-188 的既有功能与专项测试保持，EC-189 追加共享加权聚合前向和权重 VJP 全微小乘积的精确累加/一次舍入及真实 CGC 输出恢复。专项尚待验证事项集中在 DEFERRED_VALIDATION.md，关键历史证据及最新 EC-191 记录见 CONSTRUCTION_REPORT.md。EC-190 全微小竞争及 EC-191 有限范围成对 VJP 恢复与真实 CGC 梯度专项均保留。
 
 ## P0 · 数据与基础接口
 
@@ -382,3 +382,6 @@ EC-91 整理版不取消任何未完成的验收条款。统一用户验证顺�
 
 - [x] EC-190：新增2项及原51项直接相关 CPU 回归同次通过；独立 Fraction 全 VJP 位模式、正负中点/sticky、真实非均匀概率、存储次正规概率、结构常值、非连续/非末轴、lazy negative view、mask 与真实非有限、分块、混合高阶、FP32/CPU BF16 autocast、真实双组 CGC 参数/参考梯度及 checkpoint、双记忆/EMA/GRC 回归。
 - [ ] EC-190：目标 Windows/CUDA BF16、实际 FTZ/存储位、候选工作区与吞吐、真实数据及全部历史有效待验见 DEFERRED_VALIDATION.md。
+
+- [x] EC-191：新增2项及原53项相关 CPU 功能回归同次全部通过。存储概率成对 VJP 独立 Fraction 位模式、有限中心差/最终残差/中心点积溢出、严格零竞争、真非有限及零概率、正负、非末轴、分块、混合高阶、真实 CGC 参数/参考梯度与 checkpoint。
+- [ ] EC-191：目标 Windows/CUDA BF16、FTZ、范围候选与实际资源、真实数据及全部历史有效待验见 DEFERRED_VALIDATION.md。

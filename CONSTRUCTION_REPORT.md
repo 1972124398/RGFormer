@@ -1,4 +1,85 @@
-# RGFormer 施工证据 · v4.1.190 / EC-190
+# RGFormer 施工证据 · v4.1.191 / EC-191
+
+## EC-191 · 共享 FP32 Softmax 有限宽差与概率质量的成对 VJP 精确恢复
+
+**状态：** 本轮正式生产代码整改完成，目标环境统一待验。输入 v4.1.190 / Git `99863163486731a061d30b28a660303a7c7272e8`；输入 ZIP SHA256 `117b27140e3a0ecf3710f495a9b8d21c3414af6182280e8e4275d760ba64b707`。自主选定已复现的共享 Softmax 范围异常竞争梯度缺陷，不改变技术设计。
+
+### 生产缺陷与修复
+
+依据 DESIGN §3.2–3.5 / §8.3，EC-191 修复共享 FP32 Softmax 在有限上游中心差或最终残差溢出、以及加权中心点积非有限时，分布式乘减舍入丢失有效竞争梯度或返回假 Inf/NaN 的缺陷。保留 native 概率、原中心选择、普通/近均值/全微小候选及真实非有限语义；仅对非全微小的范围异常行，按实际存储概率选择非零概率 lane，中心点积非有限时兼顾零概率 lane。由于存储概率的精确总和未必为1，范围异常采用原点无关的成对等价式 `p_i*(g_i*sum_j(p_j)-sum_j(p_j*g_j))`，防止大公共偏移与微小概率质量误差产生假梯度。复用21-limb、2**-298 单位精确点积，每行另累计一次未舍入概率质量（2**-149 单位、有效8-limb），选中 lane 用整数 significand 乘移及23-limb 最终概率乘积，一次 nearest-even 舍入。保持65536项乘积工作块、非末轴与分片、真实非有限因子拒绝补偿、原 live 解析图和分布式宽差路径，不修改模型参数、配置、训练目标、数据或权重契约。实际三键 p=[1/2,1/4,1/4] 梯度从0恢复为2**98；实际 CGC 普通特征与有限大上游下，几何偏置/参考坐标梯度由0恢复为反号的±3*2**96。真实非均匀有限因子中心点积溢出算例由全 Inf 恢复为有限结果；相等强概率、反号上游、微弱第三键的严格零梯度继续保持。
+
+- 三键实际 logits `[ln2,0,0]`、存储概率 `[1/2,1/4,1/4]`，上游 `[2**127,-2**127,float32(2**127/3)]`。原中心差溢出，第三键梯度为0；精确成对值与修复结果均为 `2**98`（3.1691265005705735e29）。反号对称。
+- 实际 CGC：单组四键、普通特征 `[0,1,-1,float32(2/7)]`、实际连续坐标基向量、已学习几何偏置、query 0 存储 p=`[1/8,1/2,1/4,1/8]`，有限上游 `2**127`。原几何 z 偏置及对应参考 z 梯度均0；修复分别 `+3*2**96`、`-3*2**96`（±2.37684487542793e29），其他实际参数与输入梯度有限；反号、分块1/3、非重入 checkpoint 保持。
+- 有限非均匀存储概率和反号 FP32.max 上游的原分布式中心点积出现 Inf，原 VJP 全 Inf。修复采用成对残差，恢复全部有限值；由 Fraction 计算实际存储概率的精确成对参考逐位核对。含零概率键。
+- 第一次相关回归暴露仅将范围中心化表达式精确化会给 `[FP32.max,-FP32.max,0]`、两强概率相等且第三概率非零的行制造假梯度（744921497600.0）；原参考为严格0。最终范围修复单独采用概率质量成对公式，严格零梯度与反号强键通过；未放宽或删除既有测试。
+- 生产 `rgformer/components.py`：复用 `_ExactSoftmaxResidual`、`_product_row_digits`、`_round_scaled_fp32_radix`；新增 `_accumulate_probability_mass_product`，按 native 概率位模式（包含存储次正规）累加质量。每个范围行点积和质量分别只计算一次；所有候选 lane 不逐键重算整行点积。有效质量8个 radix-2**30 limb、21个 residual limb，最终23个 limb。保持分片、原 analytic VJP/JVP 透传和真实非有限传播。普通/近均值/全微小候选仍走既有中心化公式。
+- 新增两个功能专项：存储 FP32 的 Fraction 独立位模式、正负范围、非末轴和非连续、跨块、零概率及真实非有限、原 analytic 混合梯度、CPU BF16 autocast 和实际 CGC 参数/参考梯度、checkpoint。
+
+### 实际功能测试
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu；最终55项定向功能回归同次通过（22.269秒，0失败/错误/跳过，退出码0），CUDA 不可用。 初次55项回归中原 `test_fp32_softmax_centered_vjp_and_native_forward` 的4个子例暴露概率质量假梯度；完成成对公式整改后全部通过。环境启动时无关 spreadsheet warmup 警告未影响测试。OMP_NUM_THREADS=1、MKL_NUM_THREADS=1。实际入口：
+
+- `tests.geometry_convolution.TestConvolutions.test_gc_tiny_weighted_products_retain_accumulated_feature_gradient`
+- `tests.geometry_convolution.TestConvolutions.test_gc_small_denominator_retains_near_root_feature_gradient`
+- `tests.geometry_convolution.TestConvolutions.test_gc_forward_backward_direct`
+- `tests.geometry_convolution.TestConvolutions.test_gc_unweighted_mean_retains_signed_message_tail`
+- `tests.geometry_convolution.TestConvolutions.test_cgc_diffuse_equal_messages_have_no_weight_gradient`
+- `tests.geometry_convolution.TestConvolutions.test_cgc_tiny_competition_retains_reference_gradient`
+- `tests.geometry_convolution.TestConvolutions.test_cgc_diffuse_weak_opposing_message_retains_strong_gradient`
+- `tests.geometry_convolution.TestConvolutions.test_cgc_signed_competition_reaches_dynamic_edge_weight`
+- `tests.geometry_convolution.TestConvolutions.test_cgc_near_mean_competition_reaches_dynamic_edge_weight`
+- `tests.geometry_convolution.TestConvolutions.test_cgc_peaked_softmax_weight_gradient_checkpoint`
+- `tests.geometry_convolution.TestConvolutions.test_cgc_common_logit_offset_exact_max_and_derivatives`
+- `tests.geometry_convolution.TestConvolutions.test_cgc_common_logit_offset_real_grouped_scales_and_checkpoint`
+- `tests.geometry_convolution.TestConvolutions.test_cgc_forward_backward_and_references`
+- `tests.geometry_convolution.TestConvolutions.test_shared_groups_and_chunks`
+- `tests.geometry_convolution.TestConvolutions.test_cpu_bf16`
+- `tests.geometry_convolution.TestComponents.test_weighted_message_sum_wide_channel_weight_vjp`
+- `tests.geometry_convolution.TestComponents.test_weighted_message_sum_tiny_channel_weight_vjp`
+- `tests.geometry_convolution.TestComponents.test_weighted_message_sum_cancelling_channel_weight_vjp`
+- `tests.geometry_convolution.TestComponents.test_selected_weighted_reduction_wide_span_streamed_exact`
+- `tests.geometry_convolution.TestComponents.test_cgc_wide_span_residual_reaches_real_output_and_dynamic_weight`
+- `tests.geometry_convolution.TestComponents.test_weighted_message_sum_cancelling_product_and_reduction_tails`
+- `tests.geometry_convolution.TestComponents.test_weighted_message_sum_tiny_products_and_bilinear_vjp`
+- `tests.geometry_convolution.TestComponents.test_gc_weight_vjp_preserves_pairwise_cancellation_and_epsilon`
+- `tests.geometry_convolution.TestComponents.test_gc_small_denominator_amplifies_tiny_weighted_products`
+- `tests.geometry_convolution.TestComponents.test_gc_small_denominator_centered_vjp`
+- `tests.geometry_convolution.TestComponents.test_fp32_softmax_centered_vjp_and_native_forward`
+- `tests.geometry_convolution.TestComponents.test_fp32_softmax_diffuse_null_direction_and_wide_range`
+- `tests.geometry_convolution.TestComponents.test_fp32_softmax_tiny_competition_vjp`
+- `tests.geometry_convolution.TestComponents.test_fp32_softmax_diffuse_weak_opposing_messages`
+- `tests.geometry_convolution.TestComponents.test_fp32_softmax_masks_higher_derivatives_and_nonfinite`
+- `tests.geometry_convolution.TestComponents.test_fp32_softmax_centered_dot_preserves_signed_tails`
+- `tests.geometry_convolution.TestComponents.test_fp32_softmax_final_residual_retains_near_mean_gradient`
+- `tests.dual_memory.TestObservationMemory.test_interpolation_retains_cancelling_weighted_feature_residual`
+- `tests.dual_memory.TestStructureMemory.test_layer_geometry_reuse_real_gradients_rng_and_checkpoint`
+- `tests.dual_memory.TestStructureMemory.test_structure_residual_checkpoint_matches_whole_layer`
+- `tests.dual_memory.TestDualMemoryIntegration.test_checkpoint_rng_gradients_and_chunks`
+- `tests.geometry_convolution.TestComponents.test_softmax_final_residual_exact_wide_span_streamed`
+- `tests.geometry_convolution.TestComponents.test_cgc_softmax_final_residual_reaches_geometry_bias_and_reference`
+- `tests.geometry_convolution.TestComponents.test_masked_softmax_all_empty`
+- `tests.observation_encoder.TestObservationHierarchy.test_grc_residual_checkpoints_match_whole_block`
+- `tests.geometry_convolution.TestConvolutions.test_cgc_tiny_neighbor_aggregate_shared_groups_checkpoint`
+- `tests.geometry_convolution.TestConvolutions.test_multiscale_tiny_fusion_shared_groups_checkpoint`
+- `tests.geometry_convolution.TestComponents.test_softmax_final_product_single_rounding`
+- `tests.geometry_convolution.TestComponents.test_cgc_softmax_final_product_retains_subnormal_geometry_gradient`
+- `tests.geometry_convolution.TestConvolutions.test_gc_cgc_tiny_channel_weight_gradient_checkpoint`
+- `tests.dual_memory.TestObservationMemory.test_tiny_interpolation_preserves_selected_feature_sum`
+- `tests.dual_memory.TestObservationMemory.test_tiny_multilevel_fusion_retains_interpolated_features_checkpoint`
+- `tests.observation_encoder.TestGeometryEMA.test_tiny_channel_scores_retain_gate_scale_gradient`
+- `tests.observation_encoder.TestGeometryEMA.test_two_branch_tiny_fusion_keeps_actual_feature`
+- `tests.geometry_convolution.TestComponents.test_weighted_all_tiny_contractions_single_rounding`
+- `tests.geometry_convolution.TestComponents.test_cgc_all_tiny_contraction_reaches_real_output`
+- `tests.geometry_convolution.TestComponents.test_softmax_all_tiny_vjp_single_rounding`
+- `tests.geometry_convolution.TestComponents.test_cgc_softmax_all_tiny_retains_geometry_gradient`
+- `tests.geometry_convolution.TestComponents.test_softmax_finite_range_vjp_single_rounding`
+- `tests.geometry_convolution.TestComponents.test_cgc_softmax_finite_range_reaches_bias_and_reference`
+
+### 边界
+
+本轮仅声明选中范围行的一阶存储成对 VJP 一次 FP32 舍入；原普通、近均值、全微小路径继续使用既有中心化约定，未重新定义 native 概率或其解析 Jacobian。不承诺此前投影或设备 FTZ 已丢失信息、未选路径的全域正确舍入；原 live 图保留混合高阶求导能力，但极端范围（特别是原中心点积 Inf）的全部高阶数值与整网 forward AD 不作保证。目标 Windows/CUDA BF16、真实资源/学习、正常 EOS/P5、完整 test_core/CLI 与历史有效待验继续统一验收。
+
+---
 
 本文件记录现行施工证据及关键历史实测。EC-189 及更早记录保留；历史策略以各轮当时实现为准。
 

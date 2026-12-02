@@ -515,7 +515,6 @@ class _FP32Softmax(torch.autograd.Function):
             # participate in a tiny row. Isolate its distributed product
             # in the live graph as the old scaled path did.
             weighted = weighted.masked_fill(tiny & wide_delta & ~stored_active, 0.)
-            del stored_active
             dot = weighted.sum(dim=dim, keepdim=True)
             if absolute_sum is not None:
                 wide_row = wide_delta.any(dim=dim, keepdim=True)
@@ -534,6 +533,11 @@ class _FP32Softmax(torch.autograd.Function):
             # If the finite difference overflows, use the distributed
             # product. Non-finite upstreams/probabilities are not repaired.
             centered = delta - dot
+            # Preserve the distributed analytic expression wherever the
+            # native centered difference already exceeded FP32 range.
+            wide = wide_delta | (torch.isinf(centered)
+                                 & torch.isfinite(delta)
+                                 & torch.isfinite(dot))
             exact_lanes = exact_values = None
             if p.shape[dim] > 1:
                 # A nonzero dot can be correctly rounded and still erase
@@ -546,11 +550,28 @@ class _FP32Softmax(torch.autograd.Function):
                         & torch.isfinite(centered)
                         & (centered.detach().abs()
                            <= dot.detach().abs() * (32 * torch.finfo(torch.float32).eps)))
+                # Weight-before-subtract prevents an intermediate overflow,
+                # but its rounded products and dot can still erase a real
+                # competing gradient. A single wide key also used to exclude
+                # *every* other key from the near-mean repair. Reuse the
+                # unrounded row accumulator for all active lanes of a range
+                # row, including finite centered overflow without wide_delta.
+                # If the native dot is nonfinite, include zero-probability
+                # lanes as well: finite inputs must not create 0*Inf NaNs.
+                # The repair itself rejects rows with any genuine NaN/Inf.
+                with torch.no_grad():
+                    bad_dot = ~torch.isfinite(dot)
+                    range_row = ~tiny & (wide.any(dim=dim, keepdim=True) | bad_dot)
+                    range_lanes = range_row & (stored_active | bad_dot)
                 centered, exact_lanes, exact_values = _repair_softmax_residual(
-                    p, g, anchor, centered, near | tiny_lanes, dim, weighted=True)
-            wide = wide_delta | (torch.isinf(centered)
-                                 & torch.isfinite(delta)
-                                 & torch.isfinite(dot))
+                    p, g, anchor, centered, near | tiny_lanes | range_lanes,
+                    dim, weighted=True, pairwise_rows=range_row)
+            # A correctly rounded recovered residual can itself overflow
+            # even when its probability-scaled value is finite. Keep the
+            # live distributed product for these lanes too.
+            wide = wide | (torch.isinf(centered)
+                           & torch.isfinite(delta)
+                           & torch.isfinite(dot))
             grad = p * centered.masked_fill(wide, 0.0)
             result = torch.where(wide, weighted - p * dot, grad)
             if exact_lanes is not None and exact_lanes.numel():
@@ -700,6 +721,34 @@ def _repair_softmax_dot_cancellation(p, g, anchor, dot, candidates, dim):
     return result.movedim(-1, dim)
 
 
+def _accumulate_probability_mass_product(digits, mass, factor):
+    """Add unrounded sum(p_j)*factor in units of 2**-298.
+
+    The carried probability mass uses eight radix-2**30 limbs in units
+    of 2**-149: native softmax p is in [0,1] and a legal axis has fewer
+    than 2**63 entries. A limb times a 24-bit FP32 significand fits int64;
+    each shifted product occupies at most three adjacent output limbs.
+    The 21-limb residual accumulator has ample room for these products.
+    """
+    bits = factor.contiguous().view(torch.int32).to(torch.int64)
+    exponent = (bits >> 23) & 255
+    significand = ((bits & ((1 << 23) - 1))
+                   | ((exponent != 0).to(torch.int64) << 23))
+    shift = exponent.clamp_min(1) - 1
+    mask = (1 << 30) - 1
+    index = (torch.arange(mass.shape[-1], device=digits.device, dtype=torch.int64)
+             + (shift // 30)[:, None])
+    offset = (shift % 30)[:, None]
+    product = mass * significand[:, None]
+    lo = (product & mask) << offset
+    hi = (product >> 30) << offset
+    sign = torch.where(bits < 0, -1, 1)[:, None]
+    digits.scatter_add_(1, torch.cat((index, index + 1, index + 2), dim=-1),
+                        torch.cat(((lo & mask) * sign,
+                                   ((lo >> 30) | (hi & mask)) * sign,
+                                   (hi >> 30) * sign), dim=-1))
+
+
 class _ExactSoftmaxResidual(torch.autograd.Function):
     """Selected centered residuals and optional single-rounded VJP values.
 
@@ -713,16 +762,40 @@ class _ExactSoftmaxResidual(torch.autograd.Function):
     """
 
     @staticmethod
-    def forward(ctx, ordinary, candidates, indices, p, g, anchor, weighted):
+    def forward(ctx, ordinary, candidates, indices, p, g, anchor, weighted,
+                pairwise_rows):
         result = ordinary.clone()
         width = ordinary.shape[-1]
-        banks = (p, g, p, (-anchor).expand_as(p))
+        # A stored FP32 softmax row need not sum exactly to one. For
+        # range repairs use the origin-independent pairwise identity
+        # p_i * (g_i*sum(p_j) - sum(p_j*g_j)), not an exact evaluation of
+        # a centered formula that assumes sum(p_j) == 1. Keep existing
+        # near-mean/tiny rows on their original centered convention.
+        dot_anchor = (anchor if pairwise_rows is None
+                      else anchor.masked_fill(pairwise_rows, 0.))
+        banks = (p, g, p, (-dot_anchor).expand_as(p))
+        # The stored minsub bit pattern converts the product accumulator's
+        # 2**-298 unit into the probability mass's 2**-149 unit. No
+        # subnormal floating multiplication or division is performed.
+        mass_factor = (None if pairwise_rows is None else
+                       p.new_ones((), dtype=torch.int32).view(torch.float32).expand_as(p))
         row_chunk = max(1, _WEIGHTED_REPAIR_ITEMS // width)
         lane_indices, lane_values = [], []
         for start in range(0, indices.numel(), row_chunk):
             selected_rows = indices[start:start + row_chunk]
             ix = torch.unravel_index(selected_rows, ordinary.shape[:-1])
             digits, finite = _product_row_digits(banks, ix, width, ordinary.device)
+            mass = pairwise = None
+            if pairwise_rows is not None:
+                pairwise = pairwise_rows[ix + (0,)]
+                mass_rows = (pairwise & finite).nonzero(as_tuple=True)[0]
+                if mass_rows.numel():
+                    mass_ix = tuple(i[mass_rows] for i in ix)
+                    mass_digits, _ = _product_row_digits(
+                        (p, mass_factor), mass_ix, width, ordinary.device)
+                    _carry_product_digits(mass_digits)
+                    mass = digits.new_zeros((digits.shape[0], 8))
+                    mass[mass_rows] = mass_digits[:, :8]
             # Bound each gather even when a legal axis exceeds the work
             # budget. Each selected lane adds two single products. Rows
             # containing any genuine nonfinite factor stay entirely native.
@@ -736,6 +809,12 @@ class _ExactSoftmaxResidual(torch.autograd.Function):
                 at = at_row + (keys + k,)
                 terms = torch.stack((g[at], -anchor[at_row + (0,)]), -1)
                 residual_digits = -digits[rows]
+                if mass is not None:
+                    pairwise_lanes = pairwise[rows]
+                    terms = terms.masked_fill(pairwise_lanes[:, None], 0.)
+                    _accumulate_probability_mass_product(
+                        residual_digits, mass[rows],
+                        g[at].masked_fill(~pairwise_lanes, 0.))
                 _accumulate_fp32_products(residual_digits, terms, torch.ones_like(terms))
                 result[at] = _round_fp32_radix(residual_digits, -298)
                 if weighted:
@@ -751,10 +830,11 @@ class _ExactSoftmaxResidual(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output, _indices, _values):
-        return grad_output, None, None, None, None, None, None
+        return grad_output, None, None, None, None, None, None, None
 
     @staticmethod
-    def jvp(ctx, dordinary, _candidates, _indices, _p, _g, _anchor, _weighted):
+    def jvp(ctx, dordinary, _candidates, _indices, _p, _g, _anchor, _weighted,
+            _pairwise_rows):
         return dordinary, None, None
 
 
@@ -777,7 +857,7 @@ class _ExactSoftmaxGradient(torch.autograd.Function):
 
 
 def _repair_softmax_residual(p, g, anchor, ordinary, candidates, dim, *,
-                             weighted=False):
+                             weighted=False, pairwise_rows=None):
     """Recover selected residuals, optionally with compact exact products.
 
     The final product uses the same unrounded row digits; the caller writes
@@ -789,6 +869,8 @@ def _repair_softmax_residual(p, g, anchor, ordinary, candidates, dim, *,
         # on primal metadata; the numerical factors are read-only views.
         lanes = candidates.detach().movedim(dim, -1).unsqueeze(-2)
         indices = lanes.any(-1).reshape(-1).nonzero(as_tuple=True)[0]
+        if pairwise_rows is not None:
+            pairwise_rows = pairwise_rows.detach().movedim(dim, -1).unsqueeze(-2)
     if indices.numel() == 0:
         return (ordinary, None, None) if weighted else ordinary
     original = ordinary.movedim(dim, -1).unsqueeze(-2)
@@ -796,7 +878,7 @@ def _repair_softmax_residual(p, g, anchor, ordinary, candidates, dim, *,
         original, lanes, indices,
         p.detach().movedim(dim, -1).unsqueeze(-2),
         g.detach().movedim(dim, -1).unsqueeze(-2),
-        anchor.detach().movedim(dim, -1).unsqueeze(-2), weighted)
+        anchor.detach().movedim(dim, -1).unsqueeze(-2), weighted, pairwise_rows)
     result = result.squeeze(-2).movedim(-1, dim)
     return (result, flat, values) if weighted else result
 

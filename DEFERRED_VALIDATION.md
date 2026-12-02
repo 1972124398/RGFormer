@@ -1,10 +1,10 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.190 / EC-190。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.191 / EC-191。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-本轮新增 EC-190 共享 FP32 Softmax 全微小竞争完整 VJP 一次精确舍入及相关专项，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
+本轮新增 EC-191 共享 FP32 Softmax 有限宽差与概率质量的成对 VJP 精确恢复及相关专项，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -1153,3 +1153,10 @@ py -3.11 diagnose.py infer --checkpoint model.pt --input scan.txt --timeout-seco
 - 目标 Windows/Python3.11/CUDA BF16：按专项输入移至目标设备复核实际 native 概率位模式、正负次正规、中点/sticky、非均匀和存储次正规概率、signed zero、有效常值/空 mask、真实非有限及零概率宽差、非末轴/非连续、共享组、混合高阶、真实 CGC/Geometry EMA/Observation/Structure/Decoder 中 fp32_softmax、BF16 autocast 与 checkpoint/RNG。若目标 softmax 已将 p 冲刷为0，则不能以 CPU 存储概率作相同预期；逐设备对照实际存储因子，并记录后续算子/梯度累加 FTZ。最小 FP32 次正规不代表 BF16 能保存。
 - 正式容量实测全微小候选行及 lane 占比、存储位比较/额外 mask、nonzero 同步、21/23-limb 整数工作区、候选索引和结果 clone、真实 allocator 峰值、训练/推理吞吐及工业学习。65536 约束单次乘积工作块，不是总索引、输出存储或全局内存上限。
 - 仅选中的全微小/原近均值 lane 完整中心化 VJP 一次舍入；保持原中心化约定与 native 概率，不恢复上游已丢失信息。未选普通/宽差路径、零概率 lane 的高阶数值、其他归约及整网高阶/forward AD 不作全域精确性承诺。未重跑完整 test_core/CLI、目标设备、真实 TensorBoard/第三方 PLY、正常 EOS/P5 和真实工业学习，保留 EC-01 至 EC-189 全部历史有效待验按 README §7 / DESIGN §11.2 集中验收。
+
+## EC-191 · 共享 FP32 Softmax 有限宽差与概率质量的成对 VJP 精确恢复
+
+- Linux / Python 3.13.5 / PyTorch 2.10.0+cpu；最终55项定向功能回归同次通过（22.269秒，0失败/错误/跳过，退出码0），CUDA 不可用。
+- 目标 Windows/Python 3.11/CUDA BF16：复跑 `tests.geometry_convolution.TestComponents.test_softmax_finite_range_vjp_single_rounding`、`tests.geometry_convolution.TestComponents.test_cgc_softmax_finite_range_reaches_bias_and_reference`；移至目标设备并按实际存储概率对照 Fraction 成对公式，核对有限反号中心差、最终残差溢出、非均匀存储概率质量、中心点积非有限、零概率与真非有限、正负、非末轴/非连续、分块、混合高阶、native BF16 autocast 和 checkpoint/RNG。CPU 证据不是 CUDA 或 FTZ 验收。
+- 正式容量实测范围候选行/lane 比例、原21/23-limb 加额外概率质量累加/乘移、nonzero 同步、分块工作区和全部候选索引/输出 clone 的实际 allocator 峰值、训练/推理吞吐及工业学习。65536 仅约束单次乘积项工作块，不是总内存上限。8-limb 为有限 native 概率质量的有效位容量，暂用共享21-limb累加器归约再提取有效字。
+- 本轮仅声明选中范围行的一阶存储成对 VJP 一次 FP32 舍入；原普通、近均值、全微小路径继续使用既有中心化约定，未重新定义 native 概率或其解析 Jacobian。不承诺此前投影或设备 FTZ 已丢失信息、未选路径的全域正确舍入；原 live 图保留混合高阶求导能力，但极端范围（特别是原中心点积 Inf）的全部高阶数值与整网 forward AD 不作保证。目标 Windows/CUDA BF16、真实资源/学习、正常 EOS/P5、完整 test_core/CLI 与历史有效待验继续统一验收。
