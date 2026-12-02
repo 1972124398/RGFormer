@@ -1,6 +1,43 @@
-# RGFormer 施工证据 · v4.1.156 / EC-156
+# RGFormer 施工证据 · v4.1.157 / EC-157
 
-本文件集中记录当前施工证据与关键历史实测。EC-156 的生产实现及 CPU 证据如下，EC-155 及更早记录保留；历史算法描述以现行源码为准。
+本文件集中记录当前施工证据与关键历史实测。EC-157 的生产实现及 CPU 证据如下，EC-156 及更早记录保留；历史算法描述以现行源码为准。
+
+## EC-157 · Weight EMA 有限恒值免写回与精确归约前置分流
+
+**状态：** 生产源码施工完成，直接相关 CPU 功能回归通过。输入 v4.1.156 / Git `10ba18701083fd44119f9cbd4904477f2d58bf2f`，输入 ZIP SHA256 `006ea22827fcdfdea6b4bab7f4dad6614bf9f15fcec8ed52c47f83555ef30873`。根据 DESIGN §8.3 的 FP32 Weight EMA 与资源契约，选择 EC-153–156 全域精确舍入之后仍对每个正常系数 tile 执行完整原生浮点插值、候选压缩及写回的重复工作。此为数值路径及训练状态资源优化，并非网络数学或配置修订。
+
+### 正式生产实现
+
+- `rgformer/optimization.py`：`_blend_weight_ema_tile_` 先根据 FP32 存储 int32 位模式判断有限、两端合并幅值非零、端点不同及原生例外。位模式相同的有限非零端点数学凸组合等于原端点；+0/+0 保留 +0。完全无差异且无例外的块直接返回，不调用 lerp、整数归约或 shadow.copy_。不依赖 FP32 比较识别次正规数。
+- 正常系数下，普通有限不同端点从 shadow 位模式初始化结果，再由原有同指数、同号跨指数、异号局部、宽指数 radix 互斥分流精确写回。没有提前舍入浮点插值，也不跳过一端为零的真实更新。整数内核、工作块、原 binary64 系数和 FP32 目标存储保持。
+- NaN/Inf 以及两端均为零且至少一端为 -0 的例外，保留原 tile 形状的原生 `lerp`/乘加及 `where` 选择，再按 int32 位模式选取例外结果；不将例外压缩到另一形状后重新计算，以避免 PyTorch 标量/向量化后端的符号零差别。原极端主系数路径及 decay=0 复制保持。混合例外 tile 仍可能执行原生全形状运算。
+- 两个 tile 判定量以 `stack(...).tolist()` 合并主机读取；无候选的正常恒值 tile 不再执行旧4个候选压缩。活跃 tile 增加此前置判定与同步，实际 CUDA 代价需实测。工作区限于 EC-156 外层上限262144元素；没有新增设备 FP64、持久状态或配置字段。
+- 私有 tile/wrapper 返回是否需要消费结果；wrapper 不短路后续 tile，完全恒值的 pack 不将临时 shadow_pack 回写到 owned shadow。返回 True 不保证每个舍入结果都不同。raw 不改变，影子对象和存储不替换；冻结状态仍比较实际 raw/EMA，而非按 requires_grad 跳过。warmup、非浮点 buffer、全局更新编号、频率、独立快照、原失败终止及 checkpoint schema 不变。
+
+### 实际功能及局部 CPU 证据
+
+Linux CPU / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU线程2，CUDA不可用。新增 `test_weight_ema_finite_tile_skips_native_blend_and_inert_write` 与 `test_weight_ema_inert_packs_and_lagged_frozen_state`，覆盖原始位模式（含次正规、极大有限、正零）、正常系数 .1/.5/.999、无原生计算的有限混合路径、独立 Fraction 最近偶数参考、同形状原生非有限及符号零、非连续存储、原位身份、完全恒值 pack 免写回、冻结影子追赶、原全局调度和跨 tile 不短路。目标 CUDA 可用时包括实际设备及跨设备分支。既有真实默认 EMA 多阶段冻结/解冻通过。
+
+实际执行：
+```text
+tests.training_engine.TestOptimization
+tests.training_engine.TestTrainingEngine.test_real_default_decay_frozen_then_unfrozen_ema
+```
+41项通过、0跳过、0失败、0错误，unittest 10.269秒。首次新增测试的 mock 在调用结束后观察到已清空的可变 pack 列表，修正为调用时记录长度；非生产实现缺陷，修正后完整上述回归通过。运行时一次无关 spreadsheet startup 警告不影响结果，退出0。
+
+局部对照：固定 seed=157 的合成 FP32 1024×256 权重块，decay=.999，CPU 两线程，预热后8次配对交错测量，排除输入 clone 的计时；三组均与 EC-156 输出位模式一致：
+
+| 输入 | EC-156 局部中位 ms | EC-157 局部中位 ms |
+| --- | ---: | ---: |
+| 两端完全相同 | 8.345 | 1.899 |
+| 全部近距离扰动（合成） | 21.277 | 17.314 |
+| 每8元素仅1元素扰动 | 8.601 | 7.970 |
+
+这是局部合成状态的实测，不是正式训练、真实参数变化比例、GPU 加速或 allocator 峰值。混合例外 tile、主机同步及打包成本可能抵消收益；未优化极端系数的原始预筛。完全恒值的 pack 仍需构造临时 pack 与跨设备传输后才能比较，未承诺免除传输。
+
+### 边界及累计待验
+
+目标 Windows/Python3.11/CUDA BF16、实际 GPU FTZ 与符号零、正常活跃及稀疏活跃 tile 的额外前置同步和例外比例、跨设备传输、实际默认容量训练吞吐/峰值、真实数据学习、完整 test_core/CLI、真实 TensorBoard 和第三方 PLY 均集中待验。当前环境无 CUDA、TensorBoard、plyfile；不降低正式精度或改变正式配置。不宣称所有平台逐位相同或全域资源收益。全部 EC-01 至 EC-156 的有效待验保留；原正式设计/数据/施工方案、YAML、模型参数、训练监督、几何评价、部署规则、依赖和已有测试不变。
 
 ## EC-156 · Weight EMA 大状态全链路有界分块
 

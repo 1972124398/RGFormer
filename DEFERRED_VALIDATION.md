@@ -1,10 +1,10 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.156 / EC-156。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.157 / EC-157。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-本轮仅新增 EC-156 的 CPU 定向及优化器/实际 EMA 回归证据，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
+本轮仅新增 EC-157 的 CPU 定向及优化器/实际 EMA 回归证据，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -937,3 +937,10 @@ py -3.11 diagnose.py infer --checkpoint model.pt --input scan.txt --timeout-seco
 - 当前证据：默认构造无状态超过该上限；合法诊断扩宽 `model.decoder.ffn.hidden_dim=2048` 构造18个524288元素状态。一个真实形状的参数、合成 raw 扰动与原未分块算法逐位一致；单次分类范围减半，不等于 allocator 或整网峰值减半。未改正式配置。
 - 待验：目标 Windows/CUDA、GPU↔CPU 及异精度分块转换、非连续视图、FTZ、不同 decay 的位模式，实际显存/主存峰值、候选压缩同步及分块传输开销。分块会增加大状态的调用/同步次数，需实际评估；默认结构无外层新增分片，不声称提速。全部旧有效待验及真实学习保留。
 - 入口：`python -m unittest -v tests.training_engine.TestOptimization tests.training_engine.TestTrainingEngine.test_real_default_decay_frozen_then_unfrozen_ema`；目标正式全量测试与实际诊断仍按 README §7 / DESIGN §11.2 执行。
+
+## EC-157 · Weight EMA 有限恒值免写回与精确归约前置分流
+
+- 已实施：正常系数按 FP32 位模式前置有限恒值判定，普通有限不同端点直接原精确内核，原形状的 NaN/Inf/符号零例外保留；完全恒值 tile 及 pack 免写回，冻结但未收敛的影子仍正常更新。新增2项和41项直接相关 CPU 回归通过。
+- [ ] 目标 Windows/Python3.11/CUDA BF16 运行 `tests.training_engine.TestOptimization.test_weight_ema_finite_tile_skips_native_blend_and_inert_write`、`tests.training_engine.TestOptimization.test_weight_ema_inert_packs_and_lagged_frozen_state` 及原真实默认 EMA 多阶段冻结/解冻回归。核对 FP32 位模式、次正规/FTZ、原形状 native NaN/Inf 和符号零、整数分流、跨设备/异精度、非连续视图、独立影子、pack 免写回、完整 tile、实际 warmup 和 cadence。若设备冲刷，记录真实失败阶段，不降精度。
+- [ ] 实测默认及合法扩宽结构的恒值/活跃/例外比例、前置主机读取、候选 nonzero 同步、原生临时张量、实际 pack/转换传输、峰值显存及吞吐。CPU 合成局部对照不等于 CUDA 或整网加速，极端 decay 路径未优化，恒值 pack 仍需打包和比较。
+- [ ] 原 EC-01 至 EC-156 全部有效待验、全量 test_core/training_engine/CLI、真实 TensorBoard/第三方 PLY、Windows/CUDA、真实工业数据、正常 EOS、P5、默认容量按 README §7 / DESIGN §11.2 集中完成，无需本轮逐项操作。

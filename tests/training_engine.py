@@ -2225,6 +2225,150 @@ class TestOptimization(unittest.TestCase):
                 torch.testing.assert_close(ema.state_dict()["large"], expected["large"],
                                            rtol=0, atol=0)
 
+    def test_weight_ema_finite_tile_skips_native_blend_and_inert_write(self):
+        from rgformer import optimization as opt
+
+        def from_bits(bits, device):
+            signed = [x if x < 1 << 31 else x - (1 << 32) for x in bits]
+            return torch.tensor(signed, dtype=torch.int32, device=device).view(torch.float32)
+
+        # Equal nonzero finite endpoints (including stored subnormals and
+        # maximum finite values) and +0 need neither native arithmetic,
+        # integer repair nor even an in-place write.
+        bits = [0, 1, 0x80000001, 0x00800000, 0x3f800001, 0xbf800000,
+                0x7f7fffff, 0xff7fffff]
+        other = [0x80000001, 0, 0x00800000, 1, 0x3f800096, 0x40000000,
+                 1, 0x7f7fffff]
+        for device in ["cpu"] + (["cuda:0"] if torch.cuda.is_available() else []):
+            for decay in (.1, .5, .999):
+                with self.subTest(device=device, decay=decay):
+                    a = from_bits(bits, device).reshape(2, 4).T
+                    b = a.clone()
+                    original = a.clone()
+                    version, pointer, stride = a._version, a.data_ptr(), a.stride()
+                    with (patch.object(torch, "lerp", side_effect=AssertionError("native blend")),
+                          patch.object(opt, "_repair_ema_lattice",
+                                       side_effect=AssertionError("inert lattice")),
+                          patch.object(opt, "_repair_ema_opposite_lattice",
+                                       side_effect=AssertionError("inert opposite")),
+                          patch.object(opt, "_repair_ema_candidates",
+                                       side_effect=AssertionError("inert radix"))):
+                        self.assertFalse(opt._blend_weight_ema_(a, b, decay))
+                    self.assertEqual((a._version, a.data_ptr(), a.stride()),
+                                     (version, pointer, stride))
+                    self.assertTrue(torch.equal(a.view(torch.int32), original.view(torch.int32)))
+
+                    # A real mixed finite tile uses every applicable exact
+                    # path without computing the discarded native result.
+                    b = from_bits(other, device).reshape(2, 4).T
+                    reference = self._exact_ema_reference(original.cpu(), b.cpu(), decay)
+                    raw = b.clone()
+                    with patch.object(torch, "lerp", side_effect=AssertionError("native blend")):
+                        self.assertTrue(opt._blend_weight_ema_(a, b, decay))
+                    self.assertTrue(torch.equal(a.cpu().view(torch.int32),
+                                                reference.view(torch.int32)))
+                    self.assertTrue(torch.equal(b.view(torch.int32), raw.view(torch.int32)))
+                    self.assertEqual((a.data_ptr(), a.stride()), (pointer, stride))
+
+                    # Preserve the *native vectorized* exceptional behavior
+                    # in the same shape, not a gathered scalar substitute.
+                    av = from_bits(bits + [0, 0x80000000, 0x80000000, 0,
+                                           0x7f800000, 0x7fc00000, 0xff800000, 1],
+                                   device).reshape(2, 8).T
+                    bv = from_bits(other + [0x80000000, 0, 0x80000000, 0,
+                                            0x7f800000, 0x3f800000, 0x7f800000, 1],
+                                   device).reshape(2, 8).T
+                    before = av.clone()
+                    near, far, fraction = ((bv, av, decay) if decay <= .5
+                                           else (av, bv, 1.-decay))
+                    finite = torch.isfinite(av) & torch.isfinite(bv)
+                    same = torch.signbit(av) == torch.signbit(bv)
+                    native = torch.where(same & finite, torch.lerp(near, far, fraction),
+                                         av.mul(decay).add(bv, alpha=1.-decay))
+                    az, bz = av.view(torch.int32), bv.view(torch.int32)
+                    special = ~finite | (((az | bz) & 0x7fffffff) == 0)
+                    self.assertTrue(opt._blend_weight_ema_(av, bv, decay))
+                    self.assertTrue(torch.equal(torch.isnan(av[special]),
+                                                torch.isnan(native[special])))
+                    compare = special & ~torch.isnan(native)
+                    self.assertTrue(torch.equal(av.view(torch.int32)[compare],
+                                                native.view(torch.int32)[compare]))
+                    exact = self._exact_ema_reference(before.cpu()[~special.cpu()],
+                                                      bv.cpu()[~special.cpu()], decay)
+                    self.assertTrue(torch.equal(av.cpu()[~special.cpu()].view(torch.int32),
+                                                exact.view(torch.int32)))
+
+    def test_weight_ema_inert_packs_and_lagged_frozen_state(self):
+        from rgformer import optimization as opt
+
+        # A scheduled state update must still advance cadence if all
+        # parameters are unchanged. Conversely, a frozen raw parameter
+        # with a lagged shadow must continue to converge on later updates.
+        devices = [("cpu", "cpu")]
+        if torch.cuda.is_available():
+            devices += [("cuda:0", "cuda:0"), ("cuda:0", "cpu"), ("cpu", "cuda:0")]
+        for raw_device, ema_device in devices:
+            with self.subTest(raw_device=raw_device, ema_device=ema_device):
+                model = nn.Module()
+                model.register_parameter("first", nn.Parameter(
+                    torch.ones(6, device=raw_device), requires_grad=False))
+                model.register_parameter("second", nn.Parameter(
+                    torch.zeros(4, device=raw_device), requires_grad=False))
+                model.register_buffer("floating", torch.full((3,), .25, device=raw_device))
+                model.register_buffer("integer", torch.tensor(1, device=raw_device))
+                ema = WeightEMA(model, dict(enabled=True, device=ema_device,
+                                            decay=.999, warmup_steps=1, update_every=2))
+                owned = ema.state_dict()
+                self.assertTrue(ema.update(model, 1))
+                old_snapshot = ema.snapshot()
+                versions = {n: t._version for n,t in owned.items() if t.is_floating_point()}
+                # The three small floating states really use the pack.
+                pack_sizes = []
+                real_pack = opt._blend_ema_pack_
+
+                def record_pack(pairs, decay):
+                    pack_sizes.append(len(pairs))
+                    return real_pack(pairs, decay)
+
+                with patch.object(opt, "_blend_ema_pack_", side_effect=record_pack):
+                    self.assertTrue(ema.update(model, 2))
+                self.assertEqual(pack_sizes, [3])
+                for name, version in versions.items():
+                    self.assertEqual(owned[name]._version, version)
+                self.assertEqual(ema.last_update, 2)
+
+                with torch.no_grad():
+                    model.first.fill_(3.)
+                    model.integer.fill_(9)
+                self.assertFalse(ema.update(model, 3))
+                self.assertTrue(ema.update(model, 4))
+                expected = self._exact_ema_reference(old_snapshot["first"],
+                                                     model.first.detach().cpu(), .999)
+                self.assertTrue(torch.equal(owned["first"].cpu().view(torch.int32),
+                                            expected.view(torch.int32)))
+                self.assertFalse(ema.update(model, 5))
+                self.assertTrue(ema.update(model, 6))
+                expected2 = self._exact_ema_reference(expected, model.first.detach().cpu(), .999)
+                self.assertTrue(torch.equal(owned["first"].cpu().view(torch.int32),
+                                            expected2.view(torch.int32)))
+                self.assertFalse(torch.equal(expected, expected2))
+                self.assertTrue(torch.equal(model.first.detach().cpu(), torch.full((6,), 3.)))
+                self.assertTrue(torch.equal(old_snapshot["first"], torch.ones(6)))
+                self.assertEqual(owned["integer"].item(), 9)
+                for name, tensor in ema.state_dict().items():
+                    self.assertIs(tensor, owned[name])
+                self.assertEqual(ema.last_update, 6)
+
+                # A leading active tile must not short-circuit the trailing
+                # active tile when reporting whether a large state wrote.
+                a = torch.ones(9, device=ema_device)
+                b = a.clone()
+                b[0], b[-1] = 2., -2.
+                want = self._exact_ema_reference(a.cpu(), b.cpu(), .999)
+                with patch.object(opt, "_EMA_STATE_CHUNK", 3):
+                    self.assertTrue(opt._blend_weight_ema_(a, b, .999))
+                self.assertTrue(torch.equal(a.cpu().view(torch.int32), want.view(torch.int32)))
+
     def test_weight_ema_shape_mismatch_preflight_keeps_shadow(self):
         m = SixModules()
         ema = WeightEMA(m, dict(enabled=True, device="cpu", decay=.999,

@@ -582,76 +582,103 @@ def _repair_ema_lattice(near_bits, far_bits, result_bits, mask, fraction,
 
 
 def _blend_weight_ema_tile_(shadow: torch.Tensor, source: torch.Tensor,
-                            decay: float) -> None:
+                            decay: float) -> bool:
     """FP32 convex update from stored endpoints and binary64 decay.
 
-    Preserve native nonfinite propagation and signed-zero pairs.
-    For normal coefficients, round all finite nonzero endpoint pairs
-    once: same-sign common and nearby exponent grids, opposite-sign
-    nearby grids (including zero crossing), or bounded exact radix
-    arithmetic for wide exponent gaps and finer cancellation results.
-    Near-unit coefficients retain the strict endpoint prefilter.
-    State remains FP32; no device FP64 or persistent scratch.
+    Normal coefficients use integer classification and exact rounding
+    for finite, differing nonzero endpoint pairs. Equal finite values
+    need no arithmetic; a completely inert tile needs no writeback.
+    Retain the legacy native computation for nonfinite and signed-zero
+    exceptional lanes, using the original tile shape/backend (scalar
+    and vectorized native kernels need not choose the same zero sign).
+    Near-unit coefficients keep their existing strict endpoint prefilter.
+
+    Return False only when no write was needed. True means the caller
+    must consume the resulting tile; it does not imply that the rounded
+    value of every active lane changed. No persistent scratch or FP64.
     """
     if decay == 0.0:
         shadow.copy_(source)
-        return
-    # If the major coefficient rounds to FP32 one, the native opposite-
-    # sign path can miss even a normal one-ulp update. Use the symmetric
-    # EC-147 exponent prefilter before exact rounding; all other decays
-    # use the exact local-grid or radix paths below.
-    # Compare the actual host major coefficient with the FP32 midpoint.
-    # For a small decay, binary64 subtraction 1-decay itself may round
-    # to that midpoint just above the exact smaller-coefficient limit.
+        return True
+    # If the major coefficient rounds to FP32 one, retain the symmetric
+    # EC-147/151 endpoint prefilter and exact exceptional rounding.
     if max(decay, 1.0 - decay) >= 1.0 - _EMA_UNIT_COEFFICIENT_LIMIT:
         _blend_near_endpoint_ema_(shadow, source, decay)
-        return
+        return True
+
+    # Inspect stored bits before doing any floating arithmetic. In
+    # particular, equality must not confuse subnormal values with zero
+    # on an FTZ backend. A pair of +0 values is a native +0; pairs with
+    # any -0 and no nonzero magnitude, and all NaN/Inf pairs, must keep
+    # the native convention rather than an integer approximation.
+    abits, bbits = shadow.view(torch.int32), source.view(torch.int32)
+    finite = ((abits & 0x7fffffff) < 0x7f800000) & (
+        (bbits & 0x7fffffff) < 0x7f800000)
+    combined = abits | bbits
+    nonzero = (combined & 0x7fffffff) != 0
+    different = abits != bbits
+    exceptional = ~finite | (~nonzero & (combined != 0))
+    del combined
+
+    # Read both decisions together (one host transfer on CUDA). This
+    # avoids all interpolation, compaction and copies for an equal
+    # finite tile, including positive-zero initialized parameters.
+    changed, has_exception = torch.stack(
+        (different.any(), exceptional.any())).tolist()
+    if not changed and not has_exception:
+        return False
+
     if decay <= 0.5:
         near, far, fraction = source, shadow, decay
+        near_bits, far_bits = bbits, abits
     else:
         near, far, fraction = shadow, source, 1.0 - decay
-    same_sign = torch.signbit(shadow) == torch.signbit(source)
-    finite = torch.isfinite(shadow) & torch.isfinite(source)
-    use_delta = same_sign & finite
-    interpolated = torch.lerp(near, far, fraction)
-    weighted_shadow = shadow.mul(decay)
-    direct = weighted_shadow.add(source, alpha=1.0 - decay)
-    result = torch.where(use_delta, interpolated, direct)
-    # Use stored bit identities rather than floating equality, which
-    # can mistake nonzero subnormals for zero on an FTZ backend. Keep
-    # the native signed-zero convention for pairs of exact zeros.
-    abits, bbits, rbits = (x.view(torch.int32) for x in (shadow, source, result))
-    near_bits, far_bits = ((bbits, abits) if decay <= 0.5 else (abits, bbits))
-    nonzero = ((abits | bbits) & 0x7fffffff) != 0
-    changed = (rbits != abits) | (rbits != bbits)
+        near_bits, far_bits = abits, bbits
+    same_sign = (abits ^ bbits) >= 0
+
+    if has_exception:
+        # Keep the original vectorized operations on the original shape
+        # for exceptional lanes only. Gathering those lanes into another
+        # layout can change the native lerp/FMA signed-zero convention.
+        # Select the native result by bits so even identical subnormals
+        # in the same tile retain their original exact representation.
+        interpolated = torch.lerp(near, far, fraction)
+        weighted_shadow = shadow.mul(decay)
+        direct = weighted_shadow.add(source, alpha=1.0 - decay)
+        native = torch.where(same_sign & finite, interpolated, direct)
+        rbits = torch.where(exceptional, native.view(torch.int32), abits)
+        del interpolated, weighted_shadow, direct, native
+        result = rbits.view(torch.float32)
+    else:
+        # All active finite lanes will be overwritten by one of the
+        # exact integer paths. Do not compute an unused native blend.
+        result = shadow.clone()
+        rbits = result.view(torch.int32)
+
+    # Equal finite nonzero endpoints are already exact in result.
+    # The three mutually exclusive local masks and the wide fallback
+    # cover every other finite nonzero pair, including one zero endpoint.
+    active = finite & nonzero & different
+    del finite, nonzero, different, exceptional
     same_binade = ((near_bits ^ far_bits) & 0x7f800000) == 0
-    lattice = use_delta & same_binade & nonzero
-    # Preserve the native convention for pairs of exact zeros. Constant
-    # nonzero states need no work unless the native result changed their
-    # bits (e.g. an implementation flushing a subnormal).
-    _repair_ema_lattice(near_bits, far_bits, rbits,
-                        lattice & changed, fraction)
-    # All finite same-sign cross-binade rows need a single rounding,
-    # not just native results within one stored step of the near end.
-    # Stored exponent zero shares its physical grid with exponent one.
-    cross_binade = use_delta & ~same_binade & nonzero
+    lattice = same_sign & same_binade & active
+    _repair_ema_lattice(near_bits, far_bits, rbits, lattice, fraction)
+    cross_binade = same_sign & ~same_binade & active
     ne = ((near_bits >> 23) & 255).clamp_min(1)
     fe = ((far_bits >> 23) & 255).clamp_min(1)
-    cross_local = cross_binade & ((ne - fe).abs() <= _EMA_CROSS_LATTICE_SPAN)
+    gap = (ne - fe).abs()
+    cross_local = cross_binade & (gap <= _EMA_CROSS_LATTICE_SPAN)
     _repair_ema_lattice(near_bits, far_bits, rbits, cross_local, fraction,
                         cross=True)
-    # Complete the opposite-sign domain, not only the old cancellation
-    # and tiny-result bands. Local magnitude addition is safe up to an
-    # eight-binade span; any finer cancellation is resolved inside the
-    # local work block. Wider rows share the bounded exact radix path.
-    opposite = ~same_sign & finite & nonzero
-    opposite_local = opposite & ((ne - fe).abs() <= _EMA_OPPOSITE_LATTICE_SPAN)
+    opposite = ~same_sign & active
+    opposite_local = opposite & (gap <= _EMA_OPPOSITE_LATTICE_SPAN)
     _repair_ema_opposite_lattice(near_bits, far_bits, rbits,
                                  opposite_local, fraction)
     _repair_ema_candidates(shadow, source, result,
                            (cross_binade & ~cross_local)
                            | (opposite & ~opposite_local), decay)
     shadow.copy_(result)
+    return True
 
 
 # Bound classification, candidate indices, native intermediates and
@@ -694,7 +721,7 @@ def _ema_state_tiles(shadow, source):
 
 @torch.no_grad()
 def _blend_weight_ema_(shadow: torch.Tensor, source: torch.Tensor,
-                       decay: float) -> None:
+                       decay: float) -> bool:
     """Blend independent, equal-shaped state tensors in bounded tiles.
 
     The owned shadow is FP32; raw may be on another device or have a
@@ -702,20 +729,26 @@ def _blend_weight_ema_(shadow: torch.Tensor, source: torch.Tensor,
     (as before), but now operates on only the current tile. Every lane
     uses the existing coefficient, finite/nonfinite and rounding
     kernels, with no cross-tile reduction or change to the state layout.
+    Return whether any tile required writeback; every tile is visited.
     """
     if shadow.shape != source.shape:
         raise ValueError("Weight EMA requires equal-shaped state tensors")
     if decay == 0.0:
         shadow.copy_(source)
-        return
+        return True
     if shadow.numel() == 0:
-        return
+        return False
+    wrote = False
     for target, raw in _ema_state_tiles(shadow, source):
         converted = raw.to(device=target.device, dtype=torch.float32)
-        _blend_weight_ema_tile_(target, converted, decay)
+        # Never short-circuit: a preceding active tile must not skip a
+        # later tile in the same legal large state.
+        if _blend_weight_ema_tile_(target, converted, decay):
+            wrote = True
         # Do not retain the previous conversion while allocating the
         # next one (notably for cross-device or non-FP32 raw states).
         del converted
+    return wrote
 
 
 # Batch small independent FP32 states to amortize launch/compaction
@@ -743,7 +776,10 @@ def _blend_ema_pack_(pairs, decay):
     shadow_pack = torch.cat([shadow.reshape(-1) for shadow, _ in pairs])
     source_pack = torch.cat([source.reshape(-1) for _, source in pairs]).to(
         device=shadow_pack.device, dtype=torch.float32)
-    _blend_weight_ema_(shadow_pack, source_pack, decay)
+    # A completely inert pack already matches the owned shadows.
+    # Do not write the packed copy back or bump their version counters.
+    if not _blend_weight_ema_(shadow_pack, source_pack, decay):
+        return
     sizes = [shadow.numel() for shadow, _ in pairs]
     for (shadow, _), updated in zip(pairs, shadow_pack.split(sizes)):
         shadow.copy_(updated.reshape(shadow.shape))

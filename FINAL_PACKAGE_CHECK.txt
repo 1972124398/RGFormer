@@ -1,12 +1,12 @@
-RGFormer v4.1.156 / EC-156 · 施工交付记录
+RGFormer v4.1.157 / EC-157 · 施工交付记录
 
-输入包：041-554dd64e-d918-4ae9-ae9f-acd97f4201c4-RGFormer_Construction_155_v4.1.155.zip
-输入 SHA256：8b910f68fc1b90803a7425269829130df8d1e9583b370a93db39ced252365120
-输入 Git HEAD：8707f3abffeb1a0cdbe5f378a78d10911391db7b
-本轮：EC-156 · Weight EMA 大状态全链路有界分块
-EC-156 将 Weight EMA 的分类掩码、候选索引、原生浮点中间量及跨设备/异精度 raw 转换纳入独立的 262144 元素外层工作块；原同指数/局部跨指数/精确 radix 工作块保持不变。连续状态使用一维视图分片，非连续状态沿逻辑维递归 narrow，不复制完整状态、不替换 shadow 存储。有限输入仍按实际 binary64 decay 和存储 FP32 端点执行原精确舍入，保留非有限传播、符号零、warmup、更新频率、整数 buffer、pack 和独立快照语义。默认网络 33642375 参数，没有单个状态超过外层上限，因此不声称默认容量提速。实际合法扩宽构造 decoder.ffn.hidden_dim=2048 含18个524288元素状态，共9437184元素；真实首层 gate.weight 的单次外层工作范围524288→262144（两个块），合成 raw 扰动下与原未分块数值内核逐位一致。新增2项 CPU 功能测试，直接相关39项全部通过（8.891秒），含实际默认 EMA 多阶段冻结/解冻。目标 Windows/CUDA、跨设备传输、FTZ、分块同步与实际峰值/吞吐、真实工业训练和全部累计待验统一完成。
-Linux CPU / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU线程2；39项直接相关回归全部通过。
-VERSION / rgformer.__version__ 均为4.1.156。
-未重跑全量 test_core、完整 CLI、真实工业训练、目标 Windows/CUDA BF16 或实际性能验收。
+输入包：042-e96e3295-d45a-40cf-8b1b-56a667ebd5d2-RGFormer_Construction_156_v4.1.156.zip
+输入 SHA256：006ea22827fcdfdea6b4bab7f4dad6614bf9f15fcec8ed52c47f83555ef30873
+输入 Git HEAD：10ba18701083fd44119f9cbd4904477f2d58bf2f
+本轮：EC-157 · Weight EMA 有限恒值免写回与精确归约前置分流
+EC-157 将正常系数 Weight EMA 的 FP32 存储位模式判定前置：完全相同的有限非零端点及 +0/+0 工作块直接返回，不构造浮点插值、不压缩整数候选、不写回；有限不同且至少一端非零的行直接走原同指数、跨指数、异号局部及精确 radix 内核。只有存在 NaN/Inf 或含 -0 的零对时才保留原完整工作块形状的原生 lerp/乘加，按位选取例外值，避免改变标量/向量化后端的符号零行为。独立大状态依然逐 tile 遍历，完全恒值的多状态 pack 不回写 owned shadow；冻结但 raw 与 shadow 不同的行继续按真实全局调度更新，不按 requires_grad 跳过。极端主系数、decay=0、warmup、非浮点 buffer、既有精确算术及外层262144元素工作块不变。新增2项功能测试，41项直接相关 CPU 回归全部通过（10.269秒），含真实 RGFormer 默认 EMA 多阶段冻结/解冻。同一262144元素合成权重块 CPU 配对中位耗时（ms，旧→新）：恒值 8.345→1.899，全部近距离扰动 21.277→17.314，每8行1行扰动 8.601→7.970；三组新旧位模式一致。仅为局部合成 CPU 输入，不代表整网、CUDA 或真实学习收益。目标设备前置判定的额外同步、例外比例、跨设备打包与默认容量资源/真实工业训练统一待验。
+Linux CPU / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU线程2；41项直接相关回归全部通过。
+VERSION / rgformer.__version__ 均为4.1.157。
+未重跑全量 test_core、完整 CLI、真实工业训练、目标 Windows/CUDA BF16 或实际整网性能验收。TensorBoard、plyfile 未安装。
 全部原有效待验及 v4.1.111 历史学习证据保留。
 详细实测、修复与边界见 CONSTRUCTION_REPORT.md、DEFERRED_VALIDATION.md。
