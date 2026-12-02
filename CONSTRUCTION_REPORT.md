@@ -1,6 +1,50 @@
-# RGFormer 施工证据 · v4.1.176 / EC-176
+# RGFormer 施工证据 · v4.1.177 / EC-177
 
-本文件记录现行施工证据及关键历史实测。EC-175 及更早记录保留；历史策略以各轮当时实现为准。
+本文件记录现行施工证据及关键历史实测。EC-176 及更早记录保留；历史策略以各轮当时实现为准。
+
+## EC-177 · GC 已屏蔽描述符共享与逐边消息工作区复用
+
+**状态：** 生产实现完成，定向 CPU 功能回归通过。输入基线 v4.1.176 / Git `9d87ddc98d53782b462f521dccd4024993d75faa`，输入 ZIP SHA256 `58590ca590894f466debc302acf3c3c62192d940fdddb51dd16719c0f3f2e116`。本轮自主选题：GC 的真实逐邻边消息高频路径中已知重复分配及无必要的自有工作区复制；不是已证实的真实工业学习缺陷。
+
+### 生产实现
+
+依据 DESIGN §3.2 / §3.5 / §8.3 / §9.2，EC-177 将 GC 的真实邻域逐尺度、逐块已屏蔽 FP32 五通道描述符直接共享给独立 kernel 与 position MLP 首层，不再各自重复生成 input masked copy；只有明确的 Neighborhood 生产入口启用该私有提示，隐藏及最终 affine 屏蔽保持。对本次减法、addcmul 消息及 radial×sigmoid 权重乘积的连续自有结果原位屏蔽，非连续结果保留原 out-of-place mask 和布局；不修改任何操作数、源特征/坐标、缓存描述符或 learned module 的直接输出。保留全邻域、各组独立动态权重、EPS 归一化、可选无权均值、FP32 数值补偿、原生 autocast、Dropout、checkpoint、RNG、完整梯度和 CGC 原路径。无参数、配置、缓存预算、持久状态、数据/权重 schema 改动。共享 live 描述符的上游几何梯度累加顺序可能有末位差异。两个新增专项及直接相关16项 CPU 回归全部通过（12项1.581秒、4项17.373秒，0失败/错误/跳过）；目标 Windows/CUDA BF16、真实整网资源、真实数据和全部历史有效待验集中完成。
+
+- `rgformer/convolution.py`：`GeometryConvolution._aggregate_chunk` 的 `eta` 直接来自 `Neighborhood.iter_message_geometry`；每次流式构造和原缓存对象均由 `observation_descriptor` 按当前 scale mask 完成最终五通道屏蔽。`_ScaleMessages.message` 私有 `_eta_masked` 默认关闭，仅这一明确生产调用置 True；复用现有 MLP `_input_masked` 入口，kernel 与 position 首层读取同一个实际对象。两套权重仍独立，隐藏及最终 affine 屏蔽和激活/Dropout 不变。动态权重几何投影本来直接读取 eta，不改公式。CGC 无 mask 路径保持。
+- `_mask_owned_edges` 仅用于本次新建的 `neighbor-center`、`torch.addcmul` 和 `radial*learned_gate_sigmoid` 三类算术结果。若连续，则 `masked_fill_` 直接作用于自有结果；否则保留原 `masked_fill` 输出布局。三个原屏蔽节点仍存在，尤其在乘法、归一化和可选无权均值之前，未以“理论应为零”代替实际屏蔽。不在源操作数、缓存、任何 Linear/activation 的直接输出或视图上原位修改。不用 detach、no_grad 或 out= 避开 live 梯度；保持原生 autograd 与 forward AD 局部语义。
+- 每个 B×Q×K 的 FP32 描述符为20 B/边，两套首层输入的重复副本共40 B/边必然不再显式物化。若三个自有算术结果均连续，另可避免 G×(2d+1)×4 B/边的 masked copy（G为组数，d为组内 bottleneck）。例如正式 stem d=32、G=1、B=1、Q=256、K=64 时，描述符副本655360 B，三个自有结果副本条件上限4259840 B，合计4915200 B（4.6875 MiB）。这是一个尺度、一个块的显式分配形状推导，不是实际 allocator 峰值、端到端速度或 GPU 实测；非连续结果不计为节省。共享 descriptor 可能延长同一 backing storage 的持有时间，live 几何累加顺序可能改变末位；后端 cast/工作区另行实测。
+
+### 实际功能证据
+
+- `tests.geometry_convolution.TestConvolutions.test_gc_owned_edge_mask_arithmetic_and_derivatives`：真实三类算术、连续/转置非连续结果 storage identity、原 stride 与值、源不修改、一二阶 VJP、forward dual primal/tangent 对照。
+- `test_gc_shared_masked_descriptor_real_forward_backward`：真实多尺度 grouped GC、不同 K/短尾、真实 kernel/position 首层 pre-hook 对象身份、原静态缓存对象重读、live 坐标不缓存、NaN padding、全空 bank、独立学习参数、零/多隐藏层、FP32/CPU BF16、Dropout、冻结及 chunk checkpoint。原 EC-176 mask/copy 路径作为对照，输出、特征及全部参与的参数梯度、RNG 零容差一致；live 坐标 VJP 使用 rtol=2e-5 / atol=2e-7 的明确容差。无非有限梯度。
+- 直接相关的12项 GC/CGC 定向测试与4项实际 Encoder/GC/GRC checkpoint、缓存回归分两组通过，分别1.581秒、17.373秒，共16项，0失败/错误/跳过；两项新增测试在该统计中只计一次。新增专项单独预跑2项1.309秒通过。
+- 环境：Linux CPU，Python 3.13.5，PyTorch CPU/BF16 autocast 实际执行，OMP/MKL threads=1。解释器启动有无关 spreadsheet runtime warning，unittest 退出0；已有 torch.jit deprecation warning 不影响执行。目标 Windows/Python3.11/CUDA BF16 未执行，本轮没有重新执行完整 test_core 或实际真实数据训练。
+
+实际执行的 unittest 范围（分为前12项、后4项）：
+
+```text
+tests.geometry_convolution.TestConvolutions.test_fused_message_residual_reaches_real_gc_cgc_and_gradients
+tests.geometry_convolution.TestConvolutions.test_dynamic_affine_residual_reaches_real_gc_and_cgc
+tests.geometry_convolution.TestConvolutions.test_gc_rejected_edge_hidden_and_message_gradients
+tests.geometry_convolution.TestConvolutions.test_gc_padding_anchor_does_not_read_safe_index_feature
+tests.geometry_convolution.TestConvolutions.test_gc_forward_backward_direct
+tests.geometry_convolution.TestConvolutions.test_gc_unweighted_mean_retains_signed_message_tail
+tests.geometry_convolution.TestConvolutions.test_finite_large_gc_normalized_and_optional_mean
+tests.geometry_convolution.TestConvolutions.test_shared_groups_and_chunks
+tests.geometry_convolution.TestConvolutions.test_empty_neighborhood_and_invalid_padding
+tests.geometry_convolution.TestConvolutions.test_cpu_bf16
+tests.geometry_convolution.TestConvolutions.test_gc_owned_edge_mask_arithmetic_and_derivatives
+tests.geometry_convolution.TestConvolutions.test_gc_shared_masked_descriptor_real_forward_backward
+tests.observation_encoder.TestObservationHierarchy.test_static_message_geometry_reuse_real_encoder_gradients
+tests.observation_encoder.TestObservationHierarchy.test_gc_residual_chunk_checkpoint_matches_whole_residual
+tests.observation_encoder.TestObservationHierarchy.test_grc_static_chunk_replay_matches_residual_checkpoints
+tests.observation_encoder.TestObservationHierarchy.test_grc_chunk_checkpoint_single_chunk_and_live_geometry_fallback
+```
+
+### 边界及累计待验
+
+目标设备真实 contiguous/strided 分流、FP32/FTZ、native autocast 与 mask backward、实际 checkpoint 保存/重放、不同 B/G/K/d 和默认容量的 allocator 峰值及吞吐统一验证；未承诺目标设备加速或学习改善。全部 EC-01 至 EC-176 有效待验保留，正式配置、设计、数据、权重文件契约及 Git 历史延续。
 
 ## EC-176 · 空间 Attention 最终偏置屏蔽与 SDPA 原生布局直接构造
 

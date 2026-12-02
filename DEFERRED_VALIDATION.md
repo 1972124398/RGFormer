@@ -1064,3 +1064,9 @@ py -3.11 diagnose.py infer --checkpoint model.pt --input scan.txt --timeout-seco
 - [ ] 目标 Windows/Python3.11/CUDA BF16：执行 `tests.observation_encoder.TestSpatialAttention.test_spatial_sdpa_mask_owned_layout_and_derivatives` 和 `test_spatial_bias_final_mask_deferral_real_attention` 的实际设备等价场景及既有 Attention/Encoder/Structure/Decoder 多板正式训练回归。核查空 bank/dummy key、NaN/Inf padding、零/多隐藏层、单 head/query/key、FP32/BF16 cast 与真实边/unsafe key 的位模式、unit key stride、实际 SDPA dispatcher、静态/可微坐标 VJP、冻结、两类非重入 checkpoint、RNG 与推理；若实际使用 forward AD，核查 primal/tangent。内部 deferred MLP hook 看到 raw affine，不将其误作已屏蔽最终 mask。
 - [ ] 正式默认 Fine B=1 Q=128 K=1024 H=4 及合法其他批量/宽度/分块和 Decoder 真实读路径：实测 native contiguous dtype copy、两次原位 mask、后端临时工作区、allocator 峰值、重算代价及实际整网吞吐。显式避免的 FP32 2 MiB / BF16 3 MiB 局部分配不代表 CUDA 峰值降低或性能改善，不得强制更改 SDPA 后端以获得特定结果。
 - [ ] EC-01 至 EC-175 全部原有效待验（完整 test_core/整模块/CLI、真实 TensorBoard/第三方 PLY、目标 Windows/CUDA、真实数据、正常 EOS、P5 与默认容量）继续按 README §7 / DESIGN §11.2 最后统一完成，无需本轮用户分散验收。
+
+## EC-177 · GC 已屏蔽描述符共享与逐边消息工作区复用
+
+- [ ] 目标 Windows/Python3.11/CUDA BF16：执行 `tests.geometry_convolution.TestConvolutions.test_gc_owned_edge_mask_arithmetic_and_derivatives` 和 `test_gc_shared_masked_descriptor_real_forward_backward` 的实际设备等价场景，并执行 GC/CGC、Encoder/GRC 的直接相关回归。核查连续及非连续结果 storage/stride、FP32/FTZ、屏蔽后真实边、组维和多尺度、真实 kernel/position 首层输入身份、未修改 descriptor/cache/源操作数、空 bank/NaN padding、极宽有限值、冻结、真实坐标及参数 VJP、checkpoint/RNG；若实际使用 forward AD，核查三种局部算术 primal/tangent。CPU16项通过不替代目标验收。
+- [ ] 正式 stem 及 Fine/Coarse 的不同 B/G/Q/K/d：实测三种自有结果 contiguous 比例、descriptor 共用后的 autograd 保存和生命周期、native autocast dtype 转换、allocator 峰值、重放代价及整网吞吐。单尺度单块按形状避免的40 B/边与条件上的 G×(2d+1)×4 B/边重复分配不等于实测显存降低或加速，不改变缓存预算。
+- [ ] EC-01 至 EC-176 的全部历史有效待验（完整 test_core、整模块/CLI、真实 TensorBoard、第三方 PLY、目标 Windows/CUDA、真实工业数据、正常 EOS、P5 与默认容量）继续按 README §7 / DESIGN §11.2 最后统一验收，无需本轮分散用户验收。

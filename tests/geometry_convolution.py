@@ -5,6 +5,7 @@ they are independent of production dynamic first-layer decomposition
 and chunked geometry statistics, not alternative production backends.
 """
 from copy import deepcopy
+from contextlib import ExitStack
 import math
 import random
 import unittest
@@ -19,7 +20,7 @@ from rgformer.components import (ChannelAttention, masked_softmax, masked_mean,
                                  learned_gate_sigmoid, GroupResidualGate, learned_silu,
                                  learned_gelu, learned_tanh, fp32_softmax, SwiGLU, MLP)
 from rgformer.convolution import (GeometryConvolution, ContinuousGeometryConvolution,
-                                  DynamicEdgeMLP, _sum_edge_affine,
+                                  DynamicEdgeMLP, _sum_edge_affine, _mask_owned_edges,
                                   _normalize_gc_weights, _weighted_message_sum)
 from rgformer.neighborhood import Neighborhood, ContinuousGeometry, _scale_statistics
 from rgformer.geometry import spatial_norm
@@ -1248,6 +1249,173 @@ class TestNeighborhood(unittest.TestCase):
 
 
 class TestConvolutions(unittest.TestCase):
+    def test_gc_owned_edge_mask_arithmetic_and_derivatives(self):
+        # Test the exact three freshly allocated arithmetic results used
+        # by GC. Preserve the original contiguous fallback on strided
+        # results and never mutate an input or an operand saved by backward.
+        torch.manual_seed(177)
+        invalid = torch.tensor([[False, True, False], [True, False, True]])
+        for op in (lambda a, b: a-b,
+                   lambda a, b: torch.addcmul(a, a, b),
+                   lambda a, b: a*b):
+            for strided in (False, True):
+                with self.subTest(op=op, strided=strided):
+                    a = torch.randn(2, 3, 4)
+                    b = torch.randn_like(a)
+                    if strided:
+                        a = a.transpose(0, 1).contiguous().transpose(0, 1)
+                        b = b.transpose(0, 1).contiguous().transpose(0, 1)
+                    a.requires_grad_()
+                    b.requires_grad_()
+                    raw = op(a, b)
+                    self.assertEqual(raw.is_contiguous(), not strided)
+                    before_a, before_b = a.detach().clone(), b.detach().clone()
+                    expected = op(a, b).masked_fill(invalid[..., None], 0)
+                    ptr = raw.untyped_storage().data_ptr()
+                    actual = _mask_owned_edges(raw, invalid[..., None])
+                    self.assertEqual(actual.untyped_storage().data_ptr() == ptr,
+                                     not strided)
+                    self.assertEqual(actual.stride(), expected.stride())
+                    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+                    upstream = torch.randn_like(actual)
+                    actual_g = torch.autograd.grad(actual, (a, b), upstream,
+                                                  create_graph=True)
+                    expected_g = torch.autograd.grad(expected, (a, b), upstream,
+                                                    create_graph=True)
+                    for x, y in zip(actual_g, expected_g):
+                        torch.testing.assert_close(x, y, rtol=0, atol=0)
+                    if actual_g[0].requires_grad:
+                        ga = torch.autograd.grad(actual_g[0].sum(), (a, b),
+                                                 allow_unused=True)
+                        ge = torch.autograd.grad(expected_g[0].sum(), (a, b),
+                                                 allow_unused=True)
+                        for x, y in zip(ga, ge):
+                            torch.testing.assert_close(x, y, rtol=0, atol=0)
+                    torch.testing.assert_close(a, before_a, rtol=0, atol=0)
+                    torch.testing.assert_close(b, before_b, rtol=0, atol=0)
+                    with torch.autograd.forward_ad.dual_level():
+                        da = torch.autograd.forward_ad.make_dual(a.detach(),
+                                                                 torch.ones_like(a))
+                        db = torch.autograd.forward_ad.make_dual(b.detach(),
+                                                                 -torch.ones_like(b))
+                        dual = _mask_owned_edges(op(da, db), invalid[..., None])
+                        ref = op(da, db).masked_fill(invalid[..., None], 0)
+                        for x, y in zip(torch.autograd.forward_ad.unpack_dual(dual),
+                                        torch.autograd.forward_ad.unpack_dual(ref)):
+                            torch.testing.assert_close(x, y, rtol=0, atol=0)
+
+    def test_gc_shared_masked_descriptor_real_forward_backward(self):
+        # Run the actual multiscale grouped GC against EC-176's mask/copy
+        # path. The reference keeps every old allocation but uses the same
+        # learned tensors, geometry, chunk partition, and random stream.
+        legacy_forward = MLP.forward
+        def old_forward(module, x, *, valid=None, _input_masked=False,
+                        _defer_final_mask=False):
+            return legacy_forward(module, x, valid=valid,
+                                  _defer_final_mask=_defer_final_mask)
+
+        for bf16, live, replay, frozen in (
+                (False, False, False, False), (True, False, True, False),
+                (False, True, True, False), (True, True, False, True)):
+            with self.subTest(bf16=bf16, live=live, replay=replay, frozen=frozen):
+                torch.manual_seed(178)
+                config = gc_config(dropout=.15, use_eigenvalues=False,
+                                   kernel_hidden_dims=[5, 4],
+                                   position_hidden_dims=[], include_unweighted_mean=True)
+                model = GeometryConvolution(4, 6, [2, 6], config).train()
+                if frozen:
+                    model.requires_grad_(False)
+                baseline = deepcopy(model)
+                src, sm, dst, dm, ids = example()
+                # Include a completely empty bank and a padded query.
+                sm[1] = False
+                dm[1] = False
+                src[~sm] = float("nan")
+                dst[~dm] = float("nan")
+                x = torch.randn(2, 3, 4, 6).transpose(-1, -2)
+                x.masked_fill_(~sm[:, None, :, None], float("nan"))
+                upstream = torch.randn(2, 3, 4, 6)
+
+                def evaluate(module, legacy):
+                    a = src.clone().requires_grad_(live)
+                    b = dst.clone().requires_grad_(live)
+                    features = x.clone().requires_grad_()
+                    g = Neighborhood(a, sm, b, dm, ids, max_neighbors=6,
+                                     query_chunk=2, cache_static_messages=not live)
+                    yielded, kernel, position = [], [], []
+                    orig_iter = g.iter_message_geometry
+
+                    def traced(*args):
+                        for eta, radial in orig_iter(*args):
+                            yielded.append(eta)
+                            yield eta, radial
+
+                    def capture(target):
+                        def hook(_module, args):
+                            target.append(args[0])
+                        return hook
+
+                    handles = []
+                    with ExitStack() as stack:
+                        if legacy:
+                            stack.enter_context(patch.object(MLP, "forward", old_forward))
+                            stack.enter_context(patch(
+                                "rgformer.convolution._mask_owned_edges",
+                                lambda value, invalid: value.masked_fill(invalid, 0)))
+                        else:
+                            stack.enter_context(patch.object(g, "iter_message_geometry", traced))
+                            for scale in module.scales:
+                                handles.append(scale.kernel.first.register_forward_pre_hook(
+                                    capture(kernel)))
+                                handles.append(scale.position.first.register_forward_pre_hook(
+                                    capture(position)))
+                        torch.manual_seed(179)
+                        with torch.autocast("cpu", dtype=torch.bfloat16, enabled=bf16):
+                            out = module(features, g, message_chunk=3,
+                                         checkpoint_chunks=replay)
+                        state_fwd = torch.get_rng_state().clone()
+                        for handle in handles:
+                            handle.remove()
+                        if not legacy:
+                            self.assertEqual(len(yielded), 4)
+                            self.assertEqual(len(kernel), len(yielded))
+                            self.assertEqual(len(position), len(yielded))
+                            for eta, k_input, p_input in zip(yielded, kernel, position):
+                                self.assertIs(k_input, eta)
+                                self.assertIs(p_input, eta)
+                            if not live:
+                                self.assertEqual(len(g._message_geometry), 4)
+                                # A second traversal must return the same
+                                # immutable descriptor, not a modified copy.
+                                prepared = module.prepare(g, 3)
+                                for eta, expected in zip(
+                                        (eta for start in (0, 3)
+                                         for eta, _ in orig_iter(prepared, start,
+                                                               min(start+3, 4), 6)),
+                                        yielded):
+                                    self.assertIs(eta, expected)
+                            else:
+                                self.assertEqual(len(g._message_geometry), 0)
+                        inputs = (features,) + ((a, b) if live else ())
+                        inputs += tuple(t for t in module.parameters() if t.requires_grad)
+                        grads = torch.autograd.grad(out, inputs, upstream.to(out.dtype))
+                        state_bwd = torch.get_rng_state().clone()
+                    return out, grads, state_fwd, state_bwd
+
+                actual = evaluate(model, False)
+                expected = evaluate(baseline, True)
+                torch.testing.assert_close(actual[0], expected[0], rtol=0, atol=0)
+                self.assertEqual(actual[0][:, :, 3].count_nonzero().item(), 0)
+                self.assertEqual(actual[0][1].count_nonzero().item(), 0)
+                for i, (grad, ref) in enumerate(zip(actual[1], expected[1])):
+                    self.assertTrue(torch.isfinite(grad).all())
+                    # Sharing live masked descriptor inputs may change
+                    # accumulation association at its upstream geometry.
+                    tol = dict(rtol=2e-5, atol=2e-7) if live and i in (1, 2) else dict(rtol=0, atol=0)
+                    torch.testing.assert_close(grad, ref, **tol)
+                torch.testing.assert_close(actual[2], expected[2], rtol=0, atol=0)
+                torch.testing.assert_close(actual[3], expected[3], rtol=0, atol=0)
+
     def test_fused_message_residual_reaches_real_gc_cgc_and_gradients(self):
         """Native FP32 multiply-add preserves a real learned message tail.
 

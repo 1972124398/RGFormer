@@ -146,6 +146,20 @@ class DynamicEdgeMLP(nn.Module):
         return self.mlp.after_first(first_value, valid=valid).squeeze(-1)
 
 
+def _mask_owned_edges(value: torch.Tensor, invalid: torch.Tensor) -> torch.Tensor:
+    """Mask a freshly allocated arithmetic result before its first consumer.
+
+    Subtraction, addcmul and multiplication do not save their *output*
+    for backward. When contiguous, reuse that owned allocation and keep
+    the native masked_fill VJP (and forward tangent). A strided result
+    retains the old out-of-place mask and its layout. Never pass a view,
+    a cached descriptor, or the result of an arbitrary learned module.
+    """
+    if value.is_contiguous():
+        return value.masked_fill_(invalid, 0)
+    return value.masked_fill(invalid, 0)
+
+
 class _ScaleMessages(nn.Module):
     def __init__(self, dim, cfg, weight_hidden_dims):
         super().__init__()
@@ -154,12 +168,17 @@ class _ScaleMessages(nn.Module):
         self.position = MLP(5, cfg["position_hidden_dims"], dim, **options)
         self.weight = DynamicEdgeMLP(dim, weight_hidden_dims, **options)
 
-    def message(self, center, neighbor, eta, *, valid=None):
+    def message(self, center, neighbor, eta, *, valid=None, _eta_masked=False):
         # Spatial kernel and position branch are shared across groups;
         # keep the group dimension out of these learned edge MLPs.
         # GC's valid mask is [B,Q,K]; continuous CGC has no ignored pairs.
-        raw_kernel = self.kernel(eta, valid=valid)
-        position = self.position(eta, valid=valid)
+        # The production Neighborhood yields a descriptor already masked
+        # with this exact scale's real-edge mask, including its live VJP.
+        # Share it across the independent first affines instead of making
+        # two identical five-channel copies. Other callers retain MLP's
+        # defensive input mask; hidden and final masks are NEVER skipped.
+        raw_kernel = self.kernel(eta, valid=valid, _input_masked=_eta_masked)
+        position = self.position(eta, valid=valid, _input_masked=_eta_masked)
         with fp32(eta):
             kernel = fp32_geometry_tanh(raw_kernel)[:, None]
             difference = neighbor.float() - center.float()[..., None, :]
@@ -168,7 +187,7 @@ class _ScaleMessages(nn.Module):
                 # differences immediately, before multiplying by the learned
                 # kernel. A rejected neighbor or safe-index placeholder
                 # can have a very different real feature from the anchor.
-                difference = difference.masked_fill(~valid[:, None, ..., None], 0)
+                difference = _mask_owned_edges(difference, ~valid[:, None, ..., None])
             # Preserve the residual of k*(v_j-v_i)+p when the product
             # nearly cancels the learned position term. Native addcmul
             # permits a fused FP32 multiply-add instead of rounding and
@@ -505,7 +524,8 @@ class GeometryConvolution(nn.Module):
                 scale_geometry, self.scales, prepared.scales, projected):
             length = static.mask.shape[-1]
             mask = static.mask[:, start:end]
-            m = scale.message(center, neighbor[..., :length, :], eta, valid=mask)
+            m = scale.message(center, neighbor[..., :length, :], eta,
+                              valid=mask, _eta_masked=True)
             left = gather_tokens(left_bank, center_idx)[..., None, :]
             right = gather_tokens(right_bank, indices[..., :length])
             logits = scale.weight.from_projections(left, right, eta, valid=mask[:, None])
@@ -513,9 +533,14 @@ class GeometryConvolution(nn.Module):
                 valid_edge = mask[:, None]
                 # Invalid values do not enter any reduction; in particular
                 # the empty case has a finite denominator EPS.
-                m = m.masked_fill(~valid_edge[..., None], 0)
-                w = (radial[:, None] *
-                     learned_gate_sigmoid(logits.float())).masked_fill(~valid_edge, 0)
+                # The message is the fresh addcmul result, and the
+                # weight product also owns its storage. Keep both explicit
+                # isolation steps before either normalized or unweighted
+                # reduction; do not modify any operand saved by autograd.
+                m = _mask_owned_edges(m, ~valid_edge[..., None])
+                w = _mask_owned_edges(
+                    radial[:, None] * learned_gate_sigmoid(logits.float()),
+                    ~valid_edge)
                 # Normalize before multiplying/reducing messages:
                 # an unnormalized weighted numerator can overflow even
                 # when the specified normalized aggregate is finite.

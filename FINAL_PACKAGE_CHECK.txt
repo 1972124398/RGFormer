@@ -1,9 +1,9 @@
-RGFormer v4.1.176 / EC-176 · 本轮施工交付记录
+RGFormer v4.1.177 / EC-177 · 本轮施工交付记录
 
-输入包：061-57fe4f31-bd6e-4f2b-a6bc-fc320c80d3ad-RGFormer_Construction_175_v4.1.175.zip
-输入 SHA256：209c4edc7b5334eb2ee3b9197408f21ba60f43e257229a1679c1146bbb3f9ee8
-输入 Git HEAD：591a18d41e6ad9990cd9240a022ca7af0954ae08
-本轮：EC-176 · 空间 Attention 最终偏置屏蔽与 SDPA 原生布局直接构造
-依据 DESIGN §3.3 / §3.5 / §4.4 / §8.3 / §9.2，EC-176 将空间偏置 MLP 的最后一次 affine 无效边屏蔽延后到紧接的 SDPA 可加掩码构造；每个隐藏 affine 仍在激活与 Dropout 前屏蔽，普通 MLP 保持默认输入/输出防御性屏蔽。最终 FP32 affine 通过一次显式独立 dtype/layout copy 生成原生 Q/K/V dtype 的连续 [B,H,Q,K] 掩码，先原位清除所有 unreal edge，再将 unsafe key 置为 -inf；全空 bank 的 dummy key 保留严格零偏置。源 affine 和描述符不改写，反向及 forward AD 仍经原生算子。保留独立 learned bias/Q/K/V、全 key、原 query_chunk、FP32 几何、静态缓存预算、autocast、Dropout/DropPath、两类非重入 checkpoint 及完整跨步梯度；不修改参数、配置、持久状态或数据/权重 schema。默认 Fine B=1 Q=128 K=1024 H=4，每块显式避免 2,097,152 B FP32 最终 masked copy；BF16 另避免 1,048,576 B head-last cast 中间量，共 3,145,728 B（3 MiB）。这是按原显式张量形状计算的局部独立分配量，非 CUDA allocator 峰值、吞吐或学习收益；布局/dtype copy 后端内部工作区和两次原位屏蔽的实际代价待验。注意内部私有 deferred 调用的 bias MLP forward hook 现在观察到尚未屏蔽的最终 affine；实际 SDPA 输入及普通 MLP 默认输出仍按原语义隔离。 最终定向 CPU 回归30项全部通过（13.333秒，0失败、0错误、0跳过），含两项新增专项、既有静态/可微 Attention、真实 Encoder/Structure 及完整多板 Decoder 梯度。目标 Windows/Python3.11/CUDA BF16、实际依赖、真实数据与全部历史有效待验集中完成。
-本轮未重跑完整 test_core、observation_encoder 整模块、training_engine/CLI；无目标 Windows/CUDA BF16 和真实工业数据库。全部历史有效待验保留。
-VERSION / rgformer.__version__ 更新为4.1.176。原正式设计/数据/整体施工规范、正式/smoke YAML、依赖、人工样例及输入 Git 历史保留。详情见 CONSTRUCTION_REPORT.md、DEFERRED_VALIDATION.md。
+输入包：062-53db0f03-18f0-476f-a905-792114e616ec-RGFormer_Construction_176_v4.1.176.zip
+输入 SHA256：58590ca590894f466debc302acf3c3c62192d940fdddb51dd16719c0f3f2e116
+输入 Git HEAD：9d87ddc98d53782b462f521dccd4024993d75faa
+本轮：EC-177 · GC 已屏蔽描述符共享与逐边消息工作区复用
+依据 DESIGN §3.2 / §3.5 / §8.3 / §9.2，EC-177 将 GC 的真实邻域逐尺度、逐块已屏蔽 FP32 五通道描述符直接共享给独立 kernel 与 position MLP 首层，不再各自重复生成 input masked copy；只有明确的 Neighborhood 生产入口启用该私有提示，隐藏及最终 affine 屏蔽保持。对本次减法、addcmul 消息及 radial×sigmoid 权重乘积的连续自有结果原位屏蔽，非连续结果保留原 out-of-place mask 和布局；不修改任何操作数、源特征/坐标、缓存描述符或 learned module 的直接输出。保留全邻域、各组独立动态权重、EPS 归一化、可选无权均值、FP32 数值补偿、原生 autocast、Dropout、checkpoint、RNG、完整梯度和 CGC 原路径。无参数、配置、缓存预算、持久状态、数据/权重 schema 改动。共享 live 描述符的上游几何梯度累加顺序可能有末位差异。两个新增专项及直接相关16项 CPU 回归全部通过（12项1.581秒、4项17.373秒，0失败/错误/跳过）；目标 Windows/CUDA BF16、真实整网资源、真实数据和全部历史有效待验集中完成。
+完整工程保留原技术/数据/施工规范、正式及诊断配置、全部既有源码及测试、人工联调材料、Git 历史及累计待验；新增生产实现和两个功能测试。
+本轮未重跑全量 test_core/完整 CLI、目标 Windows/CUDA 或真实数据训练；详见 CONSTRUCTION_REPORT.md 和 DEFERRED_VALIDATION.md。

@@ -342,3 +342,6 @@ EC-91 整理版不取消任何未完成的验收条款。统一用户验证顺�
 
 - [x] EC-176：最终 affine 延后屏蔽、隐藏层隔离、原生连续 SDPA mask、位模式及单例维步长、raw storage 不改写、无效边 VJP 与 forward dual、零/单/多隐藏、FP32/CPU BF16、checkpoint/RNG、真实 Encoder/Structure/Decoder 多板梯度；30项定向 CPU 回归全通过。
 - [ ] EC-176：目标 Windows/CUDA BF16、原生 SDPA dispatcher、dtype/layout copy 与 allocator 峰值、实际吞吐、真实工业学习及全部累计待验。
+
+- [x] EC-177：真实 GC/CGC 多尺度、组共享、已屏蔽 descriptor 首层对象身份、静态缓存/流式 live、连续自有差/消息/权重原位屏蔽与非连续回退、NaN padding/全空、可选无权均值、FP32/CPU BF16、冻结、VJP/局部高阶和 forward dual、checkpoint/RNG、真实 Encoder/GRC；16项定向 CPU 回归全部通过。
+- [ ] EC-177：目标 Windows/CUDA BF16、实际设备布局/FTZ、共享节点累加、前后向工作区和 allocator 峰值、吞吐、真实工业学习及全部累计待验。
