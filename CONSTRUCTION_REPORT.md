@@ -1,6 +1,59 @@
-# RGFormer 施工证据 · v4.1.182 / EC-182
+# RGFormer 施工证据 · v4.1.183 / EC-183
 
-本文件记录现行施工证据及关键历史实测。EC-181 及更早记录保留；历史策略以各轮当时实现为准。
+本文件记录现行施工证据及关键历史实测。EC-182 及更早记录保留；历史策略以各轮当时实现为准。
+
+## EC-183 · GC/CGC 消息 FP32 量程边界与 BF16 中点舍入恢复
+
+**状态：** 生产缺陷整改完成，24项定向 CPU 功能回归通过。输入 v4.1.182 / Git `6e7bfac0d855bee08ab4c5b7e735f6063106a364`；输入 ZIP SHA256 `08fba3ae335dbf6ca91d2c8c2f5fa1762204366ef111a57aa6ea3e132dc1985f`。自主选题：原包无预定 EC-183 任务，依据现行规范和直接复现的生产数学缺陷，限定为单一消息计算量程边界整改。
+
+### 缺陷、实现与实际证据
+
+依据 DESIGN §3.2 / §3.5 / §8.3，EC-183 修复 GC/CGC 共用消息 `k*(v_j-v_i)+p` 中有限 FP32 差的预舍入导致微小消息跨越次正规中点、最低正规 binade 舍入错误及有限/溢出边界误分类的缺陷。保留 EC-182 原强抵消、宽差判定及 native addcmul；将有限端点、核、位置和有限非零差/核的候选扩展至 `abs(message) <= 2*FP32.tiny` 或 `abs(message) >= FP32.max`，后者含 native infinity。真实边 mask 独立约束候选；原宽差在乘加前隔离，实际非有限操作数不修复。复用原65536项分块、19-limb 精确乘积和及一次舍入、解析核 VJP、特征/位置 VJP、混合高阶反向和局部 JVP，不改模型数学、参数、FP32/BF16 投影、尺度/组共享、数据/权重契约、配置、缓存、checkpoint 或 RNG。独立 Fraction 对照恢复正负最小次正规位、误溢出及误有限；真实 CPU GC/CGC FP32 聚合与反向、CGC BF16 正规量程输出中点均通过。新增3项专项及原21项直接相关回归同次全部通过（24项，25.279秒，0失败/错误/跳过）。目标 Windows/CUDA BF16、FTZ、实际候选比例、资源与整网学习继续累计待验；不承诺候选带外、先前投影或跨边归约的全域正确舍入，不承诺实机加速。
+
+- 低端：原 `_edge_message` 对全部正常存储 FP32 操作数 `c=-2**-50, n=2**-25, k=2**-125, p=0` 的有限差先舍入，真实乘积略高于半个最小次正规单位，原输出0，精确结果为 `2**-149`；反号原 -0，精确结果为 `-2**-149`。另外原近奇数中点结果2u恢复为1u（u=2**-149）。无需非零位置项才能触发修复。
+- 高端：`c=2**102, n=FP32.max, k=1, p=2**103` 的原 native addcmul 输出 Inf，原存储端点公式的一次舍入为 FP32.max；`c=-2**102, n=FP32.max, k=1, p=2**102` 则由旧 native max 修正为真实 Inf。正负、真溢出和非有限操作数都必须保持正确区分；不截断真实溢出。
+- 真实 FP32 GC/CGC：实际瓶颈、tanh 核、位置 MLP、动态权重和投影，共享组不同端点残差；低端第一组的输出由丢失的消息恢复为 `±2**-49`（最终投影权重2**100用于观察），另一组保持0；高端恢复有限卷积输出（CPU GC 约1.28470263e38，CGC 约9.15160170e37），输入和核参数 VJP 有限且匹配解析参考。包含 GC padding、查询分块、GC 分块及 CGC 非重入 checkpoint。
+- 真实 CPU BF16 CGC：源投影存储 c=2**-24、n=1.5，核为 `(129/128)*2**-126`。原 FP32 乘加在 BF16 中点，后续输出舍入为 `194*2**-133`；精确端点消息位于中点下方一个 FP32 ULP，真实 BF16 输出为 `193*2**-133`（约1.77242508e-38），反向边取反。实际分块与 checkpoint、输入和核参数梯度通过。该场景不是依靠 BF16 不能存储的次正规 FP32 结果；所修复输出处于 BF16 正规范围。
+- 候选筛选复用单一 bool mask，量程两端以普通乘加已计算的 magnitude 判断，不预先另算一份完整 `k*delta`。只在非零差/核且所有原存储操作数有限、真实边有效时修复；原已选宽差逻辑不变。精确整数路径、解析梯度、自有结果写回和普通未选行的 native 舍入不变。新增两次量程比较及其候选集合会增加某些真实块的开销，实际比例和资源需测量。若设备原投影或减法/比较已将非零值冲刷为零，候选并非对该情况的全域恢复；不改变正式精度及 FTZ 设置。
+
+### 本轮实际测试
+
+Linux CPU / Python 3.13.5 / PyTorch 2.10.0+cpu；CUDA unavailable。定向24项同次执行，25.279秒，0失败、0错误、0跳过。测试范围：
+
+```text
+tests.geometry_convolution.TestConvolutions.test_message_range_boundary_exact_rounding_and_vjp
+tests.geometry_convolution.TestConvolutions.test_message_range_boundary_real_gc_cgc
+tests.geometry_convolution.TestConvolutions.test_message_range_boundary_bf16_midpoint_real_cgc
+tests.geometry_convolution.TestConvolutions.test_message_endpoint_residual_exact_rounding_and_vjp
+tests.geometry_convolution.TestConvolutions.test_message_endpoint_residual_real_gc_cgc
+tests.geometry_convolution.TestConvolutions.test_wide_message_finite_forward_and_native_derivatives
+tests.geometry_convolution.TestConvolutions.test_wide_message_real_gc_cgc_and_checkpoint
+tests.geometry_convolution.TestConvolutions.test_fused_message_residual_reaches_real_gc_cgc_and_gradients
+tests.geometry_convolution.TestConvolutions.test_dynamic_affine_finite_cancellation_and_native_vjp
+tests.geometry_convolution.TestConvolutions.test_dynamic_affine_wide_exponent_exact_rounding_and_mask
+tests.geometry_convolution.TestConvolutions.test_dynamic_affine_narrow_midpoint_sticky_rounding
+tests.geometry_convolution.TestConvolutions.test_dynamic_affine_residual_reaches_real_gc_and_cgc
+tests.geometry_convolution.TestConvolutions.test_gc_descriptor_direct_construction_real_replay
+tests.geometry_convolution.TestConvolutions.test_gc_owned_edge_mask_arithmetic_and_derivatives
+tests.geometry_convolution.TestConvolutions.test_gc_shared_masked_descriptor_real_forward_backward
+tests.geometry_convolution.TestConvolutions.test_gc_forward_backward_direct
+tests.geometry_convolution.TestConvolutions.test_cgc_forward_backward_and_references
+tests.geometry_convolution.TestConvolutions.test_shared_groups_and_chunks
+tests.geometry_convolution.TestConvolutions.test_empty_neighborhood_and_invalid_padding
+tests.geometry_convolution.TestConvolutions.test_cpu_bf16
+tests.observation_encoder.TestObservationHierarchy.test_gc_residual_chunk_checkpoint_matches_whole_residual
+tests.observation_encoder.TestObservationHierarchy.test_grc_static_chunk_replay_matches_residual_checkpoints
+tests.dual_memory.TestStructureMemory.test_layer_geometry_reuse_real_gradients_rng_and_checkpoint
+tests.dual_memory.TestStructureMemory.test_structure_residual_checkpoint_matches_whole_layer
+```
+
+新增三个专项覆盖独立 Fraction 位模式、正负次正规/tie、最低正规 binade、误有限与误溢出、真实非有限、普通和无效边、强制小块、核 VJP、解析特征/位置 VJP、混合高阶反向；实际 GC/CGC 共享组、FP32 与 CPU BF16 真实模块、checkpoint 及不同分块。既有 EC-182 局部 forward AD、宽差、动态权重、GRC/Structure 与 checkpoint/RNG 回归均通过。解释器启动有与 RGFormer 无关的 spreadsheet runtime warmup 警告及既有 TorchScript 弃用警告，实际 unittest 退出0。
+
+### 交付与剩余边界
+
+本轮仅修改 `rgformer/convolution.py` 生产逻辑及 `tests/geometry_convolution.py` 专项，更新工程版本/记录；不改变正式技术/数据/施工规范或默认 YAML，不引入 FP64 设备计算、新依赖或持久状态。完整保留历史 Git、现有源码、测试、例程及 EC-01 至 EC-182 全部有效待验。EC-183 目标设备及真实数据/性能待验追加至 DEFERRED_VALIDATION.md；不将本轮定向 CPU 证据当作真实工业学习、默认 CUDA 资源或全部工程验收。完整 test_core / CLI 未重跑。按 README §7 / DESIGN §11.2 最终统一验收。
+
+---
 
 ## EC-182 · GC/CGC 消息端点低位残差与选中核 VJP 精确舍入
 

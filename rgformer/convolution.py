@@ -269,15 +269,16 @@ class _SelectedEdgeMessage(torch.autograd.Function):
 
 def _edge_message(position, kernel, difference, center, neighbor, *,
                   repair_wide: bool, valid=None):
-    """Original fused message with finite wide/near-cancellation repair.
+    """Original fused message with selected finite endpoint repairs.
 
     Inputs are FP32; difference is an owned subtraction result, already
     masked on rejected GC edges. Wide finite differences must be removed
     before the native addcmul (its VJP saves the difference). Also repair
-    strong cancellation against a nonzero position term, even when the
-    rounded difference is finite. All selected rows use the original
-    endpoints, not the rounded difference; normal rows and genuine
-    nonfinite operands retain native semantics.
+    strong cancellation and range-boundary rounding of finite differences:
+    a lost subtraction tail can move a tiny product across a subnormal
+    midpoint, or a sum across the finite/overflow boundary. All selected
+    rows use the original endpoints, not the rounded difference; ordinary
+    rows and genuine nonfinite operands retain native semantics.
     """
     wide = None
     if repair_wide:
@@ -292,14 +293,24 @@ def _edge_message(position, kernel, difference, center, neighbor, *,
     result = torch.addcmul(position, kernel, difference)
     with torch.no_grad():
         # The position magnitude supplies a cancellation scale without
-        # first materializing k*delta or another full feature product.
-        # A zero difference also excludes pre-masked edges; the explicit
-        # production validity mask below independently enforces isolation.
-        selected = ((result.abs() <= position.abs() * (2. ** -8))
-                    & (position != 0.) & (kernel != 0.) & (difference != 0.)
-                    & torch.isfinite(result) & torch.isfinite(difference)
-                    & torch.isfinite(center) & torch.isfinite(neighbor)
-                    & torch.isfinite(kernel) & torch.isfinite(position))
+        # materializing k*delta or another full feature product. A fused
+        # addcmul still consumes an already-rounded FP32 difference:
+        # even without a position term, that lost tail can flip the final
+        # subnormal/lowest-binade rounding. At the opposite boundary,
+        # a native +/-max or infinity can misclassify a finite sum (or
+        # hide a true overflow). Only finite *operands* are eligible;
+        # a genuinely nonfinite operand must keep native propagation.
+        magnitude = result.abs()
+        limits = torch.finfo(torch.float32)
+        selected = ((magnitude <= position.abs() * (2. ** -8))
+                    & (position != 0.) & torch.isfinite(result))
+        selected |= magnitude <= 2. * limits.tiny
+        selected |= magnitude >= limits.max
+        del magnitude
+        selected &= ((kernel != 0.) & (difference != 0.)
+                     & torch.isfinite(difference)
+                     & torch.isfinite(center) & torch.isfinite(neighbor)
+                     & torch.isfinite(kernel) & torch.isfinite(position))
         if valid is not None:
             selected &= valid
         if wide is not None:

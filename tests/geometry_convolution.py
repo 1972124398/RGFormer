@@ -1627,6 +1627,224 @@ class TestConvolutions(unittest.TestCase):
                 torch.testing.assert_close(actual[3], expected[3], rtol=0, atol=0)
 
 
+    def test_message_range_boundary_exact_rounding_and_vjp(self):
+        """Finite delta rounding can flip both FP32 range boundaries."""
+        top = torch.finfo(torch.float32).max
+        u = 2.**-149
+        rows = [
+            # Normal operands: true half-subnormal midpoint plus/minus a
+            # discarded endpoint bit. Include both signs and even/odd ties.
+            (-2.**-50, 2.**-25, 2.**-125, 0.),
+            (2.**-50, -2.**-25, 2.**-125, 0.),
+            (2.**-50, 2.**-25, 3*2.**-125, 0.),
+            (-2.**-50, -2.**-25, 3*2.**-125, 0.),
+            (0., 2.**-25, 2.**-125, 0.),
+            (0., -2.**-25, 2.**-125, 0.),
+            (-2.**-26, .5, u, 0.),
+            (2.**-26, -.5, u, 0.),
+            # Lowest normal binade, including a nonzero position term.
+            (-2.**-50, 2.**-25, 2.**-102, 0.),
+            (2.**-50, 2.**-25, 2.**-102, u),
+            # The rounded difference makes the native sum overflow,
+            # although the original finite endpoints give +/-max.
+            (2.**102, top, 1., 2.**103),
+            (-2.**102, -top, 1., -2.**103),
+            (0., top, 1., 2.**103),  # true overflow, not clamped
+            (0., -top, 1., -2.**103),
+            # Native max, but the two discarded/additive quarter-ULPs
+            # reach the true overflow midpoint.
+            (-2.**102, top, 1., 2.**102),
+            # Ordinary lane and rejected lane, plus a genuine nonfinite.
+            (1., 4., .5, 2.),
+            (2.**102, top, 1., 2.**103),
+            (0., 1., .5, float("inf")),
+        ]
+        frac = Fraction.from_float
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            with self.subTest(device=device):
+                inputs = torch.tensor(rows, dtype=torch.float32, device=device)
+                c,n,k,p = (col.clone().requires_grad_() for col in inputs.unbind(-1))
+                valid = torch.ones_like(c, dtype=torch.bool)
+                valid[-2] = False
+                delta = (n-c).masked_fill(~valid, 0.)
+                native = torch.addcmul(p,k,delta)
+                # On CPU the baseline demonstrably loses the endpoint bit
+                # at both boundaries (GPU denormal behavior is separately
+                # included in this target-device regression).
+                if device == "cpu":
+                    self.assertEqual(native[0].item(),0.)
+                    self.assertTrue(torch.isinf(native[10:12]).all())
+                    self.assertEqual(native[14].item(),top)
+                expected = [_product_reference_bits(frac(kk)*(frac(nn)-frac(cc))+frac(pp))
+                            for cc,nn,kk,pp in inputs[:-1].cpu().tolist()]
+                expected[-1] = 0
+                # Tiny block size forces multiple exceptional gathers.
+                with patch("rgformer.convolution._WIDE_MESSAGE_REPAIR_ITEMS",3):
+                    y = _edge_message(p,k,delta,c,n,repair_wide=True,
+                                      valid=valid).masked_fill(~valid,0.)
+                self.assertEqual(y[:-1].detach().cpu().view(torch.int32).tolist(),expected)
+                self.assertEqual(y[15].item(),native[15].item())
+                self.assertTrue(torch.isposinf(y[-1]))
+                g = torch.full_like(y,.75)
+                g[10:15] = 2.**-100
+                g[-2:] = 0.
+                gc,gn,gk,gp = torch.autograd.grad(y,(c,n,k,p),g,create_graph=True)
+                expected_gk = [_product_reference_bits(frac(gg)*(frac(nn)-frac(cc)))
+                               for (cc,nn,kk,pp),gg in
+                               zip(inputs[:-1].cpu().tolist(),g[:-1].cpu().tolist())]
+                self.assertEqual(gk[:-1].detach().cpu().view(torch.int32).tolist(),expected_gk)
+                torch.testing.assert_close(gc,-g*k,rtol=0,atol=0)
+                torch.testing.assert_close(gn,g*k,rtol=0,atol=0)
+                torch.testing.assert_close(gp,g,rtol=0,atol=0)
+                mixed = torch.autograd.grad(gk[:-1].sum(),(c,n))
+                torch.testing.assert_close(mixed[0],-g,rtol=0,atol=0)
+                torch.testing.assert_close(mixed[1],g,rtol=0,atol=0)
+                # Nonfinite and masked lanes are not sent to the integer
+                # path. The genuine infinity is from the position term.
+
+    def test_message_range_boundary_real_gc_cgc(self):
+        """Both failure classes reach grouped learned convolution outputs."""
+        from torch.utils.checkpoint import checkpoint
+        cfg = gc_config(bottleneck_dim=1, kernel_hidden_dims=[],
+                        position_hidden_dims=[], weight_hidden_dims=[],
+                        stats_hidden_dims=[], scale_gate_hidden_dims=[],
+                        include_unweighted_mean=False, use_eigenvalues=False,
+                        radius_factor=3.)
+        top = torch.finfo(torch.float32).max
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            for continuous in (False, True):
+                for high in (False, True):
+                    for chunk, checked in ((1, True), (3, False)):
+                        with self.subTest(device=device, continuous=continuous,
+                                          high=high, checkpoint=checked):
+                            model = (ContinuousGeometryConvolution(1,1,[EPS],cfg,[])
+                                     if continuous else GeometryConvolution(1,1,[3],cfg))
+                            model = model.to(device).eval()
+                            with torch.no_grad():
+                                for parameter in model.parameters():
+                                    parameter.zero_()
+                                    parameter.requires_grad_(False)
+                                model.source.weight.fill_(1.)
+                                model.out.weight[0,1] = 1. if high else 2.**100
+                                scale = model.scales[0]
+                                scale.kernel.last.bias.fill_(20. if high else 2.**-125)
+                                scale.kernel.last.bias.requires_grad_(True)
+                                if high:
+                                    scale.position.last.weight[0,0] = 2.**103
+                                else:
+                                    # Force the real nonself edge weight
+                                    # close to one, so its subnormal message
+                                    # survives the FP32 aggregate and can
+                                    # be observed after the final projection.
+                                    scale.weight.mlp.first.weight[0,2+3] = 40.
+                                    scale.weight.mlp.first.bias.fill_(-20.)
+                            n = 2 if continuous else 3
+                            xyz = torch.zeros(1,n,3,device=device)
+                            xyz[0,1,0] = EPS
+                            mask = torch.ones(1,n,dtype=torch.bool,device=device)
+                            x = torch.zeros(1,2,n,1,device=device)
+                            if high:
+                                x[0,0,0,0] = 2.**102
+                                x[0,0,1,0] = top
+                                x[0,1,1,0] = 2.**102
+                            else:
+                                x[0,:,0,0] = torch.tensor([-2.**-50,2.**-50],device=device)
+                                x[0,:,1,0] = 2.**-25
+                            if not continuous:
+                                mask[:,-1] = False
+                                xyz[:,-1] = float("nan")
+                                x[:,:,-1,0] = float("nan")
+                            x.requires_grad_()
+                            if continuous:
+                                def run(f):
+                                    return model(f,ContinuousGeometry(xyz),message_chunk=chunk)
+                            else:
+                                geo = Neighborhood.same_set(xyz,mask,max_neighbors=3,query_chunk=1)
+                                def run(f):
+                                    return model(f,geo,message_chunk=chunk,
+                                                 checkpoint_chunks=checked)
+                            y = (checkpoint(run,x,use_reentrant=False)
+                                 if continuous and checked else run(x))
+                            self.assertTrue(torch.isfinite(y).all())
+                            if high:
+                                radial = math.exp(-1. if continuous else -.5)
+                                alpha = radial/(1.+radial+(0. if continuous else 2*EPS))
+                                expected = torch.tensor([top,3*2.**102],device=device)*alpha
+                                torch.testing.assert_close(y[0,:,0,0],expected,rtol=5e-6,atol=0)
+                                torch.testing.assert_close(y[0,:,1,0],-expected,rtol=5e-6,atol=0)
+                            else:
+                                self.assertEqual(y[0,0,0,0].item(),2.**-49)
+                                self.assertEqual(y[0,0,1,0].item(),-2.**-49)
+                                self.assertEqual(y[0,1].count_nonzero().item(),0)
+                            if not continuous:
+                                self.assertEqual(y[:,:,2].count_nonzero().item(),0)
+                            upstream = torch.zeros_like(y)
+                            upstream[0,0,0,0] = 2.**-100
+                            gx,gk = torch.autograd.grad(y,(x,scale.kernel.last.bias),upstream)
+                            self.assertTrue(torch.isfinite(gx).all())
+                            self.assertTrue(torch.isfinite(gk).all())
+                            if high:
+                                expected_x = alpha*2.**-100
+                                tail = 4*math.exp(-40)/(1+math.exp(-40))**2
+                                expected_k = alpha*2.**-100*(top-2.**102)*tail
+                            else:
+                                radial = math.exp(-1. if continuous else -.5)
+                                if continuous:
+                                    alpha = 1./(1.+math.exp(-39.))
+                                else:
+                                    w = radial/(1.+math.exp(-20.))
+                                    alpha = w/(EPS+w+1./(1.+math.exp(20.)))
+                                expected_x = alpha*2.**-125
+                                expected_k = alpha*(2.**-25+2.**-50)
+                            torch.testing.assert_close(gx[0,0,:2,0],
+                                torch.tensor([-expected_x,expected_x],device=device),rtol=5e-6,atol=0)
+                            self.assertAlmostEqual(gk.item(),expected_k,delta=abs(expected_k)*5e-6)
+                            if not continuous:
+                                self.assertEqual(gx[:,:,2].count_nonzero().item(),0)
+
+    def test_message_range_boundary_bf16_midpoint_real_cgc(self):
+        """One recovered FP32 bit can change the actual BF16 output."""
+        from torch.utils.checkpoint import checkpoint
+        cfg = gc_config(bottleneck_dim=1, kernel_hidden_dims=[],
+                        position_hidden_dims=[], weight_hidden_dims=[],
+                        scale_gate_hidden_dims=[], include_unweighted_mean=False)
+        kernel = (129/128)*2.**-126
+        center, neighbor = 2.**-24, 1.5
+        # The unrepaired product is at a BF16 midpoint (193.5 units).
+        # The true FP32 message rounds one FP32 ULP below it.
+        expected = 193*2.**-133
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available()
+                                  and torch.cuda.is_bf16_supported() else []):
+            with self.subTest(device=device):
+                model = ContinuousGeometryConvolution(1,1,[EPS],cfg,[]).to(device).eval()
+                with torch.no_grad():
+                    for parameter in model.parameters():
+                        parameter.zero_()
+                        parameter.requires_grad_(False)
+                    model.source.weight.fill_(1.)
+                    model.out.weight[0,1] = 1.
+                    scale = model.scales[0]
+                    scale.kernel.last.bias.fill_(kernel)
+                    scale.kernel.last.bias.requires_grad_(True)
+                    scale.weight.mlp.first.weight[0,5] = 40.
+                    scale.weight.mlp.first.bias.fill_(-20.)
+                xyz = torch.tensor([[[0.,0.,0.],[EPS,0.,0.]]],device=device)
+                x = torch.tensor([[[center],[neighbor]]],device=device,requires_grad=True)
+                for chunk, checked in ((1,True),(2,False)):
+                    def run(f):
+                        return model(f,ContinuousGeometry(xyz),message_chunk=chunk)
+                    with torch.autocast(device,dtype=torch.bfloat16):
+                        y = checkpoint(run,x,use_reentrant=False) if checked else run(x)
+                    self.assertEqual(y.dtype,torch.bfloat16)
+                    self.assertEqual(y[0,0,0].item(),expected)
+                    self.assertEqual(y[0,1,0].item(),-expected)
+                    upstream = torch.zeros_like(y)
+                    upstream[0,0,0] = 1.
+                    gx,gk = torch.autograd.grad(y,(x,scale.kernel.last.bias),upstream)
+                    torch.testing.assert_close(gx,torch.tensor([[[-kernel],[kernel]]],device=device),
+                                               rtol=0,atol=0)
+                    self.assertEqual(gk.item(),neighbor)
+
     def test_message_endpoint_residual_exact_rounding_and_vjp(self):
         """A fused product cannot restore a previously lost endpoint bit."""
         top = torch.finfo(torch.float32).max

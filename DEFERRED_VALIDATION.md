@@ -1100,3 +1100,9 @@ py -3.11 diagnose.py infer --checkpoint model.pt --input scan.txt --timeout-seco
 - [ ] 目标 Windows/Python3.11/CUDA BF16：执行 `tests.geometry_convolution.TestConvolutions.test_message_endpoint_residual_exact_rounding_and_vjp`、`test_message_endpoint_residual_real_gc_cgc` 的实际设备分支和 EC-181 宽差、EC-93 fused 消息、动态权重、GC/CGC、Encoder/GRC、Structure 的正式回归。核查存储 FP32 端点、正负宽差/普通近抵消、精确中点/次正规数/FTZ、整数 bit reinterpret/scatter/carry、真实非有限和不可表示结果、共享组/跨边累加、原 mask、独立尺度、FP32/BF16 投影、原生 autocast、非连续结果、混合高阶反向、局部 forward AD、冻结、checkpoint 与 RNG。局部 forward AD 不等于整网 forward AD 已支持。CPU 定向结果不替代目标设备。
 - [ ] 正式 Stem、Fine/Coarse 及 Structure 的各 B/G/Q/K/d 实测普通近抵消全块筛选新增的布尔工作区与 `nonzero` CUDA 同步、选中比例、65536项收集块中的19-limb 精确前向与核 VJP、累计索引/梯度路径、实际 allocator 峰值、重算及吞吐。保留普通路径原舍入，不对候选带外、先前投影、跨边归约提供全域正确舍入保证。精确整数算术没有消除原模型投影舍入、实际不可表示梯度或设备其他算子的 FTZ；真实工业学习与错误发生率待实测。
 - [ ] EC-01 至 EC-181 全部历史有效待验保留；EC-181 半尺度修复的选中计算以 EC-182 当前精确路径为准。完整 test_core、整模块/CLI、真实 TensorBoard/第三方 PLY、Windows/CUDA、真实工业数据、正常 EOS、P5 与正式默认容量按 README §7 / DESIGN §11.2 最终统一验收。
+
+## EC-183 · GC/CGC 消息 FP32 量程边界与 BF16 中点舍入恢复
+
+- [ ] 目标 Windows/Python3.11/CUDA BF16 运行 `tests.geometry_convolution.TestConvolutions.test_message_range_boundary_exact_rounding_and_vjp`、`test_message_range_boundary_real_gc_cgc`、`test_message_range_boundary_bf16_midpoint_real_cgc` 及 EC-182、EC-181 原专项与直接相关 GC/CGC、Encoder/GRC、Structure 回归。覆盖原生 FP32/BF16 端点、真实正负次正规与 tie、最低正规 binade、误有限/误溢出及真实非有限、零核/零差、原 mask、共享组与原独立尺度、非连续路径、整数位模式、FTZ、native autocast、解析 VJP、高阶及局部 forward AD、checkpoint/RNG。CPU 24项通过不替代目标设备。若设备已将非零输入/差或比较结果冲刷为零，本轮候选不提供全域 FTZ 恢复。
+- [ ] 正式 Stem/Fine/Coarse 与 Structure 各 B/G/Q/K/d 下，量测量程边界候选比例、额外比较/筛选和 CUDA nonzero 同步、65536项精确计算块及累计索引/反向持有、实际 allocator 峰值、吞吐和真实学习影响。普通未选项保留原舍入；不保证候选带外、此前投影、跨边归约全域正确舍入或实际加速。
+- [ ] EC-01 至 EC-182 所有历史有效待验保留；完整 test_core/整模块/CLI、真实 TensorBoard/第三方 PLY、Windows/CUDA BF16、真实工业数据、正常 EOS、P5 及默认容量按 README §7 / DESIGN §11.2 统一验收，无需用户逐轮分散验证。

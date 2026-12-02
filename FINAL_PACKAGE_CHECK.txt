@@ -1,9 +1,9 @@
-RGFormer v4.1.182 / EC-182 · 本轮施工交付记录
+RGFormer v4.1.183 / EC-183 · 本轮施工交付记录
 
-输入包：067-ffc17347-16ea-418a-a320-b914812e5535-RGFormer_Construction_181_v4.1.181.zip
-输入 SHA256：0ccd496095fbecd7ce3a32f52c5d125e11a0251784239bb35365d17ce2f4efef
-输入 Git HEAD：cd7a3557d1153e361af9486edd42ed65765506ca
-本轮：EC-182 · GC/CGC 消息端点低位残差与选中核 VJP 精确舍入
-依据 DESIGN §3.2 / §3.5 / §8.3，EC-182 修复 GC/CGC 共用消息 `k*(v_j-v_i)+p` 在有限差或 EC-181 半尺度宽差舍入后发生强抵消、丢失真实端点低位的缺陷。保留普通 native FP32 addcmul 及原 bank 宽差风险判定；仅对原有限宽差及位置项非零、原消息绝对值不超过 |p|×2**-8 的有效有限非零乘积候选，复用既有19个 radix-2**30 int64 limb 的精确乘积和内核，按原存储端点、核及位置项一次舍入。原宽差仍在 native 乘加前隔离；选中消息解析 feature/position VJP 不变，核 VJP 按 g*v_j-g*v_i 一次舍入，保留混合高阶反向和选中消息局部 forward AD。未选中普通路径、真实非有限传播、原 mask、广播组、独立尺度、FP32/BF16 投影、checkpoint、RNG、参数、配置、缓存、数据及权重契约保持。新增2项功能专项，21项直接相关 CPU 回归全部通过（21.390秒，0失败/错误/跳过）。新普通候选筛选与整数工作区、CUDA/FTZ、真实整网资源及工业学习继续累计待验；不承诺未选中项的全域正确舍入或整网加速。
+输入包：068-30c36422-46cf-4532-8147-a79a752f08be-RGFormer_Construction_182_v4.1.182.zip
+输入 SHA256：08fba3ae335dbf6ca91d2c8c2f5fa1762204366ef111a57aa6ea3e132dc1985f
+输入 Git HEAD：6e7bfac0d855bee08ab4c5b7e735f6063106a364
+本轮：EC-183 · GC/CGC 消息 FP32 量程边界与 BF16 中点舍入恢复
+依据 DESIGN §3.2 / §3.5 / §8.3，EC-183 修复 GC/CGC 共用消息 `k*(v_j-v_i)+p` 中有限 FP32 差的预舍入导致微小消息跨越次正规中点、最低正规 binade 舍入错误及有限/溢出边界误分类的缺陷。保留 EC-182 原强抵消、宽差判定及 native addcmul；将有限端点、核、位置和有限非零差/核的候选扩展至 `abs(message) <= 2*FP32.tiny` 或 `abs(message) >= FP32.max`，后者含 native infinity。真实边 mask 独立约束候选；原宽差在乘加前隔离，实际非有限操作数不修复。复用原65536项分块、19-limb 精确乘积和及一次舍入、解析核 VJP、特征/位置 VJP、混合高阶反向和局部 JVP，不改模型数学、参数、FP32/BF16 投影、尺度/组共享、数据/权重契约、配置、缓存、checkpoint 或 RNG。独立 Fraction 对照恢复正负最小次正规位、误溢出及误有限；真实 CPU GC/CGC FP32 聚合与反向、CGC BF16 正规量程输出中点均通过。新增3项专项及原21项直接相关回归同次全部通过（24项，25.279秒，0失败/错误/跳过）。目标 Windows/CUDA BF16、FTZ、实际候选比例、资源与整网学习继续累计待验；不承诺候选带外、先前投影或跨边归约的全域正确舍入，不承诺实机加速。
 完整工程保留正式技术/数据/施工规范、正式及诊断配置、全部既有源码及测试、人工联调材料、Git 历史及累计待验。
 本轮未重跑全量 test_core/完整 CLI、目标 Windows/CUDA 或真实数据训练；详见 CONSTRUCTION_REPORT.md 和 DEFERRED_VALIDATION.md。

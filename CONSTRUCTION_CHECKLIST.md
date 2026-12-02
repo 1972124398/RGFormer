@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和历史勾选状态保留；[x] 仅代表条目明确描述的既有测试范围，绝不意味着目标 GPU 或真实数据验收完成。EC-01 至 EC-181 的既有功能与专项测试保持，EC-182 追加 GC/CGC 消息端点低位残差、精确核 VJP、局部 forward AD 与真实模块/分块/checkpoint 的功能对照。专项尚待验证事项集中在 DEFERRED_VALIDATION.md，关键历史证据及最新 EC-182 记录见 CONSTRUCTION_REPORT.md。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和历史勾选状态保留；[x] 仅代表条目明确描述的既有测试范围，绝不意味着目标 GPU 或真实数据验收完成。EC-01 至 EC-182 的既有功能与专项测试保持，EC-183 追加 GC/CGC 消息次正规、最低正规 binade、有限/溢出边界及实际 BF16 中点的功能对照。专项尚待验证事项集中在 DEFERRED_VALIDATION.md，关键历史证据及最新 EC-183 记录见 CONSTRUCTION_REPORT.md。
 
 ## P0 · 数据与基础接口
 
@@ -359,3 +359,6 @@ EC-91 整理版不取消任何未完成的验收条款。统一用户验证顺�
 
 - [x] EC-182：有限普通差和宽差的端点残差、正负抵消、真零及有符号次正规中点、真实溢出、独立 Fraction 位模式、原普通路径、被拒绝宽边、解析核 VJP、混合高阶反向、局部 forward AD、实际共享组 GC/CGC、FP32/CPU BF16、分块与 checkpoint、真实 GRC/Structure；21项直接相关 CPU 功能回归全部通过。
 - [ ] EC-182：目标 Windows/CUDA BF16 的位模式、FTZ、整数归约与实际工作区/同步、默认容量及真实工业训练与全部累计待验，见 DEFERRED_VALIDATION.md。
+
+- [x] EC-183：有限差的 FP32 量程两端一次精确舍入、真实次正规与 BF16 中点、误有限/误溢出、核 VJP、真实共享组 GC/CGC 前后向、无效边、分块与 checkpoint；24项直接相关 CPU 功能回归全部通过。
+- [ ] EC-183：目标 Windows/CUDA BF16 实际位模式、FTZ、资源和真实数据/全部累计待验，见 DEFERRED_VALIDATION.md。
