@@ -249,3 +249,6 @@ EC-91 整理版不取消任何未完成的验收条款。统一用户验证顺�
 - [ ] EC-140：目标 Windows/CUDA BF16、次正规/FTZ、近中点、实际权重及候选率、匹配后资源、全量回归、真实工业学习与全部原有效待验统一验证。
 - [x] EC-141：实际匹配后阶段权重/N 下溢的厚度解析 VJP、正常/小 h0、正负、二次/线性、真零、外部上游、原角点 VJP、普通/禁用/冻结、原前向逐位一致及真实双板 N+1 FP32/CPU BF16 checkpoint 厚度预测头；新增2项通过，完整 set_supervision 55项（54通过、1目标CUDA BF16跳过）。
 - [ ] EC-141：目标 Windows/CUDA BF16、次正规/FTZ、实际反向与 checkpoint、资源、全量回归及全部旧待验集中完成。
+
+- [x] EC-142：实际极小 EOS 阶段组系数的解析 VJP、假零/假非零、独立 binary64 参考、正常路径与原前向、尾部、非有限上游、真实双板 N+1 FP32/CPU BF16 checkpoint 及 FP32 EOS 预测头；完整 set_supervision 57项（56通过、1目标CUDA BF16跳过）。
+- [ ] EC-142：目标 Windows/CUDA BF16、FTZ、实际组系数与 checkpoint、完整实机回归及全部旧待验集中完成。

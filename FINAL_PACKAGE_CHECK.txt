@@ -1,11 +1,11 @@
-RGFormer v4.1.141 / EC-141 · 施工交付记录
+RGFormer v4.1.142 / EC-142 · 施工交付记录
 
-输入包：026-140d4cf3-3136-4711-9b59-8ebae35bfe99-RGFormer_Construction_140_v4.1.140.zip
-输入 SHA256：e0f36d3096847413350a034a472f7e35b4729a8e90a7f8c6e0c2069a17d639a7
-输入 Git HEAD：a223e3cf7af5e4c1eb8bb19ee89dacaf991f3193
-本轮：EC-141 · 阶段 Plate 极小均值系数的厚度解析反向恢复。
-EC-141 修复合法极小阶段 Plate 权重在多板均值反向中提前下溢、后续厚度归一化本可恢复的梯度被错误归零的问题。仅当实际存储 FP32 阶段权重/板数低于 FP32 最低正规值、厚度项启用且选中厚度差有梯度时，通过私有解析 VJP 在二进制工作单位中联合计算上游梯度、阶段权重、板数、厚度权重、h0 与径向斜率，最后恢复物理梯度。原前向加权 loss、未加权日志、D4/Hungarian、公开匹配接口、角点 VJP、原自身预测历史及跨步图保持；普通权重与禁用/冻结厚度仍走原路径。两板实际匹配的厚度 VJP 从 [0,0] 恢复至 [±8.271806125530277e-25]，前向加权值 1.654361342202596e-26 不变。新增2项通过，完整 tests.set_supervision 55项（54通过、1目标CUDA BF16跳过），包括真实双板 RGFormer FP32/CPU BF16 checkpoint 与厚度预测头反向。目标设备FTZ、资源、真实工业学习及全部累计待验集中验证。
-Linux CPU / PyTorch 2.10.0+cpu，CPU线程2。新增2项通过（3.458秒），完整 tests.set_supervision 55项（54通过、1目标CUDA BF16跳过、0失败/错误，29.004秒）。
+输入包：027-2177039b-9efa-477d-9ffc-53ff9eca55f6-RGFormer_Construction_141_v4.1.141.zip
+输入 SHA256：bcf4521a68dc6a0e4ee63826d97b9e51f80012599896d67a2bb80c7ac62c4de6
+输入 Git HEAD：5357cdc91959c2e94bb57da6a9d6b4f9ca53e0e2
+本轮：EC-142 · 平衡 EOS 极小组系数的解析反向恢复。
+EC-142 修复合法极小阶段 EOS 权重在 ADD 组均值及 EOS 半权重反向中提前舍入的问题。仅当实际存储 FP32 EOS 权重/(2N) 低于最低正规值且 logits 有梯度时，在二进制工作单位联合计算上游、阶段权重、组系数和既有 Softplus 斜率，最后恢复 FP32 梯度。保持平衡 BCE 前向、原阶段加权值、未加权日志、Plate/D4/Hungarian、自身预测历史和默认配置不变。两个 ADD 和终止 EOS 的零 logits、阶段权重5u（u=2**-149）时，原 logits VJP [0,0,-u] 恢复为 [u,u,-u]；实际双板 RGFormer 的 FP32 EOS 预测头偏置梯度为 +u，CPU BF16 checkpoint 同样通过。新增2项通过，完整 tests.set_supervision 57项（56通过、1目标CUDA BF16跳过、0失败/错误，30.622秒）。目标设备次正规/FTZ、完整实机与真实数据学习集中验证。
+Linux CPU / PyTorch 2.10.0+cpu，CPU线程2。新增2项通过（2.606秒），完整 tests.set_supervision 57项（56通过、1目标CUDA BF16跳过、0失败/错误，30.622秒）。
 未重跑全量 test_core、training_engine、完整 CLI、真实工业训练或目标设备验收。
 全部原待验及 v4.1.111 历史学习证据保留。
 详细实测、实际修复与边界见 CONSTRUCTION_REPORT.md、DEFERRED_VALIDATION.md。

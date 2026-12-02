@@ -847,3 +847,8 @@ py -3.11 diagnose.py infer --checkpoint model.pt --input scan.txt --timeout-seco
 - Linux CPU 新增2项通过；完整 `tests.set_supervision` 55项（54通过、1目标CUDA BF16跳过、0失败/错误，29.004秒）。目标 Windows/Python3.11/CUDA BF16 统一执行 `py -3.11 -m unittest -v tests.set_supervision tests.training_engine`，重点 `test_stage_mean_thickness_vjp_preserves_tiny_coefficient`、`test_real_tiny_stage_mean_thickness_vjp_reaches_head`，将相同实际存储几何、h0、权重和真实双板 FP32/BF16 checkpoint 监督扩展至 CUDA 核对。
 - 目标设备验证 `frexp/ldexp`、次正规及 FTZ、实际存储阶段权重/N、正常/小 h0、线性/二次、正负与零上游、原始前向与日志、原角点梯度及厚度预测头反向。若原生后端冲刷，记录实际失败阶段，不降正式精度；本轮不宣称修复角点/EOS 的极小阶段梯度、任意上游或高阶导数、后续量化及非候选。
 - 测量候选实际发生率、O(N) 反向工作区、前后向/重算时延及整网显存；本轮未测性能或实际学习。EC-01 至 EC-140 全部原有效待验、完整 test_core、training_engine、CLI、目标 Windows/CUDA、真实 TensorBoard/第三方 PLY、实际工业数据、正常 EOS、P5 和默认容量按 README §7 / DESIGN §11.2 集中验证，无需本轮用户逐项验证。
+
+## EC-142 · 平衡 EOS 极小组系数的解析反向恢复
+
+- [ ] 目标 Windows/Python 3.11/CUDA BF16：复测实际存储阶段权重/(2N) 次正规路径、frexp/ldexp、FTZ、Softplus 极负尾部及非有限保护；重点核对 `TestPlateSetMath.test_balanced_eos_stage_vjp_preserves_subnormal_group_coefficients`（含可用 CUDA 条件分支）及 `TestRealSampleSupervision.test_real_subnormal_eos_group_vjp_reaches_fp32_head` 的目标设备实际 FP32 预测头与 BF16 checkpoint 梯度。CPU 已通过直接相关57项（56通过、1目标 CUDA BF16 跳过）。
+- [ ] 整网真实数据训练、默认容量资源/时延、完整 test_core、training_engine 和 CLI 按原统一入口实测；本轮未测性能或真实学习。不因 CPU 数值修复删除 EC-01 至 EC-141 的有效待验或 v4.1.111 历史证据。正常阶段系数下其他极端上游、全域正确舍入及任意高阶导数不在本轮修复范围。

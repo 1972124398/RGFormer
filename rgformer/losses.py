@@ -1411,6 +1411,68 @@ def _eos_tail_value(mantissa, exponent, weight):
     return torch.ldexp(torch.ldexp(mantissa * wm, exponent - outer), outer)
 
 
+class _StageEOSVJP(torch.autograd.Function):
+    """Balanced BCE VJP before the stage/half/ADD mean rounds.
+
+    For an exceptionally small stage coefficient, the FP32 chain
+    lambda -> lambda/2 -> lambda/(2*N) -> sigmoid can round more than
+    once in the subnormal range. Use the actual stored stage weight,
+    count, upstream and Softplus slope in binary working units. The
+    original forward value and the detached metric are passed through.
+    This is a first-order range repair, not a new objective.
+    """
+
+    @staticmethod
+    def forward(ctx, value, logits, weight):
+        ctx.save_for_backward(logits)
+        ctx.weight = float(np.float32(weight))
+        ctx.count = logits.numel() - 1
+        return value
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        logits, = ctx.saved_tensors
+        with torch.autocast(device_type=logits.device.type, enabled=False):
+            signed = torch.cat((logits[:-1], -logits[-1:]))
+            # Match the existing FP32 Softplus derivative, including the
+            # threshold=20 linear branch and the extreme negative tail.
+            tail = signed < -80.0
+            slope = torch.where(signed > 20.0, 1.0, torch.sigmoid(signed))
+            factor = torch.exp(torch.where(tail, signed, 0.0) * 0.25)
+            finite_g = torch.isfinite(grad_output)
+            finite = torch.isfinite(signed) & finite_g
+
+            gm, ge = torch.frexp(torch.where(finite_g, grad_output, 0.0))
+            wm, we = math.frexp(ctx.weight)
+            nm, ne = math.frexp(ctx.count)
+            common_m = gm * wm
+            common_e = ge + we - 1  # factor 1/2 for each group
+            base_m = torch.cat(((common_m / nm).expand(ctx.count),
+                                common_m.reshape(1)))
+            base_e = torch.cat(((common_e - ne).expand(ctx.count),
+                                common_e.reshape(1)))
+
+            # Never form a physical subnormal group coefficient or
+            # sigmoid tail. The normalized product is restored once.
+            sm, se = torch.frexp(torch.where(finite & ~tail, slope, 1.0))
+            fm, fe = torch.frexp(torch.where(finite & tail, factor, 1.0))
+            f2 = fm * fm
+            recovered = _restore_fp32_units(
+                base_m * torch.where(tail, f2 * f2, sm),
+                base_e + torch.where(tail, 4 * fe, se))
+
+            # Keep the previous propagation for nonfinite logits or
+            # upstreams (the formal sample guard rejects nonfinite logits).
+            half = (grad_output * ctx.weight) * 0.5
+            upstream = torch.cat(((half / ctx.count).expand(ctx.count),
+                                  half.reshape(1)))
+            ordinary = torch.where(tail,
+                (((upstream * factor) * factor) * factor) * factor,
+                upstream * slope)
+            derivative = torch.where(finite, recovered, ordinary)
+            return None, torch.cat((derivative[:-1], -derivative[-1:])), None
+
+
 def _balanced_eos_values(logits: torch.Tensor, weight: float = 1.0):
     """Detached unweighted metric and live weighted balanced BCE.
 
@@ -1425,11 +1487,20 @@ def _balanced_eos_values(logits: torch.Tensor, weight: float = 1.0):
     using exp(p/4) and its mantissa/exponent. The unweighted and weighted
     results are restored independently, not by weighting a rounded metric.
     No FP64 device computation, scalar synchronization, or saved recovery
-    intermediates are needed. The original live analytic VJP is retained.
+    intermediates are needed. Ordinary stage coefficients retain the
+    original live analytic VJP. Only when the stored ADD group coefficient
+    is subnormal do we attach the joint stage/half/count VJP.
     """
+    # Host-only configuration/count test; no device scalar synchronization.
+    # The terminal coefficient can be normal even when the ADD coefficient
+    # is subnormal. Joint arithmetic handles both without double rounding.
+    joint = (torch.is_grad_enabled() and logits.requires_grad
+             and 0.0 < float(np.float32(weight)) / (2 * (logits.numel() - 1))
+                 < torch.finfo(torch.float32).tiny)
+    source = logits.detach() if joint else logits
     # Half weights before adding protect the ordinary wide finite range.
-    ordinary = (0.5 * _mean_nonnegative(fp32_softplus(logits[:-1]), 0)
-                + 0.5 * fp32_softplus(-logits[-1]))
+    ordinary = (0.5 * _mean_nonnegative(fp32_softplus(source[:-1]), 0)
+                + 0.5 * fp32_softplus(-source[-1]))
     live = ordinary if weight == 1.0 else ordinary * weight
     with torch.no_grad():
         signed = torch.cat((logits[:-1], -logits[-1:]))
@@ -1456,7 +1527,9 @@ def _balanced_eos_values(logits: torch.Tensor, weight: float = 1.0):
         else:
             value = torch.where(weighted_risk,
                                 _eos_tail_value(mantissa, exponent, weight), live)
-    if torch.is_grad_enabled() and live.requires_grad:
+    if joint:
+        value = _StageEOSVJP.apply(value, logits, weight)
+    elif torch.is_grad_enabled() and live.requires_grad:
         value = _RecoveredForwardValue.apply(live, value)
     return metric, value
 

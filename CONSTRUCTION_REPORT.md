@@ -1,6 +1,29 @@
-# RGFormer 施工证据 · v4.1.141 / EC-141
+# RGFormer 施工证据 · v4.1.142 / EC-142
 
-本文件集中记录当前施工证据与关键历史实测。EC-141 的生产实现及 CPU 证据如下，EC-140 及更早记录保留。
+本文件集中记录当前施工证据与关键历史实测。EC-142 的生产实现及 CPU 证据如下，EC-141 及更早记录保留。
+
+## EC-142 · 平衡 EOS 极小组系数的解析反向恢复
+
+**状态：** 生产源码整改完成，相关 CPU 监督模块通过。自主选择已复现的平衡 EOS 阶段加权 VJP 缺陷，依据 DESIGN §6.1 及原 FP32/Softplus 契约。输入 Git `5357cdc91959c2e94bb57da6a9d6b4f9ca53e0e2`；输入 ZIP SHA256 `bcf4521a68dc6a0e4ee63826d97b9e51f80012599896d67a2bb80c7ac62c4de6`。
+
+### 实际缺陷与修复
+
+- 令 u=2**-149，实际 FP32 logits [0,0,0]（两次 ADD、一次 EOS），合法 EOS 阶段权重5u，上游1。原链在 stage×0.5 及 ADD 组除以2时提前舍入，得到 logits 梯度 [0,0,-u]；独立 binary64 公式给出每项 [5u/8,5u/8,-5u/4]，各自写回 FP32 为 [u,u,-u]。新生产实现恢复该梯度。原前向加权损失3u、未加权日志 log(2) 不变。另有实际存储 logits [.4054651,.4054651,-.4054651]、权重3u 的原 ADD 假非零梯度恢复为零；负值及混合尾部案例覆盖。
+- `rgformer/losses.py`：在 `_balanced_eos_values` 入口依据 host 已知实际 FP32 阶段权重/(2N)、梯度状态选择联合路径；普通阶段系数沿用原 live graph。仅在候选路径去除旧 EOS 反向链，保持原有前向 BCE、尾部数值恢复及日志计算。`_StageEOSVJP` 保存 logits，在 backward 中将实际上游、阶段权重、ADD 数、两个组的 1/2、既有 FP32 Softplus 斜率联合分解为尾数/指数；极负输入保留 exp(x/4) 的四次乘积工作单位，最后使用 `_restore_fp32_units` 恢复 FP32，终止 EOS 符号独立处理。非有限输入/上游使用原传播表达式，正式样本有限性检查不放松。
+- 不修改 Plate 损失、D4/Hungarian、N+1 展开、自身预测历史、模型参数或配置。新增路径的工作量为 O(N)，没有新增设备 host scalar 同步、FP64 设备计算或持久状态。普通路径仅有 host 判定。前向损失及日志接口不变。
+
+### 实际功能证据
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，CPU线程2。新增两项定向测试通过（2.606秒）；完整 `tests.set_supervision` 57项（56通过、1目标 CUDA BF16 跳过、0失败/错误，30.622秒，退出0）。
+
+- `TestPlateSetMath.test_balanced_eos_stage_vjp_preserves_subnormal_group_coefficients`：独立 binary64 参考，实际存储 FP32 logits、阶段权重及上游；单/多 ADD、假零/假非零、正负/零上游、大/小有限上游、负尾、线性阈值、普通阶段精确对照、no_grad 与非重入 checkpoint、非有限传播。
+- `TestRealSampleSupervision.test_real_subnormal_eos_group_vjp_reaches_fp32_head`：包内真实小容量 RGFormer 与实际双板 fixture，FP32 和 CPU BF16 checkpoint；仅校准实际 EOS 最终 affine 为零 logits，正式训练仍执行完整预测历史、匹配和总 loss。核对三步输出 VJP [u,u,-u]、实际 FP32 EOS 预测头 bias +u、普通 Plate 分支 live 梯度和原前向。未以替代模型或替代损失通过测试。
+- Python 子进程有无关 spreadsheet runtime warmup 警告；unittest 正常退出0，工程不依赖该运行时。未重跑全量 test_core、training_engine、完整 CLI、真实工业训练或目标设备验收。
+
+### 边界及待验
+
+- 本轮是极小阶段 EOS 组系数的一阶 VJP 范围修复，不宣称所有近中点正确舍入、任意高阶导数、正常阶段系数下任意极端上游或后续网络/优化器次正规乘加均已恢复；不改变正常阶段路径，也不将合成极小权重当作推荐训练超参数。
+- 目标 Windows/CUDA BF16 的次正规数、FTZ、frexp/ldexp、最终 FP32 head、实际 backward/checkpoint、默认容量资源及真实数据学习待统一验证；本轮无性能或学习基准。EC-01 至 EC-141 全部原有效待验和 v4.1.111 学习证据继续保留。
 
 ## EC-141 · 阶段 Plate 极小均值系数的厚度解析反向恢复
 

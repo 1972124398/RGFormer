@@ -2051,6 +2051,93 @@ class TestPlateSetMath(unittest.TestCase):
             self.assertFalse(torch.isfinite(metric))
             self.assertFalse(torch.isfinite(value))
 
+    def test_balanced_eos_stage_vjp_preserves_subnormal_group_coefficients(self):
+        from rgformer.components import fp32_softplus
+        from torch.utils.checkpoint import checkpoint
+
+        u = 2.**-149
+
+        def legacy(x, w):
+            return w * (.5 * _mean_nonnegative(fp32_softplus(x[:-1]), 0)
+                        + .5 * fp32_softplus(-x[-1]))
+
+        # Binary64 reference on actual stored FP32 logits, weight and
+        # upstream. Both false-zero and false-nonzero cases are included.
+        cases = [
+            ([-1.0986123, 1.0986123], 5*u),
+            ([.4054651, .4054651, -.4054651], 3*u),
+            ([2., 2., -2.], 7*u),
+            ([0., 0., 0.], 5*u),
+            ([-.4, -.4, 1.1], 5*u),
+            ([-110., -145., 130.], 2.**-126),
+            ([-89., -1., 2.], 2.**-125),
+            ([-1000., 25., -1000.], 3*u),
+            ([0., -2., 1.], .23),  # ordinary stage: exact old VJP
+        ]
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for device in devices:
+            for values, weight in cases:
+                with self.subTest(device=device, values=values, weight=weight):
+                    x = torch.tensor(values, device=device, requires_grad=True)
+                    n = x.numel() - 1
+                    signed = torch.cat((x[:-1], -x[-1:])).detach().double()
+                    slope = torch.where(signed > 20., 1., signed.sigmoid())
+                    coeff = x.new_tensor(weight).double()
+                    expected = torch.cat((slope[:-1] * coeff / (2*n),
+                                         -slope[-1:] * coeff / 2))
+                    def calculate(z):
+                        return _balanced_eos_values(z, weight)[1]
+                    with torch.autocast(device, dtype=torch.bfloat16):
+                        with torch.autocast(device, enabled=False):
+                            metric, value = _balanced_eos_values(x, weight)
+                            replay = checkpoint(calculate, x, use_reentrant=False)
+                    self.assertFalse(metric.requires_grad)
+                    self.assertEqual(value.dtype, torch.float32)
+                    with torch.no_grad():
+                        ref_metric, ref_value = _balanced_eos_values(x, weight)
+                        self.assertFalse(ref_value.requires_grad)
+                    torch.testing.assert_close(metric, ref_metric, rtol=0., atol=0.)
+                    torch.testing.assert_close(value, ref_value, rtol=0., atol=0.)
+                    torch.testing.assert_close(replay, value, rtol=0., atol=0.)
+                    for upstream in (1., -.75, 0., 2.**120, 2.**-100):
+                        g = x.new_tensor(upstream)
+                        actual, = torch.autograd.grad(value, x, g, retain_graph=True)
+                        cg, = torch.autograd.grad(replay, x, g, retain_graph=True)
+                        want = (expected * g.double()).float()
+                        torch.testing.assert_close(actual, want, rtol=6e-6, atol=0.)
+                        torch.testing.assert_close(cg, actual, rtol=0., atol=0.)
+                        if weight == .23:
+                            prev, = torch.autograd.grad(legacy(x, weight), x, g)
+                            torch.testing.assert_close(actual, prev, rtol=0., atol=0.)
+                    # Forward metric/value remain unchanged in the ordinary
+                    # mixed-logit examples, and the original chain fails.
+                    if values == [0., 0., 0.]:
+                        prev, = torch.autograd.grad(legacy(x, weight), x)
+                        torch.testing.assert_close(prev, x.new_tensor([0., 0., -u]),
+                                                   rtol=0., atol=0.)
+                        actual, = torch.autograd.grad(value, x)
+                        torch.testing.assert_close(actual, x.new_tensor([u, u, -u]),
+                                                   rtol=0., atol=0.)
+                    if values == [.4054651, .4054651, -.4054651]:
+                        prev, = torch.autograd.grad(legacy(x, weight), x)
+                        self.assertTrue(prev[:-1].ne(0.).all())
+                        self.assertTrue(expected[:-1].float().eq(0.).all())
+
+        # Preserve the old nonfinite propagation, including tail 0*Inf,
+        # and keep genuinely zero upstreams and frozen inputs detached.
+        for values in ([float("inf"), -1000., float("nan")],
+                       [-1000., 0., 1000.], [0., 0., 0.]):
+            x = torch.tensor(values, requires_grad=True)
+            value = _balanced_eos_values(x, 5*u)[1]
+            for upstream in (float("inf"), float("nan")):
+                g = x.new_tensor(upstream)
+                actual, = torch.autograd.grad(value, x, g, retain_graph=True)
+                prev, = torch.autograd.grad(legacy(x, 5*u), x, g)
+                torch.testing.assert_close(actual, prev, rtol=0., atol=0.,
+                                           equal_nan=True)
+        self.assertFalse(_balanced_eos_values(torch.zeros(3), 5*u)[1].requires_grad)
+
+
     def test_balanced_eos_joint_tail_and_stage_weight(self):
         from torch.utils.checkpoint import checkpoint
 
@@ -2848,6 +2935,73 @@ class TestRealSampleSupervision(unittest.TestCase):
                     self.assertTrue(torch.isfinite(seen[1].grad).all())
                 finally:
                     handle.remove()
+
+    def test_real_subnormal_eos_group_vjp_reaches_fp32_head(self):
+        """Actual two ADDs and one EOS, including BF16 head checkpointing."""
+        cfg = load_training_config(ROOT / "configs/smoke.yaml")
+        seed = derive_seed(cfg["train"]["seed"], "space_sampling")
+        with SnapshotIndex(cfg["data"]["database"]) as index:
+            h0 = index.metadata.thickness_scale(cfg["geometry"]["size_floor_normalized"])
+            sample = PlateDataset(index, cfg["data"]["num_points"],
+                cfg["data"]["sampling"]["grid_resolution"], seed)[1]
+        points, mask = sample["points"][None], sample["point_mask"][None]
+        target = Plate.from_mapping(sample["target_plates"])
+        self.assertEqual(target.center.shape[0], 2)
+        u = 2.**-149
+        effective = dict(LOSS, eos=5*u)
+        for amp, cp in (("fp32", False), ("bf16", True)):
+            with self.subTest(amp=amp, checkpoint=cp):
+                torch.manual_seed(142)
+                model = RGFormer(cfg["model"], cfg["geometry"]).train()
+                model.initialize_for_training(h0)
+                model.set_runtime(sampling_seed=seed,
+                    grid_resolution=cfg["data"]["sampling"]["grid_resolution"],
+                    compute=cfg["compute"],
+                    checkpoint=dict.fromkeys(("encoder", "structure", "decoder"), cp))
+                heads = model.prediction_heads
+                last = heads.eos.last
+                # Calibrate only the real final FP32 EOS affine map; zero
+                # logits give exact binary slopes and no EOS-to-history
+                # gradient that could obscure the direct head derivative.
+                with torch.no_grad():
+                    last.weight.zero_()
+                    last.bias.zero_()
+                seen = []
+                def capture(_module, _args, output):
+                    output.eos_logits.retain_grad()
+                    seen.append(output.eos_logits)
+                handle = heads.register_forward_hook(capture)
+                try:
+                    result = sample_training_loss(model, points, mask, target,
+                        amp=amp, h0=h0, effective_loss=effective)
+                    self.assertEqual(len(seen), 3)
+                    actual = torch.cat(seen)
+                    self.assertEqual(actual.dtype, torch.float32)
+                    self.assertTrue(actual.eq(0.).all())
+                    self.assertEqual(result.metrics["loss_eos"].item(),
+                                     F.softplus(torch.tensor(0.)).item())
+                    expected_loss = (effective["plate"] * result.metrics["loss_plate"]
+                                     + effective["eos"] * result.metrics["loss_eos"])
+                    torch.testing.assert_close(result.loss, expected_loss, rtol=0., atol=0.)
+                    # Independent actual-storage reference: lambda/(2N)
+                    # times 1/2, then lambda/2 times -1/2. These per-step
+                    # values are stored in FP32 before reaching the head.
+                    expected = (actual.detach().double().new_tensor(
+                        [1/8, 1/8, -1/4]) * actual.new_tensor(5*u).double()).float()
+                    result.loss.backward()
+                    g = torch.cat([v.grad for v in seen])
+                    torch.testing.assert_close(g, expected, rtol=0., atol=0.)
+                    torch.testing.assert_close(g, actual.new_tensor([u,u,-u]),
+                                               rtol=0., atol=0.)
+                    torch.testing.assert_close(last.bias.grad, expected.sum().reshape(1),
+                                               rtol=0., atol=0.)
+                    self.assertEqual(last.bias.grad.item(), u)
+                    self.assertTrue(torch.isfinite(last.weight.grad).all())
+                    # The ordinary Plate branch remains connected and live.
+                    self.assertTrue(model.prediction_heads.center.last.weight.grad.ne(0.).any())
+                finally:
+                    handle.remove()
+
 
     def test_real_weighted_eos_tail_reaches_training_loss(self):
         # Use the actual model and actual two-plate fixture. Calibrate only
