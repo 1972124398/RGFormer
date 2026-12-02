@@ -864,3 +864,9 @@ py -3.11 diagnose.py infer --checkpoint model.pt --input scan.txt --timeout-seco
 - [ ] 目标 Windows/Python3.11/CUDA BF16 统一运行 `py -3.11 -m unittest -v tests.set_supervision tests.training_engine`，重点 `test_joint_tiny_corner_thickness_cost_preserves_matching`、`test_real_joint_tiny_plate_cost_reaches_training_loss`，将当前 CPU / CPU BF16 校准算例扩展到目标设备。CPU 完整监督模块61项（60通过、1目标CUDA BF16跳过）。
 - [ ] 检查实际存储角点/厚度差、两项极小联合值、独立组件与 total、真零及非有限、D4 角点并列及联合首最小、矩阵/Hungarian/分块、普通及 extended 路径、原中心和厚度 VJP、EC-139/140 阶段工作单位及 EC-141/143 联合反向、实际 FP32 head 和 BF16 checkpoint。目标 CUDA frexp/ldexp、FTZ、scatter/gather、where(out=...) 与实际最近偶数边界待验；不保证全域正确舍入，若冲刷记录实际失败阶段，不降正式精度。
 - [ ] 实测原候选同步、联合缓冲区（按原 pair tile）、候选率、真实板数下矩阵和整网前后向/重算资源。没有本轮性能或真实学习基准。目标 Windows/CUDA、全量 test_core、training_engine、CLI、真实 TensorBoard/第三方 PLY、工业数据、正常 EOS、P5、默认容量及 EC-01 至 EC-143 全部原有效待验保持，按 README §7 / DESIGN §11.2 集中完成，无需本轮单独验证。
+
+## EC-145 · 匹配后极小 Plate 样本均值与阶段权重的联合恢复
+
+- [ ] 目标 Windows/Python3.11/CUDA BF16：统一执行 `py -3.11 -m unittest -v tests.set_supervision tests.training_engine`，重点 `test_selected_plate_mean_before_physical_rounding`、`test_real_selected_plate_mean_at_unit_stage_weight`，将当前 CPU/CPU BF16 诊断扩展至目标设备。CPU 完整监督模块63项（62通过、1目标CUDA BF16跳过）。
+- [ ] 复核实际设备存储几何及 FP32 匹配矩阵、D4/Hungarian 并列、匹配后2**-160工作单位、单位/非单位阶段权重、普通路径与真零、独立样本均值/阶段值、原组件日志、中心/厚度 VJP、真实 checkpoint、frexp/ldexp 与 FTZ；如原生后端冲刷则记录实际失败阶段，不降低正式精度。不保证全域正确舍入，也不恢复更早已丢失的几何量或其他未修复边界。
+- [ ] 测量真实多板样本、普通样本预筛和极小候选率、额外 O(N) 选中工作区、整网显存及前后向/重算时间。无本轮性能或真实工业学习基准。全部 EC-01 至 EC-144 有效待验、完整 test_core/training_engine/CLI、真实 TensorBoard/第三方 PLY、目标 Windows/CUDA、真实工业数据、正常 EOS、P5及默认容量均按 README §7 / DESIGN §11.2 集中验证，无需本轮用户逐项操作。

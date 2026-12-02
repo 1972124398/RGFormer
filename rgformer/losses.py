@@ -1602,19 +1602,21 @@ def _weighted_matched_plate_values(terms: PlateCostTerms, weight: float,
 
 def _weighted_matched_plate_reduction(terms: PlateCostTerms, weight: float,
                                       stage_units: _PlateStageUnits | None):
-    """Recover tiny selected Plate terms before the stage multiplication.
+    """Reduce tiny selected Plate terms before physical FP32 rounding.
 
-    The assignment, D4 minimum, public per-pair costs and unweighted
-    metric still use physical FP32 values. On eligible samples either
-    selected term may retain its own unrounded binary working units;
-    its companion is converted from the original stored physical value
-    if it has no valid recovery. Unselected rows retain their stored total.
-    The original live objective supplies the derivative, including both
-    analytic radial VJPs and the original complete autoregressive graph.
+    Assignment, D4 selection and public per-pair costs remain unchanged.
+    On eligible samples, use each selected term's unrounded binary units
+    when available and convert its companion from stored physical units
+    otherwise. Reduce the selected rows in that common unit, then restore
+    the unweighted sample metric and stage-weighted loss independently.
+    A one-plate metric remains exactly its public per-pair cost. The
+    original live objective supplies the VJP, including both analytic
+    radial derivatives and the complete autoregressive graph.
     """
     values = terms.total
     metric, live = _weighted_plate_values(values, weight)
-    if stage_units is None or stage_units.corner is None:
+    if (stage_units is None or stage_units.corner is None
+            or (values.numel() == 1 and float(np.float32(weight)) == 1.0)):
         return metric, live
 
     with torch.no_grad():
@@ -1640,11 +1642,20 @@ def _weighted_matched_plate_reduction(terms: PlateCostTerms, weight: float,
         work_h = (torch.where(chosen_h, thickness.value, stored_h)
                   if thickness is not None else stored_h)
         working = torch.where(chosen, work_c + work_h, stored)
+        # The physical per-pair cost has already rounded; averaging
+        # those rounded values is not equivalent to rounding the sample
+        # mean once. This matters even at the default stage weight 1.
+        # Share the normal-unit mean, never weight a rounded metric.
+        mean_work = working.mean()
+        eligible = active & chosen.any() & torch.isfinite(mean_work)
+        unit = shift.new_full((), _STAGE_PLATE_UNIT_EXPONENT)
+        if values.numel() > 1:
+            restored_metric = _restore_fp32_units(mean_work, unit)
+            metric = torch.where(eligible & torch.isfinite(restored_metric),
+                                 restored_metric, metric)
         wm, we = math.frexp(float(np.float32(weight)))
-        exponent = shift.new_full((), we + _STAGE_PLATE_UNIT_EXPONENT)
-        restored = _restore_fp32_units(working.mean() * wm, exponent)
-        value = torch.where(active & chosen.any() & torch.isfinite(restored),
-                            restored, live)
+        restored = _restore_fp32_units(mean_work * wm, unit + we)
+        value = torch.where(eligible & torch.isfinite(restored), restored, live)
     if torch.is_grad_enabled() and live.requires_grad:
         value = _RecoveredForwardValue.apply(live, value)
     return metric, value
@@ -1860,7 +1871,13 @@ def sample_training_loss(model, points: torch.Tensor, point_mask: torch.Tensor,
         with phase("train.match"):
             match, stage_units = _match_plate_set(
                 pred, target_plates, beta, h0, thickness_weight,
-                pair_chunk=pair_chunk, collect_stage_units=float(np.float32(lambda_plate)) > 1.0,
+                pair_chunk=pair_chunk,
+                # Multiple physical FP32 costs can lose the sample
+                # mean's last bit before reduction, even at lambda=1.
+                # A nonunit stage can also expose a single rounded cost.
+                # The existing CPU assignment prefilter skips ordinary
+                # samples without additional device synchronization.
+                collect_stage_units=(n > 1 or float(np.float32(lambda_plate)) != 1.0),
                 corner_stage_weight=lambda_plate)
         with phase("train.loss_reduce"):
             terms = match.terms
