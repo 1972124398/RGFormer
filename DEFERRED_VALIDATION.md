@@ -1,17 +1,17 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.115 / EC-115。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.116 / EC-116。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-本轮不新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
+本轮仅新增 EC-116 的 CPU 定向证据，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
 | 环境、数据与资源生命周期 | Windows 路径、SQLite/spawn、真实 DataLoader、快照身份、文件与设备异常；EC-01/07/10–16/19/21 |
 | 网络数学与完整梯度 | GC/CGC、GRC、双记忆、增量 Decoder、FP32/BF16、无效行隔离、checkpoint、高阶导数；EC-02–06/17–27 及后续数值专项 |
 | 几何评价与导出 | CPU float64 有限矩形、面积/材料积分、保守剪枝、协作取消、第三方 PLY；EC-09/12/20/28–35 |
-| FP32 范围与近抵消 | 距离、池化、激活、Softmax、GC 含 EPS、几何/旋转、KNN/插值、协方差、共享归约及 FTZ；EC-36–67/70–89 |
+| FP32 范围与近抵消 | 距离、池化、激活、Softmax、GC 含 EPS、几何/旋转、KNN/插值、协方差、共享归约及 FTZ；EC-36–67/70–89/116 |
 | 训练优化器与状态 | Weight EMA、全局 L2 clip、AdamW、真实累积、多阶段、raw/EMA、严格模型文件；EC-07/10/11/68/69/90/91 |
 | 实际整网和学习 | TensorBoard 真实事件、统一 CLI、真实 EOS、单样本、少量对象、默认容量性能、正式训练与独立部署；P5 及全部资源待验 |
 
@@ -685,3 +685,9 @@ py -3.11 diagnose.py infer --checkpoint model.pt --input scan.txt --timeout-seco
 - 当前 Linux CPU 两项新增定向用例 2/2 通过，相关回归 `python -m unittest -v tests.incremental_decoder tests.set_supervision.TestRealSampleSupervision` 32 项（30 通过、2 CUDA 跳过、0失败/错误）。目标 Windows/Python3.11/PyTorch2.10.0 cu128 重跑这两模块及统一 `test_core`；实际执行 `test_fixed_memory_projection_checkpoint_formal_supervision` 和 `test_fixed_memory_projection_checkpoint_parameter_only_and_skip` 的 CUDA FP32/BF16 分支，核对仅前向一次投影、独立 K/V 参数、checkpoint backward 重放、实际 autocast/SDPA、完整 K/V 及上游梯度、冻结 Decoder/仅参数需梯度、padding/空记忆、RNG、不改变生成状态，实测多阶段冻结/解冻。正式/独立评价和推理仍关闭全部检查点。
 - 正式六层 256 维 Decoder、512+64 记忆 Token 的局部 CPU BF16 saved-tensor hook 去重额外保存存储（不含原 bank/参数及最终 K/V）6,695,040→0 B，FP32 3,549,312→0 B；输入与输出仍存在，非总显存/零内存，前向/反向有重算成本。按 DESIGN §11.2 在实际默认容量、真实板数分布下记录 GPU peak allocated/reserved、局部与完整编码/解码/训练耗时、训练吞吐、重算代价；不以局部保存状态替代整网峰值或承诺速度提升。
 - 原 EC-114/103 历史编码、预测头及关系的重算策略保持；EC-113 未完成联合回归、EC-111 历史单板合成学习证据及所有旧目标环境/真实工业数据/P5 项目继续保留。未重跑全量。
+
+## EC-116 · D4 有限宽角点差范围保护
+
+- 目标 Windows/Python3.11/PyTorch2.10.0 cu128：执行 `tests.set_supervision.TestPlateSetMath.test_component_overflow_d4_equivalence_and_mixed_assignment`、`test_component_overflow_selected_mean_physical_vjp`、完整 `tests.set_supervision` 和统一 `test_core`。当前 Linux CPU 新增2项通过，相关39项（38通过、1 CUDA跳过）；目标实际 CUDA FP32/BF16 外层、有限/非有限传播、D4 选优、原矩阵分块与真实 Hungarian、普通/扩展混合行、全部板参数梯度、大上游、中心高阶方向、FTZ及宽指数边界均需复查。
+- DESIGN §5.2–5.3、§8.3：仅当输入集合中心/相对角点有绝对值大于 FP32_MAX/8 时进入宽路径；只有有限原操作数的非有限角点向量使用八分之一单位恢复，统一候选四角归约后恢复物理量。真实非有限及最终不可表示代价不裁剪。选中宽角点在原可微相对差图返回物理 VJP，普通选中行保留原图。未改变正式数学、模型、配置、梯度或生成机制。缩放原极小分量可能下溢，不承诺所有极端指数与近最大值正确舍入。
+- 按 DESIGN §11.2 实测正常矩阵/重算各一次额外范围判定的 CUDA 标量同步、O(N+M) 临时检查、宽 tile 额外补偿/工作区和选中行压缩，实际默认容量匹配时间、整网峰值及吞吐；当前仅功能诊断，未测性能，不宣称加速。原 EC-115 等全部历史待验、EC-113 未完成联合回归、真实工业学习及正常 EOS 保留；v4.1.111 学习证据原样继承，非本轮重跑。

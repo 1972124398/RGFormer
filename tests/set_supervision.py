@@ -88,6 +88,139 @@ def full_graph_d4_reference(delta, beta, corner_indices, permutations):
 
 
 class TestPlateSetMath(unittest.TestCase):
+    def test_component_overflow_d4_equivalence_and_mixed_assignment(self):
+        """A finite wide rectangle must not poison its own D4 zero minimum."""
+        from rgformer.geometry import stack_plates
+
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        limit = torch.finfo(torch.float32).max
+        u = 2. ** -0.5
+        for device in devices:
+            with self.subTest(device=device):
+                rotation = torch.tensor([[[u, -u, 0.], [u, u, 0.], [0., 0., 1.]]],
+                                        device=device)
+                wide = Plate(torch.zeros(1, 3, device=device), rotation,
+                             torch.full((1, 2), .9 * limit, device=device),
+                             torch.full((1, 1), H0, device=device))
+                ordinary = Plate(*(v.to(device) for v in axis_plates([.2], H0).as_dict().values()))
+                # At least one unused pair of opposite rotated corners
+                # has a component difference larger than FP32_MAX.
+                from rgformer.geometry import midplane_corners
+                offsets = midplane_corners(wide, relative=True)
+                self.assertTrue(torch.isinf(offsets[:, :, None] - offsets[:, None, :]).any())
+                for equivalent in d4_representations(wide):
+                    value = plate_cost_matrix(wide, equivalent, .02, H0, .02)
+                    self.assertTrue(torch.equal(value, torch.zeros_like(value)))
+                p = stack_plates([wide, ordinary])
+                p = Plate(*(v.detach().requires_grad_() for v in p.as_dict().values()))
+                equivalent = list(d4_representations(wide))[3]
+                q = stack_plates([ordinary, equivalent])
+                with torch.autocast(device_type=device, dtype=torch.bfloat16):
+                    matrix = plate_cost_matrix(p, q, .02, H0, .02, pair_chunk=1)
+                    larger = plate_cost_matrix(p, q, .02, H0, .02, pair_chunk=4)
+                    self.assertTrue(torch.isfinite(matrix).all())
+                    self.assertTrue(torch.equal(matrix, larger))
+                    result = match_plate_set(p, q, .02, H0, .02, pair_chunk=1)
+                self.assertEqual(result.col_indices.tolist(), [1, 0])
+                self.assertTrue(torch.equal(result.terms.total, torch.zeros_like(result.terms.total)))
+                grads = torch.autograd.grad(result.terms.total.sum(), tuple(p.as_dict().values()))
+                for grad in grads:
+                    self.assertTrue(torch.equal(grad, torch.zeros_like(grad)))
+
+    def test_component_overflow_selected_mean_physical_vjp(self):
+        """Some chosen corner differences overflow although their mean fits."""
+        import math
+        from rgformer.geometry import stack_plates, midplane_corners
+        from rgformer import losses
+
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        limit = torch.finfo(torch.float32).max
+        for device in devices:
+            def make(center, extent, angle=0.):
+                c, s = math.cos(angle), math.sin(angle)
+                return Plate(*(v.requires_grad_() for v in (
+                    torch.tensor([center], dtype=torch.float32, device=device),
+                    torch.tensor([[[c, -s, 0.], [s, c, 0.], [0., 0., 1.]]],
+                                 dtype=torch.float32, device=device),
+                    torch.tensor([extent], dtype=torch.float32, device=device),
+                    torch.full((1, 1), H0, device=device))))
+
+            cases = [
+                (make([.55*limit, .05*limit, .02*limit], [.9*limit, .25*limit]),
+                 make([-.2*limit, -.01*limit, 0.], [.1*limit, .2*limit], .11), .02),
+                # The center subtraction itself overflows. A wide beta
+                # makes the actual four-corner SmoothL1 mean representable.
+                (make([.8*limit, 0., 0.], [.6*limit, .2*limit]),
+                 make([-.4*limit, 0., 0.], [.2*limit, .2*limit]), .9*limit),
+            ]
+            for n, (p, q, beta) in enumerate(cases):
+                with self.subTest(device=device, case=n):
+                    with torch.no_grad():
+                        raw_delta = losses._corner_delta(
+                            p.center, q.center, midplane_corners(p, relative=True),
+                            midplane_corners(q, relative=True))
+                        self.assertTrue((~torch.isfinite(raw_delta)).any())
+                    # Independent float64 geometry and eight-permutation
+                    # physical SmoothL1; production stays FP32 on device.
+                    pd = Plate(*(v.detach().double().requires_grad_() for v in p.as_dict().values()))
+                    qd = Plate(*(v.detach().double().requires_grad_() for v in q.as_dict().values()))
+                    reference = direct_pair(pd, qd, 0, 0, beta, H0, .02)
+                    matrix = plate_cost_matrix(p, q, beta, H0, .02)
+                    matched = match_plate_set(p, q, beta, H0, .02).terms.total
+                    self.assertEqual(matched.dtype, torch.float32)
+                    self.assertTrue(torch.equal(matched.detach(), matrix.reshape(-1)))
+                    self.assertTrue(torch.isfinite(matched).all())
+                    self.assertLess(abs(float(matched.item()) - reference.item()) / limit, 2e-6)
+                    fields = tuple(p.as_dict().values()) + tuple(q.as_dict().values())
+                    ref_fields = tuple(pd.as_dict().values()) + tuple(qd.as_dict().values())
+                    actual_grads = torch.autograd.grad(matched.sum(), fields, retain_graph=True)
+                    expected_grads = torch.autograd.grad(reference, ref_fields, retain_graph=True)
+                    for actual, expected in zip(actual_grads, expected_grads):
+                        self.assertTrue(torch.isfinite(actual).all())
+                        scale = max(1e-8, expected.abs().amax().item())
+                        self.assertLessEqual((actual.double()-expected).abs().amax().item(),
+                                             2e-6*scale + 1e-8)
+
+                    if n == 0:
+                        # Large incoming VJP: no intermediate eight-times
+                        # gradient overflow. Only center is requested.
+                        large = matched.new_full(matched.shape, .75*limit)
+                        grad = torch.autograd.grad(matched, p.center, large,
+                                                   retain_graph=True)[0]
+                        expected = expected_grads[0] * large.double()
+                        torch.testing.assert_close(grad.double(), expected, rtol=2e-6,
+                                                   atol=1e-7)
+                        # Higher-order center direction remains connected
+                        # through the selected live scaled geometry.
+                        g = torch.autograd.grad(matched.sum(), p.center, create_graph=True)[0]
+                        gd = torch.autograd.grad(reference, pd.center, create_graph=True)[0]
+                        direction = p.center.new_tensor([[0., .25*limit, 0.]])
+                        h = torch.autograd.grad(g, p.center, direction)[0]
+                        hd = torch.autograd.grad(gd, pd.center, direction.double())[0]
+                        torch.testing.assert_close(h.double(), hd, rtol=3e-5, atol=1e-6)
+                        # Mixed selected rows use their own original VJPs.
+                        small = make([.1, .2, .3], [.4, .2])
+                        target = make([.2, .2, .3], [.4, .2])
+                        baseline = matched_plate_cost(small, target, beta, H0, .02)
+                        mixed = matched_plate_cost(stack_plates([p, small]),
+                                                   stack_plates([q, target]), beta, H0, .02)
+                        self.assertTrue(torch.equal(mixed[1:], baseline))
+                        gs = torch.autograd.grad(baseline.sum(), small.center)[0]
+                        gm = torch.autograd.grad(mixed.sum(), small.center)[0]
+                        self.assertTrue(torch.equal(gs, gm))
+
+            # True unrepresentable cost and truly nonfinite geometry are
+            # still rejected, rather than clipped or treated as a match.
+            p = make([.9*limit, .9*limit, 0.], [.2*limit, .2*limit])
+            q = make([-.9*limit, -.9*limit, 0.], [.2*limit, .2*limit])
+            self.assertTrue(torch.isinf(plate_cost_matrix(p, q, .02, H0, .02)).all())
+            with self.assertRaises(FloatingPointError):
+                match_plate_set(p, q, .02, H0, .02)
+            bad = Plate(q.center.detach().clone(), q.rotation, q.extent, q.thickness)
+            bad.center[0, 0] = torch.nan
+            with self.assertRaises(FloatingPointError):
+                match_plate_set(p, bad, .02, H0, .02)
+
     def test_selected_d4_radial_graph_all_permutations_ties_and_units(self):
         from rgformer import losses
         from torch.utils.checkpoint import checkpoint

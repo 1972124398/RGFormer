@@ -19,7 +19,7 @@ from .measurement import phase
 from .numeric_contract import require_fp32_scalar
 from .geometry import (D4_PERMUTATIONS, Plate, midplane_corners,
                        require_finite_predictions, stack_plates, take_plates,
-                       spatial_norm_half_units)
+                       spatial_norm_half_units, _scaled_norm_parts, _norm_vjp)
 
 
 # Internal scratch-space budget (plate pairs, not a plate-count limit).
@@ -370,6 +370,15 @@ def _radial_corner_terms(delta, beta):
     return radial, half_units
 
 
+def _gather_d4_corners(delta, selection, corner_indices, permutations):
+    """Read the four chosen live vectors, without a full radial backward graph."""
+    shape = delta.shape[:-3]
+    flat = delta.reshape(-1, 4, 4, 3)
+    columns = permutations[selection.reshape(-1)]
+    rows = torch.arange(flat.shape[0], device=delta.device)[:, None]
+    return flat[rows, corner_indices, columns, :].reshape(*shape, 4, 3)
+
+
 def _d4_corner_cost(delta, beta, corner_indices, permutations):
     """Select the exact D4 minimum; differentiate only its four corners.
 
@@ -395,11 +404,7 @@ def _d4_corner_cost(delta, beta, corner_indices, permutations):
     # saves indices rather than a second copy of the full delta for its VJP.
     # Reshape just the leading pair axes, so the helper also works on a
     # broadcast matrix of pairs if called differentiably.
-    shape = delta.shape[:-3]
-    flat = delta.reshape(-1, 4, 4, 3)
-    columns = permutations[best.indices.reshape(-1)]
-    rows = torch.arange(flat.shape[0], device=delta.device)[:, None]
-    chosen = flat[rows, corner_indices, columns, :].reshape(*shape, 4, 3)
+    chosen = _gather_d4_corners(delta, best.indices, corner_indices, permutations)
 
     # Use the original norm, SmoothL1, mixed-unit mean and analytic VJPs.
     # All chosen values are read from live delta; selection alone is
@@ -484,11 +489,164 @@ def _corner_delta(pred_centers, ref_centers, pred_offsets, ref_offsets):
     return (delta + low) + tail
 
 
+def _corner_range_risk(*fields):
+    """One per-set decision, not a synchronization for every pair tile.
+
+    A corner difference combines four FP32 operands. Below this conservative
+    bound none of the ordinary component sums/subtractions can overflow.
+    Nonfinite inputs are still handled by the existing loss failure path.
+    """
+    limit = torch.finfo(torch.float32).max * 0.125
+    with torch.no_grad():
+        values = torch.cat(tuple(field.reshape(-1) for field in fields))
+        return bool((values.abs() > limit).any().item())
+
+
+def _extended_corner_vectors(delta, pred_centers, ref_centers, pred_offsets, ref_offsets):
+    """Use eighth units only for vectors with an overflowing component.
+
+    Four finite FP32 components, divided by eight before subtraction and
+    addition, have total magnitude at most FP32_MAX/2 along each axis.
+    Their 3D norm also fits in these units. Reuse the existing compensated
+    relative-corner formula, not rounded absolute world corners.
+
+    A truly nonfinite input is not a candidate for recovery. Keep original
+    finite components when possible, including their compensated rounding.
+    The scaled vector stays live for higher derivatives in the wide VJP.
+    """
+    with torch.no_grad():
+        finite_pair = (torch.isfinite(pred_centers).all(dim=-1)
+                       & torch.isfinite(ref_centers).all(dim=-1)
+                       & torch.isfinite(pred_offsets).all(dim=(-2, -1))
+                       & torch.isfinite(ref_offsets).all(dim=(-2, -1)))
+        finite_components = torch.isfinite(delta)
+        wide = (~finite_components.all(dim=-1)) & finite_pair[..., None, None]
+    scaled = _corner_delta(pred_centers * 0.125, ref_centers * 0.125,
+                           pred_offsets * 0.125, ref_offsets * 0.125)
+    scaled = torch.where(finite_components, delta * 0.125, scaled)
+    # The branch is used only on exceptional corners. Mask other values
+    # before norm operations, rather than trying to hide NaN after a norm.
+    return scaled.masked_fill(~wide[..., None], 0.0), wide
+
+
+def _extended_corner_radials(delta, scaled, wide, beta):
+    """Ordinary, half-unit, and exceptional eighth-unit radial costs.
+
+    Existing finite vectors retain the exact original radial path. For an
+    overflowing component, the recovered vector may in fact have a finite
+    physical length after cancellation. In that case use the original
+    beta and radial formula before converting its cost to eighth units.
+    Otherwise the physical length exceeds every representable beta and
+    its cost is linear: (distance - beta/2)/8.
+    """
+    ordinary, half = _radial_corner_terms(
+        delta.masked_fill(wide[..., None], 0.0), beta)
+    scale, _, length = _scaled_norm_parts(scaled)
+    distance = (scale * length).squeeze(-1)
+    physical = distance * 8.0
+    beta_t = physical.new_tensor(beta)
+    eighth = torch.where(torch.isfinite(physical),
+                         _rho_forward(physical, beta_t) * 0.125,
+                         distance - beta_t * 0.0625)
+    return ordinary, half, eighth
+
+
+def _extended_corner_mean(ordinary, half, eighth, wide):
+    """Restore physical units only after each D4 candidate's four-term mean."""
+    regular = _corner_mean_in_original_units(ordinary, half)
+    common = torch.where(wide, eighth,
+                         torch.where(half, ordinary * 0.25, ordinary * 0.125))
+    extended = _scaled_nonnegative_mean(common, -1, opposite_pairs=True) * 8.0
+    return torch.where(wide.any(dim=-1), extended, regular)
+
+
+class _ExtendedSelectedCornerMean(torch.autograd.Function):
+    """Physical VJP of a selected four-corner mean with extended range.
+
+    The unscaled delta can have nonfinite values from its FP32 additions,
+    but its additive VJP to the input centers and offsets is still exact.
+    Return the physical corner gradient to that graph, not to an artificial
+    eight-times-upstream / one-eighth-input chain (which could itself
+    overflow). The live scaled vector supplies direction and higher-order
+    dependence, never a second first-order gradient to the same geometry.
+    """
+
+    @staticmethod
+    def forward(ctx, delta, scaled, wide, beta):
+        ctx.save_for_backward(delta, scaled, wide)
+        ctx.beta = beta
+        ordinary, half, eighth = _extended_corner_radials(delta, scaled, wide, beta)
+        return _extended_corner_mean(ordinary, half, eighth, wide)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        delta, scaled, wide = ctx.saved_tensors
+        with torch.autocast(device_type=delta.device.type, enabled=False):
+            vector = torch.where(wide[..., None], scaled, delta)
+            scale, direction_units, length = _scaled_norm_parts(vector)
+            distance = scale * length
+            physical = torch.where(wide[..., None], distance * 8.0, distance)
+            beta_t = distance.new_tensor(ctx.beta)
+            small = physical < beta_t
+            upstream = grad_output[..., None, None] * 0.25
+            quadratic = _quadratic_vjp(
+                physical.masked_fill(~small, 0.0), beta_t,
+                upstream.expand_as(physical).masked_fill(~small, 0.0))
+            radial_grad = torch.where(small, quadratic, upstream)
+            grad = _norm_vjp(vector, scale, direction_units, length, radial_grad)
+            return grad, None, None, None
+
+
+def _extended_d4_corner_cost(delta, scaled, wide, beta, corner_indices, permutations):
+    """Same D4 selection, including the first-minimum rule, in physical units."""
+    with torch.no_grad():
+        ordinary, half, eighth = _extended_corner_radials(delta, scaled, wide, beta)
+        means = _extended_corner_mean(
+            ordinary[..., corner_indices, permutations],
+            half[..., corner_indices, permutations],
+            eighth[..., corner_indices, permutations],
+            wide[..., corner_indices, permutations])
+        best = means.min(dim=-1)
+    if not (torch.is_grad_enabled() and delta.requires_grad):
+        return best.values
+    del ordinary, half, eighth, means
+    chosen = _gather_d4_corners(delta, best.indices, corner_indices, permutations)
+    chosen_scaled = _gather_d4_corners(scaled, best.indices, corner_indices, permutations)
+    # Use exactly the same selected indices for the unit indicator.
+    chosen_wide = _gather_d4_corners(
+        wide[..., None].expand(*wide.shape, 3), best.indices,
+        corner_indices, permutations)[..., 0]
+
+    # A wide input may select four ordinary corners (e.g. identical very
+    # large rectangles). Keep their original graph, not an inactive wide
+    # VJP at a zero vector. Compact the exceptional selected rows only in
+    # this rare range path; ordinary training never constructs these indices.
+    use_extended = chosen_wide.any(dim=-1).reshape(-1)
+    extended_rows = use_extended.nonzero(as_tuple=True)[0]
+    if extended_rows.numel() == 0:
+        radial, half = _radial_corner_terms(chosen, beta)
+        return _MixedUnitCornerMean.apply(radial, half)
+    if extended_rows.numel() == use_extended.numel():
+        return _ExtendedSelectedCornerMean.apply(chosen, chosen_scaled, chosen_wide, beta)
+
+    normal_rows = (~use_extended).nonzero(as_tuple=True)[0]
+    flat = chosen.reshape(-1, 4, 3)
+    radial, half = _radial_corner_terms(flat[normal_rows], beta)
+    regular = _MixedUnitCornerMean.apply(radial, half)
+    extended = _ExtendedSelectedCornerMean.apply(
+        flat[extended_rows], chosen_scaled.reshape(-1, 4, 3)[extended_rows],
+        chosen_wide.reshape(-1, 4)[extended_rows], beta)
+    result = chosen.new_zeros(use_extended.shape)
+    return (result.index_copy(0, normal_rows, regular)
+            .index_copy(0, extended_rows, extended).reshape(best.values.shape))
+
+
 def _pair_terms(pred_centers: torch.Tensor, ref_centers: torch.Tensor,
                 pred_offsets: torch.Tensor, ref_offsets: torch.Tensor,
                 pred_h: torch.Tensor, ref_h: torch.Tensor, *,
                 corner_indices: torch.Tensor, permutations: torch.Tensor,
-                beta: float, h0: float, thickness_weight: float) -> PlateCostTerms:
+                beta: float, h0: float, thickness_weight: float,
+                protect_wide: bool = False) -> PlateCostTerms:
     """Broadcast over paired dimensions; last corner dimensions are [4,3].
 
     Form D[k,l] only once, never an eight-permutation distance tensor.
@@ -503,7 +661,13 @@ def _pair_terms(pred_centers: torch.Tensor, ref_centers: torch.Tensor,
     delta = _corner_delta(pred_centers, ref_centers, pred_offsets, ref_offsets)
     # [...,4,4] radial SmoothL1, NOT componentwise. A finite corner
     # norm may exceed FP32 although the selected four-corner mean fits.
-    corner = _d4_corner_cost(delta, beta, corner_indices, permutations)
+    if protect_wide:
+        scaled, wide = _extended_corner_vectors(
+            delta, pred_centers, ref_centers, pred_offsets, ref_offsets)
+        corner = _extended_d4_corner_cost(
+            delta, scaled, wide, beta, corner_indices, permutations)
+    else:
+        corner = _d4_corner_cost(delta, beta, corner_indices, permutations)
     abs_h = (pred_h - ref_h).abs()
     if thickness_weight == 0.0:
         # A disabled loss must not evaluate an unneeded, potentially
@@ -538,6 +702,7 @@ def plate_cost_matrix(pred: Plate, target: Plate, beta: float, h0: float,
         b = midplane_corners(target, relative=True)
         pred_h, ref_h = pred.thickness[:, 0], target.thickness[:, 0]
         corner_indices, permutations = _d4_indices(a.device)
+        protect_wide = _corner_range_risk(pred.center, target.center, a, b)
         costs = a.new_empty((n, m), dtype=torch.float32)
         cols = min(m, pair_chunk)
         rows = max(1, pair_chunk // cols)
@@ -548,7 +713,8 @@ def plate_cost_matrix(pred: Plate, target: Plate, beta: float, h0: float,
                     pred.center[si, None], target.center[None, sj],
                     a[si, None], b[None, sj], pred_h[si, None], ref_h[None, sj],
                     corner_indices=corner_indices, permutations=permutations,
-                    beta=beta, h0=h0, thickness_weight=thickness_weight)
+                    beta=beta, h0=h0, thickness_weight=thickness_weight,
+                    protect_wide=protect_wide)
                 costs[si, sj] = terms.total
         return costs
 
@@ -560,12 +726,14 @@ def matched_plate_terms(pred: Plate, target: Plate, beta: float, h0: float,
     beta, h0, thickness_weight = _cost_parameters(beta, h0, thickness_weight)
     with torch.autocast(device_type=pred.center.device.type, enabled=False):
         corner_indices, permutations = _d4_indices(pred.center.device)
+        a = midplane_corners(pred, relative=True)
+        b = midplane_corners(target, relative=True)
         return _pair_terms(
-            pred.center, target.center,
-            midplane_corners(pred, relative=True), midplane_corners(target, relative=True),
+            pred.center, target.center, a, b,
             pred.thickness[:, 0], target.thickness[:, 0],
             corner_indices=corner_indices, permutations=permutations,
-            beta=beta, h0=h0, thickness_weight=thickness_weight)
+            beta=beta, h0=h0, thickness_weight=thickness_weight,
+            protect_wide=_corner_range_risk(pred.center, target.center, a, b))
 
 
 def matched_plate_cost(pred: Plate, target: Plate, beta: float, h0: float,

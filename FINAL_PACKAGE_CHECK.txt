@@ -1,13 +1,14 @@
-RGFormer v4.1.115 / EC-115 · 施工交付核验
+RGFormer v4.1.116 / EC-116 · 施工交付核验
 
-输入包：RGFormer_Construction_114_v4.1.114.zip
-输入 SHA256：e564695e4fb0b07dd328a35f69a4fc91f470ca9b9d1475fa3a43db286c4cc2fc
-输入 Git HEAD：a6d9217d610ad963f56cebe3c34912c64171edd5
-本轮：原 decoder checkpoint 下固定双记忆 K/V 投影独立非重入重算，保留一次前向投影、固定 Memory、跨步梯度及 RNG。
-正式技术/数据/施工规范、模型结构及配置不变；工程版本递增为4.1.115。
-实际相关 32 项：30通过、2 CUDA跳过、0失败、0错误；新增两项通过。
-正式六层256维 Decoder 局部CPU BF16额外保存存储（外层hook，排除输入/参数/最终K/V）6695040→0字节；FP32 3549312→0字节；同精度输出及梯度逐位一致。非总内存、整网峰值或GPU显存，局部重算增加耗时。
+输入包：RGFormer_Construction_115_v4.1.115.zip
+输入 SHA256：7c3d2c14aaa388da64d35a0d27c8d8e3daabdc39be5c53d716432485ffdb6ebf
+输入 Git HEAD：de4f579088cdf782f07f6b1228b86e3fc940af3f
+本轮：D4 有限宽角点差范围保护、候选物理平均及选中宽角点物理 VJP。
+正式技术/数据/施工规范、网络、训练目标、配置保持不变；工程版本递增为4.1.116。
+实际原版同板及可表示四角平均均NaN，修复后分别为0及约2.5521e38。
 Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，CUDA available=False。
-未重跑全量test_core；EC-113未完成联合回归及真实Windows/CUDA、真实数据/多板学习、正常EOS及资源等原累计待验保持。
+实际相关39项：38通过、1 CUDA跳过、0失败、0错误；新增2项通过。
+未重跑全量test_core；EC-113未完成联合回归及目标Windows/CUDA、真实数据学习、正常EOS、默认容量等原累计待验保持。
+本轮不宣称性能提升；正常范围每次矩阵/配对重算各一次范围判定标量读取，异常范围有额外计算和工作区；极小分量缩放/FTZ及最大值边界待验。
 v4.1.111历史学习证据原样保留在ZIP外层MD/JSON，非本轮重跑。
 功能实测及完整性核验见 CONSTRUCTION_REPORT.md、SHA256SUMS.txt。
