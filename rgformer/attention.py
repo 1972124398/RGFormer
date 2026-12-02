@@ -462,6 +462,30 @@ def _prepare_static_attention_pairs(layout: AttentionKeyLayout, key_mask, *,
                                  _prepare_mirror_segments(chunks, count, query_chunk))
 
 
+def _spatial_sdpa_mask(raw_bias, pair_valid, safe_keys, dtype):
+    """Build one owned, head-major additive mask from the final FP32 affine.
+
+    The MLP has already isolated every hidden affine, but deliberately
+    leaves its final affine unmasked for this consumer. Allocate the final
+    contiguous [B,H,Q,K] tensor directly in the native Q/K/V dtype.
+    In particular, do not first mask a dense FP32 head-last result, then
+    cast another head-last tensor, then clone into the SDPA layout.
+
+    Even in FP32 or with one head, copy=True prevents modifying the Linear
+    output (or a view returned by a module hook). The cast/layout copy and
+    both masked_fill_ operations retain their ordinary autograd rules.
+    First exclude unreal edges, including the dummy key, from the learned
+    bias and its VJP; then impose -inf for every unsafe key. A dummy key
+    thus has exactly zero bias, never -inf, for an entirely empty bank.
+    Preserve unit key stride for the native SDPA backend.
+    """
+    mask = raw_bias.permute(0, 3, 1, 2).to(
+        dtype=dtype, memory_format=torch.contiguous_format, copy=True)
+    mask.masked_fill_(~pair_valid[:, None, :, :], 0)
+    mask.masked_fill_(~safe_keys[:, None, None, :], -torch.inf)
+    return mask
+
+
 class SpatialAttention(nn.Module):
     def __init__(self, query_dim: int, key_dim: int, heads: int, cfg: dict):
         super().__init__()
@@ -525,12 +549,13 @@ class SpatialAttention(nn.Module):
                 # and static distance sources have the identical real-edge
                 # mask. Thus all four channels of ignored rows are already
                 # zero, even for a dummy key. Do not allocate another full
-                # descriptor merely to mask those same rows. Continue to
-                # mask EVERY affine output, before activation and dropout.
+                # descriptor merely to mask those same rows. Still mask
+                # every hidden affine before activation and dropout. The
+                # final affine is isolated by the immediate SDPA mask build
+                # rather than through a separate dense FP32 masked result.
                 spatial = self.bias(pair.features, valid=pair.valid,
-                                    _input_masked=True).permute(0, 3, 1, 2)
-                attn_mask = spatial.to(q.dtype).masked_fill(
-                    ~safe_keys[:, None, None, :], -torch.inf)
+                                    _input_masked=True, _defer_final_mask=True)
+                attn_mask = _spatial_sdpa_mask(spatial, pair.valid, safe_keys, q.dtype)
         result = F.scaled_dot_product_attention(
             q, k, v, attn_mask=attn_mask,
             dropout_p=self.dropout if self.training else 0.0, is_causal=False)

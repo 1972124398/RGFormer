@@ -347,35 +347,44 @@ class MLP(nn.Module):
     def last(self) -> nn.Linear:
         return self.linears[-1]
 
-    def after_first(self, x: torch.Tensor, *, valid: torch.Tensor | None = None) -> torch.Tensor:
+    def after_first(self, x: torch.Tensor, *, valid: torch.Tensor | None = None,
+                    _defer_final_mask: bool = False) -> torch.Tensor:
         """Continue from the first affine, masking ignored rows before activation.
 
         `valid`, when supplied, broadcasts over all non-channel dimensions.
-        Mask each affine output, not just the final result: a discarded
-        non-finite hidden activation can otherwise poison backward (0*Inf).
+        Mask every hidden affine before activation: a discarded non-finite
+        hidden value can otherwise poison backward (0*Inf). By default the
+        final affine is masked too. Only the spatial Attention reader may
+        defer that final mask to its immediately following SDPA mask builder.
         The same dense shapes and dropout calls are retained.
         """
-        if valid is not None:
-            x = x.masked_fill(~valid[..., None], 0)
-        for layer in self.linears[1:]:
+        invalid = ~valid[..., None] if valid is not None else None
+        last = len(self.linears) - 1
+        if invalid is not None and (last or not _defer_final_mask):
+            x = x.masked_fill(invalid, 0)
+        for index, layer in enumerate(self.linears[1:], 1):
             x = layer(self.dropout(self.activation(x)))
-            if valid is not None:
-                x = x.masked_fill(~valid[..., None], 0)
+            if invalid is not None and (index != last or not _defer_final_mask):
+                x = x.masked_fill(invalid, 0)
         return x
 
     def forward(self, x: torch.Tensor, *, valid: torch.Tensor | None = None,
-                _input_masked: bool = False) -> torch.Tensor:
+                _input_masked: bool = False,
+                _defer_final_mask: bool = False) -> torch.Tensor:
         """Apply the dense MLP with optional ignored-row isolation.
 
         Internal producers of already masked geometry may certify that
         every ignored input row is exactly zero with an isolated gradient.
-        Only the redundant input mask is skipped; every affine output
-        still passes through the usual mask before any activation.
-        Ordinary callers retain the original defensive input mask.
+        Only the redundant input mask is skipped. The private final-mask
+        deferral is valid solely when the caller immediately masks the raw
+        final affine (including its VJP) before using it in any computation
+        other than a layout/dtype copy. Every hidden affine remains masked.
+        Ordinary callers retain both defensive input and output masks.
         """
         if valid is not None and not _input_masked:
             x = x.masked_fill(~valid[..., None], 0)
-        return self.after_first(self.first(x), valid=valid)
+        return self.after_first(self.first(x), valid=valid,
+                                _defer_final_mask=_defer_final_mask)
 
 
 def feature_stack(in_dim: int, widths: Sequence[int], *, act="gelu", dropout=0.0):

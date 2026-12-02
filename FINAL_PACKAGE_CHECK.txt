@@ -1,9 +1,9 @@
-RGFormer v4.1.175 / EC-175 · 本轮施工交付记录
+RGFormer v4.1.176 / EC-176 · 本轮施工交付记录
 
-输入包：060-386f2dd2-6552-4148-acf8-5e6e21498150-RGFormer_Construction_174_v4.1.174.zip
-输入 SHA256：2ae0f3927be4572c431a9e3b2e823cfd7d47f86d9db071f9502ff47975170dfa
-输入 Git HEAD：5e31530be0a91a8f1ec570f560f1343bb74fa8c2
-本轮：EC-175 · 空间 Attention 可微位移工作区与已屏蔽描述符直读
-依据 DESIGN §3.3 / §3.5 / §4.4 / §8.3 / §9.2，EC-175 在 EC-174 静态描述符直写基础上，将普通可微空间 Attention 的连续自有减法结果直接原位屏蔽；非连续减法结果保留原 out-of-place 连续化路径，避免改变原范数归约布局。所有现有静态/可微、完整/普通距离/紧凑/镜像/无缓存描述符均在构造时将无效四通道边清零，空间偏置 MLP 直接读取该已屏蔽输入，不再构造相同的整块 descriptor masked copy；每层 affine 输出仍按真实边 mask 屏蔽，普通 MLP 调用保持原防御性输入 mask。保留有向位移、稳定 FP32 norm、真实边和 dummy key 隔离、全 key SDPA、逐层独立 learned bias/Q/K/V、原生 autocast、Dropout/DropPath、两类非重入 checkpoint、完整跨步梯度及1 MiB单集合缓存预算。不通过 detach 或关闭梯度复用工作区，不改源坐标、参数、配置、持久状态、数据/权重 schema。仅在内部生产者已保证输入 mask 及 VJP 隔离时启用 MLP 私有直读提示，不修改其他 MLP 入口。 按实际张量形状，默认 Fine B=1 Q=128 K=1024 的每次 bias 首层输入可避免额外 2,097,152 B FP32 四通道 descriptor 分配；在连续 live 路径另避免 12 B/边的位移 masked copy（例如 B=1 Q=1 K=512 的 Decoder Observation read 为6,144 B，其四通道首层输入另为8,192 B）。此为局部独立分配及实际 storage 直读证据，并非 CUDA allocator 峰值、吞吐或学习改善实测；共享原 descriptor 可能改变持有生命周期。 最终定向 CPU 回归28项全部通过（25.393秒，0失败、0错误、0跳过），包含两项新增专项、既有 Attention、真实 Encoder/Structure 与完整多板 Decoder 训练梯度。目标 Windows/Python3.11/CUDA BF16、真实数据和所有历史有效待验集中验收。
+输入包：061-57fe4f31-bd6e-4f2b-a6bc-fc320c80d3ad-RGFormer_Construction_175_v4.1.175.zip
+输入 SHA256：209c4edc7b5334eb2ee3b9197408f21ba60f43e257229a1679c1146bbb3f9ee8
+输入 Git HEAD：591a18d41e6ad9990cd9240a022ca7af0954ae08
+本轮：EC-176 · 空间 Attention 最终偏置屏蔽与 SDPA 原生布局直接构造
+依据 DESIGN §3.3 / §3.5 / §4.4 / §8.3 / §9.2，EC-176 将空间偏置 MLP 的最后一次 affine 无效边屏蔽延后到紧接的 SDPA 可加掩码构造；每个隐藏 affine 仍在激活与 Dropout 前屏蔽，普通 MLP 保持默认输入/输出防御性屏蔽。最终 FP32 affine 通过一次显式独立 dtype/layout copy 生成原生 Q/K/V dtype 的连续 [B,H,Q,K] 掩码，先原位清除所有 unreal edge，再将 unsafe key 置为 -inf；全空 bank 的 dummy key 保留严格零偏置。源 affine 和描述符不改写，反向及 forward AD 仍经原生算子。保留独立 learned bias/Q/K/V、全 key、原 query_chunk、FP32 几何、静态缓存预算、autocast、Dropout/DropPath、两类非重入 checkpoint 及完整跨步梯度；不修改参数、配置、持久状态或数据/权重 schema。默认 Fine B=1 Q=128 K=1024 H=4，每块显式避免 2,097,152 B FP32 最终 masked copy；BF16 另避免 1,048,576 B head-last cast 中间量，共 3,145,728 B（3 MiB）。这是按原显式张量形状计算的局部独立分配量，非 CUDA allocator 峰值、吞吐或学习收益；布局/dtype copy 后端内部工作区和两次原位屏蔽的实际代价待验。注意内部私有 deferred 调用的 bias MLP forward hook 现在观察到尚未屏蔽的最终 affine；实际 SDPA 输入及普通 MLP 默认输出仍按原语义隔离。 最终定向 CPU 回归30项全部通过（13.333秒，0失败、0错误、0跳过），含两项新增专项、既有静态/可微 Attention、真实 Encoder/Structure 及完整多板 Decoder 梯度。目标 Windows/Python3.11/CUDA BF16、实际依赖、真实数据与全部历史有效待验集中完成。
 本轮未重跑完整 test_core、observation_encoder 整模块、training_engine/CLI；无目标 Windows/CUDA BF16 和真实工业数据库。全部历史有效待验保留。
-VERSION / rgformer.__version__ 更新为4.1.175。原正式设计/数据/整体施工规范、正式/smoke YAML、依赖、人工样例及输入 Git 历史保留。详情见 CONSTRUCTION_REPORT.md、DEFERRED_VALIDATION.md。
+VERSION / rgformer.__version__ 更新为4.1.176。原正式设计/数据/整体施工规范、正式/smoke YAML、依赖、人工样例及输入 Git 历史保留。详情见 CONSTRUCTION_REPORT.md、DEFERRED_VALIDATION.md。

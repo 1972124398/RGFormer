@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和历史勾选状态保留；[x] 仅代表条目明确描述的既有测试范围，绝不意味着目标 GPU 或真实数据验收完成。EC-01 至 EC-174 的既有功能与专项测试保持，EC-175 追加可微 Attention 自有位移屏蔽及已屏蔽描述符首层直读的前后向对照。专项尚待验证事项集中在 DEFERRED_VALIDATION.md，关键历史证据及最新 EC-175 记录见 CONSTRUCTION_REPORT.md。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和历史勾选状态保留；[x] 仅代表条目明确描述的既有测试范围，绝不意味着目标 GPU 或真实数据验收完成。EC-01 至 EC-175 的既有功能与专项测试保持，EC-176 追加空间偏置最终屏蔽与连续原生 dtype SDPA 掩码直接构造的前后向对照。专项尚待验证事项集中在 DEFERRED_VALIDATION.md，关键历史证据及最新 EC-176 记录见 CONSTRUCTION_REPORT.md。
 
 ## P0 · 数据与基础接口
 
@@ -339,3 +339,6 @@ EC-91 整理版不取消任何未完成的验收条款。统一用户验证顺�
 
 - [x] EC-175：连续自有可微位移原位 mask、非连续原布局回退、单侧/双侧 live VJP、二阶导数、forward dual、原源坐标位模式、已屏蔽 descriptor 与首层 Linear 实际 storage 同一、静态/普通/紧凑/镜像/无缓存、真实边隔离、全 key、FP32/CPU BF16、两类 checkpoint、RNG、完整多板梯度；最终28项定向 CPU 回归全部通过。
 - [ ] EC-175：目标 Windows/CUDA BF16、真实设备 layout/FTZ、前后向保留量及 allocator 峰值、实际整网吞吐、真实工业学习及全部累计待验。
+
+- [x] EC-176：最终 affine 延后屏蔽、隐藏层隔离、原生连续 SDPA mask、位模式及单例维步长、raw storage 不改写、无效边 VJP 与 forward dual、零/单/多隐藏、FP32/CPU BF16、checkpoint/RNG、真实 Encoder/Structure/Decoder 多板梯度；30项定向 CPU 回归全通过。
+- [ ] EC-176：目标 Windows/CUDA BF16、原生 SDPA dispatcher、dtype/layout copy 与 allocator 峰值、实际吞吐、真实工业学习及全部累计待验。

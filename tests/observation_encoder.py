@@ -1406,7 +1406,7 @@ class TestSpatialAttention(unittest.TestCase):
         qp0[~qm], kp0[~km] = float("nan"), float("nan")
         bias = module.bias
         original_forward = bias.forward
-        def legacy_bias(x, *, valid=None, _input_masked=False):
+        def legacy_bias(x, *, valid=None, _input_masked=False, _defer_final_mask=False):
             return original_forward(x, valid=valid)
         def legacy_delta(q, k, active, km):
             valid = active[:, :, None] & km[:, None, :]
@@ -1501,6 +1501,157 @@ class TestSpatialAttention(unittest.TestCase):
                 for a, b in zip(old[1], new[1]):
                     torch.testing.assert_close(a, b, rtol=.02 if amp else 2e-5,
                                                atol=.001 if amp else 2e-6)
+                self.assertTrue(torch.equal(old[2], new[2]))
+                self.assertTrue(torch.equal(old[3], new[3]))
+
+    def test_spatial_sdpa_mask_owned_layout_and_derivatives(self):
+        from rgformer.attention import _spatial_sdpa_mask, prepare_attention_keys
+
+        # Include single-head and single-key/query cases: contiguity alone
+        # can allow a nonunit stride on a singleton key dimension.
+        torch.manual_seed(17601)
+        for queries, keys, heads in ((3, 5, 4), (1, 5, 2), (3, 1, 4),
+                                     (3, 5, 1), (1, 1, 1)):
+            qm = torch.ones(2, queries, dtype=torch.bool)
+            km = torch.ones(2, keys, dtype=torch.bool)
+            qm[0, -1] = False
+            if keys > 1:
+                km[0, -1] = False
+            km[1] = False
+            safe = prepare_attention_keys(None, km, spatial_bias=False).safe_keys
+            valid = qm[:, :, None] & km[:, None, :]
+            raw0 = torch.randn(2, queries, keys, heads)
+            # Invalid final affine values must not enter the actual mask.
+            raw0[~valid] = float("nan")
+            raw0[1, 0, 0] = float("inf")
+            if valid.any():
+                raw0[valid] = -0.0
+
+            def legacy(raw, dtype):
+                return (raw.masked_fill(~valid[..., None], 0)
+                        .permute(0, 3, 1, 2).to(dtype)
+                        .masked_fill(~safe[:, None, None, :], -torch.inf))
+
+            for dtype in (torch.float32, torch.bfloat16):
+                with self.subTest(q=queries, k=keys, h=heads, dtype=dtype):
+                    # Clone the same FP32 inputs; backward must be finite
+                    # even when an ignored raw final affine is non-finite.
+                    old_raw = raw0.clone().requires_grad_()
+                    raw = raw0.clone().requires_grad_()
+                    before = raw.detach().view(torch.int32).clone()
+                    old = legacy(old_raw, dtype)
+                    actual = _spatial_sdpa_mask(raw, valid, safe, dtype)
+                    bits = torch.int32 if dtype == torch.float32 else torch.int16
+                    self.assertTrue(torch.equal(actual.view(bits), old.view(bits)))
+                    self.assertEqual(actual.stride(), old.stride())
+                    self.assertEqual(actual.stride(-1), 1)
+                    self.assertTrue(actual.is_contiguous())
+                    self.assertNotEqual(actual.untyped_storage().data_ptr(),
+                                        raw.untyped_storage().data_ptr())
+                    self.assertTrue(torch.equal(raw.detach().view(torch.int32), before))
+                    self.assertTrue((actual[1, :, :, 0] == 0).all())
+                    # Nonzero upstream gradient even at discarded edges.
+                    upstream = torch.randn_like(actual)
+                    g, = torch.autograd.grad(actual, raw, upstream)
+                    e, = torch.autograd.grad(old, old_raw, upstream)
+                    torch.testing.assert_close(g, e, rtol=0, atol=0)
+                    self.assertTrue(torch.isfinite(g).all())
+                    self.assertTrue((g[~valid] == 0).all())
+                    fad = torch.autograd.forward_ad
+                    with fad.dual_level():
+                        dual = fad.make_dual(raw0, torch.randn_like(raw0))
+                        p, t = fad.unpack_dual(_spatial_sdpa_mask(dual, valid, safe, dtype))
+                        ep, et = fad.unpack_dual(legacy(dual, dtype))
+                        self.assertTrue(torch.equal(p.view(bits), ep.view(bits)))
+                        torch.testing.assert_close(t, et, rtol=0, atol=0)
+
+    def test_spatial_bias_final_mask_deferral_real_attention(self):
+        from contextlib import nullcontext
+        from rgformer import attention
+
+        torch.manual_seed(17602)
+        qm = torch.tensor([[True, False, True, True, True], [True] * 5])
+        km = torch.tensor([[True, False, True, True, False, True, True],
+                           [False] * 7])
+        q0, k0 = torch.randn(2, 5, 4), torch.randn(2, 7, 4)
+        qp0, kp0 = torch.randn(2, 5, 3), torch.randn(2, 7, 3)
+        q0[~qm], k0[~km] = float("nan"), float("nan")
+        qp0[~qm], kp0[~km] = float("nan"), float("nan")
+
+        def legacy_mask(raw, valid, safe, dtype):
+            # The legacy MLP already masks the final affine in FP32.
+            return raw.permute(0, 3, 1, 2).to(dtype).masked_fill(
+                ~safe[:, None, None, :], -torch.inf)
+
+        for hidden, amp, cp, live in (([], False, False, True),
+                                      ([], True, True, False),
+                                      ([7], False, True, True),
+                                      ([7, 5], True, True, True)):
+            with self.subTest(hidden=hidden, amp=amp, cp=cp, live=live):
+                cfg = deepcopy(DEFAULT_CONFIG["model"]["encoder"]["block"]["global_attention"])
+                cfg.update(head_dim=2, spatial_bias=True, bias_hidden_dims=hidden,
+                           dropout=.2, projection_dropout=.1)
+                module = SpatialAttention(4, 4, 2, cfg).train()
+                with torch.no_grad():
+                    module.bias.last.bias.fill_(.375)
+                original = module.bias.forward
+                def legacy_bias(x, *, valid=None, _input_masked=False,
+                                _defer_final_mask=False):
+                    return original(x, valid=valid, _input_masked=_input_masked)
+
+                outcomes = []
+                for old in (True, False):
+                    module.zero_grad(set_to_none=True)
+                    q, k = [x.clone().requires_grad_() for x in (q0, k0)]
+                    qp, kp = [x.clone().requires_grad_(live) for x in (qp0, kp0)]
+                    affine, outputs = [], []
+                    def final_affine(_module, _args, output):
+                        affine.append(output)
+                    def final_mlp(_module, _args, kwargs, output):
+                        last = affine.pop()
+                        valid = kwargs["valid"]
+                        self.assertTrue(kwargs["_defer_final_mask"])
+                        self.assertEqual(output.untyped_storage().data_ptr() ==
+                                         last.untyped_storage().data_ptr(), not old)
+                        if old:
+                            self.assertTrue((output[~valid] == 0).all())
+                        else:
+                            self.assertTrue((output[~valid] == .375).all())
+                        outputs.append(output)
+                    h1 = module.bias.last.register_forward_hook(final_affine)
+                    h2 = module.bias.register_forward_hook(final_mlp, with_kwargs=True)
+                    torch.manual_seed(17603)
+                    try:
+                        with (patch.object(module.bias, "forward", legacy_bias)
+                              if old else nullcontext(),
+                              patch.object(attention, "_spatial_sdpa_mask", legacy_mask)
+                              if old else nullcontext()):
+                            with torch.autocast("cpu", dtype=torch.bfloat16, enabled=amp):
+                                y = module(q, qp, qm, k, kp, km, query_chunk=2,
+                                           checkpoint_chunks=cp)
+                            self.assertEqual(len(outputs), 3)
+                            # Ensure the mask builder never mutated final affine.
+                            if not old:
+                                for x in outputs:
+                                    self.assertTrue((x[1] == .375).all())
+                            outputs.clear()
+                            state = torch.get_rng_state().clone()
+                            y.float().square().sum().backward()
+                            after = torch.get_rng_state().clone()
+                    finally:
+                        h1.remove()
+                        h2.remove()
+                    variables = (q, k) + ((qp, kp) if live else ()) + tuple(module.parameters())
+                    grads = [v.grad for v in variables]
+                    self.assertTrue(all(g is not None and torch.isfinite(g).all() for g in grads))
+                    self.assertTrue((y[~(qm & km.any(-1, keepdim=True))] == 0).all())
+                    self.assertTrue((q.grad[~(qm & km.any(-1, keepdim=True))] == 0).all())
+                    self.assertTrue((k.grad[~km] == 0).all())
+                    outcomes.append((y.detach(), tuple(g.clone() for g in grads), state, after))
+                old, new = outcomes
+                self.assertTrue(torch.equal(old[0], new[0]))
+                for a, b in zip(old[1], new[1]):
+                    torch.testing.assert_close(a, b, rtol=0, atol=0)
                 self.assertTrue(torch.equal(old[2], new[2]))
                 self.assertTrue(torch.equal(old[3], new[3]))
 

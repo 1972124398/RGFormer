@@ -1,8 +1,10 @@
-# RGFormer 项目状态 · EC-175
+# RGFormer 项目状态 · EC-176
 
 ## 当前基线
 
-- EC-175 输入 Git `5e31530be0a91a8f1ec570f560f1343bb74fa8c2`。依据 DESIGN §3.3 / §3.5 / §4.4 / §8.3 / §9.2，EC-175 在 EC-174 静态描述符直写基础上，将普通可微空间 Attention 的连续自有减法结果直接原位屏蔽；非连续减法结果保留原 out-of-place 连续化路径，避免改变原范数归约布局。所有现有静态/可微、完整/普通距离/紧凑/镜像/无缓存描述符均在构造时将无效四通道边清零，空间偏置 MLP 直接读取该已屏蔽输入，不再构造相同的整块 descriptor masked copy；每层 affine 输出仍按真实边 mask 屏蔽，普通 MLP 调用保持原防御性输入 mask。保留有向位移、稳定 FP32 norm、真实边和 dummy key 隔离、全 key SDPA、逐层独立 learned bias/Q/K/V、原生 autocast、Dropout/DropPath、两类非重入 checkpoint、完整跨步梯度及1 MiB单集合缓存预算。不通过 detach 或关闭梯度复用工作区，不改源坐标、参数、配置、持久状态、数据/权重 schema。仅在内部生产者已保证输入 mask 及 VJP 隔离时启用 MLP 私有直读提示，不修改其他 MLP 入口。 按实际张量形状，默认 Fine B=1 Q=128 K=1024 的每次 bias 首层输入可避免额外 2,097,152 B FP32 四通道 descriptor 分配；在连续 live 路径另避免 12 B/边的位移 masked copy（例如 B=1 Q=1 K=512 的 Decoder Observation read 为6,144 B，其四通道首层输入另为8,192 B）。此为局部独立分配及实际 storage 直读证据，并非 CUDA allocator 峰值、吞吐或学习改善实测；共享原 descriptor 可能改变持有生命周期。 最终定向 CPU 回归28项全部通过（25.393秒，0失败、0错误、0跳过），包含两项新增专项、既有 Attention、真实 Encoder/Structure 与完整多板 Decoder 训练梯度。目标 Windows/Python3.11/CUDA BF16、真实数据和所有历史有效待验集中验收。
+- EC-176 输入 Git `591a18d41e6ad9990cd9240a022ca7af0954ae08`。依据 DESIGN §3.3 / §3.5 / §4.4 / §8.3 / §9.2，EC-176 将空间偏置 MLP 的最后一次 affine 无效边屏蔽延后到紧接的 SDPA 可加掩码构造；每个隐藏 affine 仍在激活与 Dropout 前屏蔽，普通 MLP 保持默认输入/输出防御性屏蔽。最终 FP32 affine 通过一次显式独立 dtype/layout copy 生成原生 Q/K/V dtype 的连续 [B,H,Q,K] 掩码，先原位清除所有 unreal edge，再将 unsafe key 置为 -inf；全空 bank 的 dummy key 保留严格零偏置。源 affine 和描述符不改写，反向及 forward AD 仍经原生算子。保留独立 learned bias/Q/K/V、全 key、原 query_chunk、FP32 几何、静态缓存预算、autocast、Dropout/DropPath、两类非重入 checkpoint 及完整跨步梯度；不修改参数、配置、持久状态或数据/权重 schema。默认 Fine B=1 Q=128 K=1024 H=4，每块显式避免 2,097,152 B FP32 最终 masked copy；BF16 另避免 1,048,576 B head-last cast 中间量，共 3,145,728 B（3 MiB）。这是按原显式张量形状计算的局部独立分配量，非 CUDA allocator 峰值、吞吐或学习收益；布局/dtype copy 后端内部工作区和两次原位屏蔽的实际代价待验。注意内部私有 deferred 调用的 bias MLP forward hook 现在观察到尚未屏蔽的最终 affine；实际 SDPA 输入及普通 MLP 默认输出仍按原语义隔离。 最终定向 CPU 回归30项全部通过（13.333秒，0失败、0错误、0跳过），含两项新增专项、既有静态/可微 Attention、真实 Encoder/Structure 及完整多板 Decoder 梯度。目标 Windows/Python3.11/CUDA BF16、实际依赖、真实数据与全部历史有效待验集中完成。
+
+- 历史 EC-175 输入 Git `5e31530be0a91a8f1ec570f560f1343bb74fa8c2`。依据 DESIGN §3.3 / §3.5 / §4.4 / §8.3 / §9.2，EC-175 在 EC-174 静态描述符直写基础上，将普通可微空间 Attention 的连续自有减法结果直接原位屏蔽；非连续减法结果保留原 out-of-place 连续化路径，避免改变原范数归约布局。所有现有静态/可微、完整/普通距离/紧凑/镜像/无缓存描述符均在构造时将无效四通道边清零，空间偏置 MLP 直接读取该已屏蔽输入，不再构造相同的整块 descriptor masked copy；每层 affine 输出仍按真实边 mask 屏蔽，普通 MLP 调用保持原防御性输入 mask。保留有向位移、稳定 FP32 norm、真实边和 dummy key 隔离、全 key SDPA、逐层独立 learned bias/Q/K/V、原生 autocast、Dropout/DropPath、两类非重入 checkpoint、完整跨步梯度及1 MiB单集合缓存预算。不通过 detach 或关闭梯度复用工作区，不改源坐标、参数、配置、持久状态、数据/权重 schema。仅在内部生产者已保证输入 mask 及 VJP 隔离时启用 MLP 私有直读提示，不修改其他 MLP 入口。 按实际张量形状，默认 Fine B=1 Q=128 K=1024 的每次 bias 首层输入可避免额外 2,097,152 B FP32 四通道 descriptor 分配；在连续 live 路径另避免 12 B/边的位移 masked copy（例如 B=1 Q=1 K=512 的 Decoder Observation read 为6,144 B，其四通道首层输入另为8,192 B）。此为局部独立分配及实际 storage 直读证据，并非 CUDA allocator 峰值、吞吐或学习改善实测；共享原 descriptor 可能改变持有生命周期。 最终定向 CPU 回归28项全部通过（25.393秒，0失败、0错误、0跳过），包含两项新增专项、既有 Attention、真实 Encoder/Structure 与完整多板 Decoder 训练梯度。目标 Windows/Python3.11/CUDA BF16、真实数据和所有历史有效待验集中验收。
 
 - 历史 EC-174 输入 Git `81a0bc35b38c3cb9c42c11e4f6524768f775b0e9`。依据 DESIGN §3.3 / §8.3 / §9.2，EC-174 补齐 EC-173 的静态几何工作路径：普通流式 Attention（包括未缓存的同集合及独立 query/key 记忆）在两侧坐标均无反向梯度且无 forward-mode tangent 时，直接写最终连续 FP32 四通道描述符；完整、普通距离、镜像与紧凑缓存沿用原选择及消费逻辑。距离缓存准备中的普通整行、镜像缺口和紧凑矩形改为对本次减法新分配的三通道位移原地屏蔽，不再保留独立 masked copy。真实边 mask、FP32 稳定 spatial_norm、全 key SDPA、逐层独立 learned bias、Q/K/V、autocast、Dropout/DropPath、两类非重入 checkpoint 与 RNG、1 MiB 单集合缓存预算均保持。任一侧可微坐标保留原 out-of-place 计算图；forward dual 也不允许静态缓存及 out= 直写，不 detach。不修改参数、配置、持久状态及文件字段。默认 Fine 局部 B=1 Q=128 K=1024 的 CPU profiler 正 self 分配累计：普通流式描述符 10747904→7602176 B；距离准备的位移与 mask 子步骤 3407872→1835008 B。这仅是局部累计分配而非 allocator 峰值、整网速度或 CUDA 显存实测。新增3项 CPU 功能专项，最终26项相关 CPU 测试全部通过（17.752秒，0失败/错误）；目标 Windows/CUDA BF16、真实数据学习及全部旧待验统一完成。
 
@@ -28,7 +30,7 @@
 
 - EC-163 输入 Git `38156b3fc03eb5249a15bbb603d29e87898b1ee1`。依据 DESIGN §3.4 / §8.3，ObservationMemory 在单次构建内按有序源坐标与 mask 的对象身份复用静态插值计划。相同容量的 Encoder stage 可以保留同一 xyz/mask 对象，因此重复的 KNN、精确距离修复、FP32 逆距离权重和有效级布局只准备一次。细源级仍使用采样索引直接 gather；其他级即使与细源级共用坐标，也仍按原插值规则处理。各级独立投影、特征张量、融合权重和梯度保持不变，不按数值相等、存储地址或形状合并不同源，不跨构建保存计划，不新增模型参数、配置或文件字段。真实同容量 Encoder 专项中插值计划构造由2次降至1次，checkpoint 反向不再查询；独立源布局、重复点、空样本、padding、FP32/CPU BF16 与反向对照通过。正式默认不同源容量不因此减少 KNN 次数；目标 GPU 性能及整网学习仍待验。直接相关 CPU 回归16项全部通过（4.877秒）。
 
-- 工程交付版本：**v4.1.175**（第一百七十五轮，EC-175）。
+- 工程交付版本：**v4.1.176**（第一百七十六轮，EC-176）。
 - 正式技术设计 **v4.1.1**、数据契约 **v1.1.1**、整体施工方案 **v3.1**、正式与 smoke YAML 均保持原样。工程版本号不是技术规范修订号。
 - 原 EC-91 源码提交 `2e4a9c4712c9e384c9180202eaf8b500a85c6a07`。上一精简包重建 Git 单提交基线，恢复整理形成 v4.1.91 接续基线 `0864100567b51b1e80e87e48afbfaf2563421a02`；其后完成 EC-92 至 EC-122；此前由输入包 EC-122 提交 `0d73e44f01a5296a9b52b0833c30d847200e8170` 接续完成 EC-123。随后在 EC-123 提交 `ba3253ff88701f058beb9d120502fa389d0c6264` 上完成 EC-124。本轮在 EC-124 提交 `187fd2ac21ddec1c1d6d43dec505608442f7205a` 上完成 EC-125。本轮从 EC-125 提交 `b384df18718b44ec501131fa483c91c98d57109d` 接续完成 EC-126。随后从 EC-126 提交 `cb384e09b30916d11b8809fa4fb5c7c9e6e697bd` 接续完成 EC-127。本轮在 EC-127 提交 `9685305072718dc9d1cea89bb05c1609a2bc1634` 上完成 EC-128。本轮从 EC-128 提交 `28d8fbddb0d85cc739d3770769b2d32e836bc72c` 接续完成 EC-129。原始 ZIP 保留完整历史。
 - EC-130 接续自 EC-129 Git `28e664f2a252390728b7b028bf333ca6107af4ed`。
@@ -270,6 +272,6 @@
 - EC-128：Decoder 历史法向投影宽指数精确抵消残差恢复，实际七维关系和中心/旋转 VJP 定向通过；目标设备与长历史资源待验。
 - EC-127：Decoder 历史中心差低字与法向点积联合补偿，实际关系偏置及中心、旋转梯度恢复；目标设备与长历史资源待验。
 - EC-21 至 EC-132 的身份、无效边隔离、稳定几何/归约、损失、优化与数值补偿成果保留在当前生产源码和全部测试中。已解决的问题不再逐轮追加到本状态文件。
-- 若有明确尚存生产问题，下一次正式施工从 EC-175 接续（下一轮 EC-176），以 AGENTS.md 的恢复施工入口为准；按实际缺陷和正式规范选题，不重新实施已完成功能，不通过增加日志或轮数替代真实整改。
+- 若有明确尚存生产问题，下一次正式施工从 EC-176 接续（下一轮 EC-177），以 AGENTS.md 的恢复施工入口为准；按实际缺陷和正式规范选题，不重新实施已完成功能，不通过增加日志或轮数替代真实整改。
 - 正式默认网络参数量为历史 CPU 构造实测 33,642,375；目标默认容量前后向、资源与真实数据学习未验收。
 - 按 README §7 / DESIGN §11.2 依次完成目标小容量整网、单样本学习、少量真实对象、默认容量性能、正式随机训练及独立部署。待验项不因本轮 CPU 施工删除或视为通过。

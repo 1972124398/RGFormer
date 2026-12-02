@@ -1,6 +1,36 @@
-# RGFormer 施工证据 · v4.1.175 / EC-175
+# RGFormer 施工证据 · v4.1.176 / EC-176
 
-本文件记录现行施工证据及关键历史实测。EC-174 及更早记录保留；历史缓存策略描述以各轮当时实现为准。
+本文件记录现行施工证据及关键历史实测。EC-175 及更早记录保留；历史策略以各轮当时实现为准。
+
+## EC-176 · 空间 Attention 最终偏置屏蔽与 SDPA 原生布局直接构造
+
+**状态：** 生产实现完成，定向 CPU 功能回归通过。输入基线 v4.1.175 / Git `591a18d41e6ad9990cd9240a022ca7af0954ae08`，输入 ZIP SHA256 `209c4edc7b5334eb2ee3b9197408f21ba60f43e257229a1679c1146bbb3f9ee8`。本轮自主选题：消除现行空间偏置 MLP 的最终屏蔽及 native SDPA dtype/layout 转换之间可确定的重复整块分配，保留正式网络数学；不声称有已证实的真实工业学习缺陷。
+
+### 生产实现
+
+依据 DESIGN §3.3 / §3.5 / §4.4 / §8.3 / §9.2，EC-176 将空间偏置 MLP 的最后一次 affine 无效边屏蔽延后到紧接的 SDPA 可加掩码构造；每个隐藏 affine 仍在激活与 Dropout 前屏蔽，普通 MLP 保持默认输入/输出防御性屏蔽。最终 FP32 affine 通过一次显式独立 dtype/layout copy 生成原生 Q/K/V dtype 的连续 [B,H,Q,K] 掩码，先原位清除所有 unreal edge，再将 unsafe key 置为 -inf；全空 bank 的 dummy key 保留严格零偏置。源 affine 和描述符不改写，反向及 forward AD 仍经原生算子。保留独立 learned bias/Q/K/V、全 key、原 query_chunk、FP32 几何、静态缓存预算、autocast、Dropout/DropPath、两类非重入 checkpoint 及完整跨步梯度；不修改参数、配置、持久状态或数据/权重 schema。默认 Fine B=1 Q=128 K=1024 H=4，每块显式避免 2,097,152 B FP32 最终 masked copy；BF16 另避免 1,048,576 B head-last cast 中间量，共 3,145,728 B（3 MiB）。这是按原显式张量形状计算的局部独立分配量，非 CUDA allocator 峰值、吞吐或学习收益；布局/dtype copy 后端内部工作区和两次原位屏蔽的实际代价待验。注意内部私有 deferred 调用的 bias MLP forward hook 现在观察到尚未屏蔽的最终 affine；实际 SDPA 输入及普通 MLP 默认输出仍按原语义隔离。
+
+- `rgformer/components.py`：为 MLP `forward/after_first` 增加默认关闭的私有 `_defer_final_mask`；隐藏 affine 仍逐次按 real-edge mask 在激活和 Dropout 前清零，并在同一次 MLP 中复用布尔反掩码。零隐藏层仅有一次最终 affine，可在该私有调用中直接交给 SDPA mask builder。既有 GC 及其他 MLP 入口保持默认全部屏蔽，不跳过隐藏隔离。私有调用的 MLP forward hook 会观察 raw affine（可能非有限的无效行）；其他默认调用和最终 SDPA 语义不变。
+- `rgformer/attention.py`：`_spatial_sdpa_mask` 对 raw FP32 `[B,Q,K,H]` 先 permute，再以 `to(dtype=..., memory_format=torch.contiguous_format, copy=True)` 直接生成独立 `[B,H,Q,K]`；明确 copy 即使单头/FP32 也不修改 Linear 输出、hook 返回视图或源描述符。先对不真实的 pair 原位置零，再对 unsafe keys 原位置负无穷。原本安全 dummy key 只在全空 bank 存在，其 bias 为0，不是 -inf。两次 masked_fill_ 都在新副本上且早于 SDPA 保存，无 detach/no_grad 规避，不改变有效边、符号零、真实边的反向屏蔽及原 autocast。直接保持 key stride=1（单例维也检验），避免意外引入 head-last strided mask、改变后端资格。
+- 对默认 Fine B=1 Q=128 K=1024 H=4，每块元素数为524288。原显式最后 FP32 屏蔽输出2,097,152 B，原 BF16 head-last cast 1,048,576 B，最终 SDPA 布局掩码仍需持有。新路径不显式物化上述中间量：FP32 每块减少2 MiB，BF16每块减少3 MiB。实际布局转换内部可能存在后端工作区；两次原位写的 kernel 代价、真实峰值及整网吞吐不能由形状推导。不改变缓存预算或现有 learned bias 的 dense MLP 计算量。
+
+### 实际功能证据
+
+- `tests.observation_encoder.TestSpatialAttention.test_spatial_sdpa_mask_owned_layout_and_derivatives`：比较实际旧 FP32 final mask→permute→cast→masked_fill 与新 builder，包含多头、单头、单 query/key、NaN/Inf 无效 raw affine、signed zero、混合非空/全空 bank；FP32/BF16 的位模式、完整 stride、独立 backing storage、未修改 raw、非零无效边上游 VJP 与 forward dual primal/tangent 零容差一致。
+- `test_spatial_bias_final_mask_deferral_real_attention`：实际旧 MLP 默认屏蔽/原 SDPA mask 与新路径，对零、单、多隐藏层、静态/live 坐标、FP32/CPU BF16、Dropout、checkpoint 的输出、全部模型参数及输入梯度、前后向 RNG 零容差一致；实际 hook 核对新 MLP 返回最后 affine 原 storage，未被 mask builder 修改，旧 MLP 最终屏蔽仍单独分配。原大隐藏值无效边隔离、全部静态缓存及 EC-175 直读专项继续通过。
+- EC-175 对照的 legacy wrapper 接收本轮私有参数但仍执行原输入/输出屏蔽；既有测试未删除。
+- 新增2项实际测试0.935秒均通过；最终包含这2项在内的30项同次定向回归13.333秒，0失败、0错误、0跳过，退出0，不将两次重叠运行加总。
+
+环境：Linux CPU / Python 3.13.5 / PyTorch 2.10.0+cpu，CUDA unavailable，OMP/MKL threads=1。Python 启动出现无关 spreadsheet runtime 警告，不是项目依赖且未影响 unittest；既有 torch.jit deprecation warning 不影响结果。
+
+```text
+python -m unittest -v tests.observation_encoder.TestSpatialAttention tests.observation_encoder.TestObservationHierarchy.test_encoder_stage_compact_static_distance_suffix_with_checkpoint tests.observation_encoder.TestObservationHierarchy.test_encoder_stage_mixed_static_distance_chunks_with_checkpoint tests.dual_memory.TestDualMemoryIntegration.test_checkpoint_rng_gradients_and_chunks tests.dual_memory.TestStructureMemory.test_structure_residual_checkpoint_matches_whole_layer tests.incremental_decoder.TestIncrementalIntegration.test_fixed_memory_key_layout_reuse_in_formal_multiplate_training tests.incremental_decoder.TestIncrementalIntegration.test_fixed_kv_history_and_cross_step_gradients
+```
+
+### 未完成验收及边界
+
+本轮未执行完整 test_core、observation_encoder/training_engine 整模块或完整 CLI 流程。目标 Windows/Python3.11/CUDA BF16 的 copy/stride/SDPA dispatcher、实际设备 FTZ/梯度、allocator 与资源代价、真实工业数据及学习质量未实测；不能据 CPU 一致性或局部形状证据宣称整网 GPU 性能提高。正式规范、配置、参数、文件契约与全部旧待验保持，按 README §7 / DESIGN §11.2 集中完成。
+
 
 ## EC-175 · 空间 Attention 可微位移工作区与已屏蔽描述符直读
 
