@@ -1053,12 +1053,18 @@ def repair_geometry_ema_gate_feature_vjp(ordinary, p, other_p, messages,
                                          coefficient, valid, gate_scale):
     """Extend EC-248 across the earlier channel-dot/sigmoid rounding.
 
-    Only finite-source rows with a genuinely active local logit VJP
-    in the zero/subnormal or high-range risk bands are reconstructed.
-    A lost token contribution can influence every valid lane via the
-    masked mean and channel softmax. Preserve the live EC-248 graph for
-    ordinary and higher-order AD; genuine nonfinite inputs and active
-    invalid tokens are never interpreted as finite integers.
+    EC-250 selects genuinely active local logit VJPs in the low/high
+    range risk bands. EC-251 also selects normal-range local VJPs when
+    the completed feature gradient nearly cancels a nonzero direct
+    fusion or opposite-pool message contribution. Even an accurately
+    rounded *normal* dlogit may have discarded a residual that survives
+    that subsequent cancellation. A lost token contribution can affect
+    every valid lane via the masked mean and channel softmax.
+
+    Keep the live EC-248 graph for ordinary and higher-order AD. The
+    cancellation test is a risk selector, not a full-domain error bound.
+    Genuine nonfinite inputs and active invalid tokens never enter the
+    finite integer reconstruction.
     """
     if not ordinary.numel():
         return ordinary
@@ -1073,13 +1079,34 @@ def repair_geometry_ema_gate_feature_vjp(ordinary, p, other_p, messages,
         risk = (word < 0x01000000) | (word >= 0x7f7fffbf)
         # With a zero scale, only a nonfinite rounded local value can
         # contaminate the otherwise absent private contribution.
-        risk &= (_stored_fp32_nonzero(scale).unsqueeze(-1) | ~torch.isfinite(d))
-        if not risk.any():
+        scale_active = _stored_fp32_nonzero(scale)
+        risk &= (scale_active.unsqueeze(-1) | ~torch.isfinite(d))
+
+        # EC-251: EC-248 can exactly sum its own stored factors and still
+        # return zero because a *normal* dlogit was rounded too early.
+        # Look for a weak final lane relative to either independent direct
+        # contribution. The opposite-pool direct term also detects
+        # cancellation against the softmax/mean path when fusion is zero.
+        # These detached FP32 magnitudes only select rows; the exact bank
+        # below never consumes their products or their rounded dlogit.
+        normal = ((word >= 0x01000000) & (word < 0x7f7fffbf)
+                  & scale_active.unsqueeze(-1) & valid)
+        cancellation = torch.zeros_like(scale_active)
+        if normal.any():
+            fusion = cf * gg.transpose(-2, -1)
+            message = qq.unsqueeze(-1) * (d * scale.unsqueeze(-1)).unsqueeze(-2)
+            peak = torch.maximum(fusion.abs(), message.abs())
+            weak = (valid.unsqueeze(-2) & torch.isfinite(peak)
+                    & _stored_fp32_nonzero(peak)
+                    & (out.abs() <= peak * _SOFTMAX_MESSAGE_DIRECTION_RISK))
+            cancellation = weak.any(dim=(-2, -1))
+        if not risk.any() and not cancellation.any():
             return ordinary
         support = _stored_fp32_nonzero(gg) & (
             _stored_fp32_nonzero(aa) | _stored_fp32_nonzero(zz))
         active = (support & (aa.view(torch.int32) != zz.view(torch.int32))).any(-1)
-        candidates = (risk & active).any(-1)
+        candidates = ((risk & active).any(-1)
+                      | (cancellation & (normal & active).any(-1)))
         if not candidates.any():
             return ordinary
         finite = (torch.isfinite(pp).all(-1) & torch.isfinite(qq).all(-1)

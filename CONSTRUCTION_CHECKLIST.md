@@ -761,3 +761,9 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项实�
 - `tests.observation_encoder.TestGeometryEMA.test_unrounded_gate_feature_vjp_real_geometry_ema`
 - `tests.observation_encoder.TestGeometryEMA`
 - `tests.set_supervision.TestRealSampleSupervision.test_checkpoint_forward_ad_real_sample`
+
+### EC-251 · Geometry EMA 正常范围门控梯度的后续抵消恢复
+
+- [x] 真实 Geometry EMA 正常 dlogit 低位在后续融合/私有 mean 抵消时恢复；独立 Fraction 位参考、共享/独立组 FP32/CPU BF16、真实旧路径反事实、普通及非有限/无效隔离通过。
+- [x] 直接相关 CPU 34 项全部通过；调整为非连续 fixture 后新增两项再次通过；实际完整 checkpoint forward AD 回归通过。
+- [ ] 目标 CUDA、FTZ、正常抵消候选比例、默认容量、实际显存和吞吐及原累计真实学习与设备验证，见 DEFERRED_VALIDATION.md。

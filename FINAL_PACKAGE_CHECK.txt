@@ -1,3 +1,30 @@
+RGFormer v4.1.251 / EC-251 · Geometry EMA 正常范围门控梯度的后续抵消恢复
+
+输入 ZIP SHA256：f5500a330038cfac09f753f36d14fe65e888f259e648ef418a8e66f2e81859c3
+输入 Git HEAD：53043d24a8798be20b5a8d8f852b3ba50e26f87f
+本轮实际生产修复，工程版本 v4.1.251；下次有证据生产修复 EC-252。
+
+【生产修复】
+EC-251 修复 EC-250 范围选择器遗漏的正常 FP32 局部门控 VJP 舍入断点。即使逐 token dlogit 正常且自身正确舍入，丢失的通道乘积/归约低位仍可能在随后私有池化与直接融合抵消后成为唯一可表示的梯度。真实双组共享/独立 Geometry EMA FP32、CPU BF16 中，两个通道的旧零梯度恢复为 ±2**-26；单通道 FP32 正常乘积反例恢复为 (1-2**-23)*2**-47。另一个纯私有 mean 与交叉消息抵消的定向反例由 0 恢复为 -2**-27。不改变原前向/JVP、EC-249 参数 VJP、普通解析高阶图、模型结构、训练公式、配置或权重 schema。
+
+依据 DESIGN §3.3 / §8.3，保留 EC-250 的原范围风险判定及精确恢复公式 h_t=Σ_c g_tc(z_tc-a_tc)f_t**k、D_i=Σ_t h_t*m_it、P=Σ_i p_i、W=Σ_i p_i D_i，最终梯度 s*p_i*(P*D_i-W)/count+s*q_i*h_t+c_t*g_it。增加正常范围候选：存在有效且实际活跃的正常 dlogit、非零存储 scale，且某有效 lane 的完整 EC-248 梯度绝对值不超过两个直接贡献（互补融合 c*g、另一池化消息 q*(s*dlogit)）的有限非零最大绝对值乘原 2**-18 风险阈值。选择整条 batch/group 行（弱 lane 的误差可能通过共享 mean 影响其他 lane），复用 EC-250 从原存储因子生成的 44/54/62/78-limb 分块整数银行及带 sticky 余数长除法、一次 RN-even FP32 舍入。额外乘积仅用于 detached 选择，不进入精确恢复；真实非有限相关源、活跃无效 token、零 scale 正常贡献保持原语义。原两遍 token 扫描、128 token / 1024 key-token lane / 65536 通道乘积的分块约束保持。新增选择器不覆盖全部正常范围抵消（特别是仅 mean 内部相消而两个直接贡献均为零的 lane），也不是全域误差界；不恢复上游 BF16/FTZ 已丢位、未选择路径、跨 micro-batch 或优化器舍入，不保证极端高阶 AD 或目标设备位级一致。普通反向额外计算两个直接贡献的幅度与风险归约，可能新增张量、同步和选中行整数工作量；目标容量实际候选比例、峰值显存、吞吐待验，不宣称加速。
+
+【实际功能证据】
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，OMP/MKL/OpenBLAS=2，无 CUDA。修改前直接运行输入基线真实模块，FP32 单通道正常乘积反例、FP32/CPU BF16 双通道反例均复现零梯度。新增两项功能测试首次同批通过（1.177s）；直接相关 Geometry EMA 全类33项及真实两板三步 checkpoint forward AD 1项同批34项全部通过（13.496s，退出码0，0失败/错误/跳过）。将专项 fixture 调整为真正非连续布局后，两项专项再次通过（1.043s，退出码0）；生产源码未再变。测试覆盖独立 Fraction/RN-even 位参考、正常乘积低字与跨通道归约低字、两条特征路径、纯私有 mean/消息抵消、共享/独立组、FP32/CPU BF16、正负 scale、零 scale、普通路径与无效/非有限隔离、前向及 gate 参数梯度不变、既有普通二阶和混合 AD、真实 checkpoint 前向 AD。未重跑全量 test_core、CLI、训练引擎及非 EMA 完整 Observation/SpatialAttention/Hierarchy。宿主无关 spreadsheet warmup 与 Torch JIT 弃用警告不影响实际测试退出码。
+
+【集中待验】
+目标 Windows/Python3.11/CUDA FP32/BF16、FTZ/次正规、设备指数因子、44/54/62/78-limb 整数进位与长除法、正常抵消筛选的 CUDA 舍入/候选比例、两个额外直接贡献的临时张量、设备同步、两次 token 扫描和 A/Z 重扫成本、默认容量及长序列显存/吞吐、真实工业数据库学习与正常 EOS、真实 TensorBoard、第三方 PLY、完整 P5、未重跑全量 test_core/CLI/训练引擎/Observation/SpatialAttention/Hierarchy 统一待验。EC-01 至 EC-250 原有效待验和 P0–P5 状态保留；不以 CPU 功能证据替代目标设备、真实数据或学习质量验收。
+
+- `tests.observation_encoder.TestGeometryEMA.test_normal_gate_feature_vjp_cancellation_stored_factors`
+- `tests.observation_encoder.TestGeometryEMA.test_normal_gate_feature_vjp_cancellation_real_geometry_ema`
+- `tests.observation_encoder.TestGeometryEMA`
+- `tests.set_supervision.TestRealSampleSupervision.test_checkpoint_forward_ad_real_sample`
+
+【交付】
+保留输入完整可达 Git 历史、正式源码、设计、配置、样例及测试；新增 EC-251 施工提交及更新 SHA256 清单。无训练权重或真实工业数据，无远端推送。
+
+================ 输入 v4.1.250 的历史交付证据（非本版重跑） ================
+
 RGFormer v4.1.250 / EC-250 · Geometry EMA 门控通道收缩与双交叉池化特征反向联合恢复
 
 输入 ZIP SHA256：cba1623009c8790812fa648de376f81f879a1cedc80d343b9fa5fe7e73e89f5f

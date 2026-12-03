@@ -1,12 +1,12 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.250 / EC-250。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.251 / EC-251。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-输入 v4.1.243 曾完整执行 CPU `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；历史证据见 FINAL_PACKAGE_CHECK.txt。本版只实际执行直接相关回归，不将输入基线全量证据视为 v4.1.250 重跑。目标设备、真实数据、资源及下方待验要求不据此取消。
+输入 v4.1.243 曾完整执行 CPU `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；历史证据见 FINAL_PACKAGE_CHECK.txt。本版只实际执行直接相关回归，不将输入基线全量证据视为 v4.1.251 重跑。目标设备、真实数据、资源及下方待验要求不据此取消。
 
-最近一次生产整改 EC-250 新增 Geometry EMA 未舍入门控 logit 与完整特征 VJP 专项，未新增目标设备/真实数据验收结论。先核对 FINAL_PACKAGE_CHECK.txt 的最新基线实测与 CONSTRUCTION_REPORT.md 的历轮 CPU 回归证据；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
+最近一次生产整改 EC-251 新增 Geometry EMA 正常局部门控 VJP 的后续抵消专项，未新增目标设备/真实数据验收结论。先核对 FINAL_PACKAGE_CHECK.txt 的最新基线实测与 CONSTRUCTION_REPORT.md 的历轮 CPU 回归证据；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -1923,5 +1923,22 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，OMP/MKL/OpenBLAS=2，无 CUDA。新
 
 - `tests.observation_encoder.TestGeometryEMA.test_unrounded_gate_feature_vjp_stored_factors`
 - `tests.observation_encoder.TestGeometryEMA.test_unrounded_gate_feature_vjp_real_geometry_ema`
+- `tests.observation_encoder.TestGeometryEMA`
+- `tests.set_supervision.TestRealSampleSupervision.test_checkpoint_forward_ad_real_sample`
+
+## EC-251 · Geometry EMA 正常范围门控梯度的后续抵消恢复
+
+EC-251 修复 EC-250 范围选择器遗漏的正常 FP32 局部门控 VJP 舍入断点。即使逐 token dlogit 正常且自身正确舍入，丢失的通道乘积/归约低位仍可能在随后私有池化与直接融合抵消后成为唯一可表示的梯度。真实双组共享/独立 Geometry EMA FP32、CPU BF16 中，两个通道的旧零梯度恢复为 ±2**-26；单通道 FP32 正常乘积反例恢复为 (1-2**-23)*2**-47。另一个纯私有 mean 与交叉消息抵消的定向反例由 0 恢复为 -2**-27。不改变原前向/JVP、EC-249 参数 VJP、普通解析高阶图、模型结构、训练公式、配置或权重 schema。
+
+依据 DESIGN §3.3 / §8.3，保留 EC-250 的原范围风险判定及精确恢复公式 h_t=Σ_c g_tc(z_tc-a_tc)f_t**k、D_i=Σ_t h_t*m_it、P=Σ_i p_i、W=Σ_i p_i D_i，最终梯度 s*p_i*(P*D_i-W)/count+s*q_i*h_t+c_t*g_it。增加正常范围候选：存在有效且实际活跃的正常 dlogit、非零存储 scale，且某有效 lane 的完整 EC-248 梯度绝对值不超过两个直接贡献（互补融合 c*g、另一池化消息 q*(s*dlogit)）的有限非零最大绝对值乘原 2**-18 风险阈值。选择整条 batch/group 行（弱 lane 的误差可能通过共享 mean 影响其他 lane），复用 EC-250 从原存储因子生成的 44/54/62/78-limb 分块整数银行及带 sticky 余数长除法、一次 RN-even FP32 舍入。额外乘积仅用于 detached 选择，不进入精确恢复；真实非有限相关源、活跃无效 token、零 scale 正常贡献保持原语义。原两遍 token 扫描、128 token / 1024 key-token lane / 65536 通道乘积的分块约束保持。新增选择器不覆盖全部正常范围抵消（特别是仅 mean 内部相消而两个直接贡献均为零的 lane），也不是全域误差界；不恢复上游 BF16/FTZ 已丢位、未选择路径、跨 micro-batch 或优化器舍入，不保证极端高阶 AD 或目标设备位级一致。普通反向额外计算两个直接贡献的幅度与风险归约，可能新增张量、同步和选中行整数工作量；目标容量实际候选比例、峰值显存、吞吐待验，不宣称加速。
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，OMP/MKL/OpenBLAS=2，无 CUDA。修改前直接运行输入基线真实模块，FP32 单通道正常乘积反例、FP32/CPU BF16 双通道反例均复现零梯度。新增两项功能测试首次同批通过（1.177s）；直接相关 Geometry EMA 全类33项及真实两板三步 checkpoint forward AD 1项同批34项全部通过（13.496s，退出码0，0失败/错误/跳过）。将专项 fixture 调整为真正非连续布局后，两项专项再次通过（1.043s，退出码0）；生产源码未再变。测试覆盖独立 Fraction/RN-even 位参考、正常乘积低字与跨通道归约低字、两条特征路径、纯私有 mean/消息抵消、共享/独立组、FP32/CPU BF16、正负 scale、零 scale、普通路径与无效/非有限隔离、前向及 gate 参数梯度不变、既有普通二阶和混合 AD、真实 checkpoint 前向 AD。未重跑全量 test_core、CLI、训练引擎及非 EMA 完整 Observation/SpatialAttention/Hierarchy。宿主无关 spreadsheet warmup 与 Torch JIT 弃用警告不影响实际测试退出码。
+
+目标 Windows/Python3.11/CUDA FP32/BF16、FTZ/次正规、设备指数因子、44/54/62/78-limb 整数进位与长除法、正常抵消筛选的 CUDA 舍入/候选比例、两个额外直接贡献的临时张量、设备同步、两次 token 扫描和 A/Z 重扫成本、默认容量及长序列显存/吞吐、真实工业数据库学习与正常 EOS、真实 TensorBoard、第三方 PLY、完整 P5、未重跑全量 test_core/CLI/训练引擎/Observation/SpatialAttention/Hierarchy 统一待验。EC-01 至 EC-250 原有效待验和 P0–P5 状态保留；不以 CPU 功能证据替代目标设备、真实数据或学习质量验收。
+
+最终统一验证入口：
+
+- `tests.observation_encoder.TestGeometryEMA.test_normal_gate_feature_vjp_cancellation_stored_factors`
+- `tests.observation_encoder.TestGeometryEMA.test_normal_gate_feature_vjp_cancellation_real_geometry_ema`
 - `tests.observation_encoder.TestGeometryEMA`
 - `tests.set_supervision.TestRealSampleSupervision.test_checkpoint_forward_ad_real_sample`
