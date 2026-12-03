@@ -1,12 +1,12 @@
-# RGFormer 施工续接约定 · v4.1.300 / EC-300
+# RGFormer 施工续接约定 · v4.1.301 / EC-301
 
-当前基线：v4.1.300 / EC-300；输入 v4.1.299 / `e3d164bcc0971919804d1f60e1325fd268b6c6fd`（ZIP SHA256 `66d5e563d03d47b0afd4390768f9c1ad58352e279a4c4d0a2863f65b43f61226`）；下一次有效生产修复为 EC-301。
+当前基线：v4.1.301 / EC-301；输入 v4.1.300 / `97d4547be9fd86ef898ff361287cdb5921400c9f`（ZIP SHA256 `01468b61ef12208cf39b86af537283230b09fa4c41ce0d6af982e29d5377a61d`）；下一次有效生产修复为 EC-302。
 
-**本轮生产优化：大规模 CPU 欠容量超长网格的精确补点按需物理排序。** 依据 DESIGN §2.3、§8.2，接续 EC-299。原大扫描欠容量完整 run 路径遇任一超长网格时直接退回整扫描 XYZ 物理排序。现统一密集占用、可编码稀疏占用及不可编码宽网格的完整整数 run 回退：先以原局部 Generator 和原 `N-occupied_count` 总体抽取一次补点排列前缀，按每格 `L-1` 精确映射实际补点序号；未被补点触及的超长 run 使用 EC-299 的全局距离有界归约，实际触及的超长 run 才构造其局部完整物理排序。新增 `_cpu_long_run_physical_order`，复用 `_cpu_packed_point_order` 的无损 FP32 位键，直接从源索引按块读取坐标，单格仅使用 XY 的 uint64 与 Z 的 uint32 键；任何存储次正规数拒绝该局部位键并以稳定 Torch 数值逐轴排序回退。触及的超长 run 使用原已排序全局代表内核，只排除一个准确的代表源身份，再按原补点序号映射并恢复完整稳定 grid/XYZ/source 顺序。保留成功近筛选优先、短 run 原路径、原抽样总体与随机次数、真实重复源身份、FP32 点位和 mask。未调整正式配置、依赖、CUDA 路径、网络结构、损失、跨步梯度或生成契约。
+**本轮生产修复：结果文件单文件原子发布与并发冲突保全。** 依据 DESIGN §10.2，接续 EC-300。复现 `write_plate_ply` 在参数均有限、但角点坐标不可表示时，已在最终 `model.ply` 写入头部后抛出 `FloatingPointError`，留下损坏的正式文件并阻止重试。现新增 `_write_exclusive`：同目录以 `O_EXCL` 创建唯一临时文件，沿用普通文件 `0666 & umask` 权限，完成序列化/分块写入、flush 和 fsync 后再发布；POSIX 使用不覆盖的原子 hard-link，Windows 使用同卷不覆盖 rename。`write_json_result`、`write_plate_ply`、`write_xyz_ply` 全部接入。写入/几何失败不留下残缺最终文件；发布时若目标在预检查后被其它进程创建，保留对方文件并报冲突。既有预检查、文件格式、几何语义、`run.json` 最后发布及不覆盖/不删除既有用户文件的契约保持。该保证是单文件原子发布，不是多文件事务。未新增依赖、配置或模型行为。
 
-**实测：** Linux CPU / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5，OMP/MKL/OpenBLAS=2。新增2项功能测试并扩展既有专项，覆盖索引化位键的跨块及晚发次正规回退、正负零、重复源身份、超长 run 无补点/一格/两格被补点触及、短格与单点格混合、原局部 RNG、显式稳定补点总体，以及真实默认容量8192的密集270000点/5000格、稀疏268000点/6000格、不可编码宽网格274002点/6002格。上述大扫描相对于强制原完整排序参考，indices、FP32 points 位模式与 mask 完全相同，生产路径不调用整扫描物理排序，只对实际补点触及的超长 run 局部排序。专项7项通过（1.687s）；首次专项运行存在测试观测变量未绑定的 NameError，已修正测试插桩而未放宽结果比较。最终 `python -m unittest -q tests.foundation_data.TestSampling` 84项全部通过（18.483s，0失败、0错误、0跳过，退出0）。宿主 spreadsheet runtime 启动预热警告不影响实际测试。
+**实测：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0 / PyYAML 6.0.3；CUDA 不可用。原始复现留下207字节仅含 PLY header 的 `overflow.ply`；修复后同一不可表示角点仍抛出 `FloatingPointError`，但最终文件不存在。直接相关 `tests.inference_exports` 11项、`tests.geometry_metrics` 57项、`tests.training_cli` 6项合计74项，最终结果记录于 FINAL_PACKAGE_CHECK.txt；其中 TensorBoard 真实事件读回因未安装依赖跳过，其余相关 CPU 测试通过。
 
-**剩余边界：** 本轮自主选择欠容量超长 run 的精确补点为唯一 EC，沿用262144点大扫描准入、n//4 容量限制、65536点代表及位键构造工作块、原精化预算和8192点局部位键门槛。完整 grid/rank、稳定整数排列、原 randperm 和 NumPy 排序内部工作区仍可能为 O(N)；实际触及的超长 run 仍需 O(L) 物理键及局部排列，极端单格可以接近整个扫描，次正规数数值回退需要 O(L) 标量和排列，故不宣称固定总内存或已实测速度/RSS 收益。稀疏欠容量超长 run 在可准入近筛选期间可能较 EC-299 多保留约8N字节稳定整数排列。目标 Windows/Python3.11/PyTorch/NumPy、FTZ/DAZ、真实扫描占用与补点触及分布、峰值 RSS/吞吐、多 worker 供数及 P5 集中待验。本轮未重跑完整 `tests.foundation_data`、全量 `test_core`、整网 CLI/训练、CUDA/BF16、TensorBoard、第三方 PLY 或真实数据库学习。EC-01 至 EC-299 所有有效待验保留。
+**剩余边界：** 本轮只保证每个 JSON/PLY 文件的最终文件名在内容完整并 fsync 后出现；推理/评价多文件集合不构成跨文件事务，若后续文件失败，之前已经成功发布的完整文件仍保留，`run.json` 仍作为最后完成标记。POSIX 分支依赖目标目录文件系统支持同目录 hard-link；Windows 的 rename/no-replace、Windows 文件同步/权限、网络/特殊文件系统及断电持久性未在本环境实测。第三方 PLY 软件、目标 Windows/Python3.11/CUDA、真实数据与 P5 仍按原计划待验。全量 `test_core` 本轮未重跑；历史 EC-01 至 EC-300 的待验不因本轮变化。
 
 历轮施工证据统一查阅 `CONSTRUCTION_REPORT.md`，全部有效待验查阅 `DEFERRED_VALIDATION.md`，验收状态查阅 `CONSTRUCTION_CHECKLIST.md`。整理前入口文档原文保留在 Git 提交 `d2f9f55563fb46d408998572d47e1f47bae85836`（例如 `git show d2f9f55563fb46d408998572d47e1f47bae85836:AGENTS.md`），不在现行入口反复复制历史记录。
 
@@ -18,7 +18,7 @@
 - `AUDIT.md`（原规范消歧内容与剩余风险）
 - `PROJECT_STATUS.md`（现行实现与接口契约）
 - `FINAL_PACKAGE_CHECK.txt`（最近交付核验及本次恢复基线实测）
-- `CONSTRUCTION_REPORT.md`（关键历史实测、EC-300 生产证据；按问题定位历史 EC）
+- `CONSTRUCTION_REPORT.md`（关键历史实测、EC-301 生产证据；按问题定位历史 EC）
 - `DEFERRED_VALIDATION.md`（全部现行待验及专项入口）
 
 以规范为准，正文与默认 YAML 联合解释。对于规范明确的行为，按原公式、参数归属、层顺序、缓存语义和精度实现；不凭经验替换。测试可使用固定的小容量网络和测试替身，但正式实现只有一套后端。
@@ -46,7 +46,7 @@
 
 ## 恢复施工与交付入口
 
-下一次实际生产修复编号 **EC-301**；真实修复优先级以实测失败、规范偏差、核心训练/生成链路可靠性和实际资源问题为依据。EC-300 已记录的剩余边界是可核查候选，不预设必须沿数值边界无限扩展；只有复现具有生产意义的问题才进入正式施工。最新实际回归见 FINAL_PACKAGE_CHECK.txt。
+下一次实际生产修复编号 **EC-302**；真实修复优先级以实测失败、规范偏差、核心训练/生成链路可靠性和实际资源问题为依据。EC-301 已记录的剩余边界是可核查候选，不预设必须机械扩展；只有复现具有生产意义的问题才进入正式施工。最新实际回归见 FINAL_PACKAGE_CHECK.txt。
 
 1. 解压后在工程根目录运行 `python tools/check_package.py`，核对 `VERSION`、`rgformer.__version__`、Git 状态和已有测试证据；执行 `git status --short`、`git rev-parse HEAD` 和 `git fsck --full`。正常开发修改后使用 `--fixtures-only`，交付前重建 SHA256 清单。
 2. 先复现有证据的失败或规范偏差；优先保障真实训练/推理链路、数值与梯度正确性、状态事务、资源可用性及目标设备验证准备。可用环境中实际执行相关回归；涉及共享底层数学或整网语义时安排足够的组合/整网回归。不因环境缺失制造假测试或改小正式模型。

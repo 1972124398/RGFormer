@@ -4,6 +4,7 @@ from copy import deepcopy
 from fractions import Fraction
 import io
 import json
+import os
 from pathlib import Path
 import struct
 import tempfile
@@ -17,8 +18,10 @@ import evaluate
 import infer
 from rgformer.checkpoint import atomic_save_checkpoint, CheckpointError
 from rgformer.data import read_geometry_json, read_xyz
-from rgformer.export import (INFERENCE_FILENAMES, prediction_document,
-                     write_json_result, write_plate_ply, write_xyz_ply)
+from rgformer.export import (
+    INFERENCE_FILENAMES, _write_exclusive, prediction_document,
+    write_json_result, write_plate_ply, write_xyz_ply,
+)
 from rgformer.generation import GenerationResult
 from rgformer.model import RGFormer, run_inference
 from tests.checkpoint_files import make_last
@@ -183,8 +186,85 @@ class TestPLYGeometry(unittest.TestCase):
         huge = deepcopy(params)
         huge["center"][0, 0] = np.finfo(np.float64).max
         huge["extent"][0, 0] = np.finfo(np.float64).max
+        overflow_path = self.out / "overflow.ply"
         with self.assertRaises(FloatingPointError):
-            write_plate_ply(self.out / "overflow.ply", huge)
+            write_plate_ply(overflow_path, huge)
+        self.assertFalse(overflow_path.exists())
+        self.assertEqual(list(self.out.glob(".rgformer-result-*.tmp")), [])
+
+    def test_atomic_result_publication_failure_and_late_conflict(self):
+        failed = self.out / "failed.json"
+
+        def partial_then_fail(stream):
+            stream.write("partial result")
+            raise RuntimeError("injected writer failure")
+
+        with self.assertRaisesRegex(RuntimeError, "injected writer failure"):
+            _write_exclusive(failed, partial_then_fail, mode="w", encoding="utf-8")
+        self.assertFalse(failed.exists())
+        self.assertEqual(list(self.out.glob(".rgformer-result-*.tmp")), [])
+
+        raced = self.out / "raced.json"
+
+        def create_competing_result(stream):
+            stream.write("our result")
+            raced.write_bytes(b"other process result")
+
+        with self.assertRaises(FileExistsError):
+            _write_exclusive(raced, create_competing_result, mode="w", encoding="utf-8")
+        self.assertEqual(raced.read_bytes(), b"other process result")
+        self.assertEqual(list(self.out.glob(".rgformer-result-*.tmp")), [])
+
+        # A late conflict must also be preserved by the real JSON entry point.
+        document = {"value": 1}
+        with self.assertRaises(FileExistsError):
+            write_json_result(raced, document)
+        self.assertEqual(raced.read_bytes(), b"other process result")
+
+        # Exhausted temporary-name collisions must never remove another file.
+        collision = self.out / ".rgformer-result-fixed.tmp"
+        collision.write_bytes(b"keep")
+        fixed_uuid = type("FixedUUID", (), {"hex": "fixed"})()
+        with patch("rgformer.export.uuid.uuid4", return_value=fixed_uuid):
+            with self.assertRaisesRegex(FileExistsError, "could not reserve"):
+                _write_exclusive(self.out / "unreserved.json", lambda stream: None, mode="w")
+        self.assertEqual(collision.read_bytes(), b"keep")
+
+        sync_failure = self.out / "sync-failure.json"
+        with patch("rgformer.export.os.fsync", side_effect=OSError("injected fsync failure")):
+            with self.assertRaisesRegex(OSError, "injected fsync failure"):
+                write_json_result(sync_failure, document)
+        self.assertFalse(sync_failure.exists())
+        self.assertEqual(list(self.out.glob(".rgformer-result-*.tmp")), [collision])
+
+        if os.name != "nt":
+            # If a POSIX filesystem permits linking but rejects temp unlink,
+            # the already-published complete file remains a successful result.
+            orphaned = self.out / "orphan-cleanup.json"
+            original_unlink = Path.unlink
+
+            def reject_temp_unlink(candidate, *args, **kwargs):
+                if candidate.name.startswith(".rgformer-result-"):
+                    raise PermissionError("injected temp unlink failure")
+                return original_unlink(candidate, *args, **kwargs)
+
+            with patch.object(Path, "unlink", reject_temp_unlink):
+                with self.assertLogs("rgformer.export", level="WARNING") as captured:
+                    write_json_result(orphaned, document)
+            self.assertEqual(json.loads(orphaned.read_text(encoding="utf-8")), document)
+            self.assertEqual(len(captured.records), 1)
+            self.assertIn("could not remove temporary file", captured.output[0])
+            for leftover in self.out.glob(".rgformer-result-*.tmp"):
+                original_unlink(leftover)
+
+    def test_ply_writer_failure_does_not_publish_partial_file(self):
+        params = geometry()
+        path = self.out / "interrupted.ply"
+        with patch("rgformer.export._vertices", side_effect=RuntimeError("injected vertex failure")):
+            with self.assertRaisesRegex(RuntimeError, "injected vertex failure"):
+                write_plate_ply(path, params)
+        self.assertFalse(path.exists())
+        self.assertEqual(list(self.out.glob(".rgformer-result-*.tmp")), [])
 
     def test_schema_empty_uncolored_exclusive(self):
         params = geometry()

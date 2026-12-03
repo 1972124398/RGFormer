@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.300 / EC-300。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-299 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.301 / EC-301。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-300 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
 
 ## P0 · 数据与基础接口
 
@@ -58,7 +58,7 @@
 | [x] 中面评价（CPU 实际评分、独立 JSON CLI 已通过） | 使用 `examples/geometry/cases.json` 的解析预期；验证面积加权、参考直径、拆合板、空预测 |
 | [x] 材料 IoU（CPU 固定 PCG64、独立积分参考及解析案例通过） | 仅启用时报告；重复板、相同与分离体；固定积分位置与并集唯一计数 |
 | [x] best 排序（CPU 固定 K 及三量舍入已验证；实际 best 文件写入 CPU 已通过） | 固定样本分母、失败计0、距离 null、同分保留原 best、不完整评价不更新 |
-| [x] 导出（CPU 实际 JSON/PLY 字节读回、几何外向绕序、完整 XYZ、部分失败及冲突保护通过；目标 Windows/第三方 PLY 软件待验） | JSON/PLY 对齐、完整厚度、三角面绕序、异常部分结果与输出文件冲突；抽样评价不逐对象导出 |
+| [x] 导出（CPU 实际 JSON/PLY 字节读回、几何外向绕序、完整 XYZ、部分失败及冲突保护通过；目标 Windows/第三方 PLY 软件待验） | JSON/PLY 对齐、完整厚度、三角面绕序、异常部分结果与输出文件冲突；JSON/PLY 单文件原子不覆盖发布、失败不留残缺最终文件；抽样评价不逐对象导出 |
 
 ## P5 · 整网实测（按 DESIGN §11.2 顺序）
 
@@ -1295,3 +1295,11 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项实�
 - `python -m unittest -q tests.foundation_data.TestSampling`（本轮实测通过）
 - `python -m unittest -q tests.foundation_data`（统一待验）
 - `python -m unittest -v test_core`（统一待验）
+
+
+## EC-301 · 结果文件单文件原子发布
+
+- [x] JSON、实体 PLY、输入 XYZ PLY 统一在同目录唯一临时文件写入；完成 flush/fsync 后以无覆盖方式发布。
+- [x] 几何范围错误及写入中异常不在最终文件名留下残缺文件；晚发目标冲突保留对方内容；临时名冲突不删除既有文件。
+- [x] `tests.inference_exports` 11项、`tests.geometry_metrics` 57项、`tests.training_cli` 6项直接相关测试执行；TensorBoard 真实事件读回因依赖缺失跳过。
+- [ ] Windows rename/no-replace、POSIX 特殊文件系统 hard-link 支持、第三方 PLY 软件及多文件事务边界待统一目标环境验证。

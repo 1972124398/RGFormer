@@ -1,4 +1,27 @@
-# RGFormer 施工证据 · v4.1.300 / EC-300
+# RGFormer 施工证据 · v4.1.301 / EC-301
+
+## EC-301：结果文件单文件原子发布与并发冲突保全
+
+- 输入：v4.1.300 / `97d4547be9fd86ef898ff361287cdb5921400c9f`，ZIP SHA256 `01468b61ef12208cf39b86af537283230b09fa4c41ce0d6af982e29d5377a61d`；输入 Git 工作树干净。
+- 输出：v4.1.301 / EC-301；下一次有效生产施工为 EC-302。
+- 生产代码：`rgformer/export.py`；功能测试：`tests/inference_exports.py`。
+
+**缺陷复现：** 原 `write_plate_ply` 直接以独占模式打开最终文件，再写 header、逐块构造顶点。使用有限 `float64` 参数 `center.x=1.7e308`、`length=1.0e308`，最终世界角点不可表示，`_vertices` 正确抛出 `FloatingPointError`，但目录留下207字节 `overflow.ply`（仅 PLY header），目标文件名已被占用，用户无法直接重试。此问题违反结果文件失败不产生残缺正式文件的可靠性要求，且不应通过裁剪几何或吞掉数值错误处理。
+
+**生产修复：** 新增 `_write_exclusive(path, writer, mode, ...)`。在目标同目录使用 UUID 名称和 `O_CREAT|O_EXCL` 创建唯一临时文件，权限沿用普通新文件 `0666` 并受进程 umask 限制；writer 完成后执行 flush 与 `os.fsync`，关闭句柄后才发布。POSIX 以 `os.link` 原子建立最终目录项，目标已存在时硬链接失败且不会替换；Windows 使用同卷 `os.rename`（Windows 目标已存在时拒绝替换）。临时名冲突重试100次，碰撞文件不归本函数所有、绝不删除。发布前失败的清理仅限本函数成功创建的临时文件，并将清理异常附加到原异常；POSIX 硬链接已提交后若删除临时别名失败，则保留完整最终文件并发出带路径警告，临时别名可能残留。JSON 在创建临时文件前仍先严格序列化（拒绝 NaN/Infinity）；PLY 继续原格式、顶点/面顺序、分块及 float64 几何恢复。`write_json_result`、`write_plate_ply`、`write_xyz_ply` 统一接入；模型 PLY、中面 PLY、完整输入 XYZ、patches/metrics/run JSON 均获得单文件发布保护。预检查所有保留文件名、禁止覆盖既有结果、`run.json` 最后写入、异常分类与 CLI 退出码均未改变。没有增加跨文件事务：若一个输出序列中的后续文件失败，之前成功发布的文件仍是完整文件并保留，`run.json` 不会被提前发布。
+
+**实测：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0 / PyYAML 6.0.3；CUDA 不可用。修复前最小复现确实留下207字节 header-only 文件；修复后同一不可表示角点继续抛出 `FloatingPointError`，但最终路径不存在，临时文件清理。专项还验证 writer 写入部分内容后抛错不发布最终文件、PLY 顶点计算异常不发布最终文件、目标在写入后/发布前被创建时保留对方字节、临时名称连续100次碰撞时不删除既有文件、fsync 失败不发布最终文件，以及 POSIX 临时别名删除失败时仍保留完整最终文件并发出警告。另用独立小脚本比对普通新文件权限与 umask，结果一致。最终执行：
+
+- `python -m unittest -q tests.inference_exports`：11项通过，6.279s。
+- `python -m unittest -q tests.geometry_metrics`：57项通过，4.403s。
+- `python -m unittest -q tests.training_cli`：6项执行，5项通过、1项因未安装 TensorBoard 跳过，14.129s。
+
+合计74项相关测试：73通过、1环境跳过、0失败、0错误。保留既有所有测试，不以这组模块回归代替全量 `test_core` 或目标设备验收。
+
+**剩余边界：** 原子发布是每个文件单独保证，不是 patches/model/input/run 等多文件集合事务。POSIX 分支需要目标文件系统支持同目录 hard-link；Windows 分支的 `os.rename` no-replace、Windows 文件权限/同步语义、网络/特殊文件系统和断电持久性未实测。第三方 PLY 软件读回、目标 Windows/Python3.11/CUDA、真实数据库及 P5 仍待后续统一验证。全量 `test_core` 本轮未重跑，历史待验均保留。
+
+---
+
 
 ## EC-300：大规模 CPU 欠容量超长网格的精确补点按需物理排序
 

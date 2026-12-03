@@ -1,12 +1,12 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.300 / EC-300。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.301 / EC-301。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-输入 v4.1.243 曾完整执行 CPU `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；历史证据见 FINAL_PACKAGE_CHECK.txt。EC-292 历史执行完整数据模块89项 CPU 回归；EC-293–299 历史执行采样类70/72/74/76/78/80/82项，本版实际执行采样类84项 CPU 回归；未重跑 `test_core` 全量及真实整网 CLI，不将历史 v4.1.243 全量证据视为 v4.1.300 重跑。目标设备、真实数据、资源及下方待验要求不据此取消。
+输入 v4.1.243 曾完整执行 CPU `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；历史证据见 FINAL_PACKAGE_CHECK.txt。EC-292 历史执行完整数据模块89项 CPU 回归；EC-293–299 历史执行采样类70/72/74/76/78/80/82项，EC-300 输入版实际执行采样类84项 CPU 回归；EC-301 本版实际执行导出/评价/训练 CLI 相关74项测试；未重跑 `test_core` 全量及目标 Windows/CUDA，不将历史 v4.1.243 全量证据视为本版重跑。目标设备、真实数据、资源及下方待验要求不据此取消。
 
-最近一次生产优化 EC-300 为大规模 CPU 欠容量超长网格的精确补点按需物理排序。采样类84项 CPU 功能测试通过；目标设备、真实数据及跨模块全量回归仍保持待验。
+EC-300 历史生产优化为大规模 CPU 欠容量超长网格的精确补点按需物理排序。当前 EC-301 修复结果文件单文件原子发布；直接相关74项测试中73项通过、1项因 TensorBoard 依赖缺失跳过。目标设备、特殊文件系统、真实数据及跨模块全量回归仍保持待验。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -2693,3 +2693,20 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu（CUDA 不可用），Geometry EMA �
 - `python -m unittest -q tests.foundation_data.TestSampling`（本轮实测通过）
 - `python -m unittest -q tests.foundation_data`（统一待验）
 - `python -m unittest -v test_core`（统一待验）
+
+
+## EC-301 · JSON/PLY 结果文件的单文件原子发布
+
+- [x] 复现有限输入但不可表示角点导致 PLY 最终路径残留仅 header 的207字节损坏文件；修复后仍明确抛出数值错误，但不发布残缺最终文件。
+- [x] JSON、实体 PLY、输入 XYZ PLY 共用同目录唯一临时文件；完成写入、flush、fsync 后无覆盖发布。验证写入异常清理自有临时文件、目标在预检查后被竞争创建时保留对方内容、临时名连续冲突不删除已有文件。
+- [x] 直接相关 `tests.inference_exports` 11项、`tests.geometry_metrics` 57项、`tests.training_cli` 6项，合计74项；其中 TensorBoard 事件读回1项因缺依赖跳过，0失败/错误。
+- [ ] Windows 原生 `os.rename` no-replace 分支、Windows 文件权限/同步、POSIX 不支持 hard-link 的网络/特殊文件系统、断电持久性及第三方 PLY 软件待目标环境验证。该实现只保证单文件原子发布，不提供跨文件事务；先前成功发布的完整文件不会因后续文件失败而删除，`run.json` 仍最后发布。
+
+专项入口：
+
+- `tests.inference_exports.TestPLYGeometry.test_vertex_range_recovery_and_true_overflow`
+- `tests.inference_exports.TestPLYGeometry.test_atomic_result_publication_failure_and_late_conflict`
+- `tests.inference_exports.TestPLYGeometry.test_ply_writer_failure_does_not_publish_partial_file`
+- `python -m unittest -q tests.inference_exports`
+- `python -m unittest -q tests.geometry_metrics`
+- `python -m unittest -q tests.training_cli`

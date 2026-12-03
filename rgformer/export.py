@@ -1,21 +1,26 @@
 """Exclusive result publication and normalized-coordinate geometry export (DESIGN §10.2)."""
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 import json
+import logging
+import os
 from pathlib import Path
+import uuid
 
 import numpy as np
 
 from ._fp64_words import exact_dyadic_dot
 from .geometry import MIDPLANE_CORNER_SIGNS
 
+_LOGGER = logging.getLogger(__name__)
+
 
 def prepare_result_directory(output: str | Path, filenames: Iterable[str]) -> Path:
     """Preflight all reserved names, even optional files not being produced.
 
     Existing unrelated files are left alone. A dangling symlink also counts as
-    a conflict. Actual writers must use exclusive creation as a second guard.
+    a conflict. Actual writers publish without replacement as a second guard.
     """
     output = Path(output).resolve()
     if output.exists() and not output.is_dir():
@@ -28,8 +33,89 @@ def prepare_result_directory(output: str | Path, filenames: Iterable[str]) -> Pa
     return output
 
 
+def _write_exclusive(path: str | Path, writer: Callable, *, mode: str,
+                     encoding: str | None = None, newline: str | None = None) -> None:
+    """Publish one fully written result without exposing a partial target.
+
+    The temporary file lives beside the destination so publication stays on
+    one filesystem. Windows ``os.rename`` refuses an existing destination;
+    POSIX uses an atomic hard-link creation, which has the same no-clobber
+    property. The final name is therefore visible only after the writer,
+    flush and file fsync have all succeeded. This is a per-file guarantee,
+    not a transaction across a multi-file inference result.
+    """
+    path = Path(path)
+    temporary = None
+    descriptor = None
+    stream = None
+    try:
+        if mode not in ("w", "wb"):
+            raise ValueError("result writer mode must be text or binary write")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+        for _ in range(100):
+            candidate = path.with_name(f".rgformer-result-{uuid.uuid4().hex}.tmp")
+            try:
+                descriptor = os.open(candidate, flags, 0o666)
+            except FileExistsError:
+                continue
+            temporary = candidate
+            break
+        else:
+            raise FileExistsError(f"could not reserve a temporary result beside {path}")
+        if mode == "w":
+            stream = os.fdopen(descriptor, mode, encoding=encoding or "utf-8",
+                                newline=newline or "\n")
+        else:
+            stream = os.fdopen(descriptor, mode)
+        descriptor = None  # the file object now owns the descriptor
+        with stream:
+            writer(stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        stream = None
+        if os.name == "nt":
+            # On Windows rename is atomic on the same volume and fails rather
+            # than replacing a destination that appeared after preflight.
+            os.rename(temporary, path)
+            temporary = None
+        else:
+            # POSIX rename would replace an existing file. A hard link is an
+            # atomic no-replace publication and remains on the same filesystem.
+            os.link(temporary, path)
+            try:
+                temporary.unlink()
+            except OSError as cleanup_error:
+                # The final hard link is already committed and complete. Do
+                # not report a failed export; surface the orphaned temp path.
+                orphan = temporary
+                temporary = None
+                _LOGGER.warning(
+                    "published result but could not remove temporary file %s: %r",
+                    orphan, cleanup_error,
+                )
+            else:
+                temporary = None
+    except BaseException as exc:
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError as close_error:
+                exc.add_note(f"result temporary close failed: {close_error!r}")
+        if descriptor is not None:
+            try:
+                os.close(descriptor)
+            except OSError as close_error:
+                exc.add_note(f"result temporary descriptor close failed: {close_error!r}")
+        if temporary is not None:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError as cleanup_error:
+                exc.add_note(f"result temporary cleanup failed: {cleanup_error!r}")
+        raise
+
+
 def write_json_result(path: str | Path, document: dict) -> None:
-    """Strict JSON, fully serialize before creating an exclusive result file.
+    """Strict JSON, atomically published as a new exclusive result file.
 
     No NaN/Infinity tokens; callers use None for undefined metrics. An
     existing result is never overwritten, including a concurrent creation
@@ -37,8 +123,8 @@ def write_json_result(path: str | Path, document: dict) -> None:
     independent result, not an update to a previously owned file.
     """
     text = json.dumps(document, ensure_ascii=False, allow_nan=False, indent=2) + "\n"
-    with Path(path).open("x", encoding="utf-8", newline="\n") as stream:
-        stream.write(text)
+    _write_exclusive(path, lambda stream: stream.write(text), mode="w",
+                     encoding="utf-8", newline="\n")
 
 # All names owned by each independent result entry point, including disabled
 # optional exports. Evaluation of a database has no per-object export names.
@@ -206,7 +292,9 @@ def write_plate_ply(path: str | Path, parameters: Mapping, *,
 
     Binary little-endian PLY with double coordinates, optional vertex RGB,
     and triangle faces with signed 32-bit indices. Chunked vertex/face writes
-    bound temporary storage; empty meshes contain both zero-count elements.
+    bound temporary storage; the completed file is published exclusively, so
+    a geometry or I/O failure cannot leave a partial final-name PLY. Empty
+    meshes contain both zero-count elements.
     """
     arrays = _parameters(parameters)
     n = len(arrays[0])
@@ -216,7 +304,8 @@ def write_plate_ply(path: str | Path, parameters: Mapping, *,
     # cap. The largest signed PLY vertex index must remain representable.
     if n * per_plate > np.iinfo(np.int32).max + 1:
         raise OverflowError("PLY vertex index exceeds signed int32 representation")
-    with Path(path).open("xb") as stream:
+
+    def write(stream):
         stream.write(_header(n * per_plate, n * len(template), color_by_patch))
         for start in range(0, n, _CHUNK):
             end = min(start + _CHUNK, n)
@@ -234,14 +323,22 @@ def write_plate_ply(path: str | Path, parameters: Mapping, *,
             faces["vertex_indices"] = indices.reshape(-1, 3)
             stream.write(faces.tobytes())
 
+    _write_exclusive(path, write, mode="wb")
+
 
 def write_xyz_ply(path: str | Path, xyz) -> None:
-    """All original parsed XYZ, in input order (including duplicate points)."""
+    """All original parsed XYZ, in input order (including duplicate points).
+
+    The final PLY name appears only after all vertex chunks are written.
+    """
     xyz = np.asarray(xyz)
     if (xyz.ndim != 2 or xyz.shape[1] != 3 or xyz.dtype.kind not in "fiu"
             or not np.isfinite(xyz).all()):
         raise ValueError("expected finite original XYZ [M,3]")
-    with Path(path).open("xb") as stream:
+
+    def write(stream):
         stream.write(_header(len(xyz), 0, False))
         for start in range(0, len(xyz), _CHUNK):
             _write_vertices(stream, xyz[start:start + _CHUNK])
+
+    _write_exclusive(path, write, mode="wb")

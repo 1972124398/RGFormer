@@ -1,3 +1,25 @@
+RGFormer v4.1.301 / EC-301 施工交付证据
+输入 Git：97d4547be9fd86ef898ff361287cdb5921400c9f
+输入 ZIP SHA256：01468b61ef12208cf39b86af537283230b09fa4c41ce0d6af982e29d5377a61d
+输出版本：v4.1.301 / EC-301；下一次有效生产修复 EC-302。
+
+**本轮生产修复：结果文件单文件原子发布与并发冲突保全。** 依据 DESIGN §10.2。原 `write_plate_ply` 在最终路径直接写 header 后再计算角点；有限 `center.x=1.7e308`、`length=1.0e308` 触发正确的 `FloatingPointError`，但遗留207字节仅含 header 的 `overflow.ply`，阻止重试。现 `write_json_result`、`write_plate_ply`、`write_xyz_ply` 统一使用同目录 `O_EXCL` 临时文件；完成内容写入、flush、fsync、关闭后再发布。POSIX 以 hard-link 原子无覆盖发布，Windows 使用同卷 `os.rename` 无覆盖发布。既有冲突保全、JSON 严格序列化、PLY 格式/几何、预检查、`run.json` 最后发布及 CLI 退出语义不变。写入异常不留下残缺最终文件；晚发竞争文件不被覆盖。该保证为单文件，不构成多文件事务；已发布的完整前序文件不自动删除。无新增依赖/配置/模型行为。
+
+**实测环境：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0 / PyYAML 6.0.3；CUDA 不可用。修复前复现207字节残缺文件；修复后相同数值错误仍抛出，但最终路径不存在、临时文件清理。还覆盖写入中异常、PLY顶点异常、fsync异常、预检查后的竞争创建、100次临时名称冲突不删除已有文件，以及 POSIX 临时别名删除失败时保留完整目标并告警。
+
+**直接相关回归：**
+- `python -m unittest -q tests.inference_exports`：11项通过，6.279s。
+- `python -m unittest -q tests.geometry_metrics`：57项通过，4.403s。
+- `python -m unittest -q tests.training_cli`：6项执行，5项通过、1项因 TensorBoard 未安装跳过，14.129s。
+- 合计74项：73通过、1环境跳过、0失败、0错误。
+- `python tools/check_package.py --fixtures-only`：PASS（SQLite fixture 5条配对记录、只读主键查询、h0；6项几何案例）。
+
+**未执行/待验：** 本轮未重跑全量 `python -m unittest -v test_core`；目标 Windows/Python3.11/CUDA、POSIX 不支持 hard-link 的特殊/网络文件系统、第三方 PLY 软件、断电持久性、多文件事务以及真实数据库/P5 仍待用户后续统一验证。TensorBoard真实事件读回因环境未安装而跳过。保留所有既有历史测试、规范、待验事项与本地 Git 历史。
+
+交付方式：保留完整源码、配置、正式规范、样例、既有测试与本地 Git 历史，新增 EC-301 提交；`SHA256SUMS.txt` 记录除自身以外全部跟踪工作树文件。无远程推送。
+
+--- 以下保留 EC-300 及此前历史交付证据（非本轮重跑） ---
+
 RGFormer v4.1.300 / EC-300 施工交付证据
 输入 Git：e3d164bcc0971919804d1f60e1325fd268b6c6fd
 输入 ZIP SHA256：66d5e563d03d47b0afd4390768f9c1ad58352e279a4c4d0a2863f65b43f61226
