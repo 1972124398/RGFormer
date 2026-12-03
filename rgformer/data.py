@@ -1049,6 +1049,103 @@ def _cpu_expand_selected_runs(rank_order, first, lengths, total):
 _CPU_SPARSE_SELECTED_SCAN_MIN_POINTS = 262144
 
 
+def _cpu_sparse_rank_run_selection(rank, rank_order, capacity, seed):
+    """Count exact occupied ranks and locate only the needed complete runs.
+
+    `rank_order` is the stable permutation of the nonnegative int64 rank
+    bank. Every new rank starts a run at its first sorted position. Each
+    block owns the potential boundaries in [lo, hi), including comparison
+    with the predecessor at lo-1. The first run always starts at zero.
+
+    Retain at most `capacity` starts while counting. If more are found,
+    keep just the per-block counts, draw the same sorted occupied-grid
+    ordinals as the old full-offset path, and revisit only blocks containing
+    requested starts or ends. In particular, singleton-heavy scans do not
+    allocate a full occupied-grid offset bank. Neither rank values nor
+    physical point coordinates are rounded, and no run is truncated.
+    """
+    ranks = rank.numpy()
+    order = rank_order.numpy()
+    n = order.size
+    block = _CPU_REPRESENTATIVE_BLOCK_POINTS
+    counts = np.empty((n - 1 + block - 1) // block, dtype=np.int64)
+    small = np.empty(capacity, dtype=np.int64)
+    small[0] = 0
+    group_count = 1
+
+    def changes(lo, hi):
+        keys = ranks[order[lo - 1:hi]]
+        return keys[1:] != keys[:-1]
+
+    for bi, lo in enumerate(range(1, n, block)):
+        hi = min(lo + block, n)
+        changed = changes(lo, hi)
+        if small is not None:
+            local = np.flatnonzero(changed)
+            k = local.size
+            if group_count + k <= capacity:
+                small[group_count:group_count + k] = local + lo
+            else:
+                # No complete-offset bank is needed on the over-capacity
+                # path. Release even the cached prefix before drawing.
+                small = None
+            del local
+        else:
+            k = np.count_nonzero(changed)
+        counts[bi] = k
+        group_count += k
+        del changed
+
+    if small is not None:
+        # Equal/under-capacity paths need every occupied rank; no grid
+        # permutation is drawn. Return independent compact int64 storage.
+        first = small[:group_count].copy()
+        lengths = np.diff(first, append=n)
+        return group_count, torch.from_numpy(first), torch.from_numpy(lengths)
+
+    g = torch.Generator(device=rank.device).manual_seed(seed)
+    selected = torch.randperm(group_count, generator=g,
+                              device=rank.device)[:capacity].sort().values
+    if group_count == n:
+        # All runs are singleton, so the occupied ordinal is the sorted
+        # position itself. There is no boundary bank or replay at all.
+        return group_count, selected, torch.ones_like(selected)
+
+    # Locate the start and successor ordinal of each selected grid.
+    # Ordinal 0 and the terminal sentinel are known without a replay.
+    chosen = selected.numpy()
+    requests, inverse = np.unique(np.concatenate((chosen, chosen + 1)),
+                                  return_inverse=True)
+    resolved = np.empty_like(requests)
+    begin = int(requests[0] == 0)
+    end = requests.size - int(requests[-1] == group_count)
+    if begin:
+        resolved[0] = 0
+    if end < requests.size:
+        resolved[-1] = n
+    interior = requests[begin:end]
+
+    # Boundary ordinal j>0 is the (j-1)-th change across all blocks.
+    # Right search skips blocks with zero changes (including long runs).
+    np.cumsum(counts, out=counts)
+    blocks = np.searchsorted(counts, interior - 1, side="right")
+    i = 0
+    while i < blocks.size:
+        bi = int(blocks[i])
+        stop = int(np.searchsorted(blocks, bi, side="right"))
+        lo = 1 + bi * block
+        hi = min(lo + block, n)
+        previous = int(counts[bi - 1]) if bi else 0
+        local = np.flatnonzero(changes(lo, hi))
+        resolved[begin + i:begin + stop] = (
+            local[interior[i:stop] - 1 - previous] + lo)
+        i = stop
+
+    first = resolved[inverse[:capacity]]
+    lengths = resolved[inverse[capacity:]] - first
+    return group_count, torch.from_numpy(first), torch.from_numpy(lengths)
+
+
 def _cpu_select_sparse_over_capacity(xyz, grid, rank, capacity, grid_resolution, seed):
     """Discover sparse occupied ranks before sorting selected XYZ.
 
@@ -1068,37 +1165,26 @@ def _cpu_select_sparse_over_capacity(xyz, grid, rank, capacity, grid_resolution,
         return None
     rank_order = torch.from_numpy(np.argsort(rank.numpy(), kind="stable").astype(
         np.int64, copy=False))
-    offsets = _cpu_sorted_grid_offsets(grid, rank_order, rank)
-    group_count = offsets.numel()
+    group_count, first, lengths = _cpu_sparse_rank_run_selection(
+        rank, rank_order, capacity, seed)
     if group_count < capacity:
         if not _cpu_near_admission_eligible(n, group_count):
             return None
-        occupied = rank[rank_order[offsets]]
-        lengths = torch.cat((offsets[1:], offsets.new_tensor([n]))) - offsets
-        del rank_order, offsets
+        occupied = rank[rank_order[first]]
+        del rank_order, first
         return _cpu_under_capacity_near_fill(
             xyz, grid, rank, occupied, lengths, capacity, grid_resolution, seed)
     if group_count == capacity:
         if (n < _CPU_SPARSE_SELECTED_SCAN_MIN_POINTS
                 or not _cpu_near_admission_eligible(n, capacity)):
             return None
-        occupied = rank[rank_order[offsets]]
+        occupied = rank[rank_order[first]]
         # All ranks are selected. Source-order replay is sufficient and
-        # permits releasing the sparse discovery permutation and offsets
-        # before the full-population geometry passes.
-        del rank_order, offsets
+        # permits releasing discovery storage before geometry passes.
+        del rank_order, first, lengths
         return _cpu_all_occupied_representatives(
             xyz, grid, rank, occupied, grid_resolution)
 
-    g = torch.Generator(device=xyz.device).manual_seed(seed)
-    selected = torch.randperm(group_count, generator=g,
-                              device=xyz.device)[:capacity].sort().values
-    first = offsets[selected]
-    next_run = selected + 1
-    last = next_run == group_count
-    ends = offsets[next_run.clamp_max_(group_count - 1)]
-    ends[last] = n
-    lengths = ends - first
     total = int(lengths.sum())
     high_density = total > n // 4
     if high_density and (total < _CPU_SPARSE_SELECTED_SCAN_MIN_POINTS
@@ -1106,7 +1192,6 @@ def _cpu_select_sparse_over_capacity(xyz, grid, rank, capacity, grid_resolution,
         # Do not build a large complete selected bank. Only a bounded
         # candidate replay can justify proceeding past this density gate.
         return None
-    del offsets, selected, next_run, last, ends
     if total == capacity:
         # Selected singleton runs already have the final grid ordering.
         return rank_order[first]

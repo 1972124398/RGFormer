@@ -1137,3 +1137,16 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项实�
 - `tests.foundation_data.TestSampling.test_cpu_packed_large_scan_default_policy`
 - `tests.foundation_data.TestSampling.test_cpu_packed_wide_rank_sampling_default_capacity`
 - `python -m unittest -q tests.foundation_data.TestSampling`
+
+
+## EC-290 · 大规模 CPU 稀疏占用网格的按需完整 run 边界定位
+
+- [x] 稀疏精确占用计数及按入选序号定位完整 run；原等/欠容量、单点格、稳定身份、局部 RNG 和完整回退保持。
+- [x] 新增2项专项；完整采样类63项 CPU 功能测试通过；2000017条整数 rank 原新选段完全一致。
+- [ ] 目标 Windows/Python3.11/PyTorch/NumPy、真实占用分布、重放成本、峰值 RSS、多 worker 供数和 P5 集中待验。保留所有此前有效待验。
+
+- `tests.foundation_data.TestSampling.test_cpu_sparse_rank_run_selection_exact_ordinals`
+- `tests.foundation_data.TestSampling.test_cpu_sparse_rank_run_selection_default_capacity`
+- `python -m unittest -q tests.foundation_data.TestSampling`
+- `python -m unittest -v tests.foundation_data`
+- `python -m unittest -v test_core`

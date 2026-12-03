@@ -1,12 +1,12 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.289 / EC-289。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.290 / EC-290。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-输入 v4.1.243 曾完整执行 CPU `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；历史证据见 FINAL_PACKAGE_CHECK.txt。本版实际执行完整采样类61项 CPU 回归；未重跑完整数据模块、`test_core` 全量及真实整网 CLI，不将历史 v4.1.243 全量证据或 EC-283 的68项数据模块证据视为 v4.1.289 重跑。目标设备、真实数据、资源及下方待验要求不据此取消。
+输入 v4.1.243 曾完整执行 CPU `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；历史证据见 FINAL_PACKAGE_CHECK.txt。本版实际执行完整采样类63项 CPU 回归；未重跑完整数据模块、`test_core` 全量及真实整网 CLI，不将历史 v4.1.243 全量证据或 EC-283 的68项数据模块证据视为 v4.1.290 重跑。目标设备、真实数据、资源及下方待验要求不据此取消。
 
-最近一次生产优化 EC-289 为大规模 CPU 空间均衡采样的有界无损排序键构建。完整采样类61项 CPU 功能测试通过；目标设备、真实数据、完整数据模块及跨模块全量回归仍保持待验。
+最近一次生产优化 EC-290 为大规模 CPU 稀疏占用网格的按需完整 run 边界定位。完整采样类63项 CPU 功能测试通过；目标设备、真实数据、完整数据模块及跨模块全量回归仍保持待验。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -2523,3 +2523,22 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu（CUDA 不可用），Geometry EMA �
 - `python -m unittest -v test_core`
 
 目标设备集中复查分块编码、末块/次正规数整体回退、窄与宽 rank、真实完整及紧凑排序成本、RSS 与供数。无需逐轮分散验证。
+
+
+## EC-290 · 大规模 CPU 稀疏占用网格的按需完整 run 边界定位
+
+**本轮生产优化：大规模 CPU 稀疏占用网格的按需完整 run 边界定位。** 依据 DESIGN §2.3、§8.2，接续 EC-274、EC-277、EC-279 和 EC-287。旧稀疏选择器先构造全部占用格的 int64 起点，分块结果与最终拼接数组同时存活，网格数接近点数时产生不必要的全量边界银行。EC-290 新增 `_cpu_sparse_rank_run_selection`：保留原精确 int64 rank 稳定排列，每65536个潜在边界分块比较（包含块首与前一记录的比较）；计数期间最多保留 capacity 个完整起点，超过容量释放缓存，仅保留每块边界计数。按原局部 CPU generator 对真实占用数执行同长度 randperm，选中序号排序后，使用块计数前缀定位所需起点与后继边界，只重放实际触及的块，跨零计数块及长 run 仍获得完整长度。首边界0及末尾 n 直接处理；全单点格由入选序号直接定位，无须重放。等/欠容量直接使用已收集完整边界，不提前随机抽格；原完整代表准入、精确补点、源身份、随机/完整回退、密集/CUDA 路径及正式网络、默认配置、数据/权重契约均保持不变。
+
+**实测：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5，无 CUDA，OMP/MKL/OpenBLAS=2。新增2项真实功能测试覆盖非连续存储、相邻宽整数键及 int64 最大值、跨块边界、零边界块、首末 run、全单点/长 run、等/欠/超容量、原 randperm 次数及长度、默认8192容量下330017个占用格的330017/400018个有效点（后者另有一条被 mask 排除的 NaN）、重合源记录及近坐标竞争。两组实际采样与原完整排序的 indices/points 位模式/mask 完全一致，外部 Torch RNG 未变化；新增2项先单独通过，强化宽整数键后完整 `python -m unittest -q tests.foundation_data.TestSampling` 执行63项，11.726s，0失败/错误/跳过，退出0。另用2000017条、1800000占用 rank、8192容量的人工整数银行与原 `_cpu_sorted_grid_offsets` + 原序号选段算法同进程比较，旧/新 first+length 的 SHA256 均为 `3afca6372832829302de115a2a355a65d9fd1585b1493d87520cd828285a4eef`；一次对照后交替三次中位0.071106s/0.083958s（不含共同 rank 排序）。旧边界分块结果和拼接输出同时存活的逻辑存储为28800000 bytes；新路径不构造该全占用数银行，边界缓存至多 capacity 个 int64，加每块计数、块大小工作区与 O(capacity) 请求/选段数组。新路径在该算例的局部计时较慢，属于明确的内存/时间折衷，非全链路加速证明。宿主无关 spreadsheet runtime warmup 警告不影响 unittest 退出0。
+
+**剩余边界：** 自主选用原65536代表点块长作为边界块长，沿用原稀疏生产门槛（至少262144条且 capacity <= n//4）；不新增用户配置或容量限制。新实现仍需完整 int64 rank、稳定排列、原 randperm 和输入/网格；边界计数数组随块数增长，不能称全采样固定内存。高占用时可能重放全部边界块，真实时间及峰值 RSS 未测，不宣称所有分布普遍获益。原完整排序回退中的 `_cpu_sorted_grid_offsets` 保持原样。目标 Windows/Python3.11/PyTorch/NumPy、真实占用分布与块命中率、CPU 线程、回退成本、峰值 RSS、多 worker 及真实供数/P5 集中待验。本轮未重跑完整 `tests.foundation_data`、`test_core`、真实整网 CLI/训练、CUDA/BF16、TensorBoard、第三方 PLY 或真实数据库学习；EC-01 至 EC-289 全部有效待验保留。
+
+统一专项入口：
+
+- `tests.foundation_data.TestSampling.test_cpu_sparse_rank_run_selection_exact_ordinals`
+- `tests.foundation_data.TestSampling.test_cpu_sparse_rank_run_selection_default_capacity`
+- `python -m unittest -q tests.foundation_data.TestSampling`
+- `python -m unittest -v tests.foundation_data`
+- `python -m unittest -v test_core`
+
+目标设备集中复查实际占用数、长 run/跨块/末块、稳定代表、原随机抽样、边界重放成本、真实峰值 RSS 及供数；无需逐轮分散验证。

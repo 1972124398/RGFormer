@@ -1829,6 +1829,113 @@ class TestSampling(unittest.TestCase):
                                     x[actual.indices].view(torch.int32)))
         self.assertTrue(torch.equal(state, torch.get_rng_state()))
 
+    def test_cpu_sparse_rank_run_selection_exact_ordinals(self):
+        # Long runs span blocks with zero changes, a change can be exactly
+        # on a block edge, and the final run can be a singleton. Compare
+        # against independent Python integer run boundaries for wide ranks.
+        before = torch.get_rng_state().clone()
+        generator = torch.Generator().manual_seed(29001)
+        cases = ((1,), (1, 1, 1, 1, 1, 1, 1),
+                 (1, 3, 13, 1, 8, 2, 1, 4, 1),
+                 (22, 1, 1, 1, 19, 1))
+        for lengths0 in cases:
+            n = sum(lengths0)
+            m = len(lengths0)
+            starts = [0]
+            for length in lengths0[:-1]:
+                starts.append(starts[-1] + length)
+            keys = [0] + [2**53 + j for j in range(1, m)]
+            if m > 1:
+                keys[-1] = (1 << 63) - 1
+            sorted_keys = torch.repeat_interleave(
+                torch.tensor(keys, dtype=torch.int64), torch.tensor(lengths0))
+            perm = torch.randperm(n, generator=generator)
+            # Noncontiguous views with nonzero storage offset; exact ranks
+            # differ above FP64's exact-integer range.
+            backing = torch.empty((n, 3), dtype=torch.int64)
+            rank = backing[:, 1]
+            rank.copy_(sorted_keys[perm])
+            order_backing = torch.empty((n, 2), dtype=torch.int64)
+            order = order_backing[:, 1]
+            order.copy_(torch.argsort(rank, stable=True))
+            for block in (1, 4, 7, 100):
+                for cap in sorted({1, max(1, m//2), m, m+2}):
+                    for seed in (0, 3, 29002):
+                        with self.subTest(lengths=lengths0, block=block,
+                                          cap=cap, seed=seed):
+                            expected = (torch.randperm(
+                                m, generator=torch.Generator().manual_seed(seed)
+                            )[:cap].sort().values.tolist() if m > cap
+                                else list(range(m)))
+                            with patch.object(data, "_CPU_REPRESENTATIVE_BLOCK_POINTS", block), \
+                                 patch.object(torch, "randperm", wraps=torch.randperm) as draw:
+                                count, first, lengths = data._cpu_sparse_rank_run_selection(
+                                    rank, order, cap, seed)
+                            self.assertEqual(count, m)
+                            self.assertEqual(first.tolist(), [starts[j] for j in expected])
+                            self.assertEqual(lengths.tolist(), [lengths0[j] for j in expected])
+                            self.assertEqual(first.dtype, torch.int64)
+                            self.assertEqual(lengths.dtype, torch.int64)
+                            self.assertEqual(draw.call_count, int(m > cap))
+                            if m > cap:
+                                self.assertEqual(draw.call_args.args[0], m)
+        self.assertTrue(torch.equal(before, torch.get_rng_state()))
+
+    def test_cpu_sparse_rank_run_selection_default_capacity(self):
+        # Wide sparse normalized scans with hundreds of thousands of
+        # occupied ranks. Compare actual source identities and sampled bits
+        # with the complete stable sort, including real duplicate records.
+        cap, count, res, seed = 8192, 330017, 4096, 29004
+        g = torch.Generator().manual_seed(29003)
+        ids = torch.arange(count)
+        keys = torch.stack(((ids//65536)*360-900,
+                            ((ids//256)%256)*7-900,
+                            (ids%256)*7-900), -1)
+        centers = (keys.float()+.5)*2/res
+        for duplicates in (False, True):
+            with self.subTest(duplicates=duplicates):
+                cloud = centers
+                if duplicates:
+                    extras = centers[torch.randint(0, count, (70001,), generator=g)]
+                    extras[::2] += torch.tensor([.125, -.125, 0.])/res
+                    cloud = torch.cat((centers, extras))
+                cloud = cloud[torch.randperm(len(cloud), generator=g)]
+                if duplicates:
+                    # Masked-out invalid record must never enter run counts.
+                    cloud = torch.cat((cloud[:11], torch.full((1, 3), float("nan")),
+                                       cloud[11:])).T.contiguous().T
+                    mask = torch.ones(len(cloud), dtype=torch.bool)
+                    mask[11] = False
+                    valid = cloud[mask]
+                else:
+                    mask = None
+                    valid = cloud
+                rank = data._cpu_grid_rank(data._sampling_grid(valid, res))
+                self.assertGreater(int(rank.max()), 2**32)
+                self.assertEqual(torch.unique(rank).numel(), count)
+                before = torch.get_rng_state().clone()
+                with patch.object(data, "_CPU_SPARSE_OCCUPANCY_MIN_POINTS", 10**9):
+                    expected = data.spatial_sample(cloud, cap, res, seed, mask)
+                with patch.object(data, "_cpu_sorted_grid_offsets",
+                                  side_effect=AssertionError("full offset bank")), \
+                     patch.object(data, "_stable_point_order",
+                                  side_effect=AssertionError("whole-scan XYZ sort")), \
+                     patch.object(torch, "randperm", wraps=torch.randperm) as draw, \
+                     patch.object(data, "_cpu_sparse_rank_run_selection",
+                                  wraps=data._cpu_sparse_rank_run_selection) as select:
+                    actual = data.spatial_sample(cloud, cap, res, seed, mask)
+                select.assert_called_once()
+                draw.assert_called_once()
+                self.assertEqual(draw.call_args.args[0], count)
+                self.assertTrue(torch.equal(actual.indices, expected.indices))
+                self.assertTrue(torch.equal(actual.points.view(torch.int32),
+                                            expected.points.view(torch.int32)))
+                self.assertTrue(torch.equal(actual.mask, expected.mask))
+                self.assertTrue(actual.mask.all())
+                self.assertTrue(torch.equal(actual.points.view(torch.int32),
+                                            cloud[actual.indices].view(torch.int32)))
+                self.assertTrue(torch.equal(before, torch.get_rng_state()))
+
     def test_cpu_sparse_run_expansion_block_boundaries(self):
         # A stable permutation is not the sorted source index itself.
         # Exercise long runs, adjacent runs, holes and the final run.
