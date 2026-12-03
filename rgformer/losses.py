@@ -48,6 +48,9 @@ class PlateCostTerms(_PlateCostFields):
     their original three-field semantics. A general _replace must not
     carry a stale recovery to changed values. The internal thickness
     detach below explicitly preserves it because only the VJP changes.
+    With simultaneous actual geometry/thickness duals, a separate private
+    selected-geometry workspace permits one rounding of the total JVP.
+    It is not a public field and is never carried into replacement tuples.
     """
 
     def __new__(cls, corner, weighted_thickness, thickness_mae_normalized, *,
@@ -62,18 +65,33 @@ class PlateCostTerms(_PlateCostFields):
     def total(self) -> torch.Tensor:
         live = self.corner + self.weighted_thickness
         recovered = getattr(self, "_recovered_total", None)
-        if recovered is None:
+        parameters = getattr(self, "_joint_pair_parameters", None)
+        if recovered is None and parameters is None:
             return live
         # The selected numerical value has no derivative. no_grad is not
-        # a forward-AD barrier: keep the live direction, not the direction
-        # of the detached recovery, even in the no_grad caller.
-        primal, tangent = torch.autograd.forward_ad.unpack_dual(live)
-        if torch.is_grad_enabled() and primal.requires_grad:
+        # a forward-AD barrier: keep the live primal graph and compute the
+        # joint physical direction before either component is rounded.
+        ad = torch.autograd.forward_ad
+        primal, tangent = ad.unpack_dual(live)
+        if recovered is None:
+            value = primal
+        elif torch.is_grad_enabled() and primal.requires_grad:
             value = _RecoveredForwardValue.apply(primal, recovered)
         else:
             value = recovered
         if tangent is not None:
-            value = torch.autograd.forward_ad.make_dual(value, tangent)
+            # Metadata is private to this live matched call. Require both
+            # actual duals: a tuple replacement, detach or expired dual
+            # level must not resurrect a direction.
+            if parameters is not None:
+                _, corner_tangent = ad.unpack_dual(self.corner)
+                _, thickness_tangent = ad.unpack_dual(self.weighted_thickness)
+                distance, physical = ad.unpack_dual(self.thickness_mae_normalized)
+                if (corner_tangent is not None and thickness_tangent is not None
+                        and physical is not None):
+                    tangent = _joint_plate_pair_direction(
+                        self._corner_direction, distance, physical, tangent, *parameters)
+            value = ad.make_dual(value, tangent)
         return value
 
     def _detach_weighted_thickness(self):
@@ -1339,6 +1357,10 @@ def _pair_terms(pred_centers: torch.Tensor, ref_centers: torch.Tensor,
         # Private, per-call metadata. Tuple replacement cannot retain a
         # stale direction, and stage dispatch requires an actual dual.
         terms._corner_direction = direction
+        if thickness_weight != 0. and ad.unpack_dual(abs_h).tangent is not None:
+            # The public total is evaluated lazily. The formal stage and
+            # sample reducers continue to use their own unrounded banks.
+            terms._joint_pair_parameters = (beta, h0, thickness_weight)
     if not collect_stage_units:
         if corner.stage_vjp is not None:
             return terms, _PlateStageUnits(None, None, corner.stage_vjp)
@@ -1989,7 +2011,8 @@ def _accumulate_direction_products(digits, direction, slope, exponent, *,
     Both factors are actual stored FP32 values. An EOS slope may be
     an approximate transcendental value; a thickness factor is an exact
     stored distance or coefficient. The binary product and sum are exact.
-    Inputs are finite, one-dimensional, and masked for inactive lanes.
+    Inputs are finite and masked for inactive lanes; each bank row
+    receives its own group of terms (one row for a global reduction).
     """
     def unpack(x):
         bits = x.resolve_neg().contiguous().view(torch.int32).to(torch.int64)
@@ -2009,10 +2032,13 @@ def _accumulate_direction_products(digits, direction, slope, exponent, *,
     lo = (product & mask) << offset
     hi = (product >> 30) << offset
     sign = torch.where(sa ^ sb, -1, 1)
-    digits.scatter_add_(1, torch.cat((index, index + 1, index + 2))[None],
-        torch.cat(((lo & mask) * sign,
-                   ((lo >> 30) | (hi & mask)) * sign,
-                   (hi >> 30) * sign))[None])
+    rows = digits.shape[0]
+    indices = (index, index + 1, index + 2)
+    values = ((lo & mask) * sign,
+              ((lo >> 30) | (hi & mask)) * sign,
+              (hi >> 30) * sign)
+    digits.scatter_add_(1, torch.cat(tuple(v.reshape(rows, -1) for v in indices), dim=-1),
+                        torch.cat(tuple(v.reshape(rows, -1) for v in values), dim=-1))
 
 
 def _eos_direction_group(digits, signed, direction):
@@ -2154,6 +2180,33 @@ def _finish_corner_direction(digits, beta, weight, count):
     return bits.view(torch.float32)
 
 
+def _accumulate_corner_direction_block(bank, a, t, w, beta):
+    """Accumulate one bounded block into independent or shared signed rows."""
+    finite = torch.isfinite(a).all(-1, keepdim=True) & torch.isfinite(t).all(-1, keepdim=True)
+    a, t = a.masked_fill(~finite, 0.), t.masked_fill(~finite, 0.)
+    _, _, shift, lm, ne, small = _corner_direction_norm(a, w, beta)
+    bm, be = math.frexp(float(np.float32(beta)))
+    c = torch.where(small, 1., bm / lm.masked_fill(small, 1.))
+    e = torch.where(small, shift, shift + be - ne).to(torch.int64)
+    # For a one-axis linear radius the physical slope is exactly
+    # sign(x), regardless of the length or beta. Use signed beta as
+    # its common numerator rather than a rounded reciprocal. Inspect
+    # storage words so the axis test does not depend on FP32 FTZ.
+    words = a.contiguous().view(torch.int32)
+    nonzero = (words & 0x7fffffff) != 0
+    axis = ~small & (nonzero.sum(-1, keepdim=True) == 1)
+    beta_word = int(np.float32(beta).view(np.int32))
+    signed_beta = ((words & (-2147483648)) | beta_word).view(torch.float32)
+    a = torch.where(axis, signed_beta.masked_fill(~nonzero, 0.), a)
+    c = torch.where(axis, 1., c)
+    e = torch.where(axis, 0, e)
+    rows = bank.shape[0]
+    _accumulate_corner_direction(
+        bank, a.reshape(rows, -1), t.reshape(rows, -1),
+        c.expand_as(a).reshape(rows, -1), e.expand_as(a).reshape(rows, -1))
+    _carry_product_digits(bank)
+
+
 @torch.no_grad()
 def _recover_corner_direction(selected, stage_weight, *, return_stage_bank=False):
     """Bounded signed product banks; stage path never rounds per-pair actions.
@@ -2183,32 +2236,10 @@ def _recover_corner_direction(selected, stage_weight, *, return_stage_bank=False
     for start in range(0, count, rows):
         a, t = x[start:start + rows], d[start:start + rows]
         w = None if wide is None else wide[start:start + rows]
-        finite = torch.isfinite(a).all(-1, keepdim=True) & torch.isfinite(t).all(-1, keepdim=True)
-        a, t = a.masked_fill(~finite, 0.), t.masked_fill(~finite, 0.)
-        _, _, shift, lm, ne, small = _corner_direction_norm(a, w, selected.beta)
-        bm, be = math.frexp(float(np.float32(selected.beta)))
-        c = torch.where(small, 1., bm / lm.masked_fill(small, 1.))
-        e = torch.where(small, shift, shift + be - ne).to(torch.int64)
-        # For a one-axis linear radius the physical slope is exactly
-        # sign(x), regardless of the length or beta. Use signed beta as
-        # its common numerator rather than a rounded reciprocal. Inspect
-        # storage words so the axis test does not depend on FP32 FTZ.
-        words = a.contiguous().view(torch.int32)
-        nonzero = (words & 0x7fffffff) != 0
-        axis = ~small & (nonzero.sum(-1, keepdim=True) == 1)
-        beta_word = int(np.float32(selected.beta).view(np.int32))
-        signed_beta = ((words & (-2147483648)) | beta_word).view(torch.float32)
-        a = torch.where(axis, signed_beta.masked_fill(~nonzero, 0.), a)
-        c = torch.where(axis, 1., c)
-        e = torch.where(axis, 0, e)
-        r = 1 if stage else a.shape[0]
         if not stage:
-            bank = torch.zeros((r, _CORNER_DIRECTION_LIMBS), dtype=torch.int64,
+            bank = torch.zeros((a.shape[0], _CORNER_DIRECTION_LIMBS), dtype=torch.int64,
                                device=x.device)
-        _accumulate_corner_direction(
-            bank, a.reshape(r, -1), t.reshape(r, -1),
-            c.expand_as(a).reshape(r, -1), e.expand_as(a).reshape(r, -1))
-        _carry_product_digits(bank)
+        _accumulate_corner_direction_block(bank, a, t, w, selected.beta)
         if not stage:
             values.append(_finish_corner_direction(bank, selected.beta, weight, 1))
     if stage:
@@ -2280,6 +2311,26 @@ def _thickness_quadratic_mask(distance, beta, h0):
     return distance.resolve_neg().contiguous().view(torch.int32) < word
 
 
+def _accumulate_thickness_direction_block(quadratic_bank, linear_bank, a, t,
+                                          beta, h0, he, beta_word):
+    """Store d*x or d*h0*beta, with one group per destination row."""
+    finite = torch.isfinite(a) & torch.isfinite(t)
+    a = torch.where(finite, a, 0.)
+    t = torch.where(finite, t, 0.)
+    quadratic = _thickness_quadratic_mask(a, beta, h0)
+    _accumulate_direction_products(
+        quadratic_bank, t.masked_fill(~quadratic, 0.), a, 0,
+        unit_exponent=_THICKNESS_DIRECTION_UNIT)
+    # Multiply the linear bank by h0's integer significand below.
+    # Its power of two is included here, so both banks share units.
+    _accumulate_direction_products(
+        linear_bank, t.masked_fill(quadratic, 0.),
+        torch.full_like(t, beta_word, dtype=torch.int32).view(torch.float32),
+        he - 24, unit_exponent=_THICKNESS_DIRECTION_UNIT)
+    _carry_product_digits(quadratic_bank)
+    _carry_product_digits(linear_bank)
+
+
 @torch.no_grad()
 def _thickness_direction_numerator(distance, tangent, beta, h0):
     """Signed sum of d*x or d*h0*beta in 2**-900 units, unweighted.
@@ -2298,20 +2349,8 @@ def _thickness_direction_numerator(distance, tangent, beta, h0):
     for start in range(0, x.numel(), _EOS_DIRECTION_CHUNK):
         a = x[start:start + _EOS_DIRECTION_CHUNK]
         t = d[start:start + _EOS_DIRECTION_CHUNK]
-        finite = torch.isfinite(a) & torch.isfinite(t)
-        a = torch.where(finite, a, 0.)
-        t = torch.where(finite, t, 0.)
-        quadratic = _thickness_quadratic_mask(a, beta, h0)
-        _accumulate_direction_products(
-            bank[:1], t.masked_fill(~quadratic, 0.), a, 0,
-            unit_exponent=_THICKNESS_DIRECTION_UNIT)
-        # Multiply the linear bank by h0's integer significand below.
-        # Its power of two is included here, so both banks share units.
-        _accumulate_direction_products(
-            bank[1:], t.masked_fill(quadratic, 0.),
-            torch.full_like(t, beta_word, dtype=torch.int32).view(torch.float32),
-            he - 24, unit_exponent=_THICKNESS_DIRECTION_UNIT)
-        _carry_product_digits(bank)
+        _accumulate_thickness_direction_block(
+            bank[:1], bank[1:], a, t, beta, h0, he, beta_word)
     bank[1:].mul_(hi)
     _carry_product_digits(bank[1:])
     numerator = bank[:1] + bank[1:]
@@ -2407,14 +2446,12 @@ def _add_shifted_direction_bank(destination, source, shift, factors):
 
 
 @torch.no_grad()
-def _recover_joint_plate_stage_direction(selected, distance, tangent, stage_weight,
-                                         beta, h0, weight):
-    """Joint signed Plate action with exactly one rational FP32 rounding.
+def _finish_joint_plate_direction(corners, thickness, stage_weight, beta, h0, weight, count):
+    """One signed rational rounding, independently for each numerator row.
 
-    The minimum shifts are positive even for min-subnormal h0 and w.
-    Sixty-eight 30-bit limbs cover the largest finite stored products,
-    the int64-sized plate count, scalar significands, and the widest
-    subnormal rounding cut after division. No FP64 device arithmetic.
+    count is the number of plates represented by each row (one for public
+    paired costs, N for the formal stage). The existing 68-limb range
+    covers both uses, including extreme stored scalar coefficients.
     """
     bm, be = math.frexp(float(np.float32(beta)))
     hm, he = math.frexp(float(np.float32(h0)))
@@ -2422,10 +2459,8 @@ def _recover_joint_plate_stage_direction(selected, distance, tangent, stage_weig
     sm, se = math.frexp(float(np.float32(stage_weight)))
     bi, hi, wi, si = (int(m * (1 << 24)) for m in (bm, hm, wm, sm))
     unit = _JOINT_PLATE_DIRECTION_UNIT
-    numerator = torch.zeros((1, _JOINT_PLATE_DIRECTION_LIMBS),
-                            dtype=torch.int64, device=distance.device)
-    corners = _recover_corner_direction(selected, stage_weight, return_stage_bank=True)
-    thickness = _thickness_direction_numerator(distance, tangent, beta, h0)
+    numerator = torch.zeros((corners.shape[0], _JOINT_PLATE_DIRECTION_LIMBS),
+                            dtype=torch.int64, device=corners.device)
     # h0**2/4 = hi**2 * 2**(2*he-50).
     _add_shifted_direction_bank(numerator, corners,
         _CORNER_DIRECTION_UNIT + 2 * he - 50 - unit, (hi, hi))
@@ -2434,14 +2469,84 @@ def _recover_joint_plate_stage_direction(selected, distance, tangent, stage_weig
     numerator.mul_(si)
     magnitude, negative = _radix_magnitude(numerator)
     sticky = torch.zeros_like(negative)
-    for divisor in (distance.numel(), hi, hi, bi):
-        magnitude, remainder = _divide_direction_radix(magnitude, divisor)
-        sticky |= remainder
+    for divisor in (count, hi, hi, bi):
+        if divisor != 1:
+            magnitude, remainder = _divide_direction_radix(magnitude, divisor)
+            sticky |= remainder
     # lambda/(h0**2*beta) = si/(hi**2*bi) * 2**(se-2*he-be+48).
     output_unit = unit + se - 2 * he - be + 48
     rounded = _round_fp32_radix(magnitude, output_unit, extra_sticky=sticky)
     bits = rounded.view(torch.int32) | (negative.to(torch.int32) << 31)
-    return bits.view(torch.float32).reshape(())
+    return bits.view(torch.float32)
+
+
+@torch.no_grad()
+def _recover_joint_plate_stage_direction(selected, distance, tangent, stage_weight,
+                                         beta, h0, weight):
+    """Joint signed Plate stage action with one final rational FP32 rounding."""
+    corners = _recover_corner_direction(selected, stage_weight, return_stage_bank=True)
+    thickness = _thickness_direction_numerator(distance, tangent, beta, h0)
+    return _finish_joint_plate_direction(
+        corners, thickness, stage_weight, beta, h0, weight, distance.numel()).reshape(())
+
+
+@torch.no_grad()
+def _recover_joint_plate_pair_direction(selected, distance, tangent, fallback,
+                                        beta, h0, weight):
+    """Independent signed numerator banks, bounded by the coordinate budget.
+
+    A nonfinite input invalidates only its pair, not neighboring finite
+    pairs. Preserve the actual previous component direction on that row.
+    No global row compaction or device-to-host finite check is required.
+    """
+    x = selected.vector.detach().reshape(-1, 4, 3)
+    d = selected.tangent.detach().reshape(-1, 4, 3)
+    wide = None if selected.wide is None else selected.wide.reshape(-1, 4)
+    h, dh = distance.detach().reshape(-1), tangent.detach().reshape(-1)
+    fallback = fallback.detach().reshape(-1)
+    hm, he = math.frexp(float(np.float32(h0)))
+    hi = int(hm * (1 << 24))
+    beta_word = int(np.float32(beta).view(np.int32))
+    rows = max(1, _EOS_DIRECTION_CHUNK // 12)
+    values = []
+    for start in range(0, h.numel(), rows):
+        stop = start + rows
+        a, t = x[start:stop], d[start:stop]
+        v, dv = h[start:stop], dh[start:stop]
+        w = None if wide is None else wide[start:stop]
+        finite = (torch.isfinite(a).all((-2, -1)) & torch.isfinite(t).all((-2, -1))
+                  & torch.isfinite(v) & torch.isfinite(dv))
+        corners = torch.zeros((v.numel(), _CORNER_DIRECTION_LIMBS),
+                              dtype=torch.int64, device=v.device)
+        quadratic = torch.zeros((v.numel(), _THICKNESS_DIRECTION_LIMBS),
+                                dtype=torch.int64, device=v.device)
+        linear = torch.zeros_like(quadratic)
+        _accumulate_corner_direction_block(corners, a, t, w, beta)
+        _accumulate_thickness_direction_block(
+            quadratic, linear, v, dv, beta, h0, he, beta_word)
+        linear.mul_(hi)
+        _carry_product_digits(linear)
+        quadratic.add_(linear)
+        _carry_product_digits(quadratic)
+        recovered = _finish_joint_plate_direction(
+            corners, quadratic, 1., beta, h0, weight, 1)
+        values.append(torch.where(finite, recovered, fallback[start:stop]))
+    return torch.cat(values).reshape(distance.shape)
+
+
+def _joint_plate_pair_direction(selected, distance, tangent, live, beta, h0, weight):
+    """Correct only the public total JVP, preserving its original mixed graph."""
+    if (selected.vector.shape != (*distance.shape, 4, 3)
+            or selected.tangent.shape != selected.vector.shape
+            or distance.shape != tangent.shape or distance.shape != live.shape
+            or float(np.float32(selected.beta)) != float(np.float32(beta))):
+        raise ValueError("joint paired direction requires aligned selected geometry")
+    with torch.autocast(device_type=distance.device.type, enabled=False):
+        recovered = _recover_joint_plate_pair_direction(
+            selected, distance, tangent, live, beta, h0, weight)
+        if torch.is_grad_enabled() and live.requires_grad:
+            return _RecoveredForwardValue.apply(live, recovered)
+        return recovered
 
 
 def _joint_plate_stage_direction(selected, distance, tangent, stage_weight,

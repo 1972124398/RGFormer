@@ -1,10 +1,10 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.225 / EC-225。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.226 / EC-226。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-本轮新增 EC-225 正式样本 Plate + EOS 跨分支方向联合精确归约专项，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
+本轮新增 EC-226 公开逐对 Plate 代价角点与厚度方向联合精确归约专项，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -1561,10 +1561,21 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU线程2；新增4项功能
 
 Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2，CUDA 不可用。新增3项功能专项全部通过（8.173秒）；另外12项直接相关历史回归全部通过（21.193秒），两次 unittest 退出码0，共15通过、0失败、0错误、0跳过。独立 Fraction 及整数 FP32 最近偶数编码核对角点-only+EOS、厚度-only+EOS、三项同时、异号宽范围相消、正负半/1.5 最小次正规单位、真实最终 Inf、非二次幂系数、宽角点、极端 beta/h0/weights、4097项跨块归约；EOS 精确测试选 signed logits=0 或 >20，另以非恒定 sigmoid 测普通 mixed AD。实际 reversed Hungarian/D4 在带图/no_grad、CPU BF16 autocast、collect_total_units 开/关对照原 primal、指标与原训练 VJP 逐值一致，真实非有限方向保留传播。实际小容量 RGFormer 两板三步，FP32 普通权重及 CPU BF16 极小 Plate/EOS 阶段权重，同时参考中心/extent/厚度方向及最终 EOS affine bias 方向贯通总样本损失，与独立 FP64 固定匹配及 balanced EOS 参考一致；全部日志分离，center/thickness/EOS head 原训练梯度有限且普通权重下非零。未重跑完整监督模块、全量 test_core 或 CLI。解释器启动的非工程 spreadsheet runtime warmup 警告、Torch JIT 弃用警告未影响上述实际测试退出码。
 
-本轮只解决正式单样本总目标中已选几何方向与 EOS 方向的联合范围/舍入，不改变训练损失定义。公开 per-pair PlateCostTerms.total 仍为各已舍入方向之和；上游四项角点切向、厚度差或 BF16/FTZ 已丢失的位不恢复，不处理优化窗口跨样本方向归约。非单轴线性径向系数和 EOS 超越斜率沿用 EC-223/221 的归一化 FP32 近似（含上侧补数、极负尾部近似及<-400截断），仅承诺对实际存储因子所构成的有理数方向精确联合归约，不宣称无理数/超越函数全域正确舍入或任意极端 mixed/high-order AD。真实最终溢出保留 Inf，离散 D4/Hungarian 与绝对差零点保持旧合约。未承诺模型任意参数方向经过完整自回归历史、torch.func/vmap、非重入 checkpoint forward AD。联合路径只在真实同时 dual 时新增有限性标量读取、按系数确定的设备内整数工作银行及 carry/除法；目标 CUDA 同步、int64 scatter/除法、FTZ、实际显存和吞吐待实测，不声称训练加速。普通无 dual 的原数值与训练 VJP 保持；原 P0–P5 状态、EC-01至EC-224全部有效历史待验保持。目标 Windows/Python3.11/CUDA FP32/BF16、实际 TensorBoard/第三方 PLY、正式容量长序列、真实数据学习、正常 EOS、完整 P5 及尚未运行的回归由用户具备环境后统一验证，不要求逐轮单独验证。
+本轮只解决正式单样本总目标中已选几何方向与 EOS 方向的联合范围/舍入，不改变训练损失定义。当时公开 per-pair PlateCostTerms.total 仍为各已舍入方向之和（EC-226 已接续修复）；上游四项角点切向、厚度差或 BF16/FTZ 已丢失的位不恢复，不处理优化窗口跨样本方向归约。非单轴线性径向系数和 EOS 超越斜率沿用 EC-223/221 的归一化 FP32 近似（含上侧补数、极负尾部近似及<-400截断），仅承诺对实际存储因子所构成的有理数方向精确联合归约，不宣称无理数/超越函数全域正确舍入或任意极端 mixed/high-order AD。真实最终溢出保留 Inf，离散 D4/Hungarian 与绝对差零点保持旧合约。未承诺模型任意参数方向经过完整自回归历史、torch.func/vmap、非重入 checkpoint forward AD。联合路径只在真实同时 dual 时新增有限性标量读取、按系数确定的设备内整数工作银行及 carry/除法；目标 CUDA 同步、int64 scatter/除法、FTZ、实际显存和吞吐待实测，不声称训练加速。普通无 dual 的原数值与训练 VJP 保持；原 P0–P5 状态、EC-01至EC-224全部有效历史待验保持。目标 Windows/Python3.11/CUDA FP32/BF16、实际 TensorBoard/第三方 PLY、正式容量长序列、真实数据学习、正常 EOS、完整 P5 及尚未运行的回归由用户具备环境后统一验证，不要求逐轮单独验证。
 
 统一验证入口：
 
 - `tests.set_supervision.TestPlateSetMath.test_sample_joint_direction_exact_signed_reduction`
 - `tests.set_supervision.TestPlateSetMath.test_matched_sample_joint_direction_preserves_primal_and_reverse`
 - `tests.set_supervision.TestRealSampleSupervision.test_real_joint_plate_eos_forward_ad_reaches_sample_objective`
+
+## EC-226 · 公开逐对 Plate 代价角点与厚度方向联合精确归约
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2，CUDA 不可用。两次定向 unittest 分别6项（2.696秒）和7项（10.268秒）全部通过，退出码均0；共12项不同测试（2项新增、10项既有，公开 API 新专项在补充 tiny-primal 场景后重复执行），13次测试执行，0失败、0错误、0跳过。独立 Fraction 与整数 FP32 最近偶数编码核对正负半/1.5最小次正规、负零、真零、有限宽范围中间溢出、真实最终 Inf、非二次幂系数、宽角点、极端 beta/h0/weight、非连续输入、跨块及非有限行隔离；真实 reversed Hungarian 和 D4 等价表示，CPU BF16 autocast、带图/no_grad、直接 matched_plate_cost、真实 primal tiny recovery、原训练 VJP 逐值不变、正常 mixed AD、关闭厚度、tuple replacement/detach 及 dual 退出。原 EC-144 tiny joint primal、EC-221/222/223/224/225 的定向功能回归，以及实际两板三步 EC-224/225 样本监督继续通过。解释器无关 spreadsheet runtime warmup 和 Torch JIT 弃用警告未影响 unittest 退出码。
+
+本轮只扩展公开逐对 matched Plate 总代价的真实同时双分支方向。对实际存储因子的有理数方向联合精确归约；非单轴线性径向归一化系数仍沿用 EC-223 近似，不承诺无理数全域正确舍入。上游四项角点切向、厚度差、BF16/FTZ 已丢失位不恢复；真实最终溢出和非有限方向保留传播，离散 D4/Hungarian 与 abs 零点保持原合约。不处理跨样本/优化窗口方向归约，不承诺任意极端 mixed/high-order AD、完整整网任意参数 forward AD、torch.func/vmap 或非重入 checkpoint forward AD。按需每次读取同时 dual 的 total 会执行逐对整数归约；块预算并非全局显存上限，不宣称加速。目标 Windows/Python3.11/CUDA FP32/BF16、FTZ、int64 scatter/carry/division、实际资源与长序列吞吐、真实工业数据学习、正式默认容量、实际 TensorBoard、第三方 PLY、正常 EOS 与完整 P5 集中待验；未重跑全量 tests.set_supervision、test_core 或 CLI。P0–P5 状态及 EC-01 至 EC-225 所有历史有效待验保持。不要求用户逐轮分散验证。
+
+统一验证入口：
+
+- `tests.set_supervision.TestPlateSetMath.test_joint_plate_pair_direction_exact_signed_reduction`
+- `tests.set_supervision.TestPlateSetMath.test_public_matched_plate_total_joint_forward_ad`

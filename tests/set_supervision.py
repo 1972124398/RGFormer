@@ -2108,6 +2108,211 @@ class TestPlateSetMath(unittest.TestCase):
                                 else:
                                     torch.testing.assert_close(g,w,rtol=0.,atol=0.)
 
+    def test_joint_plate_pair_direction_exact_signed_reduction(self):
+        """EC-226: independent per-pair banks, never cancellation across rows."""
+        from fractions import Fraction
+        from rgformer import losses
+
+        def f32(v):
+            return Fraction(float(torch.tensor(v, dtype=torch.float32)))
+
+        def bits(value):
+            sign = 0x80000000 if value < 0 else 0
+            value = abs(value)
+            if not value:
+                return 0
+            n, d = value.numerator, value.denominator
+            e = n.bit_length() - d.bit_length()
+            if value < Fraction(2)**e:
+                e -= 1
+            cut = max(e-23, -149)
+            qf = value / Fraction(2)**cut
+            q, r = divmod(qf.numerator, qf.denominator)
+            q += int(2*r > qf.denominator or (2*r == qf.denominator and q & 1))
+            if cut == -149 and q < 1 << 23:
+                return sign | q
+            if q == 1 << 24:
+                q >>= 1
+                e += 1
+            e = max(e, -126)
+            if e > 127:
+                return sign | 0x7f800000
+            return sign | ((e+127) << 23) | (q & ((1 << 23)-1))
+
+        u = 2.**-149
+        largest = torch.finfo(torch.float32).max
+        cases = [
+            ([(1.,u,1.,u,False),(1.,-u,1.,-u,False),
+              (1.,u,1.,0.,False),(1.,-u,1.,0.,False),
+              (1.,u,1.,2*u,False),(1.,-u,1.,-2*u,False),
+              (1.,u,1.,-u,False)], 2.,1.,1.),
+            ([(1.,largest,1.,-largest,False),(1.,-largest,1.,largest,False),
+              (1.,largest,1.,largest,False),(1.,-largest,1.,-largest,False),
+              (1.,1.,1.,-.5,False),(1.,-1.,1.,.5,False)], .5,1.,2.),
+            ([(.125,3.,.25,-7.,False),(-1.,.5,2.,.3,False),
+              (2.**126,2.**100,1.,-2.**100,True)], .7,.3,.7),
+            ([(u,2.**127,u,2.**100,False)], 2.**127,u,u),
+            ([(1.,u,1.,-u,False)], u,2.**127,2.**127),
+            ([(1.,2.**100,1.,-2.**100,False),(1.,1.,1.,0.,False)]
+             + [(1.,0.,1.,0.,False)]*340 + [(1.,0.,1.,-2.**100,False)], .5,1.,1.),
+        ]
+        for rows,beta,h0,tw in cases:
+            with self.subTest(n=len(rows), beta=beta, h0=h0, tw=tw):
+                # Strided [N,4,3] view; independent pairs, including a
+                # final partial block after the 4092-coordinate budget.
+                x = torch.zeros(len(rows),3,4).transpose(-1,-2)
+                d = torch.zeros_like(x)
+                x[...,0] = torch.tensor([r[0] for r in rows])[:,None]
+                d[...,0] = torch.tensor([r[1] for r in rows])[:,None]
+                h = torch.tensor([r[2] for r in rows])
+                dh = torch.tensor([r[3] for r in rows])
+                wide = torch.tensor([r[4] for r in rows])[:,None].expand(-1,4)
+                selected = losses._SelectedCornerDirection(x,d,beta,wide)
+                b,hh,w = map(f32,(beta,h0,tw))
+                expected = []
+                for r in rows:
+                    radius,dx,dist,dt = map(f32,r[:4])
+                    radius *= 8 if r[4] else 1
+                    expected.append(bits(dx*radius/max(abs(radius),b)
+                                         +dt*min(dist/(hh*b),1)*w/hh))
+                actual = losses._recover_joint_plate_pair_direction(
+                    selected,h,dh,torch.zeros_like(h),beta,h0,tw)
+                self.assertEqual([int(v)&0xffffffff for v in actual.view(torch.int32)],
+                                 expected)
+
+        # Nonfinite row cannot poison a finite neighbor or become finite
+        # because its integer factors were sanitized.
+        x = torch.zeros(3,4,3)
+        d = torch.zeros_like(x)
+        x[...,0] = 1.
+        d[...,0] = torch.tensor([u,float("inf"),-u])[:,None]
+        h = torch.ones(3)
+        dh = torch.tensor([u,1.,-u])
+        selected = losses._SelectedCornerDirection(x,d,2.)
+        fallback = torch.tensor([0.,float("nan"),0.])
+        actual = losses._recover_joint_plate_pair_direction(
+            selected,h,dh,fallback,2.,1.,1.)
+        self.assertEqual(actual[0].view(torch.int32).item(),1)
+        self.assertTrue(torch.isnan(actual[1]))
+        self.assertEqual(actual[2].view(torch.int32).item(),-2147483647)
+
+    def test_public_matched_plate_total_joint_forward_ad(self):
+        """EC-226: public paired cost, true D4/Hungarian, original VJP."""
+        from torch.autograd import forward_ad as ad
+        from rgformer import losses
+        u = 2.**-149
+        largest = torch.finfo(torch.float32).max
+        cases = [
+            (.5,1.,[u,-u],[u,-u],[u,-u]),
+            (.125,2.,[largest,-largest],[-largest,largest],[-largest,largest]),
+            (.125,2.,[largest,-largest],[largest,-largest],[float("inf"),-float("inf")]),
+            (.125,1.,[largest,-largest],[-largest,largest],[0.,0.]),
+            (.5,0.,[u,-u],[u,-u],[0.,0.]),
+        ]
+        for beta,tw,dc,dh,want in cases:
+            p0 = axis_plates([.25,10.25],thickness=1.25)
+            q0 = axis_plates([10.,0.],thickness=1.)
+            q = list(d4_representations(q0))[5]
+            p = Plate(p0.center.clone().requires_grad_(),p0.rotation,p0.extent,
+                      p0.thickness.clone().requires_grad_())
+            directions = torch.zeros_like(p.center)
+            directions[:,0] = torch.tensor(dc)
+            dh = torch.tensor(dh)[:,None]
+            base = losses.match_plate_set(p,q,beta,1.,tw,pair_chunk=1)
+            original = base.terms.total
+            qp = losses.take_plates(q,base.col_indices)
+            for grad in (True,False):
+                with self.subTest(beta=beta,tw=tw,dc=dc,grad=grad), \
+                        torch.set_grad_enabled(grad), torch.autocast("cpu",dtype=torch.bfloat16), ad.dual_level():
+                    a = Plate(ad.make_dual(p.center,directions),p.rotation,p.extent,
+                              ad.make_dual(p.thickness,dh))
+                    match = losses.match_plate_set(a,q,beta,1.,tw,pair_chunk=1)
+                    self.assertEqual(match.col_indices.tolist(),[1,0])
+                    direct = losses.matched_plate_cost(a,qp,beta,1.,tw)
+                    terms = match.terms
+                    self.assertEqual(len(terms),3)
+                    primal,tangent = ad.unpack_dual(terms.total)
+                    torch.testing.assert_close(primal,original,rtol=0.,atol=0.)
+                    # A disabled thickness term may preserve its signed
+                    # zero; only its numerical zero is significant here.
+                    expected = torch.tensor(want)
+                    if tw == 0.:
+                        torch.testing.assert_close(tangent,expected,rtol=0.,atol=0.)
+                    else:
+                        self.assertTrue(torch.equal(tangent.view(torch.int32),
+                                                    expected.view(torch.int32)))
+                    torch.testing.assert_close(ad.unpack_dual(direct).tangent,tangent,
+                                               rtol=0.,atol=0.,equal_nan=True)
+                    self.assertIsNone(ad.unpack_dual(
+                        losses.plate_cost_matrix(a,q,beta,1.,tw,pair_chunk=1)).tangent)
+                    # Tuple replacement must not preserve stale private
+                    # joint metadata, even if some fields are still dual.
+                    replaced = terms._replace(weighted_thickness=terms.weighted_thickness.detach())
+                    self.assertFalse(hasattr(replaced,"_joint_pair_parameters"))
+                    frozen = terms._detach_weighted_thickness()
+                    for changed in (replaced,frozen):
+                        torch.testing.assert_close(ad.unpack_dual(changed.total).tangent,
+                            ad.unpack_dual(terms.corner).tangent,rtol=0.,atol=0.,equal_nan=True)
+                    if grad:
+                        inputs = (p.center,p.thickness)
+                        for got,ref in zip(torch.autograd.grad(primal.sum(),inputs,retain_graph=True),
+                                           torch.autograd.grad(original.sum(),inputs,retain_graph=True)):
+                            torch.testing.assert_close(got,ref,rtol=0.,atol=0.)
+                self.assertIsNone(ad.unpack_dual(terms.total).tangent)
+
+        # Both the original tiny primal recovery and the new joint JVP
+        # must survive on the same result; neither is the other's graph.
+        beta, h0, tw = .02, .01, u
+        p0 = axis_plates([0.])
+        q = axis_plates([0.])
+        center = p0.center.clone()
+        center[0,2] = (2*beta*.35*u)**.5
+        thickness = p0.thickness.clone()
+        ratio = .35+beta/2
+        thickness[0,0] += h0*ratio
+        p = Plate(center.requires_grad_(),p0.rotation,p0.extent,
+                  thickness.requires_grad_())
+        dc = torch.tensor([[0.,0.,2.**70]])
+        dh = torch.tensor([[2.**70]])
+        base = losses.matched_plate_terms(p,q,beta,h0,tw)
+        with ad.dual_level():
+            a = Plate(ad.make_dual(p.center,dc),p.rotation,p.extent,
+                      ad.make_dual(p.thickness,dh))
+            terms = losses.matched_plate_terms(a,q,beta,h0,tw)
+            self.assertTrue(hasattr(terms,"_recovered_total"))
+            self.assertEqual(terms.corner.detach().item(),0.)
+            self.assertEqual(terms.weighted_thickness.detach().item(),0.)
+            primal, direction = ad.unpack_dual(terms.total)
+            self.assertEqual(primal.view(torch.int32).item(),1)
+            torch.testing.assert_close(primal,base.total,rtol=0.,atol=0.)
+            # Independent physical formula using actual stored FP32 data.
+            ref = ((center.double()[:,2] * dc.double()[:,2] / float(torch.tensor(beta)))
+                   + float(torch.tensor(tw))/float(torch.tensor(h0))*dh.double()[:,0]).float()
+            torch.testing.assert_close(direction,ref,rtol=2e-6,atol=0.)
+            for got,want in zip(torch.autograd.grad(primal.sum(),(center,thickness)),
+                                torch.autograd.grad(base.total.sum(),(center,thickness))):
+                torch.testing.assert_close(got,want,rtol=0.,atol=0.)
+
+        # Normal mixed derivative of the public total follows the original
+        # live component graph, including the physical thickness input.
+        p0 = axis_plates([.25],thickness=1.25)
+        q = axis_plates([0.],thickness=1.)
+        p = Plate(p0.center.clone().requires_grad_(),p0.rotation,p0.extent,
+                  p0.thickness.clone().requires_grad_())
+        dc = torch.tensor([[.2,0.,0.]],requires_grad=True)
+        dh = torch.tensor([[.3]],requires_grad=True)
+        with ad.dual_level():
+            a = Plate(ad.make_dual(p.center,dc),p.rotation,p.extent,
+                      ad.make_dual(p.thickness,dh))
+            terms = losses.matched_plate_terms(a,q,1.,1.,.5)
+            actual = ad.unpack_dual(terms.total).tangent
+            ref = (p.center[:,0]*dc[:,0]+.5*(p.thickness[:,0]-1.)*dh[:,0])
+            torch.testing.assert_close(actual,ref,rtol=2e-6,atol=0.)
+            inputs = (p.center,p.thickness,dc,dh)
+            for got,want in zip(torch.autograd.grad(actual.sum(),inputs),
+                                torch.autograd.grad(ref.sum(),inputs)):
+                torch.testing.assert_close(got,want,rtol=2e-6,atol=0.)
+
     def test_joint_plate_stage_direction_exact_signed_reduction(self):
         """EC-224: one rounding across both signed rational numerators."""
         from fractions import Fraction
