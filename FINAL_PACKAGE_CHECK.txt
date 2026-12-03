@@ -1,3 +1,18 @@
+RGFormer v4.1.304 / EC-304 施工交付证据
+输入 Git：454db58c599bcd136f9fa49980ef391c560ce13e
+输入 ZIP SHA256：ad41658f3e01de148fe80b4669a845d71e735dc533af02c47f88dd5e355a0a58
+输出版本：v4.1.304 / EC-304；下一次有效生产修复 EC-305。
+
+**本轮生产修复：训练 run 目录独占归属与 best/last 来源一致性。** 依据 DESIGN §8.5、§11.1，延续 EC-302 的单文件原子发布。原 `CheckpointWriter` 构造仅检查目录为空，两个真实训练 run 可在首次保存前分别取得回调；先完成空 EOS 评价的 run A 仅保存 last.pt，后完成非空 EOS 评价的 run B 先保存 best.pt，再因 last.pt 冲突失败，最终两份有效模型具有不同 run_id。现直接回调与 CLI 共用 `_claim_training_directory`，在构造阶段通过独占创建 `.rgformer-training-owner.json` 取得整个目录归属，二次检查其他文件并写入、flush/fsync 实际 run_id；成功认领后永久保留该记录（包括未启动、异常及取消的 run），拒绝任何新 writer 复用同一目录；仅未成功认领的异常清理自有记录，不删除既有文件。竞争者在计算或写入日志/权重前被拒绝，不能跨 run 混合 best/last。保存入口同时核对 payload.run_id 和 checkpoint_type 与本 writer/目标一致。保留 EC-302 首次无覆盖/已拥有文件原子替换、best/last 保存顺序、schema2、实际评价与训练数学。无新配置或依赖；模型部署仅依赖模型文件，不读取归属记录。
+
+**实测：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，NumPy 2.3.5、SciPy 1.17.0、PyYAML 6.0.3；OMP/MKL/OpenBLAS=2。修复前两次真实小容量训练各完成一个 update，利用 EOS 动作 hook 分别产生空 EOS 和一次 ADD 后 EOS；先保存 run A last，后保存 run B best 并在 last 冲突处报错，实际 torch.load 确认不同 run_id。修复后新增3项功能测试：双方均通过旧预检后的独占竞争、晚发外部文件与认领 fsync 错误/取消清理、直接回调认领后 CLI 拒绝且不启动模型或日志；扩展原真实两 update、best/last 严格回读、取消保全与 CLI 实际日志一致性测试。`python -m unittest -q tests.checkpoint_files tests.training_cli` 实际18项，27.261s，17通过、1项实际 TensorBoard 读回因依赖缺失跳过，0失败/错误，退出0。无 CUDA，宿主无关 spreadsheet runtime warmup 警告未影响测试退出。
+
+**剩余边界：** 本轮自主选择训练目录归属为唯一 EC。新增永久归属 JSON 为普通 run 元数据，不是模型权重字段、训练恢复状态或可抢占租约。成功构造 writer 即消耗此新 run 目录，即使尚无日志或权重，也应另选新目录；不自动移除成功归属记录。普通认领失败及取消尝试删除本次创建的记录；强制终止或清理权限失败可能遗留记录，安全拒绝复用。仅保证兼容本协议且不外部修改目录/归属文件的调用；不保证跨文件事务、非合作写入者防护或断电持久性。Windows 原生独占创建、特殊/网络文件系统、实际多进程竞争压力、清理失败分支、目标 Windows/Python3.11/CUDA/BF16、TensorBoard、第三方 PLY、真实数据库学习与 P5 待统一验证。未重跑全量 test_core；保留 EC-01 至 EC-303 全部有效待验。
+
+交付方式：完整源码、配置、正式规范、样例、既有测试与本地 Git 历史；新增 EC-304 提交；SHA256SUMS.txt 记录除自身以外全部跟踪工作树文件。无远程推送。
+
+--- 以下保留 EC-303 及此前历史交付证据（非本轮重跑） ---
+
 RGFormer v4.1.303 / EC-303 施工交付证据
 输入 Git：d88dde34f3e3de4cfd220a2a5116cae16bca33c9
 输入 ZIP SHA256：b567ab12ae178dd36adfda65f90f0252a7431374b53cb9e7e9b2081eada8ea33

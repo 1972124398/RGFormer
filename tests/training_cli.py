@@ -117,6 +117,19 @@ class TestTrainingCLI(unittest.TestCase):
             self.assertIsInstance(last[key], dict)
             self.assertTrue(all(torch.isfinite(v).all() for v in last[key].values()))
 
+    def test_cli_rejects_directory_claimed_by_direct_training_callback(self):
+        from rgformer.checkpoint import CheckpointWriter
+        owner = CheckpointWriter(self.out, "direct-run")
+        marker = owner.output / ".rgformer-training-owner.json"
+        before = marker.read_bytes()
+        with patch("rgformer.run_logging._summary_writer") as scalar_writer, \
+             patch.object(training.TrainingEngine, "_initialize") as initialize:
+            self.assertEqual(self.cli(), 1)
+        scalar_writer.assert_not_called()
+        initialize.assert_not_called()
+        self.assertEqual(marker.read_bytes(), before)
+        self.assertEqual(list(owner.output.iterdir()), [marker])
+
     def test_actual_training_cli_and_scalar_projections(self):
         with patch("rgformer.run_logging._summary_writer", return_value=self.writer):
             self.assertEqual(self.cli(), 0)
@@ -126,6 +139,8 @@ class TestTrainingCLI(unittest.TestCase):
         self.assertFalse((self.root / "default-run").exists())
         self.assertEqual([e["sequence"] for e in events], list(range(1, len(events)+1)))
         self.assertEqual(len({e["run_id"] for e in events}), 1)
+        owner = json.loads((self.out / ".rgformer-training-owner.json").read_bytes())
+        self.assertEqual(owner, {"run_id": events[0]["run_id"]})
         self.assertEqual(events[0]["event"], "run_created")
         start = next(e for e in events if e["event"] == "run_start")
         self.assertGreater(start["h0"], 0)

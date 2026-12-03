@@ -388,9 +388,10 @@ class TrainingEngine:
 def run_training(*, config: Path, output: Path | None = None) -> None:
     """Execute a new, real training run with durable diagnostics and last/best.
 
-    Resolve configuration/paths before touching output. Construct the writer
-    while the directory is empty, then claim it through the exclusive log.
-    No resume, external weight injection, or alternate training backend.
+    Resolve configuration/paths before touching output. The checkpoint
+    writer exclusively claims the empty directory for the whole run, then
+    the log opens its own exclusive event stream. No resume, external weight
+    injection, or alternate training backend.
     """
     from .checkpoint import CheckpointWriter
     from .run_logging import RunLog

@@ -199,7 +199,8 @@ class TestCheckpointFiles(unittest.TestCase):
                 writer._save("last", payload)
         self.assertEqual(path.read_bytes(), foreign_bytes)
         self.assertEqual(read_file(path)["run_id"], "other-run")
-        self.assertEqual(list(writer.output.iterdir()), [path])
+        self.assertEqual({p.name for p in writer.output.iterdir()},
+                         {path.name, ".rgformer-training-owner.json"})
         self.assertEqual(writer._owned, set())
         self.assertEqual(events, [])
         # A failed first save cannot silently grant replacement rights.
@@ -221,14 +222,76 @@ class TestCheckpointFiles(unittest.TestCase):
             with self.assertRaisesRegex(OSError, "replace failed"):
                 own._save("last", next_payload)
         self.assertEqual(own_path.read_bytes(), before)
-        self.assertEqual(list(own.output.iterdir()), [own_path])
+        self.assertEqual({p.name for p in own.output.iterdir()},
+                         {own_path.name, ".rgformer-training-owner.json"})
         self.assertEqual(len(own_events), 1)
         own._save("last", next_payload)
         loaded = read_file(own_path)
         self.assertEqual(loaded["global_update"], 2)
         equal_state(self, loaded["raw"], payload["raw"])
         self.assertEqual([event["global_update"] for event in own_events], [1, 2])
-        self.assertEqual(list(own.output.iterdir()), [own_path])
+        self.assertEqual({p.name for p in own.output.iterdir()},
+                         {own_path.name, ".rgformer-training-owner.json"})
+
+    def test_training_owner_claim_is_exclusive_and_permanent(self):
+        # Both constructors pass the original empty-directory preflight.
+        # Force the second one to reach the exclusive create after the
+        # first has acquired ownership, rather than merely fail preflight.
+        output = self.tmp / "shared"
+        output.mkdir()
+        first = None
+
+        def competing_preflight(path):
+            nonlocal first
+            checked = prepare_training_directory(path)
+            with patch("rgformer.checkpoint.prepare_training_directory",
+                       return_value=checked):
+                first = CheckpointWriter(checked, "first-run")
+            return checked
+
+        with patch("rgformer.checkpoint.prepare_training_directory",
+                   side_effect=competing_preflight):
+            with self.assertRaises(FileExistsError):
+                CheckpointWriter(output, "second-run")
+        self.assertIsNotNone(first)
+        marker = output / ".rgformer-training-owner.json"
+        owner_bytes = marker.read_bytes()
+        self.assertEqual(json.loads(owner_bytes), {"run_id": "first-run"})
+        # Even before any evaluation/weight/log exists, this run is unique.
+        for run_id in ("first-run", "second-run"):
+            with self.assertRaises(FileExistsError):
+                CheckpointWriter(output, run_id)
+        self.assertEqual(marker.read_bytes(), owner_bytes)
+        self.assertEqual(list(output.iterdir()), [marker])
+
+    def test_training_owner_failed_claim_does_not_remove_foreign_files(self):
+        # The directory can become nonempty after the initial preflight.
+        output = self.tmp / "late"
+        output.mkdir()
+        foreign = output / "last.pt"
+        def late_file(path):
+            checked = prepare_training_directory(path)
+            foreign.write_bytes(b"foreign checkpoint bytes")
+            return checked
+        with patch("rgformer.checkpoint.prepare_training_directory",
+                   side_effect=late_file):
+            with self.assertRaises(FileExistsError):
+                CheckpointWriter(output, "late-run")
+        self.assertEqual(foreign.read_bytes(), b"foreign checkpoint bytes")
+        self.assertEqual(list(output.iterdir()), [foreign])
+
+        # An unsuccessful owner-record write does not claim an empty
+        # directory indefinitely on an ordinary I/O failure or cancellation.
+        output = self.tmp / "failed"
+        for failure in (OSError("owner fsync failed"), KeyboardInterrupt()):
+            with self.subTest(failure=type(failure).__name__):
+                with patch("rgformer.checkpoint.os.fsync", side_effect=failure):
+                    with self.assertRaises(type(failure)):
+                        CheckpointWriter(output, "failed-run")
+                self.assertEqual(list(output.iterdir()), [])
+        writer = CheckpointWriter(output, "new-run")
+        self.assertEqual(json.loads((writer.output / ".rgformer-training-owner.json").read_bytes()),
+                         {"run_id": "new-run"})
 
     def test_real_update_publication_and_detached_model_roundtrip(self):
         cfg = self.cfg
@@ -239,6 +302,10 @@ class TestCheckpointFiles(unittest.TestCase):
         engine = TrainingEngine(cfg)
         events = []
         writer = CheckpointWriter(self.tmp / "run", engine.run_id, on_event=events.append)
+        competing_engine = TrainingEngine(deepcopy(cfg))
+        with self.assertRaises(FileExistsError):
+            CheckpointWriter(writer.output, competing_engine.run_id)
+        self.assertEqual(competing_engine.status, "created")
         states = {}
         def callback(e, record):
             states[record.global_update] = (
@@ -261,6 +328,10 @@ class TestCheckpointFiles(unittest.TestCase):
         engine.run(on_evaluation=callback)
         best_path, last_path = writer.output / "best.pt", writer.output / "last.pt"
         best, last = read_file(best_path), read_file(last_path)
+        owner = json.loads((writer.output / ".rgformer-training-owner.json").read_bytes())
+        self.assertEqual(owner["run_id"], engine.run_id)
+        self.assertEqual(best["run_id"], owner["run_id"])
+        self.assertEqual(last["run_id"], owner["run_id"])
         self.assertEqual(best["global_update"], 1)
         self.assertEqual(last["global_update"], 2)
         self.assertEqual(best["weights_kind"], "ema")
@@ -438,5 +509,9 @@ class TestCheckpointFiles(unittest.TestCase):
         self.assertEqual((writer.output/"last.pt").read_bytes(), before)
         self.assertIsNone(read_file(writer.output/"last.pt")["ema"])
         self.assertFalse((writer.output/"best.pt").exists())
+        self.assertEqual(json.loads((writer.output / ".rgformer-training-owner.json").read_bytes()),
+                         {"run_id": engine.run_id})
+        with self.assertRaises(FileExistsError):
+            CheckpointWriter(writer.output, "new-after-cancellation")
         self.assertEqual([ev["event"] for ev in events],
                          ["evaluation", "checkpoint_saved", "evaluation_aborted"])

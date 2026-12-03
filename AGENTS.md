@@ -1,12 +1,12 @@
-# RGFormer 施工续接约定 · v4.1.303 / EC-303
+# RGFormer 施工续接约定 · v4.1.304 / EC-304
 
-当前基线：v4.1.303 / EC-303；输入 v4.1.302 / `d88dde34f3e3de4cfd220a2a5116cae16bca33c9`（ZIP SHA256 `b567ab12ae178dd36adfda65f90f0252a7431374b53cb9e7e9b2081eada8ea33`）；下一次有效生产修复为 EC-304。
+当前基线：v4.1.304 / EC-304；输入 v4.1.303 / `454db58c599bcd136f9fa49980ef391c560ce13e`（ZIP SHA256 `ad41658f3e01de148fe80b4669a845d71e735dc533af02c47f88dd5e355a0a58`）；下一次有效生产修复为 EC-305。
 
-**本轮生产修复：独立评价共享结果目录的来源一致性保护。** 依据 DESIGN §7.3、§10.2，接续 EC-301/302 的单文件发布保护。原 JSON 评价先写可选 reference.ply、最后写 metrics.json；两次评价若同时通过预检查，后进入的无参考导出评价可先成功发布 metrics.json，前者随后发布 reference.ply 后在 metrics.json 冲突处失败，导致不同参考来源的两份完整文件混在同一目录。现 JSON 与 checkpoint 独立评价共用 `reserve_evaluation_directory`，以同目录 O_CREAT|O_EXCL 标记 `.rgformer-evaluation.lock` 在计算前取得共享评价命名空间，取得后再次检查 metrics.json/reference.ply，持有至完整指标或失败诊断发布结束。两种入口均拒绝已有 reference.ply（包括既有不完整 JSON 导出的参考），不覆盖、删除既有结果或竞争方标记；异常及取消释放自有标记，清理失败不掩盖原始异常，成功发布后清理失败告警。EC-301 单文件原子无覆盖、reference.ply 先于 metrics.json、评分公式、失败诊断及退出状态、checkpoint schema、配置及模型训练均保持。
+**本轮生产修复：训练 run 目录独占归属与 best/last 来源一致性。** 依据 DESIGN §8.5、§11.1，延续 EC-302 的单文件原子发布。原 `CheckpointWriter` 构造仅检查目录为空，两个真实训练 run 可在首次保存前分别取得回调；先完成空 EOS 评价的 run A 仅保存 last.pt，后完成非空 EOS 评价的 run B 先保存 best.pt，再因 last.pt 冲突失败，最终两份有效模型具有不同 run_id。现直接回调与 CLI 共用 `_claim_training_directory`，在构造阶段通过独占创建 `.rgformer-training-owner.json` 取得整个目录归属，二次检查其他文件并写入、flush/fsync 实际 run_id；成功认领后永久保留该记录（包括未启动、异常及取消的 run），拒绝任何新 writer 复用同一目录；仅未成功认领的异常清理自有记录，不删除既有文件。竞争者在计算或写入日志/权重前被拒绝，不能跨 run 混合 best/last。保存入口同时核对 payload.run_id 和 checkpoint_type 与本 writer/目标一致。保留 EC-302 首次无覆盖/已拥有文件原子替换、best/last 保存顺序、schema2、实际评价与训练数学。无新配置或依赖；模型部署仅依赖模型文件，不读取归属记录。
 
-**实测：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu；OMP/MKL/OpenBLAS=2。修复前在真实 JSON 评价的参考导出入口插入第二次实际评价，sample_002 的指标成功发布，而 sample_001 的参考 PLY 随后发布且其指标冲突失败；目录留下来源不一致的两份文件。新增4项功能测试覆盖两 JSON 评价、JSON/checkpoint 双向竞争、真实参考 PLY 字节一致、原始竞争标记保全、异常/KeyboardInterrupt 清理及重试、首次预检后前一所有者已发布的二次预检、既有孤立 reference.ply 拒绝。首次专项运行新增跨模式测试误用正式 config.yaml 中未提供的真实数据库路径，改用既有 smoke.yaml 的真实随包数据库，未改生产逻辑或放宽断言。`python -m unittest -q tests.geometry_metrics tests.checkpoint_files tests.inference_exports` 最终实际运行80项，23.714s，80通过，0失败、0错误、0跳过，退出0。
+**实测：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，NumPy 2.3.5、SciPy 1.17.0、PyYAML 6.0.3；OMP/MKL/OpenBLAS=2。修复前两次真实小容量训练各完成一个 update，利用 EOS 动作 hook 分别产生空 EOS 和一次 ADD 后 EOS；先保存 run A last，后保存 run B best 并在 last 冲突处报错，实际 torch.load 确认不同 run_id。修复后新增3项功能测试：双方均通过旧预检后的独占竞争、晚发外部文件与认领 fsync 错误/取消清理、直接回调认领后 CLI 拒绝且不启动模型或日志；扩展原真实两 update、best/last 严格回读、取消保全与 CLI 实际日志一致性测试。`python -m unittest -q tests.checkpoint_files tests.training_cli` 实际18项，27.261s，17通过、1项实际 TensorBoard 读回因依赖缺失跳过，0失败/错误，退出0。无 CUDA，宿主无关 spreadsheet runtime warmup 警告未影响测试退出。
 
-**剩余边界：** 本轮自主选择共享独立评价结果目录为唯一 EC。两种评价入口共享 `metrics.json`，因此 checkpoint 评价也将 `reference.ply` 视为保留名称（此前仅检查 metrics.json）。仅在兼容本协议且不外部修改标记/目录的调用之间互斥；不是通用目录锁、跨文件事务或非合作进程防护。普通异常和取消清理自有标记；进程被强制终止、断电或删除权限错误可能留下标记，须确认无活动评价后人工移除或改用新目录；不自动抢占或删除旧标记，不自动删除已发布的参考文件。清理异常告警分支、实际多进程竞争压力、Windows 原生 O_EXCL/权限、特殊/网络文件系统、断电持久性、目标 Windows/Python3.11/CUDA/BF16、TensorBoard、第三方 PLY、真实数据库学习及 P5 统一待验。本轮未重跑全量 test_core；EC-01 至 EC-302 全部有效待验保留。
+**剩余边界：** 本轮自主选择训练目录归属为唯一 EC。新增永久归属 JSON 为普通 run 元数据，不是模型权重字段、训练恢复状态或可抢占租约。成功构造 writer 即消耗此新 run 目录，即使尚无日志或权重，也应另选新目录；不自动移除成功归属记录。普通认领失败及取消尝试删除本次创建的记录；强制终止或清理权限失败可能遗留记录，安全拒绝复用。仅保证兼容本协议且不外部修改目录/归属文件的调用；不保证跨文件事务、非合作写入者防护或断电持久性。Windows 原生独占创建、特殊/网络文件系统、实际多进程竞争压力、清理失败分支、目标 Windows/Python3.11/CUDA/BF16、TensorBoard、第三方 PLY、真实数据库学习与 P5 待统一验证。未重跑全量 test_core；保留 EC-01 至 EC-303 全部有效待验。
 
 历轮施工证据统一查阅 `CONSTRUCTION_REPORT.md`，全部有效待验查阅 `DEFERRED_VALIDATION.md`，验收状态查阅 `CONSTRUCTION_CHECKLIST.md`。整理前入口文档原文保留在 Git 提交 `d2f9f55563fb46d408998572d47e1f47bae85836`（例如 `git show d2f9f55563fb46d408998572d47e1f47bae85836:AGENTS.md`），不在现行入口反复复制历史记录。
 
@@ -18,7 +18,7 @@
 - `AUDIT.md`（原规范消歧内容与剩余风险）
 - `PROJECT_STATUS.md`（现行实现与接口契约）
 - `FINAL_PACKAGE_CHECK.txt`（最近交付核验及本次恢复基线实测）
-- `CONSTRUCTION_REPORT.md`（关键历史实测、EC-303 生产证据；按问题定位历史 EC）
+- `CONSTRUCTION_REPORT.md`（关键历史实测、EC-304 生产证据；按问题定位历史 EC）
 - `DEFERRED_VALIDATION.md`（全部现行待验及专项入口）
 
 以规范为准，正文与默认 YAML 联合解释。对于规范明确的行为，按原公式、参数归属、层顺序、缓存语义和精度实现；不凭经验替换。测试可使用固定的小容量网络和测试替身，但正式实现只有一套后端。
@@ -46,7 +46,7 @@
 
 ## 恢复施工与交付入口
 
-下一次实际生产修复编号 **EC-304**；真实修复优先级以实测失败、规范偏差、核心训练/生成链路可靠性和实际资源问题为依据。EC-303 已记录的剩余边界是可核查候选，不预设必须机械扩展；只有复现具有生产意义的问题才进入正式施工。最新实际回归见 FINAL_PACKAGE_CHECK.txt。
+下一次实际生产修复编号 **EC-305**；真实修复优先级以实测失败、规范偏差、核心训练/生成链路可靠性和实际资源问题为依据。EC-304 已记录的剩余边界是可核查候选，不预设必须机械扩展；只有复现具有生产意义的问题才进入正式施工。最新实际回归见 FINAL_PACKAGE_CHECK.txt。
 
 1. 解压后在工程根目录运行 `python tools/check_package.py`，核对 `VERSION`、`rgformer.__version__`、Git 状态和已有测试证据；执行 `git status --short`、`git rev-parse HEAD` 和 `git fsck --full`。正常开发修改后使用 `--fixtures-only`，交付前重建 SHA256 清单。
 2. 先复现有证据的失败或规范偏差；优先保障真实训练/推理链路、数值与梯度正确性、状态事务、资源可用性及目标设备验证准备。可用环境中实际执行相关回归；涉及共享底层数学或整网语义时安排足够的组合/整网回归。不因环境缺失制造假测试或改小正式模型。

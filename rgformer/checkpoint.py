@@ -8,6 +8,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from copy import deepcopy
 from dataclasses import dataclass
+import json
 import logging
 import math
 import os
@@ -297,7 +298,7 @@ def load_checkpoint_model(path: str | Path, *, weights: str | None = None,
 
 
 def prepare_training_directory(output: str | Path) -> Path:
-    """New run only; allow a nonexistent or genuinely empty directory."""
+    """Preflight only: allow a nonexistent or genuinely empty directory."""
     output = Path(output).resolve()
     output.mkdir(parents=True, exist_ok=True)
     if any(output.iterdir()):
@@ -305,10 +306,53 @@ def prepare_training_directory(output: str | Path) -> Path:
     return output
 
 
+_TRAINING_OWNER = ".rgformer-training-owner.json"
+
+
+def _claim_training_directory(output: str | Path, run_id: str) -> Path:
+    """Claim an entire new run before any evaluation or checkpoint write.
+
+    Checking emptiness alone does not reserve the directory: two writers
+    can both pass that check and later publish different last/best files.
+    The permanent, exclusive owner record is the shared claim for both
+    the direct callback API and the training CLI. It is not resume state
+    or a lease, and is deliberately retained even if training fails.
+    """
+    output = prepare_training_directory(output)
+    marker = output / _TRAINING_OWNER
+    try:
+        stream = marker.open("x", encoding="utf-8", newline="\n")
+    except FileExistsError as exc:
+        # Never enter cleanup for a marker we did not create.
+        raise FileExistsError(f"training output directory already claimed: {output}") from exc
+    try:
+        with stream:
+            # Close the preflight-to-claim gap for other files created
+            # during startup. No cooperating writer can pass this claim.
+            if any(entry.name != _TRAINING_OWNER for entry in output.iterdir()):
+                raise FileExistsError(f"training output directory is not empty: {output}")
+            json.dump({"run_id": run_id}, stream)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+    except BaseException as exc:
+        # Only failed acquisition is rolled back. Once successfully
+        # claimed, the directory belongs to this run for its lifetime;
+        # even an aborted run must not be reused as a new training run.
+        try:
+            marker.unlink()
+        except OSError as cleanup_error:
+            exc.add_note(f"training owner record cleanup failed: {cleanup_error!r}")
+        raise
+    return output
+
+
 class CheckpointWriter:
     """Single-run formal evaluation callback for TrainingEngine.
 
-    No state from other runs is inspected; no cross-run best or resume.
+    Exclusively claim a new run directory on construction, before either
+    last or best can be published. No state from other runs is inspected;
+    no cross-run best or resume.
     Only a complete report returned after successful raw/RNG restoration can
     publish. Save best first when improved, then last at each formal boundary.
     Optional event sink receives completed evaluations and successful replaces.
@@ -317,7 +361,7 @@ class CheckpointWriter:
         _require(type(run_id) is str and bool(run_id.strip()), "run_id required")
         if on_event is not None and not callable(on_event):
             raise TypeError("on_event must be callable")
-        self.output = prepare_training_directory(output)
+        self.output = _claim_training_directory(output, run_id)
         self.run_id = run_id
         self.on_event = on_event
         self.cancelled = cancelled
@@ -330,6 +374,10 @@ class CheckpointWriter:
             self.on_event({"event": event, "run_id": self.run_id, **fields})
 
     def _save(self, kind, payload):
+        _require(payload.get("run_id") == self.run_id,
+                 "checkpoint payload belongs to a different run")
+        _require(kind in _STATE_FIELDS and payload.get("checkpoint_type") == kind,
+                 "checkpoint payload type disagrees with publication target")
         path = self.output / f"{kind}.pt"
         owned = kind in self._owned
         if not owned and (path.exists() or path.is_symlink()):

@@ -1,14 +1,14 @@
-# RGFormer · v4.1.303 / EC-303
+# RGFormer · v4.1.304 / EC-304
 
-**当前状态：** EC-303 已完成独立评价来源一致性保护及直接相关 CPU 回归；目标 Windows、CUDA 与真实学习验收仍待完成。
+**当前状态：** EC-304 已完成训练 run 目录归属与 best/last 来源一致性修复及直接相关 CPU 回归；目标 Windows、CUDA 与真实学习验收仍待完成。
 
-当前基线：v4.1.303 / EC-303；输入 v4.1.302 / `d88dde34f3e3de4cfd220a2a5116cae16bca33c9`（ZIP SHA256 `b567ab12ae178dd36adfda65f90f0252a7431374b53cb9e7e9b2081eada8ea33`）；下一次有效生产修复为 EC-304。
+当前基线：v4.1.304 / EC-304；输入 v4.1.303 / `454db58c599bcd136f9fa49980ef391c560ce13e`（ZIP SHA256 `ad41658f3e01de148fe80b4669a845d71e735dc533af02c47f88dd5e355a0a58`）；下一次有效生产修复为 EC-305。
 
-**本轮生产修复：独立评价共享结果目录的来源一致性保护。** 依据 DESIGN §7.3、§10.2，接续 EC-301/302 的单文件发布保护。原 JSON 评价先写可选 reference.ply、最后写 metrics.json；两次评价若同时通过预检查，后进入的无参考导出评价可先成功发布 metrics.json，前者随后发布 reference.ply 后在 metrics.json 冲突处失败，导致不同参考来源的两份完整文件混在同一目录。现 JSON 与 checkpoint 独立评价共用 `reserve_evaluation_directory`，以同目录 O_CREAT|O_EXCL 标记 `.rgformer-evaluation.lock` 在计算前取得共享评价命名空间，取得后再次检查 metrics.json/reference.ply，持有至完整指标或失败诊断发布结束。两种入口均拒绝已有 reference.ply（包括既有不完整 JSON 导出的参考），不覆盖、删除既有结果或竞争方标记；异常及取消释放自有标记，清理失败不掩盖原始异常，成功发布后清理失败告警。EC-301 单文件原子无覆盖、reference.ply 先于 metrics.json、评分公式、失败诊断及退出状态、checkpoint schema、配置及模型训练均保持。
+**本轮生产修复：训练 run 目录独占归属与 best/last 来源一致性。** 依据 DESIGN §8.5、§11.1，延续 EC-302 的单文件原子发布。原 `CheckpointWriter` 构造仅检查目录为空，两个真实训练 run 可在首次保存前分别取得回调；先完成空 EOS 评价的 run A 仅保存 last.pt，后完成非空 EOS 评价的 run B 先保存 best.pt，再因 last.pt 冲突失败，最终两份有效模型具有不同 run_id。现直接回调与 CLI 共用 `_claim_training_directory`，在构造阶段通过独占创建 `.rgformer-training-owner.json` 取得整个目录归属，二次检查其他文件并写入、flush/fsync 实际 run_id；成功认领后永久保留该记录（包括未启动、异常及取消的 run），拒绝任何新 writer 复用同一目录；仅未成功认领的异常清理自有记录，不删除既有文件。竞争者在计算或写入日志/权重前被拒绝，不能跨 run 混合 best/last。保存入口同时核对 payload.run_id 和 checkpoint_type 与本 writer/目标一致。保留 EC-302 首次无覆盖/已拥有文件原子替换、best/last 保存顺序、schema2、实际评价与训练数学。无新配置或依赖；模型部署仅依赖模型文件，不读取归属记录。
 
-**实测：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu；OMP/MKL/OpenBLAS=2。修复前在真实 JSON 评价的参考导出入口插入第二次实际评价，sample_002 的指标成功发布，而 sample_001 的参考 PLY 随后发布且其指标冲突失败；目录留下来源不一致的两份文件。新增4项功能测试覆盖两 JSON 评价、JSON/checkpoint 双向竞争、真实参考 PLY 字节一致、原始竞争标记保全、异常/KeyboardInterrupt 清理及重试、首次预检后前一所有者已发布的二次预检、既有孤立 reference.ply 拒绝。首次专项运行新增跨模式测试误用正式 config.yaml 中未提供的真实数据库路径，改用既有 smoke.yaml 的真实随包数据库，未改生产逻辑或放宽断言。`python -m unittest -q tests.geometry_metrics tests.checkpoint_files tests.inference_exports` 最终实际运行80项，23.714s，80通过，0失败、0错误、0跳过，退出0。
+**实测：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，NumPy 2.3.5、SciPy 1.17.0、PyYAML 6.0.3；OMP/MKL/OpenBLAS=2。修复前两次真实小容量训练各完成一个 update，利用 EOS 动作 hook 分别产生空 EOS 和一次 ADD 后 EOS；先保存 run A last，后保存 run B best 并在 last 冲突处报错，实际 torch.load 确认不同 run_id。修复后新增3项功能测试：双方均通过旧预检后的独占竞争、晚发外部文件与认领 fsync 错误/取消清理、直接回调认领后 CLI 拒绝且不启动模型或日志；扩展原真实两 update、best/last 严格回读、取消保全与 CLI 实际日志一致性测试。`python -m unittest -q tests.checkpoint_files tests.training_cli` 实际18项，27.261s，17通过、1项实际 TensorBoard 读回因依赖缺失跳过，0失败/错误，退出0。无 CUDA，宿主无关 spreadsheet runtime warmup 警告未影响测试退出。
 
-**剩余边界：** 本轮自主选择共享独立评价结果目录为唯一 EC。两种评价入口共享 `metrics.json`，因此 checkpoint 评价也将 `reference.ply` 视为保留名称（此前仅检查 metrics.json）。仅在兼容本协议且不外部修改标记/目录的调用之间互斥；不是通用目录锁、跨文件事务或非合作进程防护。普通异常和取消清理自有标记；进程被强制终止、断电或删除权限错误可能留下标记，须确认无活动评价后人工移除或改用新目录；不自动抢占或删除旧标记，不自动删除已发布的参考文件。清理异常告警分支、实际多进程竞争压力、Windows 原生 O_EXCL/权限、特殊/网络文件系统、断电持久性、目标 Windows/Python3.11/CUDA/BF16、TensorBoard、第三方 PLY、真实数据库学习及 P5 统一待验。本轮未重跑全量 test_core；EC-01 至 EC-302 全部有效待验保留。
+**剩余边界：** 本轮自主选择训练目录归属为唯一 EC。新增永久归属 JSON 为普通 run 元数据，不是模型权重字段、训练恢复状态或可抢占租约。成功构造 writer 即消耗此新 run 目录，即使尚无日志或权重，也应另选新目录；不自动移除成功归属记录。普通认领失败及取消尝试删除本次创建的记录；强制终止或清理权限失败可能遗留记录，安全拒绝复用。仅保证兼容本协议且不外部修改目录/归属文件的调用；不保证跨文件事务、非合作写入者防护或断电持久性。Windows 原生独占创建、特殊/网络文件系统、实际多进程竞争压力、清理失败分支、目标 Windows/Python3.11/CUDA/BF16、TensorBoard、第三方 PLY、真实数据库学习与 P5 待统一验证。未重跑全量 test_core；保留 EC-01 至 EC-303 全部有效待验。
 
 历轮施工证据统一查阅 `CONSTRUCTION_REPORT.md`，全部有效待验查阅 `DEFERRED_VALIDATION.md`，验收状态查阅 `CONSTRUCTION_CHECKLIST.md`。整理前入口文档原文保留在 Git 提交 `d2f9f55563fb46d408998572d47e1f47bae85836`（例如 `git show d2f9f55563fb46d408998572d47e1f47bae85836:AGENTS.md`），不在现行入口反复复制历史记录。
 
@@ -37,7 +37,7 @@
 | `tools/check_package.py` | 标准库联调材料核验脚本（不是模型实现或生产数据审查器） |
 | `PACKAGE_CHECK.txt` | 原施工包静态/人工样例检查记录 |
 | `FINAL_PACKAGE_CHECK.txt` | 当前基线、本轮实测与历史交付记录（非模型验收报告） |
-| `CONSTRUCTION_REPORT.md` | 当前施工证据、关键历史实测及最新 EC-303 记录 |
+| `CONSTRUCTION_REPORT.md` | 当前施工证据、关键历史实测及最新 EC-304 记录 |
 | `DEFERRED_VALIDATION.md` | 累计环境待验证事项及后续联调要求 |
 | `VERSION` | 工程交付版本（独立于技术规范版本） |
 | `SHA256SUMS.txt` | 当前施工快照完整性清单 |
@@ -76,7 +76,7 @@ py -3.11 -m venv .venv
 
 可直接使用以下开工指令：
 
-> 以本包 v4.1.303 / EC-303 为当前基线接续施工，下一次有效生产修复编号 EC-304。先核对 FINAL_PACKAGE_CHECK.txt 中最近一次实际回归。通读 AGENTS.md、DESIGN、DATA_SPEC、整体施工方案、当前状态、最新实测证据及待验事项；继承全部现有实现，按正式规范选择一个有明确证据、实际价值的工程问题必要时完成下一项有明确证据的 EC。先复现再修复，执行真实相关回归，保留设计、配置、数据契约、完整跨步梯度、统一生成及既有测试。记录实际结果和边界；完成生产修复后同步工程版本并交付完整精简 ZIP。若仅完成诊断、尚无真实修复或环境受限，如实记录，不虚增 EC。目标设备和真实数据库实测按 DESIGN §11.2 统一推进。
+> 以本包 v4.1.304 / EC-304 为当前基线接续施工，下一次有效生产修复编号 EC-305。先核对 FINAL_PACKAGE_CHECK.txt 中最近一次实际回归。通读 AGENTS.md、DESIGN、DATA_SPEC、整体施工方案、当前状态、最新实测证据及待验事项；继承全部现有实现，按正式规范选择一个有明确证据、实际价值的工程问题必要时完成下一项有明确证据的 EC。先复现再修复，执行真实相关回归，保留设计、配置、数据契约、完整跨步梯度、统一生成及既有测试。记录实际结果和边界；完成生产修复后同步工程版本并交付完整精简 ZIP。若仅完成诊断、尚无真实修复或环境受限，如实记录，不虚增 EC。目标设备和真实数据库实测按 DESIGN §11.2 统一推进。
 
 当前训练优化执行引擎、自主生成、几何评分、固定集合正式评价及权重文件闭环已实现。训练、独立 JSON、checkpoint 评价及推理 CLI 均已接通正式后端；失败路径以非零退出码结束，不生成虚假的模型、预测或指标。包内不包含预训练权重或真实数据。
 
@@ -89,7 +89,7 @@ py -3.11 -m venv .venv
 .\.venv\Scripts\python.exe infer.py --help
 ```
 
-现有统一测试入口覆盖数据、几何、各级网络及缓存、完整跨步梯度、正式监督、训练优化、评价事务、权重、推理、导出、日志和诊断，并保留截至 EC-303 的全部专项回归代码。正式模型测试应依据 DESIGN §11 和验收清单完整补齐；目标设备/真实数据未测项与未完成代码须明确区分。
+现有统一测试入口覆盖数据、几何、各级网络及缓存、完整跨步梯度、正式监督、训练优化、评价事务、权重、推理、导出、日志和诊断，并保留截至 EC-304 的全部专项回归代码。正式模型测试应依据 DESIGN §11 和验收清单完整补齐；目标设备/真实数据未测项与未完成代码须明确区分。
 
 正式网络接口供训练与生成外层调用：`RGFormer(model, geometry)`；新训练显式 `initialize_for_training(h0)`（部署严格加载不执行）；`set_runtime(sampling_seed=..., grid_resolution=..., compute=..., checkpoint=...)`；样本 autocast 内依次 `encode(points, point_mask)`、`init_decode_state(memory)`、`decode_step(memory, state, prev_plate)`。输入 FP32 XYZ 和 bool mask，第一次传 `None`，仅在外层 ADD 后把候选 Plate 传入下一步。网络不作 EOS 判定或限制历史长度；阶段全局 matmul precision、冻结由训练引擎负责，生成运行保护由已实现的统一生成外层负责；正式训练损失与单样本反向已实现。
 
@@ -111,7 +111,7 @@ py -3.11 -m venv .venv
 
 固定评价事务（EC-10）：`evaluate_training_update(engine, update_record, *, cancelled=None)` 返回 `FormalEvaluation`（完整 `evaluation` 报告、独立 CPU `raw`、`ema`、实际评价 `.weights`）。同一正式 run 使用固定来源、基础推理/评价/loader 配置；单对象失败不补抽，全部 K 等权归约 C/Q/F、EOS 率、非空完成率与可选 IoU，距离仅在可评分的非空正常 EOS 样本内统计；板数比较还包括两侧板数已知的正常空 EOS（零预测，计少板），几何评分失败和非 EOS 前缀不计入有效板数比较。`is_better(candidate.evaluation, incumbent.evaluation)` 依 Python round 后三个排序量严格选优；无有效完成或完全同分不更新。评价退出（含取消/错误）恢复 raw、冻结模式、运行设置、全部训练主进程 RNG，不更改优化器及训练抽样。`EvaluationAborted`/`EvaluationCancelled` 只提供诊断行，不返回完整可保存的评价报告。独立 `evaluate_fixed` 共用相同后端并接收已选权重及固定来源；checkpoint 严格读取和模型文件持久化已由 EC-11 完成。详细字段和接线见 PROJECT_STATUS.md。
 
-EC-11 权重文件闭环：`rgformer.checkpoint.CheckpointWriter(output, engine.run_id, on_event=...)` 是可直接供真实 `TrainingEngine.run(on_evaluation=writer, on_event=...)` 使用的回调。新 run 目录必须为空或不存在。每次完整评价必要时先原子保存 best.pt（实际评价权重），再保存 last.pt（raw/EMA），取消或不完整评价不更新。模型文件仅含 schema2 权重和自包含配置/来源/评价指标，不支持训练恢复。`load_checkpoint_model` 共用 CPU weights-only 严格加载，last 默认 raw，显式 EMA 缺失时报错，best 禁止额外权重选择；不读取原 YAML 或数据库，不执行 h0 初始化。
+EC-11 权重文件闭环：`rgformer.checkpoint.CheckpointWriter(output, engine.run_id, on_event=...)` 是可直接供真实 `TrainingEngine.run(on_evaluation=writer, on_event=...)` 使用的回调。新 run 目录必须为空或不存在；构造回调时独占创建永久归属记录 `.rgformer-training-owner.json`，记录实际 run_id，禁止同目录另建 writer。每次完整评价必要时先原子保存 best.pt（实际评价权重），再保存 last.pt（raw/EMA），取消或不完整评价不更新。模型文件仅含 schema2 权重和自包含配置/来源/评价指标，不支持训练恢复。`load_checkpoint_model` 共用 CPU weights-only 严格加载，last 默认 raw，显式 EMA 缺失时报错，best 禁止额外权重选择；不读取原 YAML 或数据库，不执行 h0 初始化。
 
 已有实际模型文件后可执行独立 checkpoint 评价（默认 CUDA:0，外部 YAML 仅提供数据库路径，不覆盖保存的配置）：
 
@@ -136,10 +136,11 @@ EC-11 权重文件闭环：`rgformer.checkpoint.CheckpointWriter(output, engine.
 .\.venv\Scripts\python.exe -m tensorboard.main --logdir "runs/new_run/tensorboard"
 ```
 
-不提供 `--output` 时使用 YAML 中 `train.output`（相对 YAML 所在目录解析）；显式路径相对当前工作目录。目录必须不存在或真正为空，不续训、不覆盖旧 run。启动后可查看以下文件：
+不提供 `--output` 时使用 YAML 中 `train.output`（相对 YAML 所在目录解析）；显式路径相对当前工作目录。目录必须不存在或真正为空，不续训、不覆盖旧 run。构造 checkpoint 回调即独占认领该目录；即使随后启动失败或取消，也应另选新目录，而非删除归属记录继续训练。启动后可查看以下文件：
 
 | 文件 | 内容 |
 | --- | --- |
+| `.rgformer-training-owner.json` | 本次 run 的永久目录归属记录（仅 run_id）；不是模型加载依赖或训练恢复状态 |
 | `events.jsonl` | 逐行 UTF-8 JSON，含 run_id、UTC 时间与序号；基础/阶段有效配置、h0、数据库 ID/S、固定评价来源、预算、更新窗口、完整评价汇总与逐样本、保存成功、阶段完成/异常/取消 |
 | `updates.csv` | 按实际成功 update 的训练指标、实际窗口样本数、micro-batch/draw 计数、八项损失/精度指标、学习率、梯度范数、EMA 是否推进 |
 | `evaluations.csv` | 仅完整正式评价的标量视图，含阶段、全局 update、实际权重、阈值与选优比较结果 |
@@ -220,4 +221,4 @@ JSONL 为完整事件记录；CSV/TensorBoard 不重新计算指标。训练更�
 4. 小规模学习链路确认后，再使用原默认容量、真实数据库和真实板数执行第4节独立性能诊断。先不启用 profiler 记录实际峰值/墙钟/数据等待，然后另开目录记录 SDPA 实际算子。单样本/少量样本、默认容量资源、正式随机训练按此顺序推进，不能用 CPU 时间推断目标 GPU。
 5. 最后正式训练及独立部署：在新 run 中使用指向实际快照的正式配置；保存 `events.jsonl`、CSV、TensorBoard events、模型来源、独立 `metrics.json` / `run.json`、必要预测与环境信息。真实失败时回传日志与可复现配置，按问题修复。无训练恢复功能，不覆盖已完成 run。
 
-有效待验要求集中在 DEFERRED_VALIDATION.md；关键历史实测及最新 EC-303 证据见 CONSTRUCTION_REPORT.md。整理前的入口文档可由上述 Git 基线恢复，更早的完整历史见原始备份 ZIP。正式配置未被调整为 CPU 或缩减容量；实际依赖版本与驱动兼容性在目标设备确认后记录。
+有效待验要求集中在 DEFERRED_VALIDATION.md；关键历史实测及最新 EC-304 证据见 CONSTRUCTION_REPORT.md。整理前的入口文档可由上述 Git 基线恢复，更早的完整历史见原始备份 ZIP。正式配置未被调整为 CPU 或缩减容量；实际依赖版本与驱动兼容性在目标设备确认后记录。
