@@ -1940,6 +1940,51 @@ class TestSampling(unittest.TestCase):
                 with_subnormal, grid, rank, source, lengths, 32)
             self.assertTrue(torch.equal(actual, full))
 
+    def test_cpu_multi_family_tiered_union_exact_budget(self):
+        # Many small unequal batches introduce new keys between duplicates
+        # of old keys. A key can be owned by any occupied size tier.
+        rows, members = [], []
+        for i in range(127):
+            for group in (2, 0, 1):
+                rows.extend(((float(i + 1), -0., 0.),
+                             (1., 0., -0.),
+                             (float(max(1, i // 2)), 0., 0.)))
+                members.extend((group, group, group))
+            if i % 3 == 0:
+                rows.append((float(i + 1), .125, 0.))
+                members.append(1)
+        points = torch.tensor(rows, dtype=torch.float32)
+        group = torch.tensor(members, dtype=torch.long)
+        source = torch.arange(len(rows), dtype=torch.long)
+        # Independent exact numeric tuple reference (signed zeros compare
+        # equal). Coordinates of different grid ordinals are distinct keys.
+        expected = {}
+        for idx, (cell, xyz) in enumerate(zip(members, rows)):
+            expected.setdefault((cell, *xyz), idx)
+        ids = sorted(expected.values())
+        lengths = [sum(key[0] == cell for key in expected) for cell in range(3)]
+        budget = len(ids)
+
+        # Both source producers satisfy monotone source order within each
+        # rank; sparse runs can visit ranks out of global source order.
+        for order in (source, torch.argsort(group, stable=True)):
+            with self.subTest(rank_ordered=not torch.equal(source, order)):
+                def near_blocks():
+                    start = 0
+                    i = 0
+                    while start < len(order):
+                        end = min(len(order), start + (1, 11, 4, 23, 7)[i % 5])
+                        take = order[start:end]
+                        yield take, group[take], points[take]
+                        start, i = end, i + 1
+
+                actual, counts = data._cpu_distinct_near_candidates(
+                    near_blocks, 3, budget)
+                self.assertEqual(actual.tolist(), ids)
+                self.assertEqual(counts.tolist(), lengths)
+                self.assertIsNone(data._cpu_distinct_near_candidates(
+                    near_blocks, 3, budget - 1))
+
     def test_cpu_multi_family_near_recovery_default_capacity(self):
         # Two exact repeated coordinate families in each cell. Actual
         # default-capacity selected populations cross the admission gate.

@@ -1,3 +1,31 @@
+RGFormer v4.1.282 / EC-282 施工交付证据
+输入 Git：68a6b25a4432d857f5006b439b4432b0bdf3d37f
+输入 ZIP SHA256：ec1c1148f49cdf84221c16e5876c6d77d06ff16aca91d426410700234ae4f5f2
+
+大规模 CPU 空间均衡采样多族近点的分级精确候选库
+依据 DESIGN §2.3、§8.2，接续 EC-281。旧 `_cpu_distinct_near_candidates` 每次发现新坐标都将整个已排序候选库复制到新数组，分块持续发现少量新键时累积搬运量可能随块数和候选数乘积增长。EC-282 改用按 floor(log2(记录数)) 分级的互斥有序键 run，保留原网格序号与三个无损 FP32 顺序字、块内稳定去重、正负零等值及次正规保守回退；新块逐级精确查询全部已有 run，只有真正不同坐标计入原全局四分之一预算。新增 `_cpu_merge_disjoint_near_runs`，仅合并同规模级别且已证实无交集的有序 run，合并后提升一级，使各键的跨级搬运次数至多随候选规模对数增长，不再随每次小批新键复制全部历史候选。最终直接汇总各级真实组计数和源索引并恢复原源序，无需重新合并全局键库；保留最早源身份、所有不同坐标、完整有限距离检查、每格全局 FP32 最小值及原准入带、全局两字距离精化、超预算完整回退。密集、稀疏、紧凑源入口共用原调用链。原 RNG、完整抽样总体、随机补点、mask/padding、CUDA 路径、模型结构与容量、正式配置、训练公式、数据/权重 schema、依赖和正式规范不变。
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5，CUDA 不可用，OMP/MKL/OpenBLAS=2。对实际准入函数使用128块、每块6条记录、两组共256个不同坐标的人工流，EC-281 与 EC-282 返回的全部候选源索引和组计数 [128,128] 完全一致。通过仅记录结构化 high/low 键 np.empty 显式分配大小，累计键槽由17280降至2560（最大单次分配均为256）；这不包含所有隐式 NumPy 临时数组，且不是峰值 RSS、耗时或真实训练吞吐测量。新增独立数值元组参考测试，覆盖不等长块、跨级重复、跨组同坐标、正负零、密集源序与稀疏 rank 源序、精确预算及少1预算完整回退。直接相关9项 CPU 功能测试通过（1.778s，0失败/错误/跳过，退出0），包括 EC-281 两个160万点默认容量场景、近距反序、首源身份、次正规回退、密集与宽 rank 稀疏抽样、原 RNG、真正不同坐标过密及晚发非有限检查。保留原测试断言，未修改原 fixture。宿主无关 spreadsheet runtime warmup 警告不影响 unittest 退出0，工程不依赖该运行时。
+
+本轮自主选择二进制规模分级、按大级到小级查询、同级合并和直接计数汇总；原262144条启用阈值、65536条块与四分之一预算均不变，仍仅在普通准入和单族恢复失败时进入多族恢复。逻辑候选数严格受原预算约束；真实工作区仍包括各级键/源银行、合并输入/输出、块内排序/查询 scratch、原始 XYZ/grid/rank、稀疏排列和占用信息。每块可能需要多次结构化键二分，重复族集中或分布特殊时可能增加查询成本；不声称整个采样器固定内存、峰值 RSS 降低、普遍提速或全域正确舍入。目标 Windows/Python3.11/PyTorch/NumPy、FTZ/DAZ、真实重复族/不同近候选分布、查询与合并开销、回退成本、峰值 RSS、多 worker 冷热缓存、供数吞吐、默认容量及端到端 P5 继续集中待验。本轮按用户要求仅执行直接相关功能回归，未重跑全量 tests.foundation_data、test_core、真实整网 CLI/训练、CUDA/BF16、TensorBoard、第三方 PLY 或真实数据 P5；EC-01 至 EC-281 全部有效待验及历史证据保留。
+
+集中验证入口：
+
+- `tests.foundation_data.TestSampling.test_cpu_multi_family_tiered_union_exact_budget`
+- `tests.foundation_data.TestSampling.test_cpu_multi_family_near_recovery_exact_source_identity`
+- `tests.foundation_data.TestSampling.test_cpu_multi_family_near_recovery_default_capacity`
+- `tests.foundation_data.TestSampling.test_cpu_duplicate_near_recovery_preserves_competitors`
+- `tests.foundation_data.TestSampling.test_cpu_sparse_streamed_admission_and_full_sort_fallback`
+- `tests.foundation_data.TestSampling.test_cpu_dense_streamed_admission_and_full_sort_fallback`
+- `tests.foundation_data.TestSampling.test_cpu_selected_near_sampling_dense_sparse_and_fallback`
+- `tests.foundation_data.TestSampling.test_cpu_sparse_streamed_admission_late_nonfinite`
+- `tests.foundation_data.TestSampling.test_cpu_dense_streamed_admission_late_nonfinite`
+- `python -m unittest -v tests.foundation_data`
+
+交付范围：完整工作树、原始 Git 历史、正式规范及样例；新增一个 EC-282 本地提交，无远程推送。
+
+================ EC-281 及更早历史交付记录（原文保留） ================
+
 RGFormer v4.1.281 / EC-281 施工交付证据
 输入 Git：b3ff9f4d14ba8598adbce0c993aa326204a68555
 输入 ZIP SHA256：d0fb57116658379b864607202eda7ad41fdf533df44898bd167d8f7e8e36d389

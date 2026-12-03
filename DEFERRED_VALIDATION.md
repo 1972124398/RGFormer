@@ -1,12 +1,12 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.281 / EC-281。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.282 / EC-282。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-输入 v4.1.243 曾完整执行 CPU `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；历史证据见 FINAL_PACKAGE_CHECK.txt。本版只实际执行直接相关回归，不将输入基线全量证据视为 v4.1.281 重跑。目标设备、真实数据、资源及下方待验要求不据此取消。
+输入 v4.1.243 曾完整执行 CPU `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；历史证据见 FINAL_PACKAGE_CHECK.txt。本版只实际执行直接相关回归，不将输入基线全量证据视为 v4.1.282 重跑。目标设备、真实数据、资源及下方待验要求不据此取消。
 
-最近一次生产整改 EC-281 为大规模 CPU 空间均衡采样的多族重复近点有界精确准入恢复。直接相关 CPU 数据模块66项全部通过，强化后的新增2项再次通过；目标设备、真实数据及未重跑全量回归均保持待验。
+最近一次生产整改 EC-282 为大规模 CPU 空间均衡采样多族近点的分级精确候选库。直接相关9项 CPU 功能测试通过；目标设备、真实数据、数据模块全量及全量回归均保持待验。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -2352,3 +2352,24 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu（CUDA 不可用），Geometry EMA �
 - `python -m unittest -v tests.foundation_data`
 
 目标设备统一比较完整排序与多族恢复的实际代表点身份、正负零、次正规保守回退、宽 rank、多族密度、跨块合并与回退成本；记录峰值 RSS、多 worker 供数和端到端 P5。无需用户本轮分散验证。
+
+## EC-282 · 大规模 CPU 空间均衡采样多族近点的分级精确候选库
+
+依据 DESIGN §2.3、§8.2，接续 EC-281。旧 `_cpu_distinct_near_candidates` 每次发现新坐标都将整个已排序候选库复制到新数组，分块持续发现少量新键时累积搬运量可能随块数和候选数乘积增长。EC-282 改用按 floor(log2(记录数)) 分级的互斥有序键 run，保留原网格序号与三个无损 FP32 顺序字、块内稳定去重、正负零等值及次正规保守回退；新块逐级精确查询全部已有 run，只有真正不同坐标计入原全局四分之一预算。新增 `_cpu_merge_disjoint_near_runs`，仅合并同规模级别且已证实无交集的有序 run，合并后提升一级，使各键的跨级搬运次数至多随候选规模对数增长，不再随每次小批新键复制全部历史候选。最终直接汇总各级真实组计数和源索引并恢复原源序，无需重新合并全局键库；保留最早源身份、所有不同坐标、完整有限距离检查、每格全局 FP32 最小值及原准入带、全局两字距离精化、超预算完整回退。密集、稀疏、紧凑源入口共用原调用链。原 RNG、完整抽样总体、随机补点、mask/padding、CUDA 路径、模型结构与容量、正式配置、训练公式、数据/权重 schema、依赖和正式规范不变。
+
+本轮自主选择二进制规模分级、按大级到小级查询、同级合并和直接计数汇总；原262144条启用阈值、65536条块与四分之一预算均不变，仍仅在普通准入和单族恢复失败时进入多族恢复。逻辑候选数严格受原预算约束；真实工作区仍包括各级键/源银行、合并输入/输出、块内排序/查询 scratch、原始 XYZ/grid/rank、稀疏排列和占用信息。每块可能需要多次结构化键二分，重复族集中或分布特殊时可能增加查询成本；不声称整个采样器固定内存、峰值 RSS 降低、普遍提速或全域正确舍入。目标 Windows/Python3.11/PyTorch/NumPy、FTZ/DAZ、真实重复族/不同近候选分布、查询与合并开销、回退成本、峰值 RSS、多 worker 冷热缓存、供数吞吐、默认容量及端到端 P5 继续集中待验。本轮按用户要求仅执行直接相关功能回归，未重跑全量 tests.foundation_data、test_core、真实整网 CLI/训练、CUDA/BF16、TensorBoard、第三方 PLY 或真实数据 P5；EC-01 至 EC-281 全部有效待验及历史证据保留。
+
+集中验证入口：
+
+- `tests.foundation_data.TestSampling.test_cpu_multi_family_tiered_union_exact_budget`
+- `tests.foundation_data.TestSampling.test_cpu_multi_family_near_recovery_exact_source_identity`
+- `tests.foundation_data.TestSampling.test_cpu_multi_family_near_recovery_default_capacity`
+- `tests.foundation_data.TestSampling.test_cpu_duplicate_near_recovery_preserves_competitors`
+- `tests.foundation_data.TestSampling.test_cpu_sparse_streamed_admission_and_full_sort_fallback`
+- `tests.foundation_data.TestSampling.test_cpu_dense_streamed_admission_and_full_sort_fallback`
+- `tests.foundation_data.TestSampling.test_cpu_selected_near_sampling_dense_sparse_and_fallback`
+- `tests.foundation_data.TestSampling.test_cpu_sparse_streamed_admission_late_nonfinite`
+- `tests.foundation_data.TestSampling.test_cpu_dense_streamed_admission_late_nonfinite`
+- `python -m unittest -v tests.foundation_data`
+
+目标设备统一验证不同候选密度、跨级查重、非均匀块、精确预算和完整回退；记录实际峰值 RSS、合并与查询耗时及端到端 P5。无需用户本轮分散验证。

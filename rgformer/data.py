@@ -468,22 +468,47 @@ def _cpu_selected_near_candidates(xyz, grid, rank, positions, selected_ranks,
         xyz, grid, rank, source_blocks, total, selected_ranks, grid_resolution)
 
 
+def _cpu_merge_disjoint_near_runs(left, right):
+    """Merge two sorted, unique and mutually disjoint coordinate runs.
+
+    The caller has already rejected keys found in any occupied tier.
+    Insertion offsets and source identities therefore require no tie
+    resolution here. Keep keys and their original source rows aligned.
+    """
+    old_keys, old_sources = left
+    keys, sources = right
+    size = len(old_keys) + len(keys)
+    target = np.searchsorted(old_keys, keys) + np.arange(len(keys), dtype=np.int64)
+    old = np.ones(size, dtype=np.bool_)
+    old[target] = False
+    merged = np.empty(size, dtype=keys.dtype)
+    merged_sources = np.empty(size, dtype=np.int64)
+    merged[old] = old_keys
+    merged_sources[old] = old_sources
+    merged[target] = keys
+    merged_sources[target] = sources
+    return merged, merged_sources
+
+
 def _cpu_distinct_near_candidates(near_blocks, count, budget):
     """Bounded exact multi-family recovery after the cheap replay fails.
 
-    Use the selected-grid ordinal (not the potentially wide grid rank)
-    and the three lossless FP32 order words to identify a coordinate.
-    Each block is stably compacted, then merged with a sorted bank of
-    previously seen keys. Only genuinely new keys consume the budget;
-    the first source for every key is retained across block boundaries.
-    The bank never grows past the original candidate budget. Scratch
-    includes at most one block and the old/new compact banks.
+    The exact key is the selected-grid ordinal and three lossless FP32
+    order words. Stable block compaction and membership across *all*
+    occupied tiers preserve the first source of every coordinate family.
+
+    Store mutually disjoint sorted runs by floor(log2(run length)).
+    Only runs in the same size tier merge: each merge advances a run by
+    one binary size tier, so each coordinate moves at most logarithmically
+    many times, not with every small batch of new keys. The sum of live
+    run lengths equals the distinct admitted count and never exceeds the original
+    candidate budget. A merge uses only its two input runs and scratch.
     """
     if count > 1 << 32:
         return None
     key_dtype = np.dtype([("high", np.uint64), ("low", np.uint64)])
-    bank = np.empty(0, dtype=key_dtype)
-    sources = np.empty(0, dtype=np.int64)
+    tiers = {}
+    used = 0
     for kept, member, points in near_blocks():
         # Match the established packed sorter: numeric +/-0 are one
         # coordinate; subnormal comparisons may depend on CPU FTZ/DAZ.
@@ -508,38 +533,50 @@ def _cpu_distinct_near_candidates(near_blocks, count, budget):
         if len(keys) > budget:
             return None
 
-        # The prior bank is sorted and unique. All producers guarantee
-        # ascending source position within a grid across replays, so an
-        # existing key must already own the earliest source identity.
-        insertion = np.searchsorted(bank, keys)
-        new = insertion == len(bank)
-        inside = ~new
-        new[inside] = bank[insertion[inside]] != keys[inside]
-        added = int(new.sum())
-        if not added:
+        # Each tier holds only keys not present in any other tier.
+        # Search larger runs first, then only the unresolved block keys
+        # in smaller runs. A seen key already owns its earliest source:
+        # all producers traverse each rank in increasing source order.
+        for level in sorted(tiers, reverse=True):
+            if not len(keys):
+                break
+            prior = tiers[level][0]
+            insertion = np.searchsorted(prior, keys)
+            new = insertion == len(prior)
+            inside = ~new
+            new[inside] = prior[insertion[inside]] != keys[inside]
+            if not new.all():
+                keys = keys[new]
+                local_sources = local_sources[new]
+            del prior, insertion, new, inside
+        if not len(keys):
             continue
-        size = len(bank) + added
-        if size > budget:
+        added = len(keys)
+        if used + added > budget:
             return None
+        used += added
 
-        # Merge without re-sorting the accumulated bank. Insertion
-        # offsets are monotone because the new keys are already sorted.
-        target = insertion[new] + np.arange(added, dtype=np.int64)
-        old = np.ones(size, dtype=np.bool_)
-        old[target] = False
-        merged = np.empty(size, dtype=key_dtype)
-        merged_sources = np.empty(size, dtype=np.int64)
-        merged[old] = bank
-        merged_sources[old] = sources
-        merged[target] = keys[new]
-        merged_sources[target] = local_sources[new]
-        bank, sources = merged, merged_sources
+        # A size tier owns at most one run. Two runs of size in
+        # [2**level, 2**(level+1)) sum to a size in the next tier.
+        # Their keys were proven disjoint above, including across blocks.
+        carry = (keys, local_sources)
+        level = added.bit_length() - 1
+        while level in tiers:
+            carry = _cpu_merge_disjoint_near_runs(tiers.pop(level), carry)
+            level = len(carry[0]).bit_length() - 1
+        tiers[level] = carry
 
-    # The consumer requires source order *within* each grid, not key
-    # order. Sorting compact source indices also works for sparse runs
-    # whose traversal order differs from global source order.
-    lengths = np.bincount(
-        (bank["high"] >> np.uint64(32)).astype(np.int64), minlength=count)
+    # The consumer needs original source order within each rank and
+    # exact per-grid counts, not a globally sorted key bank. There is
+    # no final key merge: all tiers are already mutually disjoint.
+    lengths = np.zeros(count, dtype=np.int64)
+    sources = np.empty(used, dtype=np.int64)
+    offset = 0
+    for keys, rows in tiers.values():
+        groups = (keys["high"] >> np.uint64(32)).astype(np.int64)
+        np.add.at(lengths, groups, 1)
+        sources[offset:offset + len(rows)] = rows
+        offset += len(rows)
     sources.sort()
     return torch.from_numpy(sources), torch.from_numpy(lengths)
 
