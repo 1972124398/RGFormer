@@ -27,7 +27,8 @@ from .components import (MLP, fp32, fp32_geometry_tanh, gather_tokens,
 from ._fp32_words import (_two_sum, _exact_four_term_sum, _exact_six_product_sum,
                           _accumulate_fp32_products, _carry_product_digits,
                           _round_fp32_radix_divide_square, _radix_magnitude,
-                           _round_scaled_fp32_radix)
+                           _round_scaled_fp32_radix, _unsigned_radix_product,
+                           _fp32_word_integer)
 from .geometry import EPS
 from .numeric_contract import require_fp32_scalar
 from .measurement import geometry_phase
@@ -1234,6 +1235,138 @@ def _cgc_softmax_weights(bias: torch.Tensor, squared_distance: torch.Tensor):
         return _CGCJointSoftmaxForwardAD.apply(probabilities, bias, squared_distance)
 
 
+class _CGCWideDistanceDirectionValues(torch.autograd.Function):
+    """Recover a finite-source squared-distance JVP beyond FP32 range.
+
+    For stored coordinates r, directions dr and learned bias direction b,
+    the exact score direction is g = b - 2*sum(r*dr). Never materialize
+    g as a float. The pairwise softmax derivative is
+        p_i * (sum_j(p_j)*g_i - sum_j(p_j*g_j)).
+    The score bank uses units 2**-298, probability units 2**-149,
+    and their products 2**-447. Round only the final scaled residual.
+    """
+
+    @staticmethod
+    def _lane_score(p, bias_direction, relative, direction, ix, start, stop):
+        at = ix + (slice(start, stop),)
+        # Geometry belongs to B,Q,K and is shared, not repeated over G.
+        geom_at = (ix[0], ix[2], slice(start, stop), slice(None))
+        r = relative[geom_at].reshape(-1, 3)
+        dr = direction[geom_at].reshape(-1, 3)
+        b = bias_direction[at].reshape(-1, 1)
+        q = p[at].reshape(-1)
+        # Six finite coordinate products and one finite bias fit within
+        # 19 signed radix-2**30 limbs: < 2**259 in units of 2**-298.
+        score = torch.zeros((q.numel(), 19), dtype=torch.int64, device=p.device)
+        _accumulate_fp32_products(score, -r, dr)
+        score.mul_(2)
+        _accumulate_fp32_products(score, b, torch.ones_like(b))
+        magnitude, negative = _radix_magnitude(score)
+        return q, magnitude, negative
+
+    @staticmethod
+    def forward(ctx, ordinary, p, bias_direction, relative, direction, rows):
+        result = ordinary.clone()
+        width = p.shape[-1]
+        row_chunk = max(1, min(256, 2048 // width))
+        for start in range(0, rows.numel(), row_chunk):
+            ids = rows[start:start + row_chunk]
+            ix = torch.unravel_index(ids, p.shape[:-1])
+            count = ids.numel()
+            key_chunk = max(1, 2048 // count)
+            # p <= 1, tensor axis <= signed-int64 length. Eight limbs
+            # hold sum(p) and 27 hold the signed weighted score sum
+            # (including the final subtraction's extra sign headroom).
+            mass = torch.zeros((count, 8), dtype=torch.int64, device=p.device)
+            dot = torch.zeros((count, 27), dtype=torch.int64, device=p.device)
+            for k in range(0, width, key_chunk):
+                stop = min(k + key_chunk, width)
+                q, score, negative = _CGCWideDistanceDirectionValues._lane_score(
+                    p, bias_direction, relative, direction, ix, k, stop)
+                # A stored nonnegative FP32 probability needs at most
+                # 150 bits in min-subnormal units (six limbs suffice).
+                prob = _fp32_word_integer(
+                    q.contiguous().view(torch.int32).to(torch.int64) & 0x7fffffff
+                )[:, :6]
+                block_mass = prob.reshape(count, stop-k, 6).sum(1)
+                mass[:, :6].add_(block_mass)
+                _carry_product_digits(mass)
+                weighted = _unsigned_radix_product(prob, score)
+                signed = torch.where(negative[:, None], -weighted, weighted)
+                dot[:, :weighted.shape[-1]].add_(
+                    signed.reshape(count, stop-k, -1).sum(1))
+                _carry_product_digits(dot)
+
+            for k in range(0, width, key_chunk):
+                stop = min(k + key_chunk, width)
+                size = stop-k
+                q, score, negative = _CGCWideDistanceDirectionValues._lane_score(
+                    p, bias_direction, relative, direction, ix, k, stop)
+                lane_mass = mass[:, None, :].expand(-1, size, -1).reshape(-1, 8)
+                product = _unsigned_radix_product(lane_mass, score)
+                residual = torch.where(negative[:, None], -product, product)
+                residual.sub_(dot[:, None, :].expand(-1, size, -1).reshape(-1, 27))
+                result[ix + (slice(k, stop),)] = _round_scaled_fp32_radix(
+                    residual, q, -447).reshape(count, size)
+        return result
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        # Preserve the ordinary analytic tangent graph, as for the
+        # existing selected-value repairs. Extreme mixed derivatives
+        # of a nonfinite intermediate are not repaired here.
+        return grad_output, None, None, None, None, None
+
+    @staticmethod
+    def jvp(ctx, dordinary, _dp, _db, _dr, _ddr, _rows):
+        return dordinary
+
+
+def _cgc_geometry_softmax_weights(bias, squared_distance, relative):
+    """Actual CGC boundary with access to live, pre-square geometry factors.
+
+    Keep the EC-230 probability/finite-direction path intact. Only if
+    a real squared-distance direction is nonfinite despite finite
+    pre-square coordinates and directions do we recover from those
+    original factors. The public squared norm still correctly exposes
+    a true local overflow; the downstream softmax need not inherit it.
+    """
+    with fp32(bias):
+        ad = torch.autograd.forward_ad
+        result = _cgc_softmax_weights(bias, squared_distance)
+        r, dr = ad.unpack_dual(relative)
+        if dr is None:
+            return result
+        _, dd = ad.unpack_dual(squared_distance)
+        if dd is None:
+            return result
+        probabilities, ordinary = ad.unpack_dual(result)
+        if ordinary is None:
+            return result
+        b_primal, db = ad.unpack_dual(bias)
+        with torch.no_grad():
+            # A nonfinite local direction is evidence of lost range
+            # only when every original factor in that row is finite.
+            # Nonfinite bias directions and probabilities likewise
+            # retain their prior propagation instead of being decoded.
+            lost = (~torch.isfinite(dd)).any(-1)
+            finite_geometry = (torch.isfinite(r) & torch.isfinite(dr)).all(-1).all(-1)
+            selected = ((lost & finite_geometry)[:, None]
+                        & torch.isfinite(probabilities).all(-1)
+                        & torch.isfinite(b_primal).all(-1))
+            if db is not None:
+                selected &= torch.isfinite(db).all(-1)
+            rows = selected.reshape(-1).nonzero(as_tuple=True)[0]
+        if rows.numel() == 0:
+            return result
+        b = (probabilities.new_zeros(()).expand_as(probabilities)
+             if db is None else db.detach().resolve_neg())
+        repaired = _CGCWideDistanceDirectionValues.apply(
+            ordinary, probabilities.detach(), b,
+            r.detach().resolve_neg(), dr.detach().resolve_neg(), rows)
+        return ad.make_dual(probabilities, repaired)
+
+
 class ContinuousGeometryConvolution(nn.Module):
     """All-pairs differentiable continuous kernel, without discrete KNN.
 
@@ -1283,7 +1416,8 @@ class ContinuousGeometryConvolution(nn.Module):
                 bias = scale.weight.from_projections(left[:, :, start:end, None],
                                                     right[:, :, None], eta)
                 with fp32(eta):
-                    weights = _cgc_softmax_weights(bias.float(), squared_distance)
+                    weights = _cgc_geometry_softmax_weights(
+                        bias.float(), squared_distance, eta[..., :3])
                     messages.append(_weighted_message_sum(weights, m))
             logits = self.scale_gate(torch.cat((center.float(), *messages), dim=-1))
             with fp32(v):

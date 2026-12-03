@@ -4381,6 +4381,178 @@ class TestConvolutions(unittest.TestCase):
                             for g,r in zip(grads,ref):
                                 torch.testing.assert_close(g,r,rtol=0,atol=0)
 
+    def test_cgc_wide_distance_direction_exact_softmax(self):
+        """EC-231: keep original coordinate products until probability weighting."""
+        from torch.autograd import forward_ad as ad
+        from rgformer.geometry import _spatial_squared_norm
+        from rgformer.convolution import _cgc_geometry_softmax_weights
+        maximum = torch.finfo(torch.float32).max
+        tiny = 2.**-149
+        # All five finite rows have a real local FP32 distance-direction
+        # overflow. The first two recover ordinary or saturated edges;
+        # the next two recover a signed subnormal under a huge common
+        # direction; the last retains a true final overflow.
+        r0 = torch.tensor([
+            [[0.,0.,0.],[1.,0.,0.],[2.,0.,0.]],
+            [[0.,0.,0.],[1.,0.,0.],[2.**120,0.,0.]],
+            [[1.,0.,0.],[1.,0.,0.],[1.,0.,0.]],
+            [[1.,0.,0.],[1.,0.,0.],[1.,0.,0.]],
+            [[4.,0.,0.],[4.,0.,0.],[4.,0.,0.]],
+        ])
+        dr0 = torch.tensor([
+            [[0.,0.,0.],[2.**127,0.,0.],[-2.**127,0.,0.]],
+            [[0.,0.,0.],[.5,0.,0.],[2.**120,0.,0.]],
+            [[2.**127,0.,0.],[2.**127,0.,0.],[2.**127,0.,0.]],
+            [[2.**127,0.,0.],[2.**127,0.,0.],[2.**127,0.,0.]],
+            [[maximum,0.,0.],[-maximum,0.,0.],[0.,0.,0.]],
+        ])
+        b0 = torch.tensor([[0.,0.,0.],[0.,0.,0.],[0.,0.,-110.],
+                           [0.,0.,-110.],[0.,0.,-110.]])
+        db0 = torch.tensor([[maximum,maximum,maximum],[0.,0.,0.],
+                            [4*tiny,0.,0.],[-4*tiny,0.,0.],[0.,0.,0.]])
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            for grad_mode in (True,False):
+                with self.subTest(device=device,grad=grad_mode), torch.set_grad_enabled(grad_mode):
+                    r = r0[None].to(device).transpose(-1,-2).contiguous().transpose(-1,-2).requires_grad_(grad_mode)
+                    dr = dr0[None].to(device).transpose(-1,-2).contiguous().transpose(-1,-2)
+                    b = torch.stack((b0,b0),0)[None].to(device).requires_grad_(grad_mode)
+                    db = torch.stack((db0,-db0),0)[None].to(device)
+                    plain = _cgc_softmax_weights(b,_spatial_squared_norm(r))
+                    with ad.dual_level():
+                        R = ad.make_dual(r,dr)
+                        D = _spatial_squared_norm(R)
+                        self.assertTrue((~torch.isfinite(ad.unpack_dual(D).tangent)).any(-1).all())
+                        for B, direction in ((b,torch.zeros_like(b)),(ad.make_dual(b,db),db)):
+                            p,t = ad.unpack_dual(_cgc_geometry_softmax_weights(B,D,R))
+                            torch.testing.assert_close(p,plain,rtol=0,atol=0)
+                            expected = []
+                            for g in range(2):
+                                for j in range(5):
+                                    pp = list(map(Fraction.from_float,p[0,g,j].tolist()))
+                                    gg = [Fraction.from_float(v)-2*sum(
+                                        Fraction.from_float(a)*Fraction.from_float(z)
+                                        for a,z in zip(rr,dd))
+                                        for v,rr,dd in zip(direction[0,g,j].tolist(),
+                                                           r[0,j].tolist(),dr[0,j].tolist())]
+                                    mass, dot = sum(pp),sum(a*z for a,z in zip(pp,gg))
+                                    expected.extend(_product_reference_bits(a*(mass*z-dot),-596)
+                                                    for a,z in zip(pp,gg))
+                            bits = torch.tensor(expected,dtype=torch.int32).reshape_as(p.cpu())
+                            self.assertTrue(torch.equal(t.detach().cpu().view(torch.int32),bits))
+                    if grad_mode:
+                        upstream = torch.linspace(-.5,.5,p.numel(),device=device).reshape_as(p)
+                        actual = torch.autograd.grad(p,(r,b),upstream)
+                        wanted = torch.autograd.grad(plain,(r,b),upstream)
+                        for a,z in zip(actual,wanted):
+                            torch.testing.assert_close(a,z,rtol=0,atol=0)
+
+            # Mixed ordinary and truly nonfinite rows: no repair outside
+            # the exact finite-source domain, even if the distance JVP
+            # or an isolated learned bias is nonfinite.
+            r = torch.tensor([[[[0.,0.,0.],[1.,0.,0.]],
+                               [[0.,0.,0.],[1.,0.,0.]],
+                               [[0.,0.,0.],[1.,0.,0.]]]],device=device)
+            dr = torch.tensor([[[[0.,0.,0.],[.5,0.,0.]],
+                                [[0.,0.,0.],[float("inf"),0.,0.]],
+                                [[0.,0.,0.],[2.**127,0.,0.]]]],device=device)
+            b = torch.zeros(1,2,3,2,device=device)
+            db = torch.ones_like(b)
+            db[:,0,2,1] = float("inf")
+            b[:,1,2,1] = -float("inf")
+            with torch.no_grad(), ad.dual_level():
+                R = ad.make_dual(r,dr)
+                D = _spatial_squared_norm(R)
+                B = ad.make_dual(b,db)
+                old = ad.unpack_dual(_cgc_softmax_weights(B,D)).tangent
+                new = ad.unpack_dual(_cgc_geometry_softmax_weights(B,D,R)).tangent
+                torch.testing.assert_close(new,old,rtol=0,atol=0,equal_nan=True)
+
+        # Exercise the second key block, with a common score direction
+        # far outside FP32 and one distinguishable competitor.
+        width = 2051
+        r = torch.zeros(1,1,width,3)
+        r[...,0] = 1.
+        dr = r * 2.**127
+        b = torch.zeros(1,1,1,width)
+        db = torch.zeros_like(b)
+        db[..., -1] = 1.
+        with torch.no_grad(), ad.dual_level():
+            R = ad.make_dual(r,dr)
+            p,t = ad.unpack_dual(_cgc_geometry_softmax_weights(
+                ad.make_dual(b,db),_spatial_squared_norm(R),R))
+            f = Fraction.from_float(p.flatten()[0].item())
+            expected = torch.full((width,),_product_reference_bits(-f*f,-596),dtype=torch.int32)
+            expected[-1] = _product_reference_bits((width-1)*f*f,-596)
+            self.assertTrue(torch.equal(t.flatten().view(torch.int32),expected))
+
+    def test_cgc_wide_distance_direction_real_grouped_output(self):
+        """EC-231: wide reference JVP through the live multi-scale CGC."""
+        from torch.autograd import forward_ad as ad
+        from torch.func import functional_call
+        from rgformer.neighborhood import _LayerContinuousGeometry
+        cfg = gc_config(bottleneck_dim=2,kernel_hidden_dims=[],
+                        position_hidden_dims=[],scale_gate_hidden_dims=[],
+                        activation="identity",dropout=0.)
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            model = ContinuousGeometryConvolution(2,2,[1.,2.],cfg,[]).to(device).eval()
+            with torch.no_grad():
+                for param in model.parameters():
+                    param.zero_()
+                model.source.weight.copy_(torch.eye(2,device=device))
+                for scale in model.scales:
+                    scale.kernel.last.bias.fill_(math.atanh(.5))
+                model.out.weight[:,2:].copy_(torch.eye(2,device=device))
+            x = torch.tensor([[[[0.,0.],[1.,-1.]],[[0.,0.],[-.5,.25]]]],device=device)
+            u0 = torch.tensor([[[0.,0.,0.],[1.,0.,0.]]],device=device)
+            du = torch.tensor([[[0.,0.,0.],[2.**127,0.,0.]]],device=device)
+            names = [f"scales.{k}.weight.mlp.linears.0.bias" for k in range(2)]
+            params = dict(model.named_parameters())
+            expected = torch.zeros_like(x)
+            # Accumulate the independent analytic reference in host
+            # double scalars; never first cast the out-of-range local JVP.
+            derivative = sum(-2.**128/(r*r)*math.exp(1/(r*r))/
+                             (1+math.exp(1/(r*r)))**2
+                             for r in model.kernel_scales)/len(model.scales)
+            expected[:,:,0] = .5*(x[:,:,1]-x[:,:,0])*derivative
+            expected[:,:,1] = -expected[:,:,0]
+            modes = [False,True] if device=="cpu" or torch.cuda.is_bf16_supported() else [False]
+            for amp in modes:
+                for chunk in (1,2):
+                    with self.subTest(device=device,bf16=amp,chunk=chunk):
+                        u = u0.clone().requires_grad_()
+                        with torch.autocast(device,dtype=torch.bfloat16,enabled=amp):
+                            plain = model(x,ContinuousGeometry(u),message_chunk=chunk)
+                            with ad.dual_level():
+                                geom = _LayerContinuousGeometry(ad.make_dual(u,du),
+                                    model.kernel_scales,chunk,reuse=True)
+                                # Geometry-only and simultaneous shared
+                                # bias directions must agree for a constant
+                                # learned logit shift.
+                                for replacements in ({},{name:ad.make_dual(
+                                        params[name],torch.full_like(params[name],2.**100))
+                                        for name in names}):
+                                    out = functional_call(model,replacements,(x,geom),
+                                                          {"message_chunk":chunk})
+                                    p,t = ad.unpack_dual(out)
+                                    torch.testing.assert_close(p,plain,rtol=0,atol=0)
+                                    self.assertTrue(torch.isfinite(t).all())
+                                    torch.testing.assert_close(t.float(),expected,
+                                        rtol=.02 if amp else 3e-6,atol=0)
+                                    again = functional_call(model,replacements,(x,geom),
+                                                            {"message_chunk":chunk})
+                                    torch.testing.assert_close(ad.unpack_dual(again).tangent,t,
+                                                               rtol=0,atol=0)
+                                with patch("rgformer.convolution._cgc_geometry_softmax_weights",
+                                           side_effect=lambda b,d,r:_cgc_softmax_weights(b,d)):
+                                    old = model(x,geom,message_chunk=chunk)
+                                self.assertFalse(torch.isfinite(ad.unpack_dual(old).tangent).all())
+                                geom.release_scale_geometry()
+                            inputs = (u,*(params[name] for name in names))
+                            got = torch.autograd.grad(p.float()[0,0,0,0],inputs)
+                            want = torch.autograd.grad(plain.float()[0,0,0,0],inputs)
+                            for a,z in zip(got,want):
+                                torch.testing.assert_close(a,z,rtol=0,atol=0)
+
     def test_cgc_saturated_distance_kernel_reference_gradient(self):
         # Real finite continuous descriptors can exceed max_float/2:
         # exp(-||eta||^2) then gives an exact zero softmax contribution.
