@@ -1,4 +1,38 @@
-# RGFormer 施工证据 · v4.1.256 / EC-256
+# RGFormer 施工证据 · v4.1.257 / EC-257
+
+## EC-257 · Geometry EMA 竞争私有均值的精确商余复用
+
+- 输入：v4.1.256，Git `59f556d26206195f5bf6989cab6f171222a2c2f6`，输入 ZIP SHA256 `b5567cf1811b31ebfe391d4f8da3ef95800cde9cd5aafea56d52bffbda43ba07`。
+- 输出：v4.1.257；本轮唯一正式 EC 为 EC-257，下一编号 EC-258。
+- 生产修改：`rgformer/_fp32_words.py`、`rgformer/_softmax_contraction.py`；功能回归：`tests/observation_encoder.py`。
+- 设计依据：正式 DESIGN §3.3 / §8.3。
+
+### 生产问题与实现
+
+EC-257 接续 EC-256 已选中有限源竞争行的实际重复计算问题。依据 DESIGN §3.3 / §8.3，原特征 VJP 为 G_it=s*p_i*(P*D_i-W)/count+s*q_i*h_t+c_t*g_it，D_i=Σ_t h_t*m_it，P=Σ_i p_i，W=Σ_i p_i*D_i。私有均值项与输出 token 无关，但 EC-256 对每个非零 p key 的每个有效 token 都将 direct/fusion 乘 count、拼接78-limb 分子并执行整数长除法。本轮从 `_fp32_words.py` 提取共用无符号长除法与规范化 magnitude 舍入入口，新增 `_round_fp32_radix_floor`，在 `_gate_feature_row_values` 中只对每个 p 支持 key 的原精确均值分子按存储 FP32 count 的24位 significand 除一次；保存有符号整数 floor 与非零分数余数标志，不存储先舍入的浮点均值。若 count 的偏置指数为 E，商单位为 2**(-1490+150-E)，direct 的 2**-1192 和 fusion 的 2**-298 均可整位精确对齐。两项不再乘 count；每 token 仅做整数拼接和最终 RN-even 舍入。由于两项是商单位中的整数，分数部分不变；负总值且余数非零时对整数幅值减一并保留 sticky 与原负号，正确处理跨零抵消、精确/非精确中点、负舍入零和真上溢。原 count 浮点存储语义、次正规 p/q、128-token/1024-lane 分块、非零 p 分区、两遍 token bank、padding 不写回、无竞争快路径、候选与非有限源保护、前向/JVP/参数 VJP、普通解析高阶图、正式结构/配置/训练/权重 schema 均保持。全局持久空间仍为 O(keys) bank，不建立全 token limb 缓存。
+
+### 实际功能回归
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，CUDA 不可用，unittest OMP/MKL/OpenBLAS=2。在同一 CPU 进程以实际输入 v4.1.256 函数与新版函数先 warmup 后各做一次带调用计数的定向比较，固定 seed 257–260，含尾部/正常门控斜率、次正规 q、稀疏/密集支持和非有效 token。16 key、129 有效 token、稀疏 p：长除法 lane 387→3，0.0434s→0.0369s；64 key、129 有效 token、稀疏 p：长除法 lane 387→3，0.0505s→0.0462s；16 key、129 有效 token、密集 p：长除法 lane 2064→16，0.0560s→0.0381s；16 key、256 有效 token、密集 p：长除法 lane 4096→16，0.0861s→0.0581s。四例完整输出 FP32 位模式（含未写 padding）新旧完全相同。局部单次带计数计时不代表端到端吞吐。新增独立 Fraction/RN-even 位参考测试，覆盖 count=1/3/4/129/16777219/2**40/2**63 的存储除数表示（后三者仅为整数舍入核合成测试，不构造相应容量的网络），正负商及余数、跨零、跨 limb 借位、精确及非精确中点、正负次正规/零及上溢。在生产选中行恢复函数中另测 count=3/4/5、半最小次正规两侧、正负 scale、非零/零 p 和 q 支持、padding，断言每个支持 key 只除一次。EC-255/256 旧资源断言更新为新实际除法入口，原独立数学位参考、零支持及两遍扫描断言保持。新增专项与前两轮专项共3项通过（0.726s）；最终 Geometry EMA 全类及真实两板三步 checkpoint forward AD 同批43项全部通过（15.298s，退出0，0失败/错误/跳过）。宿主无关 spreadsheet warmup 和 Torch JIT 弃用警告未影响结果。
+
+四组定向输出的共同 SHA256（原/新版本各自一致）：
+
+| key 数 | 有效 token | p 支持 | 输出 SHA256 |
+| --- | --- | --- | --- |
+| 16 | 129 | 稀疏 | `f9bba7ecbdebebfc34c7fb58d70c0b4022ff6818639786efb2e9081bc4b08b6d` |
+| 64 | 129 | 稀疏 | `0b096d2ff19518510d8a000bde23259fe989e8ea4cde9fb5609b025c8a7724a4` |
+| 16 | 129 | 密集 | `870b89661a3a6f31911eee7052743bfb6b1f640e6c7e321efd66ca41209a328e` |
+| 16 | 256 | 密集 | `a0f506b6558e2cf894e8752266f642a20d51703de6db94c279b404e8bb8768a0` |
+
+新增测试：`tests.observation_encoder.TestGeometryEMA.test_gate_feature_vjp_mean_quotient_reuse`。
+
+回归命令：`python -m unittest -v tests.observation_encoder.TestGeometryEMA tests.set_supervision.TestRealSampleSupervision.test_checkpoint_forward_ad_real_sample`。
+
+### 未验与限制
+
+本轮只改变已选择有限源行的精确整数恢复实现，不改变候选覆盖或恢复此前已丢失的上游/下游精度。商余复用新增每竞争行一次读取真实存储 count 指数的 `.item()` 设备同步、每支持 key 一个余数标志及最终有符号 floor 的借位处理；短 token 行未必降低总开销，不能由 CPU 局部计时推断 GPU 或完整训练收益。目标 Windows/Python3.11/CUDA FP32/BF16、FTZ/次正规、整数除法、进位/借位、最终 RN-even/负零与共享除法入口设备一致性、实际候选率、同步、峰值显存/吞吐、默认容量/长序列继续累计待验。未重跑全量 test_core、完整 CLI/训练引擎和非 EMA 完整 Observation/SpatialAttention/Hierarchy；真实数据库学习、正常 EOS、真实 TensorBoard、第三方 PLY、完整 P5 及 EC-01 至 EC-256 原有效待验全部保留。
+
+---
 
 ## EC-256 · Geometry EMA 稀疏竞争私有均值的精确 VJP 分区恢复
 

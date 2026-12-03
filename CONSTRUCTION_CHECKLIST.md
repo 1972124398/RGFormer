@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.256 / EC-256。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-253 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.257 / EC-257。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-256 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
 
 ## P0 · 数据与基础接口
 
@@ -812,3 +812,11 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项实�
 - [ ] 目标设备 FTZ、次正规、支持率、密集成本、实际显存/吞吐、真实数据及所有累计待验见 DEFERRED_VALIDATION.md；P0–P5 原状态保持。
 
 - `tests.observation_encoder.TestGeometryEMA.test_gate_feature_vjp_sparse_competing_mean`
+
+## EC-257 · Geometry EMA 竞争私有均值的精确商余复用
+
+- [x] 生产路径：竞争均值按实际非零 p key 做一次精确整数长除法，保留有符号 floor 与分数余数；direct/fusion 整位对齐后一次 RN-even；保持原设计、选择、有效性和分块语义。
+- [x] 四组新旧恢复逐位相同；新增独立 Fraction 位参考、前两轮资源专项及直接相关 CPU 43 项全部通过。
+- [ ] 目标设备长除法/借位/负零/次正规、额外同步和资源，真实数据与原累计待验见 DEFERRED_VALIDATION.md；P0–P5 原状态保留。
+
+- `tests.observation_encoder.TestGeometryEMA.test_gate_feature_vjp_mean_quotient_reuse`

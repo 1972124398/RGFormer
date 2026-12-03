@@ -3339,8 +3339,8 @@ class TestGeometryEMA(unittest.TestCase):
                 (a,z,g,p,q,scale,c,normal,tail,logits,valid)]
             for j in range(groups):
                 row = torch.tensor([0,j],device=device)
-                with patch.object(sc, "_round_fp32_radix_divide",
-                                  wraps=sc._round_fp32_radix_divide) as divide:
+                with patch.object(sc, "_divide_fp32_radix_magnitude",
+                                  wraps=sc._divide_fp32_radix_magnitude) as divide:
                     sc._gate_feature_row_values(out,p,q,z.transpose(-2,-1),
                                                  logits,a,z,g,c,valid,scale,row)
                 self.assertEqual(divide.called, j == 5)
@@ -3366,6 +3366,121 @@ class TestGeometryEMA(unittest.TestCase):
                         self.assertEqual(bits,_rational_reference_bits(value),
                                          (device,j,k,t))
 
+
+    def test_gate_feature_vjp_mean_quotient_reuse(self):
+        """EC-257: divide the token-constant mean once, retaining sticky."""
+        from fractions import Fraction
+        import rgformer._softmax_contraction as sc
+        from rgformer._fp32_words import (
+            _divide_fp32_radix_magnitude, _round_fp32_radix_floor)
+        from tests.geometry_convolution import _rational_reference_bits
+
+        F = Fraction.from_float
+        tiny = 2.**-149
+        radix = 1 << 30
+
+        def bank(values, device):
+            # Signed low limbs are valid input; no host float arithmetic
+            # is used to construct the exact integer test values.
+            return torch.tensor([
+                [(-1 if v < 0 else 1) * ((abs(v) >> (30*i)) & (radix-1))
+                 for i in range(78)] for v in values],
+                dtype=torch.int64, device=device)
+
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            # Independent count-significand and signed-floor reference.
+            # Build exact quotients near an FP32 tie and add an integer
+            # term crossing zero. Exercise both signs, exact and sticky
+            # ties, borrow across many zero limbs, and signed underflow.
+            for count in (1, 3, 4, 129, 16777219, 2**40, 2**63):
+                divisor = torch.tensor(float(count), dtype=torch.float32,
+                                       device=device)
+                bits = divisor.view(torch.int32).item()
+                sig = (bits & ((1 << 23)-1)) | (1 << 23)
+                unit = -1490 + 150 - ((bits >> 23) & 255)
+                half_tiny = 1 << (-150-unit)
+                half_ulp = (1 << (-unit)) + (1 << (-24-unit))
+                overflow_tie = ((1 << 128)-(1 << 103)) << -unit
+                targets = [0, -1, half_tiny, -half_tiny, half_ulp,
+                           -half_ulp, overflow_tie, -overflow_tie]
+                numerators, integer_terms, reference = [], [], []
+                for target in targets:
+                    for sign in (-1, 1):
+                        for rem in (-1, 0, 1):
+                            base = sign * (1 << (-unit))
+                            value = base * sig + rem
+                            integer_term = target-base
+                            numerators.append(value)
+                            integer_terms.append(integer_term)
+                            reference.append(
+                                Fraction(value, sig) * Fraction(2)**unit
+                                + integer_term * Fraction(2)**unit)
+                magnitude = bank([abs(v) for v in numerators], device)
+                q, remainder, exponent = _divide_fp32_radix_magnitude(
+                    magnitude, divisor.expand(len(numerators)))
+                self.assertTrue((exponent == ((bits >> 23) & 255)).all())
+                expected_remainder = torch.tensor(
+                    [abs(v) % sig for v in numerators], device=device)
+                torch.testing.assert_close(remainder, expected_remainder,
+                                           rtol=0, atol=0)
+                neg = torch.tensor([v < 0 for v in numerators], device=device)
+                frac = remainder != 0
+                floor = torch.where(neg[:,None], -q, q)
+                floor[:,0].sub_((neg & frac).to(torch.int64))
+                value = _round_fp32_radix_floor(
+                    floor+bank(integer_terms, device), unit, frac)
+                self.assertEqual(value.view(torch.int32).cpu().tolist(),
+                    [_rational_reference_bits(v) for v in reference], count)
+
+            # The full production reconstruction: mean magnitude tiny/12
+            # with a genuine stored nonzero remainder; fusion places
+            # the final result on either side of a half-subnormal tie.
+            # A third, zero-p key supplies the exact gate contraction.
+            for count in (3, 4, 5):
+                width = 4
+                length = count + 2
+                z = torch.zeros((1,1,length,width), device=device)
+                a, g = torch.zeros_like(z), torch.zeros_like(z)
+                z[0,0,0,0] = tiny
+                a.copy_(z)
+                a[0,0,0,2] = -4.
+                g[0,0,0,2] = 1.
+                g[0,0,2,0],g[0,0,2,1] = tiny,-tiny
+                g[0,0,3,0],g[0,0,3,1] = -tiny,tiny
+                p = torch.tensor([[[.5,.5,0.,-0.]]], device=device)
+                q = torch.tensor([[[.25,0.,.75,0.]]], device=device)
+                logits = torch.zeros((1,1,length), device=device)
+                c = torch.full((1,1,1,length), .5, device=device)
+                valid = torch.ones_like(logits, dtype=torch.bool)
+                valid[...,1] = False
+                valid[...,-1] = False
+                for s in (1.,-1.):
+                    scale = torch.tensor([[s]], device=device)
+                    out = torch.full_like(z.transpose(-2,-1),17.)
+                    with patch.object(sc, "_divide_fp32_radix_magnitude",
+                            wraps=sc._divide_fp32_radix_magnitude) as divide:
+                        sc._gate_feature_row_values(
+                            out,p,q,z.transpose(-2,-1),logits,a,z,g,c,
+                            valid,scale,torch.tensor([0,0],device=device))
+                    self.assertEqual(divide.call_count,1)
+                    self.assertEqual(divide.call_args.args[0].shape,(2,78))
+                    h = [Fraction(1)]+[Fraction()]*(length-1)
+                    dots = [F(tiny),Fraction(),Fraction(),Fraction()]
+                    probs = [Fraction(1,2),Fraction(1,2),Fraction(),Fraction()]
+                    other = [Fraction(1,4),Fraction(),Fraction(3,4),Fraction()]
+                    moment = sum(p*d for p,d in zip(probs,dots))
+                    for k in range(width):
+                        mean = F(s)*probs[k]*(dots[k]-moment)/count
+                        for t in range(length):
+                            if not valid[0,0,t].item():
+                                self.assertEqual(out[0,0,k,t].item(),17.)
+                                continue
+                            expected = (mean + F(s)*other[k]*h[t]
+                                        + F(g[0,0,t,k].item())/2)
+                            self.assertEqual(
+                                out[0,0,k,t].view(torch.int32).item(),
+                                _rational_reference_bits(expected),
+                                (device,count,s,k,t))
 
     def test_gate_feature_vjp_sparse_competing_mean(self):
         """EC-256: only stored p support needs exact mean/count work."""
@@ -3415,20 +3530,19 @@ class TestGeometryEMA(unittest.TestCase):
             for j in range(groups):
                 row = torch.tensor([0,j],device=device)
                 divide_lanes = []
-                divide_impl = sc._round_fp32_radix_divide
+                divide_impl = sc._divide_fp32_radix_magnitude
                 def count_divide(numerator, count, *args, **kwargs):
                     divide_lanes.append(numerator.shape[0])
                     return divide_impl(numerator,count,*args,**kwargs)
-                with patch.object(sc,"_round_fp32_radix_divide",
+                with patch.object(sc,"_divide_fp32_radix_magnitude",
                                   side_effect=count_divide), patch.object(
                                   sc,"_gate_token_digits",
                                   wraps=sc._gate_token_digits) as token_digits:
                     sc._gate_feature_row_values(out,p,q,z.transpose(-2,-1),
                                                 logits,a,z,g,c,valid,scale,row)
-                # No third token pass and no long division for p==0,
-                # including q-supported direct-only lanes.
-                self.assertEqual(sum(divide_lanes),
-                                 sum(v!=0 for v in pp[j])*sum(vv[j]))
+                # No third token pass or division for p==0. EC-257
+                # further reduces division to once per supported key.
+                self.assertEqual(sum(divide_lanes), sum(v!=0 for v in pp[j]))
                 self.assertTrue(all(n<=1024 for n in divide_lanes))
                 self.assertEqual(token_digits.call_count,2*((sum(vv[j])+127)//128))
                 prob = [F(v) for v in pp[j]]

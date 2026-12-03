@@ -1,14 +1,14 @@
-# RGFormer · v4.1.256 / EC-256
+# RGFormer · v4.1.257 / EC-257
 
-**当前状态：** EC-256 已完成生产资源优化及直接相关 CPU 功能回归；目标环境与真实数据学习待统一验收。
+**当前状态：** EC-257 已完成生产资源优化及直接相关 CPU 功能回归；目标环境与真实数据学习待统一验收。
 
-**本轮基线：** 输入 v4.1.255 / Git `89f4389f222c207fc001b079cebe82c0640c9f59`，输出 v4.1.256 / EC-256，下一次有明确生产问题的施工编号 EC-257。
+**本轮基线：** 输入 v4.1.256 / Git `59f556d26206195f5bf6989cab6f171222a2c2f6`，输出 v4.1.257 / EC-257，下一次有明确生产问题的施工编号 EC-258。
 
-**Geometry EMA 稀疏竞争私有均值的精确 VJP 分区恢复：** EC-256 延续 EC-255 的严格零均值快路径，处理至少两个非零存储概率且 scale 非零的竞争行。依据 DESIGN §3.3 / §8.3，原公式 G_it=s*p_i*(P*D_i-W)/count+s*q_i*h_t+c_t*g_it，其中 D_i=Σ_t h_t*m_it，P=Σ_i p_i，W=Σ_i p_i*D_i。对 p_i 为存储正负零的 key，第一项严格为零且不参与 P/W，原实现仍为其计算 D、概率矩、78-limb mean 和每有效 token 的整数长除法。改为以存储整数位构造非零 p 的原始 key 索引（含次正规数），只对这些 key 建立54/78-limb bank、归约原存储概率矩及执行原 count 长除法。其余 key 按 q 的实际支持分为 direct+fusion 和 fusion-only，复用 EC-255 60/21-limb 精确恢复，提取 `_gate_feature_direct_block` 共享实现；竞争行的两类路径共用第二遍 h*s token bank，不新增第三次扫描。保持128 token / 1024 key-token lane 分块，不预先 gather 完整 token 矩阵；所有输出按原 key/token 索引回写，padding 不改写，原 count、概率质量、原存储因子与最终 RN-even 舍入不变。全支持行仍执行原数学，零 scale/单支持行仍走 EC-255 路径。保留候选选择、有限源保护、真实溢出/有符号次正规与零、普通解析高阶图、前向/JVP、门控参数 VJP、网络结构、配置、损失及权重 schema。
+**Geometry EMA 竞争私有均值的精确商余复用：** EC-257 接续 EC-256 已选中有限源竞争行的实际重复计算问题。依据 DESIGN §3.3 / §8.3，原特征 VJP 为 G_it=s*p_i*(P*D_i-W)/count+s*q_i*h_t+c_t*g_it，D_i=Σ_t h_t*m_it，P=Σ_i p_i，W=Σ_i p_i*D_i。私有均值项与输出 token 无关，但 EC-256 对每个非零 p key 的每个有效 token 都将 direct/fusion 乘 count、拼接78-limb 分子并执行整数长除法。本轮从 `_fp32_words.py` 提取共用无符号长除法与规范化 magnitude 舍入入口，新增 `_round_fp32_radix_floor`，在 `_gate_feature_row_values` 中只对每个 p 支持 key 的原精确均值分子按存储 FP32 count 的24位 significand 除一次；保存有符号整数 floor 与非零分数余数标志，不存储先舍入的浮点均值。若 count 的偏置指数为 E，商单位为 2**(-1490+150-E)，direct 的 2**-1192 和 fusion 的 2**-298 均可整位精确对齐。两项不再乘 count；每 token 仅做整数拼接和最终 RN-even 舍入。由于两项是商单位中的整数，分数部分不变；负总值且余数非零时对整数幅值减一并保留 sticky 与原负号，正确处理跨零抵消、精确/非精确中点、负舍入零和真上溢。原 count 浮点存储语义、次正规 p/q、128-token/1024-lane 分块、非零 p 分区、两遍 token bank、padding 不写回、无竞争快路径、候选与非有限源保护、前向/JVP/参数 VJP、普通解析高阶图、正式结构/配置/训练/权重 schema 均保持。全局持久空间仍为 O(keys) bank，不建立全 token limb 缓存。
 
-**实际功能证据：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，OMP/MKL/OpenBLAS=2，CUDA 不可用。固定 seed=256，131 token 中129有效，稀疏 p 有3个非零存储概率（包括2**-149），q 部分重叠且另有次正规支持。原 EC-255 与 EC-256 真实恢复函数先 warmup 后定向带调用计数单次运行：16 key 的 bank 乘积处理行数8433→1944、长除法 lane 2064→387、0.1088s→0.0665s；64 key 的对应数值33345→1944、8256→387、0.3076s→0.0849s；16 key 全支持对照的两计数8433/2064不变（0.1101s→0.1089s）。三例完整输出字节 SHA256 各自新旧相同，包括未写 padding。局部单次计时不是端到端性能或真实稀疏率测量。新增独立 Fraction/RN-even 位参考覆盖稀疏/密集 p、非连续原 key/token、非单位存储质量、signed zero、次正规 p/q、q 重叠/不相交/全零、正负 scale、两种斜率、真实上溢及融合下溢、跨128 token 与1024 lane 分块、padding 不变，精确核对长除法处理 lane 数等于非零 p 数×有效 token 数，token bank 只做两遍扫描。最终 Geometry EMA 全类及真实两板三步 checkpoint forward AD 同批42项全部通过（23.082s，退出0，无失败/错误/跳过）。宿主无关 spreadsheet warmup 与 Torch JIT 弃用警告未影响实际 unittest 结果。
+**实际功能证据：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，CUDA 不可用，unittest OMP/MKL/OpenBLAS=2。在同一 CPU 进程以实际输入 v4.1.256 函数与新版函数先 warmup 后各做一次带调用计数的定向比较，固定 seed 257–260，含尾部/正常门控斜率、次正规 q、稀疏/密集支持和非有效 token。16 key、129 有效 token、稀疏 p：长除法 lane 387→3，0.0434s→0.0369s；64 key、129 有效 token、稀疏 p：长除法 lane 387→3，0.0505s→0.0462s；16 key、129 有效 token、密集 p：长除法 lane 2064→16，0.0560s→0.0381s；16 key、256 有效 token、密集 p：长除法 lane 4096→16，0.0861s→0.0581s。四例完整输出 FP32 位模式（含未写 padding）新旧完全相同。局部单次带计数计时不代表端到端吞吐。新增独立 Fraction/RN-even 位参考测试，覆盖 count=1/3/4/129/16777219/2**40/2**63 的存储除数表示（后三者仅为整数舍入核合成测试，不构造相应容量的网络），正负商及余数、跨零、跨 limb 借位、精确及非精确中点、正负次正规/零及上溢。在生产选中行恢复函数中另测 count=3/4/5、半最小次正规两侧、正负 scale、非零/零 p 和 q 支持、padding，断言每个支持 key 只除一次。EC-255/256 旧资源断言更新为新实际除法入口，原独立数学位参考、零支持及两遍扫描断言保持。新增专项与前两轮专项共3项通过（0.726s）；最终 Geometry EMA 全类及真实两板三步 checkpoint forward AD 同批43项全部通过（15.298s，退出0，0失败/错误/跳过）。宿主无关 spreadsheet warmup 和 Torch JIT 弃用警告未影响结果。
 
-**待验边界：** 本轮仅优化已选中有限源行的严格零 p 项，不丢弃任何非零概率，不引入近似阈值；普通候选风险启发式、源因子已失位、下游 BF16 转换、极端高阶 AD 和跨 micro-batch/优化器累积的原限制不变。新增支持索引与 gather/scatter 有开销，密集支持行不减少整数运算，CPU 小行局部测量不得外推 GPU 或训练吞吐。目标 Windows/Python3.11/CUDA FP32/BF16、FTZ/次正规支持、整数进位/舍入/长除法设备一致性、实际稀疏率、索引与设备同步、峰值显存/吞吐及默认容量/长序列资源集中待验。未重跑全量 test_core、完整 CLI/训练引擎及非 EMA 完整 Observation/SpatialAttention/Hierarchy；真实数据库学习、正常 EOS、真实 TensorBoard、第三方 PLY、完整 P5 及 EC-01 至 EC-255 原有效待验全部保留。
+**待验边界：** 本轮只改变已选择有限源行的精确整数恢复实现，不改变候选覆盖或恢复此前已丢失的上游/下游精度。商余复用新增每竞争行一次读取真实存储 count 指数的 `.item()` 设备同步、每支持 key 一个余数标志及最终有符号 floor 的借位处理；短 token 行未必降低总开销，不能由 CPU 局部计时推断 GPU 或完整训练收益。目标 Windows/Python3.11/CUDA FP32/BF16、FTZ/次正规、整数除法、进位/借位、最终 RN-even/负零与共享除法入口设备一致性、实际候选率、同步、峰值显存/吞吐、默认容量/长序列继续累计待验。未重跑全量 test_core、完整 CLI/训练引擎和非 EMA 完整 Observation/SpatialAttention/Hierarchy；真实数据库学习、正常 EOS、真实 TensorBoard、第三方 PLY、完整 P5 及 EC-01 至 EC-256 原有效待验全部保留。
 
 **输入 v4.1.243 的历史全量核验（非本版重跑）：** 完整 `python -m unittest -v test_core` 实际执行 686 项：676 通过、10 跳过、0 失败、0 错误，349.549s，退出码 0。 目标 CUDA 与真实 TensorBoard 共 10 项跳过；完整证据与实际 workflow 见 `FINAL_PACKAGE_CHECK.txt`。
 
@@ -39,7 +39,7 @@
 | `tools/check_package.py` | 标准库联调材料核验脚本（不是模型实现或生产数据审查器） |
 | `PACKAGE_CHECK.txt` | 原施工包静态/人工样例检查记录 |
 | `FINAL_PACKAGE_CHECK.txt` | 恢复施工基线、本轮实测与原 EC-243 历史交付记录（非模型验收报告） |
-| `CONSTRUCTION_REPORT.md` | 当前施工证据、关键历史实测及最新 EC-256 记录 |
+| `CONSTRUCTION_REPORT.md` | 当前施工证据、关键历史实测及最新 EC-257 记录 |
 | `DEFERRED_VALIDATION.md` | 累计环境待验证事项及后续联调要求 |
 | `VERSION` | 工程交付版本（独立于技术规范版本） |
 | `SHA256SUMS.txt` | 当前施工快照完整性清单 |
@@ -78,7 +78,7 @@ py -3.11 -m venv .venv
 
 可直接使用以下开工指令：
 
-> 以本包 v4.1.256 / EC-256 为当前基线接续施工，下一次有效生产修复编号 EC-257。先核对 FINAL_PACKAGE_CHECK.txt 中最近一次实际回归。通读 AGENTS.md、DESIGN、DATA_SPEC、整体施工方案、当前状态、最新实测证据及待验事项；继承全部现有实现，按正式规范选择一个有明确证据、实际价值的工程问题必要时完成下一项有明确证据的 EC。先复现再修复，执行真实相关回归，保留设计、配置、数据契约、完整跨步梯度、统一生成及既有测试。记录实际结果和边界；完成生产修复后同步工程版本并交付完整精简 ZIP。若仅完成诊断、尚无真实修复或环境受限，如实记录，不虚增 EC。目标设备和真实数据库实测按 DESIGN §11.2 统一推进。
+> 以本包 v4.1.257 / EC-257 为当前基线接续施工，下一次有效生产修复编号 EC-258。先核对 FINAL_PACKAGE_CHECK.txt 中最近一次实际回归。通读 AGENTS.md、DESIGN、DATA_SPEC、整体施工方案、当前状态、最新实测证据及待验事项；继承全部现有实现，按正式规范选择一个有明确证据、实际价值的工程问题必要时完成下一项有明确证据的 EC。先复现再修复，执行真实相关回归，保留设计、配置、数据契约、完整跨步梯度、统一生成及既有测试。记录实际结果和边界；完成生产修复后同步工程版本并交付完整精简 ZIP。若仅完成诊断、尚无真实修复或环境受限，如实记录，不虚增 EC。目标设备和真实数据库实测按 DESIGN §11.2 统一推进。
 
 当前训练优化执行引擎、自主生成、几何评分、固定集合正式评价及权重文件闭环已实现。训练、独立 JSON、checkpoint 评价及推理 CLI 均已接通正式后端；失败路径以非零退出码结束，不生成虚假的模型、预测或指标。包内不包含预训练权重或真实数据。
 
@@ -222,4 +222,4 @@ JSONL 为完整事件记录；CSV/TensorBoard 不重新计算指标。训练更�
 4. 小规模学习链路确认后，再使用原默认容量、真实数据库和真实板数执行第4节独立性能诊断。先不启用 profiler 记录实际峰值/墙钟/数据等待，然后另开目录记录 SDPA 实际算子。单样本/少量样本、默认容量资源、正式随机训练按此顺序推进，不能用 CPU 时间推断目标 GPU。
 5. 最后正式训练及独立部署：在新 run 中使用指向实际快照的正式配置；保存 `events.jsonl`、CSV、TensorBoard events、模型来源、独立 `metrics.json` / `run.json`、必要预测与环境信息。真实失败时回传日志与可复现配置，按问题修复。无训练恢复功能，不覆盖已完成 run。
 
-有效待验要求集中在 DEFERRED_VALIDATION.md；关键历史实测及最新 EC-256 证据见 CONSTRUCTION_REPORT.md。整理前的入口文档可由上述 Git 基线恢复，更早的完整历史见原始备份 ZIP。正式配置未被调整为 CPU 或缩减容量；实际依赖版本与驱动兼容性在目标设备确认后记录。
+有效待验要求集中在 DEFERRED_VALIDATION.md；关键历史实测及最新 EC-257 证据见 CONSTRUCTION_REPORT.md。整理前的入口文档可由上述 Git 基线恢复，更早的完整历史见原始备份 ZIP。正式配置未被调整为 CPU 或缩减容量；实际依赖版本与驱动兼容性在目标设备确认后记录。

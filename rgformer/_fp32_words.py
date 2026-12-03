@@ -194,10 +194,17 @@ def _round_fp32_radix(digits, unit_exponent, extra_sticky=None):
     An optional fractional remainder below the lowest limb contributes
     only a sticky bit (the rounding cut must be strictly above that unit).
     """
-    radix_bits = 30
-    count = digits.shape[-1]
     magnitude, negative = _radix_magnitude(digits)
-    positions = torch.arange(count, dtype=torch.int64, device=digits.device)
+    return _round_fp32_radix_magnitude(
+        magnitude, negative, unit_exponent, extra_sticky)
+
+
+def _round_fp32_radix_magnitude(magnitude, negative, unit_exponent,
+                               extra_sticky=None):
+    """Round a canonical magnitude with an explicit sign and sticky bit."""
+    radix_bits = 30
+    count = magnitude.shape[-1]
+    positions = torch.arange(count, dtype=torch.int64, device=magnitude.device)
 
     # Locate the leading bit with integer operations; converting a limb
     # to float would mislocate a value just below a power of two.
@@ -686,6 +693,19 @@ def _round_fp32_radix_divide(digits, denominator, unit_exponent):
     remainder becomes sticky, never an intermediate floating quotient.
     """
     magnitude, negative = _radix_magnitude(digits)
+    quotient, remainder, exponent = _divide_fp32_radix_magnitude(
+        magnitude, denominator)
+    return _round_fp32_radix_magnitude(
+        quotient, negative, unit_exponent + 150 - exponent,
+        extra_sticky=remainder != 0)
+
+
+def _divide_fp32_radix_magnitude(magnitude, denominator):
+    """Exact unsigned long division by a positive normal FP32 significand.
+
+    Return canonical quotient limbs, the integer remainder, and the
+    biased FP32 exponent separately. No floating-point quotient exists.
+    """
     bits = denominator.contiguous().view(torch.int32).to(torch.int64)
     exponent = (bits >> 23) & 255
     divisor = (bits & ((1 << 23) - 1)) | (1 << 23)
@@ -696,10 +716,29 @@ def _round_fp32_radix_divide(digits, denominator, unit_exponent):
         q = torch.div(dividend, divisor, rounding_mode="floor")
         remainder = dividend - q * divisor
         quotient[:, i] = q
-    rounded = _round_fp32_radix(quotient, unit_exponent + 150 - exponent,
-                                extra_sticky=remainder != 0)
-    return (rounded.view(torch.int32) |
-            (negative.to(torch.int32) << 31)).view(torch.float32)
+    return quotient, remainder, exponent
+
+
+def _round_fp32_radix_floor(digits, unit_exponent, fractional):
+    """Round a signed integer floor plus a fractional part in [0, 1).
+
+    ``fractional`` records whether that part is strictly positive.
+    The rounding cut must be above the integer unit. For a negative
+    nonintegral total, its magnitude floor is |floor| - 1, with a
+    nonzero fractional complement. Retain the negative sign even if
+    that magnitude floor is zero (negative rounded zero).
+    """
+    magnitude, negative = _radix_magnitude(digits)
+    borrow = negative & fractional
+    positions = torch.arange(magnitude.shape[-1], dtype=torch.int64,
+                             device=magnitude.device)
+    first = torch.where(magnitude != 0, positions, magnitude.shape[-1]
+                        ).amin(-1, keepdim=True)
+    magnitude = torch.where(
+        borrow[:, None] & (positions < first), (1 << 30) - 1,
+        magnitude - (borrow[:, None] & (positions == first)).to(torch.int64))
+    return _round_fp32_radix_magnitude(
+        magnitude, negative, unit_exponent, extra_sticky=fractional)
 
 
 @torch.no_grad()

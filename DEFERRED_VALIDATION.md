@@ -1,12 +1,12 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.256 / EC-256。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.257 / EC-257。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-输入 v4.1.243 曾完整执行 CPU `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；历史证据见 FINAL_PACKAGE_CHECK.txt。本版只实际执行直接相关回归，不将输入基线全量证据视为 v4.1.256 重跑。目标设备、真实数据、资源及下方待验要求不据此取消。
+输入 v4.1.243 曾完整执行 CPU `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；历史证据见 FINAL_PACKAGE_CHECK.txt。本版只实际执行直接相关回归，不将输入基线全量证据视为 v4.1.257 重跑。目标设备、真实数据、资源及下方待验要求不据此取消。
 
-最近一次生产整改 EC-256 为 Geometry EMA 稀疏竞争私有均值的精确 VJP 分区恢复。直接相关 CPU 42 项回归通过；目标设备、真实数据及未重跑全量回归均保持待验。
+最近一次生产整改 EC-257 为 Geometry EMA 竞争私有均值的精确商余复用。直接相关 CPU 43 项回归通过；目标设备、真实数据及未重跑全量回归均保持待验。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -2000,3 +2000,11 @@ EC-254 修复 EC-253 未覆盖的最终下溢舍入断点：正常局部 dlogit 
 实际 CPU 证据见 CONSTRUCTION_REPORT.md。目标设备重点核对稀疏/全支持、第二个次正规 p、零 p 的 q 支持分区、跨块原索引、两遍 token bank 复用及全支持成本。
 
 集中验证入口：`tests.observation_encoder.TestGeometryEMA.test_gate_feature_vjp_sparse_competing_mean`；`TestGeometryEMA` 全类及真实两板三步 checkpoint forward AD（同 EC-255）。
+
+## EC-257 · Geometry EMA 竞争私有均值的精确商余复用
+
+本轮只改变已选择有限源行的精确整数恢复实现，不改变候选覆盖或恢复此前已丢失的上游/下游精度。商余复用新增每竞争行一次读取真实存储 count 指数的 `.item()` 设备同步、每支持 key 一个余数标志及最终有符号 floor 的借位处理；短 token 行未必降低总开销，不能由 CPU 局部计时推断 GPU 或完整训练收益。目标 Windows/Python3.11/CUDA FP32/BF16、FTZ/次正规、整数除法、进位/借位、最终 RN-even/负零与共享除法入口设备一致性、实际候选率、同步、峰值显存/吞吐、默认容量/长序列继续累计待验。未重跑全量 test_core、完整 CLI/训练引擎和非 EMA 完整 Observation/SpatialAttention/Hierarchy；真实数据库学习、正常 EOS、真实 TensorBoard、第三方 PLY、完整 P5 及 EC-01 至 EC-256 原有效待验全部保留。
+
+实际 CPU 证据见 CONSTRUCTION_REPORT.md。目标设备集中核对存储 count 的不同指数、非二进制 count、正负分数余数与跨零借位、精确/非精确中点、真实模块共享/独立组与 checkpoint、原共享除法入口；记录候选行比例、设备同步和密集/稀疏支持下的真实资源成本，不用合成超大 count 替代实际长序列验证。
+
+集中验证入口：`tests.observation_encoder.TestGeometryEMA.test_gate_feature_vjp_mean_quotient_reuse`；`TestGeometryEMA` 全类及真实两板三步 checkpoint forward AD（同 EC-256）。

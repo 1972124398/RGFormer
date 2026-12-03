@@ -17,6 +17,7 @@ from ._fp32_words import (
     _accumulate_fp32_products, _carry_product_digits, _radix_magnitude,
     _round_scaled_fp32_radix, _unsigned_radix_product, _fp32_word_integer,
     _round_fp32_radix, _round_fp32_radix_divide,
+    _divide_fp32_radix_magnitude, _round_fp32_radix_floor,
 )
 
 
@@ -1007,15 +1008,17 @@ def _gate_feature_row_values(result, p, other_p, messages, logits,
     The desired lane is s*p_i*(P*D_i-W)/count + s*q_i*h_t + c_t*g_it.
     Use 54-limb D (2**-1043), 62-limb moments, and a common
     78-limb numerator (2**-1490). Each bank allows both int64-sized
-    reduction axes. Divide by the original stored count exactly once,
-    retaining the remainder for round-to-nearest-even.
+    reduction axes. Divide the token-constant mean once per supported
+    key by the stored count significand (EC-257). Its signed integer
+    floor and nonzero fractional remainder survive until the final
+    addition with the exactly aligned direct and fusion products.
 
     Only O(keys) signed banks survive a token block, never a persistent
     [keys,tokens,limbs] tensor. A second token pass recovers direct terms.
     When the private mean is structurally absent, use one direct-only
     pass without mean banks or long division (EC-255). In competing
     rows, allocate D/mean banks and divide only for stored nonzero p
-    (EC-256); all other keys share the second-pass direct token bank.
+    (EC-256/257); all other keys share the second-pass direct token bank.
     """
     b, group = row.unbind()
     prob, other = p[b, group], other_p[b, group]
@@ -1061,6 +1064,13 @@ def _gate_feature_row_values(result, p, other_p, messages, logits,
         fusion_keys = (~support & ~direct).nonzero(as_tuple=True)[0]
 
     divisor = valid[b, group].sum().clamp_min(1).float()
+    # The count is positive, normal and token-constant. Read the actual
+    # stored FP32 exponent once, rather than assuming that an integer
+    # token count above 2**24 is represented exactly.
+    count_exponent = (int(divisor.view(torch.int32).item()) >> 23) & 255
+    quotient_unit = -1490 + 150 - count_exponent
+    direct_limb, direct_shift = divmod(-1192 - quotient_unit, 30)
+    fusion_limb, fusion_shift = divmod(-298 - quotient_unit, 30)
     d = torch.zeros((nmean, 54), dtype=torch.int64, device=p.device)
     token_chunk = 128
 
@@ -1094,7 +1104,12 @@ def _gate_feature_row_values(result, p, other_p, messages, logits,
         _carry_product_digits(mass)
         _carry_product_digits(moment)
 
-    mean = d.new_empty((nmean, 78))
+    # EC-257: the private mean is independent of the output token.
+    # Divide its exact numerator once per supported key. In quotient
+    # units, the direct and fusion products are integers, so a signed
+    # floor plus a nonzero fractional flag suffices for final RN-even.
+    mean_floor = d.new_empty((nmean, 78))
+    mean_fractional = torch.empty(nmean, dtype=torch.bool, device=p.device)
     for k in range(0, nmean, 1024):
         end = min(k + 1024, nmean)
         n = end-k
@@ -1103,10 +1118,21 @@ def _gate_feature_row_values(result, p, other_p, messages, logits,
         residual = torch.where(negative[:, None], -residual, residual)
         residual.sub_(moment)
         weighted = _signed_bank_product(residual, prob_mean[k:end], width=6)
-        mean[k:end] = _signed_bank_product(weighted, s.expand(n))
+        mean = _signed_bank_product(weighted, s.expand(n))
+        magnitude, negative = _radix_magnitude(mean)
+        quotient, remainder, _ = _divide_fp32_radix_magnitude(
+            magnitude, divisor.expand(n))
+        fractional = remainder != 0
+        floor = torch.where(negative[:, None], -quotient, quotient)
+        # Truncation toward zero is insufficient for a negative mean.
+        # Keep a true floor and a nonnegative fractional part, so adding
+        # integer terms can cross zero without changing the remainder.
+        floor[:, 0].sub_((negative & fractional).to(torch.int64))
+        mean_floor[k:end] = floor
+        mean_fractional[k:end] = fractional
     del d
 
-    # Second pass: only mean-supported lanes need count division.
+    # Second pass: no per-token count multiplication or long division.
     # The remaining lanes reuse the SAME h*s token bank and the
     # EC-255 direct-only reconstruction, with no third token pass.
     for start in range(0, tokens.numel(), token_chunk):
@@ -1118,21 +1144,20 @@ def _gate_feature_row_values(result, p, other_p, messages, logits,
             end = min(k + kc, nmean)
             nk = end-k
             ix = mean_keys[k:end]
-            count = divisor.expand(nk*n)
             direct = _signed_bank_product(
                 h.repeat(nk, 1), other[ix].repeat_interleave(n), width=6)
-            direct = _signed_bank_product(direct, count, width=8)
-            fusion = mean.new_zeros((nk*n, 21))
+            fusion = mean_floor.new_zeros((nk*n, 21))
             _accumulate_fp32_products(
                 fusion, g[ix[:, None], t].reshape(-1, 1),
                 c[t].repeat(nk).reshape(-1, 1))
-            fusion = _signed_bank_product(fusion, count, width=8)
-            numerator = mean[k:end].repeat_interleave(n, dim=0)
-            # Direct: 2**-1341 -> 2**-1490 (149 bits).
-            numerator[:, 4:4+direct.shape[-1]].add_(direct << 29)
-            # Fusion: 2**-447 -> 2**-1490 (1043 bits).
-            numerator[:, 34:34+fusion.shape[-1]].add_(fusion << 23)
-            value = _round_fp32_radix_divide(numerator, count, -1490)
+            numerator = mean_floor[k:end].repeat_interleave(n, dim=0)
+            numerator[:, direct_limb:direct_limb+direct.shape[-1]].add_(
+                direct << direct_shift)
+            numerator[:, fusion_limb:fusion_limb+fusion.shape[-1]].add_(
+                fusion << fusion_shift)
+            value = _round_fp32_radix_floor(
+                numerator, quotient_unit,
+                mean_fractional[k:end].repeat_interleave(n))
             result[b, group, ix[:, None], t] = value.reshape(nk, n)
         if direct_keys is not None:
             _gate_feature_direct_block(result, b, group, other, g, c, t,
