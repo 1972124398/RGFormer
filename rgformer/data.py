@@ -734,6 +734,33 @@ def _cpu_selected_near_from_blocks(xyz, grid, rank, source_blocks, total,
     return _cpu_distinct_near_candidates(coordinates, count, budget)
 
 
+def _cpu_all_occupied_representatives(xyz, grid, rank, occupied, grid_resolution):
+    """Resolve exactly-capacity occupancy without a full XYZ permutation.
+
+    Every valid source record participates, so no draw or selection mask is
+    needed. Replay ascending source ranges directly, including duplicates
+    and every grid's complete population. The shared admission checks all
+    distances before deciding its budget. On rejection, the caller retains
+    the original whole-scan sort (never a truncated candidate population).
+    """
+    total = xyz.shape[0]
+    if not _cpu_near_admission_eligible(total, occupied.numel()):
+        return None
+
+    def source_blocks():
+        for lo in range(0, total, _CPU_SELECTED_NEAR_BLOCK_POINTS):
+            yield torch.arange(lo, min(lo + _CPU_SELECTED_NEAR_BLOCK_POINTS, total),
+                               dtype=torch.long, device=xyz.device)
+
+    near = _cpu_selected_near_from_blocks(
+        xyz, grid, rank, source_blocks, total, occupied, grid_resolution)
+    if near is None:
+        return None
+    candidates, counts = near
+    return _cpu_finish_near_candidates(
+        xyz, grid, rank, candidates, counts, occupied, grid_resolution)
+
+
 def _cpu_sort_selected_representatives(xyz, grid, rank, positions, lengths,
                                        grid_resolution, *, bounded=False):
     """Resolve complete candidate runs by the original stable geometry path.
@@ -926,8 +953,20 @@ def _cpu_select_sparse_over_capacity(xyz, grid, rank, capacity, grid_resolution,
         np.int64, copy=False))
     offsets = _cpu_sorted_grid_offsets(grid, rank_order, rank)
     group_count = offsets.numel()
-    if group_count <= capacity:
+    if group_count < capacity:
+        # A random fill needs the original complete grid/XYZ ordering.
         return None
+    if group_count == capacity:
+        if (n < _CPU_SPARSE_SELECTED_SCAN_MIN_POINTS
+                or not _cpu_near_admission_eligible(n, capacity)):
+            return None
+        occupied = rank[rank_order[offsets]]
+        # All ranks are selected. Source-order replay is sufficient and
+        # permits releasing the sparse discovery permutation and offsets
+        # before the full-population geometry passes.
+        del rank_order, offsets
+        return _cpu_all_occupied_representatives(
+            xyz, grid, rank, occupied, grid_resolution)
 
     g = torch.Generator(device=xyz.device).manual_seed(seed)
     selected = torch.randperm(group_count, generator=g,
@@ -1026,14 +1065,16 @@ def _cpu_select_over_capacity(xyz, grid, rank, capacity, grid_resolution, seed):
     """Select occupied ranks before XYZ sorting; return source-local rows.
 
     `rank` is the exact nonnegative mixed-radix lexicographic grid key.
-    When occupied grids exceed capacity, the uniform grid draw is
-    independent of within-grid order and distances. The sorted selected
-    ranks therefore identify exactly the same complete point runs as
+    When occupied grids equal capacity, every representative is needed
+    but no draw or random fill is required. When they exceed capacity,
+    the uniform grid draw is independent of within-grid order and
+    distances. The sorted selected ranks identify exactly the same runs as
     the original full lexicographic sort. Sort only those records,
     including their stable source-order ties, then use the existing
     representative kernel. No point is removed from a selected grid.
 
-    Return None if full sorting is required or more economical. A
+    Return None if full sorting is required or more economical, including
+    when there are too few occupied grids and a random fill is required. A
     discarded trial draw uses a local generator, so the caller's
     original sampling path and all external RNG states are unaffected.
     """
@@ -1047,8 +1088,16 @@ def _cpu_select_over_capacity(xyz, grid, rank, capacity, grid_resolution, seed):
             xyz, grid, rank, capacity, grid_resolution, seed)
     counts = np.bincount(rank_np)
     occupied = np.flatnonzero(counts)
-    if len(occupied) <= capacity:
+    if len(occupied) < capacity:
+        # The fill population is defined by the complete stable order.
         return None
+    if len(occupied) == capacity:
+        if (n < _CPU_DENSE_SELECTED_SCAN_MIN_POINTS
+                or not _cpu_near_admission_eligible(n, capacity)):
+            return None
+        del counts
+        return _cpu_all_occupied_representatives(
+            xyz, grid, rank, torch.from_numpy(occupied), grid_resolution)
 
     g = torch.Generator(device=xyz.device).manual_seed(seed)
     drawn = torch.randperm(len(occupied), generator=g,

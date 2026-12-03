@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.285 / EC-285。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-284 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.286 / EC-286。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-285 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
 
 ## P0 · 数据与基础接口
 
@@ -1085,4 +1085,21 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项实�
 - `tests.foundation_data.TestSampling.test_cpu_sparse_occupancy_selected_runs_and_source_ties`
 - `tests.foundation_data.TestSampling.test_cpu_sparse_streamed_admission_and_full_sort_fallback`
 - `tests.foundation_data.TestSampling.test_cpu_skewed_occupancy_near_replay_default_capacity`
+- `tests.foundation_data.TestSampling.test_cpu_sparse_random_fill_default_large_scan`
+
+## EC-286 · 大规模 CPU 空间均衡采样的等容量完整网格有界准入
+
+- [x] 等容量密集与宽稀疏网格完整源序重放；无随机抽取/补点；原有限性、精确准入、稳定代表、源身份和预算拒绝保持。
+- [x] 新增3项专项，10项直接相关 CPU 功能测试全部通过；两种400000点默认容量人工扫描前后输出字节一致，短计时中位0.1135s/0.0493s与0.1675s/0.1146s。
+- [ ] 目标环境、真实等容量占用分布、候选/拒绝成本、峰值 RSS、多 worker 吞吐、完整 P5 集中待验；保留原有效待验。
+
+- `tests.foundation_data.TestSampling.test_cpu_exact_capacity_near_replay_default_capacity`
+- `tests.foundation_data.TestSampling.test_cpu_exact_capacity_rejection_and_random_fill`
+- `tests.foundation_data.TestSampling.test_cpu_exact_capacity_replay_checks_late_nonfinite`
+- `tests.foundation_data.TestSampling.test_cpu_skewed_occupancy_near_replay_default_capacity`
+- `tests.foundation_data.TestSampling.test_cpu_skewed_occupancy_replay_rejection_preserves_full_fallback`
+- `tests.foundation_data.TestSampling.test_cpu_sparse_occupancy_singletons_and_fallbacks`
+- `tests.foundation_data.TestSampling.test_cpu_dense_streamed_admission_and_full_sort_fallback`
+- `tests.foundation_data.TestSampling.test_cpu_sparse_streamed_admission_and_full_sort_fallback`
+- `tests.foundation_data.TestSampling.test_cpu_packed_wide_rank_sampling_default_capacity`
 - `tests.foundation_data.TestSampling.test_cpu_sparse_random_fill_default_large_scan`

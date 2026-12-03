@@ -2150,6 +2150,139 @@ class TestSampling(unittest.TestCase):
                 self.assertIsNone(data._cpu_distinct_near_candidates(
                     near_blocks, 140, budget - 1))
 
+    def test_cpu_exact_capacity_near_replay_default_capacity(self):
+        # No grid draw and no fill: every occupied grid contributes one
+        # representative. Both dense and wide sparse discovery must avoid
+        # the whole-cloud XYZ sort when the complete near set fits.
+        cap, seed, n = 8192, 28602, 400000
+        for res in (32, 4096):
+            with self.subTest(res=res):
+                ids = torch.arange(cap)
+                keys = (torch.stack((ids//1024-4, (ids//32)%32-16, ids%32-16), -1)
+                        if res == 32 else
+                        torch.stack(((ids//100-41)*17, (ids%100)*37-1850,
+                                     ids*43%4000-2000), -1))
+                g = torch.Generator().manual_seed(28601)
+                centers = (keys.float()+.5)*2/res
+                cloud = torch.cat((centers, centers[torch.randint(
+                    0, cap, (n-cap,), generator=g)] +
+                    (torch.rand((n-cap, 3), generator=g)-.5)/res))
+                # A pair of equal-distance near coordinates with repeated
+                # identities in one grid; remove its exact-center record.
+                heavy = cap//2
+                shift = torch.tensor([.125, 0., 0.])/res
+                members = (data._sampling_grid(cloud, res) == keys[heavy]).all(-1)
+                rows = members.nonzero().flatten()
+                cloud[rows] = centers[heavy]+shift
+                cloud[rows[1::2]] = centers[heavy]-shift
+                cloud = cloud[torch.randperm(n, generator=g)]
+                rank = data._cpu_grid_rank(data._sampling_grid(cloud, res))
+                self.assertEqual(torch.unique(rank).numel(), cap)
+                self.assertEqual(int(rank.max()) >= data._CPU_GRID_OCCUPANCY_MAX_CELLS,
+                                 res != 32)
+                before = torch.get_rng_state().clone()
+                with patch.object(data, "_cpu_all_occupied_representatives",
+                                  return_value=None):
+                    expected = data.spatial_sample(cloud, cap, res, seed)
+                with patch.object(data, "_stable_point_order",
+                                  side_effect=AssertionError("whole-scan XYZ sort")), \
+                     patch.object(data, "_cpu_materialize_selected_blocks",
+                                  side_effect=AssertionError("full selected bank")), \
+                     patch.object(data, "_cpu_expand_selected_runs",
+                                  side_effect=AssertionError("full selected runs")), \
+                     patch.object(torch, "randperm",
+                                  side_effect=AssertionError("unnecessary draw")), \
+                     patch.object(data, "_cpu_all_occupied_representatives",
+                                  wraps=data._cpu_all_occupied_representatives) as exact, \
+                     patch.object(data, "_cpu_selected_near_from_blocks",
+                                  wraps=data._cpu_selected_near_from_blocks) as near:
+                    actual = data.spatial_sample(cloud, cap, res, seed)
+                exact.assert_called_once()
+                near.assert_called_once()
+                self.assertEqual(near.call_args.args[4], n)
+                self.assertEqual(near.call_args.args[5].numel(), cap)
+                self.assertTrue(torch.equal(actual.indices, expected.indices))
+                self.assertTrue(torch.equal(actual.points.view(torch.int32),
+                                            expected.points.view(torch.int32)))
+                self.assertTrue(torch.equal(actual.mask, expected.mask))
+                self.assertTrue(actual.mask.all())
+                winner = (cloud == centers[heavy]-shift).all(-1).nonzero().flatten()[0]
+                self.assertEqual(int(actual.indices[heavy]), int(winner))
+                self.assertTrue(torch.equal(before, torch.get_rng_state()))
+
+    def test_cpu_exact_capacity_rejection_and_random_fill(self):
+        # An intentionally small threshold exposes the same path with
+        # independent binary-fraction reference values, genuine distinct
+        # equidistant candidates, masked invalid rows and wide rank keys.
+        from itertools import permutations, product
+        offsets = torch.tensor([[a*s,b*t,c*u]
+                                for a,b,c in permutations((1,2,3))
+                                for s,t,u in product((-1,1), repeat=3)],
+                               dtype=torch.float32)
+        cap, seed = 2, 28603
+        before = torch.get_rng_state().clone()
+        for res, stride in ((32, 1), (4096, 2047)):
+            with self.subTest(res=res):
+                keys = torch.tensor([[-stride,-stride,-stride],
+                                     [stride,stride,stride]])
+                centers = (keys.float()+.5)*2/res
+                cloud = torch.cat((centers[:1]+offsets/(8*res),
+                                   centers[1:].repeat(8,1)))
+                cloud = cloud[torch.randperm(len(cloud), generator=
+                              torch.Generator().manual_seed(seed))]
+                cloud = torch.cat((cloud[:5], torch.full((1,3), float("nan")),
+                                   cloud[5:])).T.contiguous().T
+                mask = torch.ones(len(cloud), dtype=torch.bool)
+                mask[5] = False
+                valid = mask.nonzero().flatten()
+                with patch.object(data, "_CPU_GRID_RANK_MIN_POINTS", 1), \
+                     patch.object(data, "_CPU_SPARSE_OCCUPANCY_MIN_POINTS", 1), \
+                     patch.object(data, "_CPU_SPARSE_SELECTED_SCAN_MIN_POINTS", 1), \
+                     patch.object(data, "_CPU_DENSE_SELECTED_SCAN_MIN_POINTS", 1), \
+                     patch.object(data, "_CPU_SELECTED_NEAR_BLOCK_POINTS", 7), \
+                     patch.object(data, "_CPU_PACKED_ORDER_MIN_POINTS", 1), \
+                     patch.object(data, "_cpu_materialize_selected_blocks",
+                                  side_effect=AssertionError("full selected bank")), \
+                     patch.object(data, "_cpu_expand_selected_runs",
+                                  side_effect=AssertionError("full selected runs")):
+                    for capacity, threshold, calls in ((cap,1,1), (cap,57,0), (cap+1,1,0)):
+                        expected = valid[self.reference(cloud[valid].numpy(),
+                                                        capacity, res, seed)]
+                        with patch.object(data, "_CPU_SELECTED_NEAR_MIN_POINTS", threshold), \
+                             patch.object(data, "_cpu_selected_near_from_blocks",
+                                          wraps=data._cpu_selected_near_from_blocks) as near, \
+                             patch.object(data, "_stable_point_order",
+                                          wraps=data._stable_point_order) as full:
+                            actual = data.spatial_sample(cloud, capacity, res, seed, mask)
+                        self.assertEqual(near.call_count, calls)
+                        full.assert_called_once()
+                        self.assertEqual(full.call_args.args[0].shape[0], len(valid))
+                        self.assertTrue(torch.equal(actual.indices, expected))
+                        self.assertTrue(torch.equal(actual.points.view(torch.int32),
+                                                    cloud[expected].view(torch.int32)))
+                        self.assertTrue(actual.mask.all())
+        self.assertTrue(torch.equal(before, torch.get_rng_state()))
+
+    def test_cpu_exact_capacity_replay_checks_late_nonfinite(self):
+        # Internal inconsistent grid injection, not valid public input.
+        # A late overflow in any occupied grid must be detected before
+        # duplicate recovery or budget rejection can return a result.
+        xyz = torch.zeros((48,3))
+        grid = torch.zeros((48,3), dtype=torch.long)
+        xyz[-1, 0] = torch.finfo(torch.float32).max
+        for stride in (1, 1 << 33):
+            with self.subTest(stride=stride):
+                rank = torch.arange(len(xyz)) % 2 * stride
+                with patch.object(data, "_CPU_SPARSE_OCCUPANCY_MIN_POINTS", 1), \
+                     patch.object(data, "_CPU_SPARSE_SELECTED_SCAN_MIN_POINTS", 1), \
+                     patch.object(data, "_CPU_DENSE_SELECTED_SCAN_MIN_POINTS", 1), \
+                     patch.object(data, "_CPU_SELECTED_NEAR_MIN_POINTS", 1), \
+                     patch.object(data, "_CPU_SELECTED_NEAR_BLOCK_POINTS", 7), \
+                     patch.object(data, "_cpu_finish_near_candidates",
+                                  side_effect=AssertionError("partial result")):
+                    with self.assertRaisesRegex(data.DataError, "non-finite distance"):
+                        data._cpu_select_over_capacity(xyz, grid, rank, 2, 32, 28604)
+
     def test_cpu_skewed_occupancy_near_replay_default_capacity(self):
         # A selected giant grid holds almost the whole input, but only
         # two distinct near families compete. Both density gates used to

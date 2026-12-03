@@ -1,12 +1,12 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.285 / EC-285。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.286 / EC-286。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-输入 v4.1.243 曾完整执行 CPU `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；历史证据见 FINAL_PACKAGE_CHECK.txt。本版实际执行直接相关10项 CPU 回归；未重跑完整数据模块、`test_core` 全量及真实整网 CLI，不将历史 v4.1.243 全量证据或 EC-283 的68项数据模块证据视为 v4.1.285 重跑。目标设备、真实数据、资源及下方待验要求不据此取消。
+输入 v4.1.243 曾完整执行 CPU `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；历史证据见 FINAL_PACKAGE_CHECK.txt。本版实际执行直接相关10项 CPU 回归；未重跑完整数据模块、`test_core` 全量及真实整网 CLI，不将历史 v4.1.243 全量证据或 EC-283 的68项数据模块证据视为 v4.1.286 重跑。目标设备、真实数据、资源及下方待验要求不据此取消。
 
-最近一次生产整改 EC-285 为大规模 CPU 空间均衡采样的宽 int64 网格无损排序。直接相关10项 CPU 功能测试通过；目标设备、真实数据、完整数据模块及跨模块全量回归仍保持待验。
+最近一次生产优化 EC-286 为大规模 CPU 空间均衡采样的等容量完整网格有界准入。直接相关10项 CPU 功能测试通过；目标设备、真实数据、完整数据模块及跨模块全量回归仍保持待验。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -2441,3 +2441,28 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu（CUDA 不可用），Geometry EMA �
 - `python -m unittest -v test_core`
 
 目标设备统一验证宽 rank 完整排序及紧凑入选、准入拒绝、次正规回退、原补点身份、实际峰值 RSS 与真实供数；不要求用户本轮分散验证。
+
+## EC-286 · 大规模 CPU 空间均衡采样的等容量完整网格有界准入
+
+**本轮生产优化：大规模 CPU 空间均衡采样的等容量完整网格有界准入。** 依据 DESIGN §2.3、§8.2，接续 EC-275–285。原密集与稀疏占用发现对占用网格数恰等于输出容量的情况直接返回完整 XYZ 排序；实际上该边界每格恰选一个代表，无随机网格抽取、无随机补点。新增 `_cpu_all_occupied_representatives`，按升序有效源索引分块重放全部网格的完整记录，复用原完整有限距离检查、每格 FP32 全局最小值、保守近候选带、普通/单族/多族精确准入和竞争组补偿距离精化。密集入口释放占用计数表后直接重放，稀疏入口提取准确有序 int64 占用 rank 后释放完整 rank 排列与 run 起点再按原源序重放；不创建全长选中掩码或完整选中源 bank。准入成功按原网格顺序返回真实代表源索引，不调用全扫描 XYZ 排序；未达到原门槛、不同近候选超预算、占用不足需要随机补点时继续原完整排序路径。占用超过容量、EC-285 窄/宽 rank 无损排序、CUDA、mask/padding、真实重复身份、原随机序列、正式结构、容量、配置、训练公式、数据契约、依赖与权重 schema 均不变。
+
+**实测：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5；无 CUDA，OMP/MKL/OpenBLAS=2。输入 EC-285 在两个400000点、恰8192占用格、输出容量8192的人工归一化扫描中各调用一次完整 XYZ 排序、零次近候选准入；EC-286 各零次完整 XYZ 排序、一次准入。分辨率32（密集，最大 rank 8191）和4096（稀疏，最大 rank 20194780213），同进程使用输入 Git 中真实旧选择器和新选择器交替运行（一次预热、三次计时），旧/新 CPU 中位采样时间分别0.1135s/0.0493s、0.1675s/0.1146s；各次 indices/points/mask 拼接字节 SHA256 在同一场景内完全相同，密集 `3125798afb0bfa8335d727a423858dda5a75d7e02b4ffac7f3f320299a5abc4a`，稀疏 `3a03fef23d0c92bb6f30de4edbb4f7b549868a4250de585558281efc277fd37a`。新增3项专项及7项相关既有测试共10项最终全部通过（1.554s，0失败/错误/跳过，退出0）。覆盖真实默认容量、原等距字典序与重复源身份、无 randperm、不同近候选过密完整回退、低于门槛跳过、占用不足原随机补点、宽 rank、非连续输入、mask 与迟发非有限距离。测试编写时一次反斜线转义错误导致测试模块无法解析，修正后最终回归全过；生产代码不受影响。
+
+**剩余边界：** 本轮自主选择仅对占用网格数恰等于容量、有效点规模符合原流式准入门槛时启用，复用原262144条门槛、65536条源块及四分之一候选预算，均非模型或数据容量限制。稀疏发现仍需原全长 rank 排列和占用 run 元数据；两条路径仍持有原 XYZ/grid/rank、候选及精化工作区。准入拒绝可能增加原全排序前的扫描成本；所述人工短计时不代表真实分布、峰值 RSS 或端到端供数吞吐，不宣称普遍加速或整体固定内存。目标 Windows/Python3.11/PyTorch/NumPy、FTZ/DAZ、真实等容量占用出现频率、候选分布、拒绝成本、多 worker 冷热缓存、峰值 RSS、默认容量及 P5 集中待验。本轮未重跑完整 `tests.foundation_data`、`test_core`、真实整网 CLI/训练、CUDA/BF16、TensorBoard、第三方 PLY 或真实数据库学习；EC-01 至 EC-285 全部有效待验继续保留。
+
+统一专项入口：
+
+- `tests.foundation_data.TestSampling.test_cpu_exact_capacity_near_replay_default_capacity`
+- `tests.foundation_data.TestSampling.test_cpu_exact_capacity_rejection_and_random_fill`
+- `tests.foundation_data.TestSampling.test_cpu_exact_capacity_replay_checks_late_nonfinite`
+- `tests.foundation_data.TestSampling.test_cpu_skewed_occupancy_near_replay_default_capacity`
+- `tests.foundation_data.TestSampling.test_cpu_skewed_occupancy_replay_rejection_preserves_full_fallback`
+- `tests.foundation_data.TestSampling.test_cpu_sparse_occupancy_singletons_and_fallbacks`
+- `tests.foundation_data.TestSampling.test_cpu_dense_streamed_admission_and_full_sort_fallback`
+- `tests.foundation_data.TestSampling.test_cpu_sparse_streamed_admission_and_full_sort_fallback`
+- `tests.foundation_data.TestSampling.test_cpu_packed_wide_rank_sampling_default_capacity`
+- `tests.foundation_data.TestSampling.test_cpu_sparse_random_fill_default_large_scan`
+- `python -m unittest -v tests.foundation_data`
+- `python -m unittest -v test_core`
+
+目标设备核对等容量出现频率、全部网格完整准入和不同坐标竞争、拒绝及补点、实际内存和供数；无需本轮分散验证。
