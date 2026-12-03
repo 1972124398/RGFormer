@@ -1,3 +1,36 @@
+# RGFormer 施工证据 · v4.1.318 / EC-318
+
+## EC-318：几何 JSON 多区间精确 ID 去重
+
+当前基线：v4.1.318 / EC-318；输入 v4.1.317 / `4b4b7208d61b79ac72158efe42e6cf26fe49e25b`（ZIP SHA256 `6d8007e2834328b6aeb227ebd6b7566ef40eeb2785ee37a7bf988686debef5c0`）；下一次有效生产修复为 EC-319。
+
+**本轮生产优化：几何 JSON 多区间精确 ID 去重。** DATA_SPEC §3.1–3.2 规定参考板件无序、可选整数 ID 在模型内唯一。EC-313 单锚定区间对其他连续 ID 段仍逐个持有稀疏集合记录。EC-318 保留首段区间快速路径，按需将相邻的非锚定 ID 合并为最多16个附加闭区间；后续连接多个区间或稀疏记录时精确吸收，孤立 ID 和预算外碎片继续使用精确集合。无 ID 位宽或板数新限制、不排序、不重编号、不引入概率判重。完整 JSON、精简 FP64 评价及直接 FP32 训练共享同一实现，EC-317 失效银行早释放、严格校验、板件顺序、目标数值、网络、训练/评价数学及配置保持。
+
+**实测与验证状态：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5。合成生产 ID 去重器输入共101,000个不同 ID（0…999、100000…149999、-1…-50000），原新额外稀疏记录 50,000→0；tracemalloc 跟踪峰值 3,697,640→496 字节，结束存量 3,697,488→224 字节；单次带跟踪耗时 0.115→0.272s。重复首尾及内部 ID 均拒绝。该测量仅覆盖 ID 去重器，非完整 JSON 读取、实际 RSS、训练吞吐或学习收益；不宣称提速。 最终直接相关 CPU 功能回归65项，64通过、1环境跳过、0失败/错误，23.909s，退出码0；含两项新增专项、既有严格数据读取、SQLite/spawn Dataset、独立 JSON 评价及固定评价。初次严格数据回归发现禁用附加区间预算时仍允许首段附加区间，已修复并纳入最终通过的回归。非项目 spreadsheet runtime 启动预热告警未影响退出。未重跑完整 test_core 或训练 CLI。
+
+**剩余边界：** 附加区间预算为内部实现策略，不是输入限制；大量完全碎片化的 ID 或超出16段预算的非相邻记录仍可能需要线性稀疏存储，稀疏集合部分吸收后可能保留历史容量，直至全部吸收才释放；区间检查和合并有额外 CPU 开销。未改变完整参数银行、JSON 解码、尾部元数据或其他阶段的内存开销，不保证固定总内存、实际 RSS 下降或速度提升。目标 Windows/Python3.11/PyTorch2.10.0 cu128、CUDA BF16、真实多 worker 供数/RSS、真实数据库学习、TensorBoard/第三方 PLY、完整 test_core 与 P5 统一待验；保留 EC-01 至 EC-317 全部有效待验。
+
+### 施工依据与生产实现
+
+- 复现原 EC-313 生产 `_GeometryPatchIds` 对与首区间不相邻的 50,000 个连续编号逐个持有集合记录；参考板件无序且 ID 可选，不能要求编号从零开始或只有单一连续段。
+- `rgformer/data.py` 保留原首区间，使用惰性附加区间表；只有确有相邻的稀疏编号才申请额外区间槽。固定最多16个附加区间是自主选定的内部资源预算，孤立记录不占槽，超预算精确回退。桥接吸收已记录区间和稀疏编号，释放完全吸收的容器。普通连续单区间快路径保留；只有一个附加区间且无稀疏记录时避免不必要的合并扫描。
+- 三条已有生产读取路径共用同一去重器；不改变 JSON 语法、原始整数、FP64 参数、FP32 训练位模式、元数据、板件顺序、EC-317 转换错误优先级或任何训练网络/配置。
+- 两项新增专项覆盖跨 100/160 位正负整数的升降序分离区间、端点/内部重复、区间槽饱和、桥接释放、预算为0/1/3/16的集合差分，以及真实跨块完整/精简/训练读取和逐字段位模式；完整读取保留缺省 ID 与原板件顺序。初次新增测试定位预算为0时的准入遗漏，已修正。
+- 合成实测在独立 Python 进程、依赖预加载后仅跟踪生产 ID 去重器的加入操作；输入顺序与原实现一致，测量结束检查各段重复。不是完整 JSON 读取、RSS 或真实 worker/训练性能测量。带 tracemalloc 的单次耗时增加，不承诺提速。
+
+### 专项入口
+
+- `tests.foundation_data.TestStrictData.test_geometry_patch_ids_disjoint_runs_and_bounded_fallback`
+- `tests.foundation_data.TestStrictData.test_geometry_json_disjoint_runs_keep_order_and_duplicate_rejection`
+- `python -m unittest -q tests.foundation_data.TestStrictData tests.foundation_data.TestSnapshot tests.geometry_metrics.TestIndependentGeometryCLI tests.fixed_evaluation`
+- `python -m unittest -v test_core`（统一待验）
+
+### 交付
+
+版本同步至 4.1.318；保留完整源码、正式规范、配置、样例、既有测试及本地 Git 历史。下一次有效生产修复 EC-319。
+
+---
+
 # RGFormer 施工证据 · v4.1.317 / EC-317
 
 ## EC-317：训练参考 FP32 分块验证与无效银行早释放

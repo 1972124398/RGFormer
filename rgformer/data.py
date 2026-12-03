@@ -2479,22 +2479,73 @@ def _validate_geometry_metadata(doc, reference):
                 raise DataError(f"invalid {key}")
 
 
-class _GeometryPatchIds:
-    """Exact per-document uniqueness, compact for consecutive patch IDs.
+_GEOMETRY_ID_EXTRA_RANGES = 16
 
-    A closed integer interval represents every ID between its endpoints;
-    IDs outside it are kept individually. The interval is anchored at the
-    first explicit ID, not at a particular patch position or sign. A new
-    adjacent ID extends the interval and absorbs any now-adjacent sparse
-    IDs. This is only a validation representation: it never changes the
-    input IDs, patch order, optional-ID semantics or integer range.
+
+class _GeometryPatchIds:
+    """Exact per-document uniqueness for ordered and unordered patch IDs.
+
+    The first explicit ID anchors a closed interval (the common sequential
+    fast path). Up to a fixed number of additional closed intervals compress
+    disjoint consecutive runs. Isolated IDs and excess fragmented runs use
+    an exact sparse set; no input ID or plate-count limit is imposed.
+    All stored intervals and sparse IDs are mutually disjoint, with no
+    sparse ID or other interval immediately adjacent to an interval.
     """
 
-    __slots__ = ("_low", "_high", "_sparse")
+    __slots__ = ("_low", "_high", "_sparse", "_ranges")
 
     def __init__(self):
         self._low = self._high = None
         self._sparse = None
+        self._ranges = None
+
+    def _merge_run(self, low, high, *, primary):
+        """Expand an inserted/extended interval, consuming adjacent records.
+
+        The caller has removed a secondary interval being extended. Each
+        sparse removal or secondary merge consumes an existing ID/run; the
+        bounded interval list never requires a scan of the whole sparse set.
+        """
+        sparse = self._sparse
+        ranges = self._ranges
+        while True:
+            if sparse is not None:
+                while low - 1 in sparse:
+                    low -= 1
+                    sparse.remove(low)
+                while high + 1 in sparse:
+                    high += 1
+                    sparse.remove(high)
+
+            if not primary and low <= self._high + 1 and high >= self._low - 1:
+                low = min(low, self._low)
+                high = max(high, self._high)
+                primary = True
+                # A merge can expose another boundary.
+                continue
+
+            if ranges:
+                for i, (other_low, other_high) in enumerate(ranges):
+                    if low <= other_high + 1 and high >= other_low - 1:
+                        low = min(low, other_low)
+                        high = max(high, other_high)
+                        ranges.pop(i)
+                        break
+                else:
+                    break
+            else:
+                break
+
+        if sparse is not None and not sparse:
+            self._sparse = None
+        if primary:
+            self._low, self._high = low, high
+        else:
+            if ranges is None:
+                ranges = []
+            ranges.append((low, high))
+        self._ranges = ranges or None
 
     def add(self, value):
         """Return True for a new validated integer, False for a duplicate."""
@@ -2505,32 +2556,53 @@ class _GeometryPatchIds:
         if low <= value <= high:
             return False
 
-        sparse = self._sparse
+        sparse, ranges = self._sparse, self._ranges
         if value == high + 1:
-            high = value
-            if sparse is not None:
-                while high + 1 in sparse:
-                    high += 1
-                    sparse.remove(high)
-                if not sparse:
-                    self._sparse = None
-            self._high = high
-        elif value == low - 1:
-            low = value
-            if sparse is not None:
-                while low - 1 in sparse:
-                    low -= 1
-                    sparse.remove(low)
-                if not sparse:
-                    self._sparse = None
-            self._low = low
-        else:
-            if sparse is None:
-                self._sparse = {value}
-            elif value in sparse:
-                return False
+            if sparse is None and (ranges is None or
+                    (len(ranges) == 1 and ranges[0][0] != value + 1)):
+                self._high = value
             else:
-                sparse.add(value)
+                self._merge_run(low, value, primary=True)
+            return True
+        if value == low - 1:
+            if sparse is None and (ranges is None or
+                    (len(ranges) == 1 and ranges[0][1] != value - 1)):
+                self._low = value
+            else:
+                self._merge_run(value, high, primary=True)
+            return True
+
+        # Outside the primary interval: first reject exact duplicates in
+        # both representations before admitting a new value or run.
+        if sparse is not None and value in sparse:
+            return False
+        if ranges:
+            for i, (other_low, other_high) in enumerate(ranges):
+                if other_low <= value <= other_high:
+                    return False
+                if value == other_low - 1 or value == other_high + 1:
+                    new_low = value if value < other_low else other_low
+                    new_high = value if value > other_high else other_high
+                    if sparse is None and len(ranges) == 1:
+                        # Primary adjacency was handled above; there are
+                        # no other records to absorb in this common case.
+                        ranges[i] = (new_low, new_high)
+                    else:
+                        ranges.pop(i)
+                        self._merge_run(new_low, new_high, primary=False)
+                    return True
+
+        # Only consecutive IDs earn a secondary interval slot. Isolated IDs
+        # do not consume the fixed interval budget. When it is exhausted the
+        # sparse set remains authoritative, including for long fragmented runs.
+        if (sparse is not None
+                and len(ranges or ()) < _GEOMETRY_ID_EXTRA_RANGES
+                and (value - 1 in sparse or value + 1 in sparse)):
+            self._merge_run(value, value, primary=False)
+        elif sparse is None:
+            self._sparse = {value}
+        else:
+            sparse.add(value)
         return True
 
 

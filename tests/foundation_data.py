@@ -545,6 +545,99 @@ class TestStrictData(unittest.TestCase):
         self.assertIsNone(ids._sparse)
         self.assertFalse(ids.add(1024))
 
+    def test_geometry_patch_ids_disjoint_runs_and_bounded_fallback(self):
+        # Widely separated, ascending and descending runs must be stored as
+        # endpoints, not one Python integer per plate. Arbitrary-size signed
+        # IDs are never truncated, and isolated IDs do not consume run slots.
+        big = 1 << 160
+        ids = data._GeometryPatchIds()
+        sequences = [range(1000), range(big, big+6000),
+                     range(-big, -big-6000, -1), range(10001, 16001)]
+        for sequence in sequences:
+            for value in sequence:
+                self.assertTrue(ids.add(value))
+            for value in (sequence[0], sequence[len(sequence)//2], sequence[-1]):
+                self.assertFalse(ids.add(value))
+        self.assertEqual((ids._low, ids._high), (0, 999))
+        self.assertEqual(set(ids._ranges), {(big, big+5999),
+                                            (-big-5999, -big), (10001, 16000)})
+        self.assertIsNone(ids._sparse)
+        # Fill the bounded run bank; a third distant run must stay exact in
+        # the sparse fallback. Later bridges consume both representations
+        # and free the run slot and the now empty sparse table.
+        with patch.object(data, "_GEOMETRY_ID_EXTRA_RANGES", 2):
+            ids = data._GeometryPatchIds()
+            seen = set()
+            def add(value):
+                self.assertEqual(ids.add(value), value not in seen)
+                seen.add(value)
+                if ids._ranges is not None:
+                    self.assertLessEqual(len(ids._ranges), 2)
+            for value in (0, 1, 5, 6, 10, 11, 15, 16, 17, 18,
+                          5, 11, 17, 4, 3, 2, 9, 8, 7, 14, 13, 12):
+                add(value)
+            self.assertEqual((ids._low, ids._high), (0, 18))
+            self.assertIsNone(ids._ranges)
+            self.assertIsNone(ids._sparse)
+            for value in range(19):
+                add(value)
+
+        # Differential check against a plain set for interleaved gaps,
+        # duplicate insertions, huge signed IDs and persistent fallback.
+        rng = random.Random(318)
+        for budget in (0, 1, 3, data._GEOMETRY_ID_EXTRA_RANGES):
+            with self.subTest(budget=budget), patch.object(data, "_GEOMETRY_ID_EXTRA_RANGES", budget):
+                values = [base + j for base in (-big, -2000, 0, 2000, big)
+                          for j in range(300)]
+                rng.shuffle(values)
+                sequence = values + rng.choices(values, k=1200)
+                ids, seen = data._GeometryPatchIds(), set()
+                for value in sequence:
+                    self.assertEqual(ids.add(value), value not in seen)
+                    seen.add(value)
+                intervals = [(ids._low, ids._high), *(ids._ranges or ())]
+                stored = set(ids._sparse or ())
+                for lo, hi in intervals:
+                    self.assertTrue(stored.isdisjoint(range(lo, hi+1)))
+                    stored.update(range(lo, hi+1))
+                self.assertEqual(stored, seen)
+                self.assertLessEqual(len(ids._ranges or ()), budget)
+
+    def test_geometry_json_disjoint_runs_keep_order_and_duplicate_rejection(self):
+        base = json.loads((DB.parent/"references/sample_001.json").read_text())
+        template = base["patches"][0]
+        # A production-size block boundary falls inside the second run.
+        wide = 1 << 100
+        sequence = [*range(17), *range(wide, wide+620),
+                    *range(-wide, -wide-530, -1), None, 1000000]
+        patches = []
+        for i, value in enumerate(sequence):
+            item = dict(template, center=[i / 137, -0.0, -i / 173])
+            item.pop("patch_id", None)
+            if value is not None:
+                item["patch_id"] = value
+            patches.append(item)
+        base["patches"] = patches
+        path = self.write(json.dumps(base), ".json")
+        full = data.read_geometry_json(path)
+        compact = data.read_geometry_json(path, retain_patches=False)
+        training = data._read_training_geometry(path)
+        self.assertEqual([p.get("patch_id") for p in full.document["patches"]], sequence)
+        for key, array in full.parameters.items():
+            self.assertEqual(compact.parameters[key].tobytes(), array.tobytes())
+            self.assertEqual(training[key].numpy().tobytes(), array.astype(np.float32).tobytes())
+        # Reject an interior repeat from every representation after the
+        # other runs have been consumed; do not reorder or coerce any ID.
+        for repeated in (8, wide+311, -wide-300, 1000000):
+            with self.subTest(repeated=repeated):
+                doc = dict(base, patches=patches + [dict(template, patch_id=repeated)])
+                path = self.write(json.dumps(doc), ".json")
+                for retain in (True, False):
+                    with self.assertRaisesRegex(data.DataError, "invalid/duplicate patch_id"):
+                        data.read_geometry_json(path, retain_patches=retain)
+                with self.assertRaisesRegex(data.DataError, "invalid/duplicate patch_id"):
+                    data._read_training_geometry(path)
+
     def test_geometry_json_patch_ids_sparse_bridged_and_optional(self):
         base = json.loads((DB.parent/"references/sample_001.json").read_text())
         template = dict(base["patches"][0])

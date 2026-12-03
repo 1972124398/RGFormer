@@ -1,3 +1,14 @@
+RGFormer v4.1.318 / EC-318 施工交付证据
+输入 Git：4b4b7208d61b79ac72158efe42e6cf26fe49e25b
+输入 ZIP SHA256：6d8007e2834328b6aeb227ebd6b7566ef40eeb2785ee37a7bf988686debef5c0
+输出版本：v4.1.318 / EC-318；下一次有效生产修复 EC-319。
+生产改动：几何 JSON 多区间精确 ID 去重；保留首区间、附加区间预算外精确集合及原输入契约。
+**实测与验证状态：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5。合成生产 ID 去重器输入共101,000个不同 ID（0…999、100000…149999、-1…-50000），原新额外稀疏记录 50,000→0；tracemalloc 跟踪峰值 3,697,640→496 字节，结束存量 3,697,488→224 字节；单次带跟踪耗时 0.115→0.272s。重复首尾及内部 ID 均拒绝。该测量仅覆盖 ID 去重器，非完整 JSON 读取、实际 RSS、训练吞吐或学习收益；不宣称提速。 最终直接相关 CPU 功能回归65项，64通过、1环境跳过、0失败/错误，23.909s，退出码0；含两项新增专项、既有严格数据读取、SQLite/spawn Dataset、独立 JSON 评价及固定评价。初次严格数据回归发现禁用附加区间预算时仍允许首段附加区间，已修复并纳入最终通过的回归。非项目 spreadsheet runtime 启动预热告警未影响退出。未重跑完整 test_core 或训练 CLI。
+真实功能回归：python -m unittest -q tests.foundation_data.TestStrictData tests.foundation_data.TestSnapshot tests.geometry_metrics.TestIndependentGeometryCLI tests.fixed_evaluation
+结果：65项，64通过、1环境跳过、0失败/错误，23.909s，退出码0。
+**剩余边界：** 附加区间预算为内部实现策略，不是输入限制；大量完全碎片化的 ID 或超出16段预算的非相邻记录仍可能需要线性稀疏存储，稀疏集合部分吸收后可能保留历史容量，直至全部吸收才释放；区间检查和合并有额外 CPU 开销。未改变完整参数银行、JSON 解码、尾部元数据或其他阶段的内存开销，不保证固定总内存、实际 RSS 下降或速度提升。目标 Windows/Python3.11/PyTorch2.10.0 cu128、CUDA BF16、真实多 worker 供数/RSS、真实数据库学习、TensorBoard/第三方 PLY、完整 test_core 与 P5 统一待验；保留 EC-01 至 EC-317 全部有效待验。
+交付方式：完整源码、配置、正式规范、样例、全部既有测试及本地 Git 历史；SHA256SUMS.txt 覆盖除自身之外的跟踪工作树文件。无远程推送。
+
 RGFormer v4.1.317 / EC-317 施工交付证据
 输入 Git：2018dc777cd007dfc0f56da876a35fd0f61c7e09
 输入 ZIP SHA256：fc63ea0e60049a2c09ac50c8c9adc5b14e98fe5da4dd781dbfd096d27eecab2d

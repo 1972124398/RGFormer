@@ -1,6 +1,6 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.316 / EC-316。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.318 / EC-318。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
@@ -2959,3 +2959,19 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu（CUDA 不可用），Geometry EMA �
 - `tests.foundation_data.TestSnapshot.test_datasets_consume_compact_geometry_without_changing_targets`
 - `python -m unittest -q tests.foundation_data.TestStrictData tests.foundation_data.TestSnapshot tests.geometry_metrics.TestIndependentGeometryCLI tests.fixed_evaluation`
 - `python -m unittest -v test_core（统一待验）`
+
+## EC-318 · 几何 JSON 多区间精确 ID 去重
+
+**实测与验证状态：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5。合成生产 ID 去重器输入共101,000个不同 ID（0…999、100000…149999、-1…-50000），原新额外稀疏记录 50,000→0；tracemalloc 跟踪峰值 3,697,640→496 字节，结束存量 3,697,488→224 字节；单次带跟踪耗时 0.115→0.272s。重复首尾及内部 ID 均拒绝。该测量仅覆盖 ID 去重器，非完整 JSON 读取、实际 RSS、训练吞吐或学习收益；不宣称提速。 最终直接相关 CPU 功能回归65项，64通过、1环境跳过、0失败/错误，23.909s，退出码0；含两项新增专项、既有严格数据读取、SQLite/spawn Dataset、独立 JSON 评价及固定评价。初次严格数据回归发现禁用附加区间预算时仍允许首段附加区间，已修复并纳入最终通过的回归。非项目 spreadsheet runtime 启动预热告警未影响退出。未重跑完整 test_core 或训练 CLI。
+
+**剩余边界：** 附加区间预算为内部实现策略，不是输入限制；大量完全碎片化的 ID 或超出16段预算的非相邻记录仍可能需要线性稀疏存储，稀疏集合部分吸收后可能保留历史容量，直至全部吸收才释放；区间检查和合并有额外 CPU 开销。未改变完整参数银行、JSON 解码、尾部元数据或其他阶段的内存开销，不保证固定总内存、实际 RSS 下降或速度提升。目标 Windows/Python3.11/PyTorch2.10.0 cu128、CUDA BF16、真实多 worker 供数/RSS、真实数据库学习、TensorBoard/第三方 PLY、完整 test_core 与 P5 统一待验；保留 EC-01 至 EC-317 全部有效待验。
+
+- 目标环境重点验证真实参考/预测 ID 分布（连续、离散、多段、乱序、缺省、负数及超宽整数）、各读取入口重复拒绝及原 FP32/FP64 参数位模式。记录真实 worker RSS、数据等待与整体吞吐；附加区间预算只影响内部表示，不限制输入。
+- 统一执行完整 test_core、目标 CUDA BF16、训练/评价/独立部署 CLI、真实数据学习和 DESIGN §11.2 P5，历史有效待验不取消。
+
+专项入口：
+
+- `tests.foundation_data.TestStrictData.test_geometry_patch_ids_disjoint_runs_and_bounded_fallback`
+- `tests.foundation_data.TestStrictData.test_geometry_json_disjoint_runs_keep_order_and_duplicate_rejection`
+- `python -m unittest -q tests.foundation_data.TestStrictData tests.foundation_data.TestSnapshot tests.geometry_metrics.TestIndependentGeometryCLI tests.fixed_evaluation`
+- `python -m unittest -v test_core`（统一待验）
