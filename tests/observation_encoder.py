@@ -18,6 +18,145 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class TestSpatialAttention(unittest.TestCase):
+    def test_sdpa_native_math_forward_ad(self):
+        """EC-227: actual dual dispatch for Q/K/V and additive bias."""
+        from contextlib import nullcontext
+        from torch.autograd import forward_ad as ad
+        from torch.nn.attention import SDPBackend, sdpa_kernel
+        from torch.nn.functional import scaled_dot_product_attention
+        from rgformer.attention import _attention_sdpa
+
+        torch.manual_seed(22701)
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for device in devices:
+            dtypes = [torch.float32]
+            if device == "cpu" or torch.cuda.is_bf16_supported():
+                dtypes.append(torch.bfloat16)
+            for dtype in dtypes:
+                q = torch.randn(2, 2, 3, 4, device=device, dtype=dtype).requires_grad_()
+                k = torch.randn(2, 2, 5, 4, device=device, dtype=dtype).requires_grad_()
+                v = torch.randn_like(k).requires_grad_()
+                valid = torch.tensor([[1, 0, 1, 1, 0], [1, 0, 0, 0, 0]],
+                                     device=device, dtype=torch.bool)[:, None, None, :]
+                bias = (torch.randn(2, 2, 3, 5, device=device, dtype=dtype) * .2
+                        ).masked_fill(~valid, -torch.inf).requires_grad_()
+                dirs = [torch.randn_like(x) * .25 for x in (q, k, v, bias)]
+                dirs[-1] = dirs[-1].masked_fill(~valid, 0)
+                q64, k64, v64 = (x.detach().double() for x in (q, k, v))
+                for use_bias, active in ((False, (0,)), (False, (1, 2)),
+                                         (True, (3,)), (True, (0, 1, 2, 3))):
+                    with self.subTest(device=device, dtype=dtype,
+                                      bias=use_bias, directions=active):
+                        x64 = q64 @ k64.transpose(-1, -2) / 2
+                        x64 = (x64 + bias.detach().double() if use_bias
+                               else x64.masked_fill(~valid, -torch.inf))
+                        w = x64.softmax(-1)
+                        dq, dk, dv, db = (d.detach().double() if i in active
+                                          else torch.zeros_like(d, dtype=torch.float64)
+                                          for i, d in enumerate(dirs))
+                        ds = (dq @ k64.transpose(-1, -2)
+                              + q64 @ dk.transpose(-1, -2)) / 2 + db
+                        ds = ds.masked_fill(~valid, 0)
+                        expected = w @ v64
+                        expected_d = (w * (ds - (w * ds).sum(-1, keepdim=True))) @ v64 + w @ dv
+                        for grad in (True, False):
+                            with ad.dual_level(), (nullcontext() if grad else torch.no_grad()):
+                                args = [ad.make_dual(x, d) if i in active else x
+                                        for i, (x, d) in enumerate(zip((q, k, v, bias), dirs))]
+                                mask = args[3] if use_bias else valid
+                                out = _attention_sdpa(*args[:3], attn_mask=mask, dropout_p=0.)
+                                primal, tangent = ad.unpack_dual(out)
+                                tol = dict(rtol=.015, atol=.003) if dtype == torch.bfloat16 else dict(rtol=3e-5, atol=3e-7)
+                                torch.testing.assert_close(primal, expected.to(dtype), **tol)
+                                torch.testing.assert_close(tangent, expected_d.to(dtype), **tol)
+                                if grad:
+                                    upstream = torch.randn_like(primal)
+                                    variables = (q, k, v, bias) if use_bias else (q, k, v)
+                                    grads = torch.autograd.grad(primal, variables, upstream)
+                                    rhs = sum((g.float() * dirs[i].float()).sum()
+                                              for i, g in enumerate(grads) if i in active)
+                                    torch.testing.assert_close(
+                                        (tangent.float() * upstream.float()).sum(), rhs,
+                                        rtol=.03 if dtype == torch.bfloat16 else 2e-4,
+                                        atol=.005 if dtype == torch.bfloat16 else 2e-6)
+
+                # Native math dropout: one call must use one common random
+                # mask for value and direction, without extra RNG draws.
+                with torch.random.fork_rng(devices=[q.device] if device == "cuda" else []):
+                    torch.manual_seed(22702)
+                    with sdpa_kernel(SDPBackend.MATH):
+                        plain = scaled_dot_product_attention(q, k, v, attn_mask=valid, dropout_p=.25)
+                    rng = torch.random.get_rng_state()
+                    cuda_rng = torch.cuda.get_rng_state(q.device) if device == "cuda" else None
+                    torch.manual_seed(22702)
+                    with ad.dual_level():
+                        # Outer policy excludes math; the real-dual invocation
+                        # selects it locally and restores the caller's policy.
+                        with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
+                            out = _attention_sdpa(ad.make_dual(q, dirs[0]), k, v,
+                                                  attn_mask=valid, dropout_p=.25)
+                            self.assertFalse(torch.backends.cuda.math_sdp_enabled())
+                            self.assertTrue(torch.backends.cuda.flash_sdp_enabled())
+                        primal, tangent = ad.unpack_dual(out)
+                        torch.testing.assert_close(primal, plain, rtol=0, atol=0)
+                        up = torch.ones_like(primal)
+                        g, = torch.autograd.grad(primal, q, up)
+                        torch.testing.assert_close(tangent.float().sum(),
+                            (g.float() * dirs[0].float()).sum(),
+                            rtol=.03 if dtype == torch.bfloat16 else 2e-4,
+                            atol=.005 if dtype == torch.bfloat16 else 2e-6)
+                    self.assertTrue(torch.equal(torch.random.get_rng_state(), rng))
+                    if cuda_rng is not None:
+                        self.assertTrue(torch.equal(torch.cuda.get_rng_state(q.device), cuda_rng))
+                # Even inside a dual level, ordinary calls retain native SDPA.
+                with ad.dual_level():
+                    plain = _attention_sdpa(q, k, v, attn_mask=valid, dropout_p=0.)
+                    ref = scaled_dot_product_attention(q, k, v, attn_mask=valid)
+                    self.assertIsNone(ad.unpack_dual(plain).tangent)
+                    torch.testing.assert_close(plain, ref, rtol=0, atol=0)
+
+    def test_spatial_attention_live_forward_ad(self):
+        """EC-227: chunked full-key reads, live bias, dummy and padded rows."""
+        from contextlib import nullcontext
+        from torch.autograd import forward_ad as ad
+        from torch.nn.attention import SDPBackend, sdpa_kernel
+
+        torch.manual_seed(22703)
+        for use_bias in (False, True):
+            cfg = deepcopy(DEFAULT_CONFIG["model"]["encoder"]["block"]["global_attention"])
+            cfg.update(head_dim=2, spatial_bias=use_bias, dropout=0., projection_dropout=0.)
+            m = SpatialAttention(4, 4, 2, cfg).eval()
+            qm = torch.tensor([[1, 1, 0], [1, 1, 1]], dtype=torch.bool)
+            km = torch.tensor([[1, 0, 1, 1], [0, 0, 0, 0]], dtype=torch.bool)
+            q = torch.randn(2, 3, 4).masked_fill(~qm[..., None], float("nan")).requires_grad_()
+            k = torch.randn(2, 4, 4).masked_fill(~km[..., None], float("nan")).requires_grad_()
+            qp = torch.randn(2, 3, 3).masked_fill(~qm[..., None], float("nan")).requires_grad_()
+            kp = torch.randn(2, 4, 3).masked_fill(~km[..., None], float("nan")).requires_grad_()
+            tensors = (q, k, qp, kp)
+            directions = tuple(torch.randn_like(x).masked_fill(~mask[..., None], 0.)
+                               for x, mask in zip(tensors, (qm, km, qm, km)))
+            for amp in (False, True):
+                with self.subTest(spatial_bias=use_bias, amp=amp):
+                    cast = lambda: (torch.autocast("cpu", dtype=torch.bfloat16)
+                                    if amp else nullcontext())
+                    with cast(), sdpa_kernel(SDPBackend.MATH):
+                        plain = m(q, qp, qm, k, kp, km, query_chunk=2)
+                    for grad in (True, False):
+                        with ad.dual_level(), (nullcontext() if grad else torch.no_grad()), cast():
+                            dq, dk, dqp, dkp = (ad.make_dual(x, d) for x, d in zip(tensors, directions))
+                            result = m(dq, dqp, qm, dk, dkp, km, query_chunk=2)
+                            primal, tangent = ad.unpack_dual(result)
+                            self.assertTrue(torch.isfinite(tangent).all())
+                            self.assertTrue(tangent[0, :2].ne(0).any())
+                            self.assertTrue((tangent[0, 2] == 0).all() and (tangent[1] == 0).all())
+                            torch.testing.assert_close(primal, plain, rtol=0, atol=0)
+                            if grad:
+                                variables = tensors if use_bias else tensors[:2]
+                                grads = torch.autograd.grad(primal.float().sum(), variables)
+                                expected = sum((g * d).sum() for g, d in zip(grads, directions))
+                                torch.testing.assert_close(tangent.float().sum(), expected,
+                                    rtol=.03 if amp else 2e-4, atol=.012 if amp else 3e-6)
+
     def test_direct_full_key_and_gradient(self):
         torch.manual_seed(42)
         cfg = deepcopy(DEFAULT_CONFIG["model"]["encoder"]["block"]["global_attention"])

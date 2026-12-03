@@ -10,10 +10,9 @@ import math
 
 import torch
 from torch import nn
-from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
-from .attention import (SpatialAttention, prepare_attention_features,
+from .attention import (SpatialAttention, _attention_sdpa, prepare_attention_features,
                         prepare_attention_keys)
 from .components import (GroupResidualGate, LayerScale, MLP, RangeSafeLayerNorm, SwiGLU,
                          activation, feature_stack, four_corner_mean, fp32,
@@ -220,8 +219,8 @@ class HistoryAttention(nn.Module):
             k = torch.cat((old_k, k), dim=-2)
             v = torch.cat((old_v, v), dim=-2)
         bias = self.relation_mask(relations, x.shape[0], q.dtype)
-        y = F.scaled_dot_product_attention(q, k, v, attn_mask=bias,
-                dropout_p=self.dropout if self.training else 0.0, is_causal=False)
+        y = _attention_sdpa(q, k, v, attn_mask=bias,
+                dropout_p=self.dropout if self.training else 0.0)
         y = y.transpose(1, 2).reshape(x.shape[0], 1, self.heads * self.head_dim)
         return self.out(y), k, v
 

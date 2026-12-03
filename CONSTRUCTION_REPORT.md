@@ -1,4 +1,42 @@
-# RGFormer 施工证据 · v4.1.226 / EC-226
+# RGFormer 施工证据 · v4.1.227 / EC-227
+
+## EC-227 · SDPA 注意力前向自动微分与真实参数方向贯通
+
+**状态：** 源码施工完成；定向 CPU 功能通过，目标实机验收待执行。输入 v4.1.226 / Git `ac8f844c56a8d2dfd92e05246c09c8bb91b74d0d`；输入 ZIP SHA256 `6fd4ae770225427c912897410810cbfd4d5e5571e4c459152d225fc58fb72afb`。
+
+### 缺陷与生产实现
+
+EC-227 自主选择实际 SDPA 方向计算缺口（DESIGN §3.3、§3.5、§4、§6.1、§8.3），将此前局部几何/监督 JVP 扩展至真正的注意力参数方向。基线 v4.1.226 在 PyTorch 2.10 CPU 上，FP32/BF16 Q/K/V dual 搭配无梯度布尔或加性 mask 触发 CPU Flash SDPA 的 NotImplementedError；实际关闭 spatial bias 的 SpatialAttention 与冻结、no_grad 的 HistoryAttention 也复现错误。`rgformer/attention.py` 新增共享 `_attention_sdpa`，仅真实 Q/K/V 或加性 mask 携带 forward AD tangent 时，通过公开 `torch.nn.attention.sdpa_kernel(SDPBackend.MATH)` 在当前调用选用原生可微 math SDPA。原值与切向从同一次调用产生，使用相同 mask、缩放和同一次 Dropout 随机实现；退出作用域恢复原后端设置。普通非 dual（包括仅进入 dual level）的调用继续使用原生 SDPA 及调用者原后端策略。正式 SpatialAttention（Encoder、Structure、双记忆读取）及 HistoryAttention 共用入口；保持全键读取、query 分块、dummy key、无效行清零、缓存、跨步梯度、训练 Dropout、配置、模型参数、权重 schema、损失数学及 N+1 机制，不新增依赖、持久状态、FP64 生产算子或独立注意力公式。
+
+### 实际功能证据
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，OMP/MKL/OpenBLAS 线程2，CUDA 不可用。新增3项功能专项全部通过（13.673秒），另13项直接相关既有回归全部通过（21.773秒）；两次 unittest 退出码0，共16项通过、0失败、0错误、0跳过。实际 FP32/BF16 Q/K/V 单独或联合方向、仅加性 mask 方向、布尔与加性 mask、带图/no_grad，与独立 FP64 注意力解析公式和反向梯度点积对照；原生 math Dropout 值/方向共享随机实现且 RNG 状态与单次原生调用一致。真实 SpatialAttention 含无效坐标/特征 NaN、padding、空记忆 dummy、学习空间偏置开关、分块全键读和 CPU BF16 autocast，输出及切向有效行有限、无效行零，原 VJP 保持。实际小容量两板三步 RGFormer，分别注入第一级 Encoder 空间注意力 V 投影权重方向和首个 Decoder 历史注意力 V 投影权重方向，FP32/BF16 均通过完整编码、固定记忆、增量缓存、预测头、匹配及唯一总样本损失；各步 geometry_raw、EOS logits 方向有限非零，日志无 dual，JVP 与该次原值 VJP 点积吻合（BF16 使用明确近似容差）。测试使用包内人工数据库及小的非零预测头末层权重以暴露真实参数方向，不代表学习质量。直接回归含全键数学、padding 隔离、原生 RNG、原有 mask 布局、历史关系、跨步梯度、普通及冻结 Decoder 非重入 checkpoint 训练反向等价和 EC-225 真实样本监督。解释器的无关 spreadsheet runtime warmup 与 Torch JIT 弃用警告未影响测试退出码。
+
+新增功能专项：
+
+- `tests.observation_encoder.TestSpatialAttention.test_sdpa_native_math_forward_ad`
+- `tests.observation_encoder.TestSpatialAttention.test_spatial_attention_live_forward_ad`
+- `tests.set_supervision.TestRealSampleSupervision.test_real_attention_parameter_forward_ad_reaches_sample_objective`
+
+直接相关历史回归：
+
+- `tests.observation_encoder.TestSpatialAttention.test_direct_full_key_and_gradient`
+- `tests.observation_encoder.TestSpatialAttention.test_invalid_spatial_edges_do_not_contaminate_backward`
+- `tests.observation_encoder.TestSpatialAttention.test_inactive_query_projection_matches_removed_rows`
+- `tests.observation_encoder.TestSpatialAttention.test_attention_query_checkpoint_matches_whole_attention`
+- `tests.observation_encoder.TestSpatialAttention.test_uncached_static_attention_real_forward_backward_and_rng`
+- `tests.observation_encoder.TestSpatialAttention.test_spatial_bias_final_mask_deferral_real_attention`
+- `tests.observation_encoder.TestSpatialAttention.test_spatial_sdpa_mask_owned_layout_and_derivatives`
+- `tests.incremental_decoder.TestDecoderMath.test_relation_direction_and_direct_attention`
+- `tests.incremental_decoder.TestDecoderMath.test_history_relation_stable_forward_ad`
+- `tests.incremental_decoder.TestIncrementalIntegration.test_fixed_kv_history_and_cross_step_gradients`
+- `tests.incremental_decoder.TestIncrementalIntegration.test_checkpoint_equivalence`
+- `tests.incremental_decoder.TestIncrementalIntegration.test_checkpoint_equivalence_frozen_decoder`
+- `tests.set_supervision.TestRealSampleSupervision.test_real_joint_plate_eos_forward_ad_reaches_sample_objective`
+
+### 边界与累计待验
+
+本轮自主选择原生 math 后端路由，而非另写 attention、强制所有训练使用 math 或尝试 fused 后端失败后重放。math SDPA 与 fused SDPA 的归约顺序、BF16 内部累计和 Dropout RNG 映射可能不同，仅保证同一次 math 调用的原值/方向一致，不保证与 fused 原值逐位一致；不承诺极端切向正确舍入。仅实测不启用 checkpoint 的真实 forward_ad，普通非 dual checkpoint 训练反向回归通过；不宣称任意参数/坐标整网方向、torch.func/vmap、非重入 checkpoint 的 forward AD 或任意高阶 AD 已验收。math SDPA 在真实 dual 时可能显式形成当前 query 块×全部 key 的注意力权重和额外梯度工作区，不保证 fused 后端的资源效率；目标 CUDA 后端支持、BF16/FTZ、显存、长历史吞吐及多线程后端作用域并发安全仍待实测。普通训练不强制 math，只有少量公开 unpack_dual 查询；不声称加速。目标 Windows/Python3.11/CUDA FP32/BF16、正式默认容量、长序列、真实工业数据学习、正常 EOS、真实 TensorBoard、第三方 PLY、完整 P5 和未运行的全量 test_core、监督模块及 CLI 集中待验。P0–P5 既有状态与 EC-01 至 EC-226 全部历史有效待验保持，不要求逐轮分散验证。
 
 ## EC-226 · 公开逐对 Plate 代价角点与厚度方向联合精确归约
 

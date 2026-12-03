@@ -1,10 +1,10 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.226 / EC-226。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.227 / EC-227。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-本轮新增 EC-226 公开逐对 Plate 代价角点与厚度方向联合精确归约专项，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
+本轮新增 EC-227 SDPA 注意力前向自动微分与真实参数方向贯通专项，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -1579,3 +1579,17 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2，CUDA 不可用�
 
 - `tests.set_supervision.TestPlateSetMath.test_joint_plate_pair_direction_exact_signed_reduction`
 - `tests.set_supervision.TestPlateSetMath.test_public_matched_plate_total_joint_forward_ad`
+
+## EC-227 · SDPA 注意力前向自动微分与真实参数方向贯通
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，OMP/MKL/OpenBLAS 线程2，CUDA 不可用。新增3项功能专项全部通过（13.673秒），另13项直接相关既有回归全部通过（21.773秒）；两次 unittest 退出码0，共16项通过、0失败、0错误、0跳过。实际 FP32/BF16 Q/K/V 单独或联合方向、仅加性 mask 方向、布尔与加性 mask、带图/no_grad，与独立 FP64 注意力解析公式和反向梯度点积对照；原生 math Dropout 值/方向共享随机实现且 RNG 状态与单次原生调用一致。真实 SpatialAttention 含无效坐标/特征 NaN、padding、空记忆 dummy、学习空间偏置开关、分块全键读和 CPU BF16 autocast，输出及切向有效行有限、无效行零，原 VJP 保持。实际小容量两板三步 RGFormer，分别注入第一级 Encoder 空间注意力 V 投影权重方向和首个 Decoder 历史注意力 V 投影权重方向，FP32/BF16 均通过完整编码、固定记忆、增量缓存、预测头、匹配及唯一总样本损失；各步 geometry_raw、EOS logits 方向有限非零，日志无 dual，JVP 与该次原值 VJP 点积吻合（BF16 使用明确近似容差）。测试使用包内人工数据库及小的非零预测头末层权重以暴露真实参数方向，不代表学习质量。直接回归含全键数学、padding 隔离、原生 RNG、原有 mask 布局、历史关系、跨步梯度、普通及冻结 Decoder 非重入 checkpoint 训练反向等价和 EC-225 真实样本监督。解释器的无关 spreadsheet runtime warmup 与 Torch JIT 弃用警告未影响测试退出码。
+
+本轮自主选择原生 math 后端路由，而非另写 attention、强制所有训练使用 math 或尝试 fused 后端失败后重放。math SDPA 与 fused SDPA 的归约顺序、BF16 内部累计和 Dropout RNG 映射可能不同，仅保证同一次 math 调用的原值/方向一致，不保证与 fused 原值逐位一致；不承诺极端切向正确舍入。仅实测不启用 checkpoint 的真实 forward_ad，普通非 dual checkpoint 训练反向回归通过；不宣称任意参数/坐标整网方向、torch.func/vmap、非重入 checkpoint 的 forward AD 或任意高阶 AD 已验收。math SDPA 在真实 dual 时可能显式形成当前 query 块×全部 key 的注意力权重和额外梯度工作区，不保证 fused 后端的资源效率；目标 CUDA 后端支持、BF16/FTZ、显存、长历史吞吐及多线程后端作用域并发安全仍待实测。普通训练不强制 math，只有少量公开 unpack_dual 查询；不声称加速。目标 Windows/Python3.11/CUDA FP32/BF16、正式默认容量、长序列、真实工业数据学习、正常 EOS、真实 TensorBoard、第三方 PLY、完整 P5 和未运行的全量 test_core、监督模块及 CLI 集中待验。P0–P5 既有状态与 EC-01 至 EC-226 全部历史有效待验保持，不要求逐轮分散验证。
+
+统一验证入口：
+
+- `tests.observation_encoder.TestSpatialAttention.test_sdpa_native_math_forward_ad`
+- `tests.observation_encoder.TestSpatialAttention.test_spatial_attention_live_forward_ad`
+- `tests.set_supervision.TestRealSampleSupervision.test_real_attention_parameter_forward_ad_reaches_sample_objective`
+
+目标环境实际运行：核对 CUDA FP32/BF16 math SDPA 的布尔/加性 mask、真实 dual（包括仅 mask 方向）、实际 dropout 随机实现及梯度点积、恢复调用者后端策略；将真实空间注意力与 N+1 模型的张量、模型、参考都放到目标设备。新增第一项专项在 CUDA 可用时自动覆盖 CUDA；后两项为 CPU 可复现入口，目标实机需按相同逻辑移至 CUDA。记录 query 分块与历史增长时 math SDPA 的额外显存、耗时及普通无 dual 原生后端行为；若存在多线程独立推理/方向分析，额外核对公开后端上下文并发作用域。保持所有历史有效待验。

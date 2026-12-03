@@ -11,6 +11,7 @@ from typing import NamedTuple
 import torch
 from torch import nn
 from torch.nn import functional as F
+from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.utils.checkpoint import checkpoint
 
 from .components import MLP, fp32, zero_invalid
@@ -462,6 +463,35 @@ def _prepare_static_attention_pairs(layout: AttentionKeyLayout, key_mask, *,
                                  _prepare_mirror_segments(chunks, count, query_chunk))
 
 
+def _attention_sdpa(q, k, v, *, attn_mask, dropout_p):
+    """Native SDPA with a differentiable backend for a real forward dual.
+
+    Fused SDPA kernels need not implement forward AD (CPU Flash in
+    PyTorch 2.10, for example). Select the public math backend only for
+    this invocation when a Q/K/V or additive mask carries a tangent.
+    In particular, neither requires_grad nor an active dual level by
+    itself is sufficient: a frozen/no_grad caller can still carry a
+    direction, and ordinary training must retain its native backend.
+
+    Let the same native call produce the primal and its tangent, with
+    the same dropout realization and mask. Do not replay a fused call,
+    detach an input, or change chunk boundaries. Math SDPA may use a
+    different reduction order and dropout RNG mapping than fused SDPA;
+    the non-dual path keeps the caller's original backend policy.
+    """
+    ad = torch.autograd.forward_ad
+    inputs = (q, k, v, attn_mask)
+    if any(t is not None and ad.unpack_dual(t).tangent is not None
+           for t in inputs):
+        with sdpa_kernel(SDPBackend.MATH):
+            return F.scaled_dot_product_attention(
+                q, k, v, attn_mask=attn_mask, dropout_p=dropout_p,
+                is_causal=False)
+    return F.scaled_dot_product_attention(
+        q, k, v, attn_mask=attn_mask, dropout_p=dropout_p,
+        is_causal=False)
+
+
 def _spatial_sdpa_mask(raw_bias, pair_valid, safe_keys, dtype):
     """Build one owned, head-major additive mask from the final FP32 affine.
 
@@ -556,9 +586,9 @@ class SpatialAttention(nn.Module):
                 spatial = self.bias(pair.features, valid=pair.valid,
                                     _input_masked=True, _defer_final_mask=True)
                 attn_mask = _spatial_sdpa_mask(spatial, pair.valid, safe_keys, q.dtype)
-        result = F.scaled_dot_product_attention(
+        result = _attention_sdpa(
             q, k, v, attn_mask=attn_mask,
-            dropout_p=self.dropout if self.training else 0.0, is_causal=False)
+            dropout_p=self.dropout if self.training else 0.0)
         # Ignored queries must also be absent from the output Linear's
         # weight gradient, not just zeroed after its bias/dropout.
         result = result.transpose(1, 2).reshape(
