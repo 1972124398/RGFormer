@@ -1,12 +1,12 @@
-# RGFormer 工程 v4.1.248 · 技术 v4.1.1 / 数据 v1.1.1 / 施工 v3.1
+# RGFormer 工程 v4.1.249 · 技术 v4.1.1 / 数据 v1.1.1 / 施工 v3.1
 
-**当前状态：EC-248 源码施工交付候选。** 原整体方案阶段 A–C 的数据、网络、监督、训练、评价、权重、统一生成、导出与诊断链路已接通；EC-21 至 EC-248 的源码整改保留。真实数据学习、正常 EOS、目标 Windows/Python 3.11/CUDA BF16、TensorBoard、第三方 PLY 与默认容量性能尚待统一实测。本包不含预训练权重、真实工业数据库，不表示学习验收完成。
+**当前状态：EC-249 源码施工交付候选。** 原整体方案阶段 A–C 的数据、网络、监督、训练、评价、权重、统一生成、导出与诊断链路已接通；EC-21 至 EC-249 的源码整改保留。真实数据学习、正常 EOS、目标 Windows/Python 3.11/CUDA BF16、TensorBoard、第三方 PLY 与默认容量性能尚待统一实测。本包不含预训练权重、真实工业数据库，不表示学习验收完成。
 
-本次以输入工程 v4.1.247 / Git `c57325f3365cd86c9a547311efbf1675f06ca221` 为基线，正式生产 EC-248 递增到工程 v4.1.248，原正式设计/数据/施工规范与两份 YAML 均不更改。本地 Git 保留全部输入可达历史并新增 EC-248 施工提交；详细历史检查与远端操作限制见 `GITHUB_SETUP.md`。
+本次以输入工程 v4.1.248 / Git `8bc718306a3011912f5cc6136beaacdccd289b04` 为基线，正式生产 EC-249 递增到工程 v4.1.249，原正式设计/数据/施工规范与两份 YAML 均不更改。本地 Git 保留全部输入可达历史并新增 EC-249 施工提交；详细历史检查与远端操作限制见 `GITHUB_SETUP.md`。
 
-EC-248 修复真实 Geometry EMA 复合反向中 gate logit VJP 与可学习 scale 先行 FP32 相乘的范围及低位损失。旧 EC-247 将 `dl*scale` 舍入后传入私有交叉池化；有限因子可能产生 Inf/0，导致后续特征梯度 NaN 或丢失本可表示的残差。新版将已存储 logit VJP 和每组 token-constant scale 分别传入实际两条特征反向路径，在有限风险 lane 中联合私有 Softmax 竞争、有效 token 均值、另一池化直接消息与互补融合直接梯度后一次舍入。真实共享/独立双组模块 FP32/CPU BF16 的原 NaN 输入及点式分支 bias 梯度恢复为预期有限 ±2**127。原前向、JVP、gate 参数归约、参数布局、正式配置、依赖、权重 schema 和训练算法不变。
+EC-249 修复真实 Geometry EMA 的 gate_scale / gate_bias 参数反向中仍存在的逐 token FP32 舍入断点。旧 EC-248 先把每个 token 的通道收缩与 Sigmoid 斜率乘积舍入为 logit VJP，再乘 score 或沿 batch/token 归约；有限源局部下溢、溢出和正常大数的低字抵消可能使真实可表示的组参数梯度变为零、Inf 或 NaN。新版仅在有限风险组中使用真实已存储 a/z、融合上游梯度、logit 斜率因子及 score，跨通道、样本、token 联合有符号整数归约并一次 RN-even FP32 舍入。实际双组共享/独立 FP32、CPU BF16 模块的饱和门控 scale 梯度由0恢复为约4.33e-34 / -1.59e-34，四个半最小次正规 bias 项的累计由0恢复为±2**-148；冻结特征的参数独立训练中，局部超范围的旧 NaN 恢复为±1。原前向、EC-239/241 JVP、EC-248 特征 VJP、普通解析高阶图、参数布局、正式配置、依赖、权重 schema 与训练算法保持。
 
-**本轮实际功能证据：** Linux CPU / Python 3.13.5 / PyTorch 2.10.0+cpu，OMP/MKL/OpenBLAS 线程2，CUDA 不可用。基线真实两组模块复现 gate logit VJP=±2**28、scale=2**100，旧 score VJP=±Inf，输入及点式 bias 梯度 NaN；新版同输入恢复 ±2**127，原 gate scale/bias 梯度和 forward 保持。新增两项专项首次执行先发现测试续行语法错误，修正后定位有限源溢出导致数学上不活跃 lane 仍 NaN 的真实遗漏，扩大有限风险行的非有限零贡献修复后，两项通过（0.774s）。最终 Geometry EMA 全类27项（含两项新增）加实际两板三步 checkpoint forward AD 1项，同次28项全部通过（12.195s，退出码0），0失败、0错误、0跳过。覆盖独立 Fraction/RN-even 位参考、正负溢出/下溢、正常乘积低字、次正规、真实 Inf/NaN、零 scale、无效活跃源、非连续布局、非二进制计数、跨1024 lane、普通高阶图与真实共享/独立组 CPU BF16。未重跑完整 test_core、全部 CLI 或训练引擎。宿主无关 spreadsheet runtime warmup 与 Torch JIT 弃用警告不影响已完成测试退出码。
+**本轮实际功能证据：** Linux CPU / Python 3.13.5 / PyTorch 2.10.0+cpu，OMP/MKL/OpenBLAS 线程2，CUDA 不可用。基线真实双组模块 scale=0、logit=160、z=2**110、融合上游2**-100 时旧 scale 梯度0，新版约4.3299e-34；logit=161 的独立远尾表示也恢复。四个 logit=0、z=2**-68、上游2**-80 的半最小次正规项旧 bias 梯度0，新版2**-148。新增两项实际功能专项首次同次运行通过（1.023s）；首次30项组合通过（10.505s）。补充独立参数请求和冻结特征真实旧路径反事实后，最终源码同次运行 Geometry EMA 全类29项与真实两板三步 checkpoint forward AD 1项，30项全部通过（10.457s，退出码0），0失败、0错误、0跳过。独立 Fraction/RN-even 位参考覆盖跨样本正常低字抵消、局部±Inf到有限、真最终Inf、正负次正规、160/161混合斜率单位、非连续布局、真实非有限源、活跃无效 token、score 非有限的独立 bias、1025行跨工作块、仅一个参数梯度、共享/独立双组 FP32/CPU BF16、冻结特征实际路径、原前向与既有普通高阶 AD。未重跑完整 test_core、CLI、训练引擎及完整非 EMA Observation/SpatialAttention/Hierarchy；宿主无关 spreadsheet runtime warmup 警告及 Torch JIT 弃用警告不影响 unittest 退出码。
 
 **输入 v4.1.243 的历史全量核验（非本版重跑）：** 完整 `python -m unittest -v test_core` 实际执行 686 项：676 通过、10 跳过、0 失败、0 错误，349.549s，退出码 0。 目标 CUDA 与真实 TensorBoard 共 10 项跳过；完整证据与实际 workflow 见 `FINAL_PACKAGE_CHECK.txt`。
 
@@ -37,7 +37,7 @@ EC-248 修复真实 Geometry EMA 复合反向中 gate logit VJP 与可学习 sca
 | `tools/check_package.py` | 标准库联调材料核验脚本（不是模型实现或生产数据审查器） |
 | `PACKAGE_CHECK.txt` | 原施工包静态/人工样例检查记录 |
 | `FINAL_PACKAGE_CHECK.txt` | 恢复施工基线、本轮实测与原 EC-243 历史交付记录（非模型验收报告） |
-| `CONSTRUCTION_REPORT.md` | 当前施工证据、关键历史实测及最新 EC-248 记录 |
+| `CONSTRUCTION_REPORT.md` | 当前施工证据、关键历史实测及最新 EC-249 记录 |
 | `DEFERRED_VALIDATION.md` | 累计环境待验证事项及后续联调要求 |
 | `VERSION` | 工程交付版本（独立于技术规范版本） |
 | `SHA256SUMS.txt` | 当前施工快照完整性清单 |
@@ -76,7 +76,7 @@ py -3.11 -m venv .venv
 
 可直接使用以下开工指令：
 
-> 以本包 v4.1.248 / EC-248 为当前基线接续施工，下一次有效生产修复编号 EC-249。先核对 FINAL_PACKAGE_CHECK.txt 中最近一次实际回归。通读 AGENTS.md、DESIGN、DATA_SPEC、整体施工方案、当前状态、最新实测证据及待验事项；继承全部现有实现，按正式规范选择一个有明确证据、实际价值的工程问题必要时完成下一项有明确证据的 EC。先复现再修复，执行真实相关回归，保留设计、配置、数据契约、完整跨步梯度、统一生成及既有测试。记录实际结果和边界；完成生产修复后同步工程版本并交付完整精简 ZIP。若仅完成诊断、尚无真实修复或环境受限，如实记录，不虚增 EC。目标设备和真实数据库实测按 DESIGN §11.2 统一推进。
+> 以本包 v4.1.249 / EC-249 为当前基线接续施工，下一次有效生产修复编号 EC-250。先核对 FINAL_PACKAGE_CHECK.txt 中最近一次实际回归。通读 AGENTS.md、DESIGN、DATA_SPEC、整体施工方案、当前状态、最新实测证据及待验事项；继承全部现有实现，按正式规范选择一个有明确证据、实际价值的工程问题必要时完成下一项有明确证据的 EC。先复现再修复，执行真实相关回归，保留设计、配置、数据契约、完整跨步梯度、统一生成及既有测试。记录实际结果和边界；完成生产修复后同步工程版本并交付完整精简 ZIP。若仅完成诊断、尚无真实修复或环境受限，如实记录，不虚增 EC。目标设备和真实数据库实测按 DESIGN §11.2 统一推进。
 
 当前训练优化执行引擎、自主生成、几何评分、固定集合正式评价及权重文件闭环已实现。训练、独立 JSON、checkpoint 评价及推理 CLI 均已接通正式后端；失败路径以非零退出码结束，不生成虚假的模型、预测或指标。包内不包含预训练权重或真实数据。
 
@@ -89,7 +89,7 @@ py -3.11 -m venv .venv
 .\.venv\Scripts\python.exe infer.py --help
 ```
 
-现有统一测试入口覆盖数据、几何、各级网络及缓存、完整跨步梯度、正式监督、训练优化、评价事务、权重、推理、导出、日志和诊断，并保留截至 EC-248 的全部专项回归代码。正式模型测试应依据 DESIGN §11 和验收清单完整补齐；目标设备/真实数据未测项与未完成代码须明确区分。
+现有统一测试入口覆盖数据、几何、各级网络及缓存、完整跨步梯度、正式监督、训练优化、评价事务、权重、推理、导出、日志和诊断，并保留截至 EC-249 的全部专项回归代码。正式模型测试应依据 DESIGN §11 和验收清单完整补齐；目标设备/真实数据未测项与未完成代码须明确区分。
 
 正式网络接口供训练与生成外层调用：`RGFormer(model, geometry)`；新训练显式 `initialize_for_training(h0)`（部署严格加载不执行）；`set_runtime(sampling_seed=..., grid_resolution=..., compute=..., checkpoint=...)`；样本 autocast 内依次 `encode(points, point_mask)`、`init_decode_state(memory)`、`decode_step(memory, state, prev_plate)`。输入 FP32 XYZ 和 bool mask，第一次传 `None`，仅在外层 ADD 后把候选 Plate 传入下一步。网络不作 EOS 判定或限制历史长度；阶段全局 matmul precision、冻结由训练引擎负责，生成运行保护由已实现的统一生成外层负责；正式训练损失与单样本反向已实现。
 

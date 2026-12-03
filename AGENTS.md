@@ -2,13 +2,13 @@
 
 ## 任务与恢复基线
 
-当前工程基线为 v4.1.248 / EC-248，原阶段 A–C 实际源码闭环保持，后续继续以**有证据的真实生产缺陷**为 EC 入口；不从零重建、不另设计网络或数据流程。用户独立准备按 DATA_SPEC 处理的真实工业数据。
+当前工程基线为 v4.1.249 / EC-249，原阶段 A–C 实际源码闭环保持，后续继续以**有证据的真实生产缺陷**为 EC 入口；不从零重建、不另设计网络或数据流程。用户独立准备按 DATA_SPEC 处理的真实工业数据。
 
-EC-248 修复真实 Geometry EMA 复合反向中 gate logit VJP 与可学习 scale 先行 FP32 相乘的范围及低位损失。旧 EC-247 将 `dl*scale` 舍入后传入私有交叉池化；有限因子可能产生 Inf/0，导致后续特征梯度 NaN 或丢失本可表示的残差。新版将已存储 logit VJP 和每组 token-constant scale 分别传入实际两条特征反向路径，在有限风险 lane 中联合私有 Softmax 竞争、有效 token 均值、另一池化直接消息与互补融合直接梯度后一次舍入。真实共享/独立双组模块 FP32/CPU BF16 的原 NaN 输入及点式分支 bias 梯度恢复为预期有限 ±2**127。原前向、JVP、gate 参数归约、参数布局、正式配置、依赖、权重 schema 和训练算法不变。
+EC-249 修复真实 Geometry EMA 的 gate_scale / gate_bias 参数反向中仍存在的逐 token FP32 舍入断点。旧 EC-248 先把每个 token 的通道收缩与 Sigmoid 斜率乘积舍入为 logit VJP，再乘 score 或沿 batch/token 归约；有限源局部下溢、溢出和正常大数的低字抵消可能使真实可表示的组参数梯度变为零、Inf 或 NaN。新版仅在有限风险组中使用真实已存储 a/z、融合上游梯度、logit 斜率因子及 score，跨通道、样本、token 联合有符号整数归约并一次 RN-even FP32 舍入。实际双组共享/独立 FP32、CPU BF16 模块的饱和门控 scale 梯度由0恢复为约4.33e-34 / -1.59e-34，四个半最小次正规 bias 项的累计由0恢复为±2**-148；冻结特征的参数独立训练中，局部超范围的旧 NaN 恢复为±1。原前向、EC-239/241 JVP、EC-248 特征 VJP、普通解析高阶图、参数布局、正式配置、依赖、权重 schema 与训练算法保持。
 
-适用范围：DESIGN §3.3 / §8.3。令 d_t 为已存储 gate logit 梯度、s 为每组已存储的 token-constant scale、D_i=Σ_t(d_t m_it)、P=Σ_j p_j、W=Σ_j(p_j D_j)、n=max(1,有效 token 数)。候选 lane 计算 `[s·p_i(P·D_i-W)+n·(s·q_i·d_t+c_t·v_it)]/n`；s 只乘两个私有池化贡献，不乘直接融合贡献。保留 EC-247 普通解析图，复用原 35-limb 工作区并为额外 FP32 因子扩展至 45-limb、2**-745 单位，原分块为最多64行/1024 key 行、每 bank 65536 产品项、1024 选中 lane，分母按存储 FP32 有效计数长除法与余数 sticky。在原 EC-247 风险筛选之外，检查活跃有限仿射乘积的零/次正规、最大有限边界与非有限结果，并恢复由有限源 Inf*0 污染的原本零贡献。真实非有限存储源、活跃无效 token、非候选强方向与真实最终 Inf 保持原语义。风险筛选不构成全域误差界，不重算上游 sigmoid logit VJP，不承诺恢复已经舍入的 logit 低位、BF16/FTZ、其他正常带内乘积误差、跨 micro-batch 或优化器范围，不保证极端高阶 AD、torch.func/vmap 或嵌套 level。普通反向增加仿射范围和活动位筛选；选中工作区较 EC-247 增大，实际候选比例、设备同步、显存/吞吐仍待目标容量测量，不宣称加速。
+适用范围：DESIGN §3.3 / §8.3 的 Geometry EMA 私有 [B,G,T,C] 特征融合和 [1,G,1] 组门控参数。令 r_bt=Σ_c g_btc(z_btc-a_btc)，f 为 |logit|<=160 时原存储平方根斜率因子，远尾为存储 quarter-exp，k 分别为2或4；选中组 bias 梯度计算 Σ_bt r_bt f_bt**k，scale 梯度计算 Σ_bt score_bt r_bt f_bt**k。直接复用 EC-242 双点积和斜率整数工具，使用44/54-limb、2**-894/2**-1043单位统一两种斜率表示；按最多1024 token行、每银行65536个乘积项分块，移位数字先拆高低 limb 后归约避免 int64 累加溢出。候选依据真实活跃的存储差、局部 dlogit 首个正常 binade 以下或最大有限值以下64 ULP至非有限、参数归约绝对和非有限或最终相对绝对和2**-18近抵消/范围风险；这些不是全域误差界。保留 EC-243 未选路径和原解析梯度图；真实非有限相关源、活跃无效 token 保持原算术，真最终 Inf 不有限化。scale 专属 score 非有限不阻止独立 bias 修复；支持只训练 gate 参数的冻结特征路径。保证的是选中已存储因子的联合一次舍入，不保证超越函数全域正确舍入。不恢复上游 score/BF16/FTZ 已丢位，不扩展到 EC-248 特征 VJP 所消费的已舍入 dlogit、跨 micro-batch 梯度累积或优化器，不承诺极端高阶 AD、torch.func/vmap 或嵌套 level。普通反向增加活跃/有限源筛选及参数风险归约；选中组可能为 scale 与 bias 分别扫描原通道点积并增加整数工作区和设备同步，分块仅约束选中整数乘积项，不是全局显存上限，不宣称加速。
 
-Linux CPU / Python 3.13.5 / PyTorch 2.10.0+cpu，OMP/MKL/OpenBLAS 线程2，CUDA 不可用。基线真实两组模块复现 gate logit VJP=±2**28、scale=2**100，旧 score VJP=±Inf，输入及点式 bias 梯度 NaN；新版同输入恢复 ±2**127，原 gate scale/bias 梯度和 forward 保持。新增两项专项首次执行先发现测试续行语法错误，修正后定位有限源溢出导致数学上不活跃 lane 仍 NaN 的真实遗漏，扩大有限风险行的非有限零贡献修复后，两项通过（0.774s）。最终 Geometry EMA 全类27项（含两项新增）加实际两板三步 checkpoint forward AD 1项，同次28项全部通过（12.195s，退出码0），0失败、0错误、0跳过。覆盖独立 Fraction/RN-even 位参考、正负溢出/下溢、正常乘积低字、次正规、真实 Inf/NaN、零 scale、无效活跃源、非连续布局、非二进制计数、跨1024 lane、普通高阶图与真实共享/独立组 CPU BF16。未重跑完整 test_core、全部 CLI 或训练引擎。宿主无关 spreadsheet runtime warmup 与 Torch JIT 弃用警告不影响已完成测试退出码。
+Linux CPU / Python 3.13.5 / PyTorch 2.10.0+cpu，OMP/MKL/OpenBLAS 线程2，CUDA 不可用。基线真实双组模块 scale=0、logit=160、z=2**110、融合上游2**-100 时旧 scale 梯度0，新版约4.3299e-34；logit=161 的独立远尾表示也恢复。四个 logit=0、z=2**-68、上游2**-80 的半最小次正规项旧 bias 梯度0，新版2**-148。新增两项实际功能专项首次同次运行通过（1.023s）；首次30项组合通过（10.505s）。补充独立参数请求和冻结特征真实旧路径反事实后，最终源码同次运行 Geometry EMA 全类29项与真实两板三步 checkpoint forward AD 1项，30项全部通过（10.457s，退出码0），0失败、0错误、0跳过。独立 Fraction/RN-even 位参考覆盖跨样本正常低字抵消、局部±Inf到有限、真最终Inf、正负次正规、160/161混合斜率单位、非连续布局、真实非有限源、活跃无效 token、score 非有限的独立 bias、1025行跨工作块、仅一个参数梯度、共享/独立双组 FP32/CPU BF16、冻结特征实际路径、原前向与既有普通高阶 AD。未重跑完整 test_core、CLI、训练引擎及完整非 EMA Observation/SpatialAttention/Hierarchy；宿主无关 spreadsheet runtime warmup 警告及 Torch JIT 弃用警告不影响 unittest 退出码。
 
 历轮施工证据统一查阅 `CONSTRUCTION_REPORT.md`，全部有效待验查阅 `DEFERRED_VALIDATION.md`，验收状态查阅 `CONSTRUCTION_CHECKLIST.md`。整理前入口文档原文保留在 Git 提交 `d2f9f55563fb46d408998572d47e1f47bae85836`（例如 `git show d2f9f55563fb46d408998572d47e1f47bae85836:AGENTS.md`），不在现行入口反复复制历史记录。
 
@@ -20,7 +20,7 @@ Linux CPU / Python 3.13.5 / PyTorch 2.10.0+cpu，OMP/MKL/OpenBLAS 线程2，CUDA
 - `AUDIT.md`（原规范消歧内容与剩余风险）
 - `PROJECT_STATUS.md`（现行实现与接口契约）
 - `FINAL_PACKAGE_CHECK.txt`（最近交付核验及本次恢复基线实测）
-- `CONSTRUCTION_REPORT.md`（关键历史实测、EC-246 生产证据；按问题定位历史 EC）
+- `CONSTRUCTION_REPORT.md`（关键历史实测、EC-249 生产证据；按问题定位历史 EC）
 - `DEFERRED_VALIDATION.md`（全部现行待验及专项入口）
 
 以规范为准，正文与默认 YAML 联合解释。对于规范明确的行为，按原公式、参数归属、层顺序、缓存语义和精度实现；不凭经验替换。测试可使用固定的小容量网络和测试替身，但正式实现只有一套后端。
@@ -48,7 +48,7 @@ Linux CPU / Python 3.13.5 / PyTorch 2.10.0+cpu，OMP/MKL/OpenBLAS 线程2，CUDA
 
 ## 恢复施工与交付入口
 
-下一次实际生产修复从 **EC-249** 接续；真实修复优先级以实测失败、规范偏差、核心训练/生成链路可靠性和实际资源问题为依据。EC-248 已明确的未覆盖边界是可核查候选，不预设必须沿数值边界无限扩展；只有复现具有生产意义的问题才进入正式施工。最新实际回归见 FINAL_PACKAGE_CHECK.txt。
+下一次实际生产修复从 **EC-250** 接续；真实修复优先级以实测失败、规范偏差、核心训练/生成链路可靠性和实际资源问题为依据。EC-249 已明确的未覆盖边界是可核查候选，不预设必须沿数值边界无限扩展；只有复现具有生产意义的问题才进入正式施工。最新实际回归见 FINAL_PACKAGE_CHECK.txt。
 
 1. 解压后在工程根目录运行 `python tools/check_package.py`，核对 `VERSION`、`rgformer.__version__`、Git 状态和已有测试证据；执行 `git status --short`、`git rev-parse HEAD` 和 `git fsck --full`。正常开发修改后使用 `--fixtures-only`，交付前重建 SHA256 清单。
 2. 先复现有证据的失败或规范偏差；优先保障真实训练/推理链路、数值与梯度正确性、状态事务、资源可用性及目标设备验证准备。可用环境中实际执行相关回归；涉及共享底层数学或整网语义时安排足够的组合/整网回归。不因环境缺失制造假测试或改小正式模型。
