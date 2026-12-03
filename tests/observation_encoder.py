@@ -2840,6 +2840,171 @@ class TestGeometryEMA(unittest.TestCase):
                 for a_grad, b_grad in zip(a_grads,b_grads):
                     torch.testing.assert_close(a_grad,b_grad,rtol=1e-5,atol=1e-6)
 
+    def test_cross_pool_feature_vjp_mean_quotient_reuse(self):
+        """EC-261: selected keys share exact quotients across token chunks."""
+        from fractions import Fraction
+        import rgformer._softmax_contraction as sc
+        from tests.geometry_convolution import _rational_reference_bits
+
+        F = Fraction.from_float
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            gen = torch.Generator().manual_seed(261)
+            shape = (2, 3, 5, 263)
+            tiny = 2.**-149
+            # Transposed, noncontiguous feature banks; independent rows have
+            # different real or synthetic stored divisors. The large counts
+            # exercise the numeric kernel without allocating huge sequences.
+            m = torch.randn(shape[:2]+(shape[-1],shape[-2]),
+                            generator=gen).transpose(-2,-1).to(device)
+            fg = torch.randn(shape[:2]+(shape[-1],shape[-2]),
+                             generator=gen).transpose(-2,-1).to(device)
+            g = torch.randn(shape[:2]+(shape[-1],),generator=gen).to(device)
+            c = torch.rand(shape[:2]+(1,shape[-1]),generator=gen).to(device)
+            p = torch.tensor([[[.5,.5,0.,-0.,0.],
+                               [.5,.25,tiny,-0.,.125],
+                               [.25,.25,.125,.25,.125]],
+                              [[0.,1.,0.,-0.,0.],
+                               [.75,.125,.125,0.,-0.],
+                               [.5,.5,0.,0.,-0.]]],device=device)
+            q = torch.tensor([[[.5,0.,.25,.25,-0.],
+                               [tiny,.125,.75,.125,0.],
+                               [.125,.25,.125,.25,.25]],
+                              [[.25,0.,.25,.25,.25],
+                               [.5,.5,0.,0.,-0.],
+                               [0.,0.,1.,0.,-0.]]],device=device)
+            count = torch.tensor([[3.,257.,16777219.],[2.**40,2.**63,1.]],
+                                 device=device)
+            scale = torch.tensor([[1.,-2.**100,2.**-100],[0.,-1.,1.]],
+                                 device=device)
+            valid = torch.ones_like(g,dtype=torch.bool)
+            valid[0,0] = False
+            valid[0,0,[0,2,3]] = True
+            valid[0,1,[1,65,129,193,260,262]] = False
+            valid[1,2] = False
+            valid[1,2,0] = True
+            # Cancellation across zero and an exact fractional mean at
+            # count=3. Also exercise negative rounding to zero at count=1.
+            m[0,0].zero_()
+            g[0,0].zero_()
+            fg[0,0].zero_()
+            m[0,0,0,0] = 12.-2.**-20
+            g[0,0,[0,2,3]] = torch.tensor([1.,-2.,2.],device=device)
+            m[1,2].zero_()
+            g[1,2].zero_()
+            fg[1,2].zero_()
+            m[1,2,0,0] = tiny
+            g[1,2,0] = 1.
+            # Finite full-range factors, including genuine final overflow.
+            m[0,1,0,0] = 2.**120
+            g[0,1,0] = 2.**30
+            fg[0,2,1,4] = -2.**127
+            c[0,2,0,4] = 1.
+            m.masked_fill_(~valid.unsqueeze(-2),0.)
+            g.masked_fill_(~valid,0.)
+            fg.masked_fill_(~valid.unsqueeze(-2),0.)
+            candidates = valid.unsqueeze(-2).expand(shape).clone()
+            candidates[0,1,2] = False
+            candidates[0,2,:,::2] = False
+            candidates[1,0] = False
+            candidates[1,0,1,7] = True
+            candidates[1,1,4] = False
+            ordinary = torch.full_like(m,17.)
+            ordinary[~candidates] = -0.
+            # Obtain the actual stored factors once; all expected values
+            # below are independent rational arithmetic, not the old kernel.
+            pp,qq,mm,gg,ff,cc,nn,ss,sel = [v.cpu().tolist() for v in
+                (p,q,m,g,fg,c,count,scale,candidates)]
+            expected_keys = int(candidates.any(-1).sum())
+            for fusion,scaled in ((False,False),(True,False),
+                                  (False,True),(True,True)):
+                with self.subTest(device=device,fusion=fusion,scaled=scaled):
+                    # Force multiple token blocks in the production helper
+                    # without needing a huge artificial network capacity.
+                    with patch.object(sc,"_WEIGHTED_REPAIR_ITEMS",512), patch.object(
+                            sc,"_divide_fp32_radix_magnitude",
+                            wraps=sc._divide_fp32_radix_magnitude) as divide:
+                        result = sc._cross_pool_feature_values(
+                            p,q,m,g,count,candidates,ordinary,
+                            fusion_g=fg if fusion else None,
+                            fusion_coeff=c if fusion else None,
+                            row_scale=scale if scaled else None)
+                    self.assertEqual(sum(call.args[0].shape[0]
+                                         for call in divide.call_args_list),expected_keys)
+                    self.assertTrue(all(call.args[0].shape[0]<=1024
+                                        for call in divide.call_args_list))
+                    actual = result.contiguous().view(torch.int32).cpu().tolist()
+                    for b in range(shape[0]):
+                        for j in range(shape[1]):
+                            prob = [F(v) for v in pp[b][j]]
+                            other = [F(v) for v in qq[b][j]]
+                            upstream = [F(v) for v in gg[b][j]]
+                            mass = sum(prob)
+                            dots = [sum((F(v)*u for v,u in zip(row,upstream)),
+                                        Fraction()) for row in mm[b][j]]
+                            moment = sum(pr*d for pr,d in zip(prob,dots))
+                            factor = F(ss[b][j]) if scaled else Fraction(1)
+                            divisor = F(nn[b][j])
+                            for k in range(shape[2]):
+                                mean = factor*prob[k]*(mass*dots[k]-moment)/divisor
+                                for t,selected in enumerate(sel[b][j][k]):
+                                    if not selected:
+                                        self.assertEqual(actual[b][j][k][t],-(1<<31))
+                                        continue
+                                    expected = mean+factor*other[k]*upstream[t]
+                                    if fusion:
+                                        expected += F(ff[b][j][k][t])*F(cc[b][j][0][t])
+                                    self.assertEqual(actual[b][j][k][t],
+                                                     _rational_reference_bits(expected),
+                                                     (b,j,k,t))
+                    self.assertEqual(actual[1][2][1][0],-(1<<31))
+
+    def test_cross_pool_feature_vjp_quotient_real_geometry_ema(self):
+        """EC-261: actual long shared/independent gate recovers all lanes."""
+        import rgformer._softmax_contraction as sc
+
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            for shared in (False,True):
+                module = self._zero_depth_ema(
+                    4,2,shared,1.,torch.tensor([2.,2.])).to(device).eval()
+                with torch.no_grad():
+                    module.gate_bias.fill_(-2.)
+                mask = torch.ones((2,67),dtype=torch.bool,device=device)
+                mask[0,[1,65]] = False
+                mask[1] = False
+                x = torch.full((2,67,4),float("nan"),device=device)
+                x[mask] = torch.tensor(
+                    [2.**-30,-2.**-30,2.**-30,-2.**-30],device=device)
+                x.requires_grad_()
+                g = torch.zeros_like(x)
+                g[mask] = 2.**120
+                args = tuple(layer.last.bias for layer in module.pointwise)+(
+                    x,module.gate_scale,module.gate_bias)
+                calls = []
+                recover = sc._cross_pool_feature_values
+
+                def track(*args,**kwargs):
+                    candidates = args[5]
+                    with patch.object(sc,"_divide_fp32_radix_magnitude",
+                                      wraps=sc._divide_fp32_radix_magnitude) as divide:
+                        value = recover(*args,**kwargs)
+                    calls.append((int(candidates.sum()),int(candidates.any(-1).sum()),
+                                  sum(call.args[0].shape[0] for call in divide.call_args_list)))
+                    return value
+
+                with patch.object(sc,"_cross_pool_feature_values",side_effect=track):
+                    y = module(x,mask,None,message_chunk=1)
+                    grads = torch.autograd.grad(y,args,g)
+                self.assertGreater(len(calls),0)
+                self.assertGreater(sum(lanes for lanes,_,_ in calls),100)
+                self.assertTrue(all(keys==divided for _,keys,divided in calls))
+                target = torch.tensor([-2.**89,2.**89],device=device)*65
+                for grad in grads[:-3]:
+                    torch.testing.assert_close(grad,target*(2 if shared else 1),
+                                               rtol=0.,atol=0.)
+                self.assertTrue(all(torch.isfinite(v).all() for v in grads))
+                self.assertTrue((y[~mask]==0.).all())
+                self.assertTrue((grads[-3][~mask]==0.).all())
+
     def test_cross_pool_fusion_feature_vjp_real_geometry_ema(self):
         """EC-247: full module preserves a low word across both final paths."""
         import rgformer.geometry_ema as gm
