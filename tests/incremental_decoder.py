@@ -553,6 +553,62 @@ class TestDecoderMath(unittest.TestCase):
         for grad in zero_grads:
             torch.testing.assert_close(grad, torch.zeros_like(grad), rtol=0, atol=0)
 
+    def test_history_relation_stable_forward_ad(self):
+        cfg = deepcopy(self.cfg["model"])
+        cfg["decoder"]["layers"] = 1
+        cfg["decoder"]["relation_bias"]["enabled"] = True
+        cfg["decoder"]["relation_bias"]["hidden_dims"] = []
+        decoder = Decoder(cfg).eval()
+        attention = decoder.layers[0].self_attention
+        # A genuine relation-bias MLP, not a synthetic dot replacement.
+        with torch.no_grad():
+            attention.relation.last.weight.zero_()
+            attention.relation.last.bias.zero_()
+            attention.relation.last.weight[0, 3] = 1.
+            attention.relation.last.weight[1, 5] = 1.
+        # The chosen raw axes yield a normal with equal, positive x/z
+        # components. A center direction of enormous opposite x/z terms
+        # leaves the y component, rather than a rounded false zero.
+        raw = torch.tensor([[0., 0., 0., 1., 0., -1., -1., 2., -1., 1., 1., 1.]])
+        plate = parameterize_plate(raw, 1e-6)
+        normal = plate.rotation[..., 2].detach()
+        self.assertEqual(normal[0, 0].item(), normal[0, 2].item())
+        self.assertGreater(normal[0, 1].item(), 0.)
+        centers = torch.tensor([[[1., 1., 1.], [0., 0., 0.]]])
+        normals = normal[:, None, :].expand(1, 2, 3).contiguous()
+        direction = torch.tensor([[[2.**100, 1., -2.**100], [0., 0., 0.]]])
+        for dtype in (torch.float32, torch.bfloat16):
+            for grad in (True, False):
+                with torch.set_grad_enabled(grad), torch.autograd.forward_ad.dual_level():
+                    dual = torch.autograd.forward_ad.make_dual(
+                        centers.detach().requires_grad_(grad), direction)
+                    relations = history_relations(dual, normals)
+                    primal, tangent = torch.autograd.forward_ad.unpack_dual(relations)
+                    torch.testing.assert_close(primal, history_relations(centers, normals),
+                                               rtol=0, atol=0)
+                    # Latest plate relative to itself and the BOS key are
+                    # direction-free; the earlier real plate retains both
+                    # radial and signed-normal projection derivatives.
+                    expected = torch.tensor([1/math.sqrt(3), normal[0, 1].item()])
+                    torch.testing.assert_close(tangent[0, 0, [3, 5]], expected,
+                                               rtol=2e-6, atol=0)
+                    self.assertEqual(tangent[0, 1].count_nonzero().item(), 0)
+                    bias = attention.relation_mask(relations, 1, dtype)
+                    bp, bd = torch.autograd.forward_ad.unpack_dual(bias)
+                    self.assertEqual(bp.dtype, dtype)
+                    self.assertEqual(bd.dtype, dtype)
+                    torch.testing.assert_close(bd[0, :2, 0, 1], expected.to(dtype),
+                                               rtol=0, atol=0)
+                    self.assertEqual(bd[..., 0].count_nonzero().item(), 0)
+                    self.assertEqual(bd[..., 2].count_nonzero().item(), 0)
+        # Normal training still has the original center and normal VJPs.
+        c = centers.clone().requires_grad_()
+        n = normals.clone().requires_grad_()
+        output = attention.relation_mask(history_relations(c, n), 1, torch.float32)
+        grads = torch.autograd.grad(output.sum(), (c, n))
+        self.assertTrue(all(torch.isfinite(v).all() for v in grads))
+        self.assertGreater(grads[0].abs().sum().item(), 0.)
+
     def test_history_projection_vjp_in_actual_incremental_relation_bias(self):
         # Fixed normal and displacement that previously rounded to a false
         # zero, so abs erased both center and rotation VJPs.

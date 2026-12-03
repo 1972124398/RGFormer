@@ -101,11 +101,12 @@ def history_relations(centers: torch.Tensor, normals: torch.Tensor):
         # the original vector/norm features and for the projection VJP.
         # Only the signed normal projections consume this rounding metadata.
         with torch.no_grad():
-            opposite = -c[:, -1:, :]
-            use_c = c.abs() >= opposite.abs()
-            large = torch.where(use_c, c, opposite)
-            small = torch.where(use_c, opposite, c)
-            delta_tail = small - (delta - large)
+            primal_c, primal_delta = c.detach(), delta.detach()
+            opposite = -primal_c[:, -1:, :]
+            use_c = primal_c.abs() >= opposite.abs()
+            large = torch.where(use_c, primal_c, opposite)
+            small = torch.where(use_c, opposite, primal_c)
+            delta_tail = small - (primal_delta - large)
         # Compute the three signed projections together, then apply abs
         # to their actual FP32 values. In particular, near-coplanar and
         # near-orthogonal histories must not acquire false zero gradients

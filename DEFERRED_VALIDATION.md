@@ -1,10 +1,10 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.218 / EC-218。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.219 / EC-219。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-本轮新增 EC-218 6D 旋转稳定局部 JVP 与实际板件预测 Head 专项，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
+本轮新增 EC-219 空间范数与三维投影稳定 JVP 及 Decoder 历史关系专项，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -1465,3 +1465,20 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；两项新增功
 - `tests.foundation_geometry.TestPlateGeometry.test_rotation_prediction_head_forward_ad`
 
 其余直接相关回归见 CONSTRUCTION_REPORT.md。全部历史有效待验保留。
+
+
+## EC-219 · 空间范数与三维投影稳定 JVP 及 Decoder 历史关系
+
+EC-219 自主选择 EC-218 明确保留的空间 norm/dot 前向自动微分缺口。基线 v4.1.218 实际 dual 测试中，`spatial_norm` 和 `spatial_norm_half_units` 带反向图时报 NotImplementedError；no_grad 下 x=[1,1,1]、dx=[2**100,1,-2**100] 的范数方向错误为0（应为1/√3），`spatial_dot3(x,[1,1,1])` 的方向也错误为0（应为1）。`rgformer/geometry.py` 为普通范数与半单位范数补充解析 JVP 及真实 dual 分流，普通方向沿用原缩放范数和极小分量 VJP 算术，候选行从实际 FP32 存储因子累计 C=Σ(x·dx)、Q=Σ(x²)，复用21-limb radix-2**30 整数累加、平方比 midpoint 比较及最近偶数舍入，直接恢复 C/√Q 或选中半单位 C/(2√Q)，避免先舍入点积、方向、溢出或提前减半。三维投影新增 dual 专用解析分支，联合 da·b+a·db 的最多六个带符号乘积，复用原有选中整数乘积和恢复；普通非 dual 投影与训练 VJP 保持原图。历史中心差 low word 明确由 primal 产生并 detach，继续仅作 primal 数值修复元数据，不作为新增可微输入；JVP 与原双线性 VJP 一致。正式七维历史关系、模型参数、配置、权重 schema、几何定义、监督公式及原非重入 checkpoint 训练语义不变，无新增 FP64 生产算子、持久状态或新依赖。
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增3项功能专项首次全部通过（0.881秒），随后与44项直接相关既有回归同次全部通过（47项，4.814秒，0失败、0错误、0跳过，退出码0）。范数覆盖实际非连续 FP32 输入、带图/no_grad、真实零、正负最小次正规、宽指数相消、有限输入真实最终 Inf、半单位保留可表示结果及独立240位 Decimal 数学参考；混合导数对独立 FP64 正常尺度公式通过。三维投影覆盖双方向乘积联合抵消、两个半次正规乘积联合恢复、单方向、标量和广播、分离元数据、真实非有限和真实最终溢出，并核对正常尺度 mixed AD 及 dual primal VJP。真实 Decoder 层 `HistoryAttention.relation_mask` 从实际 6D 参数化板件法向、历史中心 dual 经七维 `history_relations` 及其学习关系 MLP 得到距离和法向投影方向，FP32/BF16 偏置输出均保留正确方向；BOS 与自身关系保持零方向，原训练反向有限。完整 TestPlateGeometry、既有历史近共面与中心差尾字补偿、宽/极小点积、稀疏候选工作区、实际增量关系偏置、跨步训练梯度及 checkpoint 等价回归通过。CUDA 不可用；解释器启动时与工程无关的 spreadsheet runtime warmup 警告及 Torch JIT 弃用警告不影响 unittest 退出码。
+
+本轮自主范围为共享空间范数（含三维半单位范数）和三维点积的局部 `torch.autograd.forward_ad`，以及真实 Decoder 历史关系到实际层 relation_mask 输出的链路（不启用 checkpoint），并非完整 SDPA、整网、全部监督或坐标采样方向的 forward AD 验收；不宣称 `torch.func.jvp`、vmap、非重入 checkpoint 的 forward AD 或极端高阶导数正确舍入。数值恢复仅针对选中的有限实际存储因子：相对抵消 |result|≤mass/3、非零微小项、非有限中间结果、上 binade，范数另检查丢失的 norm；选择阈值为本轮自主的保守实现细节，未选普通行维持 FP32 近似。零向量沿用原零次梯度约定，半单位标志由 primal 固定；真实非有限和不可表示最终结果不有限化，不恢复上游 BF16/FTZ 已丢失位，不改变原中心差、角点及 primal 投影数值修复范围。selected-value 修复仅保证选中有限因子的一次舍入，普通解析图仍承担 mixed AD；风险行内部的整数平方比比较、候选 nonzero 和可能的设备同步、临时张量及性能尚未目标实测，65536项分块预算不是全局内存上限；不声称加速。角点构造、监督自定义算子及其他整网 forward AD 缺口保留后续独立处理。目标 Windows/Python3.11/CUDA FP32/BF16、FTZ、实际整数归约与半单位中点、候选资源、正式容量和长序列吞吐、全量 test_core/CLI、完整训练、真实数据学习与正常 EOS、真实 TensorBoard、第三方 PLY、P5 尚待最终集中验证。EC-01 至 EC-218 所有历史有效待验（含 EC-200 未完成扩展28项回归）继续保留；不要求用户逐轮分散验证。
+
+目标设备专项入口（最终集中验证）：
+
+- `tests.foundation_geometry.TestPlateGeometry.test_spatial_norm_stable_forward_ad`
+- `tests.foundation_geometry.TestPlateGeometry.test_spatial_dot_stable_forward_ad`
+- `tests.incremental_decoder.TestDecoderMath.test_history_relation_stable_forward_ad`
+
+目标设备重点核查宽方向相消、半单位标志及一次舍入、次正规/FTZ、实际 FP32/BF16 偏置、整数累加与平方比 midpoint 搜索、设备同步及工作区。其余直接相关回归入口见 CONSTRUCTION_REPORT.md。所有历史有效待验保留。

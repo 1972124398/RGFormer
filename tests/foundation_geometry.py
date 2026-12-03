@@ -1,4 +1,5 @@
 import math
+from decimal import Decimal, localcontext
 import unittest
 from unittest.mock import patch
 
@@ -8,7 +9,7 @@ from rgformer.geometry import (
     Plate, D4_PERMUTATIONS, rotation_6d_to_matrix, positive_size, size_initial_bias,
     parameterize_plate, midplane_corners, solid_corners, stack_plates, take_plates,
     local_to_world, world_to_local, history_geometry, geometry_is_finite,
-    require_finite_predictions, spatial_norm,
+    require_finite_predictions, spatial_norm, spatial_norm_half_units, spatial_dot3,
 )
 
 
@@ -73,6 +74,133 @@ class TestPlateGeometry(unittest.TestCase):
         eye=torch.eye(3).expand_as(r)
         torch.testing.assert_close(r.transpose(-1,-2)@r,eye,rtol=1e-5,atol=1e-5)
         torch.testing.assert_close(torch.linalg.det(r),torch.ones(r.shape[:-2]),rtol=1e-5,atol=1e-5)
+
+    def test_spatial_norm_stable_forward_ad(self):
+        # Exact stored-word dot and high-precision sqrt reference. A
+        # float64 dot alone loses the central residual in the first row.
+        maximum = torch.finfo(torch.float32).max
+        u = 2.0 ** -149
+        x = torch.tensor([
+            [1., 1., 1.], [1., 1., 1.],
+            [maximum, maximum, maximum], [maximum, u, -u],
+            [1., 0., 0.], [0., 0., 0.], [u, 0., 0.],
+            [1.e-30, -2.e-30, 3.e-30], [1.e30, 1.e-30, 0.],
+        ])
+        dx = torch.tensor([
+            [2.**100, 1., -2.**100], [-2.**100, -1., 2.**100],
+            [maximum, maximum, maximum], [0., maximum, 0.],
+            [u, 1., 2.], [2., -3., 4.], [-u, 1., 0.],
+            [.25, -.75, 1.5], [0., 1.e30, 0.],
+        ])
+        # Noncontiguous storage, including all-zero and wide rows.
+        x, dx = x.T.contiguous().T, dx.T.contiguous().T
+        for packed in (False, True):
+            for grad in (True, False):
+                with torch.set_grad_enabled(grad), torch.autograd.forward_ad.dual_level():
+                    v = x.detach().requires_grad_(grad)
+                    dual = torch.autograd.forward_ad.make_dual(v, dx)
+                    if packed:
+                        result, units = spatial_norm_half_units(dual)
+                        self.assertIsNone(torch.autograd.forward_ad.unpack_dual(units).tangent)
+                    else:
+                        result, units = spatial_norm(dual), torch.zeros(x.shape[0], dtype=torch.bool)
+                    primal, tangent = torch.autograd.forward_ad.unpack_dual(result)
+                    expected_primal = (spatial_norm_half_units(x)[0] if packed
+                                       else spatial_norm(x))
+                    torch.testing.assert_close(primal, expected_primal, rtol=0, atol=0)
+                    reference = []
+                    with localcontext() as ctx:
+                        ctx.prec = 240
+                        for a, b, half in zip(x.tolist(), dx.tolist(), units.tolist()):
+                            a = [Decimal.from_float(i) for i in a]
+                            b = [Decimal.from_float(i) for i in b]
+                            q = sum(i*i for i in a)
+                            c = sum(i*j for i, j in zip(a, b))
+                            reference.append(float(c / q.sqrt() / (2 if half else 1))
+                                             if q else 0.)
+                    torch.testing.assert_close(tangent, torch.tensor(reference),
+                                               rtol=2e-6, atol=0.)
+                    # Selected lanes must preserve the exact small storage
+                    # word, including signed subnormal and overflow units.
+                    self.assertEqual(tangent[0].item(), torch.tensor(1/math.sqrt(3)).item())
+                    self.assertEqual(tangent[1].item(), -tangent[0].item())
+                    self.assertEqual(tangent[3].item(), u / (2 if units[3] else 1))
+                    self.assertEqual(tangent[4].item(), u)
+                    self.assertEqual(tangent[6].item(), -u)
+                    self.assertEqual(tangent[5].item(), 0.)
+                    self.assertEqual(bool(torch.isfinite(tangent[2])), packed)
+        # Compare both inputs of the mixed derivative on a normal row.
+        x = torch.tensor([[.7, -.4, 1.2]], requires_grad=True)
+        dx = torch.tensor([[.2, .3, -.5]], requires_grad=True)
+        with torch.autograd.forward_ad.dual_level():
+            v = torch.autograd.forward_ad.make_dual(x, dx)
+            _, tangent = torch.autograd.forward_ad.unpack_dual(spatial_norm(v))
+            actual = torch.autograd.grad(tangent.sum(), (x, dx))
+        a, b = x.detach().double().requires_grad_(), dx.detach().double().requires_grad_()
+        ref = (a*b).sum(-1)/a.norm(dim=-1)
+        for got, want in zip(actual, torch.autograd.grad(ref.sum(), (a, b))):
+            torch.testing.assert_close(got, want.float(), rtol=3e-6, atol=1e-8)
+        with torch.no_grad(), torch.autograd.forward_ad.dual_level():
+            bad = torch.tensor([[float("nan"), 1., 0.], [1., 0., 0.]])
+            dv = torch.tensor([[1., 1., 1.], [float("inf"), 0., 0.]])
+            _, result = torch.autograd.forward_ad.unpack_dual(
+                spatial_norm(torch.autograd.forward_ad.make_dual(bad, dv)))
+            self.assertTrue(torch.isnan(result[0]))
+            self.assertTrue(torch.isinf(result[1]))
+
+    def test_spatial_dot_stable_forward_ad(self):
+        # Two tangent banks must be reduced jointly, even when either
+        # directional dot separately overflows. Test scalar and broadcast
+        # prefixes, detached subtraction metadata, signed subnormal ties.
+        u = 2.0**-149
+        a = torch.tensor([[2.**100, 1., 2.**100],
+                          [0.5, 0., 0.], [1., 1., 1.]])
+        b = torch.tensor([[2.**100, 1., 2.**100],
+                          [0.5, 0., 0.], [1., 1., 1.]])
+        da = torch.tensor([[2.**100, 1., 0.], [u, 0., 0.], [2.**100, 1., -2.**100]])
+        db = torch.tensor([[-2.**100, 2., 0.], [u, 0., 0.], [0., 0., 0.]])
+        for grad in (True, False):
+            with torch.set_grad_enabled(grad), torch.autograd.forward_ad.dual_level():
+                dual_a = torch.autograd.forward_ad.make_dual(a.requires_grad_(grad), da)
+                dual_b = torch.autograd.forward_ad.make_dual(b.requires_grad_(grad), db)
+                tail = torch.autograd.forward_ad.make_dual(torch.zeros_like(b), torch.ones_like(b))
+                primal, tangent = torch.autograd.forward_ad.unpack_dual(
+                    spatial_dot3(dual_a, dual_b, right_tail=tail))
+                torch.testing.assert_close(primal, spatial_dot3(a, b), rtol=0, atol=0)
+                torch.testing.assert_close(tangent, torch.tensor([3., u, 1.]), rtol=0, atol=0)
+                _, scalar = torch.autograd.forward_ad.unpack_dual(
+                    spatial_dot3(dual_a[2], b[2]))
+                self.assertEqual(scalar.item(), 1.)
+                _, neg = torch.autograd.forward_ad.unpack_dual(
+                    spatial_dot3(-dual_a[1], dual_b[1]))
+                self.assertEqual(neg.item(), -u)
+        # Broadcast both original operands; the analytic mixed derivative
+        # and the primal VJP of the dual path agree with independent math.
+        a = torch.tensor([[[.3, .8, -.2]], [[.5, -.1, .7]]], requires_grad=True)
+        b = torch.tensor([[.4, .2, .1], [-.8, .3, .5]], requires_grad=True)
+        da = torch.full_like(a, .25, requires_grad=True)
+        db = torch.full_like(b, -.15, requires_grad=True)
+        with torch.autograd.forward_ad.dual_level():
+            av = torch.autograd.forward_ad.make_dual(a, da)
+            bv = torch.autograd.forward_ad.make_dual(b, db)
+            primal, tangent = torch.autograd.forward_ad.unpack_dual(spatial_dot3(av, bv))
+            gp = torch.autograd.grad(primal.sum(), (a, b), retain_graph=True)
+            gt = torch.autograd.grad(tangent.sum(), (a, b, da, db))
+        aa, bb, ad, bd = [v.detach().double().requires_grad_() for v in (a, b, da, db)]
+        expected = (ad*bb+aa*bd).sum(-1)
+        torch.testing.assert_close(tangent, expected.float(), rtol=3e-6, atol=1e-8)
+        for got, want in zip(gp, torch.autograd.grad((aa*bb).sum(), (aa, bb), retain_graph=True)):
+            torch.testing.assert_close(got, want.float(), rtol=2e-6, atol=1e-8)
+        for got, want in zip(gt, torch.autograd.grad(expected.sum(), (aa, bb, ad, bd))):
+            torch.testing.assert_close(got, want.float(), rtol=2e-6, atol=1e-8)
+        with torch.no_grad(), torch.autograd.forward_ad.dual_level():
+            bad = torch.autograd.forward_ad.make_dual(
+                torch.ones(2, 3), torch.tensor([[float("inf"), 0., 0.],
+                                               [torch.finfo(torch.float32).max, 0., 0.]]))
+            _, tangent = torch.autograd.forward_ad.unpack_dual(
+                spatial_dot3(bad, torch.tensor([[0., 1., 1.], [2., 1., 1.]])))
+            self.assertTrue(torch.isnan(tangent[0]))
+            self.assertTrue(torch.isposinf(tangent[1]))
 
     def test_spatial_norm_scaled_fp32_and_gradients(self):
         # Independent float64 reference; the final norms are FP32-representable

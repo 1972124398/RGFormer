@@ -12,9 +12,11 @@ import torch
 from torch.nn import functional as F
 
 from .components import (fp32_softplus, _repair_selected_product_sum,
-                         _stored_fp32_nonzero)
+                         _stored_fp32_nonzero, _SelectedGradientValues)
 from ._fp32_words import (_two_sum, _mantissa_product_parts, add_words, sum_words,
-                          _exact_six_product_sum)
+                          _exact_six_product_sum, _accumulate_fp32_products,
+                          _carry_product_digits, _radix_magnitude,
+                          _unsigned_radix_product, _round_signed_std_ratio)
 from .numeric_contract import require_fp32_scalar
 
 EPS = 1e-6
@@ -77,6 +79,86 @@ def _norm_vjp(x: torch.Tensor, scale: torch.Tensor, scaled: torch.Tensor,
     return torch.where(recover, recovered, normal)
 
 
+def _norm_jvp(x, dx, half_units=None):
+    """Apply the Euclidean derivative in the selected forward units.
+
+    Keep the ordinary analytic graph. For finite, risky rows, accumulate
+    C=sum(x_i*dx_i) and Q=sum(x_i*x_i) from the original FP32 words.
+    The derivative in minsub units is C/sqrt(Q), or C/(2*sqrt(Q))
+    for the packed half-unit result. Compare squared integer midpoints
+    directly, avoiding an overflowing dot, rounded direction components,
+    premature halving, or an independently rounded numerator/norm.
+    """
+    scale, scaled, length = _scaled_norm_parts(x)
+    # The VJP kernel accepts one upstream per component here, preserving
+    # representable products of even very small unit-vector components.
+    terms = _norm_vjp(x, scale, scaled, length, dx)
+    if half_units is not None:
+        terms = torch.where(half_units, terms * 0.5, terms)
+    ordinary = terms.sum(-1, keepdim=True)
+    with torch.no_grad():
+        info = torch.finfo(torch.float32)
+        mass = terms.detach().abs().sum(-1, keepdim=True)
+        magnitude = ordinary.detach().abs()
+        stored_x = _stored_fp32_nonzero(x)
+        active = stored_x & _stored_fp32_nonzero(dx)
+        finite = (torch.isfinite(x).all(-1, keepdim=True)
+                  & torch.isfinite(dx).all(-1, keepdim=True))
+        tiny_term = (active & (terms.detach().abs() <= info.tiny)).any(-1, keepdim=True)
+        candidates = (finite & stored_x.any(-1, keepdim=True)
+                      & (tiny_term | ~torch.isfinite(mass)
+                         | ~torch.isfinite(magnitude)
+                         | ((mass > 0) & (magnitude <= mass / 3))
+                         | (magnitude >= 2.0 ** 127)
+                         | ((length == 0) & active.any(-1, keepdim=True))))
+        ids = candidates.reshape(-1).nonzero(as_tuple=True)[0]
+        if not ids.numel():
+            return ordinary
+
+        # 21 limbs in units of 2**-298 allow the full finite FP32
+        # product range and an int64-sized vector length. Split both rows
+        # and terms; do not flatten a noncontiguous expanded input bank.
+        width = x.shape[-1]
+        budget = 65536
+        values = []
+        for block in ids.split(max(1, min(4096, budget // width))):
+            ix = (torch.unravel_index(block, x.shape[:-1])
+                  if x.ndim > 1 else None)
+            q = torch.zeros((block.numel(), 21), dtype=torch.int64, device=x.device)
+            c = torch.zeros_like(q)
+            for start in range(0, width, max(1, budget // block.numel())):
+                stop = start + max(1, budget // block.numel())
+                av = (x[ix + (slice(start, stop),)] if ix is not None
+                      else x[None, start:stop])
+                dv = (dx[ix + (slice(start, stop),)] if ix is not None
+                      else dx[None, start:stop])
+                _accumulate_fp32_products(q, av, av)
+                _accumulate_fp32_products(c, av, dv)
+                _carry_product_digits(q)
+                _carry_product_digits(c)
+            qm, _ = _radix_magnitude(q)
+            cm, negative = _radix_magnitude(c)
+            # The midpoint helper rounds sqrt(N/D)/2 in minsub units.
+            # Double C only for the full-unit output, *before* squaring.
+            if half_units is None:
+                twice = cm * 2
+            else:
+                packed = half_units.reshape(-1).index_select(0, block)
+                twice = torch.where(packed[:, None], cm, cm * 2)
+            _carry_product_digits(twice)
+            numerator = _unsigned_radix_product(twice, twice)
+            seed = ordinary.detach().reshape(-1).index_select(0, block)
+            # All candidate rows contain at least one nonzero finite x,
+            # hence Q>0 in the exact integer representation.
+            values.append(_round_signed_std_ratio(numerator, qm, negative, seed))
+    return _SelectedGradientValues.apply(ordinary, ids, torch.cat(values))
+
+
+def _needs_spatial_ad(x):
+    return ((torch.is_grad_enabled() and x.requires_grad)
+            or torch.autograd.forward_ad.unpack_dual(x).tangent is not None)
+
+
 class _SpatialNorm(torch.autograd.Function):
     """Scaled FP32 forward with a scale-independent Euclidean VJP.
 
@@ -94,6 +176,7 @@ class _SpatialNorm(torch.autograd.Function):
     def forward(ctx, x):
         scale, scaled, length = _scaled_norm_parts(x)
         ctx.save_for_backward(x, scale, scaled, length)
+        ctx.save_for_forward(x)
         return length * scale
 
     @staticmethod
@@ -107,6 +190,12 @@ class _SpatialNorm(torch.autograd.Function):
                 scale, scaled, length = _scaled_norm_parts(x)
             return _norm_vjp(x, scale, scaled, length, grad_output)
 
+    @staticmethod
+    def jvp(ctx, dx):
+        (x,) = ctx.saved_tensors
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            return _norm_jvp(x, dx)
+
 
 def spatial_norm(delta: torch.Tensor, *, keepdim: bool = False) -> torch.Tensor:
     """FP32 Euclidean norm and stable first derivative along the last axis.
@@ -119,7 +208,7 @@ def spatial_norm(delta: torch.Tensor, *, keepdim: bool = False) -> torch.Tensor:
     """
     with torch.autocast(device_type=delta.device.type, enabled=False):
         x = delta.float()
-        if torch.is_grad_enabled() and x.requires_grad:
+        if _needs_spatial_ad(x):
             result = _SpatialNorm.apply(x)
         else:
             scale, _, length = _scaled_norm_parts(x)
@@ -148,6 +237,7 @@ class _SpatialNormHalfUnits(torch.autograd.Function):
         scale, scaled, length = _scaled_norm_parts(x)
         value, half_units = _norm_with_half_units(scale, length)
         ctx.save_for_backward(x, scale, scaled, length, half_units)
+        ctx.save_for_forward(x, half_units)
         ctx.mark_non_differentiable(half_units)
         return value, half_units
 
@@ -162,6 +252,12 @@ class _SpatialNormHalfUnits(torch.autograd.Function):
             upstream = torch.where(half_units, grad_output * 0.5, grad_output)
             return _norm_vjp(x, scale, scaled, length, upstream)
 
+    @staticmethod
+    def jvp(ctx, dx):
+        x, half_units = ctx.saved_tensors
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            return _norm_jvp(x, dx, half_units), None
+
 
 def spatial_norm_half_units(delta: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """FP32 3D norm, with a bool identifying exceptional half-unit results.
@@ -175,7 +271,7 @@ def spatial_norm_half_units(delta: torch.Tensor) -> tuple[torch.Tensor, torch.Te
         raise ValueError("half-unit spatial norm requires three components")
     with torch.autocast(device_type=delta.device.type, enabled=False):
         x = delta.float()
-        if torch.is_grad_enabled() and x.requires_grad:
+        if _needs_spatial_ad(x):
             value, half_units = _SpatialNormHalfUnits.apply(x)
         else:
             scale, _, length = _scaled_norm_parts(x)
@@ -790,6 +886,76 @@ def _stored_nonzero_fp32(value):
     return (value.contiguous().view(torch.int32) & 0x7fffffff) != 0
 
 
+def _spatial_dot_direction(a, b, da, db):
+    """Joint signed reduction of da*b + a*db on the live FP32 operands.
+
+    The detached subtraction tail is primal rounding metadata only,
+    matching the existing bilinear VJP. Restore selected finite products
+    together, rather than rounding the two directional dots separately.
+    """
+    pairs = []
+    if da is not None:
+        pairs.append((da, b))
+    if db is not None:
+        pairs.append((a, db))
+    if not pairs:
+        return torch.zeros_like((a * b).sum(-1))
+    products = [l * r for l, r in pairs]
+    ordinary = products[0].sum(-1)
+    if len(products) == 2:
+        ordinary = ordinary + products[1].sum(-1)
+    with torch.no_grad():
+        mass = products[0].detach().abs().sum(-1)
+        if len(products) == 2:
+            mass = mass + products[1].detach().abs().sum(-1)
+        result = ordinary.detach().abs()
+        tiny = torch.finfo(torch.float32).tiny
+        tiny_product = torch.zeros_like(result, dtype=torch.bool)
+        for (l, r), product in zip(pairs, products):
+            tiny_product |= (_stored_fp32_nonzero(l) & _stored_fp32_nonzero(r)
+                             & (product.detach().abs() <= tiny)).any(-1)
+        candidates = (tiny_product | ~torch.isfinite(mass)
+                      | ~torch.isfinite(result)
+                      | ((mass > 0) & (result <= mass / 3))
+                      | (result >= 2.0 ** 127))
+    # The shared selected-product operator expects a prefix with at least
+    # one axis for unravel_index, including scalar public dot results.
+    factors = tuple(v for pair in pairs for v in pair)
+    if ordinary.ndim == 0:
+        return _repair_selected_product_sum(
+            ordinary[None], candidates[None],
+            *(v.unsqueeze(0) for v in factors)).squeeze(0)
+    return _repair_selected_product_sum(ordinary, candidates, *factors)
+
+
+class _SpatialDotForwardAD(torch.autograd.Function):
+    """Dual-only entry; ordinary training retains its original dot graph."""
+
+    @staticmethod
+    def forward(ctx, a, b, tail):
+        ctx.save_for_backward(a, b)
+        ctx.save_for_forward(a, b)
+        ctx.set_materialize_grads(False)
+        return spatial_dot3(a, b, right_tail=tail)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        if grad_output is None:
+            return None, None, None
+        a, b = ctx.saved_tensors
+        with torch.autocast(device_type=a.device.type, enabled=False):
+            g = grad_output.unsqueeze(-1)
+            ga = (g * b).sum_to_size(a.shape) if ctx.needs_input_grad[0] else None
+            gb = (g * a).sum_to_size(b.shape) if ctx.needs_input_grad[1] else None
+        return ga, gb, None
+
+    @staticmethod
+    def jvp(ctx, da, db, _dtail):
+        a, b = ctx.saved_tensors
+        with torch.autocast(device_type=a.device.type, enabled=False):
+            return _spatial_dot_direction(a, b, da, db)
+
+
 def spatial_dot3(left: torch.Tensor, right: torch.Tensor, *,
                  right_tail: torch.Tensor | None = None) -> torch.Tensor:
     """FP32 three-component dot, protecting finite near cancellation.
@@ -842,6 +1008,12 @@ def spatial_dot3(left: torch.Tensor, right: torch.Tensor, *,
         raise ValueError("spatial_dot3 requires three-component vectors")
     with torch.autocast(device_type=left.device.type, enabled=False):
         a, b = left.float(), right.float()
+        # no_grad alone does not disable forward AD. The center-difference
+        # low word is rounding metadata and must not carry a tangent.
+        right_tail = None if right_tail is None else right_tail.detach()
+        if (torch.autograd.forward_ad.unpack_dual(a).tangent is not None
+                or torch.autograd.forward_ad.unpack_dual(b).tangent is not None):
+            return _SpatialDotForwardAD.apply(a, b, right_tail)
         products = a * b
         ordinary = products.sum(dim=-1)
         with torch.no_grad():
