@@ -1,10 +1,10 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.238 / EC-238。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.240 / EC-240。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-本轮新增 EC-238 Observation Memory 与 Geometry EMA Softmax 收缩方向联合恢复专项，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
+本轮新增 EC-240 Geometry EMA 门控仿射乘加的前向与方向联合恢复专项，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -1746,3 +1746,16 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，OMP/MKL/OpenBLAS 线程2，CUDA 不
 - `tests.observation_encoder.TestGeometryEMA.test_joint_cross_pool_score_real_geometry_ema`
 
 目标设备重点核对两银行不同存储概率质量、真实局部 Inf/最终有限及真实最终 Inf、正常半 ULP、正负次正规和 FTZ、直接方向与竞争联合、单支撑及非有限隔离、组共享/独立、实际 gate_scale 和原训练 VJP。记录实际候选比例、两银行工作区、设备同步、正式容量及长序列吞吐/显存；区分后续 gate affine、Sigmoid、互补门控与输出投影舍入。CPU 证据不能替代目标硬件与真实数据学习验收。
+
+## EC-240 · Geometry EMA 门控仿射乘加的前向与方向联合恢复
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，OMP/MKL/OpenBLAS 线程2，CUDA 不可用。新增2项实际功能专项首次同次通过（1.162秒）；最终直接相关14项（7.441秒），全部通过，0失败、0错误、0跳过，退出码0。独立 Fraction/RN-even FP32 位参考覆盖相消后的±1、乘积溢出后恢复最大有限值、真最终 Inf、反号局部 Inf 到有限方向、两个半最小次正规项的联合舍入、正负次正规舍入、普通强方向、真实非有限源/方向、非连续布局、mask、缺失方向、广播及原仿射 VJP。实际双组 Geometry EMA 覆盖共享/独立组参数、真实可学习 scale/bias 同时 dual、输入方向、CPU FP32/BF16、NaN padding/全空样本、带图/no_grad、修正前向的解析 gate 参数 VJP、原方向图及 EC-239/238/237、真实 EC-228 两板三步样本回归。解释器启动的无关 spreadsheet runtime warmup 警告及 Torch JIT 弃用警告未影响 unittest 退出码。
+
+本轮自主选择 DESIGN §3.3、§8.3 的已存储 FP32 门控仿射边界，包括普通训练/推理的前向值及局部 forward AD，不跨越上游交叉池化或下游 Sigmoid/互补门控/投影继续扩大精确算术。风险候选为实际输出近抵消 2**-18、首个正常 binade 及最大有限值以下64 ULP、局部非有限，不构成全域正确舍入误差界；未选正常路径、真实非有限源及无效 token 保持原语义，真实最终 Inf 不有限化。修复不重算得分，不恢复上游已丢失的 FP32/BF16/FTZ 位；修正前向 logit 后下游解析梯度随正确前向值改变，仿射本身的 VJP 保留原公式；不承诺极端 mixed/high-order AD、torch.func/vmap 或嵌套 level。普通前向新增有限性/位幅值筛选与候选索引（可能 CUDA 同步），选中项复用既有按65536乘积项分块的21-limb银行；分块不等于总显存上限，不宣称加速。目标 Windows/Python3.11/CUDA FP32/BF16、FTZ、整数散加/进位、真实候选比例、默认容量与长序列吞吐/显存、真实工业数据学习、正常 EOS、真实 TensorBoard、第三方 PLY、完整 P5 与未重跑的全量 test_core/CLI/监督模块集中待验。EC-01 至 EC-239 全部有效历史待验及 P0–P5 原状态保留，不要求用户逐轮分散验证。
+
+最终统一验证入口：
+
+- `tests.observation_encoder.TestGeometryEMA.test_gate_affine_exact_selected_primal_and_direction`
+- `tests.observation_encoder.TestGeometryEMA.test_gate_affine_real_geometry_ema`
+
+目标设备重点核对实际存储位、正负次正规/FTZ、有限乘加恢复、三项方向联合抵消、真实最终 Inf、实际双组门控前向及解析梯度、CPU BF16 与目标 CUDA BF16 的投影舍入；记录正常 forward 筛选与异常方向候选比例、整数工作区和设备同步、正式容量资源，不以 CPU 证据替代实机验收。

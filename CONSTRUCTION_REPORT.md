@@ -1,4 +1,37 @@
-# RGFormer 施工证据 · v4.1.239 / EC-239
+# RGFormer 施工证据 · v4.1.240 / EC-240
+
+## EC-240 · Geometry EMA 门控仿射乘加的前向与方向联合恢复
+
+**状态：** 正式生产源码整改完成；直接相关 CPU 功能通过，目标实机待验。输入 v4.1.239 / Git `13f924c410c479a985177973257472a94c9367e9`；输入 ZIP SHA256 `40697da91d5500811893d008476fde54ae3d34f50b6070670c68a81bfee6db75`。
+
+### 缺陷与生产实现
+
+依据 DESIGN §3.3、§8.3，接续 EC-239 已明确保留的门控仿射边界。原先乘后加既可能舍弃有限的门控输入，也可能在方向中把有限残差归零或变成非有限值。
+
+- `rgformer/components.py`：新增 `fp32_gate_affine` 与局部风险筛选。原 multiply/add 仍构成 primal 与 VJP/JVP 的解析图；选中的有限实际存储因子分别以 `s*g+b*1` 和 `ds*g+s*dg+db*1` 输入已有 `_repair_selected_product_sum`，每个候选输出在 `2**-298` 工作单位的有符号21-limb radix-2**30 整数银行归约，一次 RN-even FP32 舍入。缺失方向不人工形成零乘 Inf；真实非有限因子不解码；原图通过原 `_SelectedProductReduction` 选值节点连接。无 dual 时不构造方向银行。未引入 FP64 生产设备运算、新参数或持久缓存。
+- `rgformer/geometry_ema.py`：真实双交叉池化之后、Sigmoid 之前使用新仿射入口，保留实际每组独立 scale/bias、token mask、交叉池化和后续双分支融合及统一投影。只改变有限风险输出的舍入，不修改网络数学。
+- 真实反事实：存储 `s=1+2**-23, g=2**46+2**23, b=-(2**46+2**24)`，旧乘加为0，真实联合结果为1；负号组为-1。真实模块中两组 gate 从原错误的0.5恢复为 sigmoid(±1)。三项方向 `s=1, ds=1+2**-23, dg=-2**46, db=-2**24` 时，旧方向为0，联合方向为1；负号组为-1，经 Sigmoid 与分支融合输出从旧约[.5,.5]恢复到约[.75,.25]。有限源 `2*2**127-2**104` 恢复为最大有限 FP32；真实超范围结果仍为 Inf。
+
+### 实际功能证据
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，OMP/MKL/OpenBLAS 线程2，CUDA 不可用。新增2项实际功能专项首次同次通过（1.162秒）；最终直接相关14项（7.441秒），全部通过，0失败、0错误、0跳过，退出码0。独立 Fraction/RN-even FP32 位参考覆盖相消后的±1、乘积溢出后恢复最大有限值、真最终 Inf、反号局部 Inf 到有限方向、两个半最小次正规项的联合舍入、正负次正规舍入、普通强方向、真实非有限源/方向、非连续布局、mask、缺失方向、广播及原仿射 VJP。实际双组 Geometry EMA 覆盖共享/独立组参数、真实可学习 scale/bias 同时 dual、输入方向、CPU FP32/BF16、NaN padding/全空样本、带图/no_grad、修正前向的解析 gate 参数 VJP、原方向图及 EC-239/238/237、真实 EC-228 两板三步样本回归。解释器启动的无关 spreadsheet runtime warmup 警告及 Torch JIT 弃用警告未影响 unittest 退出码。
+
+执行命令（最终同次 unittest 运行）：
+
+```text
+python -m unittest -v tests.observation_encoder.TestGeometryEMA tests.geometry_convolution.TestConvolutions.test_joint_softmax_contraction_sum_exact_direction tests.geometry_convolution.TestConvolutions.test_scale_gate_direction_real_gc_cgc tests.dual_memory.TestObservationMemory.test_softmax_contraction_real_observation_memory tests.set_supervision.TestRealSampleSupervision.test_checkpoint_forward_ad_real_sample
+```
+
+### 边界与累计待验
+
+本轮自主选择 DESIGN §3.3、§8.3 的已存储 FP32 门控仿射边界，包括普通训练/推理的前向值及局部 forward AD，不跨越上游交叉池化或下游 Sigmoid/互补门控/投影继续扩大精确算术。风险候选为实际输出近抵消 2**-18、首个正常 binade 及最大有限值以下64 ULP、局部非有限，不构成全域正确舍入误差界；未选正常路径、真实非有限源及无效 token 保持原语义，真实最终 Inf 不有限化。修复不重算得分，不恢复上游已丢失的 FP32/BF16/FTZ 位；修正前向 logit 后下游解析梯度随正确前向值改变，仿射本身的 VJP 保留原公式；不承诺极端 mixed/high-order AD、torch.func/vmap 或嵌套 level。普通前向新增有限性/位幅值筛选与候选索引（可能 CUDA 同步），选中项复用既有按65536乘积项分块的21-limb银行；分块不等于总显存上限，不宣称加速。目标 Windows/Python3.11/CUDA FP32/BF16、FTZ、整数散加/进位、真实候选比例、默认容量与长序列吞吐/显存、真实工业数据学习、正常 EOS、真实 TensorBoard、第三方 PLY、完整 P5 与未重跑的全量 test_core/CLI/监督模块集中待验。EC-01 至 EC-239 全部有效历史待验及 P0–P5 原状态保留，不要求用户逐轮分散验证。
+
+最终统一验证入口：
+
+- `tests.observation_encoder.TestGeometryEMA.test_gate_affine_exact_selected_primal_and_direction`
+- `tests.observation_encoder.TestGeometryEMA.test_gate_affine_real_geometry_ema`
+
+原技术、数据、整体施工规范、正式/诊断配置、依赖、人工样例及输入包已有 Git 历史保持。
 
 ## EC-239 · Geometry EMA 双交叉池化得分方向联合恢复
 

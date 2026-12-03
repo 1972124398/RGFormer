@@ -11,7 +11,7 @@ import torch
 from torch import nn
 
 from ._softmax_contraction import joint_softmax_contraction_sum
-from .components import (MLP, fp32, fp32_softmax, fp32_weighted_sum,
+from .components import (MLP, fp32, fp32_gate_affine, fp32_softmax, fp32_weighted_sum,
                          learned_gate_sigmoid, masked_mean, zero_invalid)
 
 
@@ -82,8 +82,10 @@ class GeometryEMA(nn.Module):
                 a_logits, a_pool, z.transpose(-2, -1),
                 z_logits, z_pool, a.transpose(-2, -1),
                 valid=mask[:, None, :])
-            gate = learned_gate_sigmoid(score * self.gate_scale.float()[None, :, None] +
-                                        self.gate_bias.float()[None, :, None])[..., None]
+            logits = fp32_gate_affine(score, self.gate_scale.float()[None, :, None],
+                                      self.gate_bias.float()[None, :, None],
+                                      valid=mask[:, None, :])
+            gate = learned_gate_sigmoid(logits)[..., None]
             # The two branch coefficients are the actual stored gate and
             # its complement. Use the same stable FP32 reduction as GC/CGC
             # and observation fusion, including a valid zero coefficient.

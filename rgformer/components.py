@@ -1609,6 +1609,83 @@ def _repair_selected_product_sum(ordinary, candidates, *factors):
         ordinary, indices, *(x.detach() for x in factors))
 
 
+def _gate_affine_candidates(ordinary, terms, active):
+    """Range/cancellation candidates, not an all-input rounding bound."""
+    peak = terms[0].abs()
+    for term in terms[1:]:
+        peak = torch.maximum(peak, term.abs())
+    word = ordinary.resolve_neg().view(torch.int32) & 0x7fffffff
+    return active & ((word < 0x01000000) | (word >= 0x7f7fffbf)
+                     | ~torch.isfinite(peak)
+                     | (ordinary.abs() <= peak * (2.0 ** -18)))
+
+
+def fp32_gate_affine(score, scale, bias, *, valid=None):
+    """Stored-FP32 gate logit ``score*scale+bias`` and its local JVP.
+
+    Keep the original multiply/add graph and parameter broadcasting.
+    Selected finite lanes round the two primal terms, or the three
+    directional terms, together in the existing compact product bank.
+    Neither a rounded intermediate product nor a rounded partial
+    direction is used as an operand in that bank. Padding may be
+    excluded from repair without changing the caller's mask semantics.
+    """
+    ad = torch.autograd.forward_ad
+    with fp32(score):
+        product = score * scale
+        result = product + bias
+        primal, tangent = ad.unpack_dual(result)
+        s, ds = ad.unpack_dual(score)
+        g, dg = ad.unpack_dual(scale)
+        b, db = ad.unpack_dual(bias)
+        # Use only stored factors in the numerical selector. In particular,
+        # comparisons of a subnormal product must not rely on a floating
+        # nonzero test on a device with FTZ.
+        with torch.no_grad():
+            p, _ = ad.unpack_dual(product)
+            finite = torch.isfinite(s) & torch.isfinite(g) & torch.isfinite(b)
+            active = ((_stored_fp32_nonzero(s.resolve_neg())
+                       & _stored_fp32_nonzero(g.resolve_neg()))
+                      | _stored_fp32_nonzero(b.resolve_neg()))
+            candidates = _gate_affine_candidates(primal, (p, b), active) & finite
+            if valid is not None:
+                candidates &= valid
+            one = torch.ones((), dtype=torch.float32, device=score.device)
+        primal = _repair_selected_product_sum(
+            primal, candidates, s.resolve_neg().unsqueeze(-1),
+            g.resolve_neg().unsqueeze(-1), b.resolve_neg().unsqueeze(-1),
+            one.unsqueeze(-1))
+        if tangent is None:
+            return primal
+
+        # Native AD already supplies the live tangent graph. Missing
+        # directions are absent terms, not synthetic zero*Inf products.
+        # Explicitly retain the additive bias as a unit product.
+        pairs = []
+        if ds is not None:
+            pairs.append((ds, g))
+        if dg is not None:
+            pairs.append((s, dg))
+        if db is not None:
+            pairs.append((db, one))
+        if not pairs:
+            return ad.make_dual(primal, tangent)
+        with torch.no_grad():
+            terms = tuple(left * right for left, right in pairs)
+            active = torch.zeros_like(tangent, dtype=torch.bool)
+            for left, right in pairs:
+                active |= (_stored_fp32_nonzero(left.resolve_neg())
+                           & _stored_fp32_nonzero(right.resolve_neg()))
+                finite = finite & torch.isfinite(left) & torch.isfinite(right)
+            candidates = _gate_affine_candidates(tangent, terms, active) & finite
+            if valid is not None:
+                candidates &= valid
+        repaired = _repair_selected_product_sum(
+            tangent, candidates,
+            *(factor.resolve_neg().unsqueeze(-1) for pair in pairs for factor in pair))
+        return ad.make_dual(primal, repaired)
+
+
 def _repair_softmax_dot_cancellation(p, g, anchor, dot, candidates, dim):
     """Recover the centered dot from stored p*g and -p*a, without loss of
     an upstream subtraction low word or a small signed product residual.
