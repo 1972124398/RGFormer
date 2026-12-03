@@ -1,4 +1,35 @@
-# RGFormer 施工证据 · v4.1.283 / EC-283
+# RGFormer 施工证据 · v4.1.284 / EC-284
+
+## EC-284：大规模 CPU 偏斜占用网格的有界近候选优先准入
+
+- 输入：v4.1.283 / `fd4f9b37ce16403a937d9928548b7acafad6c853`，ZIP SHA256 `85920750e9f14ba543674a4713e0e37be00efd84e43ae042d4cad61ce3f50fa9`；工作树干净。
+- 输出：v4.1.284 / EC-284；下一次有效生产施工为 EC-285。
+- 生产代码：`rgformer/data.py`；新增功能测试：`tests/foundation_data.py`。
+
+### 生产问题与实现
+
+**本轮生产修复：大规模 CPU 偏斜占用网格的有界近候选优先准入。** 依据 DESIGN §2.3、§8.2，接续 EC-275–283。原密集占用入口在入选记录超过全扫描四分之三、稀疏入口超过四分之一时，会在判断近候选工作集之前退回全扫描 XYZ 排序；即使大量入选记录是重复近点或远离网格中心的记录也如此。EC-284 将这两个比例限制保留为完整入选源 bank/排序的资源门槛，而非有界近候选重放的拒绝条件。共享 `_cpu_near_admission_eligible` 复用原启用阈值和四分之一候选预算。偏斜但满足原流式启用条件时，仍先遍历完整入选记录检查有限距离与求各格全局最小值，再走原近候选、单族及多族精确恢复；成功后复用唯一候选直出和竞争组精化，避免全扫描 XYZ 排序及完整入选源 bank。不满足门槛或真实不同候选超预算时，继续原全扫描稳定排序，不建立第二套大规模完整入选银行。原局部 RNG、完整网格总体、真实源身份、等距稳定顺序、原 FP32 准入与补偿距离、随机补点、mask/padding、CUDA 路径不变。
+
+### 实际功能证据
+
+**实测：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5；无 CUDA，OMP/MKL/OpenBLAS=2。输入 EC-283 在两个各409999点、10000格、默认输出容量8192的偏斜人工扫描中均执行一次全扫描排序、零次近候选准入。最终回归使用同规模巨格400000点（两种等距近坐标族各160000条、远坐标族80000条）和9999个单点格，分辨率32（密集）及4096（宽 int64 稀疏），各完整入选408191条。原近候选普通与廉价单族恢复均溢出后，多族精确恢复仅保留8193条候选；与禁用准入的原完整排序路径比较 indices、points 位模式、mask 完全一致，验证等距字典序和最早源身份，不调用全扫描排序或完整入选源 bank。另以48个不同等距近坐标验证预算拒绝、原全排序回退、低于门槛跳过、宽 rank、非连续布局、mask 隔离及 RNG。最终10项直接相关 CPU 功能测试全部通过（2.145s，0失败/错误/跳过，退出0）。
+
+初次输入版复现的巨格两近族各20%、远族60%；最终测试强化为两近族各40%、远族20%，确保触发精确多族恢复。实际回归命令为 `python -m unittest -v` 后接以下10个用例；unittest 用时2.145s、进程用时8.103s、退出0。宿主 spreadsheet runtime 的无关启动 warmup 警告不属于 RGFormer 依赖，未影响实际测试退出码。
+
+- `tests.foundation_data.TestSampling.test_cpu_skewed_occupancy_near_replay_default_capacity`
+- `tests.foundation_data.TestSampling.test_cpu_skewed_occupancy_replay_rejection_preserves_full_fallback`
+- `tests.foundation_data.TestSampling.test_cpu_sparse_occupancy_singletons_and_fallbacks`
+- `tests.foundation_data.TestSampling.test_cpu_sparse_streamed_admission_and_full_sort_fallback`
+- `tests.foundation_data.TestSampling.test_cpu_sparse_streamed_admission_late_nonfinite`
+- `tests.foundation_data.TestSampling.test_cpu_dense_streamed_admission_and_full_sort_fallback`
+- `tests.foundation_data.TestSampling.test_cpu_dense_streamed_admission_late_nonfinite`
+- `tests.foundation_data.TestSampling.test_cpu_multi_family_near_recovery_default_capacity`
+- `tests.foundation_data.TestSampling.test_cpu_multi_family_tiered_range_pruning_and_overlap`
+- `tests.foundation_data.TestSampling.test_cpu_multi_family_tiered_union_exact_budget`
+
+### 保持的功能契约与待验
+
+**剩余边界：** 本轮自主选择仅将偏斜占用比例门槛延后至原有界准入判定之后；262144条启用阈值、65536条块、四分之一候选预算、原密集/稀疏完整 bank 比例及所有数值算法不变。准入失败会在原全扫描排序之前增加有限的多次扫描与候选处理成本；完整 XYZ/grid/rank、稀疏稳定 rank 排列、占用表、原候选与合并工作区仍存在。上述人工场景仅证明工作集记录数及正确性，不是峰值 RSS 或吞吐实测，也不保证普遍加速。目标 Windows/Python3.11/PyTorch/NumPy、FTZ/DAZ、实际偏斜/重复/候选密度、额外重放与回退成本、多 worker 冷热缓存、默认容量资源及真实 P5 集中待验。本轮未重跑完整 `tests.foundation_data`、`test_core`、真实整网 CLI/训练、CUDA/BF16、TensorBoard、第三方 PLY 或真实数据库学习；EC-01 至 EC-283 全部有效待验继续保留。
 
 ## EC-283：大规模 CPU 空间均衡采样分级候选库的精确区间查询裁剪
 

@@ -595,6 +595,11 @@ def _cpu_distinct_near_candidates(near_blocks, count, budget):
     return torch.from_numpy(sources), torch.from_numpy(lengths)
 
 
+def _cpu_near_admission_eligible(total, count):
+    """The existing replay gate, shared with skewed occupancy selectors."""
+    return total >= _CPU_SELECTED_NEAR_MIN_POINTS and count <= total // 4
+
+
 def _cpu_selected_near_from_blocks(xyz, grid, rank, source_blocks, total,
                                    selected_ranks, grid_resolution):
     """Apply the same complete-run admission to a replayable source stream.
@@ -611,7 +616,7 @@ def _cpu_selected_near_from_blocks(xyz, grid, rank, source_blocks, total,
     count = selected_ranks.numel()
     # A dense admission set would pay twice for little sorting reduction.
     budget = total // 4
-    if total < _CPU_SELECTED_NEAR_MIN_POINTS or count > budget:
+    if not _cpu_near_admission_eligible(total, count):
         return None
     # Dense occupied-grid draws (the default normalized scan) can resolve
     # a key in O(1) with the same bounded observed-box policy as occupancy.
@@ -887,8 +892,10 @@ def _cpu_select_sparse_over_capacity(xyz, grid, rank, capacity, grid_resolution,
     Stable integer sorting preserves ascending source position within
     each run. Draw the same occupied-grid ordinals as the full sorter.
     Only the selected complete runs need the physical-coordinate sorts.
-    Keep the trial bounded to low output density; if there are too few
-    occupied grids or too many selected records, use the original path.
+    Keep complete selected-bank construction bounded to low density.
+    For a skewed draw, a successful bounded near replay can avoid the
+    full XYZ sort even when the selected population itself is large.
+    If that replay is ineligible or fails, use the original full path.
     """
     n = xyz.shape[0]
     if n < _CPU_SPARSE_OCCUPANCY_MIN_POINTS or capacity > n // 4:
@@ -910,9 +917,11 @@ def _cpu_select_sparse_over_capacity(xyz, grid, rank, capacity, grid_resolution,
     ends[last] = n
     lengths = ends - first
     total = int(lengths.sum())
-    if total > n // 4:
-        # A rank-only trial is not useful for highly skewed occupancy
-        # when the selected runs contain much of the original scan.
+    high_density = total > n // 4
+    if high_density and (total < _CPU_SPARSE_SELECTED_SCAN_MIN_POINTS
+                         or not _cpu_near_admission_eligible(total, capacity)):
+        # Do not build a large complete selected bank. Only a bounded
+        # candidate replay can justify proceeding past this density gate.
         return None
     del offsets, selected, next_run, last, ends
     if total == capacity:
@@ -935,6 +944,12 @@ def _cpu_select_sparse_over_capacity(xyz, grid, rank, capacity, grid_resolution,
             candidates, counts = near
             return _cpu_finish_near_candidates(
                 xyz, grid, rank, candidates, counts, selected_ranks, grid_resolution)
+
+        if high_density:
+            # The bounded attempt did not fit. Preserve the original
+            # whole-scan fallback; do not also expand the large selected
+            # population or retry admission in a different order.
+            return None
 
         # Admission was considered already. Restore the complete runs
         # exactly once, then use the full selected sort without retrying
@@ -1019,9 +1034,12 @@ def _cpu_select_over_capacity(xyz, grid, rank, capacity, grid_resolution, seed):
     selected = occupied[drawn.numpy()]
     lengths = counts[selected]
     total = int(lengths.sum())
-    # Very skewed occupancy or capacity close to the occupied count can
-    # leave nearly the whole scan to sort. Keep the old path in that case.
-    if total * 4 > n * 3:
+    # Skewed occupancy can leave nearly the whole scan selected yet only
+    # a few distinct near coordinates per cell. Allow the bounded replay
+    # before declining, but keep the old density gate for full sorting.
+    high_density = total * 4 > n * 3
+    if high_density and (n < _CPU_DENSE_SELECTED_SCAN_MIN_POINTS
+                         or not _cpu_near_admission_eligible(total, capacity)):
         return None
     keep = np.zeros(len(counts), dtype=np.bool_)
     keep[selected] = True
@@ -1047,6 +1065,10 @@ def _cpu_select_over_capacity(xyz, grid, rank, capacity, grid_resolution, seed):
             return _cpu_finish_near_candidates(
                 xyz, grid, rank, candidates, counts, selected_ranks, grid_resolution)
 
+    if high_density:
+        # No complete selected-source allocation after a failed replay.
+        # The original whole-scan sorter still owns this skewed fallback.
+        return None
     positions = _cpu_materialize_selected_blocks(source_blocks, total)
     if total == capacity:
         # Preserve the old all-selected-singletons shortcut (no distances).

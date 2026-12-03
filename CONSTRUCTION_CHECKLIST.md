@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.283 / EC-283。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-282 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.284 / EC-284。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-283 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
 
 ## P0 · 数据与基础接口
 
@@ -1059,3 +1059,13 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项实�
 - `tests.foundation_data.TestSampling.test_cpu_multi_family_near_recovery_exact_source_identity`
 - `tests.foundation_data.TestSampling.test_cpu_multi_family_near_recovery_default_capacity`
 - `python -m unittest -q tests.foundation_data`
+
+## EC-284 · 大规模 CPU 偏斜占用网格的有界近候选优先准入
+
+- [x] 密集及稀疏偏斜占用先判断原有界准入，成功不全扫描 XYZ 排序、不展开完整入选源 bank；不合条件或预算拒绝保持原完整排序和随机/源身份。
+- [x] 新增2项真实功能回归；10项直接相关 CPU 功能测试全部通过。两种409999点默认容量人工扫描，408191条入选记录只保留8193个不同近候选，输出与原完整排序逐位一致；不同坐标过密完整回退已验证。
+- [ ] 目标 Windows/CUDA 环境、真实偏斜占用与不同候选分布、回退成本、峰值 RSS、多 worker 吞吐及 P5 集中验证；保留此前全部有效待验。
+
+- `tests.foundation_data.TestSampling.test_cpu_skewed_occupancy_near_replay_default_capacity`
+- `tests.foundation_data.TestSampling.test_cpu_skewed_occupancy_replay_rejection_preserves_full_fallback`
+- `python -m unittest -v tests.foundation_data`

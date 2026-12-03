@@ -2035,6 +2035,135 @@ class TestSampling(unittest.TestCase):
                 self.assertIsNone(data._cpu_distinct_near_candidates(
                     near_blocks, 140, budget - 1))
 
+    def test_cpu_skewed_occupancy_near_replay_default_capacity(self):
+        # A selected giant grid holds almost the whole input, but only
+        # two distinct near families compete. Both density gates used to
+        # force full XYZ sorting before considering the candidate budget.
+        cap, seed = 8192, 28401
+        for res, sparse in ((32, False), (4096, True)):
+            with self.subTest(sparse=sparse):
+                ids = torch.arange(10000)
+                if sparse:
+                    keys = torch.stack(((ids//100-50)*17,
+                                        (ids%100)*37-1850,
+                                        ids*43%4000-2000), -1)
+                else:
+                    keys = torch.stack((ids//1024-5,
+                                        (ids//32)%32-16, ids%32-16), -1)
+                centers = (keys.float()+.5)*2/res
+                chosen = torch.randperm(len(keys), generator=torch.Generator().manual_seed(
+                    seed))[:cap].sort().values
+                heavy = int(chosen[len(chosen)//2])
+                center = centers[heavy]
+                shift = torch.tensor([.125, 0., 0.])/res
+                families = torch.stack((center+shift, center-shift,
+                                        center+torch.tensor([.75, .75, .75])/res))
+                # Both near families independently exceed the budget:
+                # even the cheap first-family collapse must fall through
+                # to the exact multi-family union. Far points remain in
+                # the complete finite-distance/minimum pass.
+                giant = families[(torch.arange(400000)%5)//2]
+                cloud = torch.cat((centers[:heavy], centers[heavy+1:], giant))
+                cloud = cloud[torch.randperm(len(cloud), generator=torch.Generator().manual_seed(
+                    28402))]
+                rank = data._cpu_grid_rank(data._sampling_grid(cloud, res))
+                self.assertEqual(int(rank.max()) >= data._CPU_GRID_OCCUPANCY_MAX_CELLS, sparse)
+                before = torch.get_rng_state().clone()
+                with patch.object(data, "_CPU_SELECTED_NEAR_MIN_POINTS", 10**9):
+                    expected = data.spatial_sample(cloud, cap, res, seed)
+                with patch.object(data, "_stable_point_order",
+                                  side_effect=AssertionError("whole-scan XYZ sort")), \
+                     patch.object(data, "_cpu_materialize_selected_blocks",
+                                  side_effect=AssertionError("full dense selected bank")), \
+                     patch.object(data, "_cpu_expand_selected_runs",
+                                  side_effect=AssertionError("full sparse selected bank")), \
+                     patch.object(data, "_cpu_selected_near_from_blocks",
+                                  wraps=data._cpu_selected_near_from_blocks) as near, \
+                     patch.object(data, "_cpu_distinct_near_candidates",
+                                  wraps=data._cpu_distinct_near_candidates) as recover, \
+                     patch.object(data, "_cpu_finish_near_candidates",
+                                  wraps=data._cpu_finish_near_candidates) as finish:
+                    actual = data.spatial_sample(cloud, cap, res, seed)
+                near.assert_called_once()
+                recover.assert_called_once()
+                finish.assert_called_once()
+                self.assertEqual(near.call_args.args[4], 400000+cap-1)
+                candidates, counts = finish.call_args.args[3:5]
+                self.assertEqual(candidates.numel(), cap+1)
+                expected_counts = torch.ones(cap, dtype=torch.long)
+                expected_counts[len(chosen)//2] = 2
+                self.assertTrue(torch.equal(counts, expected_counts))
+                self.assertTrue(torch.equal(actual.indices, expected.indices))
+                self.assertTrue(torch.equal(actual.points.view(torch.int32),
+                                            expected.points.view(torch.int32)))
+                self.assertTrue(torch.equal(actual.mask, expected.mask))
+                self.assertTrue(torch.equal(actual.points.view(torch.int32),
+                                            cloud[actual.indices].view(torch.int32)))
+                # The negative shift is the lexicographically first of
+                # the two exactly equidistant coordinates, not an
+                # arbitrary duplicate or the first rounded minimum.
+                winner = (cloud == families[1]).all(dim=-1).nonzero().flatten()[0]
+                self.assertEqual(int(actual.indices[len(chosen)//2]), int(winner))
+                self.assertTrue(torch.equal(before, torch.get_rng_state()))
+
+    def test_cpu_skewed_occupancy_replay_rejection_preserves_full_fallback(self):
+        # 48 genuinely distinct equal-distance offsets within a single
+        # selected grid. They cannot fit the original quarter budget.
+        # The high-density path must return to the whole-scan sorter,
+        # not materialize a second full selected bank or truncate ties.
+        from itertools import permutations, product
+        cap, seed = 2, 28403
+        chosen = torch.randperm(8, generator=torch.Generator().manual_seed(
+            seed))[:cap].sort().values
+        heavy = int(chosen[0])
+        offsets = torch.tensor([[a*s, b*t, c*u]
+                                for a,b,c in permutations((1,2,3))
+                                for s,t,u in product((-1,1), repeat=3)],
+                               dtype=torch.float32)
+        before = torch.get_rng_state().clone()
+        for res, stride, sparse in ((32, 1, False), (4096, 257, True)):
+            with self.subTest(sparse=sparse):
+                keys = torch.arange(-4,4)[:, None]*stride*torch.tensor([1,1,1])
+                centers = (keys.float()+.5)*2/res
+                giant = centers[heavy] + offsets/(8*res)
+                cloud = torch.cat((centers[:heavy], centers[heavy+1:], giant))
+                cloud = cloud[torch.randperm(len(cloud), generator=torch.Generator().manual_seed(
+                    28404))]
+                cloud = torch.cat((cloud[:7], torch.full((1,3), float("nan")),
+                                   cloud[7:])).T.contiguous().T
+                mask = torch.ones(len(cloud), dtype=torch.bool)
+                mask[7] = False
+                valid = mask.nonzero().flatten()
+                rank = data._cpu_grid_rank(data._sampling_grid(cloud[valid], res))
+                self.assertEqual(int(rank.max()) >= data._CPU_GRID_OCCUPANCY_MAX_CELLS, sparse)
+                expected = valid[self.reference(cloud[valid].numpy(), cap, res, seed)]
+                with patch.object(data, "_CPU_GRID_RANK_MIN_POINTS", 1), \
+                     patch.object(data, "_CPU_SPARSE_OCCUPANCY_MIN_POINTS", 1), \
+                     patch.object(data, "_CPU_SPARSE_SELECTED_SCAN_MIN_POINTS", 1), \
+                     patch.object(data, "_CPU_DENSE_SELECTED_SCAN_MIN_POINTS", 1), \
+                     patch.object(data, "_CPU_SELECTED_NEAR_BLOCK_POINTS", 7), \
+                     patch.object(data, "_cpu_expand_selected_runs",
+                                  side_effect=AssertionError("full sparse selected bank")), \
+                     patch.object(data, "_cpu_materialize_selected_blocks",
+                                  side_effect=AssertionError("full dense selected bank")):
+                    for threshold, calls in ((1,1), (50,0)):
+                        with patch.object(data, "_CPU_SELECTED_NEAR_MIN_POINTS", threshold), \
+                             patch.object(data, "_cpu_selected_near_from_blocks",
+                                          wraps=data._cpu_selected_near_from_blocks) as near, \
+                             patch.object(data, "_stable_point_order",
+                                          wraps=data._stable_point_order) as full:
+                            actual = data.spatial_sample(cloud, cap, res, seed, mask)
+                        self.assertEqual(near.call_count, calls)
+                        if calls:
+                            self.assertEqual(near.call_args.args[4], 49)
+                        full.assert_called_once()
+                        self.assertEqual(full.call_args.args[0].shape[0], len(valid))
+                        self.assertTrue(torch.equal(actual.indices, expected))
+                        self.assertTrue(torch.equal(actual.points.view(torch.int32),
+                                                    cloud[expected].view(torch.int32)))
+                        self.assertTrue(actual.mask.all())
+        self.assertTrue(torch.equal(before, torch.get_rng_state()))
+
     def test_cpu_multi_family_near_recovery_default_capacity(self):
         # Two exact repeated coordinate families in each cell. Actual
         # default-capacity selected populations cross the admission gate.
