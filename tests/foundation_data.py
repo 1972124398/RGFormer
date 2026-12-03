@@ -981,12 +981,17 @@ class TestSampling(unittest.TestCase):
         self.assertEqual(actual.tolist(), expected)
         self.assertEqual(actual.dtype, torch.int64)
         self.assertEqual(actual.device.type, "cpu")
-        # Ranks must never be narrowed/truncated. The wider-rank fallback
-        # also retains adjacent int64 keys not distinguishable as floats.
+        # The wide-key path must not narrow or convert adjacent int64
+        # ranks to floats. It must also preserve XYZ and stable source
+        # ties at the signed-int64 endpoint.
         wide_rank = rank.clone()
         wide_rank[2:4] = torch.tensor([2**55+1, 2**55])
-        self.assertIsNone(data._cpu_packed_point_order(xyz, wide_rank))
-        with patch.object(data, "_CPU_PACKED_ORDER_MIN_POINTS", 1):
+        wide_rank[4:7] = 2**63-1
+        wide_rank[8] = 2**32
+        wide_rank[9] = 2**32-1
+        with patch.object(data, "_CPU_PACKED_ORDER_MIN_POINTS", 1), \
+             patch.object(data, "_stable_xyz_order",
+                          side_effect=AssertionError("wide rank used old XYZ sorts")):
             actual = data._stable_ranked_point_order(xyz, wide_rank)
         expected = sorted(range(len(xyz)), key=lambda i:
                           (int(wide_rank[i]), tuple(xyz[i].tolist()), i))
@@ -1002,6 +1007,85 @@ class TestSampling(unittest.TestCase):
         with patch.object(data, "_CPU_PACKED_ORDER_MIN_POINTS", 10**9):
             expected = data._stable_ranked_point_order(tiny, rank)
         self.assertTrue(torch.equal(actual, expected))
+
+    def test_cpu_packed_wide_rank_order_and_subnormal_fallback(self):
+        # A noncontiguous XYZ view and rank view. Exercise all key
+        # components inside repeated large ranks, including stable ties,
+        # adjacent int64 values, zero signs and normal exponent extremes.
+        base = torch.tensor([
+            [-1., 2., 3.], [-1., 2., 2.], [-1., -2., 3.],
+            [1., -2., 3.], [1., 2., 3.], [1., 2., 3.],
+            [-0., 0., -0.], [0., -0., 0.],
+            [-torch.finfo(torch.float32).max, 0., 0.],
+            [torch.finfo(torch.float32).tiny, 0., 0.],
+            [0., 0., torch.finfo(torch.float32).max],
+        ])
+        keys = torch.tensor([0, 2**32-1, 2**32, 2**55,
+                             2**55+1, 2**63-2, 2**63-1])
+        xyz = base.repeat(len(keys), 1)
+        rank = keys.repeat_interleave(len(base))
+        order = torch.randperm(len(xyz), generator=torch.Generator().manual_seed(28501))
+        xyz = xyz[order].T.contiguous().T
+        rank = torch.stack((rank[order], rank[order]), dim=1)[:, 0]
+        xyz_bits = xyz.view(torch.int32).clone()
+        rank_copy = rank.clone()
+        expected = sorted(range(len(xyz)), key=lambda i:
+                          (int(rank[i]), tuple(xyz[i].tolist()), i))
+        with patch.object(data, "_CPU_PACKED_ORDER_MIN_POINTS", 1), \
+             patch.object(data, "_stable_xyz_order",
+                          side_effect=AssertionError("wide rank used old XYZ sorts")):
+            actual = data._stable_ranked_point_order(xyz, rank)
+        self.assertEqual(actual.tolist(), expected)
+        self.assertTrue(torch.equal(xyz.view(torch.int32), xyz_bits))
+        self.assertTrue(torch.equal(rank, rank_copy))
+        # Any stored subnormal word on any axis, positive or negative,
+        # must use the original numeric comparator, not bit ordering.
+        for col in range(3):
+            for bits in (1, -2147483647):
+                tiny = xyz.clone()
+                tiny.view(torch.int32)[0, col] = bits
+                self.assertIsNone(data._cpu_packed_point_order(tiny, rank))
+                with patch.object(data, "_CPU_PACKED_ORDER_MIN_POINTS", 10**9):
+                    expected = data._stable_ranked_point_order(tiny, rank)
+                with patch.object(data, "_CPU_PACKED_ORDER_MIN_POINTS", 1), \
+                     patch.object(data, "_stable_xyz_order",
+                                  wraps=data._stable_xyz_order) as fallback:
+                    actual = data._stable_ranked_point_order(tiny, rank)
+                fallback.assert_called_once()
+                self.assertTrue(torch.equal(actual, expected))
+
+    def test_cpu_packed_wide_rank_sampling_default_capacity(self):
+        # Wide-rank clusters below the actual default output capacity.
+        # Random fill is over the complete stable point population;
+        # it cannot be replaced by a rank-only or approximate order.
+        n = data._CPU_PACKED_ORDER_MIN_POINTS + 173
+        g = torch.Generator().manual_seed(28502)
+        res, cap, seed = 8192, 8192, 28503
+        keys = torch.randint(-4000, 4000, (1600, 3), generator=g)
+        centers = (keys.float() + .5) * 2 / res
+        cloud = centers[torch.randint(0, len(keys), (n,), generator=g)]
+        cloud += (torch.rand((n, 3), generator=g) - .5) / (2 * res)
+        cloud[1::31] = cloud[::31][:len(cloud[1::31])]
+        cloud[:3] = torch.tensor([[-0., 0., 0.], [0., -0., 0.], [0., 0., -0.]])
+        rank = data._cpu_grid_rank(data._sampling_grid(cloud, res))
+        self.assertGreater(int(rank.max()), 2**32-1)
+        self.assertLess(torch.unique(rank).numel(), cap)
+        before = torch.get_rng_state().clone()
+        with patch.object(data, "_CPU_PACKED_ORDER_MIN_POINTS", 10**9):
+            expected = data.spatial_sample(cloud, cap, res, seed)
+        with patch.object(data, "_stable_xyz_order",
+                          side_effect=AssertionError("wide rank used old XYZ sorts")), \
+             patch.object(data, "_cpu_packed_point_order",
+                          wraps=data._cpu_packed_point_order) as packed:
+            actual = data.spatial_sample(cloud, cap, res, seed)
+        packed.assert_called_once()
+        self.assertEqual(packed.call_args.args[0].shape[0], n)
+        self.assertTrue(torch.equal(actual.indices, expected.indices))
+        self.assertTrue(torch.equal(actual.points.view(torch.int32),
+                                    expected.points.view(torch.int32)))
+        self.assertTrue(torch.equal(actual.mask, expected.mask))
+        self.assertTrue(actual.mask.all())
+        self.assertTrue(torch.equal(torch.get_rng_state(), before))
 
     def test_cpu_packed_sampling_preserves_actual_draws(self):
         # Irregular occupied cells, representative ties and duplicate
@@ -1454,6 +1538,9 @@ class TestSampling(unittest.TestCase):
         self.assertGreater(int(rank.max()), (1 << 32) - 1)
         before = torch.get_rng_state().clone()
         with patch.object(data, "_CPU_GRID_RANK_MIN_POINTS", 1), \
+             patch.object(data, "_CPU_PACKED_ORDER_MIN_POINTS", 1), \
+             patch.object(data, "_stable_xyz_order",
+                          side_effect=AssertionError("compact wide rank used XYZ sorts")), \
              patch.object(data, "_CPU_SPARSE_OCCUPANCY_MIN_POINTS", 1), \
              patch.object(data, "_CPU_REPRESENTATIVE_MIN_POINTS", 1), \
              patch.object(data, "_CPU_REPRESENTATIVE_BLOCK_POINTS", 4), \
@@ -1474,6 +1561,34 @@ class TestSampling(unittest.TestCase):
         sort.assert_called_once()
         self.assertEqual(len(sort.call_args.args[0]), selected_count)
         self.assertLess(selected_count, len(valid))
+        # This original draw can select only narrow ranks despite the
+        # wide complete box. Choose a second local seed which includes
+        # at least one wide rank and still admits a compact selected sort.
+        ranks, counts = torch.unique(rank, sorted=True, return_counts=True)
+        for wide_seed in range(100):
+            draw = torch.randperm(len(ranks), generator=torch.Generator().manual_seed(
+                wide_seed))[:cap]
+            if (int(ranks[draw].max()) > 2**32-1
+                    and cap < int(counts[draw].sum()) <= len(valid)//4):
+                break
+        else:
+            self.fail("no wide compact draw in fixture")
+        expected = valid[self.reference(x[valid].numpy(), cap, res, wide_seed)]
+        with patch.object(data, "_CPU_GRID_RANK_MIN_POINTS", 1), \
+             patch.object(data, "_CPU_SPARSE_OCCUPANCY_MIN_POINTS", 1), \
+             patch.object(data, "_CPU_PACKED_ORDER_MIN_POINTS", 1), \
+             patch.object(data, "_stable_xyz_order",
+                          side_effect=AssertionError("compact wide rank used XYZ sorts")), \
+             patch.object(data, "_cpu_packed_point_order",
+                          wraps=data._cpu_packed_point_order) as packed:
+            actual = data.spatial_sample(x, cap, res, wide_seed, mask)
+        packed.assert_called_once()
+        self.assertGreater(int(packed.call_args.args[1].max()), 2**32-1)
+        self.assertLess(len(packed.call_args.args[0]), len(valid))
+        self.assertTrue(torch.equal(actual.indices, expected))
+        self.assertTrue(torch.equal(actual.points.view(torch.int32),
+                                    x[expected].view(torch.int32)))
+        self.assertTrue(actual.mask.all())
         self.assertTrue(torch.equal(before, torch.get_rng_state()))
 
     def test_cpu_sparse_occupancy_singletons_and_fallbacks(self):
@@ -2136,8 +2251,12 @@ class TestSampling(unittest.TestCase):
                 valid = mask.nonzero().flatten()
                 rank = data._cpu_grid_rank(data._sampling_grid(cloud[valid], res))
                 self.assertEqual(int(rank.max()) >= data._CPU_GRID_OCCUPANCY_MAX_CELLS, sparse)
+                self.assertEqual(int(rank.max()) > 2**32-1, sparse)
                 expected = valid[self.reference(cloud[valid].numpy(), cap, res, seed)]
                 with patch.object(data, "_CPU_GRID_RANK_MIN_POINTS", 1), \
+                     patch.object(data, "_CPU_PACKED_ORDER_MIN_POINTS", 1), \
+                     patch.object(data, "_stable_xyz_order",
+                                  side_effect=AssertionError("packed fallback did not sort")), \
                      patch.object(data, "_CPU_SPARSE_OCCUPANCY_MIN_POINTS", 1), \
                      patch.object(data, "_CPU_SPARSE_SELECTED_SCAN_MIN_POINTS", 1), \
                      patch.object(data, "_CPU_DENSE_SELECTED_SCAN_MIN_POINTS", 1), \

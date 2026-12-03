@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.284 / EC-284。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-283 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.285 / EC-285。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-284 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
 
 ## P0 · 数据与基础接口
 
@@ -1069,3 +1069,20 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项实�
 - `tests.foundation_data.TestSampling.test_cpu_skewed_occupancy_near_replay_default_capacity`
 - `tests.foundation_data.TestSampling.test_cpu_skewed_occupancy_replay_rejection_preserves_full_fallback`
 - `python -m unittest -v tests.foundation_data`
+
+## EC-285 · 大规模 CPU 空间均衡采样的宽 int64 网格无损排序
+
+- [x] 生产宽 int64 rank 无损三键排序；稳定源身份、原窄键、次正规及不可编码网格回退，原随机补点和近候选预算保持。
+- [x] 新增2项专项并扩展原排序/紧凑入选/偏斜回退；最终10项直接 CPU 功能测试全部通过；800000点实际生产补点输出字节一致，短计时中位0.4792s/0.3241s。
+- [ ] 目标 Windows/Python3.11/NumPy/FTZ、真实候选分布、峰值 RSS、多 worker 吞吐及 P5 集中验证；原有效待验保留。
+
+- `tests.foundation_data.TestSampling.test_cpu_packed_point_order_exact_keys_and_source_ties`
+- `tests.foundation_data.TestSampling.test_cpu_packed_wide_rank_order_and_subnormal_fallback`
+- `tests.foundation_data.TestSampling.test_cpu_packed_wide_rank_sampling_default_capacity`
+- `tests.foundation_data.TestSampling.test_cpu_packed_sampling_preserves_actual_draws`
+- `tests.foundation_data.TestSampling.test_cpu_packed_large_scan_default_policy`
+- `tests.foundation_data.TestSampling.test_cpu_skewed_occupancy_replay_rejection_preserves_full_fallback`
+- `tests.foundation_data.TestSampling.test_cpu_sparse_occupancy_selected_runs_and_source_ties`
+- `tests.foundation_data.TestSampling.test_cpu_sparse_streamed_admission_and_full_sort_fallback`
+- `tests.foundation_data.TestSampling.test_cpu_skewed_occupancy_near_replay_default_capacity`
+- `tests.foundation_data.TestSampling.test_cpu_sparse_random_fill_default_large_scan`

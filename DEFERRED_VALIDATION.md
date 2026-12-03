@@ -1,12 +1,12 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.284 / EC-284。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.285 / EC-285。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-输入 v4.1.243 曾完整执行 CPU `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；历史证据见 FINAL_PACKAGE_CHECK.txt。本版实际执行直接相关10项 CPU 回归；未重跑完整数据模块、`test_core` 全量及真实整网 CLI，不将历史 v4.1.243 全量证据或 EC-283 的68项数据模块证据视为 v4.1.284 重跑。目标设备、真实数据、资源及下方待验要求不据此取消。
+输入 v4.1.243 曾完整执行 CPU `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；历史证据见 FINAL_PACKAGE_CHECK.txt。本版实际执行直接相关10项 CPU 回归；未重跑完整数据模块、`test_core` 全量及真实整网 CLI，不将历史 v4.1.243 全量证据或 EC-283 的68项数据模块证据视为 v4.1.285 重跑。目标设备、真实数据、资源及下方待验要求不据此取消。
 
-最近一次生产整改 EC-284 为大规模 CPU 偏斜占用网格的有界近候选优先准入。直接相关10项 CPU 功能测试通过；目标设备、真实数据、完整数据模块及跨模块全量回归仍保持待验。
+最近一次生产整改 EC-285 为大规模 CPU 空间均衡采样的宽 int64 网格无损排序。直接相关10项 CPU 功能测试通过；目标设备、真实数据、完整数据模块及跨模块全量回归仍保持待验。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -2416,3 +2416,28 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu（CUDA 不可用），Geometry EMA �
 - `python -m unittest -v test_core`
 
 按实际偏斜占用和重复率验证准入成功率、候选密度、原全排序回退及真实资源成本；不要求用户本轮分散验证。
+
+## EC-285 · 大规模 CPU 空间均衡采样的宽 int64 网格无损排序
+
+**本轮生产优化：大规模 CPU 空间均衡采样的宽 int64 网格无损排序。** 依据 DESIGN §2.3、§8.2，接续 EC-270 与 EC-284。原 `_cpu_packed_point_order` 仅支持 uint32 rank，合法的宽 int64 混合基数网格即使点数达到262144条启用阈值，也只能回到三次 XYZ 稳定排序和一次 rank 稳定排序。高分辨率稀疏网格、代表点不足需要完整补点或选中完整 run/近候选准入拒绝时，该路径仍可能处理大量记录。EC-285 保留原双 uint64 窄键路径；对宽 rank 使用原始 int64 主键、无损 uint64 (X,Y) 及 uint32 Z 次键，一次稳定 `np.lexsort`，按原 (rank,x,y,z,source position) 排序，不进行浮点 rank 转换、哈希、截断或近似。复用原 `_ordered_fp32_word`，保留两种零符号的数值等价、最早源身份和原始点存储。整个采样器及紧凑入选排序共用此入口；小输入、CUDA、不可编码网格与任一坐标存储次正规数仍回退原比较路径。原 FP32 距离/补偿精化、全量抽样总体、局部 RNG、补点顺序、mask/padding、EC-284 有界准入及所有预算不变。
+
+**实测：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5；无 CUDA，OMP/MKL/OpenBLAS=2。800000条人工归一化点云、1600个占用格、分辨率8192、默认输出容量8192、最大 rank 510992540677；原完整排序补点与新生产排序交替三次，各次 indices/points/mask 拼接字节 SHA256 均为 `95ae2b50a3c56782066acf7a8dc49afb60d433a277f4667d20059fcaeee62644`。原/新中位 CPU 采样耗时0.4792s/0.3241s（同进程用输入包原函数与现行函数替换排序入口，其余生产采样链一致；人工样本、短计时，非真实吞吐）。新增两项专项，扩展原窄/宽边界、紧凑入选 run 和偏斜准入拒绝回退回归；最终直接相关10项 CPU 功能测试全部通过（1.321s，0失败/错误/跳过，退出0）。独立 Python 整数/XYZ 字典序参考覆盖 2**32 边界、2**55 相邻 rank、int64 上界、重复坐标、正负零、正规指数极端和非连续布局；任意轴两符号存储次正规数保持原排序回退。
+
+**剩余边界：** 本轮自主选择自适应三键宽 rank 布局，保持原262144条排序阈值、32位快速路径和全部采样算法不变。新宽键额外显式排序键为每记录12字节（XY 8字节、Z 4字节，另复用原 int64 rank）；仍存在 FP32 字映射临时量、NumPy 排序 scratch、完整排序索引及原几何银行，未实测峰值 RSS，不宣称整体固定内存或普遍加速。目标 Windows/Python3.11/PyTorch/NumPy、FTZ/DAZ、真实宽键分布、近候选回退、峰值 RSS、多 worker 冷热缓存、供数吞吐及 P5 继续集中待验。本轮未重跑完整 `tests.foundation_data`、`test_core`、真实整网 CLI/训练、CUDA/BF16、TensorBoard、第三方 PLY 或真实数据库学习；EC-01 至 EC-284 全部有效待验继续保留。
+
+统一专项入口：
+
+- `tests.foundation_data.TestSampling.test_cpu_packed_point_order_exact_keys_and_source_ties`
+- `tests.foundation_data.TestSampling.test_cpu_packed_wide_rank_order_and_subnormal_fallback`
+- `tests.foundation_data.TestSampling.test_cpu_packed_wide_rank_sampling_default_capacity`
+- `tests.foundation_data.TestSampling.test_cpu_packed_sampling_preserves_actual_draws`
+- `tests.foundation_data.TestSampling.test_cpu_packed_large_scan_default_policy`
+- `tests.foundation_data.TestSampling.test_cpu_skewed_occupancy_replay_rejection_preserves_full_fallback`
+- `tests.foundation_data.TestSampling.test_cpu_sparse_occupancy_selected_runs_and_source_ties`
+- `tests.foundation_data.TestSampling.test_cpu_sparse_streamed_admission_and_full_sort_fallback`
+- `tests.foundation_data.TestSampling.test_cpu_skewed_occupancy_near_replay_default_capacity`
+- `tests.foundation_data.TestSampling.test_cpu_sparse_random_fill_default_large_scan`
+- `python -m unittest -v tests.foundation_data`
+- `python -m unittest -v test_core`
+
+目标设备统一验证宽 rank 完整排序及紧凑入选、准入拒绝、次正规回退、原补点身份、实际峰值 RSS 与真实供数；不要求用户本轮分散验证。

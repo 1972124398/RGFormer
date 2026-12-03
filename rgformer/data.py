@@ -334,10 +334,11 @@ def _stable_xyz_order(xyz):
 
 
 # Large raw CPU scans pay for multiple full-length gathers and int64
-# permutations in the successive Torch stable sorts. A bounded rank fits
+# permutations in the successive Torch stable sorts. A uint32 rank fits
 # with the exact ordered FP32 X word in one uint64; Y and Z occupy another.
-# Keep small anchors, CUDA, and unsupported wide ranks on the established
-# stable sorts. NumPy is already a data-layer dependency.
+# Wider int64 ranks remain a separate primary key, with XY packed into
+# one uint64 and Z in a uint32. Small anchors, CUDA, unencodable grid
+# boxes and subnormal coordinates keep the established stable sorts.
 _CPU_PACKED_ORDER_MIN_POINTS = 262144
 _UINT32_MAX = (1 << 32) - 1
 
@@ -368,20 +369,41 @@ def _ordered_fp32_word(column):
 def _cpu_packed_point_order(xyz, rank):
     """Sort exactly by (rank, x, y, z, source position), or return None.
 
-    The rank is the nonnegative, exact mixed-radix grid key, not a hash.
-    If it fits 32 unsigned bits, pack (rank, X) and (Y, Z) into two
-    unsigned 64-bit words. np.lexsort is stable and compares the last
-    key first. No discarded bits, float conversion of a grid key, or
-    multiplication of physical coordinates is involved. Input rows are
-    still in source order, including duplicate measurements.
+    The rank is a nonnegative exact mixed-radix int64 grid key, not a
+    hash. For uint32 ranks retain the two-word (rank, X), (Y, Z)
+    representation. Wider ranks use the original signed int64 rank
+    as the primary key, a uint64 (X, Y) word, and a uint32 Z word.
+    np.lexsort compares the last key first and is stable for equal
+    complete keys. No rank or coordinate bits are discarded. Input
+    rows remain in source order within each rank, including duplicate
+    measurements and both signs of numeric zero.
     """
-    ranks = rank.numpy()
-    if xyz.dtype != torch.float32 or int(ranks.max()) > _UINT32_MAX:
+    if xyz.dtype != torch.float32:
         return None
+    ranks = rank.numpy()
+    wide = int(ranks.max()) > _UINT32_MAX
     coords = xyz.detach().numpy()
     x_word = _ordered_fp32_word(coords[:, 0])
     if x_word is None:
         return None
+
+    if wide:
+        # Reuse the original rank bank (no float conversion or narrower
+        # cast). Adjacent ranks beyond 2**53 still compare exactly.
+        xy = x_word.astype(np.uint64)
+        del x_word
+        xy <<= np.uint64(32)
+        y_word = _ordered_fp32_word(coords[:, 1])
+        if y_word is None:
+            return None
+        xy |= y_word
+        del y_word
+        z_word = _ordered_fp32_word(coords[:, 2])
+        if z_word is None:
+            return None
+        return torch.from_numpy(np.lexsort((z_word, xy, ranks)).astype(
+            np.int64, copy=False))
+
     high = ranks.astype(np.uint64)
     high <<= np.uint64(32)
     high |= x_word
