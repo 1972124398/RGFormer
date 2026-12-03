@@ -1,14 +1,12 @@
-# RGFormer AI 施工指令
+# RGFormer 施工续接约定 · v4.1.253 / EC-253
 
-## 任务与恢复基线
+当前基线 v4.1.253 / EC-253；输入 v4.1.252 / `f05b846d7af22bf44f89d93a6c99f211bd6354f0`。下一次有效生产修复从 EC-254 接续。
 
-当前工程基线为 v4.1.252 / EC-252，原阶段 A–C 实际源码闭环保持，后续继续以**有证据的真实生产缺陷**为 EC 入口；不从零重建、不另设计网络或数据流程。用户独立准备按 DATA_SPEC 处理的真实工业数据。
+最新生产修复：Geometry EMA 门控特征 VJP 最终上溢边界的精确恢复。本轮自主选择已经在原始生产模块中复现的缺陷：即使局部 dlogit 为正常有限 FP32，先舍入再合并 gate scale、私有 masked mean/softmax 及互补融合项，仍可能在最终特征 VJP 上错误地产生 Inf/NaN，或将真正的上溢保留为有限值。新增最终上溢候选筛选：复用现有幅值工作区，仅对达到 0x7f7fffbf 幅值字阈值的有效输出行检查直接池化支持及私有均值竞争支持，在有限输入、正常活跃 dlogit、非零 scale 等既有约束内选择需要恢复的行。分块候选检查最多 32 行，目标 262144 特征元素（至少一行）；复用 EC-250 的存储因子整数恢复及最终一次 RN-even FP32 舍入。保留 EC-250/251/252 原有筛选、普通解析高阶路径及真实溢出语义；不截断梯度、不改变网络、前向、JVP、门控参数 VJP、正式配置、损失或权重 schema。
 
-EC-252 修复 EC-251 已明确的私有 masked mean / Softmax 内部抵消遗漏：正常 dlogit 的舍入低位可能在 token 点积或竞争 key 的中心化归约中成为唯一有效残差，即使两个直接贡献均为零，旧选择器也不会恢复。真实 Geometry EMA 双组共享/独立 FP32、CPU BF16 模块中，A 分支 key0 在第二个有效 token 的旧零 VJP 恢复为 -255*2**-29（独立组反号）；对应单组 pointwise bias 梯度由 +2**-25 改为 -494*2**-29，方向纠正，共享组为两倍。保留原前向/JVP、EC-249 门控参数 VJP、普通解析高阶图、模型结构、配置、训练公式与权重 schema。
+原始实际双组 Geometry EMA 中，正常局部 h=2*(1-2**-46) 舍入为 2，scale=2**127 时出现错误 Inf；恢复后精确得到 FP32 最大有限值 0x7f7fffff（3.4028234663852886e38）。独立正负号、共享相反梯度抵消（NaN→0）、真正上溢（旧有限最大值→Inf）、私有均值单独路径及普通输入均有定向覆盖。新增两项专项测试最终均通过（1.103s）。Linux / Python 3.13.5 / PyTorch 2.10.0+cpu 的 Geometry EMA 全类与真实 checkpoint forward AD 直接相关回归最终 38 项全部通过（15.757s，退出码0，无失败/错误/跳过）。初次回归的4个旧反事实子测试因新增恢复机制也修复了其故意构造的历史 NaN 而失败；仅在历史反事实分支禁用新增候选函数以隔离旧缺陷，保留原生产分支与原断言，复测通过。专项私有均值测试构造也经调整，以区分既有恢复与本轮新增路径。
 
-依据 DESIGN §3.3 / §8.3，原精确恢复仍计算 h_t=Σ_c g_tc(z_tc-a_tc)f_t**k、D_i=Σ_t h_t*m_it、P=Σ_j p_j、W=Σ_j p_j D_j，最终梯度 s*p_i*(P*D_i-W)/count+s*q_i*h_t+c_t*g_it。新增 `_gate_mean_cancellation_rows`：在 EC-250/251 范围及直接抵消选择之后，仅检查其余有限、存在有效活跃正常 dlogit 且 scale 非零、至少两个非零存储概率的 batch/group 行。利用恒等式 P*D_i-W=Σ_j p_j Σ_t h_t(m_it-m_jt)，以已舍入 dlogit 构造私有均值竞争尺度 |s|*p_i*P*Σ_t |dlogit_t|*range_j(m_jt)/count；range 仅取非零概率支持的 key，token 仅取有效位置。支持 key 完全共同的消息及单支持 key 不产生此竞争。分离二进制指数与尾数，有限宽差溢出时以 2*max(|lo|,|hi|) 作保守幅度，避免先行 FP32 产品溢出/下溢；以原 2**-18 风险阈值比较每支持 key 的有效有限输出最小幅度，弱 lane 选择整行。此包络仅为 detached 筛选，不参与恢复数值；选中行复用 EC-250 44/54/62/78-limb 整数银行、两次 token 扫描、128 token / 1024 key-token lane / 65536 通道乘积分块、带 sticky 余数长除法与一次 RN-even FP32 舍入。保持真实非有限存储源、活跃无效 token、零 scale 和其他原路径语义。筛选额外 gather/屏蔽极值归约按最多32行且以262144特征元素为目标分块（单行超出时仍处理完整行）；不构造新的持久缓存，不引入设备 FP64。包络是风险启发式而非严格全域误差界：可能保守多选，不保证任意正常范围抵消或极端高阶 AD，不恢复已舍入的上游、BF16/FTZ、跨 micro-batch 或优化器误差，亦不保证下游 BF16 bias 归约恢复所有低位。实际额外筛选成本、行候选率、同步、默认容量与长序列资源待目标设备实测，不宣称加速。
-
-Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，OMP/MKL/OpenBLAS=2，无 CUDA。直接运行未改输入工程真实双组模块，独立/共享及 FP32/CPU BF16 均复现 key0 点式 bias 梯度方向错误（独立组 +2**-25，共享组 +2**-24）；生产修复后同输入分别为 -494*2**-29、-988*2**-29。新增两项专项同批通过（1.039s，退出0）；Geometry EMA 全类35项加真实两板三步 checkpoint forward AD 1项同批36项全部通过（14.732s，退出0，0失败/错误/跳过）。新增测试覆盖独立 Fraction/RN-even 位参考、token 抵消与非零 D_i 间竞争、宽于 FP32 的 key 差、微小概率与宽 scale、非单位存储概率质量、正负 scale、零 scale、非连续布局、单支持 key / 共同消息、无效/非有限隔离、旧 EC-251 选择器反事实、共享/独立真实 FP32/BF16 模块、前向和 gate 参数梯度不变；组合回归包含原普通高阶 AD 与真实 checkpoint 前向 AD。真实 FP32 修复也恢复 key1 bias 的 2**-20，CPU BF16 下该低位仍被正常的下游特征舍入抹去，不把它视为本轮已恢复。未重跑全量 test_core、CLI、训练引擎及非 EMA 完整 Observation/SpatialAttention/Hierarchy。宿主无关 spreadsheet runtime warmup 和 Torch JIT 弃用警告未影响实际功能测试退出码。
+未重跑全量 test_core、完整训练/CLI、非 EMA 完整 Observation/SpatialAttention/Hierarchy。目标 Windows/Python 3.11/CUDA、FTZ 与极端整数恢复设备一致性、BF16 极值在后续 dtype 转换或归约中的范围限制、正常容量候选率、显存/吞吐、真实数据库学习、正常 EOS、TensorBoard、第三方 PLY 及默认容量性能继续累计待验。新增筛选为上溢风险候选而非全域误差保证，可能保守多选；不修复上游已经丢失的数值或下游 BF16 表示范围，不宣称整体学习质量或速度改善。
 
 历轮施工证据统一查阅 `CONSTRUCTION_REPORT.md`，全部有效待验查阅 `DEFERRED_VALIDATION.md`，验收状态查阅 `CONSTRUCTION_CHECKLIST.md`。整理前入口文档原文保留在 Git 提交 `d2f9f55563fb46d408998572d47e1f47bae85836`（例如 `git show d2f9f55563fb46d408998572d47e1f47bae85836:AGENTS.md`），不在现行入口反复复制历史记录。
 
@@ -20,7 +18,7 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，OMP/MKL/OpenBLAS=2，无 CUDA。直
 - `AUDIT.md`（原规范消歧内容与剩余风险）
 - `PROJECT_STATUS.md`（现行实现与接口契约）
 - `FINAL_PACKAGE_CHECK.txt`（最近交付核验及本次恢复基线实测）
-- `CONSTRUCTION_REPORT.md`（关键历史实测、EC-252 生产证据；按问题定位历史 EC）
+- `CONSTRUCTION_REPORT.md`（关键历史实测、EC-253 生产证据；按问题定位历史 EC）
 - `DEFERRED_VALIDATION.md`（全部现行待验及专项入口）
 
 以规范为准，正文与默认 YAML 联合解释。对于规范明确的行为，按原公式、参数归属、层顺序、缓存语义和精度实现；不凭经验替换。测试可使用固定的小容量网络和测试替身，但正式实现只有一套后端。
@@ -48,7 +46,7 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，OMP/MKL/OpenBLAS=2，无 CUDA。直
 
 ## 恢复施工与交付入口
 
-下一次实际生产修复从 **EC-253** 接续；真实修复优先级以实测失败、规范偏差、核心训练/生成链路可靠性和实际资源问题为依据。EC-252 已记录的剩余边界是可核查候选，不预设必须沿数值边界无限扩展；只有复现具有生产意义的问题才进入正式施工。最新实际回归见 FINAL_PACKAGE_CHECK.txt。
+下一次实际生产修复从 **EC-254** 接续；真实修复优先级以实测失败、规范偏差、核心训练/生成链路可靠性和实际资源问题为依据。EC-253 已记录的剩余边界是可核查候选，不预设必须沿数值边界无限扩展；只有复现具有生产意义的问题才进入正式施工。最新实际回归见 FINAL_PACKAGE_CHECK.txt。
 
 1. 解压后在工程根目录运行 `python tools/check_package.py`，核对 `VERSION`、`rgformer.__version__`、Git 状态和已有测试证据；执行 `git status --short`、`git rev-parse HEAD` 和 `git fsck --full`。正常开发修改后使用 `--fixtures-only`，交付前重建 SHA256 清单。
 2. 先复现有证据的失败或规范偏差；优先保障真实训练/推理链路、数值与梯度正确性、状态事务、资源可用性及目标设备验证准备。可用环境中实际执行相关回归；涉及共享底层数学或整网语义时安排足够的组合/整网回归。不因环境缺失制造假测试或改小正式模型。

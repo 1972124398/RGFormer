@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.252 / EC-252。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-251 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.253 / EC-253。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-252 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
 
 ## P0 · 数据与基础接口
 
@@ -779,3 +779,10 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项实�
 - `tests.observation_encoder.TestGeometryEMA.test_gate_feature_vjp_private_mean_competition_real_geometry_ema`
 - `tests.observation_encoder.TestGeometryEMA`
 - `tests.set_supervision.TestRealSampleSupervision.test_checkpoint_forward_ad_real_sample`
+
+## EC-253 · Geometry EMA 门控特征 VJP 最终上溢边界的精确恢复
+
+- [x] 原生产模块复现错误 Inf；最终上溢候选筛选与现有存储因子精确恢复接续。
+- [x] 正负、共享抵消、真实上溢、私有均值及普通输入专项；直接相关 CPU 38 项最终全部通过。
+- [x] 保持原设计、配置、前向、JVP、参数 VJP、普通高阶路径及真实溢出语义。
+- [ ] 目标 Windows/CUDA、BF16 极端后续表示、容量性能与真实数据验收及未重跑全量回归：见 DEFERRED_VALIDATION.md。

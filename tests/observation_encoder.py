@@ -3371,6 +3371,159 @@ class TestGeometryEMA(unittest.TestCase):
                 torch.testing.assert_close(new[:,2:],old[:,2:],
                                            rtol=0.,atol=0.,equal_nan=True)
 
+    def test_gate_feature_vjp_final_upper_range(self):
+        """EC-253: a normal local VJP can falsely overflow at the final feature."""
+        from fractions import Fraction
+        from rgformer.components import _complementary_gate_logit_vjp
+        from rgformer._softmax_contraction import (
+            _gate_feature_upper_range_rows, joint_cross_pool_fusion_feature_vjp,
+            repair_geometry_ema_gate_feature_vjp)
+        from tests.geometry_convolution import _rational_reference_bits
+
+        F = Fraction.from_float
+        u = -2.**104 * (1. - 2.**-23)
+        v = -2.**-101 * (1. + 2.**-23)
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            # Each row has one valid token, three channels, and a padding token.
+            # Both factors of h=2*(1-2**-46) are normal FP32. Only the
+            # *completed* feature VJP is near overflow, not the local VJP.
+            a = torch.zeros((1, 10, 3, 2), device=device).transpose(-2, -1)
+            z, g = torch.zeros_like(a), torch.zeros_like(a)
+            x = torch.zeros((1, 10, 2), device=device)
+            valid = torch.ones_like(x, dtype=torch.bool)
+            valid[..., 1] = False
+            p = torch.zeros((1, 10, 3), device=device)
+            p[..., 0] = 1.
+            q = p.clone()
+            scale = torch.full((1, 10, 1), 2.**127, device=device)
+            for group in range(10):
+                z[0, group, 0, 0] = v
+                g[0, group, 0, 0] = u
+            g[0, 1, 0, 0] = -u          # negative false overflow
+            # Exact final overflow midpoint must remain Inf.
+            z[0, 2:4, 0, 0] = -2.**-101
+            g[0, 2, 0, 0] = -2.**104
+            g[0, 3, 0, 0] = 2.**104
+            # Key zero has no direct opposite-pool term. The private mean
+            # transports normal h to its high-range lane, where the same
+            # early rounding would otherwise cause false overflow.
+            p[0, 4] = torch.tensor([.5, .5, 0.], device=device)
+            q[0, 4] = torch.tensor([0., 0., 1.], device=device)
+            a[0, 4, 0, 0], z[0, 4, 0, 0] = -v, 0.
+            z[0, 4, 0, 1] = -4.
+            scale[0, 5] = 0.
+            z[0, 6, 0, 0] = float("inf")   # real nonfinite source
+            a[0, 7, 1, 0], g[0, 7, 1, 0] = 1., 1.  # active invalid source
+            scale[0, 8] = 2.**120          # smaller ordinary finite output
+            # The reverse direction matters too: h rounds DOWN to 2,
+            # so the old final VJP is finite max while the true one
+            # overflows. Never silently clip a genuine nonfinite result.
+            z[0, 9, 0, 0] = -2.**-101 * (1. - 2.**-24)
+            g[0, 9, 0, 0] = -2.**104 * (1. + 2.**-23)
+            c = torch.full((1, 10, 1, 2), .5, device=device)
+            messages = z.transpose(-2, -1)
+            dl = _complementary_gate_logit_vjp(x, a, z, g, valid)
+            torch.testing.assert_close(dl[0, :5, 0],
+                                       torch.tensor([2., -2., 2., -2., 2.], device=device),
+                                       rtol=0., atol=0.)
+            ordinary = joint_cross_pool_fusion_feature_vjp(
+                p, q, messages, dl, g.transpose(-2, -1), c, valid, gate_scale=scale)
+            with patch("rgformer._softmax_contraction._gate_feature_upper_range_rows",
+                       side_effect=lambda p,q,n,v,o,e: torch.zeros_like(e)):
+                legacy = repair_geometry_ema_gate_feature_vjp(
+                    ordinary, p, q, messages, dl, x, a, z, g, c, valid, scale)
+            actual = repair_geometry_ema_gate_feature_vjp(
+                ordinary, p, q, messages, dl, x, a, z, g, c, valid, scale)
+            self.assertEqual(dl[0,9,0].item(),2.)
+            for group in (0,1,2,3,4,9):
+                h = sum((F(float(u0))*(F(float(v0))-F(float(w0)))
+                         for u0,v0,w0 in zip(g[0,group,0],z[0,group,0],a[0,group,0])),
+                        Fraction()) / 4
+                pp = [F(float(value)) for value in p[0,group]]
+                qq = [F(float(value)) for value in q[0,group]]
+                dots = [F(float(messages[0,group,k,0])) * h for k in range(3)]
+                mass, moment = sum(pp), sum(pr*d for pr,d in zip(pp,dots))
+                ss = F(float(scale[0,group,0]))
+                for k in range(3):
+                    expected = (ss*pp[k]*(mass*dots[k]-moment)
+                                + ss*qq[k]*h + F(float(g[0,group,0,k]))/2)
+                    value = actual[0,group,k,0]
+                    if expected == 0:
+                        self.assertEqual(value.item(),0.)
+                    else:
+                        self.assertEqual(value.contiguous().view(torch.int32).item(),
+                                         _rational_reference_bits(expected))
+                self.assertTrue((actual[0,group,:,1] == 0.).all())
+            maximum = torch.finfo(torch.float32).max
+            self.assertTrue(torch.isposinf(legacy[0,0,0,0]))
+            self.assertTrue(torch.isneginf(legacy[0,1,0,0]))
+            self.assertTrue(torch.isposinf(legacy[0,4,0,0]))
+            self.assertEqual(actual[0,0,0,0].item(), maximum)
+            self.assertEqual(actual[0,1,0,0].item(), -maximum)
+            self.assertTrue(torch.isposinf(actual[0,2,0,0]))
+            self.assertTrue(torch.isneginf(actual[0,3,0,0]))
+            self.assertEqual(actual[0,4,0,0].item(), maximum)
+            self.assertEqual(legacy[0,9,0,0].item(), maximum)
+            self.assertTrue(torch.isposinf(actual[0,9,0,0]))
+            torch.testing.assert_close(actual[:,5:9],legacy[:,5:9],
+                                       rtol=0.,atol=0.,equal_nan=True)
+
+            # Direct-only output with no p/q support on the affected lane
+            # and padding do not trigger a pointless exact reconstruction.
+            support = torch.tensor([[[1., 0.]]], device=device)
+            values = torch.tensor([[[[0., float("inf")], [maximum, 0.]]]],
+                                  device=device)
+            eligible = torch.ones((1,1),dtype=torch.bool,device=device)
+            normal = torch.tensor([[[True,False]]],device=device)
+            self.assertFalse(_gate_feature_upper_range_rows(
+                support,support,normal,normal,values,eligible).item())
+
+    def test_gate_feature_vjp_final_upper_range_real_geometry_ema(self):
+        """EC-253: finite FP32 pointwise bias VJP, true sharing preserved."""
+        u = -2.**104 * (1. - 2.**-23)
+        v = -2.**-101 * (1. + 2.**-23)
+        scale = 2.**127
+        maximum = torch.finfo(torch.float32).max
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            for shared in (False, True):
+                with self.subTest(device=device, shared=shared):
+                    module = self._zero_depth_ema(
+                        2,2,shared,scale,torch.zeros(1)).to(device).eval()
+                    with torch.no_grad():
+                        module.gate_bias.fill_(-scale*v)
+                    mask = torch.tensor([[True,False],[False,False]],device=device)
+                    x = torch.full((2,2,2),float("nan"),device=device)
+                    x[0,0] = v
+                    x.requires_grad_()
+                    upstream = torch.zeros_like(x)
+                    # Opposite gradients in the two groups. Independent
+                    # biases reach +/- max; shared bias cancels to zero.
+                    upstream[0,0] = torch.tensor([u,-u],device=device)
+                    params = tuple(layer.last.bias for layer in module.pointwise)
+                    args = params+(x,module.gate_scale,module.gate_bias)
+                    with torch.autocast(device,enabled=False):
+                        y = module(x,mask,None,message_chunk=1)
+                        actual = torch.autograd.grad(y,args,upstream)
+                        with patch("rgformer._softmax_contraction._gate_feature_upper_range_rows",
+                                   side_effect=lambda p,q,n,v,o,e:torch.zeros_like(e)):
+                            old_y = module(x,mask,None,message_chunk=1)
+                            prior = torch.autograd.grad(old_y,args,upstream)
+                    torch.testing.assert_close(y,old_y,rtol=0.,atol=0.)
+                    self.assertTrue((y[~mask] == 0.).all())
+                    if shared:
+                        self.assertTrue(torch.isnan(prior[0]).all())
+                        self.assertEqual(actual[0].item(),0.)
+                    else:
+                        self.assertTrue(torch.isposinf(prior[0]).all())
+                        self.assertTrue(torch.isneginf(prior[1]).all())
+                        self.assertEqual(actual[0].item(),maximum)
+                        self.assertEqual(actual[1].item(),-maximum)
+                    torch.testing.assert_close(actual[-3][0,0],
+                        torch.tensor([maximum,-maximum],device=device),rtol=0.,atol=0.)
+                    self.assertTrue((actual[-3][~mask] == 0.).all())
+                    for lhs,rhs in zip(actual[-2:],prior[-2:]):
+                        torch.testing.assert_close(lhs,rhs,rtol=0.,atol=0.)
+
     def test_gate_feature_vjp_private_mean_competition(self):
         """EC-252: normal dlogit low words survive private-mean-only cancellation."""
         from fractions import Fraction
@@ -3773,8 +3926,15 @@ class TestGeometryEMA(unittest.TestCase):
                                         cache_enabled=False):
                         y = module(x,valid,None,message_chunk=1)
                         new = torch.autograd.grad(y,args,g)
+                        # EC-253 would independently rescue the NaN
+                        # manufactured by the deliberately regressed
+                        # EC-247 path. Disable only that newer selector
+                        # in the historical counterfactual, never in
+                        # the production result above.
                         with patch("rgformer.geometry_ema.joint_cross_pool_fusion_feature_vjp",
-                                   side_effect=legacy):
+                                   side_effect=legacy), patch(
+                                   "rgformer._softmax_contraction._gate_feature_upper_range_rows",
+                                   side_effect=lambda p,q,n,v,o,e:torch.zeros_like(e)):
                             old_y = module(x,valid,None,message_chunk=1)
                             old = torch.autograd.grad(old_y,args,g)
                         torch.testing.assert_close(y,old_y,rtol=0.,atol=0.)

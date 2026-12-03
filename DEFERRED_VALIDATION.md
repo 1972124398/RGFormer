@@ -1,12 +1,12 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.251 / EC-251。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.253 / EC-253。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-输入 v4.1.243 曾完整执行 CPU `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；历史证据见 FINAL_PACKAGE_CHECK.txt。本版只实际执行直接相关回归，不将输入基线全量证据视为 v4.1.251 重跑。目标设备、真实数据、资源及下方待验要求不据此取消。
+输入 v4.1.243 曾完整执行 CPU `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；历史证据见 FINAL_PACKAGE_CHECK.txt。本版只实际执行直接相关回归，不将输入基线全量证据视为 v4.1.253 重跑。目标设备、真实数据、资源及下方待验要求不据此取消。
 
-最近一次生产整改 EC-251 新增 Geometry EMA 正常局部门控 VJP 的后续抵消专项，未新增目标设备/真实数据验收结论。先核对 FINAL_PACKAGE_CHECK.txt 的最新基线实测与 CONSTRUCTION_REPORT.md 的历轮 CPU 回归证据；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
+最近一次生产整改 EC-253 为 Geometry EMA 最终特征 VJP 上溢边界恢复。直接相关 CPU 38 项回归通过；目标设备、真实数据及未重跑全量回归均保持待验。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -1960,3 +1960,11 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，OMP/MKL/OpenBLAS=2，无 CUDA。直
 - `tests.observation_encoder.TestGeometryEMA.test_gate_feature_vjp_private_mean_competition_real_geometry_ema`
 - `tests.observation_encoder.TestGeometryEMA`
 - `tests.set_supervision.TestRealSampleSupervision.test_checkpoint_forward_ad_real_sample`
+
+## EC-253 · Geometry EMA 门控特征 VJP 最终上溢边界的精确恢复
+
+**已实测：** 原始实际双组 Geometry EMA 中，正常局部 h=2*(1-2**-46) 舍入为 2，scale=2**127 时出现错误 Inf；恢复后精确得到 FP32 最大有限值 0x7f7fffff（3.4028234663852886e38）。独立正负号、共享相反梯度抵消（NaN→0）、真正上溢（旧有限最大值→Inf）、私有均值单独路径及普通输入均有定向覆盖。新增两项专项测试最终均通过（1.103s）。Linux / Python 3.13.5 / PyTorch 2.10.0+cpu 的 Geometry EMA 全类与真实 checkpoint forward AD 直接相关回归最终 38 项全部通过（15.757s，退出码0，无失败/错误/跳过）。初次回归的4个旧反事实子测试因新增恢复机制也修复了其故意构造的历史 NaN 而失败；仅在历史反事实分支禁用新增候选函数以隔离旧缺陷，保留原生产分支与原断言，复测通过。专项私有均值测试构造也经调整，以区分既有恢复与本轮新增路径。
+
+**累计待验：** 未重跑全量 test_core、完整训练/CLI、非 EMA 完整 Observation/SpatialAttention/Hierarchy。目标 Windows/Python 3.11/CUDA、FTZ 与极端整数恢复设备一致性、BF16 极值在后续 dtype 转换或归约中的范围限制、正常容量候选率、显存/吞吐、真实数据库学习、正常 EOS、TensorBoard、第三方 PLY 及默认容量性能继续累计待验。新增筛选为上溢风险候选而非全域误差保证，可能保守多选；不修复上游已经丢失的数值或下游 BF16 表示范围，不宣称整体学习质量或速度改善。
+
+验证入口：`rgformer/_softmax_contraction.py`；`tests/observation_encoder.py`，新增两项专项 `test_gate_feature_vjp_final_upper_range`、`test_gate_feature_vjp_final_upper_range_real_geometry_ema`。

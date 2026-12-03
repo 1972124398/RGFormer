@@ -1,4 +1,31 @@
-# RGFormer 施工证据 · v4.1.252 / EC-252
+# RGFormer 施工证据 · v4.1.253 / EC-253
+
+## EC-253 · Geometry EMA 门控特征 VJP 最终上溢边界的精确恢复
+
+- 输入：v4.1.252，Git `f05b846d7af22bf44f89d93a6c99f211bd6354f0`，输入 ZIP SHA256 `b2cf44dd72dd91769c48b8ad0252a3021dce8cdd7cb8b511eb6072946607ffa6`。
+- 输出：v4.1.253；本轮仅一项正式 EC，下一编号 EC-254。
+- 生产修改：`rgformer/_softmax_contraction.py`；功能回归：`tests/observation_encoder.py`。
+- 设计依据：正式 DESIGN §3.3、§8.3，保留原有数学与运行契约。
+
+### 生产问题与实现
+
+本轮自主选择已经在原始生产模块中复现的缺陷：即使局部 dlogit 为正常有限 FP32，先舍入再合并 gate scale、私有 masked mean/softmax 及互补融合项，仍可能在最终特征 VJP 上错误地产生 Inf/NaN，或将真正的上溢保留为有限值。新增最终上溢候选筛选：复用现有幅值工作区，仅对达到 0x7f7fffbf 幅值字阈值的有效输出行检查直接池化支持及私有均值竞争支持，在有限输入、正常活跃 dlogit、非零 scale 等既有约束内选择需要恢复的行。分块候选检查最多 32 行，目标 262144 特征元素（至少一行）；复用 EC-250 的存储因子整数恢复及最终一次 RN-even FP32 舍入。保留 EC-250/251/252 原有筛选、普通解析高阶路径及真实溢出语义；不截断梯度、不改变网络、前向、JVP、门控参数 VJP、正式配置、损失或权重 schema。
+
+### 实际功能回归
+
+原始实际双组 Geometry EMA 中，正常局部 h=2*(1-2**-46) 舍入为 2，scale=2**127 时出现错误 Inf；恢复后精确得到 FP32 最大有限值 0x7f7fffff（3.4028234663852886e38）。独立正负号、共享相反梯度抵消（NaN→0）、真正上溢（旧有限最大值→Inf）、私有均值单独路径及普通输入均有定向覆盖。新增两项专项测试最终均通过（1.103s）。Linux / Python 3.13.5 / PyTorch 2.10.0+cpu 的 Geometry EMA 全类与真实 checkpoint forward AD 直接相关回归最终 38 项全部通过（15.757s，退出码0，无失败/错误/跳过）。初次回归的4个旧反事实子测试因新增恢复机制也修复了其故意构造的历史 NaN 而失败；仅在历史反事实分支禁用新增候选函数以隔离旧缺陷，保留原生产分支与原断言，复测通过。专项私有均值测试构造也经调整，以区分既有恢复与本轮新增路径。
+
+新增测试：
+- `tests.observation_encoder.TestGeometryEMA.test_gate_feature_vjp_final_upper_range`
+- `tests.observation_encoder.TestGeometryEMA.test_gate_feature_vjp_final_upper_range_real_geometry_ema`
+
+回归命令：`python -m unittest tests.observation_encoder.TestGeometryEMA tests.set_supervision.TestRealSampleSupervision.test_checkpoint_forward_ad_real_sample`。
+
+### 未验与限制
+
+未重跑全量 test_core、完整训练/CLI、非 EMA 完整 Observation/SpatialAttention/Hierarchy。目标 Windows/Python 3.11/CUDA、FTZ 与极端整数恢复设备一致性、BF16 极值在后续 dtype 转换或归约中的范围限制、正常容量候选率、显存/吞吐、真实数据库学习、正常 EOS、TensorBoard、第三方 PLY 及默认容量性能继续累计待验。新增筛选为上溢风险候选而非全域误差保证，可能保守多选；不修复上游已经丢失的数值或下游 BF16 表示范围，不宣称整体学习质量或速度改善。
+
+历轮历史证据保留如下。
 
 ## EC-252 · Geometry EMA 私有均值内部竞争的门控梯度恢复
 

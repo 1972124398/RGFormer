@@ -1117,6 +1117,47 @@ def _gate_mean_cancellation_rows(p, messages, dl, scale, valid, out, eligible):
     return selected
 
 
+
+def _gate_feature_upper_range_rows(p, other_p, normal_active, valid, out, eligible):
+    """Select normal-logit rows whose completed VJP approaches FP32 overflow.
+
+    The preceding contraction may correctly round its *stored* dlogit
+    factors to Inf while the unrounded gate factors give a finite final
+    lane (or the reverse). A finite local dlogit is not a sufficient range
+    check for the complete feature gradient.
+
+    Inspect the existing magnitude words, not an extra floating product:
+    an overflowing scale*dlogit is not itself an error. A direct
+    opposite-pool term can depend on a normal active token only through a
+    nonzero q_i. The private mean can also propagate that token to another
+    valid token through two or more supported p keys. Exclude lanes without
+    either path and rows already selected by earlier recovery. True source
+    nonfiniteness is filtered by the caller; the exact recovery determines
+    whether the final rounded value is genuinely infinite.
+    """
+    if not eligible.any():
+        return torch.zeros_like(eligible)
+    # Bound additional selection workspace by row blocks, as for the
+    # private-mean cancellation selector. Never gather all selected
+    # feature rows at once or create a persistent mask for this path.
+    rows = eligible.nonzero(as_tuple=False)
+    selected = torch.zeros_like(eligible)
+    block = max(1, min(32, 262144 // max(1, out.shape[-2]*out.shape[-1])))
+    for start in range(0, rows.shape[0], block):
+        b, group = rows[start:start+block].unbind(-1)
+        words = out[b, group].view(torch.int32) & 0x7fffffff
+        upper = (words >= 0x7f7fffbf) & valid[b, group].unsqueeze(-2)
+        # Use the same upper risk band as the local gate range selector.
+        # It includes finite values near the overflow boundary, Inf and
+        # NaN, but does not change the ordinary path for smaller outputs.
+        direct = ((upper & normal_active[b, group].unsqueeze(-2)).any(-1)
+                  & _stored_fp32_nonzero(other_p[b, group])).any(-1)
+        supported = _stored_fp32_nonzero(p[b, group])
+        mean = ((upper.any(-1) & supported).any(-1)
+                & (supported.sum(-1) > 1))
+        selected[b, group] = direct | mean
+    return selected
+
 def repair_geometry_ema_gate_feature_vjp(ordinary, p, other_p, messages,
                                          dl, logits, a, z, upstream,
                                          coefficient, valid, gate_scale):
@@ -1130,7 +1171,9 @@ def repair_geometry_ema_gate_feature_vjp(ordinary, p, other_p, messages,
     that subsequent cancellation. EC-252 also checks the private mean's
     internal token/key competition, including lanes with both direct
     terms zero. A lost token contribution can affect every valid lane
-    via the masked mean and channel softmax.
+    via the masked mean and channel softmax. EC-253 also selects upper
+    final-range lanes reached by a normal active local VJP: rounding
+    that local value first can change whether the complete VJP overflows.
 
     Keep the live EC-248 graph for ordinary and higher-order AD. The
     cancellation test is a risk selector, not a full-domain error bound.
@@ -1163,20 +1206,29 @@ def repair_geometry_ema_gate_feature_vjp(ordinary, p, other_p, messages,
         normal = ((word >= 0x01000000) & (word < 0x7f7fffbf)
                   & scale_active.unsqueeze(-1) & valid)
         cancellation = torch.zeros_like(scale_active)
+        upper_range = torch.zeros_like(scale_active)
         if normal.any():
             fusion = cf * gg.transpose(-2, -1)
             message = qq.unsqueeze(-1) * (d * scale.unsqueeze(-1)).unsqueeze(-2)
             peak = torch.maximum(fusion.abs(), message.abs())
+            magnitude = out.abs()
             weak = (valid.unsqueeze(-2) & torch.isfinite(peak)
                     & _stored_fp32_nonzero(peak)
-                    & (out.abs() <= peak * _SOFTMAX_MESSAGE_DIRECTION_RISK))
+                    & (magnitude <= peak * _SOFTMAX_MESSAGE_DIRECTION_RISK))
             cancellation = weak.any(dim=(-2, -1))
+            # Reuse the existing magnitude workspace for a cheap row
+            # prefilter. NaN/Inf also enter this band; the bounded helper
+            # below checks the actual valid, supported lanes.
+            upper_word = magnitude.amax(dim=(-2, -1)).view(torch.int32) & 0x7fffffff
+            upper_range = upper_word >= 0x7f7fffbf
+            del magnitude, peak, weak, fusion, message
         if not risk.any() and not normal.any():
             return ordinary
         support = _stored_fp32_nonzero(gg) & (
             _stored_fp32_nonzero(aa) | _stored_fp32_nonzero(zz))
         active = (support & (aa.view(torch.int32) != zz.view(torch.int32))).any(-1)
-        normal_active = (normal & active).any(-1)
+        normal_active_tokens = normal & active
+        normal_active = normal_active_tokens.any(-1)
         candidates = ((risk & active).any(-1)
                       | (cancellation & normal_active))
         # EC-252: a weak lane may have neither direct contribution.
@@ -1194,8 +1246,13 @@ def repair_geometry_ema_gate_feature_vjp(ordinary, p, other_p, messages,
                   & torch.isfinite(cf).all(dim=(-2, -1))
                   & torch.isfinite(scale)
                   & ~(~valid & (support.any(-1) | _stored_fp32_nonzero(d))).any(-1))
+        # EC-253: cancellation-only selectors exclude an infinite final
+        # lane (and a one-supported-key mean has no competition). Select
+        # upper output range from the complete VJP before that screening.
+        candidates |= _gate_feature_upper_range_rows(
+            pp, qq, normal_active_tokens, valid, out, mean_eligible & finite & upper_range)
         candidates |= _gate_mean_cancellation_rows(
-            pp, mm, d, scale, valid, out, mean_eligible & finite
+            pp, mm, d, scale, valid, out, mean_eligible & ~candidates & finite
             & torch.isfinite(d).all(-1))
         rows = (candidates & finite).nonzero(as_tuple=False)
         if not rows.numel():
