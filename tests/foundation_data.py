@@ -1731,12 +1731,12 @@ class TestSampling(unittest.TestCase):
                                         expected.points.view(torch.int32)))
             self.assertTrue(torch.equal(actual.mask, expected.mask))
 
-            # Both distinct equidistant coordinates qualify, and even
-            # after one duplicate family is removed the budget rejects.
+            # Both distinct equidistant coordinates qualify. Even full
+            # duplicate compression cannot fit two keys per seven rows.
             # Restore the original complete selected run population.
             twins = torch.stack((centers - torch.tensor([.125, 0., 0.])/res,
                                  centers + torch.tensor([.125, 0., 0.])/res), dim=1)
-            dense = twins[:, torch.arange(31) % 2].reshape(-1, 3)
+            dense = twins[:, torch.arange(7) % 2].reshape(-1, 3)
             dense = dense[torch.randperm(len(dense), generator=g)]
             for points, threshold, expand_count, near_count in (
                     (dense, 1, 1, 1),
@@ -1755,7 +1755,7 @@ class TestSampling(unittest.TestCase):
                     self.assertEqual(expand.call_count, expand_count)
                     self.assertEqual(near.call_count, near_count)
                     if expand_count:
-                        self.assertEqual(expand.call_args.args[3], 31 * cap)
+                        self.assertEqual(expand.call_args.args[3], 7 * cap)
                     self.assertEqual(actual.indices.tolist(),
                                      self.reference(points.numpy(), cap, res, seed))
                     self.assertTrue(torch.equal(actual.indices, expected.indices))
@@ -1887,6 +1887,112 @@ class TestSampling(unittest.TestCase):
                                             cloud[actual.indices].view(torch.int32)))
                 self.assertTrue(torch.equal(state, torch.get_rng_state()))
 
+    def test_cpu_multi_family_near_recovery_exact_source_identity(self):
+        pair = torch.tensor([[.026985999196767807, .015474237501621246,
+                              .03189665824174881],
+                             [.026986001059412956, .015474236570298672,
+                              .03189665824174881]])
+        # The rounded minimum is the wrong competitor in cell 0.
+        # Other cells contain signed-zero and exact distance ties.
+        twins = torch.tensor([[.1015625, -0., .03125],
+                              [.0859375, 0., .03125],
+                              [.1015625, 0., .03125],
+                              [.0859375, -0., .03125]])
+        xyz = torch.cat((pair.flip(0), twins,
+                         torch.tensor([[.15625, .03125, .03125]])))
+        xyz = xyz.repeat(64, 1)
+        grid = data._sampling_grid(xyz, 32)
+        rank = data._cpu_grid_rank(grid)
+        ranks = rank.unique(sorted=True)
+        lengths = torch.bincount(rank)
+        source = torch.arange(len(xyz))
+        for order in (source, torch.argsort(rank, stable=True)):
+            with self.subTest(rank_ordered=not torch.equal(source, order)), \
+                 patch.object(data, "_CPU_SELECTED_NEAR_MIN_POINTS", 1), \
+                 patch.object(data, "_CPU_SELECTED_NEAR_BLOCK_POINTS", 13), \
+                 patch.object(data, "_cpu_distinct_near_candidates",
+                              wraps=data._cpu_distinct_near_candidates) as recover:
+                candidates, counts = data._cpu_selected_near_candidates(
+                    xyz, grid, rank, order, ranks, 32)
+                recover.assert_called_once()
+                self.assertEqual(candidates.tolist(), [0, 1, 2, 3, 6])
+                self.assertEqual(counts.tolist(), [2, 2, 1])
+                actual = data._cpu_finish_near_candidates(
+                    xyz, grid, rank, candidates, counts, ranks, 32)
+                full = data._cpu_sort_selected_representatives(
+                    xyz, grid, rank, order, lengths, 32)
+                self.assertEqual(actual.tolist(), [1, 3, 6])
+                self.assertTrue(torch.equal(actual, full))
+                self.assertFalse(bool(torch.signbit(xyz[actual[1], 1])))
+
+        # A subnormal coordinate may compare differently under CPU
+        # denormal modes; this recovery deliberately declines that case.
+        # Build the stored subnormal via its bits, not a float conversion.
+        with_subnormal = xyz.clone()
+        with_subnormal.view(torch.int32)[2::7, 1] = 1
+        with patch.object(data, "_CPU_SELECTED_NEAR_MIN_POINTS", 1), \
+             patch.object(data, "_CPU_SELECTED_NEAR_BLOCK_POINTS", 13):
+            self.assertIsNone(data._cpu_selected_near_candidates(
+                with_subnormal, grid, rank, source, ranks, 32))
+            actual = data._cpu_selected_grid_representatives(
+                with_subnormal, grid, rank, source, lengths, ranks, 32)
+            full = data._cpu_sort_selected_representatives(
+                with_subnormal, grid, rank, source, lengths, 32)
+            self.assertTrue(torch.equal(actual, full))
+
+    def test_cpu_multi_family_near_recovery_default_capacity(self):
+        # Two exact repeated coordinate families in each cell. Actual
+        # default-capacity selected populations cross the admission gate.
+        cap, seed = 8192, 28101
+        for res, sparse in ((64, False), (4096, True)):
+            with self.subTest(sparse=sparse):
+                ids = torch.arange(40000)
+                if sparse:
+                    keys = torch.stack(((ids // 200 - 100)*3,
+                                        (ids % 200)*19 - 1900,
+                                        (ids*43 % 4000) - 2000), dim=-1)
+                else:
+                    keys = torch.stack((ids // 1600 - 12,
+                                        (ids // 40) % 40 - 20,
+                                        ids % 40 - 20), dim=-1)
+                centers = (keys.float() + .5) * 2 / res
+                shift = torch.tensor([.125, 0., 0.]) / res
+                pairs = torch.stack((centers + shift, centers - shift), dim=1)
+                cloud = pairs[:, torch.arange(40) % 2].reshape(-1, 3)
+                # Interleave all source identities, rather than keeping
+                # each repeated family together in dense replay blocks.
+                gen = torch.Generator().manual_seed(28102)
+                cloud = cloud[torch.randperm(len(cloud), generator=gen)]
+                rank = data._cpu_grid_rank(data._sampling_grid(cloud, res))
+                self.assertEqual(int(rank.max()) >= data._CPU_GRID_OCCUPANCY_MAX_CELLS,
+                                 sparse)
+                if sparse:
+                    self.assertGreater(int(rank.max()), 2**32)
+                state = torch.get_rng_state().clone()
+                with patch.object(data, "_CPU_SELECTED_NEAR_MIN_POINTS", 10**9):
+                    expected = data.spatial_sample(cloud, cap, res, seed)
+                with patch.object(data, "_cpu_expand_selected_runs",
+                                  side_effect=AssertionError("unexpected sparse full bank")), \
+                     patch.object(data, "_cpu_materialize_selected_blocks",
+                                  side_effect=AssertionError("unexpected dense full bank")), \
+                     patch.object(data, "_cpu_distinct_near_candidates",
+                                  wraps=data._cpu_distinct_near_candidates) as recover, \
+                     patch.object(data, "_cpu_finish_near_candidates",
+                                  wraps=data._cpu_finish_near_candidates) as finish:
+                    actual = data.spatial_sample(cloud, cap, res, seed)
+                recover.assert_called_once()
+                finish.assert_called_once()
+                candidates, counts = finish.call_args.args[3:5]
+                self.assertEqual(len(candidates), 2 * cap)
+                self.assertTrue(bool((counts == 2).all()))
+                self.assertTrue(torch.equal(actual.indices, expected.indices))
+                self.assertTrue(torch.equal(actual.points.view(torch.int32),
+                                            expected.points.view(torch.int32)))
+                self.assertTrue(torch.equal(actual.mask, expected.mask))
+                self.assertTrue(torch.equal(actual.points.view(torch.int32),
+                                            cloud[actual.indices].view(torch.int32)))
+                self.assertTrue(torch.equal(state, torch.get_rng_state()))
+
     def test_cpu_selected_near_candidates_complete_global_band(self):
         # The FP32 rounded minimum is the wrong point for this pair.
         # Keep both contenders and their repeated identities across
@@ -1982,16 +2088,15 @@ class TestSampling(unittest.TestCase):
                     self.assertTrue(torch.equal(actual.points.view(torch.int32),
                                                 expected.points.view(torch.int32)))
                     self.assertTrue(torch.equal(actual.mask, expected.mask))
-                    # Two distinct equidistant coordinates per cell,
-                    # both with many copies: suppressing one coordinate
-                    # still cannot fit the original admission budget.
+                    # Two distinct equidistant coordinates per seven rows:
+                    # all-family recovery still exceeds the original budget.
                     pair = torch.stack((centers - torch.tensor([.125, 0., 0.])/res,
                                         centers + torch.tensor([.125, 0., 0.])/res), dim=1)
-                    duplicates = pair[:, torch.arange(27) % 2].reshape(-1, 3)
+                    duplicates = pair[:, torch.arange(7) % 2].reshape(-1, 3)
                     with patch.object(data, "_stable_ranked_point_order",
                                       wraps=data._stable_ranked_point_order) as sorter:
                         full = data.spatial_sample(duplicates, cap, res, seed)
-                    self.assertEqual(len(sorter.call_args.args[0]), 27*cap)
+                    self.assertEqual(len(sorter.call_args.args[0]), 7*cap)
                     self.assertEqual(full.indices.tolist(),
                                      self.reference(duplicates.numpy(), cap, res, seed))
                 self.assertTrue(torch.equal(torch.get_rng_state(), state))
@@ -2222,12 +2327,12 @@ class TestSampling(unittest.TestCase):
                                         expected.points.view(torch.int32)))
             self.assertTrue(torch.equal(actual.mask, expected.mask))
 
-            # Two distinct equidistant coordinates, with enough copies
-            # of each to exceed the budget even after duplicate recovery.
+            # Two distinct equidistant coordinates per seven rows:
+            # distinct candidates themselves exceed the admission budget.
             # Replay the full selected population, not a truncated prefix.
             twins = torch.stack((centers - torch.tensor([.125, 0., 0.])/res,
                                  centers + torch.tensor([.125, 0., 0.])/res), dim=1)
-            dense = twins[:, torch.arange(27) % 2].reshape(-1, 3)
+            dense = twins[:, torch.arange(7) % 2].reshape(-1, 3)
             dense = dense[torch.randperm(len(dense), generator=torch.Generator().manual_seed(27802))]
             with patch.object(data, "_CPU_DENSE_SELECTED_SCAN_MIN_POINTS", 10**9):
                 expected = data.spatial_sample(dense, cap, res, seed)
@@ -2239,8 +2344,8 @@ class TestSampling(unittest.TestCase):
                 actual = data.spatial_sample(dense, cap, res, seed)
             full.assert_called_once()
             sorter.assert_called_once()
-            self.assertEqual(full.call_args.args[1], 27 * cap)
-            self.assertEqual(len(sorter.call_args.args[0]), 27 * cap)
+            self.assertEqual(full.call_args.args[1], 7 * cap)
+            self.assertEqual(len(sorter.call_args.args[0]), 7 * cap)
             self.assertTrue(torch.equal(actual.indices, expected.indices))
             self.assertTrue(torch.equal(actual.points.view(torch.int32),
                                         expected.points.view(torch.int32)))

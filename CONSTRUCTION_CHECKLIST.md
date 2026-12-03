@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.280 / EC-280。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-279 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.281 / EC-281。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-280 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
 
 ## P0 · 数据与基础接口
 
@@ -1036,3 +1036,8 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项实�
 - `tests.foundation_data.TestSampling.test_cpu_dense_streamed_admission_and_full_sort_fallback`
 - `tests.foundation_data.TestSampling.test_cpu_dense_streamed_admission_late_nonfinite`
 - `python -m unittest -v tests.foundation_data`
+
+## EC-281 · 大规模 CPU 空间均衡采样的多族重复近点有界精确准入恢复
+
+- [x] CPU 多族精确重复近点恢复、稳定首源身份、不同坐标竞争、密集/宽 rank 稀疏、默认容量及完整回退功能回归；直接数据模块66项通过，强化新增测试2项再次通过。
+- [ ] 目标 CPU/NumPy/FTZ、真实分布、峰值 RSS、多 worker 吞吐及 P5 集中验证；见 DEFERRED_VALIDATION.md。

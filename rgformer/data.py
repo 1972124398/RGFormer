@@ -453,9 +453,9 @@ def _cpu_selected_near_candidates(xyz, grid, rank, positions, selected_ranks,
     A record outside that band cannot be the rounded minimum or enter
     the original compensated comparison.
     Keep the original near subsequence whenever it fits. On budget
-    overflow the shared recovery may discard only later copies of one
-    proven identical near coordinate per grid, preserving its earliest
-    source identity and every other contender.
+    overflow recover by suppressing exact duplicate coordinates, with
+    a cheap first-family replay followed by bounded multi-family recovery.
+    Preserve earliest source identities and all distinct contenders.
     """
     total = positions.numel()
     block = _CPU_SELECTED_NEAR_BLOCK_POINTS
@@ -468,6 +468,82 @@ def _cpu_selected_near_candidates(xyz, grid, rank, positions, selected_ranks,
         xyz, grid, rank, source_blocks, total, selected_ranks, grid_resolution)
 
 
+def _cpu_distinct_near_candidates(near_blocks, count, budget):
+    """Bounded exact multi-family recovery after the cheap replay fails.
+
+    Use the selected-grid ordinal (not the potentially wide grid rank)
+    and the three lossless FP32 order words to identify a coordinate.
+    Each block is stably compacted, then merged with a sorted bank of
+    previously seen keys. Only genuinely new keys consume the budget;
+    the first source for every key is retained across block boundaries.
+    The bank never grows past the original candidate budget. Scratch
+    includes at most one block and the old/new compact banks.
+    """
+    if count > 1 << 32:
+        return None
+    key_dtype = np.dtype([("high", np.uint64), ("low", np.uint64)])
+    bank = np.empty(0, dtype=key_dtype)
+    sources = np.empty(0, dtype=np.int64)
+    for kept, member, points in near_blocks():
+        # Match the established packed sorter: numeric +/-0 are one
+        # coordinate; subnormal comparisons may depend on CPU FTZ/DAZ.
+        # For such blocks leave the original complete-sort fallback in
+        # charge rather than introducing a different equality policy.
+        coords = points.numpy()
+        x = _ordered_fp32_word(coords[:, 0])
+        y = _ordered_fp32_word(coords[:, 1])
+        z = _ordered_fp32_word(coords[:, 2])
+        if x is None or y is None or z is None:
+            return None
+        keys = np.empty(kept.numel(), dtype=key_dtype)
+        keys["high"] = (member.numpy().astype(np.uint64) << np.uint64(32)) | x
+        keys["low"] = (y.astype(np.uint64) << np.uint64(32)) | z
+        # Stable local ordering keeps the first source among exact ties.
+        order = np.lexsort((keys["low"], keys["high"]))
+        keys = keys[order]
+        first = np.ones(len(keys), dtype=np.bool_)
+        first[1:] = keys[1:] != keys[:-1]
+        keys = keys[first]
+        local_sources = kept.numpy()[order[first]]
+        if len(keys) > budget:
+            return None
+
+        # The prior bank is sorted and unique. All producers guarantee
+        # ascending source position within a grid across replays, so an
+        # existing key must already own the earliest source identity.
+        insertion = np.searchsorted(bank, keys)
+        new = insertion == len(bank)
+        inside = ~new
+        new[inside] = bank[insertion[inside]] != keys[inside]
+        added = int(new.sum())
+        if not added:
+            continue
+        size = len(bank) + added
+        if size > budget:
+            return None
+
+        # Merge without re-sorting the accumulated bank. Insertion
+        # offsets are monotone because the new keys are already sorted.
+        target = insertion[new] + np.arange(added, dtype=np.int64)
+        old = np.ones(size, dtype=np.bool_)
+        old[target] = False
+        merged = np.empty(size, dtype=key_dtype)
+        merged_sources = np.empty(size, dtype=np.int64)
+        merged[old] = bank
+        merged_sources[old] = sources
+        merged[target] = keys[new]
+        merged_sources[target] = local_sources[new]
+        bank, sources = merged, merged_sources
+
+    # The consumer requires source order *within* each grid, not key
+    # order. Sorting compact source indices also works for sparse runs
+    # whose traversal order differs from global source order.
+    lengths = np.bincount(
+        (bank["high"] >> np.uint64(32)).astype(np.int64), minlength=count)
+    sources.sort()
+    return torch.from_numpy(sources), torch.from_numpy(lengths)
+
+
 def _cpu_selected_near_from_blocks(xyz, grid, rank, source_blocks, total,
                                    selected_ranks, grid_resolution):
     """Apply the same complete-run admission to a replayable source stream.
@@ -477,7 +553,9 @@ def _cpu_selected_near_from_blocks(xyz, grid, rank, source_blocks, total,
     a bounded scan over dense occupancy, or replayed sparse rank runs.
     The second traversal retains the original near subsequence when
     affordable. On overflow, replay with stable duplicate compression;
-    if that still exceeds the same budget, request a full sort.
+    a bounded exact multi-family recovery handles remaining repeated
+    coordinates. If distinct candidates exceed the budget, request a
+    full sort.
     """
     count = selected_ranks.numel()
     # A dense admission set would pay twice for little sorting reduction.
@@ -512,6 +590,14 @@ def _cpu_selected_near_from_blocks(xyz, grid, rank, source_blocks, total,
         minima.scatter_reduce_(0, group, distance, reduce="amin", include_self=True)
     cutoff = _grid_distance_cutoff(minima)
 
+    def near_blocks():
+        for source in source_blocks():
+            source, group, distance = values(source)
+            near = distance <= cutoff[group]
+            kept = source[near]
+            if kept.numel():
+                yield kept, group[near]
+
     def collect(*, collapse_duplicates):
         admitted = []
         lengths = torch.zeros(count, dtype=torch.long, device=xyz.device)
@@ -520,13 +606,7 @@ def _cpu_selected_near_from_blocks(xyz, grid, rank, source_blocks, total,
         first = (torch.full_like(lengths, xyz.shape[0])
                  if collapse_duplicates else None)
         used = 0
-        for source in source_blocks():
-            source, group, distance = values(source)
-            near = distance <= cutoff[group]
-            kept = source[near]
-            member = group[near]
-            if not kept.numel():
-                continue
+        for kept, member in near_blocks():
             if first is not None:
                 # The producers guarantee increasing source position
                 # within each rank, even across block/run boundaries.
@@ -560,9 +640,20 @@ def _cpu_selected_near_from_blocks(xyz, grid, rank, source_blocks, total,
     # winners. Removing only later copies of the earliest near XYZ
     # preserves the original duplicate suppression, common refinement
     # scale and stable tie order. Other duplicate coordinates are left
-    # untouched. If their population remains too dense, the caller
-    # restores every original source record via its existing fallback.
-    return collect(collapse_duplicates=True)
+    # untouched on this inexpensive replay.
+    admitted = collect(collapse_duplicates=True)
+    if admitted is not None:
+        return admitted
+
+    # Several repeated near coordinate families can still overflow the
+    # cheap replay. Release its partial bank and try a bounded exact
+    # union of distinct near coordinates. The complete minima and
+    # cutoff remain shared; no independent block winners are chosen.
+    def coordinates():
+        for kept, member in near_blocks():
+            yield kept, member, xyz[kept]
+
+    return _cpu_distinct_near_candidates(coordinates, count, budget)
 
 
 def _cpu_sort_selected_representatives(xyz, grid, rank, positions, lengths,

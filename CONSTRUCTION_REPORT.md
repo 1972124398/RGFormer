@@ -1,4 +1,31 @@
-# RGFormer 施工证据 · v4.1.280 / EC-280
+# RGFormer 施工证据 · v4.1.281 / EC-281
+
+## EC-281：大规模 CPU 空间均衡采样的多族重复近点有界精确准入恢复
+
+- 输入：v4.1.280 / `b3ff9f4d14ba8598adbce0c993aa326204a68555`，ZIP SHA256 `d0fb57116658379b864607202eda7ad41fdf533df44898bd167d8f7e8e36d389`。
+- 输出：v4.1.281 / EC-281；下一次有效施工为 EC-282。
+- 生产文件：`rgformer/data.py`；功能回归：`tests/foundation_data.py`。
+
+### 生产问题与修复
+
+依据 DESIGN §2.3、§8.2，接续 EC-275–280。EC-280 仅消除每格最早入带坐标的一族副本，多族密集重复仍可耗尽准入预算并恢复完整源 bank。EC-281 保留原完整有限距离检查、每格全局 FP32 最小值、原保守近候选带、普通准入及廉价单族恢复；仅当两种准入均溢出时，释放部分候选 bank，额外重放完整选中源块。`rgformer/data.py` 新增 `_cpu_distinct_near_candidates`，以准确的选中网格序号（不截断原宽 int64 rank）及三个无损 FP32 顺序字组成两个 uint64 键，复用既有正负零等值规则；分块稳定去重，使用有序键查询与合并维护跨块唯一候选 bank，只为新坐标占用预算，保留每个坐标族最早的真实源索引。候选数仍受原四分之一预算约束，返回组内稳定源序及真实组计数，复用 EC-276 唯一代表/竞争组处理及全局两字距离精化。所有不同坐标保留，不按近似坐标或距离相等合并；源点和随机补点总体不去重。遇次正规坐标（CPU FTZ/DAZ 语义可能不同）、选中序号不可无损打包或不同坐标本身过密时保留原完整回退，不返回截断候选。密集、稀疏和紧凑源 bank 共用该实现；原 RNG、稳定源身份、mask/padding、CUDA 路径、模型结构、正式配置、训练公式、数据和权重 schema 及依赖不变。
+
+### 实际功能验证
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5，CUDA 不可用。修复前以实际准入函数复现192条、48条预算、3个不同近坐标的输入，EC-280 准入失败；修复后准入索引 `[0,1,160]`、组计数 `[2,1]`。新增2项功能测试，三处原过密回退 fixture 调整为每格7条中含2个不同坐标（真正超过四分之一预算），不取消完整回退验证。直接相关7项全部通过（2.640s）；`python -m unittest -v tests.foundation_data` 实际66项全部通过（29.866s，0失败/错误/跳过，退出0，OMP/MKL/OpenBLAS=2）。完整模块启动后强化新增测试的次正规位写入及稀疏 rank>2^32 场景，最终版本新增2项实际再跑均通过（1.798s）；生产代码不变。两种160万点人工扫描（40000格×40条、每格两族各20条、原始源序打散，resolution=64/4096，默认容量8192）各选中327680条完整记录，最终仅保留16384条不同坐标候选；与禁用准入的保留全排序路径比较 indices/points 位模式/mask 完全一致，未调用完整源 bank 构造。同时覆盖近距反序、不同坐标真等距、正负零、跨块稳定首源、次正规保守回退、真实不同坐标过密回退、晚发非有限隔离及 RNG。该候选规模是人工输入的实际记录数，不是峰值 RSS 或性能实测。宿主无关 spreadsheet runtime warmup 警告不影响实际 unittest 退出0，工程不依赖该运行时。
+
+### 已知边界与集中验证
+
+本轮自主选择只在原普通准入及单族恢复均溢出时增加多族恢复；原262144条启用阈值、65536条块及四分之一预算不变，均非模型容量限制。有序键 bank 与源索引按不同候选数增长，合并时可能同时持有旧/新 bank 和分块 scratch；完整 XYZ/grid/rank、稀疏 rank 排列、占用表等仍存在。多次重放、分块排序、结构化键二分与合并可能增加真实不同近点密集、次正规或低重复场景的代价；不宣称普遍加速、固定内存或全域正确舍入。目标 Windows/Python3.11/PyTorch/NumPy、CPU FTZ/DAZ、真实重复族/近候选分布、实际重放与回退成本、峰值 RSS、多 worker 冷热缓存、供数吞吐、默认容量与端到端 P5 集中待验。未重跑全量 test_core、真实整网 CLI/训练、CUDA/BF16、TensorBoard、第三方 PLY 或真实数据 P5；EC-01 至 EC-280 全部原有效待验及历史证据保留。
+
+- `tests.foundation_data.TestSampling.test_cpu_multi_family_near_recovery_exact_source_identity`
+- `tests.foundation_data.TestSampling.test_cpu_multi_family_near_recovery_default_capacity`
+- `tests.foundation_data.TestSampling.test_cpu_sparse_streamed_admission_and_full_sort_fallback`
+- `tests.foundation_data.TestSampling.test_cpu_dense_streamed_admission_and_full_sort_fallback`
+- `tests.foundation_data.TestSampling.test_cpu_selected_near_sampling_dense_sparse_and_fallback`
+- `tests.foundation_data.TestSampling.test_cpu_sparse_streamed_admission_late_nonfinite`
+- `tests.foundation_data.TestSampling.test_cpu_dense_streamed_admission_late_nonfinite`
+- `python -m unittest -v tests.foundation_data`
 
 ## EC-280：大规模 CPU 空间均衡采样的重复近点有界准入恢复
 

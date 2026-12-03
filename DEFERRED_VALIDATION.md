@@ -1,12 +1,12 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.280 / EC-280。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.281 / EC-281。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-输入 v4.1.243 曾完整执行 CPU `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；历史证据见 FINAL_PACKAGE_CHECK.txt。本版只实际执行直接相关回归，不将输入基线全量证据视为 v4.1.280 重跑。目标设备、真实数据、资源及下方待验要求不据此取消。
+输入 v4.1.243 曾完整执行 CPU `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；历史证据见 FINAL_PACKAGE_CHECK.txt。本版只实际执行直接相关回归，不将输入基线全量证据视为 v4.1.281 重跑。目标设备、真实数据、资源及下方待验要求不据此取消。
 
-最近一次生产整改 EC-280 为大规模 CPU 空间均衡采样的重复近点有界准入恢复。直接相关 CPU 64 项回归全部通过；目标设备、真实数据及未重跑全量回归均保持待验。
+最近一次生产整改 EC-281 为大规模 CPU 空间均衡采样的多族重复近点有界精确准入恢复。直接相关 CPU 数据模块66项全部通过，强化后的新增2项再次通过；目标设备、真实数据及未重跑全量回归均保持待验。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -2333,3 +2333,22 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu（CUDA 不可用），Geometry EMA �
 - `python -m unittest -v tests.foundation_data`
 
 目标设备集中比较原全排序与重复近点恢复的源身份、不同坐标竞争及两字精化、正负零/次正规、完整有限性、真实重复族分布和重放/回退成本；记录峰值 RSS、多 worker 供数和端到端 P5。无需用户本轮分散验证。
+
+## EC-281 · 大规模 CPU 空间均衡采样的多族重复近点有界精确准入恢复
+
+依据 DESIGN §2.3、§8.2，接续 EC-275–280。EC-280 仅消除每格最早入带坐标的一族副本，多族密集重复仍可耗尽准入预算并恢复完整源 bank。EC-281 保留原完整有限距离检查、每格全局 FP32 最小值、原保守近候选带、普通准入及廉价单族恢复；仅当两种准入均溢出时，释放部分候选 bank，额外重放完整选中源块。`rgformer/data.py` 新增 `_cpu_distinct_near_candidates`，以准确的选中网格序号（不截断原宽 int64 rank）及三个无损 FP32 顺序字组成两个 uint64 键，复用既有正负零等值规则；分块稳定去重，使用有序键查询与合并维护跨块唯一候选 bank，只为新坐标占用预算，保留每个坐标族最早的真实源索引。候选数仍受原四分之一预算约束，返回组内稳定源序及真实组计数，复用 EC-276 唯一代表/竞争组处理及全局两字距离精化。所有不同坐标保留，不按近似坐标或距离相等合并；源点和随机补点总体不去重。遇次正规坐标（CPU FTZ/DAZ 语义可能不同）、选中序号不可无损打包或不同坐标本身过密时保留原完整回退，不返回截断候选。密集、稀疏和紧凑源 bank 共用该实现；原 RNG、稳定源身份、mask/padding、CUDA 路径、模型结构、正式配置、训练公式、数据和权重 schema 及依赖不变。
+
+本轮自主选择只在原普通准入及单族恢复均溢出时增加多族恢复；原262144条启用阈值、65536条块及四分之一预算不变，均非模型容量限制。有序键 bank 与源索引按不同候选数增长，合并时可能同时持有旧/新 bank 和分块 scratch；完整 XYZ/grid/rank、稀疏 rank 排列、占用表等仍存在。多次重放、分块排序、结构化键二分与合并可能增加真实不同近点密集、次正规或低重复场景的代价；不宣称普遍加速、固定内存或全域正确舍入。目标 Windows/Python3.11/PyTorch/NumPy、CPU FTZ/DAZ、真实重复族/近候选分布、实际重放与回退成本、峰值 RSS、多 worker 冷热缓存、供数吞吐、默认容量与端到端 P5 集中待验。未重跑全量 test_core、真实整网 CLI/训练、CUDA/BF16、TensorBoard、第三方 PLY 或真实数据 P5；EC-01 至 EC-280 全部原有效待验及历史证据保留。
+
+集中验证入口：
+
+- `tests.foundation_data.TestSampling.test_cpu_multi_family_near_recovery_exact_source_identity`
+- `tests.foundation_data.TestSampling.test_cpu_multi_family_near_recovery_default_capacity`
+- `tests.foundation_data.TestSampling.test_cpu_sparse_streamed_admission_and_full_sort_fallback`
+- `tests.foundation_data.TestSampling.test_cpu_dense_streamed_admission_and_full_sort_fallback`
+- `tests.foundation_data.TestSampling.test_cpu_selected_near_sampling_dense_sparse_and_fallback`
+- `tests.foundation_data.TestSampling.test_cpu_sparse_streamed_admission_late_nonfinite`
+- `tests.foundation_data.TestSampling.test_cpu_dense_streamed_admission_late_nonfinite`
+- `python -m unittest -v tests.foundation_data`
+
+目标设备统一比较完整排序与多族恢复的实际代表点身份、正负零、次正规保守回退、宽 rank、多族密度、跨块合并与回退成本；记录峰值 RSS、多 worker 供数和端到端 P5。无需用户本轮分散验证。
