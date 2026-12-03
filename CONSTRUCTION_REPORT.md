@@ -1,4 +1,45 @@
-# RGFormer 施工证据 · v4.1.234 / EC-234
+# RGFormer 施工证据 · v4.1.235 / EC-235
+
+## EC-235 · CGC 正常数 Softmax 方向的消息近抵消联合恢复
+
+**状态：** 正式生产源码整改完成；定向 CPU 功能通过，目标实机验收待执行。输入 v4.1.234 / Git `ebcc6027a2767c0b1b6a3b0d9e8da7b14947f2b1`；输入 ZIP SHA256 `cc5ee20a87dca612f7f3d652cbe459940b5f26e5204d1a9f90d9dad937f9ef7b`。
+
+### 缺陷与生产实现
+
+EC-235 接续 EC-234 明确保留的正常数权重方向低字缺口（DESIGN §3.5、§8.3）。基线 v4.1.234 实测：两键概率均为 0.5，学习偏置方向 [1,2**-25]，消息 [1,-1]，消息方向均为 -0.5。两个独立 FP32 权重方向均为正常数 [+0.25,-0.25]，旧聚合方向为 0，而按原存储因子的联合方向为 -2**-26（-1.4901161193847656e-8），本轮实际精确恢复。三键概率 [0.5,0.25,0.25]、偏置方向 [1,2**-26,0]、消息 [0,1,-1]、无消息方向时，旧聚合也错误归零，修复后为 +2**-28。实际两组两尺度 CGC 的第一 query，几何与特征方向联合近抵消，旧 FP32/BF16 输出方向均为零；新版两组第二通道分别精确为 -2**-27、+2**-27，第一通道仍为零。
+
+`rgformer/convolution.py` 新增 `_cgc_normal_message_direction_risk` 并接入真实 `_cgc_weighted_messages`。保留 EC-233/234 的非有限及零/次正规权重方向风险候选，新增有限正常数竞争行的逐输出通道筛选：要求至少两个存储非零概率、概率支撑内存在原偏置方向或坐标×方向因子；原概率、偏置、几何及其方向必须有限。以有效概率支撑上的最大绝对存储权重方向乘消息幅值峰值为竞争尺度，有消息方向时再与最大存储概率乘消息方向峰值取最大值；筛选原聚合方向绝对值不超过该尺度的 2**-18 或非有限的通道，并要求消息有非零幅值。分别采用最大值/最小值归约，避免显式物化全量 dp*m、p*dm 的乘积银行；峰值溢出保守选中，峰值下溢仍能选择零输出。各通道继续检查所有原消息及方向有限性。复用 EC-233 的 19/8/27-limb 分数及行矩与 44-limb 通道整数银行，直接求 Σ[p_i(Mg_i-D)m_i+p_i dm_i]，g_i=b_i-2Σ(r_ia·dr_ia)，M=Σp_i，D=Σp_i g_i，以 2**-745 工作单位一次 RN-even FP32 舍入。普通强方向、无竞争/单概率支撑、真正非有限源的原传播、原概率、聚合 primal、原解析 VJP/方向图与无 dual 训练/推理不改。无需新增 FP64 生产张量、整数内核、模型参数、持久状态、正式 YAML、依赖或权重字段。
+
+### 实际功能证据
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，OMP/MKL/OpenBLAS 线程2，CUDA 不可用。新增2项实际功能专项首次运行全部通过（2.402秒）；最终同次运行新增2项及14项直接相关旧回归，共16项（14.526秒），全部通过、0失败、0错误、0跳过，退出码0。独立 Fraction 与 RN-even FP32 位参考核对正常权重方向的联合消息近抵消、无直接消息方向的三键竞争、几何弱项、正负残差、常值消息、真最终 Inf、真实非有限源/通道隔离、无源和单概率支撑、未选强方向、非连续布局、双组、2051键及17通道跨块、带图/no_grad、原 primal/VJP。实际三 token 双组双尺度 CGC 用可控真实学习权重，联合特征与几何方向，第一尺度贡献弱残差、均匀尺度门减半，FP32/CPU BF16、query chunk 1/3、实时缓存重复读取、原特征/参考/动态偏置参数 VJP 与旧边界反事实均通过。既有 EC-229 至 EC-234、正常 CGC 前后向、饱和距离 checkpoint autocast、EC-228 真实两板三步 FP32/BF16 样本回归通过。解释器启动的无关 spreadsheet runtime warmup 警告、Torch JIT 弃用警告不影响最终 unittest 退出码。
+
+最终同次回归入口：
+
+```text
+tests.geometry_convolution.TestConvolutions.test_cgc_normal_weight_direction_exact_message_cancellation
+tests.geometry_convolution.TestConvolutions.test_cgc_normal_weight_direction_real_grouped_cancellation
+tests.geometry_convolution.TestConvolutions.test_cgc_tiny_weight_direction_exact_message_sum
+tests.geometry_convolution.TestConvolutions.test_cgc_tiny_weight_direction_real_grouped_output
+tests.geometry_convolution.TestConvolutions.test_cgc_squared_distance_joint_direction_reaches_output
+tests.geometry_convolution.TestConvolutions.test_cgc_joint_logit_direction_exact_softmax
+tests.geometry_convolution.TestConvolutions.test_cgc_joint_logit_direction_real_grouped_output
+tests.geometry_convolution.TestConvolutions.test_cgc_wide_distance_direction_exact_softmax
+tests.geometry_convolution.TestConvolutions.test_cgc_wide_distance_direction_real_grouped_output
+tests.geometry_convolution.TestConvolutions.test_cgc_finite_distance_rounding_direction_exact_softmax
+tests.geometry_convolution.TestConvolutions.test_cgc_finite_distance_rounding_direction_real_grouped_output
+tests.geometry_convolution.TestConvolutions.test_cgc_wide_weight_direction_exact_message_sum
+tests.geometry_convolution.TestConvolutions.test_cgc_wide_weight_direction_real_grouped_output
+tests.geometry_convolution.TestConvolutions.test_cgc_saturated_distance_kernel_checkpoint_autocast
+tests.geometry_convolution.TestConvolutions.test_cgc_forward_backward_and_references
+tests.set_supervision.TestRealSampleSupervision.test_checkpoint_forward_ad_real_sample
+```
+
+### 边界与集中待验
+
+本轮自主选择正常权重方向在最终消息通道近抵消/非有限时的风险筛选，而不是对所有有限正常数方向全量精确重算。2**-18 是工程候选尺度而非全域误差上界；独立幅值峰值可跨键组合，零概率键的有限大消息也可扩大候选范围，共同方向或精确零亦可能保守选中。未选强方向及峰值下溢但非零结果的其它低字风险仍沿用原路径；局部消息或上游坐标减法/尺度、偏置 MLP、BF16/FTZ 已丢失的位、跨尺度融合或输出投影中的进一步范围恢复不在本轮范围。恢复域仅为已存储有限 FP32 几何、方向、偏置方向、概率、消息及消息方向，不重新求超越概率，不把真最终 Inf 有限化；普通解析方向图连接保留，不承诺极端 mixed/high-order AD、torch.func/vmap、嵌套 level 或整网方向全域正确舍入。真实权重 dual 路径新增峰值归约、逐通道候选、设备同步及原44-limb 工作区，既有分块不是总显存上限，不宣称加速。目标 Windows/Python3.11/CUDA FP32/BF16、FTZ、整数运算、真实候选比例及资源、默认容量、长序列显存/吞吐、真实工业数据学习、正常 EOS、真实 TensorBoard、第三方 PLY、完整 P5、未重跑的全量 test_core/CLI/监督模块集中待验。EC-01 至 EC-234 全部有效历史待验及 P0–P5 原状态保持，不要求逐轮分散验证。
+
+最终集中验证新增两项入口（CUDA 可用时进入设备分支，BF16 需设备支持）。重点记录正常 dp 的半 ULP、消息/直接方向相消残差、三键和弱几何项、真 Inf、无效通道/单概率支撑、普通强方向、跨键/通道块、分组双尺度实时缓存与原 VJP；评估真实数据的逐通道候选比例、峰值筛选和44-limb 工作区资源、设备同步、默认容量与长序列吞吐/显存。CPU 证据不能替代实机验收。
 
 ## EC-234 · CGC 下溢及次正规 Softmax 方向的消息聚合联合恢复
 

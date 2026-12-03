@@ -1499,14 +1499,47 @@ class _CGCWideMessageDirectionValues(torch.autograd.Function):
         return dordinary
 
 
+# A conservative output-scale selector, not a full-domain rounding bound.
+_CGC_MESSAGE_DIRECTION_RISK = 2.0 ** -18
+
+
+def _cgc_normal_message_direction_risk(p, dp, messages, dmessages, ordinary,
+                                       supported):
+    """Per-channel risk of losing a normal weight JVP's low word.
+
+    A normal FP32 dp can still have a rounded-off tail. Contraction with
+    messages, especially cancellation against the direct message JVP,
+    can magnify that tail relative to the final output. Use separate
+    maxima as a conservative scale rather than allocating a full dp*m
+    or p*dm product bank. Zero-probability message magnitudes can enlarge
+    the bound, but cannot enter the exact contraction.
+    """
+    dp_peak = dp.abs().masked_fill(~supported, 0.).amax(-1, keepdim=True)
+    m_peak = torch.maximum(messages.amax(-2), -messages.amin(-2))
+    competition_peak = dp_peak * m_peak
+    peak = competition_peak
+    if dmessages is not None:
+        p_peak = p.abs().amax(-1, keepdim=True)
+        dm_peak = torch.maximum(dmessages.amax(-2), -dmessages.amin(-2))
+        peak = torch.maximum(peak, p_peak * dm_peak)
+    # An overflowing magnitude bound is conservatively selected. A bound
+    # that underflows to zero still selects a zero output with nonzero
+    # stored factors. Genuine nonfinite sources are excluded by the caller.
+    return (_stored_fp32_nonzero(m_peak)
+            & ((ordinary.abs() <= peak * _CGC_MESSAGE_DIRECTION_RISK)
+               | ~torch.isfinite(ordinary)))
+
+
 def _cgc_weighted_messages(bias, squared_distance, relative, messages):
     """CGC's probability-to-message boundary, preserving its original primal.
 
     A genuine FP32 overflow at the exposed weight JVP need not overflow
     the weighted message sum. Conversely, a zero/subnormal stored weight
     JVP can hide a nonzero product with a large message (or lose the low
-    word needed for a joint message direction). Re-read the live score
-    factors in these cases and round only after the full contraction.
+    word needed for a joint message direction). Even finite normal weight
+    directions can lose a tail exposed by near-cancellation in the final
+    message channel. Re-read the live score factors in these cases and
+    round only after the full contraction.
     """
     with fp32(bias):
         ad = torch.autograd.forward_ad
@@ -1541,20 +1574,28 @@ def _cgc_weighted_messages(bias, squared_distance, relative, messages):
             if dr is not None:
                 active |= (_stored_fp32_nonzero(r)
                            & _stored_fp32_nonzero(dr)).any(-1)[:, None]
-            tiny_competition = (tiny_lane.any(-1)
-                                & (supported.sum(-1) > 1)
-                                & (active & supported).any(-1))
-            risk = wide | tiny_competition
-            if not risk.any():
-                return result
-            eligible = (risk & torch.isfinite(p).all(-1)
+            active_competition = ((supported.sum(-1) > 1)
+                                  & (active & supported).any(-1))
+            tiny_competition = tiny_lane.any(-1) & active_competition
+            range_risk = wide | tiny_competition
+            eligible = ((range_risk | active_competition)
+                        & torch.isfinite(p).all(-1)
                         & torch.isfinite(b).all(-1)
                         & torch.isfinite(r).all(-1).all(-1)[:, None])
             if dr is not None:
                 eligible &= torch.isfinite(dr).all(-1).all(-1)[:, None]
             if db is not None:
                 eligible &= torch.isfinite(db).all(-1)
-            selected = eligible[..., None] & torch.isfinite(m).all(-2)
+            if not eligible.any():
+                return result
+            normal_rows = eligible & active_competition & ~range_risk
+            selected = (eligible & range_risk)[..., None].expand_as(ordinary).clone()
+            if normal_rows.any():
+                # Only the selected channels enter the existing exact
+                # 44-limb contraction; normal strong outputs are untouched.
+                selected |= normal_rows[..., None] & _cgc_normal_message_direction_risk(
+                    p, dp, m, dm, ordinary, supported)
+            selected &= torch.isfinite(m).all(-2)
             if dm is not None:
                 selected &= torch.isfinite(dm).all(-2)
         if not selected.any():
