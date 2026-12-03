@@ -22,10 +22,12 @@ from .components import (MLP, fp32, fp32_geometry_tanh, gather_tokens,
                          learned_gate_sigmoid, fp32_softmax, masked_softmax, zero_invalid,
                          zero_masked_mean, fp32_weighted_sum as _weighted_message_sum,
                          _product_row_digits, _accumulate_probability_mass_product,
-                         _WEIGHTED_REPAIR_ITEMS, _stored_fp32_nonzero)
+                         _WEIGHTED_REPAIR_ITEMS, _stored_fp32_nonzero,
+                          _softmax_jacobian_action)
 from ._fp32_words import (_two_sum, _exact_four_term_sum, _exact_six_product_sum,
                           _accumulate_fp32_products, _carry_product_digits,
-                          _round_fp32_radix_divide_square, _radix_magnitude)
+                          _round_fp32_radix_divide_square, _radix_magnitude,
+                           _round_scaled_fp32_radix)
 from .geometry import EPS
 from .numeric_contract import require_fp32_scalar
 from .measurement import geometry_phase
@@ -1109,6 +1111,129 @@ def _cgc_log_weights(bias: torch.Tensor, squared_distance: torch.Tensor):
     return _CenteredCGCLogits.apply(ordinary, rows, bias.detach(), distance.detach())
 
 
+
+class _CGCJointDirectionValues(torch.autograd.Function):
+    """Joint finite bias/distance softmax direction, with live analytic AD.
+
+    For stored probabilities p and the two stored directional banks b,d,
+    use p_i * (sum(p_j)*(b_i-d_i) - sum(p_j*b_j) + sum(p_j*d_j)).
+    Never materialize or round b_i-d_i before the competition reduction.
+    The pairwise convention, also used by the shared softmax range repair,
+    preserves invariance to either bank's common direction even when the
+    stored probabilities do not sum to exactly one.
+    """
+
+    @staticmethod
+    def forward(ctx, ordinary, p, db, dd):
+        # dd is geometry-only [B,1,Q,K]; expand as a view over groups.
+        negative_dd = (-dd).expand_as(p)
+        dd = dd.expand_as(p)
+        width = p.shape[-1]
+        # A single nonzero bank already uses the existing softmax JVP.
+        # Preserve genuine nonfinite propagation, including at p == 0.
+        finite = (torch.isfinite(p) & torch.isfinite(db)
+                  & torch.isfinite(dd)).all(-1)
+        selected = (finite & _stored_fp32_nonzero(db).any(-1)
+                    & _stored_fp32_nonzero(dd).any(-1))
+        indices = selected.reshape(-1).nonzero(as_tuple=True)[0]
+        repaired = ordinary.clone()
+        if indices.numel() == 0:
+            return repaired
+        # The bit pattern of the least FP32 subnormal is a unit converter
+        # for the integer accumulator, not a floating arithmetic operand.
+        unit = p.new_ones((), dtype=torch.int32).view(torch.float32).expand_as(p)
+        banks = (p, db, p, negative_dd)
+        row_chunk = max(1, min(256, _WEIGHTED_REPAIR_ITEMS // width))
+        for start in range(0, indices.numel(), row_chunk):
+            ids = indices[start:start + row_chunk]
+            ix = torch.unravel_index(ids, p.shape[:-1])
+            dot, _ = _product_row_digits(banks, ix, width, p.device)
+            _carry_product_digits(dot)
+            mass, _ = _product_row_digits((p, unit), ix, width, p.device)
+            _carry_product_digits(mass)
+            # Nonnegative probabilities <=1, even an int64-sized row fits
+            # in 8 limbs in units 2**-149. The signed dot uses 21 limbs in
+            # units 2**-298, with headroom for both directional banks.
+            mass = mass[:, :8]
+            count = ids.numel()
+            # Independently bound final per-lane integer scratch; a legal
+            # key row can be wider than the shared product block budget.
+            lane_chunk = max(1, 2048 // count)
+            for k in range(0, width, lane_chunk):
+                stop = min(k + lane_chunk, width)
+                at = ix + (slice(k, stop),)
+                size = stop - k
+                residual = (-dot[:, None, :]).expand(-1, size, -1).reshape(
+                    -1, dot.shape[-1]).clone()
+                lane_mass = mass[:, None, :].expand(-1, size, -1).reshape(-1, 8)
+                _accumulate_probability_mass_product(
+                    residual, lane_mass, db[at].reshape(-1))
+                _accumulate_probability_mass_product(
+                    residual, lane_mass, -dd[at].reshape(-1))
+                repaired[at] = _round_scaled_fp32_radix(
+                    residual, p[at].reshape(-1), -298).reshape(count, size)
+        return repaired
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        return grad_output, None, None, None
+
+    @staticmethod
+    def jvp(ctx, dordinary, _dp, _db, _dd):
+        return dordinary
+
+
+class _CGCJointSoftmaxForwardAD(torch.autograd.Function):
+    """Keep the original CGC probability graph; replace only the joint JVP."""
+
+    @staticmethod
+    def forward(ctx, probabilities, bias, squared_distance):
+        ctx.save_for_forward(probabilities)
+        ctx.set_materialize_grads(False)
+        return probabilities.clone()
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        # All reverse gradients already flow through the original probability
+        # graph (including bias-distance and the shared geometry broadcast).
+        return grad_output, None, None
+
+    @staticmethod
+    def jvp(ctx, _dprobabilities, db, dd):
+        (p,) = ctx.saved_tensors
+        with fp32(p):
+            # Both directions are present at the only production entry.
+            # Keep the native analytic JVP graph for ordinary mixed AD.
+            if db is None and dd is None:
+                return torch.zeros_like(p)
+            if db is None:
+                return _softmax_jacobian_action(p, -dd[:, None].expand_as(p), -1)
+            if dd is None:
+                return _softmax_jacobian_action(p, db, -1)
+            dd = dd[:, None]
+            ordinary = _softmax_jacobian_action(p, -dd + db, -1)
+            return _CGCJointDirectionValues.apply(
+                ordinary, p.detach(), db.detach().resolve_neg(),
+                dd.detach().resolve_neg())
+
+
+def _cgc_softmax_weights(bias: torch.Tensor, squared_distance: torch.Tensor):
+    """CGC learned bias minus squared distance, then existing FP32 softmax.
+
+    Only simultaneous dual directions use the fused directional boundary.
+    No new reverse-only graph, softmax primal, parameters, or persistent
+    geometry state. Nonfinite source tangents remain outside exact recovery.
+    """
+    with fp32(bias):
+        ad = torch.autograd.forward_ad
+        b, db = ad.unpack_dual(bias)
+        d, dd = ad.unpack_dual(squared_distance)
+        if db is None or dd is None:
+            return fp32_softmax(_cgc_log_weights(bias, squared_distance), dim=-1)
+        probabilities = fp32_softmax(_cgc_log_weights(b, d), dim=-1)
+        return _CGCJointSoftmaxForwardAD.apply(probabilities, bias, squared_distance)
+
+
 class ContinuousGeometryConvolution(nn.Module):
     """All-pairs differentiable continuous kernel, without discrete KNN.
 
@@ -1158,8 +1283,7 @@ class ContinuousGeometryConvolution(nn.Module):
                 bias = scale.weight.from_projections(left[:, :, start:end, None],
                                                     right[:, :, None], eta)
                 with fp32(eta):
-                    log_weight = _cgc_log_weights(bias.float(), squared_distance)
-                    weights = fp32_softmax(log_weight, dim=-1)
+                    weights = _cgc_softmax_weights(bias.float(), squared_distance)
                     messages.append(_weighted_message_sum(weights, m))
             logits = self.scale_gate(torch.cat((center.float(), *messages), dim=-1))
             with fp32(v):

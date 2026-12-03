@@ -1,4 +1,43 @@
-# RGFormer 施工证据 · v4.1.229 / EC-229
+# RGFormer 施工证据 · v4.1.230 / EC-230
+
+## EC-230 · CGC 动态偏置与平方距离 Softmax 方向联合精确归约
+
+**状态：** 生产源码整改完成；定向 CPU 功能通过，目标实机验收待执行。输入 v4.1.229 / Git `355ccc79e4cd85c18c3ff53130f3d8b9f44c5a8f`；输入 ZIP SHA256 `86472b7e7cda7f5170582e12eab7542cf716040007986f8c0fb5c1ce70d85496`。
+
+### 缺陷与生产实现
+
+EC-230 自主选择 DESIGN §3.5、§8.3 的真实 CGC bias-distance→Softmax 跨算子方向缺陷。基线 v4.1.229 中，原值 logits=[0,-1]、偏置方向 [2**100,2**100]、平方距离方向 [0,1]，旧逐项相减先舍入，Softmax JVP 为 [0,0]，新版为约 [+0.19661194,-0.19661194]。偏置方向 [FP32_MAX,FP32_MAX]、距离方向 [-FP32_MAX,0] 时旧中间分数方向溢出、JVP 为 [NaN,NaN]，新版恢复约 [+6.69035766e37,-6.69035766e37]，原概率完全相同。`rgformer/convolution.py` 新增 `_cgc_softmax_weights`，真实 CGC 每尺度使用该入口。仅当偏置和平方距离均有真实 forward AD tangent 时，拆出原有 `_cgc_log_weights` + `fp32_softmax` 的 primal/VJP，通过 `_CGCJointSoftmaxForwardAD` 接回方向，并用 `_CGCJointDirectionValues` 修复有限、两个方向银行均有非零存储项的整行。按已存储概率 p、方向 b,d 的成对恒等式 p_i·(sum(p_j)·b_i-sum(p_j)·d_i-sum(p_j·b_j)+sum(p_j·d_j))，不先生成舍入后的 b_i-d_i，不假设 FP32 概率质量精确为1；每行共享21-limb 有符号点积、8-limb 概率质量，复用原整数乘积、carry、质量乘法与最终缩放 RN-even 内核，在 2**-298 工作单位保留未舍入残差，最终乘 p_i 一次回写。块级累计复用65536项工作预算，行组最多256，最终逐 lane 整数 scratch 每块最多2048 lane；几何方向跨组使用 broadcast view。普通非 dual、单输入 dual、整行某一银行全零及真实非有限行沿用原方向或原生路径；选中行保持普通 live analytic JVP 图供正常 mixed AD，原 primal、训练 VJP、共享组反向归约、分块、多尺度、层内几何缓存、模型参数、损失、权重 schema、正式配置与依赖保持。无 FP64 生产张量或新持久状态。
+
+### 实际功能证据
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，OMP/MKL/OpenBLAS 线程2，CUDA 不可用。修正首次测试入口遗漏 import 后，新增2项专项通过（1.264秒）；最终源码同次运行新增2项与7项直接相关既有回归，共9项（8.736秒），全部通过、0失败、0错误、0跳过，退出码0。独立 Fraction / RN-even FP32 位参考覆盖共同超大方向、有限分数切向溢出、异号/抵消、次正规最终乘积、零概率、非连续布局、独立组、2051键跨最终 scratch 块、真实非有限/单方向回退、带图/no_grad 与正常混合导数、原概率和 VJP 逐值不变。真实分组 CGC 使用可控实际学习消息核、对两个尺度的真实动态边权偏置参数注入 2**100 共同方向，同时对参考点注入 .5 的 x 方向，FP32 和 CPU BF16、query chunk 1/2、同一实时缓存重复消费均通过；与独立解析方向相符，旧组合路径在相同模型和输入下输出方向全部为零，新路径保持 primal 及原参考/动态偏置 VJP。既有 EC-229 局部距离方向、CGC common-logit primal、饱和距离训练反向及实际 CGC 前后向、EC-228 真实两板三步 FP32/BF16 样本均通过。解释器无关 spreadsheet runtime warmup 警告与 Torch JIT 弃用警告未影响最终 unittest 退出码。
+
+实际最终定向测试入口：
+
+```text
+tests.geometry_convolution.TestConvolutions.test_cgc_joint_logit_direction_exact_softmax
+tests.geometry_convolution.TestConvolutions.test_cgc_joint_logit_direction_real_grouped_output
+tests.geometry_convolution.TestConvolutions.test_continuous_squared_distance_joint_forward_ad
+tests.geometry_convolution.TestConvolutions.test_cgc_squared_distance_joint_direction_reaches_output
+tests.geometry_convolution.TestConvolutions.test_cgc_common_logit_offset_exact_max_and_derivatives
+tests.geometry_convolution.TestConvolutions.test_cgc_common_logit_offset_real_grouped_scales_and_checkpoint
+tests.geometry_convolution.TestConvolutions.test_cgc_saturated_distance_kernel_reference_gradient
+tests.geometry_convolution.TestConvolutions.test_cgc_forward_backward_and_references
+tests.set_supervision.TestRealSampleSupervision.test_checkpoint_forward_ad_real_sample
+Ran 9 tests in 8.736s
+OK
+```
+
+### 边界与累计待验
+
+本轮自主限定范围为有限、已存储 FP32 的 bias 与平方距离两个方向进入 Softmax 的联合范围与舍入，不是对底层超越概率、任意参数/坐标方向或整网 forward AD 的全域精确承诺。若平方距离本身的 JVP 已溢出为 Inf/NaN（包括远边饱和、真实局部方向超过 FP32 而加权后本可表示），或偏置 MLP、坐标差/尺度、BF16/FTZ 上游已丢位，则不能由本轮恢复；仍为后续真实缺陷施工候选。保留原 p、真实非有限来源传播、单分支和全零银行方向合约；有限双银行选中行使用成对概率质量定义，相对原近均值/普通舍入路径可能有末位区别。正常 mixed AD 继续用原解析 JVP 图，不保证极端中间溢出场景的高阶导数，不承诺 torch.func/vmap、嵌套 dual level 或任意混合高阶 AD。新增整数修复只在真实同时 dual 且有限、两银行均非零的行执行；真实联合方向会增加整行筛选、nonzero 同步、两次概率加权银行和逐 lane 整数运算，块预算不代表总体显存上限，也不声称训练或分析加速。目标 Windows/Python3.11/CUDA FP32/BF16、FTZ、设备位编码、int64 scatter/carry/整数舍入、默认容量与长序列显存和吞吐、真实工业数据学习、正常 EOS、真实 TensorBoard、第三方 PLY、完整 P5、未运行全量 test_core/CLI/监督模块集中待验。EC-01 至 EC-229 全部有效历史待验及 P0–P5 既有状态保持，不要求逐轮分散验证。
+
+最终统一验证入口：
+
+- `tests.geometry_convolution.TestConvolutions.test_cgc_joint_logit_direction_exact_softmax`
+- `tests.geometry_convolution.TestConvolutions.test_cgc_joint_logit_direction_real_grouped_output`
+
+两项新专项在 CUDA 可用时进入相应设备路径。目标环境核查正负次正规位和零概率、同一 p 行的成对质量、极宽有限方向、真实 Inf/NaN 回退、单银行及全零方向、非连续布局、跨组共享、多尺度和缓存、原训练 VJP、正常 mixed AD；记录正常/极端联合方向候选行数、大键数与多组整行整数工作区、同步、实际显存/吞吐，保持正式配置，不把 CPU 证据视为 GPU 验收。
 
 ## EC-229 · CGC 连续平方距离核联合方向精确归约
 
