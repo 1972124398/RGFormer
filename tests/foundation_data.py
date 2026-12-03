@@ -962,6 +962,108 @@ class TestSampling(unittest.TestCase):
                                         expected.points.view(torch.int32)))
         self.assertTrue(torch.equal(before, torch.get_rng_state()))
 
+    def test_cpu_packed_point_order_exact_keys_and_source_ties(self):
+        # Noncontiguous inputs, signed zeros, exact duplicate records,
+        # negative and positive coordinates at the same integer rank.
+        xyz = torch.tensor([[0., -0., 0.], [-0., 0., 0.],
+                            [1., 2., 3.], [1., 2., 3.],
+                            [-1., 2., 3.], [1., -2., 3.],
+                            [1., 2., -3.], [0., 0., -0.],
+                            [-1., -2., -3.], [-1., -2., -2.]])
+        xyz = xyz.T.contiguous().T
+        rank = torch.tensor([0, 0, 2**32-1, 2**32-1, 2**32-1,
+                             2**31, 2**31, 0, 2**32-1, 2**32-1])
+        # Include the unsigned endpoint, and ranks sharing high bits.
+        expected = sorted(range(len(xyz)),
+                          key=lambda i: (int(rank[i]), tuple(xyz[i].tolist()), i))
+        with patch.object(data, "_CPU_PACKED_ORDER_MIN_POINTS", 1):
+            actual = data._stable_ranked_point_order(xyz, rank)
+        self.assertEqual(actual.tolist(), expected)
+        self.assertEqual(actual.dtype, torch.int64)
+        self.assertEqual(actual.device.type, "cpu")
+        # Ranks must never be narrowed/truncated. The wider-rank fallback
+        # also retains adjacent int64 keys not distinguishable as floats.
+        wide_rank = rank.clone()
+        wide_rank[2:4] = torch.tensor([2**55+1, 2**55])
+        self.assertIsNone(data._cpu_packed_point_order(xyz, wide_rank))
+        with patch.object(data, "_CPU_PACKED_ORDER_MIN_POINTS", 1):
+            actual = data._stable_ranked_point_order(xyz, wide_rank)
+        expected = sorted(range(len(xyz)), key=lambda i:
+                          (int(wide_rank[i]), tuple(xyz[i].tolist()), i))
+        self.assertEqual(actual.tolist(), expected)
+        # Explicit stored subnormal bits (of either sign) bypass packed
+        # order, irrespective of the CPU's arithmetic denormal mode.
+        tiny = xyz.clone()
+        tiny[0, 1] = torch.tensor([1], dtype=torch.int32).view(torch.float32)[0]
+        tiny[1, 1] = torch.tensor([-2147483647], dtype=torch.int32).view(torch.float32)[0]
+        self.assertIsNone(data._cpu_packed_point_order(tiny, rank))
+        with patch.object(data, "_CPU_PACKED_ORDER_MIN_POINTS", 1):
+            actual = data._stable_ranked_point_order(tiny, rank)
+        with patch.object(data, "_CPU_PACKED_ORDER_MIN_POINTS", 10**9):
+            expected = data._stable_ranked_point_order(tiny, rank)
+        self.assertTrue(torch.equal(actual, expected))
+
+    def test_cpu_packed_sampling_preserves_actual_draws(self):
+        # Irregular occupied cells, representative ties and duplicate
+        # records. The same seeded sampler must select the same source
+        # IDs and stored bits with either sorter, including padded slots.
+        grid = torch.cartesian_prod(torch.arange(-5, 6),
+                                    torch.arange(-3, 4),
+                                    torch.arange(-2, 3))
+        centers = (grid.float() + .5) / 16
+        a = centers + torch.tensor([-.015625, .0078125, 0.])
+        b = centers + torch.tensor([.0078125, -.015625, 0.])
+        x = torch.cat((a, b, a[::3], centers[::5],
+                       torch.tensor([[-0., 0., 0.], [0., -0., 0.]])))
+        g = torch.Generator().manual_seed(27001)
+        x = x[torch.randperm(len(x), generator=g)]
+        x = torch.cat((x, torch.full((1, 3), float("nan"))))
+        mask = torch.ones(len(x), dtype=torch.bool)
+        mask[-1] = False
+        before = torch.get_rng_state().clone()
+        with patch.object(data, "_CPU_GRID_RANK_MIN_POINTS", 1):
+            for wide in (False, True):
+                cloud = x.clone()
+                if wide:
+                    # Mixed-radix overflow, but the original grid keys
+                    # remain valid. Never enter the packed-word sorter.
+                    cloud[0] = torch.tensor([2.**30, -2.**30, 2.**30])
+                for cap in (32, len(grid), len(grid)+25, len(x)+3):
+                    with self.subTest(wide=wide, capacity=cap):
+                        with patch.object(data, "_CPU_PACKED_ORDER_MIN_POINTS", 10**9):
+                            expected = data.spatial_sample(cloud, cap, 32, 27002, mask)
+                        with patch.object(data, "_CPU_PACKED_ORDER_MIN_POINTS", 1), \
+                             patch.object(data, "_cpu_packed_point_order",
+                                          wraps=data._cpu_packed_point_order) as packed:
+                            actual = data.spatial_sample(cloud, cap, 32, 27002, mask)
+                        if wide:
+                            packed.assert_not_called()
+                        else:
+                            packed.assert_called_once()
+                        self.assertTrue(torch.equal(actual.indices, expected.indices))
+                        self.assertTrue(torch.equal(actual.mask, expected.mask))
+                        self.assertTrue(torch.equal(actual.points.view(torch.int32),
+                                                    expected.points.view(torch.int32)))
+        self.assertTrue(torch.equal(before, torch.get_rng_state()))
+
+    def test_cpu_packed_large_scan_default_policy(self):
+        # Exercise the actual threshold and default input capacity, with
+        # occupied grids below capacity (random fill over the whole scan).
+        n = data._CPU_PACKED_ORDER_MIN_POINTS + 17
+        g = torch.Generator().manual_seed(27003)
+        x = (torch.rand((n, 3), generator=g) - .5) * .7
+        x[1::11] = x[::11][:len(x[1::11])]
+        with patch.object(data, "_CPU_PACKED_ORDER_MIN_POINTS", 10**9):
+            expected = data.spatial_sample(x, 8192, 32, 27004)
+        with patch.object(data, "_cpu_packed_point_order",
+                          wraps=data._cpu_packed_point_order) as packed:
+            actual = data.spatial_sample(x, 8192, 32, 27004)
+        packed.assert_called_once()
+        self.assertTrue(torch.equal(actual.indices, expected.indices))
+        self.assertTrue(torch.equal(actual.mask, expected.mask))
+        self.assertTrue(torch.equal(actual.points.view(torch.int32),
+                                    expected.points.view(torch.int32)))
+
     def test_near_grid_center_distance_ordering(self):
         # Ordinary coordinates, default grid resolution. Test both false
         # ties and actual reversal of unequal rounded squared distances.

@@ -1,4 +1,38 @@
-# RGFormer 施工证据 · v4.1.269 / EC-269
+# RGFormer 施工证据 · v4.1.270 / EC-270
+
+## EC-270：大规模 CPU 空间均衡采样的无损双字排序
+
+- 输入：v4.1.269 / `c1f9e5d86fc5b083e287433981b95f8e21ff66e3`，ZIP SHA256 `7ef0f4bdb257dadb77e0efbc72654c1b8d5469e0f1c30eab9fb649274bc6a647`。
+- 输出：v4.1.270 / EC-270；下一次有效施工为 EC-271。
+- 生产文件：`rgformer/data.py`；功能回归：`tests/foundation_data.py`。
+
+### 生产问题与修复
+
+依据 DESIGN §2.1/§2.3、DATA_SPEC 数据职责和 EC-108/113 既有稳定排序路径，自主选择大规模 CPU 原始扫描的排序资源整改。原路径先进行三轮 XYZ 稳定 argsort，再按混合进制网格 rank 稳定排序，产生多次全长索引与坐标 gather。本轮在 `rgformer/data.py` 中，对至少 262144 个待排序有效 CPU 点、非负混合进制 rank 可无损放入 uint32 且坐标无存储次正规数的工作集，把已存储有限 FP32 XYZ 映射为保序 uint32 字（负数反码，非负翻转符号位，正负零同键），组合为无符号 uint64 高字 `(rank<<32)|X` 与低字 `(Y<<32)|Z`，使用稳定 `np.lexsort((low,high))` 一次返回 int64 源序索引。该键为精确顺序编码，不是哈希、坐标量化或新的采样规则。全扫描与 EC-113 已选完整网格 run 共用 `_stable_ranked_point_order`；小容量、CUDA、rank 超 uint32、混合进制不可表示及存储次正规坐标保持既有 Torch 路径。最近网格中心的选择、距离精化、随机代表点与补点总体、独立 torch.Generator、原始位模式、padding、mask、训练缓存及数据库语义不变。未修改模型、正式配置、权重 schema、依赖或技术规范。
+
+### 实测证据
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5，CUDA 不可用。`python -m unittest -v tests.foundation_data` 最终实际执行36项全部通过，23.866s，退出码0，无失败/错误/跳过。新增3项覆盖独立 Python 元组参考、非连续布局、uint32 最大 rank/高位相邻 int64 fallback、正负坐标/零、重复记录、存储次正规 fallback、混合进制溢出、紧凑选中 run、原始随机补点、全部保留/padding、无效 NaN 行、模型 RNG 隔离和真实默认容量大扫描。固定随机人工点云（1728 占用格、容量8192、resolution32、CPU 单线程、预热后交替3次取中位数）最终 sampler 的旧/新耗时为 262161点 176.35/128.56ms，500000点 389.29/286.21ms，1000000点 998.20/627.45ms。三个算例 points 存储位、mask、indices 全部严格相同。先前尝试普通多列 np.lexsort 未在默认 worker 线程下获得稳定收益，未保留该方案。宿主独立 spreadsheet startup 警告不影响测试退出码，工程不依赖该宿主组件。
+
+采样对照（固定 `torch.Generator` seed=27005，采样 seed=27006；第17条重复点，均匀坐标 `(rand-.5)*.7`；旧路径通过禁用新增内部阈值实现，其他全部代码相同）：
+
+| 有效点数 | 占用网格 | 旧版 ms | EC-270 ms |
+| ---: | ---: | ---: | ---: |
+| 262161 | 1728 | 176.35 | 128.56 |
+| 500000 | 1728 | 389.29 | 286.21 |
+| 1000000 | 1728 | 998.20 | 627.45 |
+
+按 `indices.numpy().tobytes()+points.numpy().tobytes()+mask.numpy().tobytes()` 的旧/新一致 SHA256：
+
+- 262161：`7fff31346d1431ca2db9bf6c4cef1ae6c685b1da14b8125324bbc277b0a1a811`
+- 500000：`8610b02aef826f65b11bef450622a275d68e7686c7e69356ea16e1fb7038a1b2`
+- 1000000：`47705b1295dff0e6a3bb4be94a3c25bd377c9265d46c252251c4fc79d529eccb`
+
+### 边界与累计待验
+
+本轮自主采用 262144 点内部阈值及 uint32 rank 上限作为性能策略，非采样/数据容量限制。新路径仍需两个全长 uint64 键、临时 FP32 有序字及 NumPy 排序工作区；未测峰值 RSS，不能将显式 Torch gather 减少等同于峰值内存下降。实际 Windows/Python3.11/目标 NumPy、CPU denormal 模式、重复率/点分布/选中 run 长度、宽 rank 回退、多 worker 缓存冷/热、CPU 数据等待、GPU 训练端到端及默认容量资源必须统一实测；人工点云耗时不等于实机训练吞吐或学习收益。未重跑全量 test_core、真实整网 CLI/训练、CUDA/BF16、TensorBoard、第三方 PLY 或真实数据 P5；EC-01 至 EC-269 的所有有效待验与历史证据继续保留。
+
+最终统一验证入口：`tests.foundation_data.TestSampling.test_cpu_packed_point_order_exact_keys_and_source_ties`、`test_cpu_packed_sampling_preserves_actual_draws`、`test_cpu_packed_large_scan_default_policy`。
 
 ## EC-269：Geometry EMA 早期双池化 VJP 的紧凑概率支持矩与残差
 

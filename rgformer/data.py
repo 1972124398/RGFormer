@@ -181,14 +181,93 @@ def _stable_xyz_order(xyz):
     return order
 
 
+# Large raw CPU scans pay for multiple full-length gathers and int64
+# permutations in the successive Torch stable sorts. A bounded rank fits
+# with the exact ordered FP32 X word in one uint64; Y and Z occupy another.
+# Keep small anchors, CUDA, and unsupported wide ranks on the established
+# stable sorts. NumPy is already a data-layer dependency.
+_CPU_PACKED_ORDER_MIN_POINTS = 262144
+_UINT32_MAX = (1 << 32) - 1
+
+
+def _ordered_fp32_word(column):
+    """An unsigned order key for a finite FP32 coordinate, not a quantizer.
+
+    Reverse all bits on the negative side; flip the sign bit on the
+    nonnegative side. Map both stored zero signs to one key, so identical
+    numeric XYZ retain their source-index ties. The original point storage
+    is never modified.
+
+    A subnormal coordinate is uncommon in normalized scans. Its numeric
+    comparison can depend on the CPU's denormal mode; keep the original
+    Torch sorter for any such workset rather than imposing bit ordering.
+    """
+    bits = column.view(np.uint32)
+    sign = np.uint32(0x80000000)
+    magnitude = bits & np.uint32(0x7fffffff)
+    if np.any((magnitude != 0) & (magnitude < np.uint32(0x00800000))):
+        return None
+    del magnitude
+    word = bits ^ np.where((bits & sign) != 0, np.uint32(0xffffffff), sign)
+    word[bits == sign] = sign
+    return word
+
+
+def _cpu_packed_point_order(xyz, rank):
+    """Sort exactly by (rank, x, y, z, source position), or return None.
+
+    The rank is the nonnegative, exact mixed-radix grid key, not a hash.
+    If it fits 32 unsigned bits, pack (rank, X) and (Y, Z) into two
+    unsigned 64-bit words. np.lexsort is stable and compares the last
+    key first. No discarded bits, float conversion of a grid key, or
+    multiplication of physical coordinates is involved. Input rows are
+    still in source order, including duplicate measurements.
+    """
+    ranks = rank.numpy()
+    if xyz.dtype != torch.float32 or int(ranks.max()) > _UINT32_MAX:
+        return None
+    coords = xyz.detach().numpy()
+    x_word = _ordered_fp32_word(coords[:, 0])
+    if x_word is None:
+        return None
+    high = ranks.astype(np.uint64)
+    high <<= np.uint64(32)
+    high |= x_word
+    del x_word
+
+    y_word = _ordered_fp32_word(coords[:, 1])
+    if y_word is None:
+        return None
+    low = y_word.astype(np.uint64)
+    del y_word
+    low <<= np.uint64(32)
+    z_word = _ordered_fp32_word(coords[:, 2])
+    if z_word is None:
+        return None
+    low |= z_word
+    del z_word
+    return torch.from_numpy(np.lexsort((low, high)).astype(np.int64, copy=False))
+
+
+def _stable_ranked_point_order(xyz, rank):
+    # Used for both the complete scan and compact selected grid runs.
+    if (xyz.device.type == "cpu"
+            and xyz.shape[0] >= _CPU_PACKED_ORDER_MIN_POINTS):
+        order = _cpu_packed_point_order(xyz, rank)
+        if order is not None:
+            return order
+    order = _stable_xyz_order(xyz)
+    return order[torch.argsort(rank[order], stable=True)]
+
+
 def _stable_point_order(xyz, grid, *, packed_rank=None):
     """Order by (grid_x,grid_y,grid_z,x,y,z,source position)."""
-    order = _stable_xyz_order(xyz)
     if packed_rank is None and (xyz.device.type == "cpu"
                                and xyz.shape[0] >= _CPU_GRID_RANK_MIN_POINTS):
         packed_rank = _cpu_grid_rank(grid)
     if packed_rank is not None:
-        return order[torch.argsort(packed_rank[order], stable=True)]
+        return _stable_ranked_point_order(xyz, packed_rank)
+    order = _stable_xyz_order(xyz)
     # Unbounded coordinate boxes and CUDA require no packed key or host
     # synchronization. Preserve the original exact lexicographic order.
     for column in (grid[:, 2], grid[:, 1], grid[:, 0]):
@@ -250,8 +329,7 @@ def _cpu_select_over_capacity(xyz, grid, rank, capacity, grid_resolution, seed):
         # shortcut even if unselected grids contain multiple points.
         return positions[torch.argsort(local_rank, stable=True)]
 
-    order = _stable_xyz_order(xyz[positions])
-    order = order[torch.argsort(local_rank[order], stable=True)]
+    order = _stable_ranked_point_order(xyz[positions], local_rank)
     positions = positions[order]
     centers = (grid[positions].float() + 0.5) * 2 / grid_resolution
     groups = torch.repeat_interleave(

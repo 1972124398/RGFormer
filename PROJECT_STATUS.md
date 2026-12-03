@@ -1,12 +1,12 @@
-# RGFormer 当前工程状态 · v4.1.269 / EC-269
+# RGFormer 当前工程状态 · v4.1.270 / EC-270
 
-当前基线：v4.1.269 / EC-269；输入 v4.1.268 / `ce29aff30b81fb5020b11faf741e14d4f8a5d960`；下一次有效生产修复为 EC-270。
+当前基线：v4.1.270 / EC-270；输入 v4.1.269 / `c1f9e5d86fc5b083e287433981b95f8e21ff66e3`；下一次有效生产修复为 EC-271。
 
-**本轮生产修复：Geometry EMA 早期双池化 VJP 的紧凑概率支持矩与残差。** 依据 DESIGN §3.3 / §8.3，自主选择 EC-262/264 后仍存在的零概率 key 宽整数乘法与舍入冗余。对已选中有限源行，D_i=Σ_t g_t*m_it，P=Σ_i p_i，W=Σ_i p_i*D_i，私有 logit VJP 为 p_i*(P*D_i-W)，特征 VJP 为该项经原 count/scale 归约后与独立 direct/fusion 联合舍入。本轮在 `_cross_pool_residual_blocks` 将 FP32 存储非零 p 支持（含次正规数）贯穿 D、W 和 P*D-W 两遍精确计算；稀疏块保留排序后的原始扁平 key 索引，按原 row 身份对有界整数概率质量/加权矩累加，不再为零 p 补齐宽 D 或残差银行，空支持块不创建宽整数银行。密集块保持原归约路径；单块复用原 D，宽行仍为两遍流式计算，最多1024 key lane。`_cross_pool_logit_values` 只对支持 key 舍入，零 p 写精确正零；`_cross_pool_feature_values` 按原 key 索引映射到紧凑残差，零 p 仍按原 q/scale/fusion 计算独立局部贡献。保留完整 P/W、有效 count、严格零均值/零局部项复用、RN-even 商余联合舍入、原候选及未选中位模式、padding、真实非有限隔离、前向/JVP、解析高阶 AD、后期恢复及参数 VJP；网络结构、配置、训练公式和权重 schema 不变。
+**本轮生产修复：大规模 CPU 空间均衡采样的无损双字排序。** 依据 DESIGN §2.1/§2.3、DATA_SPEC 数据职责和 EC-108/113 既有稳定排序路径，自主选择大规模 CPU 原始扫描的排序资源整改。原路径先进行三轮 XYZ 稳定 argsort，再按混合进制网格 rank 稳定排序，产生多次全长索引与坐标 gather。本轮在 `rgformer/data.py` 中，对至少 262144 个待排序有效 CPU 点、非负混合进制 rank 可无损放入 uint32 且坐标无存储次正规数的工作集，把已存储有限 FP32 XYZ 映射为保序 uint32 字（负数反码，非负翻转符号位，正负零同键），组合为无符号 uint64 高字 `(rank<<32)|X` 与低字 `(Y<<32)|Z`，使用稳定 `np.lexsort((low,high))` 一次返回 int64 源序索引。该键为精确顺序编码，不是哈希、坐标量化或新的采样规则。全扫描与 EC-113 已选完整网格 run 共用 `_stable_ranked_point_order`；小容量、CUDA、rank 超 uint32、混合进制不可表示及存储次正规坐标保持既有 Torch 路径。最近网格中心的选择、距离精化、随机代表点与补点总体、独立 torch.Generator、原始位模式、padding、mask、训练缓存及数据库语义不变。未修改模型、正式配置、权重 schema、依赖或技术规范。
 
-**实测：** 实际双组零深度 Geometry EMA，132 个有效 token（另有两个 padding 与全空 batch），每组4 key，其中两个非零概率支持，单一非零上游 token，gate scale=2**-120。在输入 EC-268 和本版真实模块差分中，两次有竞争的早期恢复各自的 p*D 及 P*D 宽整数乘积 lane 均由8降至4；另一严格零竞争恢复保持零工作量。独立/共享参数 × FP32/CPU BF16 四例的实际前向、输入、pointwise bias、gate scale/bias 梯度合并存储字节 SHA256 新旧逐例一致。新增两个功能测试通过（1.586s），独立 Fraction/RN-even 位参考覆盖11/2053 key、混合密集/稀疏多行、空支持中间块、跨1024 key块、非连续布局、非单位概率质量、非零次正规 p/q、正负零、未选中 lane、零 p 独立 direct/fusion 与不同 count/scale；真实模块测试保留实际弱参数梯度与 padding。Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，CUDA 不可用，OMP/MKL/OpenBLAS=2。Geometry EMA 全部测试及人工联调库真实样本 checkpoint forward AD 同批66项全部通过（19.104s，退出码0，0失败/错误/跳过）。
+**实测：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5，CUDA 不可用。`python -m unittest -v tests.foundation_data` 最终实际执行36项全部通过，23.866s，退出码0，无失败/错误/跳过。新增3项覆盖独立 Python 元组参考、非连续布局、uint32 最大 rank/高位相邻 int64 fallback、正负坐标/零、重复记录、存储次正规 fallback、混合进制溢出、紧凑选中 run、原始随机补点、全部保留/padding、无效 NaN 行、模型 RNG 隔离和真实默认容量大扫描。固定随机人工点云（1728 占用格、容量8192、resolution32、CPU 单线程、预热后交替3次取中位数）最终 sampler 的旧/新耗时为 262161点 176.35/128.56ms，500000点 389.29/286.21ms，1000000点 998.20/627.45ms。三个算例 points 存储位、mask、indices 全部严格相同。先前尝试普通多列 np.lexsort 未在默认 worker 线程下获得稳定收益，未保留该方案。宿主独立 spreadsheet startup 警告不影响测试退出码，工程不依赖该宿主组件。
 
-**剩余边界：** 本轮只对原已选中有限源概率竞争计算做资源整改，不扩大恢复候选或承诺全域正确舍入。稀疏块新增按行整数 scatter_add、紧凑索引及 searchsorted 映射，目标 CUDA 上的同步、整数归约竞争、确定性模式兼容、实际峰值显存及端到端吞吐须实测；乘法 lane 减少不等于实测加速。真实密集块、原候选比例与稀疏率影响收益。上游已失位、下游 BF16/梯度累积、极端高阶 AD/torch.func/vmap 原限制保持。目标 Windows/Python3.11/CUDA FP32/BF16、次正规/FTZ、跨块原索引、独立 direct/fusion 与 RN-even、默认容量及长序列资源、真实数据库学习、正常 EOS、TensorBoard、第三方 PLY 与完整 P5 继续累计待验；未重跑全量 test_core 或完整 CLI/训练引擎，EC-01 至 EC-268 全部原有效待验不取消。
+**剩余边界：** 本轮自主采用 262144 点内部阈值及 uint32 rank 上限作为性能策略，非采样/数据容量限制。新路径仍需两个全长 uint64 键、临时 FP32 有序字及 NumPy 排序工作区；未测峰值 RSS，不能将显式 Torch gather 减少等同于峰值内存下降。实际 Windows/Python3.11/目标 NumPy、CPU denormal 模式、重复率/点分布/选中 run 长度、宽 rank 回退、多 worker 缓存冷/热、CPU 数据等待、GPU 训练端到端及默认容量资源必须统一实测；人工点云耗时不等于实机训练吞吐或学习收益。未重跑全量 test_core、真实整网 CLI/训练、CUDA/BF16、TensorBoard、第三方 PLY 或真实数据 P5；EC-01 至 EC-269 的所有有效待验与历史证据继续保留。
 
 历轮施工证据统一查阅 `CONSTRUCTION_REPORT.md`，全部有效待验查阅 `DEFERRED_VALIDATION.md`，验收状态查阅 `CONSTRUCTION_CHECKLIST.md`。整理前入口文档原文保留在 Git 提交 `d2f9f55563fb46d408998572d47e1f47bae85836`（例如 `git show d2f9f55563fb46d408998572d47e1f47bae85836:AGENTS.md`），不在现行入口反复复制历史记录。
 
@@ -15,7 +15,7 @@
 | 模块 | 当前实现 |
 | --- | --- |
 | `rgformer/config.py`、`_defaults.py` | 安全 YAML、重复键检查、默认值解析、GC 与 stage 覆盖、基础结构/运行配置校验、独立阶段合并、路径、自包含配置提取 |
-| `rgformer/data.py` | 严格 TXT/JSON、原始 FP64 参考及 FP32 训练目标、SQLite 元数据/按主键只读查询、进程内连接、确定性空间采样、Dataset、随机 batch sampler、固定评价来源及 loader；EC-74 对不同坐标近最小候选使用分块两字 FP32 补偿距离排序，原网格/种子/真实源索引不变；EC-95 超容量先按原种子抽取网格序号并仅展开所选点段，单点代表无需距离计算，保留原最近点、精算、随机补足及源身份；EC-107 严格TXT逐行转换/范围检查减少Python对象与迭代开销，原数值位模式/语法/行号/采样契约保持；EC-108 大CPU点云有界int64网格唯一字典序编码，原XYZ稳定排序、源身份及随机采样保持；超范围/小输入/CUDA六次原排序；EC-109 训练固定大扫描有界进程独立采样LRU，真实主键/参考读取不跳过，文件打开及状态签名检查，独立返回存储，评价/推理不启用；EC-113 大 CPU 点云有界占用计数先抽网格再稳定排序所选完整点段，原随机序列、代表点和源索引不变，宽/稀疏/高比例/补足及 GPU 原路径 |
+| `rgformer/data.py` | 严格 TXT/JSON、原始 FP64 参考及 FP32 训练目标、SQLite 元数据/按主键只读查询、进程内连接、确定性空间采样、Dataset、随机 batch sampler、固定评价来源及 loader；EC-74 对不同坐标近最小候选使用分块两字 FP32 补偿距离排序，原网格/种子/真实源索引不变；EC-95 超容量先按原种子抽取网格序号并仅展开所选点段，单点代表无需距离计算，保留原最近点、精算、随机补足及源身份；EC-107 严格TXT逐行转换/范围检查减少Python对象与迭代开销，原数值位模式/语法/行号/采样契约保持；EC-108 大CPU点云有界int64网格唯一字典序编码，原XYZ稳定排序、源身份及随机采样保持；超范围/小输入/CUDA六次原排序；EC-109 训练固定大扫描有界进程独立采样LRU，真实主键/参考读取不跳过，文件打开及状态签名检查，独立返回存储，评价/推理不启用；EC-113 大 CPU 点云有界占用计数先抽网格再稳定排序所选完整点段，原随机序列、代表点和源索引不变，宽/稀疏/高比例/补足及 GPU 原路径；EC-270 大型 CPU 有界 rank 的无损双 uint64 稳定排序，保留完整采样语义和原回退路径 |
 | `rgformer/geometry.py` | Plate、FP32 6D 安全旋转、正尺寸、12维 raw 参数化、角点/坐标变换、D4 索引、历史固定几何、可微拼接/索引及有限值检查；EC-65 为 D4 损失提供有限溢出距离的半单位表示及原坐标解析 VJP，普通空间距离接口不变；EC-72 在安全单位化解析 VJP 的公共二进制单位中恢复近径向行列式乘积低位，保持原前向、回退及正常高阶导数；EC-73 共享三维点积在近抵消区恢复乘积与求和低位，保留双线性 VJP；EC-127 联合中心差低字；EC-128 在主导乘积精确抵消的宽指数候选保留第三项的物理值；EC-129 在高字互抵、低字不等的宽指数候选恢复严格正规残差；EC-97 训练 ADD 与 N+1 EOS 有界 FP32 合并有限检查，每步元数据预检，原单次主机判定及可微预测不变 |
 | `rgformer/components.py`（EC-02） | 通用 MLP、激活、显式 FP32 上下文、mask/gather/softmax/mean、LayerScale、DropPath、SwiGLU、分组残差门、ECA/MLP Channel Attention；EC-22 共享稳定 FP32 均值/总体标准差与无效 token 门控梯度隔离；EC-37 共享均值和总体标准差解析 VJP；EC-53 显式 FP32 Softmax 非主导混合行的弱竞争梯度恢复；EC-58 共享 FP32 加权特征归约与按 VJP 需求保存张量；EC-59 权重 VJP 的极小通道乘积稳定点积；EC-60 权重 VJP 的有限宽范围乘积及归约伪溢出保护；EC-62 显式 FP32 Softmax 全微小竞争项的工作单位归约及最终 VJP 单次恢复；EC-63 MLP CA 的总体标准差采用可精确平移判定，保留跨幅值特征的实际近均值梯度；EC-84 共享加权聚合前向有限近抵消补偿；EC-85 共享权重 VJP 有限近抵消通道点积补偿，保留解析双线性及原微小/宽范围路径；EC-86 共享特征均值及总体标准差中心化有限近抵消两字补偿，保留 D4 对称归约和解析 VJP；EC-87 显式 FP32 Softmax 中心化竞争项的减法/乘法/归约低字补偿；EC-88 非零点积与通道 delta 近相等时保留两字至最终中心化残差，保留原生概率及解析高阶 VJP |
 | `rgformer/neighborhood.py`（EC-02） | 按 query 分块 FP32 cdist/topk 最大 K，跨分块统一样本级半径、前缀复用、源索引、RMS、12/15维总体统计，静态几何缓存和连续参考分块接口；EC-75 共享配置化 cdist 距离查询，在 topk 前修复有限近零候选，保持真实源索引和尺度前缀；EC-78 共享正有限距离伪并列细化，覆盖 K 截止及内部前缀；EC-79 共享近距非并列反序补偿、条件物理距离重算及重新 topk；EC-80 同值组范数恢复、最终源索引恢复标识与原始边距离一致消费；EC-81 二进制工作单位保留薄轴方差；EC-82 对近抵消跨轴总体协方差修复乘积、归约和残余均值低位；EC-83 对局部 FP32 均值正负抵消候选复用有界 TwoSum 归约，保留归一化均值的带符号低位；EC-99 结构层内同参考及尺度的可微描述/平方距离核有界复用，超预算原流式分块，普通连续几何无状态；EC-100 静态同集合邻域按尺度对象、块及原始最大K复用FP32消息描述/径向核，单对象4MiB逻辑数组预算及超预算/可微回退；EC-102 预算内可微几何独立构造 checkpoint，私有不可变 FP32 描述/距离核输入容器，跨残差重算不写缓存 |
@@ -38,7 +38,7 @@
 | `rgformer/export.py`、`inference.py`（EC-12） | 统一加载/采样/生成；schema1 预测 JSON、run.json、厚板及可选中面/完整 XYZ、单对象参考 PLY；float64 坐标、三角面外向绕序、独占新建及失败部分结果 |
 | `rgformer/run_logging.py`（EC-13） | 单 run 独占 JSONL、训练/正式评价 CSV、真实 TensorBoard 标量；启动/阶段/实际 update/逐样本评价/保存/失败/完成日志，空值语义及资源关闭 |
 | `diagnose.py`、`rgformer/diagnostics.py`、`measurement.py`（EC-16） | 真实 stage-prefix 训练和独立 checkpoint 推理的独立性能诊断；真实 DataLoader/一次编码/固定 K/V/GC/CGC/增量解码/匹配/反向/AdamW/EMA/生成同步、可选实际 SDPA 算子、CUDA allocator 峰值及异常证据；正式路径无 collector，不改变行为。 |
-| `test_core.py`、`tests/` | 全部统一测试入口与截至 EC-269 的真实专项测试保留；历史证据见 CONSTRUCTION_REPORT.md，现行待验见 DEFERRED_VALIDATION.md |
+| `test_core.py`、`tests/` | 全部统一测试入口与截至 EC-270 的真实专项测试保留；历史证据见 CONSTRUCTION_REPORT.md，现行待验见 DEFERRED_VALIDATION.md |
 
 ## 当前验证和剩余范围
 
@@ -121,7 +121,7 @@
 
 ## 当前重点与继续施工
 
-- 从 EC-269 / v4.1.269 基线接续；若有明确尚存生产问题，下一正式施工轮为 EC-270。以 AGENTS.md 的恢复施工入口为准，先复现再修复，不虚增 EC 或工程版本。
-- 原 EC-01 至 EC-269 有效待验、历史实测与既有测试均保留，具体见 CONSTRUCTION_REPORT.md、DEFERRED_VALIDATION.md 与 CONSTRUCTION_CHECKLIST.md。
+- 从 EC-270 / v4.1.270 基线接续；若有明确尚存生产问题，下一正式施工轮为 EC-271。以 AGENTS.md 的恢复施工入口为准，先复现再修复，不虚增 EC 或工程版本。
+- 原 EC-01 至 EC-270 有效待验、历史实测与既有测试均保留，具体见 CONSTRUCTION_REPORT.md、DEFERRED_VALIDATION.md 与 CONSTRUCTION_CHECKLIST.md。
 - 正式默认网络参数量为历史 CPU 构造实测 33,642,375；目标默认容量前后向、资源与真实数据学习未验收。
 - 按 README §7 / DESIGN §11.2 依次完成目标小容量整网、单样本学习、少量真实对象、默认容量性能、正式随机训练及独立部署。待验项不因本轮 CPU 施工删除或视为通过。

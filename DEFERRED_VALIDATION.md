@@ -1,12 +1,12 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.269 / EC-269。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.270 / EC-270。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-输入 v4.1.243 曾完整执行 CPU `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；历史证据见 FINAL_PACKAGE_CHECK.txt。本版只实际执行直接相关回归，不将输入基线全量证据视为 v4.1.269 重跑。目标设备、真实数据、资源及下方待验要求不据此取消。
+输入 v4.1.243 曾完整执行 CPU `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；历史证据见 FINAL_PACKAGE_CHECK.txt。本版只实际执行直接相关回归，不将输入基线全量证据视为 v4.1.270 重跑。目标设备、真实数据、资源及下方待验要求不据此取消。
 
-最近一次生产整改 EC-269 为 Geometry EMA 早期双池化 VJP 的紧凑概率支持矩与残差。直接相关 CPU 66 项回归通过；目标设备、真实数据及未重跑全量回归均保持待验。
+最近一次生产整改 EC-270 为大规模 CPU 空间均衡采样的无损双字排序。直接相关 CPU 36 项回归全部通过；目标设备、真实数据及未重跑全量回归均保持待验。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -2167,3 +2167,11 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu（CUDA 不可用），Geometry EMA �
 - `tests.observation_encoder.TestGeometryEMA.test_cross_pool_compact_support_real_geometry_ema`
 - `tests.observation_encoder.TestGeometryEMA`
 - `tests.set_supervision.TestRealSampleSupervision.test_checkpoint_forward_ad_real_sample`
+
+
+## EC-270 · 大规模 CPU 空间均衡采样的无损双字排序
+
+本轮自主采用 262144 点内部阈值及 uint32 rank 上限作为性能策略，非采样/数据容量限制。新路径仍需两个全长 uint64 键、临时 FP32 有序字及 NumPy 排序工作区；未测峰值 RSS，不能将显式 Torch gather 减少等同于峰值内存下降。实际 Windows/Python3.11/目标 NumPy、CPU denormal 模式、重复率/点分布/选中 run 长度、宽 rank 回退、多 worker 缓存冷/热、CPU 数据等待、GPU 训练端到端及默认容量资源必须统一实测；人工点云耗时不等于实机训练吞吐或学习收益。未重跑全量 test_core、真实整网 CLI/训练、CUDA/BF16、TensorBoard、第三方 PLY 或真实数据 P5；EC-01 至 EC-269 的所有有效待验与历史证据继续保留。
+
+- 统一执行 `python -m unittest -v tests.foundation_data`；目标 Windows spawn 和真实 loader 以实际配置重复测试，核对原始 indices、points FP32 位模式与 bool mask。
+- 以真实原始点云及默认输入容量比较阈值上下、UINT32 边界、密集/宽稀疏网格、混合进制溢出、次正规数、整扫与已选 run、重复/正负零；记录真实单 worker/多 worker CPU 时间、峰值 RSS、数据等待及端到端吞吐。不得据此修改抽样规则或默认网络容量。
