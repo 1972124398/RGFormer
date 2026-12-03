@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.262 / EC-262。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-261 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.263 / EC-263。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-262 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
 
 ## P0 · 数据与基础接口
 
@@ -866,5 +866,19 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项实�
 
 - `tests.observation_encoder.TestGeometryEMA.test_cross_pool_residual_supported_key_bank`
 - `tests.observation_encoder.TestGeometryEMA.test_cross_pool_residual_bank_real_geometry_ema`
+- `tests.observation_encoder.TestGeometryEMA`
+- `tests.set_supervision.TestRealSampleSupervision.test_checkpoint_forward_ad_real_sample`
+
+
+## EC-263 · Geometry EMA 早期双池化特征 VJP 的严格零均值分区与直接联合舍入
+
+- [x] 生产早期双池化特征 VJP 严格零均值分区；零项不构造均值商余，direct/fusion 原单位单次 RN-even；非零均值及原候选/概率矩不变。
+- [x] 独立精确位参考、真实共享/独立 FP32/CPU BF16 模块及新旧逐位对照通过；直接相关 CPU 55 项通过。
+- [ ] 目标 Windows/CUDA、实际资源、真实学习及 P5 统一实测见 DEFERRED_VALIDATION.md。
+
+- `tests.observation_encoder.TestGeometryEMA.test_cross_pool_feature_vjp_exact_zero_mean_partition`
+- `tests.observation_encoder.TestGeometryEMA.test_cross_pool_feature_vjp_zero_mean_real_geometry_ema`
+- `tests.observation_encoder.TestGeometryEMA.test_cross_pool_feature_vjp_mean_quotient_reuse`
+- `tests.observation_encoder.TestGeometryEMA.test_cross_pool_feature_vjp_quotient_real_geometry_ema`
 - `tests.observation_encoder.TestGeometryEMA`
 - `tests.set_supervision.TestRealSampleSupervision.test_checkpoint_forward_ad_real_sample`

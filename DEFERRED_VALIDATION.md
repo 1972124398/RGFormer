@@ -1,12 +1,12 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.262 / EC-262。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.263 / EC-263。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-输入 v4.1.243 曾完整执行 CPU `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；历史证据见 FINAL_PACKAGE_CHECK.txt。本版只实际执行直接相关回归，不将输入基线全量证据视为 v4.1.262 重跑。目标设备、真实数据、资源及下方待验要求不据此取消。
+输入 v4.1.243 曾完整执行 CPU `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；历史证据见 FINAL_PACKAGE_CHECK.txt。本版只实际执行直接相关回归，不将输入基线全量证据视为 v4.1.263 重跑。目标设备、真实数据、资源及下方待验要求不据此取消。
 
-最近一次生产整改 EC-262 为 Geometry EMA 早期双池化 VJP 的非零概率支持与有界精确点积复用。直接相关 CPU 53 项回归通过；目标设备、真实数据及未重跑全量回归均保持待验。
+最近一次生产整改 EC-263 为 Geometry EMA 早期双池化特征 VJP 的严格零均值分区与直接联合舍入。直接相关 CPU 55 项回归通过；目标设备、真实数据及未重跑全量回归均保持待验。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -2071,5 +2071,21 @@ EC-254 修复 EC-253 未覆盖的最终下溢舍入断点：正常局部 dlogit 
 
 - `tests.observation_encoder.TestGeometryEMA.test_cross_pool_residual_supported_key_bank`
 - `tests.observation_encoder.TestGeometryEMA.test_cross_pool_residual_bank_real_geometry_ema`
+- `tests.observation_encoder.TestGeometryEMA`
+- `tests.set_supervision.TestRealSampleSupervision.test_checkpoint_forward_ad_real_sample`
+
+
+## EC-263 · Geometry EMA 早期双池化特征 VJP 的严格零均值分区与直接联合舍入
+
+本轮只整改已选中有限源的严格零均值计算资源，不扩大候选或保证全域正确舍入。仍计算 EC-262 的完整 P/W 和非零支持 D；新增精确零判断、紧凑索引及混合 lane gather 可能引起 CUDA 同步，真实密集竞争行未必更快。所记录的是实际长除法 key 数减少，不等于设备吞吐、峰值显存或整网性能提升。目标 Windows/Python3.11/CUDA FP32/BF16、存储次正规/FTZ、零与非零均值混合/跨块索引、原生单位及商余的 RN-even（含负舍入零、真实上/下溢）、默认容量、长序列与实际候选/零均值率及资源，真实数据库学习、正常 EOS、真实 TensorBoard、第三方 PLY、完整 P5 均继续累计待验。上游已失位、下游 BF16/梯度累积精度、极端高阶 AD 与 torch.func/vmap 原限制不变。未重跑全量 test_core、完整 CLI/训练引擎或非 EMA 完整 Observation/SpatialAttention/Hierarchy；EC-01 至 EC-262 全部原有效待验、历史证据及 P0–P5 状态保留。
+
+集中核对同一块严格零/非零均值、零概率与零 scale、canonical residual 零判定、最小次正规贡献、直接/fusion 原单位及非零均值商余分区、原索引与 padding；记录实际资源。CPU 证据见 CONSTRUCTION_REPORT.md。
+
+集中验证入口：
+
+- `tests.observation_encoder.TestGeometryEMA.test_cross_pool_feature_vjp_exact_zero_mean_partition`
+- `tests.observation_encoder.TestGeometryEMA.test_cross_pool_feature_vjp_zero_mean_real_geometry_ema`
+- `tests.observation_encoder.TestGeometryEMA.test_cross_pool_feature_vjp_mean_quotient_reuse`
+- `tests.observation_encoder.TestGeometryEMA.test_cross_pool_feature_vjp_quotient_real_geometry_ema`
 - `tests.observation_encoder.TestGeometryEMA`
 - `tests.set_supervision.TestRealSampleSupervision.test_checkpoint_forward_ad_real_sample`

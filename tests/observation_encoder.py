@@ -2973,6 +2973,168 @@ class TestGeometryEMA(unittest.TestCase):
                             torch.testing.assert_close(grad,torch.zeros_like(grad),rtol=0.,atol=0.)
                         self.assertTrue((y[~mask]==0.).all())
 
+    def test_cross_pool_feature_vjp_exact_zero_mean_partition(self):
+        """EC-263: zero means do not divide; nonzero integer tails still do."""
+        from fractions import Fraction
+        import rgformer._softmax_contraction as sc
+        from tests.geometry_convolution import _rational_reference_bits
+
+        F = Fraction.from_float
+        tiny = 2.**-149
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            shape = (1, 5, 5, 9)
+            m = torch.zeros((1,5,9,5),device=device).transpose(-2,-1)
+            fg = torch.zeros_like(m)
+            p = torch.tensor([[[.25,.25,.25,0.,-0.],
+                               [.5,.25,tiny,0.,-0.],
+                               [.5,.5,tiny,0.,0.],
+                               [.5,.25,.125,0.,0.],
+                               [-0.,0.,1.,0.,0.]]],device=device)
+            q = torch.tensor([[[.5,.25,.25,.5,tiny],
+                               [.5,0.,.125,.25,0.],
+                               [0.,0.,0.,0.,0.],
+                               [.5,.25,.25,0.,0.],
+                               [.25,.25,.25,.25,0.]]],device=device)
+            g = torch.zeros((1,5,9),device=device)
+            # D=(1,0,2): the middle-of-mass key has exact zero mean,
+            # alongside true competition and zero-probability keys.
+            g[0,0,:4] = torch.tensor([1.,-1.,-1.,tiny],device=device)
+            m[0,0,0,0],m[0,0,2,0] = 1.,2.
+            m[0,0,3,0] = 2.**127
+            # Distinct messages with identical exact dots, including
+            # a subnormal supported key and non-unit probability mass.
+            g[0,1,:2] = 1.
+            m[0,1,0,:2] = torch.tensor([2.,-1.],device=device)
+            m[0,1,1,:2] = torch.tensor([-1.,2.],device=device)
+            m[0,1,2,0] = 1.
+            # A truly nonzero residual much smaller than minsub.
+            # Even when the final result rounds to zero, it must not
+            # be classified as a zero mean, and negative zero survives.
+            g[0,2,0] = tiny
+            m[0,2,1,0] = tiny
+            # Nonzero unscaled means; negative stored zero scale
+            # removes them only in the scaled case, not the fusion.
+            g[0,3,0] = 2.**100
+            m[0,3,0,0] = 2.**-100
+            m[0,3,1,0] = -2.**-100
+            g[0,4,0] = -tiny
+            m[0,4,2,0] = 2.**100
+            # Fusion independently cancels a direct product, survives
+            # zero scale, and produces a genuine negative rounded zero.
+            fg[0,0,0,0] = -1.
+            fg[0,0,3,1] = 1.
+            fg[0,0,4,2] = -tiny
+            fg[0,3,1,3] = 7.
+            fg[0,4,0,0] = -tiny
+            c = torch.full((1,5,1,9),.5,device=device)
+            count = torch.tensor([[3.,7.,2.**40,16777220.,1.]],device=device)
+            scale = torch.tensor([[1.,-2.**100,tiny,-0.,-1.]],device=device)
+            selected = torch.ones(shape,dtype=torch.bool,device=device)
+            selected[...,8] = False
+            selected[0,1,3,::2] = False
+            selected[0,4,4] = False
+            ordinary = torch.full_like(m,-0.)
+            ordinary[0,4,4] = 17.
+            pp,qq,mm,gg,ff,cc,nn,ss,sel = [
+                v.cpu().tolist()[0] for v in (p,q,m,g,fg,c,count,scale,selected)]
+            initial = ordinary.contiguous().view(torch.int32).cpu().tolist()[0]
+            for scaled in (False,True):
+                for fusion in (False,True):
+                    with self.subTest(device=device,scaled=scaled,fusion=fusion):
+                        with patch.object(sc,"_WEIGHTED_REPAIR_ITEMS",33), patch.object(
+                                sc,"_divide_fp32_radix_magnitude",
+                                wraps=sc._divide_fp32_radix_magnitude) as divide:
+                            actual = sc._cross_pool_feature_values(
+                                p,q,m,g,count,selected,ordinary,
+                                fusion_g=fg if fusion else None,
+                                fusion_coeff=c if fusion else None,
+                                row_scale=scale if scaled else None)
+                        bits = actual.contiguous().view(torch.int32).cpu().tolist()[0]
+                        expected_divisions = 0
+                        for row in range(5):
+                            pr = list(map(F,pp[row]))
+                            up = list(map(F,gg[row]))
+                            dots = [sum((F(v)*u for v,u in zip(key,up)),Fraction())
+                                    for key in mm[row]]
+                            mass = sum(pr)
+                            moment = sum(a*d for a,d in zip(pr,dots))
+                            factor = F(ss[row]) if scaled else Fraction(1)
+                            for k in range(5):
+                                mean = factor*pr[k]*(mass*dots[k]-moment)/F(nn[row])
+                                expected_divisions += int(bool(mean) and any(sel[row][k]))
+                                for t in range(9):
+                                    if not sel[row][k][t]:
+                                        expected = initial[row][k][t]
+                                    else:
+                                        value = mean+factor*F(qq[row][k])*up[t]
+                                        if fusion:
+                                            value += F(ff[row][k][t])*F(cc[row][0][t])
+                                        expected = _rational_reference_bits(value)
+                                    self.assertEqual(bits[row][k][t],expected,(row,k,t))
+                        self.assertEqual(expected_divisions,5 if scaled else 8)
+                        self.assertEqual(sum(call.args[0].shape[0]
+                                             for call in divide.call_args_list),
+                                         expected_divisions)
+                        self.assertEqual(bits[2][0][0],-(1<<31))
+
+    def test_cross_pool_feature_vjp_zero_mean_real_geometry_ema(self):
+        """EC-263: real dense/sparse private pools with exact cancellation."""
+        import rgformer._softmax_contraction as sc
+
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            modes = [False] + ([True] if device=="cpu" or torch.cuda.is_bf16_supported() else [])
+            for shared in (False,True):
+                for sparse in (False,True):
+                    bias = [2.,2.,-128.,-128.] if sparse else [2.,2.,2.,2.]
+                    xval = [1.,1.,-128.,-128.] if sparse else [1.]*4
+                    module = self._zero_depth_ema(
+                        8,2,shared,1.,torch.tensor(bias)).to(device).eval()
+                    with torch.no_grad():
+                        module.gate_bias.fill_(-3.)
+                    mask = torch.ones((2,67),dtype=torch.bool,device=device)
+                    mask[0,[1,65]] = False
+                    mask[1] = False
+                    x = torch.full((2,67,8),float("nan"),device=device)
+                    x[mask] = torch.tensor(xval*2,device=device)
+                    x.requires_grad_()
+                    g = torch.zeros_like(x)
+                    active = torch.zeros((65,8),device=device)
+                    active[:64:2] = 2.**100
+                    active[1:64:2] = -2.**100
+                    g[mask] = active
+                    args = tuple(layer.last.bias for layer in module.pointwise)+(
+                        x,module.gate_scale,module.gate_bias)
+                    for amp in modes:
+                        with self.subTest(device=device,shared=shared,sparse=sparse,bf16=amp):
+                            calls = []
+                            recover = sc._cross_pool_feature_values
+                            def track(*args,**kwargs):
+                                with patch.object(sc,"_divide_fp32_radix_magnitude",
+                                                  wraps=sc._divide_fp32_radix_magnitude) as divide:
+                                    result = recover(*args,**kwargs)
+                                calls.append((int(args[5].any(-1).sum()),
+                                              sum(c.args[0].shape[0] for c in divide.call_args_list)))
+                                return result
+                            with patch.object(sc,"_cross_pool_feature_values",side_effect=track):
+                                with torch.autocast(device,dtype=torch.bfloat16,enabled=amp,
+                                                    cache_enabled=False):
+                                    y = module(x,mask,None,message_chunk=1)
+                                grads = torch.autograd.grad(y,args,g.to(y.dtype))
+                            self.assertTrue(calls)
+                            self.assertTrue(all(keys>0 and divided==0 for keys,divided in calls))
+                            target = [1.5,1.5,-128.,-128.] if sparse else [1.5]*4
+                            # In the dense case score=.25*(1+2)*4=3,
+                            # as in the sparse case, so the gate is .5.
+                            torch.testing.assert_close(
+                                y[mask].float(),torch.tensor(target*2,device=device).expand(65,8),
+                                rtol=0.,atol=0.)
+                            dx = [.25,.25,.5,.5] if sparse else [.25]*4
+                            torch.testing.assert_close(grads[-3],g*torch.tensor(dx*2,device=device),
+                                                       rtol=0.,atol=0.)
+                            for grad in grads[:-3]+grads[-2:]:
+                                torch.testing.assert_close(grad,torch.zeros_like(grad),rtol=0.,atol=0.)
+                            self.assertTrue((y[~mask]==0.).all())
+
     def test_cross_pool_feature_vjp_mean_quotient_reuse(self):
         """EC-261: selected keys share exact quotients across token chunks."""
         from fractions import Fraction
@@ -3047,10 +3209,26 @@ class TestGeometryEMA(unittest.TestCase):
             # below are independent rational arithmetic, not the old kernel.
             pp,qq,mm,gg,ff,cc,nn,ss,sel = [v.cpu().tolist() for v in
                 (p,q,m,g,fg,c,count,scale,candidates)]
-            expected_keys = int(candidates.any(-1).sum())
+            # EC-263 retains the EC-261 one-division-per-key guarantee
+            # for nonzero exact means only. Derive the expected bank size
+            # from the same independent rational model as the value oracle.
+            live_means = []
+            for b in range(shape[0]):
+                for j in range(shape[1]):
+                    prob = list(map(F,pp[b][j]))
+                    upstream = list(map(F,gg[b][j]))
+                    dots = [sum((F(v)*u for v,u in zip(row,upstream)),Fraction())
+                            for row in mm[b][j]]
+                    mass = sum(prob)
+                    moment = sum(pr*d for pr,d in zip(prob,dots))
+                    live_means.extend((b,j,k) for k in range(shape[2])
+                                      if any(sel[b][j][k])
+                                      and prob[k]*(mass*dots[k]-moment))
             for fusion,scaled in ((False,False),(True,False),
                                   (False,True),(True,True)):
                 with self.subTest(device=device,fusion=fusion,scaled=scaled):
+                    expected_keys = sum(not scaled or ss[b][j] != 0.
+                                        for b,j,k in live_means)
                     # Force multiple token blocks in the production helper
                     # without needing a huge artificial network capacity.
                     with patch.object(sc,"_WEIGHTED_REPAIR_ITEMS",512), patch.object(
@@ -3094,6 +3272,9 @@ class TestGeometryEMA(unittest.TestCase):
     def test_cross_pool_feature_vjp_quotient_real_geometry_ema(self):
         """EC-261: actual long shared/independent gate recovers all lanes."""
         import rgformer._softmax_contraction as sc
+        from fractions import Fraction
+
+        F = Fraction.from_float
 
         for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
             for shared in (False,True):
@@ -3120,7 +3301,30 @@ class TestGeometryEMA(unittest.TestCase):
                     with patch.object(sc,"_divide_fp32_radix_magnitude",
                                       wraps=sc._divide_fp32_radix_magnitude) as divide:
                         value = recover(*args,**kwargs)
-                    calls.append((int(candidates.sum()),int(candidates.any(-1).sum()),
+                    # A selected key can have an exact zero mean (EC-263).
+                    # Keep the EC-261 work-count assertion against the
+                    # independent exact stored-factor formula, not a
+                    # rounded logit or the recovery's own selection mask.
+                    p = args[0].detach().flatten(0,-2).cpu().tolist()
+                    m = args[2].detach().flatten(0,-3).cpu().tolist()
+                    g = args[3].detach().flatten(0,-2).cpu().tolist()
+                    selected = candidates.any(-1).reshape(-1,candidates.shape[-2]).cpu().tolist()
+                    scale = kwargs.get("row_scale")
+                    scales = ([1.]*len(p) if scale is None else
+                              scale.detach().reshape(-1).cpu().tolist())
+                    expected = 0
+                    for probs, messages, upstream, keys, factor in zip(p,m,g,selected,scales):
+                        if not factor or not any(keys):
+                            continue
+                        probs = list(map(F,probs))
+                        upstream = list(map(F,upstream))
+                        dots = [sum((F(v)*u for v,u in zip(key,upstream)),Fraction())
+                                for key in messages]
+                        mass = sum(probs)
+                        moment = sum(a*d for a,d in zip(probs,dots))
+                        expected += sum(bool(chosen and a*(mass*d-moment))
+                                        for chosen,a,d in zip(keys,probs,dots))
+                    calls.append((int(candidates.sum()),expected,
                                   sum(call.args[0].shape[0] for call in divide.call_args_list)))
                     return value
 

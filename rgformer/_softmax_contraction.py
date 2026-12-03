@@ -731,7 +731,9 @@ def _cross_pool_feature_values(p, other_p, messages, g, count, candidates, ordin
     The unscaled logit term has four factors (2**-596 units). With s
     it has five (2**-745). The private mean is token-constant: divide its
     signed integer numerator by the stored count significand once per
-    selected key (EC-261), retaining its floor and fractional remainder.
+    selected key with a nonzero exact mean (EC-261/263), retaining its
+    floor and fractional remainder. Strict zero means use the direct
+    product unit without a quotient, including in mixed key blocks.
     In the quotient's binary unit, the direct and fusion products are
     exact integers; add them before the sole final nearest-even rounding.
     Each row uses its own actual stored count exponent, including counts
@@ -752,38 +754,49 @@ def _cross_pool_feature_values(p, other_p, messages, g, count, candidates, ordin
         if not key_row.numel():
             continue
         chosen = key_row * n + key_id
-        magnitude, negative = _radix_magnitude(residual[chosen])
-        prob = _fp32_word_integer(
-            q[chosen].contiguous().view(torch.int32).to(torch.int64))[:, :6]
-        logit = _unsigned_radix_product(prob, magnitude)
-        unit_exponent = -596
+        # EC-263: a selected feature may need direct/fusion recovery
+        # even though its private mean is exactly zero. Check stored
+        # zero factors first, then the *canonical integer* residual.
+        # Never classify a nonzero residual by its rounded FP32 value.
+        potential = _stored_fp32_nonzero(q[chosen])
         if row_scale is not None:
             scale_word = row_scale[ix].contiguous().view(torch.int32).to(torch.int64)
             scale_int = _fp32_word_integer(scale_word)
             scale_neg = scale_word < 0
-            logit = _unsigned_radix_product(logit, scale_int[key_row])
-            negative = negative ^ scale_neg[key_row]
-            unit_exponent = -745
-        logit = torch.where(negative[:, None], -logit, logit)
-        # The 35-limb bank fits four finite factors and both int64 axes;
-        # with one further full-range FP32 scale, 45 limbs suffice.
-        # Store the exact signed floor, not a rounded mean. For negative
-        # nonintegral values the floor is one below truncation. The
-        # positive fractional remainder survives addition of any integer
-        # term, even when the final sum crosses zero.
-        magnitude, negative = _radix_magnitude(logit)
-        quotient, remainder, exponent = _divide_fp32_radix_magnitude(
-            magnitude, count[ix][key_row])
-        mean_fractional = remainder != 0
-        mean_floor = torch.where(negative[:, None], -quotient, quotient)
-        mean_floor[:, 0].sub_((negative & mean_fractional).to(torch.int64))
-        quotient_unit = unit_exponent + 150 - exponent
-        # Map original row/key identities to compact selected-key banks.
-        # Nonselected keys still contributed to the full P/W moments
-        # above, but never build a private mean quotient or receive a
-        # repaired value. Every selected lane has a corresponding slot.
-        key_slot = torch.full((r, n), -1, dtype=torch.int64, device=p.device)
-        key_slot[key_row, key_id] = torch.arange(chosen.numel(), device=p.device)
+            potential &= (scale_word[key_row] & 0x7fffffff) != 0
+        live = potential.nonzero(as_tuple=True)[0]
+        if live.numel():
+            magnitude, negative = _radix_magnitude(residual[chosen[live]])
+            nonzero = magnitude.ne(0).any(-1).nonzero(as_tuple=True)[0]
+            live = live[nonzero]
+            magnitude, negative = magnitude[nonzero], negative[nonzero]
+        mean_count = live.numel()
+        if mean_count:
+            mean_rows, mean_keys = key_row[live], key_id[live]
+            prob = _fp32_word_integer(
+                q[chosen[live]].contiguous().view(torch.int32).to(torch.int64))[:, :6]
+            logit = _unsigned_radix_product(prob, magnitude)
+            unit_exponent = -596
+            if row_scale is not None:
+                logit = _unsigned_radix_product(logit, scale_int[mean_rows])
+                negative = negative ^ scale_neg[mean_rows]
+                unit_exponent = -745
+            logit = torch.where(negative[:, None], -logit, logit)
+            # The 35/45-limb bank fits four/five finite factors and
+            # int64-sized axes. Retain exact signed floor and remainder
+            # until addition of the direct/fusion integer products.
+            magnitude, negative = _radix_magnitude(logit)
+            quotient, remainder, exponent = _divide_fp32_radix_magnitude(
+                magnitude, count[ix][mean_rows])
+            mean_fractional = remainder != 0
+            mean_floor = torch.where(negative[:, None], -quotient, quotient)
+            mean_floor[:, 0].sub_((negative & mean_fractional).to(torch.int64))
+            quotient_unit = unit_exponent + 150 - exponent
+            # Original row/key identities; -1 denotes a strictly zero
+            # mean, not an unselected token. Only candidates are written.
+            key_slot = torch.full((r, n), -1, dtype=torch.int64, device=p.device)
+            key_slot[mean_rows, mean_keys] = torch.arange(mean_count, device=p.device)
+        mixed = mean_count != chosen.numel()
         direct_unit = -447 if row_scale is not None else -298
         token_chunk = max(1, _WEIGHTED_REPAIR_ITEMS // (r*n))
         for t in range(0, tokens, token_chunk):
@@ -822,9 +835,27 @@ def _cross_pool_feature_values(p, other_p, messages, g, count, candidates, ordin
                         fm, fn = _radix_magnitude(fusion)
                         fs = torch.where(fn[:, None], -fm, fm)
                         direct[:, 4:4+fs.shape[-1]].add_(fs << 29)
+                write_at = key_at + (token+t,)
+                # A zero mean needs no division or exponent alignment.
+                # Round the full signed direct/fusion sum once in its
+                # native binary unit, preserving even negative tiny values.
+                if not mean_count:
+                    result[write_at] = _round_fp32_radix(direct, direct_unit)
+                    continue
+                slot = key_slot[row, key]
+                if mixed:
+                    zero = (slot < 0).nonzero(as_tuple=True)[0]
+                    if zero.numel():
+                        result[tuple(v[zero] for v in write_at)] = _round_fp32_radix(
+                            direct[zero], direct_unit)
+                    live_lanes = (slot >= 0).nonzero(as_tuple=True)[0]
+                    if not live_lanes.numel():
+                        continue
+                    direct = direct[live_lanes]
+                    slot = slot[live_lanes]
+                    write_at = tuple(v[live_lanes] for v in write_at)
                 direct_mag, direct_neg = _radix_magnitude(direct)
                 signed = torch.where(direct_neg[:, None], -direct_mag, direct_mag)
-                slot = key_slot[row, key]
                 numerator = mean_floor[slot]
                 unit = quotient_unit[slot]
                 # Align each lane to its own quotient unit. Positive
@@ -841,7 +872,7 @@ def _cross_pool_feature_values(p, other_p, messages, g, count, candidates, ordin
                     1, position, signed << (shift % 30)[:, None])
                 values = _round_fp32_radix_floor(
                     numerator, unit, mean_fractional[slot])
-                result[key_at + (token+t,)] = values
+                result[write_at] = values
     return result
 
 
