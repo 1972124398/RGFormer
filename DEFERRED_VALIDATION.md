@@ -1,10 +1,10 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.235 / EC-235。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.236 / EC-236。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-本轮新增 EC-235 CGC 正常数 Softmax 方向的消息近抵消联合恢复专项，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
+本轮新增 EC-236 CGC 正常数 Softmax 方向的消息次正规与上溢舍入边界恢复专项，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -1696,3 +1696,14 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，OMP/MKL/OpenBLAS 线程2，CUDA 不
 - `tests.geometry_convolution.TestConvolutions.test_cgc_normal_weight_direction_real_grouped_cancellation`
 
 最终集中验证新增两项入口（CUDA 可用时进入设备分支，BF16 需设备支持）。重点记录正常 dp 的半 ULP、消息/直接方向相消残差、三键和弱几何项、真 Inf、无效通道/单概率支撑、普通强方向、跨键/通道块、分组双尺度实时缓存与原 VJP；评估真实数据的逐通道候选比例、峰值筛选和44-limb 工作区资源、设备同步、默认容量与长序列吞吐/显存。CPU 证据不能替代实机验收。
+
+## EC-236 · CGC 正常数 Softmax 方向的消息次正规与上溢舍入边界恢复
+
+本轮自主选择首个正常数 binade 及最大有限值以下64 ULP 的输出范围保护，而非全域精确重算；这与 2**-18 近抵消风险尺度均为工程候选，不是误差上界或所有正常输出正确舍入承诺。零概率键的非零消息仍可保守扩大候选，精确零/共同方向仍可保守选中；位幅值归约可能增加整块 int32 临时量、候选比例和整数恢复成本，不宣称加速。恢复域是实际存储有限 FP32 坐标、方向、偏置方向、概率、消息及消息方向，不复算超越概率，不恢复上游已丢失位，不修复后续尺度融合或输出投影的 BF16/FTZ、超范围中间量或任意整网方向，不承诺极端 mixed/high-order AD、torch.func/vmap、嵌套 level。既有分块不是总显存上限。目标 Windows/Python3.11/CUDA FP32/BF16、FTZ、整数归约、真实候选比例/资源、正式默认容量/长序列吞吐及显存、真实数据学习与正常 EOS、真实 TensorBoard、第三方 PLY、完整 P5、未重跑全量 test_core/CLI/监督模块仍集中待验。EC-01 至 EC-235 全部有效历史待验及 P0–P5 原状态保持。
+
+统一验证入口：
+
+- `tests.geometry_convolution.TestConvolutions.test_cgc_normal_weight_direction_message_range_boundaries`
+- `tests.geometry_convolution.TestConvolutions.test_cgc_normal_weight_direction_real_grouped_range_boundary`
+
+目标设备重点记录实际存储字、次正规/FTZ、中点两侧、第一正常 binade、最大有限值和溢出中点、联合直接项有限恢复、真实分组 FP32/BF16 聚合与原 VJP；分开观察聚合之后的 BF16/FTZ 丢位。实测候选比例、int32 峰值临时量、44-limb 工作区、设备同步、默认容量与长序列吞吐/显存。CPU 证据不能替代实机验收。

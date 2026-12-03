@@ -1507,27 +1507,35 @@ def _cgc_normal_message_direction_risk(p, dp, messages, dmessages, ordinary,
                                        supported):
     """Per-channel risk of losing a normal weight JVP's low word.
 
-    A normal FP32 dp can still have a rounded-off tail. Contraction with
-    messages, especially cancellation against the direct message JVP,
-    can magnify that tail relative to the final output. Use separate
-    maxima as a conservative scale rather than allocating a full dp*m
-    or p*dm product bank. Zero-probability message magnitudes can enlarge
-    the bound, but cannot enter the exact contraction.
+    Contraction can expose the rounded-off tail by cancellation, by
+    rounding a tiny final product, or by crossing the overflow midpoint.
+    The relative cancellation threshold alone can underflow, and a
+    result near FP32 max need not be small relative to its factors.
+    Use stored magnitude words for the absolute range guards, including
+    subnormal messages on FTZ devices. These guards are candidates,
+    not a full-domain error bound.
     """
     dp_peak = dp.abs().masked_fill(~supported, 0.).amax(-1, keepdim=True)
-    m_peak = torch.maximum(messages.amax(-2), -messages.amin(-2))
-    competition_peak = dp_peak * m_peak
-    peak = competition_peak
+    # FP32 nonnegative magnitude words have the same ordering as
+    # their finite values. This also avoids losing subnormal activity
+    # in a floating-point max/min reduction.
+    m_peak_word = (messages.resolve_neg().view(torch.int32)
+                   & 0x7fffffff).amax(-2)
+    m_peak = m_peak_word.view(torch.float32)
+    peak = dp_peak * m_peak
     if dmessages is not None:
         p_peak = p.abs().amax(-1, keepdim=True)
         dm_peak = torch.maximum(dmessages.amax(-2), -dmessages.amin(-2))
         peak = torch.maximum(peak, p_peak * dm_peak)
-    # An overflowing magnitude bound is conservatively selected. A bound
-    # that underflows to zero still selects a zero output with nonzero
-    # stored factors. Genuine nonfinite sources are excluded by the caller.
-    return (_stored_fp32_nonzero(m_peak)
-            & ((ordinary.abs() <= peak * _CGC_MESSAGE_DIRECTION_RISK)
-               | ~torch.isfinite(ordinary)))
+    magnitude_word = ordinary.resolve_neg().view(torch.int32) & 0x7fffffff
+    # Include the normal/subnormal transition (the first normal binade)
+    # and a relative guard of 64 ULPs below the maximum finite word.
+    # The latter uses the same approximate scale as 2**-18 at FP32 max.
+    # Nonfinite ordinary results remain candidates as before.
+    edge = ((magnitude_word < 0x01000000)
+            | (magnitude_word >= 0x7f7fffbf))
+    return ((m_peak_word != 0)
+            & (edge | (ordinary.abs() <= peak * _CGC_MESSAGE_DIRECTION_RISK)))
 
 
 def _cgc_weighted_messages(bias, squared_distance, relative, messages):
@@ -1537,9 +1545,9 @@ def _cgc_weighted_messages(bias, squared_distance, relative, messages):
     the weighted message sum. Conversely, a zero/subnormal stored weight
     JVP can hide a nonzero product with a large message (or lose the low
     word needed for a joint message direction). Even finite normal weight
-    directions can lose a tail exposed by near-cancellation in the final
-    message channel. Re-read the live score factors in these cases and
-    round only after the full contraction.
+    directions can lose a tail exposed by near-cancellation or a final
+    message range boundary. Re-read the live score factors in these
+    cases and round only after the full contraction.
     """
     with fp32(bias):
         ad = torch.autograd.forward_ad

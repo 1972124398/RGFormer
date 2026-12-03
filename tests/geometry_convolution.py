@@ -5047,6 +5047,184 @@ class TestConvolutions(unittest.TestCase):
                                 torch.testing.assert_close(a,z,rtol=0,atol=0)
                                 self.assertTrue(torch.isfinite(a).all())
 
+    def test_cgc_normal_weight_direction_message_range_boundaries(self):
+        """EC-236: a normal dp's tail can cross either FP32 range boundary."""
+        from torch.autograd import forward_ad as ad
+        from rgformer.geometry import _spatial_squared_norm
+        from rgformer.convolution import (_cgc_geometry_softmax_weights,
+                                          _cgc_weighted_messages)
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            with self.subTest(device=device):
+                unit, tiny = 2.**-149, 2.**-126
+                limit = torch.finfo(torch.float32).max
+                r = torch.zeros(1,7,3,3,device=device)
+                b = torch.zeros(1,2,7,3,device=device)
+                b[...,1] = -200.
+                db = torch.zeros_like(b)
+                m = torch.zeros(1,2,7,3,17,device=device)
+                dm = torch.zeros_like(m)
+                # The first two cases use entirely NORMAL nonzero factors;
+                # the third reads a stored subnormal message, not a
+                # subnormal dp. The fourth straddles the first normal word.
+                cases = ((2.**-22,2.**-47,3*tiny,0.),
+                         (2.**-22,-2.**-46,5*tiny,0.),
+                         (1.,2.**-25,6*unit,0.),
+                         (2.,2.**-24,(2**24-1)*unit,0.),
+                         (2.,-2.**-23,limit,-limit))
+                for g,sign in enumerate((1.,-1.)):
+                    for q,(d0,d1,m0,m1) in enumerate(cases):
+                        db[0,g,q,0],db[0,g,q,2] = sign*d0,sign*d1
+                        for c in (0,1,2,16):
+                            flip = -1. if c == 1 else 1.
+                            m[0,g,q,0,c],m[0,g,q,2,c] = flip*m0,flip*m1
+                    # The exact upper contraction is beyond the overflow
+                    # midpoint, but including this direct term returns it
+                    # to max finite. Round the full expression only once.
+                    dm[0,g,4,0,2] = dm[0,g,4,2,2] = -sign*2.**104
+                    # An independent channel with a genuine nonfinite
+                    # source is never reinterpreted by the integer repair.
+                    m[0,g,4,0,3] = limit
+                    dm[0,g,4,0,3] = float("inf")
+                    # Strong ordinary direction, then nonfinite score source.
+                    db[0,g,5,0] = sign
+                    db[0,g,6,0] = float("inf")
+                    m[0,g,5:7,0,0] = 1.
+                m,dm = [a.transpose(-1,-2).contiguous().transpose(-1,-2)
+                        for a in (m,dm)]
+                for grad_mode in (True,False):
+                    with torch.set_grad_enabled(grad_mode):
+                        B0 = b.detach().requires_grad_(grad_mode)
+                        M0 = m.detach().requires_grad_(grad_mode)
+                        d = _spatial_squared_norm(r)
+                        plain = _weighted_message_sum(
+                            _cgc_geometry_softmax_weights(B0,d,r),M0)
+                        with ad.dual_level():
+                            B,M = ad.make_dual(B0,db),ad.make_dual(M0,dm)
+                            w = _cgc_geometry_softmax_weights(B,d,r)
+                            p,dp = ad.unpack_dual(w)
+                            _,old = ad.unpack_dual(_weighted_message_sum(w,M))
+                            primal,actual = ad.unpack_dual(
+                                _cgc_weighted_messages(B,d,r,M))
+                            torch.testing.assert_close(primal,plain,rtol=0,atol=0)
+                            for g in range(2):
+                                for q in range(5):
+                                    prob = list(map(Fraction.from_float,p[0,g,q].tolist()))
+                                    direction = list(map(Fraction.from_float,db[0,g,q].tolist()))
+                                    mass = sum(prob)
+                                    dot = sum(a*z for a,z in zip(prob,direction))
+                                    dw = [a*(mass*z-dot) for a,z in zip(prob,direction)]
+                                    active = dp[0,g,q,p[0,g,q]!=0].abs()
+                                    self.assertTrue(torch.isfinite(active).all())
+                                    self.assertTrue((active>=tiny).all())
+                                    for c in (0,1,2,16):
+                                        msg = list(map(Fraction.from_float,m[0,g,q,:,c].tolist()))
+                                        dmsg = list(map(Fraction.from_float,dm[0,g,q,:,c].tolist()))
+                                        expected = (sum(a*z for a,z in zip(dw,msg))
+                                                    +sum(a*z for a,z in zip(prob,dmsg)))
+                                        bits = _product_reference_bits(expected,-745)
+                                        self.assertEqual(actual[0,g,q,c].detach().cpu().view(torch.int32).item(),
+                                                         bits,(g,q,c))
+                            # Explicit CPU counterexamples from the old
+                            # probability-to-message boundary.
+                            if device=="cpu":
+                                self.assertEqual(old[0,0,0,0].view(torch.int32).item(),2)
+                                self.assertEqual(old[0,0,1,0].view(torch.int32).item(),2)
+                                self.assertEqual(old[0,0,2,0].view(torch.int32).item(),2)
+                                self.assertEqual(old[0,0,3,0].view(torch.int32).item(),0x00800000)
+                                self.assertEqual(old[0,0,4,0].view(torch.int32).item(),0x7f7fffff)
+                                self.assertEqual(old[0,0,4,2].view(torch.int32).item(),0x7f7ffffe)
+                            torch.testing.assert_close(actual[:,:,4,3],old[:,:,4,3],
+                                                       rtol=0,atol=0,equal_nan=True)
+                            torch.testing.assert_close(actual[:,:,5:],old[:,:,5:],
+                                                       rtol=0,atol=0,equal_nan=True)
+                        if grad_mode:
+                            upstream = torch.zeros_like(primal)
+                            upstream[0,0,5,0] = .5
+                            got = torch.autograd.grad(primal,(B0,M0),upstream)
+                            want = torch.autograd.grad(plain,(B0,M0),upstream)
+                            for a,z in zip(got,want):
+                                torch.testing.assert_close(a,z,rtol=0,atol=0,equal_nan=True)
+
+    def test_cgc_normal_weight_direction_real_grouped_range_boundary(self):
+        """EC-236: the tiny contracted direction reaches a live CGC scale."""
+        from torch.autograd import forward_ad as ad
+        from rgformer.neighborhood import _LayerContinuousGeometry
+        from rgformer.convolution import (_cgc_geometry_softmax_weights,
+                                          _cgc_weighted_messages)
+        cfg = gc_config(bottleneck_dim=2,kernel_hidden_dims=[],
+                        position_hidden_dims=[],scale_gate_hidden_dims=[],
+                        activation="identity",dropout=0.)
+        tiny = 2.**-126
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            model = ContinuousGeometryConvolution(2,2,[1.],cfg,[]).to(device).eval()
+            with torch.no_grad():
+                for param in model.parameters():
+                    param.zero_()
+                model.source.weight.copy_(torch.eye(2,device=device))
+                scale = model.scales[0]
+                scale.kernel.last.bias[1] = 64.  # tanh is exactly 1 in both modes
+                # Select the two nonself neighbors with equal probability.
+                # The score direction is carried by the independent first
+                # feature channel; the second carries only the message.
+                scale.weight.mlp.first.weight[0,0] = 128.
+                scale.weight.mlp.first.weight[0,2] = 128.
+                model.out.weight[1,3] = 2.**100
+            x0 = torch.tensor([[[[0.,0.],[1.,3*tiny],[1.,0.]],
+                                [[0.,0.],[1.,3*tiny],[1.,0.]]]],device=device)
+            dx = torch.zeros_like(x0)
+            dx[0,0,1,0],dx[0,0,2,0] = 2.**-29,2.**-54
+            dx[0,1] = -dx[0,0]
+            u0 = torch.tensor([[[0.,0.,0.],[.125,0.,0.],[-.125,0.,0.]]],device=device)
+            modes = [False,True] if device=="cpu" or torch.cuda.is_bf16_supported() else [False]
+            for amp in modes:
+                for chunk in (1,3):
+                    with self.subTest(device=device,bf16=amp,chunk=chunk):
+                        x,u = x0.clone().requires_grad_(),u0.clone().requires_grad_()
+                        with torch.autocast(device,dtype=torch.bfloat16,enabled=amp):
+                            plain = model(x,ContinuousGeometry(u),message_chunk=chunk)
+                            with ad.dual_level():
+                                X = ad.make_dual(x,dx)
+                                geom = _LayerContinuousGeometry(u,model.kernel_scales,
+                                                               chunk,reuse=True)
+                                seen = []
+                                def observe(b,d,r,m):
+                                    result = _cgc_weighted_messages(b,d,r,m)
+                                    seen.append(ad.unpack_dual(result).tangent.detach().clone())
+                                    return result
+                                with patch("rgformer.convolution._cgc_weighted_messages",
+                                           side_effect=observe):
+                                    primal,tangent = ad.unpack_dual(
+                                        model(X,geom,message_chunk=chunk))
+                                    repeated = ad.unpack_dual(model(X,geom,message_chunk=chunk)).tangent
+                                torch.testing.assert_close(primal,plain,rtol=0,atol=0)
+                                torch.testing.assert_close(repeated,tangent,rtol=0,atol=0)
+                                # Read the actual production FP32 scale
+                                # result before the next BF16/FTZ boundary.
+                                bits = seen[0][0,:,0,1].cpu().view(torch.int32)
+                                self.assertEqual(bits.tolist(),[1,-2147483647])
+                                self.assertEqual(seen[len(seen)//2][0,:,0,1].cpu()
+                                                 .view(torch.int32).tolist(),bits.tolist())
+                                if device=="cpu" and not amp:
+                                    expected = torch.tensor([2.**-49,-2.**-49],device=device)
+                                    torch.testing.assert_close(tangent[0,:,0,1],expected,
+                                                               rtol=0,atol=0)
+                                    with patch("rgformer.convolution._cgc_weighted_messages",
+                                         side_effect=lambda b,d,r,m:_weighted_message_sum(
+                                             _cgc_geometry_softmax_weights(b,d,r),m)):
+                                        old = ad.unpack_dual(model(X,geom,message_chunk=chunk)).tangent
+                                    torch.testing.assert_close(old[0,:,0,1],2*expected,rtol=0,atol=0)
+                                geom.release_scale_geometry()
+                            inputs = (x,u,scale.weight.mlp.first.weight)
+                            # Scale the upstream so the large output weight
+                            # does not make the ordinary VJP a range test.
+                            g = torch.zeros_like(primal)
+                            g[0,0,0,1] = 2.**-100
+                            got = torch.autograd.grad(primal,inputs,g)
+                            want = torch.autograd.grad(plain,inputs,g)
+                            for a,z in zip(got,want):
+                                torch.testing.assert_close(a,z,rtol=0,atol=0)
+                                self.assertTrue(torch.isfinite(a).all())
+
     def test_cgc_normal_weight_direction_exact_message_cancellation(self):
         """EC-235: normal exposed dp still loses a weak contracted direction."""
         from torch.autograd import forward_ad as ad
