@@ -1,12 +1,12 @@
-# RGFormer 施工续接约定 · v4.1.266 / EC-266
+# RGFormer 施工续接约定 · v4.1.267 / EC-267
 
-当前基线：v4.1.266 / EC-266；输入 v4.1.265 / `1bc2ffd9c84c6b8642b295497c124052ed845e93`；下一次有效生产修复为 EC-267。
+当前基线：v4.1.267 / EC-267；输入 v4.1.266 / `6c238ab17e451dca40ef8e51d9b3f4b0db2cdcda`；下一次有效生产修复为 EC-268。
 
-Geometry EMA 后期门控特征 VJP 非零均值 key 的严格 q 支持分区：依据 DESIGN §3.3 / §8.3，自主选择 EC-265 后仍存在的宽整数零因子计算。对已选中有限源行，G_it=s*p_i*(P*D_i-W)/count+s*q_i*h_t+c_t*g_it，D_i=Σ_t h_t*m_it，P=Σ_i p_i，W=Σ_i p_i*D_i。p 决定私有均值，q 独立决定直接项；原非零均值 key 即使 q 为正负零，也在每个非零 h token 上展开 54-limb h*s 银行并构造 60-limb 直接乘积。在 `_gate_feature_row_values` 完成原精确长除法、带符号 floor 与非零余数后，按 FP32 存储 magnitude word 的 q 支持将每个至多1024-key的商余块分为直接项存在/严格为零两类，原 key、floor、sticky 位同步分区；同质块不额外复制，混合块只保留原总行数并释放临时未分区商余。第二遍仅非零 h 且 q 非零的 lane 构造直接项宽整数乘积，其余仍将完整均值和 fusion 在原商单位联合 RN-even 舍入。复用同一 q 支持为零均值 key 分区；任何存储非零 q（含次正规数）保留，零 h token 保留全均值及 fusion。原1024-lane/128-token限制、两遍 token 收缩、D/P/W、全有效 count、EC-259/260/265 短路、长除法数量与候选范围不变。不改变前向/JVP、解析高阶 AD、门控参数 VJP、未选中位模式、padding、真实非有限隔离、网络结构、训练公式、配置或权重 schema。
+**本轮生产修复：Geometry EMA 后期门控特征 VJP：零上游有效 token 的私有均值复用。** 依据 DESIGN §3.3、§8.3，针对 `_gate_feature_row_values` 的精确恢复路径，按 FP32 存储位识别上游向量严格为零的有效 token（含正负零，不把次正规数误判为零）。复用已有 gate 活跃判定，只对其余有效 token 分块检查；零上游 token 不进入逐 token 的直接项、融合项和宽整数联合舍入，非零私有均值按 key 从原有精确商及余数一次舍入后分块写回。保留全体有效 token 的计数、真实非局部梯度、原始索引、非零上游的完整联合舍入、次正规数及负舍入零；不改变候选筛选、模型结构、训练公式、padding、正常及高阶 AD 路径。
 
-Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，CUDA 不可用，OMP/MKL/OpenBLAS=2。输入 EC-265 的真实双组零深度 Geometry EMA：p=(.5,.5)、q=(0,1)，两个有效 token、另有 padding 与全空 batch，h=(1+2**-26,-1)（独立组另测反号），两 key 均有非零私有均值。实际每例两组 D*p 矩乘积4 lane 不变，h*s*q 直接乘积由8降至4，零 q 因子 lane 由4降至0。共享/独立组、FP32/CPU BF16 四例前向、输入梯度、pointwise bias、gate scale/bias 梯度合并存储字节 SHA256 新旧逐例一致。新增两项专项通过（1.149s）：独立 Fraction/RN-even 位参考覆盖11/1031 key、131/5 token、跨1024-key与128-token块、非连续布局、全支持/全无支持/混合 q、正负零、非零次正规 q/scale/消息、非单位 p 质量、低于 FP32 的非零 h、非零与严格零均值混合、原索引及 padding；真实共享/独立组 FP32/CPU BF16 梯度与工作量断言通过。最终 Geometry EMA 全类与真实两板三步 checkpoint forward AD 同批60项全部通过（21.531s，0失败/错误/跳过，退出0）。宿主无关 spreadsheet runtime startup 及 Torch JIT 弃用警告不影响结果，工程不依赖该运行时。
+**实测：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu：真实双组 Geometry EMA 中，256 个有效 token、1 个非零上游 token、4 个 key/组，宽整数商余舍入 lane 每组 512→4，融合乘积 lane 每组 1024→4，精确均值除法仍为 2 次/组。共享/独立参数 × FP32/CPU BF16 四种组合，实际输出及输入、pointwise bias、gate scale/bias 梯度的字节哈希均与 EC-266 一致。新增两项测试通过；Geometry EMA 全部测试及真实样本 checkpoint forward AD 回归共 62 项通过（17.503 s）。首轮唯一失败是 EC-259 的旧分块次数断言：修正为新分块及实际活跃 token 工作量断言，独立数值参考和原有均值除法断言不变。
 
-本轮只对已选中有限源的非零均值 key 严格零 q 直接项做资源整改，不扩大恢复候选或承诺全域正确舍入。全部私有均值与 fusion 仍计算；混合块新增索引分区及舍入调用，可能增加 CUDA 同步及密集块成本。直接乘积 lane 数减少不等于端到端加速、峰值显存或吞吐改善；目标设备实际收益须实测。Windows/Python3.11/CUDA FP32/BF16、存储次正规/FTZ、混合支持索引及跨块 RN-even（含负舍入零及真正上/下溢）、实际候选/稀疏率、默认容量与长序列资源、真实数据库学习、正常 EOS、真实 TensorBoard、第三方 PLY、完整 P5 继续累计待验。上游已失位、下游 BF16/梯度累积精度、极端高阶 AD 与 torch.func/vmap 原限制不变。未重跑全量 test_core、完整 CLI/训练引擎或非 EMA 完整 Observation/SpatialAttention/Hierarchy；EC-01 至 EC-265 全部原有效待验、历史证据及 P0–P5 状态保留。
+**剩余边界：** 以上为真实构造样本的计算工作量及 CPU 正确性证据，不等同于端到端加速、峰值显存或 CUDA 性能保证。稠密上游场景额外索引检查成本、目标 CUDA/BF16 实测、真实学习数据与 P0–P5 验收继续累计待验；本轮未重跑全量 test_core，不将旧版本历史结果当成本轮结果。
 
 历轮施工证据统一查阅 `CONSTRUCTION_REPORT.md`，全部有效待验查阅 `DEFERRED_VALIDATION.md`，验收状态查阅 `CONSTRUCTION_CHECKLIST.md`。整理前入口文档原文保留在 Git 提交 `d2f9f55563fb46d408998572d47e1f47bae85836`（例如 `git show d2f9f55563fb46d408998572d47e1f47bae85836:AGENTS.md`），不在现行入口反复复制历史记录。
 
@@ -18,7 +18,7 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，CUDA 不可用，OMP/MKL/OpenBLAS=2
 - `AUDIT.md`（原规范消歧内容与剩余风险）
 - `PROJECT_STATUS.md`（现行实现与接口契约）
 - `FINAL_PACKAGE_CHECK.txt`（最近交付核验及本次恢复基线实测）
-- `CONSTRUCTION_REPORT.md`（关键历史实测、EC-266 生产证据；按问题定位历史 EC）
+- `CONSTRUCTION_REPORT.md`（关键历史实测、EC-267 生产证据；按问题定位历史 EC）
 - `DEFERRED_VALIDATION.md`（全部现行待验及专项入口）
 
 以规范为准，正文与默认 YAML 联合解释。对于规范明确的行为，按原公式、参数归属、层顺序、缓存语义和精度实现；不凭经验替换。测试可使用固定的小容量网络和测试替身，但正式实现只有一套后端。
@@ -46,7 +46,7 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，CUDA 不可用，OMP/MKL/OpenBLAS=2
 
 ## 恢复施工与交付入口
 
-下一次实际生产修复从 **EC-267** 接续；真实修复优先级以实测失败、规范偏差、核心训练/生成链路可靠性和实际资源问题为依据。EC-266 已记录的剩余边界是可核查候选，不预设必须沿数值边界无限扩展；只有复现具有生产意义的问题才进入正式施工。最新实际回归见 FINAL_PACKAGE_CHECK.txt。
+下一次实际生产修复从 **EC-268** 接续；真实修复优先级以实测失败、规范偏差、核心训练/生成链路可靠性和实际资源问题为依据。EC-267 已记录的剩余边界是可核查候选，不预设必须沿数值边界无限扩展；只有复现具有生产意义的问题才进入正式施工。最新实际回归见 FINAL_PACKAGE_CHECK.txt。
 
 1. 解压后在工程根目录运行 `python tools/check_package.py`，核对 `VERSION`、`rgformer.__version__`、Git 状态和已有测试证据；执行 `git status --short`、`git rev-parse HEAD` 和 `git fsck --full`。正常开发修改后使用 `--fixtures-only`，交付前重建 SHA256 清单。
 2. 先复现有证据的失败或规范偏差；优先保障真实训练/推理链路、数值与梯度正确性、状态事务、资源可用性及目标设备验证准备。可用环境中实际执行相关回归；涉及共享底层数学或整网语义时安排足够的组合/整网回归。不因环境缺失制造假测试或改小正式模型。

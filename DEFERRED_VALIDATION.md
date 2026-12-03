@@ -1,12 +1,12 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.266 / EC-266。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.267 / EC-267。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-输入 v4.1.243 曾完整执行 CPU `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；历史证据见 FINAL_PACKAGE_CHECK.txt。本版只实际执行直接相关回归，不将输入基线全量证据视为 v4.1.266 重跑。目标设备、真实数据、资源及下方待验要求不据此取消。
+输入 v4.1.243 曾完整执行 CPU `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；历史证据见 FINAL_PACKAGE_CHECK.txt。本版只实际执行直接相关回归，不将输入基线全量证据视为 v4.1.267 重跑。目标设备、真实数据、资源及下方待验要求不据此取消。
 
-最近一次生产整改 EC-266 为 Geometry EMA 后期门控特征 VJP 非零均值 key 的严格 q 支持分区。直接相关 CPU 60 项回归通过；目标设备、真实数据及未重跑全量回归均保持待验。
+最近一次生产整改 EC-267 为 Geometry EMA 后期门控特征 VJP：零上游有效 token 的私有均值复用。直接相关 CPU 62 项回归通过；目标设备、真实数据及未重跑全量回归均保持待验。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -2122,3 +2122,13 @@ EC-254 修复 EC-253 未覆盖的最终下溢舍入断点：正常局部 dlogit 
 - `tests.observation_encoder.TestGeometryEMA.test_gate_feature_vjp_direct_support_real_geometry_ema`
 - `tests.observation_encoder.TestGeometryEMA`
 - `tests.set_supervision.TestRealSampleSupervision.test_checkpoint_forward_ad_real_sample`
+
+## EC-267 · 零上游有效 token 的私有均值复用
+
+依据 DESIGN §3.3、§8.3，针对 `_gate_feature_row_values` 的精确恢复路径，按 FP32 存储位识别上游向量严格为零的有效 token（含正负零，不把次正规数误判为零）。复用已有 gate 活跃判定，只对其余有效 token 分块检查；零上游 token 不进入逐 token 的直接项、融合项和宽整数联合舍入，非零私有均值按 key 从原有精确商及余数一次舍入后分块写回。保留全体有效 token 的计数、真实非局部梯度、原始索引、非零上游的完整联合舍入、次正规数及负舍入零；不改变候选筛选、模型结构、训练公式、padding、正常及高阶 AD 路径。
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu：真实双组 Geometry EMA 中，256 个有效 token、1 个非零上游 token、4 个 key/组，宽整数商余舍入 lane 每组 512→4，融合乘积 lane 每组 1024→4，精确均值除法仍为 2 次/组。共享/独立参数 × FP32/CPU BF16 四种组合，实际输出及输入、pointwise bias、gate scale/bias 梯度的字节哈希均与 EC-266 一致。新增两项测试通过；Geometry EMA 全部测试及真实样本 checkpoint forward AD 回归共 62 项通过（17.503 s）。首轮唯一失败是 EC-259 的旧分块次数断言：修正为新分块及实际活跃 token 工作量断言，独立数值参考和原有均值除法断言不变。
+
+以上为真实构造样本的计算工作量及 CPU 正确性证据，不等同于端到端加速、峰值显存或 CUDA 性能保证。稠密上游场景额外索引检查成本、目标 CUDA/BF16 实测、真实学习数据与 P0–P5 验收继续累计待验；本轮未重跑全量 test_core，不将旧版本历史结果当成本轮结果。
+
+统一验证：目标设备运行 `TestGeometryEMA`（含 `test_gate_feature_vjp_quiet_token_mean_broadcast`、`test_gate_feature_vjp_quiet_tokens_real_geometry_ema`）及真实样本 checkpoint forward AD；复核共享/独立参数、FP32/BF16、跨块、次正规数、负零、padding 和非局部梯度。按真实上游稀疏度比较端到端耗时、显存峰值及稠密路径开销，结合原 P0–P5 完成最终验收。

@@ -4257,6 +4257,189 @@ class TestGeometryEMA(unittest.TestCase):
                     self.assertTrue(torch.equal(grads[-1],torch.ones_like(grads[-1])))
 
 
+
+    def test_gate_feature_vjp_quiet_token_mean_broadcast(self):
+        """EC-267: quiet valid tokens keep the exact private mean, not padding."""
+        from fractions import Fraction
+        import rgformer._softmax_contraction as sc
+        from tests.geometry_convolution import _rational_reference_bits
+
+        F = Fraction.from_float
+        tiny = 2.**-149
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            for width,length,groups in ((7,135,4),(1031,9,1)):
+                with self.subTest(device=device,width=width):
+                    # Real noncontiguous token/channel layout, including
+                    # both sides of the 1024-key and 128-token boundaries.
+                    z = torch.zeros((1,groups,width,length),device=device).transpose(-2,-1)
+                    a,g = torch.zeros_like(z),torch.zeros_like(z)
+                    p = torch.full((1,groups,width),2.**-11,device=device)
+                    q = torch.zeros_like(p)
+                    p[...,-1] = -0.
+                    q[...,::2] = .125
+                    q[...,1] = tiny
+                    q[...,3] = -0.
+                    q[...,-1] = .25
+                    scale = torch.ones((1,groups),device=device)
+                    valid = torch.ones((1,groups,length),dtype=torch.bool,device=device)
+                    valid[...,1] = False
+                    if length > 129:
+                        valid[...,129] = False
+                    logits = torch.zeros_like(valid,dtype=torch.float32)
+                    c = torch.full((1,groups,1,length),.5,device=device)
+                    anchor = width-1
+                    for j in range(groups):
+                        z[0,j,0,:anchor:2] = 1.
+                        z[0,j,0,1:anchor:2] = -1.
+                        a[0,j] = z[0,j]
+                        # A true private competition on one gate token.
+                        a[0,j,0,anchor] = -4.
+                        g[0,j,0,anchor] = 1.
+                        # Quiet token with signed zero and different messages.
+                        # This remains valid and receives the shared mean.
+                        z[0,j,2,0] = 2.**100
+                        g[0,j,2,0] = -0.
+                        # A nonzero stored subnormal upstream with h=0
+                        # still has a fusion derivative. Never classify
+                        # it as quiet using floating-point comparison.
+                        g[0,j,3,anchor] = tiny
+                        c[0,j,0,3] = 1.
+                        # Exact gate cancellation is NOT zero upstream.
+                        a[0,j,4,:2] = -4.
+                        g[0,j,4,:2] = torch.tensor([1.,-1.],device=device)
+                        # Tiny nonzero h and negative rounded-zero fusion.
+                        a[0,j,5,anchor] = -tiny
+                        g[0,j,5,anchor] = -tiny
+                        c[0,j,0,5] = .25
+                        # The last token lies in a later block for length=135.
+                        z[0,j,-1,0] = a[0,j,-1,0] = .5
+                        a[0,j,-1,anchor] = 4.
+                        g[0,j,-1,anchor] = 1.
+                        # Padding must not be written or included in count.
+                        z[0,j,1,0] = 99.
+                        g[0,j,1,0] = 99.
+                        if j==1:
+                            # Exact nonzero negative/positive means below
+                            # half a minsub: preserve their RN-even zero sign.
+                            scale[0,j] = tiny
+                        elif j==2:
+                            # A single supported p: all private means zero.
+                            p[0,j] = 0.
+                            p[0,j,0] = .5
+                        elif j==3:
+                            # All valid upstream vectors exactly zero.
+                            g[0,j] = -0.
+                            g[0,j,1,0] = 99.
+                    out = torch.full_like(z.transpose(-2,-1),17.)
+                    aa,zz,gg,pp,qq,ss,cc,vv = [
+                        v.cpu().tolist()[0] for v in (a,z,g,p,q,scale,c,valid)]
+                    for j in range(groups):
+                        prob,other = list(map(F,pp[j])),list(map(F,qq[j]))
+                        h = [sum((F(u)*(F(v)-F(w)) for u,v,w in
+                                  zip(gg[j][t],zz[j][t],aa[j][t])),Fraction())/4
+                             if flag else Fraction() for t,flag in enumerate(vv[j])]
+                        dots = [sum((F(zz[j][t][k])*d for t,d in enumerate(h)),Fraction())
+                                for k in range(width)]
+                        mass,moment = sum(prob),sum(pr*d for pr,d in zip(prob,dots))
+                        means = [F(ss[j])*pr*(mass*d-moment)/sum(vv[j])
+                                 for pr,d in zip(prob,dots)]
+                        local_count = sum(flag and any(v!=0. for v in gg[j][t])
+                                          for t,flag in enumerate(vv[j]))
+                        quiet_count = sum(vv[j])-local_count
+                        with patch.object(sc,"_round_fp32_radix_floor",
+                                          wraps=sc._round_fp32_radix_floor) as floor, patch.object(
+                                          sc,"_accumulate_fp32_products",
+                                          wraps=sc._accumulate_fp32_products) as products:
+                            sc._gate_feature_row_values(
+                                out,p,q,z.transpose(-2,-1),logits,a,z,g,c,valid,scale,
+                                torch.tensor([0,j],device=device))
+                        # One joint rounding per nonquiet mean lane, plus
+                        # one mean-only rounding per live key, not per quiet
+                        # token. No quiet token enters a fusion product bank.
+                        self.assertEqual(sum(call.args[0].shape[0] for call in floor.call_args_list),
+                            sum(bool(v) for v in means)*(local_count+bool(quiet_count)))
+                        self.assertEqual(sum(call.args[0].shape[0] for call in products.call_args_list),
+                                         width*local_count)
+                        self.assertTrue(all(call.args[0].shape[0]<=1024
+                                            for call in floor.call_args_list))
+                        bits = out[0,j].contiguous().view(torch.int32).cpu().tolist()
+                        for k in range(width):
+                            for t,flag in enumerate(vv[j]):
+                                expected = (means[k]+F(ss[j])*other[k]*h[t]
+                                            +F(cc[j][0][t])*F(gg[j][t][k])
+                                            if flag else Fraction(17))
+                                self.assertEqual(bits[k][t],_rational_reference_bits(expected),
+                                                 (device,j,k,t))
+                        if j!=3:
+                            self.assertEqual(bits[anchor][3],1)  # minsub fusion
+                        if j==1:
+                            self.assertTrue(any(m<0 and _rational_reference_bits(m)==-2147483648
+                                                for m in means))
+                            self.assertIn(-2147483648,[bits[k][2] for k in range(width)])
+
+    def test_gate_feature_vjp_quiet_tokens_real_geometry_ema(self):
+        """EC-267: actual dual-group backward retains the nonlocal VJP."""
+        import rgformer._softmax_contraction as sc
+
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            modes = [False]+([True] if device=="cpu" or
+                             torch.cuda.is_bf16_supported() else [])
+            for shared in (False,True):
+                for amp in modes:
+                    with self.subTest(device=device,shared=shared,bf16=amp):
+                        module = self._zero_depth_ema(
+                            8,2,shared,1.,torch.zeros(4)).to(device).eval()
+                        mask = torch.ones((2,258),dtype=torch.bool,device=device)
+                        mask[0,[1,129]] = False
+                        mask[1] = False
+                        x = torch.zeros((2,258,8),device=device)
+                        x[~mask] = float("nan")
+                        x[0,0] = torch.tensor([0.,1.,-1.,0.]*2,device=device)
+                        x[0,2] = -x[0,0]
+                        x.requires_grad_()
+                        g = torch.zeros_like(x)
+                        g[0,0,1] = g[0,0,5] = 4.
+                        g[0,2,0] = -0.
+                        params = tuple(layer.last.bias for layer in module.pointwise)
+                        args = params+(x,module.gate_scale,module.gate_bias)
+                        original = sc._gate_feature_row_values
+                        counts = []
+                        quiet_means = []
+                        def recover(*args,**kwargs):
+                            result = args[0]
+                            with patch.object(sc,"_round_fp32_radix_floor",
+                                              wraps=sc._round_fp32_radix_floor) as floor, patch.object(
+                                              sc,"_accumulate_fp32_products",
+                                              wraps=sc._accumulate_fp32_products) as products:
+                                original(*args,**kwargs)
+                            counts.append((sum(call.args[0].shape[0] for call in floor.call_args_list),
+                                           sum(call.args[0].shape[0] for call in products.call_args_list)))
+                            b,j = args[11].unbind()
+                            # Actual A-branch gradient has a nonlocal mean
+                            # at quiet tokens even though the input's Z branch
+                            # has no such mean in this zero-depth fixture.
+                            quiet_means.append(result[b,j,:,2].clone())
+                        with patch.object(sc,"_gate_feature_row_values",side_effect=recover):
+                            with torch.autocast(device,dtype=torch.bfloat16,enabled=amp,
+                                                cache_enabled=False):
+                                y = module(x,mask,None,message_chunk=1)
+                                grads = torch.autograd.grad(y,args,g.to(y.dtype))
+                        self.assertEqual(counts,[(4,4),(4,4)])
+                        expected_mean = torch.tensor([0.,2.**-10,-2.**-10,0.],device=device)
+                        for mean in quiet_means:
+                            self.assertTrue(torch.equal(mean,expected_mean))
+                        expected_y = torch.zeros_like(y)
+                        expected_y[mask] = x.detach()[mask].to(y.dtype)/2
+                        self.assertTrue(torch.equal(y,expected_y))
+                        expected_x = torch.zeros_like(x)
+                        expected_x[0,0] = torch.tensor([.25,2.25,.25,.25]*2,device=device)
+                        self.assertTrue(torch.equal(grads[-3],expected_x))
+                        expected_bias = torch.tensor([.25,2.5,0.,.25],device=device)
+                        for grad in grads[:-3]:
+                            self.assertTrue(torch.equal(grad,expected_bias*(2 if shared else 1)))
+                        self.assertTrue(torch.equal(grads[-2],torch.zeros_like(grads[-2])))
+                        self.assertTrue(torch.equal(grads[-1],torch.ones_like(grads[-1])))
+
     def test_gate_feature_vjp_nonzero_mean_direct_support(self):
         """EC-266: zero q never expands a direct bank, even with a live mean."""
         from fractions import Fraction
@@ -4791,10 +4974,14 @@ class TestGeometryEMA(unittest.TestCase):
                                                 logits,a,z,g,c,valid,scale,row)
                 self.assertEqual(sum(call.args[0].shape[0] for call in divide.call_args_list),
                                  2 if j==3 else 0)
-                # EC-260: blocks with no structural gate contribution
-                # no longer enter the token bank. The two-pass D-equality
-                # path (j=2) therefore visits only one nonempty block twice.
-                self.assertEqual(digits.call_count,(2,1,2,4)[j])
+                # EC-260 excludes structurally inactive gate tokens;
+                # EC-267 also compacts quiet valid tokens before blocking.
+                # Every local token in this fixture now fits one block.
+                # Check both passes and the exact active-token work.
+                self.assertEqual(digits.call_count,(1,1,2,2)[j])
+                self.assertEqual(sum(call.args[4][0].numel()
+                                     for call in digits.call_args_list),
+                                 (3,2,4,4)[j])
                 aa,zz,gg,pp,qq,vv = [v[0,j].cpu().tolist() for v in
                                      (a,z,g,p,q,valid)]
                 prob,other = [F(v) for v in pp],[F(v) for v in qq]

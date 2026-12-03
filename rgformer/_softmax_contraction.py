@@ -1238,8 +1238,12 @@ def _gate_feature_row_values(result, p, other_p, messages, logits,
     direct/fusion reconstruction in its native units. EC-266 also
     partitions nonzero-mean banks by stored q support so a zero q never
     builds a wide direct-product lane, even on a nonzero-h token.
+    EC-267 partitions valid tokens with an entirely zero stored upstream
+    before either pass. Their local direct and fusion terms are exactly
+    zero, but the private mean still reaches them. Round that constant
+    once per nonzero-mean key, then broadcast it without per-token banks.
     Every valid token still participates in the stored count and receives
-    its complete mean and fusion VJP.
+    its complete VJP.
     """
     b, group = row.unbind()
     prob, other = p[b, group], other_p[b, group]
@@ -1266,6 +1270,30 @@ def _gate_feature_row_values(result, p, other_p, messages, logits,
                                  != row_z.view(torch.int32))).any(-1)
     else:
         active_row = active[b, group]
+    # EC-267: an exactly zero upstream vector annihilates BOTH local
+    # terms (h_t and c_t*g_it), but not the shared private mean.
+    # An active gate token already proves some upstream is nonzero.
+    # Inspect only the remaining valid tokens, in bounded feature tiles.
+    # Test storage words so signed zeros are inactive and subnormal
+    # upstreams (even on FTZ devices) are never silently dropped.
+    local = active_row[tokens].clone()
+    inactive_slots = (~local).nonzero(as_tuple=True)[0]
+    if inactive_slots.numel():
+        scan_chunk = max(1, min(128, _WEIGHTED_REPAIR_ITEMS // keys))
+        for start in range(0, inactive_slots.numel(), scan_chunk):
+            slot = inactive_slots[start:start+scan_chunk]
+            local[slot] = _stored_fp32_nonzero(
+                row_upstream[tokens[slot]]).any(-1)
+    quiet_tokens = tokens[~local]
+    if quiet_tokens.numel():
+        # Exact +0 for keys without a private mean. Nonzero-mean keys
+        # will overwrite these lanes with their once-rounded mean,
+        # including a possible negative rounded zero. Do not touch
+        # padding, or change the divisor (still the full valid count).
+        result[b, group].index_fill_(-1, quiet_tokens, 0.)
+        tokens = tokens[local]
+        if not tokens.numel():
+            return
     active_tokens = tokens[active_row[tokens]]
 
     def token_bank(t):
@@ -1402,6 +1430,18 @@ def _gate_feature_row_values(result, p, other_p, messages, logits,
         fractional = remainder != 0
         floor = torch.where(negative[:, None], -quotient, quotient)
         floor[:, 0].sub_((negative & fractional).to(torch.int64))
+        # EC-267: the quiet tokens have no direct/fusion contribution
+        # for ANY key. Round the exact mean with its original floor,
+        # unit and fractional sticky bit once, not once per token.
+        # Only scalar FP32 writeback is broadcast; the 78-limb bank
+        # never expands across these token blocks. Nonquiet lanes
+        # retain the unrounded floor for the original joint rounding.
+        if quiet_tokens.numel():
+            mean_value = _round_fp32_radix_floor(
+                floor, quotient_unit, fractional)
+            for start in range(0, quiet_tokens.numel(), token_chunk):
+                t = quiet_tokens[start:start+token_chunk]
+                result[b, group, ix[:, None], t] = mean_value[:, None]
         # EC-266: q controls only the direct term, independently of
         # the exact nonzero mean. Split each bounded quotient block
         # once, retaining its original key identities and sticky bits.

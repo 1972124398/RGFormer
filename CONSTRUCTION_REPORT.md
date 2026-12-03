@@ -1,4 +1,36 @@
-# RGFormer 施工证据 · v4.1.266 / EC-266
+# RGFormer 施工证据 · v4.1.267 / EC-267
+
+## EC-267：Geometry EMA 后期门控特征 VJP：零上游有效 token 的私有均值复用
+
+- 输入：v4.1.266 / `6c238ab17e451dca40ef8e51d9b3f4b0db2cdcda`，ZIP SHA256 `e4c10edc124124086c184f6f89931dce96b25a0462a17717a87b32fb55dee47f`。
+- 输出：v4.1.267 / EC-267；下一次有效施工为 EC-268。
+- 生产文件：`rgformer/_softmax_contraction.py`；相关测试：`tests/observation_encoder.py`。
+
+### 生产问题与修复
+
+依据 DESIGN §3.3、§8.3，针对 `_gate_feature_row_values` 的精确恢复路径，按 FP32 存储位识别上游向量严格为零的有效 token（含正负零，不把次正规数误判为零）。复用已有 gate 活跃判定，只对其余有效 token 分块检查；零上游 token 不进入逐 token 的直接项、融合项和宽整数联合舍入，非零私有均值按 key 从原有精确商及余数一次舍入后分块写回。保留全体有效 token 的计数、真实非局部梯度、原始索引、非零上游的完整联合舍入、次正规数及负舍入零；不改变候选筛选、模型结构、训练公式、padding、正常及高阶 AD 路径。
+
+对于全零上游，直接项和融合项严格为零，但由全部有效 token 的私有池化形成的均值项仍可能非零。因此只消除重复的局部计算，不能直接清零所有梯度。复用原有精确 floor 和 fractional 标记，对非零均值 key 一次舍入；非静默 token 仍使用未舍入整数商余做最终联合舍入。
+
+### 实测证据
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu：真实双组 Geometry EMA 中，256 个有效 token、1 个非零上游 token、4 个 key/组，宽整数商余舍入 lane 每组 512→4，融合乘积 lane 每组 1024→4，精确均值除法仍为 2 次/组。共享/独立参数 × FP32/CPU BF16 四种组合，实际输出及输入、pointwise bias、gate scale/bias 梯度的字节哈希均与 EC-266 一致。新增两项测试通过；Geometry EMA 全部测试及真实样本 checkpoint forward AD 回归共 62 项通过（17.503 s）。首轮唯一失败是 EC-259 的旧分块次数断言：修正为新分块及实际活跃 token 工作量断言，独立数值参考和原有均值除法断言不变。
+
+| 参数 | 精度 | 宽整数舍入 lane/组 | 融合乘积 lane/组 | 精确除法/组 | 新旧一致的输出及梯度 SHA256 |
+|---|---|---:|---:|---:|---|
+| 独立 | FP32 | 512→4 | 1024→4 | 2 | `4cd3807f9700a99edbd3bec9e0a12ac0f02de5d0fc6ebebc2ef3650601a14a30` |
+| 独立 | CPU BF16 | 512→4 | 1024→4 | 2 | `b981c5ae61103541f1b0ddee07ea56616dd12b79aef8cb69a4a863b779bc3dc9` |
+| 共享 | FP32 | 512→4 | 1024→4 | 2 | `3de0ed5b868011b9c464b4f982396f71bf4556e3cdef0f75d01b95a6ebb8d871` |
+| 共享 | CPU BF16 | 512→4 | 1024→4 | 2 | `7a35a9a24c314e87a2d63f652935befa6db5e0d949fe18b6cfaaf49e58251a67` |
+
+新增测试：
+- `test_gate_feature_vjp_quiet_token_mean_broadcast`：独立 Fraction/RN-even 位级参考，覆盖跨块、非连续布局、有效/无效 token、全零上游、次正规非零上游、负舍入零及真正的零均值。
+- `test_gate_feature_vjp_quiet_tokens_real_geometry_ema`：真实双组模块及共享/独立参数、FP32/CPU BF16。
+- 最终相关回归：`TestGeometryEMA` 与 `TestRealSampleSupervision.test_checkpoint_forward_ad_real_sample`，62/62 通过。
+
+### 剩余边界
+
+以上为真实构造样本的计算工作量及 CPU 正确性证据，不等同于端到端加速、峰值显存或 CUDA 性能保证。稠密上游场景额外索引检查成本、目标 CUDA/BF16 实测、真实学习数据与 P0–P5 验收继续累计待验；本轮未重跑全量 test_core，不将旧版本历史结果当成本轮结果。
 
 ## EC-266 · Geometry EMA 后期门控特征 VJP 非零均值 key 的严格 q 支持分区
 
