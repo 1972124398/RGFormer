@@ -1,12 +1,12 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.258 / EC-258。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.259 / EC-259。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-输入 v4.1.243 曾完整执行 CPU `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；历史证据见 FINAL_PACKAGE_CHECK.txt。本版只实际执行直接相关回归，不将输入基线全量证据视为 v4.1.258 重跑。目标设备、真实数据、资源及下方待验要求不据此取消。
+输入 v4.1.243 曾完整执行 CPU `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；历史证据见 FINAL_PACKAGE_CHECK.txt。本版只实际执行直接相关回归，不将输入基线全量证据视为 v4.1.259 重跑。目标设备、真实数据、资源及下方待验要求不据此取消。
 
-最近一次生产整改 EC-258 为 Geometry EMA 门控仿射中间上溢后的有限抵消梯度恢复。直接相关 CPU 45 项回归通过；目标设备、真实数据及未重跑全量回归均保持待验。
+最近一次生产整改 EC-259 为 Geometry EMA 竞争私有均值的精确公共项消除。直接相关 CPU 47 项回归通过；目标设备、真实数据及未重跑全量回归均保持待验。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -2019,5 +2019,18 @@ EC-254 修复 EC-253 未覆盖的最终下溢舍入断点：正常局部 dlogit 
 
 - `tests.observation_encoder.TestGeometryEMA.test_gate_feature_vjp_wide_affine_cancellation`
 - `tests.observation_encoder.TestGeometryEMA.test_gate_feature_vjp_wide_affine_cancellation_real_geometry_ema`
+- `tests.observation_encoder.TestGeometryEMA`
+- `tests.set_supervision.TestRealSampleSupervision.test_checkpoint_forward_ad_real_sample`
+
+## EC-259 · Geometry EMA 竞争私有均值的精确公共项消除
+
+本轮只优化已选中有限源行的严格数学零均值，不扩大候选恢复范围，不丢弃任何非零 p/q 或使用近似阈值。公共消息扫描每块可能引起 CUDA 同步；非公共消息有额外的首个差异比较，D 相等判断也增加一次整数比较/同步。密集真实竞争行未减少原数学计算；消息不公共但 D 相等时仍需原第一遍 D 收缩。仅记录实际生产调用次数变化，不宣称 CPU/GPU 吞吐或端到端加速；真实共同消息/等 D 出现率、同步、峰值显存、吞吐、默认容量及长序列资源待实测。目标 Windows/Python3.11/CUDA FP32/BF16、次正规/FTZ、整数位比较、规范化有符号 D 银行及 RN-even 设备一致性、真实数据库学习、正常 EOS、真实 TensorBoard、第三方 PLY、完整 P5 继续累计待验。上游已失位、下游 BF16/梯度累积精度、极端高阶 AD 与 torch.func/vmap 的原限制不变。未重跑全量 test_core、完整 CLI/训练引擎及非 EMA 完整 Observation/SpatialAttention/Hierarchy；EC-01 至 EC-258 全部原有效待验、历史证据及 P0–P5 状态保留。
+
+实际 CPU 功能证据见 CONSTRUCTION_REPORT.md。目标设备集中核对公共消息正负零、非零次正规支持、非单位概率质量、有效 token/非支持 key 隔离、跨块差异、不同消息的规范化 D 精确相等、真实极小竞争残差、共享/独立组及 checkpoint；记录预检同步、真实公共行比例及端到端资源。
+
+集中验证入口：
+
+- `tests.observation_encoder.TestGeometryEMA.test_gate_feature_vjp_common_mean_recovery`
+- `tests.observation_encoder.TestGeometryEMA.test_gate_feature_vjp_common_mean_real_geometry_ema`
 - `tests.observation_encoder.TestGeometryEMA`
 - `tests.set_supervision.TestRealSampleSupervision.test_checkpoint_forward_ad_real_sample`

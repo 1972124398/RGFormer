@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.258 / EC-258。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-257 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.259 / EC-259。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-258 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
 
 ## P0 · 数据与基础接口
 
@@ -829,3 +829,14 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项实�
 
 - `tests.observation_encoder.TestGeometryEMA.test_gate_feature_vjp_wide_affine_cancellation`
 - `tests.observation_encoder.TestGeometryEMA.test_gate_feature_vjp_wide_affine_cancellation_real_geometry_ema`
+
+## EC-259 · Geometry EMA 竞争私有均值的精确公共项消除
+
+- [x] 生产恢复路径仅对严格公共消息或规范化整数 D 完全相等的支持集合跳过均值；保持原竞争、直接融合、候选及有效性契约。
+- [x] 真实双组共享/独立原版与新版前向、所有梯度逐位一致；四个恢复行长除法 key 8→0、token bank 调用8→4（各共享/独立模式）；独立 Fraction 位参考与两项新增专项通过；直接相关 CPU 47 项全部通过（14.114s）。
+- [ ] 目标设备、次正规/FTZ、公共行出现率、比较同步和资源、真实学习及全部累计待验见 DEFERRED_VALIDATION.md；P0–P5 原状态保持。
+
+- `tests.observation_encoder.TestGeometryEMA.test_gate_feature_vjp_common_mean_recovery`
+- `tests.observation_encoder.TestGeometryEMA.test_gate_feature_vjp_common_mean_real_geometry_ema`
+- `tests.observation_encoder.TestGeometryEMA`
+- `tests.set_supervision.TestRealSampleSupervision.test_checkpoint_forward_ad_real_sample`

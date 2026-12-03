@@ -3803,6 +3803,147 @@ class TestGeometryEMA(unittest.TestCase):
                         for lhs,rhs in zip(actual[-2:],prior[-2:]):
                             torch.testing.assert_close(lhs,rhs,rtol=0.,atol=0.)
 
+    def test_gate_feature_vjp_common_mean_recovery(self):
+        """EC-259: common stored messages or equal exact D need no mean."""
+        from fractions import Fraction
+        import rgformer._softmax_contraction as sc
+        from tests.geometry_convolution import _rational_reference_bits
+
+        F = Fraction.from_float
+        tiny = 2.**-149
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            groups, length, width = 4, 131, 12
+            # Non-contiguous group storage, sparse key support, signed zero
+            # and differences outside support/validity, >128 valid tokens.
+            z = torch.zeros((groups,1,length,width), device=device).transpose(0,1)
+            p = torch.zeros((1,groups,width),device=device)
+            q = torch.zeros_like(p)
+            p[0,0,[1,7,11]] = torch.tensor([.625,.25,tiny],device=device)
+            p[0,1,[1,7]] = torch.tensor([1.,tiny],device=device)
+            p[0,2,[1,7]] = torch.tensor([.375,.5],device=device)
+            p[0,3,[1,7]] = .5
+            p[...,5] = -0.
+            q[0,:,0] = .25
+            q[0,:,9] = tiny
+            q[0,0,7] = .75
+            z[0,0,:,[1,7,11]] = -3.
+            z[0,0,0,[1,7,11]] = tiny
+            z[0,0,3,4] = 2.**100  # unsupported message is irrelevant
+            z[0,1,:,7] = -0.
+            # Distinct messages, but D_1 == D_7 == -6 exactly.
+            z[0,2,0,[1,7]] = torch.tensor([-2.,-4.],device=device)
+            z[0,2,2,[1,7]] = torch.tensor([-4.,-2.],device=device)
+            # Distinct exact D despite identical rounded FP32 sums.
+            # Last valid token is in a separate token block.
+            z[0,3,0,[1,7]] = 2.**100
+            z[0,3,130,1] = tiny
+            valid = torch.ones((1,groups,length),dtype=torch.bool,device=device)
+            valid[..., [1,129]] = False
+            z[0,:,1,1] = 9.  # ignored padding
+            a = z.clone()
+            g = torch.zeros_like(z)
+            for j, active in enumerate(((0,2,130),(0,2),(0,2),(0,130))):
+                for token in active:
+                    a[0,j,token,0] = -4.
+                    g[0,j,token,0] = 1.
+            # Pure fusion on a key that has neither p nor q support.
+            g[0,0,2,4] = -.5
+            g[0,1,2,4] = -tiny
+            logits = torch.zeros_like(valid,dtype=torch.float32)
+            c = torch.full((1,groups,1,length),.5,device=device)
+            scale = torch.tensor([[2.**-120,-2.**100,-.75,2.**120]],
+                                 device=device)
+            out = torch.full_like(z.transpose(-2,-1),17.)
+            for j in range(groups):
+                row = torch.tensor([0,j],device=device)
+                supported = sc._stored_fp32_nonzero(p[0,j]).nonzero(as_tuple=True)[0]
+                tokens = valid[0,j].nonzero(as_tuple=True)[0]
+                self.assertEqual(sc._gate_mean_messages_common(
+                    z[0,j].transpose(-2,-1),supported,tokens),j<2)
+                with patch.object(sc,"_divide_fp32_radix_magnitude",
+                                  wraps=sc._divide_fp32_radix_magnitude) as divide, patch.object(
+                                  sc,"_gate_token_digits",wraps=sc._gate_token_digits) as digits:
+                    sc._gate_feature_row_values(out,p,q,z.transpose(-2,-1),
+                                                logits,a,z,g,c,valid,scale,row)
+                self.assertEqual(sum(call.args[0].shape[0] for call in divide.call_args_list),
+                                 2 if j==3 else 0)
+                self.assertEqual(digits.call_count,2 if j<2 else 4)
+                aa,zz,gg,pp,qq,vv = [v[0,j].cpu().tolist() for v in
+                                     (a,z,g,p,q,valid)]
+                prob,other = [F(v) for v in pp],[F(v) for v in qq]
+                h = [sum((F(u)*(F(v)-F(w)) for u,v,w in
+                          zip(gg[t],zz[t],aa[t])),Fraction())/4
+                     if flag else Fraction() for t,flag in enumerate(vv)]
+                dots = [sum((F(zz[t][k])*d for t,d in enumerate(h)),Fraction())
+                        for k in range(width)]
+                mass,moment = sum(prob),sum(pr*d for pr,d in zip(prob,dots))
+                for k in range(width):
+                    mean = F(scale[0,j].item())*prob[k]*(mass*dots[k]-moment)/sum(vv)
+                    for t,flag in enumerate(vv):
+                        if not flag:
+                            self.assertEqual(out[0,j,k,t].item(),17.)
+                            continue
+                        expected = (mean+F(scale[0,j].item())*other[k]*h[t]
+                                    +F(gg[t][k])/2)
+                        self.assertEqual(out[0,j,k,t].view(torch.int32).item(),
+                                         _rational_reference_bits(expected),
+                                         (device,j,k,t))
+                if j==3:
+                    self.assertGreater(out[0,j,1,2].item(),0.)
+                    self.assertLess(out[0,j,7,2].item(),0.)
+
+    def test_gate_feature_vjp_common_mean_real_geometry_ema(self):
+        """EC-259: actual shared/independent feature VJPs use one pass."""
+        import rgformer._softmax_contraction as sc
+        maximum = torch.finfo(torch.float32).max
+        v, scale = -2.**-125, 2.**127
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            for shared in (False,True):
+                with self.subTest(device=device,shared=shared):
+                    module = self._zero_depth_ema(
+                        4,2,shared,scale,torch.zeros(2)).to(device).eval()
+                    with torch.no_grad():
+                        module.gate_bias.fill_(-scale*v)
+                    mask = torch.tensor([[True,False],[False,False]],device=device)
+                    x = torch.full((2,2,4),float("nan"),device=device)
+                    x[0,0] = v
+                    x.requires_grad_()
+                    g = torch.zeros_like(x)
+                    g[0,0] = torch.tensor([-maximum,-2.**103,maximum,2.**103],device=device)
+                    args = tuple(layer.last.bias for layer in module.pointwise) + (
+                        x,module.gate_scale,module.gate_bias)
+                    saved = sc._gate_feature_row_values
+                    counts = []
+                    def recover(*args,**kwargs):
+                        with patch.object(sc,"_divide_fp32_radix_magnitude",
+                                wraps=sc._divide_fp32_radix_magnitude) as divide, patch.object(
+                                sc,"_gate_token_digits",wraps=sc._gate_token_digits) as digits:
+                            saved(*args,**kwargs)
+                            counts.append((divide.call_count,digits.call_count))
+                    with patch.object(sc,"_gate_feature_row_values",side_effect=recover):
+                        y = module(x,mask,None,message_chunk=1)
+                        actual = torch.autograd.grad(y,args,g)
+                    self.assertEqual(counts,[(0,1)]*4)
+                    # Force the unoptimized common-message path; exact D
+                    # equality still avoids division after its first pass.
+                    with patch.object(sc,"_gate_mean_messages_common",return_value=False):
+                        other_y = module(x,mask,None,message_chunk=1)
+                        other = torch.autograd.grad(other_y,args,g)
+                    torch.testing.assert_close(y,other_y,rtol=0.,atol=0.)
+                    for got,want in zip(actual,other):
+                        self.assertTrue(torch.equal(got.contiguous().view(torch.int32),
+                                                    want.contiguous().view(torch.int32)))
+                    expected = torch.tensor([2.**102,2.**127-2.**103],device=device)
+                    torch.testing.assert_close(actual[-3][0,0],torch.cat((expected,-expected)),
+                                               rtol=0.,atol=0.)
+                    self.assertTrue((actual[-3][~mask]==0.).all())
+                    if shared:
+                        torch.testing.assert_close(actual[0],torch.zeros_like(expected),
+                                                   rtol=0.,atol=0.)
+                    else:
+                        for got,want in zip(actual[:2],(expected,-expected)):
+                            torch.testing.assert_close(got,want,rtol=0.,atol=0.)
+
     def test_gate_feature_vjp_wide_affine_cancellation(self):
         """EC-258: overflowing affine reference cannot hide finite cancellation."""
         from fractions import Fraction

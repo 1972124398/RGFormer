@@ -1,3 +1,17 @@
+RGFormer v4.1.259 / EC-259
+输入 Git：23410ccca234c094f52d05e2d0d728eba54d619d
+输入 ZIP SHA256：c4bba8ea9b7674bfd24629f3fece5e5d029757dcb221ef42c162fa5a2c81a491
+本轮：Geometry EMA 竞争私有均值的精确公共项消除
+
+生产：EC-259 自主选择 EC-258 后已选中有限源行的实际重复计算问题，依据 DESIGN §3.3 / §8.3。原梯度 G_it=s*p_i*(P*D_i-W)/count+s*q_i*h_t+c_t*g_it，D_i=Σ_t h_t*m_it，P=Σ_i p_i，W=Σ_i p_i*D_i。只要实际非零 p 支持的全部 D_i 完全相同，私有均值项严格为零，即使存储概率质量 P 不等于1。原 EC-255 只识别零 scale 或不足两个支持 key，多个支持 key 的公共消息仍执行完整 D/概率矩/mean bank 和整数长除法。新增 `_gate_mean_messages_common`：仅对已选中、有限源且至少两个存储非零 p 的行，在真实有效 token 与原 key 索引上，以存储 FP32 整数位比较公共消息；正负零相等，不使用浮点差值或近似阈值。按128 token、最多65536个 key-token 比较元素分块，遇到首个不同块即返回。若公共消息成立，复用 EC-255 的单遍 direct/fusion 恢复，跳过全部均值银行及除法。若消息不同，保留原 EC-256 的精确 D 收缩；在规范化的54-limb 有符号整数银行上检查所有支持 D 的精确相等，相等时同样跳过后续 P/W、均值商余、count 指数读取及长除法；不同则原 EC-257 商余路径完整执行。保留次正规支持、非单位概率质量、padding、原分块/索引、最终 RN-even、真实非有限隔离、候选筛选、前向/JVP、门控参数 VJP、普通解析高阶图、模型结构、训练公式、配置和权重 schema。
+
+功能验证：Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，CUDA 不可用，OMP/MKL/OpenBLAS=2。在未修改的实际 v4.1.258 双组零深度 Geometry EMA 模块使用 EC-258 的有限抵消场景，共享及独立组各有4个已选中恢复行；每行原长除法处理2个 key、调用 token bank 两遍，本轮每行降为0个长除法 key、1遍 token bank；完整前向和所有输入、pointwise bias、gate scale/bias 梯度存储位模式新旧完全一致。新增两项功能测试（0.727s，退出0），独立 Fraction/RN-even 位参考覆盖稀疏非单位 p、存储最小次正规 p/q、正负零、非支持消息、padding、跨128 token 分块、不同消息但负值精确 D 相等、巨大公共 D 与最小次正规差异仍有真实竞争、直接及融合项、共享/独立真实双组模块。独立真实模块回归还强制跳过公共消息预检，验证精确 D 相等后的第二路径输出逐位一致。Geometry EMA 全类及真实两板三步 checkpoint forward AD 同批47项全部通过（14.114s，退出0，无失败/错误/跳过）。宿主无关 spreadsheet runtime warmup 与 Torch JIT 弃用警告未影响实际 unittest 结果。
+
+未验证：本轮只优化已选中有限源行的严格数学零均值，不扩大候选恢复范围，不丢弃任何非零 p/q 或使用近似阈值。公共消息扫描每块可能引起 CUDA 同步；非公共消息有额外的首个差异比较，D 相等判断也增加一次整数比较/同步。密集真实竞争行未减少原数学计算；消息不公共但 D 相等时仍需原第一遍 D 收缩。仅记录实际生产调用次数变化，不宣称 CPU/GPU 吞吐或端到端加速；真实共同消息/等 D 出现率、同步、峰值显存、吞吐、默认容量及长序列资源待实测。目标 Windows/Python3.11/CUDA FP32/BF16、次正规/FTZ、整数位比较、规范化有符号 D 银行及 RN-even 设备一致性、真实数据库学习、正常 EOS、真实 TensorBoard、第三方 PLY、完整 P5 继续累计待验。上游已失位、下游 BF16/梯度累积精度、极端高阶 AD 与 torch.func/vmap 的原限制不变。未重跑全量 test_core、完整 CLI/训练引擎及非 EMA 完整 Observation/SpatialAttention/Hierarchy；EC-01 至 EC-258 全部原有效待验、历史证据及 P0–P5 状态保留。
+
+交付：完整源码、Git 历史、正式配置、设计、联调样例与累计证据；SHA256SUMS.txt 随版本重新生成；无远程推送。历史证据不代表本版重跑。
+
+================ 输入 v4.1.258 历史检查证据 ================
 RGFormer v4.1.258 / EC-258
 输入 Git：25137d5a1c4ea2a393d07ea6e643bb8a7b773d78
 输入 ZIP SHA256：12f6fd3fd2ee2d8ce7b0ce6e96912bbb25c94e21bfdd7148da91a06247e0319b

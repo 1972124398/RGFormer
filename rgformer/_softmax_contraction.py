@@ -979,8 +979,9 @@ def _gate_feature_no_mean_values(result, b, group, other, g, c, s,
                                  tokens, token_bank):
     """Recover exact direct VJPs when the private mean is identically zero.
 
-    A zero stored scale, or fewer than two nonzero stored probabilities,
-    makes s*p_i*(P*D_i-W) exactly zero, regardless of the stored mass P.
+    A zero stored scale, fewer than two nonzero stored probabilities,
+    or identical exact D_i on the probability support makes
+    s*p_i*(P*D_i-W) exactly zero, regardless of the stored mass P.
     No mean contraction or count division is needed. Partition by actual
     opposite-pool support (including stored subnormals) so a fusion-only
     key does not build a gate slope bank or multiply it by zero.
@@ -996,6 +997,31 @@ def _gate_feature_no_mean_values(result, b, group, other, g, c, s,
              if direct_keys.numel() else None)
         _gate_feature_direct_block(result, b, group, other, g, c, t,
                                    direct_keys, fusion_keys, h)
+
+
+
+def _gate_mean_messages_common(messages, keys, tokens):
+    """True only for identical stored messages on the actual mean support.
+
+    If every supported key has the same message at every valid token,
+    every exact D_i is identical and P*D_i-W is zero for any h, even
+    when the stored probability mass is not one. Compare FP32 words
+    (opposite signed zeros are equal); never subtract or use a tolerance.
+    Bound the gathered workspace and stop at the first differing block.
+    This is used only in already selected finite-source recovery rows.
+    """
+    for start in range(0, tokens.numel(), 128):
+        t = tokens[start:start+128]
+        anchor = messages[keys[0], t].contiguous().view(torch.int32)
+        kc = max(1, 65536 // t.numel())
+        for k in range(1, keys.numel(), kc):
+            ix = keys[k:k+kc]
+            words = messages[ix[:, None], t].contiguous().view(torch.int32)
+            same = ((words == anchor)
+                    | (((words | anchor) & 0x7fffffff) == 0))
+            if not same.all():
+                return False
+    return True
 
 
 def _gate_feature_row_values(result, p, other_p, messages, logits,
@@ -1019,6 +1045,8 @@ def _gate_feature_row_values(result, p, other_p, messages, logits,
     pass without mean banks or long division (EC-255). In competing
     rows, allocate D/mean banks and divide only for stored nonzero p
     (EC-256/257); all other keys share the second-pass direct token bank.
+    EC-259 also removes the mean when all supported messages are
+    identical on valid tokens, or the canonical exact D banks agree.
     """
     b, group = row.unbind()
     prob, other = p[b, group], other_p[b, group]
@@ -1044,7 +1072,8 @@ def _gate_feature_row_values(result, p, other_p, messages, logits,
     support = _stored_fp32_nonzero(prob)
     mean_keys = support.nonzero(as_tuple=True)[0]
     nmean = mean_keys.numel()
-    if nmean < 2 or not _stored_fp32_nonzero(s):
+    if (nmean < 2 or not _stored_fp32_nonzero(s)
+            or _gate_mean_messages_common(m, mean_keys, tokens)):
         _gate_feature_no_mean_values(result, b, group, other, g, c, s,
                                      tokens, token_bank)
         return
@@ -1063,14 +1092,6 @@ def _gate_feature_row_values(result, p, other_p, messages, logits,
         direct_keys = (~support & direct).nonzero(as_tuple=True)[0]
         fusion_keys = (~support & ~direct).nonzero(as_tuple=True)[0]
 
-    divisor = valid[b, group].sum().clamp_min(1).float()
-    # The count is positive, normal and token-constant. Read the actual
-    # stored FP32 exponent once, rather than assuming that an integer
-    # token count above 2**24 is represented exactly.
-    count_exponent = (int(divisor.view(torch.int32).item()) >> 23) & 255
-    quotient_unit = -1490 + 150 - count_exponent
-    direct_limb, direct_shift = divmod(-1192 - quotient_unit, 30)
-    fusion_limb, fusion_shift = divmod(-298 - quotient_unit, 30)
     d = torch.zeros((nmean, 54), dtype=torch.int64, device=p.device)
     token_chunk = 128
 
@@ -1088,6 +1109,26 @@ def _gate_feature_row_values(result, p, other_p, messages, logits,
                 h.repeat(nk, 1), m[ix[:, None], t].reshape(-1))
             d[k:end].add_(terms.reshape(nk, n, 54).sum(1))
             _carry_product_digits(d[k:end])
+
+    # EC-259: different messages can still have identical exact token
+    # contractions (e.g. signed token cancellation). D is canonical:
+    # all lower limbs are in [0, 2**30), with a signed top limb. Equality
+    # of these integer banks proves zero mean for every supported key,
+    # without rounding D or testing a potentially lossy floating value.
+    if torch.equal(d, d[:1].expand_as(d)):
+        del d
+        _gate_feature_no_mean_values(result, b, group, other, g, c, s,
+                                     tokens, token_bank)
+        return
+
+    divisor = valid[b, group].sum().clamp_min(1).float()
+    # The count is positive, normal and token-constant. Read the actual
+    # stored FP32 exponent once, rather than assuming that an integer
+    # token count above 2**24 is represented exactly.
+    count_exponent = (int(divisor.view(torch.int32).item()) >> 23) & 255
+    quotient_unit = -1490 + 150 - count_exponent
+    direct_limb, direct_shift = divmod(-1192 - quotient_unit, 30)
+    fusion_limb, fusion_shift = divmod(-298 - quotient_unit, 30)
 
     # The two independent probability moments use the stored mass,
     # not an assumed exactly-one FP32 probability sum. Excluding
