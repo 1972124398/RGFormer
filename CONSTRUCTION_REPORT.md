@@ -1,4 +1,29 @@
-# RGFormer 施工证据 · v4.1.322 / EC-322
+# RGFormer 施工证据 · v4.1.323 / EC-323
+
+## EC-323：材料 IoU 首覆盖积分的有界候选缓存与源板工作区释放
+
+当前基线：v4.1.323 / EC-323；输入 v4.1.322 / `80d14ad17faf1c119a3aa3a86777a6da7f4067df`（ZIP SHA256 `d57b75930d3d051b487b2763ab8db5e0f0342ee45370824a901213a65c86bd3e`）；下一次有效生产修复为 EC-324。
+
+**本轮生产优化：材料 IoU 首覆盖积分的有界候选缓存与源板工作区释放。** 依据 DESIGN §7.2–7.3，原 `_MaterialMembership` 对每一实际访问的目标切片长期持有五个 FP64 变换数组，包括完全保守排除后的空数组。EC-323 保留逐源板、逐点块的惰性访问及原完整切片变换/补偿/保守筛选，使用精确 `(first, end)` 键记录已确认的空切片；非空变换只在累计逻辑数组字节数不超过1MiB、条目数不超过64时纳入复用缓存，保留已纳入的早期块而非顺序扫描反复驱逐，超预算块在原切片内按需重算并及时释放。单点块积分不保留缓存；每源板积分结束立即释放成员搜索器。原先预测后参考的顺序、每板 PCG64 K 次三元组抽样、首覆盖归属、包含边界的解析盒体判定、原数值失败/取消语义、体积加权交并集及 best 规则不变。不增设板数或积分点上限，不改变正式设计、配置、网络、主中面指标及公开接口。
+
+**实测与验证状态：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5。新增3项实际专项全部通过（0.360s）；直接相关 `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation` 共92项，91通过、1项设备条件 CUDA BF16 跳过、0失败/错误，11.899s，退出码0。最初专项调用误用 TestSurfaceMetrics 类名，未执行新方法；改用实际 TestVolumeMetrics 后通过。非项目 spreadsheet runtime 启动预热警告不影响实际退出码。默认目标分块128、预建12,001目标、每次4个源局部点、连续两次同范围查询的合成测量中，旧/新真实结果完全一致。候选均与源盒重叠但不覆盖查询点时，保留变换逻辑数组字节2,592,216→1,043,928，块94→38，tracemalloc峰值2,480,724→1,062,568字节（下降57.17%），返回时存量2,405,068→974,164，带跟踪耗时0.1489→0.1724s。全部目标与源盒分离时，保留空数组块94→0，峰值183,238→118,108字节（下降35.54%），存量97,880→31,236，带跟踪耗时0.0759→0.0628s。仅为合成单源成员查询的 Python/NumPy 跟踪分配，不是进程 RSS、完整 IoU 评价或训练速度；不宣称普遍提速。
+
+**剩余边界：** 1MiB/64块是内部复用准入策略，限制的是保留非空变换的逻辑数组字节及条目，而非实际峰值内存；源/目标参数银行、精确空范围集合（随已访问空切片数增长）、当前构建/候选压缩/点板残差工作区及其他评价资源均另计。超预算非空块在后续点块中重复变换，密集重叠或大自定义分块时可能增加 CPU 耗时，最坏搜索复杂度不变；不改变未到达范围的惰性校验，不承诺固定总内存、真实 RSS 降低或任意数据提速。目标 Windows/Python3.11/PyTorch2.10.0 cu128、CUDA BF16、真实长模型/数据库、真实材料积分 RSS/耗时、完整 test_core、TensorBoard/第三方 PLY 与 P5 集中待验；保留 EC-01 至 EC-322 全部有效待验。
+
+### 施工依据与生产实现
+
+- `rgformer/metrics.py`：在 `_MaterialMembership._get_block` 复用真实 `_material_block` 及其数值校验，不重新定义几何粗筛或局部残差。空切片仅记录精确半开区间键，不能从同起点不同终点的结果推断；异常未完成的块不得入缓存。缓存只在多点块时启用，使用字节与条目联合准入，已存块保持原复用；任何超预算块均完整重算并参与实际成员测试，不拒绝板件或提前改变覆盖结果。
+- `uncovered` 保留原逐切片取消检查及已覆盖点短路，对未保留的物理变换、残差及 hit 工作区在下一范围构造前释放；`_volume_integral` 完成当前源板积分即释放搜索器。未到达范围不额外求值，晚发真实异常仍在被访问时报告。
+- `tests/geometry_metrics.py`：新增默认预算6659目标、分离/非分离、真实弱引用释放、非满尾块及重复调用检查；独立半开范围键、条目预算、空缓存取消、真实晚发溢出及惰性短路；共享正式评价接口的单点块/多点块、强制低预算、重叠/重复/旋转板、逆序及独立 scalar PCG64 首覆盖真值、源板生命周期验证。
+- 合成基线使用输入版本原真实 `_MaterialMembership`；两侧预建相同参数，再跟踪实际两次成员查询，不外推为整网收益。
+
+### 专项入口
+
+- `tests.geometry_metrics.TestVolumeMetrics.test_material_cache_bounds_physical_blocks_and_reuses_empty_ranges`
+- `tests.geometry_metrics.TestVolumeMetrics.test_material_cache_exact_range_keys_and_lazy_errors`
+- `tests.geometry_metrics.TestVolumeMetrics.test_material_cache_integral_preserves_order_rng_and_source_lifetime`
+- `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`
+- `python -m unittest -v test_core`（统一待验）
 
 ## EC-322：中面最近距离的大目标变换分块缓存与源板工作区释放
 

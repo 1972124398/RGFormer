@@ -2539,6 +2539,153 @@ class TestVolumeMetrics(unittest.TestCase):
         np.testing.assert_array_equal(member.uncovered(points, 2, 3),
                                       points[~(np.abs(q) <= 1.).all(axis=-1).any(axis=1)])
 
+    def test_material_cache_bounds_physical_blocks_and_reuses_empty_ranges(self):
+        from rgformer import metrics
+        # Many targets overlap the source box but not these sample points.
+        # Two fully disjoint original slices and a non-full tail exercise
+        # the default production cache, without reducing its budget.
+        n = 6659
+        centers = np.tile([.75, .75, .75], (n + 1, 1))
+        centers[0] = centers[-1] = 0.
+        centers[1:129] = 4.
+        centers[257:385] = -4.
+        rotations = np.repeat(np.eye(3)[None], n + 1, axis=0)
+        half = np.full((n + 1, 3), .05)
+        half[0] = 1.
+        points = np.array([[0., 0., 0.], [-.6, 0., 0.], [0., -.4, 0.]])
+        member = metrics._MaterialMembership(
+            centers, rotations, half, 0, 128, None)
+        observations = []
+        prepare = metrics._material_block
+
+        def observe(source_center, source_rotation, source_half,
+                    center, rotation, sizes):
+            first = (center.ctypes.data - centers.ctypes.data) // centers.strides[0]
+            block = prepare(source_center, source_rotation, source_half,
+                            center, rotation, sizes)
+            observations.append(((first, first + len(center)), weakref.ref(block[0])))
+            return block
+
+        with patch("rgformer.metrics._material_block", new=observe):
+            np.testing.assert_array_equal(
+                member.uncovered(points, 1, len(centers)), points[1:])
+            all_ranges = {key for key, _ in observations}
+            self.assertEqual(member._empty_ranges, {(1, 129), (257, 385)})
+            self.assertIn((6657, 6660), all_ranges)
+            self.assertEqual(len(observations), (n + 127) // 128)
+            self.assertGreater(len(member.blocks), 0)
+            self.assertLess(len(member.blocks), len(all_ranges) - 2)
+            self.assertEqual(member._cached_bytes, sum(
+                a.nbytes for block in member.blocks.values() for a in block))
+            self.assertLessEqual(member._cached_bytes, metrics._MATERIAL_CACHE_BYTES)
+            self.assertLessEqual(len(member.blocks), metrics._MATERIAL_CACHE_BLOCKS)
+            for key, ref in observations:
+                self.assertEqual(ref() is not None, key in member.blocks)
+            retained = set(member.blocks)
+            observations.clear()
+            # Real second point block: only unadmitted nonempty ranges
+            # are transformed again, not the retained/empty ranges.
+            np.testing.assert_array_equal(
+                member.uncovered(points[::-1], 1, len(centers)), points[:0:-1])
+            self.assertEqual({key for key, _ in observations},
+                             all_ranges - retained - member._empty_ranges)
+            self.assertEqual(set(member.blocks), retained)
+            self.assertTrue(all(ref() is None for _, ref in observations))
+
+    def test_material_cache_exact_range_keys_and_lazy_errors(self):
+        from rgformer import metrics
+        centers = np.array([[0., 0., 0.], [4., 0., 0.], [0., 0., 0.],
+                            [.75, .75, .75], [-4., 0., 0.]])
+        rotations = np.repeat(np.eye(3)[None], len(centers), axis=0)
+        half = np.full((len(centers), 3), .05)
+        half[0] = 1.
+        points = np.array([[0., 0., 0.], [-.6, 0., 0.]])
+        with patch.object(metrics, "_MATERIAL_CACHE_BLOCKS", 1):
+            member = metrics._MaterialMembership(
+                centers, rotations, half, 0, 2, None)
+            np.testing.assert_array_equal(member.uncovered(points, 1, 2), points)
+            self.assertEqual(member._empty_ranges, {(1, 2)})
+            # Same first index but different end: the actual covering
+            # second target must not be skipped by the empty-range marker.
+            np.testing.assert_array_equal(member.uncovered(points, 1, 3), points[1:])
+            self.assertEqual(set(member.blocks), {(1, 3)})
+            np.testing.assert_array_equal(member.uncovered(points, 3, 5), points)
+            self.assertEqual(set(member.blocks), {(1, 3)})
+            self.assertNotIn((3, 5), member._empty_ranges)
+            # Cancellation must still be polled on cached empty ranges.
+            member.cancelled = lambda: True
+            with self.assertRaisesRegex(KeyboardInterrupt, "geometry evaluation cancelled"):
+                member.uncovered(points, 1, 2)
+
+        # A numerically invalid later target is not reached when the first
+        # target already covers every sample. A direct visit still fails.
+        big = np.finfo(np.float64).max * .75
+        centers = np.array([[big, 0., 0.], [big, 0., 0.], [-big, 0., 0.]])
+        member = metrics._MaterialMembership(
+            centers, rotations[:3], np.ones((3, 3)), 0, 1, None)
+        with np.errstate(over="raise", invalid="raise", under="ignore"):
+            self.assertEqual(len(member.uncovered(points, 1, 3)), 0)
+            self.assertNotIn((2, 3), member._empty_ranges)
+            self.assertNotIn((2, 3), member.blocks)
+            with self.assertRaises((FloatingPointError, GeometryEvaluationError)):
+                member.uncovered(points, 2, 3)
+        self.assertNotIn((2, 3), member._empty_ranges)
+        self.assertNotIn((2, 3), member.blocks)
+
+    def test_material_cache_integral_preserves_order_rng_and_source_lifetime(self):
+        from rgformer import metrics
+        a = board((.1, -.2, .05), (2., 1.4, .5), rotation(.25, -.15))
+        b = board((.9, .1, .1), (1.3, .9, .4), rotation(-.2, .35))
+        c = board((.1, -.2, .05), (.7, .4, .2), a[2])
+        d = board((2.4, .1, .3), (.8, 1., .6), rotation(.3, .1))
+        pred, ref = [a, a, b, d], [c, b, d, d]
+        cfg = rules(volume_iou=True, volume_samples_per_plate=59,
+                    surface_grid_size=3, seed=183)
+        member_refs = []
+        modes = []
+        real = metrics._MaterialMembership
+        test = self
+
+        class ObservedMembership(real):
+            def __init__(self, *args, **kwargs):
+                if member_refs:
+                    test.assertIsNone(member_refs[-1]())
+                super().__init__(*args, **kwargs)
+                member_refs.append(weakref.ref(self))
+                modes.append(self._reuse)
+
+            def uncovered(self, *args, **kwargs):
+                result = super().uncovered(*args, **kwargs)
+                if not self._reuse:
+                    test.assertFalse(self.blocks)
+                    test.assertFalse(self._empty_ranges)
+                    test.assertEqual(self._cached_bytes, 0)
+                else:
+                    test.assertLessEqual(len(self.blocks), 1)
+                    test.assertLessEqual(self._cached_bytes, 216)
+                return result
+
+        # One-point-block path needs no retained cache. On the multi-block
+        # path force frequent real re-preparation with one candidate row's
+        # budget, while preserving both first-cover ranges and RNG draws.
+        for p, r in ((pred, ref), (ref[::-1], pred[::-1])):
+            expected = scalar_volume(p, r, cfg)
+            self.assertGreater(expected, 0.)
+            self.assertLess(expected, 1.)
+            for chunks in (GeometryChunks(59, 1, 5), GeometryChunks(7, 1, 5)):
+                baseline = evaluate_geometry(geometry(*p), geometry(*r), cfg,
+                                             chunks=chunks)
+                with (patch.object(metrics, "_MATERIAL_CACHE_BYTES", 216),
+                      patch.object(metrics, "_MATERIAL_CACHE_BLOCKS", 1),
+                      patch.object(metrics, "_MaterialMembership", new=ObservedMembership)):
+                    actual = evaluate_geometry(geometry(*p), geometry(*r), cfg,
+                                               chunks=chunks)
+                self.assertEqual(actual, baseline)
+                self.assertAlmostEqual(actual["volume_iou"], expected, places=14)
+                self.assertTrue(all(ref() is None for ref in member_refs))
+                self.assertEqual(modes[-(len(p)+len(r)):],
+                                 [chunks.points < 59] * (len(p)+len(r)))
+
     def test_separated_material_groups_skip_point_plate_pairs(self):
         from rgformer import metrics
         # Each prediction matches a different, spatially separated solid.

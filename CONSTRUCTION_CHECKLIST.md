@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.322 / EC-322。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-321 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.323 / EC-323。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-322 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
 
 ## P0 · 数据与基础接口
 
@@ -1597,3 +1597,18 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项实�
 - `tests.geometry_metrics.TestSurfaceMetrics.test_surface_streamed_late_validation_and_cooperative_cancel`
 - `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`
 - `python -m unittest -v test_core（统一待验）`
+
+## EC-323 · 材料 IoU 首覆盖积分的有界候选缓存与源板工作区释放
+
+- [x] 材料首覆盖惰性访问、精确空范围复用、非空变换有界复用与及时释放，原随机积分及覆盖判定保持。
+- [x] 新增三项实际专项通过；相关92项，91通过、1 CUDA BF16跳过、0失败/错误，11.899s，退出0。
+- [x] 合成12,001目标单源两次查询原新结果一致，非空/全分离场景跟踪峰值分别下降57.17%/35.54%；非端到端性能证明。
+- [ ] 1MiB/64块是内部复用准入策略，限制的是保留非空变换的逻辑数组字节及条目，而非实际峰值内存；源/目标参数银行、精确空范围集合（随已访问空切片数增长）、当前构建/候选压缩/点板残差工作区及其他评价资源均另计。超预算非空块在后续点块中重复变换，密集重叠或大自定义分块时可能增加 CPU 耗时，最坏搜索复杂度不变；不改变未到达范围的惰性校验，不承诺固定总内存、真实 RSS 降低或任意数据提速。目标 Windows/Python3.11/PyTorch2.10.0 cu128、CUDA BF16、真实长模型/数据库、真实材料积分 RSS/耗时、完整 test_core、TensorBoard/第三方 PLY 与 P5 集中待验；保留 EC-01 至 EC-322 全部有效待验。
+
+专项入口：
+
+- `tests.geometry_metrics.TestVolumeMetrics.test_material_cache_bounds_physical_blocks_and_reuses_empty_ranges`
+- `tests.geometry_metrics.TestVolumeMetrics.test_material_cache_exact_range_keys_and_lazy_errors`
+- `tests.geometry_metrics.TestVolumeMetrics.test_material_cache_integral_preserves_order_rng_and_source_lifetime`
+- `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`
+- `python -m unittest -v test_core`（统一待验）

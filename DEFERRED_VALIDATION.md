@@ -1,6 +1,6 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.322 / EC-322。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.323 / EC-323。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
@@ -3045,3 +3045,20 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu（CUDA 不可用），Geometry EMA �
 - `tests.geometry_metrics.TestSurfaceMetrics.test_surface_streamed_late_validation_and_cooperative_cancel`
 - `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`
 - `python -m unittest -v test_core（统一待验）`
+
+## EC-323 · 材料 IoU 首覆盖积分的有界候选缓存与源板工作区释放
+
+**实测与验证状态：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5。新增3项实际专项全部通过（0.360s）；直接相关 `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation` 共92项，91通过、1项设备条件 CUDA BF16 跳过、0失败/错误，11.899s，退出码0。最初专项调用误用 TestSurfaceMetrics 类名，未执行新方法；改用实际 TestVolumeMetrics 后通过。非项目 spreadsheet runtime 启动预热警告不影响实际退出码。默认目标分块128、预建12,001目标、每次4个源局部点、连续两次同范围查询的合成测量中，旧/新真实结果完全一致。候选均与源盒重叠但不覆盖查询点时，保留变换逻辑数组字节2,592,216→1,043,928，块94→38，tracemalloc峰值2,480,724→1,062,568字节（下降57.17%），返回时存量2,405,068→974,164，带跟踪耗时0.1489→0.1724s。全部目标与源盒分离时，保留空数组块94→0，峰值183,238→118,108字节（下降35.54%），存量97,880→31,236，带跟踪耗时0.0759→0.0628s。仅为合成单源成员查询的 Python/NumPy 跟踪分配，不是进程 RSS、完整 IoU 评价或训练速度；不宣称普遍提速。
+
+**剩余边界：** 1MiB/64块是内部复用准入策略，限制的是保留非空变换的逻辑数组字节及条目，而非实际峰值内存；源/目标参数银行、精确空范围集合（随已访问空切片数增长）、当前构建/候选压缩/点板残差工作区及其他评价资源均另计。超预算非空块在后续点块中重复变换，密集重叠或大自定义分块时可能增加 CPU 耗时，最坏搜索复杂度不变；不改变未到达范围的惰性校验，不承诺固定总内存、真实 RSS 降低或任意数据提速。目标 Windows/Python3.11/PyTorch2.10.0 cu128、CUDA BF16、真实长模型/数据库、真实材料积分 RSS/耗时、完整 test_core、TensorBoard/第三方 PLY 与 P5 集中待验；保留 EC-01 至 EC-322 全部有效待验。
+
+- 目标 Windows/NumPy 复验普通、分离、薄板、极端尺度、D4/旋转、重复与密集重叠、末尾非整块、大小自定义分块、单/多点块及预算耗尽的原首覆盖积分；检查真实异常、取消及 PCG64 抽样顺序与正式/独立评价一致。
+- 对真实长模型启用可选材料 IoU，记录两类缓存准入/重复计算、实际 RSS、端到端积分时间及取消响应；不以合成跟踪替代实机表现。所有历史有效待验继续保留。
+
+专项入口：
+
+- `tests.geometry_metrics.TestVolumeMetrics.test_material_cache_bounds_physical_blocks_and_reuses_empty_ranges`
+- `tests.geometry_metrics.TestVolumeMetrics.test_material_cache_exact_range_keys_and_lazy_errors`
+- `tests.geometry_metrics.TestVolumeMetrics.test_material_cache_integral_preserves_order_rng_and_source_lifetime`
+- `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`
+- `python -m unittest -v test_core`（统一待验）

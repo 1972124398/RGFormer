@@ -1426,23 +1426,61 @@ def _material_block(source_center, source_rotation, source_half,
             center_tail[keep], relative_tail[keep])
 
 
-class _MaterialMembership:
-    """Lazy, per-source candidate blocks for the ordered first-cover integral.
+# Material membership can revisit the same source/target slices for every
+# point chunk. Retain a bounded amount of actual candidate coefficients;
+# these are internal workspace policies, not limits on any plate set.
+_MATERIAL_CACHE_BYTES = 1024 * 1024
+_MATERIAL_CACHE_BLOCKS = 64
 
-    A block is prepared only if an unresolved sample reaches it, then reused
-    for this source board's remaining point chunks. At most a linear number
-    of target coefficients is retained, never a source×target or point×target
-    global matrix. Preserve the original half-open ranges and plate order.
+
+class _MaterialMembership:
+    """Lazy, bounded per-source cache for the ordered first-cover integral.
+
+    Only reached ranges are prepared. Remember fully rejected ranges by
+    their exact (first, end) key, without retaining five empty arrays.
+    Admit nonempty blocks while the byte and entry budgets permit; later
+    blocks are evaluated in their original slices and released after use.
+    Keep admitted blocks rather than evicting them on each sequential scan:
+    an unresolved sample always visits the earlier ranges first.
     """
 
-    def __init__(self, center, rotation, half, source, plate_chunk, cancelled):
+    def __init__(self, center, rotation, half, source, plate_chunk, cancelled,
+                 *, reuse=True):
         self.center = center
         self.rotation = rotation
         self.half = half
         self.source = source
         self.plate_chunk = plate_chunk
         self.cancelled = cancelled
+        self._reuse = reuse
         self.blocks = {}
+        self._empty_ranges = set()
+        self._cached_bytes = 0
+
+    def _get_block(self, first, end):
+        key = first, end
+        if key in self._empty_ranges:
+            return None
+        block = self.blocks.get(key)
+        if block is not None:
+            return block
+        i = self.source
+        block = _material_block(
+            self.center[i], self.rotation[i], self.half[i],
+            self.center[first:end], self.rotation[first:end],
+            self.half[first:end])
+        if not len(block[2]):
+            # Record only a fully computed, conservatively rejected slice.
+            # A partial range with the same start is a different key.
+            if self._reuse:
+                self._empty_ranges.add(key)
+            return None
+        if self._reuse and len(self.blocks) < _MATERIAL_CACHE_BLOCKS:
+            size = sum(a.nbytes for a in block)
+            if size <= _MATERIAL_CACHE_BYTES - self._cached_bytes:
+                self.blocks[key] = block
+                self._cached_bytes += size
+        return block
 
     def uncovered(self, local, start, stop):
         """Return source-local samples outside every box in [start, stop)."""
@@ -1452,18 +1490,10 @@ class _MaterialMembership:
             if not len(remaining):
                 break
             end = min(first + self.plate_chunk, stop)
-            key = first, end
-            block = self.blocks.get(key)
+            block = self._get_block(first, end)
             if block is None:
-                i = self.source
-                block = _material_block(
-                    self.center[i], self.rotation[i], self.half[i],
-                    self.center[first:end], self.rotation[first:end],
-                    self.half[first:end])
-                self.blocks[key] = block
-            center_local, relative, half, center_tail, relative_tail = block
-            if not len(half):
                 continue
+            center_local, relative, half, center_tail, relative_tail = block
             residual = _local_box_residual(remaining, center_local, relative, half,
                                            center_tail, relative_tail)
             hit = (residual <= 0.).all(axis=-1).any(axis=1)
@@ -1471,6 +1501,10 @@ class _MaterialMembership:
             # enter later blocks, and disjoint blocks need no point copy.
             if hit.any():
                 remaining = remaining[~hit]
+            # Unadmitted transforms and pair workspaces must not survive
+            # into preparation of the next target range.
+            del block, center_local, relative, half, center_tail, relative_tail
+            del residual, hit
         return remaining
 
 
@@ -1500,7 +1534,8 @@ def _volume_integral(pred: _PlateSet, ref: _PlateSet, *, samples: int,
     for i in range(len(center)):
         union_count = intersection_count = 0
         membership = _MaterialMembership(center, rotation, half, i,
-                                         chunks.plates, cancelled)
+                                         chunks.plates, cancelled,
+                                         reuse=samples > chunks.points)
         for start in range(0, samples, chunks.points):
             # Even if every point is covered, consume exactly the original
             # random block. Never skip a source board's RNG draws.
@@ -1510,8 +1545,10 @@ def _volume_integral(pred: _PlateSet, ref: _PlateSet, *, samples: int,
             unique = membership.uncovered(local, 0, i)
             union_count += len(unique)
             if i < split and len(unique):
-                outside_reference = membership.uncovered(unique, split, len(center))
-                intersection_count += len(unique) - len(outside_reference)
+                intersection_count += len(unique) - len(
+                    membership.uncovered(unique, split, len(center)))
+        # Neither candidate banks nor empty-range metadata cross source boards.
+        del membership
         union_parts.append(union_count / samples)
         intersection_parts.append(intersection_count / samples)
     union = _measure_sum(measures, union_parts)
