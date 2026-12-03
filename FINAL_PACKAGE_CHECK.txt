@@ -1,3 +1,20 @@
+RGFormer v4.1.273 / EC-273 施工交付证据
+输入 Git：6222237b4c9b4e0f880c4818e7c5ee14104250e5
+输入 ZIP SHA256：446841371cf7b6c5128f4c5d36b04f563af6e9cb9d624887102d95ec01acdcaa
+
+大规模 CPU 空间均衡采样的隐式剩余总体与精确随机补点
+依据 DESIGN §2.3、§8.2，接续 EC-270–272，解决大扫描代表点不足时仍构造全长 bool mask、arange、nonzero/gather 剩余点索引及长期保留已失去用途的几何银行的问题。`rgformer/data.py` 在有效 CPU 点数至少262144且输出容量不超过有效点数四分之一、网格代表点不足时，利用按稳定网格 run 顺序递增的代表点位置 r_i 构造非递减边界 r_i-i。对原 torch.randperm(N-G) 的每个补点序号 j，通过右侧 searchsorted 求其前方被排除的代表点数，以 j+upper_bound(r_i-i,j) 精确映射回原稳定排序位置；相邻代表点形成重复边界，右侧搜索保证正确越过全部排除点。仅映射实际抽中的前缀，返回紧凑独立存储，在 randperm 前释放不再使用的 grid、rank 和紧凑 XYZ 引用。仍使用原设备、dtype、排列长度和局部 torch.Generator，保留重复记录、完整剩余候选总体、同 seed 抽中身份、最终稳定输出顺序、真实源索引、mask/padding、错误检查和 RNG 隔离；小输入、CUDA、较密输出及其他采样分支保持原路径。不修改模型结构、训练公式、配置、权重 schema、依赖或正式规范。
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5，CUDA 不可用。新增3项专项全部通过（0.273s）；`python -m unittest -v tests.foundation_data` 实际45项全部通过（19.002s，0失败/错误/跳过，退出码0，OMP/MKL/OpenBLAS=2）。覆盖首尾及相邻排除位置、重复边界、极端合法 seed、完整补点排列及 generator 状态、紧凑返回存储、重复坐标与正负零、显式 mask 隔离非法坐标、非连续布局、容量分支、真实8192点输出及 Windows spawn 对应的 Linux 实际 worker 回归。EC-272 真实源码与 EC-273 独立单线程进程2000000点对照：峰值 RSS 432476→417704 KiB（约3.4%下降），单次采样1067.13→1156.32ms（本次新版本更慢，约8.4%，不宣称速度提升），indices/points/mask 合并存储字节 SHA256 完全一致。宿主无关 spreadsheet startup 警告不影响 unittest 退出码，工程不依赖该运行时。
+
+真实旧版从输入 Git 的 `rgformer/data.py` 原文独立加载，新版直接导入正式模块。输入生成器 seed=27309，`(rand-.5)*.7`，第17条重复第0条；采样 seed=27310、capacity=8192、resolution=32；Torch/OMP/MKL/OpenBLAS 单线程。输入准备后进程 RSS 高水位旧/新322676/322508 KiB；Linux `resource.getrusage(RUSAGE_SELF).ru_maxrss` 采样后432476/417704 KiB。合并 indices、points、mask 字节 SHA256 均为 `e12e1de9b3f3d2043509ce6d9c4eb98a3bc350f68785761672d9152ea639a429`。从数学上，边界数至多为 G、映射数为 capacity-G，无需构造 N 个布尔及整长候选索引；原完整随机排列仍保留，禁止以不同随机算法替代。
+
+本轮自主复用262144点启用阈值，并选用 capacity≤N//4 的低输出密度策略，均为内部资源策略而非容量限制。实际仍需完整原 randperm(N-G)、排序、原始点及必要的源身份，因此采样器总体内存仍随 N 增长；搜索边界与补点映射额外工作量随实际 G 及补点数增长，不改变随机实现。单次人工扫描的全进程 RSS 不是补点核独占资源，单次耗时更慢，未进行统计重复，不能据此宣称整网吞吐改善。目标 Windows/Python3.11/PyTorch、CPU denormal/FTZ、不同 N/G/容量比例、实际重复率及点分布、真实 loader 冷热缓存与多worker RSS、数据等待、端到端 P5 继续统一待验。未重跑全量 test_core、真实整网 CLI/训练、CUDA/BF16、真实 TensorBoard、第三方 PLY 或真实数据 P5；EC-01 至 EC-272 全部原有效待验及历史证据保留。
+
+交付保留完整跟踪工作树、原本地 Git 历史并追加 EC-273 生产提交；SHA256SUMS.txt 覆盖除自身外全部跟踪文件。无远程推送、真实数据库、模型权重或临时训练产物。
+
+================ 原 EC-272 及更早施工证据（保留） ================
+
 RGFormer v4.1.272 / EC-272 施工交付证据
 输入 Git：e6f4bc6310071a25bdf6949a09d82bce544e0a79
 输入 ZIP SHA256：73a9616e020593c8411daba96b7b8941b91d8498fc3666b84500ab20e7963a7b

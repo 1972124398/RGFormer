@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.272 / EC-272。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-271 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.273 / EC-273。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-272 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
 
 ## P0 · 数据与基础接口
 
@@ -961,3 +961,9 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项实�
 - [x] 大 CPU 扫描网格构建分块、无显式 mask 隐式源身份、原异常优先级及随机/索引语义已实施。
 - [x] 新增3项实际功能回归；数据模块42项全部通过，真实旧源码/新源码200万点输出字节摘要一致，独立进程 RSS 对照完成。
 - [ ] 目标 Windows/Python3.11/PyTorch、FTZ、真实点云、多worker 冷热缓存及实际端到端 P5 统一待验；原累计待验继续保留。
+
+## EC-273 · 大规模 CPU 空间均衡采样的隐式剩余总体与精确随机补点
+
+- [x] 隐式剩余总体及右侧边界搜索精确映射、原 randperm/随机源/源索引、重复记录及其他分支保持。
+- [x] 新增3项功能测试；数据模块45项实际 CPU 回归全部通过；200万点真实旧新源码位级一致，独立进程 RSS 下降但单次耗时更慢。
+- [ ] 目标 Windows/Python3.11/PyTorch、真实分布/worker资源及端到端 P5 统一待验；所有原待验保留。

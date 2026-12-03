@@ -1332,6 +1332,101 @@ class TestSampling(unittest.TestCase):
         self.assertTrue(torch.equal(actual.points.view(torch.int32),
                                     x[actual.indices].view(torch.int32)))
 
+    def test_cpu_sparse_random_fill_exact_complement(self):
+        # Consecutive excluded positions produce equal boundaries; leading
+        # and trailing exclusions must not shift the wrong ordinal. The
+        # generator state and drawn order must match the old population.
+        cases = [(1, []), (9, [0]), (9, [8]), (12, [0, 1, 4, 5, 6, 11]),
+                 (12, list(range(11))), (12, list(range(1, 12))),
+                 (33, list(range(0, 33, 2))), (65539, [0, 1, 100, 65538])]
+        global_state = torch.get_rng_state().clone()
+        for n, excluded in cases:
+            representatives = torch.tensor(excluded, dtype=torch.long)
+            excluded_set = set(excluded)
+            remaining = torch.tensor([i for i in range(n) if i not in excluded_set],
+                                     dtype=torch.long)
+            for count in sorted({1, len(remaining) // 2, len(remaining)} - {0}):
+                for seed in (0, 27301, (1 << 63) - 1):
+                    with self.subTest(n=n, excluded=len(excluded), count=count, seed=seed):
+                        old_g = torch.Generator().manual_seed(seed)
+                        new_g = torch.Generator().manual_seed(seed)
+                        expected = remaining[torch.randperm(len(remaining), generator=old_g)[:count]]
+                        actual = data._cpu_sparse_random_fill(
+                            n, representatives, count, new_g)
+                        self.assertTrue(torch.equal(actual, expected))
+                        self.assertTrue(torch.equal(new_g.get_state(), old_g.get_state()))
+                        # A small result must not keep the full randperm alive.
+                        self.assertEqual(actual.untyped_storage().nbytes(),
+                                         actual.numel() * actual.element_size())
+        self.assertTrue(torch.equal(torch.get_rng_state(), global_state))
+
+    def test_cpu_sparse_random_fill_sampling_and_policy(self):
+        # Exact binary coordinates, duplicate records and signed zero.
+        # Four occupied grids; one includes a long run of coincident points.
+        # The independent stable-sort reference includes every duplicate in
+        # the remaining population, even with invalid masked coordinates.
+        x = torch.tensor([[-.75, 0., 0.], [-.625, 0., 0.],
+                          [-.25, 0., 0.], [-.125, 0., 0.],
+                          [-0., 0., 0.], [0., -0., 0.], [.25, 0., 0.],
+                          [.75, 0., 0.]], dtype=torch.float32).repeat(17, 1)
+        x = x[torch.randperm(len(x), generator=torch.Generator().manual_seed(27302))]
+        valid = torch.ones(len(x), dtype=torch.bool)
+        valid[::13] = False
+        masked = x.clone()
+        masked[~valid] = float("nan")
+        state = torch.get_rng_state().clone()
+        for cloud, mask in ((x, None), (masked, valid), (x.T.contiguous().T, None)):
+            ids = torch.arange(len(cloud)) if mask is None else mask.nonzero().flatten()
+            n = len(ids)
+            for capacity in (3, 4, 5, n // 4, n // 4 + 1, n - 1, n + 1):
+                with self.subTest(capacity=capacity, explicit_mask=mask is not None,
+                                  contiguous=cloud.is_contiguous()):
+                    expected = ids[self.reference(cloud[ids].numpy(), capacity, 4, 27303)]
+                    with patch.object(data, "_CPU_REPRESENTATIVE_MIN_POINTS", 1), \
+                         patch.object(data, "_CPU_REPRESENTATIVE_BLOCK_POINTS", 13), \
+                         patch.object(data, "_CPU_GRID_RANK_MIN_POINTS", 1), \
+                         patch.object(data, "_CPU_GRID_BUILD_MIN_POINTS", 1), \
+                         patch.object(data, "_cpu_sparse_random_fill",
+                                      wraps=data._cpu_sparse_random_fill) as draw:
+                        actual = data.spatial_sample(cloud, capacity, 4, 27303, mask)
+                    self.assertEqual(draw.call_count, int(4 < capacity <= n // 4))
+                    self.assertTrue(torch.equal(actual.indices[actual.mask], expected))
+                    self.assertTrue(torch.equal(actual.points[actual.mask].view(torch.int32),
+                                                cloud[expected].view(torch.int32)))
+                    self.assertEqual(int(actual.mask.sum()), min(n, capacity))
+                    self.assertTrue((actual.indices[~actual.mask] == 0).all())
+                    self.assertTrue((actual.points[~actual.mask] == 0).all())
+        self.assertTrue(torch.equal(torch.get_rng_state(), state))
+
+    def test_cpu_sparse_random_fill_default_large_scan(self):
+        # Use the production threshold and capacity. Compare to the old
+        # materialized complement while keeping grid representatives fixed.
+        n = data._CPU_REPRESENTATIVE_MIN_POINTS + 17
+        x = (torch.rand((n, 3), generator=torch.Generator().manual_seed(27304)) - .5) * .7
+        x[1::31] = x[::31][:len(x[1::31])]
+        state = torch.get_rng_state().clone()
+        def legacy_fill(n, representatives, count, generator):
+            other = torch.ones(n, dtype=torch.bool)
+            other[representatives] = False
+            remaining = torch.arange(n)[other]
+            return remaining[torch.randperm(len(remaining), generator=generator)[:count]]
+        with patch.object(data, "_cpu_sparse_random_fill", side_effect=legacy_fill) as old:
+            expected = data.spatial_sample(x, 8192, 32, 27305)
+        with patch.object(data, "_cpu_sparse_random_fill",
+                          wraps=data._cpu_sparse_random_fill) as draw:
+            actual = data.spatial_sample(x, 8192, 32, 27305)
+        self.assertEqual(old.call_count, 1)
+        self.assertEqual(draw.call_count, 1)
+        self.assertEqual(draw.call_args.args[0], n)
+        self.assertTrue(torch.equal(actual.indices, expected.indices))
+        self.assertTrue(torch.equal(actual.mask, expected.mask))
+        self.assertTrue(torch.equal(actual.points.view(torch.int32),
+                                    expected.points.view(torch.int32)))
+        self.assertTrue(torch.equal(actual.points.view(torch.int32),
+                                    x[actual.indices].view(torch.int32)))
+        self.assertEqual(actual.indices.unique().numel(), 8192)
+        self.assertTrue(torch.equal(torch.get_rng_state(), state))
+
     def test_near_grid_center_distance_ordering(self):
         # Ordinary coordinates, default grid resolution. Test both false
         # ties and actual reversal of unequal rounded squared distances.

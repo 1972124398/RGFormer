@@ -542,6 +542,28 @@ def _sampling_grid(xyz, grid_resolution):
     return grid
 
 
+def _cpu_sparse_random_fill(n, representatives, count, generator):
+    """Draw positions from the complement of sorted representatives.
+
+    If r_i is the i-th excluded position (zero-based), r_i - i is the
+    number of remaining positions strictly before it. These boundaries
+    are nondecreasing, including repeated values for adjacent exclusions.
+    For a remaining-population ordinal j, the number of excluded positions
+    before its source position is upper_bound(r_i - i, j). Thus j plus
+    that count is exactly the j-th position of the old stable complement.
+
+    Keep the very same CPU randperm length, dtype, device and generator:
+    duplicates remain independent records and the RNG stream is unchanged.
+    Only the drawn prefix is mapped; no N-sized mask, arange or complement
+    is needed. Return fresh compact storage, not a view of the permutation.
+    """
+    boundaries = representatives - torch.arange(
+        representatives.numel(), dtype=torch.long, device=representatives.device)
+    drawn = torch.randperm(n - representatives.numel(), generator=generator,
+                          device=representatives.device)[:count]
+    return torch.searchsorted(boundaries, drawn, right=True).add_(drawn)
+
+
 @torch.no_grad()
 def spatial_sample(points: torch.Tensor, capacity: int, grid_resolution: int,
                    seed: int, mask: torch.Tensor | None = None) -> SpaceSample:
@@ -664,12 +686,23 @@ def spatial_sample(points: torch.Tensor, capacity: int, grid_resolution: int,
                                 representatives = _grid_representatives(
                                     sx, center, groups, group_count)
                             if group_count < capacity:
-                                other = torch.ones(n, device=device, dtype=torch.bool)
-                                other[representatives] = False
-                                remaining = torch.arange(n, device=device)[other]
-                                extra = remaining[torch.randperm(
-                                    remaining.numel(), generator=g,
-                                    device=device)[:capacity-group_count]]
+                                if bounded_cpu and capacity <= n // 4:
+                                    # Representatives are in increasing
+                                    # stable-run order. The geometry banks
+                                    # are dead once they have been chosen;
+                                    # release them before the full randperm.
+                                    del grid, packed_rank, xyz
+                                    extra = _cpu_sparse_random_fill(
+                                        n, representatives, capacity - group_count, g)
+                                else:
+                                    # Small inputs, CUDA, and dense output
+                                    # keep the existing vectorized path.
+                                    other = torch.ones(n, device=device, dtype=torch.bool)
+                                    other[representatives] = False
+                                    remaining = torch.arange(n, device=device)[other]
+                                    extra = remaining[torch.randperm(
+                                        remaining.numel(), generator=g,
+                                        device=device)[:capacity-group_count]]
                                 take = torch.cat((representatives, extra))
                             else:
                                 take = representatives

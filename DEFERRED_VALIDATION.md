@@ -1,12 +1,12 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.272 / EC-272。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.273 / EC-273。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-输入 v4.1.243 曾完整执行 CPU `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；历史证据见 FINAL_PACKAGE_CHECK.txt。本版只实际执行直接相关回归，不将输入基线全量证据视为 v4.1.272 重跑。目标设备、真实数据、资源及下方待验要求不据此取消。
+输入 v4.1.243 曾完整执行 CPU `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；历史证据见 FINAL_PACKAGE_CHECK.txt。本版只实际执行直接相关回归，不将输入基线全量证据视为 v4.1.273 重跑。目标设备、真实数据、资源及下方待验要求不据此取消。
 
-最近一次生产整改 EC-272 为大规模 CPU 空间均衡采样的有界网格构建与隐式源索引。直接相关 CPU 42 项回归全部通过；目标设备、真实数据及未重跑全量回归均保持待验。
+最近一次生产整改 EC-273 为大规模 CPU 空间均衡采样的隐式剩余总体与精确随机补点。直接相关 CPU 45 项回归全部通过；目标设备、真实数据及未重跑全量回归均保持待验。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -2206,3 +2206,18 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu（CUDA 不可用），Geometry EMA �
 - `python -m unittest -v tests.foundation_data`
 
 目标设备核对 FP32 边界、非有限/越界优先级、真实无 mask 与显式 mask 源索引、实际大扫描 RSS 和供数；不要求用户本轮单独验证。
+
+## EC-273 · 大规模 CPU 空间均衡采样的隐式剩余总体与精确随机补点
+
+依据 DESIGN §2.3、§8.2，接续 EC-270–272，解决大扫描代表点不足时仍构造全长 bool mask、arange、nonzero/gather 剩余点索引及长期保留已失去用途的几何银行的问题。`rgformer/data.py` 在有效 CPU 点数至少262144且输出容量不超过有效点数四分之一、网格代表点不足时，利用按稳定网格 run 顺序递增的代表点位置 r_i 构造非递减边界 r_i-i。对原 torch.randperm(N-G) 的每个补点序号 j，通过右侧 searchsorted 求其前方被排除的代表点数，以 j+upper_bound(r_i-i,j) 精确映射回原稳定排序位置；相邻代表点形成重复边界，右侧搜索保证正确越过全部排除点。仅映射实际抽中的前缀，返回紧凑独立存储，在 randperm 前释放不再使用的 grid、rank 和紧凑 XYZ 引用。仍使用原设备、dtype、排列长度和局部 torch.Generator，保留重复记录、完整剩余候选总体、同 seed 抽中身份、最终稳定输出顺序、真实源索引、mask/padding、错误检查和 RNG 隔离；小输入、CUDA、较密输出及其他采样分支保持原路径。不修改模型结构、训练公式、配置、权重 schema、依赖或正式规范。
+
+本轮自主复用262144点启用阈值，并选用 capacity≤N//4 的低输出密度策略，均为内部资源策略而非容量限制。实际仍需完整原 randperm(N-G)、排序、原始点及必要的源身份，因此采样器总体内存仍随 N 增长；搜索边界与补点映射额外工作量随实际 G 及补点数增长，不改变随机实现。单次人工扫描的全进程 RSS 不是补点核独占资源，单次耗时更慢，未进行统计重复，不能据此宣称整网吞吐改善。目标 Windows/Python3.11/PyTorch、CPU denormal/FTZ、不同 N/G/容量比例、实际重复率及点分布、真实 loader 冷热缓存与多worker RSS、数据等待、端到端 P5 继续统一待验。未重跑全量 test_core、真实整网 CLI/训练、CUDA/BF16、真实 TensorBoard、第三方 PLY 或真实数据 P5；EC-01 至 EC-272 全部原有效待验及历史证据保留。
+
+统一验证入口：
+
+- `tests.foundation_data.TestSampling.test_cpu_sparse_random_fill_exact_complement`
+- `tests.foundation_data.TestSampling.test_cpu_sparse_random_fill_sampling_and_policy`
+- `tests.foundation_data.TestSampling.test_cpu_sparse_random_fill_default_large_scan`
+- `python -m unittest -v tests.foundation_data`
+
+目标设备重点核对实际补点总体与局部 generator 状态、连续代表点及原身份映射、容量阈值上下、不同重复率、完整随机排列峰值与实际 worker 供数。保留原完整 P0–P5 入口；不要求本轮用户单独验证。
