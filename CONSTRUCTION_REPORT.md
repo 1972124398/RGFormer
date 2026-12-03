@@ -1,3 +1,39 @@
+# RGFormer 施工证据 · v4.1.315 / EC-315
+
+## EC-315：训练参考几何 FP32 分块直建
+
+当前基线：v4.1.315 / EC-315；输入 v4.1.314 / `7eb3e41965b84ff67e1dd4c19e96e921ad56dd53`（ZIP SHA256 `e7552d7df9c969e815f7b2eaf271df5e65ee0d9519f3644be8893504075db618`）；下一次有效生产修复为 EC-316。
+
+**本轮生产优化：训练参考几何 FP32 分块直建。** DATA_SPEC §3.4、§7 与 DESIGN §8.2 要求参考保留原始 FP64 评价精度，训练目标使用 FP32。旧训练路径先把流式 JSON 的全部板件积累成 FP64 分块，再拼接完整 FP64 银行并整体转换 FP32。EC-315 让训练入口 `_read_training_geometry()` 复用原严格流式解码、板件/ID/元数据校验，只保留一个512板件 FP64 暂存块；完整或尾部块按原 NumPy FP64→FP32 转换后累计，组装独立、连续、精确形状的最终 FP32 目标 Tensor。完整 JSON 校验结束后才检查 FP32 有限性和正尺寸，不返回部分结果。公开 `read_geometry_json()`、`GeometryRecord.training_tensors()`、固定/独立评价 FP64、点云采样/缓存、正式网络、配置、损失、依赖与板数契约保持。
+
+**实测与验证状态：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5。新增两项专项与三项既有训练/评价入口专项合计5项全部通过（0.235s）。本轮直接相关 CPU 功能回归67项，65通过、2环境跳过、0失败/错误，50.332s，退出码0；覆盖严格数据读取、SQLite Dataset、固定评价、独立 JSON 评价、实际训练/部署回环及训练 CLI。小容量回环实际完成2次 update、4次 draw、5个固定评价槽；固定评价及部署由时间保护终止，不代表真实学习通过。未重跑全量 test_core。 50,000 板件、7,223,656 字节合成参考 JSON 的实际原新读取+转换结果四个字段 SHA256 逐项相同；tracemalloc 跟踪峰值 12,113,883→6,092,915 字节（降低 49.70%），最终跟踪存量均 3,014,530 字节，单次跟踪耗时 2.606→2.593 秒。该结果是已加载依赖后的合成读取/转换测量，不是 worker RSS、真实训练吞吐或学习质量证据。
+
+**剩余边界：** 训练最终 FP32 银行及拼接前 FP32 分块仍随板数增长；单个大 JSON 值、稀疏 ID、非 patches 元数据仍有原内存成本。仅消除训练完整 FP64 银行与其拼接开销，不宣称总内存固定或真实长序列训练无 OOM。固定/独立评价保持完整 FP64 参数银行。目标 Windows/Python3.11/PyTorch2.10.0 cu128、CUDA BF16、实际多 worker RSS/供数、真实数据库学习、TensorBoard/第三方 PLY、完整 test_core 及 P5 统一待验；全部历史有效待验保留。
+
+### 施工依据与实现
+
+- 原基线训练 `PlateDataset._load()` 调用精简 `read_geometry_json()` 得到完整 FP64 参数银行，随后 `training_tensors()` 再转换为 FP32；即使最终训练只需要 FP32，拼接时仍持有 FP64 分块与完整 FP64 银行。
+- 在 DATA_SPEC §3.4、§7 / DESIGN §8.2 不改变参考精度、监督语义及实际读取契约的前提下，生产 `rgformer/data.py` 新增训练专用 `_read_training_geometry()`；共用 EC-314 严格流式解码、ID 区间/稀疏去重及原 FP64 字段写入。训练在单个 FP64 暂存块内逐板写入，满块转换到自有 FP32 数值块后复用暂存；尾部仅转换有效行。最终单块直接返回或将多块按顺序拷贝到一次分配的连续 FP32 银行。
+- 先验证整个 JSON 文档的语法、元数据、唯一 ID 与 FP64 字段，后执行原 FP32 有限性、正尺寸判定；严格拒绝晚发非法记录、错误元数据及 FP32 非法转换，不返回部分训练样本。不改变公开 `GeometryRecord` 的完整/精简原始 FP64 API；评价仍使用原参考参数，训练采样缓存仅缓存输入扫描，参考逐次读取。
+- 专项覆盖实际512块边界（1、511、512、513、1024、1027板件）、负零、FP64→FP32 次正规/舍入中点/极值、紧凑张量存储、独立重读、晚发非法记录、早期 FP32 无效与后续 JSON 语法/元数据错误、实际训练/评价 Dataset 位级一致性。真实 SQLite 读取、训练更新、评价及独立推理的现有回归均保持原生产路径。
+- 实测合成输入：7223656 字节，50,000板件，原新读取四字段输出逐项 SHA256 相同；原新跟踪峰值 12113883 / 6092915 字节。哈希：{"center": "ba7f2a22b22b19ce84c124cbd8240a5d9359f43e84e3691742d7d1bcf9355674", "rotation": "3dcde5aa4ed3ecab91428f74fb2c480ab64902cd3918a5cc03c60b456ef9f4aa", "extent": "74f495c81f7042a1e4e96ce58c6011379ebfbb5741367968d6e608f133780816", "thickness": "30a742571752520ddaa5c54b3668f7ad344498d9cabde41a9a7c6ca958625447"}。不将微测解释为 RSS 或真实学习/吞吐。CPU 环境有非项目 spreadsheet runtime startup 警告，相关实际功能回归退出0。
+
+统一专项入口：
+
+- `tests.foundation_data.TestStrictData.test_training_geometry_block_promotion_preserves_stored_bits`
+- `tests.foundation_data.TestStrictData.test_training_geometry_rejects_late_invalid_records_and_fp32_conversion`
+- `tests.foundation_data.TestSnapshot.test_datasets_consume_compact_geometry_without_changing_targets`
+- `tests.foundation_data.TestSnapshot.test_training_scan_cache_reuses_only_fixed_scan`
+- `tests.foundation_data.TestSnapshot.test_datasets_accept_complete_cross_block_scientific_number`
+- `python -m unittest -q tests.foundation_data.TestStrictData tests.foundation_data.TestSnapshot tests.geometry_metrics.TestIndependentGeometryCLI tests.fixed_evaluation tests.full_workflow tests.training_cli`
+- `python -m unittest -v test_core`（统一待验）
+
+### 交付
+
+版本同步至 4.1.315，继承完整规范、正式配置、人工样例、原有测试、历史提交与待验；新增一个 EC-315 本地提交。下一轮有效施工 EC-316。
+
+---
+
 # RGFormer 施工证据 · v4.1.314 / EC-314
 
 ## EC-314：几何 JSON 跨读取块的完整数字判定

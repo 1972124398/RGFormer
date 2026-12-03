@@ -184,6 +184,111 @@ class TestStrictData(unittest.TestCase):
             self.assertEqual(empty.parameters[key].shape, (0, *want.shape[1:]))
         self.assertEqual(empty.document["termination"], "eos")
 
+    def test_training_geometry_block_promotion_preserves_stored_bits(self):
+        base = json.loads((DB.parent/"references/sample_001.json").read_text())
+        template = base.pop("patches")[0]
+        tiny = float(np.nextafter(np.float32(0), np.float32(1)))
+        maximum = float(np.finfo(np.float32).max)
+        midpoint = 1.0 + 2.0**-24
+        values = [-0.0, -5e-324, tiny, -tiny, maximum, -maximum,
+                  midpoint, float(np.nextafter(midpoint, np.inf)),
+                  float(np.nextafter(midpoint, -np.inf)), .123456789012345]
+        limit = data._GEOMETRY_JSON_PATCH_BLOCK
+        for count in (1, limit-1, limit, limit+1, 2*limit, 2*limit+3):
+            with self.subTest(count=count):
+                # Put metadata after patches to exercise the complete outer
+                # document, with varying records at every staging boundary.
+                doc = {"patches": [
+                    dict(template, patch_id=i-3,
+                         center=[values[i % len(values)], -0.0, i/7],
+                         rotation=[[0., -1., -0.0], [1., 0., 0.], [0., 0., 1.]],
+                         length=maximum if i % 2 else 2.0,
+                         width=tiny if i % 3 == 0 else .8,
+                         thickness=.123456789012345)
+                    for i in range(count)], **base, "extra": {"note": "钢板"}}
+                path = self.write(json.dumps(doc, ensure_ascii=False), ".json")
+                full = data.read_geometry_json(path)
+                expected = full.training_tensors()
+                # Production training path must not build any full-sized
+                # FP64 bank: one fixed FP64 staging block, final FP32 bank.
+                original_arrays = data._geometry_arrays
+                allocations = []
+
+                def allocate(n, *, dtype=np.float64):
+                    allocations.append((n, np.dtype(dtype)))
+                    return original_arrays(n, dtype=dtype)
+
+                with patch.object(data, "_geometry_arrays", side_effect=allocate):
+                    actual = data._read_training_geometry(path)
+                self.assertEqual([n for n, dtype in allocations
+                                  if dtype == np.dtype(np.float64)], [limit])
+                for key, want in expected.items():
+                    value = actual[key]
+                    self.assertEqual(value.dtype, torch.float32)
+                    self.assertEqual(value.device.type, "cpu")
+                    self.assertEqual(value.shape, want.shape)
+                    self.assertTrue(value.is_contiguous())
+                    self.assertEqual(value.untyped_storage().nbytes(),
+                                     value.numel() * value.element_size())
+                    self.assertEqual(value.numpy().tobytes(), want.numpy().tobytes())
+                # Repeated reads have independent writable target storage.
+                actual["center"].zero_()
+                reread = data._read_training_geometry(path)
+                self.assertEqual(reread["center"].numpy().tobytes(),
+                                 expected["center"].numpy().tobytes())
+
+    def test_training_geometry_rejects_late_invalid_records_and_fp32_conversion(self):
+        base = json.loads((DB.parent/"references/sample_001.json").read_text())
+        first = base["patches"][0]
+        base["patches"] = [dict(first, patch_id=i) for i in range(7)]
+        # FP64 values are legal for original-precision evaluation but must
+        # fail training if the resulting stored FP32 parameters are invalid.
+        with (patch.object(data, "_GEOMETRY_JSON_PATCH_BLOCK", 3),
+              patch.object(data, "_GEOMETRY_JSON_READ_CHARS", 37)):
+            for pos in (0, 2, 3, 6):
+                for change, message in (
+                    ({"center": [1e100, 0., 0.]}, "non-finite FP32 conversion"),
+                    ({"length": 1e100}, "non-finite FP32 conversion"),
+                    ({"width": 1e-100}, "size becomes nonpositive in FP32"),
+                    ({"thickness": 5e-324}, "size becomes nonpositive in FP32"),
+                ):
+                    with self.subTest(pos=pos, change=change):
+                        doc = deepcopy(base)
+                        doc["patches"][pos].update(change)
+                        path = self.write(json.dumps(doc), ".json")
+                        full = data.read_geometry_json(path)
+                        compact = data.read_geometry_json(path, retain_patches=False)
+                        for key in full.parameters:
+                            self.assertEqual(full.parameters[key].tobytes(),
+                                             compact.parameters[key].tobytes())
+                        with self.assertRaisesRegex(data.DataError, message):
+                            full.training_tensors()
+                        with self.assertRaisesRegex(data.DataError, message):
+                            data._read_training_geometry(path)
+
+            for change in ({"patch_id": 0}, {"length": 0}, {"width": True},
+                           {"center": [0., 1., "2"]}, {"step": 1}):
+                doc = deepcopy(base)
+                doc["patches"][-1].update(change)
+                with self.subTest(change=change), self.assertRaises(data.DataError):
+                    data._read_training_geometry(self.write(json.dumps(doc), ".json"))
+            # A conversion failure in an early completed block must not
+            # bypass the later strict grammar/metadata validation.
+            doc = deepcopy(base)
+            doc["patches"][0]["center"] = [1e100, 0., 0.]
+            text = json.dumps(doc)
+            for invalid, message in (
+                (text[:-1] + ', "extra": {"a":1,"a":2}}', "duplicate JSON key"),
+                (text + " trailing", "extra data"),
+                (text.replace('"schema_version": 1', '"schema_version": 2'),
+                 "invalid/missing schema_version"),
+            ):
+                with self.subTest(message=message), self.assertRaisesRegex(data.DataError, message):
+                    data._read_training_geometry(self.write(invalid, ".json"))
+            base["patches"] = []
+            with self.assertRaisesRegex(data.DataError, "invalid patches array"):
+                data._read_training_geometry(self.write(json.dumps(base), ".json"))
+
     def test_compact_geometry_json_rejects_late_invalid_records(self):
         base = json.loads((DB.parent/"references/sample_001.json").read_text())
         first = base["patches"][0]
@@ -715,7 +820,7 @@ class TestSnapshot(unittest.TestCase):
                           patch.object(data,"_read_xyz_stream",wraps=data._read_xyz_stream) as parser,
                           patch.object(data,"spatial_sample",wraps=data.spatial_sample) as sampler,
                           patch.object(index,"lookup",wraps=index.lookup) as lookup,
-                          patch.object(data,"read_geometry_json",wraps=data.read_geometry_json) as refs):
+                          patch.object(data,"_read_training_geometry",wraps=data._read_training_geometry) as refs):
                         a = ds[0]
                         self.assertEqual(parser.call_count,1)
                         self.assertEqual(sampler.call_count,1)
@@ -894,24 +999,33 @@ class TestSnapshot(unittest.TestCase):
             train = data.PlateDataset(index, 16, 32, 123)
             evaluation = data.EvaluationDataset(index, 16, 32, 123, source)
             original_reader = data.read_geometry_json
+            original_training = data._read_training_geometry
             seen = []
 
             def reader(path, **kwargs):
                 record = original_reader(path, **kwargs)
                 self.assertNotIn("patches", record.document)
-                seen.append(path)
+                seen.append(("evaluation", path))
                 return record
 
+            def training_reader(path):
+                seen.append(("training", path))
+                return original_training(path)
+
             for pos, i in enumerate(source["sample_indices"]):
-                full = original_reader(index.lookup(i).model)
-                with patch.object(data, "read_geometry_json", side_effect=reader):
+                path = index.lookup(i).model
+                full = original_reader(path)
+                with (patch.object(data, "read_geometry_json", side_effect=reader),
+                      patch.object(data, "_read_training_geometry", side_effect=training_reader)):
                     a, b = train[i], evaluation[pos]
+                self.assertEqual(seen[-2:], [("training", path), ("evaluation", path)])
                 self.assertEqual(a["sample_id"], b["sample_id"])
                 self.assertTrue(torch.equal(a["points"], b["points"]))
                 self.assertTrue(torch.equal(a["point_mask"], b["point_mask"]))
                 self.assertEqual(b["reference_count"], len(full.parameters["center"]))
                 for key, want in full.training_tensors().items():
-                    self.assertTrue(torch.equal(a["target_plates"][key], want))
+                    self.assertEqual(a["target_plates"][key].numpy().tobytes(),
+                                     want.numpy().tobytes())
                     self.assertEqual(b["reference_plates"][key].tobytes(),
                                      full.parameters[key].tobytes())
             self.assertEqual(len(seen), 2 * len(source["sample_indices"]))

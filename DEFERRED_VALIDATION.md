@@ -1,6 +1,6 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.314 / EC-314。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.315 / EC-315。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
@@ -2902,3 +2902,21 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu（CUDA 不可用），Geometry EMA �
 - `tests.foundation_data.TestStrictData.test_compact_geometry_stream_numeric_retry_still_rejects_invalid_values`
 - `tests.foundation_data.TestSnapshot.test_datasets_accept_complete_cross_block_scientific_number`
 - `python -m unittest -q tests.foundation_data.TestStrictData tests.foundation_data.TestSnapshot tests.geometry_metrics.TestIndependentGeometryCLI tests.fixed_evaluation`
+
+## EC-315 · 训练参考几何 FP32 分块直建
+
+已完成生产优化及67项真实 CPU 直接相关回归（65通过、2环境跳过、0失败/错误）；50,000板件原新实际训练转换位级一致，合成跟踪峰值降低49.70%。本轮未重跑完整 test_core，不代表真实数据库学习或目标设备验收。
+
+- 目标 Windows/Python3.11/PyTorch2.10.0 cu128 上复验实际训练读取、worker spawn、pin_memory/供数、FP64→FP32 的存储位模式、末块及严格晚发错误。参考 FP64 的固定/独立评价不得退化为 FP32。
+- 在真实不同板数、实际 worker 数及大参考文件上比较原新读取、进程峰值 RSS、供数与训练吞吐，核对 FP32 目标与实际 loss/更新；合成跟踪内存不能代替目标资源测量。
+- 训练最终 FP32 银行及拼接前 FP32 分块仍随板数增长；单个大 JSON 值、稀疏 ID、非 patches 元数据仍有原内存成本。仅消除训练完整 FP64 银行与其拼接开销，不宣称总内存固定或真实长序列训练无 OOM。固定/独立评价保持完整 FP64 参数银行。目标 Windows/Python3.11/PyTorch2.10.0 cu128、CUDA BF16、实际多 worker RSS/供数、真实数据库学习、TensorBoard/第三方 PLY、完整 test_core 及 P5 统一待验；全部历史有效待验保留。
+
+统一专项入口：
+
+- `tests.foundation_data.TestStrictData.test_training_geometry_block_promotion_preserves_stored_bits`
+- `tests.foundation_data.TestStrictData.test_training_geometry_rejects_late_invalid_records_and_fp32_conversion`
+- `tests.foundation_data.TestSnapshot.test_datasets_consume_compact_geometry_without_changing_targets`
+- `tests.foundation_data.TestSnapshot.test_training_scan_cache_reuses_only_fixed_scan`
+- `tests.foundation_data.TestSnapshot.test_datasets_accept_complete_cross_block_scientific_number`
+- `python -m unittest -q tests.foundation_data.TestStrictData tests.foundation_data.TestSnapshot tests.geometry_metrics.TestIndependentGeometryCLI tests.fixed_evaluation tests.full_workflow tests.training_cli`
+- `python -m unittest -v test_core`（统一待验）

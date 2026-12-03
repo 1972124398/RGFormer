@@ -2291,14 +2291,25 @@ class GeometryRecord:
     def training_tensors(self) -> dict[str, torch.Tensor]:
         if len(self.parameters["center"]) == 0:
             raise DataError("training reference must be nonempty")
-        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
-            arrays = {k: np.array(v, dtype=np.float32, copy=True)
-                      for k, v in self.parameters.items()}
-        if not all(np.isfinite(v).all() for v in arrays.values()):
-            raise DataError("reference has non-finite FP32 conversion")
-        if not (np.all(arrays["extent"] > 0) and np.all(arrays["thickness"] > 0)):
-            raise DataError("reference size becomes nonpositive in FP32")
-        return {k: torch.from_numpy(v) for k, v in arrays.items()}
+        return _training_tensors_from_arrays(_fp32_geometry_arrays(self.parameters))
+
+
+def _fp32_geometry_arrays(parameters):
+    """Exactly the reference float64 -> training float32 conversion."""
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        return {k: np.array(v, dtype=np.float32, copy=True)
+                for k, v in parameters.items()}
+
+
+def _training_tensors_from_arrays(arrays):
+    """Validate an owned FP32 bank and share its storage with CPU tensors."""
+    if len(arrays["center"]) == 0:
+        raise DataError("training reference must be nonempty")
+    if not all(np.isfinite(v).all() for v in arrays.values()):
+        raise DataError("reference has non-finite FP32 conversion")
+    if not (np.all(arrays["extent"] > 0) and np.all(arrays["thickness"] > 0)):
+        raise DataError("reference size becomes nonpositive in FP32")
+    return {k: torch.from_numpy(v) for k, v in arrays.items()}
 
 
 # The compact production reader keeps one JSON value at a time, not a
@@ -2412,12 +2423,12 @@ class _GeometryJSONStream:
                 return self.decoder.decode("".join(pieces))
 
 
-def _geometry_arrays(n):
+def _geometry_arrays(n, *, dtype=np.float64):
     return {
-        "center": np.empty((n, 3), dtype=np.float64),
-        "rotation": np.empty((n, 3, 3), dtype=np.float64),
-        "extent": np.empty((n, 2), dtype=np.float64),
-        "thickness": np.empty((n, 1), dtype=np.float64),
+        "center": np.empty((n, 3), dtype=dtype),
+        "rotation": np.empty((n, 3, 3), dtype=dtype),
+        "extent": np.empty((n, 2), dtype=dtype),
+        "thickness": np.empty((n, 1), dtype=dtype),
     }
 
 
@@ -2513,11 +2524,20 @@ def _store_geometry_patch(params, row, patch, i, reference, ids):
         patch.get("thickness"), f"patches[{i}].thickness", True)
 
 
-def _read_geometry_patch_bank(reader, reference):
+def _read_geometry_patch_bank(reader, reference, *, training=False):
+    """Build the requested numeric bank with the same strict FP64 parsing.
+
+    Evaluation accumulates original FP64 blocks. Training needs only FP32
+    targets: reuse one FP64 staging block and convert each filled portion
+    exactly as GeometryRecord.training_tensors does. Keep FP32 blocks, not
+    a complete FP64 reference, until the final contiguous bank is assembled.
+    FP32 validity is checked only after the entire JSON has been validated.
+    """
     if reader.peek() != "[":
         raise DataError("invalid patches array")
     reader.expect("[")
     blocks = []
+    staging = None
     ids = _GeometryPatchIds()
     n = 0
     limit = _GEOMETRY_JSON_PATCH_BLOCK
@@ -2529,11 +2549,15 @@ def _read_geometry_patch_bank(reader, reference):
                 raise DataError(f"patches[{n}]: expected object")
             patch = reader.value()
             row = n % limit
-            if row == 0:
-                blocks.append(_geometry_arrays(limit))
-            _store_geometry_patch(blocks[-1], row, patch, n, reference, ids)
+            if row == 0 and (not training or staging is None):
+                staging = _geometry_arrays(limit)
+                if not training:
+                    blocks.append(staging)
+            _store_geometry_patch(staging, row, patch, n, reference, ids)
             del patch
             n += 1
+            if training and row + 1 == limit:
+                blocks.append(_fp32_geometry_arrays(staging))
             if reader.peek() == "]":
                 break
             reader.expect(",")
@@ -2542,9 +2566,15 @@ def _read_geometry_patch_bank(reader, reference):
         raise DataError("invalid patches array")
     # IDs are only needed during validation, not for the numeric bank.
     del ids
-    if n == limit:
+    if training and n % limit:
+        # Never convert uninitialized rows of the last staging block.
+        blocks.append(_fp32_geometry_arrays(
+            {key: value[:n % limit] for key, value in staging.items()}))
+    del staging
+    if len(blocks) == 1 and (training or n == limit):
+        # A training block already owns exactly its used FP32 rows.
         return blocks[0]
-    params = _geometry_arrays(n)
+    params = _geometry_arrays(n, dtype=np.float32 if training else np.float64)
     for b, block in enumerate(blocks):
         lo = b * limit
         count = min(limit, n - lo)
@@ -2556,7 +2586,7 @@ def _read_geometry_patch_bank(reader, reference):
     return params
 
 
-def _read_geometry_compact(path, reference):
+def _read_geometry_compact(path, reference, *, training=False):
     with path.open("r", encoding="utf-8") as stream:
         reader = _GeometryJSONStream(stream)
         if reader.peek() != "{":
@@ -2575,7 +2605,7 @@ def _read_geometry_compact(path, reference):
                 keys.add(key)
                 reader.expect(":")
                 if key == "patches":
-                    params = _read_geometry_patch_bank(reader, reference)
+                    params = _read_geometry_patch_bank(reader, reference, training=training)
                 else:
                     doc[key] = reader.value()
                 if reader.peek() == "}":
@@ -2587,7 +2617,7 @@ def _read_geometry_compact(path, reference):
         _validate_geometry_metadata(doc, reference)
         if params is None:
             raise DataError("invalid patches array")
-        return GeometryRecord(params, doc)
+        return params, doc
 
 
 def read_geometry_json(path: str | Path, *, reference: bool = True,
@@ -2606,7 +2636,7 @@ def read_geometry_json(path: str | Path, *, reference: bool = True,
     path = Path(path)
     try:
         if not retain_patches:
-            return _read_geometry_compact(path, reference)
+            return GeometryRecord(*_read_geometry_compact(path, reference))
         doc = json.loads(path.read_text(encoding="utf-8"),
                          object_pairs_hook=_unique_keys, parse_constant=_reject_constant,
                          parse_float=_parse_json_float)
@@ -2623,6 +2653,22 @@ def read_geometry_json(path: str | Path, *, reference: bool = True,
         return GeometryRecord(params, doc)
     except (OSError, UnicodeError, ValueError, RecursionError) as exc:
         raise DataError(f"{path}: {exc}") from exc
+
+
+def _read_training_geometry(path: str | Path) -> dict[str, torch.Tensor]:
+    """Strict schema-1 reference read directly into owned CPU FP32 targets.
+
+    The same stream decoder, FP64 scalar/shape checks, ID validation and
+    metadata checks are used as for formal evaluation. No full FP64 bank
+    or original patches document is retained for this training-only path.
+    """
+    path = Path(path)
+    try:
+        arrays, _ = _read_geometry_compact(path, True, training=True)
+        return _training_tensors_from_arrays(arrays)
+    except (OSError, UnicodeError, ValueError, RecursionError) as exc:
+        raise DataError(f"{path}: {exc}") from exc
+
 
 @dataclass(frozen=True)
 class SnapshotMetadata:
@@ -2921,10 +2967,10 @@ class PlateDataset(Dataset):
     def _load(self, record: SampleRecord):
         try:
             points, point_mask = self._training_scan(record)
-            ref = read_geometry_json(record.model, retain_patches=False)
+            targets = _read_training_geometry(record.model)
             return {"points": points, "point_mask": point_mask,
                     "sample_index": record.sample_index, "sample_id": record.sample_id,
-                    "target_plates": ref.training_tensors()}
+                    "target_plates": targets}
         except (DataError, OSError) as exc:
             raise DataError(f"sample_index={record.sample_index}, sample_id={record.sample_id!r}: {exc}") from exc
 
