@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.274 / EC-274。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-273 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.275 / EC-275。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-274 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
 
 ## P0 · 数据与基础接口
 
@@ -973,3 +973,9 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项实�
 - [x] 精确整数 rank 预选、完整选中 run、稳定源索引及共享代表点内核已实施；原密集、补点和宽键回退保持。
 - [x] 新增3项实际功能测试；数据模块48项全部通过；200万点真实旧新源码字节一致，实际排序规模及CPU人工计时对照完成。
 - [ ] 目标 Windows/Python3.11/PyTorch/NumPy、FTZ、实际分布/worker/资源及端到端 P5 统一待验；原有效待验保留。
+
+## EC-275 · 大规模 CPU 已选网格的有界最近点候选预筛选
+
+- [x] 完整选中网格分块全局最小值、原近候选带、稳定源身份、重复点保留及稠密回退已实施；不改原随机补点及 CUDA 路径。
+- [x] 新增3项实际功能测试；数据模块51项全部通过；150万点实际新旧源码输出位级一致，排序规模及 CPU 人工计时对照完成。
+- [ ] 目标 Windows/Python3.11/PyTorch/NumPy、FTZ、候选密度/回退、真实多worker RSS 与数据等待及端到端 P5 统一待验；原有效待验保留。

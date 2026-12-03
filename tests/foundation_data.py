@@ -1550,6 +1550,139 @@ class TestSampling(unittest.TestCase):
                                     x[actual.indices].view(torch.int32)))
         self.assertTrue(torch.equal(state, torch.get_rng_state()))
 
+    def test_cpu_selected_near_candidates_complete_global_band(self):
+        # The FP32 rounded minimum is the wrong point for this pair.
+        # Keep both contenders and their repeated identities across
+        # admission blocks; distant records must not enter XYZ sorting.
+        pair = torch.tensor([[.026985999196767807, .015474237501621246,
+                              .03189665824174881],
+                             [.026986001059412956, .015474236570298672,
+                              .03189665824174881]])
+        center = torch.full((3,), 1/32)
+        self.assertEqual(int((pair-center).square().sum(-1).argmin()), 1)
+        self.assertEqual(int((pair.double()-center.double()).square().sum(-1).argmin()), 0)
+        far = torch.tensor([[0., 0., 0.], [.062, .062, .062]])
+        # Include a second cell with equal-distance distinct points, signed
+        # zero at the boundary of the first, and arbitrary source ordering.
+        second = torch.tensor([[.078125, .03125, .03125],
+                               [.109375, .03125, .03125]])
+        x = torch.cat((far.repeat(20, 1), pair.repeat(3, 1),
+                       (far + torch.tensor([.0625, 0., 0.])).repeat(20, 1),
+                       second.repeat(3, 1)))
+        x[0, 0] = -0.
+        x = x[torch.randperm(len(x), generator=torch.Generator().manual_seed(27503))]
+        grid = data._sampling_grid(x, 32)
+        rank = data._cpu_grid_rank(grid)
+        positions = torch.arange(len(x))
+        ranks = rank.unique(sorted=True)
+        lengths = torch.bincount(rank)
+        with patch.object(data, "_CPU_SELECTED_NEAR_MIN_POINTS", 1), \
+             patch.object(data, "_CPU_SELECTED_NEAR_BLOCK_POINTS", 7):
+            candidates, counts = data._cpu_selected_near_candidates(
+                x, grid, rank, positions, ranks, 32)
+            # Independent construction of the complete admitted source set.
+            exact_centers = (grid.float() + .5) / 16
+            dist = (x - exact_centers).square().sum(-1)
+            expected = torch.zeros(len(x), dtype=torch.bool)
+            for key in ranks:
+                member = rank == key
+                minimum = dist[member].min()
+                expected |= member & (dist <= data._grid_distance_cutoff(minimum))
+            self.assertTrue(torch.equal(candidates, positions[expected]))
+            self.assertEqual(counts.tolist(), [6, 6])
+            chosen = data._cpu_selected_grid_representatives(
+                x, grid, rank, positions, lengths, ranks, 32)
+        ref = []
+        for key in ranks:
+            rows = (rank == key).nonzero().flatten().tolist()
+            ref.append(min(rows, key=lambda i: (
+                float((x[i].double() - exact_centers[i].double()).square().sum()),
+                tuple(x[i].tolist()), i)))
+        self.assertEqual(chosen.tolist(), ref)
+
+    def test_cpu_selected_near_sampling_dense_sparse_and_fallback(self):
+        # Exercise both production occupancy selectors, masks and original
+        # source identities. Sparse ranks exceed uint32; every selected
+        # cell is complete before the minimum/admission passes.
+        for res, keys in (
+                (32, torch.arange(-12, 12)[:, None] * torch.tensor([1, 0, 0])),
+                (4096, torch.arange(-12, 12)[:, None] * torch.tensor([89, 83, 71]))):
+            with self.subTest(res=res):
+                centers = (keys.float() + .5) * 2 / res
+                rows = []
+                for i, center in enumerate(centers):
+                    far = center + torch.tensor([.75, -.75, .75]) / res
+                    near = center + torch.tensor([-.125, .125, 0.]) / res
+                    tie = center + torch.tensor([.125, -.125, 0.]) / res
+                    rows.extend([far] * 24 + [near, tie, near])
+                cloud = torch.stack(rows)
+                cloud = cloud[torch.randperm(len(cloud),
+                    generator=torch.Generator().manual_seed(27504))]
+                cloud = torch.cat((cloud, torch.full((1, 3), float("nan")))).T.contiguous().T
+                mask = torch.ones(len(cloud), dtype=torch.bool)
+                mask[-1] = False
+                valid = mask.nonzero().flatten()
+                cap, seed = 4, 27505
+                ref = valid[self.reference(cloud[valid].numpy(), cap, res, seed)]
+                state = torch.get_rng_state().clone()
+                # The first fixture has a small dense rank span; the
+                # second must use sparse rank ordering and lookup.
+                cells = 1 << 20 if res == 32 else 0
+                with patch.object(data, "_CPU_GRID_RANK_MIN_POINTS", 1), \
+                     patch.object(data, "_CPU_GRID_OCCUPANCY_MAX_CELLS", cells), \
+                     patch.object(data, "_CPU_SPARSE_OCCUPANCY_MIN_POINTS", 1), \
+                     patch.object(data, "_CPU_SELECTED_NEAR_MIN_POINTS", 1), \
+                     patch.object(data, "_CPU_SELECTED_NEAR_BLOCK_POINTS", 13):
+                    with patch.object(data, "_CPU_SELECTED_NEAR_MIN_POINTS", 10**9):
+                        expected = data.spatial_sample(cloud, cap, res, seed, mask)
+                    with patch.object(data, "_stable_ranked_point_order",
+                                      wraps=data._stable_ranked_point_order) as sorter:
+                        actual = data.spatial_sample(cloud, cap, res, seed, mask)
+                    sorter.assert_called_once()
+                    self.assertEqual(len(sorter.call_args.args[0]), 3*cap)
+                    self.assertTrue(torch.equal(actual.indices, ref))
+                    self.assertTrue(torch.equal(actual.indices, expected.indices))
+                    self.assertTrue(torch.equal(actual.points.view(torch.int32),
+                                                expected.points.view(torch.int32)))
+                    self.assertTrue(torch.equal(actual.mask, expected.mask))
+                    # No candidate reduction for a dense admission set.
+                    duplicates = centers.repeat_interleave(27, dim=0)
+                    with patch.object(data, "_stable_ranked_point_order",
+                                      wraps=data._stable_ranked_point_order) as sorter:
+                        full = data.spatial_sample(duplicates, cap, res, seed)
+                    self.assertEqual(len(sorter.call_args.args[0]), 27*cap)
+                    self.assertEqual(full.indices.tolist(),
+                                     self.reference(duplicates.numpy(), cap, res, seed))
+                self.assertTrue(torch.equal(torch.get_rng_state(), state))
+
+    def test_cpu_selected_near_default_large_scan(self):
+        # Actual default input capacity and resolution, above admission
+        # threshold. Compare exact output with the real full selected sort.
+        n = 1200000
+        cloud = (torch.rand((n, 3),
+                 generator=torch.Generator().manual_seed(27501)) - .5) * 1.8
+        cloud[1::31] = cloud[::31][:len(cloud[1::31])]
+        before = torch.get_rng_state().clone()
+        with patch.object(data, "_CPU_SELECTED_NEAR_MIN_POINTS", 10**9), \
+             patch.object(data, "_stable_ranked_point_order",
+                          wraps=data._stable_ranked_point_order) as full:
+            expected = data.spatial_sample(cloud, 8192, 32, 27502)
+        with patch.object(data, "_stable_ranked_point_order",
+                          wraps=data._stable_ranked_point_order) as compact:
+            actual = data.spatial_sample(cloud, 8192, 32, 27502)
+        full.assert_called_once()
+        compact.assert_called_once()
+        original_size = len(full.call_args.args[0])
+        compact_size = len(compact.call_args.args[0])
+        self.assertGreaterEqual(original_size, data._CPU_SELECTED_NEAR_MIN_POINTS)
+        self.assertGreaterEqual(compact_size, 8192)
+        self.assertLessEqual(compact_size, original_size // 4)
+        self.assertTrue(torch.equal(actual.indices, expected.indices))
+        self.assertTrue(torch.equal(actual.points.view(torch.int32),
+                                    expected.points.view(torch.int32)))
+        self.assertTrue(torch.equal(actual.mask, expected.mask))
+        self.assertTrue(torch.equal(before, torch.get_rng_state()))
+
     def test_near_grid_center_distance_ordering(self):
         # Ordinary coordinates, default grid resolution. Test both false
         # ties and actual reversal of unequal rounded squared distances.

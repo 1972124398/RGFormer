@@ -436,22 +436,100 @@ _CPU_GRID_OCCUPANCY_MAX_CELLS = 1 << 20
 _CPU_SPARSE_OCCUPANCY_MIN_POINTS = 262144
 
 
+# For a large over-capacity draw, only the nearest-center admission band
+# can influence its representative. The unselected records never enter a
+# random-fill population on this branch. Bound both scans and keep the
+# existing full-sort path when admission is dense.
+_CPU_SELECTED_NEAR_MIN_POINTS = 262144
+_CPU_SELECTED_NEAR_BLOCK_POINTS = 65536
+
+
+def _cpu_selected_near_candidates(xyz, grid, rank, positions, selected_ranks,
+                                  grid_resolution):
+    """Return a stable subsequence and its per-grid lengths, or None.
+
+    All records of every selected grid participate in the first (minimum)
+    pass. The second pass uses exactly the shared FP32 admission band.
+    A removed record is strictly outside that band, so cannot be the
+    rounded minimum or enter the original compensated comparison.
+    Retain *all* admitted duplicates until the stable XYZ sort: only then
+    may the original representative kernel resolve source-order ties.
+    """
+    total = positions.numel()
+    count = selected_ranks.numel()
+    # A dense admission set would pay twice for little sorting reduction.
+    budget = total // 4
+    if total < _CPU_SELECTED_NEAR_MIN_POINTS or count > budget:
+        return None
+    block = _CPU_SELECTED_NEAR_BLOCK_POINTS
+
+    # Dense occupied-grid draws (the default normalized scan) can resolve
+    # a key in O(1) with the same bounded observed-box policy as occupancy.
+    # Sparse wide ranks need no dense table: search exact sorted int64 keys.
+    first_rank = int(selected_ranks[0])
+    span = int(selected_ranks[-1]) - first_rank + 1
+    lookup = None
+    if span <= min(_CPU_GRID_OCCUPANCY_MAX_CELLS, 4 * total):
+        # Every source row belongs to a selected rank by construction
+        # in both callers. Unselected slots are never read.
+        lookup = torch.empty(span, dtype=torch.long, device=xyz.device)
+        lookup[selected_ranks - first_rank] = torch.arange(count, device=xyz.device)
+
+    def values(lo, hi):
+        source = positions[lo:hi]
+        keys = rank[source]
+        group = (lookup[keys - first_rank] if lookup is not None else
+                 torch.searchsorted(selected_ranks, keys))
+        centers = (grid[source].float() + 0.5) * 2 / grid_resolution
+        distance = (xyz[source] - centers).square().sum(dim=-1)
+        return source, group, distance
+
+    minima = xyz.new_full((count,), float("inf"))
+    for lo in range(0, total, block):
+        _, group, distance = values(lo, min(lo + block, total))
+        if not bool(torch.isfinite(distance).all()):
+            raise DataError("non-finite distance to sampling grid center")
+        minima.scatter_reduce_(0, group, distance, reduce="amin", include_self=True)
+    cutoff = _grid_distance_cutoff(minima)
+
+    admitted = []
+    lengths = torch.zeros(count, dtype=torch.long, device=xyz.device)
+    used = 0
+    for lo in range(0, total, block):
+        source, group, distance = values(lo, min(lo + block, total))
+        near = distance <= cutoff[group]
+        kept = source[near]
+        used += kept.numel()
+        if used > budget:
+            return None
+        admitted.append(kept)
+        lengths.scatter_add_(0, group[near], torch.ones_like(kept))
+    return torch.cat(admitted), lengths
+
+
 def _cpu_selected_grid_representatives(xyz, grid, rank, positions, lengths,
-                                       grid_resolution):
+                                       selected_ranks, grid_resolution):
     """Finish a draw from complete selected runs with stable source ties.
 
     `positions` must retain source order within each rank (but need not
-    have the ranks in source order). `lengths` is in increasing rank order.
-    Sorting only those complete runs therefore gives exactly the same
-    representative identities as sorting the whole scan first.
+    have the ranks in source order). `lengths` corresponds to increasing
+    `selected_ranks`. All selected runs are complete on entry. When the
+    bounded admission pass succeeds, the remaining stable subsequence
+    contains every potential representative; otherwise sort all records.
     """
     total = positions.numel()
     capacity = lengths.numel()
-    local_rank = rank[positions]
     if total == capacity:
-        return positions[torch.argsort(local_rank, stable=True)]
+        return positions[torch.argsort(rank[positions], stable=True)]
 
-    order = _stable_ranked_point_order(xyz[positions], local_rank)
+    near = _cpu_selected_near_candidates(
+        xyz, grid, rank, positions, selected_ranks, grid_resolution)
+    if near is not None:
+        positions, lengths = near
+        total = positions.numel()
+    # Even if every grid now has a single admitted record, keep the
+    # common exact rank/XYZ representative path for the compact workset.
+    order = _stable_ranked_point_order(xyz[positions], rank[positions])
     positions = positions[order]
     if total >= _CPU_REPRESENTATIVE_MIN_POINTS:
         starts = lengths.cumsum(0) - lengths
@@ -508,9 +586,10 @@ def _cpu_select_sparse_over_capacity(xyz, grid, rank, capacity, grid_resolution,
     local_start = lengths.cumsum(0) - lengths
     indices = torch.arange(total, device=xyz.device) + (first - local_start)[groups]
     positions = rank_order[indices]
+    selected_ranks = rank[rank_order[first]]
     del rank_order, indices, groups, local_start, first
     return _cpu_selected_grid_representatives(
-        xyz, grid, rank, positions, lengths, grid_resolution)
+        xyz, grid, rank, positions, lengths, selected_ranks, grid_resolution)
 
 
 def _cpu_select_over_capacity(xyz, grid, rank, capacity, grid_resolution, seed):
@@ -556,7 +635,8 @@ def _cpu_select_over_capacity(xyz, grid, rank, capacity, grid_resolution, seed):
     # flatnonzero preserves the source order of the already filtered xyz.
     positions = torch.from_numpy(np.flatnonzero(keep[rank_np]))
     return _cpu_selected_grid_representatives(
-        xyz, grid, rank, positions, torch.from_numpy(lengths), grid_resolution)
+        xyz, grid, rank, positions, torch.from_numpy(lengths),
+        torch.from_numpy(selected), grid_resolution)
 
 
 # Grid preparation for large CPU scans. The final signed-int64 grid is

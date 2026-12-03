@@ -1,4 +1,33 @@
-# RGFormer 施工证据 · v4.1.274 / EC-274
+# RGFormer 施工证据 · v4.1.275 / EC-275
+
+## EC-275：大规模 CPU 已选网格的有界最近点候选预筛选
+
+- 输入：v4.1.274 / `cf9b1775a3b50fa8c62a30a2774906fd19711e0c`，ZIP SHA256 `ed9bab2ae31e6ff334c0bc131b64efb68048697128162ed7629d5cc310e52280`。
+- 输出：v4.1.275 / EC-275；下一次有效施工为 EC-276。
+- 生产文件：`rgformer/data.py`；功能回归：`tests/foundation_data.py`。
+
+### 生产问题与修复
+
+依据 DESIGN §2.3、§8.2，接续 EC-270–274，解决大规模 CPU 超容量抽格后仍对选中完整网格内所有远距离记录进行 XYZ 稳定排序的资源冗余。`rgformer/data.py` 在密集或稀疏整数 rank 占用预选成功后、入选记录不少于262144且选中网格数不超过入选记录数四分之一时，按65536条记录分块两遍计算：先对每个完整选中网格求原 FP32 平方距离全局最小值并检查非有限距离，再使用原 `_grid_distance_cutoff` 收集全部近最小候选，保留源顺序、重复记录及每格候选长度。密集 rank 采用有界直接槽映射，宽稀疏 rank 使用精确 int64 searchsorted。只有候选总数不超过入选记录数四分之一才继续紧凑稳定 rank/XYZ 排序及原代表点内核；候选过密则回退到完整入选 run 排序。筛选不替代精确比较，不改变并列规则，不独立选择块内赢家，不丢弃近候选或重复点身份，不改变原 randperm、完整候选网格总体、最终顺序、真实源索引、mask/padding、补点或 CUDA 路径。正式结构、容量、配置、数据契约、训练公式、依赖及权重 schema 不变。
+
+### 实际功能证据
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5，CUDA 不可用。新增3项专项通过（0.288s）；`python -m unittest -v tests.foundation_data` 实际51项全部通过（17.127s，0失败/错误/跳过，退出码0，OMP/MKL/OpenBLAS=2）。覆盖 FP32 距离真实反序、跨块完整候选带、精确同距与重复源身份、密集及超过 uint32 的稀疏 rank、显式 mask 隔离 NaN、非连续布局、过密回退、独立参考、RNG 隔离及默认容量大扫描。EC-274 原源码及 EC-275 生产源码真实对照150万点、capacity=8192、resolution=32、输入 seed=27501、采样 seed=27502，进入稳定 rank/XYZ 排序的记录453720→8451。三轮交替无插桩计时旧版286.99/192.59/197.31ms，新版104.12/101.24/112.95ms，中位数197.31→104.12ms，六次 indices/points/mask 合并 SHA256 一致。仅为该人工 CPU 扫描，不代表实际学习或整网吞吐。
+
+人工输入为 `(torch.rand((1500000,3),generator=...)-.5)*1.8`，`x[1::31]=x[::31][:len(x[1::31])]`。输入 ZIP 的实际 data.py 单独编译加载，与当前生产源码对照；一次计数插桩测得完整入选排序453720条与候选排序8451条，计时三轮使用未插桩实际实现。合并 SHA256 `b7d987372f529e70ab165e577ba45e0ee677df8c76766000c838a0a20876f499`。新增测试初次写入时出现双重行延续符语法错误，已修正，随后三项专项及完整数据模块全部通过。宿主无关 spreadsheet runtime warmup 警告未影响 unittest，工程不依赖该运行时。
+
+### 边界与累计待验
+
+本轮自主选择262144条入选记录启用阈值、65536记录扫描块及四分之一候选预算，均为内部性能策略而非数据、网格或模型容量限制。完整入选记录及原 grid/rank/XYZ、随机抽格、必要排序与候选索引仍可能随输入增长；收集候选及拼接也有额外工作区，未测峰值 RSS。高度重复、几何并列或候选过密时会在额外最小值扫描及部分候选收集后回退，可能更慢；不宣称全分布加速或整个采样器固定内存。仍遵守原 FP32 最小值、近候选准入及两字精化的边界，不承诺全域正确舍入。目标 Windows/Python3.11/PyTorch/NumPy、CPU denormal/FTZ、实际候选密度/重复率、阈值及回退比例、多 worker 冷热缓存、峰值 RSS、数据等待、默认容量与端到端 P5 统一待验。未重跑全量 test_core、真实整网 CLI/训练、CUDA/BF16、真实 TensorBoard、第三方 PLY 或真实数据 P5；EC-01 至 EC-274 全部原有效待验及历史证据保留。
+
+集中验证入口：
+
+- `tests.foundation_data.TestSampling.test_cpu_selected_near_candidates_complete_global_band`
+- `tests.foundation_data.TestSampling.test_cpu_selected_near_sampling_dense_sparse_and_fallback`
+- `tests.foundation_data.TestSampling.test_cpu_selected_near_default_large_scan`
+- `python -m unittest -v tests.foundation_data`
+
+目标设备集中核对完整选中 run、跨块最小值和近距反序、重复及正负零、真实源身份、稀疏 rank 映射、阈值上下和过密回退；按真实扫描分布记录排序规模、候选密度、额外扫描成本、RSS、worker 供数及端到端耗时。不要求用户本轮分散验证。
 
 ## EC-274：大规模 CPU 稀疏网格的精确整数占用预选择与局部代表点计算
 
