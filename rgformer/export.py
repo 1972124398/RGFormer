@@ -1,8 +1,9 @@
 """Exclusive result publication and normalized-coordinate geometry export (DESIGN §10.2)."""
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
+from itertools import islice
 import json
 import logging
 import os
@@ -231,6 +232,9 @@ _COLORED_VERTEX = np.dtype(_VERTEX.descr +
                            [("red", "u1"), ("green", "u1"), ("blue", "u1")])
 _FACE = np.dtype([("count", "u1"), ("vertex_indices", "<i4", (3,))])
 _CHUNK = 4096
+# Keep JSON encoding batches much smaller than the numeric PLY chunks.
+# This is an export buffering size, never a prediction or generation limit.
+_PREDICTION_JSON_CHUNK = 128
 
 
 def _parameters(parameters: Mapping) -> tuple[np.ndarray, ...]:
@@ -251,20 +255,71 @@ def _parameters(parameters: Mapping) -> tuple[np.ndarray, ...]:
     return tuple(arrays)
 
 
-def prediction_document(parameters: Mapping, termination: str) -> dict:
-    """Schema-1 prediction, in ADD order; never infer or relabel termination."""
+def _prediction_metadata(termination: str) -> dict:
     from .data import GEOMETRY_METADATA
 
     if termination not in _TERMINATIONS:
         raise ValueError(f"invalid generation termination: {termination!r}")
-    center, rotation, extent, thickness = _parameters(parameters)
-    patches = [
-        dict(patch_id=i, step=i + 1, center=c.tolist(), rotation=r.tolist(),
-             length=float(e[0]), width=float(e[1]), thickness=float(h[0]))
-        for i, (c, r, e, h) in enumerate(zip(center, rotation, extent, thickness))
-    ]
     return dict(GEOMETRY_METADATA, generation="autoregressive",
-                termination=termination, patches=patches)
+                termination=termination)
+
+
+def _prediction_patches(arrays: tuple[np.ndarray, ...]) -> Iterator[dict]:
+    """Construct exactly one schema-1 patch at a time, in ADD order."""
+    for i, (c, r, e, h) in enumerate(zip(*arrays)):
+        yield dict(patch_id=i, step=i + 1, center=c.tolist(), rotation=r.tolist(),
+                   length=float(e[0]), width=float(e[1]), thickness=float(h[0]))
+
+
+def prediction_document(parameters: Mapping, termination: str) -> dict:
+    """Materialized schema-1 prediction for callers needing a Python document.
+
+    Deployment uses write_prediction_json instead, sharing these field
+    constructors and validation without retaining a Python list of patches.
+    """
+    metadata = _prediction_metadata(termination)
+    arrays = _parameters(parameters)
+    return dict(metadata, patches=list(_prediction_patches(arrays)))
+
+
+def write_prediction_json(path: str | Path, parameters: Mapping,
+                          termination: str) -> None:
+    """Publish a schema-1 prediction with bounded patch encoding batches.
+
+    Validate the same geometry/termination as prediction_document before
+    publication. The numeric parameter arrays still belong to the caller (or
+    are promoted by _parameters); only the additional Python patch objects
+    and their JSON text are streamed. Preserve the legacy indent=2 layout,
+    UTF-8, field order, numeric representations and final newline.
+    """
+    metadata = _prediction_metadata(termination)
+    arrays = _parameters(parameters)
+
+    def write(stream):
+        encoder = json.JSONEncoder(ensure_ascii=False, allow_nan=False, indent=2)
+        # Metadata is a nonempty fixed-schema object, so indent=2 ends with
+        # a newline and closing brace. Open its last member (the patch array)
+        # instead of encoding an entire document or relying on lazy list
+        # subclasses / private JSONEncoder internals.
+        stream.write(encoder.encode(metadata)[:-2])
+        stream.write(',\n  "patches": [')
+        patches = _prediction_patches(arrays)
+        first = True
+        # Encoding a small list amortizes encoder construction and avoids
+        # creating a fresh recursive encoder for every single patch.
+        while batch := list(islice(patches, _PREDICTION_JSON_CHUNK)):
+            stream.write("\n" if first else ",\n")
+            # A nonempty indent=2 JSON array has outer "[\\n" / "\\n]".
+            # Remove only that framing and shift its contents two spaces
+            # to match their nesting in the prediction object. The encoder
+            # handles all numbers/escaping, including any string newlines.
+            body = encoder.encode(batch)[2:-2]
+            stream.write("  " + body.replace("\n", "\n  "))
+            first = False
+            del batch, body
+        stream.write("]\n}\n" if first else "\n  ]\n}\n")
+
+    _write_exclusive(path, write, mode="w", encoding="utf-8", newline="\n")
 
 
 def _header(vertex_count: int, face_count: int, color: bool) -> bytes:

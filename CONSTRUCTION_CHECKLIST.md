@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.306 / EC-306。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-305 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.307 / EC-307。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-306 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
 
 ## P0 · 数据与基础接口
 
@@ -1341,3 +1341,17 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项实�
 - `tests.inference_exports.TestPLYGeometry.test_json_result_streams_without_full_encode_and_preserves_bytes`
 - `tests.inference_exports.TestPLYGeometry.test_json_stream_failure_cleans_partial_temporary_file`
 - `python -m unittest -q tests.inference_exports tests.geometry_metrics tests.checkpoint_files`（本轮87项通过）
+
+## EC-307 · 大型预测板件记录有界分批 JSON 原子导出
+
+- [x] 生产推理直接流式生成 Schema-1 记录；最多128条编码批次，严格 JSON、原字节布局、ADD 顺序、所有终止状态、空输出与原子发布保持。
+- [x] 新增3项真实导出功能专项，增强既有竞争推理真实 ADD 回读；19项推理/导出测试全部通过；20,000条合成记录逐字节一致及额外 Python 分配峰值降低98.59%。
+- [ ] 目标环境、真实超长输出、整流程资源及 P5 集中待验；不消除完整数值参数银行/生成快照内存，不删除历史有效待验。
+
+专项入口：
+
+- `tests.inference_exports.TestPLYGeometry.test_prediction_writer_preserves_schema_bytes_and_order`
+- `tests.inference_exports.TestPLYGeometry.test_prediction_writer_consumes_bounded_batches`
+- `tests.inference_exports.TestPLYGeometry.test_prediction_writer_validation_and_atomic_failure`
+- `tests.inference_exports.TestRealInference.test_competing_inferences_rejected_before_model_load`
+- `python -m unittest -q tests.inference_exports`（本轮19项通过）

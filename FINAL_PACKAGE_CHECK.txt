@@ -1,3 +1,20 @@
+RGFormer v4.1.307 / EC-307 施工交付证据
+输入 Git：d7fb645638692cebf36894f4495e329b6cf064a6
+输入 ZIP SHA256：1e7aac94276761f0fab3e3ff3e698a4596ca2d780d15b604cb9fcf66bf65bee5
+输出版本：v4.1.307 / EC-307；下一次有效生产修复 EC-308。
+
+**本轮生产优化：大型预测板件记录有界分批 JSON 原子导出。** `write_prediction_json()` 由独立推理直接调用，复用 `prediction_document()` 的 Schema-1 元数据、几何校验与 ADD 顺序字段构造；逐板产生记录，最多128条组成一个编码批次，写入 EC-301 同目录私有临时文件。不再构造完整 Python patches 列表，也不构造整份 JSON 字符串。原 UTF-8、严格有限值、字段顺序、缩进、换行、异常清理、无覆盖发布及 run.json 最后发布均保持。原 `prediction_document()` 和通用 `write_json_result()` 接口保留；批大小不是板数限制，不改变生成、训练、配置或依赖。
+
+**功能回归：** `python -m unittest -q tests.inference_exports`：19项通过，8.371s，0失败/错误/跳过。
+
+**大型文档测量：** 20,000条合成板件、8,385,149字节 JSON 与原物化文档+流式写入路径逐字节一致。预先加载依赖并构造 FP64 参数数组后，tracemalloc 导出阶段额外分配峰值从22,063,459字节降至310,360字节（98.59%下降）；单次启用 tracemalloc 的计时约1.848s→0.973s，仅为合成微测，不代表真实吞吐或 RSS。 实际字节比较相等；对照为保留的物化文档接口+EC-306通用写入器。
+
+**未执行/待验：** 本轮只消除完整 Python 板件文档与整份序列化文本的额外保留；`GenerationResult.plates`、`parameters_from_plates()` 的完整 FP64 参数银行及 `_parameters()` 的校验/必要类型提升仍随板件数增长，不宣称全流程固定内存。目标 Windows/Python3.11/CUDA/BF16、真实超长生成的端到端 RSS/耗时、磁盘满/权限、特殊文件系统、第三方 JSON/PLY、真实数据库学习及 P5 待统一验证。未重跑全量 `test_core`、完整训练或其他模块回归；EC-01 至 EC-306 全部有效待验保留。
+
+交付方式：完整源码、配置、正式规范、样例、既有测试与本地 Git 历史，新增 EC-307 提交；`SHA256SUMS.txt` 记录除自身以外全部跟踪工作树文件。无远程推送。
+
+---
+
 RGFormer v4.1.306 / EC-306 施工交付证据
 输入 Git：cc9800dbd171733202a4c5cdc07b804bdaa215a0
 输入 ZIP SHA256：c6caf82c788b8fc5ceef83e615dab479a8b92495141ec87b6d50b3c0fb55eafe

@@ -1,3 +1,21 @@
+# RGFormer 施工证据 · v4.1.307 / EC-307
+
+## EC-307：大型预测板件记录有界分批 JSON 原子导出
+
+- 输入：v4.1.306 / `d7fb645638692cebf36894f4495e329b6cf064a6`，ZIP SHA256 `1e7aac94276761f0fab3e3ff3e698a4596ca2d780d15b604cb9fcf66bf65bee5`；输入 Git 工作树干净。
+- 输出：v4.1.307 / EC-307；下一次有效生产修复为 EC-308。
+- 生产代码：`rgformer/export.py`、`rgformer/inference.py`；功能测试：`tests/inference_exports.py`。
+
+**本轮生产优化：大型预测板件记录有界分批 JSON 原子导出。** `write_prediction_json()` 由独立推理直接调用，复用 `prediction_document()` 的 Schema-1 元数据、几何校验与 ADD 顺序字段构造；逐板产生记录，最多128条组成一个编码批次，写入 EC-301 同目录私有临时文件。不再构造完整 Python patches 列表，也不构造整份 JSON 字符串。原 UTF-8、严格有限值、字段顺序、缩进、换行、异常清理、无覆盖发布及 run.json 最后发布均保持。原 `prediction_document()` 和通用 `write_json_result()` 接口保留；批大小不是板数限制，不改变生成、训练、配置或依赖。
+
+**施工依据与复现：** DESIGN §6.2、§10.2、§11.1 明确统一自主生成、不设板数上限、Schema-1 板件 ADD 顺序与输出职责。EC-306 已消除序列化整份字符串，但生产推理仍调用 `prediction_document()` 构造并保留所有板件 Python 字典/列表直至 PLY 和 run.json 写完。用20,000条预先构造的参数记录复现物化路径额外内存开销；不把合成算例称为真实生成 OOM。逐板编码试版也通过直接相关测试，但最终选择128条固定小批次，减少重复构造 JSON 编码器与写入调用的开销。使用标准库编码，不依赖私有 JSONEncoder 内部或惰性 list 子类；只重组固定 indent=2 对象和数组外层边界，数值/字符串编码由标准库完成。保留既有统一几何校验、原子文件发布、命名空间预留和失败诊断。
+
+**实测：** Linux / Python 3.13.5，OMP/MKL/OpenBLAS=2。`python -m unittest -q tests.inference_exports`：19项通过，8.371s，0失败/错误/跳过。 新增3项专项：0/1/1025条 FP32/FP64 及全部6种终止状态逐字节兼容、严格读回和有符号零；强制2条批次并观察前批编码后才消费后续记录；非法几何/终止拒绝、前一批完成后下一批 NaN 编码失败清理、晚发目标文件保全。既有竞争推理测试改为拦截真实生产 `write_prediction_json()`，仍验证竞争 API/CLI 加载前拒绝、真实 ADD/EOS、JSON/PLY 与原字节格式。初版测试编辑时多余续行符在运行前修正；宿主无关 spreadsheet runtime warmup 警告未影响测试退出0。20,000条合成板件、8,385,149字节 JSON 与原物化文档+流式写入路径逐字节一致。预先加载依赖并构造 FP64 参数数组后，tracemalloc 导出阶段额外分配峰值从22,063,459字节降至310,360字节（98.59%下降）；单次启用 tracemalloc 的计时约1.848s→0.973s，仅为合成微测，不代表真实吞吐或 RSS。 测量对照采用保留的物化 `prediction_document()` + EC-306 `write_json_result()` 与现有有界写入，预加载 `rgformer.data`、参数数组已在跟踪之外构造；输出 SHA256 `8ec3a78424fc54a9b2d3269a304c87081942100453fdf6420daa88046ce33149`，实际字节比较相等。测量不包含真实网络生成、板件快照/数值银行建立或后续 PLY。
+
+**剩余边界：** 本轮自主选择有界预测文档构造为唯一 EC。本轮只消除完整 Python 板件文档与整份序列化文本的额外保留；`GenerationResult.plates`、`parameters_from_plates()` 的完整 FP64 参数银行及 `_parameters()` 的校验/必要类型提升仍随板件数增长，不宣称全流程固定内存。目标 Windows/Python3.11/CUDA/BF16、真实超长生成的端到端 RSS/耗时、磁盘满/权限、特殊文件系统、第三方 JSON/PLY、真实数据库学习及 P5 待统一验证。未重跑全量 `test_core`、完整训练或其他模块回归；EC-01 至 EC-306 全部有效待验保留。
+
+---
+
 # RGFormer 施工证据 · v4.1.306 / EC-306
 
 ## EC-306：大型预测 JSON 流式原子写入

@@ -12,8 +12,8 @@ import torch
 
 from .checkpoint import load_checkpoint_model
 from .data import read_xyz
-from .export import (prediction_document, reserve_inference_directory,
-                     write_json_result, write_plate_ply, write_xyz_ply)
+from .export import (reserve_inference_directory, write_json_result,
+                     write_plate_ply, write_prediction_json, write_xyz_ply)
 from .generation import (GenerationResult, eos_logit_threshold, generate,
                          generation_session, sample_inference_input)
 from .metrics import parameters_from_plates
@@ -168,8 +168,7 @@ def _run_reserved_inference(*, checkpoint: Path, input_path: Path, output: Path,
     del loaded, points, mask, sample
 
     params = parameters_from_plates(result.plates)
-    document = prediction_document(params, result.termination)
-    write_json_result(output / "patches.json", document)
+    write_prediction_json(output / "patches.json", params, result.termination)
     write_plate_ply(output / "model.ply", params,
                     color_by_patch=options["color_by_patch"])
     if options["export_midplanes"]:

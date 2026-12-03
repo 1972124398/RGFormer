@@ -22,7 +22,7 @@ from rgformer.checkpoint import atomic_save_checkpoint, CheckpointError
 from rgformer.data import read_geometry_json, read_xyz
 from rgformer.export import (
     INFERENCE_FILENAMES, _write_exclusive, prediction_document,
-    write_json_result, write_plate_ply, write_xyz_ply,
+    write_json_result, write_plate_ply, write_prediction_json, write_xyz_ply,
 )
 from rgformer.generation import GenerationResult
 from rgformer.model import RGFormer, run_inference
@@ -297,6 +297,119 @@ class TestPLYGeometry(unittest.TestCase):
         self.assertFalse(path.exists())
         self.assertEqual(list(self.out.glob(".rgformer-result-*.tmp")), [])
 
+    def test_prediction_writer_preserves_schema_bytes_and_order(self):
+        # Include empty EOS/diagnostic results, one ADD, and a longer sequence.
+        # Float32 promotion and negative zero must retain the old JSON spelling.
+        base = geometry()
+        cases = ((0, np.float64), (1, np.float32), (1025, np.float64))
+        for count, dtype in cases:
+            params = {key: value[np.arange(count) % len(value)].astype(dtype)
+                      for key, value in base.items()}
+            if count:
+                params["center"][0, 0] = -0.0
+            for termination in ("eos", "timeout", "cancelled", "numerical_error",
+                                "resource_error", "runtime_error"):
+                with self.subTest(count=count, dtype=dtype, termination=termination):
+                    path = self.out / f"prediction-{count}-{termination}.json"
+                    expected = prediction_document(params, termination)
+                    write_prediction_json(path, params, termination)
+                    self.assertEqual(path.read_bytes(), (
+                        json.dumps(expected, ensure_ascii=False, allow_nan=False, indent=2)
+                        + "\n").encode("utf-8"))
+                    record = read_geometry_json(path, reference=False)
+                    self.assertEqual(record.document["termination"], termination)
+                    self.assertEqual([p["patch_id"] for p in record.document["patches"]],
+                                     list(range(count)))
+                    self.assertEqual([p["step"] for p in record.document["patches"]],
+                                     list(range(1, count + 1)))
+                    for key in params:
+                        np.testing.assert_array_equal(record.parameters[key], params[key])
+                    if count:
+                        self.assertTrue(np.signbit(record.parameters["center"][0, 0]))
+
+    def test_prediction_writer_consumes_bounded_batches(self):
+        params = {key: value[np.arange(5) % len(value)]
+                  for key, value in geometry().items()}
+        expected = prediction_document(params, "timeout")
+        original_patches = result_export._prediction_patches
+        original_encode = json.JSONEncoder.encode
+        encoded = []
+
+        def encode(encoder, value):
+            if isinstance(value, list):
+                self.assertLessEqual(len(value), 2)
+                self.assertGreater(len(value), 0)
+                encoded.extend(item["patch_id"] for item in value)
+            else:
+                self.assertNotIn("patches", value)
+            return original_encode(encoder, value)
+
+        def patches(arrays):
+            for i, item in enumerate(original_patches(arrays)):
+                # Before consuming another batch, previous patches must
+                # already have been encoded, not accumulated in a document.
+                if i % 2 == 0:
+                    self.assertEqual(encoded, list(range(i)))
+                yield item
+
+        path = self.out / "streamed.json"
+        with patch.object(result_export, "_PREDICTION_JSON_CHUNK", 2), \
+             patch.object(result_export, "_prediction_patches", side_effect=patches), \
+             patch.object(json.JSONEncoder, "encode", encode):
+            write_prediction_json(path, params, "timeout")
+        self.assertEqual(encoded, list(range(5)))
+        self.assertEqual(path.read_bytes(), (
+            json.dumps(expected, ensure_ascii=False, allow_nan=False, indent=2)
+            + "\n").encode("utf-8"))
+
+    def test_prediction_writer_validation_and_atomic_failure(self):
+        params = geometry()
+        path = self.out / "prediction.json"
+        # Identical validation contract, including a late invalid plate.
+        invalid = []
+        for key, index, value in (("center", (1, 2), float("inf")),
+                                  ("extent", (1, 0), 0.),
+                                  ("thickness", (1, 0), -1.)):
+            bad = deepcopy(params)
+            bad[key][index] = value
+            invalid.append((bad, "eos"))
+        invalid += [(dict(params, rotation=params["rotation"][:1]), "eos"),
+                    (dict(params, center=params["center"][:, :2]), "eos"),
+                    (params, "input_error")]
+        for bad, termination in invalid:
+            with self.assertRaises(ValueError):
+                write_prediction_json(path, bad, termination)
+            self.assertEqual(list(self.out.iterdir()), [])
+
+        original_patches = result_export._prediction_patches
+
+        def invalid_patch(arrays):
+            for i, item in enumerate(original_patches(arrays)):
+                if i == 1:
+                    item["length"] = float("nan")
+                yield item
+
+        # Fail after encoding at least one valid patch. Never publish a
+        # syntactically truncated or non-finite final JSON.
+        with patch.object(result_export, "_PREDICTION_JSON_CHUNK", 1), \
+             patch.object(result_export, "_prediction_patches", side_effect=invalid_patch):
+            with self.assertRaises(ValueError):
+                write_prediction_json(path, params, "timeout")
+        self.assertEqual(list(self.out.iterdir()), [])
+
+        def racing_patches(arrays):
+            for i, item in enumerate(original_patches(arrays)):
+                if i == 1:
+                    path.write_bytes(b"foreign result")
+                yield item
+
+        with patch.object(result_export, "_PREDICTION_JSON_CHUNK", 1), \
+             patch.object(result_export, "_prediction_patches", side_effect=racing_patches):
+            with self.assertRaises(FileExistsError):
+                write_prediction_json(path, params, "timeout")
+        self.assertEqual(path.read_bytes(), b"foreign result")
+        self.assertEqual(list(self.out.iterdir()), [path])
+
     def test_schema_empty_uncolored_exclusive(self):
         params = geometry()
         doc = prediction_document(params, "timeout")
@@ -437,7 +550,7 @@ class TestRealInference(unittest.TestCase):
         unrelated = out/"notes.txt"
         unrelated.write_bytes(b"keep")
         marker = out/".rgformer-inference.lock"
-        original_write = inference_impl.write_json_result
+        original_write = inference_impl.write_prediction_json
         original_decode = RGFormer.decode_step
         calls = 0
         competed = False
@@ -450,7 +563,7 @@ class TestRealInference(unittest.TestCase):
             return prediction._replace(eos_logits=torch.full_like(
                 prediction.eos_logits, -5. if calls == 1 else 5.)), state
 
-        def publish(path, document):
+        def publish(path, parameters, termination):
             nonlocal competed
             if path.name == "patches.json" and not competed:
                 competed = True
@@ -470,11 +583,11 @@ class TestRealInference(unittest.TestCase):
                 self.assertIn("inference directory already reserved", stderr.getvalue())
                 self.assertTrue(marker.is_file())
                 self.assertFalse(path.exists())
-            return original_write(path, document)
+            return original_write(path, parameters, termination)
 
         with patch.object(inference_impl, "load_checkpoint_model",
                           wraps=inference_impl.load_checkpoint_model) as load, \
-             patch.object(inference_impl, "write_json_result", side_effect=publish), \
+             patch.object(inference_impl, "write_prediction_json", side_effect=publish), \
              patch.object(RGFormer, "decode_step", decode):
             result = self.deploy(out, weights="raw", timeout_seconds=10.)
         self.assertTrue(competed)
@@ -487,6 +600,12 @@ class TestRealInference(unittest.TestCase):
         self.assertEqual((run["weights_kind"], run["plate_count"], run["termination"]),
                          ("raw", 1, "eos"))
         doc = read_geometry_json(out/"patches.json", reference=False)
+        expected = prediction_document(
+            {key: tensor.numpy() for key, tensor in result.plates[0].as_dict().items()},
+            result.termination)
+        self.assertEqual((out/"patches.json").read_bytes(), (
+            json.dumps(expected, ensure_ascii=False, allow_nan=False, indent=2)
+            + "\n").encode("utf-8"))
         for key, tensor in result.plates[0].as_dict().items():
             np.testing.assert_array_equal(doc.parameters[key][0], tensor[0].numpy())
         self.assertEqual(len(read_ply(out/"model.ply")[0]), 8)
