@@ -35,9 +35,15 @@ def prepare_result_directory(output: str | Path, filenames: Iterable[str]) -> Pa
     return output
 
 
-def _write_exclusive(path: str | Path, writer: Callable, *, mode: str,
-                     encoding: str | None = None, newline: str | None = None) -> None:
-    """Publish one fully written result without exposing a partial target.
+@contextmanager
+def _staged_exclusive(path: str | Path, writer: Callable, *, mode: str,
+                      encoding: str | None = None, newline: str | None = None):
+    """Prepare one private, closed, fsynced result; yield its publisher.
+
+    A caller can retain the prepared file across a long computation without
+    retaining the writer or the data captured by it. Only an explicit call
+    to the publisher makes the final name visible. Leaving the context
+    without publishing discards the private file, also on cancellation.
 
     The temporary file lives beside the destination so publication stays on
     one filesystem. Windows ``os.rename`` refuses an existing destination;
@@ -75,28 +81,40 @@ def _write_exclusive(path: str | Path, writer: Callable, *, mode: str,
             stream.flush()
             os.fsync(stream.fileno())
         stream = None
-        if os.name == "nt":
-            # On Windows rename is atomic on the same volume and fails rather
-            # than replacing a destination that appeared after preflight.
-            os.rename(temporary, path)
-            temporary = None
-        else:
-            # POSIX rename would replace an existing file. A hard link is an
-            # atomic no-replace publication and remains on the same filesystem.
-            os.link(temporary, path)
-            try:
-                temporary.unlink()
-            except OSError as cleanup_error:
-                # The final hard link is already committed and complete. Do
-                # not report a failed export; surface the orphaned temp path.
-                orphan = temporary
+        # In particular, the XYZ writer closes over the original full scan.
+        # The suspended context must not keep that allocation alive.
+        del writer
+
+        def publish():
+            nonlocal temporary
+            if temporary is None:
+                raise RuntimeError("result is no longer staged")
+            if os.name == "nt":
+                # Windows rename refuses a name that appeared after preflight.
+                os.rename(temporary, path)
                 temporary = None
-                _LOGGER.warning(
-                    "published result but could not remove temporary file %s: %r",
-                    orphan, cleanup_error,
-                )
             else:
-                temporary = None
+                # POSIX rename would overwrite. Link exclusively instead.
+                os.link(temporary, path)
+                try:
+                    temporary.unlink()
+                except OSError as cleanup_error:
+                    # The final hard link is already committed and complete.
+                    # Do not relabel success; surface the orphaned temp path.
+                    orphan = temporary
+                    temporary = None
+                    _LOGGER.warning(
+                        "published result but could not remove temporary file %s: %r",
+                        orphan, cleanup_error,
+                    )
+                else:
+                    temporary = None
+
+        yield publish
+        # Do not publish implicitly on a clean, but abandoned, context exit.
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+            temporary = None
     except BaseException as exc:
         if stream is not None:
             try:
@@ -113,7 +131,17 @@ def _write_exclusive(path: str | Path, writer: Callable, *, mode: str,
                 temporary.unlink(missing_ok=True)
             except OSError as cleanup_error:
                 exc.add_note(f"result temporary cleanup failed: {cleanup_error!r}")
+            finally:
+                temporary = None
         raise
+
+
+def _write_exclusive(path: str | Path, writer: Callable, *, mode: str,
+                     encoding: str | None = None, newline: str | None = None) -> None:
+    """Publish a fully written single result without replacing any file."""
+    with _staged_exclusive(path, writer, mode=mode, encoding=encoding,
+                           newline=newline) as publish:
+        publish()
 
 
 def _write_exclusive_group(outputs, writer: Callable) -> None:
@@ -679,19 +707,32 @@ def write_inference_geometry_exports(
     _write_exclusive_group(outputs, write)
 
 
-def write_xyz_ply(path: str | Path, xyz) -> None:
-    """All original parsed XYZ, in input order (including duplicate points).
+def _stage_xyz_ply(path: str | Path, xyz):
+    """Stage all original parsed XYZ, in input order (including duplicates).
 
-    The final PLY name appears only after all vertex chunks are written.
+    Entering this context writes and fsyncs the complete PLY in private.
+    After entry neither the context nor its publisher owns the scan. The
+    caller can release the original input before running model generation.
+    Publishing later retains the normal exclusive final-name contract.
     """
     xyz = np.asarray(xyz)
-    if (xyz.ndim != 2 or xyz.shape[1] != 3 or xyz.dtype.kind not in "fiu"
-            or not np.isfinite(xyz).all()):
+    if xyz.ndim != 2 or xyz.shape[1] != 3 or xyz.dtype.kind not in "fiu":
         raise ValueError("expected finite original XYZ [M,3]")
 
     def write(stream):
         stream.write(_header(len(xyz), 0, False))
         for start in range(0, len(xyz), _CHUNK):
-            _write_vertices(stream, xyz[start:start + _CHUNK])
+            block = xyz[start:start + _CHUNK]
+            # Validate the original values in bounded chunks. A bad late
+            # row still aborts before publication; no scan-sized bool bank.
+            if not np.isfinite(block).all():
+                raise ValueError("expected finite original XYZ [M,3]")
+            _write_vertices(stream, block)
 
-    _write_exclusive(path, write, mode="wb")
+    return _staged_exclusive(path, write, mode="wb")
+
+
+def write_xyz_ply(path: str | Path, xyz) -> None:
+    """Write all original parsed XYZ with atomic, exclusive publication."""
+    with _stage_xyz_ply(path, xyz) as publish:
+        publish()

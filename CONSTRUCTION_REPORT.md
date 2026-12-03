@@ -1,3 +1,41 @@
+# RGFormer 施工证据 · v4.1.312 / EC-312
+
+## EC-312：独立推理完整 XYZ 私有暂存与全扫描早释放
+
+- 输入：v4.1.311 / `4806a47a06b0c437a29c64ca7fb934e5030bbbad`，ZIP SHA256 `c71ad0b2cd7997751c34224860872c9da0e6400f00c971de9e8c078ebeb5737b`；输入 Git 工作树干净，99个清单文件、人工 SQLite / 几何样例及 git fsck 检查通过。
+- 输出：v4.1.312 / EC-312；下一次有效生产修复为 EC-313。
+- 生产代码：`rgformer/export.py`、`rgformer/inference.py`；功能测试：`tests/inference_exports.py`。
+
+**施工依据与问题：** DESIGN §2.1–2.3、§6.2、§10.2（同一次严格 XYZ 读取/采样、生成时间保护、可选完整输入 PLY 原坐标/顺序/重复点、输出无覆盖、run.json 最后）；DATA_SPEC §2、§6.3；施工方案阶段 B 的生成/评价/输出资源优化。基线 `_run_reserved_inference()` 在 `sample_inference_input()` 后、生成及 CPU 预测网格导出之间仍持有完整原始 XYZ，甚至关闭输入 PLY 仍通过 `len(xyz)` 引用至组装记录。2,000,000点的 FP32 银行为24,000,000字节；它不是固定容量采样或模型生成所必需。原 `write_xyz_ply()` 另执行全扫描 `np.isfinite(xyz).all()`，形成3M元素 bool 临时量。针对纯 CPU 写入复现额外分配峰值6,001,191字节；未宣称真实推理 OOM 或目标进程 RSS 实测。
+
+**本轮生产优化：独立推理完整 XYZ 私有暂存与全扫描早释放。** 默认启用 `infer.export_input_xyz` 时从同一次严格读取的 CPU FP32 XYZ 直接按最多4096顶点一块写出完整 double 坐标 PLY，先在同目录独占私有文件中写完、flush/fsync、关闭，解除写入闭包对源数组的引用；不提前公开最终文件、不再读取 TXT。原空间采样结束即释放全量 XYZ（包括关闭可选导出时），只保留固定容量采样与点数进入统一生成。仍先发布预测 JSON/实体/可选中面 PLY，再无覆盖发布完整输入 PLY，最后发布 run.json；失败或取消时清理未发布暂存，保留已发布完整文件。晚发非法点按块拒绝，不建立全扫描有限性 bool 银行。模型、采样顺序和种子、生成/EOS 逻辑及计时、正式配置、数据契约、PLY 字节格式、依赖与板数上限不变。
+
+- `_staged_exclusive()` 抽取单文件既有原子写入的准备与发布阶段，返回作用域内的一次性发布回调；准备完毕后显式丢弃 writer。保留 Windows 同卷 rename 不覆盖、POSIX hard-link 不覆盖、临时名最多100次独占尝试、flush/fsync、异常次级清理备注与成功后清理告警；普通 `_write_exclusive()` 仍立即准备并发布。EC-308 多几何文件组写器不改。
+- `_stage_xyz_ply()` 用原 `_write_vertices()` 写出既定 little-endian double 顶点、零面及无颜色；严格形状/dtype 检查、每块有限性检查和晚发非法点退出。相同点保留原记录，不改变读入 FP32 精度。
+- 独立推理先记整数 `input_point_count`；启用完整输入导出时准备私有 PLY，不依赖磁盘重新读取原 TXT。原 `sample_inference_input()` 返回独立的固定容量张量，`finally` 删除完整扫描引用；保留所有生成错误分类、实际 ADD/EOS、失败诊断及取消；预测几何组完成后调用输入文件发布回调，最后写运行记录。禁用时不建立临时 PLY，仍在采样后删除扫描引用。
+
+**实测与验证状态：** Linux / Python 3.12.16 / NumPy 2.3.5（当前无 PyTorch）。对原新纯 NumPy/标准库 XYZ 写入源码节点做隔离执行，合成2,000,000点（原银行24,000,000字节），两个 PLY 均48,000,212字节且 SHA256 相同。输入已预建，tracemalloc 写入阶段额外分配峰值6,001,191→204,991字节（降低96.58%）；同次跟踪耗时0.1619→0.0671秒，仅为合成单次文件写入测量，非 RSS、真实推理或目标设备性能。阶段上下文进入后源 NumPy 数组与非连续视图可实际释放；未发布退出、取消、晚发冲突、非法末块、fsync/序列化失败及严格 JSON 原字节兼容得到局部证据。五项实际纯 NumPy/标准库测试方法隔离运行通过（0.072s），源码语法编译通过。新增两项真实模型推理专项及增强原采样失败诊断回归；普通 `python -m unittest -q tests.inference_exports` 因 `ModuleNotFoundError: No module named 'torch'` 在导入阶段阻塞，未执行整网、PyTorch Tensor 实际存储释放、真实 ADD/EOS 或 CUDA 回归；不把隔离测试当成完整工程测试。
+
+- 对比 PLY SHA256：`adb0d92bae651d7ac0153b37f9abfc0d14ec26083e1e27eb20a0bc309470e8f0`（含重复点、负零、最小 FP32 次正规）。使用 AST 仅执行导出器中的纯 NumPy/标准库实际源码定义（无 torch 替身），同一预建数组分别调用基线/当前 `write_xyz_ply`，输出实际文件后比较 SHA256。额外检查当前 `_stage_xyz_ply` 进入作用域并删除源时的 weakref、暂存字节和冲突/晚发非法点清理。
+- 隔离运行新增两项 TestPLYGeometry 及既有 `test_atomic_result_publication_failure_and_late_conflict`、`test_json_result_streams_without_full_encode_and_preserves_bytes`、`test_json_stream_failure_cleans_partial_temporary_file` 的原测试方法（5/5，无 torch/模型替身）。未执行依赖实际模型的 TestRealInference。
+- 新增实际模型路径测试对真实严格读取、torch.from_numpy 底层所有者、实际模型 decode_step 的 ADD/EOS、启停完整输入导出、单次读取/输入文件后续变化、延迟发布及 run.json、写入失败/晚发冲突后的目录清理进行核对；这些测试须在具备 PyTorch 的环境实际运行，当前不标为通过。
+
+**剩余边界：** 读取、空间采样阶段仍需完整 FP32 原始点云及原有采样工作区；本轮取消的是采样后持续持有的全量银行，不保证进程 RSS 立即返还或端到端无 OOM。启用完整输入导出时，约每点24字节的私有 PLY 在生成期间占用磁盘，I/O 与 fsync 提前到采样/生成之前；输入 PLY 写入失败现在直接作为序列化/准备失败终止，不执行生成或发布预测文件（有意提前失败，正常输出及生成计时不变）。逐文件原子性不等于跨文件事务；强制杀进程可能遗留私有暂存与独占标记。真实 Windows/Python3.11/PyTorch2.10.0 cu128、实际 CPU/GPU 推理与源存储释放、文件系统/空间/取消、长扫描 RSS 与用时、CUDA BF16、真实数据库学习、TensorBoard/第三方 PLY、完整 test_core 与 P5 统一待验；保留全部历史有效待验。
+
+专项入口：
+
+- `tests.inference_exports.TestPLYGeometry.test_staged_xyz_preserves_bytes_and_releases_source`
+- `tests.inference_exports.TestPLYGeometry.test_staged_xyz_failure_or_abandonment_has_no_partial_publication`
+- `tests.inference_exports.TestRealInference.test_inference_releases_full_scan_before_real_generation`
+- `tests.inference_exports.TestRealInference.test_input_stage_failure_precedes_generation_and_late_conflict_is_exclusive`
+- `tests.inference_exports.TestRealInference.test_failure_exit_codes_and_preparation_diagnostics`
+- `tests.inference_exports.TestRealInference.test_inference_reservation_failure_and_group_export_retry`
+- `tests.inference_exports.TestPLYGeometry.test_atomic_result_publication_failure_and_late_conflict`
+- `python -m unittest -q tests.inference_exports tests.geometry_metrics tests.checkpoint_files tests.generation`（真实依赖齐备后统一执行）
+- `python -m unittest -v test_core`（统一待验）
+
+---
+
 # RGFormer 施工证据 · v4.1.311 / EC-311
 
 ## EC-311：Schema-1 几何 JSON 有界流式解码与分块参数构建

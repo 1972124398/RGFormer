@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.311 / EC-311。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-310 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.312 / EC-312。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-311 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
 
 ## P0 · 数据与基础接口
 
@@ -1421,3 +1421,21 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项实�
 - `tests.geometry_metrics.TestIndependentGeometryCLI.test_json_evaluation_uses_compact_documents_and_original_metadata`
 - `python -m unittest -q tests.foundation_data.TestStrictData tests.foundation_data.TestSnapshot tests.geometry_metrics.TestIndependentGeometryCLI tests.fixed_evaluation`
 - `python -m unittest -v test_core`（统一待验）
+
+## EC-312 · 独立推理完整 XYZ 私有暂存与全扫描早释放
+
+- [x] 生产实现：输入 XYZ 私有完整 PLY 准备/最终无覆盖发布分离，最多4096顶点分块有限性验证及写出；不保留 writer 的来源数组，采样后释放全扫描，点数记录、已有生成/预测输出语义和原字节格式保持。
+- [x] 可用环境的纯 NumPy/标准库源码节点隔离测试5项通过；200万点输出 SHA256 相同，写入额外跟踪分配峰值6,001,191→204,991字节（96.58%下降），不是 RSS 或真实推理性能。改动源码/测试语法编译通过。
+- [ ] 实际 PyTorch 推理、真实底层存储释放、ADD/EOS 与全部共享导出/权重/评价回归：本轮环境无 torch，普通 unittest 导入阶段阻塞。新增完整功能回归代码并保留历史全部待验。
+- [ ] 目标 Windows/Python3.11/CUDA BF16、真实大扫描采样后生命周期、完整 PLY 暂存期间磁盘压力/失败、特殊文件系统、强制取消与残留文件处置、真实 RSS/端到端用时、完整 test_core/第三方 PLY/P5 集中待验。
+
+专项入口：
+
+- `tests.inference_exports.TestPLYGeometry.test_staged_xyz_preserves_bytes_and_releases_source`
+- `tests.inference_exports.TestPLYGeometry.test_staged_xyz_failure_or_abandonment_has_no_partial_publication`
+- `tests.inference_exports.TestRealInference.test_inference_releases_full_scan_before_real_generation`
+- `tests.inference_exports.TestRealInference.test_input_stage_failure_precedes_generation_and_late_conflict_is_exclusive`
+- `tests.inference_exports.TestRealInference.test_failure_exit_codes_and_preparation_diagnostics`
+- `tests.inference_exports.TestRealInference.test_inference_reservation_failure_and_group_export_retry`
+- `tests.inference_exports.TestPLYGeometry.test_atomic_result_publication_failure_and_late_conflict`
+- `python -m unittest -q tests.inference_exports tests.geometry_metrics tests.checkpoint_files tests.generation`（统一待验）

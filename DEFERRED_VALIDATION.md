@@ -1,12 +1,12 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.311 / EC-311。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.312 / EC-312。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-输入 v4.1.243 曾完整执行 CPU `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；历史证据见 FINAL_PACKAGE_CHECK.txt。EC-292 历史执行完整数据模块89项 CPU 回归；EC-293–299 历史执行采样类70/72/74/76/78/80/82项，EC-300 输入版实际执行采样类84项 CPU 回归；EC-301 历史实际执行导出/评价/训练 CLI 相关74项测试；EC-302 历史执行权重文件8项测试全部通过；EC-303 历史执行独立评价、权重文件与推理导出80项全部通过；EC-304 历史实际执行权重文件及训练 CLI 18项（17通过、1项因 TensorBoard 缺失跳过）；EC-305 历史实际执行推理及独立评价相关23项全部通过；EC-306 历史执行导出/评价/权重相关87项全部通过；EC-307 执行推理/导出19项全部通过；EC-308 历史执行推理/导出、几何评价及权重文件96项全部通过；EC-309 历史直接相关回归：103项测试，102通过、1项目标 CUDA BF16 跳过，0失败/错误，45.198s，退出码0；EC-310 历史直接相关回归49项，48通过、1项目标 CUDA BF16 跳过，0失败/错误，25.911s，退出码0；EC-311 本版直接相关52项，51通过、1项目标 CUDA BF16 跳过，0失败/错误，31.282s，退出码0；未重跑 `test_core` 全量及目标 Windows/CUDA，不将历史 v4.1.243 全量证据视为本版重跑。目标设备、真实数据、资源及下方待验要求不据此取消。
+输入 v4.1.243 曾完整执行 CPU `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；历史证据见 FINAL_PACKAGE_CHECK.txt。EC-292 历史执行完整数据模块89项 CPU 回归；EC-293–299 历史执行采样类70/72/74/76/78/80/82项，EC-300 输入版实际执行采样类84项 CPU 回归；EC-301 历史实际执行导出/评价/训练 CLI 相关74项测试；EC-302 历史执行权重文件8项测试全部通过；EC-303 历史执行独立评价、权重文件与推理导出80项全部通过；EC-304 历史实际执行权重文件及训练 CLI 18项（17通过、1项因 TensorBoard 缺失跳过）；EC-305 历史实际执行推理及独立评价相关23项全部通过；EC-306 历史执行导出/评价/权重相关87项全部通过；EC-307 执行推理/导出19项全部通过；EC-308 历史执行推理/导出、几何评价及权重文件96项全部通过；EC-309 历史直接相关回归：103项测试，102通过、1项目标 CUDA BF16 跳过，0失败/错误，45.198s，退出码0；EC-310 历史直接相关回归49项，48通过、1项目标 CUDA BF16 跳过，0失败/错误，25.911s，退出码0；EC-311 历史直接相关52项，51通过、1项目标 CUDA BF16 跳过，0失败/错误，31.282s，退出码0；EC-312 纯 NumPy/标准库源码与5个实际测试方法隔离运行通过；当前无 PyTorch，普通推理测试入口导入阻塞，新增真实模型专项尚未执行；未重跑 `test_core` 全量及目标 Windows/CUDA，不将历史 v4.1.243 全量证据视为本版重跑。目标设备、真实数据、资源及下方待验要求不据此取消。
 
-EC-300 历史生产优化为大规模 CPU 欠容量超长网格的精确补点按需物理排序。EC-301 历史修复结果文件单文件原子发布；直接相关74项测试中73项通过、1项因 TensorBoard 依赖缺失跳过。EC-302 历史修复权重首次发布竞争覆盖。EC-303 历史修复独立评价结果来源混合；EC-304 历史修复训练目录跨 run 的 best/last 来源混合；EC-305 修复同目录重复推理迟发冲突；EC-306 将大型预测 JSON 序列化改为流式原子写入；EC-307 将完整物化预测文档改为有界板件记录批次编码；EC-308 让推理直接从 CPU FP32 板件快照分批转换，并在同一批次内复用 JSON/实体/中面 PLY 参数，消除完整 FP64 参数银行及重复转换；EC-309 让固定评价直接构建最终 FP64 参数银行并在评分前释放评价器持有的 CPU 快照。EC-310 让 Schema-1 JSON 读取直接构建最终数组、生产数值消费者不保留原 patches 文档。EC-311 进一步逐板流式解码、分块构建 FP64 参数银行，避免完整 patches 文档解码峰值。目标设备、特殊文件系统、真实数据及跨模块全量回归仍保持待验。
+EC-300 历史生产优化为大规模 CPU 欠容量超长网格的精确补点按需物理排序。EC-301 历史修复结果文件单文件原子发布；直接相关74项测试中73项通过、1项因 TensorBoard 依赖缺失跳过。EC-302 历史修复权重首次发布竞争覆盖。EC-303 历史修复独立评价结果来源混合；EC-304 历史修复训练目录跨 run 的 best/last 来源混合；EC-305 修复同目录重复推理迟发冲突；EC-306 将大型预测 JSON 序列化改为流式原子写入；EC-307 将完整物化预测文档改为有界板件记录批次编码；EC-308 让推理直接从 CPU FP32 板件快照分批转换，并在同一批次内复用 JSON/实体/中面 PLY 参数，消除完整 FP64 参数银行及重复转换；EC-309 让固定评价直接构建最终 FP64 参数银行并在评分前释放评价器持有的 CPU 快照。EC-310 让 Schema-1 JSON 读取直接构建最终数组、生产数值消费者不保留原 patches 文档。EC-311 进一步逐板流式解码、分块构建 FP64 参数银行，避免完整 patches 文档解码峰值。EC-312 在独立推理外层私有暂存完整输入 PLY 并采样后早释完整 XYZ，块级有限性检查与原发布契约保持。目标设备、特殊文件系统、真实数据及跨模块全量回归仍保持待验。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -2851,3 +2851,23 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu（CUDA 不可用），Geometry EMA �
 - `tests.geometry_metrics.TestIndependentGeometryCLI.test_json_evaluation_uses_compact_documents_and_original_metadata`
 - `python -m unittest -q tests.foundation_data.TestStrictData tests.foundation_data.TestSnapshot tests.geometry_metrics.TestIndependentGeometryCLI tests.fixed_evaluation`
 - `python -m unittest -v test_core`（统一待验）
+
+## EC-312 · 独立推理完整 XYZ 私有暂存与全扫描早释放
+
+- **实测与验证状态：** Linux / Python 3.12.16 / NumPy 2.3.5（当前无 PyTorch）。对原新纯 NumPy/标准库 XYZ 写入源码节点做隔离执行，合成2,000,000点（原银行24,000,000字节），两个 PLY 均48,000,212字节且 SHA256 相同。输入已预建，tracemalloc 写入阶段额外分配峰值6,001,191→204,991字节（降低96.58%）；同次跟踪耗时0.1619→0.0671秒，仅为合成单次文件写入测量，非 RSS、真实推理或目标设备性能。阶段上下文进入后源 NumPy 数组与非连续视图可实际释放；未发布退出、取消、晚发冲突、非法末块、fsync/序列化失败及严格 JSON 原字节兼容得到局部证据。五项实际纯 NumPy/标准库测试方法隔离运行通过（0.072s），源码语法编译通过。新增两项真实模型推理专项及增强原采样失败诊断回归；普通 `python -m unittest -q tests.inference_exports` 因 `ModuleNotFoundError: No module named 'torch'` 在导入阶段阻塞，未执行整网、PyTorch Tensor 实际存储释放、真实 ADD/EOS 或 CUDA 回归；不把隔离测试当成完整工程测试。
+- 目标运行时验证：运行新增四项专项及增强的原采样失败/导出失败回归，核对真实 torch CPU Tensor 底层存储在进入生成前释放，开启/关闭完整输入导出时采样、真实 ADD/EOS、终止诊断、预测和 run.json 格式不变；原 TXT 在读取后改变时完整 PLY 仍对应该次读取。执行整个推理导出模块及直接相关评价、权重、生成测试。
+- 对目标 Windows/NTFS、Python3.11、PyTorch2.10.0 cu128、真实大点云：测量读取/采样阶段、采样后的 CPU 原始银行寿命、进程 RSS/设备资源、磁盘缓存及完整 PLY 的早期写入成本；分别开启/关闭 export_input_xyz。输出应与同权重/同配置/同输入基线一致，不把合成 writer 分配当成端到端收益。
+- 验证临时文件创建/写入/flush/fsync 失败、权限/磁盘满/晚发最终名、输出组失败、KeyboardInterrupt 与硬杀进程的私有文件/标记处置；不得覆盖竞争者或发布虚假 run.json；仍为逐文件发布而非跨文件事务。保留真实 CUDA/BF16、第三方 PLY、真实数据库学习、完整 `test_core` 和 P5。
+- **剩余边界：** 读取、空间采样阶段仍需完整 FP32 原始点云及原有采样工作区；本轮取消的是采样后持续持有的全量银行，不保证进程 RSS 立即返还或端到端无 OOM。启用完整输入导出时，约每点24字节的私有 PLY 在生成期间占用磁盘，I/O 与 fsync 提前到采样/生成之前；输入 PLY 写入失败现在直接作为序列化/准备失败终止，不执行生成或发布预测文件（有意提前失败，正常输出及生成计时不变）。逐文件原子性不等于跨文件事务；强制杀进程可能遗留私有暂存与独占标记。真实 Windows/Python3.11/PyTorch2.10.0 cu128、实际 CPU/GPU 推理与源存储释放、文件系统/空间/取消、长扫描 RSS 与用时、CUDA BF16、真实数据库学习、TensorBoard/第三方 PLY、完整 test_core 与 P5 统一待验；保留全部历史有效待验。
+
+统一专项入口：
+
+- `tests.inference_exports.TestPLYGeometry.test_staged_xyz_preserves_bytes_and_releases_source`
+- `tests.inference_exports.TestPLYGeometry.test_staged_xyz_failure_or_abandonment_has_no_partial_publication`
+- `tests.inference_exports.TestRealInference.test_inference_releases_full_scan_before_real_generation`
+- `tests.inference_exports.TestRealInference.test_input_stage_failure_precedes_generation_and_late_conflict_is_exclusive`
+- `tests.inference_exports.TestRealInference.test_failure_exit_codes_and_preparation_diagnostics`
+- `tests.inference_exports.TestRealInference.test_inference_reservation_failure_and_group_export_retry`
+- `tests.inference_exports.TestPLYGeometry.test_atomic_result_publication_failure_and_late_conflict`
+- `python -m unittest -q tests.inference_exports tests.geometry_metrics tests.checkpoint_files tests.generation`
+- `python -m unittest -v test_core`

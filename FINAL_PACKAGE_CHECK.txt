@@ -1,3 +1,23 @@
+RGFormer v4.1.312 / EC-312 施工交付证据
+输入 Git：4806a47a06b0c437a29c64ca7fb934e5030bbbad
+输入 ZIP SHA256：c71ad0b2cd7997751c34224860872c9da0e6400f00c971de9e8c078ebeb5737b
+输出版本：v4.1.312 / EC-312；下一次有效生产修复 EC-313。
+
+输入材料核验：tools/check_package.py 99个清单文件、5条配对人工 SQLite 记录、6个几何预期通过；输入 Git 工作树干净、git fsck --full 无错。
+
+**本轮生产优化：独立推理完整 XYZ 私有暂存与全扫描早释放。** 默认启用 `infer.export_input_xyz` 时从同一次严格读取的 CPU FP32 XYZ 直接按最多4096顶点一块写出完整 double 坐标 PLY，先在同目录独占私有文件中写完、flush/fsync、关闭，解除写入闭包对源数组的引用；不提前公开最终文件、不再读取 TXT。原空间采样结束即释放全量 XYZ（包括关闭可选导出时），只保留固定容量采样与点数进入统一生成。仍先发布预测 JSON/实体/可选中面 PLY，再无覆盖发布完整输入 PLY，最后发布 run.json；失败或取消时清理未发布暂存，保留已发布完整文件。晚发非法点按块拒绝，不建立全扫描有限性 bool 银行。模型、采样顺序和种子、生成/EOS 逻辑及计时、正式配置、数据契约、PLY 字节格式、依赖与板数上限不变。
+
+**实测与验证状态：** Linux / Python 3.12.16 / NumPy 2.3.5（当前无 PyTorch）。对原新纯 NumPy/标准库 XYZ 写入源码节点做隔离执行，合成2,000,000点（原银行24,000,000字节），两个 PLY 均48,000,212字节且 SHA256 相同。输入已预建，tracemalloc 写入阶段额外分配峰值6,001,191→204,991字节（降低96.58%）；同次跟踪耗时0.1619→0.0671秒，仅为合成单次文件写入测量，非 RSS、真实推理或目标设备性能。阶段上下文进入后源 NumPy 数组与非连续视图可实际释放；未发布退出、取消、晚发冲突、非法末块、fsync/序列化失败及严格 JSON 原字节兼容得到局部证据。五项实际纯 NumPy/标准库测试方法隔离运行通过（0.072s），源码语法编译通过。新增两项真实模型推理专项及增强原采样失败诊断回归；普通 `python -m unittest -q tests.inference_exports` 因 `ModuleNotFoundError: No module named 'torch'` 在导入阶段阻塞，未执行整网、PyTorch Tensor 实际存储释放、真实 ADD/EOS 或 CUDA 回归；不把隔离测试当成完整工程测试。
+
+实际运行的5个源码隔离用例：test_staged_xyz_preserves_bytes_and_releases_source、test_staged_xyz_failure_or_abandonment_has_no_partial_publication、test_atomic_result_publication_failure_and_late_conflict、test_json_result_streams_without_full_encode_and_preserves_bytes、test_json_stream_failure_cleans_partial_temporary_file；0.072s / OK。两个合成 PLY SHA256 均为 adb0d92bae651d7ac0153b37f9abfc0d14ec26083e1e27eb20a0bc309470e8f0。
+普通 python -m unittest -q tests.inference_exports 实际尝试、退出码1：ModuleNotFoundError: No module named 'torch'（测试模块导入失败，未执行实质用例）。python -m py_compile rgformer/export.py rgformer/inference.py tests/inference_exports.py 通过。未伪造真实生成或整网结果。
+
+**剩余边界：** 读取、空间采样阶段仍需完整 FP32 原始点云及原有采样工作区；本轮取消的是采样后持续持有的全量银行，不保证进程 RSS 立即返还或端到端无 OOM。启用完整输入导出时，约每点24字节的私有 PLY 在生成期间占用磁盘，I/O 与 fsync 提前到采样/生成之前；输入 PLY 写入失败现在直接作为序列化/准备失败终止，不执行生成或发布预测文件（有意提前失败，正常输出及生成计时不变）。逐文件原子性不等于跨文件事务；强制杀进程可能遗留私有暂存与独占标记。真实 Windows/Python3.11/PyTorch2.10.0 cu128、实际 CPU/GPU 推理与源存储释放、文件系统/空间/取消、长扫描 RSS 与用时、CUDA BF16、真实数据库学习、TensorBoard/第三方 PLY、完整 test_core 与 P5 统一待验；保留全部历史有效待验。
+
+交付方式：完整源码、配置、正式规范、样例、全部既有测试及本地 Git 历史，新增 EC-312 提交；SHA256SUMS.txt 记录除自身以外全部跟踪工作树文件；完整解压后核对 Git 与哈希。不含临时测量日志、数据、生成权重或缓存，无远程推送。
+
+---
+
 RGFormer v4.1.311 / EC-311 施工交付证据
 输入 Git：0417f258c662ee666a535287746813697af347b8
 输入 ZIP SHA256：002786ea5de2351d9462e7f0d9dcb8a0e9cd081b6512842aa21af4ca113de6ce

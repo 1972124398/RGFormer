@@ -2,6 +2,7 @@
 from contextlib import redirect_stderr
 from copy import deepcopy
 from fractions import Fraction
+import gc
 import io
 import json
 import os
@@ -10,6 +11,7 @@ import struct
 import tempfile
 import unittest
 from unittest.mock import patch
+import weakref
 
 import numpy as np
 import torch
@@ -607,6 +609,78 @@ class TestPLYGeometry(unittest.TestCase):
             evaluate.main(["--config", str(cfg), "--checkpoint", "absent",
                            "--output", str(result), "--export-reference"])
 
+    def test_staged_xyz_preserves_bytes_and_releases_source(self):
+        # Noncontiguous FP32 input, duplicate point, signed zero, smallest
+        # subnormal, and a short final vertex chunk. The PLY must promote
+        # the original stored values, and never keep the source alive.
+        owner = np.zeros((10, 6), dtype=np.float32)
+        xyz = owner[:, ::2]
+        xyz[:, 0] = np.arange(10, dtype=np.float32) / 16
+        xyz[:, 1] = -0.0
+        xyz[:, 2] = np.nextafter(np.float32(0), np.float32(1))
+        xyz[1] = xyz[0]
+        expected = np.ascontiguousarray(xyz, dtype="<f8")
+        source = weakref.ref(xyz)
+        storage = weakref.ref(owner)
+        path = self.out / "staged.ply"
+        original_finite = np.isfinite
+
+        def bounded_finite(values, *args, **kwargs):
+            # All finite checks must use the vertex chunk, not the scan.
+            self.assertLessEqual(np.asarray(values).size, 9)
+            return original_finite(values, *args, **kwargs)
+
+        with patch.object(result_export, "_CHUNK", 3), \
+             patch.object(result_export.np, "isfinite", new=bounded_finite):
+            with result_export._stage_xyz_ply(path, xyz) as publish:
+                del xyz, owner
+                gc.collect()
+                self.assertIsNone(source())
+                self.assertIsNone(storage())
+                self.assertFalse(path.exists())
+                self.assertEqual(len(list(self.out.glob(".rgformer-result-*.tmp"))), 1)
+                publish()
+        payload = path.read_bytes().split(b"end_header\n", 1)[1]
+        self.assertEqual(payload, expected.tobytes())
+        vertices, faces, color = read_ply(path)
+        self.assertEqual(vertices.astype("<f8").tobytes(), expected.tobytes())
+        self.assertEqual(len(faces), 0)
+        self.assertIsNone(color)
+        self.assertEqual(list(self.out.glob(".rgformer-result-*.tmp")), [])
+
+    def test_staged_xyz_failure_or_abandonment_has_no_partial_publication(self):
+        xyz = np.arange(30, dtype=np.float32).reshape(10, 3) / 32
+        abandoned = self.out / "abandoned.ply"
+        with result_export._stage_xyz_ply(abandoned, xyz):
+            self.assertFalse(abandoned.exists())
+        self.assertFalse(abandoned.exists())
+        self.assertEqual(list(self.out.glob(".rgformer-result-*.tmp")), [])
+
+        cancelled = self.out / "cancelled.ply"
+        with self.assertRaises(KeyboardInterrupt):
+            with result_export._stage_xyz_ply(cancelled, xyz):
+                raise KeyboardInterrupt("cancel before publication")
+        self.assertFalse(cancelled.exists())
+        self.assertEqual(list(self.out.glob(".rgformer-result-*.tmp")), [])
+
+        raced = self.out / "raced.ply"
+        with self.assertRaises(FileExistsError):
+            with result_export._stage_xyz_ply(raced, xyz) as publish:
+                raced.write_bytes(b"other owner's file")
+                publish()
+        self.assertEqual(raced.read_bytes(), b"other owner's file")
+        self.assertEqual(list(self.out.glob(".rgformer-result-*.tmp")), [])
+
+        # Invalid coordinates occur after several valid chunks have been
+        # written privately; preserve the public writer's ValueError.
+        invalid = self.out / "invalid.ply"
+        xyz[-1, 1] = np.nan
+        with patch.object(result_export, "_CHUNK", 3):
+            with self.assertRaisesRegex(ValueError, "expected finite original XYZ"):
+                write_xyz_ply(invalid, xyz)
+        self.assertFalse(invalid.exists())
+        self.assertEqual(list(self.out.glob(".rgformer-result-*.tmp")), [])
+
 
 class TestRealInference(unittest.TestCase):
     @classmethod
@@ -703,6 +777,105 @@ class TestRealInference(unittest.TestCase):
         run = json.loads((out / "run.json").read_text(encoding="utf-8"))
         self.assertEqual(run["plate_count"], 1)
         self.assertEqual(run["termination"], "timeout")
+
+    def test_inference_releases_full_scan_before_real_generation(self):
+        original_text = self.scan.read_bytes()
+        expected = read_xyz(self.scan).numpy().copy()
+        original_generate = inference_impl.generate
+        original_decode = RGFormer.decode_step
+        for enabled in (True, False):
+            with self.subTest(export_input_xyz=enabled):
+                self.scan.write_bytes(original_text)
+                payload = deepcopy(self.payload)
+                payload["inference_config"]["infer"]["export_input_xyz"] = enabled
+                atomic_save_checkpoint(self.model, payload)
+                out = self.root / f"scan-lifetime-{enabled}"
+                snapshots = []
+                calls = 0
+                observed = False
+
+                def tracked_read(path):
+                    # Use the real strict reader, then give the test a
+                    # known NumPy allocation backing the real CPU tensor.
+                    # Check both tensor identity and the underlying storage,
+                    # not merely the Python name of a torch tensor/view.
+                    owner = read_xyz(path).numpy().copy()
+                    tensor = torch.from_numpy(owner)
+                    snapshots.append((weakref.ref(owner), weakref.ref(tensor)))
+                    return tensor
+
+                def observe_generate(*args, **kwargs):
+                    nonlocal observed
+                    observed = True
+                    gc.collect()
+                    self.assertEqual(len(snapshots), 1)
+                    self.assertTrue(all(ref() is None for ref in snapshots[0]))
+                    self.assertFalse((out / "input_xyz.ply").exists())
+                    self.assertEqual(len(list(out.glob(".rgformer-result-*.tmp"))),
+                                     int(enabled))
+                    # A second read here would export a different input.
+                    # Keep the snapshot actually used by the sampler.
+                    self.scan.write_text("0 0 0\n", encoding="utf-8")
+                    return original_generate(*args, **kwargs)
+
+                def decode(model, *args, **kwargs):
+                    nonlocal calls
+                    prediction, state = original_decode(model, *args, **kwargs)
+                    calls += 1
+                    # Real predict/accept/continue, then real EOS decision.
+                    return prediction._replace(eos_logits=torch.full_like(
+                        prediction.eos_logits, -5. if calls == 1 else 5.)), state
+
+                with patch.object(inference_impl, "read_xyz", new=tracked_read), \
+                     patch.object(inference_impl, "generate", new=observe_generate), \
+                     patch.object(RGFormer, "decode_step", new=decode):
+                    result = self.deploy(out, timeout_seconds=10.)
+                self.assertTrue(observed)
+                self.assertEqual((calls, result.termination, result.plate_count),
+                                 (2, "eos", 1))
+                self.assertEqual(len(snapshots), 1)
+                run = json.loads((out / "run.json").read_text(encoding="utf-8"))
+                self.assertEqual(run["input_point_count"], len(expected))
+                self.assertLess(run["sampled_point_count"], len(expected))
+                if enabled:
+                    np.testing.assert_array_equal(read_ply(out / "input_xyz.ply")[0],
+                                                  expected)
+                else:
+                    self.assertFalse((out / "input_xyz.ply").exists())
+                self.assertEqual(list(out.glob(".rgformer-result-*.tmp")), [])
+                self.assertFalse((out / ".rgformer-inference.lock").exists())
+
+    def test_input_stage_failure_precedes_generation_and_late_conflict_is_exclusive(self):
+        atomic_save_checkpoint(self.model, self.payload)
+        failed = self.root / "stage-failed"
+        with patch.object(result_export, "_write_vertices",
+                          side_effect=OSError("injected input PLY write failure")), \
+             patch.object(inference_impl, "generate",
+                          side_effect=AssertionError("generated without input export")):
+            with self.assertRaisesRegex(OSError, "injected input PLY write failure"):
+                self.deploy(failed)
+        self.assertEqual(list(failed.iterdir()), [])
+
+        out = self.root / "stage-conflict"
+        original_generate = inference_impl.generate
+
+        def collide(*args, **kwargs):
+            self.assertFalse((out / "input_xyz.ply").exists())
+            self.assertEqual(len(list(out.glob(".rgformer-result-*.tmp"))), 1)
+            (out / "input_xyz.ply").write_bytes(b"late external result")
+            return original_generate(*args, **kwargs)
+
+        with patch.object(inference_impl, "generate", new=collide):
+            with self.assertRaises(FileExistsError):
+                self.deploy(out, timeout_seconds=10.)
+        self.assertEqual((out / "input_xyz.ply").read_bytes(),
+                         b"late external result")
+        self.assertEqual(json.loads((out / "patches.json").read_text())["termination"],
+                         "eos")
+        self.assertTrue((out / "model.ply").exists())
+        self.assertFalse((out / "run.json").exists())
+        self.assertEqual(list(out.glob(".rgformer-result-*.tmp")), [])
+        self.assertFalse((out / ".rgformer-inference.lock").exists())
 
     def test_competing_inferences_rejected_before_model_load(self):
         atomic_save_checkpoint(self.model, self.payload)
@@ -931,3 +1104,6 @@ class TestRealInference(unittest.TestCase):
         self.assertEqual(run["error_type"], "MemoryError")
         self.assertIsNone(run["sampled_point_count"])
         self.assertEqual(run["elapsed_seconds"], 0.)
+        np.testing.assert_array_equal(read_ply(failed / "input_xyz.ply")[0],
+                                      read_xyz(self.scan).numpy())
+        self.assertEqual(list(failed.glob(".rgformer-result-*.tmp")), [])
