@@ -1198,11 +1198,12 @@ _CPU_SORTED_RUN_SELECTION_MIN_POINTS = 262144
 _CPU_UNENCODABLE_SELECTION_MIN_POINTS = 262144
 
 
-# Reuse complete integer-grid discovery for dense selected populations.
+# Reuse complete integer-grid discovery for dense selected populations
+# in both sparse encodable and unencodable integer boxes.
 # The physical-order workset holds whole runs, never an arbitrary slice
 # of one cell. The packed CPU sort amortizes at this smaller block size;
 # very small worksets still use the original numeric stable sorts.
-_CPU_WIDE_RUN_SORT_PACKED_MIN_POINTS = 8192
+_CPU_COMPLETE_RUN_SORT_PACKED_MIN_POINTS = 8192
 
 
 def _cpu_sort_complete_grid_run_blocks(xyz, grid, grid_order, first, lengths,
@@ -1267,7 +1268,7 @@ def _cpu_sort_complete_grid_run_blocks(xyz, grid, grid_order, first, lengths,
 
         points = xyz.index_select(0, source)
         physical = _stable_ranked_point_order(
-            points, groups, packed_min_points=_CPU_WIDE_RUN_SORT_PACKED_MIN_POINTS)
+            points, groups, packed_min_points=_CPU_COMPLETE_RUN_SORT_PACKED_MIN_POINTS)
         # `groups` is already in increasing compact cell order. Sorting
         # by that primary key leaves its sequence unchanged. Derive the
         # centers from the original signed-int64 grid coordinates.
@@ -1365,19 +1366,26 @@ def _cpu_select_unencodable_over_capacity(xyz, grid, capacity, grid_resolution, 
         xyz[positions], centers, groups, capacity)]
 
 
+# Sparse rank discovery has already paid for a stable integer permutation.
+# Retain it for a bounded physical-sort fallback on large scans rather than
+# repeating whole-scan sorting after complete near admission declines.
+_CPU_SPARSE_COMPLETE_RUN_SORT_MIN_POINTS = 262144
+
+
 def _cpu_select_sparse_over_capacity(xyz, grid, rank, capacity, grid_resolution, seed):
     """Discover sparse occupied ranks before sorting selected XYZ.
 
-    The mixed-radix rank already gives exact grid identity and ordering.
-    Stable integer sorting preserves ascending source position within
-    each run. Draw the same occupied-grid ordinals as the full sorter.
-    Only the selected complete runs need the physical-coordinate sorts.
-    Keep complete selected-bank construction bounded to low density.
-    For a skewed draw, a successful bounded near replay can avoid the
-    full XYZ sort even when the selected population itself is large.
-    A small under-capacity deficit can use the same complete representative
-    admission and sort only the runs receiving random extras. If the
-    bounded path is ineligible or fails, use the original full path.
+    The mixed-radix rank gives exact grid identity and ordering. Stable
+    integer sorting preserves ascending source position within each run.
+    Draw the same occupied-grid ordinals as the full sorter. Keep the
+    compact selected sort for low density and the bounded near replay
+    for skewed draws, equal capacity and small under-capacity deficits.
+
+    If a large scan's near path is unavailable or declines, reuse the
+    existing integer permutation to sort complete runs in bounded physical
+    worksets. Under capacity, this also resolves the original complement
+    draw. An overlong run or an ineligible workset still uses the original
+    whole-scan fallback. No partial near population is ever used.
     """
     n = xyz.shape[0]
     if n < _CPU_SPARSE_OCCUPANCY_MIN_POINTS or capacity > n // 4:
@@ -1386,30 +1394,47 @@ def _cpu_select_sparse_over_capacity(xyz, grid, rank, capacity, grid_resolution,
         np.int64, copy=False))
     group_count, first, lengths = _cpu_sparse_rank_run_selection(
         rank, rank_order, capacity, seed)
-    if group_count < capacity:
-        if not _cpu_near_admission_eligible(n, group_count):
-            return None
-        occupied = rank[rank_order[first]]
-        del rank_order, first
-        return _cpu_under_capacity_near_fill(
-            xyz, grid, rank, occupied, lengths, capacity, grid_resolution, seed)
-    if group_count == capacity:
-        if (n < _CPU_SPARSE_SELECTED_SCAN_MIN_POINTS
-                or not _cpu_near_admission_eligible(n, capacity)):
-            return None
-        occupied = rank[rank_order[first]]
-        # All ranks are selected. Source-order replay is sufficient and
-        # permits releasing discovery storage before geometry passes.
-        del rank_order, first, lengths
-        return _cpu_all_occupied_representatives(
-            xyz, grid, rank, occupied, grid_resolution)
+    block_fallback = n >= _CPU_SPARSE_COMPLETE_RUN_SORT_MIN_POINTS
+
+    if group_count <= capacity:
+        # All occupied runs are present. Only retain discovery storage
+        # during the near attempt when every complete run can be reused
+        # on rejection. In particular the old overlong-run path releases
+        # the permutation before starting its source-order replay.
+        block_fallback = (block_fallback and not bool(
+            (lengths > _CPU_REPRESENTATIVE_BLOCK_POINTS).any()))
+        eligible = (_cpu_near_admission_eligible(n, group_count) and
+                    (group_count < capacity or
+                     n >= _CPU_SPARSE_SELECTED_SCAN_MIN_POINTS))
+        if eligible:
+            occupied = rank[rank_order[first]]
+            if not block_fallback:
+                del rank_order, first
+            if group_count < capacity:
+                result = _cpu_under_capacity_near_fill(
+                    xyz, grid, rank, occupied, lengths, capacity,
+                    grid_resolution, seed)
+            else:
+                result = _cpu_all_occupied_representatives(
+                    xyz, grid, rank, occupied, grid_resolution)
+            if result is not None or not block_fallback:
+                return result
+            del occupied
+        if block_fallback:
+            # A declined near fill has not drawn a complement permutation.
+            # Complete-run sorting uses the original seed and population.
+            return _cpu_sort_complete_grid_run_blocks(
+                xyz, grid, rank_order, first, lengths, grid_resolution,
+                fill=capacity - group_count, seed=seed)
+        return None
 
     total = int(lengths.sum())
     high_density = total > n // 4
     if high_density and (total < _CPU_SPARSE_SELECTED_SCAN_MIN_POINTS
                          or not _cpu_near_admission_eligible(total, capacity)):
-        # Do not build a large complete selected bank. Only a bounded
-        # candidate replay can justify proceeding past this density gate.
+        if block_fallback:
+            return _cpu_sort_complete_grid_run_blocks(
+                xyz, grid, rank_order, first, lengths, grid_resolution)
         return None
     if total == capacity:
         # Selected singleton runs already have the final grid ordering.
@@ -1422,8 +1447,8 @@ def _cpu_select_sparse_over_capacity(xyz, grid, rank, capacity, grid_resolution,
                 rank_order, first, lengths, total, _CPU_SELECTED_NEAR_BLOCK_POINTS)
 
         # The original stable permutation is retained only while replay
-        # is needed. Complete minima/finite checking precede admission,
-        # and every admitted index is independent of the source block.
+        # or the complete-run fallback needs it. Complete minima/finite
+        # checking precede admission.
         near = _cpu_selected_near_from_blocks(
             xyz, grid, rank, source_blocks, total, selected_ranks, grid_resolution)
         if near is not None:
@@ -1433,9 +1458,12 @@ def _cpu_select_sparse_over_capacity(xyz, grid, rank, capacity, grid_resolution,
                 xyz, grid, rank, candidates, counts, selected_ranks, grid_resolution)
 
         if high_density:
-            # The bounded attempt did not fit. Preserve the original
-            # whole-scan fallback; do not also expand the large selected
-            # population or retry admission in a different order.
+            # A rejected near set cannot justify a complete selected bank.
+            # Sort only whole bounded runs using the discovered ordinals;
+            # the helper rejects any overlong run before geometry work.
+            if block_fallback:
+                return _cpu_sort_complete_grid_run_blocks(
+                    xyz, grid, rank_order, first, lengths, grid_resolution)
             return None
 
         # Admission was considered already. Restore the complete runs

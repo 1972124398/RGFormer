@@ -1,12 +1,12 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.296 / EC-296。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.297 / EC-297。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-输入 v4.1.243 曾完整执行 CPU `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；历史证据见 FINAL_PACKAGE_CHECK.txt。EC-292 历史执行完整数据模块89项 CPU 回归；EC-293/294/295 历史执行采样类70/72/74项、本版实际执行采样类76项 CPU 回归；未重跑 `test_core` 全量及真实整网 CLI，不将历史 v4.1.243 全量证据视为 v4.1.296 重跑。目标设备、真实数据、资源及下方待验要求不据此取消。
+输入 v4.1.243 曾完整执行 CPU `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；历史证据见 FINAL_PACKAGE_CHECK.txt。EC-292 历史执行完整数据模块89项 CPU 回归；EC-293/294/295/296 历史执行采样类70/72/74/76项、本版实际执行采样类78项 CPU 回归；未重跑 `test_core` 全量及真实整网 CLI，不将历史 v4.1.243 全量证据视为 v4.1.297 重跑。目标设备、真实数据、资源及下方待验要求不据此取消。
 
-最近一次生产优化 EC-296 为大规模 CPU 超宽整数网格欠容量的完整 run 分块精确补点。直接相关采样类76项 CPU 功能测试通过；目标设备、真实数据及跨模块全量回归仍保持待验。
+最近一次生产优化 EC-297 为大规模 CPU 可编码稀疏整数网格拒绝筛选后的完整 run 分块回退。直接相关采样类78项 CPU 功能测试通过；目标设备、真实数据及跨模块全量回归仍保持待验。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -2626,6 +2626,21 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu（CUDA 不可用），Geometry EMA �
 - `tests.foundation_data.TestSampling.test_cpu_unencodable_complete_run_fill_boundaries_and_rejection`
 - `tests.foundation_data.TestSampling.test_cpu_unencodable_selection_rejection_and_compact_numeric_order`
 - `tests.foundation_data.TestSampling.test_cpu_sparse_random_fill_exact_complement`
+- `python -m unittest -q tests.foundation_data.TestSampling`（本轮实测通过）
+- `python -m unittest -q tests.foundation_data`（统一待验）
+- `python -m unittest -v test_core`（统一待验）
+
+## EC-297 · 大规模 CPU 可编码稀疏整数网格拒绝筛选后的完整 run 分块回退
+
+**剩余边界：** 本轮自主选择可编码稀疏网格的完整 run 分块回退为唯一 EC；延用262144点准入、n//4 输出比例、65536点物理块及8192点块内位键门槛。已有稳定 rank 排列、网格与 rank 银行、原完整 randperm、NumPy 整数排序工作区仍随输入增长；不声称固定总内存。等/欠容量短 run 的近筛选尝试期间，为复用失败后的排列，会较原提前释放策略多保留约8N字节整数排列；超长 run 仍按原策略提前释放，成功的近筛选结果仍优先使用。该内存取舍、真实工业扫描占用/拒绝比例、峰值 RSS/速度、多个 worker 供数、FTZ/DAZ、目标 Windows/Python3.11/PyTorch/NumPy 及 P5 集中待验，不将人工细网格结果外推为默认分辨率或整网加速。本轮未重跑完整 `tests.foundation_data`、全量 `test_core`、整网 CLI/训练、CUDA/BF16、TensorBoard、第三方 PLY 或真实数据库学习；EC-01 至 EC-296 全部有效待验保留。
+
+统一专项入口：
+
+- `tests.foundation_data.TestSampling.test_cpu_sparse_complete_run_fallback_actual_scan`
+- `tests.foundation_data.TestSampling.test_cpu_sparse_complete_run_fallback_overlong_and_under_rejection`
+- `tests.foundation_data.TestSampling.test_cpu_packed_wide_rank_sampling_default_capacity`
+- `tests.foundation_data.TestSampling.test_cpu_under_capacity_near_fill_default_capacity`
+- `tests.foundation_data.TestSampling.test_cpu_exact_capacity_near_replay_default_capacity`
 - `python -m unittest -q tests.foundation_data.TestSampling`（本轮实测通过）
 - `python -m unittest -q tests.foundation_data`（统一待验）
 - `python -m unittest -v test_core`（统一待验）
