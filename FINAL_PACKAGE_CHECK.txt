@@ -1,3 +1,29 @@
+RGFormer v4.1.276 / EC-276 施工交付证据
+输入 Git：0eb0aa7ec399f98be4196e3d4b751f16b19e8775
+输入 ZIP SHA256：30b13aca3c9c962894c39ce5af11446896cfb08cf728070ffce14bede2a7b75e
+
+大规模 CPU 已选网格近候选的唯一代表直出与竞争组隔离
+依据 DESIGN §2.3、§8.2，接续 EC-275，解决完整选中网格经过有界全局近候选筛选后，已唯一确定代表点的网格仍参与稳定 XYZ 排序、距离重算及候选精化的资源冗余。`rgformer/data.py` 保留原两遍完整 run 最小值、有限距离检查、近候选准入带和四分之一候选预算。仅当成功取得全部近候选且其中唯一候选记录不少于已准入记录数四分之一时，通过精确 int64 rank 的 searchsorted 将唯一候选直接写入原升序网格槽位；全部唯一时不执行任何 XYZ 排序或代表点距离重算。其余竞争网格保留全部准入记录及组内稳定源顺序，单独调用抽出的原稳定 rank/XYZ 排序与代表点内核，按原网格槽位回填；若原准入工作集已选择有界代表点路径，分离竞争组后仍保持有界路径。唯一候选稀少、无唯一候选、预筛失败、原始单点网格快捷路径及其它采样分支均保留原行为。不以近候选数量代替完整网格最小值，不提前去重，不变更精确并列、两字距离比较、非有限检查、完整随机抽样总体、randperm、源索引、最终顺序、mask/padding、随机补点及 CUDA 路径。正式网络结构、容量、配置、训练公式、数据契约、依赖和权重 schema 不变。
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5，CUDA 不可用。新增2项专项并更新原默认容量回归的排序工作量断言；最终5项直接相关专项全部通过（0.439s）。`python -m unittest -v tests.foundation_data` 实际53项全部通过（17.536s，0失败/错误/跳过，退出码0，OMP/MKL/OpenBLAS=2）。覆盖宽 rank、密集和稀疏占用、全唯一无需排序/精化、混合竞争组及有界巨格路径、真实 FP32 距离反序、精确距离并列、正负零、重复点、稳定源身份、晚发非有限距离拒绝（内部不一致输入注入）、显式 mask 隔离 NaN、非连续布局、过密回退、独立参考和 RNG 隔离。EC-275 与 EC-276 实际源码对照150万点默认容量人工扫描，排序记录8451→518（约减少93.9%），输出合并 SHA256 一致。三轮交替无插桩计时中位数83.93→86.51ms，本次未观察到整体提速，不得将排序工作量下降等同于实机吞吐改善。
+
+人工输入复用 EC-275 场景：`(torch.rand((1500000,3),generator=...)-.5)*1.8`，`x[1::31]=x[::31][:len(x[1::31])]`，输入 seed=27501、采样 seed=27502、capacity=8192、resolution=32，Torch CPU 两线程。输入 ZIP 的原 data.py 与最终生产 data.py 分别作为真实模块加载。计数插桩分别记录8451及518条稳定 rank/XYZ 排序记录；另进行三轮交替未插桩调用，EC-275 为91.75/83.93/82.37ms，EC-276 为83.78/101.18/86.51ms。计数及计时共8次输出 indices/points/mask 合并 SHA256 均为 `b7d987372f529e70ab165e577ba45e0ee677df8c76766000c838a0a20876f499`。宿主无关 spreadsheet runtime startup 警告未影响 unittest 退出码；工程不依赖该运行时。
+
+本轮自主采用唯一候选记录不少于全部准入记录四分之一的分组策略，属于内部资源策略而非点数、网格或网络容量限制。仍需原完整网格两遍扫描、原准入候选索引、精确整数 rank、映射及竞争组压缩工作区；未测峰值 RSS，不能声称整个采样器内存下降或固定内存。额外 searchsorted、布尔选择与回填可能抵消局部排序节省，实际唯一/竞争比例、低比例回退与目标 CPU 线程数影响收益；本轮人工短计时中位数略慢，尚无端到端提速证据。原 FP32 近候选准入与两字比较边界保持，不承诺全域正确舍入。目标 Windows/Python3.11/PyTorch/NumPy、CPU denormal/FTZ、真实扫描分布/重复率、候选比例、多 worker 冷热缓存、峰值 RSS、数据等待、默认容量及 P5 统一待验。未重跑全量 test_core、真实整网 CLI/训练、CUDA/BF16、真实 TensorBoard、第三方 PLY 或真实数据 P5；EC-01 至 EC-275 全部原有效待验及历史证据保留。
+
+集中验证入口：
+
+- `tests.foundation_data.TestSampling.test_cpu_selected_near_singletons_and_competitors`
+- `tests.foundation_data.TestSampling.test_cpu_selected_near_all_singletons_and_finite_gate`
+- `tests.foundation_data.TestSampling.test_cpu_selected_near_default_large_scan`
+- `python -m unittest -v tests.foundation_data`
+
+目标设备重点核对完整准入证明后唯一/竞争槽位映射、宽 rank、原源顺序及重复身份、FP32 近距反序、正负零与次正规、原有界路径及低唯一比例/过密回退；以真实分布记录选择成本、排序规模、RSS、worker 供数和端到端耗时。不要求用户本轮分散验证。
+
+交付：完整工程与输入本地 Git 历史保留，追加 EC-276 提交；SHA256SUMS.txt 记录除自身外的跟踪工作树文件。未远程推送。原 PACKAGE_CHECK.txt 为历史静态核验记录，不作为本轮实测。
+
+================ 既有历史交付证据（不是本轮重跑） ================
+
 RGFormer v4.1.275 / EC-275 施工交付证据
 输入 Git：cf9b1775a3b50fa8c62a30a2774906fd19711e0c
 输入 ZIP SHA256：ed9bab2ae31e6ff334c0bc131b64efb68048697128162ed7629d5cc310e52280

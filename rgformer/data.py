@@ -507,6 +507,71 @@ def _cpu_selected_near_candidates(xyz, grid, rank, positions, selected_ranks,
     return torch.cat(admitted), lengths
 
 
+def _cpu_sort_selected_representatives(xyz, grid, rank, positions, lengths,
+                                       grid_resolution, *, bounded=False):
+    """Resolve complete candidate runs by the original stable geometry path.
+
+    Positions retain source order within each rank; lengths are in
+    increasing rank order. Each group contains every candidate that
+    can affect its representative. This routine does not draw grids
+    or change the distance admission/compensated comparison.
+    """
+    total = positions.numel()
+    capacity = lengths.numel()
+    order = _stable_ranked_point_order(xyz[positions], rank[positions])
+    positions = positions[order]
+    if bounded or total >= _CPU_REPRESENTATIVE_MIN_POINTS:
+        starts = lengths.cumsum(0) - lengths
+        return positions[_cpu_grid_run_representatives(
+            xyz, grid, positions, starts, lengths, grid_resolution)]
+    centers = (grid[positions].float() + 0.5) * 2 / grid_resolution
+    groups = torch.repeat_interleave(
+        torch.arange(capacity, device=xyz.device), lengths, output_size=total)
+    return positions[_grid_representatives(
+        xyz[positions], centers, groups, capacity)]
+
+
+def _cpu_finish_near_candidates(xyz, grid, rank, positions, lengths,
+                                selected_ranks, grid_resolution):
+    """Resolve an admitted set without sorting its proven singleton grids.
+
+    The full selected runs have already passed the finite-distance check
+    and their global minima are known. Every grid has at least one admitted
+    record. If it has exactly one, that record must be its representative,
+    regardless of its XYZ sort position. This is a statement about the
+    entire run, not about a local block or the first rounded minimum.
+
+    Grid keys are exact int64 ranks, and the output slots remain in the
+    original selected-rank order. Preserve every record (including
+    duplicates) and within-rank source order for competing groups.
+    """
+    multiple = lengths > 1
+    singleton_count = lengths.numel() - int(multiple.sum())
+    # Partitioning is worthwhile for a materially sparse competition set.
+    # Otherwise use the existing compact sort, avoiding an extra mapping
+    # and gather to eliminate only a few already admitted records.
+    if singleton_count == 0 or singleton_count * 4 < positions.numel():
+        return _cpu_sort_selected_representatives(
+            xyz, grid, rank, positions, lengths, grid_resolution)
+
+    group = torch.searchsorted(selected_ranks, rank[positions])
+    result = positions.new_empty(lengths.shape)
+    if singleton_count == lengths.numel():
+        # One proven candidate per exact grid; no geometry or XYZ sort.
+        result[group] = positions
+        return result
+
+    single = ~multiple[group]
+    result[group[single]] = positions[single]
+    # Boolean indexing preserves the admitted subsequence's order.
+    # The same representative kernel resolves all non-singleton grids;
+    # dropping other grids cannot affect their minima or common scale.
+    result[multiple] = _cpu_sort_selected_representatives(
+        xyz, grid, rank, positions[~single], lengths[multiple],
+        grid_resolution, bounded=positions.numel() >= _CPU_REPRESENTATIVE_MIN_POINTS)
+    return result
+
+
 def _cpu_selected_grid_representatives(xyz, grid, rank, positions, lengths,
                                        selected_ranks, grid_resolution):
     """Finish a draw from complete selected runs with stable source ties.
@@ -517,29 +582,18 @@ def _cpu_selected_grid_representatives(xyz, grid, rank, positions, lengths,
     bounded admission pass succeeds, the remaining stable subsequence
     contains every potential representative; otherwise sort all records.
     """
-    total = positions.numel()
-    capacity = lengths.numel()
-    if total == capacity:
+    if positions.numel() == lengths.numel():
         return positions[torch.argsort(rank[positions], stable=True)]
 
     near = _cpu_selected_near_candidates(
         xyz, grid, rank, positions, selected_ranks, grid_resolution)
     if near is not None:
-        positions, lengths = near
-        total = positions.numel()
-    # Even if every grid now has a single admitted record, keep the
-    # common exact rank/XYZ representative path for the compact workset.
-    order = _stable_ranked_point_order(xyz[positions], rank[positions])
-    positions = positions[order]
-    if total >= _CPU_REPRESENTATIVE_MIN_POINTS:
-        starts = lengths.cumsum(0) - lengths
-        return positions[_cpu_grid_run_representatives(
-            xyz, grid, positions, starts, lengths, grid_resolution)]
-    centers = (grid[positions].float() + 0.5) * 2 / grid_resolution
-    groups = torch.repeat_interleave(
-        torch.arange(capacity, device=xyz.device), lengths, output_size=total)
-    return positions[_grid_representatives(
-        xyz[positions], centers, groups, capacity)]
+        candidates, counts = near
+        return _cpu_finish_near_candidates(
+            xyz, grid, rank, candidates, counts, selected_ranks,
+            grid_resolution)
+    return _cpu_sort_selected_representatives(
+        xyz, grid, rank, positions, lengths, grid_resolution)
 
 
 def _cpu_select_sparse_over_capacity(xyz, grid, rank, capacity, grid_resolution, seed):
