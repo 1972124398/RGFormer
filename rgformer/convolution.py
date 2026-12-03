@@ -1411,7 +1411,7 @@ def _cgc_geometry_softmax_weights(bias, squared_distance, relative):
 
 
 class _CGCWideMessageDirectionValues(torch.autograd.Function):
-    """Contract a wide softmax direction with its actual edge messages.
+    """Contract a range-risk softmax direction with its actual edge messages.
 
     The score and row moments are those of the geometry softmax. For each
     output channel, sum p_i*(mass*g_i-dot)*m_i + p_i*dm_i, where g_i is
@@ -1503,8 +1503,10 @@ def _cgc_weighted_messages(bias, squared_distance, relative, messages):
     """CGC's probability-to-message boundary, preserving its original primal.
 
     A genuine FP32 overflow at the exposed weight JVP need not overflow
-    the weighted message sum. Re-read the live score factors in that case
-    and round only after the complete neighbor/channel contraction.
+    the weighted message sum. Conversely, a zero/subnormal stored weight
+    JVP can hide a nonzero product with a large message (or lose the low
+    word needed for a joint message direction). Re-read the live score
+    factors in these cases and round only after the full contraction.
     """
     with fp32(bias):
         ad = torch.autograd.forward_ad
@@ -1525,9 +1527,27 @@ def _cgc_weighted_messages(bias, squared_distance, relative, messages):
             return result
         with torch.no_grad():
             wide = (~torch.isfinite(dp)).any(-1)
-            if not wide.any():
+            # The exposed FP32 tangent may have already rounded to signed
+            # zero, so inspect its storage rather than dp != 0. Only keys
+            # with stored nonzero probability can participate in the
+            # pairwise action. A genuinely absent source direction or
+            # a single supported key cannot produce a hidden competition.
+            supported = _stored_fp32_nonzero(p)
+            tiny_lane = ((dp.detach().view(torch.int32) & 0x7fffffff)
+                         < 0x00800000) & supported
+            active = torch.zeros_like(supported)
+            if db is not None:
+                active |= _stored_fp32_nonzero(db)
+            if dr is not None:
+                active |= (_stored_fp32_nonzero(r)
+                           & _stored_fp32_nonzero(dr)).any(-1)[:, None]
+            tiny_competition = (tiny_lane.any(-1)
+                                & (supported.sum(-1) > 1)
+                                & (active & supported).any(-1))
+            risk = wide | tiny_competition
+            if not risk.any():
                 return result
-            eligible = (wide & torch.isfinite(p).all(-1)
+            eligible = (risk & torch.isfinite(p).all(-1)
                         & torch.isfinite(b).all(-1)
                         & torch.isfinite(r).all(-1).all(-1)[:, None])
             if dr is not None:

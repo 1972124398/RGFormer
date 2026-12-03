@@ -1,4 +1,43 @@
-# RGFormer 施工证据 · v4.1.233 / EC-233
+# RGFormer 施工证据 · v4.1.234 / EC-234
+
+## EC-234 · CGC 下溢及次正规 Softmax 方向的消息聚合联合恢复
+
+**状态：** 正式生产源码整改完成；定向 CPU 功能通过，目标实机验收待执行。输入 v4.1.233 / Git `982b7f23ad986976753f2e45ba912fac8a41a1c9`；输入 ZIP SHA256 `5fa9af0ec7e4d0aba604b6dc6f3ba16cc485a1637b62af09ca8f7548e8f015ee`。
+
+### 缺陷与生产实现
+
+EC-234 接续 EC-233 明确保留的有限权重方向下溢缺口（DESIGN §3.5、§8.3）。基线 v4.1.233 实测：两键存储概率均为 0.5，偏置方向为 [2**-149,-2**-149]，真实权重方向为 [2**-150,-2**-150]，独立 FP32 Softmax 正确舍入为 [+0,-0]。消息为 [2**100,-2**100] 时，旧真实聚合方向错误为 0，存储因子的联合方向为 2**-49（1.7763568394002505e-15），新版 CPU 实测精确恢复。非零次正规局部方向同样可能提前舍入丢失半 ULP。实际分组双尺度 CGC 的第一 query，旧 FP32/BF16 方向为零，新 FP32 两组第二通道约为 -5.0487e-28 和 3.7865e-28，第一通道仍为零。
+
+`rgformer/convolution.py` 在真实 `_cgc_weighted_messages` 扩展既有风险选行：保持 EC-233 非有限权重方向候选；对有限权重方向直接检查 FP32 存储位，识别零及次正规幅值，且要求该 lane 的存储概率非零、行内至少两个非零概率、非零概率支撑上存在实际偏置方向或坐标×坐标方向因子。不依赖已经下溢的乘积或浮点 dp!=0，因而可识别半个最小次正规单位及有符号零。继续对几何、偏置、概率、消息及其方向做原有限源/逐通道隔离。复用 EC-233 `_CGCWideMessageDirectionValues` 的共享 19/8/27-limb 分数与行矩、44-limb 通道银行及 2**-745 单位，直接对 Σ[p_i(Mg_i-D)m_i+p_i dm_i] 一次 RN-even FP32 舍入；其中 g_i=b_i-2Σ(r_ia·dr_ia)，M=Σp_i，D=Σp_i g_i。无需修改独立 Softmax 的 FP32 方向语义；不复算概率，不新增内核、参数、持久缓存、正式 YAML、依赖或权重字段。普通无 dual、message-only dual、原聚合 primal/VJP 及未选通道沿用原路径。
+
+### 实际功能证据
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，OMP/MKL/OpenBLAS 线程2，CUDA 不可用。新增2项实际功能专项首次通过（4.145秒）。首次组合回归14项中两个历史反事实测试（EC-230、EC-232，各4个子场景）失败：只替换内部几何 Softmax 仍会被新版外层恢复，不再代表旧版真实边界；修改为绕过完整消息聚合入口，保留原失败断言和全部生产路径断言。最终源码同次运行新增2项及12项直接相关既有回归，共14项（13.913秒），全部通过、0失败、0错误、0跳过，退出码0。独立 Fraction 与 RN-even FP32 位参考核对偏置-only、几何-only、联合偏置/几何/消息方向、零及非零次正规权重、半 ULP、正负最小次正规和零、常值消息、联合项抵消、真实非有限通道/行隔离、普通行/零源/单概率支撑、非连续布局、双组、2051键及17通道跨块、带图/no_grad、原 primal/VJP。实际三 token 双组双尺度 CGC 使用真实可控学习权重，FP32/CPU BF16、query chunk 1/3、实时缓存重复消费、原参考/动态偏置参数 VJP 和旧边界反事实均通过。EC-229 至 EC-233、正常 CGC 前后向、饱和距离 checkpoint autocast、EC-228 实际两板三步 FP32/BF16 样本回归通过。解释器启动的无关 spreadsheet runtime warmup 警告与 Torch JIT 弃用警告不影响最终退出码。
+
+最终同次回归入口：
+
+```text
+tests.geometry_convolution.TestConvolutions.test_cgc_tiny_weight_direction_exact_message_sum
+tests.geometry_convolution.TestConvolutions.test_cgc_tiny_weight_direction_real_grouped_output
+tests.geometry_convolution.TestConvolutions.test_cgc_squared_distance_joint_direction_reaches_output
+tests.geometry_convolution.TestConvolutions.test_cgc_joint_logit_direction_exact_softmax
+tests.geometry_convolution.TestConvolutions.test_cgc_joint_logit_direction_real_grouped_output
+tests.geometry_convolution.TestConvolutions.test_cgc_wide_distance_direction_exact_softmax
+tests.geometry_convolution.TestConvolutions.test_cgc_wide_distance_direction_real_grouped_output
+tests.geometry_convolution.TestConvolutions.test_cgc_finite_distance_rounding_direction_exact_softmax
+tests.geometry_convolution.TestConvolutions.test_cgc_finite_distance_rounding_direction_real_grouped_output
+tests.geometry_convolution.TestConvolutions.test_cgc_wide_weight_direction_exact_message_sum
+tests.geometry_convolution.TestConvolutions.test_cgc_wide_weight_direction_real_grouped_output
+tests.geometry_convolution.TestConvolutions.test_cgc_saturated_distance_kernel_checkpoint_autocast
+tests.geometry_convolution.TestConvolutions.test_cgc_forward_backward_and_references
+tests.set_supervision.TestRealSampleSupervision.test_checkpoint_forward_ad_real_sample
+```
+
+### 边界与集中待验
+
+本轮自主选择以真实存储权重方向零/次正规为风险筛选，而非全量精确重算所有有限正常数方向。共同方向或恰为零的竞争也可能被保守选中；不承诺未选正常数方向的低字、局部消息方向已丢位、跨尺度融合/输出投影中的范围恢复，或整网任意方向全域正确舍入。数学域仅为实际存储 FP32 几何、方向、偏置方向、概率和消息原值/方向；不恢复上游坐标减法/尺度、偏置 MLP、BF16/FTZ 已经丢失的位，不重新计算超越概率。真实非有限源及真最终 Inf 保留原语义。原解析方向图连接保留，不承诺极端 mixed/high-order AD、torch.func/vmap 或嵌套 level。真实权重 dual 增加位检查、支撑计数、按组活跃性筛选及候选同步；选中行复用原44-limb 工作区，分块非全局显存上限，不声称加速。目标 Windows/Python3.11/CUDA FP32/BF16、FTZ、整数运算、候选比例、正式容量及长序列资源、真实工业数据学习、正常 EOS、真实 TensorBoard、第三方 PLY、完整 P5 和未重跑的全量 test_core/CLI/监督模块集中待验。EC-01 至 EC-233 所有有效历史待验及 P0–P5 既有状态保持，不要求逐轮分散验证。
+
+最终集中验证在目标设备执行新增两项入口（CUDA 可用时进入设备分支，BF16 需设备支持）。重点记录实际存储位、正负零及次正规/FTZ、非零概率支撑、单概率与零源排除、有限源联合方向的低字、半 ULP、真正非有限源及跨键/通道块、真实双组多尺度缓存和原训练 VJP；评估真实候选比例、44-limb 工作区、设备同步、默认容量与长序列吞吐/显存。CPU 证据不能替代实机验收。
 
 ## EC-233 · CGC 超范围 Softmax 方向的消息聚合联合恢复
 

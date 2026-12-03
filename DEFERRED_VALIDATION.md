@@ -1671,3 +1671,17 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，OMP/MKL/OpenBLAS 线程2，CUDA 不
 - `tests.geometry_convolution.TestConvolutions.test_cgc_wide_weight_direction_real_grouped_output`
 
 两项专项在 CUDA 可用时覆盖目标设备路径（BF16 需设备支持）。集中复验实际 FP32 存储位、负零及正负次正规/FTZ、真局部 Inf/有限输出、真最终 Inf、概率质量、联合消息方向与偏置方向、非有限行/通道隔离、跨2048 lane 与16通道块、各组各尺度和缓存、原训练 VJP。记录正式容量下真实候选比例、GPU 标量同步及44-limb 工作区实际显存/吞吐，不修改正式配置规避缺陷。CPU 证据不能替代目标硬件和真实数据学习验收。
+
+
+## EC-234 · CGC 下溢及次正规 Softmax 方向的消息聚合联合恢复
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，OMP/MKL/OpenBLAS 线程2，CUDA 不可用。新增2项实际功能专项首次通过（4.145秒）。首次组合回归14项中两个历史反事实测试（EC-230、EC-232，各4个子场景）失败：只替换内部几何 Softmax 仍会被新版外层恢复，不再代表旧版真实边界；修改为绕过完整消息聚合入口，保留原失败断言和全部生产路径断言。最终源码同次运行新增2项及12项直接相关既有回归，共14项（13.913秒），全部通过、0失败、0错误、0跳过，退出码0。独立 Fraction 与 RN-even FP32 位参考核对偏置-only、几何-only、联合偏置/几何/消息方向、零及非零次正规权重、半 ULP、正负最小次正规和零、常值消息、联合项抵消、真实非有限通道/行隔离、普通行/零源/单概率支撑、非连续布局、双组、2051键及17通道跨块、带图/no_grad、原 primal/VJP。实际三 token 双组双尺度 CGC 使用真实可控学习权重，FP32/CPU BF16、query chunk 1/3、实时缓存重复消费、原参考/动态偏置参数 VJP 和旧边界反事实均通过。EC-229 至 EC-233、正常 CGC 前后向、饱和距离 checkpoint autocast、EC-228 实际两板三步 FP32/BF16 样本回归通过。解释器启动的无关 spreadsheet runtime warmup 警告与 Torch JIT 弃用警告不影响最终退出码。
+
+本轮自主选择以真实存储权重方向零/次正规为风险筛选，而非全量精确重算所有有限正常数方向。共同方向或恰为零的竞争也可能被保守选中；不承诺未选正常数方向的低字、局部消息方向已丢位、跨尺度融合/输出投影中的范围恢复，或整网任意方向全域正确舍入。数学域仅为实际存储 FP32 几何、方向、偏置方向、概率和消息原值/方向；不恢复上游坐标减法/尺度、偏置 MLP、BF16/FTZ 已经丢失的位，不重新计算超越概率。真实非有限源及真最终 Inf 保留原语义。原解析方向图连接保留，不承诺极端 mixed/high-order AD、torch.func/vmap 或嵌套 level。真实权重 dual 增加位检查、支撑计数、按组活跃性筛选及候选同步；选中行复用原44-limb 工作区，分块非全局显存上限，不声称加速。目标 Windows/Python3.11/CUDA FP32/BF16、FTZ、整数运算、候选比例、正式容量及长序列资源、真实工业数据学习、正常 EOS、真实 TensorBoard、第三方 PLY、完整 P5 和未重跑的全量 test_core/CLI/监督模块集中待验。EC-01 至 EC-233 所有有效历史待验及 P0–P5 既有状态保持，不要求逐轮分散验证。
+
+最终统一验证入口：
+
+- `tests.geometry_convolution.TestConvolutions.test_cgc_tiny_weight_direction_exact_message_sum`
+- `tests.geometry_convolution.TestConvolutions.test_cgc_tiny_weight_direction_real_grouped_output`
+
+最终集中验证在目标设备执行新增两项入口（CUDA 可用时进入设备分支，BF16 需设备支持）。重点记录实际存储位、正负零及次正规/FTZ、非零概率支撑、单概率与零源排除、有限源联合方向的低字、半 ULP、真正非有限源及跨键/通道块、真实双组多尺度缓存和原训练 VJP；评估真实候选比例、44-limb 工作区、设备同步、默认容量与长序列吞吐/显存。CPU 证据不能替代实机验收。
