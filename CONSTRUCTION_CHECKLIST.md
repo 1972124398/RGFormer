@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和历史勾选状态保留；[x] 仅代表条目明确描述的既有测试范围，绝不意味着目标 GPU 或真实数据验收完成。EC-01 至 EC-188 的既有功能与专项测试保持，EC-189 追加共享加权聚合前向和权重 VJP 全微小乘积的精确累加/一次舍入及真实 CGC 输出恢复。专项尚待验证事项集中在 DEFERRED_VALIDATION.md，关键历史证据及最新 EC-237 记录见 CONSTRUCTION_REPORT.md。EC-190 全微小竞争及 EC-191 有限范围成对 VJP 恢复与真实 CGC 梯度专项均保留。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和历史勾选状态保留；[x] 仅代表条目明确描述的既有测试范围，绝不意味着目标 GPU 或真实数据验收完成。EC-01 至 EC-188 的既有功能与专项测试保持，EC-189 追加共享加权聚合前向和权重 VJP 全微小乘积的精确累加/一次舍入及真实 CGC 输出恢复。专项尚待验证事项集中在 DEFERRED_VALIDATION.md，关键历史证据及最新 EC-238 记录见 CONSTRUCTION_REPORT.md。EC-190 全微小竞争及 EC-191 有限范围成对 VJP 恢复与真实 CGC 梯度专项均保留。
 
 ## P0 · 数据与基础接口
 
@@ -651,3 +651,8 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项实�
 
 - [x] CPU 新增2项实际功能专项与15项直接相关回归全部通过；真实 GC/CGC 多尺度学习门控、联合消息方向、零/次正规与上溢边界、独立组、GC EPS 和可选均值、padding/全空行、CPU FP32/BF16 与原训练 VJP 已核对。
 - [ ] 目标 Windows/CUDA、FTZ、实际资源及全部累计待验按 DEFERRED_VALIDATION.md 统一执行；原 P0–P5 状态保持。
+
+### EC-238 · Observation Memory 与 Geometry EMA Softmax 收缩方向联合恢复
+
+- [x] CPU 新增2项实际功能专项及22项直接相关回归全部通过（24项）；真实多层插值及缺失层 mask、Geometry EMA 两个交叉池化、共享/独立组、CPU FP32/BF16、原 primal/VJP 及无效行隔离已核对。
+- [ ] 目标 Windows/CUDA、FTZ、实际候选比例/整数工作区与全部累计待验按 DEFERRED_VALIDATION.md 集中执行；原 P0–P5 状态保持。

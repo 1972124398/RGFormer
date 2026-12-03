@@ -1,10 +1,10 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.237 / EC-237。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.238 / EC-238。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-本轮新增 EC-237 GC/CGC 多尺度 Softmax 门控方向与消息融合联合恢复专项，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
+本轮新增 EC-238 Observation Memory 与 Geometry EMA Softmax 收缩方向联合恢复专项，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -1720,3 +1720,16 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，OMP/MKL/OpenBLAS 线程2，CUDA 不
 - `tests.geometry_convolution.TestConvolutions.test_scale_gate_direction_real_gc_cgc`
 
 新增两项专项在 CUDA 可用时进入设备分支（BF16 需设备支持）。集中核对实际门控/消息存储字、正负次正规和 FTZ、概率质量、GC EPS、mask、真非有限源及真最终溢出、GC/CGC FP32/BF16 原 primal/VJP、实际候选比例和整数工作区资源；区分上游邻边消息和下游输出投影的舍入。CPU 证据不能替代目标硬件、真实学习和正式容量验收。
+
+## EC-238 · Observation Memory 与 Geometry EMA Softmax 收缩方向联合恢复
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，OMP/MKL/OpenBLAS 线程2，CUDA 不可用。两项新增真实功能专项首次同次运行通过（1.672秒）；最终源码同次运行新增2项及22项直接相关历史回归，共24项（16.629秒），全部通过、0失败、0错误、0跳过，退出码0。Observation 使用真实三层模型、两点插值、实际学习 fusion bias dual、双特征方向、缺失层、单有效层、NaN padding、全空样本、独立 coarse bank；Geometry EMA 使用合法零几何卷积深度的真实双组模块，分别从 pointwise 实际参数方向及 geometry 输入方向激发两个交叉池化收缩，测试共享和独立组参数、交错目标 token、真实 gate_scale、Sigmoid 与最终输出投影。两条链路都覆盖 CPU FP32/BF16、带反向图/no_grad、原 primal/VJP 一致及同一模型仅绕过新入口的旧边界反事实。既有 EC-237 Fraction/RN-even 位参考、GC/CGC 实际门控、EC-232/233/235/236、Geometry EMA 全类既有真实 GC/CGC 与普通训练、Observation 默认隐藏 GELU/归一化/插值、EC-228 真实两板三步样本通过。解释器启动的无关 spreadsheet runtime warmup 警告及 Torch JIT 弃用警告未影响最终退出码。
+
+本轮自主选择 EC-237 尚未接入的 Observation 多层融合与 Geometry EMA 两个直接 Softmax 交叉收缩，将共同实现抽取为独立内部数值模块而非重复复制或让 memory 依赖卷积模块。每个收缩独立保留实际 FP32 logits/方向、概率、消息及消息方向，并沿用既有至少两个非零概率支撑、活跃方向、零/次正规/非有限 dp、近抵消及输出范围的风险候选与有限源逐通道隔离；候选不是全域舍入误差上界。无 dual、message-only dual、单支撑、未选通道和真实非有限源沿用原路径。不恢复上游 masked_mean、插值、门控 MLP、BF16/FTZ 已丢失的位；Geometry EMA 的两个交叉点积仍按原顺序相加，不承诺跨这两个点积、后续 scale/bias、Sigmoid、互补门控或输出投影的联合精确方向，不承诺任意整网方向、极端 mixed/high-order AD、torch.func/vmap 或嵌套 level。共享整数工作区的64行/16输出通道/2048 lane 分块不等于总显存上限；实际池化输出 token 数较大，真实候选比例、设备同步及资源须在目标容量测量，不宣称加速。目标 Windows/Python3.11/CUDA FP32/BF16、FTZ、整数散加/进位、正式默认容量及长序列吞吐/显存、真实工业数据学习、正常 EOS、真实 TensorBoard、第三方 PLY、完整 P5 与未重跑全量 test_core/CLI/监督模块继续统一待验。EC-01 至 EC-237 全部有效历史待验及 P0–P5 原状态保持，不要求用户逐轮分散验证。
+
+最终统一验证入口：
+
+- `tests.dual_memory.TestObservationMemory.test_softmax_contraction_real_observation_memory`
+- `tests.observation_encoder.TestGeometryEMA.test_softmax_contraction_real_geometry_ema`
+
+最终集中执行新增两个入口（CUDA 可用时进入设备分支，BF16 需设备支持）。结合 EC-237 位参考验证存储概率质量、正负次正规与 FTZ、非连续通道/输出 token 布局、缺失层与空样本隔离、单概率支撑、真实双组的两个交叉池化方向、实际原 primal/VJP；单独记录后续 score 相加、Sigmoid/互补门控和最终投影的舍入及真实候选比例。在正式容量测量 44-limb 工作区、设备同步、显存与吞吐，不修改正式配置规避问题。CPU 证据不能替代目标硬件、正式容量和真实学习验收。

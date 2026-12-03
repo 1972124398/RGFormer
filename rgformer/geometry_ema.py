@@ -10,6 +10,7 @@ from __future__ import annotations
 import torch
 from torch import nn
 
+from ._softmax_contraction import softmax_weighted_sum
 from .components import (MLP, fp32, fp32_softmax, fp32_weighted_sum,
                          learned_gate_sigmoid, masked_mean, zero_invalid)
 
@@ -68,15 +69,17 @@ class GeometryEMA(nn.Module):
         with fp32(x):
             a = zero_invalid(a.float(), mask)
             z = zero_invalid(z.float(), mask)
-            a_pool = fp32_softmax(masked_mean(a, mask), dim=-1)
-            z_pool = fp32_softmax(masked_mean(z, mask), dim=-1)
+            a_logits = masked_mean(a, mask)
+            z_logits = masked_mean(z, mask)
+            a_pool = fp32_softmax(a_logits, dim=-1)
+            z_pool = fp32_softmax(z_logits, dim=-1)
             # Pool probabilities are shared across all real tokens of a
             # group. Treat channels as the item axis and tokens as the
             # feature axis, so the shared reduction also computes the
             # probability VJP across tokens without expanding probabilities
             # to [B,G,M,C/G]. Preserve the two original cross-branch dots.
-            score = (fp32_weighted_sum(a_pool, z.transpose(-2, -1)) +
-                     fp32_weighted_sum(z_pool, a.transpose(-2, -1)))
+            score = (softmax_weighted_sum(a_logits, a_pool, z.transpose(-2, -1)) +
+                     softmax_weighted_sum(z_logits, z_pool, a.transpose(-2, -1)))
             gate = learned_gate_sigmoid(score * self.gate_scale.float()[None, :, None] +
                                         self.gate_bias.float()[None, :, None])[..., None]
             # The two branch coefficients are the actual stored gate and

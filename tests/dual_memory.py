@@ -1006,6 +1006,91 @@ class TestObservationMemory(unittest.TestCase):
                         self.assertTrue(all(p.grad is None or torch.isfinite(p.grad).all()
                                             for p in module.parameters()))
 
+
+    def test_softmax_contraction_real_observation_memory(self):
+        """EC-238: actual learned level logits and interpolated feature duals."""
+        from torch.autograd import forward_ad as ad
+        from torch.func import functional_call
+        from rgformer.components import fp32_weighted_sum
+
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            cfg = configuration()
+            model = cfg["model"]
+            for stage in model["encoder"]["stages"]:
+                stage["channels"] = 2
+            model["memory"].update(dim=2, output_norm=False, fine_tokens=2,
+                coarse_tokens=1, fine_source_stage=0, coarse_source_stage=0,
+                interpolation_neighbors=2, fusion_hidden_dims=[], dropout=0.)
+            module = ObservationMemory(model).to(device).eval()
+            with torch.no_grad():
+                for projection in (*module.stage_projections, module.coarse_projection):
+                    projection.weight.copy_(torch.eye(2, device=device))
+                    projection.bias.zero_()
+                module.fusion.last.weight.zero_()
+                module.fusion.last.bias.zero_()
+                module.type_embedding.zero_()
+            xyz = torch.zeros(3, 2, 3, device=device)
+            masks = [torch.tensor([[True, False], [True, False], [False, False]], device=device),
+                     torch.tensor([[True, True], [False, False], [False, False]], device=device),
+                     torch.zeros(3, 2, dtype=torch.bool, device=device)]
+            features = [torch.full((3, 2, 2), float("nan"), device=device) for _ in masks]
+            directions = [torch.full_like(f, float("nan")) for f in features]
+            features[0][:2, 0] = torch.tensor([1., -1.], device=device)
+            directions[0][:2, 0] = torch.tensor([-.5, .5], device=device)
+            # Both coincident non-source tokens are actually interpolated.
+            features[1][0] = torch.tensor([[-1.5, .5], [-.5, 1.5]], device=device)
+            directions[1][0] = torch.tensor([[-.75, .25], [-.25, .75]], device=device)
+            features = [f.requires_grad_() for f in features]
+            levels = [tokens(f, xyz, m) for f, m in zip(features, masks)]
+            params = dict(module.named_parameters())
+            key = next(k for k, p in params.items() if p is module.fusion.last.bias)
+            db = torch.tensor([1., 2.**-25, 0.], device=device)
+            kw = dict(sampling_seed=238, grid_resolution=32, compute=cfg["compute"],
+                      use_checkpoint=False)
+            modes = [False] + ([True] if device == "cpu" or torch.cuda.is_bf16_supported() else [])
+            for amp in modes:
+                with self.subTest(device=device, bf16=amp), torch.autocast(
+                        device, dtype=torch.bfloat16, enabled=amp, cache_enabled=False):
+                    plain = module(levels, **kw)
+                    with ad.dual_level():
+                        dual_levels = [tokens(ad.make_dual(f, d), xyz, m)
+                                       for f, d, m in zip(features, directions, masks)]
+                        repl = {key: ad.make_dual(params[key], db)}
+                        actual_bank = functional_call(module, repl, (dual_levels,), kw)
+                        primal, actual = ad.unpack_dual(actual_bank.features)
+                        # Same model, probabilities, weights and real duals;
+                        # bypass ONLY the new production contraction.
+                        with patch("rgformer.memory.softmax_weighted_sum",
+                                   side_effect=lambda g, p, m, **kw: fp32_weighted_sum(p, m)):
+                            old = ad.unpack_dual(functional_call(
+                                module, repl, (dual_levels,), kw).features).tangent
+                        with torch.no_grad():
+                            nograd = ad.unpack_dual(functional_call(
+                                module, repl, (dual_levels,), kw).features).tangent
+                        expected = torch.zeros_like(actual)
+                        expected[0, 0] = torch.tensor([-2.**-26, 2.**-26], device=device)
+                        expected[1, 0] = expected[0, 2] = expected[1, 2] = directions[0][0, 0]
+                        torch.testing.assert_close(actual, expected, rtol=0., atol=0.)
+                        torch.testing.assert_close(nograd, actual, rtol=0., atol=0.)
+                        self.assertEqual(old[0, 0].count_nonzero().item(), 0)
+                        torch.testing.assert_close(old[1:], expected[1:], rtol=0., atol=0.)
+                        torch.testing.assert_close(primal, plain.features, rtol=0., atol=0.)
+                        self.assertEqual(actual_bank.mask.tolist(),
+                                         [[True, False, True], [True, False, True], [False]*3])
+                    # Original training VJP, including masked sources and real interpolation.
+                    inputs = (*features, *params.values())
+                    weight = torch.tensor([1., -.5], device=device)
+                    got = torch.autograd.grad((primal * weight).sum(), inputs, allow_unused=True)
+                    want = torch.autograd.grad((plain.features * weight).sum(), inputs, allow_unused=True)
+                    for a, b in zip(got, want):
+                        if b is None:
+                            self.assertIsNone(a)
+                        else:
+                            self.assertTrue(torch.isfinite(a).all())
+                            torch.testing.assert_close(a, b, rtol=0., atol=0.)
+                    for grad, mask in zip(got, masks):
+                        self.assertTrue((grad[~mask] == 0).all())
+
     def test_hidden_gelu_observation_memory_forward_ad(self):
         """Default-width GELU fusion between actual interpolation and output norm.
 

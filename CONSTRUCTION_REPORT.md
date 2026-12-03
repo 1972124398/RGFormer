@@ -1,4 +1,39 @@
-# RGFormer 施工证据 · v4.1.237 / EC-237
+# RGFormer 施工证据 · v4.1.238 / EC-238
+
+## EC-238 · Observation Memory 与 Geometry EMA Softmax 收缩方向联合恢复
+
+**状态：** 正式生产源码整改完成；直接相关 CPU 功能通过，目标实机待验。输入 v4.1.237 / Git `f26e794d257feddd27e35eb50c4d55b123dbd6db`；输入 ZIP SHA256 `59d9e58b655563b4ec2e2b0f480bfbf76f0c186cc75ac8e1e5e729a19361e3e3`。
+
+### 缺陷与生产实现
+
+依据 DESIGN §3.3、§3.4、§8.3，接续 EC-237 明确保留的其他直接 Softmax 门控收缩缺口。原 Observation Memory 与 Geometry EMA 先调用 `masked_softmax` / `fp32_softmax`，再调用共享加权和。即使局部概率 JVP 正确舍入，舍弃的低字仍可能决定最终消息或得分的有限残差。
+
+- 新增内部 `rgformer/_softmax_contraction.py`：将原 convolution.py 中 EC-231–237 的宽行矩、联合消息归约、逐通道风险选择和直接门控收缩移动到共同模块，采用 `_WideSoftmaxDirectionValues`、`_WideSoftmaxMessageDirectionValues`、`_softmax_message_direction_risk` 和 `softmax_weighted_sum` 名称。convolution.py 保留原本地入口别名和真实调用；GC/CGC 数学及筛选逻辑不改变。共享模块不依赖卷积、memory 或 GeometryEMA，不增加参数、状态或外部依赖。
+- `rgformer/memory.py`：仅把真实 fine bank 多层融合换为 `softmax_weighted_sum(logits, weights, messages, valid=level_mask)`；保留原 sampling、interpolation plan、精确 fine source、独立 coarse projection、type embedding、输出归一化和原 mask；同一权重只求一次。真正的无效层/空样本已由调用方隔离，不恢复无效值。
+- `rgformer/geometry_ema.py`：保留两个实际 masked_mean logits，概率仅计算一次；用同一共享入口分别执行 a_pool·z 与 z_pool·a 的跨通道收缩，消息维为 token，转置布局保持；原交叉得分相加、scale/bias、Sigmoid、最终双支路融合与投影不变。
+- 对选中有限通道，由原存储因子联合计算 Σ[p_i(Mg_i-D)m_i+p_i dm_i]，M=Σp_i、D=Σp_i g_i，g_i=实际直接 logit direction；CGC 既有 pre-square 几何路径仍使用 g_i=b_i-2Σ(r_ia·dr_ia)。不把概率质量假定为1。复用 19/8/27-limb 行矩、44-limb 联合消息银行、2**-745 整数单位与最终 RN-even FP32 舍入；原解析 tangent 图经选值 Function 接回，普通 primal/VJP 不变。无新 FP64 生产张量，分块保持。
+- 真实旧边界反事实：Observation 三层实际模型前两层概率均 .5，logits 方向 [1,2**-25]，两个消息通道分别 [1,-1] 与 [-1,1]，两层直接方向分别为 -.5 与 +.5。旧融合方向两个通道均为0，精确存储因子联合结果 [-2**-26,+2**-26]，新生产输出逐值恢复；单有效层、coarse bank 及 padding 按原语义。真实 Geometry EMA 的两种构造分别在 a_pool 或 z_pool 路径得到 -2**-26 的交叉方向残差，另一个交叉项在目标 token 方向为0；gate_scale=2**26 时 dscore=-1、score=0、dgate=-1/4。旧目标输出方向 [-.25,-.25]，新版 pointwise 池化方向恢复 [-.5,0]、geometry 池化方向恢复 [0,-.5]。原普通前向与训练 VJP 逐值一致。
+
+### 实际功能证据
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，OMP/MKL/OpenBLAS 线程2，CUDA 不可用。两项新增真实功能专项首次同次运行通过（1.672秒）；最终源码同次运行新增2项及22项直接相关历史回归，共24项（16.629秒），全部通过、0失败、0错误、0跳过，退出码0。Observation 使用真实三层模型、两点插值、实际学习 fusion bias dual、双特征方向、缺失层、单有效层、NaN padding、全空样本、独立 coarse bank；Geometry EMA 使用合法零几何卷积深度的真实双组模块，分别从 pointwise 实际参数方向及 geometry 输入方向激发两个交叉池化收缩，测试共享和独立组参数、交错目标 token、真实 gate_scale、Sigmoid 与最终输出投影。两条链路都覆盖 CPU FP32/BF16、带反向图/no_grad、原 primal/VJP 一致及同一模型仅绕过新入口的旧边界反事实。既有 EC-237 Fraction/RN-even 位参考、GC/CGC 实际门控、EC-232/233/235/236、Geometry EMA 全类既有真实 GC/CGC 与普通训练、Observation 默认隐藏 GELU/归一化/插值、EC-228 真实两板三步样本通过。解释器启动的无关 spreadsheet runtime warmup 警告及 Torch JIT 弃用警告未影响最终退出码。
+
+执行命令（同次 unittest 运行）：
+
+```text
+python -m unittest -v tests.dual_memory.TestObservationMemory.test_softmax_contraction_real_observation_memory tests.observation_encoder.TestGeometryEMA tests.dual_memory.TestObservationMemory.test_multilevel_observation_memory_full_forward_ad tests.dual_memory.TestObservationMemory.test_hidden_gelu_observation_memory_forward_ad tests.dual_memory.TestObservationMemory.test_peaked_fusion_softmax_preserves_both_level_gradients tests.dual_memory.TestObservationMemory.test_tiny_multilevel_fusion_retains_interpolated_features_checkpoint tests.dual_memory.TestObservationMemory.test_fusion_and_normalization_ignore_padding_in_backward tests.dual_memory.TestObservationMemory.test_shared_interpolation_plans_real_encoder_and_checkpoint tests.dual_memory.TestObservationMemory.test_post_affine_jvp_real_observation_output_norm tests.geometry_convolution.TestConvolutions.test_scale_gate_direction_exact_message_fusion tests.geometry_convolution.TestConvolutions.test_scale_gate_direction_real_gc_cgc tests.geometry_convolution.TestConvolutions.test_cgc_wide_weight_direction_exact_message_sum tests.geometry_convolution.TestConvolutions.test_cgc_normal_weight_direction_exact_message_cancellation tests.geometry_convolution.TestConvolutions.test_cgc_normal_weight_direction_message_range_boundaries tests.geometry_convolution.TestConvolutions.test_cgc_finite_distance_rounding_direction_real_grouped_output tests.geometry_convolution.TestConvolutions.test_cgc_forward_backward_and_references tests.geometry_convolution.TestConvolutions.test_gc_forward_backward_direct tests.set_supervision.TestRealSampleSupervision.test_checkpoint_forward_ad_real_sample
+```
+
+### 边界与累计待验
+
+本轮自主选择 EC-237 尚未接入的 Observation 多层融合与 Geometry EMA 两个直接 Softmax 交叉收缩，将共同实现抽取为独立内部数值模块而非重复复制或让 memory 依赖卷积模块。每个收缩独立保留实际 FP32 logits/方向、概率、消息及消息方向，并沿用既有至少两个非零概率支撑、活跃方向、零/次正规/非有限 dp、近抵消及输出范围的风险候选与有限源逐通道隔离；候选不是全域舍入误差上界。无 dual、message-only dual、单支撑、未选通道和真实非有限源沿用原路径。不恢复上游 masked_mean、插值、门控 MLP、BF16/FTZ 已丢失的位；Geometry EMA 的两个交叉点积仍按原顺序相加，不承诺跨这两个点积、后续 scale/bias、Sigmoid、互补门控或输出投影的联合精确方向，不承诺任意整网方向、极端 mixed/high-order AD、torch.func/vmap 或嵌套 level。共享整数工作区的64行/16输出通道/2048 lane 分块不等于总显存上限；实际池化输出 token 数较大，真实候选比例、设备同步及资源须在目标容量测量，不宣称加速。目标 Windows/Python3.11/CUDA FP32/BF16、FTZ、整数散加/进位、正式默认容量及长序列吞吐/显存、真实工业数据学习、正常 EOS、真实 TensorBoard、第三方 PLY、完整 P5 与未重跑全量 test_core/CLI/监督模块继续统一待验。EC-01 至 EC-237 全部有效历史待验及 P0–P5 原状态保持，不要求用户逐轮分散验证。
+
+最终统一验证入口：
+
+- `tests.dual_memory.TestObservationMemory.test_softmax_contraction_real_observation_memory`
+- `tests.observation_encoder.TestGeometryEMA.test_softmax_contraction_real_geometry_ema`
+
+原技术、数据、整体施工规范、正式/诊断配置、依赖、人工样例及输入包已有 Git 历史保持。
 
 ## EC-237 · GC/CGC 多尺度 Softmax 门控方向与消息融合联合恢复
 

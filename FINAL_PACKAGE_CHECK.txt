@@ -1,19 +1,20 @@
-RGFormer v4.1.237 / EC-237 · GC/CGC 多尺度 Softmax 门控方向与消息融合联合恢复 · 本轮施工交付记录
+RGFormer v4.1.238 / EC-238 · Observation Memory 与 Geometry EMA Softmax 收缩方向联合恢复 · 本轮施工交付记录
 
-输入包：122-2ad5cb17-34b8-46f9-b921-6c4ec5162648-RGFormer_Construction_236_v4.1.236.zip
-输入 SHA256：0c5a2727c4387620217447384d09a04c344e7020004f71b9ac1eff9343defdaa
-输入 Git HEAD：bdcf376a8d58f5b14e37a941bfd296de3358aeef
+输入包：123-8964697c-c9b6-454f-b17b-6e5a3e771f49-RGFormer_Construction_237_v4.1.237.zip
+输入 SHA256：59d9e58b655563b4ec2e2b0f480bfbf76f0c186cc75ac8e1e5e729a19361e3e3
+输入 Git HEAD：f26e794d257feddd27e35eb50c4d55b123dbd6db
 
-依据 DESIGN §3.2、§3.5、§8.3，EC-237 接续 EC-236 明确保留的多尺度融合缺口。原真实 GC/CGC 门控先调用 `masked_softmax` / `fp32_softmax`，再调用共享加权和。即使局部权重 JVP 正确舍入，舍弃的低字仍可能决定最终融合的有限残差；已存储的零方向也不能表示放大后的非零竞争。
+依据 DESIGN §3.3、§3.4、§8.3，接续 EC-237 明确保留的其他直接 Softmax 门控收缩缺口。原 Observation Memory 与 Geometry EMA 先调用 `masked_softmax` / `fp32_softmax`，再调用共享加权和。即使局部概率 JVP 正确舍入，舍弃的低字仍可能决定最终消息或得分的有限残差。
 
-`rgformer/convolution.py` 新增 `_scale_gate_weighted_messages(logits, weights, messages, valid=None)`，接入 GC 规范化消息、GC 可选 unweighted mean 及 CGC 多尺度消息三个实际入口。保持原共享概率（GC 两分支只求一次）、原加权和 primal/VJP 及普通方向，只有实际权重 dual 才读取原 FP32 门控 logits 及方向。GC 的无效 logits 和方向先按原 mask 清零，空行和单概率支撑不触发联合竞争。有限有效源、存储非零概率与方向活跃性限定候选域；零/次正规或非有限的局部 dp 行进入风险选择，其余行复用 EC-235/236 逐通道近抵消与范围保护，再检查消息与直接消息方向的通道有限性。无 dual、message-only dual、未选通道和真实非有限有效源保留原行为。
+- 新增内部 `rgformer/_softmax_contraction.py`：将原 convolution.py 中 EC-231–237 的宽行矩、联合消息归约、逐通道风险选择和直接门控收缩移动到共同模块，采用 `_WideSoftmaxDirectionValues`、`_WideSoftmaxMessageDirectionValues`、`_softmax_message_direction_risk` 和 `softmax_weighted_sum` 名称。convolution.py 保留原本地入口别名和真实调用；GC/CGC 数学及筛选逻辑不改变。共享模块不依赖卷积、memory 或 GeometryEMA，不增加参数、状态或外部依赖。
+- `rgformer/memory.py`：仅把真实 fine bank 多层融合换为 `softmax_weighted_sum(logits, weights, messages, valid=level_mask)`；保留原 sampling、interpolation plan、精确 fine source、独立 coarse projection、type embedding、输出归一化和原 mask；同一权重只求一次。真正的无效层/空样本已由调用方隔离，不恢复无效值。
+- `rgformer/geometry_ema.py`：保留两个实际 masked_mean logits，概率仅计算一次；用同一共享入口分别执行 a_pool·z 与 z_pool·a 的跨通道收缩，消息维为 token，转置布局保持；原交叉得分相加、scale/bias、Sigmoid、最终双支路融合与投影不变。
+- 对选中有限通道，由原存储因子联合计算 Σ[p_i(Mg_i-D)m_i+p_i dm_i]，M=Σp_i、D=Σp_i g_i，g_i=实际直接 logit direction；CGC 既有 pre-square 几何路径仍使用 g_i=b_i-2Σ(r_ia·dr_ia)。不把概率质量假定为1。复用 19/8/27-limb 行矩、44-limb 联合消息银行、2**-745 整数单位与最终 RN-even FP32 舍入；原解析 tangent 图经选值 Function 接回，普通 primal/VJP 不变。无新 FP64 生产张量，分块保持。
+- 真实旧边界反事实：Observation 三层实际模型前两层概率均 .5，logits 方向 [1,2**-25]，两个消息通道分别 [1,-1] 与 [-1,1]，两层直接方向分别为 -.5 与 +.5。旧融合方向两个通道均为0，精确存储因子联合结果 [-2**-26,+2**-26]，新生产输出逐值恢复；单有效层、coarse bank 及 padding 按原语义。真实 Geometry EMA 的两种构造分别在 a_pool 或 z_pool 路径得到 -2**-26 的交叉方向残差，另一个交叉项在目标 token 方向为0；gate_scale=2**26 时 dscore=-1、score=0、dgate=-1/4。旧目标输出方向 [-.25,-.25]，新版 pointwise 池化方向恢复 [-.5,0]、geometry 池化方向恢复 [0,-.5]。原普通前向与训练 VJP 逐值一致。
 
-复用 `_CGCWideDistanceDirectionValues._lane_score` 的19-limb 分数银行及 `_CGCWideMessageDirectionValues` 的共享行矩和44-limb 联合归约：多尺度直接门控令 g_i=dg_i，不分配虚假几何张量；CGC 邻边路径仍为 g_i=b_i-2Σ(r_ia·dr_ia)。对选中输出通道计算 Σ[p_i(Mg_i-D)m_i+p_i dm_i]，M=Σp_i、D=Σp_i g_i，保留实际概率质量，不假定其精确为1；沿用 2**-745 整数单位和最终 RN-even FP32 舍入、64行/16通道/2048 lane 的既有分块上限。原 live analytic JVP 图通过选值 Function 接回；无新 FP64 生产张量、新参数、持久缓存、正式 YAML 或权重字段。
 
-直接旧边界反事实：两尺度 p=[.5,.5]、dg=[1,2**-25]、m=[1,-1]、dm=[-.5,-.5]，旧结果0，新结果 -2**-26；dg=[2**-149,0]、m=[2**100,-2**100] 时旧结果0，新结果 2**-50；dg=[2,-2**-23]、m=[max,-max] 时旧结果 max，新结果真实 +Inf；dg=[1,2**-25]、m=[6*2**-149,0] 时旧结果 2 个最小次正规单位，新结果1个单位。负号对称。真实可控学习门控和位置参数同时注入方向，双组双尺度 CGC 的旧输出0、新输出 -2**-26；GC 的可选均值分支恢复相同值，规范化分支恢复 `(.5/(.5+EPS))*-2**-26`（FP32，按实际存储归一化因子；BF16 最终按 BF16 舍入），原 padding/全空行保持零。旧边界使用相同模型、相同权重、相同真实方向，仅绕过新融合入口。
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，OMP/MKL/OpenBLAS 线程2，CUDA 不可用。两项新增真实功能专项首次同次运行通过（1.672秒）；最终源码同次运行新增2项及22项直接相关历史回归，共24项（16.629秒），全部通过、0失败、0错误、0跳过，退出码0。Observation 使用真实三层模型、两点插值、实际学习 fusion bias dual、双特征方向、缺失层、单有效层、NaN padding、全空样本、独立 coarse bank；Geometry EMA 使用合法零几何卷积深度的真实双组模块，分别从 pointwise 实际参数方向及 geometry 输入方向激发两个交叉池化收缩，测试共享和独立组参数、交错目标 token、真实 gate_scale、Sigmoid 与最终输出投影。两条链路都覆盖 CPU FP32/BF16、带反向图/no_grad、原 primal/VJP 一致及同一模型仅绕过新入口的旧边界反事实。既有 EC-237 Fraction/RN-even 位参考、GC/CGC 实际门控、EC-232/233/235/236、Geometry EMA 全类既有真实 GC/CGC 与普通训练、Observation 默认隐藏 GELU/归一化/插值、EC-228 真实两板三步样本通过。解释器启动的无关 spreadsheet runtime warmup 警告及 Torch JIT 弃用警告未影响最终退出码。
 
-Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，OMP/MKL/OpenBLAS 线程2，CUDA 不可用。新增2项专项通过；首次组合16项中15项实际通过，1项历史测试入口误指 TestConvolutions 而非 TestComponents，未执行该历史测试（非生产功能失败）。修正实际测试类路径并加入既有 EC-228 两板三步完整样本回归，最终同次运行新增2项及15项直接相关旧回归，共17项（12.646秒），全部通过，0失败、0错误、0跳过，退出码0。独立 Fraction/RN-even FP32 位参考覆盖双组反号、联合消息方向、独立门控方向、非单位存储概率质量、零/次正规 dp、真实上溢、次正规中点、非连续布局和17通道跨块、mask 无效 logits/方向、单支撑/全空行、真正非有限源/通道、普通强方向、带图/no_grad 与原 primal/VJP。实际 FP32/CPU BF16 双组双尺度 GC/CGC、query chunk 1/3、GC 规范化及可选均值、padding 与空样本、原门控和位置参数 VJP 通过；相关 EC-232–236、GC 权重归一化 JVP、GC/CGC 正常前后向、CGC 饱和距离 checkpoint autocast 和 EC-228 实际样本通过。解释器的无关 spreadsheet runtime warmup 警告及 Torch JIT 弃用警告未影响最终退出码。
-
-本轮自主选择 GC/CGC 已存储尺度门控 logits、方向、概率、消息和消息方向的联合恢复，不是跨所有上游网络或所有 Softmax 调用的精确 JVP。仅在至少两个存储非零概率且存在活跃门控方向的有限行中选择风险通道；复用零/次正规/非有限权重方向及 EC-235/236 的近抵消与输出范围候选。这些候选不是全域舍入误差界，未选强方向沿用原路径，共同方向或零输出可能保守选中。真正非有限有效源/消息通道保留原传播；无效 GC logits/方向按原 mask 隔离。真最终 Inf 不有限化。不恢复上游已丢失的邻边聚合方向、门控 MLP/BF16/FTZ 位、输出投影范围，不改变独立 Softmax 或共享加权和 API；不扩展到 Observation/Geometry EMA 的其他门控融合，不承诺极端 mixed/high-order AD、torch.func/vmap 或嵌套 level。真实门控 dual 需位筛选、候选索引/同步及复用整数工作区；不声称加速或全局显存上限。目标 Windows/Python3.11/CUDA FP32/BF16、FTZ、整数散加/进位、实际候选比例和资源、正式默认容量及长序列吞吐/显存、真实工业数据学习、正常 EOS、真实 TensorBoard、第三方 PLY、完整 P5 与未重跑全量 test_core/CLI/监督模块继续统一待验。EC-01 至 EC-236 全部有效历史待验与 P0–P5 原状态保持。
+本轮自主选择 EC-237 尚未接入的 Observation 多层融合与 Geometry EMA 两个直接 Softmax 交叉收缩，将共同实现抽取为独立内部数值模块而非重复复制或让 memory 依赖卷积模块。每个收缩独立保留实际 FP32 logits/方向、概率、消息及消息方向，并沿用既有至少两个非零概率支撑、活跃方向、零/次正规/非有限 dp、近抵消及输出范围的风险候选与有限源逐通道隔离；候选不是全域舍入误差上界。无 dual、message-only dual、单支撑、未选通道和真实非有限源沿用原路径。不恢复上游 masked_mean、插值、门控 MLP、BF16/FTZ 已丢失的位；Geometry EMA 的两个交叉点积仍按原顺序相加，不承诺跨这两个点积、后续 scale/bias、Sigmoid、互补门控或输出投影的联合精确方向，不承诺任意整网方向、极端 mixed/high-order AD、torch.func/vmap 或嵌套 level。共享整数工作区的64行/16输出通道/2048 lane 分块不等于总显存上限；实际池化输出 token 数较大，真实候选比例、设备同步及资源须在目标容量测量，不宣称加速。目标 Windows/Python3.11/CUDA FP32/BF16、FTZ、整数散加/进位、正式默认容量及长序列吞吐/显存、真实工业数据学习、正常 EOS、真实 TensorBoard、第三方 PLY、完整 P5 与未重跑全量 test_core/CLI/监督模块继续统一待验。EC-01 至 EC-237 全部有效历史待验及 P0–P5 原状态保持，不要求用户逐轮分散验证。
 
 完整工作树、输入包已有 Git 历史及本轮单一提交一并交付。正式技术、数据和施工规范、正式与 smoke YAML、依赖及人工样例保留。

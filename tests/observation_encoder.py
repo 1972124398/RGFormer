@@ -2093,6 +2093,88 @@ class TestGeometryEMA(unittest.TestCase):
             module.out.bias.zero_()
         return module
 
+
+    def test_softmax_contraction_real_geometry_ema(self):
+        """EC-238: both pooled cross-branch contractions reach the real gate."""
+        from torch.autograd import forward_ad as ad
+        from torch.func import functional_call
+        from rgformer.components import fp32_weighted_sum
+
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            modes = [False] + ([True] if device == "cpu" or torch.cuda.is_bf16_supported() else [])
+            for shared in (False, True):
+                for source in ("pointwise", "geometry"):
+                    bias = torch.tensor([0., 0.] if source == "pointwise" else [1., -1.])
+                    module = self._zero_depth_ema(4, 2, shared, 2.**26, bias).to(device).eval()
+                    x = torch.full((2, 3, 4), float("nan"), device=device)
+                    dx = torch.full_like(x, float("nan"))
+                    mask = torch.tensor([[True, True, False], [False, False, False]], device=device)
+                    b = torch.tensor([1., 2.**-25], device=device)
+                    if source == "pointwise":
+                        x[0, :2] = torch.tensor([[1., -1., -1., 1.],
+                                                  [-1., 1., 1., -1.]], device=device)
+                        dx[0, :2] = -.5
+                    else:
+                        x[0, :2] = 0.
+                        dx[0, :2] = torch.stack((torch.cat((torch.zeros_like(b), 2*b)),
+                                                torch.cat((2*b, torch.zeros_like(b)))))
+                    x.requires_grad_()
+                    params = dict(module.named_parameters())
+                    param_dirs = {}
+                    for layer in module.pointwise:
+                        bk = next(k for k, p in params.items() if p is layer.last.bias)
+                        if source == "pointwise":
+                            wk = next(k for k, p in params.items() if p is layer.last.weight)
+                            # Mean da = b, da=0 at the selected token of each group.
+                            param_dirs[wk] = torch.stack((-b, torch.zeros_like(b)), dim=-1)
+                            param_dirs[bk] = b
+                        else:
+                            # The other branch's direct message direction.
+                            param_dirs[bk] = torch.full_like(b, -.5)
+                    kw = {"message_chunk": 1}
+                    for amp in modes:
+                        with self.subTest(device=device, bf16=amp, shared=shared, source=source), \
+                                torch.autocast(device, dtype=torch.bfloat16, enabled=amp,
+                                               cache_enabled=False):
+                            plain = module(x, mask, None, **kw)
+                            with ad.dual_level():
+                                replacements = {k: ad.make_dual(params[k], d)
+                                                for k, d in param_dirs.items()}
+                                args = (ad.make_dual(x, dx), mask, None)
+                                primal, actual = ad.unpack_dual(functional_call(
+                                    module, replacements, args, kw))
+                                with patch("rgformer.geometry_ema.softmax_weighted_sum",
+                                           side_effect=lambda g, p, m: fp32_weighted_sum(p, m)):
+                                    old = ad.unpack_dual(functional_call(
+                                        module, replacements, args, kw)).tangent
+                                with torch.no_grad():
+                                    nograd = ad.unpack_dual(functional_call(
+                                        module, replacements, args, kw)).tangent
+                                # Both cross dots have primal 0 at these tokens.
+                                # Exact dp*m + p*dm = -2^-26. Gate scale makes
+                                # dscore=-1; sigmoid'(0)=1/4, so dgate=-1/4.
+                                expected = torch.tensor(
+                                    [-.5, 0.] if source == "pointwise" else [0., -.5],
+                                    dtype=actual.dtype, device=device)
+                                legacy = torch.full_like(expected, -.25)
+                                for at in ((0, 0, slice(0, 2)), (0, 1, slice(2, 4))):
+                                    torch.testing.assert_close(actual[at], expected, rtol=0., atol=0.)
+                                    torch.testing.assert_close(old[at], legacy, rtol=0., atol=0.)
+                                torch.testing.assert_close(actual, nograd, rtol=0., atol=0.)
+                                torch.testing.assert_close(primal, plain, rtol=0., atol=0.)
+                                self.assertTrue(torch.isfinite(actual).all())
+                                self.assertTrue((actual[~mask] == 0).all())
+                            inputs = (x, *params.values())
+                            got = torch.autograd.grad(primal.float().sum(), inputs, allow_unused=True)
+                            want = torch.autograd.grad(plain.float().sum(), inputs, allow_unused=True)
+                            for a, b_grad in zip(got, want):
+                                if b_grad is None:
+                                    self.assertIsNone(a)
+                                else:
+                                    self.assertTrue(torch.isfinite(a).all())
+                                    torch.testing.assert_close(a, b_grad, rtol=0., atol=0.)
+                            self.assertTrue((got[0][~mask] == 0).all())
+
     def test_tiny_channel_scores_retain_gate_scale_gradient(self):
         from torch.utils.checkpoint import checkpoint
 

@@ -13,6 +13,7 @@ from torch import nn
 from torch.utils.checkpoint import checkpoint
 
 from ._activation_checkpoint import checkpoint_allowed
+from ._softmax_contraction import softmax_weighted_sum
 from .attention import AttentionKeyLayout
 from .components import (MLP, RangeSafeLayerNorm, fp32, fp32_weighted_sum, gather_tokens,
                          masked_softmax, zero_invalid)
@@ -189,8 +190,8 @@ class ObservationMemory(nn.Module):
                              valid=level_mask.any(dim=-1))
         weights = masked_softmax(logits, level_mask)
         with fp32(logits):
-            fine = fp32_weighted_sum(weights, torch.stack(
-                [x.float() for x in contributions], dim=-2))
+            fine = softmax_weighted_sum(logits, weights, torch.stack(
+                [x.float() for x in contributions], dim=-2), valid=level_mask)
         coarse_src = features[self.coarse_source_stage]
         coarse_center = zero_invalid(gather_tokens(
             zero_invalid(coarse_src, masks[self.coarse_source_stage]), coarse_indices),
