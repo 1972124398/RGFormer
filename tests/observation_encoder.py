@@ -2840,6 +2840,139 @@ class TestGeometryEMA(unittest.TestCase):
                 for a_grad, b_grad in zip(a_grads,b_grads):
                     torch.testing.assert_close(a_grad,b_grad,rtol=1e-5,atol=1e-6)
 
+    def test_cross_pool_residual_supported_key_bank(self):
+        """EC-262: both consumers use exact support and bounded dot-bank reuse."""
+        from fractions import Fraction
+        import rgformer._softmax_contraction as sc
+        from tests.geometry_convolution import _rational_reference_bits
+
+        F = Fraction.from_float
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            for width in (7, 1031):
+                with self.subTest(device=device, width=width):
+                    shape = (2, 2, width, 7)
+                    gen = torch.Generator().manual_seed(262)
+                    # Noncontiguous feature and probability banks. The wide
+                    # case crosses the 1024-key bound, including empty blocks.
+                    m = torch.randn(shape[:2]+(7,width), generator=gen).to(device).transpose(-2,-1)
+                    p = torch.zeros((2,width,2), device=device).transpose(1,2)
+                    p[0,0,[0,2,width-1]] = torch.tensor([.5,2.**-149,.25],device=device)
+                    p[0,0,1] = -0.
+                    p[0,1,2] = 1.
+                    p[1,1] = 1./width  # not selected; must remain untouched
+                    q = torch.zeros_like(p)
+                    q[0,0,1] = .5
+                    q[0,1,width-1] = .125
+                    q[1,0,0] = .5  # no private support, live opposite pool
+                    g = torch.tensor([[[2.**80, 1., -2.**80, 0., 2.**-149, 1., 0.],
+                                       [1., -1., 2., 0., 0., 0., 0.]],
+                                      [[1., -2., 3., 0., 0., 0., 0.],
+                                       [0., 0., 0., 0., 0., 0., 0.]]],device=device)
+                    m[0,0,1] = 2.**100  # inactive, would overflow in a native dot
+                    m[0,0,2,0] = 2.**100  # minsub probability is not inactive
+                    m[...,6] = 0.  # padding
+                    rows = torch.tensor([0,1,2],device=device)
+                    count = torch.tensor([[6., 3.],[6., 1.]],device=device)
+                    candidates = torch.zeros(shape, dtype=torch.bool,device=device)
+                    candidates[0,0,[0,1,2,width-1],:6] = True
+                    candidates[0,1,[2,width-1],:6] = True
+                    candidates[1,0,0,:6] = True
+                    ordinary = torch.full_like(m,-0.)
+                    # Include a signed nonzero baseline outside the candidates.
+                    ordinary[1,1] = -17.
+                    p0 = torch.full_like(p,-0.)
+                    p0[1,1] = -17.
+                    # Count the exact D lanes, not integer primitive calls or
+                    # a claimed speedup. Only nonzero p on selected rows is live.
+                    expected_support = 4
+                    expected_work = expected_support * (1 if width <= 1024 else 2)
+                    for logit in (True,False):
+                        with patch.object(sc,"_product_row_digits",wraps=sc._product_row_digits) as dots:
+                            if logit:
+                                actual = sc._cross_pool_logit_values(p,m,g,rows,p0)
+                            else:
+                                actual = sc._cross_pool_feature_values(
+                                    p,q,m,g,count,candidates,ordinary)
+                        lanes = [call.args[1][0].numel() for call in dots.call_args_list]
+                        self.assertEqual(sum(lanes),expected_work)
+                        self.assertTrue(all(0 < n <= 1024 for n in lanes))
+                        pp,qq,mm,gg,nn,sel = [v.cpu().tolist() for v in (p,q,m,g,count,candidates)]
+                        bits = actual.contiguous().view(torch.int32).cpu().tolist()
+                        initial = (p0 if logit else ordinary).contiguous().view(torch.int32).cpu().tolist()
+                        for b in range(2):
+                            for j in range(2):
+                                prob = list(map(F,pp[b][j]))
+                                upstream = list(map(F,gg[b][j]))
+                                D = [sum((F(v)*u for v,u in zip(row,upstream)),Fraction())
+                                     for row in mm[b][j]]
+                                mass = sum(prob)
+                                W = sum(v*d for v,d in zip(prob,D))
+                                for k in range(width):
+                                    h = prob[k]*(mass*D[k]-W)
+                                    if logit:
+                                        expected = (initial[b][j][k] if (b,j)==(1,1)
+                                                    else _rational_reference_bits(h))
+                                        self.assertEqual(bits[b][j][k],expected,(b,j,k))
+                                    else:
+                                        for t,chosen in enumerate(sel[b][j][k]):
+                                            expected = (initial[b][j][k][t] if not chosen else
+                                                        _rational_reference_bits(h/F(nn[b][j])+
+                                                                                 F(qq[b][j][k])*upstream[t]))
+                                            self.assertEqual(bits[b][j][k][t],expected,(b,j,k,t))
+
+    def test_cross_pool_residual_bank_real_geometry_ema(self):
+        """EC-262: actual sparse group softmaxes use one supported-key bank."""
+        import rgformer._softmax_contraction as sc
+
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            modes = [False] + ([True] if device=="cpu" or torch.cuda.is_bf16_supported() else [])
+            for shared in (False,True):
+                module = self._zero_depth_ema(
+                    8,2,shared,1.,torch.tensor([2.,2.,-128.,-128.])).to(device).eval()
+                with torch.no_grad():
+                    module.gate_bias.fill_(-3.)
+                mask = torch.ones((2,67),dtype=torch.bool,device=device)
+                mask[0,[1,65]] = False
+                mask[1] = False
+                x = torch.full((2,67,8),float("nan"),device=device)
+                x[mask] = torch.tensor([1.,1.,-128.,-128.]*2,device=device)
+                x.requires_grad_()
+                g = torch.zeros_like(x)
+                active = torch.zeros((65,8),device=device)
+                active[:64:2] = 2.**100
+                active[1:64:2] = -2.**100
+                g[mask] = active
+                args = tuple(layer.last.bias for layer in module.pointwise)+(
+                    x,module.gate_scale,module.gate_bias)
+                for amp in modes:
+                    with self.subTest(device=device,shared=shared,bf16=amp):
+                        calls = []
+                        original = sc._cross_pool_residual_blocks
+
+                        def track(p,m,g,rows):
+                            with patch.object(sc,"_product_row_digits",wraps=sc._product_row_digits) as dots:
+                                yield from original(p,m,g,rows)
+                            live = sc._stored_fp32_nonzero(p[torch.unravel_index(rows,p.shape[:-1])])
+                            calls.append((int(live.sum()),live.numel(),
+                                          sum(c.args[1][0].numel() for c in dots.call_args_list)))
+
+                        with patch.object(sc,"_cross_pool_residual_blocks",side_effect=track):
+                            with torch.autocast(device,dtype=torch.bfloat16,enabled=amp,cache_enabled=False):
+                                y = module(x,mask,None,message_chunk=1)
+                            grads = torch.autograd.grad(y,args,g.to(y.dtype))
+                        self.assertTrue(calls)
+                        self.assertTrue(all(0 < support < full and work==support
+                                            for support,full,work in calls))
+                        expected_y = torch.tensor([1.5,1.5,-128.,-128.]*2,device=device)
+                        torch.testing.assert_close(y[mask].float(),expected_y.expand(65,8),rtol=0.,atol=0.)
+                        # Both private means vanish exactly across the paired
+                        # upstream tokens. p=q=(.5,.5,0,0), sigmoid=.5.
+                        expected_dx = g*torch.tensor([.25,.25,.5,.5]*2,device=device)
+                        torch.testing.assert_close(grads[-3],expected_dx,rtol=0.,atol=0.)
+                        for grad in grads[:-3]+grads[-2:]:
+                            torch.testing.assert_close(grad,torch.zeros_like(grad),rtol=0.,atol=0.)
+                        self.assertTrue((y[~mask]==0.).all())
+
     def test_cross_pool_feature_vjp_mean_quotient_reuse(self):
         """EC-261: selected keys share exact quotients across token chunks."""
         from fractions import Fraction

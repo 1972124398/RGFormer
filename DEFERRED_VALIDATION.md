@@ -1,12 +1,12 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.261 / EC-261。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.262 / EC-262。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-输入 v4.1.243 曾完整执行 CPU `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；历史证据见 FINAL_PACKAGE_CHECK.txt。本版只实际执行直接相关回归，不将输入基线全量证据视为 v4.1.261 重跑。目标设备、真实数据、资源及下方待验要求不据此取消。
+输入 v4.1.243 曾完整执行 CPU `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；历史证据见 FINAL_PACKAGE_CHECK.txt。本版只实际执行直接相关回归，不将输入基线全量证据视为 v4.1.262 重跑。目标设备、真实数据、资源及下方待验要求不据此取消。
 
-最近一次生产整改 EC-261 为 Geometry EMA 早期双池化特征 VJP 的精确均值商余复用。直接相关 CPU 51 项回归通过；目标设备、真实数据及未重跑全量回归均保持待验。
+最近一次生产整改 EC-262 为 Geometry EMA 早期双池化 VJP 的非零概率支持与有界精确点积复用。直接相关 CPU 53 项回归通过；目标设备、真实数据及未重跑全量回归均保持待验。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -2058,5 +2058,18 @@ EC-254 修复 EC-253 未覆盖的最终下溢舍入断点：正常局部 dlogit 
 
 - `tests.observation_encoder.TestGeometryEMA.test_cross_pool_feature_vjp_mean_quotient_reuse`
 - `tests.observation_encoder.TestGeometryEMA.test_cross_pool_feature_vjp_quotient_real_geometry_ema`
+- `tests.observation_encoder.TestGeometryEMA`
+- `tests.set_supervision.TestRealSampleSupervision.test_checkpoint_forward_ad_real_sample`
+
+## EC-262 · Geometry EMA 早期双池化 VJP 的非零概率支持与有界精确点积复用
+
+本轮只改变已选中有限源的精确恢复资源；不扩大候选、不保证全域正确舍入。新增存储支持索引可能导致 CUDA 同步，稀疏 gather 与密集路径的实际成本仍须实测；宽行仍重算非零支持的 D。所记录的是精确 D 的 key 处理量减少，不等于整网加速、真实候选率、显存或吞吐改善。目标 Windows/Python3.11/CUDA FP32/BF16、FTZ/次正规概率、支持索引、跨块进位及最终 RN-even、密集/稀疏/宽行资源、默认容量与长序列、真实数据库学习、正常 EOS、真实 TensorBoard、第三方 PLY、完整 P5 继续累计待验。上游已失位、下游 BF16/梯度累积精度、极端高阶 AD 与 torch.func/vmap 原限制不变。未重跑全量 test_core、完整 CLI/训练引擎与非 EMA 完整 Observation/SpatialAttention/Hierarchy；EC-01 至 EC-261 原有效待验、历史证据及 P0–P5 状态保留。
+
+目标设备集中核对非零存储支持、正负零/次正规、单块复用/宽行空块、完整 P/W、两种精确消费者、未选中梯度与有效 count；记录实际同步、稀疏率、显存和吞吐。实际 CPU 证据见 CONSTRUCTION_REPORT.md。
+
+集中验证入口：
+
+- `tests.observation_encoder.TestGeometryEMA.test_cross_pool_residual_supported_key_bank`
+- `tests.observation_encoder.TestGeometryEMA.test_cross_pool_residual_bank_real_geometry_ema`
 - `tests.observation_encoder.TestGeometryEMA`
 - `tests.set_supervision.TestRealSampleSupervision.test_checkpoint_forward_ad_real_sample`

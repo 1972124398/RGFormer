@@ -1,4 +1,39 @@
-# RGFormer 施工证据 · v4.1.261 / EC-261
+# RGFormer 施工证据 · v4.1.262 / EC-262
+
+## EC-262 · Geometry EMA 早期双池化 VJP 的非零概率支持与有界精确点积复用
+
+- 输入：v4.1.261，Git `3b52dd3df69dbe4d26e8b6b3799dd32611461bcd`，输入 ZIP SHA256 `d033baeefe5a126208097100ab9486459244482d9c0ca1fe2fb8e6752dcdc8e6`。
+- 输出：v4.1.262；本轮唯一正式 EC 为 EC-262，下一编号 EC-263。
+- 生产修改：`rgformer/_softmax_contraction.py`；功能回归：`tests/observation_encoder.py`。
+- 设计依据：正式 DESIGN §3.3 / §8.3。
+
+### 生产问题与实现
+
+依据 DESIGN §3.3 / §8.3，自主选择 EC-245–248/261 共享精确恢复入口 `_cross_pool_residual_blocks` 的重复整数收缩问题。已选中有限源行的私有 logit VJP 为 L_i=p_i*(P*D_i-W)，D_i=Σ_t g_t*m_it，P=Σ_i p_i，W=Σ_i p_i*D_i；早期特征 VJP 继续使用 EC-261 的均值商余及 direct/fusion 联合舍入。旧版每个 key 均构造 D，并在矩计算、残差计算两遍重复构造。新版按实际 FP32 存储 magnitude word 选择非零 p，正负零不产生 D，次正规数仍进入全部 P/W 和 D 计算。零 p 的 D 占位为零，因为两个调用者都在任何舍入前乘原 p；不是对原概率近似截断或重新归一化。单个 key block 覆盖当前行块时，直接复用已生成的只读 canonical D/prob bank；宽行仍按原 1024 lane 上限两遍流式计算，不缓存完整宽行。原 p/q、候选范围、完整存储概率质量、有效 count、padding、未选中位模式、商余、真实非有限源隔离、前向/JVP、普通解析高阶图、门控参数 VJP、后续整行恢复、模型结构、训练目标、配置与权重 schema 不变。
+
+### 实际功能回归
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，CUDA 不可用，OMP/MKL/OpenBLAS=2。真实双组零深度 Geometry EMA FP32 模块各有65个有效 token、2个 padding token、另一个全空 batch。用输入 Git 原版共享残差函数与新版比较，独立/共享参数模式均保持实际前向、输入梯度、pointwise bias、gate scale/bias 梯度存储位完全一致。每种模式密集概率场景3次恢复调用，精确 D 收缩处理量24→12个 key；稀疏概率场景6次恢复调用，96→24个 key。新增两项测试通过（0.936s）：独立 Fraction/RN-even 位参考涵盖非连续布局、7/1031 key 的单块/宽行、空支持块、正负零、次正规 p、非单位质量、单支持/全零支持、真实零概率高幅值消息、原候选索引、未选中值、padding，核对两个消费者的实际 D 处理量与1024 lane边界；真实双组 FP32/CPU BF16 共享/独立参数使用 p=q=(.5,.5,0,0)，65 token 中64个成对正负上游，验证解析输入 VJP、零参数梯度、实际输出及 padding。Geometry EMA 全类与真实两板三步 checkpoint forward AD 同批53项全部通过（15.907s，0失败/错误/跳过）。
+
+| 实际双组模块 | 精确 D key 处理量（旧→新） | 前向与所比较梯度 |
+| --- | ---: | --- |
+| 密集/独立 | 24→12 | 逐位一致 |
+| 密集/共享 | 24→12 | 逐位一致 |
+| 稀疏/独立 | 96→24 | 逐位一致 |
+| 稀疏/共享 | 96→24 | 逐位一致 |
+
+执行入口：
+
+- `tests.observation_encoder.TestGeometryEMA.test_cross_pool_residual_supported_key_bank`
+- `tests.observation_encoder.TestGeometryEMA.test_cross_pool_residual_bank_real_geometry_ema`
+- `tests.observation_encoder.TestGeometryEMA`
+- `tests.set_supervision.TestRealSampleSupervision.test_checkpoint_forward_ad_real_sample`
+
+### 边界与累计待验
+
+本轮只改变已选中有限源的精确恢复资源；不扩大候选、不保证全域正确舍入。新增存储支持索引可能导致 CUDA 同步，稀疏 gather 与密集路径的实际成本仍须实测；宽行仍重算非零支持的 D。所记录的是精确 D 的 key 处理量减少，不等于整网加速、真实候选率、显存或吞吐改善。目标 Windows/Python3.11/CUDA FP32/BF16、FTZ/次正规概率、支持索引、跨块进位及最终 RN-even、密集/稀疏/宽行资源、默认容量与长序列、真实数据库学习、正常 EOS、真实 TensorBoard、第三方 PLY、完整 P5 继续累计待验。上游已失位、下游 BF16/梯度累积精度、极端高阶 AD 与 torch.func/vmap 原限制不变。未重跑全量 test_core、完整 CLI/训练引擎与非 EMA 完整 Observation/SpatialAttention/Hierarchy；EC-01 至 EC-261 原有效待验、历史证据及 P0–P5 状态保留。
+
+保留完整 Git 历史、原技术/数据规范、正式整体施工方案、正式和 smoke 配置、依赖、联调样例及既有生产代码/测试。统一实机验证按 README §7 / DESIGN §11.2。
 
 ## EC-261 · Geometry EMA 早期双池化特征 VJP 的精确均值商余复用
 

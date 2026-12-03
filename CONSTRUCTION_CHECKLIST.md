@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.261 / EC-261。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-260 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.262 / EC-262。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-261 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
 
 ## P0 · 数据与基础接口
 
@@ -857,3 +857,14 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项实�
 - [x] 早期双池化恢复按选中 key 精确长除一次，保留完整概率矩及未选中值。
 - [x] 独立数学位参考、真实共享/独立 Geometry EMA 与直接相关 CPU 51 项回归通过。
 - [ ] 目标 Windows/CUDA、实际资源与学习质量、P5 集中实测（见 DEFERRED_VALIDATION.md）。
+
+## EC-262 · Geometry EMA 早期双池化 VJP 的非零概率支持与有界精确点积复用
+
+- [x] 共享生产精确残差入口按实际非零 p 支持计算 D；单块复用，宽行原有界两遍流式；原候选和数学不变。
+- [x] 真实共享/独立模块新旧逐位一致，独立数学位参考与 FP32/CPU BF16 实际模块测试通过；直接相关 CPU 53 项通过。
+- [ ] 目标 Windows/CUDA、实际资源、真实学习与 P5 集中实测见 DEFERRED_VALIDATION.md。
+
+- `tests.observation_encoder.TestGeometryEMA.test_cross_pool_residual_supported_key_bank`
+- `tests.observation_encoder.TestGeometryEMA.test_cross_pool_residual_bank_real_geometry_ema`
+- `tests.observation_encoder.TestGeometryEMA`
+- `tests.set_supervision.TestRealSampleSupervision.test_checkpoint_forward_ad_real_sample`

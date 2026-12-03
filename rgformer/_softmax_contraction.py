@@ -523,9 +523,16 @@ def _cross_pool_residual_blocks(p, messages, g, rows):
 
     For each key i, D_i = sum_t g_t*m_it. Keep D_i in signed 2**-298
     units, form P=sum(p), W=sum(p_i*D_i) in integer units, and round
-    p_i*(P*D_i-W) only once. Two passes over bounded key blocks avoid a
-    full token/key integer bank. A 21-limb D and 8-limb P leave room for
+    p_i*(P*D_i-W) only once. A 21-limb D and 8-limb P leave room for
     signed int64-sized axes; the 29-limb moment/residual uses 2**-447.
+
+    EC-262: compute D only on stored nonzero probability support (both
+    signed zeros contribute exactly zero; subnormals are still live).
+    Unsupported D is a zero placeholder: both consumers multiply the
+    residual by its original p_i before any rounding. Reuse the same
+    bounded dot bank when the row chunk fits in one key block, rather
+    than reconstructing it for the residual pass. Wider rows retain
+    the two-pass streaming bound, not a full-width integer cache.
     """
     width, tokens = messages.shape[-2:]
     g_bank = g.unsqueeze(-2).expand_as(messages)
@@ -544,16 +551,35 @@ def _cross_pool_residual_blocks(p, messages, g, rows):
             at += (torch.arange(k, stop, device=p.device)[None, :]
                    .expand(count, n).reshape(-1),)
             q = p[at]
-            dot, _ = _product_row_digits(
-                (g_bank, messages), at, tokens, p.device)
-            magnitude, negative = _radix_magnitude(dot)
-            prob = _fp32_word_integer(
-                q.contiguous().view(torch.int32).to(torch.int64))[:, :6]
+            words = q.contiguous().view(torch.int32) & 0x7fffffff
+            prob = _fp32_word_integer(words.to(torch.int64))[:, :6]
+            support = words.nonzero(as_tuple=True)[0]
+            if support.numel() == q.numel():
+                dot, _ = _product_row_digits(
+                    (g_bank, messages), at, tokens, p.device)
+                magnitude, negative = _radix_magnitude(dot)
+            else:
+                magnitude = prob.new_zeros((q.numel(), 21))
+                negative = torch.zeros_like(q, dtype=torch.bool)
+                if support.numel():
+                    dot, _ = _product_row_digits(
+                        (g_bank, messages), tuple(v[support] for v in at),
+                        tokens, p.device)
+                    live_magnitude, live_negative = _radix_magnitude(dot)
+                    magnitude[support] = live_magnitude
+                    negative[support] = live_negative
             return q, prob, magnitude, negative
 
+        # With the usual group widths, one block already contains every
+        # key in this row chunk. The canonical D bank is read-only below;
+        # both integer products allocate their own output accumulators.
+        # Cache only that existing bank; never collect banks for wide rows.
+        cached = None
         for k in range(0, width, key_chunk):
             stop = min(k + key_chunk, width)
             q, prob, magnitude, negative = block(k, stop)
+            if stop == width and k == 0:
+                cached = (q, prob, magnitude, negative)
             mass[:, :6].add_(prob.reshape(count, stop-k, 6).sum(1))
             _carry_product_digits(mass)
             weighted = _unsigned_radix_product(prob, magnitude)
@@ -565,7 +591,7 @@ def _cross_pool_residual_blocks(p, messages, g, rows):
         for k in range(0, width, key_chunk):
             stop = min(k + key_chunk, width)
             n = stop-k
-            q, _, magnitude, negative = block(k, stop)
+            q, _, magnitude, negative = cached if cached is not None else block(k, stop)
             expanded_mass = mass[:, None, :].expand(count, n, 8).reshape(-1, 8)
             residual = _unsigned_radix_product(expanded_mass, magnitude)
             residual = torch.where(negative[:, None], -residual, residual)
