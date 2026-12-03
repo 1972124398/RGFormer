@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.308 / EC-308。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-307 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.309 / EC-309。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-308 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
 
 ## P0 · 数据与基础接口
 
@@ -1370,3 +1370,18 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项实�
 - `tests.inference_exports.TestPLYGeometry.test_combined_inference_export_failure_and_late_conflict`
 - `tests.inference_exports.TestRealInference.test_inference_exports_cpu_snapshots_without_full_parameter_bank`
 - `python -m unittest -q tests.inference_exports tests.geometry_metrics tests.checkpoint_files`（本轮96项通过）
+
+
+## EC-309 · 固定评价 FP64 参数银行直接构建与评分前快照释放
+
+- [x] 正式评价四字段 FP64 参数银行一次分配、按 ADD 顺序直接写入；保留精确提升、空序列、独立存储、形状验证和逐板取消检查。
+- [x] 评分前释放评价器持有的 CPU 生成快照；真实 ADD/EOS 与实际评分生命周期专项通过，非 EOS、取消及诊断规则保持。
+- [x] 20,000板件合成转换原新字段逐字节一致，转换阶段 tracemalloc 峰值降低85.47%；103项测试，102通过、1项目标 CUDA BF16 跳过，0失败/错误，45.198s，退出码0。
+- [ ] 目标 Windows/Python3.11/CUDA BF16、真实长序列评价 RSS/耗时、整网及 P5 统一待验；完整 FP64 银行仍 O(N)，保留全部历史有效待验。
+
+专项入口：
+
+- `tests.geometry_metrics.TestSurfaceMetrics.test_snapshot_promotion_direct_bank_preserves_stored_bits`
+- `tests.geometry_metrics.TestSurfaceMetrics.test_snapshot_promotion_cancellation_and_invalid_late_plate`
+- `tests.fixed_evaluation.TestFixedEvaluation.test_real_eos_snapshots_released_before_scoring`
+- `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation tests.inference_exports`

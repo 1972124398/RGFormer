@@ -1,12 +1,12 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.308 / EC-308。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.309 / EC-309。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-输入 v4.1.243 曾完整执行 CPU `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；历史证据见 FINAL_PACKAGE_CHECK.txt。EC-292 历史执行完整数据模块89项 CPU 回归；EC-293–299 历史执行采样类70/72/74/76/78/80/82项，EC-300 输入版实际执行采样类84项 CPU 回归；EC-301 历史实际执行导出/评价/训练 CLI 相关74项测试；EC-302 历史执行权重文件8项测试全部通过；EC-303 历史执行独立评价、权重文件与推理导出80项全部通过；EC-304 历史实际执行权重文件及训练 CLI 18项（17通过、1项因 TensorBoard 缺失跳过）；EC-305 历史实际执行推理及独立评价相关23项全部通过；EC-306 历史执行导出/评价/权重相关87项全部通过；EC-307 执行推理/导出19项全部通过；EC-308 本版执行推理/导出、几何评价及权重文件96项全部通过；未重跑 `test_core` 全量及目标 Windows/CUDA，不将历史 v4.1.243 全量证据视为本版重跑。目标设备、真实数据、资源及下方待验要求不据此取消。
+输入 v4.1.243 曾完整执行 CPU `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；历史证据见 FINAL_PACKAGE_CHECK.txt。EC-292 历史执行完整数据模块89项 CPU 回归；EC-293–299 历史执行采样类70/72/74/76/78/80/82项，EC-300 输入版实际执行采样类84项 CPU 回归；EC-301 历史实际执行导出/评价/训练 CLI 相关74项测试；EC-302 历史执行权重文件8项测试全部通过；EC-303 历史执行独立评价、权重文件与推理导出80项全部通过；EC-304 历史实际执行权重文件及训练 CLI 18项（17通过、1项因 TensorBoard 缺失跳过）；EC-305 历史实际执行推理及独立评价相关23项全部通过；EC-306 历史执行导出/评价/权重相关87项全部通过；EC-307 执行推理/导出19项全部通过；EC-308 历史执行推理/导出、几何评价及权重文件96项全部通过；EC-309 本版直接相关回归：103项测试，102通过、1项目标 CUDA BF16 跳过，0失败/错误，45.198s，退出码0；未重跑 `test_core` 全量及目标 Windows/CUDA，不将历史 v4.1.243 全量证据视为本版重跑。目标设备、真实数据、资源及下方待验要求不据此取消。
 
-EC-300 历史生产优化为大规模 CPU 欠容量超长网格的精确补点按需物理排序。EC-301 历史修复结果文件单文件原子发布；直接相关74项测试中73项通过、1项因 TensorBoard 依赖缺失跳过。EC-302 历史修复权重首次发布竞争覆盖。EC-303 历史修复独立评价结果来源混合；EC-304 历史修复训练目录跨 run 的 best/last 来源混合；EC-305 修复同目录重复推理迟发冲突；EC-306 将大型预测 JSON 序列化改为流式原子写入；EC-307 将完整物化预测文档改为有界板件记录批次编码；当前 EC-308 让推理直接从 CPU FP32 板件快照分批转换，并在同一批次内复用 JSON/实体/中面 PLY 参数，消除完整 FP64 参数银行及重复转换。目标设备、特殊文件系统、真实数据及跨模块全量回归仍保持待验。
+EC-300 历史生产优化为大规模 CPU 欠容量超长网格的精确补点按需物理排序。EC-301 历史修复结果文件单文件原子发布；直接相关74项测试中73项通过、1项因 TensorBoard 依赖缺失跳过。EC-302 历史修复权重首次发布竞争覆盖。EC-303 历史修复独立评价结果来源混合；EC-304 历史修复训练目录跨 run 的 best/last 来源混合；EC-305 修复同目录重复推理迟发冲突；EC-306 将大型预测 JSON 序列化改为流式原子写入；EC-307 将完整物化预测文档改为有界板件记录批次编码；EC-308 让推理直接从 CPU FP32 板件快照分批转换，并在同一批次内复用 JSON/实体/中面 PLY 参数，消除完整 FP64 参数银行及重复转换；EC-309 让固定评价直接构建最终 FP64 参数银行并在评分前释放评价器持有的 CPU 快照。目标设备、特殊文件系统、真实数据及跨模块全量回归仍保持待验。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -2801,4 +2801,19 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu（CUDA 不可用），Geometry EMA �
 - `tests.inference_exports.TestPLYGeometry.test_combined_inference_export_failure_and_late_conflict`
 - `tests.inference_exports.TestRealInference.test_inference_exports_cpu_snapshots_without_full_parameter_bank`
 - `python -m unittest -q tests.inference_exports tests.geometry_metrics tests.checkpoint_files`（本轮96项通过）
+- `python -m unittest -v test_core`（统一待验）
+
+
+## EC-309 · 固定评价 FP64 参数银行直接构建与评分前快照释放
+
+- CPU 已验证一次分配四个最终 FP64 字段数组、逐板精确提升、ADD 顺序、空序列、独立存储、非连续源、FP32 负零/次正规及宽范围、逐板取消与非法 Plate 拒绝；实际 RGFormer ADD/EOS 与 CPU 几何评分入口快照释放专项通过。
+- 20,000个合成板件原新数组逐字节一致，转换阶段 tracemalloc 峰值16,533,376→2,401,764字节（降低85.47%），最终银行2,400,000字节。原快照预先构建；不代表真实进程 RSS 或目标吞吐。单次计时仅为合成微测。
+- 直接相关功能回归：103项测试，102通过、1项目标 CUDA BF16 跳过，0失败/错误，45.198s，退出码0。目标 Windows/Python3.11/CUDA/BF16、真实长序列转换和评分端到端 RSS/耗时、资源异常、真实数据库学习、全量 `test_core` 与 P5 按正式规范统一待验。最终 FP64 参数银行仍随板数增长，转换期间原快照仍存在，生成阶段、评分工作区和参考几何内存不变；不宣称总内存固定。EC-01 至 EC-308 全部有效待验保留。
+
+专项入口：
+
+- `tests.geometry_metrics.TestSurfaceMetrics.test_snapshot_promotion_direct_bank_preserves_stored_bits`
+- `tests.geometry_metrics.TestSurfaceMetrics.test_snapshot_promotion_cancellation_and_invalid_late_plate`
+- `tests.fixed_evaluation.TestFixedEvaluation.test_real_eos_snapshots_released_before_scoring`
+- `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation tests.inference_exports`
 - `python -m unittest -v test_core`（统一待验）

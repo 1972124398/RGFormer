@@ -1,4 +1,30 @@
-# RGFormer 施工证据 · v4.1.308 / EC-308
+# RGFormer 施工证据 · v4.1.309 / EC-309
+
+## EC-309：固定评价 FP64 参数银行直接构建与评分前快照释放
+
+- 输入：v4.1.308 / `05eee4ba28f705bb4a1cdf83c3fe7df869021801`，ZIP SHA256 `c47dc87e046096aab052644da8fc31493a3396c01077e72abf9c8e76484fdd16`；输入 Git 工作树干净。
+- 输出：v4.1.309 / EC-309；下一次有效生产修复为 EC-310。
+- 生产代码：`rgformer/metrics.py`、`rgformer/evaluation.py`；功能测试：`tests/geometry_metrics.py`、`tests/fixed_evaluation.py`。
+
+**施工依据与问题：** DESIGN §7.1–7.3 要求原始参考 FP64、预测 FP32 精确提升至 CPU float64、固定集按实际 EOS 进行正式评价。EC-308 已消除独立推理导出完整参数银行；固定评价仍需全序列随机访问。原 `parameters_from_plates()` 为每板生成四个独立 FP64 数组并保留在 Python lists 中，然后 `np.concatenate` 形成完整参数银行，20,000板件即有80,000个临时小数组；`_evaluate_sample()` 在评分期继续持有原生成快照。两者均非数学契约要求。本轮复现转换额外分配成本和快照寿命，未声称已经复现真实数据 OOM。
+
+**本轮生产优化：固定评价 FP64 参数银行直接构建与评分前快照释放。** `parameters_from_plates()` 一次分配四个最终 FP64 数组，将 CPU FP32 Plate 快照按 ADD 顺序直接写入各自数组行，不再为每个板件保留四个 FP64 小数组再拼接第二个完整参数银行。保持每个板件一次取消检查（首个检查在分配之前）、原形状/设备/精度验证、空序列形状及独立存储。`_evaluate_sample()` 在完整转换并记录生成诊断后，释放评价器持有的 `GenerationResult`，再执行原 CPU float64 几何评分。非 EOS 不转换、不评分；实际 EOS、板数、取消及失败语义保持。训练固定评价和独立 checkpoint 固定评价共用该路径，EC-308 独立推理有界导出不变。无生成板数上限、评分公式、模型、配置、数据契约或依赖变化。
+
+**实测：** 20,000个合成板件，四个 FP64 字段与 EC-308 转换逐字节一致，最终数组共2,400,000字节。转换阶段 tracemalloc 峰值16,533,376→2,401,764字节（降低85.47%）；跟踪计时0.993s→1.434s，未跟踪单次计时0.650s→0.553s。只统计预构造快照后的分配，不是进程 RSS，不能据单次微测断言生产加速。真实小容量模型 ADD/EOS、CPU 评分及快照释放专项通过；103项测试，102通过、1项目标 CUDA BF16 跳过，0失败/错误，45.198s，退出码0。
+
+**功能证据：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5，OMP/MKL/OpenBLAS=2，无 CUDA。三项新增直接测试全部通过（1.483s）。分别验证非连续 FP32 源、负零、次正规、宽范围、ADD 顺序、独立存储和空序列；首板取消先于分配、后续取消和非法后续 Plate 失败；实际 RGFormer 两板 ADD 后 EOS、真实几何评分，以及评分入口对 Plate 和字段 Tensor 的弱引用均已释放。EOS logit 受测试 hook 控制，模型生成与评分真实执行，不代表学习质量。原转换与新转换在20,000板件上逐字段字节一致。环境中无关 spreadsheet runtime startup 警告不影响测试进程。
+
+**剩余边界：** 评价仍需要 O(N) 最终 FP64 参数银行，转换时原 CPU 快照仍存在，生成阶段快照/缓存、后续几何积分的资源成本不变；本轮不保证固定总内存或真实长序列无 OOM。目标 Windows/Python3.11/CUDA/BF16、真实长序列评价端到端 RSS/耗时、真实数据学习、TensorBoard/第三方 PLY 及 P5 统一待验；未重跑全量 `test_core` 或完整目标工作流，全部历史有效待验保留。
+
+统一专项入口：
+
+- `tests.geometry_metrics.TestSurfaceMetrics.test_snapshot_promotion_direct_bank_preserves_stored_bits`
+- `tests.geometry_metrics.TestSurfaceMetrics.test_snapshot_promotion_cancellation_and_invalid_late_plate`
+- `tests.fixed_evaluation.TestFixedEvaluation.test_real_eos_snapshots_released_before_scoring`
+- `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation tests.inference_exports`（103项测试，102通过、1项目标 CUDA BF16 跳过，0失败/错误，45.198s，退出码0）
+- `python -m unittest -v test_core`（统一待验）
+
+---
 
 ## EC-308：独立推理板件快照有界转换与共享批次导出
 

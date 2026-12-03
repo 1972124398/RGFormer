@@ -13,6 +13,7 @@ import sqlite3
 from contextlib import closing
 import tempfile
 import unittest
+import weakref
 from unittest.mock import patch
 
 import numpy as np
@@ -150,6 +151,54 @@ class TestFixedEvaluation(unittest.TestCase):
                 self.assertIsNone(report.samples[4]["mean_normalized_distance"])
                 json.dumps({"samples": report.samples, "metrics": m}, allow_nan=False)
                 self.assertIsNotNone(ranking_key(report))
+
+    def test_real_eos_snapshots_released_before_scoring(self):
+        # Actual model ADD/EOS and CPU geometry, only the EOS action is
+        # controlled. Observe object lifetimes without retaining a snapshot
+        # in a mock return value or call history.
+        from rgformer import generation
+        from rgformer.metrics import evaluate_geometry
+        self.config["rules"]["sample_count"] = 2
+        accepted = []
+        scored = []
+        actions = 0
+        snapshot = generation._accepted_snapshot
+
+        def track(payload):
+            plate = snapshot(payload)
+            accepted.extend(weakref.ref(v) for v in (plate, *plate.as_dict().values()))
+            return plate
+
+        def score(prediction, reference, rules, **kwargs):
+            self.assertEqual(kwargs["termination"], "eos")
+            self.assertEqual(len(accepted), 10)  # two plates and eight fields
+            self.assertTrue(all(ref() is None for ref in accepted))
+            self.assertEqual(len(prediction["center"]), 2)
+            accepted.clear()
+            result = evaluate_geometry(prediction, reference, rules, **kwargs)
+            scored.append(result)
+            return result
+
+        def control_eos(module, args, output):
+            nonlocal actions
+            actions += 1
+            return output._replace(eos_logits=torch.full_like(
+                output.eos_logits, 2. if actions % 3 == 0 else -2.))
+
+        handle = self.model.prediction_heads.register_forward_hook(control_eos)
+        try:
+            with SnapshotIndex(self.cfg["data"]["database"]) as index, \
+                 patch.object(generation, "_accepted_snapshot", new=track), \
+                 patch("rgformer.evaluation.evaluate_geometry", new=score):
+                report = evaluate_fixed(self.model, index, self._source(index),
+                                        self.inference, self.config, device="cpu")
+        finally:
+            handle.remove()
+        self.assertEqual(actions, 6)
+        self.assertEqual(len(scored), 2)
+        self.assertTrue(all(row["geometry_status"] == "scored" for row in scored))
+        self.assertEqual(report.metrics["nonempty_completion_count"], 2)
+        self.assertEqual([r["prediction_count"] for r in report.samples], [2, 2])
 
     def test_cancel_during_actual_cpu_geometry_keeps_eos_and_aborts(self):
         # Only the generation action is controlled. Stop inside real

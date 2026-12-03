@@ -101,20 +101,34 @@ def parameters_from_plates(plates: Sequence[Plate], *,
                            cancelled=None) -> dict[str, np.ndarray]:
     """Promote accepted CPU FP32 generation snapshots without reparameterizing.
 
+    The scorer needs random access to the entire float64 parameter bank.
+    Allocate its four final arrays once and copy each snapshot directly
+    into its ADD-order row. Do not retain one small promoted array per field
+    per plate or concatenate a second complete bank at the end.
+
     The reference must instead come directly from GeometryRecord.parameters.
     Empty generation has correctly shaped empty float64 fields.
     """
-    fields = {key: [] for key in _FIELDS}
-    for plate in plates:
+    count = len(plates)
+    # Preserve one cancellation check per nonempty ADD, including before a
+    # potentially large allocation. Empty sequences require no conversion.
+    if count:
         _check_cancelled(cancelled)
+    fields = {key: np.empty((count, *tail), dtype=np.float64)
+              for key, tail in zip(_FIELDS, ((3,), (3, 3), (2,), (1,)))}
+    for index in range(count):
+        if index:
+            _check_cancelled(cancelled)
+        plate = plates[index]
         plate.validate_shapes()
         if plate.center.device.type != "cpu" or len(plate.center) != 1:
             raise ValueError("expected one accepted CPU plate per ADD")
         for key, value in plate.as_dict().items():
-            fields[key].append(value.detach().numpy().astype(np.float64))
-    return {key: (np.concatenate(fields[key], axis=0) if fields[key]
-                  else np.empty((0, *tail), dtype=np.float64))
-            for key, tail in zip(_FIELDS, ((3,), (3, 3), (2,), (1,)))}
+            # NumPy assignment promotes the stored FP32 values directly.
+            # The final arrays own their storage, including for strided
+            # snapshots; no view into a source tensor survives conversion.
+            fields[key][index] = value.detach().numpy()[0]
+    return fields
 
 
 def _finite(a, what):

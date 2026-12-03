@@ -748,6 +748,63 @@ class TestSurfaceMetrics(unittest.TestCase):
         self.assertEqual(snapshot.center[0, 2].item(), 1.)
         self.assertEqual(parameters_from_plates(())["rotation"].shape, (0, 3, 3))
 
+    def test_snapshot_promotion_direct_bank_preserves_stored_bits(self):
+        # Noncontiguous sources, distinct ADD rows, signed zero, subnormal
+        # FP32 values and a wide normal value. Compare to independent
+        # per-snapshot promotion/concatenation (the former implementation).
+        tiny = float(np.nextafter(np.float32(0), np.float32(1)))
+        snapshots = tuple(Plate(
+            torch.tensor([[i, 7., -0., 7., tiny, 7.]], dtype=torch.float32)[:, ::2],
+            torch.eye(3, dtype=torch.float32).unsqueeze(0).transpose(-1, -2),
+            torch.tensor([[2.**100, 7., 1.+2.**-23, 7.]], dtype=torch.float32)[:, ::2],
+            torch.tensor([[.25 + i*.125]], dtype=torch.float32))
+            for i in range(17))
+        expected = {key: np.concatenate([
+            getattr(p, key).detach().numpy().astype(np.float64)
+            for p in snapshots], axis=0) for key in snapshots[0].as_dict()}
+        with patch("rgformer.metrics.np.concatenate",
+                   side_effect=AssertionError("second complete parameter bank")):
+            actual = parameters_from_plates(snapshots)
+        for key, array in actual.items():
+            self.assertEqual(array.dtype, np.float64)
+            self.assertTrue(array.flags.c_contiguous and array.flags.owndata)
+            self.assertEqual(array.tobytes(), expected[key].tobytes(), key)
+        actual["center"][0, 0] = 999.
+        self.assertEqual(snapshots[0].center[0, 0].item(), 0.)
+        snapshots[-1].extent[0, 0] = 3.
+        self.assertEqual(actual["extent"][-1, 0], 2.**100)
+
+    def test_snapshot_promotion_cancellation_and_invalid_late_plate(self):
+        source = Plate.from_mapping({k: torch.tensor(v, dtype=torch.float32)
+                                     for k, v in geometry(board()).items()})
+        count = 0
+
+        def cancelled():
+            nonlocal count
+            count += 1
+            return count == 3
+
+        with self.assertRaisesRegex(KeyboardInterrupt, "geometry evaluation cancelled"):
+            parameters_from_plates((source,)*5, cancelled=cancelled)
+        self.assertEqual(count, 3)
+        count = 0
+        with patch("rgformer.metrics.np.empty",
+                   side_effect=AssertionError("allocation after cancellation")):
+            with self.assertRaises(KeyboardInterrupt):
+                parameters_from_plates((source,), cancelled=lambda: True)
+        empty = parameters_from_plates((), cancelled=cancelled)
+        self.assertEqual(count, 0)
+        self.assertEqual({k: v.shape for k, v in empty.items()},
+                         {"center": (0, 3), "rotation": (0, 3, 3),
+                          "extent": (0, 2), "thickness": (0, 1)})
+        invalid = Plate(source.center, source.rotation.double(),
+                        source.extent, source.thickness)
+        with self.assertRaisesRegex(ValueError, "FP32"):
+            parameters_from_plates((source, invalid))
+        multiple = Plate(*(v.expand(2, *v.shape[1:]) for v in source.as_dict().values()))
+        with self.assertRaisesRegex(ValueError, "one accepted CPU plate"):
+            parameters_from_plates((source, multiple))
+
     def test_sub_ulp_extents_survive_common_translation(self):
         # Scale an ordinary rotated model by an exact binary factor. All
         # dimensions remain positive and FP32-representable even though its

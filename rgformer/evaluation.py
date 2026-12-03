@@ -220,9 +220,14 @@ def _evaluate_sample(model, sample, *, device, inference, config, threshold, can
         row["error_phase"] = "generation"
         return row
     try:
-        row.update(evaluate_geometry(
-            parameters_from_plates(result.plates, cancelled=cancelled), reference,
-            rules, termination=result.termination, cancelled=cancelled))
+        prediction = parameters_from_plates(result.plates, cancelled=cancelled)
+        # The row already owns all generation diagnostics and the float64
+        # bank owns its values. Fixed evaluation never exports the original
+        # snapshots: release them before the potentially expensive scoring
+        # integrals instead of keeping both representations live.
+        del result
+        row.update(evaluate_geometry(prediction, reference, rules,
+                                     termination=row["termination"], cancelled=cancelled))
     except GeometryEvaluationError as exc:
         return _failed(row, rules, "numerical_error", phase="geometry",
                        error_type=type(exc).__name__, error=str(exc))
