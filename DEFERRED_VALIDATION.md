@@ -1,10 +1,10 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.278 / EC-278。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.279 / EC-279。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-输入 v4.1.243 曾完整执行 CPU `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；历史证据见 FINAL_PACKAGE_CHECK.txt。本版只实际执行直接相关回归，不将输入基线全量证据视为 v4.1.278 重跑。目标设备、真实数据、资源及下方待验要求不据此取消。
+输入 v4.1.243 曾完整执行 CPU `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；历史证据见 FINAL_PACKAGE_CHECK.txt。本版只实际执行直接相关回归，不将输入基线全量证据视为 v4.1.279 重跑。目标设备、真实数据、资源及下方待验要求不据此取消。
 
 最近一次生产整改 EC-276 为大规模 CPU 已选网格近候选的唯一代表直出与竞争组隔离。直接相关 CPU 53 项回归全部通过；目标设备、真实数据及未重跑全量回归均保持待验。
 
@@ -2297,3 +2297,20 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu（CUDA 不可用），Geometry EMA �
 - `python -m unittest -v tests.foundation_data`
 
 目标设备重点核对分块源身份、完整准入与过密回退、近距反序、重复记录、原随机序列、阈值边界，按真实输入记录重复扫描成本、峰值 RSS、实际耗时、worker 供数及端到端 P5。无需本轮分散验证。
+
+## EC-279 · 大规模 CPU 稀疏占用网格的流式完整点段准入
+
+依据 DESIGN §2.3、§8.2，接续 EC-274–278，解决稀疏占用预选在完整全局距离准入前仍分配全部入选源索引 bank 的问题。`rgformer/data.py` 抽出 `_cpu_sparse_run_selections`，按紧凑记录序号及非递减 run 偏移分块生成连续切片或局部 int64 索引；新增 `_cpu_sparse_selected_blocks` 可重放每个完整选中 run，包括长 run 的跨块记录、相邻/间隔 run、最后一条记录和所有重复身份。入选记录不少于262144时，直接将稳定 rank 排列上的65536记录块送入 EC-278 共享 `_cpu_selected_near_from_blocks`，先遍历全部入选记录检查有限距离并求每格 FP32 全局最小值，再按原保守准入带保留完整近候选。成功时释放原 rank 排列与 run 起点，直接沿 EC-276 唯一代表回填和竞争组稳定 XYZ/源序精化，不构造完整入选源 bank。若准入门槛未满足或候选过密，则按 EC-277 原紧凑展开恢复完整点段，直接走完整选中排序，不重复准入；大工作集展开继续使用连续段直拷贝及 index_select(out=...) 直写最终 bank，不增加额外整组 gather。小工作集、全部入选单点、密集占用、原完整排序回退、随机补点、mask/padding、CUDA 路径不变。保持原局部 randperm、完整随机网格总体、精确 rank/XYZ/source 稳定顺序、FP32 距离精化及真实源身份；正式网络结构、容量、配置、训练公式、数据契约、依赖与权重 schema 不变。
+
+本轮自主采用262144条完整入选记录启用阈值和65536条准入记录块，复用 EC-275/277/278 的既有资源策略，均不是模型、网格或输入容量限制。原全长稳定 rank 排列、XYZ/grid/rank、占用 run 元数据、randperm、近候选索引及竞争精化工作区仍存在。相较先完整展开的旧入口，成功路径避免完整入选源 bank，但原 rank 排列须保留到两遍距离扫描结束；跨间隙索引可能重复生成，候选过密则另需恢复全部点段。未测峰值 RSS、耗时及实际吞吐，不能声称整个采样器固定内存、总 RSS 下降或普遍加速。目标 Windows/Python3.11/PyTorch/NumPy、CPU FTZ、真实稀疏占用与长 run/重复率/候选密度、阈值上下及回退比例、默认容量、多 worker 冷热缓存、峰值 RSS、数据等待及端到端 P5 集中待验。未重跑全量 test_core、真实整网 CLI/训练、CUDA/BF16、真实 TensorBoard、第三方 PLY 或真实数据 P5；EC-01 至 EC-278 全部原有效待验及历史证据保留。
+
+集中验证入口：
+
+- `tests.foundation_data.TestSampling.test_cpu_sparse_run_expansion_block_boundaries`
+- `tests.foundation_data.TestSampling.test_cpu_sparse_run_expansion_real_sampling`
+- `tests.foundation_data.TestSampling.test_cpu_sparse_run_expansion_default_capacity`
+- `tests.foundation_data.TestSampling.test_cpu_sparse_streamed_admission_and_full_sort_fallback`
+- `tests.foundation_data.TestSampling.test_cpu_sparse_streamed_admission_late_nonfinite`
+- `python -m unittest -v tests.foundation_data`
+
+目标设备集中核对实际稀疏长 run 的分块重放、连续切片与跨间隙精确索引、宽 rank 与原源身份、有限距离先于准入预算拒绝、近距反序和重复身份、全部单点与过密完整回退、相同种子输出及原 RNG 隔离；按真实分布记录排序及重放成本、实际峰值 RSS、多 worker 供数及端到端耗时。无需本轮用户分散验证。

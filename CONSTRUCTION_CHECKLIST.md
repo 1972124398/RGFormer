@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.278 / EC-278。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-277 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.279 / EC-279。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-278 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
 
 ## P0 · 数据与基础接口
 
@@ -1007,4 +1007,17 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项实�
 - `tests.foundation_data.TestSampling.test_cpu_dense_streamed_admission_and_full_sort_fallback`
 - `tests.foundation_data.TestSampling.test_cpu_dense_streamed_admission_late_nonfinite`
 - `tests.foundation_data.TestSampling.test_cpu_dense_streamed_admission_default_capacity`
+- `python -m unittest -v tests.foundation_data`
+
+## EC-279 · 大规模 CPU 稀疏占用网格的流式完整点段准入
+
+- [x] 稀疏选中完整 run 可重放、全局最小值和有限距离完整扫描、原近候选准入、成功省去完整源 bank；过密/门槛完整恢复及 EC-277 直写、随机/源身份和 CUDA 路径保持。
+- [x] 新增2项功能测试并扩展2项 EC-277 测试；直接专项5项及数据模块62项全部实际通过；160万点、默认容量8192的人工稀疏扫描原两种完整展开与流式准入输出位级一致。
+- [ ] 目标 Windows/Python3.11/PyTorch/NumPy、真实稀疏 run 分布、重复扫描与原排序生命周期成本、RSS、worker 供数及 P5 集中待验；原有效待验保留。
+
+- `tests.foundation_data.TestSampling.test_cpu_sparse_run_expansion_block_boundaries`
+- `tests.foundation_data.TestSampling.test_cpu_sparse_run_expansion_real_sampling`
+- `tests.foundation_data.TestSampling.test_cpu_sparse_run_expansion_default_capacity`
+- `tests.foundation_data.TestSampling.test_cpu_sparse_streamed_admission_and_full_sort_fallback`
+- `tests.foundation_data.TestSampling.test_cpu_sparse_streamed_admission_late_nonfinite`
 - `python -m unittest -v tests.foundation_data`

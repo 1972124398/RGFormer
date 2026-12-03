@@ -1576,6 +1576,11 @@ class TestSampling(unittest.TestCase):
                     self.assertNotEqual(actual.data_ptr(), order.data_ptr())
                     self.assertTrue(all(call.kwargs["output_size"] <= block
                                         for call in expand.call_args_list))
+                    for _ in range(2):
+                        pieces = list(data._cpu_sparse_selected_blocks(
+                            order, starts, counts, total, block))
+                        self.assertTrue(all(0 < p.numel() <= block for p in pieces))
+                        self.assertTrue(torch.equal(torch.cat(pieces), expected))
             for threshold in (total, total + 1):
                 with patch.object(data, "_CPU_SPARSE_RUN_EXPANSION_MIN_POINTS", threshold):
                     self.assertTrue(torch.equal(expected,
@@ -1641,9 +1646,11 @@ class TestSampling(unittest.TestCase):
         cloud[1::40] = cloud[::40]
         cloud = cloud[torch.randperm(len(cloud), generator=generator)]
         state = torch.get_rng_state().clone()
-        with patch.object(data, "_CPU_SPARSE_RUN_EXPANSION_MIN_POINTS", 10**9):
+        with patch.object(data, "_CPU_SPARSE_SELECTED_SCAN_MIN_POINTS", 10**9), \
+             patch.object(data, "_CPU_SPARSE_RUN_EXPANSION_MIN_POINTS", 10**9):
             expected = data.spatial_sample(cloud, cap, res, 27705)
-        with patch.object(data, "_cpu_expand_selected_runs",
+        with patch.object(data, "_CPU_SPARSE_SELECTED_SCAN_MIN_POINTS", 10**9), \
+             patch.object(data, "_cpu_expand_selected_runs",
                           wraps=data._cpu_expand_selected_runs) as expand:
             actual = data.spatial_sample(cloud, cap, res, 27705)
         expand.assert_called_once()
@@ -1655,7 +1662,128 @@ class TestSampling(unittest.TestCase):
         self.assertTrue(torch.equal(actual.mask, expected.mask))
         self.assertTrue(torch.equal(actual.points.view(torch.int32),
                                     cloud[actual.indices].view(torch.int32)))
+        # Actual production EC-279 route: a full 327680-record bank
+        # must not be materialized when the compact near set succeeds.
+        with patch.object(data, "_cpu_expand_selected_runs",
+                          side_effect=AssertionError("unexpected full sparse bank")), \
+             patch.object(data, "_cpu_selected_near_from_blocks",
+                          wraps=data._cpu_selected_near_from_blocks) as near:
+            streamed = data.spatial_sample(cloud, cap, res, 27705)
+        near.assert_called_once()
+        self.assertEqual(near.call_args.args[4], cap * 40)
+        self.assertTrue(torch.equal(streamed.indices, expected.indices))
+        self.assertTrue(torch.equal(streamed.points.view(torch.int32),
+                                    expected.points.view(torch.int32)))
+        self.assertTrue(torch.equal(streamed.mask, expected.mask))
         self.assertTrue(torch.equal(state, torch.get_rng_state()))
+
+    def test_cpu_sparse_streamed_admission_and_full_sort_fallback(self):
+        res, cap = 4096, 5
+        keys = torch.arange(-20, 20)[:, None] * torch.tensor([89, 83, 71])
+        centers = (keys.float() + .5) * 2 / res
+        # The center cell has the same binary-scaled rounded FP32
+        # distance reversal as the dense admission regression.
+        pair = torch.tensor([[.026985999196767807, .015474237501621246,
+                              .03189665824174881],
+                             [.026986001059412956, .015474236570298672,
+                              .03189665824174881]]) / 128
+        rows = []
+        for i, center in enumerate(centers):
+            far = center + torch.tensor([.75, -.75, .75]) / res
+            if i == 20:
+                candidates = [pair[1], pair[0], pair[0].clone()]
+            elif i % 3 == 0:
+                left = center + torch.tensor([-.125, .125, 0.]) / res
+                right = center + torch.tensor([.125, -.125, 0.]) / res
+                candidates = [right, left, left.clone()]
+            else:
+                candidates = [center]
+            rows.extend([far] * (24 + i % 7) + candidates)
+        seed = next(i for i in range(100) if 20 in torch.randperm(
+            len(keys), generator=torch.Generator().manual_seed(i))[:cap])
+        g = torch.Generator().manual_seed(27901)
+        before = torch.get_rng_state().clone()
+        with patch.object(data, "_CPU_GRID_RANK_MIN_POINTS", 1), \
+             patch.object(data, "_CPU_SPARSE_OCCUPANCY_MIN_POINTS", 1), \
+             patch.object(data, "_CPU_SELECTED_NEAR_MIN_POINTS", 1), \
+             patch.object(data, "_CPU_SELECTED_NEAR_BLOCK_POINTS", 7), \
+             patch.object(data, "_CPU_SPARSE_RUN_EXPANSION_MIN_POINTS", 1), \
+             patch.object(data, "_CPU_SPARSE_RUN_EXPANSION_BLOCK_POINTS", 11):
+            cloud = torch.stack(rows)
+            cloud = cloud[torch.randperm(len(cloud), generator=g)]
+            cloud = torch.cat((cloud[:17], torch.full((1, 3), float("nan")),
+                               cloud[17:])).T.contiguous().T
+            mask = torch.ones(len(cloud), dtype=torch.bool)
+            mask[17] = False
+            valid = mask.nonzero().flatten()
+            rank = data._cpu_grid_rank(data._sampling_grid(cloud[valid], res))
+            self.assertGreater(int(rank.max()), 2**32)
+            ref = valid[self.reference(cloud[valid].numpy(), cap, res, seed)]
+            with patch.object(data, "_CPU_SPARSE_SELECTED_SCAN_MIN_POINTS", 10**9):
+                expected = data.spatial_sample(cloud, cap, res, seed, mask)
+            with patch.object(data, "_CPU_SPARSE_SELECTED_SCAN_MIN_POINTS", 1), \
+                 patch.object(data, "_cpu_expand_selected_runs",
+                              side_effect=AssertionError("unexpected full sparse bank")):
+                actual = data.spatial_sample(cloud, cap, res, seed, mask)
+            self.assertTrue(torch.equal(actual.indices, ref))
+            self.assertTrue(torch.equal(actual.indices, expected.indices))
+            self.assertTrue(torch.equal(actual.points.view(torch.int32),
+                                        expected.points.view(torch.int32)))
+            self.assertTrue(torch.equal(actual.mask, expected.mask))
+
+            # All duplicates qualify for the near set: the candidate
+            # budget rejects, and the full run population is restored.
+            dense = centers.repeat_interleave(31, dim=0)
+            dense = dense[torch.randperm(len(dense), generator=g)]
+            for points, threshold, expand_count, near_count in (
+                    (dense, 1, 1, 1),
+                    (dense, 10**9, 1, 1),
+                    (centers, 1, 0, 0)):
+                with self.subTest(threshold=threshold, count=len(points)), \
+                     patch.object(data, "_CPU_SELECTED_NEAR_MIN_POINTS", threshold):
+                    with patch.object(data, "_CPU_SPARSE_SELECTED_SCAN_MIN_POINTS", 10**9):
+                        expected = data.spatial_sample(points, cap, res, seed)
+                    with patch.object(data, "_CPU_SPARSE_SELECTED_SCAN_MIN_POINTS", 1), \
+                         patch.object(data, "_cpu_expand_selected_runs",
+                                      wraps=data._cpu_expand_selected_runs) as expand, \
+                         patch.object(data, "_cpu_selected_near_from_blocks",
+                                      wraps=data._cpu_selected_near_from_blocks) as near:
+                        actual = data.spatial_sample(points, cap, res, seed)
+                    self.assertEqual(expand.call_count, expand_count)
+                    self.assertEqual(near.call_count, near_count)
+                    if expand_count:
+                        self.assertEqual(expand.call_args.args[3], 31 * cap)
+                    self.assertEqual(actual.indices.tolist(),
+                                     self.reference(points.numpy(), cap, res, seed))
+                    self.assertTrue(torch.equal(actual.indices, expected.indices))
+                    self.assertTrue(torch.equal(actual.points.view(torch.int32),
+                                                expected.points.view(torch.int32)))
+                    self.assertTrue(torch.equal(actual.mask, expected.mask))
+        self.assertTrue(torch.equal(torch.get_rng_state(), before))
+
+    def test_cpu_sparse_streamed_admission_late_nonfinite(self):
+        # Inconsistent internal geometry, not valid public input: a
+        # nonselected overflow must be ignored; a late selected overflow
+        # must be rejected before the all-duplicate candidate budget can
+        # abort its second pass.
+        count, per, cap, seed = 12, 17, 2, 27902
+        rank = torch.arange(count).repeat_interleave(per) * (1 << 33)
+        grid = torch.zeros((count * per, 3), dtype=torch.long)
+        xyz = torch.zeros_like(grid, dtype=torch.float32)
+        chosen = torch.randperm(count, generator=torch.Generator().manual_seed(seed))[:cap]
+        absent = next(i for i in range(count) if i not in chosen.tolist())
+        xyz[absent * per, 0] = torch.finfo(torch.float32).max
+        with patch.object(data, "_CPU_SPARSE_OCCUPANCY_MIN_POINTS", 1), \
+             patch.object(data, "_CPU_SPARSE_SELECTED_SCAN_MIN_POINTS", 1), \
+             patch.object(data, "_CPU_SELECTED_NEAR_MIN_POINTS", 1), \
+             patch.object(data, "_CPU_SELECTED_NEAR_BLOCK_POINTS", 5):
+            actual = data._cpu_select_sparse_over_capacity(xyz, grid, rank, cap, 32, seed)
+            self.assertEqual(actual.tolist(), (chosen.sort().values * per).tolist())
+            xyz[(int(chosen.max()) + 1) * per - 1, 0] = torch.finfo(torch.float32).max
+            with patch.object(data, "_cpu_expand_selected_runs",
+                              side_effect=AssertionError("unexpected partial fallback")):
+                with self.assertRaisesRegex(data.DataError, "non-finite distance"):
+                    data._cpu_select_sparse_over_capacity(xyz, grid, rank, cap, 32, seed)
 
     def test_cpu_selected_near_candidates_complete_global_band(self):
         # The FP32 rounded minimum is the wrong point for this pair.

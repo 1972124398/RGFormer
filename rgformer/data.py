@@ -471,9 +471,10 @@ def _cpu_selected_near_from_blocks(xyz, grid, rank, source_blocks, total,
     """Apply the same complete-run admission to a replayable source stream.
 
     Each traversal must yield exactly the same selected records in stable
-    within-rank source order. The producer can be a compact index bank or
-    a bounded scan over dense occupancy. Only admitted indices survive the
-    second traversal, unless the admission budget requests a full sort.
+    within-rank source order. The producer can be a compact index bank,
+    a bounded scan over dense occupancy, or replayed sparse rank runs.
+    Only admitted indices survive the second traversal, unless the
+    admission budget requests a full sort.
     """
     count = selected_ranks.numel()
     # A dense admission set would pay twice for little sorting reduction.
@@ -619,15 +620,52 @@ _CPU_SPARSE_RUN_EXPANSION_MIN_POINTS = 262144
 _CPU_SPARSE_RUN_EXPANSION_BLOCK_POINTS = 65536
 
 
-def _cpu_expand_selected_runs(rank_order, first, lengths, total):
-    """Concatenate complete selected runs of a stable rank permutation.
+def _cpu_sparse_run_selections(first, lengths, total, block):
+    """Yield bounded slices or index vectors into a stable rank permutation.
 
-    `first` is increasing and the positive runs are disjoint. In the
-    compact population, run i starts at prefix[i]; its offset into
-    rank_order is first[i] - prefix[i]. This offset is nondecreasing
-    because gaps between selected runs are nonnegative. Splitting the
-    compact population into bounded blocks (even inside a very long
-    run) preserves the same order and every source identity.
+    Positive disjoint runs have nondecreasing first[i] - prefix[i].
+    Equal offsets therefore describe contiguous selected intervals.
+    Clip each block in compact-record coordinates, including blocks
+    that start or end inside a long run.
+    """
+    prefix = np.empty(lengths.numel() + 1, dtype=np.int64)
+    prefix[0] = 0
+    np.cumsum(lengths.numpy(), out=prefix[1:])
+    offsets = first.numpy() - prefix[:-1]
+    for lo in range(0, total, block):
+        hi = min(lo + block, total)
+        begin = int(np.searchsorted(prefix, lo, side="right")) - 1
+        end = int(np.searchsorted(prefix, hi - 1, side="right"))
+        shift = int(offsets[begin])
+        if shift == int(offsets[end - 1]):
+            # Adjacent runs form one contiguous interval of rank_order,
+            # including blocks whose endpoints are inside a run.
+            yield slice(lo + shift, hi + shift)
+            continue
+        # Only runs intersecting this block contribute. Clip the first
+        # and last lengths to the block, not to a whole-run budget.
+        clipped = (np.minimum(prefix[begin + 1:end + 1], hi)
+                   - np.maximum(prefix[begin:end], lo))
+        indices = torch.repeat_interleave(
+            torch.from_numpy(offsets[begin:end]), torch.from_numpy(clipped),
+            output_size=hi - lo)
+        indices.add_(torch.arange(lo, hi, device=first.device))
+        del clipped
+        yield indices
+
+
+def _cpu_sparse_selected_blocks(rank_order, first, lengths, total, block):
+    """Replay every selected source record in stable within-rank order."""
+    for selection in _cpu_sparse_run_selections(first, lengths, total, block):
+        yield rank_order[selection]
+
+
+def _cpu_expand_selected_runs(rank_order, first, lengths, total):
+    """Materialize complete runs only when the selected sort needs them.
+
+    Keep the small-population vectorized expansion. For large
+    populations, share the bounded replay logic with streamed admission;
+    materialization still returns a compact, independent index bank.
     """
     if total < _CPU_SPARSE_RUN_EXPANSION_MIN_POINTS:
         groups = torch.repeat_interleave(
@@ -638,33 +676,23 @@ def _cpu_expand_selected_runs(rank_order, first, lengths, total):
                    + (first - local_start)[groups])
         return rank_order[indices]
 
-    prefix = np.empty(lengths.numel() + 1, dtype=np.int64)
-    prefix[0] = 0
-    np.cumsum(lengths.numpy(), out=prefix[1:])
-    offsets = first.numpy() - prefix[:-1]
     positions = rank_order.new_empty(total)
     block = _CPU_SPARSE_RUN_EXPANSION_BLOCK_POINTS
-    for lo in range(0, total, block):
-        hi = min(lo + block, total)
-        begin = int(np.searchsorted(prefix, lo, side="right")) - 1
-        end = int(np.searchsorted(prefix, hi - 1, side="right"))
-        shift = int(offsets[begin])
-        if shift == int(offsets[end - 1]):
-            # Adjacent runs form one contiguous interval of rank_order,
-            # including blocks whose endpoints are inside a run.
-            positions[lo:hi].copy_(rank_order[lo + shift:hi + shift])
-            continue
-        # Only runs intersecting this block contribute. Clip the first
-        # and last lengths to the block, not to a whole-run budget.
-        clipped = (np.minimum(prefix[begin + 1:end + 1], hi)
-                   - np.maximum(prefix[begin:end], lo))
-        indices = torch.repeat_interleave(
-            torch.from_numpy(offsets[begin:end]), torch.from_numpy(clipped),
-            output_size=hi - lo)
-        indices.add_(torch.arange(lo, hi, device=rank_order.device))
-        torch.index_select(rank_order, 0, indices, out=positions[lo:hi])
-        del indices, clipped
+    for lo, selection in zip(
+            range(0, total, block),
+            _cpu_sparse_run_selections(first, lengths, total, block)):
+        out = positions[lo:min(lo + block, total)]
+        if isinstance(selection, slice):
+            out.copy_(rank_order[selection])
+        else:
+            torch.index_select(rank_order, 0, selection, out=out)
     return positions
+
+
+# Stream the large complete sparse population before allocating a second
+# selected-source bank. The existing admission gate still owns the
+# decision about candidate density and whether geometry work is useful.
+_CPU_SPARSE_SELECTED_SCAN_MIN_POINTS = 262144
 
 
 def _cpu_select_sparse_over_capacity(xyz, grid, rank, capacity, grid_resolution, seed):
@@ -706,8 +734,32 @@ def _cpu_select_sparse_over_capacity(xyz, grid, rank, capacity, grid_resolution,
         # Selected singleton runs already have the final grid ordering.
         return rank_order[first]
 
-    positions = _cpu_expand_selected_runs(rank_order, first, lengths, total)
     selected_ranks = rank[rank_order[first]]
+    if total >= _CPU_SPARSE_SELECTED_SCAN_MIN_POINTS:
+        def source_blocks():
+            return _cpu_sparse_selected_blocks(
+                rank_order, first, lengths, total, _CPU_SELECTED_NEAR_BLOCK_POINTS)
+
+        # The original stable permutation is retained only while replay
+        # is needed. Complete minima/finite checking precede admission,
+        # and every admitted index is independent of the source block.
+        near = _cpu_selected_near_from_blocks(
+            xyz, grid, rank, source_blocks, total, selected_ranks, grid_resolution)
+        if near is not None:
+            del rank_order, first
+            candidates, counts = near
+            return _cpu_finish_near_candidates(
+                xyz, grid, rank, candidates, counts, selected_ranks, grid_resolution)
+
+        # Admission was considered already. Restore the complete runs
+        # exactly once, then use the full selected sort without retrying
+        # the candidate pass.
+        positions = _cpu_expand_selected_runs(rank_order, first, lengths, total)
+        del rank_order, first
+        return _cpu_sort_selected_representatives(
+            xyz, grid, rank, positions, lengths, grid_resolution)
+
+    positions = _cpu_expand_selected_runs(rank_order, first, lengths, total)
     del rank_order, first
     return _cpu_selected_grid_representatives(
         xyz, grid, rank, positions, lengths, selected_ranks, grid_resolution)
