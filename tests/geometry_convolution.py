@@ -5170,6 +5170,113 @@ class TestConvolutions(unittest.TestCase):
                 self.assertEqual(actual[0,0].cpu().view(torch.int32).item(),
                                  _product_reference_bits(expected,-596))
 
+    def test_joint_softmax_contraction_sum_exact_direction(self):
+        """EC-239: two independently rounded contractions lose the joint tail."""
+        from torch.autograd import forward_ad as ad
+        from rgformer._softmax_contraction import (
+            joint_softmax_contraction_sum, softmax_weighted_sum)
+
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            g = torch.zeros(2, 8, 3, device=device)
+            g[:, :6, 2] = -200.
+            g[:, 7, 1:] = -200.
+            h = g.clone()
+            h[:, 6, 2] = -200.
+            h[:, 7, 1] = 0.
+            da, db = torch.zeros_like(g), torch.zeros_like(h)
+            a = torch.zeros(2, 8, 3, 17, device=device)
+            b = torch.zeros_like(a)
+            dma, dmb = torch.zeros_like(a), torch.zeros_like(b)
+            for group, sign in enumerate((1., -1.)):
+                da[group, 0, :2] = torch.tensor([sign, sign*2.**-25], device=device)
+                db[group, 0, 0] = sign
+                for row in (1, 3):
+                    da[group, row, :2] = torch.tensor([sign*2.**127, -sign*2.**127], device=device)
+                    db[group, row] = da[group, row]
+                da[group, 4, 0] = sign
+                db[group, 4, 0] = float("inf")
+                da[group, 5, 0] = sign
+                db[group, 5, 0] = sign
+                da[group, 6] = torch.tensor([sign, sign*2.**-25, 0.], device=device)
+                db[group, 6, 0] = sign
+                for channel in (0, 16):
+                    a[group, 0, :2, channel] = torch.tensor([1., -1.], device=device)
+                    b[group, 0, :, channel] = -a[group, 0, :, channel]
+                    a[group, 1, :2, channel] = torch.tensor([8., -8.], device=device)
+                    b[group, 1, :, channel] = -a[group, 1, :, channel]
+                    dmb[group, 1, :2, channel] = sign
+                    # Each direct half of a minimum subnormal rounds to zero.
+                    dma[group, 2, 0, channel] = sign*2.**-149
+                    dmb[group, 2, 0, channel] = sign*2.**-149
+                    a[group, 3, :, channel] = a[group, 1, :, channel]
+                    b[group, 3, :, channel] = a[group, 3, :, channel]
+                    a[group, 4:6, 0, channel] = 2.
+                    b[group, 4:6, 0, channel] = 2.
+                    a[group, 6, :2, channel] = torch.tensor([1., -1.], device=device)
+                    b[group, 6, :2, channel] = torch.tensor([-2./3., 2./3.], device=device)
+                    dmb[group, 6, 0, channel] = sign*2.**-28
+                    dma[group, 7, 0, channel] = sign
+                    dmb[group, 7, :2, channel] = -sign
+                # Nonfinite message isolated from other output channels.
+                a[group, 0, 0, 1] = float("nan")
+                b[group, 0, 0, 1] = 1.
+            a, b, dma, dmb = [x.transpose(-1, -2).contiguous().transpose(-1, -2)
+                              for x in (a, b, dma, dmb)]
+            valid = torch.ones(2, 8, 17, dtype=torch.bool, device=device)
+            valid[:, 0, 15] = False
+            for grad_mode in (True, False):
+                with self.subTest(device=device, grad=grad_mode), torch.set_grad_enabled(grad_mode):
+                    ga, gb, ma, mb = [x.clone().requires_grad_(grad_mode) for x in (g, h, a, b)]
+                    plain = (softmax_weighted_sum(ga, fp32_softmax(ga), ma)
+                             + softmax_weighted_sum(gb, fp32_softmax(gb), mb))
+                    with ad.dual_level():
+                        G = ad.make_dual(ga, da)
+                        H = ad.make_dual(gb, db)
+                        A = ad.make_dual(ma, dma)
+                        B = ad.make_dual(mb, dmb)
+                        p, q = fp32_softmax(G), fp32_softmax(H)
+                        self.assertNotEqual(
+                            sum(map(Fraction.from_float, ad.unpack_dual(p).primal[0,6].tolist())),
+                            sum(map(Fraction.from_float, ad.unpack_dual(q).primal[0,6].tolist())))
+                        old = ad.unpack_dual(softmax_weighted_sum(G, p, A)
+                                             + softmax_weighted_sum(H, q, B)).tangent
+                        primal, actual = ad.unpack_dual(joint_softmax_contraction_sum(
+                            G, p, A, H, q, B, valid=valid))
+                        torch.testing.assert_close(primal, plain, rtol=0, atol=0, equal_nan=True)
+                        for group in range(2):
+                            for row in (0, 1, 2, 3, 5, 6, 7):
+                                for channel in (0, 16):
+                                    expected = Fraction(0)
+                                    for prob, dlog, msg, dmsg in (
+                                            (p, da, a, dma), (q, db, b, dmb)):
+                                        pp = list(map(Fraction.from_float,
+                                                      ad.unpack_dual(prob).primal[group,row].tolist()))
+                                        gg = list(map(Fraction.from_float, dlog[group,row].tolist()))
+                                        mm = list(map(Fraction.from_float, msg[group,row,:,channel].tolist()))
+                                        dd = list(map(Fraction.from_float, dmsg[group,row,:,channel].tolist()))
+                                        mass = sum(pp)
+                                        dot = sum(x*y for x,y in zip(pp, gg))
+                                        expected += sum(x*((mass*y-dot)*m+d)
+                                                        for x,y,m,d in zip(pp, gg, mm, dd))
+                                    bits = _product_reference_bits(expected, -596)
+                                    self.assertEqual(actual[group,row,channel].detach().cpu()
+                                                     .view(torch.int32).item(), bits,
+                                                     (group, row, channel))
+                        if device == "cpu":
+                            self.assertEqual(old[0,0,0].item(), 0.)
+                            self.assertTrue(torch.isnan(old[0,1,0]))
+                            self.assertEqual(old[0,2,0].item(), 0.)
+                        torch.testing.assert_close(actual[:,4], old[:,4], rtol=0, atol=0, equal_nan=True)
+                        torch.testing.assert_close(actual[:,0,1], old[:,0,1],
+                                                   rtol=0, atol=0, equal_nan=True)
+                    if grad_mode:
+                        upstream = torch.zeros_like(primal)
+                        upstream[:,5,0] = .5
+                        got = torch.autograd.grad(primal, (ga, gb, ma, mb), upstream)
+                        want = torch.autograd.grad(plain, (ga, gb, ma, mb), upstream)
+                        for x, y in zip(got, want):
+                            torch.testing.assert_close(x, y, rtol=0, atol=0, equal_nan=True)
+
     def test_scale_gate_direction_real_gc_cgc(self):
         """EC-237: the actual learned gate reaches both convolution outputs."""
         from torch.autograd import forward_ad as ad

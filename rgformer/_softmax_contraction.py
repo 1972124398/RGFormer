@@ -126,6 +126,54 @@ class _WideSoftmaxMessageDirectionValues(torch.autograd.Function):
     """
 
     @staticmethod
+    def _channel_bank(p, bias_direction, relative, direction, messages, dmessages,
+                      ix, count, mass, dot, c, end, live):
+        width = p.shape[-1]
+        size = end-c
+        # A 44-limb signed bank covers the products, a signed
+        # int64-sized key axis, and the final rounding guard.
+        total = torch.zeros((count*size, 44), device=p.device, dtype=torch.int64)
+        direct = (torch.zeros((count*size, 21), device=p.device, dtype=torch.int64)
+                  if dmessages is not None else None)
+        key_chunk = max(1, 2048 // (count*size))
+        for k in range(0, width, key_chunk):
+            stop = min(k+key_chunk, width)
+            nk = stop-k
+            q, residual = _WideSoftmaxDirectionValues._lane_residual(
+                p, bias_direction, relative, direction, ix, k, stop, mass, dot)
+            magnitude, negative = _radix_magnitude(residual)
+            prob = _fp32_word_integer(
+                q.contiguous().view(torch.int32).to(torch.int64) & 0x7fffffff
+            )[:, :6]
+            weighted = _unsigned_radix_product(prob, magnitude)
+            at = ix + (slice(k, stop), slice(c, end))
+            # Invalid channels retain the original result. Zero
+            # their scratch factors before decoding FP32 storage.
+            m = messages[at].masked_fill(~live[:, None, :], 0.)
+            bits = m.contiguous().view(torch.int32).to(torch.int64).reshape(-1)
+            word = _fp32_word_integer(bits & 0x7fffffff)
+            factors = weighted[:, None, :].expand(-1, size, -1).reshape(-1, 33)
+            term = _unsigned_radix_product(word, factors)
+            sign = (negative[:, None] ^ (bits.reshape(-1, size) < 0)).reshape(-1)
+            term = torch.where(sign[:, None], -term, term)
+            total[:, :43].add_(
+                term.reshape(count, nk, size, 43).sum(1).reshape(-1, 43))
+            _carry_product_digits(total)
+            if direct is not None:
+                dm = dmessages[at].masked_fill(~live[:, None, :], 0.)
+                qrows = q.reshape(count, 1, nk).expand(-1, size, -1)
+                _accumulate_fp32_products(
+                    direct, qrows.reshape(-1, nk),
+                    dm.transpose(1, 2).reshape(-1, nk))
+                _carry_product_digits(direct)
+        if direct is not None:
+            # 447 = 14*30+27. Canonical low limbs shifted by 27
+            # still fit int64; keep the signed top limb.
+            total[:, 14:35].add_(direct << 27)
+            _carry_product_digits(total)
+        return total
+
+    @staticmethod
     def forward(ctx, ordinary, p, bias_direction, relative, direction,
                 messages, dmessages, selected):
         result = ordinary.clone()
@@ -148,47 +196,9 @@ class _WideSoftmaxMessageDirectionValues(torch.autograd.Function):
                 live = selected[out_at]
                 if not live.any():
                     continue
-                # A 44-limb signed bank covers the products, a signed
-                # int64-sized key axis, and the final rounding guard.
-                total = torch.zeros((count*size, 44), device=p.device, dtype=torch.int64)
-                direct = (torch.zeros((count*size, 21), device=p.device, dtype=torch.int64)
-                          if dmessages is not None else None)
-                key_chunk = max(1, 2048 // (count*size))
-                for k in range(0, width, key_chunk):
-                    stop = min(k+key_chunk, width)
-                    nk = stop-k
-                    q, residual = _WideSoftmaxDirectionValues._lane_residual(
-                        p, bias_direction, relative, direction, ix, k, stop, mass, dot)
-                    magnitude, negative = _radix_magnitude(residual)
-                    prob = _fp32_word_integer(
-                        q.contiguous().view(torch.int32).to(torch.int64) & 0x7fffffff
-                    )[:, :6]
-                    weighted = _unsigned_radix_product(prob, magnitude)
-                    at = ix + (slice(k, stop), slice(c, end))
-                    # Invalid channels retain the original result. Zero
-                    # their scratch factors before decoding FP32 storage.
-                    m = messages[at].masked_fill(~live[:, None, :], 0.)
-                    bits = m.contiguous().view(torch.int32).to(torch.int64).reshape(-1)
-                    word = _fp32_word_integer(bits & 0x7fffffff)
-                    factors = weighted[:, None, :].expand(-1, size, -1).reshape(-1, 33)
-                    term = _unsigned_radix_product(word, factors)
-                    sign = (negative[:, None] ^ (bits.reshape(-1, size) < 0)).reshape(-1)
-                    term = torch.where(sign[:, None], -term, term)
-                    total[:, :43].add_(
-                        term.reshape(count, nk, size, 43).sum(1).reshape(-1, 43))
-                    _carry_product_digits(total)
-                    if direct is not None:
-                        dm = dmessages[at].masked_fill(~live[:, None, :], 0.)
-                        qrows = q.reshape(count, 1, nk).expand(-1, size, -1)
-                        _accumulate_fp32_products(
-                            direct, qrows.reshape(-1, nk),
-                            dm.transpose(1, 2).reshape(-1, nk))
-                        _carry_product_digits(direct)
-                if direct is not None:
-                    # 447 = 14*30+27. Canonical low limbs shifted by 27
-                    # still fit int64; keep the signed top limb.
-                    total[:, 14:35].add_(direct << 27)
-                    _carry_product_digits(total)
+                total = _WideSoftmaxMessageDirectionValues._channel_bank(
+                    p, bias_direction, relative, direction, messages, dmessages,
+                    ix, count, mass, dot, c, end, live)
                 rounded = _round_fp32_radix(total, -745).reshape(count, size)
                 result[out_at] = torch.where(live, rounded, result[out_at])
         return result
@@ -305,4 +315,132 @@ def softmax_weighted_sum(logits, weights, messages, *, valid=None):
             ordinary, p.detach(), dg.detach().resolve_neg(), None, None,
             m.detach().resolve_neg(), None if dm is None else dm.detach().resolve_neg(),
             selected)
+        return ad.make_dual(primal, repaired)
+
+
+class _JointSoftmaxContractionDirectionValues(torch.autograd.Function):
+    """One rounding for the sum of two direct softmax contractions.
+
+    Each probability row has its own mass and logit moment. Accumulate
+    both unrounded message banks in the same 2**-745 integer unit;
+    neither a rounded finite partial nor a partial Inf is an operand.
+    """
+
+    @staticmethod
+    def forward(ctx, ordinary, pa, ga, ma, dma, pb, gb, mb, dmb, selected):
+        result = ordinary.clone()
+        channels = ordinary.shape[-1]
+        width = max(pa.shape[-1], pb.shape[-1])
+        rows = selected.any(-1).reshape(-1).nonzero(as_tuple=True)[0]
+        row_chunk = max(1, min(64, 2048 // width))
+        for start in range(0, rows.numel(), row_chunk):
+            ids = rows[start:start + row_chunk]
+            ix = torch.unravel_index(ids, pa.shape[:-1])
+            count = ids.numel()
+            banks = ((pa, ga, ma, dma), (pb, gb, mb, dmb))
+            moments = tuple(_WideSoftmaxDirectionValues._row_moments(
+                p, g, None, None, ix, count, max(1, 2048 // count))
+                for p, g, _, _ in banks)
+            for c in range(0, channels, 16):
+                end = min(c + 16, channels)
+                at = ix + (slice(c, end),)
+                live = selected[at]
+                if not live.any():
+                    continue
+                total = None
+                for (p, g, m, dm), (mass, dot) in zip(banks, moments):
+                    part = _WideSoftmaxMessageDirectionValues._channel_bank(
+                        p, g, None, None, m, dm, ix, count, mass, dot,
+                        c, end, live)
+                    if total is None:
+                        total = part
+                    else:
+                        # The existing 44-limb bank has ample guard bits
+                        # for two direct (no squared-distance) contractions.
+                        total.add_(part)
+                        _carry_product_digits(total)
+                rounded = _round_fp32_radix(total, -745).reshape(count, end-c)
+                result[at] = torch.where(live, rounded, result[at])
+        return result
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        return (grad_output,) + (None,) * 9
+
+    @staticmethod
+    def jvp(ctx, dordinary, *_):
+        return dordinary
+
+
+def _direct_contraction_factors(logits, weights, messages):
+    """Stored factors and per-output eligibility for a direct contraction.
+
+    Missing directions contribute exact zero. A direct message direction
+    also matters on a single-probability row; only competition requires
+    multiple supported keys. Never decode a genuinely nonfinite source.
+    """
+    ad = torch.autograd.forward_ad
+    p, _ = ad.unpack_dual(weights)
+    g, dg = ad.unpack_dual(logits.float())
+    m, dm = ad.unpack_dual(messages)
+    if dg is None:
+        dg = torch.zeros_like(g)
+    supported = _stored_fp32_nonzero(p)
+    competitive = ((supported.sum(-1) > 1)
+                   & (supported & _stored_fp32_nonzero(dg)).any(-1))
+    active = competitive[..., None] & (
+        supported[..., None] & _stored_fp32_nonzero(m)).any(-2)
+    finite = (torch.isfinite(p).all(-1) & torch.isfinite(g).all(-1)
+              & torch.isfinite(dg).all(-1))[..., None]
+    finite = finite & torch.isfinite(m).all(-2)
+    if dm is not None:
+        active |= (supported[..., None] & _stored_fp32_nonzero(dm)).any(-2)
+        finite &= torch.isfinite(dm).all(-2)
+    factors = (p.detach().resolve_neg(), dg.detach().resolve_neg(),
+               m.detach().resolve_neg(),
+               None if dm is None else dm.detach().resolve_neg())
+    return factors, active & finite
+
+
+def joint_softmax_contraction_sum(logits_a, weights_a, messages_a,
+                                  logits_b, weights_b, messages_b, *,
+                                  valid=None):
+    """Sum two direct contractions with a selected joint directional repair.
+
+    Both have matching leading/output axes; their probability/key axes
+    are independent. ``valid`` optionally masks output channels for
+    recovery only (callers retain their original primal/mask contract).
+    The ordinary primal and analytic tangent graph remain unchanged.
+    """
+    first = softmax_weighted_sum(logits_a, weights_a, messages_a)
+    second = softmax_weighted_sum(logits_b, weights_b, messages_b)
+    result = first + second
+    ad = torch.autograd.forward_ad
+    _, da = ad.unpack_dual(first)
+    _, db = ad.unpack_dual(second)
+    if da is None or db is None:
+        return result
+    primal, ordinary = ad.unpack_dual(result)
+    with fp32(weights_a):
+        with torch.no_grad():
+            # Joint cancellation/range guards use the actual independently
+            # rounded directions; both may be zero or nonfinite. The
+            # stored-source checks below distinguish these from absent
+            # contributions and genuine nonfinite inputs.
+            peak = torch.maximum(da.abs(), db.abs())
+            word = ordinary.resolve_neg().view(torch.int32) & 0x7fffffff
+            selected = ((word < 0x01000000) | (word >= 0x7f7fffbf)
+                        | ~torch.isfinite(da) | ~torch.isfinite(db)
+                        | (ordinary.abs() <= peak * _SOFTMAX_MESSAGE_DIRECTION_RISK))
+            if valid is not None:
+                selected &= valid
+            if not selected.any():
+                return result
+            a, live_a = _direct_contraction_factors(logits_a, weights_a, messages_a)
+            b, live_b = _direct_contraction_factors(logits_b, weights_b, messages_b)
+            selected &= live_a & live_b
+        if not selected.any():
+            return result
+        repaired = _JointSoftmaxContractionDirectionValues.apply(
+            ordinary, *a, *b, selected)
         return ad.make_dual(primal, repaired)

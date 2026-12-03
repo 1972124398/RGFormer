@@ -1,12 +1,14 @@
-# RGFormer 工程 v4.1.238 · 技术 v4.1.1 / 数据 v1.1.1 / 施工 v3.1
+# RGFormer 工程 v4.1.239 · 技术 v4.1.1 / 数据 v1.1.1 / 施工 v3.1
 
-**当前状态：EC-238 源码施工交付候选。** 原整体方案阶段 A–C 的数据、网络、监督、训练、评价、权重、统一生成、导出及诊断链路已接通，EC-21 至 EC-238 的数值与工程整改均保留于当前源码和测试。小容量 CPU 功能已联调；目标 Windows/Python 3.11/CUDA BF16、真实 TensorBoard、第三方 PLY 读回、真实数据学习、正常 EOS 与默认容量性能尚未完整验收。本包不是已训练模型产品，不含真实工业数据库或预训练权重。
+**当前状态：EC-239 源码施工交付候选。** 原整体方案阶段 A–C 的数据、网络、监督、训练、评价、权重、统一生成、导出及诊断链路已接通，EC-21 至 EC-239 的数值与工程整改均保留于当前源码和测试。小容量 CPU 功能已联调；目标 Windows/Python 3.11/CUDA BF16、真实 TensorBoard、第三方 PLY 读回、真实数据学习、正常 EOS 与默认容量性能尚未完整验收。本包不是已训练模型产品，不含真实工业数据库或预训练权重。
 
-本包在 v4.1.237 / EC-237 基线上完成 EC-238，工程版本递增为 v4.1.238；技术、数据、整体施工规范和配置保持不变。以 `RGFormer_CONSTRUCTION_PLAN_ONE_PASS_v3.1.md` 为正式施工方案；继续施工以 `AGENTS.md`、当前源码、`CONSTRUCTION_CHECKLIST.md` 和 `DEFERRED_VALIDATION.md` 为准。用户仍按实际需要逐轮推进，交付完整 ZIP。
+本包在 v4.1.238 / EC-238 基线上完成 EC-239，工程版本递增为 v4.1.239；技术、数据、整体施工规范和配置保持不变。以 `RGFormer_CONSTRUCTION_PLAN_ONE_PASS_v3.1.md` 为正式施工方案；继续施工以 `AGENTS.md`、当前源码、`CONSTRUCTION_CHECKLIST.md` 和 `DEFERRED_VALIDATION.md` 为准。用户仍按实际需要逐轮推进，交付完整 ZIP。
 
-本地 Git main 延续上一精简包的 Git 基线，本次追加 EC-238 Observation Memory 与 Geometry EMA Softmax 收缩方向联合恢复提交，不恢复精简前的旧施工提交、reflog 或历史对象。原 EC-91 Git HEAD 为 `2e4a9c4712c9e384c9180202eaf8b500a85c6a07`；原始 ZIP 是完整历史备份。已存在远端历史时不得用此整理版强制覆盖，详见 `GITHUB_SETUP.md`。
+本地 Git main 延续上一精简包的 Git 基线，本次追加 EC-239 Geometry EMA 双交叉池化得分方向联合恢复提交，不恢复精简前的旧施工提交、reflog 或历史对象。原 EC-91 Git HEAD 为 `2e4a9c4712c9e384c9180202eaf8b500a85c6a07`；原始 ZIP 是完整历史备份。已存在远端历史时不得用此整理版强制覆盖，详见 `GITHUB_SETUP.md`。
 
-本轮完成 Observation Memory 实际多层特征融合及 Geometry EMA 两个交叉通道池化的 Softmax→加权收缩 JVP 修复。将 EC-231–237 已有宽整数行矩、风险筛选及联合消息方向归约抽取为 `rgformer/_softmax_contraction.py` 的共享数值模块，保留 GC/CGC 原入口及调用；ObservationMemory 传入真实 masked logits、存储概率、插值/精确源特征及 level mask，GeometryEMA 保留两组实际 masked_mean logits 后分别对两个交叉点积执行联合恢复。旧独立概率方向舍入使 Observation Memory 的两个通道方向错误为零，新结果为 [-2**-26,+2**-26]；真实双组 Geometry EMA 的两种独立池化方向经实际门控放大，旧输出方向 [-.25,-.25] 分别恢复为 [-.5,0] 与 [0,-.5]。CPU FP32/BF16、缺失层/单支撑、padding/全空样本、实际参数和特征方向、共享/独立组参数及原训练 VJP 通过。新增2项及22项直接相关历史回归共24项通过；模型结构、参数、配置、原概率、primal/VJP、权重 schema 与依赖不变。目标实机与历史待验集中登记，见 CONSTRUCTION_REPORT.md 与 DEFERRED_VALIDATION.md。
+本轮接续 EC-238 明确保留的 Geometry EMA 两个交叉点积分别舍入再相加缺口。复用共享 `_softmax_contraction.py` 的整数行矩与消息银行，新增双收缩方向联合恢复，对相消、局部非有限及最终范围边界且双侧活跃的有限源 token 一次 FP32 舍入。真实双组 Geometry EMA 的旧目标方向 [0,0] 恢复为 [-.5,+.5]，独立算例恢复 ±2**-26 残差、两个局部 Inf 的有限 ±1 和最小次正规单位。最终直接相关16项 CPU 功能全部通过（新增2项及14项历史回归）。原网络公式、参数、概率、primal/VJP、正式配置、权重 schema 与依赖不变。
+
+历史 EC-238（保留）：本轮完成 Observation Memory 实际多层特征融合及 Geometry EMA 两个交叉通道池化的 Softmax→加权收缩 JVP 修复。将 EC-231–237 已有宽整数行矩、风险筛选及联合消息方向归约抽取为 `rgformer/_softmax_contraction.py` 的共享数值模块，保留 GC/CGC 原入口及调用；ObservationMemory 传入真实 masked logits、存储概率、插值/精确源特征及 level mask，GeometryEMA 保留两组实际 masked_mean logits 后分别对两个交叉点积执行联合恢复。旧独立概率方向舍入使 Observation Memory 的两个通道方向错误为零，新结果为 [-2**-26,+2**-26]；真实双组 Geometry EMA 的两种独立池化方向经实际门控放大，旧输出方向 [-.25,-.25] 分别恢复为 [-.5,0] 与 [0,-.5]。CPU FP32/BF16、缺失层/单支撑、padding/全空样本、实际参数和特征方向、共享/独立组参数及原训练 VJP 通过。新增2项及22项直接相关历史回归共24项通过；模型结构、参数、配置、原概率、primal/VJP、权重 schema 与依赖不变。目标实机与历史待验集中登记，见 CONSTRUCTION_REPORT.md 与 DEFERRED_VALIDATION.md。
 
 历史 EC-237（保留）：本轮完成 GC/CGC 实际多尺度门控的 Softmax→消息融合 JVP 修复。两尺度 p=[.5,.5]、门控方向 [1,2**-25]、消息 [1,-1]、直接消息方向 [-.5,-.5] 时，旧融合方向为 0，新版按存储因子联合归约恢复 -2**-26；门控方向下溢为零而消息放大、次正规舍入及真实上溢边界同时覆盖。真实双组双尺度 CGC、GC 含 EPS 的规范化消息及可选均值分支，在 CPU FP32/BF16、query chunk 1/3 和 GC padding/全空行下通过。新增2项功能专项与15项直接相关回归共17项通过；原概率、primal/VJP、模型结构、参数、正式配置、依赖保持。实机与历史待验继续集中登记，见 CONSTRUCTION_REPORT.md 与 DEFERRED_VALIDATION.md。
 

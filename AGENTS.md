@@ -2,9 +2,11 @@
 
 ## 任务
 
-当前工程基线为 v4.1.238 / EC-238，完整功能链路已实施，现从该基线接续后续施工，不从零重建 RGFormer。保留现有实际成果，按照正式规范定位与修复尚存的真实缺陷，补齐必要验证及工程可靠性；不另行设计点云分割、补全、固定查询检测器或简化网络。用户独立准备真实数据，工程与数据按 DATA_SPEC 对接。
+当前工程基线为 v4.1.239 / EC-239，完整功能链路已实施，现从该基线接续后续施工，不从零重建 RGFormer。保留现有实际成果，按照正式规范定位与修复尚存的真实缺陷，补齐必要验证及工程可靠性；不另行设计点云分割、补全、固定查询检测器或简化网络。用户独立准备真实数据，工程与数据按 DATA_SPEC 对接。
 
-本轮完成 Observation Memory 实际多层特征融合及 Geometry EMA 两个交叉通道池化的 Softmax→加权收缩 JVP 修复。将 EC-231–237 已有宽整数行矩、风险筛选及联合消息方向归约抽取为 `rgformer/_softmax_contraction.py` 的共享数值模块，保留 GC/CGC 原入口及调用；ObservationMemory 传入真实 masked logits、存储概率、插值/精确源特征及 level mask，GeometryEMA 保留两组实际 masked_mean logits 后分别对两个交叉点积执行联合恢复。旧独立概率方向舍入使 Observation Memory 的两个通道方向错误为零，新结果为 [-2**-26,+2**-26]；真实双组 Geometry EMA 的两种独立池化方向经实际门控放大，旧输出方向 [-.25,-.25] 分别恢复为 [-.5,0] 与 [0,-.5]。CPU FP32/BF16、缺失层/单支撑、padding/全空样本、实际参数和特征方向、共享/独立组参数及原训练 VJP 通过。新增2项及22项直接相关历史回归共24项通过；模型结构、参数、配置、原概率、primal/VJP、权重 schema 与依赖不变。目标实机与历史待验集中登记，见 CONSTRUCTION_REPORT.md 与 DEFERRED_VALIDATION.md。
+本轮接续 EC-238 明确保留的 Geometry EMA 两个交叉点积分别舍入再相加缺口。复用共享 `_softmax_contraction.py` 的整数行矩与消息银行，新增双收缩方向联合恢复，对相消、局部非有限及最终范围边界且双侧活跃的有限源 token 一次 FP32 舍入。真实双组 Geometry EMA 的旧目标方向 [0,0] 恢复为 [-.5,+.5]，独立算例恢复 ±2**-26 残差、两个局部 Inf 的有限 ±1 和最小次正规单位。最终直接相关16项 CPU 功能全部通过（新增2项及14项历史回归）。原网络公式、参数、概率、primal/VJP、正式配置、权重 schema 与依赖不变。
+
+历史 EC-238（保留）：本轮完成 Observation Memory 实际多层特征融合及 Geometry EMA 两个交叉通道池化的 Softmax→加权收缩 JVP 修复。将 EC-231–237 已有宽整数行矩、风险筛选及联合消息方向归约抽取为 `rgformer/_softmax_contraction.py` 的共享数值模块，保留 GC/CGC 原入口及调用；ObservationMemory 传入真实 masked logits、存储概率、插值/精确源特征及 level mask，GeometryEMA 保留两组实际 masked_mean logits 后分别对两个交叉点积执行联合恢复。旧独立概率方向舍入使 Observation Memory 的两个通道方向错误为零，新结果为 [-2**-26,+2**-26]；真实双组 Geometry EMA 的两种独立池化方向经实际门控放大，旧输出方向 [-.25,-.25] 分别恢复为 [-.5,0] 与 [0,-.5]。CPU FP32/BF16、缺失层/单支撑、padding/全空样本、实际参数和特征方向、共享/独立组参数及原训练 VJP 通过。新增2项及22项直接相关历史回归共24项通过；模型结构、参数、配置、原概率、primal/VJP、权重 schema 与依赖不变。目标实机与历史待验集中登记，见 CONSTRUCTION_REPORT.md 与 DEFERRED_VALIDATION.md。
 
 历史 EC-237（保留）：本轮完成 GC/CGC 实际多尺度门控的 Softmax→消息融合 JVP 修复。两尺度 p=[.5,.5]、门控方向 [1,2**-25]、消息 [1,-1]、直接消息方向 [-.5,-.5] 时，旧融合方向为 0，新版按存储因子联合归约恢复 -2**-26；门控方向下溢为零而消息放大、次正规舍入及真实上溢边界同时覆盖。真实双组双尺度 CGC、GC 含 EPS 的规范化消息及可选均值分支，在 CPU FP32/BF16、query chunk 1/3 和 GC padding/全空行下通过。新增2项功能专项与15项直接相关回归共17项通过；原概率、primal/VJP、模型结构、参数、正式配置、依赖保持。实机与历史待验继续集中登记，见 CONSTRUCTION_REPORT.md 与 DEFERRED_VALIDATION.md。
 

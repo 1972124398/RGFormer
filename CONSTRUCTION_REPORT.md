@@ -1,4 +1,38 @@
-# RGFormer 施工证据 · v4.1.238 / EC-238
+# RGFormer 施工证据 · v4.1.239 / EC-239
+
+## EC-239 · Geometry EMA 双交叉池化得分方向联合恢复
+
+**状态：** 正式生产源码整改完成；直接相关 CPU 功能通过，目标实机待验。输入 v4.1.238 / Git `b4a89908bc4814b79bb705236731ad153ecae0c4`；输入 ZIP SHA256 `17f61d4402cf43e2b4c36324e84c4a1500c64605433bbb0d5738af1e6c3b5fae`。
+
+### 缺陷与生产实现
+
+依据 DESIGN §3.3、§8.3，接续 EC-238 已登记的跨两个交叉点积方向舍入边界。原两个独立局部方向即使分别正确舍入，相加仍可能吞掉真实残差，或由反号 Inf 产生 NaN。
+
+- `rgformer/_softmax_contraction.py`：从原 `_WideSoftmaxMessageDirectionValues` 提取 `_channel_bank`，不改变 CGC/GC 或单直接收缩算法；该方法返回未舍入的 44-limb signed radix-2**30 银行（单位 2**-745）。新增 `_JointSoftmaxContractionDirectionValues`，对两个独立存储概率银行分别计算质量 M、方向矩 D 和通道银行，再在同一整数单位相加、carry、一次 RN-even FP32 舍入；保留独立键轴和逐通道有限性隔离，原解析 tangent 图通过选值 Function 接回。
+- `joint_softmax_contraction_sum` 先执行原两个 `softmax_weighted_sum`，保持 primal、VJP 及无 dual 路径。仅在两个真实方向存在且输出近抵消、绝对范围边界或局部非有限时读取原 logits/概率/消息及方向；缺失 logit 方向视作零，单概率支撑的直接消息方向仍可参与。要求双侧源有限且活跃，按调用方 token mask 排除无效 token。其余保留原方向，不引入 FP64 设备算术或新持久状态。
+- `rgformer/geometry_ema.py`：真实 a_pool·z 与 z_pool·a 接入新联合得分入口，原 masked_mean、两个 softmax、得分 primal、gate scale/bias、Sigmoid、双支路融合及最终输出投影保持。Observation 与 GC/CGC 调用不改。
+- 真实反事实：两键 p=q=[.5,.5]、两分支均值方向分别 [1,2**-25] 与 [1,0]，目标 token 的直接方向为零，z=[1,-1]、a=[-1,1]，两个独立方向为 .5-2**-26 与 -.5，EC-238 分别舍入后和为0，联合值为 -2**-26。实际 gate_scale=2**26、score=0，dgate=-.25，目标输出由 [0,0] 恢复为 [-.5,+.5]。反号超范围局部方向例及次正规直接项另以独立 Fraction 位参考覆盖。历史 EC-238 反事实测试明确绕过完整新边界，保留原失败断言和所有功能断言。
+
+### 实际功能证据
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，OMP/MKL/OpenBLAS 线程2，CUDA 不可用。新增2项实际功能专项首次同次运行通过（1.153秒）；首次组合回归16项通过（9.405秒）；随后加强独立概率质量和直接方向算例，最终源码同次运行新增2项及14项直接相关历史回归，共16项（9.692秒），全部通过、0失败、0错误、0跳过，退出码0。独立 Fraction/RN-even FP32 位参考覆盖正常半 ULP 残差、局部反号 Inf 到有限 ±1、两个半最小次正规直接方向到一个最小次正规单位、真正最终 Inf、非单位且不同的存储概率质量、普通强方向、单概率与双概率直接项、真实非有限行/通道隔离、非连续布局、双组和17通道跨块、带图/no_grad、原 primal/VJP。真实两组 Geometry EMA 使用合法零几何卷积深度、实际 pointwise 线性权重/偏置及 geometry 输入的同时 dual，共享与独立组、CPU FP32/BF16、交错目标 token、NaN padding 与全空样本、原训练 VJP 和绕过本轮联合边界的 EC-238 反事实均通过。既有 Geometry EMA 全类、Observation EC-238、GC/CGC EC-233/235/236/237、EC-228 真实两板三步样本回归通过。解释器启动的无关 spreadsheet runtime warmup 警告及 Torch JIT 弃用警告不影响 unittest 最终退出码。
+
+执行命令（最终同次 unittest 运行）：
+
+```text
+python -m unittest -v tests.geometry_convolution.TestConvolutions.test_joint_softmax_contraction_sum_exact_direction tests.observation_encoder.TestGeometryEMA tests.dual_memory.TestObservationMemory.test_softmax_contraction_real_observation_memory tests.geometry_convolution.TestConvolutions.test_scale_gate_direction_exact_message_fusion tests.geometry_convolution.TestConvolutions.test_scale_gate_direction_real_gc_cgc tests.geometry_convolution.TestConvolutions.test_cgc_wide_weight_direction_exact_message_sum tests.geometry_convolution.TestConvolutions.test_cgc_normal_weight_direction_exact_message_cancellation tests.geometry_convolution.TestConvolutions.test_cgc_normal_weight_direction_message_range_boundaries tests.set_supervision.TestRealSampleSupervision.test_checkpoint_forward_ad_real_sample
+```
+
+### 边界与累计待验
+
+本轮自主选择 DESIGN §3.3 两个交叉池化方向的联合恢复。仅对双侧实际方向均存在、有限源且在非零概率支撑上具有活跃竞争或直接消息方向的输出通道，按最终方向近抵消 2**-18、首个正常 binade、最大有限值以下64 ULP 及局部非有限选取候选；这些是风险候选，不是全域误差界。每个概率银行保留各自实际质量，不假定为1。真实非有限有效源、未选强方向及无效 token 沿用原路径；真实最终 Inf 不有限化。不恢复上游 masked_mean、GC/CGC、pointwise MLP、BF16/FTZ 已丢失位，不改变原两个 primal 得分的 FP32 相加，也不扩展到后续 scale/bias、Sigmoid、互补门控及输出投影的跨算子联合方向；不承诺极端 mixed/high-order AD、torch.func/vmap、嵌套 level 或整网全域正确舍入。联合候选会额外读取两银行因子、计算两套行矩与同单位整数银行，可能引入 GPU 同步及候选临时量；既有64行/16通道/2048 lane 分块不等于全局显存上限，不宣称加速。目标 Windows/Python3.11/CUDA FP32/BF16、FTZ、整数散加/进位、候选比例、正式默认容量及长序列资源、真实工业数据学习、正常 EOS、真实 TensorBoard、第三方 PLY、完整 P5 及未重跑全量 test_core/CLI/监督模块集中待验。EC-01 至 EC-238 全部有效历史待验及 P0–P5 原状态保留，不要求用户逐轮分散验证。
+
+最终统一验证入口：
+
+- `tests.geometry_convolution.TestConvolutions.test_joint_softmax_contraction_sum_exact_direction`
+- `tests.observation_encoder.TestGeometryEMA.test_joint_cross_pool_score_real_geometry_ema`
+
+原技术、数据、整体施工规范、正式/诊断配置、依赖、人工样例及输入包已有 Git 历史保持。
 
 ## EC-238 · Observation Memory 与 Geometry EMA Softmax 收缩方向联合恢复
 

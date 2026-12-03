@@ -2143,8 +2143,9 @@ class TestGeometryEMA(unittest.TestCase):
                                 args = (ad.make_dual(x, dx), mask, None)
                                 primal, actual = ad.unpack_dual(functional_call(
                                     module, replacements, args, kw))
-                                with patch("rgformer.geometry_ema.softmax_weighted_sum",
-                                           side_effect=lambda g, p, m: fp32_weighted_sum(p, m)):
+                                with patch("rgformer.geometry_ema.joint_softmax_contraction_sum",
+                                           side_effect=lambda ga, pa, ma, gb, pb, mb, **_:
+                                               fp32_weighted_sum(pa, ma) + fp32_weighted_sum(pb, mb)):
                                     old = ad.unpack_dual(functional_call(
                                         module, replacements, args, kw)).tangent
                                 with torch.no_grad():
@@ -2174,6 +2175,84 @@ class TestGeometryEMA(unittest.TestCase):
                                     self.assertTrue(torch.isfinite(a).all())
                                     torch.testing.assert_close(a, b_grad, rtol=0., atol=0.)
                             self.assertTrue((got[0][~mask] == 0).all())
+
+    def test_joint_cross_pool_score_real_geometry_ema(self):
+        """EC-239: two real cross-pool directions cancel after independent rounding."""
+        from torch.autograd import forward_ad as ad
+        from torch.func import functional_call
+        from rgformer._softmax_contraction import softmax_weighted_sum
+
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            modes = [False] + ([True] if device == "cpu" or torch.cuda.is_bf16_supported() else [])
+            for shared in (False, True):
+                module = self._zero_depth_ema(4, 2, shared, 2.**26,
+                                              torch.zeros(2)).to(device).eval()
+                with torch.no_grad():
+                    for layer in module.pointwise:
+                        layer.last.weight.copy_(-torch.eye(2, device=device))
+                x = torch.full((2, 3, 4), float("nan"), device=device)
+                dx = torch.full_like(x, float("nan"))
+                mask = torch.tensor([[True, True, False], [False, False, False]], device=device)
+                x[0, :2] = torch.tensor([[1., -1., -1., 1.],
+                                          [-1., 1., 1., -1.]], device=device)
+                dx[0, :2] = torch.tensor([[0., 0., 2., 0.],
+                                           [2., 0., 0., 0.]], device=device)
+                x.requires_grad_()
+                params = dict(module.named_parameters())
+                param_dirs = {}
+                # At each selected token x=[1,-1], dx=0, da=0.
+                # The other token has dx=[2,0], da=[2,2^-24].
+                # Thus mean da=[1,2^-25], mean dz=[1,0].
+                bias = torch.tensor([2., 2.**-25], device=device)
+                for layer in module.pointwise:
+                    bk = next(k for k, p in params.items() if p is layer.last.bias)
+                    wk = next(k for k, p in params.items() if p is layer.last.weight)
+                    param_dirs[bk] = bias
+                    param_dirs[wk] = torch.stack((-bias, torch.zeros_like(bias)), dim=-1)
+                kw = {"message_chunk": 1}
+                for amp in modes:
+                    with self.subTest(device=device, bf16=amp, shared=shared), \
+                            torch.autocast(device, dtype=torch.bfloat16, enabled=amp,
+                                           cache_enabled=False):
+                        plain = module(x, mask, None, **kw)
+                        with ad.dual_level():
+                            replacements = {k: ad.make_dual(params[k], d)
+                                            for k, d in param_dirs.items()}
+                            args = (ad.make_dual(x, dx), mask, None)
+                            primal, actual = ad.unpack_dual(functional_call(
+                                module, replacements, args, kw))
+                            # Bypass only the new joint boundary, retaining
+                            # EC-238 recovery for each individual contraction.
+                            with patch("rgformer.geometry_ema.joint_softmax_contraction_sum",
+                                       side_effect=lambda ga, pa, ma, gb, pb, mb, **_:
+                                           softmax_weighted_sum(ga, pa, ma)
+                                           + softmax_weighted_sum(gb, pb, mb)):
+                                old = ad.unpack_dual(functional_call(
+                                    module, replacements, args, kw)).tangent
+                            with torch.no_grad():
+                                nograd = ad.unpack_dual(functional_call(
+                                    module, replacements, args, kw)).tangent
+                            # dscore=(.5-2^-26)-.5=-2^-26. After
+                            # scale and sigmoid dgate=-.25; dz-da=0
+                            # at the target, but z-a=[2,-2].
+                            expected = torch.tensor([-.5, .5], dtype=actual.dtype, device=device)
+                            for at in ((0, 0, slice(0, 2)), (0, 1, slice(2, 4))):
+                                torch.testing.assert_close(actual[at], expected, rtol=0, atol=0)
+                                torch.testing.assert_close(old[at], torch.zeros_like(expected),
+                                                           rtol=0, atol=0)
+                            torch.testing.assert_close(actual, nograd, rtol=0, atol=0)
+                            torch.testing.assert_close(primal, plain, rtol=0, atol=0)
+                            self.assertTrue(torch.isfinite(actual).all())
+                            self.assertTrue((actual[~mask] == 0).all())
+                        inputs = (x, *params.values())
+                        got = torch.autograd.grad(primal.float().sum(), inputs, allow_unused=True)
+                        want = torch.autograd.grad(plain.float().sum(), inputs, allow_unused=True)
+                        for a, b in zip(got, want):
+                            if b is None:
+                                self.assertIsNone(a)
+                            else:
+                                torch.testing.assert_close(a, b, rtol=0, atol=0)
+                        self.assertTrue((got[0][~mask] == 0).all())
 
     def test_tiny_channel_scores_retain_gate_scale_gradient(self):
         from torch.utils.checkpoint import checkpoint

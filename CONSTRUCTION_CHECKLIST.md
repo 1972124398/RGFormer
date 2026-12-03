@@ -656,3 +656,8 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项实�
 
 - [x] CPU 新增2项实际功能专项及22项直接相关回归全部通过（24项）；真实多层插值及缺失层 mask、Geometry EMA 两个交叉池化、共享/独立组、CPU FP32/BF16、原 primal/VJP 及无效行隔离已核对。
 - [ ] 目标 Windows/CUDA、FTZ、实际候选比例/整数工作区与全部累计待验按 DEFERRED_VALIDATION.md 集中执行；原 P0–P5 状态保持。
+
+### EC-239 · Geometry EMA 双交叉池化得分方向联合恢复
+
+- [x] CPU 新增2项真实功能专项及14项直接相关既有回归全部通过（16项）；双独立概率银行的半 ULP、局部 Inf、次正规及真实分组 Geometry EMA CPU FP32/BF16、原 primal/VJP 已核对。
+- [ ] 目标 Windows/CUDA、FTZ、实际候选比例及资源和全部累计待验按 DEFERRED_VALIDATION.md 统一执行；原 P0–P5 状态保持。

@@ -1733,3 +1733,16 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，OMP/MKL/OpenBLAS 线程2，CUDA 不
 - `tests.observation_encoder.TestGeometryEMA.test_softmax_contraction_real_geometry_ema`
 
 最终集中执行新增两个入口（CUDA 可用时进入设备分支，BF16 需设备支持）。结合 EC-237 位参考验证存储概率质量、正负次正规与 FTZ、非连续通道/输出 token 布局、缺失层与空样本隔离、单概率支撑、真实双组的两个交叉池化方向、实际原 primal/VJP；单独记录后续 score 相加、Sigmoid/互补门控和最终投影的舍入及真实候选比例。在正式容量测量 44-limb 工作区、设备同步、显存与吞吐，不修改正式配置规避问题。CPU 证据不能替代目标硬件、正式容量和真实学习验收。
+
+## EC-239 · Geometry EMA 双交叉池化得分方向联合恢复
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，OMP/MKL/OpenBLAS 线程2，CUDA 不可用。新增2项实际功能专项首次同次运行通过（1.153秒）；首次组合回归16项通过（9.405秒）；随后加强独立概率质量和直接方向算例，最终源码同次运行新增2项及14项直接相关历史回归，共16项（9.692秒），全部通过、0失败、0错误、0跳过，退出码0。独立 Fraction/RN-even FP32 位参考覆盖正常半 ULP 残差、局部反号 Inf 到有限 ±1、两个半最小次正规直接方向到一个最小次正规单位、真正最终 Inf、非单位且不同的存储概率质量、普通强方向、单概率与双概率直接项、真实非有限行/通道隔离、非连续布局、双组和17通道跨块、带图/no_grad、原 primal/VJP。真实两组 Geometry EMA 使用合法零几何卷积深度、实际 pointwise 线性权重/偏置及 geometry 输入的同时 dual，共享与独立组、CPU FP32/BF16、交错目标 token、NaN padding 与全空样本、原训练 VJP 和绕过本轮联合边界的 EC-238 反事实均通过。既有 Geometry EMA 全类、Observation EC-238、GC/CGC EC-233/235/236/237、EC-228 真实两板三步样本回归通过。解释器启动的无关 spreadsheet runtime warmup 警告及 Torch JIT 弃用警告不影响 unittest 最终退出码。
+
+本轮自主选择 DESIGN §3.3 两个交叉池化方向的联合恢复。仅对双侧实际方向均存在、有限源且在非零概率支撑上具有活跃竞争或直接消息方向的输出通道，按最终方向近抵消 2**-18、首个正常 binade、最大有限值以下64 ULP 及局部非有限选取候选；这些是风险候选，不是全域误差界。每个概率银行保留各自实际质量，不假定为1。真实非有限有效源、未选强方向及无效 token 沿用原路径；真实最终 Inf 不有限化。不恢复上游 masked_mean、GC/CGC、pointwise MLP、BF16/FTZ 已丢失位，不改变原两个 primal 得分的 FP32 相加，也不扩展到后续 scale/bias、Sigmoid、互补门控及输出投影的跨算子联合方向；不承诺极端 mixed/high-order AD、torch.func/vmap、嵌套 level 或整网全域正确舍入。联合候选会额外读取两银行因子、计算两套行矩与同单位整数银行，可能引入 GPU 同步及候选临时量；既有64行/16通道/2048 lane 分块不等于全局显存上限，不宣称加速。目标 Windows/Python3.11/CUDA FP32/BF16、FTZ、整数散加/进位、候选比例、正式默认容量及长序列资源、真实工业数据学习、正常 EOS、真实 TensorBoard、第三方 PLY、完整 P5 及未重跑全量 test_core/CLI/监督模块集中待验。EC-01 至 EC-238 全部有效历史待验及 P0–P5 原状态保留，不要求用户逐轮分散验证。
+
+最终统一验证入口：
+
+- `tests.geometry_convolution.TestConvolutions.test_joint_softmax_contraction_sum_exact_direction`
+- `tests.observation_encoder.TestGeometryEMA.test_joint_cross_pool_score_real_geometry_ema`
+
+目标设备重点核对两银行不同存储概率质量、真实局部 Inf/最终有限及真实最终 Inf、正常半 ULP、正负次正规和 FTZ、直接方向与竞争联合、单支撑及非有限隔离、组共享/独立、实际 gate_scale 和原训练 VJP。记录实际候选比例、两银行工作区、设备同步、正式容量及长序列吞吐/显存；区分后续 gate affine、Sigmoid、互补门控与输出投影舍入。CPU 证据不能替代目标硬件与真实数据学习验收。
