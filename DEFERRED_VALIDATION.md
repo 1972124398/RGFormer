@@ -1,10 +1,10 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.220 / EC-220。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.221 / EC-221。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-本轮新增 EC-220 角点稳定 JVP 与真实历史编码链路专项，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
+本轮新增 EC-221 平衡 EOS 稳定 JVP 与真实 N+1 样本监督链路专项，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -1498,3 +1498,19 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增3项功�
 - `tests.incremental_decoder.TestDecoderMath.test_history_corner_stable_forward_ad`
 
 现有专项为 CPU 可复现入口；目标设备复用相同的独立参考和角点顺序，将实际存储输入、方向、模型及参考比较放到目标设备（BF16 autocast 仅按目标支持启用），核查次正规/FTZ、实体角点中心/法向跨尺度抵消、整数回写、dual primal VJP 与实际学习历史编码，测量候选工作区及同步。不可将 CPU 入口通过等同 CUDA 验收。其余直接相关回归入口见 CONSTRUCTION_REPORT.md。全部历史有效待验保留。
+
+## EC-221 · 平衡 EOS 稳定 JVP 与真实 N+1 样本监督链路
+
+EC-221 自主选择 EC-220 明确保留的监督 forward AD 缺口中的 EOS 分支（DESIGN §5.4、§5.5、§6.1、§8.3）。基线 v4.1.220 对实际三项 FP32 EOS logits=[0,0,0]、方向=[1,1,-1]，普通权重1及极小权重5×2**-149，带反向图的局部 dual 均抛出 NotImplementedError；no_grad 原路径还将方向带入本应分离的 EOS metric。rgformer/losses.py 在 _reduce_balanced_eos 的真实 dual 入口解包 primal，以原完整数值恢复及 VJP 计算 value、metric 和 tiny_units，独立计算 λ/2·[Σ sigmoid(s_i)·ds_i/N − sigmoid(−s_N)·ds_N] 并重新附加方向。保留 Softplus 的 x>20 线性分支、x∈[8,20] 的 1−complement 和 x<−80 的指数工作单位；有限方向使用 36-limb radix-2**30、2**-832 单位的有符号产品银行，每块最多4096项，在 ADD 和 N×终止 EOS 共同分子中精确归约存储 FP32 方向×归一化 FP32 斜率因子；实际整数 ADD count、存储阶段权重的整数尾数与半权重共同处理，最终最近偶数舍入，避免单项、均值、stage 或跨组提前溢出/下溢/抵消。原解析 Softplus 方向图通过 _RecoveredForwardValue 保留普通 mixed AD；真实非有限因子保留普通传播。_combine_sample_loss 在已有 tiny_units 的补偿分支中分离 primal 元数据并保留两项已计算的切向之和。普通非 dual 损失前向及原 _StageEOSVJP、D4/Hungarian/Plate、N+1 步、日志、模型参数、配置、权重 schema 与 checkpoint 反向语义不变，无新 FP64 生产算子、依赖、持久状态或板数上限。
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU线程2；新增3项功能专项首次全部通过（2.163秒），随后完整 tests.set_supervision 模块68项（67通过、1目标 CUDA BF16 跳过、0失败、0错误，46.048秒，退出码0）。覆盖非连续 FP32 logits/方向、CPU BF16 autocast、带图/no_grad、primal 与旧 value/metric 逐值一致、metric/tiny_units 不携带 dual、最小次正规及极小阶段权重、宽指数/跨组/4096项边界抵消、上侧 sigmoid 补数、极负尾乘积先溢出/下溢而最终可表示、真实最终 Inf、真实非有限方向、独立240位 Decimal 参考、普通 mixed AD 的独立 FP64 参考及原 primal VJP 逐值对照。实际两板 RGFormer 三步监督分别以 FP32 普通权重和 CPU BF16 autocast 极小权重验证最终 EOS bias 方向到真实样本 total loss，所有三步 logits 保留方向，几何历史无 EOS 方向，原 EOS 及 center head 反向仍连通。完整监督回归含既有真实 FP32/BF16 checkpoint、匹配、D4、厚度、阶段及总损失、N+1 语义。CUDA 不可用；解释器启动时无关 spreadsheet runtime warmup 警告及 Torch JIT 弃用警告未影响测试退出码。
+
+本轮自主范围为公开 balanced_eos_bce、阶段 EOS 归约和实际 RGFormer EOS-only 最终 FP32 affine bias 方向，仅用不启用 checkpoint 的完整小容量 N+1 样本链路；Plate 其余自定义监督算子的 forward AD、任意整网/坐标采样方向、torch.func.jvp、vmap、非重入 checkpoint 的 forward AD 与极端 mixed/high-order AD 仍未验收。斜率来自 FP32 sigmoid 或上侧补数及 x/8 指数尾部近似，整数归约对这些存储近似因子及实际整数 N 和存储 λ 执行精确产品/归约/一次末端舍入，不是所有真实超越函数值的全域正确舍入；−400 以下尾项自主截为零（有限 FP32 方向和阶段权重下单项幅度低于2**-321），不保证任意精确中点的最终方向符号/末位。真实非有限或不可表示的最终方向不有限化，不恢复上游 BF16/FTZ 已丢失位。ordinary live 解析图承担普通 mixed AD；不保证极端范围混合导数的正确舍入。最终 Plate+EOS 仅保留已计算切向之和，不新修复两分支切向各自舍入或跨分支范围问题。新 EOS dual 路径为每样本 O(N) 工作及有界归约块，整数核次数、目标设备 int64 scatter/carry/除法、FTZ 和吞吐未实测，不声称加速；普通无 dual 路径增加 unpack_dual 查询。目标 Windows/Python3.11/CUDA FP32/BF16、真实 TensorBoard、第三方 PLY、正式容量长序列、全量 test_core/CLI、真实数据学习及正常 EOS、完整 P5 统一待验，EC-01 至 EC-220 所有历史有效待验（含 EC-200 未完成扩展28项）保留。后续若存在真实施工价值，优先定位 Plate 监督 custom Function 及相关数值补偿的实际方向缺陷；不以轮数替代功能。
+
+目标设备专项入口（最终集中验证）：
+
+- `tests.set_supervision.TestPlateSetMath.test_balanced_eos_stable_forward_ad`
+- `tests.set_supervision.TestPlateSetMath.test_balanced_eos_forward_ad_preserves_reverse_and_mixed_graph`
+- `tests.set_supervision.TestRealSampleSupervision.test_real_eos_forward_ad_reaches_sample_objective`
+
+目标设备复用相同独立参考，实际将 primal、direction、loss 和真实模型放在 CUDA；核查非连续、次正规/FTZ、跨4096项块与 ADD/EOS 的宽指数抵消、极小阶段系数、正侧补数/负侧指数及实际整数 scatter/carry/除法、原 VJP 和真实 FP32 EOS head 在 BF16 autocast 中的方向。测量正式长序列 JVP 资源与耗时，检查 no-dual 常规训练行为；CPU 专项不是目标验收。保留历史有效待验，不要求用户逐轮分散验证。

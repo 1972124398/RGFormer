@@ -2514,6 +2514,130 @@ class TestPlateSetMath(unittest.TestCase):
             self.assertFalse(torch.isfinite(metric))
             self.assertFalse(torch.isfinite(value))
 
+    def test_balanced_eos_stable_forward_ad(self):
+        """EC-221: signed ADD/EOS directions before the stage/count rounding."""
+        from decimal import Decimal, localcontext
+        from torch.autograd import forward_ad as ad
+        from rgformer.losses import _reduce_balanced_eos, _combine_sample_loss, _LossReduction
+
+        u = 2.**-149
+        top = torch.finfo(torch.float32).max
+
+        def reference(x, d, weight):
+            # Independent high-precision formula using actual stored inputs.
+            with localcontext() as ctx:
+                ctx.prec = 240
+                xs = [Decimal.from_float(v) for v in x.tolist()]
+                ds = [Decimal.from_float(v) for v in d.tolist()]
+                xs[-1], ds[-1] = -xs[-1], -ds[-1]
+                slopes = [Decimal(1) if a > 20 else
+                          (Decimal(0) if a < -1000 else
+                           Decimal(1) / (Decimal(1) + (-a).exp()))
+                          for a in xs]
+                products = [a*b for a, b in zip(slopes, ds)]
+                w = Decimal.from_float(x.new_tensor(weight).item())
+                result = w / 2 * (sum(products[:-1]) / (len(xs)-1) + products[-1])
+                return x.new_tensor(float(result))
+
+        cases = [
+            ([-2., .2, 9., 1.4], [3., -.7, .1, 2.], .23),
+            ([30., -30.], [u, -u], 1.),
+            ([0., 0., 0.], [2., 2., -2.], 5*u),
+            ([0., 0., 0.], [1., 1., -1.], 3*u),
+            ([30., 30., 30., -30.], [2.**100, 1., -2.**100, 0.], 1.),
+            ([30., 30., 30., -30.], [top, top, top, top], 2.**100),
+            ([30., 30., -30.], [top, top, -top], 1.),
+            ([30., -30.], [top, -top], 2.),
+            ([20., -21.], [2.**100, 2.**100], 1.),
+            ([-180., 180.], [2.**120, -2.**120], 2.**120),
+            ([-250., 250.], [2.**120, -2.**120], 2.**120),
+            ([-250., 250.], [-2.**120, 2.**120], 2.**120),
+            ([-400., 400.], [top, -top], top),
+        ]
+        for xs, ds, weight in cases:
+            # Noncontiguous stored FP32 primal and direction.
+            x = torch.tensor([xs, xs]).T[:, 0].clone().requires_grad_()
+            d = torch.stack((torch.tensor(ds), torch.zeros(len(ds))), -1)[:, 0]
+            # Ensure the tested primal itself has a genuine strided layout.
+            x = torch.stack((x, x), -1)[:, 0]
+            self.assertFalse(x.is_contiguous())
+            self.assertFalse(d.is_contiguous())
+            expected = reference(x.detach(), d, weight)
+            metric0, value0 = _balanced_eos_values(x, weight)
+            for enabled in (True, False):
+                with self.subTest(xs=xs, weight=weight, reverse=enabled):
+                    with torch.set_grad_enabled(enabled), ad.dual_level():
+                        dual = ad.make_dual(x, d)
+                        with torch.autocast("cpu", dtype=torch.bfloat16):
+                            result = _reduce_balanced_eos(
+                                dual, weight, collect_total_units=True)
+                        primal, direction = ad.unpack_dual(result.value)
+                        torch.testing.assert_close(primal, value0, atol=0., rtol=0.)
+                        torch.testing.assert_close(result.metric, metric0, atol=0., rtol=0.)
+                        self.assertIsNone(ad.unpack_dual(result.metric).tangent)
+                        self.assertIsNone(ad.unpack_dual(result.tiny_units).tangent)
+                        torch.testing.assert_close(direction, expected, atol=0., rtol=9e-6)
+                        # The compensated final sample sum must keep the
+                        # EOS direction while its tiny-unit metadata stays primal.
+                        z = x.new_zeros(())
+                        plate = _LossReduction(z, z, z)
+                        total = _combine_sample_loss(plate, result)
+                        torch.testing.assert_close(ad.unpack_dual(total).tangent,
+                                                   direction, atol=0., rtol=0.)
+                        if weight == 1.:
+                            public = balanced_eos_bce(list(dual.unbind()))
+                            torch.testing.assert_close(ad.unpack_dual(public).tangent,
+                                                       direction, atol=0., rtol=0.)
+
+        # Across the actual block boundary and between the ADD and EOS
+        # groups: never round a large ADD sum before the terminal action.
+        x = torch.full((4098,), 30.)
+        x[-1] = -30.
+        d = torch.zeros_like(x)
+        d[0], d[1], d[4096] = 2.**100, 1., -2.**100
+        with ad.dual_level():
+            actual = balanced_eos_bce(list(ad.make_dual(x, d).unbind()))
+            torch.testing.assert_close(ad.unpack_dual(actual).tangent,
+                x.new_tensor(.5/4097), atol=0., rtol=0.)
+        with ad.dual_level():
+            x = torch.tensor([30., 30., -30.])
+            d = torch.tensor([2.**100, 2.**100, 2.**100])
+            actual = _balanced_eos_values(ad.make_dual(x, d), 1.)[1]
+            self.assertEqual(ad.unpack_dual(actual).tangent.item(), 0.)
+
+        # Genuine nonfinite directions are not made finite by recovery.
+        with ad.dual_level():
+            x = torch.tensor([0., 0.])
+            d = torch.tensor([float("inf"), float("inf")])
+            actual = _balanced_eos_values(ad.make_dual(x, d), 1.)[1]
+            self.assertTrue(torch.isnan(ad.unpack_dual(actual).tangent))
+
+    def test_balanced_eos_forward_ad_preserves_reverse_and_mixed_graph(self):
+        """The new numerical JVP leaves the original training VJP live."""
+        from torch.autograd import forward_ad as ad
+
+        for weight in (.23, 5*2.**-149):
+            x = torch.tensor([-2., .2, 9., 1.4], requires_grad=True)
+            d = torch.tensor([3., -.7, .1, 2.], requires_grad=True)
+            old = _balanced_eos_values(x, weight)[1]
+            old_grad, = torch.autograd.grad(old, x)
+            with ad.dual_level():
+                value = _balanced_eos_values(ad.make_dual(x, d), weight)[1]
+                primal, direction = ad.unpack_dual(value)
+                primal_grad, = torch.autograd.grad(primal, x, retain_graph=True)
+                torch.testing.assert_close(primal_grad, old_grad, rtol=0., atol=0.)
+                if weight == .23:
+                    actual_x, actual_d = torch.autograd.grad(direction, (x, d))
+                    xx = x.detach().double().requires_grad_()
+                    dd = d.detach().double().requires_grad_()
+                    expected = float(x.new_tensor(weight)) * .5 * (
+                        (xx[:-1].sigmoid() * dd[:-1]).mean()
+                        - (-xx[-1]).sigmoid() * dd[-1])
+                    want_x, want_d = torch.autograd.grad(expected, (xx, dd))
+                    torch.testing.assert_close(actual_x, want_x.float(), rtol=3e-5, atol=1e-10)
+                    torch.testing.assert_close(actual_d, want_d.float(), rtol=3e-6, atol=1e-9)
+
+
     def test_balanced_eos_stage_vjp_preserves_subnormal_group_coefficients(self):
         from rgformer.components import fp32_softplus
         from torch.utils.checkpoint import checkpoint
@@ -3657,6 +3781,76 @@ class TestRealSampleSupervision(unittest.TestCase):
                     self.assertTrue(torch.isfinite(seen[1].grad).all())
                 finally:
                     handle.remove()
+
+    def test_real_eos_forward_ad_reaches_sample_objective(self):
+        """EC-221: an actual EOS-only parameter direction through N+1 steps."""
+        from torch.autograd import forward_ad as ad
+
+        cfg = load_training_config(ROOT / "configs/smoke.yaml")
+        seed = derive_seed(cfg["train"]["seed"], "space_sampling")
+        with SnapshotIndex(cfg["data"]["database"]) as index:
+            h0 = index.metadata.thickness_scale(cfg["geometry"]["size_floor_normalized"])
+            sample = PlateDataset(index, cfg["data"]["num_points"],
+                cfg["data"]["sampling"]["grid_resolution"], seed)[1]
+        points, mask = sample["points"][None], sample["point_mask"][None]
+        target = Plate.from_mapping(sample["target_plates"])
+        self.assertEqual(target.center.shape[0], 2)
+        for amp, weight in (("fp32", .23), ("bf16", 5*2.**-149)):
+            with self.subTest(amp=amp, weight=weight):
+                torch.manual_seed(142)
+                model = RGFormer(cfg["model"], cfg["geometry"]).train()
+                model.initialize_for_training(h0)
+                model.set_runtime(sampling_seed=seed,
+                    grid_resolution=cfg["data"]["sampling"]["grid_resolution"],
+                    compute=cfg["compute"],
+                    checkpoint=dict.fromkeys(("encoder", "structure", "decoder"), False))
+                last = model.prediction_heads.eos.last
+                with torch.no_grad():
+                    last.weight.zero_()
+                    last.bias.fill_(1.25)
+                original = last.bias
+                direction = torch.full_like(original, 8.)
+                effective = dict(LOSS, eos=weight)
+                seen = []
+
+                def capture(_module, _args, output):
+                    primal, tangent = ad.unpack_dual(output.eos_logits)
+                    self.assertEqual(primal.dtype, torch.float32)
+                    self.assertIsNotNone(tangent)
+                    torch.testing.assert_close(tangent, torch.full_like(tangent, 8.))
+                    # EOS is not fed back into the geometry history.
+                    self.assertIsNone(ad.unpack_dual(output.plate.center).tangent)
+                    seen.append((primal, tangent))
+
+                handle = model.prediction_heads.register_forward_hook(capture)
+                try:
+                    with ad.dual_level():
+                        # Temporarily substitute only the actual EOS bias
+                        # tensor, without altering its original parameter.
+                        last._parameters["bias"] = ad.make_dual(original, direction)
+                        try:
+                            result = sample_training_loss(model, points, mask, target,
+                                amp=amp, h0=h0, effective_loss=effective)
+                        finally:
+                            last._parameters["bias"] = original
+                        self.assertEqual(len(seen), 3)
+                        xs = torch.cat([a for a, _ in seen]).detach().double()
+                        ds = torch.cat([b for _, b in seen]).detach().double()
+                        expected = (float(original.new_tensor(weight)) * .5 *
+                            ((xs[:-1].sigmoid()*ds[:-1]).mean()
+                             - (-xs[-1]).sigmoid()*ds[-1])).float()
+                        primal, actual = ad.unpack_dual(result.loss)
+                        torch.testing.assert_close(actual, expected, rtol=4e-6, atol=0.)
+                        self.assertTrue(actual.ne(0.))
+                        self.assertIsNone(ad.unpack_dual(result.metrics["loss_eos"]).tangent)
+                        # Reverse path still reaches both production heads.
+                        primal.backward()
+                        self.assertIsNotNone(original.grad)
+                        self.assertTrue(torch.isfinite(original.grad).all())
+                        self.assertTrue(model.prediction_heads.center.last.weight.grad.ne(0.).any())
+                finally:
+                    handle.remove()
+
 
     def test_real_subnormal_eos_group_vjp_reaches_fp32_head(self):
         """Actual two ADDs and one EOS, including BF16 head checkpointing."""

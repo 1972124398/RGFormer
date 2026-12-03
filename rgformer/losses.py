@@ -15,8 +15,9 @@ import numpy as np
 from scipy.optimize import linear_sum_assignment
 import torch
 
-from .components import fp32_softplus
-from ._fp32_words import _exact_six_product_sum
+from .components import fp32_softplus, _softplus_jacobian_action
+from ._fp32_words import (_exact_six_product_sum, _carry_product_digits,
+                          _radix_magnitude, _round_fp32_radix)
 from .measurement import phase
 from .numeric_contract import require_fp32_scalar
 from .geometry import (D4_PERMUTATIONS, MIDPLANE_CORNER_SIGNS, Plate, midplane_corners,
@@ -1812,7 +1813,187 @@ def _balanced_eos_values(logits: torch.Tensor, weight: float = 1.0):
     return result.metric, result.value
 
 
+# EOS directions have an arbitrary ADD axis, unlike the fixed corner bank.
+# A separate signed accumulator retains normalized slope products until
+# after ADD/EOS balancing and the stage weight. Units of 2**-832 cover
+# even exp(-400) times the smallest stored direction, with 36 limbs
+# leaving headroom for an int64-sized count and the stage significand.
+_EOS_DIRECTION_UNIT = -832
+_EOS_DIRECTION_LIMBS = 36
+_EOS_DIRECTION_CHUNK = 4096
+
+
+def _accumulate_eos_direction(digits, direction, slope, exponent):
+    """Accumulate exact products of the *stored* factors times 2**exponent.
+
+    Slope is a bounded FP32 value (or a normalized tail mantissa). The
+    exponential itself is an FP32 approximation; only the subsequent
+    binary product and sum are exact. Inputs are finite, one-dimensional,
+    and already masked for inactive lanes.
+    """
+    def unpack(x):
+        bits = x.resolve_neg().contiguous().view(torch.int32).to(torch.int64)
+        exp = (bits >> 23) & 255
+        mantissa = ((bits & ((1 << 23) - 1))
+                    | ((exp != 0).to(torch.int64) << 23))
+        return mantissa, exp.clamp_min(1), bits < 0
+
+    a, ae, sa = unpack(direction)
+    b, be, sb = unpack(slope)
+    product = a * b
+    shift = ae + be - 300 + exponent - _EOS_DIRECTION_UNIT
+    # A zero term has no exponent; neutralize its index as well.
+    shift = torch.where(product != 0, shift, 0)
+    index, offset = shift // 30, shift % 30
+    mask = (1 << 30) - 1
+    lo = (product & mask) << offset
+    hi = (product >> 30) << offset
+    sign = torch.where(sa ^ sb, -1, 1)
+    digits.scatter_add_(1, torch.cat((index, index + 1, index + 2))[None],
+        torch.cat(((lo & mask) * sign,
+                   ((lo >> 30) | (hi & mask)) * sign,
+                   (hi >> 30) * sign))[None])
+
+
+def _eos_direction_group(digits, signed, direction):
+    """Accumulate signed sigmoid actions without rounding each physical term."""
+    for start in range(0, signed.numel(), _EOS_DIRECTION_CHUNK):
+        x = signed[start:start + _EOS_DIRECTION_CHUNK]
+        d = direction[start:start + _EOS_DIRECTION_CHUNK]
+        finite = torch.isfinite(x) & torch.isfinite(d)
+        x = torch.where(finite, x, 0.)
+        d = torch.where(finite, d, 0.)
+        # Preserve the nonlinear side of the native threshold. In its
+        # upper branch represent sigmoid as 1-complement, not as a rounded
+        # probability which may equal one and erase a signed residual.
+        upper = (x >= 8.) & (x <= 20.)
+        tail = (x < -80.) & (x >= -400.)
+        exp_x = torch.exp(torch.where(tail, x, 0.) * 0.125)
+        m, e = torch.frexp(exp_x)
+        m2 = m * m
+        m4 = m2 * m2
+        slope = torch.where(x > 20., 1., torch.sigmoid(x))
+        slope = torch.where(upper, 1., slope)
+        slope = torch.where(tail, m4 * m4, slope)
+        # For x < -400, even maximal finite direction and stage weight
+        # yield < 2**-321 before the group mean. The omitted tail is far
+        # below a representable quantum; this is not a transcendental
+        # correct-rounding claim at arbitrary exact midpoints.
+        slope = torch.where(x < -400., 0., slope)
+        exponent = torch.where(tail, e.to(torch.int64) * 8, 0)
+        _accumulate_eos_direction(digits, d, slope, exponent)
+        t = torch.exp(-torch.where(upper, x, 8.))
+        complement = torch.where(upper, -t / (1. + t), 0.)
+        _accumulate_eos_direction(digits, d, complement,
+                                  torch.zeros_like(exponent))
+        _carry_product_digits(digits)
+
+
+def _divide_eos_direction(magnitude, count):
+    """Exact unsigned radix division by the actual positive ADD count."""
+    remainder = torch.zeros_like(magnitude[:, 0])
+    quotient = torch.empty_like(magnitude)
+    # Normal tensor sizes allow a full radix digit per int64 dividend.
+    if count <= (1 << 33):
+        for i in range(magnitude.shape[-1] - 1, -1, -1):
+            dividend = (remainder << 30) | magnitude[:, i]
+            q = torch.div(dividend, count, rounding_mode="floor")
+            remainder = dividend - q * count
+            quotient[:, i] = q
+    else:
+        # No artificial plate-count cap: binary division for an axis so
+        # large that shifting the remainder by 30 could overflow int64.
+        # Subtract half the divisor before doubling on quotient-one lanes.
+        half, odd = divmod(count, 2)
+        for i in range(magnitude.shape[-1] - 1, -1, -1):
+            q = torch.zeros_like(remainder)
+            for bit in range(29, -1, -1):
+                incoming = (magnitude[:, i] >> bit) & 1
+                take = ((remainder > half)
+                        | ((remainder == half) & (incoming >= odd)))
+                reduced = torch.where(take, remainder - half - odd, remainder)
+                remainder = (reduced << 1) + incoming + take.to(torch.int64) * odd
+                q = (q << 1) | take.to(torch.int64)
+            quotient[:, i] = q
+    return quotient, remainder != 0
+
+
+@torch.no_grad()
+def _recover_balanced_eos_direction(signed, direction, weight):
+    """Balance and stage-scale the unrounded signed normalized product bank."""
+    count = signed.numel() - 1
+    bank = torch.zeros((2, _EOS_DIRECTION_LIMBS), dtype=torch.int64,
+                       device=signed.device)
+    _eos_direction_group(bank[:1], signed[:-1], direction[:-1])
+    _eos_direction_group(bank[1:], signed[-1:], direction[-1:])
+    terminal, negative = _radix_magnitude(bank[1:])
+    terminal = torch.where(negative[:, None], -terminal, terminal)
+    # Put the ADD sum and N times the terminal action in one numerator.
+    # Split the Python count into radix digits so every int64 multiply
+    # fits; this preserves cancellations across the two groups.
+    remaining, shift = count, 0
+    while remaining:
+        digit = remaining & ((1 << 30) - 1)
+        bank[:1, shift:].add_(terminal[:, :_EOS_DIRECTION_LIMBS-shift] * digit)
+        remaining >>= 30
+        shift += 1
+    numerator = bank[:1]
+    _carry_product_digits(numerator)
+    # Actual stored FP32 lambda/2, without an intermediate physical
+    # half or count coefficient. A 24-bit significand times a carried
+    # radix limb is within int64.
+    wm, we = math.frexp(float(np.float32(weight)))
+    numerator = numerator * int(wm * (1 << 24))
+    magnitude, negative = _radix_magnitude(numerator)
+    quotient, sticky = _divide_eos_direction(magnitude, count)
+    rounded = _round_fp32_radix(quotient, _EOS_DIRECTION_UNIT + we - 25,
+                                extra_sticky=sticky)
+    bits = rounded.view(torch.int32) | (negative.to(torch.int32) << 31)
+    return bits.view(torch.float32).reshape(())
+
+
+def _balanced_eos_direction(logits, tangent, weight):
+    """JVP of lambda/2 * (mean(softplus(ADD)) + softplus(-EOS)).
+
+    Use the existing live Softplus action for ordinary mixed derivatives.
+    The finite-value correction postpones physical rounding of signed
+    terms, ADD count, half coefficient and stage weight. True nonfinite
+    operands keep ordinary propagation; no finiteization or new objective.
+    """
+    with torch.autocast(device_type=logits.device.type, enabled=False):
+        signed = torch.cat((logits[:-1], -logits[-1:]))
+        direction = torch.cat((tangent[:-1], -tangent[-1:])).float()
+        action = _softplus_jacobian_action(signed, direction)
+        ordinary = (0.5 * action[:-1].mean() + 0.5 * action[-1]) * weight
+        if not math.isfinite(float(np.float32(weight))):
+            return ordinary
+        with torch.no_grad():
+            recovered = _recover_balanced_eos_direction(
+                signed.detach(), direction.detach(), weight)
+            finite = torch.isfinite(signed).all() & torch.isfinite(direction).all()
+            value = torch.where(finite, recovered, ordinary.detach())
+        if torch.is_grad_enabled() and ordinary.requires_grad:
+            return _RecoveredForwardValue.apply(ordinary, value)
+        return value
+
+
 def _reduce_balanced_eos(logits: torch.Tensor, weight: float = 1.0, *,
+                         collect_total_units=False):
+    # no_grad does NOT disable forward AD. Feed only the primal into the
+    # existing numerical recovery and VJP, including its joint tiny-stage
+    # custom Function; detached metrics and unit metadata stay non-dual.
+    primal, tangent = torch.autograd.forward_ad.unpack_dual(logits)
+    if tangent is None:
+        return _reduce_balanced_eos_primal(
+            logits, weight, collect_total_units=collect_total_units)
+    result = _reduce_balanced_eos_primal(
+        primal, weight, collect_total_units=collect_total_units)
+    direction = _balanced_eos_direction(primal, tangent, weight)
+    value = torch.autograd.forward_ad.make_dual(result.value, direction)
+    return _LossReduction(result.metric, value, result.tiny_units)
+
+
+def _reduce_balanced_eos_primal(logits: torch.Tensor, weight: float = 1.0, *,
                          collect_total_units=False):
     """Detached unweighted metric and live weighted balanced BCE.
 
@@ -1892,8 +2073,14 @@ def _combine_sample_loss(plate: _LossReduction, eos: _LossReduction) -> torch.Te
     live = plate.value + eos.value
     if plate.tiny_units is None or eos.tiny_units is None:
         return live
+    # Keep recovery metadata out of forward AD, just as it is out of the
+    # reverse graph. Preserve the incoming sum of the component tangents.
+    primal, tangent = torch.autograd.forward_ad.unpack_dual(live)
+    if tangent is not None:
+        live = primal
     with torch.no_grad():
-        work = plate.tiny_units + eos.tiny_units
+        work = (torch.autograd.forward_ad.unpack_dual(plate.tiny_units).primal
+                + torch.autograd.forward_ad.unpack_dual(eos.tiny_units).primal)
         active = (torch.isfinite(live) & (live >= 0.)
                   & (live < _CORNER_MEAN_REPAIR_BAND)
                   & torch.isfinite(work) & (work >= 0.))
@@ -1903,7 +2090,9 @@ def _combine_sample_loss(plate: _LossReduction, eos: _LossReduction) -> torch.Te
         restored = _restore_fp32_units(safe, exponent)
         value = torch.where(active, restored, live)
     if torch.is_grad_enabled() and live.requires_grad:
-        return _RecoveredForwardValue.apply(live, value)
+        value = _RecoveredForwardValue.apply(live, value)
+    if tangent is not None:
+        value = torch.autograd.forward_ad.make_dual(value, tangent)
     return value
 
 
