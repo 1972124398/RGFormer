@@ -1236,7 +1236,7 @@ def _cgc_softmax_weights(bias: torch.Tensor, squared_distance: torch.Tensor):
 
 
 class _CGCWideDistanceDirectionValues(torch.autograd.Function):
-    """Recover a finite-source squared-distance JVP beyond FP32 range.
+    """Recover selected finite-source squared-distance competition JVPs.
 
     For stored coordinates r, directions dr and learned bias direction b,
     the exact score direction is g = b - 2*sum(r*dr). Never materialize
@@ -1322,14 +1322,47 @@ class _CGCWideDistanceDirectionValues(torch.autograd.Function):
         return dordinary
 
 
+# Allow for rounding of three local coordinate products, their reduction
+# and the native directional score/softmax arithmetic. This is a risk
+# selector, not an error bound or a promise of full-domain rounding.
+_CGC_DISTANCE_DIRECTION_RISK = 2.0 ** -18
+
+
+def _cgc_distance_direction_risk(p, ordinary, r, dr):
+    """Find finite-distance rows with weak competition at local error scale.
+
+    A finite rounded 2*dot(r,dr) can erase a weak term *before* the
+    softmax removes a shared large direction. Test the original product
+    magnitudes on keys with stored nonzero probability, not the already
+    rounded distance derivative (which can itself be zero). A direction
+    at zero probability contributes nothing to the pairwise action.
+    Work in [B,Q,K,3] before broadcasting over independent groups.
+    """
+    supported = _stored_fp32_nonzero(p)
+    active = (_stored_fp32_nonzero(r) & _stored_fp32_nonzero(dr)).any(-1)
+    live = (active[:, None] & supported).any(-1)
+    # May overflow/underflow even for finite stored factors. Overflow
+    # is itself a candidate, and a stored nonzero product below the
+    # normal range is a candidate even when native arithmetic flushes it.
+    product_peak = (r.abs() * dr.abs()).amax(-1)
+    peak = product_peak[:, None].masked_fill(~supported, 0.).amax(-1, keepdim=True)
+    threshold = (peak * _CGC_DISTANCE_DIRECTION_RISK) * p
+    near = (supported & (ordinary.abs() <= threshold)).any(-1)
+    wide = (~torch.isfinite(peak) |
+            (peak < torch.finfo(torch.float32).tiny)).squeeze(-1)
+    return live & (near | wide | (~torch.isfinite(ordinary)).any(-1))
+
+
 def _cgc_geometry_softmax_weights(bias, squared_distance, relative):
     """Actual CGC boundary with access to live, pre-square geometry factors.
 
-    Keep the EC-230 probability/finite-direction path intact. Only if
-    a real squared-distance direction is nonfinite despite finite
-    pre-square coordinates and directions do we recover from those
-    original factors. The public squared norm still correctly exposes
-    a true local overflow; the downstream softmax need not inherit it.
+    Keep the EC-230 probability/analytic direction graph intact.
+    Recover from finite pre-square factors when the local JVP is
+    nonfinite (EC-231), or a finite local JVP risks hiding weak
+    probability competition at its rounding scale (EC-232).
+    The public squared norm still returns its own FP32 derivative;
+    neither its local overflow nor its rounding constrains this
+    selected downstream action.
     """
     with fp32(bias):
         ad = torch.autograd.forward_ad
@@ -1345,17 +1378,20 @@ def _cgc_geometry_softmax_weights(bias, squared_distance, relative):
             return result
         b_primal, db = ad.unpack_dual(bias)
         with torch.no_grad():
-            # A nonfinite local direction is evidence of lost range
-            # only when every original factor in that row is finite.
-            # Nonfinite bias directions and probabilities likewise
-            # retain their prior propagation instead of being decoded.
+            # Preserve the existing wide-distance domain and genuine
+            # nonfinite-source propagation. Finite local distance
+            # directions may also have lost a weak pre-square term.
             lost = (~torch.isfinite(dd)).any(-1)
             finite_geometry = (torch.isfinite(r) & torch.isfinite(dr)).all(-1).all(-1)
-            selected = ((lost & finite_geometry)[:, None]
+            eligible = (finite_geometry[:, None]
                         & torch.isfinite(probabilities).all(-1)
                         & torch.isfinite(b_primal).all(-1))
             if db is not None:
-                selected &= torch.isfinite(db).all(-1)
+                eligible &= torch.isfinite(db).all(-1)
+            risk = _cgc_distance_direction_risk(
+                probabilities.detach(), ordinary.detach(),
+                r.detach(), dr.detach())
+            selected = eligible & (lost[:, None] | risk)
             rows = selected.reshape(-1).nonzero(as_tuple=True)[0]
         if rows.numel() == 0:
             return result
