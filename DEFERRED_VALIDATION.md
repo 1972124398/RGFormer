@@ -1,12 +1,12 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.245 / EC-245。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.246 / EC-246。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-输入 v4.1.243 曾完整执行 CPU `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；历史证据见 FINAL_PACKAGE_CHECK.txt。本版只实际执行直接相关回归，不将输入基线全量证据视为 v4.1.245 重跑。目标设备、真实数据、资源及下方待验要求不据此取消。
+输入 v4.1.243 曾完整执行 CPU `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；历史证据见 FINAL_PACKAGE_CHECK.txt。本版只实际执行直接相关回归，不将输入基线全量证据视为 v4.1.246 重跑。目标设备、真实数据、资源及下方待验要求不据此取消。
 
-最近一次生产整改 EC-245 新增 Geometry EMA 交叉池化概率收缩与 Softmax 反向联合恢复专项，未新增目标验收结论。先核对 FINAL_PACKAGE_CHECK.txt 的最新基线实测与 CONSTRUCTION_REPORT.md 的历轮 CPU 回归证据；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
+最近一次生产整改 EC-246 新增 Geometry EMA 交叉池化 masked mean 与直接消息反向联合恢复专项，未新增目标验收结论。先核对 FINAL_PACKAGE_CHECK.txt 的最新基线实测与 CONSTRUCTION_REPORT.md 的历轮 CPU 回归证据；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -1837,3 +1837,22 @@ EC-245 修复 Geometry EMA 私有交叉池化的实际反向精度断点：旧�
 - `tests.set_supervision.TestRealSampleSupervision.test_checkpoint_forward_ad_real_sample`
 
 CPU 实测不替代目标设备和真实学习验收；本轮具体结果见 CONSTRUCTION_REPORT.md。
+
+## EC-246 · Geometry EMA 交叉池化 masked mean 与直接消息反向联合恢复
+
+EC-246 修复 Geometry EMA 实际私有双交叉池化反向的均值边界：EC-245 先将通道 logit VJP 舍入为 FP32，再除以有效 token 数并加上另一池化的直接消息梯度，可能使最终可表示的特征梯度变为 Inf、0 或丢失相消残差。新版在真实双私有池化到原已屏蔽特征的 VJP 中，对有限风险 lane 联合保留存储概率、跨 token 点积、概率竞争、原 masked mean 分母及另一池化的直接消息乘积，以有符号整数分块完成分子归约和除法，再一次 RN-even FP32 舍入。真实双组模块的 FP32/BF16 反事实由 ±Inf 恢复为 ±2**127；非二进制分母近抵消和两个半最小次正规贡献也恢复。EC-239/244 前向及 JVP、正式模型、参数、配置、依赖及权重 schema 不变。
+
+适用范围：DESIGN §3.3、§8.3 中 Geometry EMA 独占的已存储 FP32 通道概率和已清零无效 token 的特征。对每条特征路径令 D_i=Σ_t(g_t m_it)、P=Σ_j p_j、W=Σ_j p_j D_j，n 为原 mask 有效数 clamp_min(1) 后的存储 FP32 值，选中 lane 直接计算 [p_i(P D_i−W)+n·q_i·g_t]/n，q 为另一池化概率。普通值沿用原 EC-245 局部 logit VJP、均值及直接项的解析公式；风险选择依据最终首个正常 binade 以下、最大有限值以下64 ULP至非有限、局部非有限或最终相对分支峰值2**-18，要求有效 token、有限存储源和活跃贡献；这些为工程候选，不是全域误差界。真实非有限源、活跃无效 token 的原算术及真最终 Inf 保留。采用 EC-245 流式残差块和35-limb 2**-596 联合分子，按最多64概率行、1024 key 行、每银行65536项、每次1024选中输出 lane 分块；正正常数分母的24位尾数长除法余数作为 sticky，共享原均值舍入实现且原单位不变。生产 reverse 直接连到两条真实特征，保存原概率生产图，普通有限高阶连接保留；EC-245 显式 logit 边界仍作为直接专项及反事实入口，其真实模块旧专项仅在测试中显式接回该较窄边界，新专项验证实际生产特征 VJP。不恢复此前 BF16/FTZ 已丢位，不联合后续互补融合的直接特征梯度、学习特征投影/共享参数归约、跨 micro-batch 或优化器，不承诺极端 mixed/high-order AD、torch.func/vmap 或嵌套 level。风险筛选含完整形状浮点/布尔暂存与候选同步；选中行可能重复扫描 EC-245 点积，分块仅限制整数项工作区，不代表全局显存上限或性能收益。
+
+目标 Windows/Python3.11/CUDA FP32/BF16、存储次正规及 FTZ、整数散加进位与长除法、不同有效计数/非均匀概率质量、非连续布局、真 Inf/NaN、真实双组前向/反向 AD、候选比例及实际同步/显存/吞吐、默认容量及长序列、真实工业数据学习、正常 EOS、TensorBoard、第三方 PLY、P5 与本版未重跑的全量 test_core/CLI 均集中待验；EC-01 至 EC-245 的全部有效历史待验及 P0–P5 原状态不变。
+
+最终统一验证入口：
+
+- `tests.observation_encoder.TestGeometryEMA.test_cross_pool_feature_vjp_stored_products`
+- `tests.observation_encoder.TestGeometryEMA.test_cross_pool_feature_vjp_real_geometry_ema`
+- `tests.set_supervision.TestRealSampleSupervision.test_checkpoint_forward_ad_real_sample`
+- `tests.geometry_convolution.TestComponents.test_pooling_exact_stored_mean_wide_span_and_rounding`
+- `tests.geometry_convolution.TestComponents.test_pooling_gc_mean_layout_and_higher_order`
+- `tests.geometry_convolution.TestComponents.test_wide_span_mean_reaches_real_ca_and_gc`
+
+集中核对真实存储位、不同有效 token 数及非均匀概率质量、logit 真超范围但均值后有限、两个半最小次正规贡献的联合舍入、长除法余数和真最终 Inf、无效 token 及实际双组 BF16 特征梯度。单独观察后续融合直接梯度与原特征网络/共享参数梯度；记录风险候选率、重复点积、35-limb 工作区、设备同步及默认容量和长序列的显存吞吐。不通过改变正式配置规避缺陷。CPU 实测不替代目标设备及真实学习验收；本轮具体结果见 CONSTRUCTION_REPORT.md。

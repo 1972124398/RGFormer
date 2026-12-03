@@ -1,4 +1,43 @@
-# RGFormer 施工证据 · v4.1.245 / EC-245
+# RGFormer 施工证据 · v4.1.246 / EC-246
+
+## EC-246 · Geometry EMA 交叉池化 masked mean 与直接消息反向联合恢复
+
+**状态：** 正式生产源码整改完成；直接相关 CPU 功能通过，目标实机待验。输入 v4.1.245 / Git `c9a114204bf2950a0a2331c7128c72cd9a0a4f18`；输入 ZIP SHA256 `0cc0a2f611bb8553324c7459980a858bedf0c7a9a424ec0b3fa82bf10137b7b1`。
+
+### 缺陷与生产实现
+
+EC-246 修复 Geometry EMA 实际私有双交叉池化反向的均值边界：EC-245 先将通道 logit VJP 舍入为 FP32，再除以有效 token 数并加上另一池化的直接消息梯度，可能使最终可表示的特征梯度变为 Inf、0 或丢失相消残差。新版在真实双私有池化到原已屏蔽特征的 VJP 中，对有限风险 lane 联合保留存储概率、跨 token 点积、概率竞争、原 masked mean 分母及另一池化的直接消息乘积，以有符号整数分块完成分子归约和除法，再一次 RN-even FP32 舍入。真实双组模块的 FP32/BF16 反事实由 ±Inf 恢复为 ±2**127；非二进制分母近抵消和两个半最小次正规贡献也恢复。EC-239/244 前向及 JVP、正式模型、参数、配置、依赖及权重 schema 不变。
+
+- `rgformer/_softmax_contraction.py`：将 EC-245 未舍入概率竞争残差抽为流式共享块；新增 `_cross_pool_feature_vjp` / `_cross_pool_feature_values`，在真实有效 token 上把两条特征反向的原均值分母与另一池化直接消息乘积在整数分子内合并。分子 35-limb、2**-596 单位，分块除原存储 FP32 正计数后共享 RN-even 舍入。
+- `rgformer/_fp32_words.py`：抽取 `_round_fp32_radix_divide`，对正正常存储 FP32 分母用 radix-2**30 长除法；余数为 sticky，不二次浮点舍入。原 `_round_fp32_mean_digits` 调用同一实现，原 2**-174 单位保持不变。
+- `rgformer/geometry_ema.py`：仅两条实际私有概率的生产调用改为 `attach_geometry_cross_pool_feature_vjp`，通过保存原概率及真实特征的紧凑 reverse 上下文避免独立 logit、均值和直接项舍入断点；不重算前向、不改 EC-239/244 JVP、外层门控或其他通用收缩。
+- `tests/observation_encoder.py`：新增两项直接功能测试，覆盖独立 Fraction/RN-even 位参考、局部 logit Inf 后有限、非二进制分母相消、半最小次正规联合、正负值、真 Inf/真实非有限、无效项、非连续、32769 token 跨乘积项块、1025 lane 跨输出块及真实普通二阶连接。实际双组模块共享/独立参数、FP32/CPU BF16、NaN padding、全空样本的特征与输入 VJP 通过。保留 EC-245 直接 logit 测试；真实模块旧专项在测试内显式暴露旧较窄边界，新专项直接验证新生产路径。
+
+### 实际功能证据
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，OMP/MKL/OpenBLAS=2，CUDA 不可用。新增两项专项首次同次运行通过（0.542s）；补充1025 lane 分块并复用共享整数除法后，最终直接相关23项全部通过（7.939s），共享均值3项另外同次通过（1.177s），最终两次运行合计26项，0失败、0错误、0跳过、退出码均0。目标 CUDA 分支因无设备未执行；未重跑全量 test_core 或 CLI。
+
+实际基线复现：两个真实 token，z=[[2**63,0],[0,2**63]]，a=0，两个真实存储概率均为 [.5,.5]，上游 score 方向 [2**66,-2**66]。旧版通道 logit VJP 为 [Inf,-Inf]，传至 a 的梯度两 token 均为 [Inf,-Inf]；新版均为 [2**127,-2**127]，即约 ±1.7014118346e38。真实零几何卷积深度双组 Geometry EMA、合法 gate_scale=1、gate_bias=-2**62、真实输出投影后的上游输入 ±32 同样复现并恢复；旧、新前向逐值一致。三有效 token 的 [-6,±2**-25,0] 竞争点积与直接项的近抵消由旧零恢复为 ±2**-25/12 的 FP32 舍入；两个半最小次正规贡献合为最小次正规。此为定向可复现输入，非真实训练发生率或学习收益。
+
+```text
+python -m unittest -v tests.observation_encoder.TestGeometryEMA tests.set_supervision.TestRealSampleSupervision.test_checkpoint_forward_ad_real_sample
+Ran 23 tests in 7.939s
+OK
+
+python -m unittest -v tests.geometry_convolution.TestComponents.test_pooling_exact_stored_mean_wide_span_and_rounding tests.geometry_convolution.TestComponents.test_pooling_gc_mean_layout_and_higher_order tests.geometry_convolution.TestComponents.test_wide_span_mean_reaches_real_ca_and_gc
+Ran 3 tests in 1.177s
+OK
+```
+
+包括原 Geometry EMA 全类、实际 GC/CGC 共享及独立组、连续参考梯度、EC-238–245 局部链路、真实两板三步 checkpoint forward/reverse AD 与共享均值的独立参考/真实 CA、GC/高阶。宿主无关 spreadsheet warmup 警告与 Torch JIT 弃用警告未影响 unittest 退出码。
+
+### 范围与累计待验
+
+适用范围：DESIGN §3.3、§8.3 中 Geometry EMA 独占的已存储 FP32 通道概率和已清零无效 token 的特征。对每条特征路径令 D_i=Σ_t(g_t m_it)、P=Σ_j p_j、W=Σ_j p_j D_j，n 为原 mask 有效数 clamp_min(1) 后的存储 FP32 值，选中 lane 直接计算 [p_i(P D_i−W)+n·q_i·g_t]/n，q 为另一池化概率。普通值沿用原 EC-245 局部 logit VJP、均值及直接项的解析公式；风险选择依据最终首个正常 binade 以下、最大有限值以下64 ULP至非有限、局部非有限或最终相对分支峰值2**-18，要求有效 token、有限存储源和活跃贡献；这些为工程候选，不是全域误差界。真实非有限源、活跃无效 token 的原算术及真最终 Inf 保留。采用 EC-245 流式残差块和35-limb 2**-596 联合分子，按最多64概率行、1024 key 行、每银行65536项、每次1024选中输出 lane 分块；正正常数分母的24位尾数长除法余数作为 sticky，共享原均值舍入实现且原单位不变。生产 reverse 直接连到两条真实特征，保存原概率生产图，普通有限高阶连接保留；EC-245 显式 logit 边界仍作为直接专项及反事实入口，其真实模块旧专项仅在测试中显式接回该较窄边界，新专项验证实际生产特征 VJP。不恢复此前 BF16/FTZ 已丢位，不联合后续互补融合的直接特征梯度、学习特征投影/共享参数归约、跨 micro-batch 或优化器，不承诺极端 mixed/high-order AD、torch.func/vmap 或嵌套 level。风险筛选含完整形状浮点/布尔暂存与候选同步；选中行可能重复扫描 EC-245 点积，分块仅限制整数项工作区，不代表全局显存上限或性能收益。
+
+目标 Windows/Python3.11/CUDA FP32/BF16、存储次正规及 FTZ、整数散加进位与长除法、不同有效计数/非均匀概率质量、非连续布局、真 Inf/NaN、真实双组前向/反向 AD、候选比例及实际同步/显存/吞吐、默认容量及长序列、真实工业数据学习、正常 EOS、TensorBoard、第三方 PLY、P5 与本版未重跑的全量 test_core/CLI 均集中待验；EC-01 至 EC-245 的全部有效历史待验及 P0–P5 原状态不变。
+
+最终统一验证入口见 DEFERRED_VALIDATION.md。本轮自主选择该已复现的 DESIGN §3.3 真实反向边界，不改变正式数学或提出新的技术路线。既有生产源码、规范、样例和累计历史保留；不为测试覆盖扩大工程门禁。
 
 ## EC-245 · Geometry EMA 交叉池化概率收缩与 Softmax 反向联合恢复
 

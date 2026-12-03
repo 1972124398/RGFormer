@@ -16,7 +16,7 @@ from .components import (fp32, fp32_weighted_sum, _stored_fp32_nonzero,
 from ._fp32_words import (
     _accumulate_fp32_products, _carry_product_digits, _radix_magnitude,
     _round_scaled_fp32_radix, _unsigned_radix_product, _fp32_word_integer,
-    _round_fp32_radix,
+    _round_fp32_radix, _round_fp32_radix_divide,
 )
 
 
@@ -517,9 +517,8 @@ def joint_softmax_contraction_sum(logits_a, weights_a, messages_a,
         return ad.make_dual(primal, repaired)
 
 
-@torch.no_grad()
-def _cross_pool_logit_values(p, messages, g, rows, ordinary):
-    """Selected VJP of a private channel softmax followed by a token dot.
+def _cross_pool_residual_blocks(p, messages, g, rows):
+    """Stream unrounded private channel-softmax residuals.
 
     For each key i, D_i = sum_t g_t*m_it. Keep D_i in signed 2**-298
     units, form P=sum(p), W=sum(p_i*D_i) in integer units, and round
@@ -527,7 +526,6 @@ def _cross_pool_logit_values(p, messages, g, rows, ordinary):
     full token/key integer bank. A 21-limb D and 8-limb P leave room for
     signed int64-sized axes; the 29-limb moment/residual uses 2**-447.
     """
-    result = ordinary.clone()
     width, tokens = messages.shape[-2:]
     g_bank = g.unsqueeze(-2).expand_as(messages)
     row_chunk = min(64, max(1, 1024 // width))
@@ -571,8 +569,16 @@ def _cross_pool_logit_values(p, messages, g, rows, ordinary):
             residual = _unsigned_radix_product(expanded_mass, magnitude)
             residual = torch.where(negative[:, None], -residual, residual)
             residual.sub_(moment[:, None, :].expand(count, n, 29).reshape(-1, 29))
-            values = _round_scaled_fp32_radix(residual, q, -447)
-            result[ix + (slice(k, stop),)] = values.reshape(count, n)
+            yield ix, k, stop, q, residual
+
+
+@torch.no_grad()
+def _cross_pool_logit_values(p, messages, g, rows, ordinary):
+    """EC-245: round the selected private logit VJP in logit units."""
+    result = ordinary.clone()
+    for ix, k, stop, q, residual in _cross_pool_residual_blocks(p, messages, g, rows):
+        values = _round_scaled_fp32_radix(residual, q, -447)
+        result[ix + (slice(k, stop),)] = values.reshape(q.numel() // (stop-k), stop-k)
     return result
 
 
@@ -679,4 +685,146 @@ def attach_geometry_cross_pool_vjp(score, ga, pa, ma, gb, pb, mb, *, valid=None)
     args = tuple(ad.unpack_dual(v).primal for v in (ga, pa, ma, gb, pb, mb))
     if torch.is_grad_enabled() and any(args[i].requires_grad for i in (0, 2, 3, 5)):
         primal = _GeometryCrossPoolVJP.apply(primal.detach(), *args, valid)
+    return ad.make_dual(primal, tangent) if tangent is not None else primal
+
+@torch.no_grad()
+def _cross_pool_feature_values(p, other_p, messages, g, count, candidates, ordinary):
+    """Recover the actual mean-source plus direct-message VJP together.
+
+    For each feature key i and valid token t, the local numerator is
+        p_i * (P*D_i - W) + count * other_p_i * g_t.
+    The first term is in 2**-596 units (four stored factors); the second
+    in 2**-447 units (three). Align the latter by 149 bits and divide by
+    the original stored count before the only FP32 rounding. Reuse the
+    EC-245 streamed residual, and bound the selected token-lane scratch.
+    """
+    result = ordinary.clone()
+    rows = candidates.any(dim=(-2, -1)).reshape(-1).nonzero(as_tuple=True)[0]
+    tokens = messages.shape[-1]
+    for ix, k, stop, q, residual in _cross_pool_residual_blocks(p, messages, g, rows):
+        n = stop - k
+        r = q.numel() // n
+        magnitude, negative = _radix_magnitude(residual)
+        prob = _fp32_word_integer(q.contiguous().view(torch.int32).to(torch.int64))[:, :6]
+        logit = _unsigned_radix_product(prob, magnitude)
+        logit = torch.where(negative[:, None], -logit, logit)
+        # A 35-limb logit bank fits four finite factors and both
+        # signed-int64 axes; the direct numerator uses at most 33 limbs.
+        logit = logit.reshape(r, n, 35)
+        token_chunk = max(1, _WEIGHTED_REPAIR_ITEMS // (r*n))
+        for t in range(0, tokens, token_chunk):
+            end = min(t + token_chunk, tokens)
+            at = ix + (slice(k, stop), slice(t, end))
+            selected = candidates[at].nonzero(as_tuple=False)
+            for j in range(0, selected.shape[0], 1024):
+                lane = selected[j:j+1024]
+                row, key, token = lane.unbind(-1)
+                leading = tuple(v[row] for v in ix)
+                key_at = leading + (key+k,)
+                g_at = leading + (token+t,)
+                upstream = g[g_at]
+                direct_p = other_p[key_at]
+                divisor = count[leading]
+                direct = torch.zeros((lane.shape[0], 21), dtype=torch.int64,
+                                     device=p.device)
+                _accumulate_fp32_products(direct, upstream[:, None], direct_p[:, None])
+                direct_mag, direct_neg = _radix_magnitude(direct)
+                count_int = _fp32_word_integer(
+                    divisor.contiguous().view(torch.int32).to(torch.int64))[:, :8]
+                product = _unsigned_radix_product(direct_mag, count_int)
+                product = torch.where(direct_neg[:, None], -product, product)
+                numerator = logit[row, key].clone()
+                # 149 == 4*30 + 29. Canonical magnitude limbs are <2**30,
+                # so this shift (including signed limbs) fits int64.
+                numerator[:, 4:4+product.shape[-1]].add_(product << 29)
+                values = _round_fp32_radix_divide(numerator, divisor, -596)
+                result[key_at + (token+t,)] = values
+    return result
+
+
+def _cross_pool_feature_vjp(p, other_p, messages, g, valid):
+    """Actual private Geometry EMA feature VJP, in [B,G,K,T] layout.
+
+    The mean path uses the same count and mask as masked_mean; the other
+    private pool's direct-message path is a distinct contribution. Keep
+    the native analytic graph and repair finite-source risk lanes only.
+    """
+    count = valid.sum(-1).clamp_min(1).float()
+    dlogit = _cross_pool_logit_vjp(p, messages, g, valid)
+    mean = (dlogit / count.unsqueeze(-1)).unsqueeze(-1)
+    mean = mean.masked_fill(~valid.unsqueeze(-2), 0.)
+    direct = other_p.unsqueeze(-1) * g.unsqueeze(-2)
+    ordinary = mean + direct
+    if not ordinary.numel():
+        return ordinary
+    with torch.no_grad():
+        ad = torch.autograd.forward_ad
+        pp, qq, mm, gg, m, d, o = (
+            ad.unpack_dual(v).primal.detach().resolve_neg()
+            for v in (p, other_p, messages, g, mean, direct, ordinary))
+        supported = _stored_fp32_nonzero(pp)
+        pair = (_stored_fp32_nonzero(gg).unsqueeze(-2)
+                & _stored_fp32_nonzero(mm) & supported.unsqueeze(-1)).any(dim=(-2,-1))
+        mean_active = (supported & (supported.sum(-1, keepdim=True) > 1)
+                       & pair.unsqueeze(-1)).unsqueeze(-1)
+        direct_active = (_stored_fp32_nonzero(qq).unsqueeze(-1)
+                         & _stored_fp32_nonzero(gg).unsqueeze(-2))
+        finite = (torch.isfinite(pp).all(-1) & torch.isfinite(qq).all(-1)
+                  & torch.isfinite(mm).all(dim=(-2,-1)) & torch.isfinite(gg).all(-1)
+                  & ~(~valid & _stored_fp32_nonzero(gg)).any(-1))
+        word = o.view(torch.int32) & 0x7fffffff
+        peak = torch.maximum(m.abs(), d.abs())
+        risk = ((word < 0x01000000) | (word >= 0x7f7fffbf)
+                | ~torch.isfinite(m) | ~torch.isfinite(d)
+                | (o.abs() <= peak * _SOFTMAX_MESSAGE_DIRECTION_RISK))
+        selected = (valid.unsqueeze(-2) & finite[...,None,None]
+                    & (mean_active | direct_active) & risk)
+        if not selected.any():
+            return ordinary
+        repaired = _cross_pool_feature_values(pp, qq, mm, gg, count, selected, o)
+    return _CrossPoolLogitValues.apply(ordinary, repaired)
+
+
+class _GeometryCrossPoolFeatureVJP(torch.autograd.Function):
+    """Reverse the two private pools to their original masked features.
+
+    The probabilities still have live producer graphs for analytic higher
+    derivatives. First-order gradients go directly to the two feature
+    tensors, avoiding an independently rounded logit/mean/message sum.
+    """
+    @staticmethod
+    def forward(ctx, primal, pa, ma, pb, mb, valid):
+        ctx.save_for_backward(pa, ma, pb, mb, valid)
+        ctx.set_materialize_grads(False)
+        return primal
+
+    @staticmethod
+    def backward(ctx, g):
+        if g is None:
+            return (None,) * 6
+        pa, ma, pb, mb, valid = ctx.saved_tensors
+        with fp32(g):
+            # ma is z (its own pool is pb), mb is a (its own pool is pa).
+            dma = (_cross_pool_feature_vjp(pb, pa, mb, g, valid)
+                   if ctx.needs_input_grad[2] else None)
+            dmb = (_cross_pool_feature_vjp(pa, pb, ma, g, valid)
+                   if ctx.needs_input_grad[4] else None)
+        return None, None, dma, None, dmb, None
+
+
+def attach_geometry_cross_pool_feature_vjp(score, pa, ma, pb, mb, *, valid):
+    """Attach the complete actual private mean/softmax/contraction VJP.
+
+    ma/mb are transposed, already zero-invalid original features, and
+    pa/pb are their opposite private masked-mean softmaxes. No independent
+    probability inputs are supported here. EC-239/244 primal and tangent
+    remain untouched. The explicit logit VJP utility remains available
+    for that narrower independent boundary.
+    """
+    ad = torch.autograd.forward_ad
+    primal, tangent = ad.unpack_dual(score)
+    args = tuple(ad.unpack_dual(v).primal for v in (pa, ma, pb, mb))
+    if torch.is_grad_enabled() and (args[1].requires_grad or args[3].requires_grad):
+        mask = torch.broadcast_to(valid, primal.shape)
+        primal = _GeometryCrossPoolFeatureVJP.apply(primal.detach(), *args, mask)
     return ad.make_dual(primal, tangent) if tangent is not None else primal

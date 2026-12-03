@@ -10,7 +10,7 @@ from __future__ import annotations
 import torch
 from torch import nn
 
-from ._softmax_contraction import (attach_geometry_cross_pool_vjp,
+from ._softmax_contraction import (attach_geometry_cross_pool_feature_vjp,
                                    joint_softmax_contraction_sum)
 from .components import (MLP, fp32, fp32_complementary_gate_fusion,
                          fp32_gate_affine, fp32_softmax, masked_mean, zero_invalid)
@@ -85,11 +85,12 @@ class GeometryEMA(nn.Module):
                 z_logits, z_pool, a.transpose(-2, -1),
                 valid=mask[:, None, :])
             # The two probabilities are private to these contractions.
-            # Protect their logit VJPs across the token-dot/softmax
-            # boundary, retaining the actual primal and live JVP.
-            score = attach_geometry_cross_pool_vjp(
-                score, a_logits, a_pool, z.transpose(-2, -1),
-                z_logits, z_pool, a.transpose(-2, -1),
+            # Reverse both private pools directly to their actual masked
+            # features: keep the mean divisor and opposite direct term
+            # in the selected joint recovery, with the primal/JVP intact.
+            score = attach_geometry_cross_pool_feature_vjp(
+                score, a_pool, z.transpose(-2, -1),
+                z_pool, a.transpose(-2, -1),
                 valid=mask[:, None, :])
             # The affine also recovers exceptional per-group parameter
             # contractions across the actual batch and token axes.

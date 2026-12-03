@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.245 / EC-245。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-244 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.246 / EC-246。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-245 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
 
 ## P0 · 数据与基础接口
 
@@ -715,3 +715,11 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项实�
 
 - `tests.observation_encoder.TestGeometryEMA.test_cross_pool_logit_vjp_stored_products`
 - `tests.observation_encoder.TestGeometryEMA.test_cross_pool_logit_vjp_real_geometry_ema`
+
+### EC-246 · Geometry EMA 交叉池化 masked mean 与直接消息反向联合恢复
+
+- [x] CPU 定向：真实私有双池化特征 VJP 的均值分母及另一直接项联合恢复；跨 logit 溢出、非二进制分母残差、正负次正规、真 Inf/NaN、无效 token、跨项/lane 分块、普通二阶连接、真实共享/独立双组 CPU FP32/BF16 及两板三步整网 AD 已核对。新增2项和24项直接相关既有回归全部通过。
+- [ ] 目标 Windows/CUDA、FTZ、候选比例/实际资源及全部历史待验按 DEFERRED_VALIDATION.md 集中执行；P0–P5 原状态保持。
+
+- `tests.observation_encoder.TestGeometryEMA.test_cross_pool_feature_vjp_stored_products`
+- `tests.observation_encoder.TestGeometryEMA.test_cross_pool_feature_vjp_real_geometry_ema`

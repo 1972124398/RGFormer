@@ -1,11 +1,11 @@
-# RGFormer 项目状态 · EC-245
+# RGFormer 项目状态 · EC-246
 
 ## 当前基线
 
-- 输入 Git `f3421a2bdfab8ff8e8771db2a2b5c1ed495a0aa2`，输入工程 v4.1.244；现行工程 v4.1.245。
-- EC-245 修复 Geometry EMA 私有交叉池化的实际反向精度断点：旧版先将跨 token 的概率梯度 D_i=Σ_t(g_t m_it) 舍入为 FP32，再执行 Softmax VJP，可能消除真实竞争残差，或让有限源因局部乘积/归约超范围而产生 NaN。新版保留真实概率、EC-239 JVP、EC-244 primal、直接消息 VJP 和普通解析高阶图；仅对有限风险行，以原存储因子计算 p_i*(Σ_j p_j·D_i−Σ_j p_j·D_j)，先完成有符号整数归约，再一次 RN-even FP32 舍入。真实共享/独立双组 CPU FP32/BF16 模块中旧池化 logit 梯度 [0,0] 恢复为 [.25,-.25]；有限源局部超范围反例的 NaN 也恢复为有限梯度。正式模型、参数、配置、依赖及权重 schema 不变。
-- 适用范围：DESIGN §3.3、§8.3 中 Geometry EMA 独占的实际通道 Softmax 概率与跨 token 消息点积反向。仅该调用点接入专用 VJP，不改变通用 softmax_weighted_sum 的独立权重接口；直接消息 VJP 保持 g·p。对支持概率多于1且存在真实非零因子对的行，风险选择依据局部/最终首个正常 binade 以下、最大有限值以下64 ULP至非有限或最终相对竞争尺度2**-18；有限源非有限局部/最终值另选，包括单支持键与非支持键溢出。风险行使用存储概率质量的成对恒等式，不构成全域正确舍入或全域误差界。保留真实非有限源、活跃无效 token 的原结果及真最终 Inf；不恢复上游 BF16/FTZ 已丢失的位，不跨越后续 masked mean VJP、特征分支共享累积、跨 micro-batch 梯度累积或 gate affine 的其他存储边界。按最多64个概率行、1024个 key 行及每银行65536个乘积项分块两遍扫描；21-limb D、8-limb 概率质量、29-limb 矩/残差与共享舍入均在原设备执行。普通 VJP 保留 live analytic graph；不保证极端高阶 AD、torch.func/vmap 或嵌套 level。普通反向增加筛选与源有限检查，风险行增加整数工作区、同步和重复点积；分块上限不是全局显存上限，不宣称加速。
-- 目标 Windows/Python3.11/CUDA FP32/BF16、存储次正规/FTZ、整数散加及进位、非连续布局、非均匀概率质量、单支持键和局部 Inf/NaN、真实双组反向及前向/反向 AD、候选比例与实际同步/显存/吞吐、默认容量长序列、真实工业数据学习、正常 EOS、TensorBoard、第三方 PLY、P5 与本版未重跑全量 test_core/CLI 均集中待验；EC-01 至 EC-244 的全部有效历史待验与 P0–P5 状态不变。
+- 输入 Git `c9a114204bf2950a0a2331c7128c72cd9a0a4f18`，输入工程 v4.1.245；现行工程 v4.1.246。
+- EC-246 修复 Geometry EMA 实际私有双交叉池化反向的均值边界：EC-245 先将通道 logit VJP 舍入为 FP32，再除以有效 token 数并加上另一池化的直接消息梯度，可能使最终可表示的特征梯度变为 Inf、0 或丢失相消残差。新版在真实双私有池化到原已屏蔽特征的 VJP 中，对有限风险 lane 联合保留存储概率、跨 token 点积、概率竞争、原 masked mean 分母及另一池化的直接消息乘积，以有符号整数分块完成分子归约和除法，再一次 RN-even FP32 舍入。真实双组模块的 FP32/BF16 反事实由 ±Inf 恢复为 ±2**127；非二进制分母近抵消和两个半最小次正规贡献也恢复。EC-239/244 前向及 JVP、正式模型、参数、配置、依赖及权重 schema 不变。
+- 适用范围：DESIGN §3.3、§8.3 中 Geometry EMA 独占的已存储 FP32 通道概率和已清零无效 token 的特征。对每条特征路径令 D_i=Σ_t(g_t m_it)、P=Σ_j p_j、W=Σ_j p_j D_j，n 为原 mask 有效数 clamp_min(1) 后的存储 FP32 值，选中 lane 直接计算 [p_i(P D_i−W)+n·q_i·g_t]/n，q 为另一池化概率。普通值沿用原 EC-245 局部 logit VJP、均值及直接项的解析公式；风险选择依据最终首个正常 binade 以下、最大有限值以下64 ULP至非有限、局部非有限或最终相对分支峰值2**-18，要求有效 token、有限存储源和活跃贡献；这些为工程候选，不是全域误差界。真实非有限源、活跃无效 token 的原算术及真最终 Inf 保留。采用 EC-245 流式残差块和35-limb 2**-596 联合分子，按最多64概率行、1024 key 行、每银行65536项、每次1024选中输出 lane 分块；正正常数分母的24位尾数长除法余数作为 sticky，共享原均值舍入实现且原单位不变。生产 reverse 直接连到两条真实特征，保存原概率生产图，普通有限高阶连接保留；EC-245 显式 logit 边界仍作为直接专项及反事实入口，其真实模块旧专项仅在测试中显式接回该较窄边界，新专项验证实际生产特征 VJP。不恢复此前 BF16/FTZ 已丢位，不联合后续互补融合的直接特征梯度、学习特征投影/共享参数归约、跨 micro-batch 或优化器，不承诺极端 mixed/high-order AD、torch.func/vmap 或嵌套 level。风险筛选含完整形状浮点/布尔暂存与候选同步；选中行可能重复扫描 EC-245 点积，分块仅限制整数项工作区，不代表全局显存上限或性能收益。
+- 目标 Windows/Python3.11/CUDA FP32/BF16、存储次正规及 FTZ、整数散加进位与长除法、不同有效计数/非均匀概率质量、非连续布局、真 Inf/NaN、真实双组前向/反向 AD、候选比例及实际同步/显存/吞吐、默认容量及长序列、真实工业数据学习、正常 EOS、TensorBoard、第三方 PLY、P5 与本版未重跑的全量 test_core/CLI 均集中待验；EC-01 至 EC-245 的全部有效历史待验及 P0–P5 原状态不变。
 
 历轮施工证据统一查阅 `CONSTRUCTION_REPORT.md`，全部有效待验查阅 `DEFERRED_VALIDATION.md`，验收状态查阅 `CONSTRUCTION_CHECKLIST.md`。整理前入口文档原文保留在 Git 提交 `d2f9f55563fb46d408998572d47e1f47bae85836`（例如 `git show d2f9f55563fb46d408998572d47e1f47bae85836:AGENTS.md`），不在现行入口反复复制历史记录。
 
@@ -19,7 +19,7 @@
 | `rgformer/components.py`（EC-02） | 通用 MLP、激活、显式 FP32 上下文、mask/gather/softmax/mean、LayerScale、DropPath、SwiGLU、分组残差门、ECA/MLP Channel Attention；EC-22 共享稳定 FP32 均值/总体标准差与无效 token 门控梯度隔离；EC-37 共享均值和总体标准差解析 VJP；EC-53 显式 FP32 Softmax 非主导混合行的弱竞争梯度恢复；EC-58 共享 FP32 加权特征归约与按 VJP 需求保存张量；EC-59 权重 VJP 的极小通道乘积稳定点积；EC-60 权重 VJP 的有限宽范围乘积及归约伪溢出保护；EC-62 显式 FP32 Softmax 全微小竞争项的工作单位归约及最终 VJP 单次恢复；EC-63 MLP CA 的总体标准差采用可精确平移判定，保留跨幅值特征的实际近均值梯度；EC-84 共享加权聚合前向有限近抵消补偿；EC-85 共享权重 VJP 有限近抵消通道点积补偿，保留解析双线性及原微小/宽范围路径；EC-86 共享特征均值及总体标准差中心化有限近抵消两字补偿，保留 D4 对称归约和解析 VJP；EC-87 显式 FP32 Softmax 中心化竞争项的减法/乘法/归约低字补偿；EC-88 非零点积与通道 delta 近相等时保留两字至最终中心化残差，保留原生概率及解析高阶 VJP |
 | `rgformer/neighborhood.py`（EC-02） | 按 query 分块 FP32 cdist/topk 最大 K，跨分块统一样本级半径、前缀复用、源索引、RMS、12/15维总体统计，静态几何缓存和连续参考分块接口；EC-75 共享配置化 cdist 距离查询，在 topk 前修复有限近零候选，保持真实源索引和尺度前缀；EC-78 共享正有限距离伪并列细化，覆盖 K 截止及内部前缀；EC-79 共享近距非并列反序补偿、条件物理距离重算及重新 topk；EC-80 同值组范数恢复、最终源索引恢复标识与原始边距离一致消费；EC-81 二进制工作单位保留薄轴方差；EC-82 对近抵消跨轴总体协方差修复乘积、归约和残余均值低位；EC-83 对局部 FP32 均值正负抵消候选复用有界 TwoSum 归约，保留归一化均值的带符号低位；EC-99 结构层内同参考及尺度的可微描述/平方距离核有界复用，超预算原流式分块，普通连续几何无状态；EC-100 静态同集合邻域按尺度对象、块及原始最大K复用FP32消息描述/径向核，单对象4MiB逻辑数组预算及超预算/可微回退；EC-102 预算内可微几何独立构造 checkpoint，私有不可变 FP32 描述/距离核输入容器，跨残差重算不写缓存 |
 | `rgformer/convolution.py`（EC-02） | 正式 GC/CGC 消息、共享源瓶颈投影、独立尺度 MLP、动态第一层等价分解、FP32 聚合、有效尺度门、可选统计与未加权均值、共享组向量化；CGC 保留 U 梯度；EC-22 GC 先归一化权重再聚合及稳定可选均值；EC-51 GC 含 ε 归一化的稳定解析 VJP；EC-52 按实际权重估计中心以保留低权重异消息下的梯度；EC-54 宽差加权差及半单位商式反向，恢复可表示的梯度；EC-57 GC/CGC 邻边极小消息的二进制工作单位前向归约及双线性 VJP；EC-58 多尺度融合和可选均值融合统一共享归约；EC-89 GC 含 EPS 商式 VJP 近抵消候选按原始权重与上游差进行分块两字分子补偿，保留原前向及解析高阶导数；EC-92 动态边权首层四项 FP32 仿射和有限近抵消/中间溢出补偿（GC/CGC 共用），保留原投影、普通路径及加法 VJP；EC-93 共用消息采用原生 FP32 addcmul 乘加，保留特征差与 mask、共享组及原生 VJP；EC-99 CGC 消费同尺度 FP32 描述及固定平方距离核，原乘积 VJP、各尺度独立学习计算及组共享规则保持；EC-100 GC 消费原始索引及相同尺度描述/固定径向核，独立学习、原mask及可微非静态路径不变；EC-104 原GC查询块内全部尺度/聚合提取共用计算，支持显式可微源投影输入的独立非重入chunk checkpoint；CGC及直接计算数学不变 |
-| `rgformer/geometry_ema.py`（EC-03） | 共享/独立组参数、GC/CGC 工厂、FP32 全 token 池化/softmax/组门、统一输出投影、零深度/关闭分支；EC-61 跨分支通道得分及双分支融合统一共享稳定 FP32 加权归约；EC-105 观测GRC显式启用组内GC查询块checkpoint，支持共享/独立组，完整Token池化及CGC接口不变；EC-245 私有两组通道 Softmax 反向与 token 点积联合恢复，保留 EC-239/244 前向与方向、普通 VJP 和直接消息梯度 | 
+| `rgformer/geometry_ema.py`（EC-03） | 共享/独立组参数、GC/CGC 工厂、FP32 全 token 池化/softmax/组门、统一输出投影、零深度/关闭分支；EC-61 跨分支通道得分及双分支融合统一共享稳定 FP32 加权归约；EC-105 观测GRC显式启用组内GC查询块checkpoint，支持共享/独立组，完整Token池化及CGC接口不变；EC-245 私有两组通道 Softmax 反向与 token 点积联合恢复，保留 EC-239/244 前向与方向；EC-246 从真实双池化直接连到原特征，联合保留 masked mean 分母和另一消息乘积，有限风险 lane 一次舍入 |
 | `rgformer/attention.py`（EC-03） | 独立 Q/K/V/输出投影、显式或自动 head_dim、FP32 query-key 空间偏置、全 key 分块 SDPA、全空 key 安全处理、固定 K/V 预投影接口；EC-24 无效查询、空记忆、空间 bias MLP 与输出投影反向隔离；EC-106 多查询块独立非重入checkpoint，Q/K/V及坐标显式可微共享，保留完整键、FP32空间偏置、原SDPA及随机顺序 |
 | `rgformer/encoder.py`（EC-03） | 正式 Stem、跨/同容量 Transition、GRC 三残差、全序 DropPath、真实锚点源索引、同集合最大 K 复用、运行侧 chunk/seed/checkpoint；Stem 和 Encoder 独立参数组；EC-100 仅当前编码自有静态同集合启用几何缓存，跨集合原路径，checkpoint可安全复用静态数值；EC-101 GRC 原三残差边界分别非重入checkpoint，保留完整残差梯度/随机顺序、冻结传递及原同集合静态几何复用；EC-104 Stem/Transition 静态多块GCResidual改用原查询块checkpoint；源投影保留真实梯度，单块/可微坐标原整残差回退，GRC策略不变；EC-105 观测GRC静态多块局部/全局GC接入原查询块checkpoint，全局Attention独立重算，保留原完整池化、残差、梯度及单块/可微/无GC回退；EC-106 EC-105全局细分路径在多Attention查询块时采用逐块checkpoint，单块与其它原回退策略保持 |
 | `rgformer/memory.py`（EC-04） | 细粗真实锚点采样、各级独立投影、同源直接索引、跨级 FP32 逆距离插值与零距离处理、有效级 softmax 融合、独立粗级投影、类型嵌入、输出归一化及 mask；固定双记忆数据结构；EC-58 静态插值和跨级融合共享稳定加权特征归约 |
@@ -37,13 +37,13 @@
 | `rgformer/export.py`、`inference.py`（EC-12） | 统一加载/采样/生成；schema1 预测 JSON、run.json、厚板及可选中面/完整 XYZ、单对象参考 PLY；float64 坐标、三角面外向绕序、独占新建及失败部分结果 |
 | `rgformer/run_logging.py`（EC-13） | 单 run 独占 JSONL、训练/正式评价 CSV、真实 TensorBoard 标量；启动/阶段/实际 update/逐样本评价/保存/失败/完成日志，空值语义及资源关闭 |
 | `diagnose.py`、`rgformer/diagnostics.py`、`measurement.py`（EC-16） | 真实 stage-prefix 训练和独立 checkpoint 推理的独立性能诊断；真实 DataLoader/一次编码/固定 K/V/GC/CGC/增量解码/匹配/反向/AdamW/EMA/生成同步、可选实际 SDPA 算子、CUDA allocator 峰值及异常证据；正式路径无 collector，不改变行为。 |
-| `test_core.py`、`tests/` | 全部统一测试入口与截至 EC-245 的真实专项测试保留；历史证据见 CONSTRUCTION_REPORT.md，现行待验见 DEFERRED_VALIDATION.md |
+| `test_core.py`、`tests/` | 全部统一测试入口与截至 EC-246 的真实专项测试保留；历史证据见 CONSTRUCTION_REPORT.md，现行待验见 DEFERRED_VALIDATION.md |
 
 ## 当前验证和剩余范围
 
 **输入 v4.1.243 历史全量回归（非本版重跑）：** 完整 `python -m unittest -v test_core` 实际执行 686 项：676 通过、10 跳过、0 失败、0 错误，349.549s，退出码 0。 Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，NumPy 2.3.5，SciPy 1.17.0，PyYAML 6.0.3；OMP/MKL/OpenBLAS=2。无目标 CUDA；未安装 TensorBoard、plyfile。 真实小容量完整工作流已通过，固定评价和独立推理仍为 timeout（无 best），不代表学习验收。最新证据和跳过清单见 `FINAL_PACKAGE_CHECK.txt`；历史回归仍保留。未改变 P0–P5 目标验收状态。
 
-**EC-245 当前实际回归：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，OMP/MKL/OpenBLAS=2，CUDA 不可用。新增两项专项首次同次通过（0.475s）；最终直接相关21项全部通过，0失败、0错误、0跳过，8.482s，退出码0。目标 CUDA 分支因无设备未执行；未重跑全量 test_core 或 CLI。 详见 CONSTRUCTION_REPORT.md。
+**EC-246 当前实际回归：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，OMP/MKL/OpenBLAS=2，CUDA 不可用。新增两项专项首次同次运行通过（0.542s）；补充1025 lane 分块并复用共享整数除法后，最终直接相关23项全部通过（7.939s），共享均值3项另外同次通过（1.177s），最终两次运行合计26项，0失败、0错误、0跳过、退出码均0。目标 CUDA 分支因无设备未执行；未重跑全量 test_core 或 CLI。 详见 CONSTRUCTION_REPORT.md。
 
 **EC-243 历史实际回归（原施工证据）：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，`tests.observation_encoder` 全模块及 `tests.set_supervision.TestRealSampleSupervision.test_checkpoint_forward_ad_real_sample` 同次运行 65 项，64 通过、1 目标 CUDA BF16 跳过、0 失败/错误，50.823s，退出码 0。未重跑全量 test_core/CLI、目标设备或真实数据学习；所有累计待验继续保留。
 
@@ -120,7 +120,7 @@
 
 ## 当前重点与继续施工
 
-- 从 EC-245 / v4.1.245 基线接续；若有明确尚存生产问题，下一正式施工轮为 EC-246。以 AGENTS.md 的恢复施工入口为准，先复现再修复，不虚增 EC 或工程版本。
-- 原 EC-01 至 EC-245 有效待验、历史实测与既有测试均保留，具体见 CONSTRUCTION_REPORT.md、DEFERRED_VALIDATION.md 与 CONSTRUCTION_CHECKLIST.md。
+- 从 EC-246 / v4.1.246 基线接续；若有明确尚存生产问题，下一正式施工轮为 EC-247。以 AGENTS.md 的恢复施工入口为准，先复现再修复，不虚增 EC 或工程版本。
+- 原 EC-01 至 EC-246 有效待验、历史实测与既有测试均保留，具体见 CONSTRUCTION_REPORT.md、DEFERRED_VALIDATION.md 与 CONSTRUCTION_CHECKLIST.md。
 - 正式默认网络参数量为历史 CPU 构造实测 33,642,375；目标默认容量前后向、资源与真实数据学习未验收。
 - 按 README §7 / DESIGN §11.2 依次完成目标小容量整网、单样本学习、少量真实对象、默认容量性能、正式随机训练及独立部署。待验项不因本轮 CPU 施工删除或视为通过。

@@ -304,21 +304,7 @@ def _round_fp32_mean_digits(digits, count):
     The fractional remainder is sticky, and the original sum sign is
     retained even for a quotient rounded to signed zero.
     """
-    magnitude, negative = _radix_magnitude(digits)
-    bits = count.contiguous().view(torch.int32).to(torch.int64)
-    exponent = (bits >> 23) & 255
-    divisor = (bits & ((1 << 23) - 1)) | (1 << 23)
-    remainder = torch.zeros_like(divisor)
-    quotient = torch.empty_like(magnitude)
-    for i in range(magnitude.shape[-1] - 1, -1, -1):
-        dividend = (remainder << 30) | magnitude[:, i]
-        q = torch.div(dividend, divisor, rounding_mode="floor")
-        remainder = dividend - q * divisor
-        quotient[:, i] = q
-    rounded = _round_fp32_radix(quotient, -24 - exponent,
-                                extra_sticky=remainder != 0)
-    return (rounded.view(torch.int32) |
-            (negative.to(torch.int32) << 31)).view(torch.float32)
+    return _round_fp32_radix_divide(digits, count, -174)
 
 
 
@@ -688,6 +674,32 @@ def _round_fp32_population_std(sum_digits, square_digits, count, seed):
         hi = torch.where(go_up, hi, mid)
         lo = torch.where(go_up, mid + 1, lo)
     return lo.to(torch.int32).view(torch.float32)
+
+
+@torch.no_grad()
+def _round_fp32_radix_divide(digits, denominator, unit_exponent):
+    """Round a signed radix numerator / positive normal stored FP32.
+
+    The caller supplies enough signed high limbs and a numerator unit
+    fine enough that the quotient rounding cut is above the lowest limb.
+    Long division by the 24-bit significand is exact in int64; the
+    remainder becomes sticky, never an intermediate floating quotient.
+    """
+    magnitude, negative = _radix_magnitude(digits)
+    bits = denominator.contiguous().view(torch.int32).to(torch.int64)
+    exponent = (bits >> 23) & 255
+    divisor = (bits & ((1 << 23) - 1)) | (1 << 23)
+    remainder = torch.zeros_like(divisor)
+    quotient = torch.empty_like(magnitude)
+    for i in range(magnitude.shape[-1] - 1, -1, -1):
+        dividend = (remainder << 30) | magnitude[:, i]
+        q = torch.div(dividend, divisor, rounding_mode="floor")
+        remainder = dividend - q * divisor
+        quotient[:, i] = q
+    rounded = _round_fp32_radix(quotient, unit_exponent + 150 - exponent,
+                                extra_sticky=remainder != 0)
+    return (rounded.view(torch.int32) |
+            (negative.to(torch.int32) << 31)).view(torch.float32)
 
 
 @torch.no_grad()

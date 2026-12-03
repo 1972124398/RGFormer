@@ -2534,6 +2534,200 @@ class TestGeometryEMA(unittest.TestCase):
                         self.assertTrue((old_scale == 0).all())
 
 
+
+    def test_cross_pool_feature_vjp_stored_products(self):
+        """EC-246: preserve the unrounded logit numerator through mean + direct."""
+        from fractions import Fraction
+        from rgformer._softmax_contraction import (
+            _cross_pool_feature_vjp, _cross_pool_logit_vjp,
+            attach_geometry_cross_pool_feature_vjp, attach_geometry_cross_pool_vjp,
+            joint_softmax_contraction_sum)
+        from rgformer.components import masked_mean, fp32_softmax
+        from tests.geometry_convolution import _rational_reference_bits
+
+        tiny = 2.**-149
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            # Three tokens: divisor 3, divisor 2, masked tail, true Inf and
+            # nonfinite sources. Include two half-minsub contributions.
+            p = torch.full((8, 2), .5, device=device)
+            q = p.clone()
+            m = torch.tensor([
+                [[2.**63, 0., 0.], [0., 2.**63, 0.]],
+                [[-6., 2.**-25, 0.], [0., 0., 0.]],
+                [[-6., -2.**-25, 0.], [0., 0., 0.]],
+                [[2., 2., 0.], [0., 0., 0.]],
+                [[2., 2., 0.], [0., 0., 0.]],
+                [[2.**80, 0., 0.], [0., -2.**80, 0.]],
+                [[float("inf"), 0., 0.], [0., 0., 0.]],
+                [[-6., 2.**-25, 0.], [0., 0., 0.]],
+            ], device=device).transpose(-1,-2).contiguous().transpose(-1,-2)
+            g = torch.tensor([[2.**66, -2.**66, 0.], [1.,1.,1.], [1.,1.,1.],
+                              [tiny,tiny,0.], [-tiny,-tiny,0.],
+                              [2.**80,2.**80,0.], [1.,0.,0.],
+                              [1.,1.,1.]], device=device)
+            valid = torch.tensor([[1,1,0],[1,1,1],[1,1,1],[1,1,0],
+                                  [1,1,0],[1,1,0],[1,1,0],[1,1,0]],
+                                 dtype=torch.bool, device=device)
+            count = valid.sum(-1).clamp_min(1).float()
+            dlogit = _cross_pool_logit_vjp(p, m, g, valid)
+            old = (dlogit / count[:,None]).unsqueeze(-1).masked_fill(
+                ~valid[:,None,:],0.) + q.unsqueeze(-1)*g.unsqueeze(-2)
+            actual = _cross_pool_feature_vjp(p, q, m, g, valid)
+            for r in range(6):
+                pp = list(map(Fraction, p[r].cpu().tolist()))
+                qq = list(map(Fraction, q[r].cpu().tolist()))
+                gg = list(map(Fraction, g[r].cpu().tolist()))
+                dots = [sum((Fraction(x)*y for x,y in zip(row,gg)), Fraction(0))
+                        for row in m[r].cpu().tolist()]
+                total = sum((a*b for a,b in zip(pp,dots)), Fraction(0))
+                n = int(count[r].item())
+                for k in range(2):
+                    for t in range(3):
+                        if not valid[r,t]:
+                            self.assertEqual(actual[r,k,t].item(),0.)
+                            continue
+                        # Risk lanes: both the mean and direct products are
+                        # still unrounded in this independent reference.
+                        if r in (1,2) and k == 1:
+                            continue  # ordinary strong sum is not the target
+                        bits = _rational_reference_bits(
+                            pp[k]*(sum(pp)*dots[k]-total)/n+qq[k]*gg[t])
+                        self.assertEqual(actual[r,k,t].cpu().view(torch.int32).item(),
+                                         bits, (r,k,t))
+            self.assertTrue(torch.isinf(old[0,:,:2]).all())
+            self.assertTrue((old[1:3,0] == 0).all())
+            self.assertTrue(torch.isfinite(actual[0,:,:2]).all())
+            self.assertTrue((actual[1,0] > 0).all())
+            self.assertTrue((actual[2,0] < 0).all())
+            torch.testing.assert_close(actual[6:],old[6:],rtol=0.,atol=0.,equal_nan=True)
+
+            # 32769 token terms at two channels cross the exact term bank
+            # budget. Only two valid endpoint positions
+            # participate in the cancellation recovery.
+            wide = torch.zeros(1,2,32769,device=device)
+            wide[0,0,0] = -4.
+            wide[0,0,-1] = 2.**-25
+            wg = torch.zeros(1,32769,device=device)
+            wg[0,0] = wg[0,-1] = 1.
+            wm = torch.zeros_like(wg,dtype=torch.bool)
+            wm[0,0] = wm[0,-1] = True
+            wp = p[:1]
+            recovered = _cross_pool_feature_vjp(wp,wp,wide,wg,wm)
+            torch.testing.assert_close(recovered[0,0,[0,-1]],
+                                       torch.full((2,),2.**-28,device=device),
+                                       rtol=0.,atol=0.)
+            self.assertTrue((recovered[...,1:-1] == 0).all())
+
+            # More than 1024 selected output lanes, with a non-binary
+            # divisor and one retained low product word.
+            n = 1025
+            long_m = torch.zeros(1,2,n,device=device)
+            long_m[0,0,0] = -2.*n
+            long_m[0,0,1] = 2.**-25
+            long_g = torch.ones(1,n,device=device)
+            long_mask = torch.ones_like(long_g,dtype=torch.bool)
+            long_result = _cross_pool_feature_vjp(wp,wp,long_m,long_g,long_mask)
+            bits = _rational_reference_bits(Fraction(1,2**25*4*n))
+            self.assertTrue((long_result[0,0].view(torch.int32) == bits).all())
+
+            # Actual mean producers and ordinary live second derivatives.
+            a = torch.tensor([[[[.4,-.1],[.2,.7],[0.,0.]]]],device=device,
+                             requires_grad=True)
+            z = torch.tensor([[[[-.2,.5],[.9,-.3],[0.,0.]]]],device=device,
+                             requires_grad=True)
+            mask = torch.tensor([[True,True,False]],device=device)
+            la,lz = masked_mean(a,mask),masked_mean(z,mask)
+            pa,pz = fp32_softmax(la),fp32_softmax(lz)
+            ma,mb = z.transpose(-1,-2),a.transpose(-1,-2)
+            score = joint_softmax_contraction_sum(la,pa,ma,lz,pz,mb,
+                                                    valid=mask[:,None,:])
+            legacy = attach_geometry_cross_pool_vjp(
+                score,la,pa,ma,lz,pz,mb,valid=mask[:,None,:])
+            current = attach_geometry_cross_pool_feature_vjp(
+                score,pa,ma,pz,mb,valid=mask[:,None,:])
+            upstream = torch.tensor([[[.7,-.4,0.]]],device=device)
+            old_grad = torch.autograd.grad(legacy,(a,z),upstream,create_graph=True)
+            new_grad = torch.autograd.grad(current,(a,z),upstream,create_graph=True)
+            for old_value,new_value in zip(old_grad,new_grad):
+                torch.testing.assert_close(old_value,new_value,rtol=1e-6,atol=1e-7)
+            h0 = torch.autograd.grad(sum(x.square().sum() for x in old_grad),(a,z),
+                                     retain_graph=True)
+            h1 = torch.autograd.grad(sum(x.square().sum() for x in new_grad),(a,z))
+            for old_value,new_value in zip(h0,h1):
+                torch.testing.assert_close(old_value,new_value,rtol=2e-6,atol=1e-7)
+
+
+    def test_cross_pool_feature_vjp_real_geometry_ema(self):
+        """EC-246: actual two-group EMA recovers representable feature gradients."""
+        import rgformer.geometry_ema as gm
+        from rgformer._softmax_contraction import attach_geometry_cross_pool_vjp
+
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            modes = [False] + ([True] if device == "cpu" or torch.cuda.is_bf16_supported() else [])
+            for shared in (True,False):
+                module = self._zero_depth_ema(4,2,shared,1.,torch.zeros(2)).to(device).eval()
+                with torch.no_grad():
+                    module.gate_bias.fill_(-2.**62)
+                mask = torch.tensor([[True,True,False],[False,False,False]],
+                                    device=device)
+                x = torch.full((2,3,4),float("nan"),device=device)
+                x[0,0] = torch.tensor([2.**63,0.,2.**63,0.],device=device)
+                x[0,1] = torch.tensor([0.,2.**63,0.,2.**63],device=device)
+                x.requires_grad_()
+                for amp in modes:
+                    with self.subTest(device=device,shared=shared,bf16=amp), \
+                            torch.autocast(device,dtype=torch.bfloat16,enabled=amp,
+                                           cache_enabled=False):
+                        results = []
+                        for old in (True,False):
+                            means, features = [], []
+                            real_mean = gm.masked_mean
+                            real_attach = gm.attach_geometry_cross_pool_feature_vjp
+
+                            def capture_mean(*args, **kw):
+                                result = real_mean(*args,**kw)
+                                means.append(result)
+                                return result
+
+                            def capture_feature(module_, args, result):
+                                features.append(result)
+
+                            handles = [layer.register_forward_hook(capture_feature)
+                                       for layer in module.pointwise]
+                            def attach(score,pa,ma,pz,mz,**kw):
+                                if old:
+                                    return attach_geometry_cross_pool_vjp(
+                                        score,means[0],pa,ma,means[1],pz,mz,**kw)
+                                return real_attach(score,pa,ma,pz,mz,**kw)
+
+                            try:
+                                with patch("rgformer.geometry_ema.masked_mean",side_effect=capture_mean), \
+                                     patch("rgformer.geometry_ema.attach_geometry_cross_pool_feature_vjp",
+                                           side_effect=attach):
+                                    y = module(x,mask,None,message_chunk=1)
+                            finally:
+                                for handle in handles:
+                                    handle.remove()
+                            g = torch.zeros_like(y)
+                            g[0,0,::2] = 32.
+                            g[0,1,1::2] = -32.
+                            grads = torch.autograd.grad(y,tuple(features)+(x,),g)
+                            results.append((y,grads))
+                        torch.testing.assert_close(results[0][0],results[1][0],rtol=0.,atol=0.)
+                        self.assertTrue((results[1][0][~mask] == 0).all())
+                        for bad,good in zip(results[0][1][:-1],results[1][1][:-1]):
+                            self.assertTrue(torch.isinf(bad).any())
+                            self.assertTrue(torch.isfinite(good).all())
+                            expected = torch.tensor([2.**127,-2.**127],device=device,
+                                                    dtype=good.dtype)
+                            torch.testing.assert_close(good[0,...,:2,:],
+                                                       expected.expand_as(good[0,...,:2,:]),
+                                                       rtol=0.,atol=0.)
+                        dx = results[1][1][-1]
+                        self.assertTrue(torch.isfinite(dx).all())
+                        self.assertTrue((dx[~mask] == 0).all())
+
+
     def test_cross_pool_logit_vjp_stored_products(self):
         """EC-245: token dot and private channel Softmax reverse share one rounding."""
         from fractions import Fraction
@@ -2631,7 +2825,7 @@ class TestGeometryEMA(unittest.TestCase):
     def test_cross_pool_logit_vjp_real_geometry_ema(self):
         """EC-245: both parameter banks and CPU BF16 reach the actual pool VJP."""
         import rgformer.geometry_ema as gm
-        from contextlib import nullcontext
+        from rgformer._softmax_contraction import attach_geometry_cross_pool_vjp
 
         for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
             modes = [False] + ([True] if device == "cpu" or torch.cuda.is_bf16_supported() else [])
@@ -2661,11 +2855,20 @@ class TestGeometryEMA(unittest.TestCase):
                                 pooled.append(result)
                                 return result
 
-                            bypass = (patch("rgformer.geometry_ema.attach_geometry_cross_pool_vjp",
-                                            side_effect=lambda score, *args, **kw: score)
-                                      if legacy else nullcontext())
+                            # EC-246 joins the mean and direct-feature reverse.
+                            # Expose the narrower EC-245 logit boundary only for
+                            # this existing regression on actual module values.
+                            def expose_logits(score, pa, ma, pb, mb, **kw):
+                                if legacy:
+                                    return score
+                                return attach_geometry_cross_pool_vjp(
+                                    score, pooled[0], pa, ma,
+                                    pooled[1], pb, mb, **kw)
+
                             with patch("rgformer.geometry_ema.masked_mean",
-                                       side_effect=capture_mean), bypass:
+                                       side_effect=capture_mean), patch(
+                                       "rgformer.geometry_ema.attach_geometry_cross_pool_feature_vjp",
+                                       side_effect=expose_logits):
                                 y = module(x, mask, None, message_chunk=1)
                             d, dx = torch.autograd.grad(y, (pooled[0], x), g.to(y.dtype))
                             outputs.append(y)
