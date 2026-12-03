@@ -1,3 +1,38 @@
+RGFormer v4.1.299 / EC-299 施工交付证据
+输入 Git：ee7aec80e41e04425d6f431a9668da13ec4d9b0a
+输入 ZIP SHA256：18a0ad3390e07e4dd1f35bf072de47e1076a196caa4a2643ca0f942578da5e1b
+输出版本：v4.1.299 / EC-299；下一次有效生产修复 EC-300。
+
+**本轮生产优化：大规模 CPU 超长完整网格 run 的代表点有界归约。** 依据 DESIGN §2.3、§8.2，接续 EC-295–298。已复现代表数等容量或高密度超容量时，单个已选完整网格超过65536点即退回整扫描物理排序。`_cpu_sort_complete_grid_run_blocks` 对无补点的超长 run 改用 `_cpu_unsorted_large_grid_representative`：复用稳定整数排列，分块检查所有距离并求完整 run 的 FP32 最小值，按原近候选带再遍历确定全局共同二进制精化指数；仅有一个数值 XYZ 族时直接返回最早源。多族时按块和原精化预算对近候选稳定局部排序及精确去重，使用原两字距离键，跨块按 high/low、数值 XYZ、源身份依次比较。相同坐标跨块可重复精化但不构造全 run 候选银行，不排序完整超长 run。短 run 继续原完整块排序；密集、可编码稀疏、不可编码宽网格的既有大扫描高密度/等容量回退共享此实现，成功近筛选优先。保留原抽样总体、次数、种子、最终顺序、mask、FP32 点位和真实源索引。正补点时任何超长 run 仍走原完整物理排序回退，拒绝发生在补点抽取前；不改变小扫描、非高密度紧凑入选排序、CUDA、n<=capacity、配置、依赖或模型数学。
+
+**实测：** Linux CPU / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5，OMP/MKL/OpenBLAS=2。实际 EC-298 及 EC-299 对照四组人工扫描（密集等容量274800点/8192格、密集超容量295000点/9000格、稀疏等容量274800点/8192格、不可编码宽网格等容量274752点/8192格，均容量8192，单格70025点）；原整扫描物理排序均1次，新版均0次，indices、FP32 points、mask 的 SHA256 逐组一致。新增2项真实功能测试，覆盖 FP32 距离伪并列与反序、共同指数、跨块物理并列、重复及有符号零源身份、次正规数数值路径、后续块非有限距离拒绝、真实近筛选拒绝、非连续输入、mask排除NaN、原 RNG 与工作块预算；与原完整数值排序和独立可分辨 FP64 距离参考一致。专项4项通过（1.641s）。初次新增测试文件写入前的行续接字符串转义错误已纠正；首次采样回归82项中2个子用例的旧整扫描调用次数断言因新分流失败，更新为明确验证新超长分支与保留正补点拒绝，原索引、坐标位级、mask 比较未放宽。最终 `python -m unittest -q tests.foundation_data.TestSampling` 82项全部通过（17.786s，0失败/错误/跳过，退出0）。宿主 spreadsheet runtime 启动预热警告不影响实际测试。
+
+**剩余边界：** 本轮自主选择无补点超长 run 的有界代表点归约为唯一 EC，沿用262144点大扫描准入、n//4 容量限制、65536点代表预算、65536点精化预算、8192点局部位键门槛及原密集/稀疏/宽网格选中密度门槛。仍有 O(N) grid/rank、稳定整数排列、NumPy 内部工作区及原 over-capacity randperm；只将物理排序/代表精化的单工作块约束在既有预算，不声称总内存固定。不同候选块的重复族可能重复精化；可编码稀疏等容量超长 run 为失败后复用排列，在近筛选期间较 EC-298 多保留约8N字节整数排列（成功仍优先近候选）。正补点超长 run 保留原回退。目标 Windows/Python3.11/PyTorch/NumPy、FTZ/DAZ、真实扫描占用/近候选与超长 run 分布、候选局部排序/重复精化成本、多 worker 峰值 RSS/吞吐及 P5 集中待验；不宣称实测速度或峰值 RSS 收益。未重跑完整 `tests.foundation_data`、全量 `test_core`、整网 CLI/训练、CUDA/BF16、TensorBoard、第三方 PLY 或真实数据库学习；EC-01 至 EC-298 全部有效待验保留。
+
+实际输入/输出源索引 SHA256（每行原新相同）：
+
+- dense-equal / 274800 点：`a8262d14cffb87e6723af44a5512a99161c9724bc6dd5a68c4db5783da5461aa`
+- dense-over / 295000 点：`e039e8893776c9a3fa7dcb3f1e537d29b89d78b3a066d7f2f20520fb034c29d9`
+- sparse-equal / 274800 点：`a8262d14cffb87e6723af44a5512a99161c9724bc6dd5a68c4db5783da5461aa`
+- wide-equal / 274752 点：`6a873954e0f8cddfaa34e662f95eb74c780a06135cd3e911e5484936e4dcccfd`
+
+统一专项入口：
+
+- `tests.foundation_data.TestSampling.test_cpu_unsorted_long_run_exact_representative`
+- `tests.foundation_data.TestSampling.test_cpu_unsorted_long_run_production_selectors`
+- `tests.foundation_data.TestSampling.test_cpu_unencodable_selection_rejection_and_compact_numeric_order`
+- `tests.foundation_data.TestSampling.test_cpu_unencodable_complete_run_blocks_numeric_and_rejection`
+- `tests.foundation_data.TestSampling.test_cpu_unencodable_complete_run_fill_boundaries_and_rejection`
+- `tests.foundation_data.TestSampling.test_cpu_dense_complete_run_fallback_rejection_and_near_priority`
+- `tests.foundation_data.TestSampling.test_cpu_sparse_complete_run_fallback_overlong_and_under_rejection`
+- `python -m unittest -q tests.foundation_data.TestSampling`（本轮实测通过）
+- `python -m unittest -q tests.foundation_data`（统一待验）
+- `python -m unittest -v test_core`（统一待验）
+
+保留完整工程、原可达 Git 历史、正式规范/配置、样例及全部有效历史待验；本地追加一个 EC-299 提交，不远程推送。
+
+================ EC-298 及更早历史交付记录（原文保留） ================
+
 RGFormer v4.1.298 / EC-298 施工交付证据
 输入 Git：44da5c80daca5c80ee899a76c6007061ed35db4d
 输入 ZIP SHA256：26713e4e35bf13aa53848de2348e236b221524bdcac25996e0d9eb2e190c9497

@@ -1923,6 +1923,207 @@ class TestSampling(unittest.TestCase):
         self.assertTrue(torch.equal(state, torch.get_rng_state()))
 
 
+    def test_cpu_unsorted_long_run_exact_representative(self):
+        # A long integer run need not be in physical order. Its global
+        # admission scale must include every near coordinate; per-chunk
+        # refinement and lexicographic tie breaking must match the original
+        # complete XYZ sorter, including repeated source identities.
+        center = torch.full((3,), 1/32)
+        previous = torch.nextafter(center[0], torch.tensor(-float("inf")))
+        pairs = (
+            torch.tensor([[previous.item(), .01, .02],
+                          [center[0].item(), .01, .02]]),
+            torch.tensor([[.026985999196767807, .015474237501621246,
+                           .03189665824174881],
+                          [.026986001059412956, .015474236570298672,
+                           .03189665824174881]]),
+            torch.tensor([[.015625, .0390625, .03125],
+                          [.0390625, .015625, .03125]]),
+            torch.tensor([[.03125, .015625, .03125],
+                          [.03125, .03125, .015625]]),
+        )
+        far = torch.tensor([[.061, .061, .061]])
+        outside = torch.tensor([[-.5, -.5, -.5], [.5, .5, .5]])
+        before = torch.get_rng_state().clone()
+        kernel = data.spatial_squared_distance_key
+        for pair in pairs:
+            # Smaller XYZ and/or physically nearer candidates can first
+            # occur in later blocks; duplicate families straddle chunks.
+            points = torch.cat((outside[:1], far.repeat(4, 1),
+                                pair[1:2].repeat(7, 1),
+                                pair[:1].repeat(9, 1), outside[1:],
+                                pair.repeat((5, 1)), far))
+            grid = data._sampling_grid(points, 32)
+            rank = data._cpu_grid_rank(grid)
+            integer_order = torch.argsort(rank, stable=True)
+            full_order = data._stable_point_order(points, grid, packed_rank=rank)
+            member = (grid == 0).all(-1)
+            first = int((rank[integer_order] < rank[member][0]).sum())
+            length = int(member.sum())
+            expected = min(member.nonzero(as_tuple=True)[0].tolist(),
+                           key=lambda i: (float((points[i].double() -
+                                                center.double()).square().sum()),
+                                          tuple(points[i].tolist()), i))
+            sizes = []
+            powers = []
+
+            def observe_key(x, centers, power):
+                sizes.append(len(x))
+                powers.append(power.clone())
+                return kernel(x, centers, power)
+
+            with patch.object(data, "_CPU_REPRESENTATIVE_BLOCK_POINTS", 5), \
+                 patch.object(data, "_GRID_REFINEMENT_CHUNK", 3), \
+                 patch.object(data, "_CPU_COMPLETE_RUN_SORT_PACKED_MIN_POINTS", 1), \
+                 patch.object(data, "spatial_squared_distance_key", side_effect=observe_key):
+                pos = data._cpu_unsorted_large_grid_representative(
+                    points, grid, integer_order, first, length, 32)
+            self.assertEqual(int(integer_order[pos]), expected)
+            self.assertGreater(len(sizes), 1)
+            self.assertLessEqual(max(sizes), 3)
+            # Exact duplicates within a refinement workset are removed,
+            # but cross-workset families may be evaluated again.
+            self.assertLess(sum(sizes), 26)
+            self.assertEqual(torch.cat(powers).unique().numel(), 1)
+            with patch.object(data, "_CPU_REPRESENTATIVE_BLOCK_POINTS", 5):
+                reference = data._cpu_large_grid_representative(
+                    points, grid, full_order, first, length, 32)
+            self.assertEqual(int(full_order[reference]), expected)
+
+        # Single numeric near family, signed zero, and non-near rows.
+        # The earliest source keeps its stored sign; no compensated key.
+        same = torch.tensor([[-0., .03125, .03125],
+                             [0., .03125, .03125]])
+        # These zero-x candidates need the other coordinates at center;
+        # the distant row has a larger squared distance.
+        points = torch.cat((far.repeat(6, 1), same.repeat((9, 1))))
+        grid = data._sampling_grid(points, 32)
+        order = torch.arange(len(points))
+        with patch.object(data, "_CPU_REPRESENTATIVE_BLOCK_POINTS", 5), \
+             patch.object(data, "spatial_squared_distance_key",
+                          side_effect=AssertionError("single near family refined")):
+            result = data._cpu_unsorted_large_grid_representative(
+                points, grid, order, 0, len(points), 32)
+        self.assertEqual(result, 6)
+        self.assertEqual(points[result, 0].view(torch.int32).item(), -2147483648)
+
+        # A subnormal coordinate uses the existing numeric sort rather
+        # than imposing a new word-order/equality rule. Match the complete
+        # physical-order kernel, not an arbitrary higher-precision tie rule.
+        sub = torch.tensor(1, dtype=torch.int32).view(torch.float32)
+        points = torch.cat((same.repeat((5, 1)),
+                            torch.stack((sub, center[1], center[2]))[None],
+                            same.repeat((5, 1))))
+        grid = data._sampling_grid(points, 32)
+        order = torch.arange(len(points))
+        full_order = data._stable_point_order(points, grid, packed_rank=None)
+        with patch.object(data, "_CPU_REPRESENTATIVE_BLOCK_POINTS", 5), \
+             patch.object(data, "_CPU_COMPLETE_RUN_SORT_PACKED_MIN_POINTS", 1):
+            pos = data._cpu_unsorted_large_grid_representative(
+                points, grid, order, 0, len(points), 32)
+            expected = data._cpu_large_grid_representative(
+                points, grid, full_order, 0, len(points), 32)
+        self.assertEqual(int(order[pos]), int(full_order[expected]))
+        # A later bad block must not be hidden by an earlier finite winner.
+        bad = torch.cat((center.repeat(9, 1), torch.tensor([[1e20, 0., 0.]])))
+        with patch.object(data, "_CPU_REPRESENTATIVE_BLOCK_POINTS", 5), \
+             patch.object(data, "spatial_squared_distance_key",
+                          side_effect=AssertionError("refinement before finite gate")):
+            with self.assertRaisesRegex(data.DataError, "non-finite distance"):
+                data._cpu_unsorted_large_grid_representative(
+                    bad, torch.zeros_like(bad, dtype=torch.long),
+                    torch.arange(len(bad)), 0, len(bad), 32)
+        self.assertTrue(torch.equal(before, torch.get_rng_state()))
+
+    def test_cpu_unsorted_long_run_production_selectors(self):
+        # Actual raw scan size and normal network capacity. Dense and
+        # sparse encodable equal-capacity scans reject real near budgets.
+        # Dense over-capacity retains the original occupied-grid draw.
+        # Wide unencodable grids reuse integer discovery without a rank.
+        from itertools import permutations, product
+
+        cap, seed = 8192, 29901
+        before = torch.get_rng_state().clone()
+        cases = (("dense-equal", 32, cap), ("dense-over", 32, 9000),
+                 ("sparse-equal", 4096, cap), ("wide-equal", 2**24, cap))
+        for label, res, count in cases:
+            with self.subTest(selector=label):
+                wide = label.startswith("wide")
+                ids = torch.arange(count - 2 if wide else count)
+                if label.startswith("dense"):
+                    keys = torch.stack((ids//1024-16, ids//32%32-16,
+                                        ids%32-16), -1)
+                elif label.startswith("sparse"):
+                    keys = torch.stack(((ids//100-50)*31, (ids%100-50)*31,
+                                        ids*37%3000-1500), -1)
+                else:
+                    keys = torch.stack((ids//128-60, ids%128-64, ids%7-3), -1)
+                centers = (keys.float()+.5)*2/res
+                shifts = torch.tensor([[a*s, b*t, c*u]
+                                       for a,b,c in permutations((1,2,3))
+                                       for s,t,u in product((-1,1), repeat=3)],
+                                      dtype=torch.float32)/(8*res)
+                per = 25
+                cloud = (centers[:, None]+shifts[:per]).reshape(-1, 3)
+                # Make the overlong grid one of the actual selected ranks.
+                long_slot = (int(torch.randperm(count, generator=
+                             torch.Generator().manual_seed(seed))[:cap].min())
+                             if count > cap else 0)
+                cloud = torch.cat((cloud,
+                                   (centers[long_slot]+shifts[:per]).repeat(2800,1)))
+                if wide:
+                    cloud = torch.cat((cloud, torch.tensor(
+                        [[-.75, -.75, -.75], [.75, .75, .75]])))
+                cloud = cloud[torch.randperm(len(cloud), generator=
+                              torch.Generator().manual_seed(29902))]
+                # Noncontiguous input and mask-excluded nonfinite record.
+                cloud = torch.cat((cloud[:17], torch.full((1,3), float("nan")),
+                                   cloud[17:])).T.contiguous().T
+                mask = torch.ones(len(cloud), dtype=torch.bool)
+                mask[17] = False
+                valid = cloud[mask]
+                rank = data._cpu_grid_rank(data._sampling_grid(valid, res))
+                if wide:
+                    self.assertIsNone(rank)
+                elif label.startswith("sparse"):
+                    self.assertGreater(int(rank.max()), 4*len(valid))
+                else:
+                    self.assertLess(int(rank.max()), 4*len(valid))
+                # Independent full numerical sort with original complete
+                # sorted-run representative semantics, not the new reducer.
+                with patch.object(data, "_CPU_DENSE_COMPLETE_RUN_SORT_MIN_POINTS", 10**9), \
+                     patch.object(data, "_CPU_SPARSE_OCCUPANCY_MIN_POINTS", 10**9), \
+                     patch.object(data, "_CPU_UNENCODABLE_SELECTION_MIN_POINTS", 10**9), \
+                     patch.object(data, "_CPU_PACKED_ORDER_MIN_POINTS", 10**9):
+                    expected = data.spatial_sample(cloud, cap, res, seed, mask)
+                original_sort = data._stable_ranked_point_order
+                sizes = []
+
+                def observe_sort(x, rank, **kwargs):
+                    sizes.append(len(x))
+                    return original_sort(x, rank, **kwargs)
+
+                with patch.object(data, "_stable_point_order",
+                                  side_effect=AssertionError("whole-scan physical sort")), \
+                     patch.object(data, "_cpu_unsorted_large_grid_representative",
+                                  wraps=data._cpu_unsorted_large_grid_representative) as long, \
+                     patch.object(data, "_stable_ranked_point_order", side_effect=observe_sort), \
+                     patch.object(torch, "randperm", wraps=torch.randperm) as draw:
+                    actual = data.spatial_sample(cloud, cap, res, seed, mask)
+                long.assert_called_once()
+                self.assertEqual(long.call_args.args[4], 70025)
+                self.assertGreater(len(sizes), 1)
+                self.assertLessEqual(max(sizes), data._CPU_REPRESENTATIVE_BLOCK_POINTS)
+                self.assertEqual([c.args[0] for c in draw.call_args_list],
+                                 [count] if count > cap else [])
+                self.assertEqual(actual.indices.unique().numel(), cap)
+                self.assertTrue(torch.equal(actual.indices, expected.indices))
+                self.assertTrue(torch.equal(actual.points.view(torch.int32),
+                                            expected.points.view(torch.int32)))
+                self.assertTrue(torch.equal(actual.mask, expected.mask))
+                self.assertTrue(actual.mask.all())
+        self.assertTrue(torch.equal(before, torch.get_rng_state()))
+
     def test_cpu_dense_complete_run_fallback_default_capacity(self):
         # Production default resolution and capacity. Spread occupied
         # cells through a dense rank box with holes; every selected run
@@ -2509,11 +2710,14 @@ class TestSampling(unittest.TestCase):
              patch.object(data, "_CPU_REPRESENTATIVE_BLOCK_POINTS", 17), \
              patch.object(data, "_CPU_SPARSE_RUN_EXPANSION_MIN_POINTS", 1), \
              patch.object(data, "_CPU_SPARSE_RUN_EXPANSION_BLOCK_POINTS", 19):
-            for cloud, capacity, draw_seed, accepted in (
-                    (balanced, 8, compact_seed, True),
-                    (balanced, count, seed, False),
-                    (balanced, count + 5, seed, False),
-                    (heavy, cap, seed, False)):
+            # Equal and selected-overlong representative-only runs now
+            # finish through the bounded reducer. The overlong fill still
+            # rejects before a trial complement draw.
+            for cloud, capacity, draw_seed, accepted, long_run in (
+                    (balanced, 8, compact_seed, True, False),
+                    (balanced, count, seed, True, True),
+                    (balanced, count + 5, seed, False, False),
+                    (heavy, cap, seed, True, True)):
                 cloud = cloud[torch.randperm(len(cloud), generator=g)]
                 with self.subTest(capacity=capacity, accepted=accepted):
                     self.assertIsNone(data._cpu_grid_rank(data._sampling_grid(cloud, res)))
@@ -2523,9 +2727,12 @@ class TestSampling(unittest.TestCase):
                          patch.object(data, "_stable_point_order",
                                       wraps=data._stable_point_order) as fallback, \
                          patch.object(data, "_cpu_select_unencodable_over_capacity",
-                                      wraps=data._cpu_select_unencodable_over_capacity) as trial:
+                                      wraps=data._cpu_select_unencodable_over_capacity) as trial, \
+                         patch.object(data, "_cpu_unsorted_large_grid_representative",
+                                      wraps=data._cpu_unsorted_large_grid_representative) as long:
                         actual = data.spatial_sample(cloud, capacity, res, draw_seed)
                     trial.assert_called_once()
+                    self.assertEqual(long.call_count, int(long_run))
                     self.assertEqual(fallback.call_count, 0 if accepted else 1)
                     self.assertTrue(torch.equal(actual.indices, expected.indices))
                     self.assertTrue(torch.equal(actual.mask, expected.mask))
@@ -2644,10 +2851,14 @@ class TestSampling(unittest.TestCase):
             self.assertTrue(torch.equal(cloud[actual].view(torch.int32),
                                         cloud[expected].view(torch.int32)))
         with patch.object(data, "_CPU_REPRESENTATIVE_BLOCK_POINTS", 6), \
-             patch.object(data, "_stable_ranked_point_order",
-                          side_effect=AssertionError("sort before long-run rejection")):
-            self.assertIsNone(data._cpu_sort_complete_grid_run_blocks(
-                cloud, grid, integer_order, first, chosen_lengths, res))
+             patch.object(data, "_cpu_unsorted_large_grid_representative",
+                          wraps=data._cpu_unsorted_large_grid_representative) as long:
+            actual = data._cpu_sort_complete_grid_run_blocks(
+                cloud, grid, integer_order, first, chosen_lengths, res)
+        long.assert_called_once()
+        self.assertTrue(torch.equal(actual, expected))
+        self.assertTrue(torch.equal(cloud[actual].view(torch.int32),
+                                    cloud[expected].view(torch.int32)))
 
     def test_cpu_unencodable_under_capacity_complete_run_fill_actual_scan(self):
         # A real normalized grid whose integer box cannot be packed into
