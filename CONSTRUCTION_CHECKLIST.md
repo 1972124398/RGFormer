@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.315 / EC-315。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-314 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.316 / EC-316。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-315 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
 
 ## P0 · 数据与基础接口
 
@@ -1486,3 +1486,21 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项实�
 - `tests.foundation_data.TestSnapshot.test_datasets_accept_complete_cross_block_scientific_number`
 - `python -m unittest -q tests.foundation_data.TestStrictData tests.foundation_data.TestSnapshot tests.geometry_metrics.TestIndependentGeometryCLI tests.fixed_evaluation tests.full_workflow tests.training_cli`
 - `python -m unittest -v test_core`（统一待验）
+
+
+## EC-316 · 几何 JSON 参数银行逐字段组装与晚发校验
+
+- [x] 生产精简参考/预测读取在完整外层 JSON 校验成功后组装最终参数银行，逐字段精确分配和释放源块；训练 FP32 和评价 FP64 保持。
+- [x] 新增两项实际生产读取专项通过，严格数据模块22项通过；直接相关真实 CPU 回归69项（67通过、2环境跳过）。
+- [x] 50,000板件原新四字段 SHA256 逐项一致；合成训练/评价读取跟踪峰值分别下降20.27%/20.16%，不外推为 RSS 或速度收益。
+- [ ] 最终参数及源块仍随板数增长；合并某一字段时该字段的新旧数组短暂共存，最大字段 rotation 为每板9个标量，另有最后未满块、解码缓冲、稀疏 ID 和非 patches 元数据开销。新路径将源块持有到完整外层校验结束；对于很大的尾部元数据，内存改善幅度可能与合成普通文件不同。未宣称总内存固定、读取加速或无 OOM。目标 Windows/Python3.11/PyTorch2.10.0 cu128、CUDA BF16、真实多 worker RSS/供数、真实数据库学习、TensorBoard/第三方 PLY、完整 test_core 与 P5 统一待验；保留 EC-01 至 EC-315 全部有效待验。
+
+专项入口：
+
+- `tests.foundation_data.TestStrictData.test_geometry_bank_finalizes_one_field_at_a_time`
+- `tests.foundation_data.TestStrictData.test_geometry_bank_assembly_waits_for_complete_document`
+- `tests.foundation_data.TestStrictData.test_training_geometry_block_promotion_preserves_stored_bits`
+- `tests.foundation_data.TestStrictData.test_training_geometry_rejects_late_invalid_records_and_fp32_conversion`
+- `tests.foundation_data.TestSnapshot.test_datasets_consume_compact_geometry_without_changing_targets`
+- `python -m unittest -q tests.foundation_data.TestStrictData tests.foundation_data.TestSnapshot tests.geometry_metrics.TestIndependentGeometryCLI tests.fixed_evaluation tests.full_workflow tests.training_cli`
+- `python -m unittest -v test_core（统一待验）`

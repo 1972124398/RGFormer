@@ -1,3 +1,14 @@
+RGFormer v4.1.316 / EC-316 施工交付证据
+输入 Git：ce0ff1c2b80edcf302d3c78bcfb31377748337e7
+输入 ZIP SHA256：eb277c73060204881c4a61b0ca69d35dfc01e8201117097ae2ea2968fa6cd82a
+输出版本：v4.1.316 / EC-316；下一次有效生产修复 EC-317。
+生产改动：几何 JSON 参数银行逐字段组装与晚发校验；完整外层校验后逐字段申请最终连续数组、复制并释放源字段，保持严格语法/FP32/FP64/原数据契约。
+**实测与验证状态：** Linux / Python 3.13.5 CPU（实际 PyTorch、NumPy）。严格数据模块22项全部通过（1.327s，退出码0），包含两项新增专项，实际源数组弱引用验证和末尾非法文档拒绝。50,000板件、8,480,281字节合成参考 JSON 原新实际训练/评价读取四字段 SHA256 分别完全一致。tracemalloc 训练峰值6,102,744→4,865,622字节（降低20.27%），评价峰值12,111,302→9,669,561字节（降低20.16%）；单次跟踪耗时训练2.658→2.998s，评价2.659→2.981s，不宣称速度提升。仅度量合成读取 Python 跟踪分配，不是进程 RSS、真实 worker 供数或学习证据。直接相关真实 CPU 功能回归69项，67通过、2环境跳过、0失败/错误，51.311s，退出码0。覆盖严格数据读取、SQLite/spawn Dataset、独立 JSON 评价、固定评价、真实小容量训练/部署与训练 CLI。小容量回环实际完成2 update、4 draws、K=5；固定评价5槽 timeout、未产生 best；独立推理 timeout、95块已 ADD，独立 JSON F=0.0；不代表真实学习或正常 EOS 验收。非项目 spreadsheet runtime 启动预热告警未影响测试退出。未重跑全量 test_core。
+真实功能回归：python -m unittest -q tests.foundation_data.TestStrictData tests.foundation_data.TestSnapshot tests.geometry_metrics.TestIndependentGeometryCLI tests.fixed_evaluation tests.full_workflow tests.training_cli
+结果：69项，67通过、2环境跳过、0失败/错误，51.311s，退出码0。
+未验：最终参数及源块仍随板数增长；合并某一字段时该字段的新旧数组短暂共存，最大字段 rotation 为每板9个标量，另有最后未满块、解码缓冲、稀疏 ID 和非 patches 元数据开销。新路径将源块持有到完整外层校验结束；对于很大的尾部元数据，内存改善幅度可能与合成普通文件不同。未宣称总内存固定、读取加速或无 OOM。目标 Windows/Python3.11/PyTorch2.10.0 cu128、CUDA BF16、真实多 worker RSS/供数、真实数据库学习、TensorBoard/第三方 PLY、完整 test_core 与 P5 统一待验；保留 EC-01 至 EC-315 全部有效待验。
+交付方式：完整源码、配置、正式规范、样例、全部既有测试及本地 Git 历史；SHA256SUMS.txt 覆盖除自身之外的跟踪工作树文件。无远程推送。
+
 RGFormer v4.1.315 / EC-315 施工交付证据
 输入 Git：7eb3e41965b84ff67e1dd4c19e96e921ad56dd53
 输入 ZIP SHA256：e7552d7df9c969e815f7b2eaf271df5e65ee0d9519f3644be8893504075db618

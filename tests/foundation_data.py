@@ -10,6 +10,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
+import weakref
 from unittest.mock import patch
 
 import numpy as np
@@ -183,6 +184,101 @@ class TestStrictData(unittest.TestCase):
         for key, want in expected.items():
             self.assertEqual(empty.parameters[key].shape, (0, *want.shape[1:]))
         self.assertEqual(empty.document["termination"], "eos")
+
+    def test_geometry_bank_finalizes_one_field_at_a_time(self):
+        # Use actual streaming reads, including an incomplete final FP64
+        # staging block and a short converted FP32 block. Check storage
+        # lifetimes as well as the numeric result.
+        base = json.loads((DB.parent/"references/sample_001.json").read_text())
+        template = base.pop("patches")[0]
+        doc = {"patches": [
+            dict(template, patch_id=i, center=[i/7, -0.0, -5e-324],
+                 rotation=[[0., -1., -0.0], [1., 0., 0.], [0., 0., 1.]],
+                 length=1+i/9, width=.123456789012345, thickness=.02)
+            for i in range(8)], **base, "extra": {"note": "钢板"}}
+        path = self.write(json.dumps(doc, ensure_ascii=False), ".json")
+        full = data.read_geometry_json(path)
+        assemble = data._assemble_geometry_patch_bank
+        empty = np.empty
+        for training in (False, True):
+            expected = (full.training_tensors() if training else full.parameters)
+            keys = tuple(expected)
+            allocations = []
+
+            def observe(blocks, n, *, training=False):
+                self.assertEqual(n, 8)
+                self.assertEqual(len(blocks), 3)
+                refs = {key: [weakref.ref(block[key]) for block in blocks]
+                        for key in keys}
+
+                def allocate(shape, *, dtype):
+                    key = keys[len(allocations)]
+                    for previous in keys[:len(allocations)]:
+                        self.assertTrue(all(ref() is None for ref in refs[previous]))
+                    for pending in keys[len(allocations):]:
+                        self.assertTrue(all(ref() is not None for ref in refs[pending]))
+                    self.assertEqual(shape, tuple(expected[key].shape))
+                    allocations.append(key)
+                    return empty(shape, dtype=dtype)
+
+                with patch.object(data.np, "empty", new=allocate):
+                    bank = assemble(blocks, n, training=training)
+                self.assertTrue(all(ref() is None for group in refs.values()
+                                    for ref in group))
+                self.assertTrue(all(not block for block in blocks))
+                return bank
+
+            with (self.subTest(training=training),
+                  patch.object(data, "_GEOMETRY_JSON_PATCH_BLOCK", 3),
+                  patch.object(data, "_GEOMETRY_JSON_READ_CHARS", 37),
+                  patch.object(data, "_assemble_geometry_patch_bank", new=observe)):
+                if training:
+                    actual = {k: v.numpy() for k, v in
+                              data._read_training_geometry(path).items()}
+                else:
+                    compact = data.read_geometry_json(path, retain_patches=False)
+                    actual = compact.parameters
+                    self.assertEqual(compact.document,
+                                     {k: v for k, v in doc.items() if k != "patches"})
+                self.assertEqual(allocations, list(keys))
+                for key, value in actual.items():
+                    want = expected[key].numpy() if training else expected[key]
+                    self.assertEqual(value.dtype, want.dtype)
+                    self.assertEqual(value.shape, want.shape)
+                    self.assertTrue(value.flags.c_contiguous)
+                    self.assertEqual(value.tobytes(), want.tobytes())
+                    self.assertFalse(np.shares_memory(value, want))
+
+    def test_geometry_bank_assembly_waits_for_complete_document(self):
+        base = json.loads((DB.parent/"references/sample_001.json").read_text())
+        template = base.pop("patches")[0]
+        doc = {"patches": [dict(template, patch_id=i) for i in range(8)], **base}
+        text = json.dumps(doc)
+        invalid = (
+            (text + " trailing", "extra data"),
+            (text[:-1] + ', "patches":[]}', "duplicate JSON key"),
+            (text[:-1] + ', "extra":{"a":1,"a":2}}', "duplicate JSON key"),
+            (text.replace('"schema_version": 1', '"schema_version": 2'),
+             "invalid/missing schema_version"),
+            (text[:-1] + ', "generation":"autoregressive"}',
+             "reference cannot contain"),
+        )
+        # The complete numeric prefix must not trigger final contiguous
+        # allocation if any later part of the document is invalid.
+        with (patch.object(data, "_GEOMETRY_JSON_PATCH_BLOCK", 3),
+              patch.object(data, "_GEOMETRY_JSON_READ_CHARS", 37),
+              patch.object(data, "_assemble_geometry_patch_bank",
+                           side_effect=AssertionError("premature assembly")) as finish):
+            for content, message in invalid:
+                path = self.write(content, ".json")
+                for training in (False, True):
+                    with self.subTest(message=message, training=training):
+                        with self.assertRaisesRegex(data.DataError, message):
+                            if training:
+                                data._read_training_geometry(path)
+                            else:
+                                data.read_geometry_json(path, retain_patches=False)
+            finish.assert_not_called()
 
     def test_training_geometry_block_promotion_preserves_stored_bits(self):
         base = json.loads((DB.parent/"references/sample_001.json").read_text())

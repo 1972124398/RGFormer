@@ -2524,14 +2524,15 @@ def _store_geometry_patch(params, row, patch, i, reference, ids):
         patch.get("thickness"), f"patches[{i}].thickness", True)
 
 
-def _read_geometry_patch_bank(reader, reference, *, training=False):
-    """Build the requested numeric bank with the same strict FP64 parsing.
+def _read_geometry_patch_blocks(reader, reference, *, training=False):
+    """Decode validated numeric blocks with the same strict FP64 parsing.
 
     Evaluation accumulates original FP64 blocks. Training needs only FP32
     targets: reuse one FP64 staging block and convert each filled portion
     exactly as GeometryRecord.training_tensors does. Keep FP32 blocks, not
-    a complete FP64 reference, until the final contiguous bank is assembled.
-    FP32 validity is checked only after the entire JSON has been validated.
+    a complete FP64 reference. The outer reader validates the remaining
+    document before assembling the final contiguous bank. FP32 validity
+    is checked only after the entire JSON has been validated.
     """
     if reader.peek() != "[":
         raise DataError("invalid patches array")
@@ -2571,18 +2572,35 @@ def _read_geometry_patch_bank(reader, reference, *, training=False):
         blocks.append(_fp32_geometry_arrays(
             {key: value[:n % limit] for key, value in staging.items()}))
     del staging
-    if len(blocks) == 1 and (training or n == limit):
-        # A training block already owns exactly its used FP32 rows.
-        return blocks[0]
-    params = _geometry_arrays(n, dtype=np.float32 if training else np.float64)
-    for b, block in enumerate(blocks):
-        lo = b * limit
-        count = min(limit, n - lo)
-        for key in params:
-            params[key][lo:lo + count] = block[key][:count]
-        # Release the temporary numeric block as soon as copied.
-        blocks[b] = None
-        del block
+    return blocks, n
+
+
+def _assemble_geometry_patch_bank(blocks, n, *, training=False):
+    """Consume private blocks into exact-size, independent contiguous fields.
+
+    Allocate and finish one field before allocating the next. Releasing
+    each source field after its copy prevents two complete numeric banks
+    from coexisting during assembly. Only the used rows of an evaluation
+    tail block are copied; training blocks already have exact lengths.
+    """
+    if not blocks:
+        return _geometry_arrays(0, dtype=np.float32 if training else np.float64)
+    if len(blocks) == 1 and len(blocks[0]["center"]) == n:
+        return blocks.pop()
+
+    params = {}
+    # Snapshot the key order before consuming the first block's fields.
+    for key in tuple(blocks[0]):
+        target = np.empty((n, *blocks[0][key].shape[1:]),
+                          dtype=blocks[0][key].dtype)
+        lo = 0
+        for block in blocks:
+            source = block.pop(key)
+            count = min(len(source), n - lo)
+            target[lo:lo + count] = source[:count]
+            lo += count
+            del source
+        params[key] = target
     return params
 
 
@@ -2594,7 +2612,7 @@ def _read_geometry_compact(path, reference, *, training=False):
         reader.expect("{")
         doc = {}
         keys = set()
-        params = None
+        patch_blocks = None
         if reader.peek() != "}":
             while True:
                 key = reader.value()
@@ -2605,7 +2623,8 @@ def _read_geometry_compact(path, reference, *, training=False):
                 keys.add(key)
                 reader.expect(":")
                 if key == "patches":
-                    params = _read_geometry_patch_bank(reader, reference, training=training)
+                    patch_blocks = _read_geometry_patch_blocks(
+                        reader, reference, training=training)
                 else:
                     doc[key] = reader.value()
                 if reader.peek() == "}":
@@ -2615,9 +2634,12 @@ def _read_geometry_compact(path, reference, *, training=False):
         if reader.peek():
             raise DataError("extra data after JSON object")
         _validate_geometry_metadata(doc, reference)
-        if params is None:
+        if patch_blocks is None:
             raise DataError("invalid patches array")
-        return params, doc
+        # Do not allocate the final numeric bank for a document rejected
+        # by trailing syntax, duplicate keys or schema metadata.
+        blocks, n = patch_blocks
+        return _assemble_geometry_patch_bank(blocks, n, training=training), doc
 
 
 def read_geometry_json(path: str | Path, *, reference: bool = True,

@@ -1,3 +1,47 @@
+# RGFormer 施工证据 · v4.1.316 / EC-316
+
+## EC-316：几何 JSON 参数银行逐字段组装与晚发校验
+
+当前基线：v4.1.316 / EC-316；输入 v4.1.315 / `ce0ff1c2b80edcf302d3c78bcfb31377748337e7`（ZIP SHA256 `eb277c73060204881c4a61b0ca69d35dfc01e8201117097ae2ea2968fa6cd82a`）；下一次有效生产修复为 EC-317。
+
+**本轮生产优化：几何 JSON 参数银行逐字段组装与晚发校验。** DATA_SPEC §3.4、§7 与 DESIGN §7、§8.2 要求训练 FP32 目标和评价原始 FP64 参数保持独立、精确。EC-315 流式读取在 patches 数组结束时一次申请四个完整目标数组，此时仍持有全部源块；随后才验证外层剩余 JSON。EC-316 将逐板解码与最终银行组装分离，外层语法、重复键及元数据全部通过后才组装。逐字段申请精确长度的独立连续数组，按原板件顺序拷贝有效行并立即释放该源字段，完成一个字段后才申请下一个；单块精确长度直接转移所有权，空预测保持原形状。训练继续复用一个 FP64 暂存块，按原转换语义积累 FP32 块；固定/独立评价保留原始 FP64。公开完整文档接口、FP32 最终有限性和正尺寸判定、严格 JSON、ID、配置、采样、模型、损失和板数契约不变。
+
+**实测与验证状态：** Linux / Python 3.13.5 CPU（实际 PyTorch、NumPy）。严格数据模块22项全部通过（1.327s，退出码0），包含两项新增专项，实际源数组弱引用验证和末尾非法文档拒绝。50,000板件、8,480,281字节合成参考 JSON 原新实际训练/评价读取四字段 SHA256 分别完全一致。tracemalloc 训练峰值6,102,744→4,865,622字节（降低20.27%），评价峰值12,111,302→9,669,561字节（降低20.16%）；单次跟踪耗时训练2.658→2.998s，评价2.659→2.981s，不宣称速度提升。仅度量合成读取 Python 跟踪分配，不是进程 RSS、真实 worker 供数或学习证据。直接相关真实 CPU 功能回归69项，67通过、2环境跳过、0失败/错误，51.311s，退出码0。覆盖严格数据读取、SQLite/spawn Dataset、独立 JSON 评价、固定评价、真实小容量训练/部署与训练 CLI。小容量回环实际完成2 update、4 draws、K=5；固定评价5槽 timeout、未产生 best；独立推理 timeout、95块已 ADD，独立 JSON F=0.0；不代表真实学习或正常 EOS 验收。非项目 spreadsheet runtime 启动预热告警未影响测试退出。未重跑全量 test_core。
+
+**剩余边界：** 最终参数及源块仍随板数增长；合并某一字段时该字段的新旧数组短暂共存，最大字段 rotation 为每板9个标量，另有最后未满块、解码缓冲、稀疏 ID 和非 patches 元数据开销。新路径将源块持有到完整外层校验结束；对于很大的尾部元数据，内存改善幅度可能与合成普通文件不同。未宣称总内存固定、读取加速或无 OOM。目标 Windows/Python3.11/PyTorch2.10.0 cu128、CUDA BF16、真实多 worker RSS/供数、真实数据库学习、TensorBoard/第三方 PLY、完整 test_core 与 P5 统一待验；保留 EC-01 至 EC-315 全部有效待验。
+
+### 施工依据与实现
+
+- 本轮自主选择 EC-315 已记录的最终银行组装内存边界为一个生产 EC，不引入额外模型功能、缓存协议、数据格式或训练算法。基线同时保留全部源块并通过 `_geometry_arrays(n)` 一次分配四个目标字段；对于元数据在 patches 之后的文件，最终银行在剩余文档通过严格校验之前已经申请。该边界在实际 50,000 板件读取测量中得到可复核证据。
+- `rgformer/data.py` 将原 `_read_geometry_patch_bank` 拆成 `_read_geometry_patch_blocks` 和 `_assemble_geometry_patch_bank`。前者保留原严格解析、ID、FP64 写入、训练 FP32 分块转换及尾块语义；后者仅在 `_read_geometry_compact` 完整语法、重复顶层键、元数据验证和 patches 存在性检查成功后调用。任何末尾非法文档仍拒绝，不返回部分结果。
+- 逐字段目标数组以首块字段的真实 dtype/尾部形状申请精确 N 行，依输入顺序复制各块有效行并 `pop` 该字段，立即释放源数组。字段顺序保持 center、rotation、extent、thickness；最终独立连续、完整有效行、原位模式、独立重读和空预测形状保持。无需重新遍历 JSON、计数预扫描、追加容量约束或更换依赖。单块恰好 N 行直接转移，不作额外复制。
+- 新增实际生产读取专项：用弱引用核对每个目标字段申请时此前源字段均释放，下一字段仍保留；跨块 FP32/FP64 位级比较、尾块和元数据保留；完整板件前缀后的额外数据、重复 patches/嵌套键、错误 schema、禁止的参考生成元数据均不得触发最终银行组装。既有完整/精简文档、空预测、转换范围、实际 Dataset、训练和评价回归均通过。
+
+### 实测合成输入与证据
+
+- 输入 8,480,281 字节；50,000 板件，顺序 ID，中心 `[i/137, -0.0, -i/173]`，原始示例的旋转/尺寸；patches 后含必需元数据。使用独立 Python 进程、预加载依赖、Torch CPU 线程2、tracemalloc 仅覆盖实际生产读取/转换。
+- FP32 原新 SHA256：`{"center": "745ee90e50009113fbf52fa2b1628c21d9be086c7ea5b8c3713230843c21cc0c", "rotation": "3dcde5aa4ed3ecab91428f74fb2c480ab64902cd3918a5cc03c60b456ef9f4aa", "extent": "74f495c81f7042a1e4e96ce58c6011379ebfbb5741367968d6e608f133780816", "thickness": "30a742571752520ddaa5c54b3668f7ad344498d9cabde41a9a7c6ca958625447"}`。
+- FP64 原新 SHA256：`{"center": "73627b8c0778fe7a35132226f2ff02e498993e77c628ac0574957d727400f744", "rotation": "b75be6d336da8a190bb7a28820dc19d14fc4f16d44630d89a9f8c49257ceabf5", "extent": "ed18ca968e15d446f423a18ce5e86924e23ec6706e3a95fbe4a5835d0c6ab23e", "thickness": "3346faaedfa544e9cfda9adb14d2fad070a3086b2f4706acc4942561c95edb83"}`。
+- FP32 跟踪峰值：6,102,744 → 4,865,622 字节；最终跟踪存量 3,015,144 → 3,017,171 字节。
+- FP64 跟踪峰值：12,111,302 → 9,669,561 字节；最终跟踪存量 6,001,689 → 6,005,153 字节。
+- 单次跟踪耗时有增加，真实 RSS/供数和端到端权衡累计待验，不承诺速度或学习收益。
+
+统一专项入口：
+
+- `tests.foundation_data.TestStrictData.test_geometry_bank_finalizes_one_field_at_a_time`
+- `tests.foundation_data.TestStrictData.test_geometry_bank_assembly_waits_for_complete_document`
+- `tests.foundation_data.TestStrictData.test_training_geometry_block_promotion_preserves_stored_bits`
+- `tests.foundation_data.TestStrictData.test_training_geometry_rejects_late_invalid_records_and_fp32_conversion`
+- `tests.foundation_data.TestSnapshot.test_datasets_consume_compact_geometry_without_changing_targets`
+- `python -m unittest -q tests.foundation_data.TestStrictData tests.foundation_data.TestSnapshot tests.geometry_metrics.TestIndependentGeometryCLI tests.fixed_evaluation tests.full_workflow tests.training_cli`
+- `python -m unittest -v test_core（统一待验）`
+
+### 交付
+
+版本同步至 4.1.316；原正式规范、配置、模型网络、示例、完整 Git 历史及历史有效待验保持；下一次有效生产修复 EC-317。
+
+---
+
 # RGFormer 施工证据 · v4.1.315 / EC-315
 
 ## EC-315：训练参考几何 FP32 分块直建

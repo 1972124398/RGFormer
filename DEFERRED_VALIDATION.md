@@ -1,6 +1,6 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.315 / EC-315。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.316 / EC-316。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
@@ -2920,3 +2920,22 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu（CUDA 不可用），Geometry EMA �
 - `tests.foundation_data.TestSnapshot.test_datasets_accept_complete_cross_block_scientific_number`
 - `python -m unittest -q tests.foundation_data.TestStrictData tests.foundation_data.TestSnapshot tests.geometry_metrics.TestIndependentGeometryCLI tests.fixed_evaluation tests.full_workflow tests.training_cli`
 - `python -m unittest -v test_core`（统一待验）
+
+
+## EC-316 · 几何 JSON 参数银行逐字段组装与晚发校验
+
+本轮完成生产实现及真实 CPU 直接相关69项回归（67通过、2环境跳过、0失败/错误），全部原新合成读取四字段位级一致。完整 test_core 未重跑。
+
+- 目标 Windows/Python3.11/PyTorch2.10.0 cu128 复验逐字段最终组装、实际源存储寿命、尾块、训练转换、晚发 JSON/元数据错误、空预测及固定/独立评价原始精度。
+- 实际大参考/预测、不同板数、真实 worker spawn 和供数，比较峰值 RSS、读取耗时及训练吞吐。特别复验大体积末尾元数据时源块驻留的权衡；合成微测的跟踪峰值不能替代实际 RSS。单次跟踪耗时略增，不宣称提速。
+- 最终参数及源块仍随板数增长；合并某一字段时该字段的新旧数组短暂共存，最大字段 rotation 为每板9个标量，另有最后未满块、解码缓冲、稀疏 ID 和非 patches 元数据开销。新路径将源块持有到完整外层校验结束；对于很大的尾部元数据，内存改善幅度可能与合成普通文件不同。未宣称总内存固定、读取加速或无 OOM。目标 Windows/Python3.11/PyTorch2.10.0 cu128、CUDA BF16、真实多 worker RSS/供数、真实数据库学习、TensorBoard/第三方 PLY、完整 test_core 与 P5 统一待验；保留 EC-01 至 EC-315 全部有效待验。
+
+统一专项入口：
+
+- `tests.foundation_data.TestStrictData.test_geometry_bank_finalizes_one_field_at_a_time`
+- `tests.foundation_data.TestStrictData.test_geometry_bank_assembly_waits_for_complete_document`
+- `tests.foundation_data.TestStrictData.test_training_geometry_block_promotion_preserves_stored_bits`
+- `tests.foundation_data.TestStrictData.test_training_geometry_rejects_late_invalid_records_and_fp32_conversion`
+- `tests.foundation_data.TestSnapshot.test_datasets_consume_compact_geometry_without_changing_targets`
+- `python -m unittest -q tests.foundation_data.TestStrictData tests.foundation_data.TestSnapshot tests.geometry_metrics.TestIndependentGeometryCLI tests.fixed_evaluation tests.full_workflow tests.training_cli`
+- `python -m unittest -v test_core（统一待验）`
