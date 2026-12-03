@@ -7286,6 +7286,129 @@ class TestComponents(unittest.TestCase):
                         if k >= 4 and weight >= .5 and first_weight == weight:
                             self.assertTrue(torch.isfinite(actual).all())
 
+    def test_gc_weight_normalization_stable_forward_ad(self):
+        from torch.autograd import forward_ad as fad
+
+        tiny = 2.**-149
+        hi = torch.finfo(torch.float32).max
+        # The JVP is not the transposed Jacobian: exact numerator
+        # dw_i*(sum(w)+EPS) - w_i*sum(dw), with the native stored D.
+        w0 = torch.tensor([[1.,0.,0.,0.,0.,0.],
+                           [.5,.5,.5,.5,.5,0.],
+                           [.5,.5,.5,.5,.5,0.],
+                           [.5,.5,.5,.5,.5,0.],
+                           [0.,0.,0.,0.,0.,0.],
+                           [.5,.5,.5,.5,.5,0.],
+                           [0.,0.,0.,0.,0.,0.]])
+        d0 = torch.tensor([[1.,0.,0.,0.,0.,float("nan")],
+                           [2.**100,1.,-2.**100,0.,0.,float("nan")],
+                           [-2.**100,-1.,2.**100,0.,0.,float("nan")],
+                           [hi,hi,-hi,0.,0.,float("nan")],
+                           [tiny,-tiny,0.,0.,0.,float("nan")],
+                           [0.,0.,tiny,-2*tiny,0.,float("nan")],
+                           [float("nan")]*6])
+        mask = torch.tensor([[True]*5+[False]]*6+[[False]*6])[:,None,:]
+        for budget in (3,65536):
+            for sign in (1.,-1.):
+                w = w0.repeat(2,1,1).transpose(0,1).requires_grad_()
+                d = (sign*d0).repeat(2,1,1).transpose(0,1)
+                denom = EPS + w.detach().sum(-1,keepdim=True)
+                expected = torch.zeros_like(w,dtype=torch.int32)
+                for i in range(6):
+                    ww = [Fraction.from_float(float(a)) for a in w0[i,:5]]
+                    dd = [Fraction.from_float(float(a)) for a in sign*d0[i,:5]]
+                    den = Fraction.from_float(float(denom[i,0,0]))
+                    for j in range(5):
+                        n = dd[j]*(sum(ww)+Fraction.from_float(EPS))-ww[j]*sum(dd)
+                        expected[i,:,j] = _rational_reference_bits(n/den**2)
+                with patch("rgformer.convolution._WEIGHTED_REPAIR_ITEMS",budget), patch(
+                        "rgformer.components._WEIGHTED_REPAIR_ITEMS",budget):
+                    for grad_mode, primal in ((True,w),(False,w),(True,w.detach())):
+                        with torch.set_grad_enabled(grad_mode), fad.dual_level():
+                            p, dp = fad.unpack_dual(_normalize_gc_weights(
+                                fad.make_dual(primal,d),mask))
+                        self.assertTrue(torch.equal(p,w.detach()/denom))
+                        self.assertEqual(dp.contiguous().view(torch.int32).tolist(),
+                                         expected.tolist())
+
+        # Ordinary reverse-on-forward must retain both operand graphs.
+        w = torch.tensor([[.2,.3,.6],[.5,.2,0.]],requires_grad=True)
+        d = torch.tensor([[.1,-.3,.7],[.2,-.2,9.]],requires_grad=True)
+        mask = torch.tensor([[True,True,True],[True,True,False]])
+        with fad.dual_level():
+            _, dp = fad.unpack_dual(_normalize_gc_weights(fad.make_dual(w,d),mask))
+        probe = torch.tensor([[.4,-.2,.3],[.1,.9,0.]])
+        actual = torch.autograd.grad((dp*probe).sum(),(w,d))
+        rw = w.detach().double().requires_grad_()
+        rd = d.detach().double().requires_grad_().masked_fill(~mask,0.)
+        den = EPS+rw.sum(-1,keepdim=True)
+        ref = ((rd-rw/den*rd.sum(-1,keepdim=True))/den).masked_fill(~mask,0.)
+        refs = torch.autograd.grad((ref*probe.double()).sum(),(rw,rd))
+        torch.testing.assert_close(actual[0],refs[0].float(),rtol=5e-6,atol=1e-7)
+        torch.testing.assert_close(actual[1],refs[1].float().masked_fill(~mask,0.),
+                                   rtol=5e-6,atol=1e-7)
+
+        # Empty axis and real nonfinite directions retain their semantics.
+        with fad.dual_level():
+            for w in (torch.empty(2,0),torch.tensor([[.2,.5]])):
+                d = torch.full_like(w,float("inf"))
+                _, dp = fad.unpack_dual(_normalize_gc_weights(fad.make_dual(w,d),
+                                                              torch.ones_like(w,dtype=torch.bool)))
+                if w.numel():
+                    self.assertFalse(torch.isfinite(dp).any())
+                else:
+                    self.assertEqual(dp.shape,w.shape)
+
+    def test_gc_normalization_forward_ad_real_grouped_messages(self):
+        from torch.autograd import forward_ad as fad
+
+        cfg = gc_config(bottleneck_dim=2, kernel_hidden_dims=[],
+                        position_hidden_dims=[], weight_hidden_dims=[],
+                        stats_hidden_dims=[], scale_gate_hidden_dims=[],
+                        include_unweighted_mean=False, use_eigenvalues=False,
+                        radius_factor=3.)
+        net = GeometryConvolution(2,1,[1],cfg).eval()
+        with torch.no_grad():
+            for param in net.parameters():
+                param.zero_()
+            net.source.weight.copy_(torch.eye(2))
+            sc = net.scales[0]
+            sc.weight.mlp.first.weight[0,0] = 1.
+            sc.position.last.bias[0] = 1.
+            net.out.weight[0,2] = 1.
+        xyz = torch.zeros(2,3,3)
+        mask = torch.tensor([[True,True,False],[False,False,False]])
+        geo = Neighborhood.same_set(xyz,mask,max_neighbors=1,query_chunk=1)
+        x = torch.zeros(2,2,3,2)
+        d = torch.zeros_like(x)
+        d[0,0,:,0],d[0,1,:,0] = 4.,-4.
+        x = x.masked_fill(~mask[:,None,:,None],float("nan")).requires_grad_()
+        d = d.masked_fill(~mask[:,None,:,None],float("nan"))
+        # Single valid edge w=.5, dw=+/-1, fixed message=1.
+        den = float(torch.tensor(.5)+EPS)
+        expected = EPS/den**2
+        for bf16 in (False,True):
+            for chunk in (1,3):
+                tangents = []
+                for grad_mode in (True,False):
+                    with torch.set_grad_enabled(grad_mode), torch.autocast(
+                            "cpu",dtype=torch.bfloat16,enabled=bf16), fad.dual_level():
+                        y, dy = fad.unpack_dual(net(fad.make_dual(x,d),geo,
+                                                     message_chunk=chunk))
+                    expected_tensor = torch.zeros_like(dy)
+                    expected_tensor[0,0,:2,0] = expected
+                    expected_tensor[0,1,:2,0] = -expected
+                    torch.testing.assert_close(dy,expected_tensor,rtol=0.,atol=0.)
+                    self.assertTrue(torch.isfinite(y).all())
+                    tangents.append(dy)
+                self.assertTrue(torch.equal(*tangents))
+        # Ordinary training VJP remains live through the same learned edge.
+        net.zero_grad(set_to_none=True)
+        net(x,geo,message_chunk=1)[0,0,:2].sum().backward()
+        self.assertTrue(torch.isfinite(x.grad).all())
+        self.assertGreater(x.grad[0,0,0,0].item(),0.)
+        self.assertEqual(x.grad.masked_select(~mask[:,None,:,None]).count_nonzero().item(),0)
+
     def test_gc_weight_normalization_hessian_and_invalid_rows(self):
         # Ordinary second derivatives must still differentiate D and p.
         mask = torch.tensor([[True, True, False], [True, True, True]])

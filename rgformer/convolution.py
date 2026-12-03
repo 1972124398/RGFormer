@@ -24,7 +24,7 @@ from .components import (MLP, fp32, fp32_geometry_tanh, gather_tokens,
                          _WEIGHTED_REPAIR_ITEMS, _stored_fp32_nonzero)
 from ._fp32_words import (_two_sum, _exact_four_term_sum, _exact_six_product_sum,
                           _accumulate_fp32_products, _carry_product_digits,
-                          _round_fp32_radix_divide_square)
+                          _round_fp32_radix_divide_square, _radix_magnitude)
 from .geometry import EPS
 from .numeric_contract import require_fp32_scalar
 from .measurement import geometry_phase
@@ -518,6 +518,126 @@ class _RepairedGCWeightVJP(torch.autograd.Function):
         return grad_output, None
 
 
+@torch.no_grad()
+def _repair_gc_weight_jvp(weights, direction, denominator, ordinary, rows, valid):
+    """Exact selected-row JVP with the same stored-D contract as the VJP.
+
+    Share W=sum(w) and T=sum(dw) across the row. In 2**-298 units the
+    numerator is dw_i*(W+EPS) - w_i*T, not (dw_i-p_i*T)*rounded_D.
+    T is signed and can be much wider than FP32 even with finite D.
+    Decode the two mass banks from actual FP32 storage; never construct a
+    rounded FP32 T or a K-by-K Jacobian in the repair.
+    """
+    ix_all = rows.nonzero(as_tuple=True)
+    if ix_all[0].numel() == 0:
+        return ordinary
+    width = weights.shape[-1]
+    wbank, dbank = weights.unsqueeze(-2), direction.unsqueeze(-2)
+    vbank = valid.expand_as(weights).unsqueeze(-2)
+    # A single stored minimum subnormal turns the product accumulator
+    # into a sum in 2**-149 units, including subnormal inputs on FTZ devices.
+    unit = weights.new_ones((), dtype=torch.int32).view(torch.float32).expand_as(wbank)
+    row_chunk = max(1, _WEIGHTED_REPAIR_ITEMS // width)
+    repaired = ordinary.detach().clone()
+    for start in range(0, ix_all[0].numel(), row_chunk):
+        ix = tuple(i[start:start + row_chunk] for i in ix_all)
+        weight_mass, wf = _product_row_digits((wbank, unit), ix, width, weights.device)
+        direction_mass, df = _product_row_digits((dbank, unit), ix, width, weights.device)
+        wm, wn = _radix_magnitude(weight_mass)
+        tm, tn = _radix_magnitude(direction_mass)
+        # W is nonnegative and bounded by finite D (10 limbs). T can
+        # contain up to 2**63 finite FP32 terms (12 limbs). The defensive
+        # guards also keep scatter indices within the allocated numerator.
+        good = (wf & df & ~wn & (wm[:, 10:] == 0).all(-1)
+                & (tm[:, 12:] == 0).all(-1))
+        live = good.nonzero(as_tuple=True)[0]
+        if live.numel() == 0:
+            continue
+        ix = tuple(i[live] for i in ix)
+        wm, tm, tn = wm[live, :10], tm[live, :12], tn[live]
+        den = denominator[ix]
+        lane_chunk = max(1, _WEIGHTED_REPAIR_ITEMS // live.numel())
+        for k in range(0, width, lane_chunk):
+            rr, key = vbank[ix + (slice(k, min(k + lane_chunk, width)),)].nonzero(
+                as_tuple=True)
+            if rr.numel() == 0:
+                continue
+            at = tuple(i[rr] for i in ix)
+            lane = at + (key + k,)
+            dw, w = dbank[lane], wbank[lane]
+            # 22 limbs also accommodate the last *zero* scatter word
+            # of a 12-limb mass times the largest FP32 significand.
+            numerator = torch.zeros((rr.numel(), 22), dtype=torch.int64,
+                                    device=weights.device)
+            _accumulate_probability_mass_product(numerator, wm[rr], dw)
+            _accumulate_probability_mass_product(
+                numerator, tm[rr], torch.where(tn[rr], w, -w))
+            eps = dw.new_tensor(_GC_EPS_WORDS).expand(dw.numel(), -1)
+            _accumulate_fp32_products(numerator, eps, dw[:, None].expand_as(eps))
+            value = _round_fp32_radix_divide_square(numerator, den[rr])
+            repaired[at[:-1] + (key + k,)] = value
+    return repaired
+
+
+def _gc_weight_direction(weights, valid, dweights):
+    """Analytic GC JVP with value-only recovery of exceptional rows.
+
+    J is not symmetric: the reduction in a JVP is sum(dw), not the
+    probability-weighted upstream dot used by the VJP. Retain a live
+    quotient expression for ordinary mixed derivatives.
+    """
+    with fp32(weights):
+        d = dweights.float().masked_fill(~valid, 0.)
+        denominator = EPS + weights.sum(-1, keepdim=True)
+        normalized = weights / denominator
+        if weights.shape[-1] == 0:
+            return d / denominator
+        with torch.no_grad():
+            # A finite direction sum can overflow even when the final
+            # quotient is representable. Keep the live mixed-derivative
+            # graph in a fixed binary working unit on wide rows; exact
+            # recovery below still reads the *original* direction bank.
+            wide = (torch.isfinite(d).all(-1, keepdim=True)
+                    & (d.detach().abs().amax(-1, keepdim=True) >= 2.**96))
+            scale_down = torch.where(wide, 2.**-96, 1.)
+            scale_up = torch.where(wide, 2.**96, 1.)
+        work = d * scale_down
+        total = work.sum(-1, keepdim=True)
+        correction = normalized * total
+        residual = work - correction
+        ordinary = ((residual / denominator) * scale_up).masked_fill(~valid, 0.)
+        with torch.no_grad():
+            info = torch.finfo(torch.float32)
+            mass = work.detach().abs().sum(-1, keepdim=True)
+            scale = work.detach().abs() + correction.detach().abs()
+            active = _stored_fp32_nonzero(d)
+            weighted = _stored_fp32_nonzero(weights) & active.any(-1, keepdim=True)
+            finite = (torch.isfinite(weights).all(-1, keepdim=True)
+                      & (weights >= 0.).all(-1, keepdim=True)
+                      & torch.isfinite(d).all(-1, keepdim=True)
+                      & torch.isfinite(denominator) & (denominator >= EPS))
+            # A risky direction sum affects even lanes with dw_i=0.
+            # Also repair near roots, tiny intermediate/final products
+            # and finite upper-boundary values before losing EPS or a tail.
+            risky_sum = (~torch.isfinite(total) | ~torch.isfinite(mass)
+                         | ((mass > 0.) & (total.abs() <= mass * (32 * info.eps))))
+            risky_lane = ((~torch.isfinite(scale) | ~torch.isfinite(ordinary))
+                          | ((scale > 0.) & (residual.abs() <= scale * (32 * info.eps)))
+                          | ((ordinary.abs() <= 2 * info.tiny) & (active | weighted))
+                          | ((correction.abs() <= 2 * info.tiny) & weighted)
+                          | (ordinary.abs() >= info.max - 2.**105))
+            rows = (finite & active.any(-1, keepdim=True)
+                    & (wide | risky_sum | (valid & risky_lane).any(-1, keepdim=True)))
+            repaired = _repair_gc_weight_jvp(weights.detach(), d.detach(),
+                                             denominator.detach(), ordinary, rows, valid)
+        if repaired is ordinary:
+            return ordinary
+        # As in the existing VJP repair, only the analytic expression
+        # owns derivatives. Integer selection never enters the live graph.
+        return (_RepairedGCWeightVJP.apply(ordinary, repaired)
+                if torch.is_grad_enabled() and ordinary.requires_grad else repaired)
+
+
 class _GCWeightNormalization(torch.autograd.Function):
     """Normalize nonnegative masked edge weights with the specified EPS mass.
 
@@ -533,7 +653,15 @@ class _GCWeightNormalization(torch.autograd.Function):
         denominator = EPS + weights.sum(dim=-1, keepdim=True)
         normalized = weights / denominator
         ctx.save_for_backward(weights, valid, denominator, normalized)
+        ctx.save_for_forward(weights, valid)
         return normalized
+
+    @staticmethod
+    def jvp(ctx, dweights, _valid):
+        weights, valid = ctx.saved_tensors
+        if dweights is None:
+            return torch.zeros_like(weights)
+        return _gc_weight_direction(weights, valid, dweights)
 
     @staticmethod
     def backward(ctx, grad_output):
@@ -742,7 +870,8 @@ class _GCWeightNormalization(torch.autograd.Function):
 
 def _normalize_gc_weights(weights: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
     """FP32 GC normalization; caller has already zeroed invalid weights."""
-    if torch.is_grad_enabled() and weights.requires_grad:
+    if ((torch.is_grad_enabled() and weights.requires_grad)
+            or torch.autograd.forward_ad.unpack_dual(weights).tangent is not None):
         return _GCWeightNormalization.apply(weights, valid)
     return weights / (EPS + weights.sum(dim=-1, keepdim=True))
 

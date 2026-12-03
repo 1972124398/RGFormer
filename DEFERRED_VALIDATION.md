@@ -1,10 +1,10 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.216 / EC-216。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.217 / EC-217。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-本轮新增 EC-216 共享 FP32 特征池化稳定 JVP 与实际通道注意力及相关专项，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
+本轮新增 EC-217 GC 含 ε 邻边权重归一化稳定 JVP 与真实分组消息及相关专项，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -1433,3 +1433,19 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项功�
 - `tests.geometry_convolution.TestComponents.test_channel_attention_pooling_forward_ad`
 
 目标设备重点核查有限宽指数精确协方差、次正规/FTZ、单次舍入、实际 BF16 CA 与两银行 mask 隔离、候选同步和工作区；其余33项直接相关回归入口见 CONSTRUCTION_REPORT.md，所有历史有效待验保持。
+
+
+## EC-217 · GC 含 ε 邻边权重归一化稳定 JVP 与真实分组消息
+
+EC-217 自主选择 EC-216 明确保留的 GC 含 ε 权重归一化 forward AD 缺口（DESIGN §3.2、§8.3）。基线实测 `_normalize_gc_weights` 的真实 dual 在有反向图时抛出 `NotImplementedError`；no_grad 时 w=[1,0,0]、dw=[1,0,0] 的主边方向为 9.5367431640625e-7，未保留正确 ε 残余。`rgformer/convolution.py` 为 `_GCWeightNormalization` 增加 JVP 与实际 dual 分流，保持普通前向及既有 VJP 不变。归一化雅可比非对称：JVP 为 `(dw-p*sum(dw))/D`，不能直接复用 VJP 的加权 upstream 点积。普通局部方向保留活的解析图；有限宽方向用 2**-96 工作单位控制中间范围。对选中的有限风险行，从实际存储因子共享累计 W=sum(w)、T=sum(dw)，按 `dw_i*(W+EPS)-w_i*T` 在 2**-298 整数单位构造精确有符号分子，复用既有 EPS 拆字、存储 FP32 D=EPS+sum(w)、radix-2**30 累加及除 D**2 最近偶数舍入。W/T 分别使用10/12 limb 有界质量，22 limb 分子容纳最宽方向和安全 scatter 下标；按原65536项工作预算分行与分邻边块，无 K×K Jacobian 或新增 FP64 生产算子。修复值与解析图分离，普通 mixed AD 保持两因子依赖；无效方向先 mask，真实非有限不进入整数恢复。主边 JVP 恢复为约 9.99998e-7，宽方向相消和方向和超范围也保留可表示最终结果。原正式公式、配置、模型参数、权重 schema、训练 VJP 与 checkpoint 语义不变。同时发现输入包 VERSION 为4.1.216、`rgformer.__version__` 仍为4.1.215，本轮两处同步为4.1.217。
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，CPU线程2，新增2项功能专项及18项直接相关旧回归同次全部通过（20项，2.543秒，0失败、0错误、0跳过，退出码0）。独立 Fraction 最近偶数参考核对选中行实际 FP32 存储值，覆盖正负方向、2**100 宽跨度相消、有限最大值方向和超范围、次正规尾、零权重、无效 NaN 方向、全空行、非连续分组/广播 mask、强制跨行与邻边分块、带图/no_grad/无反向图。独立 FP64 参考验证普通 reverse-on-forward mixed AD 的权重与方向依赖；空轴与真实非有限传播通过。真实分组 GeometryConvolution 经学习 edge logit、Sigmoid、含 ε 归一化、固定消息、尺度融合与输出投影，在 FP32/BF16、正负方向、两种 chunk、no_grad 与带图模式得到独立 ε 导数参考，NaN padding 与全空样本隔离，普通训练反向有限。旧 GC 精确 VJP、真实分组边梯度、直接公式、GC/CGC 消息及 CPU BF16 和共享加权/Softmax JVP 回归通过。解释器启动时与工程无关的 spreadsheet runtime warmup 警告及 Torch JIT 弃用警告不影响 unittest 退出码。
+
+自主范围为 GC 权重归一化和固定几何真实分组 GC 的局部 `torch.autograd.forward_ad` 特征方向（不启用 checkpoint）。选择条件为方向最大幅值≥2**96、方向和或残差相对抵消（32×FP32 epsilon）、非有限中间结果、极小/上界结果及极小竞争项；仅入选且满足有限非负权重、有限方向、有限存储 D 的行承诺上述数学分子的单次舍入。普通未选行仍为 FP32 近似；不恢复上游 BF16/FTZ 已丢失位，不有限化真实非有限，不承诺宽/极端混合高阶导数正确舍入。现有 VJP 的 `_RepairedGCWeightVJP` 仍无独立 jvp，故不宣称 forward-over-reverse、任意整网 forward AD、几何/监督自定义算子、离散索引微分、非重入 checkpoint forward AD、torch.func.jvp 或 vmap 支持。新增 JVP 候选选择、索引 nonzero（目标设备同步可能）、22 limb 工作区和整行方向/修复银行的实际资源成本待测；65536项为局部工作预算非全局内存上限。无 dual 且无反向图路径新增公开 unpack_dual 查询，不宣称加速。CUDA 不可用；目标 Windows/Python3.11/CUDA FP32/BF16、FTZ、整数 scatter/reduction、正式容量资源、长序列吞吐、真实数据学习与正常 EOS、真实 TensorBoard、第三方 PLY、P5 实测、全量 test_core/CLI/完整训练均待最终集中验证。EC-01 至 EC-216 全部历史有效待验（含 EC-200 未完成扩展28项回归）继续保留；不要求用户逐轮分散验证。
+
+目标设备专项入口（最终集中验证）：
+
+- `tests.geometry_convolution.TestComponents.test_gc_weight_normalization_stable_forward_ad`
+- `tests.geometry_convolution.TestComponents.test_gc_normalization_forward_ad_real_grouped_messages`
+
+其余18项直接相关回归入口见 CONSTRUCTION_REPORT.md；重点验证目标设备宽方向整数质量、次正规/FTZ、分块、真实 BF16 消息链路及工作区。所有历史有效待验保持。
