@@ -1,4 +1,24 @@
-# RGFormer 施工证据 · v4.1.222 / EC-222
+# RGFormer 施工证据 · v4.1.223 / EC-223
+
+## EC-223 · 匹配后 D4 角点稳定 JVP 与阶段监督
+
+**状态：** 源码施工完成；CPU 专项通过，目标实机验收待执行。输入 v4.1.222 / Git `d0f37810540afeb65b86ccbd7e3d77e811e15853`；输入 ZIP SHA256 `8c86dc1dc8aaa45c16e0d6cefac4a07fb52bbd614b299890f442b5f20365505a`。
+
+### 缺陷与生产实现
+
+EC-223 自主选择 EC-222 明确保留的 selected corner forward AD 缺口（DESIGN §5.2–§5.5、§6.1、§8.3）。在真实 dual 路径中，于补偿角点差内核之前解包中心与相对角点的 primal/direction，仅原值进入既有几何补偿、宽向量、D4 与 joint cost 选择；保留原 first-minimum/Hungarian 决策、原训练 VJP、原 forward 数值和公开三字段 PlateCostTerms。使用同一选中排列收集 pred/ref 中心及相对角点的四项实际存储方向，以 `_exact_four_term_sum` 一次舍入，保留正常尺度 mixed AD live 图。普通和宽几何均以原选中向量（宽向量为 1/8 单位，方向仍为物理单位）计算 radial SmoothL1 的方向，不从已经舍入的 per-pair loss 反推导数。二次区使用 beta 公分母，线性区使用归一化 beta/物理范数的共享 FP32 系数，单轴线性精确为 ±1；采用 2**-640 单位的 40 个 radix-2**30 有符号 limbs，在每块最多 4092 个坐标产品中，将三个实际存储 FP32 因子的 72 位尾数乘积分拆后精确累加。stage 路径跨块共用银行，乘实际 stage 权重尾数，除以真实板数与 beta 尾数，合并 remainder sticky，再恢复 1/4 与二进制指数并一次 RN-even 写回。避免逐坐标、逐角点、逐板方向提前舍入或溢出。`_reduce_matched_plate` 复用完整原 primal/VJP，并支持角点-only、厚度-only 与同时几何方向；角点与厚度阶段 action 各自舍入后相加，未承诺跨分支一次舍入。无新增 FP64 生产设备算子、外部依赖、持久参数或板数上限。
+
+### 实际功能证据
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程 2。新增三项功能专项通过（3.718 秒）。完整 `tests.set_supervision` 模块 75 项（74 通过、1 跳过、0 失败、0 错误，79.859 秒，退出码 0）。 新增测试覆盖宽指数有符号抵消、跨块归约、真实 D4/Hungarian 与普通/极小阶段权重、原 primal 及训练 VJP、no_grad 与正常尺度 mixed AD、实际两板三步 FP32/BF16 样本参考角点方向至总损失。首次新增专项的 BF16 极小 stage 样本方向真实舍入为零，因此将独立参考方向统一乘 32 以覆盖可表示非零的极小结果；未改变生产损失或阈值。
+
+- `tests.set_supervision.TestPlateSetMath.test_selected_corner_direction_signed_reduction`
+- `tests.set_supervision.TestPlateSetMath.test_matched_corner_forward_ad_preserves_assignment_and_reverse`
+- `tests.set_supervision.TestRealSampleSupervision.test_real_target_corner_forward_ad_reaches_sample_objective`
+
+### 适用边界与待验
+
+本轮范围为已选择 D4 后角点局部 forward AD 及实际 N+1 样本参考角点方向；不承诺预测头任意参数方向经全自回归模型的 forward AD、torch.func/vmap、非重入 checkpoint forward AD 或极端高阶 AD。四项方向先形成实际存储 FP32 角点方向，若其真实和已经超 FP32，后续不恢复该已丢失方向。二次区和单轴线性以实际存储因子精确归约；非单轴线性范数及共享系数仍为归一化 FP32 近似，不宣称无理数径向斜率全域正确舍入。离散匹配/排列/分支边界不求导。真实非有限方向按普通公式传播。角点与厚度及 EOS 不作跨分支一次舍入；若分别舍入后抵消或先超范围，仍待后续实证处理。无目标 CUDA BF16/FTZ、长序列资源或真实工业数据验收；普通无 dual 路径保留原数学但未实测目标开销。累计历史待验不取消。
 
 ## EC-222 · 加权厚度稳定 JVP 与匹配后阶段监督
 

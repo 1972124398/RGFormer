@@ -1,6 +1,12 @@
-# RGFormer 项目状态 · EC-222
+# RGFormer 项目状态 · EC-223
 
 ## 当前基线
+
+- 输入 Git `d0f37810540afeb65b86ccbd7e3d77e811e15853`；EC-223 自主选择 EC-222 明确保留的 selected corner forward AD 缺口（DESIGN §5.2–§5.5、§6.1、§8.3）。在真实 dual 路径中，于补偿角点差内核之前解包中心与相对角点的 primal/direction，仅原值进入既有几何补偿、宽向量、D4 与 joint cost 选择；保留原 first-minimum/Hungarian 决策、原训练 VJP、原 forward 数值和公开三字段 PlateCostTerms。使用同一选中排列收集 pred/ref 中心及相对角点的四项实际存储方向，以 `_exact_four_term_sum` 一次舍入，保留正常尺度 mixed AD live 图。普通和宽几何均以原选中向量（宽向量为 1/8 单位，方向仍为物理单位）计算 radial SmoothL1 的方向，不从已经舍入的 per-pair loss 反推导数。二次区使用 beta 公分母，线性区使用归一化 beta/物理范数的共享 FP32 系数，单轴线性精确为 ±1；采用 2**-640 单位的 40 个 radix-2**30 有符号 limbs，在每块最多 4092 个坐标产品中，将三个实际存储 FP32 因子的 72 位尾数乘积分拆后精确累加。stage 路径跨块共用银行，乘实际 stage 权重尾数，除以真实板数与 beta 尾数，合并 remainder sticky，再恢复 1/4 与二进制指数并一次 RN-even 写回。避免逐坐标、逐角点、逐板方向提前舍入或溢出。`_reduce_matched_plate` 复用完整原 primal/VJP，并支持角点-only、厚度-only 与同时几何方向；角点与厚度阶段 action 各自舍入后相加，未承诺跨分支一次舍入。无新增 FP64 生产设备算子、外部依赖、持久参数或板数上限。
+- Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程 2。新增三项功能专项通过（3.718 秒）。完整 `tests.set_supervision` 模块 75 项（74 通过、1 跳过、0 失败、0 错误，79.859 秒，退出码 0）。 新增测试覆盖宽指数有符号抵消、跨块归约、真实 D4/Hungarian 与普通/极小阶段权重、原 primal 及训练 VJP、no_grad 与正常尺度 mixed AD、实际两板三步 FP32/BF16 样本参考角点方向至总损失。首次新增专项的 BF16 极小 stage 样本方向真实舍入为零，因此将独立参考方向统一乘 32 以覆盖可表示非零的极小结果；未改变生产损失或阈值。
+- 本轮范围为已选择 D4 后角点局部 forward AD 及实际 N+1 样本参考角点方向；不承诺预测头任意参数方向经全自回归模型的 forward AD、torch.func/vmap、非重入 checkpoint forward AD 或极端高阶 AD。四项方向先形成实际存储 FP32 角点方向，若其真实和已经超 FP32，后续不恢复该已丢失方向。二次区和单轴线性以实际存储因子精确归约；非单轴线性范数及共享系数仍为归一化 FP32 近似，不宣称无理数径向斜率全域正确舍入。离散匹配/排列/分支边界不求导。真实非有限方向按普通公式传播。角点与厚度及 EOS 不作跨分支一次舍入；若分别舍入后抵消或先超范围，仍待后续实证处理。无目标 CUDA BF16/FTZ、长序列资源或真实工业数据验收；普通无 dual 路径保留原数学但未实测目标开销。累计历史待验不取消。
+
+### 历史 EC-222（保留）
 
 - 输入 Git `3e2af3fefe8f67f846cb0e8542a6ffb55fb487fa`；EC-222 自主选择 EC-221 明确保留的 Plate 监督 forward AD 缺口中的加权归一化厚度分支（DESIGN §5.2–§5.5、§6.1、§8.3）。基线 v4.1.221 的实际 `_weighted_thickness_rho` 在带反向图的 dual 输入上抛出 NotImplementedError；no_grad 下实际 FP32 x=2**-100、dx=2**100、beta=2**-149、h0=2**100、w=2**127 的方向错误为 Inf，独立数学参考为 2**76，新实现返回约 7.5558e22。`rgformer/losses.py` 将既有 `_WeightedThicknessRho.backward` 的解析 action 原算术抽出复用，只对真实 dual 解包原值、保留原 primal/VJP 并附加局部方向；保持原普通路径和稳定二进制范围保护。Hungarian 代价矩阵显式分离全部几何输入的 reverse/forward AD，匹配仍由原 FP32 代价和 CPU 求解器决定；匹配后原值恢复、D4 次序、极小联合 corner/thickness per-pair total 及阶段单位元数据保持，恢复值不吞掉 live 厚度切向。阶段厚度-only 入口以原值运行完整既有 `_reduce_matched_plate_primal`（包括原 joint VJP），对实际存储绝对差 x、方向 d 独立计算 λw·[Σ_quad d·x+Σ_lin d·h0·beta]/(N·h0²·beta)。正系数 h0·beta 的精确二进制乘积用 host scalar 比较阈值并向上取 FP32 存储字，设备按字比较严格二次/线性分支；复用上一轮的整数方向乘积工具与 radix 除法，2**-900 单位、50 limbs radix-2**30、每块4096项的有符号银行，两项系数存储尾数和实际整数 N、h0²、beta 的整数尾数共同处理，逐次精确整数除法的 remainder 合并为 sticky 并只在末端最近偶数舍入；避免 per-pair 方向、均值、阶段权重及跨二次/线性组提前舍入、Inf-Inf 或下溢。普通 live 解析图保留正常尺度 mixed AD，真实非有限方向沿用原解析传播，禁用厚度不计算归一化比值；训练指标和 stage 单位不携带 dual。原正式监督/网络数学、配置、模型参数、权重 schema、checkpoint 训练反向和正式 N+1 语义保持，无新增 FP64 设备算子、依赖、持久状态或板数上限。
 - Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU线程2；新增4项功能专项最终全部通过（4.564秒）。随后完整 `tests.set_supervision` 模块72项（71通过、1目标CUDA BF16跳过、0失败、0错误，50.972秒，退出码0）。 局部测试覆盖非连续实际 FP32 存储、带图/no_grad、CPU BF16 autocast、零/边界/线性、宽范围 ratio/乘积恢复、正负最小次正规、真实 Inf、原 primal/VJP 逐值一致及普通 mixed AD。阶段专项以独立 Fraction 与独立 nearest-even 整数 FP32 位编码核对跨二次/线性组、4097项跨块相消、单项先溢出/下溢而联合结果可表示、真实最终 Inf、正负次正规及精确半 ULP、非 FP32 可表示 h0·beta 阈值邻字、两项极小系数和普通非二次幂系数；实际三板 reversed Hungarian 匹配在不同 plate 权重/启用或禁用 thickness 下保持匹配和 VJP，同时对 pred/target thickness 注入方向，真实极小联合 per-pair 前向恢复仍保留切向。实际小容量 RGFormer 两板三步 sample_training_loss 以 FP32 正常权重及 CPU BF16 极小 stage/大厚度系数，在参考 thickness-only 方向下从真实匹配到总目标与独立 FP64 固定匹配方向一致，所有日志分离且原 thickness/EOS head 的训练反向非零有限。CUDA 不可用；解释器启动的非工程 spreadsheet runtime warmup 警告不影响 unittest 退出码。
@@ -502,6 +508,6 @@
 - EC-128：Decoder 历史法向投影宽指数精确抵消残差恢复，实际七维关系和中心/旋转 VJP 定向通过；目标设备与长历史资源待验。
 - EC-127：Decoder 历史中心差低字与法向点积联合补偿，实际关系偏置及中心、旋转梯度恢复；目标设备与长历史资源待验。
 - EC-21 至 EC-132 的身份、无效边隔离、稳定几何/归约、损失、优化与数值补偿成果保留在当前生产源码和全部测试中。已解决的问题不再逐轮追加到本状态文件。
-- 若有明确尚存生产问题，下一次正式施工从 EC-222 接续（下一轮 EC-223），以 AGENTS.md 的恢复施工入口为准；按实际缺陷和正式规范选题，不重新实施已完成功能，不通过增加日志或轮数替代真实整改。
+- 若有明确尚存生产问题，下一次正式施工从 EC-223 接续（下一轮 EC-224），以 AGENTS.md 的恢复施工入口为准；按实际缺陷和正式规范选题，不重新实施已完成功能，不通过增加日志或轮数替代真实整改。
 - 正式默认网络参数量为历史 CPU 构造实测 33,642,375；目标默认容量前后向、资源与真实数据学习未验收。
 - 按 README §7 / DESIGN §11.2 依次完成目标小容量整网、单样本学习、少量真实对象、默认容量性能、正式随机训练及独立部署。待验项不因本轮 CPU 施工删除或视为通过。

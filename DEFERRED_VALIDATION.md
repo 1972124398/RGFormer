@@ -1,10 +1,10 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.222 / EC-222。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.223 / EC-223。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-本轮新增 EC-222 加权厚度稳定 JVP 与匹配后阶段监督专项，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
+本轮新增 EC-223 匹配后 D4 角点稳定 JVP 与阶段监督专项，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -1531,3 +1531,15 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU线程2；新增4项功能
 - `tests.set_supervision.TestRealSampleSupervision.test_real_target_thickness_forward_ad_reaches_sample_objective`
 
 目标设备复用上述独立参考及真实匹配，将 primal、direction、参考板件和真实模型放在 CUDA；重点核对 h0·beta 阈值的实际 FP32 字、signed scatter/carry、50-limb 末端 midpoint/多重整数除法、真实正负次正规/FTZ、极端系数、4096项块边界、原反向和实际 FP32/BF16 N+1 监督，以及 no-dual 普通训练、JVP 实际工作区和耗时。CPU 专项不是目标验收。其余直接相关回归见 CONSTRUCTION_REPORT.md；保留历史有效待验。
+
+## EC-223 · 匹配后 D4 角点稳定 JVP 与阶段监督
+
+本轮范围为已选择 D4 后角点局部 forward AD 及实际 N+1 样本参考角点方向；不承诺预测头任意参数方向经全自回归模型的 forward AD、torch.func/vmap、非重入 checkpoint forward AD 或极端高阶 AD。四项方向先形成实际存储 FP32 角点方向，若其真实和已经超 FP32，后续不恢复该已丢失方向。二次区和单轴线性以实际存储因子精确归约；非单轴线性范数及共享系数仍为归一化 FP32 近似，不宣称无理数径向斜率全域正确舍入。离散匹配/排列/分支边界不求导。真实非有限方向按普通公式传播。角点与厚度及 EOS 不作跨分支一次舍入；若分别舍入后抵消或先超范围，仍待后续实证处理。无目标 CUDA BF16/FTZ、长序列资源或真实工业数据验收；普通无 dual 路径保留原数学但未实测目标开销。累计历史待验不取消。
+
+目标专项入口：
+
+- `tests.set_supervision.TestPlateSetMath.test_selected_corner_direction_signed_reduction`
+- `tests.set_supervision.TestPlateSetMath.test_matched_corner_forward_ad_preserves_assignment_and_reverse`
+- `tests.set_supervision.TestRealSampleSupervision.test_real_target_corner_forward_ad_reaches_sample_objective`
+
+在实际 CUDA FP32/BF16 中复用独立参考，核对实际存储方向四项符号和、selected D4 普通/半单位/八分之一单位、跨块有符号 scatter/carry、三因子乘积与整数除法余数、RN-even/次正规及 FTZ、普通与极小阶段权重、原训练 VJP 和 N+1 样本方向；记录长序列整数银行及无 dual 训练工作区与耗时。CPU 证据不是目标验收。EC-222 所列 selected corner 局部缺口已有本轮实现，目标验证仍保留。

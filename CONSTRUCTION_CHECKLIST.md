@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和历史勾选状态保留；[x] 仅代表条目明确描述的既有测试范围，绝不意味着目标 GPU 或真实数据验收完成。EC-01 至 EC-188 的既有功能与专项测试保持，EC-189 追加共享加权聚合前向和权重 VJP 全微小乘积的精确累加/一次舍入及真实 CGC 输出恢复。专项尚待验证事项集中在 DEFERRED_VALIDATION.md，关键历史证据及最新 EC-222 记录见 CONSTRUCTION_REPORT.md。EC-190 全微小竞争及 EC-191 有限范围成对 VJP 恢复与真实 CGC 梯度专项均保留。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和历史勾选状态保留；[x] 仅代表条目明确描述的既有测试范围，绝不意味着目标 GPU 或真实数据验收完成。EC-01 至 EC-188 的既有功能与专项测试保持，EC-189 追加共享加权聚合前向和权重 VJP 全微小乘积的精确累加/一次舍入及真实 CGC 输出恢复。专项尚待验证事项集中在 DEFERRED_VALIDATION.md，关键历史证据及最新 EC-223 记录见 CONSTRUCTION_REPORT.md。EC-190 全微小竞争及 EC-191 有限范围成对 VJP 恢复与真实 CGC 梯度专项均保留。
 
 ## P0 · 数据与基础接口
 
@@ -573,3 +573,8 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项实�
 
 - [x] CPU 实际功能：局部厚度 JVP、固定匹配的 pred/target 厚度方向、极小联合代价、阶段有理数精确符号归约/单次 FP32 舍入、原训练反向以及真实两板三步 FP32/BF16 样本参考厚度方向；新增4项专项。随后完整 `tests.set_supervision` 模块72项（71通过、1目标CUDA BF16跳过、0失败、0错误，50.972秒，退出码0）。
 - [ ] 目标设备与 selected corner、同时几何方向、整网 forward AD、实际资源按 DEFERRED_VALIDATION.md 的 EC-222 集中验证；原 P0–P5 状态及历史待验保持。
+
+### EC-223 · 匹配后 D4 角点稳定 JVP 与阶段监督
+
+- [x] CPU 新增三项角点方向专项通过；完整 `tests.set_supervision` 模块 75 项（74 通过、1 跳过、0 失败、0 错误，79.859 秒，退出码 0）。
+- [ ] Windows/CUDA BF16/FTZ、整网 forward AD、长序列资源及真实数据按 DEFERRED_VALIDATION.md 统一验证；历史 P0–P5 状态保持。

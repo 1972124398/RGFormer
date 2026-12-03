@@ -16,7 +16,7 @@ from scipy.optimize import linear_sum_assignment
 import torch
 
 from .components import fp32_softplus, _softplus_jacobian_action
-from ._fp32_words import (_exact_six_product_sum, _carry_product_digits,
+from ._fp32_words import (_exact_six_product_sum, _exact_four_term_sum, _carry_product_digits,
                           _radix_magnitude, _round_fp32_radix)
 from .measurement import phase
 from .numeric_contract import require_fp32_scalar
@@ -731,6 +731,15 @@ class _CornerCost(NamedTuple):
     stage_units: _TermStageUnits | None
     stage_vjp: _SelectedCornerVJP | None = None
     joint_total: torch.Tensor | None = None
+    selection: torch.Tensor | None = None
+
+
+class _SelectedCornerDirection(NamedTuple):
+    """The fixed D4 physical vector and its stored physical tangent."""
+    vector: torch.Tensor
+    tangent: torch.Tensor
+    beta: float
+    wide: torch.Tensor | None = None
 
 
 @torch.no_grad()
@@ -774,7 +783,7 @@ def _selected_thickness_stage_units(distance, physical, beta, h0, weight):
 
 def _d4_corner_result(delta, beta, corner_indices, permutations, *,
                       collect_stage_units=False, collect_stage_vjp=False,
-                      joint_thickness=None):
+                      joint_thickness=None, collect_direction=False):
     """Select the exact D4 minimum; differentiate only its four corners.
 
     The discrete permutation has no derivative (DESIGN §5.3). Keep the
@@ -793,9 +802,10 @@ def _d4_corner_result(delta, beta, corner_indices, permutations, *,
             delta, means, beta, corner_indices, permutations, joint_thickness)
         best = _select_d4_mean(means, joint_values, joint_thickness)
         del joint_values
+    selection = best.indices if collect_direction else None
     live_required = torch.is_grad_enabled() and delta.requires_grad
     if not live_required and not collect_stage_units:
-        return _CornerCost(best.values, None, joint_total=best.joint_total)
+        return _CornerCost(best.values, None, joint_total=best.joint_total, selection=selection)
     del radial, half_units, selected, units, means
 
     # The permutation belongs to the original live relative-corner
@@ -807,12 +817,12 @@ def _d4_corner_result(delta, beta, corner_indices, permutations, *,
     stage_units = (_selected_corner_stage_units(chosen, best.values, beta)
                    if collect_stage_units else None)
     if not live_required:
-        return _CornerCost(best.values, stage_units, joint_total=best.joint_total)
+        return _CornerCost(best.values, stage_units, joint_total=best.joint_total, selection=selection)
     if collect_stage_vjp:
         # Keep the actual selected geometry edge, not a rounded per-pair
         # gradient. The complete weighted sample reduction attaches it.
         return _CornerCost(best.values, stage_units,
-                           _SelectedCornerVJP(chosen, beta), best.joint_total)
+                           _SelectedCornerVJP(chosen, beta), best.joint_total, selection)
 
     # Use the original norm, SmoothL1, mixed-unit mean and analytic VJPs.
     # All chosen values are read from live delta; selection alone is
@@ -824,7 +834,7 @@ def _d4_corner_result(delta, beta, corner_indices, permutations, *,
     # numerical mean repair changes no derivative of the live four-corner
     # objective, and saves no extra tensor for backward.
     return _CornerCost(_RecoveredForwardValue.apply(live, best.values), stage_units,
-                           joint_total=best.joint_total)
+                           joint_total=best.joint_total, selection=selection)
 
 
 def _d4_corner_cost(delta, beta, corner_indices, permutations):
@@ -943,19 +953,20 @@ class _CornerProducts(NamedTuple):
 
 @torch.no_grad()
 def _prepare_corner_products(plate: Plate) -> _CornerProducts:
-    half = plate.extent * 0.5
-    axes = plate.rotation[..., :2]
+    extent = plate.extent.detach()
+    half = extent * 0.5
+    axes = plate.rotation.detach()[..., :2]
     scale = (axes * half[:, None, :]).abs().amax(dim=-1)
     # A coordinate with only zero or one signed unit-axis contribution
     # has an exact relative offset whenever halving the extent is exact.
     # Such pairs need no extra local-product correction.
     risky = ((axes != 0).sum(dim=-1) > 1) | (
         (axes != 0) & (axes.abs() != 1)).any(dim=-1)
-    valid = (torch.isfinite(plate.center).all(dim=-1)
+    valid = (torch.isfinite(plate.center.detach()).all(dim=-1)
              & torch.isfinite(axes).all(dim=(-2, -1))
-             & torch.isfinite(plate.extent).all(dim=-1)
-             & (plate.extent > 0).all(dim=-1)
-             & (half * 2 == plate.extent).all(dim=-1))
+             & torch.isfinite(extent).all(dim=-1)
+             & (extent > 0).all(dim=-1)
+             & (half * 2 == extent).all(dim=-1))
     return _CornerProducts(half, axes.detach(), scale, risky, valid)
 
 
@@ -1143,7 +1154,7 @@ class _ExtendedSelectedCornerMean(torch.autograd.Function):
 
 def _extended_d4_corner_result(delta, scaled, wide, beta, corner_indices, permutations,
                                *, collect_stage_units=False, collect_stage_vjp=False,
-                               joint_thickness=None):
+                               joint_thickness=None, collect_direction=False):
     """Same D4 selection, including the first-minimum rule, in physical units."""
     with torch.no_grad():
         ordinary, half, eighth = _extended_corner_radials(delta, scaled, wide, beta)
@@ -1156,15 +1167,16 @@ def _extended_d4_corner_result(delta, scaled, wide, beta, corner_indices, permut
             delta, means, beta, corner_indices, permutations, joint_thickness)
         best = _select_d4_mean(means, joint_values, joint_thickness)
         del joint_values
+    selection = best.indices if collect_direction else None
     live_required = torch.is_grad_enabled() and delta.requires_grad
     if not live_required and not collect_stage_units:
-        return _CornerCost(best.values, None, joint_total=best.joint_total)
+        return _CornerCost(best.values, None, joint_total=best.joint_total, selection=selection)
     del ordinary, half, eighth, means
     chosen = _gather_d4_corners(delta, best.indices, corner_indices, permutations)
     stage_units = (_selected_corner_stage_units(chosen, best.values, beta)
                    if collect_stage_units else None)
     if not live_required:
-        return _CornerCost(best.values, stage_units, joint_total=best.joint_total)
+        return _CornerCost(best.values, stage_units, joint_total=best.joint_total, selection=selection)
     chosen_scaled = _gather_d4_corners(scaled, best.indices, corner_indices, permutations)
     # Use exactly the same selected indices for the unit indicator.
     chosen_wide = _gather_d4_corners(
@@ -1173,7 +1185,7 @@ def _extended_d4_corner_result(delta, scaled, wide, beta, corner_indices, permut
     if collect_stage_vjp:
         return _CornerCost(best.values, stage_units,
                            _SelectedCornerVJP(chosen, beta, chosen_scaled, chosen_wide),
-                           best.joint_total)
+                           best.joint_total, selection)
 
     # A wide input may select four ordinary corners (e.g. identical very
     # large rectangles). Keep their original graph, not an inactive wide
@@ -1185,11 +1197,11 @@ def _extended_d4_corner_result(delta, scaled, wide, beta, corner_indices, permut
         radial, half = _radial_corner_terms(chosen, beta)
         live = _MixedUnitCornerMean.apply(radial, half)
         return _CornerCost(_RecoveredForwardValue.apply(live, best.values), stage_units,
-                           joint_total=best.joint_total)
+                           joint_total=best.joint_total, selection=selection)
     if extended_rows.numel() == use_extended.numel():
         live = _ExtendedSelectedCornerMean.apply(chosen, chosen_scaled, chosen_wide, beta)
         return _CornerCost(_RecoveredForwardValue.apply(live, best.values), stage_units,
-                           joint_total=best.joint_total)
+                           joint_total=best.joint_total, selection=selection)
 
     normal_rows = (~use_extended).nonzero(as_tuple=True)[0]
     flat = chosen.reshape(-1, 4, 3)
@@ -1202,12 +1214,46 @@ def _extended_d4_corner_result(delta, scaled, wide, beta, corner_indices, permut
     live = (result.index_copy(0, normal_rows, regular)
             .index_copy(0, extended_rows, extended).reshape(best.values.shape))
     return _CornerCost(_RecoveredForwardValue.apply(live, best.values), stage_units,
-                           joint_total=best.joint_total)
+                           joint_total=best.joint_total, selection=selection)
 
 
 def _extended_d4_corner_cost(delta, scaled, wide, beta, corner_indices, permutations):
     return _extended_d4_corner_result(
         delta, scaled, wide, beta, corner_indices, permutations).value
+
+
+def _selected_corner_tangent(unpacked, selection, permutations):
+    """Combine four stored center/relative-corner directions once.
+
+    Numerical compensation uses primal-only geometry. Its differential is
+    the original affine difference, with the same selected permutation.
+    Recover cancellation from the four finite stored directional factors;
+    preserve the ordinary live graph for normal mixed derivatives.
+    """
+    pc, rc, po, ro = (u.tangent if u.tangent is not None
+                      else torch.zeros_like(u.primal) for u in unpacked)
+    shape = selection.shape
+    pc = pc[..., None, :].expand(*shape, 4, 3)
+    rc = rc[..., None, :].expand(*shape, 4, 3)
+    po = po.expand(*shape, 4, 3)
+    cols = permutations[selection]
+    ro = ro.expand(*shape, 4, 3).gather(
+        -2, cols[..., None].expand(*shape, 4, 3))
+    ordinary = (pc - rc) + (po - ro)
+    with torch.no_grad():
+        factors = torch.stack((pc, -rc, po, -ro), dim=-1).detach().reshape(-1, 4)
+        out = []
+        original_flat = ordinary.detach().reshape(-1)
+        for start in range(0, factors.shape[0], _CORNER_MEAN_REPAIR_CHUNK):
+            block = factors[start:start + _CORNER_MEAN_REPAIR_CHUNK]
+            finite = torch.isfinite(block).all(-1)
+            recovered = _exact_four_term_sum(block.masked_fill(~finite[:, None], 0.))
+            original = original_flat[start:start + block.shape[0]]
+            out.append(torch.where(finite, recovered, original))
+        value = torch.cat(out).reshape(ordinary.shape)
+    if torch.is_grad_enabled() and ordinary.requires_grad:
+        return _RecoveredForwardValue.apply(ordinary, value)
+    return value
 
 
 def _pair_terms(pred_centers: torch.Tensor, ref_centers: torch.Tensor,
@@ -1230,6 +1276,13 @@ def _pair_terms(pred_centers: torch.Tensor, ref_centers: torch.Tensor,
     # FP32 corners first can erase small extents/orientation differences
     # when two plates share a large common translation. This is exactly
     # the same world-space corner difference, not a center-aligned loss.
+    ad = torch.autograd.forward_ad
+    fields = (pred_centers, ref_centers, pred_offsets, ref_offsets)
+    unpacked = tuple(ad.unpack_dual(field) for field in fields)
+    has_corner_direction = any(field.tangent is not None for field in unpacked)
+    if has_corner_direction:
+        pred_centers, ref_centers, pred_offsets, ref_offsets = (
+            field.primal for field in unpacked)
     delta = _corner_delta(pred_centers, ref_centers, pred_offsets, ref_offsets)
     delta = _recover_corner_products(delta, pred_centers, ref_centers,
                                      pred_products, ref_products)
@@ -1256,14 +1309,36 @@ def _pair_terms(pred_centers: torch.Tensor, ref_centers: torch.Tensor,
         corner = _extended_d4_corner_result(
             delta, scaled, wide, beta, corner_indices, permutations,
             collect_stage_units=collect_stage_units, collect_stage_vjp=collect_stage_vjp,
-            joint_thickness=joint_thickness)
+            joint_thickness=joint_thickness, collect_direction=has_corner_direction)
     else:
         corner = _d4_corner_result(delta, beta, corner_indices, permutations,
                                    collect_stage_units=collect_stage_units,
                                    collect_stage_vjp=collect_stage_vjp,
-                                   joint_thickness=joint_thickness)
-    terms = PlateCostTerms(corner.value, weighted_h, abs_h,
+                                   joint_thickness=joint_thickness,
+                                   collect_direction=has_corner_direction)
+    value = corner.value
+    if has_corner_direction:
+        # Use the identical indices selected by the complete original
+        # primal kernel, including tiny joint-cost recovery and wide units.
+        chosen = _gather_d4_corners(
+            delta, corner.selection, corner_indices, permutations)
+        chosen_wide = None
+        if protect_wide:
+            chosen_scaled = _gather_d4_corners(
+                scaled, corner.selection, corner_indices, permutations)
+            chosen_wide = _gather_d4_corners(
+                wide[..., None].expand(*wide.shape, 3), corner.selection,
+                corner_indices, permutations)[..., 0]
+            chosen = torch.where(chosen_wide[..., None], chosen_scaled, chosen)
+        tangent = _selected_corner_tangent(unpacked, corner.selection, permutations)
+        direction = _SelectedCornerDirection(chosen, tangent, beta, chosen_wide)
+        value = ad.make_dual(value, _corner_direction_action(direction))
+    terms = PlateCostTerms(value, weighted_h, abs_h,
                            _recovered_total=corner.joint_total)
+    if has_corner_direction:
+        # Private, per-call metadata. Tuple replacement cannot retain a
+        # stale direction, and stage dispatch requires an actual dual.
+        terms._corner_direction = direction
     if not collect_stage_units:
         if corner.stage_vjp is not None:
             return terms, _PlateStageUnits(None, None, corner.stage_vjp)
@@ -1660,32 +1735,41 @@ def _reduce_matched_plate(terms: PlateCostTerms, weight: float,
                           stage_units: _PlateStageUnits | None, *,
                           thickness_parameters: tuple[float, float, float] | None = None,
                           collect_total_units=False):
-    # The thickness-only direction is independent of D4 once assignment
-    # is fixed. Reuse the exact existing primal and reverse graph, then
-    # attach the signed stage action before per-pair physical rounding.
-    # Do not discard a simultaneous live corner direction: the selected
-    # corner stage VJP has its own, not-yet-supported forward AD contract.
+    # Preserve the complete old primal/reverse graph, then attach the
+    # selected physical actions before per-pair/stage rounding. A dual
+    # corner without our private selection metadata must not be silently
+    # substituted for a selected physical direction.
     ad = torch.autograd.forward_ad
     distance, tangent = ad.unpack_dual(terms.thickness_mae_normalized)
-    if tangent is None or thickness_parameters is None:
+    corner, corner_tangent = ad.unpack_dual(terms.corner)
+    weighted_h, weighted_h_tangent = ad.unpack_dual(terms.weighted_thickness)
+    selected = (getattr(terms, "_corner_direction", None)
+                if corner_tangent is not None else None)
+    if (selected is None and corner_tangent is None and
+            (tangent is None or thickness_parameters is None) and
+            weighted_h_tangent is None):
         return _reduce_matched_plate_primal(
             terms, weight, stage_units, thickness_parameters=thickness_parameters,
             collect_total_units=collect_total_units)
-    corner, corner_tangent = ad.unpack_dual(terms.corner)
-    weighted_h, _ = ad.unpack_dual(terms.weighted_thickness)
-    if (corner_tangent is not None or
-            (stage_units is not None and stage_units.corner_vjp is not None
-             and ad.unpack_dual(stage_units.corner_vjp.delta).tangent is not None)):
-        raise NotImplementedError(
-            "combined corner/thickness stage forward AD requires the selected corner JVP")
+    if corner_tangent is not None and selected is None:
+        raise NotImplementedError("stage corner forward AD requires selected geometry")
+    if weighted_h_tangent is not None and (tangent is None or thickness_parameters is None):
+        raise NotImplementedError("stage thickness forward AD requires thickness parameters")
     primal_terms = PlateCostTerms(
         corner, weighted_h, distance,
         _recovered_total=getattr(terms, "_recovered_total", None))
     result = _reduce_matched_plate_primal(
         primal_terms, weight, stage_units, thickness_parameters=thickness_parameters,
         collect_total_units=collect_total_units)
-    direction = _thickness_stage_direction(
-        distance, tangent, weight, *thickness_parameters)
+    direction = None
+    if selected is not None:
+        direction = _corner_direction_action(selected, stage_weight=weight)
+    if tangent is not None and thickness_parameters is not None:
+        h_direction = _thickness_stage_direction(
+            distance, tangent, weight, *thickness_parameters)
+        direction = h_direction if direction is None else direction + h_direction
+    if direction is None:
+        return result
     return _LossReduction(result.metric, ad.make_dual(result.value, direction),
                           result.tiny_units)
 
@@ -1983,6 +2067,167 @@ def _divide_direction_radix(magnitude, count):
                 q = (q << 1) | take.to(torch.int64)
             quotient[:, i] = q
     return quotient, remainder != 0
+
+
+# Selected radial action: sum(d_i*x_i/max(beta,||x||)) over the chosen
+# four corners, then apply lambda/(4*N). For wide vectors x is stored in
+# eighth units; its direction is always physical. Use beta as a common
+# exact divisor. Quadratic lanes have multiplier one; linear lanes use
+# a normalized FP32 approximation to beta/physical_norm, common to all
+# three components. No individual coordinate product or corner dot is
+# rounded before the final signed reduction.
+_CORNER_DIRECTION_UNIT = -640
+_CORNER_DIRECTION_LIMBS = 40
+
+
+def _accumulate_corner_direction(digits, x, d, coefficient, exponent):
+    """Exact three stored-FP32 factor products with a binary exponent.
+
+    Split the 48-bit first product at 24 bits before multiplying the
+    third significand, so no intermediate exceeds signed int64. Inputs
+    are finite [rows,terms]; inactive products have a safe zero index.
+    """
+    def unpack(v):
+        bits = v.resolve_neg().contiguous().view(torch.int32).to(torch.int64)
+        exp = (bits >> 23) & 255
+        mantissa = ((bits & ((1 << 23) - 1))
+                    | ((exp != 0).to(torch.int64) << 23))
+        return mantissa, exp.clamp_min(1), bits < 0
+
+    a, ae, sa = unpack(x)
+    b, be, sb = unpack(d)
+    c, ce, sc = unpack(coefficient)
+    ab = a * b
+    shift = ae + be + ce - 450 + exponent - _CORNER_DIRECTION_UNIT
+    sign = torch.where(sa ^ sb ^ sc, -1, 1)
+    mask = (1 << 30) - 1
+    for product, offset_bits in (((ab & ((1 << 24) - 1)) * c, 0),
+                                 ((ab >> 24) * c, 24)):
+        sh = torch.where(product != 0, shift + offset_bits, 0)
+        index, offset = sh // 30, sh % 30
+        lo = (product & mask) << offset
+        hi = (product >> 30) << offset
+        digits.scatter_add_(1, torch.cat((index, index + 1, index + 2), dim=-1),
+            torch.cat(((lo & mask) * sign,
+                       ((lo >> 30) | (hi & mask)) * sign,
+                       (hi >> 30) * sign), dim=-1))
+
+
+def _corner_direction_norm(vector, wide, beta):
+    """Normalized physical length; compare without overflow or subnormal rounding."""
+    scale, units, length = _scaled_norm_parts(vector)
+    sm, se = torch.frexp(scale)
+    lm, le = torch.frexp(sm * length)
+    shift = (torch.zeros_like(se) if wide is None
+             else wide[..., None].to(torch.int32) * 3)
+    norm_e = se + le + shift
+    bm, be = math.frexp(float(np.float32(beta)))
+    small = ((length == 0.) | (norm_e < be)
+             | ((norm_e == be) & (lm < bm)))
+    return units, length, shift, lm, norm_e, small
+
+
+def _finish_corner_direction(digits, beta, weight, count):
+    """Exact stored stage factor and integer count/beta division, then RN-even."""
+    bm, be = math.frexp(float(np.float32(beta)))
+    wm, we = math.frexp(float(np.float32(weight)))
+    bi, wi = int(bm * (1 << 24)), int(wm * (1 << 24))
+    _carry_product_digits(digits)
+    digits.mul_(wi)
+    magnitude, negative = _radix_magnitude(digits)
+    sticky = torch.zeros_like(negative)
+    for divisor in (count, bi):
+        magnitude, remainder = _divide_direction_radix(magnitude, divisor)
+        sticky |= remainder
+    unit = _CORNER_DIRECTION_UNIT + we - be - 2
+    rounded = _round_fp32_radix(magnitude, unit, extra_sticky=sticky)
+    bits = rounded.view(torch.int32) | (negative.to(torch.int32) << 31)
+    return bits.view(torch.float32)
+
+
+@torch.no_grad()
+def _recover_corner_direction(selected, stage_weight):
+    """Bounded signed product banks; stage path never rounds per-pair actions.
+
+    A normalized beta/norm ratio has a mantissa in [0.5,2] and its
+    exponent can be as low as -280. With two FP32 factors, -640 units
+    leave room for the smallest nonzero product. Forty 30-bit limbs
+    cover the maximal products, int64-sized count, stage significand,
+    and the final subnormal rounding cut.
+    """
+    x = selected.vector.detach()
+    d = selected.tangent.detach()
+    shape = x.shape[:-2]
+    x, d = x.reshape(-1, 4, 3), d.reshape(-1, 4, 3)
+    wide = None if selected.wide is None else selected.wide.reshape(-1, 4)
+    count = x.shape[0]
+    weight = 1. if stage_weight is None else stage_weight
+    stage = stage_weight is not None
+    bank = (torch.zeros((1, _CORNER_DIRECTION_LIMBS), dtype=torch.int64,
+                        device=x.device) if stage else None)
+    values = []
+    # At most 4092 scalar coordinate products per block. Per-pair banks
+    # are bounded independently; the stage has one cumulative bank.
+    rows = max(1, _EOS_DIRECTION_CHUNK // 12)
+    for start in range(0, count, rows):
+        a, t = x[start:start + rows], d[start:start + rows]
+        w = None if wide is None else wide[start:start + rows]
+        finite = torch.isfinite(a).all(-1, keepdim=True) & torch.isfinite(t).all(-1, keepdim=True)
+        a, t = a.masked_fill(~finite, 0.), t.masked_fill(~finite, 0.)
+        _, _, shift, lm, ne, small = _corner_direction_norm(a, w, selected.beta)
+        bm, be = math.frexp(float(np.float32(selected.beta)))
+        c = torch.where(small, 1., bm / lm.masked_fill(small, 1.))
+        e = torch.where(small, shift, shift + be - ne).to(torch.int64)
+        # For a one-axis linear radius the physical slope is exactly
+        # sign(x), regardless of the length or beta. Use signed beta as
+        # its common numerator rather than a rounded reciprocal. Inspect
+        # storage words so the axis test does not depend on FP32 FTZ.
+        words = a.contiguous().view(torch.int32)
+        nonzero = (words & 0x7fffffff) != 0
+        axis = ~small & (nonzero.sum(-1, keepdim=True) == 1)
+        beta_word = int(np.float32(selected.beta).view(np.int32))
+        signed_beta = ((words & (-2147483648)) | beta_word).view(torch.float32)
+        a = torch.where(axis, signed_beta.masked_fill(~nonzero, 0.), a)
+        c = torch.where(axis, 1., c)
+        e = torch.where(axis, 0, e)
+        r = 1 if stage else a.shape[0]
+        if not stage:
+            bank = torch.zeros((r, _CORNER_DIRECTION_LIMBS), dtype=torch.int64,
+                               device=x.device)
+        _accumulate_corner_direction(
+            bank, a.reshape(r, -1), t.reshape(r, -1),
+            c.expand_as(a).reshape(r, -1), e.expand_as(a).reshape(r, -1))
+        _carry_product_digits(bank)
+        if not stage:
+            values.append(_finish_corner_direction(bank, selected.beta, weight, 1))
+    if stage:
+        return _finish_corner_direction(bank, selected.beta, weight, count).reshape(())
+    return torch.cat(values).reshape(shape)
+
+
+def _corner_direction_action(selected, *, stage_weight=None):
+    """Fixed-selection JVP retaining the ordinary live mixed-AD graph."""
+    x, d, beta, wide = selected
+    with torch.autocast(device_type=x.device.type, enabled=False):
+        units, length, shift, _, _, small = _corner_direction_norm(x, wide, beta)
+        # Ordinary graph only supplies mixed derivatives and nonfinite
+        # propagation. Safe inactive denominators avoid 0/0 at the origin.
+        ratio = x.masked_fill(~small, 0.) / beta
+        if wide is not None:
+            ratio = torch.where(wide[..., None], ratio * 8., ratio)
+        linear = units / length.masked_fill(length == 0., 1.)
+        slope = torch.where(small, ratio, linear)
+        ordinary = (slope * d).sum(dim=(-2, -1)) * .25
+        finite = torch.isfinite(x).all(dim=(-2, -1)) & torch.isfinite(d).all(dim=(-2, -1))
+        if stage_weight is not None:
+            ordinary = ordinary.mean() * stage_weight
+            finite = finite.all()
+        with torch.no_grad():
+            recovered = _recover_corner_direction(selected, stage_weight)
+            value = torch.where(finite, recovered, ordinary.detach())
+        if torch.is_grad_enabled() and ordinary.requires_grad:
+            return _RecoveredForwardValue.apply(ordinary, value)
+        return value
 
 
 # The thickness stage has a rational derivative, unlike sigmoid. For a
