@@ -2096,13 +2096,15 @@ class TestSampling(unittest.TestCase):
                 else:
                     mask, valid = None, cloud
                 self.assertIsNone(data._cpu_grid_rank(data._sampling_grid(valid, res)))
-                with patch.object(data, "_CPU_SORTED_RUN_SELECTION_MIN_POINTS", 10**9), \
+                with patch.object(data, "_CPU_UNENCODABLE_SELECTION_MIN_POINTS", 10**9), \
+                     patch.object(data, "_CPU_SORTED_RUN_SELECTION_MIN_POINTS", 10**9), \
                      patch.object(data, "_CPU_PACKED_ORDER_MIN_POINTS", 10**9), \
                      patch.object(data, "_cpu_sorted_grid_offsets",
                                   wraps=data._cpu_sorted_grid_offsets) as old_offsets:
                     expected = data.spatial_sample(cloud, capacity, res, seed, mask)
                 old_offsets.assert_called_once()
-                with patch.object(data, "_cpu_sorted_grid_offsets",
+                with patch.object(data, "_CPU_UNENCODABLE_SELECTION_MIN_POINTS", 10**9), \
+                     patch.object(data, "_cpu_sorted_grid_offsets",
                                   side_effect=AssertionError("full boundary bank")), \
                      patch.object(data, "_cpu_sorted_run_selection",
                                   wraps=data._cpu_sorted_run_selection) as select, \
@@ -2128,6 +2130,138 @@ class TestSampling(unittest.TestCase):
                 self.assertTrue(actual.mask.all())
                 self.assertTrue(torch.equal(actual.points.view(torch.int32),
                                             cloud[actual.indices].view(torch.int32)))
+        self.assertTrue(torch.equal(before, torch.get_rng_state()))
+
+
+    def test_cpu_unencodable_selected_runs_actual_scan(self):
+        # The production threshold and capacity are intentional. The
+        # observed grid box is unencodable, but every physical row is
+        # normalized. Preserve duplicate identities and nontrivial cell
+        # competition after masking a nonfinite padding row.
+        n, cap, res, seed = 300019, 8192, 2**24, 29401
+        g = torch.Generator().manual_seed(29402)
+        ids = torch.arange(n)
+        keys = torch.stack((ids // 1024 - 150, ids % 1024 - 512,
+                            ids % 17 - 8), dim=-1)
+        centers = (keys.float() + .5) * 2 / res
+        outer = torch.tensor([[-.75, -.75, -.75], [.75, .75, .75]])
+        before = torch.get_rng_state().clone()
+        for competing in (False, True):
+            with self.subTest(competing=competing):
+                cloud = torch.cat((centers, outer))
+                if competing:
+                    extra = centers[torch.randint(0, n, (85003,), generator=g)].clone()
+                    # Exact duplicate and closer/farther and equidistant
+                    # coordinate contenders; no record may be truncated.
+                    extra[1::3] += torch.tensor([.25, 0., 0.]) * 2 / res
+                    extra[2::3] -= torch.tensor([.25, 0., 0.]) * 2 / res
+                    # Additional cells with two equidistant noncentral
+                    # contenders. Keep both complete records and let
+                    # the original physical order break the tie.
+                    cloud[:n:13] += torch.tensor([.25, 0., 0.]) * 2 / res
+                    tie = centers[::13] - torch.tensor([.25, 0., 0.]) * 2 / res
+                    cloud = torch.cat((cloud, extra, tie))
+                cloud = cloud[torch.randperm(len(cloud), generator=g)]
+                if competing:
+                    cloud = torch.cat((cloud[:17], torch.full((1, 3), float("nan")),
+                                       cloud[17:])).T.contiguous().T
+                    mask = torch.ones(len(cloud), dtype=torch.bool)
+                    mask[17] = False
+                    valid = cloud[mask]
+                else:
+                    valid, mask = cloud, None
+                self.assertIsNone(data._cpu_grid_rank(data._sampling_grid(valid, res)))
+                with patch.object(data, "_CPU_UNENCODABLE_SELECTION_MIN_POINTS", 10**9):
+                    expected = data.spatial_sample(cloud, cap, res, seed, mask)
+                with patch.object(data, "_stable_point_order",
+                                  side_effect=AssertionError("full physical sort")), \
+                     patch.object(data, "_stable_ranked_point_order",
+                                  wraps=data._stable_ranked_point_order) as selected_sort, \
+                     patch.object(data, "_cpu_grid_rank",
+                                  wraps=data._cpu_grid_rank) as rank_build, \
+                     patch.object(torch, "randperm", wraps=torch.randperm) as draw:
+                    actual = data.spatial_sample(cloud, cap, res, seed, mask)
+                rank_build.assert_called_once()
+                draw.assert_called_once()
+                self.assertEqual(draw.call_args.args[0], n + 2)
+                if competing:
+                    selected_sort.assert_called_once()
+                    total = selected_sort.call_args.args[0].shape[0]
+                    self.assertGreater(total, cap)
+                    self.assertLessEqual(total, len(valid) // 4)
+                    # Compact ordinal is not a packed physical grid key.
+                    compact = selected_sort.call_args.args[1]
+                    self.assertEqual(int(compact.min()), 0)
+                    self.assertEqual(int(compact.max()), cap - 1)
+                else:
+                    selected_sort.assert_not_called()
+                self.assertTrue(torch.equal(actual.indices, expected.indices))
+                self.assertTrue(torch.equal(actual.points.view(torch.int32),
+                                            expected.points.view(torch.int32)))
+                self.assertTrue(torch.equal(actual.mask, expected.mask))
+                self.assertTrue(torch.equal(actual.points.view(torch.int32),
+                                            cloud[actual.indices].view(torch.int32)))
+        self.assertTrue(torch.equal(before, torch.get_rng_state()))
+
+    def test_cpu_unencodable_selection_rejection_and_compact_numeric_order(self):
+        # Exercise the same production code at smaller sizes so all
+        # rejection/acceptance branches and a selected subnormal can
+        # be tested without repeatedly sorting huge arrays.
+        res, seed = 2**24, 29403
+        g = torch.Generator().manual_seed(29404)
+        outer = torch.tensor([[-.75, -.75, -.75], [.75, .75, .75]])
+        ids = torch.arange(62)
+        keys = torch.stack((ids + 1, ids % 7, ids % 5), dim=-1)
+        centers = (keys.float() + .5) * 2 / res
+        sub = torch.tensor([1, 0, -2147483648], dtype=torch.int32).view(torch.float32)
+        # Grid zero has three distinct stored rows, including a subnormal
+        # and signs of zero; repeat identities and use the old numeric
+        # sorter on both paths where the packed encoder refuses.
+        base = torch.cat((outer, centers, torch.zeros(1, 3), sub[None],
+                          torch.tensor([[-0., 0., 0.]])))
+        # The complete 65 occupied runs: the heavily repeated grid is
+        # the first one, whose draw inclusion can be chosen explicitly.
+        count = 65
+        cap = 32
+        while not bool((torch.randperm(count, generator=torch.Generator().manual_seed(seed))[:cap] == 0).any()):
+            seed += 1
+        heavy = torch.cat((base, outer[:1].repeat(500, 1)))
+        # Balanced data have a low selected density for cap=8. Find a
+        # local seed selecting grid zero (ordinal 1, since outer first).
+        compact_seed = 29405
+        while not bool((torch.randperm(count, generator=torch.Generator().manual_seed(compact_seed))[:8] == 1).any()):
+            compact_seed += 1
+        balanced = base.repeat((8, 1))
+        before = torch.get_rng_state().clone()
+        with patch.object(data, "_CPU_GRID_RANK_MIN_POINTS", 1), \
+             patch.object(data, "_CPU_PACKED_ORDER_MIN_POINTS", 1), \
+             patch.object(data, "_CPU_SORTED_RUN_SELECTION_MIN_POINTS", 1), \
+             patch.object(data, "_CPU_REPRESENTATIVE_MIN_POINTS", 1), \
+             patch.object(data, "_CPU_REPRESENTATIVE_BLOCK_POINTS", 17), \
+             patch.object(data, "_CPU_SPARSE_RUN_EXPANSION_MIN_POINTS", 1), \
+             patch.object(data, "_CPU_SPARSE_RUN_EXPANSION_BLOCK_POINTS", 19):
+            for cloud, capacity, draw_seed, accepted in (
+                    (balanced, 8, compact_seed, True),
+                    (balanced, count, seed, False),
+                    (balanced, count + 5, seed, False),
+                    (heavy, cap, seed, False)):
+                cloud = cloud[torch.randperm(len(cloud), generator=g)]
+                with self.subTest(capacity=capacity, accepted=accepted):
+                    self.assertIsNone(data._cpu_grid_rank(data._sampling_grid(cloud, res)))
+                    with patch.object(data, "_CPU_UNENCODABLE_SELECTION_MIN_POINTS", 10**9):
+                        expected = data.spatial_sample(cloud, capacity, res, draw_seed)
+                    with patch.object(data, "_CPU_UNENCODABLE_SELECTION_MIN_POINTS", 1), \
+                         patch.object(data, "_stable_point_order",
+                                      wraps=data._stable_point_order) as fallback, \
+                         patch.object(data, "_cpu_select_unencodable_over_capacity",
+                                      wraps=data._cpu_select_unencodable_over_capacity) as trial:
+                        actual = data.spatial_sample(cloud, capacity, res, draw_seed)
+                    trial.assert_called_once()
+                    self.assertEqual(fallback.call_count, 0 if accepted else 1)
+                    self.assertTrue(torch.equal(actual.indices, expected.indices))
+                    self.assertTrue(torch.equal(actual.mask, expected.mask))
+                    self.assertTrue(torch.equal(actual.points.view(torch.int32),
+                                                expected.points.view(torch.int32)))
         self.assertTrue(torch.equal(before, torch.get_rng_state()))
 
     def test_cpu_full_sort_run_selection_dense_rejection_and_fill(self):

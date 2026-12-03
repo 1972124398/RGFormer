@@ -1,12 +1,12 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.293 / EC-293。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.294 / EC-294。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-输入 v4.1.243 曾完整执行 CPU `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；历史证据见 FINAL_PACKAGE_CHECK.txt。EC-292 历史执行完整数据模块89项 CPU 回归；本版实际执行采样类70项 CPU 回归；未重跑 `test_core` 全量及真实整网 CLI，不将历史 v4.1.243 全量证据视为 v4.1.293 重跑。目标设备、真实数据、资源及下方待验要求不据此取消。
+输入 v4.1.243 曾完整执行 CPU `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；历史证据见 FINAL_PACKAGE_CHECK.txt。EC-292 历史执行完整数据模块89项 CPU 回归；EC-293 历史执行采样类70项、本版实际执行采样类72项 CPU 回归；未重跑 `test_core` 全量及真实整网 CLI，不将历史 v4.1.243 全量证据视为 v4.1.294 重跑。目标设备、真实数据、资源及下方待验要求不据此取消。
 
-最近一次生产优化 EC-293 为大规模 CPU 空间均衡采样的超宽整数网格无损稳定排序。直接相关采样类70项 CPU 功能测试通过；目标设备、真实数据及跨模块全量回归仍保持待验。
+最近一次生产优化 EC-294 为大规模 CPU 超宽整数网格的按需完整入选 run 排序。直接相关采样类72项 CPU 功能测试通过；目标设备、真实数据及跨模块全量回归仍保持待验。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -2580,6 +2580,23 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu（CUDA 不可用），Geometry EMA �
 - `tests.foundation_data.TestSampling.test_cpu_packed_unencodable_grid_exact_order`
 - `tests.foundation_data.TestSampling.test_cpu_packed_unencodable_grid_late_subnormal_fallback`
 - `tests.foundation_data.TestSampling.test_cpu_packed_sampling_preserves_actual_draws`
+- `tests.foundation_data.TestSampling.test_cpu_full_sort_run_selection_wide_normalized_scan`
+- `python -m unittest -q tests.foundation_data.TestSampling`（本轮实测通过）
+- `python -m unittest -q tests.foundation_data`（统一待验）
+- `python -m unittest -v test_core`（统一待验）
+
+## EC-294 · 大规模 CPU 超宽整数网格的按需完整入选 run 排序
+
+**本轮生产优化：大规模 CPU 超宽整数网格的按需完整入选 run 排序。** 依据 DESIGN §2.3、§8.2，接续 EC-292/293。输入版本在不能构造无损 int64 rank 的超宽盒上，仍先对全扫描建立物理坐标位键并排序。EC-294 新增 `_cpu_select_unencodable_over_capacity`：至少262144个有效 CPU 点且 capacity <= n//4 时，直接对三轴 signed-int64 网格列执行稳定 `np.lexsort`，复用精确分块 `_cpu_sorted_run_selection`，以原局部种子及真实占用格数抽取相同网格序号。仅在超容量且完整入选记录总数 <= n//4 时采用新路径；入选格全部为单点时直接返回原格序源索引，否则展开完整入选 run，释放全量网格排列，用精确紧凑格序号及物理 XYZ 稳定排序，再执行既有向量化/分块代表点与近距精化内核。中心始终来自原三轴网格键；不缩窄整数坐标，不删重复记录，不改精度、种子、容量或模型。等/欠容量、高入选密度、小扫描与 CUDA 保留原完整排序路径；EC-293 无损排序仍为完整回退。回退时试探抽格使用独立 generator，不消费外部 RNG，正式抽样与原路径一致。
+
+**实测：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0，CUDA 不可用，OMP/MKL/OpenBLAS=2。输入真实生产代码在350017点归一化随机扫描、分辨率2**24、容量8192下，确认 rank 不可编码且全量物理排序350017行；新路径在同一进程、同输入及同种子下不调用全量物理排序，indices、FP32 points 位模式、mask 完全一致，indices SHA256 `c1fbf61f451eda5fb79028dc3fa3f042f6a7f7355804049d6103ae4b6c3808ce`。各一次对照后交替3次局部端到端 CPU 采样中位0.201258s/0.128971s（原/新）。新增2项实际功能测试，覆盖300021个归一化占用格、单点格、重合记录、等距与非等距竞争、非连续存储、mask 排除 NaN、完整入选格序号、次正规数和正负零、等/欠容量与高密度回退、缩小块长后的跨块及长 run、局部 RNG 隔离；原 EC-292/293 宽盒完整排序专项显式保留回退覆盖。初始3项专项通过（1.044s）；强化竞争与分块覆盖后，最终 `python -m unittest -q tests.foundation_data.TestSampling` 实际执行72项（9.578s），0失败/错误/跳过，退出0。宿主无关 spreadsheet runtime warmup 警告未影响 unittest。
+
+**剩余边界：** 本轮自主选择超宽盒低入选密度排序为唯一 EC，沿用262144点启用门槛与稀疏选择的 n//4 密度预算，不新增配置或依赖。仍需完整三轴整数网格、一次全扫描整数排列、原完整 randperm、NumPy 内部排序工作区及与完整入选记录数成比例的紧凑格序号/XYZ 排序工作区；不能称固定总内存。等/欠容量及高密度拒绝可能多一次整数排序及局部抽样试探，未实测其成本、真实工业扫描峰值RSS或跨平台总体速度，不能将单个人工宽盒算例外推到默认分辨率或整网。目标 Windows/Python3.11/PyTorch/NumPy、FTZ/DAZ、真实占用分布、低密度/回退分流、多 worker 峰值RSS/供数与 P5 集中待验。本轮只重跑采样类，未重跑完整 `tests.foundation_data`、全量 `test_core`、整网 CLI/训练、目标 CUDA/BF16、TensorBoard、第三方 PLY 或真实数据库学习；EC-01 至 EC-293 全部有效待验继续保留。
+
+统一专项入口：
+
+- `tests.foundation_data.TestSampling.test_cpu_unencodable_selected_runs_actual_scan`
+- `tests.foundation_data.TestSampling.test_cpu_unencodable_selection_rejection_and_compact_numeric_order`
 - `tests.foundation_data.TestSampling.test_cpu_full_sort_run_selection_wide_normalized_scan`
 - `python -m unittest -q tests.foundation_data.TestSampling`（本轮实测通过）
 - `python -m unittest -q tests.foundation_data`（统一待验）

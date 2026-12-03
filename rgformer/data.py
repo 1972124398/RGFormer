@@ -1189,6 +1189,69 @@ def _cpu_sparse_rank_run_selection(rank, rank_order, capacity, seed):
 _CPU_SORTED_RUN_SELECTION_MIN_POINTS = 262144
 
 
+# A box without a lossless int64 rank can still discover occupied cells
+# using its original three signed grid columns. Restrict this trial to
+# large, low-output CPU scans; never impose a limit on legal grid keys.
+_CPU_UNENCODABLE_SELECTION_MIN_POINTS = 262144
+
+
+def _cpu_select_unencodable_over_capacity(xyz, grid, capacity, grid_resolution, seed):
+    """Discover wide-grid occupancy before sorting selected physical rows.
+
+    Stable integer-only discovery preserves source order within each cell.
+    The run selector operates on the original signed keys, so its occupied
+    ordinals and complete run lengths are identical to full XYZ sorting.
+    Only an over-capacity draw whose *complete* selected population fits
+    the existing sparse density budget proceeds. All other cases return
+    to the original full-sort path, with its independently seeded RNG.
+
+    Compact group ordinals are exact keys *only* for the selected runs.
+    They neither encode nor narrow the original three-axis coordinates;
+    actual FP32 centers are still computed from those original keys.
+    """
+    n = xyz.shape[0]
+    if (n < _CPU_UNENCODABLE_SELECTION_MIN_POINTS or capacity > n // 4):
+        return None
+
+    keys = grid.numpy()
+    grid_order = torch.from_numpy(np.lexsort(
+        (keys[:, 2], keys[:, 1], keys[:, 0])).astype(np.int64, copy=False))
+    group_count, first, lengths = _cpu_sorted_run_selection(
+        grid, grid_order, capacity, seed)
+    if group_count <= capacity:
+        # The exact random-fill population requires all physical rows
+        # in stable order. Equal-capacity and under-capacity stay on
+        # the established path rather than inventing another replay.
+        return None
+    total = int(lengths.sum())
+    if total > n // 4:
+        return None
+    if total == capacity:
+        # Every selected cell is a singleton: the occupied order is
+        # already final, and the original path also skips distances.
+        return grid_order[first]
+
+    positions = _cpu_expand_selected_runs(grid_order, first, lengths, total)
+    del grid_order, first
+    # The expansion groups complete runs in increasing cell order and
+    # preserves ascending original source positions within each run.
+    # A stable sort of these compact ordinals and XYZ is consequently
+    # exactly the restriction of the full lexicographic point order.
+    groups = torch.repeat_interleave(
+        torch.arange(capacity, device=xyz.device), lengths, output_size=total)
+    order = _stable_ranked_point_order(xyz[positions], groups)
+    positions = positions[order]
+    del order
+    if total >= _CPU_REPRESENTATIVE_MIN_POINTS:
+        del groups
+        starts = lengths.cumsum(0) - lengths
+        return positions[_cpu_grid_run_representatives(
+            xyz, grid, positions, starts, lengths, grid_resolution)]
+    centers = (grid[positions].float() + 0.5) * 2 / grid_resolution
+    return positions[_grid_representatives(
+        xyz[positions], centers, groups, capacity)]
+
+
 def _cpu_select_sparse_over_capacity(xyz, grid, rank, capacity, grid_resolution, seed):
     """Discover sparse occupied ranks before sorting selected XYZ.
 
@@ -1591,6 +1654,9 @@ def spatial_sample(points: torch.Tensor, capacity: int, grid_resolution: int,
                 if packed_rank is not None:
                     local_selection = _cpu_select_over_capacity(
                         xyz, grid, packed_rank, capacity, grid_resolution, seed)
+                elif n >= _CPU_UNENCODABLE_SELECTION_MIN_POINTS and capacity <= n // 4:
+                    local_selection = _cpu_select_unencodable_over_capacity(
+                        xyz, grid, capacity, grid_resolution, seed)
             if local_selection is not None:
                 local_chosen = local_selection
             else:
