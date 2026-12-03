@@ -1,12 +1,12 @@
-# RGFormer 施工续接约定 · v4.1.302 / EC-302
+# RGFormer 施工续接约定 · v4.1.303 / EC-303
 
-当前基线：v4.1.302 / EC-302；输入 v4.1.301 / `08ab14287b9a7790486719d1d275046b80d34e5b`（ZIP SHA256 `0ecc4c369d41b941e82100cc6978b5d606562900d78f34dffc4de0df9a439550`）；下一次有效生产修复为 EC-303。
+当前基线：v4.1.303 / EC-303；输入 v4.1.302 / `d88dde34f3e3de4cfd220a2a5116cae16bca33c9`（ZIP SHA256 `b567ab12ae178dd36adfda65f90f0252a7431374b53cb9e7e9b2081eada8ea33`）；下一次有效生产修复为 EC-304。
 
-**本轮生产修复：训练权重首次原子发布与既有模型保全。** 依据 DESIGN §8.5、§11.1，接续 EC-301。原 CheckpointWriter 在首次保存 last/best 前检查目标，但随后无条件 os.replace；在 torch.save/flush/fsync 期间出现的同名外部文件会被覆盖，并错误取得后续覆盖权限。本轮将首次发布与本 run 已拥有文件的更新分离：首次在完整序列化、flush、fsync、关闭后采用 POSIX 同目录 hard-link 或 Windows 同卷不覆盖 rename；只有成功发布才登记 _owned 并记录 checkpoint_saved。发布冲突保留原文件、清理自有临时文件并明确失败；已成功拥有的 last/best 更新继续使用原 os.replace，保持此前有效权重、best/last 顺序、严格 schema2、评价与加载语义。无新增依赖、配置、网络或训练数学变更。
+**本轮生产修复：独立评价共享结果目录的来源一致性保护。** 依据 DESIGN §7.3、§10.2，接续 EC-301/302 的单文件发布保护。原 JSON 评价先写可选 reference.ply、最后写 metrics.json；两次评价若同时通过预检查，后进入的无参考导出评价可先成功发布 metrics.json，前者随后发布 reference.ply 后在 metrics.json 冲突处失败，导致不同参考来源的两份完整文件混在同一目录。现 JSON 与 checkpoint 独立评价共用 `reserve_evaluation_directory`，以同目录 O_CREAT|O_EXCL 标记 `.rgformer-evaluation.lock` 在计算前取得共享评价命名空间，取得后再次检查 metrics.json/reference.ply，持有至完整指标或失败诊断发布结束。两种入口均拒绝已有 reference.ply（包括既有不完整 JSON 导出的参考），不覆盖、删除既有结果或竞争方标记；异常及取消释放自有标记，清理失败不掩盖原始异常，成功发布后清理失败告警。EC-301 单文件原子无覆盖、reference.ply 先于 metrics.json、评分公式、失败诊断及退出状态、checkpoint schema、配置及模型训练均保持。
 
-**实测：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu。修复前使用真实 schema2 权重及 fsync 后竞争创建复现：外部文件被覆盖，save 事件被错误发出，_owned 包含 last。修复后新增真实竞争权重测试验证外部文件字节及 run_id 不变、不产生保存事件、不授予所有权、临时文件清理、重复尝试拒绝；另验证正常首次保存、后续替换失败保留原文件和成功更新。`python -m unittest -q tests.checkpoint_files` 实际运行8项，20.299s，0失败/错误/跳过，退出0，包含真实小容量训练 best/last 保存及严格回读。
+**实测：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu；OMP/MKL/OpenBLAS=2。修复前在真实 JSON 评价的参考导出入口插入第二次实际评价，sample_002 的指标成功发布，而 sample_001 的参考 PLY 随后发布且其指标冲突失败；目录留下来源不一致的两份文件。新增4项功能测试覆盖两 JSON 评价、JSON/checkpoint 双向竞争、真实参考 PLY 字节一致、原始竞争标记保全、异常/KeyboardInterrupt 清理及重试、首次预检后前一所有者已发布的二次预检、既有孤立 reference.ply 拒绝。首次专项运行新增跨模式测试误用正式 config.yaml 中未提供的真实数据库路径，改用既有 smoke.yaml 的真实随包数据库，未改生产逻辑或放宽断言。`python -m unittest -q tests.geometry_metrics tests.checkpoint_files tests.inference_exports` 最终实际运行80项，23.714s，80通过，0失败、0错误、0跳过，退出0。
 
-**剩余边界：** 本轮自主选择首次 checkpoint 原子发布为唯一 EC；原规范 os.replace 继续用于已拥有文件的更新，首次采用不覆盖原语落实新 run 目录保护。Windows 原生 rename、文件同步及权限、POSIX 不支持 hard-link 的特殊/网络文件系统、断电持久性与实际并发进程待验。本轮以 fsync 插桩在真实文件系统构造确定性竞争，不宣称并行压力实测；POSIX hard-link 已发布后若临时别名删除失败保留完整权重并告警（该异常分支本轮未注入）。不提供跨文件事务、通用目录锁或已拥有路径遭外部替换时的原子身份比较；假定 run 目录由本 run 独占管理。全量 test_core、目标 Windows/Python3.11/CUDA/BF16、TensorBoard、真实数据库学习及 P5 统一待验；EC-01 至 EC-301 全部有效待验保留。
+**剩余边界：** 本轮自主选择共享独立评价结果目录为唯一 EC。两种评价入口共享 `metrics.json`，因此 checkpoint 评价也将 `reference.ply` 视为保留名称（此前仅检查 metrics.json）。仅在兼容本协议且不外部修改标记/目录的调用之间互斥；不是通用目录锁、跨文件事务或非合作进程防护。普通异常和取消清理自有标记；进程被强制终止、断电或删除权限错误可能留下标记，须确认无活动评价后人工移除或改用新目录；不自动抢占或删除旧标记，不自动删除已发布的参考文件。清理异常告警分支、实际多进程竞争压力、Windows 原生 O_EXCL/权限、特殊/网络文件系统、断电持久性、目标 Windows/Python3.11/CUDA/BF16、TensorBoard、第三方 PLY、真实数据库学习及 P5 统一待验。本轮未重跑全量 test_core；EC-01 至 EC-302 全部有效待验保留。
 
 历轮施工证据统一查阅 `CONSTRUCTION_REPORT.md`，全部有效待验查阅 `DEFERRED_VALIDATION.md`，验收状态查阅 `CONSTRUCTION_CHECKLIST.md`。整理前入口文档原文保留在 Git 提交 `d2f9f55563fb46d408998572d47e1f47bae85836`（例如 `git show d2f9f55563fb46d408998572d47e1f47bae85836:AGENTS.md`），不在现行入口反复复制历史记录。
 
@@ -18,7 +18,7 @@
 - `AUDIT.md`（原规范消歧内容与剩余风险）
 - `PROJECT_STATUS.md`（现行实现与接口契约）
 - `FINAL_PACKAGE_CHECK.txt`（最近交付核验及本次恢复基线实测）
-- `CONSTRUCTION_REPORT.md`（关键历史实测、EC-302 生产证据；按问题定位历史 EC）
+- `CONSTRUCTION_REPORT.md`（关键历史实测、EC-303 生产证据；按问题定位历史 EC）
 - `DEFERRED_VALIDATION.md`（全部现行待验及专项入口）
 
 以规范为准，正文与默认 YAML 联合解释。对于规范明确的行为，按原公式、参数归属、层顺序、缓存语义和精度实现；不凭经验替换。测试可使用固定的小容量网络和测试替身，但正式实现只有一套后端。
@@ -46,7 +46,7 @@
 
 ## 恢复施工与交付入口
 
-下一次实际生产修复编号 **EC-303**；真实修复优先级以实测失败、规范偏差、核心训练/生成链路可靠性和实际资源问题为依据。EC-302 已记录的剩余边界是可核查候选，不预设必须机械扩展；只有复现具有生产意义的问题才进入正式施工。最新实际回归见 FINAL_PACKAGE_CHECK.txt。
+下一次实际生产修复编号 **EC-304**；真实修复优先级以实测失败、规范偏差、核心训练/生成链路可靠性和实际资源问题为依据。EC-303 已记录的剩余边界是可核查候选，不预设必须机械扩展；只有复现具有生产意义的问题才进入正式施工。最新实际回归见 FINAL_PACKAGE_CHECK.txt。
 
 1. 解压后在工程根目录运行 `python tools/check_package.py`，核对 `VERSION`、`rgformer.__version__`、Git 状态和已有测试证据；执行 `git status --short`、`git rev-parse HEAD` 和 `git fsck --full`。正常开发修改后使用 `--fixtures-only`，交付前重建 SHA256 清单。
 2. 先复现有证据的失败或规范偏差；优先保障真实训练/推理链路、数值与梯度正确性、状态事务、资源可用性及目标设备验证准备。可用环境中实际执行相关回归；涉及共享底层数学或整网语义时安排足够的组合/整网回归。不因环境缺失制造假测试或改小正式模型。

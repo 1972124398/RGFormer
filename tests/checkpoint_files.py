@@ -317,6 +317,60 @@ class TestCheckpointFiles(unittest.TestCase):
             self.assertEqual(result.termination, "eos")
             self.assertEqual(result.plate_count, 1)
 
+    def test_independent_checkpoint_and_json_share_output_reservation(self):
+        from rgformer import evaluation, metrics
+        path = self.tmp / "model.pt"
+        payload = make_last(self.cfg)
+        atomic_save_checkpoint(path, payload)
+        cfg = ROOT / "configs/smoke.yaml"
+        pred = ROOT / "examples/geometry/predictions/identical.json"
+        ref = ROOT / "examples/database/references/sample_001.json"
+        out = self.tmp / "json-wins"
+        real_write = metrics.write_plate_ply
+
+        def write_with_checkpoint_competitor(path_, params, **kwargs):
+            with self.assertRaises(FileExistsError):
+                run_checkpoint_evaluation(config=cfg, checkpoint=path, output=out, device="cpu")
+            self.assertFalse((out / "metrics.json").exists())
+            real_write(path_, params, **kwargs)
+
+        with patch.object(metrics, "write_plate_ply", side_effect=write_with_checkpoint_competitor):
+            metrics.run_json_evaluation(config=cfg, prediction=pred, reference=ref,
+                                        output=out, export_reference=True)
+        self.assertEqual(json.loads((out / "metrics.json").read_text())["reference"],
+                         str(ref.resolve()))
+        self.assertTrue((out / "reference.ply").is_file())
+        self.assertFalse((out / ".rgformer-evaluation.lock").exists())
+
+        out = self.tmp / "checkpoint-wins"
+        real_evaluate = evaluation.evaluate_fixed
+
+        def evaluate_with_json_competitor(*args, **kwargs):
+            with self.assertRaises(FileExistsError):
+                metrics.run_json_evaluation(config=cfg, prediction=pred, reference=ref,
+                                            output=out, export_reference=True)
+            self.assertFalse((out / "reference.ply").exists())
+            return real_evaluate(*args, **kwargs)
+
+        with patch.object(evaluation, "evaluate_fixed", side_effect=evaluate_with_json_competitor):
+            run_checkpoint_evaluation(config=cfg, checkpoint=path, output=out, device="cpu")
+        result = json.loads((out / "metrics.json").read_text())
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["evaluation_source"], payload["evaluation_source"])
+        self.assertEqual({p.name for p in out.iterdir()}, {"metrics.json"})
+
+        # A prior JSON export may have published its reference but failed
+        # before its metrics. Never pair that orphan with checkpoint metrics.
+        out = self.tmp / "reference-only"
+        out.mkdir()
+        orphan = out / "reference.ply"
+        orphan.write_bytes(b"previous reference")
+        with self.assertRaises(FileExistsError):
+            run_checkpoint_evaluation(config=self.tmp / "missing.yaml",
+                                      checkpoint=path, output=out, device="cpu")
+        self.assertEqual(orphan.read_bytes(), b"previous reference")
+        self.assertEqual({p.name for p in out.iterdir()}, {"reference.ply"})
+
     def test_independent_evaluation_uses_saved_rules_and_database_identity(self):
         path = self.tmp / "renamed.pt"
         payload = make_last(self.cfg)

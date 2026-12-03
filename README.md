@@ -1,14 +1,14 @@
-# RGFormer · v4.1.302 / EC-302
+# RGFormer · v4.1.303 / EC-303
 
-**当前状态：** EC-302 已完成训练权重首次发布保全修复及直接相关 CPU 回归；目标 Windows、CUDA 与真实学习验收仍待完成。
+**当前状态：** EC-303 已完成独立评价来源一致性保护及直接相关 CPU 回归；目标 Windows、CUDA 与真实学习验收仍待完成。
 
-当前基线：v4.1.302 / EC-302；输入 v4.1.301 / `08ab14287b9a7790486719d1d275046b80d34e5b`（ZIP SHA256 `0ecc4c369d41b941e82100cc6978b5d606562900d78f34dffc4de0df9a439550`）；下一次有效生产修复为 EC-303。
+当前基线：v4.1.303 / EC-303；输入 v4.1.302 / `d88dde34f3e3de4cfd220a2a5116cae16bca33c9`（ZIP SHA256 `b567ab12ae178dd36adfda65f90f0252a7431374b53cb9e7e9b2081eada8ea33`）；下一次有效生产修复为 EC-304。
 
-**本轮生产修复：训练权重首次原子发布与既有模型保全。** 依据 DESIGN §8.5、§11.1，接续 EC-301。原 CheckpointWriter 在首次保存 last/best 前检查目标，但随后无条件 os.replace；在 torch.save/flush/fsync 期间出现的同名外部文件会被覆盖，并错误取得后续覆盖权限。本轮将首次发布与本 run 已拥有文件的更新分离：首次在完整序列化、flush、fsync、关闭后采用 POSIX 同目录 hard-link 或 Windows 同卷不覆盖 rename；只有成功发布才登记 _owned 并记录 checkpoint_saved。发布冲突保留原文件、清理自有临时文件并明确失败；已成功拥有的 last/best 更新继续使用原 os.replace，保持此前有效权重、best/last 顺序、严格 schema2、评价与加载语义。无新增依赖、配置、网络或训练数学变更。
+**本轮生产修复：独立评价共享结果目录的来源一致性保护。** 依据 DESIGN §7.3、§10.2，接续 EC-301/302 的单文件发布保护。原 JSON 评价先写可选 reference.ply、最后写 metrics.json；两次评价若同时通过预检查，后进入的无参考导出评价可先成功发布 metrics.json，前者随后发布 reference.ply 后在 metrics.json 冲突处失败，导致不同参考来源的两份完整文件混在同一目录。现 JSON 与 checkpoint 独立评价共用 `reserve_evaluation_directory`，以同目录 O_CREAT|O_EXCL 标记 `.rgformer-evaluation.lock` 在计算前取得共享评价命名空间，取得后再次检查 metrics.json/reference.ply，持有至完整指标或失败诊断发布结束。两种入口均拒绝已有 reference.ply（包括既有不完整 JSON 导出的参考），不覆盖、删除既有结果或竞争方标记；异常及取消释放自有标记，清理失败不掩盖原始异常，成功发布后清理失败告警。EC-301 单文件原子无覆盖、reference.ply 先于 metrics.json、评分公式、失败诊断及退出状态、checkpoint schema、配置及模型训练均保持。
 
-**实测：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu。修复前使用真实 schema2 权重及 fsync 后竞争创建复现：外部文件被覆盖，save 事件被错误发出，_owned 包含 last。修复后新增真实竞争权重测试验证外部文件字节及 run_id 不变、不产生保存事件、不授予所有权、临时文件清理、重复尝试拒绝；另验证正常首次保存、后续替换失败保留原文件和成功更新。`python -m unittest -q tests.checkpoint_files` 实际运行8项，20.299s，0失败/错误/跳过，退出0，包含真实小容量训练 best/last 保存及严格回读。
+**实测：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu；OMP/MKL/OpenBLAS=2。修复前在真实 JSON 评价的参考导出入口插入第二次实际评价，sample_002 的指标成功发布，而 sample_001 的参考 PLY 随后发布且其指标冲突失败；目录留下来源不一致的两份文件。新增4项功能测试覆盖两 JSON 评价、JSON/checkpoint 双向竞争、真实参考 PLY 字节一致、原始竞争标记保全、异常/KeyboardInterrupt 清理及重试、首次预检后前一所有者已发布的二次预检、既有孤立 reference.ply 拒绝。首次专项运行新增跨模式测试误用正式 config.yaml 中未提供的真实数据库路径，改用既有 smoke.yaml 的真实随包数据库，未改生产逻辑或放宽断言。`python -m unittest -q tests.geometry_metrics tests.checkpoint_files tests.inference_exports` 最终实际运行80项，23.714s，80通过，0失败、0错误、0跳过，退出0。
 
-**剩余边界：** 本轮自主选择首次 checkpoint 原子发布为唯一 EC；原规范 os.replace 继续用于已拥有文件的更新，首次采用不覆盖原语落实新 run 目录保护。Windows 原生 rename、文件同步及权限、POSIX 不支持 hard-link 的特殊/网络文件系统、断电持久性与实际并发进程待验。本轮以 fsync 插桩在真实文件系统构造确定性竞争，不宣称并行压力实测；POSIX hard-link 已发布后若临时别名删除失败保留完整权重并告警（该异常分支本轮未注入）。不提供跨文件事务、通用目录锁或已拥有路径遭外部替换时的原子身份比较；假定 run 目录由本 run 独占管理。全量 test_core、目标 Windows/Python3.11/CUDA/BF16、TensorBoard、真实数据库学习及 P5 统一待验；EC-01 至 EC-301 全部有效待验保留。
+**剩余边界：** 本轮自主选择共享独立评价结果目录为唯一 EC。两种评价入口共享 `metrics.json`，因此 checkpoint 评价也将 `reference.ply` 视为保留名称（此前仅检查 metrics.json）。仅在兼容本协议且不外部修改标记/目录的调用之间互斥；不是通用目录锁、跨文件事务或非合作进程防护。普通异常和取消清理自有标记；进程被强制终止、断电或删除权限错误可能留下标记，须确认无活动评价后人工移除或改用新目录；不自动抢占或删除旧标记，不自动删除已发布的参考文件。清理异常告警分支、实际多进程竞争压力、Windows 原生 O_EXCL/权限、特殊/网络文件系统、断电持久性、目标 Windows/Python3.11/CUDA/BF16、TensorBoard、第三方 PLY、真实数据库学习及 P5 统一待验。本轮未重跑全量 test_core；EC-01 至 EC-302 全部有效待验保留。
 
 历轮施工证据统一查阅 `CONSTRUCTION_REPORT.md`，全部有效待验查阅 `DEFERRED_VALIDATION.md`，验收状态查阅 `CONSTRUCTION_CHECKLIST.md`。整理前入口文档原文保留在 Git 提交 `d2f9f55563fb46d408998572d47e1f47bae85836`（例如 `git show d2f9f55563fb46d408998572d47e1f47bae85836:AGENTS.md`），不在现行入口反复复制历史记录。
 
@@ -37,7 +37,7 @@
 | `tools/check_package.py` | 标准库联调材料核验脚本（不是模型实现或生产数据审查器） |
 | `PACKAGE_CHECK.txt` | 原施工包静态/人工样例检查记录 |
 | `FINAL_PACKAGE_CHECK.txt` | 当前基线、本轮实测与历史交付记录（非模型验收报告） |
-| `CONSTRUCTION_REPORT.md` | 当前施工证据、关键历史实测及最新 EC-302 记录 |
+| `CONSTRUCTION_REPORT.md` | 当前施工证据、关键历史实测及最新 EC-303 记录 |
 | `DEFERRED_VALIDATION.md` | 累计环境待验证事项及后续联调要求 |
 | `VERSION` | 工程交付版本（独立于技术规范版本） |
 | `SHA256SUMS.txt` | 当前施工快照完整性清单 |
@@ -76,7 +76,7 @@ py -3.11 -m venv .venv
 
 可直接使用以下开工指令：
 
-> 以本包 v4.1.302 / EC-302 为当前基线接续施工，下一次有效生产修复编号 EC-303。先核对 FINAL_PACKAGE_CHECK.txt 中最近一次实际回归。通读 AGENTS.md、DESIGN、DATA_SPEC、整体施工方案、当前状态、最新实测证据及待验事项；继承全部现有实现，按正式规范选择一个有明确证据、实际价值的工程问题必要时完成下一项有明确证据的 EC。先复现再修复，执行真实相关回归，保留设计、配置、数据契约、完整跨步梯度、统一生成及既有测试。记录实际结果和边界；完成生产修复后同步工程版本并交付完整精简 ZIP。若仅完成诊断、尚无真实修复或环境受限，如实记录，不虚增 EC。目标设备和真实数据库实测按 DESIGN §11.2 统一推进。
+> 以本包 v4.1.303 / EC-303 为当前基线接续施工，下一次有效生产修复编号 EC-304。先核对 FINAL_PACKAGE_CHECK.txt 中最近一次实际回归。通读 AGENTS.md、DESIGN、DATA_SPEC、整体施工方案、当前状态、最新实测证据及待验事项；继承全部现有实现，按正式规范选择一个有明确证据、实际价值的工程问题必要时完成下一项有明确证据的 EC。先复现再修复，执行真实相关回归，保留设计、配置、数据契约、完整跨步梯度、统一生成及既有测试。记录实际结果和边界；完成生产修复后同步工程版本并交付完整精简 ZIP。若仅完成诊断、尚无真实修复或环境受限，如实记录，不虚增 EC。目标设备和真实数据库实测按 DESIGN §11.2 统一推进。
 
 当前训练优化执行引擎、自主生成、几何评分、固定集合正式评价及权重文件闭环已实现。训练、独立 JSON、checkpoint 评价及推理 CLI 均已接通正式后端；失败路径以非零退出码结束，不生成虚假的模型、预测或指标。包内不包含预训练权重或真实数据。
 
@@ -89,7 +89,7 @@ py -3.11 -m venv .venv
 .\.venv\Scripts\python.exe infer.py --help
 ```
 
-现有统一测试入口覆盖数据、几何、各级网络及缓存、完整跨步梯度、正式监督、训练优化、评价事务、权重、推理、导出、日志和诊断，并保留截至 EC-302 的全部专项回归代码。正式模型测试应依据 DESIGN §11 和验收清单完整补齐；目标设备/真实数据未测项与未完成代码须明确区分。
+现有统一测试入口覆盖数据、几何、各级网络及缓存、完整跨步梯度、正式监督、训练优化、评价事务、权重、推理、导出、日志和诊断，并保留截至 EC-303 的全部专项回归代码。正式模型测试应依据 DESIGN §11 和验收清单完整补齐；目标设备/真实数据未测项与未完成代码须明确区分。
 
 正式网络接口供训练与生成外层调用：`RGFormer(model, geometry)`；新训练显式 `initialize_for_training(h0)`（部署严格加载不执行）；`set_runtime(sampling_seed=..., grid_resolution=..., compute=..., checkpoint=...)`；样本 autocast 内依次 `encode(points, point_mask)`、`init_decode_state(memory)`、`decode_step(memory, state, prev_plate)`。输入 FP32 XYZ 和 bool mask，第一次传 `None`，仅在外层 ADD 后把候选 Plate 传入下一步。网络不作 EOS 判定或限制历史长度；阶段全局 matmul precision、冻结由训练引擎负责，生成运行保护由已实现的统一生成外层负责；正式训练损失与单样本反向已实现。
 
@@ -101,7 +101,7 @@ py -3.11 -m venv .venv
 .\.venv\Scripts\python.exe evaluate.py --config "config.yaml" --prediction "examples/geometry/predictions/identical.json" --reference "examples/database/references/sample_001.json" --output "runs/diagnostics/geometry"
 ```
 
-仅解析 YAML 的 `evaluation` 部分；启用 `evaluation.volume_iou: true` 才输出材料 IoU。几何规则保持正式默认，采用原始 float64 参考、有限矩形中面距离、参考角点直径及源板面积积分；材料 IoU 是独立固定种子、首覆盖并集/交集的有限样本估计。相同/拆合/重复板按正式规则，不去重、不附加板数惩罚。无终止元数据的普通模型不推断 EOS；空或非 EOS 预测计零分、距离 null。`metrics.json` 记录实际终止状态、评分状态、输入文件与评价规则，合法的失败预测也可正常完成评分；无效输入/数值错误非零退出。输出目录不能已有 `metrics.json` 或 `reference.ply`（包括未启用的可选文件）。默认仅写指标；附加 `--export-reference` 可选输出原始参考参数的厚板 `reference.ply`，只适用于单对象 JSON 评价，不改变评价规则。
+仅解析 YAML 的 `evaluation` 部分；启用 `evaluation.volume_iou: true` 才输出材料 IoU。几何规则保持正式默认，采用原始 float64 参考、有限矩形中面距离、参考角点直径及源板面积积分；材料 IoU 是独立固定种子、首覆盖并集/交集的有限样本估计。相同/拆合/重复板按正式规则，不去重、不附加板数惩罚。无终止元数据的普通模型不推断 EOS；空或非 EOS 预测计零分、距离 null。`metrics.json` 记录实际终止状态、评分状态、输入文件与评价规则，合法的失败预测也可正常完成评分；无效输入/数值错误非零退出。输出目录不能已有 `metrics.json` 或 `reference.ply`（包括未启用的可选文件）。默认仅写指标；附加 `--export-reference` 可选输出原始参考参数的厚板 `reference.ply`，只适用于单对象 JSON 评价，不改变评价规则。两种独立评价共享 `.rgformer-evaluation.lock`，不能在同一输出目录同时执行；已有 `metrics.json` 或 `reference.ply` 均拒绝。正常结束或普通失败释放标记；强制终止后若遗留标记，仅在确认没有活动评价后手动移除，或使用新输出目录。已有结果不会自动删除。
 
 正式评价共用 `rgformer.metrics.evaluate_geometry(prediction, reference, rules, termination=...)`。生成 CPU 已 ADD 板用 `parameters_from_plates(result.plates)`，参考用原始 `GeometryRecord.parameters`，实际 EOS 状态由外层传入，几何分数不反过来控制生成。`geometry_status="scored"` 表示非空几何成功计算（F 仍可能为0）；空预测/非 EOS 有零分与 null，评分数值错误抛出 `GeometryEvaluationError`，外层可通过 `failed_geometry_metrics` 记录失败且保留实际终止。`GeometryChunks` 仅内部 CPU 临时计算分块，不是新配置或板数限制。EC-20 的内部可选 `cancelled` 回调在角点直径、双向表面积分、材料积分分块及生成板参数转换时检查协作取消，不增加评分超时、不改变积分位置；已实际 EOS 的行保持 EOS，取消整组评价且不得更新 best。
 
@@ -220,4 +220,4 @@ JSONL 为完整事件记录；CSV/TensorBoard 不重新计算指标。训练更�
 4. 小规模学习链路确认后，再使用原默认容量、真实数据库和真实板数执行第4节独立性能诊断。先不启用 profiler 记录实际峰值/墙钟/数据等待，然后另开目录记录 SDPA 实际算子。单样本/少量样本、默认容量资源、正式随机训练按此顺序推进，不能用 CPU 时间推断目标 GPU。
 5. 最后正式训练及独立部署：在新 run 中使用指向实际快照的正式配置；保存 `events.jsonl`、CSV、TensorBoard events、模型来源、独立 `metrics.json` / `run.json`、必要预测与环境信息。真实失败时回传日志与可复现配置，按问题修复。无训练恢复功能，不覆盖已完成 run。
 
-有效待验要求集中在 DEFERRED_VALIDATION.md；关键历史实测及最新 EC-302 证据见 CONSTRUCTION_REPORT.md。整理前的入口文档可由上述 Git 基线恢复，更早的完整历史见原始备份 ZIP。正式配置未被调整为 CPU 或缩减容量；实际依赖版本与驱动兼容性在目标设备确认后记录。
+有效待验要求集中在 DEFERRED_VALIDATION.md；关键历史实测及最新 EC-303 证据见 CONSTRUCTION_REPORT.md。整理前的入口文档可由上述 Git 基线恢复，更早的完整历史见原始备份 ZIP。正式配置未被调整为 CPU 或缩减容量；实际依赖版本与驱动兼容性在目标设备确认后记录。

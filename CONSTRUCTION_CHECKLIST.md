@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.302 / EC-302。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-301 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.303 / EC-303。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-302 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
 
 ## P0 · 数据与基础接口
 
@@ -1309,3 +1309,9 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项实�
 - [x] 首次 last/best 完整写入后无覆盖原子发布；晚发竞争文件保全，冲突不登记所有权或保存成功。
 - [x] `tests.checkpoint_files` 8项通过，包含实际竞争权重、首次发布、后续替换失败/成功、真实训练与严格加载。
 - [ ] Windows no-replace、特殊文件系统、真实并发压力、POSIX 别名清理异常、整网及 P5 集中待验。
+
+## EC-303 · 独立评价共享结果目录的来源一致性保护
+
+- [x] 复现真实两次 JSON 评价交错发布造成不同参考来源的 metrics.json/reference.ply；两种独立评价共享独占标记、取得后重新预检，保全既有文件。
+- [x] 两 JSON 评价、JSON/checkpoint 双向竞争、真实 PLY 字节、错误/取消释放与重试、晚发已有指标、孤立参考拒绝的 CPU 功能测试通过；相关80项通过。
+- [ ] Windows、特殊文件系统、强制进程终止遗留标记、实际并发压力和清理异常分支待验；完整待验见 DEFERRED_VALIDATION.md。

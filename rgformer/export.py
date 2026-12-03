@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping
+from contextlib import contextmanager
 import json
 import logging
 import os
@@ -130,7 +131,57 @@ def write_json_result(path: str | Path, document: dict) -> None:
 # optional exports. Evaluation of a database has no per-object export names.
 INFERENCE_FILENAMES = ("model.ply", "patches.json", "run.json",
                        "input_xyz.ply", "midplanes.ply")
+# Both independent evaluation modes publish metrics.json. Treat reference.ply
+# as part of that same namespace even for checkpoint scoring, so a prior
+# incomplete JSON export cannot be mistaken for the new score's reference.
 JSON_EVALUATION_FILENAMES = ("metrics.json", "reference.ply")
+_EVALUATION_RESERVATION = ".rgformer-evaluation.lock"
+
+
+@contextmanager
+def reserve_evaluation_directory(output: str | Path):
+    """Reserve the shared independent-evaluation output namespace.
+
+    The exclusive marker covers preflight, computation and all publications,
+    including diagnostic metrics on failure. Both evaluation modes cooperate;
+    single-file writers retain their own no-replace protection. Unrelated
+    output files remain allowed. A killed process may leave the marker behind:
+    never steal it or remove another invocation's reservation automatically.
+    """
+    output = prepare_result_directory(output, JSON_EVALUATION_FILENAMES)
+    marker = output / _EVALUATION_RESERVATION
+    # O_EXCL is the ownership boundary, including dangling symlinks.
+    # A failed open must never enter the cleanup path.
+    try:
+        fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+    except FileExistsError as exc:
+        raise FileExistsError(
+            f"evaluation directory already reserved (active run or stale marker): {marker}"
+        ) from exc
+    try:
+        os.close(fd)
+        # A previous invocation may have published and released its marker
+        # between our first preflight and exclusive creation.
+        prepare_result_directory(output, JSON_EVALUATION_FILENAMES)
+        yield output
+    except BaseException as exc:
+        try:
+            marker.unlink()
+        except OSError as cleanup_error:
+            exc.add_note(f"evaluation reservation cleanup failed: {cleanup_error!r}")
+        raise
+    else:
+        try:
+            marker.unlink()
+        except OSError as cleanup_error:
+            # Successful outputs are already committed. A cleanup failure
+            # must not relabel that publication as a failed evaluation.
+            _LOGGER.warning(
+                "evaluation completed but could not remove reservation %s: %r",
+                marker, cleanup_error,
+            )
+
+
 _TERMINATIONS = frozenset(("eos", "timeout", "cancelled", "numerical_error",
                           "resource_error", "runtime_error"))
 

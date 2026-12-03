@@ -17,8 +17,7 @@ import numpy as np
 from ._fp64_words import exact_dyadic_dot as _exact_dyadic_dot
 from .config import load_json_evaluation_config
 from .data import derive_seed, read_geometry_json
-from .export import (JSON_EVALUATION_FILENAMES, prepare_result_directory,
-                     write_json_result, write_plate_ply)
+from .export import reserve_evaluation_directory, write_json_result, write_plate_ply
 from .geometry import Plate
 
 
@@ -1390,31 +1389,31 @@ def run_json_evaluation(*, config: Path, prediction: Path,
     Reference PLY is an explicit optional diagnostic, preserving original
     float64 geometry; it is never used in scoring.
     """
-    output = prepare_result_directory(output, JSON_EVALUATION_FILENAMES)
-    rules = load_json_evaluation_config(config)
-    pred = read_geometry_json(prediction, reference=False)
-    ref = read_geometry_json(reference, reference=True)
-    termination = pred.document.get("termination")
-    record = {
-        "prediction": str(Path(prediction).resolve()),
-        "reference": str(Path(reference).resolve()),
-        "generation": pred.document.get("generation"),
-        "termination": termination,
-        "prediction_plate_count": len(pred.parameters["center"]),
-        "reference_plate_count": len(ref.parameters["center"]),
-        "evaluation_rules": rules,
-    }
-    if rules["volume_iou"]:
-        record["eval_integral_seed"] = derive_seed(rules["seed"], "eval_integral")
-    try:
-        record.update(evaluate_geometry(pred.parameters, ref.parameters, rules,
-                                        termination=termination))
-    except GeometryEvaluationError as exc:
-        # Preserve actual EOS metadata even when geometry cannot be scored.
-        record.update(failed_geometry_metrics(rules, status="numerical_error"))
-        record.update(error_type=type(exc).__name__, error_message=str(exc))
+    with reserve_evaluation_directory(output) as output:
+        rules = load_json_evaluation_config(config)
+        pred = read_geometry_json(prediction, reference=False)
+        ref = read_geometry_json(reference, reference=True)
+        termination = pred.document.get("termination")
+        record = {
+            "prediction": str(Path(prediction).resolve()),
+            "reference": str(Path(reference).resolve()),
+            "generation": pred.document.get("generation"),
+            "termination": termination,
+            "prediction_plate_count": len(pred.parameters["center"]),
+            "reference_plate_count": len(ref.parameters["center"]),
+            "evaluation_rules": rules,
+        }
+        if rules["volume_iou"]:
+            record["eval_integral_seed"] = derive_seed(rules["seed"], "eval_integral")
+        try:
+            record.update(evaluate_geometry(pred.parameters, ref.parameters, rules,
+                                            termination=termination))
+        except GeometryEvaluationError as exc:
+            # Preserve actual EOS metadata even when geometry cannot be scored.
+            record.update(failed_geometry_metrics(rules, status="numerical_error"))
+            record.update(error_type=type(exc).__name__, error_message=str(exc))
+            write_json_result(output / "metrics.json", record)
+            raise
+        if export_reference:
+            write_plate_ply(output / "reference.ply", ref.parameters)
         write_json_result(output / "metrics.json", record)
-        raise
-    if export_reference:
-        write_plate_ply(output / "reference.ply", ref.parameters)
-    write_json_result(output / "metrics.json", record)

@@ -2157,6 +2157,82 @@ class TestIndependentGeometryCLI(unittest.TestCase):
             self.assertEqual(evaluate.main(self.argv()), 1)
         self.assertEqual(previous, (self.out/"metrics.json").read_bytes())
 
+    def test_competing_json_evaluations_preserve_reference_provenance(self):
+        from rgformer import metrics
+        other = ROOT / "examples/database/references/sample_002.json"
+        actual_write = metrics.write_plate_ply
+        # Establish the independent expected PLY, not just its filename.
+        expected = self.root / "expected"
+        run_json_evaluation(config=self.cfg, prediction=self.pred, reference=REF,
+                            output=expected, export_reference=True)
+        self.out.mkdir()
+        unrelated = self.out / "notes.txt"
+        unrelated.write_bytes(b"keep")
+
+        def write_with_competitor(path, params, **kwargs):
+            # A has completed its real scoring but not published its reference.
+            # B previously succeeded here, leaving A's PLY beside B's metrics.
+            with self.assertRaises(FileExistsError):
+                run_json_evaluation(config=self.cfg, prediction=self.pred,
+                                    reference=other, output=self.out)
+            self.assertFalse((self.out / "metrics.json").exists())
+            actual_write(path, params, **kwargs)
+
+        with patch.object(metrics, "write_plate_ply", side_effect=write_with_competitor):
+            run_json_evaluation(config=self.cfg, prediction=self.pred, reference=REF,
+                                output=self.out, export_reference=True)
+        self.assertEqual(self.load()["reference"], str(REF.resolve()))
+        self.assertEqual(self.load()["F"], 1.)
+        self.assertEqual((self.out / "reference.ply").read_bytes(),
+                         (expected / "reference.ply").read_bytes())
+        self.assertEqual(unrelated.read_bytes(), b"keep")
+        self.assertEqual({p.name for p in self.out.iterdir()},
+                         {"metrics.json", "reference.ply", "notes.txt"})
+
+    def test_evaluation_reservation_failure_retry_and_existing_marker(self):
+        self.out.mkdir()
+        marker = self.out / ".rgformer-evaluation.lock"
+        marker.write_bytes(b"other owner")
+        with self.assertRaises(FileExistsError):
+            run_json_evaluation(config=self.cfg, prediction=self.pred,
+                                reference=REF, output=self.out)
+        self.assertEqual(marker.read_bytes(), b"other owner")
+        self.assertFalse((self.out / "metrics.json").exists())
+        # Simulate the owner releasing its own marker.
+        marker.unlink()
+        # Ordinary errors and cancellation before publication release our marker.
+        for error in (OSError("reference export failed"), KeyboardInterrupt()):
+            with patch("rgformer.metrics.write_plate_ply", side_effect=error):
+                with self.assertRaises(type(error)):
+                    run_json_evaluation(config=self.cfg, prediction=self.pred,
+                                        reference=REF, output=self.out, export_reference=True)
+            self.assertEqual(list(self.out.iterdir()), [])
+        # A valid rerun can use the same output after a pre-publication failure.
+        run_json_evaluation(config=self.cfg, prediction=self.pred,
+                            reference=REF, output=self.out, export_reference=True)
+        self.assertEqual(self.load()["reference"], str(REF.resolve()))
+        self.assertFalse(marker.exists())
+
+    def test_reservation_rechecks_after_previous_owner_releases(self):
+        from rgformer import export
+        actual_open = export.os.open
+        self.out.mkdir()
+        marker = self.out / ".rgformer-evaluation.lock"
+        result = self.out / "metrics.json"
+
+        def open_after_previous_publication(path, flags, mode=0o777, **kwargs):
+            if Path(path) == marker:
+                # The previous invocation finished after our initial preflight.
+                result.write_bytes(b"previous completed metrics")
+            return actual_open(path, flags, mode, **kwargs)
+
+        with patch.object(export.os, "open", side_effect=open_after_previous_publication):
+            with self.assertRaises(FileExistsError):
+                run_json_evaluation(config=self.root / "missing.yaml",
+                                    prediction=self.pred, reference=REF, output=self.out)
+        self.assertEqual(result.read_bytes(), b"previous completed metrics")
+        self.assertFalse(marker.exists())
+
     def test_unenabled_reference_ply_reserved_before_reading(self):
         self.out.mkdir()
         (self.out/"reference.ply").write_bytes(b"existing")

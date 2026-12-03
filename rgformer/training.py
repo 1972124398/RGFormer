@@ -434,67 +434,67 @@ def run_checkpoint_evaluation(
     from .checkpoint import load_checkpoint_model
     from .config import load_checkpoint_database
     from .evaluation import evaluate_fixed, EvaluationAborted, EvaluationCancelled
-    from .export import prepare_result_directory, write_json_result
+    from .export import reserve_evaluation_directory, write_json_result
     from .generation import eos_logit_threshold
 
-    output = prepare_result_directory(output, ("metrics.json",))
-    database = load_checkpoint_database(config)
-    loaded = load_checkpoint_model(checkpoint, weights=weights, device=device)
-    inference, evaluation = loaded.inference_config, loaded.evaluation_config
-    rules = evaluation["rules"]
-    threshold = inference["infer"]["eos_threshold"] if eos_threshold is None else eos_threshold
-    eos_logit_threshold(threshold)
-    meta = loaded.metadata
-    provenance = {
-        "checkpoint": str(loaded.checkpoint), "checkpoint_type": meta["checkpoint_type"],
-        "run_id": meta["run_id"], "weights_kind": loaded.weights_kind,
-        "stage": meta["stage"], "stage_index": meta["stage_index"],
-        "global_update": meta["global_update"], "stage_update": meta["stage_update"],
-        "database": str(database), "eos_threshold": float(threshold),
-        "device": str(loaded.device), "amp": inference["amp"],
-        "timeout_seconds": rules["sample_timeout_seconds"],
-        "evaluation_rules": rules, "evaluation_loader": evaluation["loader"],
-    }
-    if rules["volume_iou"]:
-        provenance["eval_integral_seed"] = derive_seed(rules["seed"], "eval_integral")
-    source = report = None
-    try:
-        with SnapshotIndex(database) as index:
-            source = fixed_evaluation_source(index, rules["sample_count"], rules["seed"],
-                                             saved=meta["evaluation_source"])
-            provenance["evaluation_source"] = source
-            report = evaluate_fixed(
-                loaded.model, index, source, inference, evaluation, device=loaded.device,
-                weights_kind=loaded.weights_kind, eos_threshold=threshold, cancelled=cancelled)
-        # The caller-owned index is also part of the success boundary.
-        if cancelled is not None and cancelled():
-            raise EvaluationCancelled("fixed evaluation cancelled before publication",
-                                      report.source, report.samples)
-    except (Exception, KeyboardInterrupt) as exc:
-        if source is None:
-            # An invalid database/fixed identity set cannot be represented
-            # as a sample-level failure of an established evaluation.
-            raise
-        if isinstance(exc, (EvaluationAborted, EvaluationCancelled)):
-            error = exc
-        else:
-            cls = EvaluationCancelled if isinstance(exc, KeyboardInterrupt) else EvaluationAborted
-            error = cls(f"{type(exc).__name__}: {exc}", source,
-                        report.samples if report is not None else ())
-            for note in getattr(exc, "__notes__", ()):
-                error.add_note(note)
-        # Even if all rows ran, failed index cleanup/cancellation makes them
-        # diagnostic only. A failed diagnostic write must not replace the
-        # execution failure (especially KeyboardInterrupt).
+    with reserve_evaluation_directory(output) as output:
+        database = load_checkpoint_database(config)
+        loaded = load_checkpoint_model(checkpoint, weights=weights, device=device)
+        inference, evaluation = loaded.inference_config, loaded.evaluation_config
+        rules = evaluation["rules"]
+        threshold = inference["infer"]["eos_threshold"] if eos_threshold is None else eos_threshold
+        eos_logit_threshold(threshold)
+        meta = loaded.metadata
+        provenance = {
+            "checkpoint": str(loaded.checkpoint), "checkpoint_type": meta["checkpoint_type"],
+            "run_id": meta["run_id"], "weights_kind": loaded.weights_kind,
+            "stage": meta["stage"], "stage_index": meta["stage_index"],
+            "global_update": meta["global_update"], "stage_update": meta["stage_update"],
+            "database": str(database), "eos_threshold": float(threshold),
+            "device": str(loaded.device), "amp": inference["amp"],
+            "timeout_seconds": rules["sample_timeout_seconds"],
+            "evaluation_rules": rules, "evaluation_loader": evaluation["loader"],
+        }
+        if rules["volume_iou"]:
+            provenance["eval_integral_seed"] = derive_seed(rules["seed"], "eval_integral")
+        source = report = None
         try:
-            write_json_result(output / "metrics.json", dict(
-                provenance, status="cancelled" if isinstance(error, EvaluationCancelled) else "aborted",
-                metrics=None, samples=list(error.samples), error_type=type(error).__name__,
-                error_message=str(error), error_notes=list(getattr(error, "__notes__", ()))))
-        except BaseException as write_error:
-            error.add_note(f"evaluation diagnostic write also failed: {write_error!r}")
-        if error is exc:
-            raise
-        raise error from exc
-    write_json_result(output / "metrics.json", dict(
-        provenance, status="completed", metrics=report.metrics, samples=list(report.samples)))
+            with SnapshotIndex(database) as index:
+                source = fixed_evaluation_source(index, rules["sample_count"], rules["seed"],
+                                                 saved=meta["evaluation_source"])
+                provenance["evaluation_source"] = source
+                report = evaluate_fixed(
+                    loaded.model, index, source, inference, evaluation, device=loaded.device,
+                    weights_kind=loaded.weights_kind, eos_threshold=threshold, cancelled=cancelled)
+            # The caller-owned index is also part of the success boundary.
+            if cancelled is not None and cancelled():
+                raise EvaluationCancelled("fixed evaluation cancelled before publication",
+                                          report.source, report.samples)
+        except (Exception, KeyboardInterrupt) as exc:
+            if source is None:
+                # An invalid database/fixed identity set cannot be represented
+                # as a sample-level failure of an established evaluation.
+                raise
+            if isinstance(exc, (EvaluationAborted, EvaluationCancelled)):
+                error = exc
+            else:
+                cls = EvaluationCancelled if isinstance(exc, KeyboardInterrupt) else EvaluationAborted
+                error = cls(f"{type(exc).__name__}: {exc}", source,
+                            report.samples if report is not None else ())
+                for note in getattr(exc, "__notes__", ()):
+                    error.add_note(note)
+            # Even if all rows ran, failed index cleanup/cancellation makes them
+            # diagnostic only. A failed diagnostic write must not replace the
+            # execution failure (especially KeyboardInterrupt).
+            try:
+                write_json_result(output / "metrics.json", dict(
+                    provenance, status="cancelled" if isinstance(error, EvaluationCancelled) else "aborted",
+                    metrics=None, samples=list(error.samples), error_type=type(error).__name__,
+                    error_message=str(error), error_notes=list(getattr(error, "__notes__", ()))))
+            except BaseException as write_error:
+                error.add_note(f"evaluation diagnostic write also failed: {write_error!r}")
+            if error is exc:
+                raise
+            raise error from exc
+        write_json_result(output / "metrics.json", dict(
+            provenance, status="completed", metrics=report.metrics, samples=list(report.samples)))
