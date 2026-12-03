@@ -71,6 +71,13 @@ class SpaceSample(NamedTuple):
 _GRID_REFINEMENT_CHUNK = 65536
 
 
+def _grid_distance_cutoff(minimum):
+    # Conservative admission band, not a geometric tie tolerance.
+    info = torch.finfo(torch.float32)
+    band = (minimum * (8.0 * info.eps)).clamp_min(8.0 * info.tiny * info.eps)
+    return minimum + band
+
+
 def _grid_representatives(points, centers, groups, group_count):
     """Nearest real point per grid, with stable source-order tie breaking.
 
@@ -97,9 +104,7 @@ def _grid_representatives(points, centers, groups, group_count):
     # three squares, and their two additions, including a small absolute
     # allowance at the subnormal boundary. It is not a distance tie
     # tolerance: all admitted candidates are compared by their refined key.
-    info = torch.finfo(torch.float32)
-    band = (minima * (8.0 * info.eps)).clamp_min(8.0 * info.tiny * info.eps)
-    near = dist2 <= (minima + band)[groups]
+    near = dist2 <= _grid_distance_cutoff(minima)[groups]
     # Exact duplicate records have identical keys. Only their first stable
     # occurrence can be a representative. This does NOT remove them from
     # the scan or the later random-fill population, and prevents a grid of
@@ -141,6 +146,153 @@ def _grid_representatives(points, centers, groups, group_count):
     winners = torch.where(high_match & (low == best_low[group]), selected, n)
     representatives.scatter_reduce_(0, group, winners, reduce="amin", include_self=False)
     return representatives
+
+
+# Raw CPU scans can contain millions of records in relatively few occupied
+# grids. Limit the point-sized representative workspace, independently of
+# input capacity, grid resolution and the earlier stable sorting strategy.
+# Small CPU anchors and CUDA retain the original vectorized kernel.
+_CPU_REPRESENTATIVE_MIN_POINTS = 262144
+_CPU_REPRESENTATIVE_BLOCK_POINTS = 65536
+
+
+def _cpu_large_grid_representative(xyz, grid, order, first, length, grid_resolution):
+    """Nearest sorted position for one run larger than the CPU point budget.
+
+    The rounded minimum, near-candidate scale, and compensated winner are
+    reductions over the *whole* run. Never choose independent per-block
+    refined winners: their distance keys could use different binary units.
+    Duplicate suppression includes the preceding record across boundaries.
+    All point-sized temporaries are bounded by a block, even for one huge cell.
+    """
+    stop = first + length
+    block = _CPU_REPRESENTATIVE_BLOCK_POINTS
+    center = (grid[order[first]].float() + 0.5) * 2 / grid_resolution
+
+    def values(lo, hi):
+        points = xyz.index_select(0, order[lo:hi])
+        delta = points - center
+        return points, delta, delta.square().sum(dim=-1)
+
+    minimum = xyz.new_tensor(float("inf"))
+    winner = first
+    for lo in range(first, stop, block):
+        hi = min(lo + block, stop)
+        _, _, dist = values(lo, hi)
+        if not bool(torch.isfinite(dist).all()):
+            raise DataError("non-finite distance to sampling grid center")
+        local_min, local_pos = dist.min(dim=0)
+        if bool(local_min < minimum):
+            minimum = local_min
+            winner = lo + int(local_pos)
+
+    cutoff = _grid_distance_cutoff(minimum)
+
+    def near_values(lo, hi):
+        points, delta, dist = values(lo, hi)
+        near = dist <= cutoff
+        near[1:] &= (points[1:] != points[:-1]).any(dim=-1)
+        if lo != first:
+            near[0] &= (points[0] != xyz[order[lo - 1]]).any()
+        selected = near.nonzero(as_tuple=True)[0]
+        return points, delta, selected
+
+    count = 0
+    largest = xyz.new_zeros(())
+    for lo in range(first, stop, block):
+        points, delta, selected = near_values(lo, min(lo + block, stop))
+        count += selected.numel()
+        if selected.numel():
+            largest = torch.maximum(largest, delta[selected].abs().amax())
+    if count <= 1:
+        return winner
+
+    power = torch.frexp(largest)[1]
+    best_high = xyz.new_tensor(float("inf"))
+    best_low = xyz.new_tensor(float("inf"))
+    for lo in range(first, stop, block):
+        points, _, selected = near_values(lo, min(lo + block, stop))
+        for start in range(0, selected.numel(), _GRID_REFINEMENT_CHUNK):
+            idx = selected[start:start + _GRID_REFINEMENT_CHUNK]
+            high, low = spatial_squared_distance_key(
+                points[idx], center.expand(idx.numel(), 3),
+                power.expand(idx.numel()))
+            local_high = high.min()
+            match = high == local_high
+            local_low = low.masked_fill(~match, float("inf")).min()
+            # Iteration is in sorted source order: equal pairs retain the
+            # first occurrence, including equal keys in different blocks.
+            if bool((local_high < best_high) |
+                    ((local_high == best_high) & (local_low < best_low))):
+                best_high, best_low = local_high, local_low
+                winner = lo + int(idx[(match & (low == local_low)).nonzero(
+                    as_tuple=True)[0][0]])
+    return winner
+
+
+def _cpu_sorted_grid_offsets(grid, order, rank):
+    """Identify complete grid runs without a full sorted [N,3] grid bank."""
+    # A valid mixed-radix rank is one-to-one over the observed box.
+    keys = rank if rank is not None else grid
+    block = _CPU_REPRESENTATIVE_BLOCK_POINTS
+    boundaries = [order.new_zeros(1)]
+    for lo in range(1, order.numel(), block):
+        hi = min(lo + block, order.numel())
+        ordered = keys.index_select(0, order[lo - 1:hi])
+        changed = ordered[1:] != ordered[:-1]
+        if rank is None:
+            changed = changed.any(dim=-1)
+        boundaries.append(changed.nonzero(as_tuple=True)[0] + lo)
+    return torch.cat(boundaries)
+
+
+def _cpu_grid_run_representatives(xyz, grid, order, starts, lengths, grid_resolution):
+    """Return positions in `order` for the supplied ordered complete runs.
+
+    Starts can contain gaps (unselected occupied grids). Fit as many whole
+    runs as possible in each bounded workset, preserving the existing
+    vectorized distance/refinement kernel for those runs. A run larger than
+    the budget uses the global three-pass reduction above instead of a
+    point-sized bank. Only run metadata and the result span all runs.
+    """
+    limit = _CPU_REPRESENTATIVE_BLOCK_POINTS
+    prefix = np.empty(lengths.numel() + 1, dtype=np.int64)
+    prefix[0] = 0
+    np.cumsum(lengths.numpy(), out=prefix[1:])
+    result = torch.empty_like(starts)
+    i = 0
+    while i < lengths.numel():
+        first = int(starts[i])
+        length = int(lengths[i])
+        if length > limit:
+            result[i] = _cpu_large_grid_representative(
+                xyz, grid, order, first, length, grid_resolution)
+            i += 1
+            continue
+        end = int(np.searchsorted(prefix, int(prefix[i]) + limit,
+                                  side="right")) - 1
+        total = int(prefix[end] - prefix[i])
+        block_lengths = lengths[i:end]
+        groups = torch.repeat_interleave(
+            torch.arange(end - i, device=xyz.device), block_lengths, output_size=total)
+        # Complete adjacent runs need no expanded position array. Gapped
+        # selected runs use only the local bounded mapping into `order`.
+        contiguous = int(starts[end - 1]) + int(lengths[end - 1]) - first == total
+        if contiguous:
+            source = order[first:first + total]
+        else:
+            local_start = block_lengths.cumsum(0) - block_lengths
+            positions = (torch.arange(total, device=xyz.device)
+                         + (starts[i:end] - local_start)[groups])
+            source = order[positions]
+        points = xyz.index_select(0, source)
+        run_centers = (grid.index_select(0, order[starts[i:end]]).float()
+                       + 0.5) * 2 / grid_resolution
+        centers = run_centers.index_select(0, groups)
+        chosen = _grid_representatives(points, centers, groups, end - i)
+        result[i:end] = first + chosen if contiguous else positions[chosen]
+        i = end
+    return result
 
 
 # Keep small inputs and all CUDA anchor sets on the original stable sorts.
@@ -331,10 +483,15 @@ def _cpu_select_over_capacity(xyz, grid, rank, capacity, grid_resolution, seed):
 
     order = _stable_ranked_point_order(xyz[positions], local_rank)
     positions = positions[order]
+    run_lengths = torch.from_numpy(lengths)
+    if total >= _CPU_REPRESENTATIVE_MIN_POINTS:
+        starts = run_lengths.cumsum(0) - run_lengths
+        return positions[_cpu_grid_run_representatives(
+            xyz, grid, positions, starts, run_lengths, grid_resolution)]
     centers = (grid[positions].float() + 0.5) * 2 / grid_resolution
     groups = torch.repeat_interleave(
         torch.arange(capacity, device=xyz.device),
-        torch.from_numpy(lengths), output_size=total)
+        run_lengths, output_size=total)
     return positions[_grid_representatives(
         xyz[positions], centers, groups, capacity)]
 
@@ -387,10 +544,16 @@ def spatial_sample(points: torch.Tensor, capacity: int, grid_resolution: int,
                 if n <= capacity:
                     chosen = ids[order]
                 else:
-                    sg = grid[order]
-                    starts = torch.ones(n, dtype=torch.bool, device=device)
-                    starts[1:] = (sg[1:] != sg[:-1]).any(dim=-1)
-                    offsets = starts.nonzero(as_tuple=True)[0]
+                    bounded_cpu = (device.type == "cpu" and
+                                   n >= _CPU_REPRESENTATIVE_MIN_POINTS)
+                    if bounded_cpu:
+                        offsets = _cpu_sorted_grid_offsets(grid, order, packed_rank)
+                        sg = None
+                    else:
+                        sg = grid[order]
+                        starts = torch.ones(n, dtype=torch.bool, device=device)
+                        starts[1:] = (sg[1:] != sg[:-1]).any(dim=-1)
+                        offsets = starts.nonzero(as_tuple=True)[0]
                     group_count = offsets.numel()
                     g = torch.Generator(device=device).manual_seed(seed)
                     if group_count == n:
@@ -415,28 +578,45 @@ def spatial_sample(points: torch.Tensor, capacity: int, grid_resolution: int,
                             ends = torch.cat((offsets[1:], offsets.new_tensor([n])))
                             first = offsets[selected]
                             lengths = ends[selected] - first
-                            compact_groups = torch.repeat_interleave(
-                                torch.arange(capacity, device=device), lengths)
-                            if compact_groups.numel() == capacity:
-                                # Every chosen grid contains one record.
+                            cpu_total = int(lengths.sum()) if device.type == "cpu" else None
+                            if cpu_total == capacity:
+                                # Preserve the singleton shortcut at any CPU capacity.
                                 take = first
+                            elif (cpu_total is not None and
+                                  cpu_total >= _CPU_REPRESENTATIVE_MIN_POINTS):
+                                take = _cpu_grid_run_representatives(
+                                    xyz, grid, order, first, lengths, grid_resolution)
                             else:
-                                local_start = lengths.cumsum(0) - lengths
-                                positions = (torch.arange(compact_groups.numel(), device=device)
-                                             + (first - local_start)[compact_groups])
-                                sx = xyz[order[positions]]
-                                center = (sg[positions].float() + 0.5) * 2 / grid_resolution
-                                representatives = _grid_representatives(
-                                    sx, center, compact_groups, capacity)
-                                take = positions[representatives]
+                                compact_groups = torch.repeat_interleave(
+                                    torch.arange(capacity, device=device), lengths)
+                                if compact_groups.numel() == capacity:
+                                    # Every chosen grid contains one record.
+                                    take = first
+                                else:
+                                    local_start = lengths.cumsum(0) - lengths
+                                    positions = (torch.arange(compact_groups.numel(), device=device)
+                                                 + (first - local_start)[compact_groups])
+                                    source = order[positions]
+                                    sx = xyz[source]
+                                    selected_grid = grid[source] if sg is None else sg[positions]
+                                    center = (selected_grid.float() + 0.5) * 2 / grid_resolution
+                                    representatives = _grid_representatives(
+                                        sx, center, compact_groups, capacity)
+                                    take = positions[representatives]
                         else:
                             # Under capacity every representative is needed
                             # to define the unchanged random-fill population.
-                            groups = starts.long().cumsum(0) - 1
-                            sx = xyz[order]
-                            center = (sg.float() + 0.5) * 2 / grid_resolution
-                            representatives = _grid_representatives(
-                                sx, center, groups, group_count)
+                            if bounded_cpu:
+                                ends = torch.cat((offsets[1:], offsets.new_tensor([n])))
+                                representatives = _cpu_grid_run_representatives(
+                                    xyz, grid, order, offsets, ends - offsets,
+                                    grid_resolution)
+                            else:
+                                groups = starts.long().cumsum(0) - 1
+                                sx = xyz[order]
+                                center = (sg.float() + 0.5) * 2 / grid_resolution
+                                representatives = _grid_representatives(
+                                    sx, center, groups, group_count)
                             if group_count < capacity:
                                 other = torch.ones(n, device=device, dtype=torch.bool)
                                 other[representatives] = False

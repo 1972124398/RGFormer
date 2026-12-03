@@ -1064,6 +1064,171 @@ class TestSampling(unittest.TestCase):
         self.assertTrue(torch.equal(actual.points.view(torch.int32),
                                     expected.points.view(torch.int32)))
 
+
+    def test_cpu_bounded_grid_runs_preserve_draws(self):
+        # Irregular complete runs, signed zeros, duplicates, an invalid
+        # masked row and near ties. Force small work blocks to exercise
+        # gapped selected runs, giant runs, and both grid offset paths.
+        cloud = []
+        for i in range(-6, 6):
+            c = torch.tensor([(i + .5) / 16, .03125, .03125])
+            a = c + torch.tensor([-.015625, .0078125, .00390625])
+            b = c + torch.tensor([.0078125, -.015625, .00390625])
+            closer = a.clone()
+            closer[0] = torch.nextafter(a[0], c[0])
+            variants = (c[None] if i % 4 == 0 else
+                        torch.stack((a, b, a, closer)) if i % 4 == 1 else
+                        torch.stack((a, b, closer, a)).repeat(3, 1)
+                        if i % 4 == 2 else
+                        torch.stack((a, b, c, c, a, b)))
+            cloud.append(variants)
+        cloud.append(torch.tensor([[-0., 0., 0.], [0., -0., 0.]]))
+        x = torch.cat(cloud)
+        g = torch.Generator().manual_seed(27102)
+        x = x[torch.randperm(len(x), generator=g)]
+        x = torch.cat((x, torch.full((1, 3), float("nan"))))
+        mask = torch.ones(len(x), dtype=torch.bool)
+        mask[-1] = False
+        before = torch.get_rng_state().clone()
+        seen = {"ordinary": [], "large": [], "offsets": []}
+        kernel = data._grid_representatives
+        large = data._cpu_large_grid_representative
+        offsets = data._cpu_sorted_grid_offsets
+
+        def check_kernel(points, centers, groups, count):
+            seen["ordinary"].append(len(points))
+            self.assertLessEqual(len(points), 7)
+            return kernel(points, centers, groups, count)
+
+        def check_large(xyz, grid, order, first, length, res):
+            seen["large"].append(length)
+            self.assertGreater(length, 7)
+            return large(xyz, grid, order, first, length, res)
+
+        def check_offsets(grid, order, rank):
+            seen["offsets"].append(rank is not None)
+            return offsets(grid, order, rank)
+
+        with patch.object(data, "_CPU_GRID_RANK_MIN_POINTS", 1):
+            for wide in (False, True):
+                xx = x.clone()
+                if wide:
+                    # The actual int64 grid keys fit, but the observed
+                    # mixed-radix volume does not.
+                    xx[0] = torch.tensor([2.**25, -2.**25, 2.**25])
+                for occupancy_limit in (1, 1 << 20):
+                    with patch.object(data, "_CPU_GRID_OCCUPANCY_MAX_CELLS",
+                                      occupancy_limit):
+                        for cap in (1, 3, 8, 12, 17, len(x)-2, len(x)+3):
+                            with self.subTest(wide=wide, dense=occupancy_limit,
+                                              capacity=cap):
+                                with patch.object(data, "_CPU_REPRESENTATIVE_MIN_POINTS",
+                                                  10**9):
+                                    expected = data.spatial_sample(xx, cap, 32, 27103, mask)
+                                with patch.object(data, "_CPU_REPRESENTATIVE_MIN_POINTS", 1), \
+                                     patch.object(data, "_CPU_REPRESENTATIVE_BLOCK_POINTS", 7), \
+                                     patch.object(data, "_GRID_REFINEMENT_CHUNK", 3), \
+                                     patch.object(data, "_grid_representatives",
+                                                  side_effect=check_kernel), \
+                                     patch.object(data, "_cpu_large_grid_representative",
+                                                  side_effect=check_large), \
+                                     patch.object(data, "_cpu_sorted_grid_offsets",
+                                                  side_effect=check_offsets):
+                                    actual = data.spatial_sample(xx, cap, 32, 27103, mask)
+                                self.assertTrue(torch.equal(actual.indices, expected.indices))
+                                self.assertTrue(torch.equal(actual.mask, expected.mask))
+                                self.assertTrue(torch.equal(actual.points.view(torch.int32),
+                                                            expected.points.view(torch.int32)))
+        self.assertTrue(seen["ordinary"])
+        self.assertTrue(seen["large"])
+        self.assertEqual(set(seen["offsets"]), {False, True})
+        self.assertTrue(torch.equal(before, torch.get_rng_state()))
+
+    def test_cpu_large_grid_refinement_spans_blocks(self):
+        # Independent FP64 nearest-point reference for stored binary32
+        # values. In each case duplicates cross block boundaries; the
+        # first case's rounded squared distances tie, the second reverses
+        # their actual order. Include an exact-distance tie as well.
+        center = torch.full((3,), 1/32)
+        previous = torch.nextafter(center[0], torch.tensor(-float("inf")))
+        cases = (
+            torch.tensor([[previous.item(), .01, .02],
+                          [center[0].item(), .01, .02]]),
+            torch.tensor([[.026985999196767807, .015474237501621246,
+                           .03189665824174881],
+                          [.026986001059412956, .015474236570298672,
+                           .03189665824174881]]),
+            torch.tensor([[.015625, .0390625, .03125],
+                          [.0390625, .015625, .03125]]),
+        )
+        g = torch.Generator().manual_seed(27104)
+        key = data.spatial_squared_distance_key
+        for pair in cases:
+            x = pair.repeat_interleave(torch.tensor([9, 10]), dim=0)
+            x = x[torch.randperm(len(x), generator=g)]
+            distances = (x.double() - center.double()).square().sum(-1)
+            expected = min(range(len(x)),
+                           key=lambda i: (float(distances[i]), tuple(x[i].tolist()), i))
+            calls = []
+            def check_key(points, centers, power):
+                calls.append((len(points), power.clone()))
+                return key(points, centers, power)
+            with patch.object(data, "_CPU_REPRESENTATIVE_MIN_POINTS", 1), \
+                 patch.object(data, "_CPU_REPRESENTATIVE_BLOCK_POINTS", 4), \
+                 patch.object(data, "_GRID_REFINEMENT_CHUNK", 2), \
+                 patch.object(data, "spatial_squared_distance_key", side_effect=check_key):
+                result = data.spatial_sample(x, 1, 32, 27105)
+            self.assertEqual(result.indices.tolist(), [expected])
+            self.assertTrue(torch.equal(result.points, x[expected:expected+1]))
+            # Exactly one candidate per distinct stored point, even if
+            # its duplicate run straddles a boundary; one shared exponent.
+            self.assertEqual(sum(n for n, _ in calls), 2)
+            self.assertEqual(torch.cat([p for _, p in calls]).unique().numel(), 1)
+
+    def test_cpu_bounded_representatives_default_policy(self):
+        # Actual large raw scan and network input capacity. The original
+        # random-fill population and stable source indices are preserved.
+        n = data._CPU_REPRESENTATIVE_MIN_POINTS + 17
+        g = torch.Generator().manual_seed(27106)
+        x = (torch.rand((n, 3), generator=g) - .5) * .7
+        x[1::19] = x[::19][:len(x[1::19])]
+        with patch.object(data, "_CPU_REPRESENTATIVE_MIN_POINTS", 10**9):
+            expected = data.spatial_sample(x, 8192, 32, 27107)
+        sizes = []
+        kernel = data._grid_representatives
+        def measure(points, centers, groups, count):
+            sizes.append(len(points))
+            return kernel(points, centers, groups, count)
+        with patch.object(data, "_grid_representatives", side_effect=measure):
+            actual = data.spatial_sample(x, 8192, 32, 27107)
+        self.assertGreater(len(sizes), 1)
+        self.assertEqual(sum(sizes), n)
+        self.assertLessEqual(max(sizes), data._CPU_REPRESENTATIVE_BLOCK_POINTS)
+        self.assertTrue(torch.equal(actual.indices, expected.indices))
+        self.assertTrue(torch.equal(actual.mask, expected.mask))
+        self.assertTrue(torch.equal(actual.points.view(torch.int32),
+                                    expected.points.view(torch.int32)))
+
+        # Actual oversized grid, not only a reduced test threshold.
+        # Distinct near candidates lie in different blocks, with many
+        # coincident records spanning the intervening boundaries.
+        x = torch.empty((n, 3))
+        x[:] = torch.tensor([.015625, .03125, .03125])
+        x[-2] = torch.tensor([.046875, .03125, .03125])
+        x[-1] = torch.tensor([.04687499, .03125, .03125])
+        with patch.object(data, "_CPU_REPRESENTATIVE_MIN_POINTS", 10**9):
+            expected = data.spatial_sample(x, 8192, 32, 27108)
+        with patch.object(data, "_cpu_large_grid_representative",
+                          wraps=data._cpu_large_grid_representative) as large:
+            actual = data.spatial_sample(x, 8192, 32, 27108)
+        large.assert_called_once()
+        self.assertTrue(torch.equal(actual.indices, expected.indices))
+        self.assertTrue(torch.equal(actual.mask, expected.mask))
+        self.assertTrue(torch.equal(actual.points.view(torch.int32),
+                                    expected.points.view(torch.int32)))
+        nearest = int((x.double() - 1/32).square().sum(-1).argmin())
+        self.assertIn(nearest, actual.indices.tolist())
+
     def test_near_grid_center_distance_ordering(self):
         # Ordinary coordinates, default grid resolution. Test both false
         # ties and actual reversal of unequal rounded squared distances.

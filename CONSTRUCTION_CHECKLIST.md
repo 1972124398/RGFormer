@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.270 / EC-270。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-269 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.271 / EC-271。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-270 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
 
 ## P0 · 数据与基础接口
 
@@ -948,3 +948,10 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项实�
 - [x] 已实施精确双 uint64 排序键与原稳定排序回退；不改距离精化、随机规则或源索引。
 - [x] 实际数据模块 36 项 CPU 功能回归全部通过；默认容量人工大扫描旧新结果逐位一致并有计时证据。
 - [ ] 目标 Windows/Python3.11/NumPy、denormal/宽 rank、真实扫描冷/热多 worker、RSS、默认容量和 P5 实测统一待验，原全部待验保留。
+
+
+## EC-271 · 大规模 CPU 空间均衡采样的有界网格 run 代表点计算
+
+- [x] 已实现完整 run 分块、宽键/rank 边界扫描与超大单格全局精化，原随机抽取及稳定源索引保持。
+- [x] 新增3项功能测试；数据模块39项实际 CPU 回归全部通过；人工大扫描及单格新旧输出位级一致，独立200万点进程 RSS 对照完成。
+- [ ] 目标 Windows/Python3.11、FTZ、真实点云和多 worker 冷热缓存、RSS、数据等待及端到端 P5 统一待验；其余原待验不取消。
