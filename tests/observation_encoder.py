@@ -3367,6 +3367,92 @@ class TestGeometryEMA(unittest.TestCase):
                                          (device,j,k,t))
 
 
+    def test_gate_feature_vjp_sparse_competing_mean(self):
+        """EC-256: only stored p support needs exact mean/count work."""
+        from fractions import Fraction
+        import rgformer._softmax_contraction as sc
+        from tests.geometry_convolution import _rational_reference_bits
+
+        F = Fraction.from_float
+        tiny = 2.**-149
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            # Sparse/non-contiguous support, overlap and disjoint q support,
+            # a dense control row, and >128 valid tokens / >1024 lanes.
+            groups, length, width = 4, 131, 20
+            rng = torch.Generator().manual_seed(256)
+            a,z,g = [torch.randn(groups,1,length,width,generator=rng)
+                     .to(device).transpose(0,1) for _ in range(3)]
+            logits = torch.zeros((1,groups,length),device=device)
+            logits[..., :4] = torch.tensor([0.,160.,-161.,161.],device=device)
+            c = (1.-torch.sigmoid(logits)).unsqueeze(-2)
+            p = torch.zeros((1,groups,width),device=device)
+            q = torch.zeros_like(p)
+            p[0,0,[1,7,18]] = torch.tensor([.625,.375,tiny],device=device)
+            p[0,0,6] = -0.
+            p[0,1,1::2] = .0625  # non-unit stored mass
+            p[0,2] = .03125      # dense control, also non-unit mass
+            p[0,3,[2,15]] = torch.tensor([1.,tiny],device=device)
+            q[0,0,[0,7,9,19]] = torch.tensor([.5,.25,tiny,.25],device=device)
+            q[0,2,2] = 1.
+            q[0,3,13] = tiny
+            scale = torch.tensor([[2.**-120,-2.**120,-.75,2.**100]],
+                                 device=device)
+            valid = torch.zeros_like(logits,dtype=torch.bool)
+            valid[0,:2] = True
+            valid[0,:2,[1,129]] = False
+            valid[0,2:,:5] = True
+            # Wide local contraction, true output overflow, plus signed
+            # fusion-only zeros/subnormals in p- and q-unsupported keys.
+            z[0,1,0,1],g[0,1,0,1] = 2.**100,2.**40
+            c[0,1,0,1] = tiny
+            g[0,1,1,[0,2,4,6]] = torch.tensor([.5,-.5,1.5,-1.5],device=device)
+            out = torch.full_like(z.transpose(-2,-1),17.)
+            half = torch.exp(-logits.abs()*.5)
+            normal = half/(1.+half*half)
+            tail = torch.exp(-logits.abs()*.25)
+            aa,zz,gg,pp,qq,ss,cc,nn,tt,xx,vv = [v.cpu().tolist()[0] for v in
+                (a,z,g,p,q,scale,c,normal,tail,logits,valid)]
+            for j in range(groups):
+                row = torch.tensor([0,j],device=device)
+                divide_lanes = []
+                divide_impl = sc._round_fp32_radix_divide
+                def count_divide(numerator, count, *args, **kwargs):
+                    divide_lanes.append(numerator.shape[0])
+                    return divide_impl(numerator,count,*args,**kwargs)
+                with patch.object(sc,"_round_fp32_radix_divide",
+                                  side_effect=count_divide), patch.object(
+                                  sc,"_gate_token_digits",
+                                  wraps=sc._gate_token_digits) as token_digits:
+                    sc._gate_feature_row_values(out,p,q,z.transpose(-2,-1),
+                                                logits,a,z,g,c,valid,scale,row)
+                # No third token pass and no long division for p==0,
+                # including q-supported direct-only lanes.
+                self.assertEqual(sum(divide_lanes),
+                                 sum(v!=0 for v in pp[j])*sum(vv[j]))
+                self.assertTrue(all(n<=1024 for n in divide_lanes))
+                self.assertEqual(token_digits.call_count,2*((sum(vv[j])+127)//128))
+                prob = [F(v) for v in pp[j]]
+                other = [F(v) for v in qq[j]]
+                mass = sum(prob)
+                h = [sum((F(u)*(F(v)-F(w)) for u,v,w in
+                          zip(gg[j][t],zz[j][t],aa[j][t])),Fraction()) *
+                     (F(tt[j][t])**4 if abs(xx[j][t])>160 else F(nn[j][t])**2)
+                     if flag else Fraction() for t,flag in enumerate(vv[j])]
+                dots = [sum((F(zz[j][t][k])*v for t,v in enumerate(h)),Fraction())
+                        for k in range(width)]
+                moment = sum(u*v for u,v in zip(prob,dots))
+                for k in range(width):
+                    mean = F(ss[j])*prob[k]*(mass*dots[k]-moment)/sum(vv[j])
+                    for t,flag in enumerate(vv[j]):
+                        if not flag:
+                            self.assertEqual(out[0,j,k,t].item(),17.)
+                            continue
+                        expected = (mean + F(ss[j])*other[k]*h[t]
+                                    + F(cc[j][0][t])*F(gg[j][t][k]))
+                        self.assertEqual(out[0,j,k,t].view(torch.int32).item(),
+                                         _rational_reference_bits(expected),
+                                         (device,j,k,t))
+
     def test_normal_gate_feature_vjp_cancellation_stored_factors(self):
         """EC-251: a normal rounded dlogit can erase a later finite residual."""
         from fractions import Fraction

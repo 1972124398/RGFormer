@@ -1,3 +1,17 @@
+RGFormer v4.1.256 / EC-256
+输入 Git：89f4389f222c207fc001b079cebe82c0640c9f59
+输入 ZIP SHA256：2b2719a14a7485550b14613e2e74160bb1866e1fee3461cd342a7e93997f77bc
+本轮：Geometry EMA 稀疏竞争私有均值的精确 VJP 分区恢复
+
+生产：EC-256 延续 EC-255 的严格零均值快路径，处理至少两个非零存储概率且 scale 非零的竞争行。依据 DESIGN §3.3 / §8.3，原公式 G_it=s*p_i*(P*D_i-W)/count+s*q_i*h_t+c_t*g_it，其中 D_i=Σ_t h_t*m_it，P=Σ_i p_i，W=Σ_i p_i*D_i。对 p_i 为存储正负零的 key，第一项严格为零且不参与 P/W，原实现仍为其计算 D、概率矩、78-limb mean 和每有效 token 的整数长除法。改为以存储整数位构造非零 p 的原始 key 索引（含次正规数），只对这些 key 建立54/78-limb bank、归约原存储概率矩及执行原 count 长除法。其余 key 按 q 的实际支持分为 direct+fusion 和 fusion-only，复用 EC-255 60/21-limb 精确恢复，提取 `_gate_feature_direct_block` 共享实现；竞争行的两类路径共用第二遍 h*s token bank，不新增第三次扫描。保持128 token / 1024 key-token lane 分块，不预先 gather 完整 token 矩阵；所有输出按原 key/token 索引回写，padding 不改写，原 count、概率质量、原存储因子与最终 RN-even 舍入不变。全支持行仍执行原数学，零 scale/单支持行仍走 EC-255 路径。保留候选选择、有限源保护、真实溢出/有符号次正规与零、普通解析高阶图、前向/JVP、门控参数 VJP、网络结构、配置、损失及权重 schema。
+
+功能验证：Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，OMP/MKL/OpenBLAS=2，CUDA 不可用。固定 seed=256，131 token 中129有效，稀疏 p 有3个非零存储概率（包括2**-149），q 部分重叠且另有次正规支持。原 EC-255 与 EC-256 真实恢复函数先 warmup 后定向带调用计数单次运行：16 key 的 bank 乘积处理行数8433→1944、长除法 lane 2064→387、0.1088s→0.0665s；64 key 的对应数值33345→1944、8256→387、0.3076s→0.0849s；16 key 全支持对照的两计数8433/2064不变（0.1101s→0.1089s）。三例完整输出字节 SHA256 各自新旧相同，包括未写 padding。局部单次计时不是端到端性能或真实稀疏率测量。新增独立 Fraction/RN-even 位参考覆盖稀疏/密集 p、非连续原 key/token、非单位存储质量、signed zero、次正规 p/q、q 重叠/不相交/全零、正负 scale、两种斜率、真实上溢及融合下溢、跨128 token 与1024 lane 分块、padding 不变，精确核对长除法处理 lane 数等于非零 p 数×有效 token 数，token bank 只做两遍扫描。最终 Geometry EMA 全类及真实两板三步 checkpoint forward AD 同批42项全部通过（23.082s，退出0，无失败/错误/跳过）。宿主无关 spreadsheet warmup 与 Torch JIT 弃用警告未影响实际 unittest 结果。
+
+未验证：本轮仅优化已选中有限源行的严格零 p 项，不丢弃任何非零概率，不引入近似阈值；普通候选风险启发式、源因子已失位、下游 BF16 转换、极端高阶 AD 和跨 micro-batch/优化器累积的原限制不变。新增支持索引与 gather/scatter 有开销，密集支持行不减少整数运算，CPU 小行局部测量不得外推 GPU 或训练吞吐。目标 Windows/Python3.11/CUDA FP32/BF16、FTZ/次正规支持、整数进位/舍入/长除法设备一致性、实际稀疏率、索引与设备同步、峰值显存/吞吐及默认容量/长序列资源集中待验。未重跑全量 test_core、完整 CLI/训练引擎及非 EMA 完整 Observation/SpatialAttention/Hierarchy；真实数据库学习、正常 EOS、真实 TensorBoard、第三方 PLY、完整 P5 及 EC-01 至 EC-255 原有效待验全部保留。
+
+交付：完整源码、Git 历史、正式配置、设计、联调样例及历史证据。重新生成 SHA256SUMS.txt；不推送远端。历史记录不代表本版重跑。
+
+================ 输入 v4.1.255 历史检查证据 ================
 RGFormer v4.1.255 / EC-255
 输入 Git：fd74092f4fe399304b9a0b28102ce0741a5817dd
 输入 ZIP SHA256：24e8c155c3698790b681263d00e90b0e554883f67f4e03528ddc08cf60abb181

@@ -1,12 +1,12 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.255 / EC-255。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.256 / EC-256。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-输入 v4.1.243 曾完整执行 CPU `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；历史证据见 FINAL_PACKAGE_CHECK.txt。本版只实际执行直接相关回归，不将输入基线全量证据视为 v4.1.255 重跑。目标设备、真实数据、资源及下方待验要求不据此取消。
+输入 v4.1.243 曾完整执行 CPU `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；历史证据见 FINAL_PACKAGE_CHECK.txt。本版只实际执行直接相关回归，不将输入基线全量证据视为 v4.1.256 重跑。目标设备、真实数据、资源及下方待验要求不据此取消。
 
-最近一次生产整改 EC-255 为 Geometry EMA 无竞争私有均值的精确 VJP 快路径。直接相关 CPU 41 项回归通过；目标设备、真实数据及未重跑全量回归均保持待验。
+最近一次生产整改 EC-256 为 Geometry EMA 稀疏竞争私有均值的精确 VJP 分区恢复。直接相关 CPU 42 项回归通过；目标设备、真实数据及未重跑全量回归均保持待验。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -1992,3 +1992,11 @@ EC-254 修复 EC-253 未覆盖的最终下溢舍入断点：正常局部 dlogit 
 - 已实施：严格无竞争均值分支不计算 D/P/W/mean bank 或 count 长除法，按 q 支持精确重建直接梯度；未改变候选选择与实际梯度公式。
 - CPU 实测：新增独立精确参考通过，直接相关41项通过。目标设备需重点复核 signed zero/次正规 q 及第二个次正规 p 的路径判定，非连续/跨块输入、真实共享与独立组、checkpoint及原竞争均值；同时测实际稀疏率、峰值显存和端到端性能。
 - 入口：`tests.observation_encoder.TestGeometryEMA.test_gate_feature_vjp_structurally_absent_mean` 与 `TestGeometryEMA` 全类；真实两板三步 checkpoint forward AD 同 EC-254。
+
+## EC-256 · Geometry EMA 稀疏竞争私有均值的精确 VJP 分区恢复
+
+本轮仅优化已选中有限源行的严格零 p 项，不丢弃任何非零概率，不引入近似阈值；普通候选风险启发式、源因子已失位、下游 BF16 转换、极端高阶 AD 和跨 micro-batch/优化器累积的原限制不变。新增支持索引与 gather/scatter 有开销，密集支持行不减少整数运算，CPU 小行局部测量不得外推 GPU 或训练吞吐。目标 Windows/Python3.11/CUDA FP32/BF16、FTZ/次正规支持、整数进位/舍入/长除法设备一致性、实际稀疏率、索引与设备同步、峰值显存/吞吐及默认容量/长序列资源集中待验。未重跑全量 test_core、完整 CLI/训练引擎及非 EMA 完整 Observation/SpatialAttention/Hierarchy；真实数据库学习、正常 EOS、真实 TensorBoard、第三方 PLY、完整 P5 及 EC-01 至 EC-255 原有效待验全部保留。
+
+实际 CPU 证据见 CONSTRUCTION_REPORT.md。目标设备重点核对稀疏/全支持、第二个次正规 p、零 p 的 q 支持分区、跨块原索引、两遍 token bank 复用及全支持成本。
+
+集中验证入口：`tests.observation_encoder.TestGeometryEMA.test_gate_feature_vjp_sparse_competing_mean`；`TestGeometryEMA` 全类及真实两板三步 checkpoint forward AD（同 EC-255）。
