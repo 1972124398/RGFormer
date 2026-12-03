@@ -1,4 +1,43 @@
-# RGFormer 施工证据 · v4.1.223 / EC-223
+# RGFormer 施工证据 · v4.1.224 / EC-224
+
+## EC-224 · 匹配后角点与厚度阶段方向联合精确归约
+
+**状态：** 源码施工完成；直接相关 CPU 功能通过，目标实机验收待执行。输入 v4.1.223 / Git `80f96c23cbd25e4c14a281dabc01574ab6456755`；输入 ZIP SHA256 `f05aea507a0ca5e2aeb4520a86e42b0052abf49473594deebcf12e7de47dccc1`。
+
+### 缺陷与生产实现
+
+EC-224 自主选择 EC-223 明确保留的同时角点/厚度阶段 JVP 跨分支范围缺口（DESIGN §5.2–§5.5、§6.1、§8.3）。基线在实际两块板、同形平移 0.25、厚度差 0.25、beta=0.125、h0=1、厚度权重1、阶段权重4、中心 x 方向 [FP32_MAX,1]、厚度方向 [-FP32_MAX,0] 的 Hungarian/D4 监督中，原 primal=1.5、切向=NaN（两支先得到 +Inf/-Inf）；新 primal=1.5、切向=2，符合独立数学参考。原先两个恰好半个 FP32 最小次正规量也分别归零，本轮在阶段联合归约后恢复正/负最小次正规量。rgformer/losses.py 保留原完整 primal/VJP 和单分支路径，仅实际 simultaneous corner/thickness dual 且厚度权重非零时接入 `_joint_plate_stage_direction`。复用 EC-222/223 原有限因子有符号银行，提取尚未除以板数、beta、h0 或乘阶段权重的角点分子 C、厚度分子 H；按原目标的方向 λ·(C·h0²/4+H·w)/(N·h0²·beta)，将两分子对齐到 2**-1100 单位的 68 个 radix-2**30 limbs，使用实际存储 FP32 标量整数尾数、正负银行扩展、准确二进制移位、逐次 carry。合并之后才乘阶段权重尾数、对 N/hi/hi/bi 做精确整数除法、合并余数 sticky，并一次 RN-even FP32 回写，避免单独舍入的方向先溢出、下溢或丢失相消残差。块级归约仍复用既有工作预算；不新增 FP64 设备运算、外部依赖、参数、状态、板数上限或损失项。普通 live 角点/厚度解析图提供正常尺度 mixed AD，真实非有限方向显式回退到原各分支传播。保持正式配置、公开 PlateCostTerms 三字段、匹配决策、指标分离、N+1、模型参数和原 checkpoint 训练反向语义。
+
+### 实际功能证据
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2，CUDA 不可用。最终实际 `tests.set_supervision` 定向运行 17 项（新增3项、旧相关回归14项，17通过、0失败、0错误、0跳过，unittest 耗时 15.391 秒）。新增测试以独立 Fraction 和整数最近偶数 FP32 位编码覆盖符号相消、分别溢出/下溢而联合结果可表示、正负最小次正规与半 ULP、真实最终 Inf、非二次幂系数、单轴线性/二次区、八分之一单位、极端 h0/beta/weight、4097项跨块归约；正常 mixed AD 与独立解析参考一致，真实非有限保留原传播。实际一/两板 reversed Hungarian/D4、带图/no_grad、CPU BF16 autocast 比较原 primal/VJP 逐值一致。实际两板三步 RGFormer sample_training_loss 在 FP32 普通 stage 与 CPU BF16 极小 stage 上同时注入参考中心、extent、厚度方向，固定实际匹配的独立 FP64 参考一致，日志分离，原 center/thickness/EOS head 训练反向有限且正常权重下非零。未重跑全模块、全量 test_core 或 CLI。
+
+新增专项入口：
+
+- `tests.set_supervision.TestPlateSetMath.test_joint_plate_stage_direction_exact_signed_reduction`
+- `tests.set_supervision.TestPlateSetMath.test_matched_joint_plate_direction_recovers_cross_term_range`
+- `tests.set_supervision.TestRealSampleSupervision.test_real_target_joint_plate_forward_ad_reaches_sample_objective`
+
+直接相关旧回归：
+
+- `tests.set_supervision.TestPlateSetMath.test_selected_corner_direction_signed_reduction`
+- `tests.set_supervision.TestPlateSetMath.test_matched_corner_forward_ad_preserves_assignment_and_reverse`
+- `tests.set_supervision.TestPlateSetMath.test_weighted_thickness_stable_forward_ad`
+- `tests.set_supervision.TestPlateSetMath.test_thickness_stage_exact_signed_forward_ad`
+- `tests.set_supervision.TestPlateSetMath.test_matched_thickness_forward_ad_preserves_assignment_and_reverse`
+- `tests.set_supervision.TestPlateSetMath.test_joint_tiny_sample_loss_before_final_rounding`
+- `tests.set_supervision.TestPlateSetMath.test_joint_tiny_corner_thickness_cost_preserves_matching`
+- `tests.set_supervision.TestPlateSetMath.test_stage_corner_vjp_preserves_subnormal_coefficients`
+- `tests.set_supervision.TestPlateSetMath.test_stage_mean_thickness_vjp_preserves_tiny_coefficient`
+- `tests.set_supervision.TestPlateSetMath.test_balanced_eos_stable_forward_ad`
+- `tests.set_supervision.TestPlateSetMath.test_balanced_eos_forward_ad_preserves_reverse_and_mixed_graph`
+- `tests.set_supervision.TestRealSampleSupervision.test_real_target_corner_forward_ad_reaches_sample_objective`
+- `tests.set_supervision.TestRealSampleSupervision.test_real_target_thickness_forward_ad_reaches_sample_objective`
+- `tests.set_supervision.TestRealSampleSupervision.test_real_joint_tiny_plate_cost_reaches_training_loss`
+
+### 边界与累计待验
+
+本轮仅完成同一匹配后 Plate 阶段内角点与厚度的联合方向一次舍入。公开 per-pair total 及最终 Plate+EOS 仍为已舍入方向之和；不恢复上游已超 FP32 的四项角点切向或已丢失的 BF16/FTZ 位。非单轴线性径向系数继续使用 EC-223 的归一化 FP32 近似，不宣称所有无理数或极端 mixed/high-order AD 的全域正确舍入；绝对差零点和离散匹配/排列选择沿用原合约。不承诺模型任意参数方向经完整自回归历史、torch.func/vmap 或非重入 checkpoint forward AD。联合路径新增一次有限性标量读取、68-limb 共用工作银行及整数运算，目标 CUDA 同步、int64 scatter/carry/除法、FTZ、资源及实际吞吐待实测，不声称加速。普通无 dual 训练及单分支保留原公式。目标 Windows/Python3.11/CUDA FP32/BF16、真实 TensorBoard/第三方 PLY、正式容量长序列、真实数据学习、正常 EOS、完整 P5 及未运行回归仍集中待验。保留 EC-01 至 EC-223 全部有效历史待验，不要求逐轮分散验证。
 
 ## EC-223 · 匹配后 D4 角点稳定 JVP 与阶段监督
 

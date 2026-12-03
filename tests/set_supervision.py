@@ -1933,6 +1933,159 @@ class TestPlateSetMath(unittest.TestCase):
         d[0,0,0] = float("inf")
         self.assertTrue(torch.isposinf(action(x,d,2.)).all())
 
+
+    def test_joint_plate_stage_direction_exact_signed_reduction(self):
+        """EC-224: one rounding across both signed rational numerators."""
+        from fractions import Fraction
+        from rgformer import losses
+
+        def f32(v):
+            return Fraction(float(torch.tensor(v, dtype=torch.float32)))
+
+        def bits(value):
+            # Independent integer nearest-even encoder (no double rounding).
+            sign = 0x80000000 if value < 0 else 0
+            value = abs(value)
+            if not value:
+                return 0
+            n, d = value.numerator, value.denominator
+            e = n.bit_length() - d.bit_length()
+            if value < Fraction(2) ** e:
+                e -= 1
+            cut = max(e - 23, -149)
+            scaled = value / Fraction(2) ** cut
+            q, r = divmod(scaled.numerator, scaled.denominator)
+            q += int(2*r > scaled.denominator or (2*r == scaled.denominator and q & 1))
+            if cut == -149 and q < 1 << 23:
+                return sign | q
+            if q == 1 << 24:
+                q >>= 1
+                e += 1
+            e = max(e, -126)
+            if e > 127:
+                return sign | 0x7f800000
+            return sign | ((e + 127) << 23) | (q & ((1 << 23)-1))
+
+        u = 2.**-149
+        largest = torch.finfo(torch.float32).max
+        # Each row is a one-axis physical radius, repeated at four
+        # corners. Optional eighth units exercise the selected wide path.
+        # (radius, direction, distance, thickness direction, wide)
+        cases = [
+            ([(1.,largest,1.,-largest,False),(1.,1.,1.,0.,False)], .5,1.,1.,4.),
+            ([(1.,-largest,1.,largest,False),(1.,-1.,1.,0.,False)], .5,1.,1.,4.),
+            ([(1.,2.**100,1.,-2.**100,False),(1.,1.,1.,0.,False)], .5,1.,1.,1.),
+            ([(1.,u,1.,u,False)], 2.,1.,1.,1.),
+            ([(1.,-u,1.,-u,False)], 2.,1.,1.,1.),
+            ([(1.,u,1.,0.,False)], 2.,1.,1.,1.),
+            ([(1.,u,1.,2*u,False)], 2.,1.,1.,1.),
+            ([(1.,-u,1.,-2*u,False)], 2.,1.,1.,1.),
+            ([(1.,largest,1.,largest,False)], .5,1.,1.,1.),
+            ([(1.,largest,1.,-largest,False)], .5,1.,1.,4.),
+            ([(.125,3.,.25,-7.,False),(-1.,.5,2.,.3,False)], .7,.3,.7,1.7),
+            ([(2.**126,2.**100,1.,-2.**100,True),(1.,1.,1.,0.,False)], .3,1.,1.,1.),
+            ([(u,2.**127,u,2.**100,False)], 2.**127,u,u,2.**-100),
+            ([(1.,u,1.,-u,False)], u,2.**127,2.**127,2.**127),
+            ([(1.,2.**100,1.,0.,False),(1.,1.,1.,0.,False)]
+             + [(1.,0.,1.,0.,False)]*4094 + [(1.,0.,1.,-2.**100,False)], .5,1.,1.,1.),
+        ]
+        for rows, beta, h0, tw, stage in cases:
+            with self.subTest(n=len(rows), beta=beta, h0=h0, tw=tw, stage=stage):
+                x = torch.zeros(len(rows),4,3)
+                d = torch.zeros_like(x)
+                x[...,0] = torch.tensor([r[0] for r in rows])[:,None]
+                d[...,0] = torch.tensor([r[1] for r in rows])[:,None]
+                h = torch.tensor([r[2] for r in rows])
+                dh = torch.tensor([r[3] for r in rows])
+                wide = torch.tensor([r[4] for r in rows])[:,None].expand(-1,4)
+                selected = losses._SelectedCornerDirection(x,d,beta,wide)
+                b, hh, w, lam = map(f32, (beta,h0,tw,stage))
+                corner = Fraction(0)
+                thickness = Fraction(0)
+                for r in rows:
+                    radius, dx, dist, dt = map(f32,r[:4])
+                    radius *= 8 if r[4] else 1
+                    corner += dx * radius / max(abs(radius), b)
+                    thickness += dt * min(dist/(hh*b), 1) * w/hh
+                want = bits(lam*(corner+thickness)/len(rows))
+                got = losses._joint_plate_stage_direction(selected,h,dh,stage,beta,h0,tw)
+                self.assertEqual(int(got.view(torch.int32)) & 0xffffffff,want)
+
+        # Mixed AD at normal scale: differentiating the recovered action
+        # follows the original live analytic graph, not integer storage.
+        x = torch.tensor([.1,.2]).reshape(2,1,1).expand(2,4,3).clone().requires_grad_()
+        d = torch.full_like(x,.3,requires_grad=True)
+        h = torch.tensor([.2,.3],requires_grad=True)
+        dh = torch.tensor([.4,-.5],requires_grad=True)
+        beta,h0,tw,stage = 1.,.75,.375,1.25
+        selected = losses._SelectedCornerDirection(x,d,beta)
+        action = losses._joint_plate_stage_direction(selected,h,dh,stage,beta,h0,tw)
+        values = (x,d,h,dh)
+        ref = stage*((x*d).sum((-2,-1)).mean()/(4*beta)
+                     +(h*dh).mean()*tw/(h0*h0*beta))
+        torch.testing.assert_close(action,ref,rtol=2e-6,atol=0.)
+        for got,want in zip(torch.autograd.grad(action,values),
+                            torch.autograd.grad(ref,values)):
+            torch.testing.assert_close(got,want,rtol=2e-6,atol=0.)
+
+        # Genuine nonfinite directions preserve the previous branch
+        # propagation, not a finite answer from masked integer operands.
+        h = torch.ones(2)
+        nonfinite = torch.tensor([float("inf"),0.])
+        with torch.no_grad():
+            actual = losses._joint_plate_stage_direction(
+                selected,h,nonfinite,stage,beta,h0,tw)
+            previous = (losses._corner_direction_action(selected,stage_weight=stage)
+                        + losses._thickness_stage_direction(h,nonfinite,stage,beta,h0,tw))
+            torch.testing.assert_close(actual,previous,rtol=0.,atol=0.,equal_nan=True)
+
+    def test_matched_joint_plate_direction_recovers_cross_term_range(self):
+        """EC-224: actual selected D4 and Hungarian stage, not synthetic terms."""
+        from torch.autograd import forward_ad as ad
+        from rgformer import losses
+        u = 2.**-149
+        largest = torch.finfo(torch.float32).max
+        for n,beta,stage,dc,dh,want in (
+                (2,.125,4.,[largest,1.],[-largest,0.],2.),
+                (2,.125,4.,[-largest,-1.],[largest,0.],-2.),
+                (1,.5,1.,[u],[u],u),
+                (1,.5,1.,[-u],[-u],-u),
+                (2,.125,4.,[largest,0.],[-largest,0.],0.)):
+            p0 = axis_plates([10.*i+.25 for i in range(n)],thickness=1.25)
+            q0 = axis_plates([10.*i for i in reversed(range(n))],thickness=1.)
+            q = list(d4_representations(q0))[5]
+            p = Plate(p0.center.clone().requires_grad_(),p0.rotation,
+                      p0.extent,p0.thickness.clone().requires_grad_())
+            directions = torch.zeros_like(p.center)
+            directions[:,0] = torch.tensor(dc)
+            dh = torch.tensor(dh)[:,None]
+            base,units = losses._match_plate_set(p,q,beta,1.,1.,pair_chunk=1,
+                collect_stage_units=True,corner_stage_weight=stage,collect_total_units=True)
+            original = losses._reduce_matched_plate(base.terms,stage,units,
+                thickness_parameters=(beta,1.,1.),collect_total_units=True)
+            for grad in (True,False):
+                with self.subTest(n=n, beta=beta, stage=stage, grad=grad), \
+                        torch.set_grad_enabled(grad), torch.autocast("cpu",dtype=torch.bfloat16), ad.dual_level():
+                    a = Plate(ad.make_dual(p.center,directions),p.rotation,p.extent,
+                              ad.make_dual(p.thickness,dh))
+                    match,units = losses._match_plate_set(a,q,beta,1.,1.,pair_chunk=1,
+                        collect_stage_units=True,corner_stage_weight=stage,collect_total_units=True)
+                    self.assertEqual(match.col_indices.tolist(),list(reversed(range(n))))
+                    result = losses._reduce_matched_plate(match.terms,stage,units,
+                        thickness_parameters=(beta,1.,1.),collect_total_units=True)
+                    primal,tangent = ad.unpack_dual(result.value)
+                    torch.testing.assert_close(primal,original.value,rtol=0.,atol=0.)
+                    self.assertEqual(tangent.view(torch.int32).item(),
+                                     torch.tensor(want).view(torch.int32).item())
+                    self.assertIsNone(ad.unpack_dual(result.metric).tangent)
+                    if result.tiny_units is not None:
+                        self.assertIsNone(ad.unpack_dual(result.tiny_units).tangent)
+                    if grad:
+                        vals = (p.center,p.thickness)
+                        for g,w in zip(torch.autograd.grad(primal,vals,retain_graph=True),
+                                       torch.autograd.grad(original.value,vals,retain_graph=True)):
+                            torch.testing.assert_close(g,w,rtol=0.,atol=0.)
+
     def test_matched_corner_forward_ad_preserves_assignment_and_reverse(self):
         """EC-223: real D4/Hungarian, ordinary and tiny stage, both AD modes."""
         from torch.autograd import forward_ad as ad
@@ -1996,8 +2149,8 @@ class TestPlateSetMath(unittest.TestCase):
                         thickness_parameters=(beta,h0,tw),collect_total_units=True)
                     value,tangent = ad.unpack_dual(result.value)
                     torch.testing.assert_close(value,original.value,rtol=0.,atol=0.)
-                    # The two independently rounded stage actions are
-                    # added; allow one subnormal quantum at tiny stage.
+                    # Non-axis normalized radial factors are FP32
+                    # approximations; allow one quantum at tiny stage.
                     torch.testing.assert_close(tangent,expected,rtol=5e-6,
                                                atol=2.**-149 if stage<1. else 0.)
                     self.assertIsNone(ad.unpack_dual(result.metric).tangent)
@@ -4184,6 +4337,74 @@ class TestRealSampleSupervision(unittest.TestCase):
                 finally:
                     handle.remove()
 
+
+
+    def test_real_target_joint_plate_forward_ad_reaches_sample_objective(self):
+        """EC-224: combined reference geometry JVP through actual N+1 loss."""
+        from torch.autograd import forward_ad as ad
+        from rgformer.geometry import stack_plates
+
+        cfg = load_training_config(ROOT / "configs/smoke.yaml")
+        seed = derive_seed(cfg["train"]["seed"], "space_sampling")
+        with SnapshotIndex(cfg["data"]["database"]) as index:
+            h0 = index.metadata.thickness_scale(cfg["geometry"]["size_floor_normalized"])
+            sample = PlateDataset(index,cfg["data"]["num_points"],
+                cfg["data"]["sampling"]["grid_resolution"],seed)[1]
+        points,mask = sample["points"][None],sample["point_mask"][None]
+        target = Plate.from_mapping(sample["target_plates"])
+        dc = torch.tensor([[.25,-.5,1.],[-.1,.2,-.3]]) * 32.
+        de = torch.tensor([[.1,-.2],[.4,.1]]) * 32.
+        dh = torch.tensor([[.05],[-.025]]) * 32.
+        for amp,stage in (("fp32",1.7),("bf16",5*2.**-149)):
+            with self.subTest(amp=amp,stage=stage):
+                torch.manual_seed(142)
+                model = RGFormer(cfg["model"],cfg["geometry"]).train()
+                model.initialize_for_training(h0)
+                model.set_runtime(sampling_seed=seed,
+                    grid_resolution=cfg["data"]["sampling"]["grid_resolution"],
+                    compute=cfg["compute"],
+                    checkpoint=dict.fromkeys(("encoder","structure","decoder"),False))
+                effective = dict(LOSS,plate=stage)
+                seen = []
+                handle = model.prediction_heads.register_forward_hook(
+                    lambda _module,_args,out: seen.append(out))
+                try:
+                    with ad.dual_level():
+                        q = Plate(ad.make_dual(target.center,dc),target.rotation,
+                                  ad.make_dual(target.extent,de),
+                                  ad.make_dual(target.thickness,dh))
+                        result = sample_training_loss(model,points,mask,q,
+                            amp=amp,h0=h0,effective_loss=effective)
+                        self.assertEqual(len(seen),3)
+                        pred = stack_plates([out.plate for out in seen[:2]])
+                        beta,tw = effective["smooth_l1_beta"],effective["thickness_weight"]
+                        match = match_plate_set(pred,target,beta,h0,tw)
+                        p64 = Plate(*(v.detach().double() for v in pred.as_dict().values()))
+                        c64 = target.center.double().requires_grad_()
+                        e64 = target.extent.double().requires_grad_()
+                        h64 = target.thickness.double().requires_grad_()
+                        q64 = Plate(c64,target.rotation.double(),e64,h64)
+                        b,hh,w = (float(torch.tensor(v)) for v in (beta,h0,tw))
+                        reference = torch.stack([direct_pair(p64,q64,i,j,b,hh,w)
+                            for i,j in zip(match.row_indices.tolist(),match.col_indices.tolist())]).mean()
+                        gc,ge,gh = torch.autograd.grad(reference,(c64,e64,h64))
+                        expected = (((gc*dc.double()).sum()+(ge*de.double()).sum()
+                                     +(gh*dh.double()).sum())*float(torch.tensor(stage))).float()
+                        primal,tangent = ad.unpack_dual(result.loss)
+                        torch.testing.assert_close(tangent,expected,rtol=5e-6,atol=0.)
+                        self.assertNotEqual(tangent.item(),0.)
+                        for metric in result.metrics.values():
+                            self.assertIsNone(ad.unpack_dual(metric).tangent)
+                            self.assertFalse(metric.requires_grad)
+                        primal.backward()
+                        for head in (model.prediction_heads.center,model.prediction_heads.thickness,
+                                     model.prediction_heads.eos):
+                            self.assertIsNotNone(head.last.bias.grad)
+                            self.assertTrue(torch.isfinite(head.last.bias.grad).all())
+                            if stage>1.:
+                                self.assertTrue(head.last.bias.grad.ne(0.).any())
+                finally:
+                    handle.remove()
 
     def test_real_target_corner_forward_ad_reaches_sample_objective(self):
         """EC-223: actual two-plate N+1 loss, reference center/extent direction."""

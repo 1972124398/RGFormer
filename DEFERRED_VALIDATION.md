@@ -1,10 +1,10 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.223 / EC-223。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.224 / EC-224。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-本轮新增 EC-223 匹配后 D4 角点稳定 JVP 与阶段监督专项，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
+本轮新增 EC-224 匹配后角点与厚度阶段方向联合精确归约专项，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -1543,3 +1543,16 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU线程2；新增4项功能
 - `tests.set_supervision.TestRealSampleSupervision.test_real_target_corner_forward_ad_reaches_sample_objective`
 
 在实际 CUDA FP32/BF16 中复用独立参考，核对实际存储方向四项符号和、selected D4 普通/半单位/八分之一单位、跨块有符号 scatter/carry、三因子乘积与整数除法余数、RN-even/次正规及 FTZ、普通与极小阶段权重、原训练 VJP 和 N+1 样本方向；记录长序列整数银行及无 dual 训练工作区与耗时。CPU 证据不是目标验收。EC-222 所列 selected corner 局部缺口已有本轮实现，目标验证仍保留。
+
+
+## EC-224 · 匹配后角点与厚度阶段方向联合精确归约
+
+本轮仅完成同一匹配后 Plate 阶段内角点与厚度的联合方向一次舍入。公开 per-pair total 及最终 Plate+EOS 仍为已舍入方向之和；不恢复上游已超 FP32 的四项角点切向或已丢失的 BF16/FTZ 位。非单轴线性径向系数继续使用 EC-223 的归一化 FP32 近似，不宣称所有无理数或极端 mixed/high-order AD 的全域正确舍入；绝对差零点和离散匹配/排列选择沿用原合约。不承诺模型任意参数方向经完整自回归历史、torch.func/vmap 或非重入 checkpoint forward AD。联合路径新增一次有限性标量读取、68-limb 共用工作银行及整数运算，目标 CUDA 同步、int64 scatter/carry/除法、FTZ、资源及实际吞吐待实测，不声称加速。普通无 dual 训练及单分支保留原公式。目标 Windows/Python3.11/CUDA FP32/BF16、真实 TensorBoard/第三方 PLY、正式容量长序列、真实数据学习、正常 EOS、完整 P5 及未运行回归仍集中待验。保留 EC-01 至 EC-223 全部有效历史待验，不要求逐轮分散验证。
+
+新增专项入口：
+
+- `tests.set_supervision.TestPlateSetMath.test_joint_plate_stage_direction_exact_signed_reduction`
+- `tests.set_supervision.TestPlateSetMath.test_matched_joint_plate_direction_recovers_cross_term_range`
+- `tests.set_supervision.TestRealSampleSupervision.test_real_target_joint_plate_forward_ad_reaches_sample_objective`
+
+最终集中验证时在目标 CUDA FP32/BF16 设备复用独立 Fraction 位参考、实际匹配及实际 N+1 样本：核对同一阶段内角点/厚度分别超范围的恢复、双半 ULP、正负次正规/FTZ、近抵消、4096/4097 边界、非二次幂分母、68-limb 有符号扩展/移位/乘法/余数 sticky、原匹配/VJP 和无 dual 训练；记录联合方向路径额外同步、长序列耗时及峰值。当前新增测试在 CPU 执行，不作为 CUDA 验收。此前 EC-223 所列同一 Plate 阶段跨分支方向范围缺口已有实现；公开 per-pair total、Plate+EOS 联合方向及其它历史待验保持。全量 `tests.set_supervision`、`test_core` 与正式 CLI 未在本轮重跑，集中实测时执行。

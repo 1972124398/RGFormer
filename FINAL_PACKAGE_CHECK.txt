@@ -1,20 +1,20 @@
-RGFormer v4.1.223 / EC-223 · 本轮施工交付记录
+RGFormer v4.1.224 / EC-224 · 本轮施工交付记录
 
-输入包：108-a3548cd3-49c2-4733-bc43-2d85343ca0ef-RGFormer_Construction_222_v4.1.222.zip
-输入 SHA256：8c86dc1dc8aaa45c16e0d6cefac4a07fb52bbd614b299890f442b5f20365505a
-输入 Git HEAD：d0f37810540afeb65b86ccbd7e3d77e811e15853
-本轮：EC-223 · 匹配后 D4 角点稳定 JVP 与阶段监督
+输入包：109-08beff28-bc06-4138-bb48-a5b4de681836-RGFormer_Construction_223_v4.1.223.zip
+输入 SHA256：f05aea507a0ca5e2aeb4520a86e42b0052abf49473594deebcf12e7de47dccc1
+输入 Git HEAD：80f96c23cbd25e4c14a281dabc01574ab6456755
+本轮：EC-224 · 匹配后角点与厚度阶段方向联合精确归约
 
-EC-223 自主选择 EC-222 明确保留的 selected corner forward AD 缺口（DESIGN §5.2–§5.5、§6.1、§8.3）。在真实 dual 路径中，于补偿角点差内核之前解包中心与相对角点的 primal/direction，仅原值进入既有几何补偿、宽向量、D4 与 joint cost 选择；保留原 first-minimum/Hungarian 决策、原训练 VJP、原 forward 数值和公开三字段 PlateCostTerms。使用同一选中排列收集 pred/ref 中心及相对角点的四项实际存储方向，以 `_exact_four_term_sum` 一次舍入，保留正常尺度 mixed AD live 图。普通和宽几何均以原选中向量（宽向量为 1/8 单位，方向仍为物理单位）计算 radial SmoothL1 的方向，不从已经舍入的 per-pair loss 反推导数。二次区使用 beta 公分母，线性区使用归一化 beta/物理范数的共享 FP32 系数，单轴线性精确为 ±1；采用 2**-640 单位的 40 个 radix-2**30 有符号 limbs，在每块最多 4092 个坐标产品中，将三个实际存储 FP32 因子的 72 位尾数乘积分拆后精确累加。stage 路径跨块共用银行，乘实际 stage 权重尾数，除以真实板数与 beta 尾数，合并 remainder sticky，再恢复 1/4 与二进制指数并一次 RN-even 写回。避免逐坐标、逐角点、逐板方向提前舍入或溢出。`_reduce_matched_plate` 复用完整原 primal/VJP，并支持角点-only、厚度-only 与同时几何方向；角点与厚度阶段 action 各自舍入后相加，未承诺跨分支一次舍入。无新增 FP64 生产设备算子、外部依赖、持久参数或板数上限。
+EC-224 自主选择 EC-223 明确保留的同时角点/厚度阶段 JVP 跨分支范围缺口（DESIGN §5.2–§5.5、§6.1、§8.3）。基线在实际两块板、同形平移 0.25、厚度差 0.25、beta=0.125、h0=1、厚度权重1、阶段权重4、中心 x 方向 [FP32_MAX,1]、厚度方向 [-FP32_MAX,0] 的 Hungarian/D4 监督中，原 primal=1.5、切向=NaN（两支先得到 +Inf/-Inf）；新 primal=1.5、切向=2，符合独立数学参考。原先两个恰好半个 FP32 最小次正规量也分别归零，本轮在阶段联合归约后恢复正/负最小次正规量。rgformer/losses.py 保留原完整 primal/VJP 和单分支路径，仅实际 simultaneous corner/thickness dual 且厚度权重非零时接入 `_joint_plate_stage_direction`。复用 EC-222/223 原有限因子有符号银行，提取尚未除以板数、beta、h0 或乘阶段权重的角点分子 C、厚度分子 H；按原目标的方向 λ·(C·h0²/4+H·w)/(N·h0²·beta)，将两分子对齐到 2**-1100 单位的 68 个 radix-2**30 limbs，使用实际存储 FP32 标量整数尾数、正负银行扩展、准确二进制移位、逐次 carry。合并之后才乘阶段权重尾数、对 N/hi/hi/bi 做精确整数除法、合并余数 sticky，并一次 RN-even FP32 回写，避免单独舍入的方向先溢出、下溢或丢失相消残差。块级归约仍复用既有工作预算；不新增 FP64 设备运算、外部依赖、参数、状态、板数上限或损失项。普通 live 角点/厚度解析图提供正常尺度 mixed AD，真实非有限方向显式回退到原各分支传播。保持正式配置、公开 PlateCostTerms 三字段、匹配决策、指标分离、N+1、模型参数和原 checkpoint 训练反向语义。
 
-Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程 2。新增三项功能专项通过（3.718 秒）。完整 `tests.set_supervision` 模块 75 项（74 通过、1 跳过、0 失败、0 错误，79.859 秒，退出码 0）。 新增测试覆盖宽指数有符号抵消、跨块归约、真实 D4/Hungarian 与普通/极小阶段权重、原 primal 及训练 VJP、no_grad 与正常尺度 mixed AD、实际两板三步 FP32/BF16 样本参考角点方向至总损失。首次新增专项的 BF16 极小 stage 样本方向真实舍入为零，因此将独立参考方向统一乘 32 以覆盖可表示非零的极小结果；未改变生产损失或阈值。
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2，CUDA 不可用。最终实际 `tests.set_supervision` 定向运行 17 项（新增3项、旧相关回归14项，17通过、0失败、0错误、0跳过，unittest 耗时 15.391 秒）。新增测试以独立 Fraction 和整数最近偶数 FP32 位编码覆盖符号相消、分别溢出/下溢而联合结果可表示、正负最小次正规与半 ULP、真实最终 Inf、非二次幂系数、单轴线性/二次区、八分之一单位、极端 h0/beta/weight、4097项跨块归约；正常 mixed AD 与独立解析参考一致，真实非有限保留原传播。实际一/两板 reversed Hungarian/D4、带图/no_grad、CPU BF16 autocast 比较原 primal/VJP 逐值一致。实际两板三步 RGFormer sample_training_loss 在 FP32 普通 stage 与 CPU BF16 极小 stage 上同时注入参考中心、extent、厚度方向，固定实际匹配的独立 FP64 参考一致，日志分离，原 center/thickness/EOS head 训练反向有限且正常权重下非零。未重跑全模块、全量 test_core 或 CLI。
 
-本轮范围为已选择 D4 后角点局部 forward AD 及实际 N+1 样本参考角点方向；不承诺预测头任意参数方向经全自回归模型的 forward AD、torch.func/vmap、非重入 checkpoint forward AD 或极端高阶 AD。四项方向先形成实际存储 FP32 角点方向，若其真实和已经超 FP32，后续不恢复该已丢失方向。二次区和单轴线性以实际存储因子精确归约；非单轴线性范数及共享系数仍为归一化 FP32 近似，不宣称无理数径向斜率全域正确舍入。离散匹配/排列/分支边界不求导。真实非有限方向按普通公式传播。角点与厚度及 EOS 不作跨分支一次舍入；若分别舍入后抵消或先超范围，仍待后续实证处理。无目标 CUDA BF16/FTZ、长序列资源或真实工业数据验收；普通无 dual 路径保留原数学但未实测目标开销。累计历史待验不取消。
+本轮仅完成同一匹配后 Plate 阶段内角点与厚度的联合方向一次舍入。公开 per-pair total 及最终 Plate+EOS 仍为已舍入方向之和；不恢复上游已超 FP32 的四项角点切向或已丢失的 BF16/FTZ 位。非单轴线性径向系数继续使用 EC-223 的归一化 FP32 近似，不宣称所有无理数或极端 mixed/high-order AD 的全域正确舍入；绝对差零点和离散匹配/排列选择沿用原合约。不承诺模型任意参数方向经完整自回归历史、torch.func/vmap 或非重入 checkpoint forward AD。联合路径新增一次有限性标量读取、68-limb 共用工作银行及整数运算，目标 CUDA 同步、int64 scatter/carry/除法、FTZ、资源及实际吞吐待实测，不声称加速。普通无 dual 训练及单分支保留原公式。目标 Windows/Python3.11/CUDA FP32/BF16、真实 TensorBoard/第三方 PLY、正式容量长序列、真实数据学习、正常 EOS、完整 P5 及未运行回归仍集中待验。保留 EC-01 至 EC-223 全部有效历史待验，不要求逐轮分散验证。
 
 专项入口：
 
-- `tests.set_supervision.TestPlateSetMath.test_selected_corner_direction_signed_reduction`
-- `tests.set_supervision.TestPlateSetMath.test_matched_corner_forward_ad_preserves_assignment_and_reverse`
-- `tests.set_supervision.TestRealSampleSupervision.test_real_target_corner_forward_ad_reaches_sample_objective`
+- `tests.set_supervision.TestPlateSetMath.test_joint_plate_stage_direction_exact_signed_reduction`
+- `tests.set_supervision.TestPlateSetMath.test_matched_joint_plate_direction_recovers_cross_term_range`
+- `tests.set_supervision.TestRealSampleSupervision.test_real_target_joint_plate_forward_ad_reaches_sample_objective`
 
-交付包含完整源码、正式配置/规范、测试、样例、累计待验及延续的本地 Git 历史；不包含真实数据、模型权重或运行缓存。文件完整性由 SHA256SUMS.txt 记录。
+交付包含完整源码、原配置/规范、测试、样例、累计待验及延续的本地 Git 历史；不包含真实数据、模型权重或运行缓存。文件完整性由 SHA256SUMS.txt 记录。
