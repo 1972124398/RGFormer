@@ -5047,6 +5047,203 @@ class TestConvolutions(unittest.TestCase):
                                 torch.testing.assert_close(a,z,rtol=0,atol=0)
                                 self.assertTrue(torch.isfinite(a).all())
 
+    def test_scale_gate_direction_exact_message_fusion(self):
+        """EC-237: contract the gate direction before FP32 weight rounding."""
+        from torch.autograd import forward_ad as ad
+        from rgformer.convolution import _scale_gate_weighted_messages
+
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            for masked in (False, True):
+                # Two supported scales on the first four rows. A third
+                # scale is explicitly masked or saturated to probability 0.
+                g = torch.zeros(2, 8, 3, device=device)
+                g[..., 2] = -200.
+                dg = torch.zeros_like(g)
+                m = torch.zeros(2, 8, 3, 17, device=device)
+                dm = torch.zeros_like(m)
+                valid = torch.ones(1, 8, 3, dtype=torch.bool, device=device)
+                valid[..., 2] = False
+                valid[:, 4, 1] = False
+                valid[:, 5] = False
+                g[:, 4, 1] = -200.
+                if masked:
+                    g[..., 2] = float("nan")
+                    dg[..., 2] = float("inf")
+                    g[:, 5] = float("nan")
+                    dg[:, 5] = float("nan")
+                else:
+                    # Without a mask, make the same row a single-support row.
+                    g[:, 5, 1:] = -200.
+                maxval = torch.finfo(torch.float32).max
+                for group, sign in enumerate((1., -1.)):
+                    dg[group, 0, :2] = torch.tensor([sign, sign*2.**-25], device=device)
+                    dg[group, 1, 0] = sign*2.**-149
+                    dg[group, 2, :2] = torch.tensor([2*sign, -sign*2.**-23], device=device)
+                    dg[group, 3, :2] = dg[group, 0, :2]
+                    dg[group, 4, 0] = 1.
+                    dg[group, 6, 0] = float("inf")
+                    dg[group, 7, 0] = 1.
+                    for channel in (0, 16):
+                        m[group, 0, :2, channel] = torch.tensor([1., -1.], device=device)
+                        dm[group, 0, :2, channel] = -.5*sign
+                        m[group, 1, :2, channel] = torch.tensor([2.**100, -2.**100], device=device)
+                        m[group, 2, :2, channel] = torch.tensor([maxval, -maxval], device=device)
+                        m[group, 3, 0, channel] = 6*2.**-149
+                        m[group, 4:8, 0, channel] = 1.
+                    # Constant messages, and a genuinely invalid channel.
+                    m[group, :4, :2, 1] = 1.
+                    m[group, 0, 0, 2] = 1.
+                    dm[group, 0, 0, 2] = float("inf")
+                # Noncontiguous feature banks; the channel 16 case crosses
+                # the existing 16-channel integer scratch block.
+                m, dm = [a.transpose(-1, -2).contiguous().transpose(-1, -2)
+                         for a in (m, dm)]
+                for grad_mode in (True, False):
+                    with self.subTest(device=device, masked=masked, grad=grad_mode):
+                        with torch.set_grad_enabled(grad_mode):
+                            G0 = g.clone().requires_grad_(grad_mode)
+                            M0 = m.clone().requires_grad_(grad_mode)
+                            def probabilities(a):
+                                return masked_softmax(a, valid) if masked else fp32_softmax(a)
+                            plain = _weighted_message_sum(probabilities(G0), M0)
+                            with ad.dual_level():
+                                G, M = ad.make_dual(G0, dg), ad.make_dual(M0, dm)
+                                w = probabilities(G)
+                                p, dp = ad.unpack_dual(w)
+                                _, old = ad.unpack_dual(_weighted_message_sum(w, M))
+                                primal, actual = ad.unpack_dual(_scale_gate_weighted_messages(
+                                    G, w, M, valid=valid if masked else None))
+                                torch.testing.assert_close(primal, plain, rtol=0, atol=0,
+                                                           equal_nan=True)
+                                for group in range(2):
+                                    for row in range(4):
+                                        prob = list(map(Fraction.from_float, p[group,row].tolist()))
+                                        raw = dg[group,row].tolist()
+                                        direction = [Fraction.from_float(z) if a else Fraction(0)
+                                                     for a,z in zip(prob,raw)]
+                                        mass = sum(prob)
+                                        dot = sum(a*z for a,z in zip(prob,direction))
+                                        dp_exact = [a*(mass*z-dot) for a,z in zip(prob,direction)]
+                                        for channel in (0, 1, 16):
+                                            msg = list(map(Fraction.from_float, m[group,row,:,channel].tolist()))
+                                            dmsg = list(map(Fraction.from_float, dm[group,row,:,channel].tolist()))
+                                            expected = (sum(a*z for a,z in zip(dp_exact,msg))
+                                                        +sum(a*z for a,z in zip(prob,dmsg)))
+                                            bits = _product_reference_bits(expected,-596)
+                                            self.assertEqual(actual[group,row,channel].detach().cpu()
+                                                             .view(torch.int32).item(), bits,
+                                                             (group,row,channel))
+                                if device == "cpu":
+                                    self.assertEqual(old[0,0,0].item(), 0.)
+                                    self.assertEqual(old[0,1,0].item(), 0.)
+                                    self.assertEqual(old[0,2,0].item(), maxval)
+                                    self.assertEqual(old[0,3,0].view(torch.int32).item(), 2)
+                                torch.testing.assert_close(actual[:,0,2], old[:,0,2],
+                                                           rtol=0,atol=0,equal_nan=True)
+                                torch.testing.assert_close(actual[:,4:],old[:,4:],
+                                                           rtol=0,atol=0,equal_nan=True)
+                            if grad_mode:
+                                upstream = torch.zeros_like(primal)
+                                upstream[:,7,0] = .5
+                                got = torch.autograd.grad(primal,(G0,M0),upstream)
+                                want = torch.autograd.grad(plain,(G0,M0),upstream)
+                                for a,z in zip(got,want):
+                                    torch.testing.assert_close(a,z,rtol=0,atol=0,equal_nan=True)
+
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            g = torch.zeros(1, 3, device=device)
+            # Construct the least subnormal by its storage word.
+            dg = torch.tensor([[1,0,0]], dtype=torch.int32, device=device).view(torch.float32)
+            m = torch.tensor([[[2.**100],[-2.**100],[0.]]],device=device)
+            with torch.no_grad(), ad.dual_level():
+                G = ad.make_dual(g,dg)
+                w = fp32_softmax(G)
+                p = ad.unpack_dual(w).primal
+                actual = ad.unpack_dual(_scale_gate_weighted_messages(G,w,m)).tangent
+                prob = list(map(Fraction.from_float,p[0].tolist()))
+                mass = sum(prob)
+                self.assertNotEqual(mass,1)
+                direction = list(map(Fraction.from_float,dg[0].tolist()))
+                dot = sum(a*z for a,z in zip(prob,direction))
+                msg = list(map(Fraction.from_float,m[0,:,0].tolist()))
+                expected = sum(a*(mass*z-dot)*v for a,z,v in zip(prob,direction,msg))
+                self.assertEqual(actual[0,0].cpu().view(torch.int32).item(),
+                                 _product_reference_bits(expected,-596))
+
+    def test_scale_gate_direction_real_gc_cgc(self):
+        """EC-237: the actual learned gate reaches both convolution outputs."""
+        from torch.autograd import forward_ad as ad
+        from torch.func import functional_call
+
+        cfg = gc_config(bottleneck_dim=2, kernel_hidden_dims=[],
+                        position_hidden_dims=[], weight_hidden_dims=[],
+                        stats_hidden_dims=[], scale_gate_hidden_dims=[],
+                        activation="identity", dropout=0., radius_factor=3.,
+                        use_eigenvalues=False, include_unweighted_mean=True)
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            modes = [False, True] if device=="cpu" or torch.cuda.is_bf16_supported() else [False]
+            for is_gc in (False, True):
+                model = (GeometryConvolution(2,2,[1,2],cfg) if is_gc else
+                         ContinuousGeometryConvolution(2,2,[1.,2.],cfg,[])).to(device).eval()
+                with torch.no_grad():
+                    for param in model.parameters():
+                        param.zero_()
+                    for i,scale in enumerate(model.scales):
+                        scale.position.last.bias[0] = 1. if i==0 else -1.
+                    # Use one real neighbor on both GC scales, so their
+                    # normalized magnitudes agree but retain the GC EPS.
+                    # Route the mean and normalized fusion separately.
+                    model.out.weight[0,6 if is_gc else 2] = 1.
+                    if is_gc:
+                        model.out.weight[1,2] = 1.
+                xyz = torch.zeros(2,3,3,device=device)
+                valid = torch.tensor([[True,False,False],[False,False,False]],device=device)
+                x = torch.zeros(2,2,3,2,device=device)
+                if is_gc:
+                    geo = Neighborhood.same_set(xyz,valid,max_neighbors=2,query_chunk=1)
+                else:
+                    geo = ContinuousGeometry(xyz)
+                params = dict(model.named_parameters())
+                # Resolve module aliases through the actual named parameters:
+                # MLP.last is a property, not necessarily the registered name.
+                gate = model.scale_gate.last.bias
+                pos0, pos1 = (sc.position.last.bias for sc in model.scales)
+                keys = [next(n for n,p in params.items() if p is param)
+                        for param in (gate,pos0,pos1)]
+                dirs = [torch.tensor([1.,2.**-25],device=device),
+                        torch.tensor([-.5,0.],device=device),
+                        torch.tensor([-.5,0.],device=device)]
+                for amp in modes:
+                    for chunk in (1,3):
+                        with self.subTest(device=device,gc=is_gc,bf16=amp,chunk=chunk):
+                            with torch.autocast(device,dtype=torch.bfloat16,enabled=amp):
+                                plain = model(x,geo,message_chunk=chunk)
+                                with ad.dual_level():
+                                    replacements = {k:ad.make_dual(params[k],d)
+                                                    for k,d in zip(keys,dirs)}
+                                    primal, actual = ad.unpack_dual(functional_call(
+                                        model,replacements,(x,geo),{"message_chunk":chunk}))
+                                    with patch("rgformer.convolution._scale_gate_weighted_messages",
+                                               side_effect=lambda logits,w,m,**kw:_weighted_message_sum(w,m)):
+                                        _, old = ad.unpack_dual(functional_call(
+                                            model,replacements,(x,geo),{"message_chunk":chunk}))
+                                    torch.testing.assert_close(primal,plain,rtol=0,atol=0)
+                                    expected = torch.zeros_like(actual)
+                                    if is_gc:
+                                        expected[0,:,0,0] = -2.**-26
+                                        norm = .5 / (torch.tensor(.5,device=device) + EPS)
+                                        expected[0,:,0,1] = norm * (-2.**-26)
+                                    else:
+                                        expected[...,0] = -2.**-26
+                                    torch.testing.assert_close(actual,expected,rtol=0,atol=0)
+                                    self.assertEqual(old.count_nonzero().item(),0)
+                                inputs = tuple(params[k] for k in keys)
+                                got = torch.autograd.grad(primal[0,0,0].float().sum(),inputs)
+                                want = torch.autograd.grad(plain[0,0,0].float().sum(),inputs)
+                                for a,z in zip(got,want):
+                                    self.assertTrue(torch.isfinite(a).all())
+                                    torch.testing.assert_close(a,z,rtol=0,atol=0)
+
     def test_cgc_normal_weight_direction_message_range_boundaries(self):
         """EC-236: a normal dp's tail can cross either FP32 range boundary."""
         from torch.autograd import forward_ad as ad

@@ -1,10 +1,10 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.236 / EC-236。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.237 / EC-237。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-本轮新增 EC-236 CGC 正常数 Softmax 方向的消息次正规与上溢舍入边界恢复专项，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
+本轮新增 EC-237 GC/CGC 多尺度 Softmax 门控方向与消息融合联合恢复专项，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -1707,3 +1707,16 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，OMP/MKL/OpenBLAS 线程2，CUDA 不
 - `tests.geometry_convolution.TestConvolutions.test_cgc_normal_weight_direction_real_grouped_range_boundary`
 
 目标设备重点记录实际存储字、次正规/FTZ、中点两侧、第一正常 binade、最大有限值和溢出中点、联合直接项有限恢复、真实分组 FP32/BF16 聚合与原 VJP；分开观察聚合之后的 BF16/FTZ 丢位。实测候选比例、int32 峰值临时量、44-limb 工作区、设备同步、默认容量与长序列吞吐/显存。CPU 证据不能替代实机验收。
+
+## EC-237 · GC/CGC 多尺度 Softmax 门控方向与消息融合联合恢复
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，OMP/MKL/OpenBLAS 线程2，CUDA 不可用。新增2项专项通过；首次组合16项中15项实际通过，1项历史测试入口误指 TestConvolutions 而非 TestComponents，未执行该历史测试（非生产功能失败）。修正实际测试类路径并加入既有 EC-228 两板三步完整样本回归，最终同次运行新增2项及15项直接相关旧回归，共17项（12.646秒），全部通过，0失败、0错误、0跳过，退出码0。独立 Fraction/RN-even FP32 位参考覆盖双组反号、联合消息方向、独立门控方向、非单位存储概率质量、零/次正规 dp、真实上溢、次正规中点、非连续布局和17通道跨块、mask 无效 logits/方向、单支撑/全空行、真正非有限源/通道、普通强方向、带图/no_grad 与原 primal/VJP。实际 FP32/CPU BF16 双组双尺度 GC/CGC、query chunk 1/3、GC 规范化及可选均值、padding 与空样本、原门控和位置参数 VJP 通过；相关 EC-232–236、GC 权重归一化 JVP、GC/CGC 正常前后向、CGC 饱和距离 checkpoint autocast 和 EC-228 实际样本通过。解释器的无关 spreadsheet runtime warmup 警告及 Torch JIT 弃用警告未影响最终退出码。
+
+本轮自主选择 GC/CGC 已存储尺度门控 logits、方向、概率、消息和消息方向的联合恢复，不是跨所有上游网络或所有 Softmax 调用的精确 JVP。仅在至少两个存储非零概率且存在活跃门控方向的有限行中选择风险通道；复用零/次正规/非有限权重方向及 EC-235/236 的近抵消与输出范围候选。这些候选不是全域舍入误差界，未选强方向沿用原路径，共同方向或零输出可能保守选中。真正非有限有效源/消息通道保留原传播；无效 GC logits/方向按原 mask 隔离。真最终 Inf 不有限化。不恢复上游已丢失的邻边聚合方向、门控 MLP/BF16/FTZ 位、输出投影范围，不改变独立 Softmax 或共享加权和 API；不扩展到 Observation/Geometry EMA 的其他门控融合，不承诺极端 mixed/high-order AD、torch.func/vmap 或嵌套 level。真实门控 dual 需位筛选、候选索引/同步及复用整数工作区；不声称加速或全局显存上限。目标 Windows/Python3.11/CUDA FP32/BF16、FTZ、整数散加/进位、实际候选比例和资源、正式默认容量及长序列吞吐/显存、真实工业数据学习、正常 EOS、真实 TensorBoard、第三方 PLY、完整 P5 与未重跑全量 test_core/CLI/监督模块继续统一待验。EC-01 至 EC-236 全部有效历史待验与 P0–P5 原状态保持。
+
+最终统一验证入口：
+
+- `tests.geometry_convolution.TestConvolutions.test_scale_gate_direction_exact_message_fusion`
+- `tests.geometry_convolution.TestConvolutions.test_scale_gate_direction_real_gc_cgc`
+
+新增两项专项在 CUDA 可用时进入设备分支（BF16 需设备支持）。集中核对实际门控/消息存储字、正负次正规和 FTZ、概率质量、GC EPS、mask、真非有限源及真最终溢出、GC/CGC FP32/BF16 原 primal/VJP、实际候选比例和整数工作区资源；区分上游邻边消息和下游输出投影的舍入。CPU 证据不能替代目标硬件、真实学习和正式容量验收。

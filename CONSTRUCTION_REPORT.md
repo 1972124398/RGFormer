@@ -1,4 +1,39 @@
-# RGFormer 施工证据 · v4.1.236 / EC-236
+# RGFormer 施工证据 · v4.1.237 / EC-237
+
+## EC-237 · GC/CGC 多尺度 Softmax 门控方向与消息融合联合恢复
+
+**状态：** 正式生产源码整改完成；直接相关 CPU 功能通过，目标实机待验。输入 v4.1.236 / Git `bdcf376a8d58f5b14e37a941bfd296de3358aeef`；输入 ZIP SHA256 `0c5a2727c4387620217447384d09a04c344e7020004f71b9ac1eff9343defdaa`。
+
+### 缺陷与生产实现
+
+依据 DESIGN §3.2、§3.5、§8.3，EC-237 接续 EC-236 明确保留的多尺度融合缺口。原真实 GC/CGC 门控先调用 `masked_softmax` / `fp32_softmax`，再调用共享加权和。即使局部权重 JVP 正确舍入，舍弃的低字仍可能决定最终融合的有限残差；已存储的零方向也不能表示放大后的非零竞争。
+
+`rgformer/convolution.py` 新增 `_scale_gate_weighted_messages(logits, weights, messages, valid=None)`，接入 GC 规范化消息、GC 可选 unweighted mean 及 CGC 多尺度消息三个实际入口。保持原共享概率（GC 两分支只求一次）、原加权和 primal/VJP 及普通方向，只有实际权重 dual 才读取原 FP32 门控 logits 及方向。GC 的无效 logits 和方向先按原 mask 清零，空行和单概率支撑不触发联合竞争。有限有效源、存储非零概率与方向活跃性限定候选域；零/次正规或非有限的局部 dp 行进入风险选择，其余行复用 EC-235/236 逐通道近抵消与范围保护，再检查消息与直接消息方向的通道有限性。无 dual、message-only dual、未选通道和真实非有限有效源保留原行为。
+
+复用 `_CGCWideDistanceDirectionValues._lane_score` 的19-limb 分数银行及 `_CGCWideMessageDirectionValues` 的共享行矩和44-limb 联合归约：多尺度直接门控令 g_i=dg_i，不分配虚假几何张量；CGC 邻边路径仍为 g_i=b_i-2Σ(r_ia·dr_ia)。对选中输出通道计算 Σ[p_i(Mg_i-D)m_i+p_i dm_i]，M=Σp_i、D=Σp_i g_i，保留实际概率质量，不假定其精确为1；沿用 2**-745 整数单位和最终 RN-even FP32 舍入、64行/16通道/2048 lane 的既有分块上限。原 live analytic JVP 图通过选值 Function 接回；无新 FP64 生产张量、新参数、持久缓存、正式 YAML 或权重字段。
+
+直接旧边界反事实：两尺度 p=[.5,.5]、dg=[1,2**-25]、m=[1,-1]、dm=[-.5,-.5]，旧结果0，新结果 -2**-26；dg=[2**-149,0]、m=[2**100,-2**100] 时旧结果0，新结果 2**-50；dg=[2,-2**-23]、m=[max,-max] 时旧结果 max，新结果真实 +Inf；dg=[1,2**-25]、m=[6*2**-149,0] 时旧结果 2 个最小次正规单位，新结果1个单位。负号对称。真实可控学习门控和位置参数同时注入方向，双组双尺度 CGC 的旧输出0、新输出 -2**-26；GC 的可选均值分支恢复相同值，规范化分支恢复 `(.5/(.5+EPS))*-2**-26`（FP32，按实际存储归一化因子；BF16 最终按 BF16 舍入），原 padding/全空行保持零。旧边界使用相同模型、相同权重、相同真实方向，仅绕过新融合入口。
+
+### 实际功能证据
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，OMP/MKL/OpenBLAS 线程2，CUDA 不可用。新增2项专项通过；首次组合16项中15项实际通过，1项历史测试入口误指 TestConvolutions 而非 TestComponents，未执行该历史测试（非生产功能失败）。修正实际测试类路径并加入既有 EC-228 两板三步完整样本回归，最终同次运行新增2项及15项直接相关旧回归，共17项（12.646秒），全部通过，0失败、0错误、0跳过，退出码0。独立 Fraction/RN-even FP32 位参考覆盖双组反号、联合消息方向、独立门控方向、非单位存储概率质量、零/次正规 dp、真实上溢、次正规中点、非连续布局和17通道跨块、mask 无效 logits/方向、单支撑/全空行、真正非有限源/通道、普通强方向、带图/no_grad 与原 primal/VJP。实际 FP32/CPU BF16 双组双尺度 GC/CGC、query chunk 1/3、GC 规范化及可选均值、padding 与空样本、原门控和位置参数 VJP 通过；相关 EC-232–236、GC 权重归一化 JVP、GC/CGC 正常前后向、CGC 饱和距离 checkpoint autocast 和 EC-228 实际样本通过。解释器的无关 spreadsheet runtime warmup 警告及 Torch JIT 弃用警告未影响最终退出码。
+
+执行命令（同次 unittest 运行）：
+
+```text
+python -m unittest -v tests.geometry_convolution.TestConvolutions.test_scale_gate_direction_exact_message_fusion tests.geometry_convolution.TestConvolutions.test_scale_gate_direction_real_gc_cgc tests.geometry_convolution.TestConvolutions.test_gc_forward_backward_direct tests.geometry_convolution.TestConvolutions.test_cgc_forward_backward_and_references tests.geometry_convolution.TestComponents.test_gc_normalization_forward_ad_real_grouped_messages tests.geometry_convolution.TestConvolutions.test_gc_shared_masked_descriptor_real_forward_backward tests.geometry_convolution.TestConvolutions.test_gc_unweighted_mean_retains_signed_message_tail tests.geometry_convolution.TestConvolutions.test_cgc_common_logit_offset_real_grouped_scales_and_checkpoint tests.geometry_convolution.TestConvolutions.test_cgc_saturated_distance_kernel_checkpoint_autocast tests.geometry_convolution.TestConvolutions.test_cgc_finite_distance_rounding_direction_real_grouped_output tests.geometry_convolution.TestConvolutions.test_cgc_wide_weight_direction_exact_message_sum tests.geometry_convolution.TestConvolutions.test_cgc_tiny_weight_direction_exact_message_sum tests.geometry_convolution.TestConvolutions.test_cgc_normal_weight_direction_exact_message_cancellation tests.geometry_convolution.TestConvolutions.test_cgc_normal_weight_direction_real_grouped_cancellation tests.geometry_convolution.TestConvolutions.test_cgc_normal_weight_direction_message_range_boundaries tests.geometry_convolution.TestConvolutions.test_cgc_normal_weight_direction_real_grouped_range_boundary tests.set_supervision.TestRealSampleSupervision.test_checkpoint_forward_ad_real_sample
+```
+
+### 边界与累计待验
+
+本轮自主选择 GC/CGC 已存储尺度门控 logits、方向、概率、消息和消息方向的联合恢复，不是跨所有上游网络或所有 Softmax 调用的精确 JVP。仅在至少两个存储非零概率且存在活跃门控方向的有限行中选择风险通道；复用零/次正规/非有限权重方向及 EC-235/236 的近抵消与输出范围候选。这些候选不是全域舍入误差界，未选强方向沿用原路径，共同方向或零输出可能保守选中。真正非有限有效源/消息通道保留原传播；无效 GC logits/方向按原 mask 隔离。真最终 Inf 不有限化。不恢复上游已丢失的邻边聚合方向、门控 MLP/BF16/FTZ 位、输出投影范围，不改变独立 Softmax 或共享加权和 API；不扩展到 Observation/Geometry EMA 的其他门控融合，不承诺极端 mixed/high-order AD、torch.func/vmap 或嵌套 level。真实门控 dual 需位筛选、候选索引/同步及复用整数工作区；不声称加速或全局显存上限。目标 Windows/Python3.11/CUDA FP32/BF16、FTZ、整数散加/进位、实际候选比例和资源、正式默认容量及长序列吞吐/显存、真实工业数据学习、正常 EOS、真实 TensorBoard、第三方 PLY、完整 P5 与未重跑全量 test_core/CLI/监督模块继续统一待验。EC-01 至 EC-236 全部有效历史待验与 P0–P5 原状态保持。
+
+最终统一验证入口：
+
+- `tests.geometry_convolution.TestConvolutions.test_scale_gate_direction_exact_message_fusion`
+- `tests.geometry_convolution.TestConvolutions.test_scale_gate_direction_real_gc_cgc`
+
+原技术、数据、整体施工规范、正式/诊断配置、依赖、人工样例及输入包已有 Git 历史保持。
 
 ## EC-236 · CGC 正常数 Softmax 方向的消息次正规与上溢舍入边界恢复
 

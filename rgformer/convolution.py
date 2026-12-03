@@ -963,13 +963,15 @@ class GeometryConvolution(nn.Module):
         stat = self.statistics(torch.cat(stats, dim=-1), valid=has_scale[:, 0])
         with fp32(v):
             alpha = masked_softmax(logits, valid_scale)
-            fused = _weighted_message_sum(alpha, torch.stack(messages, dim=-2))
+            fused = _scale_gate_weighted_messages(
+                logits, alpha, torch.stack(messages, dim=-2), valid=valid_scale)
             # A biased stats MLP must not introduce a nonzero empty-neighborhood feature.
             stat = stat.float().masked_fill(~valid_scale[:, 0].any(dim=-1)[..., None], 0)
             stat = stat[:, None].expand(-1, v.shape[1], -1, -1)
             parts = [center.float(), fused, stat]
             if self.include_unweighted_mean:
-                parts.append(_weighted_message_sum(alpha, torch.stack(means, dim=-2)))
+                parts.append(_scale_gate_weighted_messages(
+                    logits, alpha, torch.stack(means, dim=-2), valid=valid_scale))
         y = self.out(torch.cat(parts, dim=-1))
         return zero_invalid(y, geometry.anchor_mask[:, start:end])
 
@@ -1249,17 +1251,20 @@ class _CGCWideDistanceDirectionValues(torch.autograd.Function):
     @staticmethod
     def _lane_score(p, bias_direction, relative, direction, ix, start, stop):
         at = ix + (slice(start, stop),)
-        # Geometry belongs to B,Q,K and is shared, not repeated over G.
-        geom_at = (ix[0], ix[2], slice(start, stop), slice(None))
-        r = relative[geom_at].reshape(-1, 3)
-        dr = direction[geom_at].reshape(-1, 3)
         b = bias_direction[at].reshape(-1, 1)
         q = p[at].reshape(-1)
         # Twice three finite coordinate products and one finite bias fit within
         # 19 signed radix-2**30 limbs: < 2**259 in units of 2**-298.
+        # The scale gate uses the same bank with a direct logit direction
+        # and no geometry, without allocating fictitious coordinates.
         score = torch.zeros((q.numel(), 19), dtype=torch.int64, device=p.device)
-        _accumulate_fp32_products(score, -r, dr)
-        score.mul_(2)
+        if relative is not None:
+            # Geometry belongs to B,Q,K and is shared, not repeated over G.
+            geom_at = (ix[0], ix[2], slice(start, stop), slice(None))
+            r = relative[geom_at].reshape(-1, 3)
+            dr = direction[geom_at].reshape(-1, 3)
+            _accumulate_fp32_products(score, -r, dr)
+            score.mul_(2)
         _accumulate_fp32_products(score, b, torch.ones_like(b))
         magnitude, negative = _radix_magnitude(score)
         return q, magnitude, negative
@@ -1413,7 +1418,8 @@ def _cgc_geometry_softmax_weights(bias, squared_distance, relative):
 class _CGCWideMessageDirectionValues(torch.autograd.Function):
     """Contract a range-risk softmax direction with its actual edge messages.
 
-    The score and row moments are those of the geometry softmax. For each
+    The score and row moments are those of the geometry softmax, or of
+    a direct learned scale gate when no geometry is supplied. For each
     output channel, sum p_i*(mass*g_i-dot)*m_i + p_i*dm_i, where g_i is
     the unrounded score direction. The first term's integer unit is
     2**-745; align the direct message term (2**-298) before rounding.
@@ -1617,6 +1623,66 @@ def _cgc_weighted_messages(bias, squared_distance, relative, messages):
         return ad.make_dual(primal, repaired)
 
 
+def _scale_gate_weighted_messages(logits, weights, messages, *, valid=None):
+    """Fuse actual scale messages without prematurely rounding the gate JVP.
+
+    GC supplies its existing masked probabilities (also reused by its
+    optional mean branch), CGC its unmasked probabilities. Preserve the
+    original weighted primal and VJP. Only selected finite-source output
+    channels re-read the stored gate direction before the softmax
+    contraction, in the same pairwise convention as the edge softmax.
+    """
+    result = _weighted_message_sum(weights, messages)
+    ad = torch.autograd.forward_ad
+    p, dp = ad.unpack_dual(weights)
+    if dp is None:
+        return result
+    primal, ordinary = ad.unpack_dual(result)
+    if ordinary is None:
+        return result
+    with fp32(weights):
+        # The existing softmax consumes FP32 logits, including in BF16
+        # autocast; use precisely the same stored direction here.
+        g, dg = ad.unpack_dual(logits.float())
+        if dg is None:
+            return result
+        m, dm = ad.unpack_dual(messages)
+        with torch.no_grad():
+            if valid is not None:
+                # Invalid logits/directions do not participate in the
+                # masked softmax. Do not turn an ignored NaN into a
+                # nonfinite integer operand, or revive an empty row.
+                g = g.masked_fill(~valid, 0.)
+                dg = dg.masked_fill(~valid, 0.)
+            supported = _stored_fp32_nonzero(p)
+            active = ((supported.sum(-1) > 1)
+                      & (supported & _stored_fp32_nonzero(dg)).any(-1))
+            eligible = (active & torch.isfinite(p).all(-1)
+                        & torch.isfinite(g).all(-1)
+                        & torch.isfinite(dg).all(-1))
+            if not eligible.any():
+                return result
+            tiny = (((dp.detach().resolve_neg().view(torch.int32) & 0x7fffffff)
+                     < 0x00800000) & supported).any(-1)
+            wide = (~torch.isfinite(dp)).any(-1)
+            risky = eligible & (tiny | wide)
+            normal = eligible & ~risky
+            selected = risky[..., None].expand_as(ordinary).clone()
+            if normal.any():
+                selected |= normal[..., None] & _cgc_normal_message_direction_risk(
+                    p, dp, m, dm, ordinary, supported)
+            selected &= torch.isfinite(m).all(-2)
+            if dm is not None:
+                selected &= torch.isfinite(dm).all(-2)
+        if not selected.any():
+            return result
+        repaired = _CGCWideMessageDirectionValues.apply(
+            ordinary, p.detach(), dg.detach().resolve_neg(), None, None,
+            m.detach().resolve_neg(), None if dm is None else dm.detach().resolve_neg(),
+            selected)
+        return ad.make_dual(primal, repaired)
+
+
 class ContinuousGeometryConvolution(nn.Module):
     """All-pairs differentiable continuous kernel, without discrete KNN.
 
@@ -1671,7 +1737,8 @@ class ContinuousGeometryConvolution(nn.Module):
             logits = self.scale_gate(torch.cat((center.float(), *messages), dim=-1))
             with fp32(v):
                 alpha = fp32_softmax(logits, dim=-1)
-                fused = _weighted_message_sum(alpha, torch.stack(messages, dim=-2))
+                fused = _scale_gate_weighted_messages(
+                    logits, alpha, torch.stack(messages, dim=-2))
             outputs.append(self.out(torch.cat((center.float(), fused), dim=-1)))
         result = torch.cat(outputs, dim=-2)
         return result[:, 0] if ungrouped else result
