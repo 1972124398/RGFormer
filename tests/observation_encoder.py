@@ -2254,6 +2254,177 @@ class TestGeometryEMA(unittest.TestCase):
                                 torch.testing.assert_close(a, b, rtol=0, atol=0)
                         self.assertTrue((got[0][~mask] == 0).all())
 
+    def test_gate_affine_broadcast_vjp_selected_values(self):
+        """EC-243: exact selected parameter contractions over actual broadcast axes."""
+        from fractions import Fraction
+        from torch.autograd import forward_ad as ad
+        from rgformer.components import fp32_gate_affine
+        from tests.geometry_convolution import _rational_reference_bits
+
+        hi, tiny, e = 2.**127, 2.**-149, 2.**-23
+        q, rounded = 2.**46+2.**23, 2.**46+2.**24
+        scores = [
+            [2.**80, 1., 2.**80, 0.],
+            [1.+e, 1., 0., 0.],
+            [.5, .5, 0., 0.],
+            [2., 1., 0., 0.],
+            [2., 1., 0., 0.],
+            [1., 1., 1., 0.],
+            [1., 1., 1., 0.],
+            [2., 3., 4., 5.],
+            [2.**80, 1., 2.**80, 0.],
+            [float("inf"), 1., 1., 0.],
+            [0., 0., 0., 0.],
+            [1., 1., 1., 0.],
+        ]
+        directions = [
+            [2.**80, 1., -2.**80, 0.],
+            [q, -rounded, 0., 0.],
+            [tiny, tiny, 0., 0.],
+            [hi, -2.**104, 0., 0.],
+            [hi, 0., 0., 0.],
+            [hi, hi, -hi, 0.],
+            [-2.**100, -1., 2.**100, 0.],
+            [1., 2., 3., 4.],
+            [2.**80, 1., -2.**80, 0.],
+            [0., 1., -1., 0.],
+            [0., 0., 0., 0.],
+            [hi, hi, 0., 0.],
+        ]
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            with self.subTest(device=device):
+                # [G,B,M] -> noncontiguous [B,G,M], reducing both B and M.
+                sv = torch.tensor(scores, device=device).reshape(-1, 2, 2).transpose(0, 1)
+                uv = torch.tensor(directions, device=device).reshape(-1, 2, 2).transpose(0, 1)
+                a = sv.detach().requires_grad_()
+                scale = torch.zeros((1, len(scores), 1), device=device, requires_grad=True)
+                bias = torch.zeros_like(scale, requires_grad=True)
+                valid = torch.ones_like(a, dtype=torch.bool)
+                valid[0, 8, 0] = False  # active invalid term: preserve native row
+                valid[:, 10, :] = False  # structural zero row
+                output = fp32_gate_affine(a, scale, bias, valid=valid)
+                native = a*scale+bias
+                dg, db, dx = torch.autograd.grad(output, (scale, bias, a), uv)
+                ng, nb, nx = torch.autograd.grad(native, (scale, bias, a), uv)
+                torch.testing.assert_close(output, native, rtol=0, atol=0, equal_nan=True)
+                torch.testing.assert_close(dx, nx, rtol=0, atol=0, equal_nan=True)
+                actual_g = dg.contiguous().view(torch.int32).reshape(-1)
+                actual_b = db.contiguous().view(torch.int32).reshape(-1)
+                for row in range(len(scores)):
+                    if row in (8, 9):
+                        torch.testing.assert_close(dg[0,row,0], ng[0,row,0],
+                                                   rtol=0, atol=0, equal_nan=True)
+                        if row == 8:
+                            torch.testing.assert_close(db[0,row,0], nb[0,row,0],
+                                                       rtol=0, atol=0, equal_nan=True)
+                            continue
+                    else:
+                        terms = [Fraction.from_float(float(v))*Fraction.from_float(float(w))
+                                 for v,w in zip(scores[row],directions[row])]
+                        self.assertEqual(actual_g[row].item(), _rational_reference_bits(sum(terms)))
+                    self.assertEqual(actual_b[row].item(), _rational_reference_bits(
+                        sum(Fraction.from_float(float(v)) for v in directions[row])))
+                self.assertTrue(torch.isnan(ng[0,0,0]))
+                self.assertEqual(dg[0,0,0].item(), 1.)
+                self.assertEqual(db[0,0,0].item(), 1.)
+
+                # Scalar parameters, a width crossing the product-bank
+                # term budget, and independent missing parameter gradients.
+                n = 65539
+                v = torch.zeros(n, device=device)
+                u = torch.zeros_like(v)
+                v[0], v[n//2], v[-1] = 2.**80, 1., 2.**80
+                u[0], u[n//2], u[-1] = 2.**80, -1., -2.**80
+                p = torch.zeros((), device=device, requires_grad=True)
+                z = torch.zeros((), device=device)
+                for train_scale in (True, False):
+                    y = fp32_gate_affine(v, p if train_scale else z,
+                                         z if train_scale else p)
+                    grad, = torch.autograd.grad(y,p,u)
+                    self.assertEqual(grad.item(), -1.)
+
+                # Bias may introduce an extra leading dimension after the
+                # multiplication. Recover the true full broadcast sum,
+                # while ordinary direct score gradients retain native order.
+                v = torch.tensor([[2.**80,1.,2.**80]], device=device, requires_grad=True)
+                u = torch.tensor([[2.**80,1.,0.],[0.,0.,-2.**80]],device=device)
+                p = torch.zeros((1,1),device=device,requires_grad=True)
+                b = torch.zeros((2,1),device=device,requires_grad=True)
+                y = fp32_gate_affine(v,p,b)
+                gp,gb,gv = torch.autograd.grad(y,(p,b,v),u)
+                self.assertEqual(gp.item(),1.)
+                torch.testing.assert_close(gb,u.sum(-1,keepdim=True),rtol=0,atol=0)
+                self.assertTrue((gv==0).all())
+                v = torch.zeros((1,1),device=device)
+                p = torch.zeros((),device=device,requires_grad=True)
+                b = torch.zeros((2,1),device=device)
+                u = torch.full((2,1),hi,device=device)
+                gp, = torch.autograd.grad(fp32_gate_affine(v,p,b),p,u)
+                self.assertEqual(gp.item(),0.)
+
+                # Higher derivatives of the selected value are the live
+                # analytic product/sum graph, not integer work units.
+                v = torch.tensor([2.**80,1.,2.**80],device=device,requires_grad=True)
+                u = torch.tensor([2.**80,1.,-2.**80],device=device,requires_grad=True)
+                p = torch.zeros((),device=device,requires_grad=True)
+                b = torch.zeros((),device=device,requires_grad=True)
+                y = fp32_gate_affine(v,p,b)
+                dg,db = torch.autograd.grad(y,(p,b),u,create_graph=True)
+                dv,du = torch.autograd.grad(dg,(v,u),retain_graph=True)
+                torch.testing.assert_close(dv,u,rtol=0,atol=0)
+                torch.testing.assert_close(du,v,rtol=0,atol=0)
+                du, = torch.autograd.grad(db,u)
+                torch.testing.assert_close(du,torch.ones_like(u),rtol=0,atol=0)
+                # Ordinary mixed forward/reverse AD and zero-size broadcast.
+                with ad.dual_level():
+                    dual = ad.make_dual(p,torch.ones_like(p))
+                    primal,tangent = ad.unpack_dual(fp32_gate_affine(v,dual,b))
+                    torch.testing.assert_close(tangent,v,rtol=0,atol=0)
+                    gp, = torch.autograd.grad(primal,p,u)
+                    self.assertEqual(gp.item(),1.)
+                empty = fp32_gate_affine(v[:0],p,b)
+                gp,gb = torch.autograd.grad(empty.sum(),(p,b))
+                self.assertEqual((gp.item(),gb.item()),(0.,0.))
+
+
+    def test_gate_affine_broadcast_vjp_real_geometry_ema(self):
+        """EC-243: real learned group parameters, batch/token cancellation."""
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            modes = [False] + ([True] if device == "cpu" or torch.cuda.is_bf16_supported() else [])
+            for shared in (False,True):
+                module = self._zero_depth_ema(2,2,shared,0.,torch.zeros(1)).to(device).eval()
+                mask = torch.tensor([[True,True,True,False],[False,False,False,False]],
+                                    device=device)
+                x = torch.full((2,4,2),float("nan"),device=device)
+                x[0,:3] = torch.tensor([[2.**80,2.**80],[1.,1.],[2.**80,2.**80]],device=device)
+                x.requires_grad_()
+                for amp in modes:
+                    with self.subTest(device=device,shared=shared,bf16=amp), \
+                            torch.autocast(device,dtype=torch.bfloat16,enabled=amp,cache_enabled=False):
+                        actual = module(x,mask,None,message_chunk=1)
+                        with patch("rgformer.geometry_ema.fp32_gate_affine",
+                                   side_effect=lambda s,g,b,**_: s*g+b):
+                            old = module(x,mask,None,message_chunk=1)
+                        torch.testing.assert_close(actual,old,rtol=0,atol=0)
+                        self.assertTrue((actual[~mask]==0).all())
+                        g = torch.zeros_like(actual)
+                        g[0,:3] = torch.tensor([[4.,-4.],[4.,-4.],[-4.,4.]],
+                                              device=device,dtype=actual.dtype)
+                        scale,bias,dx = torch.autograd.grad(actual,
+                            (module.gate_scale,module.gate_bias,x),g)
+                        old_scale,old_bias,old_dx = torch.autograd.grad(old,
+                            (module.gate_scale,module.gate_bias,x),g)
+                        expected = torch.tensor([1.,-1.],device=device)
+                        torch.testing.assert_close(scale,expected,rtol=0,atol=0)
+                        torch.testing.assert_close(bias,expected,rtol=0,atol=0)
+                        self.assertTrue(torch.isnan(old_scale).all())
+                        if device == "cpu":
+                            self.assertTrue((old_bias==0).all())
+                        torch.testing.assert_close(dx,old_dx,rtol=0,atol=0)
+                        self.assertTrue(torch.isfinite(dx).all())
+                        self.assertTrue((dx[~mask]==0).all())
+
+
     def test_gate_affine_exact_selected_primal_and_direction(self):
         """EC-240: actual stored affine terms, including pre-add overflow."""
         from fractions import Fraction

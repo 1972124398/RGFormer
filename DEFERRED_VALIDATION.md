@@ -1,10 +1,10 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.242 / EC-242。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.243 / EC-243。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-本轮新增 EC-242 Geometry EMA 互补分支通道收缩与 Sigmoid 门控反向联合恢复专项，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
+本轮新增 EC-243 Geometry EMA 门控仿射跨样本与 token 参数反向归约恢复专项，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -1787,3 +1787,16 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，OMP/MKL/OpenBLAS 线程2，CUDA 不
 - `tests.observation_encoder.TestGeometryEMA.test_complementary_gate_vjp_real_geometry_ema`
 
 最终目标设备重点核对实际存储位、正负次正规/FTZ、指数因子、局部超范围点积与真实最终有限/Inf、两分支相消、上游梯度与原直接分支 VJP、共享/独立组及真实 BF16 投影反向。单独观察 gate 参数跨 token 归约、上游交叉池化及后续训练链路的舍入。实测实际候选比例、整数工作区、设备同步及默认容量/长序列显存吞吐，不通过修改正式配置规避问题。CPU 证据不能替代目标硬件和真实学习验收。
+
+## EC-243 · Geometry EMA 门控仿射跨样本与 token 参数反向归约恢复
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，OMP/MKL/OpenBLAS=2，CUDA 不可用。实际输入 score=[2**80,1,2**80]、dlogit=[2**80,1,-2**80]，基线直接函数 scale=NaN、bias=0，修复后均为1。真实模块基线 FP32/BF16 同为 scale=[NaN,NaN]、bias=[0,0]；新版均为[1,-1]。首次两项专项通过（1.031s），改进候选工作区和零因子/额外广播后的16项 Geometry EMA 功能通过（2.868s）。最终 `tests.observation_encoder` 全模块及 `tests.set_supervision.TestRealSampleSupervision.test_checkpoint_forward_ad_real_sample` 同次运行65项，64通过、1跳过、0失败、0错误，退出码0（50.823s）。独立精确参考覆盖乘积低字、正负抵消、两个半最小次正规乘积、最大有限值/真 Inf、真实非有限源、无效活跃/全空、非连续双轴广播、标量、65539项跨工作块、独立参数梯度、bias 额外广播、先归约溢出再乘零、空尺寸、直接 score VJP、原 primal/JVP、有限高阶图。真实共享/独立双组、NaN padding、全空样本、CPU FP32/BF16 与实际输出投影通过；既有观测层级、GC/CGC、GRC、空间 Attention、checkpoint 和两板三步整网 forward/reverse AD 回归通过。宿主无关 spreadsheet warmup 警告与 Torch JIT 弃用警告不影响退出码。
+
+本轮自主限定 DESIGN §3.3、§8.3 中实际已存储 FP32 score/dlogit 的门控仿射参数 VJP，不重新计算上游局部 logit VJP。有限风险候选基于绝对乘积和非有限、最终近抵消2**-18、首个正常 binade 以下与最大有限值以下64 ULP至非有限，以及有限源局部归约非有限；不构成全域误差界。正常未选项及无效活跃行保留原算术，真实非有限因子不解码，真最终 Inf 不有限化。只修复已存储因子的联合一次舍入；不恢复此前 BF16/FTZ、上游 logit 梯度已丢失位，不跨越 sigmoid 与跨 token 参数 VJP 联合保留尚未存储的中间值，也不修复 score VJP、上游交叉池化、跨 micro-batch 累积或优化器边界。保持解析高阶连接，不保证极端 mixed/high-order AD、torch.func/vmap 或嵌套 level。普通反向增加风险筛选、有限性检查与候选索引，工作区限制仅指选中整数项，不等于全局显存上限或性能收益。目标 Windows/Python3.11/CUDA FP32/BF16、FTZ、整数散加/进位、实际候选比例/同步/显存吞吐、默认容量与长序列、真实工业数据学习、正常 EOS、TensorBoard、第三方 PLY、完整 P5 及未重跑全量 test_core/CLI 继续集中待验；EC-01 至 EC-242 历史有效待验及 P0–P5 原状态保留。
+
+最终统一验证入口：
+
+- `tests.observation_encoder.TestGeometryEMA.test_gate_affine_broadcast_vjp_selected_values`
+- `tests.observation_encoder.TestGeometryEMA.test_gate_affine_broadcast_vjp_real_geometry_ema`
+
+目标设备重点核对存储次正规与 FTZ、双广播轴及标量、正负抵消、乘积局部溢出后的有限梯度、真最终 Inf、无效/非有限源、真实共享/独立组的 BF16 参数与直接输入 VJP；记录实际风险候选、整数工作区、同步和默认容量/长序列显存与吞吐。CPU 证据不替代目标设备和真实学习验收。

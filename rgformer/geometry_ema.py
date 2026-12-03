@@ -82,6 +82,8 @@ class GeometryEMA(nn.Module):
                 a_logits, a_pool, z.transpose(-2, -1),
                 z_logits, z_pool, a.transpose(-2, -1),
                 valid=mask[:, None, :])
+            # The affine also recovers exceptional per-group parameter
+            # contractions across the actual batch and token axes.
             logits = fp32_gate_affine(score, self.gate_scale.float()[None, :, None],
                                       self.gate_bias.float()[None, :, None],
                                       valid=mask[:, None, :])

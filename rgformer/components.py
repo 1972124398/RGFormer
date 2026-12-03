@@ -1619,10 +1619,136 @@ def _gate_affine_candidates(ordinary, terms, active):
                      | (ordinary.abs() <= peak * (2.0 ** -18)))
 
 
+def _gate_affine_broadcast_values(upstream, factor, ids, keep, axes, count):
+    """Stream only selected broadcast contractions in bounded term blocks.
+
+    Do not permute/flatten the entire token bank: when batch and token
+    dimensions straddle the learned group axis, that can copy all rows.
+    Map the flat parameter and reduction coordinates to original axes.
+    """
+    values = upstream.new_empty(ids.numel())
+    kept_shape = tuple(upstream.shape[i] for i in keep)
+    reduced_shape = tuple(upstream.shape[i] for i in axes)
+    row_chunk = min(1024, max(1, _WEIGHTED_REPAIR_ITEMS // count))
+    for start in range(0, ids.numel(), row_chunk):
+        chosen = ids[start:start + row_chunk]
+        rows = chosen.numel()
+        terms_per_block = max(1, _WEIGHTED_REPAIR_ITEMS // rows)
+        row_indices = (torch.unravel_index(chosen, kept_shape) if keep else ())
+        fixed = {axis: index[:, None] for axis, index in zip(keep, row_indices)}
+        digits = torch.zeros((rows, 21), dtype=torch.int64, device=upstream.device)
+        for offset in range(0, count, terms_per_block):
+            if offset:
+                _carry_product_digits(digits)
+            term_ids = torch.arange(offset, min(offset + terms_per_block, count),
+                                    device=upstream.device, dtype=torch.int64)
+            term_indices = torch.unravel_index(term_ids, reduced_shape)
+            moving = {axis: index[None, :] for axis, index in zip(axes, term_indices)}
+            at = tuple(fixed[i] if i in fixed else moving[i]
+                       for i in range(upstream.ndim))
+            # The selector has checked every stored source in these rows.
+            _accumulate_fp32_products(digits, upstream[at], factor[at])
+        values[start:start + rows] = _round_fp32_radix(digits, -298)
+    return values
+
+
+def _gate_affine_broadcast_vjp(ordinary, upstream, factor, shape, valid):
+    """Recover an exceptional broadcast contraction from stored FP32 terms.
+
+    The native unbroadcast graph supplies both the ordinary value and its
+    higher derivatives. The exact bank is constructed only for selected
+    parameter lanes; it spans every axis broadcast by that operand,
+    including leading dimensions. A bias is a product with a unit factor.
+    The valid mask is a repair policy, not a new derivative mask.
+    """
+    if upstream.numel() == 0 or ordinary.numel() == 0:
+        return ordinary
+    count = upstream.numel() // ordinary.numel()
+    if count <= 1:
+        return ordinary
+    padded = (1,) * (upstream.ndim - len(shape)) + tuple(shape)
+    axes = tuple(i for i, (n, k) in enumerate(zip(upstream.shape, padded))
+                 if k == 1 and n != 1)
+    keep = tuple(i for i in range(upstream.ndim) if i not in axes)
+    with torch.no_grad():
+        u = upstream.detach().resolve_neg()
+        f = (u.new_ones(()) if factor is None else factor.detach().resolve_neg())
+        f = f.expand_as(u)
+        terms = u if factor is None else u * f
+        active_terms = _stored_fp32_nonzero(u) & _stored_fp32_nonzero(f)
+        active = active_terms.any(dim=axes).reshape(shape)
+        magnitude = terms.abs()
+        absolute_sum = magnitude.sum(dim=axes).reshape(shape)
+        peak = magnitude.amax(dim=axes).reshape(shape)
+        total = ordinary.detach().resolve_neg()
+        word = total.view(torch.int32) & 0x7fffffff
+        candidates = (active | ~torch.isfinite(total)) & (
+            ~torch.isfinite(absolute_sum) | ~torch.isfinite(peak)
+            | (total.abs() <= absolute_sum * (2. ** -18))
+            | (word < 0x01000000) | (word >= 0x7f7fffbf))
+        candidates &= (torch.isfinite(u) & torch.isfinite(f)).all(dim=axes).reshape(shape)
+        if valid is not None:
+            # An invalid lane with an actual nonzero contribution belongs
+            # to the original caller's arithmetic, not to the repair.
+            blocked = (active_terms & ~valid.expand_as(u)).any(dim=axes).reshape(shape)
+            candidates &= ~blocked
+        ids = candidates.reshape(-1).nonzero(as_tuple=True)[0]
+        if not ids.numel():
+            return ordinary
+        del terms, magnitude, active_terms, absolute_sum, peak
+        values = _gate_affine_broadcast_values(u, f, ids, keep, axes, count)
+    return _SelectedGradientValues.apply(
+        ordinary.reshape(-1), ids, values).reshape(shape)
+
+
+class _GateAffineVJP(torch.autograd.Function):
+    """Attach stable parameter contractions to the stored affine primal."""
+
+    @staticmethod
+    def forward(ctx, primal, score, scale, bias, valid):
+        ctx.score_shape, ctx.scale_shape, ctx.bias_shape = score.shape, scale.shape, bias.shape
+        ctx.product_shape = torch.broadcast_shapes(score.shape, scale.shape)
+        ctx.save_for_backward(score if ctx.needs_input_grad[2] else None,
+                              scale if ctx.needs_input_grad[1] else None, valid)
+        ctx.set_materialize_grads(False)
+        return primal
+
+    @staticmethod
+    def backward(ctx, upstream):
+        if upstream is None:
+            return None, None, None, None, None
+        score, scale, valid = ctx.saved_tensors
+        ds = dg = db = None
+        with fp32(upstream):
+            # Preserve the original multiply/add broadcast order, even
+            # when bias introduces additional output dimensions.
+            if ctx.needs_input_grad[1] or ctx.needs_input_grad[2]:
+                gp = upstream.sum_to_size(ctx.product_shape)
+            if ctx.needs_input_grad[1]:
+                ds = (gp * scale).sum_to_size(ctx.score_shape)
+            if ctx.needs_input_grad[2]:
+                dg = (gp * score).sum_to_size(ctx.scale_shape)
+                dg = _gate_affine_broadcast_vjp(
+                    dg, upstream, score, ctx.scale_shape, valid)
+            if ctx.needs_input_grad[3]:
+                db = upstream.sum_to_size(ctx.bias_shape)
+                db = _gate_affine_broadcast_vjp(
+                    db, upstream, None, ctx.bias_shape, valid)
+        return None, ds, dg, db, None
+
+
+def _attach_gate_affine_vjp(primal, tangent, score, scale, bias, valid):
+    ad = torch.autograd.forward_ad
+    if torch.is_grad_enabled() and any(v.requires_grad for v in (score, scale, bias)):
+        primal = _GateAffineVJP.apply(primal.detach(), score, scale, bias, valid)
+    return ad.make_dual(primal, tangent) if tangent is not None else primal
+
+
 def fp32_gate_affine(score, scale, bias, *, valid=None):
     """Stored-FP32 gate logit ``score*scale+bias`` and its local JVP.
 
     Keep the original multiply/add graph and parameter broadcasting.
+    The parameter VJPs additionally protect exceptional broadcast sums.
     Selected finite lanes round the two primal terms, or the three
     directional terms, together in the existing compact product bank.
     Neither a rounded intermediate product nor a rounded partial
@@ -1655,7 +1781,7 @@ def fp32_gate_affine(score, scale, bias, *, valid=None):
             g.resolve_neg().unsqueeze(-1), b.resolve_neg().unsqueeze(-1),
             one.unsqueeze(-1))
         if tangent is None:
-            return primal
+            return _attach_gate_affine_vjp(primal, None, s, g, b, valid)
 
         # Native AD already supplies the live tangent graph. Missing
         # directions are absent terms, not synthetic zero*Inf products.
@@ -1668,7 +1794,7 @@ def fp32_gate_affine(score, scale, bias, *, valid=None):
         if db is not None:
             pairs.append((db, one))
         if not pairs:
-            return ad.make_dual(primal, tangent)
+            return _attach_gate_affine_vjp(primal, tangent, s, g, b, valid)
         with torch.no_grad():
             terms = tuple(left * right for left, right in pairs)
             active = torch.zeros_like(tangent, dtype=torch.bool)
@@ -1682,7 +1808,7 @@ def fp32_gate_affine(score, scale, bias, *, valid=None):
         repaired = _repair_selected_product_sum(
             tangent, candidates,
             *(factor.resolve_neg().unsqueeze(-1) for pair in pairs for factor in pair))
-        return ad.make_dual(primal, repaired)
+        return _attach_gate_affine_vjp(primal, repaired, s, g, b, valid)
 
 
 def _repair_softmax_dot_cancellation(p, g, anchor, dot, candidates, dim):

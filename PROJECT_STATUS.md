@@ -1,6 +1,12 @@
-# RGFormer 项目状态 · EC-242
+# RGFormer 项目状态 · EC-243
 
 ## 当前基线
+
+- 输入 Git `1c1ad805449c043d5d8b7f879a1c57424208cc88`，输入工程 v4.1.242；现行工程 v4.1.243。
+- 本轮接续 EC-242 明确保留的 gate_scale/gate_bias 参数归约边界。实际门控仿射 `logit=score*gate_scale+gate_bias` 的参数梯度是跨广播轴的 `sum(dlogit*score)` 与 `sum(dlogit)`；旧版逐乘积舍入、局部溢出与跨 token 抵消可使有限有效梯度变为 NaN 或零。新版在真实 `fp32_gate_affine` 入口接入解析参数 VJP，保留普通广播归约、原 primal/JVP、直接 score VJP，仅对有限风险参数行以存储源因子和21-limb有符号整数银行联合归约、一次 RN-even FP32 舍入。真实双组 Geometry EMA 的 FP32/CPU BF16 门控 scale 旧 [NaN,NaN]、bias 旧 [0,0] 均恢复为 [1,-1]，原输出与输入梯度保持。最终65项直接相关功能回归64通过、1目标 CUDA BF16 跳过（含新增2项通过）；正式结构、参数、配置、权重 schema 与依赖不变。
+- 本轮自主限定 DESIGN §3.3、§8.3 中实际已存储 FP32 score/dlogit 的门控仿射参数 VJP，不重新计算上游局部 logit VJP。有限风险候选基于绝对乘积和非有限、最终近抵消2**-18、首个正常 binade 以下与最大有限值以下64 ULP至非有限，以及有限源局部归约非有限；不构成全域误差界。正常未选项及无效活跃行保留原算术，真实非有限因子不解码，真最终 Inf 不有限化。只修复已存储因子的联合一次舍入；不恢复此前 BF16/FTZ、上游 logit 梯度已丢失位，不跨越 sigmoid 与跨 token 参数 VJP 联合保留尚未存储的中间值，也不修复 score VJP、上游交叉池化、跨 micro-batch 累积或优化器边界。保持解析高阶连接，不保证极端 mixed/high-order AD、torch.func/vmap 或嵌套 level。普通反向增加风险筛选、有限性检查与候选索引，工作区限制仅指选中整数项，不等于全局显存上限或性能收益。目标 Windows/Python3.11/CUDA FP32/BF16、FTZ、整数散加/进位、实际候选比例/同步/显存吞吐、默认容量与长序列、真实工业数据学习、正常 EOS、TensorBoard、第三方 PLY、完整 P5 及未重跑全量 test_core/CLI 继续集中待验；EC-01 至 EC-242 历史有效待验及 P0–P5 原状态保留。
+
+### 历史 EC-242（保留）
 
 - 输入 Git `5af5f626522048895f9a97130feb9f1150b89ae4`，输入工程 v4.1.241；现行工程 v4.1.242。
 - 本轮接续 EC-241 明确保留的跨算子反向范围缺口。实际 Geometry EMA 门控 logit VJP 为 `sigma'(logit)*sum_c(g_c*(Z_c-A_c))`。旧版两个分支分别收缩再相减，随后才施加 Sigmoid 斜率，可能使有限源得到 Inf、NaN 或错误零值。扩展 `fp32_complementary_gate_fusion`，保留实际存储 Sigmoid/1-gate、原前向、直接分支 VJP 和 EC-241 局部 JVP；有限活跃风险 token 用原特征及上游梯度的两套有符号乘积联合归约，复用21-limb行矩与31/41-limb斜率银行一次 RN-even FP32 舍入。真实双组 Geometry EMA 在 CPU FP32/BF16 的门控 bias 梯度由 Inf/NaN 恢复为有限值，公共大通道抵消后由0恢复为[-.25,+.25]。最终21项直接相关 CPU 功能全部通过（新增2项、历史19项），正式结构、配置、参数、权重 schema 与依赖不变。

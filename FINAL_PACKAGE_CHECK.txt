@@ -1,24 +1,24 @@
-RGFormer v4.1.242 / EC-242 · Geometry EMA 互补分支通道收缩与 Sigmoid 门控反向联合恢复 · 本轮施工交付记录
+RGFormer v4.1.243 / EC-243 · Geometry EMA 门控仿射跨样本与 token 参数反向归约恢复 · 本轮施工交付记录
 
-输入包：127-bbfca6d7-fe31-42f7-a661-0f4c304c832e-RGFormer_Construction_241_v4.1.241.zip
-输入 SHA256：92c71f100724e454262308fa6b77abd929317339d516a4eb3a8845f80c7a6f6e
-输入 Git HEAD：5af5f626522048895f9a97130feb9f1150b89ae4
+输入包：128-86d53fb7-5098-4f45-8c09-ba99e0354a1a-RGFormer_Construction_242_v4.1.242.zip
+输入 SHA256：e2cebd2c3ff572fbdf1e34859341ec24b5bd5139483d98768958c4d8178db620
+输入 Git HEAD：1c1ad805449c043d5d8b7f879a1c57424208cc88
 
-本轮接续 EC-241 明确保留的跨算子反向范围缺口。实际 Geometry EMA 门控 logit VJP 为 `sigma'(logit)*sum_c(g_c*(Z_c-A_c))`。旧版两个分支分别收缩再相减，随后才施加 Sigmoid 斜率，可能使有限源得到 Inf、NaN 或错误零值。扩展 `fp32_complementary_gate_fusion`，保留实际存储 Sigmoid/1-gate、原前向、直接分支 VJP 和 EC-241 局部 JVP；有限活跃风险 token 用原特征及上游梯度的两套有符号乘积联合归约，复用21-limb行矩与31/41-limb斜率银行一次 RN-even FP32 舍入。真实双组 Geometry EMA 在 CPU FP32/BF16 的门控 bias 梯度由 Inf/NaN 恢复为有限值，公共大通道抵消后由0恢复为[-.25,+.25]。最终21项直接相关 CPU 功能全部通过（新增2项、历史19项），正式结构、配置、参数、权重 schema 与依赖不变。
+本轮接续 EC-242 明确保留的 gate_scale/gate_bias 参数归约边界。实际门控仿射 `logit=score*gate_scale+gate_bias` 的参数梯度是跨广播轴的 `sum(dlogit*score)` 与 `sum(dlogit)`；旧版逐乘积舍入、局部溢出与跨 token 抵消可使有限有效梯度变为 NaN 或零。新版在真实 `fp32_gate_affine` 入口接入解析参数 VJP，保留普通广播归约、原 primal/JVP、直接 score VJP，仅对有限风险参数行以存储源因子和21-limb有符号整数银行联合归约、一次 RN-even FP32 舍入。真实双组 Geometry EMA 的 FP32/CPU BF16 门控 scale 旧 [NaN,NaN]、bias 旧 [0,0] 均恢复为 [1,-1]，原输出与输入梯度保持。最终65项直接相关功能回归64通过、1目标 CUDA BF16 跳过（含新增2项通过）；正式结构、参数、配置、权重 schema 与依赖不变。
 
-- `rgformer/components.py`：复用 EC-241 的斜率整数乘积，抽取 `_gate_slope_product_digits`。新增 `_complementary_gate_logit_vjp` 及 `_complementary_gate_vjp_values`，先沿用原两独立 FP32 点积及稳定 Sigmoid VJP，再对风险行从实际存储 `g,Z,A,logit` 联合求 `sum(g*Z-g*A)`，不先生成 `Z-A` 或独立舍入的点积。21-limb 行矩单位为2**-298；斜率分别由两个/四个5-limb有界存储因子乘入，最后以2**-596/2**-894为单位一次 RN-even FP32 回写。真实非有限源不作为整数尾数解码。
-- `_ComplementaryGateVJP` 将真实融合前向与修复的解析 logit VJP 相连，原直接分支梯度为 `g*(1-gate)` 和 `g*gate`，只保存反向所需的源；普通非 dual 前向不保留旧组合反向图。EC-241 的原解析 tangent 及风险修复不变。选中反向数值沿用 `_SelectedGradientValues` 的原解析图连接。`rgformer/geometry_ema.py` 继续使用同一真实生产入口并更新注释。不新增 FP64 生产张量、参数、配置、持久状态或依赖。
-- `tests/observation_encoder.py`：新增两项功能专项，分别使用独立精确位参考与真实双组 Geometry EMA 反向；保留原 EC-241 测试和断言。
+- `rgformer/components.py`：新增 `_GateAffineVJP` 与 `_attach_gate_affine_vjp`，将原存储前向和 live JVP 接入参数反向；普通 `score` VJP 及 scale/bias 的原生广播归约顺序不变，包括 bias 引入额外广播维的场景；只保存需要的 score/scale 与 mask。
+- `_gate_affine_broadcast_vjp` 按各参数的真实广播轴筛选风险，拒绝真实非有限源与包含活跃无效项的行，保留无效 mask 的原调用语义，不把 mask 改作新的梯度门。`_gate_affine_broadcast_values` 按选中参数索引和广播轴坐标从原布局读取有限源，每块最多65536个乘积项、最多1024行；复用现有21-limb radix-2**30 银行（单位2**-298）、分块进位及共享 RN-even 舍入，不将整批转置展平为额外完整银行。`_SelectedGradientValues` 保持普通解析高阶图连接。
+- `rgformer/geometry_ema.py` 保留原生产入口及双组融合，注释明确跨 batch/token 参数归约保护；`tests/observation_encoder.py` 新增两项真实功能专项，涵盖独立 Fraction/位参考和真实模块/投影，不更改原断言。
 
-Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，OMP/MKL/OpenBLAS 线程2，CUDA 不可用。基线真实函数四个反例 VJP 为 [Inf,NaN,0,Inf]；修复后分别为约 [4.4393e24,1.6514e-19,-.25,8.5071e37]。两项新增实际功能专项首次同次运行全部通过（0.512秒）；最终同次直接相关回归21项（7.255秒），全部通过，0失败、0错误、0跳过，退出码0。独立 Fraction/RN-even FP32 位参考覆盖正负远尾、双点积相消、两个局部 Inf 到有限、真最终 Inf、正负次正规及半最小次正规中点、160/161表示切换、无效 mask 与真正非有限源、非连续布局、1025行和65539通道跨工作块、仅 logit/仅特征梯度、原 primal/直接分支 VJP、有限二阶 AD。实际合法零几何卷积深度双组 Geometry EMA 在共享和独立参数、CPU FP32/BF16、NaN padding/全空样本、真实输出投影和 gate_bias 参数反向中验证；原融合入口作为同模型反事实。EC-241 原 JVP、EC-240/239/238、GC/CGC 真实门控、共享加权归约与学习 Sigmoid、GRC 残差门及 EC-228 两板三步完整样本通过。解释器启动的无关 spreadsheet runtime warmup 警告及 Torch JIT 弃用警告未影响 unittest 退出码。
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，OMP/MKL/OpenBLAS=2，CUDA 不可用。实际输入 score=[2**80,1,2**80]、dlogit=[2**80,1,-2**80]，基线直接函数 scale=NaN、bias=0，修复后均为1。真实模块基线 FP32/BF16 同为 scale=[NaN,NaN]、bias=[0,0]；新版均为[1,-1]。首次两项专项通过（1.031s），改进候选工作区和零因子/额外广播后的16项 Geometry EMA 功能通过（2.868s）。最终 `tests.observation_encoder` 全模块及 `tests.set_supervision.TestRealSampleSupervision.test_checkpoint_forward_ad_real_sample` 同次运行65项，64通过、1跳过、0失败、0错误，退出码0（50.823s）。独立精确参考覆盖乘积低字、正负抵消、两个半最小次正规乘积、最大有限值/真 Inf、真实非有限源、无效活跃/全空、非连续双轴广播、标量、65539项跨工作块、独立参数梯度、bias 额外广播、先归约溢出再乘零、空尺寸、直接 score VJP、原 primal/JVP、有限高阶图。真实共享/独立双组、NaN padding、全空样本、CPU FP32/BF16 与实际输出投影通过；既有观测层级、GC/CGC、GRC、空间 Attention、checkpoint 和两板三步整网 forward/reverse AD 回归通过。宿主无关 spreadsheet warmup 警告与 Torch JIT 弃用警告不影响退出码。
 
-本轮自主限定 DESIGN §3.3、§8.3 的实际 FP32 Geometry EMA 互补融合 logit 局部 VJP。在有限、活跃且有效 token 上，选择原独立点积/差非有限、差相对点积峰值不超过2**-18、最终输出位处于首个正常 binade 以下或最大有限值以下64 ULP 至非有限的风险行；这些为工程候选，不是全域误差界。未选强方向、真实非有限源/无效 token 与直接分支 VJP 保持原语义，真实最终 Inf 不有限化。|logit|<=160 复用存储平方根斜率因子两次，远尾复用四分之一指数因子四次，仅保证选中已存储有限因子的联合一次舍入，不保证超越函数全域正确舍入。不跨后续 gate_scale/gate_bias 的参数归约、上游 score/softmax/特征网络或下游投影反向继续扩大范围；不恢复 BF16/FTZ 或上游已丢失位。EC-241 的 live analytic tangent 保留，普通有限二阶 AD 已核对，不承诺极端 mixed/high-order AD、torch.func/vmap、嵌套 level 或整网全域正确舍入。普通非 dual 前向使用紧凑反向上下文而非保留旧加权融合反向图；实际 logit 反向增加风险筛选、索引/同步、候选分支的负值因子及有界整数工作区（最多1024行、每块最多65536项），不等于全局显存上限，不宣称加速。目标 Windows/Python3.11/CUDA FP32/BF16、FTZ、指数设备差异、整数散加/进位、真实候选比例和默认容量/长序列资源、真实工业数据学习、正常 EOS、真实 TensorBoard、第三方 PLY、完整 P5 和未重跑全量 test_core/CLI/监督模块继续统一待验。EC-01 至 EC-241 的全部有效历史待验及 P0–P5 原状态保留，不要求用户逐轮分散验证。
+本轮自主限定 DESIGN §3.3、§8.3 中实际已存储 FP32 score/dlogit 的门控仿射参数 VJP，不重新计算上游局部 logit VJP。有限风险候选基于绝对乘积和非有限、最终近抵消2**-18、首个正常 binade 以下与最大有限值以下64 ULP至非有限，以及有限源局部归约非有限；不构成全域误差界。正常未选项及无效活跃行保留原算术，真实非有限因子不解码，真最终 Inf 不有限化。只修复已存储因子的联合一次舍入；不恢复此前 BF16/FTZ、上游 logit 梯度已丢失位，不跨越 sigmoid 与跨 token 参数 VJP 联合保留尚未存储的中间值，也不修复 score VJP、上游交叉池化、跨 micro-batch 累积或优化器边界。保持解析高阶连接，不保证极端 mixed/high-order AD、torch.func/vmap 或嵌套 level。普通反向增加风险筛选、有限性检查与候选索引，工作区限制仅指选中整数项，不等于全局显存上限或性能收益。目标 Windows/Python3.11/CUDA FP32/BF16、FTZ、整数散加/进位、实际候选比例/同步/显存吞吐、默认容量与长序列、真实工业数据学习、正常 EOS、TensorBoard、第三方 PLY、完整 P5 及未重跑全量 test_core/CLI 继续集中待验；EC-01 至 EC-242 历史有效待验及 P0–P5 原状态保留。
 
 最终统一验证入口：
 
-- `tests.observation_encoder.TestGeometryEMA.test_complementary_gate_vjp_exact_selected_rows`
-- `tests.observation_encoder.TestGeometryEMA.test_complementary_gate_vjp_real_geometry_ema`
+- `tests.observation_encoder.TestGeometryEMA.test_gate_affine_broadcast_vjp_selected_values`
+- `tests.observation_encoder.TestGeometryEMA.test_gate_affine_broadcast_vjp_real_geometry_ema`
 
-最终目标设备重点核对实际存储位、正负次正规/FTZ、指数因子、局部超范围点积与真实最终有限/Inf、两分支相消、上游梯度与原直接分支 VJP、共享/独立组及真实 BF16 投影反向。单独观察 gate 参数跨 token 归约、上游交叉池化及后续训练链路的舍入。实测实际候选比例、整数工作区、设备同步及默认容量/长序列显存吞吐，不通过修改正式配置规避问题。CPU 证据不能替代目标硬件和真实学习验收。
+目标设备重点核对存储次正规与 FTZ、双广播轴及标量、正负抵消、乘积局部溢出后的有限梯度、真最终 Inf、无效/非有限源、真实共享/独立组的 BF16 参数与直接输入 VJP；记录实际风险候选、整数工作区、同步和默认容量/长序列显存与吞吐。CPU 证据不替代目标设备和真实学习验收。
 
-交付：保留原完整工作树、样例、正式配置/规范和本地 Git 历史，追加一个 EC-242 提交。SHA256SUMS.txt 记录除自身外的全部跟踪工作树文件；无远程推送。原 PACKAGE_CHECK.txt 为初始历史静态核验记录，不作为本轮实测结果。
+交付：保留原完整工作树、样例、正式配置/规范及输入包已有本地 Git 历史，追加一个 EC-243 提交。SHA256SUMS.txt 记录除自身外的全部跟踪工作树文件；无远程推送。原 PACKAGE_CHECK.txt 为历史静态核验记录，不作为本轮实测结果。
