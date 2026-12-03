@@ -1731,9 +1731,12 @@ class TestSampling(unittest.TestCase):
                                         expected.points.view(torch.int32)))
             self.assertTrue(torch.equal(actual.mask, expected.mask))
 
-            # All duplicates qualify for the near set: the candidate
-            # budget rejects, and the full run population is restored.
-            dense = centers.repeat_interleave(31, dim=0)
+            # Both distinct equidistant coordinates qualify, and even
+            # after one duplicate family is removed the budget rejects.
+            # Restore the original complete selected run population.
+            twins = torch.stack((centers - torch.tensor([.125, 0., 0.])/res,
+                                 centers + torch.tensor([.125, 0., 0.])/res), dim=1)
+            dense = twins[:, torch.arange(31) % 2].reshape(-1, 3)
             dense = dense[torch.randperm(len(dense), generator=g)]
             for points, threshold, expand_count, near_count in (
                     (dense, 1, 1, 1),
@@ -1784,6 +1787,105 @@ class TestSampling(unittest.TestCase):
                               side_effect=AssertionError("unexpected partial fallback")):
                 with self.assertRaisesRegex(data.DataError, "non-finite distance"):
                     data._cpu_select_sparse_over_capacity(xyz, grid, rank, cap, 32, seed)
+
+    def test_cpu_duplicate_near_recovery_preserves_competitors(self):
+        # The first admitted coordinate in cell 0 has the smaller
+        # rounded distance, but the other coordinate is truly nearer.
+        # Its copies dominate the admission budget across blocks.
+        pair = torch.tensor([[.026985999196767807, .015474237501621246,
+                              .03189665824174881],
+                             [.026986001059412956, .015474236570298672,
+                              .03189665824174881]])
+        center = torch.full((3,), 1/32)
+        self.assertEqual(int((pair-center).square().sum(-1).argmin()), 1)
+        self.assertEqual(int((pair.double()-center.double()).square().sum(-1).argmin()), 0)
+        # Cell 1: zero signs are numerical ties, not distinct geometry.
+        # Cell 2: a late competitor has the same physical distance but
+        # must win by XYZ order rather than by the first source index.
+        xyz = torch.cat((
+            pair[1:].repeat(40, 1),
+            torch.tensor([[.0625, 0., 0.], [.0625, -0., 0.]]).repeat(20, 1),
+            torch.tensor([[.15625+.0078125, .03125, .03125]]).repeat(40, 1),
+            pair[:1].repeat(2, 1),
+            torch.tensor([[.15625-.0078125, .03125, .03125]]),
+        ))
+        grid = data._sampling_grid(xyz, 32)
+        rank = data._cpu_grid_rank(grid)
+        ranks = rank.unique(sorted=True)
+        lengths = torch.bincount(rank)
+        source = torch.arange(len(xyz))
+        # Test source-order replay as well as sparse rank-order replay.
+        for order in (source, torch.argsort(rank, stable=True)):
+            with self.subTest(rank_ordered=not torch.equal(order, source)), \
+                 patch.object(data, "_CPU_SELECTED_NEAR_MIN_POINTS", 1), \
+                 patch.object(data, "_CPU_SELECTED_NEAR_BLOCK_POINTS", 7):
+                candidates, counts = data._cpu_selected_near_candidates(
+                    xyz, grid, rank, order, ranks, 32)
+                expected = order[torch.isin(order, torch.tensor([0, 40, 80, 120, 121, 122]))]
+                self.assertTrue(torch.equal(candidates, expected))
+                self.assertEqual(counts.tolist(), [3, 1, 2])
+                actual = data._cpu_finish_near_candidates(
+                    xyz, grid, rank, candidates, counts, ranks, 32)
+                full = data._cpu_sort_selected_representatives(
+                    xyz, grid, rank, order, lengths, 32)
+                self.assertEqual(actual.tolist(), [120, 40, 122])
+                self.assertTrue(torch.equal(actual, full))
+                self.assertFalse(bool(torch.signbit(xyz[actual[1], 1])))
+
+    def test_cpu_duplicate_near_recovery_streaming_default_capacity(self):
+        # Exercise the actual production thresholds in both occupancy
+        # paths. 40,000 occupied grids, 40 records each. One later
+        # equidistant contender per grid plus many identical coordinates.
+        # Every selected run overflows the ordinary admission budget.
+        cap, seed = 8192, 28002
+        for res, sparse in ((64, False), (4096, True)):
+            with self.subTest(sparse=sparse):
+                ids = torch.arange(40000)
+                if sparse:
+                    keys = torch.stack((ids // 200 - 100,
+                                        (ids % 200)*19 - 1900,
+                                        (ids*43 % 4000) - 2000), dim=-1)
+                else:
+                    keys = torch.stack((ids // 1600 - 12,
+                                        (ids // 40) % 40 - 20,
+                                        ids % 40 - 20), dim=-1)
+                centers = (keys.float() + .5) * 2 / res
+                shift = torch.tensor([.125, 0., 0.]) / res
+                cloud = (centers + shift).repeat_interleave(40, dim=0)
+                # Preserve the first repeated family's earliest source;
+                # introduce the lexicographically smaller competitor at
+                # the end of every second run, and scramble whole runs
+                # (not within-run source ties) independently of sampling.
+                cloud[39::80] = centers[::2] - shift
+                gen = torch.Generator().manual_seed(28001)
+                perm = torch.randperm(len(centers), generator=gen)
+                cloud = cloud.view(-1, 40, 3)[perm].reshape(-1, 3)
+                rank = data._cpu_grid_rank(data._sampling_grid(cloud, res))
+                self.assertEqual(int(rank.max()) >= data._CPU_GRID_OCCUPANCY_MAX_CELLS,
+                                 sparse)
+                state = torch.get_rng_state().clone()
+                with patch.object(data, "_CPU_SELECTED_NEAR_MIN_POINTS", 10**9):
+                    expected = data.spatial_sample(cloud, cap, res, seed)
+                with patch.object(data, "_cpu_expand_selected_runs",
+                                  side_effect=AssertionError("unexpected sparse full bank")), \
+                     patch.object(data, "_cpu_materialize_selected_blocks",
+                                  side_effect=AssertionError("unexpected dense full bank")), \
+                     patch.object(data, "_cpu_finish_near_candidates",
+                                  wraps=data._cpu_finish_near_candidates) as finish:
+                    actual = data.spatial_sample(cloud, cap, res, seed)
+                finish.assert_called_once()
+                candidates, counts = finish.call_args.args[3:5]
+                self.assertEqual(len(counts), cap)
+                self.assertGreater(int((counts == 2).sum()), 0)
+                self.assertGreater(int((counts == 1).sum()), 0)
+                self.assertLessEqual(len(candidates), 2 * cap)
+                self.assertTrue(torch.equal(actual.indices, expected.indices))
+                self.assertTrue(torch.equal(actual.points.view(torch.int32),
+                                            expected.points.view(torch.int32)))
+                self.assertTrue(torch.equal(actual.mask, expected.mask))
+                self.assertTrue(torch.equal(actual.points.view(torch.int32),
+                                            cloud[actual.indices].view(torch.int32)))
+                self.assertTrue(torch.equal(state, torch.get_rng_state()))
 
     def test_cpu_selected_near_candidates_complete_global_band(self):
         # The FP32 rounded minimum is the wrong point for this pair.
@@ -1880,8 +1982,12 @@ class TestSampling(unittest.TestCase):
                     self.assertTrue(torch.equal(actual.points.view(torch.int32),
                                                 expected.points.view(torch.int32)))
                     self.assertTrue(torch.equal(actual.mask, expected.mask))
-                    # No candidate reduction for a dense admission set.
-                    duplicates = centers.repeat_interleave(27, dim=0)
+                    # Two distinct equidistant coordinates per cell,
+                    # both with many copies: suppressing one coordinate
+                    # still cannot fit the original admission budget.
+                    pair = torch.stack((centers - torch.tensor([.125, 0., 0.])/res,
+                                        centers + torch.tensor([.125, 0., 0.])/res), dim=1)
+                    duplicates = pair[:, torch.arange(27) % 2].reshape(-1, 3)
                     with patch.object(data, "_stable_ranked_point_order",
                                       wraps=data._stable_ranked_point_order) as sorter:
                         full = data.spatial_sample(duplicates, cap, res, seed)
@@ -2116,9 +2222,12 @@ class TestSampling(unittest.TestCase):
                                         expected.points.view(torch.int32)))
             self.assertTrue(torch.equal(actual.mask, expected.mask))
 
-            # Every duplicate is admitted: reject the budget and replay
-            # the original full selected population, not a truncated prefix.
-            dense = centers.repeat_interleave(27, dim=0)
+            # Two distinct equidistant coordinates, with enough copies
+            # of each to exceed the budget even after duplicate recovery.
+            # Replay the full selected population, not a truncated prefix.
+            twins = torch.stack((centers - torch.tensor([.125, 0., 0.])/res,
+                                 centers + torch.tensor([.125, 0., 0.])/res), dim=1)
+            dense = twins[:, torch.arange(27) % 2].reshape(-1, 3)
             dense = dense[torch.randperm(len(dense), generator=torch.Generator().manual_seed(27802))]
             with patch.object(data, "_CPU_DENSE_SELECTED_SCAN_MIN_POINTS", 10**9):
                 expected = data.spatial_sample(dense, cap, res, seed)
@@ -2168,9 +2277,12 @@ class TestSampling(unittest.TestCase):
              patch.object(data, "_CPU_SELECTED_NEAR_BLOCK_POINTS", 5):
             def blocks():
                 return data._cpu_dense_selected_blocks(rank.numpy(), keep)
-            # All selected points are duplicates, so the budget rejects.
-            self.assertIsNone(data._cpu_selected_near_from_blocks(
-                xyz, grid, rank, blocks, 31, ranks, 32))
+            # All selected points are duplicates: recovery keeps the
+            # earliest selected source, ignoring the nonselected overflow.
+            candidates, counts = data._cpu_selected_near_from_blocks(
+                xyz, grid, rank, blocks, 31, ranks, 32)
+            self.assertEqual(candidates.tolist(), [0])
+            self.assertEqual(counts.tolist(), [1])
             xyz[-1, 0] = torch.finfo(torch.float32).max
             with self.assertRaisesRegex(data.DataError, "non-finite distance"):
                 data._cpu_selected_near_from_blocks(

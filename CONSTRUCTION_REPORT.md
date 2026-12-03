@@ -1,4 +1,33 @@
-# RGFormer 施工证据 · v4.1.279 / EC-279
+# RGFormer 施工证据 · v4.1.280 / EC-280
+
+## EC-280：大规模 CPU 空间均衡采样的重复近点有界准入恢复
+
+- 输入：v4.1.279 / `20b504beecb0f108947bb961979c6ddca1c8486a`，ZIP SHA256 `5739eca966c1a57a6c41b60f4b390ea907138e8f2de3e7e55165f13ddddc7034`。
+- 输出：v4.1.280 / EC-280；下一次有效施工为 EC-281。
+- 生产文件：`rgformer/data.py`；功能回归：`tests/foundation_data.py`。
+
+### 生产问题与修复
+
+依据 DESIGN §2.3、§8.2，接续 EC-275–279，解决大量完全重复近点导致原候选预算耗尽、恢复完整源 bank 并进行全量稳定排序的问题。`rgformer/data.py` 在共享 `_cpu_selected_near_from_blocks` 中保留原完整第一遍有限距离检查、每格全局 FP32 最小值及保守近候选准入带。普通准入成功时仍保留全部原候选；仅当原四分之一预算溢出时释放未完成的候选 bank，额外重放完整选中源块，每格以 int64 保存最早入带源索引，根据各生产者组内源序单调的契约稳定保留该记录，使用原数值 XYZ 相等规则（包括正负零）去掉它的后续同坐标副本。所有不同坐标、其它坐标的重复记录及其稳定源序均保留；不是按距离相等去重，也不作近似坐标合并。同坐标副本不改变原全局精化尺度、两字距离键或稳定首个源身份；候选重新满足原预算时走 EC-276 唯一代表/竞争组路径，无需完整选中源 bank。若仍过密，保持原完整恢复与排序；有限距离异常在任何候选预算决定前检查。密集源重放、稀疏 run 重放及紧凑源 bank 入口共用实现。保持原完整随机网格总体、局部 randperm、真实源索引、不同坐标精化、随机补点、mask/padding、CUDA 路径、正式配置、模型结构与容量、训练公式、依赖、数据和权重 schema 不变。
+
+### 实际功能验证
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5，CUDA 不可用。新增2项实际功能测试，更新既有过密回退 fixture（使用不同的等距坐标族，压缩后仍过密）及晚发非有限隔离测试；直接相关7项全部通过（0.834s）。`python -m unittest -v tests.foundation_data` 实际64项全部通过（23.719s，0失败/错误/跳过，退出码0，OMP/MKL/OpenBLAS=2）。直接功能覆盖跨块源序、首个近点并非精化赢家、FP32 近距反序、不同坐标真等距、正负零、重复身份、密集与宽 int64 稀疏 rank、同种子 RNG 隔离、候选过密完整回退、未选中异常隔离和选中晚发非有限。两种实际160万点人工扫描（40000格×40条，resolution=64/4096，默认输出容量8192，每格一个重复坐标族、隔格含一个后段等距竞争者，seed=28001/28002）各选中327680条完整记录。与禁用准入的保留全排序生产路径比较 indices/points 位模式/mask 完全一致；新准入实际最多保留16384条候选（每格1或2条），且不调用完整密集/稀疏源 bank 构造函数。这是人工语料的实际代码工作集上界，不是实测峰值 RSS 或速度收益。宿主无关 spreadsheet runtime startup/warmup 警告不影响实际 unittest 退出0，工程不依赖该运行时。
+
+### 已知边界与集中验证
+
+本轮自主选择仅在原候选预算溢出时追加一次可中止的源块重放、每格只消除最早入带坐标的一族重复记录；继续使用原262144条启用阈值、65536条块和四分之一候选预算，均为内部资源策略而非模型或数据容量限制。若最早坐标稀有、其它重复族密集或不同坐标真实竞争过多，额外重放可能仍失败并增加开销；没有按哈希全局去重，也不声称普遍加速、整个采样器固定内存或全域正确舍入。完整 XYZ/grid/rank、稀疏 rank 排列、占用元数据、每格首源索引、候选及必要后续工作区仍存在。目标 Windows/Python3.11/PyTorch/NumPy、CPU FTZ/次正规数、真实重复族及近候选分布、重放/回退成本、峰值 RSS、多 worker 冷热缓存、供数吞吐、默认容量与端到端 P5 统一待验。未重跑全量 test_core、真实整网 CLI/训练、CUDA/BF16、TensorBoard、第三方 PLY 或真实数据 P5；EC-01 至 EC-279 全部原有效待验及历史证据保留。
+
+- `tests.foundation_data.TestSampling.test_cpu_duplicate_near_recovery_preserves_competitors`
+- `tests.foundation_data.TestSampling.test_cpu_duplicate_near_recovery_streaming_default_capacity`
+- `tests.foundation_data.TestSampling.test_cpu_selected_near_sampling_dense_sparse_and_fallback`
+- `tests.foundation_data.TestSampling.test_cpu_sparse_streamed_admission_and_full_sort_fallback`
+- `tests.foundation_data.TestSampling.test_cpu_sparse_streamed_admission_late_nonfinite`
+- `tests.foundation_data.TestSampling.test_cpu_dense_streamed_admission_and_full_sort_fallback`
+- `tests.foundation_data.TestSampling.test_cpu_dense_streamed_admission_late_nonfinite`
+- `python -m unittest -v tests.foundation_data`
+
+目标设备集中比较原全排序与重复近点恢复的源身份、不同坐标竞争及两字精化、正负零/次正规、完整有限性、真实重复族分布和重放/回退成本；记录峰值 RSS、多 worker 供数和端到端 P5。无需用户本轮分散验证。
 
 ## EC-279：大规模 CPU 稀疏占用网格的流式完整点段准入
 

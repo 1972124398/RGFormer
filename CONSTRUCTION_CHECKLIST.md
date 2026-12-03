@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.279 / EC-279。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-278 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.280 / EC-280。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-279 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
 
 ## P0 · 数据与基础接口
 
@@ -1020,4 +1020,19 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项实�
 - `tests.foundation_data.TestSampling.test_cpu_sparse_run_expansion_default_capacity`
 - `tests.foundation_data.TestSampling.test_cpu_sparse_streamed_admission_and_full_sort_fallback`
 - `tests.foundation_data.TestSampling.test_cpu_sparse_streamed_admission_late_nonfinite`
+- `python -m unittest -v tests.foundation_data`
+
+## EC-280 · 大规模 CPU 空间均衡采样的重复近点有界准入恢复
+
+- [x] 原近候选预算溢出后的有界重放与每格首个近点的稳定同坐标副本消除；保留真正竞争者、全局有限检查、原补偿距离、随机总体、源身份及完整回退。
+- [x] 新增2项真实功能测试，直接相关7项与数据模块64项实际全部通过；两种160万点、默认容量8192人工扫描与原完整排序输出位级一致，恢复准入不构造完整源 bank。
+- [ ] 目标 Windows/Python3.11/PyTorch/NumPy、FTZ、真实重复族分布、重放/回退成本、峰值 RSS、多 worker 供数及 P5 集中待验，原有效待验保留。
+
+- `tests.foundation_data.TestSampling.test_cpu_duplicate_near_recovery_preserves_competitors`
+- `tests.foundation_data.TestSampling.test_cpu_duplicate_near_recovery_streaming_default_capacity`
+- `tests.foundation_data.TestSampling.test_cpu_selected_near_sampling_dense_sparse_and_fallback`
+- `tests.foundation_data.TestSampling.test_cpu_sparse_streamed_admission_and_full_sort_fallback`
+- `tests.foundation_data.TestSampling.test_cpu_sparse_streamed_admission_late_nonfinite`
+- `tests.foundation_data.TestSampling.test_cpu_dense_streamed_admission_and_full_sort_fallback`
+- `tests.foundation_data.TestSampling.test_cpu_dense_streamed_admission_late_nonfinite`
 - `python -m unittest -v tests.foundation_data`

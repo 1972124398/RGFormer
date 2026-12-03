@@ -438,8 +438,8 @@ _CPU_SPARSE_OCCUPANCY_MIN_POINTS = 262144
 
 # For a large over-capacity draw, only the nearest-center admission band
 # can influence its representative. The unselected records never enter a
-# random-fill population on this branch. Bound both scans and keep the
-# existing full-sort path when admission is dense.
+# random-fill population on this branch. Bound every scan and keep the
+# existing full-sort path when even duplicate-compressed admission is dense.
 _CPU_SELECTED_NEAR_MIN_POINTS = 262144
 _CPU_SELECTED_NEAR_BLOCK_POINTS = 65536
 
@@ -450,10 +450,12 @@ def _cpu_selected_near_candidates(xyz, grid, rank, positions, selected_ranks,
 
     All records of every selected grid participate in the first (minimum)
     pass. The second pass uses exactly the shared FP32 admission band.
-    A removed record is strictly outside that band, so cannot be the
-    rounded minimum or enter the original compensated comparison.
-    Retain *all* admitted duplicates until the stable XYZ sort: only then
-    may the original representative kernel resolve source-order ties.
+    A record outside that band cannot be the rounded minimum or enter
+    the original compensated comparison.
+    Keep the original near subsequence whenever it fits. On budget
+    overflow the shared recovery may discard only later copies of one
+    proven identical near coordinate per grid, preserving its earliest
+    source identity and every other contender.
     """
     total = positions.numel()
     block = _CPU_SELECTED_NEAR_BLOCK_POINTS
@@ -473,8 +475,9 @@ def _cpu_selected_near_from_blocks(xyz, grid, rank, source_blocks, total,
     Each traversal must yield exactly the same selected records in stable
     within-rank source order. The producer can be a compact index bank,
     a bounded scan over dense occupancy, or replayed sparse rank runs.
-    Only admitted indices survive the second traversal, unless the
-    admission budget requests a full sort.
+    The second traversal retains the original near subsequence when
+    affordable. On overflow, replay with stable duplicate compression;
+    if that still exceeds the same budget, request a full sort.
     """
     count = selected_ranks.numel()
     # A dense admission set would pay twice for little sorting reduction.
@@ -509,19 +512,57 @@ def _cpu_selected_near_from_blocks(xyz, grid, rank, source_blocks, total,
         minima.scatter_reduce_(0, group, distance, reduce="amin", include_self=True)
     cutoff = _grid_distance_cutoff(minima)
 
-    admitted = []
-    lengths = torch.zeros(count, dtype=torch.long, device=xyz.device)
-    used = 0
-    for source in source_blocks():
-        source, group, distance = values(source)
-        near = distance <= cutoff[group]
-        kept = source[near]
-        used += kept.numel()
-        if used > budget:
-            return None
-        admitted.append(kept)
-        lengths.scatter_add_(0, group[near], torch.ones_like(kept))
-    return torch.cat(admitted), lengths
+    def collect(*, collapse_duplicates):
+        admitted = []
+        lengths = torch.zeros(count, dtype=torch.long, device=xyz.device)
+        # Recovery only: one source index per selected grid, not a
+        # point-sized hash table or an approximation of XYZ identity.
+        first = (torch.full_like(lengths, xyz.shape[0])
+                 if collapse_duplicates else None)
+        used = 0
+        for source in source_blocks():
+            source, group, distance = values(source)
+            near = distance <= cutoff[group]
+            kept = source[near]
+            member = group[near]
+            if not kept.numel():
+                continue
+            if first is not None:
+                # The producers guarantee increasing source position
+                # within each rank, even across block/run boundaries.
+                # Hence a grid's first admitted index, once discovered,
+                # cannot change during this replay.
+                first.scatter_reduce_(
+                    0, member, kept, reduce="amin", include_self=True)
+                reference = first[member]
+                # Exactly the original numeric XYZ equality (including
+                # signed zero). Distinct coordinates must remain, even
+                # when their rounded or compensated distances tie.
+                retain = ((kept == reference) |
+                          (xyz[kept] != xyz[reference]).any(dim=-1))
+                kept = kept[retain]
+                member = member[retain]
+                if not kept.numel():
+                    continue
+            used += kept.numel()
+            if used > budget:
+                return None
+            admitted.append(kept)
+            lengths.scatter_add_(0, member, torch.ones_like(kept))
+        return torch.cat(admitted), lengths
+
+    admitted = collect(collapse_duplicates=False)
+    if admitted is not None:
+        return admitted
+    # The first collect has returned and released its partial candidate
+    # bank. Reuse the complete global minima/cutoffs (all selected
+    # distances already checked); do not resolve independent block
+    # winners. Removing only later copies of the earliest near XYZ
+    # preserves the original duplicate suppression, common refinement
+    # scale and stable tie order. Other duplicate coordinates are left
+    # untouched. If their population remains too dense, the caller
+    # restores every original source record via its existing fallback.
+    return collect(collapse_duplicates=True)
 
 
 def _cpu_sort_selected_representatives(xyz, grid, rank, positions, lengths,
@@ -559,8 +600,9 @@ def _cpu_finish_near_candidates(xyz, grid, rank, positions, lengths,
     entire run, not about a local block or the first rounded minimum.
 
     Grid keys are exact int64 ranks, and the output slots remain in the
-    original selected-rank order. Preserve every record (including
-    duplicates) and within-rank source order for competing groups.
+    original selected-rank order. Preserve the supplied candidates
+    and within-rank source order for competing groups. The recovery
+    admission may already have suppressed provably redundant copies.
     """
     multiple = lengths > 1
     singleton_count = lengths.numel() - int(multiple.sum())
@@ -597,7 +639,8 @@ def _cpu_selected_grid_representatives(xyz, grid, rank, positions, lengths,
     have the ranks in source order). `lengths` corresponds to increasing
     `selected_ranks`. All selected runs are complete on entry. When the
     bounded admission pass succeeds, the remaining stable subsequence
-    contains every potential representative; otherwise sort all records.
+    contains every potential representative (earliest source among
+    identical coordinates); otherwise sort all records.
     """
     if positions.numel() == lengths.numel():
         return positions[torch.argsort(rank[positions], stable=True)]
