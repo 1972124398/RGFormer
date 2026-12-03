@@ -496,6 +496,52 @@ def _cpu_select_over_capacity(xyz, grid, rank, capacity, grid_resolution, seed):
         xyz[positions], centers, groups, capacity)]
 
 
+# Grid preparation for large CPU scans. The final signed-int64 grid is
+# still one key per record; floating-point grid arithmetic and validation
+# need not retain a scan-sized temporary. A mask-less raw scan also has
+# an implicit identity source map, not a second bank of source indices.
+_CPU_GRID_BUILD_MIN_POINTS = 262144
+_CPU_GRID_BUILD_BLOCK_POINTS = 65536
+
+
+def _sampling_grid(xyz, grid_resolution):
+    """Compute the original FP32 floor(x * resolution / 2) grid.
+
+    Large CPU scans retain only the integer destination plus bounded
+    floating-point work. Preserve the original validation precedence:
+    any nonfinite coordinate/key wins over a finite out-of-int64 key,
+    even when the latter occurs in an earlier block. Never convert an
+    invalid key or expose partially constructed keys to sampling.
+    """
+    if (xyz.device.type != "cpu"
+            or xyz.shape[0] < _CPU_GRID_BUILD_MIN_POINTS):
+        grid_fp = torch.floor(xyz * grid_resolution / 2)
+        if not bool(torch.isfinite(xyz).all() & torch.isfinite(grid_fp).all()):
+            raise DataError("non-finite sampling coordinates or grid keys")
+        if bool(((grid_fp < -(2.0 ** 63)) | (grid_fp >= 2.0 ** 63)).any()):
+            raise DataError("sampling grid key exceeds signed int64 range")
+        return grid_fp.to(torch.int64)
+
+    grid = torch.empty(xyz.shape, device=xyz.device, dtype=torch.int64)
+    outside = False
+    for start in range(0, xyz.shape[0], _CPU_GRID_BUILD_BLOCK_POINTS):
+        stop = min(start + _CPU_GRID_BUILD_BLOCK_POINTS, xyz.shape[0])
+        part = xyz[start:stop]
+        grid_fp = torch.floor(part * grid_resolution / 2)
+        if not bool(torch.isfinite(part).all() & torch.isfinite(grid_fp).all()):
+            raise DataError("non-finite sampling coordinates or grid keys")
+        if not outside:
+            outside = bool(((grid_fp < -(2.0 ** 63)) |
+                            (grid_fp >= 2.0 ** 63)).any())
+            if not outside:
+                # Valid FP32 integral keys convert exactly to int64.
+                # copy_ casts directly into the final destination.
+                grid[start:stop].copy_(grid_fp)
+    if outside:
+        raise DataError("sampling grid key exceeds signed int64 range")
+    return grid
+
+
 @torch.no_grad()
 def spatial_sample(points: torch.Tensor, capacity: int, grid_resolution: int,
                    seed: int, mask: torch.Tensor | None = None) -> SpaceSample:
@@ -509,26 +555,26 @@ def spatial_sample(points: torch.Tensor, capacity: int, grid_resolution: int,
     _integer(seed, "sampling seed", maximum=MAX_SEED)
     if points.ndim != 2 or points.shape[1] != 3:
         raise DataError("spatial_sample expects [M,3] points")
-    if mask is None:
+    implicit_source = (mask is None and points.device.type == "cpu"
+                       and points.shape[0] >= _CPU_GRID_BUILD_MIN_POINTS)
+    if mask is None and not implicit_source:
         mask = torch.ones(points.shape[0], device=points.device, dtype=torch.bool)
-    if mask.shape != (points.shape[0],) or mask.dtype != torch.bool or mask.device != points.device:
+    if mask is not None and (mask.shape != (points.shape[0],)
+                             or mask.dtype != torch.bool or mask.device != points.device):
         raise DataError("invalid sampling mask")
     with torch.autocast(device_type=points.device.type, enabled=False):
         points = points.float()
         device = points.device
-        ids = torch.nonzero(mask, as_tuple=False).flatten()
+        # A large mask-less scan is already in ascending source order.
+        # Do not allocate a full true mask, arange-equivalent nonzero
+        # result or an advanced-indexing XYZ copy. Nonstandard views
+        # retain the contiguous, resolved numeric layout of the old gather.
+        ids = None if implicit_source else torch.nonzero(mask, as_tuple=False).flatten()
         chosen = ids
-        n = ids.numel()
+        n = points.shape[0] if implicit_source else ids.numel()
         if n:
-            xyz = points[ids]
-            # Guard the integer conversion before it can silently wrap. Do not
-            # clamp, discard or renormalize an otherwise valid record.
-            grid_fp = torch.floor(xyz * grid_resolution / 2)
-            if not bool(torch.isfinite(xyz).all() & torch.isfinite(grid_fp).all()):
-                raise DataError("non-finite sampling coordinates or grid keys")
-            if bool(((grid_fp < -(2.0 ** 63)) | (grid_fp >= 2.0 ** 63)).any()):
-                raise DataError("sampling grid key exceeds signed int64 range")
-            grid = grid_fp.to(torch.int64)
+            xyz = points.resolve_neg().contiguous() if implicit_source else points[ids]
+            grid = _sampling_grid(xyz, grid_resolution)
             packed_rank = None
             local_selection = None
             if (device.type == "cpu" and n > capacity
@@ -538,11 +584,11 @@ def spatial_sample(points: torch.Tensor, capacity: int, grid_resolution: int,
                     local_selection = _cpu_select_over_capacity(
                         xyz, grid, packed_rank, capacity, grid_resolution, seed)
             if local_selection is not None:
-                chosen = ids[local_selection]
+                local_chosen = local_selection
             else:
                 order = _stable_point_order(xyz, grid, packed_rank=packed_rank)
                 if n <= capacity:
-                    chosen = ids[order]
+                    local_chosen = order
                 else:
                     bounded_cpu = (device.type == "cpu" and
                                    n >= _CPU_REPRESENTATIVE_MIN_POINTS)
@@ -627,7 +673,8 @@ def spatial_sample(points: torch.Tensor, capacity: int, grid_resolution: int,
                                 take = torch.cat((representatives, extra))
                             else:
                                 take = representatives
-                    chosen = ids[order[take.sort().values]]
+                    local_chosen = order[take.sort().values]
+            chosen = local_chosen if implicit_source else ids[local_chosen]
         out = torch.zeros((capacity, 3), device=device, dtype=torch.float32)
         out_mask = torch.zeros(capacity, device=device, dtype=torch.bool)
         indices = torch.zeros(capacity, device=device, dtype=torch.long)

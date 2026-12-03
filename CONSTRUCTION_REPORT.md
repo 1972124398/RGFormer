@@ -1,4 +1,26 @@
-# RGFormer 施工证据 · v4.1.271 / EC-271
+# RGFormer 施工证据 · v4.1.272 / EC-272
+
+## EC-272：大规模 CPU 空间均衡采样的有界网格构建与隐式源索引
+
+- 输入：v4.1.271 / `e6f4bc6310071a25bdf6949a09d82bce544e0a79`，ZIP SHA256 `73a9616e020593c8411daba96b7b8941b91d8498fc3666b84500ab20e7963a7b`。
+- 输出：v4.1.272 / EC-272；下一次有效施工为 EC-273。
+- 生产文件：`rgformer/data.py`；功能回归：`tests/foundation_data.py`。
+
+### 生产问题与修复
+
+依据 DESIGN §2.1/§2.3、§8.2，接续 EC-270/271，解决原始大扫描进入采样时全真 mask、全长 nonzero 源索引、XYZ 高级索引副本及全长 FP32 网格临时缓冲的资源冗余。`rgformer/data.py` 对至少262144个有效 CPU 点，按65536点构建最终 int64 网格，保持原 FP32 multiply/divide/floor 顺序和 int64 有效范围，直接写入最终网格；任一块非有限坐标/网格键优先于先前块的有限越界错误，不转换非法键、不发布部分网格。对同阈值无显式 mask 的 CPU 原始扫描使用隐式源身份，连续 FP32 输入直接读取原存储，非连续/负视图保持原 gather 的连续数值布局；仅最终选择映射源索引，显式 mask 仍逐真实有效记录映射。保留原稳定排序、网格代表点、随机抽格/补点总体、独立 generator、真实源索引、重复点、padding 及小输入/CUDA 原计算。不修改模型结构、训练公式、配置、权重 schema、依赖或正式规范。
+
+### 实际功能证据
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5，CUDA 不可用。新增3项专项全部通过（0.269s）；`python -m unittest -v tests.foundation_data` 实际42项全部通过（19.818s，0失败/错误/跳过，退出码0，OMP/MKL/OpenBLAS=2）。覆盖 FP32 网格边界、正负零/次正规、非连续布局、int64 合法端点、跨块错误优先级、无 mask 存储身份、显式 mask、全部保留/padding、两类随机抽样、RNG 隔离及实际8192点默认输入容量。真实 EC-271 源码与 EC-272 独立单线程进程2000000点对照：峰值 RSS 497612→432540 KiB（约13.1%下降），单次采样1091.76→1006.97ms；合并 indices/points/mask 存储字节 SHA256 一致。单次人工算例不代表实机训练加速；宿主无关 spreadsheet startup 警告不影响 unittest 退出码。
+
+实际旧版从输入 Git 的 `rgformer/data.py` 原文独立加载；新版本直接导入正式模块。输入生成器 seed=27209，`(rand-.5)*.7`，第17条重复第0条，采样 seed=27210，capacity=8192，resolution=32，Torch/OMP/MKL/OpenBLAS 单线程。输入准备后进程 RSS 高水位旧/新322484/322748 KiB；Linux `resource.getrusage(RUSAGE_SELF).ru_maxrss` 实测采样后497612/432540 KiB。合并字节（indices、points、mask）SHA256 均为 `07ce055b5da698bf1f4ef25bf4750c20bb6ebe264318c62827e51ffe8e63f624`。峰值含 Python、PyTorch、输入和所有采样阶段，不是网格核独占内存；耗时为单次独立进程实测，未进行统计重复。
+
+### 边界与累计待验
+
+本轮自主选择262144点启用阈值和65536点构建块，均为内部资源策略而非数据/容量限制。显式 mask 仍需有效索引与紧凑 XYZ，非连续或特殊视图可能需要连续副本；整数网格、rank、排序、原始点、补点总体及其他必要状态仍随 N 增长，非全采样器固定内存。目标 Windows/Python3.11/PyTorch、CPU denormal/FTZ、实际点云分布/worker线程/冷热点缓存、多worker RSS、数据等待及端到端 P5 仍统一待验。未重跑全量 test_core、真实整网 CLI/训练、CUDA/BF16、真实 TensorBoard、第三方 PLY 或真实数据 P5；EC-01 至 EC-271 全部有效待验及历史证据保留。
+
+最终统一验证入口：`tests.foundation_data.TestSampling.test_cpu_bounded_grid_build_exact_keys_and_error_precedence`, `tests.foundation_data.TestSampling.test_cpu_grid_preparation_preserves_source_mapping_and_draws`, `tests.foundation_data.TestSampling.test_cpu_grid_preparation_default_large_scan`。
 
 ## EC-271：大规模 CPU 空间均衡采样的有界网格 run 代表点计算
 

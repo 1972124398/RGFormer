@@ -1229,6 +1229,109 @@ class TestSampling(unittest.TestCase):
         nearest = int((x.double() - 1/32).square().sum(-1).argmin())
         self.assertIn(nearest, actual.indices.tolist())
 
+    def test_cpu_bounded_grid_build_exact_keys_and_error_precedence(self):
+        # FP32 grid arithmetic must remain multiply, divide, floor in
+        # that order. Test boundaries, signed zero and subnormal values,
+        # noncontiguous rows, and finite signed-int64 extremes.
+        g = torch.Generator().manual_seed(27201)
+        values = (torch.rand((3, 101), generator=g) - .5).T
+        values[0] = torch.tensor([-0., 0., torch.finfo(torch.float32).tiny])
+        values[1] = torch.tensor([-2.**63, 2.**62, -2.**62])
+        values[2] = torch.tensor([torch.nextafter(torch.tensor(2.**63),
+                                                torch.tensor(0.)).item(), .5, -.5])
+        before = values.clone()
+        with patch.object(data, "_CPU_GRID_BUILD_MIN_POINTS", 1), \
+             patch.object(data, "_CPU_GRID_BUILD_BLOCK_POINTS", 7):
+            for resolution in (1, 2):
+                expected = torch.floor(values * resolution / 2).to(torch.int64)
+                actual = data._sampling_grid(values, resolution)
+                self.assertTrue(torch.equal(actual, expected))
+            # Finite range error in the first block; nonfinite error
+            # in a later block must retain precedence over it.
+            bad = torch.zeros((23, 3))
+            bad[0, 0] = 2.**63
+            with self.assertRaisesRegex(data.DataError, "exceeds signed int64 range"):
+                data.spatial_sample(bad, 4, 2, 27202)
+            bad[-1, 1] = float("nan")
+            with self.assertRaisesRegex(data.DataError, "non-finite sampling"):
+                data.spatial_sample(bad, 4, 2, 27202)
+            bad[-1, 1] = torch.finfo(torch.float32).max
+            with self.assertRaisesRegex(data.DataError, "non-finite sampling"):
+                data.spatial_sample(bad, 4, 2, 27202)
+            mask = torch.ones(len(bad), dtype=torch.bool)
+            mask[[0, -1]] = False
+            actual = data.spatial_sample(bad, 4, 2, 27202, mask)
+            self.assertTrue(mask[actual.indices].all())
+        self.assertTrue(torch.equal(values.view(torch.int32), before.view(torch.int32)))
+
+    def test_cpu_grid_preparation_preserves_source_mapping_and_draws(self):
+        # Cover the raw scan's identity map, explicit sparse masks,
+        # noncontiguous input, both random draw branches and padding.
+        g = torch.Generator().manual_seed(27203)
+        x = (torch.rand((3, 193), generator=g) - .5).T.contiguous()
+        x[7] = x[0]
+        x[8] = torch.tensor([-0., 0., 0.])
+        x[9] = torch.tensor([0., -0., 0.])
+        x[10] = torch.tensor([2.**-149, -2.**-149, 0.])
+        masked = x.clone()
+        masked[::11] = float("nan")
+        mask = torch.ones(len(x), dtype=torch.bool)
+        mask[::11] = False
+        before = torch.get_rng_state().clone()
+        check_grid = data._sampling_grid
+        calls = []
+        def inspect_grid(xyz, resolution):
+            calls.append(xyz.data_ptr())
+            return check_grid(xyz, resolution)
+        for cloud, valid in ((x, None), (x.T.contiguous().T, None),
+                             (masked, mask), (x, torch.ones(len(x), dtype=torch.bool))):
+            for capacity in (1, 19, 150, len(x), len(x)+5):
+                with self.subTest(capacity=capacity, explicit_mask=valid is not None,
+                                  contiguous=cloud.is_contiguous()):
+                    with patch.object(data, "_CPU_GRID_BUILD_MIN_POINTS", 10**9):
+                        expected = data.spatial_sample(cloud, capacity, 16, 27204, valid)
+                    with patch.object(data, "_CPU_GRID_BUILD_MIN_POINTS", 1), \
+                         patch.object(data, "_CPU_GRID_BUILD_BLOCK_POINTS", 13), \
+                         patch.object(data, "_CPU_GRID_RANK_MIN_POINTS", 1), \
+                         patch.object(data, "_sampling_grid", side_effect=inspect_grid):
+                        actual = data.spatial_sample(cloud, capacity, 16, 27204, valid)
+                    self.assertTrue(torch.equal(actual.indices, expected.indices))
+                    self.assertTrue(torch.equal(actual.mask, expected.mask))
+                    self.assertTrue(torch.equal(actual.points.view(torch.int32),
+                                                expected.points.view(torch.int32)))
+                    if valid is None and cloud.is_contiguous():
+                        self.assertEqual(calls[-1], cloud.data_ptr())
+                    else:
+                        self.assertNotEqual(calls[-1], cloud.data_ptr())
+        self.assertTrue(torch.equal(torch.get_rng_state(), before))
+
+    def test_cpu_grid_preparation_default_large_scan(self):
+        # Actual threshold and production capacity, not only a forced
+        # small-block path. Check original draw and source identity.
+        n = data._CPU_GRID_BUILD_MIN_POINTS + 17
+        g = torch.Generator().manual_seed(27205)
+        x = (torch.rand((n, 3), generator=g) - .5) * .7
+        x[1::31] = x[::31][:len(x[1::31])]
+        with patch.object(data, "_CPU_GRID_BUILD_MIN_POINTS", 10**9):
+            expected = data.spatial_sample(x, 8192, 32, 27206)
+        original_floor = torch.floor
+        sizes = []
+        def measured_floor(values):
+            if values.ndim == 2 and values.shape[-1] == 3:
+                sizes.append(len(values))
+            return original_floor(values)
+        with patch.object(data.torch, "floor", side_effect=measured_floor):
+            actual = data.spatial_sample(x, 8192, 32, 27206)
+        self.assertGreater(len(sizes), 1)
+        self.assertEqual(sum(sizes), n)
+        self.assertLessEqual(max(sizes), data._CPU_GRID_BUILD_BLOCK_POINTS)
+        self.assertTrue(torch.equal(actual.indices, expected.indices))
+        self.assertTrue(torch.equal(actual.mask, expected.mask))
+        self.assertTrue(torch.equal(actual.points.view(torch.int32),
+                                    expected.points.view(torch.int32)))
+        self.assertTrue(torch.equal(actual.points.view(torch.int32),
+                                    x[actual.indices].view(torch.int32)))
+
     def test_near_grid_center_distance_ordering(self):
         # Ordinary coordinates, default grid resolution. Test both false
         # ties and actual reversal of unequal rounded squared distances.

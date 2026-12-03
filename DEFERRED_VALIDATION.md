@@ -1,12 +1,12 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.271 / EC-271。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.272 / EC-272。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-输入 v4.1.243 曾完整执行 CPU `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；历史证据见 FINAL_PACKAGE_CHECK.txt。本版只实际执行直接相关回归，不将输入基线全量证据视为 v4.1.271 重跑。目标设备、真实数据、资源及下方待验要求不据此取消。
+输入 v4.1.243 曾完整执行 CPU `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；历史证据见 FINAL_PACKAGE_CHECK.txt。本版只实际执行直接相关回归，不将输入基线全量证据视为 v4.1.272 重跑。目标设备、真实数据、资源及下方待验要求不据此取消。
 
-最近一次生产整改 EC-271 为大规模 CPU 空间均衡采样的有界网格 run 代表点计算。直接相关 CPU 39 项回归全部通过；目标设备、真实数据及未重跑全量回归均保持待验。
+最近一次生产整改 EC-272 为大规模 CPU 空间均衡采样的有界网格构建与隐式源索引。直接相关 CPU 42 项回归全部通过；目标设备、真实数据及未重跑全量回归均保持待验。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -2191,3 +2191,18 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu（CUDA 不可用），Geometry EMA �
 - `python -m unittest -v tests.foundation_data`
 
 目标设备核对超过阈值的完整/间隔 run、宽键回退、原位模式、跨块重复/近距反序、单格全局尺度及原随机补点，记录真实分布、worker、CPU时间、RSS和端到端训练吞吐；不要求本轮用户单独验证。
+
+## EC-272 · 大规模 CPU 空间均衡采样的有界网格构建与隐式源索引
+
+依据 DESIGN §2.1/§2.3、§8.2，接续 EC-270/271，解决原始大扫描进入采样时全真 mask、全长 nonzero 源索引、XYZ 高级索引副本及全长 FP32 网格临时缓冲的资源冗余。`rgformer/data.py` 对至少262144个有效 CPU 点，按65536点构建最终 int64 网格，保持原 FP32 multiply/divide/floor 顺序和 int64 有效范围，直接写入最终网格；任一块非有限坐标/网格键优先于先前块的有限越界错误，不转换非法键、不发布部分网格。对同阈值无显式 mask 的 CPU 原始扫描使用隐式源身份，连续 FP32 输入直接读取原存储，非连续/负视图保持原 gather 的连续数值布局；仅最终选择映射源索引，显式 mask 仍逐真实有效记录映射。保留原稳定排序、网格代表点、随机抽格/补点总体、独立 generator、真实源索引、重复点、padding 及小输入/CUDA 原计算。不修改模型结构、训练公式、配置、权重 schema、依赖或正式规范。
+
+本轮自主选择262144点启用阈值和65536点构建块，均为内部资源策略而非数据/容量限制。显式 mask 仍需有效索引与紧凑 XYZ，非连续或特殊视图可能需要连续副本；整数网格、rank、排序、原始点、补点总体及其他必要状态仍随 N 增长，非全采样器固定内存。目标 Windows/Python3.11/PyTorch、CPU denormal/FTZ、实际点云分布/worker线程/冷热点缓存、多worker RSS、数据等待及端到端 P5 仍统一待验。未重跑全量 test_core、真实整网 CLI/训练、CUDA/BF16、真实 TensorBoard、第三方 PLY 或真实数据 P5；EC-01 至 EC-271 全部有效待验及历史证据保留。
+
+统一验证入口：
+
+- `tests.foundation_data.TestSampling.test_cpu_bounded_grid_build_exact_keys_and_error_precedence`
+- `tests.foundation_data.TestSampling.test_cpu_grid_preparation_preserves_source_mapping_and_draws`
+- `tests.foundation_data.TestSampling.test_cpu_grid_preparation_default_large_scan`
+- `python -m unittest -v tests.foundation_data`
+
+目标设备核对 FP32 边界、非有限/越界优先级、真实无 mask 与显式 mask 源索引、实际大扫描 RSS 和供数；不要求用户本轮单独验证。
