@@ -28,7 +28,7 @@ from ._fp32_words import (_two_sum, _exact_four_term_sum, _exact_six_product_sum
                           _accumulate_fp32_products, _carry_product_digits,
                           _round_fp32_radix_divide_square, _radix_magnitude,
                            _round_scaled_fp32_radix, _unsigned_radix_product,
-                           _fp32_word_integer)
+                           _fp32_word_integer, _round_fp32_radix)
 from .geometry import EPS
 from .numeric_contract import require_fp32_scalar
 from .measurement import geometry_phase
@@ -1255,7 +1255,7 @@ class _CGCWideDistanceDirectionValues(torch.autograd.Function):
         dr = direction[geom_at].reshape(-1, 3)
         b = bias_direction[at].reshape(-1, 1)
         q = p[at].reshape(-1)
-        # Six finite coordinate products and one finite bias fit within
+        # Twice three finite coordinate products and one finite bias fit within
         # 19 signed radix-2**30 limbs: < 2**259 in units of 2**-298.
         score = torch.zeros((q.numel(), 19), dtype=torch.int64, device=p.device)
         _accumulate_fp32_products(score, -r, dr)
@@ -1263,6 +1263,39 @@ class _CGCWideDistanceDirectionValues(torch.autograd.Function):
         _accumulate_fp32_products(score, b, torch.ones_like(b))
         magnitude, negative = _radix_magnitude(score)
         return q, magnitude, negative
+
+    @staticmethod
+    def _row_moments(p, bias_direction, relative, direction, ix, count, key_chunk):
+        width = p.shape[-1]
+        mass = torch.zeros((count, 8), dtype=torch.int64, device=p.device)
+        dot = torch.zeros((count, 27), dtype=torch.int64, device=p.device)
+        for k in range(0, width, key_chunk):
+            stop = min(k + key_chunk, width)
+            q, score, negative = _CGCWideDistanceDirectionValues._lane_score(
+                p, bias_direction, relative, direction, ix, k, stop)
+            # Probability <= 1: six limbs in units 2**-149.
+            prob = _fp32_word_integer(
+                q.contiguous().view(torch.int32).to(torch.int64) & 0x7fffffff
+            )[:, :6]
+            mass[:, :6].add_(prob.reshape(count, stop-k, 6).sum(1))
+            _carry_product_digits(mass)
+            weighted = _unsigned_radix_product(prob, score)
+            signed = torch.where(negative[:, None], -weighted, weighted)
+            dot[:, :weighted.shape[-1]].add_(
+                signed.reshape(count, stop-k, -1).sum(1))
+            _carry_product_digits(dot)
+        return mass, dot
+
+    @staticmethod
+    def _lane_residual(p, bias_direction, relative, direction, ix, k, stop, mass, dot):
+        size = stop-k
+        q, score, negative = _CGCWideDistanceDirectionValues._lane_score(
+            p, bias_direction, relative, direction, ix, k, stop)
+        lane_mass = mass[:, None, :].expand(-1, size, -1).reshape(-1, 8)
+        product = _unsigned_radix_product(lane_mass, score)
+        residual = torch.where(negative[:, None], -product, product)
+        residual.sub_(dot[:, None, :].expand(-1, size, -1).reshape(-1, 27))
+        return q, residual
 
     @staticmethod
     def forward(ctx, ordinary, p, bias_direction, relative, direction, rows):
@@ -1274,40 +1307,14 @@ class _CGCWideDistanceDirectionValues(torch.autograd.Function):
             ix = torch.unravel_index(ids, p.shape[:-1])
             count = ids.numel()
             key_chunk = max(1, 2048 // count)
-            # p <= 1, tensor axis <= signed-int64 length. Eight limbs
-            # hold sum(p) and 27 hold the signed weighted score sum
-            # (including the final subtraction's extra sign headroom).
-            mass = torch.zeros((count, 8), dtype=torch.int64, device=p.device)
-            dot = torch.zeros((count, 27), dtype=torch.int64, device=p.device)
+            mass, dot = _CGCWideDistanceDirectionValues._row_moments(
+                p, bias_direction, relative, direction, ix, count, key_chunk)
             for k in range(0, width, key_chunk):
                 stop = min(k + key_chunk, width)
-                q, score, negative = _CGCWideDistanceDirectionValues._lane_score(
-                    p, bias_direction, relative, direction, ix, k, stop)
-                # A stored nonnegative FP32 probability needs at most
-                # 150 bits in min-subnormal units (six limbs suffice).
-                prob = _fp32_word_integer(
-                    q.contiguous().view(torch.int32).to(torch.int64) & 0x7fffffff
-                )[:, :6]
-                block_mass = prob.reshape(count, stop-k, 6).sum(1)
-                mass[:, :6].add_(block_mass)
-                _carry_product_digits(mass)
-                weighted = _unsigned_radix_product(prob, score)
-                signed = torch.where(negative[:, None], -weighted, weighted)
-                dot[:, :weighted.shape[-1]].add_(
-                    signed.reshape(count, stop-k, -1).sum(1))
-                _carry_product_digits(dot)
-
-            for k in range(0, width, key_chunk):
-                stop = min(k + key_chunk, width)
-                size = stop-k
-                q, score, negative = _CGCWideDistanceDirectionValues._lane_score(
-                    p, bias_direction, relative, direction, ix, k, stop)
-                lane_mass = mass[:, None, :].expand(-1, size, -1).reshape(-1, 8)
-                product = _unsigned_radix_product(lane_mass, score)
-                residual = torch.where(negative[:, None], -product, product)
-                residual.sub_(dot[:, None, :].expand(-1, size, -1).reshape(-1, 27))
+                q, residual = _CGCWideDistanceDirectionValues._lane_residual(
+                    p, bias_direction, relative, direction, ix, k, stop, mass, dot)
                 result[ix + (slice(k, stop),)] = _round_scaled_fp32_radix(
-                    residual, q, -447).reshape(count, size)
+                    residual, q, -447).reshape(count, stop-k)
         return result
 
     @staticmethod
@@ -1403,6 +1410,144 @@ def _cgc_geometry_softmax_weights(bias, squared_distance, relative):
         return ad.make_dual(probabilities, repaired)
 
 
+class _CGCWideMessageDirectionValues(torch.autograd.Function):
+    """Contract a wide softmax direction with its actual edge messages.
+
+    The score and row moments are those of the geometry softmax. For each
+    output channel, sum p_i*(mass*g_i-dot)*m_i + p_i*dm_i, where g_i is
+    the unrounded score direction. The first term's integer unit is
+    2**-745; align the direct message term (2**-298) before rounding.
+    A nonfinite *source* is not an exact-recovery operand.
+    """
+
+    @staticmethod
+    def forward(ctx, ordinary, p, bias_direction, relative, direction,
+                messages, dmessages, selected):
+        result = ordinary.clone()
+        width, channels = messages.shape[-2:]
+        # One row-moment bank per selected probability row, not per channel.
+        # Bound each key/channel product scratch independently.
+        rows = selected.any(-1).reshape(-1).nonzero(as_tuple=True)[0]
+        row_chunk = max(1, min(64, 2048 // width))
+        for start in range(0, rows.numel(), row_chunk):
+            ids = rows[start:start + row_chunk]
+            ix = torch.unravel_index(ids, p.shape[:-1])
+            count = ids.numel()
+            mass, dot = _CGCWideDistanceDirectionValues._row_moments(
+                p, bias_direction, relative, direction, ix, count,
+                max(1, 2048 // count))
+            for c in range(0, channels, 16):
+                end = min(c+16, channels)
+                size = end-c
+                out_at = ix + (slice(c, end),)
+                live = selected[out_at]
+                if not live.any():
+                    continue
+                # A 44-limb signed bank covers the products, a signed
+                # int64-sized key axis, and the final rounding guard.
+                total = torch.zeros((count*size, 44), device=p.device, dtype=torch.int64)
+                direct = (torch.zeros((count*size, 21), device=p.device, dtype=torch.int64)
+                          if dmessages is not None else None)
+                key_chunk = max(1, 2048 // (count*size))
+                for k in range(0, width, key_chunk):
+                    stop = min(k+key_chunk, width)
+                    nk = stop-k
+                    q, residual = _CGCWideDistanceDirectionValues._lane_residual(
+                        p, bias_direction, relative, direction, ix, k, stop, mass, dot)
+                    magnitude, negative = _radix_magnitude(residual)
+                    prob = _fp32_word_integer(
+                        q.contiguous().view(torch.int32).to(torch.int64) & 0x7fffffff
+                    )[:, :6]
+                    weighted = _unsigned_radix_product(prob, magnitude)
+                    at = ix + (slice(k, stop), slice(c, end))
+                    # Invalid channels retain the original result. Zero
+                    # their scratch factors before decoding FP32 storage.
+                    m = messages[at].masked_fill(~live[:, None, :], 0.)
+                    bits = m.contiguous().view(torch.int32).to(torch.int64).reshape(-1)
+                    word = _fp32_word_integer(bits & 0x7fffffff)
+                    factors = weighted[:, None, :].expand(-1, size, -1).reshape(-1, 33)
+                    term = _unsigned_radix_product(word, factors)
+                    sign = (negative[:, None] ^ (bits.reshape(-1, size) < 0)).reshape(-1)
+                    term = torch.where(sign[:, None], -term, term)
+                    total[:, :43].add_(
+                        term.reshape(count, nk, size, 43).sum(1).reshape(-1, 43))
+                    _carry_product_digits(total)
+                    if direct is not None:
+                        dm = dmessages[at].masked_fill(~live[:, None, :], 0.)
+                        qrows = q.reshape(count, 1, nk).expand(-1, size, -1)
+                        _accumulate_fp32_products(
+                            direct, qrows.reshape(-1, nk),
+                            dm.transpose(1, 2).reshape(-1, nk))
+                        _carry_product_digits(direct)
+                if direct is not None:
+                    # 447 = 14*30+27. Canonical low limbs shifted by 27
+                    # still fit int64; keep the signed top limb.
+                    total[:, 14:35].add_(direct << 27)
+                    _carry_product_digits(total)
+                rounded = _round_fp32_radix(total, -745).reshape(count, size)
+                result[out_at] = torch.where(live, rounded, result[out_at])
+        return result
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        # Keep the original analytic tangent graph (ordinary mixed AD);
+        # this is a selected-value repair, not a new reverse-only graph.
+        return grad_output, None, None, None, None, None, None, None
+
+    @staticmethod
+    def jvp(ctx, dordinary, _dp, _db, _dr, _ddr, _dm, _ddm, _selected):
+        return dordinary
+
+
+def _cgc_weighted_messages(bias, squared_distance, relative, messages):
+    """CGC's probability-to-message boundary, preserving its original primal.
+
+    A genuine FP32 overflow at the exposed weight JVP need not overflow
+    the weighted message sum. Re-read the live score factors in that case
+    and round only after the complete neighbor/channel contraction.
+    """
+    with fp32(bias):
+        ad = torch.autograd.forward_ad
+        weights = _cgc_geometry_softmax_weights(bias, squared_distance, relative)
+        result = _weighted_message_sum(weights, messages)
+        p, dp = ad.unpack_dual(weights)
+        if dp is None:
+            return result
+        primal, ordinary = ad.unpack_dual(result)
+        if ordinary is None:
+            return result
+        b, db = ad.unpack_dual(bias)
+        r, dr = ad.unpack_dual(relative)
+        m, dm = ad.unpack_dual(messages)
+        # Geometry and/or the actual bias direction must be available;
+        # do not infer an upstream direction from a rounded local Inf.
+        if dr is None and db is None:
+            return result
+        with torch.no_grad():
+            wide = (~torch.isfinite(dp)).any(-1)
+            if not wide.any():
+                return result
+            eligible = (wide & torch.isfinite(p).all(-1)
+                        & torch.isfinite(b).all(-1)
+                        & torch.isfinite(r).all(-1).all(-1)[:, None])
+            if dr is not None:
+                eligible &= torch.isfinite(dr).all(-1).all(-1)[:, None]
+            if db is not None:
+                eligible &= torch.isfinite(db).all(-1)
+            selected = eligible[..., None] & torch.isfinite(m).all(-2)
+            if dm is not None:
+                selected &= torch.isfinite(dm).all(-2)
+        if not selected.any():
+            return result
+        db = (p.new_zeros(()).expand_as(p) if db is None else db.detach().resolve_neg())
+        dr = (r.new_zeros(()).expand_as(r) if dr is None else dr.detach().resolve_neg())
+        repaired = _CGCWideMessageDirectionValues.apply(
+            ordinary, p.detach(), db, r.detach().resolve_neg(), dr,
+            m.detach().resolve_neg(), None if dm is None else dm.detach().resolve_neg(),
+            selected)
+        return ad.make_dual(primal, repaired)
+
+
 class ContinuousGeometryConvolution(nn.Module):
     """All-pairs differentiable continuous kernel, without discrete KNN.
 
@@ -1452,9 +1597,8 @@ class ContinuousGeometryConvolution(nn.Module):
                 bias = scale.weight.from_projections(left[:, :, start:end, None],
                                                     right[:, :, None], eta)
                 with fp32(eta):
-                    weights = _cgc_geometry_softmax_weights(
-                        bias.float(), squared_distance, eta[..., :3])
-                    messages.append(_weighted_message_sum(weights, m))
+                    messages.append(_cgc_weighted_messages(
+                        bias.float(), squared_distance, eta[..., :3], m))
             logits = self.scale_gate(torch.cat((center.float(), *messages), dim=-1))
             with fp32(v):
                 alpha = fp32_softmax(logits, dim=-1)

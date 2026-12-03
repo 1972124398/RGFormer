@@ -4544,8 +4544,9 @@ class TestConvolutions(unittest.TestCase):
                                                             {"message_chunk":chunk})
                                     torch.testing.assert_close(ad.unpack_dual(again).tangent,t,
                                                                rtol=0,atol=0)
-                                with patch("rgformer.convolution._cgc_geometry_softmax_weights",
-                                           side_effect=lambda b,d,r:_cgc_softmax_weights(b,d)):
+                                with patch("rgformer.convolution._cgc_weighted_messages",
+                                           side_effect=lambda b,d,r,m:_weighted_message_sum(
+                                               _cgc_softmax_weights(b,d),m)):
                                     old = model(x,geom,message_chunk=chunk)
                                 self.assertFalse(torch.isfinite(ad.unpack_dual(old).tangent).all())
                                 geom.release_scale_geometry()
@@ -4719,6 +4720,170 @@ class TestConvolutions(unittest.TestCase):
                             want = torch.autograd.grad(plain.float()[0,0,0,1],inputs)
                             for a,z in zip(got,want):
                                 torch.testing.assert_close(a,z,rtol=0,atol=0)
+
+    def test_cgc_wide_weight_direction_exact_message_sum(self):
+        """EC-233: exact contraction before the exposed probability JVP rounds."""
+        from torch.autograd import forward_ad as ad
+        from rgformer.geometry import _spatial_squared_norm
+        from rgformer.convolution import (_cgc_geometry_softmax_weights,
+                                          _cgc_weighted_messages)
+        tiny = 2.**-149
+        # Wide competing score directions; one probability group remains
+        # ordinary and one row has genuinely nonfinite source geometry.
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            for width, channels in ((2, 10), (2051, 17)):
+                with self.subTest(device=device, width=width, channels=channels):
+                    r = torch.zeros(1,3,width,3,device=device)
+                    r[...,0,0], r[..., -1,0] = 4., -4.
+                    dr = torch.zeros_like(r)
+                    dr[...,0,0] = dr[...,-1,0] = 2.**127
+                    dr[:,1] = 0.
+                    dr[:,2,0,0] = float("inf")
+                    b = torch.full((1,2,3,width),-200.,device=device)
+                    b[...,0] = b[...,-1] = 0.
+                    # This group is not a wide-weight repair candidate.
+                    b[:,1,:,-1] = -4.
+                    db = torch.zeros_like(b)
+                    db[...,0] = 2.**127
+                    m = torch.zeros(1,2,3,width,channels,device=device)
+                    dm = torch.zeros_like(m)
+                    pairs = [[.125,-.125],[.125,.125],[1.,-1.],[tiny,0.],
+                             [0.,0.],[.0625,-.0625],[0.,0.],[0.,0.],
+                             [float("nan"),0.],[0.,0.]]
+                    for c,(a,z) in enumerate(pairs):
+                        m[...,0,c], m[...,-1,c] = a,z
+                    dm[...,0,5] = dm[...,-1,5] = 2.**126
+                    dm[...,0,6] = tiny
+                    dm[...,0,7] = -tiny
+                    dm[...,0,9] = float("inf")
+                    if channels > 10:
+                        m[...,0,-1], m[...,-1,-1] = -.25,.125
+                        dm[...,0,-1] = tiny
+                    # Restore a noncontiguous layout without changing values.
+                    r = r.transpose(-1,-2).contiguous().transpose(-1,-2)
+                    dr = dr.transpose(-1,-2).contiguous().transpose(-1,-2)
+                    m = m.transpose(-1,-2).contiguous().transpose(-1,-2)
+                    dm = dm.transpose(-1,-2).contiguous().transpose(-1,-2)
+                    # For the large scratch case just exercise no_grad;
+                    # small cases also check original live reverse graph.
+                    modes = (True,False) if width==2 else (False,)
+                    for grad_mode in modes:
+                        with torch.set_grad_enabled(grad_mode):
+                            R0 = r.detach().requires_grad_(grad_mode)
+                            B0 = b.detach().requires_grad_(grad_mode)
+                            # Independent message gradients are checked on
+                            # finite channels; nonfinite channels stay isolated.
+                            M0 = m.detach().requires_grad_(grad_mode)
+                            plain = _weighted_message_sum(
+                                _cgc_geometry_softmax_weights(B0,_spatial_squared_norm(R0),R0),M0)
+                            for both in (False,True):
+                                with ad.dual_level():
+                                    R = ad.make_dual(R0,dr)
+                                    B = ad.make_dual(B0,db) if both else B0
+                                    M = ad.make_dual(M0,dm) if both else M0
+                                    D = _spatial_squared_norm(R)
+                                    p, dp = ad.unpack_dual(_cgc_geometry_softmax_weights(B,D,R))
+                                    old = ad.unpack_dual(_weighted_message_sum(
+                                        _cgc_geometry_softmax_weights(B,D,R),M)).tangent
+                                    out,t = ad.unpack_dual(_cgc_weighted_messages(B,D,R,M))
+                                    torch.testing.assert_close(out,plain,rtol=0,atol=0,equal_nan=True)
+                                    self.assertTrue(torch.isinf(dp[0,0,0,0]))
+                                    self.assertFalse(torch.isfinite(old[0,0,0,0]))
+                                    # Reference uses actual stored probability,
+                                    # not a separately recomputed softmax.
+                                    pp = list(map(Fraction.from_float,p[0,0,0].tolist()))
+                                    gg = [Fraction.from_float(d)-2*sum(
+                                        Fraction.from_float(a)*Fraction.from_float(z)
+                                        for a,z in zip(rr,dd))
+                                        for d,rr,dd in zip(
+                                            (db if both else torch.zeros_like(db))[0,0,0].tolist(),
+                                            r[0,0].tolist(),dr[0,0].tolist())]
+                                    mass, dot = sum(pp),sum(a*z for a,z in zip(pp,gg))
+                                    dw = [a*(mass*z-dot) for a,z in zip(pp,gg)]
+                                    for c in range(channels):
+                                        if c==8 or (both and c==9):
+                                            torch.testing.assert_close(t[0,0,0,c],old[0,0,0,c],
+                                                rtol=0,atol=0,equal_nan=True)
+                                            continue
+                                        mm = list(map(Fraction.from_float,m[0,0,0,:,c].tolist()))
+                                        ddm = list(map(Fraction.from_float,dm[0,0,0,:,c].tolist())) if both else [0]*width
+                                        expected = sum(a*z for a,z in zip(dw,mm))+sum(a*z for a,z in zip(pp,ddm))
+                                        bits = _product_reference_bits(expected,-745)
+                                        self.assertEqual(t[0,0,0,c].detach().cpu().view(torch.int32).item(),bits)
+                                    torch.testing.assert_close(t[:,1],old[:,1],rtol=0,atol=0,equal_nan=True)
+                                    torch.testing.assert_close(t[:,:,1:],old[:,:,1:],rtol=0,atol=0,equal_nan=True)
+                            if grad_mode:
+                                # NaN message sources can contaminate a
+                                # reverse reduction even under zero upstream.
+                                # Compare the complete native graph including
+                                # its nonfinite pattern, not finiteize it.
+                                g = torch.zeros_like(out)
+                                g[0,0,0,0] = .5
+                                actual = torch.autograd.grad(out,(R0,B0,M0),g)
+                                wanted = torch.autograd.grad(plain,(R0,B0,M0),g)
+                                for a,z in zip(actual,wanted):
+                                    torch.testing.assert_close(a,z,rtol=0,atol=0,equal_nan=True)
+
+    def test_cgc_wide_weight_direction_real_grouped_output(self):
+        """EC-233: a real two-scale CGC retains finite message directions."""
+        from torch.autograd import forward_ad as ad
+        from rgformer.neighborhood import _LayerContinuousGeometry
+        from rgformer.convolution import _cgc_geometry_softmax_weights
+        cfg = gc_config(bottleneck_dim=2,kernel_hidden_dims=[],
+                        position_hidden_dims=[],scale_gate_hidden_dims=[],
+                        activation="identity",dropout=0.)
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            model = ContinuousGeometryConvolution(2,2,[1.,2.],cfg,[]).to(device).eval()
+            with torch.no_grad():
+                for param in model.parameters():
+                    param.zero_()
+                model.source.weight.copy_(torch.eye(2,device=device))
+                for scale in model.scales:
+                    scale.kernel.last.bias.fill_(math.atanh(.5))
+                    scale.weight.mlp.first.weight[0,0] = 128.
+                    scale.weight.mlp.first.weight[0,2] = 128.
+                model.out.weight[:,2:].copy_(torch.eye(2,device=device))
+            x = torch.tensor([[[[0.,0.],[1.,.25],[1.,-.25]],
+                               [[0.,0.],[1.,-.125],[1.,.25]]]],device=device)
+            u0 = torch.tensor([[[0.,0.,0.],[4.,0.,0.],[-4.,0.,0.]]],device=device)
+            du = torch.tensor([[[0.,0.,0.],[2.**127,0.,0.],
+                                [2.**127,0.,0.]]],device=device)
+            # For query 0, the two surviving edges have p=1/2 and
+            # opposite g=+/-2**130/radius**2. Channel 0 is constant;
+            # channel 1 has a smaller, finite weighted contraction.
+            expected = torch.zeros_like(x)
+            coefficient = sum(-2.**127/(radius**2) for radius in model.kernel_scales)/len(model.scales)
+            expected[:,:,0] = (2*(x[:,:,1]-x[:,:,2]))*coefficient
+            modes = [False,True] if device=="cpu" or torch.cuda.is_bf16_supported() else [False]
+            for amp in modes:
+                for chunk in (1,3):
+                    with self.subTest(device=device,bf16=amp,chunk=chunk):
+                        u = u0.clone().requires_grad_()
+                        with torch.autocast(device,dtype=torch.bfloat16,enabled=amp):
+                            plain = model(x,ContinuousGeometry(u),message_chunk=chunk)
+                            with ad.dual_level():
+                                geom = _LayerContinuousGeometry(ad.make_dual(u,du),
+                                    model.kernel_scales,chunk,reuse=True)
+                                p,t = ad.unpack_dual(model(x,geom,message_chunk=chunk))
+                                torch.testing.assert_close(p,plain,rtol=0,atol=0)
+                                self.assertTrue(torch.isfinite(t).all())
+                                torch.testing.assert_close(t.float(),expected,
+                                    rtol=.02 if amp else 3e-6,atol=0)
+                                repeated = model(x,geom,message_chunk=chunk)
+                                torch.testing.assert_close(ad.unpack_dual(repeated).tangent,t,rtol=0,atol=0)
+                                # Exact EC-232 production boundary as counterfactual.
+                                with patch("rgformer.convolution._cgc_weighted_messages",
+                                           side_effect=lambda b,d,r,m:_weighted_message_sum(
+                                               _cgc_geometry_softmax_weights(b,d,r),m)):
+                                    old = ad.unpack_dual(model(x,geom,message_chunk=chunk)).tangent
+                                self.assertFalse(torch.isfinite(old[:,:,0]).all())
+                                geom.release_scale_geometry()
+                            inputs = (u,*(scale.weight.mlp.first.weight for scale in model.scales))
+                            got = torch.autograd.grad(p.float()[0,0,0,1],inputs)
+                            want = torch.autograd.grad(plain.float()[0,0,0,1],inputs)
+                            for a,z in zip(got,want):
+                                torch.testing.assert_close(a,z,rtol=0,atol=0)
+                                self.assertTrue(torch.isfinite(a).all())
 
     def test_cgc_saturated_distance_kernel_reference_gradient(self):
         # Real finite continuous descriptors can exceed max_float/2:
