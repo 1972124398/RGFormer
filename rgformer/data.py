@@ -2301,15 +2301,48 @@ def _fp32_geometry_arrays(parameters):
                 for k, v in parameters.items()}
 
 
+_FP32_GEOMETRY_NONFINITE = "reference has non-finite FP32 conversion"
+_FP32_GEOMETRY_NONPOSITIVE = "reference size becomes nonpositive in FP32"
+
+
+def _fp32_geometry_error(arrays):
+    """Check stored FP32 values; nonfinite has priority over nonpositive."""
+    if not all(np.isfinite(v).all() for v in arrays.values()):
+        return _FP32_GEOMETRY_NONFINITE
+    if not (np.all(arrays["extent"] > 0) and np.all(arrays["thickness"] > 0)):
+        return _FP32_GEOMETRY_NONPOSITIVE
+    return None
+
+
 def _training_tensors_from_arrays(arrays):
     """Validate an owned FP32 bank and share its storage with CPU tensors."""
     if len(arrays["center"]) == 0:
         raise DataError("training reference must be nonempty")
-    if not all(np.isfinite(v).all() for v in arrays.values()):
-        raise DataError("reference has non-finite FP32 conversion")
-    if not (np.all(arrays["extent"] > 0) and np.all(arrays["thickness"] > 0)):
-        raise DataError("reference size becomes nonpositive in FP32")
+    error = _fp32_geometry_error(arrays)
+    if error is not None:
+        raise DataError(error)
     return {k: torch.from_numpy(v) for k, v in arrays.items()}
+
+
+def _append_training_geometry_block(blocks, staging, error):
+    """Convert a block, retaining targets only while training can succeed.
+
+    A failed conversion cannot be repaired by later plates. Still decode
+    and validate the entire original FP64 document before reporting it.
+    Nonfinite conversion anywhere takes priority over nonpositive size.
+    Once nonfinite is known, further FP32 conversion is unnecessary.
+    """
+    if error == _FP32_GEOMETRY_NONFINITE:
+        return error
+    converted = _fp32_geometry_arrays(staging)
+    block_error = _fp32_geometry_error(converted)
+    if block_error == _FP32_GEOMETRY_NONFINITE or error is None:
+        error = block_error
+    if error is None:
+        blocks.append(converted)
+    else:
+        blocks.clear()
+    return error
 
 
 # The compact production reader keeps one JSON value at a time, not a
@@ -2531,14 +2564,17 @@ def _read_geometry_patch_blocks(reader, reference, *, training=False):
     targets: reuse one FP64 staging block and convert each filled portion
     exactly as GeometryRecord.training_tensors does. Keep FP32 blocks, not
     a complete FP64 reference. The outer reader validates the remaining
-    document before assembling the final contiguous bank. FP32 validity
-    is checked only after the entire JSON has been validated.
+    document before assembling the final contiguous bank. Check FP32
+    validity per converted block, release unusable targets immediately,
+    and defer reporting conversion failure until the entire original
+    JSON has been validated.
     """
     if reader.peek() != "[":
         raise DataError("invalid patches array")
     reader.expect("[")
     blocks = []
     staging = None
+    conversion_error = None
     ids = _GeometryPatchIds()
     n = 0
     limit = _GEOMETRY_JSON_PATCH_BLOCK
@@ -2558,7 +2594,8 @@ def _read_geometry_patch_blocks(reader, reference, *, training=False):
             del patch
             n += 1
             if training and row + 1 == limit:
-                blocks.append(_fp32_geometry_arrays(staging))
+                conversion_error = _append_training_geometry_block(
+                    blocks, staging, conversion_error)
             if reader.peek() == "]":
                 break
             reader.expect(",")
@@ -2569,10 +2606,11 @@ def _read_geometry_patch_blocks(reader, reference, *, training=False):
     del ids
     if training and n % limit:
         # Never convert uninitialized rows of the last staging block.
-        blocks.append(_fp32_geometry_arrays(
-            {key: value[:n % limit] for key, value in staging.items()}))
+        conversion_error = _append_training_geometry_block(
+            blocks, {key: value[:n % limit] for key, value in staging.items()},
+            conversion_error)
     del staging
-    return blocks, n
+    return blocks, n, conversion_error
 
 
 def _assemble_geometry_patch_bank(blocks, n, *, training=False):
@@ -2638,7 +2676,9 @@ def _read_geometry_compact(path, reference, *, training=False):
             raise DataError("invalid patches array")
         # Do not allocate the final numeric bank for a document rejected
         # by trailing syntax, duplicate keys or schema metadata.
-        blocks, n = patch_blocks
+        blocks, n, conversion_error = patch_blocks
+        if conversion_error is not None:
+            raise DataError(conversion_error)
         return _assemble_geometry_patch_bank(blocks, n, training=training), doc
 
 
@@ -2687,7 +2727,9 @@ def _read_training_geometry(path: str | Path) -> dict[str, torch.Tensor]:
     path = Path(path)
     try:
         arrays, _ = _read_geometry_compact(path, True, training=True)
-        return _training_tensors_from_arrays(arrays)
+        # Each stored FP32 block was checked before assembly. Assembly
+        # only copies valid rows; avoid full-bank boolean temporaries.
+        return {k: torch.from_numpy(v) for k, v in arrays.items()}
     except (OSError, UnicodeError, ValueError, RecursionError) as exc:
         raise DataError(f"{path}: {exc}") from exc
 

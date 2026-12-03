@@ -1,3 +1,50 @@
+# RGFormer 施工证据 · v4.1.317 / EC-317
+
+## EC-317：训练参考 FP32 分块验证与无效银行早释放
+
+当前基线：v4.1.317 / EC-317；输入 v4.1.316 / `2018dc777cd007dfc0f56da876a35fd0f61c7e09`（ZIP SHA256 `fc63ea0e60049a2c09ac50c8c9adc5b14e98fe5da4dd781dbfd096d27eecab2d`）；下一次有效生产修复为 EC-318。
+
+**本轮生产修复：训练参考 FP32 分块验证与无效银行早释放。** DATA_SPEC §3.4、§7 与 DESIGN §8.2 要求训练参考转换为有效 FP32、评价保留原始 FP64。旧生产路径即使首块转换失败，仍积累所有 FP32 块、申请最终银行，然后拒绝。新路径对实际转换后的每个块检查有限性和正尺寸；首次失效即释放已积累 FP32 块，后续只保留固定 FP64 暂存和必要的单块 FP32 转换。若已知非有限则不再转换，若仅尺寸失效则继续检查后续块是否非有限。完整原始 JSON、板件、ID、元数据必须校验成功后才报告转换错误，非有限优先于非正尺寸；有效银行仍按 EC-316 逐字段精确组装，不再创建全银行布尔校验临时量。原始 FP64 评价、公开完整文档接口、训练目标精度、采样、网络、损失、配置及无板数上限契约不变。
+
+**实测与验证状态：** Linux / Python 3.13.5 CPU（实际 PyTorch、NumPy）。严格数据模块24项全部通过（1.746s，退出码0），包含两项新增专项；实际生产路径弱引用证实失效后已转换的块释放，全部板件继续验证，外层晚发错误优先，末块非有限覆盖早期尺寸失效。50,000板件合成参考 JSON：首块非有限原新转换次数98→1、最终组装1→0、tracemalloc 峰值4,865,724→332,271字节；首块尺寸失效转换98→98、组装1→0、峰值4,866,012→332,215字节；均降低约93.17%，错误文本一致。合法输入8,480,281字节，四字段SHA256逐项一致，峰值4,866,012→4,866,260字节。合成单次跟踪耗时见施工报告；仅代表读取 Python 跟踪分配，不代表 RSS 或学习收益。 直接相关实际 CPU 回归63项，62通过、1环境跳过、0失败/错误，36.103s，退出码0；覆盖严格数据、SQLite/spawn Dataset、独立 JSON 与固定评价。非项目 spreadsheet runtime 启动预热告警未影响测试退出。本轮未重跑完整 test_core、完整训练 CLI 或真实设备/数据。
+
+**剩余边界：** 仅限制无效 FP32 银行在首次发现失败后的数值存储；失败前已经积累的有效块仍产生相应峰值，合法训练仍需完整 FP32 银行及 EC-316 逐字段组装开销。严格 JSON 仍需读至结束，稀疏 ID、单个大 JSON 值、非 patches 元数据和其他阶段资源不变，不保证固定总内存、真实 RSS 改善或提速。目标 Windows/Python3.11/PyTorch2.10.0 cu128、CUDA BF16、真实多 worker 供数/RSS、真实数据库学习、TensorBoard/第三方 PLY、完整 test_core 与 P5 统一待验；保留 EC-01 至 EC-316 全部有效待验。
+
+### 施工依据与生产实现
+
+- 自主选择 EC-316 尚存的训练转换失败资源边界为单一 EC。以原 DATA_SPEC §3.4、§7、DESIGN §8.2 的严格参考 FP32 目标和原始 FP64 评价为准，不改变输入规则、监督数学或错误归类。
+- `rgformer/data.py` 共享 `_fp32_geometry_error` 判定实际转换后的数值。`_append_training_geometry_block` 按块记录转换失败优先级，清除已积累的无用 FP32 参数块；已知非有限后跳过后续 FP32 转换，仅尺寸不正时继续转换以捕获更高优先级的非有限。所有板件仍由原共享 FP64 解析/校验写入暂存块，ID、元数据、尾部和重复键检查均不跳过。
+- `_read_geometry_compact` 在完整外层校验成功后才报告转换失败，且不为失败数据调用最终银行组装；正常训练直接共享已逐块校验的最终独立连续 FP32 数组，避免全量布尔临时量。公开 `GeometryRecord.training_tensors()` 继续验证完整转换，评价入口仍返回原始 FP64。
+- 两项新增真实生产专项：先成功块后失败块的弱引用释放、继续消费所有板件、转换次数及禁止失效银行组装；末块非有限优先于早期尺寸失效；重复 ID、晚发非法尺寸、外层语法、重复键、schema、禁用字段及非有限 JSON 词法错误仍优先。原有跨块、尾块、位模式、真实 Dataset 和评价回归保持。
+
+### 实测合成输入
+
+50,000 板件，顺序 ID，正常中心 `[i/137,-0.0,-i/173]`，旋转/尺寸取原人工示例。分别将首板中心改为 `[1e100,0,0]` 或宽改为 `1e-100`；两者在原 FP64 精度下有限且允许评价。使用独立 Python 进程、预加载依赖、Torch CPU 线程2、tracemalloc 覆盖生产读取。旧、新分别实测：
+
+| 情况 | FP32 转换次数 | 最终组装次数 | 跟踪分配峰值（字节） | 跟踪耗时（秒） |
+| --- | --- | --- | --- | --- |
+| 首块非有限 | 98 → 1 | 1 → 0 | 4,865,724 → 332,271 | 3.626 → 3.623 |
+| 首块尺寸失效 | 98 → 98 | 1 → 0 | 4,866,012 → 332,215 | 3.657 → 3.649 |
+| 有效参考 | 98 → 98 | 1 → 1 | 4,866,012 → 4,866,260 | 3.852 → 3.803 |
+
+原新有效训练四字段 SHA256 逐项相同：`{"center": "745ee90e50009113fbf52fa2b1628c21d9be086c7ea5b8c3713230843c21cc0c", "rotation": "3dcde5aa4ed3ecab91428f74fb2c480ab64902cd3918a5cc03c60b456ef9f4aa", "extent": "74f495c81f7042a1e4e96ce58c6011379ebfbb5741367968d6e608f133780816", "thickness": "30a742571752520ddaa5c54b3668f7ad344498d9cabde41a9a7c6ca958625447"}`。原新失败错误文本一致。仅合成单次分配跟踪，不外推为进程 RSS、训练吞吐或学习质量。
+
+专项入口：
+
+- `tests.foundation_data.TestStrictData.test_training_geometry_discards_failed_banks_without_early_rejection`
+- `tests.foundation_data.TestStrictData.test_training_geometry_failed_conversion_preserves_late_validation`
+- `tests.foundation_data.TestStrictData.test_training_geometry_block_promotion_preserves_stored_bits`
+- `tests.foundation_data.TestStrictData.test_training_geometry_rejects_late_invalid_records_and_fp32_conversion`
+- `tests.foundation_data.TestSnapshot.test_datasets_consume_compact_geometry_without_changing_targets`
+- `python -m unittest -q tests.foundation_data.TestStrictData tests.foundation_data.TestSnapshot tests.geometry_metrics.TestIndependentGeometryCLI tests.fixed_evaluation`
+- `python -m unittest -v test_core（统一待验）`
+
+### 交付
+
+版本同步至 4.1.317；保留完整源码、正式规范、配置、样例、既有测试及本地 Git 历史。下一次有效生产修复 EC-318。
+
+---
+
 # RGFormer 施工证据 · v4.1.316 / EC-316
 
 ## EC-316：几何 JSON 参数银行逐字段组装与晚发校验

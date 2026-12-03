@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.316 / EC-316。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-315 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.317 / EC-317。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-316 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
 
 ## P0 · 数据与基础接口
 
@@ -1503,4 +1503,22 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项实�
 - `tests.foundation_data.TestStrictData.test_training_geometry_rejects_late_invalid_records_and_fp32_conversion`
 - `tests.foundation_data.TestSnapshot.test_datasets_consume_compact_geometry_without_changing_targets`
 - `python -m unittest -q tests.foundation_data.TestStrictData tests.foundation_data.TestSnapshot tests.geometry_metrics.TestIndependentGeometryCLI tests.fixed_evaluation tests.full_workflow tests.training_cli`
+- `python -m unittest -v test_core（统一待验）`
+
+
+## EC-317 · 训练参考 FP32 分块验证与无效银行早释放
+
+- [x] 训练 FP32 实际转换分块验证、无效银行早释放、非有限优先及严格完整原文校验；正常银行精确组装，评价 FP64 保持。
+- [x] 两项新增专项及严格数据模块24项通过；直接相关真实 CPU 功能回归63项，62通过、1环境跳过。
+- [x] 50,000板件合成实测两类首块失败的组装次数1→0，跟踪峰值均下降约93.17%；合法四字段哈希不变。
+- [ ] 仅限制无效 FP32 银行在首次发现失败后的数值存储；失败前已经积累的有效块仍产生相应峰值，合法训练仍需完整 FP32 银行及 EC-316 逐字段组装开销。严格 JSON 仍需读至结束，稀疏 ID、单个大 JSON 值、非 patches 元数据和其他阶段资源不变，不保证固定总内存、真实 RSS 改善或提速。目标 Windows/Python3.11/PyTorch2.10.0 cu128、CUDA BF16、真实多 worker 供数/RSS、真实数据库学习、TensorBoard/第三方 PLY、完整 test_core 与 P5 统一待验；保留 EC-01 至 EC-316 全部有效待验。
+
+专项入口：
+
+- `tests.foundation_data.TestStrictData.test_training_geometry_discards_failed_banks_without_early_rejection`
+- `tests.foundation_data.TestStrictData.test_training_geometry_failed_conversion_preserves_late_validation`
+- `tests.foundation_data.TestStrictData.test_training_geometry_block_promotion_preserves_stored_bits`
+- `tests.foundation_data.TestStrictData.test_training_geometry_rejects_late_invalid_records_and_fp32_conversion`
+- `tests.foundation_data.TestSnapshot.test_datasets_consume_compact_geometry_without_changing_targets`
+- `python -m unittest -q tests.foundation_data.TestStrictData tests.foundation_data.TestSnapshot tests.geometry_metrics.TestIndependentGeometryCLI tests.fixed_evaluation`
 - `python -m unittest -v test_core（统一待验）`

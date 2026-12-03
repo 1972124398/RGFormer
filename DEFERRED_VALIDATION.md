@@ -2939,3 +2939,23 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu（CUDA 不可用），Geometry EMA �
 - `tests.foundation_data.TestSnapshot.test_datasets_consume_compact_geometry_without_changing_targets`
 - `python -m unittest -q tests.foundation_data.TestStrictData tests.foundation_data.TestSnapshot tests.geometry_metrics.TestIndependentGeometryCLI tests.fixed_evaluation tests.full_workflow tests.training_cli`
 - `python -m unittest -v test_core（统一待验）`
+
+
+## EC-317 · 训练参考 FP32 分块验证与无效银行早释放
+
+**实测与验证状态：** Linux / Python 3.13.5 CPU（实际 PyTorch、NumPy）。严格数据模块24项全部通过（1.746s，退出码0），包含两项新增专项；实际生产路径弱引用证实失效后已转换的块释放，全部板件继续验证，外层晚发错误优先，末块非有限覆盖早期尺寸失效。50,000板件合成参考 JSON：首块非有限原新转换次数98→1、最终组装1→0、tracemalloc 峰值4,865,724→332,271字节；首块尺寸失效转换98→98、组装1→0、峰值4,866,012→332,215字节；均降低约93.17%，错误文本一致。合法输入8,480,281字节，四字段SHA256逐项一致，峰值4,866,012→4,866,260字节。合成单次跟踪耗时见施工报告；仅代表读取 Python 跟踪分配，不代表 RSS 或学习收益。 直接相关实际 CPU 回归63项，62通过、1环境跳过、0失败/错误，36.103s，退出码0；覆盖严格数据、SQLite/spawn Dataset、独立 JSON 与固定评价。非项目 spreadsheet runtime 启动预热告警未影响测试退出。本轮未重跑完整 test_core、完整训练 CLI 或真实设备/数据。
+
+**剩余边界：** 仅限制无效 FP32 银行在首次发现失败后的数值存储；失败前已经积累的有效块仍产生相应峰值，合法训练仍需完整 FP32 银行及 EC-316 逐字段组装开销。严格 JSON 仍需读至结束，稀疏 ID、单个大 JSON 值、非 patches 元数据和其他阶段资源不变，不保证固定总内存、真实 RSS 改善或提速。目标 Windows/Python3.11/PyTorch2.10.0 cu128、CUDA BF16、真实多 worker 供数/RSS、真实数据库学习、TensorBoard/第三方 PLY、完整 test_core 与 P5 统一待验；保留 EC-01 至 EC-316 全部有效待验。
+
+- 目标环境重点验证：首块/中间块/尾块转换失败、非有限与非正尺寸混合、晚发严格语法及元数据错误；所有合法参考训练 FP32 和评价 FP64 位级不变。真实 worker 多进程 RSS、供数、正常/失败文件资源曲线与实际训练更新统一待验。
+- 完整训练 CLI/完整 test_core 本轮未重跑，不将本轮直接相关回归视作整网或目标设备验收。
+
+专项入口：
+
+- `tests.foundation_data.TestStrictData.test_training_geometry_discards_failed_banks_without_early_rejection`
+- `tests.foundation_data.TestStrictData.test_training_geometry_failed_conversion_preserves_late_validation`
+- `tests.foundation_data.TestStrictData.test_training_geometry_block_promotion_preserves_stored_bits`
+- `tests.foundation_data.TestStrictData.test_training_geometry_rejects_late_invalid_records_and_fp32_conversion`
+- `tests.foundation_data.TestSnapshot.test_datasets_consume_compact_geometry_without_changing_targets`
+- `python -m unittest -q tests.foundation_data.TestStrictData tests.foundation_data.TestSnapshot tests.geometry_metrics.TestIndependentGeometryCLI tests.fixed_evaluation`
+- `python -m unittest -v test_core（统一待验）`

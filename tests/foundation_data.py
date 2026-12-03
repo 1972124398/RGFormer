@@ -385,6 +385,94 @@ class TestStrictData(unittest.TestCase):
             with self.assertRaisesRegex(data.DataError, "invalid patches array"):
                 data._read_training_geometry(self.write(json.dumps(base), ".json"))
 
+    def test_training_geometry_discards_failed_banks_without_early_rejection(self):
+        base = json.loads((DB.parent/"references/sample_001.json").read_text())
+        template = base.pop("patches")[0]
+        convert = data._fp32_geometry_arrays
+        store = data._store_geometry_patch
+        for first_error, later_overflow, conversions, expected in (
+            ("overflow", False, 2, "non-finite FP32 conversion"),
+            ("underflow", False, 4, "size becomes nonpositive in FP32"),
+            ("underflow", True, 4, "non-finite FP32 conversion"),
+        ):
+            doc = {"patches": [dict(template, patch_id=i) for i in range(10)], **base}
+            # A successful first block must be released after block two.
+            if first_error == "overflow":
+                doc["patches"][4]["center"] = [1e100, 0., 0.]
+            else:
+                doc["patches"][4]["width"] = 1e-100
+            if later_overflow:
+                # Only the short final block reveals the higher priority.
+                doc["patches"][-1]["thickness"] = 1e100
+            raw = json.dumps(doc)
+            path = self.write(raw, ".json")
+            refs = []
+            rows = []
+
+            def observe_convert(arrays):
+                bank = convert(arrays)
+                refs.append(tuple(weakref.ref(v) for v in bank.values()))
+                return bank
+
+            def observe_store(params, row, plate, i, reference, ids):
+                if i >= 6:
+                    self.assertTrue(all(ref() is None
+                                        for bank in refs for ref in bank))
+                rows.append(i)
+                return store(params, row, plate, i, reference, ids)
+
+            with (self.subTest(first_error=first_error, later_overflow=later_overflow),
+                  patch.object(data, "_GEOMETRY_JSON_PATCH_BLOCK", 3),
+                  patch.object(data, "_GEOMETRY_JSON_READ_CHARS", 37),
+                  patch.object(data, "_fp32_geometry_arrays", new=observe_convert),
+                  patch.object(data, "_store_geometry_patch", new=observe_store),
+                  patch.object(data, "_assemble_geometry_patch_bank",
+                               side_effect=AssertionError("invalid bank assembled")) as finish):
+                with self.assertRaisesRegex(data.DataError, expected):
+                    data._read_training_geometry(path)
+                self.assertEqual(rows, list(range(10)))
+                self.assertEqual(len(refs), conversions)
+                self.assertTrue(all(ref() is None for bank in refs for ref in bank))
+                finish.assert_not_called()
+
+            full = data.read_geometry_json(path)
+            compact = data.read_geometry_json(path, retain_patches=False)
+            for key in full.parameters:
+                self.assertEqual(full.parameters[key].tobytes(),
+                                 compact.parameters[key].tobytes())
+            with self.assertRaisesRegex(data.DataError, expected):
+                full.training_tensors()
+
+    def test_training_geometry_failed_conversion_preserves_late_validation(self):
+        base = json.loads((DB.parent/"references/sample_001.json").read_text())
+        template = base.pop("patches")[0]
+        doc = {"patches": [dict(template, patch_id=i) for i in range(7)], **base}
+        for first_change in ({"width": 1e-100}, {"center": [1e100, 0., 0.]}):
+            doc["patches"][0] = dict(template, patch_id=0, **first_change)
+            raw = json.dumps(doc)
+            bad_plate = deepcopy(doc)
+            bad_plate["patches"][-1]["patch_id"] = 0
+            bad_dimension = deepcopy(doc)
+            bad_dimension["patches"][-1]["thickness"] = 0
+            cases = (
+                (json.dumps(bad_plate), "invalid/duplicate patch_id"),
+                (json.dumps(bad_dimension), "invalid finite positive number"),
+                (raw + " trailing", "extra data"),
+                (raw[:-1] + ', "extra":{"x":1,"x":2}}', "duplicate JSON key"),
+                (raw.replace('"schema_version": 1', '"schema_version": 2'),
+                 "invalid/missing schema_version"),
+                (raw[:-1] + ', "termination":"eos"}', "reference cannot contain"),
+                (raw[:-1] + ', "extra":1e999}', "outside finite float64 range"),
+            )
+            with (patch.object(data, "_GEOMETRY_JSON_PATCH_BLOCK", 3),
+                  patch.object(data, "_GEOMETRY_JSON_READ_CHARS", 37),
+                  patch.object(data, "_assemble_geometry_patch_bank",
+                               side_effect=AssertionError("invalid bank assembled"))):
+                for invalid, message in cases:
+                    with self.subTest(first_change=first_change, message=message):
+                        with self.assertRaisesRegex(data.DataError, message):
+                            data._read_training_geometry(self.write(invalid, ".json"))
+
     def test_compact_geometry_json_rejects_late_invalid_records(self):
         base = json.loads((DB.parent/"references/sample_001.json").read_text())
         first = base["patches"][0]
