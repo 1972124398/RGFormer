@@ -1,4 +1,35 @@
-# RGFormer 施工证据 · v4.1.217 / EC-217
+# RGFormer 施工证据 · v4.1.218 / EC-218
+
+## EC-218 · 6D 旋转稳定局部 JVP 与实际板件预测 Head
+
+**状态：** 生产源码施工完成，直接相关 CPU 专项通过，目标设备及累计验收待验证。输入 v4.1.217 / Git `d165547b71c852c9fe1bcdf995dae53ecfd36e1f`；输入 ZIP SHA256 `3c3a7b02ec682cb7a68126037acea839bc8c51b3e3c7c35c961c03700aa5eb5d`。
+
+### 缺陷与生产实现
+
+EC-218 自主选择 EC-217 明确保留的几何自定义算子 forward AD 缺口中的 6D 旋转参数化（DESIGN §1.1、§4.4、§8.3）。基线 v4.1.217 的实际 `rotation_6d_to_matrix` 在带反向图的 dual 调用抛出 `NotImplementedError`。`rgformer/geometry.py` 为 `_ScaledUnitize` 和 `_RotationCross` 增加 `jvp` 与真实 dual 分流（含 no_grad、无反向图）。单位化的对称 Jacobian action 复用原 `_unitize_vjp` 的三维配对行列式、近径向残差补偿及二进制物理指数回写，不从已经舍入的单位向量反推导数；原 EPS 严格退化判据和最不平行坐标轴选择仅依赖 primal，分支选定后的实际输入/可微 fallback 进入解析图。`_cross_direction` 对 `da×b+a×db` 的最多四个带符号存储 FP32 乘积联合选择，复用共享 21-limb radix-2**30 有界整数累加及 FP32 最近偶数舍入，避免两个叉积分别舍入、提前 Inf-Inf 或半次正规乘积各自归零。原普通 primal、原训练 VJP、正式旋转列轴、模型数学、配置、参数名、权重 schema 和既有 checkpoint 训练语义保持。无新增 FP64 生产算子、模型参数或持久状态。
+
+### 实际验证
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；两项新增功能专项与33项直接相关旧回归同次全部通过（35项，4.101秒，0失败、0错误、0跳过，退出码0）。局部测试覆盖实际 FP32 非连续存储、带图/no_grad/无反向图、单方向及双方向、正负宽指数抵消、真实最终 Inf、真实非有限、正负最小次正规存储字、真实径向零、近径向 `[1,±2**-80,0]` 在 `[2**100,0,0]` 方向保留第一分量 `2**-60`、第二分量 `∓2**20`，可微 fallback、普通混合导数及独立 Fraction/FP64 参考。真实 `PredictionHeads` 使用合法无隐藏层的学习投影配置，FP32/BF16 实际输入经独立输出 Head 与 `parameterize_plate` 得到旋转矩阵，普通/平行/零 raw 的 JVP 与独立 FP64（按实际 FP32 轴选择）参考一致，带图/no_grad 逐值一致，原训练反向有限。全 `TestPlateGeometry`、增量 Decoder 的真实跨步梯度及 checkpoint 等价、预测 Head 初始化、EC-217 的 GC 两项 JVP 和 EC-215 共享激活 JVP 保持通过。解释器启动的非工程 spreadsheet runtime warmup 警告和 Torch JIT 弃用警告未影响 unittest 退出码。CUDA 不可用。
+
+实际同次运行入口（完整 TestPlateGeometry 包含两项新增测试）：
+
+- `tests.foundation_geometry.TestPlateGeometry`
+- `tests.incremental_decoder.TestDecoderMath.test_prediction_head_initialization_and_fp32`
+- `tests.incremental_decoder.TestIncrementalIntegration.test_fixed_kv_history_and_cross_step_gradients`
+- `tests.incremental_decoder.TestIncrementalIntegration.test_checkpoint_equivalence`
+- `tests.geometry_convolution.TestComponents.test_gc_weight_normalization_stable_forward_ad`
+- `tests.geometry_convolution.TestComponents.test_gc_normalization_forward_ad_real_grouped_messages`
+- `tests.geometry_convolution.TestComponents.test_shared_activation_stable_forward_ad`
+
+新增专项入口：
+
+- `tests.foundation_geometry.TestPlateGeometry.test_rotation_local_stable_forward_ad`
+- `tests.foundation_geometry.TestPlateGeometry.test_rotation_prediction_head_forward_ad`
+
+### 边界与待验
+
+本轮自主范围仅为 6D 旋转的局部 `torch.autograd.forward_ad` 及真实 PredictionHeads 小容量合法线性 Head 的固定分支方向；不宣称全部默认隐藏层/整网/任意几何或监督算子 forward AD、`torch.func.jvp`、vmap、非重入 checkpoint forward AD、离散分支边界的经典导数或任意极端高阶数值。单位化复用原 FP32 近似及行列式补偿边界，不承诺全域正确舍入；叉积 JVP 在非有限中间值、非零微小乘积、结果绝对值≥2**127 或相对抵消（|result|≤mass/3，自主采用对应原成对近抵消范围的保守阈值）时选择精确乘积联合恢复，仅入选有限因子承诺单次 FP32 舍入，未选普通结果保留 FP32 近似。真实非有限和真实最终溢出不有限化，不恢复上游 BF16/FTZ 已丢失位；原 primal 叉积的数值恢复范围保持不变；角点、空间 norm/dot、监督、后续几何及跨模块累积的 forward AD 尚需独立处理。叉积 JVP 新增临时产品银行、候选 nonzero（CUDA 同步可能）与复用的65536项整数分块工作预算；预算不是全局内存上限，不声称加速。无 dual 的普通无反向图路径增加公开 dual 查询。目标 Windows/Python3.11/CUDA FP32/BF16、FTZ、实际叉积/单位化存储字、整数 scatter/reduction、候选及实际工作区、正式容量资源、长序列吞吐、真实数据学习及正常 EOS、真实 TensorBoard、第三方 PLY、P5、全量 test_core/CLI/完整训练集中待验。EC-01 至 EC-217 全部历史有效待验（含 EC-200 未完成扩展28项回归）继续保留；不要求用户逐轮分散验证。
 
 ## EC-217 · GC 含 ε 邻边权重归一化稳定 JVP 与真实分组消息
 

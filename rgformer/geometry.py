@@ -11,7 +11,8 @@ from collections.abc import Mapping, Sequence
 import torch
 from torch.nn import functional as F
 
-from .components import fp32_softplus
+from .components import (fp32_softplus, _repair_selected_product_sum,
+                         _stored_fp32_nonzero)
 from ._fp32_words import (_two_sum, _mantissa_product_parts, add_words, sum_words,
                           _exact_six_product_sum)
 from .numeric_contract import require_fp32_scalar
@@ -348,6 +349,7 @@ class _ScaledUnitize(torch.autograd.Function):
     def forward(ctx, x, units, safe):
         length = torch.linalg.vector_norm(safe, dim=-1, keepdim=True)
         ctx.save_for_backward(x, units, length)
+        ctx.save_for_forward(x, units, length)
         return safe / length
 
     @staticmethod
@@ -360,17 +362,33 @@ class _ScaledUnitize(torch.autograd.Function):
                 length = torch.linalg.vector_norm(x / units, dim=-1, keepdim=True)
             return _unitize_vjp(x, units, length, grad_output), None, None
 
+    @staticmethod
+    def jvp(ctx, dx, _dunits, _dsafe):
+        x, units, length = ctx.saved_tensors
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            # The normalization Jacobian is symmetric. Use the same
+            # original-component tangent projection, not derivatives of
+            # the detached scale or the rounded normalized output.
+            if torch.is_grad_enabled():
+                length = torch.linalg.vector_norm(x / units, dim=-1, keepdim=True)
+            return _unitize_vjp(x, units, length, dx)
+
 
 def _safe_unitize(x: torch.Tensor, fallback: torch.Tensor) -> torch.Tensor:
     # Preserve the DESIGN's scale, strict epsilon test and fallback axis.
     # The units and discrete fallback choice are numerical, not learned
     # geometry. The analytic VJP acts directly on the selected input.
     with torch.no_grad():
-        d = x.abs().amax(dim=-1, keepdim=True).clamp_min(EPS)
-        y = x / d
+        # no_grad disables reverse AD only. Strip duals from the
+        # numerical units and the discrete branch decision as well.
+        primal = x.detach()
+        d = primal.abs().amax(dim=-1, keepdim=True).clamp_min(EPS)
+        y = primal / d
         small = torch.linalg.vector_norm(y, dim=-1, keepdim=True) < EPS / d
-        safe = torch.where(small, fallback, y)
-    if torch.is_grad_enabled() and (x.requires_grad or fallback.requires_grad):
+        safe = torch.where(small, fallback.detach(), y)
+    if (torch.is_grad_enabled() and (x.requires_grad or fallback.requires_grad)
+            or torch.autograd.forward_ad.unpack_dual(x).tangent is not None
+            or torch.autograd.forward_ad.unpack_dual(fallback).tangent is not None):
         selected = torch.where(small, fallback, x)
         units = d.masked_fill(small, 1)
         return _ScaledUnitize.apply(selected, units, safe)
@@ -396,7 +414,7 @@ def rotation_6d_to_matrix(raw: torch.Tensor) -> torch.Tensor:
         # differentiable path recompute with the selected b, as before.
         # This keeps the unselected direction out of the live cross VJP.
         with torch.no_grad():
-            q = _rotation_cross(u, bhat)
+            q = _rotation_cross(u.detach(), bhat.detach())
             parallel = torch.linalg.vector_norm(q, dim=-1, keepdim=True) < EPS
         bhat = torch.where(parallel, axis, bhat)
         q = _rotation_cross(u, bhat)
@@ -933,16 +951,66 @@ def _cross_value(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     return torch.where(near, recovered, ordinary)
 
 
+def _cross_direction(a, b, da, db):
+    """Bilinear JVP with joint signed products before selected rounding.
+
+    Each component is da_j*b_k - da_k*b_j + a_j*db_k - a_k*db_j.
+    A separately rounded pair of crosses can lose the residual, form
+    Inf-Inf or drop two half-subnormal contributions. Keep the ordinary
+    analytic expression live; repair selected lanes from the stored
+    factors using the shared bounded FP32 product accumulator.
+    """
+    factors = []
+    products = []
+    for left, right in ((da, b), (a, db)):
+        if left is None or right is None:
+            continue
+        l = torch.stack((left.roll(-1, -1), -left.roll(1, -1)), -1)
+        r = torch.stack((right.roll(1, -1), right.roll(-1, -1)), -1)
+        factors.extend((l, r))
+        products.append(l * r)
+    if not products:
+        return torch.zeros_like(a)
+    ordinary = products[0].sum(-1)
+    if len(products) == 2:
+        ordinary = ordinary + products[1].sum(-1)
+    # Metadata only: the exact accumulator rejects genuinely nonfinite
+    # factors, retaining the ordinary result for those components.
+    info = torch.finfo(torch.float32)
+    with torch.no_grad():
+        magnitude = torch.cat([p.detach().abs() for p in products], -1)
+        mass = magnitude.sum(-1)
+        result = ordinary.detach().abs()
+        # A nonzero pair rounded to a subnormal/zero can affect the
+        # final rounding even if another contribution is normal.
+        tiny_product = torch.zeros_like(result, dtype=torch.bool)
+        for l, r, p in zip(factors[::2], factors[1::2], products):
+            # Stored-word nonzero also recognizes subnormals on FTZ
+            # devices; actual nonfinite values are handled downstream.
+            ln = _stored_fp32_nonzero(l)
+            rn = _stored_fp32_nonzero(r)
+            tiny_product |= (ln & rn & (p.detach().abs() < info.tiny)).any(-1)
+        candidates = (tiny_product | ~torch.isfinite(mass)
+                      | ~torch.isfinite(result)
+                      | ((mass > 0) & (result <= mass / 3))
+                      | (result >= 2.0 ** 127))
+    return _repair_selected_product_sum(ordinary, candidates, *factors)
+
+
 class _RotationCross(torch.autograd.Function):
-    """Bilinear cross product; keep the analytic VJP independent of rounding."""
+    """Bilinear cross product; analytic VJP/JVP independent of rounding."""
 
     @staticmethod
     def forward(ctx, a, b):
         ctx.save_for_backward(a, b)
+        ctx.save_for_forward(a, b)
+        ctx.set_materialize_grads(False)
         return _cross_value(a, b)
 
     @staticmethod
     def backward(ctx, grad_output):
+        if grad_output is None:
+            return None, None
         a, b = ctx.saved_tensors
         with torch.autocast(device_type=a.device.type, enabled=False):
             # g·(da×b + a×db) = da·(b×g) + db·(g×a).
@@ -954,11 +1022,19 @@ class _RotationCross(torch.autograd.Function):
             db = _rotation_cross(grad_output, a) if ctx.needs_input_grad[1] else None
         return da, db
 
+    @staticmethod
+    def jvp(ctx, da, db):
+        a, b = ctx.saved_tensors
+        with torch.autocast(device_type=a.device.type, enabled=False):
+            return _cross_direction(a, b, da, db)
+
 
 def _rotation_cross(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     # Internal equal-shape FP32 vectors; all callers are inside the explicit
     # geometry FP32 context. The backward also enters that context.
-    if torch.is_grad_enabled() and (a.requires_grad or b.requires_grad):
+    if (torch.is_grad_enabled() and (a.requires_grad or b.requires_grad)
+            or torch.autograd.forward_ad.unpack_dual(a).tangent is not None
+            or torch.autograd.forward_ad.unpack_dual(b).tangent is not None):
         return _RotationCross.apply(a, b)
     return _cross_value(a, b)
 

@@ -1,12 +1,17 @@
-RGFormer v4.1.217 / EC-217 · 本轮施工交付记录
+RGFormer v4.1.218 / EC-218 · 本轮施工交付记录
 
-输入包：102-ad68371c-4615-46d9-8ff6-c8569ddb6686-RGFormer_Construction_216_v4.1.216.zip
-输入 SHA256：890c15806bb91228367d4c29dba6d3d121b432656306dd371bf7327083c98858
-输入 Git HEAD：c4d29334bd8936224844f4ec76be3a54a1c4e15d
-本轮：EC-217 · GC 含 ε 邻边权重归一化稳定 JVP 与真实分组消息
+输入包：103-913015f3-1da5-4fe3-b57f-d09c5f25771c-RGFormer_Construction_217_v4.1.217.zip
+输入 SHA256：3c3a7b02ec682cb7a68126037acea839bc8c51b3e3c7c35c961c03700aa5eb5d
+输入 Git HEAD：d165547b71c852c9fe1bcdf995dae53ecfd36e1f
+本轮：EC-218 · 6D 旋转稳定局部 JVP 与实际板件预测 Head
 
-EC-217 自主选择 EC-216 明确保留的 GC 含 ε 权重归一化 forward AD 缺口（DESIGN §3.2、§8.3）。基线实测 `_normalize_gc_weights` 的真实 dual 在有反向图时抛出 `NotImplementedError`；no_grad 时 w=[1,0,0]、dw=[1,0,0] 的主边方向为 9.5367431640625e-7，未保留正确 ε 残余。`rgformer/convolution.py` 为 `_GCWeightNormalization` 增加 JVP 与实际 dual 分流，保持普通前向及既有 VJP 不变。归一化雅可比非对称：JVP 为 `(dw-p*sum(dw))/D`，不能直接复用 VJP 的加权 upstream 点积。普通局部方向保留活的解析图；有限宽方向用 2**-96 工作单位控制中间范围。对选中的有限风险行，从实际存储因子共享累计 W=sum(w)、T=sum(dw)，按 `dw_i*(W+EPS)-w_i*T` 在 2**-298 整数单位构造精确有符号分子，复用既有 EPS 拆字、存储 FP32 D=EPS+sum(w)、radix-2**30 累加及除 D**2 最近偶数舍入。W/T 分别使用10/12 limb 有界质量，22 limb 分子容纳最宽方向和安全 scatter 下标；按原65536项工作预算分行与分邻边块，无 K×K Jacobian 或新增 FP64 生产算子。修复值与解析图分离，普通 mixed AD 保持两因子依赖；无效方向先 mask，真实非有限不进入整数恢复。主边 JVP 恢复为约 9.99998e-7，宽方向相消和方向和超范围也保留可表示最终结果。原正式公式、配置、模型参数、权重 schema、训练 VJP 与 checkpoint 语义不变。同时发现输入包 VERSION 为4.1.216、`rgformer.__version__` 仍为4.1.215，本轮两处同步为4.1.217。
+EC-218 自主选择 EC-217 明确保留的几何自定义算子 forward AD 缺口中的 6D 旋转参数化（DESIGN §1.1、§4.4、§8.3）。基线 v4.1.217 的实际 `rotation_6d_to_matrix` 在带反向图的 dual 调用抛出 `NotImplementedError`。`rgformer/geometry.py` 为 `_ScaledUnitize` 和 `_RotationCross` 增加 `jvp` 与真实 dual 分流（含 no_grad、无反向图）。单位化的对称 Jacobian action 复用原 `_unitize_vjp` 的三维配对行列式、近径向残差补偿及二进制物理指数回写，不从已经舍入的单位向量反推导数；原 EPS 严格退化判据和最不平行坐标轴选择仅依赖 primal，分支选定后的实际输入/可微 fallback 进入解析图。`_cross_direction` 对 `da×b+a×db` 的最多四个带符号存储 FP32 乘积联合选择，复用共享 21-limb radix-2**30 有界整数累加及 FP32 最近偶数舍入，避免两个叉积分别舍入、提前 Inf-Inf 或半次正规乘积各自归零。原普通 primal、原训练 VJP、正式旋转列轴、模型数学、配置、参数名、权重 schema 和既有 checkpoint 训练语义保持。无新增 FP64 生产算子、模型参数或持久状态。
 
-Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，CPU线程2，新增2项功能专项及18项直接相关旧回归同次全部通过（20项，2.543秒，0失败、0错误、0跳过，退出码0）。独立 Fraction 最近偶数参考核对选中行实际 FP32 存储值，覆盖正负方向、2**100 宽跨度相消、有限最大值方向和超范围、次正规尾、零权重、无效 NaN 方向、全空行、非连续分组/广播 mask、强制跨行与邻边分块、带图/no_grad/无反向图。独立 FP64 参考验证普通 reverse-on-forward mixed AD 的权重与方向依赖；空轴与真实非有限传播通过。真实分组 GeometryConvolution 经学习 edge logit、Sigmoid、含 ε 归一化、固定消息、尺度融合与输出投影，在 FP32/BF16、正负方向、两种 chunk、no_grad 与带图模式得到独立 ε 导数参考，NaN padding 与全空样本隔离，普通训练反向有限。旧 GC 精确 VJP、真实分组边梯度、直接公式、GC/CGC 消息及 CPU BF16 和共享加权/Softmax JVP 回归通过。解释器启动时与工程无关的 spreadsheet runtime warmup 警告及 Torch JIT 弃用警告不影响 unittest 退出码。
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；两项新增功能专项与33项直接相关旧回归同次全部通过（35项，4.101秒，0失败、0错误、0跳过，退出码0）。局部测试覆盖实际 FP32 非连续存储、带图/no_grad/无反向图、单方向及双方向、正负宽指数抵消、真实最终 Inf、真实非有限、正负最小次正规存储字、真实径向零、近径向 `[1,±2**-80,0]` 在 `[2**100,0,0]` 方向保留第一分量 `2**-60`、第二分量 `∓2**20`，可微 fallback、普通混合导数及独立 Fraction/FP64 参考。真实 `PredictionHeads` 使用合法无隐藏层的学习投影配置，FP32/BF16 实际输入经独立输出 Head 与 `parameterize_plate` 得到旋转矩阵，普通/平行/零 raw 的 JVP 与独立 FP64（按实际 FP32 轴选择）参考一致，带图/no_grad 逐值一致，原训练反向有限。全 `TestPlateGeometry`、增量 Decoder 的真实跨步梯度及 checkpoint 等价、预测 Head 初始化、EC-217 的 GC 两项 JVP 和 EC-215 共享激活 JVP 保持通过。解释器启动的非工程 spreadsheet runtime warmup 警告和 Torch JIT 弃用警告未影响 unittest 退出码。CUDA 不可用。
 
-自主范围为 GC 权重归一化和固定几何真实分组 GC 的局部 `torch.autograd.forward_ad` 特征方向（不启用 checkpoint）。选择条件为方向最大幅值≥2**96、方向和或残差相对抵消（32×FP32 epsilon）、非有限中间结果、极小/上界结果及极小竞争项；仅入选且满足有限非负权重、有限方向、有限存储 D 的行承诺上述数学分子的单次舍入。普通未选行仍为 FP32 近似；不恢复上游 BF16/FTZ 已丢失位，不有限化真实非有限，不承诺宽/极端混合高阶导数正确舍入。现有 VJP 的 `_RepairedGCWeightVJP` 仍无独立 jvp，故不宣称 forward-over-reverse、任意整网 forward AD、几何/监督自定义算子、离散索引微分、非重入 checkpoint forward AD、torch.func.jvp 或 vmap 支持。新增 JVP 候选选择、索引 nonzero（目标设备同步可能）、22 limb 工作区和整行方向/修复银行的实际资源成本待测；65536项为局部工作预算非全局内存上限。无 dual 且无反向图路径新增公开 unpack_dual 查询，不宣称加速。CUDA 不可用；目标 Windows/Python3.11/CUDA FP32/BF16、FTZ、整数 scatter/reduction、正式容量资源、长序列吞吐、真实数据学习与正常 EOS、真实 TensorBoard、第三方 PLY、P5 实测、全量 test_core/CLI/完整训练均待最终集中验证。EC-01 至 EC-216 全部历史有效待验（含 EC-200 未完成扩展28项回归）继续保留；不要求用户逐轮分散验证。
+本轮自主范围仅为 6D 旋转的局部 `torch.autograd.forward_ad` 及真实 PredictionHeads 小容量合法线性 Head 的固定分支方向；不宣称全部默认隐藏层/整网/任意几何或监督算子 forward AD、`torch.func.jvp`、vmap、非重入 checkpoint forward AD、离散分支边界的经典导数或任意极端高阶数值。单位化复用原 FP32 近似及行列式补偿边界，不承诺全域正确舍入；叉积 JVP 在非有限中间值、非零微小乘积、结果绝对值≥2**127 或相对抵消（|result|≤mass/3，自主采用对应原成对近抵消范围的保守阈值）时选择精确乘积联合恢复，仅入选有限因子承诺单次 FP32 舍入，未选普通结果保留 FP32 近似。真实非有限和真实最终溢出不有限化，不恢复上游 BF16/FTZ 已丢失位；原 primal 叉积的数值恢复范围保持不变；角点、空间 norm/dot、监督、后续几何及跨模块累积的 forward AD 尚需独立处理。叉积 JVP 新增临时产品银行、候选 nonzero（CUDA 同步可能）与复用的65536项整数分块工作预算；预算不是全局内存上限，不声称加速。无 dual 的普通无反向图路径增加公开 dual 查询。目标 Windows/Python3.11/CUDA FP32/BF16、FTZ、实际叉积/单位化存储字、整数 scatter/reduction、候选及实际工作区、正式容量资源、长序列吞吐、真实数据学习及正常 EOS、真实 TensorBoard、第三方 PLY、P5、全量 test_core/CLI/完整训练集中待验。EC-01 至 EC-217 全部历史有效待验（含 EC-200 未完成扩展28项回归）继续保留；不要求用户逐轮分散验证。
+
+
+实际测试入口和边界：CONSTRUCTION_REPORT.md
+待最终集中验证：DEFERRED_VALIDATION.md
+交付：完整 RGFormer 源码、文档、测试、人工联调样例与原有本地 Git 历史；VERSION 与 rgformer.__version__ 同步为 4.1.218。
