@@ -12,9 +12,8 @@ import torch
 
 from .checkpoint import load_checkpoint_model
 from .data import read_xyz
-from .export import (INFERENCE_FILENAMES, prepare_result_directory,
-                     prediction_document, write_json_result, write_plate_ply,
-                     write_xyz_ply)
+from .export import (prediction_document, reserve_inference_directory,
+                     write_json_result, write_plate_ply, write_xyz_ply)
 from .generation import (GenerationResult, eos_logit_threshold, generate,
                          generation_session, sample_inference_input)
 from .metrics import parameters_from_plates
@@ -47,7 +46,22 @@ def run_inference(*, checkpoint: Path, input_path: Path, output: Path,
     run.json is written last so it cannot claim a completed export before the
     requested geometry files have been written. No file is overwritten.
     """
-    output = prepare_result_directory(output, INFERENCE_FILENAMES)
+    # Claim the entire inference namespace before expensive model/input
+    # loading; a competing invocation cannot run an unusable generation.
+    # Hold it through run.json (the final completion record), also for
+    # diagnostic exports and every exceptional exit.
+    with reserve_inference_directory(output) as reserved:
+        return _run_reserved_inference(
+            checkpoint=checkpoint, input_path=input_path, output=reserved,
+            weights=weights, eos_threshold=eos_threshold,
+            timeout_seconds=timeout_seconds, device=device, cancelled=cancelled)
+
+
+def _run_reserved_inference(*, checkpoint: Path, input_path: Path, output: Path,
+                            weights: str | None, eos_threshold: float | None,
+                            timeout_seconds: float | None,
+                            device: str | torch.device, cancelled) -> GenerationResult:
+    """Execute one deployment while the caller owns its result namespace."""
     if eos_threshold is not None:
         eos_logit_threshold(eos_threshold)
     _timeout(timeout_seconds)

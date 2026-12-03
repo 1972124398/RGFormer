@@ -16,6 +16,8 @@ import torch
 
 import evaluate
 import infer
+import rgformer.export as result_export
+import rgformer.inference as inference_impl
 from rgformer.checkpoint import atomic_save_checkpoint, CheckpointError
 from rgformer.data import read_geometry_json, read_xyz
 from rgformer.export import (
@@ -398,6 +400,133 @@ class TestRealInference(unittest.TestCase):
         self.assertIsNone(read_ply(new/"model.ply")[2])
         self.assertEqual(torch.load(self.model, weights_only=True)["inference_config"],
                          payload["inference_config"])
+
+    def test_competing_inferences_rejected_before_model_load(self):
+        atomic_save_checkpoint(self.model, self.payload)
+        out = self.root/"shared inference"
+        out.mkdir()
+        unrelated = out/"notes.txt"
+        unrelated.write_bytes(b"keep")
+        marker = out/".rgformer-inference.lock"
+        original_write = inference_impl.write_json_result
+        original_decode = RGFormer.decode_step
+        calls = 0
+        competed = False
+
+        def decode(model, *args, **kwargs):
+            nonlocal calls
+            prediction, state = original_decode(model, *args, **kwargs)
+            calls += 1
+            # A real ADD followed by EOS, without changing geometry.
+            return prediction._replace(eos_logits=torch.full_like(
+                prediction.eos_logits, -5. if calls == 1 else 5.)), state
+
+        def publish(path, document):
+            nonlocal competed
+            if path.name == "patches.json" and not competed:
+                competed = True
+                self.assertTrue(marker.is_file())
+                self.assertFalse(path.exists())
+                with self.assertRaisesRegex(FileExistsError, "inference directory already reserved"):
+                    self.deploy(out, weights="ema", timeout_seconds=10.)
+                # CLI uses the same adapter, and must reject without
+                # starting a second generation or removing the active marker.
+                def cpu_adapter(**kwargs):
+                    return run_inference(**kwargs, device="cpu")
+                stderr = io.StringIO()
+                with patch("rgformer.model.run_inference", side_effect=cpu_adapter), redirect_stderr(stderr):
+                    status = infer.main(["--checkpoint", str(self.model), "--input",
+                                         str(self.scan), "--output", str(out), "--weights", "ema"])
+                self.assertEqual(status, 1)
+                self.assertIn("inference directory already reserved", stderr.getvalue())
+                self.assertTrue(marker.is_file())
+                self.assertFalse(path.exists())
+            return original_write(path, document)
+
+        with patch.object(inference_impl, "load_checkpoint_model",
+                          wraps=inference_impl.load_checkpoint_model) as load, \
+             patch.object(inference_impl, "write_json_result", side_effect=publish), \
+             patch.object(RGFormer, "decode_step", decode):
+            result = self.deploy(out, weights="raw", timeout_seconds=10.)
+        self.assertTrue(competed)
+        self.assertEqual(load.call_count, 1)
+        self.assertEqual((calls, result.termination, result.plate_count), (2, "eos", 1))
+        self.assertFalse(marker.exists())
+        self.assertEqual(unrelated.read_bytes(), b"keep")
+        self.assertEqual(set(p.name for p in out.iterdir()), set(INFERENCE_FILENAMES) | {"notes.txt"})
+        run = json.loads((out/"run.json").read_text())
+        self.assertEqual((run["weights_kind"], run["plate_count"], run["termination"]),
+                         ("raw", 1, "eos"))
+        doc = read_geometry_json(out/"patches.json", reference=False)
+        for key, tensor in result.plates[0].as_dict().items():
+            np.testing.assert_array_equal(doc.parameters[key][0], tensor[0].numpy())
+        self.assertEqual(len(read_ply(out/"model.ply")[0]), 8)
+        self.assertEqual(len(read_ply(out/"midplanes.ply")[0]), 4)
+        np.testing.assert_array_equal(read_ply(out/"input_xyz.ply")[0],
+                                      read_xyz(self.scan).numpy())
+
+    def test_inference_reservation_rechecks_after_prior_publication(self):
+        atomic_save_checkpoint(self.model, self.payload)
+        out = self.root/"late publication"
+        original_prepare = result_export.prepare_result_directory
+        entered = False
+
+        def prepare(path, filenames):
+            nonlocal entered
+            directory = original_prepare(path, filenames)
+            if not entered:
+                entered = True
+                # The original caller has passed preflight but not yet
+                # acquired its marker. Another invocation wins and completes.
+                self.assertTrue(self.deploy(out, weights="ema", timeout_seconds=10.).normal_eos)
+            return directory
+
+        with patch.object(result_export, "prepare_result_directory", side_effect=prepare), \
+             patch.object(inference_impl, "load_checkpoint_model",
+                          wraps=inference_impl.load_checkpoint_model) as load:
+            with self.assertRaisesRegex(FileExistsError, "result already exists"):
+                self.deploy(out, weights="raw", timeout_seconds=10.)
+        self.assertTrue(entered)
+        self.assertEqual(load.call_count, 1)
+        self.assertEqual(set(p.name for p in out.iterdir()), set(INFERENCE_FILENAMES))
+        self.assertEqual(json.loads((out/"run.json").read_text())["weights_kind"], "ema")
+
+    def test_inference_reservation_failure_retry_and_partial_publication(self):
+        atomic_save_checkpoint(self.model, self.payload)
+        out = self.root/"retry"
+        out.mkdir()
+        marker = out/".rgformer-inference.lock"
+        marker.write_bytes(b"foreign reservation")
+        with patch.object(inference_impl, "load_checkpoint_model",
+                          side_effect=AssertionError("loaded before reservation")):
+            with self.assertRaisesRegex(FileExistsError, "already reserved"):
+                self.deploy(out)
+        self.assertEqual(marker.read_bytes(), b"foreign reservation")
+        marker.unlink()  # Test owns this deliberately seeded stale marker.
+
+        for error in (OSError("injected load failure"), KeyboardInterrupt("stop")):
+            with patch.object(inference_impl, "load_checkpoint_model", side_effect=error):
+                with self.assertRaises(type(error)):
+                    self.deploy(out)
+            self.assertEqual(list(out.iterdir()), [])
+        # No result was published: the namespace is available again.
+        self.assertTrue(self.deploy(out, timeout_seconds=10.).normal_eos)
+        self.assertFalse(marker.exists())
+
+        partial = self.root/"partial export"
+        with patch.object(inference_impl, "write_plate_ply",
+                          side_effect=OSError("injected mesh failure")):
+            with self.assertRaisesRegex(OSError, "injected mesh failure"):
+                self.deploy(partial, timeout_seconds=10.)
+        # Preserve the complete first file, but no completion record;
+        # release only our marker. Existing result names still block retry.
+        self.assertEqual(set(p.name for p in partial.iterdir()), {"patches.json"})
+        before = (partial/"patches.json").read_bytes()
+        with patch.object(inference_impl, "load_checkpoint_model",
+                          side_effect=AssertionError("loaded despite partial results")):
+            with self.assertRaises(FileExistsError):
+                self.deploy(partial)
+        self.assertEqual((partial/"patches.json").read_bytes(), before)
 
     def test_actual_add_and_partial_numerical_error(self):
         atomic_save_checkpoint(self.model, self.payload)

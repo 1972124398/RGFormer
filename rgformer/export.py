@@ -136,50 +136,61 @@ INFERENCE_FILENAMES = ("model.ply", "patches.json", "run.json",
 # incomplete JSON export cannot be mistaken for the new score's reference.
 JSON_EVALUATION_FILENAMES = ("metrics.json", "reference.ply")
 _EVALUATION_RESERVATION = ".rgformer-evaluation.lock"
+_INFERENCE_RESERVATION = ".rgformer-inference.lock"
 
 
 @contextmanager
-def reserve_evaluation_directory(output: str | Path):
-    """Reserve the shared independent-evaluation output namespace.
+def _reserve_result_directory(output: str | Path, filenames: tuple[str, ...],
+                              marker_name: str, operation: str):
+    """Hold an exclusive result namespace from preflight through publication.
 
-    The exclusive marker covers preflight, computation and all publications,
-    including diagnostic metrics on failure. Both evaluation modes cooperate;
-    single-file writers retain their own no-replace protection. Unrelated
-    output files remain allowed. A killed process may leave the marker behind:
-    never steal it or remove another invocation's reservation automatically.
+    Separate inference and evaluation namespaces may share a directory.
+    Individual files still have their own atomic no-replace publication.
+    Never steal a marker: a killed owner may have left it behind.
     """
-    output = prepare_result_directory(output, JSON_EVALUATION_FILENAMES)
-    marker = output / _EVALUATION_RESERVATION
-    # O_EXCL is the ownership boundary, including dangling symlinks.
-    # A failed open must never enter the cleanup path.
+    output = prepare_result_directory(output, filenames)
+    marker = output / marker_name
+    # A failed exclusive open must never enter the cleanup path.
     try:
         fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
     except FileExistsError as exc:
         raise FileExistsError(
-            f"evaluation directory already reserved (active run or stale marker): {marker}"
+            f"{operation} directory already reserved (active run or stale marker): {marker}"
         ) from exc
     try:
         os.close(fd)
-        # A previous invocation may have published and released its marker
+        # Another invocation may have published and released its marker
         # between our first preflight and exclusive creation.
-        prepare_result_directory(output, JSON_EVALUATION_FILENAMES)
+        prepare_result_directory(output, filenames)
         yield output
     except BaseException as exc:
         try:
             marker.unlink()
         except OSError as cleanup_error:
-            exc.add_note(f"evaluation reservation cleanup failed: {cleanup_error!r}")
+            exc.add_note(f"{operation} reservation cleanup failed: {cleanup_error!r}")
         raise
     else:
         try:
             marker.unlink()
         except OSError as cleanup_error:
-            # Successful outputs are already committed. A cleanup failure
-            # must not relabel that publication as a failed evaluation.
+            # Already-published results must not be relabeled as failed
+            # just because the reservation could not be removed.
             _LOGGER.warning(
-                "evaluation completed but could not remove reservation %s: %r",
-                marker, cleanup_error,
+                "%s completed but could not remove reservation %s: %r",
+                operation, marker, cleanup_error,
             )
+
+
+def reserve_evaluation_directory(output: str | Path):
+    """Reserve the namespace shared by both independent evaluation modes."""
+    return _reserve_result_directory(output, JSON_EVALUATION_FILENAMES,
+                                     _EVALUATION_RESERVATION, "evaluation")
+
+
+def reserve_inference_directory(output: str | Path):
+    """Reserve every inference filename before loading weights or input."""
+    return _reserve_result_directory(output, INFERENCE_FILENAMES,
+                                     _INFERENCE_RESERVATION, "inference")
 
 
 _TERMINATIONS = frozenset(("eos", "timeout", "cancelled", "numerical_error",

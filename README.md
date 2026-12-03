@@ -1,14 +1,14 @@
-# RGFormer · v4.1.304 / EC-304
+# RGFormer · v4.1.305 / EC-305
 
-**当前状态：** EC-304 已完成训练 run 目录归属与 best/last 来源一致性修复及直接相关 CPU 回归；目标 Windows、CUDA 与真实学习验收仍待完成。
+**当前状态：** EC-305 已完成独立推理结果命名空间独占与重复生成阻断及直接相关 CPU 回归；目标 Windows、CUDA 与真实学习验收仍待完成。
 
-当前基线：v4.1.304 / EC-304；输入 v4.1.303 / `454db58c599bcd136f9fa49980ef391c560ce13e`（ZIP SHA256 `ad41658f3e01de148fe80b4669a845d71e735dc533af02c47f88dd5e355a0a58`）；下一次有效生产修复为 EC-305。
+当前基线：v4.1.305 / EC-305；输入 v4.1.304 / `c9b86c00952daaa94d049d80b46e481a73f9b326`（ZIP SHA256 `1297f065afe5109358ceeb15fefe1a9fa57dfdcce1a13911dc02b33c37f5f7da`）；下一次有效生产修复为 EC-306。
 
-**本轮生产修复：训练 run 目录独占归属与 best/last 来源一致性。** 依据 DESIGN §8.5、§11.1，延续 EC-302 的单文件原子发布。原 `CheckpointWriter` 构造仅检查目录为空，两个真实训练 run 可在首次保存前分别取得回调；先完成空 EOS 评价的 run A 仅保存 last.pt，后完成非空 EOS 评价的 run B 先保存 best.pt，再因 last.pt 冲突失败，最终两份有效模型具有不同 run_id。现直接回调与 CLI 共用 `_claim_training_directory`，在构造阶段通过独占创建 `.rgformer-training-owner.json` 取得整个目录归属，二次检查其他文件并写入、flush/fsync 实际 run_id；成功认领后永久保留该记录（包括未启动、异常及取消的 run），拒绝任何新 writer 复用同一目录；仅未成功认领的异常清理自有记录，不删除既有文件。竞争者在计算或写入日志/权重前被拒绝，不能跨 run 混合 best/last。保存入口同时核对 payload.run_id 和 checkpoint_type 与本 writer/目标一致。保留 EC-302 首次无覆盖/已拥有文件原子替换、best/last 保存顺序、schema2、实际评价与训练数学。无新配置或依赖；模型部署仅依赖模型文件，不读取归属记录。
+**本轮生产修复：独立推理结果命名空间独占与重复生成阻断。** 依据 DESIGN §6.2、§10.2、§11.1，接续 EC-301 单文件原子发布及 EC-303 评价命名空间保护。原独立推理仅在模型加载前检查结果名，两个调用可先后完成各自真实生成，再在 patches.json 无覆盖发布处竞争；落败方已无谓执行加载、采样及网络计算。现 `rgformer/export.py` 将既有评价独占预留抽为共享 `_reserve_result_directory`，独立推理使用单独 `.rgformer-inference.lock`，以 O_CREAT|O_EXCL 在权重及 TXT 读取前独占全部推理结果名，取得后再次检查含未启用可选文件的完整保留名，持有至 run.json 最后发布或异常退出。`rgformer/inference.py` 的公开入口与 CLI 均经该作用域；竞争者计算前拒绝，异常/取消仅释放自有标记，保留已有及已完整发布的文件，清理失败保持原异常或告警。评价命名空间、原推理文件格式、raw/EMA 权重选择、生成/EOS/超时、失败诊断、模型及训练数学保持不变；无新配置或依赖。
 
-**实测：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，NumPy 2.3.5、SciPy 1.17.0、PyYAML 6.0.3；OMP/MKL/OpenBLAS=2。修复前两次真实小容量训练各完成一个 update，利用 EOS 动作 hook 分别产生空 EOS 和一次 ADD 后 EOS；先保存 run A last，后保存 run B best 并在 last 冲突处报错，实际 torch.load 确认不同 run_id。修复后新增3项功能测试：双方均通过旧预检后的独占竞争、晚发外部文件与认领 fsync 错误/取消清理、直接回调认领后 CLI 拒绝且不启动模型或日志；扩展原真实两 update、best/last 严格回读、取消保全与 CLI 实际日志一致性测试。`python -m unittest -q tests.checkpoint_files tests.training_cli` 实际18项，27.261s，17通过、1项实际 TensorBoard 读回因依赖缺失跳过，0失败/错误，退出0。无 CUDA，宿主无关 spreadsheet runtime warmup 警告未影响测试退出。
+**实测：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，NumPy 2.3.5、SciPy 1.17.0、PyYAML 6.0.3；OMP/MKL/OpenBLAS=2。修复前在首次真实推理即将发布 patches.json 时插入第二次真实推理，两次均完成 EOS、各1个解码步；EMA 竞争调用成功，raw 首次调用在发布处报 FileExistsError。并未观察到原版推理文件混合；问题为迟发冲突及无效重复生成，不宣称复现 GPU OOM。修复后新增3项真实功能测试：已有活动推理时 API/CLI 竞争均在模型加载前拒绝，首次预检后先前所有者已发布并释放的二次预检，旧标记保全、加载错误/KeyboardInterrupt 清理及重试、部分已完整发布文件保全。实际 ADD/EOS、板件 JSON、实体/中面 PLY 与原始 XYZ 均回读。直接执行 `unittest` 范围 `tests.inference_exports`、`tests.geometry_metrics.TestIndependentGeometryCLI`、`tests.checkpoint_files.TestCheckpointFiles.test_independent_checkpoint_and_json_share_output_reservation`，23项，11.579s，0失败/错误/跳过，退出0。新增测试初次编辑存在多余行续接符，运行前已修复；宿主无关 spreadsheet runtime warmup 警告未影响最终测试。
 
-**剩余边界：** 本轮自主选择训练目录归属为唯一 EC。新增永久归属 JSON 为普通 run 元数据，不是模型权重字段、训练恢复状态或可抢占租约。成功构造 writer 即消耗此新 run 目录，即使尚无日志或权重，也应另选新目录；不自动移除成功归属记录。普通认领失败及取消尝试删除本次创建的记录；强制终止或清理权限失败可能遗留记录，安全拒绝复用。仅保证兼容本协议且不外部修改目录/归属文件的调用；不保证跨文件事务、非合作写入者防护或断电持久性。Windows 原生独占创建、特殊/网络文件系统、实际多进程竞争压力、清理失败分支、目标 Windows/Python3.11/CUDA/BF16、TensorBoard、第三方 PLY、真实数据库学习与 P5 待统一验证。未重跑全量 test_core；保留 EC-01 至 EC-303 全部有效待验。
+**剩余边界：** 本轮自主选择推理输出命名空间独占为唯一 EC。预留标记仅在本次推理期间存在，不是永久 run 归属、全目录锁或跨文件事务；评价使用独立标记，允许两种互不冲突的结果名共存。正常失败/取消清理自有标记，已有完整文件始终保留；强制终止或清理权限错误可能遗留标记，仅确认无活动推理后人工移除，或另选目录；已有结果名仍阻止复用。仅保证合作调用，不防护外部替换目录/标记、非合作写入者，不保证多文件事务、断电持久性或不同目录并行推理的全局 Torch 状态隔离。Windows 原生 O_EXCL/rename、特殊/网络文件系统、真实多进程竞争与清理失败分支、目标 Windows/Python3.11/CUDA/BF16、TensorBoard、第三方 PLY、真实数据库学习与 P5 统一待验。本轮未重跑全量 test_core 或完整 CLI/训练，不将 CPU 局部回归视作目标验收；保留 EC-01 至 EC-304 全部有效待验。
 
 历轮施工证据统一查阅 `CONSTRUCTION_REPORT.md`，全部有效待验查阅 `DEFERRED_VALIDATION.md`，验收状态查阅 `CONSTRUCTION_CHECKLIST.md`。整理前入口文档原文保留在 Git 提交 `d2f9f55563fb46d408998572d47e1f47bae85836`（例如 `git show d2f9f55563fb46d408998572d47e1f47bae85836:AGENTS.md`），不在现行入口反复复制历史记录。
 
@@ -37,7 +37,7 @@
 | `tools/check_package.py` | 标准库联调材料核验脚本（不是模型实现或生产数据审查器） |
 | `PACKAGE_CHECK.txt` | 原施工包静态/人工样例检查记录 |
 | `FINAL_PACKAGE_CHECK.txt` | 当前基线、本轮实测与历史交付记录（非模型验收报告） |
-| `CONSTRUCTION_REPORT.md` | 当前施工证据、关键历史实测及最新 EC-304 记录 |
+| `CONSTRUCTION_REPORT.md` | 当前施工证据、关键历史实测及最新 EC-305 记录 |
 | `DEFERRED_VALIDATION.md` | 累计环境待验证事项及后续联调要求 |
 | `VERSION` | 工程交付版本（独立于技术规范版本） |
 | `SHA256SUMS.txt` | 当前施工快照完整性清单 |
@@ -76,7 +76,7 @@ py -3.11 -m venv .venv
 
 可直接使用以下开工指令：
 
-> 以本包 v4.1.304 / EC-304 为当前基线接续施工，下一次有效生产修复编号 EC-305。先核对 FINAL_PACKAGE_CHECK.txt 中最近一次实际回归。通读 AGENTS.md、DESIGN、DATA_SPEC、整体施工方案、当前状态、最新实测证据及待验事项；继承全部现有实现，按正式规范选择一个有明确证据、实际价值的工程问题必要时完成下一项有明确证据的 EC。先复现再修复，执行真实相关回归，保留设计、配置、数据契约、完整跨步梯度、统一生成及既有测试。记录实际结果和边界；完成生产修复后同步工程版本并交付完整精简 ZIP。若仅完成诊断、尚无真实修复或环境受限，如实记录，不虚增 EC。目标设备和真实数据库实测按 DESIGN §11.2 统一推进。
+> 以本包 v4.1.305 / EC-305 为当前基线接续施工，下一次有效生产修复编号 EC-306。先核对 FINAL_PACKAGE_CHECK.txt 中最近一次实际回归。通读 AGENTS.md、DESIGN、DATA_SPEC、整体施工方案、当前状态、最新实测证据及待验事项；继承全部现有实现，按正式规范选择一个有明确证据、实际价值的工程问题必要时完成下一项有明确证据的 EC。先复现再修复，执行真实相关回归，保留设计、配置、数据契约、完整跨步梯度、统一生成及既有测试。记录实际结果和边界；完成生产修复后同步工程版本并交付完整精简 ZIP。若仅完成诊断、尚无真实修复或环境受限，如实记录，不虚增 EC。目标设备和真实数据库实测按 DESIGN §11.2 统一推进。
 
 当前训练优化执行引擎、自主生成、几何评分、固定集合正式评价及权重文件闭环已实现。训练、独立 JSON、checkpoint 评价及推理 CLI 均已接通正式后端；失败路径以非零退出码结束，不生成虚假的模型、预测或指标。包内不包含预训练权重或真实数据。
 
@@ -89,7 +89,7 @@ py -3.11 -m venv .venv
 .\.venv\Scripts\python.exe infer.py --help
 ```
 
-现有统一测试入口覆盖数据、几何、各级网络及缓存、完整跨步梯度、正式监督、训练优化、评价事务、权重、推理、导出、日志和诊断，并保留截至 EC-304 的全部专项回归代码。正式模型测试应依据 DESIGN §11 和验收清单完整补齐；目标设备/真实数据未测项与未完成代码须明确区分。
+现有统一测试入口覆盖数据、几何、各级网络及缓存、完整跨步梯度、正式监督、训练优化、评价事务、权重、推理、导出、日志和诊断，并保留截至 EC-305 的全部专项回归代码。正式模型测试应依据 DESIGN §11 和验收清单完整补齐；目标设备/真实数据未测项与未完成代码须明确区分。
 
 正式网络接口供训练与生成外层调用：`RGFormer(model, geometry)`；新训练显式 `initialize_for_training(h0)`（部署严格加载不执行）；`set_runtime(sampling_seed=..., grid_resolution=..., compute=..., checkpoint=...)`；样本 autocast 内依次 `encode(points, point_mask)`、`init_decode_state(memory)`、`decode_step(memory, state, prev_plate)`。输入 FP32 XYZ 和 bool mask，第一次传 `None`，仅在外层 ADD 后把候选 Plate 传入下一步。网络不作 EOS 判定或限制历史长度；阶段全局 matmul precision、冻结由训练引擎负责，生成运行保护由已实现的统一生成外层负责；正式训练损失与单样本反向已实现。
 
@@ -127,7 +127,7 @@ EC-11 权重文件闭环：`rgformer.checkpoint.CheckpointWriter(output, engine.
 .\.venv\Scripts\python.exe infer.py --checkpoint "model.pt" --input "scan.txt" --output "runs/diagnostics/deploy" --timeout-seconds 10
 ```
 
-默认 CUDA:0，last 默认 raw、可显式 `--weights ema`；best 使用其自带权重且禁止指定 weights。未显式提供阈值与时间保护时沿用模型保存的基础 `infer.eos_threshold` 和 `runtime.sample_timeout_seconds`。只依赖权重文件与当前 TXT，无训练 YAML、数据库或参考。输出 `patches.json`（schema1 原始归一化参数及终止）、`model.ply`（每板8顶点12外向三角面）、`run.json`（实际权重来源、耗时、保护、终止及错误），可选 `midplanes.ply`、`input_xyz.ply` 由保存配置控制。输入 PLY 包含全部读取的 FP32 XYZ，保留顺序和重复点。空 EOS 正常输出空网格；其他终止输出已接受有限板诊断，退出码1，取消130；正常 EOS 退出0。全部保留文件名预检查，禁止覆盖。二进制小端 PLY、double 坐标、可选逐板 RGB，不恢复物理尺寸。CPU 仅供内部显式诊断，不是生产回退。
+默认 CUDA:0，last 默认 raw、可显式 `--weights ema`；best 使用其自带权重且禁止指定 weights。未显式提供阈值与时间保护时沿用模型保存的基础 `infer.eos_threshold` 和 `runtime.sample_timeout_seconds`。只依赖权重文件与当前 TXT，无训练 YAML、数据库或参考。输出 `patches.json`（schema1 原始归一化参数及终止）、`model.ply`（每板8顶点12外向三角面）、`run.json`（实际权重来源、耗时、保护、终止及错误），可选 `midplanes.ply`、`input_xyz.ply` 由保存配置控制。输入 PLY 包含全部读取的 FP32 XYZ，保留顺序和重复点。空 EOS 正常输出空网格；其他终止输出已接受有限板诊断，退出码1，取消130；正常 EOS 退出0。全部保留文件名预检查，禁止覆盖。独立推理在模型加载前独占 `.rgformer-inference.lock`，取得后再次检查全部结果名，持有至导出结束；同目录另一次推理直接拒绝。正常退出或普通异常释放自有标记；强制终止后遗留标记须确认无活动推理才可人工移除，或改用新目录，已发布的结果不会自动删除。二进制小端 PLY、double 坐标、可选逐板 RGB，不恢复物理尺寸。CPU 仅供内部显式诊断，不是生产回退。
 
 ### 训练日志与新 run（EC-13）
 
@@ -221,4 +221,4 @@ JSONL 为完整事件记录；CSV/TensorBoard 不重新计算指标。训练更�
 4. 小规模学习链路确认后，再使用原默认容量、真实数据库和真实板数执行第4节独立性能诊断。先不启用 profiler 记录实际峰值/墙钟/数据等待，然后另开目录记录 SDPA 实际算子。单样本/少量样本、默认容量资源、正式随机训练按此顺序推进，不能用 CPU 时间推断目标 GPU。
 5. 最后正式训练及独立部署：在新 run 中使用指向实际快照的正式配置；保存 `events.jsonl`、CSV、TensorBoard events、模型来源、独立 `metrics.json` / `run.json`、必要预测与环境信息。真实失败时回传日志与可复现配置，按问题修复。无训练恢复功能，不覆盖已完成 run。
 
-有效待验要求集中在 DEFERRED_VALIDATION.md；关键历史实测及最新 EC-304 证据见 CONSTRUCTION_REPORT.md。整理前的入口文档可由上述 Git 基线恢复，更早的完整历史见原始备份 ZIP。正式配置未被调整为 CPU 或缩减容量；实际依赖版本与驱动兼容性在目标设备确认后记录。
+有效待验要求集中在 DEFERRED_VALIDATION.md；关键历史实测及最新 EC-305 证据见 CONSTRUCTION_REPORT.md。整理前的入口文档可由上述 Git 基线恢复，更早的完整历史见原始备份 ZIP。正式配置未被调整为 CPU 或缩减容量；实际依赖版本与驱动兼容性在目标设备确认后记录。

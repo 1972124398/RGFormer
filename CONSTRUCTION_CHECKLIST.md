@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.304 / EC-304。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-303 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.305 / EC-305。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-304 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
 
 ## P0 · 数据与基础接口
 
@@ -1321,3 +1321,9 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项实�
 - [x] 真实两次训练复现不同 run_id 的 best.pt/last.pt 共存；writer 在计算前独占认领新目录，永久记录 run_id、认领后再查空目录、异常清理自有未成功认领记录。
 - [x] 竞争构造及直接回调/CLI 共用归属、晚发外部文件保全、认领 fsync 异常与取消、真实 best/last 同 run、CLI 日志、已有 checkpoint 原子发布与更新均完成直接相关回归：18项，17通过、1项缺 TensorBoard 跳过。
 - [ ] Windows 独占创建/特殊文件系统、多进程压力、清理失败、整网及 P5 集中待验；不删除任何历史有效待验。
+
+## EC-305 · 独立推理结果命名空间独占与重复生成阻断
+
+- [x] 复现两次真实推理均完成解码后才竞争文件；在权重读取前独占完整推理结果名、二次预检、导出最后释放；保留独立评价原协议。
+- [x] API/CLI 竞争提前拒绝、真实 ADD/EOS、JSON/PLY 回读、晚发结果、异常/取消、旧标记和部分文件保全；直接相关23项通过。
+- [ ] Windows、特殊文件系统、实际多进程竞争、标记清理失败、整网与 P5 统一待验；保留全部历史有效待验。
