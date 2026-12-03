@@ -11,8 +11,8 @@ import torch
 from torch import nn
 
 from ._softmax_contraction import joint_softmax_contraction_sum
-from .components import (MLP, fp32, fp32_gate_affine, fp32_softmax, fp32_weighted_sum,
-                         learned_gate_sigmoid, masked_mean, zero_invalid)
+from .components import (MLP, fp32, fp32_complementary_gate_fusion,
+                         fp32_gate_affine, fp32_softmax, masked_mean, zero_invalid)
 
 
 class GeometryEMA(nn.Module):
@@ -85,10 +85,9 @@ class GeometryEMA(nn.Module):
             logits = fp32_gate_affine(score, self.gate_scale.float()[None, :, None],
                                       self.gate_bias.float()[None, :, None],
                                       valid=mask[:, None, :])
-            gate = learned_gate_sigmoid(logits)[..., None]
-            # The two branch coefficients are the actual stored gate and
-            # its complement. Use the same stable FP32 reduction as GC/CGC
-            # and observation fusion, including a valid zero coefficient.
-            fused = fp32_weighted_sum(torch.cat((1.0 - gate, gate), dim=-1),
-                                      torch.stack((a, z), dim=-2))
+            # Keep the actual stored sigmoid/complement and original
+            # VJP, but do not lose the local gate direction before the
+            # two-branch feature contraction on finite risk lanes.
+            fused = fp32_complementary_gate_fusion(
+                logits, a, z, valid=mask[:, None, :])
         return zero_invalid(self.out(fused.transpose(1, 2).reshape(b, m, c)), mask)

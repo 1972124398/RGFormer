@@ -2426,6 +2426,216 @@ class TestGeometryEMA(unittest.TestCase):
                         with torch.no_grad():
                             module.gate_bias.copy_(torch.tensor([-rounded, rounded], device=device))
 
+    @staticmethod
+    def _original_complementary_gate(logits, a, z, **_):
+        """EC-240 boundary: actual local gate JVP, then weighted fusion."""
+        from rgformer.components import learned_gate_sigmoid, fp32_weighted_sum
+        gate = learned_gate_sigmoid(logits)[..., None]
+        return fp32_weighted_sum(torch.cat((1.-gate, gate), -1),
+                                 torch.stack((a, z), -2))
+
+    def test_complementary_gate_direction_exact_selected_fusion(self):
+        """EC-241: gate-tail, cancellation and direct terms share rounding."""
+        from fractions import Fraction
+        from torch.autograd import forward_ad as ad
+        from rgformer.components import fp32_complementary_gate_fusion
+        from tests.geometry_convolution import _rational_reference_bits
+
+        t, hi = 2.**-149, 2.**127
+        # logit, direction, A, B, dA, dB. Both ordinary and far
+        # tails, signed zeros/minsub, a true overflow, a wide cancelled
+        # branch difference, and genuine nonfinite source isolation.
+        rows = [
+            (120., 1., 0., 2.**100, 0., 0.),
+            (-120., 1., 0., -2.**100, 0., 0.),
+            (220., hi, 0., hi, 0., 0.),
+            (-220., hi, 0., -hi, 0., 0.),
+            (0., t, 0., 2.**100, 0., 0.),
+            (0., 3*t, 0., 1., 0., 0.),
+            (0., t, 0., -2., 0., 0.),
+            (0., t, 0., 2., t, 0.),
+            (0., hi, -hi, hi, 0., 0.),
+            (0., hi, hi, hi, 1., 1.),
+            (0., 1., 1., 2., 1., 2.),
+            (120., 1., float("inf"), 1., 0., 0.),
+            (120., 1., 0., 2.**100, 0., 0.),
+            (120., float("inf"), 0., 2.**100, 0., 0.),
+            (120., 1., 0., 2.**100, 0., float("nan")),
+            (1., 1., 0., 0., 0., 0.),
+            (220., hi, 0., hi, 0., -2.**-64),
+            (-220., hi, 0., -hi, 2.**-64, 0.),
+            (160., 1., 0., hi, 0., 0.),
+            (161., 1., 0., hi, 0., 0.),
+        ]
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            values = torch.tensor(rows, device=device, dtype=torch.float32)
+            # Construct exact cancellation against the *rounded* local
+            # sigmoid direction at a normal logit. Its factor product
+            # has a nonzero low word; the old fused JVP is exactly zero.
+            x = values[15, 0]
+            h = torch.exp(-x.abs()*.5)
+            f = h/(1.+h*h)
+            values[15, 3] = 1.-x.sigmoid()
+            values[15, 4] = -(f*f)
+            # Strided factor storage and independent output channels.
+            logits, dx = values[:, 0], values[:, 1]
+            a, z, da, dz = (values[:, i:i+1] for i in range(2, 6))
+            a = torch.stack((a[:, 0], -a[:, 0]), 0).transpose(0, 1)
+            z = torch.stack((z[:, 0], -z[:, 0]), 0).transpose(0, 1)
+            da = torch.stack((da[:, 0], -da[:, 0]), 0).transpose(0, 1)
+            dz = torch.stack((dz[:, 0], -dz[:, 0]), 0).transpose(0, 1)
+            valid = torch.ones_like(logits, dtype=torch.bool)
+            valid[12] = False
+            # Independent exact rounding of the *stored* slope factors,
+            # actual sigmoid/complement, source and source directions.
+            exp_half = torch.exp(-logits.abs()*.5)
+            square_factor = exp_half/(1.+exp_half*exp_half)
+            quarter_factor = torch.exp(-logits.abs()*.25)
+            coeff1 = logits.sigmoid()
+            coeff0 = 1.-coeff1
+            factors = torch.where(logits.abs() > 160., quarter_factor, square_factor)
+            powers = torch.where(logits.abs() > 160., 4, 2).cpu().tolist()
+            refs = {}
+            for i in (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 15, 16, 17, 18, 19):
+                for j in range(2):
+                    dl, aa, zz, c0, c1, adir, zdir, f = (
+                        Fraction.from_float(float(v.item())) for v in
+                        (dx[i], a[i,j], z[i,j], coeff0[i], coeff1[i],
+                         da[i,j], dz[i,j], factors[i]))
+                    refs[i,j] = _rational_reference_bits(
+                        dl*(zz-aa)*f**powers[i] + c0*adir + c1*zdir)
+            for grad_mode in (True, False):
+                with self.subTest(device=device, grad=grad_mode), torch.set_grad_enabled(grad_mode):
+                    args = [v.detach().requires_grad_(grad_mode) for v in (logits,a,z)]
+                    plain = fp32_complementary_gate_fusion(*args, valid=valid)
+                    old_plain = self._original_complementary_gate(*args)
+                    with ad.dual_level():
+                        duals = [ad.make_dual(v,d) for v,d in zip(args,(dx,da,dz))]
+                        got = ad.unpack_dual(fp32_complementary_gate_fusion(
+                            *duals, valid=valid))
+                        old = ad.unpack_dual(self._original_complementary_gate(*duals))
+                        torch.testing.assert_close(got.primal, old_plain, rtol=0,
+                                                   atol=0, equal_nan=True)
+                        words = got.tangent.detach().contiguous().view(torch.int32)
+                        for at, ref in refs.items():
+                            self.assertEqual(words[at].item(), ref, str(at))
+                        self.assertTrue((old.tangent[:5] == 0).all())
+                        self.assertTrue((old.tangent[15] == 0).all())
+                        self.assertTrue((got.tangent[15] != 0).all())
+                        for i in (11, 12, 13, 14):
+                            torch.testing.assert_close(got.tangent[i], old.tangent[i],
+                                                       rtol=0, atol=0, equal_nan=True)
+                        # A-only / B-only / logit-only directions are
+                        # real missing tangents, not synthetic zero factors.
+                        direct = ad.unpack_dual(fp32_complementary_gate_fusion(
+                            args[0], duals[1], args[2], valid=valid))
+                        direct_old = ad.unpack_dual(self._original_complementary_gate(
+                            args[0], duals[1], args[2]))
+                        torch.testing.assert_close(direct.tangent, direct_old.tangent,
+                                                   rtol=0, atol=0, equal_nan=True)
+                        only = ad.unpack_dual(fp32_complementary_gate_fusion(
+                            duals[0], args[1], args[2], valid=valid))
+                        self.assertEqual(only.tangent[4,0].item(), 2.**-51)
+                    if grad_mode:
+                        # Avoid introducing nonfinite upstream gradients
+                        # from the deliberately invalid test rows.
+                        live = [v[:11].detach().requires_grad_() for v in args]
+                        y = fp32_complementary_gate_fusion(*live)
+                        old_y = self._original_complementary_gate(*live)
+                        weights = torch.ones_like(y)*.125
+                        got_grad = torch.autograd.grad(y,live,weights)
+                        old_grad = torch.autograd.grad(old_y,live,weights)
+                        for actual, expected in zip(got_grad,old_grad):
+                            torch.testing.assert_close(actual,expected,rtol=0,
+                                                       atol=0,equal_nan=True)
+
+            with torch.enable_grad(), ad.dual_level():
+                live = [v[15:16].detach().requires_grad_()
+                        for v in (logits, a, z)]
+                dual = [ad.make_dual(v,d[15:16])
+                        for v,d in zip(live,(dx,da,dz))]
+                actual = ad.unpack_dual(fp32_complementary_gate_fusion(*dual)).tangent
+                ordinary = ad.unpack_dual(self._original_complementary_gate(*dual)).tangent
+                actual_grad = torch.autograd.grad(actual[0,0],live,retain_graph=True)
+                ordinary_grad = torch.autograd.grad(ordinary[0,0],live)
+                for result, expected in zip(actual_grad,ordinary_grad):
+                    torch.testing.assert_close(result,expected,rtol=0,atol=0)
+
+            # Cross the 1024 selected-lane work block with the actual
+            # far-tail path and no direct message direction.
+            with ad.dual_level(), torch.no_grad():
+                x = ad.make_dual(logits[2:3].expand(1025).clone(),
+                                 dx[2:3].expand(1025).clone())
+                out = ad.unpack_dual(fp32_complementary_gate_fusion(
+                    x, a[2:3].expand(1025,2), z[2:3].expand(1025,2))).tangent
+                bits = out.contiguous().view(torch.int32)
+                self.assertTrue((bits[:,0] == refs[2,0]).all())
+                self.assertTrue((bits[:,1] == refs[2,1]).all())
+
+    def test_complementary_gate_direction_real_geometry_ema(self):
+        """EC-241: actual per-group bias direction survives saturated fusion."""
+        from torch.autograd import forward_ad as ad
+        from torch.func import functional_call
+        from math import exp
+
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            modes = [False] + ([True] if device == "cpu" or torch.cuda.is_bf16_supported() else [])
+            for shared in (False, True):
+                module = self._zero_depth_ema(2, 2, shared, 0., torch.zeros(1)).to(device).eval()
+                mask = torch.tensor([[True,False],[False,False]],device=device)
+                for magnitude, source, direction in ((120.,2.**100,1.),
+                                                      (220.,2.**127,2.**127)):
+                    with torch.no_grad():
+                        module.gate_bias.copy_(torch.tensor([magnitude,-magnitude],device=device))
+                    x = torch.full((2,2,2),float("nan"),device=device)
+                    x[0,0] = torch.tensor([source,-source],device=device)
+                    x.requires_grad_()
+                    params = dict(module.named_parameters())
+                    d = torch.full_like(module.gate_bias,direction)
+                    kw = {"message_chunk":1}
+                    for amp in modes:
+                        with self.subTest(device=device,shared=shared,bf16=amp,logit=magnitude), \
+                                torch.autocast(device,dtype=torch.bfloat16,enabled=amp,
+                                               cache_enabled=False):
+                            plain = module(x,mask,None,**kw)
+                            with patch("rgformer.geometry_ema.fp32_complementary_gate_fusion",
+                                       side_effect=self._original_complementary_gate):
+                                old_plain = module(x,mask,None,**kw)
+                            with ad.dual_level():
+                                replace = {"gate_bias":ad.make_dual(params["gate_bias"],d)}
+                                args = (x,mask,None)
+                                got = ad.unpack_dual(functional_call(module,replace,args,kw))
+                                with patch("rgformer.geometry_ema.fp32_complementary_gate_fusion",
+                                           side_effect=self._original_complementary_gate):
+                                    old = ad.unpack_dual(functional_call(module,replace,args,kw))
+                                with torch.no_grad():
+                                    ng = ad.unpack_dual(functional_call(module,replace,args,kw))
+                                slope = exp(-magnitude)/(1.+exp(-magnitude))**2
+                                expected = torch.tensor([direction*source*slope,
+                                                         -direction*source*slope],
+                                                        device=device).to(got.tangent.dtype)
+                                self.assertTrue((expected != 0).all())
+                                self.assertTrue((old.tangent == 0).all())
+                                torch.testing.assert_close(got.tangent[0,0],expected,
+                                                           rtol=2e-6 if not amp else .008,atol=0)
+                                torch.testing.assert_close(got.tangent,ng.tangent,rtol=0,atol=0)
+                                torch.testing.assert_close(got.primal,plain,rtol=0,atol=0)
+                                torch.testing.assert_close(got.primal,old_plain,rtol=0,atol=0)
+                                self.assertTrue((got.tangent[~mask] == 0).all())
+                                self.assertTrue((got.primal[~mask] == 0).all())
+                            inputs = (x,*params.values())
+                            got_grad = torch.autograd.grad(got.primal.float().sum(),inputs,
+                                                           allow_unused=True)
+                            old_grad = torch.autograd.grad(old_plain.float().sum(),inputs,
+                                                           allow_unused=True)
+                            for actual, expected in zip(got_grad,old_grad):
+                                if expected is None:
+                                    self.assertIsNone(actual)
+                                else:
+                                    torch.testing.assert_close(actual,expected,rtol=0,
+                                                               atol=0,equal_nan=True)
+                            self.assertTrue((got_grad[0][~mask] == 0).all())
+
     def test_tiny_channel_scores_retain_gate_scale_gradient(self):
         from torch.utils.checkpoint import checkpoint
 

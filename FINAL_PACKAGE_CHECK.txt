@@ -1,15 +1,15 @@
-RGFormer v4.1.240 / EC-240 · Geometry EMA 门控仿射乘加的前向与方向联合恢复 · 本轮施工交付记录
+RGFormer v4.1.241 / EC-241 · Geometry EMA 饱和 Sigmoid 与互补分支融合方向联合恢复 · 本轮施工交付记录
 
-输入包：125-5f94f60a-775e-403f-bf66-c2cf0ea9c8cd-RGFormer_Construction_239_v4.1.239.zip
-输入 SHA256：40697da91d5500811893d008476fde54ae3d34f50b6070670c68a81bfee6db75
-输入 Git HEAD：13f924c410c479a985177973257472a94c9367e9
+输入包：126-ffb84b3c-0be5-41a1-b3de-6baae8a6af2f-RGFormer_Construction_240_v4.1.240.zip
+输入 SHA256：c9d47e2347ee714657559f1e46d1ba2e0da95baf09090554dda9ae2a8147d1bf
+输入 Git HEAD：3da6c6af61a85cdb0d3973362a434d929b249807
 
-- `rgformer/components.py`：新增 `fp32_gate_affine` 与局部风险筛选。原 multiply/add 仍构成 primal 与 VJP/JVP 的解析图；选中的有限实际存储因子分别以 `s*g+b*1` 和 `ds*g+s*dg+db*1` 输入已有 `_repair_selected_product_sum`，每个候选输出在 `2**-298` 工作单位的有符号21-limb radix-2**30 整数银行归约，一次 RN-even FP32 舍入。缺失方向不人工形成零乘 Inf；真实非有限因子不解码；原图通过原 `_SelectedProductReduction` 选值节点连接。无 dual 时不构造方向银行。未引入 FP64 生产设备运算、新参数或持久缓存。
-- `rgformer/geometry_ema.py`：真实双交叉池化之后、Sigmoid 之前使用新仿射入口，保留实际每组独立 scale/bias、token mask、交叉池化和后续双分支融合及统一投影。只改变有限风险输出的舍入，不修改网络数学。
-- 真实反事实：存储 `s=1+2**-23, g=2**46+2**23, b=-(2**46+2**24)`，旧乘加为0，真实联合结果为1；负号组为-1。真实模块中两组 gate 从原错误的0.5恢复为 sigmoid(±1)。三项方向 `s=1, ds=1+2**-23, dg=-2**46, db=-2**24` 时，旧方向为0，联合方向为1；负号组为-1，经 Sigmoid 与分支融合输出从旧约[.5,.5]恢复到约[.75,.25]。有限源 `2*2**127-2**104` 恢复为最大有限 FP32；真实超范围结果仍为 Inf。
+- `rgformer/components.py`：抽取 `_sigmoid_slope_factor` 保持原学习型 Sigmoid 数学及 dtype。新增 `fp32_complementary_gate_fusion`，先按原 gate、complement 与 `fp32_weighted_sum` 计算普通 dual/primal/VJP，有实际 logit 方向时用存储位和有限性筛选风险输出；无 logit dual 时直接返回原结果。选中项以 `dlogit*(B-A)*f**k + (1-gate)*dA + gate*dB` 联合计算，其中前一项的差和乘积先在21-limb银行内精确归约，再乘两次存储平方根因子（k=2）或远尾四次存储四分之一指数因子（k=4）。每个 bounded factor 在2**-149单位内至多5个30-bit limb，最终31/41-limb银行分别使用2**-596/2**-894单位。直接项按298/596位左移对齐到同一银行，最终一次 RN-even FP32 舍入；选中数值通过既有 `_SelectedGradientValues` 保持原解析 tangent 图。未引入 FP64 生产设备运算、参数、持久缓存或依赖。
+- `rgformer/geometry_ema.py`：在真实 EC-240 仿射输出后调用新融合入口，将实际分支和 token mask 传入，保留原 sigmoid 前向与互补系数、分组投影、GC/CGC 分支和清零策略。
+- 真实反事实：logit=120、dlogit=1、A=0、B=2**100，原独立 gate JVP=0，旧融合=0，实际恢复约9.7199e-23；logit=220、dlogit=2**127、A=0、B=2**127，原半指数本身下溢，旧融合=0，四分之一指数联合归约恢复约8.2572e-20。相反符号组恢复负方向；logit=0、dlogit=2**-149、B=2**100，真实融合为2**-51而原为0；logit=1构造直接项恰好抵消已舍入的正常 dgate，旧融合为0，新结果保留存储斜率乘积低字。前向与训练反向保持原合约。
 
-Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，OMP/MKL/OpenBLAS 线程2，CUDA 不可用。新增2项实际功能专项首次同次通过（1.162秒）；最终直接相关14项（7.441秒），全部通过，0失败、0错误、0跳过，退出码0。独立 Fraction/RN-even FP32 位参考覆盖相消后的±1、乘积溢出后恢复最大有限值、真最终 Inf、反号局部 Inf 到有限方向、两个半最小次正规项的联合舍入、正负次正规舍入、普通强方向、真实非有限源/方向、非连续布局、mask、缺失方向、广播及原仿射 VJP。实际双组 Geometry EMA 覆盖共享/独立组参数、真实可学习 scale/bias 同时 dual、输入方向、CPU FP32/BF16、NaN padding/全空样本、带图/no_grad、修正前向的解析 gate 参数 VJP、原方向图及 EC-239/238/237、真实 EC-228 两板三步样本回归。解释器启动的无关 spreadsheet runtime warmup 警告及 Torch JIT 弃用警告未影响 unittest 退出码。
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，OMP/MKL/OpenBLAS 线程2，CUDA 不可用。首次两项专项中真实模块通过，跨1024 lane测试误用重叠 expand view 构造 forward dual，PyTorch 拒绝；改为合法 clone 后两项通过（0.900秒），未修改生产逻辑规避该异常。首次21项组合回归通过（7.607秒）；补充远尾非零直接项、160/161表示切换和有限 mixed AD 后，最终源码同次运行21项（7.697秒），全部通过，0失败、0错误、0跳过，退出码0。独立 Fraction/RN-even FP32 位参考覆盖局部零/次正规 dgate、正常 dgate 低字抵消、两个方向项联合半最小次正规、正负零及次正规、极宽差、真最终 Inf、远尾与直接项联合抵消、普通强方向、真实非有限源/方向逐通道隔离、无效 mask、非连续布局、缺失方向、跨1024项工作块、带图/no_grad、原 primal/VJP 和有限 tangent mixed AD。实际合法零几何卷积深度双组 Geometry EMA，真实 gate_bias 参数 dual，共享/独立组、CPU FP32/BF16、NaN padding/全空样本、实际输出投影、同模型原融合反事实及原训练 VJP 通过；Geometry EMA 全类、EC-239/238/237、共享激活与加权归约、CA、GRC 门控和 EC-228 两板三步样本回归通过。解释器启动的无关 spreadsheet runtime warmup 警告及 Torch JIT 弃用警告未影响 unittest 退出码。
 
-本轮自主选择 DESIGN §3.3、§8.3 的已存储 FP32 门控仿射边界，包括普通训练/推理的前向值及局部 forward AD，不跨越上游交叉池化或下游 Sigmoid/互补门控/投影继续扩大精确算术。风险候选为实际输出近抵消 2**-18、首个正常 binade 及最大有限值以下64 ULP、局部非有限，不构成全域正确舍入误差界；未选正常路径、真实非有限源及无效 token 保持原语义，真实最终 Inf 不有限化。修复不重算得分，不恢复上游已丢失的 FP32/BF16/FTZ 位；修正前向 logit 后下游解析梯度随正确前向值改变，仿射本身的 VJP 保留原公式；不承诺极端 mixed/high-order AD、torch.func/vmap 或嵌套 level。普通前向新增有限性/位幅值筛选与候选索引（可能 CUDA 同步），选中项复用既有按65536乘积项分块的21-limb银行；分块不等于总显存上限，不宣称加速。目标 Windows/Python3.11/CUDA FP32/BF16、FTZ、整数散加/进位、真实候选比例、默认容量与长序列吞吐/显存、真实工业数据学习、正常 EOS、真实 TensorBoard、第三方 PLY、完整 P5 与未重跑的全量 test_core/CLI/监督模块集中待验。EC-01 至 EC-239 全部有效历史待验及 P0–P5 原状态保留，不要求用户逐轮分散验证。
+本轮自主限定 DESIGN §3.3、§8.3 的 Geometry EMA 实际 FP32 Sigmoid→互补两分支融合局部 JVP。只在真实 logit dual、有限源、活跃门控方向的通道按局部 dgate 零/次正规/非有限，或最终近抵消 2**-18、首个正常 binade、最大有限值以下64 ULP及非有限输出筛选；候选不是全域误差界。对 |logit|<=160 使用原存储平方根斜率因子平方，超过160使用存储 quarter-exp 的四次方（此尾区分母与1的差远低于FP32精度），整数归约保证的是选中存储因子的联合一次舍入，而不是超越函数的全域正确舍入。不改变原存储前向系数（包括饱和后的0/1）、独立 Sigmoid JVP/VJP、message-only 路径、未选强方向和真实非有限源的传播；真实最终 Inf 不有限化。上游交叉池化/仿射、BF16/FTZ 已丢位及非有限 logit 方向、其他乘性门控、后续输出投影与跨算子反向范围缺口不在本轮范围。原解析 tangent 图连接保留，普通有限 mixed AD 已核对，但不承诺极端高阶、torch.func.jvp/vmap、嵌套 level 或整网全域正确舍入。仅真实 logit dual 路径新增候选筛选与索引/同步，选中项按1024输出通道项分块，复用31/41-limb radix-2**30工作区；分块不等于总显存上限，不宣称加速。目标 Windows/Python3.11/CUDA FP32/BF16、FTZ、指数设备差异、整数运算、实际候选比例/资源、默认容量与长序列吞吐/显存、真实工业数据学习、正常 EOS、真实 TensorBoard、第三方 PLY、完整 P5 与未重跑的全量 test_core/CLI/监督模块集中待验。EC-01 至 EC-240 全部有效历史待验及 P0–P5 原状态保留，不要求用户逐轮分散验证。
 
-原正式规范、配置、数据/样例、依赖、其他生产源码、既有测试与输入 Git 历史保留。无新增模型权重或临时运行产物。本轮不是目标设备验收或正式训练质量证明。
+原正式规范、配置、数据/样例、依赖、其他生产源码及历史 Git 对象保留。验证仅为明确记录的 CPU 功能专项，不代替完整验收。目标验证入口见 DEFERRED_VALIDATION.md。

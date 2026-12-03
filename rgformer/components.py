@@ -18,7 +18,8 @@ from ._fp32_words import (_mantissa_product_parts, _two_sum, add_words, sum_word
                           _accumulate_fp32_mean_terms, _round_fp32_mean_digits,
                           _normalized_fp32_radix, _round_fp32_population_std,
                           _population_integer_moments, _round_fp32_joint_moment_vjp,
-                          _round_fp32_std_vjp, _round_fp32_std_jvp)
+                          _round_fp32_std_vjp, _round_fp32_std_jvp,
+                          _radix_magnitude, _unsigned_radix_product, _fp32_word_integer)
 
 
 def fp32(x: torch.Tensor):
@@ -946,25 +947,23 @@ class _LearnedTanhActivation(nn.Module):
         return learned_tanh(x)
 
 
+def _sigmoid_slope_factor(x):
+    """Stored FP32 square-root factor of the analytic sigmoid slope."""
+    # Choose a smooth signed half-line rather than abs() at its cusp.
+    negative_magnitude = torch.where(x >= 0, -x, x)
+    half_exp = torch.exp(0.5 * negative_magnitude)
+    return half_exp / (1.0 + half_exp * half_exp)
+
+
 def _sigmoid_jacobian_action(logits, grad_output):
     """Shared diagonal Jacobian action for reverse and forward AD."""
     with fp32(logits):
-        x = logits.float()
         # sigma'(x) = exp(-|x|)/(1+exp(-|x|))**2.
-        # Use its square-root factor, so a finite incoming gradient
-        # reaches the tail before the small slope is rounded to zero.
-        # Both factors are <= 1/2. No large exp(+|x|), reciprocal,
-        # clamping, or differentiation of a saturated forward output.
-        #
-        # Choose a signed half-line, rather than abs() at its cusp:
-        # each branch is a smooth representation of the same slope
-        # and gives the correct ordinary higher derivatives at zero.
-        negative_magnitude = torch.where(x >= 0, -x, x)
-        half_exp = torch.exp(0.5 * negative_magnitude)
-        factor = half_exp / (1.0 + half_exp * half_exp)
+        # Apply the two bounded factors before rounding the small slope.
+        # Do not differentiate a rounded, saturated forward output.
+        factor = _sigmoid_slope_factor(logits.float())
         grad = (grad_output.float() * factor) * factor
-        # Respect the actual affine/logit dtype. In particular, do not
-        # silently replace feature autocast by an FP32 forward gate.
+        # Respect actual affine/logit dtype, including feature autocast.
         return grad.to(logits.dtype)
 
 
@@ -2030,6 +2029,144 @@ def fp32_weighted_sum(weights: torch.Tensor, messages: torch.Tensor):
             return _FP32WeightedSum.apply(weights, messages)
         return _weighted_sum_forward(weights, messages)
 
+
+
+@torch.no_grad()
+def _complementary_gate_direction_values(logits, dlogits, a, z, ca, cz,
+                                         da, dz, candidates):
+    """Selected JVP of ca*a+cz*z with a shared analytic sigmoid direction.
+
+    Compute dlogit*(z-a)*f**2 + ca*da + cz*dz from the stored factors,
+    where f is the same FP32 square-root slope factor as the gate JVP.
+    Beyond |logit|=160, use four quarter-exponential factors instead:
+    the denominator differs from one by far below FP32 precision, and
+    the half-exponential can itself underflow before a large feature
+    and a large dlogit have both been applied.
+
+    Work in signed radix-2**30 integer units, with a single final FP32
+    RN-even rounding. No prematurely rounded dgate or feature difference
+    is a numerical operand. Direct feature terms keep the actual stored
+    forward coefficients, not a recomputed complementary sigmoid.
+    """
+    ids = candidates.reshape(-1).nonzero(as_tuple=True)[0]
+    if ids.numel() == 0:
+        return ids, a.new_empty(0)
+    values = a.new_empty(ids.numel())
+    # Output shape includes channels; expand scalar factors as read-only
+    # views. Gather only the selected lanes, not a dense integer tensor.
+    def gather(x, ix):
+        return x.expand_as(a)[ix].resolve_neg()
+
+    for start in range(0, ids.numel(), 1024):
+        part = ids[start:start + 1024]
+        ix = torch.unravel_index(part, a.shape)
+        x = gather(logits[..., None], ix)
+        dl = gather(dlogits[..., None], ix)
+        aa, zz = gather(a, ix), gather(z, ix)
+        c0, c1 = gather(ca, ix), gather(cz, ix)
+        daa = None if da is None else gather(da, ix)
+        dzz = None if dz is None else gather(dz, ix)
+        # Partition by slope representation, not by rounded dgate.
+        tail = x.abs() > 160.
+        for use_tail, power in ((False, 2), (True, 4)):
+            chosen = (tail if use_tail else ~tail).nonzero(as_tuple=True)[0]
+            if chosen.numel() == 0:
+                continue
+            xx, dd = x[chosen], dl[chosen]
+            f = (torch.exp(-xx.abs() * .25) if use_tail
+                 else _sigmoid_slope_factor(xx))
+            # Each factor is finite, nonnegative and <= 0.5 (also
+            # in the far tail). Its 2**-149 integer needs five limbs.
+            factor = _fp32_word_integer(
+                f.contiguous().view(torch.int32).to(torch.int64)
+            )[:, :5]
+            bank = torch.zeros((chosen.numel(), 21), dtype=torch.int64,
+                               device=a.device)
+            _accumulate_fp32_products(
+                bank, torch.stack((dd, dd), -1),
+                torch.stack((zz[chosen], -aa[chosen]), -1))
+            magnitude, negative = _radix_magnitude(bank)
+            for _ in range(power):
+                magnitude = _unsigned_radix_product(factor, magnitude)
+            total = torch.where(negative[:, None], -magnitude, magnitude)
+            if da is not None or dz is not None:
+                direct = torch.zeros_like(bank)
+                if da is not None:
+                    _accumulate_fp32_products(
+                        direct, c0[chosen, None],
+                        daa[chosen, None])
+                if dz is not None:
+                    _accumulate_fp32_products(
+                        direct, c1[chosen, None],
+                        dzz[chosen, None])
+                _carry_product_digits(direct)
+                # Align the 2**-298 direct bank to the gate bank's
+                # 2**(-298-149*power) unit. Canonical low limbs and
+                # the signed top limb remain within int64 on the shift.
+                limb, shift = divmod(149 * power, 30)
+                total[:, limb:limb + 21].add_(direct << shift)
+            values[start + chosen] = _round_fp32_radix(total, -298 - 149 * power)
+    return ids, values
+
+
+def fp32_complementary_gate_fusion(logits, a, z, *, valid=None):
+    """Geometry EMA's actual FP32 sigmoid and two-branch contraction.
+
+    Preserve the ordinary primal and VJP (including the stored 1-gate
+    coefficient). When the real logit carries a forward AD direction,
+    recover finite-source contraction values at risk of early dgate
+    rounding or output cancellation/range loss. The original analytic
+    tangent supplies the live AD graph. A genuine nonfinite source,
+    inactive token or unselected strong direction stays on that path.
+    """
+    ad = torch.autograd.forward_ad
+    with fp32(a):
+        gate = learned_gate_sigmoid(logits)[..., None]
+        complement = 1. - gate
+        ordinary = fp32_weighted_sum(torch.cat((complement, gate), -1),
+                                     torch.stack((a, z), -2))
+        x, dx = ad.unpack_dual(logits)
+        if dx is None:
+            return ordinary
+        primal, tangent = ad.unpack_dual(ordinary)
+        if tangent is None:
+            return ordinary
+        aa, da = ad.unpack_dual(a)
+        zz, dz = ad.unpack_dual(z)
+        c0, _ = ad.unpack_dual(complement)
+        c1, dp = ad.unpack_dual(gate)
+        with torch.no_grad():
+            # Only actual logit-direction lanes need this cross-boundary
+            # repair. Use storage bits even if a device flushes a tiny
+            # floating value. A zero dgate is NOT proof of inactivity.
+            active = (_stored_fp32_nonzero(dx.resolve_neg())[..., None]
+                      & (_stored_fp32_nonzero(aa.resolve_neg())
+                         | _stored_fp32_nonzero(zz.resolve_neg())))
+            finite = (torch.isfinite(x)[..., None] & torch.isfinite(dx)[..., None]
+                      & torch.isfinite(aa) & torch.isfinite(zz)
+                      & torch.isfinite(c0) & torch.isfinite(c1))
+            terms = [dp * aa, dp * zz]
+            if da is not None:
+                finite &= torch.isfinite(da)
+                terms.append(c0 * da)
+            if dz is not None:
+                finite &= torch.isfinite(dz)
+                terms.append(c1 * dz)
+            dpword = dp.resolve_neg().view(torch.int32) & 0x7fffffff
+            # A tiny or lost local dgate can be amplified into a strong
+            # output; select it independently of the output-scale test.
+            # The remaining thresholds are conservative risk candidates,
+            # not a full-domain error or correct-rounding bound.
+            candidates = active & finite & (
+                (dpword < 0x00800000) | (dpword >= 0x7f800000)
+                | _gate_affine_candidates(tangent, terms, active))
+            if valid is not None:
+                candidates &= valid[..., None]
+            ids, values = _complementary_gate_direction_values(
+                x, dx, aa, zz, c0, c1, da, dz, candidates)
+        if ids.numel() == 0:
+            return ordinary
+        return ad.make_dual(primal, _SelectedGradientValues.apply(tangent, ids, values))
 
 
 def _reduction_scale(values: torch.Tensor) -> torch.Tensor:
