@@ -4108,6 +4108,155 @@ class TestGeometryEMA(unittest.TestCase):
                                 _rational_reference_bits(expected),
                                 (device,count,s,k,t))
 
+
+    def test_gate_feature_vjp_exact_zero_mean_key_partition(self):
+        """EC-265: mixed rows keep nonzero quotient banks and exact zero keys."""
+        from fractions import Fraction
+        import rgformer._softmax_contraction as sc
+        from tests.geometry_convolution import _rational_reference_bits
+
+        F = Fraction.from_float
+        tiny = 2.**-149
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            # Include a wide row whose two nonzero means lie in distinct
+            # 1024-key blocks, as well as long, noncontiguous token banks.
+            for width, length in ((13, 131), (1031, 3)):
+                with self.subTest(device=device,width=width):
+                    groups = 3 if width == 13 else 1
+                    z = torch.zeros((groups,1,length,width),device=device).transpose(0,1)
+                    a, g = torch.zeros_like(z), torch.zeros_like(z)
+                    p = torch.zeros((1,groups,width),device=device)
+                    q = torch.zeros_like(p)
+                    valid = torch.ones((1,groups,length),dtype=torch.bool,device=device)
+                    valid[...,1] = False
+                    if length > 3:
+                        valid[...,129] = False
+                    logits = torch.zeros_like(valid,dtype=torch.float32)
+                    c = torch.full((1,groups,1,length),.5,device=device)
+                    s = torch.ones((1,groups),device=device)
+                    for j in range(groups):
+                        if width == 13:
+                            p[0,j,:4] = torch.tensor([.25,.25,.25,tiny],device=device)
+                            p[0,j,4] = -0.
+                            left, right, anchor = 1, 2, 0
+                            q[0,j,[anchor,2,3,4]] = torch.tensor(
+                                [.5,.125,tiny,.25],device=device)
+                        else:
+                            p[0,j] = 2.**-11
+                            left, right, anchor = 0, width-1, width//2
+                            q[0,j,[anchor,left,right]] = torch.tensor(
+                                [.5,.25,tiny],device=device)
+                        z[0,j,0,left] = tiny if j==1 else 1.
+                        z[0,j,0,right] = -z[0,j,0,left]
+                        if j==1:
+                            # The extra subnormal product shifts the
+                            # exact moment, so even the apparently zero
+                            # means are genuinely nonzero below FP32.
+                            z[0,j,0,3] = tiny
+                            s[0,j] = -tiny
+                        elif j==2:
+                            s[0,j] = -2.**100
+                        a[0,j] = z[0,j]
+                        source = 12 if width == 13 else 500
+                        a[0,j,0,source] = -4.
+                        g[0,j,0,source] = 1.
+                        # For j=0 (and the wide row) the zero-mean key
+                        # cancels two nonzero direct/fusion terms exactly.
+                        g[0,j,0,anchor] = -1.
+                        # A nonzero exact h below minsub, plus a valid
+                        # negative fusion product which rounds to -0.
+                        a[0,j,-1,source] = -tiny
+                        g[0,j,-1,source] = 1.
+                        c[0,j,0,-1] = tiny
+                        g[0,j,-1,3] = -tiny
+                        # Padding is not consumed or overwritten.
+                        z[0,j,1,anchor] = 2.**100
+                    out = torch.full_like(z.transpose(-2,-1),17.)
+                    aa,zz,gg,pp,qq,ss,cc,vv = [
+                        v.cpu().tolist()[0] for v in (a,z,g,p,q,s,c,valid)]
+                    for j in range(groups):
+                        with patch.object(sc,"_divide_fp32_radix_magnitude",
+                                          wraps=sc._divide_fp32_radix_magnitude) as divide:
+                            sc._gate_feature_row_values(
+                                out,p,q,z.transpose(-2,-1),logits,a,z,g,c,valid,s,
+                                torch.tensor([0,j],device=device))
+                        prob,other = list(map(F,pp[j])),list(map(F,qq[j]))
+                        h = [sum((F(u)*(F(v)-F(w)) for u,v,w in
+                                  zip(gg[j][t],zz[j][t],aa[j][t])),Fraction())/4
+                             if flag else Fraction() for t,flag in enumerate(vv[j])]
+                        dots = [sum((F(zz[j][t][k])*d for t,d in enumerate(h)),Fraction())
+                                for k in range(width)]
+                        mass = sum(prob)
+                        moment = sum(pr*d for pr,d in zip(prob,dots))
+                        means = [F(ss[j])*pr*(mass*d-moment)/sum(vv[j])
+                                 for pr,d in zip(prob,dots)]
+                        expected_lanes = sum(bool(m) for m in means)
+                        self.assertEqual(expected_lanes,4 if j==1 else 2)
+                        self.assertEqual(sum(call.args[0].shape[0]
+                                             for call in divide.call_args_list),
+                                         expected_lanes)
+                        if width > 1024:
+                            self.assertEqual([call.args[0].shape[0]
+                                              for call in divide.call_args_list],[1,1])
+                        bits = out[0,j].contiguous().view(torch.int32).cpu().tolist()
+                        for k in range(width):
+                            for t,flag in enumerate(vv[j]):
+                                expected = (means[k]+F(ss[j])*other[k]*h[t]
+                                            +F(cc[j][0][t])*F(gg[j][t][k])
+                                            if flag else Fraction(17))
+                                self.assertEqual(bits[k][t],_rational_reference_bits(expected),
+                                                 (device,j,k,t))
+                        if j==0:
+                            self.assertEqual(bits[anchor][0],0)
+                            self.assertEqual(bits[3][-1],-(1<<31))
+
+    def test_gate_feature_vjp_zero_mean_keys_real_geometry_ema(self):
+        """EC-265: actual dual groups only divide genuinely competing keys."""
+        import rgformer._softmax_contraction as sc
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            for shared in (False,True):
+                with self.subTest(device=device,shared=shared):
+                    module = self._zero_depth_ema(
+                        8,2,shared,1.,torch.zeros(4)).to(device).eval()
+                    mask = torch.ones((2,258),dtype=torch.bool,device=device)
+                    mask[0,[1,129]] = False
+                    mask[1] = False
+                    x = torch.zeros((2,258,8),device=device)
+                    x[~mask] = float("nan")
+                    x[0,0] = torch.tensor([0.,1.,-1.,0.]*2,device=device)
+                    x[0,2] = -x[0,0]
+                    x.requires_grad_()
+                    g = torch.zeros_like(x)
+                    g[0,0,1] = g[0,0,5] = 4.
+                    params = tuple(layer.last.bias for layer in module.pointwise)
+                    args = params+(x,module.gate_scale,module.gate_bias)
+                    original = sc._gate_feature_row_values
+                    counts = []
+                    def recover(*args,**kwargs):
+                        with patch.object(sc,"_divide_fp32_radix_magnitude",
+                                          wraps=sc._divide_fp32_radix_magnitude) as divide:
+                            original(*args,**kwargs)
+                        counts.append(sum(call.args[0].shape[0]
+                                          for call in divide.call_args_list))
+                    with patch.object(sc,"_gate_feature_row_values",side_effect=recover):
+                        y = module(x,mask,None,message_chunk=1)
+                        grads = torch.autograd.grad(y,args,g)
+                    # p=q=1/4, h_0=1 and all other h=0. D=(0,1,-1,0).
+                    # Only two mean banks survive each actual group.
+                    self.assertEqual(counts,[2,2])
+                    expected_y = torch.zeros_like(y)
+                    expected_y[mask] = x.detach()[mask]/2
+                    self.assertTrue(torch.equal(y,expected_y))
+                    expected_x = torch.zeros_like(x)
+                    expected_x[0,0] = torch.tensor([.25,2.25,.25,.25]*2,device=device)
+                    self.assertTrue(torch.equal(grads[-3],expected_x))
+                    expected_bias = torch.tensor([.25,2.5,0.,.25],device=device)
+                    for grad in grads[:-3]:
+                        self.assertTrue(torch.equal(grad,expected_bias*(2 if shared else 1)))
+                    self.assertTrue(torch.equal(grads[-2],torch.zeros_like(grads[-2])))
+                    self.assertTrue(torch.equal(grads[-1],torch.ones_like(grads[-1])))
+
+
     def test_gate_feature_vjp_sparse_competing_mean(self):
         """EC-256: only stored p support needs exact mean/count work."""
         from fractions import Fraction
@@ -4166,9 +4315,8 @@ class TestGeometryEMA(unittest.TestCase):
                                   wraps=sc._gate_token_digits) as token_digits:
                     sc._gate_feature_row_values(out,p,q,z.transpose(-2,-1),
                                                 logits,a,z,g,c,valid,scale,row)
-                # No third token pass or division for p==0. EC-257
-                # further reduces division to once per supported key.
-                self.assertEqual(sum(divide_lanes), sum(v!=0 for v in pp[j]))
+                # No third token pass. EC-265 divides only the keys
+                # whose complete exact mean is nonzero.
                 self.assertTrue(all(n<=1024 for n in divide_lanes))
                 self.assertEqual(token_digits.call_count,2*((sum(vv[j])+127)//128))
                 prob = [F(v) for v in pp[j]]
@@ -4181,6 +4329,9 @@ class TestGeometryEMA(unittest.TestCase):
                 dots = [sum((F(zz[j][t][k])*v for t,v in enumerate(h)),Fraction())
                         for k in range(width)]
                 moment = sum(u*v for u,v in zip(prob,dots))
+                self.assertEqual(sum(divide_lanes), sum(
+                    bool(F(ss[j])*pr*(mass*d-moment))
+                    for pr,d in zip(prob,dots)))
                 for k in range(width):
                     mean = F(ss[j])*prob[k]*(mass*dots[k]-moment)/sum(vv[j])
                     for t,flag in enumerate(vv[j]):

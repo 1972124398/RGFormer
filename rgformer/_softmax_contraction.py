@@ -1233,6 +1233,9 @@ def _gate_feature_row_values(result, p, other_p, messages, logits,
     identical on contributing tokens, or the canonical exact D banks agree.
     EC-260 excludes structurally zero channel contractions before building
     a token bank and exact-zero contractions after canonical accumulation.
+    EC-265 retains quotient banks only for keys with a nonzero exact
+    residual, even in a competing row. The other keys use the shared
+    direct/fusion reconstruction in its native units.
     Every valid token still participates in the stored count and receives
     its complete mean and fusion VJP.
     """
@@ -1296,15 +1299,7 @@ def _gate_feature_row_values(result, p, other_p, messages, logits,
     # identically zero. It still needs its direct and/or fusion VJP.
     # Keep original indices; do not compact the token axis or change
     # the count. No full [supported keys, all tokens] gather is needed.
-    if nmean == keys:
-        prob_mean = prob
-        direct_keys = fusion_keys = None
-    else:
-        prob_mean = prob[mean_keys]
-        direct = _stored_fp32_nonzero(other)
-        direct_keys = (~support & direct).nonzero(as_tuple=True)[0]
-        fusion_keys = (~support & ~direct).nonzero(as_tuple=True)[0]
-        nonmean_keys = (~support).nonzero(as_tuple=True)[0]
+    prob_mean = prob if nmean == keys else prob[mean_keys]
 
     d = torch.zeros((nmean, 54), dtype=torch.int64, device=p.device)
     token_chunk = 128
@@ -1360,12 +1355,19 @@ def _gate_feature_row_values(result, p, other_p, messages, logits,
         _carry_product_digits(mass)
         _carry_product_digits(moment)
 
-    # EC-257: the private mean is independent of the output token.
-    # Divide its exact numerator once per supported key. In quotient
-    # units, the direct and fusion products are integers, so a signed
-    # floor plus a nonzero fractional flag suffices for final RN-even.
-    mean_floor = d.new_empty((nmean, 78))
-    mean_fractional = torch.empty(nmean, dtype=torch.bool, device=p.device)
+    # EC-265: p support determines the two probability moments, not
+    # necessarily the support of the final private mean. Even when
+    # supported D_i differ, an individual D_i can be exactly W/P.
+    # Canonicalize the signed residual before testing integer zero.
+    # A nonzero residual is retained even when its FP32 value (or the
+    # final mean alone) would round to zero. No floating threshold is used.
+    #
+    # Store compact quotient blocks with their original key identities.
+    # Unlike a full nmean-by-78 allocation, these banks retain only
+    # actual nonzero means and need no full-width concatenation.
+    mean_blocks = []
+    mean_support = torch.zeros_like(support)
+    mean_count = 0
     for k in range(0, nmean, 1024):
         end = min(k + 1024, nmean)
         n = end-k
@@ -1373,24 +1375,49 @@ def _gate_feature_row_values(result, p, other_p, messages, logits,
         residual = _unsigned_radix_product(mass.expand(n, -1), magnitude)
         residual = torch.where(negative[:, None], -residual, residual)
         residual.sub_(moment)
-        weighted = _signed_bank_product(residual, prob_mean[k:end], width=6)
+        magnitude, negative = _radix_magnitude(residual)
+        live = magnitude.ne(0).any(-1).nonzero(as_tuple=True)[0]
+        if not live.numel():
+            continue
+        ix = mean_keys[k:end]
+        q = prob_mean[k:end]
+        if live.numel() != n:
+            ix, q = ix[live], q[live]
+            magnitude, negative = magnitude[live], negative[live]
+        n = live.numel()
+        word = q.contiguous().view(torch.int32).to(torch.int64)
+        integer = _fp32_word_integer(word)[:, :6]
+        weighted = _unsigned_radix_product(integer, magnitude)
+        weighted = torch.where((negative ^ (word < 0))[:, None],
+                               -weighted, weighted)
         mean = _signed_bank_product(weighted, s.expand(n))
         magnitude, negative = _radix_magnitude(mean)
+        # EC-257: keep a true signed floor and a nonzero fractional
+        # remainder so the exact direct/fusion terms can cross zero.
         quotient, remainder, _ = _divide_fp32_radix_magnitude(
             magnitude, divisor.expand(n))
         fractional = remainder != 0
         floor = torch.where(negative[:, None], -quotient, quotient)
-        # Truncation toward zero is insufficient for a negative mean.
-        # Keep a true floor and a nonnegative fractional part, so adding
-        # integer terms can cross zero without changing the remainder.
         floor[:, 0].sub_((negative & fractional).to(torch.int64))
-        mean_floor[k:end] = floor
-        mean_fractional[k:end] = fractional
+        mean_blocks.append((ix, floor, fractional))
+        mean_support[ix] = True
+        mean_count += n
     del d
 
+    # Both unsupported p keys and exactly zero residual keys have no
+    # private mean. Partition by q support, preserving original key
+    # identity. The existing native-unit direct/fusion helper gives
+    # the same final RN-even result without quotient alignment.
+    if mean_count != keys:
+        direct = _stored_fp32_nonzero(other)
+        direct_keys = (~mean_support & direct).nonzero(as_tuple=True)[0]
+        fusion_keys = (~mean_support & ~direct).nonzero(as_tuple=True)[0]
+        nonmean_keys = (~mean_support).nonzero(as_tuple=True)[0]
+    else:
+        direct_keys = fusion_keys = None
+
     # Second pass: no per-token count multiplication or long division.
-    # The remaining lanes reuse the SAME h*s token bank and the
-    # EC-255 direct-only reconstruction, with no third token pass.
+    # All keys share the same exact h*s token bank; no third token pass.
     for start in range(0, tokens.numel(), token_chunk):
         live, dead, bank = token_bank(tokens[start:start+token_chunk])
         for t, with_direct in ((live, True), (dead, False)):
@@ -1399,28 +1426,29 @@ def _gate_feature_row_values(result, p, other_p, messages, logits,
                 continue
             h = _signed_bank_product(bank, s.expand(n)) if with_direct else None
             kc = max(1, 1024 // n)
-            for k in range(0, nmean, kc):
-                end = min(k + kc, nmean)
-                nk = end-k
-                ix = mean_keys[k:end]
-                fusion = mean_floor.new_zeros((nk*n, 21))
-                _accumulate_fp32_products(
-                    fusion, g[ix[:, None], t].reshape(-1, 1),
-                    c[t].repeat(nk).reshape(-1, 1))
-                numerator = mean_floor[k:end].repeat_interleave(n, dim=0)
-                if with_direct:
-                    direct = _signed_bank_product(
-                        h.repeat(nk, 1), other[ix].repeat_interleave(n), width=6)
-                    numerator[:, direct_limb:direct_limb+direct.shape[-1]].add_(
-                        direct << direct_shift)
-                # Even an inactive gate token receives the full shared
-                # competitive mean (including its fractional remainder).
-                numerator[:, fusion_limb:fusion_limb+fusion.shape[-1]].add_(
-                    fusion << fusion_shift)
-                value = _round_fp32_radix_floor(
-                    numerator, quotient_unit,
-                    mean_fractional[k:end].repeat_interleave(n))
-                result[b, group, ix[:, None], t] = value.reshape(nk, n)
+            for block_keys, mean_floor, mean_fractional in mean_blocks:
+                for k in range(0, block_keys.numel(), kc):
+                    end = min(k + kc, block_keys.numel())
+                    nk = end-k
+                    ix = block_keys[k:end]
+                    fusion = mean_floor.new_zeros((nk*n, 21))
+                    _accumulate_fp32_products(
+                        fusion, g[ix[:, None], t].reshape(-1, 1),
+                        c[t].repeat(nk).reshape(-1, 1))
+                    numerator = mean_floor[k:end].repeat_interleave(n, dim=0)
+                    if with_direct:
+                        direct = _signed_bank_product(
+                            h.repeat(nk, 1), other[ix].repeat_interleave(n), width=6)
+                        numerator[:, direct_limb:direct_limb+direct.shape[-1]].add_(
+                            direct << direct_shift)
+                    # Even an inactive gate token receives the complete
+                    # nonzero mean (including its fractional remainder).
+                    numerator[:, fusion_limb:fusion_limb+fusion.shape[-1]].add_(
+                        fusion << fusion_shift)
+                    value = _round_fp32_radix_floor(
+                        numerator, quotient_unit,
+                        mean_fractional[k:end].repeat_interleave(n))
+                    result[b, group, ix[:, None], t] = value.reshape(nk, n)
             if direct_keys is not None:
                 if with_direct:
                     _gate_feature_direct_block(result, b, group, other, g, c, t,

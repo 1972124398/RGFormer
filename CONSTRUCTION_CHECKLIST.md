@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.264 / EC-264。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-263 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.265 / EC-265。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-264 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
 
 ## P0 · 数据与基础接口
 
@@ -888,3 +888,16 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项实�
 - [x] 严格零竞争行的生产短路及两个精确恢复消费者；独立 Fraction/RN-even 位参考、真实共享/独立参数 FP32/CPU BF16 功能与旧版存储字节对照通过。
 - [x] 直接相关 CPU 56 项通过，0失败/错误/跳过；详见 CONSTRUCTION_REPORT.md。
 - [ ] 目标 Windows/CUDA/BF16、次正规/FTZ、实际候选比例/同步与资源、真实数据及 P5 随 DEFERRED_VALIDATION.md 统一实测。原 P0–P5 验收状态不变。
+
+## EC-265 · Geometry EMA 后期门控特征 VJP 的严格零均值 key 分区
+
+- [x] 生产后期门控特征 VJP 严格零残差 key 分区、紧凑非零均值商余、直接原单位联合舍入；完整 P/W、有效 count、原候选与索引保持。
+- [x] 独立 Fraction/RN-even 位参考、真实共享/独立组模块及旧版 FP32/CPU BF16 存储字节对照；直接相关 CPU 58 项通过，0失败/错误/跳过。
+- [ ] 目标 Windows/CUDA/BF16、存储次正规/FTZ、混合 key 分区实际资源、真实学习及 P5 统一实测见 DEFERRED_VALIDATION.md；P0–P5 原状态不变。
+
+- `tests.observation_encoder.TestGeometryEMA.test_gate_feature_vjp_exact_zero_mean_key_partition`
+- `tests.observation_encoder.TestGeometryEMA.test_gate_feature_vjp_zero_mean_keys_real_geometry_ema`
+- `tests.observation_encoder.TestGeometryEMA.test_gate_feature_vjp_sparse_competing_mean`
+- `tests.observation_encoder.TestGeometryEMA.test_gate_feature_vjp_mean_quotient_reuse`
+- `tests.observation_encoder.TestGeometryEMA`
+- `tests.set_supervision.TestRealSampleSupervision.test_checkpoint_forward_ad_real_sample`

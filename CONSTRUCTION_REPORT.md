@@ -1,4 +1,41 @@
-# RGFormer 施工证据 · v4.1.264 / EC-264
+# RGFormer 施工证据 · v4.1.265 / EC-265
+
+## EC-265 · Geometry EMA 后期门控特征 VJP 的严格零均值 key 分区
+
+- 输入：v4.1.264，Git `8135d55b646b79735e67d3d12d0c1a0a599e35f2`，输入 ZIP SHA256 `baf9d563297e3ae5a407388e9d687a2f5705a93073f5b8c35382a95bc2485184`。
+- 输出：v4.1.265；本轮唯一正式 EC 为 EC-265，下一编号 EC-266。
+- 生产修改：`rgformer/_softmax_contraction.py`；功能回归：`tests/observation_encoder.py`。
+- 设计依据：正式 DESIGN §3.3 / §8.3。
+
+### 生产问题与实现
+
+依据 DESIGN §3.3 / §8.3，自主选择 EC-257/259/260 后期门控特征 VJP 中混合竞争行的重复零均值商余与宽整数写回问题。对已选中有限源行，G_it=s*p_i*(P*D_i-W)/count+s*q_i*h_t+c_t*g_it，D_i=Σ_t h_t*m_it，P=Σ_i p_i，W=Σ_i p_i*D_i；h_t 沿用原未舍入门控通道收缩及存储斜率。非零 p 支持必须全部参与 P/W，但在 D 不全相同的真实竞争行中，个别 D_i 仍可严格等于 W/P。原实现对此类 key 仍执行 78-limb 精确长除法，并对每个有效 token 建立同宽商单位银行。本轮在 `_gate_feature_row_values` 的原 1024-key 残差块内规范化有符号整数 P*D_i-W，仅保留严格非零残差 key；复用规范化幅值与符号计算 p 和 s 的精确乘积，按原 count 存储值长除，保留带符号 floor/非零余数。紧凑商余块保留原 key 身份，不申请完整支持宽度的 78-limb 商余数组，不拼接全宽银行。p 非支持 key 与精确零残差 key 共同按实际 q 支持分区，复用原 `_gate_feature_direct_block`：非零 h 的 direct/fusion 在原 2**-1192 单位联合舍入，纯 fusion 在 2**-298 单位舍入；零 h token 仍接收全部非零均值及 fusion。保持原 128-token/1024-lane 上限与两遍 token 计算、EC-259 整行公共项短路、EC-260 零 h 分区、完整 P/W 和有效 count。任何非零整数残差（含单独 FP32 舍入为零的值）都不被跳过；不更改候选范围、未选中位模式、padding、真实非有限隔离、前向/JVP、普通高阶 AD 图、门控参数 VJP、网络结构、训练公式、配置或权重 schema。
+
+### 实际功能回归
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，CUDA 不可用，OMP/MKL/OpenBLAS=2。在输入 EC-264 真实双组零深度 Geometry EMA 中复现：每组4个均匀概率支持 key、256个有效 token、2个 padding、另一个全空 batch；D=(0,1,-1,0)，仅2个均值严格非零。独立/共享参数的每次整模块反向中，后期恢复精确长除法 key 数由8降至4；FP32 与 CPU BF16 四例直接比较输入原 `_gate_feature_row_values` 和新版，实际前向、输入梯度、pointwise bias、gate scale/bias 梯度存储字节逐例完全一致。新增独立 Fraction/RN-even 位参考与真实模块两项测试，覆盖13/1031 key、131/3 token、非连续布局、跨1024-key块、混合严格零/非零均值、非单位概率质量、次正规 p/q/scale/消息与低于 FP32 的真实非零残差、正负 scale、正负舍入零、direct/fusion 真抵消、原索引及 padding。原 EC-256 工作量断言以独立精确非零均值为参考，原逐位值断言保留。四项直接专项通过（1.261s）；Geometry EMA 全类与真实两板三步 checkpoint forward AD 同批58项全部通过（16.262s，0失败/错误/跳过，退出0）。宿主无关 spreadsheet runtime startup 警告未影响 unittest 结果，工程不依赖该运行时。
+
+| 共享参数 | 精度模式 | 长除法 key 数旧→新 | 合并输出与所比较梯度 SHA256（新旧一致） |
+| --- | --- | ---: | --- |
+| 否 | FP32 | 8→4 | `4cd3807f9700a99edbd3bec9e0a12ac0f02de5d0fc6ebebc2ef3650601a14a30` |
+| 否 | CPU BF16 autocast | 8→4 | `b981c5ae61103541f1b0ddee07ea56616dd12b79aef8cb69a4a863b779bc3dc9` |
+| 是 | FP32 | 8→4 | `3de0ed5b868011b9c464b4f982396f71bf4556e3cdef0f75d01b95a6ebb8d871` |
+| 是 | CPU BF16 autocast | 8→4 | `7a35a9a24c314e87a2d63f652935befa6db5e0d949fe18b6cfaaf49e58251a67` |
+
+执行入口：
+
+- `tests.observation_encoder.TestGeometryEMA.test_gate_feature_vjp_exact_zero_mean_key_partition`
+- `tests.observation_encoder.TestGeometryEMA.test_gate_feature_vjp_zero_mean_keys_real_geometry_ema`
+- `tests.observation_encoder.TestGeometryEMA.test_gate_feature_vjp_sparse_competing_mean`
+- `tests.observation_encoder.TestGeometryEMA.test_gate_feature_vjp_mean_quotient_reuse`
+- `tests.observation_encoder.TestGeometryEMA`
+- `tests.set_supervision.TestRealSampleSupervision.test_checkpoint_forward_ad_real_sample`
+
+### 边界与累计待验
+
+本轮只对已选中有限源的严格零均值 key 做资源整改，不扩大恢复候选或承诺全域正确舍入。完整 D/P/W 仍须按原概率支持计算；新增规范化残差判定、紧凑索引和混合 key 分区可能增加目标 CUDA 同步与密集竞争行开销，保留的宽商余 key 数减少不等于实际峰值显存、吞吐或整网性能提升。目标 Windows/Python3.11/CUDA FP32/BF16、存储次正规/FTZ、跨 key/token 块映射、非零商余与直接原单位 RN-even（含负舍入零及真正上/下溢）、实际混合零均值率、默认容量及长序列资源、真实数据库学习、正常 EOS、真实 TensorBoard、第三方 PLY、完整 P5 继续累计待验。上游已失位、下游 BF16/梯度累积精度、极端高阶 AD 与 torch.func/vmap 原限制不变。未重跑全量 test_core、完整 CLI/训练引擎或非 EMA 完整 Observation/SpatialAttention/Hierarchy；EC-01 至 EC-264 全部原有效待验、历史证据及 P0–P5 状态保留。
+
+保留完整 Git 历史、原技术/数据规范、正式整体施工方案、正式和 smoke 配置、依赖、联调样例及既有生产代码/测试。统一实机验证按 README §7 / DESIGN §11.2。
 
 ## EC-264 · Geometry EMA 早期双池化 VJP 的严格零竞争行短路
 
