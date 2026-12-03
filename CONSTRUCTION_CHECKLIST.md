@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.310 / EC-310。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-309 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.311 / EC-311。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-310 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
 
 ## P0 · 数据与基础接口
 
@@ -1396,6 +1396,25 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项实�
 
 专项入口：
 
+- `tests.foundation_data.TestStrictData.test_geometry_json_direct_arrays_and_compact_document`
+- `tests.foundation_data.TestStrictData.test_compact_geometry_json_rejects_late_invalid_records`
+- `tests.foundation_data.TestSnapshot.test_datasets_consume_compact_geometry_without_changing_targets`
+- `tests.geometry_metrics.TestIndependentGeometryCLI.test_json_evaluation_uses_compact_documents_and_original_metadata`
+- `python -m unittest -q tests.foundation_data.TestStrictData tests.foundation_data.TestSnapshot tests.geometry_metrics.TestIndependentGeometryCLI tests.fixed_evaluation`
+- `python -m unittest -v test_core`（统一待验）
+
+## EC-311 · Schema-1 几何 JSON 有界流式解码与分块参数构建
+
+- [x] 生产精简读取不再整文档解码，标准库逐值解码、65536字符读取块、512板件数值工作块，完整验证后返回精确形状 FP64 参数银行，默认完整文档接口保持。
+- [x] 52项直接相关功能回归，51通过、1项目标 CUDA BF16 跳过，0失败/错误，31.282s，退出码0。新增3项专项通过：逐字符读取、任意顶层字段顺序、跨块引号/反斜杠/Unicode/数字、跨数值块、超读取块单值、晚发非法 UTF-8/重复键/非法数字/容器/尾部拒绝；既有完整文档与精简文档位级一致、真实 Dataset/固定评价及独立 JSON 评价/参考 PLY 测试通过。独立 TestStrictData 14项通过（1.451s）。环境无 CUDA；非项目 spreadsheet runtime startup 警告未影响测试退出。
+- [x] 20,000板件、8,916,399字节合成预测 JSON，EC-310 与 EC-311 的四字段 SHA256 逐项相同、非 patches 元数据相同。tracemalloc 读取峰值40,630,724→5,731,408字节（降低85.89%），返回时跟踪存量2,416,433→2,412,771字节；单次跟踪耗时2.079→1.6002秒，未跟踪单次耗时0.2752→0.2876秒。只统计合成文件读取阶段的 Python 跟踪分配，不是进程 RSS 或真实吞吐，不宣称速度提升。
+- [ ] 最终 FP64 参数银行、暂存数值块、patch_id 去重集合随板数增长；单个极大板件或非 patches 元数据值仍需完整解码和保留相应值，异常未闭合容器可能扫描至 EOF。普通精简路径不再物化完整板件文档；不保证总内存恒定。多重错误的首次报告顺序可因逐板校验而改变，仍拒绝非法输入，不返回部分结果。目标 Windows/Python3.11、真实大几何 JSON/多 worker 峰值 RSS 与供数、CUDA BF16、真实数据库学习、TensorBoard/第三方 PLY、完整 test_core 和 P5 统一待验；历史有效待验全部保留。
+
+专项入口：
+
+- `tests.foundation_data.TestStrictData.test_compact_geometry_stream_split_tokens_and_metadata_order`
+- `tests.foundation_data.TestStrictData.test_compact_geometry_stream_large_value_and_late_syntax`
+- `tests.foundation_data.TestStrictData.test_compact_geometry_stream_rejects_strict_json_grammar`
 - `tests.foundation_data.TestStrictData.test_geometry_json_direct_arrays_and_compact_document`
 - `tests.foundation_data.TestStrictData.test_compact_geometry_json_rejects_late_invalid_records`
 - `tests.foundation_data.TestSnapshot.test_datasets_consume_compact_geometry_without_changing_targets`

@@ -1,3 +1,35 @@
+# RGFormer 施工证据 · v4.1.311 / EC-311
+
+## EC-311：Schema-1 几何 JSON 有界流式解码与分块参数构建
+
+- 输入：v4.1.310 / `0417f258c662ee666a535287746813697af347b8`，ZIP SHA256 `002786ea5de2351d9462e7f0d9dcb8a0e9cd081b6512842aa21af4ca113de6ce`；输入 Git 工作树干净。
+- 输出：v4.1.311 / EC-311；下一次有效生产修复为 EC-312。
+- 生产代码：`rgformer/data.py`；功能测试：`tests/foundation_data.py`。
+
+**施工依据与问题：** DATA_SPEC §3.2–3.4 的严格 Schema-1、UTF-8、有限几何数值、原始 FP64 参考、训练 FP32 转换，以及 DESIGN §7 固定评价。EC-310 虽直接构建最终数值数组并释放私有 patches 文档，仍先使用 `Path.read_text()` 和 `json.loads()` 完整物化输入及板件 Python 对象。20,000板件合成输入实测读取分配峰值40,630,724字节，而最终 FP64 参数仅2,400,000字节；该额外峰值不是几何契约要求，未声称复现真实 OOM。
+
+**本轮生产优化：Schema-1 几何 JSON 有界流式解码与分块参数构建。** `read_geometry_json(..., retain_patches=False)` 在训练 Dataset、固定评价 Dataset 和独立 JSON 评价路径使用标准库 JSONDecoder 逐值解码：以65536字符为读取工作块，常见完整板件直接解码，跨块值按容器/字符串边界组装后严格解码；最多512板件一组写入 FP64 数值块，最后构建精确长度的独立连续参数数组。顶层 patches 可位于任意位置，全部非 patches 元数据按原顺序保留；默认完整 document API 不变。完整与精简路径共用几何字段校验、重复 ID 拒绝及有限数值转换；流式路径保留严格 JSON、嵌套重复键、UTF-8、空预测、ADD/参考顺序、负零与次正规数，拒绝晚发错误及多余尾部。未修改网络、正式配置、数据契约、依赖或板数上限。
+
+**实测：** 20,000板件、8,916,399字节合成预测 JSON，EC-310 与 EC-311 的四字段 SHA256 逐项相同、非 patches 元数据相同。tracemalloc 读取峰值40,630,724→5,731,408字节（降低85.89%），返回时跟踪存量2,416,433→2,412,771字节；单次跟踪耗时2.079→1.6002秒，未跟踪单次耗时0.2752→0.2876秒。只统计合成文件读取阶段的 Python 跟踪分配，不是进程 RSS 或真实吞吐，不宣称速度提升。
+
+**功能证据：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5，OMP/MKL/OpenBLAS=2。52项直接相关功能回归，51通过、1项目标 CUDA BF16 跳过，0失败/错误，31.282s，退出码0。新增3项专项通过：逐字符读取、任意顶层字段顺序、跨块引号/反斜杠/Unicode/数字、跨数值块、超读取块单值、晚发非法 UTF-8/重复键/非法数字/容器/尾部拒绝；既有完整文档与精简文档位级一致、真实 Dataset/固定评价及独立 JSON 评价/参考 PLY 测试通过。独立 TestStrictData 14项通过（1.451s）。环境无 CUDA；非项目 spreadsheet runtime startup 警告未影响测试退出。 默认完整读取继续使用标准库完整解析；流式值边界不替代 JSONDecoder 的数值、字符串或嵌套语法校验。未重跑全量 `test_core`。
+
+**剩余边界：** 最终 FP64 参数银行、暂存数值块、patch_id 去重集合随板数增长；单个极大板件或非 patches 元数据值仍需完整解码和保留相应值，异常未闭合容器可能扫描至 EOF。普通精简路径不再物化完整板件文档；不保证总内存恒定。多重错误的首次报告顺序可因逐板校验而改变，仍拒绝非法输入，不返回部分结果。目标 Windows/Python3.11、真实大几何 JSON/多 worker 峰值 RSS 与供数、CUDA BF16、真实数据库学习、TensorBoard/第三方 PLY、完整 test_core 和 P5 统一待验；历史有效待验全部保留。
+
+专项入口：
+
+- `tests.foundation_data.TestStrictData.test_compact_geometry_stream_split_tokens_and_metadata_order`
+- `tests.foundation_data.TestStrictData.test_compact_geometry_stream_large_value_and_late_syntax`
+- `tests.foundation_data.TestStrictData.test_compact_geometry_stream_rejects_strict_json_grammar`
+- `tests.foundation_data.TestStrictData.test_geometry_json_direct_arrays_and_compact_document`
+- `tests.foundation_data.TestStrictData.test_compact_geometry_json_rejects_late_invalid_records`
+- `tests.foundation_data.TestSnapshot.test_datasets_consume_compact_geometry_without_changing_targets`
+- `tests.geometry_metrics.TestIndependentGeometryCLI.test_json_evaluation_uses_compact_documents_and_original_metadata`
+- `python -m unittest -q tests.foundation_data.TestStrictData tests.foundation_data.TestSnapshot tests.geometry_metrics.TestIndependentGeometryCLI tests.fixed_evaluation`
+- `python -m unittest -v test_core`（统一待验）
+
+---
+
 # RGFormer 施工证据 · v4.1.310 / EC-310
 
 ## EC-310：Schema-1 几何 JSON 参数银行直接构建与生产消费路径精简

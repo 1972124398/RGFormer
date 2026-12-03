@@ -2297,6 +2297,227 @@ class GeometryRecord:
         return {k: torch.from_numpy(v) for k, v in arrays.items()}
 
 
+# The compact production reader keeps one JSON value at a time, not a
+# complete patches list. These are work sizes, never input/plate limits.
+_GEOMETRY_JSON_READ_CHARS = 65536
+_GEOMETRY_JSON_PATCH_BLOCK = 512
+_JSON_SPACE = " \t\r\n"
+_JSON_WHITESPACE = re.compile(r"[ \t\r\n]*")
+
+
+class _GeometryJSONStream:
+    """Stream the outer object and its patches array using stdlib decoding.
+
+    Only container framing is handled here. The JSON decoder still owns
+    every value's grammar, escapes, integer/float conversion, and nested
+    duplicate-key checks. TextIO handles UTF-8 across read boundaries.
+    """
+    def __init__(self, stream):
+        self.stream = stream
+        self.buffer = ""
+        self.pos = 0
+        self.decoder = json.JSONDecoder(
+            object_pairs_hook=_unique_keys, parse_constant=_reject_constant,
+            parse_float=_parse_json_float)
+
+    def _refill(self):
+        self.buffer = self.stream.read(_GEOMETRY_JSON_READ_CHARS)
+        self.pos = 0
+        return bool(self.buffer)
+
+    def peek(self):
+        """First non-JSON-whitespace character, or '' at EOF."""
+        while True:
+            self.pos = _JSON_WHITESPACE.match(self.buffer, self.pos).end()
+            if self.pos < len(self.buffer):
+                return self.buffer[self.pos]
+            if not self._refill():
+                return ""
+
+    def expect(self, token):
+        if self.peek() != token:
+            raise DataError(f"expected JSON delimiter {token!r}")
+        self.pos += 1
+
+    def value(self):
+        first = self.peek()
+        # Objects, arrays and quoted strings are self-delimiting. Most
+        # records fit inside the current read block: decode them directly
+        # in C. A failed partial decode must not consume any input.
+        if first in ("{", "[", '"'):
+            try:
+                value, end = self.decoder.raw_decode(self.buffer, self.pos)
+            except json.JSONDecodeError:
+                pass
+            else:
+                self.pos = end
+                return value
+        # A cross-block value needs its complete text before decoding.
+        # Scalar numbers also need a real terminator: raw_decode('1e')
+        # alone would return 1. The framing scan does not interpret
+        # escapes, numbers, literals or the contents of a container.
+        pieces = []
+        stack = []
+        quoted = escaped = False
+        while True:
+            start = self.pos
+            while self.pos < len(self.buffer):
+                ch = self.buffer[self.pos]
+                if quoted:
+                    self.pos += 1
+                    if escaped:
+                        escaped = False
+                    elif ch == "\\":
+                        escaped = True
+                    elif ch == '"':
+                        quoted = False
+                        if not stack:
+                            pieces.append(self.buffer[start:self.pos])
+                            return self.decoder.decode("".join(pieces))
+                elif not stack and (ch in _JSON_SPACE or ch in ",:]}"):
+                    pieces.append(self.buffer[start:self.pos])
+                    return self.decoder.decode("".join(pieces))
+                else:
+                    self.pos += 1
+                    if ch == '"':
+                        quoted = True
+                    elif ch == "{" or ch == "[":
+                        stack.append("}" if ch == "{" else "]")
+                    elif ch == "}" or ch == "]":
+                        if not stack or ch != stack.pop():
+                            raise DataError("mismatched JSON container")
+                        if not stack:
+                            pieces.append(self.buffer[start:self.pos])
+                            return self.decoder.decode("".join(pieces))
+            pieces.append(self.buffer[start:self.pos])
+            if not self._refill():
+                return self.decoder.decode("".join(pieces))
+
+
+def _geometry_arrays(n):
+    return {
+        "center": np.empty((n, 3), dtype=np.float64),
+        "rotation": np.empty((n, 3, 3), dtype=np.float64),
+        "extent": np.empty((n, 2), dtype=np.float64),
+        "thickness": np.empty((n, 1), dtype=np.float64),
+    }
+
+
+def _validate_geometry_metadata(doc, reference):
+    for key, value in GEOMETRY_METADATA.items():
+        if type(doc.get(key)) is not type(value) or doc.get(key) != value:
+            raise DataError(f"invalid/missing {key}")
+    if reference and any(k in doc for k in ("generation", "termination", "step")):
+        raise DataError("reference cannot contain generation/termination/step")
+    if not reference:
+        if doc.get("generation") == "autoregressive" and "termination" not in doc:
+            raise DataError("autoregressive prediction requires termination")
+        for key in ("generation", "termination"):
+            if key in doc and (type(doc[key]) is not str or not doc[key]):
+                raise DataError(f"invalid {key}")
+
+
+def _store_geometry_patch(params, row, patch, i, reference, ids):
+    """Shared schema validation for full-document and compact readers."""
+    if type(patch) is not dict:
+        raise DataError(f"patches[{i}]: expected object")
+    if reference and any(k in patch for k in ("generation", "termination", "step")):
+        raise DataError("reference cannot contain generation/termination/step")
+    if "patch_id" in patch:
+        pid = patch["patch_id"]
+        if type(pid) is not int or pid in ids:
+            raise DataError(f"patches[{i}]: invalid/duplicate patch_id")
+        ids.add(pid)
+    if "step" in patch and type(patch["step"]) is not int:
+        raise DataError(f"patches[{i}]: step must be integer")
+    params["center"][row] = _vector(patch.get("center"), 3, f"patches[{i}].center")
+    r = patch.get("rotation")
+    if type(r) is not list or len(r) != 3:
+        raise DataError(f"patches[{i}].rotation: expected 3x3 array")
+    params["rotation"][row] = [_vector(v, 3, f"patches[{i}].rotation") for v in r]
+    params["extent"][row] = [_number(patch.get(k), f"patches[{i}].{k}", True)
+                             for k in ("length", "width")]
+    params["thickness"][row, 0] = _number(
+        patch.get("thickness"), f"patches[{i}].thickness", True)
+
+
+def _read_geometry_patch_bank(reader, reference):
+    if reader.peek() != "[":
+        raise DataError("invalid patches array")
+    reader.expect("[")
+    blocks = []
+    ids = set()
+    n = 0
+    limit = _GEOMETRY_JSON_PATCH_BLOCK
+    if reader.peek() != "]":
+        while True:
+            # A schema-1 patch must be an object. Do not materialize an
+            # arbitrary array or scalar as a substitute for a plate.
+            if reader.peek() != "{":
+                raise DataError(f"patches[{n}]: expected object")
+            patch = reader.value()
+            row = n % limit
+            if row == 0:
+                blocks.append(_geometry_arrays(limit))
+            _store_geometry_patch(blocks[-1], row, patch, n, reference, ids)
+            del patch
+            n += 1
+            if reader.peek() == "]":
+                break
+            reader.expect(",")
+    reader.expect("]")
+    if reference and n == 0:
+        raise DataError("invalid patches array")
+    # IDs are only needed during validation, not for the numeric bank.
+    del ids
+    if n == limit:
+        return blocks[0]
+    params = _geometry_arrays(n)
+    for b, block in enumerate(blocks):
+        lo = b * limit
+        count = min(limit, n - lo)
+        for key in params:
+            params[key][lo:lo + count] = block[key][:count]
+        # Release the temporary numeric block as soon as copied.
+        blocks[b] = None
+        del block
+    return params
+
+
+def _read_geometry_compact(path, reference):
+    with path.open("r", encoding="utf-8") as stream:
+        reader = _GeometryJSONStream(stream)
+        if reader.peek() != "{":
+            raise DataError("expected JSON object")
+        reader.expect("{")
+        doc = {}
+        keys = set()
+        params = None
+        if reader.peek() != "}":
+            while True:
+                key = reader.value()
+                if type(key) is not str:
+                    raise DataError("expected JSON object key")
+                if key in keys:
+                    raise DataError(f"duplicate JSON key: {key!r}")
+                keys.add(key)
+                reader.expect(":")
+                if key == "patches":
+                    params = _read_geometry_patch_bank(reader, reference)
+                else:
+                    doc[key] = reader.value()
+                if reader.peek() == "}":
+                    break
+                reader.expect(",")
+        reader.expect("}")
+        if reader.peek():
+            raise DataError("extra data after JSON object")
+        _validate_geometry_metadata(doc, reference)
+        if params is None:
+            raise DataError("invalid patches array")
+        return GeometryRecord(params, doc)
+
+
 def read_geometry_json(path: str | Path, *, reference: bool = True,
                        retain_patches: bool = True) -> GeometryRecord:
     """Read strict schema-1 geometry, preserving float64 reference precision.
@@ -2305,74 +2526,31 @@ def read_geometry_json(path: str | Path, *, reference: bool = True,
     empty, and its termination metadata is retained for the evaluation layer.
     The default retains the complete original JSON document for callers that
     inspect patch metadata. Production numeric consumers may explicitly omit
-    the document's patches; all top-level metadata and all validation remain.
-    The standard JSON parser still reads the complete input before validation.
+    the document's patches: decode one patch at a time into numeric blocks,
+    retain all other top-level metadata, and validate the entire input.
     """
     if type(retain_patches) is not bool:
         raise TypeError("retain_patches must be bool")
     path = Path(path)
     try:
+        if not retain_patches:
+            return _read_geometry_compact(path, reference)
         doc = json.loads(path.read_text(encoding="utf-8"),
                          object_pairs_hook=_unique_keys, parse_constant=_reject_constant,
                          parse_float=_parse_json_float)
         if type(doc) is not dict:
             raise DataError("expected JSON object")
-        for key, value in GEOMETRY_METADATA.items():
-            if type(doc.get(key)) is not type(value) or doc.get(key) != value:
-                raise DataError(f"invalid/missing {key}")
-        if reference and any(k in doc for k in ("generation", "termination", "step")):
-            raise DataError("reference cannot contain generation/termination/step")
-        if not reference:
-            if doc.get("generation") == "autoregressive" and "termination" not in doc:
-                raise DataError("autoregressive prediction requires termination")
-            for key in ("generation", "termination"):
-                if key in doc and (type(doc[key]) is not str or not doc[key]):
-                    raise DataError(f"invalid {key}")
+        _validate_geometry_metadata(doc, reference)
         patches = doc.get("patches")
         if type(patches) is not list or (reference and not patches):
             raise DataError("invalid patches array")
-        n = len(patches)
-        # Fill the final independent float64 arrays directly. Only the current
-        # patch's validated vectors are temporary, not four full Python banks.
-        params = {
-            "center": np.empty((n, 3), dtype=np.float64),
-            "rotation": np.empty((n, 3, 3), dtype=np.float64),
-            "extent": np.empty((n, 2), dtype=np.float64),
-            "thickness": np.empty((n, 1), dtype=np.float64),
-        }
-        if not retain_patches:
-            # The list is private to this parse; progressively release its
-            # validated records rather than retaining the whole object graph
-            # until scoring, sampling or FP32 target conversion.
-            del doc["patches"]
+        params = _geometry_arrays(len(patches))
         ids = set()
         for i, patch in enumerate(patches):
-            if type(patch) is not dict:
-                raise DataError(f"patches[{i}]: expected object")
-            if reference and any(k in patch for k in ("generation", "termination", "step")):
-                raise DataError("reference cannot contain generation/termination/step")
-            if "patch_id" in patch:
-                pid = patch["patch_id"]
-                if type(pid) is not int or pid in ids:
-                    raise DataError(f"patches[{i}]: invalid/duplicate patch_id")
-                ids.add(pid)
-            if "step" in patch and type(patch["step"]) is not int:
-                raise DataError(f"patches[{i}]: step must be integer")
-            params["center"][i] = _vector(patch.get("center"), 3, f"patches[{i}].center")
-            r = patch.get("rotation")
-            if type(r) is not list or len(r) != 3:
-                raise DataError(f"patches[{i}].rotation: expected 3x3 array")
-            params["rotation"][i] = [_vector(row, 3, f"patches[{i}].rotation") for row in r]
-            params["extent"][i] = [_number(patch.get(k), f"patches[{i}].{k}", True)
-                                    for k in ("length", "width")]
-            params["thickness"][i, 0] = _number(
-                patch.get("thickness"), f"patches[{i}].thickness", True)
-            if not retain_patches:
-                patches[i] = None
+            _store_geometry_patch(params, i, patch, i, reference, ids)
         return GeometryRecord(params, doc)
     except (OSError, UnicodeError, ValueError, RecursionError) as exc:
         raise DataError(f"{path}: {exc}") from exc
-
 
 @dataclass(frozen=True)
 class SnapshotMetadata:

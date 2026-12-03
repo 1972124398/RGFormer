@@ -191,6 +191,102 @@ class TestStrictData(unittest.TestCase):
                 messages.append(str(error.exception))
             self.assertEqual(messages[0], messages[1])
 
+    def test_compact_geometry_stream_split_tokens_and_metadata_order(self):
+        base = json.loads((DB.parent/"references/sample_001.json").read_text())
+        template = base.pop("patches")[0]
+        # Patches can legally precede every required metadata field.
+        # Quotes, backslashes, container punctuation and non-ASCII inside
+        # strings must never be interpreted as framing, even at a boundary.
+        note = '钢板🙂\\"]},:{"\n\t' + chr(0x1f600)
+        doc = {"patches": [
+            dict(template, patch_id=i, step=i+1,
+                 center=[-0.0, -5e-324, 1e308] if i == 0 else [i, .123456789012345, -i],
+                 custom_patch={"nested": [{"note": note}, [None, True, -1e-250]]})
+            for i in range(10)
+        ], **base, "generation": "autoregressive", "termination": "eos",
+            "metadata": {"note": note, "nested": [1, {"x": [False, None]}]},
+            "numeric_tail": -1.23456789012345e-200, "integer_tail": 123456789012345678901}
+        content = json.dumps(doc, ensure_ascii=False, indent=2).replace(
+            '"patches"', r'"pat\u0063hes"', 1) + "\r\n \t"
+        p = self.write(content, ".json")
+        full = data.read_geometry_json(p, reference=False)
+        for chunk in (1, 2, 7, 31, 97, 65536):
+            with self.subTest(chunk=chunk), patch.object(data, "_GEOMETRY_JSON_READ_CHARS", chunk), \
+                    patch.object(data, "_GEOMETRY_JSON_PATCH_BLOCK", 3), \
+                    patch.object(Path, "read_text", side_effect=AssertionError("whole-file read")):
+                compact = data.read_geometry_json(p, reference=False, retain_patches=False)
+            self.assertEqual(compact.document, {k: v for k, v in full.document.items() if k != "patches"})
+            self.assertEqual(list(compact.document), [k for k in full.document if k != "patches"])
+            for key, values in full.parameters.items():
+                actual = compact.parameters[key]
+                self.assertEqual(actual.tobytes(), values.tobytes())
+                self.assertEqual(actual.shape, values.shape)
+                self.assertEqual(actual.dtype, np.float64)
+                self.assertTrue(actual.flags.c_contiguous)
+                self.assertTrue(actual.flags.owndata)
+
+    def test_compact_geometry_stream_large_value_and_late_syntax(self):
+        base = json.loads((DB.parent/"references/sample_001.json").read_text())
+        template = base["patches"][0]
+        note = ('{[\\"]},:钢🙂' * 16000)
+        # One value is larger than a normal buffer; it must be assembled
+        # across as many reads as necessary, without a hidden value limit.
+        base["patches"] = [dict(template, patch_id=i) for i in range(6)]
+        base["patches"][3]["custom"] = {"note": note}
+        base["tail"] = {"note": note}
+        content = json.dumps(base, ensure_ascii=False)
+        p = self.write(content, ".json")
+        full = data.read_geometry_json(p)
+        with patch.object(data, "_GEOMETRY_JSON_PATCH_BLOCK", 2):
+            compact = data.read_geometry_json(p, retain_patches=False)
+        self.assertEqual(compact.document["tail"], base["tail"])
+        for key in full.parameters:
+            self.assertEqual(compact.parameters[key].tobytes(), full.parameters[key].tobytes())
+        # Failure after multiple numeric blocks must never return a partial
+        # GeometryRecord, including malformed trailing UTF-8 and top-level data.
+        for bad in (content[:-1], content + " {}", content[:-1] + ',"tail": 0}',
+                    content[:-1] + r',"pat\u0063hes": []}',
+                    content.encode("utf-8") + b"\xe9\x92",
+                    content[:-1] + ',"x": 1e}', content[:-1] + ',"x": 01}'):
+            with self.subTest(suffix=repr(bad[-36:])), \
+                    patch.object(data, "_GEOMETRY_JSON_PATCH_BLOCK", 2):
+                with self.assertRaises(data.DataError):
+                    data.read_geometry_json(self.write(bad, ".json"), retain_patches=False)
+
+    def test_compact_geometry_stream_rejects_strict_json_grammar(self):
+        base = json.loads((DB.parent/"references/sample_001.json").read_text())
+        encoded = json.dumps(base, separators=(",", ":"))
+        # Both paths reject all of these. Only the first detected error may
+        # differ, since compact decoding validates plate semantics as it reads.
+        invalid = [
+            "\ufeff" + encoded, encoded + "\u00a0", encoded + "null",
+            encoded[:-1] + ",}", encoded[:-1] + ',"extra":true false}',
+            encoded[:-1] + ',"extra":1.e2}', encoded[:-1] + ',"extra":+1}',
+            encoded[:-1] + ',"extra":NaN}', encoded[:-1] + ',"extra":Infinity}',
+            encoded[:-1] + ',"extra":-1e9999}',
+            encoded[:-1] + r',"extra":{"a":0,"\u0061":1}}',
+            encoded[:-1] + r',"extra":"\u00xz"}',
+            encoded[:-1] + ',"extra":"raw\nnewline"}',
+            encoded[:-1] + ',"extra":[1,]}',
+            encoded[:-1] + ',"extra":[1}}',
+            encoded[:-1] + ',"extra":[1 2]}',
+            encoded[:-1] + ',"extra":{"a":1 "b":2}}',
+            encoded.replace('"patches":[', '"patches":{', 1),
+            encoded[:-2] + ",]}",
+            encoded.replace('"patches":[{', '"patches":[null,{', 1),
+            encoded.replace('"patches":[{', '"patches":[{"patch_id":0,', 1),
+            encoded.replace('"patches":[{', '"patches":[\u00a0{', 1),
+            encoded.replace('"schema_version":1,', "", 1),
+            json.dumps(dict(base, patches=[])),
+        ]
+        for content in invalid:
+            p = self.write(content, ".json")
+            with self.subTest(suffix=content[-70:]), \
+                    patch.object(data, "_GEOMETRY_JSON_READ_CHARS", 7):
+                for retain in (True, False):
+                    with self.assertRaises(data.DataError):
+                        data.read_geometry_json(p, retain_patches=retain)
+
     def test_json_invalid(self):
         base = json.loads((DB.parent/"references/sample_001.json").read_text())
         bad = []
