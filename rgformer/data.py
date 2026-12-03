@@ -473,10 +473,13 @@ def _cpu_packed_point_order(xyz, rank, *, grid=None):
     return torch.from_numpy(np.lexsort(keys).astype(np.int64, copy=False))
 
 
-def _stable_ranked_point_order(xyz, rank):
+def _stable_ranked_point_order(xyz, rank, *, packed_min_points=None):
     # Used for both the complete scan and compact selected grid runs.
-    if (xyz.device.type == "cpu"
-            and xyz.shape[0] >= _CPU_PACKED_ORDER_MIN_POINTS):
+    # Whole-run worksets can amortize the lossless CPU sort at a smaller
+    # size than a full raw scan; all existing callers keep their threshold.
+    if packed_min_points is None:
+        packed_min_points = _CPU_PACKED_ORDER_MIN_POINTS
+    if (xyz.device.type == "cpu" and xyz.shape[0] >= packed_min_points):
         order = _cpu_packed_point_order(xyz, rank)
         if order is not None:
             return order
@@ -1195,15 +1198,84 @@ _CPU_SORTED_RUN_SELECTION_MIN_POINTS = 262144
 _CPU_UNENCODABLE_SELECTION_MIN_POINTS = 262144
 
 
+# Reuse complete integer-grid discovery for dense selected populations.
+# The physical-order workset holds whole runs, never an arbitrary slice
+# of one cell. The packed CPU sort amortizes at this smaller block size;
+# very small worksets still use the original numeric stable sorts.
+_CPU_WIDE_RUN_SORT_PACKED_MIN_POINTS = 8192
+
+
+def _cpu_sort_complete_grid_run_blocks(xyz, grid, grid_order, first, lengths,
+                                       grid_resolution):
+    """Choose representatives from complete, source-stable integer runs.
+
+    Grid discovery already supplies the exact increasing cell order. Fit
+    as many complete selected runs as possible in one bounded workset,
+    assign local integer group keys, sort physical XYZ stably, then reuse
+    the existing distance/refinement kernel. A run that exceeds the block
+    budget rejects the entire trial before any representative is evaluated;
+    the established full-sort path still handles arbitrarily long runs.
+
+    No complete selected-source bank or scan-sized physical sort keys are
+    constructed here. Output slots remain in the original occupied-grid
+    order, and each equal XYZ key retains the first source in its run.
+    """
+    limit = _CPU_REPRESENTATIVE_BLOCK_POINTS
+    if bool((lengths > limit).any()):
+        return None
+
+    prefix = np.empty(lengths.numel() + 1, dtype=np.int64)
+    prefix[0] = 0
+    np.cumsum(lengths.numpy(), out=prefix[1:])
+    result = torch.empty_like(first)
+    i = 0
+    while i < lengths.numel():
+        end = int(np.searchsorted(prefix, int(prefix[i]) + limit,
+                                  side="right")) - 1
+        total = int(prefix[end] - prefix[i])
+        block_lengths = lengths[i:end]
+        groups = torch.repeat_interleave(
+            torch.arange(end - i, device=xyz.device), block_lengths,
+            output_size=total)
+        start = int(first[i])
+        if int(first[end - 1]) + int(lengths[end - 1]) - start == total:
+            source = grid_order[start:start + total]
+        else:
+            local_start = block_lengths.cumsum(0) - block_lengths
+            positions = (torch.arange(total, device=xyz.device)
+                         + (first[i:end] - local_start)[groups])
+            source = grid_order[positions]
+            del positions
+
+        points = xyz.index_select(0, source)
+        physical = _stable_ranked_point_order(
+            points, groups, packed_min_points=_CPU_WIDE_RUN_SORT_PACKED_MIN_POINTS)
+        # `groups` is already in increasing compact cell order. Sorting
+        # by that primary key leaves its sequence unchanged. Derive the
+        # centers from the original signed-int64 grid coordinates.
+        run_centers = (grid.index_select(0, grid_order[first[i:end]]).float()
+                       + 0.5) * 2 / grid_resolution
+        representatives = _grid_representatives(
+            points[physical], run_centers[groups], groups, end - i)
+        result[i:end] = source[physical[representatives]]
+        # Do not retain the preceding block's physical keys, positions
+        # or gathered points across the next block's allocations.
+        del source, points, physical, representatives, run_centers, groups
+        i = end
+    return result
+
+
 def _cpu_select_unencodable_over_capacity(xyz, grid, capacity, grid_resolution, seed):
     """Discover wide-grid occupancy before sorting selected physical rows.
 
     Stable integer-only discovery preserves source order within each cell.
     The run selector operates on the original signed keys, so its occupied
     ordinals and complete run lengths are identical to full XYZ sorting.
-    Only an over-capacity draw whose *complete* selected population fits
-    the existing sparse density budget proceeds. All other cases return
-    to the original full-sort path, with its independently seeded RNG.
+    Low-density over-capacity draws keep the compact selected sort.
+    At equal capacity or higher selected density, complete short runs
+    can instead be sorted in bounded physical worksets. Under capacity
+    or an overlong run still uses the original full-sort path with its
+    independently seeded RNG.
 
     Compact group ordinals are exact keys *only* for the selected runs.
     They neither encode nor narrow the original three-axis coordinates;
@@ -1218,14 +1290,18 @@ def _cpu_select_unencodable_over_capacity(xyz, grid, capacity, grid_resolution, 
         (keys[:, 2], keys[:, 1], keys[:, 0])).astype(np.int64, copy=False))
     group_count, first, lengths = _cpu_sorted_run_selection(
         grid, grid_order, capacity, seed)
-    if group_count <= capacity:
-        # The exact random-fill population requires all physical rows
-        # in stable order. Equal-capacity and under-capacity stay on
-        # the established path rather than inventing another replay.
+    if group_count < capacity:
+        # The exact random-fill population still requires stable physical
+        # row order. Do not apply representative-only selection to it.
         return None
     total = int(lengths.sum())
     if total > n // 4:
-        return None
+        # This includes equal capacity (total == n). No complement draw
+        # is needed, and integer discovery already has every selected
+        # complete run. Avoid repeating the whole-scan physical sort
+        # when each run fits the existing representative workset.
+        return _cpu_sort_complete_grid_run_blocks(
+            xyz, grid, grid_order, first, lengths, grid_resolution)
     if total == capacity:
         # Every selected cell is a singleton: the occupied order is
         # already final, and the original path also skips distances.

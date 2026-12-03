@@ -1,4 +1,26 @@
-# RGFormer 施工证据 · v4.1.294 / EC-294
+# RGFormer 施工证据 · v4.1.295 / EC-295
+
+## EC-295：大规模 CPU 超宽整数网格高密度与等容量的完整 run 分块稳定排序
+
+- 输入：v4.1.294 / `f02f33777aa9cd993e9ed9bb45a2f57903cead81`，ZIP SHA256 `1309e1c233b30096f12a322b7ea03c94b5da1cdb0010179d7e1667b886d12b5b`；工作树干净。
+- 输出：v4.1.295 / EC-295；下一次有效生产施工为 EC-296。
+- 生产代码：`rgformer/data.py`；功能测试：`tests/foundation_data.py`。
+
+**本轮生产优化：大规模 CPU 超宽整数网格高密度与等容量的完整 run 分块稳定排序。** 依据 DESIGN §2.3、§8.2，接续 EC-294。原超宽不可编码网格在高入选密度或等容量时已完成整数网格排序，却再次回退整扫描物理排序。EC-295 新增 `_cpu_sort_complete_grid_run_blocks`：沿用至少262144个有效 CPU 点且 capacity <= n//4 的宽网格准入，当入选完整记录超过 n//4 且每个入选 run 均不超过65536点时，直接复用稳定整数排列与完整边界。按完整 run 组合最多65536点的物理工作块，连续 run 直接切片、非连续 run 按精确局部偏移展开；每块以紧凑格序号作为主键，按原物理 XYZ 稳定排序，保持重合点首源身份。至少8192点的工作块优先使用原无损位键排序，检测存储次正规数后局部恢复原数值稳定排序。原三轴整数格中心、FP32近距精化及完整候选比较均复用原内核，按原入选格序写回代表源索引。不构造完整入选源银行或全扫描物理排序键；原低密度路径保持，欠容量与超长 run 在任何代表点计算前保留完整回退。不改变抽样种子/随机次数、容量、mask、padding、网络结构、默认配置或依赖。
+
+**实测：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0，CUDA 不可用，OMP/MKL/OpenBLAS=2。真实生产函数在分辨率2**24、容量8192下，对429916点/10000占用格（高密度超容量）与352172点/8192占用格（等容量）两个人工归一化扫描，输入版本各触发一次完整物理排序，新路径均为0次；源索引 SHA256 分别为 `be226c97ef448f3bc3e1eb76e11ee2e9b056c1101991895059b3210e019b839a` 与 `6d446fa8b983b991fad032feaab0389cc53c0ce9dbd2c8c3449aff8f041c9dea`，修改前后完全一致。新增2项功能测试：实际大扫描的竞争/重复记录、非连续存储、mask 排除 NaN、原随机调用及完整块预算；小工作集的跨块/gap、正负零/次正规数数值回退、恰满长 run、末块及超长 run 前置拒绝。与原完整路径的 indices、FP32 points 位模式、mask 比较一致。直接相关4项通过（1.076s），最终 `python -m unittest -q tests.foundation_data.TestSampling` 74项通过（10.114s），0失败/错误/跳过。宿主无关 spreadsheet runtime warmup 警告未影响执行。
+
+**剩余边界：** 本轮自主选择宽网格高密度及等容量的完整 run 工作块排序为唯一 EC，沿用现有65536点代表预算与262144点准入，内部选用8192点的位键排序门槛。仍需全量三轴整数网格、完整整数排列及 NumPy 整数排序工作区，超容量仍按原 randperm；只是将成功路径的物理排序与代表工作区约束到完整 run 块，不代表整个采样固定总内存。欠容量、任一入选超长 run、普通小扫描及 CUDA 等既有路径不改；拒绝可能重复整数/物理排序。未测真实工业扫描性能或峰值 RSS，不将人工宽网格结果外推到默认分辨率或整网。目标 Windows/Python3.11/PyTorch/NumPy、FTZ/DAZ、真实占用/回退分流、多 worker 内存与供数、P5 统一待验。本轮只重跑采样类，未重跑完整 `tests.foundation_data`、全量 `test_core`、整网 CLI/训练、CUDA/BF16、TensorBoard、第三方 PLY 或真实数据库学习；EC-01 至 EC-294 全部有效待验继续保留。
+
+统一专项入口：
+
+- `tests.foundation_data.TestSampling.test_cpu_unencodable_dense_complete_run_blocks_actual_scan`
+- `tests.foundation_data.TestSampling.test_cpu_unencodable_complete_run_blocks_numeric_and_rejection`
+- `tests.foundation_data.TestSampling.test_cpu_unencodable_selection_rejection_and_compact_numeric_order`
+- `tests.foundation_data.TestSampling.test_cpu_unencodable_selected_runs_actual_scan`
+- `python -m unittest -q tests.foundation_data.TestSampling`（本轮实测通过）
+- `python -m unittest -q tests.foundation_data`（统一待验）
+- `python -m unittest -v test_core`（统一待验）
 
 ## EC-294：大规模 CPU 超宽整数网格的按需完整入选 run 排序
 
