@@ -1234,6 +1234,53 @@ def _gate_mean_cancellation_rows(p, messages, dl, scale, valid, out, eligible):
 
 
 
+def _gate_feature_wide_affine_cancellation_rows(other_p, dl, scale,
+                                                wide_active, out, eligible):
+    """Select finite weak lanes even if the rounded affine product overflowed.
+
+    The ordinary cancellation filter uses |q*(s*d)| as a reference. If
+    finite normal d and s overflow before multiplication by q, that
+    reference becomes Inf (or NaN for q==0), even when the actual
+    probability-weighted term and completed VJP are finite. Compare the
+    weak output against |q*d*s| times the existing relative risk factor
+    in separate binary mantissa/exponent units instead.
+
+    Only unresolved finite-source rows with active overflowing affine
+    tokens enter this bounded selector. Decode q's stored significand
+    so every nonzero subnormal probability retains its support and
+    magnitude; no threshold product need exist in FP32 physical units.
+    This remains a detached heuristic, not the recovered VJP itself.
+    """
+    rows = (eligible & wide_active.any(-1)).nonzero(as_tuple=False)
+    selected = torch.zeros_like(eligible)
+    block = max(1, min(32, 262144 // max(1, out.shape[-2]*out.shape[-1])))
+    for start in range(0, rows.shape[0], block):
+        b, group = rows[start:start+block].unbind(-1)
+        words = other_p[b, group].view(torch.int32) & 0x7fffffff
+        pe = words >> 23
+        significand = ((words & 0x7fffff)
+                       | torch.where(pe != 0, 1 << 23, 0))
+        # q = pm * 2**pe, including subnormals and signed zero.
+        # pm need not be normalized until the final reference product.
+        pm = significand.float() * 2.**-24
+        pe = pe.clamp_min(1) - 126
+        dm, de = torch.frexp(dl[b, group].abs())
+        sm, se = torch.frexp(scale[b, group].abs())
+        ref_m, ref_e = torch.frexp(
+            pm.unsqueeze(-1) * dm.unsqueeze(-2) * sm[:, None, None]
+            * _SOFTMAX_MESSAGE_DIRECTION_RISK)
+        ref_e = ref_e + pe.unsqueeze(-1) + de.unsqueeze(-2) + se[:, None, None]
+        values = out[b, group].abs()
+        vm, ve = torch.frexp(values)
+        weak = (wide_active[b, group].unsqueeze(-2)
+                & (words != 0).unsqueeze(-1) & (ref_m > 0.)
+                & torch.isfinite(values)
+                & (~_stored_fp32_nonzero(values) | (ve < ref_e)
+                   | ((ve == ref_e) & (vm <= ref_m))))
+        selected[b, group] = weak.any(dim=(-2, -1))
+    return selected
+
+
 def _gate_feature_upper_range_rows(p, other_p, normal_active, valid, out, eligible):
     """Select normal-logit rows whose completed VJP approaches FP32 overflow.
 
@@ -1341,6 +1388,8 @@ def repair_geometry_ema_gate_feature_vjp(ordinary, p, other_p, messages,
     via the masked mean and channel softmax. EC-253 also selects upper
     final-range lanes reached by a normal active local VJP: rounding
     that local value first can change whether the complete VJP overflows.
+    EC-258 retains the relative direct-term reference in exponent units
+    when the intermediate affine product itself overflows.
 
     Keep the live EC-248 graph for ordinary and higher-order AD. The
     cancellation test is a risk selector, not a full-domain error bound.
@@ -1375,9 +1424,13 @@ def repair_geometry_ema_gate_feature_vjp(ordinary, p, other_p, messages,
         cancellation = torch.zeros_like(scale_active)
         upper_range = torch.zeros_like(scale_active)
         lower_range = torch.zeros_like(scale_active)
+        wide_affine = torch.zeros_like(normal)
         if normal.any():
             fusion = cf * gg.transpose(-2, -1)
-            message = qq.unsqueeze(-1) * (d * scale.unsqueeze(-1)).unsqueeze(-2)
+            affine = d * scale.unsqueeze(-1)
+            wide_affine = normal & torch.isinf(affine)
+            message = qq.unsqueeze(-1) * affine.unsqueeze(-2)
+            del affine
             peak = torch.maximum(fusion.abs(), message.abs())
             magnitude = out.abs()
             weak = (valid.unsqueeze(-2) & torch.isfinite(peak)
@@ -1419,11 +1472,18 @@ def repair_geometry_ema_gate_feature_vjp(ordinary, p, other_p, messages,
                   & torch.isfinite(cf).all(dim=(-2, -1))
                   & torch.isfinite(scale)
                   & ~(~valid & (support.any(-1) | _stored_fp32_nonzero(d))).any(-1))
+        # EC-258: the finite-peak filter above cannot see a weak finite
+        # lane when d*scale first overflows. Restore that direct-term
+        # reference without changing ordinary rows or their live graph.
+        candidates |= _gate_feature_wide_affine_cancellation_rows(
+            qq, d, scale, normal_active_tokens & wide_affine, out,
+            mean_eligible & finite)
         # EC-253: cancellation-only selectors exclude an infinite final
         # lane (and a one-supported-key mean has no competition). Select
         # upper output range from the complete VJP before that screening.
         candidates |= _gate_feature_upper_range_rows(
-            pp, qq, normal_active_tokens, valid, out, mean_eligible & finite & upper_range)
+            pp, qq, normal_active_tokens, valid, out,
+            mean_eligible & ~candidates & finite & upper_range)
         candidates |= _gate_feature_lower_range_rows(
             pp, qq, mm, normal_active_tokens, valid, out,
             mean_eligible & ~candidates & finite & lower_range)

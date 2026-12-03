@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.257 / EC-257。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-256 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.258 / EC-258。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-257 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
 
 ## P0 · 数据与基础接口
 
@@ -820,3 +820,12 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项实�
 - [ ] 目标设备长除法/借位/负零/次正规、额外同步和资源，真实数据与原累计待验见 DEFERRED_VALIDATION.md；P0–P5 原状态保留。
 
 - `tests.observation_encoder.TestGeometryEMA.test_gate_feature_vjp_mean_quotient_reuse`
+
+## EC-258 · Geometry EMA 门控仿射中间上溢后的有限抵消梯度恢复
+
+- [x] 实际生产修复：有限正常 dlogit 的仿射上溢后有限抵消漏选；按存储 q 尾数/指数构造相对风险参考，复用原精确整行 VJP。
+- [x] 实际原模块复现错误、独立 Fraction 位参考和真实共享/独立双组、padding、非有限及普通路径专项2项通过；直接相关 CPU 45 项全部通过（14.852s）。
+- [ ] 目标设备次正规/FTZ、候选比例和同步/显存/吞吐、真实数据与全部累计待验见 DEFERRED_VALIDATION.md；P0–P5 原状态保持。
+
+- `tests.observation_encoder.TestGeometryEMA.test_gate_feature_vjp_wide_affine_cancellation`
+- `tests.observation_encoder.TestGeometryEMA.test_gate_feature_vjp_wide_affine_cancellation_real_geometry_ema`

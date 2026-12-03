@@ -3803,6 +3803,154 @@ class TestGeometryEMA(unittest.TestCase):
                         for lhs,rhs in zip(actual[-2:],prior[-2:]):
                             torch.testing.assert_close(lhs,rhs,rtol=0.,atol=0.)
 
+    def test_gate_feature_vjp_wide_affine_cancellation(self):
+        """EC-258: overflowing affine reference cannot hide finite cancellation."""
+        from fractions import Fraction
+        from rgformer.components import _complementary_gate_logit_vjp
+        from rgformer._softmax_contraction import (
+            _gate_feature_wide_affine_cancellation_rows,
+            joint_cross_pool_fusion_feature_vjp,
+            repair_geometry_ema_gate_feature_vjp)
+        from tests.geometry_convolution import _rational_reference_bits
+
+        F = Fraction.from_float
+        selector = "rgformer._softmax_contraction._gate_feature_wide_affine_cancellation_rows"
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            # Real stored gate factors, transposed token/channel storage,
+            # eight independent rows, one valid and one padding token.
+            a = torch.zeros((1, 8, 2, 2), device=device).transpose(-2, -1)
+            z, g = torch.zeros_like(a), torch.zeros_like(a)
+            x = torch.zeros((1, 8, 2), device=device)
+            valid = torch.ones_like(x, dtype=torch.bool)
+            valid[..., 1] = False
+            p = torch.full((1, 8, 2), .5, device=device)
+            q = p.clone()
+            scale = torch.full((1, 8, 1), 2.**127, device=device)
+            maximum = torch.finfo(torch.float32).max
+            z[:, :, 0] = -2.**-125
+            g[:, :, 0] = torch.tensor([-maximum, -2.**103], device=device)
+            g[0, 1, 0].neg_()
+            # Negative scale and negative h, same positive product.
+            z[0, 2, 0].neg_()
+            scale[0, 2] = -2.**127
+            # Affine overflow alone is not sufficient to select a row.
+            z[0, 3, 0] = -2.**-123
+            g[0, 3, 0] = torch.tensor([-2.**126, 0.], device=device)
+            # Asymmetric opposite pool and one-supported private mean.
+            p[0, 4] = torch.tensor([1., 0.], device=device)
+            q[0, 4] = torch.tensor([.25, .75], device=device)
+            z[0, 4, 0] = torch.tensor(
+                [-2.**-123*(1.+2.**-23), 0.], device=device)
+            g[0, 4, 0] = torch.tensor([-2.**127*(1.-2.**-24), 0.],
+                                      device=device)
+            scale[0, 4] = 2.**126
+            z[0, 5, 1, 0], g[0, 5, 1, 0] = 1., 1.
+            z[0, 6, 0, 0] = float("inf")
+            scale[0, 7] = 0.
+            c = torch.full((1, 8, 1, 2), .5, device=device)
+            messages = z.transpose(-2, -1)
+            dl = _complementary_gate_logit_vjp(x, a, z, g, valid)
+            ordinary = joint_cross_pool_fusion_feature_vjp(
+                p, q, messages, dl, g.transpose(-2, -1), c, valid,
+                gate_scale=scale)
+            with patch(selector, side_effect=lambda q,d,s,w,o,e: torch.zeros_like(e)):
+                legacy = repair_geometry_ema_gate_feature_vjp(
+                    ordinary, p, q, messages, dl, x, a, z, g, c, valid, scale)
+            actual = repair_geometry_ema_gate_feature_vjp(
+                ordinary, p, q, messages, dl, x, a, z, g, c, valid, scale)
+            for group in (0, 1, 2, 4):
+                self.assertTrue(torch.isinf(dl[0, group, 0]*scale[0, group, 0]))
+                self.assertTrue(torch.isfinite(legacy[0, group, :, 0]).all())
+                self.assertNotEqual(legacy[0, group, 0, 0].item(),
+                                    actual[0, group, 0, 0].item())
+                h = sum((F(float(u))*(F(float(v))-F(float(w)))
+                         for u,v,w in zip(g[0,group,0], z[0,group,0], a[0,group,0])),
+                        Fraction()) / 4
+                pp = [F(float(v)) for v in p[0,group]]
+                qq = [F(float(v)) for v in q[0,group]]
+                dots = [F(float(v))*h for v in messages[0,group,:,0]]
+                mass, moment = sum(pp), sum(pr*d for pr,d in zip(pp,dots))
+                ss = F(float(scale[0,group,0]))
+                for k in range(2):
+                    expected = (ss*pp[k]*(mass*dots[k]-moment)
+                                + ss*qq[k]*h + F(float(g[0,group,0,k]))/2)
+                    self.assertEqual(actual[0,group,k,0].contiguous().view(torch.int32).item(),
+                                     _rational_reference_bits(expected))
+                self.assertTrue((actual[0,group,:,1] == 0.).all())
+            self.assertEqual(legacy[0,0,0,0].item(), 2.**103)
+            self.assertEqual(actual[0,0,0,0].item(), 2.**102)
+            self.assertEqual(actual[0,1,0,0].item(), -2.**102)
+            for group in (3, 5, 6, 7):
+                torch.testing.assert_close(actual[:,group], legacy[:,group],
+                                           rtol=0., atol=0., equal_nan=True)
+
+            # Exercise the detached selector itself with stored subnormal
+            # probabilities and an affine magnitude far beyond FP32.
+            # 2**-149 * 2**120 * 2**120 * 2**-18 = 2**73.
+            qq = torch.zeros((1, 7, 2), device=device)
+            qq[0, :, 0] = 2.**-149
+            qq[0, 2, 0] = -0.
+            dd = torch.full((1, 7, 2), -2.**120, device=device)
+            ss = torch.full((1, 7), -2.**120, device=device)
+            wide = torch.ones_like(dd, dtype=torch.bool)
+            wide[..., 1] = False
+            wide[0, 3, 0] = False
+            values = torch.full((1, 7, 2, 2), 2.**70, device=device)
+            values[0, 1, 0, 0] = 2.**74
+            values[0, 4, 0, 0] = float("inf")
+            values[0, 5, 0, 0] = 2.**73
+            eligible = torch.ones_like(ss, dtype=torch.bool)
+            eligible[0, 6] = False
+            selected = _gate_feature_wide_affine_cancellation_rows(
+                qq, dd, ss, wide, values, eligible)
+            self.assertEqual(selected.tolist(),
+                             [[True, False, False, False, False, True, False]])
+
+    def test_gate_feature_vjp_wide_affine_cancellation_real_geometry_ema(self):
+        """EC-258: real pointwise bias and input VJP retain the finite residual."""
+        maximum = torch.finfo(torch.float32).max
+        v, scale = -2.**-125, 2.**127
+        selector = "rgformer._softmax_contraction._gate_feature_wide_affine_cancellation_rows"
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            for shared in (False, True):
+                with self.subTest(device=device, shared=shared):
+                    module = self._zero_depth_ema(
+                        4, 2, shared, scale, torch.zeros(2)).to(device).eval()
+                    with torch.no_grad():
+                        module.gate_bias.fill_(-scale*v)
+                    mask = torch.tensor([[True, False], [False, False]], device=device)
+                    x = torch.full((2, 2, 4), float("nan"), device=device)
+                    x[0, 0] = v
+                    x.requires_grad_()
+                    upstream = torch.zeros_like(x)
+                    upstream[0,0] = torch.tensor(
+                        [-maximum, -2.**103, maximum, 2.**103], device=device)
+                    params = tuple(layer.last.bias for layer in module.pointwise)
+                    args = params + (x, module.gate_scale, module.gate_bias)
+                    with torch.autocast(device, enabled=False):
+                        y = module(x, mask, None, message_chunk=1)
+                        actual = torch.autograd.grad(y, args, upstream)
+                        with patch(selector, side_effect=lambda q,d,s,w,o,e: torch.zeros_like(e)):
+                            prior_y = module(x, mask, None, message_chunk=1)
+                            prior = torch.autograd.grad(prior_y, args, upstream)
+                    torch.testing.assert_close(y, prior_y, rtol=0., atol=0.)
+                    expected = torch.tensor([2.**102, 2.**127-2.**103], device=device)
+                    old_expected = torch.tensor([2.**103, 2.**127], device=device)
+                    torch.testing.assert_close(actual[-3][0,0],
+                        torch.cat((expected, -expected)), rtol=0., atol=0.)
+                    torch.testing.assert_close(prior[-3][0,0],
+                        torch.cat((old_expected, -old_expected)), rtol=0., atol=0.)
+                    self.assertTrue((y[~mask] == 0.).all())
+                    self.assertTrue((actual[-3][~mask] == 0.).all())
+                    if shared:
+                        torch.testing.assert_close(actual[0], torch.zeros_like(expected),
+                                                   rtol=0., atol=0.)
+                    else:
+                        for got, want in zip(actual[:2], (expected, -expected)):
+                            torch.testing.assert_close(got, want, rtol=0., atol=0.)
+                    for lhs, rhs in zip(actual[-2:], prior[-2:]):
+                        torch.testing.assert_close(lhs, rhs, rtol=0., atol=0.)
+
     def test_gate_feature_vjp_final_upper_range(self):
         """EC-253: a normal local VJP can falsely overflow at the final feature."""
         from fractions import Fraction

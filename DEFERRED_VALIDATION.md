@@ -1,12 +1,12 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.257 / EC-257。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.258 / EC-258。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-输入 v4.1.243 曾完整执行 CPU `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；历史证据见 FINAL_PACKAGE_CHECK.txt。本版只实际执行直接相关回归，不将输入基线全量证据视为 v4.1.257 重跑。目标设备、真实数据、资源及下方待验要求不据此取消。
+输入 v4.1.243 曾完整执行 CPU `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；历史证据见 FINAL_PACKAGE_CHECK.txt。本版只实际执行直接相关回归，不将输入基线全量证据视为 v4.1.258 重跑。目标设备、真实数据、资源及下方待验要求不据此取消。
 
-最近一次生产整改 EC-257 为 Geometry EMA 竞争私有均值的精确商余复用。直接相关 CPU 43 项回归通过；目标设备、真实数据及未重跑全量回归均保持待验。
+最近一次生产整改 EC-258 为 Geometry EMA 门控仿射中间上溢后的有限抵消梯度恢复。直接相关 CPU 45 项回归通过；目标设备、真实数据及未重跑全量回归均保持待验。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -2008,3 +2008,16 @@ EC-254 修复 EC-253 未覆盖的最终下溢舍入断点：正常局部 dlogit 
 实际 CPU 证据见 CONSTRUCTION_REPORT.md。目标设备集中核对存储 count 的不同指数、非二进制 count、正负分数余数与跨零借位、精确/非精确中点、真实模块共享/独立组与 checkpoint、原共享除法入口；记录候选行比例、设备同步和密集/稀疏支持下的真实资源成本，不用合成超大 count 替代实际长序列验证。
 
 集中验证入口：`tests.observation_encoder.TestGeometryEMA.test_gate_feature_vjp_mean_quotient_reuse`；`TestGeometryEMA` 全类及真实两板三步 checkpoint forward AD（同 EC-256）。
+
+## EC-258 · Geometry EMA 门控仿射中间上溢后的有限抵消梯度恢复
+
+本轮只修复有限正常局部 VJP 的仿射乘积上溢导致相对抵消漏选的缺口；风险阈值仍为启发式，不是全域正确舍入保证。新增 token 级上溢标识、候选行索引及候选分块指数/尾数比较；普通训练额外开销、极端候选率、设备同步、峰值显存与吞吐未经实测。目标 Windows/Python3.11/CUDA FP32/BF16、次正规概率/FTZ、指数比较和原整数恢复设备一致性、默认容量/长序列、真实数据库学习、正常 EOS、真实 TensorBoard、第三方 PLY、完整 P5 继续累计待验。不恢复已失位的上游存储因子或下游 BF16/梯度累积精度，不宣称极端高阶 AD、torch.func/vmap、性能或学习质量已验收。未重跑全量 test_core、完整 CLI/训练引擎及非 EMA 完整 Observation/SpatialAttention/Hierarchy；EC-01 至 EC-257 的全部原有效待验和 P0–P5 状态保留。
+
+目标设备重点核对正常 dlogit、有限正负 scale 的乘积 Inf 后概率缩小和有限抵消；q 存储最小次正规、正负零、阈值边界、padding、真实非有限源、共享/独立组及原 EC-257 商余恢复；对实际默认容量统计普通筛选开销、候选行比例和新增索引同步。合成极端梯度不代表真实训练发生率。
+
+实际 CPU 证据见 CONSTRUCTION_REPORT.md。集中验证入口：
+
+- `tests.observation_encoder.TestGeometryEMA.test_gate_feature_vjp_wide_affine_cancellation`
+- `tests.observation_encoder.TestGeometryEMA.test_gate_feature_vjp_wide_affine_cancellation_real_geometry_ema`
+- `tests.observation_encoder.TestGeometryEMA`
+- `tests.set_supervision.TestRealSampleSupervision.test_checkpoint_forward_ad_real_sample`
