@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.247 / EC-247。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-246 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.248 / EC-248。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-247 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
 
 ## P0 · 数据与基础接口
 
@@ -733,3 +733,11 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项实�
 - `tests.observation_encoder.TestGeometryEMA.test_cross_pool_fusion_feature_vjp_exact_stored_factors`
 - `tests.observation_encoder.TestGeometryEMA.test_cross_pool_fusion_feature_vjp_real_geometry_ema`
 - `tests.observation_encoder.TestGeometryEMA.test_cross_pool_fusion_feature_vjp_ordinary_higher_order`
+
+### EC-248 · Geometry EMA 门控 scale 与双交叉池化特征反向联合恢复
+
+- [x] CPU 定向：新增2项及 Geometry EMA 全类、真实两板三步 checkpoint forward AD 同次28项全部通过；真实 NaN 反例恢复为有限 ±2**127，存储因子位参考与普通高阶图通过。
+- [ ] 目标 Windows/Python3.11/CUDA FP32/BF16、FTZ、45-limb 整数进位/长除法、真实候选比例、默认容量及长序列显存/吞吐、真实数据库学习与正常 EOS、真实 TensorBoard、第三方 PLY、完整 P5、未重跑全量 test_core/CLI、完整 Observation/SpatialAttention/Hierarchy 及历史全部有效待验集中执行。EC-01 至 EC-247 的原待验和 P0–P5 状态保持；本轮 CPU 证据不替代目标验收。
+
+- `tests.observation_encoder.TestGeometryEMA.test_cross_pool_affine_feature_vjp_stored_factors`
+- `tests.observation_encoder.TestGeometryEMA.test_cross_pool_affine_feature_vjp_real_geometry_ema`

@@ -28,7 +28,9 @@ class _GeometryEMAFusedFeatureVJP(torch.autograd.Function):
     gate scalars. The original fused primal, its analytic forward direction,
     both pooled softmaxes and the stored affine/sigmoid are left untouched.
     Prevent the *intermediate* pool VJP and complementary direct VJP from
-    being separately rounded before they meet at A and B. Reuse the
+    being separately rounded before they meet at A and B. EC-248 also
+    retains the stored affine scale and logit VJP separately for this
+    recovery, avoiding premature score-gradient range loss. Reuse the
     affine's existing stable batch/token parameter reductions verbatim.
     """
 
@@ -49,17 +51,18 @@ class _GeometryEMAFusedFeatureVJP(torch.autograd.Function):
             dl = _complementary_gate_logit_vjp(logits, a, z, g, valid)
             da = dz = dscale = dbias = None
             if ctx.needs_input_grad[1] or ctx.needs_input_grad[2]:
-                ds = dl * scale
                 gate = learned_gate_sigmoid(logits)
                 upstream = g.transpose(-2, -1)
                 if ctx.needs_input_grad[1]:
                     da = joint_cross_pool_fusion_feature_vjp(
-                        pa, pb, z.transpose(-2, -1), ds, upstream,
-                        (1. - gate).unsqueeze(-2), valid).transpose(-2, -1)
+                        pa, pb, z.transpose(-2, -1), dl, upstream,
+                        (1. - gate).unsqueeze(-2), valid,
+                        gate_scale=scale).transpose(-2, -1)
                 if ctx.needs_input_grad[2]:
                     dz = joint_cross_pool_fusion_feature_vjp(
-                        pb, pa, a.transpose(-2, -1), ds, upstream,
-                        gate.unsqueeze(-2), valid).transpose(-2, -1)
+                        pb, pa, a.transpose(-2, -1), dl, upstream,
+                        gate.unsqueeze(-2), valid,
+                        gate_scale=scale).transpose(-2, -1)
             # These are the same stored-operand parameter contractions as
             # _GateAffineVJP. score and logits retain their real live
             # feature graphs for mixed higher-order differentiation.

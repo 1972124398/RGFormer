@@ -2,13 +2,13 @@
 
 ## 任务与恢复基线
 
-当前工程基线为 v4.1.247 / EC-247，原阶段 A–C 实际源码闭环保持，后续继续以**有证据的真实生产缺陷**为 EC 入口；不从零重建、不另设计网络或数据流程。用户独立准备按 DATA_SPEC 处理的真实工业数据。
+当前工程基线为 v4.1.248 / EC-248，原阶段 A–C 实际源码闭环保持，后续继续以**有证据的真实生产缺陷**为 EC 入口；不从零重建、不另设计网络或数据流程。用户独立准备按 DATA_SPEC 处理的真实工业数据。
 
-EC-247 修复 Geometry EMA 最终特征梯度的**跨边界舍入丢失**：EC-246 已联合私有 Softmax、masked mean 和另一交叉池化的直接消息梯度，但后续互补 Sigmoid 融合的直接特征梯度仍独立计算并与前者相加，其有限大数相消可能让实际可表示的残差变成 0。现在仅在真实 Geometry EMA 的输出反向处合并两条交叉池化、均值分母、门控直接特征梯度，以原存储 FP32 因子完成选中有限风险 lane 的分块有符号整数求和及一次 RN-even 舍入；门控 scale/bias 保留 EC-243 的稳定跨 batch/token 参数归约，原前向、JVP 和普通高阶梯度连接不变。真实小容量双组共享/独立与 CPU BF16 反例中，原特征梯度 [0,0] 恢复为 [-2**89,+2**89]；正式模型参数布局、配置、依赖、权重 schema 与训练算法均未改变。
+EC-248 修复真实 Geometry EMA 复合反向中 gate logit VJP 与可学习 scale 先行 FP32 相乘的范围及低位损失。旧 EC-247 将 `dl*scale` 舍入后传入私有交叉池化；有限因子可能产生 Inf/0，导致后续特征梯度 NaN 或丢失本可表示的残差。新版将已存储 logit VJP 和每组 token-constant scale 分别传入实际两条特征反向路径，在有限风险 lane 中联合私有 Softmax 竞争、有效 token 均值、另一池化直接消息与互补融合直接梯度后一次舍入。真实共享/独立双组模块 FP32/CPU BF16 的原 NaN 输入及点式分支 bias 梯度恢复为预期有限 ±2**127。原前向、JVP、gate 参数归约、参数布局、正式配置、依赖、权重 schema 和训练算法不变。
 
-适用范围：DESIGN §3.3 / §8.3 中真实 Geometry EMA 已存储 FP32 交叉池化概率、已清零无效特征、既有 gate logit 局部 VJP 与 sigmoid/complement 系数。对某一特征分支令 D_i=Σ_t(u_t m_it)、P=Σ_j p_j、W=Σ_j(p_j D_j)、n=max(1,有效 token 数)；选中 lane 计算 [p_i(P D_i-W)+n(q_i u_t+c_t v_it)]/n，其中 u 为已存储 gate score 梯度、q 为另一私有池化概率、c 为该分支存储门控系数、v 为融合输出的已存储上游梯度。复用 EC-245/246 的 35-limb、2**-596 单位银行、1024 lane / 每 bank 65536 项及正 FP32 n 的长除法。非候选沿用原解析路径；有限源和活动位检查加上接近零、最大有限边界、非有限中间量及相消带筛选，并非全域精确舍入证明。真实非有限存储源、真最终 Inf 和无效 token 保留原行为；不恢复上游已舍入的 logit/score 低位、BF16/FTZ、跨 micro-batch 累积或下游 Linear/AdamW 误差。新的复合 VJP 替换真实模块特征和门控参数的反向边，独立中间张量的诊断梯度仍可用 EC-245/246 的专项调用入口检查，但不承诺直接对融合内部 score/logits 的 autograd.grad 查询；普通输入二阶与参数—输入混合高阶导数已对照原计算图。候选筛选和整数工作区在 CUDA 上可能同步/增加显存或计算；不宣称性能提升。
+适用范围：DESIGN §3.3 / §8.3。令 d_t 为已存储 gate logit 梯度、s 为每组已存储的 token-constant scale、D_i=Σ_t(d_t m_it)、P=Σ_j p_j、W=Σ_j(p_j D_j)、n=max(1,有效 token 数)。候选 lane 计算 `[s·p_i(P·D_i-W)+n·(s·q_i·d_t+c_t·v_it)]/n`；s 只乘两个私有池化贡献，不乘直接融合贡献。保留 EC-247 普通解析图，复用原 35-limb 工作区并为额外 FP32 因子扩展至 45-limb、2**-745 单位，原分块为最多64行/1024 key 行、每 bank 65536 产品项、1024 选中 lane，分母按存储 FP32 有效计数长除法与余数 sticky。在原 EC-247 风险筛选之外，检查活跃有限仿射乘积的零/次正规、最大有限边界与非有限结果，并恢复由有限源 Inf*0 污染的原本零贡献。真实非有限存储源、活跃无效 token、非候选强方向与真实最终 Inf 保持原语义。风险筛选不构成全域误差界，不重算上游 sigmoid logit VJP，不承诺恢复已经舍入的 logit 低位、BF16/FTZ、其他正常带内乘积误差、跨 micro-batch 或优化器范围，不保证极端高阶 AD、torch.func/vmap 或嵌套 level。普通反向增加仿射范围和活动位筛选；选中工作区较 EC-247 增大，实际候选比例、设备同步、显存/吞吐仍待目标容量测量，不宣称加速。
 
-Linux CPU / Python 3.13.5 / PyTorch 2.10.0+cpu，OMP/MKL/OpenBLAS 线程 2，未提供目标 CUDA。定向 Geometry EMA 全类（25 项）加真实两板三步 checkpoint forward AD（1 项）同次 26 项全部通过，0 失败/0 错误/0 跳过（13.762s，子进程退出 0；宿主启动时间另计）；训练引擎全模块 51 项中 50 通过、1 CUDA BF16 跳过（27.254s，子进程退出 0）。合计两个已完成批次 77 项：76 通过、1 环境跳过。新增 3 项直接功能用例覆盖独立 Fraction/FP32 位级参考、非二进制均值、双路径抵消、次正规、真实 Inf/NaN、无效 padding、共享/独立组、CPU BF16、原 JVP、普通一阶、二阶及参数—输入混合梯度；修订 EC-242/243/245/246 历史反事实测试只在构造 legacy 路径时禁用 EC-247 新总 VJP，原目标断言不放宽。完整 observation_encoder 非 EMA 批次受当前单次测试进程 52s 时限中断，不记通过或失败；本版未执行完整 test_core、CLI 全流程、CUDA/Windows、真实数据学习及默认容量性能。宿主无关的 spreadsheet runtime warmup 警告与 torch.jit 弃用警告不影响已通过批次的退出码。
+Linux CPU / Python 3.13.5 / PyTorch 2.10.0+cpu，OMP/MKL/OpenBLAS 线程2，CUDA 不可用。基线真实两组模块复现 gate logit VJP=±2**28、scale=2**100，旧 score VJP=±Inf，输入及点式 bias 梯度 NaN；新版同输入恢复 ±2**127，原 gate scale/bias 梯度和 forward 保持。新增两项专项首次执行先发现测试续行语法错误，修正后定位有限源溢出导致数学上不活跃 lane 仍 NaN 的真实遗漏，扩大有限风险行的非有限零贡献修复后，两项通过（0.774s）。最终 Geometry EMA 全类27项（含两项新增）加实际两板三步 checkpoint forward AD 1项，同次28项全部通过（12.195s，退出码0），0失败、0错误、0跳过。覆盖独立 Fraction/RN-even 位参考、正负溢出/下溢、正常乘积低字、次正规、真实 Inf/NaN、零 scale、无效活跃源、非连续布局、非二进制计数、跨1024 lane、普通高阶图与真实共享/独立组 CPU BF16。未重跑完整 test_core、全部 CLI 或训练引擎。宿主无关 spreadsheet runtime warmup 与 Torch JIT 弃用警告不影响已完成测试退出码。
 
 历轮施工证据统一查阅 `CONSTRUCTION_REPORT.md`，全部有效待验查阅 `DEFERRED_VALIDATION.md`，验收状态查阅 `CONSTRUCTION_CHECKLIST.md`。整理前入口文档原文保留在 Git 提交 `d2f9f55563fb46d408998572d47e1f47bae85836`（例如 `git show d2f9f55563fb46d408998572d47e1f47bae85836:AGENTS.md`），不在现行入口反复复制历史记录。
 
@@ -48,7 +48,7 @@ Linux CPU / Python 3.13.5 / PyTorch 2.10.0+cpu，OMP/MKL/OpenBLAS 线程 2，未
 
 ## 恢复施工与交付入口
 
-下一次实际生产修复从 **EC-248** 接续；真实修复优先级以实测失败、规范偏差、核心训练/生成链路可靠性和实际资源问题为依据。EC-247 已明确的未覆盖边界是可核查候选，不预设必须沿数值边界无限扩展；只有复现具有生产意义的问题才进入正式施工。最新实际回归见 FINAL_PACKAGE_CHECK.txt。
+下一次实际生产修复从 **EC-249** 接续；真实修复优先级以实测失败、规范偏差、核心训练/生成链路可靠性和实际资源问题为依据。EC-248 已明确的未覆盖边界是可核查候选，不预设必须沿数值边界无限扩展；只有复现具有生产意义的问题才进入正式施工。最新实际回归见 FINAL_PACKAGE_CHECK.txt。
 
 1. 解压后在工程根目录运行 `python tools/check_package.py`，核对 `VERSION`、`rgformer.__version__`、Git 状态和已有测试证据；执行 `git status --short`、`git rev-parse HEAD` 和 `git fsck --full`。正常开发修改后使用 `--fixtures-only`，交付前重建 SHA256 清单。
 2. 先复现有证据的失败或规范偏差；优先保障真实训练/推理链路、数值与梯度正确性、状态事务、资源可用性及目标设备验证准备。可用环境中实际执行相关回归；涉及共享底层数学或整网语义时安排足够的组合/整网回归。不因环境缺失制造假测试或改小正式模型。

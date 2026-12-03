@@ -2908,6 +2908,181 @@ class TestGeometryEMA(unittest.TestCase):
                             torch.testing.assert_close(xt,ot,rtol=0.,atol=0.)
 
 
+    def test_cross_pool_affine_feature_vjp_stored_factors(self):
+        """EC-248: do not round the affine score gradient before either pool."""
+        from fractions import Fraction
+        from rgformer._softmax_contraction import joint_cross_pool_fusion_feature_vjp
+        from tests.geometry_convolution import _rational_reference_bits
+
+        f = lambda value: Fraction(float(value))
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            with self.subTest(device=device):
+                # Non-contiguous two-key banks and distinct signed group scales.
+                p = torch.tensor([[[.5,.5]], [[.5,.5]], [[1.,0.]],
+                                  [[.5,.5]], [[.5,.5]], [[.5,.5]],
+                                  [[.5,.5]], [[.5,.5]], [[.5,.5]],
+                                  [[.5,.5]]], device=device)
+                q = p.clone()
+                m = torch.zeros(10,1,3,2,device=device).transpose(-2,-1)
+                g = torch.zeros(10,1,3,device=device)
+                scale = torch.tensor([2.**100, -2.**-60, 1.-2.**-23,
+                                      2.**100, 2.**-1, -2.**-1,
+                                      2.**100, float("inf"), 2.**100,
+                                      0.], device=device).reshape(10,1,1)
+                fg = torch.zeros_like(m)
+                coeff = torch.ones(10,1,1,3,device=device)
+                valid = torch.ones(10,1,3,dtype=torch.bool,device=device)
+                g[0,0,0] = 2.**28      # intermediate +Inf, finite final direct
+                g[1,0,0] = 2.**-100   # intermediate -0, large message recovers
+                m[1,0,0,0] = 2.**100
+                g[2,0,0] = 1.+2.**-23 # rounded product is 1, residual -2**-46
+                fg[2,0,0,0] = -1.
+                g[3,0,0] = 2.**29      # genuine final overflow, not clamped
+                g[4,0,0] = 3.*2.**-149
+                g[5,0,0] = 3.*2.**-149
+                fg[4,0,0,0] = 2.**-149
+                fg[5,0,0,0] = -2.**-149
+                g[6,0,0] = 2.**28
+                m[6,0,0,0] = float("inf") # genuine nonfinite source
+                g[7,0,0] = 1.
+                valid[8,0,2] = False
+                g[8,0,2] = 2.**28     # active invalid source: preserve old path
+                g[9,0,0] = 2.**127
+                fg[9,0,0,0] = -2.
+                old = joint_cross_pool_fusion_feature_vjp(
+                    p,q,m,g*scale,fg,coeff,valid)
+                actual = joint_cross_pool_fusion_feature_vjp(
+                    p,q,m,g,fg,coeff,valid,gate_scale=scale)
+                self.assertFalse(torch.isfinite(old[0,0,0,0]))
+                self.assertEqual(float(old[1,0,0,0]), 0.)
+                self.assertEqual(float(old[2,0,0,0]), 0.)
+                for row in (0,1,2,3,4,5,9):
+                    pp = [f(v) for v in p[row,0]]
+                    qq = [f(v) for v in q[row,0]]
+                    gg = [f(v) for v in g[row,0]]
+                    s = f(scale[row,0,0])
+                    D = [sum((gg[t]*f(m[row,0,k,t]) for t in range(3)),
+                             Fraction(0)) for k in range(2)]
+                    W = sum((a*b for a,b in zip(pp,D)),Fraction(0))
+                    for k in range(2):
+                        for t in range(3):
+                            exact = (s*pp[k]*(sum(pp)*D[k]-W)/3
+                                     + s*qq[k]*gg[t]
+                                     + f(coeff[row,0,0,t])*f(fg[row,0,k,t]))
+                            expected = _rational_reference_bits(exact)
+                            got = int(actual[row,0,k,t].contiguous().view(torch.int32))
+                            # Zero is sign-insensitive only for exact zero;
+                            # underflow of a nonzero signed value uses IEEE sign.
+                            if exact == 0:
+                                self.assertEqual(float(actual[row,0,k,t]),0.)
+                            else:
+                                self.assertEqual(got,expected,(row,k,t))
+                torch.testing.assert_close(actual[6:9],old[6:9],rtol=0.,atol=0.,
+                                           equal_nan=True)
+
+                # Nonbinary masked mean and more than 1024 selected lanes.
+                pp = torch.full((1,1,2),.5,device=device)
+                qq = pp.clone()
+                mm = torch.zeros(1,1,2,515,device=device)
+                gg = torch.zeros(1,1,515,device=device)
+                mm[0,0,0,0] = 2.**-1
+                gg[0,0,0] = 2.**28
+                vv = torch.ones_like(gg,dtype=torch.bool)
+                vv[..., -2:] = False
+                ff = torch.zeros_like(mm)
+                cc = torch.ones(1,1,1,515,device=device)
+                ss = torch.full((1,1,1),2.**100,device=device)
+                result = joint_cross_pool_fusion_feature_vjp(
+                    pp,qq,mm,gg,ff,cc,vv,gate_scale=ss)
+                for k in range(2):
+                    mean = Fraction((1 if k == 0 else -1)*2**125,513)
+                    for token in (0,1,511,512):
+                        exact = mean + (Fraction(2**127) if token==0 else 0)
+                        self.assertEqual(
+                            int(result[0,0,k,token].contiguous().view(torch.int32)),
+                            _rational_reference_bits(exact))
+                self.assertTrue((result[..., -2:] == 0.).all())
+
+                # Normal live graph, including derivative with respect to
+                # the learned scale, agrees with the unmerged formula.
+                logits = torch.tensor([[[.2,-.1]]],device=device,requires_grad=True)
+                pp = logits.softmax(-1)
+                qq = torch.tensor([[[.3,.7]]],device=device,requires_grad=True)
+                mm = torch.tensor([[[[.2,-.3],[.4,.5]]]],device=device,
+                                  requires_grad=True)
+                gg = torch.tensor([[[.1,-.4]]],device=device,requires_grad=True)
+                ss = torch.tensor([[[-.75]]],device=device,requires_grad=True)
+                ff = torch.tensor([[[[.2,.1],[-.1,.3]]]],device=device,
+                                  requires_grad=True)
+                cc = torch.tensor([[[[.6,.3]]]],device=device,requires_grad=True)
+                vv = torch.ones_like(gg,dtype=torch.bool)
+                actual = joint_cross_pool_fusion_feature_vjp(
+                    pp,qq,mm,gg,ff,cc,vv,gate_scale=ss)
+                ds = gg*ss
+                D = (mm*ds.unsqueeze(-2)).sum(-1)
+                ref = (pp*(pp.sum(-1,keepdim=True)*D
+                           -(pp*D).sum(-1,keepdim=True))).unsqueeze(-1)/2
+                ref = ref + qq.unsqueeze(-1)*ds.unsqueeze(-2)+cc*ff
+                inputs = (logits,qq,mm,gg,ss,ff,cc)
+                da = torch.autograd.grad(actual.sum(),inputs,retain_graph=True)
+                dr = torch.autograd.grad(ref.sum(),inputs)
+                torch.testing.assert_close(actual,ref,rtol=1e-6,atol=1e-7)
+                for a,b in zip(da,dr):
+                    torch.testing.assert_close(a,b,rtol=1e-5,atol=1e-6)
+
+    def test_cross_pool_affine_feature_vjp_real_geometry_ema(self):
+        """EC-248: real learned scale overflows only its intermediate VJP."""
+        import rgformer.geometry_ema as gm
+        real = gm.joint_cross_pool_fusion_feature_vjp
+
+        def legacy(p,q,m,g,fg,c,valid,*,gate_scale=None):
+            # Same EC-247 production graph with its original rounded
+            # score-gradient edge restored, no altered module parameters.
+            return real(p,q,m,g*gate_scale,fg,c,valid)
+
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            modes = [False]+([True] if device=="cpu" or
+                             torch.cuda.is_bf16_supported() else [])
+            for shared in (False,True):
+                module = self._zero_depth_ema(
+                    4,2,shared,2.**100,torch.zeros(2)).to(device).eval()
+                with torch.no_grad():
+                    module.gate_bias.fill_(-2.**30)
+                valid = torch.tensor([[True,False],[False,False]],device=device)
+                x = torch.full((2,2,4),float("nan"),device=device)
+                x[0,0] = 2.**-70
+                x.requires_grad_()
+                g = torch.zeros_like(x)
+                g[0,0,:2] = 2.**99
+                if not shared:
+                    g[0,0,2:] = -2.**99
+                args = tuple(layer.last.bias for layer in module.pointwise)+(
+                    x,module.gate_scale,module.gate_bias)
+                for amp in modes:
+                    with self.subTest(device=device,shared=shared,bf16=amp), \
+                         torch.autocast(device,dtype=torch.bfloat16,enabled=amp,
+                                        cache_enabled=False):
+                        y = module(x,valid,None,message_chunk=1)
+                        new = torch.autograd.grad(y,args,g)
+                        with patch("rgformer.geometry_ema.joint_cross_pool_fusion_feature_vjp",
+                                   side_effect=legacy):
+                            old_y = module(x,valid,None,message_chunk=1)
+                            old = torch.autograd.grad(old_y,args,g)
+                        torch.testing.assert_close(y,old_y,rtol=0.,atol=0.)
+                        for k in range(len(module.pointwise)):
+                            target = torch.full((2,),(-1 if k else 1)*2.**127,
+                                                device=device)
+                            torch.testing.assert_close(new[k],target,rtol=0.,atol=0.)
+                            self.assertTrue(torch.isnan(old[k]).all())
+                        target_x = torch.zeros_like(x)
+                        target_x[0,0,:2] = 2.**127
+                        if not shared:
+                            target_x[0,0,2:] = -2.**127
+                        torch.testing.assert_close(new[-3],target_x,rtol=0.,atol=0.)
+                        torch.testing.assert_close(new[-2],old[-2],rtol=0.,atol=0.)
+                        torch.testing.assert_close(new[-1],old[-1],rtol=0.,atol=0.)
+                        self.assertTrue((y[~valid]==0.).all())
+
     def test_cross_pool_fusion_feature_vjp_ordinary_higher_order(self):
         """EC-247: keep live second and mixed derivatives of the real EMA."""
         import rgformer.geometry_ema as gm

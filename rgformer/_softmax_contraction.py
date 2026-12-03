@@ -689,18 +689,22 @@ def attach_geometry_cross_pool_vjp(score, ga, pa, ma, gb, pb, mb, *, valid=None)
 
 @torch.no_grad()
 def _cross_pool_feature_values(p, other_p, messages, g, count, candidates, ordinary,
-                               fusion_g=None, fusion_coeff=None):
+                               fusion_g=None, fusion_coeff=None, row_scale=None):
     """Recover private mean, opposite direct, and optional fusion VJPs.
 
     For feature key i and token t the joint numerator is
         p_i * (P*D_i - W) +
         count * (other_p_i * g_t + fusion_coeff_t * fusion_g_it).
-    The private Softmax term has four stored FP32 factors (2**-596
-    units); direct terms each have two, then are multiplied by the
-    stored count and aligned by 149 bits. A single signed integer bank
-    and final division preserve residuals lost between separately
-    rounded branches. The default, without fusion factors, retains
-    EC-246's original feature VJP contract and numerical results.
+    With the private Geometry EMA's token-constant gate scale s, g is
+    the stored logit VJP *before* the affine product, and both private
+    terms (not the direct fusion term) are multiplied by s. Factor s
+    out of the streamed token contractions rather than materializing
+    an overflowing or underflowing FP32 score gradient.
+
+    The unscaled logit term has four factors (2**-596 units). With s
+    it has five (2**-745); the unscaled/direct fusion terms are aligned
+    before the final count multiplication and single rounded division.
+    Without row_scale this retains EC-246/247's existing contract.
     """
     result = ordinary.clone()
     rows = candidates.any(dim=(-2, -1)).reshape(-1).nonzero(as_tuple=True)[0]
@@ -711,10 +715,19 @@ def _cross_pool_feature_values(p, other_p, messages, g, count, candidates, ordin
         magnitude, negative = _radix_magnitude(residual)
         prob = _fp32_word_integer(q.contiguous().view(torch.int32).to(torch.int64))[:, :6]
         logit = _unsigned_radix_product(prob, magnitude)
+        bank_width, unit_exponent = 35, -596
+        if row_scale is not None:
+            scale_word = row_scale[ix].contiguous().view(torch.int32).to(torch.int64)
+            scale_int = _fp32_word_integer(scale_word)
+            scale_neg = scale_word < 0
+            logit = _unsigned_radix_product(
+                logit, scale_int.repeat_interleave(n, dim=0))
+            negative = negative ^ scale_neg.repeat_interleave(n)
+            bank_width, unit_exponent = 45, -745
         logit = torch.where(negative[:, None], -logit, logit)
-        # A 35-limb logit bank fits four finite factors and both
-        # signed-int64 axes; the direct numerator uses at most 33 limbs.
-        logit = logit.reshape(r, n, 35)
+        # The 35-limb bank fits four finite factors and both int64 axes;
+        # with one further full-range FP32 scale, 45 limbs suffice.
+        logit = logit.reshape(r, n, bank_width)
         token_chunk = max(1, _WEIGHTED_REPAIR_ITEMS // (r*n))
         for t in range(0, tokens, token_chunk):
             end = min(t + token_chunk, tokens)
@@ -732,25 +745,37 @@ def _cross_pool_feature_values(p, other_p, messages, g, count, candidates, ordin
                 direct = torch.zeros((lane.shape[0], 21), dtype=torch.int64,
                                      device=p.device)
                 _accumulate_fp32_products(direct, upstream[:, None], direct_p[:, None])
+                if row_scale is not None:
+                    dm, dn = _radix_magnitude(direct)
+                    direct = _unsigned_radix_product(dm, scale_int[row])
+                    direct = torch.where((dn ^ scale_neg[row])[:, None],
+                                         -direct, direct)
                 if fusion_g is not None:
-                    # These are already stored forward sigmoid/complement
-                    # coefficients and the actual output projection upstream.
-                    # Never round their product before merging with both
-                    # private-pool terms. No dense integer token bank is made.
+                    # Fusion is independent of the learned affine scale.
                     fusion_at = key_at + (token+t,)
                     fg = fusion_g[fusion_at]
                     fc = fusion_coeff.expand_as(messages)[fusion_at]
-                    _accumulate_fp32_products(direct, fg[:, None], fc[:, None])
+                    if row_scale is None:
+                        _accumulate_fp32_products(direct, fg[:, None], fc[:, None])
+                    else:
+                        fusion = direct.new_zeros((lane.shape[0], 21))
+                        _accumulate_fp32_products(fusion, fg[:, None], fc[:, None])
+                        # Two factors in 2**-298 units -> three-factor
+                        # bank in 2**-447 units (149 = 4*30 + 29).
+                        # Canonicalize before shifting signed digits.
+                        fm, fn = _radix_magnitude(fusion)
+                        fs = torch.where(fn[:, None], -fm, fm)
+                        direct[:, 4:4+fs.shape[-1]].add_(fs << 29)
                 direct_mag, direct_neg = _radix_magnitude(direct)
                 count_int = _fp32_word_integer(
                     divisor.contiguous().view(torch.int32).to(torch.int64))[:, :8]
                 product = _unsigned_radix_product(direct_mag, count_int)
                 product = torch.where(direct_neg[:, None], -product, product)
                 numerator = logit[row, key].clone()
-                # 149 == 4*30 + 29. Canonical magnitude limbs are <2**30,
-                # so this shift (including signed limbs) fits int64.
+                # Both direct numerator variants need one factor's
+                # alignment (149 bits) to the logit numerator units.
                 numerator[:, 4:4+product.shape[-1]].add_(product << 29)
-                values = _round_fp32_radix_divide(numerator, divisor, -596)
+                values = _round_fp32_radix_divide(numerator, divisor, unit_exponent)
                 result[key_at + (token+t,)] = values
     return result
 
@@ -799,17 +824,27 @@ def _cross_pool_feature_vjp(p, other_p, messages, g, valid):
 
 
 def joint_cross_pool_fusion_feature_vjp(p, other_p, messages, score_grad,
-                                        fused_grad, coefficient, valid):
+                                        fused_grad, coefficient, valid, *,
+                                        gate_scale=None):
     """Geometry EMA's complete feature VJP after both gate and cross-pool paths.
 
     ``messages`` is the *opposite* pool's original feature bank [B,G,K,T].
     ``coefficient`` is the stored fusion coefficient (sigmoid or its
     complement) [B,G,1,T], and ``fused_grad`` is [B,G,K,T].
-    The normal analytic graph is unchanged; selected finite gradients
-    are reconstructed from all stored factors before the first rounding.
-    This call is deliberately private to Geometry EMA's final fusion
-    boundary. It is not a generic independently learnable softmax API.
+    If gate_scale is supplied (broadcastable to [B,G,1]), score_grad
+    is the stored logit VJP before the affine product. The scale is
+    constant along the token axis, so it factors out of both private
+    pool contributions, but never out of the direct fusion VJP.
+    Preserve the ordinary analytic graph; selected finite-source
+    gradients are reconstructed before rounding the affine product.
+    This is a private Geometry EMA boundary, not an independently
+    learnable softmax API.
     """
+    raw_grad = score_grad
+    row_scale = None
+    if gate_scale is not None:
+        row_scale = torch.broadcast_to(gate_scale, p.shape[:-1] + (1,)).squeeze(-1)
+        score_grad = raw_grad * row_scale.unsqueeze(-1)
     private = _cross_pool_feature_vjp(p, other_p, messages, score_grad, valid)
     direct = coefficient * fused_grad
     ordinary = private + direct
@@ -817,39 +852,60 @@ def joint_cross_pool_fusion_feature_vjp(p, other_p, messages, score_grad,
         return ordinary
     with torch.no_grad():
         ad = torch.autograd.forward_ad
-        pp, qq, mm, gs, fg, cf, first, second, out = (
+        pp, qq, mm, gs, fg, cf, first, second, out, raw = (
             ad.unpack_dual(v).primal.detach().resolve_neg()
             for v in (p, other_p, messages, score_grad, fused_grad,
-                      coefficient, private, direct, ordinary))
+                      coefficient, private, direct, ordinary, raw_grad))
+        active_score = _stored_fp32_nonzero(raw)
+        scale_finite = True
+        affine_risk = False
+        scale = None
+        if row_scale is not None:
+            scale = ad.unpack_dual(row_scale).primal.detach().resolve_neg()
+            active_score = active_score & _stored_fp32_nonzero(scale).unsqueeze(-1)
+            scale_finite = torch.isfinite(scale)
+            # A rounded score product can be zero/subnormal/Inf even
+            # when its original factors are finite. Its lost value can
+            # be amplified by the following pool, so inspect the product
+            # itself, not merely the final output's range.
+            sw = gs.view(torch.int32) & 0x7fffffff
+            affine_risk = (active_score & ((sw < 0x01000000)
+                                           | (sw >= 0x7f7fffbf))).any(-1)
+            affine_risk = affine_risk[..., None, None]
         finite = (torch.isfinite(pp).all(-1)
                   & torch.isfinite(qq).all(-1)
                   & torch.isfinite(mm).all(dim=(-2, -1))
-                  & torch.isfinite(gs).all(-1)
+                  & torch.isfinite(raw).all(-1)
+                  & scale_finite
                   & torch.isfinite(fg).all(dim=(-2, -1))
                   & torch.isfinite(cf).all(dim=(-2, -1))
-                  & ~(~valid & _stored_fp32_nonzero(gs)).any(-1))
+                  & ~(~valid & active_score).any(-1))
         private_active = (_stored_fp32_nonzero(pp).any(-1)
-                          & (_stored_fp32_nonzero(gs).unsqueeze(-2)
+                          & (active_score.unsqueeze(-2)
                              & _stored_fp32_nonzero(mm)).any(dim=(-2, -1)))
         direct_active = (_stored_fp32_nonzero(qq).unsqueeze(-1)
-                         & _stored_fp32_nonzero(gs).unsqueeze(-2))
+                         & active_score.unsqueeze(-2))
+        pool_active = private_active[..., None, None] | direct_active
         fusion_active = _stored_fp32_nonzero(cf) & _stored_fp32_nonzero(fg)
-        active = (private_active[..., None, None]
-                  | direct_active | fusion_active)
+        # A finite-source overflowing affine product can contaminate
+        # mathematically inactive lanes via Inf*0 inside a private dot.
+        # Recover those nonfinite zero contributions as well.
+        active = pool_active | fusion_active | affine_risk
         # A representable final residual can be invisible in both of
         # the pre-rounded inputs, including when neither input overflows.
         word = out.view(torch.int32) & 0x7fffffff
         peak = torch.maximum(first.abs(), second.abs())
         risk = ((word < 0x01000000) | (word >= 0x7f7fffbf)
                 | ~torch.isfinite(first) | ~torch.isfinite(second)
-                | (out.abs() <= peak * _SOFTMAX_MESSAGE_DIRECTION_RISK))
+                | (out.abs() <= peak * _SOFTMAX_MESSAGE_DIRECTION_RISK)
+                | (pool_active & affine_risk))
         selected = valid.unsqueeze(-2) & finite[..., None, None] & active & risk
         if not selected.any():
             return ordinary
         count = valid.sum(-1).clamp_min(1).float()
         repaired = _cross_pool_feature_values(
-            pp, qq, mm, gs, count, selected, out, fusion_g=fg,
-            fusion_coeff=cf)
+            pp, qq, mm, raw, count, selected, out, fusion_g=fg,
+            fusion_coeff=cf, row_scale=scale)
     return _CrossPoolLogitValues.apply(ordinary, repaired)
 
 
