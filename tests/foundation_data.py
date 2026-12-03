@@ -126,6 +126,71 @@ class TestStrictData(unittest.TestCase):
         self.assertNotEqual(float(tensors["center"][0,0]), float(g.parameters["center"][0,0]))
         self.assertEqual(tensors["thickness"].shape, (1,1))
 
+    def test_geometry_json_direct_arrays_and_compact_document(self):
+        base = json.loads((DB.parent/"references/sample_001.json").read_text())
+        template = base["patches"][0]
+        base.update(generation="autoregressive", termination="eos",
+                    custom_metadata={"name": "钢板", "tags": [1, "test"]})
+        base["patches"] = [
+            dict(template, patch_id=i-3, step=i+1, custom_patch={"note": "保留"},
+                 center=[-0.0, 5e-324, -1e308] if i == 0 else
+                        [i * .123456789012345, -5e-324, i],
+                 rotation=[[0., -1., -0.0], [1., 0., 0.], [0., 0., 1.]],
+                 length=1e308 if i == 0 else 2.0, width=5e-324 if i == 0 else 1.,
+                 thickness=.123456789012345)
+            for i in range(4097)]
+        p = self.write(json.dumps(base, ensure_ascii=False), ".json")
+        full = data.read_geometry_json(p, reference=False)
+        compact = data.read_geometry_json(p, reference=False, retain_patches=False)
+        self.assertEqual(full.document, base)
+        self.assertEqual(compact.document, {k: v for k, v in base.items() if k != "patches"})
+        patches = base["patches"]
+        expected = {
+            "center": np.array([p["center"] for p in patches], dtype=np.float64),
+            "rotation": np.array([p["rotation"] for p in patches], dtype=np.float64),
+            "extent": np.array([[p["length"], p["width"]] for p in patches], dtype=np.float64),
+            "thickness": np.array([[p["thickness"]] for p in patches], dtype=np.float64),
+        }
+        for key, want in expected.items():
+            self.assertEqual(full.parameters[key].tobytes(), want.tobytes())
+            self.assertEqual(compact.parameters[key].tobytes(), want.tobytes())
+            self.assertEqual(compact.parameters[key].shape, want.shape)
+            self.assertEqual(compact.parameters[key].dtype, np.float64)
+            self.assertTrue(compact.parameters[key].flags.c_contiguous)
+            self.assertFalse(np.shares_memory(full.parameters[key], compact.parameters[key]))
+        # The full document remains independent of the numeric bank.
+        full.document["patches"][0]["center"][0] = 123.
+        self.assertTrue(np.signbit(full.parameters["center"][0, 0]))
+        base["patches"] = []
+        p = self.write(json.dumps(base), ".json")
+        empty = data.read_geometry_json(p, reference=False, retain_patches=False)
+        for key, want in expected.items():
+            self.assertEqual(empty.parameters[key].shape, (0, *want.shape[1:]))
+        self.assertEqual(empty.document["termination"], "eos")
+
+    def test_compact_geometry_json_rejects_late_invalid_records(self):
+        base = json.loads((DB.parent/"references/sample_001.json").read_text())
+        first = base["patches"][0]
+        base["patches"] = [dict(first, patch_id=i) for i in range(33)]
+        invalid = []
+        for change in ({"patch_id": 0}, {"length": 0}, {"width": True},
+                       {"rotation": [[1., 0., 0.]]}, {"center": [0., 1., "2"]},
+                       {"thickness": -1.}, {"step": 1}):
+            doc = deepcopy(base)
+            doc["patches"][-1].update(change)
+            invalid.append(json.dumps(doc))
+        # Unknown nested metadata is still subject to strict JSON parsing.
+        invalid.extend([json.dumps(base)[:-1] + ', "extra": {"a":1,"a":2}}',
+                        json.dumps(base)[:-1] + ', "extra": 1e400}'])
+        for content in invalid:
+            p = self.write(content, ".json")
+            messages = []
+            for retain in (True, False):
+                with self.assertRaises(data.DataError) as error:
+                    data.read_geometry_json(p, retain_patches=retain)
+                messages.append(str(error.exception))
+            self.assertEqual(messages[0], messages[1])
+
     def test_json_invalid(self):
         base = json.loads((DB.parent/"references/sample_001.json").read_text())
         bad = []
@@ -541,6 +606,34 @@ class TestSnapshot(unittest.TestCase):
                     self.assertTrue(torch.equal(ds[0]["points"],wanted))
                 finally:
                     ds.close()
+
+    def test_datasets_consume_compact_geometry_without_changing_targets(self):
+        with data.SnapshotIndex(DB) as index:
+            source = data.fixed_evaluation_source(index, 5, 42)
+            train = data.PlateDataset(index, 16, 32, 123)
+            evaluation = data.EvaluationDataset(index, 16, 32, 123, source)
+            original_reader = data.read_geometry_json
+            seen = []
+
+            def reader(path, **kwargs):
+                record = original_reader(path, **kwargs)
+                self.assertNotIn("patches", record.document)
+                seen.append(path)
+                return record
+
+            for pos, i in enumerate(source["sample_indices"]):
+                full = original_reader(index.lookup(i).model)
+                with patch.object(data, "read_geometry_json", side_effect=reader):
+                    a, b = train[i], evaluation[pos]
+                self.assertEqual(a["sample_id"], b["sample_id"])
+                self.assertTrue(torch.equal(a["points"], b["points"]))
+                self.assertTrue(torch.equal(a["point_mask"], b["point_mask"]))
+                self.assertEqual(b["reference_count"], len(full.parameters["center"]))
+                for key, want in full.training_tensors().items():
+                    self.assertTrue(torch.equal(a["target_plates"][key], want))
+                    self.assertEqual(b["reference_plates"][key].tobytes(),
+                                     full.parameters[key].tobytes())
+            self.assertEqual(len(seen), 2 * len(source["sample_indices"]))
 
     def test_five_fixture_samples_and_loader(self):
         c = load_training_config(ROOT/"configs/smoke.yaml")

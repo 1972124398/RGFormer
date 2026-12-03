@@ -2276,7 +2276,11 @@ def _vector(value, n, name):
 
 @dataclass(frozen=True)
 class GeometryRecord:
-    """Original float64 parameters; metadata remains ordinary JSON values."""
+    """Original float64 parameters and ordinary JSON metadata.
+
+    The reader retains the complete document by default; numeric consumers
+    can request a document with only the top-level fields other than patches.
+    """
     parameters: dict[str, np.ndarray]
     document: dict
 
@@ -2293,12 +2297,19 @@ class GeometryRecord:
         return {k: torch.from_numpy(v) for k, v in arrays.items()}
 
 
-def read_geometry_json(path: str | Path, *, reference: bool = True) -> GeometryRecord:
+def read_geometry_json(path: str | Path, *, reference: bool = True,
+                       retain_patches: bool = True) -> GeometryRecord:
     """Read strict schema-1 geometry, preserving float64 reference precision.
 
     No rotation correction or geometric quality filter. A prediction may be
     empty, and its termination metadata is retained for the evaluation layer.
+    The default retains the complete original JSON document for callers that
+    inspect patch metadata. Production numeric consumers may explicitly omit
+    the document's patches; all top-level metadata and all validation remain.
+    The standard JSON parser still reads the complete input before validation.
     """
+    if type(retain_patches) is not bool:
+        raise TypeError("retain_patches must be bool")
     path = Path(path)
     try:
         doc = json.loads(path.read_text(encoding="utf-8"),
@@ -2320,7 +2331,20 @@ def read_geometry_json(path: str | Path, *, reference: bool = True) -> GeometryR
         patches = doc.get("patches")
         if type(patches) is not list or (reference and not patches):
             raise DataError("invalid patches array")
-        centers, rotations, extents, thicknesses = [], [], [], []
+        n = len(patches)
+        # Fill the final independent float64 arrays directly. Only the current
+        # patch's validated vectors are temporary, not four full Python banks.
+        params = {
+            "center": np.empty((n, 3), dtype=np.float64),
+            "rotation": np.empty((n, 3, 3), dtype=np.float64),
+            "extent": np.empty((n, 2), dtype=np.float64),
+            "thickness": np.empty((n, 1), dtype=np.float64),
+        }
+        if not retain_patches:
+            # The list is private to this parse; progressively release its
+            # validated records rather than retaining the whole object graph
+            # until scoring, sampling or FP32 target conversion.
+            del doc["patches"]
         ids = set()
         for i, patch in enumerate(patches):
             if type(patch) is not dict:
@@ -2334,21 +2358,17 @@ def read_geometry_json(path: str | Path, *, reference: bool = True) -> GeometryR
                 ids.add(pid)
             if "step" in patch and type(patch["step"]) is not int:
                 raise DataError(f"patches[{i}]: step must be integer")
-            centers.append(_vector(patch.get("center"), 3, f"patches[{i}].center"))
+            params["center"][i] = _vector(patch.get("center"), 3, f"patches[{i}].center")
             r = patch.get("rotation")
             if type(r) is not list or len(r) != 3:
                 raise DataError(f"patches[{i}].rotation: expected 3x3 array")
-            rotations.append([_vector(row, 3, f"patches[{i}].rotation") for row in r])
-            extents.append([_number(patch.get(k), f"patches[{i}].{k}", True)
-                            for k in ("length", "width")])
-            thicknesses.append([_number(patch.get("thickness"), f"patches[{i}].thickness", True)])
-        n = len(patches)
-        params = {
-            "center": np.array(centers, dtype=np.float64).reshape(n, 3),
-            "rotation": np.array(rotations, dtype=np.float64).reshape(n, 3, 3),
-            "extent": np.array(extents, dtype=np.float64).reshape(n, 2),
-            "thickness": np.array(thicknesses, dtype=np.float64).reshape(n, 1),
-        }
+            params["rotation"][i] = [_vector(row, 3, f"patches[{i}].rotation") for row in r]
+            params["extent"][i] = [_number(patch.get(k), f"patches[{i}].{k}", True)
+                                    for k in ("length", "width")]
+            params["thickness"][i, 0] = _number(
+                patch.get("thickness"), f"patches[{i}].thickness", True)
+            if not retain_patches:
+                patches[i] = None
         return GeometryRecord(params, doc)
     except (OSError, UnicodeError, ValueError, RecursionError) as exc:
         raise DataError(f"{path}: {exc}") from exc
@@ -2651,7 +2671,7 @@ class PlateDataset(Dataset):
     def _load(self, record: SampleRecord):
         try:
             points, point_mask = self._training_scan(record)
-            ref = read_geometry_json(record.model)
+            ref = read_geometry_json(record.model, retain_patches=False)
             return {"points": points, "point_mask": point_mask,
                     "sample_index": record.sample_index, "sample_id": record.sample_id,
                     "target_plates": ref.training_tensors()}
@@ -2723,7 +2743,7 @@ class EvaluationDataset(PlateDataset):
             # The evaluator needs the original FP64 reference only. Do not
             # allocate FP32 training targets or reject FP64-valid reference
             # values solely because they cannot be converted to training FP32.
-            ref = read_geometry_json(record.model)
+            ref = read_geometry_json(record.model, retain_patches=False)
             reference_count = len(ref.parameters["center"])
             sample = self._sample_scan(record)
             return {"sample_index": i, "sample_id": ident,

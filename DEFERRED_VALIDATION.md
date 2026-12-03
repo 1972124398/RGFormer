@@ -1,12 +1,12 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.309 / EC-309。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.310 / EC-310。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-输入 v4.1.243 曾完整执行 CPU `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；历史证据见 FINAL_PACKAGE_CHECK.txt。EC-292 历史执行完整数据模块89项 CPU 回归；EC-293–299 历史执行采样类70/72/74/76/78/80/82项，EC-300 输入版实际执行采样类84项 CPU 回归；EC-301 历史实际执行导出/评价/训练 CLI 相关74项测试；EC-302 历史执行权重文件8项测试全部通过；EC-303 历史执行独立评价、权重文件与推理导出80项全部通过；EC-304 历史实际执行权重文件及训练 CLI 18项（17通过、1项因 TensorBoard 缺失跳过）；EC-305 历史实际执行推理及独立评价相关23项全部通过；EC-306 历史执行导出/评价/权重相关87项全部通过；EC-307 执行推理/导出19项全部通过；EC-308 历史执行推理/导出、几何评价及权重文件96项全部通过；EC-309 本版直接相关回归：103项测试，102通过、1项目标 CUDA BF16 跳过，0失败/错误，45.198s，退出码0；未重跑 `test_core` 全量及目标 Windows/CUDA，不将历史 v4.1.243 全量证据视为本版重跑。目标设备、真实数据、资源及下方待验要求不据此取消。
+输入 v4.1.243 曾完整执行 CPU `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；历史证据见 FINAL_PACKAGE_CHECK.txt。EC-292 历史执行完整数据模块89项 CPU 回归；EC-293–299 历史执行采样类70/72/74/76/78/80/82项，EC-300 输入版实际执行采样类84项 CPU 回归；EC-301 历史实际执行导出/评价/训练 CLI 相关74项测试；EC-302 历史执行权重文件8项测试全部通过；EC-303 历史执行独立评价、权重文件与推理导出80项全部通过；EC-304 历史实际执行权重文件及训练 CLI 18项（17通过、1项因 TensorBoard 缺失跳过）；EC-305 历史实际执行推理及独立评价相关23项全部通过；EC-306 历史执行导出/评价/权重相关87项全部通过；EC-307 执行推理/导出19项全部通过；EC-308 历史执行推理/导出、几何评价及权重文件96项全部通过；EC-309 历史直接相关回归：103项测试，102通过、1项目标 CUDA BF16 跳过，0失败/错误，45.198s，退出码0；EC-310 本版直接相关回归49项，48通过、1项目标 CUDA BF16 跳过，0失败/错误，25.911s，退出码0；未重跑 `test_core` 全量及目标 Windows/CUDA，不将历史 v4.1.243 全量证据视为本版重跑。目标设备、真实数据、资源及下方待验要求不据此取消。
 
-EC-300 历史生产优化为大规模 CPU 欠容量超长网格的精确补点按需物理排序。EC-301 历史修复结果文件单文件原子发布；直接相关74项测试中73项通过、1项因 TensorBoard 依赖缺失跳过。EC-302 历史修复权重首次发布竞争覆盖。EC-303 历史修复独立评价结果来源混合；EC-304 历史修复训练目录跨 run 的 best/last 来源混合；EC-305 修复同目录重复推理迟发冲突；EC-306 将大型预测 JSON 序列化改为流式原子写入；EC-307 将完整物化预测文档改为有界板件记录批次编码；EC-308 让推理直接从 CPU FP32 板件快照分批转换，并在同一批次内复用 JSON/实体/中面 PLY 参数，消除完整 FP64 参数银行及重复转换；EC-309 让固定评价直接构建最终 FP64 参数银行并在评分前释放评价器持有的 CPU 快照。目标设备、特殊文件系统、真实数据及跨模块全量回归仍保持待验。
+EC-300 历史生产优化为大规模 CPU 欠容量超长网格的精确补点按需物理排序。EC-301 历史修复结果文件单文件原子发布；直接相关74项测试中73项通过、1项因 TensorBoard 依赖缺失跳过。EC-302 历史修复权重首次发布竞争覆盖。EC-303 历史修复独立评价结果来源混合；EC-304 历史修复训练目录跨 run 的 best/last 来源混合；EC-305 修复同目录重复推理迟发冲突；EC-306 将大型预测 JSON 序列化改为流式原子写入；EC-307 将完整物化预测文档改为有界板件记录批次编码；EC-308 让推理直接从 CPU FP32 板件快照分批转换，并在同一批次内复用 JSON/实体/中面 PLY 参数，消除完整 FP64 参数银行及重复转换；EC-309 让固定评价直接构建最终 FP64 参数银行并在评分前释放评价器持有的 CPU 快照。EC-310 让 Schema-1 JSON 读取直接构建最终数组、生产数值消费者不保留原 patches 文档。目标设备、特殊文件系统、真实数据及跨模块全量回归仍保持待验。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -2816,4 +2816,20 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu（CUDA 不可用），Geometry EMA �
 - `tests.geometry_metrics.TestSurfaceMetrics.test_snapshot_promotion_cancellation_and_invalid_late_plate`
 - `tests.fixed_evaluation.TestFixedEvaluation.test_real_eos_snapshots_released_before_scoring`
 - `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation tests.inference_exports`
+- `python -m unittest -v test_core`（统一待验）
+
+
+## EC-310 · Schema-1 几何 JSON 参数银行直接构建与生产消费路径精简
+
+- 49项直接相关 CPU 功能测试执行，48通过、1项 CUDA BF16 目标环境跳过，0失败/错误，25.911s，退出码0。新增4项专项通过，覆盖存储位模式（负零、次正规、极宽有限值）、默认完整文档兼容、非 patches 元数据、空预测、晚发非法记录与重复 ID/键/数字的严格拒绝、实际训练/固定评价 Dataset 目标一致，以及独立评价指标/参考 PLY 字节一致。
+- 20,000板件、8,575,924字节合成预测 JSON：四字段输出 SHA256 逐项相同；tracemalloc 读取峰值41,833,021→31,300,724字节（降低25.18%），返回时跟踪存量25,128,369→2,416,152字节（降低90.38%）；新默认完整 document 路径峰值同为31,300,724字节、返回时25,123,697字节。旧/新完整/新精简的单次跟踪耗时2.017/1.874/1.735秒。该测量是预加载依赖后的合成文件读取 Python 分配，不是 RSS、真实 worker 吞吐或实际模型学习收益。
+- 标准库 JSON 仍一次读取、解析完整文档；解码峰值、patch_id 去重集合与最终参数银行仍随板数增长，未实现流式解析或恒定总内存。目标 Windows/Python3.11、真实大几何 JSON/多 worker 峰值 RSS 与供数、CUDA BF16、真实数据库学习、TensorBoard/第三方 PLY、完整 test_core 和 P5 统一待验；历史有效待验全部保留。
+
+专项入口：
+
+- `tests.foundation_data.TestStrictData.test_geometry_json_direct_arrays_and_compact_document`
+- `tests.foundation_data.TestStrictData.test_compact_geometry_json_rejects_late_invalid_records`
+- `tests.foundation_data.TestSnapshot.test_datasets_consume_compact_geometry_without_changing_targets`
+- `tests.geometry_metrics.TestIndependentGeometryCLI.test_json_evaluation_uses_compact_documents_and_original_metadata`
+- `python -m unittest -q tests.foundation_data.TestStrictData tests.foundation_data.TestSnapshot tests.geometry_metrics.TestIndependentGeometryCLI tests.fixed_evaluation`
 - `python -m unittest -v test_core`（统一待验）

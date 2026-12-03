@@ -1405,8 +1405,8 @@ def run_json_evaluation(*, config: Path, prediction: Path,
     """
     with reserve_evaluation_directory(output) as output:
         rules = load_json_evaluation_config(config)
-        pred = read_geometry_json(prediction, reference=False)
-        ref = read_geometry_json(reference, reference=True)
+        pred = read_geometry_json(prediction, reference=False, retain_patches=False)
+        ref = read_geometry_json(reference, reference=True, retain_patches=False)
         termination = pred.document.get("termination")
         record = {
             "prediction": str(Path(prediction).resolve()),

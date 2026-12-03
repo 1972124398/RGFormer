@@ -1,4 +1,31 @@
-# RGFormer 施工证据 · v4.1.309 / EC-309
+# RGFormer 施工证据 · v4.1.310 / EC-310
+
+## EC-310：Schema-1 几何 JSON 参数银行直接构建与生产消费路径精简
+
+- 输入：v4.1.309 / `ff68254afb3d06f2791d9a2961226be5c6982eb3`，ZIP SHA256 `5f96fc09cdffa30d685586f66208ee9cd20dc3a79f829fa6aa2c1080b4cd869b`；输入 Git 工作树干净。
+- 输出：v4.1.310 / EC-310；下一次有效生产修复为 EC-311。
+- 生产代码：`rgformer/data.py`、`rgformer/metrics.py`；功能测试：`tests/foundation_data.py`、`tests/geometry_metrics.py`。
+
+**施工依据与问题：** DATA_SPEC 的 Schema-1 完整字段、严格 JSON、原始 FP64 参考、训练 FP32 与固定评价精度契约，以及 DESIGN §7 的统一评价。EC-309 已精简生成快照转换，但原 JSON 读取仍先解析全量文档，再为所有板件构造四份 Python 数值列表并形成最终数组。训练和评价仅需要数值参数，独立评价还需顶层生成元数据；旧路径仍保留原 patches 至下游处理。20,000板件合成输入实测复现该开销，不宣称真实 OOM。
+
+**生产实现：** `read_geometry_json()` 按已解析的 patches 数量一次分配四个最终 CPU FP64 数组，逐板严格验证后直接写入对应行，不再构建四份全量 Python 数值列表。新增显式 `retain_patches=False` 供训练 Dataset、固定评价 Dataset 和独立 JSON 评价使用：严格解析并验证全部记录，处理完一块释放其私有 JSON 对象，保留全部非 patches 顶层元数据；默认 API 仍返回原完整 document。保留原 FP64 存储位模式、ADD/参考顺序、patch_id 唯一性、字段/尺寸/重复键/非法数字拒绝和错误定位；训练 FP32 转换、实际 EOS、几何评分和可选参考 PLY 不变。未修改网络、正式配置、数据契约、依赖或板数上限。
+
+**实测：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0，OMP/MKL/OpenBLAS=2，无 CUDA。20,000板件、8,575,924字节合成预测 JSON：四字段输出 SHA256 逐项相同；tracemalloc 读取峰值41,833,021→31,300,724字节（降低25.18%），返回时跟踪存量25,128,369→2,416,152字节（降低90.38%）；新默认完整 document 路径峰值同为31,300,724字节、返回时25,123,697字节。旧/新完整/新精简的单次跟踪耗时2.017/1.874/1.735秒。该测量是预加载依赖后的合成文件读取 Python 分配，不是 RSS、真实 worker 吞吐或实际模型学习收益。
+
+**功能证据：** 49项直接相关 CPU 功能测试执行，48通过、1项 CUDA BF16 目标环境跳过，0失败/错误，25.911s，退出码0。新增4项专项通过，覆盖存储位模式（负零、次正规、极宽有限值）、默认完整文档兼容、非 patches 元数据、空预测、晚发非法记录与重复 ID/键/数字的严格拒绝、实际训练/固定评价 Dataset 目标一致，以及独立评价指标/参考 PLY 字节一致。 环境有与项目无关的 spreadsheet runtime startup 警告，unittest 最终退出0。未运行全量 test_core。
+
+**剩余边界：** 标准库 JSON 仍一次读取、解析完整文档；解码峰值、patch_id 去重集合与最终参数银行仍随板数增长，未实现流式解析或恒定总内存。目标 Windows/Python3.11、真实大几何 JSON/多 worker 峰值 RSS 与供数、CUDA BF16、真实数据库学习、TensorBoard/第三方 PLY、完整 test_core 和 P5 统一待验；历史有效待验全部保留。
+
+专项入口：
+
+- `tests.foundation_data.TestStrictData.test_geometry_json_direct_arrays_and_compact_document`
+- `tests.foundation_data.TestStrictData.test_compact_geometry_json_rejects_late_invalid_records`
+- `tests.foundation_data.TestSnapshot.test_datasets_consume_compact_geometry_without_changing_targets`
+- `tests.geometry_metrics.TestIndependentGeometryCLI.test_json_evaluation_uses_compact_documents_and_original_metadata`
+- `python -m unittest -q tests.foundation_data.TestStrictData tests.foundation_data.TestSnapshot tests.geometry_metrics.TestIndependentGeometryCLI tests.fixed_evaluation`
+- `python -m unittest -v test_core`（统一待验）
+
+---
 
 ## EC-309：固定评价 FP64 参数银行直接构建与评分前快照释放
 

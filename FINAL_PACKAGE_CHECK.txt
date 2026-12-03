@@ -1,3 +1,21 @@
+RGFormer v4.1.310 / EC-310 施工交付证据
+输入 Git：ff68254afb3d06f2791d9a2961226be5c6982eb3
+输入 ZIP SHA256：5f96fc09cdffa30d685586f66208ee9cd20dc3a79f829fa6aa2c1080b4cd869b
+输出版本：v4.1.310 / EC-310；下一次有效生产修复 EC-311。
+
+**本轮生产优化：Schema-1 几何 JSON 参数银行直接构建与生产消费路径精简。** `read_geometry_json()` 按已解析的 patches 数量一次分配四个最终 CPU FP64 数组，逐板严格验证后直接写入对应行，不再构建四份全量 Python 数值列表。新增显式 `retain_patches=False` 供训练 Dataset、固定评价 Dataset 和独立 JSON 评价使用：严格解析并验证全部记录，处理完一块释放其私有 JSON 对象，保留全部非 patches 顶层元数据；默认 API 仍返回原完整 document。保留原 FP64 存储位模式、ADD/参考顺序、patch_id 唯一性、字段/尺寸/重复键/非法数字拒绝和错误定位；训练 FP32 转换、实际 EOS、几何评分和可选参考 PLY 不变。未修改网络、正式配置、数据契约、依赖或板数上限。
+
+**实测：** 20,000板件、8,575,924字节合成预测 JSON：四字段输出 SHA256 逐项相同；tracemalloc 读取峰值41,833,021→31,300,724字节（降低25.18%），返回时跟踪存量25,128,369→2,416,152字节（降低90.38%）；新默认完整 document 路径峰值同为31,300,724字节、返回时25,123,697字节。旧/新完整/新精简的单次跟踪耗时2.017/1.874/1.735秒。该测量是预加载依赖后的合成文件读取 Python 分配，不是 RSS、真实 worker 吞吐或实际模型学习收益。
+
+**功能回归：** 49项直接相关 CPU 功能测试执行，48通过、1项 CUDA BF16 目标环境跳过，0失败/错误，25.911s，退出码0。新增4项专项通过，覆盖存储位模式（负零、次正规、极宽有限值）、默认完整文档兼容、非 patches 元数据、空预测、晚发非法记录与重复 ID/键/数字的严格拒绝、实际训练/固定评价 Dataset 目标一致，以及独立评价指标/参考 PLY 字节一致。
+`python -m unittest -q tests.foundation_data.TestStrictData tests.foundation_data.TestSnapshot tests.geometry_metrics.TestIndependentGeometryCLI tests.fixed_evaluation`；Linux CPU / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0。环境无 CUDA；非项目 spreadsheet runtime startup 警告不影响测试退出。
+
+**未执行/待验：** 标准库 JSON 仍一次读取、解析完整文档；解码峰值、patch_id 去重集合与最终参数银行仍随板数增长，未实现流式解析或恒定总内存。目标 Windows/Python3.11、真实大几何 JSON/多 worker 峰值 RSS 与供数、CUDA BF16、真实数据库学习、TensorBoard/第三方 PLY、完整 test_core 和 P5 统一待验；历史有效待验全部保留。
+
+交付方式：完整源码、配置、正式规范、样例、既有测试与本地 Git 历史；新增 EC-310 提交；`SHA256SUMS.txt` 记录除自身以外全部跟踪工作树文件。无远程推送。
+
+---
+
 RGFormer v4.1.309 / EC-309 施工交付证据
 输入 Git：05eee4ba28f705bb4a1cdf83c3fe7df869021801
 输入 ZIP SHA256：c47dc87e046096aab052644da8fc31493a3396c01077e72abf9c8e76484fdd16

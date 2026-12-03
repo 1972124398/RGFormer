@@ -2214,6 +2214,37 @@ class TestIndependentGeometryCLI(unittest.TestCase):
             self.assertEqual(evaluate.main(self.argv()), 1)
         self.assertEqual(previous, (self.out/"metrics.json").read_bytes())
 
+    def test_json_evaluation_uses_compact_documents_and_original_metadata(self):
+        from rgformer import metrics
+        from rgformer.export import write_plate_ply
+        full_pred = read_geometry_json(self.pred, reference=False)
+        full_ref = read_geometry_json(REF)
+        expected = evaluate_geometry(full_pred.parameters, full_ref.parameters,
+                                     load_json_evaluation_config(self.cfg),
+                                     termination=full_pred.document["termination"])
+        expected_ply = self.root / "expected.ply"
+        write_plate_ply(expected_ply, full_ref.parameters)
+        seen = []
+
+        def reader(path, **kwargs):
+            result = read_geometry_json(path, **kwargs)
+            self.assertNotIn("patches", result.document)
+            seen.append((path, kwargs["reference"]))
+            return result
+
+        with patch.object(metrics, "read_geometry_json", side_effect=reader):
+            run_json_evaluation(config=self.cfg, prediction=self.pred, reference=REF,
+                                output=self.out, export_reference=True)
+        self.assertEqual(seen, [(self.pred, False), (REF, True)])
+        result = self.load()
+        self.assertEqual(result["generation"], full_pred.document.get("generation"))
+        self.assertEqual(result["termination"], full_pred.document["termination"])
+        self.assertEqual(result["prediction_plate_count"], len(full_pred.parameters["center"]))
+        self.assertEqual(result["reference_plate_count"], len(full_ref.parameters["center"]))
+        for key, value in expected.items():
+            self.assertEqual(result[key], value)
+        self.assertEqual((self.out/"reference.ply").read_bytes(), expected_ply.read_bytes())
+
     def test_competing_json_evaluations_preserve_reference_provenance(self):
         from rgformer import metrics
         other = ROOT / "examples/database/references/sample_002.json"
