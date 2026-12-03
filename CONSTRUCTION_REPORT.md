@@ -1,4 +1,29 @@
-# RGFormer 施工证据 · v4.1.254 / EC-254
+# RGFormer 施工证据 · v4.1.255 / EC-255
+
+## EC-255 · Geometry EMA 无竞争私有均值的精确 VJP 快路径
+
+- 输入：v4.1.254，Git `fd74092f4fe399304b9a0b28102ce0741a5817dd`，输入 ZIP SHA256 `24e8c155c3698790b681263d00e90b0e554883f67f4e03528ddc08cf60abb181`。
+- 输出：v4.1.255；本轮唯一正式 EC 为 EC-255，下一编号 EC-256。
+- 生产修改：`rgformer/_softmax_contraction.py`；功能回归：`tests/observation_encoder.py`。
+- 设计依据：正式 DESIGN §3.3 / §8.3，保留原数学和运行契约，消除精确恢复中严格恒零项的冗余资源消耗。
+
+### 生产问题与实现
+
+EC-255 针对 EC-250–254 已选中有限源行的实际资源问题：当存储 scale 为正负零，或私有 Softmax p 的实际非零支持不足两个 key 时，私有均值项 s*p_i*(P*D_i-W)/count 严格为零。旧版仍计算所有 key 的 token 收缩、概率矩及 78-limb 分子长除法。新增 `_gate_feature_no_mean_values`，以存储整数位判定零（保留非零次正规支持），仅在上述严格代数条件下跳过全部均值工作和计数长除法。按另一池化 q 的实际支持划分 key；支持 direct 的 lane 将 s*q_i*h_t（2**-1192 单位）与互补融合 c_t*g_it（2**-298 单位）对齐于 60-limb 有符号整数 bank 后一次 RN-even 舍入；fusion-only lane 只需 21-limb 二因子乘积恢复。无 direct 支持则不构造 token 斜率 bank；有效 token 仍按128分块、每个 key/token bank 最多1024项，padding 不写回。至少两个非零 p 且非零 scale 的原竞争均值路径完整保留。保持 EC-250–254 候选选择、有限源/无活跃 padding 保护、真实 Inf/有符号次正规及零、普通解析及高阶梯度图、原前向/JVP/参数 VJP、网络、正式配置、训练公式和权重 schema。
+
+### 实际功能回归
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu、OMP/MKL/OpenBLAS=2、CUDA 不可用。旧版与新版同一 CPU 定向已选中行（129 token，其中128有效，16或64 key，单支持 p/q，非零 scale，固定种子、先 warmup 再单次带调用计数测量）的输出 FP32 字逐位完全相同。16 key：有符号 bank 乘积调用12→2、长除法2→0、0.0488s→0.0122s；64 key：乘积调用36→2、长除法8→0、0.1636s→0.0219s。时间为局部单次观察，不是端到端吞吐结论。新增独立 Fraction/RN-even 位参考覆盖7个不同支持/scale 行、129有效 token 跨块、非连续布局、非单位存储质量、signed zero、次正规 p/q、两种斜率、真实上溢与融合下溢、无 direct 支持、padding 未改写；验证第二个次正规 p 仍进入竞争均值原长除法。新增专项1项通过（0.433s），Geometry EMA 全类与真实两板三步 checkpoint forward AD 直接相关回归41项全部通过（17.891s，0失败/错误/跳过）。Torch JIT 弃用警告不影响本轮测试。
+
+新增测试：`tests.observation_encoder.TestGeometryEMA.test_gate_feature_vjp_structurally_absent_mean`。
+
+回归命令：`python -m unittest tests.observation_encoder.TestGeometryEMA tests.set_supervision.TestRealSampleSupervision.test_checkpoint_forward_ad_real_sample`。
+
+### 未验与限制
+
+本轮只优化严格无竞争均值的已选中行；一般多支持均值保留原路径，普通候选筛选仍可能保守多选，新增支持检测与索引也有成本。CPU 小行局部计时不得外推默认容量、CUDA 或完整训练。目标 Windows/Python3.11/CUDA FP32/BF16、次正规/FTZ、整数舍入设备一致性、稀疏支持实际出现频率、同步/索引/峰值显存/吞吐及默认容量和长序列需实测；上游已失位、下游 BF16 转换、极端高阶 AD 与跨 micro-batch/优化器累积原边界不变。未重跑全量 test_core、完整 CLI/训练引擎及非 EMA 完整 Observation/SpatialAttention/Hierarchy。真实数据库学习、正常 EOS、TensorBoard、第三方 PLY、完整 P5 与 EC-01 至 EC-254 现行有效待验继续累计，不要求逐轮分散验证。
+
+---
 
 ## EC-254 · Geometry EMA 门控特征 VJP 最终下溢边界的精确恢复
 

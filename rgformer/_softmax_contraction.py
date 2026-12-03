@@ -941,6 +941,52 @@ def _signed_bank_product(digits, factor, *, width=10):
     return torch.where((negative ^ (word < 0))[:, None], -product, product)
 
 
+def _gate_feature_no_mean_values(result, b, group, other, g, c, s,
+                                 tokens, token_bank):
+    """Recover exact direct VJPs when the private mean is identically zero.
+
+    A zero stored scale, or fewer than two nonzero stored probabilities,
+    makes s*p_i*(P*D_i-W) exactly zero, regardless of the stored mass P.
+    No mean contraction or count division is needed. Partition by actual
+    opposite-pool support (including stored subnormals) so a fusion-only
+    key does not build a gate slope bank or multiply it by zero.
+
+    For a supported direct key, h*s*q is in 2**-1192 units and c*g is
+    in 2**-298 units. Align them in one signed bank, then round once.
+    Fusion-only keys need just the exact two-factor product. No division
+    or floating-point intermediate participates in either reconstruction.
+    """
+    direct = _stored_fp32_nonzero(other) & _stored_fp32_nonzero(s)
+    direct_keys = direct.nonzero(as_tuple=True)[0]
+    fusion_keys = (~direct).nonzero(as_tuple=True)[0]
+
+    for start in range(0, tokens.numel(), 128):
+        t = tokens[start:start+128]
+        n = t.numel()
+        kc = max(1, 1024 // n)
+        # Compute the common token contraction once, and only if used.
+        if direct_keys.numel():
+            h = _signed_bank_product(token_bank(t), s.expand(n))
+        for keys, with_direct in ((fusion_keys, False), (direct_keys, True)):
+            for k in range(0, keys.numel(), kc):
+                ix = keys[k:k+kc]
+                nk = ix.numel()
+                fusion = torch.zeros((nk*n, 21), dtype=torch.int64,
+                                     device=result.device)
+                _accumulate_fp32_products(
+                    fusion, g[ix[:, None], t].reshape(-1, 1),
+                    c[t].repeat(nk).reshape(-1, 1))
+                if with_direct:
+                    numerator = _signed_bank_product(
+                        h.repeat(nk, 1), other[ix].repeat_interleave(n), width=6)
+                    # 894 = 29*30 + 24; signed digits fit safely in int64.
+                    numerator[:, 29:29+fusion.shape[-1]].add_(fusion << 24)
+                    value = _round_fp32_radix(numerator, -1192)
+                else:
+                    value = _round_fp32_radix(fusion, -298)
+                result[b, group, ix[:, None], t] = value.reshape(nk, n)
+
+
 def _gate_feature_row_values(result, p, other_p, messages, logits,
                              a, z, upstream, coefficient, valid,
                              scale, row):
@@ -956,6 +1002,8 @@ def _gate_feature_row_values(result, p, other_p, messages, logits,
 
     Only O(keys) signed banks survive a token block, never a persistent
     [keys,tokens,limbs] tensor. A second token pass recovers direct terms.
+    When the private mean is structurally absent, use one direct-only
+    pass without mean banks or long division (EC-255).
     """
     b, group = row.unbind()
     prob, other = p[b, group], other_p[b, group]
@@ -971,13 +1019,24 @@ def _gate_feature_row_values(result, p, other_p, messages, logits,
     keys = prob.numel()
     if not tokens.numel() or not keys:
         return
-    divisor = valid[b, group].sum().clamp_min(1).float()
-    d = torch.zeros((keys, 54), dtype=torch.int64, device=p.device)
-    token_chunk = 128
-
     def token_bank(t):
         return _gate_token_digits(row_logits, negative_a, row_z,
                                   row_upstream, (t,))
+
+    # EC-255: exact structural zero, not a rounded probability sum,
+    # magnitude threshold, or a heuristic. The caller has already checked
+    # finite sources and inactive invalid tokens. Preserve the old path
+    # for every competing mean, even with subnormal stored support.
+    mean_active = (_stored_fp32_nonzero(s).any()
+                   & (_stored_fp32_nonzero(prob).sum() > 1))
+    if not mean_active:
+        _gate_feature_no_mean_values(result, b, group, other, g, c, s,
+                                     tokens, token_bank)
+        return
+
+    divisor = valid[b, group].sum().clamp_min(1).float()
+    d = torch.zeros((keys, 54), dtype=torch.int64, device=p.device)
+    token_chunk = 128
 
     # First pass: compute every key's unrounded token contraction.
     for start in range(0, tokens.numel(), token_chunk):

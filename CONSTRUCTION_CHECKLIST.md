@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.254 / EC-254。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-253 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.255 / EC-255。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-253 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
 
 ## P0 · 数据与基础接口
 
@@ -795,3 +795,12 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项实�
 
 - `tests.observation_encoder.TestGeometryEMA.test_gate_feature_vjp_final_lower_range`
 - `tests.observation_encoder.TestGeometryEMA.test_gate_feature_vjp_final_lower_range_real_geometry_ema`
+
+
+## EC-255 · Geometry EMA 无竞争私有均值的精确 VJP 快路径
+
+- [x] 实际生产资源整改：严格无竞争均值跳过全量 token/概率矩/mean bank 与长除法，按 q 支持精确计算 direct/fusion；原竞争均值路径保留。
+- [x] 两个固定稀疏行新旧输出逐位一致，去除长除法；独立 Fraction 位参考新增1项通过，直接相关 CPU 41项通过（17.891s）。
+- [ ] 目标设备次正规/FTZ、稀疏支持率、同步/显存/吞吐、真实数据与累计待验见 DEFERRED_VALIDATION.md；P0–P5 原状态不变。
+
+- `tests.observation_encoder.TestGeometryEMA.test_gate_feature_vjp_structurally_absent_mean`

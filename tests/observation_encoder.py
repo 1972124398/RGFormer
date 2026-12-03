@@ -3286,6 +3286,87 @@ class TestGeometryEMA(unittest.TestCase):
             reference(p,q,a,z,g,x,scale,mask,c,messages,repaired,[(0,0)])
 
 
+    def test_gate_feature_vjp_structurally_absent_mean(self):
+        """EC-255: exact stored support, not magnitude, removes mean work."""
+        from fractions import Fraction
+        import rgformer._softmax_contraction as sc
+        from tests.geometry_convolution import _rational_reference_bits
+
+        F = Fraction.from_float
+        tiny = 2.**-149
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            # Non-contiguous group-major input. Includes a 129-token row
+            # and enough unsupported keys to cross the 1024-item tiling.
+            groups, length, width = 7, 131, 12
+            rng = torch.Generator().manual_seed(255)
+            a, z, g = [torch.randn(groups, 1, length, width, generator=rng)
+                       .to(device).transpose(0, 1) for _ in range(3)]
+            logits = torch.zeros((1, groups, length), device=device)
+            logits[..., :4] = torch.tensor([0.,160.,-161.,161.],device=device)
+            c = (1.-torch.sigmoid(logits)).unsqueeze(-2)
+            p = torch.zeros((1, groups, width), device=device)
+            q = torch.zeros_like(p)
+            p[0,0,5], p[0,1,2], p[0,2,4] = 1., .5, tiny
+            p[0,3,:2] = torch.tensor([.5,.5],device=device)
+            p[0,4,0] = -0.
+            # A second *subnormal* supported probability is competition,
+            # even when the stored mass still rounds to one.
+            p[0,5,:2] = torch.tensor([1.,tiny],device=device)
+            p[0,6,:2] = torch.tensor([.5,.5],device=device)
+            q[0,:,1],q[0,:,9] = 1.,tiny
+            q[0,4] = 0.
+            scale = torch.tensor([[2.**-120,-2.**120,2.**120,-0.,1.,2.**100,0.]],
+                                 device=device)
+            valid = torch.zeros_like(logits,dtype=torch.bool)
+            valid[0,0] = True
+            valid[0,0,[1,129]] = False
+            valid[0,1:,:5] = True
+            # Local products may overflow but direct reconstruction is
+            # finite or truly overflows only after the complete sum.
+            z[0,1,0,0],g[0,1,0,0] = 2.**100,2.**40
+            z[0,3,0,0],g[0,3,0,0] = 2.**100,2.**40
+            # Fusion-only underflow, including a negative rounded zero.
+            c[0,3,0,1] = tiny
+            g[0,3,1,:2] = torch.tensor([.5,-.5],device=device)
+            g[0,3,1,2:4] = torch.tensor([1.5,-1.5],device=device)
+            out = torch.full_like(z.transpose(-2,-1), 17.)
+            half = torch.exp(-logits.abs()*.5)
+            normal = half/(1.+half*half)
+            tail = torch.exp(-logits.abs()*.25)
+            # Independent exact arithmetic reads the actual stored slope
+            # factors, including the tail regime and device range limits.
+            aa,zz,gg,pp,qq,ss,cc,nn,tt,xx,vv = [v.cpu().tolist()[0] for v in
+                (a,z,g,p,q,scale,c,normal,tail,logits,valid)]
+            for j in range(groups):
+                row = torch.tensor([0,j],device=device)
+                with patch.object(sc, "_round_fp32_radix_divide",
+                                  wraps=sc._round_fp32_radix_divide) as divide:
+                    sc._gate_feature_row_values(out,p,q,z.transpose(-2,-1),
+                                                 logits,a,z,g,c,valid,scale,row)
+                self.assertEqual(divide.called, j == 5)
+                prob = [F(v) for v in pp[j]]
+                other = [F(v) for v in qq[j]]
+                mass = sum(prob)
+                h = [sum((F(u)*(F(v)-F(w)) for u,v,w in
+                          zip(gg[j][t],zz[j][t],aa[j][t])),Fraction()) *
+                     (F(tt[j][t])**4 if abs(xx[j][t])>160 else F(nn[j][t])**2)
+                     if flag else Fraction() for t,flag in enumerate(vv[j])]
+                dots = [sum((F(zz[j][t][k])*v for t,v in enumerate(h)),Fraction())
+                        for k in range(width)]
+                moment = sum(u*v for u,v in zip(prob,dots))
+                for k in range(width):
+                    mean = F(ss[j])*prob[k]*(mass*dots[k]-moment)/sum(vv[j])
+                    for t,flag in enumerate(vv[j]):
+                        if not flag:
+                            self.assertEqual(out[0,j,k,t].item(),17.)
+                            continue
+                        value = (mean + F(ss[j])*other[k]*h[t]
+                                 + F(cc[j][0][t])*F(gg[j][t][k]))
+                        bits = out[0,j,k,t].view(torch.int32).item()
+                        self.assertEqual(bits,_rational_reference_bits(value),
+                                         (device,j,k,t))
+
+
     def test_normal_gate_feature_vjp_cancellation_stored_factors(self):
         """EC-251: a normal rounded dlogit can erase a later finite residual."""
         from fractions import Fraction
