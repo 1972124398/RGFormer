@@ -11,7 +11,8 @@ import torch
 
 from .components import (fp32, fp32_weighted_sum, _stored_fp32_nonzero,
                          _product_row_digits, _SelectedGradientValues,
-                         _WEIGHTED_REPAIR_ITEMS)
+                         _WEIGHTED_REPAIR_ITEMS, _weighted_sum_weight_vjp,
+                         _softmax_jacobian_action)
 from ._fp32_words import (
     _accumulate_fp32_products, _carry_product_digits, _radix_magnitude,
     _round_scaled_fp32_radix, _unsigned_radix_product, _fp32_word_integer,
@@ -514,3 +515,168 @@ def joint_softmax_contraction_sum(logits_a, weights_a, messages_a,
         repaired = _JointSoftmaxContractionDirectionValues.apply(
             ordinary, *a, *b, selected)
         return ad.make_dual(primal, repaired)
+
+
+@torch.no_grad()
+def _cross_pool_logit_values(p, messages, g, rows, ordinary):
+    """Selected VJP of a private channel softmax followed by a token dot.
+
+    For each key i, D_i = sum_t g_t*m_it. Keep D_i in signed 2**-298
+    units, form P=sum(p), W=sum(p_i*D_i) in integer units, and round
+    p_i*(P*D_i-W) only once. Two passes over bounded key blocks avoid a
+    full token/key integer bank. A 21-limb D and 8-limb P leave room for
+    signed int64-sized axes; the 29-limb moment/residual uses 2**-447.
+    """
+    result = ordinary.clone()
+    width, tokens = messages.shape[-2:]
+    g_bank = g.unsqueeze(-2).expand_as(messages)
+    row_chunk = min(64, max(1, 1024 // width))
+    for start in range(0, rows.numel(), row_chunk):
+        ids = rows[start:start + row_chunk]
+        ix = torch.unravel_index(ids, p.shape[:-1])
+        count = ids.numel()
+        key_chunk = max(1, 1024 // count)
+        mass = torch.zeros((count, 8), dtype=torch.int64, device=p.device)
+        moment = torch.zeros((count, 29), dtype=torch.int64, device=p.device)
+
+        def block(k, stop):
+            n = stop-k
+            at = tuple(v[:, None].expand(count, n).reshape(-1) for v in ix)
+            at += (torch.arange(k, stop, device=p.device)[None, :]
+                   .expand(count, n).reshape(-1),)
+            q = p[at]
+            dot, _ = _product_row_digits(
+                (g_bank, messages), at, tokens, p.device)
+            magnitude, negative = _radix_magnitude(dot)
+            prob = _fp32_word_integer(
+                q.contiguous().view(torch.int32).to(torch.int64))[:, :6]
+            return q, prob, magnitude, negative
+
+        for k in range(0, width, key_chunk):
+            stop = min(k + key_chunk, width)
+            q, prob, magnitude, negative = block(k, stop)
+            mass[:, :6].add_(prob.reshape(count, stop-k, 6).sum(1))
+            _carry_product_digits(mass)
+            weighted = _unsigned_radix_product(prob, magnitude)
+            signed = torch.where(negative[:, None], -weighted, weighted)
+            moment[:, :weighted.shape[-1]].add_(
+                signed.reshape(count, stop-k, -1).sum(1))
+            _carry_product_digits(moment)
+
+        for k in range(0, width, key_chunk):
+            stop = min(k + key_chunk, width)
+            n = stop-k
+            q, _, magnitude, negative = block(k, stop)
+            expanded_mass = mass[:, None, :].expand(count, n, 8).reshape(-1, 8)
+            residual = _unsigned_radix_product(expanded_mass, magnitude)
+            residual = torch.where(negative[:, None], -residual, residual)
+            residual.sub_(moment[:, None, :].expand(count, n, 29).reshape(-1, 29))
+            values = _round_scaled_fp32_radix(residual, q, -447)
+            result[ix + (slice(k, stop),)] = values.reshape(count, n)
+    return result
+
+
+def _cross_pool_logit_vjp(p, messages, g, valid):
+    """Keep ordinary Softmax VJP; repair finite risk rows from source dots."""
+    dw = _weighted_sum_weight_vjp(g.unsqueeze(-2), messages)
+    ordinary = _softmax_jacobian_action(p, dw, -1)
+    if not ordinary.numel() or not messages.shape[-1]:
+        return ordinary
+    with torch.no_grad():
+        pp, mm, gg = (torch.autograd.forward_ad.unpack_dual(v).primal
+                      .detach().resolve_neg() for v in (p, messages, g))
+        d = torch.autograd.forward_ad.unpack_dual(dw).primal.detach().resolve_neg()
+        o = torch.autograd.forward_ad.unpack_dual(ordinary).primal.detach().resolve_neg()
+        supported = _stored_fp32_nonzero(pp)
+        # A rounded zero dot can still be nonzero, or two rounded dots
+        # can hide a real difference. Activity is measured before either
+        # product or dot rounds. Include one-supported-key range rows:
+        # the Jacobian there is exactly zero, even if a dot overflowed.
+        pairs = (_stored_fp32_nonzero(gg)[..., None, :]
+                 & _stored_fp32_nonzero(mm)).any(-1)
+        active = pairs & supported
+        dword = d.view(torch.int32) & 0x7fffffff
+        oword = o.view(torch.int32) & 0x7fffffff
+        peak = d.abs().masked_fill(~supported, 0.).amax(-1, keepdim=True)
+        bad = ~torch.isfinite(d).all(-1) | ~torch.isfinite(o).all(-1)
+        risk = ((active & ((dword < 0x01000000) | (dword >= 0x7f7fffbf))).any(-1)
+                | (supported & ((oword < 0x01000000) | (oword >= 0x7f7fffbf)
+                   | (o.abs() <= (pp * peak) * _SOFTMAX_MESSAGE_DIRECTION_RISK))).any(-1))
+        finite = (torch.isfinite(pp).all(-1) & torch.isfinite(gg).all(-1)
+                  & torch.isfinite(mm).all(dim=(-2, -1)))
+        # A finite one-hot row with finite dots has no competition.
+        # But overflow at an unsupported key can poison its native VJP;
+        # allow repair in that case even if every supported dot is zero.
+        eligible = finite & supported.any(-1) & (
+            (bad & pairs.any(-1))
+            | ((supported.sum(-1) > 1) & active.any(-1) & risk))
+        if valid is not None:
+            # valid is a repair guard, not a different mathematical mask.
+            eligible &= ~(~valid & _stored_fp32_nonzero(gg)).any(-1)
+        rows = eligible.reshape(-1).nonzero(as_tuple=True)[0]
+        if not rows.numel():
+            return ordinary
+        repaired = _cross_pool_logit_values(pp, mm, gg, rows, o)
+    # The ordinary expression still supplies higher derivatives. Integer
+    # recovery is numerical metadata, not a separate differentiable model.
+    return _CrossPoolLogitValues.apply(ordinary, repaired)
+
+
+class _CrossPoolLogitValues(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, ordinary, repaired):
+        return repaired
+
+    @staticmethod
+    def backward(ctx, g):
+        return g, None
+
+    @staticmethod
+    def jvp(ctx, dg, _):
+        return dg
+
+
+class _GeometryCrossPoolVJP(torch.autograd.Function):
+    """Reverse only the two private, actual Geometry EMA channel softmaxes.
+
+    The saved probabilities are the original graph inputs (not recomputed
+    probabilities); using them in backward preserves the ordinary analytic
+    higher-order connection. The logits are the sole producer of these
+    private probabilities. They must not be independent weight inputs.
+    """
+
+    @staticmethod
+    def forward(ctx, primal, ga, pa, ma, gb, pb, mb, valid):
+        ctx.save_for_backward(pa, ma if ctx.needs_input_grad[1] else None,
+                              pb, mb if ctx.needs_input_grad[4] else None, valid)
+        ctx.set_materialize_grads(False)
+        return primal
+
+    @staticmethod
+    def backward(ctx, g):
+        if g is None:
+            return (None,) * 8
+        pa, ma, pb, mb, valid = ctx.saved_tensors
+        with fp32(g):
+            dga = (_cross_pool_logit_vjp(pa, ma, g, valid)
+                   if ctx.needs_input_grad[1] else None)
+            dgb = (_cross_pool_logit_vjp(pb, mb, g, valid)
+                   if ctx.needs_input_grad[4] else None)
+            dma = g.unsqueeze(-2) * pa.unsqueeze(-1) if ctx.needs_input_grad[3] else None
+            dmb = g.unsqueeze(-2) * pb.unsqueeze(-1) if ctx.needs_input_grad[6] else None
+        return None, dga, None, dma, dgb, None, dmb, None
+
+
+def attach_geometry_cross_pool_vjp(score, ga, pa, ma, gb, pb, mb, *, valid=None):
+    """Attach the local reverse recovery without changing EC-239/244 AD values.
+
+    Only GeometryEMA's exclusive softmax producers use this entry. The
+    general contraction API continues to accept independently live weights.
+    Leading axes of these private [B,G,K,T] banks agree exactly.
+    """
+    ad = torch.autograd.forward_ad
+    primal, tangent = ad.unpack_dual(score)
+    args = tuple(ad.unpack_dual(v).primal for v in (ga, pa, ma, gb, pb, mb))
+    if torch.is_grad_enabled() and any(args[i].requires_grad for i in (0, 2, 3, 5)):
+        primal = _GeometryCrossPoolVJP.apply(primal.detach(), *args, valid)
+    return ad.make_dual(primal, tangent) if tangent is not None else primal

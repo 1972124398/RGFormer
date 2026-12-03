@@ -1,4 +1,44 @@
-# RGFormer 施工证据 · v4.1.244 / EC-244
+# RGFormer 施工证据 · v4.1.245 / EC-245
+
+## EC-245 · Geometry EMA 交叉池化概率收缩与 Softmax 反向联合恢复
+
+**状态：** 正式生产源码整改完成；直接相关 CPU 功能通过，目标实机待验。输入 v4.1.244 / Git `f3421a2bdfab8ff8e8771db2a2b5c1ed495a0aa2`；输入 ZIP SHA256 `6e1f4d30e32fba47c349b289445803097784ca78a22264f6ccb9c63b1ab59e55`。
+
+### 缺陷与生产实现
+
+EC-245 修复 Geometry EMA 私有交叉池化的实际反向精度断点：旧版先将跨 token 的概率梯度 D_i=Σ_t(g_t m_it) 舍入为 FP32，再执行 Softmax VJP，可能消除真实竞争残差，或让有限源因局部乘积/归约超范围而产生 NaN。新版保留真实概率、EC-239 JVP、EC-244 primal、直接消息 VJP 和普通解析高阶图；仅对有限风险行，以原存储因子计算 p_i*(Σ_j p_j·D_i−Σ_j p_j·D_j)，先完成有符号整数归约，再一次 RN-even FP32 舍入。真实共享/独立双组 CPU FP32/BF16 模块中旧池化 logit 梯度 [0,0] 恢复为 [.25,-.25]；有限源局部超范围反例的 NaN 也恢复为有限梯度。正式模型、参数、配置、依赖及权重 schema 不变。
+
+- `rgformer/_softmax_contraction.py`：新增 `_cross_pool_logit_values` 与 `_cross_pool_logit_vjp`，将有限风险 token 点积的原存储乘积保留在21-limb 2**-298 单位；第一遍按块归约概率质量及概率加权点积，第二遍按块恢复各 key 竞争残差，再乘实际存储概率并一次 RN-even FP32 舍入。复用现有 `_product_row_digits`、`_unsigned_radix_product`、`_round_scaled_fp32_radix`；不引入设备 FP64 或完整整数 token/key 张量。真实非有限源不解码。
+- `_GeometryCrossPoolVJP` / `attach_geometry_cross_pool_vjp`：仅在 `rgformer/geometry_ema.py` 的真实私有两组 Softmax 生产者处接入 reverse AD；保存原概率及需要反向的消息，普通解析梯度和高阶连接保留，直接消息 VJP 为原概率乘上游。原联合收缩 primal/JVP、gate affine、Sigmoid 和互补融合不改。普通通用加权收缩不改。
+- `tests/observation_encoder.py`：新增两项真实功能专项。直接测试使用独立 Fraction/FP32 位参考，覆盖有限共同大项抵消、局部乘积上溢、次正规、真 Inf、单支持键、真实 Inf 源、活跃无效项、非连续视图、32769 token 跨项块、实际双私有概率源的正常 VJP/二阶 AD 以及直接消息梯度；真实共享/独立组模块在 CPU FP32/BF16 下保留输出并恢复池化 logit VJP，NaN padding、全空样本及输入梯度隔离通过。
+
+### 实际功能证据
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，OMP/MKL/OpenBLAS=2，CUDA 不可用。新增两项专项首次同次通过（0.475s）；最终直接相关21项全部通过，0失败、0错误、0跳过，8.482s，退出码0。目标 CUDA 分支因无设备未执行；未重跑全量 test_core 或 CLI。
+
+真实存储概率 [.5,.5]、消息行 [2**30,1] 与 [2**30,0]、上游 [1,1] 的基线 VJP 为 [0,0]，新版为 [.25,-.25]。局部溢出反例消息行 [2**80,1] 与 [2**80,0]、上游 [2**80,1]，基线为 [NaN,NaN]，新版为 [.25,-.25]。真实双组模块在上述池化竞争方向上基线为0，新版为正负.25；不改变原前向输出。该证据为定向可复现输入，不代表真实训练发生率或学习收益。
+
+```text
+python -m unittest -v tests.observation_encoder.TestGeometryEMA tests.set_supervision.TestRealSampleSupervision.test_checkpoint_forward_ad_real_sample
+Ran 21 tests in 8.482s
+OK
+```
+
+包括新增两项、既有 Geometry EMA 全类专项、实际 GC/CGC 共享与独立组、连续参考梯度、EC-238–244 局部链路及两板三步整网 checkpoint forward/reverse AD。宿主 spreadsheet warmup 警告和 Torch JIT 弃用警告不影响 unittest 退出码。
+
+### 范围与累计待验
+
+适用范围：DESIGN §3.3、§8.3 中 Geometry EMA 独占的实际通道 Softmax 概率与跨 token 消息点积反向。仅该调用点接入专用 VJP，不改变通用 softmax_weighted_sum 的独立权重接口；直接消息 VJP 保持 g·p。对支持概率多于1且存在真实非零因子对的行，风险选择依据局部/最终首个正常 binade 以下、最大有限值以下64 ULP至非有限或最终相对竞争尺度2**-18；有限源非有限局部/最终值另选，包括单支持键与非支持键溢出。风险行使用存储概率质量的成对恒等式，不构成全域正确舍入或全域误差界。保留真实非有限源、活跃无效 token 的原结果及真最终 Inf；不恢复上游 BF16/FTZ 已丢失的位，不跨越后续 masked mean VJP、特征分支共享累积、跨 micro-batch 梯度累积或 gate affine 的其他存储边界。按最多64个概率行、1024个 key 行及每银行65536个乘积项分块两遍扫描；21-limb D、8-limb 概率质量、29-limb 矩/残差与共享舍入均在原设备执行。普通 VJP 保留 live analytic graph；不保证极端高阶 AD、torch.func/vmap 或嵌套 level。普通反向增加筛选与源有限检查，风险行增加整数工作区、同步和重复点积；分块上限不是全局显存上限，不宣称加速。
+
+目标 Windows/Python3.11/CUDA FP32/BF16、存储次正规/FTZ、整数散加及进位、非连续布局、非均匀概率质量、单支持键和局部 Inf/NaN、真实双组反向及前向/反向 AD、候选比例与实际同步/显存/吞吐、默认容量长序列、真实工业数据学习、正常 EOS、TensorBoard、第三方 PLY、P5 与本版未重跑全量 test_core/CLI 均集中待验；EC-01 至 EC-244 的全部有效历史待验与 P0–P5 状态不变。
+
+### 最终统一验证入口
+
+- `tests.observation_encoder.TestGeometryEMA.test_cross_pool_logit_vjp_stored_products`
+- `tests.observation_encoder.TestGeometryEMA.test_cross_pool_logit_vjp_real_geometry_ema`
+- `tests.set_supervision.TestRealSampleSupervision.test_checkpoint_forward_ad_real_sample`
+
+---
 
 ## EC-244 · Geometry EMA 双交叉池化前向收缩联合舍入恢复
 

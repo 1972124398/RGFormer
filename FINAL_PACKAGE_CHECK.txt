@@ -1,3 +1,24 @@
+RGFormer v4.1.245 / EC-245 · Geometry EMA 交叉池化概率收缩与 Softmax 反向联合恢复
+
+输入 ZIP SHA256：6e1f4d30e32fba47c349b289445803097784ca78a22264f6ccb9c63b1ab59e55
+输入 Git HEAD：f3421a2bdfab8ff8e8771db2a2b5c1ed495a0aa2
+本轮为正式生产修复；工程版本 v4.1.245，下一实际修复从 EC-246 接续。
+
+【实际生产修复与功能证据】
+EC-245 修复 Geometry EMA 私有交叉池化的实际反向精度断点：旧版先将跨 token 的概率梯度 D_i=Σ_t(g_t m_it) 舍入为 FP32，再执行 Softmax VJP，可能消除真实竞争残差，或让有限源因局部乘积/归约超范围而产生 NaN。新版保留真实概率、EC-239 JVP、EC-244 primal、直接消息 VJP 和普通解析高阶图；仅对有限风险行，以原存储因子计算 p_i*(Σ_j p_j·D_i−Σ_j p_j·D_j)，先完成有符号整数归约，再一次 RN-even FP32 舍入。真实共享/独立双组 CPU FP32/BF16 模块中旧池化 logit 梯度 [0,0] 恢复为 [.25,-.25]；有限源局部超范围反例的 NaN 也恢复为有限梯度。正式模型、参数、配置、依赖及权重 schema 不变。
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，OMP/MKL/OpenBLAS=2，CUDA 不可用。新增两项专项首次同次通过（0.475s）；最终直接相关21项全部通过，0失败、0错误、0跳过，8.482s，退出码0。目标 CUDA 分支因无设备未执行；未重跑全量 test_core 或 CLI。
+命令：python -m unittest -v tests.observation_encoder.TestGeometryEMA tests.set_supervision.TestRealSampleSupervision.test_checkpoint_forward_ad_real_sample
+Ran 21 tests in 8.482s
+OK
+新增两项 CPU 专项通过；宿主 spreadsheet warmup 与 Torch JIT 弃用警告不影响退出码。输入历史全量证据见下方；本版未重跑全量或 CLI。
+
+【范围及交付】
+适用范围：DESIGN §3.3、§8.3 中 Geometry EMA 独占的实际通道 Softmax 概率与跨 token 消息点积反向。仅该调用点接入专用 VJP，不改变通用 softmax_weighted_sum 的独立权重接口；直接消息 VJP 保持 g·p。对支持概率多于1且存在真实非零因子对的行，风险选择依据局部/最终首个正常 binade 以下、最大有限值以下64 ULP至非有限或最终相对竞争尺度2**-18；有限源非有限局部/最终值另选，包括单支持键与非支持键溢出。风险行使用存储概率质量的成对恒等式，不构成全域正确舍入或全域误差界。保留真实非有限源、活跃无效 token 的原结果及真最终 Inf；不恢复上游 BF16/FTZ 已丢失的位，不跨越后续 masked mean VJP、特征分支共享累积、跨 micro-batch 梯度累积或 gate affine 的其他存储边界。按最多64个概率行、1024个 key 行及每银行65536个乘积项分块两遍扫描；21-limb D、8-limb 概率质量、29-limb 矩/残差与共享舍入均在原设备执行。普通 VJP 保留 live analytic graph；不保证极端高阶 AD、torch.func/vmap 或嵌套 level。普通反向增加筛选与源有限检查，风险行增加整数工作区、同步和重复点积；分块上限不是全局显存上限，不宣称加速。
+目标 Windows/Python3.11/CUDA FP32/BF16、存储次正规/FTZ、整数散加及进位、非连续布局、非均匀概率质量、单支持键和局部 Inf/NaN、真实双组反向及前向/反向 AD、候选比例与实际同步/显存/吞吐、默认容量长序列、真实工业数据学习、正常 EOS、TensorBoard、第三方 PLY、P5 与本版未重跑全量 test_core/CLI 均集中待验；EC-01 至 EC-244 的全部有效历史待验与 P0–P5 状态不变。
+本轮保留输入 Git 历史、完整正式源码和规格/配置、样例、既有测试与累计待验；更新当前版本和交付入口。SHA256SUMS.txt 覆盖除自身外全部跟踪工作树文件。无远程推送，不含真实工业数据、模型权重或临时训练产物。
+
+================ 输入 v4.1.244 的历史交付证据（原文保留，非本版实测） ================
+
 RGFormer v4.1.244 / EC-244 · Geometry EMA 双交叉池化前向收缩联合舍入恢复
 
 输入 ZIP SHA256：f80a024fb2ffd380a9bbe1c927dc26505ab7f053d18c2c89e2632f50b49f663f

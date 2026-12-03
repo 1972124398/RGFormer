@@ -10,7 +10,8 @@ from __future__ import annotations
 import torch
 from torch import nn
 
-from ._softmax_contraction import joint_softmax_contraction_sum
+from ._softmax_contraction import (attach_geometry_cross_pool_vjp,
+                                   joint_softmax_contraction_sum)
 from .components import (MLP, fp32, fp32_complementary_gate_fusion,
                          fp32_gate_affine, fp32_softmax, masked_mean, zero_invalid)
 
@@ -81,6 +82,13 @@ class GeometryEMA(nn.Module):
             # cross-branch dots before the learned gate affine sees them.
             score = joint_softmax_contraction_sum(
                 a_logits, a_pool, z.transpose(-2, -1),
+                z_logits, z_pool, a.transpose(-2, -1),
+                valid=mask[:, None, :])
+            # The two probabilities are private to these contractions.
+            # Protect their logit VJPs across the token-dot/softmax
+            # boundary, retaining the actual primal and live JVP.
+            score = attach_geometry_cross_pool_vjp(
+                score, a_logits, a_pool, z.transpose(-2, -1),
                 z_logits, z_pool, a.transpose(-2, -1),
                 valid=mask[:, None, :])
             # The affine also recovers exceptional per-group parameter

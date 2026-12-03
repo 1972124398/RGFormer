@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.244 / EC-244。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-243 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.245 / EC-245。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-244 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
 
 ## P0 · 数据与基础接口
 
@@ -707,3 +707,11 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项实�
 
 - `tests.observation_encoder.TestGeometryEMA.test_joint_cross_pool_primal_selected_values`
 - `tests.observation_encoder.TestGeometryEMA.test_joint_cross_pool_primal_real_geometry_ema`
+
+### EC-245 · Geometry EMA 交叉池化概率收缩与 Softmax 反向联合恢复
+
+- [x] CPU 定向：新增两项专项、既有 Geometry EMA 及实际两板三步 checkpoint AD 共21项通过；独立存储因子位参考、跨 token 抵消/有限源局部溢出、次正规/真 Inf、单支持键、真实非有限及无效源、跨工作块、普通 VJP/二阶连接和真实共享/独立组 FP32/BF16 已核对。
+- [ ] 目标 Windows/CUDA、FTZ、候选比例/资源及全部历史待验按 DEFERRED_VALIDATION.md 集中执行；P0–P5 原状态保持。
+
+- `tests.observation_encoder.TestGeometryEMA.test_cross_pool_logit_vjp_stored_products`
+- `tests.observation_encoder.TestGeometryEMA.test_cross_pool_logit_vjp_real_geometry_ema`
