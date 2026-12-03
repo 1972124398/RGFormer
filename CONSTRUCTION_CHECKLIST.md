@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.248 / EC-248。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-247 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.252 / EC-252。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-251 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
 
 ## P0 · 数据与基础接口
 
@@ -767,3 +767,15 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项实�
 - [x] 真实 Geometry EMA 正常 dlogit 低位在后续融合/私有 mean 抵消时恢复；独立 Fraction 位参考、共享/独立组 FP32/CPU BF16、真实旧路径反事实、普通及非有限/无效隔离通过。
 - [x] 直接相关 CPU 34 项全部通过；调整为非连续 fixture 后新增两项再次通过；实际完整 checkpoint forward AD 回归通过。
 - [ ] 目标 CUDA、FTZ、正常抵消候选比例、默认容量、实际显存和吞吐及原累计真实学习与设备验证，见 DEFERRED_VALIDATION.md。
+
+
+### EC-252 · Geometry EMA 私有均值内部竞争的门控梯度恢复
+
+- [x] 实际生产修复：私有均值内部 token/key 抵消使正常 dlogit 低位丢失；真实共享/独立 Geometry EMA FP32/CPU BF16 点式 bias 梯度方向纠正；宽范围、存储概率、无效和非有限源隔离及独立有理数位参考通过。
+- [x] 两项新增专项与直接相关 Geometry EMA 全类及真实 checkpoint forward AD 组合36项全部通过。
+- [ ] 目标 CUDA/Windows、指数筛选及整数恢复、候选率和实际资源、真实学习与原全部待验见 DEFERRED_VALIDATION.md；P0–P5 原状态不变。
+
+- `tests.observation_encoder.TestGeometryEMA.test_gate_feature_vjp_private_mean_competition`
+- `tests.observation_encoder.TestGeometryEMA.test_gate_feature_vjp_private_mean_competition_real_geometry_ema`
+- `tests.observation_encoder.TestGeometryEMA`
+- `tests.set_supervision.TestRealSampleSupervision.test_checkpoint_forward_ad_real_sample`

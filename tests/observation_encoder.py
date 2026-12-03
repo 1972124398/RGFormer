@@ -3371,6 +3371,158 @@ class TestGeometryEMA(unittest.TestCase):
                 torch.testing.assert_close(new[:,2:],old[:,2:],
                                            rtol=0.,atol=0.,equal_nan=True)
 
+    def test_gate_feature_vjp_private_mean_competition(self):
+        """EC-252: normal dlogit low words survive private-mean-only cancellation."""
+        from fractions import Fraction
+        from rgformer.components import _complementary_gate_logit_vjp
+        from rgformer._softmax_contraction import (
+            _gate_mean_cancellation_rows, joint_cross_pool_fusion_feature_vjp,
+            repair_geometry_ema_gate_feature_vjp)
+        from tests.geometry_convolution import _rational_reference_bits
+
+        F = Fraction.from_float
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            # Transposed storage, two valid tokens, a padding token and
+            # independent group rows. All logits are zero (slope 1/4).
+            a = torch.zeros((1,9,2,3),device=device).transpose(-2,-1)
+            z, g = torch.zeros_like(a), torch.zeros_like(a)
+            x = torch.zeros((1,9,3),device=device)
+            mask = torch.ones_like(x,dtype=torch.bool)
+            mask[...,2] = False
+            scale = torch.tensor([1.,-2.,2.**-100,2.**100,1.,0.,1.,1.,1.],
+                                 device=device).reshape(1,9,1)
+            p = torch.full((1,9,2),.5,device=device)
+            q = torch.zeros_like(p)
+            q[...,1] = 1.
+            p[0,1,1] = .5 + 2.**-24  # actual stored mass, not assumed one
+            p[0,3] = torch.tensor([2.**-126,1.],device=device)
+            p[0,4] = torch.tensor([0.,1.],device=device)
+            for group in (0,3,4,5,6,7,8):
+                z[0,group,:2] = torch.tensor([1.,256.],device=device)
+                g[0,group,0] = torch.tensor([2.**-24,2.**-6],device=device)
+                g[0,group,1,1] = -2.**-6
+            # Both nonzero rounded D_i are 2560. Their competition,
+            # not a zero individual token dot, loses the real low word.
+            z[0,1,:2] = torch.tensor([[256.,1024.],[768.,512.]],device=device)
+            g[0,1,:2] = torch.tensor([[2.**-32,2.**-8],[0.,3.*2.**-7]],device=device)
+            # Finite key extrema with a range wider than FP32; dlogit
+            # is normal and the exact mean residual after scale is finite.
+            z[0,2,:2] = torch.tensor([-2.**127,2.**127],device=device)
+            g[0,2,:2] = torch.tensor([[-2.**-125,2.**-101],[0.,-2.**-101]],
+                                    device=device)
+            z[0,6,2,0],g[0,6,2,0] = 1.,1.  # active invalid source
+            z[0,7,0,0] = float("inf")       # genuinely nonfinite source
+            # A common message across all supported keys cannot have
+            # an internal Softmax competition, irrespective of dlogit.
+            z[0,8,:2,0] = z[0,8,:2,1]
+            g[0,8,0,0] = 2.**-32
+            dl = _complementary_gate_logit_vjp(x,a,z,g,mask)
+            for group, expected in ((0,[1.,-1.]),(1,[1.,3.]),
+                                    (2,[2.**24,-2.**24]),(3,[1.,-1.])):
+                torch.testing.assert_close(dl[0,group,:2],
+                    torch.tensor(expected,device=device),rtol=0.,atol=0.)
+            c = torch.full((1,9,1,3),.5,device=device)
+            messages = z.transpose(-2,-1)
+            ordinary = joint_cross_pool_fusion_feature_vjp(
+                p,q,messages,dl,g.transpose(-2,-1),c,mask,gate_scale=scale)
+            # The old EC-251 selector is otherwise intact; disable
+            # only the new internal-competition risk check.
+            with patch("rgformer._softmax_contraction._gate_mean_cancellation_rows",
+                       side_effect=lambda p,m,d,s,v,o,e:torch.zeros_like(e)):
+                legacy = repair_geometry_ema_gate_feature_vjp(
+                    ordinary,p,q,messages,dl,x,a,z,g,c,mask,scale)
+            actual = repair_geometry_ema_gate_feature_vjp(
+                ordinary,p,q,messages,dl,x,a,z,g,c,mask,scale)
+
+            for group in range(4):
+                self.assertEqual(legacy[0,group,0,1].item(),0.)
+                self.assertNotEqual(actual[0,group,0,1].item(),0.)
+                h = [sum((F(float(u))*(F(float(v))-F(float(w)))
+                          for u,v,w in zip(g[0,group,t],z[0,group,t],a[0,group,t])),
+                         Fraction())/4 for t in range(2)]
+                pp = [F(float(v)) for v in p[0,group]]
+                qq = [F(float(v)) for v in q[0,group]]
+                dots = [sum((F(float(messages[0,group,k,t]))*h[t]
+                             for t in range(2)),Fraction()) for k in range(2)]
+                mass = sum(pp)
+                moment = sum(u*v for u,v in zip(pp,dots))
+                s = F(float(scale[0,group,0]))
+                for k in range(2):
+                    for t in range(2):
+                        expected = (s*pp[k]*(mass*dots[k]-moment)/2
+                                    + s*qq[k]*h[t] + F(float(g[0,group,t,k]))/2)
+                        value = actual[0,group,k,t]
+                        if expected == 0:
+                            self.assertEqual(value.item(),0.)
+                        else:
+                            self.assertEqual(value.contiguous().view(torch.int32).item(),
+                                             _rational_reference_bits(expected))
+                self.assertTrue((actual[0,group,:,2]==0.).all())
+            self.assertEqual(actual[0,0,0,1].item(),-255.*2.**-29)
+            self.assertEqual(actual[0,2,0,1].item(),-2.**25)
+            # One-hot probability, zero scale, active invalid, genuine
+            # nonfinite and common-mode rows retain the existing path.
+            torch.testing.assert_close(actual[:,4:],legacy[:,4:],
+                                       rtol=0.,atol=0.,equal_nan=True)
+            eligible = torch.tensor([[True,True,True,True,True,False,False,False,True]],
+                                    device=device)
+            selected = _gate_mean_cancellation_rows(
+                p,messages,dl,scale.squeeze(-1),mask,ordinary,eligible)
+            self.assertEqual(selected.tolist(),[[True,True,True,True,False,False,False,False,False]])
+
+    def test_gate_feature_vjp_private_mean_competition_real_geometry_ema(self):
+        """EC-252: true private zero-softmax lane changes pointwise parameter VJP."""
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            modes = [False]+([True] if device=="cpu" or
+                             torch.cuda.is_bf16_supported() else [])
+            for shared in (False,True):
+                for amp in modes:
+                    with self.subTest(device=device,shared=shared,bf16=amp):
+                        module = self._zero_depth_ema(
+                            4,2,shared,1.,torch.zeros(2)).to(device).eval()
+                        with torch.no_grad():
+                            module.gate_bias.fill_(-128.5)
+                        mask = torch.tensor([[True,True,False],[False,False,False]],
+                                            device=device)
+                        x = torch.full((2,3,4),float("nan"),device=device)
+                        x[0,:2] = torch.tensor([1.,256.,1.,256.],device=device)
+                        x.requires_grad_()
+                        upstream = torch.zeros_like(x)
+                        sign = 1. if shared else -1.
+                        upstream[0,0] = torch.tensor(
+                            [2.**-24,2.**-6,sign*2.**-24,sign*2.**-6],device=device)
+                        upstream[0,1,1],upstream[0,1,3] = -2.**-6,-sign*2.**-6
+                        params = tuple(layer.last.bias for layer in module.pointwise)
+                        args = params+(x,module.gate_scale,module.gate_bias)
+                        # A=0, Z=[1,256] at both valid tokens, so p=[.5,.5],
+                        # q=[0,1] and each gate logit is zero. The stored
+                        # h_0=1+2**-26 rounds to 1, h_1=-1. Key zero has
+                        # no opposite-pool direct term; at token 1 it
+                        # has no direct fusion term either.
+                        with torch.autocast(device,dtype=torch.bfloat16,enabled=amp,
+                                            cache_enabled=False):
+                            y = module(x,mask,None,message_chunk=1)
+                            new = torch.autograd.grad(y,args,upstream.to(y.dtype))
+                            with patch(
+                                "rgformer._softmax_contraction._gate_mean_cancellation_rows",
+                                side_effect=lambda p,m,d,s,v,o,e:torch.zeros_like(e)):
+                                prior_y = module(x,mask,None,message_chunk=1)
+                                old = torch.autograd.grad(prior_y,args,upstream.to(prior_y.dtype))
+                        torch.testing.assert_close(y,prior_y,rtol=0.,atol=0.)
+                        self.assertTrue((y[~mask]==0.).all())
+                        for k in range(len(params)):
+                            factor = 2. if shared else (sign if k else 1.)
+                            # Two exact representable A-gradient terms
+                            # -239*2**-29 and -255*2**-29, also BF16-exact.
+                            self.assertEqual(new[k][0].item(),factor*(-494.*2.**-29))
+                            self.assertEqual(old[k][0].item(),factor*2.**-25)
+                            # Channel one passes through an intentional
+                            # BF16 feature boundary, which can round off
+                            # the tiny mean residual before the bias sum.
+                            self.assertEqual(new[k][1].item(),0. if amp else factor*2.**-20)
+                        for lhs,rhs in zip(new[-3:],old[-3:]):
+                            torch.testing.assert_close(lhs,rhs,rtol=0.,atol=0.)
+
     def test_normal_gate_feature_vjp_cancellation_real_geometry_ema(self):
         """EC-251: real shared/independent EMA branches retain normal low words."""
         for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):

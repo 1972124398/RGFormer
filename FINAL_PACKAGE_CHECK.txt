@@ -1,3 +1,30 @@
+RGFormer v4.1.252 / EC-252 · Geometry EMA 私有均值内部竞争的门控梯度恢复
+
+输入 ZIP SHA256：c8c895431f6b8991fbe7970826b1099998b649cc5ddf14b9f74b71f6de84a496
+输入 Git HEAD：6d8cac31bbf44dc42091e018e57fb6656f81bbea
+本轮实际生产修复，工程版本 v4.1.252；下次有证据生产修复 EC-253。
+
+【生产修复】
+EC-252 修复 EC-251 已明确的私有 masked mean / Softmax 内部抵消遗漏：正常 dlogit 的舍入低位可能在 token 点积或竞争 key 的中心化归约中成为唯一有效残差，即使两个直接贡献均为零，旧选择器也不会恢复。真实 Geometry EMA 双组共享/独立 FP32、CPU BF16 模块中，A 分支 key0 在第二个有效 token 的旧零 VJP 恢复为 -255*2**-29（独立组反号）；对应单组 pointwise bias 梯度由 +2**-25 改为 -494*2**-29，方向纠正，共享组为两倍。保留原前向/JVP、EC-249 门控参数 VJP、普通解析高阶图、模型结构、配置、训练公式与权重 schema。
+
+依据 DESIGN §3.3 / §8.3，原精确恢复仍计算 h_t=Σ_c g_tc(z_tc-a_tc)f_t**k、D_i=Σ_t h_t*m_it、P=Σ_j p_j、W=Σ_j p_j D_j，最终梯度 s*p_i*(P*D_i-W)/count+s*q_i*h_t+c_t*g_it。新增 `_gate_mean_cancellation_rows`：在 EC-250/251 范围及直接抵消选择之后，仅检查其余有限、存在有效活跃正常 dlogit 且 scale 非零、至少两个非零存储概率的 batch/group 行。利用恒等式 P*D_i-W=Σ_j p_j Σ_t h_t(m_it-m_jt)，以已舍入 dlogit 构造私有均值竞争尺度 |s|*p_i*P*Σ_t |dlogit_t|*range_j(m_jt)/count；range 仅取非零概率支持的 key，token 仅取有效位置。支持 key 完全共同的消息及单支持 key 不产生此竞争。分离二进制指数与尾数，有限宽差溢出时以 2*max(|lo|,|hi|) 作保守幅度，避免先行 FP32 产品溢出/下溢；以原 2**-18 风险阈值比较每支持 key 的有效有限输出最小幅度，弱 lane 选择整行。此包络仅为 detached 筛选，不参与恢复数值；选中行复用 EC-250 44/54/62/78-limb 整数银行、两次 token 扫描、128 token / 1024 key-token lane / 65536 通道乘积分块、带 sticky 余数长除法与一次 RN-even FP32 舍入。保持真实非有限存储源、活跃无效 token、零 scale 和其他原路径语义。筛选额外 gather/屏蔽极值归约按最多32行且以262144特征元素为目标分块（单行超出时仍处理完整行）；不构造新的持久缓存，不引入设备 FP64。包络是风险启发式而非严格全域误差界：可能保守多选，不保证任意正常范围抵消或极端高阶 AD，不恢复已舍入的上游、BF16/FTZ、跨 micro-batch 或优化器误差，亦不保证下游 BF16 bias 归约恢复所有低位。实际额外筛选成本、行候选率、同步、默认容量与长序列资源待目标设备实测，不宣称加速。
+
+【实际功能证据】
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，OMP/MKL/OpenBLAS=2，无 CUDA。直接运行未改输入工程真实双组模块，独立/共享及 FP32/CPU BF16 均复现 key0 点式 bias 梯度方向错误（独立组 +2**-25，共享组 +2**-24）；生产修复后同输入分别为 -494*2**-29、-988*2**-29。新增两项专项同批通过（1.039s，退出0）；Geometry EMA 全类35项加真实两板三步 checkpoint forward AD 1项同批36项全部通过（14.732s，退出0，0失败/错误/跳过）。新增测试覆盖独立 Fraction/RN-even 位参考、token 抵消与非零 D_i 间竞争、宽于 FP32 的 key 差、微小概率与宽 scale、非单位存储概率质量、正负 scale、零 scale、非连续布局、单支持 key / 共同消息、无效/非有限隔离、旧 EC-251 选择器反事实、共享/独立真实 FP32/BF16 模块、前向和 gate 参数梯度不变；组合回归包含原普通高阶 AD 与真实 checkpoint 前向 AD。真实 FP32 修复也恢复 key1 bias 的 2**-20，CPU BF16 下该低位仍被正常的下游特征舍入抹去，不把它视为本轮已恢复。未重跑全量 test_core、CLI、训练引擎及非 EMA 完整 Observation/SpatialAttention/Hierarchy。宿主无关 spreadsheet runtime warmup 和 Torch JIT 弃用警告未影响实际功能测试退出码。
+
+【集中待验】
+目标 Windows/Python3.11/CUDA FP32/BF16、FTZ/次正规、设备 frexp/ldexp 与指数筛选、44/54/62/78-limb 整数进位和长除法、私有 mean 风险包络的保守候选率与 common-mode 隔离、筛选分块/临时张量、设备同步、两次 token 扫描及 A/Z 重扫成本、默认容量及长序列显存/吞吐、真实工业数据库学习与正常 EOS、真实 TensorBoard、第三方 PLY、完整 P5、未重跑全量 test_core/CLI/训练引擎/Observation/SpatialAttention/Hierarchy 集中待验。EC-01 至 EC-251 原有效待验和 P0–P5 状态全部保留；CPU 功能证据不替代目标设备、真实数据或学习质量验收。
+
+- `tests.observation_encoder.TestGeometryEMA.test_gate_feature_vjp_private_mean_competition`
+- `tests.observation_encoder.TestGeometryEMA.test_gate_feature_vjp_private_mean_competition_real_geometry_ema`
+- `tests.observation_encoder.TestGeometryEMA`
+- `tests.set_supervision.TestRealSampleSupervision.test_checkpoint_forward_ad_real_sample`
+
+【交付】
+保留输入完整可达 Git 历史、正式源码、设计、配置、样例及测试；新增 EC-252 施工提交及更新 SHA256 清单。无训练权重或真实工业数据，无远端推送。
+
+================ 输入 v4.1.251 的历史交付证据（非本版重跑） ================
+
 RGFormer v4.1.251 / EC-251 · Geometry EMA 正常范围门控梯度的后续抵消恢复
 
 输入 ZIP SHA256：f5500a330038cfac09f753f36d14fe65e888f259e648ef418a8e66f2e81859c3

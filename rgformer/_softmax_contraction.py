@@ -1048,6 +1048,75 @@ def _gate_feature_row_values(result, p, other_p, messages, logits,
             result[b, group, k:end, t] = value.reshape(nk, n)
 
 
+def _gate_mean_cancellation_rows(p, messages, dl, scale, valid, out, eligible):
+    """Select weak feature lanes against the private mean's own competition.
+
+    For the stored (rounded) local VJP d, the mean contribution is
+        s*p_i/count * sum_j p_j * sum_t d_t*(m_it-m_jt).
+    Its cancellation scale is bounded, before FP32 screening roundoff, by
+        |s|*p_i*P/count * sum_t |d_t|*range_j(m_jt).
+    Use only probability-supported keys and valid tokens. A common
+    message across supported keys, or a single supported key, contributes
+    no competition. The bound sees token and key cancellation even when
+    both direct contributions vanish. It selects rows, not gradient
+    values: reconstruction still uses the original unrounded gate factors.
+
+    Separate binary exponents from mantissas so a finite but wide range,
+    scale or tiny probability does not turn the selector into Inf or zero.
+    The rounded envelope is a risk heuristic, not a certified error bound.
+    """
+    supported = _stored_fp32_nonzero(p)
+    rows = (eligible & (supported.sum(-1) > 1)).nonzero(as_tuple=False)
+    selected = torch.zeros_like(eligible)
+    # Bound additional gathered feature workspace by a small row block
+    # (at least one complete row, irrespective of the configured capacity).
+    block = max(1, min(32, 262144 // max(1, messages.shape[-2]*messages.shape[-1])))
+    for start in range(0, rows.shape[0], block):
+        b, group = rows[start:start+block].unbind(-1)
+        prob = p[b, group]
+        keys = supported[b, group]
+        mask = valid[b, group]
+        m = messages[b, group]
+        lo = m.masked_fill(~keys.unsqueeze(-1), float("inf")).amin(-2)
+        hi = m.masked_fill(~keys.unsqueeze(-1), -float("inf")).amax(-2)
+        del m
+        spread = hi - lo
+        wide = torch.isinf(spread)
+        # For an overflowing finite range, twice max(|lo|,|hi|) is a
+        # conservative substitute, represented by one extra binary bit.
+        spread = torch.where(wide, torch.maximum(lo.abs(), hi.abs()), spread)
+        wm, we = torch.frexp(spread)
+        dm, de = torch.frexp(dl[b, group].abs())
+        active = (mask & _stored_fp32_nonzero(spread)
+                  & _stored_fp32_nonzero(dl[b, group]))
+        exponent = we + de + wide.to(we.dtype)
+        top = exponent.masked_fill(~active, -1024).amax(-1, keepdim=True)
+        shift = (exponent - top).masked_fill(~active, 0)
+        products = torch.ldexp(wm * dm, shift).masked_fill(~active, 0.)
+        count = mask.sum(-1).clamp_min(1).float()
+        average = products.sum(-1) / count
+
+        sm, se = torch.frexp(scale[b, group].abs())
+        pm, pe = torch.frexp(prob)
+        # Keep the full probability mass, including its stored rounding;
+        # do not assume that the stored softmax probabilities sum to one.
+        mass = prob.sum(-1)
+        ref_m, ref_e = torch.frexp(
+            (average * sm * mass * _SOFTMAX_MESSAGE_DIRECTION_RISK).unsqueeze(-1) * pm)
+        ref_e = ref_e + top + se.unsqueeze(-1) + pe
+        # One weak token is sufficient: the mean term affects every valid
+        # token in its key, and the same h_t enters all competing keys.
+        values = out[b, group].abs()
+        minimum = values.masked_fill(
+            ~mask.unsqueeze(-2) | ~torch.isfinite(values), float("inf")).amin(-1)
+        vm, ve = torch.frexp(minimum)
+        weak = (keys & (ref_m > 0.) & torch.isfinite(minimum)
+                & (~_stored_fp32_nonzero(minimum) | (ve < ref_e)
+                   | ((ve == ref_e) & (vm <= ref_m))))
+        selected[b, group] = weak.any(-1)
+    return selected
+
+
 def repair_geometry_ema_gate_feature_vjp(ordinary, p, other_p, messages,
                                          dl, logits, a, z, upstream,
                                          coefficient, valid, gate_scale):
@@ -1058,8 +1127,10 @@ def repair_geometry_ema_gate_feature_vjp(ordinary, p, other_p, messages,
     the completed feature gradient nearly cancels a nonzero direct
     fusion or opposite-pool message contribution. Even an accurately
     rounded *normal* dlogit may have discarded a residual that survives
-    that subsequent cancellation. A lost token contribution can affect
-    every valid lane via the masked mean and channel softmax.
+    that subsequent cancellation. EC-252 also checks the private mean's
+    internal token/key competition, including lanes with both direct
+    terms zero. A lost token contribution can affect every valid lane
+    via the masked mean and channel softmax.
 
     Keep the live EC-248 graph for ordinary and higher-order AD. The
     cancellation test is a risk selector, not a full-domain error bound.
@@ -1100,14 +1171,19 @@ def repair_geometry_ema_gate_feature_vjp(ordinary, p, other_p, messages,
                     & _stored_fp32_nonzero(peak)
                     & (out.abs() <= peak * _SOFTMAX_MESSAGE_DIRECTION_RISK))
             cancellation = weak.any(dim=(-2, -1))
-        if not risk.any() and not cancellation.any():
+        if not risk.any() and not normal.any():
             return ordinary
         support = _stored_fp32_nonzero(gg) & (
             _stored_fp32_nonzero(aa) | _stored_fp32_nonzero(zz))
         active = (support & (aa.view(torch.int32) != zz.view(torch.int32))).any(-1)
+        normal_active = (normal & active).any(-1)
         candidates = ((risk & active).any(-1)
-                      | (cancellation & (normal & active).any(-1)))
-        if not candidates.any():
+                      | (cancellation & normal_active))
+        # EC-252: a weak lane may have neither direct contribution.
+        # Check remaining normal rows against the private mean's own
+        # competition, not against its already cancelled value.
+        mean_eligible = normal_active & ~candidates
+        if not (candidates | mean_eligible).any():
             return ordinary
         finite = (torch.isfinite(pp).all(-1) & torch.isfinite(qq).all(-1)
                   & torch.isfinite(mm).all(dim=(-2, -1))
@@ -1118,6 +1194,9 @@ def repair_geometry_ema_gate_feature_vjp(ordinary, p, other_p, messages,
                   & torch.isfinite(cf).all(dim=(-2, -1))
                   & torch.isfinite(scale)
                   & ~(~valid & (support.any(-1) | _stored_fp32_nonzero(d))).any(-1))
+        candidates |= _gate_mean_cancellation_rows(
+            pp, mm, d, scale, valid, out, mean_eligible & finite
+            & torch.isfinite(d).all(-1))
         rows = (candidates & finite).nonzero(as_tuple=False)
         if not rows.numel():
             return ordinary
