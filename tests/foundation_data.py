@@ -1131,6 +1131,93 @@ class TestSampling(unittest.TestCase):
                 fallback.assert_called_once()
                 self.assertTrue(torch.equal(actual, expected))
 
+    def test_cpu_bounded_packed_order_complete_keys_and_stability(self):
+        # Force multiple blocks and a short tail. Use storage-offset,
+        # strided coordinate/rank views, signed zero and repeated complete
+        # keys spanning blocks. The reference is independent of packing.
+        block, n = 7, 37
+        base = torch.tensor([
+            [-1., 2., 3.], [-1., 2., 2.], [-1., -2., 3.],
+            [1., -2., 3.], [1., 2., 3.], [-0., 0., -0.],
+            [0., -0., 0.], [torch.finfo(torch.float32).tiny, 0., 0.],
+            [-torch.finfo(torch.float32).max, 0., 0.],
+            [0., 0., torch.finfo(torch.float32).max],
+        ])
+        xyz_bank = torch.empty((n + 2, 6))
+        xyz = xyz_bank[1:n + 1, ::2]
+        xyz.copy_(base[torch.arange(n) % len(base)])
+        xyz[block] = xyz[0]
+        xyz[-1] = xyz[0]
+        xyz[block + 1] = xyz[5]
+        xyz[-2] = xyz[6]
+        original_bits = xyz.view(torch.int32).clone()
+        encode = data._ordered_fp32_word
+        for values in ([0, 2**31, 2**32 - 1],
+                       [0, 2**32, 2**55, 2**55 + 1, 2**63 - 1]):
+            with self.subTest(wide=max(values) > 2**32 - 1):
+                rank_bank = torch.empty((n + 2, 2), dtype=torch.int64)
+                rank = rank_bank[1:n + 1, 0]
+                rank.copy_(torch.tensor(values)[torch.arange(n) % len(values)])
+                rank[block] = rank[0]
+                rank[-1] = rank[0]
+                rank[block + 1] = rank[5]
+                rank[-2] = rank[5]
+                original_rank = rank.clone()
+                expected = sorted(range(n), key=lambda i:
+                                  (int(rank[i]), tuple(xyz[i].tolist()), i))
+                sizes = []
+
+                def encode_block(column):
+                    sizes.append(len(column))
+                    return encode(column)
+
+                with patch.object(data, "_CPU_PACKED_ORDER_MIN_POINTS", 1), \
+                     patch.object(data, "_CPU_PACKED_ORDER_BLOCK_POINTS", block), \
+                     patch.object(data, "_ordered_fp32_word", side_effect=encode_block), \
+                     patch.object(data, "_stable_xyz_order", side_effect=AssertionError(
+                         "normal packed keys should not require fallback")):
+                    actual = data._stable_ranked_point_order(xyz, rank)
+                self.assertEqual(actual.tolist(), expected)
+                self.assertEqual(actual.dtype, torch.int64)
+                self.assertEqual(sizes, [block] * (3 * (n // block)) +
+                                 [n % block] * 3)
+                self.assertTrue(torch.equal(xyz.view(torch.int32), original_bits))
+                self.assertTrue(torch.equal(rank, original_rank))
+
+    def test_cpu_bounded_packed_order_late_subnormal_rejects_all_keys(self):
+        # All earlier blocks are valid. A final-block subnormal of either
+        # sign on any axis must reject the *whole* packed sort before it
+        # can publish a permutation; numeric Torch fallback owns the
+        # original comparison, including the current denormal policy.
+        n, block = 19, 6
+        g = torch.Generator().manual_seed(28901)
+        xyz = torch.rand((n, 3), generator=g) - .5
+        xyz[1] = xyz[0]
+        xyz[2] = torch.tensor([0., -0., 0.])
+        xyz[3] = torch.tensor([-0., 0., -0.])
+        for wide in (False, True):
+            rank = torch.arange(n, dtype=torch.long) % 4
+            if wide:
+                rank += 2**55
+            for axis in range(3):
+                for bits in (1, -2147483647):
+                    with self.subTest(wide=wide, axis=axis, bits=bits):
+                        tiny = xyz.clone()
+                        tiny.view(torch.int32)[-1, axis] = bits
+                        before = tiny.view(torch.int32).clone()
+                        with patch.object(data, "_CPU_PACKED_ORDER_MIN_POINTS", n+1):
+                            expected = data._stable_ranked_point_order(tiny, rank)
+                        with patch.object(data, "_CPU_PACKED_ORDER_MIN_POINTS", 1), \
+                             patch.object(data, "_CPU_PACKED_ORDER_BLOCK_POINTS", block), \
+                             patch.object(data.np, "lexsort", side_effect=AssertionError(
+                                 "partial packed keys must not reach lexsort")), \
+                             patch.object(data, "_stable_xyz_order",
+                                          wraps=data._stable_xyz_order) as fallback:
+                            actual = data._stable_ranked_point_order(tiny, rank)
+                        fallback.assert_called_once()
+                        self.assertTrue(torch.equal(actual, expected))
+                        self.assertTrue(torch.equal(tiny.view(torch.int32), before))
+
     def test_cpu_packed_wide_rank_sampling_default_capacity(self):
         # Wide-rank clusters below the actual default output capacity.
         # Random fill is over the complete stable point population;

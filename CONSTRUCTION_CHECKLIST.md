@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.288 / EC-288。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-287 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.289 / EC-289。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-288 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
 
 ## P0 · 数据与基础接口
 
@@ -1124,4 +1124,16 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项实�
 
 - `tests.foundation_data.TestSampling.test_cpu_bounded_rank_build_global_box_and_int64_endpoints`
 - `tests.foundation_data.TestSampling.test_cpu_bounded_rank_build_sampling_default_capacity`
+- `python -m unittest -q tests.foundation_data.TestSampling`
+
+## EC-289 · 大规模 CPU 空间均衡采样的有界无损排序键构建
+
+- [x] 生产窄/宽无损排序键有界分块构建，原全局稳定顺序、次正规数整体拒绝、源身份及随机语义保持。
+- [x] 新增2项专项，完整采样类61项 CPU 功能测试通过；2000017点窄/宽排序排列及600017点默认容量生产采样旧新字节完全一致。
+- [ ] 目标 Windows/Python3.11/NumPy、FTZ/DAZ、真实大扫描与完整/紧凑排序成本、回退成本、峰值 RSS、多 worker 供数及 P5 集中待验。
+
+- `tests.foundation_data.TestSampling.test_cpu_bounded_packed_order_complete_keys_and_stability`
+- `tests.foundation_data.TestSampling.test_cpu_bounded_packed_order_late_subnormal_rejects_all_keys`
+- `tests.foundation_data.TestSampling.test_cpu_packed_large_scan_default_policy`
+- `tests.foundation_data.TestSampling.test_cpu_packed_wide_rank_sampling_default_capacity`
 - `python -m unittest -q tests.foundation_data.TestSampling`

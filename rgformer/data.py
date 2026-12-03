@@ -363,6 +363,7 @@ def _stable_xyz_order(xyz):
 # one uint64 and Z in a uint32. Small anchors, CUDA, unencodable grid
 # boxes and subnormal coordinates keep the established stable sorts.
 _CPU_PACKED_ORDER_MIN_POINTS = 262144
+_CPU_PACKED_ORDER_BLOCK_POINTS = 65536
 _UINT32_MAX = (1 << 32) - 1
 
 
@@ -400,50 +401,65 @@ def _cpu_packed_point_order(xyz, rank):
     complete keys. No rank or coordinate bits are discarded. Input
     rows remain in source order within each rank, including duplicate
     measurements and both signs of numeric zero.
+
+    Build the final keys in source order, but encode each coordinate
+    in bounded blocks. No scan-sized intermediate FP32 bit word,
+    magnitude, sign mask or widening conversion is necessary. A
+    subnormal in *any* block rejects the whole packed ordering before
+    lexsort; partial keys are never used for selection.
     """
     if xyz.dtype != torch.float32:
         return None
     ranks = rank.numpy()
     wide = int(ranks.max()) > _UINT32_MAX
     coords = xyz.detach().numpy()
-    x_word = _ordered_fp32_word(coords[:, 0])
-    if x_word is None:
-        return None
+    n = xyz.shape[0]
+    # Narrow: high=(rank,X), low=(Y,Z).
+    # Wide: high=(X,Y), low=Z, with the existing rank bank primary.
+    high = np.empty(n, dtype=np.uint64)
+    low = np.empty(n, dtype=np.uint32 if wide else np.uint64)
+    block = _CPU_PACKED_ORDER_BLOCK_POINTS
+    for lo in range(0, n, block):
+        hi = min(lo + block, n)
+        h = high[lo:hi]
+        l = low[lo:hi]
+        rows = coords[lo:hi]
 
-    if wide:
-        # Reuse the original rank bank (no float conversion or narrower
-        # cast). Adjacent ranks beyond 2**53 still compare exactly.
-        xy = x_word.astype(np.uint64)
-        del x_word
-        xy <<= np.uint64(32)
-        y_word = _ordered_fp32_word(coords[:, 1])
-        if y_word is None:
+        word = _ordered_fp32_word(rows[:, 0])
+        if word is None:
             return None
-        xy |= y_word
-        del y_word
-        z_word = _ordered_fp32_word(coords[:, 2])
-        if z_word is None:
+        if wide:
+            h[:] = word
+            h <<= np.uint64(32)
+        else:
+            h[:] = ranks[lo:hi]
+            h <<= np.uint64(32)
+            h |= word
+        del word
+
+        word = _ordered_fp32_word(rows[:, 1])
+        if word is None:
             return None
-        return torch.from_numpy(np.lexsort((z_word, xy, ranks)).astype(
-            np.int64, copy=False))
+        if wide:
+            h |= word
+        else:
+            l[:] = word
+            l <<= np.uint64(32)
+        del word
 
-    high = ranks.astype(np.uint64)
-    high <<= np.uint64(32)
-    high |= x_word
-    del x_word
+        word = _ordered_fp32_word(rows[:, 2])
+        if word is None:
+            return None
+        if wide:
+            l[:] = word
+        else:
+            l |= word
+        del word
 
-    y_word = _ordered_fp32_word(coords[:, 1])
-    if y_word is None:
-        return None
-    low = y_word.astype(np.uint64)
-    del y_word
-    low <<= np.uint64(32)
-    z_word = _ordered_fp32_word(coords[:, 2])
-    if z_word is None:
-        return None
-    low |= z_word
-    del z_word
-    return torch.from_numpy(np.lexsort((low, high)).astype(np.int64, copy=False))
+    # Use one global stable ordering, never an independent block sort.
+    # Wide ranks remain int64, including adjacent values beyond 2**53.
+    keys = (low, high, ranks) if wide else (low, high)
+    return torch.from_numpy(np.lexsort(keys).astype(np.int64, copy=False))
 
 
 def _stable_ranked_point_order(xyz, rank):

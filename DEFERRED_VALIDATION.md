@@ -1,12 +1,12 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.288 / EC-288。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.289 / EC-289。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-输入 v4.1.243 曾完整执行 CPU `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；历史证据见 FINAL_PACKAGE_CHECK.txt。本版实际执行完整采样类59项 CPU 回归；未重跑完整数据模块、`test_core` 全量及真实整网 CLI，不将历史 v4.1.243 全量证据或 EC-283 的68项数据模块证据视为 v4.1.288 重跑。目标设备、真实数据、资源及下方待验要求不据此取消。
+输入 v4.1.243 曾完整执行 CPU `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；历史证据见 FINAL_PACKAGE_CHECK.txt。本版实际执行完整采样类61项 CPU 回归；未重跑完整数据模块、`test_core` 全量及真实整网 CLI，不将历史 v4.1.243 全量证据或 EC-283 的68项数据模块证据视为 v4.1.289 重跑。目标设备、真实数据、资源及下方待验要求不据此取消。
 
-最近一次生产优化 EC-288 为大规模 CPU 空间均衡采样的有界整数 rank 构建。完整采样类59项 CPU 功能测试通过；目标设备、真实数据、完整数据模块及跨模块全量回归仍保持待验。
+最近一次生产优化 EC-289 为大规模 CPU 空间均衡采样的有界无损排序键构建。完整采样类61项 CPU 功能测试通过；目标设备、真实数据、完整数据模块及跨模块全量回归仍保持待验。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -2503,3 +2503,23 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu（CUDA 不可用），Geometry EMA �
 - `python -m unittest -v test_core`
 
 目标设备集中复查块长/线程、边界/回退、实际 RSS 与真实供数；无需逐轮分散验证。
+
+## EC-289 · 大规模 CPU 空间均衡采样的有界无损排序键构建
+
+**本轮生产优化：大规模 CPU 空间均衡采样的有界无损排序键构建。** 依据 DESIGN §2.3、§8.2，接续 EC-270、EC-285 与 EC-288。原 `_cpu_packed_point_order` 虽已使用无损双字/三键排序，但每轴仍按 N 条记录构造 FP32 位编码、中间幅值、符号掩码及转换结果。EC-289 在原262144条生产启用门槛内预分配最终键银行，按65536条记录分块调用原 `_ordered_fp32_word`，逐轴将精确位键直接写入最终 uint64/uint32 切片，末块仅处理实际长度。窄 rank 保留 `(rank,X),(Y,Z)` 双 uint64，宽 rank 保留原 int64 主键、uint64 `(X,Y)` 与 uint32 `Z`；不量化、不截断、不改变全局排序范围。所有块完成后仅执行一次原稳定 `np.lexsort`；任意块任意轴遇存储次正规数立即放弃完整打包结果，回原 Torch 稳定排序，从不发布局部排列。保留原 signed-zero 数值相等、重复记录源序、近候选、随机补点、局部 RNG、mask/padding、CUDA、正式结构/默认容量/配置/训练公式/数据及权重契约、依赖。
+
+**实测：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5，无 CUDA，OMP/MKL/OpenBLAS=2。从输入 Git 提取真实旧 `_cpu_packed_point_order`，对同一组2000017点人工归一化点云，分辨率32/8192的实际网格 rank 分别为窄/宽键。旧新完整排序排列 SHA256 分别在各场景完全一致：`f26e7b0399c6b1f13633ecdc4ee1b3e9a66f3a3b6f0a991797db5953aa8512fe`、`54737777e117365e00bd50edd5cda05579be0a5c4f037ecd7cf422ca5211c34f`。在原 lexsort 调用入口用 tracemalloc 记录此前新增分配的峰值（含少量 Python 测量开销，不含原 XYZ/rank、lexsort 内部工作区、进程其他内存），窄键旧/新 44021737/32476393 bytes，宽键 28017035/24476293 bytes；分别减少约26.2%及12.6%。一次预热后同进程交替三次无追踪排序计时中位0.560971s/0.538141s、0.799645s/0.731512s。另两组600017点、默认容量8192的人工欠容量扫描（分辨率32/8192，1728/1601个占用格）真实生产采样均完整调用旧/新排序，indices/points/mask 的拼接字节 SHA256 分别一致为`900821f4b898b2bd8b7a93fc3502060166e717ee8af117802e1c4f0d82f3225b`、`31fc452a18f36ce23a42dd162a01e8a651022df91f42c2a8d9aafb2269d3a66d`，全局 Torch RNG 未变化。新增2项功能测试覆盖窄/宽键、非连续存储偏移、跨块相同键、正负零、正常 FP32 指数端点、int64 端点、末块、任意轴正负次正规数的整体拒绝及原数值回退；两项和两个既有默认容量专项全部通过。完整 `python -m unittest -q tests.foundation_data.TestSampling` 实际61项、7.304s，0失败/错误/跳过，退出0。宿主无关 spreadsheet runtime warmup 警告不影响测试退出0。
+
+**剩余边界：** 本轮自主选择65536条编码块长，沿用原262144条生产启用门槛；它们不是点数/网格/模型容量限制。最终窄键16N bytes、宽键12N bytes（原 rank 单独保留）和全局排序排列/lexsort 内部工作区仍为全长；只有额外坐标位编码工作区有界。新实现预分配最终键银行，晚发次正规数可能已填充此前的键块；拒绝时不执行 lexsort，临时键退出函数释放，但不能保证次正规回退前的实际峰值或耗时优于旧版。人工短计时及 tracemalloc 不等价于真实点云吞吐或峰值 RSS。目标 Windows/Python3.11/PyTorch/NumPy、FTZ/DAZ、不同布局、真实大扫描完整及紧凑入选排序、回退成本、实际峰值 RSS、多 worker 冷热缓存、端到端供数及 P5 集中待验。本轮未重跑完整 `tests.foundation_data`、`test_core`、真实整网 CLI/训练、CUDA/BF16、TensorBoard、第三方 PLY 或真实数据库学习；EC-01 至 EC-288 全部有效待验继续保留。
+
+统一专项入口：
+
+- `tests.foundation_data.TestSampling.test_cpu_bounded_packed_order_complete_keys_and_stability`
+- `tests.foundation_data.TestSampling.test_cpu_bounded_packed_order_late_subnormal_rejects_all_keys`
+- `tests.foundation_data.TestSampling.test_cpu_packed_large_scan_default_policy`
+- `tests.foundation_data.TestSampling.test_cpu_packed_wide_rank_sampling_default_capacity`
+- `python -m unittest -q tests.foundation_data.TestSampling`
+- `python -m unittest -v tests.foundation_data`
+- `python -m unittest -v test_core`
+
+目标设备集中复查分块编码、末块/次正规数整体回退、窄与宽 rank、真实完整及紧凑排序成本、RSS 与供数。无需逐轮分散验证。
