@@ -1049,11 +1049,14 @@ def _cpu_expand_selected_runs(rank_order, first, lengths, total):
 _CPU_SPARSE_SELECTED_SCAN_MIN_POINTS = 262144
 
 
-def _cpu_sparse_rank_run_selection(rank, rank_order, capacity, seed):
-    """Count exact occupied ranks and locate only the needed complete runs.
+def _cpu_sorted_run_selection(keys, order, capacity, seed):
+    """Count occupied grids and locate only the needed complete sorted runs.
 
-    `rank_order` is the stable permutation of the nonnegative int64 rank
-    bank. Every new rank starts a run at its first sorted position. Each
+    `keys` is either an exact int64 rank bank or the original [N,3] signed
+    int64 grid bank when no lossless rank is available. `order` groups equal
+    keys in lexicographic order; within-group ordering belongs to its caller
+    (stable rank discovery or complete stable XYZ sorting).
+    Every new key starts a run at its first sorted position. Each
     block owns the potential boundaries in [lo, hi), including comparison
     with the predecessor at lo-1. The first run always starts at zero.
 
@@ -1064,9 +1067,9 @@ def _cpu_sparse_rank_run_selection(rank, rank_order, capacity, seed):
     allocate a full occupied-grid offset bank. Neither rank values nor
     physical point coordinates are rounded, and no run is truncated.
     """
-    ranks = rank.numpy()
-    order = rank_order.numpy()
-    n = order.size
+    key_bank = keys.numpy()
+    permutation = order.numpy()
+    n = permutation.size
     block = _CPU_REPRESENTATIVE_BLOCK_POINTS
     counts = np.empty((n - 1 + block - 1) // block, dtype=np.int64)
     small = np.empty(capacity, dtype=np.int64)
@@ -1074,8 +1077,16 @@ def _cpu_sparse_rank_run_selection(rank, rank_order, capacity, seed):
     group_count = 1
 
     def changes(lo, hi):
-        keys = ranks[order[lo - 1:hi]]
-        return keys[1:] != keys[:-1]
+        ordered = key_bank[permutation[lo - 1:hi]]
+        if key_bank.ndim == 1:
+            return ordered[1:] != ordered[:-1]
+        # Compare integer components directly. In particular, subtracting
+        # signed keys, converting to FP64, or packing a wide box can lose
+        # boundaries at the int64 endpoints. Scratch spans just this block.
+        changed = ordered[1:, 0] != ordered[:-1, 0]
+        changed |= ordered[1:, 1] != ordered[:-1, 1]
+        changed |= ordered[1:, 2] != ordered[:-1, 2]
+        return changed
 
     for bi, lo in enumerate(range(1, n, block)):
         hi = min(lo + block, n)
@@ -1103,9 +1114,9 @@ def _cpu_sparse_rank_run_selection(rank, rank_order, capacity, seed):
         lengths = np.diff(first, append=n)
         return group_count, torch.from_numpy(first), torch.from_numpy(lengths)
 
-    g = torch.Generator(device=rank.device).manual_seed(seed)
+    g = torch.Generator(device=keys.device).manual_seed(seed)
     selected = torch.randperm(group_count, generator=g,
-                              device=rank.device)[:capacity].sort().values
+                              device=keys.device)[:capacity].sort().values
     if group_count == n:
         # All runs are singleton, so the occupied ordinal is the sorted
         # position itself. There is no boundary bank or replay at all.
@@ -1144,6 +1155,17 @@ def _cpu_sparse_rank_run_selection(rank, rank_order, capacity, seed):
     first = resolved[inverse[:capacity]]
     lengths = resolved[inverse[capacity:]] - first
     return group_count, torch.from_numpy(first), torch.from_numpy(lengths)
+
+
+def _cpu_sparse_rank_run_selection(rank, rank_order, capacity, seed):
+    """Stable-rank discovery uses the same exact complete-run selector."""
+    return _cpu_sorted_run_selection(rank, rank_order, capacity, seed)
+
+
+# Complete XYZ-sort fallback still needs only the requested run boundaries
+# when its output is small relative to a large scan. Keep ordinary CPU and
+# CUDA paths unchanged, including the existing representative block policy.
+_CPU_SORTED_RUN_SELECTION_MIN_POINTS = 262144
 
 
 def _cpu_select_sparse_over_capacity(xyz, grid, rank, capacity, grid_resolution, seed):
@@ -1556,23 +1578,43 @@ def spatial_sample(points: torch.Tensor, capacity: int, grid_resolution: int,
                 else:
                     bounded_cpu = (device.type == "cpu" and
                                    n >= _CPU_REPRESENTATIVE_MIN_POINTS)
+                    bounded_runs = (bounded_cpu and
+                                    n >= _CPU_SORTED_RUN_SELECTION_MIN_POINTS and
+                                    capacity <= n // 4)
                     if bounded_cpu:
-                        offsets = _cpu_sorted_grid_offsets(grid, order, packed_rank)
                         sg = None
+                        if bounded_runs:
+                            # The full XYZ sort is already complete. Reuse
+                            # exact boundary discovery even when the earlier
+                            # dense/sparse admission rejected, or the box
+                            # cannot be encoded in a single int64 rank.
+                            keys = packed_rank if packed_rank is not None else grid
+                            group_count, first, lengths = _cpu_sorted_run_selection(
+                                keys, order, capacity, seed)
+                            del keys  # Do not retain grid/rank during random fill.
+                        else:
+                            offsets = _cpu_sorted_grid_offsets(grid, order, packed_rank)
                     else:
                         sg = grid[order]
                         starts = torch.ones(n, dtype=torch.bool, device=device)
                         starts[1:] = (sg[1:] != sg[:-1]).any(dim=-1)
                         offsets = starts.nonzero(as_tuple=True)[0]
-                    group_count = offsets.numel()
-                    g = torch.Generator(device=device).manual_seed(seed)
+                    if not bounded_runs:
+                        group_count = offsets.numel()
+                    # A bounded over-capacity selection has already drawn
+                    # from its private generator. Under capacity it drew
+                    # nothing, so the original complement draw starts at
+                    # the original seed exactly as before.
+                    g = (torch.Generator(device=device).manual_seed(seed)
+                         if not bounded_runs or group_count < capacity else None)
                     if group_count == n:
                         # Each occupied grid contains exactly one real record.
                         # Its representative is already known, irrespective
                         # of distance. Here n > capacity, so draw the same
                         # grid ordinals as the general over-capacity branch.
-                        take = torch.randperm(group_count, generator=g,
-                                              device=device)[:capacity]
+                        take = (first if bounded_runs else
+                                torch.randperm(group_count, generator=g,
+                                               device=device)[:capacity])
                     else:
                         if group_count > capacity:
                             # Representative choice is local to a grid. The
@@ -1580,14 +1622,17 @@ def spatial_sample(points: torch.Tensor, capacity: int, grid_resolution: int,
                             # sorted occupied-grid count, not their points
                             # or distances. Thus choose grids before spending
                             # geometry work on their representatives.
-                            selected = torch.randperm(group_count, generator=g,
-                                                      device=device)[:capacity].sort().values
-                            # Occupied-grid runs are contiguous in the stable
-                            # order. Expand only selected runs; do not allocate
-                            # a group-id/remap array for all n input points.
-                            ends = torch.cat((offsets[1:], offsets.new_tensor([n])))
-                            first = offsets[selected]
-                            lengths = ends[selected] - first
+                            if not bounded_runs:
+                                selected = torch.randperm(group_count, generator=g,
+                                                          device=device)[:capacity].sort().values
+                                # Occupied-grid runs are contiguous in the stable
+                                # order. Expand only selected runs; do not allocate
+                                # a group-id/remap array for all n input points.
+                                ends = torch.cat((offsets[1:], offsets.new_tensor([n])))
+                                first = offsets[selected]
+                                lengths = ends[selected] - first
+                            # Both discovery routes now supply complete runs
+                            # in the same full stable XYZ permutation.
                             cpu_total = int(lengths.sum()) if device.type == "cpu" else None
                             if cpu_total == capacity:
                                 # Preserve the singleton shortcut at any CPU capacity.
@@ -1617,10 +1662,12 @@ def spatial_sample(points: torch.Tensor, capacity: int, grid_resolution: int,
                             # Under capacity every representative is needed
                             # to define the unchanged random-fill population.
                             if bounded_cpu:
-                                ends = torch.cat((offsets[1:], offsets.new_tensor([n])))
+                                if not bounded_runs:
+                                    first = offsets
+                                    ends = torch.cat((offsets[1:], offsets.new_tensor([n])))
+                                    lengths = ends - offsets
                                 representatives = _cpu_grid_run_representatives(
-                                    xyz, grid, order, offsets, ends - offsets,
-                                    grid_resolution)
+                                    xyz, grid, order, first, lengths, grid_resolution)
                             else:
                                 groups = starts.long().cumsum(0) - 1
                                 sx = xyz[order]

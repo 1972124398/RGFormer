@@ -1914,7 +1914,8 @@ class TestSampling(unittest.TestCase):
                 self.assertGreater(int(rank.max()), 2**32)
                 self.assertEqual(torch.unique(rank).numel(), count)
                 before = torch.get_rng_state().clone()
-                with patch.object(data, "_CPU_SPARSE_OCCUPANCY_MIN_POINTS", 10**9):
+                with patch.object(data, "_CPU_SPARSE_OCCUPANCY_MIN_POINTS", 10**9), \
+                     patch.object(data, "_CPU_SORTED_RUN_SELECTION_MIN_POINTS", 10**9):
                     expected = data.spatial_sample(cloud, cap, res, seed, mask)
                 with patch.object(data, "_cpu_sorted_grid_offsets",
                                   side_effect=AssertionError("full offset bank")), \
@@ -1935,6 +1936,161 @@ class TestSampling(unittest.TestCase):
                 self.assertTrue(torch.equal(actual.points.view(torch.int32),
                                             cloud[actual.indices].view(torch.int32)))
                 self.assertTrue(torch.equal(before, torch.get_rng_state()))
+
+    def test_cpu_full_sort_run_selection_exact_grid_keys(self):
+        # The mixed-radix product cannot be represented in signed int64.
+        # Compare each axis exactly even at the endpoints and above 2**53.
+        lo, hi = -(1 << 63), (1 << 63) - 1
+        keys0 = [(lo, hi, hi), (lo + 1, lo, lo),
+                 (0, lo, lo), (0, lo, lo + 1),
+                 (0, lo + 1, lo), (0, hi, hi),
+                 (hi, lo, lo), (hi, lo, lo + 1), (hi, hi, hi)]
+        lengths0 = [1, 3, 13, 1, 8, 2, 1, 4, 1]
+        first0 = np.cumsum([0] + lengths0[:-1]).tolist()
+        m, n = len(keys0), sum(lengths0)
+        generator = torch.Generator().manual_seed(29201)
+        before = torch.get_rng_state().clone()
+        sorted_keys = torch.repeat_interleave(
+            torch.tensor(keys0, dtype=torch.int64), torch.tensor(lengths0), dim=0)
+        shuffle = torch.randperm(n, generator=generator)
+        # Noncontiguous grid and permutation views.
+        grid = torch.empty((n, 6), dtype=torch.int64)[:, 1::2]
+        grid.copy_(sorted_keys[shuffle])
+        order = torch.empty((n, 2), dtype=torch.long)[:, 1]
+        order.copy_(torch.argsort(shuffle, stable=True))
+        self.assertIsNone(data._cpu_grid_rank(grid))
+        for block in (1, 4, 7, 100):
+            for capacity in (1, 4, m, m + 2):
+                for seed in (0, 29202):
+                    with self.subTest(block=block, capacity=capacity, seed=seed):
+                        expected = (torch.randperm(
+                            m, generator=torch.Generator().manual_seed(seed)
+                        )[:capacity].sort().values.tolist() if m > capacity
+                            else list(range(m)))
+                        with patch.object(data, "_CPU_REPRESENTATIVE_BLOCK_POINTS", block), \
+                             patch.object(torch, "randperm", wraps=torch.randperm) as draw:
+                            count, first, lengths = data._cpu_sorted_run_selection(
+                                grid, order, capacity, seed)
+                        self.assertEqual(count, m)
+                        self.assertEqual(first.tolist(), [first0[j] for j in expected])
+                        self.assertEqual(lengths.tolist(), [lengths0[j] for j in expected])
+                        self.assertEqual(first.dtype, torch.int64)
+                        self.assertEqual(lengths.dtype, torch.int64)
+                        self.assertEqual(draw.call_count, int(m > capacity))
+                        if m > capacity:
+                            self.assertEqual(draw.call_args.args[0], m)
+        self.assertTrue(torch.equal(before, torch.get_rng_state()))
+
+    def test_cpu_full_sort_run_selection_wide_normalized_scan(self):
+        # Real full-sort fallback, not a mock of rank admission: the two
+        # outer points make the observed grid box wider than int64 can
+        # encode while all input coordinates remain normalized.
+        capacity, res, seed = 8192, 2**24, 29203
+        generator = torch.Generator().manual_seed(29204)
+        ids = torch.arange(300017)
+        keys = torch.stack((ids // 1024 - 150, ids % 1024 - 512,
+                            ids % 17 - 8), dim=-1)
+        centers = (keys.float() + .5) * 2 / res
+        outer = torch.tensor([[-.75, -.75, -.75], [.75, .75, .75]])
+        before = torch.get_rng_state().clone()
+        for duplicates in (False, True):
+            with self.subTest(duplicates=duplicates):
+                cloud = torch.cat((centers, outer))
+                if duplicates:
+                    extras = centers[torch.randint(
+                        0, len(centers), (70001,), generator=generator)].clone()
+                    extras[::2] += torch.tensor([.125, -.125, 0.]) * 2 / res
+                    cloud = torch.cat((cloud, extras))
+                cloud = cloud[torch.randperm(len(cloud), generator=generator)]
+                if duplicates:
+                    cloud = torch.cat((cloud[:11], torch.full((1, 3), float("nan")),
+                                       cloud[11:])).T.contiguous().T
+                    mask = torch.ones(len(cloud), dtype=torch.bool)
+                    mask[11] = False
+                    valid = cloud[mask]
+                else:
+                    mask, valid = None, cloud
+                self.assertIsNone(data._cpu_grid_rank(data._sampling_grid(valid, res)))
+                with patch.object(data, "_CPU_SORTED_RUN_SELECTION_MIN_POINTS", 10**9), \
+                     patch.object(data, "_cpu_sorted_grid_offsets",
+                                  wraps=data._cpu_sorted_grid_offsets) as old_offsets:
+                    expected = data.spatial_sample(cloud, capacity, res, seed, mask)
+                old_offsets.assert_called_once()
+                with patch.object(data, "_cpu_sorted_grid_offsets",
+                                  side_effect=AssertionError("full boundary bank")), \
+                     patch.object(data, "_cpu_sorted_run_selection",
+                                  wraps=data._cpu_sorted_run_selection) as select, \
+                     patch.object(torch, "randperm", wraps=torch.randperm) as draw:
+                    actual = data.spatial_sample(cloud, capacity, res, seed, mask)
+                select.assert_called_once()
+                self.assertEqual(select.call_args.args[0].shape, valid.shape)
+                draw.assert_called_once()
+                self.assertEqual(draw.call_args.args[0], len(centers) + 2)
+                self.assertTrue(torch.equal(actual.indices, expected.indices))
+                self.assertTrue(torch.equal(actual.points.view(torch.int32),
+                                            expected.points.view(torch.int32)))
+                self.assertTrue(torch.equal(actual.mask, expected.mask))
+                self.assertTrue(actual.mask.all())
+                self.assertTrue(torch.equal(actual.points.view(torch.int32),
+                                            cloud[actual.indices].view(torch.int32)))
+        self.assertTrue(torch.equal(before, torch.get_rng_state()))
+
+    def test_cpu_full_sort_run_selection_dense_rejection_and_fill(self):
+        # Default resolution/capacity. In the skewed case, the selected
+        # population is too dense for a complete compact sort, but below
+        # the near-replay minimum; dense admission genuinely declines.
+        # Under capacity, a large deficit exceeds the compact fill gate.
+        capacity, res, seed = 8192, 32, 29205
+        ids = torch.arange(32**3)
+        keys = torch.stack((ids // 1024 - 16, ids // 32 % 32 - 16,
+                            ids % 32 - 16), dim=-1)
+        centers = (keys.float() + .5) * 2 / res
+        heavy = int(torch.randperm(len(centers),
+                    generator=torch.Generator().manual_seed(seed))[0])
+        over = torch.cat((centers, centers[heavy:heavy+1].repeat(235000, 1)))
+        under = centers[:5000].repeat((55, 1))
+        # Equal-capacity representative branch, tested with an explicit
+        # rejected admission (which may succeed on this easy geometry).
+        equal = centers[:capacity].repeat((33, 1))
+        before = torch.get_rng_state().clone()
+        generator = torch.Generator().manual_seed(29206)
+        for kind, cloud in (("over", over), ("under", under), ("equal", equal)):
+            with self.subTest(kind=kind):
+                cloud = cloud[torch.randperm(len(cloud), generator=generator)]
+                grid = data._sampling_grid(cloud, res)
+                rank = data._cpu_grid_rank(grid)
+                self.assertIsNotNone(rank)
+                if kind != "equal":
+                    self.assertIsNone(data._cpu_select_over_capacity(
+                        cloud, grid, rank, capacity, res, seed))
+                    selector = patch.object(data, "_cpu_select_over_capacity",
+                                            wraps=data._cpu_select_over_capacity)
+                else:
+                    selector = patch.object(data, "_cpu_select_over_capacity",
+                                            return_value=None)
+                with selector:
+                    with patch.object(data, "_CPU_SORTED_RUN_SELECTION_MIN_POINTS", 10**9):
+                        expected = data.spatial_sample(cloud, capacity, res, seed)
+                    with patch.object(data, "_cpu_sorted_grid_offsets",
+                                      side_effect=AssertionError("full boundary bank")), \
+                         patch.object(data, "_cpu_sorted_run_selection",
+                                      wraps=data._cpu_sorted_run_selection) as select, \
+                         patch.object(torch, "randperm", wraps=torch.randperm) as draw:
+                        actual = data.spatial_sample(cloud, capacity, res, seed)
+                select.assert_called_once()
+                self.assertEqual(select.call_args.args[0].ndim, 1)
+                # A rejected dense trial may have used its own local draw,
+                # followed by the exact same fallback draw. Complement fill
+                # uses the remaining population, equal capacity draws none.
+                expected_draws = ([len(centers)] * 2 if kind == "over" else
+                                  [len(cloud) - 5000] if kind == "under" else [])
+                self.assertEqual([c.args[0] for c in draw.call_args_list], expected_draws)
+                self.assertTrue(torch.equal(actual.indices, expected.indices))
+                self.assertTrue(torch.equal(actual.points.view(torch.int32),
+                                            expected.points.view(torch.int32)))
+                self.assertTrue(torch.equal(actual.mask, expected.mask))
+                self.assertTrue(actual.mask.all())
+        self.assertTrue(torch.equal(before, torch.get_rng_state()))
 
     def test_cpu_sparse_run_expansion_block_boundaries(self):
         # A stable permutation is not the sorted source index itself.
@@ -3211,7 +3367,8 @@ class TestSampling(unittest.TestCase):
             with self.subTest(points=len(cloud)):
                 # Complete stable ordering is the original general
                 # sampling rule, independent of the dense optimization.
-                with patch.object(data, "_cpu_select_over_capacity", return_value=None):
+                with patch.object(data, "_cpu_select_over_capacity", return_value=None), \
+                     patch.object(data, "_CPU_SORTED_RUN_SELECTION_MIN_POINTS", 10**9):
                     expected = data.spatial_sample(cloud, capacity, res, seed, valid)
                 # Observe storage without retaining it in mock call args.
                 # The int64 histogram must be dead before source replay.

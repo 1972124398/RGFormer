@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.289 / EC-289。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-288 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.292 / EC-292。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-291 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
 
 ## P0 · 数据与基础接口
 
@@ -1156,3 +1156,15 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项实�
 - [x] 大跨度低输出比例密集占用格精确分块计数及按原序号定位；等/欠容量、全占用、小跨度/高容量原路、完整代表与随机补点契约保持。
 - [x] 提前释放计数银行；新增2项专项，完整数据模块86项 CPU 通过；1048576格人工银行原新抽样完全一致。
 - [ ] 目标 Windows/Python3.11/PyTorch/NumPy、实际占用分布、回放/回退时间、峰值 RSS、多 worker 供数、全量整网及 P5 集中待验。保留所有此前有效待验。
+
+## EC-292 · 大规模 CPU 空间采样完整排序回退的有界网格 run 定位
+
+- [x] 完整稳定排序回退复用精确分块 run 定位，支持宽三轴整数键、跨块完整选段、单点格、等/欠容量和原补点 RNG。
+- [x] 新增3项专项；最终89项数据模块 CPU 测试通过，实际宽盒及默认容量回退与旧路径位级一致。
+- [ ] 目标 Windows/Python3.11/PyTorch/NumPy、真实回退分布、峰值 RSS、供数、全量整网及 P5 集中待验。保留所有此前有效待验。
+
+- `tests.foundation_data.TestSampling.test_cpu_full_sort_run_selection_exact_grid_keys`
+- `tests.foundation_data.TestSampling.test_cpu_full_sort_run_selection_wide_normalized_scan`
+- `tests.foundation_data.TestSampling.test_cpu_full_sort_run_selection_dense_rejection_and_fill`
+- `python -m unittest -q tests.foundation_data`（本轮实测通过）
+- `python -m unittest -v test_core`（未重跑，统一待验）

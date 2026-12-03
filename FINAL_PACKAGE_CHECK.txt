@@ -1,3 +1,25 @@
+RGFormer v4.1.292 / EC-292 施工交付证据
+输入 Git：61cd3362dca01fcce8d92ed09b14db0d1af9eaa1
+输入 ZIP SHA256：0249ab80e82e4f08c062fcf46dee785c03ba90ed5be6f86fa3e2676a14ae7a2b
+输出版本：v4.1.292 / EC-292；下一次有效生产修复 EC-293。
+
+**本轮生产优化：大规模 CPU 空间采样完整排序回退的有界网格 run 定位。** 依据 DESIGN §2.3、§8.2，接续 EC-290/291。密集/稀疏占用优化被拒绝或整数网格盒无法无损编码时，完整稳定 XYZ 排序回退仍调用 `_cpu_sorted_grid_offsets`，把全部占用格起点逐块收集并拼接；超容量时还构造全部后继边界，实际只需少量入选 run。EC-292 将 EC-290 的边界选择提取为共用 `_cpu_sorted_run_selection`，精确接受一维 int64 rank 或原三轴 signed-int64 网格键（逐轴比较，不转换浮点、不作有溢出风险的相减）。对已经完成完整排序、至少262144有效点且 capacity <= n//4 的 CPU 回退，按原65536点块长计数跨块边界，只保留容量以内的起点或每块计数，按相同局部种子、真实占用格数及 randperm 序号定位入选完整 run 的起点和后继。全单点格直接用抽中序号；等/欠容量不抽格，完整代表点计算和稳定剩余总体补点保持原实现。无论 rank 是否可编码，已排序 run 内不删除或重排任何真实源记录，原近距精化、长 run 代表点、失败语义及全局输出顺序保持。原小扫描、高输出比例、CUDA、密集/稀疏准入与其它功能路径保持；稀疏 rank 选择复用同一内核。不新增配置、依赖、网络或训练/推理语义。
+
+**实测：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0，CUDA 不可用，OMP/MKL/OpenBLAS=2。新增3项真实功能测试：非连续三轴 int64 键/排序排列、int64 两端及相邻宽键、跨块长 run/零边界块、首末边界、等/欠/超容量和原随机次数；真实归一化宽盒 res=2**24、8192容量，300019个独立占用格，单点格与另外70001条重合/同格竞争记录、mask 排除 NaN、非连续输入；默认 res=32、8192容量下267768点偏斜占用真实拒绝、275000点欠容量真实拒绝，以及270336点等容量注入拒绝。与关闭新路径的 EC-291 完整边界基线逐项比较，源 indices、FP32 points 位模式及 mask 完全一致，局部 randperm 次数和总体长度符合原路径，外部 Torch RNG 未变化；旧 EC-290/291 两项实际扫描测试仍明确使用原全边界基线。首次3项专项通过（1.077s）；最终 `python -m unittest -q tests.foundation_data` 执行89项，28.508s，0失败/错误/跳过，退出0。宿主无关 spreadsheet runtime warmup 警告未影响结果。
+
+**剩余边界：** 本轮自主沿用262144点、65536边界块长、capacity <= n//4 的内部低输出比例门槛，保留原全量稳定排列、原网格/可用 rank、代表点计算及原完整 randperm。新路径不再为所有占用格构造起点和后继边界银行；旧起点拼接时块结果和最终数组的逻辑存储合计约16×G字节（G为实际占用格数），新路径的边界工作区随块数、capacity和固定块长增长。这不是整网固定内存证明，块命中多时可能重读全部边界块；未测本轮真实峰值RSS或速度收益，不宣称普遍加速。目标 Windows/Python3.11/PyTorch/NumPy、真实占用与回退分布、极宽合法网格、重复/竞争源记录、多 worker 峰值 RSS/供数、真实默认容量/学习及 P5 集中待验。本轮未重跑全量 test_core、完整整网 CLI/训练、CUDA/BF16、TensorBoard、第三方 PLY 或真实数据库学习；EC-01 至 EC-291 全部有效目标待验保留。
+
+最终专项：
+- `tests.foundation_data.TestSampling.test_cpu_full_sort_run_selection_exact_grid_keys`
+- `tests.foundation_data.TestSampling.test_cpu_full_sort_run_selection_wide_normalized_scan`
+- `tests.foundation_data.TestSampling.test_cpu_full_sort_run_selection_dense_rejection_and_fill`
+- `python -m unittest -q tests.foundation_data`（本轮实测通过）
+- `python -m unittest -v test_core`（未重跑，统一待验）
+
+保留完整工程、原可达 Git 历史、正式规范/配置、样例及全部有效历史待验；本地追加一个 EC-292 提交，不远程推送。
+
+================ EC-291 及更早历史交付记录（原文保留） ================
+
 RGFormer v4.1.291 / EC-291 施工交付证据
 输入 Git：dbe664e336b0ff312eb997547cad2364ac3d9a55
 输入 ZIP SHA256：91b8bdd79f7bd1cccb8482fb774e1ccf4f2b2e59f552961c598aa09472a619a3
