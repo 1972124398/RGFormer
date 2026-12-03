@@ -1150,3 +1150,9 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项实�
 - `python -m unittest -q tests.foundation_data.TestSampling`
 - `python -m unittest -v tests.foundation_data`
 - `python -m unittest -v test_core`
+
+## EC-291 · 大规模 CPU 密集占用网格的有界序号定位与计数银行提前释放
+
+- [x] 大跨度低输出比例密集占用格精确分块计数及按原序号定位；等/欠容量、全占用、小跨度/高容量原路、完整代表与随机补点契约保持。
+- [x] 提前释放计数银行；新增2项专项，完整数据模块86项 CPU 通过；1048576格人工银行原新抽样完全一致。
+- [ ] 目标 Windows/Python3.11/PyTorch/NumPy、实际占用分布、回放/回退时间、峰值 RSS、多 worker 供数、全量整网及 P5 集中待验。保留所有此前有效待验。

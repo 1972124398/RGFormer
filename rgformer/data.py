@@ -1268,6 +1268,80 @@ def _cpu_materialize_selected_blocks(source_blocks, total):
     return positions
 
 
+# A large bounded histogram can itself have nearly one occupied cell per
+# record. Avoid an int64 index for every occupied cell when only a small
+# output bank is needed. Ordinary default-resolution histograms keep the
+# single vectorized discovery path.
+_CPU_DENSE_OCCUPANCY_MIN_CELLS = 262144
+_CPU_DENSE_OCCUPANCY_BLOCK_CELLS = 65536
+
+
+def _cpu_dense_occupied_selection(counts, capacity, seed):
+    """Return the exact occupied count and the sorted ranks to consume.
+
+    Counts are a dense CPU bincount of the exact nonnegative grid ranks.
+    The j-th occupied cell is the j-th nonzero count in ascending rank
+    order, independent of its multiplicity. Retain the original local
+    randperm of that population, including its length and sorted prefix.
+    Equal/under-capacity populations consume all occupied ranks without
+    a draw (the later complement draw is unchanged).
+
+    Large histograms are counted in bounded slices. Resolve only slices
+    containing requested occupied ordinals, or collect all nonzeros when
+    the entire population fits. No full occupied-rank bank is needed on
+    this path, even if every histogram cell is occupied.
+    """
+    def draw(count):
+        g = torch.Generator(device="cpu").manual_seed(seed)
+        return torch.randperm(count, generator=g, device="cpu")[
+            :capacity].sort().values.numpy()
+
+    span = counts.size
+    if (span < _CPU_DENSE_OCCUPANCY_MIN_CELLS or capacity > span // 4):
+        occupied = np.flatnonzero(counts)
+        count = occupied.size
+        return count, occupied[draw(count)] if count > capacity else occupied
+
+    block = _CPU_DENSE_OCCUPANCY_BLOCK_CELLS
+    prefix = np.empty((span + block - 1) // block, dtype=np.int64)
+    for bi, lo in enumerate(range(0, span, block)):
+        prefix[bi] = np.count_nonzero(counts[lo:lo + block])
+    np.cumsum(prefix, out=prefix)
+    count = int(prefix[-1])
+
+    if count <= capacity:
+        selected = np.empty(count, dtype=np.int64)
+        used = 0
+        for bi, end in enumerate(prefix):
+            end = int(end)
+            if end == used:
+                continue
+            lo = bi * block
+            selected[used:end] = np.flatnonzero(counts[lo:lo + block]) + lo
+            used = end
+        return count, selected
+
+    ordinals = draw(count)
+    if count == span:
+        # With no holes, occupied ordinals are already exact ranks.
+        return count, ordinals
+
+    # Right search skips empty blocks and treats the final ordinal in a
+    # block and the first ordinal in its successor as distinct cells.
+    blocks = np.searchsorted(prefix, ordinals, side="right")
+    selected = np.empty(capacity, dtype=np.int64)
+    i = 0
+    while i < capacity:
+        bi = int(blocks[i])
+        stop = int(np.searchsorted(blocks, bi, side="right"))
+        lo = bi * block
+        previous = int(prefix[bi - 1]) if bi else 0
+        local = np.flatnonzero(counts[lo:lo + block])
+        selected[i:stop] = local[ordinals[i:stop] - previous] + lo
+        i = stop
+    return count, selected
+
+
 def _cpu_select_over_capacity(xyz, grid, rank, capacity, grid_resolution, seed):
     """Select occupied ranks before XYZ sorting; return source-local rows.
 
@@ -1295,29 +1369,30 @@ def _cpu_select_over_capacity(xyz, grid, rank, capacity, grid_resolution, seed):
         return _cpu_select_sparse_over_capacity(
             xyz, grid, rank, capacity, grid_resolution, seed)
     counts = np.bincount(rank_np)
-    occupied = np.flatnonzero(counts)
-    if len(occupied) < capacity:
+    group_count, selected = _cpu_dense_occupied_selection(counts, capacity, seed)
+    if group_count < capacity:
         if (n < _CPU_DENSE_SELECTED_SCAN_MIN_POINTS
-                or not _cpu_near_admission_eligible(n, len(occupied))):
+                or not _cpu_near_admission_eligible(n, group_count)):
             return None
-        lengths = torch.from_numpy(counts[occupied])
+        lengths = torch.from_numpy(counts[selected])
         del counts
         return _cpu_under_capacity_near_fill(
-            xyz, grid, rank, torch.from_numpy(occupied), lengths,
+            xyz, grid, rank, torch.from_numpy(selected), lengths,
             capacity, grid_resolution, seed)
-    if len(occupied) == capacity:
+    if group_count == capacity:
         if (n < _CPU_DENSE_SELECTED_SCAN_MIN_POINTS
                 or not _cpu_near_admission_eligible(n, capacity)):
             return None
         del counts
         return _cpu_all_occupied_representatives(
-            xyz, grid, rank, torch.from_numpy(occupied), grid_resolution)
+            xyz, grid, rank, torch.from_numpy(selected), grid_resolution)
 
-    g = torch.Generator(device=xyz.device).manual_seed(seed)
-    drawn = torch.randperm(len(occupied), generator=g,
-                          device=xyz.device)[:capacity].sort().values
-    selected = occupied[drawn.numpy()]
     lengths = counts[selected]
+    span = counts.size
+    # Advanced indexing above owns its small length array. Release the
+    # int64 histogram before allocating the boolean membership table or
+    # entering any geometry replay/selected sort.
+    del counts
     total = int(lengths.sum())
     # Skewed occupancy can leave nearly the whole scan selected yet only
     # a few distinct near coordinates per cell. Allow the bounded replay
@@ -1326,7 +1401,7 @@ def _cpu_select_over_capacity(xyz, grid, rank, capacity, grid_resolution, seed):
     if high_density and (n < _CPU_DENSE_SELECTED_SCAN_MIN_POINTS
                          or not _cpu_near_admission_eligible(total, capacity)):
         return None
-    keep = np.zeros(len(counts), dtype=np.bool_)
+    keep = np.zeros(span, dtype=np.bool_)
     keep[selected] = True
     lengths = torch.from_numpy(lengths)
     selected_ranks = torch.from_numpy(selected)

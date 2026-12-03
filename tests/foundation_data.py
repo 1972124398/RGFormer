@@ -3139,6 +3139,113 @@ class TestSampling(unittest.TestCase):
         self.assertTrue(torch.equal(actual.mask, expected.mask))
         self.assertTrue(torch.equal(before, torch.get_rng_state()))
 
+    def test_cpu_dense_occupied_selection_exact_ordinals(self):
+        # Non-contiguous histogram with holes on both sides of block
+        # boundaries, whole empty blocks, multiplicities, and a partial
+        # final block. Counts are occupancy, not sampling weights.
+        block = 17
+        counts = np.zeros(2 * 101, dtype=np.int64)[::2]
+        counts[[0, 1, 16, 17, 18, 51, 67, 68, 99, 100]] = [
+            1, 700, 2, 31, 1, 3, 8, 1, 4, 900]
+        seed = 29101
+        before = torch.get_rng_state().clone()
+        for histogram in (counts, np.ones(101, dtype=np.int64),
+                          np.zeros(101, dtype=np.int64)):
+            occupied = np.flatnonzero(histogram)
+            for capacity in (1, 3, 10, 11, 25, 26, 101):
+                with self.subTest(occupied=occupied.size, capacity=capacity):
+                    expected = occupied
+                    if occupied.size > capacity:
+                        ordinals = torch.randperm(
+                            occupied.size,
+                            generator=torch.Generator().manual_seed(seed)
+                        )[:capacity].sort().values.numpy()
+                        expected = occupied[ordinals]
+                    original = np.flatnonzero
+
+                    def bounded_nonzero(values):
+                        if capacity <= histogram.size // 4:
+                            self.assertLessEqual(values.size, block)
+                        return original(values)
+
+                    with patch.object(data, "_CPU_DENSE_OCCUPANCY_MIN_CELLS", 1), \
+                         patch.object(data, "_CPU_DENSE_OCCUPANCY_BLOCK_CELLS", block), \
+                         patch.object(np, "flatnonzero", side_effect=bounded_nonzero), \
+                         patch.object(torch, "randperm", wraps=torch.randperm) as draw:
+                        count, selected = data._cpu_dense_occupied_selection(
+                            histogram, capacity, seed)
+                    self.assertEqual(count, occupied.size)
+                    np.testing.assert_array_equal(selected, expected)
+                    self.assertEqual(selected.dtype, np.int64)
+                    if occupied.size > capacity:
+                        draw.assert_called_once()
+                        self.assertEqual(draw.call_args.args[0], occupied.size)
+                    else:
+                        draw.assert_not_called()
+        self.assertTrue(torch.equal(torch.get_rng_state(), before))
+
+    def test_cpu_dense_occupied_selection_real_sampling(self):
+        # Actual normalized scans with >262144 histogram cells and a
+        # dense encodable box. Use default capacity and a legal larger
+        # grid resolution to exercise the unpatched production policy.
+        res, capacity, seed = 128, 8192, 29102
+        keys = torch.cartesian_prod(
+            torch.arange(-40, 40), torch.arange(-40, 40),
+            torch.arange(-32, 32))
+        centers = (keys.float() + .5) * 2 / res
+        hole_mask = torch.arange(len(centers)) % 7 != 1
+        base = centers[hole_mask]
+        # Include exact duplicate source records and genuinely competing
+        # coordinates in the same cells, with source order shuffled.
+        extra = base[::5].clone()
+        extra[1::2, 0] += .125 / res
+        mixed = torch.cat((base, extra))
+        mixed = mixed[torch.randperm(
+            len(mixed), generator=torch.Generator().manual_seed(29103))]
+        mixed = torch.cat((mixed[:23], torch.full((1, 3), float("nan")), mixed[23:]))
+        mixed = mixed.T.contiguous().T
+        mask = torch.ones(len(mixed), dtype=torch.bool)
+        mask[23] = False
+        before = torch.get_rng_state().clone()
+        for cloud, valid in ((centers, None), (mixed, mask)):
+            with self.subTest(points=len(cloud)):
+                # Complete stable ordering is the original general
+                # sampling rule, independent of the dense optimization.
+                with patch.object(data, "_cpu_select_over_capacity", return_value=None):
+                    expected = data.spatial_sample(cloud, capacity, res, seed, valid)
+                # Observe storage without retaining it in mock call args.
+                # The int64 histogram must be dead before source replay.
+                import weakref
+                original_select = data._cpu_dense_occupied_selection
+                original_materialize = data._cpu_materialize_selected_blocks
+                histograms = []
+
+                def observe_select(counts, cap, local_seed):
+                    self.assertGreaterEqual(counts.size,
+                                            data._CPU_DENSE_OCCUPANCY_MIN_CELLS)
+                    histograms.append(weakref.ref(counts))
+                    return original_select(counts, cap, local_seed)
+
+                def observe_materialize(source_blocks, total):
+                    self.assertEqual(len(histograms), 1)
+                    self.assertIsNone(histograms[0]())
+                    return original_materialize(source_blocks, total)
+
+                with patch.object(data, "_cpu_dense_occupied_selection",
+                                  new=observe_select), \
+                     patch.object(data, "_cpu_materialize_selected_blocks",
+                                  new=observe_materialize), \
+                     patch.object(data, "_cpu_select_sparse_over_capacity",
+                                  side_effect=AssertionError("unexpected sparse route")):
+                    actual = data.spatial_sample(cloud, capacity, res, seed, valid)
+                self.assertEqual(len(histograms), 1)
+                self.assertIsNone(histograms[0]())
+                self.assertTrue(torch.equal(actual.indices, expected.indices))
+                self.assertTrue(torch.equal(actual.points.view(torch.int32),
+                                            expected.points.view(torch.int32)))
+                self.assertTrue(torch.equal(actual.mask, expected.mask))
+        self.assertTrue(torch.equal(torch.get_rng_state(), before))
+
     def test_cpu_dense_selected_source_block_replay(self):
         # Sparse hits within a dense lookup table, including empty source
         # blocks, adjacent hits, the final record, and a noncontiguous rank
