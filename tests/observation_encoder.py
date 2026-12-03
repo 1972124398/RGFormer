@@ -2636,6 +2636,167 @@ class TestGeometryEMA(unittest.TestCase):
                                                                atol=0,equal_nan=True)
                             self.assertTrue((got_grad[0][~mask] == 0).all())
 
+    def test_complementary_gate_vjp_exact_selected_rows(self):
+        """EC-242: the two channel dots and sigmoid slope round jointly."""
+        from fractions import Fraction
+        from rgformer.components import fp32_complementary_gate_fusion
+        from tests.geometry_convolution import _rational_reference_bits
+
+        t, hi = 2.**-149, 2.**127
+        # logit, A, Z, upstream. Include genuine overflow and a half
+        # minsub midpoint as well as finite results after local Inf.
+        rows = [
+            (120., [0.,0.,0.], [hi,hi,0.], [hi,hi,0.]),
+            (220., [0.,0.,0.], [hi,hi,0.], [hi,hi,0.]),
+            (-220., [0.,0.,0.], [-hi,-hi,0.], [hi,hi,0.]),
+            (0., [hi,1.,0.], [hi,0.,0.], [1.,1.,0.]),
+            (0., [hi,0.,0.], [-hi,0.,0.], [1.,0.,0.]),
+            (0., [hi,1.,0.], [hi,0.,0.], [hi,1.,0.]),
+            (0., [0.,0.,0.], [hi,hi,0.], [1.,1.,0.]),
+            (0., [0.,0.,0.], [hi,hi,0.], [hi,hi,0.]),
+            (0., [0.,0.,0.], [2.,0.,0.], [t,0.,0.]),
+            (0., [0.,0.,0.], [3.,0.,0.], [t,0.,0.]),
+            (0., [0.,0.,0.], [-3.,0.,0.], [t,0.,0.]),
+            (0., [0.,0.,0.], [2.,1.,0.], [t,t,0.]),
+            (0., [1.,2.,3.], [2.,4.,6.], [1.,1.,1.]),
+            (160., [0.,0.,0.], [hi,0.,0.], [hi,0.,0.]),
+            (161., [0.,0.,0.], [hi,0.,0.], [hi,0.,0.]),
+            (120., [0.,0.,0.], [hi,0.,0.], [hi,0.,0.]),
+            (120., [float("inf"),0.,0.], [1.,0.,0.], [1.,0.,0.]),
+            (220., [0.,0.,0.], [hi,0.,0.], [float("inf"),0.,0.]),
+            (float("inf"), [0.,0.,0.], [hi,0.,0.], [hi,0.,0.]),
+            (0., [0.,0.,0.], [hi,hi,0.], [0.,0.,0.]),
+            (0., [0.,0.,0.], [hi,hi,0.], [-1.,-1.,0.]),
+        ]
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            with self.subTest(device=device):
+                # Noncontiguous factors and nonuniform channel cotangents.
+                x = torch.tensor([[row[0], 0.] for row in rows],device=device)[:,0]
+                a,z,g = (torch.tensor([row[k] for row in rows],device=device)
+                         .transpose(0,1).contiguous().transpose(0,1)
+                         for k in (1,2,3))
+                valid = torch.ones_like(x,dtype=torch.bool)
+                valid[15] = False
+                half = torch.exp(-x.abs()*.5)
+                f = torch.where(x.abs()>160.,torch.exp(-x.abs()*.25),
+                                half/(1.+half*half))
+                refs = {}
+                for i in (*range(15),19,20):
+                    def frac(v):
+                        return Fraction.from_float(float(v.item()))
+                    dot = sum(frac(gg)*(frac(zz)-frac(aa))
+                              for gg,zz,aa in zip(g[i],z[i],a[i]))
+                    refs[i] = _rational_reference_bits(
+                        dot*frac(f[i])**(4 if x[i].abs()>160. else 2))
+                args = tuple(v.detach().requires_grad_() for v in (x,a,z))
+                y = fp32_complementary_gate_fusion(*args,valid=valid)
+                old = self._original_complementary_gate(*args)
+                torch.testing.assert_close(y,old,rtol=0,atol=0,equal_nan=True)
+                actual = torch.autograd.grad(y,args,g)
+                baseline = torch.autograd.grad(old,args,g)
+                words = actual[0].contiguous().view(torch.int32)
+                for i,ref in refs.items():
+                    self.assertEqual(words[i].item(),ref,str(i))
+                self.assertTrue(torch.isinf(baseline[0][0]))
+                self.assertTrue(torch.isnan(baseline[0][1]))
+                self.assertEqual(baseline[0][3].item(),0.)
+                self.assertTrue(torch.isinf(baseline[0][6]))
+                self.assertTrue(torch.isfinite(actual[0][:7]).all())
+                torch.testing.assert_close(actual[0][15:19],baseline[0][15:19],
+                                           rtol=0,atol=0,equal_nan=True)
+                for got,expected in zip(actual[1:],baseline[1:]):
+                    torch.testing.assert_close(got,expected,rtol=0,atol=0,equal_nan=True)
+
+                # Exercise the 1024 selected-row block without gradients
+                # for the features, and the term block with one wide row.
+                xx=x[1:2].expand(1025).clone().requires_grad_()
+                y=fp32_complementary_gate_fusion(xx,a[1:2].expand(1025,3),
+                                                z[1:2].expand(1025,3))
+                dx,=torch.autograd.grad(y,xx,g[1:2].expand(1025,3))
+                self.assertTrue((dx.contiguous().view(torch.int32)==refs[1]).all())
+                wide_x=torch.zeros(1,device=device,requires_grad=True)
+                wide_a=torch.full((1,65539),hi,device=device)
+                wide_z=wide_a.clone()
+                wide_a[0,-1]=1.
+                wide_z[0,-1]=0.
+                y=fp32_complementary_gate_fusion(wide_x,wide_a,wide_z)
+                dx,=torch.autograd.grad(y,wide_x,torch.ones_like(y))
+                self.assertEqual(dx.item(),-.25)
+
+                # No logit grad: retain exactly the direct feature VJP.
+                feature=z[12].detach().requires_grad_()
+                y=fp32_complementary_gate_fusion(x[12],a[12],feature)
+                dz,=torch.autograd.grad(y,feature,g[12])
+                torch.testing.assert_close(dz,baseline[2][12],rtol=0,atol=0)
+                # Ordinary higher-order AD must still use the live slope
+                # and feature factors, not the detached numerical bank.
+                args=(torch.tensor([.7],device=device,requires_grad=True),
+                      a[12:13].detach().requires_grad_(),
+                      z[12:13].detach().requires_grad_())
+                first=[]
+                second=[]
+                for fn in (fp32_complementary_gate_fusion,self._original_complementary_gate):
+                    y=fn(*args)
+                    grad=torch.autograd.grad(y,args,g[12:13],create_graph=True)
+                    first.append(grad)
+                    second.append(torch.autograd.grad(sum(v.sum() for v in grad),args))
+                for actual,expected in zip(first[0]+second[0],first[1]+second[1]):
+                    torch.testing.assert_close(actual,expected,rtol=2e-6,atol=2e-7)
+
+    def test_complementary_gate_vjp_real_geometry_ema(self):
+        """EC-242: actual group bias gradients through a real output projection."""
+        from fractions import Fraction
+        from tests.geometry_convolution import _rational_reference_bits
+        hi=2.**127
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            modes=[False]+([True] if device=="cpu" or torch.cuda.is_bf16_supported() else [])
+            for shared in (False,True):
+                module=self._zero_depth_ema(4,2,shared,0.,torch.zeros(2)).to(device).eval()
+                mask=torch.tensor([[True,False],[False,False]],device=device)
+                for magnitude in (120.,220.,0.):
+                    with torch.no_grad():
+                        module.gate_bias.copy_(torch.tensor([magnitude,-magnitude],device=device))
+                        for layer in module.pointwise:
+                            layer.last.bias.copy_(torch.tensor(
+                                [2.**100,1.] if magnitude==0. else [0.,0.],device=device))
+                    x=torch.full((2,2,4),float("nan"),device=device)
+                    if magnitude==0.:
+                        x[0,0]=torch.tensor([2.**100,0.,2.**100,0.],device=device)
+                        upstream=[1.,1.,-1.,-1.]
+                    else:
+                        x[0,0]=torch.tensor([hi,0.,-hi,0.],device=device)
+                        upstream=[hi,0.,hi,0.]
+                    x.requires_grad_()
+                    for amp in modes:
+                        with self.subTest(device=device,shared=shared,bf16=amp,logit=magnitude), \
+                                torch.autocast(device,dtype=torch.bfloat16,enabled=amp,cache_enabled=False):
+                            actual=module(x,mask,None,message_chunk=1)
+                            with patch("rgformer.geometry_ema.fp32_complementary_gate_fusion",
+                                       side_effect=self._original_complementary_gate):
+                                old=module(x,mask,None,message_chunk=1)
+                            torch.testing.assert_close(actual,old,rtol=0,atol=0)
+                            self.assertTrue((actual[~mask]==0).all())
+                            g=torch.zeros_like(actual)
+                            g[0,0]=torch.tensor(upstream,device=device,dtype=g.dtype)
+                            db,dx=torch.autograd.grad(actual,(module.gate_bias,x),g)
+                            old_db,=torch.autograd.grad(old,module.gate_bias,g)
+                            if magnitude==0.:
+                                expected=torch.tensor([-.25,.25],device=device)
+                                self.assertTrue((old_db==0).all())
+                            else:
+                                self.assertTrue((~torch.isfinite(old_db)).all())
+                                h=torch.exp(-module.gate_bias.detach().abs()*.5)
+                                factors=(torch.exp(-module.gate_bias.detach().abs()*.25)
+                                         if magnitude>160. else h/(1.+h*h))
+                                refs=[_rational_reference_bits(
+                                    sign*Fraction.from_float(hi)**2*
+                                    Fraction.from_float(float(f.item()))**(4 if magnitude>160. else 2))
+                                    for sign,f in zip((1,-1),factors)]
+                                expected=torch.tensor(refs,device=device,dtype=torch.int32).view(torch.float32)
+                            torch.testing.assert_close(db,expected,rtol=0,atol=0)
+                            self.assertTrue(torch.isfinite(dx).all())
+                            self.assertTrue((dx[~mask]==0).all())
+
     def test_tiny_channel_scores_retain_gate_scale_gradient(self):
         from torch.utils.checkpoint import checkpoint
 

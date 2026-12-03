@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和历史勾选状态保留；[x] 仅代表条目明确描述的既有测试范围，绝不意味着目标 GPU 或真实数据验收完成。EC-01 至 EC-188 的既有功能与专项测试保持，EC-189 追加共享加权聚合前向和权重 VJP 全微小乘积的精确累加/一次舍入及真实 CGC 输出恢复。专项尚待验证事项集中在 DEFERRED_VALIDATION.md，关键历史证据及最新 EC-241 记录见 CONSTRUCTION_REPORT.md。EC-190 全微小竞争及 EC-191 有限范围成对 VJP 恢复与真实 CGC 梯度专项均保留。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和历史勾选状态保留；[x] 仅代表条目明确描述的既有测试范围，绝不意味着目标 GPU 或真实数据验收完成。EC-01 至 EC-188 的既有功能与专项测试保持，EC-189 追加共享加权聚合前向和权重 VJP 全微小乘积的精确累加/一次舍入及真实 CGC 输出恢复。专项尚待验证事项集中在 DEFERRED_VALIDATION.md，关键历史证据及最新 EC-242 记录见 CONSTRUCTION_REPORT.md。EC-190 全微小竞争及 EC-191 有限范围成对 VJP 恢复与真实 CGC 梯度专项均保留。
 
 ## P0 · 数据与基础接口
 
@@ -678,3 +678,12 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项实�
 
 - `tests.observation_encoder.TestGeometryEMA.test_complementary_gate_direction_exact_selected_fusion`
 - `tests.observation_encoder.TestGeometryEMA.test_complementary_gate_direction_real_geometry_ema`
+
+
+### EC-242 · Geometry EMA 互补分支通道收缩与 Sigmoid 门控反向联合恢复
+
+- [x] CPU 定向：实际门控 logit 的两分支点积与 Sigmoid 斜率联合 VJP、有限源局部 Inf/NaN、残差、次正规/真 Inf、真实双组 FP32/BF16 参数反向、原 primal/直接分支 VJP 和 EC-241 JVP；新增2项及19项直接相关回归共21项通过。
+- [ ] 目标设备、FTZ、指数设备差异、候选比例、工作区与全部累计待验按 DEFERRED_VALIDATION.md 统一验证；P0–P5 原状态保持。
+
+- `tests.observation_encoder.TestGeometryEMA.test_complementary_gate_vjp_exact_selected_rows`
+- `tests.observation_encoder.TestGeometryEMA.test_complementary_gate_vjp_real_geometry_ema`

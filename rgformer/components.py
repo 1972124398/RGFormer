@@ -2031,6 +2031,23 @@ def fp32_weighted_sum(weights: torch.Tensor, messages: torch.Tensor):
 
 
 
+def _gate_slope_product_digits(bank, logits, power):
+    """Multiply an unrounded signed 2**-298 dot by stored slope factors.
+
+    The two representations match EC-241: square-root factors for the
+    ordinary range, quarter-exponential factors for the remote tail.
+    Return signed digits in units of 2**(-298-149*power).
+    """
+    f = (torch.exp(-logits.abs() * .25) if power == 4
+         else _sigmoid_slope_factor(logits))
+    factor = _fp32_word_integer(
+        f.contiguous().view(torch.int32).to(torch.int64))[:, :5]
+    magnitude, negative = _radix_magnitude(bank)
+    for _ in range(power):
+        magnitude = _unsigned_radix_product(factor, magnitude)
+    return torch.where(negative[:, None], -magnitude, magnitude)
+
+
 @torch.no_grad()
 def _complementary_gate_direction_values(logits, dlogits, a, z, ca, cz,
                                          da, dz, candidates):
@@ -2073,22 +2090,12 @@ def _complementary_gate_direction_values(logits, dlogits, a, z, ca, cz,
             if chosen.numel() == 0:
                 continue
             xx, dd = x[chosen], dl[chosen]
-            f = (torch.exp(-xx.abs() * .25) if use_tail
-                 else _sigmoid_slope_factor(xx))
-            # Each factor is finite, nonnegative and <= 0.5 (also
-            # in the far tail). Its 2**-149 integer needs five limbs.
-            factor = _fp32_word_integer(
-                f.contiguous().view(torch.int32).to(torch.int64)
-            )[:, :5]
             bank = torch.zeros((chosen.numel(), 21), dtype=torch.int64,
                                device=a.device)
             _accumulate_fp32_products(
                 bank, torch.stack((dd, dd), -1),
                 torch.stack((zz[chosen], -aa[chosen]), -1))
-            magnitude, negative = _radix_magnitude(bank)
-            for _ in range(power):
-                magnitude = _unsigned_radix_product(factor, magnitude)
-            total = torch.where(negative[:, None], -magnitude, magnitude)
+            total = _gate_slope_product_digits(bank, xx, power)
             if da is not None or dz is not None:
                 direct = torch.zeros_like(bank)
                 if da is not None:
@@ -2109,28 +2116,148 @@ def _complementary_gate_direction_values(logits, dlogits, a, z, ca, cz,
     return ids, values
 
 
-def fp32_complementary_gate_fusion(logits, a, z, *, valid=None):
-    """Geometry EMA's actual FP32 sigmoid and two-branch contraction.
+@torch.no_grad()
+def _complementary_gate_vjp_values(logits, a, z, g, candidates):
+    """Selected logit VJP: sigma'(x) * sum_c g_c * (z_c-a_c).
 
-    Preserve the ordinary primal and VJP (including the stored 1-gate
-    coefficient). When the real logit carries a forward AD direction,
-    recover finite-source contraction values at risk of early dgate
-    rounding or output cancellation/range loss. The original analytic
-    tangent supplies the live AD graph. A genuine nonfinite source,
-    inactive token or unselected strong direction stays on that path.
+    Never form a rounded branch difference or materialize a rounded
+    channel dot as an integer operand. Stream both signed product banks,
+    multiply the unrounded sum by the same slope factors as the JVP,
+    then round once. The term budget and 1024-row limit bound scratch
+    space independently of the actual number of tokens or channels.
     """
+    ids = candidates.reshape(-1).nonzero(as_tuple=True)[0]
+    values = logits.new_empty(ids.numel())
+    if ids.numel() == 0:
+        return ids, values
+    # The caller has checked the finite source rows. Resolve lazy negative
+    # views before inspecting their FP32 words. Keep noncontiguous storage.
+    banks = (g.resolve_neg(), z.resolve_neg(), g.resolve_neg(), -a)
+    width = a.shape[-1]
+    chunk = min(1024, max(1, _WEIGHTED_REPAIR_ITEMS // width))
+    for start in range(0, ids.numel(), chunk):
+        part = ids[start:start + chunk]
+        ix = torch.unravel_index(part, logits.shape)
+        x = logits[ix]
+        bank, _ = _product_row_digits(banks, ix, width, a.device)
+        tail = x.abs() > 160.
+        for power, use_tail in ((2, False), (4, True)):
+            chosen = (tail if use_tail else ~tail).nonzero(as_tuple=True)[0]
+            if chosen.numel():
+                total = _gate_slope_product_digits(bank[chosen], x[chosen], power)
+                values[start + chosen] = _round_fp32_radix(total, -298 - 149 * power)
+    return ids, values
+
+
+def _complementary_gate_logit_vjp(logits, a, z, g, valid):
+    """Preserve the analytic local VJP; repair finite exceptional rows."""
+    # Match the old weighted sum's two independently rounded branch dots
+    # and the standalone sigmoid's two-factor analytic backward.
+    dots = _weighted_sum_weight_vjp(g.unsqueeze(-2), torch.stack((a, z), -2))
+    d0, d1 = dots.unbind(-1)
+    delta = d1 - d0
+    ordinary = _sigmoid_jacobian_action(logits, delta)
+    if a.shape[-1] == 0:
+        return ordinary
+    with torch.no_grad():
+        # The selector reads primals only, including if a caller takes a
+        # forward direction through this reverse computation.
+        x, aa, zz, gg = (v.detach().resolve_neg() for v in (logits, a, z, g))
+        peak = torch.maximum(d0.detach().abs(), d1.detach().abs())
+        diff = delta.detach()
+        word = ordinary.detach().resolve_neg().view(torch.int32) & 0x7fffffff
+        active = (_stored_fp32_nonzero(gg) &
+                  (_stored_fp32_nonzero(aa) | _stored_fp32_nonzero(zz))).any(-1)
+        finite = (torch.isfinite(x) & torch.isfinite(aa).all(-1)
+                  & torch.isfinite(zz).all(-1) & torch.isfinite(gg).all(-1))
+        candidates = active & finite & (
+            ~torch.isfinite(peak) | ~torch.isfinite(diff)
+            | (diff.abs() <= peak * (2. ** -18))
+            | (word < 0x01000000) | (word >= 0x7f7fffbf))
+        if valid is not None:
+            candidates &= valid
+        ids, values = _complementary_gate_vjp_values(x, aa, zz, gg, candidates)
+    if ids.numel():
+        # Keep the live ordinary analytic graph for normal higher AD.
+        ordinary = _SelectedGradientValues.apply(ordinary, ids, values)
+    return ordinary
+
+
+class _ComplementaryGateVJP(torch.autograd.Function):
+    """Attach the joint logit VJP without changing the stored primal.
+
+    The direct feature VJPs retain the actual stored sigmoid and
+    complement. Only the shared logit derivative spans the two dots
+    and sigmoid slope. Recompute the sigmoid from the live logits for
+    the analytic graph when create_graph=True.
+    """
+
+    @staticmethod
+    def forward(ctx, primal, logits, a, z, valid):
+        need_logit = ctx.needs_input_grad[1]
+        ctx.save_for_backward(logits, a if need_logit else None,
+                              z if need_logit else None, valid)
+        ctx.set_materialize_grads(False)
+        return primal
+
+    @staticmethod
+    def backward(ctx, g):
+        if g is None:
+            return None, None, None, None, None
+        logits, a, z, valid = ctx.saved_tensors
+        with fp32(g):
+            dl = (_complementary_gate_logit_vjp(logits, a, z, g, valid)
+                  if ctx.needs_input_grad[1] else None)
+            gate = (learned_gate_sigmoid(logits)[..., None]
+                    if ctx.needs_input_grad[2] or ctx.needs_input_grad[3] else None)
+            da = g * (1. - gate) if ctx.needs_input_grad[2] else None
+            dz = g * gate if ctx.needs_input_grad[3] else None
+        return None, dl, da, dz, None
+
+
+def _attach_complementary_gate_vjp(primal, tangent, logits, a, z, valid):
+    ad = torch.autograd.forward_ad
+    x, aa, zz = (ad.unpack_dual(v).primal for v in (logits, a, z))
+    if torch.is_grad_enabled() and any(v.requires_grad for v in (x, aa, zz)):
+        primal = _ComplementaryGateVJP.apply(primal.detach(), x, aa, zz, valid)
+    return ad.make_dual(primal, tangent) if tangent is not None else primal
+
+
+def fp32_complementary_gate_fusion(logits, a, z, *, valid=None):
+    """FP32 Geometry EMA fusion with joint exceptional JVP and logit VJP.
+
+    The stored sigmoid, complement, direct feature derivatives and
+    ordinary well-conditioned path are unchanged. Recover the joint
+    logit derivative from finite stored factors before the intermediate
+    branch dots or sigmoid slope can lose a representable result.
+    """
+    # Internally a token row has at least one index (also support a
+    # scalar logit and a single channel vector for direct callers).
+    if logits.ndim == 0:
+        return fp32_complementary_gate_fusion(
+            logits[None], a[None], z[None],
+            valid=None if valid is None else valid[None]).squeeze(0)
     ad = torch.autograd.forward_ad
     with fp32(a):
+        has_dual = any(ad.unpack_dual(v).tangent is not None for v in (logits, a, z))
+        # Ordinary training/inference needs only the compact fused
+        # backward context, not the old weighted sum's reverse graph.
+        if not has_dual:
+            with torch.no_grad():
+                gate = torch.sigmoid(logits)[..., None]
+                primal = fp32_weighted_sum(torch.cat((1. - gate, gate), -1),
+                                            torch.stack((a, z), -2))
+            return _attach_complementary_gate_vjp(primal, None, logits, a, z, valid)
+        # The EC-241 live analytic tangent is independent of the fused
+        # primal VJP. Keep it intact for mixed differentiation.
         gate = learned_gate_sigmoid(logits)[..., None]
         complement = 1. - gate
         ordinary = fp32_weighted_sum(torch.cat((complement, gate), -1),
                                      torch.stack((a, z), -2))
         x, dx = ad.unpack_dual(logits)
-        if dx is None:
-            return ordinary
         primal, tangent = ad.unpack_dual(ordinary)
-        if tangent is None:
-            return ordinary
+        if dx is None or tangent is None:
+            return _attach_complementary_gate_vjp(primal, tangent, logits, a, z, valid)
         aa, da = ad.unpack_dual(a)
         zz, dz = ad.unpack_dual(z)
         c0, _ = ad.unpack_dual(complement)
@@ -2164,9 +2291,9 @@ def fp32_complementary_gate_fusion(logits, a, z, *, valid=None):
                 candidates &= valid[..., None]
             ids, values = _complementary_gate_direction_values(
                 x, dx, aa, zz, c0, c1, da, dz, candidates)
-        if ids.numel() == 0:
-            return ordinary
-        return ad.make_dual(primal, _SelectedGradientValues.apply(tangent, ids, values))
+        if ids.numel():
+            tangent = _SelectedGradientValues.apply(tangent, ids, values)
+        return _attach_complementary_gate_vjp(primal, tangent, x, aa, zz, valid)
 
 
 def _reduction_scale(values: torch.Tensor) -> torch.Tensor:

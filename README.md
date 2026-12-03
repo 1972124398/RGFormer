@@ -1,12 +1,14 @@
-# RGFormer 工程 v4.1.241 · 技术 v4.1.1 / 数据 v1.1.1 / 施工 v3.1
+# RGFormer 工程 v4.1.242 · 技术 v4.1.1 / 数据 v1.1.1 / 施工 v3.1
 
-**当前状态：EC-241 源码施工交付候选。** 原整体方案阶段 A–C 的数据、网络、监督、训练、评价、权重、统一生成、导出及诊断链路已接通，EC-21 至 EC-241 的数值与工程整改均保留于当前源码和测试。小容量 CPU 功能已联调；目标 Windows/Python 3.11/CUDA BF16、真实 TensorBoard、第三方 PLY 读回、真实数据学习、正常 EOS 与默认容量性能尚未完整验收。本包不是已训练模型产品，不含真实工业数据库或预训练权重。
+**当前状态：EC-242 源码施工交付候选。** 原整体方案阶段 A–C 的数据、网络、监督、训练、评价、权重、统一生成、导出及诊断链路已接通，EC-21 至 EC-242 的数值与工程整改均保留于当前源码和测试。小容量 CPU 功能已联调；目标 Windows/Python 3.11/CUDA BF16、真实 TensorBoard、第三方 PLY 读回、真实数据学习、正常 EOS 与默认容量性能尚未完整验收。本包不是已训练模型产品，不含真实工业数据库或预训练权重。
 
-本包在 v4.1.240 / EC-240 基线上完成 EC-241，工程版本递增为 v4.1.241；技术、数据、整体施工规范和配置保持不变。以 `RGFormer_CONSTRUCTION_PLAN_ONE_PASS_v3.1.md` 为正式施工方案；继续施工以 `AGENTS.md`、当前源码、`CONSTRUCTION_CHECKLIST.md` 和 `DEFERRED_VALIDATION.md` 为准。用户仍按实际需要逐轮推进，交付完整 ZIP。
+本包在 v4.1.241 / EC-241 基线上完成 EC-242，工程版本递增为 v4.1.242；技术、数据、整体施工规范和配置保持不变。以 `RGFormer_CONSTRUCTION_PLAN_ONE_PASS_v3.1.md` 为正式施工方案；继续施工以 `AGENTS.md`、当前源码、`CONSTRUCTION_CHECKLIST.md` 和 `DEFERRED_VALIDATION.md` 为准。用户仍按实际需要逐轮推进，交付完整 ZIP。
 
-本地 Git main 延续上一精简包的 Git 基线，本次追加 EC-241 Geometry EMA 饱和 Sigmoid 与互补分支融合方向联合恢复提交，不恢复精简前的旧施工提交、reflog 或历史对象。原 EC-91 Git HEAD 为 `2e4a9c4712c9e384c9180202eaf8b500a85c6a07`；原始 ZIP 是完整历史备份。已存在远端历史时不得用此整理版强制覆盖，详见 `GITHUB_SETUP.md`。
+本地 Git main 延续上一精简包的 Git 基线，本次追加 EC-242 Geometry EMA 互补分支通道收缩与 Sigmoid 门控反向联合恢复提交，不恢复精简前的旧施工提交、reflog 或历史对象。原 EC-91 Git HEAD 为 `2e4a9c4712c9e384c9180202eaf8b500a85c6a07`；原始 ZIP 是完整历史备份。已存在远端历史时不得用此整理版强制覆盖，详见 `GITHUB_SETUP.md`。
 
-本轮接续 EC-240 已登记的 Sigmoid/互补门控融合边界：实际门控方向先下溢、舍入或局部抵消时，两分支加权融合仍可能存在可表示的方向。新增 `fp32_complementary_gate_fusion`，保留原存储 Sigmoid 与 1-gate、原前向及训练 VJP；对有限活跃风险通道，用实际 logit 方向、两分支原特征、方向与存储系数联合归约。常规尾部复用共享 FP32 平方根斜率因子，|logit|>160 时采用四个四分之一指数因子，避免半指数提前下溢。真实双组 Geometry EMA 的旧零方向恢复为约 ±9.7199e-23（logit=±120）和 ±8.2572e-20（logit=±220）；原 FP32/BF16 前向、训练 VJP、无效 token 隔离不变。最终21项直接相关 CPU 功能通过（新增2项、历史19项），正式网络、配置、权重 schema 和依赖不变。
+本轮接续 EC-241 明确保留的跨算子反向范围缺口。实际 Geometry EMA 门控 logit VJP 为 `sigma'(logit)*sum_c(g_c*(Z_c-A_c))`。旧版两个分支分别收缩再相减，随后才施加 Sigmoid 斜率，可能使有限源得到 Inf、NaN 或错误零值。扩展 `fp32_complementary_gate_fusion`，保留实际存储 Sigmoid/1-gate、原前向、直接分支 VJP 和 EC-241 局部 JVP；有限活跃风险 token 用原特征及上游梯度的两套有符号乘积联合归约，复用21-limb行矩与31/41-limb斜率银行一次 RN-even FP32 舍入。真实双组 Geometry EMA 在 CPU FP32/BF16 的门控 bias 梯度由 Inf/NaN 恢复为有限值，公共大通道抵消后由0恢复为[-.25,+.25]。最终21项直接相关 CPU 功能全部通过（新增2项、历史19项），正式结构、配置、参数、权重 schema 与依赖不变。
+
+历史 EC-241（保留）：本轮接续 EC-240 已登记的 Sigmoid/互补门控融合边界：实际门控方向先下溢、舍入或局部抵消时，两分支加权融合仍可能存在可表示的方向。新增 `fp32_complementary_gate_fusion`，保留原存储 Sigmoid 与 1-gate、原前向及训练 VJP；对有限活跃风险通道，用实际 logit 方向、两分支原特征、方向与存储系数联合归约。常规尾部复用共享 FP32 平方根斜率因子，|logit|>160 时采用四个四分之一指数因子，避免半指数提前下溢。真实双组 Geometry EMA 的旧零方向恢复为约 ±9.7199e-23（logit=±120）和 ±8.2572e-20（logit=±220）；原 FP32/BF16 前向、训练 VJP、无效 token 隔离不变。最终21项直接相关 CPU 功能通过（新增2项、历史19项），正式网络、配置、权重 schema 和依赖不变。
 
 历史 EC-240（保留）：本轮接续 EC-239 已登记的门控仿射边界，修复实际 `score*gate_scale+gate_bias` 的先乘后加舍入与范围缺口，及 `dscore*scale+score*dscale+dbias` 的独立乘积/部分和方向抵消。复用共享21-limb FP32 整数乘积银行，只对有限活跃风险 token 一次 RN-even 舍入，保持原解析乘加图、广播、参数及 mask。真实双组 Geometry EMA 的旧零 logit 恢复 ±1，三项方向旧零恢复 ±1，经实际 Sigmoid、双分支融合和输出投影。最终14项直接相关 CPU 功能全部通过（新增2项、历史12项），正式模型公式、配置、权重 schema 与依赖不变。
 

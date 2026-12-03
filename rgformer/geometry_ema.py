@@ -85,9 +85,9 @@ class GeometryEMA(nn.Module):
             logits = fp32_gate_affine(score, self.gate_scale.float()[None, :, None],
                                       self.gate_bias.float()[None, :, None],
                                       valid=mask[:, None, :])
-            # Keep the actual stored sigmoid/complement and original
-            # VJP, but do not lose the local gate direction before the
-            # two-branch feature contraction on finite risk lanes.
+            # Keep the stored sigmoid/complement and direct branch
+            # derivatives. Recover the joint local gate JVP and logit
+            # VJP before the intermediate contraction loses range.
             fused = fp32_complementary_gate_fusion(
                 logits, a, z, valid=mask[:, None, :])
         return zero_invalid(self.out(fused.transpose(1, 2).reshape(b, m, c)), mask)

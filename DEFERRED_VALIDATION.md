@@ -1,10 +1,10 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.241 / EC-241。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.242 / EC-242。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-本轮新增 EC-241 Geometry EMA 饱和 Sigmoid 与互补分支融合方向联合恢复专项，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
+本轮新增 EC-242 Geometry EMA 互补分支通道收缩与 Sigmoid 门控反向联合恢复专项，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -1773,3 +1773,17 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，OMP/MKL/OpenBLAS 线程2，CUDA 不
 - `tests.observation_encoder.TestGeometryEMA.test_complementary_gate_direction_real_geometry_ema`
 
 新增两项入口在 CUDA 可用时进入目标设备分支（BF16 需设备支持）。集中核对实际存储位、FP32 指数及次正规/FTZ、正常 dgate 低字、两种尾区因子表示切换、极宽分支差与直接项联合舍入、真非有限源/真最终 Inf、共享/独立组、真实投影后的 BF16 方向和原训练 VJP；单独观察后续输出投影舍入。在默认容量与长序列测量真实候选比例、31/41-limb 工作区、设备同步、显存与吞吐，不通过改正式配置规避缺陷。CPU 证据不能替代目标硬件及真实数据学习验收。
+
+
+## EC-242 · Geometry EMA 互补分支通道收缩与 Sigmoid 门控反向联合恢复
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，OMP/MKL/OpenBLAS 线程2，CUDA 不可用。基线真实函数四个反例 VJP 为 [Inf,NaN,0,Inf]；修复后分别为约 [4.4393e24,1.6514e-19,-.25,8.5071e37]。两项新增实际功能专项首次同次运行全部通过（0.512秒）；最终同次直接相关回归21项（7.255秒），全部通过，0失败、0错误、0跳过，退出码0。独立 Fraction/RN-even FP32 位参考覆盖正负远尾、双点积相消、两个局部 Inf 到有限、真最终 Inf、正负次正规及半最小次正规中点、160/161表示切换、无效 mask 与真正非有限源、非连续布局、1025行和65539通道跨工作块、仅 logit/仅特征梯度、原 primal/直接分支 VJP、有限二阶 AD。实际合法零几何卷积深度双组 Geometry EMA 在共享和独立参数、CPU FP32/BF16、NaN padding/全空样本、真实输出投影和 gate_bias 参数反向中验证；原融合入口作为同模型反事实。EC-241 原 JVP、EC-240/239/238、GC/CGC 真实门控、共享加权归约与学习 Sigmoid、GRC 残差门及 EC-228 两板三步完整样本通过。解释器启动的无关 spreadsheet runtime warmup 警告及 Torch JIT 弃用警告未影响 unittest 退出码。
+
+本轮自主限定 DESIGN §3.3、§8.3 的实际 FP32 Geometry EMA 互补融合 logit 局部 VJP。在有限、活跃且有效 token 上，选择原独立点积/差非有限、差相对点积峰值不超过2**-18、最终输出位处于首个正常 binade 以下或最大有限值以下64 ULP 至非有限的风险行；这些为工程候选，不是全域误差界。未选强方向、真实非有限源/无效 token 与直接分支 VJP 保持原语义，真实最终 Inf 不有限化。|logit|<=160 复用存储平方根斜率因子两次，远尾复用四分之一指数因子四次，仅保证选中已存储有限因子的联合一次舍入，不保证超越函数全域正确舍入。不跨后续 gate_scale/gate_bias 的参数归约、上游 score/softmax/特征网络或下游投影反向继续扩大范围；不恢复 BF16/FTZ 或上游已丢失位。EC-241 的 live analytic tangent 保留，普通有限二阶 AD 已核对，不承诺极端 mixed/high-order AD、torch.func/vmap、嵌套 level 或整网全域正确舍入。普通非 dual 前向使用紧凑反向上下文而非保留旧加权融合反向图；实际 logit 反向增加风险筛选、索引/同步、候选分支的负值因子及有界整数工作区（最多1024行、每块最多65536项），不等于全局显存上限，不宣称加速。目标 Windows/Python3.11/CUDA FP32/BF16、FTZ、指数设备差异、整数散加/进位、真实候选比例和默认容量/长序列资源、真实工业数据学习、正常 EOS、真实 TensorBoard、第三方 PLY、完整 P5 和未重跑全量 test_core/CLI/监督模块继续统一待验。EC-01 至 EC-241 的全部有效历史待验及 P0–P5 原状态保留，不要求用户逐轮分散验证。
+
+最终统一验证入口：
+
+- `tests.observation_encoder.TestGeometryEMA.test_complementary_gate_vjp_exact_selected_rows`
+- `tests.observation_encoder.TestGeometryEMA.test_complementary_gate_vjp_real_geometry_ema`
+
+最终目标设备重点核对实际存储位、正负次正规/FTZ、指数因子、局部超范围点积与真实最终有限/Inf、两分支相消、上游梯度与原直接分支 VJP、共享/独立组及真实 BF16 投影反向。单独观察 gate 参数跨 token 归约、上游交叉池化及后续训练链路的舍入。实测实际候选比例、整数工作区、设备同步及默认容量/长序列显存吞吐，不通过修改正式配置规避问题。CPU 证据不能替代目标硬件和真实学习验收。
