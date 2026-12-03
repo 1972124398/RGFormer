@@ -360,8 +360,9 @@ def _stable_xyz_order(xyz):
 # permutations in the successive Torch stable sorts. A uint32 rank fits
 # with the exact ordered FP32 X word in one uint64; Y and Z occupy another.
 # Wider int64 ranks remain a separate primary key, with XY packed into
-# one uint64 and Z in a uint32. Small anchors, CUDA, unencodable grid
-# boxes and subnormal coordinates keep the established stable sorts.
+# one uint64 and Z in a uint32. Unencodable grid boxes retain the three
+# original int64 grid keys. Small anchors, CUDA and subnormal coordinates
+# keep the established stable numeric sorts.
 _CPU_PACKED_ORDER_MIN_POINTS = 262144
 _CPU_PACKED_ORDER_BLOCK_POINTS = 65536
 _UINT32_MAX = (1 << 32) - 1
@@ -390,13 +391,16 @@ def _ordered_fp32_word(column):
     return word
 
 
-def _cpu_packed_point_order(xyz, rank):
-    """Sort exactly by (rank, x, y, z, source position), or return None.
+def _cpu_packed_point_order(xyz, rank, *, grid=None):
+    """Sort exactly by (grid, x, y, z, source position), or return None.
 
     The rank is a nonnegative exact mixed-radix int64 grid key, not a
     hash. For uint32 ranks retain the two-word (rank, X), (Y, Z)
     representation. Wider ranks use the original signed int64 rank
     as the primary key, a uint64 (X, Y) word, and a uint32 Z word.
+    If the observed box has no lossless rank, use the three original
+    signed int64 grid columns as separate primary keys. Never narrow
+    them, subtract endpoints, or convert them to floating point.
     np.lexsort compares the last key first and is stable for equal
     complete keys. No rank or coordinate bits are discarded. Input
     rows remain in source order within each rank, including duplicate
@@ -410,12 +414,15 @@ def _cpu_packed_point_order(xyz, rank):
     """
     if xyz.dtype != torch.float32:
         return None
-    ranks = rank.numpy()
-    wide = int(ranks.max()) > _UINT32_MAX
+    ranks = rank.numpy() if rank is not None else None
+    if ranks is None and grid is None:
+        return None
+    wide = ranks is None or int(ranks.max()) > _UINT32_MAX
     coords = xyz.detach().numpy()
     n = xyz.shape[0]
     # Narrow: high=(rank,X), low=(Y,Z).
-    # Wide: high=(X,Y), low=Z, with the existing rank bank primary.
+    # Wide/unencodable: high=(X,Y), low=Z; reuse original grid key
+    # storage rather than constructing another scan-sized integer bank.
     high = np.empty(n, dtype=np.uint64)
     low = np.empty(n, dtype=np.uint32 if wide else np.uint64)
     block = _CPU_PACKED_ORDER_BLOCK_POINTS
@@ -458,7 +465,11 @@ def _cpu_packed_point_order(xyz, rank):
 
     # Use one global stable ordering, never an independent block sort.
     # Wide ranks remain int64, including adjacent values beyond 2**53.
-    keys = (low, high, ranks) if wide else (low, high)
+    if ranks is None:
+        grids = grid.numpy()
+        keys = (low, high, grids[:, 2], grids[:, 1], grids[:, 0])
+    else:
+        keys = (low, high, ranks) if wide else (low, high)
     return torch.from_numpy(np.lexsort(keys).astype(np.int64, copy=False))
 
 
@@ -473,16 +484,26 @@ def _stable_ranked_point_order(xyz, rank):
     return order[torch.argsort(rank[order], stable=True)]
 
 
-def _stable_point_order(xyz, grid, *, packed_rank=None):
+# Distinguish a rank that was not attempted from a proven unencodable
+# box. The latter must not repeat the global min/max and range checks.
+_GRID_RANK_UNCHECKED = object()
+
+
+def _stable_point_order(xyz, grid, *, packed_rank=_GRID_RANK_UNCHECKED):
     """Order by (grid_x,grid_y,grid_z,x,y,z,source position)."""
-    if packed_rank is None and (xyz.device.type == "cpu"
-                               and xyz.shape[0] >= _CPU_GRID_RANK_MIN_POINTS):
-        packed_rank = _cpu_grid_rank(grid)
+    eligible = (xyz.device.type == "cpu"
+                and xyz.shape[0] >= _CPU_GRID_RANK_MIN_POINTS)
+    if packed_rank is _GRID_RANK_UNCHECKED:
+        packed_rank = _cpu_grid_rank(grid) if eligible else None
     if packed_rank is not None:
         return _stable_ranked_point_order(xyz, packed_rank)
+    if eligible and xyz.shape[0] >= _CPU_PACKED_ORDER_MIN_POINTS:
+        order = _cpu_packed_point_order(xyz, None, grid=grid)
+        if order is not None:
+            return order
     order = _stable_xyz_order(xyz)
-    # Unbounded coordinate boxes and CUDA require no packed key or host
-    # synchronization. Preserve the original exact lexicographic order.
+    # Small CPU inputs, subnormal coordinates and CUDA preserve the
+    # original exact stable numeric lexicographic order.
     for column in (grid[:, 2], grid[:, 1], grid[:, 0]):
         order = order[torch.argsort(column[order], stable=True)]
     return order
@@ -1563,8 +1584,9 @@ def spatial_sample(points: torch.Tensor, capacity: int, grid_resolution: int,
             grid = _sampling_grid(xyz, grid_resolution)
             packed_rank = None
             local_selection = None
-            if (device.type == "cpu" and n > capacity
-                    and n >= _CPU_GRID_RANK_MIN_POINTS):
+            rank_checked = (device.type == "cpu" and n > capacity
+                            and n >= _CPU_GRID_RANK_MIN_POINTS)
+            if rank_checked:
                 packed_rank = _cpu_grid_rank(grid)
                 if packed_rank is not None:
                     local_selection = _cpu_select_over_capacity(
@@ -1572,7 +1594,9 @@ def spatial_sample(points: torch.Tensor, capacity: int, grid_resolution: int,
             if local_selection is not None:
                 local_chosen = local_selection
             else:
-                order = _stable_point_order(xyz, grid, packed_rank=packed_rank)
+                order = _stable_point_order(
+                    xyz, grid, packed_rank=(packed_rank if rank_checked
+                                            else _GRID_RANK_UNCHECKED))
                 if n <= capacity:
                     local_chosen = order
                 else:

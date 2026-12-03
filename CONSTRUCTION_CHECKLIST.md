@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.292 / EC-292。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-291 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.293 / EC-293。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-292 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
 
 ## P0 · 数据与基础接口
 
@@ -1168,3 +1168,17 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项实�
 - `tests.foundation_data.TestSampling.test_cpu_full_sort_run_selection_dense_rejection_and_fill`
 - `python -m unittest -q tests.foundation_data`（本轮实测通过）
 - `python -m unittest -v test_core`（未重跑，统一待验）
+
+## EC-293 · 大规模 CPU 空间均衡采样的超宽整数网格无损稳定排序
+
+- [x] 超宽不可编码网格的原三轴整数主键、无损物理坐标位键与全局稳定排序；次正规数全量回退、源身份及随机语义保持；避免重复 rank 检查。
+- [x] 新增2项专项、扩展2项既有测试；采样类70项 CPU 功能测试通过，真实宽盒采样对原完整排序基线位级一致。
+- [ ] 目标 Windows/Python3.11/NumPy、FTZ/DAZ、实际排序资源与回退成本、多 worker 供数、完整数据模块/整网及 P5 集中待验。保留全部既有待验。
+
+- `tests.foundation_data.TestSampling.test_cpu_packed_unencodable_grid_exact_order`
+- `tests.foundation_data.TestSampling.test_cpu_packed_unencodable_grid_late_subnormal_fallback`
+- `tests.foundation_data.TestSampling.test_cpu_packed_sampling_preserves_actual_draws`
+- `tests.foundation_data.TestSampling.test_cpu_full_sort_run_selection_wide_normalized_scan`
+- `python -m unittest -q tests.foundation_data.TestSampling`（本轮实测通过）
+- `python -m unittest -q tests.foundation_data`（统一待验）
+- `python -m unittest -v test_core`（统一待验）

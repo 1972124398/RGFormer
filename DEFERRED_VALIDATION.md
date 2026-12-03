@@ -1,12 +1,12 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.292 / EC-292。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.293 / EC-293。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-输入 v4.1.243 曾完整执行 CPU `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；历史证据见 FINAL_PACKAGE_CHECK.txt。本版实际执行完整数据模块89项 CPU 回归；未重跑 `test_core` 全量及真实整网 CLI，不将历史 v4.1.243 全量证据视为 v4.1.292 重跑。目标设备、真实数据、资源及下方待验要求不据此取消。
+输入 v4.1.243 曾完整执行 CPU `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；历史证据见 FINAL_PACKAGE_CHECK.txt。EC-292 历史执行完整数据模块89项 CPU 回归；本版实际执行采样类70项 CPU 回归；未重跑 `test_core` 全量及真实整网 CLI，不将历史 v4.1.243 全量证据视为 v4.1.293 重跑。目标设备、真实数据、资源及下方待验要求不据此取消。
 
-最近一次生产优化 EC-292 为大规模 CPU 空间采样完整排序回退的有界网格 run 定位。完整数据模块89项 CPU 功能测试通过；目标设备、真实数据及跨模块全量回归仍保持待验。
+最近一次生产优化 EC-293 为大规模 CPU 空间均衡采样的超宽整数网格无损稳定排序。直接相关采样类70项 CPU 功能测试通过；目标设备、真实数据及跨模块全量回归仍保持待验。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -2566,3 +2566,21 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu（CUDA 不可用），Geometry EMA �
 - `tests.foundation_data.TestSampling.test_cpu_full_sort_run_selection_dense_rejection_and_fill`
 - `python -m unittest -q tests.foundation_data`（本轮实测通过）
 - `python -m unittest -v test_core`（未重跑，统一待验）
+
+## EC-293 · 大规模 CPU 空间均衡采样的超宽整数网格无损稳定排序
+
+**本轮生产优化：大规模 CPU 空间均衡采样的超宽整数网格无损稳定排序。** 依据 DESIGN §2.3、§8.2，接续 EC-289/292。旧生产路径在网格盒无法无损编码为单一 int64 rank 时，先重复尝试一次全局 rank 检查，随后执行 XYZ 与三轴整数网格的六次 Torch 稳定排序。EC-293 扩展原 `_cpu_packed_point_order`：在至少262144点的既有 CPU 门槛内复用65536点分块 FP32 位键构造，以原三轴 signed-int64 网格列为独立主键、uint64 `(X,Y)` 与 uint32 `Z` 为次键，一次 `np.lexsort` 得到全局稳定顺序。不作浮点整数转换、不缩减网格范围、不删除重合记录；正负零仍数值等价，存储次正规数任一块出现即整体回原数值稳定排序。`_stable_point_order` 区分未计算 rank 和已经证明不可编码的 `None`，生产采样不重复构建；原窄/宽 rank、小扫描和 CUDA 路径、代表点距离精化、完整 run 边界、欠容量随机补点、局部 RNG、mask/padding 与真实源索引保持原契约。不新增配置、依赖或网络数学变更。
+
+**实测：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0，OMP/MKL/OpenBLAS=2。输入真实生产源码在300017点归一化随机扫描、分辨率2**24、容量8192下确认 rank 不可编码，实际 rank 检查2次、原 XYZ 稳定排序入口1次，输出8192有效点。新增2项功能测试覆盖跨块及末块、非连续存储偏移、三轴 signed-int64 端点和大于2**53的相邻键、FP32 正常指数端点、正负零、重复键稳定源序、末块任一轴正负次正规数整体拒绝及已拒绝 rank 不重建；扩展既有采样测试覆盖超容量、等/欠容量、全量与 padding 的原排序参考，保留 EC-292 真实300019占用格宽盒扫描的旧完整排序与边界基线，实际单点/重复竞争及 mask 排除 NaN 情形确认一次 rank 检查、一次无损排序、原抽样长度、输出 indices/points 位模式/mask 及全局 RNG 一致。直接专项4项（含既有2项）通过（0.669s）；最终 `python -m unittest -q tests.foundation_data.TestSampling` 实际执行70项（9.374s），0失败/错误/跳过，退出0。宿主无关 spreadsheet runtime warmup 警告未影响 unittest。
+
+**剩余边界：** 本轮自主选择超宽盒稳定排序为唯一 EC，沿用原262144点启用门槛与65536点编码块长；原三轴网格存储、额外12N字节物理位键、完整排序排列及 NumPy 内部工作区仍随 N 增长，不保证固定内存或普遍加速。未实测真实大扫描耗时/峰值RSS、NumPy不同平台排序内部资源、晚发次正规数回退成本，目标 Windows/Python3.11/PyTorch/NumPy、FTZ/DAZ、真实占用分布、多 worker 供数和 P5 集中待验。本轮只重跑采样类，未重跑完整 `tests.foundation_data`、全量 `test_core`、整网 CLI/训练、目标 CUDA/BF16、TensorBoard、第三方 PLY 或真实数据库学习；EC-01 至 EC-292 全部有效待验继续保留。
+
+统一专项入口：
+
+- `tests.foundation_data.TestSampling.test_cpu_packed_unencodable_grid_exact_order`
+- `tests.foundation_data.TestSampling.test_cpu_packed_unencodable_grid_late_subnormal_fallback`
+- `tests.foundation_data.TestSampling.test_cpu_packed_sampling_preserves_actual_draws`
+- `tests.foundation_data.TestSampling.test_cpu_full_sort_run_selection_wide_normalized_scan`
+- `python -m unittest -q tests.foundation_data.TestSampling`（本轮实测通过）
+- `python -m unittest -q tests.foundation_data`（统一待验）
+- `python -m unittest -v test_core`（统一待验）

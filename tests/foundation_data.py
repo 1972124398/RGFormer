@@ -1251,6 +1251,91 @@ class TestSampling(unittest.TestCase):
         self.assertTrue(actual.mask.all())
         self.assertTrue(torch.equal(torch.get_rng_state(), before))
 
+    def test_cpu_packed_unencodable_grid_exact_order(self):
+        # Deliberately independent integer and XYZ banks exercise all key
+        # positions, not just coordinate-derived keys which are correlated.
+        # Every grid axis has signed endpoints and adjacent integers above
+        # 2**53. Both banks have a nonzero storage offset and strided rows.
+        n, block = 43, 7
+        limit = 2**63 - 1
+        cells = torch.tensor([
+            [-2**63, 0, 0], [-2**63 + 1, 0, 0],
+            [0, -2**63, 0], [0, -2**63 + 1, 0],
+            [0, 0, -2**63], [0, 0, -2**63 + 1],
+            [2**55, 2**55, 2**55], [2**55, 2**55, 2**55 + 1],
+            [2**55, 2**55 + 1, 2**55], [2**55 + 1, 2**55, 2**55],
+            [limit, limit, limit], [limit - 1, limit, limit],
+        ], dtype=torch.int64)
+        values = torch.tensor([
+            [-1., 2., 3.], [-1., 2., 2.], [-1., -2., 3.],
+            [1., -2., 3.], [1., 2., 3.], [-0., 0., -0.],
+            [0., -0., 0.], [-torch.finfo(torch.float32).max, 0., 0.],
+            [torch.finfo(torch.float32).tiny, 0., 0.],
+            [0., 0., torch.finfo(torch.float32).max],
+        ])
+        g = torch.Generator().manual_seed(29303)
+        grid = torch.empty((n + 2, 6), dtype=torch.int64)[1:n+1, ::2]
+        xyz = torch.empty((n + 2, 6))[1:n+1, ::2]
+        grid.copy_(cells[torch.arange(n) % len(cells)])
+        xyz.copy_(values[torch.randperm(n, generator=g) % len(values)])
+        # Force complete-key equality, including signed zeros, across
+        # blocks and into the tail. Stable ties must keep the source IDs.
+        grid[[0, block, n-1]] = cells[6]
+        xyz[0] = values[5]
+        xyz[block] = values[6]
+        xyz[-1] = values[5]
+        grid[[1, block+1, n-2]] = cells[6]
+        xyz[[1, block+1, n-2]] = values[2]
+        self.assertIsNone(data._cpu_grid_rank(grid))
+        before_xyz, before_grid = xyz.view(torch.int32).clone(), grid.clone()
+        expected = sorted(range(n), key=lambda i:
+                          (tuple(grid[i].tolist()), tuple(xyz[i].tolist()), i))
+        with patch.object(data, "_CPU_GRID_RANK_MIN_POINTS", 1), \
+             patch.object(data, "_CPU_PACKED_ORDER_MIN_POINTS", 1), \
+             patch.object(data, "_CPU_PACKED_ORDER_BLOCK_POINTS", block), \
+             patch.object(data, "_cpu_grid_rank", wraps=data._cpu_grid_rank) as rank, \
+             patch.object(data, "_stable_xyz_order",
+                          side_effect=AssertionError("old wide sorter")):
+            actual = data._stable_point_order(xyz, grid)
+        rank.assert_called_once()
+        self.assertEqual(actual.tolist(), expected)
+        self.assertEqual(actual.dtype, torch.int64)
+        self.assertTrue(torch.equal(xyz.view(torch.int32), before_xyz))
+        self.assertTrue(torch.equal(grid, before_grid))
+
+    def test_cpu_packed_unencodable_grid_late_subnormal_fallback(self):
+        # A subnormal in the final block on any axis rejects the complete
+        # packed ordering. The original numeric comparator owns ties and
+        # denormal semantics; a previously rejected rank is not rebuilt.
+        n, block = 19, 6
+        xyz = torch.rand((n, 3), generator=torch.Generator().manual_seed(29304)) - .5
+        xyz[2] = torch.tensor([-0., 0., -0.])
+        xyz[3] = torch.tensor([0., -0., 0.])
+        grid = torch.zeros((n, 3), dtype=torch.int64)
+        grid[0] = -2**63
+        grid[1] = 2**63 - 1
+        for axis in range(3):
+            for bits in (1, -2147483647):
+                with self.subTest(axis=axis, bits=bits):
+                    tiny = xyz.clone()
+                    tiny.view(torch.int32)[-1, axis] = bits
+                    before = tiny.view(torch.int32).clone()
+                    with patch.object(data, "_CPU_PACKED_ORDER_MIN_POINTS", n+1):
+                        expected = data._stable_point_order(tiny, grid, packed_rank=None)
+                    with patch.object(data, "_CPU_GRID_RANK_MIN_POINTS", 1), \
+                         patch.object(data, "_CPU_PACKED_ORDER_MIN_POINTS", 1), \
+                         patch.object(data, "_CPU_PACKED_ORDER_BLOCK_POINTS", block), \
+                         patch.object(data, "_cpu_grid_rank",
+                                      side_effect=AssertionError("rank already rejected")), \
+                         patch.object(data.np, "lexsort",
+                                      side_effect=AssertionError("partial packed keys")), \
+                         patch.object(data, "_stable_xyz_order",
+                                      wraps=data._stable_xyz_order) as fallback:
+                        actual = data._stable_point_order(tiny, grid, packed_rank=None)
+                    fallback.assert_called_once()
+                    self.assertTrue(torch.equal(actual, expected))
+                    self.assertTrue(torch.equal(tiny.view(torch.int32), before))
+
     def test_cpu_packed_sampling_preserves_actual_draws(self):
         # Irregular occupied cells, representative ties and duplicate
         # records. The same seeded sampler must select the same source
@@ -1274,7 +1359,7 @@ class TestSampling(unittest.TestCase):
                 cloud = x.clone()
                 if wide:
                     # Mixed-radix overflow, but the original grid keys
-                    # remain valid. Never enter the packed-word sorter.
+                    # remain valid. Use the three signed grid columns.
                     cloud[0] = torch.tensor([2.**30, -2.**30, 2.**30])
                 for cap in (32, len(grid), len(grid)+25, len(x)+3):
                     with self.subTest(wide=wide, capacity=cap):
@@ -1284,10 +1369,10 @@ class TestSampling(unittest.TestCase):
                              patch.object(data, "_cpu_packed_point_order",
                                           wraps=data._cpu_packed_point_order) as packed:
                             actual = data.spatial_sample(cloud, cap, 32, 27002, mask)
+                        packed.assert_called_once()
                         if wide:
-                            packed.assert_not_called()
-                        else:
-                            packed.assert_called_once()
+                            self.assertIsNone(packed.call_args.args[1])
+                            self.assertIn("grid", packed.call_args.kwargs)
                         self.assertTrue(torch.equal(actual.indices, expected.indices))
                         self.assertTrue(torch.equal(actual.mask, expected.mask))
                         self.assertTrue(torch.equal(actual.points.view(torch.int32),
@@ -2012,6 +2097,7 @@ class TestSampling(unittest.TestCase):
                     mask, valid = None, cloud
                 self.assertIsNone(data._cpu_grid_rank(data._sampling_grid(valid, res)))
                 with patch.object(data, "_CPU_SORTED_RUN_SELECTION_MIN_POINTS", 10**9), \
+                     patch.object(data, "_CPU_PACKED_ORDER_MIN_POINTS", 10**9), \
                      patch.object(data, "_cpu_sorted_grid_offsets",
                                   wraps=data._cpu_sorted_grid_offsets) as old_offsets:
                     expected = data.spatial_sample(cloud, capacity, res, seed, mask)
@@ -2020,8 +2106,17 @@ class TestSampling(unittest.TestCase):
                                   side_effect=AssertionError("full boundary bank")), \
                      patch.object(data, "_cpu_sorted_run_selection",
                                   wraps=data._cpu_sorted_run_selection) as select, \
+                     patch.object(data, "_cpu_grid_rank",
+                                  wraps=data._cpu_grid_rank) as rank_build, \
+                     patch.object(data, "_cpu_packed_point_order",
+                                  wraps=data._cpu_packed_point_order) as packed, \
+                     patch.object(data, "_stable_xyz_order",
+                                  side_effect=AssertionError("old wide sorter")), \
                      patch.object(torch, "randperm", wraps=torch.randperm) as draw:
                     actual = data.spatial_sample(cloud, capacity, res, seed, mask)
+                rank_build.assert_called_once()
+                packed.assert_called_once()
+                self.assertIsNone(packed.call_args.args[1])
                 select.assert_called_once()
                 self.assertEqual(select.call_args.args[0].shape, valid.shape)
                 draw.assert_called_once()
