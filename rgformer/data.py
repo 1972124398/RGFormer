@@ -534,21 +534,35 @@ def _cpu_distinct_near_candidates(near_blocks, count, budget):
             return None
 
         # Each tier holds only keys not present in any other tier.
-        # Search larger runs first, then only the unresolved block keys
-        # in smaller runs. A seen key already owns its earliest source:
-        # all producers traverse each rank in increasing source order.
+        # Sorted intervals let us skip tiers with no possible match and
+        # restrict exact searches to the intersection of key ranges. This
+        # matters for rank-ordered sparse replays: most older tiers cover
+        # entirely earlier grids, even when many tiers remain occupied.
+        # Every actual equality test is still on both lossless key words.
+        # A seen key owns the earliest source: producers traverse each
+        # rank in increasing original source order.
         for level in sorted(tiers, reverse=True):
             if not len(keys):
                 break
             prior = tiers[level][0]
-            insertion = np.searchsorted(prior, keys)
-            new = insertion == len(prior)
-            inside = ~new
-            new[inside] = prior[insertion[inside]] != keys[inside]
-            if not new.all():
-                keys = keys[new]
-                local_sources = local_sources[new]
-            del prior, insertion, new, inside
+            left = int(np.searchsorted(keys, prior[0], side="left"))
+            right = int(np.searchsorted(keys, prior[-1], side="right"))
+            if left == right:
+                continue
+            probe = keys[left:right]
+            insertion = np.searchsorted(prior, probe)
+            fresh = insertion == len(prior)
+            inside = ~fresh
+            fresh[inside] = prior[insertion[inside]] != probe[inside]
+            if not fresh.all():
+                if left == 0 and right == len(keys):
+                    retain = fresh
+                else:
+                    # Keys outside the interval are provably distinct.
+                    retain = np.ones(len(keys), dtype=np.bool_)
+                    retain[left:right] = fresh
+                keys = keys[retain]
+                local_sources = local_sources[retain]
         if not len(keys):
             continue
         added = len(keys)

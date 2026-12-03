@@ -1985,6 +1985,56 @@ class TestSampling(unittest.TestCase):
                 self.assertIsNone(data._cpu_distinct_near_candidates(
                     near_blocks, 3, budget - 1))
 
+    def test_cpu_multi_family_tiered_range_pruning_and_overlap(self):
+        # Incoming sorted keys often cover grids disjoint from every
+        # occupied tier, especially in sparse rank replay. Later source
+        # blocks may return to an earlier grid or straddle a tier range:
+        # interval pruning must not drop genuinely new coordinates or
+        # replace the original source of any exact duplicate.
+        records = []
+        for cell in range(1, 140):
+            records.extend((
+                (cell, (float(cell), 0., 0.)),
+                (cell, (float(cell), .25, -0.)),
+                (cell, (float(cell), .25, 0.))))
+        # Revisit lower and middle grid ranks after high ranks have
+        # populated several tiers; interleave old and new same-grid XYZ.
+        for cell in (0, 2, 70, 139, 3, 70, 1, 0, 139, 2, 3, 70):
+            records.extend((
+                (cell, (float(cell), -0., 0.)),
+                (cell, (float(cell), .25, 0.)),
+                (cell, (float(cell), .5, .125))))
+        group = torch.tensor([item[0] for item in records], dtype=torch.long)
+        points = torch.tensor([item[1] for item in records], dtype=torch.float32)
+        expected_first = {}
+        for index, (cell, coordinates) in enumerate(records):
+            expected_first.setdefault((cell, *coordinates), index)
+        expected = sorted(expected_first.values())
+        expected_counts = [
+            sum(key[0] == cell for key in expected_first) for cell in range(140)
+        ]
+        budget = len(expected)
+
+        for order in (torch.arange(len(records)),
+                      torch.argsort(group, stable=True)):
+            with self.subTest(rank_ordered=not torch.equal(
+                    order, torch.arange(len(records)))):
+                def near_blocks():
+                    start, block_index = 0, 0
+                    while start < len(order):
+                        end = min(len(order), start +
+                                  (3, 19, 5, 11, 7)[block_index % 5])
+                        selected = order[start:end]
+                        yield selected, group[selected], points[selected]
+                        start, block_index = end, block_index + 1
+
+                actual, counts = data._cpu_distinct_near_candidates(
+                    near_blocks, 140, budget)
+                self.assertEqual(actual.tolist(), expected)
+                self.assertEqual(counts.tolist(), expected_counts)
+                self.assertIsNone(data._cpu_distinct_near_candidates(
+                    near_blocks, 140, budget - 1))
+
     def test_cpu_multi_family_near_recovery_default_capacity(self):
         # Two exact repeated coordinate families in each cell. Actual
         # default-capacity selected populations cross the admission gate.

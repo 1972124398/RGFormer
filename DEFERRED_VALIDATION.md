@@ -1,12 +1,12 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.282 / EC-282。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.283 / EC-283。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-输入 v4.1.243 曾完整执行 CPU `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；历史证据见 FINAL_PACKAGE_CHECK.txt。本版只实际执行直接相关回归，不将输入基线全量证据视为 v4.1.282 重跑。目标设备、真实数据、资源及下方待验要求不据此取消。
+输入 v4.1.243 曾完整执行 CPU `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；历史证据见 FINAL_PACKAGE_CHECK.txt。本版实际执行直接相关10项及完整数据模块68项 CPU 回归；未重跑 `test_core` 全量及真实整网 CLI，不将历史 v4.1.243 全量证据视为 v4.1.283 重跑。目标设备、真实数据、资源及下方待验要求不据此取消。
 
-最近一次生产整改 EC-282 为大规模 CPU 空间均衡采样多族近点的分级精确候选库。直接相关9项 CPU 功能测试通过；目标设备、真实数据、数据模块全量及全量回归均保持待验。
+最近一次生产整改 EC-283 为分级候选库有序键区间的精确裁剪。直接相关10项及完整数据模块68项 CPU 功能测试通过；目标设备、真实数据、跨模块全量回归仍保持待验。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -2373,3 +2373,21 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu（CUDA 不可用），Geometry EMA �
 - `python -m unittest -v tests.foundation_data`
 
 目标设备统一验证不同候选密度、跨级查重、非均匀块、精确预算和完整回退；记录实际峰值 RSS、合并与查询耗时及端到端 P5。无需用户本轮分散验证。
+
+
+## EC-283 · 大规模 CPU 空间均衡采样分级候选库的精确区间查询裁剪
+
+依据 DESIGN §2.3、§8.2 及 EC-282 有序互斥键 run。每层将旧 run 首末精确键映射到新批次有序键数组的可能交集；空集不再执行批量成员查询，相交区域仍使用全部无损高/低键精确查重并保持源索引归属。未改变近候选原完整扫描、原 FP32 截止带、全局补偿选优、正负零、次正规保守回退、总预算、随机采样及全量排序回退。
+
+施工 Linux CPU：新增跨区间独立参考测试及直接相关10项全部通过，完整 `tests.foundation_data` 68项全部通过。人工 rank 连续流原/新区间查询向量参数元素计数25594/11376（包括同级 run 合并）；附加4982次标量边界查询；仅为该构造流的调用规模，非时间、RSS/吞吐测量。高交错输入可能没有性能收益。原函数与新函数400网格两族流按正常与 rank 顺序逐项一致，另420组小型差分输入与原完整排序结果一致。
+
+目标 Windows/Python3.11/NumPy/FTZ/DAZ、多 worker 与实际稀疏/密集/混合源顺序、真实大规模候选密度、层级范围交集分布、键比较和合并 CPU 时间/峰值 RSS、默认容量及完整 P5 集中待验。目标 CUDA BF16、TensorBoard、第三方 PLY、实际数据库学习/正常 EOS 与 EC-01 至 EC-282 所有有效待验继续保留。当前不要求用户逐轮分散执行。
+
+统一专项入口：
+
+- `tests.foundation_data.TestSampling.test_cpu_multi_family_tiered_range_pruning_and_overlap`
+- `tests.foundation_data.TestSampling.test_cpu_multi_family_tiered_union_exact_budget`
+- `tests.foundation_data.TestSampling.test_cpu_multi_family_near_recovery_exact_source_identity`
+- `tests.foundation_data.TestSampling.test_cpu_multi_family_near_recovery_default_capacity`
+- `tests.foundation_data.TestSampling.test_cpu_selected_near_sampling_dense_sparse_and_fallback`
+- `python -m unittest -q tests.foundation_data`

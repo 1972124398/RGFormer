@@ -1,3 +1,26 @@
+RGFormer v4.1.283 / EC-283 施工交付证据
+输入 Git：bbb76201b2ac125a7d7d8e26917c35bc7cf605ca
+输入 ZIP SHA256：d1da4ca21c41275b7870382d40cf6ccee72feb147f62bf663d26ab396559cfec
+输出版本：v4.1.283 / EC-283；下一次有效生产修复 EC-284。
+
+大规模 CPU 空间均衡采样分级候选库的精确区间查询裁剪
+依据 DESIGN §2.3、§8.2，针对 EC-282 分级互斥有序键 run 的批量搜索开销作区间裁剪。原实现逐层对整个新键数组查重，包含完全不相交旧 run。现使用精确键首末界收缩新批次匹配区间，空区间跳过、局部交叠只查局部，但保留全部精确键比较、首源身份、源顺序、正负零、次正规保守回退、精确预算、完整数据扫描/非有限检查及原完整排序回退；密集与稀疏生产调用共用实现。不新增近似去重、采样偏差或配置。
+
+Linux Python 3.13.5 / Torch 2.10.0+cpu / NumPy 2.3.5 / CPU2线程、CUDA不可用。
+10项直接相关专项真实通过（unittest 1.897s，0失败/错误/跳过），完整 `python -m unittest -q tests.foundation_data` 68项真实通过（unittest 24.942s，0失败/错误/跳过，退出0）。EC-282 原函数与新版在400格两族、rank/普通流上候选源和组计数一致，420组小型路径差分与原全排序一致。1200格×30记录、64记录/块的人工 rank 连续流，累计传给 np.searchsorted 的结构化向量元素数（包含同级合并）25594->11376，新增4982次标量界查询；不代表真实耗时/峰值内存/吞吐。unittest 的宿主 spreadsheet warmup 警告与工程无依赖关系，进程退出为0。
+
+新增专项：
+- tests.foundation_data.TestSampling.test_cpu_multi_family_tiered_range_pruning_and_overlap
+- tests.foundation_data.TestSampling.test_cpu_multi_family_tiered_union_exact_budget
+- tests.foundation_data.TestSampling.test_cpu_multi_family_near_recovery_exact_source_identity
+- tests.foundation_data.TestSampling.test_cpu_multi_family_near_recovery_default_capacity
+- tests.foundation_data.TestSampling.test_cpu_selected_near_sampling_dense_sparse_and_fallback
+- python -m unittest -q tests.foundation_data
+
+仅改变 rgformer/data.py 区间查重及新回归，正式网络、损失、配置、数据与权重格式、RNG、原格内补偿选优及CUDA路径不变。原 EC-01 至 EC-282 有效待验继续保留；目标 Windows/CUDA BF16/FTZ、真实源分布、默认容量RSS及P5、真实数据库学习/正常EOS/第三方PLY/TensorBoard未在本轮执行，详见 DEFERRED_VALIDATION.md。保留完整原工作树、可达Git历史及样例，未远程推送。
+
+================ EC-282 及更早历史交付记录（原文保留） ================
+
 RGFormer v4.1.282 / EC-282 施工交付证据
 输入 Git：68a6b25a4432d857f5006b439b4432b0bdf3d37f
 输入 ZIP SHA256：ec1c1148f49cdf84221c16e5876c6d77d06ff16aca91d426410700234ae4f5f2

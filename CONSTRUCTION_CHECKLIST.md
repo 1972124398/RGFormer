@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.282 / EC-282。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-281 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.283 / EC-283。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-282 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
 
 ## P0 · 数据与基础接口
 
@@ -1046,3 +1046,16 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项实�
 
 - [x] CPU 分级精确查重、首源身份、跨组及跨块、精确预算、原完整回退和默认容量直接功能回归9项通过。
 - [ ] 目标 CPU/NumPy/FTZ、真实候选分布、查询/合并耗时、峰值 RSS、多 worker 吞吐及 P5 集中验证；见 DEFERRED_VALIDATION.md。
+
+
+## EC-283 · 大规模 CPU 空间均衡采样分级候选库的精确区间查询裁剪
+
+- [x] 跨 tier 候选库有序区间裁剪：不相交区间跳过、部分交叠仅精确探查交集、原全键相等语义、最早源身份及预算/完整回退保持。
+- [x] 新增独立字典参考及10项直接相关 CPU 测试通过；整个 `tests.foundation_data` 68项通过，无失败/跳过；与 EC-282 原函数及原完整排序的差分工况结果相同。
+- [ ] 目标 Windows/Python3.11/NumPy 与 FTZ、真实占用分布/区间交叠比例、查询和合并耗时、峰值 RSS、多 worker 吞吐、默认容量及 P5 统一待验；原有效待验不清除。
+
+- `tests.foundation_data.TestSampling.test_cpu_multi_family_tiered_range_pruning_and_overlap`
+- `tests.foundation_data.TestSampling.test_cpu_multi_family_tiered_union_exact_budget`
+- `tests.foundation_data.TestSampling.test_cpu_multi_family_near_recovery_exact_source_identity`
+- `tests.foundation_data.TestSampling.test_cpu_multi_family_near_recovery_default_capacity`
+- `python -m unittest -q tests.foundation_data`
