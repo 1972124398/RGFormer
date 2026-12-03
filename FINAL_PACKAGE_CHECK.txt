@@ -1,3 +1,28 @@
+RGFormer v4.1.296 / EC-296 施工交付证据
+输入 Git：c6978c2ed7f805f7b018d9511e28ffd737b92a10
+输入 ZIP SHA256：69cecc498bf6ba971cc662d5875bf1e3e36bed19d7baafcf9f98e49acdc7311f
+输出版本：v4.1.296 / EC-296；下一次有效生产修复 EC-297。
+
+**本轮生产优化：大规模 CPU 超宽整数网格欠容量的完整 run 分块精确补点。** 依据 DESIGN §2.3、§8.2，接续 EC-295。原超宽不可编码网格在占用格数小于采样容量时，即使所有完整 run 都能装入物理工作块，也再次回退全扫描物理排序。EC-296 扩展 `_cpu_sort_complete_grid_run_blocks`，沿用有效 CPU 点数至少262144且 capacity <= n//4 的准入。欠容量时所有占用 run 已按原三轴整数键排序；每个长度 L 的格在稳定补点总体中恰贡献 L-1 条独立记录。在任一 run 超过65536点的前置拒绝之后，使用原独立种子对 n-占用格数执行一次原 CPU randperm，仅保留并排序实际补点前缀。按完整 run 块的点前缀减格前缀划分全局补点序号，使用共用 `_cpu_complement_positions` 将块内补点序号精确映射到删除各格唯一代表后的物理位置。代表点仍使用原 FP32 中心、近距两字精化及稳定 XYZ/源序；块内代表和补点按物理位置合并写回最终固定容量。不构建完整物理排列或剩余源银行，不删除重复记录，不改变容量、mask、padding、随机总体、种子、网络数学、默认配置或依赖。原 EC-294/295 超容量、等容量及超长 run 回退保持。
+
+**实测：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0，CUDA 不可用，OMP/MKL/OpenBLAS=2。新增2项实际功能专项。在分辨率2**24、容量8192下，实际270239点/8191占用格与306002点/6002占用格人工归一化扫描均不可编码为 int64 rank，原完整数值 XYZ 稳定排序参考与新路径 indices、FP32 points 位模式、mask 完全一致；新路径不调用全扫描物理排序、完整入选源展开或全扫描补点函数，物理块不超过65536点且完整覆盖所有有效源，恰一次原 n-占用格数 randperm，补点无源身份重复，外部 RNG 不变。小规模独立显式补点总体参考覆盖多种 fill 和 seed、单点格、相邻删除位置、恰满/末块、重复点、正负零、存储次正规数、超长 run 在排序及抽点前拒绝。既有拒绝回退与共享补点映射测试通过。直接相关4项通过（0.642s）；最终 `python -m unittest -q tests.foundation_data.TestSampling` 实际76项通过（10.880s），0失败/错误/跳过，退出0。宿主无关 spreadsheet runtime warmup 警告未影响执行。
+
+**剩余边界：** 本轮自主选择超宽整数网格欠容量的完整 run 补点为唯一 EC，沿用原262144点准入、n//4 容量限制、65536点工作块、8192点位键排序门槛；不扩展至超长 run 或其他平台。成功路径仍需全量三轴整数网格、完整整数排列、NumPy 整数排序工作区、原完整 randperm 及 O(capacity) 前缀/输出；仅物理排序、代表及块内补点工作区有界，不声称总内存固定。超长 run 在补点抽取前回退，普通小扫描、可编码网格、CUDA 及 n<=capacity 原路径不变。未测真实工业扫描峰值 RSS、速度、全量 randperm 的资源峰值或回退成本；不将人工宽盒结果外推到默认分辨率或整网。目标 Windows/Python3.11/PyTorch/NumPy、FTZ/DAZ、真实占用与回退分布、多 worker 供数及 P5 统一待验。本轮未重跑完整 `tests.foundation_data`、全量 `test_core`、整网 CLI/训练、CUDA/BF16、TensorBoard、第三方 PLY 或真实数据库学习；EC-01 至 EC-295 全部有效待验继续保留。
+
+统一专项入口：
+
+- `tests.foundation_data.TestSampling.test_cpu_unencodable_under_capacity_complete_run_fill_actual_scan`
+- `tests.foundation_data.TestSampling.test_cpu_unencodable_complete_run_fill_boundaries_and_rejection`
+- `tests.foundation_data.TestSampling.test_cpu_unencodable_selection_rejection_and_compact_numeric_order`
+- `tests.foundation_data.TestSampling.test_cpu_sparse_random_fill_exact_complement`
+- `python -m unittest -q tests.foundation_data.TestSampling`（本轮实测通过）
+- `python -m unittest -q tests.foundation_data`（统一待验）
+- `python -m unittest -v test_core`（统一待验）
+
+保留完整工程、原可达 Git 历史、正式规范/配置、样例及全部有效历史待验；本地追加一个 EC-296 提交，不远程推送。
+
+================ EC-295 及更早历史交付记录（原文保留） ================
+
 RGFormer v4.1.295 / EC-295 施工交付证据
 输入 Git：f02f33777aa9cd993e9ed9bb45a2f57903cead81
 输入 ZIP SHA256：1309e1c233b30096f12a322b7ea03c94b5da1cdb0010179d7e1667b886d12b5b

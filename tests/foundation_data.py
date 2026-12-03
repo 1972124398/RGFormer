@@ -2380,6 +2380,127 @@ class TestSampling(unittest.TestCase):
             self.assertIsNone(data._cpu_sort_complete_grid_run_blocks(
                 cloud, grid, integer_order, first, chosen_lengths, res))
 
+    def test_cpu_unencodable_under_capacity_complete_run_fill_actual_scan(self):
+        # A real normalized grid whose integer box cannot be packed into
+        # int64. One missing grid and a substantial deficit both require
+        # the original complement population, not another occupied-grid draw.
+        res, cap, seed = 2**24, 8192, 29601
+        before = torch.get_rng_state().clone()
+        for count, repeat in ((8191, 33), (6002, 51)):
+            with self.subTest(occupied=count):
+                ids = torch.arange(count - 2)
+                keys = torch.stack((ids // 128 - 60, ids % 128 - 64,
+                                    ids % 7 - 3), dim=-1)
+                centers = (keys.float() + .5) * 2 / res
+                cloud = centers.repeat((repeat, 1))
+                cloud[::3, 0] += .25 * 2 / res
+                cloud[1::3, 0] -= .25 * 2 / res
+                cloud[::5, 1] += .125 * 2 / res
+                cloud = torch.cat((cloud, torch.tensor(
+                    [[-.75, -.75, -.75], [.75, .75, .75]])))
+                cloud = cloud[torch.randperm(
+                    len(cloud), generator=torch.Generator().manual_seed(29602))]
+                cloud = torch.cat((cloud[:19], torch.full((1, 3), float("nan")),
+                                   cloud[19:])).T.contiguous().T
+                mask = torch.ones(len(cloud), dtype=torch.bool)
+                mask[19] = False
+                valid = cloud[mask]
+                self.assertIsNone(data._cpu_grid_rank(data._sampling_grid(valid, res)))
+                # Independent old stable full XYZ sort and explicit run
+                # boundaries, not the new complement-block mapping.
+                with patch.object(data, "_CPU_UNENCODABLE_SELECTION_MIN_POINTS", 10**9), \
+                     patch.object(data, "_CPU_SORTED_RUN_SELECTION_MIN_POINTS", 10**9), \
+                     patch.object(data, "_CPU_PACKED_ORDER_MIN_POINTS", 10**9):
+                    expected = data.spatial_sample(cloud, cap, res, seed, mask)
+                block_sizes = []
+                original_sort = data._stable_ranked_point_order
+
+                def observe_sort(points, rank, **kwargs):
+                    block_sizes.append(len(points))
+                    return original_sort(points, rank, **kwargs)
+
+                with patch.object(data, "_stable_point_order",
+                                  side_effect=AssertionError("full physical sort")), \
+                     patch.object(data, "_cpu_expand_selected_runs",
+                                  side_effect=AssertionError("full selected bank")), \
+                     patch.object(data, "_cpu_sparse_random_fill",
+                                  side_effect=AssertionError("full physical complement")), \
+                     patch.object(data, "_stable_ranked_point_order",
+                                  side_effect=observe_sort), \
+                     patch.object(torch, "randperm", wraps=torch.randperm) as draw:
+                    actual = data.spatial_sample(cloud, cap, res, seed, mask)
+                draw.assert_called_once()
+                self.assertEqual(draw.call_args.args[0], len(valid) - count)
+                self.assertGreater(len(block_sizes), 1)
+                self.assertLessEqual(max(block_sizes), data._CPU_REPRESENTATIVE_BLOCK_POINTS)
+                self.assertEqual(sum(block_sizes), len(valid))
+                self.assertEqual(actual.indices.unique().numel(), cap)
+                self.assertTrue(torch.equal(actual.indices, expected.indices))
+                self.assertTrue(torch.equal(actual.mask, expected.mask))
+                self.assertTrue(torch.equal(actual.points.view(torch.int32),
+                                            expected.points.view(torch.int32)))
+        self.assertTrue(torch.equal(before, torch.get_rng_state()))
+
+    def test_cpu_unencodable_complete_run_fill_boundaries_and_rejection(self):
+        # Explicit complement oracle: mixed singleton/competing runs,
+        # adjacent representative exclusions, signed zero, subnormal and
+        # repeated source rows. Small blocks force exact boundary mapping.
+        res = 2**24
+        keys = torch.tensor([[0, 0, 0], [1, 0, 0], [2, 0, 0],
+                             [3, 0, 0], [4, 0, 0], [5, 0, 0]])
+        centers = (keys.float() + .5) * 2 / res
+        sub = torch.tensor([1, 0, -2147483648], dtype=torch.int32).view(torch.float32)
+        cloud = torch.cat((torch.tensor([[-.75, -.75, -.75]]),
+                           centers[0:1].repeat(3, 1), torch.zeros(1, 3),
+                           sub[None], torch.tensor([[-0., 0., 0.]]),
+                           centers[1:2], centers[2:3].repeat(7, 1),
+                           centers[3:4], centers[4:5].repeat(4, 1),
+                           centers[5:6], torch.tensor([[.75, .75, .75]])))
+        cloud[8, 0] += .25 * 2 / res
+        cloud[9, 0] -= .25 * 2 / res
+        cloud = cloud[torch.randperm(
+            len(cloud), generator=torch.Generator().manual_seed(29603))]
+        grid = data._sampling_grid(cloud, res)
+        self.assertIsNone(data._cpu_grid_rank(grid))
+        keys_np = grid.numpy()
+        integer_order = torch.from_numpy(np.lexsort(
+            (keys_np[:, 2], keys_np[:, 1], keys_np[:, 0])).astype(np.int64, copy=False))
+        offsets = data._cpu_sorted_grid_offsets(grid, integer_order, None)
+        lengths = torch.diff(offsets, append=offsets.new_tensor([len(cloud)]))
+        # Independent unbounded numerical stable XYZ order and explicit
+        # complement (including every duplicate except its representative).
+        full_order = data._stable_point_order(cloud, grid, packed_rank=None)
+        groups = torch.repeat_interleave(torch.arange(len(lengths)), lengths)
+        ordered_centers = (grid[full_order].float() + .5) * 2 / res
+        reps = data._grid_representatives(cloud[full_order], ordered_centers,
+                                          groups, len(lengths))
+        keep = torch.ones(len(cloud), dtype=torch.bool)
+        keep[reps] = False
+        complement = torch.arange(len(cloud))[keep]
+        before = torch.get_rng_state().clone()
+        with patch.object(data, "_CPU_REPRESENTATIVE_BLOCK_POINTS", 7), \
+             patch.object(data, "_CPU_WIDE_RUN_SORT_PACKED_MIN_POINTS", 1):
+            for fill in (1, 3, len(complement) - 1, len(complement)):
+                for seed in (29604, 29605, 29606):
+                    with self.subTest(fill=fill, seed=seed):
+                        drawn = torch.randperm(len(complement),
+                            generator=torch.Generator().manual_seed(seed))[:fill]
+                        expected = full_order[torch.cat((reps, complement[drawn])).sort().values]
+                        actual = data._cpu_sort_complete_grid_run_blocks(
+                            cloud, grid, integer_order, offsets, lengths, res,
+                            fill=fill, seed=seed)
+                        self.assertTrue(torch.equal(actual, expected))
+                        self.assertTrue(torch.equal(cloud[actual].view(torch.int32),
+                                                    cloud[expected].view(torch.int32)))
+        with patch.object(data, "_CPU_REPRESENTATIVE_BLOCK_POINTS", 6), \
+             patch.object(data, "_stable_ranked_point_order",
+                          side_effect=AssertionError("sort before long-run rejection")), \
+             patch.object(torch, "randperm",
+                          side_effect=AssertionError("draw before long-run rejection")):
+            self.assertIsNone(data._cpu_sort_complete_grid_run_blocks(
+                cloud, grid, integer_order, offsets, lengths, res, fill=3, seed=29604))
+        self.assertTrue(torch.equal(before, torch.get_rng_state()))
+
     def test_cpu_full_sort_run_selection_dense_rejection_and_fill(self):
         # Default resolution/capacity. In the skewed case, the selected
         # population is too dense for a complete compact sort, but below

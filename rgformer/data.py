@@ -1206,7 +1206,7 @@ _CPU_WIDE_RUN_SORT_PACKED_MIN_POINTS = 8192
 
 
 def _cpu_sort_complete_grid_run_blocks(xyz, grid, grid_order, first, lengths,
-                                       grid_resolution):
+                                       grid_resolution, *, fill=0, seed=0):
     """Choose representatives from complete, source-stable integer runs.
 
     Grid discovery already supplies the exact increasing cell order. Fit
@@ -1219,6 +1219,15 @@ def _cpu_sort_complete_grid_run_blocks(xyz, grid, grid_order, first, lengths,
     No complete selected-source bank or scan-sized physical sort keys are
     constructed here. Output slots remain in the original occupied-grid
     order, and each equal XYZ key retains the first source in its run.
+
+    With a positive fill, the caller supplies *all* occupied runs. A run
+    of length L contributes exactly L-1 consecutive complement records,
+    regardless of the representative's physical position. Draw the
+    original global complement permutation prefix once, sort just that
+    prefix, and map its ordinals within each complete physical workset.
+    Neither the remaining-population bank nor a global XYZ permutation
+    is needed. Sorting the prefix is valid because output order is stable
+    grid/XYZ/source order, not the order in which extras were drawn.
     """
     limit = _CPU_REPRESENTATIVE_BLOCK_POINTS
     if bool((lengths > limit).any()):
@@ -1227,9 +1236,18 @@ def _cpu_sort_complete_grid_run_blocks(xyz, grid, grid_order, first, lengths,
     prefix = np.empty(lengths.numel() + 1, dtype=np.int64)
     prefix[0] = 0
     np.cumsum(lengths.numpy(), out=prefix[1:])
-    result = torch.empty_like(first)
+    count = lengths.numel()
+    if fill:
+        # Reject overlong runs above, before even a trial complement draw.
+        # Keep only the compact sorted prefix of the original randperm.
+        g = torch.Generator(device=xyz.device).manual_seed(seed)
+        drawn = torch.randperm(xyz.shape[0] - count, generator=g,
+                               device=xyz.device)[:fill].sort().values
+        drawn_np = drawn.numpy()
+    result = first.new_empty(count + fill)
+    draw_at = 0
     i = 0
-    while i < lengths.numel():
+    while i < count:
         end = int(np.searchsorted(prefix, int(prefix[i]) + limit,
                                   side="right")) - 1
         total = int(prefix[end] - prefix[i])
@@ -1257,7 +1275,23 @@ def _cpu_sort_complete_grid_run_blocks(xyz, grid, grid_order, first, lengths,
                        + 0.5) * 2 / grid_resolution
         representatives = _grid_representatives(
             points[physical], run_centers[groups], groups, end - i)
-        result[i:end] = source[physical[representatives]]
+        if fill:
+            # Complement ordinals before this block equal its point
+            # prefix minus its one-representative-per-run prefix.
+            before = int(prefix[i]) - i
+            after = int(prefix[end]) - end
+            draw_end = int(np.searchsorted(drawn_np, after, side="left"))
+            if draw_end != draw_at:
+                local = drawn[draw_at:draw_end] - before
+                extras = _cpu_complement_positions(representatives, local)
+                take = torch.cat((representatives, extras)).sort().values
+                result[i + draw_at:end + draw_end] = source[physical[take]]
+                del local, extras, take
+            else:
+                result[i + draw_at:end + draw_end] = source[physical[representatives]]
+            draw_at = draw_end
+        else:
+            result[i:end] = source[physical[representatives]]
         # Do not retain the preceding block's physical keys, positions
         # or gathered points across the next block's allocations.
         del source, points, physical, representatives, run_centers, groups
@@ -1274,7 +1308,8 @@ def _cpu_select_unencodable_over_capacity(xyz, grid, capacity, grid_resolution, 
     Low-density over-capacity draws keep the compact selected sort.
     At equal capacity or higher selected density, complete short runs
     can instead be sorted in bounded physical worksets. Under capacity
-    or an overlong run still uses the original full-sort path with its
+    uses the same worksets with exact complement-ordinal mapping. An
+    overlong run still uses the original full-sort path with its
     independently seeded RNG.
 
     Compact group ordinals are exact keys *only* for the selected runs.
@@ -1291,9 +1326,11 @@ def _cpu_select_unencodable_over_capacity(xyz, grid, capacity, grid_resolution, 
     group_count, first, lengths = _cpu_sorted_run_selection(
         grid, grid_order, capacity, seed)
     if group_count < capacity:
-        # The exact random-fill population still requires stable physical
-        # row order. Do not apply representative-only selection to it.
-        return None
+        # All occupied runs are present, in increasing grid order.
+        # Their L-1 complement sizes locate every draw before XYZ sorting.
+        return _cpu_sort_complete_grid_run_blocks(
+            xyz, grid, grid_order, first, lengths, grid_resolution,
+            fill=capacity - group_count, seed=seed)
     total = int(lengths.sum())
     if total > n // 4:
         # This includes equal capacity (total == n). No complement draw
@@ -1666,8 +1703,8 @@ def _sampling_grid(xyz, grid_resolution):
     return grid
 
 
-def _cpu_sparse_random_fill(n, representatives, count, generator):
-    """Draw positions from the complement of sorted representatives.
+def _cpu_complement_positions(representatives, drawn):
+    """Map remaining-population ordinals to stable physical positions.
 
     If r_i is the i-th excluded position (zero-based), r_i - i is the
     number of remaining positions strictly before it. These boundaries
@@ -1675,17 +1712,23 @@ def _cpu_sparse_random_fill(n, representatives, count, generator):
     For a remaining-population ordinal j, the number of excluded positions
     before its source position is upper_bound(r_i - i, j). Thus j plus
     that count is exactly the j-th position of the old stable complement.
-
-    Keep the very same CPU randperm length, dtype, device and generator:
-    duplicates remain independent records and the RNG stream is unchanged.
-    Only the drawn prefix is mapped; no N-sized mask, arange or complement
-    is needed. Return fresh compact storage, not a view of the permutation.
+    Only the requested ordinals are mapped; no full complement bank is
+    needed. Return fresh compact storage, not a view of the permutation.
     """
     boundaries = representatives - torch.arange(
         representatives.numel(), dtype=torch.long, device=representatives.device)
-    drawn = torch.randperm(n - representatives.numel(), generator=generator,
-                          device=representatives.device)[:count]
     return torch.searchsorted(boundaries, drawn, right=True).add_(drawn)
+
+
+def _cpu_sparse_random_fill(n, representatives, count, generator):
+    """Draw the original CPU permutation prefix, then map its ordinals.
+
+    Preserve the exact permutation length, device, dtype and local RNG.
+    Duplicate coordinates remain independent records.
+    """
+    drawn = torch.randperm(n - representatives.numel(), generator=generator,
+                           device=representatives.device)[:count]
+    return _cpu_complement_positions(representatives, drawn)
 
 
 @torch.no_grad()
