@@ -1,10 +1,10 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.221 / EC-221。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.222 / EC-222。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-本轮新增 EC-221 平衡 EOS 稳定 JVP 与真实 N+1 样本监督链路专项，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
+本轮新增 EC-222 加权厚度稳定 JVP 与匹配后阶段监督专项，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -1514,3 +1514,20 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU线程2；新增3项功能
 - `tests.set_supervision.TestRealSampleSupervision.test_real_eos_forward_ad_reaches_sample_objective`
 
 目标设备复用相同独立参考，实际将 primal、direction、loss 和真实模型放在 CUDA；核查非连续、次正规/FTZ、跨4096项块与 ADD/EOS 的宽指数抵消、极小阶段系数、正侧补数/负侧指数及实际整数 scatter/carry/除法、原 VJP 和真实 FP32 EOS head 在 BF16 autocast 中的方向。测量正式长序列 JVP 资源与耗时，检查 no-dual 常规训练行为；CPU 专项不是目标验收。保留历史有效待验，不要求用户逐轮分散验证。
+
+## EC-222 · 加权厚度稳定 JVP 与匹配后阶段监督
+
+EC-222 自主选择 EC-221 明确保留的 Plate 监督 forward AD 缺口中的加权归一化厚度分支（DESIGN §5.2–§5.5、§6.1、§8.3）。基线 v4.1.221 的实际 `_weighted_thickness_rho` 在带反向图的 dual 输入上抛出 NotImplementedError；no_grad 下实际 FP32 x=2**-100、dx=2**100、beta=2**-149、h0=2**100、w=2**127 的方向错误为 Inf，独立数学参考为 2**76，新实现返回约 7.5558e22。`rgformer/losses.py` 将既有 `_WeightedThicknessRho.backward` 的解析 action 原算术抽出复用，只对真实 dual 解包原值、保留原 primal/VJP 并附加局部方向；保持原普通路径和稳定二进制范围保护。Hungarian 代价矩阵显式分离全部几何输入的 reverse/forward AD，匹配仍由原 FP32 代价和 CPU 求解器决定；匹配后原值恢复、D4 次序、极小联合 corner/thickness per-pair total 及阶段单位元数据保持，恢复值不吞掉 live 厚度切向。阶段厚度-only 入口以原值运行完整既有 `_reduce_matched_plate_primal`（包括原 joint VJP），对实际存储绝对差 x、方向 d 独立计算 λw·[Σ_quad d·x+Σ_lin d·h0·beta]/(N·h0²·beta)。正系数 h0·beta 的精确二进制乘积用 host scalar 比较阈值并向上取 FP32 存储字，设备按字比较严格二次/线性分支；复用上一轮的整数方向乘积工具与 radix 除法，2**-900 单位、50 limbs radix-2**30、每块4096项的有符号银行，两项系数存储尾数和实际整数 N、h0²、beta 的整数尾数共同处理，逐次精确整数除法的 remainder 合并为 sticky 并只在末端最近偶数舍入；避免 per-pair 方向、均值、阶段权重及跨二次/线性组提前舍入、Inf-Inf 或下溢。普通 live 解析图保留正常尺度 mixed AD，真实非有限方向沿用原解析传播，禁用厚度不计算归一化比值；训练指标和 stage 单位不携带 dual。原正式监督/网络数学、配置、模型参数、权重 schema、checkpoint 训练反向和正式 N+1 语义保持，无新增 FP64 设备算子、依赖、持久状态或板数上限。
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU线程2；新增4项功能专项最终全部通过（4.564秒）。随后完整 `tests.set_supervision` 模块72项（71通过、1目标CUDA BF16跳过、0失败、0错误，50.972秒，退出码0）。 局部测试覆盖非连续实际 FP32 存储、带图/no_grad、CPU BF16 autocast、零/边界/线性、宽范围 ratio/乘积恢复、正负最小次正规、真实 Inf、原 primal/VJP 逐值一致及普通 mixed AD。阶段专项以独立 Fraction 与独立 nearest-even 整数 FP32 位编码核对跨二次/线性组、4097项跨块相消、单项先溢出/下溢而联合结果可表示、真实最终 Inf、正负次正规及精确半 ULP、非 FP32 可表示 h0·beta 阈值邻字、两项极小系数和普通非二次幂系数；实际三板 reversed Hungarian 匹配在不同 plate 权重/启用或禁用 thickness 下保持匹配和 VJP，同时对 pred/target thickness 注入方向，真实极小联合 per-pair 前向恢复仍保留切向。实际小容量 RGFormer 两板三步 sample_training_loss 以 FP32 正常权重及 CPU BF16 极小 stage/大厚度系数，在参考 thickness-only 方向下从真实匹配到总目标与独立 FP64 固定匹配方向一致，所有日志分离且原 thickness/EOS head 的训练反向非零有限。CUDA 不可用；解释器启动的非工程 spreadsheet runtime warmup 警告不影响 unittest 退出码。
+
+本轮自主范围为加权归一化厚度的局部 `torch.autograd.forward_ad`、固定匹配/固定 midplane 下 pred 或 target thickness-only 方向及真实 N+1 样本的参考厚度方向（不启用 checkpoint）；不宣称模型 thickness 参数方向通过自回归历史后的整网 JVP。同时携带 corner/厚度方向的 stage 入口不静默丢弃 corner 方向，显式拒绝尚无 selected corner JVP 合约的组合；radial、mixed-unit corner、extended selected corner 与 joint stage corner 等 forward AD 仍需按真实缺陷独立施工。局部 action 复用既有 FP32 近似/范围边界，不承诺全域正确舍入；阶段整数路径对有限的实际存储 x、d、beta、h0、w、lambda 与实际 N 计算所述有理数方向并单次 FP32 最近偶数舍入，不恢复 abs/difference、上游 BF16 或 FTZ 已丢失位，不保证离散 Hungarian/D4 分支边界的经典导数，绝对差零点沿用 abs 的零次梯度。真实非有限方向保留普通解析传播而不有限化，真实最终溢出保留 Inf。普通 live 图负责正常尺度 mixed AD，不保证极端 mixed/high-order AD 或 `torch.func.jvp`、vmap、非重入 checkpoint forward AD。Plate+EOS 末端仍为已计算两分支切向之和；不新修复跨分支方向范围。整数 JVP 路径包含按块的产品 scatter/carry、50-limb 归约和四次整数除法；目标 GPU 资源、同步、核启动开销与次正规/FTZ 未实测，局部工作预算不是全局内存上限，不声称加速。无 dual 的普通训练仍走原数值公式，增加少量 unpack_dual 查询和匹配输入 detach 视图。目标 Windows/Python3.11/CUDA FP32/BF16、正式容量及长序列、真实 TensorBoard、第三方 PLY、全量 test_core/CLI、真实数据学习、正常 EOS 与完整 P5 统一待验。EC-01 至 EC-221 全部历史有效待验（含 EC-200 未完成扩展28项）继续保留；不要求用户逐轮分散验证。下一轮若存在真实施工价值，优先定位 selected corner 监督 JVP 缺口。
+
+目标设备专项入口（最终集中验证）：
+
+- `tests.set_supervision.TestPlateSetMath.test_weighted_thickness_stable_forward_ad`
+- `tests.set_supervision.TestPlateSetMath.test_thickness_stage_exact_signed_forward_ad`
+- `tests.set_supervision.TestPlateSetMath.test_matched_thickness_forward_ad_preserves_assignment_and_reverse`
+- `tests.set_supervision.TestRealSampleSupervision.test_real_target_thickness_forward_ad_reaches_sample_objective`
+
+目标设备复用上述独立参考及真实匹配，将 primal、direction、参考板件和真实模型放在 CUDA；重点核对 h0·beta 阈值的实际 FP32 字、signed scatter/carry、50-limb 末端 midpoint/多重整数除法、真实正负次正规/FTZ、极端系数、4096项块边界、原反向和实际 FP32/BF16 N+1 监督，以及 no-dual 普通训练、JVP 实际工作区和耗时。CPU 专项不是目标验收。其余直接相关回归见 CONSTRUCTION_REPORT.md；保留历史有效待验。
