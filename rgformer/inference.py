@@ -12,11 +12,10 @@ import torch
 
 from .checkpoint import load_checkpoint_model
 from .data import read_xyz
-from .export import (reserve_inference_directory, write_json_result,
-                     write_plate_ply, write_prediction_json, write_xyz_ply)
+from .export import (reserve_inference_directory, write_inference_geometry_exports,
+                     write_json_result, write_xyz_ply)
 from .generation import (GenerationResult, eos_logit_threshold, generate,
                          generation_session, sample_inference_input)
-from .metrics import parameters_from_plates
 from .runtime_errors import classify_execution_error
 
 
@@ -167,13 +166,14 @@ def _run_reserved_inference(*, checkpoint: Path, input_path: Path, output: Path,
         record["runtime_restore_error"] = restore_error
     del loaded, points, mask, sample
 
-    params = parameters_from_plates(result.plates)
-    write_prediction_json(output / "patches.json", params, result.termination)
-    write_plate_ply(output / "model.ply", params,
-                    color_by_patch=options["color_by_patch"])
-    if options["export_midplanes"]:
-        write_plate_ply(output / "midplanes.ply", params, midplanes=True,
-                        color_by_patch=options["color_by_patch"])
+    # Reuse each bounded FP64 chunk for JSON, solid PLY and optional midplanes;
+    # never materialize a second full-sequence parameter bank for export.
+    write_inference_geometry_exports(
+        output / "patches.json", output / "model.ply", result.plates,
+        result.termination,
+        midplanes_path=(output / "midplanes.ply" if options["export_midplanes"] else None),
+        color_by_patch=options["color_by_patch"],
+    )
     if options["export_input_xyz"]:
         write_xyz_ply(output / "input_xyz.ply", xyz)
     write_json_result(output / "run.json", record)

@@ -1,4 +1,33 @@
-# RGFormer 施工证据 · v4.1.307 / EC-307
+# RGFormer 施工证据 · v4.1.308 / EC-308
+
+## EC-308：独立推理板件快照有界转换与共享批次导出
+
+- 输入：v4.1.307 / `f17fbb48a5d4c16a79f036f27afbd9a775f0f551`，ZIP SHA256 `2da557660d9e9276135d7eaae7e5b667f1fb31395f7dff836ed2d76038074fab`；输入 Git 工作树干净。
+- 输出：v4.1.308 / EC-308；下一次有效生产修复为 EC-309。
+- 生产代码：`rgformer/export.py`、`rgformer/inference.py`；功能测试：`tests/inference_exports.py`。
+
+**施工依据与问题：** EC-307 已消除完整 Python patches 文档与整份 JSON 字符串，但独立推理仍在导出前调用 `parameters_from_plates()`，将 `GenerationResult.plates` 的 CPU FP32 快照全部提升为完整 FP64 参数银行；随后 JSON、实体 PLY、中面 PLY 分别读取该银行。此路径随板件数额外保留四个 O(N) 数组及转换中间对象，且两种 PLY 分别重新执行几何转换。该边界在 EC-307 已明确记录，本轮通过20,000板件合成输入量化，不将其描述为已复现真实 OOM。
+
+**生产修复：** 新增 `write_inference_geometry_exports()`，独立推理直接传入 `GenerationResult.plates`。每次最多 `_CHUNK=4096` 个板件形成一个临时 FP64 参数块，同一块复用于 Schema-1 JSON（最多128条编码批次）、实体 PLY 和可选中面 PLY；不再构造完整 FP64 参数银行，也不重复为实体/中面转换。保留 `parameters_from_plates()` 供正式评价使用，因评价内核需要完整随机访问数组；通用 `write_prediction_json()` / `write_plate_ply()` 仍兼容原 field-mapping 接口，并额外接受 Plate 快照序列。无板数上限、无配置/依赖变化、无模型或训练数学变化。
+
+三类几何结果分别写入各自同目录私有临时文件；全部内容写完并 flush/fsync 后，按 patches.json、model.ply、midplanes.ply 顺序逐个无覆盖发布。写入阶段失败时不发布任何几何最终文件；若晚发的目标名冲突，先前已发布的完整文件保留、未发布临时文件清理。仍是逐文件原子发布，不宣称多文件事务。原 JSON Schema/UTF-8/缩进/字段顺序/ADD编号、PLY float64坐标/顶点和面顺序/颜色/外向绕序、`run.json` 最后发布保持。`input_xyz.ply` 仍由原写入器独立发布。
+
+**实测：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0 / PyYAML 6.0.3；OMP/MKL/OpenBLAS=2，无 CUDA。`python -m unittest -q tests.inference_exports tests.geometry_metrics tests.checkpoint_files`：96项通过，27.390s，0失败/错误/跳过；其中 `tests.inference_exports` 25项全部通过。新增/增强专项覆盖 Plate 快照与参数银行 JSON/实体/中面 PLY 逐字节一致、4096数值批次与128 JSON编码批次复用、空序列、后续批次无效几何的临时文件清理、晚发目标冲突时已发布文件保全、真实推理调用不再构造参数银行，以及导出失败后的命名空间释放/重试。20,000条合成板件的 JSON、实体 PLY、中面 PLY 与旧路径逐字节相同。
+
+**资源微测：** 在预先构造 `GenerationResult.plates` 后，分别跟踪旧路径 `parameters_from_plates()` + 三文件导出和新路径 `write_inference_geometry_exports()`。tracemalloc 额外 Python 分配峰值由16,532,864字节降至3,704,932字节（降低77.59%）；同次测量耗时1.910s→1.687s。未启用 tracemalloc 的单次计时0.448s→0.438s。输出文件读回/逐字节比较相等。该测量只统计 Python 分配峰值，不是进程 RSS，不包含已构造的 CPU Tensor 快照，不代表真实模型生成、CUDA 显存或目标设备吞吐；单次合成微测不外推生产速度。
+
+**剩余边界：** `GenerationResult.plates` 本身仍随板件数增长；正式评价仍使用完整 FP64 参数银行。目标 Windows/Python3.11/CUDA/BF16、真实超长生成端到端 RSS/耗时、磁盘满/权限、特殊文件系统、第三方 JSON/PLY 消费端、真实数据库学习及 P5 仍统一待验。未重跑全量 `test_core`、完整训练或目标设备 CLI；EC-01 至 EC-307 全部有效待验保留。
+
+统一专项入口：
+
+- `tests.inference_exports.TestPLYGeometry.test_plate_snapshot_exports_match_parameter_bank`
+- `tests.inference_exports.TestPLYGeometry.test_combined_inference_exports_reuse_chunks_and_match_legacy_bytes`
+- `tests.inference_exports.TestPLYGeometry.test_combined_inference_export_failure_and_late_conflict`
+- `tests.inference_exports.TestPLYGeometry.test_empty_plate_snapshot_sequence_exports`
+- `tests.inference_exports.TestRealInference.test_inference_exports_cpu_snapshots_without_full_parameter_bank`
+- `python -m unittest -q tests.inference_exports tests.geometry_metrics tests.checkpoint_files`（96项通过）
+
+---
 
 ## EC-307：大型预测板件记录有界分批 JSON 原子导出
 

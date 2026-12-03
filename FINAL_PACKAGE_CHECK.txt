@@ -1,3 +1,20 @@
+RGFormer v4.1.308 / EC-308 施工交付证据
+输入 Git：f17fbb48a5d4c16a79f036f27afbd9a775f0f551
+输入 ZIP SHA256：2da557660d9e9276135d7eaae7e5b667f1fb31395f7dff836ed2d76038074fab
+输出版本：v4.1.308 / EC-308；下一次有效生产修复 EC-309。
+
+**本轮生产优化：独立推理板件快照有界转换与共享批次导出。** `write_inference_geometry_exports()` 直接消费 `GenerationResult.plates` 的 CPU FP32 快照，最多4096板件形成一个临时 FP64 参数块，同一批次复用于 Schema-1 JSON、实体 PLY 和可选中面 PLY；JSON 仍以最多128条为编码批次。推理不再调用 `parameters_from_plates()` 建立完整 FP64 参数银行，不重复转换实体/中面。所有请求几何文件先写入同目录私有临时文件并 flush/fsync，再按原顺序逐个无覆盖发布；写入阶段失败不发布几何最终文件，晚发冲突时保留已发布完整文件，非跨文件事务。评价路径、模型数学、训练、配置、数据契约及生成板数上限不变。
+
+**功能回归：** `python -m unittest -q tests.inference_exports tests.geometry_metrics tests.checkpoint_files`：96项通过，27.390s，0失败/错误/跳过；其中 `tests.inference_exports` 25项通过。覆盖旧 JSON/实体 PLY/中面 PLY 逐字节兼容、批次复用、空序列、非法后续批次原子失败清理、晚发文件名冲突保全、真实推理不构造全量参数银行、导出失败释放命名空间并可重试。
+
+**20,000板件资源对比：** 旧 `parameters_from_plates()` + 三文件导出与新共享批次导出，JSON、实体 PLY、中面 PLY 均逐字节一致。tracemalloc 额外 Python 分配峰值16,532,864→3,704,932字节（77.59%下降）；同次计时1.910s→1.687s。未启用 tracemalloc 的单次 CPU 计时0.448s→0.438s。板件快照在跟踪前预构造；测量不是 RSS，不含已存在的 CPU Tensor 快照，不代表真实生成/目标设备性能。
+
+**未执行/待验：** 未重跑全量 `test_core`、完整训练、Windows/Python3.11/CUDA/BF16、真实超长生成端到端 RSS/耗时、真实数据库学习、磁盘满/权限、特殊文件系统及第三方 JSON/PLY 消费端。`GenerationResult.plates` 仍随生成板数增长；正式评价仍保留全量 `parameters_from_plates()`。全部历史待验保留，详见 `DEFERRED_VALIDATION.md`。
+
+交付方式：完整源码、配置、正式规范、样例、既有测试与本地 Git 历史；新增 EC-308 提交；`SHA256SUMS.txt` 记录除自身以外全部跟踪工作树文件。无远程推送。
+
+---
+
 RGFormer v4.1.307 / EC-307 施工交付证据
 输入 Git：d7fb645638692cebf36894f4495e329b6cf064a6
 输入 ZIP SHA256：1e7aac94276761f0fab3e3ff3e698a4596ca2d780d15b604cb9fcf66bf65bee5

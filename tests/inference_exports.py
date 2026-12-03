@@ -22,9 +22,12 @@ from rgformer.checkpoint import atomic_save_checkpoint, CheckpointError
 from rgformer.data import read_geometry_json, read_xyz
 from rgformer.export import (
     INFERENCE_FILENAMES, _write_exclusive, prediction_document,
-    write_json_result, write_plate_ply, write_prediction_json, write_xyz_ply,
+    write_inference_geometry_exports, write_json_result, write_plate_ply,
+    write_prediction_json, write_xyz_ply,
 )
+from rgformer.geometry import Plate
 from rgformer.generation import GenerationResult
+from rgformer.metrics import parameters_from_plates
 from rgformer.model import RGFormer, run_inference
 from tests.checkpoint_files import make_last
 from tests.training_engine import smoke_config
@@ -79,6 +82,13 @@ def geometry():
                 rotation=np.stack([r, np.eye(3)]),
                 extent=np.array([[2., .9], [1.1, 3.]]),
                 thickness=np.array([[.075], [.21]]))
+
+
+def plate_snapshots(parameters):
+    """Build the independent CPU FP32 snapshots returned by generation."""
+    return tuple(Plate(*(torch.tensor(parameters[key][i:i + 1], dtype=torch.float32)
+                         for key in ("center", "rotation", "extent", "thickness")))
+                 for i in range(len(parameters["center"])))
 
 
 class TestPLYGeometry(unittest.TestCase):
@@ -362,6 +372,128 @@ class TestPLYGeometry(unittest.TestCase):
             json.dumps(expected, ensure_ascii=False, allow_nan=False, indent=2)
             + "\n").encode("utf-8"))
 
+    def test_plate_snapshot_exports_match_parameter_bank(self):
+        # Independent inference can serialize its existing CPU FP32 Plate
+        # snapshots directly. Every batch must retain the exact promoted
+        # float64 values, global ADD indices, JSON spelling and PLY bytes.
+        plates = plate_snapshots(geometry())
+        parameters = parameters_from_plates(plates)
+        with patch("rgformer.export._PREDICTION_JSON_CHUNK", 1), \
+             patch("rgformer.export._CHUNK", 1):
+            expected_json = self.out / "expected.json"
+            actual_json = self.out / "actual.json"
+            write_prediction_json(expected_json, parameters, "timeout")
+            write_prediction_json(actual_json, plates, "timeout")
+            self.assertEqual(actual_json.read_bytes(), expected_json.read_bytes())
+            document = json.loads(actual_json.read_text(encoding="utf-8"))
+            self.assertEqual([p["patch_id"] for p in document["patches"]], [0, 1])
+            self.assertEqual([p["step"] for p in document["patches"]], [1, 2])
+
+            for midplanes in (False, True):
+                expected = self.out / f"expected-{midplanes}.ply"
+                actual = self.out / f"actual-{midplanes}.ply"
+                write_plate_ply(expected, parameters, midplanes=midplanes,
+                                color_by_patch=True)
+                write_plate_ply(actual, plates, midplanes=midplanes,
+                                color_by_patch=True)
+                self.assertEqual(actual.read_bytes(), expected.read_bytes())
+
+    def test_combined_inference_exports_reuse_chunks_and_match_legacy_bytes(self):
+        plates = plate_snapshots(geometry())
+        parameters = parameters_from_plates(plates)
+        expected_json = self.out / "expected-combined.json"
+        expected_solid = self.out / "expected-combined.ply"
+        expected_mid = self.out / "expected-combined-mid.ply"
+        actual_json = self.out / "actual-combined.json"
+        actual_solid = self.out / "actual-combined.ply"
+        actual_mid = self.out / "actual-combined-mid.ply"
+        write_prediction_json(expected_json, parameters, "timeout")
+        write_plate_ply(expected_solid, parameters, color_by_patch=True)
+        write_plate_ply(expected_mid, parameters, midplanes=True, color_by_patch=True)
+
+        original = result_export._plate_parameter_arrays
+        converted = []
+
+        def convert(batch):
+            converted.append(len(batch))
+            return original(batch)
+
+        with patch("rgformer.export._CHUNK", 1), \
+             patch("rgformer.export._PREDICTION_JSON_CHUNK", 1), \
+             patch.object(result_export, "_plate_parameter_arrays", side_effect=convert):
+            write_inference_geometry_exports(
+                actual_json, actual_solid, plates, "timeout",
+                midplanes_path=actual_mid, color_by_patch=True)
+        self.assertEqual(converted, [1, 1])
+        self.assertEqual(actual_json.read_bytes(), expected_json.read_bytes())
+        self.assertEqual(actual_solid.read_bytes(), expected_solid.read_bytes())
+        self.assertEqual(actual_mid.read_bytes(), expected_mid.read_bytes())
+
+    def test_combined_inference_export_failure_and_late_conflict(self):
+        plates = list(plate_snapshots(geometry()))
+        plates[1] = Plate(
+            torch.tensor([[float("nan"), 0., 0.]], dtype=torch.float32),
+            plates[1].rotation, plates[1].extent, plates[1].thickness)
+        patches = self.out / "group-invalid.json"
+        solid = self.out / "group-invalid.ply"
+        mid = self.out / "group-invalid-mid.ply"
+        with patch("rgformer.export._CHUNK", 1):
+            with self.assertRaisesRegex(ValueError, "non-finite export geometry"):
+                write_inference_geometry_exports(
+                    patches, solid, plates, "timeout", midplanes_path=mid)
+        self.assertFalse(patches.exists())
+        self.assertFalse(solid.exists())
+        self.assertFalse(mid.exists())
+        self.assertEqual(list(self.out.glob(".rgformer-result-*.tmp")), [])
+
+        valid = plate_snapshots(geometry())
+        conflict = self.out / "foreign-mid.ply"
+        conflict.write_bytes(b"foreign midplane")
+        patches = self.out / "group-late.json"
+        solid = self.out / "group-late.ply"
+        with self.assertRaises(FileExistsError):
+            write_inference_geometry_exports(
+                patches, solid, valid, "timeout", midplanes_path=conflict)
+        self.assertTrue(patches.is_file())
+        self.assertTrue(solid.is_file())
+        self.assertEqual(conflict.read_bytes(), b"foreign midplane")
+        self.assertEqual(list(self.out.glob(".rgformer-result-*.tmp")), [])
+
+    def test_plate_snapshot_export_late_failure_is_atomic(self):
+        parameters = geometry()
+        plates = list(plate_snapshots(parameters))
+        plates[1] = Plate(
+            torch.tensor([[float("nan"), 0., 0.]], dtype=torch.float32),
+            plates[1].rotation, plates[1].extent, plates[1].thickness)
+        json_path = self.out / "invalid-plates.json"
+        ply_path = self.out / "invalid-plates.ply"
+        with patch("rgformer.export._PREDICTION_JSON_CHUNK", 1):
+            with self.assertRaisesRegex(ValueError, "non-finite export geometry"):
+                write_prediction_json(json_path, plates, "timeout")
+        with patch("rgformer.export._CHUNK", 1):
+            with self.assertRaisesRegex(ValueError, "non-finite export geometry"):
+                write_plate_ply(ply_path, plates)
+        self.assertFalse(json_path.exists())
+        self.assertFalse(ply_path.exists())
+        self.assertEqual(list(self.out.glob(".rgformer-result-*.tmp")), [])
+
+    def test_empty_plate_snapshot_sequence_exports(self):
+        json_path = self.out / "empty-plates.json"
+        ply_path = self.out / "empty-plates.ply"
+        write_prediction_json(json_path, (), "eos")
+        write_plate_ply(ply_path, ())
+        self.assertEqual(json.loads(json_path.read_text()) ["patches"], [])
+        vertices, faces, _ = read_ply(ply_path)
+        self.assertEqual((vertices.shape, faces.shape), ((0, 3), (0, 3)))
+        group_json = self.out / "empty-group.json"
+        group_ply = self.out / "empty-group.ply"
+        group_mid = self.out / "empty-group-mid.ply"
+        write_inference_geometry_exports(
+            group_json, group_ply, (), "eos", midplanes_path=group_mid)
+        self.assertEqual(json.loads(group_json.read_text())["patches"], [])
+        self.assertEqual(read_ply(group_ply)[0].shape, (0, 3))
+        self.assertEqual(read_ply(group_mid)[0].shape, (0, 3))
+
     def test_prediction_writer_validation_and_atomic_failure(self):
         params = geometry()
         path = self.out / "prediction.json"
@@ -543,6 +675,35 @@ class TestRealInference(unittest.TestCase):
         self.assertEqual(torch.load(self.model, weights_only=True)["inference_config"],
                          payload["inference_config"])
 
+    def test_inference_exports_cpu_snapshots_without_full_parameter_bank(self):
+        payload = deepcopy(self.payload)
+        payload["inference_config"]["runtime"]["sample_timeout_seconds"] = 10.
+        atomic_save_checkpoint(self.model, payload)
+        source = geometry()
+        snapshot = plate_snapshots(source)[0]
+        generated = GenerationResult((snapshot,), "timeout", 0.01, 1,
+                                     "TimeoutError", "injected timeout", True)
+        out = self.root / "snapshot-export"
+        # Exercise the real model loading, input preparation, namespace and
+        # file writers, while making any attempt to construct the former
+        # full-sequence FP64 bank fail immediately.
+        with patch.object(inference_impl, "generate", return_value=generated), \
+             patch.object(inference_impl, "parameters_from_plates",
+                          side_effect=AssertionError("full parameter bank"), create=True):
+            result = self.deploy(out)
+        self.assertIs(result, generated)
+        record = json.loads((out / "patches.json").read_text(encoding="utf-8"))
+        self.assertEqual(record["termination"], "timeout")
+        self.assertEqual(len(record["patches"]), 1)
+        self.assertEqual(record["patches"][0]["patch_id"], 0)
+        vertices, faces, _ = read_ply(out / "model.ply")
+        self.assertEqual((vertices.shape, faces.shape), ((8, 3), (12, 3)))
+        mid_vertices, mid_faces, _ = read_ply(out / "midplanes.ply")
+        self.assertEqual((mid_vertices.shape, mid_faces.shape), ((4, 3), (2, 3)))
+        run = json.loads((out / "run.json").read_text(encoding="utf-8"))
+        self.assertEqual(run["plate_count"], 1)
+        self.assertEqual(run["termination"], "timeout")
+
     def test_competing_inferences_rejected_before_model_load(self):
         atomic_save_checkpoint(self.model, self.payload)
         out = self.root/"shared inference"
@@ -550,7 +711,7 @@ class TestRealInference(unittest.TestCase):
         unrelated = out/"notes.txt"
         unrelated.write_bytes(b"keep")
         marker = out/".rgformer-inference.lock"
-        original_write = inference_impl.write_prediction_json
+        original_write = inference_impl.write_inference_geometry_exports
         original_decode = RGFormer.decode_step
         calls = 0
         competed = False
@@ -563,8 +724,9 @@ class TestRealInference(unittest.TestCase):
             return prediction._replace(eos_logits=torch.full_like(
                 prediction.eos_logits, -5. if calls == 1 else 5.)), state
 
-        def publish(path, parameters, termination):
+        def publish(patches_path, model_path, plates, termination, **options):
             nonlocal competed
+            path = Path(patches_path)
             if path.name == "patches.json" and not competed:
                 competed = True
                 self.assertTrue(marker.is_file())
@@ -583,11 +745,12 @@ class TestRealInference(unittest.TestCase):
                 self.assertIn("inference directory already reserved", stderr.getvalue())
                 self.assertTrue(marker.is_file())
                 self.assertFalse(path.exists())
-            return original_write(path, parameters, termination)
+            return original_write(patches_path, model_path, plates, termination, **options)
 
         with patch.object(inference_impl, "load_checkpoint_model",
                           wraps=inference_impl.load_checkpoint_model) as load, \
-             patch.object(inference_impl, "write_prediction_json", side_effect=publish), \
+             patch.object(inference_impl, "write_inference_geometry_exports",
+                          side_effect=publish), \
              patch.object(RGFormer, "decode_step", decode):
             result = self.deploy(out, weights="raw", timeout_seconds=10.)
         self.assertTrue(competed)
@@ -639,7 +802,7 @@ class TestRealInference(unittest.TestCase):
         self.assertEqual(set(p.name for p in out.iterdir()), set(INFERENCE_FILENAMES))
         self.assertEqual(json.loads((out/"run.json").read_text())["weights_kind"], "ema")
 
-    def test_inference_reservation_failure_retry_and_partial_publication(self):
+    def test_inference_reservation_failure_and_group_export_retry(self):
         atomic_save_checkpoint(self.model, self.payload)
         out = self.root/"retry"
         out.mkdir()
@@ -662,19 +825,14 @@ class TestRealInference(unittest.TestCase):
         self.assertFalse(marker.exists())
 
         partial = self.root/"partial export"
-        with patch.object(inference_impl, "write_plate_ply",
+        with patch.object(inference_impl, "write_inference_geometry_exports",
                           side_effect=OSError("injected mesh failure")):
             with self.assertRaisesRegex(OSError, "injected mesh failure"):
                 self.deploy(partial, timeout_seconds=10.)
-        # Preserve the complete first file, but no completion record;
-        # release only our marker. Existing result names still block retry.
-        self.assertEqual(set(p.name for p in partial.iterdir()), {"patches.json"})
-        before = (partial/"patches.json").read_bytes()
-        with patch.object(inference_impl, "load_checkpoint_model",
-                          side_effect=AssertionError("loaded despite partial results")):
-            with self.assertRaises(FileExistsError):
-                self.deploy(partial)
-        self.assertEqual((partial/"patches.json").read_bytes(), before)
+        # The grouped writer stages all geometry files before publishing any;
+        # an export failure leaves no misleading partial geometry set.
+        self.assertEqual(list(partial.iterdir()), [])
+        self.assertTrue(self.deploy(partial, timeout_seconds=10.).normal_eos)
 
     def test_actual_add_and_partial_numerical_error(self):
         atomic_save_checkpoint(self.model, self.payload)

@@ -1,12 +1,12 @@
-# RGFormer 当前工程状态 · v4.1.307 / EC-307
+# RGFormer 当前工程状态 · v4.1.308 / EC-308
 
-当前基线：v4.1.307 / EC-307；输入 v4.1.306 / `d7fb645638692cebf36894f4495e329b6cf064a6`（ZIP SHA256 `1e7aac94276761f0fab3e3ff3e698a4596ca2d780d15b604cb9fcf66bf65bee5`）；下一次有效生产修复为 EC-308。
+当前基线：v4.1.308 / EC-308；输入 v4.1.307 / `f17fbb48a5d4c16a79f036f27afbd9a775f0f551`（ZIP SHA256 `2da557660d9e9276135d7eaae7e5b667f1fb31395f7dff836ed2d76038074fab`）；下一次有效生产修复为 EC-309。
 
-**本轮生产优化：大型预测板件记录有界分批 JSON 原子导出。** `write_prediction_json()` 由独立推理直接调用，复用 `prediction_document()` 的 Schema-1 元数据、几何校验与 ADD 顺序字段构造；逐板产生记录，最多128条组成一个编码批次，写入 EC-301 同目录私有临时文件。不再构造完整 Python patches 列表，也不构造整份 JSON 字符串。原 UTF-8、严格有限值、字段顺序、缩进、换行、异常清理、无覆盖发布及 run.json 最后发布均保持。原 `prediction_document()` 和通用 `write_json_result()` 接口保留；批大小不是板数限制，不改变生成、训练、配置或依赖。
+**本轮生产优化：独立推理板件快照有界转换与共享批次导出。** `write_inference_geometry_exports()` 直接消费 `GenerationResult.plates` 中的 CPU FP32 快照，每次最多4096板件转换为临时 FP64 参数数组，同一批次复用于 Schema-1 JSON、实体 PLY 和可选中面 PLY；JSON 编码最多128条一批。独立推理不再构造完整 FP64 参数银行，也不重复为实体/中面分别转换。三个几何文件先写入各自同目录私有临时文件，全部完成并 fsync 后按原顺序逐个无覆盖发布；写入阶段失败时不发布几何文件，发布冲突时保留已成功发布文件，仍非跨文件事务。原 JSON 字节、PLY 顶点/面顺序、坐标精度、着色、单文件原子发布及 run.json 最后发布保持。正式评价仍使用 `parameters_from_plates()` 完整 FP64 路径；生成板数无上限，不改变模型、训练、配置、数据契约或依赖。
 
-**实测：** 20,000条合成板件、8,385,149字节 JSON 与原物化文档+流式写入路径逐字节一致。预先加载依赖并构造 FP64 参数数组后，tracemalloc 导出阶段额外分配峰值从22,063,459字节降至310,360字节（98.59%下降）；单次启用 tracemalloc 的计时约1.848s→0.973s，仅为合成微测，不代表真实吞吐或 RSS。 `python -m unittest -q tests.inference_exports`：19项通过，8.371s，0失败/错误/跳过。
+**实测：** 20,000条合成板件的 JSON、实体 PLY、中面 PLY 与旧参数银行路径逐字节一致。tracemalloc 导出阶段额外 Python 分配峰值16,532,864→3,704,932字节（降低77.59%）；同次计时1.910s→1.687s，未跟踪计时0.448s→0.438s，仅为合成 CPU 微测。`python -m unittest -q tests.inference_exports tests.geometry_metrics tests.checkpoint_files`：96项通过，27.390s，0失败/错误/跳过；未重跑全量 `test_core`。
 
-**剩余边界：** 本轮只消除完整 Python 板件文档与整份序列化文本的额外保留；`GenerationResult.plates`、`parameters_from_plates()` 的完整 FP64 参数银行及 `_parameters()` 的校验/必要类型提升仍随板件数增长，不宣称全流程固定内存。目标 Windows/Python3.11/CUDA/BF16、真实超长生成的端到端 RSS/耗时、磁盘满/权限、特殊文件系统、第三方 JSON/PLY、真实数据库学习及 P5 待统一验证。未重跑全量 `test_core`、完整训练或其他模块回归；EC-01 至 EC-306 全部有效待验保留。
+**剩余边界：** `GenerationResult.plates` 本身仍随生成板数增长；正式评价仍需 `parameters_from_plates()` 完整 FP64 参数银行以供全量随机访问。独立推理导出新增数值临时数组按4096板件分块，未宣称整个生成流程固定内存。目标 Windows/Python3.11/CUDA/BF16、真实超长生成端到端 RSS/耗时、磁盘满/权限、特殊文件系统、第三方 JSON/PLY、真实数据库学习及 P5 待统一验证。未重跑全量 `test_core` 或完整训练；EC-01 至 EC-307 全部有效待验保留。
 
 历轮施工证据统一查阅 `CONSTRUCTION_REPORT.md`，全部有效待验查阅 `DEFERRED_VALIDATION.md`，验收状态查阅 `CONSTRUCTION_CHECKLIST.md`。整理前入口文档原文保留在 Git 提交 `d2f9f55563fb46d408998572d47e1f47bae85836`（例如 `git show d2f9f55563fb46d408998572d47e1f47bae85836:AGENTS.md`），不在现行入口反复复制历史记录。
 
@@ -35,10 +35,10 @@
 | `rgformer/evaluation.py`（EC-10） | 固定身份单样本基础 loader、生成/读取/评分失败保留、K 等权归约、有效距离与板数、舍入字典序 best、raw/EMA 独立 CPU 快照、原位严格权重加载、训练模式/运行设置/Python/NumPy/Torch CPU/CUDA RNG finally 恢复、取消/不可恢复异常仅诊断、不返回可选优报告；同一内核已供独立 checkpoint 评价 |
 | `rgformer/checkpoint.py`（EC-11） | schema2 last/best、首次无覆盖原子发布及已拥有文件的原子替换（EC-302）、run 目录归属永久独占及 best/last 来源一致性（EC-304）、真实正式评价保存回调、严格 weights-only CPU 加载与 raw/EMA 选择、自包含配置及来源校验、模型改名迁移 |
 | `rgformer/runtime_errors.py`（EC-10/11） | 输入采样/生成/传输/评分共用执行错误分类；未知 worker/契约错误不吞掉 |
-| `rgformer/export.py`、`inference.py`（EC-12） | 统一加载/采样/生成；schema1 预测 JSON、run.json、厚板及可选中面/完整 XYZ、单对象参考 PLY；float64 坐标、三角面外向绕序；EC-301 JSON/PLY 同目录暂存、flush/fsync 后单文件原子不覆盖发布，失败不留残缺最终文件，run.json 最后发布；EC-303 评价结果目录独占标记、计算前双重预检、异常释放及保留已发布文件；EC-305 独立推理独立命名空间预留与加载前拒绝竞争；EC-306 预测 JSON 直接流式序列化至原子临时文件，避免完整文本副本；EC-307 独立推理有界分批构造/编码板件记录，避免完整 Python patches 文档，兼容原字节格式 |
+| `rgformer/export.py`、`inference.py`（EC-12） | 统一加载/采样/生成；schema1 预测 JSON、run.json、厚板及可选中面/完整 XYZ、单对象参考 PLY；float64 坐标、三角面外向绕序；EC-301 JSON/PLY 同目录暂存、flush/fsync 后单文件原子不覆盖发布，失败不留残缺最终文件，run.json 最后发布；EC-303 评价结果目录独占标记、计算前双重预检、异常释放及保留已发布文件；EC-305 独立推理独立命名空间预留与加载前拒绝竞争；EC-306 预测 JSON 直接流式序列化至原子临时文件；EC-307 JSON 板件记录有界批次编码；EC-308 独立推理共用一个有界 FP64 数值批次写出 JSON/实体 PLY/可选中面 PLY，避免完整参数银行和重复转换，保持原字节格式及逐文件无覆盖发布 |
 | `rgformer/run_logging.py`（EC-13） | 单 run 独占 JSONL、训练/正式评价 CSV、真实 TensorBoard 标量；启动/阶段/实际 update/逐样本评价/保存/失败/完成日志，空值语义及资源关闭 |
 | `diagnose.py`、`rgformer/diagnostics.py`、`measurement.py`（EC-16） | 真实 stage-prefix 训练和独立 checkpoint 推理的独立性能诊断；真实 DataLoader/一次编码/固定 K/V/GC/CGC/增量解码/匹配/反向/AdamW/EMA/生成同步、可选实际 SDPA 算子、CUDA allocator 峰值及异常证据；正式路径无 collector，不改变行为。 |
-| `test_core.py`、`tests/` | 全部统一测试入口与截至 EC-307 的真实专项测试保留；历史证据见 CONSTRUCTION_REPORT.md，现行待验见 DEFERRED_VALIDATION.md |
+| `test_core.py`、`tests/` | 全部统一测试入口与截至 EC-308 的真实专项测试保留；历史证据见 CONSTRUCTION_REPORT.md，现行待验见 DEFERRED_VALIDATION.md |
 
 ## 当前验证和剩余范围
 
@@ -121,7 +121,7 @@
 
 ## 当前重点与继续施工
 
-- 从 EC-307 / v4.1.307 基线接续；下一正式施工轮为 EC-308。以 AGENTS.md 的恢复施工入口为准，先复现再修复，不虚增 EC 或工程版本。
-- 原 EC-01 至 EC-306 有效待验、历史实测与既有测试均保留，具体见 CONSTRUCTION_REPORT.md、DEFERRED_VALIDATION.md 与 CONSTRUCTION_CHECKLIST.md。
+- 从 EC-308 / v4.1.308 基线接续；下一正式施工轮为 EC-309。以 AGENTS.md 的恢复施工入口为准，先复现再修复，不虚增 EC 或工程版本。
+- 原 EC-01 至 EC-307 有效待验、历史实测与既有测试均保留，具体见 CONSTRUCTION_REPORT.md、DEFERRED_VALIDATION.md 与 CONSTRUCTION_CHECKLIST.md。
 - 正式默认网络参数量为历史 CPU 构造实测 33,642,375；目标默认容量前后向、资源与真实数据学习未验收。
 - 按 README §7 / DESIGN §11.2 依次完成目标小容量整网、单样本学习、少量真实对象、默认容量性能、正式随机训练及独立部署。待验项不因本轮 CPU 施工删除或视为通过。

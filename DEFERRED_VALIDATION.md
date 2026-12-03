@@ -1,12 +1,12 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.307 / EC-307。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.308 / EC-308。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-输入 v4.1.243 曾完整执行 CPU `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；历史证据见 FINAL_PACKAGE_CHECK.txt。EC-292 历史执行完整数据模块89项 CPU 回归；EC-293–299 历史执行采样类70/72/74/76/78/80/82项，EC-300 输入版实际执行采样类84项 CPU 回归；EC-301 历史实际执行导出/评价/训练 CLI 相关74项测试；EC-302 历史执行权重文件8项测试全部通过；EC-303 历史执行独立评价、权重文件与推理导出80项全部通过；EC-304 历史实际执行权重文件及训练 CLI 18项（17通过、1项因 TensorBoard 缺失跳过）；EC-305 历史实际执行推理及独立评价相关23项全部通过；EC-306 历史执行导出/评价/权重相关87项全部通过；EC-307 本版执行推理/导出19项全部通过；未重跑 `test_core` 全量及目标 Windows/CUDA，不将历史 v4.1.243 全量证据视为本版重跑。目标设备、真实数据、资源及下方待验要求不据此取消。
+输入 v4.1.243 曾完整执行 CPU `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；历史证据见 FINAL_PACKAGE_CHECK.txt。EC-292 历史执行完整数据模块89项 CPU 回归；EC-293–299 历史执行采样类70/72/74/76/78/80/82项，EC-300 输入版实际执行采样类84项 CPU 回归；EC-301 历史实际执行导出/评价/训练 CLI 相关74项测试；EC-302 历史执行权重文件8项测试全部通过；EC-303 历史执行独立评价、权重文件与推理导出80项全部通过；EC-304 历史实际执行权重文件及训练 CLI 18项（17通过、1项因 TensorBoard 缺失跳过）；EC-305 历史实际执行推理及独立评价相关23项全部通过；EC-306 历史执行导出/评价/权重相关87项全部通过；EC-307 执行推理/导出19项全部通过；EC-308 本版执行推理/导出、几何评价及权重文件96项全部通过；未重跑 `test_core` 全量及目标 Windows/CUDA，不将历史 v4.1.243 全量证据视为本版重跑。目标设备、真实数据、资源及下方待验要求不据此取消。
 
-EC-300 历史生产优化为大规模 CPU 欠容量超长网格的精确补点按需物理排序。EC-301 历史修复结果文件单文件原子发布；直接相关74项测试中73项通过、1项因 TensorBoard 依赖缺失跳过。EC-302 历史修复权重首次发布竞争覆盖。EC-303 历史修复独立评价结果来源混合；EC-304 历史修复训练目录跨 run 的 best/last 来源混合；EC-305 修复同目录重复推理迟发冲突；EC-306 将大型预测 JSON 序列化改为流式原子写入；当前 EC-307 将完整物化预测文档改为有界板件记录批次编码。目标设备、特殊文件系统、真实数据及跨模块全量回归仍保持待验。
+EC-300 历史生产优化为大规模 CPU 欠容量超长网格的精确补点按需物理排序。EC-301 历史修复结果文件单文件原子发布；直接相关74项测试中73项通过、1项因 TensorBoard 依赖缺失跳过。EC-302 历史修复权重首次发布竞争覆盖。EC-303 历史修复独立评价结果来源混合；EC-304 历史修复训练目录跨 run 的 best/last 来源混合；EC-305 修复同目录重复推理迟发冲突；EC-306 将大型预测 JSON 序列化改为流式原子写入；EC-307 将完整物化预测文档改为有界板件记录批次编码；当前 EC-308 让推理直接从 CPU FP32 板件快照分批转换，并在同一批次内复用 JSON/实体/中面 PLY 参数，消除完整 FP64 参数银行及重复转换。目标设备、特殊文件系统、真实数据及跨模块全量回归仍保持待验。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -41,7 +41,7 @@ EC-300 历史生产优化为大规模 CPU 欠容量超长网格的精确补点�
 | EC-09 | CPU 大板数几何评价与真实数据 | 已通过 CPU 原始 float64、6组解析样例、独立旋转板/面积积分及固定 PCG64 逐板首覆盖积分参考；待真实工业板数、默认网格/材料采样量、跨平台数值边界和评分资源耗时。无板件数上限；临时点对板/角点对按块计算，材料 IoU 默认关闭。目标 Windows 的路径、严格 JSON 和冲突保护随整体验收复查。 |
 | EC-10 | 正式评价事务 CUDA BF16 / Windows loader / CPU-GPU 权重交换 | 已实施正式基础配置、独立 loader、固定 K、完整 raw/EMA/模式/runtime/RNG 恢复及取消语义。CPU 真实训练更新与自主生成/评分联调见 CONSTRUCTION_REPORT.md。`tests.fixed_evaluation.TestFormalTrainingIntegration.test_cuda_real_formal_training` 目标 GPU 验证真实训练/评价切换、CUDA RNG、EMA/raw CPU 快照及恢复开销、模型/优化器引用、同步/OOM 与不可恢复上下文；Windows 验证并存的训练和评价 loader、persistent workers、pin/prefetch/non_blocking 及失败/退出时资源释放。大板数/真实数据评价质量、耗时与 CPU 双快照内存未实测。 |
 | EC-11 | schema2 模型文件及独立 checkpoint 评价目标 Windows/CUDA | CPU 小容量真实 AdamW 更新后的 last/best、raw/EMA 权重选择、实际文件读回、改名迁移、原子写入故障注入及独立固定评价已通过。目标 Windows 复查同目录临时文件关闭/flush/fsync/replace、中文空格路径、真实磁盘权限/锁/写满异常、默认容量文件大小、保存/加载峰值主存与耗时；目标 CUDA 验证 CPU 加载后唯一 live model 移至 GPU、BF16 自主生成/评分及实际输出。独立 checkpoint 评价 CLI 默认 CUDA:0；CPU 内部显式诊断不替代目标 CLI 实机验收。 |
-| EC-12 | 独立推理 CLI、PLY 与目标 Windows/CUDA | 小容量真实 CPU 模型严格加载、实际 ADD/EOS、空 EOS、部分失败、超时/取消及采样异常诊断，schema1/PLY 独立字节读回与可选输出已通过。目标 Windows/Python3.11/CUDA BF16 验证生产 `infer.py`（默认 CUDA:0）、中文空格路径、磁盘/文件权限、完整输入与大板数导出内存耗时、第三方 `plyfile`/可视化软件读回（当前缺少 plyfile），真实模型学习质量与资源异常恢复待验。CPU 内部显式诊断不替代目标 CLI。 |
+| EC-12 | 独立推理 CLI、PLY 与目标 Windows/CUDA | 小容量真实 CPU 模型严格加载、实际 ADD/EOS、空 EOS、部分失败、超时/取消及采样异常诊断，schema1/PLY 独立字节读回与可选输出已通过；EC-308 新增同一有界 FP64 批次写出 JSON/实体/中面 PLY、写入失败清理与晚发冲突保全。目标 Windows/Python3.11/CUDA BF16 验证生产 `infer.py`（默认 CUDA:0）、中文空格路径、磁盘/文件权限、真实超长输入端到端 RSS/耗时、第三方 `plyfile`/可视化软件读回（当前缺少 plyfile），真实模型学习质量与资源异常恢复待验。CPU 内部显式诊断不替代目标 CLI。 |
 | EC-13 | 训练 CLI 日志、TensorBoard、目标环境异常关闭 | CPU 真实小容量两阶段 train.main、固定评价、last 写入、JSONL/CSV 读回、中文空格目录、取消保留先前 last 及日志失败退出已验证。当前缺 TensorBoard；使用测试替身核对实际标量调用与缺失值处理，未验证真实 event 文件。安装原依赖后执行 `tests.training_cli.TestTrainingCLI.test_actual_tensorboard_event_readback`，再在 Windows/Python3.11/CUDA 环境运行 smoke CLI，检查 TensorBoard 读回、日志刷新、Ctrl+C/worker 退出、真实磁盘权限与写满异常、阶段及评价长时间运行。A10 已完成 CPU 实际训练→独立评价→独立推理→JSON 评价，目标 CLI 待验；不以注入测试代替真实设备验收。 |
 | EC-14 | A10 目标环境完整 CLI 闭环与恢复边界 | CPU 使用 smoke 配置副本完成真实训练、正式固定评价、实际 last、独立 EMA 评价、移名权重推理和实际 JSON/PLY 再评价（2 update、4 draws、K=5；真实 timeout，未伪造 best）；1 秒诊断保护仅用于本次 CPU 测试。目标 Windows/CUDA 默认 CLI、原配置运行保护、真实 TensorBoard、实际 EOS/学习质量及 GPU RNG/权重恢复故障仍待验；恢复失败的 CPU 注入专项已通过。 |
 | EC-15 | 大型 TXT 紧凑读取、重叠静态邻域尺度与稳定 FP32 RMS | 同一500,000行文件的 CPU 前后 FP32 字节摘要完全一致；单机读取耗时和进程峰值增量实测降低；重叠 K 静态张量字节数与准备耗时对比见施工报告。CPU 新增极端有限 RMS/溢出半径、缓存配置隔离和实际 GC 梯度测试通过。目标 Windows/Python3.11、真实大型工业文件、并行 worker/预取内存与持续吞吐，CUDA direct/mm/auto、可选特征值、相同/重叠 K、半径检查同步代价与稳定 RMS/整网 BF16 checkpoint 前后向仍待验。不要把 CPU 缓存微测量当成整网 GPU 加速。 |
@@ -2786,4 +2786,19 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu（CUDA 不可用），Geometry EMA �
 - `tests.inference_exports.TestPLYGeometry.test_prediction_writer_validation_and_atomic_failure`
 - `tests.inference_exports.TestRealInference.test_competing_inferences_rejected_before_model_load`
 - `python -m unittest -q tests.inference_exports`（本轮19项通过）
+- `python -m unittest -v test_core`（统一待验）
+
+## EC-308 · 独立推理板件快照有界转换与共享批次导出
+
+- Linux/Python 3.13 CPU 已验证 `write_inference_geometry_exports()` 直接消费 CPU FP32 Plate 快照，以最多4096板件一个临时 FP64 参数块，同时写入 Schema-1 JSON、实体 PLY 与可选中面 PLY；JSON 最多128条编码一批。20,000条合成板件的三个输出与旧完整参数银行路径逐字节一致。
+- 导出组先将所有请求文件写入各自同目录私有临时文件并 flush/fsync，再按 JSON、实体、中面顺序逐个无覆盖发布。写入阶段失败不发布几何最终文件；若发布阶段晚发目标冲突，先前已发布的完整文件保留，未发布临时文件清理。仍不是跨文件事务；`run.json` 在该组及可选 XYZ 发布后最后写入。
+- 20,000条合成板件的导出阶段 Python 分配峰值16,532,864→3,704,932字节（tracemalloc，降低77.59%）；同次耗时1.910s→1.687s，未跟踪单次计时0.448s→0.438s。只统计 Python 分配，不是进程 RSS，CPU 微测不代表真实网络生成或目标设备性能。
+- `tests.inference_exports tests.geometry_metrics tests.checkpoint_files` 96项全部通过；推理/导出模块25项通过。未重跑全量 `test_core`、完整训练、目标 Windows/Python3.11/CUDA/BF16、真实超长推理、第三方 PLY/JSON 消费端、磁盘满/权限/特殊文件系统及 P5。`GenerationResult.plates` 仍随板数增长；正式评价仍保留全量 `parameters_from_plates()`，只消除独立推理导出阶段的全量 FP64 银行。
+
+统一专项入口：
+
+- `tests.inference_exports.TestPLYGeometry.test_combined_inference_exports_reuse_chunks_and_match_legacy_bytes`
+- `tests.inference_exports.TestPLYGeometry.test_combined_inference_export_failure_and_late_conflict`
+- `tests.inference_exports.TestRealInference.test_inference_exports_cpu_snapshots_without_full_parameter_bank`
+- `python -m unittest -q tests.inference_exports tests.geometry_metrics tests.checkpoint_files`（本轮96项通过）
 - `python -m unittest -v test_core`（统一待验）

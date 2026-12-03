@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.307 / EC-307。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-306 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.308 / EC-308。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-307 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
 
 ## P0 · 数据与基础接口
 
@@ -1355,3 +1355,18 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项实�
 - `tests.inference_exports.TestPLYGeometry.test_prediction_writer_validation_and_atomic_failure`
 - `tests.inference_exports.TestRealInference.test_competing_inferences_rejected_before_model_load`
 - `python -m unittest -q tests.inference_exports`（本轮19项通过）
+
+## EC-308 · 独立推理板件快照有界转换与共享批次导出
+
+- [x] 推理直接传递 CPU FP32 `Plate` 快照；最多4096板件转为临时 FP64 参数块，同一块复用于 Schema-1 JSON、实体 PLY 和可选中面 PLY，不构造全量参数银行，不重复转换两种网格。
+- [x] 保持 JSON/PLY 输出字节、字段/ADD 顺序、坐标精度、面拓扑与颜色；空输出、非有限/非法几何、写入失败清理、晚发文件名冲突保全及 `run.json` 最后发布均有专项回归。
+- [x] 20,000板件合成对比：JSON、实体 PLY、中面 PLY 与旧参数银行路径逐字节一致；tracemalloc 导出阶段 Python 峰值分配降低77.59%。该数据不是 RSS 或目标设备性能。
+- [x] `tests.inference_exports tests.geometry_metrics tests.checkpoint_files` 共96项通过，0失败/错误/跳过；推理/导出专项25项通过。
+- [ ] Windows/Python3.11、CUDA/BF16、真实超长生成端到端 RSS/耗时、磁盘满/权限、特殊文件系统、第三方 JSON/PLY 消费端及 P5 统一待验；不将本轮 CPU 微测视为目标验收。
+
+专项入口：
+
+- `tests.inference_exports.TestPLYGeometry.test_combined_inference_exports_reuse_chunks_and_match_legacy_bytes`
+- `tests.inference_exports.TestPLYGeometry.test_combined_inference_export_failure_and_late_conflict`
+- `tests.inference_exports.TestRealInference.test_inference_exports_cpu_snapshots_without_full_parameter_bank`
+- `python -m unittest -q tests.inference_exports tests.geometry_metrics tests.checkpoint_files`（本轮96项通过）

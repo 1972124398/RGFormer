@@ -1,7 +1,7 @@
 """Exclusive result publication and normalized-coordinate geometry export (DESIGN §10.2)."""
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from itertools import islice
 import json
@@ -13,7 +13,7 @@ import uuid
 import numpy as np
 
 from ._fp64_words import exact_dyadic_dot
-from .geometry import MIDPLANE_CORNER_SIGNS
+from .geometry import MIDPLANE_CORNER_SIGNS, Plate
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -113,6 +113,90 @@ def _write_exclusive(path: str | Path, writer: Callable, *, mode: str,
                 temporary.unlink(missing_ok=True)
             except OSError as cleanup_error:
                 exc.add_note(f"result temporary cleanup failed: {cleanup_error!r}")
+        raise
+
+
+def _write_exclusive_group(outputs, writer: Callable) -> None:
+    """Write related files from one bounded pass, publishing each atomically.
+
+    All private files are fully written and fsynced before the first final
+    name is published. Publication remains per-file, not a multi-file
+    transaction: if a later destination conflicts, earlier complete files
+    remain and every unpublished temporary is removed.
+    """
+    outputs = tuple(outputs)
+    entries = []
+    try:
+        paths = [Path(spec[0]) for spec in outputs]
+        if len(set(path.resolve() for path in paths)) != len(paths):
+            raise ValueError("exclusive result group contains duplicate destinations")
+        for path, mode, encoding, newline in outputs:
+            path = Path(path)
+            if mode not in ("w", "wb"):
+                raise ValueError("result writer mode must be text or binary write")
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+            for _ in range(100):
+                candidate = path.with_name(f".rgformer-result-{uuid.uuid4().hex}.tmp")
+                try:
+                    descriptor = os.open(candidate, flags, 0o666)
+                except FileExistsError:
+                    continue
+                break
+            else:
+                raise FileExistsError(f"could not reserve a temporary result beside {path}")
+            try:
+                if mode == "w":
+                    stream = os.fdopen(descriptor, mode, encoding=encoding or "utf-8",
+                                       newline=newline or "\n")
+                else:
+                    stream = os.fdopen(descriptor, mode)
+            except BaseException:
+                try:
+                    os.close(descriptor)
+                except OSError:
+                    pass
+                try:
+                    candidate.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
+            entries.append([path, candidate, stream])
+
+        writer(tuple(entry[2] for entry in entries))
+        for _, _, stream in entries:
+            stream.flush()
+            os.fsync(stream.fileno())
+        for entry in entries:
+            entry[2].close()
+            entry[2] = None
+
+        for entry in entries:
+            path, temporary, _ = entry
+            if os.name == "nt":
+                os.rename(temporary, path)
+                entry[1] = None
+            else:
+                os.link(temporary, path)
+                try:
+                    temporary.unlink()
+                except OSError as cleanup_error:
+                    _LOGGER.warning(
+                        "published result but could not remove temporary file %s: %r",
+                        temporary, cleanup_error,
+                    )
+                entry[1] = None
+    except BaseException as exc:
+        for _, temporary, stream in entries:
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError as close_error:
+                    exc.add_note(f"result temporary close failed: {close_error!r}")
+            if temporary is not None:
+                try:
+                    temporary.unlink(missing_ok=True)
+                except OSError as cleanup_error:
+                    exc.add_note(f"result temporary cleanup failed: {cleanup_error!r}")
         raise
 
 
@@ -255,6 +339,47 @@ def _parameters(parameters: Mapping) -> tuple[np.ndarray, ...]:
     return tuple(arrays)
 
 
+def _parameter_source(
+        parameters: Mapping | Sequence[Plate]
+) -> tuple[int, tuple[np.ndarray, ...] | None, Sequence[Plate] | None]:
+    """Select an already-materialized array bank or bounded Plate source.
+
+    Evaluation deliberately keeps its full float64 parameter bank because
+    the scorer needs random access to all plates. Independent inference only
+    serializes the accepted CPU FP32 snapshots, so it can retain those small
+    snapshots and promote one export chunk at a time instead.
+    """
+    if isinstance(parameters, Mapping):
+        arrays = _parameters(parameters)
+        return len(arrays[0]), arrays, None
+    if isinstance(parameters, Sequence) and not isinstance(
+            parameters, (str, bytes, bytearray)):
+        return len(parameters), None, parameters
+    raise TypeError("export parameters must be a field mapping or a sequence of Plate snapshots")
+
+
+def _plate_snapshot_values(plate: Plate) -> tuple[np.ndarray, ...]:
+    """Read one accepted CPU FP32 snapshot without promotion."""
+    if not isinstance(plate, Plate):
+        raise TypeError("plate snapshot sequence must contain Plate values")
+    plate.validate_shapes()
+    if plate.center.device.type != "cpu" or len(plate.center) != 1:
+        raise ValueError("expected one accepted CPU plate per ADD")
+    return tuple(getattr(plate, key).detach().numpy()[0] for key in _FIELDS)
+
+
+def _plate_parameter_arrays(plates: Sequence[Plate]) -> tuple[np.ndarray, ...]:
+    """Promote one bounded group of accepted CPU snapshots to float64."""
+    count = len(plates)
+    arrays = tuple(np.empty((count, *tail), dtype=np.float64) for tail in _SHAPES)
+    for index, plate in enumerate(plates):
+        for value, target in zip(_plate_snapshot_values(plate), arrays):
+            # Assignment promotes the stored FP32 value exactly to float64;
+            # no reparameterization or rotation repair is performed.
+            target[index] = value
+    return _parameters(dict(zip(_FIELDS, arrays)))
+
+
 def _prediction_metadata(termination: str) -> dict:
     from .data import GEOMETRY_METADATA
 
@@ -282,18 +407,31 @@ def prediction_document(parameters: Mapping, termination: str) -> dict:
     return dict(metadata, patches=list(_prediction_patches(arrays)))
 
 
-def write_prediction_json(path: str | Path, parameters: Mapping,
+def write_prediction_json(path: str | Path, parameters: Mapping | Sequence[Plate],
                           termination: str) -> None:
     """Publish a schema-1 prediction with bounded patch encoding batches.
 
-    Validate the same geometry/termination as prediction_document before
-    publication. The numeric parameter arrays still belong to the caller (or
-    are promoted by _parameters); only the additional Python patch objects
-    and their JSON text are streamed. Preserve the legacy indent=2 layout,
-    UTF-8, field order, numeric representations and final newline.
+    A field mapping follows the legacy validated array path. A Sequence of
+    accepted CPU Plate snapshots is promoted in bounded batches, avoiding an
+    inference-only full float64 bank. Invalid later batches still fail the
+    private atomic write and never publish a partial final file. Preserve the
+    legacy indent=2 layout, UTF-8, field order, numeric representations and
+    final newline.
     """
     metadata = _prediction_metadata(termination)
-    arrays = _parameters(parameters)
+    count, arrays, plates = _parameter_source(parameters)
+
+    def records():
+        if arrays is not None:
+            yield from _prediction_patches(arrays)
+            return
+        for start in range(0, count, _PREDICTION_JSON_CHUNK):
+            end = min(start + _PREDICTION_JSON_CHUNK, count)
+            batch_arrays = _plate_parameter_arrays(plates[start:end])
+            for item in _prediction_patches(batch_arrays):
+                item["patch_id"] += start
+                item["step"] += start
+                yield item
 
     def write(stream):
         encoder = json.JSONEncoder(ensure_ascii=False, allow_nan=False, indent=2)
@@ -303,7 +441,7 @@ def write_prediction_json(path: str | Path, parameters: Mapping,
         # subclasses / private JSONEncoder internals.
         stream.write(encoder.encode(metadata)[:-2])
         stream.write(',\n  "patches": [')
-        patches = _prediction_patches(arrays)
+        patches = records()
         first = True
         # Encoding a small list amortizes encoder construction and avoids
         # creating a fresh recursive encoder for every single patch.
@@ -408,7 +546,7 @@ def _vertices(center, rotation, extent, thickness, midplanes):
     return _restore_vertex_coordinates(vertices, center, rotation, sizes, signs)
 
 
-def write_plate_ply(path: str | Path, parameters: Mapping, *,
+def write_plate_ply(path: str | Path, parameters: Mapping | Sequence[Plate], *,
                     midplanes: bool = False, color_by_patch: bool = False) -> None:
     """One independent mesh per plate, no welding, clipping or Boolean union.
 
@@ -418,8 +556,7 @@ def write_plate_ply(path: str | Path, parameters: Mapping, *,
     a geometry or I/O failure cannot leave a partial final-name PLY. Empty
     meshes contain both zero-count elements.
     """
-    arrays = _parameters(parameters)
-    n = len(arrays[0])
+    n, arrays, plates = _parameter_source(parameters)
     per_plate = 4 if midplanes else 8
     template = _MID_FACES if midplanes else _SOLID_FACES
     # This is only a serialization representation limit, never a generation
@@ -431,7 +568,9 @@ def write_plate_ply(path: str | Path, parameters: Mapping, *,
         stream.write(_header(n * per_plate, n * len(template), color_by_patch))
         for start in range(0, n, _CHUNK):
             end = min(start + _CHUNK, n)
-            vertices = _vertices(*(a[start:end] for a in arrays), midplanes)
+            chunk = (tuple(a[start:end] for a in arrays) if arrays is not None
+                     else _plate_parameter_arrays(plates[start:end]))
+            vertices = _vertices(*chunk, midplanes)
             colors = None
             if color_by_patch:
                 colors = np.repeat(_PALETTE[np.arange(start, end) % len(_PALETTE)],
@@ -446,6 +585,98 @@ def write_plate_ply(path: str | Path, parameters: Mapping, *,
             stream.write(faces.tobytes())
 
     _write_exclusive(path, write, mode="wb")
+
+
+def write_inference_geometry_exports(
+        patches_path: str | Path, model_path: str | Path,
+        plates: Sequence[Plate], termination: str, *,
+        midplanes_path: str | Path | None = None,
+        color_by_patch: bool = False) -> None:
+    """Stream one inference snapshot sequence to JSON and its requested PLYs.
+
+    The same bounded float64 parameter chunk feeds the JSON records, solid
+    mesh and optional midplane mesh. This avoids both a full-sequence
+    parameter bank and repeated conversion passes when inference exports more
+    than one geometry view. Every final file is still individually published
+    without replacement after its private content is complete.
+    """
+    if not isinstance(plates, Sequence) or isinstance(plates, (str, bytes, bytearray)):
+        raise TypeError("inference export requires a sequence of Plate snapshots")
+    metadata = _prediction_metadata(termination)
+    count = len(plates)
+    per_plate = 8
+    if count * per_plate > np.iinfo(np.int32).max + 1:
+        raise OverflowError("PLY vertex index exceeds signed int32 representation")
+    outputs = [
+        (patches_path, "w", "utf-8", "\n"),
+        (model_path, "wb", None, None),
+    ]
+    if midplanes_path is not None:
+        outputs.append((midplanes_path, "wb", None, None))
+
+    def write(streams):
+        json_stream, solid_stream = streams[:2]
+        mid_stream = streams[2] if midplanes_path is not None else None
+        encoder = json.JSONEncoder(ensure_ascii=False, allow_nan=False, indent=2)
+        json_stream.write(encoder.encode(metadata)[:-2])
+        json_stream.write(',\n  "patches": [')
+        solid_stream.write(_header(count * 8, count * len(_SOLID_FACES), color_by_patch))
+        if mid_stream is not None:
+            mid_stream.write(_header(count * 4, count * len(_MID_FACES), color_by_patch))
+
+        first = True
+        for start in range(0, count, _CHUNK):
+            end = min(start + _CHUNK, count)
+            arrays = _plate_parameter_arrays(plates[start:end])
+
+            # JSON uses smaller encoding batches, but reuses this same
+            # bounded numeric chunk instead of promoting the snapshots again.
+            records = _prediction_patches(arrays)
+            while batch := list(islice(records, _PREDICTION_JSON_CHUNK)):
+                for item in batch:
+                    item["patch_id"] += start
+                    item["step"] += start
+                json_stream.write("\n" if first else ",\n")
+                body = encoder.encode(batch)[2:-2]
+                json_stream.write("  " + body.replace("\n", "\n  "))
+                first = False
+                del batch, body
+
+            palette = (_PALETTE[np.arange(start, end) % len(_PALETTE)]
+                       if color_by_patch else None)
+            solid_colors = (np.repeat(palette, 8, axis=0)
+                            if palette is not None else None)
+            solid_vertices = _vertices(*arrays, False)
+            _write_vertices(solid_stream, solid_vertices, solid_colors)
+            mid_colors = None
+            mid_vertices = None
+            if mid_stream is not None:
+                mid_colors = (np.repeat(palette, 4, axis=0)
+                              if palette is not None else None)
+                mid_vertices = _vertices(*arrays, True)
+                _write_vertices(mid_stream, mid_vertices, mid_colors)
+            # Do not retain the previous numeric/vertex chunk while the next
+            # chunk is being assembled.
+            del arrays, palette, solid_colors, solid_vertices, mid_colors, mid_vertices
+
+        json_stream.write("]\n}\n" if first else "\n  ]\n}\n")
+        for start in range(0, count, _CHUNK):
+            end = min(start + _CHUNK, count)
+            solid_indices = (_SOLID_FACES[None, :, :]
+                             + 8 * np.arange(start, end)[:, None, None])
+            solid_faces = np.empty((end - start) * len(_SOLID_FACES), dtype=_FACE)
+            solid_faces["count"] = 3
+            solid_faces["vertex_indices"] = solid_indices.reshape(-1, 3)
+            solid_stream.write(solid_faces.tobytes())
+            if mid_stream is not None:
+                mid_indices = (_MID_FACES[None, :, :]
+                               + 4 * np.arange(start, end)[:, None, None])
+                mid_faces = np.empty((end - start) * len(_MID_FACES), dtype=_FACE)
+                mid_faces["count"] = 3
+                mid_faces["vertex_indices"] = mid_indices.reshape(-1, 3)
+                mid_stream.write(mid_faces.tobytes())
+
+    _write_exclusive_group(outputs, write)
 
 
 def write_xyz_ply(path: str | Path, xyz) -> None:
