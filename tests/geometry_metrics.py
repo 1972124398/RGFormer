@@ -1438,6 +1438,170 @@ class TestSurfaceMetrics(unittest.TestCase):
                     local,nearest.copy(),c,r,h,lambda: pairs > 0)
         self.assertGreater(pairs,0)
 
+    def test_surface_streamed_large_target_bank_and_release(self):
+        from rgformer import metrics
+        n = 4099  # actual default admission and a non-full final block
+        centers = np.zeros((n, 3), dtype=np.float64)
+        centers[:, 0] = (np.arange(n) + 1) * 8.
+        centers[:, 2] = .125
+        centers[-1, 0] = 0.
+        target = metrics._PlateSet.read({
+            "center": centers,
+            "rotation": np.broadcast_to(np.eye(3), (n, 3, 3)).copy(),
+            "extent": np.full((n, 2), 2.),
+            "thickness": np.full((n, 1), .25),
+        })
+        source = metrics._PlateSet.read(geometry(board(), board((8., 0., 0.))))
+        refs = []
+        transformed = 0
+        original = metrics._local_transform
+
+        def observe(c, R, centers, rotations, **kwargs):
+            nonlocal transformed
+            result = original(c, R, centers, rotations, **kwargs)
+            transformed += len(centers)
+            refs.append(weakref.ref(result[1]))
+            return result
+
+        points = np.array([[0., 0., 0.], [.5, -.5, 0.]])
+        with patch.object(metrics, "_local_transform", new=observe):
+            search = metrics._SurfaceDistance(source, 0, target, 128, None)
+            self.assertTrue(search._streamed)
+            self.assertEqual(search.seed, ((n - 1) // 128, (n - 1) % 128))
+            self.assertEqual(search._bounds.nbytes, n * 8)
+            self.assertEqual(sum(ref() is not None for ref in refs), 1)
+            np.testing.assert_array_equal(search.nearest(points), [.125, .125])
+            # No rejected transform block is rebuilt.
+            self.assertEqual(transformed, n)
+            del search
+        self.assertTrue(all(ref() is None for ref in refs))
+
+        # Production directional integration must release one source's
+        # bank before entering the next source's transform sweep.
+        previous = []
+        started_second = False
+
+        def observe_sources(c, R, centers, rotations, **kwargs):
+            nonlocal started_second
+            if c[0] == 8. and not started_second:
+                self.assertTrue(previous)
+                self.assertTrue(all(ref() is None for ref in previous))
+                started_second = True
+            result = original(c, R, centers, rotations, **kwargs)
+            if c[0] == 0.:
+                previous.append(weakref.ref(result[1]))
+            return result
+
+        with patch.object(metrics, "_local_transform", new=observe_sources):
+            coverage, distance = metrics._surface_direction(
+                source, target, g=3, epsilon=.125, chunks=GeometryChunks())
+        self.assertTrue(started_second)
+        self.assertEqual(coverage, 1.)
+        self.assertEqual(math.ldexp(*distance), .125)
+
+    def test_surface_streamed_rebuild_preserves_exact_point_minimum(self):
+        from rgformer import metrics
+        # Many target blocks survive a broad source's lower bound. Exercise
+        # actual reconstruction, eviction and the independent seed across
+        # repeated point chunks, with shared and non-shared rotated axes.
+        for rotated in (False, True):
+            with self.subTest(rotated=rotated):
+                frame = rotation(.37, -.22) if rotated else np.eye(3)
+                source = metrics._PlateSet.read(geometry(
+                    board(sizes=(100., 4., .25), rotation=frame)))
+                targets = []
+                for i in range(37):
+                    R = (rotation(.1 + i*.03, -.2)
+                         if rotated and i % 3 == 1 else frame)
+                    c = frame @ np.array([(i - 18) * 2., 0., .125])
+                    targets.append(board(c, (1., 1., .25), R))
+                target = metrics._PlateSet.read(geometry(*targets))
+                points = np.column_stack((np.linspace(-38., 38., 79),
+                                          np.full(79, .2), np.zeros(79)))
+                eager = metrics._SurfaceDistance(source, 0, target, 4, None)
+                expected = np.full(len(points), np.inf)
+                for c, R, h, _, ct, rt in eager.blocks:
+                    direct = metrics._surface_distances(points, c, R, h, ct, rt)
+                    np.minimum(expected, direct.min(axis=1), out=expected)
+                np.testing.assert_array_equal(eager.nearest(points), expected)
+
+                original = metrics._local_transform
+                calls = 0
+                def observe(*args, **kwargs):
+                    nonlocal calls
+                    calls += 1
+                    return original(*args, **kwargs)
+
+                with (patch.object(metrics, "_SURFACE_STREAM_TARGETS", 0),
+                      patch.object(metrics, "_local_transform", new=observe)):
+                    streamed = metrics._SurfaceDistance(source, 0, target, 4, None)
+                    self.assertTrue(streamed._streamed)
+                    self.assertEqual(streamed.seed, eager.seed)
+                    np.testing.assert_array_equal(streamed._bounds, eager._bounds)
+                    actual = streamed.nearest(points)
+                    np.testing.assert_array_equal(actual.view(np.uint64),
+                                                  expected.view(np.uint64))
+                    self.assertGreater(calls, 10)  # at least one real rebuild
+                    self.assertLessEqual(len(streamed._cache),
+                                         metrics._SURFACE_BLOCK_CACHE)
+                    self.assertNotIn(streamed.seed[0], streamed._cache)
+                    tiled = np.concatenate([streamed.nearest(points[i:i+11])
+                                            for i in range(0, len(points), 11)])
+                    np.testing.assert_array_equal(tiled.view(np.uint64),
+                                                  expected.view(np.uint64))
+
+                # Exercise the shared production scoring entry, not only
+                # the internal nearest helper.
+                params = geometry(*targets)
+                src_params = geometry(board(sizes=(100., 4., .25), rotation=frame))
+                chunks = GeometryChunks(points=7, plates=4, corners=8)
+                cfg = rules(volume_iou=False, surface_grid_size=5)
+                expected_metrics = evaluate_geometry(params, src_params, cfg, chunks=chunks)
+                with patch.object(metrics, "_SURFACE_STREAM_TARGETS", 0):
+                    actual_metrics = evaluate_geometry(params, src_params, cfg, chunks=chunks)
+                self.assertEqual(actual_metrics, expected_metrics)
+
+    def test_surface_streamed_late_validation_and_cooperative_cancel(self):
+        from rgformer import metrics
+        source = metrics._PlateSet.read(geometry(board((1.e308, 0., 0.))))
+        # A zero-distance first seed must not suppress a later invalid
+        # transform during the complete pre-scoring validation sweep.
+        targets = [board((1.e308, 0., 0.)) for _ in range(19)]
+        targets.append(board((-1.e308, 0., 0.)))
+        target = metrics._PlateSet.read(geometry(*targets))
+        calls = 0
+        original = metrics._local_transform
+
+        def observe(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            return original(*args, **kwargs)
+
+        with (patch.object(metrics, "_SURFACE_STREAM_TARGETS", 0),
+              patch.object(metrics, "_local_transform", new=observe),
+              np.errstate(over="raise", invalid="raise", under="ignore")):
+            with self.assertRaises(FloatingPointError):
+                metrics._SurfaceDistance(source, 0, target, 2, None)
+            self.assertEqual(calls, 10)
+            calls = 0
+            with self.assertRaisesRegex(KeyboardInterrupt, "geometry evaluation cancelled"):
+                metrics._SurfaceDistance(source, 0, target, 2, lambda: calls >= 3)
+            self.assertEqual(calls, 3)
+
+        # Interrupt a real cache-miss reconstruction in nearest(), after
+        # a successfully validated target set and a real seed query.
+        source = metrics._PlateSet.read(geometry(board(sizes=(100., 4., .25))))
+        target = metrics._PlateSet.read(geometry(*[
+            board((float(i), 0., .125), (1., 1., .25)) for i in range(20)]))
+        calls = 0
+        with (patch.object(metrics, "_SURFACE_STREAM_TARGETS", 0),
+              patch.object(metrics, "_local_transform", new=observe)):
+            search = metrics._SurfaceDistance(source, 0, target, 2, lambda: calls > 10)
+            self.assertEqual(calls, 10)
+            with self.assertRaisesRegex(KeyboardInterrupt, "geometry evaluation cancelled"):
+                search.nearest(np.array([[18., .2, 0.]]))
+            self.assertEqual(calls, 11)
+
     def test_surface_partial_zero_and_cooperative_cancel(self):
         from rgformer import metrics
         source = metrics._PlateSet.read(geometry(board()))

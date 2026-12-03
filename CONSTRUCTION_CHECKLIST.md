@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.321 / EC-321。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-320 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.322 / EC-322。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-321 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
 
 ## P0 · 数据与基础接口
 
@@ -1581,3 +1581,19 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项实�
 - `tests.geometry_metrics.TestSurfaceMetrics.test_reference_diameter_streamed_late_validation_and_cancel`
 - `python -m unittest -q tests.geometry_metrics`
 - `python -m unittest -v tests.fixed_evaluation test_core`（统一待验）
+
+
+## EC-322 · 中面最近距离的大目标变换分块缓存与源板工作区释放
+
+- [x] 大目标全部变换原序验证、连续 FP64 下界、独立种子与有限候选变换缓存；源板积分后释放搜索器，原精确距离、评分及取消不变。
+- [x] 三项新增真实专项通过；直接相关89项，88通过、1 CUDA BF16条件跳过，0失败/错误，15.506s，退出0。
+- [x] 合成50,000目标单源搜索测量，原新256点距离一致，tracemalloc峰值降低95.20%；不是端到端资源或性能证明。
+- [ ] 4096目标、超过8个板块的准入及4块缓存为内部资源策略，不是生成或评价板数上限。目标参数及每目标一个 FP64 下界仍需线性空间；单源初始全目标变换仍全部执行。重叠、极宽、旋转或其他粗筛低选择性几何可能重建大量块，多点块查询下缓存淘汰可反复重算；缓存上限不包括独立种子、正在构建的块、候选压缩及原窄相位工作区。小目标和少块大分块使用 eager 路径；不保证固定总内存、RSS 改善或所有数据提速。未重跑完整 test_core、真实长模型/数据库、Windows/Python3.11/PyTorch2.10.0 cu128/CUDA BF16、TensorBoard/第三方 PLY 或 P5；保留 EC-01 至 EC-321 全部有效待验。
+
+专项入口：
+
+- `tests.geometry_metrics.TestSurfaceMetrics.test_surface_streamed_large_target_bank_and_release`
+- `tests.geometry_metrics.TestSurfaceMetrics.test_surface_streamed_rebuild_preserves_exact_point_minimum`
+- `tests.geometry_metrics.TestSurfaceMetrics.test_surface_streamed_late_validation_and_cooperative_cancel`
+- `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`
+- `python -m unittest -v test_core（统一待验）`

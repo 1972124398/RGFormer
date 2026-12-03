@@ -1,6 +1,6 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.321 / EC-321。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.322 / EC-322。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
@@ -3026,3 +3026,22 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu（CUDA 不可用），Geometry EMA �
 - `tests.geometry_metrics.TestSurfaceMetrics.test_reference_diameter_streamed_late_validation_and_cancel`
 - `python -m unittest -q tests.geometry_metrics`
 - `python -m unittest -v tests.fixed_evaluation test_core`（统一待验）
+
+
+## EC-322 · 中面最近距离的大目标变换分块缓存与源板工作区释放
+
+**实测与验证状态：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5。三项新增专项真实执行全部通过（0.619s）；直接相关 `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation` 共89项，88通过、1项 CUDA BF16 设备条件跳过、0失败/错误，15.506s，退出码0。覆盖默认4099目标及末尾非满块、实际变换弱引用释放、源板间释放、原种子与下界、实际候选重建及淘汰、相同/不同旋转、FP64 点距离位模式、点分块、共享评价入口、晚发溢出及初扫/重建取消。原 EC-321 与新生产搜索器对同一预建50,000块同向空间分离目标（默认 plates=128，源板16×16积分点，最近板在列表中部）均返回全部256点距离0.125；单源变换初始化及查询的 tracemalloc 峰值11,205,294→538,113字节（降低95.20%），初始化后跟踪存量11,158,010→443,029字节，单次跟踪耗时0.3875→0.4091s。该测量只覆盖一个源板搜索器及其一次查询，不代表进程 RSS、端到端评价或训练收益；不宣称提速。非项目 spreadsheet runtime 启动预热告警未影响测试退出。
+
+**剩余边界：** 4096目标、超过8个板块的准入及4块缓存为内部资源策略，不是生成或评价板数上限。目标参数及每目标一个 FP64 下界仍需线性空间；单源初始全目标变换仍全部执行。重叠、极宽、旋转或其他粗筛低选择性几何可能重建大量块，多点块查询下缓存淘汰可反复重算；缓存上限不包括独立种子、正在构建的块、候选压缩及原窄相位工作区。小目标和少块大分块使用 eager 路径；不保证固定总内存、RSS 改善或所有数据提速。未重跑完整 test_core、真实长模型/数据库、Windows/Python3.11/PyTorch2.10.0 cu128/CUDA BF16、TensorBoard/第三方 PLY 或 P5；保留 EC-01 至 EC-321 全部有效待验。
+
+- 在目标 Windows/NumPy 上复验实际长参考与预测目标的普通、D4、旋转、共面、近抵消、分离、重叠、极端量级和非满尾块，核对逐点最小距离、C/Q/F、双向距离、容差、失败及取消路径。覆盖默认积分及跨多点块、少块大分块 eager 路径、缓存淘汰及真实源板间资源释放。
+- 对真实长模型比较两方向的候选率、重建次数、实际峰值 RSS 和端到端评价耗时；验证低选择性重叠场景的时间/内存折中，不将合成单源测量外推至正式训练或全部模型。
+- 完整 test_core、目标设备、正式训练及真实学习按原统一验收顺序；保留全部历史有效待验。
+
+专项入口：
+
+- `tests.geometry_metrics.TestSurfaceMetrics.test_surface_streamed_large_target_bank_and_release`
+- `tests.geometry_metrics.TestSurfaceMetrics.test_surface_streamed_rebuild_preserves_exact_point_minimum`
+- `tests.geometry_metrics.TestSurfaceMetrics.test_surface_streamed_late_validation_and_cooperative_cancel`
+- `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`
+- `python -m unittest -v test_core（统一待验）`

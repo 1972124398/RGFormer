@@ -7,6 +7,7 @@ weights. Bounded temporary pair blocks do not alter the mathematical rule.
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
@@ -1210,10 +1211,18 @@ def _surface_block_minimum(local, nearest, center_local, relative, half, cancell
     return result
 
 
+# Internal workspace policies, not geometry or point-grid limits.
+_SURFACE_STREAM_TARGETS = 4096
+_SURFACE_BLOCK_CACHE = 4
+
+
 class _SurfaceDistance:
     """Per-source exact minimum over finite target rectangles.
 
-    Store only one source's target transforms and conservative bounds.
+    Validate all target transforms and choose the same first minimum-bound
+    seed before scoring. Small target sets retain the eager transform bank.
+    Large sets retain scalar bounds, one independent seed and bounded cached
+    transform blocks, reconstructing surviving blocks in their original order.
     Seed the point-wise upper bounds with one promising real rectangle,
     then visit all remaining target blocks in their original order.
     A zero minimum is final; a target whose lower bound is strictly
@@ -1225,19 +1234,24 @@ class _SurfaceDistance:
         self.cancelled = cancelled
         self.blocks = []
         self.seed = None
-        best_lower = math.inf
+        self._source_center = source.center[i]
+        self._source_rotation = source.rotation[i]
+        self._target = target
+        self._plate_chunk = plate_chunk
         target_count = len(target)
+        self._bounds = np.empty(target_count, dtype=np.float64)
+        self._streamed = (target_count > _SURFACE_STREAM_TARGETS
+                          and target_count > 2 * _SURFACE_BLOCK_CACHE * plate_chunk)
+        # No self-capturing cached closure: eviction and destruction
+        # release physical arrays without waiting for cyclic GC.
+        self._cache = OrderedDict()
+        best_lower = math.inf
         source_half = np.array([source.extent[i, 0] * 0.5,
                                 source.extent[i, 1] * 0.5, 0.0], dtype=np.float64)
         for first in range(0, target_count, plate_chunk):
             _check_cancelled(cancelled)
-            sl = slice(first, first + plate_chunk)
-            center_local, relative, center_tail, relative_tail = _local_transform(
-                source.center[i], source.rotation[i],
-                target.center[sl], target.rotation[sl], with_tails=True)
-            _finite(center_local, "local center displacement")
-            _finite(relative, "relative rotation")
-            half = target.extent[sl] * 0.5
+            block = self._transform_block(first // plate_chunk)
+            center_local, relative, half, center_tail, relative_tail = block
             if target_count == 1:
                 # No competing rectangle: no bounding arithmetic needed.
                 lower = np.zeros(1, dtype=np.float64)
@@ -1258,30 +1272,72 @@ class _SurfaceDistance:
                     # the float64 hypot result, including subnormal bounds.
                     lower = np.nextafter(axis_bound, 0.0)
                 lower = np.where(certain, lower, 0.0)
+            index = first // plate_chunk
             j = int(np.argmin(lower))
             if lower[j] < best_lower:
                 best_lower = float(lower[j])
-                self.seed = len(self.blocks), j
-            self.blocks.append((center_local, relative, half, lower,
-                                center_tail, relative_tail))
+                self.seed = index, j
+                if self._streamed:
+                    # The seed survives cache eviction independently. Keep
+                    # its full original block for the first candidate query.
+                    self._cache.clear()
+                    self._cache[index] = block
+                    self._seed_data = tuple(a[j:j + 1].copy() for a in block)
+            bound_slice = self._bounds[first:first + plate_chunk]
+            bound_slice[...] = lower
+            if not self._streamed:
+                self.blocks.append((center_local, relative, half, bound_slice,
+                                    center_tail, relative_tail))
+            # Nonwinning physical blocks do not survive to the next slice
+            # through loop-local aliases.
+            del block, center_local, relative, half, center_tail, relative_tail
         if self.seed is None:
             raise GeometryEvaluationError("target midplanes must be nonempty")
+
+    def _transform_block(self, index):
+        first = index * self._plate_chunk
+        sl = slice(first, first + self._plate_chunk)
+        center_local, relative, center_tail, relative_tail = _local_transform(
+            self._source_center, self._source_rotation,
+            self._target.center[sl], self._target.rotation[sl], with_tails=True)
+        _finite(center_local, "local center displacement")
+        _finite(relative, "relative rotation")
+        half = self._target.extent[sl] * 0.5
+        return center_local, relative, half, center_tail, relative_tail
+
+    def _get_block(self, index):
+        if not self._streamed:
+            c, r, h, _, ct, rt = self.blocks[index]
+            return c, r, h, ct, rt
+        block = self._cache.get(index)
+        if block is None:
+            _check_cancelled(self.cancelled)
+            # Reproduce the original full slice and all compensation tails
+            # before compacting the actual surviving candidate indices.
+            block = self._transform_block(index)
+            self._cache[index] = block
+            if len(self._cache) > _SURFACE_BLOCK_CACHE:
+                self._cache.popitem(last=False)
+        else:
+            self._cache.move_to_end(index)
+        return block
 
     def nearest(self, local):
         _check_cancelled(self.cancelled)
         block_index, j = self.seed
-        center_local, relative, half, _, center_tail, relative_tail = self.blocks[block_index]
-        sl = slice(j, j + 1)
-        nearest = _surface_distances(
-            local, center_local[sl], relative[sl], half[sl], center_tail[sl],
-            relative_tail[sl])[:, 0]
+        if self._streamed:
+            seed_data = self._seed_data
+        else:
+            sl = slice(j, j + 1)
+            seed_data = tuple(a[sl] for a in self._get_block(block_index))
+        nearest = _surface_distances(local, *seed_data)[:, 0]
         # In the common single-target case the seed is the entire set.
-        if len(self.blocks) == 1 and len(half) == 1:
+        if len(self._bounds) == 1:
             _check_cancelled(self.cancelled)
             return nearest
-        for i, (center_local, relative, half, lower, center_tail,
-                relative_tail) in enumerate(self.blocks):
+        for i, first in enumerate(range(0, len(self._bounds), self._plate_chunk)):
             _check_cancelled(self.cancelled)
+            lower = self._bounds[first:first + self._plate_chunk]
             active = nearest > 0.0
             if not active.any():
                 break
@@ -1291,6 +1347,7 @@ class _SurfaceDistance:
                 keep[j] = False
             if not keep.any():
                 continue
+            center_local, relative, half, center_tail, relative_tail = self._get_block(i)
             if not keep.all():
                 center_local, relative, half, center_tail, relative_tail = (
                     center_local[keep], relative[keep], half[keep],
@@ -1303,6 +1360,7 @@ class _SurfaceDistance:
                 nearest[active] = _surface_block_minimum(
                     local[active], nearest[active], center_local, relative, half,
                     self.cancelled, center_tail, relative_tail)
+            del center_local, relative, half, center_tail, relative_tail
         return nearest
 
 
@@ -1331,6 +1389,8 @@ def _surface_direction(source: _PlateSet, target: _PlateSet, *,
             chunk_sums.append(_distance_sum(distances))
         hits_by_plate.append(hits / count)
         distance_sums.append(_sum_parts(*zip(*chunk_sums)))
+        # Release this source's bank before constructing the next one.
+        del distance
     coverage = _measure_ratio(_measure_sum(measures, hits_by_plate), total)
     # Sum(A_i * sum_j d_ij) / (sum(A_i) * g^2), still in binary-scaled
     # form. Do not round an individual board's average (or a tiny area
