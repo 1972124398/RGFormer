@@ -1,10 +1,10 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.313 / EC-313。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.314 / EC-314。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-输入 v4.1.243 曾完整执行 CPU `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；历史证据见 FINAL_PACKAGE_CHECK.txt。EC-292 历史执行完整数据模块89项 CPU 回归；EC-293–299 历史执行采样类70/72/74/76/78/80/82项，EC-300 输入版实际执行采样类84项 CPU 回归；EC-301 历史实际执行导出/评价/训练 CLI 相关74项测试；EC-302 历史执行权重文件8项测试全部通过；EC-303 历史执行独立评价、权重文件与推理导出80项全部通过；EC-304 历史实际执行权重文件及训练 CLI 18项（17通过、1项因 TensorBoard 缺失跳过）；EC-305 历史实际执行推理及独立评价相关23项全部通过；EC-306 历史执行导出/评价/权重相关87项全部通过；EC-307 执行推理/导出19项全部通过；EC-308 历史执行推理/导出、几何评价及权重文件96项全部通过；EC-309 历史直接相关回归：103项测试，102通过、1项目标 CUDA BF16 跳过，0失败/错误，45.198s，退出码0；EC-310 历史直接相关回归49项，48通过、1项目标 CUDA BF16 跳过，0失败/错误，25.911s，退出码0；EC-311 历史直接相关52项，51通过、1项目标 CUDA BF16 跳过，0失败/错误，31.282s，退出码0；EC-312 纯 NumPy/标准库源码与5个实际测试方法隔离运行通过；当前无 PyTorch，普通推理测试入口导入阻塞，新增真实模型专项尚未执行；未重跑 `test_core` 全量及目标 Windows/CUDA，不将历史 v4.1.243 全量证据视为本版重跑。目标设备、真实数据、资源及下方待验要求不据此取消。 EC-313 实际执行直接相关 67 项 CPU 测试全部通过，包含完整 tests.inference_exports；EC-312 当时无 torch 的 CPU 推理专项已在本轮补验。其余有效待验不变。
+输入 v4.1.243 曾完整执行 CPU `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；历史证据见 FINAL_PACKAGE_CHECK.txt。EC-292 历史执行完整数据模块89项 CPU 回归；EC-293–299 历史执行采样类70/72/74/76/78/80/82项，EC-300 输入版实际执行采样类84项 CPU 回归；EC-301 历史实际执行导出/评价/训练 CLI 相关74项测试；EC-302 历史执行权重文件8项测试全部通过；EC-303 历史执行独立评价、权重文件与推理导出80项全部通过；EC-304 历史实际执行权重文件及训练 CLI 18项（17通过、1项因 TensorBoard 缺失跳过）；EC-305 历史实际执行推理及独立评价相关23项全部通过；EC-306 历史执行导出/评价/权重相关87项全部通过；EC-307 执行推理/导出19项全部通过；EC-308 历史执行推理/导出、几何评价及权重文件96项全部通过；EC-309 历史直接相关回归：103项测试，102通过、1项目标 CUDA BF16 跳过，0失败/错误，45.198s，退出码0；EC-310 历史直接相关回归49项，48通过、1项目标 CUDA BF16 跳过，0失败/错误，25.911s，退出码0；EC-311 历史直接相关52项，51通过、1项目标 CUDA BF16 跳过，0失败/错误，31.282s，退出码0；EC-312 纯 NumPy/标准库源码与5个实际测试方法隔离运行通过；当前无 PyTorch，普通推理测试入口导入阻塞，新增真实模型专项尚未执行；未重跑 `test_core` 全量及目标 Windows/CUDA，不将历史 v4.1.243 全量证据视为本版重跑。目标设备、真实数据、资源及下方待验要求不据此取消。 EC-313 实际执行直接相关 67 项 CPU 测试全部通过，包含完整 tests.inference_exports；EC-312 当时无 torch 的 CPU 推理专项已在本轮补验。其余有效待验不变。EC-314 实际直接相关回归57项，56通过、1环境跳过、0失败/错误；原跨块合法数字误拒绝已修复并通过真实 Dataset 专项。
 
 EC-300 历史生产优化为大规模 CPU 欠容量超长网格的精确补点按需物理排序。EC-301 历史修复结果文件单文件原子发布；直接相关74项测试中73项通过、1项因 TensorBoard 依赖缺失跳过。EC-302 历史修复权重首次发布竞争覆盖。EC-303 历史修复独立评价结果来源混合；EC-304 历史修复训练目录跨 run 的 best/last 来源混合；EC-305 修复同目录重复推理迟发冲突；EC-306 将大型预测 JSON 序列化改为流式原子写入；EC-307 将完整物化预测文档改为有界板件记录批次编码；EC-308 让推理直接从 CPU FP32 板件快照分批转换，并在同一批次内复用 JSON/实体/中面 PLY 参数，消除完整 FP64 参数银行及重复转换；EC-309 让固定评价直接构建最终 FP64 参数银行并在评分前释放评价器持有的 CPU 快照。EC-310 让 Schema-1 JSON 读取直接构建最终数组、生产数值消费者不保留原 patches 文档。EC-311 进一步逐板流式解码、分块构建 FP64 参数银行，避免完整 patches 文档解码峰值。EC-312 在独立推理外层私有暂存完整输入 PLY 并采样后早释完整 XYZ，块级有限性检查与原发布契约保持。目标设备、特殊文件系统、真实数据及跨模块全量回归仍保持待验。 EC-313 生产实现为几何 JSON 精确区间身份记录，连续 ID 不再逐板持有集合。
 
@@ -2886,3 +2886,19 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu（CUDA 不可用），Geometry EMA �
 - `tests.foundation_data.TestStrictData.test_geometry_patch_id_tracker_preserves_exact_set_semantics`
 - `tests.foundation_data.TestStrictData.test_geometry_json_patch_ids_sparse_bridged_and_optional`
 - `python -m unittest -q tests.foundation_data.TestStrictData tests.foundation_data.TestSnapshot tests.geometry_metrics.TestIndependentGeometryCLI tests.inference_exports`
+
+
+## EC-314 · 几何 JSON 跨读取块的完整数字判定
+
+已完成生产修复与真实 CPU 直接相关57项回归（56通过、1环境跳过、0失败/错误）。原基线在实际65536字符边界对合法有限科学计数值产生 FP64 范围/整数位数异常，修复后两例均成功。训练与固定评价实际 Dataset 的参考 FP64/训练 FP32 一致性已通过。下列事项集中最终验证：
+
+- Windows/Python3.11 下运行新增专项，核对本机整数词法限制、跨读取块的科学计数/小数及正常生产文件；真正非有限/非法数值和重复键仍须拒绝，不应修改全局 Python 整数转换限制。
+- 使用真实参考/预测文件和真实 worker 配置核对读取、数据供给及实际评价；极长单个数字或元数据值仍可能消耗相应存储，异常重读有额外 framing，未承诺性能改善。
+- 完整 test_core、目标 CUDA BF16、真实数据库学习、TensorBoard/第三方 PLY、P5 及全部此前有效待验继续保留。
+
+专项入口：
+
+- `tests.foundation_data.TestStrictData.test_compact_geometry_stream_complete_numeric_token_before_range_check`
+- `tests.foundation_data.TestStrictData.test_compact_geometry_stream_numeric_retry_still_rejects_invalid_values`
+- `tests.foundation_data.TestSnapshot.test_datasets_accept_complete_cross_block_scientific_number`
+- `python -m unittest -q tests.foundation_data.TestStrictData tests.foundation_data.TestSnapshot tests.geometry_metrics.TestIndependentGeometryCLI tests.fixed_evaluation`

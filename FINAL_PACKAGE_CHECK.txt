@@ -1,3 +1,14 @@
+RGFormer v4.1.314 / EC-314 施工交付证据
+输入 Git：da7426719789ae8d0c786379f1ab1871afaf0a13
+输入 ZIP SHA256：6bc47ca13aa99d03af0ae46ba2c24ea8df8ce2685d3f01b0fe3feffa0c130711
+输出版本：v4.1.314 / EC-314；下一次有效生产修复 EC-315。
+生产改动：几何 JSON 流式读取在不完整数字前缀触发数值转换异常时重读完整原值，保持严格最终解码、原生整数保护和正常路径；新增3项专项。
+**实测与验证状态：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5；原 EC-313 实际生产读取复现两例：完整读取均得到 1.0，而精简读取分别报有限 FP64 范围错误及 Python 4300 位整数转换限制。修复后原两例均成功且得到 1.0。三个新增专项真实测试同次通过（0.065s），覆盖实际 65536 字符边界、补齐科学计数指数/小数点、板件及嵌套元数据、非法溢出/语法/整数保护拒绝、真实 SQLite 训练/固定评价 Dataset 与完整读取的 FP64 参数字节、FP32 训练目标一致。最终直接相关 57 项真实功能回归：56 通过、1 环境跳过、0 失败/错误，25.155s，退出码 0。未重跑全量 test_core，未执行目标 CUDA 或真实学习验收。
+真实功能回归：python -m unittest -q tests.foundation_data.TestStrictData tests.foundation_data.TestSnapshot tests.geometry_metrics.TestIndependentGeometryCLI tests.fixed_evaluation
+结果：57 项，56 通过、1 环境跳过，25.155s，退出码0，0失败/错误。
+未验：全量 test_core、目标 Windows/CUDA、真实数据库/长序列资源及 P5，见 DEFERRED_VALIDATION.md。
+交付方式：完整源码、配置、正式规范、样例、全部既有测试及本地 Git 历史；SHA256SUMS.txt 覆盖除自身之外的跟踪工作树文件；交付时核对完整解压包。无远程推送。
+
 RGFormer v4.1.313 / EC-313 施工交付证据
 输入 Git：777e04dc5b7e69826a282fce9a1e0cdb00508030
 输入 ZIP SHA256：4e81f7c3381f1df8d4ec6a7949917793a5af84d67a164852f8cda44db70c4d01

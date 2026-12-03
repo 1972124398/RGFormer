@@ -2249,10 +2249,14 @@ def _reject_constant(value):
     raise DataError(f"nonstandard JSON number: {value}")
 
 
+class _JSONFloatRangeError(DataError):
+    """A JSON float token could not be represented as a finite float64."""
+
+
 def _parse_json_float(value):
     result = float(value)
     if not math.isfinite(result):
-        raise DataError("JSON number outside finite float64 range")
+        raise _JSONFloatRangeError("JSON number outside finite float64 range")
     return result
 
 
@@ -2347,7 +2351,21 @@ class _GeometryJSONStream:
         if first in ("{", "[", '"'):
             try:
                 value, end = self.decoder.raw_decode(self.buffer, self.pos)
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, _JSONFloatRangeError):
+                # A numeric hook can run before raw_decode discovers that
+                # the container is incomplete. An overflowing decimal
+                # prefix may be followed by a compensating exponent in the
+                # next block. Reframe and validate the entire original value.
+                pass
+            except DataError:
+                # Duplicate keys and nonstandard constants are definitive,
+                # even in a partial container. Keep their early rejection.
+                raise
+            except ValueError:
+                # The native integer decoder can hit its digit limit on
+                # a prefix that is really a float token once its exponent
+                # or decimal point arrives. Only the fully framed decode
+                # may decide whether the original integer limit was violated.
                 pass
             else:
                 self.pos = end

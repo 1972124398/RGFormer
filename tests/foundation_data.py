@@ -7,6 +7,7 @@ import pickle
 import random
 import shutil
 import sqlite3
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -20,6 +21,21 @@ from rgformer.config import load_training_config, resolve_stages, inference_conf
 
 ROOT = Path(__file__).resolve().parents[1]
 DB = ROOT / "examples/database/index.sqlite3"
+
+
+def _geometry_with_split_number(doc, prefix, suffix, *, offset=0):
+    """Put an unquoted numeric token across the real JSON read boundary."""
+    pad_marker = "__ec314_padding__"
+    number_marker = "__ec314_number__"
+    encoded = json.dumps({"padding": pad_marker, **doc}, separators=(",", ":"))
+    before, after = encoded.split(json.dumps(number_marker), 1)
+    fixed = before.replace(pad_marker, "", 1)
+    padding = data._GEOMETRY_JSON_READ_CHARS - len(fixed) - len(prefix) - offset
+    if padding < 0:
+        raise AssertionError("test prefix must fit in one production read block")
+    before = before.replace(pad_marker, "x" * padding, 1)
+    assert len(before) + len(prefix) + offset == data._GEOMETRY_JSON_READ_CHARS
+    return before + prefix + suffix + after
 
 
 class TestStrictData(unittest.TestCase):
@@ -354,6 +370,73 @@ class TestStrictData(unittest.TestCase):
                     patch.object(data, "_GEOMETRY_JSON_PATCH_BLOCK", 2):
                 with self.assertRaises(data.DataError):
                     data.read_geometry_json(self.write(bad, ".json"), retain_patches=False)
+
+
+    def test_compact_geometry_stream_complete_numeric_token_before_range_check(self):
+        base = json.loads((DB.parent/"references/sample_001.json").read_text())
+        # Valid finite numbers whose incomplete mantissas cannot be
+        # decoded by the native float/int conversion at the block edge.
+        numbers = [
+            ("1" + "0"*309 + ".0", "e-309", 1.0),
+            ("-125" + "0"*309 + ".0", "E-312", -0.125),
+            ("1" + "0"*4400, "e-4400", 1.0),
+            ("1" + "0"*4400, ".0e-4400", 1.0),
+        ]
+        int_limit = sys.get_int_max_str_digits()
+        for prefix, suffix, expected in numbers:
+            for nested_metadata in (False, True):
+                doc = deepcopy(base)
+                if nested_metadata:
+                    doc["extra"] = {"nested": [{"value": "__ec314_number__"}]}
+                else:
+                    doc["patches"][0]["center"][0] = "__ec314_number__"
+                # Cut immediately before, at, and just after the mantissa.
+                # Also cover a complete token at the boundary.
+                for offset in (-1, 0, 1, len(suffix)):
+                    with self.subTest(prefix_length=len(prefix), suffix=suffix,
+                                      nested_metadata=nested_metadata, offset=offset):
+                        content = _geometry_with_split_number(doc, prefix, suffix, offset=offset)
+                        path = self.write(content, ".json")
+                        full = data.read_geometry_json(path)
+                        compact = data.read_geometry_json(path, retain_patches=False)
+                        self.assertEqual(compact.document,
+                                         {k: v for k, v in full.document.items() if k != "patches"})
+                        for key, values in full.parameters.items():
+                            self.assertEqual(compact.parameters[key].tobytes(), values.tobytes())
+                        value = (compact.document["extra"]["nested"][0]["value"]
+                                 if nested_metadata else compact.parameters["center"][0, 0])
+                        self.assertEqual(value, expected)
+        self.assertEqual(sys.get_int_max_str_digits(), int_limit)
+
+    def test_compact_geometry_stream_numeric_retry_still_rejects_invalid_values(self):
+        base = json.loads((DB.parent/"references/sample_001.json").read_text())
+        base["patches"][0]["center"][0] = "__ec314_number__"
+        wide = "1" + "0"*309 + ".0"
+        invalid = [
+            (wide, "e+1", "finite float64"),
+            (wide, "", "finite float64"),
+            (wide, "e-", None),
+            (wide, "e-309junk", None),
+            ("1e", "9999", "finite float64"),
+            ("-Inf", "inity", "nonstandard JSON number"),
+            ("Na", "N", "nonstandard JSON number"),
+        ]
+        int_limit = sys.get_int_max_str_digits()
+        if 0 < int_limit < 10000:
+            # The production reader must not disable the interpreter's
+            # own integer conversion guard to make a prefix decode succeed.
+            invalid.append(("1" + "0"*max(int_limit, 4400), "", "integer string conversion"))
+        for prefix, suffix, message in invalid:
+            path = self.write(_geometry_with_split_number(base, prefix, suffix), ".json")
+            for retain in (True, False):
+                with self.subTest(prefix_length=len(prefix), suffix=suffix, retain=retain):
+                    if message is None:
+                        with self.assertRaises(data.DataError):
+                            data.read_geometry_json(path, retain_patches=retain)
+                    else:
+                        with self.assertRaisesRegex(data.DataError, message):
+                            data.read_geometry_json(path, retain_patches=retain)
+        self.assertEqual(sys.get_int_max_str_digits(), int_limit)
 
     def test_compact_geometry_stream_rejects_strict_json_grammar(self):
         base = json.loads((DB.parent/"references/sample_001.json").read_text())
@@ -832,6 +915,39 @@ class TestSnapshot(unittest.TestCase):
                     self.assertEqual(b["reference_plates"][key].tobytes(),
                                      full.parameters[key].tobytes())
             self.assertEqual(len(seen), 2 * len(source["sample_indices"]))
+
+
+    def test_datasets_accept_complete_cross_block_scientific_number(self):
+        # Exercise both production data consumers without a mocked parser.
+        with tempfile.TemporaryDirectory() as td:
+            dst = Path(td)/"db"
+            shutil.copytree(DB.parent, dst)
+            with data.SnapshotIndex(dst/DB.name) as index:
+                record = index.lookup(0)
+                doc = json.loads(record.model.read_text(encoding="utf-8"))
+                doc["patches"][0]["center"][0] = "__ec314_number__"
+                prefix = "125" + "0"*309 + ".0"
+                record.model.write_text(_geometry_with_split_number(doc, prefix, "e-312"),
+                                        encoding="utf-8")
+                full = data.read_geometry_json(record.model)
+                source = data.fixed_evaluation_source(index, 5, 42)
+                train = data.PlateDataset(index, 16, 32, 123)
+                evaluation = data.EvaluationDataset(index, 16, 32, 123, source)
+                try:
+                    a = train[0]
+                    b = evaluation[source["sample_indices"].index(0)]
+                    self.assertNotIn("termination", b)
+                    self.assertEqual(a["sample_id"], b["sample_id"])
+                    self.assertTrue(torch.equal(a["points"], b["points"]))
+                    self.assertTrue(torch.equal(a["point_mask"], b["point_mask"]))
+                    for key, want in full.training_tensors().items():
+                        self.assertTrue(torch.equal(a["target_plates"][key], want))
+                        self.assertEqual(b["reference_plates"][key].tobytes(),
+                                         full.parameters[key].tobytes())
+                    self.assertEqual(b["reference_plates"]["center"][0, 0], 0.125)
+                finally:
+                    train.close()
+                    evaluation.close()
 
     def test_five_fixture_samples_and_loader(self):
         c = load_training_config(ROOT/"configs/smoke.yaml")

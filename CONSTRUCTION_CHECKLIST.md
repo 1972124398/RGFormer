@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.313 / EC-313。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-312 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.314 / EC-314。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-313 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
 
 ## P0 · 数据与基础接口
 
@@ -1454,3 +1454,18 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项实�
 - `tests.foundation_data.TestStrictData.test_geometry_patch_id_tracker_preserves_exact_set_semantics`
 - `tests.foundation_data.TestStrictData.test_geometry_json_patch_ids_sparse_bridged_and_optional`
 - `python -m unittest -q tests.foundation_data.TestStrictData tests.foundation_data.TestSnapshot tests.geometry_metrics.TestIndependentGeometryCLI tests.inference_exports`（本轮真实 CPU 已通过；目标环境统一复验）
+
+
+## EC-314 · 几何 JSON 跨读取块的完整数字判定
+
+- [x] 复现原生产精简读取对两个合法有限科学计数数字的跨块误拒绝；修复后与完整读取一致。
+- [x] 原有限数值、整数位数限制、严格语法、重复键/非标准常量拒绝保持；新增3项专项通过，训练/固定评价实际 Dataset 的 FP32/FP64 参数一致。
+- [x] 直接相关真实 CPU 回归57项，56通过、1环境跳过、0失败/错误，25.155s，退出码0。
+- [ ] 目标 Windows/Python3.11、CUDA BF16、完整 test_core、真实数据库/长序列资源、P5 与历史有效待验保持。
+
+专项入口：
+
+- `tests.foundation_data.TestStrictData.test_compact_geometry_stream_complete_numeric_token_before_range_check`
+- `tests.foundation_data.TestStrictData.test_compact_geometry_stream_numeric_retry_still_rejects_invalid_values`
+- `tests.foundation_data.TestSnapshot.test_datasets_accept_complete_cross_block_scientific_number`
+- `python -m unittest -q tests.foundation_data.TestStrictData tests.foundation_data.TestSnapshot tests.geometry_metrics.TestIndependentGeometryCLI tests.fixed_evaluation`

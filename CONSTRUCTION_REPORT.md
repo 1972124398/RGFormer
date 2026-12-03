@@ -1,3 +1,37 @@
+# RGFormer 施工证据 · v4.1.314 / EC-314
+
+## EC-314：几何 JSON 跨读取块的完整数字判定
+
+当前基线：v4.1.314 / EC-314；输入 v4.1.313 / `da7426719789ae8d0c786379f1ab1871afaf0a13`（ZIP SHA256 `6bc47ca13aa99d03af0ae46ba2c24ea8df8ce2685d3f01b0fe3feffa0c130711`）；下一次有效生产修复为 EC-315。
+
+**本轮生产修复：几何 JSON 跨读取块的数字转换判定。** EC-313 的精简流式解码在完整容器尚未读到时，标准库 raw_decode 可能先对数字前缀执行 float 或 int 转换。若前缀暂时溢出 FP64 或触发 Python 整数位数保护，但下一块补齐指数/小数点后完整值合法，原实现误拒绝参考或预测。EC-314 在浮点范围异常、原生数字转换 ValueError 或 JSONDecodeError 时使用既有跨块 framing 重读完整原始值，由同一严格 JSONDecoder 作最终判定；重复键及非标准常量仍立即拒绝。完整文档 API、真正非有限数值/非法整数拒绝、Python 整数保护、精确 FP64/FP32 转换、板件 ID/顺序、网络及正式配置均不改变。
+
+### 施工依据、复现及代码实现
+
+DATA_SPEC §3.2/§3.4：标准 UTF-8 JSON、有限数值及原始 float64 参考精度，训练 FP32 必要转换；DESIGN §2.1 的数据读取职责与固定评价原参考精度要求。本次不是新数据格式或新的数值容差。
+
+在真实默认 `_GEOMETRY_JSON_READ_CHARS=65536` 下，将板件 center 中的数字词法前缀放在第一块末尾。第一例前缀 `1` + 309 个 `0` + `.0`，下一块为 `e-309`；第二例前缀 `1` + 4400 个 `0`，下一块为 `e-4400`。完整词法均为有限 1.0，旧完整读取成功，旧精简读取分别因提前执行 `_parse_json_float` 与默认 `int` 转换抛出 DataError。训练生产路径会因此停止，固定评价可将该合法输入误计为读取失败。
+
+`rgformer/data.py`：在共享浮点解析中以私有 `_JSONFloatRangeError` 区分暂不可判定的数值范围错误；流式自定界值的快速 raw_decode 遇到该异常、语法不完整或原生数字转换 ValueError 时，不推进原输入游标，进入既有跨块 framing 扫描。由同一严格 decoder 对完整值重解码，不采用容错数值转换，不调整 Python 全局整数位数上限。重复 JSON 键与非标准数字常量是不可由后续块修正的错误，保持直接拒绝。完整/精简入口仍以 DataError 对外报告非法文件。正常完整值的 C 解码路径不变；对真实异常值最先报告的错误顺序可能随 framing 改变，仍拒绝输入。
+
+### 实际功能证据
+
+**实测与验证状态：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5；原 EC-313 实际生产读取复现两例：完整读取均得到 1.0，而精简读取分别报有限 FP64 范围错误及 Python 4300 位整数转换限制。修复后原两例均成功且得到 1.0。三个新增专项真实测试同次通过（0.065s），覆盖实际 65536 字符边界、补齐科学计数指数/小数点、板件及嵌套元数据、非法溢出/语法/整数保护拒绝、真实 SQLite 训练/固定评价 Dataset 与完整读取的 FP64 参数字节、FP32 训练目标一致。最终直接相关 57 项真实功能回归：56 通过、1 环境跳过、0 失败/错误，25.155s，退出码 0。未重跑全量 test_core，未执行目标 CUDA 或真实学习验收。
+
+直接相关回归命令：`python -m unittest -q tests.foundation_data.TestStrictData tests.foundation_data.TestSnapshot tests.geometry_metrics.TestIndependentGeometryCLI tests.fixed_evaluation`。环境 OMP/MKL/OpenBLAS=2；非本工程的 spreadsheet runtime 启动提示未影响测试退出。新增专项：
+
+- `tests.foundation_data.TestStrictData.test_compact_geometry_stream_complete_numeric_token_before_range_check`
+- `tests.foundation_data.TestStrictData.test_compact_geometry_stream_numeric_retry_still_rejects_invalid_values`
+- `tests.foundation_data.TestSnapshot.test_datasets_accept_complete_cross_block_scientific_number`
+
+**剩余边界：** 本轮修复的是可复现的合法极长科学计数词法在流式读取边界处的误拒绝，不代表常见 15–17 位有效数字存在同类实测故障，不宣称提升读取吞吐或学习质量。异常数字候选可能额外执行一次 framing，单个大值仍需完整组装；整数转换限制与实际 Python 环境一致，不关闭或放宽。完整 test_core、目标 Windows/Python3.11/CUDA BF16、真实数据库学习、长序列 RSS/耗时、TensorBoard/第三方 PLY 及 P5 等全部历史有效待验保留。
+
+### 交付
+
+VERSION 与 `rgformer.__version__` 同步至 4.1.314，继承完整源码、正式规范、配置、人工样例、既有测试、累计历史证据与待验，新增一个本地 EC-314 提交。下一轮有效施工 EC-315。
+
+---
+
 # RGFormer 施工证据 · v4.1.313 / EC-313
 
 ## EC-313：几何 JSON 板件 ID 精确区间去重
