@@ -1427,6 +1427,129 @@ class TestSampling(unittest.TestCase):
         self.assertEqual(actual.indices.unique().numel(), 8192)
         self.assertTrue(torch.equal(torch.get_rng_state(), state))
 
+    def test_cpu_sparse_occupancy_selected_runs_and_source_ties(self):
+        # Exact binary coordinates and a sparse box whose mixed-radix
+        # rank exceeds uint32. All chosen runs retain source-order ties.
+        res, seed = 4096, 27403
+        grid = torch.tensor([[-1024 + 89*i, -1000 + 83*i, -900 + 71*i]
+                             for i in range(24)], dtype=torch.float32)
+        centers = (grid + .5) * 2 / res
+        offset = torch.tensor([2.**-14, -2.**-15, 0.])
+        rows = []
+        for i, c in enumerate(centers):
+            a, b = c - offset, c + offset
+            rows.extend([c] if i % 3 == 0 else [a, b, a, b, c]
+                        if i % 3 == 1 else [a, b, a])
+        rows.extend([torch.tensor([-0., 0., 0.]), torch.tensor([0., -0., 0.])])
+        x = torch.stack(rows)
+        x = x[torch.randperm(len(x), generator=torch.Generator().manual_seed(seed))]
+        x = torch.cat((x, torch.full((1, 3), float("nan"))))
+        mask = torch.ones(len(x), dtype=torch.bool)
+        mask[-1] = False
+        x = x.T.contiguous().T
+        valid = mask.nonzero().flatten()
+        cap = 3
+        expected = valid[self.reference(x[valid].numpy(), cap, res, seed)]
+        rank = data._cpu_grid_rank(data._sampling_grid(x[valid], res))
+        self.assertGreater(int(rank.max()), (1 << 32) - 1)
+        before = torch.get_rng_state().clone()
+        with patch.object(data, "_CPU_GRID_RANK_MIN_POINTS", 1), \
+             patch.object(data, "_CPU_SPARSE_OCCUPANCY_MIN_POINTS", 1), \
+             patch.object(data, "_CPU_REPRESENTATIVE_MIN_POINTS", 1), \
+             patch.object(data, "_CPU_REPRESENTATIVE_BLOCK_POINTS", 4), \
+             patch.object(data.np, "bincount",
+                          side_effect=AssertionError("dense table for sparse ranks")), \
+             patch.object(data, "_stable_ranked_point_order",
+                          wraps=data._stable_ranked_point_order) as sort:
+            actual = data.spatial_sample(x, cap, res, seed, mask)
+        self.assertTrue(torch.equal(actual.indices, expected))
+        self.assertTrue(actual.mask.all())
+        self.assertTrue(torch.equal(actual.points.view(torch.int32),
+                                    x[expected].view(torch.int32)))
+        keys = torch.floor(x[valid] * res / 2).long()
+        wanted = torch.floor(actual.points * res / 2).long()
+        selected_rows = (keys[:, None] == wanted[None]).all(-1).any(-1)
+        selected_count = int(selected_rows.sum())
+        self.assertGreater(selected_count, cap)
+        sort.assert_called_once()
+        self.assertEqual(len(sort.call_args.args[0]), selected_count)
+        self.assertLess(selected_count, len(valid))
+        self.assertTrue(torch.equal(before, torch.get_rng_state()))
+
+    def test_cpu_sparse_occupancy_singletons_and_fallbacks(self):
+        res, seed = 4096, 27404
+        # Sparse ordered ranks include the first and last possible run.
+        centers = (torch.arange(-1024, 1024, 128).float() + .5) * 2 / res
+        x = torch.stack((centers, centers, centers), dim=1)
+        n = len(x)
+        cap = 3
+        selected = torch.randperm(n, generator=torch.Generator().manual_seed(seed))[:cap].sort().values
+        extra = torch.ones(n, dtype=torch.bool)
+        extra[selected] = False
+        # Only unselected cells have duplicates. No XYZ sort or distance
+        # is needed even though the whole scan is not singleton.
+        cloud = torch.cat((x, x[extra]))
+        state = torch.get_rng_state().clone()
+        with patch.object(data, "_CPU_GRID_RANK_MIN_POINTS", 1), \
+             patch.object(data, "_CPU_SPARSE_OCCUPANCY_MIN_POINTS", 1):
+            with patch.object(data, "_stable_ranked_point_order",
+                              side_effect=AssertionError("singleton XYZ sort")), \
+                 patch.object(data, "_grid_representatives",
+                              side_effect=AssertionError("singleton distance")):
+                actual = data.spatial_sample(cloud, cap, res, seed)
+            self.assertTrue(torch.equal(actual.indices, selected))
+            # Force one selected cell to contain most of the input.
+            # The sparse trial must decline it, without consuming global RNG
+            # or changing the old complete-sort/representative semantics.
+            skew = torch.cat((x, x[selected[:1]].repeat(128, 1)))
+            for points, capacity in ((cloud, n), (skew, cap), (cloud, len(cloud)+1)):
+                with self.subTest(capacity=capacity, size=len(points)):
+                    with patch.object(data, "_CPU_SPARSE_OCCUPANCY_MIN_POINTS", 10**9):
+                        expected = data.spatial_sample(points, capacity, res, seed)
+                    with patch.object(data, "_stable_ranked_point_order",
+                                      wraps=data._stable_ranked_point_order) as sort:
+                        actual = data.spatial_sample(points, capacity, res, seed)
+                    sort.assert_called_once()
+                    self.assertEqual(len(sort.call_args.args[0]), len(points))
+                    self.assertTrue(torch.equal(actual.indices, expected.indices))
+                    self.assertTrue(torch.equal(actual.mask, expected.mask))
+                    self.assertTrue(torch.equal(actual.points.view(torch.int32),
+                                                expected.points.view(torch.int32)))
+
+            # Under-capacity occupied count but sparse low-density input:
+            # after the rank-only trial, exact original random fill.
+            under = x[:4].repeat(64, 1)
+            with patch.object(data, "_CPU_SPARSE_OCCUPANCY_MIN_POINTS", 10**9):
+                expected = data.spatial_sample(under, 7, res, seed)
+            actual = data.spatial_sample(under, 7, res, seed)
+            self.assertTrue(torch.equal(actual.indices, expected.indices))
+            self.assertTrue(torch.equal(actual.points.view(torch.int32),
+                                        expected.points.view(torch.int32)))
+        self.assertTrue(torch.equal(state, torch.get_rng_state()))
+
+    def test_cpu_sparse_occupancy_default_large_scan(self):
+        # Actual threshold, default input capacity and a legal finer grid.
+        # Compare against the complete stable-sort path, not a fake sampler.
+        n = data._CPU_SPARSE_OCCUPANCY_MIN_POINTS + 17
+        x = (torch.rand((n, 3), generator=torch.Generator().manual_seed(27401)) - .5) * 1.8
+        x[1::23] = x[::23][:len(x[1::23])]
+        state = torch.get_rng_state().clone()
+        with patch.object(data, "_CPU_SPARSE_OCCUPANCY_MIN_POINTS", 10**9):
+            expected = data.spatial_sample(x, 8192, 512, 27402)
+        with patch.object(data, "_stable_ranked_point_order",
+                          wraps=data._stable_ranked_point_order) as sort:
+            actual = data.spatial_sample(x, 8192, 512, 27402)
+        sort.assert_called_once()
+        self.assertLessEqual(len(sort.call_args.args[0]), n // 4)
+        self.assertGreater(len(sort.call_args.args[0]), 8192)
+        self.assertTrue(torch.equal(actual.indices, expected.indices))
+        self.assertTrue(torch.equal(actual.mask, expected.mask))
+        self.assertTrue(torch.equal(actual.points.view(torch.int32),
+                                    expected.points.view(torch.int32)))
+        self.assertTrue(torch.equal(actual.points.view(torch.int32),
+                                    x[actual.indices].view(torch.int32)))
+        self.assertTrue(torch.equal(state, torch.get_rng_state()))
+
     def test_near_grid_center_distance_ordering(self):
         # Ordinary coordinates, default grid resolution. Test both false
         # ties and actual reversal of unequal rounded squared distances.

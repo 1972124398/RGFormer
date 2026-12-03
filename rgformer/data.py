@@ -428,10 +428,89 @@ def _stable_point_order(xyz, grid, *, packed_rank=None):
 
 
 # Dense occupancy is an optional bounded CPU workspace, not a limit on
-# coordinates, occupied cells, points or capacity. Sparse/wide boxes and
-# cases requiring the full sorted random-fill population retain the
-# established path. A count table occupies at most 8 MiB on 64-bit CPU.
+# coordinates, occupied cells, points or capacity. A count table occupies
+# at most 8 MiB on 64-bit CPU. For large sparse observed boxes with an
+# exact int64 rank, a stable rank-only ordering can discover occupied runs
+# without allocating the dense table or sorting every physical XYZ.
 _CPU_GRID_OCCUPANCY_MAX_CELLS = 1 << 20
+_CPU_SPARSE_OCCUPANCY_MIN_POINTS = 262144
+
+
+def _cpu_selected_grid_representatives(xyz, grid, rank, positions, lengths,
+                                       grid_resolution):
+    """Finish a draw from complete selected runs with stable source ties.
+
+    `positions` must retain source order within each rank (but need not
+    have the ranks in source order). `lengths` is in increasing rank order.
+    Sorting only those complete runs therefore gives exactly the same
+    representative identities as sorting the whole scan first.
+    """
+    total = positions.numel()
+    capacity = lengths.numel()
+    local_rank = rank[positions]
+    if total == capacity:
+        return positions[torch.argsort(local_rank, stable=True)]
+
+    order = _stable_ranked_point_order(xyz[positions], local_rank)
+    positions = positions[order]
+    if total >= _CPU_REPRESENTATIVE_MIN_POINTS:
+        starts = lengths.cumsum(0) - lengths
+        return positions[_cpu_grid_run_representatives(
+            xyz, grid, positions, starts, lengths, grid_resolution)]
+    centers = (grid[positions].float() + 0.5) * 2 / grid_resolution
+    groups = torch.repeat_interleave(
+        torch.arange(capacity, device=xyz.device), lengths, output_size=total)
+    return positions[_grid_representatives(
+        xyz[positions], centers, groups, capacity)]
+
+
+def _cpu_select_sparse_over_capacity(xyz, grid, rank, capacity, grid_resolution, seed):
+    """Discover sparse occupied ranks before sorting selected XYZ.
+
+    The mixed-radix rank already gives exact grid identity and ordering.
+    Stable integer sorting preserves ascending source position within
+    each run. Draw the same occupied-grid ordinals as the full sorter.
+    Only the selected complete runs need the physical-coordinate sorts.
+    Keep the trial bounded to low output density; if there are too few
+    occupied grids or too many selected records, use the original path.
+    """
+    n = xyz.shape[0]
+    if n < _CPU_SPARSE_OCCUPANCY_MIN_POINTS or capacity > n // 4:
+        return None
+    rank_order = torch.from_numpy(np.argsort(rank.numpy(), kind="stable").astype(
+        np.int64, copy=False))
+    offsets = _cpu_sorted_grid_offsets(grid, rank_order, rank)
+    group_count = offsets.numel()
+    if group_count <= capacity:
+        return None
+
+    g = torch.Generator(device=xyz.device).manual_seed(seed)
+    selected = torch.randperm(group_count, generator=g,
+                              device=xyz.device)[:capacity].sort().values
+    first = offsets[selected]
+    next_run = selected + 1
+    last = next_run == group_count
+    ends = offsets[next_run.clamp_max_(group_count - 1)]
+    ends[last] = n
+    lengths = ends - first
+    total = int(lengths.sum())
+    if total > n // 4:
+        # A rank-only trial is not useful for highly skewed occupancy
+        # when the selected runs contain much of the original scan.
+        return None
+    del offsets, selected, next_run, last, ends
+    if total == capacity:
+        # Selected singleton runs already have the final grid ordering.
+        return rank_order[first]
+
+    groups = torch.repeat_interleave(
+        torch.arange(capacity, device=xyz.device), lengths, output_size=total)
+    local_start = lengths.cumsum(0) - lengths
+    indices = torch.arange(total, device=xyz.device) + (first - local_start)[groups]
+    positions = rank_order[indices]
+    del rank_order, indices, groups, local_start, first
+    return _cpu_selected_grid_representatives(
+        xyz, grid, rank, positions, lengths, grid_resolution)
 
 
 def _cpu_select_over_capacity(xyz, grid, rank, capacity, grid_resolution, seed):
@@ -455,7 +534,8 @@ def _cpu_select_over_capacity(xyz, grid, rank, capacity, grid_resolution, seed):
     rank_np = rank.numpy()
     max_rank = int(rank_np.max())
     if max_rank >= min(_CPU_GRID_OCCUPANCY_MAX_CELLS, 4 * n):
-        return None
+        return _cpu_select_sparse_over_capacity(
+            xyz, grid, rank, capacity, grid_resolution, seed)
     counts = np.bincount(rank_np)
     occupied = np.flatnonzero(counts)
     if len(occupied) <= capacity:
@@ -475,25 +555,8 @@ def _cpu_select_over_capacity(xyz, grid, rank, capacity, grid_resolution, seed):
     keep[selected] = True
     # flatnonzero preserves the source order of the already filtered xyz.
     positions = torch.from_numpy(np.flatnonzero(keep[rank_np]))
-    local_rank = rank[positions]
-    if total == capacity:
-        # Every drawn grid is a singleton. Match the original no-distance
-        # shortcut even if unselected grids contain multiple points.
-        return positions[torch.argsort(local_rank, stable=True)]
-
-    order = _stable_ranked_point_order(xyz[positions], local_rank)
-    positions = positions[order]
-    run_lengths = torch.from_numpy(lengths)
-    if total >= _CPU_REPRESENTATIVE_MIN_POINTS:
-        starts = run_lengths.cumsum(0) - run_lengths
-        return positions[_cpu_grid_run_representatives(
-            xyz, grid, positions, starts, run_lengths, grid_resolution)]
-    centers = (grid[positions].float() + 0.5) * 2 / grid_resolution
-    groups = torch.repeat_interleave(
-        torch.arange(capacity, device=xyz.device),
-        run_lengths, output_size=total)
-    return positions[_grid_representatives(
-        xyz[positions], centers, groups, capacity)]
+    return _cpu_selected_grid_representatives(
+        xyz, grid, rank, positions, torch.from_numpy(lengths), grid_resolution)
 
 
 # Grid preparation for large CPU scans. The final signed-int64 grid is
