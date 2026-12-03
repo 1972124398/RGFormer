@@ -1,6 +1,6 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.253 / EC-253。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.254 / EC-254。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
@@ -1968,3 +1968,18 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，OMP/MKL/OpenBLAS=2，无 CUDA。直
 **累计待验：** 未重跑全量 test_core、完整训练/CLI、非 EMA 完整 Observation/SpatialAttention/Hierarchy。目标 Windows/Python 3.11/CUDA、FTZ 与极端整数恢复设备一致性、BF16 极值在后续 dtype 转换或归约中的范围限制、正常容量候选率、显存/吞吐、真实数据库学习、正常 EOS、TensorBoard、第三方 PLY 及默认容量性能继续累计待验。新增筛选为上溢风险候选而非全域误差保证，可能保守多选；不修复上游已经丢失的数值或下游 BF16 表示范围，不宣称整体学习质量或速度改善。
 
 验证入口：`rgformer/_softmax_contraction.py`；`tests/observation_encoder.py`，新增两项专项 `test_gate_feature_vjp_final_upper_range`、`test_gate_feature_vjp_final_upper_range_real_geometry_ema`。
+
+## EC-254 · Geometry EMA 门控特征 VJP 最终下溢边界的精确恢复
+
+EC-254 修复 EC-253 未覆盖的最终下溢舍入断点：正常局部 dlogit 先舍入后再乘 gate scale、私有池化并加互补融合，即使最终 FP32 次正规值可表示，也可能误舍入为零或相邻次正规值。新增 `_gate_feature_lower_range_rows`，在既有有限源、活跃正常 dlogit、非零 scale 及无活跃 padding 约束内，对最终绝对幅值低于 2**-125（含零、次正规及首个正常 binade）的有效 lane 检查实际直接池化依赖（活跃 token 与非零 q）或私有均值竞争依赖（非零 p 支持至少两个 key 且活跃正常 token 的支持消息端点不同）。用存储整数位比较端点，避免差值运算的额外下溢，正负零视为相同；筛选按最多32行、目标262144特征元素分块，单行超预算仍处理完整行。复用 EC-250 的 44/54/62/78-limb 原存储因子整数恢复、两遍 token 扫描、带 sticky 余数长除法和最终一次 RN-even FP32 舍入。保留 EC-250–253 原有选择、前向、JVP、EC-249 参数 VJP、普通解析高阶图、模型结构、训练公式、配置及权重 schema。
+
+**已实测：** 原始真实双组 Geometry EMA FP32 模块取最小次正规 scale=2**-149，正常局部 h=1.5-2**-32 / 2.5+2**-32 分别舍入为 1.5/2.5；两条目标特征梯度均误舍入为 2*2**-149，新版分别恢复为 1*2**-149 与 3*2**-149，输入和独立点式 bias 梯度均恢复。共享组保持真实参数归约。独立 Fraction/RN-even 位参考覆盖零到最小次正规、正负、精确 ties-to-even、私有均值单独路径、非连续布局、padding、零 scale、普通范围、真实非有限及活跃无效源隔离，真实双组共享/独立模块的 mean-only 梯度由 ±2 个单位恢复为 ±1 个单位（共享参数归约为两倍）。Linux / Python 3.13.5 / PyTorch 2.10.0+cpu、OMP/MKL/OpenBLAS=2、CUDA 不可用。新增2项专项同批通过（1.401s）；初次40项组合回归的5个失败均为 EC-252 历史反事实：新增筛选也恢复了其故意保留的旧零梯度。仅在模拟旧版时禁用新增筛选，原生产分支和原断言保持；最终 Geometry EMA 全类加真实两板三步 checkpoint forward AD 同批40项全部通过（17.354s，退出码0，0失败/错误/跳过）。宿主无关 spreadsheet runtime warmup 与 Torch JIT 弃用警告不影响 unittest 实际结果。
+
+**累计待验：** 本轮筛选是绝对范围风险启发式而非全域误差界；可能保守多选，尤其是数学上恰好为零的竞争 lane。增加普通反向低幅值归约及候选分块筛选、私有均值支持极值比较；实际候选率、同步、峰值显存和吞吐需目标设备实测，不宣称加速。不恢复上游已舍入因子、设备 FTZ 已失位或下游 BF16/低精度转换及梯度归约造成的表示损失，不承诺极端高阶 AD、torch.func/vmap 或跨 micro-batch/优化器累积恢复。目标 Windows/Python3.11/CUDA FP32/BF16、次正规/FTZ、整数进位长除法设备一致性、默认容量及长序列资源、真实数据库学习、正常 EOS、TensorBoard、第三方 PLY、完整 P5 继续累计待验。未重跑全量 test_core、完整 CLI/训练引擎及非 EMA 完整 Observation/SpatialAttention/Hierarchy；EC-01 至 EC-253 原有效待验、历史证据和 P0–P5 状态全部保留。
+
+集中验证入口：
+
+- `tests.observation_encoder.TestGeometryEMA.test_gate_feature_vjp_final_lower_range`
+- `tests.observation_encoder.TestGeometryEMA.test_gate_feature_vjp_final_lower_range_real_geometry_ema`
+- `tests.observation_encoder.TestGeometryEMA`
+- `tests.set_supervision.TestRealSampleSupervision.test_checkpoint_forward_ad_real_sample`

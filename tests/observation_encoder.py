@@ -3371,6 +3371,157 @@ class TestGeometryEMA(unittest.TestCase):
                 torch.testing.assert_close(new[:,2:],old[:,2:],
                                            rtol=0.,atol=0.,equal_nan=True)
 
+    def test_gate_feature_vjp_final_lower_range(self):
+        """EC-254: normal gate VJPs must not be rounded twice at the lower edge."""
+        from fractions import Fraction
+        from rgformer.components import _complementary_gate_logit_vjp
+        from rgformer._softmax_contraction import (
+            _gate_feature_lower_range_rows, joint_cross_pool_fusion_feature_vjp,
+            repair_geometry_ema_gate_feature_vjp)
+        from tests.geometry_convolution import _rational_reference_bits
+
+        F = Fraction.from_float
+        tiny = 2.**-149
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            # Independent rows, noncontiguous feature storage, valid token
+            # followed by padding. p=q=one-hot except the mean-only case.
+            a = torch.zeros((1, 13, 4, 2), device=device).transpose(-2, -1)
+            z, g = torch.zeros_like(a), torch.zeros_like(a)
+            x = torch.zeros((1, 13, 2), device=device)
+            valid = torch.ones_like(x, dtype=torch.bool)
+            valid[..., 1] = False
+            p = torch.zeros((1, 13, 4), device=device)
+            p[..., 2] = 1.
+            q = p.clone()
+            scale = torch.full((1, 13, 1), tiny, device=device)
+            for group, (main, low) in enumerate(((2., 1.), (2., -1.),
+                    (6., -1.), (10., 1.), (-6., 1.), (-2., -1.),
+                    (6., 0.), (10., 0.))):
+                z[0, group, 0, :2] = torch.tensor([1., 2.**-10], device=device)
+                g[0, group, 0, :2] = torch.tensor([main, low*2.**-20], device=device)
+            # Mean-only lower-edge output: p0=p1=1/2, m0=6, m1=0,
+            # h=1-epsilon -> +/-1.5 tiny minus its rounding residual.
+            p[0, 8] = torch.tensor([.5, .5, 0., 0.], device=device)
+            z[0, 8, 0] = torch.tensor([6., 0., 1., 2.**-10], device=device)
+            g[0, 8, 0, 2:] = torch.tensor([4., -2.**-20], device=device)
+            for group in range(9, 13):
+                z[0, group] = z[0, 2]
+                g[0, group] = g[0, 2]
+            scale[0, 9] = 0.
+            scale[0, 10] = 1.
+            z[0, 11, 0, 0] = float("inf")
+            z[0, 12, 1, 0] = g[0, 12, 1, 0] = 1.
+            c = torch.full((1, 13, 1, 2), .5, device=device)
+            messages = z.transpose(-2, -1)
+            dl = _complementary_gate_logit_vjp(x, a, z, g, valid)
+            torch.testing.assert_close(dl[0,:9,0],
+                torch.tensor([.5,.5,1.5,2.5,-1.5,-.5,1.5,2.5,1.], device=device),
+                rtol=0.,atol=0.)
+            ordinary = joint_cross_pool_fusion_feature_vjp(
+                p, q, messages, dl, g.transpose(-2, -1), c, valid, gate_scale=scale)
+            with patch("rgformer._softmax_contraction._gate_feature_lower_range_rows",
+                       side_effect=lambda p,q,m,n,v,o,e: torch.zeros_like(e)):
+                legacy = repair_geometry_ema_gate_feature_vjp(
+                    ordinary, p, q, messages, dl, x, a, z, g, c, valid, scale)
+            actual = repair_geometry_ema_gate_feature_vjp(
+                ordinary, p, q, messages, dl, x, a, z, g, c, valid, scale)
+            # Reference combines the original stored operands in rational
+            # arithmetic and rounds only the complete gradient to FP32.
+            for group in range(9):
+                h = sum((F(float(gg))*(F(float(zz))-F(float(aa)))
+                         for gg,zz,aa in zip(g[0,group,0],z[0,group,0],a[0,group,0])),
+                        Fraction()) / 4
+                pp = [F(float(v)) for v in p[0,group]]
+                qq = [F(float(v)) for v in q[0,group]]
+                dots = [F(float(v))*h for v in messages[0,group,:,0]]
+                mass, moment = sum(pp), sum(pr*d for pr,d in zip(pp,dots))
+                ss = F(float(scale[0,group,0]))
+                for k in range(4):
+                    ref = (ss*pp[k]*(mass*dots[k]-moment) + ss*qq[k]*h
+                           + F(float(g[0,group,0,k]))/2)
+                    value = actual[0,group,k,0]
+                    if ref == 0:
+                        self.assertEqual(value.item(),0.)
+                    else:
+                        self.assertEqual(value.contiguous().view(torch.int32).item(),
+                                         _rational_reference_bits(ref))
+                self.assertTrue((actual[0,group,:,1] == 0.).all())
+            self.assertEqual((legacy[0,:8,2,0]/tiny).tolist(), [0.,0.,2.,2.,-2.,-0.,2.,2.])
+            self.assertEqual((actual[0,:8,2,0]/tiny).tolist(), [1.,0.,1.,3.,-1.,-1.,2.,2.])
+            self.assertEqual((legacy[0,8,:2,0]/tiny).tolist(), [2.,-2.])
+            self.assertEqual((actual[0,8,:2,0]/tiny).tolist(), [1.,-1.])
+            torch.testing.assert_close(actual[:,9:],legacy[:,9:],
+                                       rtol=0.,atol=0.,equal_nan=True)
+
+            # No recovery for padding, unsupported output, one-key mean,
+            # or a completely common supported mean, even at exact zero.
+            pp = torch.tensor([[[1.,0.],[.5,.5],[.5,.5],[.5,.5]]], device=device)
+            qq = torch.tensor([[[0.,1.],[0.,0.],[0.,0.],[0.,0.]]], device=device)
+            mm = torch.tensor([[[[1.,0.],[2.,0.]],[[1.,0.],[1.,0.]],
+                               [[1.,0.],[2.,0.]],[[1.,1.],[1.,2.]]]], device=device)
+            vv = torch.tensor([[[True,False]]*4], device=device)
+            nn = vv.clone()
+            oo = torch.zeros_like(mm)
+            oo[0,0,1,0] = 1. # lower band only on unsupported key
+            ee = torch.ones((1,4),dtype=torch.bool,device=device)
+            self.assertEqual(_gate_feature_lower_range_rows(pp,qq,mm,nn,vv,oo,ee).tolist(),
+                             [[False,False,True,False]])
+
+    def test_gate_feature_vjp_final_lower_range_real_geometry_ema(self):
+        """EC-254: both actual feature producers receive the corrected values."""
+        tiny = 2.**-149
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            for shared in (False, True):
+                for scenario in ("direct", "mean"):
+                    with self.subTest(device=device, shared=shared, scenario=scenario):
+                        if scenario == "direct":
+                            biases = [0.,0.,256.]
+                            vals = [1.,2.**-10,256.]
+                            ups = [6.,-2.**-20,0.,10.,2.**-20,0.]
+                        else:
+                            biases = [256.,256.,0.,0.]
+                            vals = [6.,0.,256.,2.**-10]
+                            # Balance the first two channel differences by
+                            # using zero upstream there; h is 1-epsilon.
+                            ups = [0.,0.,2.**-6,-2.**-20]*2
+                        width = len(biases)
+                        module = self._zero_depth_ema(
+                            2*width,2,shared,tiny,torch.tensor(biases)).to(device).eval()
+                        mask = torch.tensor([[True,False],[False,False]],device=device)
+                        x = torch.full((2,2,2*width),float("nan"),device=device)
+                        x[0,0] = torch.tensor(vals*2,device=device)
+                        x.requires_grad_()
+                        upstream = torch.zeros_like(x)
+                        upstream[0,0] = torch.tensor(ups,device=device)
+                        params = tuple(layer.last.bias for layer in module.pointwise)
+                        args = params+(x,module.gate_scale,module.gate_bias)
+                        with torch.autocast(device,enabled=False):
+                            y = module(x,mask,None,message_chunk=1)
+                            actual = torch.autograd.grad(y,args,upstream)
+                            with patch("rgformer._softmax_contraction._gate_feature_lower_range_rows",
+                                       side_effect=lambda p,q,m,n,v,o,e:torch.zeros_like(e)):
+                                old_y = module(x,mask,None,message_chunk=1)
+                                prior = torch.autograd.grad(old_y,args,upstream)
+                        torch.testing.assert_close(y,old_y,rtol=0.,atol=0.)
+                        self.assertTrue((actual[-3][~mask] == 0.).all())
+                        if scenario == "direct":
+                            self.assertEqual((prior[-3][0,0,[2,5]]/tiny).tolist(),[2.,2.])
+                            self.assertEqual((actual[-3][0,0,[2,5]]/tiny).tolist(),[1.,3.])
+                            if shared:
+                                self.assertEqual(actual[0][2].item(),4*tiny)
+                            else:
+                                self.assertEqual(actual[0][2].item(),tiny)
+                                self.assertEqual(actual[1][2].item(),3*tiny)
+                        else:
+                            for i in range(len(params)):
+                                multiplier = 2 if shared else 1
+                                self.assertEqual((prior[i][:2]/tiny).tolist(),
+                                                 [2.*multiplier,-2.*multiplier])
+                                self.assertEqual((actual[i][:2]/tiny).tolist(),
+                                                 [1.*multiplier,-1.*multiplier])
+                        for lhs,rhs in zip(actual[-2:],prior[-2:]):
+                            torch.testing.assert_close(lhs,rhs,rtol=0.,atol=0.)
+
     def test_gate_feature_vjp_final_upper_range(self):
         """EC-253: a normal local VJP can falsely overflow at the final feature."""
         from fractions import Fraction
@@ -3578,10 +3729,12 @@ class TestGeometryEMA(unittest.TestCase):
             messages = z.transpose(-2,-1)
             ordinary = joint_cross_pool_fusion_feature_vjp(
                 p,q,messages,dl,g.transpose(-2,-1),c,mask,gate_scale=scale)
-            # The old EC-251 selector is otherwise intact; disable
-            # only the new internal-competition risk check.
+            # Reproduce EC-251, before the internal-competition and
+            # later lower-range selectors could recover these zero lanes.
             with patch("rgformer._softmax_contraction._gate_mean_cancellation_rows",
-                       side_effect=lambda p,m,d,s,v,o,e:torch.zeros_like(e)):
+                       side_effect=lambda p,m,d,s,v,o,e:torch.zeros_like(e)), \
+                 patch("rgformer._softmax_contraction._gate_feature_lower_range_rows",
+                       side_effect=lambda p,q,m,n,v,o,e:torch.zeros_like(e)):
                 legacy = repair_geometry_ema_gate_feature_vjp(
                     ordinary,p,q,messages,dl,x,a,z,g,c,mask,scale)
             actual = repair_geometry_ema_gate_feature_vjp(
@@ -3658,7 +3811,9 @@ class TestGeometryEMA(unittest.TestCase):
                             new = torch.autograd.grad(y,args,upstream.to(y.dtype))
                             with patch(
                                 "rgformer._softmax_contraction._gate_mean_cancellation_rows",
-                                side_effect=lambda p,m,d,s,v,o,e:torch.zeros_like(e)):
+                                side_effect=lambda p,m,d,s,v,o,e:torch.zeros_like(e)), patch(
+                                "rgformer._softmax_contraction._gate_feature_lower_range_rows",
+                                side_effect=lambda p,q,m,n,v,o,e:torch.zeros_like(e)):
                                 prior_y = module(x,mask,None,message_chunk=1)
                                 old = torch.autograd.grad(prior_y,args,upstream.to(prior_y.dtype))
                         torch.testing.assert_close(y,prior_y,rtol=0.,atol=0.)

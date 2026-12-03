@@ -1158,6 +1158,57 @@ def _gate_feature_upper_range_rows(p, other_p, normal_active, valid, out, eligib
         selected[b, group] = direct | mean
     return selected
 
+def _gate_feature_lower_range_rows(p, other_p, messages, normal_active,
+                                   valid, out, eligible):
+    """Select completed VJPs at risk of a second rounding near underflow.
+
+    A correctly rounded, normal local gate derivative can still lose
+    the bit that decides which subnormal (including zero) is nearest
+    after scale, private pooling and fusion. Unlike the relative
+    cancellation test, this absolute range test also sees a nonzero
+    subnormal output whose independent contribution rounded to the
+    same value, or a contribution that rounded to zero.
+
+    Only a valid lane with a real direct or competitive mean dependency
+    on an active normal gate derivative can trigger recovery. In
+    particular padding, zero probability keys and a common message in
+    the supported mean do not independently select a row. This is a
+    detached risk filter; the existing exact bank supplies the value.
+    """
+    if not eligible.any():
+        return torch.zeros_like(eligible)
+    rows = eligible.nonzero(as_tuple=False)
+    selected = torch.zeros_like(eligible)
+    block = max(1, min(32, 262144 // max(1, out.shape[-2]*out.shape[-1])))
+    for start in range(0, rows.shape[0], block):
+        b, group = rows[start:start+block].unbind(-1)
+        words = out[b, group].view(torch.int32) & 0x7fffffff
+        lower = (words < 0x01000000) & valid[b, group].unsqueeze(-2)
+        active = normal_active[b, group]
+        direct = ((lower & active.unsqueeze(-2)).any(-1)
+                  & _stored_fp32_nonzero(other_p[b, group])).any(-1)
+        selected[b, group] = direct
+
+        # A mean term can transport an active h_t to a different valid
+        # token. Check competition only for unresolved rows with a
+        # lower-band output on at least one supported key.
+        keys = _stored_fp32_nonzero(p[b, group])
+        pending = (~direct & (keys.sum(-1) > 1)
+                   & (lower.any(-1) & keys).any(-1))
+        if not pending.any():
+            continue
+        b, group, keys, active = b[pending], group[pending], keys[pending], active[pending]
+        m = messages[b, group]
+        lo = m.masked_fill(~keys.unsqueeze(-1), float("inf")).amin(-2)
+        hi = m.masked_fill(~keys.unsqueeze(-1), -float("inf")).amax(-2)
+        # Test the stored endpoints, not a possibly underflowing
+        # subtraction. Opposite signed zeros represent the same value.
+        different = ((hi.view(torch.int32) != lo.view(torch.int32))
+                     & (_stored_fp32_nonzero(hi) | _stored_fp32_nonzero(lo)))
+        selected[b, group] = (active & different).any(-1)
+    return selected
+
+
 def repair_geometry_ema_gate_feature_vjp(ordinary, p, other_p, messages,
                                          dl, logits, a, z, upstream,
                                          coefficient, valid, gate_scale):
@@ -1207,6 +1258,7 @@ def repair_geometry_ema_gate_feature_vjp(ordinary, p, other_p, messages,
                   & scale_active.unsqueeze(-1) & valid)
         cancellation = torch.zeros_like(scale_active)
         upper_range = torch.zeros_like(scale_active)
+        lower_range = torch.zeros_like(scale_active)
         if normal.any():
             fusion = cf * gg.transpose(-2, -1)
             message = qq.unsqueeze(-1) * (d * scale.unsqueeze(-1)).unsqueeze(-2)
@@ -1221,6 +1273,11 @@ def repair_geometry_ema_gate_feature_vjp(ordinary, p, other_p, messages,
             # below checks the actual valid, supported lanes.
             upper_word = magnitude.amax(dim=(-2, -1)).view(torch.int32) & 0x7fffffff
             upper_range = upper_word >= 0x7f7fffbf
+            # EC-254: the completed value, not the magnitude of a
+            # separately rounded product, determines lower-range risk.
+            # Ignore padding in the row prefilter.
+            lower_range = ((magnitude < 2. ** -125)
+                           & valid.unsqueeze(-2)).any(dim=(-2, -1))
             del magnitude, peak, weak, fusion, message
         if not risk.any() and not normal.any():
             return ordinary
@@ -1251,6 +1308,9 @@ def repair_geometry_ema_gate_feature_vjp(ordinary, p, other_p, messages,
         # upper output range from the complete VJP before that screening.
         candidates |= _gate_feature_upper_range_rows(
             pp, qq, normal_active_tokens, valid, out, mean_eligible & finite & upper_range)
+        candidates |= _gate_feature_lower_range_rows(
+            pp, qq, mm, normal_active_tokens, valid, out,
+            mean_eligible & ~candidates & finite & lower_range)
         candidates |= _gate_mean_cancellation_rows(
             pp, mm, d, scale, valid, out, mean_eligible & ~candidates & finite
             & torch.isfinite(d).all(-1))
