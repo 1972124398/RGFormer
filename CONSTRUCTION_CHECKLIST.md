@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.297 / EC-297。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-296 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.298 / EC-298。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-297 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
 
 ## P0 · 数据与基础接口
 
@@ -1237,6 +1237,23 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项实�
 - `tests.foundation_data.TestSampling.test_cpu_packed_wide_rank_sampling_default_capacity`
 - `tests.foundation_data.TestSampling.test_cpu_under_capacity_near_fill_default_capacity`
 - `tests.foundation_data.TestSampling.test_cpu_exact_capacity_near_replay_default_capacity`
+- `python -m unittest -q tests.foundation_data.TestSampling`（本轮实测通过）
+- `python -m unittest -q tests.foundation_data`（统一待验）
+- `python -m unittest -v test_core`（统一待验）
+
+## EC-298 · 大规模 CPU 密集占用网格拒绝筛选后的完整 run 分块回退
+
+- [x] 密集占用高密度超容量、等容量和欠容量在近筛选不适用/拒绝后按既定 rank 和长度延迟定位完整 run，物理工作块至多65536点；成功近候选优先，超长 run 原完整回退。
+- [x] 新增2项功能专项，最终80项 CPU 采样回归全部通过；五组实际默认容量扫描原新 indices、FP32 points、mask 一致。
+- [ ] 目标 Windows/Python3.11/PyTorch/NumPy、FTZ/DAZ、真实占用与回退、峰值 RSS、多 worker 吞吐、整网及 P5 集中待验。
+
+统一专项入口：
+
+- `tests.foundation_data.TestSampling.test_cpu_dense_complete_run_fallback_default_capacity`
+- `tests.foundation_data.TestSampling.test_cpu_dense_complete_run_fallback_rejection_and_near_priority`
+- `tests.foundation_data.TestSampling.test_cpu_full_sort_run_selection_dense_rejection_and_fill`
+- `tests.foundation_data.TestSampling.test_cpu_packed_large_scan_default_policy`
+- `tests.foundation_data.TestSampling.test_cpu_sparse_random_fill_default_large_scan`
 - `python -m unittest -q tests.foundation_data.TestSampling`（本轮实测通过）
 - `python -m unittest -q tests.foundation_data`（统一待验）
 - `python -m unittest -v test_core`（统一待验）

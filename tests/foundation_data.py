@@ -1390,9 +1390,11 @@ class TestSampling(unittest.TestCase):
         g = torch.Generator().manual_seed(27003)
         x = (torch.rand((n, 3), generator=g) - .5) * .7
         x[1::11] = x[::11][:len(x[1::11])]
-        with patch.object(data, "_CPU_PACKED_ORDER_MIN_POINTS", 10**9):
+        with patch.object(data, "_CPU_DENSE_COMPLETE_RUN_SORT_MIN_POINTS", 10**9), \
+             patch.object(data, "_CPU_PACKED_ORDER_MIN_POINTS", 10**9):
             expected = data.spatial_sample(x, 8192, 32, 27004)
-        with patch.object(data, "_cpu_packed_point_order",
+        with patch.object(data, "_CPU_DENSE_COMPLETE_RUN_SORT_MIN_POINTS", 10**9), \
+             patch.object(data, "_cpu_packed_point_order",
                           wraps=data._cpu_packed_point_order) as packed:
             actual = data.spatial_sample(x, 8192, 32, 27004)
         packed.assert_called_once()
@@ -1747,9 +1749,11 @@ class TestSampling(unittest.TestCase):
             other[representatives] = False
             remaining = torch.arange(n)[other]
             return remaining[torch.randperm(len(remaining), generator=generator)[:count]]
-        with patch.object(data, "_cpu_sparse_random_fill", side_effect=legacy_fill) as old:
+        with patch.object(data, "_CPU_DENSE_COMPLETE_RUN_SORT_MIN_POINTS", 10**9), \
+             patch.object(data, "_cpu_sparse_random_fill", side_effect=legacy_fill) as old:
             expected = data.spatial_sample(x, 8192, 32, 27305)
-        with patch.object(data, "_cpu_sparse_random_fill",
+        with patch.object(data, "_CPU_DENSE_COMPLETE_RUN_SORT_MIN_POINTS", 10**9), \
+             patch.object(data, "_cpu_sparse_random_fill",
                           wraps=data._cpu_sparse_random_fill) as draw:
             actual = data.spatial_sample(x, 8192, 32, 27305)
         self.assertEqual(old.call_count, 1)
@@ -1918,6 +1922,138 @@ class TestSampling(unittest.TestCase):
                                     x[actual.indices].view(torch.int32)))
         self.assertTrue(torch.equal(state, torch.get_rng_state()))
 
+
+    def test_cpu_dense_complete_run_fallback_default_capacity(self):
+        # Production default resolution and capacity. Spread occupied
+        # cells through a dense rank box with holes; every selected run
+        # is complete even though source order is shuffled. Distinct
+        # equal-distance coordinates cause actual near-budget rejection.
+        from itertools import permutations, product
+
+        res, cap, seed = 32, 8192, 29801
+        shifts = torch.tensor([[a*s, b*t, c*u]
+                               for a,b,c in permutations((1,2,3))
+                               for s,t,u in product((-1,1), repeat=3)],
+                              dtype=torch.float32)/(8*res)
+        before = torch.get_rng_state().clone()
+        for count, per, near_calls in ((6000, 45, 0), (8192, 33, 1),
+                                       (9000, 33, 1), (10000, 27, 0),
+                                       (8000, 34, 1)):
+            with self.subTest(count=count):
+                ids = torch.arange(count)*3 % (32**3)
+                keys = torch.stack((ids//1024-16, ids//32%32-16,
+                                    ids%32-16), dim=-1)
+                centers = (keys.float()+.5)*2/res
+                cloud = (centers[:, None]+shifts[:per]).reshape(-1, 3)
+                # Duplicate identities also belong to the exact complement.
+                cloud[1::per] = cloud[::per]
+                cloud = cloud[torch.randperm(len(cloud), generator=
+                              torch.Generator().manual_seed(29802))]
+                cloud = torch.cat((cloud[:19], torch.full((1, 3), float("nan")),
+                                   cloud[19:])).T.contiguous().T
+                mask = torch.ones(len(cloud), dtype=torch.bool)
+                mask[19] = False
+                valid = cloud[mask]
+                rank = data._cpu_grid_rank(data._sampling_grid(valid, res))
+                self.assertIsNotNone(rank)
+                self.assertLess(int(rank.max()), min(
+                    data._CPU_GRID_OCCUPANCY_MAX_CELLS, 4*len(valid)))
+                self.assertEqual(torch.unique(rank).numel(), count)
+                # Independent original numeric whole-scan sorter and
+                # original full-boundary/complement path.
+                with patch.object(data, "_CPU_DENSE_COMPLETE_RUN_SORT_MIN_POINTS", 10**9), \
+                     patch.object(data, "_CPU_PACKED_ORDER_MIN_POINTS", 10**9), \
+                     patch.object(data, "_CPU_SORTED_RUN_SELECTION_MIN_POINTS", 10**9):
+                    expected = data.spatial_sample(cloud, cap, res, seed, mask)
+                original = data._stable_ranked_point_order
+                sizes = []
+
+                def observe(points, rank, **kwargs):
+                    sizes.append(len(points))
+                    return original(points, rank, **kwargs)
+
+                with patch.object(data, "_stable_point_order",
+                                  side_effect=AssertionError("whole-scan XYZ sort")), \
+                     patch.object(data, "_cpu_materialize_selected_blocks",
+                                  side_effect=AssertionError("complete source bank")), \
+                     patch.object(data, "_cpu_sparse_random_fill",
+                                  side_effect=AssertionError("global physical complement")), \
+                     patch.object(data, "_cpu_dense_complete_run_fallback",
+                                  wraps=data._cpu_dense_complete_run_fallback) as fallback, \
+                     patch.object(data, "_cpu_sort_complete_grid_run_blocks",
+                                  wraps=data._cpu_sort_complete_grid_run_blocks) as finish, \
+                     patch.object(data, "_cpu_selected_near_from_blocks",
+                                  wraps=data._cpu_selected_near_from_blocks) as near, \
+                     patch.object(data, "_stable_ranked_point_order", side_effect=observe), \
+                     patch.object(torch, "randperm", wraps=torch.randperm) as draw:
+                    actual = data.spatial_sample(cloud, cap, res, seed, mask)
+                fallback.assert_called_once()
+                finish.assert_called_once()
+                self.assertEqual(near.call_count, near_calls)
+                self.assertGreater(len(sizes), 1)
+                self.assertLessEqual(max(sizes), data._CPU_REPRESENTATIVE_BLOCK_POINTS)
+                self.assertEqual(sum(sizes), min(count, cap)*per)
+                expected_draws = ([len(valid)-count] if count < cap else
+                                  [count] if count > cap else [])
+                self.assertEqual([c.args[0] for c in draw.call_args_list], expected_draws)
+                self.assertTrue(torch.equal(actual.indices, expected.indices))
+                self.assertEqual(actual.indices.unique().numel(), cap)
+                self.assertTrue(torch.equal(actual.points.view(torch.int32),
+                                            expected.points.view(torch.int32)))
+                self.assertTrue(torch.equal(actual.points.view(torch.int32),
+                                            cloud[actual.indices].view(torch.int32)))
+                self.assertTrue(torch.equal(actual.mask, expected.mask))
+                self.assertTrue(actual.mask.all())
+        self.assertTrue(torch.equal(before, torch.get_rng_state()))
+
+    def test_cpu_dense_complete_run_fallback_rejection_and_near_priority(self):
+        res, cap, seed = 32, 8192, 29803
+        ids = torch.arange(cap)
+        keys = torch.stack((ids//1024-16, ids//32%32-16,
+                            ids%32-16), dim=-1)
+        centers = (keys.float()+.5)*2/res
+        before = torch.get_rng_state().clone()
+        # Equal-capacity near admission succeeds with repeated coordinates;
+        # don't allocate a stable integer permutation in that case.
+        easy = centers.repeat((33, 1))
+        with patch.object(data, "_cpu_dense_complete_run_fallback",
+                          side_effect=AssertionError("near priority lost")), \
+             patch.object(data, "_stable_point_order",
+                          side_effect=AssertionError("whole-scan sort")):
+            selected = data.spatial_sample(easy, cap, res, seed)
+        self.assertTrue(torch.equal(selected.indices, ids))
+
+        # Large under-capacity deficit, with one run longer than the
+        # physical block. Rejection must occur before sorting integers
+        # or drawing a trial complement; the original path is retained.
+        crowded = torch.cat((centers[:5000].repeat((40, 1)),
+                             centers[:1].repeat(70000, 1)))
+        crowded = crowded[torch.randperm(len(crowded), generator=
+                            torch.Generator().manual_seed(29804))]
+        grid = data._sampling_grid(crowded, res)
+        rank = data._cpu_grid_rank(grid)
+        with patch.object(data.np, "argsort",
+                          side_effect=AssertionError("overlong integer sort")), \
+             patch.object(torch, "randperm",
+                          side_effect=AssertionError("trial complement draw")):
+            self.assertIsNone(data._cpu_select_over_capacity(
+                crowded, grid, rank, cap, res, seed))
+        with patch.object(data, "_CPU_DENSE_COMPLETE_RUN_SORT_MIN_POINTS", 10**9):
+            expected = data.spatial_sample(crowded, cap, res, seed)
+        with patch.object(data, "_stable_point_order",
+                          wraps=data._stable_point_order) as full, \
+             patch.object(data, "_cpu_sort_complete_grid_run_blocks",
+                          side_effect=AssertionError("overlong run admitted")), \
+             patch.object(torch, "randperm", wraps=torch.randperm) as draw:
+            actual = data.spatial_sample(crowded, cap, res, seed)
+        full.assert_called_once()
+        self.assertEqual([c.args[0] for c in draw.call_args_list],
+                         [len(crowded)-5000])
+        self.assertTrue(torch.equal(actual.indices, expected.indices))
+        self.assertTrue(torch.equal(actual.points.view(torch.int32),
+                                    expected.points.view(torch.int32)))
+        self.assertTrue(torch.equal(actual.mask, expected.mask))
+        self.assertTrue(torch.equal(before, torch.get_rng_state()))
 
     def test_cpu_sparse_complete_run_fallback_actual_scan(self):
         # The real sparse rank box is encodable, but far too large for a
@@ -2654,7 +2790,8 @@ class TestSampling(unittest.TestCase):
         before = torch.get_rng_state().clone()
         generator = torch.Generator().manual_seed(29206)
         for kind, cloud in (("over", over), ("under", under), ("equal", equal)):
-            with self.subTest(kind=kind):
+            with self.subTest(kind=kind), patch.object(
+                    data, "_CPU_DENSE_COMPLETE_RUN_SORT_MIN_POINTS", 10**9):
                 cloud = cloud[torch.randperm(len(cloud), generator=generator)]
                 grid = data._sampling_grid(cloud, res)
                 rank = data._cpu_grid_rank(grid)

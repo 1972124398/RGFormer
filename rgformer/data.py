@@ -1589,6 +1589,38 @@ def _cpu_dense_occupied_selection(counts, capacity, seed):
     return count, selected
 
 
+# The dense histogram already fixes occupied ordinals and run lengths.
+# Only build the stable integer permutation after near admission declines;
+# successful near replays must not pay for or retain that permutation.
+_CPU_DENSE_COMPLETE_RUN_SORT_MIN_POINTS = 262144
+
+
+def _cpu_dense_complete_run_fallback(xyz, grid, rank_np, selected, lengths,
+                                     capacity, grid_resolution, seed, *, fill=0):
+    """Recover exact selected runs from dense counts, not physical keys.
+
+    The selected ranks and lengths are in the original occupied-cell
+    order. Sort only the integer rank bank, stably by source position.
+    Search through the permutation to locate each complete run without
+    gathering a second scan-sized sorted rank array. No additional cell
+    draw is needed. The shared complete-run sorter preserves physical
+    XYZ/source ties and, when all cells are present, complement ordinals.
+    Reject oversized runs before allocating the permutation or drawing
+    extras; the general full sorter still supports those inputs.
+    """
+    n = xyz.shape[0]
+    if (n < _CPU_DENSE_COMPLETE_RUN_SORT_MIN_POINTS or capacity > n // 4
+            or bool((lengths > _CPU_REPRESENTATIVE_BLOCK_POINTS).any())):
+        return None
+
+    order = np.argsort(rank_np, kind="stable").astype(np.int64, copy=False)
+    first = np.searchsorted(rank_np, selected, side="left", sorter=order)
+    return _cpu_sort_complete_grid_run_blocks(
+        xyz, grid, torch.from_numpy(order),
+        torch.from_numpy(first.astype(np.int64, copy=False)),
+        torch.from_numpy(lengths), grid_resolution, fill=fill, seed=seed)
+
+
 def _cpu_select_over_capacity(xyz, grid, rank, capacity, grid_resolution, seed):
     """Select occupied ranks before XYZ sorting; return source-local rows.
 
@@ -1602,10 +1634,11 @@ def _cpu_select_over_capacity(xyz, grid, rank, capacity, grid_resolution, seed):
     representative kernel. No point is removed from a selected grid.
 
     For a small under-capacity deficit, the exact complement ordinals can
-    instead identify complete drawn runs before sorting. Return None when
-    either bounded path is ineligible or rejects its candidate set. A
-    discarded trial draw uses a local generator, so the caller's
-    original sampling path and all external RNG states are unaffected.
+    instead identify complete drawn runs before sorting. On a declined
+    near path for large dense scans, recover complete bounded integer
+    runs using the already chosen occupied ranks. Return None when no
+    bounded route can finish. A discarded trial draw uses a local
+    generator, so all external RNG states are unaffected.
     """
     n = xyz.shape[0]
     # Check the actual observed box before bincount can allocate a dense
@@ -1617,29 +1650,32 @@ def _cpu_select_over_capacity(xyz, grid, rank, capacity, grid_resolution, seed):
             xyz, grid, rank, capacity, grid_resolution, seed)
     counts = np.bincount(rank_np)
     group_count, selected = _cpu_dense_occupied_selection(counts, capacity, seed)
-    if group_count < capacity:
-        if (n < _CPU_DENSE_SELECTED_SCAN_MIN_POINTS
-                or not _cpu_near_admission_eligible(n, group_count)):
-            return None
-        lengths = torch.from_numpy(counts[selected])
-        del counts
-        return _cpu_under_capacity_near_fill(
-            xyz, grid, rank, torch.from_numpy(selected), lengths,
-            capacity, grid_resolution, seed)
-    if group_count == capacity:
-        if (n < _CPU_DENSE_SELECTED_SCAN_MIN_POINTS
-                or not _cpu_near_admission_eligible(n, capacity)):
-            return None
-        del counts
-        return _cpu_all_occupied_representatives(
-            xyz, grid, rank, torch.from_numpy(selected), grid_resolution)
-
     lengths = counts[selected]
     span = counts.size
-    # Advanced indexing above owns its small length array. Release the
-    # int64 histogram before allocating the boolean membership table or
-    # entering any geometry replay/selected sort.
+    # Retain only compact selected ranks and counts during geometry work.
+    # A declined near route can recover stable integer runs without
+    # holding the histogram or permutation across a successful replay.
     del counts
+
+    if group_count <= capacity:
+        if (n >= _CPU_DENSE_SELECTED_SCAN_MIN_POINTS
+                and _cpu_near_admission_eligible(n, group_count)):
+            occupied = torch.from_numpy(selected)
+            if group_count < capacity:
+                result = _cpu_under_capacity_near_fill(
+                    xyz, grid, rank, occupied, torch.from_numpy(lengths),
+                    capacity, grid_resolution, seed)
+            else:
+                result = _cpu_all_occupied_representatives(
+                    xyz, grid, rank, occupied, grid_resolution)
+            if result is not None:
+                return result
+        # All occupied runs are present. A declined near fill has not
+        # drawn extras; retain the exact original complement population.
+        return _cpu_dense_complete_run_fallback(
+            xyz, grid, rank_np, selected, lengths, capacity,
+            grid_resolution, seed, fill=capacity - group_count)
+
     total = int(lengths.sum())
     # Skewed occupancy can leave nearly the whole scan selected yet only
     # a few distinct near coordinates per cell. Allow the bounded replay
@@ -1647,16 +1683,18 @@ def _cpu_select_over_capacity(xyz, grid, rank, capacity, grid_resolution, seed):
     high_density = total * 4 > n * 3
     if high_density and (n < _CPU_DENSE_SELECTED_SCAN_MIN_POINTS
                          or not _cpu_near_admission_eligible(total, capacity)):
-        return None
+        return _cpu_dense_complete_run_fallback(
+            xyz, grid, rank_np, selected, lengths, capacity,
+            grid_resolution, seed)
     keep = np.zeros(span, dtype=np.bool_)
     keep[selected] = True
-    lengths = torch.from_numpy(lengths)
+    run_lengths = torch.from_numpy(lengths)
     selected_ranks = torch.from_numpy(selected)
     if n < _CPU_DENSE_SELECTED_SCAN_MIN_POINTS:
         # Small scans retain the original vectorized discovery.
         positions = torch.from_numpy(np.flatnonzero(keep[rank_np]))
         return _cpu_selected_grid_representatives(
-            xyz, grid, rank, positions, lengths, selected_ranks, grid_resolution)
+            xyz, grid, rank, positions, run_lengths, selected_ranks, grid_resolution)
 
     def source_blocks():
         return _cpu_dense_selected_blocks(rank_np, keep)
@@ -1674,15 +1712,18 @@ def _cpu_select_over_capacity(xyz, grid, rank, capacity, grid_resolution, seed):
 
     if high_density:
         # No complete selected-source allocation after a failed replay.
-        # The original whole-scan sorter still owns this skewed fallback.
-        return None
+        # Release membership storage before building the integer order.
+        del source_blocks, keep
+        return _cpu_dense_complete_run_fallback(
+            xyz, grid, rank_np, selected, lengths, capacity,
+            grid_resolution, seed)
     positions = _cpu_materialize_selected_blocks(source_blocks, total)
     if total == capacity:
         # Preserve the old all-selected-singletons shortcut (no distances).
         return positions[torch.argsort(rank[positions], stable=True)]
     # Admission was already considered; do not repeat its two scans.
     return _cpu_sort_selected_representatives(
-        xyz, grid, rank, positions, lengths, grid_resolution)
+        xyz, grid, rank, positions, run_lengths, grid_resolution)
 
 
 # Grid preparation for large CPU scans. The final signed-int64 grid is

@@ -1,4 +1,35 @@
-# RGFormer 施工证据 · v4.1.297 / EC-297
+# RGFormer 施工证据 · v4.1.298 / EC-298
+
+## EC-298：大规模 CPU 密集占用网格拒绝筛选后的完整 run 分块回退
+
+- 输入：v4.1.297 / `44da5c80daca5c80ee899a76c6007061ed35db4d`，ZIP SHA256 `26713e4e35bf13aa53848de2348e236b221524bdcac25996e0d9eb2e190c9497`；输入工作树干净。
+- 输出：v4.1.298 / EC-298；下一次有效生产施工为 EC-299。
+- 生产代码：`rgformer/data.py`；功能测试：`tests/foundation_data.py`。
+
+**本轮生产优化：大规模 CPU 密集占用网格拒绝筛选后的完整 run 分块回退。** 依据 DESIGN §2.3、§8.2，接续 EC-297，本轮选择正式默认分辨率32/容量8192下可复现的密集占用全扫描物理排序问题。`_cpu_select_over_capacity` 保留密集直方图选出的原有序占用 rank 及精确长度，提前释放直方图；高密度超容量、等容量、欠容量近候选不适用或整体拒绝时，在有效 CPU 点数至少262144、capacity <= n//4、相关完整 run 均不超过65536点的条件下，新 `_cpu_dense_complete_run_fallback` 才稳定排序整数 rank 并通过带 sorter 的 searchsorted 定位完整 run，不显式构造整扫描排序后的 rank 副本，不重复抽取占用格。复用 EC-295/296 的完整 run 分块物理 XYZ 排序、原 FP32中心与近距精化、重复源身份及 L-1 精确补点映射；超容量保留已抽中的格，等容量不抽样，欠容量从原种子一次抽取 n-占用格数补点总体。成功近候选优先且不构造整数排列；超长 run 在整数排序及补点前拒绝，继续原全扫描回退。普通低密度、小扫描、稀疏/不可编码网格、CUDA 与 n<=capacity 路径保持；不改变配置、依赖、模型数学、训练、评价或推理语义。
+
+**实测：** 在本轮 Linux CPU 环境（Python 3.13.5，OMP/MKL/OpenBLAS=2），使用实际 EC-297 源码复现分辨率32、容量8192的五组人工归一化扫描（270000点/6000格、270336点/8192格、297000点/9000格、270000点/10000格、272000点/8000格）。输入版本均实际调用一次整扫描物理排序；新版本均为0次，indices、FP32 points 和 mask 的 SHA256 逐组相同。新增2项生产功能测试，覆盖上述规模的稀疏孔洞密集 rank、直接不适用、真实近候选预算拒绝、大/小欠容量补点、非连续输入、mask排除NaN、重复源身份、原局部随机次数/总体、外部 RNG 隔离，以及成功近候选优先和超长 run 前置拒绝。实际物理块不超过65536点，覆盖所有相关完整记录；与原独立完整数值排序及全边界/补点参考逐位一致。新增及直接旧回退专项3项通过（2.554s）。初次新增测试的行续接转义语法错误已修复；初次完整采样回归的2项旧路径调用次数断言因新分流失败，已显式隔离新分流保留旧全扫描位键和补点专项覆盖，未放宽数值或源身份比较。最终 `python -m unittest -q tests.foundation_data.TestSampling` 80项全部通过（13.975s，0失败/错误/跳过，退出0）。宿主 spreadsheet runtime 启动预热警告不影响实际测试。
+
+实际输入/输出源索引 SHA256（每行原新相同）：
+
+- 270000点/6000格：`f76d296d7ab61ce9f675c8655adb5eab471899d40a2912f3faef557b1c2b9cb8`
+- 270336点/8192格：`43f3fb619f9895c2601e798b08135a20f25efbe2a12080cf48568d67949be49b`
+- 297000点/9000格：`c8b847487507203d7300d9df523b0d26922ea2682167afd37c7832e518025a12`
+- 270000点/10000格：`8f31bee501739745820f9ec438365bd318f00ae7a27c4af901cd7e60b7927b6f`
+- 272000点/8000格：`5790a04933172bbea8d95509d113e1bf471a60f1f116fda38e5a7d128a99a59b`
+
+**剩余边界：** 本轮自主选择密集占用网格的完整 run 分块回退为唯一 EC；沿用262144点门槛、n//4容量限制、65536点工作块及原密集高密度 total*4>n*3 门槛。仍有完整 grid/rank、失败后新建的 O(N) 整数排列、NumPy 排序内部工作区及原 randperm；仅物理排序工作区有界，不宣称固定总内存或实测速度/RSS收益。成功近候选不多保留 O(N) 排列，但等容量路径多保留 O(capacity) 长度记录；过长 run 保留原回退，普通非高密度超容量仍按原紧凑完整入选排序。目标 Windows/Python3.11/PyTorch/NumPy、FTZ/DAZ、真实工业占用与拒绝比例、整数排序和回退成本、多 worker 峰值 RSS/吞吐及 P5 集中待验。本轮未重跑完整 `tests.foundation_data`、全量 `test_core`、整网 CLI/训练、CUDA/BF16、TensorBoard、第三方 PLY 或真实数据库学习；EC-01 至 EC-297 全部有效待验保留。
+
+统一专项入口：
+
+- `tests.foundation_data.TestSampling.test_cpu_dense_complete_run_fallback_default_capacity`
+- `tests.foundation_data.TestSampling.test_cpu_dense_complete_run_fallback_rejection_and_near_priority`
+- `tests.foundation_data.TestSampling.test_cpu_full_sort_run_selection_dense_rejection_and_fill`
+- `tests.foundation_data.TestSampling.test_cpu_packed_large_scan_default_policy`
+- `tests.foundation_data.TestSampling.test_cpu_sparse_random_fill_default_large_scan`
+- `python -m unittest -q tests.foundation_data.TestSampling`（本轮实测通过）
+- `python -m unittest -q tests.foundation_data`（统一待验）
+- `python -m unittest -v test_core`（统一待验）
 
 ## EC-297：大规模 CPU 可编码稀疏整数网格拒绝筛选后的完整 run 分块回退
 
