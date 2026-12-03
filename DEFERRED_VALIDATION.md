@@ -1,12 +1,12 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.305 / EC-305。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.306 / EC-306。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-输入 v4.1.243 曾完整执行 CPU `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；历史证据见 FINAL_PACKAGE_CHECK.txt。EC-292 历史执行完整数据模块89项 CPU 回归；EC-293–299 历史执行采样类70/72/74/76/78/80/82项，EC-300 输入版实际执行采样类84项 CPU 回归；EC-301 历史实际执行导出/评价/训练 CLI 相关74项测试；EC-302 历史执行权重文件8项测试全部通过；EC-303 历史执行独立评价、权重文件与推理导出80项全部通过；EC-304 历史实际执行权重文件及训练 CLI 18项（17通过、1项因 TensorBoard 缺失跳过）；EC-305 本版实际执行推理及独立评价相关23项全部通过；未重跑 `test_core` 全量及目标 Windows/CUDA，不将历史 v4.1.243 全量证据视为本版重跑。目标设备、真实数据、资源及下方待验要求不据此取消。
+输入 v4.1.243 曾完整执行 CPU `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；历史证据见 FINAL_PACKAGE_CHECK.txt。EC-292 历史执行完整数据模块89项 CPU 回归；EC-293–299 历史执行采样类70/72/74/76/78/80/82项，EC-300 输入版实际执行采样类84项 CPU 回归；EC-301 历史实际执行导出/评价/训练 CLI 相关74项测试；EC-302 历史执行权重文件8项测试全部通过；EC-303 历史执行独立评价、权重文件与推理导出80项全部通过；EC-304 历史实际执行权重文件及训练 CLI 18项（17通过、1项因 TensorBoard 缺失跳过）；EC-305 历史实际执行推理及独立评价相关23项全部通过；EC-306 本版执行导出/评价/权重相关87项全部通过；未重跑 `test_core` 全量及目标 Windows/CUDA，不将历史 v4.1.243 全量证据视为本版重跑。目标设备、真实数据、资源及下方待验要求不据此取消。
 
-EC-300 历史生产优化为大规模 CPU 欠容量超长网格的精确补点按需物理排序。EC-301 历史修复结果文件单文件原子发布；直接相关74项测试中73项通过、1项因 TensorBoard 依赖缺失跳过。EC-302 历史修复权重首次发布竞争覆盖。EC-303 历史修复独立评价结果来源混合；EC-304 历史修复训练目录跨 run 的 best/last 来源混合；当前 EC-305 修复同目录重复推理迟发冲突。目标设备、特殊文件系统、真实数据及跨模块全量回归仍保持待验。
+EC-300 历史生产优化为大规模 CPU 欠容量超长网格的精确补点按需物理排序。EC-301 历史修复结果文件单文件原子发布；直接相关74项测试中73项通过、1项因 TensorBoard 依赖缺失跳过。EC-302 历史修复权重首次发布竞争覆盖。EC-303 历史修复独立评价结果来源混合；EC-304 历史修复训练目录跨 run 的 best/last 来源混合；EC-305 修复同目录重复推理迟发冲突；当前 EC-306 将大型预测 JSON 序列化改为流式原子写入。目标设备、特殊文件系统、真实数据及跨模块全量回归仍保持待验。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -2759,3 +2759,16 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu（CUDA 不可用），Geometry EMA �
 - `python -m unittest -q tests.inference_exports tests.geometry_metrics.TestIndependentGeometryCLI tests.checkpoint_files.TestCheckpointFiles.test_independent_checkpoint_and_json_share_output_reservation`（本轮等价范围实测23项通过）
 - `python -m unittest -v test_core`（统一待验）
 
+
+
+## EC-306 · 大型预测 JSON 流式原子写入
+
+- Linux/Python 3.13 CPU 已验证严格 JSON 字节格式与旧 `json.dumps` 输出完全一致、中文保持 UTF-8 原文、字段顺序/缩进/换行不变；序列化中途 NaN 失败会删除私有临时文件且不发布目标。
+- 40,000条合成板件、18,337,887字节文档的 `tracemalloc` 序列化额外分配峰值由36,684,006字节降至61,509字节；这只度量预先构造文档后的 Python 临时分配，不是 RSS 或整进程内存。单次 CPU 微测显示流式编码耗时增加，真实超长生成端到端权衡待测。
+- 仍保留 `prediction_document()` 的完整 Python 字典/patches 列表，整体文档内存仍随板件数增长；不宣称固定总内存。目标 Windows/Python3.11、磁盘满/权限/文件系统、第三方 JSON 消费端、实际超长板件、CUDA/BF16、真实数据与 P5 待统一验收。全量 `test_core` 未重跑。
+
+专项入口：
+
+- `tests.inference_exports.TestPLYGeometry.test_json_result_streams_without_full_encode_and_preserves_bytes`
+- `tests.inference_exports.TestPLYGeometry.test_json_stream_failure_cleans_partial_temporary_file`
+- `python -m unittest -q tests.inference_exports tests.geometry_metrics tests.checkpoint_files`（本轮87项通过）

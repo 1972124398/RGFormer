@@ -268,6 +268,35 @@ class TestPLYGeometry(unittest.TestCase):
         self.assertFalse(path.exists())
         self.assertEqual(list(self.out.glob(".rgformer-result-*.tmp")), [])
 
+    def test_json_result_streams_without_full_encode_and_preserves_bytes(self):
+        patches = [
+            {"patch_id": i, "step": i + 1,
+             "center": [i / 10.0, -0.25, 0.5],
+             "rotation": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+             "length": 1.25, "width": 0.75, "thickness": 0.0125}
+            for i in range(1024)
+        ]
+        document = {"label": "归一化预测", "patches": patches, "termination": "eos"}
+        expected = (json.dumps(document, ensure_ascii=False, allow_nan=False, indent=2)
+                    + "\n").encode("utf-8")
+        path = self.out / "streamed.json"
+        # JSONEncoder.encode is the whole-document path used by json.dumps.
+        # json.dump must instead consume iterencode chunks into the temp file.
+        with patch.object(json.JSONEncoder, "encode",
+                          side_effect=AssertionError("whole-document encoding used")):
+            write_json_result(path, document)
+        self.assertEqual(path.read_bytes(), expected)
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), document)
+        self.assertEqual(list(self.out.glob(".rgformer-result-*.tmp")), [])
+
+    def test_json_stream_failure_cleans_partial_temporary_file(self):
+        document = {"written_before_failure": [1, 2, 3], "invalid": float("nan")}
+        path = self.out / "invalid-stream.json"
+        with self.assertRaises(ValueError):
+            write_json_result(path, document)
+        self.assertFalse(path.exists())
+        self.assertEqual(list(self.out.glob(".rgformer-result-*.tmp")), [])
+
     def test_schema_empty_uncolored_exclusive(self):
         params = geometry()
         doc = prediction_document(params, "timeout")

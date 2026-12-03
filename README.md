@@ -1,14 +1,11 @@
-# RGFormer · v4.1.305 / EC-305
+# RGFormer · v4.1.306 / EC-306
 
-**当前状态：** EC-305 已完成独立推理结果命名空间独占与重复生成阻断及直接相关 CPU 回归；目标 Windows、CUDA 与真实学习验收仍待完成。
+**当前状态：** EC-306 已完成大型预测 JSON 流式原子写入及直接相关 CPU 回归；目标 Windows、CUDA 与真实学习验收仍待完成。
 
-当前基线：v4.1.305 / EC-305；输入 v4.1.304 / `c9b86c00952daaa94d049d80b46e481a73f9b326`（ZIP SHA256 `1297f065afe5109358ceeb15fefe1a9fa57dfdcce1a13911dc02b33c37f5f7da`）；下一次有效生产修复为 EC-306。
+当前基线：v4.1.306 / EC-306；输入 v4.1.305 / `cc9800dbd171733202a4c5cdc07b804bdaa215a0`（ZIP SHA256 `c6caf82c788b8fc5ceef83e615dab479a8b92495141ec87b6d50b3c0fb55eafe`）；下一次有效生产修复为 EC-307。
 
-**本轮生产修复：独立推理结果命名空间独占与重复生成阻断。** 依据 DESIGN §6.2、§10.2、§11.1，接续 EC-301 单文件原子发布及 EC-303 评价命名空间保护。原独立推理仅在模型加载前检查结果名，两个调用可先后完成各自真实生成，再在 patches.json 无覆盖发布处竞争；落败方已无谓执行加载、采样及网络计算。现 `rgformer/export.py` 将既有评价独占预留抽为共享 `_reserve_result_directory`，独立推理使用单独 `.rgformer-inference.lock`，以 O_CREAT|O_EXCL 在权重及 TXT 读取前独占全部推理结果名，取得后再次检查含未启用可选文件的完整保留名，持有至 run.json 最后发布或异常退出。`rgformer/inference.py` 的公开入口与 CLI 均经该作用域；竞争者计算前拒绝，异常/取消仅释放自有标记，保留已有及已完整发布的文件，清理失败保持原异常或告警。评价命名空间、原推理文件格式、raw/EMA 权重选择、生成/EOS/超时、失败诊断、模型及训练数学保持不变；无新配置或依赖。
+**本轮生产优化：大型预测 JSON 流式原子写入。** `write_json_result()` 现在使用 `json.dump()` 直接写入原子临时文件，避免大型预测额外生成整份 JSON 字符串；严格 JSON、原格式、失败清理和无覆盖原子发布保持。40,000条合成板件记录（18,337,887字节）逐字节兼容旧输出，序列化额外 Python 分配峰值实测降低99.83%；单次 CPU 微测显示流式序列化较慢，具体证据及边界见 `CONSTRUCTION_REPORT.md`。本轮直接相关87项 CPU 回归全部通过；目标 Windows/CUDA、真实超长推理及 P5 仍待统一验收。
 
-**实测：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，NumPy 2.3.5、SciPy 1.17.0、PyYAML 6.0.3；OMP/MKL/OpenBLAS=2。修复前在首次真实推理即将发布 patches.json 时插入第二次真实推理，两次均完成 EOS、各1个解码步；EMA 竞争调用成功，raw 首次调用在发布处报 FileExistsError。并未观察到原版推理文件混合；问题为迟发冲突及无效重复生成，不宣称复现 GPU OOM。修复后新增3项真实功能测试：已有活动推理时 API/CLI 竞争均在模型加载前拒绝，首次预检后先前所有者已发布并释放的二次预检，旧标记保全、加载错误/KeyboardInterrupt 清理及重试、部分已完整发布文件保全。实际 ADD/EOS、板件 JSON、实体/中面 PLY 与原始 XYZ 均回读。直接执行 `unittest` 范围 `tests.inference_exports`、`tests.geometry_metrics.TestIndependentGeometryCLI`、`tests.checkpoint_files.TestCheckpointFiles.test_independent_checkpoint_and_json_share_output_reservation`，23项，11.579s，0失败/错误/跳过，退出0。新增测试初次编辑存在多余行续接符，运行前已修复；宿主无关 spreadsheet runtime warmup 警告未影响最终测试。
-
-**剩余边界：** 本轮自主选择推理输出命名空间独占为唯一 EC。预留标记仅在本次推理期间存在，不是永久 run 归属、全目录锁或跨文件事务；评价使用独立标记，允许两种互不冲突的结果名共存。正常失败/取消清理自有标记，已有完整文件始终保留；强制终止或清理权限错误可能遗留标记，仅确认无活动推理后人工移除，或另选目录；已有结果名仍阻止复用。仅保证合作调用，不防护外部替换目录/标记、非合作写入者，不保证多文件事务、断电持久性或不同目录并行推理的全局 Torch 状态隔离。Windows 原生 O_EXCL/rename、特殊/网络文件系统、真实多进程竞争与清理失败分支、目标 Windows/Python3.11/CUDA/BF16、TensorBoard、第三方 PLY、真实数据库学习与 P5 统一待验。本轮未重跑全量 test_core 或完整 CLI/训练，不将 CPU 局部回归视作目标验收；保留 EC-01 至 EC-304 全部有效待验。
 
 历轮施工证据统一查阅 `CONSTRUCTION_REPORT.md`，全部有效待验查阅 `DEFERRED_VALIDATION.md`，验收状态查阅 `CONSTRUCTION_CHECKLIST.md`。整理前入口文档原文保留在 Git 提交 `d2f9f55563fb46d408998572d47e1f47bae85836`（例如 `git show d2f9f55563fb46d408998572d47e1f47bae85836:AGENTS.md`），不在现行入口反复复制历史记录。
 
@@ -37,7 +34,7 @@
 | `tools/check_package.py` | 标准库联调材料核验脚本（不是模型实现或生产数据审查器） |
 | `PACKAGE_CHECK.txt` | 原施工包静态/人工样例检查记录 |
 | `FINAL_PACKAGE_CHECK.txt` | 当前基线、本轮实测与历史交付记录（非模型验收报告） |
-| `CONSTRUCTION_REPORT.md` | 当前施工证据、关键历史实测及最新 EC-305 记录 |
+| `CONSTRUCTION_REPORT.md` | 当前施工证据、关键历史实测及最新 EC-306 记录 |
 | `DEFERRED_VALIDATION.md` | 累计环境待验证事项及后续联调要求 |
 | `VERSION` | 工程交付版本（独立于技术规范版本） |
 | `SHA256SUMS.txt` | 当前施工快照完整性清单 |
@@ -76,7 +73,7 @@ py -3.11 -m venv .venv
 
 可直接使用以下开工指令：
 
-> 以本包 v4.1.305 / EC-305 为当前基线接续施工，下一次有效生产修复编号 EC-306。先核对 FINAL_PACKAGE_CHECK.txt 中最近一次实际回归。通读 AGENTS.md、DESIGN、DATA_SPEC、整体施工方案、当前状态、最新实测证据及待验事项；继承全部现有实现，按正式规范选择一个有明确证据、实际价值的工程问题必要时完成下一项有明确证据的 EC。先复现再修复，执行真实相关回归，保留设计、配置、数据契约、完整跨步梯度、统一生成及既有测试。记录实际结果和边界；完成生产修复后同步工程版本并交付完整精简 ZIP。若仅完成诊断、尚无真实修复或环境受限，如实记录，不虚增 EC。目标设备和真实数据库实测按 DESIGN §11.2 统一推进。
+> 以本包 v4.1.306 / EC-306 为当前基线接续施工，下一次有效生产修复编号 EC-307。先核对 FINAL_PACKAGE_CHECK.txt 中最近一次实际回归。通读 AGENTS.md、DESIGN、DATA_SPEC、整体施工方案、当前状态、最新实测证据及待验事项；继承全部现有实现，按正式规范选择一个有明确证据、实际价值的工程问题必要时完成下一项有明确证据的 EC。先复现再修复，执行真实相关回归，保留设计、配置、数据契约、完整跨步梯度、统一生成及既有测试。记录实际结果和边界；完成生产修复后同步工程版本并交付完整精简 ZIP。若仅完成诊断、尚无真实修复或环境受限，如实记录，不虚增 EC。目标设备和真实数据库实测按 DESIGN §11.2 统一推进。
 
 当前训练优化执行引擎、自主生成、几何评分、固定集合正式评价及权重文件闭环已实现。训练、独立 JSON、checkpoint 评价及推理 CLI 均已接通正式后端；失败路径以非零退出码结束，不生成虚假的模型、预测或指标。包内不包含预训练权重或真实数据。
 
@@ -89,7 +86,7 @@ py -3.11 -m venv .venv
 .\.venv\Scripts\python.exe infer.py --help
 ```
 
-现有统一测试入口覆盖数据、几何、各级网络及缓存、完整跨步梯度、正式监督、训练优化、评价事务、权重、推理、导出、日志和诊断，并保留截至 EC-305 的全部专项回归代码。正式模型测试应依据 DESIGN §11 和验收清单完整补齐；目标设备/真实数据未测项与未完成代码须明确区分。
+现有统一测试入口覆盖数据、几何、各级网络及缓存、完整跨步梯度、正式监督、训练优化、评价事务、权重、推理、导出、日志和诊断，并保留截至 EC-306 的全部专项回归代码。正式模型测试应依据 DESIGN §11 和验收清单完整补齐；目标设备/真实数据未测项与未完成代码须明确区分。
 
 正式网络接口供训练与生成外层调用：`RGFormer(model, geometry)`；新训练显式 `initialize_for_training(h0)`（部署严格加载不执行）；`set_runtime(sampling_seed=..., grid_resolution=..., compute=..., checkpoint=...)`；样本 autocast 内依次 `encode(points, point_mask)`、`init_decode_state(memory)`、`decode_step(memory, state, prev_plate)`。输入 FP32 XYZ 和 bool mask，第一次传 `None`，仅在外层 ADD 后把候选 Plate 传入下一步。网络不作 EOS 判定或限制历史长度；阶段全局 matmul precision、冻结由训练引擎负责，生成运行保护由已实现的统一生成外层负责；正式训练损失与单样本反向已实现。
 
@@ -221,4 +218,4 @@ JSONL 为完整事件记录；CSV/TensorBoard 不重新计算指标。训练更�
 4. 小规模学习链路确认后，再使用原默认容量、真实数据库和真实板数执行第4节独立性能诊断。先不启用 profiler 记录实际峰值/墙钟/数据等待，然后另开目录记录 SDPA 实际算子。单样本/少量样本、默认容量资源、正式随机训练按此顺序推进，不能用 CPU 时间推断目标 GPU。
 5. 最后正式训练及独立部署：在新 run 中使用指向实际快照的正式配置；保存 `events.jsonl`、CSV、TensorBoard events、模型来源、独立 `metrics.json` / `run.json`、必要预测与环境信息。真实失败时回传日志与可复现配置，按问题修复。无训练恢复功能，不覆盖已完成 run。
 
-有效待验要求集中在 DEFERRED_VALIDATION.md；关键历史实测及最新 EC-305 证据见 CONSTRUCTION_REPORT.md。整理前的入口文档可由上述 Git 基线恢复，更早的完整历史见原始备份 ZIP。正式配置未被调整为 CPU 或缩减容量；实际依赖版本与驱动兼容性在目标设备确认后记录。
+有效待验要求集中在 DEFERRED_VALIDATION.md；关键历史实测及最新 EC-306 证据见 CONSTRUCTION_REPORT.md。整理前的入口文档可由上述 Git 基线恢复，更早的完整历史见原始备份 ZIP。正式配置未被调整为 CPU 或缩减容量；实际依赖版本与驱动兼容性在目标设备确认后记录。

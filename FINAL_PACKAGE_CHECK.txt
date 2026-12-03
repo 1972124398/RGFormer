@@ -1,3 +1,20 @@
+RGFormer v4.1.306 / EC-306 施工交付证据
+输入 Git：cc9800dbd171733202a4c5cdc07b804bdaa215a0
+输入 ZIP SHA256：c6caf82c788b8fc5ceef83e615dab479a8b92495141ec87b6d50b3c0fb55eafe
+输出版本：v4.1.306 / EC-306；下一次有效生产修复 EC-307。
+
+**本轮生产优化：大型预测 JSON 流式原子写入。** `write_json_result()` 直接使用 `json.dump()` 向 EC-301 私有同目录临时文件流写入，避免大型预测额外生成完整 JSON 字符串。保持原 Schema、字段顺序、缩进、UTF-8、末尾换行、严格有限数值及无覆盖原子发布；序列化失败不发布最终文件且清理自有临时文件。无配置、依赖、训练数学或生成板数上限变化。
+
+**功能回归：** `python -m unittest -v tests.inference_exports.TestPLYGeometry`：9项通过。`python -m unittest -q tests.inference_exports tests.geometry_metrics tests.checkpoint_files`：87项通过，31.798s，0失败/错误/跳过。
+
+**大型文档测量：** 40,000条合成板件，JSON 18,337,887字节，旧/新输出逐字节相同。`tracemalloc` 序列化额外 Python 分配峰值从36,684,006字节降至61,509字节（99.83%下降；不代表 RSS/整进程内存）。同一原子发布器单次未跟踪 CPU 计时旧0.343s、新0.803s；流式序列化有时间成本，未宣称吞吐提升或真实生成收益。
+
+**未执行/待验：** 本轮未重跑全量 `test_core`、完整 CLI/训练、目标 Windows/Python3.11/CUDA/BF16、第三方 JSON 消费端、真实超长推理、真实数据库及 P5。`prediction_document()` 仍构造 O(N) Python 文档对象；本轮只去掉完整序列化字符串副本。历史待验全部保留。
+
+交付方式：保留完整源码、配置、正式规范、样例、既有测试与本地 Git 历史，新增 EC-306 提交；`SHA256SUMS.txt` 记录除自身以外全部跟踪工作树文件。无远程推送。
+
+---
+
 RGFormer v4.1.305 / EC-305 施工交付证据
 输入 Git：c9b86c00952daaa94d049d80b46e481a73f9b326
 输入 ZIP SHA256：1297f065afe5109358ceeb15fefe1a9fa57dfdcce1a13911dc02b33c37f5f7da

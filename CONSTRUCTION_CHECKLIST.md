@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.305 / EC-305。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-304 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.306 / EC-306。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-305 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
 
 ## P0 · 数据与基础接口
 
@@ -1327,3 +1327,17 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项实�
 - [x] 复现两次真实推理均完成解码后才竞争文件；在权重读取前独占完整推理结果名、二次预检、导出最后释放；保留独立评价原协议。
 - [x] API/CLI 竞争提前拒绝、真实 ADD/EOS、JSON/PLY 回读、晚发结果、异常/取消、旧标记和部分文件保全；直接相关23项通过。
 - [ ] Windows、特殊文件系统、实际多进程竞争、标记清理失败、整网与 P5 统一待验；保留全部历史有效待验。
+
+
+## EC-306 · 大型预测 JSON 流式原子写入
+
+- [x] `write_json_result()` 直接使用 `json.dump()` 向 EC-301 私有同目录临时文件流写入；保持 UTF-8、ensure_ascii=False、allow_nan=False、indent=2、字段顺序和末尾换行。
+- [x] 中途序列化遇到 NaN 时不发布正式文件，且清理本次临时文件；旧格式与新格式逐字节一致，禁止整文档 `JSONEncoder.encode` 路径。
+- [x] `tests.inference_exports.TestPLYGeometry` 9项通过；`tests.inference_exports tests.geometry_metrics tests.checkpoint_files` 合计87项通过。
+- [ ] 目标 Windows/Python3.11、真实超长生成输出、真实进程峰值 RSS/耗时、磁盘满/权限及第三方 JSON 消费端待统一验证；本轮只降低序列化文本副本，不消除预测文档/patches 列表的 O(N) 内存。
+
+专项入口：
+
+- `tests.inference_exports.TestPLYGeometry.test_json_result_streams_without_full_encode_and_preserves_bytes`
+- `tests.inference_exports.TestPLYGeometry.test_json_stream_failure_cleans_partial_temporary_file`
+- `python -m unittest -q tests.inference_exports tests.geometry_metrics tests.checkpoint_files`（本轮87项通过）

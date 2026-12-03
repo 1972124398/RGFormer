@@ -116,16 +116,21 @@ def _write_exclusive(path: str | Path, writer: Callable, *, mode: str,
 
 
 def write_json_result(path: str | Path, document: dict) -> None:
-    """Strict JSON, atomically published as a new exclusive result file.
+    """Stream strict JSON into an atomic, exclusive result publication.
 
-    No NaN/Infinity tokens; callers use None for undefined metrics. An
-    existing result is never overwritten, including a concurrent creation
-    after preflight. Unlike replace-based checkpoint saving, this is a new
-    independent result, not an update to a previously owned file.
+    No NaN/Infinity tokens; callers use None for undefined metrics. Encoding
+    is streamed to the private same-directory temporary file, so a large
+    prediction does not also require one complete serialized string in RAM.
+    A serialization failure removes that temporary file and never publishes
+    a partial final name. Existing results are never overwritten, including
+    a concurrent creation after preflight. This is a new independent result,
+    not an update to a previously owned file.
     """
-    text = json.dumps(document, ensure_ascii=False, allow_nan=False, indent=2) + "\n"
-    _write_exclusive(path, lambda stream: stream.write(text), mode="w",
-                     encoding="utf-8", newline="\n")
+    def serialize(stream):
+        json.dump(document, stream, ensure_ascii=False, allow_nan=False, indent=2)
+        stream.write("\n")
+
+    _write_exclusive(path, serialize, mode="w", encoding="utf-8", newline="\n")
 
 # All names owned by each independent result entry point, including disabled
 # optional exports. Evaluation of a database has no per-object export names.

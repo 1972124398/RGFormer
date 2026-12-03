@@ -1,3 +1,19 @@
+# RGFormer 施工证据 · v4.1.306 / EC-306
+
+## EC-306：大型预测 JSON 流式原子写入
+
+- 输入：v4.1.305 / `cc9800dbd171733202a4c5cdc07b804bdaa215a0`，ZIP SHA256 `c6caf82c788b8fc5ceef83e615dab479a8b92495141ec87b6d50b3c0fb55eafe`；输入 Git 工作树干净。
+- 输出：v4.1.306 / EC-306；下一次有效生产修复为 EC-307。
+- 生产代码：`rgformer/export.py`；功能测试：`tests/inference_exports.py`。
+
+**本轮生产优化：大型预测 JSON 流式原子写入。** 依据 DESIGN §6.2、§10.1、§11.1，保持不得设置生成板数上限的既有约束。原 `prediction_document()` 已按 ADD 顺序形成完整板件文档，`write_json_result()` 随后再用 `json.dumps()` 构造一份完整 UTF-8 前的 Python 字符串，才写入 EC-301 的同目录临时文件；大结果因此额外保留一份近似整个 JSON 大小的序列化文本。本轮改为 `json.dump(..., ensure_ascii=False, allow_nan=False, indent=2)` 直接写入 `_write_exclusive` 创建的私有同目录临时文件，最后写入原换行并沿用 flush/fsync/无覆盖原子发布。字段顺序、Schema、缩进、UTF-8、Unicode 原文、严格有限数值和最终字节保持一致；编码中途遇到 NaN/Infinity 或其它序列化错误时，原子发布器清理本次临时文件，不出现正式目标文件。EC-301 原子单文件发布、EC-303 评价目录预留、EC-305 推理目录预留均未改变。无新依赖、配置、数据契约、模型数学或板件数量上限。
+
+**实测：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5；OMP/MKL/OpenBLAS=2。新增2项功能测试：较大含中文文档禁止调用 `JSONEncoder.encode` 的完整字符串路径，逐字节比较旧格式并回读；在已写出前缀后遇到 NaN，确认无最终文件且临时文件清理。`python -m unittest -v tests.inference_exports.TestPLYGeometry` 9项通过；`python -m unittest -q tests.inference_exports tests.geometry_metrics tests.checkpoint_files` 87项通过，31.798s，0失败/错误/跳过，退出0。另以40,000条合成板件记录做序列化内存测量，最终 JSON 18,337,887字节；旧 `json.dumps` 与新流式输出字节完全一致。`tracemalloc` 在预先构造文档后测得序列化额外 Python 分配峰值由36,684,006字节降至61,509字节（降低99.83%，不是 RSS 或整进程总内存）。同一原子发布器的单次未启用 tracemalloc CPU 计时为旧路径0.343s、新路径0.803s；流式序列化以更多 Python 写入/迭代换取显著降低的重复文本内存，未宣称吞吐提升，单次测量不外推生产速度。宿主环境无 CUDA，本轮不宣称真实模型超长推理或 GPU 峰值内存已验。
+
+**剩余边界：** 本轮只消除了完整 JSON 字符串副本；`prediction_document()` 的 Python 字典、patches 列表及其每板字段仍按板件数 O(N) 占用，PLY 坐标/顶点分块及多文件非事务语义不变，不声称整个推理输出固定内存。流式路径在本机微测中 CPU 序列化较慢，是否值得的真实超长生成端到端权衡仍需在目标数据上测量。目标 Windows/Python3.11、实际超长板件输出、磁盘满/权限、第三方 JSON 消费端、CUDA/BF16、真实数据库学习及 P5 仍统一待验；本轮未重跑全量 `test_core`、完整 CLI/训练、目标设备或真实数据。保留 EC-01 至 EC-305 全部有效待验。
+
+---
+
 # RGFormer 施工证据 · v4.1.305 / EC-305
 
 ## EC-305：独立推理结果命名空间独占与重复生成阻断
