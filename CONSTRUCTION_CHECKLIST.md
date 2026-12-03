@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.318 / EC-318。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-317 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.320 / EC-320。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-319 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
 
 ## P0 · 数据与基础接口
 
@@ -1551,3 +1551,17 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项实�
 - `tests.geometry_metrics.TestIndependentGeometryCLI.test_json_evaluation_uses_compact_documents_and_original_metadata`
 - `python -m unittest -v tests.geometry_metrics.TestIndependentGeometryCLI tests.foundation_data.TestStrictData tests.foundation_data.TestSnapshot tests.fixed_evaluation`
 - `python -m unittest -v test_core`（统一待验）
+
+## EC-320 · 参考中面角点直径的多级保守块剪枝
+
+- [x] 共享生产参考直径多级保守块剪枝，保留原浮点64窄相位、真实距离与容差、失败与取消契约。
+- [x] 两项新增生产功能专项通过；完整几何评价 CPU 模块67项全部通过，4.904s，退出0。
+- [x] 合成4096板、非默认 corners=16：上界元素比较524,800→522，原新直径完全一致，真实窄相位角点对均为256；非实际端到端性能证明。
+- [ ] 16叉为内部实现选择，不是板件数量限制。多级区间仍按原排序轴与独立中心/偏移极值构造，稠密重叠、极宽区间或重复极值可能导致多数节点展开，最坏仍为平方级块对搜索，并增加层级构建、递归与取消轮询成本。上界行最多16个节点；所有层级区间总存储为细块数线性级，原角点、排序及实际窄相位工作区不变；不消除全部角点存储，也不宣称固定总内存、任意数据提速或修复此前的极端浮点几何边界。目标 Windows/Python3.11/PyTorch2.10.0 cu128、CUDA BF16、真实长参考及默认 corners=512 的 RSS/耗时、完整 test_core、固定评价/训练链路、真实数据库学习、TensorBoard/第三方 PLY 与 P5 继续集中待验；保留 EC-01 至 EC-319 全部有效待验。
+
+专项入口：
+
+- `tests.geometry_metrics.TestSurfaceMetrics.test_reference_diameter_hierarchy_prunes_broad_phase`
+- `tests.geometry_metrics.TestSurfaceMetrics.test_reference_diameter_hierarchy_uncertain_ranges_and_cancel`
+- `python -m unittest -v tests.geometry_metrics`
+- `python -m unittest -v tests.fixed_evaluation test_core`（目标环境统一待验；本轮未运行）

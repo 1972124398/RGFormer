@@ -1,6 +1,6 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.318 / EC-318。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.320 / EC-320。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
@@ -2992,3 +2992,19 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu（CUDA 不可用），Geometry EMA �
 - `tests.geometry_metrics.TestIndependentGeometryCLI.test_json_evaluation_uses_compact_documents_and_original_metadata`
 - `python -m unittest -v tests.geometry_metrics.TestIndependentGeometryCLI tests.foundation_data.TestStrictData tests.foundation_data.TestSnapshot tests.fixed_evaluation`
 - `python -m unittest -v test_core`（统一待验）
+
+## EC-320 · 参考中面角点直径的多级保守块剪枝
+
+**实测与验证状态：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5。原 EC-319 与新生产函数实际计算相同的4096块乱序空间分离参考板件（16,384角点，内部 corners=16，非默认分块），直径均为8191.224579324283；上界元素比较524,800→522（降低99.90%），上界函数调用1024→36，实际窄相位角点对均为256。带计数的单次耗时0.096117→0.013719s，只是合成直径阶段测量，不是实际全评价或默认容量提速承诺。两项新增专项全部通过（0.156s）；完整 `python -m unittest -v tests.geometry_metrics` 67项全部通过（4.904s，0失败/错误/跳过，退出码0），含原精确参考、数值极端与取消、完整独立 JSON、中面/材料回归及本轮新专项。非项目 spreadsheet runtime 启动警告未影响执行。未重跑完整 test_core、固定评价整网或真实设备/数据库。
+
+**剩余边界：** 16叉为内部实现选择，不是板件数量限制。多级区间仍按原排序轴与独立中心/偏移极值构造，稠密重叠、极宽区间或重复极值可能导致多数节点展开，最坏仍为平方级块对搜索，并增加层级构建、递归与取消轮询成本。上界行最多16个节点；所有层级区间总存储为细块数线性级，原角点、排序及实际窄相位工作区不变；不消除全部角点存储，也不宣称固定总内存、任意数据提速或修复此前的极端浮点几何边界。目标 Windows/Python3.11/PyTorch2.10.0 cu128、CUDA BF16、真实长参考及默认 corners=512 的 RSS/耗时、完整 test_core、固定评价/训练链路、真实数据库学习、TensorBoard/第三方 PLY 与 P5 继续集中待验；保留 EC-01 至 EC-319 全部有效待验。
+
+- 在目标 Windows/Python3.11/NumPy 上统一复验原精确角点公式与多级剪枝的相同结果；覆盖默认512及其他 corners 分块、奇数尾块、多层、空间乱序/重叠/重复板、D4、公共平移、极宽和极小尺度、真实不可表示的距离、协作取消；核查普通/EOS/非 EOS JSON 和固定评价参考直径、容差、C/Q/F/距离及失败诊断。
+- 记录真实大型参考的各级候选率、实际窄相位、峰值 RSS 和端到端评价耗时；不将合成非默认分块的粗筛微测外推为正式性能。所有历史有效待验与 P0–P5 状态保留。
+
+专项入口：
+
+- `tests.geometry_metrics.TestSurfaceMetrics.test_reference_diameter_hierarchy_prunes_broad_phase`
+- `tests.geometry_metrics.TestSurfaceMetrics.test_reference_diameter_hierarchy_uncertain_ranges_and_cancel`
+- `python -m unittest -v tests.geometry_metrics`
+- `python -m unittest -v tests.fixed_evaluation test_core`（目标环境统一待验；本轮未运行）

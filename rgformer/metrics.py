@@ -325,6 +325,80 @@ def _corner_search_order(centers, offsets):
     return np.argsort(keys[:, axis], kind="stable")
 
 
+# Each internal node covers a consecutive group of spatially ordered
+# corner blocks. Fanout is a search-workspace choice, not a geometry limit.
+_CORNER_BOUND_FANOUT = 16
+
+
+def _corner_bound_levels(bounds, cancelled):
+    """Bottom-up conservative bounds for contiguous groups of fine blocks.
+
+    Keep centers and offsets separate at EVERY level. Merging their extrema
+    (rather than constructing rounded absolute world corners) preserves the
+    enclosure of the existing relative-corner narrow phase, including its
+    intermediate range errors. Total retained bounds are linear in the
+    number of fine blocks; no block-pair matrix is constructed.
+    """
+    levels = [bounds]
+    while len(bounds) > _CORNER_BOUND_FANOUT:
+        _check_cancelled(cancelled)
+        starts = np.arange(0, len(bounds), _CORNER_BOUND_FANOUT)
+        parent = np.empty((len(starts), 4, 3), dtype=np.float64)
+        for field in (0, 2):
+            parent[:, field] = np.minimum.reduceat(bounds[:, field], starts, axis=0)
+        for field in (1, 3):
+            parent[:, field] = np.maximum.reduceat(bounds[:, field], starts, axis=0)
+        levels.append(parent)
+        bounds = parent
+    _check_cancelled(cancelled)
+    return levels
+
+
+def _corner_hierarchical_maximum(bounds, seed, diameter, exact, cancelled):
+    """Visit only block pairs whose conservative upper bound can still win.
+
+    At the top, traverse the unordered node pairs once. A same-node pair
+    expands to a triangular child tile; distinct-node pairs expand to the
+    full Cartesian child tile. Since groups partition contiguous fine
+    blocks, each unordered fine pair has exactly one ancestor path.
+    An infinite/uncertain bound MUST descend, so a true narrow-phase
+    arithmetic failure cannot be suppressed by broad-phase pruning.
+    """
+    levels = _corner_bound_levels(bounds, cancelled)
+    fanout = _CORNER_BOUND_FANOUT
+
+    def visit(level, a0, a1, b0, b1, diagonal):
+        nonlocal diameter
+        values = levels[level]
+        for a in range(a0, a1):
+            _check_cancelled(cancelled)
+            first = a if diagonal else b0
+            # At most one bounded child row, or a small top-level row.
+            upper = _corner_block_upper(
+                values[a], values[first:b1].transpose(1, 0, 2))
+            _check_cancelled(cancelled)
+            for offset in np.flatnonzero(upper >= diameter):
+                # A previously visited descendant may have raised the
+                # exact lower bound. Do not descend on a stale candidate.
+                if upper[offset] < diameter:
+                    continue
+                b = first + int(offset)
+                if level == 0:
+                    if (a, b) != seed:
+                        diameter = max(diameter, exact(a, b))
+                else:
+                    child_count = len(levels[level - 1])
+                    visit(level - 1,
+                          a * fanout, min((a + 1) * fanout, child_count),
+                          b * fanout, min((b + 1) * fanout, child_count),
+                          a == b)
+
+    top = len(levels) - 1
+    count = len(levels[top])
+    visit(top, 0, count, 0, count, True)
+    return diameter
+
+
 def _reference_diameter(ref: _PlateSet, chunk: int, cancelled=None) -> float:
     # Keep the parent center and the relative corner separate. Forming
     # absolute corners first can collapse a valid small rectangle when
@@ -363,20 +437,15 @@ def _reference_diameter(ref: _PlateSet, chunk: int, cancelled=None) -> float:
             bounds.append(_corner_block_bounds(centers[sl], offsets[sl]))
         bounds = np.asarray(bounds, dtype=np.float64)
 
-    for a in range(len(blocks)):
-        _check_cancelled(cancelled)
-        if prune:
-            # One row of block bounds only: O(number of blocks) workspace,
-            # not a global block-pair or corner-pair distance matrix.
-            upper = _corner_block_upper(bounds[a], bounds[a:].transpose(1, 0, 2))
+    if prune:
+        # Small block sets use the same flat triangular upper-bound rows
+        # (one level); large sets descend through conservative parent
+        # groups rather than comparing every pair of fine block bounds.
+        diameter = _corner_hierarchical_maximum(
+            bounds, seed, diameter, exact, cancelled)
+    else:
+        for a in range(len(blocks)):
             _check_cancelled(cancelled)
-            candidates = np.flatnonzero(upper >= diameter)
-            for relative_b in candidates:
-                b = a + int(relative_b)
-                # An earlier candidate may have improved the lower bound.
-                if (a, b) != seed and upper[relative_b] >= diameter:
-                    diameter = max(diameter, exact(a, b))
-        else:
             for b in range(a, len(blocks)):
                 diameter = max(diameter, exact(a, b))
     _check_cancelled(cancelled)

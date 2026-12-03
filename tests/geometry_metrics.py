@@ -1616,6 +1616,113 @@ class TestSurfaceMetrics(unittest.TestCase):
                                   chunks=GeometryChunks(corners=16),
                                   cancelled=lambda: stop[0])
 
+    def test_reference_diameter_hierarchy_prunes_broad_phase(self):
+        from rgformer import metrics
+        rng = np.random.default_rng(320)
+        plates = [board((float(i)*2., .04*math.sin(i), .03*math.cos(i)),
+                        (1.2, .8, .2), rotation(.1*i, .02*i))
+                  for i in rng.permutation(161)]
+        params = geometry(*plates)
+        expected = self._unpruned_reference_diameter(params)
+        original_upper = metrics._corner_block_upper
+        original_exact = metrics._corner_block_diameter
+        with np.errstate(over="raise", invalid="raise", under="ignore"):
+            # Ragged final blocks and multiple parent levels. The public
+            # failed-prediction path still needs the true reference scale.
+            for chunk in (2, 7):
+                stats = [0, 0]
+
+                def count_upper(left, right):
+                    values = original_upper(left, right)
+                    stats[0] += values.size
+                    self.assertLessEqual(values.size, metrics._CORNER_BOUND_FANOUT)
+                    return values
+
+                def count_exact(lc, lo, rc, ro):
+                    self.assertLessEqual(len(lc), chunk)
+                    self.assertLessEqual(len(rc), chunk)
+                    stats[1] += len(lc) * len(rc)
+                    return original_exact(lc, lo, rc, ro)
+
+                with self.subTest(chunk=chunk), \
+                        patch.object(metrics, "_corner_block_upper", count_upper), \
+                        patch.object(metrics, "_corner_block_diameter", count_exact):
+                    result = evaluate_geometry(
+                        geometry(), params, rules(), termination="timeout",
+                        chunks=GeometryChunks(corners=chunk))
+                    self.assertEqual(result["geometry_status"], "generation_failed")
+                    self.assertEqual(result["reference_diameter"], expected)
+                    self.assertEqual(result["surface_tolerance"],
+                                     expected * rules()["surface_tolerance_ratio"])
+                    blocks = math.ceil(4 * len(plates) / chunk)
+                    flat_pairs = blocks * (blocks + 1) // 2
+                    self.assertLess(stats[0], flat_pairs // 4)
+                    self.assertGreater(stats[1], 0)
+
+    def test_reference_diameter_hierarchy_uncertain_ranges_and_cancel(self):
+        from rgformer import metrics
+        fmax = np.finfo(np.float64).max
+        high = fmax * .7
+        size = (2.**970, 2.**969, 2.**968)
+        plates = [board((0., 0., 0.), size)]
+        # Mutually exclusive extreme coordinates: some enclosing boxes
+        # overflow, while every actual pairwise distance remains finite.
+        for axis in range(3):
+            center = np.zeros(3)
+            center[axis] = high
+            plates.extend(board(center, size, rotation(.2*i, .1*i))
+                          for i in range(19))
+        params = geometry(*plates)
+        original_upper = metrics._corner_block_upper
+        uncertain = [0]
+
+        def track_upper(left, right):
+            values = original_upper(left, right)
+            uncertain[0] += np.count_nonzero(np.isinf(values))
+            return values
+
+        with np.errstate(over="raise", invalid="raise", under="ignore"):
+            expected = self._unpruned_reference_diameter(params)
+            self.assertTrue(math.isfinite(expected))
+            ref = metrics._PlateSet.read(params, reference=True)
+            with patch.object(metrics, "_corner_block_upper", track_upper):
+                self.assertEqual(metrics._reference_diameter(ref, 2), expected)
+            self.assertGreater(uncertain[0], 0)
+
+            # True overflow in a descendant, not in the opposite-end
+            # seed. The x-extreme boards alone have a finite distance.
+            plates = ([board((-fmax*.49, 0., 0.), size)] * 18 +
+                      [board((-fmax*.46, -fmax*.44, 0.), size)] * 18 +
+                      [board((fmax*.46, fmax*.44, 0.), size)] * 18 +
+                      [board((fmax*.49, 0., 0.), size)] * 18)
+            bad = metrics._PlateSet.read(geometry(*plates), reference=True)
+            original_exact = metrics._corner_block_diameter
+            completed = []
+
+            def track_exact(*args):
+                value = original_exact(*args)
+                completed.append(value)
+                return value
+
+            with patch.object(metrics, "_corner_block_diameter", track_exact):
+                with self.assertRaisesRegex(GeometryEvaluationError, "diameter"):
+                    metrics._reference_diameter(bad, 2)
+            self.assertGreater(len(completed), 0)
+            self.assertTrue(math.isfinite(completed[0]))
+
+            # A cancellation raised during broad-phase evaluation must
+            # not be lost even if no subsequent exact pair is needed.
+            stop = [False]
+
+            def cancel_after_upper(left, right):
+                values = original_upper(left, right)
+                stop[0] = True
+                return values
+
+            with patch.object(metrics, "_corner_block_upper", cancel_after_upper):
+                with self.assertRaises(KeyboardInterrupt):
+                    metrics._reference_diameter(ref, 2, cancelled=lambda: stop[0])
+
     def test_invalid_reference_diameter_not_replaced(self):
         # The true separation itself exceeds float64, not merely the
         # resolution of an absolute corner at a large common translation.
