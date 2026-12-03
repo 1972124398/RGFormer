@@ -12,6 +12,7 @@ import torch
 from torch import nn
 from torch.utils.checkpoint import checkpoint
 
+from ._activation_checkpoint import checkpoint_allowed
 from .attention import (SpatialAttention, _attention_sdpa, prepare_attention_features,
                         prepare_attention_keys)
 from .components import (GroupResidualGate, LayerScale, MLP, RangeSafeLayerNorm, SwiGLU,
@@ -69,7 +70,7 @@ class HistoryEncoder(nn.Module):
         # tensor inputs avoid hiding it inside a changing decode state or
         # requiring a reference plate to reconstruct the token.
         # Frozen modules can still need input gradients.
-        if (use_checkpoint and torch.is_grad_enabled()
+        if (checkpoint_allowed(use_checkpoint)
                 and (any(x.requires_grad for x in fields)
                      or any(p.requires_grad for p in self.parameters()))):
             return checkpoint(self._encode_fields, *fields,
@@ -250,7 +251,7 @@ class MemoryRead(nn.Module):
             project, features = attention.project_kv, bank.features
         else:
             project, features = attention._project_prepared_kv, prepared_features
-        if (use_checkpoint and torch.is_grad_enabled()
+        if (checkpoint_allowed(use_checkpoint)
                 and (features.requires_grad or any(
                     p.requires_grad for projection in (attention.k, attention.v)
                     for p in projection.parameters()))):
@@ -496,7 +497,7 @@ class Decoder(nn.Module):
                     # internal dot/norm/abs state on backward as well.
                     # Keep the original live prefixes and relation output;
                     # neither history nor the shared gradient is detached.
-                    if (use_checkpoint and torch.is_grad_enabled()
+                    if (checkpoint_allowed(use_checkpoint)
                             and (centers.requires_grad or normals.requires_grad)):
                         relations = checkpoint(
                             history_relations, centers, normals,
@@ -510,7 +511,7 @@ class Decoder(nn.Module):
             args = (x, old, relations, memory.structure, memory.observation,
                     kv, query_mask, query_chunk, memory.structure_keys,
                     memory.observation_keys)
-            if use_checkpoint and torch.is_grad_enabled():
+            if checkpoint_allowed(use_checkpoint):
                 x, new = checkpoint(layer, *args, use_reentrant=False, preserve_rng_state=True)
             else:
                 x, new = layer(*args)
@@ -570,7 +571,7 @@ class PredictionHeads(nn.Module):
         # not the autoregressive action or the accepted geometry history.
         # Keep raw/EOS outputs and their original FP32 parameterization
         # live outside the frame, including its analytic geometry VJPs.
-        if (use_checkpoint and torch.is_grad_enabled()
+        if (checkpoint_allowed(use_checkpoint)
                 and (x.requires_grad or any(p.requires_grad for p in self.parameters()))):
             raw, eos = checkpoint(self._predict_raw, x,
                                   use_reentrant=False, preserve_rng_state=True)

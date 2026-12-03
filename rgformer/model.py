@@ -12,6 +12,7 @@ from pathlib import Path
 import torch
 from torch import nn
 
+from ._activation_checkpoint import checkpoint_allowed
 from ._defaults import DEFAULT_CONFIG
 from .attention import prepare_attention_features, prepare_attention_keys
 from .config import resolve_model_config, MODULE_GROUPS
@@ -127,7 +128,7 @@ class RGFormer(nn.Module):
         self.prediction_heads.initialize_for_training(h0)
 
     def _checkpoint_enabled(self, name):
-        return self.training and torch.is_grad_enabled() and self._runtime["checkpoint"][name]
+        return self.training and checkpoint_allowed(self._runtime["checkpoint"][name])
 
     def encode(self, points: torch.Tensor, point_mask: torch.Tensor) -> Memory:
         """Encode once and project each layer's two fixed K/V pairs once."""

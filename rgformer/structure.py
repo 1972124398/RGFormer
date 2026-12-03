@@ -10,6 +10,7 @@ import torch
 from torch import nn
 from torch.utils.checkpoint import checkpoint
 
+from ._activation_checkpoint import checkpoint_allowed
 from .attention import (SpatialAttention, prepare_attention_features,
                         prepare_attention_keys)
 from .components import (ChannelAttention, GroupResidualGate, LayerScale, MLP,
@@ -151,7 +152,7 @@ class StructureLayer(nn.Module):
         args = (z, u, mask, observation_features, observation_xyz,
                 observation_mask, message_chunk, attention_chunk,
                 observation_keys, observation_input)
-        if not (use_checkpoint and torch.is_grad_enabled()):
+        if not checkpoint_allowed(use_checkpoint):
             return self._whole_layer(*args)
         # Keep the original whole-layer streaming checkpoint for large
         # geometry or a layer without multiple geometry consumers. For

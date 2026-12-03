@@ -14,6 +14,7 @@ from torch.nn import functional as F
 from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.utils.checkpoint import checkpoint
 
+from ._activation_checkpoint import checkpoint_allowed
 from .components import MLP, fp32, zero_invalid
 from .geometry import spatial_norm
 
@@ -655,7 +656,7 @@ class SpatialAttention(nn.Module):
                         and not qpos.requires_grad):
                     pairs = candidate
         outputs = []
-        replay = (checkpoint_chunks and torch.is_grad_enabled()
+        replay = (checkpoint_allowed(checkpoint_chunks)
                   and q.shape[-2] > query_chunk)
         for start in range(0, q.shape[-2], query_chunk):
             end = min(start + query_chunk, q.shape[-2])

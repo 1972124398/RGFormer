@@ -12,6 +12,7 @@ import torch
 from torch import nn
 from torch.utils.checkpoint import checkpoint
 
+from ._activation_checkpoint import checkpoint_allowed
 from .attention import AttentionKeyLayout
 from .components import (MLP, RangeSafeLayerNorm, fp32, fp32_weighted_sum, gather_tokens,
                          masked_softmax, zero_invalid)
@@ -248,7 +249,7 @@ class ObservationMemory(nn.Module):
         args = (tuple(s.features for s in levels), tuple(s.mask for s in levels),
                 fine.indices, fine.mask, coarse.indices, coarse.mask, plans,
                 compute["geometry_message_chunk"])
-        if use_checkpoint and torch.is_grad_enabled():
+        if checkpoint_allowed(use_checkpoint):
             features = checkpoint(self._fuse, *args, use_reentrant=False, preserve_rng_state=True)
         else:
             features = self._fuse(*args)

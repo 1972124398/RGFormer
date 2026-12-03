@@ -599,3 +599,8 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项实�
 
 - [x] CPU 三项新增真实功能专项及十三项直接相关既有回归通过；注意力实际双向方向、Dropout 共享随机实现、Encoder/Decoder 参数方向至两板三步样本损失。
 - [ ] 目标设备、math SDPA 资源与实际吞吐及其余 forward AD/全量回归按 DEFERRED_VALIDATION.md 的 EC-227 集中验证；P0–P5 既有状态及全部累计待验保持。
+
+### EC-228 · 前向自动微分与梯度检查点执行兼容
+
+- [x] CPU 新增2项实际功能专项、10项直接相关普通训练回归全部通过；覆盖活跃 forward AD level 内独立及顶层执行策略、参数与输入方向、真实两板三步 FP32/BF16、冻结 Decoder、Dropout、退出 level 后 VJP 和普通反向 checkpoint 恢复。
+- [ ] 目标 CUDA/Windows、活跃 level 实时图显存与吞吐、依赖升级兼容及其他未完成整网方向和 P5 按 DEFERRED_VALIDATION.md 集中验证；原 P0–P5 及累计待验状态不变。

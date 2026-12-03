@@ -17,6 +17,7 @@ from torch import nn
 from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
+from ._activation_checkpoint import checkpoint_allowed
 from .components import (MLP, fp32, fp32_geometry_tanh, gather_tokens,
                          learned_gate_sigmoid, fp32_softmax, masked_softmax, zero_invalid,
                          zero_masked_mean, fp32_weighted_sum as _weighted_message_sum,
@@ -989,7 +990,7 @@ class GeometryConvolution(nn.Module):
         projected = tuple(scale.weight.project_points(v) for scale in self.scales)
         outputs = []
         max_k = max(self.neighbors)
-        replay_chunks = checkpoint_chunks and torch.is_grad_enabled()
+        replay_chunks = checkpoint_allowed(checkpoint_chunks)
         for start in range(0, geometry.anchor_count, message_chunk):
             end = min(start + message_chunk, geometry.anchor_count)
             args = (v, center_v, projected, geometry, prepared, repair_wide,

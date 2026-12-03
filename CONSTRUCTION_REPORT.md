@@ -1,4 +1,38 @@
-# RGFormer 施工证据 · v4.1.227 / EC-227
+# RGFormer 施工证据 · v4.1.228 / EC-228
+
+## EC-228 · 前向自动微分与梯度检查点执行兼容
+
+**状态：** 源码施工完成；定向 CPU 功能通过，目标实机验收待执行。输入 v4.1.227 / Git `e561e6e18e11d60618cab53b60e9332d3f6c9abb`；输入 ZIP SHA256 `5658eed89074cea0b000323106c309b5800389c9f830f01ce5f4ad76093a7ef7`。
+
+### 缺陷与生产实现
+
+EC-228 自主选择 EC-227 保留的 forward AD 与非重入梯度检查点执行冲突（DESIGN §3–4、§6.1、§8.3）。基线 v4.1.227 实际 PredictionHeads dual 输入及全部三组 checkpoint 打开的真实 N+1 样本均抛出 NotImplementedError；原生最小实验中，checkpoint 显式 dual 张量报缺少 jvp，捕获参数或嵌套参数内的 dual 则可在前向成功后于退出 dual level 的反向重计算触发 CheckpointError（保存张量数不一致）。`rgformer/_activation_checkpoint.py` 集中定义 `checkpoint_allowed`：保留调用者请求与 grad-enabled 条件，在 forward AD level 活跃时使用原实时图，不尝试失败后重放、不 detach、不修改模型 runtime、不进入 no_grad。RGFormer 顶层策略及 Encoder/Stem 的整体残差与分块选择、GC 分块、SpatialAttention 分块、ObservationMemory 融合、StructureLayer 整体/分段、Decoder 的历史编码、固定 K/V 投影、共享历史关系、层级及预测头的实际重计算入口均接入同一策略；直接调用独立模块亦受保护。原普通 reverse-only 训练保持原非重入 checkpoint、preserve_rng_state、冻结参数和无梯度策略；退出 dual level 自动恢复原配置。不改变网络数学、原生 SDPA 策略、N+1 自回归历史/匹配、损失、参数、权重 schema、正式 YAML 或依赖。
+
+### 实际功能证据
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，OMP/MKL/OpenBLAS 线程2，CUDA 不可用。新增2项功能专项全部通过（4.796秒），另10项直接相关既有回归全部通过（44.779秒）；两次 unittest 退出码0，共12项通过、0失败、0错误、0跳过。新增实际预测头专项覆盖显式 input dual、捕获 EOS bias dual、空 level、真实训练 Dropout、退出 level 且恢复参数后的 VJP、相同 RNG 下与 checkpoint 关闭路径逐值一致、原普通 checkpoint 帧调用及 no_grad 跳过。真实两板三步样本专项使用 FP32 Encoder V 参数方向（Decoder 冻结）与 CPU BF16 历史注意力 V 参数方向，启用真实 Decoder/Head Dropout、8/4 几何/注意力块，分别对照全部 checkpoint 关闭、全部开启及显式向下层传递开启请求。对各实现的 checkpoint 调用设置断言，验证活跃 level 中无重计算；三步 geometry_raw/EOS 的 primal 与 tangent、总样本损失、退出 level 后原参数 VJP、RNG 状态逐值一致，JVP 与同次 VJP 点积吻合（BF16 近似容差），指标无 dual，runtime 不改变。测试使用人工数据库和非零小预测头末层权重以暴露模型方向，不代表学习效果。普通回归覆盖 SpatialAttention query chunk、GC/GRC 分块、真实 Encoder 插值计划、Structure 分段、固定 K/V 投影、预测头及历史编码、共享历史关系、冻结 Decoder 及真实 CPU BF16 checkpoint 样本。未重跑全量 test_core、监督模块或 CLI。解释器的无关 spreadsheet runtime warmup 警告与 Torch JIT 弃用警告未影响测试退出码。
+
+新增功能专项：
+
+- `tests.incremental_decoder.TestIncrementalIntegration.test_prediction_head_checkpoint_forward_ad_standalone`
+- `tests.set_supervision.TestRealSampleSupervision.test_checkpoint_forward_ad_real_sample`
+
+直接相关历史回归：
+
+- `tests.observation_encoder.TestSpatialAttention.test_attention_query_checkpoint_matches_whole_attention`
+- `tests.observation_encoder.TestObservationHierarchy.test_gc_residual_chunk_checkpoint_matches_whole_residual`
+- `tests.observation_encoder.TestObservationHierarchy.test_grc_static_chunk_replay_matches_residual_checkpoints`
+- `tests.dual_memory.TestObservationMemory.test_shared_interpolation_plans_real_encoder_and_checkpoint`
+- `tests.dual_memory.TestStructureMemory.test_structure_residual_checkpoint_matches_whole_layer`
+- `tests.incremental_decoder.TestIncrementalIntegration.test_fixed_memory_projection_checkpoint_formal_supervision`
+- `tests.incremental_decoder.TestIncrementalIntegration.test_decoder_endpoint_checkpoint_preserves_formal_multiplate_gradients`
+- `tests.incremental_decoder.TestIncrementalIntegration.test_shared_history_relation_checkpoint_full_sequence`
+- `tests.incremental_decoder.TestIncrementalIntegration.test_checkpoint_equivalence_frozen_decoder`
+- `tests.set_supervision.TestRealSampleSupervision.test_cpu_bf16_checkpoint`
+
+### 边界与累计待验
+
+本轮自主选择按 forward AD level 统一停用 RGFormer 内部激活重计算，而不是仅检查显式输入是否携带 tangent；后者会漏掉捕获的参数方向和嵌套缓存。因此即使空 dual level 也走实时图。PyTorch 2.10.0 无公开 active-level 查询，已将唯一私有 `_current_level` 查询隔离在共享 helper；若未来 Torch 缺失该字段或字段类型不符，保守保留实时图而不猜测可安全重计算，需在升级依赖前复验策略及资源。本轮实现的是开启 checkpoint 配置时可正确执行 forward AD 的无重计算兼容路径，不是给 PyTorch checkpoint 新增 JVP 或保证同时获得重计算显存收益；活跃 level 下保存实时图与方向可能显著增加显存。外部用户自加 torch.utils.checkpoint 包装不受此策略保护。不宣称任意整网参数/坐标方向、torch.func/vmap、嵌套 level、极端 mixed/high-order AD 或跨线程 level 语义全部可用。目标 Windows/Python3.11/CUDA FP32/BF16、实际 math SDPA 与 FTZ、默认容量和长序列的显存/吞吐、完整 test_core/监督模块/CLI、真实工业数据学习、正常 EOS、真实 TensorBoard、第三方 PLY 及完整 P5 仍集中待验。EC-01 至 EC-227 所有历史有效待验及 P0–P5 既有状态保持，不要求用户逐轮分散验证。
 
 ## EC-227 · SDPA 注意力前向自动微分与真实参数方向贯通
 

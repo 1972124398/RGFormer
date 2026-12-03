@@ -14,6 +14,7 @@ import torch
 from torch import nn
 from torch.utils.checkpoint import checkpoint
 
+from ._activation_checkpoint import checkpoint_allowed
 from .attention import (AttentionKeyLayout, SpatialAttention, prepare_attention_keys,
                         _prepare_static_attention_pairs)
 from .components import (ChannelAttention, DropPath, GroupResidualGate,
@@ -42,7 +43,7 @@ class TokenSet(NamedTuple):
 def _run(module, *args, enabled: bool):
     # Non-reentrant checkpoint also supports frozen weights with an upstream
     # gradient. The outer training runtime owns the enable flag.
-    if enabled and torch.is_grad_enabled():
+    if checkpoint_allowed(enabled):
         return checkpoint(module, *args, use_reentrant=False, preserve_rng_state=True)
     return module(*args)
 
@@ -71,7 +72,7 @@ def _identity_indices(mask):
 
 
 def _checkpoint_static_chunks(geometry, message_chunk, enabled):
-    return (enabled and torch.is_grad_enabled() and geometry is not None
+    return (checkpoint_allowed(enabled) and geometry is not None
             and geometry.anchor_count > message_chunk
             and not geometry.source_xyz.requires_grad
             and not geometry.anchor_xyz.requires_grad)
@@ -108,7 +109,7 @@ class GCResidual(nn.Module):
         return zero_invalid(y, geometry.anchor_mask)
 
     def forward(self, x, geometry, message_chunk, *, use_checkpoint=False):
-        if use_checkpoint and torch.is_grad_enabled():
+        if checkpoint_allowed(use_checkpoint):
             # For a multi-chunk static neighborhood, keep the small live
             # point-projection graph and rematerialize only the expensive
             # learned edge/aggregation graph of the requested chunk.
