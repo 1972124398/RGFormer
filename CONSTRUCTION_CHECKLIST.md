@@ -751,3 +751,13 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项实�
 - `tests.observation_encoder.TestGeometryEMA.test_gate_parameter_vjp_real_geometry_ema`
 - `tests.observation_encoder.TestGeometryEMA`
 - `tests.set_supervision.TestRealSampleSupervision.test_checkpoint_forward_ad_real_sample`
+
+### EC-250 · Geometry EMA 门控通道收缩与双交叉池化特征反向联合恢复
+
+- [x] CPU 定向：新增2项和 Geometry EMA 全类、真实两板三步 checkpoint forward AD 同批32项全部通过；真实下溢/NaN 反例、独立存储因子参考、共享/独立 FP32/BF16、非二进制 count 与跨工作块已核对。
+- [ ] 目标 Windows/Python3.11/CUDA FP32/BF16、FTZ/次正规、设备指数因子、44/54/62/78-limb 整数进位及长除法、实际候选比例、两次 token 扫描及 A/Z 重扫成本、设备同步、默认容量和长序列显存/吞吐、真实工业数据库学习、正常 EOS、真实 TensorBoard、第三方 PLY、完整 P5、未重跑全量 test_core/CLI/训练引擎/Observation/SpatialAttention/Hierarchy 与历史全部有效待验集中执行。EC-01 至 EC-249 原有效待验及 P0–P5 状态保持；CPU 证据不替代目标验收。
+
+- `tests.observation_encoder.TestGeometryEMA.test_unrounded_gate_feature_vjp_stored_factors`
+- `tests.observation_encoder.TestGeometryEMA.test_unrounded_gate_feature_vjp_real_geometry_ema`
+- `tests.observation_encoder.TestGeometryEMA`
+- `tests.set_supervision.TestRealSampleSupervision.test_checkpoint_forward_ad_real_sample`

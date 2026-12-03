@@ -12,7 +12,7 @@ import torch
 from .components import (fp32, fp32_weighted_sum, _stored_fp32_nonzero,
                          _product_row_digits, _SelectedGradientValues,
                          _WEIGHTED_REPAIR_ITEMS, _weighted_sum_weight_vjp,
-                         _softmax_jacobian_action)
+                         _softmax_jacobian_action, _gate_slope_product_digits)
 from ._fp32_words import (
     _accumulate_fp32_products, _carry_product_digits, _radix_magnitude,
     _round_scaled_fp32_radix, _unsigned_radix_product, _fp32_word_integer,
@@ -906,6 +906,198 @@ def joint_cross_pool_fusion_feature_vjp(p, other_p, messages, score_grad,
         repaired = _cross_pool_feature_values(
             pp, qq, mm, raw, count, selected, out, fusion_g=fg,
             fusion_coeff=cf, row_scale=scale)
+    return _CrossPoolLogitValues.apply(ordinary, repaired)
+
+
+
+def _gate_token_digits(logits, negative_a, z, upstream, ix):
+    """Unrounded gate logit VJPs in common signed 2**-894 units.
+
+    Both stored slope regimes use the same factors as EC-242/249. The
+    44-limb bank holds a signed two-dot contraction and four slope
+    factors, including the int64-sized channel reduction headroom.
+    """
+    dot, _ = _product_row_digits(
+        (upstream, z, upstream, negative_a), ix, negative_a.shape[-1], logits.device)
+    x = logits[ix]
+    out = dot.new_zeros((dot.shape[0], 44))
+    tail = x.abs() > 160.
+    for power, use_tail in ((2, False), (4, True)):
+        chosen = (tail if use_tail else ~tail).nonzero(as_tuple=True)[0]
+        if chosen.numel():
+            digits = _gate_slope_product_digits(dot[chosen], x[chosen], power)
+            limb, shift = divmod(149 * (4 - power), 30)
+            out[chosen, limb:limb+digits.shape[-1]] = digits << shift
+    _carry_product_digits(out)
+    return out
+
+
+def _signed_bank_product(digits, factor, *, width=10):
+    """Multiply a signed bank by a finite stored FP32 factor per row."""
+    word = factor.contiguous().reshape(-1).view(torch.int32).to(torch.int64)
+    magnitude, negative = _radix_magnitude(digits)
+    integer = _fp32_word_integer(word)[:, :width]
+    product = _unsigned_radix_product(integer, magnitude)
+    return torch.where((negative ^ (word < 0))[:, None], -product, product)
+
+
+def _gate_feature_row_values(result, p, other_p, messages, logits,
+                             a, z, upstream, coefficient, valid,
+                             scale, row):
+    """Recover one selected batch/group row without rounding dlogit.
+
+    Let h_t be the exact stored channel difference times stored sigmoid
+    slope, D_i=sum_t h_t*m_it, P=sum_i p_i and W=sum_i p_i*D_i.
+    The desired lane is s*p_i*(P*D_i-W)/count + s*q_i*h_t + c_t*g_it.
+    Use 54-limb D (2**-1043), 62-limb moments, and a common
+    78-limb numerator (2**-1490). Each bank allows both int64-sized
+    reduction axes. Divide by the original stored count exactly once,
+    retaining the remainder for round-to-nearest-even.
+
+    Only O(keys) signed banks survive a token block, never a persistent
+    [keys,tokens,limbs] tensor. A second token pass recovers direct terms.
+    """
+    b, group = row.unbind()
+    prob, other = p[b, group], other_p[b, group]
+    m = messages[b, group]
+    row_upstream = upstream[b, group]
+    g = row_upstream.transpose(-2, -1)
+    # Slice once; never negate the entire batch for each selected block.
+    negative_a = -a[b, group]
+    row_z, row_logits = z[b, group], logits[b, group]
+    c = coefficient[b, group, 0]
+    s = scale[b, group]
+    tokens = valid[b, group].nonzero(as_tuple=True)[0]
+    keys = prob.numel()
+    if not tokens.numel() or not keys:
+        return
+    divisor = valid[b, group].sum().clamp_min(1).float()
+    d = torch.zeros((keys, 54), dtype=torch.int64, device=p.device)
+    token_chunk = 128
+
+    def token_bank(t):
+        return _gate_token_digits(row_logits, negative_a, row_z,
+                                  row_upstream, (t,))
+
+    # First pass: compute every key's unrounded token contraction.
+    for start in range(0, tokens.numel(), token_chunk):
+        t = tokens[start:start+token_chunk]
+        h = token_bank(t)
+        n = t.numel()
+        kc = max(1, 1024 // n)
+        for k in range(0, keys, kc):
+            end = min(k + kc, keys)
+            nk = end - k
+            terms = _signed_bank_product(
+                h.repeat(nk, 1), m[k:end, t].reshape(-1))
+            d[k:end].add_(terms.reshape(nk, n, 54).sum(1))
+            _carry_product_digits(d[k:end])
+
+    # The two independent probability moments use the stored mass,
+    # not an assumed exactly-one FP32 probability sum.
+    mass = d.new_zeros((1, 8))
+    moment = d.new_zeros((1, 62))
+    for k in range(0, keys, 1024):
+        end = min(k + 1024, keys)
+        q = _fp32_word_integer(prob[k:end].contiguous().view(
+            torch.int32).to(torch.int64))[:, :6]
+        mass[:, :6].add_(q.sum(0))
+        weighted = _signed_bank_product(d[k:end], prob[k:end], width=6)
+        moment[:, :60].add_(weighted.sum(0))
+        _carry_product_digits(mass)
+        _carry_product_digits(moment)
+
+    mean = d.new_empty((keys, 78))
+    for k in range(0, keys, 1024):
+        end = min(k + 1024, keys)
+        n = end-k
+        magnitude, negative = _radix_magnitude(d[k:end])
+        residual = _unsigned_radix_product(mass.expand(n, -1), magnitude)
+        residual = torch.where(negative[:, None], -residual, residual)
+        residual.sub_(moment)
+        weighted = _signed_bank_product(residual, prob[k:end], width=6)
+        mean[k:end] = _signed_bank_product(weighted, s.expand(n))
+    del d
+
+    # Second pass: align the two distinct direct terms with the private
+    # mean numerator. Shifting signed canonical digits by at most 29
+    # bits is int64-safe; the final long division canonicalizes the sum.
+    for start in range(0, tokens.numel(), token_chunk):
+        t = tokens[start:start+token_chunk]
+        n = t.numel()
+        h = _signed_bank_product(token_bank(t), s.expand(n))
+        kc = max(1, 1024 // n)
+        for k in range(0, keys, kc):
+            end = min(k + kc, keys)
+            nk = end-k
+            count = divisor.expand(nk*n)
+            direct = _signed_bank_product(
+                h.repeat(nk, 1), other[k:end].repeat_interleave(n), width=6)
+            direct = _signed_bank_product(direct, count, width=8)
+            fusion = mean.new_zeros((nk*n, 21))
+            _accumulate_fp32_products(
+                fusion, g[k:end, t].reshape(-1, 1),
+                c[t].repeat(nk).reshape(-1, 1))
+            fusion = _signed_bank_product(fusion, count, width=8)
+            numerator = mean[k:end].repeat_interleave(n, dim=0)
+            # Direct: 2**-1341 -> 2**-1490 (149 bits).
+            numerator[:, 4:4+direct.shape[-1]].add_(direct << 29)
+            # Fusion: 2**-447 -> 2**-1490 (1043 bits).
+            numerator[:, 34:34+fusion.shape[-1]].add_(fusion << 23)
+            value = _round_fp32_radix_divide(numerator, count, -1490)
+            result[b, group, k:end, t] = value.reshape(nk, n)
+
+
+def repair_geometry_ema_gate_feature_vjp(ordinary, p, other_p, messages,
+                                         dl, logits, a, z, upstream,
+                                         coefficient, valid, gate_scale):
+    """Extend EC-248 across the earlier channel-dot/sigmoid rounding.
+
+    Only finite-source rows with a genuinely active local logit VJP
+    in the zero/subnormal or high-range risk bands are reconstructed.
+    A lost token contribution can influence every valid lane via the
+    masked mean and channel softmax. Preserve the live EC-248 graph for
+    ordinary and higher-order AD; genuine nonfinite inputs and active
+    invalid tokens are never interpreted as finite integers.
+    """
+    if not ordinary.numel():
+        return ordinary
+    with torch.no_grad():
+        ad = torch.autograd.forward_ad
+        pp, qq, mm, d, x, aa, zz, gg, cf, out, scale = (
+            ad.unpack_dual(v).primal.detach().resolve_neg()
+            for v in (p, other_p, messages, dl, logits, a, z, upstream,
+                      coefficient, ordinary, gate_scale))
+        scale = torch.broadcast_to(scale, x.shape[:-1]+(1,)).squeeze(-1)
+        word = d.view(torch.int32) & 0x7fffffff
+        risk = (word < 0x01000000) | (word >= 0x7f7fffbf)
+        # With a zero scale, only a nonfinite rounded local value can
+        # contaminate the otherwise absent private contribution.
+        risk &= (_stored_fp32_nonzero(scale).unsqueeze(-1) | ~torch.isfinite(d))
+        if not risk.any():
+            return ordinary
+        support = _stored_fp32_nonzero(gg) & (
+            _stored_fp32_nonzero(aa) | _stored_fp32_nonzero(zz))
+        active = (support & (aa.view(torch.int32) != zz.view(torch.int32))).any(-1)
+        candidates = (risk & active).any(-1)
+        if not candidates.any():
+            return ordinary
+        finite = (torch.isfinite(pp).all(-1) & torch.isfinite(qq).all(-1)
+                  & torch.isfinite(mm).all(dim=(-2, -1))
+                  & torch.isfinite(x).all(-1)
+                  & torch.isfinite(aa).all(dim=(-2, -1))
+                  & torch.isfinite(zz).all(dim=(-2, -1))
+                  & torch.isfinite(gg).all(dim=(-2, -1))
+                  & torch.isfinite(cf).all(dim=(-2, -1))
+                  & torch.isfinite(scale)
+                  & ~(~valid & (support.any(-1) | _stored_fp32_nonzero(d))).any(-1))
+        rows = (candidates & finite).nonzero(as_tuple=False)
+        if not rows.numel():
+            return ordinary
+        repaired = out.clone()
+        for row in rows:
+            _gate_feature_row_values(repaired, pp, qq, mm, x, aa, zz, gg,
+                                     cf, valid, scale, row)
     return _CrossPoolLogitValues.apply(ordinary, repaired)
 
 

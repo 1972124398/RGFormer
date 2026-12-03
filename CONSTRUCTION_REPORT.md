@@ -1,4 +1,34 @@
-# RGFormer 施工证据 · v4.1.249 / EC-249
+# RGFormer 施工证据 · v4.1.250 / EC-250
+
+## EC-250 · Geometry EMA 门控通道收缩与双交叉池化特征反向联合恢复
+
+**状态：** 正式生产源码施工完成；定向 Linux CPU 功能通过，目标设备及真实数据待统一验证。输入 v4.1.249，Git `8559a88b6e41b60aba6bb9413b8ab49c38dfc923`，原始 ZIP SHA256 `cba1623009c8790812fa648de376f81f879a1cedc80d343b9fa5fe7e73e89f5f`。
+
+### 缺陷复现与生产实现
+
+EC-250 修复 EC-248/249 仍提前舍入逐 token logit VJP 的特征反向边界。实际有限源的通道收缩乘 Sigmoid 斜率若下溢为零或溢出，后续 scale、私有池化与直接融合原本可表示的梯度会丢失或成为 NaN。新版仅对风险 batch/group 行从原始存储因子联合恢复 A/Z 特征梯度，保留 EC-249 参数 VJP、前向/JVP、普通解析高阶图及模型结构、配置、训练语义和权重 schema。真实双组共享/独立 FP32、CPU BF16 模块中，旧版下溢后的直接项 2**-70 恢复到 2**-31，旧版 NaN 恢复到 3*2**38。
+
+依据 DESIGN §3.3 / §8.3，令 h_t=Σ_c g_tc(z_tc-a_tc)f_t**k，其中 f、k 与 EC-242/249 原存储斜率一致；D_i=Σ_t h_t*m_it，P=Σ_i p_i，W=Σ_i p_i D_i。选中行的特征梯度为 s*p_i*(P*D_i-W)/count+s*q_i*h_t+c_t*g_it。使用共同 44-limb 2**-894 门控银行、54-limb 2**-1043 token 点积、62-limb 概率矩与 78-limb 2**-1490 最终分子；保留实际概率质量、mask 计数与除法 sticky 余数，一次 RN-even FP32 舍入。普通 EC-248 路径保留，仅在实际活跃差值且已舍入 dlogit 落入首个正常 binade 以下或最大有限值以下64 ULP至非有限的候选行恢复；scale 为零仅恢复局部非有限引起的污染。真实非有限源、活跃无效 token 保持旧算术，真最终 Inf 不有限化。每次最多128 token、1024 key/token 乘积 lane，通道点积每银行最多65536乘积项；单选中行保留 O(C) 整数银行和原存储 FP32 行，不构造持久 [C,T,limbs] 整数张量。两次 token 扫描且 A/Z 可分别重扫，普通反向新增范围与有限性筛选/设备同步；不宣称加速或全局显存上限。候选带不是全域误差界，不保证正常范围内任意抵消、上游 BF16/FTZ 已失位、指数因子正确舍入、极端高阶 AD、跨 micro-batch 累积或优化器恢复。
+
+- `rgformer/_softmax_contraction.py`：增加选中行的门控整数 token 银行、跨键/时间块收缩及统一分子/长除法恢复；原共享 EC-248 入口不改。
+- `rgformer/geometry_ema.py`：在真实 `_GeometryEMAFusedFeatureVJP.backward` 的 A/Z 分支原 EC-248 解析图后附加修复；EC-249 参数 VJP 保留。
+- `tests/observation_encoder.py`：新增独立精确参考与实际模块旧路径反事实测试。
+
+### 实际功能证据
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，OMP/MKL/OpenBLAS=2，无 CUDA。新增两项定向功能测试首次同批通过（1.448s）。最终源码同批执行 Geometry EMA 全类31项及真实两板三步 checkpoint forward AD 1项，共32项全部通过（12.302s，退出码0，0失败/错误/跳过）。独立 Fraction/RN-even 位参考覆盖局部零/±Inf、混合160/161斜率、非单位存储概率质量、非二进制计数、跨128 token及1024乘积lane边界、负 scale、零 scale、真实非有限/无效行隔离、真最终Inf、非连续布局；真实共享/独立双组 FP32/CPU BF16 反例对照、既有普通二阶/混合 AD、实际 checkpoint 前向AD回归通过。未重跑全量 test_core、CLI、训练引擎及非EMA完整 Observation/SpatialAttention/Hierarchy。宿主无关 spreadsheet warmup 与 Torch JIT 弃用警告不影响测试退出码。
+
+- `tests.observation_encoder.TestGeometryEMA.test_unrounded_gate_feature_vjp_stored_factors`
+- `tests.observation_encoder.TestGeometryEMA.test_unrounded_gate_feature_vjp_real_geometry_ema`
+- `tests.observation_encoder.TestGeometryEMA`
+- `tests.set_supervision.TestRealSampleSupervision.test_checkpoint_forward_ad_real_sample`
+
+### 集中待验
+
+目标 Windows/Python3.11/CUDA FP32/BF16、FTZ/次正规、设备指数因子、44/54/62/78-limb 整数进位及长除法、实际候选比例、两次 token 扫描及 A/Z 重扫成本、设备同步、默认容量和长序列显存/吞吐、真实工业数据库学习、正常 EOS、真实 TensorBoard、第三方 PLY、完整 P5、未重跑全量 test_core/CLI/训练引擎/Observation/SpatialAttention/Hierarchy 与历史全部有效待验集中执行。EC-01 至 EC-249 原有效待验及 P0–P5 状态保持；CPU 证据不替代目标验收。
+
+原正式设计、数据规范、施工方案、配置、依赖及输入可达 Git 历史保留。
+
 
 ## EC-249 · Geometry EMA 通道收缩、Sigmoid 与跨样本/token 门控参数反向联合恢复
 

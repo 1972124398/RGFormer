@@ -12,7 +12,7 @@ from torch import nn
 
 from ._softmax_contraction import (
     attach_geometry_cross_pool_feature_vjp, joint_cross_pool_fusion_feature_vjp,
-    joint_softmax_contraction_sum,
+    joint_softmax_contraction_sum, repair_geometry_ema_gate_feature_vjp,
 )
 from ._fp32_words import (
     _carry_product_digits, _fp32_word_integer, _radix_magnitude,
@@ -166,6 +166,7 @@ class _GeometryEMAFusedFeatureVJP(torch.autograd.Function):
     recovery, avoiding premature score-gradient range loss. EC-249
     extends the gate parameter reductions to retain the unrounded
     channel contraction and sigmoid slope across batch/token sums.
+    EC-250 extends that earlier boundary to the actual feature VJPs.
     """
 
     @staticmethod
@@ -187,16 +188,23 @@ class _GeometryEMAFusedFeatureVJP(torch.autograd.Function):
             if ctx.needs_input_grad[1] or ctx.needs_input_grad[2]:
                 gate = learned_gate_sigmoid(logits)
                 upstream = g.transpose(-2, -1)
+                def feature_vjp(p, q, messages, coefficient):
+                    # Keep the ordinary EC-248 path and live graph.
+                    # EC-250 additionally spans the earlier rounding
+                    # of the channel-dot/sigmoid local logit VJP.
+                    ordinary = joint_cross_pool_fusion_feature_vjp(
+                        p, q, messages, dl, upstream, coefficient, valid,
+                        gate_scale=scale)
+                    return repair_geometry_ema_gate_feature_vjp(
+                        ordinary, p, q, messages, dl, logits, a, z, g,
+                        coefficient, valid, scale).transpose(-2, -1)
+
                 if ctx.needs_input_grad[1]:
-                    da = joint_cross_pool_fusion_feature_vjp(
-                        pa, pb, z.transpose(-2, -1), dl, upstream,
-                        (1. - gate).unsqueeze(-2), valid,
-                        gate_scale=scale).transpose(-2, -1)
+                    da = feature_vjp(pa, pb, z.transpose(-2, -1),
+                                     (1. - gate).unsqueeze(-2))
                 if ctx.needs_input_grad[2]:
-                    dz = joint_cross_pool_fusion_feature_vjp(
-                        pb, pa, a.transpose(-2, -1), dl, upstream,
-                        gate.unsqueeze(-2), valid,
-                        gate_scale=scale).transpose(-2, -1)
+                    dz = feature_vjp(pb, pa, a.transpose(-2, -1),
+                                     gate.unsqueeze(-2))
             # Preserve the live score/logit graph and EC-243 ordinary
             # parameter contractions; only exceptional group values span
             # the earlier channel-dot/sigmoid rounding boundary.

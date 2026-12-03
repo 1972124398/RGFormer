@@ -3148,6 +3148,204 @@ class TestGeometryEMA(unittest.TestCase):
             self.assertEqual(bb.view(torch.int32).item(),_rational_reference_bits(base))
             self.assertEqual(ss.view(torch.int32).item(),_rational_reference_bits(base*2**100))
 
+
+    def test_unrounded_gate_feature_vjp_stored_factors(self):
+        """EC-250: the complete gate/mean/message VJP has one final rounding."""
+        from fractions import Fraction
+        from rgformer.components import (_complementary_gate_logit_vjp,
+                                           learned_gate_sigmoid)
+        from rgformer._softmax_contraction import (
+            joint_cross_pool_fusion_feature_vjp,
+            repair_geometry_ema_gate_feature_vjp)
+        from tests.geometry_convolution import _rational_reference_bits
+
+        F = Fraction.from_float
+
+        def reference(p, q, a, z, g, x, scale, mask, coefficient, messages,
+                      actual, groups):
+            half = torch.exp(-x.abs()*.5)
+            normal = half/(1.+half*half)
+            tail = torch.exp(-x.abs()*.25)
+            # Read stored factors independently of all integer routines.
+            pp, qq, aa, zz, gg, xx, ss, vv, cf, mm, nf, tf = [
+                v.detach().cpu().tolist() for v in
+                (p,q,a,z,g,x,scale,mask,coefficient,messages,normal,tail)]
+            for b, group in groups:
+                h = []
+                for t, valid in enumerate(vv[b][group]):
+                    diff = sum((F(u)*(F(v)-F(w)) for u,v,w in
+                                zip(gg[b][group][t],zz[b][group][t],
+                                    aa[b][group][t])),Fraction())
+                    factor = (F(tf[b][group][t])**4
+                              if abs(xx[b][group][t])>160.
+                              else F(nf[b][group][t])**2)
+                    h.append(diff*factor if valid else Fraction())
+                prob = [F(v) for v in pp[b][group]]
+                other = [F(v) for v in qq[b][group]]
+                mass = sum(prob)
+                dots = [sum((F(m)*v for m,v in zip(bank,h)),Fraction())
+                        for bank in mm[b][group]]
+                moment = sum((u*v for u,v in zip(prob,dots)),Fraction())
+                sc = F(ss[b][group][0])
+                count = sum(vv[b][group])
+                for k in range(len(prob)):
+                    mean = sc*prob[k]*(mass*dots[k]-moment)/count
+                    for t, valid in enumerate(vv[b][group]):
+                        if not valid:
+                            self.assertEqual(actual[b,group,k,t].item(),0.)
+                            continue
+                        exact = (mean + sc*other[k]*h[t]
+                                 + F(cf[b][group][0][t])*F(gg[b][group][t][k]))
+                        bits = actual[b,group,k,t].contiguous().view(torch.int32).item()
+                        if exact == 0:
+                            self.assertEqual(bits & 0x7fffffff,0,(b,group,k,t))
+                        else:
+                            self.assertEqual(bits,_rational_reference_bits(exact),
+                                             (b,group,k,t))
+
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            # Group-major underlying storage tests non-contiguous B/G views.
+            a = torch.zeros((9,2,5,3),device=device).transpose(0,1)
+            z = torch.zeros_like(a)
+            g = torch.zeros_like(a)
+            x = torch.zeros((9,2,5),device=device).transpose(0,1)
+            scale = torch.ones((2,9,1),device=device)
+            mask = torch.ones_like(x,dtype=torch.bool)
+            mask[..., -2:] = False
+            # Finite local underflow, then amplification via scale and
+            # cross-token mean. Include the ordinary opposite-bank mass.
+            z[0,0,0,0],g[0,0,0,0] = 2.**-80,2.**-69
+            z[0,0,1,1],z[0,0,2,2] = 2.**20,-2.**30
+            scale[0,0] = 2.**120
+            # Opposite local infinities, exact normal low residual.
+            z[0,1,:2,0],z[0,1,:2,1] = 2.**100,1.
+            g[0,1,:2,0] = torch.tensor([2.**40,-2.**40],device=device)
+            g[0,1,0,1] = 4.
+            scale[0,1] = -2.**-100
+            # Both sigmoid-slope representations in a single row.
+            x[0,2,:2] = torch.tensor([160.,-161.],device=device)
+            z[0,2,:2,0],g[0,2,:2,0] = 2.**110,2.**-100
+            z[0,2,1,1] = -2.**109
+            scale[0,2] = 2.**100
+            # True final overflow must remain Inf.
+            z[0,3,0,0],g[0,3,0,0],scale[0,3] = 2.**100,2.**40,2.**100
+            # Genuine nonfinite source and an active invalid token block.
+            z[0,4,0,0],g[0,4,0,0] = float("inf"),1.
+            z[0,5,0,0],g[0,5,0,0] = 2.**100,2.**40
+            z[0,5,4,0],g[0,5,4,0] = 1.,1.
+            # Ordinary row remains identical to EC-248.
+            z[0,6,0,0],g[0,6,0,0] = 2.,3.
+            # Zero affine scale must not turn a finite direct VJP into NaN.
+            z[0,7,0,0],g[0,7,0,0],scale[0,7] = 2.**100,2.**40,0.
+            # Independent second sample, negative underflow.
+            z[1,8,0,0],g[1,8,0,0] = 2.**-80,-2.**-69
+            scale[1,8] = 2.**120
+            # A stored probability sum differing from one is intentional.
+            quarter = torch.nextafter(torch.tensor(.25,device=device),
+                                      torch.tensor(0.,device=device))
+            pp = torch.tensor([.5,.25,.25],device=device)
+            pp[-1] = quarter
+            p = pp.expand(2,9,3)
+            q = torch.tensor([.25,.5,.25],device=device).expand_as(p)
+            dl = _complementary_gate_logit_vjp(x,a,z,g,mask)
+            c = (1.-learned_gate_sigmoid(x)).unsqueeze(-2)
+            messages = z.transpose(-2,-1)
+            ordinary = joint_cross_pool_fusion_feature_vjp(
+                p,q,messages,dl,g.transpose(-2,-1),c,mask,gate_scale=scale)
+            repaired = repair_geometry_ema_gate_feature_vjp(
+                ordinary,p,q,messages,dl,x,a,z,g,c,mask,scale)
+            self.assertEqual(dl[0,0,0].item(),0.)
+            self.assertTrue(torch.isinf(dl[0,1,:2]).all())
+            self.assertFalse(torch.equal(ordinary[0,0],repaired[0,0]))
+            reference(p,q,a,z,g,x,scale,mask,c,messages,repaired,
+                      [(0,k) for k in (0,1,2,3,7)]+[(1,8)])
+            for group in (4,5,6):
+                torch.testing.assert_close(repaired[:,group],ordinary[:,group],
+                                           rtol=0.,atol=0.,equal_nan=True)
+
+            # 129 valid tokens cross the 128-token block; 9 keys cross
+            # the first block's 1024 key/token product work limit.
+            a = torch.zeros((1,1,131,9),device=device)
+            z = torch.zeros_like(a)
+            g = torch.zeros_like(a)
+            x = torch.zeros((1,1,131),device=device)
+            scale = torch.full((1,1,1),2.**120,device=device)
+            mask = torch.ones_like(x,dtype=torch.bool)
+            mask[..., -2:] = False
+            z[0,0,0,0],g[0,0,0,0] = 2.**-80,2.**-69
+            z[0,0,128,8],g[0,0,128,8] = -2.**-80,2.**-69
+            p = torch.full((1,1,9),1./9.,device=device)
+            q = p.clone()
+            dl = _complementary_gate_logit_vjp(x,a,z,g,mask)
+            c = (1.-learned_gate_sigmoid(x)).unsqueeze(-2)
+            messages = z.transpose(-2,-1)
+            ordinary = joint_cross_pool_fusion_feature_vjp(
+                p,q,messages,dl,g.transpose(-2,-1),c,mask,gate_scale=scale)
+            repaired = repair_geometry_ema_gate_feature_vjp(
+                ordinary,p,q,messages,dl,x,a,z,g,c,mask,scale)
+            reference(p,q,a,z,g,x,scale,mask,c,messages,repaired,[(0,0)])
+
+
+    def test_unrounded_gate_feature_vjp_real_geometry_ema(self):
+        """EC-250: real A/Z gradients across a rounded-zero or Inf dlogit."""
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            modes = [False]+([True] if device=="cpu" or
+                             torch.cuda.is_bf16_supported() else [])
+            for shared in (False,True):
+                for amp in modes:
+                    for case in ("underflow","overflow"):
+                        with self.subTest(device=device,shared=shared,bf16=amp,case=case):
+                            if case=="underflow":
+                                scale,z,g,bias,target = (
+                                    2.**120,2.**-80,2.**-69,-2.**40,2.**-31)
+                            else:
+                                scale,z,g,bias,target = (
+                                    2.**-100,2.**100,2.**40,-1.,3.*2.**38)
+                            module = self._zero_depth_ema(
+                                2,2,shared,scale,torch.zeros(1)).to(device).eval()
+                            with torch.no_grad():
+                                module.gate_bias.fill_(bias)
+                            mask = torch.tensor([[True,False],[False,False]],device=device)
+                            x = torch.full((2,2,2),float("nan"),device=device)
+                            x[0,0] = z
+                            x.requires_grad_()
+                            upstream = torch.zeros_like(x)
+                            upstream[0,0] = torch.tensor([g,g if shared else -g],
+                                                        device=device)
+                            params = tuple(layer.last.bias for layer in module.pointwise)
+                            args = params+(x,module.gate_scale,module.gate_bias)
+                            with torch.autocast(device,dtype=torch.bfloat16,enabled=amp,
+                                                cache_enabled=False):
+                                y = module(x,mask,None,message_chunk=1)
+                                new = torch.autograd.grad(y,args,upstream.to(y.dtype))
+                                # Counterfactual: disable only EC-250, keep
+                                # the exact same real module and EC-249.
+                                with patch(
+                                    "rgformer.geometry_ema.repair_geometry_ema_gate_feature_vjp",
+                                    side_effect=lambda ordinary,*args:ordinary):
+                                    old_y = module(x,mask,None,message_chunk=1)
+                                    old = torch.autograd.grad(old_y,args,upstream.to(old_y.dtype))
+                            torch.testing.assert_close(y,old_y,rtol=0.,atol=0.)
+                            self.assertTrue((y[~mask]==0.).all())
+                            for k in range(len(params)):
+                                expected = torch.full_like(new[k],
+                                    2.*target if shared else (-target if k else target))
+                                torch.testing.assert_close(new[k],expected,rtol=0.,atol=0.)
+                                if case=="overflow":
+                                    self.assertTrue(torch.isnan(old[k]).all())
+                                else:
+                                    prior = g if shared else (-g/2. if k else g/2.)
+                                    torch.testing.assert_close(old[k],torch.full_like(old[k],prior),
+                                                               rtol=0.,atol=0.)
+                            expected_x = torch.zeros_like(x)
+                            expected_x[0,0] = torch.tensor(
+                                [target,target if shared else -target],device=device)
+                            torch.testing.assert_close(new[-3],expected_x,rtol=0.,atol=0.)
+                            # Parameter gradients belong to EC-249, not this repair.
+                            for lhs,rhs in zip(new[-2:],old[-2:]):
+                                torch.testing.assert_close(lhs,rhs,rtol=0.,atol=0.,
+                                                           equal_nan=True)
+
     def test_gate_parameter_vjp_real_geometry_ema(self):
         """EC-249: actual shared/independent group parameters, FP32/BF16."""
         from fractions import Fraction
