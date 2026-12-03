@@ -110,6 +110,48 @@ class TestDecoderMath(unittest.TestCase):
         cfg["corner_hidden_dims"] = []
         self.assertEqual(HistoryEncoder(15,cfg).history.first.in_features,18)
 
+    def test_history_corner_stable_forward_ad(self):
+        from torch.autograd import forward_ad as ad
+
+        # This real learned corner stack uniquely selects the (+,+)
+        # corner of a 45-degree rectangle. Its x direction used to be
+        # doubled by the compensated primal path with grad enabled.
+        cfg = dict(corner_hidden_dims=[1], hidden_dims=[],
+                   activation="identity", dropout=0.)
+        module = HistoryEncoder(1, cfg).eval()
+        with torch.no_grad():
+            module.corners.first.weight.copy_(torch.tensor([[1., 2., 0.]]))
+            module.corners.first.bias.zero_()
+            module.history.first.weight.zero_()
+            module.history.first.bias.zero_()
+            module.history.first.weight[0, 13] = 1.
+        k = torch.tensor(.70710677).item()
+        r = torch.tensor([[[k, -k, 0.], [k, k, 0.], [0., 0., 1.]]])
+        # Distinct extents avoid the nondifferentiable sorted-extent tie,
+        # while the selected x corner is still near-cancelling.
+        e = torch.tensor([[1., 1.125]])
+        de = torch.tensor([[2., 0.]])
+        c, h = torch.zeros(1, 3), torch.ones(1, 1)
+        ref = torch.tensor([[3*k]])
+        for bf16 in (False, True):
+            results = []
+            for grad_enabled in (True, False):
+                with torch.set_grad_enabled(grad_enabled), torch.autocast(
+                        "cpu", dtype=torch.bfloat16, enabled=bf16), ad.dual_level():
+                    extent = e.clone().requires_grad_(grad_enabled)
+                    dual = ad.make_dual(extent, de)
+                    p, d = ad.unpack_dual(module(Plate(c, r, dual, h)))
+                    expected = ref.to(p.dtype)
+                    torch.testing.assert_close(d, expected, rtol=0., atol=0.)
+                    results.append((p.detach(), d.detach()))
+                    if grad_enabled:
+                        grad, = torch.autograd.grad(p.sum(), extent)
+                        self.assertTrue(torch.isfinite(grad).all())
+                        torch.testing.assert_close((grad*de).sum(), ref.squeeze(),
+                                                   rtol=2e-6, atol=0.)
+            for x, y in zip(*results):
+                torch.testing.assert_close(x, y, rtol=0., atol=0.)
+
     def test_history_corner_mean_finite_and_d4_consistent(self):
         # Actual learned corner affine and history projection. Every encoded
         # value, mathematical mean, max and final token is representable.

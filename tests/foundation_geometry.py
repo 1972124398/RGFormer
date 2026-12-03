@@ -75,6 +75,202 @@ class TestPlateGeometry(unittest.TestCase):
         torch.testing.assert_close(r.transpose(-1,-2)@r,eye,rtol=1e-5,atol=1e-5)
         torch.testing.assert_close(torch.linalg.det(r),torch.ones(r.shape[:-2]),rtol=1e-5,atol=1e-5)
 
+    def test_corner_stable_forward_ad(self):
+        from fractions import Fraction
+        from rgformer import geometry as geometry_module
+        from torch.autograd import forward_ad as ad
+
+        # A genuine rotated rectangle: the x coordinate of corner (+,+)
+        # has a cancelling primal pair. The old grad-enabled dual path
+        # differentiated both the numerical recovery and its live anchor.
+        k = torch.tensor(0.70710677).item()
+        r = torch.tensor([[[k, -k, 0.], [k, k, 0.], [0., 0., 1.]]])
+        e = torch.ones(1, 2)
+        c = torch.zeros(1, 3)
+        h = torch.ones(1, 1)
+        de = torch.tensor([[2., 0.]])
+        with ad.dual_level():
+            dual = ad.make_dual(e.clone().requires_grad_(), de)
+            p, tangent = ad.unpack_dual(midplane_corners(
+                Plate(c, r, dual, h), relative=True))
+            self.assertEqual(p[0, 2, 0].item(), 0.)
+            self.assertEqual(tangent[0, 2, 0].item(), k)
+            grad, = torch.autograd.grad(p[0, 2, 0], dual)
+            torch.testing.assert_close(grad, torch.tensor([[k/2, -k/2]]),
+                                       rtol=0., atol=0.)
+
+        # Valid stored rotation axes with independent Plate directions.
+        # Rows cover joint wide cancellation, two half-minsubs, half-unit
+        # overflow avoidance, real final overflow and center/normal rescue.
+        u, maximum = 2.**-149, torch.finfo(torch.float32).max
+        n = 7
+        rotation = torch.eye(3).expand(n, 3, 3).clone()
+        rotation[0] = r[0]
+        extent = torch.ones(n, 2)
+        thickness = torch.ones(n, 1)
+        dc = torch.zeros(n, 3)
+        dr = torch.zeros(n, 3, 3)
+        de = torch.zeros(n, 2)
+        dt = torch.zeros(n, 1)
+        de[0, 0] = 2.
+        dc[1, 0] = -2.**100
+        dr[1, 0, :2] = torch.tensor([2.**101, 2.])
+        dr[2, 0, :2] = u
+        dr[3, 0, :2] = maximum
+        extent[4, 0] = maximum
+        dr[4, 0, 0] = 4.
+        # Products of full stored inputs separately overflow, but their
+        # combined physical tangent is representable (one residual unit).
+        extent[5, 0] = 2.**100
+        thickness[5, 0] = 2.**100
+        dr[5, 0, 0], dr[5, 0, 2] = 2.**40, -2.**40
+        dr[5, 0, 1] = 2.
+        # Pre-halving the extent/direction would lose this contribution.
+        de[6, 0] = u
+        dr[6, 0, 1] = u
+        # Noncontiguous banks with real stored FP32 values.
+        def strided(x):
+            storage = torch.empty((*x.shape, 2), dtype=x.dtype)
+            storage[..., 0] = x
+            return storage[..., 0]
+
+        fields = [strided(x) for x in (torch.zeros(n, 3), rotation, extent, thickness)]
+        dirs = [strided(x) for x in (dc, dr, de, dt)]
+        signs4 = ((-1, -1), (1, -1), (1, 1), (-1, 1))
+        signs8 = tuple((*s, z) for z in (-1, 1) for s in signs4)
+
+        def nearest(value):
+            # Independent exact rational to FP32 nearest-even, including
+            # subnormal ties and the midpoint to infinity. No FP32 arithmetic.
+            if not value:
+                return 0.
+            negative = value < 0
+            v = abs(value)
+            if v >= Fraction(2**128 - 2**103):
+                return -float("inf") if negative else float("inf")
+            exp = v.numerator.bit_length() - v.denominator.bit_length()
+            if v < Fraction(2) ** exp:
+                exp -= 1
+            unit = Fraction(2) ** max(-149, exp - 23)
+            q, rem = divmod(v, unit)
+            if rem * 2 > unit or (rem * 2 == unit and q % 2):
+                q += 1
+            return float((-1 if negative else 1) * q * unit)
+
+        def reference(relative, solid):
+            values = []
+            for i in range(n):
+                row = []
+                for signs in signs8 if solid else signs4:
+                    coord = []
+                    for j in range(3):
+                        total = Fraction(0 if relative else dc[i, j].item())
+                        for a, sign in enumerate(signs):
+                            ex = extent[i, a] if a < 2 else thickness[i, 0]
+                            dx = de[i, a] if a < 2 else dt[i, 0]
+                            total += sign * (
+                                Fraction(dx.item()) * Fraction(rotation[i, j, a].item())
+                                + Fraction(ex.item()) * Fraction(dr[i, j, a].item())) / 2
+                        coord.append(nearest(total))
+                    row.append(coord)
+                values.append(row)
+            return torch.tensor(values, dtype=torch.float32)
+
+        for relative, solid, fn in (
+                (True, False, lambda p: midplane_corners(p, relative=True)),
+                (False, False, midplane_corners), (False, True, solid_corners)):
+            ref = reference(relative, solid)
+            expected_primal = fn(Plate(*fields))
+            for grad_enabled in (True, False):
+                # Exercise actual candidate chunking without a large bank.
+                with patch.object(geometry_module, "_CORNER_JVP_REPAIR_ITEMS", 14), \
+                        torch.set_grad_enabled(grad_enabled), \
+                        torch.autocast("cpu", dtype=torch.bfloat16), ad.dual_level():
+                    primals = [x.detach().requires_grad_(grad_enabled) for x in fields]
+                    p, d = ad.unpack_dual(fn(Plate(*[
+                        ad.make_dual(x, y) for x, y in zip(primals, dirs)])))
+                    torch.testing.assert_close(p, expected_primal, rtol=0., atol=0.,
+                                               equal_nan=True)
+                    torch.testing.assert_close(d, ref, rtol=0., atol=0.)
+                    self.assertEqual(d.dtype, torch.float32)
+            if relative:
+                torch.testing.assert_close(ref[:, :2], -ref[:, 2:], rtol=0., atol=0.)
+
+        # Center-only and thickness-only, empty geometry, and a real
+        # nonfinite direction must not be mistaken for a finite factor.
+        with ad.dual_level():
+            d = ad.make_dual(c, torch.ones_like(c))
+            p, tangent = ad.unpack_dual(solid_corners(Plate(d, r, e, h)))
+            torch.testing.assert_close(tangent, torch.ones_like(p), rtol=0., atol=0.)
+            self.assertIsNone(ad.unpack_dual(midplane_corners(
+                Plate(d, r, e, h), relative=True)).tangent)
+            th = ad.make_dual(h, torch.full_like(h, 2.))
+            _, tangent = ad.unpack_dual(solid_corners(Plate(c, r, e, th)))
+            torch.testing.assert_close(tangent[0, :4, 2], -torch.ones(4))
+            torch.testing.assert_close(tangent[0, 4:, 2], torch.ones(4))
+            bad = ad.make_dual(e, torch.tensor([[float("inf"), 0.]]))
+            self.assertFalse(torch.isfinite(ad.unpack_dual(midplane_corners(
+                Plate(c, r, bad, h), relative=True)).tangent).all())
+            empty = ad.make_dual(e[:0], de[:0])
+            self.assertEqual(ad.unpack_dual(solid_corners(
+                Plate(c[:0], r[:0], empty, h[:0]))).tangent.shape, (0, 8, 3))
+
+        # D4 signed axis exchange of primal and tangent at ordinary scales.
+        with ad.dual_level():
+            rr = ad.make_dual(r, torch.tensor(
+                [[[.125, .25, 0.], [.5, -.125, 0.], [0., 0., 0.]]]))
+            ee = ad.make_dual(e, de[:1])
+            baseline = ad.unpack_dual(midplane_corners(
+                Plate(c, rr, ee, h), relative=True)).tangent
+            for swap in (False, True):
+                for su in (-1., 1.):
+                    for sv in (-1., 1.):
+                        a, b, normal = rr.unbind(-1)
+                        er = ee
+                        if swap:
+                            a, b, er = b, a, ee.flip(-1)
+                        rot = torch.stack((su*a, sv*b,
+                                           su*sv*(-1. if swap else 1.)*normal), -1)
+                        d = ad.unpack_dual(midplane_corners(
+                            Plate(c, rot, er, h), relative=True)).tangent
+                        self.assertTrue(any(torch.equal(d, baseline[:, list(perm)])
+                                            for perm in D4_PERMUTATIONS))
+
+    def test_corner_forward_ad_preserves_reverse_and_mixed_graph(self):
+        from torch.autograd import forward_ad as ad
+
+        # Ordinary primal reverse graph and reverse-on-forward graph,
+        # compared against independent FP64 matrix formulas.
+        base = self.plate()
+        xs = [v.clone().requires_grad_() for v in base.as_dict().values()]
+        dirs = [torch.linspace(-.375, .625, v.numel()).reshape_as(v)
+                .requires_grad_() for v in xs]
+        w = torch.linspace(-.75, .875, 24).reshape(1, 8, 3)
+        signs = torch.tensor([[-1., -1., -1.], [1., -1., -1.],
+                              [1., 1., -1.], [-1., 1., -1.],
+                              [-1., -1., 1.], [1., -1., 1.],
+                              [1., 1., 1.], [-1., 1., 1.]], dtype=torch.float64)
+        with ad.dual_level():
+            p, tangent = ad.unpack_dual(solid_corners(Plate(*[
+                ad.make_dual(x, d) for x, d in zip(xs, dirs)])))
+            ordinary = solid_corners(Plate(*xs))
+            torch.testing.assert_close(p, ordinary, rtol=0., atol=0.)
+            actual_grad = torch.autograd.grad(p, xs, w, retain_graph=True)
+            expected_grad = torch.autograd.grad(ordinary, xs, w, retain_graph=True)
+            for actual, expected in zip(actual_grad, expected_grad):
+                torch.testing.assert_close(actual, expected, rtol=0., atol=0.)
+            actual_mixed = torch.autograd.grad((tangent*w).sum(), xs[1:]+dirs,
+                                               allow_unused=False)
+        cx, rx, ex, hx = [x.detach().double().requires_grad_() for x in xs]
+        dc, dr, de, dh = [d.detach().double().requires_grad_() for d in dirs]
+        size, dsize = torch.cat((ex, hx), -1), torch.cat((de, dh), -1)
+        ref = dc[:, None] + ((dsize[:, None]*signs*.5) @ rx.transpose(-1, -2)
+                            + (size[:, None]*signs*.5) @ dr.transpose(-1, -2))
+        torch.testing.assert_close(tangent, ref.float(), rtol=2e-6, atol=1e-7)
+        mixed = torch.autograd.grad((ref*w.double()).sum(), (rx, ex, hx, dc, dr, de, dh))
+        for actual, expected in zip(actual_mixed, mixed):
+            torch.testing.assert_close(actual, expected.float(), rtol=2e-6, atol=1e-7)
+
     def test_spatial_norm_stable_forward_ad(self):
         # Exact stored-word dot and high-precision sqrt reference. A
         # float64 dot alone loses the central residual in the first row.

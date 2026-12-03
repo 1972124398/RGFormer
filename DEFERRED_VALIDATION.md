@@ -1,10 +1,10 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.219 / EC-219。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.220 / EC-220。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-本轮新增 EC-219 空间范数与三维投影稳定 JVP 及 Decoder 历史关系专项，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
+本轮新增 EC-220 角点稳定 JVP 与真实历史编码链路专项，未新增目标验收结论。先用当前 CPU 回归结果（CONSTRUCTION_REPORT.md）确认施工基线；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -1482,3 +1482,19 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增3项功�
 - `tests.incremental_decoder.TestDecoderMath.test_history_relation_stable_forward_ad`
 
 目标设备重点核查宽方向相消、半单位标志及一次舍入、次正规/FTZ、实际 FP32/BF16 偏置、整数累加与平方比 midpoint 搜索、设备同步及工作区。其余直接相关回归入口见 CONSTRUCTION_REPORT.md。所有历史有效待验保留。
+
+## EC-220 · 角点稳定 JVP 与真实历史编码链路
+
+EC-220 自主选择 EC-219 明确保留的角点 forward AD 缺口（DESIGN §1.1、§4.1、§5.2、§8.3）。基线 v4.1.219 实际 45° 旋转、extent=[1,1]、dextent=[2,0]、相对 (+,+) 角点的 x 方向：带反向图错误为 1.4142135381698608，no_grad 为 0.7071067690849304，独立双线性数学参考为后者。原 `_corner_diagonals` 的 `no_grad` 不会禁用 forward AD，导致 primal 数值补偿和 live−detach 锚各传播一次方向。`rgformer/geometry.py` 将相对/世界中面角点及实体角点原前向抽成 value 路径；仅真实相关 dual 进入 `_CornerForwardAD`，以解包 primal 的原训练图计算坐标，反向只向该 value 回传，不改变原普通非 dual 前向、VJP、高阶普通训练图或 D4 角点次序。`_corner_direction` 直接从实际 FP32 全 extent、thickness、rotation 及各方向构造 dc+1/2 Σ s_j(de_j R_j+e_j dR_j)，相对角点忽略中心，实体角点含正负法向。普通方向按轴成对归约；有限风险坐标以 2dc 作同一产品银行的一项、共享21-limb radix-2**30 精确累加（最多7项）并以 2**-299 物理单位直接最近偶数舍入，避免先减半丢位、单项溢出、跨中心/厚度抵消或半次正规项各自归零。`_SelectedGradientValues` 保留活的普通解析混合导数；无相关方向不制造零乘积，不从数值补偿反推导数。不改变正式几何定义、角点排序、网络数学、正式配置、模型参数、权重 schema 或 checkpoint 训练反向语义；无新增 FP64 生产算子、持久状态或依赖。
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增3项功能专项首次全部通过（0.886秒），随后最终源码与42项直接相关既有回归同次全部通过（45项，15.791秒，0失败、0错误、0跳过，退出码0）。覆盖实际非连续 FP32 输入和 CPU BF16 autocast、带图/no_grad、相对/世界/实体角点、原 primal 逐值一致、中心/厚度单方向、无关中心方向、空板件、真实非有限、正负最小次正规、精确宽指数相消、未减半中间值超范围而末端可表示、真实最终 Inf、跨候选小分块、D4 交换与符号及独立 Fraction 最近偶数参考。普通 mixed AD 和原 primal VJP 与独立 FP64 或原普通图一致。真实 HistoryEncoder 合法线性 corner/history 投影通过近抵消角点的唯一学习 max 特征传递方向，FP32/BF16 输出与独立数学参考一致，带图/no_grad 一致、原训练反向有限。完整 TestPlateGeometry、旧历史角点池化/D4/真实学习投影、历史关系 JVP 与投影 VJP、增量 Decoder 跨步梯度、共享历史关系 checkpoint、启用/冻结 Decoder checkpoint 等价回归通过。CUDA 不可用；解释器启动时的无关 spreadsheet runtime warmup 警告未影响 unittest 退出码。
+
+本轮自主范围为三类角点的局部 `torch.autograd.forward_ad` 及真实 HistoryEncoder 合法线性投影、固定唯一 max 分支（不启用 checkpoint）的实际 extent 方向；独立 Plate 字段方向测试不表示所有任意旋转矩阵方向均为物理可实现旋转。普通非候选 JVP 仍为 FP32 近似；候选选择自主沿用相对抵消（物理 |result|≤未减半 mass/6）、非零微小乘积（≤2×FP32 tiny）、极小末端、非有限中间结果及上 binade 判据。仅选中有限实际存储因子承诺上述角点方向数学的单次 FP32 舍入；不有限化真实非有限或不可表示最终值，不恢复上游 BF16/FTZ 已丢失位。原角点 primal、VJP 的既有数值边界保持不变；本轮不宣称新修复 primal/VJP 极端范围、所有高阶 AD、torch.func.jvp、vmap、非重入 checkpoint forward AD、默认完整 HistoryEncoder/整网或监督/采样方向已验收。新 dual 路径含展开产品银行、候选 nonzero（CUDA 可能同步）、有界整数回写及 primal 输出 clone；65536项局部工作预算不是全局内存上限，不声称加速；普通无 dual 路径新增相关字段公开 unpack_dual 查询。目标 Windows/Python3.11/CUDA FP32/BF16、FTZ、实际整数 scatter/reduction 与半单位中点、候选资源、真实正式容量/长序列吞吐、全量 test_core/CLI、完整训练、真实数据学习与正常 EOS、真实 TensorBoard、第三方 PLY、P5 均待最终集中验证。EC-01 至 EC-219 全部历史有效待验（含 EC-200 未完成扩展28项回归）继续保留；不要求用户逐轮分散验证。后续施工仍需按真实缺陷处理监督自定义算子的 forward AD 等独立范围。
+
+目标设备专项入口（最终集中验证）：
+
+- `tests.foundation_geometry.TestPlateGeometry.test_corner_stable_forward_ad`
+- `tests.foundation_geometry.TestPlateGeometry.test_corner_forward_ad_preserves_reverse_and_mixed_graph`
+- `tests.incremental_decoder.TestDecoderMath.test_history_corner_stable_forward_ad`
+
+现有专项为 CPU 可复现入口；目标设备复用相同的独立参考和角点顺序，将实际存储输入、方向、模型及参考比较放到目标设备（BF16 autocast 仅按目标支持启用），核查次正规/FTZ、实体角点中心/法向跨尺度抵消、整数回写、dual primal VJP 与实际学习历史编码，测量候选工作区及同步。不可将 CPU 入口通过等同 CUDA 验收。其余直接相关回归入口见 CONSTRUCTION_REPORT.md。全部历史有效待验保留。
