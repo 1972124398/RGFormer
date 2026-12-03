@@ -596,6 +596,61 @@ def _cpu_selected_grid_representatives(xyz, grid, rank, positions, lengths,
         xyz, grid, rank, positions, lengths, grid_resolution)
 
 
+# Expanding selected sparse runs used to build a group bank, an expanded
+# order-index bank and the final source bank simultaneously. Keep only the
+# final bank plus bounded point-sized scratch for large selected populations.
+_CPU_SPARSE_RUN_EXPANSION_MIN_POINTS = 262144
+_CPU_SPARSE_RUN_EXPANSION_BLOCK_POINTS = 65536
+
+
+def _cpu_expand_selected_runs(rank_order, first, lengths, total):
+    """Concatenate complete selected runs of a stable rank permutation.
+
+    `first` is increasing and the positive runs are disjoint. In the
+    compact population, run i starts at prefix[i]; its offset into
+    rank_order is first[i] - prefix[i]. This offset is nondecreasing
+    because gaps between selected runs are nonnegative. Splitting the
+    compact population into bounded blocks (even inside a very long
+    run) preserves the same order and every source identity.
+    """
+    if total < _CPU_SPARSE_RUN_EXPANSION_MIN_POINTS:
+        groups = torch.repeat_interleave(
+            torch.arange(lengths.numel(), device=rank_order.device),
+            lengths, output_size=total)
+        local_start = lengths.cumsum(0) - lengths
+        indices = (torch.arange(total, device=rank_order.device)
+                   + (first - local_start)[groups])
+        return rank_order[indices]
+
+    prefix = np.empty(lengths.numel() + 1, dtype=np.int64)
+    prefix[0] = 0
+    np.cumsum(lengths.numpy(), out=prefix[1:])
+    offsets = first.numpy() - prefix[:-1]
+    positions = rank_order.new_empty(total)
+    block = _CPU_SPARSE_RUN_EXPANSION_BLOCK_POINTS
+    for lo in range(0, total, block):
+        hi = min(lo + block, total)
+        begin = int(np.searchsorted(prefix, lo, side="right")) - 1
+        end = int(np.searchsorted(prefix, hi - 1, side="right"))
+        shift = int(offsets[begin])
+        if shift == int(offsets[end - 1]):
+            # Adjacent runs form one contiguous interval of rank_order,
+            # including blocks whose endpoints are inside a run.
+            positions[lo:hi].copy_(rank_order[lo + shift:hi + shift])
+            continue
+        # Only runs intersecting this block contribute. Clip the first
+        # and last lengths to the block, not to a whole-run budget.
+        clipped = (np.minimum(prefix[begin + 1:end + 1], hi)
+                   - np.maximum(prefix[begin:end], lo))
+        indices = torch.repeat_interleave(
+            torch.from_numpy(offsets[begin:end]), torch.from_numpy(clipped),
+            output_size=hi - lo)
+        indices.add_(torch.arange(lo, hi, device=rank_order.device))
+        torch.index_select(rank_order, 0, indices, out=positions[lo:hi])
+        del indices, clipped
+    return positions
+
+
 def _cpu_select_sparse_over_capacity(xyz, grid, rank, capacity, grid_resolution, seed):
     """Discover sparse occupied ranks before sorting selected XYZ.
 
@@ -635,13 +690,9 @@ def _cpu_select_sparse_over_capacity(xyz, grid, rank, capacity, grid_resolution,
         # Selected singleton runs already have the final grid ordering.
         return rank_order[first]
 
-    groups = torch.repeat_interleave(
-        torch.arange(capacity, device=xyz.device), lengths, output_size=total)
-    local_start = lengths.cumsum(0) - lengths
-    indices = torch.arange(total, device=xyz.device) + (first - local_start)[groups]
-    positions = rank_order[indices]
+    positions = _cpu_expand_selected_runs(rank_order, first, lengths, total)
     selected_ranks = rank[rank_order[first]]
-    del rank_order, indices, groups, local_start, first
+    del rank_order, first
     return _cpu_selected_grid_representatives(
         xyz, grid, rank, positions, lengths, selected_ranks, grid_resolution)
 

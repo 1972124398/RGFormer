@@ -1550,6 +1550,113 @@ class TestSampling(unittest.TestCase):
                                     x[actual.indices].view(torch.int32)))
         self.assertTrue(torch.equal(state, torch.get_rng_state()))
 
+    def test_cpu_sparse_run_expansion_block_boundaries(self):
+        # A stable permutation is not the sorted source index itself.
+        # Exercise long runs, adjacent runs, holes and the final run.
+        order = torch.randperm(83, generator=torch.Generator().manual_seed(27701))
+        for first, lengths in (
+                ([0, 4, 25, 29, 67, 82], [4, 17, 4, 29, 15, 1]),
+                ([0, 21, 50], [21, 29, 33]),
+                ([7], [69]),
+                ([3, 9, 12, 82], [1, 1, 2, 1])):
+            starts = torch.tensor(first)
+            counts = torch.tensor(lengths)
+            total = sum(lengths)
+            expected = torch.cat([order[a:a+b] for a, b in zip(first, lengths)])
+            for block in (1, 4, 7, 17, 64, total):
+                with self.subTest(first=first, block=block), \
+                     patch.object(data, "_CPU_SPARSE_RUN_EXPANSION_MIN_POINTS", 1), \
+                     patch.object(data, "_CPU_SPARSE_RUN_EXPANSION_BLOCK_POINTS", block), \
+                     patch.object(torch, "repeat_interleave",
+                                  wraps=torch.repeat_interleave) as expand:
+                    actual = data._cpu_expand_selected_runs(
+                        order, starts, counts, total)
+                    self.assertTrue(torch.equal(actual, expected))
+                    self.assertTrue(actual.is_contiguous())
+                    self.assertNotEqual(actual.data_ptr(), order.data_ptr())
+                    self.assertTrue(all(call.kwargs["output_size"] <= block
+                                        for call in expand.call_args_list))
+            for threshold in (total, total + 1):
+                with patch.object(data, "_CPU_SPARSE_RUN_EXPANSION_MIN_POINTS", threshold):
+                    self.assertTrue(torch.equal(expected,
+                        data._cpu_expand_selected_runs(order, starts, counts, total)))
+
+    def test_cpu_sparse_run_expansion_real_sampling(self):
+        # Real sparse rank path with complete selected runs, a wide rank,
+        # both near admission and full selected sorting, stable duplicates
+        # and source indices under a noncontiguous explicit mask.
+        res, cap, seed = 4096, 5, 27702
+        keys = torch.arange(-20, 20)[:, None] * torch.tensor([89, 83, 71])
+        centers = (keys.float() + .5) * 2 / res
+        rows = []
+        for i, center in enumerate(centers):
+            delta = torch.tensor([.125, -.125, 0.]) / res
+            far = center + torch.tensor([.75, .75, -.75]) / res
+            rows.extend([far] * (20 + i % 7) + [center+delta, center-delta, center-delta])
+        cloud = torch.stack(rows)
+        cloud = cloud[torch.randperm(len(cloud),
+                      generator=torch.Generator().manual_seed(27703))]
+        cloud = torch.cat((cloud, torch.full((1, 3), float("nan")))).T.contiguous().T
+        mask = torch.ones(len(cloud), dtype=torch.bool)
+        mask[-1] = False
+        ids = mask.nonzero().flatten()
+        rank = data._cpu_grid_rank(data._sampling_grid(cloud[ids], res))
+        self.assertGreater(int(rank.max()), 2**32)
+        ref = ids[self.reference(cloud[ids].numpy(), cap, res, seed)]
+        rng = torch.get_rng_state().clone()
+        with patch.object(data, "_CPU_GRID_RANK_MIN_POINTS", 1), \
+             patch.object(data, "_CPU_SPARSE_OCCUPANCY_MIN_POINTS", 1), \
+             patch.object(data, "_CPU_SPARSE_RUN_EXPANSION_BLOCK_POINTS", 7), \
+             patch.object(data, "_CPU_SELECTED_NEAR_BLOCK_POINTS", 11):
+            for near_threshold in (1, 10**9):
+                with self.subTest(near_threshold=near_threshold), \
+                     patch.object(data, "_CPU_SELECTED_NEAR_MIN_POINTS", near_threshold):
+                    with patch.object(data, "_CPU_SPARSE_RUN_EXPANSION_MIN_POINTS", 10**9):
+                        expected = data.spatial_sample(cloud, cap, res, seed, mask)
+                    with patch.object(data, "_CPU_SPARSE_RUN_EXPANSION_MIN_POINTS", 1), \
+                         patch.object(data, "_cpu_expand_selected_runs",
+                                      wraps=data._cpu_expand_selected_runs) as expand:
+                        actual = data.spatial_sample(cloud, cap, res, seed, mask)
+                    expand.assert_called_once()
+                    self.assertTrue(torch.equal(actual.indices, ref))
+                    self.assertTrue(torch.equal(actual.indices, expected.indices))
+                    self.assertTrue(torch.equal(actual.points.view(torch.int32),
+                                                expected.points.view(torch.int32)))
+                    self.assertTrue(torch.equal(actual.mask, expected.mask))
+        self.assertTrue(torch.equal(rng, torch.get_rng_state()))
+
+    def test_cpu_sparse_run_expansion_default_capacity(self):
+        # A legal finer grid and actual threshold, default 8192 capacity.
+        # 40,000 cells each with 40 records: the selected 327,680-record
+        # population requires multiple production expansion blocks.
+        res, cap = 4096, 8192
+        ids = torch.arange(40000)
+        keys = torch.stack((ids // 200 - 100,
+                            (ids % 200)*19 - 1900,
+                            (ids*43 % 4000) - 2000), dim=-1)
+        centers = (keys.float() + .5) * 2 / res
+        generator = torch.Generator().manual_seed(27704)
+        cloud = centers.repeat_interleave(40, dim=0)
+        cloud += (torch.rand(cloud.shape, generator=generator)-.5) / res
+        cloud[1::40] = cloud[::40]
+        cloud = cloud[torch.randperm(len(cloud), generator=generator)]
+        state = torch.get_rng_state().clone()
+        with patch.object(data, "_CPU_SPARSE_RUN_EXPANSION_MIN_POINTS", 10**9):
+            expected = data.spatial_sample(cloud, cap, res, 27705)
+        with patch.object(data, "_cpu_expand_selected_runs",
+                          wraps=data._cpu_expand_selected_runs) as expand:
+            actual = data.spatial_sample(cloud, cap, res, 27705)
+        expand.assert_called_once()
+        self.assertEqual(expand.call_args.args[3], cap*40)
+        self.assertGreaterEqual(cap*40, data._CPU_SPARSE_RUN_EXPANSION_MIN_POINTS)
+        self.assertTrue(torch.equal(actual.indices, expected.indices))
+        self.assertTrue(torch.equal(actual.points.view(torch.int32),
+                                    expected.points.view(torch.int32)))
+        self.assertTrue(torch.equal(actual.mask, expected.mask))
+        self.assertTrue(torch.equal(actual.points.view(torch.int32),
+                                    cloud[actual.indices].view(torch.int32)))
+        self.assertTrue(torch.equal(state, torch.get_rng_state()))
+
     def test_cpu_selected_near_candidates_complete_global_band(self):
         # The FP32 rounded minimum is the wrong point for this pair.
         # Keep both contenders and their repeated identities across

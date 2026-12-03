@@ -1,4 +1,31 @@
-# RGFormer 施工证据 · v4.1.276 / EC-276
+# RGFormer 施工证据 · v4.1.277 / EC-277
+
+## EC-277：大规模 CPU 稀疏已选网格的有界完整点段展开
+
+- 输入：v4.1.276 / `175230c8ba451ce2347220dabaa989bd8a21570e`，ZIP SHA256 `31d0a02cceeb243b52d1119a1dc87f890a0e4038a4d89d2b7f3b341ba78a145d`。
+- 输出：v4.1.277 / EC-277；下一次有效施工为 EC-278。
+- 生产文件：`rgformer/data.py`；功能回归：`tests/foundation_data.py`。
+
+### 生产问题与修复
+
+依据 DESIGN §2.3、§8.2，接续 EC-274–276，解决稀疏占用预选已成功但展开完整入选网格时同时分配全入选记录规模的 group bank、order-index bank、源索引 bank 及临时索引的问题。`rgformer/data.py` 新增 `_cpu_expand_selected_runs`，在入选记录不少于262144时由正长度 run 的 int64 前缀和构造非递减偏移，按65536条紧凑记录分块定位相交 run，相邻 run 或块内单 run 直接连续复制稳定 rank 排列，跨间隙时仅展开该块裁剪后的局部索引并直接写入最终紧凑源索引 bank；超长单 run 可以跨块，不截断、不重复、不漏记录。小工作集保留原向量化展开，全部入选单点、占用不足、过密入选及不可编码 rank 的原回退不变。保持完整候选网格总体、原 randperm、rank 内稳定源身份、全部重复记录、网格顺序、EC-275/276 近候选准入及竞争精化、随机补点、mask/padding 与 CUDA 路径。正式网络结构、容量、配置、训练公式、数据契约、依赖与权重 schema 不变。
+
+### 实际功能验证
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5，CUDA 不可用。新增3项专项全部通过（1.138s）；`python -m unittest -v tests.foundation_data` 实际56项全部通过（22.012s，0失败/错误/跳过，退出码0，OMP/MKL/OpenBLAS=2）。覆盖相邻/有间隙 run、块首尾位于同一或不同 run、超长 run、最后一条记录、启用阈值、独立稳定切片拼接参考、宽 int64 rank、显式 mask 隔离 NaN、非连续布局、重复/同距点源身份、近候选启用和关闭及全局 RNG 隔离。实际160万点、40000个占用网格、每格40条、resolution=4096、capacity=8192 的稀疏采样，327680条完整入选记录进入生产有界展开；与保留的原向量化展开分支比较 indices/points 位模式/mask 完全一致。该规模原 groups 与 indices 各为327680个 int64（各2.5 MiB），新路径不分配这两个全量工作 bank；有间隙块的 indices 最多65536条（0.5 MiB），另外有块内 arange/repeat_interleave 工作区及 O(入选网格数) 元数据。此为代码工作集量级，不是实测 RSS 或吞吐。
+
+真实默认容量人工 fixture：40000个网格键 `(i//200-100, (i%200)*19-1900, (i*43%4000)-2000)`；中心按原公式构造，40条/格，在格内加入固定随机偏移、每格重复第一条记录一次，然后固定种子打乱。输入 seed=27704，采样 seed=27705。旧向量化分支通过提高启用阈值保留并直接对照，不是另写替代采样器。新增测试写入时曾出现行延续符语法错误，已修正后运行；宿主无关 spreadsheet runtime warmup 警告未影响 unittest，工程不依赖该运行时。
+
+### 已知边界与集中验证
+
+本轮自主采用262144条入选记录启用阈值和65536条展开块，均为内部资源策略而非点数、网格或模型容量限制。原稳定 rank 排列、全部 grid/rank/XYZ、完整紧凑入选源索引、run 元数据、randperm 及后续代表点工作区仍存在；没有测量峰值 RSS 或耗时，分块定位及多次 gather 可能增加开销，不宣称整个采样器固定内存、总内存下降或全分布提速。目标 Windows/Python3.11/PyTorch/NumPy、FTZ、真实稀疏扫描的占用/偏斜分布、长 run、阈值上下、资源及多 worker 冷热缓存、数据等待与端到端 P5 集中待验。未重跑全量 test_core、真实整网 CLI/训练、CUDA/BF16、真实 TensorBoard、第三方 PLY 或真实数据 P5；EC-01 至 EC-276 全部原有效待验及历史证据保留。
+
+- `tests.foundation_data.TestSampling.test_cpu_sparse_run_expansion_block_boundaries`
+- `tests.foundation_data.TestSampling.test_cpu_sparse_run_expansion_real_sampling`
+- `tests.foundation_data.TestSampling.test_cpu_sparse_run_expansion_default_capacity`
+- `python -m unittest -v tests.foundation_data`
+
+目标设备重点核对跨块完整 run 拼接、长 run 与连续段直拷贝、稀疏宽 rank、随机及源身份、阈值边界、完整候选与原回退；按真实输入记录展开工作集、峰值 RSS、实际耗时、worker 供数及端到端耗时。不要求用户本轮分散验证。
 
 ## EC-276：大规模 CPU 已选网格近候选的唯一代表直出与竞争组隔离
 

@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.276 / EC-276。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-275 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.277 / EC-277。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-276 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
 
 ## P0 · 数据与基础接口
 
@@ -985,3 +985,14 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项实�
 - [x] 完整近候选准入后唯一代表按原 rank 直接回填；竞争组沿原稳定排序、精化和有界路径，保留全部原回退及随机源身份。
 - [x] 新增2项实际功能回归，既有默认容量回归更新工作量断言；数据模块53项全部通过；150万点真实新旧源码输出位级一致，排序记录8451→518，短计时未证明整体加速。
 - [ ] 目标 Windows/Python3.11/PyTorch/NumPy、FTZ、实际候选比例、映射成本、worker资源及端到端 P5 统一待验；原有效待验保留。
+
+## EC-277 · 大规模 CPU 稀疏已选网格的有界完整点段展开
+
+- [x] 生产稀疏完整入选 run 的有界展开；保持稳定源身份、完整选中网格、原随机和后续代表点计算。
+- [x] 新增3项实际功能专项及数据模块56项全部通过；160万点默认容量稀疏扫描新旧展开输出位级一致。
+- [ ] 目标 Windows/Python3.11/PyTorch/NumPy、真实稀疏分布、展开成本与 RSS、多 worker 和 P5 统一待验；原有效待验保留。
+
+- `tests.foundation_data.TestSampling.test_cpu_sparse_run_expansion_block_boundaries`
+- `tests.foundation_data.TestSampling.test_cpu_sparse_run_expansion_real_sampling`
+- `tests.foundation_data.TestSampling.test_cpu_sparse_run_expansion_default_capacity`
+- `python -m unittest -v tests.foundation_data`

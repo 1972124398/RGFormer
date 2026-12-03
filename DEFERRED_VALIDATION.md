@@ -1,10 +1,10 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.276 / EC-276。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.277 / EC-277。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-输入 v4.1.243 曾完整执行 CPU `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；历史证据见 FINAL_PACKAGE_CHECK.txt。本版只实际执行直接相关回归，不将输入基线全量证据视为 v4.1.276 重跑。目标设备、真实数据、资源及下方待验要求不据此取消。
+输入 v4.1.243 曾完整执行 CPU `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；历史证据见 FINAL_PACKAGE_CHECK.txt。本版只实际执行直接相关回归，不将输入基线全量证据视为 v4.1.277 重跑。目标设备、真实数据、资源及下方待验要求不据此取消。
 
 最近一次生产整改 EC-276 为大规模 CPU 已选网格近候选的唯一代表直出与竞争组隔离。直接相关 CPU 53 项回归全部通过；目标设备、真实数据及未重跑全量回归均保持待验。
 
@@ -2266,3 +2266,18 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu（CUDA 不可用），Geometry EMA �
 - `python -m unittest -v tests.foundation_data`
 
 目标设备重点核对完整准入证明后唯一/竞争槽位映射、宽 rank、原源顺序及重复身份、FP32 近距反序、正负零与次正规、原有界路径及低唯一比例/过密回退；以真实分布记录选择成本、排序规模、RSS、worker 供数和端到端耗时。不要求用户本轮分散验证。
+
+## EC-277 · 大规模 CPU 稀疏已选网格的有界完整点段展开
+
+依据 DESIGN §2.3、§8.2，接续 EC-274–276，解决稀疏占用预选已成功但展开完整入选网格时同时分配全入选记录规模的 group bank、order-index bank、源索引 bank 及临时索引的问题。`rgformer/data.py` 新增 `_cpu_expand_selected_runs`，在入选记录不少于262144时由正长度 run 的 int64 前缀和构造非递减偏移，按65536条紧凑记录分块定位相交 run，相邻 run 或块内单 run 直接连续复制稳定 rank 排列，跨间隙时仅展开该块裁剪后的局部索引并直接写入最终紧凑源索引 bank；超长单 run 可以跨块，不截断、不重复、不漏记录。小工作集保留原向量化展开，全部入选单点、占用不足、过密入选及不可编码 rank 的原回退不变。保持完整候选网格总体、原 randperm、rank 内稳定源身份、全部重复记录、网格顺序、EC-275/276 近候选准入及竞争精化、随机补点、mask/padding 与 CUDA 路径。正式网络结构、容量、配置、训练公式、数据契约、依赖与权重 schema 不变。
+
+本轮自主采用262144条入选记录启用阈值和65536条展开块，均为内部资源策略而非点数、网格或模型容量限制。原稳定 rank 排列、全部 grid/rank/XYZ、完整紧凑入选源索引、run 元数据、randperm 及后续代表点工作区仍存在；没有测量峰值 RSS 或耗时，分块定位及多次 gather 可能增加开销，不宣称整个采样器固定内存、总内存下降或全分布提速。目标 Windows/Python3.11/PyTorch/NumPy、FTZ、真实稀疏扫描的占用/偏斜分布、长 run、阈值上下、资源及多 worker 冷热缓存、数据等待与端到端 P5 集中待验。未重跑全量 test_core、真实整网 CLI/训练、CUDA/BF16、真实 TensorBoard、第三方 PLY 或真实数据 P5；EC-01 至 EC-276 全部原有效待验及历史证据保留。
+
+集中验证入口：
+
+- `tests.foundation_data.TestSampling.test_cpu_sparse_run_expansion_block_boundaries`
+- `tests.foundation_data.TestSampling.test_cpu_sparse_run_expansion_real_sampling`
+- `tests.foundation_data.TestSampling.test_cpu_sparse_run_expansion_default_capacity`
+- `python -m unittest -v tests.foundation_data`
+
+目标设备重点核对跨块完整 run 拼接、长 run 与连续段直拷贝、稀疏宽 rank、随机及源身份、阈值边界、完整候选与原回退；按真实输入记录展开工作集、峰值 RSS、实际耗时、worker 供数及端到端耗时。不要求用户本轮分散验证。
