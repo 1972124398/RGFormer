@@ -456,13 +456,30 @@ def _cpu_selected_near_candidates(xyz, grid, rank, positions, selected_ranks,
     may the original representative kernel resolve source-order ties.
     """
     total = positions.numel()
+    block = _CPU_SELECTED_NEAR_BLOCK_POINTS
+
+    def source_blocks():
+        for lo in range(0, total, block):
+            yield positions[lo:min(lo + block, total)]
+
+    return _cpu_selected_near_from_blocks(
+        xyz, grid, rank, source_blocks, total, selected_ranks, grid_resolution)
+
+
+def _cpu_selected_near_from_blocks(xyz, grid, rank, source_blocks, total,
+                                   selected_ranks, grid_resolution):
+    """Apply the same complete-run admission to a replayable source stream.
+
+    Each traversal must yield exactly the same selected records in stable
+    within-rank source order. The producer can be a compact index bank or
+    a bounded scan over dense occupancy. Only admitted indices survive the
+    second traversal, unless the admission budget requests a full sort.
+    """
     count = selected_ranks.numel()
     # A dense admission set would pay twice for little sorting reduction.
     budget = total // 4
     if total < _CPU_SELECTED_NEAR_MIN_POINTS or count > budget:
         return None
-    block = _CPU_SELECTED_NEAR_BLOCK_POINTS
-
     # Dense occupied-grid draws (the default normalized scan) can resolve
     # a key in O(1) with the same bounded observed-box policy as occupancy.
     # Sparse wide ranks need no dense table: search exact sorted int64 keys.
@@ -475,8 +492,7 @@ def _cpu_selected_near_candidates(xyz, grid, rank, positions, selected_ranks,
         lookup = torch.empty(span, dtype=torch.long, device=xyz.device)
         lookup[selected_ranks - first_rank] = torch.arange(count, device=xyz.device)
 
-    def values(lo, hi):
-        source = positions[lo:hi]
+    def values(source):
         keys = rank[source]
         group = (lookup[keys - first_rank] if lookup is not None else
                  torch.searchsorted(selected_ranks, keys))
@@ -485,8 +501,8 @@ def _cpu_selected_near_candidates(xyz, grid, rank, positions, selected_ranks,
         return source, group, distance
 
     minima = xyz.new_full((count,), float("inf"))
-    for lo in range(0, total, block):
-        _, group, distance = values(lo, min(lo + block, total))
+    for source in source_blocks():
+        _, group, distance = values(source)
         if not bool(torch.isfinite(distance).all()):
             raise DataError("non-finite distance to sampling grid center")
         minima.scatter_reduce_(0, group, distance, reduce="amin", include_self=True)
@@ -495,8 +511,8 @@ def _cpu_selected_near_candidates(xyz, grid, rank, positions, selected_ranks,
     admitted = []
     lengths = torch.zeros(count, dtype=torch.long, device=xyz.device)
     used = 0
-    for lo in range(0, total, block):
-        source, group, distance = values(lo, min(lo + block, total))
+    for source in source_blocks():
+        source, group, distance = values(source)
         near = distance <= cutoff[group]
         kept = source[near]
         used += kept.numel()
@@ -697,6 +713,41 @@ def _cpu_select_sparse_over_capacity(xyz, grid, rank, capacity, grid_resolution,
         xyz, grid, rank, positions, lengths, selected_ranks, grid_resolution)
 
 
+# Large dense-occupancy draws need not create an N-record selection mask
+# or a complete selected-source index bank before near-candidate admission.
+_CPU_DENSE_SELECTED_SCAN_MIN_POINTS = 262144
+
+
+def _cpu_dense_selected_blocks(rank_np, keep):
+    """Replay the selected source population, in original source order.
+
+    The dense occupancy table is bounded by the caller. Slice before
+    looking up membership so mask, nonzero and index scratch all scale
+    with a scan block, not with the number of input or selected records.
+    Empty blocks are skipped; duplicates are independent source records.
+    """
+    block = _CPU_SELECTED_NEAR_BLOCK_POINTS
+    for lo in range(0, len(rank_np), block):
+        hi = min(lo + block, len(rank_np))
+        local = np.flatnonzero(keep[rank_np[lo:hi]]).astype(np.int64, copy=False)
+        if local.size:
+            local += lo
+            yield torch.from_numpy(local)
+
+
+def _cpu_materialize_selected_blocks(source_blocks, total):
+    """Make the complete source bank only when a full selected sort needs it."""
+    positions = torch.empty(total, dtype=torch.long, device="cpu")
+    used = 0
+    for source in source_blocks():
+        end = used + source.numel()
+        positions[used:end].copy_(source)
+        used = end
+    if used != total:
+        raise RuntimeError("selected source count changed during occupancy replay")
+    return positions
+
+
 def _cpu_select_over_capacity(xyz, grid, rank, capacity, grid_resolution, seed):
     """Select occupied ranks before XYZ sorting; return source-local rows.
 
@@ -737,11 +788,35 @@ def _cpu_select_over_capacity(xyz, grid, rank, capacity, grid_resolution, seed):
         return None
     keep = np.zeros(len(counts), dtype=np.bool_)
     keep[selected] = True
-    # flatnonzero preserves the source order of the already filtered xyz.
-    positions = torch.from_numpy(np.flatnonzero(keep[rank_np]))
-    return _cpu_selected_grid_representatives(
-        xyz, grid, rank, positions, torch.from_numpy(lengths),
-        torch.from_numpy(selected), grid_resolution)
+    lengths = torch.from_numpy(lengths)
+    selected_ranks = torch.from_numpy(selected)
+    if n < _CPU_DENSE_SELECTED_SCAN_MIN_POINTS:
+        # Small scans retain the original vectorized discovery.
+        positions = torch.from_numpy(np.flatnonzero(keep[rank_np]))
+        return _cpu_selected_grid_representatives(
+            xyz, grid, rank, positions, lengths, selected_ranks, grid_resolution)
+
+    def source_blocks():
+        return _cpu_dense_selected_blocks(rank_np, keep)
+
+    if total != capacity:
+        # Prove the near set using the entire selected population, without
+        # materializing it. Admission is all-or-nothing; on rejection the
+        # replay below recovers every original selected record.
+        near = _cpu_selected_near_from_blocks(
+            xyz, grid, rank, source_blocks, total, selected_ranks, grid_resolution)
+        if near is not None:
+            candidates, counts = near
+            return _cpu_finish_near_candidates(
+                xyz, grid, rank, candidates, counts, selected_ranks, grid_resolution)
+
+    positions = _cpu_materialize_selected_blocks(source_blocks, total)
+    if total == capacity:
+        # Preserve the old all-selected-singletons shortcut (no distances).
+        return positions[torch.argsort(rank[positions], stable=True)]
+    # Admission was already considered; do not repeat its two scans.
+    return _cpu_sort_selected_representatives(
+        xyz, grid, rank, positions, lengths, grid_resolution)
 
 
 # Grid preparation for large CPU scans. The final signed-int64 grid is

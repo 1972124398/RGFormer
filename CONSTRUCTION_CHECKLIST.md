@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.277 / EC-277。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-276 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.278 / EC-278。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-277 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
 
 ## P0 · 数据与基础接口
 
@@ -995,4 +995,16 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项实�
 - `tests.foundation_data.TestSampling.test_cpu_sparse_run_expansion_block_boundaries`
 - `tests.foundation_data.TestSampling.test_cpu_sparse_run_expansion_real_sampling`
 - `tests.foundation_data.TestSampling.test_cpu_sparse_run_expansion_default_capacity`
+- `python -m unittest -v tests.foundation_data`
+
+## EC-278 · 大规模 CPU 密集占用网格的流式完整源记录准入
+
+- [x] 生产密集占用选中源记录分块重放、完整有限距离与原全局准入、近候选成功不生成完整源 bank、过密和门槛完整回退；保持源身份、原抽签、竞争精化及 CUDA 路径。
+- [x] 新增4项实际功能测试与数据模块60项全部通过；120万点、默认容量8192人工扫描的源索引、点位模式和 mask 与保留原入口完全一致。
+- [ ] 目标 Windows/Python3.11/PyTorch/NumPy、真实占用分布、重复扫描成本、RSS、worker 供数及 P5 统一待验；原有效待验保留。
+
+- `tests.foundation_data.TestSampling.test_cpu_dense_selected_source_block_replay`
+- `tests.foundation_data.TestSampling.test_cpu_dense_streamed_admission_and_full_sort_fallback`
+- `tests.foundation_data.TestSampling.test_cpu_dense_streamed_admission_late_nonfinite`
+- `tests.foundation_data.TestSampling.test_cpu_dense_streamed_admission_default_capacity`
 - `python -m unittest -v tests.foundation_data`

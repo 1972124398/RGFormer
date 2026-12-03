@@ -1913,6 +1913,163 @@ class TestSampling(unittest.TestCase):
         self.assertTrue(torch.equal(actual.mask, expected.mask))
         self.assertTrue(torch.equal(before, torch.get_rng_state()))
 
+    def test_cpu_dense_selected_source_block_replay(self):
+        # Sparse hits within a dense lookup table, including empty source
+        # blocks, adjacent hits, the final record, and a noncontiguous rank
+        # view. The stream must be re-iterable, exact and bounded.
+        rank = np.array([2, 4, 4, 0, 0, 0, 0, 0, 0, 0, 4, 4,
+                         2, 3, 3, 2, 4, 0, 4], dtype=np.int64)
+        backing = np.zeros((len(rank), 2), dtype=np.int64)
+        backing[:, 0] = rank
+        keep = np.array([False, False, True, False, True])
+        expected = torch.from_numpy(np.flatnonzero(keep[rank]))
+        with patch.object(data, "_CPU_SELECTED_NEAR_BLOCK_POINTS", 3):
+            def blocks():
+                return data._cpu_dense_selected_blocks(backing[:, 0], keep)
+            for _ in range(2):
+                pieces = list(blocks())
+                self.assertTrue(all(0 < len(piece) <= 3 for piece in pieces))
+                self.assertTrue(torch.equal(torch.cat(pieces), expected))
+            actual = data._cpu_materialize_selected_blocks(blocks, len(expected))
+        self.assertTrue(torch.equal(actual, expected))
+        self.assertEqual(actual.dtype, torch.long)
+        self.assertTrue(torch.equal(torch.from_numpy(backing[:, 0]), torch.from_numpy(rank)))
+
+    def test_cpu_dense_streamed_admission_and_full_sort_fallback(self):
+        # Selected rows occur throughout the scan. Include a rounded
+        # FP32 distance reversal, actual ties, repeated identities and
+        # an invalid masked source row. Use the pre-EC-278 selector as
+        # a direct production reference by disabling the new route.
+        res = 32
+        keys = torch.arange(12)[:, None] * torch.tensor([1, 0, 0])
+        centers = (keys.float() + .5) * 2 / res
+        pair = torch.tensor([[.026985999196767807, .015474237501621246,
+                              .03189665824174881],
+                             [.026986001059412956, .015474236570298672,
+                              .03189665824174881]])
+        rows = []
+        for i, center in enumerate(centers):
+            far = center + torch.tensor([.75, -.75, .75]) / res
+            if i == 0:
+                candidates = list(pair) + [pair[0]]
+            elif i % 3 == 0:
+                left = center + torch.tensor([-.125, .125, 0.]) / res
+                right = center + torch.tensor([.125, -.125, 0.]) / res
+                candidates = [right, left, left.clone()]
+            else:
+                candidates = [center]
+            rows.extend([far] * 24 + candidates)
+        cloud = torch.stack(rows)
+        cloud = cloud[torch.randperm(len(cloud), generator=torch.Generator().manual_seed(27801))]
+        cloud = torch.cat((cloud[:17], torch.full((1, 3), float("nan")), cloud[17:]))
+        cloud = cloud.T.contiguous().T
+        mask = torch.ones(len(cloud), dtype=torch.bool)
+        mask[17] = False
+        valid = mask.nonzero().flatten()
+        cap = 4
+        # Choose a deterministic local seed that actually selects the
+        # reversal cell, so the stream is tested against its true winner.
+        seed = next(i for i in range(100) if 0 in torch.randperm(
+            len(keys), generator=torch.Generator().manual_seed(i))[:cap])
+        before = torch.get_rng_state().clone()
+        with patch.object(data, "_CPU_GRID_RANK_MIN_POINTS", 1), \
+             patch.object(data, "_CPU_SELECTED_NEAR_MIN_POINTS", 1), \
+             patch.object(data, "_CPU_SELECTED_NEAR_BLOCK_POINTS", 11):
+            with patch.object(data, "_CPU_DENSE_SELECTED_SCAN_MIN_POINTS", 10**9):
+                expected = data.spatial_sample(cloud, cap, res, seed, mask)
+            with patch.object(data, "_CPU_DENSE_SELECTED_SCAN_MIN_POINTS", 1), \
+                 patch.object(data, "_cpu_materialize_selected_blocks",
+                              side_effect=AssertionError("unexpected full bank")):
+                actual = data.spatial_sample(cloud, cap, res, seed, mask)
+            ref = valid[self.reference(cloud[valid].numpy(), cap, res, seed)]
+            self.assertTrue(torch.equal(actual.indices, ref))
+            self.assertTrue(torch.equal(actual.indices, expected.indices))
+            self.assertTrue(torch.equal(actual.points.view(torch.int32),
+                                        expected.points.view(torch.int32)))
+            self.assertTrue(torch.equal(actual.mask, expected.mask))
+
+            # Every duplicate is admitted: reject the budget and replay
+            # the original full selected population, not a truncated prefix.
+            dense = centers.repeat_interleave(27, dim=0)
+            dense = dense[torch.randperm(len(dense), generator=torch.Generator().manual_seed(27802))]
+            with patch.object(data, "_CPU_DENSE_SELECTED_SCAN_MIN_POINTS", 10**9):
+                expected = data.spatial_sample(dense, cap, res, seed)
+            with patch.object(data, "_CPU_DENSE_SELECTED_SCAN_MIN_POINTS", 1), \
+                 patch.object(data, "_cpu_materialize_selected_blocks",
+                              wraps=data._cpu_materialize_selected_blocks) as full, \
+                 patch.object(data, "_stable_ranked_point_order",
+                              wraps=data._stable_ranked_point_order) as sorter:
+                actual = data.spatial_sample(dense, cap, res, seed)
+            full.assert_called_once()
+            sorter.assert_called_once()
+            self.assertEqual(full.call_args.args[1], 27 * cap)
+            self.assertEqual(len(sorter.call_args.args[0]), 27 * cap)
+            self.assertTrue(torch.equal(actual.indices, expected.indices))
+            self.assertTrue(torch.equal(actual.points.view(torch.int32),
+                                        expected.points.view(torch.int32)))
+            self.assertTrue(torch.equal(actual.mask, expected.mask))
+
+            # Selected singleton runs bypass distance work, and admission
+            # below its threshold also uses the same full-bank fallback.
+            for points, threshold in ((centers, 1), (dense, 10**9)):
+                with patch.object(data, "_CPU_SELECTED_NEAR_MIN_POINTS", threshold), \
+                     patch.object(data, "_CPU_DENSE_SELECTED_SCAN_MIN_POINTS", 10**9):
+                    expected = data.spatial_sample(points, cap, res, seed)
+                with patch.object(data, "_CPU_SELECTED_NEAR_MIN_POINTS", threshold), \
+                     patch.object(data, "_CPU_DENSE_SELECTED_SCAN_MIN_POINTS", 1):
+                    actual = data.spatial_sample(points, cap, res, seed)
+                self.assertTrue(torch.equal(actual.indices, expected.indices))
+                self.assertTrue(torch.equal(actual.points.view(torch.int32),
+                                            expected.points.view(torch.int32)))
+                self.assertTrue(torch.equal(actual.mask, expected.mask))
+        self.assertTrue(torch.equal(torch.get_rng_state(), before))
+
+    def test_cpu_dense_streamed_admission_late_nonfinite(self):
+        # Internal inconsistent grid injection (not a valid public grid):
+        # a later selected record overflows the distance, while a large
+        # non-selected record must never participate. The first traversal
+        # must finish finite checking before admitting any winner.
+        xyz = torch.zeros((32, 3))
+        xyz[3, 0] = torch.finfo(torch.float32).max
+        rank = torch.zeros(len(xyz), dtype=torch.long)
+        rank[3] = 1
+        grid = torch.zeros_like(xyz, dtype=torch.long)
+        keep = np.array([True, False])
+        ranks = torch.tensor([0])
+        with patch.object(data, "_CPU_SELECTED_NEAR_MIN_POINTS", 1), \
+             patch.object(data, "_CPU_SELECTED_NEAR_BLOCK_POINTS", 5):
+            def blocks():
+                return data._cpu_dense_selected_blocks(rank.numpy(), keep)
+            # All selected points are duplicates, so the budget rejects.
+            self.assertIsNone(data._cpu_selected_near_from_blocks(
+                xyz, grid, rank, blocks, 31, ranks, 32))
+            xyz[-1, 0] = torch.finfo(torch.float32).max
+            with self.assertRaisesRegex(data.DataError, "non-finite distance"):
+                data._cpu_selected_near_from_blocks(
+                    xyz, grid, rank, blocks, 31, ranks, 32)
+
+    def test_cpu_dense_streamed_admission_default_capacity(self):
+        # Real default capacity/resolution, dense occupancy and a
+        # multi-block selected population well above the admission gate.
+        cloud = (torch.rand((1200000, 3), generator=torch.Generator().manual_seed(27803))
+                 - .5) * 1.8
+        cloud[1::31] = cloud[::31][:len(cloud[1::31])]
+        before = torch.get_rng_state().clone()
+        with patch.object(data, "_CPU_DENSE_SELECTED_SCAN_MIN_POINTS", 10**9):
+            expected = data.spatial_sample(cloud, 8192, 32, 27804)
+        with patch.object(data, "_cpu_materialize_selected_blocks",
+                          side_effect=AssertionError("unexpected full selected bank")), \
+             patch.object(data, "_cpu_selected_near_from_blocks",
+                          wraps=data._cpu_selected_near_from_blocks) as near:
+            actual = data.spatial_sample(cloud, 8192, 32, 27804)
+        near.assert_called_once()
+        self.assertGreaterEqual(near.call_args.args[4], data._CPU_SELECTED_NEAR_MIN_POINTS)
+        self.assertTrue(torch.equal(actual.indices, expected.indices))
+        self.assertTrue(torch.equal(actual.points.view(torch.int32),
+                                    expected.points.view(torch.int32)))
+        self.assertTrue(torch.equal(actual.mask, expected.mask))
+        self.assertTrue(torch.equal(torch.get_rng_state(), before))
+
     def test_near_grid_center_distance_ordering(self):
         # Ordinary coordinates, default grid resolution. Test both false
         # ties and actual reversal of unequal rounded squared distances.

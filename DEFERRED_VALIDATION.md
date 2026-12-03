@@ -1,10 +1,10 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.277 / EC-277。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.278 / EC-278。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-输入 v4.1.243 曾完整执行 CPU `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；历史证据见 FINAL_PACKAGE_CHECK.txt。本版只实际执行直接相关回归，不将输入基线全量证据视为 v4.1.277 重跑。目标设备、真实数据、资源及下方待验要求不据此取消。
+输入 v4.1.243 曾完整执行 CPU `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；历史证据见 FINAL_PACKAGE_CHECK.txt。本版只实际执行直接相关回归，不将输入基线全量证据视为 v4.1.278 重跑。目标设备、真实数据、资源及下方待验要求不据此取消。
 
 最近一次生产整改 EC-276 为大规模 CPU 已选网格近候选的唯一代表直出与竞争组隔离。直接相关 CPU 53 项回归全部通过；目标设备、真实数据及未重跑全量回归均保持待验。
 
@@ -2281,3 +2281,19 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu（CUDA 不可用），Geometry EMA �
 - `python -m unittest -v tests.foundation_data`
 
 目标设备重点核对跨块完整 run 拼接、长 run 与连续段直拷贝、稀疏宽 rank、随机及源身份、阈值边界、完整候选与原回退；按真实输入记录展开工作集、峰值 RSS、实际耗时、worker 供数及端到端耗时。不要求用户本轮分散验证。
+
+## EC-278 · 大规模 CPU 密集占用网格的流式完整源记录准入
+
+依据 DESIGN §2.3、§8.2，接续 EC-275–277，解决密集占用预选在近候选压缩前仍由 `np.flatnonzero(keep[rank_np])` 生成整幅扫描的布尔掩码及全部入选源索引 bank 的问题。`rgformer/data.py` 将既有完整最小距离/近候选准入拆为可重放源块驱动的共享实现 `_cpu_selected_near_from_blocks`；原紧凑 bank 入口仍使用同一实现。密集占用路径在有效输入达到262144条时，按65536条原源记录分块查表、发现入选索引并保留源顺序，第一遍检查每个入选点的有限距离及全局每格最小值，第二遍按原保守 FP32 准入带收集全部近候选，包含所有重复身份；预算成功时只保留近候选并沿用 EC-276 的唯一代表与竞争组精化，不建立完整入选源 bank。准入过密、未达到原准入门槛或全部选中单点时按需重放生成完整源 bank，不截断记录、不重复准入，不改变单点快捷路径。保留原网格抽签 randperm、容量、rank/XYZ/source 稳定顺序、FP32 补偿精化、mask/padding、占用不足或过密的全排序回退、EC-277 稀疏段展开及 CUDA 路径。正式网络结构、配置、训练公式、数据契约、依赖与权重 schema 不变。
+
+本轮自主选用262144条有效输入的启用阈值，复用65536条原源扫描块；均为内部资源策略，不是模型或输入容量限制。准入成功会重复遍历 rank 和查询密集占用表；准入拒绝最多再扫描一次以重建完整源 bank，对低入选比例、近候选密集分布可能增加开销。原 XYZ/grid/rank、密集计数/占用及查找表、randperm、准入候选列表及后续竞争精化工作区仍存在；不宣称整个采样器固定内存、峰值 RSS 下降或普遍加速。目标 Windows/Python3.11/PyTorch/NumPy、FTZ、真实输入占用与密度分布、多 worker 冷热缓存、峰值 RSS、数据等待、默认容量及 P5 统一待验。未重跑全量 test_core、真实整网 CLI/训练、CUDA/BF16、真实 TensorBoard、第三方 PLY 或真实数据 P5；EC-01 至 EC-277 全部原有效待验及历史证据保留。
+
+集中验证入口：
+
+- `tests.foundation_data.TestSampling.test_cpu_dense_selected_source_block_replay`
+- `tests.foundation_data.TestSampling.test_cpu_dense_streamed_admission_and_full_sort_fallback`
+- `tests.foundation_data.TestSampling.test_cpu_dense_streamed_admission_late_nonfinite`
+- `tests.foundation_data.TestSampling.test_cpu_dense_streamed_admission_default_capacity`
+- `python -m unittest -v tests.foundation_data`
+
+目标设备重点核对分块源身份、完整准入与过密回退、近距反序、重复记录、原随机序列、阈值边界，按真实输入记录重复扫描成本、峰值 RSS、实际耗时、worker 供数及端到端 P5。无需本轮分散验证。
