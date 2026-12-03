@@ -10,10 +10,82 @@ from __future__ import annotations
 import torch
 from torch import nn
 
-from ._softmax_contraction import (attach_geometry_cross_pool_feature_vjp,
-                                   joint_softmax_contraction_sum)
-from .components import (MLP, fp32, fp32_complementary_gate_fusion,
-                         fp32_gate_affine, fp32_softmax, masked_mean, zero_invalid)
+from ._softmax_contraction import (
+    attach_geometry_cross_pool_feature_vjp, joint_cross_pool_fusion_feature_vjp,
+    joint_softmax_contraction_sum,
+)
+from .components import (
+    MLP, _complementary_gate_logit_vjp, _gate_affine_broadcast_vjp, fp32,
+    fp32_complementary_gate_fusion, fp32_gate_affine, fp32_softmax,
+    learned_gate_sigmoid, masked_mean, zero_invalid,
+)
+
+
+class _GeometryEMAFusedFeatureVJP(torch.autograd.Function):
+    """Reverse the complete private Geometry EMA gate at one feature boundary.
+
+    Only this composite backward reaches the source features and learned
+    gate scalars. The original fused primal, its analytic forward direction,
+    both pooled softmaxes and the stored affine/sigmoid are left untouched.
+    Prevent the *intermediate* pool VJP and complementary direct VJP from
+    being separately rounded before they meet at A and B. Reuse the
+    affine's existing stable batch/token parameter reductions verbatim.
+    """
+
+    @staticmethod
+    def forward(ctx, fused, a, z, pa, pb, score, logits, scale, bias, valid):
+        ctx.save_for_backward(a, z, pa, pb, score, logits, scale, valid)
+        ctx.scale_shape = scale.shape
+        ctx.bias_shape = bias.shape
+        ctx.set_materialize_grads(False)
+        return fused
+
+    @staticmethod
+    def backward(ctx, g):
+        if g is None:
+            return (None,) * 10
+        a, z, pa, pb, score, logits, scale, valid = ctx.saved_tensors
+        with fp32(g):
+            dl = _complementary_gate_logit_vjp(logits, a, z, g, valid)
+            da = dz = dscale = dbias = None
+            if ctx.needs_input_grad[1] or ctx.needs_input_grad[2]:
+                ds = dl * scale
+                gate = learned_gate_sigmoid(logits)
+                upstream = g.transpose(-2, -1)
+                if ctx.needs_input_grad[1]:
+                    da = joint_cross_pool_fusion_feature_vjp(
+                        pa, pb, z.transpose(-2, -1), ds, upstream,
+                        (1. - gate).unsqueeze(-2), valid).transpose(-2, -1)
+                if ctx.needs_input_grad[2]:
+                    dz = joint_cross_pool_fusion_feature_vjp(
+                        pb, pa, a.transpose(-2, -1), ds, upstream,
+                        gate.unsqueeze(-2), valid).transpose(-2, -1)
+            # These are the same stored-operand parameter contractions as
+            # _GateAffineVJP. score and logits retain their real live
+            # feature graphs for mixed higher-order differentiation.
+            if ctx.needs_input_grad[7]:
+                native = (dl * score).sum_to_size(ctx.scale_shape)
+                dscale = _gate_affine_broadcast_vjp(
+                    native, dl, score, ctx.scale_shape, valid)
+            if ctx.needs_input_grad[8]:
+                native = dl.sum_to_size(ctx.bias_shape)
+                dbias = _gate_affine_broadcast_vjp(
+                    native, dl, None, ctx.bias_shape, valid)
+        # No gradient is sent through fused: that would reintroduce the
+        # two independent feature paths and duplicate gate parameter VJPs.
+        return None, da, dz, None, None, None, None, dscale, dbias, None
+
+
+def _attach_geometry_ema_fused_feature_vjp(fused, a, z, pa, pb,
+                                           score, logits, scale, bias, valid):
+    ad = torch.autograd.forward_ad
+    primal, tangent = ad.unpack_dual(fused)
+    args = tuple(ad.unpack_dual(x).primal for x in (
+        a, z, pa, pb, score, logits, scale, bias))
+    if torch.is_grad_enabled() and (args[0].requires_grad or args[1].requires_grad):
+        primal = _GeometryEMAFusedFeatureVJP.apply(
+            primal, *args, torch.broadcast_to(valid, logits.shape))
+    return ad.make_dual(primal, tangent) if tangent is not None else primal
 
 
 class GeometryEMA(nn.Module):
@@ -74,32 +146,25 @@ class GeometryEMA(nn.Module):
             z_logits = masked_mean(z, mask)
             a_pool = fp32_softmax(a_logits, dim=-1)
             z_pool = fp32_softmax(z_logits, dim=-1)
-            # Pool probabilities are shared across all real tokens of a
-            # group. Treat channels as the item axis and tokens as the
-            # feature axis, so the shared reduction also computes the
-            # probability VJP across tokens without expanding probabilities
-            # to [B,G,M,C/G]. Recover selected sums of the two original
-            # cross-branch dots before the learned gate affine sees them.
+            # The original stored score and its live analytic JVP remain.
             score = joint_softmax_contraction_sum(
                 a_logits, a_pool, z.transpose(-2, -1),
                 z_logits, z_pool, a.transpose(-2, -1),
                 valid=mask[:, None, :])
-            # The two probabilities are private to these contractions.
-            # Reverse both private pools directly to their actual masked
-            # features: keep the mean divisor and opposite direct term
-            # in the selected joint recovery, with the primal/JVP intact.
             score = attach_geometry_cross_pool_feature_vjp(
                 score, a_pool, z.transpose(-2, -1),
                 z_pool, a.transpose(-2, -1),
                 valid=mask[:, None, :])
-            # The affine also recovers exceptional per-group parameter
-            # contractions across the actual batch and token axes.
-            logits = fp32_gate_affine(score, self.gate_scale.float()[None, :, None],
-                                      self.gate_bias.float()[None, :, None],
+            scale = self.gate_scale.float()[None, :, None]
+            bias = self.gate_bias.float()[None, :, None]
+            logits = fp32_gate_affine(score, scale, bias,
                                       valid=mask[:, None, :])
-            # Keep the stored sigmoid/complement and direct branch
-            # derivatives. Recover the joint local gate JVP and logit
-            # VJP before the intermediate contraction loses range.
             fused = fp32_complementary_gate_fusion(
                 logits, a, z, valid=mask[:, None, :])
+            # EC-247 owns all feature/parameter reverse paths at this
+            # point; keep live original producers for normal high-order
+            # gradients and simply replace the complete local VJP.
+            fused = _attach_geometry_ema_fused_feature_vjp(
+                fused, a, z, a_pool, z_pool, score, logits, scale, bias,
+                mask[:, None, :])
         return zero_invalid(self.out(fused.transpose(1, 2).reshape(b, m, c)), mask)

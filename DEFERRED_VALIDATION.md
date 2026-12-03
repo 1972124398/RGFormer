@@ -1,12 +1,12 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.246 / EC-246。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.247 / EC-247。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-输入 v4.1.243 曾完整执行 CPU `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；历史证据见 FINAL_PACKAGE_CHECK.txt。本版只实际执行直接相关回归，不将输入基线全量证据视为 v4.1.246 重跑。目标设备、真实数据、资源及下方待验要求不据此取消。
+输入 v4.1.243 曾完整执行 CPU `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；历史证据见 FINAL_PACKAGE_CHECK.txt。本版只实际执行直接相关回归，不将输入基线全量证据视为 v4.1.247 重跑。目标设备、真实数据、资源及下方待验要求不据此取消。
 
-最近一次生产整改 EC-246 新增 Geometry EMA 交叉池化 masked mean 与直接消息反向联合恢复专项，未新增目标验收结论。先核对 FINAL_PACKAGE_CHECK.txt 的最新基线实测与 CONSTRUCTION_REPORT.md 的历轮 CPU 回归证据；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
+最近一次生产整改 EC-247 新增 Geometry EMA 交叉池化与互补门控特征梯度统一 VJP 专项，未新增目标设备/真实数据验收结论。先核对 FINAL_PACKAGE_CHECK.txt 的最新基线实测与 CONSTRUCTION_REPORT.md 的历轮 CPU 回归证据；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -1856,3 +1856,21 @@ EC-246 修复 Geometry EMA 实际私有双交叉池化反向的均值边界：EC
 - `tests.geometry_convolution.TestComponents.test_wide_span_mean_reaches_real_ca_and_gc`
 
 集中核对真实存储位、不同有效 token 数及非均匀概率质量、logit 真超范围但均值后有限、两个半最小次正规贡献的联合舍入、长除法余数和真最终 Inf、无效 token 及实际双组 BF16 特征梯度。单独观察后续融合直接梯度与原特征网络/共享参数梯度；记录风险候选率、重复点积、35-limb 工作区、设备同步及默认容量和长序列的显存吞吐。不通过改变正式配置规避缺陷。CPU 实测不替代目标设备及真实学习验收；本轮具体结果见 CONSTRUCTION_REPORT.md。
+
+## EC-247 · Geometry EMA 交叉池化与互补门控特征 VJP 联合恢复
+
+EC-247 修复 Geometry EMA 最终特征梯度的**跨边界舍入丢失**：EC-246 已联合私有 Softmax、masked mean 和另一交叉池化的直接消息梯度，但后续互补 Sigmoid 融合的直接特征梯度仍独立计算并与前者相加，其有限大数相消可能让实际可表示的残差变成 0。现在仅在真实 Geometry EMA 的输出反向处合并两条交叉池化、均值分母、门控直接特征梯度，以原存储 FP32 因子完成选中有限风险 lane 的分块有符号整数求和及一次 RN-even 舍入；门控 scale/bias 保留 EC-243 的稳定跨 batch/token 参数归约，原前向、JVP 和普通高阶梯度连接不变。真实小容量双组共享/独立与 CPU BF16 反例中，原特征梯度 [0,0] 恢复为 [-2**89,+2**89]；正式模型参数布局、配置、依赖、权重 schema 与训练算法均未改变。
+
+适用范围：DESIGN §3.3 / §8.3 中真实 Geometry EMA 已存储 FP32 交叉池化概率、已清零无效特征、既有 gate logit 局部 VJP 与 sigmoid/complement 系数。对某一特征分支令 D_i=Σ_t(u_t m_it)、P=Σ_j p_j、W=Σ_j(p_j D_j)、n=max(1,有效 token 数)；选中 lane 计算 [p_i(P D_i-W)+n(q_i u_t+c_t v_it)]/n，其中 u 为已存储 gate score 梯度、q 为另一私有池化概率、c 为该分支存储门控系数、v 为融合输出的已存储上游梯度。复用 EC-245/246 的 35-limb、2**-596 单位银行、1024 lane / 每 bank 65536 项及正 FP32 n 的长除法。非候选沿用原解析路径；有限源和活动位检查加上接近零、最大有限边界、非有限中间量及相消带筛选，并非全域精确舍入证明。真实非有限存储源、真最终 Inf 和无效 token 保留原行为；不恢复上游已舍入的 logit/score 低位、BF16/FTZ、跨 micro-batch 累积或下游 Linear/AdamW 误差。新的复合 VJP 替换真实模块特征和门控参数的反向边，独立中间张量的诊断梯度仍可用 EC-245/246 的专项调用入口检查，但不承诺直接对融合内部 score/logits 的 autograd.grad 查询；普通输入二阶与参数—输入混合高阶导数已对照原计算图。候选筛选和整数工作区在 CUDA 上可能同步/增加显存或计算；不宣称性能提升。
+
+Linux CPU / Python 3.13.5 / PyTorch 2.10.0+cpu，OMP/MKL/OpenBLAS 线程 2，未提供目标 CUDA。定向 Geometry EMA 全类（25 项）加真实两板三步 checkpoint forward AD（1 项）同次 26 项全部通过，0 失败/0 错误/0 跳过（13.762s，子进程退出 0；宿主启动时间另计）；训练引擎全模块 51 项中 50 通过、1 CUDA BF16 跳过（27.254s，子进程退出 0）。合计两个已完成批次 77 项：76 通过、1 环境跳过。新增 3 项直接功能用例覆盖独立 Fraction/FP32 位级参考、非二进制均值、双路径抵消、次正规、真实 Inf/NaN、无效 padding、共享/独立组、CPU BF16、原 JVP、普通一阶、二阶及参数—输入混合梯度；修订 EC-242/243/245/246 历史反事实测试只在构造 legacy 路径时禁用 EC-247 新总 VJP，原目标断言不放宽。完整 observation_encoder 非 EMA 批次受当前单次测试进程 52s 时限中断，不记通过或失败；本版未执行完整 test_core、CLI 全流程、CUDA/Windows、真实数据学习及默认容量性能。宿主无关的 spreadsheet runtime warmup 警告与 torch.jit 弃用警告不影响已通过批次的退出码。
+
+目标 Windows/Python3.11/CUDA FP32/BF16、FTZ/次正规、整数设备进位/长除法、不同有效 token 数与组容量、非常长 token/key 轴及候选比例、真实非有限源与真实最终 Inf、实际共享/独立组及完整训练/推理、原前向/JVP、二阶和混合高阶导数均待统一目标设备复核。重点测量默认容量和长序列的整数行缓存、重复扫描/分块比例、device sync、显存与吞吐；同批次测试正常 EOS/真实数据库学习、完整 CLI、TensorBoard 实际事件、第三方 PLY 与 DESIGN §11.2 的 P5。此次更大范围的 Observation/SpatialAttention/Hierarchy 回归在当前单次52秒子进程限制下中断，未取得最终通过结论，集中待验（可在目标机分批运行）。所有历史 EC-01 至 EC-246 的剩余要求与 P0–P5 原状态不变；不将 CPU 测试当作 CUDA 或训练质量验收。
+
+本轮定向复核入口：
+
+- `tests.observation_encoder.TestGeometryEMA.test_cross_pool_fusion_feature_vjp_exact_stored_factors`
+- `tests.observation_encoder.TestGeometryEMA.test_cross_pool_fusion_feature_vjp_real_geometry_ema`
+- `tests.observation_encoder.TestGeometryEMA.test_cross_pool_fusion_feature_vjp_ordinary_higher_order`
+- `tests.set_supervision.TestRealSampleSupervision.test_checkpoint_forward_ad_real_sample`
+- `tests.training_engine`

@@ -1,11 +1,11 @@
-# RGFormer 项目状态 · EC-246
+# RGFormer 项目状态 · EC-247
 
 ## 当前基线
 
-- 输入 Git `c9a114204bf2950a0a2331c7128c72cd9a0a4f18`，输入工程 v4.1.245；现行工程 v4.1.246。
-- EC-246 修复 Geometry EMA 实际私有双交叉池化反向的均值边界：EC-245 先将通道 logit VJP 舍入为 FP32，再除以有效 token 数并加上另一池化的直接消息梯度，可能使最终可表示的特征梯度变为 Inf、0 或丢失相消残差。新版在真实双私有池化到原已屏蔽特征的 VJP 中，对有限风险 lane 联合保留存储概率、跨 token 点积、概率竞争、原 masked mean 分母及另一池化的直接消息乘积，以有符号整数分块完成分子归约和除法，再一次 RN-even FP32 舍入。真实双组模块的 FP32/BF16 反事实由 ±Inf 恢复为 ±2**127；非二进制分母近抵消和两个半最小次正规贡献也恢复。EC-239/244 前向及 JVP、正式模型、参数、配置、依赖及权重 schema 不变。
-- 适用范围：DESIGN §3.3、§8.3 中 Geometry EMA 独占的已存储 FP32 通道概率和已清零无效 token 的特征。对每条特征路径令 D_i=Σ_t(g_t m_it)、P=Σ_j p_j、W=Σ_j p_j D_j，n 为原 mask 有效数 clamp_min(1) 后的存储 FP32 值，选中 lane 直接计算 [p_i(P D_i−W)+n·q_i·g_t]/n，q 为另一池化概率。普通值沿用原 EC-245 局部 logit VJP、均值及直接项的解析公式；风险选择依据最终首个正常 binade 以下、最大有限值以下64 ULP至非有限、局部非有限或最终相对分支峰值2**-18，要求有效 token、有限存储源和活跃贡献；这些为工程候选，不是全域误差界。真实非有限源、活跃无效 token 的原算术及真最终 Inf 保留。采用 EC-245 流式残差块和35-limb 2**-596 联合分子，按最多64概率行、1024 key 行、每银行65536项、每次1024选中输出 lane 分块；正正常数分母的24位尾数长除法余数作为 sticky，共享原均值舍入实现且原单位不变。生产 reverse 直接连到两条真实特征，保存原概率生产图，普通有限高阶连接保留；EC-245 显式 logit 边界仍作为直接专项及反事实入口，其真实模块旧专项仅在测试中显式接回该较窄边界，新专项验证实际生产特征 VJP。不恢复此前 BF16/FTZ 已丢位，不联合后续互补融合的直接特征梯度、学习特征投影/共享参数归约、跨 micro-batch 或优化器，不承诺极端 mixed/high-order AD、torch.func/vmap 或嵌套 level。风险筛选含完整形状浮点/布尔暂存与候选同步；选中行可能重复扫描 EC-245 点积，分块仅限制整数项工作区，不代表全局显存上限或性能收益。
-- 目标 Windows/Python3.11/CUDA FP32/BF16、存储次正规及 FTZ、整数散加进位与长除法、不同有效计数/非均匀概率质量、非连续布局、真 Inf/NaN、真实双组前向/反向 AD、候选比例及实际同步/显存/吞吐、默认容量及长序列、真实工业数据学习、正常 EOS、TensorBoard、第三方 PLY、P5 与本版未重跑的全量 test_core/CLI 均集中待验；EC-01 至 EC-245 的全部有效历史待验及 P0–P5 原状态不变。
+- 输入 Git `95792cc47c093bf829f002df61d025b0bdbdaa5f`，工程 v4.1.246；本轮工程 v4.1.247，下一有证据生产修复为 EC-248。
+- EC-247 修复 Geometry EMA 最终特征梯度的**跨边界舍入丢失**：EC-246 已联合私有 Softmax、masked mean 和另一交叉池化的直接消息梯度，但后续互补 Sigmoid 融合的直接特征梯度仍独立计算并与前者相加，其有限大数相消可能让实际可表示的残差变成 0。现在仅在真实 Geometry EMA 的输出反向处合并两条交叉池化、均值分母、门控直接特征梯度，以原存储 FP32 因子完成选中有限风险 lane 的分块有符号整数求和及一次 RN-even 舍入；门控 scale/bias 保留 EC-243 的稳定跨 batch/token 参数归约，原前向、JVP 和普通高阶梯度连接不变。真实小容量双组共享/独立与 CPU BF16 反例中，原特征梯度 [0,0] 恢复为 [-2**89,+2**89]；正式模型参数布局、配置、依赖、权重 schema 与训练算法均未改变。
+- 适用范围：DESIGN §3.3 / §8.3 中真实 Geometry EMA 已存储 FP32 交叉池化概率、已清零无效特征、既有 gate logit 局部 VJP 与 sigmoid/complement 系数。对某一特征分支令 D_i=Σ_t(u_t m_it)、P=Σ_j p_j、W=Σ_j(p_j D_j)、n=max(1,有效 token 数)；选中 lane 计算 [p_i(P D_i-W)+n(q_i u_t+c_t v_it)]/n，其中 u 为已存储 gate score 梯度、q 为另一私有池化概率、c 为该分支存储门控系数、v 为融合输出的已存储上游梯度。复用 EC-245/246 的 35-limb、2**-596 单位银行、1024 lane / 每 bank 65536 项及正 FP32 n 的长除法。非候选沿用原解析路径；有限源和活动位检查加上接近零、最大有限边界、非有限中间量及相消带筛选，并非全域精确舍入证明。真实非有限存储源、真最终 Inf 和无效 token 保留原行为；不恢复上游已舍入的 logit/score 低位、BF16/FTZ、跨 micro-batch 累积或下游 Linear/AdamW 误差。新的复合 VJP 替换真实模块特征和门控参数的反向边，独立中间张量的诊断梯度仍可用 EC-245/246 的专项调用入口检查，但不承诺直接对融合内部 score/logits 的 autograd.grad 查询；普通输入二阶与参数—输入混合高阶导数已对照原计算图。候选筛选和整数工作区在 CUDA 上可能同步/增加显存或计算；不宣称性能提升。
+- Linux CPU / Python 3.13.5 / PyTorch 2.10.0+cpu，OMP/MKL/OpenBLAS 线程 2，未提供目标 CUDA。定向 Geometry EMA 全类（25 项）加真实两板三步 checkpoint forward AD（1 项）同次 26 项全部通过，0 失败/0 错误/0 跳过（13.762s，子进程退出 0；宿主启动时间另计）；训练引擎全模块 51 项中 50 通过、1 CUDA BF16 跳过（27.254s，子进程退出 0）。合计两个已完成批次 77 项：76 通过、1 环境跳过。新增 3 项直接功能用例覆盖独立 Fraction/FP32 位级参考、非二进制均值、双路径抵消、次正规、真实 Inf/NaN、无效 padding、共享/独立组、CPU BF16、原 JVP、普通一阶、二阶及参数—输入混合梯度；修订 EC-242/243/245/246 历史反事实测试只在构造 legacy 路径时禁用 EC-247 新总 VJP，原目标断言不放宽。完整 observation_encoder 非 EMA 批次受当前单次测试进程 52s 时限中断，不记通过或失败；本版未执行完整 test_core、CLI 全流程、CUDA/Windows、真实数据学习及默认容量性能。宿主无关的 spreadsheet runtime warmup 警告与 torch.jit 弃用警告不影响已通过批次的退出码。
 
 历轮施工证据统一查阅 `CONSTRUCTION_REPORT.md`，全部有效待验查阅 `DEFERRED_VALIDATION.md`，验收状态查阅 `CONSTRUCTION_CHECKLIST.md`。整理前入口文档原文保留在 Git 提交 `d2f9f55563fb46d408998572d47e1f47bae85836`（例如 `git show d2f9f55563fb46d408998572d47e1f47bae85836:AGENTS.md`），不在现行入口反复复制历史记录。
 
@@ -120,7 +120,7 @@
 
 ## 当前重点与继续施工
 
-- 从 EC-246 / v4.1.246 基线接续；若有明确尚存生产问题，下一正式施工轮为 EC-247。以 AGENTS.md 的恢复施工入口为准，先复现再修复，不虚增 EC 或工程版本。
-- 原 EC-01 至 EC-246 有效待验、历史实测与既有测试均保留，具体见 CONSTRUCTION_REPORT.md、DEFERRED_VALIDATION.md 与 CONSTRUCTION_CHECKLIST.md。
+- 从 EC-247 / v4.1.247 基线接续；若有明确尚存生产问题，下一正式施工轮为 EC-248.以 AGENTS.md 的恢复施工入口为准，先复现再修复，不虚增 EC 或工程版本。
+- 原 EC-01 至 EC-247 有效待验、历史实测与既有测试均保留，具体见 CONSTRUCTION_REPORT.md、DEFERRED_VALIDATION.md 与 CONSTRUCTION_CHECKLIST.md。
 - 正式默认网络参数量为历史 CPU 构造实测 33,642,375；目标默认容量前后向、资源与真实数据学习未验收。
 - 按 README §7 / DESIGN §11.2 依次完成目标小容量整网、单样本学习、少量真实对象、默认容量性能、正式随机训练及独立部署。待验项不因本轮 CPU 施工删除或视为通过。

@@ -1,4 +1,45 @@
-# RGFormer 施工证据 · v4.1.246 / EC-246
+# RGFormer 施工证据 · v4.1.247 / EC-247
+
+
+## EC-247 · Geometry EMA 交叉池化与互补门控特征 VJP 联合恢复
+
+**状态：** 正式生产源码施工完成；定向 Linux CPU 功能通过，目标 Windows/CUDA/真实数据与默认资源待集中验证。输入 v4.1.246，Git `95792cc47c093bf829f002df61d025b0bdbdaa5f`，原始 ZIP SHA256 `6585159c0059fd6a884db66219f36841d1315ee416597f5a29c42ffc14908813`。
+
+### 缺陷复现与设计约束
+
+EC-247 修复 Geometry EMA 最终特征梯度的**跨边界舍入丢失**：EC-246 已联合私有 Softmax、masked mean 和另一交叉池化的直接消息梯度，但后续互补 Sigmoid 融合的直接特征梯度仍独立计算并与前者相加，其有限大数相消可能让实际可表示的残差变成 0。现在仅在真实 Geometry EMA 的输出反向处合并两条交叉池化、均值分母、门控直接特征梯度，以原存储 FP32 因子完成选中有限风险 lane 的分块有符号整数求和及一次 RN-even 舍入；门控 scale/bias 保留 EC-243 的稳定跨 batch/token 参数归约，原前向、JVP 和普通高阶梯度连接不变。真实小容量双组共享/独立与 CPU BF16 反例中，原特征梯度 [0,0] 恢复为 [-2**89,+2**89]；正式模型参数布局、配置、依赖、权重 schema 与训练算法均未改变。
+
+实际零深度 Geometry EMA（正式模块、双通道、gate_bias=-2、scale=1、A 恒为 2、B=[2**-30,-2**-30]、一次有效 token）在上游 [2**120,2**120] 下，原参数/特征反向的 A bias 梯度被两条独立 FP32 路径相消成 `[0,0]`，但基于实际存储概率和门控系数的解析期望为 `[-2**89,+2**89]`。新版在同样真实模块恢复相应值；也通过两组共享/独立参数及 CPU BF16 的复现与普通函数参考。该例证明局部数值断点，而不声称真实数据上发生率或训练质量改进。
+
+### 生产源码范围
+
+- `rgformer/_softmax_contraction.py`：新增 `joint_cross_pool_fusion_feature_vjp`（仅供 Geometry EMA 复合反向），扩展 `_cross_pool_feature_values` 的可选融合源，利用现有35-limb signed radix 累计跨分支存储乘积，保留非二进制有效计数除法 sticky 余数与一次 RN-even 结束舍入。已存在的 EC-245/246 独立入口和共享 Softmax 算子不变；普通路径只解析归约。
+- `rgformer/geometry_ema.py`：通过 `_GeometryEMAFusedFeatureVJP` 在 `A`/`B` 实际源特征以及每组 `gate_scale`/`gate_bias` 的**同一个反向入口**合并贡献。原 forward 值与双分支独立结构不变，沿原 `joint_softmax_contraction_sum` 和原 sigmoid affine 产生的 JVP 保留；跨 token 门控参数 VJP 复用既有 `_gate_affine_broadcast_vjp`，避免为修复特征梯度丢掉参数梯度。保存 live `score`/`logits`/softmax 源图，普通二阶及参数—输入混合导数与原路径一致；真实 forward 模型/参数/权重 schema 未更改。
+- `tests/observation_encoder.py`：新增 3 项真实功能专项，分别对照 Fraction/RN-even 存储位参考、双组模块前向/反向/BF16/JVP、普通一阶/二阶/参数—输入混合 AD；原 EC-242/243/245/246 的反事实专项目标保持，仅在旧图模拟时显式跳过 EC-247 最终联结器。
+
+### 具体适用与未覆盖边界
+
+适用范围：DESIGN §3.3 / §8.3 中真实 Geometry EMA 已存储 FP32 交叉池化概率、已清零无效特征、既有 gate logit 局部 VJP 与 sigmoid/complement 系数。对某一特征分支令 D_i=Σ_t(u_t m_it)、P=Σ_j p_j、W=Σ_j(p_j D_j)、n=max(1,有效 token 数)；选中 lane 计算 [p_i(P D_i-W)+n(q_i u_t+c_t v_it)]/n，其中 u 为已存储 gate score 梯度、q 为另一私有池化概率、c 为该分支存储门控系数、v 为融合输出的已存储上游梯度。复用 EC-245/246 的 35-limb、2**-596 单位银行、1024 lane / 每 bank 65536 项及正 FP32 n 的长除法。非候选沿用原解析路径；有限源和活动位检查加上接近零、最大有限边界、非有限中间量及相消带筛选，并非全域精确舍入证明。真实非有限存储源、真最终 Inf 和无效 token 保留原行为；不恢复上游已舍入的 logit/score 低位、BF16/FTZ、跨 micro-batch 累积或下游 Linear/AdamW 误差。新的复合 VJP 替换真实模块特征和门控参数的反向边，独立中间张量的诊断梯度仍可用 EC-245/246 的专项调用入口检查，但不承诺直接对融合内部 score/logits 的 autograd.grad 查询；普通输入二阶与参数—输入混合高阶导数已对照原计算图。候选筛选和整数工作区在 CUDA 上可能同步/增加显存或计算；不宣称性能提升。
+
+### 实际测试（不代替目标验收）
+
+Linux CPU / Python 3.13.5 / PyTorch 2.10.0+cpu，OMP/MKL/OpenBLAS 线程 2，未提供目标 CUDA。定向 Geometry EMA 全类（25 项）加真实两板三步 checkpoint forward AD（1 项）同次 26 项全部通过，0 失败/0 错误/0 跳过（13.762s，子进程退出 0；宿主启动时间另计）；训练引擎全模块 51 项中 50 通过、1 CUDA BF16 跳过（27.254s，子进程退出 0）。合计两个已完成批次 77 项：76 通过、1 环境跳过。新增 3 项直接功能用例覆盖独立 Fraction/FP32 位级参考、非二进制均值、双路径抵消、次正规、真实 Inf/NaN、无效 padding、共享/独立组、CPU BF16、原 JVP、普通一阶、二阶及参数—输入混合梯度；修订 EC-242/243/245/246 历史反事实测试只在构造 legacy 路径时禁用 EC-247 新总 VJP，原目标断言不放宽。完整 observation_encoder 非 EMA 批次受当前单次测试进程 52s 时限中断，不记通过或失败；本版未执行完整 test_core、CLI 全流程、CUDA/Windows、真实数据学习及默认容量性能。宿主无关的 spreadsheet runtime warmup 警告与 torch.jit 弃用警告不影响已通过批次的退出码。
+
+实际完成的两个批次命令（均 exit 0）：
+
+```text
+python -m unittest -q tests.observation_encoder.TestGeometryEMA tests.set_supervision.TestRealSampleSupervision.test_checkpoint_forward_ad_real_sample
+Ran 26 tests in 13.762s
+OK
+
+python -m unittest -q tests.training_engine
+Ran 51 tests in 27.254s
+OK (skipped=1)
+```
+
+原 EC-01 至 EC-246 的所有仍有效待验、完整 P0–P5 验收约束和原正式规范继续保留；未修改正式 `config.yaml`、`configs/smoke.yaml`、依赖、样例、数据契约及独立推理接口。统一实机待验和本轮入口详见 `DEFERRED_VALIDATION.md`；从下一次实际缺陷修复 **EC-248** 接续。
+
+---
 
 ## EC-246 · Geometry EMA 交叉池化 masked mean 与直接消息反向联合恢复
 

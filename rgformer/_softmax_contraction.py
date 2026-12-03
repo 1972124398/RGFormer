@@ -688,15 +688,19 @@ def attach_geometry_cross_pool_vjp(score, ga, pa, ma, gb, pb, mb, *, valid=None)
     return ad.make_dual(primal, tangent) if tangent is not None else primal
 
 @torch.no_grad()
-def _cross_pool_feature_values(p, other_p, messages, g, count, candidates, ordinary):
-    """Recover the actual mean-source plus direct-message VJP together.
+def _cross_pool_feature_values(p, other_p, messages, g, count, candidates, ordinary,
+                               fusion_g=None, fusion_coeff=None):
+    """Recover private mean, opposite direct, and optional fusion VJPs.
 
-    For each feature key i and valid token t, the local numerator is
-        p_i * (P*D_i - W) + count * other_p_i * g_t.
-    The first term is in 2**-596 units (four stored factors); the second
-    in 2**-447 units (three). Align the latter by 149 bits and divide by
-    the original stored count before the only FP32 rounding. Reuse the
-    EC-245 streamed residual, and bound the selected token-lane scratch.
+    For feature key i and token t the joint numerator is
+        p_i * (P*D_i - W) +
+        count * (other_p_i * g_t + fusion_coeff_t * fusion_g_it).
+    The private Softmax term has four stored FP32 factors (2**-596
+    units); direct terms each have two, then are multiplied by the
+    stored count and aligned by 149 bits. A single signed integer bank
+    and final division preserve residuals lost between separately
+    rounded branches. The default, without fusion factors, retains
+    EC-246's original feature VJP contract and numerical results.
     """
     result = ordinary.clone()
     rows = candidates.any(dim=(-2, -1)).reshape(-1).nonzero(as_tuple=True)[0]
@@ -728,6 +732,15 @@ def _cross_pool_feature_values(p, other_p, messages, g, count, candidates, ordin
                 direct = torch.zeros((lane.shape[0], 21), dtype=torch.int64,
                                      device=p.device)
                 _accumulate_fp32_products(direct, upstream[:, None], direct_p[:, None])
+                if fusion_g is not None:
+                    # These are already stored forward sigmoid/complement
+                    # coefficients and the actual output projection upstream.
+                    # Never round their product before merging with both
+                    # private-pool terms. No dense integer token bank is made.
+                    fusion_at = key_at + (token+t,)
+                    fg = fusion_g[fusion_at]
+                    fc = fusion_coeff.expand_as(messages)[fusion_at]
+                    _accumulate_fp32_products(direct, fg[:, None], fc[:, None])
                 direct_mag, direct_neg = _radix_magnitude(direct)
                 count_int = _fp32_word_integer(
                     divisor.contiguous().view(torch.int32).to(torch.int64))[:, :8]
@@ -782,6 +795,61 @@ def _cross_pool_feature_vjp(p, other_p, messages, g, valid):
         if not selected.any():
             return ordinary
         repaired = _cross_pool_feature_values(pp, qq, mm, gg, count, selected, o)
+    return _CrossPoolLogitValues.apply(ordinary, repaired)
+
+
+def joint_cross_pool_fusion_feature_vjp(p, other_p, messages, score_grad,
+                                        fused_grad, coefficient, valid):
+    """Geometry EMA's complete feature VJP after both gate and cross-pool paths.
+
+    ``messages`` is the *opposite* pool's original feature bank [B,G,K,T].
+    ``coefficient`` is the stored fusion coefficient (sigmoid or its
+    complement) [B,G,1,T], and ``fused_grad`` is [B,G,K,T].
+    The normal analytic graph is unchanged; selected finite gradients
+    are reconstructed from all stored factors before the first rounding.
+    This call is deliberately private to Geometry EMA's final fusion
+    boundary. It is not a generic independently learnable softmax API.
+    """
+    private = _cross_pool_feature_vjp(p, other_p, messages, score_grad, valid)
+    direct = coefficient * fused_grad
+    ordinary = private + direct
+    if not ordinary.numel():
+        return ordinary
+    with torch.no_grad():
+        ad = torch.autograd.forward_ad
+        pp, qq, mm, gs, fg, cf, first, second, out = (
+            ad.unpack_dual(v).primal.detach().resolve_neg()
+            for v in (p, other_p, messages, score_grad, fused_grad,
+                      coefficient, private, direct, ordinary))
+        finite = (torch.isfinite(pp).all(-1)
+                  & torch.isfinite(qq).all(-1)
+                  & torch.isfinite(mm).all(dim=(-2, -1))
+                  & torch.isfinite(gs).all(-1)
+                  & torch.isfinite(fg).all(dim=(-2, -1))
+                  & torch.isfinite(cf).all(dim=(-2, -1))
+                  & ~(~valid & _stored_fp32_nonzero(gs)).any(-1))
+        private_active = (_stored_fp32_nonzero(pp).any(-1)
+                          & (_stored_fp32_nonzero(gs).unsqueeze(-2)
+                             & _stored_fp32_nonzero(mm)).any(dim=(-2, -1)))
+        direct_active = (_stored_fp32_nonzero(qq).unsqueeze(-1)
+                         & _stored_fp32_nonzero(gs).unsqueeze(-2))
+        fusion_active = _stored_fp32_nonzero(cf) & _stored_fp32_nonzero(fg)
+        active = (private_active[..., None, None]
+                  | direct_active | fusion_active)
+        # A representable final residual can be invisible in both of
+        # the pre-rounded inputs, including when neither input overflows.
+        word = out.view(torch.int32) & 0x7fffffff
+        peak = torch.maximum(first.abs(), second.abs())
+        risk = ((word < 0x01000000) | (word >= 0x7f7fffbf)
+                | ~torch.isfinite(first) | ~torch.isfinite(second)
+                | (out.abs() <= peak * _SOFTMAX_MESSAGE_DIRECTION_RISK))
+        selected = valid.unsqueeze(-2) & finite[..., None, None] & active & risk
+        if not selected.any():
+            return ordinary
+        count = valid.sum(-1).clamp_min(1).float()
+        repaired = _cross_pool_feature_values(
+            pp, qq, mm, gs, count, selected, out, fusion_g=fg,
+            fusion_coeff=cf)
     return _CrossPoolLogitValues.apply(ordinary, repaired)
 
 

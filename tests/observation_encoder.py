@@ -2701,9 +2701,14 @@ class TestGeometryEMA(unittest.TestCase):
                                 return real_attach(score,pa,ma,pz,mz,**kw)
 
                             try:
+                                # Isolate the EC-246 private-pool boundary:
+                                # EC-247 normally joins this VJP to the later
+                                # complementary direct feature path.
                                 with patch("rgformer.geometry_ema.masked_mean",side_effect=capture_mean), \
                                      patch("rgformer.geometry_ema.attach_geometry_cross_pool_feature_vjp",
-                                           side_effect=attach):
+                                           side_effect=attach), \
+                                     patch("rgformer.geometry_ema._attach_geometry_ema_fused_feature_vjp",
+                                           side_effect=lambda fused,*args: fused):
                                     y = module(x,mask,None,message_chunk=1)
                             finally:
                                 for handle in handles:
@@ -2727,6 +2732,244 @@ class TestGeometryEMA(unittest.TestCase):
                         self.assertTrue(torch.isfinite(dx).all())
                         self.assertTrue((dx[~mask] == 0).all())
 
+
+    def test_cross_pool_fusion_feature_vjp_exact_stored_factors(self):
+        """EC-247: pool/mean/opposite-direct/fusion are one stored-product sum."""
+        from fractions import Fraction
+        from rgformer._softmax_contraction import joint_cross_pool_fusion_feature_vjp
+        from tests.geometry_convolution import _rational_reference_bits
+
+        def f(t):
+            return Fraction.from_float(float(t))
+
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            with self.subTest(device=device):
+                # Five independent rows: cancellation with a low word,
+                # a nonbinary mean divisor and intermediate overflow,
+                # two half-minsub direct products, a truly empty reverse
+                # direction, and a genuine nonfinite source.
+                hi, eps, tiny = 2.**120, 2.**-30, 2.**-149
+                prob = torch.full((5, 1, 2), .5, device=device)
+                other = prob.clone()
+                msg = torch.zeros(5, 1, 2, 3, device=device)
+                msg[0, 0, :, 0] = torch.tensor([eps, -eps], device=device)
+                msg[1, 0, :, 0] = torch.tensor([2.**65, -2.**65], device=device)
+                msg[4, 0, 0, 0] = float("inf")
+                score_grad = torch.zeros(5, 1, 3, device=device)
+                score_grad[0, 0, 0] = -hi
+                score_grad[1, 0, 0] = 2.**63
+                score_grad[1, 0, 1] = -(2.**63)
+                score_grad[2, 0, 0] = tiny
+                score_grad[4, 0, 0] = 1.
+                fusion_grad = torch.zeros_like(msg)
+                fusion_grad[0, 0, :, 0] = hi
+                fusion_grad[1, 0, :, 0] = -(2.**126)
+                fusion_grad[2, 0, :, 0] = tiny
+                coefficient = torch.full((5, 1, 1, 3), .5, device=device)
+                coefficient[1, 0, 0, 0] = 2./3.
+                mask = torch.tensor([[1,0,0], [1,1,1], [1,0,0],
+                                     [1,0,0], [1,0,0]],
+                                    dtype=torch.bool, device=device)[:, None, :]
+                result = joint_cross_pool_fusion_feature_vjp(
+                    prob, other, msg, score_grad, fusion_grad, coefficient,
+                    mask)
+                self.assertTrue((result[0, 0, :, 0] ==
+                                 torch.tensor([-2.**89, 2.**89],
+                                              device=device)).all())
+                self.assertTrue((result[2, 0, :, 0] == tiny).all())
+                self.assertTrue((result[3] == 0).all())
+                self.assertTrue(torch.isnan(result[4, 0, 0, 0]))
+
+                for row in range(3):
+                    count = sum(bool(v) for v in mask[row,0])
+                    P = sum(f(prob[row,0,key]) for key in range(2))
+                    dots = [sum(f(score_grad[row,0,t]) * f(msg[row,0,key,t])
+                                for t in range(3))
+                            for key in range(2)]
+                    W = sum(f(prob[row,0,key]) * dots[key] for key in range(2))
+                    for key in range(2):
+                        for t in range(3):
+                            if not bool(mask[row,0,t]):
+                                self.assertEqual(float(result[row,0,key,t]), 0.)
+                                continue
+                            exact = ((f(prob[row,0,key]) *
+                                     (P * dots[key] - W)) / count
+                                     + f(other[row,0,key]) *
+                                     f(score_grad[row,0,t])
+                                     + f(coefficient[row,0,0,t]) *
+                                     f(fusion_grad[row,0,key,t]))
+                            word = _rational_reference_bits(exact)
+                            actual = int(result[row,0,key,t].contiguous().view(torch.int32))
+                            if row != 1 or (key == 0 and t == 0):
+                                self.assertEqual(actual, word,
+                                                 (row,key,t,str(exact)[:90]))
+                            else:
+                                target = torch.tensor(float(exact),dtype=torch.float32,
+                                                      device=device)
+                                torch.testing.assert_close(result[row,0,key,t],
+                                                           target,rtol=2e-7,atol=0.)
+                # Ordinary differentiable values keep their analytic
+                # derivative graph, not a detached exact arithmetic model.
+                p_logits = torch.tensor([[[.1, -.2]]], device=device,
+                                        requires_grad=True)
+                q_logits = torch.tensor([[[.2, .3]]], device=device,
+                                        requires_grad=True)
+                messages = torch.tensor([[[[.25, -.3], [.6, .1]]]],
+                                        device=device, requires_grad=True)
+                sg = torch.tensor([[[.4, -.1]]], device=device,
+                                  requires_grad=True)
+                gf = torch.tensor([[[[.3, -.2], [.1, .5]]]],device=device,
+                                  requires_grad=True)
+                cf = torch.tensor([[[[.7, .4]]]], device=device,
+                                  requires_grad=True)
+                pp = p_logits.softmax(-1)
+                qq = q_logits.softmax(-1)
+                valid = torch.ones(1,1,2,dtype=torch.bool,device=device)
+                actual = joint_cross_pool_fusion_feature_vjp(
+                    pp, qq, messages, sg, gf, cf, valid)
+                D = (messages * sg.unsqueeze(-2)).sum(-1)
+                mass = pp.sum(-1,keepdim=True)
+                W = (pp*D).sum(-1,keepdim=True)
+                baseline = ((pp * (mass * D - W)).unsqueeze(-1)/2
+                            + qq.unsqueeze(-1)*sg.unsqueeze(-2)+cf*gf)
+                sources = (p_logits,q_logits,messages,sg,gf,cf)
+                a_grads = torch.autograd.grad(actual.sum(), sources,
+                                              retain_graph=True)
+                b_grads = torch.autograd.grad(baseline.sum(), sources)
+                torch.testing.assert_close(actual, baseline, rtol=1e-6, atol=1e-7)
+                for a_grad, b_grad in zip(a_grads,b_grads):
+                    torch.testing.assert_close(a_grad,b_grad,rtol=1e-5,atol=1e-6)
+
+    def test_cross_pool_fusion_feature_vjp_real_geometry_ema(self):
+        """EC-247: full module preserves a low word across both final paths."""
+        import rgformer.geometry_ema as gm
+        from torch.autograd import forward_ad as ad
+
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            modes = [False] + (
+                [True] if device == "cpu" or torch.cuda.is_bf16_supported() else [])
+            for shared in (True,False):
+                module = self._zero_depth_ema(
+                    4,2,shared,1.,torch.tensor([2.,2.])).to(device).eval()
+                with torch.no_grad():
+                    module.gate_bias.fill_(-2.)
+                mask = torch.tensor([[True,False],[False,False]],
+                                    device=device)
+                base = torch.full((2,2,4),float("nan"),device=device)
+                base[0,0] = torch.tensor(
+                    [2.**-30, -2.**-30, 2.**-30, -2.**-30],device=device)
+                for amp in modes:
+                    with self.subTest(device=device,shared=shared,bf16=amp), \
+                            torch.autocast(device,dtype=torch.bfloat16,
+                                           enabled=amp,cache_enabled=False):
+                        x = base.clone().requires_grad_()
+                        upstream = torch.full_like(base,2.**120)
+                        upstream[~mask] = 0.
+                        actual = module(x,mask,None,message_chunk=1)
+                        # The prior graph rounds pool and gate VJPs
+                        # separately; this is a genuine same-module
+                        # counterfactual, not a substituted toy expression.
+                        with patch("rgformer.geometry_ema._attach_geometry_ema_fused_feature_vjp",
+                                   side_effect=lambda fused,*args:fused):
+                            old = module(x,mask,None,message_chunk=1)
+                        torch.testing.assert_close(actual,old,rtol=0.,atol=0.)
+                        self.assertTrue((actual[~mask] == 0).all())
+                        params = [layer.last.bias for layer in module.pointwise]
+                        new_grad = torch.autograd.grad(
+                            actual,tuple(params)+(x,),upstream,
+                            retain_graph=True)
+                        old_grad = torch.autograd.grad(
+                            old,tuple(params)+(x,),upstream)
+                        expected = torch.tensor([-2.**89,2.**89],
+                                                device=device)
+                        for j,vec in enumerate(new_grad[:-1]):
+                            target = expected * (2 if shared else 1)
+                            torch.testing.assert_close(vec.float(),target,
+                                                       rtol=0.,atol=0.)
+                            self.assertTrue((old_grad[j] == 0).all())
+                        self.assertTrue(torch.isfinite(new_grad[-1]).all())
+                        self.assertTrue((new_grad[-1][~mask] == 0).all())
+                        # Forward-mode remains identical to the historical
+                        # live analytic tangent (EC-239/241/244).
+                        primal_input = base.clone().masked_fill(~mask[...,None],0.)
+                        dx = torch.tensor([[[.1,-.3,.2,.4],[0.,0.,0.,0.]],
+                                           [[0.,0.,0.,0.],[0.,0.,0.,0.]]],
+                                          device=device)
+                        with ad.dual_level():
+                            x_dual = ad.make_dual(primal_input,dx)
+                            yp = module(x_dual,mask,None,message_chunk=1)
+                            with patch(
+                                "rgformer.geometry_ema._attach_geometry_ema_fused_feature_vjp",
+                                side_effect=lambda fused,*args:fused):
+                                yo = module(x_dual,mask,None,message_chunk=1)
+                            xp,xt = ad.unpack_dual(yp)
+                            op,ot = ad.unpack_dual(yo)
+                            torch.testing.assert_close(xp,op,rtol=0.,atol=0.)
+                            torch.testing.assert_close(xt,ot,rtol=0.,atol=0.)
+
+
+    def test_cross_pool_fusion_feature_vjp_ordinary_higher_order(self):
+        """EC-247: keep live second and mixed derivatives of the real EMA."""
+        import rgformer.geometry_ema as gm
+
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            for shared in (True, False):
+                module = self._zero_depth_ema(
+                    4, 2, shared, 1., torch.tensor([.25, -.1])
+                ).to(device).eval()
+                with torch.no_grad():
+                    for layer in module.pointwise:
+                        layer.last.weight.copy_(torch.tensor(
+                            [[.35, -.2], [.15, .3]], device=device))
+                    module.out.weight.copy_(torch.tensor(
+                        [[.7,.1,0.,-.2], [.2,.8,.1,0.],
+                         [0.,-.2,.6,.3], [.15,0.,.2,.5]], device=device))
+                x = torch.tensor([
+                    [[.2,-.4,.7,-.5], [.1,.6,-.2,.3], [float("nan")]*4],
+                    [[-.2,.5,-.4,.8], [float("nan")]*4,
+                     [float("nan")]*4]], device=device,
+                    requires_grad=True)
+                mask = torch.tensor([[1,1,0],[1,0,0]],
+                                    device=device, dtype=torch.bool)
+                upstream = torch.tensor([
+                    [[.2,-.4,.15,.7], [.6,-.9,.2,1.], [0.]*4],
+                    [[.5,-.6,.1,-.2], [0.]*4, [0.]*4]], device=device)
+                direction = torch.tensor([
+                    [[.05,.02,-.07,.04], [.03,-.01,.08,.06], [0.]*4],
+                    [[.04,-.02,.03,-.05], [0.]*4, [0.]*4]], device=device)
+
+                def evaluate(old):
+                    if old:
+                        with patch(
+                            "rgformer.geometry_ema._attach_geometry_ema_fused_feature_vjp",
+                            side_effect=lambda fused,*args:fused):
+                            output = module(x, mask, None, message_chunk=2)
+                    else:
+                        output = module(x, mask, None, message_chunk=2)
+                    params = (x, module.gate_scale, module.gate_bias)
+                    direct = torch.autograd.grad(
+                        output, params, upstream, create_graph=True,
+                        retain_graph=True)
+                    hessian = torch.autograd.grad(
+                        (direct[0]*direction).sum(), x,
+                        retain_graph=True)[0]
+                    mixed = torch.autograd.grad(
+                        direct[1].sum()+direct[2].sum(), x)[0]
+                    return output, direct, hessian, mixed
+
+                with self.subTest(device=device, shared=shared):
+                    actual = evaluate(False)
+                    baseline = evaluate(True)
+                    torch.testing.assert_close(actual[0],baseline[0],
+                                               rtol=0.,atol=0.)
+                    for got,ref in zip(actual[1],baseline[1]):
+                        torch.testing.assert_close(got,ref,rtol=1e-5,atol=2e-6)
+                    for got,ref in zip(actual[2:],baseline[2:]):
+                        torch.testing.assert_close(got,ref,rtol=3e-5,atol=3e-6)
+                    self.assertTrue((actual[0][~mask] == 0.).all())
+                    self.assertTrue((actual[1][0][~mask] == 0.).all())
+                    self.assertTrue((actual[2][~mask] == 0.).all())
+                    self.assertTrue((actual[3][~mask] == 0.).all())
 
     def test_cross_pool_logit_vjp_stored_products(self):
         """EC-245: token dot and private channel Softmax reverse share one rounding."""
@@ -2865,10 +3108,15 @@ class TestGeometryEMA(unittest.TestCase):
                                     score, pooled[0], pa, ma,
                                     pooled[1], pb, mb, **kw)
 
+                            # Expose the historical EC-245 logit edge:
+                            # the production EC-247 feature merger owns the
+                            # full reverse path and is bypassed only here.
                             with patch("rgformer.geometry_ema.masked_mean",
                                        side_effect=capture_mean), patch(
                                        "rgformer.geometry_ema.attach_geometry_cross_pool_feature_vjp",
-                                       side_effect=expose_logits):
+                                       side_effect=expose_logits), patch(
+                                       "rgformer.geometry_ema._attach_geometry_ema_fused_feature_vjp",
+                                       side_effect=lambda fused,*args: fused):
                                 y = module(x, mask, None, message_chunk=1)
                             d, dx = torch.autograd.grad(y, (pooled[0], x), g.to(y.dtype))
                             outputs.append(y)
@@ -2901,8 +3149,12 @@ class TestGeometryEMA(unittest.TestCase):
                     with self.subTest(device=device,shared=shared,bf16=amp), \
                             torch.autocast(device,dtype=torch.bfloat16,enabled=amp,cache_enabled=False):
                         actual = module(x,mask,None,message_chunk=1)
+                        # Recreate the historical affine-only graph, not
+                        # the EC-247 composite reverse path built on top.
                         with patch("rgformer.geometry_ema.fp32_gate_affine",
-                                   side_effect=lambda s,g,b,**_: s*g+b):
+                                   side_effect=lambda s,g,b,**_: s*g+b), patch(
+                                   "rgformer.geometry_ema._attach_geometry_ema_fused_feature_vjp",
+                                   side_effect=lambda fused,*args:fused):
                             old = module(x,mask,None,message_chunk=1)
                         torch.testing.assert_close(actual,old,rtol=0,atol=0)
                         self.assertTrue((actual[~mask]==0).all())
@@ -3441,8 +3693,12 @@ class TestGeometryEMA(unittest.TestCase):
                         with self.subTest(device=device,shared=shared,bf16=amp,logit=magnitude), \
                                 torch.autocast(device,dtype=torch.bfloat16,enabled=amp,cache_enabled=False):
                             actual=module(x,mask,None,message_chunk=1)
+                            # The old Sigmoid reverse must be tested
+                            # without EC-247's complete output VJP.
                             with patch("rgformer.geometry_ema.fp32_complementary_gate_fusion",
-                                       side_effect=self._original_complementary_gate):
+                                       side_effect=self._original_complementary_gate), patch(
+                                       "rgformer.geometry_ema._attach_geometry_ema_fused_feature_vjp",
+                                       side_effect=lambda fused,*args:fused):
                                 old=module(x,mask,None,message_chunk=1)
                             torch.testing.assert_close(actual,old,rtol=0,atol=0)
                             self.assertTrue((actual[~mask]==0).all())
