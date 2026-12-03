@@ -3867,7 +3867,10 @@ class TestGeometryEMA(unittest.TestCase):
                                                 logits,a,z,g,c,valid,scale,row)
                 self.assertEqual(sum(call.args[0].shape[0] for call in divide.call_args_list),
                                  2 if j==3 else 0)
-                self.assertEqual(digits.call_count,2 if j<2 else 4)
+                # EC-260: blocks with no structural gate contribution
+                # no longer enter the token bank. The two-pass D-equality
+                # path (j=2) therefore visits only one nonempty block twice.
+                self.assertEqual(digits.call_count,(2,1,2,4)[j])
                 aa,zz,gg,pp,qq,vv = [v[0,j].cpu().tolist() for v in
                                      (a,z,g,p,q,valid)]
                 prob,other = [F(v) for v in pp],[F(v) for v in qq]
@@ -3943,6 +3946,168 @@ class TestGeometryEMA(unittest.TestCase):
                     else:
                         for got,want in zip(actual[:2],(expected,-expected)):
                             torch.testing.assert_close(got,want,rtol=0.,atol=0.)
+
+
+    def test_gate_feature_vjp_exact_zero_token_partition(self):
+        """EC-260: zero h never removes the full count, mean or fusion VJP."""
+        from fractions import Fraction
+        import rgformer._softmax_contraction as sc
+        from tests.geometry_convolution import _rational_reference_bits
+
+        F = Fraction.from_float
+        tiny = 2.**-149
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            length, width = 131, 6
+            # Four rows: common on active tokens, genuinely competing,
+            # structurally absent gate, and active but zero exact h.
+            a = torch.zeros((4,1,length,width),device=device).transpose(0,1)
+            z, g = torch.zeros_like(a), torch.zeros_like(a)
+            p = torch.zeros((1,4,width),device=device)
+            q = torch.zeros_like(p)
+            p[...,0],p[...,1],p[...,2] = .5,.25,tiny
+            p[...,3] = -0.
+            q[...,4],q[...,5] = .25,tiny
+            valid = torch.ones((1,4,length),dtype=torch.bool,device=device)
+            valid[..., [1,129]] = False
+            logits = torch.zeros_like(valid,dtype=torch.float32)
+            coefficient = torch.full((1,4,1,length),.5,device=device)
+            scale = torch.full((1,4),2.**100,device=device)
+            scale[0,1] = -2.**100
+            # The active rows have one large h, one exact two-channel
+            # cancellation, a zero stored tail slope, and h below the
+            # smallest FP32 number that is nonzero in the integer bank.
+            for j in (0,1):
+                z[0,j,0,:3] = torch.tensor(
+                    [1.,1. if j==0 else 2.,1.],device=device)
+                a[0,j,0] = z[0,j,0]
+                a[0,j,0,3] = -4.
+                g[0,j,0,3] = 1.
+                # Supported keys agree at all structurally active
+                # tokens in row 0; the ignored token is not padding.
+                z[0,j,20,:3] = torch.tensor([2.**100,0.,-3.],device=device)
+                a[0,j,20] = z[0,j,20]
+                g[0,j,20,0] = -2.
+                a[0,j,4,3:5] = -4.
+                g[0,j,4,3:5] = torch.tensor([1.,-1.],device=device)
+                a[0,j,6,3] = -4.
+                g[0,j,6,3] = 1.
+                logits[0,j,6] = 1000.
+                a[0,j,130,3] = -tiny
+                g[0,j,130,3] = 1.
+                # Negative nonzero fusion which rounds to signed zero.
+                coefficient[0,j,0,30] = tiny
+                g[0,j,30,5] = -.25
+            # Signed zero differences do not produce support, but
+            # fusion on the same token still contributes.
+            a[0,2,0,0] = -0.
+            g[0,2,0,0] = -2.
+            # Structurally active but exactly zero h on all tokens:
+            # different messages still yield equal exact D.
+            z[0,3,2,:3] = torch.tensor([1.,2.,3.],device=device)
+            a[0,3,2] = z[0,3,2]
+            a[0,3,2,3:5] = -4.
+            g[0,3,2,3:5] = torch.tensor([1.,-1.],device=device)
+            # Nonzero invalid sources are excluded by the row helper's
+            # valid identities; the production selector rejects active
+            # invalid source rows before calling it.
+            z[0,:,1,0] = 5.
+            out = torch.full_like(z.transpose(-2,-1),17.)
+            for j in range(4):
+                row = torch.tensor([0,j],device=device)
+                with patch.object(sc,"_gate_token_digits",
+                                  wraps=sc._gate_token_digits) as digits, patch.object(
+                                  sc,"_divide_fp32_radix_magnitude",
+                                  wraps=sc._divide_fp32_radix_magnitude) as divide:
+                    sc._gate_feature_row_values(out,p,q,z.transpose(-2,-1),
+                                                logits,a,z,g,coefficient,valid,scale,row)
+                self.assertEqual(sum(call.args[4][0].numel()
+                                     for call in digits.call_args_list),(4,8,0,2)[j])
+                self.assertEqual(divide.called,j==1)
+                aa,zz,gg,pp,qq,cc,vv,xx = [v[0,j].cpu().tolist() for v in
+                                           (a,z,g,p,q,coefficient,valid,logits)]
+                prob,other = [F(v) for v in pp],[F(v) for v in qq]
+                h = [sum((F(u)*(F(v)-F(w)) for u,v,w in
+                          zip(gg[t],zz[t],aa[t])),Fraction())/4
+                     if flag and xx[t]==0. else Fraction()
+                     for t,flag in enumerate(vv)]
+                dots = [sum((F(zz[t][k])*d for t,d in enumerate(h)),Fraction())
+                        for k in range(width)]
+                mass,moment = sum(prob),sum(pr*d for pr,d in zip(prob,dots))
+                for k in range(width):
+                    mean = F(scale[0,j].item())*prob[k]*(mass*dots[k]-moment)/sum(vv)
+                    for t,flag in enumerate(vv):
+                        if not flag:
+                            self.assertEqual(out[0,j,k,t].item(),17.)
+                            continue
+                        expected = (mean+F(scale[0,j].item())*other[k]*h[t]
+                                    +F(cc[0][t])*F(gg[t][k]))
+                        self.assertEqual(out[0,j,k,t].view(torch.int32).item(),
+                                         _rational_reference_bits(expected),
+                                         (device,j,k,t))
+                if j<2:
+                    # Exact h=2**-151, despite an independently rounded
+                    # FP32 h being zero. The direct term is representable.
+                    self.assertEqual(out[0,j,4,130].item(),
+                                     (1. if j==0 else -1.)*2.**-53)
+                if j==1:
+                    # No local gate/fusion contribution at token 128,
+                    # yet the competitive mean must still reach it.
+                    self.assertNotEqual(out[0,j,0,128].item(),0.)
+
+    def test_gate_feature_vjp_sparse_tokens_real_geometry_ema(self):
+        """EC-260: long real module, sparse upstream and exact cancellation."""
+        from fractions import Fraction
+        import rgformer._softmax_contraction as sc
+        from tests.geometry_convolution import _rational_reference_bits
+
+        F = Fraction.from_float
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            for shared in (False,True):
+                module = self._zero_depth_ema(
+                    4,2,shared,1.,torch.zeros(2)).to(device).eval()
+                with torch.no_grad():
+                    module.gate_bias.fill_(-128.5)
+                mask = torch.ones((2,259),dtype=torch.bool,device=device)
+                mask[0,[1,129]] = False
+                mask[1] = False
+                x = torch.full((2,259,4),float("nan"),device=device)
+                x[mask] = torch.tensor([1.,256.,1.,256.],device=device)
+                x.requires_grad_()
+                g = torch.zeros_like(x)
+                g[0,0] = torch.tensor(
+                    [2.**-24,2.**-6,2.**-24,2.**-6],device=device)
+                g[0,258,1] = g[0,258,3] = -2.**-6
+                # A nonzero fusion derivative survives an exact zero h.
+                g[0,130] = torch.tensor([256.,-1.,256.,-1.],device=device)
+                args = tuple(layer.last.bias for layer in module.pointwise)+(
+                    x,module.gate_scale,module.gate_bias)
+                with patch.object(sc,"_gate_token_digits",
+                                  wraps=sc._gate_token_digits) as bank:
+                    y = module(x,mask,None,message_chunk=1)
+                    grads = torch.autograd.grad(y,args,g)
+                self.assertGreater(bank.call_count,0)
+                self.assertLessEqual(sum(call.args[4][0].numel()
+                                         for call in bank.call_args_list),18)
+                self.assertTrue((y[~mask]==0.).all())
+                self.assertTrue((grads[-3][~mask]==0.).all())
+                self.assertTrue(all(torch.isfinite(v).all() for v in grads))
+                # q=[0,1], p=[.5,.5], A=0, Z=[1,256], logit=0.
+                # With zero pointwise weights the input VJP is the Z
+                # path, whose mean vanishes; check every valid lane.
+                upstream = g[0].cpu().tolist()
+                actual = grads[-3][0].contiguous().view(torch.int32).cpu()
+                for t,flag in enumerate(mask[0].cpu().tolist()):
+                    if not flag:
+                        continue
+                    for j in (0,2):
+                        h = (F(upstream[t][j])+256*F(upstream[t][j+1]))/4
+                        for k in (j,j+1):
+                            expected = h/2+F(upstream[t][k])/2
+                            self.assertEqual(actual[t,k].item(),
+                                             _rational_reference_bits(expected),
+                                             (device,shared,t,k))
+                self.assertEqual(grads[-3][0,130,0].item(),128.)
+                self.assertEqual(grads[-3][0,130,1].item(),-.5)
 
     def test_gate_feature_vjp_wide_affine_cancellation(self):
         """EC-258: overflowing affine reference cannot hide finite cancellation."""

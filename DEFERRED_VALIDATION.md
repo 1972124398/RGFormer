@@ -1,12 +1,12 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.259 / EC-259。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.260 / EC-260。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-输入 v4.1.243 曾完整执行 CPU `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；历史证据见 FINAL_PACKAGE_CHECK.txt。本版只实际执行直接相关回归，不将输入基线全量证据视为 v4.1.259 重跑。目标设备、真实数据、资源及下方待验要求不据此取消。
+输入 v4.1.243 曾完整执行 CPU `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；历史证据见 FINAL_PACKAGE_CHECK.txt。本版只实际执行直接相关回归，不将输入基线全量证据视为 v4.1.260 重跑。目标设备、真实数据、资源及下方待验要求不据此取消。
 
-最近一次生产整改 EC-259 为 Geometry EMA 竞争私有均值的精确公共项消除。直接相关 CPU 47 项回归通过；目标设备、真实数据及未重跑全量回归均保持待验。
+最近一次生产整改 EC-260 为 Geometry EMA 精确恢复的零门控 token 分区。直接相关 CPU 49 项回归通过；目标设备、真实数据及未重跑全量回归均保持待验。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -2032,5 +2032,18 @@ EC-254 修复 EC-253 未覆盖的最终下溢舍入断点：正常局部 dlogit 
 
 - `tests.observation_encoder.TestGeometryEMA.test_gate_feature_vjp_common_mean_recovery`
 - `tests.observation_encoder.TestGeometryEMA.test_gate_feature_vjp_common_mean_real_geometry_ema`
+- `tests.observation_encoder.TestGeometryEMA`
+- `tests.set_supervision.TestRealSampleSupervision.test_checkpoint_forward_ad_real_sample`
+
+## EC-260 · Geometry EMA 精确恢复的零门控 token 分区
+
+本轮为已选中有限源精确恢复的资源整改，不修复候选覆盖之外的精度问题，也不使用近似稀疏化。原有效 token 仍全部写回完整梯度，竞争均值仍须按全有效 count 和精确余数计算。稀疏路径新增索引分区、整数零判定和少量 gather；可能引起目标 CUDA 同步，密集候选行不一定减少总耗时，未实测端到端加速、实际稀疏率、设备峰值显存或训练吞吐。目标 Windows/Python3.11/CUDA FP32/BF16、存储次正规/FTZ、零银行与原索引/RN-even 一致性、默认容量/长序列资源、真实数据库学习、正常 EOS、真实 TensorBoard、第三方 PLY、完整 P5 继续累计待验。上游已失位、下游 BF16/梯度累积精度、极端高阶 AD 与 torch.func/vmap 原限制不变。未重跑全量 test_core、完整 CLI/训练引擎和非 EMA 完整 Observation/SpatialAttention/Hierarchy；EC-01 至 EC-259 全部原有效待验、历史证据及 P0–P5 状态保留。
+
+目标设备集中核对结构零和正负零、精确整数零、低于 FP32 的非零 h、尾部斜率零、稀疏/密集活跃 token 与共享/独立组、全有效 count、mean/fusion 梯度在零 h token 的传播和 padding；记录新增分区同步、实际稀疏率及资源。实际 CPU 证据见 CONSTRUCTION_REPORT.md。
+
+集中验证入口：
+
+- `tests.observation_encoder.TestGeometryEMA.test_gate_feature_vjp_exact_zero_token_partition`
+- `tests.observation_encoder.TestGeometryEMA.test_gate_feature_vjp_sparse_tokens_real_geometry_ema`
 - `tests.observation_encoder.TestGeometryEMA`
 - `tests.set_supervision.TestRealSampleSupervision.test_checkpoint_forward_ad_real_sample`

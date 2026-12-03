@@ -1,5 +1,40 @@
 # RGFormer 施工证据 · v4.1.259 / EC-259
 
+## EC-260 · Geometry EMA 精确恢复的零门控 token 分区
+
+- 输入：v4.1.259，Git `3b5aed6e7a761bacb52f9aeea2ef3847ef716082`，输入 ZIP SHA256 `3accd748ea913db4fd5389df0d896bdabc12c305cdb4cc646834e87d81fc59a1`。
+- 输出：v4.1.260；本轮唯一正式 EC 为 EC-260，下一编号 EC-261。
+- 生产修改：`rgformer/_softmax_contraction.py`；功能回归：`tests/observation_encoder.py`。
+- 设计依据：正式 DESIGN §3.3 / §8.3。
+
+### 生产问题与实现
+
+EC-260 自主选择 EC-259 后已选中有限源行的冗余宽整数计算，依据 DESIGN §3.3 / §8.3。沿用 G_it=s*p_i*(P*D_i-W)/count+s*q_i*h_t+c_t*g_it，D_i=Σ_t h_t*m_it。复用候选筛选已计算的存储位级结构活跃掩码：若所有通道的上游为零或 A/Z 数值相等，则该 token 的 h_t 严格为零；正负零视为相等。公共消息预检仅检查有效且结构活跃的 token，未贡献 D 的 token 不再阻碍公共项消除。每个原128-token块仅对结构活跃 token 构造44-limb 门控银行；规范化后按整数银行非零判定进一步去除精确跨通道抵消及存储斜率为零的 h_t，保留任何非零整数尾数（包括单独舍入 FP32 会为零的 h_t）。第一遍 D 收缩仅消费非零 h_t；第二遍按原 token 身份分别恢复非零 h 的 mean/direct/fusion 与零 h 的 mean/fusion，无竞争均值时零 h 仅计算融合项。原有效 count、全部 p/q 存储支持、mean 的 floor/余数、最终 RN-even、padding 不写回、128-token/1024-lane 计算约束和两遍流式结构保持。无候选范围扩张，不修改前向/JVP、门控参数 VJP、普通高阶解析图、模型结构、训练公式、配置或权重 schema。
+
+### 实际功能回归
+
+Linux CPU / Python 3.13.5 / PyTorch 2.10.0+cpu，CUDA 不可用，OMP/MKL/OpenBLAS=2。原 v4.1.259 与新版实际双组零深度 Geometry EMA FP32 模块各执行共享/独立参数两种模式，每例257个有效 token，含非零上游但精确零通道收缩。在所比较的竞争均值场景，每种模式宽整数 token bank 调用18→18，处理 token lane 1542→18；公共均值场景调用12→8，lane 1028→8。四例实际前向、输入梯度、pointwise bias、gate scale/bias 梯度合并字节 SHA256 新旧完全一致。新增两项功能测试及 EC-259 公共均值测试合计3项通过（1.029s），独立 Fraction/RN-even 位参考覆盖非单位 p、次正规 p/q、正负零、真正竞争、跨块 padding、结构零、精确跨通道零、存储斜率零、极小非零 h 放大恢复、零 h token 的非零均值/融合及负舍入零。真实共享/独立模块逐 token 输入 VJP 参考通过。Geometry EMA 全类及真实两板三步 checkpoint forward AD 同批49项全部通过（15.900s，退出0，0失败/错误/跳过）。宿主无关 spreadsheet warmup 警告未影响实际 unittest 结果。
+
+| 共享参数 | 公共均值 | bank调用旧→新 | lane旧→新 | 合并输出SHA256（新旧相同） |
+| --- | --- | ---: | ---: | --- |
+| 否 | 否 | 18→18 | 1542→18 | `06dbd3f19730bbebcd0bc9b41e633a20efb9996b3a7006d1968c45fa4ee805f3` |
+| 否 | 是 | 12→8 | 1028→8 | `7645f6f689822e707817201040c0bc5dab8ccbd0009a7858c7cca01a679ff04e` |
+| 是 | 否 | 18→18 | 1542→18 | `462b82fe7eb320c7e7e7006c0677dba2abf2330bddf68365e6459040c2af6cd6` |
+| 是 | 是 | 12→8 | 1028→8 | `4b8e6224c91409d99735a733f5b09d475cbbf4f06d19ac7e8b96f939450e3ef6` |
+
+执行入口：
+
+- `tests.observation_encoder.TestGeometryEMA.test_gate_feature_vjp_exact_zero_token_partition`
+- `tests.observation_encoder.TestGeometryEMA.test_gate_feature_vjp_sparse_tokens_real_geometry_ema`
+- `tests.observation_encoder.TestGeometryEMA`
+- `tests.set_supervision.TestRealSampleSupervision.test_checkpoint_forward_ad_real_sample`
+
+### 边界与累计待验
+
+本轮为已选中有限源精确恢复的资源整改，不修复候选覆盖之外的精度问题，也不使用近似稀疏化。原有效 token 仍全部写回完整梯度，竞争均值仍须按全有效 count 和精确余数计算。稀疏路径新增索引分区、整数零判定和少量 gather；可能引起目标 CUDA 同步，密集候选行不一定减少总耗时，未实测端到端加速、实际稀疏率、设备峰值显存或训练吞吐。目标 Windows/Python3.11/CUDA FP32/BF16、存储次正规/FTZ、零银行与原索引/RN-even 一致性、默认容量/长序列资源、真实数据库学习、正常 EOS、真实 TensorBoard、第三方 PLY、完整 P5 继续累计待验。上游已失位、下游 BF16/梯度累积精度、极端高阶 AD 与 torch.func/vmap 原限制不变。未重跑全量 test_core、完整 CLI/训练引擎和非 EMA 完整 Observation/SpatialAttention/Hierarchy；EC-01 至 EC-259 全部原有效待验、历史证据及 P0–P5 状态保留。
+
+完整 Git 历史、原技术/数据规范、正式整体施工方案、正式与 smoke 配置、依赖、联调样例及既有生产代码/测试继续保留。统一实机验证按 README §7 / DESIGN §11.2 进行。
+
 ## EC-259 · Geometry EMA 竞争私有均值的精确公共项消除
 
 - 输入：v4.1.258，Git `23410ccca234c094f52d05e2d0d728eba54d619d`，输入 ZIP SHA256 `c4bba8ea9b7674bfd24629f3fece5e5d029757dcb221ef42c162fa5a2c81a491`。

@@ -989,26 +989,40 @@ def _gate_feature_no_mean_values(result, b, group, other, g, c, s,
     direct = _stored_fp32_nonzero(other) & _stored_fp32_nonzero(s)
     direct_keys = direct.nonzero(as_tuple=True)[0]
     fusion_keys = (~direct).nonzero(as_tuple=True)[0]
+    all_keys = torch.arange(other.numel(), device=other.device)
 
     for start in range(0, tokens.numel(), 128):
         t = tokens[start:start+128]
-        # Compute the common token contraction once, and only if used.
-        h = (_signed_bank_product(token_bank(t), s.expand(t.numel()))
-             if direct_keys.numel() else None)
-        _gate_feature_direct_block(result, b, group, other, g, c, t,
-                                   direct_keys, fusion_keys, h)
+        if not direct_keys.numel():
+            _gate_feature_direct_block(result, b, group, other, g, c, t,
+                                       direct_keys, fusion_keys, None)
+            continue
+        # A zero h_t removes the opposite-pool term, not the fusion
+        # term. Retain original token indices and round fusion on every
+        # valid token, including those excluded from the gate bank.
+        live, dead, h = token_bank(t)
+        if live.numel():
+            h = _signed_bank_product(h, s.expand(live.numel()))
+            _gate_feature_direct_block(result, b, group, other, g, c, live,
+                                       direct_keys, fusion_keys, h)
+        if dead.numel():
+            _gate_feature_direct_block(result, b, group, other, g, c, dead,
+                                       direct_keys[:0], all_keys, None)
 
 
 
 def _gate_mean_messages_common(messages, keys, tokens):
     """True only for identical stored messages on the actual mean support.
 
-    If every supported key has the same message at every valid token,
-    every exact D_i is identical and P*D_i-W is zero for any h, even
+    If every supported key has the same message at every token that
+    can contribute to D, every exact D_i is identical and P*D_i-W is
+    zero, even
     when the stored probability mass is not one. Compare FP32 words
     (opposite signed zeros are equal); never subtract or use a tolerance.
     Bound the gathered workspace and stop at the first differing block.
-    This is used only in already selected finite-source recovery rows.
+    The caller passes only valid, structurally contributing tokens;
+    omitted tokens have identically zero h. This is used only in
+    already selected finite-source recovery rows.
     """
     for start in range(0, tokens.numel(), 128):
         t = tokens[start:start+128]
@@ -1026,7 +1040,7 @@ def _gate_mean_messages_common(messages, keys, tokens):
 
 def _gate_feature_row_values(result, p, other_p, messages, logits,
                              a, z, upstream, coefficient, valid,
-                             scale, row):
+                             scale, row, *, active=None):
     """Recover one selected batch/group row without rounding dlogit.
 
     Let h_t be the exact stored channel difference times stored sigmoid
@@ -1046,7 +1060,11 @@ def _gate_feature_row_values(result, p, other_p, messages, logits,
     rows, allocate D/mean banks and divide only for stored nonzero p
     (EC-256/257); all other keys share the second-pass direct token bank.
     EC-259 also removes the mean when all supported messages are
-    identical on valid tokens, or the canonical exact D banks agree.
+    identical on contributing tokens, or the canonical exact D banks agree.
+    EC-260 excludes structurally zero channel contractions before building
+    a token bank and exact-zero contractions after canonical accumulation.
+    Every valid token still participates in the stored count and receives
+    its complete mean and fusion VJP.
     """
     b, group = row.unbind()
     prob, other = p[b, group], other_p[b, group]
@@ -1062,9 +1080,34 @@ def _gate_feature_row_values(result, p, other_p, messages, logits,
     keys = prob.numel()
     if not tokens.numel() or not keys:
         return
+    # Production already computed this finite-source structural mask
+    # in the selector. The direct row helper also supports standalone
+    # calls: use the same stored-word criterion, never a rounded dot.
+    if active is None:
+        row_a = a[b, group]
+        support = _stored_fp32_nonzero(row_upstream) & (
+            _stored_fp32_nonzero(row_a) | _stored_fp32_nonzero(row_z))
+        active_row = (support & (row_a.view(torch.int32)
+                                 != row_z.view(torch.int32))).any(-1)
+    else:
+        active_row = active[b, group]
+    active_tokens = tokens[active_row[tokens]]
+
     def token_bank(t):
-        return _gate_token_digits(row_logits, negative_a, row_z,
-                                  row_upstream, (t,))
+        """Partition a valid block into exact nonzero h and zero h."""
+        present = active_row[t]
+        live = t[present]
+        if not live.numel():
+            return live, t, None
+        h = _gate_token_digits(row_logits, negative_a, row_z,
+                               row_upstream, (live,))
+        # The bank is canonical with a signed top limb. This detects
+        # exact cross-channel cancellation and exactly zero stored slope,
+        # not a rounded zero or a subnormal threshold.
+        nonzero = (h != 0).any(-1)
+        keep = present.clone()
+        keep[present] = nonzero
+        return live[nonzero], t[~keep], h[nonzero]
 
     # EC-255/256: exact stored support, not a rounded probability sum
     # or a magnitude threshold. The caller has already checked finite
@@ -1073,7 +1116,7 @@ def _gate_feature_row_values(result, p, other_p, messages, logits,
     mean_keys = support.nonzero(as_tuple=True)[0]
     nmean = mean_keys.numel()
     if (nmean < 2 or not _stored_fp32_nonzero(s)
-            or _gate_mean_messages_common(m, mean_keys, tokens)):
+            or _gate_mean_messages_common(m, mean_keys, active_tokens)):
         _gate_feature_no_mean_values(result, b, group, other, g, c, s,
                                      tokens, token_bank)
         return
@@ -1091,15 +1134,17 @@ def _gate_feature_row_values(result, p, other_p, messages, logits,
         direct = _stored_fp32_nonzero(other)
         direct_keys = (~support & direct).nonzero(as_tuple=True)[0]
         fusion_keys = (~support & ~direct).nonzero(as_tuple=True)[0]
+        nonmean_keys = (~support).nonzero(as_tuple=True)[0]
 
     d = torch.zeros((nmean, 54), dtype=torch.int64, device=p.device)
     token_chunk = 128
 
     # First pass: exact token contractions for supported keys only.
     for start in range(0, tokens.numel(), token_chunk):
-        t = tokens[start:start+token_chunk]
-        h = token_bank(t)
+        t, _, h = token_bank(tokens[start:start+token_chunk])
         n = t.numel()
+        if not n:
+            continue
         kc = max(1, 1024 // n)
         for k in range(0, nmean, kc):
             end = min(k + kc, nmean)
@@ -1177,32 +1222,43 @@ def _gate_feature_row_values(result, p, other_p, messages, logits,
     # The remaining lanes reuse the SAME h*s token bank and the
     # EC-255 direct-only reconstruction, with no third token pass.
     for start in range(0, tokens.numel(), token_chunk):
-        t = tokens[start:start+token_chunk]
-        n = t.numel()
-        h = _signed_bank_product(token_bank(t), s.expand(n))
-        kc = max(1, 1024 // n)
-        for k in range(0, nmean, kc):
-            end = min(k + kc, nmean)
-            nk = end-k
-            ix = mean_keys[k:end]
-            direct = _signed_bank_product(
-                h.repeat(nk, 1), other[ix].repeat_interleave(n), width=6)
-            fusion = mean_floor.new_zeros((nk*n, 21))
-            _accumulate_fp32_products(
-                fusion, g[ix[:, None], t].reshape(-1, 1),
-                c[t].repeat(nk).reshape(-1, 1))
-            numerator = mean_floor[k:end].repeat_interleave(n, dim=0)
-            numerator[:, direct_limb:direct_limb+direct.shape[-1]].add_(
-                direct << direct_shift)
-            numerator[:, fusion_limb:fusion_limb+fusion.shape[-1]].add_(
-                fusion << fusion_shift)
-            value = _round_fp32_radix_floor(
-                numerator, quotient_unit,
-                mean_fractional[k:end].repeat_interleave(n))
-            result[b, group, ix[:, None], t] = value.reshape(nk, n)
-        if direct_keys is not None:
-            _gate_feature_direct_block(result, b, group, other, g, c, t,
-                                       direct_keys, fusion_keys, h)
+        live, dead, bank = token_bank(tokens[start:start+token_chunk])
+        for t, with_direct in ((live, True), (dead, False)):
+            n = t.numel()
+            if not n:
+                continue
+            h = _signed_bank_product(bank, s.expand(n)) if with_direct else None
+            kc = max(1, 1024 // n)
+            for k in range(0, nmean, kc):
+                end = min(k + kc, nmean)
+                nk = end-k
+                ix = mean_keys[k:end]
+                fusion = mean_floor.new_zeros((nk*n, 21))
+                _accumulate_fp32_products(
+                    fusion, g[ix[:, None], t].reshape(-1, 1),
+                    c[t].repeat(nk).reshape(-1, 1))
+                numerator = mean_floor[k:end].repeat_interleave(n, dim=0)
+                if with_direct:
+                    direct = _signed_bank_product(
+                        h.repeat(nk, 1), other[ix].repeat_interleave(n), width=6)
+                    numerator[:, direct_limb:direct_limb+direct.shape[-1]].add_(
+                        direct << direct_shift)
+                # Even an inactive gate token receives the full shared
+                # competitive mean (including its fractional remainder).
+                numerator[:, fusion_limb:fusion_limb+fusion.shape[-1]].add_(
+                    fusion << fusion_shift)
+                value = _round_fp32_radix_floor(
+                    numerator, quotient_unit,
+                    mean_fractional[k:end].repeat_interleave(n))
+                result[b, group, ix[:, None], t] = value.reshape(nk, n)
+            if direct_keys is not None:
+                if with_direct:
+                    _gate_feature_direct_block(result, b, group, other, g, c, t,
+                                               direct_keys, fusion_keys, h)
+                else:
+                    _gate_feature_direct_block(
+                        result, b, group, other, g, c, t, direct_keys[:0],
+                        nonmean_keys, None)
 
 
 def _gate_mean_cancellation_rows(p, messages, dl, scale, valid, out, eligible):
@@ -1537,7 +1593,7 @@ def repair_geometry_ema_gate_feature_vjp(ordinary, p, other_p, messages,
         repaired = out.clone()
         for row in rows:
             _gate_feature_row_values(repaired, pp, qq, mm, x, aa, zz, gg,
-                                     cf, valid, scale, row)
+                                     cf, valid, scale, row, active=active)
     return _CrossPoolLogitValues.apply(ordinary, repaired)
 
 
