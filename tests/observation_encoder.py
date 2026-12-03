@@ -2883,8 +2883,10 @@ class TestGeometryEMA(unittest.TestCase):
                     p0 = torch.full_like(p,-0.)
                     p0[1,1] = -17.
                     # Count the exact D lanes, not integer primitive calls or
-                    # a claimed speedup. Only nonzero p on selected rows is live.
-                    expected_support = 4
+                    # a claimed speedup. The one-supported-key row has
+                    # no competition (EC-264); the three remaining keys
+                    # include the minimum subnormal probability.
+                    expected_support = 3
                     expected_work = expected_support * (1 if width <= 1024 else 2)
                     for logit in (True,False):
                         with patch.object(sc,"_product_row_digits",wraps=sc._product_row_digits) as dots:
@@ -2921,7 +2923,7 @@ class TestGeometryEMA(unittest.TestCase):
                                             self.assertEqual(bits[b][j][k][t],expected,(b,j,k,t))
 
     def test_cross_pool_residual_bank_real_geometry_ema(self):
-        """EC-262: actual sparse group softmaxes use one supported-key bank."""
+        """EC-262/264: actual sparse common-message pools need no dot bank."""
         import rgformer._softmax_contraction as sc
 
         for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
@@ -2961,7 +2963,10 @@ class TestGeometryEMA(unittest.TestCase):
                                 y = module(x,mask,None,message_chunk=1)
                             grads = torch.autograd.grad(y,args,g.to(y.dtype))
                         self.assertTrue(calls)
-                        self.assertTrue(all(0 < support < full and work==support
+                        # Supported messages are identical wherever the
+                        # upstream is nonzero, so their exact competition
+                        # vanishes even before constructing D.
+                        self.assertTrue(all(0 < support < full and work==0
                                             for support,full,work in calls))
                         expected_y = torch.tensor([1.5,1.5,-128.,-128.]*2,device=device)
                         torch.testing.assert_close(y[mask].float(),expected_y.expand(65,8),rtol=0.,atol=0.)
@@ -2972,6 +2977,125 @@ class TestGeometryEMA(unittest.TestCase):
                         for grad in grads[:-3]+grads[-2:]:
                             torch.testing.assert_close(grad,torch.zeros_like(grad),rtol=0.,atol=0.)
                         self.assertTrue((y[~mask]==0.).all())
+
+    def test_cross_pool_structural_zero_competition(self):
+        """EC-264: both consumers skip only provably zero weighted residuals."""
+        from fractions import Fraction
+        import rgformer._softmax_contraction as sc
+        from tests.geometry_convolution import _rational_reference_bits
+
+        F = Fraction.from_float
+        tiny = 2.**-149
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            for width in (5, 1031):
+                with self.subTest(device=device, width=width):
+                    last = width - 1
+                    tokens = 131
+                    # Noncontiguous banks, multiple leading dimensions,
+                    # wide rows and late-token differences.
+                    m = torch.zeros((2,3,tokens,width),device=device).transpose(-2,-1)
+                    p = torch.zeros((2,width,3),device=device).transpose(1,2)
+                    q = torch.zeros_like(p)
+                    g = torch.zeros((2,3,tokens),device=device)
+                    # Common messages on nonzero p/g support, despite
+                    # non-unit mass, a subnormal p, enormous exact D,
+                    # signed zeros and differences outside the support.
+                    p[0,0,[0,2,last]] = torch.tensor([.5,tiny,.25],device=device)
+                    p[0,0,1] = -0.
+                    g[0,0,[0,64,130]] = torch.tensor([2.**100,tiny,-1.],device=device)
+                    m[0,0,[0,2,last],0] = 2.**100
+                    m[0,0,2,64] = -0.
+                    m[0,0,[0,2,last],130] = 7.
+                    m[0,0,1,0] = -2.**127
+                    m[0,0,last,65] = 2.**127
+                    g[0,0,65] = -0.
+                    # One supported key (not necessarily unit mass).
+                    p[0,1,last] = .75
+                    g[0,1,0] = 2.**100
+                    m[0,1,last,0] = 2.**100
+                    # Empty probability support and a separate all-zero
+                    # upstream row must also preserve direct/fusion terms.
+                    g[0,2,0] = -1.
+                    p[1,0,[0,last]] = .25
+                    g[1,0] = -0.
+                    m[1,0,last,64] = -2.**127
+                    # Genuine competition appears only in the final
+                    # token tile and at the final supported key. A
+                    # minimum subnormal upstream and message must not
+                    # be mistaken for zero, even when a native dot loses
+                    # the tiny contribution next to the common large one.
+                    p[1,1,[0,last]] = torch.tensor([.5,.25],device=device)
+                    g[1,1,[0,129,130]] = torch.tensor([1.,tiny,2.**100],device=device)
+                    m[1,1,[0,last],0] = 2.**100
+                    m[1,1,last,129] = 1.
+                    m[1,1,last,130] = tiny
+                    p[1,2] = .125  # unselected
+                    q[...,0] = .5
+                    q[...,last] = tiny
+                    fg = torch.zeros_like(m)
+                    fg[0,0,0,0] = -2.**100
+                    fg[0,1,1,1] = -tiny
+                    fg[0,2,0,0] = 3.
+                    fg[1,0,last,64] = -tiny
+                    c = torch.full((2,3,1,tokens),.5,device=device)
+                    scale = torch.tensor([[1.,-1.,-0.],[tiny,2.**100,1.]],device=device)
+                    count = torch.tensor([[131.,7.,1.],[131.,131.,1.]],device=device)
+                    candidates = torch.zeros_like(m,dtype=torch.bool)
+                    for b,j in ((0,0),(0,1),(0,2),(1,0),(1,1)):
+                        for k in (0,1,last):
+                            candidates[b,j,k,[0,1,64,130]] = True
+                    initial = torch.full_like(m,-0.)
+                    initial[1,2] = 17.
+                    logit_initial = torch.full_like(p,-0.)
+                    logit_initial[1,2] = -17.
+                    rows = torch.arange(5,device=device)
+                    # Independent exact reference computes D only on
+                    # supported keys, not the production comparison.
+                    pp,qq,mm,gg,ff,cc,nn,ss = [
+                        v.cpu() for v in (p,q,m,g,fg,c,count,scale)]
+                    weighted = {}
+                    for b,j in ((0,0),(0,1),(0,2),(1,0),(1,1)):
+                        prob = list(map(F,pp[b,j].tolist()))
+                        upstream = list(map(F,gg[b,j].tolist()))
+                        dot = {k:sum((F(v)*u for v,u in zip(mm[b,j,k].tolist(),upstream)),Fraction())
+                               for k,pk in enumerate(prob) if pk}
+                        mass = sum(prob)
+                        moment = sum((prob[k]*d for k,d in dot.items()),Fraction())
+                        weighted[b,j] = [pk*(mass*dot[k]-moment) if pk else Fraction()
+                                         for k,pk in enumerate(prob)]
+                    expected_work = 2 * (1 if width <= 1024 else 2)
+                    with patch.object(sc,"_product_row_digits",wraps=sc._product_row_digits) as dots:
+                        logit = sc._cross_pool_logit_values(p,m,g,rows,logit_initial)
+                    self.assertEqual(sum(call.args[1][0].numel()
+                                         for call in dots.call_args_list),expected_work)
+                    logit_bits = logit.contiguous().view(torch.int32).cpu()
+                    for (b,j),values in weighted.items():
+                        self.assertEqual(logit_bits[b,j].tolist(),
+                                         [_rational_reference_bits(v) for v in values])
+                    self.assertTrue(torch.equal(logit_bits[1,2],
+                                                 logit_initial[1,2].view(torch.int32).cpu()))
+                    self.assertTrue(weighted[1,1][0] < 0 < weighted[1,1][last])
+                    for scaled in (False,True):
+                        with patch.object(sc,"_product_row_digits",wraps=sc._product_row_digits) as dots:
+                            actual = sc._cross_pool_feature_values(
+                                p,q,m,g,count,candidates,initial,
+                                fusion_g=fg,fusion_coeff=c,
+                                row_scale=scale if scaled else None)
+                        self.assertEqual(sum(call.args[1][0].numel()
+                                             for call in dots.call_args_list),expected_work)
+                        self.assertTrue(all(call.args[1][0].numel() <= 1024
+                                            for call in dots.call_args_list))
+                        bits = actual.contiguous().view(torch.int32).cpu()
+                        sel = candidates.cpu()
+                        self.assertTrue(torch.equal(bits[~sel],
+                            initial.contiguous().view(torch.int32).cpu()[~sel]))
+                        for b,j,k,t in sel.nonzero().tolist():
+                            factor = F(float(ss[b,j])) if scaled else Fraction(1)
+                            value = (factor*(weighted[b,j][k]/F(float(nn[b,j]))+
+                                      F(float(qq[b,j,k]))*F(float(gg[b,j,t])))+
+                                      F(float(ff[b,j,k,t]))*F(float(cc[b,j,0,t])))
+                            self.assertEqual(int(bits[b,j,k,t]),
+                                             _rational_reference_bits(value),(b,j,k,t,scaled))
 
     def test_cross_pool_feature_vjp_exact_zero_mean_partition(self):
         """EC-263: zero means do not divide; nonzero integer tails still do."""

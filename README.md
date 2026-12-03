@@ -1,14 +1,14 @@
-# RGFormer · v4.1.263 / EC-263
+# RGFormer · v4.1.264 / EC-264
 
-**当前状态：** EC-263 已完成生产精确恢复资源整改及直接相关 CPU 功能回归；目标环境与真实数据学习待统一验收。
+**当前状态：** EC-264 已完成生产精确恢复资源整改及直接相关 CPU 功能回归；目标环境与真实数据学习待统一验收。
 
-**本轮基线：** 输入 v4.1.262 / Git `fd50266f6c890bf64129c685481e23bde3c6e5bc`，输出 v4.1.263 / EC-263，下一次有明确生产问题的施工编号 EC-264。
+**本轮基线：** 输入 v4.1.263 / Git `05998792393d3481e8dcc7a17de6a01d91d72692`，输出 v4.1.264 / EC-264，下一次有明确生产问题的施工编号 EC-265。
 
-**Geometry EMA 早期双池化 VJP 的非零概率支持与有界精确点积复用：** 依据 DESIGN §3.3 / §8.3，自主选择 EC-245–248/261 共享精确恢复入口 `_cross_pool_residual_blocks` 的重复整数收缩问题。已选中有限源行的私有 logit VJP 为 L_i=p_i*(P*D_i-W)，D_i=Σ_t g_t*m_it，P=Σ_i p_i，W=Σ_i p_i*D_i；早期特征 VJP 继续使用 EC-261 的均值商余及 direct/fusion 联合舍入。旧版每个 key 均构造 D，并在矩计算、残差计算两遍重复构造。新版按实际 FP32 存储 magnitude word 选择非零 p，正负零不产生 D，次正规数仍进入全部 P/W 和 D 计算。零 p 的 D 占位为零，因为两个调用者都在任何舍入前乘原 p；不是对原概率近似截断或重新归一化。单个 key block 覆盖当前行块时，直接复用已生成的只读 canonical D/prob bank；宽行仍按原 1024 lane 上限两遍流式计算，不缓存完整宽行。原 p/q、候选范围、完整存储概率质量、有效 count、padding、未选中位模式、商余、真实非有限源隔离、前向/JVP、普通解析高阶图、门控参数 VJP、后续整行恢复、模型结构、训练目标、配置与权重 schema 不变。
+**Geometry EMA 早期双池化 VJP 的严格零竞争行短路：** 依据 DESIGN §3.3 / §8.3，自主选择 EC-262/263 之后早期双池化共享残差恢复的冗余宽整数运算。对已选中有限源行，L_i=p_i*(P*D_i-W)，D_i=Σ_t g_t*m_it，P=Σ_i p_i，W=Σ_i p_i*D_i。如果存储非零 p 支持至多一个 key，或所有支持 key 在每个存储非零 g token 的消息完全相同，则 L_i 对所有 key 严格为零，不依赖 P=1。新 `_cross_pool_common_rows` 按原 row chunk 比较 FP32 存储 word，正负零数值相等，任何非零次正规数保持活跃；仅比较真正参与点积的 key/token，最多1024 key lane×64 token 的消息 tile，发现不同的行立即退出预检。在 `_cross_pool_residual_blocks` 将可证明零竞争的行与真正竞争行分区；零行以 None 表示已乘 p 的严格零均值/logit 项，直接绕过 D、P/W、宽整数残差与 logit 舍入银行。未证明为零的行继续使用 EC-262 的完整概率矩、支持点积与有界单块复用/宽行两遍流式。两个消费者保持原索引：logit 写入严格正零，特征 VJP 仍按 EC-263 联合舍入 direct/fusion，非零均值保留原 floor/余数与 RN-even。不按浮点舍入 dot、概率或幅值阈值删除竞争项；不改变候选范围、有效 count、存储 p/q、padding、未选中位模式、真实非有限源隔离、前向/JVP、普通解析高阶图、后续整行恢复、门控参数 VJP、模型结构、训练公式、配置与权重 schema。
 
-**实际功能证据：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，CUDA 不可用，OMP/MKL/OpenBLAS=2。真实双组零深度 Geometry EMA FP32 模块各有65个有效 token、2个 padding token、另一个全空 batch。用输入 Git 原版共享残差函数与新版比较，独立/共享参数模式均保持实际前向、输入梯度、pointwise bias、gate scale/bias 梯度存储位完全一致。每种模式密集概率场景3次恢复调用，精确 D 收缩处理量24→12个 key；稀疏概率场景6次恢复调用，96→24个 key。新增两项测试通过（0.936s）：独立 Fraction/RN-even 位参考涵盖非连续布局、7/1031 key 的单块/宽行、空支持块、正负零、次正规 p、非单位质量、单支持/全零支持、真实零概率高幅值消息、原候选索引、未选中值、padding，核对两个消费者的实际 D 处理量与1024 lane边界；真实双组 FP32/CPU BF16 共享/独立参数使用 p=q=(.5,.5,0,0)，65 token 中64个成对正负上游，验证解析输入 VJP、零参数梯度、实际输出及 padding。Geometry EMA 全类与真实两板三步 checkpoint forward AD 同批53项全部通过（15.907s，0失败/错误/跳过）。
+**实际功能证据：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，CUDA 不可用，OMP/MKL/OpenBLAS=2。输入 EC-263 实际稀疏双组测试通过（1.331s），确认每个恢复调用仍对所有非零支持 key 构造 D。直接对照输入原 `_cross_pool_residual_blocks` 和新版在真实双组零深度 FP32 Geometry EMA：65个有效 token（64个成对正负上游）、2个 padding、另一个全空 batch，密集与稀疏公共消息各有6次恢复调用。共享/独立模式中密集精确 D key lane 48→0，稀疏24→0，实际前向、输入梯度、pointwise bias、gate scale/bias 梯度合并字节 SHA256 新旧逐例一致。新增独立 Fraction/RN-even 位参考覆盖5/1031 key、131 token、非连续布局、混合零/竞争行、非单位概率质量、最小次正规 p/g/message、正负零、单/空支持、全零上游、无贡献消息差异、晚 token tile 与末 key 的真实微小竞争、正负 scale、联合 direct/fusion 和未选中位模式。更新两项 EC-262 工作量断言以反映零竞争短路，保留原独立位级和真实梯度参考。定向5项通过（1.937s）；Geometry EMA 全类及真实两板三步 checkpoint forward AD 同批56项全部通过（22.401s，0失败/错误/跳过，退出0）。真实共享/独立模块 FP32 与 CPU BF16 功能覆盖通过；宿主无关 spreadsheet warmup 和 Torch JIT 弃用警告不影响 unittest 结果。
 
-**待验边界：** 本轮只改变已选中有限源的精确恢复资源；不扩大候选、不保证全域正确舍入。新增存储支持索引可能导致 CUDA 同步，稀疏 gather 与密集路径的实际成本仍须实测；宽行仍重算非零支持的 D。所记录的是精确 D 的 key 处理量减少，不等于整网加速、真实候选率、显存或吞吐改善。目标 Windows/Python3.11/CUDA FP32/BF16、FTZ/次正规概率、支持索引、跨块进位及最终 RN-even、密集/稀疏/宽行资源、默认容量与长序列、真实数据库学习、正常 EOS、真实 TensorBoard、第三方 PLY、完整 P5 继续累计待验。上游已失位、下游 BF16/梯度累积精度、极端高阶 AD 与 torch.func/vmap 原限制不变。未重跑全量 test_core、完整 CLI/训练引擎与非 EMA 完整 Observation/SpatialAttention/Hierarchy；EC-01 至 EC-261 原有效待验、历史证据及 P0–P5 状态保留。
+**待验边界：** 本轮只对已选中有限源的严格结构零竞争做资源整改，不扩大恢复候选或承诺全域正确舍入；不同消息但精确 D 相同仍由原整数路径处理。新增有限 tile 的存储比较、支持索引和紧凑行分区可能引起 CUDA 同步，真实竞争行增加预检，长公共消息行可能扫描全部支持；所记录的 D lane 减少不是设备耗时、峰值显存或整网吞吐保证。目标 Windows/Python3.11/CUDA FP32/BF16、存储次正规/FTZ、跨 key/token tile、混合行映射、原 RN-even（含负舍入零及真上/下溢）、实际候选与公共消息比例、默认容量及长序列资源、真实数据库学习、正常 EOS、真实 TensorBoard、第三方 PLY、完整 P5 继续累计待验。上游已失位、下游 BF16/梯度累积精度、极端高阶 AD 与 torch.func/vmap 原限制不变。未重跑全量 test_core、完整 CLI/训练引擎或非 EMA 完整 Observation/SpatialAttention/Hierarchy；EC-01 至 EC-263 全部原有效待验、历史证据及 P0–P5 状态保留。
 
 **输入 v4.1.243 的历史全量核验（非本版重跑）：** 完整 `python -m unittest -v test_core` 实际执行 686 项：676 通过、10 跳过、0 失败、0 错误，349.549s，退出码 0。目标 CUDA 与真实 TensorBoard 共10项跳过；完整证据与实际 workflow 见 `FINAL_PACKAGE_CHECK.txt`。
 
@@ -39,7 +39,7 @@
 | `tools/check_package.py` | 标准库联调材料核验脚本（不是模型实现或生产数据审查器） |
 | `PACKAGE_CHECK.txt` | 原施工包静态/人工样例检查记录 |
 | `FINAL_PACKAGE_CHECK.txt` | 恢复施工基线、本轮实测与原 EC-243 历史交付记录（非模型验收报告） |
-| `CONSTRUCTION_REPORT.md` | 当前施工证据、关键历史实测及最新 EC-263 记录 |
+| `CONSTRUCTION_REPORT.md` | 当前施工证据、关键历史实测及最新 EC-264 记录 |
 | `DEFERRED_VALIDATION.md` | 累计环境待验证事项及后续联调要求 |
 | `VERSION` | 工程交付版本（独立于技术规范版本） |
 | `SHA256SUMS.txt` | 当前施工快照完整性清单 |
@@ -78,7 +78,7 @@ py -3.11 -m venv .venv
 
 可直接使用以下开工指令：
 
-> 以本包 v4.1.263 / EC-263 为当前基线接续施工，下一次有效生产修复编号 EC-264。先核对 FINAL_PACKAGE_CHECK.txt 中最近一次实际回归。通读 AGENTS.md、DESIGN、DATA_SPEC、整体施工方案、当前状态、最新实测证据及待验事项；继承全部现有实现，按正式规范选择一个有明确证据、实际价值的工程问题必要时完成下一项有明确证据的 EC。先复现再修复，执行真实相关回归，保留设计、配置、数据契约、完整跨步梯度、统一生成及既有测试。记录实际结果和边界；完成生产修复后同步工程版本并交付完整精简 ZIP。若仅完成诊断、尚无真实修复或环境受限，如实记录，不虚增 EC。目标设备和真实数据库实测按 DESIGN §11.2 统一推进。
+> 以本包 v4.1.264 / EC-264 为当前基线接续施工，下一次有效生产修复编号 EC-265。先核对 FINAL_PACKAGE_CHECK.txt 中最近一次实际回归。通读 AGENTS.md、DESIGN、DATA_SPEC、整体施工方案、当前状态、最新实测证据及待验事项；继承全部现有实现，按正式规范选择一个有明确证据、实际价值的工程问题必要时完成下一项有明确证据的 EC。先复现再修复，执行真实相关回归，保留设计、配置、数据契约、完整跨步梯度、统一生成及既有测试。记录实际结果和边界；完成生产修复后同步工程版本并交付完整精简 ZIP。若仅完成诊断、尚无真实修复或环境受限，如实记录，不虚增 EC。目标设备和真实数据库实测按 DESIGN §11.2 统一推进。
 
 当前训练优化执行引擎、自主生成、几何评分、固定集合正式评价及权重文件闭环已实现。训练、独立 JSON、checkpoint 评价及推理 CLI 均已接通正式后端；失败路径以非零退出码结束，不生成虚假的模型、预测或指标。包内不包含预训练权重或真实数据。
 

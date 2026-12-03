@@ -1,3 +1,25 @@
+RGFormer v4.1.264 / EC-264
+输入 Git：05998792393d3481e8dcc7a17de6a01d91d72692
+输入 ZIP SHA256：6cf8faef1a0f1d81a51a2a8a79b8c43aaadc2b1543caf10b36ec96c30517725d
+本轮：Geometry EMA 早期双池化 VJP 的严格零竞争行短路
+
+生产：依据 DESIGN §3.3 / §8.3，自主选择 EC-262/263 之后早期双池化共享残差恢复的冗余宽整数运算。对已选中有限源行，L_i=p_i*(P*D_i-W)，D_i=Σ_t g_t*m_it，P=Σ_i p_i，W=Σ_i p_i*D_i。如果存储非零 p 支持至多一个 key，或所有支持 key 在每个存储非零 g token 的消息完全相同，则 L_i 对所有 key 严格为零，不依赖 P=1。新 `_cross_pool_common_rows` 按原 row chunk 比较 FP32 存储 word，正负零数值相等，任何非零次正规数保持活跃；仅比较真正参与点积的 key/token，最多1024 key lane×64 token 的消息 tile，发现不同的行立即退出预检。在 `_cross_pool_residual_blocks` 将可证明零竞争的行与真正竞争行分区；零行以 None 表示已乘 p 的严格零均值/logit 项，直接绕过 D、P/W、宽整数残差与 logit 舍入银行。未证明为零的行继续使用 EC-262 的完整概率矩、支持点积与有界单块复用/宽行两遍流式。两个消费者保持原索引：logit 写入严格正零，特征 VJP 仍按 EC-263 联合舍入 direct/fusion，非零均值保留原 floor/余数与 RN-even。不按浮点舍入 dot、概率或幅值阈值删除竞争项；不改变候选范围、有效 count、存储 p/q、padding、未选中位模式、真实非有限源隔离、前向/JVP、普通解析高阶图、后续整行恢复、门控参数 VJP、模型结构、训练公式、配置与权重 schema。
+
+功能验证：Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，CUDA 不可用，OMP/MKL/OpenBLAS=2。输入 EC-263 实际稀疏双组测试通过（1.331s），确认每个恢复调用仍对所有非零支持 key 构造 D。直接对照输入原 `_cross_pool_residual_blocks` 和新版在真实双组零深度 FP32 Geometry EMA：65个有效 token（64个成对正负上游）、2个 padding、另一个全空 batch，密集与稀疏公共消息各有6次恢复调用。共享/独立模式中密集精确 D key lane 48→0，稀疏24→0，实际前向、输入梯度、pointwise bias、gate scale/bias 梯度合并字节 SHA256 新旧逐例一致。新增独立 Fraction/RN-even 位参考覆盖5/1031 key、131 token、非连续布局、混合零/竞争行、非单位概率质量、最小次正规 p/g/message、正负零、单/空支持、全零上游、无贡献消息差异、晚 token tile 与末 key 的真实微小竞争、正负 scale、联合 direct/fusion 和未选中位模式。更新两项 EC-262 工作量断言以反映零竞争短路，保留原独立位级和真实梯度参考。定向5项通过（1.937s）；Geometry EMA 全类及真实两板三步 checkpoint forward AD 同批56项全部通过（22.401s，0失败/错误/跳过，退出0）。真实共享/独立模块 FP32 与 CPU BF16 功能覆盖通过；宿主无关 spreadsheet warmup 和 Torch JIT 弃用警告不影响 unittest 结果。
+
+| 共享参数 | 概率场景 | D key lane 旧→新 | 合并输出 SHA256（新旧一致） |
+| --- | --- | ---: | --- |
+| 否 | 密集 | 48→0 | `75bb92c4923ed58418723ea57a01b5f505531cf5186ff763bc628f684dd3c381` |
+| 否 | 稀疏 | 24→0 | `6cec3ae74c2c704c9f84518647c0da087fe09ca591f5591e82206c194287ad21` |
+| 是 | 密集 | 48→0 | `d5a6595ca4cfca26afd284eb616d4ab2ec9a8efd45e7b7bc1058b5a105c9ec77` |
+| 是 | 稀疏 | 24→0 | `ed02efc2a45f0bdbf0172d4fcbe064ffc2ca1c95c5ef85d2c7bf1ae0a30c1d35` |
+
+未验证：本轮只对已选中有限源的严格结构零竞争做资源整改，不扩大恢复候选或承诺全域正确舍入；不同消息但精确 D 相同仍由原整数路径处理。新增有限 tile 的存储比较、支持索引和紧凑行分区可能引起 CUDA 同步，真实竞争行增加预检，长公共消息行可能扫描全部支持；所记录的 D lane 减少不是设备耗时、峰值显存或整网吞吐保证。目标 Windows/Python3.11/CUDA FP32/BF16、存储次正规/FTZ、跨 key/token tile、混合行映射、原 RN-even（含负舍入零及真上/下溢）、实际候选与公共消息比例、默认容量及长序列资源、真实数据库学习、正常 EOS、真实 TensorBoard、第三方 PLY、完整 P5 继续累计待验。上游已失位、下游 BF16/梯度累积精度、极端高阶 AD 与 torch.func/vmap 原限制不变。未重跑全量 test_core、完整 CLI/训练引擎或非 EMA 完整 Observation/SpatialAttention/Hierarchy；EC-01 至 EC-263 全部原有效待验、历史证据及 P0–P5 状态保留。
+
+交付：完整源代码、规范、配置、测试、联调样例与原 Git 历史；追加一个 EC-264 提交，不进行远程推送。SHA256SUMS.txt 覆盖除自身外的全部跟踪工作树文件。原 PACKAGE_CHECK.txt 仅为历史静态材料证据。目标环境统一验证按 README §7 / DESIGN §11.2。
+
+---------------- 历史证据（保留，不视为本轮重跑） ----------------
+
 RGFormer v4.1.263 / EC-263
 输入 Git：fd50266f6c890bf64129c685481e23bde3c6e5bc
 输入 ZIP SHA256：54e28b1f0cc8f28ebd625b3f465675cb377ca5c3741099b777fb5dda39e729b5

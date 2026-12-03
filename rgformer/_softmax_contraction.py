@@ -518,6 +518,52 @@ def joint_softmax_contraction_sum(logits_a, weights_a, messages_a,
         return ad.make_dual(primal, repaired)
 
 
+def _cross_pool_common_rows(p, messages, g, ix):
+    """Prove a zero weighted mean/logit term using only stored FP32 words.
+
+    With at most one supported key, or identical messages on all
+    supported keys at every token with nonzero upstream, the exact
+    p_i * (P*D_i-W) vanishes for every key. No assumption that P=1
+    is needed. Zero-probability keys and signed-zero upstream tokens
+    cannot affect that identity; subnormal words remain supported.
+
+    Inspect bounded key/token tiles of the selected finite-source rows.
+    Once a row differs, stop inspecting it and let the exact streamed
+    contraction handle it. This is a sufficient structural proof only,
+    not a tolerance or a test of the rounded dot products.
+    """
+    width, tokens = messages.shape[-2:]
+    support = _stored_fp32_nonzero(p[ix])
+    count = support.shape[0]
+    common = torch.ones(count, dtype=torch.bool, device=p.device)
+    live = (support.sum(-1) > 1).nonzero(as_tuple=True)[0]
+    if not live.numel():
+        return common
+    anchor = support.to(torch.int32).argmax(-1)
+    key_chunk = max(1, 1024 // count)
+    # At most 1024 key lanes x 64 tokens per comparison tile.
+    for t in range(0, tokens, 64):
+        end = min(t + 64, tokens)
+        active = _stored_fp32_nonzero(g[ix + (slice(t, end),)])
+        if not active[live].any():
+            continue
+        for k in range(0, width, key_chunk):
+            stop = min(k + key_chunk, width)
+            at = tuple(v[live] for v in ix)
+            ref = messages[at + (anchor[live], slice(t, end))]
+            ref = ref.contiguous().view(torch.int32).unsqueeze(-2)
+            words = messages[at + (slice(k, stop), slice(t, end))]
+            words = words.contiguous().view(torch.int32)
+            same = (words == ref) | (((words | ref) & 0x7fffffff) == 0)
+            different = ((~same) & support[live, k:stop, None]
+                         & active[live, None, :]).any(dim=(-2, -1))
+            common[live[different]] = False
+            live = live[~different]
+            if not live.numel():
+                return common
+    return common
+
+
 def _cross_pool_residual_blocks(p, messages, g, rows):
     """Stream unrounded private channel-softmax residuals.
 
@@ -533,12 +579,32 @@ def _cross_pool_residual_blocks(p, messages, g, rows):
     bounded dot bank when the row chunk fits in one key block, rather
     than reconstructing it for the residual pass. Wider rows retain
     the two-pass streaming bound, not a full-width integer cache.
+
+    EC-264: split structurally zero-competition rows before building
+    the dot/moment banks. A None residual denotes an exactly zero
+    *weighted* mean/logit term on that block, including unsupported
+    keys whose unweighted residual need not be zero. Both consumers
+    can bypass integer residual rounding without altering their
+    independent direct/fusion terms.
     """
     width, tokens = messages.shape[-2:]
     g_bank = g.unsqueeze(-2).expand_as(messages)
     row_chunk = min(64, max(1, 1024 // width))
     for start in range(0, rows.numel(), row_chunk):
         ids = rows[start:start + row_chunk]
+        ix = torch.unravel_index(ids, p.shape[:-1])
+        common = _cross_pool_common_rows(p, messages, g, ix)
+        zero_ids = ids[common]
+        if zero_ids.numel():
+            zero_ix = torch.unravel_index(zero_ids, p.shape[:-1])
+            zero_chunk = max(1, 1024 // zero_ids.numel())
+            for k in range(0, width, zero_chunk):
+                stop = min(k + zero_chunk, width)
+                q = p[zero_ix + (slice(k, stop),)].reshape(-1)
+                yield zero_ix, k, stop, q, None
+        ids = ids[~common]
+        if not ids.numel():
+            continue
         ix = torch.unravel_index(ids, p.shape[:-1])
         count = ids.numel()
         key_chunk = max(1, 1024 // count)
@@ -604,8 +670,14 @@ def _cross_pool_logit_values(p, messages, g, rows, ordinary):
     """EC-245: round the selected private logit VJP in logit units."""
     result = ordinary.clone()
     for ix, k, stop, q, residual in _cross_pool_residual_blocks(p, messages, g, rows):
-        values = _round_scaled_fp32_radix(residual, q, -447)
-        result[ix + (slice(k, stop),)] = values.reshape(q.numel() // (stop-k), stop-k)
+        at = ix + (slice(k, stop),)
+        if residual is None:
+            # Exact real zero has the same positive-zero representation
+            # as the integer bank's final rounding.
+            result[at] = 0.
+        else:
+            values = _round_scaled_fp32_radix(residual, q, -447)
+            result[at] = values.reshape(q.numel() // (stop-k), stop-k)
     return result
 
 
@@ -764,7 +836,10 @@ def _cross_pool_feature_values(p, other_p, messages, g, count, candidates, ordin
             scale_int = _fp32_word_integer(scale_word)
             scale_neg = scale_word < 0
             potential &= (scale_word[key_row] & 0x7fffffff) != 0
-        live = potential.nonzero(as_tuple=True)[0]
+        # The upstream common-row proof has already eliminated the
+        # entire weighted mean, including when p or scale is nonzero.
+        live = (chosen.new_empty(0) if residual is None else
+                potential.nonzero(as_tuple=True)[0])
         if live.numel():
             magnitude, negative = _radix_magnitude(residual[chosen[live]])
             nonzero = magnitude.ne(0).any(-1).nonzero(as_tuple=True)[0]
