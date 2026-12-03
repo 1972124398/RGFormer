@@ -2417,6 +2417,61 @@ def _validate_geometry_metadata(doc, reference):
                 raise DataError(f"invalid {key}")
 
 
+class _GeometryPatchIds:
+    """Exact per-document uniqueness, compact for consecutive patch IDs.
+
+    A closed integer interval represents every ID between its endpoints;
+    IDs outside it are kept individually. The interval is anchored at the
+    first explicit ID, not at a particular patch position or sign. A new
+    adjacent ID extends the interval and absorbs any now-adjacent sparse
+    IDs. This is only a validation representation: it never changes the
+    input IDs, patch order, optional-ID semantics or integer range.
+    """
+
+    __slots__ = ("_low", "_high", "_sparse")
+
+    def __init__(self):
+        self._low = self._high = None
+        self._sparse = None
+
+    def add(self, value):
+        """Return True for a new validated integer, False for a duplicate."""
+        low, high = self._low, self._high
+        if low is None:
+            self._low = self._high = value
+            return True
+        if low <= value <= high:
+            return False
+
+        sparse = self._sparse
+        if value == high + 1:
+            high = value
+            if sparse is not None:
+                while high + 1 in sparse:
+                    high += 1
+                    sparse.remove(high)
+                if not sparse:
+                    self._sparse = None
+            self._high = high
+        elif value == low - 1:
+            low = value
+            if sparse is not None:
+                while low - 1 in sparse:
+                    low -= 1
+                    sparse.remove(low)
+                if not sparse:
+                    self._sparse = None
+            self._low = low
+        else:
+            if sparse is None:
+                self._sparse = {value}
+            elif value in sparse:
+                return False
+            else:
+                sparse.add(value)
+        return True
+
+
 def _store_geometry_patch(params, row, patch, i, reference, ids):
     """Shared schema validation for full-document and compact readers."""
     if type(patch) is not dict:
@@ -2425,9 +2480,8 @@ def _store_geometry_patch(params, row, patch, i, reference, ids):
         raise DataError("reference cannot contain generation/termination/step")
     if "patch_id" in patch:
         pid = patch["patch_id"]
-        if type(pid) is not int or pid in ids:
+        if type(pid) is not int or not ids.add(pid):
             raise DataError(f"patches[{i}]: invalid/duplicate patch_id")
-        ids.add(pid)
     if "step" in patch and type(patch["step"]) is not int:
         raise DataError(f"patches[{i}]: step must be integer")
     params["center"][row] = _vector(patch.get("center"), 3, f"patches[{i}].center")
@@ -2446,7 +2500,7 @@ def _read_geometry_patch_bank(reader, reference):
         raise DataError("invalid patches array")
     reader.expect("[")
     blocks = []
-    ids = set()
+    ids = _GeometryPatchIds()
     n = 0
     limit = _GEOMETRY_JSON_PATCH_BLOCK
     if reader.peek() != "]":
@@ -2545,7 +2599,7 @@ def read_geometry_json(path: str | Path, *, reference: bool = True,
         if type(patches) is not list or (reference and not patches):
             raise DataError("invalid patches array")
         params = _geometry_arrays(len(patches))
-        ids = set()
+        ids = _GeometryPatchIds()
         for i, patch in enumerate(patches):
             _store_geometry_patch(params, i, patch, i, reference, ids)
         return GeometryRecord(params, doc)

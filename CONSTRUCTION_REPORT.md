@@ -1,3 +1,34 @@
+# RGFormer 施工证据 · v4.1.313 / EC-313
+
+## EC-313：几何 JSON 板件 ID 精确区间去重
+
+当前基线：v4.1.313 / EC-313；输入 v4.1.312 / `777e04dc5b7e69826a282fce9a1e0cdb00508030`（ZIP SHA256 `4e81f7c3381f1df8d4ec6a7949917793a5af84d67a164852f8cda44db70c4d01`）；下一次有效生产修复为 EC-314。
+
+**本轮生产优化：几何 JSON 板件 ID 精确区间去重。** 完整文档和流式精简读取共用 `_GeometryPatchIds`：首个显式整数 ID 建立闭区间，相邻新 ID 扩展端点并吸收已记录的相邻稀疏 ID；非相邻 ID 由按需集合精确记录，全部吸收后释放集合。正常连续编号不再逐板持有 Python 整数与集合槽位。任意乱序、负数、大整数、缺省 ID 的原有语义与重复拒绝保持；不引入排序、重编号、概率去重或固定 ID 位宽限制。保持 JSON schema、板件次序、FP64 参数、元数据、模型、采样、生成、监督、正式配置和依赖不变。
+
+### 生产问题与实现
+
+EC-311 的流式读取避免了完整 patches 对象图，但仍为每个显式 ID 保存 Python 整数和 set 槽位；正常预测按连续编号写出，此开销可由两个闭区间端点精确表示。此次采用单一锚定区间加惰性精确稀疏集合，兼容任意合法整数；吸收操作只移除已存在的相邻 ID，重复仍严格拒绝，缺省字段不加入身份记录。两种读取方式共用原 `_store_geometry_patch` 验证。无格式升级、概率假阳性、排序或模型改动。
+
+### 实际功能证据
+
+**实测与验证状态：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5；直接相关 67 项实际 CPU 功能测试全部通过（30.270s，0 失败/错误/跳过），包括 EC-312 此前未执行的真实推理测试。新增两项专项回归，覆盖区间双向扩展、稀疏吸收、乱序及大整数、缺省与非法 ID、完整/流式读取及分块边界。50 万连续 ID 的独立 tracemalloc 跟踪峰值 35,230,058→248 字节；50,000 板件真实精简读取四字段 SHA256 及非 patches 元数据一致，整次读取跟踪峰值 12,138,925→12,137,636 字节，基本不变；本轮证据仅支持连续 ID 记录开销降低，不证明整次解析内存或耗时普遍改善。
+
+运行命令：`python -m unittest -q tests.foundation_data.TestStrictData tests.foundation_data.TestSnapshot tests.geometry_metrics.TestIndependentGeometryCLI tests.inference_exports`。测试涉及严格数据读取、快照/数据集、独立几何评价与完整推理导出；退出码 0。环境存在与本工程无关的 spreadsheet runtime 启动提示，不影响实际测试退出状态。
+
+- `tests.foundation_data.TestStrictData.test_geometry_patch_id_tracker_preserves_exact_set_semantics`
+- `tests.foundation_data.TestStrictData.test_geometry_json_patch_ids_sparse_bridged_and_optional`
+
+合成对照：使用同一 8,225,948 字节、50,000 板件文件，原新实际生产 `read_geometry_json(reference=False, retain_patches=False)` 均返回相同四字段字节摘要和非 patches 元数据。跟踪耗时约 3.3990→3.4997 秒；连续 500,000 ID 独立测试跟踪耗时约 0.3237→0.4639 秒。整次读取峰值受数值银行拼接等支配，不能将去重结构降幅视作整次解析的降幅。跟踪结果是当前环境合成单次数据，不是 RSS 或性能验收。
+
+**剩余边界：** 任意稀疏或离群起始 ID 仍可能需要 O(N) 精确集合；部分吸收后非空集合的底层容量可能暂留，完全吸收时释放。板件 FP64 数组、最终分块拼接、单条 JSON 值、原有元数据仍消耗内存；连续 ID 独立测试用时略增，未声称加速。真实目标 Windows/Python3.11/CUDA BF16、实际大规模长序列 RSS 和读取耗时、全套 test_core、真实数据库学习、P5 及其余历史有效待验统一保留。EC-312 本轮实际 CPU 已通过，目标文件系统、磁盘压力、取消、真实大扫描等仍待验。
+
+### 交付
+
+递增 VERSION 和包版本至 4.1.313，新增一个 EC-313 本地 Git 提交；继承全部规范、配置、样例、既有测试、历史提交与累计待验。下一轮有效施工 EC-314。
+
+---
+
 # RGFormer 施工证据 · v4.1.312 / EC-312
 
 ## EC-312：独立推理完整 XYZ 私有暂存与全扫描早释放

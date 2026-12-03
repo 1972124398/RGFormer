@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.312 / EC-312。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-311 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.313 / EC-313。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-312 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
 
 ## P0 · 数据与基础接口
 
@@ -1426,7 +1426,8 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项实�
 
 - [x] 生产实现：输入 XYZ 私有完整 PLY 准备/最终无覆盖发布分离，最多4096顶点分块有限性验证及写出；不保留 writer 的来源数组，采样后释放全扫描，点数记录、已有生成/预测输出语义和原字节格式保持。
 - [x] 可用环境的纯 NumPy/标准库源码节点隔离测试5项通过；200万点输出 SHA256 相同，写入额外跟踪分配峰值6,001,191→204,991字节（96.58%下降），不是 RSS 或真实推理性能。改动源码/测试语法编译通过。
-- [ ] 实际 PyTorch 推理、真实底层存储释放、ADD/EOS 与全部共享导出/权重/评价回归：本轮环境无 torch，普通 unittest 导入阶段阻塞。新增完整功能回归代码并保留历史全部待验。
+- [x] EC-312 当时无 torch；EC-313 实际 CPU 执行完整 `tests.inference_exports` 通过，包含真实推理、底层存储释放、ADD/EOS、准备失败和发布冲突回归。
+- [ ] 其余全部共享导出/权重/评价/生成测试及目标设备回归仍集中待验；不以本次局部通过代替全量验收。
 - [ ] 目标 Windows/Python3.11/CUDA BF16、真实大扫描采样后生命周期、完整 PLY 暂存期间磁盘压力/失败、特殊文件系统、强制取消与残留文件处置、真实 RSS/端到端用时、完整 test_core/第三方 PLY/P5 集中待验。
 
 专项入口：
@@ -1439,3 +1440,17 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项实�
 - `tests.inference_exports.TestRealInference.test_inference_reservation_failure_and_group_export_retry`
 - `tests.inference_exports.TestPLYGeometry.test_atomic_result_publication_failure_and_late_conflict`
 - `python -m unittest -q tests.inference_exports tests.geometry_metrics tests.checkpoint_files tests.generation`（统一待验）
+
+
+## EC-313 · 几何 JSON 板件 ID 精确区间去重
+
+- [x] 生产实现：完整/精简几何 JSON 读取共用连续 ID 闭区间和精确稀疏集合，保持全部 ID 合法性与重复检查，不改参数、元数据及顺序。
+- [x] 本轮真实 CPU 相关 67 项全部通过，包括两项新增专项及上一轮的真实推理测试；50,000 板件完整精简读取结果与基线四字段 SHA256 和非 patches 元数据一致。
+- [x] 独立连续 ID 测量峰值 35,230,058→248 字节；整次精简读取跟踪峰值基本不变，未将局部结果外推为 RSS 或端到端加速。
+- [ ] 真实长序列（连续、乱序与稀疏 ID 混合）RSS、用时、真实数据库/预测文件以及目标 Windows/CUDA、完整 test_core 和 P5 统一待验。
+
+专项入口：
+
+- `tests.foundation_data.TestStrictData.test_geometry_patch_id_tracker_preserves_exact_set_semantics`
+- `tests.foundation_data.TestStrictData.test_geometry_json_patch_ids_sparse_bridged_and_optional`
+- `python -m unittest -q tests.foundation_data.TestStrictData tests.foundation_data.TestSnapshot tests.geometry_metrics.TestIndependentGeometryCLI tests.inference_exports`（本轮真实 CPU 已通过；目标环境统一复验）

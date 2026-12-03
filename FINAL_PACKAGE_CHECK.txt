@@ -1,3 +1,16 @@
+RGFormer v4.1.313 / EC-313 施工交付证据
+输入 Git：777e04dc5b7e69826a282fce9a1e0cdb00508030
+输入 ZIP SHA256：4e81f7c3381f1df8d4ec6a7949917793a5af84d67a164852f8cda44db70c4d01
+输出版本：v4.1.313 / EC-313；下一次有效生产修复 EC-314。
+生产改动：几何 JSON 完整/流式精简读取共用精确连续 ID 区间与稀疏集合，严格 ID 语义不变；新增两项直接回归。
+实测环境：Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5；CUDA 不可用。
+真实功能回归：python -m unittest -q tests.foundation_data.TestStrictData tests.foundation_data.TestSnapshot tests.geometry_metrics.TestIndependentGeometryCLI tests.inference_exports
+结果：67 项全部通过，30.270s，退出码 0，0 失败/错误/跳过。包含此前 EC-312 未能执行的真实 CPU 推理专项。
+独立连续 ID 500,000 个：tracemalloc 峰值 35,230,058→248 字节，仅为 ID 去重结构开销。
+实际精简读取 50,000 板件：四字段 SHA256 与非 patches 元数据一致；跟踪峰值 12,138,925→12,137,636 字节，基本不变；跟踪耗时 3.3990→3.4997 秒。不宣称整次读取加速或 RSS 等比例下降。
+未验：全量 test_core、目标 Windows/CUDA、真实数据库/大规模序列 RSS 与耗时、P5 及其余历史有效待验，统一见 DEFERRED_VALIDATION.md。
+交付方式：完整源码、配置、正式规范、样例、全部既有测试及本地 Git 历史；SHA256SUMS.txt 覆盖除自身之外的跟踪工作树文件；交付时核对完整解压包。无远程推送。
+
 RGFormer v4.1.312 / EC-312 施工交付证据
 输入 Git：4806a47a06b0c437a29c64ca7fb934e5030bbbad
 输入 ZIP SHA256：c71ad0b2cd7997751c34224860872c9da0e6400f00c971de9e8c078ebeb5737b

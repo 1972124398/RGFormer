@@ -191,6 +191,108 @@ class TestStrictData(unittest.TestCase):
                 messages.append(str(error.exception))
             self.assertEqual(messages[0], messages[1])
 
+    def test_geometry_patch_id_tracker_preserves_exact_set_semantics(self):
+        # The canonical prediction stream and consecutive references keep
+        # only two endpoints, even for IDs outside signed int64.
+        for first, step in ((0, 1), (-(1 << 120), -1), (1 << 120, 1)):
+            ids = data._GeometryPatchIds()
+            for i in range(12000):
+                self.assertTrue(ids.add(first + i * step))
+            last = first + 11999 * step
+            self.assertEqual((ids._low, ids._high),
+                             (min(first, last), max(first, last)))
+            self.assertIsNone(ids._sparse)
+            self.assertFalse(ids.add(first))
+            self.assertFalse(ids.add(last))
+            self.assertFalse(ids.add(first + 6000 * step))
+
+        # Closing gaps must absorb sparse IDs at both ends, while an
+        # unrelated ID remains sparse and continues to reject duplicates.
+        ids = data._GeometryPatchIds()
+        for value in (10, 13, 14, 7, 6, 1000, 11, 12, 9, 8):
+            self.assertTrue(ids.add(value))
+        self.assertEqual((ids._low, ids._high), (6, 14))
+        self.assertEqual(ids._sparse, {1000})
+        for value in (6, 7, 10, 14, 1000):
+            self.assertFalse(ids.add(value))
+
+        rng = random.Random(313)
+        shuffled = list(range(-2048, 2049))
+        rng.shuffle(shuffled)
+        wide = (1 << 200, -(1 << 200), 1 << 90)
+        seen = set()
+        ids = data._GeometryPatchIds()
+        sequence = shuffled + list(wide) + rng.choices(shuffled + list(wide), k=4096)
+        for value in sequence:
+            self.assertEqual(ids.add(value), value not in seen)
+            seen.add(value)
+        self.assertEqual((ids._low, ids._high), (-2048, 2048))
+        self.assertEqual(ids._sparse, set(wide))
+
+        # A formerly sparse bank is released completely when its last
+        # missing neighbor is read; no retained empty large hash table.
+        ids = data._GeometryPatchIds()
+        self.assertTrue(ids.add(0))
+        for value in range(2, 2048):
+            self.assertTrue(ids.add(value))
+        self.assertTrue(ids.add(1))
+        self.assertEqual((ids._low, ids._high), (0, 2047))
+        self.assertIsNone(ids._sparse)
+        self.assertFalse(ids.add(1024))
+
+    def test_geometry_json_patch_ids_sparse_bridged_and_optional(self):
+        base = json.loads((DB.parent/"references/sample_001.json").read_text())
+        template = dict(base["patches"][0])
+        template.pop("patch_id", None)
+        big = 1 << 120
+        # A patch without ID does not reserve its position or disturb the
+        # interval. Negative and arbitrary-size integers stay legal.
+        sequence = [None, big, big+3, -big, big+1, None,
+                    big+2, big-3, big-1, big-2, 0, -1, None]
+        base["patches"] = []
+        for i, value in enumerate(sequence):
+            item = dict(template, center=[i, -0.0, -i])
+            if value is not None:
+                item["patch_id"] = value
+            base["patches"].append(item)
+        for reference in (True, False):
+            doc = deepcopy(base)
+            if not reference:
+                doc.update(generation="autoregressive", termination="eos")
+                for i, item in enumerate(doc["patches"]):
+                    item["step"] = i + 1
+            p = self.write(json.dumps(doc), ".json")
+            with patch.object(data, "_GEOMETRY_JSON_PATCH_BLOCK", 3), \
+                    patch.object(data, "_GEOMETRY_JSON_READ_CHARS", 37):
+                full = data.read_geometry_json(p, reference=reference)
+                compact = data.read_geometry_json(p, reference=reference,
+                                                  retain_patches=False)
+                self.assertEqual(full.document, doc)
+                self.assertEqual(compact.document, {k:v for k,v in doc.items() if k != "patches"})
+                np.testing.assert_array_equal(compact.parameters["center"][:,0],
+                                              np.arange(len(sequence)))
+                for key in full.parameters:
+                    self.assertEqual(compact.parameters[key].tobytes(),
+                                     full.parameters[key].tobytes())
+
+                # Late duplicates can be inside the merged interval or
+                # outside it. A duplicate sparse ID before merging is
+                # also rejected, as are non-integer explicit IDs.
+                bad = [(len(sequence)-1, value)
+                       for value in (big, big+2, big-3, -big, 0, -1, True, 1.0, "1", None)]
+                bad.append((4, big+3))
+                for index, value in bad:
+                    invalid = deepcopy(doc)
+                    invalid["patches"][index]["patch_id"] = value
+                    p = self.write(json.dumps(invalid), ".json")
+                    for retain in (True, False):
+                        with self.subTest(reference=reference, retain=retain,
+                                          index=index, value=value):
+                            with self.assertRaisesRegex(
+                                    data.DataError, rf"patches\[{index}\]: invalid/duplicate patch_id"):
+                                data.read_geometry_json(p, reference=reference,
+                                                        retain_patches=retain)
+
     def test_compact_geometry_stream_split_tokens_and_metadata_order(self):
         base = json.loads((DB.parent/"references/sample_001.json").read_text())
         template = base.pop("patches")[0]
