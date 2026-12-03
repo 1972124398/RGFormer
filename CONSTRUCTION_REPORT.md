@@ -1,4 +1,40 @@
-# RGFormer 施工证据 · v4.1.268 / EC-268
+# RGFormer 施工证据 · v4.1.269 / EC-269
+
+## EC-269：Geometry EMA 早期双池化 VJP 的紧凑概率支持矩与残差
+
+- 输入：v4.1.268 / `ce29aff30b81fb5020b11faf741e14d4f8a5d960`，ZIP SHA256 `55d5ade094e812b22e913cfc5bc81ce74b242d809a2f5ff6602a6e7b09c3d6a0`。
+- 输出：v4.1.269 / EC-269；下一次有效施工为 EC-270。
+- 生产文件：`rgformer/_softmax_contraction.py`；功能回归：`tests/observation_encoder.py`。
+
+### 生产问题与修复
+
+依据 DESIGN §3.3 / §8.3，自主选择 EC-262/264 后仍存在的零概率 key 宽整数乘法与舍入冗余。对已选中有限源行，D_i=Σ_t g_t*m_it，P=Σ_i p_i，W=Σ_i p_i*D_i，私有 logit VJP 为 p_i*(P*D_i-W)，特征 VJP 为该项经原 count/scale 归约后与独立 direct/fusion 联合舍入。本轮在 `_cross_pool_residual_blocks` 将 FP32 存储非零 p 支持（含次正规数）贯穿 D、W 和 P*D-W 两遍精确计算；稀疏块保留排序后的原始扁平 key 索引，按原 row 身份对有界整数概率质量/加权矩累加，不再为零 p 补齐宽 D 或残差银行，空支持块不创建宽整数银行。密集块保持原归约路径；单块复用原 D，宽行仍为两遍流式计算，最多1024 key lane。`_cross_pool_logit_values` 只对支持 key 舍入，零 p 写精确正零；`_cross_pool_feature_values` 按原 key 索引映射到紧凑残差，零 p 仍按原 q/scale/fusion 计算独立局部贡献。保留完整 P/W、有效 count、严格零均值/零局部项复用、RN-even 商余联合舍入、原候选及未选中位模式、padding、真实非有限隔离、前向/JVP、解析高阶 AD、后期恢复及参数 VJP；网络结构、配置、训练公式和权重 schema 不变。
+
+### 实测证据
+
+实际双组零深度 Geometry EMA，132 个有效 token（另有两个 padding 与全空 batch），每组4 key，其中两个非零概率支持，单一非零上游 token，gate scale=2**-120。在输入 EC-268 和本版真实模块差分中，两次有竞争的早期恢复各自的 p*D 及 P*D 宽整数乘积 lane 均由8降至4；另一严格零竞争恢复保持零工作量。独立/共享参数 × FP32/CPU BF16 四例的实际前向、输入、pointwise bias、gate scale/bias 梯度合并存储字节 SHA256 新旧逐例一致。新增两个功能测试通过（1.586s），独立 Fraction/RN-even 位参考覆盖11/2053 key、混合密集/稀疏多行、空支持中间块、跨1024 key块、非连续布局、非单位概率质量、非零次正规 p/q、正负零、未选中 lane、零 p 独立 direct/fusion 与不同 count/scale；真实模块测试保留实际弱参数梯度与 padding。Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，CUDA 不可用，OMP/MKL/OpenBLAS=2。Geometry EMA 全部测试及人工联调库真实样本 checkpoint forward AD 同批66项全部通过（19.104s，退出码0，0失败/错误/跳过）。
+
+| 参数 | 精度 | 每次 p*D 与 P*D lane（各自） | 新旧一致的输出及梯度 SHA256 |
+| --- | --- | ---: | --- |
+| 独立 | FP32 | 8→4 | `e6fde0bd6735896d48418b6668db46d02fce31f34f4a7a4e56679d2d93fccd0c` |
+| 独立 | CPU BF16 | 8→4 | `bea424ae79ef45894850e51595c5b21d62d40fb0bc32aff354c5b232bd84ba56` |
+| 共享 | FP32 | 8→4 | `8e83b5b5f9a16a0c07d6c9bae8a617c406cf4f03052551401c6327aeee234c1f` |
+| 共享 | CPU BF16 | 8→4 | `be362542a5eb63e92427f9a76972e7400022f9cd675c400a827f241b8282363b` |
+
+宿主无关 spreadsheet runtime startup 警告未影响 unittest 或实际模块差分，工程不依赖该运行时。
+
+集中验证入口：
+
+- `tests.observation_encoder.TestGeometryEMA.test_cross_pool_compact_moment_and_residual_support`
+- `tests.observation_encoder.TestGeometryEMA.test_cross_pool_compact_support_real_geometry_ema`
+- `tests.observation_encoder.TestGeometryEMA`
+- `tests.set_supervision.TestRealSampleSupervision.test_checkpoint_forward_ad_real_sample`
+
+### 边界与累计待验
+
+本轮只对原已选中有限源概率竞争计算做资源整改，不扩大恢复候选或承诺全域正确舍入。稀疏块新增按行整数 scatter_add、紧凑索引及 searchsorted 映射，目标 CUDA 上的同步、整数归约竞争、确定性模式兼容、实际峰值显存及端到端吞吐须实测；乘法 lane 减少不等于实测加速。真实密集块、原候选比例与稀疏率影响收益。上游已失位、下游 BF16/梯度累积、极端高阶 AD/torch.func/vmap 原限制保持。目标 Windows/Python3.11/CUDA FP32/BF16、次正规/FTZ、跨块原索引、独立 direct/fusion 与 RN-even、默认容量及长序列资源、真实数据库学习、正常 EOS、TensorBoard、第三方 PLY 与完整 P5 继续累计待验；未重跑全量 test_core 或完整 CLI/训练引擎，EC-01 至 EC-268 全部原有效待验不取消。
+
+原规范、正式与 smoke 配置、依赖、示例、Git 历史及其他生产模块和测试保留。
 
 ## EC-268：Geometry EMA 早期双池化特征 VJP 的严格零局部项均值复用
 

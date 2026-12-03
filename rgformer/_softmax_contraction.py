@@ -572,13 +572,14 @@ def _cross_pool_residual_blocks(p, messages, g, rows):
     p_i*(P*D_i-W) only once. A 21-limb D and 8-limb P leave room for
     signed int64-sized axes; the 29-limb moment/residual uses 2**-447.
 
-    EC-262: compute D only on stored nonzero probability support (both
-    signed zeros contribute exactly zero; subnormals are still live).
-    Unsupported D is a zero placeholder: both consumers multiply the
-    residual by its original p_i before any rounding. Reuse the same
-    bounded dot bank when the row chunk fits in one key block, rather
-    than reconstructing it for the residual pass. Wider rows retain
-    the two-pass streaming bound, not a full-width integer cache.
+    EC-262/269: compute D, the weighted moment, and the residual only
+    on stored nonzero probability support (both signed zeros are absent;
+    subnormals are live). Sparse blocks retain sorted original flat key
+    indices, never a padded wide-integer bank. Reuse one bounded canonical
+    D bank for a single-block row; wider rows retain two streamed passes.
+    A dense block uses support=None; a sparse block returns its original
+    flat support indices. Both consumers apply the original probability
+    before rounding, so absent keys have exactly zero weighted residual.
 
     EC-264: split structurally zero-competition rows before building
     the dot/moment banks. A None residual denotes an exactly zero
@@ -601,7 +602,7 @@ def _cross_pool_residual_blocks(p, messages, g, rows):
             for k in range(0, width, zero_chunk):
                 stop = min(k + zero_chunk, width)
                 q = p[zero_ix + (slice(k, stop),)].reshape(-1)
-                yield zero_ix, k, stop, q, None
+                yield zero_ix, k, stop, q, None, None
         ids = ids[~common]
         if not ids.numel():
             continue
@@ -618,65 +619,90 @@ def _cross_pool_residual_blocks(p, messages, g, rows):
                    .expand(count, n).reshape(-1),)
             q = p[at]
             words = q.contiguous().view(torch.int32) & 0x7fffffff
-            prob = _fp32_word_integer(words.to(torch.int64))[:, :6]
             support = words.nonzero(as_tuple=True)[0]
+            if not support.numel():
+                return q, support, None, None, None
             if support.numel() == q.numel():
-                dot, _ = _product_row_digits(
-                    (g_bank, messages), at, tokens, p.device)
-                magnitude, negative = _radix_magnitude(dot)
+                support = None
             else:
-                magnitude = prob.new_zeros((q.numel(), 21))
-                negative = torch.zeros_like(q, dtype=torch.bool)
-                if support.numel():
-                    dot, _ = _product_row_digits(
-                        (g_bank, messages), tuple(v[support] for v in at),
-                        tokens, p.device)
-                    live_magnitude, live_negative = _radix_magnitude(dot)
-                    magnitude[support] = live_magnitude
-                    negative[support] = live_negative
-            return q, prob, magnitude, negative
+                at = tuple(v[support] for v in at)
+                words = words[support]
+            prob = _fp32_word_integer(words.to(torch.int64))[:, :6]
+            dot, _ = _product_row_digits(
+                (g_bank, messages), at, tokens, p.device)
+            magnitude, negative = _radix_magnitude(dot)
+            return q, support, prob, magnitude, negative
 
-        # With the usual group widths, one block already contains every
-        # key in this row chunk. The canonical D bank is read-only below;
-        # both integer products allocate their own output accumulators.
-        # Cache only that existing bank; never collect banks for wide rows.
+        # Cache only the original compact (or dense) D bank when all
+        # keys fit in one block. Empty support blocks allocate no limbs.
         cached = None
         for k in range(0, width, key_chunk):
             stop = min(k + key_chunk, width)
-            q, prob, magnitude, negative = block(k, stop)
+            q, support, prob, magnitude, negative = block(k, stop)
             if stop == width and k == 0:
-                cached = (q, prob, magnitude, negative)
-            mass[:, :6].add_(prob.reshape(count, stop-k, 6).sum(1))
-            _carry_product_digits(mass)
+                cached = (q, support, prob, magnitude, negative)
+            if prob is None:
+                continue
             weighted = _unsigned_radix_product(prob, magnitude)
             signed = torch.where(negative[:, None], -weighted, weighted)
-            moment[:, :weighted.shape[-1]].add_(
-                signed.reshape(count, stop-k, -1).sum(1))
+            n = stop-k
+            if support is None:
+                mass[:, :6].add_(prob.reshape(count, n, 6).sum(1))
+                moment[:, :weighted.shape[-1]].add_(
+                    signed.reshape(count, n, -1).sum(1))
+            else:
+                # Original row identity, not the compact support slot.
+                # Each block has <=1024 key lanes; exact signed integer
+                # additions are bounded before carry and order independent.
+                row = support // n
+                mass[:, :6].scatter_add_(0, row[:, None].expand_as(prob), prob)
+                moment[:, :weighted.shape[-1]].scatter_add_(
+                    0, row[:, None].expand_as(signed), signed)
+            _carry_product_digits(mass)
             _carry_product_digits(moment)
 
         for k in range(0, width, key_chunk):
             stop = min(k + key_chunk, width)
             n = stop-k
-            q, _, magnitude, negative = cached if cached is not None else block(k, stop)
-            expanded_mass = mass[:, None, :].expand(count, n, 8).reshape(-1, 8)
+            q, support, _, magnitude, negative = (
+                cached if cached is not None else block(k, stop))
+            if magnitude is None:
+                # All probabilities in this block are stored zeros.
+                # Independent direct/fusion terms still need the keys.
+                yield ix, k, stop, q, support, None
+                continue
+            if support is None:
+                expanded_mass = mass[:, None, :].expand(count, n, 8).reshape(-1, 8)
+                expanded_moment = moment[:, None, :].expand(count, n, 29).reshape(-1, 29)
+            else:
+                row = support // n
+                expanded_mass = mass[row]
+                expanded_moment = moment[row]
             residual = _unsigned_radix_product(expanded_mass, magnitude)
             residual = torch.where(negative[:, None], -residual, residual)
-            residual.sub_(moment[:, None, :].expand(count, n, 29).reshape(-1, 29))
-            yield ix, k, stop, q, residual
+            residual.sub_(expanded_moment)
+            yield ix, k, stop, q, support, residual
 
 
 @torch.no_grad()
 def _cross_pool_logit_values(p, messages, g, rows, ordinary):
     """EC-245: round the selected private logit VJP in logit units."""
     result = ordinary.clone()
-    for ix, k, stop, q, residual in _cross_pool_residual_blocks(p, messages, g, rows):
+    for ix, k, stop, q, support, residual in _cross_pool_residual_blocks(p, messages, g, rows):
         at = ix + (slice(k, stop),)
         if residual is None:
             # Exact real zero has the same positive-zero representation
             # as the integer bank's final rounding.
             result[at] = 0.
         else:
-            values = _round_scaled_fp32_radix(residual, q, -447)
+            if support is None:
+                values = _round_scaled_fp32_radix(residual, q, -447)
+            else:
+                # Unsupported logits are exact +0, not rounded residuals
+                # and not a reason to skip independent feature gradients.
+                values = torch.zeros_like(q)
+                values[support] = _round_scaled_fp32_radix(
+                    residual, q[support], -447)
             result[at] = values.reshape(q.numel() // (stop-k), stop-k)
     return result
 
@@ -822,7 +848,7 @@ def _cross_pool_feature_values(p, other_p, messages, g, count, candidates, ordin
     selected_keys = candidates.any(-1)
     rows = selected_keys.any(-1).reshape(-1).nonzero(as_tuple=True)[0]
     tokens = messages.shape[-1]
-    for ix, k, stop, q, residual in _cross_pool_residual_blocks(p, messages, g, rows):
+    for ix, k, stop, q, support, residual in _cross_pool_residual_blocks(p, messages, g, rows):
         n = stop - k
         r = q.numel() // n
         # A selected row need not have a candidate in every key block.
@@ -847,7 +873,13 @@ def _cross_pool_feature_values(p, other_p, messages, g, count, candidates, ordin
         live = (chosen.new_empty(0) if residual is None else
                 potential.nonzero(as_tuple=True)[0])
         if live.numel():
-            magnitude, negative = _radix_magnitude(residual[chosen[live]])
+            # Dense residuals retain original flat identity. In a sparse
+            # block, every potential lane has a stored nonzero p and
+            # therefore occurs exactly once in the sorted support.
+            positions = chosen[live]
+            if support is not None:
+                positions = torch.searchsorted(support, positions)
+            magnitude, negative = _radix_magnitude(residual[positions])
             nonzero = magnitude.ne(0).any(-1).nonzero(as_tuple=True)[0]
             live = live[nonzero]
             magnitude, negative = magnitude[nonzero], negative[nonzero]

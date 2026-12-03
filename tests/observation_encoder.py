@@ -2978,6 +2978,198 @@ class TestGeometryEMA(unittest.TestCase):
                             torch.testing.assert_close(grad,torch.zeros_like(grad),rtol=0.,atol=0.)
                         self.assertTrue((y[~mask]==0.).all())
 
+
+    def test_cross_pool_compact_moment_and_residual_support(self):
+        """EC-269: both consumers preserve original sparse key/row identity."""
+        from fractions import Fraction
+        import rgformer._softmax_contraction as sc
+        from tests.geometry_convolution import _rational_reference_bits
+
+        F = Fraction.from_float
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            for width in (11, 2053):
+                with self.subTest(device=device, width=width):
+                    shape = (2, 3, width, 5)
+                    gen = torch.Generator().manual_seed(269)
+                    m = torch.randint(-4,5,shape[:2]+(5,width),generator=gen).to(
+                        device=device,dtype=torch.float32).transpose(-2,-1)
+                    p = torch.zeros((2,width,3),device=device).transpose(1,2)
+                    p[0,0,[0,2,width-1]] = torch.tensor([.5,2.**-149,.25],device=device)
+                    p[0,0,1] = -0.
+                    p[0,1] = .5/width  # dense row, non-unit probability mass
+                    p[0,2,3] = 1.      # structurally zero competition
+                    p[1,1] = 1./width  # not selected
+                    p[1,2,[1,3,width-1]] = torch.tensor([.125,.375,.25],device=device)
+                    g = torch.tensor([[[2.**80,1.,-2.**80,2.**-149,0.],
+                                       [1.,-2.,3.,1.,0.],
+                                       [1.,2.,3.,4.,0.]],
+                                      [[-1.,2.,1.,0.,0.],
+                                       [1.,1.,1.,1.,0.],
+                                       [-2.**80,1.,2.**80,0.,0.]]],device=device)
+                    # Force actual competition on every supported multi-key
+                    # selected row. The unsupported key's huge finite
+                    # message must not enter either probability moment.
+                    m[0,0,0,0] = 2.
+                    m[0,0,2,0] = -2.
+                    m[0,0,1,0] = 2.**100
+                    m[0,1,0] = 0.
+                    m[0,1,1] = 1.
+                    m[1,2,1,0] = 2.
+                    m[1,2,3,0] = -2.
+                    m[...,4] = 0.
+                    rows = torch.tensor([0,1,2,3,5],device=device)
+                    count = torch.tensor([[4.,3.,4.],[3.,1.,4.]],device=device)
+                    scale = torch.tensor([[.25,-.5,1.],[0.,1.,2.**-120]],device=device)
+                    q = torch.zeros_like(p)
+                    q[...,1] = .25
+                    q[...,width//2] = 2.**-149
+                    q[...,width-1] = .5
+                    candidates = torch.zeros(shape,dtype=torch.bool,device=device)
+                    for b,j in ((0,0),(0,1),(0,2),(1,0),(1,2)):
+                        keys = sorted({0,1,2,3,width//2,width-2,width-1})
+                        candidates[b,j,keys,:4] = True
+                    candidates[0,0,2,1] = False
+                    # A sparse middle block can be entirely absent from p
+                    # yet have an active opposite pool and a fusion term.
+                    fg = torch.zeros_like(m)
+                    fg[...,width//2,0] = -2.**-100
+                    fg[...,1,1] = 2.
+                    fc = torch.full((2,3,1,5),.5,device=device)
+                    ordinary = torch.full_like(m,-0.)
+                    ordinary[1,1] = -17.
+                    p0 = torch.full_like(p,-0.)
+                    p0[1,1] = -17.
+                    for logit,affine in ((True,False),(False,False),(False,True)):
+                        with patch.object(sc,"_unsigned_radix_product",
+                                          wraps=sc._unsigned_radix_product) as mul, patch.object(
+                                sc,"_round_scaled_fp32_radix",
+                                wraps=sc._round_scaled_fp32_radix) as rnd:
+                            if logit:
+                                actual = sc._cross_pool_logit_values(p,m,g,rows,p0)
+                            else:
+                                kw = (dict(row_scale=scale,fusion_g=fg,fusion_coeff=fc)
+                                      if affine else {})
+                                actual = sc._cross_pool_feature_values(
+                                    p,q,m,g,count,candidates,ordinary,**kw)
+                        # Count actual integer product lanes, independently
+                        # of the new compact-index representation.
+                        work = [(c.args[0].shape[1],c.args[1].shape[1],c.args[0].shape[0])
+                                for c in mul.call_args_list]
+                        expected_work = width+6
+                        for pair in ((6,21),(8,21)):
+                            self.assertEqual(sum(n for a,b,n in work if (a,b)==pair),
+                                             expected_work)
+                            self.assertTrue(all(n<=1024 for a,b,n in work if (a,b)==pair))
+                        if logit:
+                            self.assertEqual(sum(c.args[0].shape[0] for c in rnd.call_args_list),
+                                             expected_work)
+                        pp,qq,mm,gg,nn,ss,sel,ff,cc = [v.cpu().tolist() for v in
+                            (p,q,m,g,count,scale,candidates,fg,fc.expand_as(m))]
+                        bits = actual.contiguous().view(torch.int32).cpu().tolist()
+                        initial = (p0 if logit else ordinary).contiguous().view(
+                            torch.int32).cpu().tolist()
+                        for b in range(2):
+                            for j in range(3):
+                                prob = list(map(F,pp[b][j]))
+                                up = list(map(F,gg[b][j]))
+                                D = [sum((F(v)*u for v,u in zip(key,up)),Fraction())
+                                     for key in mm[b][j]]
+                                mass = sum(prob)
+                                W = sum(a*d for a,d in zip(prob,D))
+                                factor = F(ss[b][j]) if affine else Fraction(1)
+                                for k in range(width):
+                                    h = prob[k]*(mass*D[k]-W)
+                                    if logit:
+                                        expect = (initial[b][j][k] if (b,j)==(1,1)
+                                                  else _rational_reference_bits(h))
+                                        self.assertEqual(bits[b][j][k],expect,(b,j,k))
+                                    else:
+                                        for t,chosen in enumerate(sel[b][j][k]):
+                                            if not chosen:
+                                                expect = initial[b][j][k][t]
+                                            else:
+                                                fused = F(ff[b][j][k][t])*F(cc[b][j][k][t]) if affine else 0
+                                                value = factor*(h/F(nn[b][j])+F(qq[b][j][k])*up[t])+fused
+                                                expect = _rational_reference_bits(value)
+                                            self.assertEqual(bits[b][j][k][t],expect,(b,j,k,t))
+
+    def test_cross_pool_compact_support_real_geometry_ema(self):
+        """EC-269: sparse competing actual pools avoid zero-p limb products."""
+        import rgformer._softmax_contraction as sc
+
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            modes = [False] + ([True] if device=="cpu" or
+                               torch.cuda.is_bf16_supported() else [])
+            for shared in (False,True):
+                for amp in modes:
+                    with self.subTest(device=device,shared=shared,bf16=amp):
+                        bias = torch.tensor([0.,0.,-128.,-128.],device=device)
+                        module = self._zero_depth_ema(
+                            8,2,shared,2.**-120,bias.cpu()).to(device).eval()
+                        mask = torch.ones((2,134),dtype=torch.bool,device=device)
+                        mask[0,[1,129]] = False
+                        mask[1] = False
+                        x = torch.full((2,134,8),float("nan"),device=device)
+                        x[mask] = bias.repeat(2)
+                        x[0,0] = torch.tensor([1.,-1.,-128.,-128.]*2,device=device)
+                        x[0,2] = torch.tensor([-1.,1.,-128.,-128.]*2,device=device)
+                        x.requires_grad_()
+                        g = torch.zeros_like(x)
+                        g[0,0,1] = g[0,0,5] = 4.
+                        args = tuple(layer.last.bias for layer in module.pointwise)+(
+                            x,module.gate_scale,module.gate_bias)
+                        original = sc._cross_pool_residual_blocks
+                        counts = []
+
+                        def track(p,m,up,rows):
+                            blocks = original(p,m,up,rows)
+                            work = []
+                            expected = 0
+                            while True:
+                                # Limit instrumentation to generator
+                                # work, not subsequent consumer calls.
+                                with patch.object(sc,"_unsigned_radix_product",
+                                                  wraps=sc._unsigned_radix_product) as mul:
+                                    try:
+                                        block = next(blocks)
+                                    except StopIteration:
+                                        break
+                                work.extend((c.args[0].shape[1],c.args[1].shape[1],
+                                             c.args[0].shape[0]) for c in mul.call_args_list)
+                                ix,k,stop,q,support,residual = block
+                                if residual is not None:
+                                    expected += int(sc._stored_fp32_nonzero(q).sum())
+                                    self.assertIsNotNone(support)
+                                    self.assertEqual(residual.shape[0],support.numel())
+                                    self.assertTrue(torch.equal(
+                                        support,sc._stored_fp32_nonzero(q).nonzero(as_tuple=True)[0]))
+                                yield block
+                            for pair in ((6,21),(8,21)):
+                                self.assertEqual(sum(n for a,b,n in work if (a,b)==pair),expected)
+                            counts.append(expected)
+
+                        with patch.object(sc,"_cross_pool_residual_blocks",side_effect=track):
+                            with torch.autocast(device,dtype=torch.bfloat16,enabled=amp,
+                                                cache_enabled=False):
+                                y = module(x,mask,None,message_chunk=1)
+                            grads = torch.autograd.grad(y,args,g.to(y.dtype))
+                        self.assertGreaterEqual(counts.count(4),2)
+                        self.assertTrue(all(n in (0,4) for n in counts))
+                        expected_y = torch.zeros_like(y)
+                        expected_y[mask] = ((x.detach()[mask]+bias.repeat(2))/2).to(y.dtype)
+                        self.assertTrue(torch.equal(y,expected_y))
+                        self.assertTrue(all(torch.isfinite(v).all() for v in grads))
+                        self.assertTrue((grads[-3][~mask]==0.).all())
+                        self.assertTrue(torch.equal(grads[-2],torch.zeros_like(grads[-2])))
+                        self.assertTrue(torch.equal(grads[-1],-torch.ones_like(grads[-1])))
+                        # The sparse pool retains a nonzero weak direction
+                        # in its real parameter gradient (not just a
+                        # work-count test on a private helper).
+                        for grad in grads[:-3]:
+                            self.assertLess(float(grad[0]),0.)
+                            self.assertEqual(float(grad[1]),4. if shared else 2.)
+                            self.assertTrue((grad[2:]==0.).all())
+
     def test_cross_pool_structural_zero_competition(self):
         """EC-264: both consumers skip only provably zero weighted residuals."""
         from fractions import Fraction
