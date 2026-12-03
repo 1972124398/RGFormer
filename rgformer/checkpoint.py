@@ -8,6 +8,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from copy import deepcopy
 from dataclasses import dataclass
+import logging
 import math
 import os
 from pathlib import Path
@@ -25,6 +26,8 @@ from .runtime_errors import execution_device
 class CheckpointError(ValueError):
     """Invalid or incompatible RGFormer model file or publication request."""
 
+
+_LOGGER = logging.getLogger(__name__)
 
 SCHEMA_VERSION = 2
 _COMMON = frozenset({
@@ -177,12 +180,15 @@ def validate_checkpoint(document):
                  "EMA best disagrees with formal evaluation settings")
 
 
-def atomic_save_checkpoint(path: str | Path, document: dict) -> None:
-    """Write one complete checkpoint; failures leave a prior target intact.
+def atomic_save_checkpoint(path: str | Path, document: dict, *,
+                           replace_existing: bool = True) -> None:
+    """Publish one complete checkpoint; failures leave a prior target intact.
 
-    The caller owns the target path within a new run directory. Temporary
-    files are created alongside it, closed before replace (Windows), and
-    removed on failure. No cross-file transaction or training resume.
+    The default replaces a target already owned by the caller. For the first
+    publication in a run, ``replace_existing=False`` makes destination
+    nonexistence a condition of the atomic operation itself, not just an
+    earlier existence check. The temporary file is closed before publication
+    (Windows) and removed on failure. No cross-file transaction or resume.
     """
     validate_checkpoint(document)
     path = Path(path)
@@ -195,8 +201,28 @@ def atomic_save_checkpoint(path: str | Path, document: dict) -> None:
             torch.save(document, stream)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temporary, path)
-        temporary = None
+        if replace_existing:
+            # Subsequent publications of an owned last/best retain the
+            # original atomic replacement contract.
+            os.replace(temporary, path)
+            temporary = None
+        elif os.name == "nt":
+            # Windows rename on the same volume refuses an existing target.
+            os.rename(temporary, path)
+            temporary = None
+        else:
+            # POSIX rename would replace a competing destination. Publish
+            # the closed, synced file by creating a hard link atomically.
+            os.link(temporary, path)
+            orphan = temporary
+            temporary = None  # the final path is already committed
+            try:
+                orphan.unlink()
+            except OSError as cleanup_error:
+                _LOGGER.warning(
+                    "published checkpoint but could not remove temporary file %s: %r",
+                    orphan, cleanup_error,
+                )
     except BaseException as exc:
         if temporary is not None:
             try:
@@ -305,9 +331,14 @@ class CheckpointWriter:
 
     def _save(self, kind, payload):
         path = self.output / f"{kind}.pt"
-        if kind not in self._owned and (path.exists() or path.is_symlink()):
+        owned = kind in self._owned
+        if not owned and (path.exists() or path.is_symlink()):
             raise FileExistsError(f"unexpected checkpoint already exists: {path}")
-        atomic_save_checkpoint(path, payload)
+        # The precheck avoids expensive serialization on known conflicts.
+        # It cannot grant ownership: another process may create the path
+        # while torch.save/fsync is running. Only a successful no-replace
+        # first publication grants this writer subsequent replacement rights.
+        atomic_save_checkpoint(path, payload, replace_existing=owned)
         self._owned.add(kind)
         self._emit("checkpoint_saved", checkpoint_type=kind, path=str(path),
                    stage=payload["stage"], stage_index=payload["stage_index"],

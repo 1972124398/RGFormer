@@ -1,4 +1,18 @@
-# RGFormer 施工证据 · v4.1.301 / EC-301
+# RGFormer 施工证据 · v4.1.302 / EC-302
+
+## EC-302：训练权重首次原子发布与既有模型保全
+
+- 输入：v4.1.301 / `08ab14287b9a7790486719d1d275046b80d34e5b`，ZIP SHA256 `0ecc4c369d41b941e82100cc6978b5d606562900d78f34dffc4de0df9a439550`；输入 Git 工作树干净。
+- 输出：v4.1.302 / EC-302；下一次有效生产修复为 EC-303。
+- 生产代码：`rgformer/checkpoint.py`；功能测试：`tests/checkpoint_files.py`。
+
+**生产修复：** 依据 DESIGN §8.5、§11.1，接续 EC-301。原 CheckpointWriter 在首次保存 last/best 前检查目标，但随后无条件 os.replace；在 torch.save/flush/fsync 期间出现的同名外部文件会被覆盖，并错误取得后续覆盖权限。本轮将首次发布与本 run 已拥有文件的更新分离：首次在完整序列化、flush、fsync、关闭后采用 POSIX 同目录 hard-link 或 Windows 同卷不覆盖 rename；只有成功发布才登记 _owned 并记录 checkpoint_saved。发布冲突保留原文件、清理自有临时文件并明确失败；已成功拥有的 last/best 更新继续使用原 os.replace，保持此前有效权重、best/last 顺序、严格 schema2、评价与加载语义。无新增依赖、配置、网络或训练数学变更。
+
+**实测：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu。修复前使用真实 schema2 权重及 fsync 后竞争创建复现：外部文件被覆盖，save 事件被错误发出，_owned 包含 last。修复后新增真实竞争权重测试验证外部文件字节及 run_id 不变、不产生保存事件、不授予所有权、临时文件清理、重复尝试拒绝；另验证正常首次保存、后续替换失败保留原文件和成功更新。`python -m unittest -q tests.checkpoint_files` 实际运行8项，20.299s，0失败/错误/跳过，退出0，包含真实小容量训练 best/last 保存及严格回读。
+
+**剩余边界：** 本轮自主选择首次 checkpoint 原子发布为唯一 EC；原规范 os.replace 继续用于已拥有文件的更新，首次采用不覆盖原语落实新 run 目录保护。Windows 原生 rename、文件同步及权限、POSIX 不支持 hard-link 的特殊/网络文件系统、断电持久性与实际并发进程待验。本轮以 fsync 插桩在真实文件系统构造确定性竞争，不宣称并行压力实测；POSIX hard-link 已发布后若临时别名删除失败保留完整权重并告警（该异常分支本轮未注入）。不提供跨文件事务、通用目录锁或已拥有路径遭外部替换时的原子身份比较；假定 run 目录由本 run 独占管理。全量 test_core、目标 Windows/Python3.11/CUDA/BF16、TensorBoard、真实数据库学习及 P5 统一待验；EC-01 至 EC-301 全部有效待验保留。
+
+专项入口：`tests.checkpoint_files.TestCheckpointFiles.test_first_checkpoint_publication_preserves_late_competitor`；`python -m unittest -q tests.checkpoint_files`（本轮8项通过）。
 
 ## EC-301：结果文件单文件原子发布与并发冲突保全
 

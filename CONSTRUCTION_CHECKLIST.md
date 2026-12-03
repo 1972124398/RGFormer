@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.301 / EC-301。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-300 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.302 / EC-302。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-301 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
 
 ## P0 · 数据与基础接口
 
@@ -1303,3 +1303,9 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项实�
 - [x] 几何范围错误及写入中异常不在最终文件名留下残缺文件；晚发目标冲突保留对方内容；临时名冲突不删除既有文件。
 - [x] `tests.inference_exports` 11项、`tests.geometry_metrics` 57项、`tests.training_cli` 6项直接相关测试执行；TensorBoard 真实事件读回因依赖缺失跳过。
 - [ ] Windows rename/no-replace、POSIX 特殊文件系统 hard-link 支持、第三方 PLY 软件及多文件事务边界待统一目标环境验证。
+
+## EC-302 · 训练权重首次原子发布与既有模型保全
+
+- [x] 首次 last/best 完整写入后无覆盖原子发布；晚发竞争文件保全，冲突不登记所有权或保存成功。
+- [x] `tests.checkpoint_files` 8项通过，包含实际竞争权重、首次发布、后续替换失败/成功、真实训练与严格加载。
+- [ ] Windows no-replace、特殊文件系统、真实并发压力、POSIX 别名清理异常、整网及 P5 集中待验。

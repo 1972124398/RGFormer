@@ -1,12 +1,12 @@
-# RGFormer 施工续接约定 · v4.1.301 / EC-301
+# RGFormer 施工续接约定 · v4.1.302 / EC-302
 
-当前基线：v4.1.301 / EC-301；输入 v4.1.300 / `97d4547be9fd86ef898ff361287cdb5921400c9f`（ZIP SHA256 `01468b61ef12208cf39b86af537283230b09fa4c41ce0d6af982e29d5377a61d`）；下一次有效生产修复为 EC-302。
+当前基线：v4.1.302 / EC-302；输入 v4.1.301 / `08ab14287b9a7790486719d1d275046b80d34e5b`（ZIP SHA256 `0ecc4c369d41b941e82100cc6978b5d606562900d78f34dffc4de0df9a439550`）；下一次有效生产修复为 EC-303。
 
-**本轮生产修复：结果文件单文件原子发布与并发冲突保全。** 依据 DESIGN §10.2，接续 EC-300。复现 `write_plate_ply` 在参数均有限、但角点坐标不可表示时，已在最终 `model.ply` 写入头部后抛出 `FloatingPointError`，留下损坏的正式文件并阻止重试。现新增 `_write_exclusive`：同目录以 `O_EXCL` 创建唯一临时文件，沿用普通文件 `0666 & umask` 权限，完成序列化/分块写入、flush 和 fsync 后再发布；POSIX 使用不覆盖的原子 hard-link，Windows 使用同卷不覆盖 rename。`write_json_result`、`write_plate_ply`、`write_xyz_ply` 全部接入。写入/几何失败不留下残缺最终文件；发布时若目标在预检查后被其它进程创建，保留对方文件并报冲突。既有预检查、文件格式、几何语义、`run.json` 最后发布及不覆盖/不删除既有用户文件的契约保持。该保证是单文件原子发布，不是多文件事务。未新增依赖、配置或模型行为。
+**本轮生产修复：训练权重首次原子发布与既有模型保全。** 依据 DESIGN §8.5、§11.1，接续 EC-301。原 CheckpointWriter 在首次保存 last/best 前检查目标，但随后无条件 os.replace；在 torch.save/flush/fsync 期间出现的同名外部文件会被覆盖，并错误取得后续覆盖权限。本轮将首次发布与本 run 已拥有文件的更新分离：首次在完整序列化、flush、fsync、关闭后采用 POSIX 同目录 hard-link 或 Windows 同卷不覆盖 rename；只有成功发布才登记 _owned 并记录 checkpoint_saved。发布冲突保留原文件、清理自有临时文件并明确失败；已成功拥有的 last/best 更新继续使用原 os.replace，保持此前有效权重、best/last 顺序、严格 schema2、评价与加载语义。无新增依赖、配置、网络或训练数学变更。
 
-**实测：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0 / PyYAML 6.0.3；CUDA 不可用。原始复现留下207字节仅含 PLY header 的 `overflow.ply`；修复后同一不可表示角点仍抛出 `FloatingPointError`，但最终文件不存在。直接相关 `tests.inference_exports` 11项、`tests.geometry_metrics` 57项、`tests.training_cli` 6项合计74项，最终结果记录于 FINAL_PACKAGE_CHECK.txt；其中 TensorBoard 真实事件读回因未安装依赖跳过，其余相关 CPU 测试通过。
+**实测：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu。修复前使用真实 schema2 权重及 fsync 后竞争创建复现：外部文件被覆盖，save 事件被错误发出，_owned 包含 last。修复后新增真实竞争权重测试验证外部文件字节及 run_id 不变、不产生保存事件、不授予所有权、临时文件清理、重复尝试拒绝；另验证正常首次保存、后续替换失败保留原文件和成功更新。`python -m unittest -q tests.checkpoint_files` 实际运行8项，20.299s，0失败/错误/跳过，退出0，包含真实小容量训练 best/last 保存及严格回读。
 
-**剩余边界：** 本轮只保证每个 JSON/PLY 文件的最终文件名在内容完整并 fsync 后出现；推理/评价多文件集合不构成跨文件事务，若后续文件失败，之前已经成功发布的完整文件仍保留，`run.json` 仍作为最后完成标记。POSIX 分支依赖目标目录文件系统支持同目录 hard-link；Windows 的 rename/no-replace、Windows 文件同步/权限、网络/特殊文件系统及断电持久性未在本环境实测。第三方 PLY 软件、目标 Windows/Python3.11/CUDA、真实数据与 P5 仍按原计划待验。全量 `test_core` 本轮未重跑；历史 EC-01 至 EC-300 的待验不因本轮变化。
+**剩余边界：** 本轮自主选择首次 checkpoint 原子发布为唯一 EC；原规范 os.replace 继续用于已拥有文件的更新，首次采用不覆盖原语落实新 run 目录保护。Windows 原生 rename、文件同步及权限、POSIX 不支持 hard-link 的特殊/网络文件系统、断电持久性与实际并发进程待验。本轮以 fsync 插桩在真实文件系统构造确定性竞争，不宣称并行压力实测；POSIX hard-link 已发布后若临时别名删除失败保留完整权重并告警（该异常分支本轮未注入）。不提供跨文件事务、通用目录锁或已拥有路径遭外部替换时的原子身份比较；假定 run 目录由本 run 独占管理。全量 test_core、目标 Windows/Python3.11/CUDA/BF16、TensorBoard、真实数据库学习及 P5 统一待验；EC-01 至 EC-301 全部有效待验保留。
 
 历轮施工证据统一查阅 `CONSTRUCTION_REPORT.md`，全部有效待验查阅 `DEFERRED_VALIDATION.md`，验收状态查阅 `CONSTRUCTION_CHECKLIST.md`。整理前入口文档原文保留在 Git 提交 `d2f9f55563fb46d408998572d47e1f47bae85836`（例如 `git show d2f9f55563fb46d408998572d47e1f47bae85836:AGENTS.md`），不在现行入口反复复制历史记录。
 
@@ -18,7 +18,7 @@
 - `AUDIT.md`（原规范消歧内容与剩余风险）
 - `PROJECT_STATUS.md`（现行实现与接口契约）
 - `FINAL_PACKAGE_CHECK.txt`（最近交付核验及本次恢复基线实测）
-- `CONSTRUCTION_REPORT.md`（关键历史实测、EC-301 生产证据；按问题定位历史 EC）
+- `CONSTRUCTION_REPORT.md`（关键历史实测、EC-302 生产证据；按问题定位历史 EC）
 - `DEFERRED_VALIDATION.md`（全部现行待验及专项入口）
 
 以规范为准，正文与默认 YAML 联合解释。对于规范明确的行为，按原公式、参数归属、层顺序、缓存语义和精度实现；不凭经验替换。测试可使用固定的小容量网络和测试替身，但正式实现只有一套后端。
@@ -46,7 +46,7 @@
 
 ## 恢复施工与交付入口
 
-下一次实际生产修复编号 **EC-302**；真实修复优先级以实测失败、规范偏差、核心训练/生成链路可靠性和实际资源问题为依据。EC-301 已记录的剩余边界是可核查候选，不预设必须机械扩展；只有复现具有生产意义的问题才进入正式施工。最新实际回归见 FINAL_PACKAGE_CHECK.txt。
+下一次实际生产修复编号 **EC-303**；真实修复优先级以实测失败、规范偏差、核心训练/生成链路可靠性和实际资源问题为依据。EC-302 已记录的剩余边界是可核查候选，不预设必须机械扩展；只有复现具有生产意义的问题才进入正式施工。最新实际回归见 FINAL_PACKAGE_CHECK.txt。
 
 1. 解压后在工程根目录运行 `python tools/check_package.py`，核对 `VERSION`、`rgformer.__version__`、Git 状态和已有测试证据；执行 `git status --short`、`git rev-parse HEAD` 和 `git fsck --full`。正常开发修改后使用 `--fixtures-only`，交付前重建 SHA256 清单。
 2. 先复现有证据的失败或规范偏差；优先保障真实训练/推理链路、数值与梯度正确性、状态事务、资源可用性及目标设备验证准备。可用环境中实际执行相关回归；涉及共享底层数学或整网语义时安排足够的组合/整网回归。不因环境缺失制造假测试或改小正式模型。

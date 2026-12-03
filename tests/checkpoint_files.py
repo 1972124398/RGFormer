@@ -3,6 +3,7 @@ from contextlib import closing
 from copy import deepcopy
 from pathlib import Path
 import json
+import os
 import shutil
 import sqlite3
 import tempfile
@@ -173,6 +174,61 @@ class TestCheckpointFiles(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             prepare_training_directory(self.tmp)
         self.assertFalse((self.tmp / "best.pt").exists())
+
+    def test_first_checkpoint_publication_preserves_late_competitor(self):
+        payload = make_last(self.cfg)
+        foreign = dict(payload, run_id="other-run")
+        foreign_path = self.tmp / "foreign.pt"
+        atomic_save_checkpoint(foreign_path, foreign)
+        foreign_bytes = foreign_path.read_bytes()
+        events = []
+        writer = CheckpointWriter(self.tmp / "race", payload["run_id"],
+                                  on_event=events.append)
+        path = writer.output / "last.pt"
+        original_fsync = os.fsync
+
+        def competing_create(fd):
+            original_fsync(fd)
+            # This happens after the writer's precheck, during serialization
+            # of its own valid checkpoint. The competing file is valid too.
+            with path.open("xb") as stream:
+                stream.write(foreign_bytes)
+
+        with patch("rgformer.checkpoint.os.fsync", side_effect=competing_create):
+            with self.assertRaises(FileExistsError):
+                writer._save("last", payload)
+        self.assertEqual(path.read_bytes(), foreign_bytes)
+        self.assertEqual(read_file(path)["run_id"], "other-run")
+        self.assertEqual(list(writer.output.iterdir()), [path])
+        self.assertEqual(writer._owned, set())
+        self.assertEqual(events, [])
+        # A failed first save cannot silently grant replacement rights.
+        with self.assertRaises(FileExistsError):
+            writer._save("last", payload)
+        self.assertEqual(path.read_bytes(), foreign_bytes)
+        self.assertEqual(events, [])
+
+        # A different empty run can publish and subsequently replace its
+        # own checkpoint using the original atomic-replace behavior.
+        own_events = []
+        own = CheckpointWriter(self.tmp / "own", payload["run_id"],
+                               on_event=own_events.append)
+        own_path = own.output / "last.pt"
+        own._save("last", payload)
+        before = own_path.read_bytes()
+        next_payload = dict(payload, global_update=2, stage_update=2)
+        with patch("rgformer.checkpoint.os.replace", side_effect=OSError("replace failed")):
+            with self.assertRaisesRegex(OSError, "replace failed"):
+                own._save("last", next_payload)
+        self.assertEqual(own_path.read_bytes(), before)
+        self.assertEqual(list(own.output.iterdir()), [own_path])
+        self.assertEqual(len(own_events), 1)
+        own._save("last", next_payload)
+        loaded = read_file(own_path)
+        self.assertEqual(loaded["global_update"], 2)
+        equal_state(self, loaded["raw"], payload["raw"])
+        self.assertEqual([event["global_update"] for event in own_events], [1, 2])
+        self.assertEqual(list(own.output.iterdir()), [own_path])
 
     def test_real_update_publication_and_detached_model_roundtrip(self):
         cfg = self.cfg
