@@ -1923,6 +1923,89 @@ class TestSampling(unittest.TestCase):
         self.assertTrue(torch.equal(state, torch.get_rng_state()))
 
 
+    def test_cpu_indexed_long_run_physical_order(self):
+        # Source IDs are a gapped subsequence, not an already gathered
+        # XYZ bank. Stable numeric zero and duplicate identities matter.
+        g = torch.Generator().manual_seed(30001)
+        cloud = torch.randint(-5, 6, (409, 3), generator=g).float() / 8
+        cloud[::7] = 0
+        cloud[::14, 0] = -0.
+        source = torch.arange(0, len(cloud), 2)
+        before = torch.get_rng_state().clone()
+        for late_subnormal in (False, True):
+            if late_subnormal:
+                cloud[source[-1], 0] = torch.tensor(
+                    1, dtype=torch.int32).view(torch.float32)
+            expected = source[data._stable_xyz_order(cloud[source])]
+            with patch.object(data, "_CPU_PACKED_ORDER_BLOCK_POINTS", 17), \
+                 patch.object(data, "_CPU_COMPLETE_RUN_SORT_PACKED_MIN_POINTS", 1):
+                packed = data._cpu_packed_point_order(cloud, None, source=source)
+                if late_subnormal:
+                    self.assertIsNone(packed)
+                else:
+                    self.assertTrue(torch.equal(source[packed], expected))
+                actual = data._cpu_long_run_physical_order(cloud, source)
+            self.assertTrue(torch.equal(actual, expected))
+            self.assertTrue(torch.equal(cloud[actual].view(torch.int32),
+                                        cloud[expected].view(torch.int32)))
+        self.assertTrue(torch.equal(before, torch.get_rng_state()))
+
+    def test_cpu_long_run_fill_touched_and_untouched_ordinals(self):
+        # Two overlong runs separated by short and singleton cells.
+        # Draws may touch neither, either, or both. Verify exact output
+        # positions and branch selection against the explicit complement.
+        res = 32
+        keys = torch.tensor([[-2, 0, 0], [-1, 0, 0], [0, 0, 0],
+                             [1, 0, 0], [2, 0, 0], [3, 0, 0]])
+        centers = (keys.float() + .5) * 2 / res
+        sizes = [19, 4, 1, 17, 6, 1]
+        cloud = centers.repeat_interleave(torch.tensor(sizes), dim=0)
+        cloud[::3, 0] += 1 / (4 * res)
+        cloud[1::3, 0] -= 1 / (4 * res)
+        cloud[::5, 1] += 1 / (8 * res)
+        cloud = cloud[torch.randperm(len(cloud), generator=
+                      torch.Generator().manual_seed(30002))]
+        grid = data._sampling_grid(cloud, res)
+        rank = data._cpu_grid_rank(grid)
+        integer_order = torch.argsort(rank, stable=True)
+        first = data._cpu_sorted_grid_offsets(grid, integer_order, rank)
+        lengths = torch.diff(first, append=first.new_tensor([len(cloud)]))
+        self.assertEqual(lengths.tolist(), sizes)
+        physical = data._stable_point_order(cloud, grid, packed_rank=rank)
+        groups = torch.repeat_interleave(torch.arange(len(sizes)), lengths)
+        reps = data._grid_representatives(
+            cloud[physical], (grid[physical].float()+.5)*2/res, groups, len(sizes))
+        keep = torch.ones(len(cloud), dtype=torch.bool)
+        keep[reps] = False
+        complement = torch.arange(len(cloud))[keep]
+        prefix = (lengths - 1).cumsum(0)
+        cases = set()
+        before = torch.get_rng_state().clone()
+        with patch.object(data, "_CPU_REPRESENTATIVE_BLOCK_POINTS", 8), \
+             patch.object(data, "_CPU_PACKED_ORDER_BLOCK_POINTS", 5), \
+             patch.object(data, "_CPU_COMPLETE_RUN_SORT_PACKED_MIN_POINTS", 1):
+            for fill in (1, 3, 9, len(complement)):
+                for seed in range(30003, 30019):
+                    draws = torch.randperm(len(complement), generator=
+                              torch.Generator().manual_seed(seed))[:fill]
+                    touched = set(torch.searchsorted(prefix, draws, right=True).tolist())
+                    long_touched = touched.intersection((0, 3))
+                    cases.add(tuple(sorted(long_touched)))
+                    expected = physical[torch.cat((reps, complement[draws])).sort().values]
+                    with patch.object(data, "_cpu_long_run_physical_order",
+                                      wraps=data._cpu_long_run_physical_order) as sort_long, \
+                         patch.object(data, "_cpu_unsorted_large_grid_representative",
+                                      wraps=data._cpu_unsorted_large_grid_representative) as reduce_long:
+                        actual = data._cpu_sort_complete_grid_run_blocks(
+                            cloud, grid, integer_order, first, lengths, res,
+                            fill=fill, seed=seed)
+                    self.assertEqual(sort_long.call_count, len(long_touched))
+                    self.assertEqual(reduce_long.call_count, 2-len(long_touched))
+                    self.assertTrue(torch.equal(actual, expected))
+                    self.assertEqual(actual.unique().numel(), len(sizes)+fill)
+        self.assertEqual(cases, {(), (0,), (3,), (0, 3)})
+        self.assertTrue(torch.equal(before, torch.get_rng_state()))
+
     def test_cpu_unsorted_long_run_exact_representative(self):
         # A long integer run need not be in physical order. Its global
         # admission scale must include every near coordinate; per-chunk
@@ -2225,29 +2308,22 @@ class TestSampling(unittest.TestCase):
         self.assertTrue(torch.equal(selected.indices, ids))
 
         # Large under-capacity deficit, with one run longer than the
-        # physical block. Rejection must occur before sorting integers
-        # or drawing a trial complement; the original path is retained.
+        # physical block. Only its actual complement draws require local
+        # physical ordering; the original whole-scan sort is unnecessary.
         crowded = torch.cat((centers[:5000].repeat((40, 1)),
                              centers[:1].repeat(70000, 1)))
         crowded = crowded[torch.randperm(len(crowded), generator=
                             torch.Generator().manual_seed(29804))]
-        grid = data._sampling_grid(crowded, res)
-        rank = data._cpu_grid_rank(grid)
-        with patch.object(data.np, "argsort",
-                          side_effect=AssertionError("overlong integer sort")), \
-             patch.object(torch, "randperm",
-                          side_effect=AssertionError("trial complement draw")):
-            self.assertIsNone(data._cpu_select_over_capacity(
-                crowded, grid, rank, cap, res, seed))
         with patch.object(data, "_CPU_DENSE_COMPLETE_RUN_SORT_MIN_POINTS", 10**9):
             expected = data.spatial_sample(crowded, cap, res, seed)
         with patch.object(data, "_stable_point_order",
-                          wraps=data._stable_point_order) as full, \
-             patch.object(data, "_cpu_sort_complete_grid_run_blocks",
-                          side_effect=AssertionError("overlong run admitted")), \
+                          side_effect=AssertionError("whole-scan physical sort")), \
+             patch.object(data, "_cpu_long_run_physical_order",
+                          wraps=data._cpu_long_run_physical_order) as long_sort, \
              patch.object(torch, "randperm", wraps=torch.randperm) as draw:
             actual = data.spatial_sample(crowded, cap, res, seed)
-        full.assert_called_once()
+        long_sort.assert_called_once()
+        self.assertEqual(long_sort.call_args.args[1].numel(), 70040)
         self.assertEqual([c.args[0] for c in draw.call_args_list],
                          [len(crowded)-5000])
         self.assertTrue(torch.equal(actual.indices, expected.indices))
@@ -2336,10 +2412,9 @@ class TestSampling(unittest.TestCase):
         self.assertTrue(torch.equal(before, torch.get_rng_state()))
 
     def test_cpu_sparse_complete_run_fallback_overlong_and_under_rejection(self):
-        # One overlong cell cannot enter the bounded physical-sort helper.
-        # Keep the full original fallback, including the complement draw.
-        # A separate short-run case really rejects near admission for a
-        # small deficit and then fills from the exact original population.
+        # A drawn overlong cell uses a local physical sort, not a global
+        # fallback. A separate short-run case really rejects near admission
+        # for a small deficit and fills from the exact original population.
         from itertools import permutations, product
 
         res, cap, seed = 4096, 8192, 29703
@@ -2371,10 +2446,15 @@ class TestSampling(unittest.TestCase):
                                   wraps=data._cpu_sort_complete_grid_run_blocks) as finish, \
                      patch.object(data, "_cpu_selected_near_from_blocks",
                                   wraps=data._cpu_selected_near_from_blocks) as near, \
+                     patch.object(data, "_cpu_long_run_physical_order",
+                                  wraps=data._cpu_long_run_physical_order) as long_sort, \
                      patch.object(torch, "randperm", wraps=torch.randperm) as draw:
                     actual = data.spatial_sample(cloud, cap, res, seed)
-                self.assertEqual(full.call_count, int(long_run))
-                self.assertEqual(finish.call_count, int(not long_run))
+                full.assert_not_called()
+                finish.assert_called_once()
+                self.assertEqual(long_sort.call_count, int(long_run))
+                if long_run:
+                    self.assertEqual(long_sort.call_args.args[1].numel(), 70033)
                 self.assertEqual(near.call_count, int(not long_run))
                 draw.assert_called_once()
                 self.assertEqual(draw.call_args.args[0], len(cloud)-count)
@@ -2710,13 +2790,13 @@ class TestSampling(unittest.TestCase):
              patch.object(data, "_CPU_REPRESENTATIVE_BLOCK_POINTS", 17), \
              patch.object(data, "_CPU_SPARSE_RUN_EXPANSION_MIN_POINTS", 1), \
              patch.object(data, "_CPU_SPARSE_RUN_EXPANSION_BLOCK_POINTS", 19):
-            # Equal and selected-overlong representative-only runs now
-            # finish through the bounded reducer. The overlong fill still
-            # rejects before a trial complement draw.
+            # Equal and selected-overlong runs use the bounded reducer.
+            # Under capacity also admits a long run, whether or not it
+            # receives an extra record.
             for cloud, capacity, draw_seed, accepted, long_run in (
                     (balanced, 8, compact_seed, True, False),
                     (balanced, count, seed, True, True),
-                    (balanced, count + 5, seed, False, False),
+                    (balanced, count + 5, seed, True, None),
                     (heavy, cap, seed, True, True)):
                 cloud = cloud[torch.randperm(len(cloud), generator=g)]
                 with self.subTest(capacity=capacity, accepted=accepted):
@@ -2732,7 +2812,8 @@ class TestSampling(unittest.TestCase):
                                       wraps=data._cpu_unsorted_large_grid_representative) as long:
                         actual = data.spatial_sample(cloud, capacity, res, draw_seed)
                     trial.assert_called_once()
-                    self.assertEqual(long.call_count, int(long_run))
+                    if long_run is not None:
+                        self.assertEqual(long.call_count, int(long_run))
                     self.assertEqual(fallback.call_count, 0 if accepted else 1)
                     self.assertTrue(torch.equal(actual.indices, expected.indices))
                     self.assertTrue(torch.equal(actual.mask, expected.mask))
@@ -2866,8 +2947,9 @@ class TestSampling(unittest.TestCase):
         # the original complement population, not another occupied-grid draw.
         res, cap, seed = 2**24, 8192, 29601
         before = torch.get_rng_state().clone()
-        for count, repeat in ((8191, 33), (6002, 51)):
-            with self.subTest(occupied=count):
+        for count, repeat, long_rows in ((8191, 33, 0), (6002, 51, 0),
+                                         (6002, 34, 70000)):
+            with self.subTest(occupied=count, long_rows=long_rows):
                 ids = torch.arange(count - 2)
                 keys = torch.stack((ids // 128 - 60, ids % 128 - 64,
                                     ids % 7 - 3), dim=-1)
@@ -2876,6 +2958,11 @@ class TestSampling(unittest.TestCase):
                 cloud[::3, 0] += .25 * 2 / res
                 cloud[1::3, 0] -= .25 * 2 / res
                 cloud[::5, 1] += .125 * 2 / res
+                if long_rows:
+                    long = centers[:1].repeat(long_rows, 1)
+                    long[::2, 0] += .25 * 2 / res
+                    long[1::3, 1] -= .25 * 2 / res
+                    cloud = torch.cat((cloud, long))
                 cloud = torch.cat((cloud, torch.tensor(
                     [[-.75, -.75, -.75], [.75, .75, .75]])))
                 cloud = cloud[torch.randperm(
@@ -2907,13 +2994,19 @@ class TestSampling(unittest.TestCase):
                                   side_effect=AssertionError("full physical complement")), \
                      patch.object(data, "_stable_ranked_point_order",
                                   side_effect=observe_sort), \
+                     patch.object(data, "_cpu_long_run_physical_order",
+                                  wraps=data._cpu_long_run_physical_order) as long_sort, \
                      patch.object(torch, "randperm", wraps=torch.randperm) as draw:
                     actual = data.spatial_sample(cloud, cap, res, seed, mask)
                 draw.assert_called_once()
                 self.assertEqual(draw.call_args.args[0], len(valid) - count)
                 self.assertGreater(len(block_sizes), 1)
                 self.assertLessEqual(max(block_sizes), data._CPU_REPRESENTATIVE_BLOCK_POINTS)
-                self.assertEqual(sum(block_sizes), len(valid))
+                self.assertEqual(long_sort.call_count, int(bool(long_rows)))
+                local_long = long_rows + repeat if long_rows else 0
+                if long_rows:
+                    self.assertEqual(long_sort.call_args.args[1].numel(), local_long)
+                self.assertEqual(sum(block_sizes) + local_long, len(valid))
                 self.assertEqual(actual.indices.unique().numel(), cap)
                 self.assertTrue(torch.equal(actual.indices, expected.indices))
                 self.assertTrue(torch.equal(actual.mask, expected.mask))
@@ -2973,12 +3066,18 @@ class TestSampling(unittest.TestCase):
                         self.assertTrue(torch.equal(cloud[actual].view(torch.int32),
                                                     cloud[expected].view(torch.int32)))
         with patch.object(data, "_CPU_REPRESENTATIVE_BLOCK_POINTS", 6), \
-             patch.object(data, "_stable_ranked_point_order",
-                          side_effect=AssertionError("sort before long-run rejection")), \
-             patch.object(torch, "randperm",
-                          side_effect=AssertionError("draw before long-run rejection")):
-            self.assertIsNone(data._cpu_sort_complete_grid_run_blocks(
-                cloud, grid, integer_order, offsets, lengths, res, fill=3, seed=29604))
+             patch.object(data, "_CPU_COMPLETE_RUN_SORT_PACKED_MIN_POINTS", 1):
+            for fill in (1, 3, len(complement) - 1, len(complement)):
+                for seed in (29604, 29605, 29606):
+                    drawn = torch.randperm(len(complement),
+                        generator=torch.Generator().manual_seed(seed))[:fill]
+                    expected = full_order[torch.cat((reps, complement[drawn])).sort().values]
+                    actual = data._cpu_sort_complete_grid_run_blocks(
+                        cloud, grid, integer_order, offsets, lengths, res,
+                        fill=fill, seed=seed)
+                    self.assertTrue(torch.equal(actual, expected))
+                    self.assertTrue(torch.equal(cloud[actual].view(torch.int32),
+                                                cloud[expected].view(torch.int32)))
         self.assertTrue(torch.equal(before, torch.get_rng_state()))
 
     def test_cpu_full_sort_run_selection_dense_rejection_and_fill(self):

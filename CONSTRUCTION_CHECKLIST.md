@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.299 / EC-299。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-298 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.300 / EC-300。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-299 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
 
 ## P0 · 数据与基础接口
 
@@ -1273,6 +1273,25 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项实�
 - `tests.foundation_data.TestSampling.test_cpu_unencodable_complete_run_fill_boundaries_and_rejection`
 - `tests.foundation_data.TestSampling.test_cpu_dense_complete_run_fallback_rejection_and_near_priority`
 - `tests.foundation_data.TestSampling.test_cpu_sparse_complete_run_fallback_overlong_and_under_rejection`
+- `python -m unittest -q tests.foundation_data.TestSampling`（本轮实测通过）
+- `python -m unittest -q tests.foundation_data`（统一待验）
+- `python -m unittest -v test_core`（统一待验）
+
+## EC-300 · 大规模 CPU 欠容量超长网格的精确补点按需物理排序
+
+- [x] 密集、稀疏及宽网格欠容量完整 run 回退可处理超长格；原补点总体、代表源、位级点位、随机语义与稳定输出保持。未触及格有界归约，触及格局部完整排序；存储次正规走原数值语义。
+- [x] 新增2项真实功能专项，扩展既有专项；7项直接相关测试及84项完整 CPU 采样回归通过。
+- [ ] 目标 Windows/CUDA、真实扫描资源、多 worker 供数、整网及 P5 集中待验，保留全部历史有效待验。
+
+统一专项入口：
+
+- `tests.foundation_data.TestSampling.test_cpu_indexed_long_run_physical_order`
+- `tests.foundation_data.TestSampling.test_cpu_long_run_fill_touched_and_untouched_ordinals`
+- `tests.foundation_data.TestSampling.test_cpu_dense_complete_run_fallback_rejection_and_near_priority`
+- `tests.foundation_data.TestSampling.test_cpu_sparse_complete_run_fallback_overlong_and_under_rejection`
+- `tests.foundation_data.TestSampling.test_cpu_unencodable_selection_rejection_and_compact_numeric_order`
+- `tests.foundation_data.TestSampling.test_cpu_unencodable_under_capacity_complete_run_fill_actual_scan`
+- `tests.foundation_data.TestSampling.test_cpu_unencodable_complete_run_fill_boundaries_and_rejection`
 - `python -m unittest -q tests.foundation_data.TestSampling`（本轮实测通过）
 - `python -m unittest -q tests.foundation_data`（统一待验）
 - `python -m unittest -v test_core`（统一待验）

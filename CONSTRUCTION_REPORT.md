@@ -1,4 +1,29 @@
-# RGFormer 施工证据 · v4.1.299 / EC-299
+# RGFormer 施工证据 · v4.1.300 / EC-300
+
+## EC-300：大规模 CPU 欠容量超长网格的精确补点按需物理排序
+
+- 输入：v4.1.299 / `e3d164bcc0971919804d1f60e1325fd268b6c6fd`，ZIP SHA256 `66d5e563d03d47b0afd4390768f9c1ad58352e279a4c4d0a2863f65b43f61226`；输入工作树干净。
+- 输出：v4.1.300 / EC-300；下一次有效生产施工为 EC-301。
+- 生产代码：`rgformer/data.py`；功能测试：`tests/foundation_data.py`。
+
+**本轮生产优化：大规模 CPU 欠容量超长网格的精确补点按需物理排序。** 依据 DESIGN §2.3、§8.2，接续 EC-299。原大扫描欠容量完整 run 路径遇任一超长网格时直接退回整扫描 XYZ 物理排序。现统一密集占用、可编码稀疏占用及不可编码宽网格的完整整数 run 回退：先以原局部 Generator 和原 `N-occupied_count` 总体抽取一次补点排列前缀，按每格 `L-1` 精确映射实际补点序号；未被补点触及的超长 run 使用 EC-299 的全局距离有界归约，实际触及的超长 run 才构造其局部完整物理排序。新增 `_cpu_long_run_physical_order`，复用 `_cpu_packed_point_order` 的无损 FP32 位键，直接从源索引按块读取坐标，单格仅使用 XY 的 uint64 与 Z 的 uint32 键；任何存储次正规数拒绝该局部位键并以稳定 Torch 数值逐轴排序回退。触及的超长 run 使用原已排序全局代表内核，只排除一个准确的代表源身份，再按原补点序号映射并恢复完整稳定 grid/XYZ/source 顺序。保留成功近筛选优先、短 run 原路径、原抽样总体与随机次数、真实重复源身份、FP32 点位和 mask。未调整正式配置、依赖、CUDA 路径、网络结构、损失、跨步梯度或生成契约。
+
+**实测：** Linux CPU / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5，OMP/MKL/OpenBLAS=2。新增2项功能测试并扩展既有专项，覆盖索引化位键的跨块及晚发次正规回退、正负零、重复源身份、超长 run 无补点/一格/两格被补点触及、短格与单点格混合、原局部 RNG、显式稳定补点总体，以及真实默认容量8192的密集270000点/5000格、稀疏268000点/6000格、不可编码宽网格274002点/6002格。上述大扫描相对于强制原完整排序参考，indices、FP32 points 位模式与 mask 完全相同，生产路径不调用整扫描物理排序，只对实际补点触及的超长 run 局部排序。专项7项通过（1.687s）；首次专项运行存在测试观测变量未绑定的 NameError，已修正测试插桩而未放宽结果比较。最终 `python -m unittest -q tests.foundation_data.TestSampling` 84项全部通过（18.483s，0失败、0错误、0跳过，退出0）。宿主 spreadsheet runtime 启动预热警告不影响实际测试。
+
+**剩余边界：** 本轮自主选择欠容量超长 run 的精确补点为唯一 EC，沿用262144点大扫描准入、n//4 容量限制、65536点代表及位键构造工作块、原精化预算和8192点局部位键门槛。完整 grid/rank、稳定整数排列、原 randperm 和 NumPy 排序内部工作区仍可能为 O(N)；实际触及的超长 run 仍需 O(L) 物理键及局部排列，极端单格可以接近整个扫描，次正规数数值回退需要 O(L) 标量和排列，故不宣称固定总内存或已实测速度/RSS 收益。稀疏欠容量超长 run 在可准入近筛选期间可能较 EC-299 多保留约8N字节稳定整数排列。目标 Windows/Python3.11/PyTorch/NumPy、FTZ/DAZ、真实扫描占用与补点触及分布、峰值 RSS/吞吐、多 worker 供数及 P5 集中待验。本轮未重跑完整 `tests.foundation_data`、全量 `test_core`、整网 CLI/训练、CUDA/BF16、TensorBoard、第三方 PLY 或真实数据库学习。EC-01 至 EC-299 所有有效待验保留。
+
+统一专项入口：
+
+- `tests.foundation_data.TestSampling.test_cpu_indexed_long_run_physical_order`
+- `tests.foundation_data.TestSampling.test_cpu_long_run_fill_touched_and_untouched_ordinals`
+- `tests.foundation_data.TestSampling.test_cpu_dense_complete_run_fallback_rejection_and_near_priority`
+- `tests.foundation_data.TestSampling.test_cpu_sparse_complete_run_fallback_overlong_and_under_rejection`
+- `tests.foundation_data.TestSampling.test_cpu_unencodable_selection_rejection_and_compact_numeric_order`
+- `tests.foundation_data.TestSampling.test_cpu_unencodable_under_capacity_complete_run_fill_actual_scan`
+- `tests.foundation_data.TestSampling.test_cpu_unencodable_complete_run_fill_boundaries_and_rejection`
+- `python -m unittest -q tests.foundation_data.TestSampling`（本轮实测通过）
+- `python -m unittest -q tests.foundation_data`（统一待验）
+- `python -m unittest -v test_core`（统一待验）
 
 ## EC-299：大规模 CPU 超长完整网格 run 的代表点有界归约
 

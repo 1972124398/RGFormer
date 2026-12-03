@@ -1,12 +1,12 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.299 / EC-299。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.300 / EC-300。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-输入 v4.1.243 曾完整执行 CPU `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；历史证据见 FINAL_PACKAGE_CHECK.txt。EC-292 历史执行完整数据模块89项 CPU 回归；EC-293–298 历史执行采样类70/72/74/76/78/80项，本版实际执行采样类82项 CPU 回归；未重跑 `test_core` 全量及真实整网 CLI，不将历史 v4.1.243 全量证据视为 v4.1.299 重跑。目标设备、真实数据、资源及下方待验要求不据此取消。
+输入 v4.1.243 曾完整执行 CPU `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；历史证据见 FINAL_PACKAGE_CHECK.txt。EC-292 历史执行完整数据模块89项 CPU 回归；EC-293–299 历史执行采样类70/72/74/76/78/80/82项，本版实际执行采样类84项 CPU 回归；未重跑 `test_core` 全量及真实整网 CLI，不将历史 v4.1.243 全量证据视为 v4.1.300 重跑。目标设备、真实数据、资源及下方待验要求不据此取消。
 
-最近一次生产优化 EC-299 为大规模 CPU 超长完整网格 run 的代表点有界归约。采样类82项 CPU 功能测试通过；目标设备、真实数据及跨模块全量回归仍保持待验。
+最近一次生产优化 EC-300 为大规模 CPU 欠容量超长网格的精确补点按需物理排序。采样类84项 CPU 功能测试通过；目标设备、真实数据及跨模块全量回归仍保持待验。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -2673,6 +2673,23 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu（CUDA 不可用），Geometry EMA �
 - `tests.foundation_data.TestSampling.test_cpu_unencodable_complete_run_fill_boundaries_and_rejection`
 - `tests.foundation_data.TestSampling.test_cpu_dense_complete_run_fallback_rejection_and_near_priority`
 - `tests.foundation_data.TestSampling.test_cpu_sparse_complete_run_fallback_overlong_and_under_rejection`
+- `python -m unittest -q tests.foundation_data.TestSampling`（本轮实测通过）
+- `python -m unittest -q tests.foundation_data`（统一待验）
+- `python -m unittest -v test_core`（统一待验）
+
+## EC-300 · 大规模 CPU 欠容量超长网格的精确补点按需物理排序
+
+**剩余边界：** 本轮自主选择欠容量超长 run 的精确补点为唯一 EC，沿用262144点大扫描准入、n//4 容量限制、65536点代表及位键构造工作块、原精化预算和8192点局部位键门槛。完整 grid/rank、稳定整数排列、原 randperm 和 NumPy 排序内部工作区仍可能为 O(N)；实际触及的超长 run 仍需 O(L) 物理键及局部排列，极端单格可以接近整个扫描，次正规数数值回退需要 O(L) 标量和排列，故不宣称固定总内存或已实测速度/RSS 收益。稀疏欠容量超长 run 在可准入近筛选期间可能较 EC-299 多保留约8N字节稳定整数排列。目标 Windows/Python3.11/PyTorch/NumPy、FTZ/DAZ、真实扫描占用与补点触及分布、峰值 RSS/吞吐、多 worker 供数及 P5 集中待验。本轮未重跑完整 `tests.foundation_data`、全量 `test_core`、整网 CLI/训练、CUDA/BF16、TensorBoard、第三方 PLY 或真实数据库学习。EC-01 至 EC-299 所有有效待验保留。
+
+统一专项入口：
+
+- `tests.foundation_data.TestSampling.test_cpu_indexed_long_run_physical_order`
+- `tests.foundation_data.TestSampling.test_cpu_long_run_fill_touched_and_untouched_ordinals`
+- `tests.foundation_data.TestSampling.test_cpu_dense_complete_run_fallback_rejection_and_near_priority`
+- `tests.foundation_data.TestSampling.test_cpu_sparse_complete_run_fallback_overlong_and_under_rejection`
+- `tests.foundation_data.TestSampling.test_cpu_unencodable_selection_rejection_and_compact_numeric_order`
+- `tests.foundation_data.TestSampling.test_cpu_unencodable_under_capacity_complete_run_fill_actual_scan`
+- `tests.foundation_data.TestSampling.test_cpu_unencodable_complete_run_fill_boundaries_and_rejection`
 - `python -m unittest -q tests.foundation_data.TestSampling`（本轮实测通过）
 - `python -m unittest -q tests.foundation_data`（统一待验）
 - `python -m unittest -v test_core`（统一待验）

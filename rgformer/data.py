@@ -391,7 +391,7 @@ def _ordered_fp32_word(column):
     return word
 
 
-def _cpu_packed_point_order(xyz, rank, *, grid=None):
+def _cpu_packed_point_order(xyz, rank, *, grid=None, source=None):
     """Sort exactly by (grid, x, y, z, source position), or return None.
 
     The rank is a nonnegative exact mixed-radix int64 grid key, not a
@@ -410,16 +410,25 @@ def _cpu_packed_point_order(xyz, rank, *, grid=None):
     in bounded blocks. No scan-sized intermediate FP32 bit word,
     magnitude, sign mask or widening conversion is necessary. A
     subnormal in *any* block rejects the whole packed ordering before
-    lexsort; partial keys are never used for selection.
+    lexsort; partial keys are never used for selection. With `source`,
+    the caller supplies the stable source indices of one complete grid.
+    Return positions relative to that run, with only XYZ as sort keys;
+    no complete gathered XYZ bank or redundant constant grid key.
     """
     if xyz.dtype != torch.float32:
         return None
     ranks = rank.numpy() if rank is not None else None
-    if ranks is None and grid is None:
+    # An indexed single-grid run has no varying primary grid key.
+    # Gather only bounded physical blocks directly from the original scan.
+    physical_only = source is not None
+    if physical_only and (rank is not None or grid is not None):
+        raise ValueError("indexed physical ordering requires one complete grid run")
+    if ranks is None and grid is None and not physical_only:
         return None
     wide = ranks is None or int(ranks.max()) > _UINT32_MAX
     coords = xyz.detach().numpy()
-    n = xyz.shape[0]
+    sources = source.numpy() if physical_only else None
+    n = len(sources) if physical_only else xyz.shape[0]
     # Narrow: high=(rank,X), low=(Y,Z).
     # Wide/unencodable: high=(X,Y), low=Z; reuse original grid key
     # storage rather than constructing another scan-sized integer bank.
@@ -430,7 +439,7 @@ def _cpu_packed_point_order(xyz, rank, *, grid=None):
         hi = min(lo + block, n)
         h = high[lo:hi]
         l = low[lo:hi]
-        rows = coords[lo:hi]
+        rows = coords[sources[lo:hi]] if physical_only else coords[lo:hi]
 
         word = _ordered_fp32_word(rows[:, 0])
         if word is None:
@@ -461,11 +470,13 @@ def _cpu_packed_point_order(xyz, rank, *, grid=None):
             l[:] = word
         else:
             l |= word
-        del word
+        del word, rows
 
     # Use one global stable ordering, never an independent block sort.
     # Wide ranks remain int64, including adjacent values beyond 2**53.
-    if ranks is None:
+    if physical_only:
+        keys = (low, high)
+    elif ranks is None:
         grids = grid.numpy()
         keys = (low, high, grids[:, 2], grids[:, 1], grids[:, 0])
     else:
@@ -1216,8 +1227,8 @@ def _cpu_unsorted_large_grid_representative(xyz, grid, order, first, length,
     source. A single distinct near family needs no refined distance.
     Otherwise compact exact duplicates inside bounded candidate chunks;
     a family crossing chunk boundaries can be compared again, without
-    retaining a run-sized distinct bank. Only representative-only callers
-    may use this path: complement ordinals still need full physical order.
+    retaining a run-sized distinct bank. Runs not touched by a complement
+    draw (including representative-only calls) can use this reduction.
     """
     stop = first + length
     block = _CPU_REPRESENTATIVE_BLOCK_POINTS
@@ -1309,6 +1320,29 @@ def _cpu_unsorted_large_grid_representative(xyz, grid, order, first, length,
     return winner
 
 
+def _cpu_long_run_physical_order(xyz, source):
+    """Return absolute source rows in exact physical order for a drawn run.
+
+    Input indices are already in original source order. A single cell
+    needs only the 96 physical coordinate bits: indexed packed sorting
+    gathers bounded XYZ blocks and avoids a redundant constant grid key.
+    On a stored subnormal, use the established stable Torch numeric
+    ordering on individual coordinate columns, not a bitwise tie rule.
+    The key banks and permutation scale with this *touched run*, not
+    necessarily with the scan; NumPy's internal sort scratch is not bounded.
+    """
+    if source.numel() >= _CPU_COMPLETE_RUN_SORT_PACKED_MIN_POINTS:
+        local = _cpu_packed_point_order(xyz, None, source=source)
+        if local is not None:
+            return source[local]
+    # The same stable least-significant-axis-first passes as
+    # _stable_xyz_order, without retaining a gathered [L,3] array.
+    physical = source
+    for column in (xyz[:, 2], xyz[:, 1], xyz[:, 0]):
+        physical = physical[torch.argsort(column[physical], stable=True)]
+    return physical
+
+
 def _cpu_sort_complete_grid_run_blocks(xyz, grid, grid_order, first, lengths,
                                        grid_resolution, *, fill=0, seed=0):
     """Choose representatives from complete, source-stable integer runs.
@@ -1316,36 +1350,38 @@ def _cpu_sort_complete_grid_run_blocks(xyz, grid, grid_order, first, lengths,
     Grid discovery already supplies the exact increasing cell order. Fit
     as many complete selected runs as possible in one bounded workset,
     assign local integer group keys, sort physical XYZ stably, then reuse
-    the existing distance/refinement kernel. A representative-only run
-    exceeding the block budget uses a bounded source-order reduction
-    with explicit physical tie comparison instead of sorting its XYZ.
-    With complement draws, an overlong run still rejects the whole trial
-    before any representative or draw, preserving the full-sort fallback.
+    the existing distance/refinement kernel. An oversized run without a
+    draw uses bounded source-order representative reduction. Only if a
+    complement ordinal actually touches an oversized run do we order
+    its complete physical population, using indexed XYZ keys and bounded
+    representative geometry. Never sort an untouched oversized run just
+    because another cell needs an extra record.
 
-    No complete selected-source bank or scan-sized physical sort keys are
-    constructed here. Output slots remain in the original occupied-grid
-    order, and each equal XYZ key retains the first source in its run.
+    No complete selected-source bank is constructed. Short worksets
+    and untouched long runs stay bounded; a drawn long run may require
+    run-sized physical keys. Output slots remain in occupied-grid order,
+    and each equal XYZ key retains its original source identity.
 
     With a positive fill, the caller supplies *all* occupied runs. A run
     of length L contributes exactly L-1 consecutive complement records,
     regardless of the representative's physical position. Draw the
     original global complement permutation prefix once, sort just that
     prefix, and map its ordinals within each complete physical workset.
-    Neither the remaining-population bank nor a global XYZ permutation
-    is needed. Sorting the prefix is valid because output order is stable
-    grid/XYZ/source order, not the order in which extras were drawn.
+    No remaining-population bank is needed. Physical permutations for
+    oversized drawn runs are local and released before the next run;
+    one such run may still contain nearly the entire scan. Sorting the
+    prefix is valid because output order is stable grid/XYZ/source order,
+    not the order in which extras were drawn.
     """
     limit = _CPU_REPRESENTATIVE_BLOCK_POINTS
-    if fill and bool((lengths > limit).any()):
-        return None
-
     prefix = np.empty(lengths.numel() + 1, dtype=np.int64)
     prefix[0] = 0
     np.cumsum(lengths.numpy(), out=prefix[1:])
     count = lengths.numel()
     if fill:
-        # Reject overlong runs above, before even a trial complement draw.
         # Keep only the compact sorted prefix of the original randperm.
+        # L-1 ordinals per occupied cell locate draws independently of
+        # the representative or physical ordering of that cell.
         g = torch.Generator(device=xyz.device).manual_seed(seed)
         drawn = torch.randperm(xyz.shape[0] - count, generator=g,
                                device=xyz.device)[:fill].sort().values
@@ -1355,11 +1391,32 @@ def _cpu_sort_complete_grid_run_blocks(xyz, grid, grid_order, first, lengths,
     i = 0
     while i < count:
         if int(lengths[i]) > limit:
-            # Positive fill has already rejected overlong runs.
-            position = _cpu_unsorted_large_grid_representative(
-                xyz, grid, grid_order, int(first[i]), int(lengths[i]),
-                grid_resolution)
-            result[i] = grid_order[position]
+            start, length = int(first[i]), int(lengths[i])
+            draw_end = draw_at
+            if fill:
+                after = int(prefix[i + 1]) - (i + 1)
+                draw_end = int(np.searchsorted(drawn_np, after, side="left"))
+            if draw_end == draw_at:
+                position = _cpu_unsorted_large_grid_representative(
+                    xyz, grid, grid_order, start, length, grid_resolution)
+                result[i + draw_at] = grid_order[position]
+            else:
+                # The draw belongs to this exact L-1 complement, not
+                # to source-order rows or a deduplicated coordinate set.
+                # Order just this touched run and exclude its one
+                # representative by physical position.
+                physical = _cpu_long_run_physical_order(
+                    xyz, grid_order[start:start + length])
+                position = _cpu_large_grid_representative(
+                    xyz, grid, physical, 0, length, grid_resolution)
+                representative = physical.new_tensor([position])
+                before = int(prefix[i]) - i
+                local = drawn[draw_at:draw_end] - before
+                extra = _cpu_complement_positions(representative, local)
+                take = torch.cat((representative, extra)).sort().values
+                result[i + draw_at:i + 1 + draw_end] = physical[take]
+                del physical, representative, local, extra, take
+            draw_at = draw_end
             i += 1
             continue
         end = int(np.searchsorted(prefix, int(prefix[i]) + limit,
@@ -1423,8 +1480,8 @@ def _cpu_select_unencodable_over_capacity(xyz, grid, capacity, grid_resolution, 
     At equal capacity or higher selected density, complete short runs
     can instead be sorted in bounded physical worksets. Under capacity
     uses the same worksets with exact complement-ordinal mapping. Long
-    representative-only runs use a bounded unsorted reduction; a long
-    run with complement draws still uses the original full-sort path.
+    runs without draws use a bounded unsorted reduction; only touched
+    long runs need their own exact physical ordering.
 
     Compact group ordinals are exact keys *only* for the selected runs.
     They neither encode nor narrow the original three-axis coordinates;
@@ -1496,10 +1553,10 @@ def _cpu_select_sparse_over_capacity(xyz, grid, rank, capacity, grid_resolution,
 
     If a large scan's near path is unavailable or declines, reuse the
     existing integer permutation to sort complete runs in bounded physical
-    worksets, including streaming representative-only long runs. Under
-    capacity, this also resolves the original complement draw for short
-    runs. An overlong run with fill or an ineligible workset still uses
-    the original whole-scan fallback. No partial near population is used.
+    worksets, including streaming untouched long runs. Under capacity,
+    resolve the original complement draw and order only drawn long runs.
+    Ineligible scans still use the original whole-scan fallback. No
+    partial near population is used.
     """
     n = xyz.shape[0]
     if n < _CPU_SPARSE_OCCUPANCY_MIN_POINTS or capacity > n // 4:
@@ -1511,14 +1568,10 @@ def _cpu_select_sparse_over_capacity(xyz, grid, rank, capacity, grid_resolution,
     block_fallback = n >= _CPU_SPARSE_COMPLETE_RUN_SORT_MIN_POINTS
 
     if group_count <= capacity:
-        # All occupied runs are present. Only retain discovery storage
-        # during the near attempt when every complete run can be reused
-        # on rejection. Equal capacity can stream long representatives;
-        # under capacity still releases the permutation on overlong runs
-        # before the source-order replay (the fill needs physical order).
-        block_fallback = (block_fallback and
-                          (group_count == capacity or not bool(
-                              (lengths > _CPU_REPRESENTATIVE_BLOCK_POINTS).any())))
+        # All occupied runs are present. Retain discovery storage during
+        # the near attempt only for large scans eligible for complete-run
+        # reuse, including oversized runs under capacity. If the near
+        # route succeeds it remains the preferred result.
         eligible = (_cpu_near_admission_eligible(n, group_count) and
                     (group_count < capacity or
                      n >= _CPU_SPARSE_SELECTED_SCAN_MIN_POINTS))
@@ -1721,13 +1774,12 @@ def _cpu_dense_complete_run_fallback(xyz, grid, rank_np, selected, lengths,
     gathering a second scan-sized sorted rank array. No additional cell
     draw is needed. The shared complete-run sorter preserves physical
     XYZ/source ties and, when all cells are present, complement ordinals.
-    Representative-only oversized runs stream the distance reduction
-    without a complete physical sort. For fill, reject oversized runs before allocating
-    the permutation or drawing extras; the general full sorter handles them.
+    Oversized runs without draws stream the distance reduction without
+    a complete physical sort. Only drawn oversized runs need local XYZ
+    ordering. No extra grid draw is needed for under-capacity scans.
     """
     n = xyz.shape[0]
-    if (n < _CPU_DENSE_COMPLETE_RUN_SORT_MIN_POINTS or capacity > n // 4
-            or (fill and bool((lengths > _CPU_REPRESENTATIVE_BLOCK_POINTS).any()))):
+    if n < _CPU_DENSE_COMPLETE_RUN_SORT_MIN_POINTS or capacity > n // 4:
         return None
 
     order = np.argsort(rank_np, kind="stable").astype(np.int64, copy=False)
