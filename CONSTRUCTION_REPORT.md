@@ -1,3 +1,36 @@
+# RGFormer 施工证据 · v4.1.321 / EC-321
+
+## EC-321：参考中面直径的分块角点索引与工作区及时释放
+
+当前基线：v4.1.321 / EC-321；输入 v4.1.320 / `b986e09dfbe214be7acaa2aeec4e591e6fe8b77d`（ZIP SHA256 `55e46b16210ac3f834c5eac1c86e792bb1733d2b9c57ad61ac2b5d4e988409a0`）；下一次有效生产修复为 EC-322。
+
+**本轮生产优化：参考中面直径的分块角点索引与工作区及时释放。** 依据 DESIGN §7.1、§7.3，EC-320 大参考直径搜索仍展开全量重复中心、相对角点及排序后的 XYZ 银行，并且递归闭包可能将工作区留至循环 GC。EC-321 对大参考按最多4096板逐块验证实际 FP64 相对角点与三个排序键跨度，第二遍仅写入选定轴的标量键，沿用稳定排序得到原始板件/符号索引。粗筛和真实窄相位按所需索引物化角点块，最多缓存4块，细块上下界直接写入最终数组；递归不捕获自身，正常返回及时释放排序与角点工作区。小参考或少量大角点块保持原直接路径；保留原角点 einsum、中心与偏移分离、排序并列、16叉多级保守剪枝、精确窄相位、真实范围错误、完整验证和取消。中面/材料积分、参考直径、容差、失败记分、训练、网络与正式配置不变。
+
+**实测与验证状态：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5。三项新增真实专项通过（0.190s），完整 `python -m unittest -q tests.geometry_metrics` 70项全部通过（6.718s，0失败/错误/跳过，退出码0）。包含原排序及角点位模式、默认大参考流式路径、禁用循环 GC 后真实弱引用释放、末块非法偏移、取消、范围错误与既有几何/独立 JSON 回归。原 EC-320 与新生产直径函数在同一50,000板乱序空间分离合成参考、默认 corners=512 上，直径均为99999.35046866895573；tracemalloc 跟踪峰值 24,005,416→9,633,070 字节（下降59.87%），返回时跟踪存量 9,721,768→13,652 字节；单次跟踪耗时 0.1745→0.2408s。输入参数银行预建，测量仅覆盖直径阶段，不是进程 RSS、端到端评价或训练收益；此次不宣称提速。非项目 spreadsheet runtime 启动预热告警未影响 unittest；未重跑完整 test_core、固定评价整网或真实设备。
+
+**剩余边界：** 4096板暂存粒度、4块缓存及至少9个细块的准入是内部资源策略，不是板件数上限。仍需完整 FP64 参考参数、单轴全角点键及稳定排序索引（排序期间共存）、线性级多级区间和原精确距离块工作区；角点块可能因缓存淘汰重建，排序及两遍偏移计算增加 CPU 成本。重叠或极宽区间下最坏搜索仍为平方级；小参考及很大的自定义 corners 分块使用原全角点路径。不保证固定总内存、RSS 下降、任意数据提速或修复原角点公式其他极端边界。目标 Windows/Python3.11/PyTorch2.10.0 cu128、CUDA BF16、真实长参考及默认/非默认分块的 RSS/耗时、完整 test_core、固定评价/训练链路、真实数据库学习、TensorBoard/第三方 PLY 与 P5 集中待验；保留 EC-01 至 EC-320 全部有效待验。
+
+### 施工依据与生产实现
+
+- `rgformer/metrics.py`：原相对角点公式统一为 `_reference_corner_offsets`；大规模按板块保留原 NumPy einsum 运算，先完整验证、获取全局键跨度，后按唯一排序轴构造标量键。原 stable argsort 返回板件索引×4+符号索引，仍可回到原角点顺序；不生成绝对世界角点。
+- `_reference_corner_block` 按块精确去重所涉及的板件，计算同一四角公式后恢复所需中心与符号。`_reference_diameter` 统一按块读取，原上下界与距离函数不变；缓存限定4块，细界数组直接分配，递归显式传入自身避免循环引用。分块和缓存是工作区决策，不增加几何限制。
+- 三项新增测试覆盖普通及大公共平移、重复键和尾块、原始中心/偏移位模式、原顺序回退、共享失败尺度、默认实际准入、弱引用生命周期、晚发非法偏移、取消及真实范围异常。新增测试源码初次写入有转义语法错误，已修正后实际运行通过；生产源码未受该错误影响。
+- 合成测量直接执行上传包原生产模块及新生产函数，同一预建 FP64 参数银行，依次测量各函数的直径阶段；单次 tracemalloc 峰值/存量不是目标 RSS，跟踪耗时增加，不能承诺提速。
+
+### 专项入口
+
+- `tests.geometry_metrics.TestSurfaceMetrics.test_reference_diameter_streamed_order_and_corner_identity`
+- `tests.geometry_metrics.TestSurfaceMetrics.test_reference_diameter_streamed_large_workspace_and_release`
+- `tests.geometry_metrics.TestSurfaceMetrics.test_reference_diameter_streamed_late_validation_and_cancel`
+- `python -m unittest -q tests.geometry_metrics`
+- `python -m unittest -v tests.fixed_evaluation test_core`（统一待验）
+
+### 交付
+
+版本同步为 4.1.321；保留正式规范、全部既有源码和测试、配置、依赖、样例、有效待验及 Git 历史。下一次有效施工 EC-322。
+
+---
+
 # RGFormer 施工证据 · v4.1.320 / EC-320
 
 ## EC-320：参考中面角点直径的多级保守块剪枝

@@ -1,6 +1,6 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.320 / EC-320。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.321 / EC-321。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
@@ -3008,3 +3008,21 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu（CUDA 不可用），Geometry EMA �
 - `tests.geometry_metrics.TestSurfaceMetrics.test_reference_diameter_hierarchy_uncertain_ranges_and_cancel`
 - `python -m unittest -v tests.geometry_metrics`
 - `python -m unittest -v tests.fixed_evaluation test_core`（目标环境统一待验；本轮未运行）
+
+
+## EC-321 · 参考中面直径的分块角点索引与工作区及时释放
+
+**实测与验证状态：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5。三项新增真实专项通过（0.190s），完整 `python -m unittest -q tests.geometry_metrics` 70项全部通过（6.718s，0失败/错误/跳过，退出码0）。包含原排序及角点位模式、默认大参考流式路径、禁用循环 GC 后真实弱引用释放、末块非法偏移、取消、范围错误与既有几何/独立 JSON 回归。原 EC-320 与新生产直径函数在同一50,000板乱序空间分离合成参考、默认 corners=512 上，直径均为99999.35046866895573；tracemalloc 跟踪峰值 24,005,416→9,633,070 字节（下降59.87%），返回时跟踪存量 9,721,768→13,652 字节；单次跟踪耗时 0.1745→0.2408s。输入参数银行预建，测量仅覆盖直径阶段，不是进程 RSS、端到端评价或训练收益；此次不宣称提速。非项目 spreadsheet runtime 启动预热告警未影响 unittest；未重跑完整 test_core、固定评价整网或真实设备。
+
+**剩余边界：** 4096板暂存粒度、4块缓存及至少9个细块的准入是内部资源策略，不是板件数上限。仍需完整 FP64 参考参数、单轴全角点键及稳定排序索引（排序期间共存）、线性级多级区间和原精确距离块工作区；角点块可能因缓存淘汰重建，排序及两遍偏移计算增加 CPU 成本。重叠或极宽区间下最坏搜索仍为平方级；小参考及很大的自定义 corners 分块使用原全角点路径。不保证固定总内存、RSS 下降、任意数据提速或修复原角点公式其他极端边界。目标 Windows/Python3.11/PyTorch2.10.0 cu128、CUDA BF16、真实长参考及默认/非默认分块的 RSS/耗时、完整 test_core、固定评价/训练链路、真实数据库学习、TensorBoard/第三方 PLY 与 P5 集中待验；保留 EC-01 至 EC-320 全部有效待验。
+
+- 目标 Windows/NumPy 复验真实大参考在不同板数、默认和其他角点分块、尾块、公共平移、D4、并列及极端尺度下的原排序/角点位模式、直径与容差；核对正常/EOS/非 EOS 和固定评价入口结果、末块异常、各阶段取消及真实工作区释放。
+- 在真实长参考和密集重叠数据上比较实际峰值 RSS、排序和窄相位时间、端到端评价成本；验证自定义大分块原路径，不将单次 tracemalloc 测量外推为实际性能。保留全部历史待验和 P5。
+
+专项入口：
+
+- `tests.geometry_metrics.TestSurfaceMetrics.test_reference_diameter_streamed_order_and_corner_identity`
+- `tests.geometry_metrics.TestSurfaceMetrics.test_reference_diameter_streamed_large_workspace_and_release`
+- `tests.geometry_metrics.TestSurfaceMetrics.test_reference_diameter_streamed_late_validation_and_cancel`
+- `python -m unittest -q tests.geometry_metrics`
+- `python -m unittest -v tests.fixed_evaluation test_core`（统一待验）
