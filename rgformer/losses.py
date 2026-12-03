@@ -1734,7 +1734,7 @@ def _weighted_matched_plate_values(terms: PlateCostTerms, weight: float,
 def _reduce_matched_plate(terms: PlateCostTerms, weight: float,
                           stage_units: _PlateStageUnits | None, *,
                           thickness_parameters: tuple[float, float, float] | None = None,
-                          collect_total_units=False):
+                          collect_total_units=False, _defer_direction=False):
     # Preserve the complete old primal/reverse graph, then attach the
     # selected physical actions before per-pair/stage rounding. A dual
     # corner without our private selection metadata must not be silently
@@ -1761,6 +1761,10 @@ def _reduce_matched_plate(terms: PlateCostTerms, weight: float,
     result = _reduce_matched_plate_primal(
         primal_terms, weight, stage_units, thickness_parameters=thickness_parameters,
         collect_total_units=collect_total_units)
+    if _defer_direction:
+        # The sample-level caller already has the unrounded joint action.
+        # Do not first round the Plate action, even as an unused tangent.
+        return result
     direction = None
     if (selected is not None and tangent is not None and
             thickness_parameters is not None and thickness_parameters[2] != 0.):
@@ -2467,8 +2471,8 @@ def _joint_plate_stage_direction(selected, distance, tangent, stage_weight,
 
 
 @torch.no_grad()
-def _recover_balanced_eos_direction(signed, direction, weight):
-    """Balance and stage-scale the unrounded signed normalized product bank."""
+def _balanced_eos_direction_numerator(signed, direction):
+    """ADD sum plus N times the signed terminal action, before lambda/(2*N)."""
     count = signed.numel() - 1
     bank = torch.zeros((2, _EOS_DIRECTION_LIMBS), dtype=torch.int64,
                        device=signed.device)
@@ -2487,6 +2491,14 @@ def _recover_balanced_eos_direction(signed, direction, weight):
         shift += 1
     numerator = bank[:1]
     _carry_product_digits(numerator)
+    return numerator
+
+
+@torch.no_grad()
+def _recover_balanced_eos_direction(signed, direction, weight):
+    """Balance and stage-scale the unrounded signed normalized product bank."""
+    count = signed.numel() - 1
+    numerator = _balanced_eos_direction_numerator(signed, direction)
     # Actual stored FP32 lambda/2, without an intermediate physical
     # half or count coefficient. A 24-bit significand times a carried
     # radix limb is within int64.
@@ -2500,6 +2512,16 @@ def _recover_balanced_eos_direction(signed, direction, weight):
     return bits.view(torch.float32).reshape(())
 
 
+def _signed_eos_direction(logits, tangent):
+    return (torch.cat((logits[:-1], -logits[-1:])),
+            torch.cat((tangent[:-1], -tangent[-1:])).float())
+
+
+def _ordinary_eos_direction(signed, direction, weight):
+    action = _softplus_jacobian_action(signed, direction)
+    return (0.5 * action[:-1].mean() + 0.5 * action[-1]) * weight
+
+
 def _balanced_eos_direction(logits, tangent, weight):
     """JVP of lambda/2 * (mean(softplus(ADD)) + softplus(-EOS)).
 
@@ -2509,10 +2531,8 @@ def _balanced_eos_direction(logits, tangent, weight):
     operands keep ordinary propagation; no finiteization or new objective.
     """
     with torch.autocast(device_type=logits.device.type, enabled=False):
-        signed = torch.cat((logits[:-1], -logits[-1:]))
-        direction = torch.cat((tangent[:-1], -tangent[-1:])).float()
-        action = _softplus_jacobian_action(signed, direction)
-        ordinary = (0.5 * action[:-1].mean() + 0.5 * action[-1]) * weight
+        signed, direction = _signed_eos_direction(logits, tangent)
+        ordinary = _ordinary_eos_direction(signed, direction, weight)
         if not math.isfinite(float(np.float32(weight))):
             return ordinary
         with torch.no_grad():
@@ -2526,7 +2546,7 @@ def _balanced_eos_direction(logits, tangent, weight):
 
 
 def _reduce_balanced_eos(logits: torch.Tensor, weight: float = 1.0, *,
-                         collect_total_units=False):
+                         collect_total_units=False, _defer_direction=False):
     # no_grad does NOT disable forward AD. Feed only the primal into the
     # existing numerical recovery and VJP, including its joint tiny-stage
     # custom Function; detached metrics and unit metadata stay non-dual.
@@ -2536,6 +2556,8 @@ def _reduce_balanced_eos(logits: torch.Tensor, weight: float = 1.0, *,
             logits, weight, collect_total_units=collect_total_units)
     result = _reduce_balanced_eos_primal(
         primal, weight, collect_total_units=collect_total_units)
+    if _defer_direction:
+        return result
     direction = _balanced_eos_direction(primal, tangent, weight)
     value = torch.autograd.forward_ad.make_dual(result.value, direction)
     return _LossReduction(result.metric, value, result.tiny_units)
@@ -2644,6 +2666,144 @@ def _combine_sample_loss(plate: _LossReduction, eos: _LossReduction) -> torch.Te
     return value
 
 
+@torch.no_grad()
+def _recover_sample_joint_direction(selected, distance, tangent, signed, direction,
+                                    plate_weight, eos_weight, beta, h0, thickness_weight):
+    """Combine the actual stored finite factors before any branch division.
+
+    For N matched plates, let C, H and E be the existing signed corner,
+    thickness and balanced-EOS numerators in their own binary units:
+        lambda_p*C/(4*N*beta)
+      + lambda_p*w*H/(N*h0**2*beta)
+      + lambda_e*E/(2*N).
+    Write every positive FP32 scalar as i*2**(e-24). A shared integer
+    denominator N*hi*hi*bi preserves even cancellation between terms
+    with different stage weights and non-power-of-two coefficients.
+    The exponent shifts below include all corresponding powers of two.
+
+    Banks and factors remain on-device int64 (except scalar metadata).
+    The host-derived common unit and width cover entire source banks,
+    all scalar multipliers, signed carry and the adjacent rounding digit.
+    No per-branch division, physical rounding, or FP64 tensor is needed.
+    """
+    def parts(value):
+        m, e = math.frexp(float(np.float32(value)))
+        return int(m * (1 << 24)), e
+
+    bi, be = parts(beta)
+    hi, he = parts(h0)
+    pi, pe = parts(plate_weight)
+    ei, ee = parts(eos_weight)
+    count = signed.numel() - 1
+    contributions = []
+    if selected is not None:
+        corners = _recover_corner_direction(selected, plate_weight, return_stage_bank=True)
+        contributions.append((corners, _CORNER_DIRECTION_UNIT + pe - be - 2,
+                              (pi, hi, hi)))
+    if tangent is not None and thickness_weight != 0.:
+        wi, we = parts(thickness_weight)
+        thickness = _thickness_direction_numerator(distance, tangent, beta, h0)
+        contributions.append((thickness,
+                              _THICKNESS_DIRECTION_UNIT + pe + we - 2*he - be + 24,
+                              (pi, wi)))
+    eos = _balanced_eos_direction_numerator(signed, direction)
+    contributions.append((eos, _EOS_DIRECTION_UNIT + ee - 25, (ei, hi, hi, bi)))
+
+    # At least one guard bit below the smallest FP32 output quantum,
+    # and never shift a participating source to the right. Two spare
+    # radix limbs cover sum/carry and the adjacent final rounding digit.
+    unit = min(-150, *(exponent for _, exponent, _ in contributions))
+    limbs = max(
+        (-149 - unit) // 30 + 2,
+        *((bank.shape[-1]*30 + exponent - unit + 24*len(factors) + 89) // 30
+          for bank, exponent, factors in contributions))
+    numerator = torch.zeros((1, limbs), dtype=torch.int64, device=signed.device)
+    for bank, exponent, factors in contributions:
+        _add_shifted_direction_bank(numerator, bank, exponent - unit, factors)
+
+    magnitude, negative = _radix_magnitude(numerator)
+    sticky = torch.zeros_like(negative)
+    for divisor in (count, hi, hi, bi):
+        magnitude, remainder = _divide_direction_radix(magnitude, divisor)
+        sticky |= remainder
+    rounded = _round_fp32_radix(magnitude, unit, extra_sticky=sticky)
+    bits = rounded.view(torch.int32) | (negative.to(torch.int32) << 31)
+    return bits.view(torch.float32).reshape(())
+
+
+def _sample_joint_direction(selected, distance, tangent, logits, eos_tangent,
+                            plate_weight, eos_weight, beta, h0, thickness_weight):
+    """Finite simultaneous Plate/EOS action, or None for the old fallback.
+
+    Only called for actual geometry and EOS duals in the formal sample
+    objective. Keep the ordinary analytic mixed-AD graph; genuine
+    nonfinite operands must still propagate through the original branch
+    reducers rather than being silently masked in the integer banks.
+    """
+    count = logits.numel() - 1
+    if (count < 1 or logits.shape != eos_tangent.shape or distance.numel() != count
+            or (tangent is not None and tangent.shape != distance.shape)
+            or (selected is not None and
+                (selected.vector.numel() != 12*count or
+                 selected.vector.shape != selected.tangent.shape or
+                 float(np.float32(selected.beta)) != float(np.float32(beta))))):
+        raise ValueError("joint sample direction requires the same matched and ADD count")
+    with torch.autocast(device_type=logits.device.type, enabled=False):
+        signed, direction = _signed_eos_direction(logits, eos_tangent)
+        finite = torch.isfinite(signed).all() & torch.isfinite(direction).all()
+        if selected is not None:
+            finite = (finite & torch.isfinite(selected.vector).all()
+                      & torch.isfinite(selected.tangent).all())
+        if tangent is not None:
+            finite = finite & torch.isfinite(distance).all() & torch.isfinite(tangent).all()
+        if not bool(finite.item()):
+            return None
+        ordinary = _ordinary_eos_direction(signed, direction, eos_weight)
+        if selected is not None:
+            corner, _ = _ordinary_corner_direction(selected, plate_weight)
+            ordinary = ordinary + corner
+        if tangent is not None:
+            ordinary = ordinary + _ordinary_thickness_stage_direction(
+                distance, tangent, plate_weight, beta, h0, thickness_weight)
+        recovered = _recover_sample_joint_direction(
+            selected, distance, tangent, signed, direction,
+            plate_weight, eos_weight, beta, h0, thickness_weight)
+        if torch.is_grad_enabled() and ordinary.requires_grad:
+            return _RecoveredForwardValue.apply(ordinary, recovered)
+        return recovered
+
+
+def _reduce_sample_objective(terms, stage_units, logits, plate_weight, eos_weight,
+                             thickness_parameters, *, collect_total_units=False):
+    """Formal primal/VJP and, when needed, a single joint sample JVP."""
+    ad = torch.autograd.forward_ad
+    eos_primal, eos_tangent = ad.unpack_dual(logits)
+    joint = None
+    if eos_tangent is not None:
+        distance, tangent = ad.unpack_dual(terms.thickness_mae_normalized)
+        _, corner_tangent = ad.unpack_dual(terms.corner)
+        selected = (getattr(terms, "_corner_direction", None)
+                    if corner_tangent is not None else None)
+        if (selected is not None or
+                (tangent is not None and thickness_parameters[2] != 0.)):
+            joint = _sample_joint_direction(
+                selected, distance, tangent, eos_primal, eos_tangent,
+                plate_weight, eos_weight, *thickness_parameters)
+    # Defer only if a valid joint action was actually computed. This keeps
+    # the ordinary and all one-branch/nonfinite paths exactly as before,
+    # including the existing primal recovery and custom reverse rules.
+    plate = _reduce_matched_plate(
+        terms, plate_weight, stage_units, thickness_parameters=thickness_parameters,
+        collect_total_units=collect_total_units, _defer_direction=joint is not None)
+    eos = _reduce_balanced_eos(
+        logits, eos_weight, collect_total_units=collect_total_units,
+        _defer_direction=joint is not None)
+    value = _combine_sample_loss(plate, eos)
+    if joint is not None:
+        value = ad.make_dual(value, joint)
+    return value, plate.metric, eos.metric
+
+
 def _balanced_eos(logits: torch.Tensor) -> torch.Tensor:
     return _balanced_eos_values(logits)[1]
 
@@ -2730,15 +2890,10 @@ def sample_training_loss(model, points: torch.Tensor, point_mask: torch.Tensor,
         with phase("train.loss_reduce"):
             terms = match.terms
             collect_total_units = stage_units is not None and stage_units.total_candidate
-            plate_result = _reduce_matched_plate(
-                terms, lambda_plate, stage_units,
-                thickness_parameters=(beta, h0, thickness_weight),
-                collect_total_units=collect_total_units)
             logits = _eos_vector(eos_logits)
-            eos_result = _reduce_balanced_eos(
-                logits, lambda_eos, collect_total_units=collect_total_units)
-            loss = _combine_sample_loss(plate_result, eos_result)
-            plate_loss, eos_loss = plate_result.metric, eos_result.metric
+            loss, plate_loss, eos_loss = _reduce_sample_objective(
+                terms, stage_units, logits, lambda_plate, lambda_eos,
+                (beta, h0, thickness_weight), collect_total_units=collect_total_units)
             if not bool(torch.isfinite(loss).item()):
                 raise FloatingPointError("non-finite training loss")
             if not loss.requires_grad:
