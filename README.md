@@ -4,9 +4,11 @@
 
 本包在 v4.1.242 / EC-242 基线上完成 EC-243，工程版本递增为 v4.1.243；技术、数据、整体施工规范和配置保持不变。以 `RGFormer_CONSTRUCTION_PLAN_ONE_PASS_v3.1.md` 为正式施工方案；继续施工以 `AGENTS.md`、当前源码、`CONSTRUCTION_CHECKLIST.md` 和 `DEFERRED_VALIDATION.md` 为准。用户仍按实际需要逐轮推进，交付完整 ZIP。
 
-本地 Git main 保留输入包的全部可达提交历史；EC-243 生产基线为 `d2f9f55563fb46d408998572d47e1f47bae85836`。本次仅整理入口文档、清理本地临时 Git 日志并压缩对象，不新增施工轮次、不改变工程版本。精简前的旧历史仍以原始备份 ZIP 为准；不得强制覆盖已存在的远端历史，详见 `GITHUB_SETUP.md`。
+本地 Git main 保留输入包的全部可达提交历史；EC-243 生产基线为 `d2f9f55563fb46d408998572d47e1f47bae85836`。EC-243 后仅有工程维护整理提交：精简入口、压缩 Git 对象及恢复施工核验；不新增施工轮次、不改变工程版本。精简前的旧历史仍以原始备份 ZIP 为准；不得强制覆盖已存在的远端历史，详见 `GITHUB_SETUP.md`。
 
-EC-243 完成 Geometry EMA 门控仿射跨样本与 token 参数反向归约恢复。本轮既有相关回归为 65 项（64 通过、1 目标 CUDA BF16 跳过）；详见 `CONSTRUCTION_REPORT.md`。
+EC-243 完成 Geometry EMA 门控仿射跨样本与 token 参数反向归约恢复。EC-243 原施工相关回归为 65 项（64 通过、1 目标 CUDA BF16 跳过）；详见 `CONSTRUCTION_REPORT.md`。
+
+**恢复施工最新基线核验：** 完整 `python -m unittest -v test_core` 实际执行 686 项：676 通过、10 跳过、0 失败、0 错误，349.549s，退出码 0。 目标 CUDA 与真实 TensorBoard 共 10 项跳过；完整证据与实际 workflow 见 `FINAL_PACKAGE_CHECK.txt`。
 
 历轮施工证据统一查阅 `CONSTRUCTION_REPORT.md`，全部有效待验查阅 `DEFERRED_VALIDATION.md`，验收状态查阅 `CONSTRUCTION_CHECKLIST.md`。整理前入口文档原文保留在 Git 提交 `d2f9f55563fb46d408998572d47e1f47bae85836`（例如 `git show d2f9f55563fb46d408998572d47e1f47bae85836:AGENTS.md`），不在现行入口反复复制历史记录。
 
@@ -34,7 +36,7 @@ EC-243 完成 Geometry EMA 门控仿射跨样本与 token 参数反向归约恢�
 | `examples/geometry/` | 6 个几何及终止状态测试样例、预期值 |
 | `tools/check_package.py` | 标准库联调材料核验脚本（不是模型实现或生产数据审查器） |
 | `PACKAGE_CHECK.txt` | 原施工包静态/人工样例检查记录 |
-| `FINAL_PACKAGE_CHECK.txt` | 本次施工及交付核验结果（非模型验收报告） |
+| `FINAL_PACKAGE_CHECK.txt` | 恢复施工基线、最近实测与原 EC-243 交付记录（非模型验收报告） |
 | `CONSTRUCTION_REPORT.md` | 当前施工证据、关键历史实测及最新 EC-243 记录 |
 | `DEFERRED_VALIDATION.md` | 累计环境待验证事项及后续联调要求 |
 | `VERSION` | 工程交付版本（独立于技术规范版本） |
@@ -48,6 +50,9 @@ DESIGN 是模型、训练与推理规范；DATA_SPEC 是交付数据格式和几
 
 ```powershell
 py -3.11 tools/check_package.py
+git status --short
+git rev-parse HEAD
+git fsck --full
 ```
 
 该脚本仅检查施工包完整性及内置人工联调数据库/几何样例，使用 Python 标准库，不需要 CUDA、网络或真实数据库。它不检查生产数据库，也不是 RGFormer 的 `test_core.py`。初始完整校验会核对施工快照哈希；开发修改后可用 `py -3.11 tools/check_package.py --fixtures-only` 仅核验人工联调材料。GitHub Actions 使用此模式。
@@ -71,7 +76,7 @@ py -3.11 -m venv .venv
 
 可直接使用以下开工指令：
 
-> 以本包 v4.1.243 / EC-243 为当前基线接续施工。通读 AGENTS.md、DESIGN、DATA_SPEC、整体施工方案、当前状态、最新实测证据及待验事项；继承全部现有实现，按正式规范选择一个有明确证据、实际价值的工程问题必要时完成下一项有明确证据的 EC。先复现再修复，执行真实相关回归，保留设计、配置、数据契约、完整跨步梯度、统一生成及既有测试。记录实际结果和边界；完成生产修复后同步工程版本并交付完整精简 ZIP。若仅完成诊断、尚无真实修复或环境受限，如实记录，不虚增 EC。目标设备和真实数据库实测按 DESIGN §11.2 统一推进。
+> 以本包 v4.1.243 / EC-243 为当前基线接续施工，下一次有效生产修复编号 EC-244。先核对 FINAL_PACKAGE_CHECK.txt 中最近一次实际回归。通读 AGENTS.md、DESIGN、DATA_SPEC、整体施工方案、当前状态、最新实测证据及待验事项；继承全部现有实现，按正式规范选择一个有明确证据、实际价值的工程问题必要时完成下一项有明确证据的 EC。先复现再修复，执行真实相关回归，保留设计、配置、数据契约、完整跨步梯度、统一生成及既有测试。记录实际结果和边界；完成生产修复后同步工程版本并交付完整精简 ZIP。若仅完成诊断、尚无真实修复或环境受限，如实记录，不虚增 EC。目标设备和真实数据库实测按 DESIGN §11.2 统一推进。
 
 当前训练优化执行引擎、自主生成、几何评分、固定集合正式评价及权重文件闭环已实现。训练、独立 JSON、checkpoint 评价及推理 CLI 均已接通正式后端；失败路径以非零退出码结束，不生成虚假的模型、预测或指标。包内不包含预训练权重或真实数据。
 

@@ -1,23 +1,24 @@
 # RGFormer AI 施工指令
 
-## 任务
+## 任务与恢复基线
 
 当前工程基线为 v4.1.243 / EC-243，完整功能链路已实施，现从该基线接续后续施工，不从零重建 RGFormer。保留现有实际成果，按照正式规范定位与修复尚存的真实缺陷，补齐必要验证及工程可靠性；不另行设计点云分割、补全、固定查询检测器或简化网络。用户独立准备真实数据，工程与数据按 DATA_SPEC 对接。
 
-本轮接续 EC-242 明确保留的 gate_scale/gate_bias 参数归约边界。实际门控仿射 `logit=score*gate_scale+gate_bias` 的参数梯度是跨广播轴的 `sum(dlogit*score)` 与 `sum(dlogit)`；旧版逐乘积舍入、局部溢出与跨 token 抵消可使有限有效梯度变为 NaN 或零。新版在真实 `fp32_gate_affine` 入口接入解析参数 VJP，保留普通广播归约、原 primal/JVP、直接 score VJP，仅对有限风险参数行以存储源因子和21-limb有符号整数银行联合归约、一次 RN-even FP32 舍入。真实双组 Geometry EMA 的 FP32/CPU BF16 门控 scale 旧 [NaN,NaN]、bias 旧 [0,0] 均恢复为 [1,-1]，原输出与输入梯度保持。最终65项直接相关功能回归64通过、1目标 CUDA BF16 跳过（含新增2项通过）；正式结构、参数、配置、权重 schema 与依赖不变。
+已完成的 EC-243 接续 EC-242 明确保留的 gate_scale/gate_bias 参数归约边界。实际门控仿射 `logit=score*gate_scale+gate_bias` 的参数梯度是跨广播轴的 `sum(dlogit*score)` 与 `sum(dlogit)`；旧版逐乘积舍入、局部溢出与跨 token 抵消可使有限有效梯度变为 NaN 或零。新版在真实 `fp32_gate_affine` 入口接入解析参数 VJP，保留普通广播归约、原 primal/JVP、直接 score VJP，仅对有限风险参数行以存储源因子和21-limb有符号整数银行联合归约、一次 RN-even FP32 舍入。真实双组 Geometry EMA 的 FP32/CPU BF16 门控 scale 旧 [NaN,NaN]、bias 旧 [0,0] 均恢复为 [1,-1]，原输出与输入梯度保持。最终65项直接相关功能回归64通过、1目标 CUDA BF16 跳过（含新增2项通过）；正式结构、参数、配置、权重 schema 与依赖不变。
 
-本轮自主限定 DESIGN §3.3、§8.3 中实际已存储 FP32 score/dlogit 的门控仿射参数 VJP，不重新计算上游局部 logit VJP。有限风险候选基于绝对乘积和非有限、最终近抵消2**-18、首个正常 binade 以下与最大有限值以下64 ULP至非有限，以及有限源局部归约非有限；不构成全域误差界。正常未选项及无效活跃行保留原算术，真实非有限因子不解码，真最终 Inf 不有限化。只修复已存储因子的联合一次舍入；不恢复此前 BF16/FTZ、上游 logit 梯度已丢失位，不跨越 sigmoid 与跨 token 参数 VJP 联合保留尚未存储的中间值，也不修复 score VJP、上游交叉池化、跨 micro-batch 累积或优化器边界。保持解析高阶连接，不保证极端 mixed/high-order AD、torch.func/vmap 或嵌套 level。普通反向增加风险筛选、有限性检查与候选索引，工作区限制仅指选中整数项，不等于全局显存上限或性能收益。目标 Windows/Python3.11/CUDA FP32/BF16、FTZ、整数散加/进位、实际候选比例/同步/显存吞吐、默认容量与长序列、真实工业数据学习、正常 EOS、TensorBoard、第三方 PLY、完整 P5 及未重跑全量 test_core/CLI 继续集中待验；EC-01 至 EC-242 历史有效待验及 P0–P5 原状态保留。
+EC-243 的已知范围：DESIGN §3.3、§8.3 中实际已存储 FP32 score/dlogit 的门控仿射参数 VJP，不重新计算上游局部 logit VJP。有限风险候选基于绝对乘积和非有限、最终近抵消2**-18、首个正常 binade 以下与最大有限值以下64 ULP至非有限，以及有限源局部归约非有限；不构成全域误差界。正常未选项及无效活跃行保留原算术，真实非有限因子不解码，真最终 Inf 不有限化。只修复已存储因子的联合一次舍入；不恢复此前 BF16/FTZ、上游 logit 梯度已丢失位，不跨越 sigmoid 与跨 token 参数 VJP 联合保留尚未存储的中间值，也不修复 score VJP、上游交叉池化、跨 micro-batch 累积或优化器边界。保持解析高阶连接，不保证极端 mixed/high-order AD、torch.func/vmap 或嵌套 level。普通反向增加风险筛选、有限性检查与候选索引，工作区限制仅指选中整数项，不等于全局显存上限或性能收益。目标 Windows/Python3.11/CUDA FP32/BF16、FTZ、整数散加/进位、实际候选比例/同步/显存吞吐、默认容量与长序列、真实工业数据学习、正常 EOS、TensorBoard、第三方 PLY、完整 P5 及未重跑全量 test_core/CLI 继续集中待验；EC-01 至 EC-242 历史有效待验及 P0–P5 原状态保留。
 
 历轮施工证据统一查阅 `CONSTRUCTION_REPORT.md`，全部有效待验查阅 `DEFERRED_VALIDATION.md`，验收状态查阅 `CONSTRUCTION_CHECKLIST.md`。整理前入口文档原文保留在 Git 提交 `d2f9f55563fb46d408998572d47e1f47bae85836`（例如 `git show d2f9f55563fb46d408998572d47e1f47bae85836:AGENTS.md`），不在现行入口反复复制历史记录。
 
-开始前必须通读：
+恢复施工前先读下列正式规范和现行入口；累计证据和待验按相关模块定位，保留完整上下文，不要求机械重做每个历史 EC：
 - `RGFormer_DESIGN_v4.1.1.md`（网络、数学、训练、推理、评价、工程）
 - `RGFormer_DATA_SPEC_v1.1.1.md`（交付数据与数据库契约）
 - `RGFormer_CONSTRUCTION_PLAN_ONE_PASS_v3.1.md`（当前正式整体施工方案）
 - `CONSTRUCTION_CHECKLIST.md`（功能覆盖及验收参考）
 - `AUDIT.md`（原规范消歧内容与剩余风险）
 - `PROJECT_STATUS.md`（现行实现与接口契约）
-- `CONSTRUCTION_REPORT.md`（关键历史实测、最新施工证据及恢复基线）
+- `FINAL_PACKAGE_CHECK.txt`（最近交付核验及本次恢复基线实测）
+- `CONSTRUCTION_REPORT.md`（关键历史实测、EC-243 生产证据；按问题定位历史 EC）
 - `DEFERRED_VALIDATION.md`（全部现行待验及专项入口）
 
 以规范为准，正文与默认 YAML 联合解释。对于规范明确的行为，按原公式、参数归属、层顺序、缓存语义和精度实现；不凭经验替换。测试可使用固定的小容量网络和测试替身，但正式实现只有一套后端。
@@ -45,8 +46,10 @@
 
 ## 恢复施工与交付入口
 
-1. 解压后在工程根目录运行 `python tools/check_package.py`，核对 `VERSION`、`rgformer.__version__`、Git 状态和已有测试证据。正常开发修改后使用 `--fixtures-only`，交付前重建 SHA256 清单。
+下一次实际生产修复从 **EC-244** 接续；本次整理不增加 EC 或版本。现行基线的整体验证结果见 `FINAL_PACKAGE_CHECK.txt`，真实修复优先级以实测失败、规范偏差、核心训练/生成链路可靠性和实际资源问题为依据。EC-243 已明确的未覆盖边界是可核查候选，不预设必须沿数值边界无限扩展；只有复现具有生产意义的问题才进入正式施工。
+
+1. 解压后在工程根目录运行 `python tools/check_package.py`，核对 `VERSION`、`rgformer.__version__`、Git 状态和已有测试证据；执行 `git status --short`、`git rev-parse HEAD` 和 `git fsck --full`。正常开发修改后使用 `--fixtures-only`，交付前重建 SHA256 清单。
 2. 先复现有证据的失败或规范偏差；优先保障真实训练/推理链路、数值与梯度正确性、状态事务、资源可用性及目标设备验证准备。可用环境中实际执行相关回归；涉及共享底层数学或整网语义时安排足够的组合/整网回归。不因环境缺失制造假测试或改小正式模型。
 3. 实际修复时记录规范条款、最小复现、变更、测试结果与已知边界。没有证据的潜在问题先标为待核查，不直接宣称缺陷，不把极端算例本身当成真实训练收益。
-4. 每次正式 EC 完成后同步 `VERSION` 与 `rgformer/__init__.py` 的版本、当前状态和必要证据，保留未通过项；不重新复制整套累计历史。`README.md` 仅保持现行使用入口，`PROJECT_STATUS.md` 保持当前状态，`CONSTRUCTION_REPORT.md` 记录必要实测，`DEFERRED_VALIDATION.md` 记录尚待验证。清理临时日志、缓存、生成权重与实际数据后交付完整 ZIP。
+4. 每次正式 EC 完成后同步 `VERSION` 与 `rgformer/__init__.py` 的版本、当前状态和必要证据，保留未通过项；不重新复制整套累计历史。`README.md` 仅保持现行使用入口，`PROJECT_STATUS.md` 保持当前状态，`CONSTRUCTION_REPORT.md` 记录必要实测，`DEFERRED_VALIDATION.md` 记录尚待验证。清理临时日志、缓存、生成权重与实际数据后交付完整 ZIP。Git 对象压缩不得重写可达提交；打包必须保留 `.git/refs/`、`.git/objects/` 等仓库结构，并在全新目录真实解压验证 `git status`、`git fsck --full` 和完整哈希。
 5. 真实目标 Windows/CUDA、TensorBoard、第三方 PLY、真实数据及 P5 学习/资源仍依正式规范统一验证；CPU 通过不得替代目标验收。若本轮未形成真实生产修复，不以新 EC 或工程版本宣称施工完成。

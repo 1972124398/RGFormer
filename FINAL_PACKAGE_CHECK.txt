@@ -1,3 +1,42 @@
+RGFormer v4.1.243 / EC-243 · 恢复施工基线整理与交付核验
+
+输入 ZIP SHA256：144339ecf1fd510dd4705f5f1966dac5050ab8d9eda0dbe0e9a85f02b7453eda
+输入 Git HEAD：5be09eb11d234d31a9a0536561e187ec43dc86f5
+最后生产整改提交（EC-243）：d2f9f55563fb46d408998572d47e1f47bae85836
+下一正式生产整改编号：EC-244。本次为维护整理，不增加 EC、工程版本、网络参数、依赖或配置。
+
+【实际发现与处理】
+输入精简 ZIP 的 Git 对象、packed-refs 与 HEAD 完好，但 git gc 后的空 refs 目录未打包；在全新目录解压时 git rev-parse HEAD 返回 128（not a git repository）。恢复 refs/heads、refs/tags 后，main、原 HEAD 和全部 155 个可达提交恢复可用。本次重新打包保留 refs 目录与 main 的松散引用文件，并以全新解压目录复核 Git 及 SHA256，不重写原历史。
+统一 AGENTS、README、PROJECT_STATUS、验收清单、待验导航及 GitHub 说明；明确 EC-244 接续入口、历史 CPU 证据与最新实测的区分、实际问题驱动、后续打包核验。正式源码、所有测试、正式/诊断 YAML、技术/数据/施工规范、内置样例和施工报告保持原始字节；原 377 项验收勾选状态与所有详细待验事项保持。
+
+【本次实际全量回归】
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，NumPy 2.3.5，SciPy 1.17.0，PyYAML 6.0.3；OMP/MKL/OpenBLAS=2。无目标 CUDA；未安装 TensorBoard、plyfile。
+完整 python -m unittest -v test_core 实际执行 686 项：676 通过、10 跳过、0 失败、0 错误，349.549s，退出码 0。
+命令：python -m unittest -v test_core
+Ran 686 tests in 349.549s
+OK (skipped=10)
+跳过用例（9 CUDA / 1 TensorBoard）：
+- test_cuda_bf16 (tests.geometry_convolution.TestConvolutions.test_cuda_bf16) ... skipped 'target CUDA BF16 device unavailable'
+- test_cuda_bf16 (tests.observation_encoder.TestObservationHierarchy.test_cuda_bf16) ... skipped 'target CUDA BF16 device unavailable'
+- test_cuda_bf16 (tests.dual_memory.TestDualMemoryIntegration.test_cuda_bf16) ... skipped 'target CUDA BF16 device unavailable'
+- test_cuda_bf16 (tests.incremental_decoder.TestIncrementalIntegration.test_cuda_bf16) ... skipped 'target CUDA BF16 device unavailable'
+- test_cuda_bf16_checkpoint (tests.set_supervision.TestRealSampleSupervision.test_cuda_bf16_checkpoint) ... skipped 'target CUDA BF16 device unavailable'
+- test_cuda_bf16_real_update (tests.training_engine.TestTrainingEngine.test_cuda_bf16_real_update) ... skipped 'target CUDA BF16 device unavailable'
+- test_cuda_bf16 (tests.generation.TestRealGeneration.test_cuda_bf16) ... skipped 'target CUDA BF16 device unavailable'
+- test_cuda_real_formal_training (tests.fixed_evaluation.TestFormalTrainingIntegration.test_cuda_real_formal_training) ... skipped 'target CUDA BF16 device unavailable'
+- test_actual_tensorboard_event_readback (tests.training_cli.TestTrainingCLI.test_actual_tensorboard_event_readback) ... skipped 'TensorBoard not installed'
+- test_cuda_actual_timing_and_peaks (tests.performance_diagnostics.TestPerformanceDiagnostics.test_cuda_actual_timing_and_peaks) ... skipped 'target CUDA unavailable'
+
+真实小容量完整工作流：2 update、4 draws、K=5、无 best，固定评价 5/5 timeout，独立推理 timeout、实际 ADD 103 板、JSON F=0.0。该测试通过表示真实训练/评价/权重/独立部署及失败处理契约执行，不证明已学习几何、正常 EOS 或真实数据质量。
+
+【仍待验证】
+保留所有 P0–P5 状态、目标 Windows/Python3.11/CUDA BF16/FP32 与 FTZ、实际 TensorBoard 事件、第三方 PLY、真实数据单样本/少量对象学习、正常 EOS、默认容量/长序列性能、资源及正式训练等要求；详见 DEFERRED_VALIDATION.md 与 README §7。本次 CPU 全量通过不能替代上述验收。历史记录中“未重跑全量”的措辞是当时事实，当前基线全量 CPU 实测以本节为准。原 EC-243 施工证据不改写。
+
+【交付边界】
+只保留必要交付记录，不随包附带全量临时测试日志、训练产物或缓存。本次包含维护提交；当前工程版本仍为 4.1.243。原生产整改 HEAD 保留为祖先。正式完整性校验使用 tools/check_package.py，Git 检查使用 git status --short、git rev-parse HEAD、git fsck --full。
+
+================ 原 EC-243 施工交付记录（原文保留） ================
+
 RGFormer v4.1.243 / EC-243 · Geometry EMA 门控仿射跨样本与 token 参数反向归约恢复 · 本轮施工交付记录
 
 输入包：128-86d53fb7-5098-4f45-8c09-ba99e0354a1a-RGFormer_Construction_242_v4.1.242.zip

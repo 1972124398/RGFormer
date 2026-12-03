@@ -10,10 +10,11 @@
 git status
 git log -1 --oneline
 git branch --show-current
+git fsck --full
 py -3.11 tools/check_package.py
 ```
 
-初始分支应为 `main`，工作区应干净。完整 SHA256 核验用于初始施工快照；后续正常修改文件会改变哈希，不应据此阻止开发。持续联调使用：
+初始分支应为 `main`，工作区应干净。此包在全新目录重新解压核验 Git；须完整保留隐藏 `.git/` 目录。若 `.git/HEAD`、`.git/packed-refs` 和对象仍存在但 Git 报非仓库，先核对 `.git/refs/` 和 `.git/objects/` 是否被解压工具遗漏，勿直接重新初始化覆盖历史。完整 SHA256 核验用于初始施工快照；后续正常修改文件会改变哈希，不应据此阻止开发。持续联调使用：
 
 ```powershell
 py -3.11 tools/check_package.py --fixtures-only
