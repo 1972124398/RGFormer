@@ -1536,3 +1536,18 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项实�
 - `tests.foundation_data.TestStrictData.test_geometry_json_disjoint_runs_keep_order_and_duplicate_rejection`
 - `python -m unittest -q tests.foundation_data.TestStrictData tests.foundation_data.TestSnapshot tests.geometry_metrics.TestIndependentGeometryCLI tests.fixed_evaluation`
 - `python -m unittest -v test_core`（统一待验）
+
+## EC-319 · 独立 JSON 非 EOS 预测的严格计数与无用参数银行释放
+
+- [x] 独立非 EOS 预测严格逐板校验计数；termination 前置单行暂存、后置释放银行，原参考计算、实际终止及输出不变。
+- [x] 新增两项专项通过；首轮67项中65通过、1 CUDA跳过、1参考样例错误，修正测试样例后独立评价11项全部通过；未重跑其余模块或全量 test_core。
+- [x] 合成50,000板原新实际读取参数银行6,000,000→0字节，跟踪峰值9,675,417→271,528字节，非 patches 元数据和板数相同。
+- [ ] 仅独立 JSON 非 EOS 预测数值存储受益；termination 后置时仍需在读到该字段之前积累原 FP64 块，但不再最终组装并在参考读取前释放。ID 精确去重、单个大 JSON 值、非 patches 元数据、完整严格解析和参考 FP64/直径成本仍存在，不保证固定总内存、真实 RSS 下降或速度提升。目标 Windows/Python3.11/PyTorch2.10.0 cu128、CUDA BF16、实际多 worker 供数/RSS、真实数据库学习、TensorBoard/第三方 PLY、完整 test_core 与 P5 统一待验；保留 EC-01 至 EC-318 全部有效待验。
+
+专项入口：
+
+- `tests.geometry_metrics.TestIndependentGeometryCLI.test_failed_prediction_discards_only_validated_geometry_bank`
+- `tests.geometry_metrics.TestIndependentGeometryCLI.test_failed_prediction_still_validates_all_records_and_reference`
+- `tests.geometry_metrics.TestIndependentGeometryCLI.test_json_evaluation_uses_compact_documents_and_original_metadata`
+- `python -m unittest -v tests.geometry_metrics.TestIndependentGeometryCLI tests.foundation_data.TestStrictData tests.foundation_data.TestSnapshot tests.fixed_evaluation`
+- `python -m unittest -v test_core`（统一待验）

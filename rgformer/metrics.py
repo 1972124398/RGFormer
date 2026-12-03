@@ -16,7 +16,7 @@ import numpy as np
 
 from ._fp64_words import exact_dyadic_dot as _exact_dyadic_dot
 from .config import load_json_evaluation_config
-from .data import derive_seed, read_geometry_json
+from .data import derive_seed, read_geometry_json, _read_evaluation_prediction
 from .export import reserve_evaluation_directory, write_json_result, write_plate_ply
 from .geometry import Plate
 
@@ -1341,6 +1341,19 @@ def evaluate_geometry(prediction: Mapping, reference: Mapping, rules: Mapping,
     numeric failure raises GeometryEvaluationError; the evaluator can record
     a failed sample while retaining its actual generation termination.
     """
+    return _evaluate_geometry(prediction, reference, rules, termination=termination,
+                              chunks=chunks, cancelled=cancelled)
+
+
+def _evaluate_geometry(prediction, reference, rules, *, termination=None,
+                       chunks=_DEFAULT_CHUNKS, cancelled=None,
+                       validated_failed_prediction=False):
+    # Only the strict independent JSON reader can establish that an omitted
+    # prediction was fully validated. Keep the public mapping API unchanged.
+    if validated_failed_prediction and (
+            prediction is not None or not isinstance(termination, str)
+            or not termination or termination == "eos"):
+        raise ValueError("omitted prediction requires a validated non-EOS termination")
     _validate_rules(rules)
     if cancelled is not None and not callable(cancelled):
         raise TypeError("cancelled must be callable or None")
@@ -1349,7 +1362,7 @@ def evaluate_geometry(prediction: Mapping, reference: Mapping, rules: Mapping,
         raise ValueError("termination must be a nonempty string or None")
     try:
         with np.errstate(over="raise", divide="raise", invalid="raise", under="ignore"):
-            pred = _PlateSet.read(prediction)
+            pred = None if validated_failed_prediction else _PlateSet.read(prediction)
             ref = _PlateSet.read(reference, reference=True)
             diameter = _reference_diameter(ref, chunks.corners, cancelled)
             epsilon = float(rules["surface_tolerance_ratio"]) * diameter
@@ -1405,23 +1418,28 @@ def run_json_evaluation(*, config: Path, prediction: Path,
     """
     with reserve_evaluation_directory(output) as output:
         rules = load_json_evaluation_config(config)
-        pred = read_geometry_json(prediction, reference=False, retain_patches=False)
+        parameters, document, prediction_count = _read_evaluation_prediction(prediction)
         ref = read_geometry_json(reference, reference=True, retain_patches=False)
-        termination = pred.document.get("termination")
+        termination = document.get("termination")
         record = {
             "prediction": str(Path(prediction).resolve()),
             "reference": str(Path(reference).resolve()),
-            "generation": pred.document.get("generation"),
+            "generation": document.get("generation"),
             "termination": termination,
-            "prediction_plate_count": len(pred.parameters["center"]),
+            "prediction_plate_count": prediction_count,
             "reference_plate_count": len(ref.parameters["center"]),
             "evaluation_rules": rules,
         }
         if rules["volume_iou"]:
             record["eval_integral_seed"] = derive_seed(rules["seed"], "eval_integral")
         try:
-            record.update(evaluate_geometry(pred.parameters, ref.parameters, rules,
-                                            termination=termination))
+            if parameters is None:
+                record.update(_evaluate_geometry(
+                    None, ref.parameters, rules, termination=termination,
+                    validated_failed_prediction=True))
+            else:
+                record.update(evaluate_geometry(parameters, ref.parameters, rules,
+                                                termination=termination))
         except GeometryEvaluationError as exc:
             # Preserve actual EOS metadata even when geometry cannot be scored.
             record.update(failed_geometry_metrics(rules, status="numerical_error"))

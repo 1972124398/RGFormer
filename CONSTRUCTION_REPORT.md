@@ -1,3 +1,43 @@
+# RGFormer 施工证据 · v4.1.319 / EC-319
+
+## EC-319：独立 JSON 非 EOS 预测的严格计数与无用参数银行释放
+
+当前基线：v4.1.319 / EC-319；输入 v4.1.318 / `24cdc381cd7dd55fff31e1da6c47e0c88e40f9cd`（ZIP SHA256 `9e5180d6b9cd140c17f7151fe8203dc283636752c138065b22c52bea3bc83e4f`）；下一次有效生产修复为 EC-320。
+
+**本轮生产优化：独立 JSON 非 EOS 预测的严格计数与无用参数银行释放。** 依据 DESIGN §7.1、§7.3 和 DATA_SPEC §3.2，独立 JSON 非 EOS 预测按失败记分，部分板件仅用于诊断。旧生产路径仍构建完整 FP64 预测银行，然后只计算参考直径/容差及失败指标。新路径仅在明确非空非 EOS termination 时省略预测银行：终止字段在 patches 前则复用一个 FP64 暂存行，在 patches 后则立即释放已累计的块；始终完成全部板件、精确 ID、有限正尺寸、形状、严格 JSON 语法、重复键及外层元数据校验，并返回真实板数。参考直径、容差、失败状态、零分/null、可选参考 PLY 与数值错误诊断保持；EOS/普通几何的 FP64 评分、公开完整/精简读取、训练 FP32、网络及配置不变。
+
+**实测与验证状态：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5。实际原 EC-318 与新生产读取路径在同一 50,000 板、6,758,850 字节、termination 前置的合成预测上，真实板数与非 patches 元数据一致；最终 FP64 预测银行 6,000,000→0 字节，tracemalloc 读取峰值 9,675,417→271,528 字节（降低97.19%），返回时跟踪存量 6,012,265→1,410 字节，带跟踪耗时2.8038→2.8722s。仅为合成读取跟踪分配，不是实际 RSS 或端到端评价性能。直接相关真实 CPU 首轮67项，65通过、1目标 CUDA BF16 跳过、1测试样例错误（参考误带预测专用 step，触发原严格参考检查，非生产缺陷）；修正样例后独立 JSON 评价全模块11项全部通过（0.307s，退出码0），包括两项新增专项。两次合计覆盖67个不同测试，66个通过、1跳过，无未解决的测试失败；未在修正样例后重跑其他模块或完整 test_core。非项目 spreadsheet runtime 启动告警未妨碍专项通过。
+
+**剩余边界：** 仅独立 JSON 非 EOS 预测数值存储受益；termination 后置时仍需在读到该字段之前积累原 FP64 块，但不再最终组装并在参考读取前释放。ID 精确去重、单个大 JSON 值、非 patches 元数据、完整严格解析和参考 FP64/直径成本仍存在，不保证固定总内存、真实 RSS 下降或速度提升。目标 Windows/Python3.11/PyTorch2.10.0 cu128、CUDA BF16、实际多 worker 供数/RSS、真实数据库学习、TensorBoard/第三方 PLY、完整 test_core 与 P5 统一待验；保留 EC-01 至 EC-318 全部有效待验。
+
+### 施工依据与生产实现
+
+- 按 DESIGN §7.1、§7.3 明确非 EOS 独立 JSON 部分几何不参与几何评分，但必须严格读取并提供实际板数；不改变失败指标或跳过参考直径、容差检查。
+- `rgformer/data.py` 的 `_read_geometry_patch_blocks` 新增内部保留参数策略：正常参考、EOS/纯几何预测及训练沿用原有分块；明确非 EOS 时复用单个 FP64 scratch 行，仍逐板调用共享 `_store_geometry_patch`，检查任意整数 ID 精确唯一、所有原形状/类型/有限性/正尺寸约束。`_read_geometry_compact` 同一流、单次读取，外层 termination 在 patches 后出现时立即清空已积累块；重复终止字段、非法终止、缺少 termination 的 autoregressive、任何晚发语法/元数据错误仍拒绝。完整文档/精简 FP64 公共接口仍可返回非 EOS 的真实几何，直接训练 FP32 不采用省略策略。
+- `_read_evaluation_prediction` 是独立评价私有入口，只有完整严格验证成功且显式非 EOS 时返回 None 参数、原非 patches 元数据及真实计数；其余返回完整原始 FP64 参数。
+- `rgformer/metrics.py` 共享 `_evaluate_geometry`；私有已验证失败预测路径不再构造预测 `_PlateSet`，其余参考直径、容差、失败指标和错误处理仍用同一公式；公开 `evaluate_geometry` 保持必须提供实际参数映射的原接口。`run_json_evaluation` 记录真实板数，不把省略的参数误作空 EOS；参考 PLY 原始 FP64、独占输出和异常诊断保持。
+- 两项新增生产功能测试覆盖跨两个完整生产块加尾部、前置/后置 termination、任意已有合法非 EOS 字符串、空预测、原 EOS/普通几何位级一致、完整逐板校验次数、单行或原块分配与弱引用释放、禁止失败预测最终组装、共享参考评分指标及参考 PLY 原字节、实际板数、重复 ID/键、晚发无效值、尾部语法与参考直径不可表示。更新既有实际独立评价读取器专项，仍核对完整 FP64 位模式与原元数据及 PLY。
+
+### 实际功能证据
+
+- 首轮命令 `python -m unittest -v tests.geometry_metrics.TestIndependentGeometryCLI tests.foundation_data.TestStrictData tests.foundation_data.TestSnapshot tests.fixed_evaluation`：67 项（65 通过、1 CUDA BF16 跳过、1 新测试样例错误，26.425s，退出码1）。错误是参考样例复用预测字段 step；按 DATA_SPEC 修正样例，不修改生产校验、不删除断言。
+- 修正后 `python -m unittest -v tests.geometry_metrics.TestIndependentGeometryCLI`：11 项全部通过，0.307s，退出码0。生产源码未因该样例错误修改，其他首轮已通过测试结果有效；未将两次执行描述为单次全绿回归。
+- 原新对照直接执行上传包原 `_read_geometry_compact` 生产代码和本轮新读取入口，同一文件、连续 ID、非 EOS 前置，读取之前预加载依赖。板数50,000、非 patches 元数据完全一致；6,000,000 字节预测参数 bank→0；跟踪峰值9,675,417→271,528，下降97.19%。单次跟踪耗时2.8038→2.8722s，不宣称提速；未计独立参考、评分与导出资源。
+
+### 专项入口
+
+- `tests.geometry_metrics.TestIndependentGeometryCLI.test_failed_prediction_discards_only_validated_geometry_bank`
+- `tests.geometry_metrics.TestIndependentGeometryCLI.test_failed_prediction_still_validates_all_records_and_reference`
+- `tests.geometry_metrics.TestIndependentGeometryCLI.test_json_evaluation_uses_compact_documents_and_original_metadata`
+- `python -m unittest -v tests.geometry_metrics.TestIndependentGeometryCLI tests.foundation_data.TestStrictData tests.foundation_data.TestSnapshot tests.fixed_evaluation`
+- `python -m unittest -v test_core`（统一待验）
+
+### 交付
+
+版本同步为 4.1.319；保留正式规范、配置、依赖、人工样例、全部现有源码和历史测试、本地 Git 历史。下一次有效施工 EC-320。
+
+---
+
 # RGFormer 施工证据 · v4.1.318 / EC-318
 
 ## EC-318：几何 JSON 多区间精确 ID 去重

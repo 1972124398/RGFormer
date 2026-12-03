@@ -8,6 +8,7 @@ import math
 from pathlib import Path
 import tempfile
 import unittest
+import weakref
 from unittest.mock import patch
 
 import numpy as np
@@ -2225,6 +2226,17 @@ class TestIndependentGeometryCLI(unittest.TestCase):
         expected_ply = self.root / "expected.ply"
         write_plate_ply(expected_ply, full_ref.parameters)
         seen = []
+        prediction_reader = metrics._read_evaluation_prediction
+
+        def read_prediction(path):
+            params, document, count = prediction_reader(path)
+            self.assertNotIn("patches", document)
+            self.assertEqual(count, len(full_pred.parameters["center"]))
+            for key in full_pred.parameters:
+                np.testing.assert_array_equal(params[key].view(np.uint64),
+                                              full_pred.parameters[key].view(np.uint64))
+            seen.append((path, False))
+            return params, document, count
 
         def reader(path, **kwargs):
             result = read_geometry_json(path, **kwargs)
@@ -2232,7 +2244,8 @@ class TestIndependentGeometryCLI(unittest.TestCase):
             seen.append((path, kwargs["reference"]))
             return result
 
-        with patch.object(metrics, "read_geometry_json", side_effect=reader):
+        with (patch.object(metrics, "_read_evaluation_prediction", side_effect=read_prediction),
+              patch.object(metrics, "read_geometry_json", side_effect=reader)):
             run_json_evaluation(config=self.cfg, prediction=self.pred, reference=REF,
                                 output=self.out, export_reference=True)
         self.assertEqual(seen, [(self.pred, False), (REF, True)])
@@ -2244,6 +2257,161 @@ class TestIndependentGeometryCLI(unittest.TestCase):
         for key, value in expected.items():
             self.assertEqual(result[key], value)
         self.assertEqual((self.out/"reference.ply").read_bytes(), expected_ply.read_bytes())
+
+    def test_failed_prediction_discards_only_validated_geometry_bank(self):
+        from rgformer import data, metrics
+        from rgformer.export import write_plate_ply
+
+        doc = json.loads(self.pred.read_text(encoding="utf-8"))
+        original_patch = doc.pop("patches")[0]
+        doc.pop("termination")
+        # More than two production blocks, distinctive signed zero and
+        # FP64 values outside FP32, and a final row that is not block-aligned.
+        count = 2 * data._GEOMETRY_JSON_PATCH_BLOCK + 3
+        plates = [dict(original_patch, patch_id=i, step=i + 1,
+                       center=[i / 137, -0.0, 1e100]) for i in range(count)]
+        prediction = self.root / "partial.json"
+        ref = read_geometry_json(REF)
+        cfg = load_json_evaluation_config(self.cfg)
+        real_allocate = data._geometry_arrays
+        real_store = data._store_geometry_patch
+        real_assemble = data._assemble_geometry_patch_bank
+        expected_ply = self.root / "expected_ref.ply"
+        write_plate_ply(expected_ply, ref.parameters)
+
+        for termination, early in (("timeout", True), ("cancelled", False),
+                                   ("runtime_error", True), ("custom_failure", False)):
+            with self.subTest(termination=termination, early=early):
+                if early:
+                    contents = dict(doc, termination=termination, patches=plates)
+                else:
+                    contents = dict(doc, patches=plates, termination=termination)
+                contents["tail"] = {"valid": [1, 2]}
+                prediction.write_text(json.dumps(contents), encoding="utf-8")
+                full = read_geometry_json(prediction, reference=False, retain_patches=False)
+                expected = evaluate_geometry(full.parameters, ref.parameters, cfg,
+                                             termination=termination)
+                allocations = []
+                stored = []
+
+                def allocate(n, **kwargs):
+                    arrays = real_allocate(n, **kwargs)
+                    allocations.append((n, tuple(weakref.ref(v) for v in arrays.values())))
+                    return arrays
+
+                def store(params, row, item, i, reference, ids):
+                    real_store(params, row, item, i, reference, ids)
+                    stored.append(i)
+
+                def no_assemble(*args, **kwargs):
+                    self.fail("a failed prediction must not assemble a parameter bank")
+
+                with (patch.object(data, "_geometry_arrays", new=allocate),
+                      patch.object(data, "_store_geometry_patch", new=store),
+                      patch.object(data, "_assemble_geometry_patch_bank", new=no_assemble)):
+                    params, metadata, actual_count = data._read_evaluation_prediction(prediction)
+                self.assertIsNone(params)
+                self.assertEqual(actual_count, count)
+                self.assertEqual(metadata, full.document)
+                self.assertEqual(stored, list(range(count)))
+                self.assertEqual([n for n, _ in allocations],
+                                 [1] if early else [data._GEOMETRY_JSON_PATCH_BLOCK] * 3)
+                self.assertTrue(all(r() is None for _, refs in allocations for r in refs))
+
+                # The actual CLI evaluation must keep the true board count
+                # and reference-derived diagnostics, not score fake geometry.
+                self.out = self.root / (termination + "_out")
+                real_read = metrics._PlateSet.read
+
+                def only_reference(parameters, *, reference=False):
+                    self.assertTrue(reference)
+                    return real_read(parameters, reference=reference)
+
+                with patch.object(metrics._PlateSet, "read", side_effect=only_reference):
+                    run_json_evaluation(config=self.cfg, prediction=prediction, reference=REF,
+                                        output=self.out, export_reference=True)
+                result = self.load()
+                self.assertEqual(result["prediction_plate_count"], count)
+                self.assertEqual(result["termination"], termination)
+                for key, value in expected.items():
+                    self.assertEqual(result[key], value)
+                self.assertEqual((self.out / "reference.ply").read_bytes(),
+                                 expected_ply.read_bytes())
+
+        # No bypass of the public mapping API or the EOS/plain geometry bank.
+        with self.assertRaises(GeometryEvaluationError):
+            evaluate_geometry(None, ref.parameters, cfg, termination="timeout")
+        for termination in ("eos", None):
+            contents = dict(doc, patches=plates[:3])
+            if termination is not None:
+                contents["termination"] = termination
+            else:
+                contents.pop("generation")
+            prediction.write_text(json.dumps(contents), encoding="utf-8")
+            params, metadata, actual_count = data._read_evaluation_prediction(prediction)
+            full = read_geometry_json(prediction, reference=False, retain_patches=False)
+            self.assertEqual(actual_count, 3)
+            self.assertEqual(metadata, full.document)
+            for key in params:
+                np.testing.assert_array_equal(params[key].view(np.uint64),
+                                              full.parameters[key].view(np.uint64))
+        prediction.write_text(json.dumps(dict(doc, termination="timeout", patches=[])),
+                              encoding="utf-8")
+        params, _, actual_count = data._read_evaluation_prediction(prediction)
+        self.assertIsNone(params)
+        self.assertEqual(actual_count, 0)
+
+    def test_failed_prediction_still_validates_all_records_and_reference(self):
+        from rgformer import data
+        doc = json.loads(self.pred.read_text(encoding="utf-8"))
+        item = doc.pop("patches")[0]
+        doc["termination"] = "timeout"
+        first = dict(item, patch_id=7)
+        second = dict(item, patch_id=8)
+        bad = self.root / "bad_partial.json"
+        valid = json.dumps(dict(doc, patches=[first, second]))
+        malformed = [
+            json.dumps(dict(doc, patches=[first, dict(second, patch_id=7)])),
+            json.dumps(dict(doc, patches=[first, dict(second, thickness=0)])),
+            json.dumps(dict(doc, patches=[first, dict(second, step=True)])),
+            json.dumps(dict(doc, patches=[first, dict(second, center=[True, 0, 0])])),
+            json.dumps(dict(doc, patches=[first, dict(second, rotation=[[1, 0, 0]])])),
+            json.dumps(dict(doc, patches=[first, dict(second, center=[float("inf"), 0, 0])])),
+            valid.replace('"patch_id": 8', '"patch_id": 8, "patch_id": 9'),
+            valid[:-1] + ', "termination": "eos"}',
+            valid[:-1] + ', "tail": [1,]}',
+            valid + " trailing",
+            json.dumps(dict(doc, schema_version=2, patches=[first, second])),
+            json.dumps(dict(doc, termination="", patches=[first, second])),
+        ]
+        for text in malformed:
+            with self.subTest(text=text[-110:]):
+                bad.write_text(text, encoding="utf-8")
+                with self.assertRaises(data.DataError):
+                    data._read_evaluation_prediction(bad)
+                with self.assertRaises(data.DataError):
+                    run_json_evaluation(config=self.cfg, prediction=bad, reference=REF,
+                                        output=self.out)
+                self.assertFalse((self.out / "metrics.json").exists())
+
+        # The old non-EOS scorer still checked reference diameter and
+        # tolerance. Preserve the same numerical-error diagnostics.
+        bad.write_text(valid, encoding="utf-8")
+        bad_ref = self.root / "bad_ref.json"
+        ref_item = {key: value for key, value in item.items() if key != "step"}
+        bad_ref.write_text(json.dumps(dict(GEOMETRY_METADATA, patches=[
+            dict(ref_item, center=[-1e308, 0, 0], patch_id=1),
+            dict(ref_item, center=[1e308, 0, 0], patch_id=2),
+        ])), encoding="utf-8")
+        with self.assertRaises(GeometryEvaluationError):
+            run_json_evaluation(config=self.cfg, prediction=bad, reference=bad_ref,
+                                output=self.out)
+        result = self.load()
+        self.assertEqual(result["prediction_plate_count"], 2)
+        self.assertEqual(result["termination"], "timeout")
+        self.assertEqual(result["geometry_status"], "numerical_error")
+        self.assertIsNone(result["reference_diameter"])
+        self.assertIn("diameter", result["error_message"])
 
     def test_competing_json_evaluations_preserve_reference_provenance(self):
         from rgformer import metrics

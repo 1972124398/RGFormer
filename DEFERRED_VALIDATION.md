@@ -2975,3 +2975,20 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu（CUDA 不可用），Geometry EMA �
 - `tests.foundation_data.TestStrictData.test_geometry_json_disjoint_runs_keep_order_and_duplicate_rejection`
 - `python -m unittest -q tests.foundation_data.TestStrictData tests.foundation_data.TestSnapshot tests.geometry_metrics.TestIndependentGeometryCLI tests.fixed_evaluation`
 - `python -m unittest -v test_core`（统一待验）
+
+## EC-319 · 独立 JSON 非 EOS 预测的严格计数与无用参数银行释放
+
+**实测与验证状态：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5。实际原 EC-318 与新生产读取路径在同一 50,000 板、6,758,850 字节、termination 前置的合成预测上，真实板数与非 patches 元数据一致；最终 FP64 预测银行 6,000,000→0 字节，tracemalloc 读取峰值 9,675,417→271,528 字节（降低97.19%），返回时跟踪存量 6,012,265→1,410 字节，带跟踪耗时2.8038→2.8722s。仅为合成读取跟踪分配，不是实际 RSS 或端到端评价性能。直接相关真实 CPU 首轮67项，65通过、1目标 CUDA BF16 跳过、1测试样例错误（参考误带预测专用 step，触发原严格参考检查，非生产缺陷）；修正样例后独立 JSON 评价全模块11项全部通过（0.307s，退出码0），包括两项新增专项。两次合计覆盖67个不同测试，66个通过、1跳过，无未解决的测试失败；未在修正样例后重跑其他模块或完整 test_core。非项目 spreadsheet runtime 启动告警未妨碍专项通过。
+
+**剩余边界：** 仅独立 JSON 非 EOS 预测数值存储受益；termination 后置时仍需在读到该字段之前积累原 FP64 块，但不再最终组装并在参考读取前释放。ID 精确去重、单个大 JSON 值、非 patches 元数据、完整严格解析和参考 FP64/直径成本仍存在，不保证固定总内存、真实 RSS 下降或速度提升。目标 Windows/Python3.11/PyTorch2.10.0 cu128、CUDA BF16、实际多 worker 供数/RSS、真实数据库学习、TensorBoard/第三方 PLY、完整 test_core 与 P5 统一待验；保留 EC-01 至 EC-318 全部有效待验。
+
+- 实机使用真实 timeout/cancelled/数值或资源异常的长预测，分别核对 termination 前置、后置、空预测及普通/EOS 的严格读取、实际板数、参考直径/容差、零分/null、参考 PLY、非法尾部拒绝和 FP64 位模式；测量实际进程 RSS 和整个独立评价耗时。
+- 不提前终止严格解析，不改变原参考和训练路径；完整 test_core、正式训练与真实数据/Windows/CUDA/P5 继续统一待验。原历史有效待验不删除。
+
+专项入口：
+
+- `tests.geometry_metrics.TestIndependentGeometryCLI.test_failed_prediction_discards_only_validated_geometry_bank`
+- `tests.geometry_metrics.TestIndependentGeometryCLI.test_failed_prediction_still_validates_all_records_and_reference`
+- `tests.geometry_metrics.TestIndependentGeometryCLI.test_json_evaluation_uses_compact_documents_and_original_metadata`
+- `python -m unittest -v tests.geometry_metrics.TestIndependentGeometryCLI tests.foundation_data.TestStrictData tests.foundation_data.TestSnapshot tests.fixed_evaluation`
+- `python -m unittest -v test_core`（统一待验）

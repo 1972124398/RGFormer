@@ -2629,7 +2629,8 @@ def _store_geometry_patch(params, row, patch, i, reference, ids):
         patch.get("thickness"), f"patches[{i}].thickness", True)
 
 
-def _read_geometry_patch_blocks(reader, reference, *, training=False):
+def _read_geometry_patch_blocks(reader, reference, *, training=False,
+                                retain_parameters=True):
     """Decode validated numeric blocks with the same strict FP64 parsing.
 
     Evaluation accumulates original FP64 blocks. Training needs only FP32
@@ -2639,7 +2640,9 @@ def _read_geometry_patch_blocks(reader, reference, *, training=False):
     document before assembling the final contiguous bank. Check FP32
     validity per converted block, release unusable targets immediately,
     and defer reporting conversion failure until the entire original
-    JSON has been validated.
+    JSON has been validated. A known non-EOS independent prediction
+    needs validation and its actual plate count, but no scoring bank:
+    reuse one FP64 scratch row instead of retaining any parameter blocks.
     """
     if reader.peek() != "[":
         raise DataError("invalid patches array")
@@ -2649,7 +2652,7 @@ def _read_geometry_patch_blocks(reader, reference, *, training=False):
     conversion_error = None
     ids = _GeometryPatchIds()
     n = 0
-    limit = _GEOMETRY_JSON_PATCH_BLOCK
+    limit = _GEOMETRY_JSON_PATCH_BLOCK if retain_parameters else 1
     if reader.peek() != "]":
         while True:
             # A schema-1 patch must be an object. Do not materialize an
@@ -2658,9 +2661,10 @@ def _read_geometry_patch_blocks(reader, reference, *, training=False):
                 raise DataError(f"patches[{n}]: expected object")
             patch = reader.value()
             row = n % limit
-            if row == 0 and (not training or staging is None):
+            if row == 0 and (staging is None or
+                             (retain_parameters and not training)):
                 staging = _geometry_arrays(limit)
-                if not training:
+                if retain_parameters and not training:
                     blocks.append(staging)
             _store_geometry_patch(staging, row, patch, n, reference, ids)
             del patch
@@ -2714,7 +2718,12 @@ def _assemble_geometry_patch_bank(blocks, n, *, training=False):
     return params
 
 
-def _read_geometry_compact(path, reference, *, training=False):
+def _read_geometry_compact(path, reference, *, training=False,
+                           discard_failed_prediction=False):
+    # The discard policy is private to independent JSON evaluation. Public
+    # geometry reads and training always return the real parameter bank.
+    if discard_failed_prediction and (reference or training):
+        raise ValueError("only independent predictions may omit parameters")
     with path.open("r", encoding="utf-8") as stream:
         reader = _GeometryJSONStream(stream)
         if reader.peek() != "{":
@@ -2723,6 +2732,7 @@ def _read_geometry_compact(path, reference, *, training=False):
         doc = {}
         keys = set()
         patch_blocks = None
+        omit_parameters = False
         if reader.peek() != "}":
             while True:
                 key = reader.value()
@@ -2734,9 +2744,20 @@ def _read_geometry_compact(path, reference, *, training=False):
                 reader.expect(":")
                 if key == "patches":
                     patch_blocks = _read_geometry_patch_blocks(
-                        reader, reference, training=training)
+                        reader, reference, training=training,
+                        retain_parameters=not omit_parameters)
                 else:
                     doc[key] = reader.value()
+                    if (discard_failed_prediction and key == "termination"
+                            and type(doc[key]) is str and doc[key]
+                            and doc[key] != "eos"):
+                        # Termination may appear before OR after patches.
+                        # Duplicate keys remain illegal, so a valid non-EOS
+                        # value cannot later become EOS. Continue validating
+                        # the complete document even after releasing blocks.
+                        omit_parameters = True
+                        if patch_blocks is not None:
+                            patch_blocks[0].clear()
                 if reader.peek() == "}":
                     break
                 reader.expect(",")
@@ -2751,7 +2772,9 @@ def _read_geometry_compact(path, reference, *, training=False):
         blocks, n, conversion_error = patch_blocks
         if conversion_error is not None:
             raise DataError(conversion_error)
-        return _assemble_geometry_patch_bank(blocks, n, training=training), doc
+        parameters = (None if omit_parameters else
+                      _assemble_geometry_patch_bank(blocks, n, training=training))
+        return parameters, doc, n
 
 
 def read_geometry_json(path: str | Path, *, reference: bool = True,
@@ -2770,7 +2793,8 @@ def read_geometry_json(path: str | Path, *, reference: bool = True,
     path = Path(path)
     try:
         if not retain_patches:
-            return GeometryRecord(*_read_geometry_compact(path, reference))
+            parameters, document, _ = _read_geometry_compact(path, reference)
+            return GeometryRecord(parameters, document)
         doc = json.loads(path.read_text(encoding="utf-8"),
                          object_pairs_hook=_unique_keys, parse_constant=_reject_constant,
                          parse_float=_parse_json_float)
@@ -2789,6 +2813,20 @@ def read_geometry_json(path: str | Path, *, reference: bool = True,
         raise DataError(f"{path}: {exc}") from exc
 
 
+def _read_evaluation_prediction(path: str | Path):
+    """Validated prediction parameters (or None), metadata and true plate count.
+
+    None is possible only for a fully validated, explicit non-EOS
+    termination. This is not the public geometry reader: callers that need
+    to inspect or export actual partial geometry still receive its FP64 bank.
+    """
+    path = Path(path)
+    try:
+        return _read_geometry_compact(path, False, discard_failed_prediction=True)
+    except (OSError, UnicodeError, ValueError, RecursionError) as exc:
+        raise DataError(f"{path}: {exc}") from exc
+
+
 def _read_training_geometry(path: str | Path) -> dict[str, torch.Tensor]:
     """Strict schema-1 reference read directly into owned CPU FP32 targets.
 
@@ -2798,7 +2836,7 @@ def _read_training_geometry(path: str | Path) -> dict[str, torch.Tensor]:
     """
     path = Path(path)
     try:
-        arrays, _ = _read_geometry_compact(path, True, training=True)
+        arrays, _, _ = _read_geometry_compact(path, True, training=True)
         # Each stored FP32 block was checked before assembly. Assembly
         # only copies valid rows; avoid full-bank boolean temporaries.
         return {k: torch.from_numpy(v) for k, v in arrays.items()}
