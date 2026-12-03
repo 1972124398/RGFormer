@@ -4112,6 +4112,122 @@ class TestConvolutions(unittest.TestCase):
                             old,_ = execute(model,3,False)
                         self.assertGreater((old.float()-want.float()).abs().max().item(), .05)
 
+    def test_continuous_squared_distance_joint_forward_ad(self):
+        """EC-229: restore a signed six-product direction, not the primal."""
+        from torch.autograd import forward_ad as ad
+        from rgformer.geometry import _spatial_squared_norm
+
+        # Each row contains actual FP32 coordinate and tangent factors.
+        # Exercise overflow/cancellation, wide residuals, tiny midpoint
+        # products, a true overflow, and ordinary/constant directions.
+        values = [[1.,1.,1.], [1.,1.,1.], [2.**-75,0.,0.],
+                  [2.**-75,0.,0.], [1.,0.,0.], [1.,1.,0.],
+                  [.5,-.25,.125], [0.,0.,0.]]
+        directions = [[2.**127,-2.**127,1.], [2.**100,1.,-2.**100],
+                      [2.**-75,0.,0.], [-2.**-75,0.,0.],
+                      [2.**127,0.,0.], [2.**127,-2.**127,0.],
+                      [.25,.5,1.], [1.,2.,3.]]
+        expected_bits = [_product_reference_bits(
+            sum(2*Fraction.from_float(x)*Fraction.from_float(dx)
+                for x,dx in zip(row,drow)))
+            for row,drow in zip(values,directions)]
+        expected = torch.tensor(expected_bits, dtype=torch.int32).view(torch.float32)
+        for device in (["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]):
+            for grad_mode in (True, False):
+                with self.subTest(device=device, grad_mode=grad_mode):
+                    # Non-contiguous feature layout and independent storage.
+                    x = torch.tensor(values, device=device).T.contiguous().T.requires_grad_(grad_mode)
+                    dx = torch.tensor(directions, device=device).T.contiguous().T
+                    with torch.set_grad_enabled(grad_mode):
+                        with ad.dual_level():
+                            y = _spatial_squared_norm(ad.make_dual(x, dx))
+                            primal, tangent = ad.unpack_dual(y)
+                            reference = (x*x).sum(-1)
+                            torch.testing.assert_close(primal, reference, rtol=0, atol=0)
+                            self.assertTrue(torch.equal(tangent.detach().cpu().view(torch.int32),
+                                                        expected.view(torch.int32)))
+                            if grad_mode:
+                                # A repaired JVP remains connected to the
+                                # analytic mixed derivative (ordinary row).
+                                mixed, = torch.autograd.grad(tangent[6], x,
+                                                             retain_graph=True)
+                                torch.testing.assert_close(mixed[6], 2*dx[6], rtol=0, atol=0)
+                        if grad_mode:
+                            upstream = torch.arange(len(values),device=device,dtype=x.dtype)/8
+                            actual, = torch.autograd.grad(primal, x, upstream)
+                            expected_vjp, = torch.autograd.grad(reference, x, upstream)
+                            torch.testing.assert_close(actual, expected_vjp, rtol=0, atol=0)
+
+        # Genuine non-finite source directions are not recovered as finite.
+        with ad.dual_level(), torch.no_grad():
+            x = torch.tensor([[1.,1.,1.]])
+            dx = torch.tensor([[float("inf"),-float("inf"),1.]])
+            self.assertTrue(torch.isnan(ad.unpack_dual(
+                _spatial_squared_norm(ad.make_dual(x, dx))).tangent).all())
+
+    def test_cgc_squared_distance_joint_direction_reaches_output(self):
+        """EC-229: actual grouped CGC, cached geometry and BF16 direction."""
+        from torch.autograd import forward_ad as ad
+        from rgformer.neighborhood import _LayerContinuousGeometry
+        cfg = gc_config(bottleneck_dim=2, kernel_hidden_dims=[],
+                        position_hidden_dims=[], scale_gate_hidden_dims=[],
+                        activation="identity", dropout=0.)
+        # Independent direct formula: a constant .5 message kernel and
+        # no bias/position terms isolate the *real* squared-distance path.
+        model = ContinuousGeometryConvolution(2,2,[1.,2.],cfg,[]).eval()
+        with torch.no_grad():
+            for p in model.parameters():
+                p.zero_()
+            model.source.weight.copy_(torch.eye(2))
+            for scale in model.scales:
+                scale.kernel.last.bias.fill_(math.atanh(.5))
+            model.out.weight[:,2:].copy_(torch.eye(2))
+        features = torch.tensor([[[[0.,0.],[1.,-1.]],
+                                  [[0.,0.],[-.5,.25]]]])
+        positions = torch.tensor([[[0.,0.,0.],[1.,1.,1.]]])
+        directions = (torch.tensor([[[0.,0.,0.],[2.**100,1.,-2.**100]]]),
+                      torch.tensor([[[0.,0.,0.],[2.**127,-2.**127,1.]]]))
+        # Both input tangents give the same exact 2/r**2 distance JVP.
+        message = .5*(features[:,:,1]-features[:,:,0])
+        expected = torch.zeros_like(features)
+        derivative = 0.
+        for radius in model.kernel_scales:
+            p = 1/(1+math.exp(3/radius**2))
+            derivative += -p*(1-p)*2/radius**2 / len(model.kernel_scales)
+        expected[:,:,0] = message*derivative
+        expected[:,:,1] = -message*derivative
+        for amp in (False, True):
+            for chunk in (1,2):
+                for dx in directions:
+                    with self.subTest(bf16=amp, chunk=chunk, direction=dx.tolist()):
+                        u = positions.clone().requires_grad_()
+                        with torch.autocast("cpu", dtype=torch.bfloat16, enabled=amp):
+                            plain = model(features, ContinuousGeometry(u), message_chunk=chunk)
+                            with ad.dual_level():
+                                dual = ad.make_dual(u,dx)
+                                geom = _LayerContinuousGeometry(
+                                    dual, model.kernel_scales, chunk, reuse=True)
+                                out = model(features, geom, message_chunk=chunk)
+                                # Reuse the same layer's live descriptors.
+                                repeated = model(features, geom, message_chunk=chunk)
+                                p,t = ad.unpack_dual(out)
+                                torch.testing.assert_close(p, plain, rtol=0, atol=0)
+                                torch.testing.assert_close(t.float(), expected,
+                                    rtol=.02 if amp else 2e-6, atol=1e-7)
+                                torch.testing.assert_close(ad.unpack_dual(repeated).tangent,
+                                                           t, rtol=0, atol=0)
+                                geom.release_scale_geometry()
+                            grad, = torch.autograd.grad(p.float()[0,0,0,0], u)
+                            plain_grad, = torch.autograd.grad(plain.float()[0,0,0,0],u)
+                            torch.testing.assert_close(grad, plain_grad, rtol=0, atol=0)
+                            self.assertTrue(torch.isfinite(grad).all())
+        # No reverse graph still uses the same joint direction path.
+        with torch.no_grad(), ad.dual_level():
+            out = model(features, ContinuousGeometry(ad.make_dual(positions,directions[0])),
+                        message_chunk=1)
+            torch.testing.assert_close(ad.unpack_dual(out).tangent, expected,
+                                       rtol=2e-6, atol=1e-7)
+
     def test_cgc_saturated_distance_kernel_reference_gradient(self):
         # Real finite continuous descriptors can exceed max_float/2:
         # exp(-||eta||^2) then gives an exact zero softmax contribution.

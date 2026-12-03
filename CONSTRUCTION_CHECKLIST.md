@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和历史勾选状态保留；[x] 仅代表条目明确描述的既有测试范围，绝不意味着目标 GPU 或真实数据验收完成。EC-01 至 EC-188 的既有功能与专项测试保持，EC-189 追加共享加权聚合前向和权重 VJP 全微小乘积的精确累加/一次舍入及真实 CGC 输出恢复。专项尚待验证事项集中在 DEFERRED_VALIDATION.md，关键历史证据及最新 EC-227 记录见 CONSTRUCTION_REPORT.md。EC-190 全微小竞争及 EC-191 有限范围成对 VJP 恢复与真实 CGC 梯度专项均保留。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和历史勾选状态保留；[x] 仅代表条目明确描述的既有测试范围，绝不意味着目标 GPU 或真实数据验收完成。EC-01 至 EC-188 的既有功能与专项测试保持，EC-189 追加共享加权聚合前向和权重 VJP 全微小乘积的精确累加/一次舍入及真实 CGC 输出恢复。专项尚待验证事项集中在 DEFERRED_VALIDATION.md，关键历史证据及最新 EC-229 记录见 CONSTRUCTION_REPORT.md。EC-190 全微小竞争及 EC-191 有限范围成对 VJP 恢复与真实 CGC 梯度专项均保留。
 
 ## P0 · 数据与基础接口
 
@@ -604,3 +604,8 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项实�
 
 - [x] CPU 新增2项实际功能专项、10项直接相关普通训练回归全部通过；覆盖活跃 forward AD level 内独立及顶层执行策略、参数与输入方向、真实两板三步 FP32/BF16、冻结 Decoder、Dropout、退出 level 后 VJP 和普通反向 checkpoint 恢复。
 - [ ] 目标 CUDA/Windows、活跃 level 实时图显存与吞吐、依赖升级兼容及其他未完成整网方向和 P5 按 DEFERRED_VALIDATION.md 集中验证；原 P0–P5 及累计待验状态不变。
+
+### EC-229 · CGC 连续平方距离核联合方向精确归约
+
+- [x] 新增2项 CPU 实际功能专项、11项直接相关既有回归全部通过；有限方向中间溢出/抵消、次正规符号、真实分组 CGC 双尺度与缓存、CPU FP32/BF16 及原训练 VJP 已核对。
+- [ ] 目标 Windows/CUDA、FTZ、真实容量/长序列资源及后续超范围方向跨算子问题按 DEFERRED_VALIDATION.md 统一验证；原 P0–P5 与累计待验状态不变。

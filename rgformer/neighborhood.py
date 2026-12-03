@@ -23,7 +23,7 @@ from ._fp32_words import (add_words as _covariance_add_words,
                          sum_words as _covariance_sum_words)
 from .geometry import (EPS, _mantissa_product_parts, _two_sum,
                        spatial_distance_from_key, spatial_norm,
-                       spatial_squared_distance_key)
+                       spatial_squared_distance_key, _spatial_squared_norm)
 
 _DISTANCE_MODES = {
     "direct": "donot_use_mm_for_euclid_dist",
@@ -872,7 +872,7 @@ class ContinuousGeometry:
                 # each coordinate by the incoming gradient before adding
                 # both contributions. square() may form 2*x first and
                 # produce 0*Inf on a saturated continuous distance kernel.
-                squared_distance = (relative * relative).sum(-1)
+                squared_distance = _spatial_squared_norm(relative)
             yield eta, squared_distance
 
     @staticmethod

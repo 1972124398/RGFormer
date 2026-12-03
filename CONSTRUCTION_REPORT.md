@@ -1,4 +1,46 @@
-# RGFormer 施工证据 · v4.1.228 / EC-228
+# RGFormer 施工证据 · v4.1.229 / EC-229
+
+## EC-229 · CGC 连续平方距离核联合方向精确归约
+
+**状态：** 生产源码整改完成；定向 CPU 功能通过，目标实机验收待执行。输入 v4.1.228 / Git `05dd8760c9bd9dc9c243d7925eceb7fe1344676a`；输入 ZIP SHA256 `ec9cc437817586ca064eca7a05fdeb3eb2d7e4e332dc6654f9481578b796b13e`。
+
+### 缺陷与生产实现
+
+EC-229 自主选择 DESIGN §3.5、§8.3 中实际可微 CGC 连续距离核的方向归约缺陷。基线 v4.1.228 中，两个参考点差为 [1,1,1]，参考方向差 [2**127,-2**127,1] 时，平方距离原值为3而 JVP 为 NaN；方向差 [2**100,1,-2**100] 时原 JVP 为0，而两个算例按实际存储因子独立有理数公式均为2。真实两 token CGC 的原值约 ±0.0237，旧输出方向分别为 NaN 和0。`rgformer/geometry.py` 增加实际 dual 专用 `_SpatialSquaredNormForwardAD` 与 `_spatial_squared_norm`，复用已有 `_spatial_dot_direction` 及共享有界整数乘积归约，把两个三轴方向乘积银行作为同一带符号和一次舍入，保留非候选原生逐坐标乘加次序。原距离平方 primal、普通无 dual 训练图、解析 VJP 先乘上游再相加、连续参考自身差、自边零方向均保持。`rgformer/neighborhood.py` 的 `ContinuousGeometry.iter_scale_geometry` 直接调用共享内核，真实 CGC 的独立尺度、分组、层内实时几何缓存及下游 Softmax/加权消息均消费修复方向；不另建后端、不增加 FP64 生产算子、参数或持久状态，不修改正式网络数学、配置、数据、权重 schema 或原检查点策略。输入包中 VERSION=4.1.228 而 Python 包 `__version__` 仍为4.1.226，本次两个版本字段统一为4.1.229。
+
+### 实际功能证据
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，OMP/MKL/OpenBLAS 线程2，CUDA 不可用。新增两项专项首次通过（1.144秒），最终源码同次运行两项新增与11项直接相关既有回归共13项（9.796秒），全部通过、0失败、0错误、0跳过，退出码0。专项对独立 Fraction 与整数最近偶数 FP32 编码核对大项相消、NaN 恢复、弱项假零、正负最小次正规、真实零、真实最终 Inf、真实非有限方向、非连续布局、带图/no_grad、正常混合导数、退出 dual level 后 VJP 与原表达式逐值一致。真实分组 CGC 使用可控实际学习权重（常值消息核、零几何偏置）隔离距离核路径，两个尺度1/2、两组、query chunk 1/2、真实缓存重复读取，CPU FP32/BF16 输出方向与独立解析参考一致，primal 及原参考坐标 VJP 逐值一致，no_grad 有限方向恢复。既有回归含空间 norm/dot JVP、连续参考微小梯度、实际 CGC 前反向、饱和距离训练反向、原 CGC common-logit 修复、Structure 多层缓存/检查点及 EC-228 实际两板三步 FP32/BF16 样本。基线实际完整模型学习参考方向及1387个参数张量联合方向 FP32/BF16 探测也能正常执行，不将其作为全域支持或正式学习验收证据。解释器无关 spreadsheet runtime warmup 警告与 Torch JIT 弃用警告未影响测试退出码。
+
+实际定向测试入口（最终源码）：
+
+```text
+tests.geometry_convolution.TestConvolutions.test_continuous_squared_distance_joint_forward_ad
+tests.geometry_convolution.TestConvolutions.test_cgc_squared_distance_joint_direction_reaches_output
+tests.foundation_geometry.TestPlateGeometry.test_spatial_dot_stable_forward_ad
+tests.foundation_geometry.TestPlateGeometry.test_spatial_norm_stable_forward_ad
+tests.foundation_geometry.TestPlateGeometry.test_continuous_geometry_tiny_direction_reference_gradient
+tests.geometry_convolution.TestConvolutions.test_cgc_forward_backward_and_references
+tests.geometry_convolution.TestConvolutions.test_cgc_saturated_distance_kernel_reference_gradient
+tests.geometry_convolution.TestConvolutions.test_cgc_saturated_distance_kernel_checkpoint_autocast
+tests.geometry_convolution.TestConvolutions.test_cgc_common_logit_offset_exact_max_and_derivatives
+tests.geometry_convolution.TestConvolutions.test_cgc_common_logit_offset_real_grouped_scales_and_checkpoint
+tests.dual_memory.TestStructureMemory.test_fixed_observation_inputs_shared_across_structure_layers
+tests.dual_memory.TestStructureMemory.test_structure_checkpoint_budget_fallback_and_no_grad
+tests.set_supervision.TestRealSampleSupervision.test_checkpoint_forward_ad_real_sample
+Ran 13 tests in 9.796s
+OK
+```
+
+### 边界与累计待验
+
+本轮自主范围仅为 CGC 平方距离局部 JVP：对选中实际存储 FP32 归一化相对坐标与方向的六项乘积联合精确舍入，沿用既有共享相对抵消、微小乘积、非有限中间结果与上 binade 候选及有界整数分块；普通未选方向保持原舍入。真实最终非有限不有限化，不恢复上游坐标差/除尺度、BF16/FTZ 已丢失位，也不保证真实已超 FP32 的局部方向经后续 Softmax 缩小后仍可恢复；该跨算子范围及原生饱和方向 NaN 的情形尚需另行按实际缺陷处理。不宣称任意整网参数/坐标方向、torch.func/vmap、嵌套 dual level、极端 mixed/high-order AD 或全域正确舍入。普通无 dual 路径增加公开 unpack_dual 查询，真实 dual 路径增加方向银行、候选 nonzero（可能 CUDA 同步）和共享整数工作区；分块非全局显存上限，不宣称加速。目标 Windows/Python3.11/CUDA FP32/BF16、FTZ、设备存储位/整数 scatter、实际默认容量和长序列峰值显存、吞吐，真实工业数据学习、正常 EOS、真实 TensorBoard、第三方 PLY、完整 P5 与未运行的全量 test_core/CLI/监督模块集中待验。EC-01 至 EC-228 所有有效历史待验及 P0–P5 既有状态保持，不要求用户逐轮分散验证。
+
+目标统一验证入口：
+- `tests.geometry_convolution.TestConvolutions.test_continuous_squared_distance_joint_forward_ad`
+- `tests.geometry_convolution.TestConvolutions.test_cgc_squared_distance_joint_direction_reaches_output`
+
+第一项在 CUDA 可用时含 CUDA 路径；第二项为 CPU 可复现，目标实机将模型、特征、坐标、方向及参考移至 CUDA 并使用同设备 autocast。核查非连续 FP32 存储、正负次正规位、有限相消/真实溢出、独立尺度、分组共享、连续参考缓存、普通 checkpoint 训练反向与 forward AD 活跃期间实时图策略；记录候选比例、同步及实际显存/吞吐。目标实机核验失败时记录实际现象，不修改正式配置以规避。
 
 ## EC-228 · 前向自动微分与梯度检查点执行兼容
 

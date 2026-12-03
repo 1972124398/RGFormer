@@ -887,7 +887,7 @@ def _stored_nonzero_fp32(value):
     return (value.contiguous().view(torch.int32) & 0x7fffffff) != 0
 
 
-def _spatial_dot_direction(a, b, da, db):
+def _spatial_dot_direction(a, b, da, db, *, pairwise_sum=False):
     """Joint signed reduction of da*b + a*db on the live FP32 operands.
 
     The detached subtraction tail is primal rounding metadata only,
@@ -902,9 +902,15 @@ def _spatial_dot_direction(a, b, da, db):
     if not pairs:
         return torch.zeros_like((a * b).sum(-1))
     products = [l * r for l, r in pairs]
-    ordinary = products[0].sum(-1)
-    if len(products) == 2:
-        ordinary = ordinary + products[1].sum(-1)
+    if len(products) == 2 and pairwise_sum:
+        # Squared norms historically add both product directions per
+        # coordinate before reducing the three coordinates. Keep that
+        # native rounding order for ordinary lanes of that consumer.
+        ordinary = (products[0] + products[1]).sum(-1)
+    else:
+        ordinary = products[0].sum(-1)
+        if len(products) == 2:
+            ordinary = ordinary + products[1].sum(-1)
     with torch.no_grad():
         mass = products[0].detach().abs().sum(-1)
         if len(products) == 2:
@@ -927,6 +933,51 @@ def _spatial_dot_direction(a, b, da, db):
             ordinary[None], candidates[None],
             *(v.unsqueeze(0) for v in factors)).squeeze(0)
     return _repair_selected_product_sum(ordinary, candidates, *factors)
+
+
+class _SpatialSquaredNormForwardAD(torch.autograd.Function):
+    """Dual-only CGC squared norm: native value/VJP, joint signed JVP.
+
+    The two directional product banks must be reduced together before
+    rounding. Doubling an individual product can overflow even when the
+    sum is finite; conversely each product may round to zero while their
+    doubled sum is representable.
+    """
+
+    @staticmethod
+    def forward(ctx, relative):
+        ctx.save_for_backward(relative)
+        ctx.save_for_forward(relative)
+        ctx.set_materialize_grads(False)
+        return (relative * relative).sum(-1)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        if grad_output is None:
+            return None
+        relative, = ctx.saved_tensors
+        with torch.autocast(device_type=relative.device.type, enabled=False):
+            # Match the original multiplication graph, not 2*x first:
+            # saturated remote edges can receive an exactly zero VJP.
+            term = grad_output.unsqueeze(-1) * relative
+            return term + term
+
+    @staticmethod
+    def jvp(ctx, direction):
+        relative, = ctx.saved_tensors
+        with torch.autocast(device_type=relative.device.type, enabled=False):
+            return _spatial_dot_direction(relative, relative, direction, direction,
+                                          pairwise_sum=True)
+
+
+def _spatial_squared_norm(relative: torch.Tensor) -> torch.Tensor:
+    """FP32 three-axis squared distance, with stable live dual reduction."""
+    with torch.autocast(device_type=relative.device.type, enabled=False):
+        relative = relative.float()
+        if torch.autograd.forward_ad.unpack_dual(relative).tangent is not None:
+            return _SpatialSquaredNormForwardAD.apply(relative)
+        # Do not route ordinary reverse training through a new Function.
+        return (relative * relative).sum(-1)
 
 
 class _SpatialDotForwardAD(torch.autograd.Function):
