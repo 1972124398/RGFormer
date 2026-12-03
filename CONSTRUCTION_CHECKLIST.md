@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.265 / EC-265。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-264 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.266 / EC-266。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-265 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
 
 ## P0 · 数据与基础接口
 
@@ -899,5 +899,16 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项实�
 - `tests.observation_encoder.TestGeometryEMA.test_gate_feature_vjp_zero_mean_keys_real_geometry_ema`
 - `tests.observation_encoder.TestGeometryEMA.test_gate_feature_vjp_sparse_competing_mean`
 - `tests.observation_encoder.TestGeometryEMA.test_gate_feature_vjp_mean_quotient_reuse`
+- `tests.observation_encoder.TestGeometryEMA`
+- `tests.set_supervision.TestRealSampleSupervision.test_checkpoint_forward_ad_real_sample`
+
+## EC-266 · Geometry EMA 后期门控特征 VJP 非零均值 key 的严格 q 支持分区
+
+- [x] 生产非零均值商余按实际 q 支持分区，严格零 q 跳过宽直接乘积；原均值、fusion、floor/余数、有效 count、原索引和候选保持。
+- [x] 独立 Fraction/RN-even 位参考、真实共享/独立组 FP32/CPU BF16 梯度及旧版存储字节对照；直接相关 CPU 60 项通过，0失败/错误/跳过。
+- [ ] 目标 Windows/CUDA/BF16、次正规/FTZ、混合支持分区实际资源、真实学习及 P5 随 DEFERRED_VALIDATION.md 统一实测；P0–P5 原状态不变。
+
+- `tests.observation_encoder.TestGeometryEMA.test_gate_feature_vjp_nonzero_mean_direct_support`
+- `tests.observation_encoder.TestGeometryEMA.test_gate_feature_vjp_direct_support_real_geometry_ema`
 - `tests.observation_encoder.TestGeometryEMA`
 - `tests.set_supervision.TestRealSampleSupervision.test_checkpoint_forward_ad_real_sample`

@@ -4257,6 +4257,153 @@ class TestGeometryEMA(unittest.TestCase):
                     self.assertTrue(torch.equal(grads[-1],torch.ones_like(grads[-1])))
 
 
+    def test_gate_feature_vjp_nonzero_mean_direct_support(self):
+        """EC-266: zero q never expands a direct bank, even with a live mean."""
+        from fractions import Fraction
+        import rgformer._softmax_contraction as sc
+        from tests.geometry_convolution import _rational_reference_bits
+
+        F = Fraction.from_float
+        tiny = 2.**-149
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            # Mixed q support in both 1024-key blocks; long noncontiguous
+            # token rows with wholly zero, wholly nonzero and mixed q
+            # on retained means. The final key has an exactly zero mean.
+            for width, length, groups in ((11,131,3),(1031,5,1)):
+                with self.subTest(device=device,width=width):
+                    z = torch.zeros((groups,1,length,width),device=device).transpose(0,1)
+                    a,g = torch.zeros_like(z),torch.zeros_like(z)
+                    p = torch.full((1,groups,width),2.**-11,device=device)
+                    q = torch.zeros_like(p)
+                    valid = torch.ones((1,groups,length),dtype=torch.bool,device=device)
+                    valid[...,1] = False
+                    if length > 129:
+                        valid[...,129] = False
+                    logits = torch.zeros_like(valid,dtype=torch.float32)
+                    c = torch.full((1,groups,1,length),.5,device=device)
+                    scale = torch.ones((1,groups),device=device)
+                    anchor = width-1
+                    for j in range(groups):
+                        z[0,j,0,:anchor:2] = 1.
+                        z[0,j,0,1:anchor:2] = -1.
+                        a[0,j] = z[0,j]
+                        a[0,j,0,anchor],g[0,j,0,anchor] = -4.,1.
+                        # Nonzero h below FP32 minsub, and negative fusion.
+                        a[0,j,-1,anchor],g[0,j,-1,anchor] = -tiny,1.
+                        c[0,j,0,-1],g[0,j,-1,3] = tiny,-tiny
+                        if j == 0:
+                            q[0,j,[0,3,anchor]] = torch.tensor(
+                                [.25,tiny,.5],device=device)
+                            q[0,j,2] = -0.
+                            if width > 1024:
+                                q[0,j,1024] = .125
+                                q[0,j,1026] = -0.
+                        elif j == 1:
+                            q[0,j,anchor] = 1.
+                            q[0,j,2] = -0.
+                            scale[0,j] = -tiny
+                        else:
+                            q[0,j] = .0625
+                            scale[0,j] = -.75
+                        # A masked token must not contribute or get written.
+                        z[0,j,1,0] = 2.**100
+                    out = torch.full_like(z.transpose(-2,-1),17.)
+                    aa,zz,gg,pp,qq,ss,cc,vv = [
+                        v.cpu().tolist()[0] for v in (a,z,g,p,q,scale,c,valid)]
+                    for j in range(groups):
+                        lanes = []
+                        original = sc._signed_bank_product
+                        def observe(bank,factor,*,width=10):
+                            # Both D*p (one lane per nonzero p) and h*s*q
+                            # use this signature. Only the latter depends
+                            # on token support; neither should see zero.
+                            if bank.shape[-1] == 54 and width == 6:
+                                lanes.append((factor.numel(),int(
+                                    ((factor.contiguous().view(torch.int32)
+                                      & 0x7fffffff)==0).sum().item())))
+                            return original(bank,factor,width=width)
+                        with patch.object(sc,"_signed_bank_product",side_effect=observe):
+                            sc._gate_feature_row_values(
+                                out,p,q,z.transpose(-2,-1),logits,a,z,g,c,valid,scale,
+                                torch.tensor([0,j],device=device))
+                        prob,other = list(map(F,pp[j])),list(map(F,qq[j]))
+                        h = [sum((F(u)*(F(v)-F(w)) for u,v,w in
+                                  zip(gg[j][t],zz[j][t],aa[j][t])),Fraction())/4
+                             if flag else Fraction() for t,flag in enumerate(vv[j])]
+                        dots = [sum((F(zz[j][t][k])*d for t,d in enumerate(h)),Fraction())
+                                for k in range(width)]
+                        mass = sum(prob)
+                        moment = sum(pr*d for pr,d in zip(prob,dots))
+                        means = [F(ss[j])*pr*(mass*d-moment)/sum(vv[j])
+                                 for pr,d in zip(prob,dots)]
+                        self.assertEqual(sum(bool(m) for m in means),width-1)
+                        self.assertEqual(sum(n for n,_ in lanes),
+                            sum(bool(pr) for pr in prob)
+                            +sum(bool(v) for v in other)*sum(bool(v) for v in h))
+                        self.assertEqual(sum(n for _,n in lanes),0)
+                        self.assertTrue(all(n<=1024 for n,_ in lanes))
+                        bits = out[0,j].contiguous().view(torch.int32).cpu().tolist()
+                        for k in range(width):
+                            for t,flag in enumerate(vv[j]):
+                                expected = (means[k]+F(ss[j])*other[k]*h[t]
+                                            +F(cc[j][0][t])*F(gg[j][t][k])
+                                            if flag else Fraction(17))
+                                self.assertEqual(bits[k][t],_rational_reference_bits(expected),
+                                                 (device,j,k,t))
+
+    def test_gate_feature_vjp_direct_support_real_geometry_ema(self):
+        """EC-266: actual sparse opposite pool, full mean and parameter VJP."""
+        import rgformer._softmax_contraction as sc
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            modes = [False]+([True] if device=="cpu" or
+                             torch.cuda.is_bf16_supported() else [])
+            for shared in (False,True):
+                for amp in modes:
+                    with self.subTest(device=device,shared=shared,bf16=amp):
+                        module = self._zero_depth_ema(
+                            4,2,shared,1.,torch.zeros(2)).to(device).eval()
+                        with torch.no_grad():
+                            module.gate_bias.fill_(-128.5)
+                        mask = torch.tensor([[True,True,False],[False,False,False]],
+                                            device=device)
+                        x = torch.full((2,3,4),float("nan"),device=device)
+                        x[0,:2] = torch.tensor([1.,256.,1.,256.],device=device)
+                        x.requires_grad_()
+                        upstream = torch.zeros_like(x)
+                        sign = 1. if shared else -1.
+                        upstream[0,0] = torch.tensor(
+                            [2.**-24,2.**-6,sign*2.**-24,sign*2.**-6],device=device)
+                        upstream[0,1,1],upstream[0,1,3] = -2.**-6,-sign*2.**-6
+                        params = tuple(layer.last.bias for layer in module.pointwise)
+                        args = params+(x,module.gate_scale,module.gate_bias)
+                        original = sc._signed_bank_product
+                        lanes = []
+                        def observe(bank,factor,*,width=10):
+                            if bank.shape[-1] == 54 and width == 6:
+                                lanes.append((factor.numel(),int(
+                                    ((factor.contiguous().view(torch.int32)
+                                      & 0x7fffffff)==0).sum().item())))
+                            return original(bank,factor,width=width)
+                        with patch.object(sc,"_signed_bank_product",side_effect=observe):
+                            with torch.autocast(device,dtype=torch.bfloat16,enabled=amp,
+                                                cache_enabled=False):
+                                y = module(x,mask,None,message_chunk=1)
+                                grads = torch.autograd.grad(y,args,upstream.to(y.dtype))
+                        # Per group: two moment lanes, two live direct
+                        # lanes. The q=0 key retains its nonzero mean.
+                        self.assertEqual(sum(n for n,_ in lanes),8)
+                        self.assertEqual(sum(n for _,n in lanes),0)
+                        expected_y = torch.zeros_like(y)
+                        expected_y[mask] = x.detach()[mask].to(y.dtype)/2
+                        self.assertTrue(torch.equal(y,expected_y))
+                        for k in range(len(params)):
+                            factor = 2. if shared else (sign if k else 1.)
+                            self.assertEqual(grads[k][0].item(),factor*(-494.*2.**-29))
+                            self.assertEqual(grads[k][1].item(),0. if amp else factor*2.**-20)
+                        self.assertTrue((grads[-3][~mask]==0.).all())
+                        self.assertTrue(all(torch.isfinite(v).all() for v in grads))
+
+
     def test_gate_feature_vjp_sparse_competing_mean(self):
         """EC-256: only stored p support needs exact mean/count work."""
         from fractions import Fraction

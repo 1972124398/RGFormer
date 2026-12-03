@@ -1235,7 +1235,9 @@ def _gate_feature_row_values(result, p, other_p, messages, logits,
     a token bank and exact-zero contractions after canonical accumulation.
     EC-265 retains quotient banks only for keys with a nonzero exact
     residual, even in a competing row. The other keys use the shared
-    direct/fusion reconstruction in its native units.
+    direct/fusion reconstruction in its native units. EC-266 also
+    partitions nonzero-mean banks by stored q support so a zero q never
+    builds a wide direct-product lane, even on a nonzero-h token.
     Every valid token still participates in the stored count and receives
     its complete mean and fusion VJP.
     """
@@ -1366,6 +1368,7 @@ def _gate_feature_row_values(result, p, other_p, messages, logits,
     # Unlike a full nmean-by-78 allocation, these banks retain only
     # actual nonzero means and need no full-width concatenation.
     mean_blocks = []
+    q_support = _stored_fp32_nonzero(other)
     mean_support = torch.zeros_like(support)
     mean_count = 0
     for k in range(0, nmean, 1024):
@@ -1399,9 +1402,27 @@ def _gate_feature_row_values(result, p, other_p, messages, logits,
         fractional = remainder != 0
         floor = torch.where(negative[:, None], -quotient, quotient)
         floor[:, 0].sub_((negative & fractional).to(torch.int64))
-        mean_blocks.append((ix, floor, fractional))
+        # EC-266: q controls only the direct term, independently of
+        # the exact nonzero mean. Split each bounded quotient block
+        # once, retaining its original key identities and sticky bits.
+        # Do not gather an extra copy for an all-supported or wholly
+        # unsupported block. In a mixed block the two compact banks
+        # together retain exactly the same number of quotient rows.
+        supported = q_support[ix]
+        direct_slots = supported.nonzero(as_tuple=True)[0]
+        if direct_slots.numel() == n:
+            mean_blocks.append((ix, floor, fractional, True))
+        elif not direct_slots.numel():
+            mean_blocks.append((ix, floor, fractional, False))
+        else:
+            zero_slots = (~supported).nonzero(as_tuple=True)[0]
+            mean_blocks.append((ix[direct_slots], floor[direct_slots],
+                                fractional[direct_slots], True))
+            mean_blocks.append((ix[zero_slots], floor[zero_slots],
+                                fractional[zero_slots], False))
         mean_support[ix] = True
         mean_count += n
+        del floor, fractional, quotient, remainder
     del d
 
     # Both unsupported p keys and exactly zero residual keys have no
@@ -1409,9 +1430,8 @@ def _gate_feature_row_values(result, p, other_p, messages, logits,
     # identity. The existing native-unit direct/fusion helper gives
     # the same final RN-even result without quotient alignment.
     if mean_count != keys:
-        direct = _stored_fp32_nonzero(other)
-        direct_keys = (~mean_support & direct).nonzero(as_tuple=True)[0]
-        fusion_keys = (~mean_support & ~direct).nonzero(as_tuple=True)[0]
+        direct_keys = (~mean_support & q_support).nonzero(as_tuple=True)[0]
+        fusion_keys = (~mean_support & ~q_support).nonzero(as_tuple=True)[0]
         nonmean_keys = (~mean_support).nonzero(as_tuple=True)[0]
     else:
         direct_keys = fusion_keys = None
@@ -1426,7 +1446,7 @@ def _gate_feature_row_values(result, p, other_p, messages, logits,
                 continue
             h = _signed_bank_product(bank, s.expand(n)) if with_direct else None
             kc = max(1, 1024 // n)
-            for block_keys, mean_floor, mean_fractional in mean_blocks:
+            for block_keys, mean_floor, mean_fractional, has_direct in mean_blocks:
                 for k in range(0, block_keys.numel(), kc):
                     end = min(k + kc, block_keys.numel())
                     nk = end-k
@@ -1436,7 +1456,7 @@ def _gate_feature_row_values(result, p, other_p, messages, logits,
                         fusion, g[ix[:, None], t].reshape(-1, 1),
                         c[t].repeat(nk).reshape(-1, 1))
                     numerator = mean_floor[k:end].repeat_interleave(n, dim=0)
-                    if with_direct:
+                    if with_direct and has_direct:
                         direct = _signed_bank_product(
                             h.repeat(nk, 1), other[ix].repeat_interleave(n), width=6)
                         numerator[:, direct_limb:direct_limb+direct.shape[-1]].add_(
