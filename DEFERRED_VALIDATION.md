@@ -1,12 +1,12 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.267 / EC-267。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.268 / EC-268。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-输入 v4.1.243 曾完整执行 CPU `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；历史证据见 FINAL_PACKAGE_CHECK.txt。本版只实际执行直接相关回归，不将输入基线全量证据视为 v4.1.267 重跑。目标设备、真实数据、资源及下方待验要求不据此取消。
+输入 v4.1.243 曾完整执行 CPU `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；历史证据见 FINAL_PACKAGE_CHECK.txt。本版只实际执行直接相关回归，不将输入基线全量证据视为 v4.1.268 重跑。目标设备、真实数据、资源及下方待验要求不据此取消。
 
-最近一次生产整改 EC-267 为 Geometry EMA 后期门控特征 VJP：零上游有效 token 的私有均值复用。直接相关 CPU 62 项回归通过；目标设备、真实数据及未重跑全量回归均保持待验。
+最近一次生产整改 EC-268 为 Geometry EMA 早期双池化特征 VJP 的严格零局部项均值复用。直接相关 CPU 64 项回归通过；目标设备、真实数据及未重跑全量回归均保持待验。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -2132,3 +2132,21 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu：真实双组 Geometry EMA 中，256
 以上为真实构造样本的计算工作量及 CPU 正确性证据，不等同于端到端加速、峰值显存或 CUDA 性能保证。稠密上游场景额外索引检查成本、目标 CUDA/BF16 实测、真实学习数据与 P0–P5 验收继续累计待验；本轮未重跑全量 test_core，不将旧版本历史结果当成本轮结果。
 
 统一验证：目标设备运行 `TestGeometryEMA`（含 `test_gate_feature_vjp_quiet_token_mean_broadcast`、`test_gate_feature_vjp_quiet_tokens_real_geometry_ema`）及真实样本 checkpoint forward AD；复核共享/独立参数、FP32/BF16、跨块、次正规数、负零、padding 和非局部梯度。按真实上游稀疏度比较端到端耗时、显存峰值及稠密路径开销，结合原 P0–P5 完成最终验收。
+
+
+## EC-268 · Geometry EMA 早期双池化特征 VJP 的严格零局部项均值复用
+
+依据 DESIGN §3.3 / §8.3，针对 `_cross_pool_feature_values` 已选中有限源 lane 的 `G_it=s*p_i*(P*D_i-W)/count+s*q_i*g_t+c_t*f_it`（无 scale/fusion 时沿原契约），按 FP32 存储位分别证明直接项与融合项严格为零，含正负零、零 q、零 scale、零融合系数或零融合上游；任何非零次正规因子仍参与原联合整数路径。仅对两个局部项同时严格为零的已选中 lane，将非零私有均值按原 signed floor、count 指数和 sticky 余数一次 RN-even 舍入，以 key slot 为身份惰性缓存 FP32 值及 readiness 位，跨 token tile 复用；严格零均值直接写正零。其余 lane 紧凑收集真实因子，继续使用未舍入商余与局部乘积的原联合舍入，即使两个非零局部项数学抵消也不提前截断。保持完整 P/W、有效 count、原索引与未选中位模式、1024-lane 及既有 token 分块、前向/JVP、解析高阶 AD、后期恢复、参数 VJP、模型结构、配置及权重 schema 不变。
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu（CUDA 不可用），Geometry EMA 全部测试及真实样本 checkpoint forward AD 同批 64 项全部通过（22.639s，退出码0，0失败/错误/跳过）。真实双组零深度 Geometry EMA，132 个有效 token（另有两个 padding 与全空 batch），每组 4 key，仅 1 个 token 有非零上游，gate scale=2**-120。对输入 v4.1.267 原 `_cross_pool_feature_values` 与新版做真实模块差分：早期无 fusion 和带 scale/fusion 两次恢复各选中 1048 lane，每次非零均值宽整数舍入 lane 524→4，局部乘积 lane 分别 1048→0 与 2096→0，精确均值长除法处理量保持 4 key/次。独立/共享参数 × FP32/CPU BF16 四例前向、输入、pointwise bias、gate scale/bias 梯度的合并存储字节 SHA256 逐例一致。
+
+本轮只对已选中有限源的严格零局部项做精确恢复资源整改，不扩大候选或承诺全域正确舍入。额外存储位检查、非零索引、unique 与缓存 scatter 可能引起 CUDA 同步，密集 lane 未必降低成本；记录的宽整数工作量减少不等于实际显存、端到端耗时或吞吐改善。上游已失位、下游 BF16/梯度累积、极端高阶 AD/torch.func/vmap 原限制保持。目标 Windows/Python3.11/CUDA FP32/BF16、FTZ、实际候选/零局部项比例、跨 tile 设备一致性、默认容量及长序列资源、真实数据库学习、正常 EOS、TensorBoard、第三方 PLY 与完整 P5 继续累计待验；未重跑全量 test_core 或完整 CLI/训练引擎，原 EC-01 至 EC-267 的有效待验不取消。
+
+目标设备重点核对存储零因子/次正规、严格零均值与负舍入零、跨1024-key及 token tile 的 key slot/readiness、未选中 lane、融合与直接项非零抵消、完整 count、共享/独立组及 checkpoint；统计真实候选与 mean-only 比例、同步、峰值显存与端到端耗时。无需本轮用户分散验证。
+
+集中验证入口：
+
+- `tests.observation_encoder.TestGeometryEMA.test_cross_pool_feature_vjp_mean_only_lane_reuse`
+- `tests.observation_encoder.TestGeometryEMA.test_cross_pool_feature_vjp_mean_only_real_geometry_ema`
+- `tests.observation_encoder.TestGeometryEMA`
+- `tests.set_supervision.TestRealSampleSupervision.test_checkpoint_forward_ad_real_sample`

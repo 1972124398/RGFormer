@@ -3259,6 +3259,223 @@ class TestGeometryEMA(unittest.TestCase):
                                 torch.testing.assert_close(grad,torch.zeros_like(grad),rtol=0.,atol=0.)
                             self.assertTrue((y[~mask]==0.).all())
 
+    def test_cross_pool_feature_vjp_mean_only_lane_reuse(self):
+        """EC-268: only exact local zeros may reuse the rounded mean."""
+        from fractions import Fraction
+        import rgformer._softmax_contraction as sc
+        from tests.geometry_convolution import _rational_reference_bits
+
+        F = Fraction.from_float
+        tiny = 2.**-149
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            for width, tokens in ((5, 131), (1031, 5)):
+                # Noncontiguous feature banks and multiple key/token
+                # tiles; the far supported key affects the full moment.
+                shape = (1, 3, width, tokens)
+                m = torch.zeros((1, 3, tokens, width), device=device).transpose(-2, -1)
+                fg = torch.zeros_like(m)
+                p = torch.zeros(shape[:-1], device=device)
+                q = torch.zeros_like(p)
+                g = torch.zeros((1, 3, tokens), device=device)
+                c = torch.full((1, 3, 1, tokens), .5, device=device)
+                p[0, 0, [0, 1, 2, width-1]] = .25
+                p[0, 1, :2] = .5
+                p[0, 2, :2] = .25  # non-unit probability mass
+                p[..., 3] = -0.
+                q[0, 0, 1] = .5
+                q[0, 0, 2] = -0.
+                q[0, 0, -1] = tiny
+                q[0, 1, 0] = tiny
+                q[0, 2, 0] = 1.
+                g[0, 0, 0], g[0, 0, 1] = 1., tiny
+                g[0, 1, 0] = tiny
+                g[0, 2, 0] = 1.
+                g[..., -2] = -0.
+                m[0, 0, 1, 0], m[0, 0, 2, 0] = 1., -1.
+                m[0, 0, -1, 1] = 1.
+                m[0, 1, 0, 0] = tiny
+                m[0, 2, 1, 0] = 4.
+                # Independent local paths: direct-only, fusion-only,
+                # both, signed zero, and a nonzero subnormal product.
+                fg[0, 0, 0, 0] = 2.
+                fg[0, 0, 1, 0] = -1.
+                fg[0, 0, 2, 1] = tiny
+                fg[0, 0, 0, 2] = 2.**127
+                c[0, 0, 0, 1] = tiny
+                c[0, 0, 0, 2] = -0.
+                fg[0, 1, 1, 1] = -0.
+                fg[0, 2, 1, 1] = 7.
+                count = torch.tensor([[float(tokens-1), 3., 7.]], device=device)
+                scale = torch.tensor([[-2.**-20, 1., -0.]], device=device)
+                chosen = torch.zeros(shape, dtype=torch.bool, device=device)
+                chosen[..., [0, 1, 2, 3, width-1], :-1] = True
+                chosen[0, 0, 1, 2::2] = False
+                chosen[..., -1] = False
+                ordinary = torch.full_like(m, -0.)
+                ordinary[..., -1] = 17.
+                pp, qq, mm, gg, ff, cc, nn, ss, sel = [
+                    v.cpu().tolist()[0] for v in (p, q, m, g, fg, c, count, scale, chosen)]
+                initial = ordinary.contiguous().view(torch.int32).cpu().tolist()[0]
+
+                for scaled in (False, True):
+                    for fusion in (False, True):
+                        with self.subTest(device=device, width=width,
+                                          scaled=scaled, fusion=fusion):
+                            # Force repeated token chunks even in the
+                            # narrow case, and retain a wide key boundary.
+                            with patch.object(sc, "_WEIGHTED_REPAIR_ITEMS", 128), patch.object(
+                                    sc, "_round_fp32_radix_floor",
+                                    wraps=sc._round_fp32_radix_floor) as floor, patch.object(
+                                    sc, "_accumulate_fp32_products",
+                                    wraps=sc._accumulate_fp32_products) as products:
+                                actual = sc._cross_pool_feature_values(
+                                    p, q, m, g, count, chosen, ordinary,
+                                    fusion_g=fg if fusion else None,
+                                    fusion_coeff=c if fusion else None,
+                                    row_scale=scale if scaled else None)
+                            bits = actual.contiguous().view(torch.int32).cpu().tolist()[0]
+                            mean_rounds = local_lanes = repeated_means = 0
+                            for row in range(3):
+                                prob = list(map(F, pp[row]))
+                                up = list(map(F, gg[row]))
+                                dots = [sum((F(v)*u for v,u in zip(key,up)), Fraction())
+                                        for key in mm[row]]
+                                mass = sum(prob)
+                                moment = sum(a*d for a,d in zip(prob,dots))
+                                factor = F(ss[row]) if scaled else Fraction(1)
+                                for k in range(width):
+                                    mean = factor*prob[k]*(mass*dots[k]-moment)/F(nn[row])
+                                    quiet_mean_lanes = 0
+                                    for t in range(tokens):
+                                        if not sel[row][k][t]:
+                                            expected = initial[row][k][t]
+                                        else:
+                                            direct = factor*F(qq[row][k])*up[t]
+                                            fused = (F(ff[row][k][t])*F(cc[row][0][t])
+                                                     if fusion else Fraction())
+                                            # Test each product, not their sum:
+                                            # cancellation still needs the
+                                            # original unrounded mean bank.
+                                            local = bool(direct or fused)
+                                            local_lanes += local
+                                            mean_rounds += bool(mean and local)
+                                            quiet_mean_lanes += bool(mean and not local)
+                                            expected = _rational_reference_bits(mean+direct+fused)
+                                        self.assertEqual(bits[row][k][t], expected, (row,k,t))
+                                    mean_rounds += bool(quiet_mean_lanes)
+                                    repeated_means += max(0, quiet_mean_lanes-1)
+                            self.assertGreater(repeated_means, 0)
+                            self.assertGreater(local_lanes, 0)
+                            self.assertEqual(sum(call.args[0].shape[0]
+                                                 for call in floor.call_args_list), mean_rounds)
+                            self.assertEqual(sum(call.args[0].shape[0]
+                                                 for call in products.call_args_list),
+                                             local_lanes*(2 if fusion else 1))
+                            # A strictly nonzero negative mean below the
+                            # representable range must keep its sign.
+                            self.assertEqual(bits[1][1][2], -(1<<31))
+                            self.assertEqual(bits[1][3][2], 0)
+
+    def test_cross_pool_feature_vjp_mean_only_real_geometry_ema(self):
+        """EC-268: the real early private mean survives sparse upstreams."""
+        import rgformer._softmax_contraction as sc
+        from fractions import Fraction
+        from tests.geometry_convolution import _rational_reference_bits
+
+        F = Fraction.from_float
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            modes = [False] + ([True] if device=="cpu" or
+                               torch.cuda.is_bf16_supported() else [])
+            for shared in (False, True):
+                for amp in modes:
+                    with self.subTest(device=device, shared=shared, bf16=amp):
+                        module = self._zero_depth_ema(
+                            8, 2, shared, 2.**-120, torch.zeros(4)).to(device).eval()
+                        mask = torch.ones((2, 134), dtype=torch.bool, device=device)
+                        mask[0, [1,129]] = False
+                        mask[1] = False
+                        x = torch.zeros((2,134,8), device=device)
+                        x[~mask] = float("nan")
+                        x[0,0] = torch.tensor([0.,1.,-1.,0.]*2, device=device)
+                        x[0,2] = -x[0,0]
+                        x.requires_grad_()
+                        g = torch.zeros_like(x)
+                        g[0,0,1] = g[0,0,5] = 4.
+                        args = tuple(layer.last.bias for layer in module.pointwise)+(
+                            x,module.gate_scale,module.gate_bias)
+                        recover = sc._cross_pool_feature_values
+                        counts = []
+
+                        def track(*args, **kw):
+                            p,q,m,up,n,selected,ordinary = args
+                            with patch.object(sc, "_round_fp32_radix_floor",
+                                              wraps=sc._round_fp32_radix_floor) as floor, patch.object(
+                                    sc, "_accumulate_fp32_products",
+                                    wraps=sc._accumulate_fp32_products) as prod:
+                                value = recover(*args, **kw)
+                            # Compare the actual production recovery to
+                            # its exact stored-factor formula. Do not
+                            # inject a selection mask or fake the pool.
+                            pp,qq,mm,uu,nn,sel = [v.detach().cpu().tolist() for v in
+                                                 (p,q,m,up,n,selected)]
+                            scale = kw.get("row_scale")
+                            ss = torch.ones_like(n).cpu().tolist() if scale is None else scale.cpu().tolist()
+                            fg = kw.get("fusion_g")
+                            ff = None if fg is None else fg.cpu().tolist()
+                            cc = None if fg is None else kw["fusion_coeff"].expand_as(m).cpu().tolist()
+                            bits = value.contiguous().view(torch.int32).cpu().tolist()
+                            repeats = mean_rounds = local_lanes = 0
+                            for b in range(p.shape[0]):
+                                for j in range(p.shape[1]):
+                                    pr = list(map(F,pp[b][j]))
+                                    u = list(map(F,uu[b][j]))
+                                    mass = sum(pr)
+                                    dots = [sum((F(v)*z for v,z in zip(key,u)),Fraction())
+                                            for key in mm[b][j]]
+                                    moment = sum(a*d for a,d in zip(pr,dots))
+                                    factor = F(ss[b][j])
+                                    for k in range(p.shape[-1]):
+                                        mean = factor*pr[k]*(mass*dots[k]-moment)/F(nn[b][j])
+                                        quiet = 0
+                                        for t, chosen in enumerate(sel[b][j][k]):
+                                            if not chosen:
+                                                continue
+                                            direct = factor*F(qq[b][j][k])*u[t]
+                                            fused = (Fraction() if ff is None else
+                                                     F(ff[b][j][k][t])*F(cc[b][j][k][t]))
+                                            local = bool(direct or fused)
+                                            local_lanes += local
+                                            mean_rounds += bool(mean and local)
+                                            quiet += bool(mean and not local)
+                                            self.assertEqual(bits[b][j][k][t],
+                                                             _rational_reference_bits(mean+direct+fused))
+                                        mean_rounds += bool(quiet)
+                                        repeats += max(0, quiet-1)
+                            rounded = sum(call.args[0].shape[0] for call in floor.call_args_list)
+                            self.assertEqual(rounded, mean_rounds)
+                            self.assertEqual(sum(call.args[0].shape[0]
+                                                 for call in prod.call_args_list),
+                                             local_lanes*(1 if fg is None else 2))
+                            counts.append((repeats, rounded))
+                            return value
+
+                        with patch.object(sc, "_cross_pool_feature_values", side_effect=track):
+                            with torch.autocast(device, dtype=torch.bfloat16, enabled=amp,
+                                                cache_enabled=False):
+                                y = module(x,mask,None,message_chunk=1)
+                            grads = torch.autograd.grad(y,args,g.to(y.dtype))
+                        self.assertTrue(counts)
+                        self.assertGreater(sum(repeats for repeats,_ in counts), 0)
+                        expected_y = torch.zeros_like(y)
+                        expected_y[mask] = x.detach()[mask].to(y.dtype)/2
+                        self.assertTrue(torch.equal(y,expected_y))
+                        self.assertTrue(all(torch.isfinite(v).all() for v in grads))
+                        self.assertTrue((grads[-3][~mask]==0.).all())
+                        # The geometry branch and gate retain their
+                        # original real-module gradient contracts.
+                        self.assertTrue(torch.equal(grads[-2],torch.zeros_like(grads[-2])))
+                        self.assertTrue(torch.equal(grads[-1],torch.ones_like(grads[-1])))
+
     def test_cross_pool_feature_vjp_mean_quotient_reuse(self):
         """EC-261: selected keys share exact quotients across token chunks."""
         from fractions import Fraction

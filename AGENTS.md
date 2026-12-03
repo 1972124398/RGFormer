@@ -1,12 +1,12 @@
-# RGFormer 施工续接约定 · v4.1.267 / EC-267
+# RGFormer 施工续接约定 · v4.1.268 / EC-268
 
-当前基线：v4.1.267 / EC-267；输入 v4.1.266 / `6c238ab17e451dca40ef8e51d9b3f4b0db2cdcda`；下一次有效生产修复为 EC-268。
+当前基线：v4.1.268 / EC-268；输入 v4.1.267 / `4fb21e724e7e1d12e3dac49f5cdc4703a4250197`；下一次有效生产修复为 EC-269。
 
-**本轮生产修复：Geometry EMA 后期门控特征 VJP：零上游有效 token 的私有均值复用。** 依据 DESIGN §3.3、§8.3，针对 `_gate_feature_row_values` 的精确恢复路径，按 FP32 存储位识别上游向量严格为零的有效 token（含正负零，不把次正规数误判为零）。复用已有 gate 活跃判定，只对其余有效 token 分块检查；零上游 token 不进入逐 token 的直接项、融合项和宽整数联合舍入，非零私有均值按 key 从原有精确商及余数一次舍入后分块写回。保留全体有效 token 的计数、真实非局部梯度、原始索引、非零上游的完整联合舍入、次正规数及负舍入零；不改变候选筛选、模型结构、训练公式、padding、正常及高阶 AD 路径。
+**本轮生产修复：Geometry EMA 早期双池化特征 VJP 的严格零局部项均值复用。** 依据 DESIGN §3.3 / §8.3，针对 `_cross_pool_feature_values` 已选中有限源 lane 的 `G_it=s*p_i*(P*D_i-W)/count+s*q_i*g_t+c_t*f_it`（无 scale/fusion 时沿原契约），按 FP32 存储位分别证明直接项与融合项严格为零，含正负零、零 q、零 scale、零融合系数或零融合上游；任何非零次正规因子仍参与原联合整数路径。仅对两个局部项同时严格为零的已选中 lane，将非零私有均值按原 signed floor、count 指数和 sticky 余数一次 RN-even 舍入，以 key slot 为身份惰性缓存 FP32 值及 readiness 位，跨 token tile 复用；严格零均值直接写正零。其余 lane 紧凑收集真实因子，继续使用未舍入商余与局部乘积的原联合舍入，即使两个非零局部项数学抵消也不提前截断。保持完整 P/W、有效 count、原索引与未选中位模式、1024-lane 及既有 token 分块、前向/JVP、解析高阶 AD、后期恢复、参数 VJP、模型结构、配置及权重 schema 不变。
 
-**实测：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu：真实双组 Geometry EMA 中，256 个有效 token、1 个非零上游 token、4 个 key/组，宽整数商余舍入 lane 每组 512→4，融合乘积 lane 每组 1024→4，精确均值除法仍为 2 次/组。共享/独立参数 × FP32/CPU BF16 四种组合，实际输出及输入、pointwise bias、gate scale/bias 梯度的字节哈希均与 EC-266 一致。新增两项测试通过；Geometry EMA 全部测试及真实样本 checkpoint forward AD 回归共 62 项通过（17.503 s）。首轮唯一失败是 EC-259 的旧分块次数断言：修正为新分块及实际活跃 token 工作量断言，独立数值参考和原有均值除法断言不变。
+**实测：** 真实双组零深度 Geometry EMA，132 个有效 token（另有两个 padding 与全空 batch），每组 4 key，仅 1 个 token 有非零上游，gate scale=2**-120。对输入 v4.1.267 原 `_cross_pool_feature_values` 与新版做真实模块差分：早期无 fusion 和带 scale/fusion 两次恢复各选中 1048 lane，每次非零均值宽整数舍入 lane 524→4，局部乘积 lane 分别 1048→0 与 2096→0，精确均值长除法处理量保持 4 key/次。独立/共享参数 × FP32/CPU BF16 四例前向、输入、pointwise bias、gate scale/bias 梯度的合并存储字节 SHA256 逐例一致。新增两项专项通过（1.604s）。独立 Fraction/RN-even 参考覆盖 5/1031 key、131/5 token、非连续输入、跨块、不同 count、非单位概率质量、正负零、次正规因子、负舍入零、零 scale、无/有 fusion、混合 local/mean-only、未选中 lane；真实共享/独立模块 FP32/CPU BF16 也直接对生产恢复值使用独立精确参考。Linux / Python 3.13.5 / PyTorch 2.10.0+cpu（CUDA 不可用），Geometry EMA 全部测试及真实样本 checkpoint forward AD 同批 64 项全部通过（22.639s，退出码0，0失败/错误/跳过）。
 
-**剩余边界：** 以上为真实构造样本的计算工作量及 CPU 正确性证据，不等同于端到端加速、峰值显存或 CUDA 性能保证。稠密上游场景额外索引检查成本、目标 CUDA/BF16 实测、真实学习数据与 P0–P5 验收继续累计待验；本轮未重跑全量 test_core，不将旧版本历史结果当成本轮结果。
+**剩余边界：** 本轮只对已选中有限源的严格零局部项做精确恢复资源整改，不扩大候选或承诺全域正确舍入。额外存储位检查、非零索引、unique 与缓存 scatter 可能引起 CUDA 同步，密集 lane 未必降低成本；记录的宽整数工作量减少不等于实际显存、端到端耗时或吞吐改善。上游已失位、下游 BF16/梯度累积、极端高阶 AD/torch.func/vmap 原限制保持。目标 Windows/Python3.11/CUDA FP32/BF16、FTZ、实际候选/零局部项比例、跨 tile 设备一致性、默认容量及长序列资源、真实数据库学习、正常 EOS、TensorBoard、第三方 PLY 与完整 P5 继续累计待验；未重跑全量 test_core 或完整 CLI/训练引擎，原 EC-01 至 EC-267 的有效待验不取消。
 
 历轮施工证据统一查阅 `CONSTRUCTION_REPORT.md`，全部有效待验查阅 `DEFERRED_VALIDATION.md`，验收状态查阅 `CONSTRUCTION_CHECKLIST.md`。整理前入口文档原文保留在 Git 提交 `d2f9f55563fb46d408998572d47e1f47bae85836`（例如 `git show d2f9f55563fb46d408998572d47e1f47bae85836:AGENTS.md`），不在现行入口反复复制历史记录。
 
@@ -18,7 +18,7 @@
 - `AUDIT.md`（原规范消歧内容与剩余风险）
 - `PROJECT_STATUS.md`（现行实现与接口契约）
 - `FINAL_PACKAGE_CHECK.txt`（最近交付核验及本次恢复基线实测）
-- `CONSTRUCTION_REPORT.md`（关键历史实测、EC-267 生产证据；按问题定位历史 EC）
+- `CONSTRUCTION_REPORT.md`（关键历史实测、EC-268 生产证据；按问题定位历史 EC）
 - `DEFERRED_VALIDATION.md`（全部现行待验及专项入口）
 
 以规范为准，正文与默认 YAML 联合解释。对于规范明确的行为，按原公式、参数归属、层顺序、缓存语义和精度实现；不凭经验替换。测试可使用固定的小容量网络和测试替身，但正式实现只有一套后端。
@@ -46,7 +46,7 @@
 
 ## 恢复施工与交付入口
 
-下一次实际生产修复从 **EC-268** 接续；真实修复优先级以实测失败、规范偏差、核心训练/生成链路可靠性和实际资源问题为依据。EC-267 已记录的剩余边界是可核查候选，不预设必须沿数值边界无限扩展；只有复现具有生产意义的问题才进入正式施工。最新实际回归见 FINAL_PACKAGE_CHECK.txt。
+下一次实际生产修复从 **EC-269** 接续；真实修复优先级以实测失败、规范偏差、核心训练/生成链路可靠性和实际资源问题为依据。EC-268 已记录的剩余边界是可核查候选，不预设必须沿数值边界无限扩展；只有复现具有生产意义的问题才进入正式施工。最新实际回归见 FINAL_PACKAGE_CHECK.txt。
 
 1. 解压后在工程根目录运行 `python tools/check_package.py`，核对 `VERSION`、`rgformer.__version__`、Git 状态和已有测试证据；执行 `git status --short`、`git rev-parse HEAD` 和 `git fsck --full`。正常开发修改后使用 `--fixtures-only`，交付前重建 SHA256 清单。
 2. 先复现有证据的失败或规范偏差；优先保障真实训练/推理链路、数值与梯度正确性、状态事务、资源可用性及目标设备验证准备。可用环境中实际执行相关回归；涉及共享底层数学或整网语义时安排足够的组合/整网回归。不因环境缺失制造假测试或改小正式模型。

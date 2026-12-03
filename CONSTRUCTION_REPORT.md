@@ -1,4 +1,42 @@
-# RGFormer 施工证据 · v4.1.267 / EC-267
+# RGFormer 施工证据 · v4.1.268 / EC-268
+
+## EC-268：Geometry EMA 早期双池化特征 VJP 的严格零局部项均值复用
+
+- 输入：v4.1.267 / `4fb21e724e7e1d12e3dac49f5cdc4703a4250197`，ZIP SHA256 `8f4f918718f3206ad866e69f5707ff4c54bfa6b4fc57b1956df822bf2a91dd1b`。
+- 输出：v4.1.268 / EC-268；下一次有效施工为 EC-269。
+- 生产文件：`rgformer/_softmax_contraction.py`；相关测试：`tests/observation_encoder.py`。
+
+### 生产问题与修复
+
+EC-267 消除了后期门控特征恢复中的零上游 token 重复舍入；早期双池化恢复虽已按 key 复用长除法商余，仍为每个已选中 lane 构造宽整数局部乘积并重复舍入均值，即使该位置两个局部项已由存储零因子严格证明为零。实际模块差分确认这一问题出现在合法稀疏上游与小有限 gate scale 下，并非仅人工调用内部函数。
+
+依据 DESIGN §3.3 / §8.3，针对 `_cross_pool_feature_values` 已选中有限源 lane 的 `G_it=s*p_i*(P*D_i-W)/count+s*q_i*g_t+c_t*f_it`（无 scale/fusion 时沿原契约），按 FP32 存储位分别证明直接项与融合项严格为零，含正负零、零 q、零 scale、零融合系数或零融合上游；任何非零次正规因子仍参与原联合整数路径。仅对两个局部项同时严格为零的已选中 lane，将非零私有均值按原 signed floor、count 指数和 sticky 余数一次 RN-even 舍入，以 key slot 为身份惰性缓存 FP32 值及 readiness 位，跨 token tile 复用；严格零均值直接写正零。其余 lane 紧凑收集真实因子，继续使用未舍入商余与局部乘积的原联合舍入，即使两个非零局部项数学抵消也不提前截断。保持完整 P/W、有效 count、原索引与未选中位模式、1024-lane 及既有 token 分块、前向/JVP、解析高阶 AD、后期恢复、参数 VJP、模型结构、配置及权重 schema 不变。
+
+### 实测证据
+
+真实双组零深度 Geometry EMA，132 个有效 token（另有两个 padding 与全空 batch），每组 4 key，仅 1 个 token 有非零上游，gate scale=2**-120。对输入 v4.1.267 原 `_cross_pool_feature_values` 与新版做真实模块差分：早期无 fusion 和带 scale/fusion 两次恢复各选中 1048 lane，每次非零均值宽整数舍入 lane 524→4，局部乘积 lane 分别 1048→0 与 2096→0，精确均值长除法处理量保持 4 key/次。独立/共享参数 × FP32/CPU BF16 四例前向、输入、pointwise bias、gate scale/bias 梯度的合并存储字节 SHA256 逐例一致。新增两项专项通过（1.604s）。独立 Fraction/RN-even 参考覆盖 5/1031 key、131/5 token、非连续输入、跨块、不同 count、非单位概率质量、正负零、次正规因子、负舍入零、零 scale、无/有 fusion、混合 local/mean-only、未选中 lane；真实共享/独立模块 FP32/CPU BF16 也直接对生产恢复值使用独立精确参考。Linux / Python 3.13.5 / PyTorch 2.10.0+cpu（CUDA 不可用），Geometry EMA 全部测试及真实样本 checkpoint forward AD 同批 64 项全部通过（22.639s，退出码0，0失败/错误/跳过）。
+
+| 参数 | 精度 | 每次均值舍入 lane | 两次局部乘积 lane | 新旧一致的输出及梯度 SHA256 |
+| --- | --- | ---: | ---: | --- |
+| 独立 | FP32 | 524→4 | 1048→0 / 2096→0 | `ded8bcd94a5a380e8622d808b0e3eefcd524d7e9e5df79cab054aed97dc3f20c` |
+| 独立 | CPU BF16 | 524→4 | 1048→0 / 2096→0 | `8d8ec0624e37c6501603e03263d32ca39e7aadd7203e206db9d7fb81a0d7bf06` |
+| 共享 | FP32 | 524→4 | 1048→0 / 2096→0 | `06e6bb2fcef0251c4663aec4687341092f96a9a229423de1a26b0f07fa66767c` |
+| 共享 | CPU BF16 | 524→4 | 1048→0 / 2096→0 | `e64a7580d2722575a8261ee36c12d8c610f5ba46814c4f0f89835d29a7c17192` |
+
+- 宿主无关 spreadsheet runtime startup 警告与 Torch JIT 弃用警告不影响上述 unittest 结果，工程不依赖该 spreadsheet runtime。
+
+集中验证入口：
+
+- `tests.observation_encoder.TestGeometryEMA.test_cross_pool_feature_vjp_mean_only_lane_reuse`
+- `tests.observation_encoder.TestGeometryEMA.test_cross_pool_feature_vjp_mean_only_real_geometry_ema`
+- `tests.observation_encoder.TestGeometryEMA`
+- `tests.set_supervision.TestRealSampleSupervision.test_checkpoint_forward_ad_real_sample`
+
+### 边界与累计待验
+
+本轮只对已选中有限源的严格零局部项做精确恢复资源整改，不扩大候选或承诺全域正确舍入。额外存储位检查、非零索引、unique 与缓存 scatter 可能引起 CUDA 同步，密集 lane 未必降低成本；记录的宽整数工作量减少不等于实际显存、端到端耗时或吞吐改善。上游已失位、下游 BF16/梯度累积、极端高阶 AD/torch.func/vmap 原限制保持。目标 Windows/Python3.11/CUDA FP32/BF16、FTZ、实际候选/零局部项比例、跨 tile 设备一致性、默认容量及长序列资源、真实数据库学习、正常 EOS、TensorBoard、第三方 PLY 与完整 P5 继续累计待验；未重跑全量 test_core 或完整 CLI/训练引擎，原 EC-01 至 EC-267 的有效待验不取消。
+
+原规范、正式与 smoke 配置、依赖、示例、Git 历史及其他生产模块和测试保留。
 
 ## EC-267：Geometry EMA 后期门控特征 VJP：零上游有效 token 的私有均值复用
 

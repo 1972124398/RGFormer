@@ -811,6 +811,12 @@ def _cross_pool_feature_values(p, other_p, messages, g, count, candidates, ordin
     Each row uses its own actual stored count exponent, including counts
     rounded by the original FP32 conversion. Without row_scale this
     retains EC-246/247's existing contract.
+
+    EC-268: a selected lane with structurally zero local products is
+    mean-only. Reuse a lazily rounded mean per key across token tiles;
+    zero means write exact +0. Nonzero stored factors (including
+    subnormals) stay in the joint integer rounding path. Neither the
+    candidate mask nor the full probability moments/count are changed.
     """
     result = ordinary.clone()
     selected_keys = candidates.any(-1)
@@ -873,6 +879,10 @@ def _cross_pool_feature_values(p, other_p, messages, g, count, candidates, ordin
             key_slot[mean_rows, mean_keys] = torch.arange(mean_count, device=p.device)
         mixed = mean_count != chosen.numel()
         direct_unit = -447 if row_scale is not None else -298
+        # Cache only rounded scalars and readiness bits, local to this
+        # key block. Keep exact floor/remainder untouched for lanes that
+        # still have local products. Allocate lazily for sparse rows.
+        mean_values = mean_ready = None
         token_chunk = max(1, _WEIGHTED_REPAIR_ITEMS // (r*n))
         for t in range(0, tokens, token_chunk):
             end = min(t + token_chunk, tokens)
@@ -884,9 +894,58 @@ def _cross_pool_feature_values(p, other_p, messages, g, count, candidates, ordin
                 leading = tuple(v[row] for v in ix)
                 key_at = leading + (key+k,)
                 g_at = leading + (token+t,)
+                write_at = key_at + (token+t,)
                 upstream = g[g_at]
                 direct_p = other_p[key_at]
-                direct = torch.zeros((lane.shape[0], 21), dtype=torch.int64,
+                # All factors on selected rows are finite. Prove a zero
+                # product from stored magnitude words, not from a
+                # rounded multiply (which could underflow). A zero
+                # affine scale annihilates the private terms only.
+                local = (_stored_fp32_nonzero(upstream)
+                         & _stored_fp32_nonzero(direct_p))
+                if row_scale is not None:
+                    local &= (scale_word[row] & 0x7fffffff) != 0
+                if fusion_g is not None:
+                    fg = fusion_g[write_at]
+                    fc = fusion_coeff.expand_as(messages)[write_at]
+                    local |= (_stored_fp32_nonzero(fg)
+                              & _stored_fp32_nonzero(fc))
+                quiet = (~local).nonzero(as_tuple=True)[0]
+                if quiet.numel():
+                    quiet_at = tuple(v[quiet] for v in write_at)
+                    # Strict zero mean and zero products give exact +0;
+                    # keep a possible negative rounded zero for a true
+                    # nonzero mean. Unselected lanes are never written.
+                    value = upstream.new_zeros(quiet.numel())
+                    if mean_count:
+                        slot = key_slot[row[quiet], key[quiet]]
+                        has_mean = (slot >= 0).nonzero(as_tuple=True)[0]
+                        if has_mean.numel():
+                            slots = slot[has_mean]
+                            if mean_values is None:
+                                mean_values = upstream.new_empty(mean_count)
+                                mean_ready = torch.zeros_like(mean_values, dtype=torch.bool)
+                            missing = slots[~mean_ready[slots]].unique()
+                            if missing.numel():
+                                mean_values[missing] = _round_fp32_radix_floor(
+                                    mean_floor[missing], quotient_unit[missing],
+                                    mean_fractional[missing])
+                                mean_ready[missing] = True
+                            value[has_mean] = mean_values[slots]
+                    result[quiet_at] = value
+                    if quiet.numel() == lane.shape[0]:
+                        continue
+                    # Only genuinely local lanes need wide integer
+                    # products and alignment. Gather scalar factors
+                    # before allocating the large banks.
+                    live_lanes = local.nonzero(as_tuple=True)[0]
+                    row, key = row[live_lanes], key[live_lanes]
+                    write_at = tuple(v[live_lanes] for v in write_at)
+                    upstream, direct_p = upstream[live_lanes], direct_p[live_lanes]
+                    if fusion_g is not None:
+                        fg, fc = fg[live_lanes], fc[live_lanes]
+                lanes = upstream.numel()
+                direct = torch.zeros((lanes, 21), dtype=torch.int64,
                                      device=p.device)
                 _accumulate_fp32_products(direct, upstream[:, None], direct_p[:, None])
                 if row_scale is not None:
@@ -896,13 +955,10 @@ def _cross_pool_feature_values(p, other_p, messages, g, count, candidates, ordin
                                          -direct, direct)
                 if fusion_g is not None:
                     # Fusion is independent of the learned affine scale.
-                    fusion_at = key_at + (token+t,)
-                    fg = fusion_g[fusion_at]
-                    fc = fusion_coeff.expand_as(messages)[fusion_at]
                     if row_scale is None:
                         _accumulate_fp32_products(direct, fg[:, None], fc[:, None])
                     else:
-                        fusion = direct.new_zeros((lane.shape[0], 21))
+                        fusion = direct.new_zeros((lanes, 21))
                         _accumulate_fp32_products(fusion, fg[:, None], fc[:, None])
                         # Two factors in 2**-298 units -> three-factor
                         # bank in 2**-447 units (149 = 4*30 + 29).
@@ -910,7 +966,6 @@ def _cross_pool_feature_values(p, other_p, messages, g, count, candidates, ordin
                         fm, fn = _radix_magnitude(fusion)
                         fs = torch.where(fn[:, None], -fm, fm)
                         direct[:, 4:4+fs.shape[-1]].add_(fs << 29)
-                write_at = key_at + (token+t,)
                 # A zero mean needs no division or exponent alignment.
                 # Round the full signed direct/fusion sum once in its
                 # native binary unit, preserving even negative tiny values.
