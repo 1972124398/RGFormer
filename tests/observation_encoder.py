@@ -2387,6 +2387,152 @@ class TestGeometryEMA(unittest.TestCase):
                 self.assertEqual((gp.item(),gb.item()),(0.,0.))
 
 
+    def test_joint_cross_pool_primal_selected_values(self):
+        """EC-244: the two stored FP32 dots must share their final rounding."""
+        from fractions import Fraction
+        from torch.autograd import forward_ad as ad
+        from rgformer.components import fp32_softmax, fp32_weighted_sum
+        from rgformer._softmax_contraction import joint_softmax_contraction_sum
+        from tests.geometry_convolution import _rational_reference_bits
+
+        def stored_dot(p, m):
+            return sum((Fraction(float(a)) * Fraction(float(b))
+                        for a, b in zip(p.tolist(), m.tolist())), Fraction(0))
+
+        # Real softmax factors, independently sized key axes and
+        # non-contiguous message banks; includes zero partials at the
+        # subnormal midpoint, near-max, true overflow and true nonfinite.
+        h, t, mx = 2.**30, 2.**-149, torch.finfo(torch.float32).max
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            with self.subTest(device=device):
+                ga = torch.zeros(2, device=device, requires_grad=True)
+                gb = torch.tensor([1000., -1000., -1000.], device=device,
+                                  requires_grad=True)
+                pa, pb = fp32_softmax(ga, dim=-1), fp32_softmax(gb, dim=-1)
+                a = torch.tensor([
+                    [h, 2.], [-h, -2.], [t, 0.], [-t, 0.],
+                    [mx, mx], [mx, mx], [mx, mx],
+                    [float("inf"), 1.], [h, 2.], [0., 0.],
+                    [2., 4.], [0., 0.], [h, 2.],
+                ], device=device).transpose(0, 1).requires_grad_()
+                b = torch.tensor([
+                    [-h/2, 0., 0.], [h/2, 0., 0.],
+                    [0., 0., 0.], [0., 0., 0.],
+                    [-mx, 0., 0.], [mx, 0., 0.], [-2.**103, 0., 0.],
+                    [-mx, 0., 0.], [-h/2, 0., 0.], [0., 0., 0.],
+                    [1., 0., 0.], [1., float("inf"), 0.], [-h/2, 0., 0.],
+                ], device=device).transpose(0, 1).requires_grad_()
+                valid = torch.ones(a.shape[-1], dtype=torch.bool, device=device)
+                valid[-1] = False
+                old = fp32_weighted_sum(pa, a) + fp32_weighted_sum(pb, b)
+                got = joint_softmax_contraction_sum(ga, pa, a, gb, pb, b, valid=valid)
+                for i in (0, 1, 4, 5, 6, 8):
+                    exact = stored_dot(pa, a[:, i]) + stored_dot(pb, b[:, i])
+                    self.assertEqual(got[i].view(torch.int32).item(),
+                                     _rational_reference_bits(exact))
+                self.assertEqual(old[0].item(), 0.)
+                self.assertEqual(got[0].item(), 1.)
+                self.assertEqual(got[1].item(), -1.)
+                self.assertTrue(torch.isposinf(got[5]))
+                for i in (2, 3, 7, 9, 10, 11, 12):
+                    torch.testing.assert_close(got[i], old[i], rtol=0, atol=0,
+                                               equal_nan=True)
+                self.assertTrue(torch.isnan(got[11]))
+                # Both branches contribute exact half-minsub terms that
+                # disappear when rounded separately.
+                p = fp32_softmax(torch.zeros(2, device=device), dim=-1)
+                m = torch.tensor([[t, -t], [0., 0.]], device=device)
+                out = joint_softmax_contraction_sum(p, p, m, p, p, m)
+                self.assertEqual(out.view(torch.int32).tolist(), [1, -2147483647])
+
+                # Finite reverse and mixed derivatives are those of the
+                # two original stored-factor products, not the selector.
+                # Select independent probabilities for the analytic VJP.
+                p0 = torch.tensor([.5, .5], device=device, requires_grad=True)
+                p1 = torch.tensor([1., 0., 0.], device=device, requires_grad=True)
+                m0 = torch.tensor([[h, 2.], [2., 4.]], device=device,
+                                  requires_grad=True)
+                m1 = torch.tensor([[-h/2, 1.], [0., 0.], [0., 0.]],
+                                  device=device, requires_grad=True)
+                args = (p0, p1, m0, m1)
+                def plain():
+                    return fp32_weighted_sum(p0, m0) + fp32_weighted_sum(p1, m1)
+                def repaired():
+                    return joint_softmax_contraction_sum(p0, p0, m0, p1, p1, m1)
+                g0 = torch.autograd.grad(plain().sum(), args, create_graph=True)
+                g1 = torch.autograd.grad(repaired().sum(), args, create_graph=True)
+                for v, w in zip(g0, g1):
+                    torch.testing.assert_close(v, w, rtol=0, atol=0)
+                gg0 = torch.autograd.grad(sum(v.sum() for v in g0), args)
+                gg1 = torch.autograd.grad(sum(v.sum() for v in g1), args)
+                for v, w in zip(gg0, gg1):
+                    torch.testing.assert_close(v, w, rtol=0, atol=0)
+                # The primal repair must also run when only one branch
+                # carries a forward tangent, without dropping that tangent.
+                with ad.dual_level():
+                    d0 = ad.make_dual(m0, torch.ones_like(m0))
+                    dual = ad.unpack_dual(joint_softmax_contraction_sum(
+                        p0, p0, d0, p1, p1, m1))
+                    torch.testing.assert_close(dual.primal, repaired(), rtol=0, atol=0)
+                    torch.testing.assert_close(dual.tangent, torch.ones_like(dual.tangent),
+                                               rtol=0, atol=0)
+                # Cross the selected-row block boundary without a full
+                # transposed/concatenated integer feature bank.
+                n = 1025
+                aa = m0.detach()[:, :1].expand(-1, n)
+                bb = m1.detach()[:, :1].expand(-1, n)
+                out = joint_softmax_contraction_sum(p0, p0, aa, p1, p1, bb)
+                torch.testing.assert_close(out, torch.ones_like(out), rtol=0, atol=0)
+
+    def test_joint_cross_pool_primal_real_geometry_ema(self):
+        """EC-244: the repaired score reaches the actual learned sigmoid."""
+        from rgformer.components import fp32_weighted_sum
+
+        h = 2.**30
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            modes = [False] + ([True] if device == "cpu" or torch.cuda.is_bf16_supported() else [])
+            for shared in (True, False):
+                module = self._zero_depth_ema(4, 2, shared, 1.,
+                                              torch.tensor([-h/2, -h/2])).to(device).eval()
+                mask = torch.tensor([[True, False], [False, False]], device=device)
+                x = torch.full((2, 2, 4), float("nan"), device=device)
+                x[0, 0] = torch.tensor([h, 2., h, 2.], device=device)
+                x.requires_grad_()
+                for amp in modes:
+                    with self.subTest(device=device, shared=shared, bf16=amp), \
+                            torch.autocast(device, dtype=torch.bfloat16, enabled=amp,
+                                           cache_enabled=False):
+                        actual = module(x, mask, None, message_chunk=1)
+                        # Same module, weights, pooled probabilities and
+                        # gate; only the old independent score sum differs.
+                        def old_sum(ga, pa, ma, gb, pb, mb, **_):
+                            return fp32_weighted_sum(pa, ma) + fp32_weighted_sum(pb, mb)
+                        with patch("rgformer.geometry_ema.joint_softmax_contraction_sum",
+                                   side_effect=old_sum):
+                            old = module(x, mask, None, message_chunk=1)
+                        gate = torch.sigmoid(torch.tensor(1., device=device))
+                        a = torch.full((4,), -h/2, device=device)
+                        b = x[0, 0].detach()
+                        expected = ((1. - gate)*a + gate*b).to(actual.dtype)
+                        torch.testing.assert_close(actual[0, 0], expected, rtol=0, atol=0)
+                        self.assertEqual(old[0, 0, 0].item(), h/4)
+                        self.assertGreater(actual[0, 0, 0].item(), h/2)
+                        self.assertTrue((actual[~mask] == 0).all())
+                        with torch.no_grad():
+                            torch.testing.assert_close(module(x, mask, None, message_chunk=1),
+                                                       actual, rtol=0, atol=0)
+                        # The repaired score, rather than zero, is the
+                        # actual source of the learned scale derivative.
+                        upstream = torch.zeros_like(actual)
+                        upstream[0, 0, ::2] = 1.
+                        scale, bias = torch.autograd.grad(
+                            actual, (module.gate_scale, module.gate_bias), upstream)
+                        old_scale, _ = torch.autograd.grad(
+                            old, (module.gate_scale, module.gate_bias), upstream)
+                        self.assertTrue((scale > 0).all())
+                        torch.testing.assert_close(scale, bias, rtol=0, atol=0)
+                        self.assertTrue((old_scale == 0).all())
+
     def test_gate_affine_broadcast_vjp_real_geometry_ema(self):
         """EC-243: real learned group parameters, batch/token cancellation."""
         for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):

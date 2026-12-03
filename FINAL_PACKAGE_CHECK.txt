@@ -1,3 +1,24 @@
+RGFormer v4.1.244 / EC-244 · Geometry EMA 双交叉池化前向收缩联合舍入恢复
+
+输入 ZIP SHA256：f80a024fb2ffd380a9bbe1c927dc26505ab7f053d18c2c89e2632f50b49f663f
+输入 Git HEAD：5a8d704e73ad6c6acca5c91048064e8e3be896ca
+本轮为正式生产修复；工程版本 v4.1.244，下一实际修复从 EC-245 接续。
+
+【实际生产修复与功能证据】
+EC-244 修复 Geometry EMA 双交叉池化 score 的实际前向精度断点：旧版分别舍入两条加权点积再求和，有限残差可变为零。真实存储概率 [0.5,0.5] 和 [1,0] 的复现中，理论 score=1，旧版=0，新版=1；真实共享/独立双组 FP32、CPU BF16 的门控输出和 scale 梯度均恢复。仅对选中的有效风险输出，用两条原始存储因子各自的有界21-limb整数银行联合求和后一次 RN-even FP32 舍入；保持原解析 VJP、EC-239 JVP、普通路径和 mask 契约。正式设计、参数、配置、依赖及权重 schema 不变。
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，OMP/MKL/OpenBLAS=2。直接相关回归 68 项，67 通过、1 跳过（目标 CUDA BF16 不可用）、0 失败、0 错误，47.753s，退出码 0。
+命令：python -m unittest -v tests.observation_encoder tests.geometry_convolution.TestConvolutions.test_joint_softmax_contraction_sum_exact_direction tests.set_supervision.TestRealSampleSupervision.test_checkpoint_forward_ad_real_sample
+Ran 68 tests in 47.753s
+OK (skipped=1)
+目标 CUDA BF16 跳过；新增两项 CPU 专项通过。宿主 spreadsheet warmup 和 Torch JIT 弃用警告不影响退出码。输入 v4.1.243 的全量 CPU 结果见下方历史记录；本版未重跑全量或 CLI。
+
+【范围及交付】
+适用范围：DESIGN §3.3、§8.3 的实际存储 FP32 概率/消息两条点积之和；候选依据首个正常 binade 以下、最大有限值以下64 ULP至非有限、局部非有限或相对近抵消 2**-18，并要求两条均有非零存储因子对。该筛选不构成全域舍入误差界。真实非有限源保持原结果，真最终 Inf 不有限化；不恢复上游已丢失的 BF16/FTZ 位，不重新定义 Softmax，不跨越后续 gate affine、Sigmoid 或参数梯度的其他存储边界。保留正常解析高阶图，不保证极端高阶 AD、torch.func/vmap 或嵌套 level。候选检测和活跃位筛选可能增加布尔工作区与设备同步；整数项按每银行65536项/1024行上限分块，不代表全局显存上限或性能收益。目标设备、实际资源和真实数据统一待验。
+目标 Windows/Python3.11/CUDA FP32/BF16、存储次正规/FTZ、整数散加进位、非连续/广播布局、真 Inf/NaN、双组真实前向/反向/JVP、候选比例与实际同步/显存/吞吐、默认容量长序列、真实工业数据学习、正常 EOS、TensorBoard、第三方 PLY、P5 与本版未重跑全量 test_core/CLI 均集中待验；EC-01 至 EC-243 原有有效待验与 P0–P5 状态不变。
+本轮保留输入 Git 历史、完整正式源码和规格/配置、样例、既有测试和累计待验；更新当前版本和交付入口。SHA256SUMS.txt 覆盖除自身外全部跟踪工作树文件。无远程推送，不包含真实数据库、模型权重或临时训练产物。
+
+================ 输入 v4.1.243 的历史交付证据（原文保留，非本版实测） ================
+
 RGFormer v4.1.243 / EC-243 · 恢复施工基线整理与交付核验
 
 输入 ZIP SHA256：144339ecf1fd510dd4705f5f1966dac5050ab8d9eda0dbe0e9a85f02b7453eda

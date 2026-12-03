@@ -1,12 +1,12 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.243 / EC-243。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.244 / EC-244。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-本次恢复整理已重新执行现行 CPU 全量 `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；这项新证据见 FINAL_PACKAGE_CHECK.txt。历轮“未重跑全量”属于历史记录，不是对本次 CPU 基线的描述；目标设备、真实数据、资源和全部下方待验要求不据此取消。
+输入 v4.1.243 曾完整执行 CPU `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；历史证据见 FINAL_PACKAGE_CHECK.txt。本版只实际执行直接相关回归，不将输入基线全量证据视为 v4.1.244 重跑。目标设备、真实数据、资源及下方待验要求不据此取消。
 
-最近一次生产整改 EC-243 新增 Geometry EMA 门控仿射跨样本与 token 参数反向归约恢复专项，未新增目标验收结论。先核对 FINAL_PACKAGE_CHECK.txt 的最新基线实测与 CONSTRUCTION_REPORT.md 的历轮 CPU 回归证据；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
+最近一次生产整改 EC-244 新增 Geometry EMA 双交叉池化前向收缩联合舍入恢复专项，未新增目标验收结论。先核对 FINAL_PACKAGE_CHECK.txt 的最新基线实测与 CONSTRUCTION_REPORT.md 的历轮 CPU 回归证据；在用户具备目标环境与真实数据后，按 README §7 的顺序集中执行。以下分组只是导航，不新增验收规则，也不取消下文任何具体项目。
 
 | 验证主题 | 重点及定位 |
 | --- | --- |
@@ -1802,3 +1802,21 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，OMP/MKL/OpenBLAS=2，CUDA 不可用
 - `tests.observation_encoder.TestGeometryEMA.test_gate_affine_broadcast_vjp_real_geometry_ema`
 
 目标设备重点核对存储次正规与 FTZ、双广播轴及标量、正负抵消、乘积局部溢出后的有限梯度、真最终 Inf、无效/非有限源、真实共享/独立组的 BF16 参数与直接输入 VJP；记录实际风险候选、整数工作区、同步和默认容量/长序列显存与吞吐。CPU 证据不替代目标设备和真实学习验收。
+
+
+## EC-244 · Geometry EMA 双交叉池化前向收缩联合舍入恢复
+
+EC-244 修复 Geometry EMA 双交叉池化 score 的实际前向精度断点：旧版分别舍入两条加权点积再求和，有限残差可变为零。真实存储概率 [0.5,0.5] 和 [1,0] 的复现中，理论 score=1，旧版=0，新版=1；真实共享/独立双组 FP32、CPU BF16 的门控输出和 scale 梯度均恢复。仅对选中的有效风险输出，用两条原始存储因子各自的有界21-limb整数银行联合求和后一次 RN-even FP32 舍入；保持原解析 VJP、EC-239 JVP、普通路径和 mask 契约。正式设计、参数、配置、依赖及权重 schema 不变。
+
+适用范围：DESIGN §3.3、§8.3 的实际存储 FP32 概率/消息两条点积之和；候选依据首个正常 binade 以下、最大有限值以下64 ULP至非有限、局部非有限或相对近抵消 2**-18，并要求两条均有非零存储因子对。该筛选不构成全域舍入误差界。真实非有限源保持原结果，真最终 Inf 不有限化；不恢复上游已丢失的 BF16/FTZ 位，不重新定义 Softmax，不跨越后续 gate affine、Sigmoid 或参数梯度的其他存储边界。保留正常解析高阶图，不保证极端高阶 AD、torch.func/vmap 或嵌套 level。候选检测和活跃位筛选可能增加布尔工作区与设备同步；整数项按每银行65536项/1024行上限分块，不代表全局显存上限或性能收益。目标设备、实际资源和真实数据统一待验。
+
+目标 Windows/Python3.11/CUDA FP32/BF16、存储次正规/FTZ、整数散加进位、非连续/广播布局、真 Inf/NaN、双组真实前向/反向/JVP、候选比例与实际同步/显存/吞吐、默认容量长序列、真实工业数据学习、正常 EOS、TensorBoard、第三方 PLY、P5 与本版未重跑全量 test_core/CLI 均集中待验；EC-01 至 EC-243 原有有效待验与 P0–P5 状态不变。
+
+最终统一验证入口：
+
+- `tests.observation_encoder.TestGeometryEMA.test_joint_cross_pool_primal_selected_values`
+- `tests.observation_encoder.TestGeometryEMA.test_joint_cross_pool_primal_real_geometry_ema`
+- `tests.geometry_convolution.TestConvolutions.test_joint_softmax_contraction_sum_exact_direction`
+- `tests.set_supervision.TestRealSampleSupervision.test_checkpoint_forward_ad_real_sample`
+
+CPU 实测不替代目标设备和真实学习验收；本轮具体回归结果见 CONSTRUCTION_REPORT.md。

@@ -1,6 +1,6 @@
 # GitHub 初始化及首次推送
 
-本 ZIP 包含现行本地 Git 仓库（`.git/`）及 `main` 分支的 v4.1.91 精简基线、恢复整理、EC-92 至 EC-243（现行 v4.1.243）提交。原 EC-91 HEAD 为 `2e4a9c4712c9e384c9180202eaf8b500a85c6a07`；完整旧提交及历史记录仍在原 ZIP，本包不是原历史的快进后继。不包含 GitHub 账号、访问令牌、远程地址、真实工业数据库或模型权重。
+本 ZIP 包含现行本地 Git 仓库（`.git/`）及 `main` 分支的 v4.1.91 精简基线、恢复整理、EC-92 至 EC-244（现行 v4.1.244）提交。原 EC-91 HEAD 为 `2e4a9c4712c9e384c9180202eaf8b500a85c6a07`；完整旧提交及历史记录仍在原 ZIP，本包不是原历史的快进后继。不包含 GitHub 账号、访问令牌、远程地址、真实工业数据库或模型权重。
 
 ## 1. 解压与核对
 
@@ -42,7 +42,7 @@ git push -u origin main
 ```powershell
 git init -b main
 git add .
-git commit -m "Initialize RGFormer construction package v4.1.243"
+git commit -m "Initialize RGFormer construction package v4.1.244"
 ```
 
 后续提交前如尚未设置本地 Git 身份，请以真实名称及 GitHub 认可的邮箱设置 `git config user.name` 和 `git config user.email`。本包初始提交使用不关联用户账号的中性本地作者 `RGFormer Bootstrap <bootstrap@local.invalid>`；没有写入用户级 Git 配置。
@@ -57,4 +57,4 @@ GitHub Actions 工作流 `construction-fixtures.yml` 在 push、pull request 或
 
 `.gitignore` 排除了正式数据目录、训练输出、权重、环境和本地配置，但保留随包提供的5组人工联调配对以及 SQLite 索引。实际工业数据建议放在仓库外或根目录 `data/` 下；特别注意任意目录下的真实 `.txt`/`.json` 不会全局忽略，因为工程本身需要这些格式。每次提交前检查 `git status` 和暂存文件，避免误提交数据、模型、密钥或私人路径。
 
-EC-243 后仅增加文档与交付整理提交，工程版本仍为 v4.1.243；保留输入包的可达提交历史，不恢复精简前的旧 Git 历史对象。GitHub 云端仓库的创建、权限设置、推送及实际 Actions 执行仍由你完成。
+EC-243 后的维护提交保持原版本，本轮 EC-244 实际生产修复递增至 v4.1.244；保留输入包的可达提交历史，不恢复精简前的旧 Git 历史对象。GitHub 云端仓库的创建、权限设置、推送及实际 Actions 执行仍由你完成。

@@ -1,4 +1,35 @@
-# RGFormer 施工证据 · v4.1.243 / EC-243
+# RGFormer 施工证据 · v4.1.244 / EC-244
+
+## EC-244 · Geometry EMA 双交叉池化前向收缩联合舍入恢复
+
+**状态：** 正式生产源码整改完成；直接相关 CPU 功能通过，目标实机待验。输入 v4.1.243 / Git `5a8d704e73ad6c6acca5c91048064e8e3be896ca`；输入 ZIP SHA256 `f80a024fb2ffd380a9bbe1c927dc26505ab7f053d18c2c89e2632f50b49f663f`。
+
+### 缺陷与生产实现
+
+EC-244 修复 Geometry EMA 双交叉池化 score 的实际前向精度断点：旧版分别舍入两条加权点积再求和，有限残差可变为零。真实存储概率 [0.5,0.5] 和 [1,0] 的复现中，理论 score=1，旧版=0，新版=1；真实共享/独立双组 FP32、CPU BF16 的门控输出和 scale 梯度均恢复。仅对选中的有效风险输出，用两条原始存储因子各自的有界21-limb整数银行联合求和后一次 RN-even FP32 舍入；保持原解析 VJP、EC-239 JVP、普通路径和 mask 契约。正式设计、参数、配置、依赖及权重 schema 不变。
+
+- `rgformer/_softmax_contraction.py`：增加 `_joint_contraction_primal`，在原生产 `joint_softmax_contraction_sum` 内、返回普通/单分支/双分支 AD 路径之前恢复选中 primal；两条点积独立 key 长度、原布局广播视图、选中输出索引、有界整数产品归约共享 2**-298 单位，累加后仅舍入一次。复用现有 `_product_row_digits`、`_round_fp32_radix` 与 `_SelectedGradientValues`，不构建全量整数消息库，不改 Softmax 概率或 analytic AD。
+- `rgformer/geometry_ema.py`：保持真实生产入口及后续门控仿射、Sigmoid、融合和输出投影不变，更新调用注释。
+- `tests/observation_encoder.py`：新增两项真实功能专项，独立 Fraction 舍入参考、不同 key 宽度/非连续视图、正负残差、两个半最小次正规乘积、真溢出、真非有限源、无效输出、结构零、正常逆向/二阶和单分支 JVP、1025行跨块；真实共享/独立双组的 FP32/CPU BF16 输出及 scale/bias 梯度、NaN padding/全空样本。
+- 复现输入 A=[-2**29,-2**29]，B=[2**30,2]，对应交叉池化概率 [0.5,0.5]、[1,0]：旧 score=0、新 score=1。实际模块第一通道旧输出 268435456，新 FP32 640581376、CPU BF16 641728512；旧 scale 梯度为零，新非零且与 bias 梯度一致。两项新增测试最终同次通过（0.962s）。
+
+### 实际功能证据
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，OMP/MKL/OpenBLAS=2。直接相关回归 68 项，67 通过、1 跳过（目标 CUDA BF16 不可用）、0 失败、0 错误，47.753s，退出码 0。
+
+`python -m unittest -v tests.observation_encoder tests.geometry_convolution.TestConvolutions.test_joint_softmax_contraction_sum_exact_direction tests.set_supervision.TestRealSampleSupervision.test_checkpoint_forward_ad_real_sample`
+
+两项新增测试、既有 EC-238–243 Geometry EMA、真实观测层级/空间 Attention、GC/CGC 联合方向回归及两板三步整网 checkpoint forward/reverse AD 通过。首次新增测试存在一处重复有效 lane 误归入不变值的测试期待，已按独立存储因子参考纠正；生产修复不因该测试更改。宿主 spreadsheet warmup 与 Torch JIT 弃用警告不影响退出码。未重跑全量 test_core 或 CLI。
+
+### 适用边界及后续验证
+
+适用范围：DESIGN §3.3、§8.3 的实际存储 FP32 概率/消息两条点积之和；候选依据首个正常 binade 以下、最大有限值以下64 ULP至非有限、局部非有限或相对近抵消 2**-18，并要求两条均有非零存储因子对。该筛选不构成全域舍入误差界。真实非有限源保持原结果，真最终 Inf 不有限化；不恢复上游已丢失的 BF16/FTZ 位，不重新定义 Softmax，不跨越后续 gate affine、Sigmoid 或参数梯度的其他存储边界。保留正常解析高阶图，不保证极端高阶 AD、torch.func/vmap 或嵌套 level。候选检测和活跃位筛选可能增加布尔工作区与设备同步；整数项按每银行65536项/1024行上限分块，不代表全局显存上限或性能收益。目标设备、实际资源和真实数据统一待验。
+
+目标 Windows/Python3.11/CUDA FP32/BF16、存储次正规/FTZ、整数散加进位、非连续/广播布局、真 Inf/NaN、双组真实前向/反向/JVP、候选比例与实际同步/显存/吞吐、默认容量长序列、真实工业数据学习、正常 EOS、TensorBoard、第三方 PLY、P5 与本版未重跑全量 test_core/CLI 均集中待验；EC-01 至 EC-243 原有有效待验与 P0–P5 状态不变。
+
+- `tests.observation_encoder.TestGeometryEMA.test_joint_cross_pool_primal_selected_values`
+- `tests.observation_encoder.TestGeometryEMA.test_joint_cross_pool_primal_real_geometry_ema`
+
 
 ## EC-243 · Geometry EMA 门控仿射跨样本与 token 参数反向归约恢复
 

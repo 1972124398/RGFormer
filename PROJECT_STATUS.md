@@ -1,10 +1,11 @@
-# RGFormer 项目状态 · EC-243
+# RGFormer 项目状态 · EC-244
 
 ## 当前基线
 
-- 输入 Git `1c1ad805449c043d5d8b7f879a1c57424208cc88`，输入工程 v4.1.242；现行工程 v4.1.243。
-- 已完成的 EC-243 接续 EC-242 明确保留的 gate_scale/gate_bias 参数归约边界。实际门控仿射 `logit=score*gate_scale+gate_bias` 的参数梯度是跨广播轴的 `sum(dlogit*score)` 与 `sum(dlogit)`；旧版逐乘积舍入、局部溢出与跨 token 抵消可使有限有效梯度变为 NaN 或零。新版在真实 `fp32_gate_affine` 入口接入解析参数 VJP，保留普通广播归约、原 primal/JVP、直接 score VJP，仅对有限风险参数行以存储源因子和21-limb有符号整数银行联合归约、一次 RN-even FP32 舍入。真实双组 Geometry EMA 的 FP32/CPU BF16 门控 scale 旧 [NaN,NaN]、bias 旧 [0,0] 均恢复为 [1,-1]，原输出与输入梯度保持。最终65项直接相关功能回归64通过、1目标 CUDA BF16 跳过（含新增2项通过）；正式结构、参数、配置、权重 schema 与依赖不变。
-- EC-243 已知范围：DESIGN §3.3、§8.3 中实际已存储 FP32 score/dlogit 的门控仿射参数 VJP，不重新计算上游局部 logit VJP。有限风险候选基于绝对乘积和非有限、最终近抵消2**-18、首个正常 binade 以下与最大有限值以下64 ULP至非有限，以及有限源局部归约非有限；不构成全域误差界。正常未选项及无效活跃行保留原算术，真实非有限因子不解码，真最终 Inf 不有限化。只修复已存储因子的联合一次舍入；不恢复此前 BF16/FTZ、上游 logit 梯度已丢失位，不跨越 sigmoid 与跨 token 参数 VJP 联合保留尚未存储的中间值，也不修复 score VJP、上游交叉池化、跨 micro-batch 累积或优化器边界。保持解析高阶连接，不保证极端 mixed/high-order AD、torch.func/vmap 或嵌套 level。普通反向增加风险筛选、有限性检查与候选索引，工作区限制仅指选中整数项，不等于全局显存上限或性能收益。目标 Windows/Python3.11/CUDA FP32/BF16、FTZ、整数散加/进位、实际候选比例/同步/显存吞吐、默认容量与长序列、真实工业数据学习、正常 EOS、TensorBoard、第三方 PLY、完整 P5 及未重跑全量 test_core/CLI 继续集中待验；EC-01 至 EC-242 历史有效待验及 P0–P5 原状态保留。
+- 输入 Git `5a8d704e73ad6c6acca5c91048064e8e3be896ca`，输入工程 v4.1.243；现行工程 v4.1.244。
+- EC-244 修复 Geometry EMA 双交叉池化 score 的实际前向精度断点：旧版分别舍入两条加权点积再求和，有限残差可变为零。真实存储概率 [0.5,0.5] 和 [1,0] 的复现中，理论 score=1，旧版=0，新版=1；真实共享/独立双组 FP32、CPU BF16 的门控输出和 scale 梯度均恢复。仅对选中的有效风险输出，用两条原始存储因子各自的有界21-limb整数银行联合求和后一次 RN-even FP32 舍入；保持原解析 VJP、EC-239 JVP、普通路径和 mask 契约。正式设计、参数、配置、依赖及权重 schema 不变。
+- 适用范围：DESIGN §3.3、§8.3 的实际存储 FP32 概率/消息两条点积之和；候选依据首个正常 binade 以下、最大有限值以下64 ULP至非有限、局部非有限或相对近抵消 2**-18，并要求两条均有非零存储因子对。该筛选不构成全域舍入误差界。真实非有限源保持原结果，真最终 Inf 不有限化；不恢复上游已丢失的 BF16/FTZ 位，不重新定义 Softmax，不跨越后续 gate affine、Sigmoid 或参数梯度的其他存储边界。保留正常解析高阶图，不保证极端高阶 AD、torch.func/vmap 或嵌套 level。候选检测和活跃位筛选可能增加布尔工作区与设备同步；整数项按每银行65536项/1024行上限分块，不代表全局显存上限或性能收益。目标设备、实际资源和真实数据统一待验。
+- 目标 Windows/Python3.11/CUDA FP32/BF16、存储次正规/FTZ、整数散加进位、非连续/广播布局、真 Inf/NaN、双组真实前向/反向/JVP、候选比例与实际同步/显存/吞吐、默认容量长序列、真实工业数据学习、正常 EOS、TensorBoard、第三方 PLY、P5 与本版未重跑全量 test_core/CLI 均集中待验；EC-01 至 EC-243 原有有效待验与 P0–P5 状态不变。
 
 历轮施工证据统一查阅 `CONSTRUCTION_REPORT.md`，全部有效待验查阅 `DEFERRED_VALIDATION.md`，验收状态查阅 `CONSTRUCTION_CHECKLIST.md`。整理前入口文档原文保留在 Git 提交 `d2f9f55563fb46d408998572d47e1f47bae85836`（例如 `git show d2f9f55563fb46d408998572d47e1f47bae85836:AGENTS.md`），不在现行入口反复复制历史记录。
 
@@ -36,13 +37,15 @@
 | `rgformer/export.py`、`inference.py`（EC-12） | 统一加载/采样/生成；schema1 预测 JSON、run.json、厚板及可选中面/完整 XYZ、单对象参考 PLY；float64 坐标、三角面外向绕序、独占新建及失败部分结果 |
 | `rgformer/run_logging.py`（EC-13） | 单 run 独占 JSONL、训练/正式评价 CSV、真实 TensorBoard 标量；启动/阶段/实际 update/逐样本评价/保存/失败/完成日志，空值语义及资源关闭 |
 | `diagnose.py`、`rgformer/diagnostics.py`、`measurement.py`（EC-16） | 真实 stage-prefix 训练和独立 checkpoint 推理的独立性能诊断；真实 DataLoader/一次编码/固定 K/V/GC/CGC/增量解码/匹配/反向/AdamW/EMA/生成同步、可选实际 SDPA 算子、CUDA allocator 峰值及异常证据；正式路径无 collector，不改变行为。 |
-| `test_core.py`、`tests/` | 全部统一测试入口与截至 EC-243 的真实专项测试保留；历史证据见 CONSTRUCTION_REPORT.md，现行待验见 DEFERRED_VALIDATION.md |
+| `test_core.py`、`tests/` | 全部统一测试入口与截至 EC-244 的真实专项测试保留；历史证据见 CONSTRUCTION_REPORT.md，现行待验见 DEFERRED_VALIDATION.md |
 
 ## 当前验证和剩余范围
 
-**恢复施工基线实际全量回归：** 完整 `python -m unittest -v test_core` 实际执行 686 项：676 通过、10 跳过、0 失败、0 错误，349.549s，退出码 0。 Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，NumPy 2.3.5，SciPy 1.17.0，PyYAML 6.0.3；OMP/MKL/OpenBLAS=2。无目标 CUDA；未安装 TensorBoard、plyfile。 真实小容量完整工作流已通过，固定评价和独立推理仍为 timeout（无 best），不代表学习验收。最新证据和跳过清单见 `FINAL_PACKAGE_CHECK.txt`；历史回归仍保留。未改变 P0–P5 目标验收状态。
+**输入 v4.1.243 历史全量回归（非本版重跑）：** 完整 `python -m unittest -v test_core` 实际执行 686 项：676 通过、10 跳过、0 失败、0 错误，349.549s，退出码 0。 Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，NumPy 2.3.5，SciPy 1.17.0，PyYAML 6.0.3；OMP/MKL/OpenBLAS=2。无目标 CUDA；未安装 TensorBoard、plyfile。 真实小容量完整工作流已通过，固定评价和独立推理仍为 timeout（无 best），不代表学习验收。最新证据和跳过清单见 `FINAL_PACKAGE_CHECK.txt`；历史回归仍保留。未改变 P0–P5 目标验收状态。
 
-**EC-243 最新实际回归（原施工证据）：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，`tests.observation_encoder` 全模块及 `tests.set_supervision.TestRealSampleSupervision.test_checkpoint_forward_ad_real_sample` 同次运行 65 项，64 通过、1 目标 CUDA BF16 跳过、0 失败/错误，50.823s，退出码 0。未重跑全量 test_core/CLI、目标设备或真实数据学习；所有累计待验继续保留。
+**EC-244 当前实际回归：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，OMP/MKL/OpenBLAS=2。直接相关回归 68 项，67 通过、1 跳过（目标 CUDA BF16 不可用）、0 失败、0 错误，47.753s，退出码 0。 详见 CONSTRUCTION_REPORT.md；本版未重跑全量 test_core/CLI。
+
+**EC-243 历史实际回归（原施工证据）：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，`tests.observation_encoder` 全模块及 `tests.set_supervision.TestRealSampleSupervision.test_checkpoint_forward_ad_real_sample` 同次运行 65 项，64 通过、1 目标 CUDA BF16 跳过、0 失败/错误，50.823s，退出码 0。未重跑全量 test_core/CLI、目标设备或真实数据学习；所有累计待验继续保留。
 
 **历史恢复施工实际回归基准：** 对 v4.1.91 原样生产代码执行完整 `test_core`，Linux/Python 3.13.5/PyTorch 2.10.0+cpu，376 项中 366 通过、10 跳过（9 CUDA、1 TensorBoard）、0 失败、0 错误，97.858s，退出码 0。真实小容量链路通过，短训练的固定评价及独立推理仍 timeout，未产生 best。详细证据见 CONSTRUCTION_REPORT.md；所有目标实机、真实数据及学习待验不变。
 
@@ -117,7 +120,7 @@
 
 ## 当前重点与继续施工
 
-- 从 EC-243 / v4.1.243 基线接续；若有明确尚存生产问题，下一正式施工轮为 EC-244。以 AGENTS.md 的恢复施工入口为准，先复现再修复，不虚增 EC 或工程版本。
-- 原 EC-01 至 EC-243 有效待验、历史实测与既有测试均保留，具体见 CONSTRUCTION_REPORT.md、DEFERRED_VALIDATION.md 与 CONSTRUCTION_CHECKLIST.md。
+- 从 EC-244 / v4.1.244 基线接续；若有明确尚存生产问题，下一正式施工轮为 EC-245。以 AGENTS.md 的恢复施工入口为准，先复现再修复，不虚增 EC 或工程版本。
+- 原 EC-01 至 EC-244 有效待验、历史实测与既有测试均保留，具体见 CONSTRUCTION_REPORT.md、DEFERRED_VALIDATION.md 与 CONSTRUCTION_CHECKLIST.md。
 - 正式默认网络参数量为历史 CPU 构造实测 33,642,375；目标默认容量前后向、资源与真实数据学习未验收。
 - 按 README §7 / DESIGN §11.2 依次完成目标小容量整网、单样本学习、少量真实对象、默认容量性能、正式随机训练及独立部署。待验项不因本轮 CPU 施工删除或视为通过。

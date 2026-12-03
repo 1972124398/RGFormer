@@ -2,14 +2,16 @@
 
 Used by GC/CGC, ObservationMemory and GeometryEMA. Keep the ordinary
 probabilities and analytic AD graph; reconstruct only selected directional
-values from the actual FP32 stored factors, in bounded integer workspaces.
+and joint primal values from actual FP32 stored factors, in bounded integer workspaces.
 No module parameters, caches or device FP64 arithmetic.
 """
 from __future__ import annotations
 
 import torch
 
-from .components import fp32, fp32_weighted_sum, _stored_fp32_nonzero
+from .components import (fp32, fp32_weighted_sum, _stored_fp32_nonzero,
+                         _product_row_digits, _SelectedGradientValues,
+                         _WEIGHTED_REPAIR_ITEMS)
 from ._fp32_words import (
     _accumulate_fp32_products, _carry_product_digits, _radix_magnitude,
     _round_scaled_fp32_radix, _unsigned_radix_product, _fp32_word_integer,
@@ -402,26 +404,94 @@ def _direct_contraction_factors(logits, weights, messages):
     return factors, active & finite
 
 
+def _joint_contraction_primal(ordinary, first, second, pa, ma, pb, mb, valid):
+    """Round selected sums of two stored probability/message dots once.
+
+    The two key axes can have different lengths. Gather from their original
+    layouts and accumulate signed products in the same 2**-298 unit, never
+    concatenate full banks or add independently rounded dot values. The
+    original expression supplies the derivative; neither the selection
+    nor the integer arithmetic belongs to the analytic graph.
+    """
+    if ordinary.numel() == 0 or pa.shape[-1] == 0 or pb.shape[-1] == 0:
+        return ordinary
+    with torch.no_grad():
+        peak = torch.maximum(first.detach().abs(), second.detach().abs())
+        total = ordinary.detach().resolve_neg()
+        word = total.view(torch.int32) & 0x7fffffff
+        candidates = ((word < 0x01000000) | (word >= 0x7f7fffbf)
+                      | ~torch.isfinite(peak)
+                      | (total.abs() <= peak * _SOFTMAX_MESSAGE_DIRECTION_RISK))
+        if valid is not None:
+            candidates &= valid
+        if not candidates.any():
+            return ordinary
+        # In particular, two stored zero partials can hide two half-minsub
+        # products. Only skip lanes without a nonzero stored factor pair.
+        # Compute this activity over the key axis, without multiplying.
+        def active(p, m):
+            return (_stored_fp32_nonzero(p.detach().resolve_neg())[..., None]
+                    & _stored_fp32_nonzero(m.detach().resolve_neg())).any(-2)
+
+        candidates &= active(pa, ma) & active(pb, mb)
+        ids = candidates.reshape(-1).nonzero(as_tuple=True)[0]
+        if not ids.numel():
+            return ordinary
+        del peak, word, candidates
+        # Last axis is the dot axis, all leading axes are output lanes.
+        # expand is a view, including shared probabilities across tokens.
+        banks = []
+        for p, m in ((pa, ma), (pb, mb)):
+            width = p.shape[-1]
+            factors = (p.detach().resolve_neg().unsqueeze(-2),
+                       m.detach().resolve_neg().transpose(-2, -1))
+            banks.append((tuple(v.expand(*ordinary.shape, width)
+                                for v in factors), width))
+        width = max(pa.shape[-1], pb.shape[-1])
+        row_chunk = min(1024, max(1, _WEIGHTED_REPAIR_ITEMS // width))
+        values = ordinary.new_empty(ids.numel())
+        for start in range(0, ids.numel(), row_chunk):
+            chosen = ids[start:start + row_chunk]
+            ix = torch.unravel_index(chosen, ordinary.shape)
+            left, fa = _product_row_digits(banks[0][0], ix,
+                                           banks[0][1], ordinary.device)
+            right, fb = _product_row_digits(banks[1][0], ix,
+                                            banks[1][1], ordinary.device)
+            left.add_(right)
+            rounded = _round_fp32_radix(left, -298)
+            # Genuine NaN/Inf factors retain the original result. The
+            # shared accumulator substitutes safe zero scratch for them.
+            values[start:start + chosen.numel()] = torch.where(
+                fa & fb, rounded, total[ix])
+    return _SelectedGradientValues.apply(ordinary, ids, values)
+
+
 def joint_softmax_contraction_sum(logits_a, weights_a, messages_a,
                                   logits_b, weights_b, messages_b, *,
                                   valid=None):
-    """Sum two direct contractions with a selected joint directional repair.
+    """Sum two direct contractions with joint primal and directional recovery.
 
     Both have matching leading/output axes; their probability/key axes
     are independent. ``valid`` optionally masks output channels for
-    recovery only (callers retain their original primal/mask contract).
-    The ordinary primal and analytic tangent graph remain unchanged.
+    recovery only (callers retain their original mask contract).
+    Ordinary lanes and the analytic derivative graph are unchanged.
     """
     first = softmax_weighted_sum(logits_a, weights_a, messages_a)
     second = softmax_weighted_sum(logits_b, weights_b, messages_b)
     result = first + second
     ad = torch.autograd.forward_ad
-    _, da = ad.unpack_dual(first)
-    _, db = ad.unpack_dual(second)
-    if da is None or db is None:
-        return result
+    first_value, da = ad.unpack_dual(first)
+    second_value, db = ad.unpack_dual(second)
     primal, ordinary = ad.unpack_dual(result)
     with fp32(weights_a):
+        primal = _joint_contraction_primal(
+            primal, first_value, second_value,
+            ad.unpack_dual(weights_a).primal, ad.unpack_dual(messages_a).primal,
+            ad.unpack_dual(weights_b).primal, ad.unpack_dual(messages_b).primal,
+            valid)
+        result = ad.make_dual(primal, ordinary) if ordinary is not None else primal
+        if da is None or db is None:
+            return result
         with torch.no_grad():
             # Joint cancellation/range guards use the actual independently
             # rounded directions; both may be zero or nonfinite. The

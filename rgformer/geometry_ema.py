@@ -77,7 +77,8 @@ class GeometryEMA(nn.Module):
             # group. Treat channels as the item axis and tokens as the
             # feature axis, so the shared reduction also computes the
             # probability VJP across tokens without expanding probabilities
-            # to [B,G,M,C/G]. Preserve the two original cross-branch dots.
+            # to [B,G,M,C/G]. Recover selected sums of the two original
+            # cross-branch dots before the learned gate affine sees them.
             score = joint_softmax_contraction_sum(
                 a_logits, a_pool, z.transpose(-2, -1),
                 z_logits, z_pool, a.transpose(-2, -1),
