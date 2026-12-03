@@ -735,10 +735,11 @@ def _cpu_selected_near_from_blocks(xyz, grid, rank, source_blocks, total,
 
 
 def _cpu_all_occupied_representatives(xyz, grid, rank, occupied, grid_resolution):
-    """Resolve exactly-capacity occupancy without a full XYZ permutation.
+    """Resolve every occupied grid's representative without a full XYZ sort.
 
-    Every valid source record participates, so no draw or selection mask is
-    needed. Replay ascending source ranges directly, including duplicates
+    Every valid source record participates in representative selection, so no
+    grid draw or selection mask is needed. Replay ascending source ranges
+    directly, including duplicates
     and every grid's complete population. The shared admission checks all
     distances before deciding its budget. On rejection, the caller retains
     the original whole-scan sort (never a truncated candidate population).
@@ -759,6 +760,81 @@ def _cpu_all_occupied_representatives(xyz, grid, rank, occupied, grid_resolution
     candidates, counts = near
     return _cpu_finish_near_candidates(
         xyz, grid, rank, candidates, counts, occupied, grid_resolution)
+
+
+def _cpu_under_capacity_near_fill(xyz, grid, rank, occupied, lengths,
+                                  capacity, grid_resolution, seed):
+    """Resolve sparse random fills without sorting the whole XYZ population.
+
+    In the stable remaining population, a grid of length L contributes L-1
+    consecutive records, regardless of where its representative is removed.
+    Thus the original randperm ordinals identify grids and within-grid
+    complement ordinals before any XYZ sort. Every record in a drawn grid
+    is still sorted, including duplicate source identities. Grids without
+    a draw only need their exact representative.
+
+    The conservative gate bounds the complete drawn-run bank even before
+    drawing. Near admission must succeed for every occupied grid; otherwise
+    the caller uses the unchanged full-sort path with its original seed.
+    """
+    n = xyz.shape[0]
+    count = occupied.numel()
+    fill = capacity - count
+    if (not _cpu_near_admission_eligible(n, count)
+            or capacity > n // 4 or fill <= 0 or fill > count // 4):
+        return None
+    # At most `fill` distinct grids can receive an extra record. Bound
+    # their total source population without assuming uniform occupancy.
+    if int(torch.topk(lengths, fill, sorted=False).values.sum()) > n // 4:
+        return None
+
+    representatives = _cpu_all_occupied_representatives(
+        xyz, grid, rank, occupied, grid_resolution)
+    if representatives is None:
+        return None
+
+    g = torch.Generator(device=xyz.device).manual_seed(seed)
+    # Exactly the original permutation length and local RNG. Clone the
+    # short prefix so the large permutation is dead before replay/sort.
+    drawn = torch.randperm(n - count, generator=g, device=xyz.device)[:fill].clone()
+    prefix = (lengths - 1).cumsum(0)
+    group = torch.searchsorted(prefix, drawn, right=True)
+    local = drawn - (prefix[group] - (lengths[group] - 1))
+    touched, inverse = torch.unique(group, sorted=True, return_inverse=True)
+    touched_ranks = occupied[touched]
+    touched_lengths = lengths[touched]
+    total = int(touched_lengths.sum())
+
+    def source_blocks():
+        # Ascending source positions within each rank, with only block
+        # scratch; no full-scan membership mask or selected index bank
+        # larger than the admitted complete drawn-run population.
+        for lo in range(0, n, _CPU_SELECTED_NEAR_BLOCK_POINTS):
+            keys = rank[lo:lo + _CPU_SELECTED_NEAR_BLOCK_POINTS]
+            slot = torch.searchsorted(touched_ranks, keys)
+            slot.clamp_max_(touched_ranks.numel() - 1)
+            matches = touched_ranks[slot] == keys
+            positions = matches.nonzero(as_tuple=True)[0]
+            if positions.numel():
+                yield positions.add_(lo)
+
+    positions = _cpu_materialize_selected_blocks(source_blocks, total)
+    order = _stable_ranked_point_order(xyz[positions], rank[positions])
+    positions = positions[order]
+    del order
+    # Remove exactly one representative source per drawn grid, not all
+    # equal XYZ records. In the remaining compact stable population, the
+    # local ordinal and compact group prefix identify the original draw.
+    member = torch.repeat_interleave(
+        torch.arange(touched.numel(), device=xyz.device), touched_lengths,
+        output_size=total)
+    other = positions[positions != representatives[touched][member]]
+    compact_prefix = (touched_lengths - 1).cumsum(0) - (touched_lengths - 1)
+    extra = other[compact_prefix[inverse] + local]
+    # Restore the stable global order including exact source-index ties.
+    # The input of the stable sort must itself be in source order.
+    chosen = torch.cat((representatives, extra)).sort().values
+    return chosen[_stable_ranked_point_order(xyz[chosen], rank[chosen])]
 
 
 def _cpu_sort_selected_representatives(xyz, grid, rank, positions, lengths,
@@ -944,7 +1020,9 @@ def _cpu_select_sparse_over_capacity(xyz, grid, rank, capacity, grid_resolution,
     Keep complete selected-bank construction bounded to low density.
     For a skewed draw, a successful bounded near replay can avoid the
     full XYZ sort even when the selected population itself is large.
-    If that replay is ineligible or fails, use the original full path.
+    A small under-capacity deficit can use the same complete representative
+    admission and sort only the runs receiving random extras. If the
+    bounded path is ineligible or fails, use the original full path.
     """
     n = xyz.shape[0]
     if n < _CPU_SPARSE_OCCUPANCY_MIN_POINTS or capacity > n // 4:
@@ -954,8 +1032,13 @@ def _cpu_select_sparse_over_capacity(xyz, grid, rank, capacity, grid_resolution,
     offsets = _cpu_sorted_grid_offsets(grid, rank_order, rank)
     group_count = offsets.numel()
     if group_count < capacity:
-        # A random fill needs the original complete grid/XYZ ordering.
-        return None
+        if not _cpu_near_admission_eligible(n, group_count):
+            return None
+        occupied = rank[rank_order[offsets]]
+        lengths = torch.cat((offsets[1:], offsets.new_tensor([n]))) - offsets
+        del rank_order, offsets
+        return _cpu_under_capacity_near_fill(
+            xyz, grid, rank, occupied, lengths, capacity, grid_resolution, seed)
     if group_count == capacity:
         if (n < _CPU_SPARSE_SELECTED_SCAN_MIN_POINTS
                 or not _cpu_near_admission_eligible(n, capacity)):
@@ -1073,8 +1156,9 @@ def _cpu_select_over_capacity(xyz, grid, rank, capacity, grid_resolution, seed):
     including their stable source-order ties, then use the existing
     representative kernel. No point is removed from a selected grid.
 
-    Return None if full sorting is required or more economical, including
-    when there are too few occupied grids and a random fill is required. A
+    For a small under-capacity deficit, the exact complement ordinals can
+    instead identify complete drawn runs before sorting. Return None when
+    either bounded path is ineligible or rejects its candidate set. A
     discarded trial draw uses a local generator, so the caller's
     original sampling path and all external RNG states are unaffected.
     """
@@ -1089,8 +1173,14 @@ def _cpu_select_over_capacity(xyz, grid, rank, capacity, grid_resolution, seed):
     counts = np.bincount(rank_np)
     occupied = np.flatnonzero(counts)
     if len(occupied) < capacity:
-        # The fill population is defined by the complete stable order.
-        return None
+        if (n < _CPU_DENSE_SELECTED_SCAN_MIN_POINTS
+                or not _cpu_near_admission_eligible(n, len(occupied))):
+            return None
+        lengths = torch.from_numpy(counts[occupied])
+        del counts
+        return _cpu_under_capacity_near_fill(
+            xyz, grid, rank, torch.from_numpy(occupied), lengths,
+            capacity, grid_resolution, seed)
     if len(occupied) == capacity:
         if (n < _CPU_DENSE_SELECTED_SCAN_MIN_POINTS
                 or not _cpu_near_admission_eligible(n, capacity)):

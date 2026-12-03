@@ -2150,6 +2150,146 @@ class TestSampling(unittest.TestCase):
                 self.assertIsNone(data._cpu_distinct_near_candidates(
                     near_blocks, 140, budget - 1))
 
+    def test_cpu_under_capacity_near_fill_default_capacity(self):
+        # Small deficit at the actual input capacity. Compare exact source
+        # identities, not just sampled coordinate sets, against the prior
+        # full-sort branch for dense and wide sparse occupied grids.
+        cap, count, n, seed = 8192, 8000, 400000, 28701
+        for res in (32, 4096):
+            with self.subTest(res=res):
+                ids = torch.arange(count)
+                keys = (torch.stack((ids//1024-4, (ids//32)%32-16, ids%32-16), -1)
+                        if res == 32 else
+                        torch.stack(((ids//100-40)*17, (ids%100)*37-1850,
+                                     ids*43%4000-2000), -1))
+                g = torch.Generator().manual_seed(28702)
+                centers = (keys.float()+.5)*2/res
+                cloud = torch.cat((centers, centers[torch.randint(
+                    0, count, (n-count,), generator=g)] +
+                    (torch.rand((n-count, 3), generator=g)-.5)/res))
+                # Preserve duplicates in the fill population, including
+                # a competing pair at the same distance from its center.
+                cloud[count+1::11] = cloud[count::11][:len(cloud[count+1::11])]
+                heavy = count//2
+                rows = ((data._sampling_grid(cloud, res) == keys[heavy])
+                        .all(-1).nonzero().flatten())
+                shift = torch.tensor([.125, 0., 0.])/res
+                cloud[rows] = centers[heavy]+shift
+                cloud[rows[1::2]] = centers[heavy]-shift
+                cloud = cloud[torch.randperm(n, generator=g)]
+                before = torch.get_rng_state().clone()
+                with patch.object(data, "_cpu_under_capacity_near_fill",
+                                  return_value=None):
+                    expected = data.spatial_sample(cloud, cap, res, seed)
+                with patch.object(data, "_stable_point_order",
+                                  side_effect=AssertionError("whole-scan XYZ sort")), \
+                     patch.object(data, "_cpu_materialize_selected_blocks",
+                                  wraps=data._cpu_materialize_selected_blocks) as bank, \
+                     patch.object(torch, "randperm", wraps=torch.randperm) as draw:
+                    actual = data.spatial_sample(cloud, cap, res, seed)
+                bank.assert_called_once()
+                self.assertLessEqual(bank.call_args.args[1], n//4)
+                draw.assert_called_once()
+                self.assertEqual(draw.call_args.args[0], n-count)
+                self.assertTrue(torch.equal(actual.indices, expected.indices))
+                self.assertTrue(torch.equal(actual.points.view(torch.int32),
+                                            expected.points.view(torch.int32)))
+                self.assertTrue(torch.equal(actual.mask, expected.mask))
+                self.assertEqual(actual.indices.unique().numel(), cap)
+                self.assertTrue(torch.equal(before, torch.get_rng_state()))
+
+    def test_cpu_under_capacity_near_fill_exact_ordinals(self):
+        # A singleton run contributes zero complement ordinals; repeated
+        # draws from a grid and coincident identities must all
+        # agree with the independent stable-order reference. Invalid masked
+        # records and noncontiguous storage exercise source index mapping.
+        count, cap, res = 16, 19, 32
+        centers = (torch.arange(count).float()+.5)*2/res
+        cloud = torch.stack((centers, torch.full_like(centers, .03125),
+                             torch.full_like(centers, .03125)), -1)
+        bank = [cloud]
+        for j in range(1, count):
+            offsets = torch.tensor([-.015625, -.0078125, 0., .0078125, .015625])
+            x = cloud[j].repeat(20, 1)
+            x[:, 0] += offsets.repeat(4)
+            bank.append(x)
+        cloud = torch.cat(bank)
+        cloud = cloud[torch.randperm(len(cloud), generator=
+                      torch.Generator().manual_seed(28703))]
+        cloud = torch.cat((cloud[:7], torch.full((1, 3), float("nan")),
+                           cloud[7:])).T.contiguous().T
+        mask = torch.ones(len(cloud), dtype=torch.bool)
+        mask[7] = False
+        valid = mask.nonzero().flatten()
+        before = torch.get_rng_state().clone()
+        with patch.object(data, "_CPU_GRID_RANK_MIN_POINTS", 1), \
+             patch.object(data, "_CPU_DENSE_SELECTED_SCAN_MIN_POINTS", 1), \
+             patch.object(data, "_CPU_SELECTED_NEAR_MIN_POINTS", 1), \
+             patch.object(data, "_CPU_SELECTED_NEAR_BLOCK_POINTS", 13), \
+             patch.object(data, "_CPU_PACKED_ORDER_MIN_POINTS", 1):
+            for seed in range(28704, 28714):
+                expected = valid[self.reference(cloud[valid].numpy(), cap, res, seed)]
+                with patch.object(data, "_stable_point_order",
+                                  side_effect=AssertionError("whole-scan XYZ sort")):
+                    actual = data.spatial_sample(cloud, cap, res, seed, mask)
+                self.assertTrue(torch.equal(actual.indices, expected))
+                self.assertTrue(torch.equal(actual.points.view(torch.int32),
+                                            cloud[expected].view(torch.int32)))
+                self.assertTrue(actual.mask.all())
+        self.assertTrue(torch.equal(before, torch.get_rng_state()))
+
+    def test_cpu_under_capacity_near_fill_fallback(self):
+        # A large deficit, a skewed touched-run bound, or rejected near
+        # admission must preserve the old full-sort and one local draw.
+        res, count, seed = 32, 16, 28714
+        centers = (torch.arange(count).float()+.5)*2/res
+        centers = torch.stack((centers, torch.full_like(centers, .03125),
+                               torch.full_like(centers, .03125)), -1)
+        normal = centers.repeat(32, 1)
+        skew = torch.cat((normal, centers[:1].repeat(1000, 1)))
+        before = torch.get_rng_state().clone()
+        with patch.object(data, "_CPU_GRID_RANK_MIN_POINTS", 1), \
+             patch.object(data, "_CPU_DENSE_SELECTED_SCAN_MIN_POINTS", 1), \
+             patch.object(data, "_CPU_SELECTED_NEAR_MIN_POINTS", 1):
+            for cloud, cap, reject, near_calls in (
+                    (normal, 21, False, 0), (skew, 17, False, 0),
+                    (normal, 17, True, 1)):
+                with self.subTest(cap=cap, reject=reject):
+                    expected = self.reference(cloud.numpy(), cap, res, seed)
+                    with patch.object(data, "_cpu_all_occupied_representatives",
+                                      return_value=None) as near, \
+                         patch.object(data, "_stable_point_order",
+                                      wraps=data._stable_point_order) as full, \
+                         patch.object(torch, "randperm", wraps=torch.randperm) as draw:
+                        actual = data.spatial_sample(cloud, cap, res, seed)
+                    self.assertEqual(near.call_count, near_calls)
+                    full.assert_called_once()
+                    draw.assert_called_once()
+                    self.assertEqual(draw.call_args.args[0], len(cloud)-count)
+                    self.assertTrue(torch.equal(actual.indices, torch.as_tensor(expected)))
+                    self.assertTrue(torch.equal(actual.points.view(torch.int32),
+                                                cloud[actual.indices].view(torch.int32)))
+
+            # Exercise real candidate-budget rejection, not only the
+            # injected failure above: 48 different equidistant XYZ rows
+            # in each occupied grid cannot fit the quarter-scan budget.
+            from itertools import permutations, product
+            shifts = torch.tensor([[a*s, b*t, c*u]
+                                   for a,b,c in permutations((1,2,3))
+                                   for s,t,u in product((-1,1), repeat=3)],
+                                  dtype=torch.float32)/(8*res)
+            crowded = (centers[:, None, :] + shifts).reshape(-1, 3)
+            expected = self.reference(crowded.numpy(), 17, res, seed)
+            with patch.object(data, "_cpu_all_occupied_representatives",
+                              wraps=data._cpu_all_occupied_representatives) as near, \
+                 patch.object(data, "_stable_point_order",
+                              wraps=data._stable_point_order) as full:
+                actual = data.spatial_sample(crowded, 17, res, seed)
+            near.assert_called_once()
+            full.assert_called_once()
+            self.assertTrue(torch.equal(actual.indices, torch.as_tensor(expected)))
+        self.assertTrue(torch.equal(before, torch.get_rng_state()))
+
     def test_cpu_exact_capacity_near_replay_default_capacity(self):
         # No grid draw and no fill: every occupied grid contributes one
         # representative. Both dense and wide sparse discovery must avoid
