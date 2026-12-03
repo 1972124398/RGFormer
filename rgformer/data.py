@@ -298,6 +298,9 @@ def _cpu_grid_run_representatives(xyz, grid, order, starts, lengths, grid_resolu
 # Keep small inputs and all CUDA anchor sets on the original stable sorts.
 # The CPU fast path is useful for large raw scans, not for tiny token sets.
 _CPU_GRID_RANK_MIN_POINTS = 8192
+# Bound rank arithmetic scratch for raw scans, not the rank key range.
+_CPU_GRID_RANK_BUILD_MIN_POINTS = 262144
+_CPU_GRID_RANK_BUILD_BLOCK_POINTS = 65536
 _INT64_MAX = (1 << 63) - 1
 
 
@@ -307,6 +310,9 @@ def _cpu_grid_rank(grid):
     This is a mixed-radix order encoding, never a hash. If the observed
     coordinate box cannot be encoded without overflow, do not attempt
     packing: the caller retains the original three stable grid sorts.
+    Large CPU grids keep the final rank bank and reuse one block-sized
+    coordinate-difference workspace instead of a second N-word bank.
+    All blocks use the same global lower bounds and radices.
     """
     lower = grid.amin(dim=0)
     upper = grid.amax(dim=0)
@@ -318,9 +324,26 @@ def _cpu_grid_rank(grid):
         return None
     # Each coordinate difference is nonnegative and fits int64. Both
     # radices also fit as scalar operands; every partial rank is bounded.
-    rank = grid[:, 0] - lower[0]
-    rank.mul_(spans[1]).add_(grid[:, 1] - lower[1])
-    rank.mul_(spans[2]).add_(grid[:, 2] - lower[2])
+    n = grid.shape[0]
+    if n < _CPU_GRID_RANK_BUILD_MIN_POINTS:
+        rank = grid[:, 0] - lower[0]
+        rank.mul_(spans[1]).add_(grid[:, 1] - lower[1])
+        rank.mul_(spans[2]).add_(grid[:, 2] - lower[2])
+        return rank
+
+    block = _CPU_GRID_RANK_BUILD_BLOCK_POINTS
+    rank = grid.new_empty(n)
+    scratch = grid.new_empty(min(n, block))
+    for lo in range(0, n, block):
+        hi = min(lo + block, n)
+        rows = grid[lo:hi]
+        out = rank[lo:hi]
+        delta = scratch[:hi-lo]
+        torch.sub(rows[:, 0], lower[0], out=out)
+        torch.sub(rows[:, 1], lower[1], out=delta)
+        out.mul_(spans[1]).add_(delta)
+        torch.sub(rows[:, 2], lower[2], out=delta)
+        out.mul_(spans[2]).add_(delta)
     return rank
 
 

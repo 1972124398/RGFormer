@@ -1,3 +1,23 @@
+RGFormer v4.1.288 / EC-288 施工交付证据
+输入 Git：3c7db07e837ff572aba84701ee5506fa5882c3c9
+输入 ZIP SHA256：9bb77a233d01c29b02b670a299211dd468074923469a3e7b151435bde81e2715
+输出版本：v4.1.288 / EC-288；下一次有效生产修复 EC-289。
+
+**本轮生产优化：大规模 CPU 空间均衡采样的有界整数 rank 构建。** 依据 DESIGN §2.3、§8.2，接续 EC-108、EC-272 与 EC-287。旧 `_cpu_grid_rank` 在全局整数包围盒校验后，除最终 N 个 int64 rank 外，逐轴运算还会产生 N 个 int64 坐标差临时数组。EC-288 对至少262144条记录保留原全局上下界及 Python 整数跨度/乘积防溢出判断，预分配连续 rank 输出，按65536条记录分块使用一个可复用 int64 差值工作区，通过 `torch.sub(..., out=...)` 直接写入输出或差值块，原混合基数整数计算就地完成；末块使用真实长度，不复制网格、不逐块重定基准。小输入保留原向量化路径；不可编码盒继续原稳定字典序回退。原 rank 全范围、重复记录稳定次序、密集/稀疏占用、近候选、精确补点、源索引、局部 RNG、mask/padding、CUDA、正式结构/默认容量/配置/训练公式/数据及权重契约/依赖不变。
+
+**实测：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5，无 CUDA，OMP/MKL/OpenBLAS=2。从输入 Git 提取真实旧函数，与新函数同进程交替运行4000017条、默认分辨率32的人工 int64 网格（一次预热、三次计时），全量 rank SHA256 均为 `dab51cf89f15f7e4f108962f6a0344cd2f9d162ad9e5c95c0cbb02588b31c255`；旧/新 rank 构建中位时间0.06122s/0.04809s。显式 rank 与单轴差值同时存活的逻辑字节数由64000272降至32524424（约减少49.2%，不含原网格、归约内核及分配器，非进程峰值 RSS 实测）。新增2项功能测试覆盖不同块极值、非连续视图与存储偏移、末块、重复键、int64 两端、最大合法 rank、宽基数和溢出回退，以及实际默认容量的密集/宽稀疏采样逐字节、mask/源索引及全局 RNG 对照。完整 `python -m unittest -q tests.foundation_data.TestSampling` 实际执行59项，7.144s，全部通过，0失败/错误/跳过，退出0。宿主无关 spreadsheet runtime warmup 警告不影响测试退出0。
+
+**剩余边界：** 本轮自主选择262144条启用门槛及65536条块长，均是内部优化常量，不限制有效点数或网格范围。最终 N×8 rank 和 N×3 int64 网格仍存在；只将显式坐标差工作区从 N×8 限制为至多512KiB，不宣称整个采样器固定内存或真实供数普遍加速。人工短时计时不代表真实数据库吞吐。目标 Windows/Python3.11/PyTorch/NumPy、不同 CPU 线程/布局及真实扫描分布、峰值 RSS、多 worker 冷热缓存和端到端供数、P5 待统一验证。本轮未重跑完整 `tests.foundation_data`、`test_core`、真实整网 CLI/训练、CUDA/BF16、TensorBoard、第三方 PLY 或真实数据库学习；EC-01 至 EC-287 全部有效待验保留。
+
+最终专项：
+- `tests.foundation_data.TestSampling.test_cpu_bounded_rank_build_global_box_and_int64_endpoints`
+- `tests.foundation_data.TestSampling.test_cpu_bounded_rank_build_sampling_default_capacity`
+- `python -m unittest -q tests.foundation_data.TestSampling`
+
+保留完整工程、原可达 Git 历史、正式规范/配置、样例及所有历史待验；本地追加一个 EC-288 提交，不远程推送。
+
+================ EC-287 及更早历史交付记录（原文保留） ================
+
 RGFormer v4.1.287 / EC-287 施工交付证据
 输入 Git：00e39e6ae71cf8d5b6c171fb4908490805b10449
 输入 ZIP SHA256：b9634a719a4d992f4513be5cc16156eb09afb3556965be29d599b69fa6d0071a

@@ -648,6 +648,83 @@ class TestSampling(unittest.TestCase):
                 with patch.object(data,"_CPU_GRID_RANK_MIN_POINTS",1):
                     self.assertEqual(data._stable_point_order(xyz,grid).tolist(),expected)
 
+    def test_cpu_bounded_rank_build_global_box_and_int64_endpoints(self):
+        # Force short blocks so the extrema reside in different blocks,
+        # a duplicate crosses a boundary, and the final block is partial.
+        # Compute the reference in Python integers, including the maximal
+        # signed rank and radices close to the signed integer limit.
+        lo, hi = -(1 << 63), (1 << 63) - 1
+        cases = [
+            ([[-11, 7, -3], [-10, 5, 2], [-11, 7, -3],
+              [-9, 6, 1], [-11, 7, -3], [-8, 9, 4], [-10, 5, 2]], True),
+            ([[lo, lo, lo], [lo+1, lo+2, lo+3], [lo, lo, lo],
+              [lo+3, lo+2, lo+1], [lo+1, lo+2, lo+3]], True),
+            ([[hi-4, hi-3, hi-2], [hi, hi, hi], [hi-1, hi-1, hi-1],
+              [hi-4, hi-3, hi-2], [hi-2, hi-1, hi]], True),
+            ([[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 0],
+              [(1 << 21)-1]*3], True),
+            ([[0, lo, 0], [0, lo+1, 0], [0, -2, 0],
+              [0, lo, 0], [0, -3, 0]], True),
+            ([[0, 0, 0], [0, 1, 1], [0, 0, 0], [hi, 0, 0]], False),
+            ([[lo, 0, 0], [lo+1, 1, 0], [lo, 0, 0], [hi, 0, 0]], False),
+            ([[0, 0, 0], [1 << 21, 1 << 21, 1 << 21],
+              [0, 1, 0], [0, 0, 0]], False),
+        ]
+        with patch.object(data, "_CPU_GRID_RANK_BUILD_MIN_POINTS", 1), \
+             patch.object(data, "_CPU_GRID_RANK_BUILD_BLOCK_POINTS", 2):
+            for rows, fits in cases:
+                with self.subTest(rows=rows):
+                    # Column-major view with a nonzero storage offset.
+                    base = torch.empty((3, len(rows)+2), dtype=torch.int64)
+                    grid = base[:, 1:-1].T
+                    grid.copy_(torch.tensor(rows, dtype=torch.int64))
+                    before = grid.clone()
+                    rank = data._cpu_grid_rank(grid)
+                    self.assertTrue(torch.equal(before, grid))
+                    if not fits:
+                        self.assertIsNone(rank)
+                        continue
+                    lower = [min(row[j] for row in rows) for j in range(3)]
+                    spans = [max(row[j] for row in rows)-lower[j]+1
+                             for j in range(3)]
+                    expected = [((r[0]-lower[0])*spans[1]+r[1]-lower[1])
+                                *spans[2]+r[2]-lower[2] for r in rows]
+                    self.assertEqual(rank.tolist(), expected)
+                    self.assertTrue(rank.is_contiguous())
+                    self.assertEqual(rank.dtype, torch.int64)
+                    self.assertEqual(torch.argsort(rank, stable=True).tolist(),
+                                     sorted(range(len(rows)), key=lambda i: rows[i]))
+
+    def test_cpu_bounded_rank_build_sampling_default_capacity(self):
+        # Actual block size and default capacity; a partial final block,
+        # duplicate source records, both zero signs and a masked NaN.
+        # Compare both dense and sparse discovery with the old rank builder.
+        n, cap, seed = 327691, 8192, 28801
+        generator = torch.Generator().manual_seed(28802)
+        cloud = torch.rand((n, 3), generator=generator)*2-1
+        cloud[0] = torch.tensor([0., -0., 0.])
+        cloud[65536] = cloud[0]
+        cloud[-1] = torch.tensor([-0., 0., 0.])
+        cloud[17] = float("nan")
+        mask = torch.ones(n, dtype=torch.bool)
+        mask[17] = False
+        cloud = cloud.T.contiguous().T
+        rng = torch.get_rng_state().clone()
+        for res in (32, 4096):
+            with self.subTest(res=res):
+                grid = data._sampling_grid(cloud[mask], res)
+                with patch.object(data, "_CPU_GRID_RANK_BUILD_MIN_POINTS", n+1):
+                    expected_rank = data._cpu_grid_rank(grid)
+                    expected = data.spatial_sample(cloud, cap, res, seed, mask)
+                rank = data._cpu_grid_rank(grid)
+                actual = data.spatial_sample(cloud, cap, res, seed, mask)
+                self.assertTrue(torch.equal(rank, expected_rank))
+                self.assertTrue(torch.equal(actual.indices, expected.indices))
+                self.assertTrue(torch.equal(actual.points.view(torch.int32),
+                                            expected.points.view(torch.int32)))
+                self.assertTrue(torch.equal(actual.mask, expected.mask))
+                self.assertTrue(torch.equal(rng, torch.get_rng_state()))
+
     def test_cpu_rank_sampler_preserves_source_indices_and_rng(self):
         g = torch.Generator().manual_seed(10805)
         # Different occupied-grid counts, actual repeated points, signed
