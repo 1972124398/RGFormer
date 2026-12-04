@@ -1433,6 +1433,119 @@ _MATERIAL_CACHE_BYTES = 1024 * 1024
 _MATERIAL_CACHE_BLOCKS = 64
 
 
+
+# Internal work-selection policy only: tiles never change the sampling
+# grid, the plate order, or the number of integral samples.
+_MATERIAL_TILE_POINTS = 64
+_MATERIAL_TILE_MIN_PAIRS = 16384
+
+
+def _material_tile_candidates(points, center_local, relative, half,
+                              center_tail, relative_tail):
+    """Keep every box that could contain any of these source-local points.
+
+    Work in the *actual* three-dimensional target frames. Outward bounds
+    enclose both the ordinary projection and its compensated coefficients
+    and translation. All three associations of the length-three sum are
+    included; a potentially nonfinite intermediate is never screened out
+    even if a different coordinate would prove separation.
+    """
+    lo, hi = points.min(axis=0), points.max(axis=0)
+    with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+        a = lo[None, :, None] * relative
+        b = hi[None, :, None] * relative
+        low = np.nextafter(np.minimum(a, b), -np.inf)
+        high = np.nextafter(np.maximum(a, b), np.inf)
+        if relative_tail is not None:
+            a = lo[None, :, None] * relative_tail
+            b = hi[None, :, None] * relative_tail
+            low = np.where(relative_tail != 0., np.nextafter(
+                low + np.minimum(np.nextafter(np.minimum(a, b), -np.inf), 0.),
+                -np.inf), low)
+            high = np.where(relative_tail != 0., np.nextafter(
+                high + np.maximum(np.nextafter(np.maximum(a, b), np.inf), 0.),
+                np.inf), high)
+        certain = np.isfinite(low).all(axis=(1, 2)) & np.isfinite(high).all(axis=(1, 2))
+        lower = np.full_like(center_local, np.inf)
+        upper = np.full_like(center_local, -np.inf)
+        for i, j, k in ((0, 1, 2), (0, 2, 1), (1, 2, 0)):
+            partial_low = np.nextafter(low[:, i] + low[:, j], -np.inf)
+            partial_high = np.nextafter(high[:, i] + high[:, j], np.inf)
+            certain &= (np.isfinite(partial_low).all(axis=1)
+                        & np.isfinite(partial_high).all(axis=1))
+            sum_low = np.nextafter(partial_low + low[:, k], -np.inf)
+            sum_high = np.nextafter(partial_high + high[:, k], np.inf)
+            certain &= (np.isfinite(sum_low).all(axis=1)
+                        & np.isfinite(sum_high).all(axis=1))
+            np.minimum(lower, sum_low, out=lower)
+            np.maximum(upper, sum_high, out=upper)
+        lower = np.nextafter(lower + center_local, -np.inf)
+        upper = np.nextafter(upper + center_local, np.inf)
+        if center_tail is not None:
+            lower = np.where(center_tail < 0.,
+                             np.nextafter(lower + center_tail, -np.inf), lower)
+            upper = np.where(center_tail > 0.,
+                             np.nextafter(upper + center_tail, np.inf), upper)
+        certain &= np.isfinite(lower).all(axis=1) & np.isfinite(upper).all(axis=1)
+        # Contact is inclusive. In particular, never prune a box whose
+        # boundary merely coincides with an outward interval endpoint.
+        separated = ((lower > half) | (upper < -half)).any(axis=1)
+    return ~(certain & separated)
+
+
+def _material_block_hits(local, block, cancelled):
+    """Exact hit mask in original point order for one reached target slice."""
+    center, relative, half, center_tail, relative_tail = block
+
+    def dense(points, candidate=None):
+        if candidate is None:
+            c, r, h, ct, rt = block
+        else:
+            c, r, h, ct, rt = (a[candidate] for a in block)
+        residual = _local_box_residual(points, c, r, h, ct, rt)
+        return (residual <= 0.).all(axis=-1).any(axis=1)
+
+    # Small blocks and similarly sized overlapping boards benefit from
+    # the original dense vectorized path. This is a work heuristic only.
+    if (len(local) <= _MATERIAL_TILE_POINTS or len(half) < 16
+            or len(local) * len(half) < _MATERIAL_TILE_MIN_PAIRS):
+        return dense(local)
+    with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+        span = local.max(axis=0) - local.min(axis=0)
+        useful = (np.isfinite(span).all() and
+                  np.count_nonzero(half.max(axis=1) < span.max() * .125)
+                  >= len(half) // 2)
+    if not useful:
+        return dense(local)
+
+    # A median split on the widest source-local axis keeps random samples
+    # spatially coherent in all three axes, including the plate thickness.
+    # Tiles retain indices into the input; membership never changes the
+    # caller's sample order or skips a target merely because another hits.
+    hit = np.zeros(len(local), dtype=bool)
+    pending = [np.arange(len(local), dtype=np.intp)]
+    # Zero tails need not enter interval arithmetic. Still pass the
+    # original stored arrays to the exact narrow phase.
+    ct = center_tail if np.any(center_tail) else None
+    rt = relative_tail if np.any(relative_tail) else None
+    while pending:
+        _check_cancelled(cancelled)
+        ids = pending.pop()
+        points = local[ids]
+        if len(ids) > _MATERIAL_TILE_POINTS:
+            spread = points.max(axis=0) - points.min(axis=0)
+            axis = int(np.argmax(spread))
+            order = ids[np.argsort(points[:, axis], kind="stable")]
+            mid = len(order) // 2
+            pending.append(order[mid:])
+            pending.append(order[:mid])
+            continue
+        keep = _material_tile_candidates(points, center, relative, half, ct, rt)
+        if keep.any():
+            hit[ids] = dense(points, None if keep.all() else keep)
+    return hit
+
+
 class _MaterialMembership:
     """Lazy, bounded per-source cache for the ordered first-cover integral.
 
@@ -1493,18 +1606,14 @@ class _MaterialMembership:
             block = self._get_block(first, end)
             if block is None:
                 continue
-            center_local, relative, half, center_tail, relative_tail = block
-            residual = _local_box_residual(remaining, center_local, relative, half,
-                                           center_tail, relative_tail)
-            hit = (residual <= 0.).all(axis=-1).any(axis=1)
+            hit = _material_block_hits(remaining, block, self.cancelled)
             # Preserve EC-32 point short-circuit: solved points never
             # enter later blocks, and disjoint blocks need no point copy.
             if hit.any():
                 remaining = remaining[~hit]
             # Unadmitted transforms and pair workspaces must not survive
             # into preparation of the next target range.
-            del block, center_local, relative, half, center_tail, relative_tail
-            del residual, hit
+            del block, hit
         return remaining
 
 

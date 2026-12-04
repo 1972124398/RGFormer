@@ -1,6 +1,6 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.323 / EC-323。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.324 / EC-324。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
@@ -3060,5 +3060,22 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu（CUDA 不可用），Geometry EMA �
 - `tests.geometry_metrics.TestVolumeMetrics.test_material_cache_bounds_physical_blocks_and_reuses_empty_ranges`
 - `tests.geometry_metrics.TestVolumeMetrics.test_material_cache_exact_range_keys_and_lazy_errors`
 - `tests.geometry_metrics.TestVolumeMetrics.test_material_cache_integral_preserves_order_rng_and_source_lifetime`
+- `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`
+- `python -m unittest -v test_core`（统一待验）
+
+## EC-324 · 材料 IoU 首覆盖积分的三维局部点组保守剪枝
+
+**实测与验证状态：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5。新增3项实际专项全部通过（0.518s）；直接相关 `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation` 共95项，94通过、1项设备条件 CUDA BF16 跳过、0失败/错误，11.802s，退出码0。原 EC-323 与新生产成员搜索器在固定 PCG64(324) 合成源局部1024点、128个散布于源盒内部的同向小目标（源半尺寸5、目标半尺寸0.2）上的真实精确点板计算量131,072→9,472（下降92.77%），窄相位调用1→16，未覆盖1020点及其原序 FP64 字节 SHA256 完全相同 `b3e5695b49001abe38b829476fa37474772f3ea684e224432487d8cd0cc82873`，单次带调用计数的墙钟0.016223→0.007297s。该测量仅覆盖单源一次成员查询（含真实变换），非完整 IoU/进程 RSS/真实数据/训练速度，不宣称普遍提速。非项目 spreadsheet runtime 启动预热告警未影响实际测试退出。
+
+**剩余边界：** 64点、至少16个目标、至少16,384点板对及较小目标尺寸占比判据均为内部工作选择策略，不是模型板数或积分点上限。点组排序和索引、保守区间工作区、候选压缩、原源/目标变换及缓存另计；密集或低选择性几何可能保留大部分候选并增加排序和筛选成本，小块/非适用范围使用原 dense 路径；最坏复杂度不变。不承诺固定总内存、实际 RSS 降低或任意数据提速。目标 Windows/Python3.11/PyTorch2.10.0 cu128、CUDA BF16、真实长模型/数据库、材料 IoU 实际 RSS/耗时、完整 test_core、TensorBoard/第三方 PLY 与 P5 集中待验；保留 EC-01 至 EC-323 全部有效待验。
+
+- 在目标 Windows/NumPy 统一验证实际启用材料 IoU 的大源板/小目标、薄板、混合旋转、公共平移、重复板、贴边、稠密重叠、极端尺度与范围错误、末尾点块及自定义点/板分块；核对原随机积分顺序、首覆盖、取消、共享评价与主中面指标。
+- 使用真实长模型分别测量分组适用与 dense 回退的实际端到端积分耗时、RSS、筛选选择性及取消响应；合成对数不替代实测。全部历史有效待验继续保留。
+
+### 专项入口
+
+- `tests.geometry_metrics.TestVolumeMetrics.test_material_point_tiles_reduce_pairs_without_changing_membership`
+- `tests.geometry_metrics.TestVolumeMetrics.test_material_point_tiles_keep_tails_contact_and_uncertain_ranges`
+- `tests.geometry_metrics.TestVolumeMetrics.test_material_point_tiles_integral_keeps_first_cover_and_rng`
 - `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`
 - `python -m unittest -v test_core`（统一待验）

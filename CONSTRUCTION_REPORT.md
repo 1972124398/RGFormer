@@ -1,3 +1,33 @@
+# RGFormer 施工证据 · v4.1.324 / EC-324
+
+## EC-324：材料 IoU 首覆盖积分的三维局部点组保守剪枝
+
+当前基线：v4.1.324 / EC-324；输入 v4.1.323 / `c03e158163a06c5f64b75bce38aaa1e0a17d6263`（ZIP SHA256 `840ae5817b67182554a1b0bc5acb7c7e101ed3e4d28cdd6b2925e83580d4fb7e`）；下一次有效生产修复为 EC-325。
+
+**本轮生产优化：材料 IoU 首覆盖积分的三维局部点组保守剪枝。** 依据 DESIGN §7.2–7.3，原材料成员搜索器完成源盒粗筛后，仍对当前全部剩余点和所有保留目标构造完整 FP64 点板残差。EC-324 对大源局部点块与较多小目标候选按最大跨度轴稳定中位数二分，形成最多64点的空间连贯工作组；按目标实际局部三轴投影、中心与相对旋转补偿尾项向外舍入保守包围，只有所有相关算术范围确定且某轴严格分离才排除目标。三项投影的三种加法结合及中间范围全部纳入判断，范围不确定的目标仍调用原精确窄相位。保留点的原输入索引、同一目标切片内完整命中归约、原切片访问顺序及跨切片已覆盖点短路；小块及大面积重叠候选保持原 dense 运算。原 EC-323 缓存、PCG64 每板抽样、首覆盖、边界包含、补偿、取消、失败计分、体积权重、主中面指标和 best 规则不变；不改变正式设计、配置、网络及公开接口。
+
+**实测与验证状态：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5。新增3项实际专项全部通过（0.518s）；直接相关 `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation` 共95项，94通过、1项设备条件 CUDA BF16 跳过、0失败/错误，11.802s，退出码0。原 EC-323 与新生产成员搜索器在固定 PCG64(324) 合成源局部1024点、128个散布于源盒内部的同向小目标（源半尺寸5、目标半尺寸0.2）上的真实精确点板计算量131,072→9,472（下降92.77%），窄相位调用1→16，未覆盖1020点及其原序 FP64 字节 SHA256 完全相同 `b3e5695b49001abe38b829476fa37474772f3ea684e224432487d8cd0cc82873`，单次带调用计数的墙钟0.016223→0.007297s。该测量仅覆盖单源一次成员查询（含真实变换），非完整 IoU/进程 RSS/真实数据/训练速度，不宣称普遍提速。非项目 spreadsheet runtime 启动预热告警未影响实际测试退出。
+
+**剩余边界：** 64点、至少16个目标、至少16,384点板对及较小目标尺寸占比判据均为内部工作选择策略，不是模型板数或积分点上限。点组排序和索引、保守区间工作区、候选压缩、原源/目标变换及缓存另计；密集或低选择性几何可能保留大部分候选并增加排序和筛选成本，小块/非适用范围使用原 dense 路径；最坏复杂度不变。不承诺固定总内存、实际 RSS 降低或任意数据提速。目标 Windows/Python3.11/PyTorch2.10.0 cu128、CUDA BF16、真实长模型/数据库、材料 IoU 实际 RSS/耗时、完整 test_core、TensorBoard/第三方 PLY 与 P5 集中待验；保留 EC-01 至 EC-323 全部有效待验。
+
+### 施工依据与生产实现
+
+- `rgformer/metrics.py` 新增 `_material_tile_candidates` 和 `_material_block_hits`。基于已完成的原真实 `_material_block`，仅在较大点板规模且目标相对源点跨度较小时启用局部三维分组。按最宽轴稳定排序并递归等分（显式待处理栈），末尾组保留实际点数，布尔命中结果按原索引回写。
+- 对每个目标框的三个局部坐标建立向外舍入的上下界；分别包围存储相对旋转高字、可选低字及中心位移高低字，涵盖三项乘积和三种二项合并顺序。非有限乘积范围、中间合并范围或最终区间均不能作为排除依据。严格分离才剪枝；实际成员判定仍由原 `_local_box_residual`（含面接触与抵消补偿）完成。每个点组仍验证所有未被保守排除的目标，即使其他目标已经命中；不改变外层首覆盖顺序或提前访问未到达块。
+- `_MaterialMembership.uncovered` 仅替换已到达非空变换块的点板命中计算，原精确缓存键、缓存预算、块间取消、残差生命周期和随机积分调用顺序保持。新点组处理期间增加协作取消轮询。
+- 新增三项直接功能测试：默认大点块、128目标含旋转/重复/接触及乱序采样，原密集命中与新点组结果一致、实际精确对数减少、原 dense 回退；中心/相对旋转补偿低字、真接触、真实局部范围溢出不能被其他轴的分离掩盖、组内取消；正式共享评价入口的1025点跨块固定 RNG、原 dense 对照、强制小点组及不同点块下独立标量首覆盖真值、重复和反序。全部旧测试保留。
+- 真实基线测量在修改前运行上传包原 `_MaterialMembership`，最终源码重新执行相同输入和同一计数方式，精确未覆盖点字节一致。正式默认 `volume_iou: false` 不变；本优化仅在实际启用材料 IoU 且启用工作组策略时发生，不改变中面主指标或学习数学。
+
+### 专项入口
+
+- `tests.geometry_metrics.TestVolumeMetrics.test_material_point_tiles_reduce_pairs_without_changing_membership`
+- `tests.geometry_metrics.TestVolumeMetrics.test_material_point_tiles_keep_tails_contact_and_uncertain_ranges`
+- `tests.geometry_metrics.TestVolumeMetrics.test_material_point_tiles_integral_keeps_first_cover_and_rng`
+- `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`
+- `python -m unittest -v test_core`（统一待验）
+
+---
+
 # RGFormer 施工证据 · v4.1.323 / EC-323
 
 ## EC-323：材料 IoU 首覆盖积分的有界候选缓存与源板工作区释放

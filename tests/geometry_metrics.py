@@ -2058,6 +2058,150 @@ class TestSurfaceMetrics(unittest.TestCase):
 
 class TestVolumeMetrics(unittest.TestCase):
 
+
+    def test_material_point_tiles_reduce_pairs_without_changing_membership(self):
+        from rgformer import metrics
+        rng = np.random.Generator(np.random.PCG64(324))
+        n = 128
+        centers = np.vstack((np.zeros((1, 3)), rng.uniform(-4., 4., (n, 3))))
+        frames = np.broadcast_to(np.eye(3), (n + 1, 3, 3)).copy()
+        for j in range(2, n + 1, 7):
+            frames[j] = rotation(.31, -.2)
+        # Include an exactly representable face contact and repeated box.
+        centers[1] = [1., 1., 1.]
+        centers[2], frames[2] = centers[1], frames[1]
+        half = np.vstack(([5., 5., 5.], np.full((n, 3), .25)))
+        points = rng.uniform(-5., 5., (1024, 3))
+        points[:4] = [[1.25, 1., 1.], [1., 1., 1.],
+                      [1., 1., 1.], [-4.9, -4.9, -4.9]]
+        points = points[rng.permutation(len(points))]
+        member = metrics._MaterialMembership(centers, frames, half, 0, n, None)
+        block = metrics._material_block(centers[0], frames[0], half[0],
+                                        centers[1:], frames[1:], half[1:])
+        residual = metrics._local_box_residual(points, *block)
+        hit = (residual <= 0.).all(axis=-1).any(axis=1)
+        self.assertTrue(hit.any())
+        self.assertTrue((~hit).any())
+        original = metrics._local_box_residual
+        shapes = []
+
+        def observe(local, center, *args):
+            shapes.append((len(local), len(center)))
+            return original(local, center, *args)
+
+        with patch.object(metrics, "_local_box_residual", new=observe):
+            actual = member.uncovered(points, 1, len(centers))
+        np.testing.assert_array_equal(actual, points[~hit])
+        self.assertGreater(len(shapes), 1)
+        self.assertLessEqual(max(p for p, _ in shapes), metrics._MATERIAL_TILE_POINTS)
+        self.assertLess(sum(p*b for p, b in shapes), len(points)*len(block[2]) // 3)
+        # A broad, overlapping target block takes the original dense path.
+        broad = (block[0], block[1], np.full_like(block[2], 20.), *block[3:])
+        shapes.clear()
+        with patch.object(metrics, "_local_box_residual", new=observe):
+            got = metrics._material_block_hits(points, broad, None)
+        np.testing.assert_array_equal(got, np.ones(len(points), dtype=bool))
+        self.assertEqual(shapes, [(len(points), len(block[2]))])
+
+    def test_material_point_tiles_keep_tails_contact_and_uncertain_ranges(self):
+        from rgformer import metrics
+        # A point at a rounded face can be inside, in contact, or outside
+        # because of the stored coefficient/translation low words.
+        tiny = 2.**-58
+        points = np.array([[1., 0., 0.], [1., tiny, -tiny], [1., 0., 0.]])
+        center = np.zeros((5, 3))
+        relative = np.repeat(np.eye(3)[None], 5, axis=0)
+        half = np.ones((5, 3))
+        ct = np.zeros_like(center)
+        rt = np.zeros_like(relative)
+        ct[0, 0] = -tiny
+        ct[1, 0] = tiny
+        rt[2, 0, 0] = -tiny
+        rt[3, 0, 0] = tiny
+        center[4, 1] = 4.
+        keep = metrics._material_tile_candidates(points, center, relative, half, ct, rt)
+        self.assertTrue(keep[:4].all())
+        self.assertFalse(keep[4])
+        residual = metrics._local_box_residual(points, center, relative, half, ct, rt)
+        membership = (residual <= 0.).all(axis=-1)
+        np.testing.assert_array_equal(membership, np.broadcast_to(
+            [True, False, True, False, False], membership.shape))
+        self.assertFalse(membership[:, ~keep].any())
+
+        # A real reached source/target block has an uncertain local
+        # coordinate range. Although y separates these points, the
+        # baseline narrow phase raises on the x projection plus center.
+        n = 32
+        centers = np.zeros((n + 1, 3))
+        centers[1] = [-1.3e308, 1., 0.]
+        frames = np.repeat(np.eye(3)[None], n + 1, axis=0)
+        half = np.full((n + 1, 3), .1)
+        half[0] = [8.e307, 5., 5.]
+        half[1, 0] = 8.e307
+        local = np.column_stack((np.linspace(-8.e307, 8.e307, 1024),
+                                 np.full(1024, -1.), np.zeros(1024)))
+        member = metrics._MaterialMembership(centers, frames, half, 0, n, None)
+        with np.errstate(over="raise", invalid="raise", under="ignore"):
+            block = metrics._material_block(centers[0], frames[0], half[0],
+                                            centers[1:], frames[1:], half[1:])
+            self.assertEqual(len(block[2]), n)
+            keep = metrics._material_tile_candidates(local[-64:], *block)
+            self.assertTrue(keep[0])
+            with self.assertRaises((FloatingPointError, GeometryEvaluationError)):
+                metrics._local_box_residual(local, *block)
+            with self.assertRaises((FloatingPointError, GeometryEvaluationError)):
+                member.uncovered(local, 1, len(centers))
+
+        # A cancellation is observed inside the newly introduced tile
+        # work, rather than only at the next target block.
+        checks = 0
+        def cancel():
+            nonlocal checks
+            checks += 1
+            return checks == 4
+        rng = np.random.Generator(np.random.PCG64(12))
+        centers[1:] = rng.uniform(-3., 3., (n, 3))
+        half[:] = .1
+        half[0] = 5.
+        member = metrics._MaterialMembership(centers, frames, half, 0, n, cancel)
+        with self.assertRaisesRegex(KeyboardInterrupt, "geometry evaluation cancelled"):
+            member.uncovered(rng.uniform(-5., 5., (1024, 3)), 1, len(centers))
+        self.assertEqual(checks, 4)
+
+    def test_material_point_tiles_integral_keeps_first_cover_and_rng(self):
+        from rgformer import metrics
+        rng = np.random.Generator(np.random.PCG64(324))
+        large = board((0., 0., 0.), (8., 6., 3.), rotation(.1, -.2))
+        small = [board(tuple(rng.uniform([-3., -2., -1.], [3., 2., 1.])),
+                       (.6, .5, .4), rotation(.03*j, -.04*j)) for j in range(20)]
+        pred = [large, small[0]]
+        ref = small + [small[0], small[3]]
+        cfg = rules(volume_iou=True, volume_samples_per_plate=1025,
+                    surface_grid_size=1, seed=324)
+        chunks = GeometryChunks(1024, 128, 32)
+        with patch.object(metrics, "_MATERIAL_TILE_MIN_PAIRS", 10**12):
+            baseline = evaluate_geometry(geometry(*pred), geometry(*ref), cfg, chunks=chunks)
+        with patch.object(metrics, "_material_tile_candidates",
+                          wraps=metrics._material_tile_candidates) as tiled:
+            actual = evaluate_geometry(geometry(*pred), geometry(*ref), cfg, chunks=chunks)
+        self.assertGreater(tiled.call_count, 0)
+        self.assertEqual(actual, baseline)
+        self.assertGreater(actual["volume_iou"], 0.)
+        self.assertLess(actual["volume_iou"], 1.)
+
+        # Independent scalar integration uses the same PCG64 samples,
+        # including duplicates and reverse list order. Force smaller
+        # work tiles to exercise non-full tails and varying point chunks.
+        cfg["volume_samples_per_plate"] = 67
+        for p, r in ((pred, ref), (ref[::-1], pred[::-1])):
+            expected = scalar_volume(p, r, cfg)
+            for chunk in (GeometryChunks(67, 128, 32), GeometryChunks(19, 128, 32)):
+                with (patch.object(metrics, "_MATERIAL_TILE_POINTS", 8),
+                      patch.object(metrics, "_MATERIAL_TILE_MIN_PAIRS", 1)):
+                    actual = evaluate_geometry(geometry(*p), geometry(*r), cfg, chunks=chunk)
+                self.assertAlmostEqual(actual["volume_iou"], expected, places=14)
+
+
     def test_wide_exponent_compensation_preserves_material_first_cover(self):
         from fractions import Fraction
         from rgformer import metrics
