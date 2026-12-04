@@ -2,6 +2,23 @@
 
 本文件只保留当前基线及最近有效 EC 的摘要。EC-347 及此前的完整施工报告、历史检查输出和旧版记录均由 Git 历史追溯，不再持续累积到活动文档。
 
+## R37 / EC-387 · 大文件资源与有界数据缓存
+
+**生产变化：**
+
+- `rgformer/data.py:_TrainingTensorCache.load` 统一扫描与参考的进程归属、实际打开文件、轻量签名、LRU 命中/失效/准入和读取失败处理。签名仍是已打开文件的 dev/ino/size/mtime_ns/ctime_ns；命中也打开文件，普通变化、缺失及实际读错不被旧缓存掩盖；未命中完整读取前后比较签名，文件关闭后才准入。扫描在关闭文件后采样，仅缓存固定容量 points/mask（不缓存原始 XYZ 或采样索引）；参考仅缓存完整验证后的 FP32 四字段。评价仍走原始读取与 FP64 参考。超预算按正常路径读取，不额外执行缓存签名检查（扫描可提前知道采样结果字节数），不限制数据容量或改变样本失败处理。仍按原 1 MiB/64 KiB 文件准入门槛、扫描 8 MiB/参考 4 MiB、分别最多 64 项的独立 LRU，命中及插入使用独立 clone；字节限额指缓存张量 payload，不是整个 worker RSS。
+- 缓存对象本身通过 `__reduce__` 在 spawn 反序列化时建立空缓存，不由 Dataset 逐个枚举丢弃；fork 后第一次 load 清空继承缓存。SQLite 行查询、每进程连接、阶段 Dataset/loader 生命周期、样本身份错误和相对路径不变；不引入主动监听、哈希或快照修复，不提前施工 R38。
+- 大 CPU 稀疏网格边界选择把原 concat/unique/inverse、resolved 和逐请求 block 数组改为直接合并已排序的 start/successor 两个请求流。按所需块定位边界并直接写最终 first/lengths，保留独立随机人口、已选完整 run、零边界/终端边界、跨无变化块及高容量 offset bank。大扫描代表点仅保留多点 run 索引、前缀和最终输出；按块写入赢家，仅携带跨块单个 run 的最小距离标量，跨块并列仍取稳定最早记录。删除多层全选中 run 的 start/size/best_distance/best_position 数组（原生排序与随机 permutation 工作区仍存在），不改距离公式、FP64 有限回退、padding、RNG 或模型数学。
+- 扩展实际 spawn 测试使用 270019 行三格 TXT、4096 板件 JSON，核对无缓存读与缓存读、独立返回、真实子进程重复读取；添加 285086 点不均匀长短 run 的稀疏完整格选择案例，保持既有容量、签名、预算、评价和稳定 tie 测试。
+
+**实际功能证据：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0。`tests.foundation_data.TestSampling` 17 项、`TestSnapshot` 6 项直接相关用例共 23 项（7.761 s，0 失败、0 跳过），包括真实大文件、实际 Linux spawn DataLoader、稳定跨块并列、稀疏/密集容量、LRU 复用、字节/条目预算、超预算正常读取、序列化/进程隔离、签名变化、读取失败、无缓存 FP64 评价。条件 CUDA 路径未执行。未运行完整历史套件。
+
+**实际训练联调：** `python diagnose.py train --config configs/smoke.yaml --device cpu --ema-device cpu --updates 1 --skip-generation --output <独立临时目录>`，退出码 0，`status=completed`，版本 4.1.387。原 sample_004（64 有效点、1 板）和 sample_005（3 有效点、2 板），2 次 draw、2 次 micro-batch、2 次 backward、1 次真实 AdamW/Weight EMA update，`ema_updated=true`。`loss=0.4004482925`、`loss_plate=0.2877392992`、`loss_eos=1.1270900369`、`grad_norm=0.2804075181`，与 EC-386 一致。解释器外部 spreadsheet warmup 警告不影响测试/训练退出码；生成跳过，不新增学习/EOS 结论。
+
+**边界：** 继续以不可变快照为契约，签名不保证检测任意同签名原地修改；原始缓存限额只约束缓存 tensor payload，不含 DataLoader 队列、解析、排序、返回副本或 Python 对象开销。稀疏边界双流和跨块标量是本轮资源实现取舍；未测实际工业峰值 RSS、速度和缓存命中率，不宣称性能提升。Linux spawn 实测不等同目标 Windows worker；当前无 CUDA、tensorboard、plyfile。真实工业学习、自主变长 EOS、正式容量、真实 event/PLY、部署及 R11 已有事项继续统一待验。临时训练产物与权重不打包。正式 DESIGN/DATA_SPEC、默认配置、网络、loss、CLI、权重 schema 均保持。
+
+**下一轮：** R38 / EC-388 / v4.1.388，按计划整理 SQLite、Dataset 与 DataLoader。
+
 ## R36 / EC-386 · 空间采样：容量、种子与 padding
 
 **生产变化：**
@@ -644,4 +661,4 @@ python diagnose.py train --config "configs/smoke.yaml" --device cpu --ema-device
 
 ## 当前施工判断
 
-EC-386 是当前代码基线（R36 代码、相关 CPU 功能及真实 smoke 完成），EC-350 是本计划的历史功能基线。R11 剩余运行事项仍按累计待验处理。项目已有主要网络、训练、评价、生成和部署模块，但真实学习、目标 GPU、正式容量和真实数据训练尚未完成验收。后续按 v4.1 计划推进代码精简与训练实用化，不以继续扩张专项验证作为目标。
+EC-387 是当前代码基线（R37 代码、相关 CPU 功能及真实 smoke 完成），EC-350 是本计划的历史功能基线。R11 剩余运行事项仍按累计待验处理。项目已有主要网络、训练、评价、生成和部署模块，但真实学习、目标 GPU、正式容量和真实数据训练尚未完成验收。后续按 v4.1 计划推进代码精简与训练实用化，不以继续扩张专项验证作为目标。

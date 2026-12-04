@@ -185,13 +185,15 @@ def _cpu_grid_run_representatives(xyz, grid, order, first, lengths, grid_resolut
     multi = np.flatnonzero(lengths.numpy() > 1)
     if not multi.size:
         return result
-    starts = first.numpy()[multi]
-    sizes = lengths.numpy()[multi]
+    # Only one run can continue across a block boundary. Keep its
+    # minimum as a scalar and write completed winners straight to the output,
+    # rather than allocating global start/distance/winner banks.
+    starts = first.numpy()
+    output = result.numpy()
     prefix = np.empty(multi.size + 1, dtype=np.int64)
     prefix[0] = 0
-    np.cumsum(sizes, out=prefix[1:])
-    best_distance = np.full(multi.size, np.inf, dtype=np.float64)
-    best_position = starts.copy()
+    np.cumsum(lengths.numpy()[multi], out=prefix[1:])
+    previous_min = float("inf")
     n = len(order)
     block = _CPU_REPRESENTATIVE_BLOCK_POINTS
     total = int(prefix[-1])
@@ -199,22 +201,26 @@ def _cpu_grid_run_representatives(xyz, grid, order, first, lengths, grid_resolut
         hi = min(lo + block, total)
         begin = int(np.searchsorted(prefix, lo, side="right")) - 1
         end = int(np.searchsorted(prefix, hi - 1, side="right"))
+        runs = multi[begin:end]
         spans = (np.minimum(prefix[begin + 1:end + 1], hi)
                  - np.maximum(prefix[begin:end], lo))
         offsets = np.cumsum(spans) - spans
         positions = (np.arange(lo, hi, dtype=np.int64)
-                     + np.repeat(starts[begin:end] - prefix[begin:end], spans))
+                     + np.repeat(starts[runs] - prefix[begin:end], spans))
         source = order[torch.from_numpy(positions)]
         distances = _grid_distances(xyz[source], grid[source],
                                     grid_resolution).numpy()
         minima = np.minimum.reduceat(distances, offsets)
         winners = np.minimum.reduceat(
             np.where(distances == np.repeat(minima, spans), positions, n), offsets)
-        previous = best_distance[begin:end]
-        improve = minima < previous
-        best_position[begin:end][improve] = winners[improve]
-        previous[improve] = minima[improve]
-    result[torch.from_numpy(multi)] = torch.from_numpy(best_position)
+        # A continuing run retains its earlier winner on an equal distance.
+        # Keep the carried minimum in Python float (also covers FP64 fallback).
+        keep_first = lo > prefix[begin] and previous_min <= float(minima[0])
+        if keep_first:
+            winners[0] = output[runs[0]]
+        output[runs] = winners
+        if not (keep_first and len(runs) == 1):
+            previous_min = float(minima[-1])
     return result
 
 
@@ -283,39 +289,42 @@ def _cpu_sorted_run_selection(keys, order, capacity, generator):
         lengths = retained[ordinals + 1] - first
         return torch.from_numpy(first), torch.from_numpy(lengths)
 
-    # Locate the start and successor ordinal of each selected grid.
-    # Ordinal 0 and the terminal sentinel are known without a replay.
+    # Selected ordinals are sorted. Their start and successor requests
+    # are two already sorted streams; merge by boundary block, writing
+    # directly into the two output banks. No concatenated requests, unique
+    # inverse map, resolved bank or per-request block index is needed.
     chosen = selected.numpy()
-    requests, inverse = np.unique(np.concatenate((chosen, chosen + 1)),
-                                  return_inverse=True)
-    resolved = np.empty_like(requests)
-    begin = int(requests[0] == 0)
-    end = requests.size - int(requests[-1] == group_count)
-    if begin:
-        resolved[0] = 0
-    if end < requests.size:
-        resolved[-1] = n
-    interior = requests[begin:end]
+    first = np.empty_like(chosen)
+    ends = np.empty_like(chosen)
+    start_i = int(chosen[0] == 0)
+    end_i = 0
+    end_limit = capacity - int(chosen[-1] == group_count - 1)
+    if start_i:
+        first[0] = 0
+    if end_limit < capacity:
+        ends[-1] = n
 
-    # Boundary ordinal j>0 is the (j-1)-th change across all blocks.
-    # Right search skips blocks with zero changes (including long runs).
     np.cumsum(counts, out=counts)
-    blocks = np.searchsorted(counts, interior - 1, side="right")
-    i = 0
-    while i < blocks.size:
-        bi = int(blocks[i])
-        stop = int(np.searchsorted(blocks, bi, side="right"))
+    while start_i < capacity or end_i < end_limit:
+        next_start = int(chosen[start_i]) if start_i < capacity else group_count
+        next_end = int(chosen[end_i]) + 1 if end_i < end_limit else group_count
+        boundary = min(next_start, next_end)
+        # Boundary ordinal j>0 is the (j-1)-th change. Right search
+        # skips blocks without boundaries, including long occupied runs.
+        bi = int(np.searchsorted(counts, boundary - 1, side="right"))
+        previous = int(counts[bi - 1]) if bi else 0
+        last = int(counts[bi])
         lo = 1 + bi * block
         hi = min(lo + block, n)
-        previous = int(counts[bi - 1]) if bi else 0
         local = np.flatnonzero(changes(lo, hi))
-        resolved[begin + i:begin + stop] = (
-            local[interior[i:stop] - 1 - previous] + lo)
-        i = stop
+        start_stop = int(np.searchsorted(chosen, last, side="right"))
+        end_stop = int(np.searchsorted(chosen, last - 1, side="right"))
+        first[start_i:start_stop] = local[chosen[start_i:start_stop] - 1 - previous] + lo
+        ends[end_i:end_stop] = local[chosen[end_i:end_stop] - previous] + lo
+        start_i, end_i = start_stop, end_stop
 
-    first = resolved[inverse[:capacity]]
-    lengths = resolved[inverse[capacity:]] - first
-    return torch.from_numpy(first), torch.from_numpy(lengths)
+    ends -= first
+    return torch.from_numpy(first), torch.from_numpy(ends)
 
 
 def _draw_grid_ordinals(group_count, capacity, generator, device):
@@ -1225,6 +1234,11 @@ class _TrainingTensorCache:
         self.entries = OrderedDict()
         self.bytes = 0
 
+    def __reduce__(self):
+        # A spawned worker gets an empty cache, never a copy or shared
+        # storage of the parent's tensors. Fork ownership is checked in load.
+        return type(self), ()
+
     def clear(self):
         self.entries.clear()
         self.bytes = 0
@@ -1260,6 +1274,48 @@ class _TrainingTensorCache:
         self.entries[key] = (signature, tuple(value.clone() for value in tensors), size)
         self.bytes += size
 
+    def load(self, path, key, read, *, min_file_bytes, byte_limit, entry_limit,
+             encoding=None, payload_bytes=None, prepare=None):
+        """Read one opened file and return independent, final CPU tensors.
+
+        ``read`` consumes the stream; optional ``prepare`` runs after closing
+        it (scan sampling). Only the final payload can enter the LRU. Snapshot
+        files are immutable by contract; the two ordinary fstats detect
+        obvious changes without a separate pathname check or content hashing.
+        """
+        if self.pid != os.getpid():
+            self.clear()
+        signature = None
+        enabled = (byte_limit > 0 and entry_limit > 0
+                   and (payload_bytes is None or payload_bytes <= byte_limit))
+        try:
+            mode = "rb" if encoding is None else "r"
+            with path.open(mode, encoding=encoding) as stream:
+                if enabled:
+                    info = os.fstat(stream.fileno())
+                    if stat.S_ISREG(info.st_mode) and info.st_size >= min_file_bytes:
+                        signature = _file_signature(info)
+                        hit = self.get(key, signature)
+                        if hit is not None:
+                            return hit
+                if signature is None:
+                    self.discard(key)
+                tensors = read(stream)
+                if (signature is not None
+                        and _file_signature(os.fstat(stream.fileno())) != signature):
+                    signature = None
+            if prepare is not None:
+                tensors = prepare(tensors)
+            if signature is not None:
+                self.put(key, signature, tensors, byte_limit=byte_limit,
+                         entry_limit=entry_limit)
+            return tensors
+        except (OSError, DataError) as exc:
+            self.discard(key)
+            if isinstance(exc, OSError):
+                raise DataError(f"{path}: {exc}") from exc
+            raise
+
 
 class PlateDataset(Dataset):
     """Map-style training dataset; targets are ordinary CPU tensor dicts."""
@@ -1272,14 +1328,6 @@ class PlateDataset(Dataset):
         self._scan_cache = _TrainingTensorCache()
         self._reference_cache = _TrainingTensorCache()
 
-    def __getstate__(self):
-        state = self.__dict__.copy()
-        # Windows spawn serializes a dataset before worker execution.
-        # Do not serialize sampled scans or target banks from the parent.
-        state["_scan_cache"] = _TrainingTensorCache()
-        state["_reference_cache"] = _TrainingTensorCache()
-        return state
-
     def __len__(self):
         return len(self.index)
 
@@ -1288,87 +1336,37 @@ class PlateDataset(Dataset):
         return spatial_sample(xyz, self.num_points, self.grid_resolution, self.input_seed)
 
     def _training_scan(self, record: SampleRecord):
-        cache = self._scan_cache
-        if cache.pid != os.getpid():
-            cache.clear()
-        # A scan may be legitimately shared by more than one indexed
-        # record. Reference parsing/cache is separate and the row lookup
-        # precedes this function for every draw. Include sampling settings
-        # in the key even though the production dataset fixes them.
         path = record.scan
+        # Shared scan files are legitimate; sampling settings determine
+        # the cached payload, not the database row or its reference.
         key = (path, self.num_points, self.grid_resolution, self.input_seed)
-        try:
-            # Reopen even on hits: missing/unreadable files are not masked
-            # by previously cached samples. Bind the signature to the
-            # opened file, not a separate path stat.
-            with path.open("rb") as stream:
-                info = os.fstat(stream.fileno())
-                eligible = (stat.S_ISREG(info.st_mode)
-                            and info.st_size >= _TRAIN_SCAN_CACHE_MIN_FILE_BYTES
-                            # Three FP32 coordinates and one bool per token.
-                            and self.num_points * (3 * 4 + 1) <= _TRAIN_SCAN_CACHE_BYTES
-                            and _TRAIN_SCAN_CACHE_ENTRIES > 0)
-                if eligible:
-                    signature = _file_signature(info)
-                    hit = cache.get(key, signature)
-                    if hit is not None:
-                        return hit
-                else:
-                    cache.discard(key)
-                xyz = _read_xyz_stream(stream, path)
-                unchanged = eligible and _file_signature(os.fstat(stream.fileno())) == signature
-            sample = spatial_sample(xyz, self.num_points, self.grid_resolution, self.input_seed)
-            if unchanged:
-                cache.put(key, signature, (sample.points, sample.mask),
-                          byte_limit=_TRAIN_SCAN_CACHE_BYTES,
-                          entry_limit=_TRAIN_SCAN_CACHE_ENTRIES)
-            return sample.points, sample.mask
-        except (OSError, DataError) as exc:
-            cache.discard(key)
-            if isinstance(exc, OSError):
-                raise DataError(f"{path}: {exc}") from exc
-            raise
+
+        def sample(xyz):
+            result = spatial_sample(xyz, self.num_points, self.grid_resolution,
+                                    self.input_seed)
+            return result.points, result.mask
+
+        return self._scan_cache.load(
+            path, key, lambda stream: _read_xyz_stream(stream, path),
+            min_file_bytes=_TRAIN_SCAN_CACHE_MIN_FILE_BYTES,
+            byte_limit=_TRAIN_SCAN_CACHE_BYTES,
+            entry_limit=_TRAIN_SCAN_CACHE_ENTRIES,
+            payload_bytes=self.num_points * (3 * 4 + 1),
+            prepare=sample)
 
     def _training_reference(self, record: SampleRecord):
-        """Reuse only fully validated FP32 targets of the same opened file.
-
-        Each draw still queries its database row and opens its own reference.
-        An immutable snapshot is required by DATA_SPEC; file signatures only
-        detect ordinary changes, not arbitrary in-place rewrites.
-        """
-        cache = self._reference_cache
-        if cache.pid != os.getpid():
-            cache.clear()
         path = record.model
-        try:
-            with path.open("r", encoding="utf-8") as stream:
-                info = os.fstat(stream.fileno())
-                eligible = (stat.S_ISREG(info.st_mode)
-                            and info.st_size >= _TRAIN_REFERENCE_CACHE_MIN_FILE_BYTES
-                            and _TRAIN_REFERENCE_CACHE_BYTES > 0
-                            and _TRAIN_REFERENCE_CACHE_ENTRIES > 0)
-                if eligible:
-                    signature = _file_signature(info)
-                    hit = cache.get(path, signature)
-                    if hit is not None:
-                        return dict(zip(_TRAIN_REFERENCE_FIELDS, hit, strict=True))
-                else:
-                    cache.discard(path)
-                targets = _read_training_geometry(path, stream=stream)
-                unchanged = eligible and _file_signature(os.fstat(stream.fileno())) == signature
-            # Cache insertion occurs only after the complete original JSON
-            # and FP32 conversion have succeeded and the file has closed.
-            if unchanged:
-                cache.put(path, signature,
-                          tuple(targets[key] for key in _TRAIN_REFERENCE_FIELDS),
-                          byte_limit=_TRAIN_REFERENCE_CACHE_BYTES,
-                          entry_limit=_TRAIN_REFERENCE_CACHE_ENTRIES)
-            return targets
-        except (OSError, DataError) as exc:
-            cache.discard(path)
-            if isinstance(exc, OSError):
-                raise DataError(f"{path}: {exc}") from exc
-            raise
+
+        def read(stream):
+            targets = _read_training_geometry(path, stream=stream)
+            return tuple(targets[field] for field in _TRAIN_REFERENCE_FIELDS)
+
+        tensors = self._reference_cache.load(
+            path, path, read, encoding="utf-8",
+            min_file_bytes=_TRAIN_REFERENCE_CACHE_MIN_FILE_BYTES,
+            byte_limit=_TRAIN_REFERENCE_CACHE_BYTES,
+            entry_limit=_TRAIN_REFERENCE_CACHE_ENTRIES)
+        return dict(zip(_TRAIN_REFERENCE_FIELDS, tensors, strict=True))
 
     def _load(self, record: SampleRecord):
         try:

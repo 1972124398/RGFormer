@@ -42,6 +42,12 @@ Native FP32 weighted message products and reductions completed ordinary CPU valu
 
 Native FP32 affine and complementary fusion, feature-dtype grouped residual gates, independent learned group parameters, both feature input gradients, mixed/empty masks, checkpoint and disabled paths passed the focused CPU tests. One real CPU AdamW/Weight EMA update completed with baseline-matching loss and gradient norm. Public gate affine/fusion exceptional cancellation and tail/higher-AD recovery are retired, not pending validation. Geometry EMA's private composite backward remains scheduled for R47–R48. During the existing target Windows/CUDA BF16 and production-capacity runs, confirm ordinary group-gate and FP32 fusion dtype transitions, two-branch gradients and real padding behavior; no new extreme-gradient validation is requested. The full historical suite and a fresh strict-load comparison were not run. CUDA is unavailable; `plyfile` and `tensorboard` are absent, so existing target deployment/logging tasks remain open. Real learning, autonomous EOS and formal capacity remain unverified.
 
+## R37 / EC-387 · 大文件资源与有界数据缓存
+
+共用实际打开文件的签名/准入/错误处理、独立 scan/reference LRU 和 spawn 缓存隔离；大 CPU 稀疏边界双流写入与跨块代表点标量复用。23 项相关 CPU 功能用例通过，含 270019 行 TXT / 4096 板件 JSON 的真实 Linux spawn、真实大型稀疏/密集 run、无缓存对照及预算/变化/失败语义；原 smoke 真实 AdamW/EMA update 与 EC-386 loss/grad_norm 一致。未执行完整历史套件。
+
+目标 Windows 的真实 worker/prefetch 与代表性工业扫描及板件参考，在原定供数、默认容量、短正式训练联调中统一观察缓存命中率、实际读取、worker RSS 与吞吐；原每进程 8 MiB scan/4 MiB reference 的 tensor payload 限额不等于 RSS。保持不可变快照和轻量签名，不测试任意可变文件或强一致性。当前 CUDA、tensorboard、plyfile 不可用；真实学习、变长自主 EOS、正式容量、日志/导出/部署及 R11 原有待验继续开放，不新增单独工程验证轮。R38 继续 SQLite/Dataset/DataLoader。
+
 ## R36 / EC-386 · 容量、种子与 padding
 
 共享单/批选择、真实点全保留、稀疏/高容量完整网格 run、独立设备 Generator、稳定 complement 与源索引、混合/全空 mask、零 padding 共 17 项直接 CPU 功能用例最终通过；原 smoke 实际 AdamW/EMA update 完成，loss/grad_norm 与 EC-385 一致。新增用例包含实际 262163 单点格及 262178 两记录/格高容量扫描；未重复完整历史套件。

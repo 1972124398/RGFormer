@@ -1363,13 +1363,16 @@ class TestSnapshot(unittest.TestCase):
             shutil.copytree(DB.parent,dst)
             with data.SnapshotIndex(dst/DB.name) as index:
                 record = index.lookup(0)
-                record.scan.write_bytes(b"0.125 0.25 0.5\n"*80000)
+                record.scan.write_bytes(
+                    b"0.125 0.25 0.5\n" * 140003
+                    + b"-0.25 0.125 -0.5\n" * 70009
+                    + b"0.5 -0.25 0.125\n" * 60007)
                 self.assertGreater(record.scan.stat().st_size,
                                    data._TRAIN_SCAN_CACHE_MIN_FILE_BYTES)
                 doc = json.loads(record.model.read_text(encoding="utf-8"))
                 template = doc["patches"][0]
-                doc["patches"] = [dict(template, patch_id=i, center=[i / 1024, 0., 0.])
-                                  for i in range(1024)]
+                doc["patches"] = [dict(template, patch_id=i, center=[i / 4096, 0., 0.])
+                                  for i in range(4096)]
                 record.model.write_text(json.dumps(doc), encoding="utf-8")
                 self.assertGreater(record.model.stat().st_size,
                                    data._TRAIN_REFERENCE_CACHE_MIN_FILE_BYTES)
@@ -1379,9 +1382,13 @@ class TestSnapshot(unittest.TestCase):
                     first = ds[0]
                     self.assertEqual(len(ds._scan_cache.entries),1)
                     self.assertEqual(len(ds._reference_cache.entries),1)
-                    wanted = first["points"].clone()
-                    mask = first["point_mask"].clone()
-                    targets = {k: v.clone() for k, v in first["target_plates"].items()}
+                    uncached = ds._sample_scan(record)
+                    wanted, mask = uncached.points, uncached.mask
+                    targets = data.read_geometry_json(record.model).training_tensors()
+                    self.assertTrue(torch.equal(first["points"], wanted))
+                    self.assertTrue(torch.equal(first["point_mask"], mask))
+                    for key, expected in targets.items():
+                        self.assertTrue(torch.equal(first["target_plates"][key], expected))
                     opts = load_training_config(ROOT/"configs/smoke.yaml")["loader"]
                     opts = dict(opts,num_workers=1,persistent_workers=False,
                                 pin_memory=False,prefetch_factor=1)
@@ -1742,6 +1749,36 @@ class TestSampling(unittest.TestCase):
         self.assertTrue(result.mask.all())
         self.assertTrue(torch.equal(result.indices, inverse[9*selected]))
         torch.testing.assert_close(result.points, centers[selected], rtol=0, atol=0)
+
+    def test_sparse_selection_with_irregular_long_runs(self):
+        # Real large scan: three long runs span several boundary blocks,
+        # surrounded by singleton and short runs. Exact centers are known
+        # independently of the sorted-run boundary algorithm.
+        cells = 1024
+        counts = 1 + torch.arange(cells) % 5
+        counts[0] = 140003
+        counts[511] = 72011
+        counts[-1] = 70009
+        ends = counts.cumsum(0)
+        owners = torch.repeat_interleave(torch.arange(cells), counts)
+        centers = torch.stack(((torch.arange(cells).float() - 512 + .5) / 16,
+                               torch.full((cells,), .5 / 16),
+                               torch.full((cells,), .5 / 16)), dim=1)
+        cloud = centers[owners].clone()
+        cloud[:, 0] -= 1 / 128
+        cloud[ends - 1] = centers
+        cloud = cloud.flip(0)
+        capacity = 640
+        self.assertGreater(len(cloud), data._CPU_REPRESENTATIVE_MIN_POINTS)
+        for seed in (17, 387):
+            with self.subTest(seed=seed):
+                selected = torch.randperm(cells, generator=torch.Generator().manual_seed(seed))
+                selected = selected[:capacity].sort().values
+                expected = len(cloud) - ends[selected]
+                result = data.spatial_sample(cloud, capacity, 32, seed)
+                self.assertTrue(result.mask.all())
+                self.assertTrue(torch.equal(result.indices, expected))
+                torch.testing.assert_close(result.points, centers[selected], rtol=0, atol=0)
 
     def test_large_dense_runs_keep_cross_block_first_tie(self):
         # More than two real representative blocks per occupied cell.
