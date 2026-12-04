@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.343 / EC-343。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目及截至 EC-343 的历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；近期历史实测及完整旧记录定位见 CONSTRUCTION_REPORT.md；最近交付核验见 FINAL_PACKAGE_CHECK.txt。整理版未重跑模型测试。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.343 / EC-343。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目及截至 EC-343 的历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；近期历史实测及完整旧记录定位见 CONSTRUCTION_REPORT.md；最近交付核验见 FINAL_PACKAGE_CHECK.txt。本轮复工检查的现行源码 CPU 回归结果见 FINAL_PACKAGE_CHECK.txt；不改变各专项原有目标实机待验状态。
 
 ## P0 · 数据与基础接口
 

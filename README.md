@@ -1,10 +1,10 @@
 # RGFormer · v4.1.343 / EC-343
 
-当前基线：v4.1.343 / EC-343（清理整理版）；源工作树 Git HEAD `2b2fd24135280dd8a210e08c48ed4aabb0c50088`。本次仅维护施工资料与 Git 存储，不修改生产代码、不新增 EC，下一次真实生产修复仍为 EC-344。
+当前恢复基线：v4.1.343 / EC-343（复工检查版）。输入清理包 Git HEAD `122b8574df81c62053b678ec15c37f8647e5ceac`；生产施工基线 `2b2fd24135280dd8a210e08c48ed4aabb0c50088`。本轮只维护施工资料并核对现有功能，不修改生产源码、测试、配置或规范，不新增 EC。下一次真实生产施工为 EC-344。
 
-最近生产施工 EC-343：主中面精确最近距离双轴有界工作区；历史直接相关回归142项、141通过、1项CUDA BF16条件跳过、0失败/错误。具体实现、验证证据与边界见 `CONSTRUCTION_REPORT.md`；本整理版未重跑模型测试，全部有效待验继续见 `DEFERRED_VALIDATION.md`。
+最近生产施工 EC-343：主中面精确最近距离双轴有界工作区；原专项回归见 `CONSTRUCTION_REPORT.md`。本轮现行源码 CPU 统一回归见 `FINAL_PACKAGE_CHECK.txt`（区别于历史测试）。所有专项细节及目标环境/真实数据待验继续见 `DEFERRED_VALIDATION.md`。
 
-历史施工证据和交付记录可通过 Git 基线 `2b2fd24135280dd8a210e08c48ed4aabb0c50088` 查阅；现行功能验收状态见 `CONSTRUCTION_CHECKLIST.md`，整理结果见 `FINAL_PACKAGE_CHECK.txt`。
+原完整施工历史及历史交付证据仍可通过 Git 基线 `2b2fd24135280dd8a210e08c48ed4aabb0c50088` 查阅；功能验收清单见 `CONSTRUCTION_CHECKLIST.md`，本次复工核验见 `FINAL_PACKAGE_CHECK.txt`。
 
 用户在工程施工期间独立制作已归一化、已增强的大型数据库，双方按 DATA_SPEC 对接。
 
