@@ -2,6 +2,25 @@
 
 本文件只保留当前基线及最近有效 EC 的摘要。EC-347 及此前的完整施工报告、历史检查输出和旧版记录均由 Git 历史追溯，不再持续累积到活动文档。
 
+## R19 / EC-369 · 厚度代价原生化
+
+**生产变化：**
+
+- `losses.py` 的 `_weighted_thickness_rho` 直接用 FP32 `thickness_weight × SmoothL1(abs(h-h*)/h0, beta)`，复用 R17 的原生径向分段核。在匹配矩阵与选中 live 重算中使用同一公式；当权重为 0 时直接返回与绝对误差相连的零项，不求无用比值，原 thickness head 的直接零梯度和原 MAE 保留。
+- 删除 `_WeightedThicknessRho`、厚度专用指数/整数恢复、`_StageThicknessVJP`、独立厚度 stage units、配对/阶段联合厚度方向及其 metadata；阶段反向直接使用同一 live weighted thickness，不再 detach 后重建解析梯度。`PlateCostTerms` 仍为原三字段 tuple，`total` 为两项直接相加。原生厚度 tangent 如进入过渡阶段接口，仅作普通 mean 和 stage 系数乘法；尚未迁移的角点/EOS-only legacy 方向保留到 R21–R24。
+- 保持数据库 metadata 的 `thickness_median_normalized` 与 size floor 所确定的固定 h0、实际阶段 beta/权重、正负误差、原尺度 `thickness_mae_normalized`（不除 h0）、非有限代价拒绝，以及 D4、全局一次 Hungarian、二维分块/host 矩阵、完整 N+1、参数结构和公开接口。未重新估计数据库统计，未修改正式配置、DESIGN 或 DATA_SPEC。
+- 旧极端厚度位级、联合次正规补偿和混合高阶 AD 契约按计划退出；不把这些当作新验收任务。正常有限范围内由原生 FP32 舍入和一阶梯度决定结果。
+
+**实际验证：** 25 项直接相关及过渡 CPU 功能测试全部通过（0 失败、0 跳过，unittest 7.655 s）。覆盖相同厚度、正负误差、quadratic/beta/linear、权重零和原 MAE、厚度区分相同中面的真实 Hungarian、不同 tile、选中 live 预测及参考梯度、非默认阶段系数和 beta、FP32/BF16 checkpoint、实际数据库 h0、真实厚度 head 反向、完整 N+1 和旧角点/EOS-only 方向兼容。首次联调的 3 项真实模型混合 AD 用例各有 FP32/BF16 的 `aten::silu_backward` forward-AD 不支持错误；按 R04 已退出高阶契约，将独立方向检查与普通反向分开后全部通过。未加入新的混合 AD 补偿。完整历史测试未运行。
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0。使用现有 `python diagnose.py train --config configs/smoke.yaml --device cpu --ema-device cpu --updates 1 --skip-generation` 在独立临时目录实际完成 EC-369 CPU smoke，`status=completed`，版本 4.1.369，h0=0.02；抽取 `sample_004`（64 有效点、1 板）、`sample_005`（3 有效点、2 板），2 个 micro-batch、2 次 backward、1 次 AdamW step、Weight EMA 更新。总 loss `0.4004482925`，Plate `0.2877392992`，EOS `1.1270900369`，加权厚度 `0.0035990886`，原尺度厚度 MAE `0.0037496442`，grad_norm `0.2804075480`；总 loss、Plate、EOS 与 grad_norm 按记录精度和 EC-368 一致。update interval `1.171 s`（2 threads，不作性能比较）。生成跳过；原诊断输出未打包。
+
+**边界：** 目标 Windows/CUDA BF16、正式容量、真实数据库供数/学习、真实自主 EOS、部署/日志及 R11 剩余事项仍待统一验收。目标设备运行中合并确认普通厚度匹配/反向、正负误差与实际 h0/阶段 beta、零权重及原 MAE。当前 CUDA 不可用；不声称真实学习、EOS、性能或完整历史套件已通过。
+
+**下一轮：** R20 / EC-370 / v4.1.370，全局 Hungarian 及有界矩阵：保留二维 pair_chunk、同一成本核、一次全局 SciPy Hungarian、非有限代价拒绝及 EC-350 host float64 存储 FP32 代价的资源路径；简化 stage tiny-unit prefilter 和私有返回工作区，不扩大缓存或提前改变阶段/EOS 数学。
+
+---
+
 ## R18 / EC-368 · D4 八种角点排列
 
 **生产变化：**
@@ -326,4 +345,4 @@ python diagnose.py train --config "configs/smoke.yaml" --device cpu --ema-device
 
 ## 当前施工判断
 
-EC-368 是当前代码基线（R18 代码与 CPU smoke 完成），EC-350 是本计划的历史功能基线。R11 剩余运行事项仍按累计待验处理。项目已有主要网络、训练、评价、生成和部署模块，但真实学习、目标 GPU、正式容量和真实数据训练尚未完成验收。后续按 v4.1 计划推进代码精简与训练实用化，不以继续扩张专项验证作为目标。
+EC-369 是当前代码基线（R19 代码与 CPU smoke 完成），EC-350 是本计划的历史功能基线。R11 剩余运行事项仍按累计待验处理。项目已有主要网络、训练、评价、生成和部署模块，但真实学习、目标 GPU、正式容量和真实数据训练尚未完成验收。后续按 v4.1 计划推进代码精简与训练实用化，不以继续扩张专项验证作为目标。

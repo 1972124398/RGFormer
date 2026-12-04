@@ -45,36 +45,15 @@ class _PlateCostFields(NamedTuple):
 
 
 class PlateCostTerms(_PlateCostFields):
-    """Paired FP32 corner, weighted thickness and absolute thickness error.
+    """Paired FP32 corner, weighted thickness and normalized-coordinate MAE.
 
-    The total uses the same two physical components as the assignment.
-    Private joint forward-AD metadata remains transitional until the
-    matched/stage direction migration; it is not part of the tuple.
+    Thickness MAE is the absolute error in normalized coordinates, before
+    division by h0. The total is the same two terms used for assignment.
     """
 
     @property
     def total(self) -> torch.Tensor:
-        live = self.corner + self.weighted_thickness
-        parameters = getattr(self, "_joint_pair_parameters", None)
-        if parameters is None:
-            return live
-        ad = torch.autograd.forward_ad
-        primal, tangent = ad.unpack_dual(live)
-        if tangent is None:
-            return live
-        _, corner_tangent = ad.unpack_dual(self.corner)
-        _, thickness_tangent = ad.unpack_dual(self.weighted_thickness)
-        distance, physical = ad.unpack_dual(self.thickness_mae_normalized)
-        if (corner_tangent is not None and thickness_tangent is not None
-                and physical is not None):
-            tangent = _joint_plate_pair_direction(
-                self._corner_direction, distance, physical, tangent, *parameters)
-        return ad.make_dual(primal, tangent)
-
-    def _detach_weighted_thickness(self):
-        return PlateCostTerms(
-            self.corner, self.weighted_thickness.detach(),
-            self.thickness_mae_normalized)
+        return self.corner + self.weighted_thickness
 
 
 class PlateMatch(NamedTuple):
@@ -152,140 +131,19 @@ def _restore_fp32_units(mantissa, exponent):
     return torch.ldexp(torch.ldexp(m, e - tail), tail)
 
 
-def _thickness_binary_parts(distance, beta, h0, weight, recover):
-    """Binary units for the actual stored FP32 ratio and coefficients.
-
-    Only finite selected lanes enter the alternate calculation. No
-    normalized ratio or squared ratio is materialized in original units.
-    The branch comparison also works for ratios outside FP32 range.
-    """
-    dm, de = torch.frexp(distance.masked_fill(~recover, 0.))
-    hm, he = torch.frexp(h0)
-    bm, be = torch.frexp(beta)
-    wm, we = torch.frexp(weight)
-    rm, adjust = torch.frexp(dm / hm)
-    re = de - he + adjust
-    small = (rm == 0) | (re < be) | ((re == be) & (rm < bm))
-    return rm, re, bm, be, hm, he, wm, we, small
-
-
-def _weighted_thickness_forward(distance, beta, h0, weight):
-    """Evaluate w*rho_beta(distance/h0) without a false range failure."""
-    ratio = distance / h0
-    radial = _rho_forward(ratio, beta)
-    ordinary = weight * radial
-    tiny = torch.finfo(torch.float32).tiny
-    recover = (torch.isfinite(distance) & (distance > 0)
-               & ((ratio < tiny) | ~torch.isfinite(ratio)
-                  | (radial < tiny) | ~torch.isfinite(radial)
-                  | ~torch.isfinite(ordinary)))
-    mantissa, exponent = _weighted_thickness_binary_value(
-        distance, beta, h0, weight, recover)
-    alternate = _restore_fp32_units(mantissa, exponent)
-    return torch.where(recover, alternate, ordinary)
-
-
-def _weighted_thickness_binary_value(distance, beta, h0, weight, recover):
-    """Unrounded weighted radial term as FP32 mantissa and binary exponent.
-
-    Used both for the physical thickness cost's range repair and for the
-    selected stage-only workspace. Inactive lanes represent zero.
-    """
-    rm, re, bm, be, _, _, wm, we, small = _thickness_binary_parts(
-        distance, beta, h0, weight, recover)
-
-    # Quadratic: w*r^2/(2*beta). Linear: w*r*(1-beta/(2*r)).
-    # The latter correction is at most 1/2. A shift below -126 cannot
-    # affect the FP32 subtraction from one. Neutralize the quadratic
-    # lanes before division, including zero distance and unused lanes.
-    quad_m = (0.5 * wm * rm * rm) / bm
-    quad_e = we + 2 * re - be
-    correction = torch.ldexp(
-        0.5 * bm / rm.masked_fill(small, 1.),
-        (be - re).masked_fill(small, 0).clamp(-126, 2))
-    linear_m = wm * rm * (1. - correction)
-    linear_e = we + re
-    return (torch.where(small, quad_m, linear_m),
-            torch.where(small, quad_e, linear_e))
-
-
-class _WeightedThicknessRho(torch.autograd.Function):
-    """Analytic VJP of the *whole* weighted normalized thickness cost.
-
-    The ordinary expression uses the original FP32 operations. A finite
-    upstream can overflow or underflow when multiplied by the weight or
-    the radial slope, before division by h0 recovers the actual gradient.
-    Keep those products and quotients in binary units until the result.
-    """
-
-    @staticmethod
-    def forward(ctx, distance, beta, h0, weight):
-        ctx.save_for_backward(distance, beta, h0, weight)
-        return _weighted_thickness_forward(distance, beta, h0, weight)
-
-    @staticmethod
-    def backward(ctx, grad_output):
-        distance, beta, h0, weight = ctx.saved_tensors
-        return (_weighted_thickness_action(distance, beta, h0, weight, grad_output),
-                None, None, None)
-
-
-def _weighted_thickness_action(distance, beta, h0, weight, direction):
-    """Analytic scalar Jacobian action shared by the original VJP and JVP.
-
-    For finite stored directions, keep w*direction/h0 and the normalized
-    radial slope in binary units when a physical intermediate loses range.
-    The arithmetic and the continuous linear/quadratic branch are exactly
-    those of the established thickness VJP; do not differentiate the
-    detached numerical value recovery.
-    """
-    with fp32(distance):
-        ratio = distance / h0
-        small = ratio < beta
-        slope = torch.where(small, ratio.masked_fill(~small, 0.) / beta, 1.)
-        weighted = direction * weight
-        radial = weighted * slope
-        ordinary = radial / h0
-        tiny = torch.finfo(torch.float32).tiny
-        recover = (torch.isfinite(distance) & torch.isfinite(direction)
-                   & ((~torch.isfinite(ratio))
-                      | ((distance > 0) & ((ratio < tiny) | (slope < tiny)))
-                      | (~torch.isfinite(weighted)) | (~torch.isfinite(radial))
-                      | ((direction != 0) & (weighted.abs() < tiny))
-                      | ((distance > 0) & (direction != 0)
-                         & (radial.abs() < tiny))
-                      | (~torch.isfinite(ordinary))))
-        rm, re, bm, be, hm, he, wm, we, small = _thickness_binary_parts(
-            distance, beta, h0, weight, recover)
-        gm, ge = torch.frexp(direction.masked_fill(~recover, 0.))
-        # g*w/h0 times min(distance/(h0*beta), 1).
-        # All nonzero mantissas have ordinary magnitude; no reciprocal
-        # h0, weighted upstream or tiny slope is rounded separately.
-        base_m = gm * wm / hm
-        base_e = ge + we - he
-        alternate = _restore_fp32_units(
-            torch.where(small, base_m * rm / bm, base_m),
-            torch.where(small, base_e + re - be, base_e))
-        return torch.where(recover, alternate, ordinary)
-
-
 def _weighted_thickness_rho(distance: torch.Tensor, beta: float, h0: float,
                             weight: float) -> torch.Tensor:
-    """Shared FP32 thickness term for matching and differentiable recompute.
+    """Native FP32 weighted SmoothL1 of |h - h*| / h0 (DESIGN §5.2).
 
-    Positive scalars have already passed _cost_parameters. The disabled
-    term is handled by its caller; this helper never evaluates weight=0.
+    Scalars are validated by the cost entry points. The disabled term
+    retains a zero-gradient edge without evaluating an unnecessary ratio.
+    The same ordinary expression is used for detached tiles and live pairs.
     """
-    primal, tangent = torch.autograd.forward_ad.unpack_dual(distance)
-    b, h, w = (primal.new_tensor(v) for v in (beta, h0, weight))
-    if torch.is_grad_enabled() and primal.requires_grad:
-        value = _WeightedThicknessRho.apply(primal, b, h, w)
-    else:
-        value = _weighted_thickness_forward(primal, b, h, w)
-    if tangent is None:
-        return value
-    direction = _weighted_thickness_action(primal, b, h, w, tangent)
-    return torch.autograd.forward_ad.make_dual(value, direction)
+    with fp32(distance):
+        distance = distance.float()
+        if weight == 0.0:
+            return distance * 0.0
+        return weight * _rho_forward(distance / h0, distance.new_tensor(beta))
 
 
 def _scaled_nonnegative_mean(values: torch.Tensor, dim: int) -> torch.Tensor:
@@ -409,7 +267,6 @@ class _TermStageUnits(NamedTuple):
 
 class _PlateStageUnits(NamedTuple):
     corner: _TermStageUnits | None
-    thickness: _TermStageUnits | None
     total_candidate: bool = False
 
 
@@ -443,26 +300,6 @@ def _selected_corner_stage_units(chosen, physical, beta):
     mean = _d4_mean(radial)
     valid &= torch.isfinite(mean)
     return _TermStageUnits(valid, mean.masked_fill(~valid, 0.))
-
-
-@torch.no_grad()
-def _selected_thickness_stage_units(distance, physical, beta, h0, weight):
-    """Keep a selected tiny thickness penalty before physical rounding.
-
-    `distance` is the original stored FP32 absolute thickness difference;
-    the public matching cost and its analytic VJP remain unchanged.
-    A disabled term is never evaluated by this helper. Only finite,
-    positive differences with a finite tiny physical cost are eligible.
-    """
-    valid = (torch.isfinite(distance) & (distance > 0.)
-             & (physical >= 0.) & (physical < _STAGE_TINY_COST_BAND))
-    b, h, w = (distance.new_tensor(v) for v in (beta, h0, weight))
-    mantissa, exponent = _weighted_thickness_binary_value(
-        distance, b, h, w, valid)
-    working = _restore_fp32_units(
-        mantissa, exponent - _STAGE_PLATE_UNIT_EXPONENT)
-    valid &= torch.isfinite(working) & (working >= 0.)
-    return _TermStageUnits(valid, working.masked_fill(~valid, 0.))
 
 
 def _d4_corner_result(delta, beta, corner_indices, permutations, *,
@@ -758,17 +595,7 @@ def _pair_terms(pred_centers: torch.Tensor, ref_centers: torch.Tensor,
     delta = _recover_corner_products(delta, pred_centers, ref_centers,
                                      pred_products, ref_products)
     abs_h = (pred_h - ref_h).abs()
-    if thickness_weight == 0.0:
-        # A disabled loss must not evaluate an unneeded, potentially
-        # unrepresentable ratio. Keep a zero-gradient edge to thickness so
-        # direct callers can still backpropagate to the disabled head.
-        # abs_h is finite for finite positive FP32 plate dimensions.
-        weighted_h = abs_h * 0.0
-    else:
-        # Keep the whole weighted normalized term together: the
-        # intermediate ratio or radial derivative need not fit in FP32
-        # when the actual weighted cost and VJP do.
-        weighted_h = _weighted_thickness_rho(abs_h, beta, h0, thickness_weight)
+    weighted_h = _weighted_thickness_rho(abs_h, beta, h0, thickness_weight)
     corner = _d4_corner_result(
         delta, beta, corner_indices, permutations,
         collect_stage_units=collect_stage_units,
@@ -788,21 +615,11 @@ def _pair_terms(pred_centers: torch.Tensor, ref_centers: torch.Tensor,
         # Private, per-call metadata. Tuple replacement cannot retain a
         # stale direction, and stage dispatch requires an actual dual.
         terms._corner_direction = direction
-        if thickness_weight != 0. and ad.unpack_dual(abs_h).tangent is not None:
-            # The public total is evaluated lazily. The formal stage and
-            # sample reducers continue to use their own unrounded banks.
-            terms._joint_pair_parameters = (beta, h0, thickness_weight)
     if not collect_stage_units:
         return terms, None
-    # Only after the existing CPU matching prefilter, never in a matrix
-    # tile. The two terms have independent eligibility: one can be tiny
-    # while the other is an ordinary stored cost or a disabled term.
-    thickness_units = (_selected_thickness_stage_units(
-        abs_h.detach(), weighted_h.detach(), beta, h0, thickness_weight)
-        if thickness_weight != 0.0 else None)
-    # The detached forward-only stage workspace is retained until R22.
+    # Only the legacy corner workspace remains until the stage migration.
     assert corner.stage_units is not None
-    return terms, _PlateStageUnits(corner.stage_units, thickness_units)
+    return terms, _PlateStageUnits(corner.stage_units)
 
 
 @torch.no_grad()
@@ -968,7 +785,7 @@ def _match_plate_set(pred: Plate, target: Plate, beta: float, h0: float,
         # The scalar total may need recovery even when no tiny geometric
         # workspace or joint VJP was requested by the matched recompute.
         if stage_units is None:
-            stage_units = _PlateStageUnits(None, None)
+            stage_units = _PlateStageUnits(None)
         stage_units = stage_units._replace(total_candidate=True)
     return PlateMatch(row_idx, col_idx, terms), stage_units
 
@@ -1072,145 +889,49 @@ def _reduce_plate_values(values: torch.Tensor, weight: float, *,
 
 
 
-class _StageThicknessVJP(torch.autograd.Function):
-    """Attach the thickness derivative before a tiny sample-mean VJP rounds.
-
-    `value` already contains the complete original weighted Plate forward,
-    but its weighted-thickness input is detached. The original live corner
-    graph still receives grad_output unchanged. This edge differentiates
-    the same selected thickness differences, with the stage coefficient
-    and the plate count retained in binary units through the whole VJP.
-    No matching, metric, or public per-pair forward value is changed.
-    """
-
-    @staticmethod
-    def forward(ctx, value, distance, stage_weight, beta, h0, weight):
-        ctx.save_for_backward(distance, *(distance.new_tensor(v)
-                                          for v in (beta, h0, weight)))
-        ctx.stage_weight = float(np.float32(stage_weight))
-        ctx.count = distance.numel()
-        return value
-
-    @staticmethod
-    def backward(ctx, grad_output):
-        distance, beta, h0, weight = ctx.saved_tensors
-        with fp32(distance):
-            finite = torch.isfinite(distance) & torch.isfinite(grad_output)
-            rm, re, bm, be, hm, he, wm, we, small = _thickness_binary_parts(
-                distance, beta, h0, weight, finite)
-            gm, ge = torch.frexp(torch.where(finite, grad_output, 0.))
-            sm, se = math.frexp(ctx.stage_weight)
-            nm, ne = math.frexp(ctx.count)
-            # g * lambda / N * w / h0 * min(distance/(h0*beta), 1).
-            # The stage factor and N never form a physical FP32 quotient.
-            # Products of normalized mantissas stay comfortably in range.
-            base_m = ((gm * sm) * wm) / (nm * hm)
-            base_e = ge + se - ne + we - he
-            recovered = _restore_fp32_units(
-                torch.where(small, base_m * rm / bm, base_m),
-                torch.where(small, base_e + re - be, base_e))
-
-            # Nonfinite inputs retain the original propagation instead
-            # of being converted into a finite derivative. Actual finite
-            # training samples use the joint expression above.
-            ratio = distance / h0
-            quadratic = ratio < beta
-            slope = torch.where(quadratic, ratio.masked_fill(~quadratic, 0.) / beta, 1.)
-            original = (((grad_output * ctx.stage_weight) / ctx.count)
-                        * weight * slope) / h0
-            derivative = torch.where(finite, recovered, original)
-        return grad_output, derivative, None, None, None, None
-
-
 def _weighted_matched_plate_values(terms: PlateCostTerms, weight: float,
-                                   stage_units: _PlateStageUnits | None, *,
-                                   thickness_parameters: tuple[float, float, float] | None = None):
-    result = _reduce_matched_plate(
-        terms, weight, stage_units, thickness_parameters=thickness_parameters)
+                                   stage_units: _PlateStageUnits | None):
+    result = _reduce_matched_plate(terms, weight, stage_units)
     return result.metric, result.value
 
 
 def _reduce_matched_plate(terms: PlateCostTerms, weight: float,
                           stage_units: _PlateStageUnits | None, *,
-                          thickness_parameters: tuple[float, float, float] | None = None,
                           collect_total_units=False, _defer_direction=False):
-    # Preserve the complete old primal/reverse graph, then attach the
-    # selected physical actions before per-pair/stage rounding. A dual
-    # corner without our private selection metadata must not be silently
-    # substituted for a selected physical direction.
+    """Reduce live terms; native thickness keeps its ordinary derivative.
+
+    The old corner-only forward-AD selection remains transitional. Any
+    thickness tangent is taken from the native weighted term, never rebuilt
+    from the physical error or combined in a separate integer workspace.
+    """
     ad = torch.autograd.forward_ad
-    distance, tangent = ad.unpack_dual(terms.thickness_mae_normalized)
     corner, corner_tangent = ad.unpack_dual(terms.corner)
     weighted_h, weighted_h_tangent = ad.unpack_dual(terms.weighted_thickness)
+    if corner_tangent is None and weighted_h_tangent is None:
+        return _weighted_matched_plate_reduction(
+            terms, weight, stage_units, collect_total_units=collect_total_units)
+
     selected = (getattr(terms, "_corner_direction", None)
                 if corner_tangent is not None else None)
-    if (selected is None and corner_tangent is None and
-            (tangent is None or thickness_parameters is None) and
-            weighted_h_tangent is None):
-        return _reduce_matched_plate_primal(
-            terms, weight, stage_units, thickness_parameters=thickness_parameters,
-            collect_total_units=collect_total_units)
     if corner_tangent is not None and selected is None:
         raise NotImplementedError("stage corner forward AD requires selected geometry")
-    if weighted_h_tangent is not None and (tangent is None or thickness_parameters is None):
-        raise NotImplementedError("stage thickness forward AD requires thickness parameters")
+    distance = ad.unpack_dual(terms.thickness_mae_normalized).primal
     primal_terms = PlateCostTerms(corner, weighted_h, distance)
-    result = _reduce_matched_plate_primal(
-        primal_terms, weight, stage_units, thickness_parameters=thickness_parameters,
-        collect_total_units=collect_total_units)
+    result = _weighted_matched_plate_reduction(
+        primal_terms, weight, stage_units, collect_total_units=collect_total_units)
     if _defer_direction:
-        # The sample-level caller already has the unrounded joint action.
-        # Do not first round the Plate action, even as an unused tangent.
+        # Only the remaining corner/EOS joint caller may defer this action.
         return result
-    direction = None
-    if (selected is not None and tangent is not None and
-            thickness_parameters is not None and thickness_parameters[2] != 0.):
-        direction = _joint_plate_stage_direction(
-            selected, distance, tangent, weight, *thickness_parameters)
-    else:
-        if selected is not None:
-            direction = _corner_direction_action(selected, stage_weight=weight)
-        if tangent is not None and thickness_parameters is not None:
-            h_direction = _thickness_stage_direction(
-                distance, tangent, weight, *thickness_parameters)
-            direction = h_direction if direction is None else direction + h_direction
+
+    direction = (_corner_direction_action(selected, stage_weight=weight)
+                 if selected is not None else None)
+    if weighted_h_tangent is not None:
+        h_direction = weighted_h_tangent.mean() * weight
+        direction = h_direction if direction is None else direction + h_direction
     if direction is None:
         return result
     return _LossReduction(result.metric, ad.make_dual(result.value, direction),
                           result.tiny_units)
-
-
-def _reduce_matched_plate_primal(terms: PlateCostTerms, weight: float,
-                                 stage_units: _PlateStageUnits | None, *,
-                                 thickness_parameters: tuple[float, float, float] | None = None,
-                                 collect_total_units=False):
-    """Formal Plate reduction; only the legacy thickness VJP remains.
-
-    The selected live corner uses ordinary FP32 autograd through its
-    stage coefficient. The thickness-only special case is scheduled
-    for removal with the thickness/stage migrations.
-    """
-    distance = terms.thickness_mae_normalized
-    joint = (thickness_parameters is not None
-             and thickness_parameters[2] > 0.
-             and torch.is_grad_enabled() and distance.requires_grad
-             and float(np.float32(weight)) / distance.numel()
-                 < torch.finfo(torch.float32).tiny)
-    if joint:
-        # Detach only the thickness penalty's old derivative edge, not the
-        # actual selected distance or the corner/own-history computation.
-        # Reuse exactly the same forward, including any stage recovery.
-        result = _weighted_matched_plate_reduction(
-            terms._detach_weighted_thickness(),
-            weight, stage_units, collect_total_units=collect_total_units)
-        live = _StageThicknessVJP.apply(
-            result.value, distance, weight, *thickness_parameters)
-    else:
-        result = _weighted_matched_plate_reduction(
-            terms, weight, stage_units, collect_total_units=collect_total_units)
-        live = result.value
-
-    return _LossReduction(result.metric, live, result.tiny_units)
 
 
 def _weighted_matched_plate_reduction(terms: PlateCostTerms, weight: float,
@@ -1241,25 +962,16 @@ def _weighted_matched_plate_reduction(terms: PlateCostTerms, weight: float,
         active = (torch.isfinite(values).all() & (values >= 0.).all()
                   & torch.isfinite(metric) & (metric < _STAGE_TINY_COST_BAND))
         corner = stage_units.corner
-        thickness = stage_units.thickness
-        chosen_c = corner.valid & active
-        chosen_h = (thickness.valid & active if thickness is not None
-                    else torch.zeros_like(chosen_c))
-        chosen = chosen_c | chosen_h
-        # Only split rows where at least one term has valid recovery.
-        # Keep ordinary rows' stored total, including its original rounding.
-        # Neutralize unused values before converting to the tiny unit.
+        chosen = corner.valid & active
+        # Only selected legacy corner rows have a separate workspace.
+        # Thickness contributes its already computed FP32 physical term.
+        # Keep all other rows' stored total and neutralize unused lanes.
         shift = torch.full_like(values, -_STAGE_PLATE_UNIT_EXPONENT,
                                 dtype=torch.int32)
         stored = _restore_fp32_units(values.masked_fill(~active, 0.), shift)
-        stored_c = _restore_fp32_units(
-            terms.corner.masked_fill(~(chosen & ~chosen_c), 0.), shift)
         stored_h = _restore_fp32_units(
-            terms.weighted_thickness.masked_fill(~(chosen & ~chosen_h), 0.), shift)
-        work_c = torch.where(chosen_c, corner.value, stored_c)
-        work_h = (torch.where(chosen_h, thickness.value, stored_h)
-                  if thickness is not None else stored_h)
-        working = torch.where(chosen, work_c + work_h, stored)
+            terms.weighted_thickness.masked_fill(~chosen, 0.), shift)
+        working = torch.where(chosen, corner.value + stored_h, stored)
         # The physical per-pair cost has already rounded; averaging
         # those rounded values is not equivalent to rounding the sample
         # mean once. This matters even at the default stage weight 1.
@@ -1647,148 +1359,6 @@ def _corner_direction_action(selected, *, stage_weight=None):
         return value
 
 
-# The thickness stage has a rational derivative, unlike sigmoid. For a
-# finite stored distance x and direction d its common numerator is
-# d*x (quadratic) or d*h0*beta (linear). Multiply the signed sum by the
-# two stored weights and divide by N*h0*h0*beta. No intermediate rounded
-# slope, physical derivative, stage factor, or mean is required.
-_THICKNESS_DIRECTION_UNIT = -900
-_THICKNESS_DIRECTION_LIMBS = 50
-
-
-def _thickness_quadratic_mask(distance, beta, h0):
-    """Compare stored FP32 distances with the exact binary product h0*beta.
-
-    Python binary64 represents a product of two binary32 significands
-    exactly (at most 48 bits, exponent safely inside binary64). Round the
-    positive threshold *upward* to the next FP32 lattice point so the
-    strict comparison is exact on the stored FP32 distance lattice.
-    No FP64 device tensor or floating-point device division is involved.
-    """
-    threshold = float(np.float32(beta)) * float(np.float32(h0))
-    if threshold > torch.finfo(torch.float32).max:
-        return torch.isfinite(distance)
-    rounded = np.float32(threshold)
-    if float(rounded) < threshold:
-        rounded = np.nextafter(rounded, np.float32(np.inf), dtype=np.float32)
-    # Positive FP32 words are monotonically ordered as signed int32;
-    # negative zero also compares below every positive threshold. Compare
-    # storage bits instead of relying on subnormal FP comparisons.
-    word = int(rounded.view(np.int32))
-    return distance.resolve_neg().contiguous().view(torch.int32) < word
-
-
-def _accumulate_thickness_direction_block(quadratic_bank, linear_bank, a, t,
-                                          beta, h0, he, beta_word):
-    """Store d*x or d*h0*beta, with one group per destination row."""
-    finite = torch.isfinite(a) & torch.isfinite(t)
-    a = torch.where(finite, a, 0.)
-    t = torch.where(finite, t, 0.)
-    quadratic = _thickness_quadratic_mask(a, beta, h0)
-    _accumulate_direction_products(
-        quadratic_bank, t.masked_fill(~quadratic, 0.), a, 0,
-        unit_exponent=_THICKNESS_DIRECTION_UNIT)
-    # Multiply the linear bank by h0's integer significand below.
-    # Its power of two is included here, so both banks share units.
-    _accumulate_direction_products(
-        linear_bank, t.masked_fill(quadratic, 0.),
-        torch.full_like(t, beta_word, dtype=torch.int32).view(torch.float32),
-        he - 24, unit_exponent=_THICKNESS_DIRECTION_UNIT)
-    _carry_product_digits(quadratic_bank)
-    _carry_product_digits(linear_bank)
-
-
-@torch.no_grad()
-def _thickness_direction_numerator(distance, tangent, beta, h0):
-    """Signed sum of d*x or d*h0*beta in 2**-900 units, unweighted.
-
-    Fifty radix-2**30 limbs cover the full finite FP32 factor range
-    and an int64-sized element count. Carry each bounded block before
-    multiplying by the stored h0 significand.
-    """
-    x = distance.reshape(-1)
-    d = tangent.reshape(-1)
-    hm, he = math.frexp(float(np.float32(h0)))
-    hi = int(hm * (1 << 24))
-    beta_word = int(np.float32(beta).view(np.int32))
-    bank = torch.zeros((2, _THICKNESS_DIRECTION_LIMBS), dtype=torch.int64,
-                       device=x.device)
-    for start in range(0, x.numel(), _EOS_DIRECTION_CHUNK):
-        a = x[start:start + _EOS_DIRECTION_CHUNK]
-        t = d[start:start + _EOS_DIRECTION_CHUNK]
-        _accumulate_thickness_direction_block(
-            bank[:1], bank[1:], a, t, beta, h0, he, beta_word)
-    bank[1:].mul_(hi)
-    _carry_product_digits(bank[1:])
-    numerator = bank[:1] + bank[1:]
-    _carry_product_digits(numerator)
-    return numerator
-
-
-@torch.no_grad()
-def _recover_thickness_stage_direction(distance, tangent, stage_weight, beta, h0, weight):
-    """One final FP32 round of the signed rational thickness stage action."""
-    bm, be = math.frexp(float(np.float32(beta)))
-    hm, he = math.frexp(float(np.float32(h0)))
-    wm, we = math.frexp(float(np.float32(weight)))
-    sm, se = math.frexp(float(np.float32(stage_weight)))
-    bi, hi, wi, si = (int(m * (1 << 24)) for m in (bm, hm, wm, sm))
-    numerator = _thickness_direction_numerator(distance, tangent, beta, h0)
-    numerator.mul_(wi)
-    _carry_product_digits(numerator)
-    numerator.mul_(si)
-    magnitude, negative = _radix_magnitude(numerator)
-    # Sequential exact integer division is floor of the product divisor;
-    # any discarded remainder contributes the sticky bit, not another
-    # intermediate rounding. All divisors individually fit int64.
-    sticky = torch.zeros_like(negative)
-    for divisor in (distance.numel(), hi, hi, bi):
-        magnitude, remainder = _divide_direction_radix(magnitude, divisor)
-        sticky |= remainder
-    unit = _THICKNESS_DIRECTION_UNIT + we + se - 2 * he - be + 24
-    rounded = _round_fp32_radix(magnitude, unit, extra_sticky=sticky)
-    bits = rounded.view(torch.int32) | (negative.to(torch.int32) << 31)
-    return bits.view(torch.float32).reshape(())
-
-
-def _ordinary_thickness_stage_direction(distance, tangent, stage_weight, beta, h0, weight):
-    if weight == 0.:
-        return (tangent * 0.).mean() * stage_weight
-    b, h, w = (distance.new_tensor(v) for v in (beta, h0, weight))
-    return (_weighted_thickness_action(distance, b, h, w, tangent)
-            .mean() * stage_weight)
-
-
-def _thickness_stage_direction(distance, tangent, stage_weight, beta, h0, weight):
-    """Joint thickness action with a live ordinary mixed-AD graph."""
-    with fp32(distance):
-        ordinary = _ordinary_thickness_stage_direction(
-            distance, tangent, stage_weight, beta, h0, weight)
-        if weight == 0.:
-            return ordinary
-        with torch.no_grad():
-            recovered = _recover_thickness_stage_direction(
-                distance.detach(), tangent.detach(), stage_weight, beta, h0, weight)
-            finite = torch.isfinite(distance).all() & torch.isfinite(tangent).all()
-            value = torch.where(finite, recovered, ordinary.detach())
-        if torch.is_grad_enabled() and ordinary.requires_grad:
-            return _RecoveredForwardValue.apply(ordinary, value)
-        return value
-
-
-# Cross-term stage derivative. Let C be the unweighted corner numerator
-# (including its normalized radial factors), H the unweighted thickness
-# numerator, N the matched count, and w the stored thickness weight:
-#
-#    lambda * (C*h0**2/4 + H*w) / (N*h0**2*beta).
-#
-# Both C and H are signed integer sums in different binary units. Align
-# their *undivided* magnitudes to a common unit; a sticky bit from a
-# separate division cannot preserve cancellation with the opposite term.
-_JOINT_PLATE_DIRECTION_UNIT = -1100
-_JOINT_PLATE_DIRECTION_LIMBS = 68
-
-
 def _add_shifted_direction_bank(destination, source, shift, factors):
     """Add a signed radix bank times nonnegative integer factors and 2**shift.
 
@@ -1810,136 +1380,6 @@ def _add_shifted_direction_bank(destination, source, shift, factors):
         _carry_product_digits(work)
     destination.add_(torch.where(negative[:, None], -work, work))
     _carry_product_digits(destination)
-
-
-@torch.no_grad()
-def _finish_joint_plate_direction(corners, thickness, stage_weight, beta, h0, weight, count):
-    """One signed rational rounding, independently for each numerator row.
-
-    count is the number of plates represented by each row (one for public
-    paired costs, N for the formal stage). The existing 68-limb range
-    covers both uses, including extreme stored scalar coefficients.
-    """
-    bm, be = math.frexp(float(np.float32(beta)))
-    hm, he = math.frexp(float(np.float32(h0)))
-    wm, we = math.frexp(float(np.float32(weight)))
-    sm, se = math.frexp(float(np.float32(stage_weight)))
-    bi, hi, wi, si = (int(m * (1 << 24)) for m in (bm, hm, wm, sm))
-    unit = _JOINT_PLATE_DIRECTION_UNIT
-    numerator = torch.zeros((corners.shape[0], _JOINT_PLATE_DIRECTION_LIMBS),
-                            dtype=torch.int64, device=corners.device)
-    # h0**2/4 = hi**2 * 2**(2*he-50).
-    _add_shifted_direction_bank(numerator, corners,
-        _CORNER_DIRECTION_UNIT + 2 * he - 50 - unit, (hi, hi))
-    _add_shifted_direction_bank(numerator, thickness,
-        _THICKNESS_DIRECTION_UNIT + we - 24 - unit, (wi,))
-    numerator.mul_(si)
-    magnitude, negative = _radix_magnitude(numerator)
-    sticky = torch.zeros_like(negative)
-    for divisor in (count, hi, hi, bi):
-        if divisor != 1:
-            magnitude, remainder = _divide_direction_radix(magnitude, divisor)
-            sticky |= remainder
-    # lambda/(h0**2*beta) = si/(hi**2*bi) * 2**(se-2*he-be+48).
-    output_unit = unit + se - 2 * he - be + 48
-    rounded = _round_fp32_radix(magnitude, output_unit, extra_sticky=sticky)
-    bits = rounded.view(torch.int32) | (negative.to(torch.int32) << 31)
-    return bits.view(torch.float32)
-
-
-@torch.no_grad()
-def _recover_joint_plate_stage_direction(selected, distance, tangent, stage_weight,
-                                         beta, h0, weight):
-    """Joint signed Plate stage action with one final rational FP32 rounding."""
-    corners = _recover_corner_direction(selected, stage_weight, return_stage_bank=True)
-    thickness = _thickness_direction_numerator(distance, tangent, beta, h0)
-    return _finish_joint_plate_direction(
-        corners, thickness, stage_weight, beta, h0, weight, distance.numel()).reshape(())
-
-
-@torch.no_grad()
-def _recover_joint_plate_pair_direction(selected, distance, tangent, fallback,
-                                        beta, h0, weight):
-    """Independent signed numerator banks, bounded by the coordinate budget.
-
-    A nonfinite input invalidates only its pair, not neighboring finite
-    pairs. Preserve the actual previous component direction on that row.
-    No global row compaction or device-to-host finite check is required.
-    """
-    x = selected.vector.detach().reshape(-1, 4, 3)
-    d = selected.tangent.detach().reshape(-1, 4, 3)
-    wide = None if selected.wide is None else selected.wide.reshape(-1, 4)
-    h, dh = distance.detach().reshape(-1), tangent.detach().reshape(-1)
-    fallback = fallback.detach().reshape(-1)
-    hm, he = math.frexp(float(np.float32(h0)))
-    hi = int(hm * (1 << 24))
-    beta_word = int(np.float32(beta).view(np.int32))
-    rows = max(1, _EOS_DIRECTION_CHUNK // 12)
-    values = []
-    for start in range(0, h.numel(), rows):
-        stop = start + rows
-        a, t = x[start:stop], d[start:stop]
-        v, dv = h[start:stop], dh[start:stop]
-        w = None if wide is None else wide[start:stop]
-        finite = (torch.isfinite(a).all((-2, -1)) & torch.isfinite(t).all((-2, -1))
-                  & torch.isfinite(v) & torch.isfinite(dv))
-        corners = torch.zeros((v.numel(), _CORNER_DIRECTION_LIMBS),
-                              dtype=torch.int64, device=v.device)
-        quadratic = torch.zeros((v.numel(), _THICKNESS_DIRECTION_LIMBS),
-                                dtype=torch.int64, device=v.device)
-        linear = torch.zeros_like(quadratic)
-        _accumulate_corner_direction_block(corners, a, t, w, beta)
-        _accumulate_thickness_direction_block(
-            quadratic, linear, v, dv, beta, h0, he, beta_word)
-        linear.mul_(hi)
-        _carry_product_digits(linear)
-        quadratic.add_(linear)
-        _carry_product_digits(quadratic)
-        recovered = _finish_joint_plate_direction(
-            corners, quadratic, 1., beta, h0, weight, 1)
-        values.append(torch.where(finite, recovered, fallback[start:stop]))
-    return torch.cat(values).reshape(distance.shape)
-
-
-def _joint_plate_pair_direction(selected, distance, tangent, live, beta, h0, weight):
-    """Correct only the public total JVP, preserving its original mixed graph."""
-    if (selected.vector.shape != (*distance.shape, 4, 3)
-            or selected.tangent.shape != selected.vector.shape
-            or distance.shape != tangent.shape or distance.shape != live.shape
-            or float(np.float32(selected.beta)) != float(np.float32(beta))):
-        raise ValueError("joint paired direction requires aligned selected geometry")
-    with fp32(distance):
-        recovered = _recover_joint_plate_pair_direction(
-            selected, distance, tangent, live, beta, h0, weight)
-        if torch.is_grad_enabled() and live.requires_grad:
-            return _RecoveredForwardValue.apply(live, recovered)
-        return recovered
-
-
-def _joint_plate_stage_direction(selected, distance, tangent, stage_weight,
-                                 beta, h0, weight):
-    """Finite simultaneous corner/thickness JVP; retain the ordinary live graph."""
-    if (float(np.float32(selected.beta)) != float(np.float32(beta)) or
-            selected.vector.numel() != 12 * distance.numel() or
-            distance.shape != tangent.shape):
-        raise ValueError("joint Plate direction requires matching stage geometry and beta")
-    with fp32(distance):
-        corner, finite = _ordinary_corner_direction(selected, stage_weight)
-        finite = finite & torch.isfinite(distance).all() & torch.isfinite(tangent).all()
-        # Explicitly preserve the previous per-term propagation for genuine
-        # nonfinite inputs. This branch introduces a device scalar read
-        # only for the simultaneous-dual path, never for ordinary training.
-        if not bool(finite.item()):
-            return (_corner_direction_action(selected, stage_weight=stage_weight)
-                    + _thickness_stage_direction(distance, tangent, stage_weight,
-                                                 beta, h0, weight))
-        ordinary = corner + _ordinary_thickness_stage_direction(
-            distance, tangent, stage_weight, beta, h0, weight)
-        value = _recover_joint_plate_stage_direction(
-            selected, distance, tangent, stage_weight, beta, h0, weight)
-        if torch.is_grad_enabled() and ordinary.requires_grad:
-            return _RecoveredForwardValue.apply(ordinary, value)
-        return value
 
 
 @torch.no_grad()
@@ -2139,51 +1579,29 @@ def _combine_sample_loss(plate: _LossReduction, eos: _LossReduction) -> torch.Te
 
 
 @torch.no_grad()
-def _recover_sample_joint_direction(selected, distance, tangent, signed, direction,
-                                    plate_weight, eos_weight, beta, h0, thickness_weight):
-    """Combine the actual stored finite factors before any branch division.
+def _recover_sample_joint_direction(selected, signed, direction,
+                                    plate_weight, eos_weight):
+    """Legacy corner/EOS-only joint action, pending the R23 migration.
 
-    For N matched plates, let C, H and E be the existing signed corner,
-    thickness and balanced-EOS numerators in their own binary units:
-        lambda_p*C/(4*N*beta)
-      + lambda_p*w*H/(N*h0**2*beta)
-      + lambda_e*E/(2*N).
-    Write every positive FP32 scalar as i*2**(e-24). A shared integer
-    denominator N*hi*hi*bi preserves even cancellation between terms
-    with different stage weights and non-power-of-two coefficients.
-    The exponent shifts below include all corresponding powers of two.
-
-    Banks and factors remain on-device int64 (except scalar metadata).
-    The host-derived common unit and width cover entire source banks,
-    all scalar multipliers, signed carry and the adjacent rounding digit.
-    No per-branch division, physical rounding, or FP64 tensor is needed.
+    No thickness contribution is reconstructed here: a native thickness
+    tangent uses the ordinary component sum in _reduce_sample_objective.
     """
     def parts(value):
         m, e = math.frexp(float(np.float32(value)))
         return int(m * (1 << 24)), e
 
-    bi, be = parts(beta)
-    hi, he = parts(h0)
+    bi, be = parts(selected.beta)
     pi, pe = parts(plate_weight)
     ei, ee = parts(eos_weight)
     count = signed.numel() - 1
-    contributions = []
-    if selected is not None:
-        corners = _recover_corner_direction(selected, plate_weight, return_stage_bank=True)
-        contributions.append((corners, _CORNER_DIRECTION_UNIT + pe - be - 2,
-                              (pi, hi, hi)))
-    if tangent is not None and thickness_weight != 0.:
-        wi, we = parts(thickness_weight)
-        thickness = _thickness_direction_numerator(distance, tangent, beta, h0)
-        contributions.append((thickness,
-                              _THICKNESS_DIRECTION_UNIT + pe + we - 2*he - be + 24,
-                              (pi, wi)))
+    corners = _recover_corner_direction(selected, plate_weight, return_stage_bank=True)
     eos = _balanced_eos_direction_numerator(signed, direction)
-    contributions.append((eos, _EOS_DIRECTION_UNIT + ee - 25, (ei, hi, hi, bi)))
-
-    # At least one guard bit below the smallest FP32 output quantum,
-    # and never shift a participating source to the right. Two spare
-    # radix limbs cover sum/carry and the adjacent final rounding digit.
+    # Common denominator N*bi for lambda_p*C/(4*N*beta)
+    # and lambda_e*E/(2*N).
+    contributions = (
+        (corners, _CORNER_DIRECTION_UNIT + pe - be - 2, (pi,)),
+        (eos, _EOS_DIRECTION_UNIT + ee - 25, (ei, bi)),
+    )
     unit = min(-150, *(exponent for _, exponent, _ in contributions))
     limbs = max(
         (-149 - unit) // 30 + 2,
@@ -2192,10 +1610,9 @@ def _recover_sample_joint_direction(selected, distance, tangent, signed, directi
     numerator = torch.zeros((1, limbs), dtype=torch.int64, device=signed.device)
     for bank, exponent, factors in contributions:
         _add_shifted_direction_bank(numerator, bank, exponent - unit, factors)
-
     magnitude, negative = _radix_magnitude(numerator)
     sticky = torch.zeros_like(negative)
-    for divisor in (count, hi, hi, bi):
+    for divisor in (count, bi):
         magnitude, remainder = _divide_direction_radix(magnitude, divisor)
         sticky |= remainder
     rounded = _round_fp32_radix(magnitude, unit, extra_sticky=sticky)
@@ -2203,69 +1620,47 @@ def _recover_sample_joint_direction(selected, distance, tangent, signed, directi
     return bits.view(torch.float32).reshape(())
 
 
-def _sample_joint_direction(selected, distance, tangent, logits, eos_tangent,
-                            plate_weight, eos_weight, beta, h0, thickness_weight):
-    """Finite simultaneous Plate/EOS action, or None for the old fallback.
-
-    Only called for actual geometry and EOS duals in the formal sample
-    objective. Keep the ordinary analytic mixed-AD graph; genuine
-    nonfinite operands must still propagate through the original branch
-    reducers rather than being silently masked in the integer banks.
-    """
+def _sample_joint_direction(selected, logits, eos_tangent, plate_weight, eos_weight):
+    """Remaining finite corner/EOS-only joint action, or None for fallback."""
     count = logits.numel() - 1
-    if (count < 1 or logits.shape != eos_tangent.shape or distance.numel() != count
-            or (tangent is not None and tangent.shape != distance.shape)
-            or (selected is not None and
-                (selected.vector.numel() != 12*count or
-                 selected.vector.shape != selected.tangent.shape or
-                 float(np.float32(selected.beta)) != float(np.float32(beta))))):
+    if (count < 1 or logits.shape != eos_tangent.shape
+            or selected.vector.numel() != 12*count
+            or selected.vector.shape != selected.tangent.shape):
         raise ValueError("joint sample direction requires the same matched and ADD count")
     with fp32(logits):
         signed, direction = _signed_eos_direction(logits, eos_tangent)
-        finite = torch.isfinite(signed).all() & torch.isfinite(direction).all()
-        if selected is not None:
-            finite = (finite & torch.isfinite(selected.vector).all()
-                      & torch.isfinite(selected.tangent).all())
-        if tangent is not None:
-            finite = finite & torch.isfinite(distance).all() & torch.isfinite(tangent).all()
+        finite = (torch.isfinite(signed).all() & torch.isfinite(direction).all()
+                  & torch.isfinite(selected.vector).all()
+                  & torch.isfinite(selected.tangent).all())
         if not bool(finite.item()):
             return None
-        ordinary = _ordinary_eos_direction(signed, direction, eos_weight)
-        if selected is not None:
-            corner, _ = _ordinary_corner_direction(selected, plate_weight)
-            ordinary = ordinary + corner
-        if tangent is not None:
-            ordinary = ordinary + _ordinary_thickness_stage_direction(
-                distance, tangent, plate_weight, beta, h0, thickness_weight)
+        corner, _ = _ordinary_corner_direction(selected, plate_weight)
+        ordinary = corner + _ordinary_eos_direction(signed, direction, eos_weight)
         recovered = _recover_sample_joint_direction(
-            selected, distance, tangent, signed, direction,
-            plate_weight, eos_weight, beta, h0, thickness_weight)
+            selected, signed, direction, plate_weight, eos_weight)
         if torch.is_grad_enabled() and ordinary.requires_grad:
             return _RecoveredForwardValue.apply(ordinary, recovered)
         return recovered
 
 
 def _reduce_sample_objective(terms, stage_units, logits, plate_weight, eos_weight,
-                             thickness_parameters, *, collect_total_units=False):
-    """Formal primal/VJP and, when needed, a single joint sample JVP."""
+                             *, collect_total_units=False):
+    """Formal primal/VJP and transitional corner/EOS-only direction."""
     ad = torch.autograd.forward_ad
     eos_primal, eos_tangent = ad.unpack_dual(logits)
     joint = None
     if eos_tangent is not None:
-        distance, tangent = ad.unpack_dual(terms.thickness_mae_normalized)
+        _, h_tangent = ad.unpack_dual(terms.weighted_thickness)
         _, corner_tangent = ad.unpack_dual(terms.corner)
         selected = (getattr(terms, "_corner_direction", None)
                     if corner_tangent is not None else None)
-        if (selected is not None or
-                (tangent is not None and thickness_parameters[2] != 0.)):
+        if selected is not None and h_tangent is None:
             joint = _sample_joint_direction(
-                selected, distance, tangent, eos_primal, eos_tangent,
-                plate_weight, eos_weight, *thickness_parameters)
-    # Defer only if a valid joint action was actually computed. This keeps
-    # the ordinary and all one-branch/nonfinite paths exactly as before,
-    # including the existing primal recovery and custom reverse rules.
+                selected, eos_primal, eos_tangent, plate_weight, eos_weight)
+    # When thickness carries a native tangent, sum the component actions
+    # instead of reconstructing or replacing its derivative.
     plate = _reduce_matched_plate(
-        terms, plate_weight, stage_units, thickness_parameters=thickness_parameters,
+        terms, plate_weight, stage_units,
         collect_total_units=collect_total_units, _defer_direction=joint is not None)
     eos = _reduce_balanced_eos(
         logits, eos_weight, collect_total_units=collect_total_units,
@@ -2367,7 +1762,7 @@ def sample_training_loss(model, points: torch.Tensor, point_mask: torch.Tensor,
             logits = _eos_vector(eos_logits)
             loss, plate_loss, eos_loss = _reduce_sample_objective(
                 terms, stage_units, logits, lambda_plate, lambda_eos,
-                (beta, h0, thickness_weight), collect_total_units=collect_total_units)
+                collect_total_units=collect_total_units)
             if not bool(torch.isfinite(loss).item()):
                 raise FloatingPointError("non-finite training loss")
             if not loss.requires_grad:

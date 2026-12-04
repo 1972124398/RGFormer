@@ -4,16 +4,29 @@
 
 | 项目 | 状态 |
 |---|---|
-| 工程版本 | `4.1.368` |
-| 当前生产基线 | `EC-368` |
-| 本轮输入 Git commit | `1d876cd27a6d26df18264c3a087f5ee48860b5a7` |
-| 最近完成 | `R18 / EC-368 / v4.1.368`（代码与 CPU smoke 完成） |
-| 下一轮计划 | `R19 / EC-369 / v4.1.369` |
+| 工程版本 | `4.1.369` |
+| 当前生产基线 | `EC-369` |
+| 本轮输入 Git commit | `b6021f73bce32219613734cd58c2b29fb00bda64` |
+| 最近完成 | `R19 / EC-369 / v4.1.369`（代码与 CPU smoke 完成） |
+| 下一轮计划 | `R20 / EC-370 / v4.1.370` |
 | 唯一施工计划 | `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md` |
 | 正式技术规范 | `RGFormer_DESIGN_v4.1.1.md` |
 | 正式数据规范 | `RGFormer_DATA_SPEC_v1.1.1.md` |
 
-R01 曾建立真实 CPU smoke optimizer-update 基线；R18 已完成 D4 实际 detached 选择与 live 重算的原生 FP32 迁移，26 项相关 CPU 功能/过渡测试及一次实际 smoke update 通过。版本递增仅标识计划内施工完成，不代表模型已经从真实工业数据学会或收敛。
+R01 曾建立真实 CPU smoke optimizer-update 基线；R19 已完成共享原生 FP32 厚度代价及实际阶段反向迁移，25 项相关 CPU 功能/过渡检查和一次实际 smoke update 通过。版本递增仅标识计划内施工完成，不代表模型已经从真实工业数据学会或收敛。
+
+## R19 实际施工结果
+
+- `losses.py` 的 `_weighted_thickness_rho` 直接用 FP32 `thickness_weight × SmoothL1(abs(h-h*)/h0, beta)`，复用 R17 的原生径向分段核。在匹配矩阵与选中 live 重算中使用同一公式；当权重为 0 时直接返回与绝对误差相连的零项，不求无用比值，原 thickness head 的直接零梯度和原 MAE 保留。
+- 删除 `_WeightedThicknessRho`、厚度专用指数/整数恢复、`_StageThicknessVJP`、独立厚度 stage units、配对/阶段联合厚度方向及其 metadata；阶段反向直接使用同一 live weighted thickness，不再 detach 后重建解析梯度。`PlateCostTerms` 仍为原三字段 tuple，`total` 为两项直接相加。原生厚度 tangent 如进入过渡阶段接口，仅作普通 mean 和 stage 系数乘法；尚未迁移的角点/EOS-only legacy 方向保留到 R21–R24。
+- 保持数据库 metadata 的 `thickness_median_normalized` 与 size floor 所确定的固定 h0、实际阶段 beta/权重、正负误差、原尺度 `thickness_mae_normalized`（不除 h0）、非有限代价拒绝，以及 D4、全局一次 Hungarian、二维分块/host 矩阵、完整 N+1、参数结构和公开接口。未重新估计数据库统计，未修改正式配置、DESIGN 或 DATA_SPEC。
+- 旧极端厚度位级、联合次正规补偿和混合高阶 AD 契约按计划退出；不把这些当作新验收任务。正常有限范围内由原生 FP32 舍入和一阶梯度决定结果。
+
+25 项直接相关及过渡 CPU 功能测试全部通过（0 失败、0 跳过，unittest 7.655 s）。覆盖相同厚度、正负误差、quadratic/beta/linear、权重零和原 MAE、厚度区分相同中面的真实 Hungarian、不同 tile、选中 live 预测及参考梯度、非默认阶段系数和 beta、FP32/BF16 checkpoint、实际数据库 h0、真实厚度 head 反向、完整 N+1 和旧角点/EOS-only 方向兼容。首次联调的 3 项真实模型混合 AD 用例各有 FP32/BF16 的 `aten::silu_backward` forward-AD 不支持错误；按 R04 已退出高阶契约，将独立方向检查与普通反向分开后全部通过。未加入新的混合 AD 补偿。完整历史测试未运行。
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0。使用现有 `python diagnose.py train --config configs/smoke.yaml --device cpu --ema-device cpu --updates 1 --skip-generation` 在独立临时目录实际完成 EC-369 CPU smoke，`status=completed`，版本 4.1.369，h0=0.02；抽取 `sample_004`（64 有效点、1 板）、`sample_005`（3 有效点、2 板），2 个 micro-batch、2 次 backward、1 次 AdamW step、Weight EMA 更新。总 loss `0.4004482925`，Plate `0.2877392992`，EOS `1.1270900369`，加权厚度 `0.0035990886`，原尺度厚度 MAE `0.0037496442`，grad_norm `0.2804075480`；总 loss、Plate、EOS 与 grad_norm 按记录精度和 EC-368 一致。update interval `1.171 s`（2 threads，不作性能比较）。生成跳过；原诊断输出未打包。
+
+目标 Windows/CUDA BF16、正式容量、真实数据库供数/学习、真实自主 EOS、部署/日志及 R11 剩余事项仍待统一验收。目标设备运行中合并确认普通厚度匹配/反向、正负误差与实际 h0/阶段 beta、零权重及原 MAE。当前 CUDA 不可用；不声称真实学习、EOS、性能或完整历史套件已通过。
 
 ## R18 实际施工结果
 
@@ -191,6 +204,7 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0，CUDA �
 
 | 版本 / EC | 实际结果 | 尚未证明的内容 |
 |---|---|---|
+| v4.1.369 / EC-369 | 共享原生 FP32 厚度代价及 live 阶段反向、真实 h0、权重 0 与原尺度 MAE；25 项相关 CPU 检查及实际 AdamW/EMA update 通过 | 目标 CUDA/BF16、正式容量、真实学习、自主 EOS；剩余匹配和阶段辅助按 R20–R24 迁移 |
 | v4.1.368 / EC-368 | D4 直接四项均值/min、选中 live gather/重算、普通 corner+thickness；26 项相关 CPU 功能/过渡测试及实际 AdamW/EMA update 通过 | 目标 CUDA/BF16、正式容量、真实学习、自主 EOS；厚度、阶段和旧方向按 R19–R24 迁移 |
 | v4.1.367 / EC-367 | 原生 FP32 径向 SmoothL1、实际 D4 live 重算及阶段角点普通反向；20 项直接功能测试、8 项过渡测试及实际 AdamW/EMA update 通过 | 目标 CUDA/BF16、正式容量、真实学习、自主 EOS；剩余损失辅助按 R18–R24 迁移 |
 | v4.1.366 / EC-366 | Plate/预测元数据与有限值 guard 集中；50 项相关 CPU 测试及一次实际 AdamW/EMA update 完成 | 目标 CUDA/BF16、正式容量、真实学习、自主 EOS；旧损失辅助按 R17–R24 迁移 |
@@ -217,7 +231,7 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0，CUDA �
 
 ## 环境与真实训练状态
 
-R01–R10、R12–R18 的实际 CPU 施工环境为 Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，不具备目标 CUDA 验证条件。R11 当轮环境缺少 PyTorch，未执行其全部指定距离验证；R12–R18 已在有 PyTorch 的环境完成各自相关测试和实际 CPU smoke，R11 剩余待验按 `DEFERRED_VALIDATION.md` 合并处理。
+R01–R10、R12–R19 的实际 CPU 施工环境为 Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，不具备目标 CUDA 验证条件。R11 当轮环境缺少 PyTorch，未执行其全部指定距离验证；R12–R19 已在有 PyTorch 的环境完成各自相关测试和实际 CPU smoke，R11 剩余待验按 `DEFERRED_VALIDATION.md` 合并处理。
 
 目标环境为 Windows 11 / Python 3.11 / PyTorch 2.10.0 官方 cu128 / RTX 50 系列单卡，尚需在实际设备确认安装、CUDA、BF16 和运行兼容性。
 
@@ -238,8 +252,8 @@ R01–R10、R12–R18 的实际 CPU 施工环境为 Linux / Python 3.13.5 / PyTo
 - 已将活动状态、近期报告和待验事项压缩为当前有效信息。
 - 旧审计清单、重复施工检查报告、旧方案及样例校验脚本退出活动目录；Git 历史仍可追溯。
 - 尚有关联的历史测试源码继续保留至后续迁移轮；R08 与 R09 分别将已退役的池化、消息归约极端精确舍入/高阶 AD 专项替换为普通公式与真实调用方测试。
-- `VERSION` 与 `rgformer.__version__` 已同步更新为 `4.1.368`；本轮真实诊断已报告该版本。
+- `VERSION` 与 `rgformer.__version__` 已同步更新为 `4.1.369`；本轮真实诊断已报告该版本。
 
-## 下一步：R19 / EC-369
+## 下一步：R20 / EC-370
 
-按 v4.1 计划迁移厚度代价。R18 已使 D4 选择、匹配后角点和 public pair total 使用普通 FP32 公式。R19 集中处理 `_weighted_thickness_rho` / `_WeightedThicknessRho` 及其必要实际调用闭包，使用 `thickness_weight × SmoothL1(abs(h-h*)/h0, beta)`；保留实际数据库 h0、阶段 beta、权重 0、误差正负与原归一化 MAE 日志。不改变正式厚度目标或重新估计库统计。其余全局匹配与 stage/EOS 辅助依 R20–R24 推进。
+R20 / EC-370 / v4.1.370，全局 Hungarian 及有界矩阵：保留二维 pair_chunk、同一成本核、一次全局 SciPy Hungarian、非有限代价拒绝及 EC-350 host float64 存储 FP32 代价的资源路径；简化 stage tiny-unit prefilter 和私有返回工作区，不扩大缓存或提前改变阶段/EOS 数学。

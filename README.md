@@ -1,8 +1,8 @@
 # RGFormer · 训练优先重构版
 
-**当前版本：** `v4.1.368 / EC-368`
+**当前版本：** `v4.1.369 / EC-369`
 
-**下一轮：** `R19 / EC-369 / v4.1.369`
+**下一轮：** `R20 / EC-370 / v4.1.370`
 
 **施工计划：** `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md`
 
@@ -20,6 +20,8 @@ R11 完成普通 FP32 距离及平方距离的原生化：`torch.linalg.vector_n
 R17 将实际 detached 匹配及选中 live 四角的径向 SmoothL1 恢复为原生 FP32 norm + beta 分段，移除径向宽值/微小值解析反向和阶段角点 VJP；全局 Hungarian、相对角点、实际 stage beta、完整 N+1 与参数结构保持。D4 detached 值修复、厚度、stage/EOS 剩余独立辅助按 R18–R24 继续。20 项直接功能测试、8 项保留过渡测试及实际 CPU AdamW/Weight EMA update 完成；目标 CUDA、正式容量、真实学习及自主 EOS 仍待统一验证。
 
 R18 将 D4 恢复为一次 FP32 4×4 径向代价表、八种直接四角均值/min 和选中原始 live 四角重算；移除 D4 tiny/joint 值修复，普通每对代价直接相加角点与加权厚度。保留八种等价表示、全局 Hungarian、原几何梯度、二维分块及 host 资源路径；26 项相关 CPU 功能/过渡测试及一次实际 AdamW/Weight EMA update 完成。厚度与阶段/EOS 剩余辅助按 R19–R24 继续；目标设备和真实训练仍待统一验证。
+
+R19 将实际厚度代价恢复为原生 FP32 `thickness_weight × SmoothL1(abs(h-h*)/h0, beta)`，移除厚度专用值/梯度/方向恢复以及匹配阶段的厚度补偿边；匹配与 live 重算共用同一公式，保留实际数据库 h0、stage beta、权重为零和不除 h0 的原 MAE。25 项相关 CPU 功能/过渡检查和一次实际 AdamW/Weight EMA update 完成；总 loss 与 grad_norm 按记录精度和 EC-368 一致。剩余匹配、角点和 stage/EOS 辅助按 R20–R24 继续，目标 CUDA、正式容量和真实学习仍待统一验收。
 
 ## 项目入口
 
