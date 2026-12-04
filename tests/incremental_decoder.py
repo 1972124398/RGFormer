@@ -816,6 +816,81 @@ class TestIncrementalIntegration(unittest.TestCase):
         loss = outputs[-1].geometry_raw.square().mean()+outputs[-1].eos_logits.mean()
         return loss, memory, states, outputs
 
+    def test_shared_encode_entry_and_runtime_switches(self):
+        """The standalone banks and production sequence share one encoder."""
+        from rgformer.model import encode_memories
+        from rgformer.memory import Memory, MemoryBanks
+        from rgformer.config import MODULE_GROUPS
+
+        model = self.model().train()
+        xyz, mask = self.inputs()
+        # Runtime ownership includes both incoming and returned mappings.
+        initial = model.runtime_settings()
+        incoming = model.runtime_settings()
+        model.set_runtime(**incoming)
+        incoming["compute"]["attention_query_chunk"] += 1
+        incoming["checkpoint"]["decoder"] = True
+        self.assertEqual(model.runtime_settings(), initial)
+        snapshot = model.runtime_settings()
+        snapshot["compute"]["knn_query_chunk"] += 1
+        snapshot["checkpoint"]["encoder"] = True
+        self.assertEqual(model.runtime_settings(), initial)
+        invalid = model.runtime_settings()
+        invalid["checkpoint"]["structure"] = 1
+        with self.assertRaises(ValueError):
+            model.set_runtime(**invalid)
+        self.assertEqual(model.runtime_settings(), initial)
+
+        # Actual standalone encoding must yield the very same banks as
+        # full encoding, without executing a Decoder K/V projection.
+        modules = (model.stem, model.encoder, model.memory, model.structure_encoder)
+        kwargs = {k: initial[k] for k in ("sampling_seed", "grid_resolution", "compute")}
+        model.eval()
+        with torch.no_grad(), patch.object(model.decoder, "prepare_memory",
+                side_effect=AssertionError("standalone encoder projected Decoder K/V")):
+            unprojected = encode_memories(*modules, xyz, mask, **kwargs)
+        with torch.no_grad():
+            projected = model.encode(xyz, mask)
+        self.assertIsInstance(unprojected, MemoryBanks)
+        self.assertIsInstance(projected, Memory)
+        for a, b in zip(unprojected, projected[:2]):
+            for x, y in zip(a, b):
+                torch.testing.assert_close(x, y)
+        self.assertEqual(tuple(name for name, _ in model.parameter_modules()), MODULE_GROUPS)
+        with self.assertRaises(ValueError):
+            model.encode(xyz.double(), mask)
+        with self.assertRaises(ValueError):
+            encode_memories(*modules, xyz.double(), mask, **kwargs)
+
+        # Exercise each switch independently in a complete differentiable
+        # sequence, retaining the earliest prediction and every parameter gradient.
+        model.train()
+        expected = None
+        for selected in (None, "encoder", "structure", "decoder"):
+            runtime = model.runtime_settings()
+            runtime["checkpoint"] = {k: k == selected for k in runtime["checkpoint"]}
+            model.set_runtime(**runtime)
+            model.zero_grad(set_to_none=True)
+            torch.manual_seed(9051)
+            loss, _, _, outputs = self.sequence(model, xyz, mask)
+            earliest, = torch.autograd.grad(loss, outputs[0].geometry_raw,
+                                            retain_graph=True)
+            self.assertTrue(torch.isfinite(earliest).all())
+            self.assertGreater(earliest.abs().sum().item(), 0.)
+            loss.backward()
+            current = (loss.detach(), earliest,
+                       tuple(p.grad.detach().clone() if p.grad is not None else None
+                             for p in model.parameters()))
+            if expected is None:
+                expected = current
+            else:
+                torch.testing.assert_close(current[0], expected[0])
+                torch.testing.assert_close(current[1], expected[1], rtol=8e-4, atol=8e-6)
+                for a, b in zip(current[2], expected[2]):
+                    self.assertEqual(a is None, b is None)
+                    if a is not None:
+                        torch.testing.assert_close(a, b, rtol=8e-4, atol=8e-6)
+
     def test_fixed_kv_history_and_cross_step_gradients(self):
         model=self.model()
         xyz,mask=self.inputs()
@@ -1166,7 +1241,7 @@ class TestIncrementalIntegration(unittest.TestCase):
                             self.assertEqual(mem.structure_keys.positions.dtype, torch.float32)
                             self.assertEqual(mem.structure_keys.safe_keys.dtype, torch.bool)
                         else:
-                            # Per-read reconstruction is the independent
+                            # Per-step reconstruction is the independent
                             # nonshared reference, with the same projections.
                             mem = mem._replace(observation_keys=None, structure_keys=None)
                         memories.append(mem)
@@ -1187,8 +1262,12 @@ class TestIncrementalIntegration(unittest.TestCase):
                             outputs[0].geometry_raw.retain_grad()
                             tracked = (mem.structure.xyz, mem.structure.features,
                                        mem.observation.features, outputs[0].geometry_raw)
-                            layers = len(model.decoder.layers)
-                            self.assertEqual(len(calls), 2 if shared else 2 + 2*layers*(n+1))
+                            # R55 hoists fallback layout construction out of
+                            # the per-layer read and checkpoint frame. The
+                            # unprepared reference now builds each bank once
+                            # per step, while the real path still builds once
+                            # per sequence.
+                            self.assertEqual(len(calls), 2 if shared else 2 + 2*(n+1))
                             before = torch.get_rng_state().clone()
                             cuda_before = torch.cuda.get_rng_state().clone() if device == "cuda" else None
                             result.loss.backward()

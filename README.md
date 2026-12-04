@@ -1,12 +1,14 @@
 # RGFormer · 训练优先重构版
 
-**当前版本：** `v4.1.405 / EC-405`
+**当前版本：** `v4.1.406 / EC-406`
 
-**下一轮：** `R56 / EC-406 / v4.1.406`
+**下一轮：** `R57 / EC-407 / v4.1.407`
 
 **施工计划：** `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md`
 
 RGFormer 是面向归一化工业点云与配对矩形板件参考模型的训练、评价和独立推理工程。本包以 EC-350 为功能基线，接下来按 80 轮计划精简过度工程化实现，并以真实训练和可用性为目标。
+
+R56 将独立双记忆编码与正式 RGFormer.encode 合并至同一 `encode_memories` 路径，共享一次 FP32 点云/布尔 mask 入口检查、Stem/Encoder/Observation/Structure 及按需 Decoder 固定 K/V 投影；仅双消费者存在时共享 live Observation 掩码、坐标与特征，空间 bias 不对称时仅为禁用者提供 mask-only layout。runtime 复用正式配置的完整字段/标量校验，独立拥有两份浅层 scalar mapping，失败更新不覆盖既有设置；三个 checkpoint 开关仍独立，root 训练状态允许冻结子模块的 live 输入重放。五 Head 保持各自独立参数、原始注册/初始化顺序、四组 12 维几何 raw 与独立 EOS，末层均为 FP32。18 项直接 CPU 功能方法最终通过、1 CUDA 跳过；EC-405 小容量 state_dict 严格加载全部 1387 项，默认模型实际构造 33,642,375 参数。真实双样本 AdamW/Weight EMA update 与 EC-405 loss/grad_norm 一致；复用 R32 的独立 S=1 人工样本完成 100 次真实更新，第 40/60/80/100 次 raw 自主生成均为一板正常 EOS、C/Q/F=1，末次平均距离 1.500736103e-05（R32 为 1.501513878e-05），未见该诊断的明显退化。目标 Windows/CUDA BF16、正式容量实际运行、真实工业学习及部署仍待统一验收。
 
 R55 将增量 Decoder 的固定缓存布局在构造时解析一次，外部 step 边界统一检查位置、BOS/ADD、FP32 历史几何、K/V 和卷积缓存必要元数据；不再逐层访问卷积模块重建检查布局。BOS 用原生左填充，后续因果卷积函数式 cat 并保留独立 live 输入后缀，width1 真空缓存。每步在 replay 外共享 Structure/Observation key layout 和分支有效 mask，保留 PreNorm 前隔离，删除消费者已执行的重复 norm 后 mask；六残差、固定 K/V、全合法历史及原参数/Dropout 顺序保持。23 项直接 CPU 功能用例通过，实际 SQLite 双样本 AdamW/Weight EMA update 的 loss/grad_norm 与 EC-404 一致。目标 Windows/CUDA BF16、正式容量与工业学习仍待统一验收。
 

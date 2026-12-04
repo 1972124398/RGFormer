@@ -42,6 +42,12 @@ Native FP32 weighted message products and reductions completed ordinary CPU valu
 
 Native FP32 affine and complementary fusion, feature-dtype grouped residual gates, independent learned group parameters, both feature input gradients, mixed/empty masks, checkpoint and disabled paths passed the focused CPU tests. One real CPU AdamW/Weight EMA update completed with baseline-matching loss and gradient norm. Public gate affine/fusion exceptional cancellation and tail/higher-AD recovery are retired, not pending validation. Geometry EMA's private composite backward remains scheduled for R47–R48. During the existing target Windows/CUDA BF16 and production-capacity runs, confirm ordinary group-gate and FP32 fusion dtype transitions, two-branch gradients and real padding behavior; no new extreme-gradient validation is requested. The full historical suite and a fresh strict-load comparison were not run. CUDA is unavailable; `plyfile` and `tensorboard` are absent, so existing target deployment/logging tasks remain open. Real learning, autonomous EOS and formal capacity remain unverified.
 
+## R56 / EC-406 · 整网接口与五 Head
+
+18 项相关 CPU 功能方法最终通过、1 CUDA 跳过；实际 EC-405 小容量 state_dict 全 1387 项严格加载、正式默认模型 CPU 构造、实际 SQLite 双样本 AdamW/Weight EMA update 及原 R32 独立人工 S=1 的 100 次正式训练/raw 自主评价均完成。原始 R32 同源诊断第 40/60/80/100 次正常一板 EOS、C/Q/F=1 的结果已复现，末次平均距离 1.500736103e-05；不再将 R56 原人工学习复验列为欠验。
+
+目标 Windows/CUDA BF16 与既定正式容量及真实工业训练统一确认：实际三个独立 checkpoint 开关与冻结子模块、共享 live Observation 输入和固定双 bank K/V、五 FP32 末层、完整 N+1 与长前缀梯度、实际默认容量资源/吞吐。当前无 CUDA、tensorboard、plyfile，正式容量完整前后向、真实工业多板/变长学习及自主 EOS、真实 event/PLY、独立部署文件与 R11 既有目标验证继续开放。未执行完整历史套件；本轮实际学习是同一人工训练样本，不等于真实数据泛化。R76 按计划再复验。无需用户逐轮重跑或新增单独工程审计。
+
 ## R55 / EC-405 · 增量缓存与 Decoder Block
 
 23 项直接相关 CPU 功能用例全部通过；全六残差增量/全序列因果公式、K/V 与输入后缀、width1、BOS/ADD 位置、错误缓存、空读、末步到最早 token 及最早预测的普通梯度、固定 K/V、checkpoint/冻结、CPU BF16 均有实际证据。真实 SQLite 双样本 AdamW/Weight EMA update 与 EC-404 loss/grad_norm 一致。目标 Windows/CUDA BF16 中合并确认实际左填充/cache dtype、完整长序列前缀、固定双记忆与跨步反向、replay/RNG/冻结及正式容量资源。不增加单独工程校验轮；无 CUDA、tensorboard、plyfile，生成跳过、完整历史套件和独立旧权重 strict-load 未执行。既有真实工业学习、自主 EOS、正式容量、日志/PLY、独立部署和 R11 待验保持开放。

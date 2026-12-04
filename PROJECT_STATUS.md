@@ -4,11 +4,11 @@
 
 | 项目 | 状态 |
 |---|---|
-| 工程版本 | `4.1.405` |
-| 当前生产基线 | `EC-405` |
-| 本轮输入 Git commit | `e364fb39316629323c929bbba57ed8ed4b6176d0` |
-| 最近完成 | `R55 / EC-405 / v4.1.405`（增量缓存与 Decoder Block；真实 CPU update 完成） |
-| 下一轮计划 | `R56 / EC-406 / v4.1.406` |
+| 工程版本 | `4.1.406` |
+| 当前生产基线 | `EC-406` |
+| 本轮输入 Git commit | `e122d174a638c48ba8841a36a9449820fb99b9cf` |
+| 最近完成 | `R56 / EC-406 / v4.1.406`（整网接口和预测头接线；100 次原单样本学习复验完成） |
+| 下一轮计划 | `R57 / EC-407 / v4.1.407` |
 | 唯一施工计划 | `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md` |
 | 正式技术规范 | `RGFormer_DESIGN_v4.1.1.md` |
 | 正式数据规范 | `RGFormer_DATA_SPEC_v1.1.1.md` |
@@ -48,6 +48,39 @@ R53 将 StructureLayer 的普通执行与分段 checkpoint 收敛到同一条局
 R54 按 DESIGN §4.1–4.2 将历史关系恢复为直接 FP32 七维公式：当前中心差、原生 vector_norm、三个绝对法向投影；删除中心相减 low-word、投影恢复及无消费者的 FP32 精确字模块。四角共享 MLP/mean/max、固定 12 维特征、池化后 Dropout、动态奇数位置编码、独立 BOS 和每层独立关系 MLP 保持。关系在每步构造一次、完整 live 前缀跨层共享，checkpoint 仍可重算；关闭关系偏置不构造关系。23 项相关 CPU 功能方法通过，真实 SQLite 双样本 AdamW/Weight EMA update 的 loss/grad_norm 与 EC-403 一致。目标 Windows/CUDA BF16、正式容量与工业学习仍待统一验收。
 
 R55 将增量 Decoder 的固定缓存布局在构造时解析一次，外部 step 边界统一检查位置、BOS/ADD、FP32 历史几何、K/V 和卷积缓存必要元数据；不再逐层访问卷积模块重建检查布局。BOS 用原生左填充，后续因果卷积函数式 cat 并保留独立 live 输入后缀，width1 真空缓存。每步在 replay 外共享 Structure/Observation key layout 和分支有效 mask，保留 PreNorm 前隔离，删除消费者已执行的重复 norm 后 mask；六残差、固定 K/V、全合法历史及原参数/Dropout 顺序保持。23 项直接 CPU 功能用例通过，实际 SQLite 双样本 AdamW/Weight EMA update 的 loss/grad_norm 与 EC-404 一致。目标 Windows/CUDA BF16、正式容量与工业学习仍待统一验收。
+
+R56 将独立双记忆编码与正式 RGFormer.encode 合并至同一 `encode_memories` 路径，共享一次 FP32 点云/布尔 mask 入口检查、Stem/Encoder/Observation/Structure 及按需 Decoder 固定 K/V 投影；仅双消费者存在时共享 live Observation 掩码、坐标与特征，空间 bias 不对称时仅为禁用者提供 mask-only layout。runtime 复用正式配置的完整字段/标量校验，独立拥有两份浅层 scalar mapping，失败更新不覆盖既有设置；三个 checkpoint 开关仍独立，root 训练状态允许冻结子模块的 live 输入重放。五 Head 保持各自独立参数、原始注册/初始化顺序、四组 12 维几何 raw 与独立 EOS，末层均为 FP32。18 项直接 CPU 功能方法最终通过、1 CUDA 跳过；EC-405 小容量 state_dict 严格加载全部 1387 项，默认模型实际构造 33,642,375 参数。真实双样本 AdamW/Weight EMA update 与 EC-405 loss/grad_norm 一致；复用 R32 的独立 S=1 人工样本完成 100 次真实更新，第 40/60/80/100 次 raw 自主生成均为一板正常 EOS、C/Q/F=1，末次平均距离 1.500736103e-05（R32 为 1.501513878e-05），未见该诊断的明显退化。目标 Windows/CUDA BF16、正式容量实际运行、真实工业学习及部署仍待统一验收。
+
+## R56 实际施工结果
+
+**生产变化：**
+
+- `model.py:encode_memories` 成为独立双记忆及 `RGFormer.encode` 共用的唯一实际编码实现。统一 FP32 `[B,M,3]` 与同设备 bool mask 入口校验；一次 Stem/Encoder 分级构造、一次 Observation fusion，融合后释放无需继续持有的 levels 容器。Standalone 仍返回 `MemoryBanks`，正式 Decoder 消费者则完成 Structure 后的固定 K/V 并返回 `Memory`；不改变训练/生成调用的 `encode/init_decode_state/decode_step` 接口或 measurement phase。删除重复 `_encode_observation` 包装及两条独立接线。
+- `_shared_observation_inputs` 只为真实双消费者准备一次 live Observation features 与 key layout；两者 bias 相同共享同一 layout，不同则共享 has_key/safe_keys，仅禁用者用 mask-only layout。独立/零层路径由实际 reader 自行准备，独立入口不投影 Decoder K/V。保留全部跨模块输入梯度，不 detach、截断历史或持久化样本级 cache。
+- `config.py:validate_model_runtime` 复用正式完整字段/标量规则，seed/grid/compute/checkpoint 在替换前验证；runtime 的 compute/checkpoint 仅含不可变标量，取消递归 deepcopy，输入和 snapshot 的两个 mapping shell 各自独立。保留三个可独立选择的 checkpoint 请求、root training 与 no-grad 门、冻结子模块仍可重放 live 输入，外部 autocast/matmul precision/模式及恢复责任不变。
+- `PredictionHeads` 以同一固定名称/宽度顺序注册并初始化五个独立 MLP，显式拼接 center(3)/rotation(6)/extent(2)/thickness(1)，EOS 单独返回。共享/隐层 autocast、五末层 FP32、原 softplus floor/旋转参数化、fresh h0 初始化、非重入 RNG-preserving checkpoint 和 raw/geometry 的 live 梯度均保留。参数命名、六组所有权、默认模型容量、正式 YAML、schema2 及 DESIGN/DATA_SPEC 不变。
+- 新增实际 standalone/正式 bank 一致性、独立三个 checkpoint 开关的完整序列与最早预测/参数梯度、runtime ownership 和原六组接线功能用例。修正 R55 已将 fallback layout 提升到每步一次后仍按每层计数的旧测试预期（实际 10 而非 18；正式路径仍恰为 2），保留值、全参数梯度、RNG、冻结及真实 N+1 的原对照。未削弱生产检查。
+
+**实际功能证据：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0。19 项直接相关功能方法（PredictionHeads、整网共享及固定 K/V、独立 checkpoint、冻结、真实 N+1、CPU BF16、DualMemory 和配置）；18 CPU 通过、1 CUDA 跳过。初次 layout 旧计数断言失败的 3 个子例按 R55 既有实际语义修正后整项复验通过。首次运行前发现签名换行编辑错误，已修复并重新执行训练及测试。另由独立 EC-405 Git snapshot 实际生成小容量 state_dict，EC-406 `strict=True` 加载全部 1387 项成功；正式默认模型实际 CPU 构造 33,642,375 参数、4177 state 项、6 模块组。默认容量未执行完整前后向；本轮未运行完整历史套件。
+
+**真实双样本更新：** `python diagnose.py train --config configs/smoke.yaml --device cpu --ema-device cpu --updates 1 --skip-generation --output <独立目录>`，退出码 0、`status=completed`，版本 4.1.406；原五样本 SQLite fixture 中 sample_004→sample_005，2 draw / 2 backward / 1 AdamW 与 Weight EMA update。`loss=0.4004482925`、`loss_plate=0.2877392992`、`loss_eos=1.1270900369`、`grad_norm=0.2804075181`，与 EC-405 一致。
+
+**R56 原 R32 学习复验：** `python diagnose.py learn --config configs/single_sample.yaml --device cpu --ema-device cpu --output <独立目录>`。使用原 `rgformer_r32_sample_004_v1`、固定 100 updates、原 loss / LR / EOS 阈值、正式 TrainingEngine 和固定 raw evaluator；100 draw / 100 backward / 100 AdamW updates、`status=completed` / `training_status=completed`。未改配置或用参考板数停止生成。下表 loss 是实际 update 前的监督指标；生成结果和距离是 update 后独立 raw 自主评价。
+
+| 更新数 | Plate loss | EOS loss | 终止 / 预测板数 | C/Q/F | 平均距离 |
+|---|---:|---:|---|---|---:|
+| 0 | — | — | timeout / 1722 | 0/0/0 | — |
+| 20 | 0.0510339662 | 0.830828786 | timeout / 1712 | 0/0/0 | — |
+| 40 | 0.00615478493 | 0.167686611 | eos / 1 | 1/1/1 | 7.703709241e-04 |
+| 60 | 2.929121256e-04 | 0.0657510087 | eos / 1 | 1/1/1 | 9.505456229e-05 |
+| 80 | 2.709927867e-05 | 0.0399752930 | eos / 1 | 1/1/1 | 2.751394509e-05 |
+| 100 | 2.519178679e-07 | 0.0311688278 | eos / 1 | 1/1/1 | 1.500736103e-05 |
+
+实际首末 total loss `0.3262568414 → 0.003117134795`，grad_norm `0.2425356209 → 0.02590446174`，末次 matched thickness MAE `3.855675459e-07`。对照 R32：同样在 0/20 timeout、40/60/80/100 自主非空 EOS；末次 Plate `2.519994666e-07`、EOS `0.03116882406`、平均距离 `1.501513878e-05`。普通浮点舍入差异未表现为该人工样本的明显训练退化，不据此宣称工业泛化或加速。超时的失败前缀板数随机器速度变化，不是模型板数限制，也不计成功评价。
+
+**边界：** 本轮仅完成 R56，至此第 7 阶段完成计划内生产施工。目标 Windows/CUDA BF16、实际正式容量资源、真实工业多板/变长训练与自主 EOS、日志/PLY、完整独立部署及 R11 既有待验继续开放。环境无 CUDA、tensorboard、plyfile；独立 strict-load 仅检验小容量旧模型的参数 schema，而非完整部署文件与目标硬件。无额外工程审计轮，不将临时诊断输出或权重打包。
+
+**下一轮：** R57 / EC-407 / v4.1.407，评价参数银行与参考直径。
 
 ## R55 实际施工结果
 
@@ -832,6 +865,7 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0，CUDA �
 | 版本 / EC | 实际结果 | 尚未证明的内容 |
 |---|---|---|
 | v4.1.401 / EC-401 | Stem/Transition/GRC 的实际分支与同容量计划收敛；真实 CPU AdamW/EMA update 完成 | 目标 CUDA/BF16、正式容量、真实学习、自主 EOS 与既有部署 |
+| v4.1.406 / EC-406 | 整网统一编码、独立 checkpoint 与五 FP32 Head；18 CPU 用例通过，旧权重 strict-load 与默认构造成功，真实双样本 update 和 100 次单样本学习复验 | 目标 CUDA/BF16、正式容量实际运行、工业学习与既有部署 |
 | v4.1.405 / EC-405 | BOS 左填充、函数式输入缓存、step 元数据与双记忆 mask 共享；完整六残差/跨步梯度；23 项 CPU 功能用例通过及真实 AdamW/EMA update | 目标 CUDA/BF16、正式容量、真实学习、自主 EOS 与既有部署 |
 | v4.1.404 / EC-404 | 历史七维关系直接 FP32、旧 tail 退役、D4/BOS/完整跨步梯度；23 项相关 CPU 功能方法通过，真实 CPU AdamW/EMA update 完成 | 目标 CUDA/BF16、正式容量、真实学习、自主 EOS 与既有部署 |
 | v4.1.403 / EC-403 | Structure Encoder 单一残差层序、有效几何消费者及 live U/观测输入复用；14 项相关 CPU 功能方法通过，真实 CPU AdamW/EMA update 完成 | 目标 CUDA/BF16、正式容量、真实学习、自主 EOS 与既有部署 |
@@ -911,8 +945,8 @@ R01–R10、R12–R55 的实际 CPU 施工环境为 Linux / Python 3.13.5 / PyTo
 - 已将活动状态、近期报告和待验事项压缩为当前有效信息。
 - 旧审计清单、重复施工检查报告、旧方案及样例校验脚本退出活动目录；Git 历史仍可追溯。
 - 尚有关联的历史测试源码继续保留至后续迁移轮；R08 与 R09 分别将已退役的池化、消息归约极端精确舍入/高阶 AD 专项替换为普通公式与真实调用方测试。
-- `VERSION` 与 `rgformer.__version__` 已同步更新为 `4.1.405`；本轮真实诊断已报告该版本。
+- `VERSION` 与 `rgformer.__version__` 已同步更新为 `4.1.406`；本轮真实诊断已报告该版本。
 
-## 下一步：R56 / EC-406
+## 下一步：R57 / EC-407
 
-R56 / EC-406 / v4.1.406，整网接口和预测头接线。按唯一施工计划统一 encode/init_decode_state/decode_step、双记忆共享准备、runtime 与 checkpoint 开关，保持五 Head、FP32 末层和 schema2 严格兼容；复用 R01/R32 诊断真实训练与自主生成。本轮 EC-405 已完成。
+R57 / EC-407 / v4.1.407，评价参数银行与参考直径。按唯一施工计划处理 FP64 参数、直接有界分块全角点直径及有实际收益的保守剪枝；不得构造完整角点距离矩阵或使用近似直径。EC-406 已完成，第 7 阶段的同源人工样本学习复验已完成，目标工业环境待验继续保留。

@@ -527,6 +527,10 @@ class Decoder(nn.Module):
 
 class PredictionHeads(nn.Module):
     """Five independent heads. Database h0 is needed only for fresh training."""
+
+    _HEAD_OUTPUTS = (("center", 3), ("rotation", 6), ("extent", 2),
+                     ("thickness", 1), ("eos", 1))
+
     def __init__(self, dim, cfg, geometry):
         super().__init__()
         self.size_floor = geometry["size_floor_normalized"]
@@ -536,8 +540,7 @@ class PredictionHeads(nn.Module):
         widths = cfg["shared_hidden_dims"]
         self.shared = feature_stack(dim, widths, act=cfg["activation"], dropout=cfg["dropout"])
         width = widths[-1] if widths else dim
-        for name, output_dim in (("center",3), ("rotation",6), ("extent",2),
-                                 ("thickness",1), ("eos",1)):
+        for name, output_dim in self._HEAD_OUTPUTS:
             # Shared/hidden features use autocast; each prediction's final
             # affine (including EOS) explicitly stays in FP32.
             setattr(self, name, MLP(width, cfg[name]["hidden_dims"], output_dim,
@@ -554,8 +557,8 @@ class PredictionHeads(nn.Module):
                                                 dtype=torch.float32)
         extent_bias, thickness_bias = size_initial_bias(
             sizes, self.size_floor).split((2, 1))
-        for head in (self.center, self.rotation, self.extent, self.thickness, self.eos):
-            nn.init.normal_(head.last.weight, std=0.001)
+        for name, _ in self._HEAD_OUTPUTS:
+            nn.init.normal_(getattr(self, name).last.weight, std=0.001)
         nn.init.zeros_(self.center.last.bias)
         self.rotation.last.bias.copy_(self.rotation.last.bias.new_tensor([1,0,0,0,1,0]))
         self.extent.last.bias.copy_(extent_bias)
@@ -564,12 +567,13 @@ class PredictionHeads(nn.Module):
 
     def _predict_raw(self, x):
         x = self.shared(x)
-        raw = torch.cat(tuple(head(x) for head in
-                             (self.center, self.rotation, self.extent, self.thickness)), dim=-1)
-        eos = self.eos(x).squeeze(-1)
-        return raw, eos
+        # This order is the geometry parameterization contract, not the
+        # order of accepted actions. EOS is never a geometry channel.
+        raw = torch.cat((self.center(x), self.rotation(x),
+                         self.extent(x), self.thickness(x)), dim=-1)
+        return raw, self.eos(x).squeeze(-1)
 
-    def forward(self, x, *, use_checkpoint=False):
+    def forward(self, x, *, use_checkpoint=False) -> DecodeOutput:
         # Recompute the shared and independent learned head activations,
         # not the autoregressive action or the accepted geometry history.
         # Keep raw/EOS outputs and native FP32 geometry parameterization

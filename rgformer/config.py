@@ -243,6 +243,16 @@ def _check_value(key, val, example, path):
         raise ConfigError(f"{path}: unsupported configuration type")
 
 
+def validate_model_runtime(sampling_seed: int, grid_resolution: int,
+                           compute: dict, checkpoint: dict) -> None:
+    """Validate the resolved, scalar-only network execution settings."""
+    _int(sampling_seed, "sampling_seed", 0, 2**63 - 1)
+    _int(grid_resolution, "grid_resolution")
+    _check_mapping(compute, DEFAULT_CONFIG["compute"], "compute", complete=True)
+    _check_mapping(checkpoint, DEFAULT_CONFIG["train"]["checkpoint"],
+                   "checkpoint", complete=True)
+
+
 def effective_encoder_stage(model: dict, stage_index: int) -> dict:
     encoder = model["encoder"]
     stage = encoder["stages"][stage_index]
