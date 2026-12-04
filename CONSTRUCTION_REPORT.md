@@ -2,6 +2,20 @@
 
 本文件只保留当前基线及最近有效 EC 的摘要。EC-347 及此前的完整施工报告、历史检查输出和旧版记录均由 Git 历史追溯，不再持续累积到活动文档。
 
+## R07 / EC-357 · Softmax 与无效位置处理
+
+**生产变化：**
+
+- 普通 `fp32_softmax` 恢复原生 FP32 `torch.softmax` 和 autograd，删除 `_FP32Softmax` 及其专用前向 AD 分支，不改变 learned weight 的归约轴或 FP32 概率语义。`masked_softmax` 在 Softmax 之前隔离无效 logits，将全部无效行置为有限零 logits，再清除无效权重；有效行按真实有效位置归一化，空行权重及输入梯度为零。广播到实际输出轴判断行有效性，复用原紧凑无效 mask；低秩 mask、非末轴和零长度 key 轴均保留原生语义。有效位置的 NaN/Inf 不被当成 padding 隐藏。
+- `zero_invalid` 与 `gather_tokens` 已是原生 `masked_fill` 和批量索引，保留其直接实现、dtype、grouped/un-grouped 结果形状和避免 Q×M bank 展开的资源策略；安全索引和对应 mask 仍由真实调用方管理。GC/CGC、Observation Memory、Geometry EMA 继续调用普通 FP32 Softmax，不改变各自公式。原生 SDPA、已安全的插值/GC 分母不重写。`_softmax_jacobian_action` 及位级修复私有函数仍被旧 contraction/CGC 使用，留对应迁移轮，不提前改动 R08 池化、R09 消息归约或后续融合。
+- 直接要求已退役普通 Softmax 极端梯度/JVP 的 8 项历史测试及 4 项混合测试中的公开路径部分退出；保留 4 项仍有消费者的私有辅助测试，新增/更新 3 项普通原生 FP32/BF16、真实 mask 与分组 gather 测试。其他历史测试保留至相应迁移及 R74；无新的验证框架。不再承诺旧公开 Softmax 位级残差恢复或专用高阶 AD 精度。参数注册、正式默认结构、配置、CLI、损失、数据及 checkpoint schema 不变。
+
+**实际验证：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0，CUDA 不可用。14 项直接相关 CPU 测试通过（10 项普通/实际功能，4 项保留的私有辅助，无失败、无跳过）。覆盖普通 FP32/BF16 Softmax 的前后向、广播/非末轴/空 key、部分与全空 mask、非有限 padding 隔离与有效非有限值可见、普通/分组 gather 的重复索引梯度、GC 全空邻域和 padding、Observation Memory 插值/融合及 Structure/Decoder 空 key 残差。未重新进行整网 state_dict strict 加载对照或运行全部历史测试；生产改动不涉及参数注册。
+
+生产代码完成后、版本递增前，复用现有 `diagnose.py train --config configs/smoke.yaml --device cpu --ema-device cpu --updates 1 --skip-generation` 在独立临时目录完成一次真实 CPU update，`status=completed`，`sample_004`（64 有效点、1 参考板）、`sample_005`（3 有效点、2 参考板），2 次 backward、1 次 AdamW step、Weight EMA 更新。总 loss `0.4004482925`、Plate `0.2877392918`、EOS `1.1270900369`、grad_norm `0.2804075480`，与 R01–R06 记录一致；参数量 `995171`。CPU 更新区间 `1.465 s`（2 threads，不作性能比较）。生成明确跳过；不代表模型已学会或目标 CUDA/BF16、正式容量可用。临时诊断输出不进入 ZIP。
+
+**下一轮：** R08 / EC-358 / v4.1.358，池化与通道统计。
+
 ## R06 / EC-356 · 整理 MLP、特征投影与 FFN
 
 **生产变化：**
@@ -125,4 +139,4 @@ python diagnose.py train --config "configs/smoke.yaml" --device cpu --ema-device
 
 ## 当前施工判断
 
-EC-356 是当前生产基线，EC-350 是本计划的历史功能基线。项目已有主要网络、训练、评价、生成和部署模块，但真实学习、目标 GPU、正式容量和真实数据训练尚未完成验收。后续按 v4.1 计划推进代码精简与训练实用化，不以继续扩张专项验证作为目标。
+EC-357 是当前生产基线，EC-350 是本计划的历史功能基线。项目已有主要网络、训练、评价、生成和部署模块，但真实学习、目标 GPU、正式容量和真实数据训练尚未完成验收。后续按 v4.1 计划推进代码精简与训练实用化，不以继续扩张专项验证作为目标。

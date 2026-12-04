@@ -2,14 +2,14 @@
 
 ## 当前基线
 
-- 工程版本：`4.1.356`
-- 当前生产基线：`EC-356`（历史功能基线 EC-350）
+- 工程版本：`4.1.357`
+- 当前生产基线：`EC-357`（历史功能基线 EC-350）
 - 历史功能基线 Git commit：`05d1fa1b726ef958742b2fe87722c4c689797bdc`
-- 本轮输入包 Git HEAD：`8a30f47a1be362b024c5b7aa5d96ad3ed394fb99` (EC-355).
-- 下一轮：`R07 / EC-357 / v4.1.357`
+- 本轮输入包 Git HEAD：`6d4a6b84b73821c89e8a3503bf651793d89b0114` (EC-356).
+- 下一轮：`R08 / EC-358 / v4.1.358`
 - 唯一执行计划：`RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md`
 
-R01–R06 / EC-351–356 are complete. R06 unifies ordinary MLP, factorized-first-affine continuation and prediction-head hidden/output execution; all five prediction heads retain an explicit FP32 final Linear. Feature-stack identity, SwiGLU, actual padding isolation, shared edge descriptors and SDPA mask allocation, independent LayerScale and per-sample DropPath are retained. Eleven focused CPU tests, strict EC-355 smoke state loading and a real CPU optimizer update completed. Target CUDA, formal capacity and real-data learning remain open; continue with R07 (softmax and invalid positions). See PROJECT_STATUS.md, CONSTRUCTION_REPORT.md and DEFERRED_VALIDATION.md.
+R01–R07 / EC-351–357 are complete. R07 restores native FP32 softmax and ordinary autograd. Masked softmax isolates invalid lanes and supplies finite logits before normalization on fully masked rows, including broadcast masks and empty key axes. Token masking and batched gathers retain their direct native implementations. Remaining private contraction helpers stay until their planned migrations; no pooling or message-reduction changes are made. Fourteen focused CPU tests and one real CPU smoke optimizer update completed; target CUDA/BF16, formal capacity and real-data learning remain open. Continue with R08 (pooling and channel statistics). See PROJECT_STATUS.md, CONSTRUCTION_REPORT.md and DEFERRED_VALIDATION.md.
 
 ## 必读顺序
 
@@ -72,7 +72,7 @@ R01 / EC-351 is the planned baseline task and is now complete; the command below
 python diagnose.py train --config "configs/smoke.yaml" --device cpu --ema-device cpu --updates 1 --skip-generation --output "runs/diag_r01"
 ```
 
-The actual sample identities, configuration, update, loss, grad_norm and environment are recorded below. Generation was intentionally skipped; proceed with R07–R80 according to the plan.
+The actual sample identities, configuration, update, loss, grad_norm and environment are recorded below. Generation was intentionally skipped; proceed with R08–R80 according to the plan.
 
 ### Actual R01 result
 

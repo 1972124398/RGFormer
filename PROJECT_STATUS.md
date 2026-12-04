@@ -4,16 +4,23 @@
 
 | 项目 | 状态 |
 |---|---|
-| 工程版本 | `4.1.356` |
-| 当前生产基线 | `EC-356` |
-| 本轮输入 Git commit | `8a30f47a1be362b024c5b7aa5d96ad3ed394fb99` |
-| 最近完成 | `R06 / EC-356 / v4.1.356` |
-| 下一轮计划 | `R07 / EC-357 / v4.1.357` |
+| 工程版本 | `4.1.357` |
+| 当前生产基线 | `EC-357` |
+| 本轮输入 Git commit | `6d4a6b84b73821c89e8a3503bf651793d89b0114` |
+| 最近完成 | `R07 / EC-357 / v4.1.357` |
+| 下一轮计划 | `R08 / EC-358 / v4.1.358` |
 | 唯一施工计划 | `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md` |
 | 正式技术规范 | `RGFormer_DESIGN_v4.1.1.md` |
 | 正式数据规范 | `RGFormer_DATA_SPEC_v1.1.1.md` |
 
 R01 已完成一次真实 CPU smoke optimizer update。未修改模型数学、网络结构、正式配置、CLI 或数据契约；版本递增用于记录计划内的训练基线施工，不代表模型已经学会。
+
+## R07 实际施工结果
+
+- `components.fp32_softmax` 使用原生 `torch.softmax`、局部 FP32 精度上下文及普通 autograd，移除无其他消费者的 `_FP32Softmax` 自定义反向/JVP 包装。原权重维度、FP32 输出及普通前向概率不变；不再承诺公开普通 Softmax 的极端位级梯度残差恢复。
+- `masked_softmax` 先用布尔 mask 隔离非法位置，再将全无效行的 logits 置为有限零值，原生 Softmax 后清零无效权重和梯度。支持实际 GC 分组广播、低秩广播 mask 与非末轴/空 key 轴；使用紧凑 mask 与广播 view，避免为分组先复制整份掩码。真实有效位置的非有限值不被掩盖。`zero_invalid`、`gather_tokens` 已满足原生、安全清零和直接批量索引要求，保留实现并明确调用方的 padding 安全索引责任。
+- `_softmax_jacobian_action` 及仍服务 GC/CGC、Geometry EMA、旧 contraction 的私有残差修复暂留相应迁移轮；不改变原生 SDPA、逆距离插值、GC 分母、池化、消息归约或门控数学，不更改参数结构及正式配置。
+- 14 项直接相关 CPU 测试通过（10 项普通/实际功能、4 项仍使用的私有辅助测试，无失败、无跳过）；实际 CPU smoke 完成一次 AdamW/Weight EMA 更新，loss `0.4004482925`、Plate `0.2877392918`、EOS `1.1270900369`、grad_norm `0.2804075480`，与 R01–R06 记录一致。本轮未重新执行整网 strict 加载对照或全套历史测试；生产变更未增加或改变参数注册。目标 CUDA/BF16、正式容量、真实学习与自主 EOS 待统一验证。
 
 ## R06 实际施工结果
 
@@ -79,6 +86,7 @@ R01 已完成一次真实 CPU smoke optimizer update。未修改模型数学、�
 
 | 版本 / EC | 实际结果 | 尚未证明的内容 |
 |---|---|---|
+| v4.1.357 / EC-357 | 原生 FP32 Softmax、全空与广播 mask；14 项 CPU 相关测试通过，真实 AdamW/EMA update 完成 | 目标 CUDA/BF16、正式容量、自主 EOS 学习、真实数据 |
 | v4.1.356 / EC-356 | 统一 MLP/FFN 与 FP32 预测末层；11 项 CPU 相关测试通过；EC-355 smoke 权重 strict 加载成功，真实 AdamW/EMA update 完成 | 目标 CUDA/BF16、正式容量、自主 EOS 学习、真实数据 |
 | v4.1.355 / EC-355 | 原生 LayerNorm；7 项 CPU 相关测试通过；EC-354 smoke 权重 strict 加载成功，真实 AdamW/EMA update 完成 | 目标 CUDA/BF16、正式容量、自主 EOS 学习、真实数据 |
 | v4.1.354 / EC-354 | 原生激活；17 项 CPU 相关测试通过，旧整网 smoke 权重 strict 加载成功，真实 AdamW/EMA update 完成 | 目标 CUDA/BF16、正式容量、自主 EOS 学习、真实数据 |
@@ -114,8 +122,8 @@ R01 已完成一次真实 CPU smoke optimizer update。未修改模型数学、�
 - 已将活动状态、近期报告和待验事项压缩为当前有效信息。
 - 旧审计清单、重复施工检查报告、旧方案及样例校验脚本退出活动目录；Git 历史仍可追溯。
 - 现有测试源码暂时保留，待生产实现按 R05–R73 迁移后，在 R74 统一精简，避免提前删除仍有关联的回归依据。
-- `VERSION` 与 `rgformer.__version__` 已更新为 `4.1.356`。
+- `VERSION` 与 `rgformer.__version__` 已更新为 `4.1.357`。
 
-## 下一步：R07 / EC-357
+## 下一步：R08 / EC-358
 
-按 v4.1 计划整理 `components.py` 中的 `fp32_softmax`、`masked_softmax`、`zero_invalid`、`gather_tokens`。原生 softmax 保持 FP32 权重、部分 mask 及全空行安全处理；先构造安全 logits，再清零无效输出。旧 contraction 仍消费的私有辅助留至指定迁移轮，不提前改变 R08 池化数学。
+按 v4.1 计划整理 `components.py` 中的 `masked_mean`、`zero_masked_mean`、`four_corner_mean`、`masked_mean_std`、`ChannelAttention`。恢复有效计数安全分母、原生池化及总体方差/安全零方差一阶反向，保留 ECA/MLP CA、组维、初始化及正式数学。仍被后续迁移路径使用的私有辅助保留；优先复用 R01 小容量训练路径确认普通功能，不扩展专项验证体系。

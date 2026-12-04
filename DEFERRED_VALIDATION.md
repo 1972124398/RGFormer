@@ -26,6 +26,10 @@ Native LayerNorm ordinary FP32/BF16 values and first gradients (including consta
 
 The common MLP/first-affine continuation and prediction-head FP32 output path, feature stack, SwiGLU, LayerScale and DropPath ordinary CPU behavior passed the focused checks, including BF16 autocast and checkpoint RNG, actual GC and attention masks, and strict EC-355 smoke state loading. A real CPU AdamW/Weight EMA update completed with baseline-matching loss and gradient norm. The target Windows/CUDA BF16 training/capacity runs below must confirm ordinary feature/geometry dtype transitions, the five FP32 final prediction affines (including EOS), dropout/DropPath and checkpoint behavior at representative production sizes. No new extreme-gradient or higher-AD suite is requested. Full historical tests were not run; CUDA, real data, formal capacity, autonomous EOS and existing deployment/logging validations remain open.
 
+## R07 completion note
+
+Native FP32 softmax and ordinary first gradients, broadcast/partial/empty masks, real padding isolation and batched gathers passed the focused CPU tests, including GC, Observation Memory and Structure/Decoder empty-key paths. Four retained private contraction helper tests also passed. One real CPU smoke AdamW/Weight EMA update completed with the R01–R06 loss and grad norm. Ordinary public softmax bit-exact residual recovery and specialized higher-AD contracts are retired by plan, not pending validation; remaining private contraction consumers are scheduled for their own migrations. During the existing target Windows/CUDA BF16 and production-capacity runs below, confirm ordinary FP32 weight normalization under autocast, partial/all-empty scale/key masks, valid-token padding isolation and real training gradients, without creating a new extreme-gradient test matrix. Full historical tests and a new strict-load comparison were not run for this parameter-free change. CUDA, real-data learning, autonomous EOS and existing logging/deployment items remain open.
+
 ## 1. 目标 Windows / CUDA 环境
 
 在目标机器确认：

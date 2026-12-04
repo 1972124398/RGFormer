@@ -6925,16 +6925,6 @@ class TestComponents(unittest.TestCase):
         self.assertTrue(torch.isnan(z[0, 0]))
         self.assertEqual(z[0, 1].item(), 8*unit)
 
-    @staticmethod
-    def _softmax_pairwise_reference(logits, upstream, dim=-1):
-        # Independent FP64 Jacobian pair contributions, not p*(g-dot).
-        # The dominant entry's own j=i term is exactly zero, even if
-        # the reference probability is rounded to one.
-        p = logits.detach().double().movedim(dim, -1).softmax(-1)
-        g = upstream.detach().double().movedim(dim, -1)
-        terms = ((p.unsqueeze(-1) * p.unsqueeze(-2)) *
-                 (g.unsqueeze(-1) - g.unsqueeze(-2)))
-        return terms.sum(-1).movedim(-1, dim)
 
     def test_gc_selected_quotient_exact_wide_span_and_rounding(self):
         """Wide-span near-root repair, exact quotient and stored D semantics."""
@@ -7963,101 +7953,6 @@ class TestComponents(unittest.TestCase):
                         with torch.no_grad():
                             torch.testing.assert_close(fn(x), y, rtol=0, atol=0)
 
-    def test_fp32_softmax_stable_forward_ad(self):
-        """One Jacobian action for real forward AD and the trained VJP."""
-        from torch.autograd import forward_ad
-
-        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
-        for device in devices:
-            largest = torch.finfo(torch.float32).max
-            for bf16 in ([False, True] if device == "cpu" or
-                         torch.cuda.is_bf16_supported() else [False]):
-                dtype = torch.bfloat16 if bf16 else torch.float32
-                # Rows include a saturated winner, a finite wide direction,
-                # and a genuine constant direction. Transpose the softmax axis.
-                x = torch.tensor([[0., -40., -80.], [0., 0., -2.],
-                                  [1., -1., 2.]], device=device, dtype=dtype).T
-                wide = 2.**126 if bf16 else largest
-                h = torch.tensor([[1., -1., 0.], [wide, -wide, 0.],
-                                  [3., 3., 3.]], device=device, dtype=dtype).T
-                xref = x.float().detach().requires_grad_()
-                pref = fp32_softmax(xref, 0)
-                reverse, = torch.autograd.grad(pref, xref, h.float())
-                # Pairwise form in an independent FP64 reference. Unlike
-                # a rounded dot, it retains the peaked winner's gradient.
-                pr, dr = pref.detach().double().T, h.double().T
-                expected = (pr * (pr[:, None, :] *
-                            (dr[:, :, None] - dr[:, None, :])).sum(-1)).T.float()
-                torch.testing.assert_close(reverse, expected, rtol=4e-6, atol=0.)
-                self.assertNotEqual(float(reverse[0, 0]), 0.)
-                for requires_grad in (False, True):
-                    for grad_enabled in (False, True):
-                        with self.subTest(device=device,bf16=bf16,
-                                          requires_grad=requires_grad,
-                                          grad_enabled=grad_enabled):
-                            primal = x.detach().requires_grad_(requires_grad)
-                            with torch.set_grad_enabled(grad_enabled), \
-                                    forward_ad.dual_level(), torch.autocast(
-                                        device, dtype=torch.bfloat16, enabled=bf16):
-                                p, j = forward_ad.unpack_dual(fp32_softmax(
-                                    forward_ad.make_dual(primal, h), 0))
-                            torch.testing.assert_close(p, pref.detach(), rtol=0., atol=0.)
-                            torch.testing.assert_close(j, reverse, rtol=0., atol=0.)
-                            self.assertTrue((j[:, 2] == 0).all())
-
-            # Masked invalid tangents, including an entirely empty row,
-            # must not enter the softmax Jacobian or leak NaNs.
-            x = torch.tensor([[0., -40., float("nan")],
-                              [float("nan")]*3], device=device, requires_grad=True)
-            h = torch.tensor([[1., -1., float("nan")],
-                              [float("nan")]*3], device=device)
-            valid = torch.tensor([[True, True, False], [False]*3], device=device)
-            with forward_ad.dual_level():
-                p, j = forward_ad.unpack_dual(masked_softmax(
-                    forward_ad.make_dual(x, h), valid))
-            self.assertTrue(torch.isfinite(j).all())
-            self.assertTrue((j[~valid] == 0).all())
-            self.assertTrue((p[~valid] == 0).all())
-            q = torch.tensor(math.exp(-40.), device=device)
-            torch.testing.assert_close(j[0,:2], torch.stack((2*q,-2*q)),
-                                       rtol=3e-6, atol=0.)
-
-            # A nonfinite actual direction is not repaired into a finite one.
-            with forward_ad.dual_level():
-                x = torch.zeros(2,device=device,requires_grad=True)
-                _, j = forward_ad.unpack_dual(fp32_softmax(forward_ad.make_dual(
-                    x, torch.tensor([float("inf"),1.],device=device))))
-                self.assertFalse(torch.isfinite(j).all())
-            for shape, dim in [((),0), ((2,0),1), ((0,3),1)]:
-                x = torch.ones(shape,device=device,requires_grad=True)
-                h = torch.ones_like(x)
-                with forward_ad.dual_level():
-                    p,j = forward_ad.unpack_dual(fp32_softmax(
-                        forward_ad.make_dual(x,h),dim))
-                self.assertEqual(p.shape,x.shape)
-                self.assertEqual(j.shape,x.shape)
-                self.assertTrue((j == 0).all())
-                reverse, = torch.autograd.grad(fp32_softmax(x,dim),x,h)
-                self.assertTrue((reverse == 0).all())
-
-        # Preserve actual stored subnormal competition and the reverse graph
-        # of a normal mixed derivative; use FP64 only in the reference.
-        x = torch.zeros(2,requires_grad=True)
-        h = torch.tensor([2.**-148,-2.**-148])
-        with forward_ad.dual_level():
-            _,j = forward_ad.unpack_dual(fp32_softmax(forward_ad.make_dual(x,h)))
-        self.assertEqual(j.view(torch.int32).tolist(),[1,-2147483647])
-        x = torch.tensor([.2,-.6,1.3],requires_grad=True)
-        h = torch.tensor([-.5,.25,.8],requires_grad=True)
-        v = torch.tensor([.75,-1.,.5])
-        with forward_ad.dual_level():
-            _,j = forward_ad.unpack_dual(fp32_softmax(forward_ad.make_dual(x,h)))
-        actual = torch.autograd.grad((j*v).sum(),(x,h))
-        xd,hd = x.detach().double().requires_grad_(),h.detach().double().requires_grad_()
-        p = xd.softmax(-1)
-        expected = torch.autograd.grad((p*(hd-(p*hd).sum())*v.double()).sum(),(xd,hd))
-        for a,b in zip(actual,expected):
-            torch.testing.assert_close(a,b.float(),rtol=5e-6,atol=1e-7)
 
     def test_fp32_weighted_sum_bilinear_forward_ad(self):
         """Joint range recovery must precede rounding either direction."""
@@ -8148,249 +8043,6 @@ class TestComponents(unittest.TestCase):
         for a,b in zip(actual,expected):
             torch.testing.assert_close(a,b.float(),rtol=0.,atol=0.)
 
-    def test_fp32_softmax_centered_vjp_and_native_forward(self):
-        largest = torch.finfo(torch.float32).max
-        rows = [[0., -20., -40.], [-16., 0., -80.],
-                [-80., -40., 0.], [0., -3., -4.],
-                [0., 0., -30.], [0., 0., 0.],
-                [-2., 0., -.5], [0., -25., -26.]]
-        upstream = torch.tensor([[1., 0., -.5], [0., -2., 1.],
-                                 [1e30, -1e30, 0.], [largest, -largest, .5],
-                                 [largest, -largest, 0.],
-                                 [largest, -largest, largest],
-                                 [.7, -.3, 1.2], [2., 2., 2.]])
-        for dtype in (torch.float32, torch.bfloat16):
-            for dim in (-1, 0):
-                with self.subTest(dtype=dtype, dim=dim):
-                    x = torch.tensor(rows, dtype=dtype)
-                    g = upstream.clone()
-                    if dim == 0:
-                        x, g = x.T, g.T  # non-contiguous, non-last axis
-                    x.requires_grad_()
-                    with torch.autocast("cpu", dtype=torch.bfloat16):
-                        y = fp32_softmax(x, dim=dim)
-                        native = x.detach().float().softmax(dim)
-                        self.assertEqual(y.dtype, torch.float32)
-                        torch.testing.assert_close(y, native, rtol=0., atol=0.)
-                        with torch.no_grad():
-                            torch.testing.assert_close(fp32_softmax(x, dim), native,
-                                                       rtol=0., atol=0.)
-                    y.backward(g)
-                    expected = self._softmax_pairwise_reference(x, g, dim).to(dtype)
-                    self.assertTrue(torch.isfinite(x.grad).all())
-                    torch.testing.assert_close(x.grad, expected,
-                                               rtol=3e-5 if dtype == torch.float32 else .009,
-                                               atol=0.)
-                    actual = x.grad if dim == -1 else x.grad.T
-                    self.assertNotEqual(actual[0,0].item(), 0.)
-                    self.assertNotEqual(actual[1,1].item(), 0.)
-                    self.assertEqual(actual[-1].count_nonzero().item(), 0)
-        # Native empty tensors have no contributions or reduction failure.
-        empty = torch.empty(2, 0, requires_grad=True)
-        fp32_softmax(empty).sum().backward()
-        self.assertEqual(empty.grad.numel(), 0)
-
-    def test_fp32_softmax_diffuse_null_direction_and_wide_range(self):
-        # A common upstream is the exact null direction for EVERY row,
-        # including uniform weights, not only a saturated maximum.
-        # The old diffuse VJP gave a false 1e22 gradient for seven
-        # equal 1e30 upstreams and -Inf for ten equal FP32 maxima.
-        largest = torch.finfo(torch.float32).max
-        for dtype in (torch.float32, torch.bfloat16):
-            for n in (7, 10, 11, 64, 257):
-                for dim in (-1, 0):
-                    with self.subTest(dtype=dtype, n=n, dim=dim):
-                        x = torch.zeros(3, n, dtype=dtype)
-                        x[1] = torch.linspace(-.2, .2, n).to(dtype)
-                        x[2] = -x[1]
-                        g = torch.stack((torch.full((n,), 1e30),
-                                         torch.full((n,), largest),
-                                         torch.full((n,), -largest)))
-                        if dim == 0:
-                            x, g = x.T, g.T
-                        x.requires_grad_()
-                        with torch.autocast("cpu", dtype=torch.bfloat16):
-                            p = fp32_softmax(x, dim)
-                            torch.testing.assert_close(p, x.detach().float().softmax(dim),
-                                                       atol=0., rtol=0.)
-                        p.backward(g)
-                        self.assertEqual(x.grad.count_nonzero().item(), 0)
-        # A diffuse row with opposite finite signs retains the zero
-        # origin rather than manufacturing an overflowing centered dot.
-        # Include masked zero-probability lanes and a large common
-        # offset with genuinely distinct representable differences.
-        rows = torch.tensor([[0.,0.,0.,0.,0.,0.,0.],
-                             [0.,-.1,-.2,-.3,-.4,-.5,-.6],
-                             [0.,0.,0.,-torch.inf,-torch.inf,-torch.inf,-torch.inf],
-                             [0.,0.,0.,0.,0.,0.,0.],
-                             [0.,0.,0.,0.,0.,0.,0.]])
-        g = torch.tensor([[-largest]+[largest]*6,
-                          [largest]+[-largest]*6,
-                          [largest, largest, largest, -largest, 0., 0., 0.],
-                          [largest, -largest, 0., largest, -largest, 0., largest * .25],
-                          [1e30, 1e30+1e24, 1e30-1e24, 1e30,
-                           1e30+3e24, 1e30-2e24, 1e30]])
-        for dtype in (torch.float32, torch.bfloat16):
-            x = rows.detach().to(dtype).clone().requires_grad_()
-            p = fp32_softmax(x)
-            p.backward(g)
-            expected = self._softmax_pairwise_reference(x, g, -1).to(dtype)
-            self.assertTrue(torch.isfinite(x.grad).all())
-            torch.testing.assert_close(x.grad, expected, atol=0.,
-                                       rtol=4e-5 if dtype == torch.float32 else .009)
-            self.assertEqual(x.grad[2].count_nonzero().item(), 0)
-        # Actual public masked path must exclude padding and empty rows,
-        # including nonfinite upstreams at invalid slots.
-        x = torch.zeros(2, 8, requires_grad=True)
-        valid = torch.tensor([[True, False, True, True, True, True, True, True],
-                              [False]*8])
-        g = torch.full_like(x, largest).masked_fill(~valid, float("nan"))
-        masked_softmax(x, valid).backward(g)
-        self.assertEqual(x.grad.count_nonzero().item(), 0)
-
-
-    def test_fp32_softmax_tiny_competition_vjp(self):
-        # One dominant key and many individually unrepresentable products.
-        # Also exercise a two-strong-key row where restoring the subnormal
-        # dot before multiplying by p_i=1/2 would double-round to zero.
-        for n, strong in ((128, 1), (40, 2)):
-            logits = torch.tensor([[0.]*strong + [-84.]*n + [-torch.inf]]*2)
-            upstream = torch.tensor([[0.]*strong + [2.**-32]*n + [0.],
-                                     [0.]*strong + [-2.**-32]*n + [0.]])
-            for dim in (-1, 0):
-                for bf16 in (False, True):
-                    with self.subTest(n=n, strong=strong, dim=dim, bf16=bf16):
-                        x = (logits if dim == -1 else logits.T).clone().requires_grad_()
-                        g = upstream if dim == -1 else upstream.T
-                        with torch.autocast("cpu", dtype=torch.bfloat16, enabled=bf16):
-                            p = fp32_softmax(x, dim)
-                            with torch.no_grad():
-                                torch.testing.assert_close(fp32_softmax(x, dim), p,
-                                                           atol=0., rtol=0.)
-                            torch.testing.assert_close(p, x.detach().softmax(dim),
-                                                       atol=0., rtol=0.)
-                        p.backward(g)
-                        expected = self._softmax_pairwise_reference(x, g, dim).float()
-                        torch.testing.assert_close(x.grad, expected, rtol=0., atol=0.)
-                        actual = x.grad if dim == -1 else x.grad.T
-                        self.assertTrue((actual[0, :strong] < 0).all())
-                        self.assertTrue((actual[1, :strong] > 0).all())
-                        self.assertEqual(actual[:, strong:].count_nonzero().item(), 0)
-
-        # The public mask must still isolate invalid NaN upstreams and
-        # all-empty rows, including when all valid contributions are tiny.
-        x = torch.tensor([[0.]+[-84.]*128+[float("nan")],
-                          [float("nan")]*130], requires_grad=True)
-        valid = torch.tensor([[True]*129+[False], [False]*130])
-        g = torch.tensor([[0.]+[2.**-32]*128+[float("nan")],
-                          [float("nan")]*130])
-        masked_softmax(x, valid).backward(g)
-        self.assertLess(x.grad[0, 0].item(), 0.)
-        self.assertEqual(x.grad.masked_select(~valid).count_nonzero().item(), 0)
-        self.assertTrue(torch.isfinite(x.grad).all())
-
-        # A finite overflowing difference in a zero-probability lane is
-        # exactly zero after weighting, even in an otherwise tiny row.
-        # True nonfinite upstreams on real lanes must not be sanitized.
-        largest = torch.finfo(torch.float32).max
-        x = torch.tensor([[0., -torch.inf], [0., 0.]], requires_grad=True)
-        fp32_softmax(x).backward(torch.tensor([[largest, -largest],
-                                               [float("inf"), 0.]]))
-        self.assertEqual(x.grad[0].count_nonzero().item(), 0)
-        self.assertFalse(torch.isfinite(x.grad[1]).all())
-
-    def test_softmax_all_tiny_vjp_single_rounding(self):
-        """All-tiny rows must round the full stored-probability VJP once."""
-        from torch.utils.checkpoint import checkpoint
-
-        m, a = 2.**-149, 2.**-125
-        rows = torch.tensor([[0.,a,9*m,-a],
-                             [0.,a,8*m,-a],
-                             [0.,a,7*m,-a],
-                             [0.,a,5*m,-a],
-                             [m,2*m,3*m,4*m],
-                             [0.,-0.,0.,-0.],
-                             [a,a,a,a]])
-        # Mixed-sign cancellation crosses the minsub midpoint in the
-        # first row. The next two straddle the tie; constant rows need
-        # no repair, and same-sign rows use a nonzero anchor.
-        for sign in (1.,-1.):
-            for dim in (-1,0):
-                for replay in (False,True):
-                    g = sign*rows.clone()
-                    x = torch.zeros_like(g)
-                    if dim == 0:
-                        x,g = x.T,g.T
-                    x.requires_grad_()
-                    g.requires_grad_()
-                    fn = lambda z: fp32_softmax(z,dim)
-                    with patch("rgformer.components._WEIGHTED_REPAIR_ITEMS",3):
-                        with torch.autocast("cpu",dtype=torch.bfloat16):
-                            p = (checkpoint(fn,x,use_reentrant=False)
-                                 if replay else fn(x))
-                        dx, = torch.autograd.grad(p,x,g,create_graph=True)
-                    self.assertTrue(torch.equal(p,x.detach().softmax(dim)))
-                    dr = dx if dim == -1 else dx.T
-                    gr = g if dim == -1 else g.T
-                    for row in range(len(rows)):
-                        f = [Fraction.from_float(float(v))
-                             for v in gr[row].detach()]
-                        dot = sum(f)/4
-                        for lane in range(4):
-                            value = (f[lane]-dot)/4
-                            expected = _product_reference_bits(value,-447)
-                            if value:
-                                self.assertEqual(dr[row,lane].view(torch.int32).item(),
-                                                 expected)
-                            else:
-                                self.assertEqual(dr[row,lane].item(),0.)
-                    self.assertEqual(dr[0,0].item(),-sign*m)
-                    mixed, = torch.autograd.grad(dr[0,0],g,retain_graph=True)
-                    mr = mixed if dim == -1 else mixed.T
-                    self.assertTrue(torch.equal(mr[0],torch.tensor(
-                        [.1875,-.0625,-.0625,-.0625])))
-                    h, = torch.autograd.grad(dr[0,0],x)
-                    self.assertTrue(torch.isfinite(h).all())
-
-        # Native nonuniform probabilities, including the smallest
-        # stored FP32 probability on this CPU. Construct upstreams on
-        # either side of the exact half-minsub product, not from a
-        # rounded FP32 product used as its own reference.
-        for logit in (-64.9749984741211,-103.):
-            x = torch.tensor([0.,logit],requires_grad=True)
-            p = fp32_softmax(x)
-            self.assertGreater(p[1].item(),0.)
-            q = [Fraction.from_float(float(v)) for v in p.detach()]
-            middle = torch.tensor(float(Fraction(1,1<<150)/q[1]))
-            values = [torch.nextafter(middle,torch.zeros_like(middle)),
-                      middle,torch.nextafter(middle,torch.full_like(middle,float("inf")))]
-            for b in values:
-                for sign in (1.,-1.):
-                    g = torch.stack((torch.zeros_like(b),sign*b))
-                    dx, = torch.autograd.grad(p,x,g,retain_graph=True)
-                    f = [Fraction.from_float(float(v)) for v in g]
-                    dot = sum(w*v for w,v in zip(q,f))
-                    for lane in range(2):
-                        expected = _product_reference_bits(q[lane]*(f[lane]-dot),-447)
-                        self.assertEqual(dx[lane].view(torch.int32).item(),expected)
-
-        # The stored-bit comparison must handle a lazy negative upstream
-        # view as well as ordinary strided inputs.
-        x = torch.zeros(4,requires_grad=True)
-        g = torch._neg_view(rows[0])
-        dx, = torch.autograd.grad(fp32_softmax(x),x,g)
-        self.assertEqual(dx[0].item(),m)
-
-        # No repair for structurally constant active rows. An invalid
-        # NaN is isolated by the public mask, a true Inf is not repaired.
-        x = torch.zeros(3,4,requires_grad=True)
-        valid = torch.tensor([[True,True,True,False],
-                              [False]*4,[True]*4])
-        g = torch.tensor([[a,a,a,float("nan")],
-                          [float("nan")]*4,[0.,a,float("inf"),-a]])
-        masked_softmax(x,valid).backward(g)
-        self.assertEqual(x.grad[:2].count_nonzero().item(),0)
-        self.assertFalse(torch.isfinite(x.grad[2]).all())
 
     def test_cgc_softmax_all_tiny_retains_geometry_gradient(self):
         """A true all-tiny competition reaches grouped CGC geometry."""
@@ -8432,120 +8084,6 @@ class TestComponents(unittest.TestCase):
                 self.assertTrue(all(v.grad is None or torch.isfinite(v.grad).all()
                                     for v in net.parameters()))
 
-    def test_softmax_finite_range_vjp_single_rounding(self):
-        """Finite wide centered differences must not erase another key's VJP."""
-        from torch.utils.checkpoint import checkpoint
-        a = 2.**127
-        maximum = torch.finfo(torch.float32).max
-        # Exact native binary probabilities in the first three rows.
-        # Row 1 has only a zero-probability wide key; row 2 is a true
-        # near-mean null; row 3 has a wide final residual but no wide
-        # original delta (its mixed upstreams use the zero origin).
-        logits = torch.tensor([[math.log(2.),0.,0.,-torch.inf],
-                               [math.log(2.),0.,0.,-torch.inf],
-                               [math.log(2.),0.,0.,-torch.inf],
-                               [0.,0.,0.,0.]])
-        g = torch.tensor([[a,-a,a/3,0.],
-                          [a,0.,2*a/3,-a],
-                          [maximum,-maximum,maximum/3,0.],
-                          [maximum,maximum,maximum,-maximum]])
-        for sign in (1.,-1.):
-            for dim in (-1,0):
-                for replay in (False,True):
-                    with self.subTest(sign=sign,dim=dim,replay=replay):
-                        x = logits.clone()
-                        upstream = sign*g.clone()
-                        if dim == 0:
-                            x,upstream = x.T,upstream.T
-                        x.requires_grad_()
-                        upstream.requires_grad_()
-                        fn = lambda z: fp32_softmax(z,dim)
-                        # A budget smaller than one row also exercises
-                        # streamed term and selected lane accumulation.
-                        with patch("rgformer.components._WEIGHTED_REPAIR_ITEMS",3):
-                            with torch.autocast("cpu",dtype=torch.bfloat16):
-                                p = (checkpoint(fn,x,use_reentrant=False)
-                                     if replay else fn(x))
-                            dx, = torch.autograd.grad(p,x,upstream,create_graph=True)
-                        self.assertTrue(torch.equal(p,x.detach().softmax(dim)))
-                        pr = p.detach() if dim == -1 else p.detach().T
-                        gr = upstream.detach() if dim == -1 else upstream.detach().T
-                        dr = dx if dim == -1 else dx.T
-                        for row in range(len(g)):
-                            q = [Fraction.from_float(float(v)) for v in pr[row]]
-                            f = [Fraction.from_float(float(v)) for v in gr[row]]
-                            # The stored probabilities here sum to exactly 1,
-                            # so the pairwise and centered formulas coincide.
-                            self.assertEqual(sum(q),1)
-                            dot = sum(w*v for w,v in zip(q,f))
-                            for lane in range(4):
-                                value = q[lane]*(f[lane]-dot)
-                                if value:
-                                    self.assertEqual(dr[row,lane].view(torch.int32).item(),
-                                                     _product_reference_bits(value,-447))
-                                else:
-                                    self.assertEqual(dr[row,lane].item(),0.)
-                        self.assertEqual(dr[0,2].item(),sign*2.**98)
-                        self.assertEqual(dr[1,2].item(),sign*2.**99)
-                        mixed, = torch.autograd.grad(dr[0,2],upstream,retain_graph=True)
-                        mr = mixed if dim == -1 else mixed.T
-                        torch.testing.assert_close(mr[0],torch.tensor(
-                            [-.125,-.0625,.1875,0.]),atol=0.,rtol=0.)
-                        self.assertEqual(mr[1:].count_nonzero().item(),0)
-                        h, = torch.autograd.grad(dr[0,2],x)
-                        self.assertTrue(torch.isfinite(h).all())
-
-        # Nonuniform probabilities can sum slightly above one in stored
-        # FP32. Even the distributed centered dot may then overflow.
-        # Use the stored-p pairwise formula, which does not falsely
-        # assume that the stored probability mass is exactly one.
-        for padding in (False,True):
-            for sign in (1.,-1.):
-                values = [1.3586349487304688,-.8920370936393738,
-                          -.9734323024749756,.4842311143875122,.3922768235206604]
-                if padding:
-                    values.append(-torch.inf)
-                x = torch.tensor(values,requires_grad=True)
-                p = fp32_softmax(x)
-                self.assertGreaterEqual(p[0].item(),.5)
-                upstream = torch.full_like(p,-sign*maximum)
-                upstream[0] = sign*maximum
-                dx, = torch.autograd.grad(p,x,upstream)
-                q = [Fraction.from_float(float(v)) for v in p.detach()]
-                f = [Fraction.from_float(float(v)) for v in upstream]
-                dot = sum(w*v for w,v in zip(q,f))
-                for lane in range(len(values)):
-                    expected = q[lane]*(f[lane]*sum(q)-dot)
-                    if expected:
-                        self.assertEqual(dx[lane].view(torch.int32).item(),
-                                         _product_reference_bits(expected,-447))
-                    else:
-                        self.assertEqual(dx[lane].item(),0.)
-                self.assertTrue(torch.isfinite(dx).all())
-
-        # The two equal stored strong probabilities have opposite
-        # upstreams. A tiny third probability must not acquire a false
-        # gradient merely because p.sum() is not exactly 1 in real units.
-        x = torch.tensor([0.,0.,-30.],requires_grad=True)
-        p = fp32_softmax(x)
-        self.assertGreater(p[2].item(),0.)
-        self.assertEqual(p[0].item(),p[1].item())
-        dx, = torch.autograd.grad(p,x,torch.tensor([maximum,-maximum,0.]))
-        self.assertEqual(dx[2].item(),0.)
-        self.assertEqual(dx[0].item(),-dx[1].item())
-
-        # A masked nonfinite upstream is isolated by masked_softmax;
-        # a genuine nonfinite factor still propagates on a valid key.
-        x = torch.tensor([[math.log(2.),0.,0.,0.],
-                          [0.,0.,0.,0.],[0.,0.,0.,0.]],requires_grad=True)
-        valid = torch.tensor([[True,True,True,False],
-                              [False]*4,[True]*4])
-        upstream = torch.tensor([[a,-a,a/3,float("nan")],
-                                 [float("inf")]*4,[a,-a,float("inf"),0.]])
-        dx, = torch.autograd.grad(masked_softmax(x,valid),x,upstream)
-        self.assertEqual(dx[0,2].item(),2.**98)
-        self.assertEqual(dx[~valid].count_nonzero().item(),0)
-        self.assertFalse(torch.isfinite(dx[2]).all())
 
     def test_cgc_softmax_finite_range_reaches_bias_and_reference(self):
         """Exercise the real continuous weight graph with finite features."""
@@ -8587,126 +8125,6 @@ class TestComponents(unittest.TestCase):
                 self.assertTrue(all(v.grad is None or torch.isfinite(v.grad).all()
                                     for v in net.parameters()))
 
-    def test_fp32_softmax_diffuse_weak_opposing_messages(self):
-        # In diffuse rows with coherent weighted signs, a weak opposite
-        # message is genuine competition, not a cancelling mixed row.
-        # The old zero-origin VJP rounded all strong lanes to zero.
-        largest = torch.finfo(torch.float32).max
-        for n in (7, 64, 128):
-            rows = torch.tensor([[0.] * n + [-24., -torch.inf],
-                                 [-24.] + [0.] * n + [-torch.inf],
-                                 [0.] * n + [-60., -torch.inf],
-                                 [0.] * n + [-24., -torch.inf]])
-            g = torch.tensor([[1.] * n + [-1., -largest],
-                              [1.] + [-1.] * n + [largest],
-                              [1e15] * n + [-1e15, -largest],
-                              [largest * .5] * n + [-largest, -largest]])
-            for dtype in (torch.float32, torch.bfloat16):
-                for dim in (-1, 0):
-                    with self.subTest(n=n, dtype=dtype, dim=dim):
-                        x = rows.to(dtype).clone()
-                        upstream = g
-                        if dim == 0:
-                            x, upstream = x.T, g.T
-                        x.requires_grad_()
-                        with torch.autocast("cpu", dtype=torch.bfloat16):
-                            p = fp32_softmax(x, dim)
-                            torch.testing.assert_close(
-                                p, x.detach().float().softmax(dim), rtol=0., atol=0.)
-                            with torch.no_grad():
-                                torch.testing.assert_close(fp32_softmax(x, dim), p,
-                                                           rtol=0., atol=0.)
-                        p.backward(upstream)
-                        expected = self._softmax_pairwise_reference(
-                            x, upstream, dim).to(dtype)
-                        self.assertTrue(torch.isfinite(x.grad).all())
-                        torch.testing.assert_close(
-                            x.grad, expected, rtol=.012 if dtype == torch.bfloat16 else 5e-6,
-                            atol=0.)
-                        actual = x.grad if dim == -1 else x.grad.T
-                        self.assertTrue((actual[0, :n] > 0).all())
-                        self.assertTrue((actual[1, 1:n+1] < 0).all())
-                        self.assertEqual(actual[:, -1].count_nonzero().item(), 0)
-
-        # Opposing weighted mass really can cancel. In particular, a
-        # small independent g must not disappear after moving the origin
-        # to an unrelated large value. Keep the original zero-reference
-        # path in this case and compare ordinary mixed-sign Hessians.
-        x = torch.zeros(1, 4, requires_grad=True)
-        g = torch.tensor([[1e20, -1e20, 0., 0.]])
-        fp32_softmax(x).backward(g)
-        torch.testing.assert_close(x.grad, g / 4., rtol=0., atol=0.)
-        for logits, upstream in (
-                ([0., -.1, -.2, -3.], [1., .95, 1.1, -.7]),
-                ([0., -.1, -.2, -.3], [1., -1., .25, -.5])):
-            x = torch.tensor(logits, requires_grad=True)
-            ref = x.detach().double().requires_grad_()
-            g = torch.tensor(upstream)
-            v = torch.tensor([.2, -.5, .7, -.9])
-            grad = torch.autograd.grad((fp32_softmax(x)*g).sum(), x,
-                                       create_graph=True)[0]
-            ref_grad = torch.autograd.grad((ref.softmax(-1)*g.double()).sum(), ref,
-                                           create_graph=True)[0]
-            h = torch.autograd.grad((grad*v).sum(), x)[0]
-            ref_h = torch.autograd.grad((ref_grad*v.double()).sum(), ref)[0]
-            torch.testing.assert_close(grad, ref_grad.float(), rtol=2e-5, atol=2e-8)
-            torch.testing.assert_close(h, ref_h.float(), rtol=3e-5, atol=3e-8)
-
-        # Actual public mask: invalid upstream NaNs and fully empty rows
-        # must not enter either reference choice or gradient calculation.
-        x = torch.zeros(2, 9, requires_grad=True)
-        with torch.no_grad():
-            x[0, 7] = -24.
-        valid = torch.tensor([[True]*8+[False], [False]*9])
-        g = torch.tensor([[1.]*7+[-1., float("nan")], [float("nan")]*9])
-        masked_softmax(x, valid).backward(g)
-        self.assertTrue((x.grad[0, :7] > 0).all())
-        self.assertEqual(x.grad.masked_select(~valid).count_nonzero().item(), 0)
-
-    def test_fp32_softmax_masks_higher_derivatives_and_nonfinite(self):
-        logits = torch.tensor([[[0., float("nan"), -20.], [-20., 0., float("inf")]],
-                               [[float("nan")]*3, [float("inf")]*3]],
-                              requires_grad=True)
-        mask = torch.tensor([[[True, False, True], [True, True, False]],
-                             [[False]*3, [False]*3]])
-        g = torch.tensor([[[1., float("nan"), 0.], [0., -2., float("inf")]],
-                          [[float("nan")]*3, [float("inf")]*3]])
-        y = masked_softmax(logits, mask)
-        with torch.no_grad():
-            native = torch.where(mask.any(-1, keepdim=True),
-                                 logits.masked_fill(~mask, -torch.inf), 0.).softmax(-1)
-            native = native.masked_fill(~mask, 0.)
-        torch.testing.assert_close(y, native, atol=0., rtol=0.)
-        y.backward(g)
-        expected = self._softmax_pairwise_reference(
-            logits.detach().masked_fill(~mask, -torch.inf).masked_fill(
-                ~mask.any(-1, keepdim=True), 0.),
-            g.masked_fill(~mask, 0.)).float().masked_fill(~mask, 0.)
-        torch.testing.assert_close(logits.grad, expected, atol=0., rtol=3e-6)
-        self.assertTrue(torch.isfinite(logits.grad).all())
-        self.assertEqual(logits.grad[~mask].count_nonzero().item(), 0)
-        self.assertTrue((logits.grad[0][mask[0]] != 0).all())
-
-        # Ordinary higher derivatives of a nonconstant scalar objective,
-        # across both the centered and ordinary VJP paths.
-        x = torch.tensor([[1.4, -.5, .2], [.1, -.2, .3]], requires_grad=True)
-        xr = x.detach().double().requires_grad_()
-        a, b = fp32_softmax(x), xr.softmax(-1)
-        for weights in ([[.4, -.8, 1.2], [1.1, -.3, .5]],
-                        [[.7, .2, -.1], [-.3, .4, .9]],
-                        [[-.6, .8, .3], [.1, -.2, .7]]):
-            w = torch.tensor(weights)
-            a, = torch.autograd.grad((a*w).sum(), x, create_graph=True)
-            b, = torch.autograd.grad((b*w.double()).sum(), xr, create_graph=True)
-            torch.testing.assert_close(a, b.float(), atol=6e-7, rtol=2e-5)
-        bad = torch.tensor([[float("inf"), 1.], [-float("inf")]*2,
-                            [float("nan"), 0.], [0., -20.]], requires_grad=True)
-        out = fp32_softmax(bad)
-        torch.testing.assert_close(out, bad.detach().softmax(-1),
-                                   atol=0., rtol=0., equal_nan=True)
-        out.backward(torch.tensor([[1., 1.], [1., 1.], [1., 1.],
-                                   [float("inf"), 1.]]))
-        self.assertTrue((~torch.isfinite(bad.grad)).all())
 
     def test_native_mlp_swiglu_checkpoint_mask_and_parameters(self):
         from torch.utils.checkpoint import checkpoint
@@ -8813,110 +8231,8 @@ class TestComponents(unittest.TestCase):
         self.assertNotEqual(module.mlp.last.bias.grad[1].item(), 0.)
         self.assertTrue((x.grad[~mask]==0).all())
 
-    def test_fp32_softmax_centered_dot_preserves_signed_tails(self):
-        # The anchor lane has a genuine gradient even when its upstream
-        # equals the selected origin. Exercise both a zero origin and a
-        # nonzero origin whose FP32 subtraction itself loses a low word.
-        from torch.utils.checkpoint import checkpoint
-        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
-        for device in devices:
-            d = torch.device(device)
-            for bf16 in (False, True):
-                if bf16 and device == "cuda" and not torch.cuda.is_bf16_supported():
-                    continue
-                dtype = torch.bfloat16 if bf16 else torch.float32
-                for dim in (-1, 0):
-                    for sign in (1., -1.):
-                        for checked in (False, True):
-                            with self.subTest(device=device, bf16=bf16, dim=dim,
-                                              sign=sign, checkpoint=checked):
-                                x = torch.tensor([[0., 0., 0., 0.],
-                                                  [0., 0., 0., 0.],
-                                                  [2., 0., 0., 0.],
-                                                  [0., 0., 0., 0.]],
-                                                 dtype=dtype, device=d)
-                                g = sign * torch.tensor(
-                                    [[0., 1., 2.**-25, -1.],
-                                     [1., 2., 2.**-25, 1.],
-                                     [1., 2., 2.**-25, 1.],
-                                     [2., 2., 2., 2.]], device=d)
-                                if dim == 0:
-                                    x, g = x.T, g.T
-                                x.requires_grad_()
-                                with torch.autocast(device, dtype=torch.bfloat16,
-                                                    enabled=bf16):
-                                    fn = lambda t: fp32_softmax(t, dim=dim)
-                                    y = (checkpoint(fn, x, use_reentrant=False)
-                                         if checked else fn(x))
-                                torch.testing.assert_close(
-                                    y, x.detach().float().softmax(dim), atol=0., rtol=0.)
-                                # Independent double pairwise Jacobian. Compare
-                                # the exact binary uniform rows and the peaked
-                                # row with its normal FP32 probability rounding.
-                                expected = self._softmax_pairwise_reference(
-                                    x, g, dim).to(dtype)
-                                actual, = torch.autograd.grad(y, x, g)
-                                torch.testing.assert_close(
-                                    actual, expected, atol=0.,
-                                    rtol=.009 if bf16 else 3e-6)
-                                rows = actual if dim == -1 else actual.T
-                                self.assertTrue((rows[:3, 0] != 0).all())
-                                self.assertEqual(rows[3].count_nonzero().item(), 0)
-
-            # Stored probability product cancellation, not just an addition
-            # tail. The peak is at lane 0 and the mixed row selects zero
-            # origin. Lane 0 is an independent probe of the recovered dot.
-            gen = torch.Generator().manual_seed(8701)
-            logits = torch.rand(4096, 4, generator=gen) * .5 - .3
-            logits[:, 0] = .25
-            logits = logits.to(d).requires_grad_()
-            p = fp32_softmax(logits)
-            g = torch.zeros_like(p)
-            g[:, 1] = (torch.rand(4096, generator=gen) + .5).to(d)
-            g[:, 2] = -(p[:, 1].detach() * g[:, 1] / p[:, 2].detach())
-            # Explicit stored-operand reference; native probabilities are
-            # unchanged, rather than recomputed/renormalized in production.
-            dot64 = (p.detach().double() * g.double()).sum(-1)
-            expected = (-p[:, 0].detach().double() * dot64).float()
-            with patch("rgformer.components._WEIGHTED_REPAIR_ITEMS", 512):
-                dx, = torch.autograd.grad(p, logits, g)
-            self.assertGreater(expected.count_nonzero().item(), 4000)
-            torch.testing.assert_close(dx[:, 0], expected, atol=0., rtol=2e-7)
-            self.assertEqual(dx[:, 0].count_nonzero().item(),
-                             expected.count_nonzero().item())
-
-            # Non-last axes and a 1-D row, including differentiable VJP
-            # on a repaired nonzero-origin row (no differentiation of
-            # frexp, candidate selection or the compensation arithmetic).
-            x = torch.zeros(4, device=d, requires_grad=True)
-            g = torch.tensor([1., 2., 2.**-25, 1.], device=d, requires_grad=True)
-            dx, = torch.autograd.grad(fp32_softmax(x, dim=0), x, g,
-                                      create_graph=True)
-            self.assertEqual(dx[0].item(), -2.**-29)
-            mixed, = torch.autograd.grad(dx[0], g, retain_graph=True)
-            torch.testing.assert_close(mixed, torch.tensor(
-                [.1875, -.0625, -.0625, -.0625], device=d), atol=0., rtol=0.)
-            xr = x.detach().double().requires_grad_()
-            ref, = torch.autograd.grad(xr.softmax(0), xr, g.detach().double(),
-                                       create_graph=True)
-            h, = torch.autograd.grad(dx[0], x)
-            hr, = torch.autograd.grad(ref[0], xr)
-            torch.testing.assert_close(h, hr.float(), atol=2e-8, rtol=2e-6)
-
-            # Padding lanes are not real contributions, including a
-            # NaN input/upstream; a genuinely all-masked row stays empty.
-            x = torch.tensor([[0., 0., 0., 0., float("nan")],
-                              [float("nan")]*5], device=d, requires_grad=True)
-            valid = torch.tensor([[True]*4+[False], [False]*5], device=d)
-            g = torch.tensor([[0., 1., 2.**-25, -1., float("nan")],
-                              [float("inf")]*5], device=d)
-            dx, = torch.autograd.grad(masked_softmax(x, valid), x, g)
-            self.assertEqual(dx[0, 0].item(), -2.**-29)
-            self.assertEqual(dx[~valid].count_nonzero().item(), 0)
-            self.assertTrue(torch.isfinite(dx).all())
-
-            # A selected centered dot outside the old two-word exponent
-            # span now preserves the actual stored-product residual.
+    def test_legacy_contraction_softmax_dot_repair(self):
+        for d in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
             import rgformer.components as components
             p = torch.full((1, 4), .25, device=d)
             g = torch.tensor([[0., 1., 2.**-110, -1.]], device=d)
@@ -8927,105 +8243,9 @@ class TestComponents(unittest.TestCase):
             torch.testing.assert_close(restored, torch.full_like(ordinary,2.**-112),
                                        atol=0.,rtol=0.)
 
-    def test_fp32_softmax_final_residual_retains_near_mean_gradient(self):
-        # EC-87 repairs a near-zero dot; here the dot itself is ordinary
-        # and nonzero. Its final rounding must not erase a lane's VJP.
-        from torch.utils.checkpoint import checkpoint
+    def test_legacy_contraction_softmax_residual_repair(self):
         import rgformer.components as components
-        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
-        for device in devices:
-            d = torch.device(device)
-            for bf16 in (False, True):
-                if bf16 and device == "cuda" and not torch.cuda.is_bf16_supported():
-                    continue
-                dtype = torch.bfloat16 if bf16 else torch.float32
-                for dim in (-1, 0):
-                    for sign in (1., -1.):
-                        for checked in (False, True):
-                            with self.subTest(device=device, bf16=bf16, dim=dim,
-                                              sign=sign, checkpoint=checked):
-                                x = torch.zeros(4, 8, device=d, dtype=dtype)
-                                g = sign * torch.tensor(
-                                    [[0., 1., 2., 1., 2., 2., 2.**-23, 0.],
-                                     [1., 2., 3., 2., 3., 3., 2.**-23, 2.],
-                                     [0., 1., 2., 1., 2., 2., 0., 0.],
-                                     [2.]*8], device=d)
-                                if dim == 0:
-                                    x, g = x.T, g.T
-                                x.requires_grad_()
-                                with torch.autocast(device, dtype=torch.bfloat16,
-                                                    enabled=bf16):
-                                    fn = lambda t: fp32_softmax(t, dim=dim)
-                                    prob = (checkpoint(fn, x, use_reentrant=False)
-                                            if checked else fn(x))
-                                expected = self._softmax_pairwise_reference(
-                                    x, g, dim).to(dtype)
-                                actual, = torch.autograd.grad(prob, x, g)
-                                torch.testing.assert_close(prob, x.detach().float().softmax(dim),
-                                                           rtol=0., atol=0.)
-                                torch.testing.assert_close(actual, expected, atol=0.,
-                                                           rtol=.009 if bf16 else 3e-6)
-                                rows = actual if dim == -1 else actual.T
-                                self.assertEqual(rows[0, 1].item(), -sign * 2.**-29)
-                                self.assertEqual(rows[1, 1].item(), -sign * 2.**-29)
-                                self.assertEqual(rows[2, 1].item(), 0.)
-                                self.assertEqual(rows[3].count_nonzero().item(), 0)
-
-            # Nonuniform native probabilities: choose a lane near the
-            # weighted mean using actual stored operands, including their
-            # product roundoff. The representative (lane 0) is zero.
-            rng = torch.Generator().manual_seed(8801)
-            logits = torch.rand(4096, 4, generator=rng) * .5 - .3
-            logits[:, 0] = .25
-            logits = logits.to(d).requires_grad_()
-            prob = fp32_softmax(logits)
-            g = torch.zeros_like(prob)
-            g[:, 2:] = (torch.rand(4096, 2, generator=rng) + .5).to(d)
-            p64 = prob.detach().double()
-            g[:, 1] = ((p64[:, 2:] * g[:, 2:].double()).sum(-1) /
-                       (1. - p64[:, 1])).float()
-            reference = (p64[:, 1] *
-                         (g[:, 1].double() - (p64 * g.double()).sum(-1))).float()
-            with patch("rgformer.components._WEIGHTED_REPAIR_ITEMS", 257):
-                actual, = torch.autograd.grad(prob, logits, g)
-            self.assertGreater(reference.count_nonzero().item(), 4000)
-            self.assertEqual(actual[:, 1].count_nonzero().item(),
-                             reference.count_nonzero().item())
-            torch.testing.assert_close(actual[:, 1], reference, atol=2e-15, rtol=3e-6)
-
-            # Differentiable backward on a genuinely repaired lane.
-            # Exact binary probabilities isolate the analytic Jacobian.
-            x = torch.zeros(4, device=d, requires_grad=True)
-            g = torch.tensor([0., 1., 2., 1.+2.**-23], device=d,
-                             requires_grad=True)
-            dx, = torch.autograd.grad(fp32_softmax(x, dim=0), x, g,
-                                      create_graph=True)
-            self.assertEqual(dx[1].item(), -2.**-27)
-            mixed, = torch.autograd.grad(dx[1], g, retain_graph=True)
-            torch.testing.assert_close(mixed, torch.tensor(
-                [-.0625, .1875, -.0625, -.0625], device=d), atol=0., rtol=0.)
-            xr = x.detach().double().requires_grad_()
-            ref, = torch.autograd.grad(xr.softmax(0), xr, g.detach().double(),
-                                       create_graph=True)
-            h, = torch.autograd.grad(dx[1], x)
-            hr, = torch.autograd.grad(ref[1], xr)
-            torch.testing.assert_close(h, hr.float(), atol=2e-8, rtol=2e-6)
-
-            # Invalid/empty lanes, real nonfinite data and wide spans.
-            x = torch.tensor([[0., 0., 0., 0., float("nan")],
-                              [float("nan")]*5], device=d, requires_grad=True)
-            valid = torch.tensor([[True]*4+[False], [False]*5], device=d)
-            g = torch.tensor([[0., 1., 2., 1.+2.**-23, float("nan")],
-                              [float("inf")]*5], device=d)
-            dx, = torch.autograd.grad(masked_softmax(x, valid), x, g)
-            self.assertEqual(dx[0, 1].item(), -2.**-27)
-            self.assertEqual(dx[~valid].count_nonzero().item(), 0)
-            self.assertTrue(torch.isfinite(dx).all())
-            x = torch.zeros(4, device=d, requires_grad=True)
-            dx, = torch.autograd.grad(fp32_softmax(x), x, torch.tensor(
-                [0., 1., 2., float("inf")], device=d))
-            self.assertFalse(torch.isfinite(dx).all())
-
+        for d in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
             p = torch.full((1, 8), .125, device=d)
             g = torch.tensor([[0., 1., 2., 1., 2., 2., 2.**-110, 0.]], device=d)
             ordinary = g - (p*g).sum(-1, keepdim=True)
@@ -9037,9 +8257,8 @@ class TestComponents(unittest.TestCase):
             expected[:, 1] = -2.**-113
             torch.testing.assert_close(restored, expected, atol=0., rtol=0.)
 
-    def test_softmax_final_residual_exact_wide_span_streamed(self):
+    def test_legacy_contraction_softmax_residual_exact_wide_span_streamed(self):
         """Keep the shared dot unrounded until each selected residual."""
-        from torch.utils.checkpoint import checkpoint
         from rgformer.components import _repair_softmax_residual
 
         a = 2.**80
@@ -9093,31 +8312,6 @@ class TestComponents(unittest.TestCase):
                     actual = result if dim == -1 else result.T
                     self.assertTrue(torch.equal(actual.view(torch.int32),expected))
 
-        # Real native probabilities, FP32/CPU BF16 and checkpoint.
-        # EC-188 additionally rounds the complete selected VJP once.
-        for dtype in (torch.float32,torch.bfloat16):
-            for replay in (False,True):
-                for sign in (1.,-1.):
-                    x = torch.zeros(16,dtype=dtype,requires_grad=True)
-                    row = sign*bank[1]
-                    row.requires_grad_()
-                    with torch.autocast("cpu",dtype=torch.bfloat16,
-                                        enabled=dtype==torch.bfloat16):
-                        prob = (checkpoint(fp32_softmax,x,use_reentrant=False)
-                                if replay else fp32_softmax(x))
-                    self.assertTrue(torch.equal(prob,torch.full_like(prob,1./16)))
-                    dx, = torch.autograd.grad(prob,x,row,create_graph=True)
-                    f = [Fraction.from_float(float(v)) for v in row.detach()]
-                    dot = sum(f)/16
-                    bits = _product_reference_bits((f[1]-dot)/16, -447)
-                    expected_dx = torch.tensor(bits,dtype=torch.int32).view(torch.float32).to(dtype)
-                    self.assertEqual(dx[1].item(),expected_dx.item())
-                    self.assertNotEqual(dx[1].item(),0.)
-                    mixed, = torch.autograd.grad(dx[1],row)
-                    expected_mixed = torch.full_like(row,-1./256)
-                    expected_mixed[1] += 1./16
-                    torch.testing.assert_close(mixed,expected_mixed,rtol=0.,atol=0.)
-
         # The local numerical selection is identity on the live
         # residual's differential, also under forward-mode AD.
         row = bank[2].clone()
@@ -9135,57 +8329,13 @@ class TestComponents(unittest.TestCase):
         self.assertEqual(primal[1].item(),-2.**-44)
         torch.testing.assert_close(jvp,tangent-tangent.mean(),rtol=0.,atol=0.)
 
-    def test_softmax_final_product_single_rounding(self):
+    def test_legacy_contraction_softmax_final_product_single_rounding(self):
         """Selected VJP has one rounding after its actual stored probability."""
-        from torch.utils.checkpoint import checkpoint
         from rgformer.components import (_repair_softmax_residual,
                                          _SelectedGradientValues)
 
         m = 2.**-149
         a = 2.**-125
-        # Uniform stored probabilities: residual -2.5*m rounds to -2*m;
-        # a second multiplication by .25 then rounds to -0. The exact
-        # product is -0.625*m and must instead retain -m.
-        logits = torch.tensor([[0.,0.,0.,0.],
-                               [.25,-.11988723278045654,
-                                -.07888907194137573,.14713585376739502]])
-        upstream = torch.tensor([[0.,a,a+2*m,2*a+8*m],
-                                 [0.,.6457300782203674,1.092221736907959,
-                                  1.005253553390503]])
-        for sign in (1.,-1.):
-            for dim in (-1,0):
-                for replay in (False,True):
-                    x = logits.clone()
-                    g = sign*upstream.clone()
-                    if dim == 0:
-                        x,g = x.T,g.T
-                    x.requires_grad_()
-                    g.requires_grad_()
-                    fn = lambda t: fp32_softmax(t,dim=dim)
-                    with patch("rgformer.components._WEIGHTED_REPAIR_ITEMS",3):
-                        p = (checkpoint(fn,x,use_reentrant=False)
-                             if replay else fn(x))
-                        dx, = torch.autograd.grad(p,x,g,create_graph=True)
-                    self.assertTrue(torch.equal(p,x.detach().softmax(dim)))
-                    pr = p.detach() if dim == -1 else p.detach().T
-                    gr = g.detach() if dim == -1 else g.detach().T
-                    dr = dx if dim == -1 else dx.T
-                    for row in range(2):
-                        f = [Fraction.from_float(float(v)) for v in gr[row]]
-                        q = [Fraction.from_float(float(v)) for v in pr[row]]
-                        expected = _product_reference_bits(
-                            q[1]*(f[1]-sum(v*w for v,w in zip(f,q))),-447)
-                        self.assertEqual(dr[row,1].view(torch.int32).item(),expected)
-                    self.assertEqual(dr[0,1].item(),-sign*m)
-                    mixed, = torch.autograd.grad(dr[0,1],g,retain_graph=True)
-                    mr = mixed if dim == -1 else mixed.T
-                    torch.testing.assert_close(mr[0],torch.tensor(
-                        [-.0625,.1875,-.0625,-.0625]),rtol=0.,atol=0.)
-                    # The value-only correction retains the live residual
-                    # graph for differentiating with respect to logits.
-                    h, = torch.autograd.grad(dr[1,1],x)
-                    self.assertTrue(torch.isfinite(h).all())
-
         # Selected rows with extreme exponent spreads, subnormal stored
         # probabilities, midpoint signs, multiple lanes, nonzero anchors
         # and genuine nonfinite factors. Compare the actual triple-factor
@@ -9333,16 +8483,126 @@ class TestComponents(unittest.TestCase):
                         self.assertTrue(all(p.grad is None or torch.isfinite(p.grad).all()
                                             for p in net.parameters()))
 
-    def test_masked_softmax_all_empty(self):
-        x=torch.randn(2,3,requires_grad=True)
-        mask=torch.tensor([[True,False,True],[False,False,False]])
-        y=masked_softmax(x,mask)
-        self.assertEqual(y[1].count_nonzero().item(),0)
-        self.assertEqual(y[0,1].item(),0)
-        torch.testing.assert_close(y[0].sum(),torch.tensor(1.))
-        y.square().sum().backward()
-        self.assertTrue(torch.isfinite(x.grad).all())
+    def test_native_fp32_softmax_values_and_backward(self):
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            for dtype in (torch.float32, torch.bfloat16):
+                if device == "cuda" and dtype == torch.bfloat16 and not torch.cuda.is_bf16_supported():
+                    continue
+                for dim in (-1, 1):
+                    x = torch.randn(2, 3, 4, device=device, dtype=dtype,
+                                    requires_grad=True)
+                    ref = x.detach().clone().requires_grad_()
+                    g = torch.randn(x.shape, device=device)
+                    with torch.autocast(device, dtype=torch.bfloat16,
+                                        enabled=dtype == torch.bfloat16):
+                        y = fp32_softmax(x, dim)
+                    expected = ref.float().softmax(dim)
+                    self.assertEqual(y.dtype, torch.float32)
+                    torch.testing.assert_close(y, expected)
+                    y.backward(g)
+                    expected.backward(g)
+                    torch.testing.assert_close(x.grad, ref.grad)
+                    self.assertTrue(torch.isfinite(x.grad).all())
+                empty = torch.empty(2, 0, device=device, dtype=dtype,
+                                    requires_grad=True)
+                weights = fp32_softmax(empty)
+                self.assertEqual(weights.shape, empty.shape)
+                weights.sum().backward()
+                self.assertEqual(empty.grad.shape, empty.shape)
 
+    def test_masked_softmax_all_empty(self):
+        # One broadcast mask spans all groups: a partial row, a full row
+        # and an empty row. Invalid logits AND invalid upstreams may be
+        # nonfinite without entering the actual softmax or its backward.
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            for dtype in (torch.float32, torch.bfloat16):
+                if device == "cuda" and dtype == torch.bfloat16 and not torch.cuda.is_bf16_supported():
+                    continue
+                valid = torch.tensor([[[[True, False, True, False],
+                                        [True, True, True, True],
+                                        [False, False, False, False]]]], device=device)
+                x = torch.randn(2, 3, 3, 4, device=device, dtype=dtype)
+                mask = valid.expand_as(x)
+                x = x.masked_fill(~mask, torch.nan).requires_grad_()
+                g = torch.randn(x.shape, device=device).masked_fill(~mask, torch.inf)
+                with torch.autocast(device, dtype=torch.bfloat16,
+                                    enabled=dtype == torch.bfloat16):
+                    y = masked_softmax(x, valid)
+                self.assertEqual(y.dtype, torch.float32)
+                self.assertTrue(torch.isfinite(y).all())
+                self.assertEqual(y[~mask].count_nonzero().item(), 0)
+                # Compare each nonempty row to the same computation with
+                # padding removed entirely, including its ordinary VJP.
+                ref = x.detach().clone().requires_grad_()
+                loss = 0.
+                for row in (0, 1):
+                    keys = valid[0, 0, row]
+                    expected = ref[:, :, row, keys].float().softmax(-1)
+                    torch.testing.assert_close(y[:, :, row, keys], expected)
+                    loss = loss + (expected * g[:, :, row, keys]).sum()
+                loss.backward()
+                y.backward(g)
+                self.assertTrue(torch.isfinite(x.grad).all())
+                self.assertEqual(x.grad[~mask].count_nonzero().item(), 0)
+                if dtype == torch.bfloat16:
+                    torch.testing.assert_close(x.grad, ref.grad)
+                else:
+                    torch.testing.assert_close(x.grad, ref.grad, rtol=2e-5, atol=2e-7)
+
+        # A lower-rank mask must align to the actual logits axes even when
+        # dim is positive. A zero-length key axis is a valid empty result.
+        logits = torch.randn(2, 3, 4, requires_grad=True)
+        keys = torch.tensor([True, False, True, False])
+        y = masked_softmax(logits, keys, dim=2)
+        torch.testing.assert_close(y[..., keys], logits[..., keys].softmax(2))
+        y.square().sum().backward()
+        self.assertEqual(logits.grad[..., ~keys].count_nonzero().item(), 0)
+        empty = torch.empty(2, 3, 0, requires_grad=True)
+        result = masked_softmax(empty, torch.empty(0, dtype=torch.bool), dim=2)
+        self.assertEqual(result.shape, empty.shape)
+        result.sum().backward()
+        self.assertEqual(empty.grad.shape, empty.shape)
+        # A nonfinite value on a real lane is not padding and remains visible.
+        bad = torch.tensor([[float("nan"), 0., 1.]])
+        real = torch.tensor([[True, True, False]])
+        bad_weights = masked_softmax(bad, real)
+        self.assertTrue(torch.isnan(bad_weights[real]).all())
+        self.assertEqual(bad_weights[~real].count_nonzero().item(), 0)
+
+    def test_token_mask_and_batched_gather(self):
+        from rgformer.components import gather_tokens, zero_invalid
+
+        mask = torch.tensor([[True, False, True], [False, False, False]])
+        indices = torch.tensor([[[2, 0], [0, 2]], [[0, 0], [1, 2]]])
+        for grouped in (False, True):
+            x = torch.randn(2, 2, 3, 4) if grouped else torch.randn(2, 3, 4)
+            lane = mask[:, None, :, None] if grouped else mask[..., None]
+            lane = lane.expand_as(x)
+            x = x.masked_fill(~lane, torch.nan).requires_grad_()
+            safe = zero_invalid(x, mask)
+            self.assertTrue(torch.isfinite(safe).all())
+            self.assertEqual(safe[~lane].count_nonzero().item(), 0)
+            torch.testing.assert_close(safe[lane], x[lane])
+            for idx in (indices[:, :, 0], indices):
+                result = gather_tokens(safe, idx)
+                if grouped:
+                    expected = torch.stack([
+                        torch.stack([safe[b, g][idx[b]] for g in range(safe.shape[1])])
+                        for b in range(safe.shape[0])])
+                else:
+                    expected = torch.stack([safe[b][idx[b]] for b in range(safe.shape[0])])
+                torch.testing.assert_close(result, expected)
+            result.sum().backward()
+            self.assertTrue(torch.isfinite(x.grad).all())
+            self.assertEqual(x.grad[~lane].count_nonzero().item(), 0)
+            expected_grad = torch.zeros_like(x)
+            if grouped:
+                expected_grad[0, :, 0] = 2
+                expected_grad[0, :, 2] = 2
+            else:
+                expected_grad[0, 0] = 2
+                expected_grad[0, 2] = 2
+            torch.testing.assert_close(x.grad, expected_grad)
 
 
     def test_pooling_stable_forward_ad(self):

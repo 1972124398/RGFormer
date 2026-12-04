@@ -226,7 +226,11 @@ def feature_stack(in_dim: int, widths: Sequence[int], *,
 
 
 def zero_invalid(x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
-    """Token mask [B,M] for features [B,M,C] or grouped [B,G,M,C]."""
+    """Clear invalid tokens and their gradients without multiplying by zero.
+
+    The boolean mask [B,M] is shared across channels (and groups for
+    [B,G,M,C]); the feature dtype is unchanged.
+    """
     if x.ndim == 4:
         mask = mask[:, None, :]
     return x.masked_fill(~mask[..., None], 0)
@@ -235,8 +239,9 @@ def zero_invalid(x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
 def gather_tokens(x: torch.Tensor, indices: torch.Tensor) -> torch.Tensor:
     """Gather [B,M,C] or [B,G,M,C] with [B,Q] / [B,Q,K] indices.
 
-    Grouped results are [B,G,Q,C] or [B,G,Q,K,C]. No expand of the
-    complete source-feature bank to Q x M.
+    Grouped results are [B,G,Q,C] or [B,G,Q,K,C]. Batch indices select
+    directly from the bank; no Q x M source expansion is needed. Callers
+    supply safe indices for padding and own the corresponding validity mask.
     """
     if indices.ndim not in (2, 3) or x.ndim not in (3, 4):
         raise ValueError("expected token bank and batched indices")
@@ -248,10 +253,11 @@ def gather_tokens(x: torch.Tensor, indices: torch.Tensor) -> torch.Tensor:
 
 
 def _softmax_jacobian_action(p, direction, dim):
-    """Apply the symmetric softmax Jacobian in stable FP32 coordinates.
+    """Legacy Jacobian action retained for the unmigrated contractions.
 
     The same stored probabilities and numerical recovery rules serve VJP
-    and JVP. A direction is never used to alter the primal probabilities.
+    and JVP. Ordinary fp32_softmax/masked_softmax use native autograd;
+    remove this private path when its remaining contraction consumers migrate.
     """
     with fp32(p):
         g = direction.float()
@@ -411,52 +417,26 @@ def _softmax_jacobian_action(p, direction, dim):
 
 
 
-class _FP32Softmax(torch.autograd.Function):
-    """Native FP32 probabilities with a shared stable VJP and local JVP."""
-
-    @staticmethod
-    def forward(ctx, logits, dim):
-        probabilities = torch.softmax(logits, dim=dim)
-        ctx.save_for_backward(probabilities)
-        ctx.save_for_forward(probabilities)
-        ctx.dim = dim
-        return probabilities
-
-    @staticmethod
-    def backward(ctx, grad_output):
-        (p,) = ctx.saved_tensors
-        return _softmax_jacobian_action(p, grad_output, ctx.dim), None
-
-    @staticmethod
-    def jvp(ctx, dlogits, _ddim):
-        (p,) = ctx.saved_tensors
-        if dlogits is None:
-            return torch.zeros_like(p)
-        return _softmax_jacobian_action(p, dlogits, ctx.dim)
-
-
 def fp32_softmax(logits: torch.Tensor, dim: int = -1) -> torch.Tensor:
-    """Explicit FP32 learned weights; native forward and no-grad path.
+    """Learned weights in FP32, with native softmax and ordinary backward."""
+    with fp32(logits):
+        return torch.softmax(logits.float(), dim=dim)
 
-    Preserve the original probability values, including masked -Inf
-    logits. Only derivative actions are reordered; do not clip/renormalize
-    weights or replace the separate native SDPA attention backend.
+
+def masked_softmax(logits: torch.Tensor, valid: torch.Tensor,
+                   dim: int = -1) -> torch.Tensor:
+    """Normalize over valid lanes; an empty row has zero weights and gradients.
+
+    The boolean mask may broadcast over batches, groups or queries. Empty
+    rows must receive finite logits before softmax, not be repaired after it.
+    Nonfinite logits on genuinely valid lanes are not silently repaired.
     """
     with fp32(logits):
-        logits = logits.float()
-        if (torch.is_grad_enabled() and logits.requires_grad
-                or torch.autograd.forward_ad.unpack_dual(logits).tangent is not None):
-            return _FP32Softmax.apply(logits, dim)
-        return torch.softmax(logits, dim=dim)
-
-
-def masked_softmax(logits: torch.Tensor, valid: torch.Tensor, dim: int = -1):
-    """FP32 softmax. Fully masked rows are exactly zero, including gradients."""
-    with fp32(logits):
-        logits = logits.float()
-        masked = logits.masked_fill(~valid, -torch.inf)
-        safe = torch.where(valid.any(dim=dim, keepdim=True), masked, 0.0)
-        return fp32_softmax(safe, dim=dim).masked_fill(~valid, 0.0)
+        invalid = ~valid
+        masked = logits.float().masked_fill(invalid, -torch.inf)
+        has_valid = valid.expand_as(masked).any(dim=dim, keepdim=True)
+        safe = masked.masked_fill(~has_valid, 0.0)
+        return torch.softmax(safe, dim=dim).masked_fill(invalid, 0.0)
 
 
 # The repair's per-edge temporary work is bounded independently of the
