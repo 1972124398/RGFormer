@@ -12,7 +12,7 @@ def build_parser():
     parser = make_parser(__doc__, epilog=PATH_HELP)
     modes = parser.add_subparsers(dest="mode", required=True)
     training = modes.add_parser("train", help="fresh real stage-prefix update measurement")
-    learning = modes.add_parser("learn", help="real S=1 raw learning and fixed geometry evaluation")
+    learning = modes.add_parser("learn", help="real 1–3 object raw learning and complete fixed geometry evaluation")
     inference = modes.add_parser("infer", help="real saved checkpoint measurement")
 
     for mode in (training, learning, inference):
@@ -48,35 +48,43 @@ def build_parser():
 
 
 def _print_learning_observation(observation):
-    """Show the real post-update sample result and the preceding training window."""
-    sample = observation["samples"][0]
-    distance = sample["mean_normalized_distance"]
-    distance_text = "n/a" if distance is None else f"{distance:.6g}"
-    count = sample["prediction_count"]
-    if count is None:
-        boards = "n/a"
-    elif sample["termination"] != "eos":
-        boards = f"{count} (failed prefix)"
-    else:
-        boards = str(count)
+    """Show every fixed identity and the preceding actual training window."""
+    metrics = observation["metrics"]
+    window = observation["training_window"]
     message = (
         f"learn update={observation['global_update']} raw "
-        f"termination={sample['termination']} geometry={sample['geometry_status']} "
-        f"plates={boards}/{sample['reference_count']} "
-        f"C/Q/F={sample['C']:.4f}/{sample['Q']:.4f}/{sample['F']:.4f} "
-        f"normalized_distance={distance_text}"
+        f"scored_nonempty_EOS={metrics['nonempty_completion_count']}/{metrics['sample_count']} "
+        f"mean_C/Q/F={metrics['mean_c']:.4f}/{metrics['mean_q']:.4f}/{metrics['mean_f']:.4f} "
+        f"count_fewer/equal/more={metrics['prediction_fewer_count']}/"
+        f"{metrics['prediction_equal_count']}/{metrics['prediction_more_count']} "
+        f"failed_or_unscored={metrics['failure_count']}"
     )
-    window = observation["training_window"]
     if window is not None:
-        metrics = window["last_metrics"]
+        train = window["last_metrics"]
         message += (
             f" | pre-step update={window['last_update']} "
-            f"Plate={metrics['loss_plate']:.6g} EOS={metrics['loss_eos']:.6g} "
-            f"matched_thickness_MAE={metrics['thickness_mae_normalized']:.6g} "
+            f"Plate={train['loss_plate']:.6g} EOS={train['loss_eos']:.6g} "
+            f"matched_thickness_MAE={train['thickness_mae_normalized']:.6g} "
             f"grad_norm={window['last_grad_norm']:.6g} "
             f"lr={window['last_base_lr']:.6g}"
         )
     print_result(message, flush=True)
+    for sample in observation["samples"]:
+        distance = sample["mean_normalized_distance"]
+        distance_text = "n/a" if distance is None else f"{distance:.6g}"
+        count = sample["prediction_count"]
+        if count is None:
+            boards = "n/a"
+        elif sample["termination"] != "eos":
+            boards = f"{count} (failed prefix)"
+        else:
+            boards = str(count)
+        print_result(
+            f"  index={sample['sample_index']} id={sample['sample_id']} "
+            f"termination={sample['termination']} geometry={sample['geometry_status']} "
+            f"plates={boards}/{sample['reference_count']} "
+            f"C/Q/F={sample['C']:.4f}/{sample['Q']:.4f}/{sample['F']:.4f} "
+            f"normalized_distance={distance_text}", flush=True)
 
 
 def main(argv=None):

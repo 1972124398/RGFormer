@@ -57,6 +57,7 @@ Desktop.ini
 *.laz
 *.xyz
 !examples/database/index.sqlite3
+!examples/variable_length/index.sqlite3
 
 # Machine-specific YAML (local dataset paths and experiment settings)
 /config.local.yaml

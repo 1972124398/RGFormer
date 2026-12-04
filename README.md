@@ -1,6 +1,6 @@
 # RGFormer · 薄板几何自回归重建
 
-**当前版本：** `v4.1.426 / EC-426`　 **下一轮：** `R77 / EC-427`
+**当前版本：** `v4.1.427 / EC-427`　 **下一轮：** `R78 / EC-428`
 
 RGFormer 从用户已归一化的 XYZ 点云自主生成带厚度的矩形板件。工程包含数据读取与采样、GC/CGC/GRC、Geometry EMA、双记忆、增量 Decoder、D4/Hungarian 无序监督、正式训练、固定集合评价、checkpoint 及独立 JSON/PLY 导出。实现完成不等于模型已经从真实工业数据学会；本包没有真实工业数据库或训练权重。
 
@@ -36,11 +36,11 @@ train:
 
 这是两个字段的示意，不是用来替换完整配置的 YAML。默认 `data.database` 是 `data/index.sqlite3`；可直接将数据库放到该位置，或填写真实绝对路径。Windows YAML 路径建议使用 `/` 或单引号，避免双引号将反斜杠解释成转义。`data/` 和 `runs/` 是本地工作目录，不应将真实数据或权重纳入源码提交。
 
-路径规则（所有四个入口相同）：
+路径规则（训练、评价、推理、诊断入口）：
 
 - CLI 的 `--config`、`--checkpoint`、`--input`、`--prediction`、`--reference`、`--output` 相对调用时的工作目录；可使用绝对路径，包含空格或中文时加引号。
 - YAML 的 `data.database` 与 `train.output` 相对 YAML 文件所在目录；绝对路径保持绝对。训练显式 `--output` 优先且相对工作目录。
-- 不自动查找数据库、不更改当前目录、不展开 YAML 中的环境变量、不复制数据。SQLite 内部的文件定位遵循 DATA_SPEC。
+- 训练、评价、推理和诊断不自动查找数据库、不更改当前目录、不展开 YAML 中的环境变量、不复制数据。SQLite 内部的文件定位遵循 DATA_SPEC。
 - 正式训练使用新的空 run 目录；独立评价、推理与诊断不能覆盖已有同名结果。失败后查看实际报告，需要重试时换一个新目录。
 
 从其他目录调用同样有效，只需提供脚本和各输入的正确路径，例如 `& $py "D:/工程目录/RGFormer/train.py" --config "D:/工程目录/RGFormer/config.yaml"`（此时 `$py` 必须指向实际 Python 的绝对路径）。
@@ -87,7 +87,57 @@ train:
 
 该独立 S=1 配对为原人工 sample_004（64 点、1 板，sample_index=0，厚度中位数 0.025）。配置以 CPU FP32、完整小容量模型、100 次实际更新及每 20 次 raw 固定评价观察真实学习；保留 EMA 更新，但以 raw 评价。`performance.json` 的 `status=completed` 表示诊断训练完成，是否学会应看 `observations` 中正常非空 EOS、板数、C/Q/F 和距离。R32/R56/R76 已实际观察到该人工样本学会；R76 在原 100 次更新配置下第 0/20 次观察超时，第 40/60/80/100 次观察均自主生成 1 板后正常 EOS，C/Q/F 均为 1/1/1。这不是工业泛化或默认容量验收。
 
-`diagnose.py learn` 在初始及每次计划评价完成后直接输出 raw 终止原因、板数（超时明确标为失败前缀）、C/Q/F、归一化距离，以及对应最近一次更新的 Plate/EOS、matched 厚度 MAE、裁剪前梯度范数和 LR。`performance.json` 保留所有 `completed_updates` 及固定评价 `observations` 原始记录；每次观察新增 `training_window`（该观察前实际更新区间的均值、末值与梯度范围，初始观察为 null），`learning_summary` 汇总实际首末更新、观察到的有效非空 EOS 更新及最后完整评价位置。训练损失及 matched 厚度 MAE 来自 AdamW 更新前的 N+1 自身预测 Hungarian 监督，不是自主生成几何误差；生成/距离来自更新后的 raw 权重。不要将失败前缀的板数、空 EOS 或单个低 loss 当成学习成功。诊断不保存正式 last/best/权重，不改变 LR、EOS 或生成预算。
+`diagnose.py learn` 在初始及每次计划评价完成后输出整个固定集及各对象的 raw 终止原因、板数（超时明确标为失败前缀）、C/Q/F、归一化距离，以及对应最近一次更新的 Plate/EOS、matched 厚度 MAE、裁剪前梯度范数和 LR。`performance.json` 保留所有 `completed_updates` 及固定评价 `observations` 原始记录；每次观察新增 `training_window`（该观察前实际更新区间的均值、末值与梯度范围，初始观察为 null），`learning_summary` 汇总实际首末更新、观察到的有效非空 EOS 更新及最后完整评价位置。训练损失及 matched 厚度 MAE 来自 AdamW 更新前的 N+1 自身预测 Hungarian 监督，不是自主生成几何误差；生成/距离来自更新后的 raw 权重。不要将失败前缀的板数、空 EOS 或单个低 loss 当成学习成功。诊断不保存正式 last/best/权重，不改变 LR、EOS 或生成预算。
+
+### 少量配对对象变长学习（R77）
+
+`configs/variable_length.yaml` 是独立诊断配置：复用 R76 的完整小容量结构、64 个采样槽、FP32、batch=1、accum=1、seed=42、原 LR/EMA/阈值，360 次实际更新，每 120 次及阶段末 raw 固定评价。`evaluation.sample_count: 3` 可覆盖所有 S=1–3 对象（实际 K=min(3,S)）。该配置的默认路径是 `examples/variable_length/index.sqlite3`，其中三个原人工对象的参考板数分别为 1、2、2，未新增几何文件。
+
+先使用人工配对直接体验变长训练及完整固定集观察：
+
+```powershell
+& $py diagnose.py learn --config "configs/variable_length.yaml" --device cpu --ema-device cpu --output "runs/learn_variable_fixture_001"
+```
+
+**准备真实小库（实际配对由用户提供，不需修改源码）：** 选择 1–3 条已按 DATA_SPEC 归一化且 TXT/JSON 坐标一致的对象，尽量覆盖不同参考板数、几何布局、厚度；输入必须是真实配对，不能将未配对、漏标或重复标注当成正确参考。漏板和重复预测通过真实生成与几何评价观察。每一条 `--pair` 由样本 ID、TXT、参考 JSON 三个参数组成，使用引号保护中文或空格路径。以下为两条的示例，换成真实文件位置即可；三条时再加一条 `--pair`，单条时删除第二条。
+
+```powershell
+& $py prepare_small_database.py --output "data/real_small_001" --pair "object_A" "D:/工业数据/A/scan.txt" "D:/工业数据/A/reference.json" --pair "object_B" "D:/工业数据/B/scan.txt" "D:/工业数据/B/reference.json"
+Copy-Item "configs/variable_length.yaml" "configs/variable_length.local.yaml"
+```
+
+准备入口创建**不存在的新目录**，逐条原样复制 TXT/JSON 到 `scans/000.txt`、`references/000.json` 等连续索引名；以生产解析器读取复制后的点云、参考几何与 FP32 训练转换，统计所有参考板（而不是先逐对象取中位数）的全局归一化厚度中位数，发布 DATA_SPEC schema-1 的独立 `index.sqlite3`、新唯一 `database_id` 及连续 `sample_index`。不自动匹配、不重新归一化、不修改原大库；不验证物理配对是否正确，配对及坐标语义仍由数据方保证。输出中列出 ID、点数、N 和复制后路径。创建成功后运行期间保持小库不变，新的内容使用新目录重新准备，不复用旧 ID。
+
+在 `configs/variable_length.local.yaml` **只修改相应字段**（不要用下面片段覆盖整个 YAML）：
+
+```yaml
+data:
+  database: ../data/real_small_001/index.sqlite3
+train:
+  device: cuda:0
+  ema:
+    device: cuda:0
+  output: ../runs/real_small_train_001
+```
+
+真实小库仍默认小容量 FP32；此处不是正式默认容量，也没有自动 CPU 回退。需要更完整点云输入或不同训练预算时，按实际对象在独立配置中调整 `data.num_points`、`train.stages[0].updates`、`train.eval_every_updates`，记录实际设置；不以参考板数改变生成停止条件。若 CPU 诊断，则显式指定 CPU/EMA CPU；不要让过小采样容量遮盖真实几何。
+
+```powershell
+& $py diagnose.py learn --config "configs/variable_length.local.yaml" --device cuda:0 --ema-device cuda:0 --output "runs/learn_real_small_001"
+```
+
+`learn` 要求独立 S=1–3 快照且固定评价覆盖全部对象（`evaluation.sample_count >= S`）；原 S=1 配置不变。固定集使用原 `evaluate_fixed`，不额外抽样、不丢失败对象；JSON 保留每次完整评价和每个样本的身份、板数、生成状态、C/Q/F、距离。`learning_summary` 的原 `observed_nonempty_eos_updates` 表示至少一个对象获得有效非空 EOS（S=1 语义不变），新增 `observed_all_nonempty_eos_updates` 以及 `per_sample` 各对象观察历史与末次结果。前者绝不是所有对象学会的证据。终端显示较少/相同/较多预测板数及未成功评分的数量。只有正常 EOS 且可评价的板数才进入正式 count 比较，空 EOS 属于零板，超时前缀不算多板预测。板数相同也可能存在漏板与重复板同时发生，不能仅凭 count 判定；结合 C（覆盖）/Q（质量）、距离和实际几何查看。matched 厚度 MAE 为更新前 N+1 训练匹配误差，不能代替自主生成的厚度精度。
+
+**真实权重与可视化：** `diagnose learn` 不保存权重，也不作为正式选优。安装真实 TensorBoard 后，使用同一独立配置另起正式训练 run（新初始化，不是诊断续训），再由原正式入口逐对象独立推理和 JSON 评价。下方选择 sample_index=0，其余对象将 `000` 换为 `001`/`002`，使用不同的新输出目录；推理退出 1 时若 `patches.json` 已发布，仍可执行几何评价，但失败前缀不评分。
+
+```powershell
+& $py train.py --config "configs/variable_length.local.yaml" --output "runs/real_small_train_001"
+& $py evaluate.py --config "configs/variable_length.local.yaml" --checkpoint "runs/real_small_train_001/last.pt" --output "runs/real_small_eval_raw_001"
+& $py infer.py --checkpoint "runs/real_small_train_001/last.pt" --input "data/real_small_001/scans/000.txt" --output "runs/real_small_infer_000"
+& $py evaluate.py --config "configs/variable_length.local.yaml" --prediction "runs/real_small_infer_000/patches.json" --reference "data/real_small_001/references/000.json" --export-reference --output "runs/real_small_geometry_000"
+```
+
+`model.ply`、`midplanes.ply`（配置启用时）、`input_xyz.ply`（配置启用时）与 `reference.ply` 可在支持 PLY 的查看器中同坐标系叠加；`patches.json` 给出各预测板长度/宽度/厚度/姿态，参考 JSON 提供相同语义的参数。对少量对象的自主板数、漏板、重复板和厚度逐项查看，不把小库拟合当成工业泛化，不为得到 best 修改正式选优规则。真实数据、目标设备与正式日志/第三方 PLY 待读回的状态统一见 `DEFERRED_VALIDATION.md`。
 
 ### 正式默认容量的短资源诊断（需真实数据库和目标 GPU）
 
@@ -162,6 +212,6 @@ train:
 - **缺文件/数据库打不开：** 核对错误给出的路径与第 2 节相对路径规则、文件权限及 SQLite 快照配对，不要建立空数据库替代真实快照。
 - **输出目录冲突：** 使用新的输出目录，不删除原有权重、报告或占用标记。
 
-各入口参数：`train.py --help`、`evaluate.py --help`、`infer.py --help`、`diagnose.py --help`（以及 `diagnose.py train/learn/infer --help`）。
+各入口参数：`train.py --help`、`evaluate.py --help`、`infer.py --help`、`diagnose.py --help`（以及 `diagnose.py train/learn/infer --help`）、`prepare_small_database.py --help`。
 
 正式规范：`RGFormer_DESIGN_v4.1.1.md`、`RGFormer_DATA_SPEC_v1.1.1.md`。继续施工以 `AGENTS.md` 和 `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md` 为准。当前状态及近期实际证据见 `PROJECT_STATUS.md`、`CONSTRUCTION_REPORT.md`；唯一活动训练就绪清单见 `DEFERRED_VALIDATION.md`，逐轮旧记录由 Git 追溯。本包保留完整 Git 历史、测试与人工联调材料；目标 Windows/CUDA BF16、正式容量、工业训练与部署、实际 TensorBoard/第三方 PLY 仍需最终统一验收。

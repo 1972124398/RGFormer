@@ -1,8 +1,8 @@
-# RGFormer 训练就绪清单 · EC-426
+# RGFormer 训练就绪清单 · EC-427
 
 本文件是唯一活动待验清单，按计划 R75–R80 集中确认。EC-423 以前的逐轮功能证据及待验原文保留在 Git `e206067185b07d2f65b15f2aa505e477e76bd4c4` 及历史提交；不需重做已退役的浮点最后一位、极端指数、专用 forward AD/高阶 AD、重复工程检查。旧测试不是待验目标，真实普通功能失败仍是代码问题。
 
-**当前状态：** 目标 Windows/CUDA BF16、实际工业数据和默认容量未实测；R75 已实际完成原 smoke 的两次 CPU AdamW/EMA 更新、四次 draw、K=5 EMA 与独立 raw 固定评价、真实 last 保存/严格加载、独立 EMA 生成及实际 JSON/PLY 读回；原 CLI 因缺 TensorBoard 明确报错，内部运行仅使用既有测试日志替身。真实 TensorBoard/第三方 PLY 读回仍待实机。R76 已复验原 S=1 人工配置 100 次真实 CPU 更新，第 40/60/80/100 次自主 1 板正常 EOS，C/Q/F=1/1/1；不以人工学习代替真实数据、目标环境或正式容量验收。
+**当前状态：** 目标 Windows/CUDA BF16、实际工业数据和默认容量未实测；R75 已实际完成原 smoke 的两次 CPU AdamW/EMA 更新、四次 draw、K=5 EMA 与独立 raw 固定评价、真实 last 保存/严格加载、独立 EMA 生成及实际 JSON/PLY 读回；原 CLI 因缺 TensorBoard 明确报错，内部运行仅使用既有测试日志替身。真实 TensorBoard/第三方 PLY 读回仍待实机。R76 已复验原 S=1 人工配置 100 次真实 CPU 更新，第 40/60/80/100 次自主 1 板正常 EOS，C/Q/F=1/1/1；不以人工学习代替真实数据、目标环境或正式容量验收。R77 已提供真实 1–3 配对独立小库准备入口、完整变长学习诊断与真实 N=1/2 CPU 前后向功能联调；工业配对及真实学习/可视化尚待用户统一配合。
 
 ## 1. 目标环境与核心功能
 
@@ -21,7 +21,9 @@ CPU 已完成的普通功能不要求用户逐轮重做；以下复用 README �
 ## 3. 单样本与少量真实对象（R76–R77）
 
 - [x] R76 已用原 `configs/single_sample.yaml` 与 `examples/single_sample/` 实际完成 100 次 CPU FP32 更新，raw 固定观察 0/20/40/60/80/100，记录 Plate/EOS、裁剪前梯度、matched 厚度 MAE、自主 EOS、板数、C/Q/F 与距离；40/60/80/100 均为 1 板正常 EOS、C/Q/F=1/1/1。无需用户重复该 CPU 诊断；这不是工业泛化证据。目标 Windows/CUDA 可按统一实机计划复用同一 `diagnose.py learn` 入口，不为人工结果单独增加验收轮。
-- [ ] 用户提供符合 DATA_SPEC 的 1–3 条真实配对；独立 S=1 或小库 `database_id`、连续 sample_index、该库真实厚度中位数，覆盖不同 N/几何/厚度。以原后端完成变长学习、漏板/重复板、厚度、自主 EOS 及真实输出可视化；无真实数据先做人工变长功能联调。不改 teacher forcing/EOS 阈值/选优规则或参考板数停止来制造学习通过。
+- [x] R77 已实现 `prepare_small_database.py`、独立 `configs/variable_length.yaml`、原人工 1/2/2 参考 N 小索引及 `diagnose.py learn` 全部固定对象逐行观察。实际由准备入口生成三配对快照（全板厚度中位数 0.025），原后端真实 6-update 测量前缀覆盖 N=1/2；120-update 人工短诊断已全部正常结束训练，40/80/120 三次观察均为 3/3 非空 EOS，但两个双板对象少板、几何未学好。最终独立 360-update 诊断真实完成 360 次前后向与更新；120/240/360 全部固定对象正常非空 EOS，360 时预测板数为 1/2/2（全等参考 N），mean C/Q/F=0.974359/1/0.986667，mean normalized distance=0.001345786；第三对象覆盖率仍非满分。详细结果见本轮施工报告。CPU 功能联调不要求用户重跑；人工对象拟合不作为真实数据验收。
+- [ ] 用户提供符合 DATA_SPEC 的 1–3 条真实配对；按 README 使用 `prepare_small_database.py --output ... --pair ID SCAN REFERENCE` 建立独立 S=1 或小库（每次新 database_id、连续 sample_index、真实全板归一化厚度中位数），复制 `configs/variable_length.yaml` 为本地 YAML 并覆盖不同 N/几何/厚度。用原后端 `diagnose.py learn` 完整固定集观察 actual loss/grad、matched 厚度、逐对象自主 EOS/板数/C/Q/F/距离；区分失败前缀、空 EOS、少板及重复/多板。若欠拟合，先用实际数据分析采样、预算、梯度、匹配及 LR 等原因，不以参考 N 停止、teacher forcing、改阈值/选优或增加 loss 制造成功。
+- [ ] 目标设备安装真实日志依赖后，按 README 以同一独立小库配置另起正式 train run，真实 last/raw 或有效 best 独立评价、逐对象 infer 与配对 JSON 评价（`--export-reference`），同坐标查看实体/中面、输入与参考 PLY、比较自主厚度及漏/重复板；如失败按正式语义处理。该项与最终真实短训练统一进行，不要求用户补写源码。
 
 ## 4. 正式默认容量资源（R78）
 

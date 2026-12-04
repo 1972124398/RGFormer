@@ -50,6 +50,32 @@ class TestStrictData(unittest.TestCase):
         p.write_bytes(content if isinstance(content, bytes) else content.encode("utf-8"))
         return p
 
+    def test_prepare_small_database_preserves_pairs_and_plate_weighted_median(self):
+        from rgformer.small_database import prepare_small_database
+
+        original = ROOT / "examples/database"
+        pairs = [
+            ("single", original / "scans/sample_004.txt",
+             original / "references/sample_004.json"),
+            ("double", original / "scans/sample_002.txt",
+             original / "references/sample_002.json"),
+        ]
+        result = prepare_small_database(self.root / "真实 小库", pairs)
+        self.assertEqual(result["sample_count"], 2)
+        # Three equally weighted reference plates: .025, .04, .03.
+        self.assertAlmostEqual(result["thickness_median_normalized"], .03)
+        with data.SnapshotIndex(result["database"]) as index:
+            self.assertEqual(index.metadata.database_id, result["database_id"])
+            self.assertEqual(index.metadata.thickness_median_normalized, .03)
+            self.assertEqual(len(index), 2)
+            for i, (ident, scan, model) in enumerate(pairs):
+                row = index.lookup(i)
+                self.assertEqual(row.sample_id, ident)
+                self.assertEqual(row.scan.read_bytes(), scan.read_bytes())
+                self.assertEqual(row.model.read_bytes(), model.read_bytes())
+        with self.assertRaises(FileExistsError):
+            prepare_small_database(self.root / "真实 小库", pairs)
+
     def test_txt_valid_and_duplicate(self):
         p = self.write(b" -1.25e-1\t+2.0  .5 \r\n0 0 0\n0 0 0")
         x = data.read_xyz(p)

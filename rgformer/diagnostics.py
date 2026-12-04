@@ -284,8 +284,10 @@ def _learning_summary(report):
     """Evidence only: no convergence threshold, early stopping or best ranking."""
     updates = report["completed_updates"]
     observations = report["observations"]
-    first_eos = next((o["global_update"] for o in observations
-                      if o["metrics"]["nonempty_completion_count"] == 1), None)
+    any_eos = [o["global_update"] for o in observations
+               if o["metrics"]["nonempty_completion_count"] > 0]
+    all_eos = [o["global_update"] for o in observations
+               if o["metrics"]["nonempty_completion_count"] == o["metrics"]["sample_count"]]
 
     def endpoint(record):
         return {
@@ -295,15 +297,38 @@ def _learning_summary(report):
             "base_lr": record["base_lr"],
         }
 
+    # Track each fixed identity independently: a strong result on one object
+    # must not conceal a timeout, empty EOS or wrong count on another.
+    by_sample = []
+    source = report.get("evaluation_source")
+    if source is not None:
+        for position, (index, ident) in enumerate(zip(
+                source["sample_indices"], source["sample_ids"])):
+            observed = []
+            last = None
+            for observation in observations:
+                row = observation["samples"][position]
+                last = row
+                if (row["termination"] == "eos" and row["geometry_status"] == "scored"
+                        and row["prediction_count"] is not None and row["prediction_count"] > 0):
+                    observed.append(observation["global_update"])
+            by_sample.append({
+                "sample_index": index, "sample_id": ident,
+                "observed_nonempty_eos_updates": observed,
+                "first_observed_scored_nonempty_eos_update": observed[0] if observed else None,
+                "last_observation": last,
+            })
+
     return {
         "completed_update_records": len(updates),
         "first_training_update": endpoint(updates[0]) if updates else None,
         "last_training_update": endpoint(updates[-1]) if updates else None,
-        "observed_nonempty_eos_updates": [
-            o["global_update"] for o in observations
-            if o["metrics"]["nonempty_completion_count"] == 1
-        ],
-        "first_observed_scored_nonempty_eos_update": first_eos,
+        # Backward-compatible keys: for S=1, any and all are identical.
+        "observed_nonempty_eos_updates": any_eos,
+        "first_observed_scored_nonempty_eos_update": any_eos[0] if any_eos else None,
+        "observed_all_nonempty_eos_updates": all_eos,
+        "first_observed_all_nonempty_eos_update": all_eos[0] if all_eos else None,
+        "per_sample": by_sample,
         "last_completed_observation_update": (
             observations[-1]["global_update"] if observations else None),
         # A failed/cancelled observation must not make a previous geometry
@@ -316,7 +341,7 @@ def _learning_summary(report):
 
 def run_learning_diagnostic(*, config: Path, output: Path, device=None,
                             ema_device=None, on_observation=None):
-    """Observe raw learning on an independent S=1 paired snapshot.
+    """Observe raw learning on an independent 1–3 object paired snapshot.
 
     The full configured training run uses TrainingEngine.run, its normal
     stage/update schedule and evaluation callbacks. The existing fixed
@@ -327,7 +352,7 @@ def run_learning_diagnostic(*, config: Path, output: Path, device=None,
     `on_observation`, if provided, receives each completed observation for
     live reporting; it neither controls training nor changes EOS decisions.
     """
-    with _publish(output, "single_sample_learning", False) as report:
+    with _publish(output, "small_snapshot_learning", False) as report:
         base = load_training_config(config)
         if device is not None:
             base["train"]["device"] = str(device)
@@ -354,7 +379,7 @@ def run_learning_diagnostic(*, config: Path, output: Path, device=None,
                           "mean_metrics": "equal-update means of the existing sample-averaged window metrics",
                           "grad_norm": "before gradient clipping",
                           "observations": "post-update raw autonomous fixed evaluation; failed prefixes are not scored, empty EOS is not a nonempty completion",
-                          "learning_summary": "observed evidence, not a convergence verdict or a formal best",
+                          "learning_summary": "any/all scored nonempty EOS observations and per-sample evidence, not a convergence verdict or a formal best",
                       })
         if on_observation is not None and not callable(on_observation):
             raise TypeError("on_observation must be callable")
@@ -389,9 +414,15 @@ def run_learning_diagnostic(*, config: Path, output: Path, device=None,
         def on_event(event):
             kind = event["event"]
             if kind == "run_start":
-                if len(engine.index) != 1:
-                    raise ValueError("learning diagnostic requires an independent S=1 snapshot")
+                count = len(engine.index)
+                if not 1 <= count <= 3:
+                    raise ValueError("learning diagnostic requires an independent 1–3 object snapshot")
+                if engine.evaluation_source["actual_count"] != count:
+                    raise ValueError("learning diagnostic requires evaluation.sample_count >= snapshot size")
+                if count == 1:
+                    report["mode"] = "single_sample_learning"  # preserve S=1 reports
                 report.update(
+                    database_samples=count,
                     execution_device=_device_info(engine.device),
                     model=_model_info(engine.model), h0=engine.h0,
                     database_id=engine.index.metadata.database_id,
