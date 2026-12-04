@@ -4,16 +4,25 @@
 
 | 项目 | 状态 |
 |---|---|
-| 工程版本 | `4.1.362` |
-| 当前生产基线 | `EC-362` |
-| 本轮输入 Git commit | `1c0b2f21e75162827f36515b447946765d29d175` |
-| 最近完成 | `R12 / EC-362 / v4.1.362`（代码与 CPU smoke 完成） |
-| 下一轮计划 | `R13 / EC-363 / v4.1.363` |
+| 工程版本 | `4.1.363` |
+| 当前生产基线 | `EC-363` |
+| 本轮输入 Git commit | `ee9445fddbe76176f758c2736c427603116121ab` |
+| 最近完成 | `R13 / EC-363 / v4.1.363`（代码与 CPU smoke 完成） |
+| 下一轮计划 | `R14 / EC-364 / v4.1.364` |
 | 唯一施工计划 | `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md` |
 | 正式技术规范 | `RGFormer_DESIGN_v4.1.1.md` |
 | 正式数据规范 | `RGFormer_DATA_SPEC_v1.1.1.md` |
 
-R01 曾建立真实 CPU smoke optimizer-update 基线；R12 当前代码任务已完成，并在 CPU 上通过 32 项直接相关测试及一次真实 smoke update。版本递增仅标识计划内施工完成，不代表模型已经从真实工业数据学会或收敛。
+R01 曾建立真实 CPU smoke optimizer-update 基线；R13 代码任务已完成，并在 CPU 上通过 23 项基础几何测试和 4 项额外 Decoder 真实集成测试及一次真实 smoke update。版本递增仅标识计划内施工完成，不代表模型已经从真实工业数据学会或收敛。
+
+## R13 实际施工结果
+
+- `geometry._safe_unitize` 按 DESIGN §4.3 使用 `d = abs(x).amax(...).clamp_min(1e-6)`、`y=x/d`、严格小于 `EPS/d` 的范数判定及回退轴，再对安全向量用原生 `vector_norm` 除法。仅将任意数值尺度 d 从梯度图隔离，归一化及正交化全部使用原生 autograd；正常输入的数学梯度不依赖该尺度选择。零/小向量在除以范数之前回退，不把 NaN/Inf 伪装为合法退化。
+- `rotation_6d_to_matrix` 保留 FP32 autocast 边界、a 的 x 轴回退、b 的最不平行坐标轴（argmin 并列取 x/y/z 首项）、叉积范数严格小于 `1e-6` 时替换 b 并重算 q、n0/v 单位化和 n=u×v，最终按列堆叠右手 R。保留任意前缀、非连续张量、空 batch、单位矩阵初始方向及 scale-safe 大有限向量前向；不承诺近阈值极端位级叉积恢复或极端梯度尾部。
+- 删除 `_ScaledUnitize`、`_unitize_vjp`、`_unitize_binary_determinant`、`_add_binary_terms`，不动角点仍使用的 `_recover_product_pair`、损失 half-units、Decoder `right_tail` 等待后续迁移的实现。没有改动正尺寸、五个预测头结构、参数键、正式配置、数据及监督目标。
+- 23 项 `tests.foundation_geometry` 全部通过，另 4 项 Decoder 真实集成测试通过；其中调整后的非连续输入专项单独复测通过（不重复计数）。覆盖普通旋转/独立 Gram-Schmidt 梯度、零/平行/反平行/严格 epsilon 边界、坐标轴回退、BF16、无效值可见性、预测头输入和参数梯度、真实历史角点及 checkpoint、跨步历史梯度。旧旋转单位化的极端切向/位级恢复专项及专用混合二阶恢复不再作为普通训练契约；实际预测头、历史角点和非法输入用例改为普通功能/一阶梯度测试。未运行全部历史测试。
+- Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0，CUDA 不可用。生产改动后、版本元数据同步前实际执行 smoke：`status=completed`，`sample_004`（64 有效点、1 参考板）与 `sample_005`（3 有效点、2 参考板），2 次 backward、1 次 AdamW step、Weight EMA 更新，参数量 995171；总 loss `0.4004482925`、Plate `0.2877392918`、EOS `1.1270900369`、grad_norm `0.2804075480`，与前轮记录一致。生成跳过。原输入包 Python 版本字段仍是 4.1.361，诊断在版本元数据同步前执行；本轮发布时所有活动版本字段已同步至 4.1.363。
+- 本轮没有目标 CUDA BF16、正式容量、真实学习及自主 EOS 的新证据；相关待验集中到 `DEFERRED_VALIDATION.md`。不为已经退役的位级补偿/高阶 AD 另建待验任务。
 
 ## R12 实际施工结果
 
@@ -126,6 +135,8 @@ R01 曾建立真实 CPU smoke optimizer-update 基线；R12 当前代码任务�
 
 | 版本 / EC | 实际结果 | 尚未证明的内容 |
 |---|---|---|
+| v4.1.363 / EC-363 | DESIGN 6D 旋转原生 FP32 单位化/回退/正交化；27 项相关 CPU 测试通过、实际 AdamW/EMA update 完成 | 目标 CUDA/BF16、正式容量、真实学习、自主 EOS；完整历史测试未运行 |
+| v4.1.362 / EC-362 | 原生 FP32 点积、叉积与投影；32 项相关 CPU 测试通过、实际 AdamW/EMA update 完成 | 目标 CUDA/BF16、正式容量、真实学习；Decoder tail 暂留 |
 | v4.1.361 / EC-361 | 原生 FP32 欧氏/平方距离及 live 连续参考几何；修改文件语法检查通过，代码完成 | 当前无 PyTorch，相关运行测试、CPU smoke update 未运行；目标 CUDA/BF16、容量、真实学习、自主 EOS 待统一验证 |
 | v4.1.360 / EC-360 | 原生 FP32 门控仿射/互补融合及紧凑分组残差门；11 项相关 CPU 测试通过，实际 AdamW/EMA update 完成 | 目标 CUDA/BF16、正式容量、真实学习、自主 EOS；Geometry EMA 私有反向及 contraction 留 R47–R48 |
 | v4.1.359 / EC-359 | 原生 FP32 加权消息乘积归约，删除专用 autograd/JVP/VJP；普通公式前后向/AD 专项通过，真实 AdamW/EMA update 完成 | 目标 CUDA/BF16、正式容量、真实数据学习、自主 EOS；旧 contraction 内部迁移待后续轮次 |
@@ -145,7 +156,7 @@ R01 曾建立真实 CPU smoke optimizer-update 基线；R12 当前代码任务�
 
 ## 环境与真实训练状态
 
-R01–R10 历史实际施工环境：Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，不具备目标 CUDA 验证条件。R11 当前环境缺少 PyTorch（两套可用 Python 均无法导入），本轮运行验证尚未执行。
+R01–R10、R12–R13 的实际 CPU 施工环境为 Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，不具备目标 CUDA 验证条件。R11 当轮环境缺少 PyTorch，未执行其全部指定距离验证；R12 和 R13 已在有 PyTorch 的环境完成各自相关测试和实际 CPU smoke，R11 剩余待验按 `DEFERRED_VALIDATION.md` 合并处理。
 
 目标环境为 Windows 11 / Python 3.11 / PyTorch 2.10.0 官方 cu128 / RTX 50 系列单卡，尚需在实际设备确认安装、CUDA、BF16 和运行兼容性。
 
@@ -166,8 +177,8 @@ R01–R10 历史实际施工环境：Linux / Python 3.13.5 / PyTorch 2.10.0+cpu�
 - 已将活动状态、近期报告和待验事项压缩为当前有效信息。
 - 旧审计清单、重复施工检查报告、旧方案及样例校验脚本退出活动目录；Git 历史仍可追溯。
 - 尚有关联的历史测试源码继续保留至后续迁移轮；R08 与 R09 分别将已退役的池化、消息归约极端精确舍入/高阶 AD 专项替换为普通公式与真实调用方测试。
-- `VERSION` 与 `rgformer.__version__` 已更新为 `4.1.361`。
+- `VERSION` 与 `rgformer.__version__` 已同步更新为 `4.1.363`，修正输入包中 Python 版本字段滞后。
 
-## 下一步：R12 / EC-362
+## 下一步：R14 / EC-364
 
-按 v4.1 计划迁移 `geometry.py:spatial_dot3`、`_rotation_cross`、`local_to_world`、`world_to_local` 的普通点积、叉积及投影，保留矩阵列轴、局部/世界坐标约定和普通一阶梯度；尚由旧 center tail/距离排序消费者使用的私有接口待相应轮次退出。本轮距离待验已累计，不阻塞继续施工。
+按 v4.1 计划迁移 `geometry.py:positive_size`、`size_initial_bias`、`parameterize_plate` 及 `decoder.py:PredictionHeads` 的正尺寸和预测参数边界；保留 Softplus+size_floor、稳定反函数、五个 Head 的 FP32 最终 Linear、raw12/EOS 分离、初始偏置与严格权重加载不依赖 h0。只处理 R14 范围，不提前改动 R15 的角点实现。继续按真实功能与必要运行证据推进。

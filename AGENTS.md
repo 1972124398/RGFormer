@@ -2,15 +2,15 @@
 
 ## 当前基线
 
-- 工程版本：`4.1.362`
-- 当前生产基线：`EC-362`（历史功能基线 EC-350）
+- 工程版本：`4.1.363`
+- 当前生产基线：`EC-363`（历史功能基线 EC-350）
 - 历史功能基线 Git commit：`05d1fa1b726ef958742b2fe87722c4c689797bdc`
-- 本轮输入包 Git HEAD：`1c0b2f21e75162827f36515b447946765d29d175` (EC-360).
-- 最近完成：`R12 / EC-362 / v4.1.362`
-- 下一轮：`R13 / EC-363 / v4.1.363`
+- 本轮输入包 Git HEAD：`ee9445fddbe76176f758c2736c427603116121ab` (EC-362).
+- 最近完成：`R13 / EC-363 / v4.1.363`
+- 下一轮：`R14 / EC-364 / v4.1.364`
 - 唯一执行计划：`RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md`
 
-R01–R12 / EC-351–362 are complete at the code/task scope. R11 restores native FP32 Euclidean and squared distances. R12 restores native FP32 dot/cross products and explicit matrix projections; the ordinary dot path is direct multiply-and-sum, while the optional subtraction-tail implementation is isolated for the not-yet-migrated Decoder relation-bias consumer. The R12 environment has PyTorch 2.10.0+cpu: 32 focused geometry/Decoder tests passed and one real CPU smoke AdamW/Weight EMA update completed. CUDA/BF16 target hardware and real data remain for unified validation. Continue with R13 (6D rotation parameterization). See PROJECT_STATUS.md, CONSTRUCTION_REPORT.md and DEFERRED_VALIDATION.md.
+R01–R13 / EC-351–363 are complete at the code/task scope. R13 restores DESIGN §4.3 scaled FP32 6D rotation normalization and native autograd, preserving the epsilon threshold, deterministic least-aligned-axis fallback, near-parallel fallback and right-handed column convention. The EC-363 source passed 23 geometry tests and four additional Decoder integration tests, plus one actual CPU smoke AdamW/Weight EMA update (before the metadata bump). Target Windows/CUDA BF16, formal capacity and real learning remain for unified validation. Continue with R14 (positive size and prediction parameters). See PROJECT_STATUS.md, CONSTRUCTION_REPORT.md and DEFERRED_VALIDATION.md.
 
 ## 必读顺序
 
@@ -73,7 +73,7 @@ R01 / EC-351 is the planned baseline task and is now complete; the command below
 python diagnose.py train --config "configs/smoke.yaml" --device cpu --ema-device cpu --updates 1 --skip-generation --output "runs/diag_r01"
 ```
 
-The actual sample identities, configuration, update, loss, grad_norm and environment are recorded below. Generation was intentionally skipped; proceed with R12–R80 according to the plan.
+The actual sample identities, configuration, update, loss, grad_norm and environment are recorded below. Generation was intentionally skipped; proceed with R14–R80 according to the plan.
 
 ### Actual R01 result
 

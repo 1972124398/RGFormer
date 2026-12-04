@@ -278,204 +278,39 @@ class Plate:
             raise ValueError("plate parameters must be FP32 on one device")
 
 
-def _add_binary_terms(left, le, right, re):
-    """Add two signed mantissa/exponent terms without materializing their scale.
-
-    Zero terms must not select the numerical units of a nonzero term.
-    An inactive zero mantissa can have an arbitrary larger exponent;
-    bound its shift to avoid 0 * inf. Ordinary shifts also retain the
-    differentiable zero terms needed for higher-order derivatives.
-    """
-    common = torch.maximum(torch.where(left != 0, le, re),
-                           torch.where(right != 0, re, le))
-    a = torch.ldexp(left, (le - common).clamp_max(126))
-    b = torch.ldexp(right, (re - common).clamp_max(126))
-    return a + b, common
-
-
-def _unitize_binary_determinant(a, b, ab_e, c, d, cd_e):
-    """Difference of two mantissa products in common binary units.
-
-    Do not materialize g_i*x_j or x_i*g_j in physical units: either
-    can overflow or underflow although the final tangent is representable.
-    In the near-radial region the rounded mantissa products themselves
-    may agree, losing the determinant even in these scaled units.
-    Recover the two product tails before multiplication by x_j.
-
-    The returned exponent and the ordinary differentiable expression
-    retain _add_binary_terms' handling of zero factors. In the selected
-    region only the numerical value is corrected, not the bilinear VJP.
-    """
-    ab, cd = a * b, c * d
-    det, common = _add_binary_terms(ab, ab_e, -cd, cd_e)
-    with torch.no_grad():
-        # Nonzero frexp mantissas have magnitude in [1/2, 1), so close
-        # products can differ by at most two in their physical exponent.
-        # Bound the inactive shifts as well; avoid scaling the original
-        # raw inputs and keep all selected factors normal.
-        sa, sc = ab_e - common, cd_e - common
-        aa = torch.ldexp(a, sa.clamp(-2, 0))
-        cc = torch.ldexp(c, sc.clamp(-2, 0))
-        p, q = aa * b, cc * d
-        ap, aq = p.abs(), q.abs()
-        smaller = torch.minimum(ap, aq)
-        near = ((sa >= -2) & (sa <= 0) & (sc >= -2) & (sc <= 0)
-                & (smaller > 0)
-                & (torch.signbit(p) == torch.signbit(q))
-                & ((ap - aq).abs() <= smaller))
-        # Reuse the same FP32 TwoProduct implementation as the cross
-        # and corner paths. Its result is in the common *mantissa*
-        # units, not the potentially extreme physical product units.
-        recovered = _recover_product_pair(
-            torch.stack((aa, cc), -1), torch.stack((b, d), -1), near, True)
-    if torch.is_grad_enabled() and det.requires_grad:
-        # Near lanes contain only finite small mantissas. The live zero
-        # retains the original first and higher derivatives without
-        # differentiating numerical masks, frexp tails or rounding.
-        live = det.masked_fill(~near, 0.0)
-        recovered = recovered + (live - live.detach())
-    return torch.where(near, recovered, det), common
-
-
-def _unitize_vjp(x, units, length, grad):
-    """Three-dimensional tangent projection, with original FP32 components.
-
-    For nonzero x the i-th derivative is
-
-        sum_{j != i} x_j * (g_i*x_j - g_j*x_i) / ||x||**3.
-
-    The pair form avoids subtracting the full radial component from g_i.
-    In particular, the winning axis retains the contribution of tiny
-    transverse components even if x_j/units rounded to zero in forward.
-    Keep the two pair contributions in binary units until their sum is
-    divided by the scaled norm. This also avoids a large, unrepresentable
-    intermediate derivative of the arbitrary forward units. Only the
-    final component is rounded at its actual exponent.
-    """
-    finite = (torch.isfinite(x).all(dim=-1, keepdim=True)
-              & torch.isfinite(grad).all(dim=-1, keepdim=True)
-              & torch.isfinite(length) & (length > 0)
-              & torch.isfinite(units) & (units > 0))
-    # Non-finite rows use the ordinary projection to preserve invalid
-    # arithmetic; keep them out of the exponent decomposition.
-    xm, xe = torch.frexp(x.masked_fill(~finite, 0))
-    gm, ge = torch.frexp(grad.masked_fill(~finite, 0))
-    dm, de = torch.frexp(units.masked_fill(~finite, 1))
-    norm = dm * length.masked_fill(~finite, 1)
-
-    # The two cyclic neighbors of each component are exactly j != i.
-    # Their mantissas/exponents are paired, not a full 3x3 Jacobian.
-    def neighbors(t):
-        return torch.stack((t.roll(1, dims=-1), t.roll(-1, dims=-1)), dim=-1)
-
-    mj, ej = neighbors(xm), neighbors(xe)
-    gj, gje = neighbors(gm), neighbors(ge)
-    det, det_e = _unitize_binary_determinant(
-        gm.unsqueeze(-1), mj, ge.unsqueeze(-1) + ej,
-        xm.unsqueeze(-1), gj, xe.unsqueeze(-1) + gje,
-    )
-    terms, terms_e = det * mj, det_e + ej
-    numerator, exponent = _add_binary_terms(
-        terms[..., 0], terms_e[..., 0], terms[..., 1], terms_e[..., 1],
-    )
-    # ||x|| = norm * 2**de. norm stays in ordinary FP32 range.
-    mantissa, shift = torch.frexp(numerator / (norm * norm * norm))
-    exponent = exponent - 3 * de + shift
-    # ldexp can overflow an intermediate power of two, or round it to
-    # zero, before multiplying by the mantissa. Split at normal powers.
-    tail = exponent.clamp(-126, 126)
-    head = exponent - tail
-    head = torch.where(mantissa == 0, head.clamp(-126, 126), head)
-    tangent = torch.ldexp(torch.ldexp(mantissa, head), tail)
-
-    bad_x = x.masked_fill(finite, 0)
-    bad_g = grad.masked_fill(finite, 0)
-    bad_units = units.masked_fill(finite, 1)
-    bad_length = length.masked_fill(finite, 1)
-    bad_u = (bad_x / bad_units) / bad_length
-    bad = (bad_g - bad_u * (bad_g * bad_u).sum(-1, keepdim=True))
-    bad = (bad / bad_length) / bad_units
-    return torch.where(finite, tangent, bad)
-
-
-class _ScaledUnitize(torch.autograd.Function):
-    """Original scaled forward, analytic tangent VJP in the input units."""
-
-    @staticmethod
-    def forward(ctx, x, units, safe):
-        length = torch.linalg.vector_norm(safe, dim=-1, keepdim=True)
-        ctx.save_for_backward(x, units, length)
-        ctx.save_for_forward(x, units, length)
-        return safe / length
-
-    @staticmethod
-    def backward(ctx, grad_output):
-        x, units, length = ctx.saved_tensors
-        with fp32(x):
-            if torch.is_grad_enabled():
-                # Forward intermediates are detached inside custom autograd.
-                # Recompute the norm for ordinary higher-order derivatives.
-                length = torch.linalg.vector_norm(x / units, dim=-1, keepdim=True)
-            return _unitize_vjp(x, units, length, grad_output), None, None
-
-    @staticmethod
-    def jvp(ctx, dx, _dunits, _dsafe):
-        x, units, length = ctx.saved_tensors
-        with fp32(x):
-            # The normalization Jacobian is symmetric. Use the same
-            # original-component tangent projection, not derivatives of
-            # the detached scale or the rounded normalized output.
-            if torch.is_grad_enabled():
-                length = torch.linalg.vector_norm(x / units, dim=-1, keepdim=True)
-            return _unitize_vjp(x, units, length, dx)
-
-
 def _safe_unitize(x: torch.Tensor, fallback: torch.Tensor) -> torch.Tensor:
-    # Preserve the DESIGN's scale, strict epsilon test and fallback axis.
-    # The units and discrete fallback choice are numerical, not learned
-    # geometry. The analytic VJP acts directly on the selected input.
-    with torch.no_grad():
-        # no_grad disables reverse AD only. Strip duals from the
-        # numerical units and the discrete branch decision as well.
-        primal = x.detach()
-        d = primal.abs().amax(dim=-1, keepdim=True).clamp_min(EPS)
-        y = primal / d
-        small = torch.linalg.vector_norm(y, dim=-1, keepdim=True) < EPS / d
-        safe = torch.where(small, fallback.detach(), y)
-    if (torch.is_grad_enabled() and (x.requires_grad or fallback.requires_grad)
-            or torch.autograd.forward_ad.unpack_dual(x).tangent is not None
-            or torch.autograd.forward_ad.unpack_dual(fallback).tangent is not None):
-        selected = torch.where(small, fallback, x)
-        units = d.masked_fill(small, 1)
-        return _ScaledUnitize.apply(selected, units, safe)
+    """DESIGN §4.3: scale first and replace small vectors before dividing.
+
+    The positive scale is numerical only; treating it as constant preserves
+    the ordinary normalization derivative without differentiating a max-axis
+    selection. The supplied fallback is a unit coordinate axis.
+    """
+    d = x.detach().abs().amax(dim=-1, keepdim=True).clamp_min(EPS)
+    y = x / d
+    small = torch.linalg.vector_norm(y, dim=-1, keepdim=True) < EPS / d
+    safe = torch.where(small, fallback, y)
     return safe / torch.linalg.vector_norm(safe, dim=-1, keepdim=True)
 
 
 def rotation_6d_to_matrix(raw: torch.Tensor) -> torch.Tensor:
-    """Columns are u, v, n; ties in fallback axes are resolved x/y/z."""
+    """FP32 right-handed rotation with columns u, v, n (DESIGN §4.3)."""
     if raw.ndim < 1 or raw.shape[-1] != 6:
         raise ValueError("rotation raw must end in six components")
     with fp32(raw):
-        raw = raw.float()
-        a, b = raw[..., :3], raw[..., 3:]
+        a, b = raw.float().split(3, dim=-1)
         x_axis = torch.zeros_like(a)
         x_axis[..., 0] = 1
         u = _safe_unitize(a, x_axis)
-        # argmin returns the first occurrence. For non-finite raw input, the
-        # outer guard checks raw; parameterization must not throw on an
-        # otherwise unused terminal geometry candidate.
+
+        # argmin resolves ties in x/y/z order. A finite unit u cannot be
+        # parallel to its least-aligned coordinate axis.
         axis = F.one_hot(u.abs().argmin(dim=-1), num_classes=3).to(u.dtype)
         bhat = _safe_unitize(b, axis)
-        # The first cross is solely a discrete fallback decision. In the
-        # differentiable path recompute with the selected b, as before.
-        # This keeps the unselected direction out of the live cross VJP.
-        with torch.no_grad():
-            q = _rotation_cross(u.detach(), bhat.detach())
-            parallel = torch.linalg.vector_norm(q, dim=-1, keepdim=True) < EPS
+        q = _rotation_cross(u, bhat)
+        parallel = torch.linalg.vector_norm(q, dim=-1, keepdim=True) < EPS
         bhat = torch.where(parallel, axis, bhat)
         q = _rotation_cross(u, bhat)
-        # For a finite u, selecting the least-parallel coordinate axis makes
-        # the recomputed cross product nondegenerate.
+
         n0 = _safe_unitize(q, axis)
         v = _safe_unitize(_rotation_cross(n0, u), axis)
         n = _rotation_cross(u, v)

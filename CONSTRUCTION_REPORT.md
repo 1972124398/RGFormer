@@ -2,6 +2,23 @@
 
 本文件只保留当前基线及最近有效 EC 的摘要。EC-347 及此前的完整施工报告、历史检查输出和旧版记录均由 Git 历史追溯，不再持续累积到活动文档。
 
+## R13 / EC-363 · 6D 旋转参数化
+
+**生产变化：**
+
+- 按 DESIGN §4.3 使用原生 FP32 `abs().amax().clamp_min(EPS)` 尺度保护、`vector_norm`、严格 epsilon 判定和安全坐标轴替换，先回退再归一化。任意正尺度只作为数值单位，不向最大分量选择传播梯度；除法、范数、叉积及正交化保留普通 autograd，不再编写单位化反向。
+- 保留 a 的 x 轴回退、b 的最不平行坐标轴与 x/y/z 并列顺序、近共线 q 范数小于 epsilon 后替换 bhat 重算叉积、n0/v 单位化、n=u×v、R 列轴语义。合法零向量、平行/反平行、接近阈值仍是正常训练边界；非法 raw 值保持可见，不改变预测有限性检查或 terminal exclusion。保留大有限方向的尺度安全前向，不承诺位级切向分量恢复。
+- 删除 `_ScaledUnitize` 与仅为其服务的三个位级/指数辅助 `_unitize_vjp`、`_unitize_binary_determinant`、`_add_binary_terms`。角点与损失仍使用的旧辅助、Decoder tail 仍按后续轮迁移。参数注册、正式配置、预测头结构、数据和训练目标不变。按新训练契约移除旧单位化极端恢复专用测试；实际预测头、历史角点、checkpoint 与非法值测试改为普通功能和一阶梯度。
+- 同步 `VERSION`、`rgformer.__version__`、活动状态、方案进度和交接说明至 `4.1.363` / EC-363；输入包存在的 Python 版本滞后、旧下一轮指针随本轮纠正。
+
+**实际验证：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0，CUDA 不可用。23 项 `tests.foundation_geometry` 全部通过，另 4 项 Decoder 集成用例通过：`test_prediction_head_initialization_and_fp32`、`test_history_corner_pool_real_geometry_gradient`、`test_fixed_kv_history_and_cross_step_gradients`、`test_prediction_head_checkpoint_reverse_policy`。非连续输入专项改进后单独复测通过（不重复计数）。未运行全套历史测试。
+
+生产改动后、版本元数据同步前，实际使用 `diagnose.py train --config configs/smoke.yaml --device cpu --ema-device cpu --updates 1 --skip-generation` 完成一次 AdamW / Weight EMA update。`status=completed`，`sample_004`（64 有效点、1 参考板）及 `sample_005`（3 有效点、2 参考板），2 次 backward、1 次 optimizer step，Weight EMA 更新；参数量 995171，总 loss `0.4004482925`、Plate `0.2877392918`、EOS `1.1270900369`、grad_norm `0.2804075480`。诊断的旧包版本字段当时仍为 4.1.361，源码已为 R13 实现，发布前已统一修正元数据。与历史基线一致不表示模型学会，生成明确跳过。没有 CUDA、正式容量或真实数据学习证据。临时诊断文件不进入交付包。
+
+**下一轮：** R14 / EC-364 / v4.1.364，正尺寸与预测参数。
+
+---
+
 ## R12 / EC-362 · 点积、叉积与投影原生化
 
 **生产变化：**
