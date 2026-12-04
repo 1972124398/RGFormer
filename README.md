@@ -1,12 +1,14 @@
 # RGFormer · 训练优先重构版
 
-**当前版本：** `v4.1.414 / EC-414`
+**当前版本：** `v4.1.415 / EC-415`
 
-**下一轮：** `R65 / EC-415 / v4.1.415`
+**下一轮：** `R66 / EC-416 / v4.1.416`
 
 **施工计划：** `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md`
 
 RGFormer 是面向归一化工业点云与配对矩形板件参考模型的训练、评价和独立推理工程。本包以 EC-350 为功能基线，接下来按 80 轮计划精简过度工程化实现，并以真实训练和可用性为目标。
+
+R65 将共享自主生成收敛为一次编码/BOS 初始化、每步同步 FP32 EOS logit、仅 ADD 的一次 packed FP32 CPU 传输与有限检查、独立快照及完成边界提交。旧功能式 state 在 decode 后立即释放，候选 next_state 与原 device plate 仅在 ADD 成功提交后供下一步使用。合并 ADD 几何检查与快照之间的重复 guard，保留编码完成、decode 前、logit 同步后和 ADD 完整快照后的停止检查；取消优先于同时到达的超时。无 guard 时由首个 logit 同步依赖编码，不做额外编码同步；有 guard 时保留编码完成的当前 stream 同步。generation_session 按原顺序恢复独立 runtime、逐模块模式和全局精度，使用原共享恢复策略。终端不读取几何、失败保留已提交 CPU 前缀、无隐式最大板数；训练、模型、评价统计、配置及 schema 不变。 34 项直接 CPU 功能方法通过、2 CUDA 跳过；目标实机与真实工业自主生成仍待统一验收。
 
 R64 将正式 raw/EMA 与独立已加载权重评价收敛到同一 `_evaluation_transaction`：共享固定槽位执行、RNG、模型 runtime/逐模块模式/matmul precision、独立 reader 与 loader 生命周期；正式边界独立保存 CPU raw/EMA，并在 EMA 部分加载失败、raw 评分或取消时原位恢复 raw，不替换 optimizer 所持参数；独立评价不复制权重。共用 `evaluation_failure` 保留实际诊断行、主异常与恢复附注；任一恢复失败或恢复期间取消均不返回可发布报告。独立 checkpoint 的外部 YAML 仍只选数据库，同 ID 复用固定身份、异 ID 按保存 seed 重选；JSON 保持共享几何公式与独立输出职责。固定 K、指标、best 规则、正式配置、网络、CLI、schema 不变。 30 项直接 CPU 功能方法通过、1 CUDA 跳过；目标环境与真实工业数据仍待统一验收。
 

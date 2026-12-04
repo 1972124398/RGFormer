@@ -42,6 +42,12 @@ Native FP32 weighted message products and reductions completed ordinary CPU valu
 
 Native FP32 affine and complementary fusion, feature-dtype grouped residual gates, independent learned group parameters, both feature input gradients, mixed/empty masks, checkpoint and disabled paths passed the focused CPU tests. One real CPU AdamW/Weight EMA update completed with baseline-matching loss and gradient norm. Public gate affine/fusion exceptional cancellation and tail/higher-AD recovery are retired, not pending validation. Geometry EMA's private composite backward remains scheduled for R47–R48. During the existing target Windows/CUDA BF16 and production-capacity runs, confirm ordinary group-gate and FP32 fusion dtype transitions, two-branch gradients and real padding behavior; no new extreme-gradient validation is requested. The full historical suite and a fresh strict-load comparison were not run. CUDA is unavailable; `plyfile` and `tensorboard` are absent, so existing target deployment/logging tasks remain open. Real learning, autonomous EOS and formal capacity remain unverified.
 
+## R65 / EC-415 · 统一自主生成
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，`python -m unittest -q tests.generation tests.fixed_evaluation` 最终 36 项中 34 通过、2 项 CUDA BF16 跳过、0 失败（unittest 15.720 s，退出码 0）。覆盖 513 ADD 后 EOS（脚本动作）、真实 FP32/BF16 网络编码/固定 K/V/增量缓存与两步 ADD+EOS（仅 EOS 受控）、空 EOS、终端不用几何、非有限 raw/四字段/logit、真实前缀独立存储、编码/解码/传输/快照边界的取消与超时及同时到达时取消优先、异常分类、runtime/mode/精度恢复、正式固定评价及训练状态恢复。初次测试启动因新增测试的转义语法错误失败，已改为括号式 with，最终整组通过；宿主 spreadsheet runtime 启动警告未影响最终退出码。
+
+目标 Windows/CUDA BF16 的真实当前流编码同步、logit D2H 与 packed ADD D2H、实际长序列缓存资源和取消/超时响应随真实工业自主生成与正式容量统一确认；无 guard 路径在 CUDA 上首个 logit 对前序编码的完成依赖亦待目标实机确认。本轮无 CUDA、未做真实工业自主 EOS 学习、未重跑整仓历史套件或 100 次人工学习；真实 event/PLY、独立部署、工业完整评价及 R11 既有待验继续开放，不额外建立工程审计轮。CPU 控制 EOS 与脚本长序列是功能证据，不代表真实学习、真实长序列资源或 GPU 性能。
+
 ## R64 / EC-414 · 正式评价事务与独立评价
 
 Linux / Python 3.13.5 / CPU PyTorch，最终执行 `python -m unittest -q tests.fixed_evaluation tests.checkpoint_files`，31 项中 30 通过、1 项目标 CUDA BF16 跳过、0 失败（unittest 20.656 s，退出码 0）。覆盖实际短训练两次 optimizer update、四个固定样本的真实编码/增量生成和 CPU 几何（仅 EOS logits 受控，不是自主学习证明）、raw/EMA 快照独立性、原位参数和 optimizer 状态、冻结模式/runtime/matmul precision/RNG 恢复、真实部分 EMA 加载中断、raw/RNG 恢复期间取消、恢复失败诊断行、loader 提前结束及输入失败、已有权重保护、真实权重往返、独立同/异数据库及 JSON 输出占用保护。宿主 spreadsheet warmup 警告不影响 RGFormer 测试结果。

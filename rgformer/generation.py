@@ -95,6 +95,11 @@ class RuntimeGuard:
     def elapsed(self) -> float:
         return time.monotonic() - self.started
 
+    @property
+    def active(self) -> bool:
+        """Whether a completed-work boundary can stop this sequence."""
+        return self.timeout_seconds is not None or self.cancelled is not None
+
     def check(self) -> Termination | None:
         if self.cancelled is not None and self.cancelled():
             return "cancelled"
@@ -148,13 +153,15 @@ def generation_session(model, config: Mapping):
         # Restore every independent state, including frozen submodule modes,
         # even if runtime restoration or a mode assignment itself fails.
         # Do not call train(old_mode), which recursively changes child modes.
-        actions = [("model runtime restoration", lambda: model.set_runtime(**old_runtime))]
-        actions.extend(("module training mode restoration",
-                        lambda m=module, flag=was_training: setattr(m, "training", flag))
-                       for module, was_training in modes)
-        actions.append(("matmul precision restoration",
-                        lambda: torch.set_float32_matmul_precision(old_precision)))
-        restore_actions(actions, failure)
+        def restorations():
+            yield "model runtime restoration", lambda: model.set_runtime(**old_runtime)
+            for module, was_training in modes:
+                yield ("module training mode restoration",
+                       lambda m=module, flag=was_training: setattr(m, "training", flag))
+            yield ("matmul precision restoration",
+                   lambda: torch.set_float32_matmul_precision(old_precision))
+
+        restore_actions(restorations(), failure)
 
 
 def _validate_call(model, points, point_mask, amp):
@@ -193,6 +200,8 @@ def _copy_add_geometry(raw: torch.Tensor, plate: Plate,
     packed = pack_prediction_geometry(raw, plate, count=1, device=device)
     # cat owns fresh storage even on CPU. No dtype conversion, asynchronous
     # host read, per-field D2H copy, or separate GPU finite-check scalar.
+    # The caller validates and prepares the private snapshot before its
+    # completed-ADD guard; copying alone never accepts a candidate.
     return packed.detach().to(device="cpu", non_blocking=False)
 
 
@@ -203,7 +212,6 @@ def _accepted_snapshot(payload: torch.Tensor) -> Plate:
     center, rotation, extent, thickness = payload[12:].clone().split((3, 9, 2, 1))
     return Plate(center.reshape(1, 3), rotation.reshape(1, 3, 3),
                  extent.reshape(1, 2), thickness.reshape(1, 1))
-
 
 
 def generate(model, points: torch.Tensor, point_mask: torch.Tensor, *,
@@ -240,16 +248,22 @@ def generate(model, points: torch.Tensor, point_mask: torch.Tensor, *,
                 with phase("infer.encode"):
                     memory = model.encode(points, point_mask)
                     state = model.init_decode_state(memory)
-                with phase("infer.encoding_sync", device_time=False):
-                    _sync_encoding(points.device)
+                # When the guard can stop after encoding, wait for the
+                # actual encode work before deciding whether BOS may run.
+                # Without a guard the first logit read is sufficient: the
+                # eager decode uses the same stream and depends on memory.
+                if guard.active:
+                    with phase("infer.encoding_sync", device_time=False):
+                        _sync_encoding(points.device)
                 prev = None
-                while True:
-                    termination = guard.check()
-                    if termination is not None:
-                        break
+                while (termination := guard.check()) is None:
                     steps += 1
                     with phase("infer.decode"):
-                        out, state = model.decode_step(memory, state, prev_plate=prev)
+                        out, next_state = model.decode_step(memory, state, prev_plate=prev)
+                    # The old functional state is no longer needed, even if
+                    # this candidate fails. Do not retain two full K/V prefixes
+                    # across the blocking host transfer and snapshot work.
+                    del state
                     # Scalar read synchronizes this step's CUDA computation.
                     with phase("infer.logit_sync", device_time=False):
                         validate_eos_logit(out.eos_logits, points.device)
@@ -273,18 +287,19 @@ def generate(model, points: torch.Tensor, point_mask: torch.Tensor, *,
                     with phase("infer.geometry_sync", device_time=False):
                         if not _geometry_payload_is_finite(payload):
                             raise FloatingPointError("non-finite ADD raw or parameterized geometry")
-                    termination = guard.check()
-                    if termination is not None:
-                        break
                     with phase("infer.snapshot_commit", device_time=False):
                         snapshot = _accepted_snapshot(payload)
+                    # Copy, finite check and private snapshot are preparation,
+                    # not acceptance. One check at the completed ADD boundary
+                    # covers all three, including cancellation during clone.
                     termination = guard.check()
                     if termination is not None:
                         break
                     plates.append(snapshot)
-                    prev = out.plate
-                    # No prior decoder outputs or state versions retained.
-                    del out, payload, snapshot
+                    state, prev = next_state, out.plate
+                    # Only a committed ADD supplies state/geometry to the
+                    # next decode. No raw payload or old state is retained.
+                    del next_state, out, payload, snapshot
     except (Exception, KeyboardInterrupt) as exc:
         termination, recoverable = _classify_error(exc, points.device)
         error_type = type(exc).__name__

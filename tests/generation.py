@@ -210,6 +210,59 @@ class TestGeneration(unittest.TestCase):
                 self.assertEqual((result.termination, result.plate_count, result.decode_steps),
                                  ("timeout", 0, 1))
 
+    def test_completed_boundaries_cancel_before_commit_and_eos(self):
+        from rgformer import generation as gen
+        # Cancellation and expiry arrive together on a second ADD or on the
+        # synchronized terminal logit. Keep the first committed plate only.
+        for boundary in ("_copy_add_geometry", "_geometry_payload_is_finite",
+                         "_accepted_snapshot", "validate_eos_logit"):
+            with self.subTest(boundary=boundary):
+                event, clock = Event(), Clock()
+                original = getattr(gen, boundary)
+                calls = 0
+
+                def finish(*args, **kwargs):
+                    nonlocal calls
+                    value = original(*args, **kwargs)
+                    calls += 1
+                    if calls == 2:
+                        clock.advance(2.)
+                        event.set()
+                    return value
+
+                model = ScriptedDecoder(
+                    lambda i: (1., "raw") if i == 1 and boundary == "validate_eos_logit"
+                    else (-1., None))
+                with (patch.object(gen, boundary, side_effect=finish),
+                      patch.object(gen.time, "monotonic", clock)):
+                    result = self.run_model(model, timeout_seconds=1., cancelled=event.is_set)
+                self.assertEqual((result.termination, result.plate_count, result.decode_steps),
+                                 ("cancelled", 1, 2))
+                self.assertFalse(result.recoverable)
+                self.assertEqual(result.elapsed_seconds, 2.)
+                self.assertEqual(result.plates[0].center[0, 0].item(), 0.)
+                self.assertEqual(model.steps, 2)
+
+    def test_encoding_completion_guard_and_unguarded_path(self):
+        from rgformer import generation as gen
+        # No guard means the mandatory logit read will synchronize the
+        # dependent encode/decode work; do not request an extra encode sync.
+        model = ScriptedDecoder(lambda i: (1., None))
+        with patch.object(gen, "_sync_encoding", wraps=gen._sync_encoding) as sync:
+            result = self.run_model(model)
+        self.assertTrue(result.normal_eos)
+        sync.assert_not_called()
+        # If encoding may stop the sample, its actual completion is a guard
+        # boundary, including a cancellation arriving during the sync.
+        event = Event()
+        model = ScriptedDecoder(lambda i: (1., None))
+        with patch.object(gen, "_sync_encoding", side_effect=lambda device: event.set()) as sync:
+            result = self.run_model(model, cancelled=event.is_set)
+        sync.assert_called_once_with(torch.device("cpu"))
+        self.assertEqual((result.termination, result.decode_steps, model.encodes, model.inits),
+                         ("cancelled", 0, 1, 1))
+        self.assertFalse(result.recoverable)
+
     def test_packed_add_geometry_exact_cpu_storage_and_metadata(self):
         from rgformer import generation as gen
         # The raw values and all four parameter tensors survive transport

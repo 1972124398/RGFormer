@@ -2,6 +2,16 @@
 
 本文件只保留当前基线及最近有效 EC 的摘要。EC-347 及此前的完整施工报告、历史检查输出和旧版记录均由 Git 历史追溯，不再持续累积到活动文档。
 
+## R65 / EC-415 · 统一自主生成
+
+**生产变化：** R65 将共享自主生成收敛为一次编码/BOS 初始化、每步同步 FP32 EOS logit、仅 ADD 的一次 packed FP32 CPU 传输与有限检查、独立快照及完成边界提交。旧功能式 state 在 decode 后立即释放，候选 next_state 与原 device plate 仅在 ADD 成功提交后供下一步使用。合并 ADD 几何检查与快照之间的重复 guard，保留编码完成、decode 前、logit 同步后和 ADD 完整快照后的停止检查；取消优先于同时到达的超时。无 guard 时由首个 logit 同步依赖编码，不做额外编码同步；有 guard 时保留编码完成的当前 stream 同步。generation_session 按原顺序恢复独立 runtime、逐模块模式和全局精度，使用原共享恢复策略。终端不读取几何、失败保留已提交 CPU 前缀、无隐式最大板数；训练、模型、评价统计、配置及 schema 不变。
+
+**实际功能证据：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，`python -m unittest -q tests.generation tests.fixed_evaluation` 最终 36 项中 34 通过、2 项 CUDA BF16 跳过、0 失败（unittest 15.720 s，退出码 0）。覆盖 513 ADD 后 EOS（脚本动作）、真实 FP32/BF16 网络编码/固定 K/V/增量缓存与两步 ADD+EOS（仅 EOS 受控）、空 EOS、终端不用几何、非有限 raw/四字段/logit、真实前缀独立存储、编码/解码/传输/快照边界的取消与超时及同时到达时取消优先、异常分类、runtime/mode/精度恢复、正式固定评价及训练状态恢复。初次测试启动因新增测试的转义语法错误失败，已改为括号式 with，最终整组通过；宿主 spreadsheet runtime 启动警告未影响最终退出码。
+
+**边界与待验：** 目标 Windows/CUDA BF16 的真实当前流编码同步、logit D2H 与 packed ADD D2H、实际长序列缓存资源和取消/超时响应随真实工业自主生成与正式容量统一确认；无 guard 路径在 CUDA 上首个 logit 对前序编码的完成依赖亦待目标实机确认。本轮无 CUDA、未做真实工业自主 EOS 学习、未重跑整仓历史套件或 100 次人工学习；真实 event/PLY、独立部署、工业完整评价及 R11 既有待验继续开放，不额外建立工程审计轮。CPU 控制 EOS 与脚本长序列是功能证据，不代表真实学习、真实长序列资源或 GPU 性能。
+
+**下一轮：** R66 / EC-416 / v4.1.416，独立推理和几何 JSON。
+
 ## R64 / EC-414 · 正式评价事务与独立评价
 
 **生产变化：** R64 将正式 raw/EMA 与独立已加载权重评价收敛到同一 `_evaluation_transaction`：共享固定槽位执行、RNG、模型 runtime/逐模块模式/matmul precision、独立 reader 与 loader 生命周期；正式边界独立保存 CPU raw/EMA，并在 EMA 部分加载失败、raw 评分或取消时原位恢复 raw，不替换 optimizer 所持参数；独立评价不复制权重。共用 `evaluation_failure` 保留实际诊断行、主异常与恢复附注；任一恢复失败或恢复期间取消均不返回可发布报告。独立 checkpoint 的外部 YAML 仍只选数据库，同 ID 复用固定身份、异 ID 按保存 seed 重选；JSON 保持共享几何公式与独立输出职责。固定 K、指标、best 规则、正式配置、网络、CLI、schema 不变。
