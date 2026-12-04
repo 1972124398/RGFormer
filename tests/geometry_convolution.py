@@ -24,7 +24,6 @@ from rgformer.components import (ChannelAttention, masked_softmax, masked_mean,
 from rgformer.convolution import (GeometryConvolution, ContinuousGeometryConvolution,
                                   DynamicEdgeMLP, _mask_owned_edges,
                                   _cgc_log_weights, _cgc_softmax_weights,
-                                  _edge_message, _may_have_wide_message_difference,
                                   _normalize_gc_weights, _weighted_message_sum)
 from rgformer.neighborhood import Neighborhood, ContinuousGeometry, _scale_statistics
 from rgformer.geometry import spatial_norm
@@ -1089,717 +1088,102 @@ class TestConvolutions(unittest.TestCase):
                 torch.testing.assert_close(actual[3], expected[3], rtol=0, atol=0)
 
 
-    def test_message_range_boundary_exact_rounding_and_vjp(self):
-        """Finite delta rounding can flip both FP32 range boundaries."""
-        top = torch.finfo(torch.float32).max
-        u = 2.**-149
-        rows = [
-            # Normal operands: true half-subnormal midpoint plus/minus a
-            # discarded endpoint bit. Include both signs and even/odd ties.
-            (-2.**-50, 2.**-25, 2.**-125, 0.),
-            (2.**-50, -2.**-25, 2.**-125, 0.),
-            (2.**-50, 2.**-25, 3*2.**-125, 0.),
-            (-2.**-50, -2.**-25, 3*2.**-125, 0.),
-            (0., 2.**-25, 2.**-125, 0.),
-            (0., -2.**-25, 2.**-125, 0.),
-            (-2.**-26, .5, u, 0.),
-            (2.**-26, -.5, u, 0.),
-            # Lowest normal binade, including a nonzero position term.
-            (-2.**-50, 2.**-25, 2.**-102, 0.),
-            (2.**-50, 2.**-25, 2.**-102, u),
-            # The rounded difference makes the native sum overflow,
-            # although the original finite endpoints give +/-max.
-            (2.**102, top, 1., 2.**103),
-            (-2.**102, -top, 1., -2.**103),
-            (0., top, 1., 2.**103),  # true overflow, not clamped
-            (0., -top, 1., -2.**103),
-            # Native max, but the two discarded/additive quarter-ULPs
-            # reach the true overflow midpoint.
-            (-2.**102, top, 1., 2.**102),
-            # Ordinary lane and rejected lane, plus a genuine nonfinite.
-            (1., 4., .5, 2.),
-            (2.**102, top, 1., 2.**103),
-            (0., 1., .5, float("inf")),
-        ]
-        frac = Fraction.from_float
-        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
-            with self.subTest(device=device):
-                inputs = torch.tensor(rows, dtype=torch.float32, device=device)
-                c,n,k,p = (col.clone().requires_grad_() for col in inputs.unbind(-1))
-                valid = torch.ones_like(c, dtype=torch.bool)
-                valid[-2] = False
-                delta = (n-c).masked_fill(~valid, 0.)
-                native = torch.addcmul(p,k,delta)
-                # On CPU the baseline demonstrably loses the endpoint bit
-                # at both boundaries (GPU denormal behavior is separately
-                # included in this target-device regression).
-                if device == "cpu":
-                    self.assertEqual(native[0].item(),0.)
-                    self.assertTrue(torch.isinf(native[10:12]).all())
-                    self.assertEqual(native[14].item(),top)
-                expected = [_product_reference_bits(frac(kk)*(frac(nn)-frac(cc))+frac(pp))
-                            for cc,nn,kk,pp in inputs[:-1].cpu().tolist()]
-                expected[-1] = 0
-                # Tiny block size forces multiple exceptional gathers.
-                with patch("rgformer.convolution._WIDE_MESSAGE_REPAIR_ITEMS",3):
-                    y = _edge_message(p,k,delta,c,n,repair_wide=True,
-                                      valid=valid).masked_fill(~valid,0.)
-                self.assertEqual(y[:-1].detach().cpu().view(torch.int32).tolist(),expected)
-                self.assertEqual(y[15].item(),native[15].item())
-                self.assertTrue(torch.isposinf(y[-1]))
-                g = torch.full_like(y,.75)
-                g[10:15] = 2.**-100
-                g[-2:] = 0.
-                gc,gn,gk,gp = torch.autograd.grad(y,(c,n,k,p),g,create_graph=True)
-                expected_gk = [_product_reference_bits(frac(gg)*(frac(nn)-frac(cc)))
-                               for (cc,nn,kk,pp),gg in
-                               zip(inputs[:-1].cpu().tolist(),g[:-1].cpu().tolist())]
-                self.assertEqual(gk[:-1].detach().cpu().view(torch.int32).tolist(),expected_gk)
-                torch.testing.assert_close(gc,-g*k,rtol=0,atol=0)
-                torch.testing.assert_close(gn,g*k,rtol=0,atol=0)
-                torch.testing.assert_close(gp,g,rtol=0,atol=0)
-                mixed = torch.autograd.grad(gk[:-1].sum(),(c,n))
-                torch.testing.assert_close(mixed[0],-g,rtol=0,atol=0)
-                torch.testing.assert_close(mixed[1],g,rtol=0,atol=0)
-                # Nonfinite and masked lanes are not sent to the integer
-                # path. The genuine infinity is from the position term.
+    def test_native_edge_messages_values_and_first_gradients(self):
+        # Both convolutions share this exact message module. Compare it
+        # against the direct unfused expression, with grouped endpoints,
+        # GC's rejected/empty rows and CGC's broadcast all-pairs bank.
+        torch.manual_seed(392)
+        for continuous in (False, True):
+            for bf16 in (False, True):
+                for hidden in ([], [7, 5]):
+                    with self.subTest(continuous=continuous, bf16=bf16, hidden=hidden):
+                        cfg = gc_config(bottleneck_dim=3, kernel_hidden_dims=hidden,
+                                        position_hidden_dims=hidden, dropout=0.)
+                        module = (ContinuousGeometryConvolution(3, 3, [.5], cfg, [])
+                                  if continuous else GeometryConvolution(3, 3, [4], cfg))
+                        scale = module.scales[0]
+                        reference = deepcopy(scale)
+                        center = torch.randn(2, 3, 3, 3)
+                        neighbor = torch.randn(2, 3, 1 if continuous else 3, 4, 3)
+                        eta = torch.randn(2, 3, 4, 5)
+                        valid = None if continuous else torch.tensor([
+                            [[True, False, True, False],
+                             [False, False, False, False],
+                             [True, True, False, True]],
+                            [[False, False, False, False]] * 3])
+                        if valid is not None:
+                            # Rejected coordinates and features must not poison
+                            # valid kernel/position parameter or endpoint gradients.
+                            eta.masked_fill_(~valid[..., None], float("nan"))
+                            neighbor.masked_fill_(~valid[:, None, ..., None], float("inf"))
+                            center.masked_fill_(~valid.any(-1)[:, None, :, None], float("nan"))
+                        actual_inputs = [t.requires_grad_() for t in (center, neighbor, eta)]
+                        ref_inputs = [t.detach().clone().requires_grad_() for t in actual_inputs]
+                        c, n, e = ref_inputs
+                        with torch.autocast("cpu", dtype=torch.bfloat16, enabled=bf16):
+                            actual = scale.message(*actual_inputs, valid=valid)
+                            clean_eta = e if valid is None else e.masked_fill(~valid[..., None], 0.)
+                            raw_kernel = reference.kernel(clean_eta)
+                            raw_position = reference.position(clean_eta)
+                        # Learned affines obey feature autocast; tanh, differences,
+                        # multiply and addition use FP32 regardless of that dtype.
+                        self.assertEqual(raw_kernel.dtype,
+                                         torch.bfloat16 if bf16 else torch.float32)
+                        if valid is None:
+                            delta = n.float() - c.float().unsqueeze(-2)
+                            expected = (raw_kernel.float().tanh()[:, None] * delta
+                                        + raw_position.float()[:, None])
+                        else:
+                            mask = valid[:, None, ..., None]
+                            delta = (n.float().masked_fill(~mask, 0.)
+                                     - c.float().unsqueeze(-2).masked_fill(~mask, 0.))
+                            expected = (raw_kernel.float().tanh()[:, None] * delta
+                                        + raw_position.float()[:, None]).masked_fill(~mask, 0.)
+                            self.assertEqual(actual.masked_select(~mask).count_nonzero().item(), 0)
+                        self.assertEqual(actual.dtype, torch.float32)
+                        torch.testing.assert_close(actual, expected, rtol=2e-6, atol=3e-7)
+                        upstream = torch.randn_like(actual)
+                        params = (*scale.kernel.parameters(), *scale.position.parameters())
+                        ref_params = (*reference.kernel.parameters(), *reference.position.parameters())
+                        grads = torch.autograd.grad(actual, (*actual_inputs, *params), upstream)
+                        targets = torch.autograd.grad(expected, (*ref_inputs, *ref_params), upstream)
+                        for grad, target in zip(grads, targets):
+                            self.assertTrue(grad.isfinite().all())
+                            torch.testing.assert_close(
+                                grad, target, rtol=.03 if bf16 else 2e-5,
+                                atol=.015 if bf16 else 2e-6)
+                        for grad in grads[3:]:
+                            self.assertGreater(grad.abs().sum().item(), 0.)
+                        if valid is not None:
+                            self.assertEqual(grads[0].masked_select(
+                                ~valid.any(-1)[:, None, :, None]).count_nonzero().item(), 0)
+                            self.assertEqual(grads[1].masked_select(
+                                ~valid[:, None, ..., None]).count_nonzero().item(), 0)
+                            self.assertEqual(grads[2].masked_select(
+                                ~valid[..., None]).count_nonzero().item(), 0)
 
-    def test_message_range_boundary_real_gc_cgc(self):
-        """Both failure classes reach grouped learned convolution outputs."""
-        from torch.utils.checkpoint import checkpoint
-        cfg = gc_config(bottleneck_dim=1, kernel_hidden_dims=[],
-                        position_hidden_dims=[], weight_hidden_dims=[],
-                        stats_hidden_dims=[], scale_gate_hidden_dims=[],
-                        include_unweighted_mean=False, use_eigenvalues=False,
-                        radius_factor=3.)
-        top = torch.finfo(torch.float32).max
-        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
-            for continuous in (False, True):
-                for high in (False, True):
-                    for chunk, checked in ((1, True), (3, False)):
-                        with self.subTest(device=device, continuous=continuous,
-                                          high=high, checkpoint=checked):
-                            model = (ContinuousGeometryConvolution(1,1,[EPS],cfg,[])
-                                     if continuous else GeometryConvolution(1,1,[3],cfg))
-                            model = model.to(device).eval()
-                            with torch.no_grad():
-                                for parameter in model.parameters():
-                                    parameter.zero_()
-                                    parameter.requires_grad_(False)
-                                model.source.weight.fill_(1.)
-                                model.out.weight[0,1] = 1. if high else 2.**100
-                                scale = model.scales[0]
-                                scale.kernel.last.bias.fill_(20. if high else 2.**-125)
-                                scale.kernel.last.bias.requires_grad_(True)
-                                if high:
-                                    scale.position.last.weight[0,0] = 2.**103
-                                else:
-                                    # Force the real nonself edge weight
-                                    # close to one, so its subnormal message
-                                    # survives the FP32 aggregate and can
-                                    # be observed after the final projection.
-                                    scale.weight.mlp.first.weight[0,2+3] = 40.
-                                    scale.weight.mlp.first.bias.fill_(-20.)
-                            n = 2 if continuous else 3
-                            xyz = torch.zeros(1,n,3,device=device)
-                            xyz[0,1,0] = EPS
-                            mask = torch.ones(1,n,dtype=torch.bool,device=device)
-                            x = torch.zeros(1,2,n,1,device=device)
-                            if high:
-                                x[0,0,0,0] = 2.**102
-                                x[0,0,1,0] = top
-                                x[0,1,1,0] = 2.**102
-                            else:
-                                x[0,:,0,0] = torch.tensor([-2.**-50,2.**-50],device=device)
-                                x[0,:,1,0] = 2.**-25
-                            if not continuous:
-                                mask[:,-1] = False
-                                xyz[:,-1] = float("nan")
-                                x[:,:,-1,0] = float("nan")
-                            x.requires_grad_()
-                            if continuous:
-                                def run(f):
-                                    return model(f,ContinuousGeometry(xyz),message_chunk=chunk)
-                            else:
-                                geo = Neighborhood.same_set(xyz,mask,max_neighbors=3,query_chunk=1)
-                                def run(f):
-                                    return model(f,geo,message_chunk=chunk,
-                                                 checkpoint_chunks=checked)
-                            y = (checkpoint(run,x,use_reentrant=False)
-                                 if continuous and checked else run(x))
-                            self.assertTrue(torch.isfinite(y).all())
-                            if high:
-                                radial = math.exp(-1. if continuous else -.5)
-                                alpha = radial/(1.+radial+(0. if continuous else 2*EPS))
-                                expected = torch.tensor([top,3*2.**102],device=device)*alpha
-                                torch.testing.assert_close(y[0,:,0,0],expected,rtol=5e-6,atol=0)
-                                torch.testing.assert_close(y[0,:,1,0],-expected,rtol=5e-6,atol=0)
-                            else:
-                                self.assertEqual(y[0,0,0,0].item(),2.**-49)
-                                self.assertEqual(y[0,0,1,0].item(),-2.**-49)
-                                self.assertEqual(y[0,1].count_nonzero().item(),0)
-                            if not continuous:
-                                self.assertEqual(y[:,:,2].count_nonzero().item(),0)
-                            upstream = torch.zeros_like(y)
-                            upstream[0,0,0,0] = 2.**-100
-                            gx,gk = torch.autograd.grad(y,(x,scale.kernel.last.bias),upstream)
-                            self.assertTrue(torch.isfinite(gx).all())
-                            self.assertTrue(torch.isfinite(gk).all())
-                            if high:
-                                expected_x = alpha*2.**-100
-                                tail = 4*math.exp(-40)/(1+math.exp(-40))**2
-                                expected_k = alpha*2.**-100*(top-2.**102)*tail
-                            else:
-                                radial = math.exp(-1. if continuous else -.5)
-                                if continuous:
-                                    alpha = 1./(1.+math.exp(-39.))
-                                else:
-                                    w = radial/(1.+math.exp(-20.))
-                                    alpha = w/(EPS+w+1./(1.+math.exp(20.)))
-                                expected_x = alpha*2.**-125
-                                expected_k = alpha*(2.**-25+2.**-50)
-                            torch.testing.assert_close(gx[0,0,:2,0],
-                                torch.tensor([-expected_x,expected_x],device=device),rtol=5e-6,atol=0)
-                            self.assertAlmostEqual(gk.item(),expected_k,delta=abs(expected_k)*5e-6)
-                            if not continuous:
-                                self.assertEqual(gx[:,:,2].count_nonzero().item(),0)
-
-    def test_message_range_boundary_bf16_midpoint_real_cgc(self):
-        """One recovered FP32 bit can change the actual BF16 output."""
-        from torch.utils.checkpoint import checkpoint
-        cfg = gc_config(bottleneck_dim=1, kernel_hidden_dims=[],
-                        position_hidden_dims=[], weight_hidden_dims=[],
-                        scale_gate_hidden_dims=[], include_unweighted_mean=False)
-        kernel = (129/128)*2.**-126
-        center, neighbor = 2.**-24, 1.5
-        # The unrepaired product is at a BF16 midpoint (193.5 units).
-        # The true FP32 message rounds one FP32 ULP below it.
-        expected = 193*2.**-133
-        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available()
-                                  and torch.cuda.is_bf16_supported() else []):
-            with self.subTest(device=device):
-                model = ContinuousGeometryConvolution(1,1,[EPS],cfg,[]).to(device).eval()
-                with torch.no_grad():
-                    for parameter in model.parameters():
-                        parameter.zero_()
-                        parameter.requires_grad_(False)
-                    model.source.weight.fill_(1.)
-                    model.out.weight[0,1] = 1.
-                    scale = model.scales[0]
-                    scale.kernel.last.bias.fill_(kernel)
-                    scale.kernel.last.bias.requires_grad_(True)
-                    scale.weight.mlp.first.weight[0,5] = 40.
-                    scale.weight.mlp.first.bias.fill_(-20.)
-                xyz = torch.tensor([[[0.,0.,0.],[EPS,0.,0.]]],device=device)
-                x = torch.tensor([[[center],[neighbor]]],device=device,requires_grad=True)
-                for chunk, checked in ((1,True),(2,False)):
-                    def run(f):
-                        return model(f,ContinuousGeometry(xyz),message_chunk=chunk)
-                    with torch.autocast(device,dtype=torch.bfloat16):
-                        y = checkpoint(run,x,use_reentrant=False) if checked else run(x)
-                    self.assertEqual(y.dtype,torch.bfloat16)
-                    self.assertEqual(y[0,0,0].item(),expected)
-                    self.assertEqual(y[0,1,0].item(),-expected)
-                    upstream = torch.zeros_like(y)
-                    upstream[0,0,0] = 1.
-                    gx,gk = torch.autograd.grad(y,(x,scale.kernel.last.bias),upstream)
-                    torch.testing.assert_close(gx,torch.tensor([[[-kernel],[kernel]]],device=device),
-                                               rtol=0,atol=0)
-                    self.assertEqual(gk.item(),neighbor)
-
-    def test_message_endpoint_residual_exact_rounding_and_vjp(self):
-        """A fused product cannot restore a previously lost endpoint bit."""
-        top = torch.finfo(torch.float32).max
-        tiny = 2.**-149
-        rows = [
-            # c, n, k, p: ordinary finite subtraction loses a real tail.
-            (1., 2.**25, .5, -2.**24),
-            (-1., -2.**25, .5, 2.**24),
-            (3., 2.**25, .5, -2.**24),
-            # EC-181 half delta rounds away the entire wide residual.
-            (-2.**127, 2.**127+2.**104, .25, -2.**126),
-            (2.**127, -2.**127-2.**104, .25, 2.**126),
-            (-top, top, 1., -top),
-            (-top, top, 0., 3.),
-            (-top, top, 1., 0.),  # genuinely unrepresentable
-            # Sticky bits, subnormal ties and signed zero. All selected.
-            (tiny, 2.**25, .5, -2.**24),
-            (3*tiny, 2.**25, .5, -2.**24),
-            (-tiny, -2.**25, .5, 2.**24),
-            (-3*tiny, -2.**25, .5, 2.**24),
-            (0., 2.**25, .5, -2.**24),
-            # A normal, unselected lane and a rejected finite wide lane.
-            (1., 4., .5, 2.),
-            (-top, top, .25, -top/4),
-        ]
-        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
-            with self.subTest(device=device):
-                inputs = torch.tensor(rows, dtype=torch.float32).to(device)
-                c,n,k,p = (col.clone().requires_grad_() for col in inputs.unbind(-1))
-                valid = torch.ones_like(c,dtype=torch.bool)
-                valid[-1] = False
-                g = torch.full_like(c,.75)
-                g[3:8] = .125
-                g[-1] = 0.
-                delta = (n-c).masked_fill(~valid, 0.)
-                # Actual old native path and actual old wide half-scale
-                # expression both lost the residual in these stored rows.
-                old = torch.addcmul(p,k,delta)
-                self.assertEqual(old[0].item(),0.)
-                self.assertEqual(torch.addcmul(p[3],k[3]*2,
-                    n[3]*.5-c[3]*.5).item(),0.)
-                with patch("rgformer.convolution._WIDE_MESSAGE_REPAIR_ITEMS",3):
-                    y = _edge_message(p,k,delta,c,n,repair_wide=True,
-                                      valid=valid).masked_fill(~valid,0.)
-                frac = Fraction.from_float
-                vals = [[frac(x) for x in row] for row in inputs.cpu().tolist()]
-                expected = [_product_reference_bits(kk*(nn-cc)+pp)
-                            for cc,nn,kk,pp in vals]
-                expected[-1] = 0
-                self.assertEqual(y.detach().cpu().view(torch.int32).tolist(),expected)
-                self.assertEqual(y[13].item(),old[13].item())
-                gc,gn,gk,gp = torch.autograd.grad(y,(c,n,k,p),g,create_graph=True)
-                ref = [_product_reference_bits(frac(gg)*(nn-cc))
-                       for (cc,nn,kk,pp),gg in zip(vals,g.cpu().tolist())]
-                self.assertEqual(gk.detach().cpu().view(torch.int32).tolist(),ref)
-                self.assertEqual(gk[2].item(),25165822.)
-                torch.testing.assert_close(gc,-g*k,rtol=0,atol=0)
-                torch.testing.assert_close(gn,g*k,rtol=0,atol=0)
-                torch.testing.assert_close(gp,g,rtol=0,atol=0)
-                mixed = torch.autograd.grad(gk.sum(),(c,n))
-                torch.testing.assert_close(mixed[0],-g,rtol=0,atol=0)
-                torch.testing.assert_close(mixed[1],g,rtol=0,atol=0)
-
-                # Direct local forward AD must retain the original
-                # differential even on a selected wide lane. In particular
-                # zero dk must not multiply the overflowing native delta.
-                with torch.autograd.forward_ad.dual_level():
-                    aa = torch.autograd.forward_ad.make_dual(c.detach(),
-                        torch.ones_like(c))
-                    bb = torch.autograd.forward_ad.make_dual(n.detach(),
-                        torch.full_like(n,2.))
-                    kk = torch.autograd.forward_ad.make_dual(k.detach(),
-                        torch.zeros_like(k))
-                    pp = torch.autograd.forward_ad.make_dual(p.detach(),
-                        torch.zeros_like(p))
-                    dd = (bb-aa).masked_fill(~valid,0.)
-                    dual = _edge_message(pp,kk,dd,aa,bb,repair_wide=True,
-                                         valid=valid).masked_fill(~valid,0.)
-                    primal,tangent = torch.autograd.forward_ad.unpack_dual(dual)
-                    torch.testing.assert_close(primal,y.detach(),rtol=0,atol=0)
-                    torch.testing.assert_close(tangent,k.detach().masked_fill(~valid,0.),
-                                               rtol=0,atol=0)
-
-    def test_message_endpoint_residual_real_gc_cgc(self):
-        """Lost endpoint bits reach actual grouped GC/CGC output and VJP."""
-        from torch.utils.checkpoint import checkpoint
-        cfg = gc_config(bottleneck_dim=1, kernel_hidden_dims=[],
-                        position_hidden_dims=[], weight_hidden_dims=[],
-                        stats_hidden_dims=[], scale_gate_hidden_dims=[],
-                        include_unweighted_mean=False, use_eigenvalues=False,
-                        radius_factor=3.)
-        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
-            modes = (False, True) if device == "cpu" or torch.cuda.is_bf16_supported() else (False,)
-            for continuous in (False, True):
-                for bf16 in modes:
-                    for chunk, checked in ((1, True), (3, False)):
-                        with self.subTest(device=device, continuous=continuous,
-                                          bf16=bf16, checkpoint=checked):
-                            model = (ContinuousGeometryConvolution(1, 1, [EPS], cfg, [])
-                                     if continuous else GeometryConvolution(1, 1, [3], cfg))
-                            model = model.to(device).eval()
-                            with torch.no_grad():
-                                for parameter in model.parameters():
-                                    parameter.zero_()
-                                    parameter.requires_grad_(False)
-                                model.source.weight.fill_(1.)
-                                model.out.weight[0,1] = 1.
-                                scale = model.scales[0]
-                                scale.kernel.last.bias.fill_(20.)
-                                scale.kernel.last.bias.requires_grad_(True)
-                                scale.position.last.weight[0,0] = -(2.**25)
-                            n = 2 if continuous else 3
-                            xyz = torch.zeros(1,n,3,device=device)
-                            xyz[0,1,0] = EPS
-                            mask = torch.ones(1,n,dtype=torch.bool,device=device)
-                            x = torch.zeros(1,2,n,1,device=device)
-                            x[0,:,0,0] = torch.tensor([1.,3.],device=device)
-                            x[:,:,1,0] = 2.**25
-                            if not continuous:
-                                mask[:,-1] = False
-                                xyz[:,-1] = float("nan")
-                                x[:,:,-1,0] = float("nan")
-                            x.requires_grad_()
-                            if continuous:
-                                def run(f):
-                                    return model(f,ContinuousGeometry(xyz),message_chunk=chunk)
-                            else:
-                                geo = Neighborhood.same_set(xyz,mask,max_neighbors=3,query_chunk=1)
-                                def run(f):
-                                    return model(f,geo,message_chunk=chunk,
-                                                 checkpoint_chunks=checked)
-                            with torch.autocast(device,dtype=torch.bfloat16,enabled=bf16):
-                                y = (checkpoint(run,x,use_reentrant=False)
-                                     if checked and continuous else run(x))
-                            radial = math.exp(-1. if continuous else -.5)
-                            alpha = radial/(1.+radial+(0. if continuous else 2*EPS))
-                            # The two feature differences are -1 and -3
-                            # after exact cancellation with the position term.
-                            tol = .025 if bf16 else 5e-6
-                            expected = torch.tensor([1.,3.],device=device)*alpha
-                            torch.testing.assert_close(y[0,:,0,0].float(),-expected,rtol=tol,atol=0)
-                            torch.testing.assert_close(y[0,:,1,0].float(),expected,rtol=tol,atol=0)
-                            if not continuous:
-                                self.assertEqual(y[:,:,2].count_nonzero().item(),0)
-                            upstream = torch.zeros_like(y)
-                            upstream[0,0,0,0] = 1.
-                            upstream[0,1,0,0] = .5
-                            gx,gk = torch.autograd.grad(y,(x,scale.kernel.last.bias),upstream)
-                            expected_x = alpha*torch.tensor([1.,.5],device=device)
-                            torch.testing.assert_close(gx[0,:,0,0],-expected_x,rtol=tol,atol=0)
-                            torch.testing.assert_close(gx[0,:,1,0],expected_x,rtol=tol,atol=0)
-                            tail = 4*math.exp(-40)/(1+math.exp(-40))**2
-                            expected_k = alpha*((2.**25-1)+.5*(2.**25-3))*tail
-                            self.assertAlmostEqual(gk.item(),expected_k,
-                                                   delta=abs(expected_k)*tol)
-                            if not continuous:
-                                self.assertEqual(gx[:,:,2].count_nonzero().item(),0)
-
-    def test_wide_message_finite_forward_and_native_derivatives(self):
-        """A false Inf in v_j-v_i must not poison the finite message or VJP."""
-        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
-            with self.subTest(device=device):
-                top = torch.finfo(torch.float32).max
-                # G=2, Q=1, K=4, C=1: shared kernel and position, wide
-                # signs, a zero kernel, an ordinary lane, and rejected padding.
-                center = torch.tensor([[[[[-top]]], [[[top]]]]],
-                                      device=device, requires_grad=True)
-                neighbor = torch.tensor(
-                    [[[[[top], [top], [-top], [float("nan")]]],
-                      [[[-top], [-top], [top], [float("inf")]]]]],
-                    device=device, requires_grad=True)
-                kernel = torch.tensor([[[[[.25], [0.], [.5], [0.]]]]],
-                                      device=device, requires_grad=True)
-                position = torch.tensor([[[[[-top/4], [3.], [2.], [0.]]]]],
-                                        device=device, requires_grad=True)
-                invalid = torch.tensor([[[[[False], [False], [False], [True]]]]],
-                                       device=device)
-                upstream = torch.tensor(
-                    [[[[[.125], [.0625], [.5], [0.]]],
-                      [[[.03125], [-.0625], [-.25], [0.]]]]], device=device)
-
-                def run(repair):
-                    delta = (neighbor-center).masked_fill(invalid, 0.)
-                    return _edge_message(position, kernel, delta, center, neighbor,
-                                         repair_wide=repair).masked_fill(invalid, 0.)
-
-                old = run(False)
-                self.assertTrue(torch.isinf(old[0, 0, 0, 0, 0]))
-                self.assertTrue(torch.isnan(old[0, 0, 0, 1, 0]))
-                with patch("rgformer.convolution._WIDE_MESSAGE_REPAIR_ITEMS", 2):
-                    actual = run(True)
-                # Reference in binary64 only in the test, with a direct
-                # independent original formula and independently broadcast VJP.
-                c = center.detach().double().requires_grad_()
-                n = neighbor.detach().double().requires_grad_()
-                k = kernel.detach().double().requires_grad_()
-                p = position.detach().double().requires_grad_()
-                delta = (n-c).masked_fill(invalid, 0.)
-                reference = (p+k*delta).masked_fill(invalid, 0.)
-                expected = torch.autograd.grad(reference, (c,n,k,p), upstream.double())
-                torch.testing.assert_close(actual, reference.float(), rtol=0, atol=0)
-                grads = torch.autograd.grad(actual, (center,neighbor,kernel,position),
-                                            upstream, create_graph=True)
-                for grad, ref in zip(grads, expected):
-                    self.assertTrue(torch.isfinite(grad).all())
-                    torch.testing.assert_close(grad, ref.float(), rtol=2e-6, atol=0)
-                # Mixed higher derivative: d/dv of the kernel VJP follows
-                # the live endpoints, not the detached candidate selection.
-                mixed = torch.autograd.grad(grads[2].sum(), (center,neighbor))
-                masked_g = upstream.masked_fill(invalid, 0.)
-                torch.testing.assert_close(mixed[0], -masked_g.sum(-2, keepdim=True),
-                                           rtol=0, atol=0)
-                torch.testing.assert_close(mixed[1], masked_g, rtol=0, atol=0)
-
-                # With a frozen unit kernel, a maximum upstream has a
-                # representable feature VJP. Native differentiation of
-                # (2*k)*half_delta would overflow before the half factor.
-                a = torch.tensor([-top], device=device, requires_grad=True)
-                b = torch.tensor([top], device=device, requires_grad=True)
-                one = torch.ones_like(a)
-                y = _edge_message(-one*top, one, b-a, a, b, repair_wide=True)
-                self.assertEqual(y.item(), top)
-                ga, gb = torch.autograd.grad(y, (a,b), torch.full_like(y,top))
-                self.assertEqual(ga.item(), -top)
-                self.assertEqual(gb.item(), top)
-
-                # A transposed arithmetic workspace exercises the strided
-                # fallback. A real wide pair rejected by the radius mask
-                # must not be resurrected, even with finite endpoints.
-                a = torch.tensor([[-top, 1.], [-top, 2.]], device=device).T.requires_grad_()
-                b = torch.tensor([[top, 4.], [top, 5.]], device=device).T.requires_grad_()
-                k = torch.full_like(a, .25, requires_grad=True)
-                p = torch.full_like(a, 1., requires_grad=True)
-                rejected = torch.tensor([[False, True], [False, False]], device=device)
-                d = (b-a).masked_fill(rejected, 0.).T.contiguous().T
-                self.assertFalse(d.is_contiguous())
-                y = _edge_message(p,k,d,a,b,repair_wide=True).masked_fill(rejected,0.)
-                reference = (p.detach().double()+k.detach().double()*
-                             (b.detach().double()-a.detach().double())).float()
-                reference = reference.masked_fill(rejected,0.)
-                torch.testing.assert_close(y,reference,rtol=0,atol=0)
-                ga,gb,gk,gp = torch.autograd.grad(y,(a,b,k,p),torch.full_like(y,.125))
-                self.assertEqual(ga[0,1].item(),0.)
-                self.assertEqual(gb[0,1].item(),0.)
-                self.assertEqual(gk[0,1].item(),0.)
-                self.assertEqual(gp[0,1].item(),0.)
-                self.assertTrue(torch.isfinite(gk).all())
-
-                # Real Inf/NaN are not turned into finite messages.
-                bad = torch.tensor([float("inf"), float("nan")], device=device)
-                zeros = torch.zeros_like(bad)
-                y = _edge_message(zeros, torch.ones_like(bad), bad-zeros,
-                                  zeros, bad, repair_wide=True)
-                self.assertTrue(torch.isposinf(y[0]))
-                self.assertTrue(torch.isnan(y[1]))
-                # Both formal feature dtypes detect the exact overflow
-                # threshold; an ordinary finite bank avoids the edge scan.
-                for dtype in (torch.float32, torch.bfloat16):
-                    v = torch.tensor([0., -1., 2.**126], dtype=dtype, device=device)
-                    self.assertFalse(_may_have_wide_message_difference(v))
-                    v[-1] = -(2.**127)
-                    self.assertTrue(_may_have_wide_message_difference(v))
-                    v[0] = float("nan")
-                    self.assertTrue(_may_have_wide_message_difference(v))
-
-    def test_wide_message_real_gc_cgc_and_checkpoint(self):
-        """Actual projected features, learned tanh kernels and shared groups."""
-        from torch.utils.checkpoint import checkpoint
-        cfg = gc_config(bottleneck_dim=1, kernel_hidden_dims=[],
-                        position_hidden_dims=[], weight_hidden_dims=[],
-                        stats_hidden_dims=[], scale_gate_hidden_dims=[],
-                        include_unweighted_mean=False, use_eigenvalues=False,
-                        radius_factor=3.)
-        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
-            modes = (False, True) if device == "cpu" or torch.cuda.is_bf16_supported() else (False,)
-            for continuous in (False, True):
-                for bf16 in modes:
-                    for chunk, checked in ((1, True), (3, False)):
-                        with self.subTest(device=device, continuous=continuous,
-                                          bf16=bf16, checkpoint=checked):
-                            model = (ContinuousGeometryConvolution(1, 1, [EPS], cfg, [])
-                                     if continuous else GeometryConvolution(1, 1, [3], cfg))
-                            model = model.to(device).eval()
-                            with torch.no_grad():
-                                for parameter in model.parameters():
-                                    parameter.zero_()
-                                    parameter.requires_grad_(False)
-                                model.source.weight.fill_(1.)
-                                model.out.weight[0,1] = 1.
-                                scale = model.scales[0]
-                                scale.kernel.last.bias.fill_(math.atanh(.25))
-                                scale.kernel.last.bias.requires_grad_(True)
-                            # Both source features are representable even
-                            # in BF16; their opposite-signed difference is not.
-                            n = 2 if continuous else 3
-                            xyz = torch.zeros(1,n,3,device=device)
-                            xyz[0,1,0] = EPS
-                            mask = torch.ones(1,n,dtype=torch.bool,device=device)
-                            x = torch.zeros(1,2,n,1,device=device)
-                            x[:,:,0,0] = -(2.**127)
-                            x[:,:,1,0] = 2.**127
-                            if not continuous:
-                                mask[:,-1] = False
-                                xyz[:,-1] = float("nan")
-                                x[:,:,-1,0] = float("nan")
-                            x.requires_grad_()
-                            if continuous:
-                                def run(f):
-                                    return model(f, ContinuousGeometry(xyz), message_chunk=chunk)
-                            else:
-                                geo = Neighborhood.same_set(xyz,mask,max_neighbors=3,query_chunk=1)
-                                def run(f):
-                                    return model(f, geo, message_chunk=chunk,
-                                                 checkpoint_chunks=checked)
-                            with torch.autocast(device,dtype=torch.bfloat16,enabled=bf16):
-                                # The old production path with the same model
-                                # produces non-finite outputs on real edges.
-                                with patch("rgformer.convolution._may_have_wide_message_difference",
-                                           return_value=False):
-                                    old = run(x)
-                                self.assertFalse(torch.isfinite(old[:,:,:2]).all())
-                                # Do not reuse that no-repair run's autocast
-                                # or checkpoint graph for the repaired VJP.
-                            with torch.autocast(device,dtype=torch.bfloat16,enabled=bf16):
-                                y = (checkpoint(run,x,use_reentrant=False)
-                                     if checked and continuous else run(x))
-                            raw = scale.kernel.last.bias.detach()
-                            if bf16:
-                                raw = raw.bfloat16().float()
-                            kval = fp32_geometry_tanh(raw).item()
-                            radial = math.exp(-1. if continuous else -.5)
-                            alpha = radial/(1.+radial+(0. if continuous else 2*EPS))
-                            expected = alpha*kval*(2.**128)
-                            tol = .035 if bf16 else 6e-6
-                            torch.testing.assert_close(y[0,:,0,0].float(),
-                                torch.full((2,),expected,device=device),rtol=tol,atol=0)
-                            torch.testing.assert_close(y[0,:,1,0].float(),
-                                torch.full((2,),-expected,device=device),rtol=tol,atol=0)
-                            if not continuous:
-                                self.assertEqual(y[:,:,2].count_nonzero().item(),0)
-                            # A small but normal upstream keeps the kernel
-                            # derivative finite. Other learned weights are
-                            # frozen so this isolates the message VJP, not
-                            # unrelated extreme affine parameter products.
-                            upstream = torch.zeros_like(y)
-                            upstream[0,0,0,0] = 2.**-118
-                            upstream[0,1,0,0] = 2.**-119
-                            gx,gk = torch.autograd.grad(y,(x,scale.kernel.last.bias),upstream)
-                            self.assertTrue(torch.isfinite(gx).all())
-                            self.assertTrue(torch.isfinite(gk).all())
-                            expected_k = 1.5*(2.**-118)*alpha*(2.**128)*(1.-math.tanh(raw.item())**2)
-                            self.assertAlmostEqual(gk.item(),expected_k,
-                                                   delta=abs(expected_k)*tol)
-                            for group,g in enumerate((2.**-118,2.**-119)):
-                                expected_x = g*alpha*kval
-                                self.assertAlmostEqual(gx[0,group,0,0].item(),-expected_x,
-                                                       delta=expected_x*tol)
-                                self.assertAlmostEqual(gx[0,group,1,0].item(),expected_x,
-                                                       delta=expected_x*tol)
-                            if not continuous:
-                                self.assertEqual(gx[:,:,2].count_nonzero().item(),0)
-
-    def test_fused_message_residual_reaches_real_gc_cgc_and_gradients(self):
-        """Native FP32 multiply-add preserves a real learned message tail.
-
-        The feature difference is representable, and all learned operands
-        are ordinary-sized. The reference computes with the stored FP32
-        kernel and the actual FP32/BF16 feature and position projections.
-        No injection into either convolution's message or weight path.
-        """
-        from torch.utils.checkpoint import checkpoint
-        cfg = gc_config(bottleneck_dim=1, kernel_hidden_dims=[],
-                        position_hidden_dims=[], weight_hidden_dims=[],
-                        stats_hidden_dims=[], scale_gate_hidden_dims=[],
-                        include_unweighted_mean=False, use_eigenvalues=False,
-                        radius_factor=3.)
-        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
-            modes = (False, True) if device == "cpu" or torch.cuda.is_bf16_supported() else (False,)
-            for continuous in (False, True):
-                for bf16 in modes:
-                    for chunk, checked in ((1, True), (3, False)):
-                        with self.subTest(device=device, continuous=continuous,
-                                          bf16=bf16, checkpoint=checked):
-                            # In BF16 the two projected operands below are
-                            # exactly representable, but the FP32 tanh kernel
-                            # has a nonzero product tail.
-                            raw, feature = ((2.546875, 1.28125) if bf16 else
-                                            (.55, 1.0000001192092896))
-                            mod = (ContinuousGeometryConvolution(1, 1, [EPS], cfg, [])
-                                   if continuous else GeometryConvolution(1, 1, [3], cfg))
-                            mod = mod.to(device).eval()
-                            with torch.no_grad():
-                                for parameter in mod.parameters():
-                                    parameter.zero_()
-                                mod.source.weight.fill_(1.)
-                                mod.out.weight[0, 1] = 1.
-                                scale = mod.scales[0]
-                                scale.kernel.last.bias.fill_(raw)
-                                stored_raw = scale.kernel.last.bias.detach()
-                                if bf16:
-                                    stored_raw = stored_raw.bfloat16().float()
-                                k = fp32_geometry_tanh(stored_raw)[0]
-                                pos = -(k * feature)
-                                if bf16:
-                                    pos = pos.bfloat16().float()
-                                scale.position.last.weight[0, 0] = pos
-                            # The real neighbor has normalized delta x = 1.
-                            # The self-edge has exactly zero message. Both
-                            # groups share the geometry, kernel and position
-                            # parameters; GC additionally includes padding.
-                            n = 2 if continuous else 3
-                            xyz = torch.zeros(1, n, 3, device=device)
-                            xyz[0, 1, 0] = EPS
-                            mask = torch.ones(1, n, dtype=torch.bool, device=device)
-                            if not continuous:
-                                mask[:, -1] = False
-                                xyz[:, -1] = float("nan")
-                            x = torch.zeros(1, 2, n, 1, device=device)
-                            x[:, :, 1, 0] = feature
-                            if not continuous:
-                                x[:, :, -1, 0] = float("nan")
-                            x.requires_grad_()
-                            if continuous:
-                                xyz.requires_grad_()
-                                def forward(f, u):
-                                    return mod(f, ContinuousGeometry(u),
-                                               message_chunk=chunk)
-                                args = (x, xyz)
-                            else:
-                                geo = Neighborhood.same_set(xyz, mask,
-                                                            max_neighbors=3, query_chunk=1)
-                                def forward(f):
-                                    return mod(f, geo, message_chunk=chunk)
-                                args = (x,)
-                            # Python binary64 evaluates the product of the
-                            # stored FP32 operands exactly in these cases.
-                            kval, pval = k.item(), pos.item()
-                            residual = kval * feature + pval
-                            self.assertNotEqual(residual, 0.)
-                            radial = math.exp(-1. if continuous else -.5)
-                            weight = radial / (1.+radial+(0. if continuous else 2*EPS))
-                            expected = weight * residual
-                            with torch.autocast(device, dtype=torch.bfloat16, enabled=bf16):
-                                y = (checkpoint(forward, *args, use_reentrant=False)
-                                     if checked else forward(*args))
-                            tol = .025 if bf16 else 5e-6
-                            def close(actual, reference, label, rtol=tol):
-                                self.assertAlmostEqual(float(actual), float(reference),
-                                                       delta=abs(reference)*rtol+1e-20,
-                                                       msg=label)
-                            for group in range(2):
-                                close(y[0, group, 0, 0].item(), expected, "message output")
-                            # The small message must reach a real output
-                            # parameter and the learned edge-weight gradient.
-                            upstream = torch.zeros_like(y)
-                            upstream[0, 0, 0, 0] = 1.
-                            upstream[0, 1, 0, 0] = .5
-                            y.backward(upstream)
-                            total = 1.5
-                            close(mod.out.weight.grad[0, 1].item(), total*expected,
-                                  "output projection")
-                            close(scale.position.last.weight.grad[0, 0].item(),
-                                  total*weight, "learned position")
-                            raw_value = stored_raw.item()
-                            tanh_derivative = 1.-math.tanh(raw_value)**2
-                            close(scale.kernel.last.bias.grad[0].item(),
-                                  total*weight*feature*tanh_derivative, "learned kernel")
-                            # GC has sigmoid edge logits, CGC softmax logits.
-                            logit_factor = 1. if continuous else .5
-                            close(scale.weight.mlp.first.weight.grad[0, 1].item(),
-                                  total*weight*(1.-weight)*logit_factor*feature*residual,
-                                  "learned edge weight")
-                            for group, g in enumerate((1., .5)):
-                                close(x.grad[0, group, 0, 0].item(),
-                                      -g*weight*kval, "center feature")
-                                close(x.grad[0, group, 1, 0].item(),
-                                      g*weight*kval, "neighbor feature")
-                            if continuous:
-                                # Continuous reference coordinates must
-                                # retain their actual gradient path.
-                                ref_grad = total*(weight*pval -
-                                                  2.*weight*(1.-weight)*residual)/EPS
-                                close(xyz.grad[0, 1, 0].item(), ref_grad,
-                                      "continuous reference", .04 if bf16 else 2e-5)
-                                close(xyz.grad[0, 0, 0].item(), -ref_grad,
-                                      "continuous center", .04 if bf16 else 2e-5)
-                                self.assertTrue(torch.isfinite(xyz.grad).all().item())
-                            else:
-                                self.assertEqual(y[:, :, -1].count_nonzero().item(), 0)
-                                self.assertEqual(x.grad[:, :, -1].count_nonzero().item(), 0)
-                            self.assertTrue(torch.isfinite(x.grad).all().item())
-                            self.assertTrue(all(p.grad is None or torch.isfinite(p.grad).all()
-                                                for p in mod.parameters()))
+    def test_native_edge_message_nonfinite_valid_difference_is_visible(self):
+        # No exceptional endpoint repair or hidden finite replacement.
+        # Rejected differences still have the ordinary zero-mask semantics.
+        scale = GeometryConvolution(1, 1, [2], gc_config(
+            bottleneck_dim=1, kernel_hidden_dims=[], position_hidden_dims=[]
+        )).scales[0]
+        with torch.no_grad():
+            scale.kernel.last.weight.zero_()
+            scale.kernel.last.bias.fill_(1.)
+            scale.position.last.weight.zero_()
+            scale.position.last.bias.fill_(.25)
+        center = torch.tensor([[[[float("-inf")], [1.]]]])
+        neighbor = torch.tensor([[[[[2.], [float("nan")]],
+                                   [[float("inf")], [2.]]]]])
+        eta = torch.zeros(1, 2, 2, 5)
+        valid = torch.tensor([[[True, False], [False, True]]])
+        result = scale.message(center, neighbor, eta, valid=valid)
+        self.assertTrue(torch.isposinf(result[0, 0, 0, 0, 0]))
+        self.assertEqual(result[0, 0, 0, 1, 0].item(), 0.)
+        self.assertEqual(result[0, 0, 1, 0, 0].item(), 0.)
+        torch.testing.assert_close(result[0, 0, 1, 1, 0],
+                                   torch.tanh(torch.tensor(1.)) + .25)
 
     def test_dynamic_affine_split_matches_concatenated_fp32(self):
         # Independent direct [v_i, v_j-v_i, eta] formula. Test both

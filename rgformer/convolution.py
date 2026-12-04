@@ -25,7 +25,7 @@ from .components import (MLP, fp32_geometry_tanh, gather_tokens,
                          _product_row_digits, _accumulate_probability_mass_product,
                          _WEIGHTED_REPAIR_ITEMS, _stored_fp32_nonzero,
                           _softmax_jacobian_action)
-from ._fp32_words import (_two_sum, _exact_four_term_sum, _exact_six_product_sum,
+from ._fp32_words import (_two_sum, _exact_four_term_sum,
                           _accumulate_fp32_products, _carry_product_digits,
                           _round_fp32_radix_divide_square, _radix_magnitude,
                            _round_scaled_fp32_radix)
@@ -98,188 +98,6 @@ def _mask_owned_edges(value: torch.Tensor, invalid: torch.Tensor) -> torch.Tenso
     return value.masked_fill(invalid, 0)
 
 
-# Finite FP32 values below 2**127 in magnitude cannot produce an
-# overflowing difference. Test the point bank once, not every normal edge
-# block. The threshold is exactly representable in FP32 and BF16.
-def _may_have_wide_message_difference(v: torch.Tensor) -> bool:
-    with torch.no_grad():
-        return bool((v.detach().abs() >= 2.**127).any())
-
-
-_WIDE_MESSAGE_REPAIR_ITEMS = 65536
-
-
-class _SelectedDifferenceProduct(torch.autograd.Function):
-    """Exact selected-lane g*(neighbor-center), with the analytic VJP.
-
-    The endpoints are finite stored FP32. Form the two products in integer
-    units rather than first rounding (or overflowing) the difference.
-    Nonfinite upstreams retain the original IEEE propagation. Explicit
-    derivatives also keep higher mixed derivatives independent of the
-    integer representation and of a possibly overflowing doubled scale.
-    """
-
-    @staticmethod
-    def forward(ctx, center, neighbor, multiplier):
-        ctx.save_for_backward(center, neighbor, multiplier)
-        ctx.save_for_forward(center, neighbor, multiplier)
-        with fp32(multiplier):
-            finite = torch.isfinite(multiplier)
-            g = multiplier.masked_fill(~finite, 0.)
-            recovered = _exact_six_product_sum(
-                torch.stack((neighbor, -center), -1),
-                torch.stack((g, g), -1))
-            return torch.where(finite, recovered, multiplier * (neighbor-center))
-
-    @staticmethod
-    def backward(ctx, grad_output):
-        center, neighbor, multiplier = ctx.saved_tensors
-        with fp32(multiplier):
-            endpoint = (grad_output * multiplier
-                        if any(ctx.needs_input_grad[:2]) else None)
-            grad_multiplier = (_SelectedDifferenceProduct.apply(
-                center, neighbor, grad_output) if ctx.needs_input_grad[2] else None)
-            return (-endpoint if ctx.needs_input_grad[0] else None,
-                    endpoint if ctx.needs_input_grad[1] else None,
-                    grad_multiplier)
-
-    @staticmethod
-    def jvp(ctx, dc, dn, dg):
-        center, neighbor, multiplier = ctx.saved_tensors
-        dc, dn, dg = (torch.zeros_like(x) if dx is None else dx
-                      for x, dx in zip((center, neighbor, multiplier), (dc, dn, dg)))
-        with fp32(multiplier):
-            return _selected_message_tangent(center, neighbor, multiplier,
-                                             dc, dn, dg, torch.zeros_like(multiplier))
-
-
-def _selected_message_tangent(center, neighbor, kernel, dc, dn, dk, dp):
-    """The original differential, including finite wide endpoint terms.
-
-    Called on gathered rows only. Zero tangents must not multiply a
-    rounded overflowing delta; finite tangent terms are summed exactly.
-    Actual nonfinite operands/tangents follow the native expression.
-    """
-    left = torch.stack((dn, -dc, neighbor, -center, dp), -1)
-    right = torch.stack((kernel, kernel, dk, dk, torch.ones_like(dp)), -1)
-    finite = (torch.isfinite(left) & torch.isfinite(right)).all(-1)
-    repaired = _exact_six_product_sum(
-        left.masked_fill(~finite[:, None], 0.),
-        right.masked_fill(~finite[:, None], 0.))
-    ordinary = dp + kernel * (dn-dc) + dk * (neighbor-center)
-    return torch.where(finite, repaired, ordinary)
-
-
-class _SelectedEdgeMessage(torch.autograd.Function):
-    """One FP32 rounding of k*n - k*c + p on selected finite lanes.
-
-    A fused addcmul cannot recover a low bit already discarded by
-    n-c. The half-difference overflow workaround has the same issue.
-    Reuse the bounded exact product accumulator with the original stored
-    operands, and retain the analytic message derivatives.
-    """
-
-    @staticmethod
-    def forward(ctx, center, neighbor, kernel, position):
-        ctx.save_for_backward(center, neighbor, kernel)
-        ctx.save_for_forward(center, neighbor, kernel, position)
-        with fp32(kernel):
-            return _exact_six_product_sum(
-                torch.stack((neighbor, -center, position), -1),
-                torch.stack((kernel, kernel, torch.ones_like(kernel)), -1))
-
-    @staticmethod
-    def backward(ctx, grad_output):
-        center, neighbor, kernel = ctx.saved_tensors
-        with fp32(kernel):
-            grad_feature = (grad_output * kernel
-                            if any(ctx.needs_input_grad[:2]) else None)
-            grad_kernel = (_SelectedDifferenceProduct.apply(
-                center, neighbor, grad_output) if ctx.needs_input_grad[2] else None)
-            return (-grad_feature if ctx.needs_input_grad[0] else None,
-                    grad_feature if ctx.needs_input_grad[1] else None,
-                    grad_kernel,
-                    grad_output if ctx.needs_input_grad[3] else None)
-
-    @staticmethod
-    def jvp(ctx, dc, dn, dk, dp):
-        center, neighbor, kernel, position = ctx.saved_tensors
-        dc, dn, dk, dp = (torch.zeros_like(x) if dx is None else dx
-                          for x, dx in zip((center, neighbor, kernel, position),
-                                           (dc, dn, dk, dp)))
-        with fp32(kernel):
-            return _selected_message_tangent(center, neighbor, kernel, dc, dn, dk, dp)
-
-
-def _edge_message(position, kernel, difference, center, neighbor, *,
-                  repair_wide: bool, valid=None):
-    """Original fused message with selected finite endpoint repairs.
-
-    Inputs are FP32; difference is an owned subtraction result, already
-    masked on rejected GC edges. Wide finite differences must be removed
-    before the native addcmul (its VJP saves the difference). Also repair
-    strong cancellation and range-boundary rounding of finite differences:
-    a lost subtraction tail can move a tiny product across a subnormal
-    midpoint, or a sum across the finite/overflow boundary. All selected
-    rows use the original endpoints, not the rounded difference; ordinary
-    rows and genuine nonfinite operands retain native semantics.
-    """
-    wide = None
-    if repair_wide:
-        with torch.no_grad():
-            wide = (torch.isinf(difference)
-                    & torch.isfinite(center) & torch.isfinite(neighbor)
-                    & torch.isfinite(kernel) & torch.isfinite(position))
-            if valid is not None:
-                wide &= valid
-        # This branch is entered only for a point bank at overflow risk.
-        difference = _mask_owned_edges(difference, wide)
-    result = torch.addcmul(position, kernel, difference)
-    with torch.no_grad():
-        # The position magnitude supplies a cancellation scale without
-        # materializing k*delta or another full feature product. A fused
-        # addcmul still consumes an already-rounded FP32 difference:
-        # even without a position term, that lost tail can flip the final
-        # subnormal/lowest-binade rounding. At the opposite boundary,
-        # a native +/-max or infinity can misclassify a finite sum (or
-        # hide a true overflow). Only finite *operands* are eligible;
-        # a genuinely nonfinite operand must keep native propagation.
-        magnitude = result.abs()
-        limits = torch.finfo(torch.float32)
-        selected = ((magnitude <= position.abs() * (2. ** -8))
-                    & (position != 0.) & torch.isfinite(result))
-        selected |= magnitude <= 2. * limits.tiny
-        selected |= magnitude >= limits.max
-        del magnitude
-        selected &= ((kernel != 0.) & (difference != 0.)
-                     & torch.isfinite(difference)
-                     & torch.isfinite(center) & torch.isfinite(neighbor)
-                     & torch.isfinite(kernel) & torch.isfinite(position))
-        if valid is not None:
-            selected &= valid
-        if wide is not None:
-            selected |= wide
-        flat = selected.reshape(-1).nonzero(as_tuple=True)[0]
-    if flat.numel() == 0:
-        return result
-    # Broadcast views only. Gather the exceptional lanes in bounded
-    # blocks; retain their live gradient paths and shared-group reduction.
-    operands = torch.broadcast_tensors(center, neighbor, kernel, position)
-    pieces = []
-    for start in range(0, flat.numel(), _WIDE_MESSAGE_REPAIR_ITEMS):
-        ix = torch.unravel_index(flat[start:start + _WIDE_MESSAGE_REPAIR_ITEMS],
-                                difference.shape)
-        pieces.append(_SelectedEdgeMessage.apply(*(operand[ix] for operand in operands)))
-    repaired = pieces[0] if len(pieces) == 1 else torch.cat(pieces)
-    # One write keeps the original normal-lane VJP. addcmul does not save
-    # its output. Its result is fresh storage, not a descriptor or bank.
-    if result.is_contiguous():
-        result.view(-1).index_copy_(0, flat, repaired)
-    else:
-        result[torch.unravel_index(flat, difference.shape)] = repaired
-    return result
-
-
 class _ScaleMessages(nn.Module):
     def __init__(self, dim, cfg, weight_hidden_dims):
         super().__init__()
@@ -288,8 +106,7 @@ class _ScaleMessages(nn.Module):
         self.position = MLP(5, cfg["position_hidden_dims"], dim, **options)
         self.weight = DynamicEdgeMLP(dim, weight_hidden_dims, **options)
 
-    def message(self, center, neighbor, eta, *, valid=None, _eta_masked=False,
-                _repair_wide=True):
+    def message(self, center, neighbor, eta, *, valid=None, _eta_masked=False):
         # Spatial kernel and position branch are shared across groups;
         # keep the group dimension out of these learned edge MLPs.
         # GC's valid mask is [B,Q,K]; continuous CGC has no ignored pairs.
@@ -311,15 +128,11 @@ class _ScaleMessages(nn.Module):
                 # kernel. A rejected neighbor or safe-index placeholder
                 # can have a very different real feature from the anchor.
                 difference = _mask_owned_edges(difference, ~valid[:, None, ..., None])
-            # Preserve the residual of k*(v_j-v_i)+p when the product
-            # nearly cancels the learned position term. Native addcmul
-            # permits a fused FP32 multiply-add instead of rounding and
-            # allocating a separate product tensor. Its native VJP keeps
-            # both feature, kernel and position gradients (including the
-            # existing broadcast reductions for shared groups).
-            return _edge_message(position.float()[:, None], kernel, difference,
-                                 center, neighbor, repair_wide=_repair_wide,
-                                 valid=None if valid is None else valid[:, None, ..., None])
+            # Native FP32 message: one shared kernel/position per edge,
+            # broadcast across feature groups. addcmul avoids a separate
+            # dense product allocation and keeps ordinary autograd paths
+            # to both endpoints and both learned MLPs.
+            return torch.addcmul(position.float()[:, None], kernel, difference)
 
 
 def _as_grouped(x: torch.Tensor, channels: int):
@@ -840,7 +653,7 @@ class GeometryConvolution(nn.Module):
                                 use_eigenvalues=self.use_eigenvalues, message_chunk=message_chunk)
 
     def _aggregate_chunk(self, v, center_v, projected, geometry, prepared,
-                         repair_wide, start, end, max_k):
+                         start, end, max_k):
         """All scales, full neighbor prefixes and output for one anchor block."""
         indices = geometry.indices[:, start:end, :max_k]
         center = center_v[:, :, start:end]
@@ -853,7 +666,7 @@ class GeometryConvolution(nn.Module):
             length = static.mask.shape[-1]
             mask = static.mask[:, start:end]
             m = scale.message(center, neighbor[..., :length, :], eta,
-                              valid=mask, _eta_masked=True, _repair_wide=repair_wide)
+                              valid=mask, _eta_masked=True)
             left = gather_tokens(left_bank, center_idx)[..., None, :]
             right = gather_tokens(right_bank, indices[..., :length])
             logits = scale.weight.from_projections(left, right, eta, valid=mask[:, None])
@@ -919,14 +732,13 @@ class GeometryConvolution(nn.Module):
         # One point-projection pair per scale, shared over anchor chunks.
         # These live point banks are inputs to each chunk's checkpoint;
         # do not recompute the banks separately for each anchor block.
-        repair_wide = _may_have_wide_message_difference(v)
         projected = tuple(scale.weight.project_points(v) for scale in self.scales)
         outputs = []
         max_k = max(self.neighbors)
         replay_chunks = checkpoint_allowed(checkpoint_chunks)
         for start in range(0, geometry.anchor_count, message_chunk):
             end = min(start + message_chunk, geometry.anchor_count)
-            args = (v, center_v, projected, geometry, prepared, repair_wide,
+            args = (v, center_v, projected, geometry, prepared,
                     start, end, max_k)
             if replay_chunks:
                 outputs.append(checkpoint(self._aggregate_chunk, *args,
@@ -1359,7 +1171,6 @@ class ContinuousGeometryConvolution(nn.Module):
         if x.shape[0] != geometry.references.shape[0] or x.shape[-2] != geometry.token_count:
             raise ValueError("CGC features do not match continuous references")
         v = self.source(x)
-        repair_wide = _may_have_wide_message_difference(v)
         projected = tuple(scale.weight.project_points(v) for scale in self.scales)
         outputs = []
         for start in range(0, geometry.token_count, message_chunk):
@@ -1370,7 +1181,7 @@ class ContinuousGeometryConvolution(nn.Module):
             scale_geometry = geometry.iter_scale_geometry(start, end, self.kernel_scales)
             for (eta, squared_distance), scale, (left, right) in zip(
                     scale_geometry, self.scales, projected):
-                m = scale.message(center, neighbor, eta, _repair_wide=repair_wide)
+                m = scale.message(center, neighbor, eta)
                 bias = scale.weight.from_projections(left[:, :, start:end, None],
                                                     right[:, :, None], eta)
                 with fp32(eta):

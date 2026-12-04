@@ -4,11 +4,11 @@
 
 | 项目 | 状态 |
 |---|---|
-| 工程版本 | `4.1.391` |
-| 当前生产基线 | `EC-391` |
-| 本轮输入 Git commit | `6265e802817b7c91f651439bbfa5d4a78ec58594` |
-| 最近完成 | `R41 / EC-391 / v4.1.391`（动态权重 MLP 原生分解；真实 CPU update 完成） |
-| 下一轮计划 | `R42 / EC-392 / v4.1.392` |
+| 工程版本 | `4.1.392` |
+| 当前生产基线 | `EC-392` |
+| 本轮输入 Git commit | `d21a7de56fb59136dbc72616e7add833308959f7` |
+| 最近完成 | `R42 / EC-392 / v4.1.392`（GC 消息核与位置消息原生化；真实 CPU update 完成） |
+| 下一轮计划 | `R43 / EC-393 / v4.1.393` |
 | 唯一施工计划 | `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md` |
 | 正式技术规范 | `RGFormer_DESIGN_v4.1.1.md` |
 | 正式数据规范 | `RGFormer_DATA_SPEC_v1.1.1.md` |
@@ -20,6 +20,24 @@ R39 将 GC/Observation 共用的静态 KNN 查询恢复为分块原生 FP32 cdis
 R40 将局部距离 RMS、归一化相对坐标均值及总体协方差恢复为原生 FP32 运算：在原有 anchor chunk 内使用带 mask 的 vector_norm、有效数归一化与六项独立标量矩；保留样本级 Kth 中位数半径、最大 K 前缀、inclusive radius mask、12/15 维次序及同一协方差矩阵的 eigvalsh。空邻域 RMS 为 EPS、统计为零；有效重合点正常保留。移除二进制单位、补偿均值/交叉矩及二次残差修复，保留有实际资源价值的静态描述缓存。21 项直接相关 CPU 功能用例和原 SQLite 双样本真实 AdamW/Weight EMA update 完成，loss/grad_norm 与 EC-389 一致。
 
 R41 恢复 GC/CGC 动态权重 MLP 的原生分解仿射：原 FP32 权重视图、W1−W2 的 FP32 差、两次源点预投影、分块几何投影及 FP32 三项和加一次 bias 保留；删除动态仿射候选扫描、精确四项恢复与自定义 AD。共享组广播、GC 无效边隔离、空隐藏列表直接输出、原 MLP 激活/Dropout 顺序与 checkpoint live 点 bank 均保持。9 项直接 CPU 功能测试通过，真实 SQLite 双样本 AdamW/Weight EMA update 与 EC-390 loss/grad_norm 一致。目标 CUDA/BF16 和正式容量资源继续待统一实测。
+
+R42 将 GC/CGC 共用消息核恢复为原生 FP32 `tanh(kernel)×(v_j−v_i)+position`；保留原生 addcmul 的单结果分配、共享组空间 MLP 广播、无效差分乘前清零、输出归约前 mask、点级动态权重 bank 和分块 checkpoint。删除点 bank 极端幅度预扫描、异常通道精确差积恢复和专用 AD。14 项直接相关 CPU 功能测试通过，实际 SQLite 双样本 AdamW/Weight EMA update 与 EC-391 loss/grad_norm 一致。目标 CUDA/BF16、正式容量和工业学习仍待统一验收。
+
+## R42 实际施工结果
+
+**生产变化：**
+
+- `rgformer/convolution.py:_ScaleMessages.message` 在特征 autocast 下保留原独立 kernel/position MLP；在 `fp32` 内将 kernel 输出转 FP32 后原生 tanh、端点特征转 FP32 后相减，再执行 `torch.addcmul(position.float()[:, None], kernel, difference)`，即 DESIGN §3.2/§3.5 的逐通道 `tanh(kernel)×(v_j−v_i)+position`。使用原生 fused multiply-add 避免另外分配稠密逐边乘积，不引入逐边 C×C 权重；空间 MLP 不带组维，共享组由广播和原生梯度归约实现。
+- GC 保留 descriptor 的输入及隐藏/末层 mask，真实无效差分在乘积前清零；新鲜 message 和 weight 结果仍在归约前 mask，避免 padding、半径拒绝边和安全索引污染真实邻边或参数梯度。保留 `_mask_owned_edges` 对连续自有算术结果的原地 mask 与非连续 fallback，不修改缓存描述或反向保存的输入。CGC 保留完整 all-pairs 与 live U 路径。
+- 删除 `_may_have_wide_message_difference`、`_WIDE_MESSAGE_REPAIR_ITEMS`、`_edge_message`、`_SelectedDifferenceProduct`、`_SelectedEdgeMessage`、`_selected_message_tangent` 和仅此使用的 `_exact_six_product_sum` 导入。GC/CGC 不再扫描点 bank 极端幅度，不为普通边构造异常通道候选、索引/修复工作区或特殊方向；`_aggregate_chunk` 及其 checkpoint 参数不再携带 repair 标志。R41 的每尺度 live 源点投影、真实查询分块、共享/独立尺度参数、Dropout、原 state_dict 键/形状与正式配置保持；GC 归一化、CGC logit/contraction 与尺度融合留原定后续轮次。
+
+**实际功能证据：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0。14 项直接相关 CPU 功能方法通过（2.049 s，0 失败、0 跳过）。用独立普通非融合表达式对照共用 message，覆盖组广播、GC 混合/全空 mask、CGC all-pairs、空/非空隐藏层、FP32/BF16 MLP 输出与 FP32 message、端点/几何/两支 MLP 全部参数的普通一阶梯度；无效 NaN/Inf 坐标/特征不污染真实梯度，实际有效非有限差分不伪装为有限值。实际 GC/CGC 直接公式、多尺度/跨集合、空邻域、非连续 owned mask、真实 checkpoint/冻结与 dropout、CPU BF16 和点级动态投影复用通过。8 项旧消息端点精确抵消/极端范围/专用 AD 方法由 2 项直接普通消息方法取代；后续归一化、logit/contraction 专项保留给其计划轮次。未执行完整历史测试或条件 CUDA 分支。
+
+**实际训练：** `python diagnose.py train --config configs/smoke.yaml --device cpu --ema-device cpu --updates 1 --skip-generation --output <独立临时目录>`，退出码 0，`status=completed`，版本 4.1.392；原五样本 SQLite `rgformer_construction_fixture_v1`，独立抽样 seed `3147289516606765188`，依次 sample_004（64 有效点/1 板）、sample_005（3 有效点/2 板），2 draw、2 micro-batch、2 backward、5 个 N+1 decode step、1 AdamW 与 1 Weight EMA update（`ema_updated=true`）。`loss=0.4004482925`、`loss_plate=0.2877392992`、`loss_eos=1.1270900369`、`grad_norm=0.2804075181`，与 EC-391 记录一致。实际 CPU update 区间 0.887 s；不据单次 smoke 宣称提速。解释器外部 spreadsheet runtime warmup 警告未影响成功退出。
+
+**边界：** 允许原生 FP32 差分舍入和普通 addcmul 舍入；旧精确差积、极端上界/低位、专用混合高阶 AD 按计划退役，不是待验契约。未提前重构 R43 权重归一化、R44 多尺度/统计融合或 R45–R46 连续几何/CGC softmax。当前 CUDA 不可用，`tensorboard` 与 `plyfile` 缺失；生成跳过、真实工业数据学习、自主 EOS、正式容量资源、日志/PLY、部署及 R11 既有待验继续开放。临时训练产物及权重不入包。
+
+**下一轮：** R43 / EC-393 / v4.1.393，GC 距离权重与归一化。仅完成 R42，不提前施工 R43。
 
 ## R41 实际施工结果
 
@@ -567,6 +585,7 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0，CUDA �
 | 版本 / EC | 实际结果 | 尚未证明的内容 |
 |---|---|---|
 | v4.1.384 / EC-384 | 共享严格 JSON、连续区间加精确集合、训练 FP32/评价 FP64 分块；45 项相关 CPU 测试和实际 smoke update 完成 | 真实大型/乱序参考供数、Windows/CUDA、正式容量及真实学习 |
+| v4.1.392 / EC-392 | 原生 FP32 核/位置消息、无效边隔离、共享组及普通一阶梯度；14 项 CPU 用例和真实 AdamW/EMA update 完成 | 目标 CUDA/BF16、正式容量、工业学习 |
 | v4.1.391 / EC-391 | 原生动态仿射、点级预投影、BF16/FP32 与普通一阶梯度；9 项 CPU 用例和真实 AdamW/EMA update 完成 | 目标 CUDA/BF16、正式容量、工业学习 |
 | v4.1.390 / EC-390 | 原生 FP32 局部 RMS 与总体协方差、全样本半径/静态前缀复用；21 项相关 CPU 用例和 SQLite 双样本 AdamW/EMA update 完成 | 目标 CUDA/BF16、正式容量、工业数据及学习 |
 | v4.1.389 / EC-389 | 原生分块 FP32 KNN/topk、共享 GC/Observation 查询与真实相对距离；20 项 CPU 功能及真实 smoke update 完成 | 目标 CUDA/BF16、正式容量、工业资源与真实学习 |
@@ -615,7 +634,7 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0，CUDA �
 
 ## 环境与真实训练状态
 
-R01–R10、R12–R41 的实际 CPU 施工环境为 Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，不具备目标 CUDA 验证条件。R11 当轮环境缺少 PyTorch，未执行其全部指定距离验证；R12–R41 已在有 PyTorch 的环境执行各自相关测试和实际 CPU smoke，R11 剩余待验按 `DEFERRED_VALIDATION.md` 合并处理。
+R01–R10、R12–R42 的实际 CPU 施工环境为 Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，不具备目标 CUDA 验证条件。R11 当轮环境缺少 PyTorch，未执行其全部指定距离验证；R12–R42 已在有 PyTorch 的环境执行各自相关测试和实际 CPU smoke，R11 剩余待验按 `DEFERRED_VALIDATION.md` 合并处理。
 
 目标环境为 Windows 11 / Python 3.11 / PyTorch 2.10.0 官方 cu128 / RTX 50 系列单卡，尚需在实际设备确认安装、CUDA、BF16 和运行兼容性。
 
@@ -636,8 +655,8 @@ R01–R10、R12–R41 的实际 CPU 施工环境为 Linux / Python 3.13.5 / PyTo
 - 已将活动状态、近期报告和待验事项压缩为当前有效信息。
 - 旧审计清单、重复施工检查报告、旧方案及样例校验脚本退出活动目录；Git 历史仍可追溯。
 - 尚有关联的历史测试源码继续保留至后续迁移轮；R08 与 R09 分别将已退役的池化、消息归约极端精确舍入/高阶 AD 专项替换为普通公式与真实调用方测试。
-- `VERSION` 与 `rgformer.__version__` 已同步更新为 `4.1.391`；本轮真实诊断已报告该版本。
+- `VERSION` 与 `rgformer.__version__` 已同步更新为 `4.1.392`；本轮真实诊断已报告该版本。
 
-## 下一步：R42 / EC-392
+## 下一步：R43 / EC-393
 
-R42 / EC-392 / v4.1.392，GC 消息核与位置消息。按 tanh(kernel)×(v_j−v_i)+position 原生公式施工，保留无效位置预清零、共享组广播及必要分块；退出极端差分乘积与低位补偿。EC-391 已完成，不提前施工 R42。
+R43 / EC-393 / v4.1.393，GC 距离权重与归一化。按规范的 Gaussian、sigmoid、mask 与 EPS 分母迁移普通 FP32 权重及归约；退出极端商与专用 VJP/JVP 恢复。EC-392 已完成，不提前施工 R43。
