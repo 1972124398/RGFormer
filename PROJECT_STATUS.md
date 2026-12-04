@@ -4,11 +4,11 @@
 
 | 项目 | 状态 |
 |---|---|
-| 工程版本 | `4.1.401` |
-| 当前生产基线 | `EC-401` |
-| 本轮输入 Git commit | `4b88ba54fc7ea7d473f20b8edb174131c2db8037` |
-| 最近完成 | `R51 / EC-401 / v4.1.401`（Stem/Transition/Encoder/GRC；真实 CPU update 完成） |
-| 下一轮计划 | `R52 / EC-402 / v4.1.402` |
+| 工程版本 | `4.1.402` |
+| 当前生产基线 | `EC-402` |
+| 本轮输入 Git commit | `03b184065244670937507ffad2c008b0cc06e344` |
+| 最近完成 | `R52 / EC-402 / v4.1.402`（Observation Memory 采样与插值；真实 CPU update 完成） |
+| 下一轮计划 | `R53 / EC-403 / v4.1.403` |
 | 唯一施工计划 | `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md` |
 | 正式技术规范 | `RGFormer_DESIGN_v4.1.1.md` |
 | 正式数据规范 | `RGFormer_DATA_SPEC_v1.1.1.md` |
@@ -40,6 +40,26 @@ R49 将空间 Attention 恢复为直接分块 FP32 `[q−k, ||q−k||]`，静态
 R50 将空间 Attention 与 Decoder 增量历史统一到一个原生 SDPA 调用，删除仅为特殊 forward AD 选择 math backend 的逐调用 dual 检查，统一 train/eval dropout_p（eval=0）与 is_causal=False。FP32 学习空间偏置在进入 SDPA 时转换为 Q/K/V dtype，保持拥有独立存储的 head-major mask、真实边偏置隔离、全空 bank dummy、无空间偏置的 bool key mask、无效 query 输出及梯度隔离。SpatialAttention.project_kv 统一常规及固定 bank 的预掩码、独立 K/V 投影与可选非重入 checkpoint；共享输入准备移至投影重放之外，MemoryRead 仅委托该入口。每序列每层两组 K/V 前向各投影一次，后续全部 step 复用；必要的反向 checkpoint 重算不是重新编码或新建 Memory。保留冻结权重的输入梯度、全 key query 分块、静态距离缓存、live U 与完整跨步图。29 项相关 CPU 功能方法最终通过，真实 SQLite 双样本 AdamW/Weight EMA update 与 EC-399 的 loss/grad_norm 一致。目标 Windows/CUDA BF16、正式容量及工业学习仍待统一验收。
 
 R51 将 Stem/Transition/Encoder/GRC 的最大 K、Attention 与 spatial-bias 消费计数统一为每个连续同容量锚点集合的不可变计划，由实际注册的 GC/EMA、local gate 和 Attention 分支确定。减少逐 Block checkpoint 条件重复、逐 stage 最大 K 检查、Stem 投影后的重复 padding mask 及恒等 Transition 的重复 mask；local gate 只准备其公式所需的最大 K 密度/RMS，gate-only 分支不构造无用小尺度统计。保留 GC→CA→EMA、局部 sigmoid、全局 GC→SDPA→GC/分组门、FFN、Dropout/DropPath/LayerScale 的顺序、同容量锚点身份、降容量真实采样及非重入 replay；正式配置及 YAML stage depth≥1 约束不改，模块零 Block 路径仍可用。实际 CPU 双样本 AdamW/Weight EMA update 与 EC-400 loss/grad_norm 一致。
+
+R52 将 Observation Memory 插值计划改为按实际 query block 直接写入最终索引、FP32 权重与有效级 mask，共用 R39 的 KNN 并按最终选中源坐标重算距离。真实零距离仅选零距离候选（等权），普通正距离用 min(d)/d，归一化分母仅对空行取 1，不添加 epsilon。细源与粗源共用精确采样索引 gather 后的 mask 语义，细源先 gather 再执行逐 token Linear，避免投影未选源点；其他级仍逐级独立投影与插值。分块消息只 gather 所需特征和真实源 mask，在 FP32 加权前清除无效/零权重邻居，不复制整个投影 bank。细粗独立采样种子、同对象跨级 plan 复用、输出坐标与 mask 在 checkpoint 外一次构造、类型嵌入和可选 LayerNorm 均保持。22 项相关 CPU 功能方法通过，1 CUDA 跳过；实际 SQLite 双样本 AdamW/Weight EMA update 与 EC-401 loss/grad_norm 一致。目标 Windows/CUDA BF16、正式容量与工业学习仍待统一验收。
+
+## R52 实际施工结果
+
+**生产变化：**
+
+- `prepare_interpolation` 继续调用 R39 `_query_knn_chunk`（direct/mm/auto），保留真实距离异常拒绝、K 上限与安全索引，并由最终选中的坐标重算 FP32 距离。各 query block 直接写入预分配的 indices/weights/valid，不再保留完整分块列表后二次拼接。真实零距离先决定候选集合，零距离候选以单位分母等权；其余有效行以 min(d)/d 计算相对逆距离，最大未归一化权重为 1。空行权重全零，归一化分母下限 1 只影响空行，不引入任意 epsilon。
+- `interpolate_features` 按原 message chunk gather 所选源特征及其真实 mask，先隔离 safe-index padding 和零权重候选，再以原生 FP32 加权归约。不再为掩码复制整份已投影源 bank；非空行的真实源特征和普通一阶梯度保持 live，缺失级返回零并由融合 softmax mask 排除。
+- `ObservationMemory` 仅细源级使用保存索引，不对重合点按坐标重选。细源逐 token Linear 移到 gather 之后，避免计算未选源点；与粗源共享 gather/mask 语义，粗源仍有独立采样和独立 affine。此等价顺序可能改变不同设备 GEMM 的普通舍入或资源取舍，未要求跨设备逐位一致。其他级仍全部独立投影后按配置 K 插值，同一 ordered xyz/mask 对象共享静态 plan，但绝不把另一 stage 当成细源直接 gather。
+- 细粗采样各用原独立 seed 标签（即使同一源级、同一容量也不合并随机抽样）。输出 xyz 与 mask 各拼接一次，并将同一个 mask 传给融合与最终 MemoryBank；采样和静态计划留在非重入 checkpoint 外。保持原顺序拼接、学习 fusion MLP、FP32 masked softmax/加权和、层级 embedding、可选 LayerNorm、无效 token 清零及梯度隔离。不改变模块参数注册、配置、正式容量、CLI、DESIGN/DATA_SPEC。
+- 新增实际单 stage 同细粗源的超容量重合点采样、独立种子/投影、部分 padding、全空样本、选中身份及普通输入梯度测试，包含 checkpoint。既有多 stage、逆距离/零距离/不足邻居、缺失级、同集合 plan 生命周期、独立 FP64 公式、BF16 与真实模型集成继续覆盖。
+
+**实际功能证据：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0。最终生产代码运行 `TestObservationMemory`（18 项）、`TestObservationPaddingIsolation`（2 项）、`TestDualMemoryIntegration`（2 项 CPU、1 CUDA 跳过），合计 22 通过、0 失败、1 跳过。未运行完整历史套件或独立旧权重 strict-load 对照；模块参数构造未改。
+
+**实际训练：** `python diagnose.py train --config configs/smoke.yaml --device cpu --ema-device cpu --updates 1 --skip-generation --output <独立临时目录>`，最终退出码 0、`status=completed`、版本 4.1.402。原五样本 SQLite fixture，sample_004（64 有效点/1 板）→sample_005（3 有效点/2 板）；2 draw、2 micro-batch、2 backward、5 decode step、1 次实际 AdamW/Weight EMA update（`ema_updated=true`）。`loss=0.4004482925`、`loss_plate=0.2877392992`、`loss_eos=1.1270900369`、`grad_norm=0.2804075181`，与 EC-401 一致。生成按命令跳过；外部 spreadsheet runtime 启动警告不影响两项命令成功退出。不据 CPU 单次 update 宣称加速或实际学习。
+
+**边界：** 本轮仅完成 R52。目标 CUDA/BF16 的细源 gather-first 实际 GEMM 舍入、分块插值/融合梯度、显存和吞吐仍随正式容量训练实测；缺 CUDA、tensorboard、plyfile，真实工业学习、自主 EOS、日志/PLY、独立部署及 R11 既有待验保持开放。不增加独立工程或极端数值审计轮；不打包临时诊断文件。
+
+**下一轮：** R53 / EC-403 / v4.1.403，Structure Encoder 连续参考与层序。
 
 ## R51 实际施工结果
 
@@ -755,6 +775,7 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0，CUDA �
 | 版本 / EC | 实际结果 | 尚未证明的内容 |
 |---|---|---|
 | v4.1.401 / EC-401 | Stem/Transition/GRC 的实际分支与同容量计划收敛；真实 CPU AdamW/EMA update 完成 | 目标 CUDA/BF16、正式容量、真实学习、自主 EOS 与既有部署 |
+| v4.1.402 / EC-402 | 观测记忆采样、原生分块逆距离/零距离与精确索引投影；真实 CPU AdamW/EMA update 完成 | 目标 CUDA/BF16、正式容量、真实学习、自主 EOS 与既有部署 |
 | v4.1.384 / EC-384 | 共享严格 JSON、连续区间加精确集合、训练 FP32/评价 FP64 分块；45 项相关 CPU 测试和实际 smoke update 完成 | 真实大型/乱序参考供数、Windows/CUDA、正式容量及真实学习 |
 | v4.1.395 / EC-395 | 原生分块 CGC 连续描述、固定尺度 bank、live U 同层复用及不可变 checkpoint 输入；12 项 CPU 用例及真实 AdamW/EMA update 完成 | 目标 CUDA/BF16、正式容量、工业学习 |
 | v4.1.396 / EC-396 | 原生 FP32 CGC 邻边 softmax、乘权消息及尺度门；15 项 CPU 用例及真实 AdamW/EMA update 完成 | 目标 CUDA/BF16、正式容量、工业学习 |
@@ -809,7 +830,7 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0，CUDA �
 
 ## 环境与真实训练状态
 
-R01–R10、R12–R51 的实际 CPU 施工环境为 Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，不具备目标 CUDA 验证条件。R11 当轮环境缺少 PyTorch，未执行其全部指定距离验证；R12–R51 已在有 PyTorch 的环境执行各自相关测试和实际 CPU smoke，R11 剩余待验按 `DEFERRED_VALIDATION.md` 合并处理。
+R01–R10、R12–R52 的实际 CPU 施工环境为 Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，不具备目标 CUDA 验证条件。R11 当轮环境缺少 PyTorch，未执行其全部指定距离验证；R12–R52 已在有 PyTorch 的环境执行各自相关测试和实际 CPU smoke，R11 剩余待验按 `DEFERRED_VALIDATION.md` 合并处理。
 
 目标环境为 Windows 11 / Python 3.11 / PyTorch 2.10.0 官方 cu128 / RTX 50 系列单卡，尚需在实际设备确认安装、CUDA、BF16 和运行兼容性。
 
@@ -830,8 +851,8 @@ R01–R10、R12–R51 的实际 CPU 施工环境为 Linux / Python 3.13.5 / PyTo
 - 已将活动状态、近期报告和待验事项压缩为当前有效信息。
 - 旧审计清单、重复施工检查报告、旧方案及样例校验脚本退出活动目录；Git 历史仍可追溯。
 - 尚有关联的历史测试源码继续保留至后续迁移轮；R08 与 R09 分别将已退役的池化、消息归约极端精确舍入/高阶 AD 专项替换为普通公式与真实调用方测试。
-- `VERSION` 与 `rgformer.__version__` 已同步更新为 `4.1.401`；本轮真实诊断已报告该版本。
+- `VERSION` 与 `rgformer.__version__` 已同步更新为 `4.1.402`；本轮真实诊断已报告该版本。
 
-## 下一步：R52 / EC-402
+## 下一步：R53 / EC-403
 
-R52 / EC-402 / v4.1.402，Observation Memory 采样与插值。保留细源索引、粗源独立采样、各级真实 mask 与零距离/逆距离规则，复用已构造的实际采样和位置。本轮 EC-401 已完成。
+R53 / EC-403 / v4.1.403，Structure Encoder 连续参考与层序。按原 CGC/Geometry EMA、观测读取、结构自注意力、FFN 及逐层 reference update 顺序组织，保留同层可微 U 复用和跨层更新。本轮 EC-402 已完成。

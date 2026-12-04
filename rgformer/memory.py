@@ -85,7 +85,13 @@ def prepare_interpolation(anchor_xyz, anchor_mask, source_xyz, source_mask, *,
     with fp32(source_xyz):
         source = zero_invalid(source_xyz.float(), source_mask)
         anchors = zero_invalid(anchor_xyz.float(), anchor_mask)
-        indices, weights, level_valid, failures = [], [], [], []
+        # Each query block writes directly into the final static plan.
+        # No second full index/weight bank is needed at concatenation.
+        shape = (*anchor_mask.shape, k)
+        indices = torch.empty(shape, dtype=torch.long, device=anchors.device)
+        weights = torch.empty(shape, dtype=torch.float32, device=anchors.device)
+        level_valid = torch.empty_like(anchor_mask)
+        failures = []
         for start in range(0, anchors.shape[1], query_chunk):
             stop = min(start + query_chunk, anchors.shape[1])
             query = anchors[:, start:stop]
@@ -93,48 +99,46 @@ def prepare_interpolation(anchor_xyz, anchor_mask, source_xyz, source_mask, *,
             idx, _, valid, failed = _query_knn_chunk(
                 query, source, query_valid, source_mask, k,
                 distance_mode=distance_mode)
-            failures.append(failed)
             delta = (gather_tokens(source, idx) - query[..., None, :]).masked_fill(
                 ~valid[..., None], 0)
             d = spatial_norm(delta)
-            failures.append((~torch.isfinite(d) & valid).any())
+            failures.append(failed | (~torch.isfinite(d) & valid).any())
+            # A true zero selects only coincident neighbors. Give those
+            # unit denominators; positive rows retain their actual distances.
             zero = valid & (d == 0)
-            positive = valid & (d > 0)
-            has_zero = zero.any(dim=-1, keepdim=True)
-            # Normalize inverse distances using min(d)/d rather than 1/d,
-            # avoiding overflow for tiny positive distances. Never divide
-            # by zero, including the all-empty and coincident-point cases.
-            minimum = d.masked_fill(~positive, torch.inf).amin(dim=-1, keepdim=True)
-            minimum = torch.where(positive.any(dim=-1, keepdim=True), minimum, 0.0)
-            safe_d = torch.where(positive, d, 1.0)
-            inverse = (minimum / safe_d).masked_fill(~positive, 0.0)
-            raw = torch.where(has_zero, zero.float(), inverse)
-            total = raw.sum(dim=-1, keepdim=True)
-            w = raw / torch.where(total > 0, total, 1.0)
-            indices.append(idx)
-            weights.append(w)
-            level_valid.append(valid.any(dim=-1))
+            selected = torch.where(zero.any(dim=-1, keepdim=True), zero, valid)
+            present = valid.any(dim=-1, keepdim=True)
+            safe_d = torch.where(selected & ~zero, d, 1.0)
+            minimum = safe_d.masked_fill(~selected, torch.inf).amin(
+                dim=-1, keepdim=True).masked_fill(~present, 0)
+            raw = (minimum / safe_d).masked_fill(~selected, 0)
+            # At least one selected weight is exactly one before normalization;
+            # an empty row is all zero. No epsilon perturbs positive weights.
+            w = raw / raw.sum(dim=-1, keepdim=True).clamp_min(1.0)
+            indices[:, start:stop] = idx
+            weights[:, start:stop] = w
+            level_valid[:, start:stop] = present.squeeze(-1)
         if torch.stack(failures).any().item():
             raise FloatingPointError("non-finite FP32 observation interpolation distance")
-        return Interpolation(torch.cat(indices, dim=1), torch.cat(weights, dim=1),
-                             torch.cat(level_valid, dim=1))
+        return Interpolation(indices, weights, level_valid)
 
 
 def interpolate_features(features, source_mask, plan: Interpolation, *, message_chunk: int):
     """FP32 weighted reduction with gradients to every selected feature."""
     if message_chunk < 1:
         raise ValueError("interpolation message_chunk must be positive")
-    safe = zero_invalid(features, source_mask)
     outputs = []
     for start in range(0, plan.indices.shape[1], message_chunk):
         stop = min(start + message_chunk, plan.indices.shape[1])
+        idx = plan.indices[:, start:stop]
         w = plan.weights[:, start:stop]
-        with fp32(features):
-            values = gather_tokens(safe, plan.indices[:, start:stop]).float()
-            # Safe-index placeholders and unselected zero-weight candidates
-            # are not part of the sum, even if their stored values are NaN.
-            values = values.masked_fill(w[..., None] == 0, 0)
-            outputs.append(fp32_weighted_sum(w, values))
+        # Gather just this message block; do not copy the entire projected
+        # source bank merely to clear padding. The real source mask and
+        # zero-distance selection both exclude invalid lanes before any
+        # arithmetic (including non-finite values at safe index zero).
+        active = gather_tokens(source_mask[..., None], idx).squeeze(-1) & (w != 0)
+        values = gather_tokens(features, idx).masked_fill(~active[..., None], 0)
+        outputs.append(fp32_weighted_sum(w, values))
     return zero_invalid(torch.cat(outputs, dim=1), plan.valid)
 
 
@@ -159,18 +163,32 @@ class ObservationMemory(nn.Module):
         nn.init.normal_(self.type_embedding, std=0.02)
         self.output_norm = nn.LayerNorm(dim) if cfg["output_norm"] else nn.Identity()
 
-    def _fuse(self, features, masks, fine_indices, fine_mask, coarse_indices,
-              coarse_mask, plans, message_chunk):
+    @staticmethod
+    def _sample_features(bank, indices, mask):
+        # Sampling already records the exact valid source identities.
+        # Mask the gathered rows before any learned affine, including the
+        # safe-index placeholder when a sample is empty.
+        return zero_invalid(gather_tokens(bank, indices), mask)
+
+    def _fuse(self, features, masks, fine_indices, coarse_indices,
+              output_mask, plans, message_chunk):
+        fine_mask, coarse_mask = output_mask.split(
+            (self.fine_tokens, self.coarse_tokens), dim=1)
         contributions, valid = [], []
-        for i, (projection, bank, mask, plan) in enumerate(
-                zip(self.stage_projections, features, masks, plans)):
-            projected = zero_invalid(projection(zero_invalid(bank, mask)), mask)
-            if i == self.fine_source_stage:
-                # Exact source identity, not nearest coordinate: coincident
-                # tokens may have entirely different learned features.
-                x = zero_invalid(gather_tokens(projected, fine_indices), fine_mask)
+        for projection, bank, mask, plan in zip(
+                self.stage_projections, features, masks, plans):
+            if plan is None:
+                # The fine source uses the saved identity, even for
+                # coincident coordinates. A tokenwise Linear can operate
+                # after gathering, so unselected rows need no projection.
+                center = self._sample_features(bank, fine_indices, fine_mask)
+                x = zero_invalid(projection(center), fine_mask)
                 level_mask = fine_mask
             else:
+                # Clear the input before Linear for safe weight/bias
+                # gradients. Interpolation masks only gathered output
+                # lanes, without copying the whole projected bank.
+                projected = projection(zero_invalid(bank, mask))
                 x = interpolate_features(projected, mask, plan, message_chunk=message_chunk)
                 level_mask = plan.valid
             contributions.append(x)
@@ -187,19 +205,16 @@ class ObservationMemory(nn.Module):
         weights = masked_softmax(logits, level_mask)
         fine = fp32_weighted_sum(
             weights, fusion_input.unflatten(-1, (self.stage_count, -1)))
-        coarse_src = features[self.coarse_source_stage]
-        coarse_center = zero_invalid(gather_tokens(
-            zero_invalid(coarse_src, masks[self.coarse_source_stage]), coarse_indices),
-            coarse_mask)
+        coarse_center = self._sample_features(features[self.coarse_source_stage],
+                                              coarse_indices, coarse_mask)
         coarse = self.coarse_projection(coarse_center)
         fine = fine + self.type_embedding[0]
         coarse = coarse + self.type_embedding[1]
-        mask = torch.cat((fine_mask, coarse_mask), dim=1)
         # Type/Linear biases are meaningful only on real tokens. LayerNorm
         # saves its input statistics for backward, so clearing only its
         # output cannot isolate a non-finite statistic on padding.
-        combined = zero_invalid(torch.cat((fine, coarse), dim=1), mask)
-        return zero_invalid(self.output_norm(combined), mask)
+        combined = zero_invalid(torch.cat((fine, coarse), dim=1), output_mask)
+        return zero_invalid(self.output_norm(combined), output_mask)
 
     def _prepare_interpolation_plans(self, levels, fine, compute):
         """Share only static geometry for identical, ordered source sets.
@@ -241,13 +256,16 @@ class ObservationMemory(nn.Module):
         coarse = sample_batched(coarse_src.xyz, coarse_src.mask, self.coarse_tokens,
                                 grid_resolution, derive_seed(sampling_seed, "memory/coarse"))
         plans = self._prepare_interpolation_plans(levels, fine, compute)
-        # Static sampling and KNN plans stay outside checkpoint recomputation.
+        # Each independently seeded sample is constructed once. Its exact
+        # indices/positions/mask serve both learned fusion and the output
+        # bank; none of this static work belongs in checkpoint replay.
+        xyz = torch.cat((fine.points, coarse.points), dim=1)
+        mask = torch.cat((fine.mask, coarse.mask), dim=1)
         args = (tuple(s.features for s in levels), tuple(s.mask for s in levels),
-                fine.indices, fine.mask, coarse.indices, coarse.mask, plans,
+                fine.indices, coarse.indices, mask, plans,
                 compute["geometry_message_chunk"])
         if checkpoint_allowed(use_checkpoint):
             features = checkpoint(self._fuse, *args, use_reentrant=False, preserve_rng_state=True)
         else:
             features = self._fuse(*args)
-        return MemoryBank(features, torch.cat((fine.points, coarse.points), dim=1),
-                          torch.cat((fine.mask, coarse.mask), dim=1))
+        return MemoryBank(features, xyz, mask)

@@ -680,6 +680,61 @@ class TestObservationMemory(unittest.TestCase):
         self.assertTrue((out.features[1] == 0).all())
 
 
+    def test_subsampled_same_source_fine_coarse_keep_independent_identities(self):
+        """Fine/coarse sampling may share a source but not a random draw or affine."""
+        cfg = configuration()
+        m = cfg["model"]
+        m["encoder"]["stages"] = [deepcopy(m["encoder"]["stages"][0])]
+        m["encoder"]["stages"][0]["channels"] = 2
+        m["memory"].update(dim=2, fine_source_stage=0, coarse_source_stage=0,
+                           fine_tokens=3, coarse_tokens=3, output_norm=False,
+                           fusion_hidden_dims=[], dropout=0.)
+        module = ObservationMemory(m).train()
+        with torch.no_grad():
+            module.stage_projections[0].weight.copy_(torch.eye(2))
+            module.stage_projections[0].bias.copy_(torch.tensor([.5, -.25]))
+            module.coarse_projection.weight.copy_(2 * torch.eye(2))
+            module.coarse_projection.bias.copy_(torch.tensor([-1., 1.]))
+            module.type_embedding.copy_(torch.tensor([[.25, .5], [1., -.5]]))
+        # Oversubscribed, coincident sources with distinct feature identities;
+        # the second sample is padded and the third sample entirely empty.
+        xyz = torch.zeros(3, 9, 3)
+        mask = torch.tensor([[True]*9, [True]*2+[False]*7, [False]*9])
+        xyz = xyz.masked_fill(~mask[..., None], float("nan"))
+        base = torch.arange(54, dtype=torch.float32).reshape(3, 9, 2) / 8
+        base = base.masked_fill(~mask[..., None], float("nan"))
+        seed = 402
+        fine = sample_batched(xyz, mask, 3, 32, derive_seed(seed, "memory/fine"))
+        coarse = sample_batched(xyz, mask, 3, 32, derive_seed(seed, "memory/coarse"))
+        self.assertFalse(torch.equal(fine.indices[0], coarse.indices[0]))
+        kw = dict(sampling_seed=seed, grid_resolution=32, compute=cfg["compute"])
+        for replay in (False, True):
+            module.zero_grad(set_to_none=True)
+            features = base.clone().requires_grad_()
+            with patch("rgformer.memory.sample_batched", wraps=sample_batched) as sampled:
+                result = module((tokens(features, xyz, mask),),
+                                use_checkpoint=replay, **kw)
+                result.features.sum().backward()
+                self.assertEqual(sampled.call_count, 2)
+            expected = torch.zeros_like(result.features)
+            grad = torch.zeros_like(features)
+            for b in range(3):
+                for j in range(3):
+                    if fine.mask[b, j]:
+                        idx = fine.indices[b, j]
+                        expected[b, j] = base[b, idx] + torch.tensor([.75, .25])
+                        grad[b, idx] += 1.
+                    if coarse.mask[b, j]:
+                        idx = coarse.indices[b, j]
+                        expected[b, j+3] = 2 * base[b, idx] + torch.tensor([0., .5])
+                        grad[b, idx] += 2.
+            torch.testing.assert_close(result.features, expected, rtol=0., atol=0.)
+            torch.testing.assert_close(result.xyz, torch.cat((fine.points, coarse.points), 1))
+            self.assertTrue(torch.equal(result.mask, torch.cat((fine.mask, coarse.mask), 1)))
+            torch.testing.assert_close(features.grad, grad, rtol=0., atol=0.)
+            self.assertTrue(all(p.grad is not None and torch.isfinite(p.grad).all()
+                                for p in module.parameters()))
+
     def test_native_observation_output_norm_checkpoint_and_padding(self):
         """Real fine/coarse fusion keeps valid gradients and excludes padding."""
         from contextlib import nullcontext

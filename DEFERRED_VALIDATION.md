@@ -42,6 +42,12 @@ Native FP32 weighted message products and reductions completed ordinary CPU valu
 
 Native FP32 affine and complementary fusion, feature-dtype grouped residual gates, independent learned group parameters, both feature input gradients, mixed/empty masks, checkpoint and disabled paths passed the focused CPU tests. One real CPU AdamW/Weight EMA update completed with baseline-matching loss and gradient norm. Public gate affine/fusion exceptional cancellation and tail/higher-AD recovery are retired, not pending validation. Geometry EMA's private composite backward remains scheduled for R47–R48. During the existing target Windows/CUDA BF16 and production-capacity runs, confirm ordinary group-gate and FP32 fusion dtype transitions, two-branch gradients and real padding behavior; no new extreme-gradient validation is requested. The full historical suite and a fresh strict-load comparison were not run. CUDA is unavailable; `plyfile` and `tensorboard` are absent, so existing target deployment/logging tasks remain open. Real learning, autonomous EOS and formal capacity remain unverified.
 
+## R52 / EC-402 · Observation Memory 采样与插值
+
+最终 22 项相关 CPU 功能方法通过、1 CUDA 跳过；实际 SQLite 双样本 AdamW/Weight EMA update 完成，loss/grad_norm 与 EC-401 一致。真实细粗独立种子及身份、超容量重合点、正距离与零距离、少邻居和缺失级、全空 mask、真实多 stage 公式/梯度、BF16 和 checkpoint 已有 CPU 证据。未运行完整历史套件或独立旧权重 strict-load 对照，参数构造不变。
+
+随既定 Windows/CUDA BF16、默认/正式容量和真实工业训练统一确认：各实际 stage 的精确细源 gather-first 及独立粗源、跨级 min(d)/d 与零距等权、选中源 mask、分块 FP32 加权归约、静态 plan 复用和实际梯度；不同 GEMM 形状的正常舍入与显存/吞吐取舍需实测。没有 CUDA、tensorboard、plyfile；真实学习、自主 EOS、日志/PLY、部署和 R11 既有待验继续开放。本轮生成跳过，不新增单独工程或极端数值审计轮。
+
 ## R51 / EC-401 · Stem、Transition、Encoder 与 GRC
 
 原 Encoder/padding 相关 19 项 CPU 方法通过、1 CUDA 跳过；最终最大 K local gate 调整后的 3 项直接功能复验与新增模块零 Block/混合 stage 前后向通过。实际双样本 AdamW/Weight EMA update 完成且 loss/grad_norm 与 EC-400 一致。首次新增用例发现正式 YAML 本来要求正 stage depth；不扩大配置契约，直接验证模块零 Block 路径。无需独立工程审计轮。

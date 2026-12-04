@@ -2,6 +2,24 @@
 
 本文件只保留当前基线及最近有效 EC 的摘要。EC-347 及此前的完整施工报告、历史检查输出和旧版记录均由 Git 历史追溯，不再持续累积到活动文档。
 
+## R52 / EC-402 · Observation Memory 采样与插值
+
+**生产变化：**
+
+- `prepare_interpolation` 继续调用 R39 `_query_knn_chunk`（direct/mm/auto），保留真实距离异常拒绝、K 上限与安全索引，并由最终选中的坐标重算 FP32 距离。各 query block 直接写入预分配的 indices/weights/valid，不再保留完整分块列表后二次拼接。真实零距离先决定候选集合，零距离候选以单位分母等权；其余有效行以 min(d)/d 计算相对逆距离，最大未归一化权重为 1。空行权重全零，归一化分母下限 1 只影响空行，不引入任意 epsilon。
+- `interpolate_features` 按原 message chunk gather 所选源特征及其真实 mask，先隔离 safe-index padding 和零权重候选，再以原生 FP32 加权归约。不再为掩码复制整份已投影源 bank；非空行的真实源特征和普通一阶梯度保持 live，缺失级返回零并由融合 softmax mask 排除。
+- `ObservationMemory` 仅细源级使用保存索引，不对重合点按坐标重选。细源逐 token Linear 移到 gather 之后，避免计算未选源点；与粗源共享 gather/mask 语义，粗源仍有独立采样和独立 affine。此等价顺序可能改变不同设备 GEMM 的普通舍入或资源取舍，未要求跨设备逐位一致。其他级仍全部独立投影后按配置 K 插值，同一 ordered xyz/mask 对象共享静态 plan，但绝不把另一 stage 当成细源直接 gather。
+- 细粗采样各用原独立 seed 标签（即使同一源级、同一容量也不合并随机抽样）。输出 xyz 与 mask 各拼接一次，并将同一个 mask 传给融合与最终 MemoryBank；采样和静态计划留在非重入 checkpoint 外。保持原顺序拼接、学习 fusion MLP、FP32 masked softmax/加权和、层级 embedding、可选 LayerNorm、无效 token 清零及梯度隔离。不改变模块参数注册、配置、正式容量、CLI、DESIGN/DATA_SPEC。
+- 新增实际单 stage 同细粗源的超容量重合点采样、独立种子/投影、部分 padding、全空样本、选中身份及普通输入梯度测试，包含 checkpoint。既有多 stage、逆距离/零距离/不足邻居、缺失级、同集合 plan 生命周期、独立 FP64 公式、BF16 与真实模型集成继续覆盖。
+
+**实际功能证据：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0。最终生产代码运行 `TestObservationMemory`（18 项）、`TestObservationPaddingIsolation`（2 项）、`TestDualMemoryIntegration`（2 项 CPU、1 CUDA 跳过），合计 22 通过、0 失败、1 跳过。未运行完整历史套件或独立旧权重 strict-load 对照；模块参数构造未改。
+
+**实际训练：** `python diagnose.py train --config configs/smoke.yaml --device cpu --ema-device cpu --updates 1 --skip-generation --output <独立临时目录>`，最终退出码 0、`status=completed`、版本 4.1.402。原五样本 SQLite fixture，sample_004（64 有效点/1 板）→sample_005（3 有效点/2 板）；2 draw、2 micro-batch、2 backward、5 decode step、1 次实际 AdamW/Weight EMA update（`ema_updated=true`）。`loss=0.4004482925`、`loss_plate=0.2877392992`、`loss_eos=1.1270900369`、`grad_norm=0.2804075181`，与 EC-401 一致。生成按命令跳过；外部 spreadsheet runtime 启动警告不影响两项命令成功退出。不据 CPU 单次 update 宣称加速或实际学习。
+
+**边界：** 本轮仅完成 R52。目标 CUDA/BF16 的细源 gather-first 实际 GEMM 舍入、分块插值/融合梯度、显存和吞吐仍随正式容量训练实测；缺 CUDA、tensorboard、plyfile，真实工业学习、自主 EOS、日志/PLY、独立部署及 R11 既有待验保持开放。不增加独立工程或极端数值审计轮；不打包临时诊断文件。
+
+**下一轮：** R53 / EC-403 / v4.1.403，Structure Encoder 连续参考与层序。
+
 ## R51 / EC-401 · Stem、Transition、Encoder 与 GRC
 
 **生产变化：**
