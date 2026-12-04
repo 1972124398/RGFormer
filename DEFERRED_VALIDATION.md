@@ -42,6 +42,12 @@ Native FP32 weighted message products and reductions completed ordinary CPU valu
 
 Native FP32 affine and complementary fusion, feature-dtype grouped residual gates, independent learned group parameters, both feature input gradients, mixed/empty masks, checkpoint and disabled paths passed the focused CPU tests. One real CPU AdamW/Weight EMA update completed with baseline-matching loss and gradient norm. Public gate affine/fusion exceptional cancellation and tail/higher-AD recovery are retired, not pending validation. Geometry EMA's private composite backward remains scheduled for R47–R48. During the existing target Windows/CUDA BF16 and production-capacity runs, confirm ordinary group-gate and FP32 fusion dtype transitions, two-branch gradients and real padding behavior; no new extreme-gradient validation is requested. The full historical suite and a fresh strict-load comparison were not run. CUDA is unavailable; `plyfile` and `tensorboard` are absent, so existing target deployment/logging tasks remain open. Real learning, autonomous EOS and formal capacity remain unverified.
 
+## R50 / EC-400 · 原生 SDPA 与固定 K/V
+
+已完成：原生 SDPA 普通一阶梯度、多头完整 prefix、train/eval dropout、bool/additive mask、空 bank、空间 bias 开关、BF16、分块/固定双记忆投影及冻结输入梯度的 29 项相关 CPU 功能方法；真实 SQLite 双样本 AdamW/Weight EMA update（生成跳过）与 EC-399 一致。专项 forward AD/math backend 分派已退役，不再要求验证。
+
+目标统一待验：Windows/CUDA BF16 的实际 SDPA 后端、加性偏置/mask、空 bank、train dropout 与非重入 replay、固定 K/V 及正式容量下的峰值显存和吞吐。完整历史测试、独立旧权重 strict-load 对照本轮未执行；无参数结构改动。真实工业数据、学习、自主 EOS、日志/PLY 与独立部署仍沿用以下既有统一验收项目，不为本轮增加重复工程检查。
+
 ## R49 / EC-399 · 空间 Attention 几何与缓存
 
 本轮直接 FP32 方向/范数、单一有界静态距离缓存、真正同集合与跨集合 mask、live U 更新及梯度、真实 Encoder 多 reader、BF16 和 checkpoint 已通过 20 项相关 CPU 功能方法及真实 EC-399 双样本 AdamW/Weight EMA update（生成跳过）。镜像段、紧凑矩形、多级距离缓存、旧极端范数补偿已按计划退役，不列为待验。

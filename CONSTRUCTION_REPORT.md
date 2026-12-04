@@ -2,6 +2,23 @@
 
 本文件只保留当前基线及最近有效 EC 的摘要。EC-347 及此前的完整施工报告、历史检查输出和旧版记录均由 Git 历史追溯，不再持续累积到活动文档。
 
+## R50 / EC-400 · 原生 SDPA 与固定 K/V
+
+**生产变化：**
+
+- `rgformer/attention.py:_attention_sdpa` 统一空间 Attention 和单 token 历史 Attention 的原生 `F.scaled_dot_product_attention` 调用。移除 `forward_ad.unpack_dual` 与 `sdpa_kernel(MATH)` 的专项后端分派；保留 PyTorch 自动后端选择，正常一阶反向使用原生 autograd。调用方传入模块自身 training 状态与配置 dropout，统一在 eval 将 `dropout_p` 设为 0。历史 cache 本身已含完整合法前缀（含当前 token），显式 `is_causal=False` 不错误遮蔽后续合法 key。
+- `_spatial_sdpa_mask` 保留有效边 FP32 学习偏置到 Q/K/V dtype 的一次拥有独立存储的 head-major 转换；按真实边清除无效偏置，再屏蔽 unsafe key。全空 bank 仅首 dummy 可读且其 K/V、偏置为 0，所有该样本 query 输出与梯度隔离。关闭 spatial_bias 直接使用可广播 bool mask，不创建学习偏置。query chunk 一律读完整 K/V；显式传递当前块的距离缓存或 None，非重入 replay 保持原 partition 与 RNG。
+- `SpatialAttention.project_kv` 统一普通读取和固定 memory 投影入口：接收已有 live 预掩码 bank 或自行准备一次，独立 K/V Linear 后清零 padding；如需 checkpoint，只重放投影与输出 mask，不重放共享输入准备。非 grad/no-grad 或完全无可微输入/投影参数时不创建无意义 checkpoint。`MemoryRead.project` 直接委托，不再分别选择公开/私有投影并维护另一份 replay 判断。`Decoder.prepare_memory` 保持每层独立 Structure/Observation K/V，序列前向各投影一次、多步复用；各层权重、跨步梯度、连续参考、冻结输入梯度、双记忆次序及真实全空隔离不变。保留 R49 的有界静态距离缓存和同集合身份约束。
+- 不修改正式参数构造、默认容量、配置、DESIGN/DATA_SPEC、CLI 或权重 schema。专项 SDPA forward AD/math backend 测试退出活动套件；新增原生多头完整 prefix、bool/additive mask、真实 dropout、关闭空间 bias、空 bank 和分块/固定投影的普通前后向功能测试。原有真实多步监督、冻结/参数-only 投影和 checkpoint 测试仍有效，checkpoint 观察位置随投影入口迁移。
+
+**实际功能证据：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0。`TestSpatialAttention` 16 项、实际 Decoder math 与固定 K/V/多步监督相关 9 项、Encoder 布局/距离缓存/live U 4 项，共 29 项最终通过（0 失败、0 跳过）。首次新 BF16 分块用例以逐元素误差比较低精度梯度失败；进一步观察确认主要差异来自 K/V 的分块梯度归约，K bias 是所有有效 key 的共同 logit 平移，精确梯度为零，BF16 留下约 0.0013 的小残差。将 BF16 普通梯度判据改为相对张量范数，K bias 用 K weight 梯度尺度检验残差；FP32 仍做逐元素对照，保持 padding 梯度精确为零、独立 FP32 公式、有效最后 key 梯度及实际 replay 检查。未改变生产数学以迁就测试。完整历史套件与独立旧权重 strict-load 对照未运行；参数构造未改。
+
+**实际训练：** `python diagnose.py train --config configs/smoke.yaml --device cpu --ema-device cpu --updates 1 --skip-generation --output <独立临时目录>`，退出码 0、`status=completed`、版本 4.1.400。原五样本 SQLite fixture `rgformer_construction_fixture_v1`；2 draw、2 micro-batch、2 backward、1 次真实 AdamW 和 Weight EMA update（`ema_updated=true`）。`loss=0.4004482925`、`loss_plate=0.2877392992`、`loss_eos=1.1270900369`、`grad_norm=0.2804075181`，与 EC-399 一致。生成按命令跳过；不宣称学习或性能提升。外部 spreadsheet runtime 启动警告未影响相关测试和诊断成功退出。
+
+**边界：** 本轮仅完成 R50。特殊 SDPA forward AD 和强制 math 后端路径已按计划退役，不列为待验。目标 Windows/CUDA BF16 的原生 SDPA 实际后端、加性 mask、训练 dropout、全空与分块、固定 K/V replay 及正式容量资源，以及真实数据学习、自主 EOS、日志/PLY 和独立部署等既有事项集中统一验收。没有 CUDA，未运行完整历史测试或正式容量训练；不打包临时诊断输出、权重或私人路径。
+
+**下一轮：** R51 / EC-401 / v4.1.401，Stem、Transition、Encoder 与 GRC。
+
 ## R49 / EC-399 · 空间 Attention 几何与缓存
 
 **生产变化：**

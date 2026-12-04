@@ -1,12 +1,14 @@
 # RGFormer · 训练优先重构版
 
-**当前版本：** `v4.1.399 / EC-399`
+**当前版本：** `v4.1.400 / EC-400`
 
-**下一轮：** `R50 / EC-400 / v4.1.400`
+**下一轮：** `R51 / EC-401 / v4.1.401`
 
 **施工计划：** `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md`
 
 RGFormer 是面向归一化工业点云与配对矩形板件参考模型的训练、评价和独立推理工程。本包以 EC-350 为功能基线，接下来按 80 轮计划精简过度工程化实现，并以真实训练和可用性为目标。
+
+R50 将空间 Attention 与 Decoder 增量历史统一到一个原生 SDPA 调用，删除仅为特殊 forward AD 选择 math backend 的逐调用 dual 检查，统一 train/eval dropout_p（eval=0）与 is_causal=False。FP32 学习空间偏置在进入 SDPA 时转换为 Q/K/V dtype，保持拥有独立存储的 head-major mask、真实边偏置隔离、全空 bank dummy、无空间偏置的 bool key mask、无效 query 输出及梯度隔离。SpatialAttention.project_kv 统一常规及固定 bank 的预掩码、独立 K/V 投影与可选非重入 checkpoint；共享输入准备移至投影重放之外，MemoryRead 仅委托该入口。每序列每层两组 K/V 前向各投影一次，后续全部 step 复用；必要的反向 checkpoint 重算不是重新编码或新建 Memory。保留冻结权重的输入梯度、全 key query 分块、静态距离缓存、live U 与完整跨步图。29 项相关 CPU 功能方法最终通过，真实 SQLite 双样本 AdamW/Weight EMA update 与 EC-399 的 loss/grad_norm 一致。目标 Windows/CUDA BF16、正式容量及工业学习仍待统一验收。
 
 R49 将空间 Attention 恢复为直接分块 FP32 `[q−k, ||q−k||]`，静态同集合仅缓存原 query 分块的 FP32 距离，保留每锚点集合 1 MiB 距离张量预算和独立短尾准入；删除完整描述/距离多级选择、镜像反向距离、矩形后缀及区段拼接。静态流式描述直接写入最终四通道张量，可微坐标采用原生差值、mask、范数与拼接，不缓存或 detach live U。固定 key layout、原 K/V、各层独立偏置、全 key 读取、空 bank dummy/mask、query 分块及非重入 checkpoint 保持。20 项直接相关 CPU 功能方法最终通过，真实 SQLite 双样本 AdamW/Weight EMA update 与 EC-398 loss/grad_norm 一致。目标 Windows/CUDA BF16、正式容量及工业学习仍待统一验收。
 

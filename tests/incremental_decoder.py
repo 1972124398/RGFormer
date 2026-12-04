@@ -2491,7 +2491,7 @@ class TestIncrementalIntegration(unittest.TestCase):
 
     def test_fixed_memory_projection_checkpoint_formal_supervision(self):
         """The new frame changes saved activations, not fixed memory semantics."""
-        from rgformer import decoder as implementation
+        from rgformer import attention as implementation
         from rgformer.losses import sample_training_loss
         from torch.utils.checkpoint import checkpoint
 
@@ -2523,7 +2523,7 @@ class TestIncrementalIntegration(unittest.TestCase):
                     prepare = m.decoder.prepare_memory
 
                     def observe(fn, *args, **kwargs):
-                        if getattr(fn, "__name__", "") in ("project_kv", "_project_prepared_kv"):
+                        if getattr(fn, "__name__", "") in ("_project_prepared_kv",):
                             frames.append(fn)
                             self.assertEqual(len(args), 2)
                             self.assertIsInstance(args[0], torch.Tensor)
@@ -2636,7 +2636,7 @@ class TestIncrementalIntegration(unittest.TestCase):
                         self.assertTrue(torch.equal(x, y))
 
     def test_fixed_memory_projection_checkpoint_parameter_only_and_skip(self):
-        from rgformer import decoder as implementation
+        from rgformer import attention as implementation
         from torch.utils.checkpoint import checkpoint
 
         cfg = self.cfg["model"]["decoder"]
@@ -2676,7 +2676,7 @@ class TestIncrementalIntegration(unittest.TestCase):
                             results.append(((k.detach().clone(), v.detach().clone()),
                                             {name: p.grad.clone() if p.grad is not None
                                              else None for name, p in read.named_parameters()}))
-                    self.assertEqual(calls, ["project_kv"])
+                    self.assertEqual(calls, ["_project_prepared_kv"])
                     for a, b in zip(results[0][0], results[1][0]):
                         torch.testing.assert_close(a, b, rtol=0., atol=0.)
                     for name, a in results[0][1].items():

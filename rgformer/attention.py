@@ -11,7 +11,6 @@ from typing import NamedTuple
 import torch
 from torch import nn
 from torch.nn import functional as F
-from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.utils.checkpoint import checkpoint
 
 from ._activation_checkpoint import checkpoint_allowed
@@ -159,51 +158,24 @@ def _prepare_static_attention_pairs(layout: AttentionKeyLayout, key_mask, *,
     return _StaticAttentionPairs(positions, key_mask, query_chunk, tuple(chunks))
 
 
-def _attention_sdpa(q, k, v, *, attn_mask, dropout_p):
-    """Native SDPA with a differentiable backend for a real forward dual.
+def _attention_sdpa(q, k, v, *, attn_mask, dropout_p, training):
+    """Native full-key SDPA for spatial reads and the incremental history.
 
-    Fused SDPA kernels need not implement forward AD (CPU Flash in
-    PyTorch 2.10, for example). Select the public math backend only for
-    this invocation when a Q/K/V or additive mask carries a tangent.
-    In particular, neither requires_grad nor an active dual level by
-    itself is sufficient: a frozen/no_grad caller can still carry a
-    direction, and ordinary training must retain its native backend.
-
-    Let the same native call produce the primal and its tangent, with
-    the same dropout realization and mask. Do not replay a fused call,
-    detach an input, or change chunk boundaries. Math SDPA may use a
-    different reduction order and dropout RNG mapping than fused SDPA;
-    the non-dual path keeps the caller's original backend policy.
+    The history cache already contains only the legal prefix (including
+    the current token). An SDPA causal mask would hide keys for that
+    single-query read. SDPA itself does not consult the module's mode.
     """
-    ad = torch.autograd.forward_ad
-    inputs = (q, k, v, attn_mask)
-    if any(t is not None and ad.unpack_dual(t).tangent is not None
-           for t in inputs):
-        with sdpa_kernel(SDPBackend.MATH):
-            return F.scaled_dot_product_attention(
-                q, k, v, attn_mask=attn_mask, dropout_p=dropout_p,
-                is_causal=False)
     return F.scaled_dot_product_attention(
-        q, k, v, attn_mask=attn_mask, dropout_p=dropout_p,
-        is_causal=False)
+        q, k, v, attn_mask=attn_mask,
+        dropout_p=dropout_p if training else 0.0, is_causal=False)
 
 
 def _spatial_sdpa_mask(raw_bias, pair_valid, safe_keys, dtype):
-    """Build one owned, head-major additive mask from the final FP32 affine.
+    """Copy FP32 bias to the SDPA dtype/layout and isolate unreal edges.
 
-    The MLP has already isolated every hidden affine, but deliberately
-    leaves its final affine unmasked for this consumer. Allocate the final
-    contiguous [B,H,Q,K] tensor directly in the native Q/K/V dtype.
-    In particular, do not first mask a dense FP32 head-last result, then
-    cast another head-last tensor, then clone into the SDPA layout.
-
-    Even in FP32 or with one head, copy=True prevents modifying the Linear
-    output (or a view returned by a module hook). The cast/layout copy and
-    both masked_fill_ operations retain their ordinary autograd rules.
-    First exclude unreal edges, including the dummy key, from the learned
-    bias and its VJP; then impose -inf for every unsafe key. A dummy key
-    thus has exactly zero bias, never -inf, for an entirely empty bank.
-    Preserve unit key stride for the native SDPA backend.
+    Mask the learned bias even at the empty-bank dummy and inactive
+    queries, then exclude unsafe keys. A separate owned contiguous mask
+    avoids mutating the final affine and keeps unit key stride.
     """
     mask = raw_bias.permute(0, 3, 1, 2).to(
         dtype=dtype, memory_format=torch.contiguous_format, copy=True)
@@ -234,15 +206,27 @@ class SpatialAttention(nn.Module):
     def _heads(self, x):
         return x.reshape(x.shape[0], x.shape[1], self.heads, self.head_dim).transpose(1, 2)
 
-    def project_kv(self, key_features, key_mask):
-        # General attention and direct callers retain the self-contained API.
-        return self._project_prepared_kv(
-            prepare_attention_features(key_features, key_mask), key_mask)
+    def project_kv(self, key_features, key_mask, *, prepared_features=None,
+                   use_checkpoint=False):
+        """Project a bank once, optionally reusing its live masked input.
+
+        K/V are independent learned projections. For fixed reads, replay
+        only the projection frame, not shared input preparation or a new
+        memory bank. Frozen weights still permit feature gradients.
+        """
+        features = (prepare_attention_features(key_features, key_mask)
+                    if prepared_features is None else prepared_features)
+        if (checkpoint_allowed(use_checkpoint)
+                and (features.requires_grad or any(
+                    p.requires_grad for projection in (self.k, self.v)
+                    for p in projection.parameters()))):
+            return checkpoint(self._project_prepared_kv, features, key_mask,
+                              use_reentrant=False, preserve_rng_state=True)
+        return self._project_prepared_kv(features, key_mask)
 
     def _project_prepared_kv(self, features, key_mask):
-        """Project a live pre-masked bank with this attention's own K/V."""
-        # Keep native autocast and both independent learned projections.
-        # Mask their outputs too: Linear can have a nonzero bias at padding.
+        # Pre-masking isolates Linear weight gradients; post-masking
+        # removes its bias at padding, including the empty-bank dummy.
         return (self._heads(zero_invalid(self.k(features), key_mask)),
                 self._heads(zero_invalid(self.v(features), key_mask)))
 
@@ -263,7 +247,7 @@ class SpatialAttention(nn.Module):
                 attn_mask = _spatial_sdpa_mask(spatial, pair.valid, safe_keys, q.dtype)
         result = _attention_sdpa(
             q, k, v, attn_mask=attn_mask,
-            dropout_p=self.dropout if self.training else 0.0)
+            dropout_p=self.dropout, training=self.training)
         # Ignored queries must also be absent from the output Linear's
         # weight gradient, not just zeroed after its bias/dropout.
         result = result.transpose(1, 2).reshape(
@@ -337,9 +321,8 @@ class SpatialAttention(nn.Module):
             args = (q[:, :, start:end], k, v,
                     qpos[:, start:end] if qpos is not None else None, kpos,
                     active[:, start:end], key_mask, safe_keys)
-            if pairs is not None:
-                # Immutable cached distances are explicit checkpoint inputs.
-                args += (pairs.chunks[start // query_chunk],)
+            # A cached distance (or None) is an explicit replay input.
+            args += (pairs.chunks[start // query_chunk] if pairs is not None else None,)
             # All blocks use the same live K/V projections. The positional
             # bias and SDPA saved states are reconstructed only for the
             # block requested by backward, not for all query blocks.
@@ -364,10 +347,8 @@ class SpatialAttention(nn.Module):
         same_input = query_features is key_features and query_mask is key_mask
         if same_input and prepared_features is None:
             prepared_features = prepare_attention_features(key_features, key_mask)
-        if prepared_features is None:
-            kv = self.project_kv(key_features, key_mask)
-        else:
-            kv = self._project_prepared_kv(prepared_features, key_mask)
+        kv = self.project_kv(key_features, key_mask,
+                             prepared_features=prepared_features)
         # Independent learned Q/K/V, output masks, spatial bias, and native
         # autocast are unchanged. Never store this input on the module.
         return self.attend_projected(query_features, query_xyz, query_mask,

@@ -222,7 +222,7 @@ class HistoryAttention(nn.Module):
             v = torch.cat((old_v, v), dim=-2)
         bias = self.relation_mask(relations, x.shape[0], q.dtype)
         y = _attention_sdpa(q, k, v, attn_mask=bias,
-                dropout_p=self.dropout if self.training else 0.0)
+                            dropout_p=self.dropout, training=self.training)
         y = y.transpose(1, 2).reshape(x.shape[0], 1, self.heads * self.head_dim)
         return self.out(y), k, v
 
@@ -242,23 +242,11 @@ class MemoryRead(nn.Module):
                           if cross["spatial_bias"] else None)
 
     def project(self, bank, *, use_checkpoint=False, prepared_features=None):
-        # Fixed K/V are produced once in the sequence forward and shared
-        # by every decode step. In a multilayer Decoder the same live
-        # sanitized input is passed explicitly to each independent frame.
-        # Replay only learned projections and their output masks, not the
-        # common input mask. Direct callers keep the self-contained path.
-        attention = self.attention
-        if prepared_features is None:
-            project, features = attention.project_kv, bank.features
-        else:
-            project, features = attention._project_prepared_kv, prepared_features
-        if (checkpoint_allowed(use_checkpoint)
-                and (features.requires_grad or any(
-                    p.requires_grad for projection in (attention.k, attention.v)
-                    for p in projection.parameters()))):
-            return checkpoint(project, features, bank.mask,
-                              use_reentrant=False, preserve_rng_state=True)
-        return project(features, bank.mask)
+        # The sequence owner shares only the sanitized input. The
+        # layer/branch owns both projections and their live output K/V.
+        return self.attention.project_kv(
+            bank.features, bank.mask, prepared_features=prepared_features,
+            use_checkpoint=use_checkpoint)
 
     def forward(self, x, bank, kv, query_mask, query_chunk, key_layout=None):
         if key_layout is None:
