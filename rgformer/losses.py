@@ -23,7 +23,7 @@ from .measurement import phase
 from .numeric_contract import require_fp32_scalar
 from .geometry import (D4_PERMUTATIONS, MIDPLANE_CORNER_SIGNS, Plate, midplane_corners,
                        require_finite_predictions, stack_plates, take_plates,
-                       validate_eos_logit, spatial_norm_half_units, _scaled_norm_parts, _norm_vjp)
+                       validate_eos_logit, spatial_norm, _scaled_norm_parts)
 
 
 # Internal scratch-space budget (plate pairs, not a plate-count limit).
@@ -150,7 +150,7 @@ def _d4_indices(device: torch.device):
 
 
 def _rho_forward(distance: torch.Tensor, beta_t: torch.Tensor) -> torch.Tensor:
-    """Original stable FP32 radial SmoothL1 forward."""
+    """Stable native FP32 SmoothL1 for a nonnegative distance."""
     small = distance < beta_t
     x = torch.where(small, distance, 0.0)
     quadratic = x * (0.5 * (x / beta_t))
@@ -158,64 +158,16 @@ def _rho_forward(distance: torch.Tensor, beta_t: torch.Tensor) -> torch.Tensor:
     return torch.where(small, quadratic, linear)
 
 
-def _quadratic_vjp(x: torch.Tensor, beta: torch.Tensor,
-                   upstream: torch.Tensor) -> torch.Tensor:
-    """Evaluate upstream*x/beta, including very small nonzero slopes.
-
-    Normally form the bounded slope before multiplying by the incoming
-    gradient. If the slope itself is subnormal (or rounded to zero),
-    exponent arithmetic postpones that rounding until the final product.
-    The inactive fallback lanes use x=beta and upstream=0, so the extra
-    arithmetic has no contribution. No device-to-host branch is needed.
-    """
-    slope = x / beta
-    tiny = (x != 0) & (slope.abs() < torch.finfo(torch.float32).tiny)
-    xm, xe = torch.frexp(torch.where(tiny, x, beta))
-    gm, ge = torch.frexp(upstream.masked_fill(~tiny, 0))
-    bm, be = torch.frexp(beta)
-    mantissa = (xm * gm) / bm
-    exponent = xe + ge - be
-    # In a tiny-slope lane a finite FP32 upstream gives an exponent at
-    # most a few units above zero. Split off a normal power of two so
-    # ldexp does not round a subnormal *scale* before multiplying by the
-    # mantissa. Values below final FP32 representability may still be zero.
-    tail = exponent.clamp(-126, 0)
-    recovered = torch.ldexp(torch.ldexp(mantissa, exponent - tail), tail)
-    return torch.where(tiny, recovered, upstream * slope)
-
-
-class _RadialSmoothL1(torch.autograd.Function):
-    """Analytic radial derivative, not the VJP of forward factorization."""
-
-    @staticmethod
-    def forward(ctx, distance, beta_t):
-        ctx.save_for_backward(distance, beta_t)
-        return _rho_forward(distance, beta_t)
-
-    @staticmethod
-    def backward(ctx, grad_output):
-        distance, beta_t = ctx.saved_tensors
-        with fp32(distance):
-            small = distance < beta_t
-            x = distance.masked_fill(~small, 0)
-            upstream = grad_output.masked_fill(~small, 0)
-            quadratic = _quadratic_vjp(x, beta_t, upstream)
-            return torch.where(small, quadratic, grad_output), None
-
-
 def _rho(distance: torch.Tensor, beta: float) -> torch.Tensor:
-    """Radial SmoothL1 for nonnegative FP32 distances.
+    """Ordinary FP32 SmoothL1 of a nonnegative radial distance.
 
-    Keep the stable forward x*(x/beta)/2, with the inactive quadratic
-    branch masked before division. Its factorized floating-point VJP is
-    not reliable for extreme inputs: half-products may round away a
-    representable derivative. The analytic derivative is x/beta below
-    beta and 1 otherwise, including the continuous slope at beta.
+    Mask the quadratic branch before evaluating it, and form the bounded
+    ratio first. The same native operations serve matrix construction and
+    the selected live corners; no radial-specific backward is needed.
     """
-    beta_t = distance.new_tensor(beta)
-    if torch.is_grad_enabled() and distance.requires_grad:
-        return _RadialSmoothL1.apply(distance, beta_t)
-    return _rho_forward(distance, beta_t)
+    with fp32(distance):
+        distance = distance.float()
+        return _rho_forward(distance, distance.new_tensor(beta))
 
 
 def _restore_fp32_units(mantissa, exponent):
@@ -421,135 +373,14 @@ def _mean_nonnegative(values: torch.Tensor, dim: int) -> torch.Tensor:
 
 
 
-def _corner_mean_in_original_units(values, half_units):
-    """Four radial terms per D4 candidate; restore units only after mean."""
-    # In a wide candidate, every term is in common half units. A finite
-    # norm of a three-component FP32 vector is at most sqrt(3)*FP32_MAX;
-    # hence each half term is representable. Ordinary candidates keep
-    # their original units and the same mathematical mean. The final mean
-    # can still legitimately overflow and is not clipped.
-    wide = half_units.any(dim=-1, keepdim=True)
-    common_values = torch.where(wide & ~half_units, values * 0.5, values)
-    # Unit selection and the scale are permutation invariant; pair
-    # opposite corners after converting to common units. The analytic
-    # _MixedUnitCornerMean VJP below is still g/4 or g/2 per input.
-    mean = _scaled_nonnegative_mean(common_values, -1, opposite_pairs=True)
-    return torch.where(wide.squeeze(-1), mean * 2., mean)
-
-
-class _MixedUnitCornerMean(torch.autograd.Function):
-    """The mathematical mean VJP, not a derivative of the unit changes."""
-
-    @staticmethod
-    def forward(ctx, values, half_units):
-        ctx.save_for_backward(half_units)
-        return _corner_mean_in_original_units(values, half_units)
-
-    @staticmethod
-    def backward(ctx, grad_output):
-        half_units, = ctx.saved_tensors
-        with fp32(grad_output):
-            g = grad_output.unsqueeze(-1)
-            # Avoid multiplying g by 2 before dividing by the four
-            # corners: that can overflow for an otherwise finite VJP.
-            # The half-unit norm's VJP restores the remaining factor 1/2.
-            return torch.where(half_units, g * 0.5, g * 0.25), None
-
-
-# In this band the rounded norm can have very few significant bits.
-# Above the beta cutoff, every quadratic value in the band rounds to
-# zero even before the corner mean; the detached matrix need not perform
-# additional work. The live VJP can still be representable.
+# Detached tiny D4/stage-value recovery remains until its scheduled
+# migration. It does not supply the derivative of a radial term.
 _TINY_CORNER_UNIT = 2.0 ** -126
-_TINY_CORNER_BAND = 2.0 ** -125
-_TINY_CORNER_FORWARD_BETA = 2.0 ** -100
 
 
-def _tiny_corner_mask(delta, distance, half_units):
-    return ((distance < _TINY_CORNER_BAND) & ~half_units
-            & (delta != 0).any(dim=-1))
-
-
-def _tiny_corner_work(delta, active, beta):
-    """Normal working units for finite nonzero near-subnormal vectors."""
-    x = delta.masked_fill(~active[..., None], 0.0)
-    work = x / _TINY_CORNER_UNIT
-    # On active rows each coordinate has magnitude < 2 and every
-    # nonzero stored coordinate is at least 2**-23 in these units.
-    # A large beta is necessarily on the quadratic branch; capping the
-    # comparison value above the entire band avoids overflowing beta/u.
-    beta_units = min(float(np.float32(beta)) / _TINY_CORNER_UNIT, 4.0)
-    return x, work, beta_units
-
-
-def _tiny_corner_forward(delta, active, beta):
-    """Evaluate rho of the unrounded length in common binary units.
-
-    In the quadratic region use sum(x_i**2)/(2*beta), not a rounded
-    physical norm followed by a square. In the linear region subtract
-    half beta in work units before restoring the physical result.
-    """
-    _, work, beta_units = _tiny_corner_work(delta, active, beta)
-    squares = work.square().sum(dim=-1)
-    length = squares.sqrt()
-    bm, be = math.frexp(float(np.float32(beta)))
-    quadratic = _restore_fp32_units(
-        squares / (2.0 * bm),
-        torch.full_like(squares, -252 - be, dtype=torch.int32))
-    linear = (length - 0.5 * beta_units) * _TINY_CORNER_UNIT
-    return torch.where(length < beta_units, quadratic, linear)
-
-
-def _tiny_corner_vjp(delta, active, beta, upstream):
-    """Physical radial VJP without a rounded subnormal norm or slope."""
-    x, work, beta_units = _tiny_corner_work(delta, active, beta)
-    length = torch.linalg.vector_norm(work, dim=-1, keepdim=True)
-    small = length < beta_units
-    g = upstream.masked_fill(~active[..., None], 0.0)
-    beta_t = x.new_tensor(beta)
-    # d rho(||x||)/dx = x/beta in the quadratic region, including
-    # the origin. No norm or unit direction is needed for that branch.
-    quad = _quadratic_vjp(x.masked_fill(~small, 0.0), beta_t,
-                          g.expand_as(x).masked_fill(~small, 0.0))
-    direction = work / length.masked_fill(length == 0, 1.0)
-    return torch.where(small, quad, g * direction)
-
-
-class _TinyCornerRadial(torch.autograd.Function):
-    """Replace only selected values and VJPs; preserve ordinary live graph."""
-
-    @staticmethod
-    def forward(ctx, delta, radial, active, beta):
-        ctx.save_for_backward(delta, active)
-        ctx.beta = beta
-        if beta > _TINY_CORNER_FORWARD_BETA:
-            return radial
-        return torch.where(active, _tiny_corner_forward(delta, active, beta), radial)
-
-    @staticmethod
-    def backward(ctx, grad_output):
-        delta, active = ctx.saved_tensors
-        with fp32(delta):
-            grad = _tiny_corner_vjp(delta, active, ctx.beta, grad_output[..., None])
-            return grad, grad_output.masked_fill(active, 0.0), None, None
-
-
-def _radial_corner_terms(delta, beta):
-    """The same FP32 radial cost and numerical units for every corner."""
-    distance, half_units = spatial_norm_half_units(delta)
-    # A finite norm that overflowed FP32 necessarily lies in the linear
-    # segment (beta itself is representable). In half units the radial
-    # cost is distance/2 - beta/4, including the actual beta correction.
-    radial = torch.where(half_units, distance - 0.25 * beta, _rho(distance, beta))
-    live = torch.is_grad_enabled() and delta.requires_grad
-    if live or beta <= _TINY_CORNER_FORWARD_BETA:
-        with torch.no_grad():
-            active = _tiny_corner_mask(delta, distance, half_units)
-        if live:
-            radial = _TinyCornerRadial.apply(delta, radial, active, beta)
-        else:
-            radial = torch.where(active, _tiny_corner_forward(delta, active, beta), radial)
-    return radial, half_units
+def _radial_corner_terms(delta: torch.Tensor, beta: float) -> torch.Tensor:
+    """Radial, not componentwise, SmoothL1 with the native zero-safe norm."""
+    return _rho(spatial_norm(delta), beta)
 
 
 def _gather_d4_corners(delta, selection, corner_indices, permutations):
@@ -732,25 +563,15 @@ class _TermStageUnits(NamedTuple):
     value: torch.Tensor
 
 
-class _SelectedCornerVJP(NamedTuple):
-    """The original live D4 selection, only for the joint stage VJP."""
-    delta: torch.Tensor
-    beta: float
-    scaled: torch.Tensor | None = None
-    wide: torch.Tensor | None = None
-
-
 class _PlateStageUnits(NamedTuple):
     corner: _TermStageUnits | None
     thickness: _TermStageUnits | None
-    corner_vjp: _SelectedCornerVJP | None = None
     total_candidate: bool = False
 
 
 class _CornerCost(NamedTuple):
     value: torch.Tensor
     stage_units: _TermStageUnits | None
-    stage_vjp: _SelectedCornerVJP | None = None
     joint_total: torch.Tensor | None = None
     selection: torch.Tensor | None = None
 
@@ -803,59 +624,42 @@ def _selected_thickness_stage_units(distance, physical, beta, h0, weight):
 
 
 def _d4_corner_result(delta, beta, corner_indices, permutations, *,
-                      collect_stage_units=False, collect_stage_vjp=False,
-                      joint_thickness=None, collect_direction=False):
-    """Select the exact D4 minimum; differentiate only its four corners.
+                      collect_stage_units=False, joint_thickness=None,
+                      collect_direction=False):
+    """Select one D4 minimum without a graph, then recompute four live radii.
 
-    The discrete permutation has no derivative (DESIGN §5.3). Keep the
-    complete 4x4 selection, original opposite-pair reduction, range units
-    and first-minimum tie rule, but do not retain radial/norm autograd
-    state for the twelve unselected corner pairs. This applies only to
-    matched differentiable recompute; detached matrix construction still
-    executes exactly the original numerical work.
+    The ordinary radial kernel is identical in both passes. Detached
+    D4/stage value corrections are transitional until the following rounds;
+    none supplies an analytic radial or stage-corner VJP.
     """
     with torch.no_grad():
-        radial, half_units = _radial_corner_terms(delta, beta)
+        radial = _radial_corner_terms(delta, beta)
         selected = radial[..., corner_indices, permutations]
-        units = half_units[..., corner_indices, permutations]
-        means = _corner_mean_in_original_units(selected, units)
+        means = _scaled_nonnegative_mean(selected, -1, opposite_pairs=True)
         means, joint_values = _repair_tiny_d4_means(
             delta, means, beta, corner_indices, permutations, joint_thickness)
         best = _select_d4_mean(means, joint_values, joint_thickness)
-        del joint_values
+        del radial, selected, means, joint_values
+
     selection = best.indices if collect_direction else None
     live_required = torch.is_grad_enabled() and delta.requires_grad
     if not live_required and not collect_stage_units:
-        return _CornerCost(best.values, None, joint_total=best.joint_total, selection=selection)
-    del radial, half_units, selected, units, means
+        return _CornerCost(best.values, None, best.joint_total, selection)
 
-    # The permutation belongs to the original live relative-corner
-    # difference, including its cancellation correction. Advanced indexing
-    # saves indices rather than a second copy of the full delta for its VJP.
-    # Reshape just the leading pair axes, so the helper also works on a
-    # broadcast matrix of pairs if called differentiably.
+    # Only the discrete index is detached. Gather from the original live
+    # relative-corner differences, including any preceding geometry graph.
     chosen = _gather_d4_corners(delta, best.indices, corner_indices, permutations)
     stage_units = (_selected_corner_stage_units(chosen, best.values, beta)
                    if collect_stage_units else None)
     if not live_required:
-        return _CornerCost(best.values, stage_units, joint_total=best.joint_total, selection=selection)
-    if collect_stage_vjp:
-        # Keep the actual selected geometry edge, not a rounded per-pair
-        # gradient. The complete weighted sample reduction attaches it.
-        return _CornerCost(best.values, stage_units,
-                           _SelectedCornerVJP(chosen, beta), best.joint_total, selection)
+        return _CornerCost(best.values, stage_units, best.joint_total, selection)
 
-    # Use the original norm, SmoothL1, mixed-unit mean and analytic VJPs.
-    # All chosen values are read from live delta; selection alone is
-    # detached. No derivative of the permutation, no detach of geometry,
-    # no approximation to the global assignment or to the corner loss.
-    radial, half_units = _radial_corner_terms(chosen, beta)
-    live = _MixedUnitCornerMean.apply(radial, half_units)
-    # Selection and matched recompute share the corrected value. The
-    # numerical mean repair changes no derivative of the live four-corner
-    # objective, and saves no extra tensor for backward.
-    return _CornerCost(_RecoveredForwardValue.apply(live, best.values), stage_units,
-                           joint_total=best.joint_total, selection=selection)
+    live = _scaled_nonnegative_mean(
+        _radial_corner_terms(chosen, beta), -1, opposite_pairs=True)
+    # Retain the existing detached D4 value repair until R18. Its
+    # passthrough edge supplies no numerical gradient recovery.
+    return _CornerCost(_RecoveredForwardValue.apply(live, best.values),
+                       stage_units, best.joint_total, selection)
 
 
 def _d4_corner_cost(delta, beta, corner_indices, permutations):
@@ -1061,188 +865,6 @@ def _recover_corner_products(delta, pred_centers, ref_centers,
     return result
 
 
-def _corner_range_risk(*fields):
-    """One per-set decision, not a synchronization for every pair tile.
-
-    A corner difference combines four FP32 operands. Below this conservative
-    bound none of the ordinary component sums/subtractions can overflow.
-    Nonfinite inputs are still handled by the existing loss failure path.
-    """
-    limit = torch.finfo(torch.float32).max * 0.125
-    with torch.no_grad():
-        values = torch.cat(tuple(field.reshape(-1) for field in fields))
-        return bool((values.abs() > limit).any().item())
-
-
-def _extended_corner_vectors(delta, pred_centers, ref_centers, pred_offsets, ref_offsets):
-    """Use eighth units only for vectors with an overflowing component.
-
-    Four finite FP32 components, divided by eight before subtraction and
-    addition, have total magnitude at most FP32_MAX/2 along each axis.
-    Their 3D norm also fits in these units. Reuse the existing compensated
-    relative-corner formula, not rounded absolute world corners.
-
-    A truly nonfinite input is not a candidate for recovery. Keep original
-    finite components when possible, including their compensated rounding.
-    The scaled vector stays live for higher derivatives in the wide VJP.
-    """
-    with torch.no_grad():
-        finite_pair = (torch.isfinite(pred_centers).all(dim=-1)
-                       & torch.isfinite(ref_centers).all(dim=-1)
-                       & torch.isfinite(pred_offsets).all(dim=(-2, -1))
-                       & torch.isfinite(ref_offsets).all(dim=(-2, -1)))
-        finite_components = torch.isfinite(delta)
-        wide = (~finite_components.all(dim=-1)) & finite_pair[..., None, None]
-    scaled = _corner_delta(pred_centers * 0.125, ref_centers * 0.125,
-                           pred_offsets * 0.125, ref_offsets * 0.125)
-    scaled = torch.where(finite_components, delta * 0.125, scaled)
-    # The branch is used only on exceptional corners. Mask other values
-    # before norm operations, rather than trying to hide NaN after a norm.
-    return scaled.masked_fill(~wide[..., None], 0.0), wide
-
-
-def _extended_corner_radials(delta, scaled, wide, beta):
-    """Ordinary, half-unit, and exceptional eighth-unit radial costs.
-
-    Existing finite vectors retain the exact original radial path. For an
-    overflowing component, the recovered vector may in fact have a finite
-    physical length after cancellation. In that case use the original
-    beta and radial formula before converting its cost to eighth units.
-    Otherwise the physical length exceeds every representable beta and
-    its cost is linear: (distance - beta/2)/8.
-    """
-    ordinary, half = _radial_corner_terms(
-        delta.masked_fill(wide[..., None], 0.0), beta)
-    scale, _, length = _scaled_norm_parts(scaled)
-    distance = (scale * length).squeeze(-1)
-    physical = distance * 8.0
-    beta_t = physical.new_tensor(beta)
-    eighth = torch.where(torch.isfinite(physical),
-                         _rho_forward(physical, beta_t) * 0.125,
-                         distance - beta_t * 0.0625)
-    return ordinary, half, eighth
-
-
-def _extended_corner_mean(ordinary, half, eighth, wide):
-    """Restore physical units only after each D4 candidate's four-term mean."""
-    regular = _corner_mean_in_original_units(ordinary, half)
-    common = torch.where(wide, eighth,
-                         torch.where(half, ordinary * 0.25, ordinary * 0.125))
-    extended = _scaled_nonnegative_mean(common, -1, opposite_pairs=True) * 8.0
-    return torch.where(wide.any(dim=-1), extended, regular)
-
-
-class _ExtendedSelectedCornerMean(torch.autograd.Function):
-    """Physical VJP of a selected four-corner mean with extended range.
-
-    The unscaled delta can have nonfinite values from its FP32 additions,
-    but its additive VJP to the input centers and offsets is still exact.
-    Return the physical corner gradient to that graph, not to an artificial
-    eight-times-upstream / one-eighth-input chain (which could itself
-    overflow). The live scaled vector supplies direction and higher-order
-    dependence, never a second first-order gradient to the same geometry.
-    """
-
-    @staticmethod
-    def forward(ctx, delta, scaled, wide, beta):
-        ctx.save_for_backward(delta, scaled, wide)
-        ctx.beta = beta
-        ordinary, half, eighth = _extended_corner_radials(delta, scaled, wide, beta)
-        return _extended_corner_mean(ordinary, half, eighth, wide)
-
-    @staticmethod
-    def backward(ctx, grad_output):
-        delta, scaled, wide = ctx.saved_tensors
-        with fp32(delta):
-            vector = torch.where(wide[..., None], scaled, delta)
-            scale, direction_units, length = _scaled_norm_parts(vector)
-            distance = scale * length
-            physical = torch.where(wide[..., None], distance * 8.0, distance)
-            beta_t = distance.new_tensor(ctx.beta)
-            small = physical < beta_t
-            upstream = grad_output[..., None, None] * 0.25
-            quadratic = _quadratic_vjp(
-                physical.masked_fill(~small, 0.0), beta_t,
-                upstream.expand_as(physical).masked_fill(~small, 0.0))
-            radial_grad = torch.where(small, quadratic, upstream)
-            grad = _norm_vjp(vector, scale, direction_units, length, radial_grad)
-            with torch.no_grad():
-                active = _tiny_corner_mask(delta, physical.squeeze(-1), wide)
-            tiny_grad = _tiny_corner_vjp(delta, active, ctx.beta, upstream)
-            grad = torch.where(active[..., None], tiny_grad, grad)
-            return grad, None, None, None
-
-
-def _extended_d4_corner_result(delta, scaled, wide, beta, corner_indices, permutations,
-                               *, collect_stage_units=False, collect_stage_vjp=False,
-                               joint_thickness=None, collect_direction=False):
-    """Same D4 selection, including the first-minimum rule, in physical units."""
-    with torch.no_grad():
-        ordinary, half, eighth = _extended_corner_radials(delta, scaled, wide, beta)
-        means = _extended_corner_mean(
-            ordinary[..., corner_indices, permutations],
-            half[..., corner_indices, permutations],
-            eighth[..., corner_indices, permutations],
-            wide[..., corner_indices, permutations])
-        means, joint_values = _repair_tiny_d4_means(
-            delta, means, beta, corner_indices, permutations, joint_thickness)
-        best = _select_d4_mean(means, joint_values, joint_thickness)
-        del joint_values
-    selection = best.indices if collect_direction else None
-    live_required = torch.is_grad_enabled() and delta.requires_grad
-    if not live_required and not collect_stage_units:
-        return _CornerCost(best.values, None, joint_total=best.joint_total, selection=selection)
-    del ordinary, half, eighth, means
-    chosen = _gather_d4_corners(delta, best.indices, corner_indices, permutations)
-    stage_units = (_selected_corner_stage_units(chosen, best.values, beta)
-                   if collect_stage_units else None)
-    if not live_required:
-        return _CornerCost(best.values, stage_units, joint_total=best.joint_total, selection=selection)
-    chosen_scaled = _gather_d4_corners(scaled, best.indices, corner_indices, permutations)
-    # Use exactly the same selected indices for the unit indicator.
-    chosen_wide = _gather_d4_corners(
-        wide[..., None].expand(*wide.shape, 3), best.indices,
-        corner_indices, permutations)[..., 0]
-    if collect_stage_vjp:
-        return _CornerCost(best.values, stage_units,
-                           _SelectedCornerVJP(chosen, beta, chosen_scaled, chosen_wide),
-                           best.joint_total, selection)
-
-    # A wide input may select four ordinary corners (e.g. identical very
-    # large rectangles). Keep their original graph, not an inactive wide
-    # VJP at a zero vector. Compact the exceptional selected rows only in
-    # this rare range path; ordinary training never constructs these indices.
-    use_extended = chosen_wide.any(dim=-1).reshape(-1)
-    extended_rows = use_extended.nonzero(as_tuple=True)[0]
-    if extended_rows.numel() == 0:
-        radial, half = _radial_corner_terms(chosen, beta)
-        live = _MixedUnitCornerMean.apply(radial, half)
-        return _CornerCost(_RecoveredForwardValue.apply(live, best.values), stage_units,
-                           joint_total=best.joint_total, selection=selection)
-    if extended_rows.numel() == use_extended.numel():
-        live = _ExtendedSelectedCornerMean.apply(chosen, chosen_scaled, chosen_wide, beta)
-        return _CornerCost(_RecoveredForwardValue.apply(live, best.values), stage_units,
-                           joint_total=best.joint_total, selection=selection)
-
-    normal_rows = (~use_extended).nonzero(as_tuple=True)[0]
-    flat = chosen.reshape(-1, 4, 3)
-    radial, half = _radial_corner_terms(flat[normal_rows], beta)
-    regular = _MixedUnitCornerMean.apply(radial, half)
-    extended = _ExtendedSelectedCornerMean.apply(
-        flat[extended_rows], chosen_scaled.reshape(-1, 4, 3)[extended_rows],
-        chosen_wide.reshape(-1, 4)[extended_rows], beta)
-    result = chosen.new_zeros(use_extended.shape)
-    live = (result.index_copy(0, normal_rows, regular)
-            .index_copy(0, extended_rows, extended).reshape(best.values.shape))
-    return _CornerCost(_RecoveredForwardValue.apply(live, best.values), stage_units,
-                           joint_total=best.joint_total, selection=selection)
-
-
-def _extended_d4_corner_cost(delta, scaled, wide, beta, corner_indices, permutations):
-    return _extended_d4_corner_result(
-        delta, scaled, wide, beta, corner_indices, permutations).value
-
-
 def _selected_corner_tangent(unpacked, selection, permutations):
     """Combine four stored center/relative-corner directions once.
 
@@ -1283,9 +905,7 @@ def _pair_terms(pred_centers: torch.Tensor, ref_centers: torch.Tensor,
                 pred_products: _CornerProducts, ref_products: _CornerProducts,
                 corner_indices: torch.Tensor, permutations: torch.Tensor,
                 beta: float, h0: float, thickness_weight: float,
-                protect_wide: bool = False,
-                collect_stage_units: bool = False,
-                collect_stage_vjp: bool = False) -> tuple[PlateCostTerms, _PlateStageUnits | None]:
+                collect_stage_units: bool = False) -> tuple[PlateCostTerms, _PlateStageUnits | None]:
     """Broadcast over paired dimensions; last corner dimensions are [4,3].
 
     Form D[k,l] only once, never an eight-permutation distance tensor.
@@ -1322,37 +942,22 @@ def _pair_terms(pred_centers: torch.Tensor, ref_centers: torch.Tensor,
     joint_thickness = (_JointThicknessInputs(abs_h.detach(), weighted_h.detach(),
                                                h0, thickness_weight)
                        if thickness_weight != 0.0 else None)
-    # [...,4,4] radial SmoothL1, NOT componentwise. A finite corner
-    # norm may exceed FP32 although the selected four-corner mean fits.
-    if protect_wide:
-        scaled, wide = _extended_corner_vectors(
-            delta, pred_centers, ref_centers, pred_offsets, ref_offsets)
-        corner = _extended_d4_corner_result(
-            delta, scaled, wide, beta, corner_indices, permutations,
-            collect_stage_units=collect_stage_units, collect_stage_vjp=collect_stage_vjp,
-            joint_thickness=joint_thickness, collect_direction=has_corner_direction)
-    else:
-        corner = _d4_corner_result(delta, beta, corner_indices, permutations,
-                                   collect_stage_units=collect_stage_units,
-                                   collect_stage_vjp=collect_stage_vjp,
-                                   joint_thickness=joint_thickness,
-                                   collect_direction=has_corner_direction)
+    # The same ordinary radial kernel computes all 16 detached costs
+    # and the four selected live costs. The specialized range/VJP paths
+    # no longer participate in matching or matched reverse-mode training.
+    corner = _d4_corner_result(
+        delta, beta, corner_indices, permutations,
+        collect_stage_units=collect_stage_units, joint_thickness=joint_thickness,
+        collect_direction=has_corner_direction)
     value = corner.value
     if has_corner_direction:
-        # Use the identical indices selected by the complete original
-        # primal kernel, including tiny joint-cost recovery and wide units.
+        # Explicit legacy forward-mode callers remain transitional until
+        # the later matched/stage direction migrations. Ordinary reverse
+        # mode uses the native norm and radial operations above.
         chosen = _gather_d4_corners(
             delta, corner.selection, corner_indices, permutations)
-        chosen_wide = None
-        if protect_wide:
-            chosen_scaled = _gather_d4_corners(
-                scaled, corner.selection, corner_indices, permutations)
-            chosen_wide = _gather_d4_corners(
-                wide[..., None].expand(*wide.shape, 3), corner.selection,
-                corner_indices, permutations)[..., 0]
-            chosen = torch.where(chosen_wide[..., None], chosen_scaled, chosen)
         tangent = _selected_corner_tangent(unpacked, corner.selection, permutations)
-        direction = _SelectedCornerDirection(chosen, tangent, beta, chosen_wide)
+        direction = _SelectedCornerDirection(chosen, tangent, beta)
         value = ad.make_dual(value, _corner_direction_action(direction))
     terms = PlateCostTerms(value, weighted_h, abs_h,
                            _recovered_total=corner.joint_total)
@@ -1365,8 +970,6 @@ def _pair_terms(pred_centers: torch.Tensor, ref_centers: torch.Tensor,
             # sample reducers continue to use their own unrounded banks.
             terms._joint_pair_parameters = (beta, h0, thickness_weight)
     if not collect_stage_units:
-        if corner.stage_vjp is not None:
-            return terms, _PlateStageUnits(None, None, corner.stage_vjp)
         return terms, None
     # Only after the existing CPU matching prefilter, never in a matrix
     # tile. The two terms have independent eligibility: one can be tiny
@@ -1374,10 +977,9 @@ def _pair_terms(pred_centers: torch.Tensor, ref_centers: torch.Tensor,
     thickness_units = (_selected_thickness_stage_units(
         abs_h.detach(), weighted_h.detach(), beta, h0, thickness_weight)
         if thickness_weight != 0.0 else None)
-    # Both D4 paths always collect the selected corner workspace when
-    # requested, even when the selected corner is ineligible.
+    # The detached forward-only stage workspace is retained until R22.
     assert corner.stage_units is not None
-    return terms, _PlateStageUnits(corner.stage_units, thickness_units, corner.stage_vjp)
+    return terms, _PlateStageUnits(corner.stage_units, thickness_units)
 
 
 @torch.no_grad()
@@ -1416,7 +1018,6 @@ def _plate_cost_matrix(pred: Plate, target: Plate, beta: float, h0: float,
         b = midplane_corners(target, relative=True)
         pred_h, ref_h = pred.thickness[:, 0], target.thickness[:, 0]
         corner_indices, permutations = _d4_indices(a.device)
-        protect_wide = _corner_range_risk(pred.center, target.center, a, b)
         pred_products = _prepare_corner_products(pred)
         ref_products = _prepare_corner_products(target)
         costs = (np.empty((n, m), dtype=np.float64, order="C") if host_assignment
@@ -1432,8 +1033,7 @@ def _plate_cost_matrix(pred: Plate, target: Plate, beta: float, h0: float,
                     pred_products=pred_products.select((si, None)),
                     ref_products=ref_products.select((None, sj)),
                     corner_indices=corner_indices, permutations=permutations,
-                    beta=beta, h0=h0, thickness_weight=thickness_weight,
-                    protect_wide=protect_wide)
+                    beta=beta, h0=h0, thickness_weight=thickness_weight)
                 tile = terms.total
                 if host_assignment:
                     # Blocking transfer makes CPU reads safe and does not
@@ -1456,8 +1056,7 @@ def _require_finite_assignment_costs(costs: np.ndarray) -> None:
 
 
 def _matched_plate_terms(pred: Plate, target: Plate, beta: float, h0: float,
-                         thickness_weight: float, *, collect_stage_units=False,
-                         collect_stage_vjp=False):
+                         thickness_weight: float, *, collect_stage_units=False):
     """Elementwise costs for already validated pairs and cost scalars."""
     with fp32(pred.center):
         corner_indices, permutations = _d4_indices(pred.center.device)
@@ -1470,8 +1069,7 @@ def _matched_plate_terms(pred: Plate, target: Plate, beta: float, h0: float,
             ref_products=_prepare_corner_products(target),
             corner_indices=corner_indices, permutations=permutations,
             beta=beta, h0=h0, thickness_weight=thickness_weight,
-            protect_wide=_corner_range_risk(pred.center, target.center, a, b),
-            collect_stage_units=collect_stage_units, collect_stage_vjp=collect_stage_vjp)
+            collect_stage_units=collect_stage_units)
 
 
 def matched_plate_terms(pred: Plate, target: Plate, beta: float, h0: float,
@@ -1502,12 +1100,6 @@ def _match_plate_set(pred: Plate, target: Plate, beta: float, h0: float,
     if collect_total_units and corner_stage_weight is None:
         raise ValueError("total loss workspace requires the stage Plate weight")
     total_candidate = False
-    # Only the formal weighted training objective supplies this weight.
-    # The public per-pair API keeps its original independent live graph.
-    collect_stage_vjp = (
-        corner_stage_weight is not None and torch.is_grad_enabled()
-        and 0.0 < float(np.float32(corner_stage_weight)) / (4 * n)
-                  < torch.finfo(torch.float32).tiny)
     host_assignment = n * n >= _HOST_ASSIGNMENT_MIN_PAIRS
     with torch.no_grad():
         with phase("match.cost_matrix"):
@@ -1548,8 +1140,7 @@ def _match_plate_set(pred: Plate, target: Plate, beta: float, h0: float,
     with phase("match.matched_recompute"):
         terms, stage_units = _matched_plate_terms(
             take_plates(pred, row_idx), take_plates(target, col_idx),
-            beta, h0, thickness_weight, collect_stage_units=collect_stage_units,
-            collect_stage_vjp=collect_stage_vjp)
+            beta, h0, thickness_weight, collect_stage_units=collect_stage_units)
     if total_candidate:
         # The scalar total may need recovery even when no tiny geometric
         # workspace or joint VJP was requested by the matched recompute.
@@ -1656,85 +1247,6 @@ def _reduce_plate_values(values: torch.Tensor, weight: float, *,
         value = _RecoveredForwardValue.apply(live, value)
     return _LossReduction(ordinary.detach(), value, units)
 
-
-
-class _StageCornerVJP(torch.autograd.Function):
-    """Selected physical corner derivative with an unrounded stage coefficient.
-
-    For a selected corner difference d, the derivative of radial SmoothL1
-    is d / max(beta, ||d||), including zero at the origin. The complete
-    sample coefficient is upstream * lambda_p / (4*N). Keep its factors
-    together with the numerator and denominator in binary units until the
-    individual physical corner-difference gradient is stored as FP32.
-    This does not change D4, matching, forward values or geometry's live
-    Jacobian. Subsequent geometry and network gradient sums remain FP32.
-    """
-
-    @staticmethod
-    def forward(ctx, value, delta, scaled, wide, beta, stage_weight):
-        ctx.save_for_backward(delta, scaled, wide)
-        ctx.beta = float(np.float32(beta))
-        ctx.stage_weight = float(np.float32(stage_weight))
-        ctx.count = delta.shape[0]
-        return value
-
-    @staticmethod
-    def backward(ctx, grad_output):
-        delta, scaled, wide = ctx.saved_tensors
-        with fp32(delta):
-            # Reuse exactly the same selected eighth-unit vector for
-            # overflowing components as the original extended D4 VJP.
-            # Its units affect the slope, not the physical gradient edge.
-            if wide is None:
-                vector = delta
-                shift = 0
-            else:
-                vector = torch.where(wide[..., None], scaled, delta)
-                shift = wide[..., None].to(torch.int32) * 3
-            scale, units, length = _scaled_norm_parts(vector)
-            finite = (torch.isfinite(scale) & torch.isfinite(length)
-                      & torch.isfinite(grad_output))
-
-            # Work with a normalized representation of the physical norm.
-            # A norm may exceed FP32 or lie in its subnormal range. Never
-            # round it to a physical value before comparing with beta.
-            sm, se = torch.frexp(scale.masked_fill(~finite, 1.))
-            lm, le = torch.frexp(sm * length.masked_fill(~finite, 0.))
-            norm_e = se + le + shift
-            bm, be = math.frexp(ctx.beta)
-            small = ((length == 0.) | (norm_e < be)
-                     | ((norm_e == be) & (lm < bm)))
-            # Neutralize nonfinite rows for the binary arithmetic; those
-            # rows explicitly use the nonfinite propagation below.
-            dm = torch.where(small, bm, lm).masked_fill(~finite, 1.)
-            de = torch.where(small, be, norm_e).masked_fill(~finite, 0)
-
-            gm, ge = torch.frexp(grad_output.masked_fill(
-                ~torch.isfinite(grad_output), 0.))
-            wm, we = math.frexp(ctx.stage_weight)
-            nm, ne = math.frexp(ctx.count)
-            xm, xe = torch.frexp(vector.masked_fill(~finite, 0.))
-            recovered = _restore_fp32_units(
-                ((gm * wm) * xm) / (nm * dm),
-                ge + we - ne - 2 + xe + shift - de)
-
-            # Nonfinite inputs/upstreams must not be repaired into a
-            # finite answer. The formal sample rejects nonfinite costs;
-            # preserve an ordinary analytic propagation for this edge.
-            beta = delta.new_tensor(ctx.beta)
-            direction = units / length.masked_fill(length == 0., 1.)
-            if wide is None:
-                ratio = vector / beta
-            else:
-                ratio = torch.where(wide[..., None], (vector / beta) * 8.,
-                                    vector / beta)
-            slope = torch.where(small & torch.isfinite(length), ratio, direction)
-            ordinary = (((grad_output * ctx.stage_weight) / ctx.count) * .25) * slope
-            gradient = torch.where(finite, recovered, ordinary)
-        # Only the physical delta has a first-order geometry edge. The
-        # selected scaled vector is numerical information, not a second
-        # contribution to the same predicted/reference geometry.
-        return grad_output, gradient, None, None, None, None
 
 
 class _StageThicknessVJP(torch.autograd.Function):
@@ -1851,12 +1363,11 @@ def _reduce_matched_plate_primal(terms: PlateCostTerms, weight: float,
                                  stage_units: _PlateStageUnits | None, *,
                                  thickness_parameters: tuple[float, float, float] | None = None,
                                  collect_total_units=False):
-    """Formal weighted Plate reduction with optional joint selected VJPs.
+    """Formal Plate reduction; only the legacy thickness VJP remains.
 
-    A subnormal lambda/N can lose its significand before the thickness
-    w/h0; a subnormal lambda/(4*N) can likewise round before the corner
-    radial slope. The paths are selected using host configuration and
-    plate count; ordinary weights and public unweighted matching stay intact.
+    The selected live corner uses ordinary FP32 autograd through its
+    stage coefficient. The thickness-only special case is scheduled
+    for removal with the thickness/stage migrations.
     """
     distance = terms.thickness_mae_normalized
     joint = (thickness_parameters is not None
@@ -1878,13 +1389,6 @@ def _reduce_matched_plate_primal(terms: PlateCostTerms, weight: float,
             terms, weight, stage_units, collect_total_units=collect_total_units)
         live = result.value
 
-    # Matched recompute has retained only the selected live delta for this
-    # path; its original per-pair value is detached. Attach precisely one
-    # corner VJP, alongside any ordinary or joint thickness edge.
-    if stage_units is not None and stage_units.corner_vjp is not None:
-        selected = stage_units.corner_vjp
-        live = _StageCornerVJP.apply(
-            live, selected.delta, selected.scaled, selected.wide, selected.beta, weight)
     return _LossReduction(result.metric, live, result.tiny_units)
 
 
@@ -1899,8 +1403,8 @@ def _weighted_matched_plate_reduction(terms: PlateCostTerms, weight: float,
     otherwise. Reduce the selected rows in that common unit, then restore
     the unweighted sample metric and stage-weighted loss independently.
     A one-plate metric remains exactly its public per-pair cost. The
-    original live objective supplies the VJP, including both analytic
-    radial derivatives and the complete autoregressive graph.
+    original live objective supplies the VJP, including the native
+    corner gradient and the complete autoregressive graph.
     """
     values = terms.total
     result = _reduce_plate_values(values, weight, collect_total_units=collect_total_units)

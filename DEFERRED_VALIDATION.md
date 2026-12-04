@@ -42,6 +42,12 @@ Native FP32 weighted message products and reductions completed ordinary CPU valu
 
 Native FP32 affine and complementary fusion, feature-dtype grouped residual gates, independent learned group parameters, both feature input gradients, mixed/empty masks, checkpoint and disabled paths passed the focused CPU tests. One real CPU AdamW/Weight EMA update completed with baseline-matching loss and gradient norm. Public gate affine/fusion exceptional cancellation and tail/higher-AD recovery are retired, not pending validation. Geometry EMA's private composite backward remains scheduled for R47–R48. During the existing target Windows/CUDA BF16 and production-capacity runs, confirm ordinary group-gate and FP32 fusion dtype transitions, two-branch gradients and real padding behavior; no new extreme-gradient validation is requested. The full historical suite and a fresh strict-load comparison were not run. CUDA is unavailable; `plyfile` and `tensorboard` are absent, so existing target deployment/logging tasks remain open. Real learning, autonomous EOS and formal capacity remain unverified.
 
+## R17 / EC-367 · 径向 SmoothL1 与损失迁移入口
+
+本轮普通径向、真实 detached D4 代价和选中 live 四角重算、普通 stage 角点反向已完成。20 项直接相关 CPU 功能测试、8 项保留过渡测试及一次真实 EC-367 CPU AdamW/Weight EMA update 通过（生成跳过）。旧 half-unit/宽值、次正规径向和阶段角点解析 VJP、零点专用高阶导数按施工计划退役，不列为待验事项。D4 detached tiny/joint mean/min、几何差值的旧值修复、显式 legacy 方向和 stage/厚度/EOS 剩余独立辅助是 R18–R24 的代码施工任务，不要求用户单独验证它们的历史极端契约。
+
+在既定目标 Windows/CUDA BF16 正式训练与容量运行时合并确认：实际 FP32 径向值、普通零距离及 beta 两侧、阶段 beta/系数、一次全局匹配后的原预测参数与自身历史梯度、真正非有限代价可见性。当前 CUDA 不可用，`plyfile` / `tensorboard` 缺失；真实学习、自主 EOS、正式容量及既有部署/日志和 R11 剩余事项继续开放。完整历史测试未运行，不新增独立工程审计轮或位级专项。普通 CPU smoke 无已知本轮核心训练阻塞。
+
 ## R16 / EC-366 · 几何结构与有限值检查集中
 
 本轮 50 项相关 CPU 功能测试和真实 EC-366 smoke AdamW/Weight EMA update 完成。共享 Plate 元数据与 raw/EOS 检查、普通零值和退化旋转、空结构与 N+1 终端不读取几何、各字段非有限值和非法元数据拒绝、实际匹配及跨步反向、受控生成失败/正常 EOS 均有本轮 CPU 证据。共用真实 smoke loss/grad_norm 与上一版本记录一致。

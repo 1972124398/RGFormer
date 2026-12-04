@@ -1,8 +1,8 @@
 # RGFormer · 训练优先重构版
 
-**当前版本：** `v4.1.366 / EC-366`
+**当前版本：** `v4.1.367 / EC-367`
 
-**下一轮：** `R17 / EC-367 / v4.1.367`
+**下一轮：** `R18 / EC-368 / v4.1.368`
 
 **施工计划：** `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md`
 
@@ -16,6 +16,8 @@ R01 建立真实 CPU smoke update 基线；R02 收敛配置与阶段边界；R03
 R10 恢复门控 FP32 仿射与互补融合的原生广播运算及普通梯度；GroupResidualGate 保留特征精度与独立分组，改为紧凑广播，禁用门仍符合原恒等/无门语义。CA 和 Decoder 通道门保留 2sigmoid。Geometry EMA 专用联合反向及 contraction 留 R47–R48；真实 CPU smoke update 与历史基线一致。
 
 R11 完成普通 FP32 距离及平方距离的原生化：`torch.linalg.vector_norm` 和 `delta.square().sum`，保留零点梯度、可微连续参考点、原 mask、分块及缓存。旧损失专用 half-units 留至 R24，KNN key/统计仍按计划在 R39–R40 迁移。未改正式配置或训练目标；本轮环境缺少 PyTorch，相关功能测试和新 CPU smoke update 待统一验证，R01–R10 的实际训练记录仅作历史参照。
+
+R17 将实际 detached 匹配及选中 live 四角的径向 SmoothL1 恢复为原生 FP32 norm + beta 分段，移除径向宽值/微小值解析反向和阶段角点 VJP；全局 Hungarian、相对角点、实际 stage beta、完整 N+1 与参数结构保持。D4 detached 值修复、厚度、stage/EOS 剩余独立辅助按 R18–R24 继续。20 项直接功能测试、8 项保留过渡测试及实际 CPU AdamW/Weight EMA update 完成；目标 CUDA、正式容量、真实学习及自主 EOS 仍待统一验证。
 
 ## 项目入口
 

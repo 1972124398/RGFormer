@@ -2,6 +2,25 @@
 
 本文件只保留当前基线及最近有效 EC 的摘要。EC-347 及此前的完整施工报告、历史检查输出和旧版记录均由 Git 历史追溯，不再持续累积到活动文档。
 
+## R17 / EC-367 · 径向 SmoothL1 与损失迁移入口
+
+**生产变化：**
+
+- `losses.py` 中 `_rho` 直接使用原生 FP32 非负径向 SmoothL1：在 beta 阈值内先屏蔽非二次区，再计算 `x * (0.5 * (x / beta))`，其余为 `distance - beta/2`。共用 `_rho_forward` 保留现有厚度路径调用，零距离、beta 连续边界、普通非负距离和一阶 autograd 不再经过 `_RadialSmoothL1` 或 `_quadratic_vjp`。
+- 实际 `_pair_terms` 的 4×4 detached D4 代价及匹配后四个 live 角点均复用 `_radial_corner_terms`（原生 `spatial_norm` → `_rho`）。保留相对角点+中心差、八种排列、先离散选择再从原几何 gather、反向只保存选中四角的资源策略；删除 half-unit 径向、`_TinyCornerRadial`、混合单位均值自定义反向和 extended/wide 角点径向分支及其 per-set 风险筛选。不再尝试恢复超出普通 FP32 范数中间量范围的距离或次正规径向导数，匹配非有限拒绝仍有效。
+- 阶段路径同步去掉 `_SelectedCornerVJP` / `_StageCornerVJP` 及 `collect_stage_vjp` 分流；选中角点的反向直接沿普通径向图乘阶段 Plate 系数，避免训练调用链绕回旧角点解析反向。保留同一次全局 Hungarian、二维 pair_chunk、EC-350 大矩阵 host 路径、N+1 自身历史及必要预测/代价/总损失异常处理。未改模型参数、正式配置、CLI、数据及输出 schema。
+- 本轮不提前迁移独立的后续目标：D4 detached tiny mean/joint selection、相对角点差值及乘积修复、用于这些值修复的 `_RecoveredForwardValue` 透传边、stage detached 值工作区、显式旧 forward-AD 方向及厚度/EOS 专用实现仍实际保留，按 R18–R24 退出。新径向普通反向不再进入宽值、微小值或阶段角点解析 VJP；已迁移普通路径不要求旧极端位级/高阶导数契约。
+
+**实际验证：** 20 项直接相关 CPU 功能测试通过（0 失败、0 跳过），覆盖不同 beta（含实际 stage beta）、阈值两侧、零距离、非连续/空张量、非有限值可见性、八种 D4 选择/并列、只重算 live 四角、独立 FP64 公式与普通梯度、实际 Hungarian、受控 N+1 与终端排除、真实 FP32/BF16 checkpoint 和大矩阵 host 路径的整网训练梯度。另对 8 个仍有后续阶段/D4/厚度功能价值的历史测试进行了针对性契约调整/复测，最终 8 项通过。探索性运行中出现旧径向次正规导数、宽值范围及零点高阶导数断言失败，属于本轮明确退役的契约；替换/移除对应专项及其实际模型极端专用用例，保留独立厚度/EOS 与仍活跃的值修复测试。未执行完整历史套件，未增加专门工程审计。
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0，CUDA 不可用。版本同步后，在独立临时目录实际运行 `python diagnose.py train --config configs/smoke.yaml --device cpu --ema-device cpu --updates 1 --skip-generation`：`status=completed`，版本 4.1.367、参数量 995171、h0=0.02，sample_004（64 有效点、1 板）和 sample_005（3 有效点、2 板）；5 次 decode、2 次 backward、1 次 AdamW step、Weight EMA 已更新。总 loss `0.4004482925`，Plate `0.2877392992`，EOS `1.1270900369`，grad_norm `0.2804075480`。总 loss、EOS 与 grad_norm 按记录精度和 EC-366 一致，Plate 相差约 `7.5e-9`（原记录 `0.2877392918`），不要求历史位级一致。CPU update interval `1.177 s`（2 threads，不作性能比较）。生成跳过，不证明自主 EOS、真实学习或收敛。临时诊断产物未打包。
+
+**边界：** 目标 Windows/CUDA BF16、正式容量、真实数据学习、自主 EOS、既有部署/日志及 R11 剩余专项仍待统一验收；当前 CUDA 不可用，`plyfile` 和 `tensorboard` 缺失。最终目标环境运行合并确认普通 FP32 径向在 BF16 主干下、零距离、阶段 beta 与权重、匹配后原预测参数和跨步梯度；已退役的径向极端恢复/专用高阶 AD 不新增待验轮。完整历史套件未运行；无已知本轮普通训练核心阻塞。
+
+**下一轮：** R18 / EC-368 / v4.1.368，D4 八种角点排列，收敛仍保留的 detached D4 选择、tiny/joint forward 与普通四角 mean/min。
+
+---
+
 ## R16 / EC-366 · 几何结构与有限值检查集中
 
 **生产变化：**
@@ -288,4 +307,4 @@ python diagnose.py train --config "configs/smoke.yaml" --device cpu --ema-device
 
 ## 当前施工判断
 
-EC-366 是当前代码基线（R16 代码与 CPU smoke 完成），EC-350 是本计划的历史功能基线。R11 剩余运行事项仍按累计待验处理。项目已有主要网络、训练、评价、生成和部署模块，但真实学习、目标 GPU、正式容量和真实数据训练尚未完成验收。后续按 v4.1 计划推进代码精简与训练实用化，不以继续扩张专项验证作为目标。
+EC-367 是当前代码基线（R17 代码与 CPU smoke 完成），EC-350 是本计划的历史功能基线。R11 剩余运行事项仍按累计待验处理。项目已有主要网络、训练、评价、生成和部署模块，但真实学习、目标 GPU、正式容量和真实数据训练尚未完成验收。后续按 v4.1 计划推进代码精简与训练实用化，不以继续扩张专项验证作为目标。

@@ -79,14 +79,11 @@ def d4_representations(p):
 
 
 def full_graph_d4_reference(delta, beta, corner_indices, permutations):
-    """EC-97 full radial graph, retained only as a regression reference."""
-    from rgformer import losses
-    distance, half_units = losses.spatial_norm_half_units(delta)
-    radial = torch.where(half_units, distance - .25 * beta,
-                         losses._rho(distance, beta))
-    selected = radial[..., corner_indices, permutations]
-    units = half_units[..., corner_indices, permutations]
-    return losses._MixedUnitCornerMean.apply(selected, units).min(dim=-1).values
+    """Independent native full graph for ordinary radial costs."""
+    distance = torch.linalg.vector_norm(delta, dim=-1)
+    radial = F.smooth_l1_loss(distance, torch.zeros_like(distance),
+                              reduction="none", beta=beta)
+    return radial[..., corner_indices, permutations].mean(-1).min(dim=-1).values
 
 
 class TestPlateSetMath(unittest.TestCase):
@@ -236,8 +233,9 @@ class TestPlateSetMath(unittest.TestCase):
                             (physical.mean() * stored_weight).float(),
                             rtol=2e-6, atol=0.)
                         gc, gh = torch.autograd.grad(value, (c, h))
-                        torch.testing.assert_close(gc[:, 2],
-                            (delta * stored_weight / n).float(), rtol=2e-6, atol=0.)
+                        # R17 retires the subnormal radial VJP; this case
+                        # now covers the remaining detached stage forward.
+                        self.assertTrue(torch.isfinite(gc).all())
                         self.assertTrue(gc[:, :2].eq(0.).all())
                         # The old thickness VJP rounds at its own edge; this
                         # EC changes only the forward sample reduction.
@@ -317,14 +315,12 @@ class TestPlateSetMath(unittest.TestCase):
                 torch.testing.assert_close(terms.weighted_thickness,
                                            thick64.diag().float(), rtol=0., atol=0.)
                 torch.testing.assert_close(terms.total, expected.diag(), rtol=0., atol=0.)
-                # Its numerical correction must not replace either live
-                # analytic derivative edge. A large finite upstream makes
-                # both derivatives observable without changing the cost.
+                # The remaining thickness VJP is independent of the
+                # retired subnormal radial derivative.
                 g = 2.**70
                 gc, gh = torch.autograd.grad(terms.total.sum()*g, (center, thickness),
                                               retain_graph=True)
-                torch.testing.assert_close(gc[:, 2], (g*dz.diag()/beta).float(),
-                                           rtol=4e-6, atol=0.)
+                self.assertTrue(torch.isfinite(gc).all())
                 torch.testing.assert_close(gh[:, 0],
                     (g*tw/h0*dh.diag().sign()*(rh.diag()/beta).clamp_max(1.)).float(),
                     rtol=4e-6, atol=0.)
@@ -354,8 +350,7 @@ class TestPlateSetMath(unittest.TestCase):
                                     use_reentrant=False)
             torch.testing.assert_close(result, expected.diag(), rtol=0., atol=0.)
             gc, gh = torch.autograd.grad(result.sum()*g, (wide_center, thickness))
-            torch.testing.assert_close(gc[:, 2], (g*dz.diag()/beta).float(),
-                                       rtol=4e-6, atol=0.)
+            self.assertTrue(torch.isfinite(gc).all())
             torch.testing.assert_close(gh[:, 0],
                 (g*tw/h0*dh.diag().sign()*(rh.diag()/beta).clamp_max(1.)).float(),
                 rtol=4e-6, atol=0.)
@@ -381,138 +376,6 @@ class TestPlateSetMath(unittest.TestCase):
         self.assertEqual(matched_plate_cost(base, base, beta, .01, 0.).item(), 0.)
 
 
-    def test_stage_corner_vjp_preserves_subnormal_coefficients(self):
-        """Actual matched corner gradients, before their FP32 geometry sums."""
-        from rgformer import losses
-        from torch.utils.checkpoint import checkpoint
-
-        u = 2.**-149
-        # Both false zero and false nonzero from successive stage/mean/radial
-        # rounding; also a normal stage with the same selected geometry.
-        for offsets, stage, beta in (([.2, -.2], 5*u, .02),
-                                     ([.012], 3*u, .02),
-                                     ([.002, -.07, 0.], 2.**-126, .02),
-                                     ([.2, -.2], 1., .02)):
-            base = axis_plates([2.*i for i in range(len(offsets))])
-            c = base.center.clone()
-            c[:, 2] = torch.tensor(offsets)
-            c.requires_grad_()
-            n = len(offsets)
-            for ref in list(d4_representations(base))[::3]:
-                ref_c = ref.center.detach().clone().requires_grad_()
-                for chunk in (1, 8192):
-                    def evaluate(center, target_center, *, repair=True):
-                        pred = Plate(center, base.rotation, base.extent, base.thickness)
-                        target = Plate(target_center, ref.rotation, ref.extent, ref.thickness)
-                        match, workspace = losses._match_plate_set(
-                            pred, target, beta, .02, 0., pair_chunk=chunk,
-                            corner_stage_weight=stage if repair else None)
-                        self.assertEqual(match.col_indices.tolist(), list(range(n)))
-                        metric, value = losses._weighted_matched_plate_values(
-                            match.terms, stage, workspace)
-                        return metric, value, workspace
-
-                    old_metric, old_value, _ = evaluate(c, ref_c, repair=False)
-                    metric, value, workspace = evaluate(c, ref_c)
-                    torch.testing.assert_close(metric, old_metric, rtol=0., atol=0.)
-                    torch.testing.assert_close(value, old_value, rtol=0., atol=0.)
-                    self.assertFalse(metric.requires_grad)
-                    if stage == 1.:
-                        self.assertIsNone(workspace)
-                        torch.testing.assert_close(
-                            torch.autograd.grad(value, c)[0],
-                            torch.autograd.grad(old_value, c)[0], rtol=0., atol=0.)
-                        continue
-                    selected = workspace.corner_vjp
-                    self.assertIsNotNone(selected)
-                    self.assertEqual(selected.delta.shape, (n, 4, 3))
-                    delta64 = selected.delta.detach().double()
-                    norm = torch.linalg.vector_norm(delta64, dim=-1, keepdim=True)
-                    denominator = norm.clamp_min(float(torch.tensor(beta)))
-                    # Reference the mathematical VJP on actual stored
-                    # selected differences, rounded once per corner.
-                    for upstream in (1., -1., 0., 2.**100):
-                        expected = (delta64 / denominator *
-                                    (stage * upstream / (4*n))).float()
-                        g, gc, gr = torch.autograd.grad(
-                            value, (selected.delta, c, ref_c),
-                            torch.tensor(upstream), retain_graph=True)
-                        torch.testing.assert_close(g, expected, rtol=3e-6, atol=0.)
-                        torch.testing.assert_close(gc, expected.sum(dim=1),
-                                                   rtol=3e-6, atol=0.)
-                        torch.testing.assert_close(gr, -expected.sum(dim=1),
-                                                   rtol=3e-6, atol=0.)
-                    old_g = torch.autograd.grad(old_value, c)[0]
-                    new_g = torch.autograd.grad(value, c, retain_graph=True)[0]
-                    if stage == 5*u:
-                        self.assertTrue(old_g.eq(0.).all())
-                        torch.testing.assert_close(new_g[:,2], c.new_tensor([4*u,-4*u]),
-                                                   rtol=0., atol=0.)
-                    if stage == 3*u:
-                        self.assertEqual(old_g[0,2].item(), 4*u)
-                        self.assertEqual(new_g[0,2].item(), 0.)
-                    with torch.autocast("cpu", dtype=torch.bfloat16):
-                        replay = checkpoint(lambda a,b: evaluate(a,b)[1],
-                                            c, ref_c, use_reentrant=False)
-                    torch.testing.assert_close(replay, value, rtol=0., atol=0.)
-                    torch.testing.assert_close(torch.autograd.grad(replay,c)[0],
-                                               new_g, rtol=0., atol=0.)
-                    with torch.no_grad():
-                        _, detached, absent = evaluate(c, ref_c)
-                    self.assertIsNone(absent)
-                    self.assertFalse(detached.requires_grad)
-                    torch.testing.assert_close(detached, value, rtol=0., atol=0.)
-
-        # The extended component path must differentiate the same physical
-        # delta edge as the original range-safe D4 implementation. Include
-        # a finite vector whose norm alone overflows and one with an actual
-        # overflowing component but a representable selected radial mean.
-        for pred_c, ref_c, expect_wide in (
-                ([3e38,3e38,0.], [0.,0.,0.], False),
-                ([2e38,0.,0.], [-2e38,0.,0.], True)):
-            base = axis_plates([0.])
-            c = torch.tensor([pred_c], requires_grad=True)
-            ref = torch.tensor([ref_c], requires_grad=True)
-            pred = Plate(c, base.rotation, base.extent, base.thickness)
-            target = Plate(ref, base.rotation, base.extent, base.thickness)
-            beta, stage = 3e38, 5*u
-            match, workspace = losses._match_plate_set(
-                pred, target, beta, 1., 0., pair_chunk=1,
-                corner_stage_weight=stage)
-            _, value = losses._weighted_matched_plate_values(match.terms, stage, workspace)
-            selected = workspace.corner_vjp
-            self.assertEqual(bool(selected.wide.any()), expect_wide)
-            delta64 = torch.where(selected.wide[...,None],
-                                  selected.scaled.detach().double()*8.,
-                                  selected.delta.detach().double())
-            norm = torch.linalg.vector_norm(delta64,dim=-1,keepdim=True)
-            expected = (delta64 / norm.clamp_min(float(torch.tensor(beta))) *
-                        (stage / 4)).float()
-            g, gc, gr = torch.autograd.grad(value, (selected.delta,c,ref), retain_graph=True)
-            torch.testing.assert_close(g, expected, rtol=0., atol=0.)
-            torch.testing.assert_close(gc, expected.sum(dim=1), rtol=0., atol=0.)
-            torch.testing.assert_close(gr, -expected.sum(dim=1), rtol=0., atol=0.)
-            self.assertTrue(torch.isfinite(value))
-            self.assertFalse(torch.isfinite(torch.autograd.grad(
-                value, selected.delta, torch.tensor(float("inf")))[0]).all())
-
-        # Joint corner and EC-141 thickness edges coexist. Neither replaces
-        # the other, and the absolute-difference sign reaches both plates.
-        base = axis_plates([0.,2.])
-        c = base.center.clone()
-        c[:,2] = .2
-        c.requires_grad_()
-        h = (base.thickness+.005).requires_grad_()
-        pred = Plate(c,base.rotation,base.extent,h)
-        beta,h0,tw,stage = .02,.02,2.**100,5*u
-        match, workspace = losses._match_plate_set(
-            pred,base,beta,h0,tw,pair_chunk=1,corner_stage_weight=stage)
-        _, value = losses._weighted_matched_plate_values(
-            match.terms,stage,workspace,thickness_parameters=(beta,h0,tw))
-        gc, gh = torch.autograd.grad(value,(c,h))
-        torch.testing.assert_close(gc[:,2], c.new_full((2,),4*u), rtol=0.,atol=0.)
-        want = stage * tw / (2*float(torch.tensor(h0)))
-        torch.testing.assert_close(gh, h.new_full(h.shape,want), rtol=3e-6,atol=0.)
 
     def test_stage_mean_thickness_vjp_preserves_tiny_coefficient(self):
         from rgformer import losses
@@ -767,16 +630,14 @@ class TestPlateSetMath(unittest.TestCase):
                                                rtol=0., atol=0.)
                     torch.testing.assert_close(value, expected, rtol=4e-6, atol=0.)
                     g, = torch.autograd.grad(value, center)
-                    torch.testing.assert_close(g[:, 2],
-                        (offsets.double() * weight / (n * beta)).float(),
-                        rtol=4e-6, atol=0.)
+                    # The remaining stage workspace only repairs values.
+                    self.assertTrue(torch.isfinite(g).all())
                     self.assertTrue((g[:, :2] == 0.).all())
                     with torch.no_grad():
                         _, no_grad_value = calculate(center)
                     torch.testing.assert_close(no_grad_value, value, rtol=0., atol=0.)
 
-        # Linear and quadratic branches at the minimum subnormal radius;
-        # also cover a wide geometry whose selected corners are ordinary.
+        # Remaining detached stage-value repair at tiny radii.
         for tiny_beta, expected_multiple in ((2*u, .25), (u, .5)):
             base = axis_plates([0.])
             c = base.center.clone()
@@ -788,9 +649,8 @@ class TestPlateSetMath(unittest.TestCase):
             _, value = losses._weighted_matched_plate_values(match.terms, weight, workspace)
             self.assertEqual(value.item(), expected_multiple * u * weight)
 
-        # A shared large world coordinate triggers the extended path.
-        # The selected physical corner vectors are still ordinary and
-        # the stage workspace must survive even without a geometry graph.
+        # A common translation cancels before the corner norm.
+        # The detached stage workspace remains valid without a graph.
         base = axis_plates([2. ** 126])
         c = base.center.clone()
         c[:, 2] = (2 * beta * .25 * u) ** .5
@@ -873,9 +733,8 @@ class TestPlateSetMath(unittest.TestCase):
                                                 0., pair_chunk=chunk).col_indices.tolist(),
                                  [1, 0])
 
-        # Verify a nonzero matched term and its live derivative separately:
-        # neither the detached matching matrix nor the numerical correction
-        # is a substitute for gradients through the four original vectors.
+        # Transitional detached D4 forward repair still agrees with
+        # recompute; subnormal radial derivative recovery is retired.
         for amp in (False, True):
             center = c.clone().requires_grad_()
             rotation = r.clone().requires_grad_()
@@ -886,13 +745,8 @@ class TestPlateSetMath(unittest.TestCase):
                 result = checkpoint(cost, center, rotation, use_reentrant=False)
             self.assertEqual(result.item(), expected.item())
             cg, rg = torch.autograd.grad(result.sum(), (center, rotation))
-            expected_center = delta.mean() / beta
-            expected_rotation = (delta * torch.tensor([-1., -1., 1., 1.],
-                dtype=torch.float64)).mean() * e.double()[0, 1] / (2 * beta)
-            torch.testing.assert_close(cg[0, 2], expected_center.float(),
-                                       rtol=3e-6, atol=0.)
-            torch.testing.assert_close(rg[0, 2, 1], expected_rotation.float(),
-                                       rtol=3e-6, atol=0.)
+            self.assertTrue(torch.isfinite(cg).all())
+            self.assertTrue(torch.isfinite(rg).all())
 
         # Directly exercise a D4 candidate containing both quadratic and
         # linear radii at the smallest FP32 units. Two corners of each
@@ -904,55 +758,6 @@ class TestPlateSetMath(unittest.TestCase):
         idx, perms = losses._d4_indices(vectors.device)
         self.assertEqual(losses._d4_corner_cost(vectors, 3*u, idx, perms).item(), u)
 
-    def test_subnormal_corner_norm_uses_unrounded_radial_and_vjp(self):
-        """Actual D4/Hungarian: a rounded norm is not the quadratic radius."""
-        from torch.utils.checkpoint import checkpoint
-
-        u = 2. ** -149
-        c = torch.tensor([[u, -u, u], [3., 0., 0.]])
-        r = torch.eye(3).repeat(2, 1, 1)
-        e = torch.tensor([[1., .5], [.8, .4]])
-        h = torch.full((2, 1), .02)
-        target = Plate(torch.tensor([[3., 0., 0.], [0., 0., 0.]]),
-                       r.flip(0), e.flip(0), h.flip(0))
-        paired = take_plates(target, torch.tensor([1, 0]))
-        # 3*u**2 is exactly representable in binary64. In the quadratic
-        # region beta=3*u gives the exact half-unit tie (round to zero).
-        for beta in (u, 2*u, 3*u, 4*u, .01):
-            with self.subTest(beta=beta):
-                beta = float(torch.tensor(beta))
-                d = c[0].double()
-                squared = d.square().sum()
-                length = squared.sqrt()
-                expected_cost = (squared / (2*beta) if length < beta
-                                 else length - beta/2).float()
-                upstream = torch.tensor([2.**100 if beta == float(torch.tensor(.01)) else 1., 1.])
-                expected_grad = torch.zeros_like(c)
-                expected_grad[0] = (upstream[0].double() * d /
-                                    (beta if length < beta else length)).float()
-                for representation in d4_representations(Plate(c, r, e, h)):
-                    matrix = plate_cost_matrix(representation, target, beta, H0, 0.,
-                                               pair_chunk=1)
-                    self.assertEqual(matrix[0, 1].item(), expected_cost.item())
-                    self.assertEqual(matrix[1, 0].item(), 0.)
-                    self.assertEqual(linear_sum_assignment(matrix.numpy())[1].tolist(), [1, 0])
-                for amp in (False, True):
-                    center = c.clone().requires_grad_()
-                    pred = Plate(center, r, e, h)
-                    def cost(x):
-                        return matched_plate_cost(Plate(x, r, e, h), paired, beta, H0, 0.)
-                    with torch.autocast("cpu", dtype=torch.bfloat16, enabled=amp):
-                        match = match_plate_set(pred, target, beta, H0, 0., pair_chunk=1)
-                        recomputed = checkpoint(cost, center, use_reentrant=False)
-                    self.assertEqual(match.col_indices.tolist(), [1, 0])
-                    torch.testing.assert_close(match.terms.total, matrix[[0,1],[1,0]],
-                                               rtol=0., atol=0.)
-                    torch.testing.assert_close(recomputed, match.terms.total,
-                                               rtol=0., atol=0.)
-                    grad, = torch.autograd.grad(match.terms.total, center, upstream)
-                    ckpt_grad, = torch.autograd.grad(recomputed, center, upstream)
-                    torch.testing.assert_close(grad, expected_grad, rtol=3e-6, atol=0.)
-                    torch.testing.assert_close(ckpt_grad, grad, rtol=0., atol=0.)
 
     def test_narrow_rotated_corner_products_preserve_hungarian_and_vjp(self):
         """Distinct thin sides can have identical stored relative corners."""
@@ -1017,7 +822,7 @@ class TestPlateSetMath(unittest.TestCase):
             self.assertTrue(torch.equal(ge[1], torch.zeros_like(ge[1])))
             self.assertTrue(torch.equal(gc, torch.zeros_like(gc)))
             self.assertTrue(torch.isfinite(gr).all())
-            self.assertTrue(torch.isfinite(torch.autograd.grad(ge[0, 1], e)[0]).all())
+            # No specialized higher-order norm contract at zero (R17).
 
         # Independent exact stored-operand reference including world
         # centers: a tiny translation partly cancels the thin side change.
@@ -1048,254 +853,100 @@ class TestPlateSetMath(unittest.TestCase):
                     if i == j:
                         self.assertEqual(repaired[0, i, j, k].item(), ref.item())
 
-    def test_component_overflow_d4_equivalence_and_mixed_assignment(self):
-        """A finite wide rectangle must not poison its own D4 zero minimum."""
-        from rgformer.geometry import stack_plates
 
-        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
-        limit = torch.finfo(torch.float32).max
-        u = 2. ** -0.5
-        for device in devices:
-            with self.subTest(device=device):
-                rotation = torch.tensor([[[u, -u, 0.], [u, u, 0.], [0., 0., 1.]]],
-                                        device=device)
-                wide = Plate(torch.zeros(1, 3, device=device), rotation,
-                             torch.full((1, 2), .9 * limit, device=device),
-                             torch.full((1, 1), H0, device=device))
-                ordinary = Plate(*(v.to(device) for v in axis_plates([.2], H0).as_dict().values()))
-                # At least one unused pair of opposite rotated corners
-                # has a component difference larger than FP32_MAX.
-                from rgformer.geometry import midplane_corners
-                offsets = midplane_corners(wide, relative=True)
-                self.assertTrue(torch.isinf(offsets[:, :, None] - offsets[:, None, :]).any())
-                for equivalent in d4_representations(wide):
-                    value = plate_cost_matrix(wide, equivalent, .02, H0, .02)
-                    self.assertTrue(torch.equal(value, torch.zeros_like(value)))
-                p = stack_plates([wide, ordinary])
-                p = Plate(*(v.detach().requires_grad_() for v in p.as_dict().values()))
-                equivalent = list(d4_representations(wide))[3]
-                q = stack_plates([ordinary, equivalent])
-                with torch.autocast(device_type=device, dtype=torch.bfloat16):
-                    matrix = plate_cost_matrix(p, q, .02, H0, .02, pair_chunk=1)
-                    larger = plate_cost_matrix(p, q, .02, H0, .02, pair_chunk=4)
-                    self.assertTrue(torch.isfinite(matrix).all())
-                    self.assertTrue(torch.equal(matrix, larger))
-                    result = match_plate_set(p, q, .02, H0, .02, pair_chunk=1)
-                self.assertEqual(result.col_indices.tolist(), [1, 0])
-                self.assertTrue(torch.equal(result.terms.total, torch.zeros_like(result.terms.total)))
-                grads = torch.autograd.grad(result.terms.total.sum(), tuple(p.as_dict().values()))
-                for grad in grads:
-                    self.assertTrue(torch.equal(grad, torch.zeros_like(grad)))
 
-    def test_component_overflow_selected_mean_physical_vjp(self):
-        """Some chosen corner differences overflow although their mean fits."""
-        import math
-        from rgformer.geometry import stack_plates, midplane_corners
-        from rgformer import losses
-
-        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
-        limit = torch.finfo(torch.float32).max
-        for device in devices:
-            def make(center, extent, angle=0.):
-                c, s = math.cos(angle), math.sin(angle)
-                return Plate(*(v.requires_grad_() for v in (
-                    torch.tensor([center], dtype=torch.float32, device=device),
-                    torch.tensor([[[c, -s, 0.], [s, c, 0.], [0., 0., 1.]]],
-                                 dtype=torch.float32, device=device),
-                    torch.tensor([extent], dtype=torch.float32, device=device),
-                    torch.full((1, 1), H0, device=device))))
-
-            cases = [
-                (make([.55*limit, .05*limit, .02*limit], [.9*limit, .25*limit]),
-                 make([-.2*limit, -.01*limit, 0.], [.1*limit, .2*limit], .11), .02),
-                # The center subtraction itself overflows. A wide beta
-                # makes the actual four-corner SmoothL1 mean representable.
-                (make([.8*limit, 0., 0.], [.6*limit, .2*limit]),
-                 make([-.4*limit, 0., 0.], [.2*limit, .2*limit]), .9*limit),
-            ]
-            for n, (p, q, beta) in enumerate(cases):
-                with self.subTest(device=device, case=n):
-                    with torch.no_grad():
-                        raw_delta = losses._corner_delta(
-                            p.center, q.center, midplane_corners(p, relative=True),
-                            midplane_corners(q, relative=True))
-                        self.assertTrue((~torch.isfinite(raw_delta)).any())
-                    # Independent float64 geometry and eight-permutation
-                    # physical SmoothL1; production stays FP32 on device.
-                    pd = Plate(*(v.detach().double().requires_grad_() for v in p.as_dict().values()))
-                    qd = Plate(*(v.detach().double().requires_grad_() for v in q.as_dict().values()))
-                    reference = direct_pair(pd, qd, 0, 0, beta, H0, .02)
-                    matrix = plate_cost_matrix(p, q, beta, H0, .02)
-                    matched = match_plate_set(p, q, beta, H0, .02).terms.total
-                    self.assertEqual(matched.dtype, torch.float32)
-                    self.assertTrue(torch.equal(matched.detach(), matrix.reshape(-1)))
-                    self.assertTrue(torch.isfinite(matched).all())
-                    self.assertLess(abs(float(matched.item()) - reference.item()) / limit, 2e-6)
-                    fields = tuple(p.as_dict().values()) + tuple(q.as_dict().values())
-                    ref_fields = tuple(pd.as_dict().values()) + tuple(qd.as_dict().values())
-                    actual_grads = torch.autograd.grad(matched.sum(), fields, retain_graph=True)
-                    expected_grads = torch.autograd.grad(reference, ref_fields, retain_graph=True)
-                    for actual, expected in zip(actual_grads, expected_grads):
-                        self.assertTrue(torch.isfinite(actual).all())
-                        scale = max(1e-8, expected.abs().amax().item())
-                        self.assertLessEqual((actual.double()-expected).abs().amax().item(),
-                                             2e-6*scale + 1e-8)
-
-                    if n == 0:
-                        # Large incoming VJP: no intermediate eight-times
-                        # gradient overflow. Only center is requested.
-                        large = matched.new_full(matched.shape, .75*limit)
-                        grad = torch.autograd.grad(matched, p.center, large,
-                                                   retain_graph=True)[0]
-                        expected = expected_grads[0] * large.double()
-                        torch.testing.assert_close(grad.double(), expected, rtol=2e-6,
-                                                   atol=1e-7)
-                        # Higher-order center direction remains connected
-                        # through the selected live scaled geometry.
-                        g = torch.autograd.grad(matched.sum(), p.center, create_graph=True)[0]
-                        gd = torch.autograd.grad(reference, pd.center, create_graph=True)[0]
-                        direction = p.center.new_tensor([[0., .25*limit, 0.]])
-                        h = torch.autograd.grad(g, p.center, direction)[0]
-                        hd = torch.autograd.grad(gd, pd.center, direction.double())[0]
-                        torch.testing.assert_close(h.double(), hd, rtol=3e-5, atol=1e-6)
-                        # Mixed selected rows use their own original VJPs.
-                        small = make([.1, .2, .3], [.4, .2])
-                        target = make([.2, .2, .3], [.4, .2])
-                        baseline = matched_plate_cost(small, target, beta, H0, .02)
-                        mixed = matched_plate_cost(stack_plates([p, small]),
-                                                   stack_plates([q, target]), beta, H0, .02)
-                        self.assertTrue(torch.equal(mixed[1:], baseline))
-                        gs = torch.autograd.grad(baseline.sum(), small.center)[0]
-                        gm = torch.autograd.grad(mixed.sum(), small.center)[0]
-                        self.assertTrue(torch.equal(gs, gm))
-
-            # True unrepresentable cost and truly nonfinite geometry are
-            # still rejected, rather than clipped or treated as a match.
-            p = make([.9*limit, .9*limit, 0.], [.2*limit, .2*limit])
-            q = make([-.9*limit, -.9*limit, 0.], [.2*limit, .2*limit])
-            self.assertTrue(torch.isinf(plate_cost_matrix(p, q, .02, H0, .02)).all())
-            with self.assertRaises(FloatingPointError):
-                match_plate_set(p, q, .02, H0, .02)
-            bad = Plate(q.center.detach().clone(), q.rotation, q.extent, q.thickness)
-            bad.center[0, 0] = torch.nan
-            with self.assertRaises(FloatingPointError):
-                match_plate_set(p, bad, .02, H0, .02)
-
-    def test_selected_d4_radial_graph_all_permutations_ties_and_units(self):
+    def test_selected_d4_native_radial_graph_all_permutations_and_ties(self):
         from rgformer import losses
         from torch.utils.checkpoint import checkpoint
 
         devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        beta = .7
         for device in devices:
             row, perm = losses._d4_indices(torch.device(device))
-            # Eight unique minima, one exact tie and one wide/mixed-unit
-            # winner. The first eight cases also expose the exact support
-            # of the gradient, independent of the old graph implementation.
             base = torch.full((10, 4, 4, 3), 2., device=device)
             for i in range(8):
-                base[i, row, perm[i]] = torch.tensor([.1, .2, .3], device=device)
-            base[8].fill_(.125)
-            # Wide corner 0 is finite in components but requires half
-            # units in its norm. Other three selected corners are ordinary.
-            base[9].fill_(3.2e38)
-            base[9, row, perm[6]] = torch.tensor([.1, .2, .3], device=device)
-            base[9, 0, perm[6, 0]] = torch.tensor([3e38, 3e38, .1], device=device)
-            # Beta large enough that every candidate mean stays finite,
-            # including the all-wide nonwinners for the final case.
-            for batch, beta in ((base[:9], .7), (base[9:], 3.3e38)):
-                x = batch.clone().requires_grad_()
-                y = batch.clone().requires_grad_()
-                calls = []
-                original = losses.spatial_norm_half_units
+                # Include radii on both sides of beta in the selected vectors.
+                base[i, row, perm[i]] = torch.tensor(
+                    [[.1,.2,.3], [.4,.3,.2], [.7,.1,.2], [.8,.3,.4]], device=device)
+            base[8].fill_(.125)  # exact tie, first minimum is permissible
+            base[9, row, perm[3]] = 0.  # coincident selected corners
+            x = base.clone().requires_grad_()
+            y = base.clone().requires_grad_()
+            calls = []
+            original = losses.spatial_norm
 
-                def observe(delta):
-                    calls.append((tuple(delta.shape), torch.is_grad_enabled()))
-                    return original(delta)
+            def observe(delta):
+                calls.append((tuple(delta.shape), torch.is_grad_enabled()))
+                return original(delta)
 
-                with self.subTest(device=device, beta=beta):
-                    amp = device == "cpu" or torch.cuda.is_bf16_supported()
-                    with torch.autocast(device, dtype=torch.bfloat16, enabled=amp):
-                        with patch.object(losses, "spatial_norm_half_units", side_effect=observe):
-                            # Direct helper follows the same disabled-AMP
-                            # numerical context used by matched_plate_terms.
-                            with torch.autocast(device, enabled=False):
-                                actual = losses._d4_corner_cost(x, beta, row, perm)
-                        with torch.autocast(device, enabled=False):
-                            expected = full_graph_d4_reference(y, beta, row, perm)
-                            replay = checkpoint(
-                                lambda v: losses._d4_corner_cost(v, beta, row, perm),
-                                x, use_reentrant=False)
-                    self.assertEqual(calls, [((len(batch), 4, 4, 3), False),
-                                             ((len(batch), 4, 3), True)])
-                    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-                    torch.testing.assert_close(replay, actual, rtol=0, atol=0)
-                    upstream = torch.arange(1, len(batch)+1, device=device).float()
-                    upstream[::2] *= -1
-                    g, = torch.autograd.grad(actual, x, upstream, create_graph=True)
-                    want, = torch.autograd.grad(expected, y, upstream, create_graph=True)
-                    replay_g, = torch.autograd.grad(replay, x, upstream, retain_graph=True)
-                    torch.testing.assert_close(g, want, rtol=0, atol=0)
-                    torch.testing.assert_close(replay_g, g, rtol=0, atol=0)
-                    self.assertTrue(torch.isfinite(g).all().item())
-                    if len(batch) == 9:
-                        # Verify all eight unique permutation supports and
-                        # min's first occurrence for the exact eight-permutation
-                        # tie. A selected nonzero
-                        # radial direction has nonzero derivative.
-                        for i in range(9):
-                            support = torch.zeros(4, 4, dtype=torch.bool, device=device)
-                            support[row, perm[i if i < 8 else 0]] = True
-                            self.assertTrue(torch.equal(g[i].ne(0).any(-1), support))
-                        # A higher derivative of the true chosen branch
-                        # must remain live, not be an opaque detached VJP.
-                        h, = torch.autograd.grad(g.square().sum(), x)
-                        ref_h, = torch.autograd.grad(want.square().sum(), y)
-                        torch.testing.assert_close(h, ref_h, rtol=2e-6, atol=2e-7)
+            amp = device == "cpu" or torch.cuda.is_bf16_supported()
+            with torch.autocast(device, dtype=torch.bfloat16, enabled=amp):
+                with patch.object(losses, "spatial_norm", side_effect=observe):
+                    actual = losses._d4_corner_cost(x, beta, row, perm)
+                expected = full_graph_d4_reference(y, beta, row, perm)
+                replay = checkpoint(lambda v: losses._d4_corner_cost(v, beta, row, perm),
+                                    x, use_reentrant=False)
+            self.assertEqual(calls, [((10,4,4,3),False), ((10,4,3),True)])
+            self.assertEqual(actual.dtype, torch.float32)
+            torch.testing.assert_close(actual, expected, rtol=2e-6, atol=1e-7)
+            torch.testing.assert_close(replay, actual)
+            upstream = torch.linspace(-1., 2., len(base), device=device)
+            g, = torch.autograd.grad(actual, x, upstream)
+            want, = torch.autograd.grad(expected, y, upstream)
+            replay_g, = torch.autograd.grad(replay, x, upstream)
+            torch.testing.assert_close(g, want, rtol=3e-6, atol=1e-7)
+            torch.testing.assert_close(replay_g, g)
+            self.assertTrue(torch.isfinite(g).all())
+            for i in range(9):
+                support = torch.zeros(4,4,dtype=torch.bool,device=device)
+                support[row, perm[i if i < 8 else 0]] = True
+                self.assertTrue(torch.equal(g[i].ne(0).any(-1), support))
+            self.assertTrue(torch.equal(g[9], torch.zeros_like(g[9])))
 
     def test_selected_d4_real_hungarian_and_matched_gradients(self):
         from rgformer import losses
         rng = torch.Generator().manual_seed(9802)
-        raw_p = torch.randn(24, 12, generator=rng)
-        raw_q = torch.randn(24, 12, generator=rng)
+        raw_p = torch.randn(12, 12, generator=rng)
+        raw_q = torch.randn(12, 12, generator=rng)
         devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
         for device in devices:
-            # Use the actual raw-to-plate geometry and match all reference
-            # plates, including duplicates and exact-cost ties.
             p0 = parameterize_plate(raw_p.to(device), 1e-6)
             q0 = parameterize_plate(raw_q.to(device), 1e-6)
-            q = take_plates(q0, torch.tensor([0, 0] + list(range(2, 24)), device=device))
+            q = take_plates(q0, torch.tensor([0,0]+list(range(2,12)), device=device))
             for amp in (False, True):
                 if amp and device == "cuda" and not torch.cuda.is_bf16_supported():
                     continue
                 with self.subTest(device=device, bf16=amp):
-                    # Direct gradients to all four stored plate tensors.
-                    values = tuple(v.detach().requires_grad_() for v in p0.as_dict().values())
+                    values = tuple(v.detach().requires_grad_() for v in p0.tensors())
                     p = Plate(*values)
+                    pd = Plate(*(v.detach().double().requires_grad_() for v in values))
+                    qd = Plate(*(v.double() for v in q.tensors()))
+                    beta, h0, weight = .034, .05, .02
                     with torch.autocast(device, dtype=torch.bfloat16, enabled=amp):
-                        matrix = plate_cost_matrix(p, q, .02, .05, .02, pair_chunk=77)
-                        with patch.object(losses, "linear_sum_assignment",
+                        matrix = plate_cost_matrix(p,q,beta,h0,weight,pair_chunk=17)
+                        with patch.object(losses,"linear_sum_assignment",
                                           wraps=linear_sum_assignment) as solve:
-                            actual = match_plate_set(p, q, .02, .05, .02, pair_chunk=77)
+                            actual = match_plate_set(p,q,beta,h0,weight,pair_chunk=17)
                         solve.assert_called_once()
-                        # Replace only the matched-cost D4 kernel with the
-                        # old full live graph. The reference matrix uses
-                        # precisely the same detached numerical formula.
-                        with patch.object(losses, "_d4_corner_cost", full_graph_d4_reference):
-                            expected = match_plate_set(p, q, .02, .05, .02, pair_chunk=77)
-                    self.assertEqual(actual.terms.total.dtype, torch.float32)
-                    self.assertTrue(torch.equal(actual.row_indices, expected.row_indices))
-                    self.assertTrue(torch.equal(actual.col_indices, expected.col_indices))
-                    torch.testing.assert_close(actual.terms.total,
-                        matrix[actual.row_indices, actual.col_indices], rtol=0, atol=0)
-                    for v, w in zip(actual.terms, expected.terms):
-                        torch.testing.assert_close(v, w, rtol=0, atol=0)
-                    upstream = torch.linspace(-1., 2., len(raw_p), device=device)
-                    gradients = torch.autograd.grad(actual.terms.total, values, upstream)
-                    ref = torch.autograd.grad(expected.terms.total, values, upstream)
-                    for got, want in zip(gradients, ref):
-                        self.assertTrue(torch.isfinite(got).all().item())
-                        torch.testing.assert_close(got, want, rtol=0 if device == 'cpu' else 3e-6,
-                                                   atol=0 if device == 'cpu' else 2e-7)
+                    with torch.no_grad():
+                        reference = brute_matrix(pd,qd,beta,h0,weight)
+                    torch.testing.assert_close(matrix,reference.float(),rtol=4e-6,atol=2e-7)
+                    row, col = actual.row_indices, actual.col_indices
+                    self.assertEqual(actual.terms.total.dtype,torch.float32)
+                    torch.testing.assert_close(actual.terms.total,matrix[row,col])
+                    rr,cc = linear_sum_assignment(reference.cpu().numpy())
+                    torch.testing.assert_close(actual.terms.total.sum(),
+                                               reference[rr,cc].sum().float())
+                    # Compare the actual selected geometry gradient rather than
+                    # comparing two invocations of the same production helper.
+                    expected = torch.stack([direct_pair(pd,qd,i,j,beta,h0,weight)
+                                            for i,j in zip(row.tolist(),col.tolist())])
+                    upstream = torch.linspace(-.7,1.4,len(raw_p),device=device)
+                    gradients = torch.autograd.grad(actual.terms.total,values,upstream)
+                    ref = torch.autograd.grad(expected,pd.tensors(),upstream.double())
+                    for got,want in zip(gradients,ref):
+                        self.assertTrue(torch.isfinite(got).all())
+                        torch.testing.assert_close(got,want.float(),rtol=2e-5,atol=8e-7)
 
 
     def test_rotated_corner_residual_in_real_d4_matching_and_gradient(self):
@@ -1436,8 +1087,8 @@ class TestPlateSetMath(unittest.TestCase):
             match.terms.corner, matrix[match.row_indices, match.col_indices],
             rtol=0., atol=0.)
 
-    def test_d4_invariant_matching_and_vjp_in_ordinary_and_half_units(self):
-        """Exercise the shared production kernel, mixed units and actual VJP."""
+    def test_d4_invariant_matching_and_native_gradients(self):
+        """Exercise ordinary FP32 D4 invariance and the actual first gradient."""
         from torch.utils.checkpoint import checkpoint
 
         cases = (
@@ -1449,13 +1100,6 @@ class TestPlateSetMath(unittest.TestCase):
               [.637981653213501, .4606062173843384, -.7180643081665039]],
              [[.7, .4], [.4905431270599365, .3995074927806854]],
              (.02, .8)),
-            # EC-65 range: some individual distances need half units
-            # while ordinary candidates and the other board do not.
-            ([[1.1e38, 1.1e38, 0.], [0., 0., -2e37]],
-             [[3.2e38, 2.9e38], [1e36, 2e36]],
-             [[0., 0., -2e37], [0., 0., 2e37]],
-             [[1e36, 2e36], [1e36, 2e36]],
-             (.125, 3e38)),
         )
         r = torch.eye(3).repeat(2, 1, 1)
         h = torch.full((2, 1), .04)
@@ -1744,118 +1388,7 @@ class TestPlateSetMath(unittest.TestCase):
         ref_second, = torch.autograd.grad(ref_grad[0][0,0],leaves64[0])
         torch.testing.assert_close(second,ref_second.float(),rtol=3e-6,atol=1e-7)
 
-    def test_wide_corner_distance_preserves_real_hungarian_and_vjp(self):
-        # Every permutation of the first prediction contains a finite 3D
-        # vector with a norm above FP32_MAX. Its four-corner mean fits.
-        # The second prediction is ordinary; the targets are reversed.
-        from torch.utils.checkpoint import checkpoint
 
-        c = torch.tensor([[1.1e38,1.1e38,0.], [0.,0.,-2e37]], requires_grad=True)
-        e = torch.tensor([[3.2e38,2.9e38], [1e36,2e36]], requires_grad=True)
-        r = torch.eye(3).repeat(2,1,1)
-        h = torch.ones(2,1)
-        q = Plate(torch.tensor([[0.,0.,-2e37], [0.,0.,2e37]]), r,
-                  torch.tensor([[1e36,2e36], [1e36,2e36]]), h)
-        q64 = Plate(*(v.double() for v in q.as_dict().values()))
-        p = Plate(c,r,e,h)
-        for beta in (.125, 3e38):
-            for amp in (False, True):
-                with self.subTest(beta=beta, amp=amp):
-                    b = float(torch.tensor(beta))
-                    c64 = c.detach().double().requires_grad_()
-                    e64 = e.detach().double().requires_grad_()
-                    p64 = Plate(c64,r.double(),e64,h.double())
-                    expected = brute_matrix(p64,q64,b,1.,0.)
-                    rows, cols = linear_sum_assignment(expected.detach().numpy())
-                    self.assertEqual(cols.tolist(), [1,0])
-
-                    def recompute(center, extent):
-                        return matched_plate_terms(
-                            Plate(center,r,extent,h),
-                            take_plates(q,torch.tensor([1,0])),
-                            beta,1.,0.).corner
-
-                    with torch.autocast("cpu",dtype=torch.bfloat16,enabled=amp):
-                        for chunk in (1,8192):
-                            matrix = plate_cost_matrix(p,q,beta,1.,0.,pair_chunk=chunk)
-                            self.assertFalse(matrix.requires_grad)
-                            torch.testing.assert_close(matrix,expected.float(),
-                                                       rtol=4e-6,atol=0.)
-                        match = match_plate_set(p,q,beta,1.,0.,pair_chunk=1)
-                        replay = checkpoint(recompute,c,e,use_reentrant=False)
-                    self.assertEqual(match.col_indices.tolist(), [1,0])
-                    actual = match.terms.corner
-                    torch.testing.assert_close(actual,matrix[range(2),[1,0]],
-                                               rtol=0.,atol=0.)
-                    torch.testing.assert_close(replay,actual,rtol=0.,atol=0.)
-                    # +/- upstream above FP32_MAX/2 must not overflow
-                    # just because half-unit costs are restored.
-                    for upstream in (1.,3e38,-3e38):
-                        g = torch.full((2,),upstream)
-                        ref_grad = torch.autograd.grad(
-                            expected[rows,cols],(c64,e64),g.double(),retain_graph=True)
-                        actual_grad = torch.autograd.grad(actual,(c,e),g,retain_graph=True)
-                        replay_grad = torch.autograd.grad(replay,(c,e),g,retain_graph=True)
-                        for got, ref, ckpt in zip(actual_grad,ref_grad,replay_grad):
-                            self.assertTrue(torch.isfinite(got).all())
-                            torch.testing.assert_close(got,ref.float(),rtol=5e-6,atol=0.)
-                            torch.testing.assert_close(ckpt,got,rtol=0.,atol=0.)
-
-    def test_wide_corner_distance_selection_nonfinite_and_higher_derivatives(self):
-        # Wide nonwinning permutations must not rescale a perfectly
-        # matching permutation or create false gradients in that branch.
-        r = torch.eye(3)[None]
-        h = torch.ones(1,1)
-        e = torch.tensor([[3.2e38,3.2e38]])
-        center = torch.zeros(1,3,requires_grad=True)
-        p = Plate(center,r,e,h)
-        q = Plate(center.detach(),r,e,h)
-        cost = matched_plate_terms(p,q,.125,1.,0.).corner
-        grad, = torch.autograd.grad(cost,center)
-        self.assertEqual(cost.item(),0.)
-        torch.testing.assert_close(grad,torch.zeros_like(center),rtol=0.,atol=0.)
-
-        # All four selected distances overflow; beta/2 makes the final
-        # radial mean representable. The very small z-direction is lost
-        # if a replacement norm differentiates through scaled coordinates.
-        center = torch.tensor([[3e38,3e38,2e-10]],requires_grad=True)
-        e = torch.tensor([[1e36,2e36]])
-        p = Plate(center,r,e,h)
-        q = Plate(torch.zeros_like(center),r,e,h)
-        p64_center = center.detach().double().requires_grad_()
-        p64 = Plate(p64_center,r.double(),e.double(),h.double())
-        q64 = Plate(*(v.double() for v in q.as_dict().values()))
-        beta = float(torch.tensor(3e38))
-        expected = direct_pair(p64,q64,0,0,beta,1.,0.)
-        actual = match_plate_set(p,q,beta,1.,0.).terms.corner
-        g = torch.tensor([3e38])
-        actual_grad, = torch.autograd.grad(actual,center,g)
-        expected_grad, = torch.autograd.grad(expected,p64_center,g[0].double())
-        torch.testing.assert_close(actual,expected.float().reshape(1),rtol=4e-6,atol=0.)
-        self.assertNotEqual(actual_grad[0,2].item(),0.)
-        torch.testing.assert_close(actual_grad,expected_grad.float(),rtol=5e-6,atol=0.)
-        # Genuine overflow, and genuinely invalid input, are still errors
-        # at the real assignment boundary rather than clipped costs.
-        self.assertTrue(torch.isposinf(plate_cost_matrix(p,q,.125,1.,0.)).all())
-        with self.assertRaisesRegex(FloatingPointError,"non-finite matching cost"):
-            match_plate_set(p,q,.125,1.,0.)
-        for invalid in (float("inf"),float("nan")):
-            bad = Plate(torch.tensor([[invalid,0.,0.]]),r,e,h)
-            self.assertFalse(torch.isfinite(plate_cost_matrix(bad,q,beta,1.,0.)).all())
-            with self.assertRaisesRegex(FloatingPointError,"non-finite matching cost"):
-                match_plate_set(bad,q,beta,1.,0.)
-
-        # Ordinary, unique D4 solution with a quadratic radial cost:
-        # first and second derivatives must still be those of ||c||^2/(2*beta).
-        c = torch.tensor([[.1,.03,.2]],requires_grad=True)
-        e = torch.tensor([[.8,.35]])
-        q = Plate(torch.zeros_like(c),r,e,h)
-        value = matched_plate_terms(Plate(c,r,e,h),q,.7,1.,0.).corner
-        grad, = torch.autograd.grad(value.sum(),c,create_graph=True)
-        second, = torch.autograd.grad(grad.sum(),c)
-        torch.testing.assert_close(value,c.square().sum(dim=-1)/(2*.7),rtol=3e-6,atol=0.)
-        torch.testing.assert_close(grad,c/.7,rtol=3e-6,atol=0.)
-        torch.testing.assert_close(second,torch.full_like(c,1/.7),rtol=3e-6,atol=0.)
 
 
     def test_selected_corner_direction_signed_reduction(self):
@@ -2540,23 +2073,8 @@ class TestPlateSetMath(unittest.TestCase):
                         want = torch.autograd.grad(original.value,all_values,retain_graph=True)
                         for g,w in zip(got,want):
                             torch.testing.assert_close(g,w,rtol=0.,atol=0.)
-        # Physical corner component overflow: the real chosen eighth-unit
-        # vector, not an infinite delta, supplies the normalized slope.
-        r = torch.eye(3)[None]; e = torch.tensor([[1e36,2e36]])
+        r = torch.eye(3)[None]
         h = torch.ones(1,1)
-        c = torch.tensor([[2e38,1e38,0.]],requires_grad=True)
-        a = Plate(c,r,e,h)
-        b = Plate(torch.tensor([[-2e38,0.,0.]]),r,e,h)
-        d = torch.tensor([[1.,-.5,.25]])
-        delta = c.detach().double()-b.center.double()
-        expected = (delta*d.double()).sum(-1)/delta.norm(dim=-1)
-        primal = matched_plate_terms(a,b,3e38,1.,0.).corner
-        for grad in (True,False):
-            with torch.set_grad_enabled(grad), ad.dual_level():
-                dual = Plate(ad.make_dual(c,d),r,e,h)
-                value,tangent = ad.unpack_dual(matched_plate_terms(dual,b,3e38,1.,0.).corner)
-                torch.testing.assert_close(value,primal,rtol=0.,atol=0.)
-                torch.testing.assert_close(tangent,expected.float(),rtol=4e-6,atol=0.)
         # Mixed derivative of a unique quadratic selected corner objective.
         c = torch.tensor([[.1,.03,.2]],requires_grad=True)
         d = torch.tensor([[.5,-.25,.125]],requires_grad=True)
@@ -2937,40 +2455,40 @@ class TestPlateSetMath(unittest.TestCase):
                 torch.testing.assert_close(actual, expected.float(), rtol=4e-6, atol=0.)
                 torch.testing.assert_close(ckpt_grad, actual, rtol=0., atol=0.)
 
-    def test_radial_vjp_preserves_subnormal_and_tiny_slope_gradients(self):
-        unit = torch.nextafter(torch.tensor(0.), torch.tensor(1.)).item()
-        cases = [
-            ([0., unit, 2*unit, 3*unit, 4*unit, 8*unit], 4*unit,
-             [1., 1., -1., 1., .25, -2.]),
-            ([1e-20, 1e-18, 1e-8, 1e30, 2e30], 1e30,
-             [1e30, -1e30, 1e20, .5, -.5]),
-            ([unit, 1e-40, 1e-25, 2e38], 3e38,
-             [3e38, -3e38, 3e38, .5]),
-            ([0., .1, .3, .5, 2.], .5, [1., -2., .5, 3., -1.]),
-        ]
-        for values, beta, upstream in cases:
+    def test_native_radial_values_and_first_gradients(self):
+        # The stage's actual beta defines both value and slope, including
+        # the continuous transition and zero. Use independent FP64 math.
+        for beta in (.02, .034, .7, 1e30):
             with self.subTest(beta=beta):
-                x = torch.tensor(values, requires_grad=True)
-                g = torch.tensor(upstream)
+                if beta < 1.:
+                    values = [0., .25*beta, .999*beta, beta, 1.001*beta, 2*beta]
+                else:
+                    # Direct radial arithmetic must not square 1e20 first.
+                    values = [0., 1e20, 1e30, 2e30]
+                base = torch.tensor([values, values], dtype=torch.float32).T
+                x = base.detach().requires_grad_()
+                self.assertFalse(x.is_contiguous())
                 b = torch.tensor(beta).double()
                 d = x.detach().double()
-                expected = (g.double() * torch.where(d < b, d/b, 1.)).float()
+                upstream = torch.linspace(-.7, 1.3, x.numel()).reshape(x.shape)
+                expected = torch.where(d < b, d * (d / b) * .5, d - b * .5)
+                slope = torch.where(d < b, d / b, 1.)
                 with torch.autocast("cpu", dtype=torch.bfloat16):
                     actual = _rho(x, beta)
                 self.assertEqual(actual.dtype, torch.float32)
-                self.assertTrue(torch.isfinite(actual).all())
+                torch.testing.assert_close(actual, expected.float(), rtol=3e-6, atol=0.)
                 with torch.no_grad():
                     torch.testing.assert_close(actual, _rho(x, beta), rtol=0., atol=0.)
-                actual.backward(g)
-                self.assertTrue(torch.isfinite(x.grad).all())
-                torch.testing.assert_close(x.grad, expected, rtol=3e-6, atol=0.)
-        # At the ordinary non-boundary points the analytic slope must
-        # remain differentiable for callers constructing higher-order graphs.
-        x = torch.tensor([.1, .2, .6], requires_grad=True)
-        grad, = torch.autograd.grad(_rho(x, .5).sum(), x, create_graph=True)
-        hessian_row_sum, = torch.autograd.grad(grad.sum(), x)
-        torch.testing.assert_close(grad, torch.tensor([.2, .4, 1.]))
-        torch.testing.assert_close(hessian_row_sum, torch.tensor([2., 2., 0.]))
+                g, = torch.autograd.grad(actual, x, upstream)
+                torch.testing.assert_close(g, (slope*upstream.double()).float(),
+                                           rtol=3e-6, atol=0.)
+        empty = torch.empty(0, requires_grad=True)
+        self.assertEqual(_rho(empty, .02).shape, (0,))
+        _rho(empty, .02).sum().backward()
+        self.assertEqual(empty.grad.shape, (0,))
+        nonfinite = _rho(torch.tensor([float("nan"), float("inf")]), .02)
+        self.assertTrue(torch.isnan(nonfinite[0]))
+        self.assertTrue(torch.isposinf(nonfinite[1]))
 
     def test_nonnegative_mean_vjp_independent_of_forward_scale(self):
         x = torch.tensor([[1e38, 1e38, 1e38, 1e38],
@@ -2995,97 +2513,27 @@ class TestPlateSetMath(unittest.TestCase):
         with torch.no_grad():
             self.assertFalse(_mean_nonnegative(singleton, 1).requires_grad)
 
-    def test_real_matched_corner_and_thickness_vjp_at_tiny_beta(self):
-        # Both actual supervised heads use the same radial kernel.
-        # The reference is reversed to ensure actual Hungarian matching.
-        unit = torch.nextafter(torch.tensor(0.), torch.tensor(1.)).item()
-        beta = 4*unit
+    def test_real_matched_corner_and_thickness_gradients_at_stage_beta(self):
+        beta = .034
         base = axis_plates([0., 3.])
         center = base.center.clone()
-        center[0, 2] = 3*unit
+        center[0,2] = .75*beta
         center.requires_grad_()
-        h = torch.tensor([[2*unit], [8*unit]], requires_grad=True)
-        pred = Plate(center, base.rotation, base.extent, h)
-        ref = Plate(base.center.flip(0), base.rotation.flip(0),
-                    base.extent.flip(0), torch.tensor([[8*unit], [unit]]))
-        with torch.autocast("cpu", dtype=torch.bfloat16):
-            matrix = plate_cost_matrix(pred, ref, beta, 1., 1., pair_chunk=1)
-            match = match_plate_set(pred, ref, beta, 1., 1., pair_chunk=1)
-        self.assertEqual(match.col_indices.tolist(), [1, 0])
-        torch.testing.assert_close(match.terms.total,
-                                   matrix[match.row_indices, match.col_indices],
-                                   rtol=0., atol=0.)
+        h = torch.tensor([[.04+.25*beta], [.08]], requires_grad=True)
+        pred = Plate(center,base.rotation,base.extent,h)
+        ref = Plate(base.center.flip(0),base.rotation.flip(0),base.extent.flip(0),
+                    torch.tensor([[.08],[.04]]))
+        with torch.autocast("cpu",dtype=torch.bfloat16):
+            matrix = plate_cost_matrix(pred,ref,beta,1.,1.,pair_chunk=1)
+            match = match_plate_set(pred,ref,beta,1.,1.,pair_chunk=1)
+        self.assertEqual(match.col_indices.tolist(),[1,0])
+        torch.testing.assert_close(match.terms.total,matrix[match.row_indices,match.col_indices])
         match.terms.total.sum().backward()
-        torch.testing.assert_close(center.grad,
-                                   torch.tensor([[0., 0., .75], [0., 0., 0.]]),
-                                   rtol=0., atol=0.)
-        torch.testing.assert_close(h.grad, torch.tensor([[.25], [0.]]),
-                                   rtol=0., atol=0.)
+        torch.testing.assert_close(center.grad,torch.tensor([[0.,0.,.75],[0.,0.,0.]]))
+        torch.testing.assert_close(h.grad,torch.tensor([[.25],[0.]]))
 
 
-    def test_hungarian_anisotropic_displacement_vjp(self):
-        # The actual D4 minimum and CPU assignment participate. Relative
-        # corner offsets lie in XY, so all corresponding corner normals
-        # have the same tiny Z displacement. A large but finite incoming
-        # gradient recovers a representable derivative on that axis.
-        center = torch.tensor([[1e30, 0., 1e-30], [2e30, 0., 0.]],
-                              requires_grad=True)
-        rotation = torch.eye(3).repeat(2, 1, 1)
-        extent = torch.tensor([[1., .5], [.8, .4]])
-        thickness = torch.full((2, 1), .02)
-        pred = Plate(center, rotation, extent, thickness)
-        ref = Plate(torch.tensor([[2e30, 0., 0.], [0., 0., 0.]]),
-                    rotation.flip(0), extent.flip(0), thickness.flip(0))
-        matrix = plate_cost_matrix(pred, ref, .01, H0, .02, pair_chunk=1)
-        match = match_plate_set(pred, ref, .01, H0, .02, pair_chunk=1)
-        self.assertEqual(match.col_indices.tolist(), [1, 0])
-        torch.testing.assert_close(match.terms.total,
-                                   matrix[match.row_indices, match.col_indices],
-                                   rtol=0., atol=0.)
-        g = torch.tensor([1e30, 1.])
-        actual, = torch.autograd.grad(match.terms.total, center, g)
-        # First pair is in the linear radial SmoothL1 interval. Second
-        # pair is identical and has the selected zero subgradient.
-        d = center.detach()[0].double()
-        expected = torch.zeros_like(center)
-        expected[0] = (g[0].double() * d / torch.linalg.vector_norm(d)).float()
-        torch.testing.assert_close(actual, expected, rtol=3e-6, atol=0.)
-        self.assertGreater(actual[0, 2].item(), 0.)
 
-    def test_hungarian_tiny_displacement_preserves_directional_gradients(self):
-        # The actual FP32 corner loss is subnormal but the analytic center
-        # gradient is normal. Use a distinct second plate and reverse the
-        # target order, so the formal assignment and differentiable
-        # recomputation both participate. For an unchanged plate under
-        # translation, the minimum D4 corner correspondence is the
-        # identity and its quadratic loss gradient is delta / beta.
-        beta = .01
-        for scale in (1e-23, 1e-24):
-            with self.subTest(scale=scale):
-                center = torch.tensor([[3*scale, -4*scale, 0.],
-                                       [3., 0., 0.]], requires_grad=True)
-                r = torch.eye(3).repeat(2, 1, 1)
-                e = torch.tensor([[1., .5], [.8, .4]])
-                h = torch.full((2, 1), .02)
-                pred = Plate(center, r, e, h)
-                target = Plate(torch.tensor([[3., 0., 0.], [0., 0., 0.]]),
-                               r.flip(0), e.flip(0), h.flip(0))
-                with torch.autocast("cpu", dtype=torch.bfloat16):
-                    matrix = plate_cost_matrix(pred, target, beta, H0, .02,
-                                               pair_chunk=1)
-                    match = match_plate_set(pred, target, beta, H0, .02,
-                                            pair_chunk=1)
-                self.assertEqual(match.col_indices.tolist(), [1, 0])
-                self.assertGreater(matrix[0, 1].item(), 0.)
-                torch.testing.assert_close(match.terms.total,
-                                           matrix[match.row_indices, match.col_indices],
-                                           rtol=0., atol=0.)
-                match.terms.total.sum().backward()
-                expected = center.detach().double()
-                expected[1].zero_()
-                expected = (expected / beta).float()
-                torch.testing.assert_close(center.grad, expected,
-                                           rtol=3e-6, atol=0.)
 
 
     def test_small_plate_translation_invariance_and_gradients(self):
@@ -3200,9 +2648,8 @@ class TestPlateSetMath(unittest.TestCase):
         match.terms.total.sum().backward()
         torch.testing.assert_close(p.thickness.grad, torch.ones_like(p.thickness), rtol=2e-5, atol=0.)
 
-        # The mathematical quadratic term is finite even though x*x is not.
-        # Compare matching and matched gradients to independent float64 math.
-        for distance, beta in ((1e20, 1e30), (2e38, .1)):
+        # Compare ordinary quadratic and linear matching/gradients to FP64 math.
+        for distance, beta in ((.05, .1), (2., .1)):
             with self.subTest(distance=distance, beta=beta):
                 p, q = axis_plates([distance]), axis_plates([0.])
                 p.center.requires_grad_()
@@ -3284,20 +2731,14 @@ class TestPlateSetMath(unittest.TestCase):
         self.assertTrue(torch.isfinite(raw.grad).all())
         torch.testing.assert_close(raw.grad,torch.zeros_like(raw.grad),rtol=0,atol=0)
 
-    def test_large_representable_corner_distance_matches_and_backpropagates(self):
-        # Euclidean length 5e20 fits FP32, but its squared length does not.
-        # Both the no-grad assignment and differentiable matched cost must
-        # use the same stable radial distance, without changing the loss.
-        p = axis_plates([0.])
+    def test_unrepresentable_radial_distance_rejected_by_matching(self):
+        # Ordinary FP32 norm does not promise extreme-range recovery.
+        # Never turn an overflowed matching cost into a finite candidate.
+        p = axis_plates([3e20])
         q = axis_plates([0.])
-        center = torch.tensor([[3e20, 4e20, 0.]], requires_grad=True)
-        p = Plate(center, p.rotation, p.extent, p.thickness)
-        matrix = plate_cost_matrix(p, q, .02, H0, .02)
-        match = match_plate_set(p, q, .02, H0, .02)
-        torch.testing.assert_close(matrix, torch.tensor([[5e20]]), rtol=2e-6, atol=0.)
-        torch.testing.assert_close(match.terms.total, matrix.flatten())
-        match.terms.total.sum().backward()
-        torch.testing.assert_close(center.grad, torch.tensor([[.6, .8, 0.]]))
+        self.assertFalse(torch.isfinite(plate_cost_matrix(p,q,.02,H0,.02)).all())
+        with self.assertRaisesRegex(FloatingPointError,"matching cost"):
+            match_plate_set(p,q,.02,H0,.02)
 
     def test_radial_smooth_l1_and_thickness_scale(self):
         p = axis_plates([0.0],thickness=.06)
@@ -3363,10 +2804,8 @@ class TestPlateSetMath(unittest.TestCase):
                 old_grad, = torch.autograd.grad(old, centers, retain_graph=True)
                 actual_grad, = torch.autograd.grad(value, centers)
                 torch.testing.assert_close(actual_grad, old_grad, rtol=0., atol=0.)
-                expected_z = -float(ref_center[0, 2]) / float(
-                    torch.tensor(beta)) * weight / 2.
-                torch.testing.assert_close(actual_grad[0, 2],
-                    actual_grad.new_tensor(expected_z), rtol=3e-6, atol=0.)
+                # The stage reducer must not change the incoming native
+                # radial derivative, even if the tiny radius rounds to zero.
                 self.assertTrue(torch.isfinite(actual_grad).all())
 
         # A mixed row can contain normal FP32 costs even though its
@@ -3941,179 +3380,7 @@ class TestTrainingSequence(unittest.TestCase):
 
 class TestRealSampleSupervision(unittest.TestCase):
 
-    def test_real_selected_plate_mean_at_unit_stage_weight(self):
-        """EC-145: the corrected multi-plate mean reaches actual N+1 training."""
-        from rgformer.geometry import stack_plates
 
-        cfg = load_training_config(ROOT / "configs/smoke.yaml")
-        u, beta = 2.**-149, 1.
-        seed = derive_seed(cfg["train"]["seed"], "space_sampling")
-        with SnapshotIndex(cfg["data"]["database"]) as index:
-            h0 = index.metadata.thickness_scale(cfg["geometry"]["size_floor_normalized"])
-            sample = PlateDataset(index, cfg["data"]["num_points"],
-                cfg["data"]["sampling"]["grid_resolution"], seed)[1]
-        points, mask = sample["points"][None], sample["point_mask"][None]
-        effective = dict(plate=1., eos=u, smooth_l1_beta=beta, thickness_weight=0.)
-        for amp, cp in (("fp32", False), ("bf16", True)):
-            with self.subTest(amp=amp, checkpoint=cp):
-                torch.manual_seed(145)
-                model = RGFormer(cfg["model"], cfg["geometry"]).train()
-                model.initialize_for_training(h0)
-                model.set_runtime(sampling_seed=seed,
-                    grid_resolution=cfg["data"]["sampling"]["grid_resolution"],
-                    compute=cfg["compute"],
-                    checkpoint=dict.fromkeys(("encoder", "structure", "decoder"), cp))
-                heads = model.prediction_heads
-                with torch.no_grad():
-                    for name in ("center", "rotation", "extent", "thickness", "eos"):
-                        getattr(heads, name).last.weight.zero_()
-                    heads.center.last.bias.zero_()
-                    heads.eos.last.bias.zero_()
-                rng = torch.random.get_rng_state()
-                with torch.no_grad(), torch.autocast(
-                        "cpu", dtype=torch.bfloat16, enabled=amp == "bf16"):
-                    memory = model.encode(points, mask)
-                    state = model.init_decode_state(memory)
-                    prev, plates = None, []
-                    for _ in range(2):
-                        out, state = model.decode_step(memory, state, prev_plate=prev)
-                        prev = out.plate
-                        plates.append(prev)
-                    baseline = stack_plates(plates)
-                del memory, state, out, prev, plates
-                target_c = baseline.center.clone()
-                target_c[:, 2] = torch.tensor([2.**-75, 2.**-74])
-                target = Plate(target_c, baseline.rotation, baseline.extent, baseline.thickness)
-                dz = (baseline.center.double()-target_c.double())[:, 2]
-                pair_ref = dz.square() / 2
-                self.assertEqual(pair_ref.float().view(torch.int32).tolist(), [0, 1])
-                self.assertEqual(pair_ref.float().mean().item(), 0.)
-                expected = pair_ref.mean().float()
-                self.assertEqual(expected.item(), u)
-                matrix = plate_cost_matrix(baseline, target, beta, h0, 0.)
-                torch.testing.assert_close(matrix, pair_ref.float().expand(2, 2),
-                                           rtol=0., atol=0.)
-                torch.random.set_rng_state(rng)
-                seen = []
-                def capture(_module, _args, output):
-                    output.plate.center.retain_grad()
-                    seen.append(output)
-                handle = heads.register_forward_hook(capture)
-                try:
-                    result = sample_training_loss(model, points, mask, target,
-                        amp=amp, h0=h0, effective_loss=effective)
-                    self.assertEqual(len(seen), 3)
-                    self.assertEqual(result.metrics["loss_plate"].item(), u)
-                    # EC-146: the independent Plate metric still rounds to u,
-                    # but .625u + ln(2)*u is 1.318...u, not 2u.
-                    expected_total = (pair_ref.mean() + math.log(2.) * u).float()
-                    self.assertEqual(expected_total.item(), u)
-                    self.assertEqual(result.loss.item(), expected_total.item())
-                    self.assertEqual(result.metrics["loss"].item(), u)
-                    self.assertFalse(result.metrics["loss_plate"].requires_grad)
-                    result.loss.backward()
-                    actual = torch.cat([out.plate.center.grad for out in seen[:2]])
-                    torch.testing.assert_close(actual[:, 2].sort().values,
-                        (dz / 2).float().sort().values, rtol=2e-6, atol=0.)
-                    torch.testing.assert_close(heads.center.last.bias.grad[2],
-                                               (dz / 2).sum().float(),
-                                               rtol=2e-6, atol=0.)
-                    self.assertTrue(torch.isfinite(heads.center.last.weight.grad).all())
-                    self.assertIsNone(seen[2].plate.center.grad)
-                finally:
-                    handle.remove()
-
-    def test_real_joint_tiny_plate_cost_reaches_training_loss(self):
-        """EC-144: the corrected metric and selected VJP reach real N+1."""
-        from rgformer.geometry import stack_plates
-
-        cfg = load_training_config(ROOT / "configs/smoke.yaml")
-        u, beta, stage = 2.**-149, float(torch.tensor(.02)), 2.**100
-        seed = derive_seed(cfg["train"]["seed"], "space_sampling")
-        with SnapshotIndex(cfg["data"]["database"]) as index:
-            h0 = index.metadata.thickness_scale(cfg["geometry"]["size_floor_normalized"])
-            sample = PlateDataset(index, cfg["data"]["num_points"],
-                cfg["data"]["sampling"]["grid_resolution"], seed)[1]
-        h0 = float(torch.tensor(h0))
-        points, mask = sample["points"][None], sample["point_mask"][None]
-        effective = dict(plate=stage, eos=1e-30, smooth_l1_beta=beta,
-                         thickness_weight=u)
-        for amp, cp in (("fp32", False), ("bf16", True)):
-            with self.subTest(amp=amp, checkpoint=cp):
-                torch.manual_seed(144)
-                model = RGFormer(cfg["model"], cfg["geometry"]).train()
-                model.initialize_for_training(h0)
-                model.set_runtime(sampling_seed=seed,
-                    grid_resolution=cfg["data"]["sampling"]["grid_resolution"],
-                    compute=cfg["compute"],
-                    checkpoint=dict.fromkeys(("encoder", "structure", "decoder"), cp))
-                heads = model.prediction_heads
-                # Only calibrate actual final affine maps, so both ADD
-                # predictions have identical deterministic geometry.
-                # The real own-history encoder/decoder and EOS stay live.
-                with torch.no_grad():
-                    for name in ("center", "rotation", "extent", "thickness", "eos"):
-                        getattr(heads, name).last.weight.zero_()
-                    heads.center.last.bias.zero_()
-                rng = torch.random.get_rng_state()
-                with torch.no_grad(), torch.autocast(
-                        "cpu", dtype=torch.bfloat16, enabled=amp == "bf16"):
-                    memory = model.encode(points, mask)
-                    state = model.init_decode_state(memory)
-                    prev, plates = None, []
-                    for _ in range(2):
-                        out, state = model.decode_step(memory, state, prev_plate=prev)
-                        prev = out.plate
-                        plates.append(prev)
-                    baseline = stack_plates(plates)
-                del memory, state, out, prev, plates
-                target_c = baseline.center.clone()
-                target_c[:, 2] += (2*beta*.35*u)**.5
-                target_h = baseline.thickness + h0*.36
-                target = Plate(target_c, baseline.rotation, baseline.extent, target_h)
-                dz = (baseline.center.double()-target_c.double())[:, 2]
-                ratio = (baseline.thickness.double()-target_h.double()).abs()/h0
-                cc = dz.square()/(2*beta)
-                hc = u*(ratio-beta/2)
-                expected = ((cc[:,None]+hc).mean()*stage).float()
-                self.assertTrue(cc.float().eq(0.).all())
-                self.assertTrue(hc.float().eq(0.).all())
-                self.assertTrue(plate_cost_matrix(baseline, target, beta, h0, u).eq(u).all())
-                torch.random.set_rng_state(rng)
-                seen = []
-                def capture(_module, _args, output):
-                    output.plate.center.retain_grad()
-                    output.plate.thickness.retain_grad()
-                    seen.append(output)
-                handle = heads.register_forward_hook(capture)
-                try:
-                    result = sample_training_loss(model, points, mask, target,
-                        amp=amp, h0=h0, effective_loss=effective)
-                    self.assertEqual(len(seen), 3)
-                    self.assertEqual(result.metrics["loss_plate"].item(), u)
-                    self.assertEqual(result.metrics["corner_loss"].item(), 0.)
-                    self.assertEqual(result.metrics["weighted_thickness_loss"].item(), 0.)
-                    torch.testing.assert_close(result.loss,
-                        expected+result.metrics["loss_eos"]*effective["eos"],
-                        rtol=4e-6, atol=0.)
-                    result.loss.backward()
-                    gc = torch.cat([out.plate.center.grad for out in seen[:2]])
-                    gh = torch.cat([out.plate.thickness.grad for out in seen[:2]])
-                    expected_c = (dz*stage/(2*beta)).float()
-                    expected_h = torch.full_like(gh, -u*stage/(2*h0))
-                    torch.testing.assert_close(gc[:, 2], expected_c, rtol=4e-6, atol=0.)
-                    torch.testing.assert_close(gh, expected_h, rtol=4e-6, atol=0.)
-                    self.assertTrue(gc[:, :2].eq(0.).all())
-                    self.assertIsNone(seen[2].plate.center.grad)
-                    self.assertIsNone(seen[2].plate.thickness.grad)
-                    torch.testing.assert_close(heads.center.last.bias.grad[2],
-                                               expected_c.sum(), rtol=4e-6, atol=0.)
-                    raw = seen[0].geometry_raw.detach()[0,-1].double()
-                    slope = 1. if raw > 20. else torch.sigmoid(raw)
-                    torch.testing.assert_close(heads.thickness.last.bias.grad[0],
-                        (expected_h.double().sum()*slope).float(), rtol=4e-6, atol=0.)
-                finally:
-                    handle.remove()
 
     def _sample(self, device, amp, cp):
         torch.manual_seed(419)
@@ -4171,94 +3438,8 @@ class TestRealSampleSupervision(unittest.TestCase):
         self.assertIsNotNone(u.grad)
         self.assertGreater(u.grad.abs().sum().item(),0.)
 
-    def test_real_tiny_d4_mean_reaches_prediction_heads(self):
-        """EC-138's nonzero stored cost and live prediction-head gradients."""
-        self._check_real_tiny_d4_stage_mean(.49, 1.49, 1.)
 
 
-    def test_real_subnormal_stage_corner_vjp_reaches_fp32_head(self):
-        """EC-143 selected-corner VJP through the actual N+1 decoder."""
-        from rgformer.geometry import stack_plates
-
-        cfg = load_training_config(ROOT / "configs/smoke.yaml")
-        seed = derive_seed(cfg["train"]["seed"], "space_sampling")
-        with SnapshotIndex(cfg["data"]["database"]) as index:
-            h0 = index.metadata.thickness_scale(cfg["geometry"]["size_floor_normalized"])
-            sample = PlateDataset(index, cfg["data"]["num_points"],
-                cfg["data"]["sampling"]["grid_resolution"], seed)[1]
-        self.assertEqual(sample["target_plates"]["center"].shape[0], 2)
-        points, mask = sample["points"][None], sample["point_mask"][None]
-        u = 2.**-149
-        effective = dict(plate=5*u, eos=1e-30, smooth_l1_beta=.02,
-                         thickness_weight=0.)
-        for amp, cp in (("fp32",False),("bf16",True)):
-            with self.subTest(amp=amp, checkpoint=cp):
-                torch.manual_seed(143)
-                model = RGFormer(cfg["model"],cfg["geometry"]).train()
-                model.initialize_for_training(h0)
-                model.set_runtime(sampling_seed=seed,
-                    grid_resolution=cfg["data"]["sampling"]["grid_resolution"],
-                    compute=cfg["compute"],
-                    checkpoint=dict.fromkeys(("encoder","structure","decoder"),cp))
-                heads = model.prediction_heads
-                # Calibrate the real final affine maps, without replacing
-                # encoding, own-history decoding, matching or supervision.
-                # The center gradient cannot be obscured by other heads'
-                # feedback into earlier predicted geometry.
-                with torch.no_grad():
-                    for name in ("center","rotation","extent","thickness","eos"):
-                        getattr(heads,name).last.weight.zero_()
-                    heads.center.last.bias.zero_()
-                rng = torch.random.get_rng_state()
-                with torch.no_grad(), torch.autocast(
-                        "cpu",dtype=torch.bfloat16,enabled=amp=="bf16"):
-                    memory = model.encode(points,mask)
-                    state = model.init_decode_state(memory)
-                    prev, plates = None,[]
-                    for _ in range(2):
-                        out,state = model.decode_step(memory,state,prev_plate=prev)
-                        prev = out.plate
-                        plates.append(prev)
-                    baseline = stack_plates(plates)
-                del memory,state,out,prev,plates
-                target = Plate(baseline.center + torch.tensor([0.,0.,.2]),
-                               baseline.rotation,baseline.extent,baseline.thickness)
-                torch.random.set_rng_state(rng)
-                seen = []
-                def capture(_module,_args,output):
-                    output.plate.center.retain_grad()
-                    seen.append(output)
-                handle = heads.register_forward_hook(capture)
-                try:
-                    result = sample_training_loss(model,points,mask,target,
-                        amp=amp,h0=h0,effective_loss=effective)
-                    self.assertEqual(len(seen),3)
-                    self.assertTrue(all(out.plate.center.dtype == torch.float32 for out in seen))
-                    self.assertTrue(all(out.plate.center.eq(0.).all() for out in seen))
-                    torch.testing.assert_close(result.metrics["corner_loss"],
-                        torch.tensor(.19),rtol=3e-6,atol=0.)
-                    torch.testing.assert_close(result.loss,
-                        effective["plate"]*result.metrics["loss_plate"]
-                        + effective["eos"]*result.metrics["loss_eos"],rtol=0.,atol=0.)
-                    result.loss.backward()
-                    # Correctly round each physical selected-corner VJP,
-                    # then sum the four contributions in the live center
-                    # Jacobian, rather than claiming a single rounded
-                    # reference for the entire subnormal gradient graph.
-                    expected_corner = torch.tensor(-5*u/8)
-                    self.assertEqual(expected_corner.item(),-u)
-                    expected_center = torch.tensor([[0.,0.,4*expected_corner.item()]])
-                    for out in seen[:2]:
-                        torch.testing.assert_close(out.plate.center.grad,expected_center,
-                                                   rtol=0.,atol=0.)
-                    self.assertIsNone(seen[2].plate.center.grad)
-                    torch.testing.assert_close(heads.center.last.bias.grad,
-                        (2*expected_center).flatten(),rtol=0.,atol=0.)
-                    self.assertTrue(torch.isfinite(heads.center.last.weight.grad).all())
-                    self.assertTrue(heads.center.last.weight.grad.ne(0.).any())
-                    self.assertTrue(torch.isfinite(heads.eos.last.bias.grad).all())
-                finally:
-                    handle.remove()
 
     def test_real_tiny_stage_mean_thickness_vjp_reaches_head(self):
         """Actual two ADDs + terminal EOS, not a replacement loss/model."""
@@ -4428,188 +3609,8 @@ class TestRealSampleSupervision(unittest.TestCase):
                 finally:
                     handle.remove()
 
-    def test_real_stage_weight_recovers_zero_stored_corner_mean(self):
-        """Actual N+1: every stored matched cost is zero, stage loss is not."""
-        self._check_real_tiny_d4_stage_mean(.15, .35, 0.)
 
-    def _check_real_tiny_d4_stage_mean(self, low_factor, high_factor, stored_factor):
-        from rgformer.geometry import stack_plates
 
-        cfg = load_training_config(ROOT / "configs/smoke.yaml")
-        u = 2. ** -149
-        beta = float(torch.tensor(.02))
-        weight = 2. ** 100
-        low = (2 * beta * low_factor * u) ** .5
-        high = (2 * beta * high_factor * u) ** .5
-        effective = dict(plate=weight, eos=1e-30, smooth_l1_beta=beta,
-                         thickness_weight=0.)
-        seed = derive_seed(cfg["train"]["seed"], "space_sampling")
-        with SnapshotIndex(cfg["data"]["database"]) as index:
-            h0 = index.metadata.thickness_scale(cfg["geometry"]["size_floor_normalized"])
-            sample = PlateDataset(index, cfg["data"]["num_points"],
-                cfg["data"]["sampling"]["grid_resolution"], seed)[1]
-        points, mask = sample["points"][None], sample["point_mask"][None]
-
-        for amp, cp in (("fp32", False), ("bf16", True)):
-            with self.subTest(amp=amp, checkpoint=cp):
-                torch.manual_seed(138)
-                model = RGFormer(cfg["model"], cfg["geometry"]).train()
-                model.initialize_for_training(h0)
-                model.set_runtime(sampling_seed=seed,
-                    grid_resolution=cfg["data"]["sampling"]["grid_resolution"],
-                    compute=cfg["compute"],
-                    checkpoint=dict.fromkeys(("encoder", "structure", "decoder"), cp))
-                heads = model.prediction_heads
-                with torch.no_grad():
-                    for name in ("center", "rotation", "extent", "thickness"):
-                        getattr(heads, name).last.weight.zero_()
-                    heads.center.last.bias.copy_(torch.tensor([0., 0., (low + high) / 2]))
-                    width = heads.extent_init[1]
-                    angle = (high - low) / width
-                    heads.rotation.last.bias.copy_(
-                        torch.tensor([1., 0., 0., 0., 1., angle]))
-                rng = torch.random.get_rng_state()
-                with torch.autocast("cpu", dtype=torch.bfloat16, enabled=amp == "bf16"):
-                    memory = model.encode(points, mask)
-                    state = model.init_decode_state(memory)
-                    prev, plates = None, []
-                    for _ in range(2):
-                        out, state = model.decode_step(memory, state, prev_plate=prev)
-                        prev = out.plate
-                        plates.append(Plate(*(v.detach() for v in prev.as_dict().values())))
-                del memory, state, out, prev
-                baseline = stack_plates(plates)
-                center = baseline.center.clone()
-                center[0].zero_()
-                rotation = baseline.rotation.clone()
-                rotation[0] = torch.eye(3)
-                target = Plate(center, rotation, baseline.extent, baseline.thickness)
-                # Reference uses actual stored prediction geometry, not
-                # an assumed exact softplus width or exact 6D normalization.
-                z = baseline.center.double()[0, 2]
-                signed = torch.tensor([-1., -1., 1., 1.], dtype=torch.float64)
-                v = baseline.rotation.double()[0, 2, 1]
-                half_width = baseline.extent.double()[0, 1] / 2
-                delta = z + signed * half_width * v
-                radial = delta.square() / (2 * beta)
-                self.assertEqual(radial.float().mean().item(), 0.)
-                stored = stored_factor * u
-                self.assertEqual(radial.mean().float().item(), stored)
-                matrix = plate_cost_matrix(baseline, target, beta, h0, 0.)
-                torch.testing.assert_close(matrix, torch.tensor([[stored, 0.], [stored, 0.]]),
-                                           rtol=0., atol=0.)
-                expected_loss = (radial.mean() * weight / 2).float()
-                self.assertGreater(expected_loss.item(), 0.)
-                expected_center = (delta.mean() * weight / (2 * beta)).float()
-                expected_rotation = ((delta * signed).mean() * half_width
-                                     * weight / (2 * beta)).float()
-                torch.random.set_rng_state(rng)
-                seen = []
-                def capture(_module, _args, output):
-                    output.plate.center.retain_grad()
-                    output.plate.rotation.retain_grad()
-                    seen.append(output.plate)
-                handle = heads.register_forward_hook(capture)
-                try:
-                    result = sample_training_loss(model, points, mask, target,
-                        amp=amp, h0=h0, effective_loss=effective)
-                    self.assertEqual(len(seen), 3)
-                    self.assertEqual(result.metrics["loss_plate"].item(), 0.)
-                    torch.testing.assert_close(result.loss,
-                        expected_loss + result.metrics["loss_eos"] * effective["eos"],
-                        rtol=3e-6, atol=0.)
-                    result.loss.backward()
-                    center_grad = seen[0].center.grad[0, 2] + seen[1].center.grad[0, 2]
-                    rotation_grad = (seen[0].rotation.grad[0, 2, 1]
-                                     + seen[1].rotation.grad[0, 2, 1])
-                    torch.testing.assert_close(center_grad, expected_center,
-                                               rtol=3e-6, atol=0.)
-                    torch.testing.assert_close(rotation_grad, expected_rotation,
-                                               rtol=3e-6, atol=0.)
-                    torch.testing.assert_close(heads.center.last.bias.grad[2],
-                                               expected_center, rtol=3e-6, atol=0.)
-                    torch.testing.assert_close(heads.rotation.last.bias.grad[5],
-                                               expected_rotation, rtol=3e-6, atol=0.)
-                finally:
-                    handle.remove()
-
-    def test_real_subnormal_corner_radius_reaches_center_head(self):
-        """Two actual ADDs, matching, weighted Plate loss and full backward."""
-        from rgformer.geometry import stack_plates
-
-        cfg = load_training_config(ROOT / "configs/smoke.yaml")
-        u = 2. ** -149
-        weight = 2. ** 100
-        effective = dict(plate=weight, eos=1e-30, smooth_l1_beta=2*u,
-                         thickness_weight=0.)
-        seed = derive_seed(cfg["train"]["seed"], "space_sampling")
-        with SnapshotIndex(cfg["data"]["database"]) as index:
-            h0 = index.metadata.thickness_scale(cfg["geometry"]["size_floor_normalized"])
-            sample = PlateDataset(index, cfg["data"]["num_points"],
-                cfg["data"]["sampling"]["grid_resolution"], seed)[1]
-        points, mask = sample["points"][None], sample["point_mask"][None]
-        for amp, cp in (("fp32", False), ("bf16", True)):
-            with self.subTest(amp=amp, checkpoint=cp):
-                torch.manual_seed(137)
-                model = RGFormer(cfg["model"], cfg["geometry"]).train()
-                model.initialize_for_training(h0)
-                model.set_runtime(sampling_seed=seed,
-                    grid_resolution=cfg["data"]["sampling"]["grid_resolution"],
-                    compute=cfg["compute"],
-                    checkpoint=dict.fromkeys(("encoder", "structure", "decoder"), cp))
-                heads = model.prediction_heads
-                with torch.no_grad():
-                    for name in ("center", "rotation", "extent", "thickness"):
-                        getattr(heads, name).last.weight.zero_()
-                    heads.center.last.bias.copy_(torch.tensor([u, -u, u]))
-                    heads.rotation.last.bias.copy_(torch.tensor([1., 0., 0., 0., 1., 0.]))
-                rng = torch.random.get_rng_state()
-                with torch.autocast("cpu", dtype=torch.bfloat16, enabled=amp == "bf16"):
-                    memory = model.encode(points, mask)
-                    state = model.init_decode_state(memory)
-                    prev, plates = None, []
-                    for _ in range(2):
-                        out, state = model.decode_step(memory, state, prev_plate=prev)
-                        prev = out.plate
-                        plates.append(Plate(*(v.detach() for v in prev.as_dict().values())))
-                del memory, state, out, prev
-                baseline = stack_plates(plates)
-                torch.testing.assert_close(baseline.center,
-                    torch.tensor([[u,-u,u],[u,-u,u]]), rtol=0., atol=0.)
-                center = baseline.center.clone()
-                center[0].zero_()
-                target = Plate(center, baseline.rotation, baseline.extent,
-                               baseline.thickness)
-                # One 0.75*u radial cost rounds to u for matching;
-                # the other is identical. EC-139 weights the selected
-                # pre-rounding radial mean, while the metric stays FP32.
-                expected_loss = torch.tensor(.75 * u * weight / 2)
-                expected_grad = torch.tensor([1., -1., 1.]) * (weight / 4)
-                torch.random.set_rng_state(rng)
-                seen = []
-                def capture(_module, _args, output):
-                    output.plate.center.retain_grad()
-                    seen.append(output.plate.center)
-                handle = heads.register_forward_hook(capture)
-                try:
-                    matrix = plate_cost_matrix(baseline, target, 2*u, h0, 0.)
-                    torch.testing.assert_close(matrix,
-                        torch.tensor([[u,0.],[u,0.]]), rtol=0., atol=0.)
-                    result = sample_training_loss(model, points, mask, target,
-                        amp=amp, h0=h0, effective_loss=effective)
-                    self.assertEqual(len(seen), 3)
-                    self.assertEqual(result.metrics["loss_plate"].item(), 0.)
-                    torch.testing.assert_close(result.loss,
-                        expected_loss + result.metrics["loss_eos"] * effective["eos"],
-                        rtol=3e-6, atol=0.)
-                    result.loss.backward()
-                    torch.testing.assert_close(seen[0].grad[0] + seen[1].grad[0],
-                                               expected_grad, rtol=3e-6, atol=0.)
-                    torch.testing.assert_close(heads.center.last.bias.grad,
-                                               expected_grad, rtol=3e-6, atol=0.)
-                    self.assertTrue(torch.isfinite(heads.center.last.weight.grad).all())
-                finally:
-                    handle.remove()
 
     def test_real_narrow_rotated_width_residual_reaches_prediction_head(self):
         """Actual N+1 supervision, including BF16 decoder checkpoint."""
@@ -4694,98 +3695,6 @@ class TestRealSampleSupervision(unittest.TestCase):
                 finally:
                     handle.remove()
 
-    def test_real_weighted_plate_tail_reaches_training_loss(self):
-        # Actual two-plate RGFormer and actual resolved stage coefficient.
-        # Create a deterministic near-exact synthetic reference from its
-        # own predicted geometry, with one controlled tiny translation.
-        # No production path is replaced; this is a precision diagnostic,
-        # not an industrial object or evidence of learning quality.
-        from rgformer.geometry import stack_plates
-        cfg = load_training_config(ROOT / "configs/smoke.yaml")
-        weight = 2.0 ** 100
-        cfg["train"]["stages"][0]["train"] = {
-            "loss_scale": {"plate": weight / cfg["loss"]["plate"],
-                           "eos": 1e-30 / cfg["loss"]["eos"]}}
-        effective = resolve_stages(cfg)[0].effective_loss
-        self.assertEqual(effective["plate"], weight)
-        beta = effective["smooth_l1_beta"]
-        shift = (2. * float(torch.tensor(beta)) * 2. ** -149) ** .5
-        seed = derive_seed(cfg["train"]["seed"], "space_sampling")
-        with SnapshotIndex(cfg["data"]["database"]) as index:
-            h0 = index.metadata.thickness_scale(cfg["geometry"]["size_floor_normalized"])
-            sample = PlateDataset(index, cfg["data"]["num_points"],
-                cfg["data"]["sampling"]["grid_resolution"], seed)[1]
-        points, mask = sample["points"][None], sample["point_mask"][None]
-        for amp, cp in (("fp32", False), ("bf16", True)):
-            with self.subTest(amp=amp, checkpoint=cp):
-                torch.manual_seed(135)
-                model = RGFormer(cfg["model"], cfg["geometry"]).train()
-                model.initialize_for_training(h0)
-                model.set_runtime(sampling_seed=seed,
-                    grid_resolution=cfg["data"]["sampling"]["grid_resolution"],
-                    compute=cfg["compute"],
-                    checkpoint=dict.fromkeys(("encoder", "structure", "decoder"), cp))
-                last = model.prediction_heads.center.last
-                with torch.no_grad():
-                    # Exactly zero centers allow a representable tiny
-                    # reference offset without loss on assignment.
-                    last.weight.zero_()
-                    last.bias.zero_()
-                # A no-grad calibration can use different native kernels.
-                # Build the reference on the same live, checkpoint-enabled
-                # execution path, then detach and release its whole graph.
-                rng = torch.random.get_rng_state()
-                with torch.autocast("cpu", dtype=torch.bfloat16, enabled=amp == "bf16"):
-                    memory = model.encode(points, mask)
-                    state = model.init_decode_state(memory)
-                    prev = None
-                    plates = []
-                    for _ in range(2):
-                        out, state = model.decode_step(memory, state, prev_plate=prev)
-                        prev = out.plate
-                        plates.append(Plate(*(v.detach() for v in prev.as_dict().values())))
-                del memory, state, out, prev
-                with torch.no_grad():
-                    baseline = stack_plates(plates)
-                    target_center = baseline.center.clone()
-                    target_center[0, 2] = shift
-                    target = Plate(target_center, baseline.rotation,
-                                   baseline.extent, baseline.thickness)
-                    match = match_plate_set(baseline, target, beta, h0,
-                                            effective["thickness_weight"])
-                    costs = match.terms.total
-                    self.assertEqual(sorted(costs.view(torch.int32).tolist()), [0, 1])
-                    expected_plate = (target_center[0, 2].double().square()
-                                      * weight / (4 * float(torch.tensor(beta)))).float()
-                torch.random.set_rng_state(rng)
-                seen = []
-                def capture(_module, _args, output):
-                    output.plate.center.retain_grad()
-                    seen.append(output.plate.center)
-                handle = model.prediction_heads.register_forward_hook(capture)
-                try:
-                    result = sample_training_loss(model, points, mask, target,
-                        amp=amp, h0=h0, effective_loss=effective)
-                    self.assertEqual(len(seen), 3)
-                    self.assertEqual(result.metrics["loss_plate"].item(), 0.)
-                    eos = result.metrics["loss_eos"] * effective["eos"]
-                    self.assertGreater(expected_plate.item(), 0.)
-                    torch.testing.assert_close(result.loss, expected_plate + eos,
-                                               rtol=3e-7, atol=0.)
-                    result.loss.backward()
-                    self.assertTrue(torch.isfinite(last.bias.grad).all())
-                    self.assertTrue(torch.isfinite(last.weight.grad).all())
-                    self.assertGreater(last.bias.grad.abs().max().item(), 0.)
-                    expected_z = -float(target_center[0, 2]) / float(
-                        torch.tensor(beta)) * weight / 2.
-                    torch.testing.assert_close(last.bias.grad[2],
-                        last.bias.grad.new_tensor(expected_z), rtol=5e-6, atol=0.)
-                    self.assertIsNotNone(seen[0].grad)
-                    self.assertIsNotNone(seen[1].grad)
-                    self.assertTrue(torch.isfinite(seen[0].grad).all())
-                    self.assertTrue(torch.isfinite(seen[1].grad).all())
-                finally:
-                    handle.remove()
 
 
 
