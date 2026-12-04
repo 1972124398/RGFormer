@@ -56,6 +56,11 @@ class TestConfiguration(unittest.TestCase):
         self.assertEqual(stages[1].effective_loss["plate"],1)
         stages[0].config["model"]["stem"]["tokens"]=1
         self.assertEqual(stages[1].config["model"]["stem"]["tokens"],1024)
+        stages[0].config["train"]["optimizer"]["betas"][0] = 0.1
+        stages[0].config["data"]["sampling"]["grid_resolution"] = 1
+        self.assertEqual(stages[1].config["train"]["optimizer"]["betas"], [.9, .999])
+        self.assertEqual(stages[1].config["data"]["sampling"]["grid_resolution"], 32)
+        self.assertEqual(c["train"]["optimizer"]["betas"], [.9, .999])
 
     def test_module_override_precedence(self):
         model=deepcopy(DEFAULT_CONFIG["model"])
@@ -101,6 +106,52 @@ class TestConfiguration(unittest.TestCase):
         m["decoder"]["causal_conv"]["pre_layers"]=0
         resolved,_=resolve_model_config(m,{})
         self.assertEqual(effective_encoder_stage(resolved,0)["global_attention"]["head_dim"],9)
+        # Exercise the actual small-network constructor, not just a dictionary.
+        from rgformer.model import RGFormer
+        c = load_training_config(ROOT/"configs/smoke.yaml")
+        m = c["model"]
+        m["encoder"]["stages"][0]["heads"] = 7
+        m["encoder"]["stages"][0]["global_attention"] = {"head_dim": 9, "enabled": False}
+        m["encoder"]["stages"][0]["transition_conv_layers"] = 0
+        m["encoder"]["block"]["local_conv_layers"] = 0
+        m["encoder"]["block"]["geometry_ema"]["enabled"] = False
+        m["decoder"]["causal_conv"]["pre_layers"] = 0
+        m["decoder"]["channel_gate"]["enabled"] = False
+        network = RGFormer(m, c["geometry"])
+        self.assertGreater(sum(p.numel() for p in network.parameters()), 0)
+
+    def test_sparse_override_and_scalar_rules(self):
+        for patch in (
+            {"stem": {"gc": {"radius_factor": 0}}},
+            {"structure_encoder": {"gc": {"dropout": 1}}},
+            {"encoder": {"block": {"gc": {"bottleneck_dim": True}}}},
+            {"decoder": {"head_dim": False}},
+            {"prediction_heads": {"extent": {"init_normalized": [0.5, 0]}}},
+        ):
+            with self.subTest(patch=patch), self.assertRaises(ConfigError):
+                resolve_model_config(patch, {})
+        c = load_training_config(ROOT/"configs/smoke.yaml")
+        c["model"]["encoder"]["stages"][1]["transition_conv_layers"] = 0
+        with self.assertRaisesRegex(ConfigError, "transition_conv_layers"):
+            resolve_model_config(c["model"], c["geometry"])
+
+    def test_checkpoint_requires_complete_fixed_mappings(self):
+        c = load_training_config(ROOT/"configs/smoke.yaml")
+        c["model"]["stem"]["gc"] = {"radius_factor": 2.0}
+        c["model"]["encoder"]["stages"][0]["global_attention"] = {"head_dim": 9}
+        i, e = inference_config(c), evaluation_config(c)
+        before = deepcopy((i, e))
+        validate_checkpoint_configs(i, e)
+        self.assertEqual((i, e), before)  # No completion or mutation on load.
+        for section, key in (("decoder", "layers"), ("stem", "gc")):
+            incomplete = deepcopy(i)
+            del incomplete["model"][section][key]
+            with self.subTest(section=section, key=key), self.assertRaises(ConfigError):
+                validate_checkpoint_configs(incomplete, e)
+        incomplete = deepcopy(e)
+        del incomplete["rules"]["sample_timeout_seconds"]
+        with self.assertRaises(ConfigError):
+            validate_checkpoint_configs(i, incomplete)
 
     def test_forbidden_stage_overrides(self):
         base=load_training_config(ROOT/"config.yaml")

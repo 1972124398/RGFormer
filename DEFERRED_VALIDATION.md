@@ -6,6 +6,10 @@
 
 Completed in the available CPU environment: one real smoke training update through `diagnose.py`, including data draws, model forward, N+1 supervision, backward, the configured `clip_grad_norm_` call, AdamW and Weight EMA. The diagnostic reported `status=completed`; two samples were drawn and one optimizer update finished. This closes only the CPU one-update baseline item. It does not close real-data learning, autonomous EOS, target CUDA, default-capacity performance, TensorBoard event readback, checkpoint deployment or convergence.
 
+## R02 completion note
+
+Configuration resolution, sparse overrides, independent stages, legal disabled/zero-depth branches and strict checkpoint config loading were exercised on CPU. The existing CPU smoke diagnostic completed one additional real optimizer update with R01-matching loss and gradient norm. No new target-only validation category is introduced; the device/BF16, production capacity, learning, generation and deployment items below remain open.
+
 ## 1. 目标 Windows / CUDA 环境
 
 在目标机器确认：

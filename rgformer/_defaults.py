@@ -1,4 +1,7 @@
-"""Default values copied from DESIGN §9.4; tested against config.yaml."""
+"""Canonical defaults from DESIGN §9.4 and config.yaml.
+
+Configuration resolution copies these values; local overrides remain sparse.
+"""
 
 DEFAULT_CONFIG = {'data': {'database': 'data/index.sqlite3',
           'num_points': 8192,

@@ -2,6 +2,24 @@
 
 本文件只保留当前基线及最近有效 EC 的摘要。EC-347 及此前的完整施工报告、历史检查输出和旧版记录均由 Git 历史追溯，不再持续累积到活动文档。
 
+## R02 / EC-352 · 配置解析与检查边界收敛
+
+**生产变化：** `config.py` 将原先独立的补丁类型遍历与标量范围遍历合并为单次字段校验；默认值补齐后仅检查 Encoder 容量、注意力维度、分组整除、ECA、stage 索引等跨字段结构约束。稀疏 GC/Encoder 覆盖在输入边界检查，正式默认值和覆盖优先级不变。阶段展开仅合并并验证实际可变的 data/loader/compute/train，独立检查冻结组、AdamW betas/reset 以及有效 loss；加载 YAML 不再生成随后丢弃的完整阶段模型配置。`merge_config` 每个选定分支只复制一次，保留独立字典及 list 替换语义。有效 loss 在阶段解析时检查，读取不再重复做 FP32 标量验证。checkpoint 配置完整性通过固定字段检查完成，不再靠合并默认值并比较来确认，不补齐缺失的部署字段。`numeric_contract.py` 共用有限实数校验；保留正值、FP32 转换边界及直接数学调用方的现有保护。
+
+**实际验证：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0。15 项配置测试及 2 项直接相关 checkpoint 测试通过（0 失败、0 跳过）；包含正式 YAML 一致性、合法零层/关闭分支实际模型构造、独立阶段覆盖和 saved config 完整性。
+
+使用现有诊断入口重新完成一次 CPU smoke update（新输出目录，未打包运行输出）：
+
+```powershell
+python diagnose.py train --config "configs/smoke.yaml" --device cpu --ema-device cpu --updates 1 --skip-generation --output "runs/diag_r02"
+```
+
+实际结果 `status=completed`，2 次样本抽取、2 个 micro-batch、1 次 AdamW update，Weight EMA 已更新；总 loss `0.4004482925`，Plate `0.2877392918`，EOS `1.1270900369`，grad_norm `0.2804075480`。与 R01 相同配置下记录的 loss 和梯度范数一致。更新区间 `2.428 s`，不是性能提升声明。
+
+**边界：** `config.yaml`、`configs/smoke.yaml`、正式 DESIGN/DATA_SPEC、模型数学、网络结构、state_dict 参数归属、CLI 与 checkpoint schema 不变。真实设备/BF16 检查仍由运行设备入口执行；本轮未验证目标 Windows/CUDA、正式容量、真实数据、生成 EOS 或学习收敛。未引入额外数值审计框架。
+
+**下一轮：** R03 / EC-353 / v4.1.353，精度上下文与普通反向 checkpoint。
+
 ## R01 / EC-351 - CPU smoke training baseline
 
 **施工范围：** 按 v4.1 方案启用 R01，使用现有 `diagnose.py` 与包内人工 SQLite 样例建立真实 optimizer-update 基线。未增加新的诊断框架，也未修改模型数学、网络结构、正式配置、CLI 或数据契约。
@@ -55,4 +73,4 @@ python diagnose.py train --config "configs/smoke.yaml" --device cpu --ema-device
 
 ## 当前施工判断
 
-EC-350 是当前生产基线。项目已有主要网络、训练、评价、生成和部署模块，但真实学习、目标 GPU、正式容量和真实数据训练尚未完成验收。后续按 v4.1 计划推进代码精简与训练实用化，不以继续扩张专项验证作为目标。
+EC-352 是当前生产基线，EC-350 是本计划的历史功能基线。项目已有主要网络、训练、评价、生成和部署模块，但真实学习、目标 GPU、正式容量和真实数据训练尚未完成验收。后续按 v4.1 计划推进代码精简与训练实用化，不以继续扩张专项验证作为目标。

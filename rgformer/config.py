@@ -7,13 +7,12 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import dataclass
-import math
 from pathlib import Path
 
 import yaml
 
 from ._defaults import DEFAULT_CONFIG
-from .numeric_contract import MAX_SEED, require_fp32_scalar
+from .numeric_contract import MAX_SEED, require_fp32_scalar, require_real_scalar
 
 
 class ConfigError(ValueError):
@@ -59,14 +58,20 @@ def read_yaml(path: str | Path) -> dict:
 
 
 def merge_config(base: dict, override: dict) -> dict:
-    """Recursive mapping merge, list replacement; neither argument mutated."""
-    out = deepcopy(base)
-    for k, v in override.items():
-        if isinstance(v, dict) and isinstance(out.get(k), dict):
-            out[k] = merge_config(out[k], v)
+    """Merge mappings recursively and replace lists, copying each chosen branch once."""
+    result = {}
+    for key, value in base.items():
+        if key not in override:
+            result[key] = deepcopy(value)
         else:
-            out[k] = deepcopy(v)
-    return out
+            new = override[key]
+            result[key] = (merge_config(value, new)
+                           if isinstance(value, dict) and isinstance(new, dict)
+                           else deepcopy(new))
+    for key, value in override.items():
+        if key not in base:
+            result[key] = deepcopy(value)
+    return result
 
 
 def _require(test, path, message):
@@ -83,11 +88,9 @@ def _int(x, path, minimum=1, maximum=None):
 
 def _real(x, path, *, positive=False, lower=None, upper=None):
     try:
-        valid = type(x) in (int, float) and math.isfinite(x)
-    except OverflowError:
-        valid = False
-    _require(valid, path, "expected finite real number")
-    _require(not positive or x > 0, path, "expected positive number")
+        require_real_scalar(x, path, positive=positive)
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from exc
     _require(lower is None or x >= lower, path, f"expected >= {lower}")
     _require(upper is None or x <= upper, path, f"expected <= {upper}")
     return x
@@ -112,16 +115,46 @@ def _known(obj, allowed, path):
         _require(type(k) is str and k in allowed, f"{path}.{k}", "unknown configuration field")
 
 
-def _check_patch(patch, template, path):
-    """Check known keys and value shapes, allowing documented sparse overrides."""
-    _known(patch, template, path)
-    for key, val in patch.items():
+# Integer fields are positive by default. These counts may explicitly disable
+# a stack, frequency or worker pool; stage selectors and seeds are separate.
+_ZERO_COUNTS = frozenset((
+    "local_conv_layers", "attention_pre_conv_layers", "attention_post_conv_layers",
+    "geometry_conv_layers", "pre_layers", "post_layers", "transition_conv_layers",
+    "num_workers", "eval_every_updates", "warmup_steps", "ranking_decimals",
+))
+
+
+def _check_encoder_stages(stages, path):
+    encoder = DEFAULT_CONFIG["model"]["encoder"]
+    required = encoder["stages"][0]
+    template = {**encoder["block"], **required,
+                "transition_conv_layers": encoder["transition_conv_layers"]}
+    for i, stage in enumerate(stages):
+        sub = f"{path}[{i}]"
+        _check_mapping(stage, template, sub)
+        _require(required.keys() <= stage.keys(), sub,
+                 "missing stage tokens/channels/depth/neighbors/heads")
+
+
+def _check_mapping(value, template, path, *, complete=False):
+    """Validate supplied fields once; defaults are a schema, not a second pass.
+
+    A complete saved configuration must contain every fixed mapping field.
+    Encoder stage entries and module-local GC overrides are intentionally sparse.
+    """
+    _known(value, template, path)
+    if complete:
+        _require(template.keys() <= value.keys(), path,
+                 "saved configuration must be fully resolved")
+    for key, val in value.items():
         sub = f"{path}.{key}"
         example = template[key]
-        if key == "gc" and type(example) is dict and not example:
-            _check_patch(val, DEFAULT_CONFIG["model"]["gc"], sub)
+        if key == "gc" and not example:
+            _check_mapping(val, DEFAULT_CONFIG["model"]["gc"], sub)
         elif key == "stages":
             _require(type(val) is list and bool(val), sub, "expected nonempty stage list")
+            if path.endswith(".encoder") or path == "encoder":
+                _check_encoder_stages(val, sub)
         elif key in ("loss_scale", "module_lr_multipliers"):
             allowed = ("plate", "eos") if key == "loss_scale" else MODULE_GROUPS
             _known(val, allowed, sub)
@@ -131,126 +164,83 @@ def _check_patch(patch, template, path):
             _require(type(val) is list and all(type(x) is str and x in MODULE_GROUPS for x in val),
                      sub, "unknown parameter group")
             _require(len(set(val)) == len(val), sub, "duplicate parameter group")
-        elif key == "groups" and example == "depthwise":
-            _require(val == "depthwise" or (type(val) is int and val > 0),
-                     sub, "expected depthwise or positive integer")
         elif isinstance(example, dict):
-            _check_patch(val, example, sub)
-        elif key == "hidden_dims" or key.endswith("_hidden_dims"):
-            if val is None and example is None:
-                continue
-            _ints(val, sub)
-        elif key == "neighbors":
-            if val is None and example is None:
-                continue
-            _ints(val, sub, nonempty=True)
-        elif key == "sample_timeout_seconds":
-            if val is not None or example is not None:
-                _real(val, sub, positive=True)
-        elif example is None:
-            if val is None:
-                continue
-            if key in ("head_dim", "hidden_dim", "bottleneck_dim"):
-                _int(val, sub)
-            elif key in ("init_normalized", "sample_timeout_seconds"):
-                _real(val, sub, positive=True)
-            else:
-                raise ConfigError(f"{sub}: unsupported nullable field")
-        elif type(example) is bool:
-            _require(type(val) is bool, sub, "expected boolean")
-        elif key == "expansion":
-            _real(val, sub, positive=True)
-        elif type(example) is int:
-            _require(type(val) is int, sub, "expected integer")
-        elif type(example) is float:
-            _real(val, sub)
-        elif type(example) is str:
-            _require(type(val) is str and bool(val), sub, "expected nonempty string")
-        elif isinstance(example, list):
-            _require(type(val) is list, sub, "expected list")
-            if key in ("betas", "init_normalized", "continuous_kernel_scales"):
-                for i, v in enumerate(val):
-                    _real(v, f"{sub}[{i}]")
-            else:
-                _ints(val, sub)
+            _check_mapping(val, example, sub, complete=complete)
         else:
-            raise ConfigError(f"{sub}: unsupported configuration type")
+            _check_value(key, val, example, sub)
 
 
-def _check_scalar_ranges(obj, path):
-    # These are generic component invariants, not alternate architecture rules.
-    for key, val in obj.items():
-        sub = f"{path}.{key}"
-        if isinstance(val, dict):
-            _check_scalar_ranges(val, sub)
-        elif type(val) is int and key not in ("fine_source_stage", "coarse_source_stage"):
-            minimum = 0 if key in (
-                "local_conv_layers", "attention_pre_conv_layers", "attention_post_conv_layers",
-                "geometry_conv_layers", "pre_layers", "post_layers", "transition_conv_layers", "num_workers",
-                "eval_every_updates", "warmup_steps", "ranking_decimals", "seed",
-            ) else 1
-            # Float-valued options may be supplied as an integer (e.g. dropout=0).
-            if key in ("tokens", "dim", "channels", "depth", "layers", "heads", "head_dim",
-                       "hidden_dim", "bottleneck_dim", "input_projection_dim", "groups",
-                       "ema_groups", "kernel_size", "dilation", "conv_layers",
-                       "transition_conv_layers", "fine_tokens", "coarse_tokens",
-                       "interpolation_neighbors", "num_points", "grid_resolution",
-                       "num_workers", "prefetch_factor", "worker_threads", "batch_size",
-                       "accum_steps", "update_every", "warmup_steps", "eval_every_updates",
-                       "log_every_updates", "seed", "ranking_decimals", "sample_count",
-                       "surface_grid_size", "volume_samples_per_plate", "knn_query_chunk",
-                       "geometry_message_chunk", "attention_query_chunk", "reduction",
-                       "local_conv_layers", "attention_pre_conv_layers", "attention_post_conv_layers",
-                       "geometry_conv_layers", "pre_layers", "post_layers"):
-                _int(val, sub, minimum)
-        if key in ("dropout", "attention_dropout", "projection_dropout"):
-            _real(val, sub, lower=0)
-            _require(val < 1, sub, "dropout must be < 1")
-        elif key == "drop_path_max":
-            _real(val, sub, lower=0)
-            _require(val < 1, sub, "DropPath must be < 1")
-        elif key in ("bottleneck_ratio", "radius_factor", "hidden_ratio", "expansion",
-                     "size_floor_normalized", "smooth_l1_beta", "smooth_l1_beta_multiplier",
-                     "reference_init_scale", "reference_step", "lr", "grad_clip",
-                     "surface_tolerance_ratio"):
-            _real(val, sub, positive=True)
-        elif key in ("warmup_ratio", "min_lr_ratio"):
-            _real(val, sub, lower=0, upper=1)
-        elif key == "decay":
-            _real(val, sub, lower=0)
-            _require(val < 1, sub, "Weight EMA decay must be in [0, 1)")
-        elif key == "seed":
-            _int(val, sub, 0, MAX_SEED)
-        elif key in ("weight_decay", "thickness_weight"):
-            _real(val, sub, lower=0)
-        elif key == "eos_threshold":
-            _real(val, sub)
-            _require(0 < val < 1, sub, "expected probability strictly between 0 and 1")
-        elif key == "sample_timeout_seconds" and val is not None:
-            _real(val, sub, positive=True)
-        elif key == "betas":
-            _require(len(val) == 2 and all(0 <= v < 1 for v in val), sub, "invalid AdamW betas")
-        elif key == "continuous_kernel_scales":
-            _require(bool(val), sub, "expected positive nonempty scales")
-            for i, scale in enumerate(val):
-                _fp32_real(scale, f"{sub}[{i}]", positive=True)
-        elif key == "init_normalized" and val is not None:
-            if isinstance(val, list):
-                _require(len(val) == 2, sub, "expected two positive extents")
-                for i, size in enumerate(val):
-                    _fp32_real(size, f"{sub}[{i}]", positive=True)
-            else:
-                _fp32_real(val, sub, positive=True)
-
-        # These values enter FP32 geometry or initialize FP32 parameters.
-        # Keep FP64 evaluation tolerances/timeouts and host-side scheduler
-        # values out of this check. Loss coefficients are checked after
-        # effective stage multiplication, not against their unscaled base.
-        if key in ("size_floor_normalized", "radius_factor",
-                   "reference_init_scale", "reference_step"):
-            _fp32_real(val, sub, positive=True)
-        elif key in ("layer_scale_init", "bias_init", "gate_scale_init", "gate_bias_init"):
-            _fp32_real(val, sub)
+def _check_value(key, val, example, path):
+    # Exceptional types: an optional explicit dimension, a stage selector,
+    # lists of widths/scales, and the few real options whose default is an int.
+    if val is None and example is None:
+        return
+    if key == "groups" and example == "depthwise":
+        if not (type(val) is str and val == "depthwise"):
+            _int(val, path)
+    elif key == "hidden_dims" or key.endswith("_hidden_dims") or key == "neighbors":
+        _ints(val, path, nonempty=key == "neighbors")
+    elif key in ("head_dim", "hidden_dim", "bottleneck_dim"):
+        _int(val, path)
+    elif key in ("fine_source_stage", "coarse_source_stage"):
+        _require(type(val) is int, path, "expected integer stage index")
+    elif key in ("seed", "sampling_seed"):
+        _int(val, path, 0, MAX_SEED)
+    elif key == "betas":
+        _require(type(val) is list and len(val) == 2, path, "expected two AdamW betas")
+        for i, beta in enumerate(val):
+            _real(beta, f"{path}[{i}]", lower=0)
+            _require(beta < 1, f"{path}[{i}]", "AdamW beta must be < 1")
+    elif key == "continuous_kernel_scales":
+        _require(type(val) is list and bool(val), path, "expected positive nonempty scales")
+        for i, scale in enumerate(val):
+            _fp32_real(scale, f"{path}[{i}]", positive=True)
+    elif key == "init_normalized":
+        if type(example) is list:
+            _require(type(val) is list and len(val) == 2, path, "expected two positive extents")
+            for i, size in enumerate(val):
+                _fp32_real(size, f"{path}[{i}]", positive=True)
+        else:
+            _fp32_real(val, path, positive=True)
+    elif key in ("size_floor_normalized", "radius_factor",
+                 "reference_init_scale", "reference_step"):
+        _fp32_real(val, path, positive=True)
+    elif key in ("layer_scale_init", "bias_init", "gate_scale_init", "gate_bias_init"):
+        _fp32_real(val, path)
+    elif key in ("dropout", "attention_dropout", "projection_dropout", "drop_path_max", "decay"):
+        _real(val, path, lower=0)
+        _require(val < 1, path, "expected value in [0, 1)")
+    elif key in ("warmup_ratio", "min_lr_ratio"):
+        _real(val, path, lower=0, upper=1)
+    elif key == "eos_threshold":
+        _real(val, path)
+        _require(0 < val < 1, path, "expected probability strictly between 0 and 1")
+    elif key in ("bottleneck_ratio", "hidden_ratio", "expansion",
+                 "smooth_l1_beta", "smooth_l1_beta_multiplier", "lr", "grad_clip",
+                 "surface_tolerance_ratio", "sample_timeout_seconds", "plate", "eos"):
+        _real(val, path, positive=True)
+    elif key in ("weight_decay", "thickness_weight"):
+        _real(val, path, lower=0)
+    elif key == "amp":
+        _require(type(val) is str and val in ("bf16", "fp32"), path, "expected bf16/fp32")
+    elif key == "name":
+        _require(val == "cosine_annealing", path, "unsupported scheduler")
+    elif key == "knn_distance_mode":
+        _require(type(val) is str and val in ("direct", "mm", "auto"), path,
+                 "expected direct/mm/auto")
+    elif key == "matmul_precision":
+        _require(type(val) is str and val in ("highest", "high", "medium"), path,
+                 "invalid PyTorch matmul precision")
+    elif type(example) is bool:
+        _require(type(val) is bool, path, "expected boolean")
+    elif type(example) is int:
+        _int(val, path, 0 if key in _ZERO_COUNTS else 1)
+    elif type(example) is float:
+        _real(val, path)
+    elif type(example) is str:
+        _require(type(val) is str and bool(val), path, "expected nonempty string")
+    else:
+        raise ConfigError(f"{path}: unsupported configuration type")
 
 
 def effective_encoder_stage(model: dict, stage_index: int) -> dict:
@@ -269,13 +259,11 @@ def effective_module_gc(model: dict, module: str) -> dict:
 
 
 def _attention(c, heads, cfg, path):
-    _int(heads, path + ".heads")
     if cfg["head_dim"] is None:
         _require(c % heads == 0, path, "auto head_dim requires divisible channels")
 
 
 def _group(c, groups, path):
-    _int(groups, path)
     _require(c % groups == 0, path, f"{groups} groups do not divide {c} channels")
 
 
@@ -285,30 +273,18 @@ def _ca(cfg, path):
         _require(cfg["kernel_size"] % 2 == 1, path, "ECA kernel must be odd")
 
 
-def validate_model(model: dict, geometry: dict) -> None:
-    """Validate structural constraints before constructing any network."""
-    _check_patch(model, DEFAULT_CONFIG["model"], "model")
-    _check_patch(geometry, DEFAULT_CONFIG["geometry"], "geometry")
-    _check_scalar_ranges(model, "model")
-    _check_scalar_ranges(geometry, "geometry")
+def _validate_model_structure(model):
+    """Check relations between already validated fields after default merging."""
     enc = model["encoder"]
     prev = model["stem"]["tokens"]
-    required = {"tokens", "channels", "depth", "neighbors", "heads"}
-    allowed = required | set(enc["block"]) | {"transition_conv_layers"}
     for i, stage in enumerate(enc["stages"]):
         path = f"model.encoder.stages[{i}]"
-        _known(stage, allowed, path)
-        _require(required <= set(stage), path, "missing stage tokens/channels/depth/neighbors/heads")
-        _check_patch({k: v for k, v in stage.items() if k in enc["block"]},
-                     DEFAULT_CONFIG["model"]["encoder"]["block"], path)
-        for k in ("tokens", "channels", "depth", "heads"):
-            _int(stage[k], f"{path}.{k}")
-        _ints(stage["neighbors"], path+".neighbors", nonempty=True)
         tokens, c = stage["tokens"], stage["channels"]
         _require(tokens <= prev, path, "configured encoder token capacity must be nonincreasing")
         effective = effective_encoder_stage(model, i)
-        _int(effective["transition_conv_layers"], path+".transition_conv_layers", 1 if tokens < prev else 0)
-        _check_scalar_ranges(effective, path)
+        if tokens < prev:
+            _require(effective["transition_conv_layers"] > 0,
+                     path+".transition_conv_layers", "token reduction requires a transition convolution")
         _attention(c, stage["heads"], effective["global_attention"], path+".global_attention")
         _group(c, effective["ema_groups"], path+".ema_groups")
         _group(c, effective["global_gate"]["groups"], path+".global_gate.groups")
@@ -316,7 +292,7 @@ def validate_model(model: dict, geometry: dict) -> None:
         prev = tokens
     for name in ("fine_source_stage", "coarse_source_stage"):
         idx = model["memory"][name]
-        _require(type(idx) is int and -len(enc["stages"]) <= idx < len(enc["stages"]),
+        _require(-len(enc["stages"]) <= idx < len(enc["stages"]),
                  "model.memory."+name, "stage index out of range")
     st = model["structure_encoder"]
     _attention(st["dim"], st["heads"], st["attention"], "model.structure_encoder.attention")
@@ -332,28 +308,37 @@ def validate_model(model: dict, geometry: dict) -> None:
         _group(dec["dim"], groups, "model.decoder.causal_conv.groups")
 
 
+def validate_model(model: dict, geometry: dict) -> None:
+    """Validate a complete model configuration before constructing a network."""
+    _check_mapping(model, DEFAULT_CONFIG["model"], "model", complete=True)
+    _check_mapping(geometry, DEFAULT_CONFIG["geometry"], "geometry", complete=True)
+    _validate_model_structure(model)
+
+
 def resolve_model_config(model: dict, geometry: dict) -> tuple[dict, dict]:
-    """Resolve the fixed construction mappings, retaining local overrides."""
-    _check_patch(model, DEFAULT_CONFIG["model"], "model")
-    _check_patch(geometry, DEFAULT_CONFIG["geometry"], "geometry")
+    """Resolve construction mappings, retaining module-local sparse overrides."""
+    _check_mapping(model, DEFAULT_CONFIG["model"], "model")
+    _check_mapping(geometry, DEFAULT_CONFIG["geometry"], "geometry")
     resolved = merge_config(DEFAULT_CONFIG["model"], model)
     g = merge_config(DEFAULT_CONFIG["geometry"], geometry)
-    validate_model(resolved, g)
+    _validate_model_structure(resolved)
     return resolved, g
 
 
-def _validate_runtime(config):
-    _check_scalar_ranges(config, "config")
-    t = config["train"]
-    _require(t["amp"] in ("bf16", "fp32"), "train.amp", "expected bf16/fp32")
-    _require(t["scheduler"]["name"] == "cosine_annealing", "train.scheduler.name", "unsupported scheduler")
-    _real(config["loss"]["plate"], "loss.plate", positive=True)
-    _real(config["loss"]["eos"], "loss.eos", positive=True)
-    _real(config["evaluation"]["sample_timeout_seconds"], "evaluation.sample_timeout_seconds", positive=True)
-    _require(config["compute"]["knn_distance_mode"] in ("direct", "mm", "auto"),
-             "compute.knn_distance_mode", "expected direct/mm/auto")
-    _require(config["compute"]["matmul_precision"] in ("highest", "high", "medium"),
-             "compute.matmul_precision", "invalid PyTorch matmul precision")
+def _effective_loss(loss, train):
+    values = dict(loss)
+    for key in ("plate", "eos"):
+        values[key] *= train["loss_scale"].get(key, 1)
+    values["smooth_l1_beta"] *= train["smooth_l1_beta_multiplier"]
+    return values
+
+
+def _validate_effective_loss(values, path):
+    # Validate the product, not the unscaled coefficients: stage multipliers
+    # may legitimately bring a host-side coefficient into usable FP32 range.
+    for key in ("plate", "eos", "smooth_l1_beta"):
+        _fp32_real(values[key], f"{path}.effective loss.{key}", positive=True)
+    _fp32_real(values["thickness_weight"], f"{path}.loss.thickness_weight", nonnegative=True)
 
 
 @dataclass(frozen=True)
@@ -370,54 +355,65 @@ class StageConfig:
 
     @property
     def effective_loss(self):
-        values = deepcopy(self.config["loss"])
-        t = self.config["train"]
-        for key in ("plate", "eos"):
-            values[key] *= t["loss_scale"].get(key, 1)
-            _fp32_real(values[key], f"train.stages[{self.index}].effective loss.{key}",
-                       positive=True)
-        values["smooth_l1_beta"] *= t["smooth_l1_beta_multiplier"]
-        _fp32_real(values["smooth_l1_beta"],
-                   f"train.stages[{self.index}].effective smooth_l1_beta", positive=True)
-        _fp32_real(values["thickness_weight"],
-                   f"train.stages[{self.index}].loss.thickness_weight", nonnegative=True)
-        return values
+        return _effective_loss(self.config["loss"], self.config["train"])
 
 
-def resolve_stages(base: dict) -> list[StageConfig]:
-    stages = base["train"]["stages"]
-    _require(type(stages) is list and bool(stages), "train.stages", "expected nonempty list")
-    result, names = [], set()
-    previous_betas = base["train"]["optimizer"]["betas"]
-    for i, raw in enumerate(stages):
+# Only these sections can vary by stage. Static model/geometry/evaluation
+# mappings are not traversed or copied while checking each stage's overrides.
+_STAGE_SECTIONS = ("data", "loader", "compute", "train")
+
+
+def _iter_stage_settings(base):
+    template = DEFAULT_CONFIG
+    stage_templates = {
+        "data": {"num_points": template["data"]["num_points"]},
+        "loader": template["loader"],
+        "compute": template["compute"],
+        "train": {k: template["train"][k] for k in STAGE_TRAIN_KEYS},
+    }
+    stage_base = {k: base[k] for k in _STAGE_SECTIONS}
+    train = base["train"]
+    previous_betas = train["optimizer"]["betas"]
+    names = set()
+    for i, raw in enumerate(train["stages"]):
         path = f"train.stages[{i}]"
-        _known(raw, {"name", "updates", "reset_optimizer", "data", "loader", "compute", "train"}, path)
+        _known(raw, {"name", "updates", "reset_optimizer", *_STAGE_SECTIONS}, path)
         name = raw.get("name")
-        _require(type(name) is str and bool(name.strip()) and name not in names, path+".name", "expected unique nonempty name")
+        _require(type(name) is str and bool(name.strip()) and name not in names,
+                 path+".name", "expected unique nonempty name")
         names.add(name)
-        u = _int(raw.get("updates"), path+".updates")
-        reset = raw.get("reset_optimizer", base["train"]["reset_optimizer_default"])
+        updates = _int(raw.get("updates"), path+".updates")
+        reset = raw.get("reset_optimizer", train["reset_optimizer_default"])
         _require(type(reset) is bool, path+".reset_optimizer", "expected boolean")
-        over = {k: v for k, v in raw.items() if k in ("data", "loader", "compute", "train")}
-        template = DEFAULT_CONFIG
-        if "data" in over:
-            _check_patch(over["data"], {"num_points": template["data"]["num_points"]}, path+".data")
-        for k in ("loader", "compute"):
-            if k in over:
-                _check_patch(over[k], template[k], path+"."+k)
-        if "train" in over:
-            _check_patch(over["train"], {k: template["train"][k] for k in STAGE_TRAIN_KEYS}, path+".train")
-        effective = merge_config(base, over)
-        _validate_runtime(effective)
+        overrides = {k: raw[k] for k in _STAGE_SECTIONS if k in raw}
+        for k, v in overrides.items():
+            _check_mapping(v, stage_templates[k], path+"."+k)
+        effective = merge_config(stage_base, overrides)
         t = effective["train"]
-        _require(set(t["freeze_modules"]) != set(MODULE_GROUPS), path+".train.freeze_modules", "all parameter groups frozen")
+        _require(set(t["freeze_modules"]) != set(MODULE_GROUPS),
+                 path+".train.freeze_modules", "all parameter groups frozen")
         betas = t["optimizer"]["betas"]
         if i and betas != previous_betas and not reset:
             raise ConfigError(f"{path}: AdamW betas change requires reset_optimizer")
         previous_betas = betas
-        stage = StageConfig(name, i, u, reset, effective)
-        _ = stage.effective_loss
-        result.append(stage)
+        _validate_effective_loss(_effective_loss(base["loss"], t), path)
+        yield name, i, updates, reset, effective
+
+
+def resolve_stages(base: dict) -> list[StageConfig]:
+    """Expand independent stages from a resolved base, checking runtime fields.
+
+    The network mapping is validated at model construction, not per stage.
+    """
+    runtime_template = {k: v for k, v in DEFAULT_CONFIG.items() if k not in ("model", "geometry")}
+    _check_mapping({k: base[k] for k in runtime_template if k in base},
+                   runtime_template, "config", complete=True)
+    static = {k: v for k, v in base.items() if k not in _STAGE_SECTIONS}
+    result = []
+    for name, i, updates, reset, effective in _iter_stage_settings(base):
+        config = deepcopy(static)
+        config.update(effective)
+        result.append(StageConfig(name, i, updates, reset, config))
     return result
 
 
@@ -430,18 +426,19 @@ def load_training_config(path: str | Path, *, output: str | Path | None = None) 
     """Read base config and validate all stages; no DB or model is opened."""
     path = Path(path)
     raw = read_yaml(path)
-    _check_patch(raw, DEFAULT_CONFIG, "config")
+    _check_mapping(raw, DEFAULT_CONFIG, "config")
     # Require the data source and actual stage budget to be explicit. Do not
     # silently use a fixture or launch the example 10,000-update run.
     _require("database" in raw.get("data", {}), "data.database", "explicit database required")
     _require("stages" in raw.get("train", {}), "train.stages", "explicit stage budgets required")
     base = merge_config(DEFAULT_CONFIG, raw)
-    base["model"], base["geometry"] = resolve_model_config(base["model"], base["geometry"])
+    _validate_model_structure(base["model"])
     base["data"]["database"] = _yaml_relative(path, base["data"]["database"])
     base["train"]["output"] = (str(Path(output).resolve()) if output is not None
                                else _yaml_relative(path, base["train"]["output"]))
-    _validate_runtime(base)
-    resolve_stages(base)
+    # Validate stage relationships without materializing full stage/model copies.
+    for _ in _iter_stage_settings(base):
+        pass
     return base
 
 
@@ -457,11 +454,8 @@ def load_json_evaluation_config(path: str | Path) -> dict:
     """Pure geometry evaluation does not parse model or training settings."""
     raw = read_yaml(path)
     rules = raw.get("evaluation", {})
-    _check_patch(rules, DEFAULT_CONFIG["evaluation"], "evaluation")
-    result = merge_config(DEFAULT_CONFIG["evaluation"], rules)
-    _check_scalar_ranges(result, "evaluation")
-    _real(result["sample_timeout_seconds"], "evaluation.sample_timeout_seconds", positive=True)
-    return result
+    _check_mapping(rules, DEFAULT_CONFIG["evaluation"], "evaluation")
+    return merge_config(DEFAULT_CONFIG["evaluation"], rules)
 
 
 def inference_config(base: dict) -> dict:
@@ -480,11 +474,7 @@ def evaluation_config(base: dict) -> dict:
 
 
 def validate_checkpoint_configs(inference: dict, evaluation: dict) -> None:
-    """Validate the complete schema-2 saved configs without filling missing fields.
-
-    Only the documented inference fields are accepted. The default templates
-    validate types/allowed overrides, not supply deployment-time defaults.
-    """
+    """Validate saved schema-2 mappings without supplying deployment defaults."""
     template = {
         "model": DEFAULT_CONFIG["model"], "geometry": DEFAULT_CONFIG["geometry"],
         "data": {k: DEFAULT_CONFIG["data"][k] for k in ("num_points", "sampling")},
@@ -493,24 +483,6 @@ def validate_checkpoint_configs(inference: dict, evaluation: dict) -> None:
         "runtime": DEFAULT_CONFIG["runtime"],
     }
     eval_template = {"rules": DEFAULT_CONFIG["evaluation"], "loader": DEFAULT_CONFIG["loader"]}
-
-    def complete(value, expected, path):
-        _check_patch(value, expected, path)
-        # Sparse module-local GC overrides are intentionally retained by
-        # resolve_model_config; empty override templates need not be expanded.
-        _require(merge_config(expected, value) == value, path,
-                 "saved configuration must be fully resolved")
-
-    complete(inference, template, "inference_config")
-    complete(evaluation, eval_template, "evaluation_config")
-    resolve_model_config(inference["model"], inference["geometry"])
-    _check_scalar_ranges(inference, "inference_config")
-    _check_scalar_ranges(evaluation, "evaluation_config")
-    _int(inference["sampling_seed"], "inference_config.sampling_seed", 0, MAX_SEED)
-    _require(inference["amp"] in ("bf16", "fp32"), "inference_config.amp", "expected bf16/fp32")
-    _require(inference["compute"]["knn_distance_mode"] in ("direct", "mm", "auto"),
-             "inference_config.compute.knn_distance_mode", "expected direct/mm/auto")
-    _require(inference["compute"]["matmul_precision"] in ("highest", "high", "medium"),
-             "inference_config.compute.matmul_precision", "invalid PyTorch matmul precision")
-    _real(evaluation["rules"]["sample_timeout_seconds"],
-          "evaluation_config.rules.sample_timeout_seconds", positive=True)
+    _check_mapping(inference, template, "inference_config", complete=True)
+    _check_mapping(evaluation, eval_template, "evaluation_config", complete=True)
+    _validate_model_structure(inference["model"])

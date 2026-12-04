@@ -1,8 +1,8 @@
 # RGFormer · 训练优先重构版
 
-**当前版本：** `v4.1.351 / EC-351`
+**当前版本：** `v4.1.352 / EC-352`
 
-**下一轮：** `R02 / EC-352 / v4.1.352`
+**下一轮：** `R03 / EC-353 / v4.1.353`
 
 **施工计划：** `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md`
 
@@ -10,7 +10,7 @@ RGFormer 是面向归一化工业点云与配对矩形板件参考模型的训�
 
 > 本包不包含真实工业数据库、训练权重或训练输出。代码功能覆盖不等于模型已经学会；目标 Windows/CUDA、真实数据和实际学习效果仍需实测。
 
-R01 has completed a real CPU smoke training update: two sample draws, one AdamW update and one Weight EMA update. This establishes an execution baseline only; generation was skipped and no learning or convergence claim is made.
+R01 已建立真实 CPU smoke update 基线；R02 完成配置解析、阶段覆盖与 checkpoint 配置边界收敛，并以相同 smoke 配置复验一次真实 update。正式配置和模型结构不变。生成仍未验证，单次更新不代表学习或收敛。
 
 ## 项目入口
 
