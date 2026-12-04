@@ -2,6 +2,22 @@
 
 本文件只保留当前基线及最近有效 EC 的摘要。EC-347 及此前的完整施工报告、历史检查输出和旧版记录均由 Git 历史追溯，不再持续累积到活动文档。
 
+## R23 / EC-373 · 平衡 EOS 与唯一总损失
+
+**生产变化：**
+
+- `rgformer/losses.py` 用原生 FP32 `F.softplus(logits[:-1]).mean(dtype=torch.float32)` 和 `F.softplus(-logits[-1])` 实现 DESIGN §5.4：ADD 组与唯一终端 EOS 各占 1/2，组内 ADD 按实际 N 均值。直接用有符号 logits 计算标准 BCE，不先 sigmoid 再 log；保留大而正常的错误类别 logits 的线性损失与正确方向梯度，也保留普通正确类别的 Softplus 小损失。公开 `balanced_eos_bce` 继续检查原 FP32 EOS 元数据，私有共同公式在局部关闭 autocast 下计算。
+- `_balanced_eos_values` 由同一个 live EOS 标量返回 detached 原始指标和原生阶段系数乘积；`_reduce_sample_objective` 只加 `lambda_p * Plate + lambda_e * EOS`，保持独立正系数、实际 N、每样本等权及现有日志、EOS/ADD 准确率、非有限和无梯度拒绝。保留完整 N+1 自身历史、终端几何排除、D4/Hungarian 和 R22 live Plate 归约。
+- 删除仅供旧 EOS 的 `_StageEOSVJP`、`_RecoveredForwardValue`、`_LossReduction`、`_restore_fp32_units`、`_eos_tail_value`、`_reduce_balanced_eos*`、方向 radix accumulator/除法/联合恢复以及其显式 forward-AD 分流；`losses.py` 不再引入 `_fp32_words` 或激活专用 Jacobian helper，没有新的自定义反向或第二数学后端。仍有其他模块使用的共享辅助不在本轮跨范围删除，R24 按计划收尾。模型参数归属/键/形状、正式配置、DESIGN/DATA_SPEC、CLI 和输出 schema 不变。
+
+**实际验证：** `python -m unittest tests.set_supervision` 最终 49 个方法运行：48 通过、1 CUDA 条件跳过、0 失败（16.725 s）。覆盖 N=1/2/7/33 的 ADD/EOS 组平衡、独立 FP64 BCE 参考和原 logit 一阶梯度、多个非默认阶段系数、非连续 logits、±1000 及正常大错误 logits、正确类别小损失、脱图指标、FP32/BF16 autocast 和 checkpoint、实际一板/两板样本的五头及跨步反向、全局匹配、真实 512 板矩阵和 N+1 终端排除。按计划移除 EOS 极端尾部/次正规 stage VJP/显式方向专项，改用普通公式和真实模型原 logit/FP32 Head 梯度；R21 所记两个历史 EOS 尾部失败方法因此退役并由普通功能测试替代，不再是待验证契约。首次相关套件 47 通过、1 CUDA 跳过、1 失败：一个混合厚度/EOS 测试仍要求 `[2e38,2e38,-2e38]` 原生 mean 不溢出；仅将 EOS 段改为 `[1000,2000,-3000]` 的独立 2250 损失及 [.25,.25,-.5] 梯度断言，保留原厚度检查与正常非有限训练拒绝。复测通过；不再承诺接近 FP32 上限的 mean 中间溢出修复、次正规联合恢复或专用 JVP/高阶 AD。未运行完整历史工程套件。
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0。使用现有 `python diagnose.py train --config configs/smoke.yaml --device cpu --ema-device cpu --updates 1 --skip-generation` 实际完成 EC-373 CPU smoke：`status=completed`，版本 4.1.373、995171 参数、h0=0.02；sample_004（64 有效点、1 板）、sample_005（3 有效点、2 板），5 次 decode step、2 次 backward、1 次 AdamW step 与 Weight EMA 更新。总 loss `0.4004482925`、Plate `0.2877392992`、EOS `1.1270900369`、grad_norm `0.2804075181`、corner `0.2841401994`、加权厚度 `0.0035990886`、原尺度厚度 MAE `0.0037496442`，与 EC-372 记录一致。update interval `1.216 s`（2 CPU threads，不作性能比较）；生成跳过。解释器外部 spreadsheet warmup 有无关警告，最终相关套件及诊断进程退出 0；临时输出不打包。
+
+**边界：** CUDA 不可用，`plyfile` / `tensorboard` 未安装；目标 Windows/CUDA BF16、正式容量、真实工业数据/学习、自主 EOS、真实资源、部署/日志及 R11 既有待验仍开放。既定目标训练统一确认实际 N 的普通 FP32 EOS、stage 权重、原 logit/自身历史梯度与脱图日志；不新增独立极端数值或工程审计轮。未发现本轮普通训练核心阻塞；R24 为下一轮正式 N+1 损失闭环及旧辅助清理，不宣称已完成。
+
+**下一轮：** R24 / EC-374 / v4.1.374，正式 N+1 损失闭环与旧辅助清理：梳理真实一次编码、N+1 自身预测、终端几何排除、合并预测检查、匹配/live 重算、脱图日志与 backward，移除剩余无消费者的 loss 专用辅助，保留其他生产模块实际使用的共享运算。
+
 ## R22 / EC-372 · Plate 集合归约与阶段权重
 
 **生产变化：**
@@ -397,4 +413,4 @@ python diagnose.py train --config "configs/smoke.yaml" --device cpu --ema-device
 
 ## 当前施工判断
 
-EC-370 是当前代码基线（R20 代码与 CPU smoke 完成），EC-350 是本计划的历史功能基线。R11 剩余运行事项仍按累计待验处理。项目已有主要网络、训练、评价、生成和部署模块，但真实学习、目标 GPU、正式容量和真实数据训练尚未完成验收。后续按 v4.1 计划推进代码精简与训练实用化，不以继续扩张专项验证作为目标。
+EC-373 是当前代码基线（R23 代码与 CPU smoke 完成），EC-350 是本计划的历史功能基线。R11 剩余运行事项仍按累计待验处理。项目已有主要网络、训练、评价、生成和部署模块，但真实学习、目标 GPU、正式容量和真实数据训练尚未完成验收。后续按 v4.1 计划推进代码精简与训练实用化，不以继续扩张专项验证作为目标。
