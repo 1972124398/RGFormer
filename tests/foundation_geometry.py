@@ -9,7 +9,8 @@ from rgformer.geometry import (
     Plate, D4_PERMUTATIONS, rotation_6d_to_matrix, positive_size, size_initial_bias,
     parameterize_plate, midplane_corners, solid_corners, stack_plates, take_plates,
     local_to_world, world_to_local, history_geometry, geometry_is_finite,
-    require_finite_predictions, spatial_norm, spatial_norm_half_units, spatial_dot3,
+    require_finite_predictions, spatial_norm, _spatial_squared_norm,
+    spatial_norm_half_units, spatial_dot3,
 )
 
 
@@ -271,9 +272,8 @@ class TestPlateGeometry(unittest.TestCase):
         for actual, expected in zip(actual_mixed, mixed):
             torch.testing.assert_close(actual, expected.float(), rtol=2e-6, atol=1e-7)
 
-    def test_spatial_norm_stable_forward_ad(self):
-        # Exact stored-word dot and high-precision sqrt reference. A
-        # float64 dot alone loses the central residual in the first row.
+    def test_loss_half_unit_norm_stable_forward_ad(self):
+        # Transitional loss-only path (R17–R24), not the ordinary norm.
         maximum = torch.finfo(torch.float32).max
         u = 2.0 ** -149
         x = torch.tensor([
@@ -288,61 +288,37 @@ class TestPlateGeometry(unittest.TestCase):
             [u, 1., 2.], [2., -3., 4.], [-u, 1., 0.],
             [.25, -.75, 1.5], [0., 1.e30, 0.],
         ])
-        # Noncontiguous storage, including all-zero and wide rows.
         x, dx = x.T.contiguous().T, dx.T.contiguous().T
-        for packed in (False, True):
-            for grad in (True, False):
-                with torch.set_grad_enabled(grad), torch.autograd.forward_ad.dual_level():
-                    v = x.detach().requires_grad_(grad)
-                    dual = torch.autograd.forward_ad.make_dual(v, dx)
-                    if packed:
-                        result, units = spatial_norm_half_units(dual)
-                        self.assertIsNone(torch.autograd.forward_ad.unpack_dual(units).tangent)
-                    else:
-                        result, units = spatial_norm(dual), torch.zeros(x.shape[0], dtype=torch.bool)
-                    primal, tangent = torch.autograd.forward_ad.unpack_dual(result)
-                    expected_primal = (spatial_norm_half_units(x)[0] if packed
-                                       else spatial_norm(x))
-                    torch.testing.assert_close(primal, expected_primal, rtol=0, atol=0)
-                    reference = []
-                    with localcontext() as ctx:
-                        ctx.prec = 240
-                        for a, b, half in zip(x.tolist(), dx.tolist(), units.tolist()):
-                            a = [Decimal.from_float(i) for i in a]
-                            b = [Decimal.from_float(i) for i in b]
-                            q = sum(i*i for i in a)
-                            c = sum(i*j for i, j in zip(a, b))
-                            reference.append(float(c / q.sqrt() / (2 if half else 1))
-                                             if q else 0.)
-                    torch.testing.assert_close(tangent, torch.tensor(reference),
-                                               rtol=2e-6, atol=0.)
-                    # Selected lanes must preserve the exact small storage
-                    # word, including signed subnormal and overflow units.
-                    self.assertEqual(tangent[0].item(), torch.tensor(1/math.sqrt(3)).item())
-                    self.assertEqual(tangent[1].item(), -tangent[0].item())
-                    self.assertEqual(tangent[3].item(), u / (2 if units[3] else 1))
-                    self.assertEqual(tangent[4].item(), u)
-                    self.assertEqual(tangent[6].item(), -u)
-                    self.assertEqual(tangent[5].item(), 0.)
-                    self.assertEqual(bool(torch.isfinite(tangent[2])), packed)
-        # Compare both inputs of the mixed derivative on a normal row.
-        x = torch.tensor([[.7, -.4, 1.2]], requires_grad=True)
-        dx = torch.tensor([[.2, .3, -.5]], requires_grad=True)
-        with torch.autograd.forward_ad.dual_level():
-            v = torch.autograd.forward_ad.make_dual(x, dx)
-            _, tangent = torch.autograd.forward_ad.unpack_dual(spatial_norm(v))
-            actual = torch.autograd.grad(tangent.sum(), (x, dx))
-        a, b = x.detach().double().requires_grad_(), dx.detach().double().requires_grad_()
-        ref = (a*b).sum(-1)/a.norm(dim=-1)
-        for got, want in zip(actual, torch.autograd.grad(ref.sum(), (a, b))):
-            torch.testing.assert_close(got, want.float(), rtol=3e-6, atol=1e-8)
-        with torch.no_grad(), torch.autograd.forward_ad.dual_level():
-            bad = torch.tensor([[float("nan"), 1., 0.], [1., 0., 0.]])
-            dv = torch.tensor([[1., 1., 1.], [float("inf"), 0., 0.]])
-            _, result = torch.autograd.forward_ad.unpack_dual(
-                spatial_norm(torch.autograd.forward_ad.make_dual(bad, dv)))
-            self.assertTrue(torch.isnan(result[0]))
-            self.assertTrue(torch.isinf(result[1]))
+        expected_primal, expected_units = spatial_norm_half_units(x)
+        for grad in (True, False):
+            with torch.set_grad_enabled(grad), torch.autograd.forward_ad.dual_level():
+                v = x.detach().requires_grad_(grad)
+                dual = torch.autograd.forward_ad.make_dual(v, dx)
+                result, units = spatial_norm_half_units(dual)
+                primal, tangent = torch.autograd.forward_ad.unpack_dual(result)
+                self.assertIsNone(torch.autograd.forward_ad.unpack_dual(units).tangent)
+                self.assertTrue(torch.equal(units, expected_units))
+                torch.testing.assert_close(primal, expected_primal, rtol=0, atol=0)
+                reference = []
+                with localcontext() as ctx:
+                    ctx.prec = 240
+                    for a, b, half in zip(x.tolist(), dx.tolist(), units.tolist()):
+                        a = [Decimal.from_float(i) for i in a]
+                        b = [Decimal.from_float(i) for i in b]
+                        q = sum(i*i for i in a)
+                        c = sum(i*j for i, j in zip(a, b))
+                        reference.append(float(c / q.sqrt() / (2 if half else 1))
+                                         if q else 0.)
+                torch.testing.assert_close(tangent, torch.tensor(reference),
+                                           rtol=2e-6, atol=0.)
+                self.assertTrue(units[2])
+                self.assertEqual(tangent[0].item(), torch.tensor(1/math.sqrt(3)).item())
+                self.assertEqual(tangent[1].item(), -tangent[0].item())
+                self.assertEqual(tangent[3].item(), u / (2 if units[3] else 1))
+                self.assertEqual(tangent[4].item(), u)
+                self.assertEqual(tangent[6].item(), -u)
+                self.assertEqual(tangent[5].item(), 0.)
+                self.assertTrue(torch.isfinite(tangent[2]))
 
     def test_spatial_dot_stable_forward_ad(self):
         # Two tangent banks must be reduced jointly, even when either
@@ -398,117 +374,73 @@ class TestPlateGeometry(unittest.TestCase):
             self.assertTrue(torch.isnan(tangent[0]))
             self.assertTrue(torch.isposinf(tangent[1]))
 
-    def test_spatial_norm_scaled_fp32_and_gradients(self):
-        # Independent float64 reference; the final norms are FP32-representable
-        # even when the unscaled FP32 sum of squares is not.
-        x = torch.tensor([[0., 0., 0.], [1e-30, -2e-30, 2e-30],
-                          [1e20, -2e20, 2e20], [3., 4., 0.]],
-                         dtype=torch.float32, requires_grad=True)
-        ref = x.detach().double().requires_grad_()
-        expected = torch.linalg.vector_norm(ref, dim=-1)
-        expected.sum().backward()
-        with torch.autocast("cpu", dtype=torch.bfloat16):
-            actual = spatial_norm(x)
-        self.assertEqual(actual.dtype, torch.float32)
-        torch.testing.assert_close(actual, expected.float(), rtol=2e-6, atol=0.)
-        actual.sum().backward()
-        torch.testing.assert_close(x.grad, ref.grad.float(), rtol=2e-6, atol=2e-7)
-        self.assertEqual(spatial_norm(x, keepdim=True).shape, (4, 1))
-        bad = torch.tensor([[float("nan"), 0., 0.],
-                            [float("inf"), 0., 0.], [3e38, 3e38, 0.]])
-        self.assertTrue((~torch.isfinite(spatial_norm(bad))).all())
+    def test_spatial_norm_native_fp32_values_and_first_gradients(self):
+        # Ordinary normalized coordinates, exact coincidences, and a
+        # near-coincident vector that must remain a positive distance.
+        base = torch.tensor([[[0., 0., 0.], [3., 4., 0.], [1e-5, -2e-5, 2e-5]],
+                             [[.25, -.5, .125], [1., -1., 1.], [0., 0., 0.]]])
+        upstream = torch.tensor([[1., -.75, .5], [-.25, 2., -1.5]])
+        for dtype in (torch.float32, torch.bfloat16):
+            with self.subTest(dtype=dtype):
+                x = base.to(dtype).transpose(-1, -2).contiguous().transpose(
+                    -1, -2).requires_grad_()
+                self.assertFalse(x.is_contiguous())
+                ref = x.detach().double().requires_grad_()
+                expected = torch.linalg.vector_norm(ref, dim=-1)
+                with torch.autocast("cpu", dtype=torch.bfloat16):
+                    actual = spatial_norm(x)
+                    kept = spatial_norm(x, keepdim=True)
+                self.assertEqual(actual.dtype, torch.float32)
+                self.assertEqual(kept.shape, (2, 3, 1))
+                torch.testing.assert_close(actual, expected.float(), rtol=2e-6, atol=0.)
+                torch.testing.assert_close(kept.squeeze(-1), actual)
+                self.assertGreater(actual[0, 2].item(), 0.)
+                actual.backward(upstream)
+                expected.backward(upstream.double())
+                self.assertTrue(torch.isfinite(x.grad).all())
+                torch.testing.assert_close(x.grad.float(), ref.grad.to(dtype).float(),
+                                           rtol=.008 if dtype == torch.bfloat16 else 2e-6,
+                                           atol=1e-7)
+                self.assertTrue((x.grad[base.eq(0).all(-1)] == 0).all())
+                with torch.no_grad():
+                    torch.testing.assert_close(spatial_norm(x), actual)
 
-    def test_spatial_norm_vjp_keeps_representable_gradients(self):
-        x = torch.tensor([[[3e-25, 4e-25, 0.], [3e25, -4e25, 0.],
-                           [0., 0., 0.], [1., -1., 1.]],
-                          [[1e-20, -2e-20, 3e-20], [-3e20, 4e20, 0.],
-                           [4e-40, -3e-40, 0.], [-2., 3., 4.]]],
-                         dtype=torch.float32, requires_grad=True)
-        upstream = torch.tensor([[[1e-25], [1e25], [1.], [-.75]],
-                                 [[-1e-20], [1e20], [1e-10], [2.]]],
-                                dtype=torch.float32)
-        # Compute a separate double-precision mathematical reference,
-        # including the chosen zero subgradient, on the represented input.
-        ref = x.detach().double().requires_grad_()
-        expected = torch.linalg.vector_norm(ref, dim=-1, keepdim=True)
-        expected.backward(upstream.double())
-        with torch.autocast("cpu", dtype=torch.bfloat16):
-            actual = spatial_norm(x, keepdim=True)
-        self.assertEqual(actual.dtype, torch.float32)
-        torch.testing.assert_close(actual, expected.float(), rtol=2e-6, atol=0.)
-        actual.backward(upstream)
-        self.assertTrue(torch.isfinite(x.grad).all())
-        torch.testing.assert_close(x.grad, ref.grad.float(), rtol=3e-6, atol=0.)
-        self.assertEqual(x.grad[0, 2].count_nonzero().item(), 0)
-        with torch.no_grad():
-            torch.testing.assert_close(spatial_norm(x), actual.squeeze(-1),
-                                       rtol=0., atol=0.)
+    def test_spatial_squared_norm_native_fp32_values_and_first_gradients(self):
+        base = torch.tensor([[3., 4., 0.], [.25, -.5, .125], [0., 0., 0.]])
+        upstream = torch.tensor([1.25, -.5, 2.])
+        for dtype in (torch.float32, torch.bfloat16):
+            with self.subTest(dtype=dtype):
+                x = base.to(dtype).T.contiguous().T.requires_grad_()
+                physical = x.detach().float()
+                with torch.autocast("cpu", dtype=torch.bfloat16):
+                    actual = _spatial_squared_norm(x)
+                self.assertEqual(actual.dtype, torch.float32)
+                self.assertEqual(actual.shape, (3,))
+                torch.testing.assert_close(actual, physical.double().square().sum(-1).float())
+                actual.backward(upstream)
+                expected = (2 * physical * upstream[:, None]).to(dtype)
+                torch.testing.assert_close(x.grad, expected)
+                self.assertTrue((x.grad[-1] == 0).all())
 
-    def test_spatial_norm_vjp_recovers_tiny_direction_components(self):
-        # The direction x_i / ||x|| may be smaller than the least FP32
-        # subnormal although the *final* upstream-weighted gradient is not.
-        # Compare the actual shared kernel against a separate FP64 norm.
-        info = torch.finfo(torch.float32)
-        unit = torch.nextafter(torch.tensor(0.), torch.tensor(1.)).item()
-        x = torch.tensor([
-            [[1e30, 1e-30, -2e-30], [1e20, 1e-20, 2e-24],
-             [info.max, unit, -unit], [1e-5, unit, -unit]],
-            [[-1e-30, 1e-10, unit], [1e-20, 0., 0.],
-             [0., 0., 0.], [.3, -.4, .8]],
-        ], requires_grad=True)
-        g = torch.tensor([[[1e30], [-1e20], [info.max], [1e30]],
-                          [[0.], [-1.], [1.], [.7]]])
-        ref = x.detach().double().requires_grad_()
-        expected = torch.linalg.vector_norm(ref, dim=-1, keepdim=True)
-        with torch.autocast("cpu", dtype=torch.bfloat16):
-            actual = spatial_norm(x, keepdim=True)
-        with torch.no_grad():
-            torch.testing.assert_close(actual, spatial_norm(x, keepdim=True),
-                                       rtol=0., atol=0.)
-        torch.testing.assert_close(actual, expected.float(), rtol=2e-6, atol=0.)
-        expected_grad, = torch.autograd.grad(expected, ref, g.double())
-        actual_grad, = torch.autograd.grad(actual, x, g)
-        torch.testing.assert_close(actual_grad, expected_grad.float(),
-                                   rtol=3e-6, atol=0.)
-        self.assertEqual(actual_grad[0, 2, 1].item(), unit)
-        self.assertEqual(actual_grad[0, 2, 2].item(), -unit)
-        self.assertEqual(actual_grad[1, 0].count_nonzero().item(), 0)
-        self.assertEqual(actual_grad[1, 2].count_nonzero().item(), 0)
+    def test_native_spatial_norm_scalar_empty_and_nonfinite(self):
+        v = torch.tensor([3., 4., 0.])
+        self.assertEqual(spatial_norm(v).shape, ())
+        self.assertEqual(spatial_norm(v, keepdim=True).shape, (1,))
+        self.assertEqual(spatial_norm(v).item(), 5.)
+        self.assertEqual(_spatial_squared_norm(v).item(), 25.)
+        empty = torch.empty(2, 0, 3, requires_grad=True)
+        d, d2 = spatial_norm(empty), _spatial_squared_norm(empty)
+        self.assertEqual(d.shape, (2, 0))
+        self.assertEqual(d2.shape, (2, 0))
+        (d.sum() + d2.sum()).backward()
+        self.assertEqual(empty.grad.shape, empty.shape)
 
-    def test_spatial_norm_tiny_direction_mixed_nonfinite_rows(self):
-        # A genuinely invalid input must remain visible; inactive fallback
-        # arithmetic must not affect other rows or the zero convention.
-        x = torch.tensor([[1e30, -1e-30, 0.],
-                          [float("nan"), 0., 0.],
-                          [float("inf"), 1., 0.],
-                          [0., 0., 0.]], requires_grad=True)
-        g = torch.tensor([-1e30, 1., 1., 1.])
-        distance = spatial_norm(x)
-        self.assertTrue((~torch.isfinite(distance[1:3])).all())
-        grad, = torch.autograd.grad(distance, x, g)
-        torch.testing.assert_close(grad[0], torch.tensor([-1e30, 1e-30, 0.]),
-                                   rtol=2e-6, atol=0.)
-        self.assertTrue((~torch.isfinite(grad[1:3])).any(dim=-1).all())
-        torch.testing.assert_close(grad[3], torch.zeros(3), rtol=0., atol=0.)
-
-    def test_continuous_geometry_tiny_direction_reference_gradient(self):
-        from rgformer.neighborhood import ContinuousGeometry
-
-        # Actual CGC continuous references and descriptor, not a replacement
-        # neighborhood. Only one directed distance receives a gradient.
-        refs = torch.tensor([[[0., 0., 0.], [1e30, 1e-30, -2e-30]]],
-                            requires_grad=True)
-        geometry = ContinuousGeometry(refs)
-        delta, distance = geometry.raw_edges(0, 1)
-        eta = geometry.descriptor(delta, distance, 1.)
-        g = torch.zeros_like(eta)
-        g[0, 0, 1, 3] = 1e30
-        actual, = torch.autograd.grad(eta, refs, g)
-        ref = refs.detach().double().requires_grad_()
-        d = torch.linalg.vector_norm(ref[:, 1] - ref[:, 0], dim=-1)
-        expected, = torch.autograd.grad(d, ref, torch.tensor([1e30]).double())
-        torch.testing.assert_close(actual, expected.float(), rtol=3e-6, atol=0.)
-        self.assertTrue((actual[0, 1, 1:] != 0).all())
+        bad = torch.tensor([[float("nan"), 1., 0.],
+                            [float("inf"), 1., 0.], [0., 0., 0.]])
+        for result in (spatial_norm(bad), _spatial_squared_norm(bad)):
+            self.assertTrue(torch.isnan(result[0]))
+            self.assertTrue(torch.isinf(result[1]))
+            self.assertEqual(result[2].item(), 0.)
 
     def test_spatial_norm_higher_order_ordinary_nonzero_reference(self):
         x = torch.tensor([[.3, -.4, .8], [1., 1., -1.]], requires_grad=True)

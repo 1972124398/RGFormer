@@ -42,6 +42,25 @@ Native FP32 weighted message products and reductions completed ordinary CPU valu
 
 Native FP32 affine and complementary fusion, feature-dtype grouped residual gates, independent learned group parameters, both feature input gradients, mixed/empty masks, checkpoint and disabled paths passed the focused CPU tests. One real CPU AdamW/Weight EMA update completed with baseline-matching loss and gradient norm. Public gate affine/fusion exceptional cancellation and tail/higher-AD recovery are retired, not pending validation. Geometry EMA's private composite backward remains scheduled for R47–R48. During the existing target Windows/CUDA BF16 and production-capacity runs, confirm ordinary group-gate and FP32 fusion dtype transitions, two-branch gradients and real padding behavior; no new extreme-gradient validation is requested. The full historical suite and a fresh strict-load comparison were not run. CUDA is unavailable; `plyfile` and `tensorboard` are absent, so existing target deployment/logging tasks remain open. Real learning, autonomous EOS and formal capacity remain unverified.
 
+## R11 / EC-361 · 距离与范数原生化（运行待验）
+
+R11 的生产代码与相关普通功能用例已完成；修改 Python 文件的语法编译与 Git diff 检查通过。本轮 Python 3.12.16、系统 Python 3.13.5 均在实际导入时报告 `ModuleNotFoundError: No module named 'torch'`，无法执行 PyTorch 功能测试或共用训练诊断。本轮不重复安装大型依赖或制造额外校验轮次；按照用户要求，后续环境可用（包括 R16 共用诊断）或最终统一验证时完成下列必要项：
+
+- 普通 FP32 欧氏/平方距离的值与一阶梯度、BF16 autocast 下 FP32 输出、重合/近重合点、空轴及真实非有限可见性。
+- 实际 CGC 多尺度连续参考点 U（含重合边、分块及普通饱和距离核），Attention padding/空 key、Observation 零距离均值/正距离逆权重、Decoder 历史距离的正常坐标梯度。保留原资源边界与相同权重结构。
+- 在现有 smoke 配置完成实际一次 N+1 监督、backward、AdamW/Weight EMA update，必要时和后续 R16 诊断合并。目标 CUDA/BF16、正式容量及真实数据按下述统一目标环境验收，不单独增加位级或专用高阶 AD 验证。
+
+环境就绪后可从工程根目录先执行以下代表性相关测试（不要求重跑所有历史专项）：
+
+```text
+python -m unittest tests.foundation_geometry.TestPlateGeometry.test_spatial_norm_native_fp32_values_and_first_gradients tests.foundation_geometry.TestPlateGeometry.test_spatial_squared_norm_native_fp32_values_and_first_gradients tests.foundation_geometry.TestPlateGeometry.test_native_spatial_norm_scalar_empty_and_nonfinite
+python -m unittest tests.geometry_convolution.TestConvolutions.test_continuous_geometry_native_distances_and_reference_gradients tests.geometry_convolution.TestConvolutions.test_cgc_forward_backward_and_references tests.geometry_convolution.TestConvolutions.test_cgc_saturated_distance_kernel_checkpoint_autocast
+python -m unittest tests.observation_encoder.TestSpatialAttention.test_invalid_spatial_edges_do_not_contaminate_backward tests.dual_memory.TestObservationMemory.test_interpolation_zero_padding_inverse_and_gradient tests.incremental_decoder.TestDecoderMath.test_history_relations_native_distance_and_projection_gradient
+python diagnose.py train --config "configs/smoke.yaml" --device cpu --ema-device cpu --updates 1 --skip-generation --output "runs/diag_r11"
+```
+
+诊断使用新目录；如已在后续累计轮次运行同一真实训练路径并覆盖上述功能，则记录实际版本与证据，不必返回旧版反复执行。普通范数的极端指数缩放、位级方向/次正规恢复已按计划退役，不属于待验事项；未迁移损失的 half-units 仍独立保留至 R24。R01–R10 成功 CPU smoke 记录为历史证据，不能宣称本轮已重新实测。
+
 ## 1. 目标 Windows / CUDA 环境
 
 在目标机器确认：

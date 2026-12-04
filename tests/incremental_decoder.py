@@ -594,7 +594,7 @@ class TestDecoderMath(unittest.TestCase):
         for grad in zero_grads:
             torch.testing.assert_close(grad, torch.zeros_like(grad), rtol=0, atol=0)
 
-    def test_history_relation_stable_forward_ad(self):
+    def test_history_relations_native_distance_and_projection_gradient(self):
         cfg = deepcopy(self.cfg["model"])
         cfg["decoder"]["layers"] = 1
         cfg["decoder"]["relation_bias"]["enabled"] = True
@@ -608,8 +608,8 @@ class TestDecoderMath(unittest.TestCase):
             attention.relation.last.weight[0, 3] = 1.
             attention.relation.last.weight[1, 5] = 1.
         # The chosen raw axes yield a normal with equal, positive x/z
-        # components. A center direction of enormous opposite x/z terms
-        # leaves the y component, rather than a rounded false zero.
+        # components. An ordinary direction with opposite x/z terms
+        # leaves the y component in the distance and projection derivatives.
         raw = torch.tensor([[0., 0., 0., 1., 0., -1., -1., 2., -1., 1., 1., 1.]])
         plate = parameterize_plate(raw, 1e-6)
         normal = plate.rotation[..., 2].detach()
@@ -617,7 +617,7 @@ class TestDecoderMath(unittest.TestCase):
         self.assertGreater(normal[0, 1].item(), 0.)
         centers = torch.tensor([[[1., 1., 1.], [0., 0., 0.]]])
         normals = normal[:, None, :].expand(1, 2, 3).contiguous()
-        direction = torch.tensor([[[2.**100, 1., -2.**100], [0., 0., 0.]]])
+        direction = torch.tensor([[[2., 1., -2.], [0., 0., 0.]]])
         for dtype in (torch.float32, torch.bfloat16):
             for grad in (True, False):
                 with torch.set_grad_enabled(grad), torch.autograd.forward_ad.dual_level():
@@ -639,13 +639,19 @@ class TestDecoderMath(unittest.TestCase):
                     self.assertEqual(bp.dtype, dtype)
                     self.assertEqual(bd.dtype, dtype)
                     torch.testing.assert_close(bd[0, :2, 0, 1], expected.to(dtype),
-                                               rtol=0, atol=0)
+                                               rtol=2e-6 if dtype == torch.float32 else .008,
+                                               atol=0.)
                     self.assertEqual(bd[..., 0].count_nonzero().item(), 0)
                     self.assertEqual(bd[..., 2].count_nonzero().item(), 0)
         # Normal training still has the original center and normal VJPs.
         c = centers.clone().requires_grad_()
         n = normals.clone().requires_grad_()
-        output = attention.relation_mask(history_relations(c, n), 1, torch.float32)
+        relations = history_relations(c, n)
+        distance_grad, = torch.autograd.grad(relations[..., 3].sum(), c,
+                                            retain_graph=True)
+        expected_grad = torch.tensor([[[1., 1., 1.], [-1., -1., -1.]]]) / math.sqrt(3)
+        torch.testing.assert_close(distance_grad, expected_grad)
+        output = attention.relation_mask(relations, 1, torch.float32)
         grads = torch.autograd.grad(output.sum(), (c, n))
         self.assertTrue(all(torch.isfinite(v).all() for v in grads))
         self.assertGreater(grads[0].abs().sum().item(), 0.)

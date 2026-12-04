@@ -161,7 +161,7 @@ def _spatial_edge_features(qpos, kpos, active, key_mask, *,
 
     A distance-only cache is valid exclusively for the exact same static
     query partition and ordered key bank. Rebuild the original displacement
-    and real-edge mask, but do not repeat the stable FP32 norm.
+    and real-edge mask, but do not repeat the FP32 norm.
     The mirrored path similarly reuses only scalar distances from the
     reverse edges of already cached static query rows.
     """

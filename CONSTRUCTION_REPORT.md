@@ -2,6 +2,21 @@
 
 本文件只保留当前基线及最近有效 EC 的摘要。EC-347 及此前的完整施工报告、历史检查输出和旧版记录均由 Git 历史追溯，不再持续累积到活动文档。
 
+## R11 / EC-361 · 距离与范数原生化
+
+**生产变化：**
+
+- 按 DESIGN §8.3 恢复 `spatial_norm` 的原生 `torch.linalg.vector_norm` 与 `_spatial_squared_norm` 的 `delta.square().sum`，两处均显式关闭 autocast、转 FP32、沿末轴归约。不经裸 sqrt(0)，重合点使用原生梯度 0；真实有效坐标的非有限结果不被裁剪或伪装为 padding。保留 keepdim、广播后坐标图、原有输入/输出 shape 和调用接口。普通 FP32 舍入允许变化，退役公共路径的极端指数缩放、次正规方向恢复和专用 JVP。
+- 移除 `_SpatialNorm`、`_SpatialSquaredNormForwardAD` 及仅供后者的 dot 方向分支。损失函数仍导入的 `_scaled_norm_parts`、`_norm_vjp`、`spatial_norm_half_units` 和对应内部辅助留至 R24；半单位专用 JVP 与普通范数已经隔离。点积、叉积、旋转、角点和原本未迁移的损失/梯度保留。
+- 连续几何每分块计算原来的 live relative descriptor 与直接平方距离，未 detach 参考点，不重复对标量距离平方、不新建点对工作区。静态 GC/Attention 分块、共享几何和距离缓存、原 KNN 索引/mask/选择、Observation 零距离均值与安全逆距离、Decoder 历史关系仍使用原有调用方式。KNN key 和局部统计后续 R39–R40 迁移；本轮未改变正式网络、参数键/形状、配置、CLI、数据格式或监督目标。
+- 将直接要求旧公共 norm/squared norm 极端恢复的专项退役或调整为原生普通值与一阶梯度。新增距离、平方距离、空轴/非有限和连续多尺度参考点梯度覆盖；原 GC/KNN/插值、Attention 几何缓存和历史关系用例使用正常接近/重合及合法坐标，保留 padding、分块、BF16 和实际反向；远边饱和用有限正常平方距离。仍独立服务旧损失、点积、GC/CGC contraction 等后续任务的专项保留。
+
+**实际验证：** 当前 Linux / Python 3.12.16（系统 Python 3.13.5 亦可用），两者实际 `import torch` 均报告 `ModuleNotFoundError: No module named 'torch'`。修改 Python 文件语法编译通过，Git diff 检查无异常。未运行直接功能测试、全套历史测试、真实 CPU smoke optimizer update 或 CUDA/BF16；没有新的 loss、grad_norm、吞吐、学习或显存数据。本轮生产代码完成，运行证据延期。以 R01–R10 的历史实际更新作为历史参照，不能视作本轮已通过。按照施工安排，准确的重点测试与诊断命令已累计至 `DEFERRED_VALIDATION.md`，后续环境就绪或最终统一验证。
+
+**下一轮：** R12 / EC-362 / v4.1.362，点积、叉积与投影。
+
+---
+
 ## R10 / EC-360 · 门控仿射与互补融合
 
 **生产变化：**
@@ -185,4 +200,4 @@ python diagnose.py train --config "configs/smoke.yaml" --device cpu --ema-device
 
 ## 当前施工判断
 
-EC-360 是当前生产基线，EC-350 是本计划的历史功能基线。项目已有主要网络、训练、评价、生成和部署模块，但真实学习、目标 GPU、正式容量和真实数据训练尚未完成验收。后续按 v4.1 计划推进代码精简与训练实用化，不以继续扩张专项验证作为目标。
+EC-361 是当前代码基线（R11 运行待验），EC-350 是本计划的历史功能基线。项目已有主要网络、训练、评价、生成和部署模块，但真实学习、目标 GPU、正式容量和真实数据训练尚未完成验收。后续按 v4.1 计划推进代码精简与训练实用化，不以继续扩张专项验证作为目标。

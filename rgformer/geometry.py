@@ -24,6 +24,26 @@ from .numeric_contract import require_fp32_scalar
 EPS = 1e-6
 
 
+def spatial_norm(delta: torch.Tensor, *, keepdim: bool = False) -> torch.Tensor:
+    """Euclidean norm on the last axis in FP32, with zero gradient at zero.
+
+    Keep the coordinate graph live for continuous references and history.
+    No epsilon or clipping belongs in the distance itself; callers guard
+    their own denominators and mask invalid edges before using the norm.
+    """
+    with fp32(delta):
+        return torch.linalg.vector_norm(delta.float(), dim=-1, keepdim=keepdim)
+
+
+def _spatial_squared_norm(delta: torch.Tensor) -> torch.Tensor:
+    """Squared Euclidean distance in FP32, without a sqrt or custom AD."""
+    with fp32(delta):
+        return delta.float().square().sum(dim=-1)
+
+
+# Transitional range/half-unit helpers used by losses.py only. The ordinary
+# distance paths above never enter these helpers; R24 removes them with the
+# remaining legacy radial-loss consumers.
 def _scaled_norm_parts(x: torch.Tensor):
     """FP32 numerical units and scaled Euclidean length, trailing dim kept."""
     # The scale is a choice of units, not a geometric parameter. Its
@@ -81,7 +101,7 @@ def _norm_vjp(x: torch.Tensor, scale: torch.Tensor, scaled: torch.Tensor,
     return torch.where(recover, recovered, normal)
 
 
-def _norm_jvp(x, dx, half_units=None):
+def _half_units_norm_jvp(x, dx, half_units):
     """Apply the Euclidean derivative in the selected forward units.
 
     Keep the ordinary analytic graph. For finite, risky rows, accumulate
@@ -95,8 +115,7 @@ def _norm_jvp(x, dx, half_units=None):
     # The VJP kernel accepts one upstream per component here, preserving
     # representable products of even very small unit-vector components.
     terms = _norm_vjp(x, scale, scaled, length, dx)
-    if half_units is not None:
-        terms = torch.where(half_units, terms * 0.5, terms)
+    terms = torch.where(half_units, terms * 0.5, terms)
     ordinary = terms.sum(-1, keepdim=True)
     with torch.no_grad():
         info = torch.finfo(torch.float32)
@@ -142,11 +161,8 @@ def _norm_jvp(x, dx, half_units=None):
             cm, negative = _radix_magnitude(c)
             # The midpoint helper rounds sqrt(N/D)/2 in minsub units.
             # Double C only for the full-unit output, *before* squaring.
-            if half_units is None:
-                twice = cm * 2
-            else:
-                packed = half_units.reshape(-1).index_select(0, block)
-                twice = torch.where(packed[:, None], cm, cm * 2)
+            packed = half_units.reshape(-1).index_select(0, block)
+            twice = torch.where(packed[:, None], cm, cm * 2)
             _carry_product_digits(twice)
             numerator = _unsigned_radix_product(twice, twice)
             seed = ordinary.detach().reshape(-1).index_select(0, block)
@@ -159,64 +175,6 @@ def _norm_jvp(x, dx, half_units=None):
 def _needs_spatial_ad(x):
     return ((torch.is_grad_enabled() and x.requires_grad)
             or torch.autograd.forward_ad.unpack_dual(x).tangent is not None)
-
-
-class _SpatialNorm(torch.autograd.Function):
-    """Scaled FP32 forward with a scale-independent Euclidean VJP.
-
-    Differentiating scale * norm(x / scale) through ordinary FP32
-    intermediates first multiplies the incoming gradient by scale, then
-    divides by scale. That intermediate may underflow or overflow even
-    when every final gradient component is representable. Differentiating
-    the amax scale additionally creates a numerical cancellation on its
-    winning component. Instead apply the exact derivative g * x / ||x||
-    via the already scaled, bounded direction, recovering very small\n    nonzero directional components before the final product is rounded.\n    No FP64 network path,
-    gradient clipping, or additional epsilon in the norm.
-    """
-
-    @staticmethod
-    def forward(ctx, x):
-        scale, scaled, length = _scaled_norm_parts(x)
-        ctx.save_for_backward(x, scale, scaled, length)
-        ctx.save_for_forward(x)
-        return length * scale
-
-    @staticmethod
-    def backward(ctx, grad_output):
-        x, scale, scaled, length = ctx.saved_tensors
-        with fp32(x):
-            # Saved intermediates from custom forward do not carry an
-            # autograd graph. Recompute only for higher-order derivatives,
-            # so ordinary training reuses the forward numerical units.
-            if torch.is_grad_enabled():
-                scale, scaled, length = _scaled_norm_parts(x)
-            return _norm_vjp(x, scale, scaled, length, grad_output)
-
-    @staticmethod
-    def jvp(ctx, dx):
-        (x,) = ctx.saved_tensors
-        with fp32(x):
-            return _norm_jvp(x, dx)
-
-
-def spatial_norm(delta: torch.Tensor, *, keepdim: bool = False) -> torch.Tensor:
-    """FP32 Euclidean norm and stable first derivative along the last axis.
-
-    Scale before vector_norm to avoid unnecessary squared-component
-    under/overflow. For a differentiable input, use the homogeneous norm's
-    analytic VJP rather than backpropagating through the scale arithmetic.
-    Zero vectors have zero gradient. Subnormal directions are combined\n    with the upstream gradient before final rounding. Actual FP32 input\n    and result limits still apply; non-finite forward values remain visible.
-    This does not replace the configured cdist/topk neighbor selection.
-    """
-    with fp32(delta):
-        x = delta.float()
-        if _needs_spatial_ad(x):
-            result = _SpatialNorm.apply(x)
-        else:
-            scale, _, length = _scaled_norm_parts(x)
-            result = length * scale
-        return result if keepdim else result.squeeze(-1)
-
 
 
 def _norm_with_half_units(scale, length):
@@ -258,7 +216,7 @@ class _SpatialNormHalfUnits(torch.autograd.Function):
     def jvp(ctx, dx):
         x, half_units = ctx.saved_tensors
         with fp32(x):
-            return _norm_jvp(x, dx, half_units), None
+            return _half_units_norm_jvp(x, dx, half_units), None
 
 
 def spatial_norm_half_units(delta: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -266,8 +224,8 @@ def spatial_norm_half_units(delta: torch.Tensor) -> tuple[torch.Tensor, torch.Te
 
     Only a finite vector whose original norm overflows uses half units.
     The caller must restore the units in its reduction; these packed
-    values are not standalone physical distances. The ordinary public
-    spatial_norm contract, neighbor selection and other callers are unchanged.
+    values are not standalone physical distances. This is an interim
+    loss-only representation, not the ordinary spatial_norm path.
     """
     if delta.shape[-1] != 3:
         raise ValueError("half-unit spatial norm requires three components")
@@ -888,7 +846,7 @@ def _stored_nonzero_fp32(value):
     return (value.contiguous().view(torch.int32) & 0x7fffffff) != 0
 
 
-def _spatial_dot_direction(a, b, da, db, *, pairwise_sum=False):
+def _spatial_dot_direction(a, b, da, db):
     """Joint signed reduction of da*b + a*db on the live FP32 operands.
 
     The detached subtraction tail is primal rounding metadata only,
@@ -903,15 +861,9 @@ def _spatial_dot_direction(a, b, da, db, *, pairwise_sum=False):
     if not pairs:
         return torch.zeros_like((a * b).sum(-1))
     products = [l * r for l, r in pairs]
-    if len(products) == 2 and pairwise_sum:
-        # Squared norms historically add both product directions per
-        # coordinate before reducing the three coordinates. Keep that
-        # native rounding order for ordinary lanes of that consumer.
-        ordinary = (products[0] + products[1]).sum(-1)
-    else:
-        ordinary = products[0].sum(-1)
-        if len(products) == 2:
-            ordinary = ordinary + products[1].sum(-1)
+    ordinary = products[0].sum(-1)
+    if len(products) == 2:
+        ordinary = ordinary + products[1].sum(-1)
     with torch.no_grad():
         mass = products[0].detach().abs().sum(-1)
         if len(products) == 2:
@@ -934,51 +886,6 @@ def _spatial_dot_direction(a, b, da, db, *, pairwise_sum=False):
             ordinary[None], candidates[None],
             *(v.unsqueeze(0) for v in factors)).squeeze(0)
     return _repair_selected_product_sum(ordinary, candidates, *factors)
-
-
-class _SpatialSquaredNormForwardAD(torch.autograd.Function):
-    """Dual-only CGC squared norm: native value/VJP, joint signed JVP.
-
-    The two directional product banks must be reduced together before
-    rounding. Doubling an individual product can overflow even when the
-    sum is finite; conversely each product may round to zero while their
-    doubled sum is representable.
-    """
-
-    @staticmethod
-    def forward(ctx, relative):
-        ctx.save_for_backward(relative)
-        ctx.save_for_forward(relative)
-        ctx.set_materialize_grads(False)
-        return (relative * relative).sum(-1)
-
-    @staticmethod
-    def backward(ctx, grad_output):
-        if grad_output is None:
-            return None
-        relative, = ctx.saved_tensors
-        with fp32(relative):
-            # Match the original multiplication graph, not 2*x first:
-            # saturated remote edges can receive an exactly zero VJP.
-            term = grad_output.unsqueeze(-1) * relative
-            return term + term
-
-    @staticmethod
-    def jvp(ctx, direction):
-        relative, = ctx.saved_tensors
-        with fp32(relative):
-            return _spatial_dot_direction(relative, relative, direction, direction,
-                                          pairwise_sum=True)
-
-
-def _spatial_squared_norm(relative: torch.Tensor) -> torch.Tensor:
-    """FP32 three-axis squared distance, with stable live dual reduction."""
-    with fp32(relative):
-        relative = relative.float()
-        if torch.autograd.forward_ad.unpack_dual(relative).tangent is not None:
-            return _SpatialSquaredNormForwardAD.apply(relative)
-        # Do not route ordinary reverse training through a new Function.
-        return (relative * relative).sum(-1)
 
 
 class _SpatialDotForwardAD(torch.autograd.Function):

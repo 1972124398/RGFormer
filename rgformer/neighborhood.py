@@ -86,15 +86,15 @@ def _knn_distances(query, source, query_mask, source_mask, *,
     In the matrix-product formula, the difference of squared norms and
     dot product loses close separations, including actual coincidences.
     Use a conservative magnitude-relative candidate band and evaluate
-    those original coordinate pairs directly with the shared scaled norm.
+    those original coordinate pairs with the ordinary FP32 vector norm.
     The band selects work, not neighbors or distance ties. In direct mode
     examine tiny distances and nonfinite results only when the coordinate
-    preflight detects a possible range problem. Nonfinite cdist results
-    may be intermediate square/norm overflows, not nonfinite Euclidean
-    distances. Recompute them in physical units rather than clipping.
+    preflight detects a possible range problem. Recompute rather than
+    clip; no extreme-range distance recovery is promised by spatial_norm.
 
-    Both consumers use the shared physical-distance topk refinement. Truly nonfinite
-    coordinates, differences or norms remain errors, including outside K.
+    Both consumers retain the shared physical-distance topk refinement
+    until R39. Nonfinite recomputed distances remain errors, including
+    outside K.
     No FP64 production path,
     global precision change, or dense [B,Q,M,3] difference tensor.
     """
@@ -114,10 +114,9 @@ def _knn_distances(query, source, query_mask, source_mask, *,
         near = d <= _KNN_TINY_DISTANCE
     else:
         return d
-    # A direct square-sum overflow or an MM inf-inf cancellation can
-    # occur even when the true FP32 norm fits. Invalid pairs are never
-    # recomputed; a valid pair with a truly nonfinite norm must remain
-    # visible to the caller's numeric-error check before K selection.
+    # Include nonfinite cdist results in the direct recomputation, but
+    # never recompute invalid pairs. A nonfinite result remains visible
+    # to the caller's numeric-error check before K selection.
     near |= ~torch.isfinite(d)
     near &= query_mask[..., None] & source_mask[:, None, :]
     # Flatten the candidate index rather than retaining three dense index
@@ -867,14 +866,9 @@ class ContinuousGeometry:
         delta, distance = self.raw_edges(start, end)
         for scale in scales:
             eta = self.descriptor(delta, distance, scale)
-            with fp32(eta):
-                relative = eta[..., :3]
-                # Keep the original product form: its VJP multiplies
-                # each coordinate by the incoming gradient before adding
-                # both contributions. square() may form 2*x first and
-                # produce 0*Inf on a saturated continuous distance kernel.
-                squared_distance = _spatial_squared_norm(relative)
-            yield eta, squared_distance
+            # Compute the squared normalized displacement directly;
+            # do not square the rounded scalar distance or detach U.
+            yield eta, _spatial_squared_norm(eta[..., :3])
 
     @staticmethod
     def descriptor(delta, distance, scale):
@@ -929,8 +923,8 @@ class _LayerContinuousGeometry(ContinuousGeometry):
         key = (start, end)
         geometry = self._scale_geometry.get(key)
         if geometry is None:
-            # Publish only a complete tuple; keep the genuine FP32
-            # reference graph, including the stable spatial norm VJP.
+            # Publish only a complete tuple; retain the live FP32
+            # reference graph and native distance gradients.
             geometry = tuple(super().iter_scale_geometry(start, end, scales))
             self._scale_geometry[key] = geometry
         yield from geometry

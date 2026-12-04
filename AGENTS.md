@@ -2,15 +2,15 @@
 
 ## 当前基线
 
-- 工程版本：`4.1.360`
-- 当前生产基线：`EC-360`（历史功能基线 EC-350）
+- 工程版本：`4.1.361`
+- 当前生产基线：`EC-361`（历史功能基线 EC-350）
 - 历史功能基线 Git commit：`05d1fa1b726ef958742b2fe87722c4c689797bdc`
-- 本轮输入包 Git HEAD：`b3de63cf5e0269984156e9119b6f1e87f384584e` (EC-359).
-- 最近完成：`R10 / EC-360 / v4.1.360`
-- 下一轮：`R11 / EC-361 / v4.1.361`
+- 本轮输入包 Git HEAD：`c62e599da600498a970dc9e80952f026cbcb89f1` (EC-360).
+- 最近完成：`R11 / EC-361 / v4.1.361`
+- 下一轮：`R12 / EC-362 / v4.1.362`
 - 唯一执行计划：`RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md`
 
-R01–R10 / EC-351–360 are complete. R10 restores native FP32 gate affine and complementary fusion, with ordinary broadcast gradients to both features and independent group parameters. GroupResidualGate retains its feature autocast dtype and sigmoid-only semantics, using compact group broadcasting; disabled gates preserve the original identity/masked-update contract. CA and decoder channel gates retain 2sigmoid. Geometry EMA's private cross-pool and composite reverse helpers remain scheduled for R47–R48, not reconnected to the public primitives. Eleven directly relevant CPU tests and one real CPU smoke optimizer update passed with baseline-matching loss and gradient norm. Target CUDA/BF16, formal capacity and real-data learning remain open. Continue with R11 (spatial norm and distance). See PROJECT_STATUS.md, CONSTRUCTION_REPORT.md and DEFERRED_VALIDATION.md.
+R01–R11 / EC-351–361 are complete at the code/task scope. R11 restores native FP32 Euclidean and squared distances, with the ordinary coordinate graph, native zero-distance gradient and existing chunked CGC/attention geometry paths. The scaled/half-unit helpers are retained only for the unmigrated loss consumers until R24; KNN key refinement and local statistics stay scheduled for R39–R40. The R11 construction environment has no PyTorch (both available Python interpreters), so functional tests and a new optimizer update are deferred; the historical R01–R10 successful CPU updates are unchanged and are not evidence for R11. Continue with R12 (dot, cross and projection). See PROJECT_STATUS.md, CONSTRUCTION_REPORT.md and DEFERRED_VALIDATION.md.
 
 ## 必读顺序
 
@@ -73,7 +73,7 @@ R01 / EC-351 is the planned baseline task and is now complete; the command below
 python diagnose.py train --config "configs/smoke.yaml" --device cpu --ema-device cpu --updates 1 --skip-generation --output "runs/diag_r01"
 ```
 
-The actual sample identities, configuration, update, loss, grad_norm and environment are recorded below. Generation was intentionally skipped; proceed with R11–R80 according to the plan.
+The actual sample identities, configuration, update, loss, grad_norm and environment are recorded below. Generation was intentionally skipped; proceed with R12–R80 according to the plan.
 
 ### Actual R01 result
 

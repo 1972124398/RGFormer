@@ -686,12 +686,12 @@ class TestSpatialAttention(unittest.TestCase):
     def test_static_mirrored_distances_exact_directed_geometry_and_storage(self):
         from rgformer import attention
 
-        # Wide, tiny, duplicate and signed-zero coordinates exercise the
-        # original scaled FP32 norm as well as masked and reversed edges.
+        # Small positive, duplicate and signed-zero coordinates exercise
+        # the native FP32 norm as well as masked and reversed edges.
         xyz = torch.tensor([[
-            [1e30, -1e30, 0.], [1e-40, -0., 2e-40], [1e30, -1e30, 0.],
-            [0., 0., 0.], [-1e-40, 1e-40, -0.], [float("nan")] * 3,
-            [-1e30, 1e30, 1e20], [-0., -0., 0.], [1., -2., 3.], [3., 2., -1.]],
+            [1., -1., 0.], [1e-5, -0., 2e-5], [1., -1., 0.],
+            [0., 0., 0.], [-1e-5, 1e-5, -0.], [float("nan")] * 3,
+            [-1., 1., .25], [-0., -0., 0.], [1., -2., 3.], [3., 2., -1.]],
             [[float("nan")] * 3] * 10], dtype=torch.float32)
         mask = torch.tensor([[True, True, True, True, True, False, True, True, True, True],
                              [False] * 10])
@@ -768,10 +768,10 @@ class TestSpatialAttention(unittest.TestCase):
         # exactly fitting budgets, and no-gain fallback.
         torch.manual_seed(17001)
         xyz = torch.tensor([[
-            [1e30, -1e30, 0.], [1e-40, -0., 2e-40], [1e30, -1e30, 0.],
-            [0., 0., 0.], [-1e-40, 1e-40, -0.], [float("nan")] * 3,
-            [-1e30, 1e30, 1e20], [-0., -0., 0.], [1., -2., 3.], [3., 2., -1.],
-            [1e-40, -0., 2e-40], [float("nan")] * 3],
+            [1., -1., 0.], [1e-5, -0., 2e-5], [1., -1., 0.],
+            [0., 0., 0.], [-1e-5, 1e-5, -0.], [float("nan")] * 3,
+            [-1., 1., .25], [-0., -0., 0.], [1., -2., 3.], [3., 2., -1.],
+            [1e-5, -0., 2e-5], [float("nan")] * 3],
             [[float("nan")] * 3] * 12], dtype=torch.float32)
         mask = torch.tensor([[True, True, True, True, True, False,
                               True, True, True, True, True, False], [False] * 12])
@@ -840,8 +840,7 @@ class TestSpatialAttention(unittest.TestCase):
 
         # Direct block-checkpoint path exercises compact inputs to the
         # existing SDPA/learned bias with the same query partition/RNG.
-        # Use moderate coordinates for the learned network; extreme
-        # geometry above is checked separately without learned overflow.
+        # Use an independent ordinary geometry for the learned network.
         xyz = torch.randn(2, 12, 3)
         xyz[0, 2] = xyz[0, 0]
         xyz[~mask] = float("nan")
@@ -942,11 +941,11 @@ class TestSpatialAttention(unittest.TestCase):
         for count, q, budget, types, used in cases:
             with self.subTest(count=count, q=q, budget=budget):
                 xyz = torch.randn(2, count, 3)
-                xyz[0, 0] = torch.tensor([1e30, -1e30, 0.])
-                xyz[0, 1] = torch.tensor([1e-40, -0., 2e-40])
+                xyz[0, 0] = torch.tensor([1., -1., 0.])
+                xyz[0, 1] = torch.tensor([1e-5, -0., 2e-5])
                 xyz[0, 2] = xyz[0, 0]
                 xyz[0, 3] = torch.tensor([-0., 0., -0.])
-                xyz[0, 4] = torch.tensor([-1e-40, 1e-40, -0.])
+                xyz[0, 4] = torch.tensor([-1e-5, 1e-5, -0.])
                 mask = torch.ones(2, count, dtype=torch.bool)
                 mask[0, 5] = False
                 mask[1] = False
@@ -1085,10 +1084,10 @@ class TestSpatialAttention(unittest.TestCase):
         for batch, count, partition, budget, kinds, before, after in cases:
             with self.subTest(count=count, partition=partition, budget=budget):
                 xyz = torch.randn(batch, count, 3)
-                tiny = torch.nextafter(torch.tensor(0.), torch.tensor(1.))
+                tiny = 1e-5
                 xyz[0, :6] = torch.tensor([
                     [0., -0., 0.], [tiny, -tiny, 0.],
-                    [1e30, -1e30, 1e30], [-1e30, 1e30, -1e30],
+                    [1., -1., 1.], [-1., 1., -1.],
                     [0., -0., 0.], [tiny, tiny, 0.],
                 ])
                 mask = torch.ones(batch, count, dtype=torch.bool)
@@ -1150,10 +1149,10 @@ class TestSpatialAttention(unittest.TestCase):
         # a mirrored hole, and compact rectangles with a full short tail.
         torch.manual_seed(17301)
         xyz = torch.randn(2, 10, 3)
-        tiny = torch.nextafter(torch.tensor(0.), torch.tensor(1.))
+        tiny = 1e-5
         xyz[0, :6] = torch.tensor([
             [0., -0., 0.], [tiny, -tiny, 0.],
-            [1e30, -1e30, 1e30], [-1e30, 1e30, -1e30],
+            [1., -1., 1.], [-1., 1., -1.],
             [0., -0., 0.], [tiny, tiny, 0.],
         ])
         mask = torch.tensor([[True, True, True, True, True, True, False,
@@ -1231,7 +1230,7 @@ class TestSpatialAttention(unittest.TestCase):
         from rgformer import attention
 
         # Non-contiguous, distinct query/key positions and masks, including
-        # a wholly empty key bank, wide finite and tiny displacements.
+        # a wholly empty key bank, finite and near-coincident displacements.
         torch.manual_seed(17401)
         qpos = torch.randn(2, 3, 5).transpose(1, 2)
         kpos = torch.randn(2, 3, 7).transpose(1, 2)
@@ -1239,11 +1238,11 @@ class TestSpatialAttention(unittest.TestCase):
         km = torch.tensor([[True, True, False, True, True, False, True],
                            [False] * 7])
         active = qm & km.any(-1, keepdim=True)
-        tiny = torch.nextafter(torch.tensor(0.), torch.tensor(1.))
+        tiny = 1e-5
         qpos[0, 0] = torch.tensor([0., -0., tiny])
         kpos[0, 0] = torch.tensor([-0., 0., -tiny])
-        qpos[0, 2] = torch.tensor([1e30, -1e30, 1e30])
-        kpos[0, 1] = torch.tensor([-1e30, 1e30, -1e30])
+        qpos[0, 2] = torch.tensor([1., -1., 1.])
+        kpos[0, 1] = torch.tensor([-1., 1., -1.])
         qpos[~active] = float("nan")
         kpos[~km] = float("nan")
         qbits, kbits = (x.contiguous().view(torch.int32).clone() for x in (qpos, kpos))
@@ -1371,9 +1370,9 @@ class TestSpatialAttention(unittest.TestCase):
 
         torch.manual_seed(17404)
         xyz = torch.randn(2, 10, 3)
-        tiny = torch.nextafter(torch.tensor(0.), torch.tensor(1.))
+        tiny = 1e-5
         xyz[0, :5] = torch.tensor([[0., -0., 0.], [tiny, -tiny, 0.],
-                                   [1e30, 0., -1e30], [-1e30, 0., 1e30],
+                                   [1., 0., -1.], [-1., 0., 1.],
                                    [0., -0., 0.]])
         mask = torch.tensor([[True, True, True, True, True, False, True,
                               False, True, True], [False] * 10])

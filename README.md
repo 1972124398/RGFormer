@@ -1,8 +1,8 @@
 # RGFormer · 训练优先重构版
 
-**当前版本：** `v4.1.360 / EC-360`
+**当前版本：** `v4.1.361 / EC-361`
 
-**下一轮：** `R11 / EC-361 / v4.1.361`
+**下一轮：** `R12 / EC-362 / v4.1.362`
 
 **施工计划：** `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md`
 
@@ -14,6 +14,8 @@ R01 建立真实 CPU smoke update 基线；R02 收敛配置与阶段边界；R03
 
 
 R10 恢复门控 FP32 仿射与互补融合的原生广播运算及普通梯度；GroupResidualGate 保留特征精度与独立分组，改为紧凑广播，禁用门仍符合原恒等/无门语义。CA 和 Decoder 通道门保留 2sigmoid。Geometry EMA 专用联合反向及 contraction 留 R47–R48；真实 CPU smoke update 与历史基线一致。
+
+R11 完成普通 FP32 距离及平方距离的原生化：`torch.linalg.vector_norm` 和 `delta.square().sum`，保留零点梯度、可微连续参考点、原 mask、分块及缓存。旧损失专用 half-units 留至 R24，KNN key/统计仍按计划在 R39–R40 迁移。未改正式配置或训练目标；本轮环境缺少 PyTorch，相关功能测试和新 CPU smoke update 待统一验证，R01–R10 的实际训练记录仅作历史参照。
 
 ## 项目入口
 

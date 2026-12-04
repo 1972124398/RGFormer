@@ -4,16 +4,24 @@
 
 | 项目 | 状态 |
 |---|---|
-| 工程版本 | `4.1.360` |
-| 当前生产基线 | `EC-360` |
-| 本轮输入 Git commit | `b3de63cf5e0269984156e9119b6f1e87f384584e` |
-| 最近完成 | `R10 / EC-360 / v4.1.360` |
-| 下一轮计划 | `R11 / EC-361 / v4.1.361` |
+| 工程版本 | `4.1.361` |
+| 当前生产基线 | `EC-361` |
+| 本轮输入 Git commit | `c62e599da600498a970dc9e80952f026cbcb89f1` |
+| 最近完成 | `R11 / EC-361 / v4.1.361`（代码完成，运行待验） |
+| 下一轮计划 | `R12 / EC-362 / v4.1.362` |
 | 唯一施工计划 | `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md` |
 | 正式技术规范 | `RGFormer_DESIGN_v4.1.1.md` |
 | 正式数据规范 | `RGFormer_DATA_SPEC_v1.1.1.md` |
 
 R01 已完成一次真实 CPU smoke optimizer update。未修改模型数学、网络结构、正式配置、CLI 或数据契约；版本递增用于记录计划内的训练基线施工，不代表模型已经学会。
+
+## R11 实际施工结果
+
+- `geometry.spatial_norm` 在共享 `fp32` 上下文中直接执行 `torch.linalg.vector_norm(delta.float(), dim=-1, keepdim=keepdim)`；`_spatial_squared_norm` 执行 `delta.float().square().sum(dim=-1)`。保持原末轴归约、keepdim、FP32 输出、可微坐标和正常零距离的原生零梯度；距离不加 epsilon、截断或额外数值恢复，无效 edge 仍由原调用方清零。
+- 删除公共 `_SpatialNorm`、`_SpatialSquaredNormForwardAD` 与平方范数专用方向归约分支。仅保留损失仍依赖的 `spatial_norm_half_units`、`_scaled_norm_parts`、`_norm_vjp` 及对应半单位辅助至 R24，公共距离不调用旧路径。普通 FP32 路径不再承诺极端坐标或切向量的位级恢复，也不保证超出 FP32 平方中间量范围时仍可恢复距离。
+- CGC 继续用原分块 `ContinuousGeometry` 构造 live U 的相对向量、距离描述与直接平方距离，保持各尺度、缓存和反向图。Attention、Decoder 历史关系、KNN edge 和 Observation 插值通过原接口使用新范数；KNN 配置模式、现有邻居选择与低字 key、mask、半径及统计仍按原逻辑，后续 R39–R40 再迁移。未改变参数注册、权重形状、模型结构、正式配置、损失或数据契约。
+- 直接依赖旧公共范数极端 JVP/次正规方向的专项退出；普通 FP32/BF16 数学、重合与近重合、空轴、实际连续参考点梯度、GC/插值、注意力缓存/padding、历史关系及饱和距离核的用例按新契约同步，仍被旧损失和其他后续算子使用的独立专项保留。
+- 本轮 Linux 环境的 Python 3.12.16 与系统 Python 3.13.5 均无法导入 `torch`（`ModuleNotFoundError`）。改动 Python 文件的语法编译与 Git diff 检查通过；实际相关单元测试、CPU smoke optimizer update、CUDA/BF16 和整网训练均未运行。R01–R10 历史 CPU 更新结果仍有效于各自版本，不外推至 R11。必要检查与共用诊断命令见 `DEFERRED_VALIDATION.md`，按用户要求后续集中验证。
 
 ## R10 实际施工结果
 
@@ -108,6 +116,7 @@ R01 已完成一次真实 CPU smoke optimizer update。未修改模型数学、�
 
 | 版本 / EC | 实际结果 | 尚未证明的内容 |
 |---|---|---|
+| v4.1.361 / EC-361 | 原生 FP32 欧氏/平方距离及 live 连续参考几何；修改文件语法检查通过，代码完成 | 当前无 PyTorch，相关运行测试、CPU smoke update 未运行；目标 CUDA/BF16、容量、真实学习、自主 EOS 待统一验证 |
 | v4.1.360 / EC-360 | 原生 FP32 门控仿射/互补融合及紧凑分组残差门；11 项相关 CPU 测试通过，实际 AdamW/EMA update 完成 | 目标 CUDA/BF16、正式容量、真实学习、自主 EOS；Geometry EMA 私有反向及 contraction 留 R47–R48 |
 | v4.1.359 / EC-359 | 原生 FP32 加权消息乘积归约，删除专用 autograd/JVP/VJP；普通公式前后向/AD 专项通过，真实 AdamW/EMA update 完成 | 目标 CUDA/BF16、正式容量、真实数据学习、自主 EOS；旧 contraction 内部迁移待后续轮次 |
 | v4.1.358 / EC-358 | 原生 FP32 mean/population std/四角池化与 CA；14 项直接相关 CPU 测试通过，真实 AdamW/EMA update 完成 |
@@ -126,7 +135,7 @@ R01 已完成一次真实 CPU smoke optimizer update。未修改模型数学、�
 
 ## 环境与真实训练状态
 
-已知历史施工环境：Linux / Python 3.13.5 / PyTorch 2.10.0+cpu。该环境不具备目标 CUDA 验证条件。
+R01–R10 历史实际施工环境：Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，不具备目标 CUDA 验证条件。R11 当前环境缺少 PyTorch（两套可用 Python 均无法导入），本轮运行验证尚未执行。
 
 目标环境为 Windows 11 / Python 3.11 / PyTorch 2.10.0 官方 cu128 / RTX 50 系列单卡，尚需在实际设备确认安装、CUDA、BF16 和运行兼容性。
 
@@ -147,8 +156,8 @@ R01 已完成一次真实 CPU smoke optimizer update。未修改模型数学、�
 - 已将活动状态、近期报告和待验事项压缩为当前有效信息。
 - 旧审计清单、重复施工检查报告、旧方案及样例校验脚本退出活动目录；Git 历史仍可追溯。
 - 尚有关联的历史测试源码继续保留至后续迁移轮；R08 与 R09 分别将已退役的池化、消息归约极端精确舍入/高阶 AD 专项替换为普通公式与真实调用方测试。
-- `VERSION` 与 `rgformer.__version__` 已更新为 `4.1.360`。
+- `VERSION` 与 `rgformer.__version__` 已更新为 `4.1.361`。
 
-## 下一步：R11 / EC-361
+## 下一步：R12 / EC-362
 
-按 v4.1 计划将 `geometry.py:spatial_norm`、`_spatial_squared_norm`、`_SpatialNorm` 的普通距离与范数路径迁移到 `torch.linalg.vector_norm` 和 `delta.square().sum`，保留重合点原生零点梯度、可微参考点和正常 FP32 精度；仍服务损失的 half-units 私有路径留 R24。
+按 v4.1 计划迁移 `geometry.py:spatial_dot3`、`_rotation_cross`、`local_to_world`、`world_to_local` 的普通点积、叉积及投影，保留矩阵列轴、局部/世界坐标约定和普通一阶梯度；尚由旧 center tail/距离排序消费者使用的私有接口待相应轮次退出。本轮距离待验已累计，不阻塞继续施工。

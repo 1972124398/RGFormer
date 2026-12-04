@@ -535,12 +535,12 @@ class TestNeighborhood(unittest.TestCase):
                 delta[:, 0, 0] = torch.nextafter(base, torch.full_like(base, float("inf")))
                 delta[0] = torch.tensor(fixed)
                 delta[1, :, 0] = .125  # Exactly constant axis.
-                # Exercise the EPS floor and the largest finite binary working
-                # units, including mixed-sign coordinates and invalid rows.
+                # Exercise the EPS floor and wide binary working units
+                # within the ordinary FP32 squared-distance range.
                 delta[2] *= 2. ** -30
                 delta[3] = 0.
-                delta[3, :4, 0] = torch.tensor([1., -1., .5, -.5]) * (2. ** 127)
-                delta[3, :4, 1] = torch.tensor([.25, -.25, .125, -.125]) * (2. ** 127)
+                delta[3, :4, 0] = torch.tensor([1., -1., .5, -.5]) * (2. ** 60)
+                delta[3, :4, 1] = torch.tensor([.25, -.25, .125, -.125]) * (2. ** 60)
                 padded = torch.zeros(257, n + 2, 3, device=device)
                 padded[:256, :n] = delta.to(device)
                 mask = torch.zeros(257, n + 2, dtype=torch.bool, device=device)
@@ -773,8 +773,8 @@ class TestNeighborhood(unittest.TestCase):
                     source_mask = torch.zeros(2, n, dtype=torch.bool, device=device)
                     if tiny:
                         source[0, :4] = torch.tensor(
-                            [[0., 0., 0.], [1e-30, 0., 0.],
-                             [3e-30, 0., 0.], [7e-30, 0., 0.]], device=device)
+                            [[0., 0., 0.], [1e-6, 0., 0.],
+                             [3e-6, 0., 0.], [7e-6, 0., 0.]], device=device)
                     else:
                         source[0, :4] = torch.tensor(
                             [[.75, .75, .75], [.75001, .75, .75],
@@ -1098,16 +1098,16 @@ class TestNeighborhood(unittest.TestCase):
                 max_neighbors=2, query_chunk=1, distance_mode="direct")
             self.assertEqual(g.indices.tolist(), [[[0, 2]]])
 
-    def test_wide_finite_knn_recovers_before_topk_and_gc(self):
-        """A finite physical norm must survive square/norm overflow in cdist."""
+    def test_knn_modes_and_gc_on_normalized_geometry(self):
+        """Real identities, radii and gradients across KNN modes and masks."""
         for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
             for mode in ("direct", "mm", "auto"):
                 with self.subTest(device=device, mode=mode):
                     n = 30 if mode == "auto" else 5
                     src = torch.full((2, n, 3), float("nan"), device=device)
                     src[0, :4] = torch.tensor(
-                        [[1e20, 0., 0.], [1e20, 1e19, 0.],
-                         [1e20, 3e19, 1e19], [1e20, 7e19, -1e19]], device=device)
+                        [[1., 0., 0.], [1., .125, 0.],
+                         [1., .375, .125], [1., .875, -.125]], device=device)
                     sm = torch.zeros((2, n), dtype=torch.bool, device=device)
                     sm[0, :4] = True
                     ids = torch.tensor([[0, 2, 0], [0, 0, 0]], device=device)
@@ -1154,9 +1154,7 @@ class TestNeighborhood(unittest.TestCase):
                                 torch.testing.assert_close(scale.stats[0, i, 2:5],
                                                            (delta/r).mean(0).float(),
                                                            atol=1e-7, rtol=2e-6)
-                        # The actual learned GC consumes the recovered geometry.
-                        # Scale the upstream gradient because the raw RMS stat
-                        # itself is O(1e19) and participates in learned affines.
+                        # The actual learned GC consumes the selected geometry.
                         gc.zero_grad(set_to_none=True)
                         x.grad = None
                         with torch.autocast(device_type=device, dtype=torch.bfloat16,
@@ -1164,26 +1162,20 @@ class TestNeighborhood(unittest.TestCase):
                             y = gc(x, g, message_chunk=chunk)
                         self.assertTrue(y.isfinite().all())
                         self.assertEqual(y[~qm].count_nonzero().item(), 0)
-                        (y.float().sum() * 1e-20).backward()
+                        y.float().square().sum().backward()
                         self.assertTrue(x.grad.isfinite().all())
                         self.assertEqual(x.grad[~sm].count_nonzero().item(), 0)
                         for parameter in gc.parameters():
                             if parameter.grad is not None:
                                 self.assertTrue(parameter.grad.isfinite().all())
 
-                    # Keep even near-limit representable norms; never turn
-                    # truly unrepresentable distances or bad inputs into padding.
+                    # Invalid and overflowing distances cannot be hidden
+                    # by a smaller requested K; invalid padding is ignored.
                     small = torch.zeros((1, n, 3), device=device)
                     mask = torch.zeros((1, n), dtype=torch.bool, device=device)
                     mask[:, :2] = True
-                    small[0, 1] = torch.tensor([3e38, 1e38, 0.], device=device)
                     q0 = small[:, :1].clone()
                     args = (mask, q0, mask[:, :1], ids[:1, :1])
-                    wide = Neighborhood(small, *args, max_neighbors=2, query_chunk=1,
-                                        distance_mode=mode)
-                    expected = small[0, 1].double().norm().float()
-                    torch.testing.assert_close(wide.distances[0, 0, 1], expected,
-                                               atol=0., rtol=2e-6)
                     for bad in ([3e38, 3e38, 0.], [float("nan"), 0., 0.],
                                 [float("inf"), 0., 0.]):
                         small[0, 1] = torch.tensor(bad, device=device)
@@ -1283,10 +1275,9 @@ class TestNeighborhood(unittest.TestCase):
                                        message_chunk=1).scales[0])
 
     def test_knn_numeric_failure_not_padding(self):
-        xyz = torch.tensor([[[0.,0.,0.],[1e30,0.,0.]]])
+        xyz = torch.tensor([[[0.,0.,0.],[1.,0.,0.]]])
         mask = torch.ones(1,2,dtype=torch.bool)
-        # The former failure fixture overflows only the intermediate
-        # square, not the physical FP32 distance. It is valid after EC-76.
+        # An ordinary real pair is valid; errors must not be treated as padding.
         g = Neighborhood.same_set(xyz, mask, max_neighbors=2, query_chunk=1)
         torch.testing.assert_close(g.distances[..., 1], xyz[..., 0].amax(-1, keepdim=True)
                                    .expand(1, 2), atol=0., rtol=1e-6)
@@ -3600,23 +3591,6 @@ class TestConvolutions(unittest.TestCase):
                           (x_ref, *ref.parameters()))
         self.assertEqual(actual[0, 1, 0].item(), 0.)
 
-    def test_large_continuous_coordinates_with_matching_kernel_scale(self):
-        # A large absolute separation with a proportionate configured kernel
-        # scale is a valid O(1) continuous descriptor. Keep the actual U
-        # path differentiable; the raw squared distance is not representable.
-        u = torch.tensor([[[0., 0., 0.], [3e20, 4e20, 0.]]],
-                         requires_grad=True)
-        geometry = ContinuousGeometry(u)
-        delta, distance = geometry.raw_edges(0, 2)
-        eta = geometry.descriptor(delta, distance, 1e20)
-        torch.testing.assert_close(eta[0, 0, 1, :4],
-                                   torch.tensor([3., 4., 0., 5.]))
-        # Multiply by a moderate scale in the objective only to make the
-        # otherwise very small physical-coordinate gradient easy to check.
-        (eta[0, 0, 1, 3] * 1e20).backward()
-        torch.testing.assert_close(u.grad, torch.tensor([[[-.6, -.8, 0.],
-                                                          [.6, .8, 0.]]]))
-
     def test_cgc_diffuse_equal_messages_have_no_weight_gradient(self):
         # Seven coincident, distinct tokens have equal distance logits.
         # With a constant position message and zero geometry kernel,
@@ -4114,122 +4088,42 @@ class TestConvolutions(unittest.TestCase):
                             old,_ = execute(model,3,False)
                         self.assertGreater((old.float()-want.float()).abs().max().item(), .05)
 
-    def test_continuous_squared_distance_joint_forward_ad(self):
-        """EC-229: restore a signed six-product direction, not the primal."""
-        from torch.autograd import forward_ad as ad
-        from rgformer.geometry import _spatial_squared_norm
-
-        # Each row contains actual FP32 coordinate and tangent factors.
-        # Exercise overflow/cancellation, wide residuals, tiny midpoint
-        # products, a true overflow, and ordinary/constant directions.
-        values = [[1.,1.,1.], [1.,1.,1.], [2.**-75,0.,0.],
-                  [2.**-75,0.,0.], [1.,0.,0.], [1.,1.,0.],
-                  [.5,-.25,.125], [0.,0.,0.]]
-        directions = [[2.**127,-2.**127,1.], [2.**100,1.,-2.**100],
-                      [2.**-75,0.,0.], [-2.**-75,0.,0.],
-                      [2.**127,0.,0.], [2.**127,-2.**127,0.],
-                      [.25,.5,1.], [1.,2.,3.]]
-        expected_bits = [_product_reference_bits(
-            sum(2*Fraction.from_float(x)*Fraction.from_float(dx)
-                for x,dx in zip(row,drow)))
-            for row,drow in zip(values,directions)]
-        expected = torch.tensor(expected_bits, dtype=torch.int32).view(torch.float32)
-        for device in (["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]):
-            for grad_mode in (True, False):
-                with self.subTest(device=device, grad_mode=grad_mode):
-                    # Non-contiguous feature layout and independent storage.
-                    x = torch.tensor(values, device=device).T.contiguous().T.requires_grad_(grad_mode)
-                    dx = torch.tensor(directions, device=device).T.contiguous().T
-                    with torch.set_grad_enabled(grad_mode):
-                        with ad.dual_level():
-                            y = _spatial_squared_norm(ad.make_dual(x, dx))
-                            primal, tangent = ad.unpack_dual(y)
-                            reference = (x*x).sum(-1)
-                            torch.testing.assert_close(primal, reference, rtol=0, atol=0)
-                            self.assertTrue(torch.equal(tangent.detach().cpu().view(torch.int32),
-                                                        expected.view(torch.int32)))
-                            if grad_mode:
-                                # A repaired JVP remains connected to the
-                                # analytic mixed derivative (ordinary row).
-                                mixed, = torch.autograd.grad(tangent[6], x,
-                                                             retain_graph=True)
-                                torch.testing.assert_close(mixed[6], 2*dx[6], rtol=0, atol=0)
-                        if grad_mode:
-                            upstream = torch.arange(len(values),device=device,dtype=x.dtype)/8
-                            actual, = torch.autograd.grad(primal, x, upstream)
-                            expected_vjp, = torch.autograd.grad(reference, x, upstream)
-                            torch.testing.assert_close(actual, expected_vjp, rtol=0, atol=0)
-
-        # Genuine non-finite source directions are not recovered as finite.
-        with ad.dual_level(), torch.no_grad():
-            x = torch.tensor([[1.,1.,1.]])
-            dx = torch.tensor([[float("inf"),-float("inf"),1.]])
-            self.assertTrue(torch.isnan(ad.unpack_dual(
-                _spatial_squared_norm(ad.make_dual(x, dx))).tangent).all())
-
-    def test_cgc_squared_distance_joint_direction_reaches_output(self):
-        """EC-229: actual grouped CGC, cached geometry and BF16 direction."""
-        from torch.autograd import forward_ad as ad
-        from rgformer.neighborhood import _LayerContinuousGeometry
-        cfg = gc_config(bottleneck_dim=2, kernel_hidden_dims=[],
-                        position_hidden_dims=[], scale_gate_hidden_dims=[],
-                        activation="identity", dropout=0.)
-        # Independent direct formula: a constant .5 message kernel and
-        # no bias/position terms isolate the *real* squared-distance path.
-        model = ContinuousGeometryConvolution(2,2,[1.,2.],cfg,[]).eval()
-        with torch.no_grad():
-            for p in model.parameters():
-                p.zero_()
-            model.source.weight.copy_(torch.eye(2))
-            for scale in model.scales:
-                scale.kernel.last.bias.fill_(math.atanh(.5))
-            model.out.weight[:,2:].copy_(torch.eye(2))
-        features = torch.tensor([[[[0.,0.],[1.,-1.]],
-                                  [[0.,0.],[-.5,.25]]]])
-        positions = torch.tensor([[[0.,0.,0.],[1.,1.,1.]]])
-        directions = (torch.tensor([[[0.,0.,0.],[2.**100,1.,-2.**100]]]),
-                      torch.tensor([[[0.,0.,0.],[2.**127,-2.**127,1.]]]))
-        # Both input tangents give the same exact 2/r**2 distance JVP.
-        message = .5*(features[:,:,1]-features[:,:,0])
-        expected = torch.zeros_like(features)
-        derivative = 0.
-        for radius in model.kernel_scales:
-            p = 1/(1+math.exp(3/radius**2))
-            derivative += -p*(1-p)*2/radius**2 / len(model.kernel_scales)
-        expected[:,:,0] = message*derivative
-        expected[:,:,1] = -message*derivative
-        for amp in (False, True):
-            for chunk in (1,2):
-                for dx in directions:
-                    with self.subTest(bf16=amp, chunk=chunk, direction=dx.tolist()):
-                        u = positions.clone().requires_grad_()
-                        with torch.autocast("cpu", dtype=torch.bfloat16, enabled=amp):
-                            plain = model(features, ContinuousGeometry(u), message_chunk=chunk)
-                            with ad.dual_level():
-                                dual = ad.make_dual(u,dx)
-                                geom = _LayerContinuousGeometry(
-                                    dual, model.kernel_scales, chunk, reuse=True)
-                                out = model(features, geom, message_chunk=chunk)
-                                # Reuse the same layer's live descriptors.
-                                repeated = model(features, geom, message_chunk=chunk)
-                                p,t = ad.unpack_dual(out)
-                                torch.testing.assert_close(p, plain, rtol=0, atol=0)
-                                torch.testing.assert_close(t.float(), expected,
-                                    rtol=.02 if amp else 2e-6, atol=1e-7)
-                                torch.testing.assert_close(ad.unpack_dual(repeated).tangent,
-                                                           t, rtol=0, atol=0)
-                                geom.release_scale_geometry()
-                            grad, = torch.autograd.grad(p.float()[0,0,0,0], u)
-                            plain_grad, = torch.autograd.grad(plain.float()[0,0,0,0],u)
-                            torch.testing.assert_close(grad, plain_grad, rtol=0, atol=0)
-                            self.assertTrue(torch.isfinite(grad).all())
-        # No reverse graph still uses the same joint direction path.
-        with torch.no_grad(), ad.dual_level():
-            out = model(features, ContinuousGeometry(ad.make_dual(positions,directions[0])),
-                        message_chunk=1)
-            torch.testing.assert_close(ad.unpack_dual(out).tangent, expected,
-                                       rtol=2e-6, atol=1e-7)
-
+    def test_continuous_geometry_native_distances_and_reference_gradients(self):
+        u = torch.tensor([[[0., 0., 0.], [.3, -.4, .2],
+                           [.3, -.4, .2], [-.2, .7, .4]]], requires_grad=True)
+        ref = u.detach().double().requires_grad_()
+        geometry = ContinuousGeometry(u)
+        scales = (.5, 1.5)
+        terms, expected_terms = [], []
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            for start, end in ((0, 2), (2, 4)):
+                delta = ref[:, None, :, :] - ref[:, start:end, None, :]
+                distance = torch.linalg.vector_norm(delta, dim=-1)
+                for radius, (eta, d2) in zip(scales,
+                            geometry.iter_scale_geometry(start, end, scales)):
+                    relative = delta / radius
+                    expected_d2 = relative.square().sum(-1)
+                    self.assertEqual(eta.dtype, torch.float32)
+                    self.assertEqual(d2.dtype, torch.float32)
+                    torch.testing.assert_close(eta[..., :3], relative.float(),
+                                               rtol=2e-6, atol=1e-7)
+                    torch.testing.assert_close(eta[..., 3], (distance/radius).float(),
+                                               rtol=2e-6, atol=1e-7)
+                    torch.testing.assert_close(d2, expected_d2.float(),
+                                               rtol=2e-6, atol=1e-7)
+                    self.assertTrue((eta[..., 3][distance == 0] == 0).all())
+                    self.assertTrue((d2[distance == 0] == 0).all())
+                    weights = torch.linspace(-.7, .9, d2.numel()).reshape_as(d2)
+                    terms.append(((eta[..., 3] - .4*d2) * weights).sum())
+                    expected_terms.append(((distance/radius - .4*expected_d2)
+                                           * weights.double()).sum())
+        got, = torch.autograd.grad(sum(terms), u)
+        want, = torch.autograd.grad(sum(expected_terms), ref)
+        self.assertTrue(torch.isfinite(got).all())
+        self.assertGreater(got.abs().sum().item(), 0.)
+        torch.testing.assert_close(got, want.float(), rtol=3e-6, atol=3e-7)
+        torch.testing.assert_close(got.sum(1), torch.zeros_like(got[:, 0]),
+                                   rtol=0., atol=2e-6)
 
     def test_cgc_joint_logit_direction_exact_softmax(self):
         """EC-230: exact two-bank direction before any score subtraction."""
@@ -5697,16 +5591,14 @@ class TestConvolutions(unittest.TestCase):
                                 self.assertTrue(torch.isfinite(a).all())
 
     def test_cgc_saturated_distance_kernel_reference_gradient(self):
-        # Real finite continuous descriptors can exceed max_float/2:
-        # exp(-||eta||^2) then gives an exact zero softmax contribution.
-        # PowBackward used to form 2*eta first, turning that zero gradient
-        # into NaN. Retain an ordinary nearby pair to check that the live
-        # reference signal is not lost by "fixing" the distant pair.
+        # A remote edge relative to the kernel width has a saturated
+        # radial softmax even with ordinary finite FP32 coordinates.
+        # Nearby and coincident edges must still retain finite live gradients.
         torch.manual_seed(41)
         cfg = gc_config(bottleneck_dim=2, kernel_hidden_dims=[],
                         position_hidden_dims=[], scale_gate_hidden_dims=[],
                         activation="identity", dropout=0.)
-        for radius, far in ((1., 2e38), (2e-38, 4.)):
+        for radius, far in ((.1, 4.), (.02, 1.)):
             with self.subTest(radius=radius):
                 radius = float(torch.tensor(radius))
                 model = ContinuousGeometryConvolution(
@@ -5749,8 +5641,8 @@ class TestConvolutions(unittest.TestCase):
                                                    rtol=3e-5, atol=2e-7)
 
     def test_cgc_saturated_distance_kernel_checkpoint_autocast(self):
-        # Check the production BF16 autocast path and activation checkpoint
-        # replay with an extreme but finite descriptor and a live nearby pair.
+        # Check BF16 autocast and checkpoint replay for a saturated
+        # remote edge and a live nearby pair using finite native geometry.
         from torch.utils.checkpoint import checkpoint
         torch.manual_seed(52)
         cfg = gc_config(bottleneck_dim=2, kernel_hidden_dims=[3],
@@ -5762,7 +5654,7 @@ class TestConvolutions(unittest.TestCase):
                 p.mul_(0.1)
         reference = deepcopy(model)
         features = torch.tensor([[[.2,-.1],[.8,.5],[-.3,.7]]])
-        positions = torch.tensor([[[0.,0.,0.],[.6,.2,0.],[2e38,0.,0.]]])
+        positions = torch.tensor([[[0.,0.,0.],[.6,.2,0.],[32.,0.,0.]]])
         x = features.clone().requires_grad_()
         u = positions.clone().requires_grad_()
         xr = features.clone().requires_grad_()

@@ -264,9 +264,9 @@ class TestObservationMemory(unittest.TestCase):
                     sm = torch.zeros(2, n, dtype=torch.bool, device=device)
                     if tiny:
                         source[0, :4] = torch.tensor(
-                            [[0., 0., 0.], [1e-30, 0., 0.],
-                             [3e-30, 0., 0.], [7e-30, 0., 0.]], device=device)
-                        middle = [1.3e-30, 0., 0.]
+                            [[0., 0., 0.], [1e-6, 0., 0.],
+                             [3e-6, 0., 0.], [7e-6, 0., 0.]], device=device)
+                        middle = [1.3e-6, 0., 0.]
                     else:
                         source[0, :4] = torch.tensor(
                             [[.75, .75, .75], [.75001, .75, .75],
@@ -479,21 +479,21 @@ class TestObservationMemory(unittest.TestCase):
                                                 w.float().reshape(-1,1).expand(-1,2))
                             torch.testing.assert_close(x.grad, grad, rtol=2e-6, atol=0.)
 
-    def test_wide_finite_interpolation_weights_and_feature_vjp(self):
-        """Both genuine zero and large positive distances retain their source identities."""
+    def test_interpolation_modes_weights_and_feature_vjp(self):
+        """Both genuine zero and ordinary positive distances retain their source identities."""
         for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
             for mode in ("direct", "mm", "auto"):
                 with self.subTest(device=device, mode=mode):
                     n = 30 if mode == "auto" else 5
                     source = torch.full((2, n, 3), float("nan"), device=device)
                     source[0, :4] = torch.tensor(
-                        [[1e20, 0., 0.], [1e20, 1e19, 0.],
-                         [1e20, 3e19, 1e19], [1e20, 7e19, -1e19]], device=device)
+                        [[1., 0., 0.], [1., .125, 0.],
+                         [1., .375, .125], [1., .875, -.125]], device=device)
                     sm = torch.zeros((2, n), dtype=torch.bool, device=device)
                     sm[0, :4] = True
                     query = torch.full((2, 3, 3), float("nan"), device=device)
                     query[0, 0] = source[0, 0]
-                    query[0, 1] = torch.tensor([1e20, 4.3e19, 0.], device=device)
+                    query[0, 1] = torch.tensor([1., .5, 0.], device=device)
                     qm = torch.tensor([[True, True, False], [False, False, False]],
                                       device=device)
                     d = (source[0, None, :4].double()
@@ -585,10 +585,9 @@ class TestObservationMemory(unittest.TestCase):
                                    torch.tensor([[[70/3]]]))
 
     def test_interpolation_distinguishes_tiny_positive_distances(self):
-        # All source keys are selected, independently of cdist tie order.
-        # A nonzero FP32 coordinate must not be treated as a coincident key
-        # simply because its squared distance underflows.
-        source = torch.tensor([[[1e-30, 0., 0.], [2e-30, 0., 0.]]])
+        # All source keys are selected. Ordinary near-coincident keys
+        # must retain positive distance until a genuine zero key is present.
+        source = torch.tensor([[[1e-6, 0., 0.], [2e-6, 0., 0.]]])
         query = torch.zeros(1, 1, 3)
         sm = torch.ones(1, 2, dtype=torch.bool)
         qm = torch.ones(1, 1, dtype=torch.bool)

@@ -65,11 +65,11 @@ def prepare_interpolation(anchor_xyz, anchor_mask, source_xyz, source_mask, *,
                           neighbors: int, query_chunk: int, distance_mode: str):
     """Chunked cross-level KNN, without GC's radius or geometric statistics.
 
-    Use the shared configured KNN distance query, repairing near-zero
-    candidates and representable norms with nonfinite intermediates before
-    topk, including close positive-distance ordering and rounded ties
-    across its cutoff. Reuse safely refined physical distances and
-    recompute ordinary selected relative distances in FP32 for weighting.\n    Zero-distance candidates have equal weight and exclude all positive-\n    distance candidates. Padding cannot contribute.
+    Use the shared configured KNN query and its existing close-distance
+    refinement. Reuse restored selected distances where available; otherwise
+    recompute selected relative distances by the native FP32 vector norm.
+    Zero-distance candidates have equal weight and exclude all positive-
+    distance candidates. Padding cannot contribute.
     """
     if neighbors < 1 or query_chunk < 1:
         raise ValueError("interpolation neighbors and chunk must be positive")
