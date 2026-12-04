@@ -2,6 +2,23 @@
 
 本文件只保留当前基线及最近有效 EC 的摘要。EC-347 及此前的完整施工报告、历史检查输出和旧版记录均由 Git 历史追溯，不再持续累积到活动文档。
 
+## R54 / EC-404 · 历史几何编码与关系偏置
+
+**生产变化：**
+
+- `rgformer/decoder.py:history_relations` 在同一 FP32 autocast 边界计算 `delta=c_j-c_i`、`torch.linalg.vector_norm(delta)` 及三个直接乘积求和后的绝对投影。末项利用绝对值的对称性直接使用 delta，避免分配负位移前缀；不再堆叠三个三维输入 bank 或计算 detached center subtraction tail。保留零距离原生零梯度、真实非有限值的原生传播、完整历史长度与普通中心/法向梯度。
+- 已有 `history_geometry` 的中心、降序长短边、厚度、法向外积六分量及四个相对中面角点继续使用直接 FP32 公式。HistoryEncoder 保留共享角点 MLP、FP32 mean/max、池化后普通 MLP/dropout，删除已是 FP32 的角点重复转换。动态 sinusoidal PE 保持当前索引即时计算、奇数末维为 sin、一次转 token dtype。HistoryAttention 在同一 FP32 边界处理独立 BOS 偏置与各层独立七维关系 MLP，再转为 SDPA dtype；全合法前缀含当前 key，原 dropout 和投影顺序不变。
+- 保持 Decoder 原每 ADD 一次的 live relation 构造、非重入 checkpoint 选择、原中心/法向前缀和多层共享几何；关闭关系不构造偏置。没有修改缓存、卷积、六残差次序、训练目标、参数注册、state_dict schema、正式配置、CLI 或 DESIGN/DATA_SPEC。R55 缓存整理留下一轮。
+- R12/R48 保留的最后旧 `right_tail` 调用迁移后，移除 `geometry.py` 的旧点积候选修复/专用 AD、`components.py` 的选定乘积精确恢复及 `_fp32_words.py`（无剩余生产调用者）。公共 `spatial_dot3` 保留普通 FP32 广播点积接口，不再接受已退役的 `right_tail` 参数。CPU 评价独立 FP64 路径未动。旧专项精确抵消、低字、次正规修复及其 workspace 测试由普通公式/真实关系偏置测试替换；历史代码仍在 Git。
+
+**实际功能证据：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0。`TestDecoderMath` 全类 17 项，及 `TestIncrementalIntegration` 的固定 K/V 跨步梯度、共享关系 checkpoint full-sequence/skip、checkpoint equivalence（含冻结 Decoder）、CPU BF16 共 6 项，合计 23 项通过、0 失败、0 跳过。包括 D4、奇数与大位置、真实四角池化梯度、独立 FP64 七维普通公式及梯度、法向翻转、重合中心、自身、空前缀、真实两层独立 BOS/关系偏置、最早 ADD 的中心和旋转梯度、7 步实际预测历史、冻结输入梯度及 RNG。未运行完整历史套件或独立旧权重 strict-load 对照；参数构造未修改。
+
+**实际训练：** `python diagnose.py train --config configs/smoke.yaml --device cpu --ema-device cpu --updates 1 --skip-generation --output <独立临时目录>`，退出码 0、`status=completed`、版本 4.1.404。原五样本 SQLite fixture，sample_004（64 有效点/1 板）→sample_005（3 有效点/2 板）；2 draw、2 micro-batch、2 backward、5 decode step、1 次实际 AdamW 与 Weight EMA update（`ema_updated=true`）。`loss=0.4004482925`、`loss_plate=0.2877392992`、`loss_eos=1.1270900369`、`grad_norm=0.2804075181`，与 EC-403 一致。CPU update 实际区间 1.039 s，不据单次运行宣称加速或真实学习。外部 spreadsheet runtime 启动警告未影响测试或诊断成功退出；生成按命令跳过。
+
+**边界：** 本轮只完成 R54。直接 FP32 关系的普通舍入（含极接近抵消时的原生零值）是计划内行为，不承诺已退役位级恢复。目标 Windows/CUDA BF16 的真实历史几何、各层 bias 到 SDPA dtype、完整长序列前缀和普通跨步梯度、冻结/checkpoint/RNG、正式容量显存吞吐及真实工业学习与自主 EOS 随既定联验。当前无 CUDA、tensorboard、plyfile；完整历史套件、旧权重独立 strict-load、日志/PLY、独立部署及 R11 既有待验继续开放。不增加专项工程审计，不打包临时训练输出或权重。
+
+**下一轮：** R55 / EC-405 / v4.1.405，增量缓存与 Decoder Block。
+
 ## R53 / EC-403 · Structure Encoder 连续参考与层序
 
 **生产变化：**

@@ -1,12 +1,14 @@
 # RGFormer · 训练优先重构版
 
-**当前版本：** `v4.1.403 / EC-403`
+**当前版本：** `v4.1.404 / EC-404`
 
-**下一轮：** `R54 / EC-404 / v4.1.404`
+**下一轮：** `R55 / EC-405 / v4.1.405`
 
 **施工计划：** `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md`
 
 RGFormer 是面向归一化工业点云与配对矩形板件参考模型的训练、评价和独立推理工程。本包以 EC-350 为功能基线，接下来按 80 轮计划精简过度工程化实现，并以真实训练和可用性为目标。
+
+R54 按 DESIGN §4.1–4.2 将历史关系恢复为直接 FP32 七维公式：当前中心差、原生 vector_norm、三个绝对法向投影；删除中心相减 low-word、投影恢复及无消费者的 FP32 精确字模块。四角共享 MLP/mean/max、固定 12 维特征、池化后 Dropout、动态奇数位置编码、独立 BOS 和每层独立关系 MLP 保持。关系在每步构造一次、完整 live 前缀跨层共享，checkpoint 仍可重算；关闭关系偏置不构造关系。23 项相关 CPU 功能方法通过，真实 SQLite 双样本 AdamW/Weight EMA update 的 loss/grad_norm 与 EC-403 一致。目标 Windows/CUDA BF16、正式容量与工业学习仍待统一验收。
 
 R53 将 StructureLayer 的普通执行与分段 checkpoint 收敛到同一条局部 CGC→CA→Geometry EMA、观测 Cross-Attention、结构 pre-CGC→Self-Attention→post-CGC、FFN、FP32 reference update 层序。按实际注册的 CGC/EMA bank 计算几何消费者数量，无 CGC 时不构造半径或描述缓存；单消费者/大几何沿用整层流式 replay，小容量多消费者沿用同层不可变 live U 几何复用。StructureEncoder 对任意正层数在 replay 外准备一次观测 key layout 与有效特征，复用于初始 masked mean、各层独立 K/V 及模型提供的跨模块共享输入；共用 cross_active mask，LayerNorm 前保留必要隔离，删除其后重复清零。零层仅构造初始 Z/U，关闭 local 分支不添加恒等残差，零深度 CA/EMA 仍可运行。不改变正式公式、参数注册、state_dict schema、配置及完整参考梯度。14 项直接相关 CPU 功能方法全部通过；真实 SQLite 双样本 AdamW/Weight EMA update 与 EC-402 的 loss/grad_norm 一致。目标 Windows/CUDA BF16、正式容量与工业学习仍待统一验收。
 

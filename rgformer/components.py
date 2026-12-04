@@ -13,8 +13,6 @@ from torch import nn
 from torch.nn import functional as F
 
 from ._precision import fp32
-from ._fp32_words import (_accumulate_fp32_products,
-                          _carry_product_digits, _round_fp32_radix)
 
 
 def fp32_softplus(x: torch.Tensor) -> torch.Tensor:
@@ -190,83 +188,6 @@ def masked_softmax(logits: torch.Tensor, valid: torch.Tensor,
         return torch.softmax(safe, dim=dim).masked_fill(invalid, 0.0)
 
 
-# Only the Decoder's remaining spatial-dot tail path uses this repair.
-# Retain its bounded selected-product work until that caller is migrated.
-_WEIGHTED_REPAIR_ITEMS = 65536
-
-
-def _product_row_digits(banks, ix, width, device):
-    """Accumulate selected rows of signed FP32 dots in bounded term blocks.
-
-    Banks are broadcast views with the product axis last; ix selects
-    rows only. Keep the unrounded signed limbs for callers that also
-    need a small residual of this shared dot.
-    """
-    rows = ix[0].numel()
-    term_chunk = max(1, _WEIGHTED_REPAIR_ITEMS // rows)
-    # Two full dots of a maximum signed-int64 tensor axis, plus a few
-    # individual FP32 terms, fit in 21 limbs in units of 2**-298.
-    digits = torch.zeros((rows, 21), dtype=torch.int64, device=device)
-    finite = torch.ones(rows, dtype=torch.bool, device=device)
-    first = True
-    for left, right in zip(banks[::2], banks[1::2]):
-        for k in range(0, width, term_chunk):
-            if not first:
-                _carry_product_digits(digits)
-            first = False
-            at = ix + (slice(k, min(k + term_chunk, width)),)
-            a, b = left[at], right[at]
-            good = torch.isfinite(a) & torch.isfinite(b)
-            finite &= good.all(-1)
-            # Never decode a genuine NaN/Inf as a finite significand.
-            _accumulate_fp32_products(digits, a.masked_fill(~good, 0.),
-                                       b.masked_fill(~good, 0.))
-    return digits, finite
-
-
-class _SelectedProductReduction(torch.autograd.Function):
-    """Exact selected dot values, with the original analytic expression's AD.
-
-    All factor banks are detached stored FP32 values. They broadcast as
-    views to [*ordinary.shape, K]; each pair contributes one signed dot.
-    Select only exceptional output lanes and gather their terms in bounded
-    blocks. Real nonfinite factors retain the native result, including
-    zero times infinity. A true finite-input overflow remains signed Inf.
-    """
-
-    @staticmethod
-    def forward(ctx, ordinary, indices, *factors):
-        ctx.factor_count = len(factors)
-        repaired = ordinary.clone()
-        width = max(x.shape[-1] for x in factors)
-        banks = tuple(x.expand(*ordinary.shape, width) for x in factors)
-        row_chunk = max(1, _WEIGHTED_REPAIR_ITEMS // width)
-        for start in range(0, indices.numel(), row_chunk):
-            ix = torch.unravel_index(indices[start:start + row_chunk], ordinary.shape)
-            digits, finite = _product_row_digits(banks, ix, width, ordinary.device)
-            value = _round_fp32_radix(digits, -298)
-            repaired[ix] = torch.where(finite, value, ordinary[ix])
-        return repaired
-
-    @staticmethod
-    def backward(ctx, grad_output):
-        return (grad_output, None, *(None,) * ctx.factor_count)
-
-    @staticmethod
-    def jvp(ctx, dordinary, _indices, *dfactors):
-        return dordinary
-
-
-def _repair_selected_product_sum(ordinary, candidates, *factors):
-    """One final rounding for selected signed reductions, native graph AD."""
-    with torch.no_grad():
-        indices = candidates.detach().reshape(-1).nonzero(as_tuple=True)[0]
-    if indices.numel() == 0:
-        return ordinary
-    return _SelectedProductReduction.apply(
-        ordinary, indices, *(x.detach() for x in factors))
-
-
 def fp32_gate_affine(score, scale, bias, *, valid=None):
     """FP32 group affine ``score * scale + bias`` with native broadcasting.
 
@@ -275,16 +196,6 @@ def fp32_gate_affine(score, scale, bias, *, valid=None):
     """
     with fp32(score):
         return score.float() * scale.float() + bias.float()
-
-
-def _stored_fp32_nonzero(x: torch.Tensor):
-    """Test the stored magnitude, including subnormals on FTZ devices.
-
-    Both signed zeros are inactive. The product repair independently checks
-    finiteness, so a real NaN/Inf is never reinterpreted as a valid factor.
-    The same-size dtype view preserves noncontiguous/broadcast layouts.
-    """
-    return (x.detach().view(torch.int32) & 0x7fffffff) != 0
 
 
 def fp32_weighted_sum(weights: torch.Tensor, messages: torch.Tensor):

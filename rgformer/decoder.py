@@ -19,8 +19,7 @@ from ._precision import fp32
 from .components import (GroupResidualGate, LayerScale, MLP, SwiGLU,
                          activation, feature_stack, four_corner_mean,
                          zero_invalid)
-from .geometry import (Plate, history_geometry, parameterize_plate, size_initial_bias,
-                       spatial_dot3, spatial_norm)
+from .geometry import Plate, history_geometry, parameterize_plate, size_initial_bias
 from .numeric_contract import require_fp32_scalar
 from .memory import LayerMemoryKV, Memory, MemoryBanks
 
@@ -60,7 +59,7 @@ class HistoryEncoder(nn.Module):
         plate = Plate(center, rotation, extent, thickness)
         with fp32(center):
             fixed, corners = history_geometry(plate)
-            encoded = self.corners(corners.float())
+            encoded = self.corners(corners)
             pooled = torch.cat((fixed, four_corner_mean(encoded),
                                 encoded.amax(dim=-2)), dim=-1)
         return self.history(pooled)
@@ -92,34 +91,20 @@ def history_relations(centers: torch.Tensor, normals: torch.Tensor):
     """FP32 [B,t,7] of latest plate i relative to each j, including itself.
 
     BOS is not a geometric plate; its bias is inserted by each layer.
+    The displacement and all three dot products use the stored FP32
+    geometry directly, with native autograd through the entire prefix.
     """
     with fp32(centers):
         c, n = centers.float(), normals.float()
         ni = n[:, -1:, :]
         delta = c - c[:, -1:, :]
-        # FastTwoSum on magnitude-ordered operands recovers the low word
-        # of the stored-center subtraction. Keep the live displacement for
-        # the original vector/norm features and for the projection VJP.
-        # Only the signed normal projections consume this rounding metadata.
-        with torch.no_grad():
-            primal_c, primal_delta = c.detach(), delta.detach()
-            opposite = -primal_c[:, -1:, :]
-            use_c = primal_c.abs() >= opposite.abs()
-            large = torch.where(use_c, primal_c, opposite)
-            small = torch.where(use_c, opposite, primal_c)
-            delta_tail = small - (primal_delta - large)
-        # Compute the three signed projections together, then apply abs
-        # to their actual FP32 values. In particular, near-coplanar and
-        # near-orthogonal histories must not acquire false zero gradients
-        # from separately rounded products. The order is unchanged.
-        latest = ni.expand_as(n)
-        left = torch.stack((latest, latest, n), dim=-2)
-        right = torch.stack((n, delta, -delta), dim=-2)
-        right_tail = torch.stack((torch.zeros_like(delta_tail), delta_tail,
-                                  -delta_tail), dim=-2)
-        projections = spatial_dot3(left, right, right_tail=right_tail).abs()
-        return torch.cat((delta, spatial_norm(delta, keepdim=True),
-                          projections), dim=-1)
+        distance = torch.linalg.vector_norm(delta, dim=-1, keepdim=True)
+        alignment = (ni * n).sum(dim=-1, keepdim=True).abs()
+        from_current = (ni * delta).sum(dim=-1, keepdim=True).abs()
+        # |n_j dot (c_i - c_j)| = |n_j dot delta|. Avoid materializing
+        # the negated prefix; the absolute projection has the same VJP.
+        from_history = (n * delta).sum(dim=-1, keepdim=True).abs()
+        return torch.cat((delta, distance, alignment, from_current, from_history), dim=-1)
 
 
 class CausalConvUnit(nn.Module):
@@ -204,10 +189,10 @@ class HistoryAttention(nn.Module):
             return None
         # A BOS query exists only at position 0; all subsequent queries
         # have one BOS key followed by real plate keys including themselves.
-        bos = self.bos_bias.float()[None, :, None, None].expand(batch, -1, 1, 1)
-        if relations is None:
-            return bos.to(dtype)
-        with fp32(relations):
+        with fp32(self.bos_bias):
+            bos = self.bos_bias.float().view(1, self.heads, 1, 1).expand(batch, -1, 1, 1)
+            if relations is None:
+                return bos.to(dtype)
             bias = self.relation(relations.float()).transpose(1, 2).unsqueeze(2)
             return torch.cat((bos, bias), dim=-1).to(dtype)
 
