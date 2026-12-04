@@ -161,35 +161,6 @@ def _generation(report, model, device, cfg, scan, *, threshold=None,
         report["status"] = "generation_failed"
 
 
-@contextmanager
-def _training_cleanup(engine):
-    """Keep the original exception; close the DB and restore global precision."""
-    old_precision = torch.get_float32_matmul_precision()
-    original = None
-    try:
-        yield
-    except BaseException as exc:
-        original = exc
-        raise
-    finally:
-        cleanup_failure = None
-        for cleanup in (
-            lambda: engine.index.close() if engine.index is not None else None,
-            lambda: torch.set_float32_matmul_precision(old_precision),
-        ):
-            try:
-                cleanup()
-            except BaseException as exc:
-                if original is not None:
-                    original.add_note(f"diagnostic cleanup also failed: {exc!r}")
-                elif cleanup_failure is None:
-                    cleanup_failure = exc
-                else:
-                    cleanup_failure.add_note(f"additional diagnostic cleanup failure: {exc!r}")
-        if cleanup_failure is not None:
-            raise cleanup_failure
-
-
 def run_training_diagnostic(*, config: Path, output: Path, stage_index=0,
                             updates=1, device=None, ema_device=None,
                             skip_generation=False, infer_sample_index=None,
@@ -224,16 +195,13 @@ def run_training_diagnostic(*, config: Path, output: Path, stage_index=0,
             fresh_diagnostic_state=True, effective_loss=stage.effective_loss,
             generation_requested=not skip_generation, completed_updates=[],
         )
-        target = execution_device(
-            base["train"]["device"],
-            bf16=base["train"]["amp"] == "bf16" or any(
-                s.config["train"]["amp"] == "bf16" for s in engine.stages))
+        target = engine._resolve_device()
         report["execution_device"] = _device_info(target)
-        with _training_cleanup(engine):
+        with engine._run_resources():
             try:
                 with _interval(report, "training_setup", target):
                     with phase("train.initialize"):
-                        engine._initialize()
+                        engine._initialize(device=target)
                     with phase("train.stage_setup"):
                         engine._begin_stage(stage)
                     report.update(

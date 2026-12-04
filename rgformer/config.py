@@ -375,8 +375,15 @@ def _iter_stage_settings(base):
         "compute": template["compute"],
         "train": {k: template["train"][k] for k in STAGE_TRAIN_KEYS},
     }
-    stage_base = {k: base[k] for k in _STAGE_SECTIONS}
     train = base["train"]
+    # Only merge the fields a stage may override. In particular, validating
+    # one stage must not copy the complete list of all stage definitions.
+    stage_base = {
+        "data": base["data"],
+        "loader": base["loader"],
+        "compute": base["compute"],
+        "train": {k: v for k, v in train.items() if k in STAGE_TRAIN_KEYS},
+    }
     previous_betas = train["optimizer"]["betas"]
     names = set()
     for i, raw in enumerate(train["stages"]):
@@ -415,6 +422,14 @@ def resolve_stages(base: dict) -> list[StageConfig]:
     static = {k: v for k, v in base.items() if k not in _STAGE_SECTIONS}
     result = []
     for name, i, updates, reset, effective in _iter_stage_settings(base):
+        # Keep the public full, independent stage config (also used in logs).
+        # Run-fixed train fields are copied only here, not during override
+        # validation or effective-loss calculation.
+        train = effective["train"]
+        effective["train"] = {
+            k: train[k] if k in STAGE_TRAIN_KEYS else deepcopy(v)
+            for k, v in base["train"].items()
+        }
         config = deepcopy(static)
         config.update(effective)
         result.append(StageConfig(name, i, updates, reset, config))

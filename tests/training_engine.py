@@ -708,7 +708,9 @@ class TestTrainingEngine(unittest.TestCase):
         cfg["train"]["stages"] = [
             {"name":"first","updates":1,"train":{"batch_size":2,"accum_steps":2}},
             {"name":"frozen","updates":2,"data":{"num_points":32},
+             "compute":{"matmul_precision":"high", "attention_query_chunk":4},
              "train":{"freeze_modules":["decoder"],"eval_every_updates":1,
+                      "checkpoint":{"decoder":False},
                       "optimizer":{"lr":.0001,"weight_decay":.02},
                       "module_lr_multipliers":{"stem":.25},
                       "scheduler":{"warmup_ratio":0.,"min_lr_ratio":.2}}},
@@ -718,12 +720,24 @@ class TestTrainingEngine(unittest.TestCase):
         original = deepcopy(cfg)
         engine = TrainingEngine(cfg)
         events, evals, draws, model_ids, opts = [], [], [], [], []
-        snapshots = []
+        snapshots, ema_ids, parameter_ids = [], [], []
         def on_event(event):
             events.append(event)
             if event["event"] == "stage_start":
                 model_ids.append(id(engine.model))
+                ema_ids.append(id(engine.ema))
+                parameter_ids.append(tuple(id(p) for p in engine.model.parameters()))
                 opts.append(engine.optimizer)
+                stage_cfg = engine.stage.config
+                self.assertEqual(engine.model.runtime_settings(), {
+                    "sampling_seed": engine.sampling_seed,
+                    "grid_resolution": stage_cfg["data"]["sampling"]["grid_resolution"],
+                    "compute": stage_cfg["compute"],
+                    "checkpoint": stage_cfg["train"]["checkpoint"],
+                })
+                self.assertEqual(torch.get_float32_matmul_precision(),
+                                 stage_cfg["compute"]["matmul_precision"])
+                self.assertEqual(event["config"], stage_cfg)
                 self.assertEqual(tuple(g["name"] for g in engine.optimizer.param_groups), MODULE_GROUPS)
                 if engine.stage.index == 2:
                     self.assertFalse(engine.optimizer.state)
@@ -760,6 +774,8 @@ class TestTrainingEngine(unittest.TestCase):
         self.assertEqual(engine.status,"completed")
         self.assertEqual(cfg,original)
         self.assertEqual(len(set(model_ids)),1)
+        self.assertEqual(len(set(ema_ids)),1)
+        self.assertEqual(len(set(parameter_ids)),1)
         self.assertIs(opts[0],opts[1])
         self.assertIsNot(opts[1],opts[2])
         self.assertEqual(evals,[("first",1,1),("frozen",1,2),("frozen",2,3),("reset",1,4)])
@@ -1149,6 +1165,44 @@ class TestTrainingEngine(unittest.TestCase):
         self.assertEqual(engine.progress.global_update,1)
         self.assertEqual(engine.progress.stage_index,0)
         self.assertFalse(any(x["event"]=="stage_complete" for x in events))
+        self.assertEqual(events[-1]["event"], "run_failed")
+        self.assertEqual(events[-1]["status"], "cancelled")
+        self.assertFalse(any(x["event"] == "run_complete" for x in events))
+        self.assertIsNone(engine.index._connection)
+        self.assertTrue(all(p.grad is None for p in engine.model.parameters()))
+
+    def test_run_cleanup_failure_prevents_completion_and_restores_precision(self):
+        cfg = smoke_config()
+        cfg["compute"]["matmul_precision"] = "high"
+        engine = TrainingEngine(cfg)
+        events = []
+        previous = torch.get_float32_matmul_precision()
+        self.addCleanup(torch.set_float32_matmul_precision, previous)
+        torch.set_float32_matmul_precision("highest")
+        error = RuntimeError("run index cleanup failed")
+
+        def fail_close():
+            raise error
+
+        def on_event(event):
+            events.append(event)
+            if event["event"] == "stage_complete":
+                # The actual update, evaluation boundary and loader cleanup
+                # have completed. Fail only the outer run resource cleanup.
+                self.addCleanup(setattr, engine.index, "close", engine.index.close)
+                engine.index.close = fail_close
+
+        with self.assertRaises(RuntimeError) as caught:
+            engine.run(on_evaluation=lambda e, record: self.assertEqual(record.global_update, 1),
+                       on_event=on_event)
+        self.assertIs(caught.exception, error)
+        self.assertEqual(engine.status, "failed")
+        self.assertEqual(engine.progress.global_update, 1)
+        self.assertEqual(engine.ema.last_update, 1)
+        self.assertEqual(torch.get_float32_matmul_precision(), "highest")
+        self.assertTrue(all(p.grad is None for p in engine.model.parameters()))
+        self.assertEqual(events[-1]["event"], "run_failed")
+        self.assertFalse(any(x["event"] == "run_complete" for x in events))
 
     @unittest.skipUnless(torch.cuda.is_available() and torch.cuda.is_bf16_supported(),
                          "target CUDA BF16 device unavailable")

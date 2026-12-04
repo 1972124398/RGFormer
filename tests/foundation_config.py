@@ -61,6 +61,14 @@ class TestConfiguration(unittest.TestCase):
         self.assertEqual(stages[1].config["train"]["optimizer"]["betas"], [.9, .999])
         self.assertEqual(stages[1].config["data"]["sampling"]["grid_resolution"], 32)
         self.assertEqual(c["train"]["optimizer"]["betas"], [.9, .999])
+        # Fixed run metadata is still available in full stage snapshots,
+        # independently of both other stages and the input config.
+        stages[0].config["train"]["stages"][0]["updates"] = 99
+        stages[0].config["train"]["ema"]["decay"] = .5
+        self.assertEqual(stages[1].config["train"]["stages"], c["train"]["stages"])
+        self.assertEqual(stages[1].config["train"]["ema"], c["train"]["ema"])
+        self.assertEqual(c["train"]["stages"][0]["updates"], 3)
+        self.assertEqual(stages[1].config["train"]["seed"], c["train"]["seed"])
 
     def test_module_override_precedence(self):
         model=deepcopy(DEFAULT_CONFIG["model"])

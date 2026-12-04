@@ -24,7 +24,7 @@ from .numeric_contract import require_fp32_scalar
 from .losses import sample_training_loss
 from .measurement import phase, observe_sample
 from .model import RGFormer
-from .runtime_errors import execution_device as _execution_device
+from .runtime_errors import execution_device as _execution_device, restore_actions
 from .optimization import (WeightEMA, WindowMetrics, adamw_window_step,
                            apply_stage_freeze, configure_adamw, stage_learning_rate)
 
@@ -218,15 +218,22 @@ class TrainingEngine:
         self.stage = None
         self.sampling_seed = derive_seed(self.base_config["train"]["seed"], "space_sampling")
 
-    def _initialize(self):
-        base = self.base_config
-        train = base["train"]
-        self.device = _execution_device(
+    def _resolve_device(self) -> torch.device:
+        # The base AMP also controls formal evaluation/deployment; a stage
+        # override cannot waive that device requirement.
+        train = self.base_config["train"]
+        return _execution_device(
             train["device"], bf16=(train["amp"] == "bf16" or any(
                 stage.config["train"]["amp"] == "bf16" for stage in self.stages)))
-        ema_config = deepcopy(train["ema"])
+
+    def _initialize(self, *, device: torch.device | None = None):
+        """Fresh run only; a diagnostic may pass the already resolved device."""
+        base = self.base_config
+        train = base["train"]
+        self.device = self._resolve_device() if device is None else device
+        ema_config = train["ema"]
         if ema_config["enabled"]:
-            ema_config["device"] = str(_execution_device(ema_config["device"]))
+            ema_config = {**ema_config, "device": str(_execution_device(ema_config["device"]))}
         self.index = SnapshotIndex(base["data"]["database"])
         self.h0 = self.index.metadata.thickness_scale(
             base["geometry"]["size_floor_normalized"])
@@ -243,7 +250,10 @@ class TrainingEngine:
         if ema_config["enabled"]:
             self.ema = WeightEMA(self.model, ema_config)
 
-    def _begin_stage(self, stage):
+    def _begin_stage(self, stage: StageConfig):
+        """Apply effective execution settings to the same run model and EMA."""
+        # Record the attempted stage before setup so setup failures have the
+        # correct stage identity and zero stage-local update count.
         self.stage = stage
         self.progress.begin_stage(stage.index)
         cfg, train = stage.config, stage.config["train"]
@@ -359,6 +369,33 @@ class TrainingEngine:
         self.progress.require_complete_stage(stage)
         emit("stage_complete", stage=stage.name, **asdict(self.progress))
 
+    @contextmanager
+    def _run_resources(self):
+        """Own run-level cleanup for both formal training and diagnostics.
+
+        The window owns its gradients and the stage owns its loader. This
+        outer boundary covers initialization, stage setup, callbacks and
+        early exit, without releasing the model/EMA/optimizer kept by the
+        caller for in-memory inspection.
+        """
+        previous_precision = torch.get_float32_matmul_precision()
+        failure = None
+        try:
+            yield
+        except BaseException as exc:
+            failure = exc
+            raise
+        finally:
+            restore_actions((
+                ("run gradient cleanup",
+                 lambda: self.optimizer.zero_grad(set_to_none=True)
+                 if self.optimizer is not None else None),
+                ("run database close",
+                 lambda: self.index.close() if self.index is not None else None),
+                ("run matmul precision restoration",
+                 lambda: torch.set_float32_matmul_precision(previous_precision)),
+            ), failure)
+
     def run(self, *, on_evaluation, on_event=None):
         if self.status != "created":
             raise RuntimeError("TrainingEngine is single-use; no training resume")
@@ -374,11 +411,9 @@ class TrainingEngine:
             else:
                 logging.getLogger(__name__).info("%s", record)
 
-        previous_precision = torch.get_float32_matmul_precision()
         self.status = "running"
         try:
-            failure = None
-            try:
+            with self._run_resources():
                 self._initialize()
                 emit("run_start", config=deepcopy(self.base_config),
                      h0=self.h0, evaluation_source=deepcopy(self.evaluation_source),
@@ -388,39 +423,13 @@ class TrainingEngine:
                      planned_draws=sum(s.draws for s in self.stages))
                 for stage in self.stages:
                     self._run_stage(stage, on_evaluation, emit)
-            except BaseException as exc:
-                failure = exc
-                raise
-            finally:
-                # Cleanup belongs to the run's success boundary. Preserve an
-                # original failure if cleanup also fails, and restore precision
-                # even when closing the index fails.
-                cleanup_failure = None
-                for cleanup in (
-                    lambda: self.index.close() if self.index is not None else None,
-                    lambda: torch.set_float32_matmul_precision(previous_precision),
-                ):
-                    try:
-                        cleanup()
-                    except BaseException as exc:
-                        if failure is not None:
-                            failure.add_note(f"run cleanup also failed: {exc!r}")
-                        elif cleanup_failure is None:
-                            cleanup_failure = exc
-                        else:
-                            cleanup_failure.add_note(f"additional run cleanup failure: {exc!r}")
-                if cleanup_failure is not None:
-                    raise cleanup_failure
+            # The cleanup and the completion sink must both succeed before
+            # this single-use run can be reported as completed.
             emit("run_complete", **asdict(self.progress))
             self.status = "completed"
             return self
         except BaseException as exc:
             self.status = "cancelled" if isinstance(exc, KeyboardInterrupt) else "failed"
-            if self.optimizer is not None:
-                try:
-                    self.optimizer.zero_grad(set_to_none=True)
-                except BaseException as cleanup_error:
-                    exc.add_note(f"gradient cleanup also failed: {cleanup_error!r}")
             exc.add_note(f"run_id={self.run_id}, stage_index={self.progress.stage_index}, "
                          f"global_update={self.progress.global_update}, "
                          f"stage_update={self.progress.stage_update}, "

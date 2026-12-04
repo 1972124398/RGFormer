@@ -42,6 +42,12 @@ Native FP32 weighted message products and reductions completed ordinary CPU valu
 
 Native FP32 affine and complementary fusion, feature-dtype grouped residual gates, independent learned group parameters, both feature input gradients, mixed/empty masks, checkpoint and disabled paths passed the focused CPU tests. One real CPU AdamW/Weight EMA update completed with baseline-matching loss and gradient norm. Public gate affine/fusion exceptional cancellation and tail/higher-AD recovery are retired, not pending validation. Geometry EMA's private composite backward remains scheduled for R47–R48. During the existing target Windows/CUDA BF16 and production-capacity runs, confirm ordinary group-gate and FP32 fusion dtype transitions, two-branch gradients and real padding behavior; no new extreme-gradient validation is requested. The full historical suite and a fresh strict-load comparison were not run. CUDA is unavailable; `plyfile` and `tensorboard` are absent, so existing target deployment/logging tasks remain open. Real learning, autonomous EOS and formal capacity remain unverified.
 
+## R31 / EC-381 · 初始化、阶段切换与运行状态
+
+真实 CPU 多阶段（同一网络、参数、EMA，运行配置变化、冻结/解冻、AdamW 继承/reset、全局 update 和 EMA 连续）及一轮 smoke update 已完成；22 项直接相关用例通过。共享 run 资源清理、评价取消、初始化异常及 CLI 结束日志失败路径已有 CPU 证据。
+
+最终在目标 Windows / CUDA BF16 环境结合既有多阶段真实训练确认 base/stage AMP 设备资格、同一网络及固定 h0、EMA（含跨设备）连续、不同 stage runtime/checkpoint、继承或重置、固定评价及正常结束/取消的数据库、梯度与全局 matmul precision 恢复。不增加单独工程审计轮。当前 CUDA、tensorboard、plyfile 不可用；真实 event/PLY、正式容量、真实数据、自主 EOS、学习及 R11 的累计待验仍开放。下一轮 R32 才进行首次人工单样本学习，不把该项记为已完成。
+
 ## R30 / EC-380 · 训练循环与资源生命周期
 
 本轮真实 CPU smoke 及 9 项相关功能测试通过，包括真实样本失败/取消后的激活引用及梯度释放、Linux spawn persistent worker 提前退出/取消、原序累积、多阶段与 CLI 既有权重保护。未新增独立历史专项待验任务。

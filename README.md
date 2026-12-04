@@ -1,12 +1,14 @@
 # RGFormer · 训练优先重构版
 
-**当前版本：** `v4.1.380 / EC-380`
+**当前版本：** `v4.1.381 / EC-381`
 
-**下一轮：** `R31 / EC-381 / v4.1.381`
+**下一轮：** `R32 / EC-382 / v4.1.382`
 
 **施工计划：** `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md`
 
 RGFormer 是面向归一化工业点云与配对矩形板件参考模型的训练、评价和独立推理工程。本包以 EC-350 为功能基线，接下来按 80 轮计划精简过度工程化实现，并以真实训练和可用性为目标。
+
+R31 精简阶段配置覆盖和初始化，共用正式训练与诊断的设备解析、数据库/梯度清理及全局 matmul precision 恢复；保留完整独立阶段配置、同一网络和 EMA、冻结/解冻、AdamW 继承与重置、全局编号及正式评价边界。22 项直接相关 CPU 用例通过，真实三个阶段 4 次 AdamW update 与独立 smoke 1 次 update 完成；smoke loss/grad_norm 与 EC-380 一致。目标 Windows/CUDA、真实工业数据和学习仍待统一验证，R32 开始首次人工单样本学习。
 
 R30 整理训练循环资源所有权：逐样本传输、完整 N+1 前向与反向后及时释放输入/loss 引用，原序消费批次并释放已处理 CPU 样本；异常/取消保留样本身份及原异常，释放已展开失败帧的激活局部变量。窗口负责成功/失败时的梯度清理；完整窗口仍只执行一次 AdamW，成功后推进 update/EMA。stage loader 统一管理关闭消费者、停止 worker 与 dataset/SQLite 缓存释放，不增加同步、`gc.collect` 或 `empty_cache`。9 项直接相关 CPU 功能测试通过（含真实 spawn worker 清理）；真实 smoke 1 次 update 与 EC-379 的 loss/grad_norm 一致。目标 Windows/CUDA 资源生命周期、真实数据及正式容量按 `DEFERRED_VALIDATION.md` 最终统一复验。
 

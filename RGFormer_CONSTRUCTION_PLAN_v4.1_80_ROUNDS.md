@@ -1081,4 +1081,4 @@ py -3.11 -m venv .venv
 
 ---
 
-**Plan status:** R01–R30 / EC-351–380 are complete at the code/task scope. R31–R80 remain pending; next is R31 / EC-381 / v4.1.381. Actual CPU training updates are recorded in `PROJECT_STATUS.md` and `CONSTRUCTION_REPORT.md`; they do not establish EOS learning, convergence, CUDA performance or production-capacity readiness.
+**Plan status:** R01–R31 / EC-351–381 are complete at the code/task scope. R32–R80 remain pending; next is R32 / EC-382 / v4.1.382. Actual CPU training updates are recorded in `PROJECT_STATUS.md` and `CONSTRUCTION_REPORT.md`; they do not establish EOS learning, convergence, CUDA performance or production-capacity readiness.

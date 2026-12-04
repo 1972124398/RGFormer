@@ -2,6 +2,23 @@
 
 本文件只保留当前基线及最近有效 EC 的摘要。EC-347 及此前的完整施工报告、历史检查输出和旧版记录均由 Git 历史追溯，不再持续累积到活动文档。
 
+## R31 / EC-381 · 初始化、阶段切换与运行状态
+
+**生产变化：**
+
+- `config.py` 的阶段校验只合并允许变化的 train 字段和 data/loader/compute，不在 YAML 校验过程中复制全部阶段定义及 run 固定 train 字段。`resolve_stages` 仍返回完整、相互独立的阶段配置，固定字段仅在生成完整快照时复制，保留既有配置访问和日志格式；没有引入共享可变配置或第二套配置后端。
+- `TrainingEngine` 统一正式训练与诊断的设备解析和初始化路径：base AMP（正式评价/部署）以及所有 stage AMP 共同决定 BF16 资格；诊断已解析的设备直接传入初始化，避免再次检查。Weight EMA 的设备在启用时解析，不修改 base 配置；固定 SQLite 快照、真实 h0、固定评价集合、模型随机种子、一次 FP32 网络构造、head 初始化及其后独立 EMA 复制的顺序不变。
+- 阶段切换仍在同一个模型和 EMA 上应用有效 runtime、FP32 matmul precision、冻结/解冻和 AdamW 继承或 reset；阶段设置失败保留尝试进入的 stage identity，阶段计数从零开始，全局成功计数与 EMA 不重置。保留原生 AdamW 参数归属及评价调用边界。
+- 正式 `run` 与独立训练诊断共用 `_run_resources`，使用已有 `restore_actions` 尝试释放梯度、关闭数据库和恢复调用前的全局 matmul precision；任一清理失败不阻止其他清理，原训练/取消异常优先保留。窗口和 loader 仍分别拥有自己的清理责任。只有 run 清理及最终事件写入成功后才标记 completed，不引入重试、rollback、额外运行状态或第二套训练后端；保留供调用者检查的内存 model/optimizer/EMA。
+
+**实际验证：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0。22 项直接相关 CPU 用例通过（0 失败、0 跳过，18.089 s）：配置完整性、独立阶段快照、真实三个阶段 4 次 AdamW update / 7 次 draw（不同 matmul precision、attention chunk、checkpoint、AMP、冻结、继承与 reset；同一模型、参数和 EMA）、数据库快照更换拒绝、非法 h0 拒绝、评价取消、run 清理失败不误报完成、诊断与普通更新/RNG 一致、CLI scalar close 失败不写成功事件。清理故障注入用例首次通过但在对象析构时重复触发测试注入，随后恢复测试替身并单独重跑通过（2.357 s）。解释器启动存在与工程无关的 spreadsheet runtime warmup 警告，不影响退出码。
+
+实际执行既有 CPU smoke 诊断 `python diagnose.py train --config configs/smoke.yaml --device cpu --ema-device cpu --updates 1 --skip-generation --output <独立临时目录>`，版本 `4.1.381`，`status=completed`；h0=0.02，2 个 micro-batch、2 次 draw、2 次 backward、1 次 AdamW/Weight EMA update，base_lr=0.0002，loss=0.4004482925，Plate=0.2877392992，EOS=1.1270900369，grad_norm=0.2804075181，与 EC-380 一致。update interval 1.876 s（2 CPU threads，不用于性能比较）。
+
+**边界：** 正式 YAML、DESIGN/DATA_SPEC、网络数学、参数键/形状、训练目标、固定评价规则、CLI 和 checkpoint schema 均未更改。本轮未增加新的工程审计体系。当前无 CUDA，`tensorboard`、`plyfile` 缺失；目标 Windows/CUDA BF16、跨阶段设备资源与跨设备 EMA、真实 event/PLY、默认容量、真实工业数据训练、自主 EOS 和完整历史套件未验证。评价取消及日志失败用例不等于自主生成已学会；既有累计待验保留。R32 首次单样本真实学习留到下一轮，不提前执行。
+
+**下一轮：** R32 / EC-382 / v4.1.382，训练热路径闭环与首次单样本学习。
+
 ## R30 / EC-380 · 训练循环与资源生命周期
 
 **生产变化：**
@@ -530,4 +547,4 @@ python diagnose.py train --config "configs/smoke.yaml" --device cpu --ema-device
 
 ## 当前施工判断
 
-EC-380 是当前代码基线（R30 代码、相关 CPU 功能及 smoke 完成），EC-350 是本计划的历史功能基线。R11 剩余运行事项仍按累计待验处理。项目已有主要网络、训练、评价、生成和部署模块，但真实学习、目标 GPU、正式容量和真实数据训练尚未完成验收。后续按 v4.1 计划推进代码精简与训练实用化，不以继续扩张专项验证作为目标。
+EC-381 是当前代码基线（R31 代码、相关 CPU 功能及 smoke 完成），EC-350 是本计划的历史功能基线。R11 剩余运行事项仍按累计待验处理。项目已有主要网络、训练、评价、生成和部署模块，但真实学习、目标 GPU、正式容量和真实数据训练尚未完成验收。后续按 v4.1 计划推进代码精简与训练实用化，不以继续扩张专项验证作为目标。
