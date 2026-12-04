@@ -2248,14 +2248,10 @@ def _reject_constant(value):
     raise DataError(f"nonstandard JSON number: {value}")
 
 
-class _JSONFloatRangeError(DataError):
-    """A JSON float token could not be represented as a finite float64."""
-
-
 def _parse_json_float(value):
     result = float(value)
     if not math.isfinite(result):
-        raise _JSONFloatRangeError("JSON number outside finite float64 range")
+        raise DataError("JSON number outside finite float64 range")
     return result
 
 
@@ -2296,7 +2292,7 @@ class GeometryRecord:
 def _fp32_geometry_arrays(parameters):
     """Exactly the reference float64 -> training float32 conversion."""
     with np.errstate(over="ignore", under="ignore", invalid="ignore"):
-        return {k: np.array(v, dtype=np.float32, copy=True)
+        return {k: np.array(v, dtype=np.float32, order="C", copy=True)
                 for k, v in parameters.items()}
 
 
@@ -2387,36 +2383,27 @@ class _GeometryJSONStream:
         self.pos += 1
 
     def value(self):
-        first = self.peek()
-        # Objects, arrays and quoted strings are self-delimiting. Most
-        # records fit inside the current read block: decode them directly
-        # in C. A failed partial decode must not consume any input.
-        if first in ("{", "[", '"'):
+        # Native decoding is the fast path for self-delimiting values
+        # wholly contained in this chunk (normally an entire patch).
+        # A scalar or an unsuccessful decode needs its complete frame:
+        # e.g. a partial number or string is not a standalone JSON value.
+        if self.peek() in ("{", "[", '"'):
             try:
                 value, end = self.decoder.raw_decode(self.buffer, self.pos)
-            except (json.JSONDecodeError, _JSONFloatRangeError):
-                # A numeric hook can run before raw_decode discovers that
-                # the container is incomplete. An overflowing decimal
-                # prefix may be followed by a compensating exponent in the
-                # next block. Reframe and validate the entire original value.
-                pass
-            except DataError:
-                # Duplicate keys and nonstandard constants are definitive,
-                # even in a partial container. Keep their early rejection.
-                raise
             except ValueError:
-                # The native integer decoder can hit its digit limit on
-                # a prefix that is really a float token once its exponent
-                # or decimal point arrives. Only the fully framed decode
-                # may decide whether the original integer limit was violated.
                 pass
             else:
                 self.pos = end
                 return value
-        # A cross-block value needs its complete text before decoding.
-        # Scalar numbers also need a real terminator: raw_decode('1e')
-        # alone would return 1. The framing scan does not interpret
-        # escapes, numbers, literals or the contents of a container.
+        return self._framed_value()
+
+    def _framed_value(self):
+        """Collect one complete value; the standard decoder checks grammar.
+
+        Only quotes, escapes, and container boundaries are tracked here.
+        No numeric token is classified or converted by the framing code.
+        Pieces are joined once, even for a value spanning many chunks.
+        """
         pieces = []
         stack = []
         quoted = escaped = False
@@ -2433,23 +2420,23 @@ class _GeometryJSONStream:
                     elif ch == '"':
                         quoted = False
                         if not stack:
-                            pieces.append(self.buffer[start:self.pos])
-                            return self.decoder.decode("".join(pieces))
+                            return self.decoder.decode(
+                                "".join(pieces) + self.buffer[start:self.pos])
                 elif not stack and (ch in _JSON_SPACE or ch in ",:]}"):
-                    pieces.append(self.buffer[start:self.pos])
-                    return self.decoder.decode("".join(pieces))
+                    return self.decoder.decode(
+                        "".join(pieces) + self.buffer[start:self.pos])
                 else:
                     self.pos += 1
                     if ch == '"':
                         quoted = True
-                    elif ch == "{" or ch == "[":
+                    elif ch in "{[":
                         stack.append("}" if ch == "{" else "]")
-                    elif ch == "}" or ch == "]":
+                    elif ch in "}]":
                         if not stack or ch != stack.pop():
                             raise DataError("mismatched JSON container")
                         if not stack:
-                            pieces.append(self.buffer[start:self.pos])
-                            return self.decoder.decode("".join(pieces))
+                            return self.decoder.decode(
+                                "".join(pieces) + self.buffer[start:self.pos])
             pieces.append(self.buffer[start:self.pos])
             if not self._refill():
                 return self.decoder.decode("".join(pieces))
@@ -2478,135 +2465,49 @@ def _validate_geometry_metadata(doc, reference):
                 raise DataError(f"invalid {key}")
 
 
-_GEOMETRY_ID_EXTRA_RANGES = 16
-
-
 class _GeometryPatchIds:
-    """Exact per-document uniqueness for ordered and unordered patch IDs.
+    """Exact uniqueness: one contiguous run and a set for other IDs.
 
-    The first explicit ID anchors a closed interval (the common sequential
-    fast path). Up to a fixed number of additional closed intervals compress
-    disjoint consecutive runs. Isolated IDs and excess fragmented runs use
-    an exact sparse set; no input ID or plate-count limit is imposed.
-    All stored intervals and sparse IDs are mutually disjoint, with no
-    sparse ID or other interval immediately adjacent to an interval.
+    Ordinary sequential exports require only two endpoints. Unordered or
+    sparse IDs remain ordinary Python integers, with no ID/plate limit.
     """
-
-    __slots__ = ("_low", "_high", "_sparse", "_ranges")
+    __slots__ = ("_low", "_high", "_sparse")
 
     def __init__(self):
         self._low = self._high = None
         self._sparse = None
-        self._ranges = None
-
-    def _merge_run(self, low, high, *, primary):
-        """Expand an inserted/extended interval, consuming adjacent records.
-
-        The caller has removed a secondary interval being extended. Each
-        sparse removal or secondary merge consumes an existing ID/run; the
-        bounded interval list never requires a scan of the whole sparse set.
-        """
-        sparse = self._sparse
-        ranges = self._ranges
-        while True:
-            if sparse is not None:
-                while low - 1 in sparse:
-                    low -= 1
-                    sparse.remove(low)
-                while high + 1 in sparse:
-                    high += 1
-                    sparse.remove(high)
-
-            if not primary and low <= self._high + 1 and high >= self._low - 1:
-                low = min(low, self._low)
-                high = max(high, self._high)
-                primary = True
-                # A merge can expose another boundary.
-                continue
-
-            if ranges:
-                for i, (other_low, other_high) in enumerate(ranges):
-                    if low <= other_high + 1 and high >= other_low - 1:
-                        low = min(low, other_low)
-                        high = max(high, other_high)
-                        ranges.pop(i)
-                        break
-                else:
-                    break
-            else:
-                break
-
-        if sparse is not None and not sparse:
-            self._sparse = None
-        if primary:
-            self._low, self._high = low, high
-        else:
-            if ranges is None:
-                ranges = []
-            ranges.append((low, high))
-        self._ranges = ranges or None
 
     def add(self, value):
-        """Return True for a new validated integer, False for a duplicate."""
-        low, high = self._low, self._high
-        if low is None:
+        if self._low is None:
             self._low = self._high = value
             return True
-        if low <= value <= high:
-            return False
 
-        sparse, ranges = self._sparse, self._ranges
-        if value == high + 1:
-            if sparse is None and (ranges is None or
-                    (len(ranges) == 1 and ranges[0][0] != value + 1)):
-                self._high = value
-            else:
-                self._merge_run(low, value, primary=True)
-            return True
+        low, high, sparse = self._low, self._high, self._sparse
+        if low <= value <= high or (sparse is not None and value in sparse):
+            return False
         if value == low - 1:
-            if sparse is None and (ranges is None or
-                    (len(ranges) == 1 and ranges[0][1] != value - 1)):
-                self._low = value
-            else:
-                self._merge_run(value, high, primary=True)
-            return True
-
-        # Outside the primary interval: first reject exact duplicates in
-        # both representations before admitting a new value or run.
-        if sparse is not None and value in sparse:
-            return False
-        if ranges:
-            for i, (other_low, other_high) in enumerate(ranges):
-                if other_low <= value <= other_high:
-                    return False
-                if value == other_low - 1 or value == other_high + 1:
-                    new_low = value if value < other_low else other_low
-                    new_high = value if value > other_high else other_high
-                    if sparse is None and len(ranges) == 1:
-                        # Primary adjacency was handled above; there are
-                        # no other records to absorb in this common case.
-                        ranges[i] = (new_low, new_high)
-                    else:
-                        ranges.pop(i)
-                        self._merge_run(new_low, new_high, primary=False)
-                    return True
-
-        # Only consecutive IDs earn a secondary interval slot. Isolated IDs
-        # do not consume the fixed interval budget. When it is exhausted the
-        # sparse set remains authoritative, including for long fragmented runs.
-        if (sparse is not None
-                and len(ranges or ()) < _GEOMETRY_ID_EXTRA_RANGES
-                and (value - 1 in sparse or value + 1 in sparse)):
-            self._merge_run(value, value, primary=False)
-        elif sparse is None:
-            self._sparse = {value}
+            low = value
+            while sparse is not None and low - 1 in sparse:
+                low -= 1
+                sparse.remove(low)
+        elif value == high + 1:
+            high = value
+            while sparse is not None and high + 1 in sparse:
+                high += 1
+                sparse.remove(high)
         else:
-            sparse.add(value)
+            if sparse is None:
+                self._sparse = {value}
+            else:
+                sparse.add(value)
+            return True
+        self._low, self._high = low, high
+        self._sparse = sparse or None
         return True
 
 
 def _store_geometry_patch(params, row, patch, i, reference, ids):
-    """Shared schema validation for full-document and compact readers."""
+    """Validate one schema-1 plate and store its original numeric values."""
     if type(patch) is not dict:
         raise DataError(f"patches[{i}]: expected object")
     if reference and any(k in patch for k in ("generation", "termination", "step")):
@@ -2629,7 +2530,7 @@ def _store_geometry_patch(params, row, patch, i, reference, ids):
 
 
 def _read_geometry_patch_blocks(reader, reference, *, training=False,
-                                retain_parameters=True):
+                                retain_parameters=True, patches=None):
     """Decode validated numeric blocks with the same strict FP64 parsing.
 
     Evaluation accumulates original FP64 blocks. Training needs only FP32
@@ -2666,6 +2567,8 @@ def _read_geometry_patch_blocks(reader, reference, *, training=False,
                 if retain_parameters and not training:
                     blocks.append(staging)
             _store_geometry_patch(staging, row, patch, n, reference, ids)
+            if patches is not None:
+                patches.append(patch)
             del patch
             n += 1
             if training and row + 1 == limit:
@@ -2717,23 +2620,15 @@ def _assemble_geometry_patch_bank(blocks, n, *, training=False):
     return params
 
 
-def _read_geometry_compact(path, reference, *, training=False,
-                           discard_failed_prediction=False):
-    with path.open("r", encoding="utf-8") as stream:
-        return _read_geometry_compact_stream(
-            stream, reference, training=training,
-            discard_failed_prediction=discard_failed_prediction)
-
-
-def _read_geometry_compact_stream(stream, reference, *, training=False,
-                                  discard_failed_prediction=False):
-    # The discard policy is private to independent JSON evaluation. Public
-    # geometry reads and training always return the real parameter bank.
-    if discard_failed_prediction and (reference or training):
+def _read_geometry_stream(stream, reference, *, training=False,
+                          retain_patches=False, discard_failed_prediction=False):
+    """One strict decoder and schema path for all geometry consumers."""
+    if discard_failed_prediction and (reference or training or retain_patches):
         raise ValueError("only independent predictions may omit parameters")
+    if training and retain_patches:
+        raise ValueError("training does not retain the source document")
+
     reader = _GeometryJSONStream(stream)
-    if reader.peek() != "{":
-        raise DataError("expected JSON object")
     reader.expect("{")
     doc = {}
     keys = set()
@@ -2749,18 +2644,18 @@ def _read_geometry_compact_stream(stream, reference, *, training=False,
             keys.add(key)
             reader.expect(":")
             if key == "patches":
+                # Preserve document insertion order when explicitly requested.
+                patches = doc.setdefault(key, []) if retain_patches else None
                 patch_blocks = _read_geometry_patch_blocks(
                     reader, reference, training=training,
-                    retain_parameters=not omit_parameters)
+                    retain_parameters=not omit_parameters, patches=patches)
             else:
                 doc[key] = reader.value()
                 if (discard_failed_prediction and key == "termination"
                         and type(doc[key]) is str and doc[key]
                         and doc[key] != "eos"):
-                    # Termination may appear before OR after patches.
-                    # Duplicate keys remain illegal, so a valid non-EOS
-                    # value cannot later become EOS. Continue validating
-                    # the complete document even after releasing blocks.
+                    # Validate all records and keep the real count even if
+                    # failure geometry cannot be used for scoring.
                     omit_parameters = True
                     if patch_blocks is not None:
                         patch_blocks[0].clear()
@@ -2773,8 +2668,7 @@ def _read_geometry_compact_stream(stream, reference, *, training=False,
     _validate_geometry_metadata(doc, reference)
     if patch_blocks is None:
         raise DataError("invalid patches array")
-    # Do not allocate the final numeric bank for a document rejected
-    # by trailing syntax, duplicate keys or schema metadata.
+
     blocks, n, conversion_error = patch_blocks
     if conversion_error is not None:
         raise DataError(conversion_error)
@@ -2783,76 +2677,51 @@ def _read_geometry_compact_stream(stream, reference, *, training=False,
     return parameters, doc, n
 
 
+def _read_geometry_document(path, reference, *, stream=None, **options):
+    """Share file ownership/error context, including already-open cache files."""
+    path = Path(path)
+    try:
+        if stream is not None:
+            return _read_geometry_stream(stream, reference, **options)
+        with path.open("r", encoding="utf-8") as opened:
+            return _read_geometry_stream(opened, reference, **options)
+    except (OSError, UnicodeError, ValueError, RecursionError) as exc:
+        raise DataError(f"{path}: {exc}") from exc
+
+
 def read_geometry_json(path: str | Path, *, reference: bool = True,
                        retain_patches: bool = True) -> GeometryRecord:
-    """Read strict schema-1 geometry, preserving float64 reference precision.
+    """Read strict schema-1 geometry in original CPU float64 precision.
 
-    No rotation correction or geometric quality filter. A prediction may be
-    empty, and its termination metadata is retained for the evaluation layer.
-    The default retains the complete original JSON document for callers that
-    inspect patch metadata. Production numeric consumers may explicitly omit
-    the document's patches: decode one patch at a time into numeric blocks,
-    retain all other top-level metadata, and validate the entire input.
+    A reference is nonempty; a prediction may be empty or have a failure
+    termination. No rotation correction or geometric quality filter.
+    The original patches document is retained only when requested.
     """
     if type(retain_patches) is not bool:
         raise TypeError("retain_patches must be bool")
-    path = Path(path)
-    try:
-        if not retain_patches:
-            parameters, document, _ = _read_geometry_compact(path, reference)
-            return GeometryRecord(parameters, document)
-        doc = json.loads(path.read_text(encoding="utf-8"),
-                         object_pairs_hook=_unique_keys, parse_constant=_reject_constant,
-                         parse_float=_parse_json_float)
-        if type(doc) is not dict:
-            raise DataError("expected JSON object")
-        _validate_geometry_metadata(doc, reference)
-        patches = doc.get("patches")
-        if type(patches) is not list or (reference and not patches):
-            raise DataError("invalid patches array")
-        params = _geometry_arrays(len(patches))
-        ids = _GeometryPatchIds()
-        for i, patch in enumerate(patches):
-            _store_geometry_patch(params, i, patch, i, reference, ids)
-        return GeometryRecord(params, doc)
-    except (OSError, UnicodeError, ValueError, RecursionError) as exc:
-        raise DataError(f"{path}: {exc}") from exc
+    parameters, document, _ = _read_geometry_document(
+        path, reference, retain_patches=retain_patches)
+    return GeometryRecord(parameters, document)
 
 
 def _read_evaluation_prediction(path: str | Path):
-    """Validated prediction parameters (or None), metadata and true plate count.
+    """Validated FP64 prediction (or None), metadata and actual plate count.
 
-    None is possible only for a fully validated, explicit non-EOS
-    termination. This is not the public geometry reader: callers that need
-    to inspect or export actual partial geometry still receive its FP64 bank.
+    Only independent evaluation can omit fully validated, explicitly
+    non-EOS prediction parameters. Public reads still return partial geometry.
     """
-    path = Path(path)
-    try:
-        return _read_geometry_compact(path, False, discard_failed_prediction=True)
-    except (OSError, UnicodeError, ValueError, RecursionError) as exc:
-        raise DataError(f"{path}: {exc}") from exc
+    return _read_geometry_document(path, False, discard_failed_prediction=True)
 
 
 def _read_training_geometry(path: str | Path, *, stream=None) -> dict[str, torch.Tensor]:
-    """Strict schema-1 reference read directly into owned CPU FP32 targets.
+    """Read strict nonempty references into independent CPU FP32 targets.
 
-    The same stream decoder, FP64 scalar/shape checks, ID validation and
-    metadata checks are used as for formal evaluation. No full FP64 bank
-    or original patches document is retained for this training-only path.
+    Reuse the same schema and original float64 number decoding as evaluation.
+    Convert bounded blocks instead of building a full float64 target bank.
+    An already-open dataset/cache file is consumed once and not reopened.
     """
-    path = Path(path)
-    try:
-        # The Dataset can pass the opened file used for cache identity.
-        # Do not reopen a path that may refer to another file by now.
-        if stream is None:
-            arrays, _, _ = _read_geometry_compact(path, True, training=True)
-        else:
-            arrays, _, _ = _read_geometry_compact_stream(stream, True, training=True)
-        # Each stored FP32 block was checked before assembly. Assembly
-        # only copies valid rows; avoid full-bank boolean temporaries.
-        return {k: torch.from_numpy(v) for k, v in arrays.items()}
-    except (OSError, UnicodeError, ValueError, RecursionError) as exc:
-        raise DataError(f"{path}: {exc}") from exc
+    arrays, _, _ = _read_geometry_document(path, True, stream=stream, training=True)
+    return {key: torch.from_numpy(value) for key, value in arrays.items()}
 
 
 @dataclass(frozen=True)

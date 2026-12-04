@@ -2,6 +2,23 @@
 
 本文件只保留当前基线及最近有效 EC 的摘要。EC-347 及此前的完整施工报告、历史检查输出和旧版记录均由 Git 历史追溯，不再持续累积到活动文档。
 
+## R34 / EC-384 · 参考 JSON 读取精简
+
+**生产变化：**
+
+- `rgformer/data.py` 的完整文档读取、精简 FP64 参考/预测读取、独立失败预测及训练 FP32 读取统一经过 `_read_geometry_document` / `_read_geometry_stream`。共享 Python 标准 `JSONDecoder`、单次向前读取、严格键唯一性（含嵌套）、有限数值、metadata、patch schema 和尺寸校验；仅完整公开接口保留原 patches 字典，保留字段顺序和扩展元数据。训练 Dataset 已打开的 UTF-8 stream 直接使用，不重新打开或回读。移除整份 `json.loads` 的平行 geometry 路径。
+- `_GeometryJSONStream` 对同读取块完整的自定界值使用标准库快速解码；需要跨块或标量边界时只处理引号、转义和容器结构，完整值交回同一标准解码器。移除专用 float range exception 与按数字异常类型分支的补偿。严格 JSON、普通科学计数法、UTF-8 无 BOM、重复键与非标准数值拒绝保持。`_GeometryPatchIds` 收敛为一个连续闭区间加普通精确集合，保留连续预测 ID 的低内存优势及任意合法整数/缺省 ID/乱序/重复拒绝；多段区间压缩已退役，远离主区间的离散或分段 ID 可能占用 O(N) 集合空间，不引入编号限制或改写。
+- 根据历史 EC-311/315/316/319 大参考和失败预测的实际合成资源测量，保留 512 板件数值块（工作尺寸而非板数上限）、训练单块 FP64 暂存后原生 FP32 转换及必要有限性/正尺寸检查、完整合法文档之后逐字段连续组装。公开 `GeometryRecord.training_tensors` 同样产生独立连续 FP32 数组；评价和公开读取保留原始 CPU float64、旋转矩阵原行存储/列轴、厚度与顺序，不做旋转正交性/配准/范围审计，不追加板数上限。参考非空，预测可空；非 EOS 独立评价仍严格验证全部记录并返回真实板数，省略无用评分参数（termination 后置时释放已有块），公开部分几何依然可读取。
+- 更新退役的私有多区间表示测试为功能性唯一 ID 用例，新增完整/精简/训练一致性、已有单向打开流（禁止整文件 read、seek 或 reopen）、跨实际数值块以及独立可写目标存储测试。现有原始 FP64、训练 FP32 转换、严格晚发拒绝、真实 Dataset/缓存与独立失败评价相关用例继续通过。其余采样、缓存策略、SQLite、模型、损失、配置、CLI 与权重 schema 保持原样。
+
+**实际功能证据：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0。`tests.foundation_data.TestStrictData` 与 `tests.geometry_metrics.TestIndependentGeometryCLI` 共 39 项（1.872 s），另 6 项直接相关 `TestSnapshot`（0.204 s）全部通过，合计 45 项，0 失败、0 跳过。涉及正常/空/失败预测、正尺寸、原始 FP64/FP32、跨块 JSON、完整元数据、ID、真实数据集与参考缓存。解释器外部 spreadsheet runtime warmup 警告未影响实际退出码。未进行新内存/速度基准，不把历史合成测量解释为本轮工业吞吐。
+
+**实际训练联调：** `python diagnose.py train --config configs/smoke.yaml --device cpu --ema-device cpu --updates 1 --skip-generation --output <独立临时目录>`，`status=completed`，版本 4.1.384。原 sample_004（64 有效点、1 板）及 sample_005（3 有效点、2 板），2 次真实 draw、2 次 micro-batch、2 次 backward、1 次 AdamW/Weight EMA update。`loss=0.4004482925`、`loss_plate=0.2877392992`、`loss_eos=1.1270900369`、`grad_norm=0.2804075181`，与 EC-383 一致。未重复 R32 的 100 次人工单样本训练；本次生成跳过，不新增学习或自主 EOS 结论。
+
+**边界：** 无 CUDA、tensorboard、plyfile；完整历史套件未运行。实际目标 Windows 上大型/乱序真实参考 JSON 的读取、worker RSS 与吞吐、真实数据学习、自主 EOS、正式容量和部署继续并入已有统一验收。单段区间替代多段区间是本轮按精简计划作出的实现取舍；实际碎片 ID 资源需在代表性供数时确认，不新增单独工程审计轮。训练临时产物与权重不打包。
+
+**下一轮：** R35 / EC-385 / v4.1.385，按计划精简空间采样的稳定顺序与代表点，保持稳定 tie、真实源索引与无额外坐标范围限制。
+
 ## R33 / EC-383 · TXT 读取精简
 
 **生产变化：**

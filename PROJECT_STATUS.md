@@ -4,16 +4,33 @@
 
 | 项目 | 状态 |
 |---|---|
-| 工程版本 | `4.1.383` |
-| 当前生产基线 | `EC-383` |
-| 本轮输入 Git commit | `9df4a259fb1f5defde63b79d7180f88728230ac4` |
-| 最近完成 | `R33 / EC-383 / v4.1.383`（TXT 读取精简、相关 CPU 功能与真实 smoke update 完成） |
-| 下一轮计划 | `R34 / EC-384 / v4.1.384` |
+| 工程版本 | `4.1.384` |
+| 当前生产基线 | `EC-384` |
+| 本轮输入 Git commit | `2e42673dd317e1f76e2828fb433853562b6530f8` |
+| 最近完成 | `R34 / EC-384 / v4.1.384`（共享严格 JSON 几何读取、相关 CPU 功能与真实 smoke update 完成） |
+| 下一轮计划 | `R35 / EC-385 / v4.1.385` |
 | 唯一施工计划 | `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md` |
 | 正式技术规范 | `RGFormer_DESIGN_v4.1.1.md` |
 | 正式数据规范 | `RGFormer_DATA_SPEC_v1.1.1.md` |
 
-R01 建立真实 CPU smoke optimizer-update 基线；R24 完成正式 N+1 监督闭环与剩余 loss 专用辅助清理，结束 R17–R24 损失阶段。实际 FP32/BF16 checkpoint 自身历史梯度及 CPU smoke AdamW/Weight EMA update 完成。R25 完成固定六组、冻结/解冻、原生 AdamW 构造与继承/重置；实际多阶段训练及 CPU smoke 完成。R26 完成真实样本平均及原生 FP32 全局 L2 裁剪，native norm 非有限直接拒绝；实际不同 micro-batch 划分的 FP32/BF16 更新与 CPU smoke 完成。R27 取消 AdamW 每步状态扫描，保留原生异常停止及成功 update/EMA 边界，实际 CPU smoke 与失败窗口功能用例通过。R28 将 Weight EMA 恢复为原生 FP32 lerp，保留 cadence、独立 shadow/设备、冻结/解冻和评价快照；CPU smoke、相关真实训练及权重往返通过。R29 完成阶段学习率、实际更新预算与窗口指标累积。R30 完成逐样本/批次/窗口资源生命周期及 stage loader 清理，9 项 CPU 相关用例及真实 smoke 通过。R31 完成固定运行配置与阶段配置收敛、共享初始化/运行资源清理、真实多阶段继承与 reset；22 项 CPU 相关用例及实际 smoke 通过。R32 完成训练热路径收尾及首次 S=1 人工样本 raw 学习、自主非空 EOS 和实际几何评分。R33 完成严格 TXT 行语法与原生流式 FP32 读取、分块有限性检查，真实 smoke update 完成。版本递增仅标识计划内施工完成，不代表模型已经从真实工业数据学会或收敛。
+R01 建立真实 CPU smoke optimizer-update 基线；R24 完成正式 N+1 监督闭环与剩余 loss 专用辅助清理，结束 R17–R24 损失阶段。实际 FP32/BF16 checkpoint 自身历史梯度及 CPU smoke AdamW/Weight EMA update 完成。R25 完成固定六组、冻结/解冻、原生 AdamW 构造与继承/重置；实际多阶段训练及 CPU smoke 完成。R26 完成真实样本平均及原生 FP32 全局 L2 裁剪，native norm 非有限直接拒绝；实际不同 micro-batch 划分的 FP32/BF16 更新与 CPU smoke 完成。R27 取消 AdamW 每步状态扫描，保留原生异常停止及成功 update/EMA 边界，实际 CPU smoke 与失败窗口功能用例通过。R28 将 Weight EMA 恢复为原生 FP32 lerp，保留 cadence、独立 shadow/设备、冻结/解冻和评价快照；CPU smoke、相关真实训练及权重往返通过。R29 完成阶段学习率、实际更新预算与窗口指标累积。R30 完成逐样本/批次/窗口资源生命周期及 stage loader 清理，9 项 CPU 相关用例及真实 smoke 通过。R31 完成固定运行配置与阶段配置收敛、共享初始化/运行资源清理、真实多阶段继承与 reset；22 项 CPU 相关用例及实际 smoke 通过。R32 完成训练热路径收尾及首次 S=1 人工样本 raw 学习、自主非空 EOS 和实际几何评分。R33 完成严格 TXT 行语法与原生流式 FP32 读取、分块有限性检查，真实 smoke update 完成。R34 统一参考、预测及训练的严格 JSON 读取与 ID 校验，保留有实际资源价值的流式 FP32/FP64 数值块及失败预测计数，实际 smoke update 完成。版本递增仅标识计划内施工完成，不代表模型已经从真实工业数据学会或收敛。
+
+## R34 实际施工结果
+
+**生产变化：**
+
+- `rgformer/data.py` 的完整文档读取、精简 FP64 参考/预测读取、独立失败预测及训练 FP32 读取统一经过 `_read_geometry_document` / `_read_geometry_stream`。共享 Python 标准 `JSONDecoder`、单次向前读取、严格键唯一性（含嵌套）、有限数值、metadata、patch schema 和尺寸校验；仅完整公开接口保留原 patches 字典，保留字段顺序和扩展元数据。训练 Dataset 已打开的 UTF-8 stream 直接使用，不重新打开或回读。移除整份 `json.loads` 的平行 geometry 路径。
+- `_GeometryJSONStream` 对同读取块完整的自定界值使用标准库快速解码；需要跨块或标量边界时只处理引号、转义和容器结构，完整值交回同一标准解码器。移除专用 float range exception 与按数字异常类型分支的补偿。严格 JSON、普通科学计数法、UTF-8 无 BOM、重复键与非标准数值拒绝保持。`_GeometryPatchIds` 收敛为一个连续闭区间加普通精确集合，保留连续预测 ID 的低内存优势及任意合法整数/缺省 ID/乱序/重复拒绝；多段区间压缩已退役，远离主区间的离散或分段 ID 可能占用 O(N) 集合空间，不引入编号限制或改写。
+- 根据历史 EC-311/315/316/319 大参考和失败预测的实际合成资源测量，保留 512 板件数值块（工作尺寸而非板数上限）、训练单块 FP64 暂存后原生 FP32 转换及必要有限性/正尺寸检查、完整合法文档之后逐字段连续组装。公开 `GeometryRecord.training_tensors` 同样产生独立连续 FP32 数组；评价和公开读取保留原始 CPU float64、旋转矩阵原行存储/列轴、厚度与顺序，不做旋转正交性/配准/范围审计，不追加板数上限。参考非空，预测可空；非 EOS 独立评价仍严格验证全部记录并返回真实板数，省略无用评分参数（termination 后置时释放已有块），公开部分几何依然可读取。
+- 更新退役的私有多区间表示测试为功能性唯一 ID 用例，新增完整/精简/训练一致性、已有单向打开流（禁止整文件 read、seek 或 reopen）、跨实际数值块以及独立可写目标存储测试。现有原始 FP64、训练 FP32 转换、严格晚发拒绝、真实 Dataset/缓存与独立失败评价相关用例继续通过。其余采样、缓存策略、SQLite、模型、损失、配置、CLI 与权重 schema 保持原样。
+
+**实际功能证据：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0。`tests.foundation_data.TestStrictData` 与 `tests.geometry_metrics.TestIndependentGeometryCLI` 共 39 项（1.872 s），另 6 项直接相关 `TestSnapshot`（0.204 s）全部通过，合计 45 项，0 失败、0 跳过。涉及正常/空/失败预测、正尺寸、原始 FP64/FP32、跨块 JSON、完整元数据、ID、真实数据集与参考缓存。解释器外部 spreadsheet runtime warmup 警告未影响实际退出码。未进行新内存/速度基准，不把历史合成测量解释为本轮工业吞吐。
+
+**实际训练联调：** `python diagnose.py train --config configs/smoke.yaml --device cpu --ema-device cpu --updates 1 --skip-generation --output <独立临时目录>`，`status=completed`，版本 4.1.384。原 sample_004（64 有效点、1 板）及 sample_005（3 有效点、2 板），2 次真实 draw、2 次 micro-batch、2 次 backward、1 次 AdamW/Weight EMA update。`loss=0.4004482925`、`loss_plate=0.2877392992`、`loss_eos=1.1270900369`、`grad_norm=0.2804075181`，与 EC-383 一致。未重复 R32 的 100 次人工单样本训练；本次生成跳过，不新增学习或自主 EOS 结论。
+
+**边界：** 无 CUDA、tensorboard、plyfile；完整历史套件未运行。实际目标 Windows 上大型/乱序真实参考 JSON 的读取、worker RSS 与吞吐、真实数据学习、自主 EOS、正式容量和部署继续并入已有统一验收。单段区间替代多段区间是本轮按精简计划作出的实现取舍；实际碎片 ID 资源需在代表性供数时确认，不新增单独工程审计轮。训练临时产物与权重不打包。
+
+**下一轮：** R35 / EC-385 / v4.1.385，按计划精简空间采样的稳定顺序与代表点，保持稳定 tie、真实源索引与无额外坐标范围限制。
 
 ## R33 实际施工结果
 
@@ -426,6 +443,7 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0，CUDA �
 
 | 版本 / EC | 实际结果 | 尚未证明的内容 |
 |---|---|---|
+| v4.1.384 / EC-384 | 共享严格 JSON、连续区间加精确集合、训练 FP32/评价 FP64 分块；45 项相关 CPU 测试和实际 smoke update 完成 | 真实大型/乱序参考供数、Windows/CUDA、正式容量及真实学习 |
 | v4.1.383 / EC-383 | 原生流式 TXT 读取、严格三列与分块 FP32 有限性检查；10 项相关 CPU 测试通过，实际 smoke update 完成 | 真实大扫描供数、Windows/CUDA、正式容量及真实学习 |
 | v4.1.382 / EC-382 | 训练热路径收尾；独立 S=1 人工样本 100 次真实 AdamW/EMA 更新，第 40–100 次观察正常非空自主 EOS，C/Q/F=1/1/1 | 真实工业数据泛化、变长自主 EOS、目标环境和默认容量 |
 | v4.1.381 / EC-381 | 阶段配置、单次初始化与共享 run 生命周期；22 项 CPU 相关测试、真实多阶段和 smoke update 完成 | 目标 CUDA/BF16、跨设备 EMA、正式容量、真实学习、自主 EOS、event/PLY、部署 |
@@ -467,7 +485,7 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0，CUDA �
 
 ## 环境与真实训练状态
 
-R01–R10、R12–R33 的实际 CPU 施工环境为 Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，不具备目标 CUDA 验证条件。R11 当轮环境缺少 PyTorch，未执行其全部指定距离验证；R12–R33 已在有 PyTorch 的环境执行各自相关测试和实际 CPU smoke，R11 剩余待验按 `DEFERRED_VALIDATION.md` 合并处理。
+R01–R10、R12–R34 的实际 CPU 施工环境为 Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，不具备目标 CUDA 验证条件。R11 当轮环境缺少 PyTorch，未执行其全部指定距离验证；R12–R34 已在有 PyTorch 的环境执行各自相关测试和实际 CPU smoke，R11 剩余待验按 `DEFERRED_VALIDATION.md` 合并处理。
 
 目标环境为 Windows 11 / Python 3.11 / PyTorch 2.10.0 官方 cu128 / RTX 50 系列单卡，尚需在实际设备确认安装、CUDA、BF16 和运行兼容性。
 
@@ -488,8 +506,8 @@ R01–R10、R12–R33 的实际 CPU 施工环境为 Linux / Python 3.13.5 / PyTo
 - 已将活动状态、近期报告和待验事项压缩为当前有效信息。
 - 旧审计清单、重复施工检查报告、旧方案及样例校验脚本退出活动目录；Git 历史仍可追溯。
 - 尚有关联的历史测试源码继续保留至后续迁移轮；R08 与 R09 分别将已退役的池化、消息归约极端精确舍入/高阶 AD 专项替换为普通公式与真实调用方测试。
-- `VERSION` 与 `rgformer.__version__` 已同步更新为 `4.1.383`；本轮真实诊断已报告该版本。
+- `VERSION` 与 `rgformer.__version__` 已同步更新为 `4.1.384`；本轮真实诊断已报告该版本。
 
-## 下一步：R34 / EC-384
+## 下一步：R35 / EC-385
 
-R34 / EC-384 / v4.1.384，JSON 几何读取精简。按唯一施工计划采用标准 JSON 解码及一次必要 schema / 数组验证，保留参考非空、预测可空、唯一字段/patch_id、元数据、旋转列轴和正尺寸，以及训练 FP32 与评价原始 float64 的区别。不改变正式几何、训练或评价数学，不提前执行 R35。
+R35 / EC-385 / v4.1.385，空间采样：稳定顺序与代表点。按唯一施工计划与 DESIGN §2.3 实现 floor 网格、稳定三轴键及 XYZ 顺序、每格最近中心真实点与规定的距离并列顺序；保留真实源索引、负坐标/重合点/边界和实际大输入资源能力，不增加坐标范围筛选。本轮止于 R34，不提前执行 R35。
