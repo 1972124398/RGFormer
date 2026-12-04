@@ -1188,6 +1188,193 @@ class TestSurfaceMetrics(unittest.TestCase):
         self.assertEqual(coverage, .5)
         self.assertEqual(math.ldexp(*distance_parts), tiny/8)
 
+    def test_surface_dense_default_workspaces_preserve_reached_minimum(self):
+        from rgformer import metrics
+        rng = np.random.Generator(np.random.PCG64(343))
+        n = 128
+        points = rng.uniform(-.9, .9, (1024, 3))
+        points[:, 2] = 0.
+        centers = rng.uniform(-.2, .2, (n, 3))
+        frames = np.array([rotation(.12+j*.003, -.2+j*.002) for j in range(n)])
+        c, r, ct, rt = metrics._local_transform(
+            np.zeros(3), rotation(.37, -.64), centers, frames, with_tails=True)
+        h = np.ones((n, 2))
+        self.assertTrue(np.any(rt != 0.))
+        upper = np.full(len(points), .8)
+        original = metrics._surface_distances
+        calls = []
+        def observe(p, center, *args):
+            calls.append((len(p), len(center)))
+            return original(p, center, *args)
+
+        # Real default-size banks: all targets remain possible improvers.
+        # The second bank also contains an interval-uncertain but finite
+        # exact rectangle; do not discard it merely because it is far away.
+        for mixed in (False, True):
+            cc, rr, cct, rrt = c.copy(), r.copy(), ct.copy(), rt.copy()
+            if mixed:
+                cc[-1] = [np.finfo(np.float64).max, 0., 0.]
+                rr[-1] = np.eye(3)
+                cct[-1] = 0.
+                rrt[-1] = 0.
+            bank = cc, rr, h, cct, rrt
+            lower = metrics._surface_tile_lower(points, *bank)
+            self.assertEqual(bool(np.isneginf(lower).any()), mixed)
+            self.assertTrue((lower <= upper.max()).all())
+            expected = np.minimum(upper, original(points, *bank).min(axis=1))
+            self.assertTrue((expected < upper).all())
+            calls.clear()
+            with patch.object(metrics, "_surface_distances", new=observe):
+                actual = metrics._surface_block_minimum(
+                    points, upper.copy(), cc, rr, h, None, cct, rrt)
+            np.testing.assert_array_equal(actual.view(np.uint64),
+                                          expected.view(np.uint64))
+            self.assertEqual(calls, [(512, n), (512, n)])
+            self.assertEqual(sum(a*b for a,b in calls), len(points)*n)
+
+    def test_surface_dense_two_axis_slabs_keep_late_failures_and_cancel(self):
+        from rgformer import metrics
+        rng = np.random.Generator(np.random.PCG64(343))
+        points = rng.uniform(-.4, .4, (73, 3))
+        points[:, 2] = 0.
+        n = 23
+        c = rng.uniform(-.5, .5, (n, 3))
+        r = np.repeat(np.eye(3)[None], n, axis=0)
+        h = np.full((n, 2), .12)
+        c[0] = 0.
+        h[0] = .5
+        ct, rt = np.zeros_like(c), np.zeros_like(r)
+        ct[1, 0] = 2.**-58
+        rt[2, 0, 0] = -2.**-58
+        points[0] = [.12, 0., 0.]
+        original = metrics._surface_distances
+        calls = []
+        def observe(p, center, *args):
+            calls.append((len(p), len(center)))
+            return original(p, center, *args)
+        budget = 97
+        with (patch.object(metrics, "_SURFACE_DENSE_MAX_PAIRS", budget),
+              patch.object(metrics, "_surface_distances", new=observe)):
+            # Both the ordinary optional-tail interface and the five-word
+            # path traverse the same pairs, including already zero minima.
+            for ctail, rtail in ((None, None), (ct, rt)):
+                calls.clear()
+                current = np.full(len(points), .5)
+                expected = np.minimum(current, original(
+                    points, c, r, h, ctail, rtail).min(axis=1))
+                actual = metrics._surface_block_minimum(
+                    points, current, c, r, h, None, ctail, rtail)
+                np.testing.assert_array_equal(actual.view(np.uint64),
+                                              expected.view(np.uint64))
+                self.assertTrue((actual == 0.).all())
+                self.assertLessEqual(max(a*b for a,b in calls), budget)
+                self.assertEqual(sum(a*b for a,b in calls), len(points)*n)
+                self.assertTrue(all(a < len(points) and b < n for a,b in calls))
+                self.assertGreater(len(set(calls)), 1)
+
+            calls.clear()
+            current = np.full(len(points), .5)
+            with self.assertRaisesRegex(KeyboardInterrupt, "geometry evaluation cancelled"):
+                metrics._surface_block_minimum(
+                    points, current, c, r, h, lambda: len(calls) >= 2, ct, rt)
+            self.assertEqual(len(calls), 2)
+            np.testing.assert_array_equal(current, .5)
+
+            # A far reached target can fail even after an earlier exact
+            # zero. Do not publish an incomplete dense minimum.
+            c[-1] = [1.275e308, 1.275e308, 0.]
+            calls.clear()
+            with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+                with self.assertRaisesRegex(GeometryEvaluationError, "finite rectangle distance"):
+                    metrics._surface_block_minimum(
+                        points, current, c, r, h, None, ct, rt)
+            self.assertGreater(len(calls), 1)
+            np.testing.assert_array_equal(current, .5)
+
+            # A real coordinate overflow in the last point slab, rather
+            # than a norm overflow in the first slab.
+            c[-1] = [1.3e308, 0., 0.]
+            points[:, 0] = 0.
+            points[-1, 0] = 8.e307
+            h[0, 0] = 1.e308
+            calls.clear()
+            with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+                with self.assertRaisesRegex(GeometryEvaluationError, "local coordinates"):
+                    metrics._surface_block_minimum(
+                        points, current, c, r, h, None, ct, rt)
+            self.assertGreater(len(calls), 1)
+            np.testing.assert_array_equal(current, .5)
+            self.assertLessEqual(max(a*b for a,b in calls), budget)
+
+    def test_surface_dense_slabs_preserve_single_seed_and_compensated_contacts(self):
+        from rgformer import metrics
+        points = np.zeros((35, 3))
+        points[:, 0] = np.resize([1., -1., 0.], len(points))
+        c = np.array([[0., 0., 0.], [0., 0., 2.**-57]])
+        r = np.repeat(np.eye(3)[None], 2, axis=0)
+        h = np.ones((2, 2))
+        ct = np.zeros_like(c)
+        ct[0, 0] = 2.**-58
+        rt = np.zeros_like(r)
+        rt[0, 0, 0] = 2.**-59
+        bank = c, r, h, ct, rt
+        original = metrics._surface_distances
+        expected = original(points, *bank).min(axis=1)
+        self.assertGreater(expected[0], 0.)
+        self.assertEqual(expected[1], 0.)
+        calls = []
+        def observe(p, center, *args):
+            calls.append((len(p), len(center)))
+            return original(p, center, *args)
+        with (patch.object(metrics, "_SURFACE_DENSE_MAX_PAIRS", 13),
+              patch.object(metrics, "_surface_distances", new=observe)):
+            actual = metrics._surface_block_minimum(
+                points, np.full(len(points), np.inf), c, r, h, None, ct, rt)
+            np.testing.assert_array_equal(actual.view(np.uint64),
+                                          expected.view(np.uint64))
+            self.assertLessEqual(max(a*b for a,b in calls), 13)
+            self.assertEqual(sum(a*b for a,b in calls), len(points)*2)
+
+            # Real single-target _SurfaceDistance seed (no other blocks).
+            source = metrics._PlateSet.read(geometry(board()))
+            target = metrics._PlateSet.read(geometry(
+                board((.1, -.2, .3), (2., 2., .25), rotation(.2, -.3))))
+            search = metrics._SurfaceDistance(source, 0, target, 128, None)
+            c0,r0,h0,ct0,rt0 = search._get_block(0)
+            expected_seed = original(points, c0,r0,h0,ct0,rt0)[:, 0]
+            calls.clear()
+            actual_seed = search.nearest(points)
+            np.testing.assert_array_equal(actual_seed.view(np.uint64),
+                                          expected_seed.view(np.uint64))
+            self.assertEqual(calls, [(13, 1), (13, 1), (9, 1)])
+
+    def test_surface_dense_slabs_preserve_shared_rotated_integral(self):
+        from rgformer import metrics
+        a = board((.1, -.2, .05), (2., 1.4, .5), rotation(.25, -.15))
+        b = board((.9, .1, .1), (1.3, .9, .4), rotation(-.2, .35))
+        c = board((.1, -.2, .05), (.7, .4, .2), a[2])
+        d = board((2.4, .1, .3), (.8, 1., .6), rotation(.3, .1))
+        pred, ref = [a, a, b, d], [c, b, d, d]
+        cfg = rules(volume_iou=False, surface_grid_size=9)
+        chunks = GeometryChunks(81, 8, 5)
+        baseline = evaluate_geometry(geometry(*pred), geometry(*ref), cfg,
+                                     chunks=chunks)
+        calls = []
+        original = metrics._surface_distances
+        def observe(p, center, *args):
+            calls.append((len(p), len(center)))
+            return original(p, center, *args)
+        with (patch.object(metrics, "_SURFACE_DENSE_MAX_PAIRS", 37),
+              patch.object(metrics, "_surface_distances", new=observe)):
+            actual = evaluate_geometry(geometry(*pred), geometry(*ref), cfg,
+                                       chunks=chunks)
+        self.assertEqual(actual, baseline)
+        reference = scalar_reference(pred, ref, cfg)
+        for key, value in reference.items():
+            self.assertAlmostEqual(actual[key], value, places=13, msg=key)
+        self.assertGreater(len(calls), 1)
+        self.assertLessEqual(max(a*b for a,b in calls), 37)
+
     def test_surface_bounds_preserve_unpruned_point_minimum(self):
         from rgformer import metrics
         # Compare every point and every target bound to the actual original

@@ -1,4 +1,25 @@
-# RGFormer 施工证据 · v4.1.342 / EC-342
+# RGFormer 施工证据 · v4.1.343 / EC-343
+
+## EC-343 · 主中面精确最近距离双轴有界工作区
+
+当前基线：v4.1.343 / EC-343；输入 v4.1.342 / `a31f8d35d0a27afcf110a56b3d7ef4a23104b48d`（ZIP SHA256 `5a05be2e7bcb1e6ee035e8e71458285694d27b854efd3485e3de330f1e200c1f`）；下一次有效生产修复为 EC-344。
+
+**生产实现及依据：** DESIGN §1.1、§7.1–7.3 与施工方案阶段 B。`rgformer/metrics.py::_surface_dense_minimum` 统一约束主中面初始种子、普通/混合不确定 dense、空间树叶组及认证上界分层的已到达精确距离工作区；单次原窄相位最多65536点板对。按连续点段与目标段归约原精确距离，已到达银行内即使出现零距离仍完整遍历，不掩盖后续坐标/范数异常。原候选准入、补偿字、距离公式、积分和评分不变。 未超预算仍用原向量化距离核；超过预算按实际点段长度选取连续目标段、逐片求最小值并释放距离数组，保存可选中心与相对旋转低字及原序，片前后检查取消。局部独立最小值归约完成后才回写该 dense 组的调用方。网络结构、训练损失、生成、正式配置、数据契约、材料 IoU、参考直径及 best 规则均保持。
+
+**实测证据：** PCG64(343) 固定1024个源中面点与128个真实混合旋转目标，全部候选均为可能改进者；另构造一个最大有限中心的混合范围银行，其区间证书不确定但实际窄相位有限。两种真实 `_surface_block_minimum` 算例原单次131072对，新版均为两次512×128；总对数保持131072，全部1024个最短距离与未分片原窄相位逐位一致。缩小预算至97对验证双轴分片、短尾段、None可选尾项/五组数组、已到达银行全零距离仍完整遍历、后续真实范数溢出及末点坐标溢出、取消、不发布未完成dense结果；13对预算验证补偿接触及真实单目标种子分片；37对预算验证真实双向混合旋转、重复/嵌套板的共享完整积分与独立标量公式。首次四项专项中三项通过，一项夹具用单位源旋转未形成所要求的非零相对旋转低字；改为真实非共享旋转后相关回归四项全部通过，原精度和计数断言不变。宿主非项目 spreadsheet runtime warmup 告警不影响实际 unittest 退出。上述为精确核规模对照，不是端到端性能结论。
+
+**实测与验证状态：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5；`python -m unittest -v tests.geometry_metrics tests.fixed_evaluation` 共142项，141通过、1项目标CUDA BF16条件跳过、0失败/错误（24.431s，退出0）。四项新增专项全部通过。
+
+**剩余边界：** 65536点板对为自主选定的内部单次精确核预算，与EC-342材料 dense 预算独立，不是板数、样本数、几何容差或近似。只约束已到达窄相位的点板维度，不保证整个评价峰值RSS，变换银行、区间和排序工作区仍由原策略控制。分片不会减少该已到达银行的总精确对数，可能增加调用和取消检查；未实测端到端耗时或RSS，不承诺加速。原整板/点树/上界分层准入及已知数值边界保持，不宣称消除全部极端数值问题。目标 Windows/Python3.11/PyTorch2.10.0 cu128、CUDA BF16、真实长模型/数据库、完整test_core、TensorBoard/第三方PLY、实际资源与P5仍按 DEFERRED_VALIDATION.md 集中待验；EC-01至EC-342全部有效待验保留。
+
+### 专项入口
+
+- `tests.geometry_metrics.TestSurfaceMetrics.test_surface_dense_default_workspaces_preserve_reached_minimum`
+- `tests.geometry_metrics.TestSurfaceMetrics.test_surface_dense_two_axis_slabs_keep_late_failures_and_cancel`
+- `tests.geometry_metrics.TestSurfaceMetrics.test_surface_dense_slabs_preserve_single_seed_and_compensated_contacts`
+- `tests.geometry_metrics.TestSurfaceMetrics.test_surface_dense_slabs_preserve_shared_rotated_integral`
+- `python -m unittest -v tests.geometry_metrics tests.fixed_evaluation`
+- `python -m unittest -v test_core`（统一待验）
 
 ## EC-342：材料 IoU 普通精确成员查询的双轴有界工作区
 

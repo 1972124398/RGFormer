@@ -1104,6 +1104,9 @@ _SURFACE_TREE_MIN_LEAVES = 4
 _SURFACE_UPPER_MIN_PAIRS = 1024
 _SURFACE_UPPER_MIN_SAVED = 256
 _SURFACE_UPPER_MAX_BANDS = 4
+# Bound each reached exact distance workspace independently of the caller's
+# point/plate chunks. This does not limit the midpoint grid or target set.
+_SURFACE_DENSE_MAX_PAIRS = 65536
 
 
 def _surface_residual_lower(planar, normal):
@@ -1262,6 +1265,47 @@ def _surface_select_targets(bank, index):
     return tuple(None if a is None else a[index] for a in bank)
 
 
+def _surface_dense_minimum(points, bank, cancelled):
+    """Reduce every reached exact point/rectangle pair in bounded slabs.
+
+    The original narrow phase (including both stored compensation words)
+    determines each distance. Splitting is solely a workspace policy:
+    all pairs in the reached bank are evaluated, even after a zero
+    distance, since an uncertain later rectangle may still fail. Return
+    an independent point-wise minimum; callers do not publish a partial
+    dense result if a subsequent slab raises.
+    """
+    n_points, n_targets = len(points), len(bank[2])
+    budget = _SURFACE_DENSE_MAX_PAIRS
+    if n_points * n_targets <= budget:
+        return _surface_distances(points, *bank).min(axis=1)
+
+    # Retain the full target bank when it fits a useful point slab.
+    # Otherwise slice both axes, including the case of a target bank
+    # wider than the entire pair budget. A short final point slab can
+    # consume wider target slices without changing any pair identity.
+    width = min(n_targets, max(1, budget // min(n_points, _SURFACE_TILE_POINTS)))
+    slab_size = max(1, budget // width)
+    minimum = np.empty(n_points, dtype=np.float64)
+    for first in range(0, n_points, slab_size):
+        stop = min(first + slab_size, n_points)
+        query = points[first:stop]
+        current = minimum[first:stop]
+        current.fill(np.inf)
+        step = max(1, budget // len(query))
+        for begin in range(0, n_targets, step):
+            _check_cancelled(cancelled)
+            end = min(begin + step, n_targets)
+            distances = _surface_distances(
+                query, *_surface_select_targets(bank, slice(begin, end)))
+            np.minimum(current, distances.min(axis=1), out=current)
+            del distances
+            _check_cancelled(cancelled)
+            # No zero-minimum short circuit inside an already reached
+            # exact bank: preserve its coordinate and norm error contract.
+    return minimum
+
+
 def _surface_point_tiles(local, cancelled, bank=None, nearest=None):
     """Yield compact planar leaves and their inherited target banks.
 
@@ -1405,7 +1449,7 @@ def _surface_certified_minimum(points, current, bank, lower, cancelled):
     """
     pivots = _surface_upper_plan(current, lower, cancelled)
     if not pivots:
-        return np.minimum(current, _surface_distances(points, *bank).min(axis=1),
+        return np.minimum(current, _surface_dense_minimum(points, bank, cancelled),
                           out=current)
 
     # Classify against the unchanged minima, including equality in the
@@ -1421,8 +1465,8 @@ def _surface_certified_minimum(points, current, bank, lower, cancelled):
                 continue
             if not keep.all():
                 candidates = _surface_select_targets(bank, keep)
-        distances = _surface_distances(points[point_mask], *candidates)
-        current[point_mask] = np.minimum(current[point_mask], distances.min(axis=1))
+        distances = _surface_dense_minimum(points[point_mask], candidates, cancelled)
+        current[point_mask] = np.minimum(current[point_mask], distances)
         del distances, candidates
     return current
 
@@ -1448,7 +1492,7 @@ def _surface_block_minimum(local, nearest, center_local, relative, half, cancell
     pairs = len(local) * len(half)
     if (pairs < _SURFACE_DENSE_MIN_PAIRS or len(local) <= 1
             or np.any(local[:, 2] != 0.)):
-        return np.minimum(nearest, _surface_distances(local, *bank).min(axis=1),
+        return np.minimum(nearest, _surface_dense_minimum(local, bank, cancelled),
                           out=nearest)
     with np.errstate(over="ignore", invalid="ignore", under="ignore"):
         span = local[:, :2].max(axis=0) - local[:, :2].min(axis=0)
@@ -1480,7 +1524,7 @@ def _surface_block_minimum(local, nearest, center_local, relative, half, cancell
                 if np.isfinite(lower).all():
                     return _surface_certified_minimum(
                         local, nearest, bank, lower, cancelled)
-        return np.minimum(nearest, _surface_distances(local, *bank).min(axis=1),
+        return np.minimum(nearest, _surface_dense_minimum(local, bank, cancelled),
                           out=nearest)
 
     result = nearest
@@ -1492,8 +1536,8 @@ def _surface_block_minimum(local, nearest, center_local, relative, half, cancell
         if lower is None:
             # Uncertain arithmetic must not change the error contract.
             # Ancestors removed only certified finite non-improvers.
-            result[ids] = np.minimum(current, _surface_distances(
-                points, *candidates).min(axis=1))
+            result[ids] = np.minimum(current, _surface_dense_minimum(
+                points, candidates, cancelled))
             continue
         keep = lower <= current.max()
         if not keep.any():
@@ -1505,13 +1549,13 @@ def _surface_block_minimum(local, nearest, center_local, relative, half, cancell
             # points: their reached uncertain distances may still fail.
             if not keep.all():
                 candidates = _surface_select_targets(candidates, keep)
-            result[ids] = np.minimum(current, _surface_distances(
-                points, *candidates).min(axis=1))
+            result[ids] = np.minimum(current, _surface_dense_minimum(
+                points, candidates, cancelled))
             continue
         seed = int(np.argmin(lower))
         sl = slice(seed, seed+1)
-        np.minimum(current, _surface_distances(
-            points, *_surface_select_targets(candidates, sl))[:, 0], out=current)
+        np.minimum(current, _surface_dense_minimum(
+            points, _surface_select_targets(candidates, sl), cancelled), out=current)
         _check_cancelled(cancelled)
         active = current > 0.
         if active.any():
@@ -1631,7 +1675,7 @@ class _SurfaceDistance:
         else:
             sl = slice(j, j + 1)
             seed_data = tuple(a[sl] for a in self._get_block(block_index))
-        nearest = _surface_distances(local, *seed_data)[:, 0]
+        nearest = _surface_dense_minimum(local, seed_data, self.cancelled)
         # In the common single-target case the seed is the entire set.
         if len(self._bounds) == 1:
             _check_cancelled(self.cancelled)
