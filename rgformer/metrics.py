@@ -1319,50 +1319,62 @@ def _surface_certified_minimum(points, current, bank, lower, cancelled):
 
     Each supplied target lower bound applies to *every* supplied point.
     The existing group maximum can be dominated by a distant point even
-    when most points already have a close rectangle. Partition the points
-    at the midpoint of the range of their actual minima, and reject a
-    target for the low band only if its bound strictly exceeds that band's
-    maximum. The high band reads the unchanged candidate bank.
+    when most points already have a close rectangle. Among the distinct
+    stored point minima, choose the two-band split that saves the most
+    exact point/target pairs. A target is rejected for the low band only
+    when its bound strictly exceeds that band's maximum.
 
-    Use a single split only when the reduction in exact pairs is sizable;
-    preserve the dense vectorized kernel otherwise. No distance estimates,
-    new seed, or per-point/target mask matrix are needed. The caller has
-    certified every row and retained only possible improvers for the
-    whole group. Uncertified ranges must use their original exact fallback.
+    The sorted scalar copies are used only to count pairs: a split after
+    k points at upper u saves k * count(lower > u). Equal point minima
+    cannot be split, and equal target bounds remain possible improvers.
+    Neither physical bank nor query order is sorted. No pair mask matrix,
+    approximate distance, new seed or additional band is needed. Keep
+    the dense vectorized kernel when no split saves enough work. The
+    caller has certified every row; uncertified ranges retain their
+    original exact fallback.
     """
     pairs = len(points) * len(lower)
     if pairs >= _SURFACE_UPPER_MIN_PAIRS and len(points) > 1:
         low_upper, high_upper = float(current.min()), float(current.max())
-        if math.isfinite(high_upper) and low_upper < high_upper:
-            # Nonnegative finite distances: this avoids overflowing a
-            # sum of two large finite upper bounds.
-            pivot = low_upper + (high_upper - low_upper) * .5
-            low_points = current <= pivot
-            n_low = int(np.count_nonzero(low_points))
-            if 0 < n_low < len(points):
-                low_keep = lower <= current[low_points].max()
-                saved = n_low * (len(lower) - int(np.count_nonzero(low_keep)))
-                if (saved >= _SURFACE_UPPER_MIN_SAVED
-                        and saved * 4 >= pairs):
-                    _check_cancelled(cancelled)
-                    if low_keep.any():
-                        low_bank = _surface_select_targets(bank, low_keep)
-                        distances = _surface_distances(points[low_points], *low_bank)
-                        current[low_points] = np.minimum(
-                            current[low_points], distances.min(axis=1))
-                        del low_bank, distances
-                    # Keep the high group's original point and target
-                    # order. Release the first exact workspace before
-                    # starting the second, and permit cancellation.
-                    _check_cancelled(cancelled)
-                    high_points = ~low_points
-                    distances = _surface_distances(points[high_points], *bank)
-                    current[high_points] = np.minimum(
-                        current[high_points], distances.min(axis=1))
-                    return current
+        if (math.isfinite(low_upper) and math.isfinite(high_upper)
+                and low_upper < high_upper and lower.max() > low_upper):
+            _check_cancelled(cancelled)
+            # Only distinct minima with a nonempty high band are valid
+            # boundaries. searchsorted(..., right) counts all bounds <= u,
+            # including exact equality. Scalar workspace is O(P + B).
+            ordered = np.sort(current)
+            ends = np.flatnonzero(ordered[:-1] < ordered[1:])
+            thresholds = ordered[ends]
+            retained = np.searchsorted(np.sort(lower), thresholds, side="right")
+            savings = (ends.astype(np.int64) + 1) * (len(lower) - retained)
+            # np.argmax selects the first (smallest upper) in an exact tie.
+            best = int(np.argmax(savings))
+            saved = int(savings[best])
+            pivot = thresholds[best]
+            del ordered, ends, thresholds, retained, savings
+            _check_cancelled(cancelled)
+            if (saved >= _SURFACE_UPPER_MIN_SAVED
+                    and saved * 4 >= pairs):
+                # Form masks only for the chosen boundary; use the original
+                # row order and aligned compensation words for exact work.
+                low_points = current <= pivot
+                low_keep = lower <= pivot
+                if low_keep.any():
+                    low_bank = _surface_select_targets(bank, low_keep)
+                    distances = _surface_distances(points[low_points], *low_bank)
+                    current[low_points] = np.minimum(
+                        current[low_points], distances.min(axis=1))
+                    del low_bank, distances
+                # Release the first exact workspace before the second,
+                # and permit cancellation even if the low bank was empty.
+                _check_cancelled(cancelled)
+                high_points = ~low_points
+                distances = _surface_distances(points[high_points], *bank)
+                current[high_points] = np.minimum(
+                    current[high_points], distances.min(axis=1))
+                return current
     return np.minimum(current, _surface_distances(points, *bank).min(axis=1),
                       out=current)
-
 
 def _surface_block_minimum(local, nearest, center_local, relative, half, cancelled,
                            center_tail=None, relative_tail=None):

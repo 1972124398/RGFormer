@@ -2187,7 +2187,7 @@ class TestSurfaceMetrics(unittest.TestCase):
             old = measured()
         actual = measured()
         self.assertEqual(old, [(256, 1), (256, 127)])
-        self.assertEqual(actual, [(256, 1), (192, 1), (64, 127)])
+        self.assertEqual(actual, [(256, 1), (208, 2), (48, 127)])
         self.assertLess(sum(p*b for p, b in actual), sum(p*b for p, b in old))
 
         # Exercise the actual shared scorer, including a non-full outer
@@ -2299,6 +2299,99 @@ class TestSurfaceMetrics(unittest.TestCase):
                 metrics._surface_certified_minimum(
                     points, upper.copy(), bank, lower, lambda: bool(calls))
         self.assertEqual(len(calls), 1)
+
+
+    def test_surface_upper_split_uses_rank_counts_not_range_midpoint(self):
+        from rgformer import metrics
+
+        # The actual seed covers half the source. Its rightmost queries
+        # dominate the range midpoint, which is above every candidate
+        # lower bound. The rank-optimal split still rejects most pairs.
+        source = metrics._PlateSet.read(geometry(board(sizes=(16., 16., .02))))
+        specs = [board((-4., 0., .125), (8., 16., .02)),
+                 board((0., 0., .25), (16., 16., .02))]
+        specs.extend(board((0., 0., 1. + j/512.), (16., 16., .02))
+                     for j in range(126))
+        target = metrics._PlateSet.read(geometry(*specs))
+        axis = np.arange(16, dtype=np.float64) + .5 - 8.
+        points = np.array([(x, y, 0.) for x in axis for y in axis])
+        # Interleave the groups to test original query order independently
+        # of the scalar sorting. The actual search still uses the same seed.
+        points = points[np.random.default_rng(334).permutation(len(points))]
+        search = metrics._SurfaceDistance(source, 0, target, 128, None)
+        self.assertEqual(search.seed, (0, 0))
+        c, r, h, _, ct, rt = search.blocks[0]
+        bank = c, r, h, ct, rt
+        kernel = metrics._surface_distances
+        upper = kernel(points, *metrics._surface_select_targets(bank, slice(0, 1)))[:, 0]
+        other = metrics._surface_select_targets(bank, slice(1, None))
+        lower = metrics._surface_tile_lower(points, *other)
+        midpoint = upper.min() + (upper.max() - upper.min()) * .5
+        self.assertGreater(midpoint, lower.max())
+        candidates = np.unique(upper)[:-1]
+        savings = [np.count_nonzero(upper <= u) * np.count_nonzero(lower > u)
+                   for u in candidates]
+        pivot = candidates[int(np.argmax(savings))]
+        self.assertEqual(max(savings), 18144)
+        calls = []
+
+        def observe(p, *b):
+            calls.append((p.copy(), b[0].copy()))
+            return kernel(p, *b)
+
+        expected = kernel(points, *bank).min(axis=1)
+        with patch.object(metrics, "_surface_distances", new=observe):
+            actual = search.nearest(points)
+        np.testing.assert_array_equal(actual.view(np.uint64), expected.view(np.uint64))
+        self.assertEqual([(len(p), len(b)) for p, b in calls],
+                         [(256, 1), (144, 1), (112, 127)])
+        np.testing.assert_array_equal(calls[1][0], points[upper <= pivot])
+        np.testing.assert_array_equal(calls[1][1], other[0][lower <= pivot])
+        np.testing.assert_array_equal(calls[2][0], points[upper > pivot])
+        np.testing.assert_array_equal(calls[2][1], other[0])
+
+    def test_surface_upper_split_empty_low_bank_and_unselective_fallback(self):
+        from rgformer import metrics
+
+        # All low points are already strictly closer to the real visited
+        # seed than to any remaining rectangle. A dense high band suffices.
+        points = np.zeros((64, 3))
+        points[1::2, 0] = 8.
+        c = np.zeros((64, 3))
+        c[:, 2] = np.linspace(1., 2., 64)
+        r = np.broadcast_to(np.eye(3), (64, 3, 3)).copy()
+        h = np.full((64, 2), 16.)
+        bank = c, r, h, None, None
+        lower = metrics._surface_tile_lower(points, *bank)
+        kernel = metrics._surface_distances
+        upper = kernel(points, np.array([[0., 0., .125]]), np.eye(3)[None],
+                       np.array([[.5, .5]]))[:, 0]
+        exact = np.minimum(upper, kernel(points, *bank).min(axis=1))
+        calls = []
+
+        def observe(p, *b):
+            calls.append(p.copy())
+            return kernel(p, *b)
+
+        with patch.object(metrics, "_surface_distances", new=observe):
+            result = metrics._surface_certified_minimum(
+                points, upper.copy(), bank, lower, None)
+        self.assertEqual(len(calls), 1)
+        np.testing.assert_array_equal(calls[0], points[1::2])
+        np.testing.assert_array_equal(result.view(np.uint64), exact.view(np.uint64))
+
+        # All candidates may improve even the low group: no split. The
+        # known bounds again come from a real previously visited plane.
+        upper = kernel(points, np.array([[0., 0., 3.]]), np.eye(3)[None],
+                       np.array([[.5, .5]]))[:, 0]
+        exact = np.minimum(upper, kernel(points, *bank).min(axis=1))
+        calls.clear()
+        with patch.object(metrics, "_surface_distances", new=observe):
+            result = metrics._surface_certified_minimum(
+                points, upper.copy(), bank, lower, None)
+        self.assertEqual(len(calls), 1)
+        np.testing.assert_array_equal(calls[0], points)
+        np.testing.assert_array_equal(result.view(np.uint64), exact.view(np.uint64))
 
 
     def test_surface_streamed_large_target_bank_and_release(self):

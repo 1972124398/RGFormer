@@ -1,3 +1,31 @@
+# RGFormer 施工证据 · v4.1.334 / EC-334
+
+## EC-334：主中面最近距离的秩计数最优双上界分层
+
+当前基线：v4.1.334 / EC-334；输入 v4.1.333 / `ed62ed70caf5e845ba525940cd5c3c34824e418c`（ZIP SHA256 `710443eef247e2dcbd032108fe5c35fafcb4b5365a4ba9e6df31aee13c46dd92`）；下一次有效生产修复为 EC-335。
+
+**本轮生产优化：主中面最近距离的秩计数最优双上界分层。** 依据 DESIGN §7.1–7.3，EC-333 仅按已知逐点上界的范围中点二分，少数较远点可把中点抬至所有目标下界之上，导致实际可省的大量精确点板对仍被计算。EC-334 在 `_surface_certified_minimum` 的原全认证路径内按实际存储的有限上界和认证下界排序标量副本；遍历每个不同上界的最后一个位置，以 `k × count(lower > u)` 选择节省精确点板对最多的一次双组划分。`searchsorted(side='right')` 保留相等目标；上界相等的点不拆分，节省量并列时选最小上界，仍沿用原1024对、至少256对且四分之一的工作准入。仅对最终分界构造原序点/目标掩码，空低组候选不执行精确核；高组保留原银行，补偿字对齐并在排序前后和组间检查取消。原全认证 dense/叶组入口、混合或全不确定回退、精确距离、积分网格、材料 IoU、C/Q/F、双向距离、容差、best、网络、训练、配置、数据契约均不变。
+
+**实测与验证状态：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5。新增2项专项和原3项分层专项共5项全部通过（0.233s）；全新进程 `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation` 共116项，115通过、1项 CUDA BF16 条件跳过、0失败/错误（13.236s，退出0）。上传 EC-333 与 EC-334 生产 `_SurfaceDistance.nearest` 使用相同16×16中点网格、128个目标（半面近板、0.25距离平行板、126个1.0至1.24414距离平行板）、目标块128，旧上界范围约0.125至7.50104，范围中点高于所有其余认证下界；旧精确核调用 `(256×1,256×127)`，新 `(256×1,144×1,112×127)`，精确点板对32768→14624（减少55.37109375%），256个距离与完整穷举核及旧版逐位一致，SHA256 `0ee3e7dcf093b05d1c387860b31eb164dd6043ecfa47ae0c6ac2ed2db4e234bb`。原 EC-333 合成算例进一步从8576对降至6768对（减少21.08208955%），距离 SHA256 保持 `573b0950f380782126f73f3e0bf8ea80b50fa6cce5578ae0e82ac1d4075f8107`；专项还覆盖随机交错点序、独立枚举分界核对、重复上界、相等下界、空低银行、不具选择性的原密集回退、真实混合旋转补偿、取消、奇数叶组和共享双向评价。合成计算对数不是实际端到端加速或学习收益，没有进行墙钟性能对比。非项目 spreadsheet runtime 启动预热告警未影响实际测试退出。
+
+**剩余边界：** 自主选择在已认证且原工作门槛准入的块中求最佳单次双组分界；最优仅指该块在固定认证下界、固定当前上界与高组完整候选下的精确点板对数，不是全局搜索最优、动态重分层或实际耗时最优。排序和秩统计增加 O(P+B) 标量工作区及排序开销；低选择性、原中点已最优或不满足节省门槛时可能无收益，最坏精确搜索复杂度不变。保留 EC-332 混合/全不确定范围回退及 EC-333 准入阈值，不新增容差、模型限制或几何近似，不宣称修复全部数值边界。目标 Windows/Python3.11/PyTorch2.10.0 cu128、CUDA BF16、真实长模型/数据库、实际几何评分耗时/RSS、完整 test_core、TensorBoard/第三方 PLY 与 P5 集中待验；保留 EC-01 至 EC-333 全部有效待验。
+
+### 生产实现及专项入口
+
+- `rgformer/metrics.py::_surface_certified_minimum`：对排序的有限上界取不同值的末端；按右侧查找计算每个有效切分的实际精确对节省量，取最大值；保持原工作准入及完整窄相位。
+- `tests/geometry_metrics.py`：新增真实生产入口反例和空低组/低选择性专项；更新原 EC-333 工作量预期至新实测值，保留逐位结果、取消、相等和混合补偿验证。
+- 自主选择本轮：仅解决已实测的范围中点漏剪与次优双组分界，不改变正式数学或增加工程性门禁。
+
+- `tests.geometry_metrics.TestSurfaceMetrics.test_surface_upper_split_uses_rank_counts_not_range_midpoint`
+- `tests.geometry_metrics.TestSurfaceMetrics.test_surface_upper_split_empty_low_bank_and_unselective_fallback`
+- `tests.geometry_metrics.TestSurfaceMetrics.test_surface_certified_upper_bands_reduce_dense_pairs`
+- `tests.geometry_metrics.TestSurfaceMetrics.test_surface_certified_upper_bands_reduce_leaf_pairs_and_keep_tails`
+- `tests.geometry_metrics.TestSurfaceMetrics.test_surface_certified_upper_bands_keep_equal_and_cancel`
+- `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`
+- `python -m unittest -v test_core`（统一待验）
+
+---
+
 # RGFormer 施工证据 · v4.1.333 / EC-333
 
 ## EC-333：主中面最近距离的已认证逐点上界分层剪枝

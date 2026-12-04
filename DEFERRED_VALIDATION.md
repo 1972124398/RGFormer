@@ -1,6 +1,6 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.333 / EC-333。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.334 / EC-334。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
@@ -3226,6 +3226,25 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu（CUDA 不可用），Geometry EMA �
 
 ### 专项入口
 
+- `tests.geometry_metrics.TestSurfaceMetrics.test_surface_certified_upper_bands_reduce_dense_pairs`
+- `tests.geometry_metrics.TestSurfaceMetrics.test_surface_certified_upper_bands_reduce_leaf_pairs_and_keep_tails`
+- `tests.geometry_metrics.TestSurfaceMetrics.test_surface_certified_upper_bands_keep_equal_and_cancel`
+- `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`
+- `python -m unittest -v test_core`（统一待验）
+
+## EC-334 · 主中面最近距离的秩计数最优双上界分层
+
+**实测与验证状态：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5。新增2项专项和原3项分层专项共5项全部通过（0.233s）；全新进程 `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation` 共116项，115通过、1项 CUDA BF16 条件跳过、0失败/错误（13.236s，退出0）。上传 EC-333 与 EC-334 生产 `_SurfaceDistance.nearest` 使用相同16×16中点网格、128个目标（半面近板、0.25距离平行板、126个1.0至1.24414距离平行板）、目标块128，旧上界范围约0.125至7.50104，范围中点高于所有其余认证下界；旧精确核调用 `(256×1,256×127)`，新 `(256×1,144×1,112×127)`，精确点板对32768→14624（减少55.37109375%），256个距离与完整穷举核及旧版逐位一致，SHA256 `0ee3e7dcf093b05d1c387860b31eb164dd6043ecfa47ae0c6ac2ed2db4e234bb`。原 EC-333 合成算例进一步从8576对降至6768对（减少21.08208955%），距离 SHA256 保持 `573b0950f380782126f73f3e0bf8ea80b50fa6cce5578ae0e82ac1d4075f8107`；专项还覆盖随机交错点序、独立枚举分界核对、重复上界、相等下界、空低银行、不具选择性的原密集回退、真实混合旋转补偿、取消、奇数叶组和共享双向评价。合成计算对数不是实际端到端加速或学习收益，没有进行墙钟性能对比。非项目 spreadsheet runtime 启动预热告警未影响实际测试退出。
+
+**剩余边界：** 自主选择在已认证且原工作门槛准入的块中求最佳单次双组分界；最优仅指该块在固定认证下界、固定当前上界与高组完整候选下的精确点板对数，不是全局搜索最优、动态重分层或实际耗时最优。排序和秩统计增加 O(P+B) 标量工作区及排序开销；低选择性、原中点已最优或不满足节省门槛时可能无收益，最坏精确搜索复杂度不变。保留 EC-332 混合/全不确定范围回退及 EC-333 准入阈值，不新增容差、模型限制或几何近似，不宣称修复全部数值边界。目标 Windows/Python3.11/PyTorch2.10.0 cu128、CUDA BF16、真实长模型/数据库、实际几何评分耗时/RSS、完整 test_core、TensorBoard/第三方 PLY 与 P5 集中待验；保留 EC-01 至 EC-333 全部有效待验。
+
+- 在目标 Windows/NumPy 与真实长模型上复验偏斜与重复上界、目标下界相等、空低组、低选择性、极端有限值、不同点/板分块、混合旋转补偿、奇数叶组、混合/全不确定及取消；比较原密集精确点距、C/Q/F、双向距离和正式/独立评价。
+- 记录实际分层触发率、排序开销、点板对、评价墙钟及峰值 RSS；真实数据、CUDA BF16、完整 test_core 及 P5 按原顺序统一验证。
+
+### 专项入口
+
+- `tests.geometry_metrics.TestSurfaceMetrics.test_surface_upper_split_uses_rank_counts_not_range_midpoint`
+- `tests.geometry_metrics.TestSurfaceMetrics.test_surface_upper_split_empty_low_bank_and_unselective_fallback`
 - `tests.geometry_metrics.TestSurfaceMetrics.test_surface_certified_upper_bands_reduce_dense_pairs`
 - `tests.geometry_metrics.TestSurfaceMetrics.test_surface_certified_upper_bands_reduce_leaf_pairs_and_keep_tails`
 - `tests.geometry_metrics.TestSurfaceMetrics.test_surface_certified_upper_bands_keep_equal_and_cancel`
