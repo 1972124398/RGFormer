@@ -4,11 +4,11 @@
 
 | 项目 | 状态 |
 |---|---|
-| 工程版本 | `4.1.415` |
-| 当前生产基线 | `EC-415` |
-| 本轮输入 Git commit | `311c0ba2d4af0fac3b0708695e8cdc2088b85e92` |
-| 最近完成 | `R65 / EC-415 / v4.1.415`（统一自主生成） |
-| 下一轮计划 | `R66 / EC-416 / v4.1.416` |
+| 工程版本 | `4.1.416` |
+| 当前生产基线 | `EC-416` |
+| 本轮输入 Git commit | `49a9d4bc85396e6c132fdcf2c0a749ebd8226546` |
+| 最近完成 | `R66 / EC-416 / v4.1.416`（独立推理和几何 JSON） |
+| 下一轮计划 | `R67 / EC-417 / v4.1.417` |
 | 唯一施工计划 | `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md` |
 | 正式技术规范 | `RGFormer_DESIGN_v4.1.1.md` |
 | 正式数据规范 | `RGFormer_DATA_SPEC_v1.1.1.md` |
@@ -53,6 +53,16 @@ R56 将独立双记忆编码与正式 RGFormer.encode 合并至同一 `encode_me
 
 R57 统一 CPU 评价四字段形状定义，保留原始 FP64 reference、生成 CPU FP32 snapshot 的逐 ADD 直接提升、独立最终数组及原合法性/取消边界。参考直径恢复为原生 FP64 相对中面四角、中心差与局部角点差相加、nested hypot 和真实最大值；厚度不参与尺度。移除层次 bounds、双路径角点排序/流式重建及直径专用 tiny norm 恢复；保留一次线性 offset bank、稳定空间排序、简单保守的分块上界筛选、实际端点块 lower bound 和不超过 65,536 对的直接搜索块，每行上界最多 256 块，角点准备每次最多 4096 板。真实非有限或非正直径仍拒绝，未改变表面/材料积分或评价分母。26 项直接 CPU 功能方法通过；700 块一般旋转板的独立全角点对照与 4099 块解析板件、固定评价和独立 JSON 调用完成。同环境三组合成参考的 EC-406/407 直径一致；实际工业超大参考的线性 bank RSS、flat broad-phase 与总评价时间待统一实测。
 
+
+## R66 / EC-416 · 独立推理和几何 JSON
+
+**生产变化：** R66 将独立推理收敛为单一结果目录作用域内的 checkpoint 加载、严格 TXT 读取、全量输入 PLY 私有准备、共享采样与自主生成、CPU 前缀导出及最后 run.json 发布。显式 timeout override 只转换一次；将运行异常分类和恢复失败的主终止合并到一个处理入口，保留采样/传输/运行设置/生成/恢复阶段、原已接受板件、耗时和 decode_steps，取消优先且恢复失败不可继续。模型与完整输入在不再需要时释放。独立 JSON 与联合 JSON/PLY 共用一个严格 UTF-8 有界批写出器，复用 schema-1 元数据与 patch 字段构造；CPU FP32 Plate 每块仅提升一次至 FP64，预分配 bank 不重复进行 mapping 形状和 dtype 检查，保留必要的有限值与正尺寸验证、全局连续 ADD 编号及空/失败输出。联合导出保持共享同一数值块、原 PLY 算法与逐文件独占发布，完整输入点云保留原顺序和重复点。CLI、schema、训练及生成数学、模型权重选择和配置契约不变；R67–R69 后续职责不提前施工。
+
+**实际功能证据：** Linux / Python 3.13.5 / CPU PyTorch；`python -m unittest -q tests.inference_exports tests.checkpoint_files.TestCheckpointFiles.test_real_update_publication_and_detached_model_roundtrip tests.full_workflow` 实际 31 项全部通过，0 失败、0 跳过（unittest 53.076 s，退出码 0）。直接覆盖严格 JSON 字节/顺序/全局 ADD 编号、空和失败前缀、有界联合数值块、完整原始 XYZ、独占结果发布、采样/恢复异常及 CLI 0/1/130。真实两次 optimizer update 的 last/raw、last/EMA、best/EMA 权重均移出原训练目录，删除原目录后只使用独立复制的中文名 TXT 走实际部署入口，真实编码/几何/ADD/导出，EOS 动作受控；禁止数据库、YAML 与 h0 初始化，读回 JSON 原几何完全一致。另一次真实短训练 updates=2、draws=4、固定 K=5，五个对象均 timeout，未产生 best；独立部署实际 timeout、保留 75 个已接受板件，JSON 评价 F=0.0。受控 EOS 的测试只证明部署行为，不证明自主学习。宿主 spreadsheet warmup 启动警告未影响结果。
+
+**边界与待验：** 目标 Windows/CUDA BF16、真实工业 last/best 迁移部署、正式容量及实际自主 EOS 仍需统一验收；真实第三方 plyfile 读回和 TensorBoard event 依赖缺失，当前 PLY 使用独立 Python struct 实际读回，真实短训练日志使用既有 SummaryWriter 替身。未重跑完整历史测试、真实工业学习或正式容量。继续保留 R11 及既有必要待验，不新增单独工程审计轮。
+
+**下一轮：** R67 / EC-417 / v4.1.417，Checkpoint schema 与加载。
 
 ## R65 / EC-415 · 统一自主生成
 
@@ -1022,6 +1032,7 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0，CUDA �
 | v4.1.401 / EC-401 | Stem/Transition/GRC 的实际分支与同容量计划收敛；真实 CPU AdamW/EMA update 完成 | 目标 CUDA/BF16、正式容量、真实学习、自主 EOS 与既有部署 |
 | v4.1.408 / EC-408 | 原生 FP64 局部坐标、有限矩形与三轴材料残差、三数组 bank；118 项 CPU 评价功能方法通过 | 真实工业评价 RSS/时间、目标环境与既有部署/学习验收 |
 | v4.1.415 / EC-415 | 统一自主生成提交边界、增量状态、同步及取消/超时；34 CPU 通过、2 CUDA 跳过 | 目标 Windows/CUDA、真实长序列及工业自主 EOS、部署 |
+| v4.1.416 / EC-416 | 独立推理主路径、严格共用 JSON、有界联合导出；31 项直接 CPU 功能测试通过，目标实机与工业学习待统一验收。 | 目标 Windows/CUDA、真实工业部署、第三方 PLY |
 | v4.1.414 / EC-414 | 统一评价事务、原位 raw 恢复、独立权重评价、取消与诊断边界；30 CPU 通过、1 CUDA 跳过 | 目标 Windows/CUDA、真实工业评价及部署 |
 | v4.1.413 / EC-413 | 固定 K 有序槽位、普通 FP64 统计、真实 EOS/非空成功及距离 null、严格 best 顺序；17 CPU 通过、1 CUDA 跳过 | 真实工业整评价及目标环境、正式学习/部署 |
 | v4.1.412 / EC-412 | 原生 FP64 完整体积及首覆盖计数加权归约；80 项直接 CPU 评价方法通过；IoU 不参与 best | 真实工业完整评价时间/RSS、目标环境及既有部署学习 |
@@ -1109,8 +1120,8 @@ R01–R10、R12–R55 的实际 CPU 施工环境为 Linux / Python 3.13.5 / PyTo
 - 已将活动状态、近期报告和待验事项压缩为当前有效信息。
 - 旧审计清单、重复施工检查报告、旧方案及样例校验脚本退出活动目录；Git 历史仍可追溯。
 - 尚有关联的历史测试源码继续保留至后续迁移轮；R08 与 R09 分别将已退役的池化、消息归约极端精确舍入/高阶 AD 专项替换为普通公式与真实调用方测试。
-- `VERSION` 与 `rgformer.__version__` 已同步更新为 `4.1.415`；本轮直接 CPU 生成及固定评价功能测试已完成。
+- `VERSION` 与 `rgformer.__version__` 已同步更新为 `4.1.416`；31 项直接 CPU 功能测试通过，目标实机与工业学习待统一验收。
 
-## 下一步：R66 / EC-416
+## 下一步：R67 / EC-417
 
-R66 / EC-416 / v4.1.416，独立推理和几何 JSON。按计划收敛 checkpoint 加载、TXT 输入、采样、共享生成、输出和失败处理，保持独立部署不依赖训练 YAML、参考及 h0，保留 partial 与真实 termination。目标环境与真实工业数据待统一验收。
+R67 / EC-417 / v4.1.417，Checkpoint schema 与加载。按计划收敛 schema2、自包含配置、严格权重加载与 raw/EMA 选择；保留必要来源验证，避免重复结构遍历，不新增训练恢复或权重迁移。目标实机与真实工业数据仍待统一验收。

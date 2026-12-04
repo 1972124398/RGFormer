@@ -2,6 +2,16 @@
 
 本文件只保留当前基线及最近有效 EC 的摘要。EC-347 及此前的完整施工报告、历史检查输出和旧版记录均由 Git 历史追溯，不再持续累积到活动文档。
 
+## R66 / EC-416 · 独立推理和几何 JSON
+
+**生产变化：** R66 将独立推理收敛为单一结果目录作用域内的 checkpoint 加载、严格 TXT 读取、全量输入 PLY 私有准备、共享采样与自主生成、CPU 前缀导出及最后 run.json 发布。显式 timeout override 只转换一次；将运行异常分类和恢复失败的主终止合并到一个处理入口，保留采样/传输/运行设置/生成/恢复阶段、原已接受板件、耗时和 decode_steps，取消优先且恢复失败不可继续。模型与完整输入在不再需要时释放。独立 JSON 与联合 JSON/PLY 共用一个严格 UTF-8 有界批写出器，复用 schema-1 元数据与 patch 字段构造；CPU FP32 Plate 每块仅提升一次至 FP64，预分配 bank 不重复进行 mapping 形状和 dtype 检查，保留必要的有限值与正尺寸验证、全局连续 ADD 编号及空/失败输出。联合导出保持共享同一数值块、原 PLY 算法与逐文件独占发布，完整输入点云保留原顺序和重复点。CLI、schema、训练及生成数学、模型权重选择和配置契约不变；R67–R69 后续职责不提前施工。
+
+**实际功能证据：** Linux / Python 3.13.5 / CPU PyTorch；`python -m unittest -q tests.inference_exports tests.checkpoint_files.TestCheckpointFiles.test_real_update_publication_and_detached_model_roundtrip tests.full_workflow` 实际 31 项全部通过，0 失败、0 跳过（unittest 53.076 s，退出码 0）。直接覆盖严格 JSON 字节/顺序/全局 ADD 编号、空和失败前缀、有界联合数值块、完整原始 XYZ、独占结果发布、采样/恢复异常及 CLI 0/1/130。真实两次 optimizer update 的 last/raw、last/EMA、best/EMA 权重均移出原训练目录，删除原目录后只使用独立复制的中文名 TXT 走实际部署入口，真实编码/几何/ADD/导出，EOS 动作受控；禁止数据库、YAML 与 h0 初始化，读回 JSON 原几何完全一致。另一次真实短训练 updates=2、draws=4、固定 K=5，五个对象均 timeout，未产生 best；独立部署实际 timeout、保留 75 个已接受板件，JSON 评价 F=0.0。受控 EOS 的测试只证明部署行为，不证明自主学习。宿主 spreadsheet warmup 启动警告未影响结果。
+
+**边界与待验：** 目标 Windows/CUDA BF16、真实工业 last/best 迁移部署、正式容量及实际自主 EOS 仍需统一验收；真实第三方 plyfile 读回和 TensorBoard event 依赖缺失，当前 PLY 使用独立 Python struct 实际读回，真实短训练日志使用既有 SummaryWriter 替身。未重跑完整历史测试、真实工业学习或正式容量。继续保留 R11 及既有必要待验，不新增单独工程审计轮。
+
+**下一轮：** R67 / EC-417 / v4.1.417，Checkpoint schema 与加载。
+
 ## R65 / EC-415 · 统一自主生成
 
 **生产变化：** R65 将共享自主生成收敛为一次编码/BOS 初始化、每步同步 FP32 EOS logit、仅 ADD 的一次 packed FP32 CPU 传输与有限检查、独立快照及完成边界提交。旧功能式 state 在 decode 后立即释放，候选 next_state 与原 device plate 仅在 ADD 成功提交后供下一步使用。合并 ADD 几何检查与快照之间的重复 guard，保留编码完成、decode 前、logit 同步后和 ADD 完整快照后的停止检查；取消优先于同时到达的超时。无 guard 时由首个 logit 同步依赖编码，不做额外编码同步；有 guard 时保留编码完成的当前 stream 同步。generation_session 按原顺序恢复独立 runtime、逐模块模式和全局精度，使用原共享恢复策略。终端不读取几何、失败保留已提交 CPU 前缀、无隐式最大板数；训练、模型、评价统计、配置及 schema 不变。
@@ -1150,4 +1160,4 @@ python diagnose.py train --config "configs/smoke.yaml" --device cpu --ema-device
 
 ## 当前施工判断
 
-EC-414 是当前生产基线（R64 正式评价事务与独立评价完成），EC-350 为本计划历史功能基线。R01–R64 已完成，R65–R80 尚未施工。真实工业整评价时间/RSS、目标 Windows/CUDA、正式容量、真实学习、自主 EOS 和部署仍待统一验收。下一轮 R65 / EC-415 / v4.1.415，统一自主生成。
+EC-416 是当前生产基线（R66 独立推理和几何 JSON 完成），EC-350 为本计划历史功能基线。R01–R66 已完成代码施工，R67–R80 尚未施工。真实工业整评价时间/RSS、目标 Windows/CUDA、正式容量、真实学习、自主 EOS 和部署仍待统一验收。下一轮 R67 / EC-417 / v4.1.417，Checkpoint schema 与加载。

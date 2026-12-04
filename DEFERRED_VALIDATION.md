@@ -42,6 +42,12 @@ Native FP32 weighted message products and reductions completed ordinary CPU valu
 
 Native FP32 affine and complementary fusion, feature-dtype grouped residual gates, independent learned group parameters, both feature input gradients, mixed/empty masks, checkpoint and disabled paths passed the focused CPU tests. One real CPU AdamW/Weight EMA update completed with baseline-matching loss and gradient norm. Public gate affine/fusion exceptional cancellation and tail/higher-AD recovery are retired, not pending validation. Geometry EMA's private composite backward remains scheduled for R47–R48. During the existing target Windows/CUDA BF16 and production-capacity runs, confirm ordinary group-gate and FP32 fusion dtype transitions, two-branch gradients and real padding behavior; no new extreme-gradient validation is requested. The full historical suite and a fresh strict-load comparison were not run. CUDA is unavailable; `plyfile` and `tensorboard` are absent, so existing target deployment/logging tasks remain open. Real learning, autonomous EOS and formal capacity remain unverified.
 
+## R66 / EC-416 · 独立推理和几何 JSON
+
+Linux / Python 3.13.5 / CPU PyTorch；`python -m unittest -q tests.inference_exports tests.checkpoint_files.TestCheckpointFiles.test_real_update_publication_and_detached_model_roundtrip tests.full_workflow` 实际 31 项全部通过，0 失败、0 跳过（unittest 53.076 s，退出码 0）。直接覆盖严格 JSON 字节/顺序/全局 ADD 编号、空和失败前缀、有界联合数值块、完整原始 XYZ、独占结果发布、采样/恢复异常及 CLI 0/1/130。真实两次 optimizer update 的 last/raw、last/EMA、best/EMA 权重均移出原训练目录，删除原目录后只使用独立复制的中文名 TXT 走实际部署入口，真实编码/几何/ADD/导出，EOS 动作受控；禁止数据库、YAML 与 h0 初始化，读回 JSON 原几何完全一致。另一次真实短训练 updates=2、draws=4、固定 K=5，五个对象均 timeout，未产生 best；独立部署实际 timeout、保留 75 个已接受板件，JSON 评价 F=0.0。受控 EOS 的测试只证明部署行为，不证明自主学习。宿主 spreadsheet warmup 启动警告未影响结果。
+
+目标 Windows/CUDA BF16、真实工业 last/best 迁移部署、正式容量及实际自主 EOS 仍需统一验收；真实第三方 plyfile 读回和 TensorBoard event 依赖缺失，当前 PLY 使用独立 Python struct 实际读回，真实短训练日志使用既有 SummaryWriter 替身。未重跑完整历史测试、真实工业学习或正式容量。继续保留 R11 及既有必要待验，不新增单独工程审计轮。
+
 ## R65 / EC-415 · 统一自主生成
 
 Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，`python -m unittest -q tests.generation tests.fixed_evaluation` 最终 36 项中 34 通过、2 项 CUDA BF16 跳过、0 失败（unittest 15.720 s，退出码 0）。覆盖 513 ADD 后 EOS（脚本动作）、真实 FP32/BF16 网络编码/固定 K/V/增量缓存与两步 ADD+EOS（仅 EOS 受控）、空 EOS、终端不用几何、非有限 raw/四字段/logit、真实前缀独立存储、编码/解码/传输/快照边界的取消与超时及同时到达时取消优先、异常分类、runtime/mode/精度恢复、正式固定评价及训练状态恢复。初次测试启动因新增测试的转义语法错误失败，已改为括号式 with，最终整组通过；宿主 spreadsheet runtime 启动警告未影响最终退出码。

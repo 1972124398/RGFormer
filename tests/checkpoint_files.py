@@ -15,9 +15,9 @@ import torch
 from rgformer.checkpoint import (CheckpointError, CheckpointWriter, atomic_save_checkpoint,
                                  load_checkpoint_model, prepare_training_directory)
 from rgformer.config import ConfigError, inference_config, evaluation_config
-from rgformer.data import SnapshotIndex, fixed_evaluation_source, read_xyz
+from rgformer.data import SnapshotIndex, fixed_evaluation_source
 from rgformer.evaluation import evaluate_formal, EvaluationCancelled, EvaluationAborted
-from rgformer.generation import generate, generation_session, sample_inference_input, GenerationResult
+from rgformer.generation import GenerationResult
 from rgformer.model import RGFormer
 from rgformer.training import TrainingEngine, run_checkpoint_evaluation
 from tests.training_engine import smoke_config
@@ -365,28 +365,55 @@ class TestCheckpointFiles(unittest.TestCase):
         for choice in ("raw", "ema"):
             with self.assertRaises(CheckpointError):
                 load_checkpoint_model(renamed_best, weights=choice, device="cpu")
-        # Use only the relocated model and a new TXT. No database index or
-        # training YAML lookup is allowed in the loading/generation path.
-        with patch("rgformer.data.SnapshotIndex.__init__", side_effect=AssertionError("opened DB")), \
-             patch("rgformer.config.read_yaml", side_effect=AssertionError("opened YAML")):
-            loaded = load_checkpoint_model(renamed_best, device="cpu")
-            sampled = sample_inference_input(read_xyz(ROOT/"examples/database/scans/sample_001.txt"),
-                                             loaded.inference_config)
-            calls = []
-            def stop(module, args, output):
-                calls.append(1)
-                return output._replace(eos_logits=torch.full_like(output.eos_logits,
-                                            -5. if len(calls)==1 else 5.))
-            handle = loaded.model.prediction_heads.register_forward_hook(stop)
-            try:
-                with generation_session(loaded.model, loaded.inference_config):
-                    result = generate(loaded.model, sampled.points.unsqueeze(0),
-                                      sampled.mask.unsqueeze(0), amp=loaded.inference_config["amp"],
-                                      eos_threshold=.5, timeout_seconds=30.)
-            finally:
-                handle.remove()
-            self.assertEqual(result.termination, "eos")
-            self.assertEqual(result.plate_count, 1)
+        # Deploy both real, relocated training checkpoints using a separate
+        # TXT and the production adapter, not just the lower-level generator.
+        # Only the EOS action is controlled: encoding, predicted geometry,
+        # ADD history, and all file publication remain real.
+        scan = relocated / "新扫描.txt"
+        shutil.copyfile(ROOT / "examples/database/scans/sample_001.txt", scan)
+        from rgformer.inference import run_inference
+        from rgformer.data import read_geometry_json
+        original_decode = RGFormer.decode_step
+        for path, choice, kind, update in (
+                (renamed_last, None, "raw", 2),
+                (renamed_last, "ema", "ema", 2),
+                (renamed_best, None, "ema", 1)):
+            with self.subTest(checkpoint=path.name, weights=choice):
+                calls = 0
+
+                def decode(model, *args, **kwargs):
+                    nonlocal calls
+                    prediction, state = original_decode(model, *args, **kwargs)
+                    calls += 1
+                    return prediction._replace(eos_logits=torch.full_like(
+                        prediction.eos_logits, -5. if calls == 1 else 5.)), state
+
+                output = relocated / f"deploy-{path.stem}-{kind}"
+                with (
+                    patch("rgformer.data.SnapshotIndex.__init__",
+                          side_effect=AssertionError("opened DB")),
+                    patch("rgformer.config.read_yaml",
+                          side_effect=AssertionError("opened YAML")),
+                    patch.object(RGFormer, "initialize_for_training",
+                                 side_effect=AssertionError("used h0")),
+                    patch.object(RGFormer, "decode_step", decode),
+                ):
+                    result = run_inference(checkpoint=path, input_path=scan,
+                                           output=output, weights=choice,
+                                           device="cpu", timeout_seconds=30.)
+                self.assertEqual((calls, result.termination, result.plate_count),
+                                 (2, "eos", 1))
+                record = json.loads((output / "run.json").read_text(encoding="utf-8"))
+                prediction = read_geometry_json(output / "patches.json", reference=False)
+                self.assertEqual(record["weights_kind"], kind)
+                self.assertEqual(record["global_update"], update)
+                self.assertEqual(record["termination"], "eos")
+                self.assertEqual(prediction.document["termination"], "eos")
+                self.assertEqual(len(prediction.document["patches"]), 1)
+                for name, tensor in result.plates[0].as_dict().items():
+                    torch.testing.assert_close(torch.from_numpy(prediction.parameters[name]),
+                                               tensor.double(), rtol=0, atol=0)
+                self.assertTrue((output / "model.ply").is_file())
 
     def test_independent_checkpoint_and_json_share_output_reservation(self):
         from rgformer import evaluation, metrics

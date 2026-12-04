@@ -359,12 +359,18 @@ def _parameters(parameters: Mapping) -> tuple[np.ndarray, ...]:
         if arrays and len(value) != len(arrays[0]):
             raise ValueError("inconsistent export plate counts")
         value = value.astype(np.float64, copy=False)
+        arrays.append(value)
+    return _validate_parameter_values(tuple(arrays))
+
+
+def _validate_parameter_values(arrays: tuple[np.ndarray, ...]) -> tuple[np.ndarray, ...]:
+    """One numeric check per prepared parameter bank, shared by both sources."""
+    for key, value in zip(_FIELDS, arrays):
         if not np.isfinite(value).all():
             raise ValueError(f"{key}: non-finite export geometry")
-        arrays.append(value)
     if np.any(arrays[2] <= 0) or np.any(arrays[3] <= 0):
         raise ValueError("export dimensions must be positive")
-    return tuple(arrays)
+    return arrays
 
 
 def _parameter_source(
@@ -405,7 +411,19 @@ def _plate_parameter_arrays(plates: Sequence[Plate]) -> tuple[np.ndarray, ...]:
             # Assignment promotes the stored FP32 value exactly to float64;
             # no reparameterization or rotation repair is performed.
             target[index] = value
-    return _parameters(dict(zip(_FIELDS, arrays)))
+    # Metadata/shape/dtype are already established by Plate validation and
+    # the destination arrays. Only values need checking at the export boundary.
+    return _validate_parameter_values(arrays)
+
+
+def _parameter_chunks(count, arrays, plates, chunk_size):
+    """Yield indexed, validated banks; promote snapshots exactly once per chunk."""
+    for start in range(0, count, chunk_size):
+        end = min(start + chunk_size, count)
+        chunk = (tuple(a[start:end] for a in arrays) if arrays is not None
+                 else _plate_parameter_arrays(plates[start:end]))
+        yield start, chunk
+        del chunk
 
 
 def _prediction_metadata(termination: str) -> dict:
@@ -435,55 +453,50 @@ def prediction_document(parameters: Mapping, termination: str) -> dict:
     return dict(metadata, patches=list(_prediction_patches(arrays)))
 
 
-def write_prediction_json(path: str | Path, parameters: Mapping | Sequence[Plate],
-                          termination: str) -> None:
-    """Publish a schema-1 prediction with bounded patch encoding batches.
+def _write_prediction_stream(stream, metadata, chunks) -> None:
+    """Common schema-1 JSON writer for standalone and combined exports.
 
-    A field mapping follows the legacy validated array path. A Sequence of
-    accepted CPU Plate snapshots is promoted in bounded batches, avoiding an
-    inference-only full float64 bank. Invalid later batches still fail the
-    private atomic write and never publish a partial final file. Preserve the
-    legacy indent=2 layout, UTF-8, field order, numeric representations and
-    final newline.
+    Each bank is already validated. Encode only a small list of records at
+    once, keeping indent=2, field order and global ADD indices.
     """
-    metadata = _prediction_metadata(termination)
-    count, arrays, plates = _parameter_source(parameters)
-
-    def records():
-        if arrays is not None:
-            yield from _prediction_patches(arrays)
-            return
-        for start in range(0, count, _PREDICTION_JSON_CHUNK):
-            end = min(start + _PREDICTION_JSON_CHUNK, count)
-            batch_arrays = _plate_parameter_arrays(plates[start:end])
-            for item in _prediction_patches(batch_arrays):
+    encoder = json.JSONEncoder(ensure_ascii=False, allow_nan=False, indent=2)
+    stream.write(encoder.encode(metadata)[:-2])
+    stream.write(',\n  "patches": [')
+    first = True
+    for start, arrays in chunks:
+        records = _prediction_patches(arrays)
+        while batch := list(islice(records, _PREDICTION_JSON_CHUNK)):
+            for item in batch:
                 item["patch_id"] += start
                 item["step"] += start
-                yield item
-
-    def write(stream):
-        encoder = json.JSONEncoder(ensure_ascii=False, allow_nan=False, indent=2)
-        # Metadata is a nonempty fixed-schema object, so indent=2 ends with
-        # a newline and closing brace. Open its last member (the patch array)
-        # instead of encoding an entire document or relying on lazy list
-        # subclasses / private JSONEncoder internals.
-        stream.write(encoder.encode(metadata)[:-2])
-        stream.write(',\n  "patches": [')
-        patches = records()
-        first = True
-        # Encoding a small list amortizes encoder construction and avoids
-        # creating a fresh recursive encoder for every single patch.
-        while batch := list(islice(patches, _PREDICTION_JSON_CHUNK)):
             stream.write("\n" if first else ",\n")
-            # A nonempty indent=2 JSON array has outer "[\\n" / "\\n]".
-            # Remove only that framing and shift its contents two spaces
-            # to match their nesting in the prediction object. The encoder
-            # handles all numbers/escaping, including any string newlines.
+            # Remove the nonempty encoded array's framing and indent its
+            # members to the same depth as a materialized prediction document.
             body = encoder.encode(batch)[2:-2]
             stream.write("  " + body.replace("\n", "\n  "))
             first = False
             del batch, body
-        stream.write("]\n}\n" if first else "\n  ]\n}\n")
+        del records, arrays
+    stream.write("]\n}\n" if first else "\n  ]\n}\n")
+
+
+def write_prediction_json(path: str | Path, parameters: Mapping | Sequence[Plate],
+                          termination: str) -> None:
+    """Write strict UTF-8 schema-1 JSON without retaining all patch dicts.
+
+    Mapping callers keep their validated numeric bank; accepted Plate
+    snapshots are promoted in bounded chunks. A failed write never publishes
+    a partial final JSON.
+    """
+    metadata = _prediction_metadata(termination)
+    count, arrays, plates = _parameter_source(parameters)
+
+    def write(stream):
+        # Mappings already own the full bank, so the record encoder alone
+        # bounds temporary Python objects. For snapshots also bound promotion.
+        chunks = ((0, arrays),) if arrays is not None else _parameter_chunks(
+            count, arrays, plates, _PREDICTION_JSON_CHUNK)
+        _write_prediction_stream(stream, metadata, chunks)
 
     _write_exclusive(path, write, mode="w", encoding="utf-8", newline="\n")
 
@@ -645,49 +658,27 @@ def write_inference_geometry_exports(
     def write(streams):
         json_stream, solid_stream = streams[:2]
         mid_stream = streams[2] if midplanes_path is not None else None
-        encoder = json.JSONEncoder(ensure_ascii=False, allow_nan=False, indent=2)
-        json_stream.write(encoder.encode(metadata)[:-2])
-        json_stream.write(',\n  "patches": [')
         solid_stream.write(_header(count * 8, count * len(_SOLID_FACES), color_by_patch))
         if mid_stream is not None:
             mid_stream.write(_header(count * 4, count * len(_MID_FACES), color_by_patch))
 
-        first = True
-        for start in range(0, count, _CHUNK):
-            end = min(start + _CHUNK, count)
-            arrays = _plate_parameter_arrays(plates[start:end])
+        def chunks():
+            for start, arrays in _parameter_chunks(count, None, plates, _CHUNK):
+                # JSON and the two mesh views share the same numeric chunk.
+                # Once the JSON writer consumes it, write both vertex views
+                # before allowing the next chunk to be promoted.
+                yield start, arrays
+                end = start + len(arrays[0])
+                palette = (_PALETTE[np.arange(start, end) % len(_PALETTE)]
+                           if color_by_patch else None)
+                _write_vertices(solid_stream, _vertices(*arrays, False),
+                                np.repeat(palette, 8, axis=0) if palette is not None else None)
+                if mid_stream is not None:
+                    _write_vertices(mid_stream, _vertices(*arrays, True),
+                                    np.repeat(palette, 4, axis=0) if palette is not None else None)
+                del arrays, palette
 
-            # JSON uses smaller encoding batches, but reuses this same
-            # bounded numeric chunk instead of promoting the snapshots again.
-            records = _prediction_patches(arrays)
-            while batch := list(islice(records, _PREDICTION_JSON_CHUNK)):
-                for item in batch:
-                    item["patch_id"] += start
-                    item["step"] += start
-                json_stream.write("\n" if first else ",\n")
-                body = encoder.encode(batch)[2:-2]
-                json_stream.write("  " + body.replace("\n", "\n  "))
-                first = False
-                del batch, body
-
-            palette = (_PALETTE[np.arange(start, end) % len(_PALETTE)]
-                       if color_by_patch else None)
-            solid_colors = (np.repeat(palette, 8, axis=0)
-                            if palette is not None else None)
-            solid_vertices = _vertices(*arrays, False)
-            _write_vertices(solid_stream, solid_vertices, solid_colors)
-            mid_colors = None
-            mid_vertices = None
-            if mid_stream is not None:
-                mid_colors = (np.repeat(palette, 4, axis=0)
-                              if palette is not None else None)
-                mid_vertices = _vertices(*arrays, True)
-                _write_vertices(mid_stream, mid_vertices, mid_colors)
-            # Do not retain the previous numeric/vertex chunk while the next
-            # chunk is being assembled.
-            del arrays, palette, solid_colors, solid_vertices, mid_colors, mid_vertices
-
-        json_stream.write("]\n}\n" if first else "\n  ]\n}\n")
+        _write_prediction_stream(json_stream, metadata, chunks())
         for start in range(0, count, _CHUNK):
             end = min(start + _CHUNK, count)
             solid_indices = (_SOLID_FACES[None, :, :]
