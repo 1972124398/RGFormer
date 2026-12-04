@@ -1,12 +1,14 @@
 # RGFormer · 训练优先重构版
 
-**当前版本：** `v4.1.402 / EC-402`
+**当前版本：** `v4.1.403 / EC-403`
 
-**下一轮：** `R53 / EC-403 / v4.1.403`
+**下一轮：** `R54 / EC-404 / v4.1.404`
 
 **施工计划：** `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md`
 
 RGFormer 是面向归一化工业点云与配对矩形板件参考模型的训练、评价和独立推理工程。本包以 EC-350 为功能基线，接下来按 80 轮计划精简过度工程化实现，并以真实训练和可用性为目标。
+
+R53 将 StructureLayer 的普通执行与分段 checkpoint 收敛到同一条局部 CGC→CA→Geometry EMA、观测 Cross-Attention、结构 pre-CGC→Self-Attention→post-CGC、FFN、FP32 reference update 层序。按实际注册的 CGC/EMA bank 计算几何消费者数量，无 CGC 时不构造半径或描述缓存；单消费者/大几何沿用整层流式 replay，小容量多消费者沿用同层不可变 live U 几何复用。StructureEncoder 对任意正层数在 replay 外准备一次观测 key layout 与有效特征，复用于初始 masked mean、各层独立 K/V 及模型提供的跨模块共享输入；共用 cross_active mask，LayerNorm 前保留必要隔离，删除其后重复清零。零层仅构造初始 Z/U，关闭 local 分支不添加恒等残差，零深度 CA/EMA 仍可运行。不改变正式公式、参数注册、state_dict schema、配置及完整参考梯度。14 项直接相关 CPU 功能方法全部通过；真实 SQLite 双样本 AdamW/Weight EMA update 与 EC-402 的 loss/grad_norm 一致。目标 Windows/CUDA BF16、正式容量与工业学习仍待统一验收。
 
 R52 将 Observation Memory 插值计划改为按实际 query block 直接写入最终索引、FP32 权重与有效级 mask，共用 R39 的 KNN 并按最终选中源坐标重算距离。真实零距离仅选零距离候选（等权），普通正距离用 min(d)/d，归一化分母仅对空行取 1，不添加 epsilon。细源与粗源共用精确采样索引 gather 后的 mask 语义，细源先 gather 再执行逐 token Linear，避免投影未选源点；其他级仍逐级独立投影与插值。分块消息只 gather 所需特征和真实源 mask，在 FP32 加权前清除无效/零权重邻居，不复制整个投影 bank。细粗独立采样种子、同对象跨级 plan 复用、输出坐标与 mask 在 checkpoint 外一次构造、类型嵌入和可选 LayerNorm 均保持。22 项相关 CPU 功能方法通过，1 CUDA 跳过；实际 SQLite 双样本 AdamW/Weight EMA update 与 EC-401 loss/grad_norm 一致。目标 Windows/CUDA BF16、正式容量与工业学习仍待统一验收。
 

@@ -1198,8 +1198,8 @@ class TestStructureMemory(unittest.TestCase):
                           patch.object(structure, "checkpoint",
                                        side_effect=AssertionError("inference checkpoint"))):
                         actual = module(bank, compute=self.compute, use_checkpoint=True)
-                        self.assertEqual(keys.call_count, int(layers > 1))
-                        self.assertEqual(features.call_count, int(layers > 1))
+                        self.assertEqual(keys.call_count, int(layers > 0))
+                        self.assertEqual(features.call_count, int(layers > 0))
                         z, u, mask = module.initial_tokens(bank)
                         for layer in module.layers:
                             z, u = layer(z, u, mask, *bank,
@@ -1209,6 +1209,93 @@ class TestStructureMemory(unittest.TestCase):
                         torch.testing.assert_close(actual.xyz, u, rtol=0, atol=0)
                         self.assertTrue(torch.isfinite(actual.features).all())
                         self.assertTrue(torch.isfinite(actual.xyz).all())
+
+    def test_zero_layer_and_geometry_free_structure_reference_gradients(self):
+        # Zero layers still build learned initial references. A layer with
+        # no registered CGC must not prepare even a radius/descriptor bank:
+        # CA and zero-depth EMA can nonetheless remain active. All valid
+        # observation keys (including the last one) must remain readable.
+        for depth, local in ((0, False), (1, False), (2, True)):
+            for replay in (False, True):
+                with self.subTest(depth=depth, local=local, replay=replay):
+                    cfg = deepcopy(self.model)
+                    st = cfg["structure_encoder"]
+                    st.update(layers=depth, tokens=3, geometry_conv_layers=0,
+                              attention_pre_conv_layers=0, attention_post_conv_layers=0,
+                              output_norm=False)
+                    st["channel_attention"]["enabled"] = local
+                    st["geometry_ema"]["enabled"] = local
+                    st["geometry_ema"]["geometry_conv_layers"] = 0
+                    st["attention"]["spatial_bias"] = True
+                    module = StructureEncoder(cfg).eval()
+                    obs = self.observation()
+                    mask = torch.tensor([[1, 0, 1, 0, 1], [0, 0, 0, 0, 0]],
+                                        dtype=torch.bool)
+                    f = obs.features.detach().masked_fill(
+                        ~mask[..., None], float("nan")).requires_grad_()
+                    xyz = obs.xyz.detach().clone()
+                    xyz[0, 4] = torch.tensor([.2, -.1, .3])
+                    xyz = xyz.masked_fill(~mask[..., None], float("nan")).requires_grad_()
+                    bank = MemoryBank(f, xyz, mask)
+                    # Independent valid-row pool, including a truly empty row.
+                    pooled = torch.stack((f[0, mask[0]].mean(0), torch.zeros_like(f[0, 0])))
+                    expected_z = module.queries[None] + module.global_projection(pooled)[:, None]
+                    expected_u = module.learned_references[None] + module.reference_init(expected_z)
+                    current = []
+                    handles = [layer.cross_attention.register_forward_pre_hook(
+                        lambda _, args: current.append(args[1])) for layer in module.layers]
+                    try:
+                        with patch.object(ContinuousGeometry, "_scale_terms",
+                                          side_effect=AssertionError("unused CGC geometry")):
+                            out = module(bank, compute=self.compute, use_checkpoint=replay)
+                            self.assertEqual(len(current), depth)
+                            if depth == 0:
+                                torch.testing.assert_close(out.features, expected_z)
+                                torch.testing.assert_close(out.xyz, expected_u)
+                            else:
+                                torch.testing.assert_close(current[0], expected_u)
+                                if depth > 1:
+                                    self.assertFalse(torch.equal(current[0], current[1]))
+                                # Empty sample contributes no cross norm, gate
+                                # or projection gradients, even with nonzero
+                                # learned biases and NaN observation padding.
+                                cross_params = tuple(
+                                    p for layer in module.layers
+                                    for name, p in layer.named_parameters()
+                                    if name.startswith("cross_"))
+                                empty_objective = out.features[1].square().sum()
+                                empty_grads = torch.autograd.grad(
+                                    empty_objective, cross_params, retain_graph=True,
+                                    allow_unused=True)
+                                for g in empty_grads:
+                                    if g is not None:
+                                        self.assertEqual(g.count_nonzero().item(), 0)
+                            objective = weighted_loss(out)
+                            if depth == 0:
+                                objective = objective + out.xyz.square().mean()
+                            # For nonzero depth, features alone must send
+                            # gradients through live spatial U and real keys.
+                            objective.backward()
+                    finally:
+                        for handle in handles:
+                            handle.remove()
+                    self.assertTrue(out.mask.all())
+                    self.assertEqual(out.xyz.dtype, torch.float32)
+                    self.assertTrue(torch.isfinite(out.features).all())
+                    self.assertTrue(torch.isfinite(out.xyz).all())
+                    self.assertTrue(torch.isfinite(f.grad).all())
+                    self.assertEqual(f.grad[~mask].count_nonzero().item(), 0)
+                    self.assertGreater(f.grad[0, -1].abs().sum().item(), 0.)
+                    self.assertGreater(module.learned_references.grad.abs().sum().item(), 0.)
+                    if depth:
+                        self.assertTrue(torch.isfinite(xyz.grad).all())
+                        self.assertEqual(xyz.grad[~mask].count_nonzero().item(), 0)
+                        self.assertGreater(xyz.grad[0, -1].abs().sum().item(), 0.)
+                    else:
+                        self.assertIsNone(xyz.grad)
+                    if depth > 1:
+                        self.assertGreater(module.layers[0].reference_update.last.weight.grad
+                                           .abs().sum().item(), 0.)
 
     def test_initialization_layer_order_and_reference_formula(self):
         module = StructureEncoder(self.model).eval()

@@ -6,6 +6,8 @@ and has no observation KNN, density statistics, or radius clipping.
 """
 from __future__ import annotations
 
+from functools import partial
+
 import torch
 from torch import nn
 from torch.utils.checkpoint import checkpoint
@@ -16,7 +18,7 @@ from .attention import (SpatialAttention, prepare_attention_features,
 from ._precision import fp32
 from .components import (ChannelAttention, GroupResidualGate, LayerScale, MLP,
                          SwiGLU, fp32_geometry_tanh,
-                         masked_mean, zero_invalid)
+                         masked_mean, zero_invalid, zero_masked_mean)
 from .config import effective_module_gc
 from .convolution import ContinuousGeometryConvolution
 from .geometry_ema import GeometryEMA
@@ -30,6 +32,10 @@ def _stack(layers, x, geometry, chunk):
     for layer in layers:
         x = layer(x, geometry, message_chunk=chunk)
     return x
+
+
+def _direct(fn, *args):
+    return fn(*args)
 
 
 class StructureLayer(nn.Module):
@@ -79,12 +85,13 @@ class StructureLayer(nn.Module):
         self._continuous_scales = tuple(cfg["continuous_kernel_scales"])
         # Only coordinate geometry is shared. Every configured GC/EMA
         # still has its own learned parameters and feature computation.
-        ema_calls = (ema_cfg["geometry_conv_layers"] *
-                     (1 if ema_cfg["share_group_weights"] else cfg["ema_groups"])
-                     if ema_cfg["enabled"] else 0)
-        self._reuse_continuous_geometry = (
-            len(self.pre_gc) + len(self.post_gc) +
-            (len(self.local_gc) if self.local_active else 0) + ema_calls > 1)
+        self._continuous_consumers = len(self.pre_gc) + len(self.post_gc)
+        if self.local_active:
+            self._continuous_consumers += len(self.local_gc)
+            if self.ema.enabled:
+                # A shared group bank is one batched CGC reader, whereas
+                # independent groups each execute their registered stack.
+                self._continuous_consumers += sum(len(bank) for bank in self.ema.geometry)
 
     def _residual(self, x, update, scale):
         return x + scale(self.dropout(update))
@@ -98,16 +105,12 @@ class StructureLayer(nn.Module):
 
     def _cross_residual(self, z, u, mask, observation_features,
                         observation_xyz, observation_mask, attention_chunk,
-                        observation_keys=None, observation_input=None):
-        # A real structure token can have no observation keys. Its cross
-        # residual is identically zero, including the gate and norm gradients.
-        # Mask before normalization and the gate's hidden affines, not only
-        # the attention output; an ignored 0 * NaN is still NaN.
-        has_key = (observation_mask.any(dim=-1) if observation_keys is None
-                   else observation_keys.has_key)
-        cross_active = mask & has_key[:, None]
-        normalized = zero_invalid(
-            self.cross_norm(zero_invalid(z, cross_active)), cross_active)
+                        observation_keys, observation_input, cross_active):
+        # A sample with no observation keys has an exactly zero cross
+        # residual, including norm/gate gradients. Sanitize before LayerNorm
+        # for its backward; attention and gate already mask their own affine
+        # inputs, so another post-normalization copy is unnecessary.
+        normalized = self.cross_norm(zero_invalid(z, cross_active))
         cross = self.cross_attention(normalized, u, mask, observation_features,
                                      observation_xyz, observation_mask,
                                      query_chunk=attention_chunk,
@@ -133,48 +136,62 @@ class StructureLayer(nn.Module):
             u = u.float() + self.reference_step * fp32_geometry_tanh(delta)
         return z, u
 
+    def _run_layer(self, z, u, mask, observation_features, observation_xyz,
+                   observation_mask, message_chunk, attention_chunk,
+                   observation_keys, observation_input, cross_active, *,
+                   geometry, run):
+        # One residual order for eager execution and split replay. Every
+        # reader sees this layer's incoming U, never its updated reference.
+        if self.local_active:
+            z = run(self._local_residual, z, mask, geometry, message_chunk)
+        z = run(self._cross_residual, z, u, mask, observation_features,
+                observation_xyz, observation_mask, attention_chunk,
+                observation_keys, observation_input, cross_active)
+        z = run(self._self_residual, z, u, mask, geometry, message_chunk, attention_chunk)
+        if isinstance(geometry, _LayerContinuousGeometry):
+            # The mutable lazy bank belongs only to this whole-layer
+            # frame. A split replay uses an immutable explicit bank.
+            geometry.release_scale_geometry()
+        return run(self._ffn_and_reference, z, u)
+
     def _whole_layer(self, z, u, mask, observation_features, observation_xyz,
                      observation_mask, message_chunk, attention_chunk,
-                     observation_keys=None, observation_input=None):
-        geometry = _LayerContinuousGeometry(
-            u, self._continuous_scales, message_chunk,
-            reuse=self._reuse_continuous_geometry)
-        if self.local_active:
-            z = self._local_residual(z, mask, geometry, message_chunk)
-        z = self._cross_residual(z, u, mask, observation_features,
-                                 observation_xyz, observation_mask, attention_chunk,
-                                 observation_keys, observation_input)
-        z = self._self_residual(z, u, mask, geometry, message_chunk, attention_chunk)
-        geometry.release_scale_geometry()
-        return self._ffn_and_reference(z, u)
+                     observation_keys, observation_input, cross_active):
+        geometry = None
+        if self._continuous_consumers:
+            geometry = _LayerContinuousGeometry(
+                u, self._continuous_scales, message_chunk,
+                reuse=self._continuous_consumers > 1)
+        return self._run_layer(
+            z, u, mask, observation_features, observation_xyz, observation_mask,
+            message_chunk, attention_chunk, observation_keys, observation_input,
+            cross_active, geometry=geometry, run=_direct)
 
     def forward(self, z, u, mask, observation_features, observation_xyz,
                 observation_mask, message_chunk, attention_chunk, *,
-                use_checkpoint=False, observation_keys=None, observation_input=None):
+                use_checkpoint=False, observation_keys=None, observation_input=None,
+                cross_active=None):
+        # Standalone layer calls can derive their own mask. The encoder
+        # shares the exact same mask with all of its layers and replays.
+        if cross_active is None:
+            has_key = (observation_mask.any(dim=-1) if observation_keys is None
+                       else observation_keys.has_key)
+            cross_active = mask & has_key[:, None]
         args = (z, u, mask, observation_features, observation_xyz,
                 observation_mask, message_chunk, attention_chunk,
-                observation_keys, observation_input)
+                observation_keys, observation_input, cross_active)
         if not checkpoint_allowed(use_checkpoint):
             return self._whole_layer(*args)
-        # Keep the original whole-layer streaming checkpoint for large
-        # geometry or a layer without multiple geometry consumers. For
-        # eligible layers, separate geometry construction and residuals
-        # so the local and self CGC graphs need not be reconstructed at
-        # once. Never pass a mutable lazy cache between checkpoint frames.
-        def cp(fn, *inputs):
-            return checkpoint(fn, *inputs, use_reentrant=False, preserve_rng_state=True)
+        # Keep whole-layer streaming for large geometry or fewer than two
+        # CGC consumers. A small reusable geometry gets one immutable
+        # explicit checkpoint output, shared by all residual replay frames.
+        cp = partial(checkpoint, use_reentrant=False, preserve_rng_state=True)
         if not _continuous_geometry_reusable(
-                u, self._continuous_scales, reuse=self._reuse_continuous_geometry):
+                u, self._continuous_scales, reuse=self._continuous_consumers > 1):
             return cp(self._whole_layer, *args)
         geometry = cp(_prepare_continuous_checkpoint_geometry, u,
                       self._continuous_scales, message_chunk)
-        if self.local_active:
-            z = cp(self._local_residual, z, mask, geometry, message_chunk)
-        z = cp(self._cross_residual, z, u, mask, observation_features,
-               observation_xyz, observation_mask, attention_chunk,
-               observation_keys, observation_input)
-        z = cp(self._self_residual, z, u, mask, geometry, message_chunk, attention_chunk)
-        return cp(self._ffn_and_reference, z, u)
+        return self._run_layer(*args, geometry=geometry, run=cp)
 
 
 class StructureEncoder(nn.Module):
@@ -197,8 +214,15 @@ class StructureEncoder(nn.Module):
         self.output_norm = nn.LayerNorm(dim) if cfg["output_norm"] else nn.Identity()
         self._spatial_bias = cfg["attention"]["spatial_bias"]
 
-    def initial_tokens(self, observation: MemoryBank):
-        global_feature = masked_mean(observation.features, observation.mask)
+    def initial_tokens(self, observation: MemoryBank, *, prepared_features=None):
+        # The same live zero-padded observation input serves the global
+        # mean and each independent attention K/V affine. For a zero-layer
+        # encoder only the mean is needed; no attention preparation.
+        if prepared_features is None:
+            global_feature = masked_mean(observation.features, observation.mask)
+        else:
+            global_feature = zero_masked_mean(
+                prepared_features, observation.mask.sum(dim=-1, keepdim=True))
         z = self.queries[None] + self.global_projection(global_feature)[:, None]
         delta = self.reference_init(z)
         with fp32(delta):
@@ -209,23 +233,26 @@ class StructureEncoder(nn.Module):
     def forward(self, observation: MemoryBank, *, compute, use_checkpoint=False,
                 observation_keys=None, observation_input=None):
         """Read the bank, optionally using the owning encode's live preparation."""
-        z, u, mask = self.initial_tokens(observation)
-        # Observation keys never move across structure layers. In contrast,
-        # U is updated by each layer and must remain a live per-layer query.
-        # Share only the immutable bank preparation, not projections, query
-        # geometry, learned bias or the structure self-attention layout.
-        # Explicit checkpoint inputs retain the upstream mask VJP.
-        if len(self.layers) > 1:
+        # Observation keys never move across structure layers. Prepare
+        # once even for a single layer, outside checkpoint replay, and
+        # reuse the live masked feature bank for the global mean. The
+        # model may already have prepared these inputs for both memories.
+        if self.layers:
             if observation_keys is None:
                 observation_keys = prepare_attention_keys(
                     observation.xyz, observation.mask, spatial_bias=self._spatial_bias)
             if observation_input is None:
                 observation_input = prepare_attention_features(
                     observation.features, observation.mask)
-        for layer in self.layers:
-            z, u = layer(z, u, mask, observation.features, observation.xyz,
-                         observation.mask, compute["geometry_message_chunk"],
-                         compute["attention_query_chunk"], use_checkpoint=use_checkpoint,
-                         observation_keys=observation_keys,
-                         observation_input=observation_input)
+        z, u, mask = self.initial_tokens(observation, prepared_features=observation_input)
+        if self.layers:
+            cross_active = mask & observation_keys.has_key[:, None]
+            message_chunk = compute["geometry_message_chunk"]
+            attention_chunk = compute["attention_query_chunk"]
+            replay = checkpoint_allowed(use_checkpoint)
+            for layer in self.layers:
+                z, u = layer(z, u, mask, observation.features, observation.xyz,
+                             observation.mask, message_chunk, attention_chunk,
+                             use_checkpoint=replay, observation_keys=observation_keys,
+                             observation_input=observation_input, cross_active=cross_active)
         return MemoryBank(self.output_norm(z), u, mask)

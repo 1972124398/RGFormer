@@ -2,6 +2,23 @@
 
 本文件只保留当前基线及最近有效 EC 的摘要。EC-347 及此前的完整施工报告、历史检查输出和旧版记录均由 Git 历史追溯，不再持续累积到活动文档。
 
+## R53 / EC-403 · Structure Encoder 连续参考与层序
+
+**生产变化：**
+
+- `rgformer/structure.py:StructureLayer` 使用唯一 `_run_layer` 层序，普通、整层流式 replay 和分段 replay 不再各自维护一套残差执行顺序。依次执行已启用的 local CGC→CA→EMA 门控残差、观测全 key cross 门控残差、pre-CGC→结构 self-attention→post-CGC 门控残差、SwiGLU FFN 残差，最后以原 feature MLP 和 FP32 `U + step*tanh(delta)` 更新参考。独立 PreNorm、门、LayerScale、Dropout 及原 RNG 次序保持。
+- 从实际注册的 local/pre/post CGC 和 EMA group bank 统计消费者（共享组为一次 batched reader，独立组逐 bank 计算），而不是再按配置推演。无 CGC 时彻底跳过连续几何对象、半径和描述构造；只有 CA 或零深度 EMA 的 local 分支仍执行。单消费者或超预算仍按整层流式非重入 checkpoint；小容量多消费者仍使用 R45 的独立 checkpoint 构造不可变几何输入。普通路径的 lazy cache 只属于当前层，并在 FFN/U 更新前释放；新一层重新使用更新后的 live U。不缓存学习投影或截断全对结构图。
+- `StructureEncoder` 对任意正层数（包含单层）在 replay 外一次准备实际 Observation layout/有效特征，使用同一个 live 预掩码 bank 完成初始 FP32 masked mean 与各层独立 K/V 输入；若由 `RGFormer.encode` 提供共享输入则直接沿用。零层只有初始查询及参考构造，不额外准备 attention。一次计算 cross-active mask 并显式传入各层/replay；保留 cross LayerNorm 前清除无效 token，因 attention 与 gate 已在各自 affine 输入处隔离无效行，删除 norm 后重复 mask。真实空观测的 cross residual 和参数梯度为零，初始全局投影的 bias 仍按原公式执行。
+- 参数构造、六模块归属、默认配置、CLI、DESIGN/DATA_SPEC 均未修改。保持层间/跨步普通一阶梯度、全 key 读、无观察时的学习结构，以及模块级零层/关闭 local/零深度 CA 和 EMA。新增零层、无 CGC 多种 local 开关、最后有效观测 key 的特征和位置梯度、空样本对 cross 参数的零梯度以及实际 replay 功能覆盖。
+
+**实际功能证据：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0。`TestStructureMemory` 全类 11 项，加 `TestIncrementalIntegration` 跨模块 Observation 共享正式监督与 bias/padding/lifetime 2 项，以及 `TestDualMemoryIntegration` CPU checkpoint/RNG/chunk 1 项，合计 14 项通过、0 失败、0 跳过。包括 CPU BF16、冻结输入梯度、真实共享/独立 EMA、整层/分段 replay、初始 Z/U 和层序公式、跨层更新梯度、非有限 padding 与全 key 读。未运行完整历史套件或独立旧权重 strict-load 对照；参数构造未变。
+
+**实际训练：** `python diagnose.py train --config configs/smoke.yaml --device cpu --ema-device cpu --updates 1 --skip-generation --output <独立临时目录>`，退出码 0、`status=completed`、版本 4.1.403。原五样本 SQLite fixture，sample_004（64 有效点/1 板）→sample_005（3 有效点/2 板）；2 draw、2 micro-batch、2 backward、5 decode step、1 次实际 AdamW 与 Weight EMA update（`ema_updated=true`）。`loss=0.4004482925`、`loss_plate=0.2877392992`、`loss_eos=1.1270900369`、`grad_norm=0.2804075181`，与 EC-402 一致。CPU update 实际区间 0.786 s，不据单次运行宣称加速或真实学习。外部 spreadsheet runtime 启动警告未影响测试或诊断成功退出；生成按命令跳过。
+
+**边界：** 本轮只完成 R53。目标 CUDA/BF16 真实初始池化共享输入的梯度归约、各层 live U、连续全对/观测全 key、单层与小容量 split/大容量 streaming checkpoint 的正确性及实际显存吞吐，随既定真实工业训练和正式容量统一验收。当前无 CUDA、tensorboard、plyfile；真实工业学习、自主 EOS、日志/PLY、独立部署及 R11 既有待验保持开放。不增设重复工程审计轮，不打包临时训练输出或权重。
+
+**下一轮：** R54 / EC-404 / v4.1.404，历史几何编码与关系偏置。
+
 ## R52 / EC-402 · Observation Memory 采样与插值
 
 **生产变化：**
