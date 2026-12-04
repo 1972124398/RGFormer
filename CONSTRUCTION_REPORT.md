@@ -2,6 +2,23 @@
 
 本文件只保留当前基线及最近有效 EC 的摘要。EC-347 及此前的完整施工报告、历史检查输出和旧版记录均由 Git 历史追溯，不再持续累积到活动文档。
 
+## R44 / EC-394 · GC 多尺度、统计及输出融合
+
+**生产变化：**
+
+- `rgformer/convolution.py:GeometryConvolution._aggregate_chunk` 使用原生 FP32 `masked_softmax` 与 `_weighted_message_sum` 完成尺度消息融合及可选未加权均值融合。两者共用同一组尺度门权重；使用 gate 输入末尾的只读 `[B,G,Q,S,d]` view 复用消息数据，避免额外一次 scale message stack。保留 FP32 中心特征、独立每尺度 kernel/position/weight MLP、共享一次源点 Wv 和每尺度一次 live 点 bank、全邻域前缀及 anchor chunk 内最终投影。GC 不再进入旧 softmax contraction 的极端方向/微小量恢复；CGC 的旧入口保留至 R46。
+- `GeometryConvolution` 直接用静态有效数确定尺度 mask 与可选均值分母，不再在每层/组的每个 anchor chunk 对完整邻居 mask 重复 sum/any。尺度门与共享统计 MLP 使用同一个全空条件；MLP 已负责输入、隐藏及最终 affine 的 mask，删除重复统计输出 mask。全空尺度时融合消息、统计、可选均值为零，实际有效锚点仍输出 W_o[v_i,0,0]（可选均值为额外零项）及 bias；只有 padding 锚点的最终输出清零。有效零权重不等于空尺度。
+- `rgformer/neighborhood.py:PreparedNeighborhood` 为轻量有序尺度选择，去掉按完整尺度列表缓存 wrapper 的 `_prepared`。单尺度记录按 `(K,radius_factor,use_eigenvalues)` 复用，新增 `[B,M_dst,1]` 的整数有效数（每锚点每尺度 8 字节），由统计阶段的同一次 mask count 生成，既保留精确计数也减少学习层重复归约。保留全样本半径、配置 K 的密度分母、12/15 维统计、重复尺度顺序、同集合/跨集合最大 K 及原有静态有界缓存预算；描述缓存键简化为固定尺度配置与锚点块，不再区分其他尺度的最大 K，通过同一 canonical scale 对象确认所有权。不同半径/统计配置/块或外部传入记录不错误复用，live geometry 仍不缓存可微描述；不缓存任何学习结果。
+- 正式 DESIGN/DATA_SPEC、网络、参数归属及 state_dict 键/形状、配置、训练/推理接口均未改变。保留普通 FP32 舍入而非位级精确补偿；两个共享 GC/CGC 旧尺度极端测试仅保留 CGC 分支供 R46，原 GC 未加权均值极端抵消用例改为普通带符号消息及真实梯度；新增独立公式的实际 GC 多尺度用例，验证部分有效尺度、真实中心非零的全空邻域、padding、重复 K、可选均值开/关及分组、统计和全部学习参数梯度。
+
+**实际功能证据：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0。29 项直接相关 CPU 功能方法最终全部通过（7.548 s，0 失败、0 跳过）。包括全 TestNeighborhood、独立 FP64 GC 公式和原参数一阶梯度、FP32/BF16、同集合/跨集合、部分/全空尺度、重复 K 与独立参数、单邻居/重复点、零权重、NaN padding、实际多尺度分块 checkpoint、训练模式 dropout/RNG 及真实 Encoder 多层静态描述复用。首次新增用例对独立 Linear 的不同 batch 形状错误要求逐位相等，最大普通舍入差约 2.98e-8；已调整至普通 FP32 容差，未改变生产公式，最终全部通过。未执行完整历史套件和条件 CUDA 分支，未重新执行留待 R46 的旧 CGC 极端专项。
+
+**实际训练：** `python diagnose.py train --config configs/smoke.yaml --device cpu --ema-device cpu --updates 1 --skip-generation --output <独立临时目录>`，退出码 0、`status=completed`、版本 4.1.394。原五样本 SQLite `rgformer_construction_fixture_v1`，独立抽样 seed `3147289516606765188`；依次 sample_004（64 有效点/1 板）、sample_005（3 有效点/2 板），2 draw、2 micro-batch、2 backward、5 个 N+1 decode step、1 真实 AdamW 与 1 Weight EMA update（`ema_updated=true`）。`loss=0.4004482925`、`loss_plate=0.2877392992`、`loss_eos=1.1270900369`、`grad_norm=0.2804075181`，与 EC-393 记录一致。实际 CPU update 区间 0.785 s，不据此声称性能提升。解释器外部 spreadsheet runtime warmup 警告未影响测试与训练最终成功退出。
+
+**边界：** 本轮新增整数有效数与缩减静态缓存键是资源取舍；真实工业资源收益及 CUDA/BF16 峰值显存、吞吐仍需实测。普通 FP32 乘积/求和和原生一阶梯度为本轮契约，旧 GC 尺度融合次正规、强抵消及专用 JVP 不再恢复，不列为待验。当前 CUDA 不可用、`tensorboard`/`plyfile` 缺失；实际目标 Windows/CUDA BF16、正式容量、工业学习、自主 EOS、日志/PLY、部署和 R11 既有待验保持开放。本次生成跳过，不宣称模型收敛。训练临时输出、模型权重不打包。
+
+**下一轮：** R45 / EC-395 / v4.1.395，CGC 连续几何构造。仅完成 R44，不提前施工 R45。
+
 ## R43 / EC-393 · GC 距离权重与归一化
 
 **生产变化：**

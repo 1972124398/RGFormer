@@ -7822,12 +7822,18 @@ class TestObservationHierarchy(unittest.TestCase):
                 for x,y,z in zip(av,bv,ev):
                     torch.testing.assert_close(x,y,rtol=0,atol=0)
                     torch.testing.assert_close(x,z,rtol=0,atol=0)
-            # Distinct scale configuration or maxK/chunk must not read
-            # a cached array of incompatible geometry.
+            # Same scale and block are reusable across overlapping K
+            # lists, regardless of the caller's maximum prefix.
+            small = cached.prepare([2], **opts)
+            same = tuple(cached.iter_message_geometry(small, 0, 2, 2))
+            self.assertIs(same[0][0], a[0][0])
+            self.assertIs(same[0][1], a[0][1])
+            # Foreign metadata and incompatible configuration/chunks
+            # cannot read this owned descriptor.
             for altered, start, end, k in (
                     (cached.prepare([2,4],**dict(opts,radius_factor=.5)),0,2,4),
                     (cached.prepare([2,4],**dict(opts,use_eigenvalues=True)),0,2,4),
-                    (cached.prepare([2],**opts),0,2,2),
+                    (q,0,2,4),
                     (p,2,4,4),(p,0,1,4)):
                 result = tuple(cached.iter_message_geometry(altered,start,end,k))
                 self.assertIsNot(result[0][0],a[0][0])

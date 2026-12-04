@@ -189,7 +189,8 @@ class GeometryConvolution(nn.Module):
         center = center_v[:, :, start:end]
         neighbor = gather_tokens(v, indices)
         center_idx = geometry.center_indices[:, start:end]
-        messages, means, validity, stats = [], [], [], []
+        messages, validity, stats = [], [], []
+        means = [] if self.include_unweighted_mean else None
         scale_geometry = geometry.iter_message_geometry(prepared, start, end, max_k)
         for (eta, radial), scale, static, (left_bank, right_bank) in zip(
                 scale_geometry, self.scales, prepared.scales, projected):
@@ -214,31 +215,35 @@ class GeometryConvolution(nn.Module):
                 # first derivatives use native FP32 operations.
                 normalized = _normalize_gc_weights(w, valid_edge)
                 messages.append(_weighted_message_sum(normalized, m))
-                if self.include_unweighted_mean:
-                    count = mask.sum(dim=-1).clamp_min(1)[:, None, :, None].float()
-                    means.append(zero_masked_mean(m, count))
-            validity.append(mask.any(dim=-1))
+                count = static.count[:, start:end]
+                if means is not None:
+                    means.append(zero_masked_mean(m, count[:, None]))
+            # The exact static count also determines scale validity. Do not
+            # reduce the neighbor mask again for every GC layer/group.
+            validity.append(count.squeeze(-1) > 0)
             stats.append(static.stats[:, start:end])
-        valid_scale = torch.stack(validity, dim=-1)[:, None]
-        # Neither the gate nor the statistics branch contributes on a
-        # fully empty row. Mask before their learned transforms too.
-        # A valid anchor with no neighbors still retains its center
-        # feature in the final W_o[v_i,0,0].
-        has_scale = valid_scale.any(dim=-1)
-        logits = self.scale_gate(torch.cat((center.float(), *messages), dim=-1),
-                                 valid=has_scale)
-        stat = self.statistics(torch.cat(stats, dim=-1), valid=has_scale[:, 0])
+
+        valid_scale = torch.stack(validity, dim=-1)  # [B,Q,S]
+        has_scale = valid_scale.any(dim=-1)          # [B,Q]
+        # One concatenation supplies the gate and a read-only view of its
+        # scale messages, in original configured order (including repeats).
+        center = center.float()
+        gate_input = torch.cat((center, *messages), dim=-1)
+        scale_values = gate_input[..., self.bottleneck_dim:].unflatten(
+            -1, (len(self.scales), self.bottleneck_dim))
+        # MLP masks input, hidden rows and final affine. In particular an
+        # empty neighborhood gets neither a biased stats feature nor any
+        # scale weight, but its center feature and W_o bias remain live.
+        logits = self.scale_gate(gate_input, valid=has_scale[:, None])
+        stat = self.statistics(torch.cat(stats, dim=-1), valid=has_scale)
         with fp32(v):
-            alpha = masked_softmax(logits, valid_scale)
-            fused = _scale_gate_weighted_messages(
-                logits, alpha, torch.stack(messages, dim=-2), valid=valid_scale)
-            # A biased stats MLP must not introduce a nonzero empty-neighborhood feature.
-            stat = stat.float().masked_fill(~valid_scale[:, 0].any(dim=-1)[..., None], 0)
-            stat = stat[:, None].expand(-1, v.shape[1], -1, -1)
-            parts = [center.float(), fused, stat]
-            if self.include_unweighted_mean:
-                parts.append(_scale_gate_weighted_messages(
-                    logits, alpha, torch.stack(means, dim=-2), valid=valid_scale))
+            alpha = masked_softmax(logits, valid_scale[:, None])
+            fused = _weighted_message_sum(alpha, scale_values)
+            stat = stat.float()[:, None].expand(-1, v.shape[1], -1, -1)
+            parts = [center, fused, stat]
+            if means is not None:
+                # Reuse the *same* gate for the optional unweighted mean.
+                parts.append(_weighted_message_sum(alpha, torch.stack(means, dim=-2)))
         y = self.out(torch.cat(parts, dim=-1))
         return zero_invalid(y, geometry.anchor_mask[:, start:end])
 

@@ -102,19 +102,26 @@ def _query_knn_chunk(query, source, query_mask, source_mask, k, *, distance_mode
 
 @dataclass(frozen=True)
 class ScaleGeometry:
-    k: int
+    key: tuple[int, float, bool]  # configured K, radius factor, eigenvalue mode
     radius: torch.Tensor          # [B]
     mask: torch.Tensor            # [B,M_dst,min(k,M_src)]
     rms: torch.Tensor             # [B,M_dst,1], empty -> EPS
     stats: torch.Tensor           # [B,M_dst,12 or 15], empty -> zero
+    count: torch.Tensor           # [B,M_dst,1], exact valid neighbor count
+
+    @property
+    def k(self):
+        return self.key[0]
 
     @property
     def valid(self):
-        return self.mask.any(dim=-1)
+        return self.count.squeeze(-1) > 0
 
 
 @dataclass(frozen=True)
 class PreparedNeighborhood:
+    """Lightweight ordered scale selection, not another geometry cache."""
+
     scales: tuple[ScaleGeometry, ...]
 
     @property
@@ -142,7 +149,7 @@ def _median_valid(values, valid):
     return a * 0.5 + b * 0.5
 
 
-def _scale_statistics(delta, distance, mask, k, use_eigenvalues):
+def _scale_statistics(delta, distance, mask, k, use_eigenvalues, *, count=None):
     """DESIGN §3.2: masked FP32 RMS and population covariance.
 
     Called inside disabled autocast, on one bounded anchor chunk.
@@ -150,7 +157,8 @@ def _scale_statistics(delta, distance, mask, k, use_eigenvalues):
     neighbor must not contribute to any of the moments.
     """
     valid = mask[..., None]
-    count = mask.sum(dim=-1, keepdim=True)
+    if count is None:
+        count = mask.sum(dim=-1, keepdim=True)
     denom = count.clamp_min(1).float()
     d = distance.masked_fill(~mask, 0)
     # RMS = ||d / sqrt(n)||_2. Dividing before the norm also avoids
@@ -213,7 +221,6 @@ class Neighborhood:
         self.anchor_mask = anchor_mask
         self.center_indices = center_indices.masked_fill(~anchor_mask, 0)
         self.max_neighbors = max_neighbors
-        self._prepared: dict[tuple, PreparedNeighborhood] = {}
         self._scales: dict[tuple[int, float, bool], ScaleGeometry] = {}
         # The encoder constructs one static object per ordered anchor set.
         # Do not keep an autograd graph or cache across independent inputs.
@@ -284,20 +291,18 @@ class Neighborhood:
         """
         cache = (self._cache_static_messages and
                  torch.is_inference_mode_enabled() == self._message_inference_mode)
-        # ScaleGeometry instances are owned by _scales for the lifetime of
-        # this Neighborhood, so their identity cannot be recycled here.
-        # Restrict reuse to those instances, not arbitrary caller metadata.
-        owned = {id(scale) for scale in self._scales.values()} if cache else ()
         delta = distance = None
-        edge_count = min(max_k, self.indices.shape[-1])
         for static in prepared.scales:
-            key = (id(static), start, end, edge_count)
-            reusable = cache and id(static) in owned
+            length = static.mask.shape[-1]
+            # A fixed scale prefix is independent of the other scales in
+            # this GC. Reuse it across overlapping scale selections, even
+            # when their maximum K differs. Do not accept foreign metadata.
+            key = (static.key, start, end)
+            reusable = cache and self._scales.get(static.key) is static
             pair = self._message_geometry.get(key) if reusable else None
             if pair is None:
                 if delta is None:
                     _, delta, distance, _ = self.raw_edges(start, end, max_k)
-                length = static.mask.shape[-1]
                 eta = observation_descriptor(delta[..., :length, :],
                                              distance[..., :length],
                                              static.mask[:, start:end],
@@ -329,9 +334,6 @@ class Neighborhood:
         if (not neighbors or min(neighbors) < 1 or max(neighbors) > self.max_neighbors
                 or not math.isfinite(radius_factor) or radius_factor <= 0 or message_chunk < 1):
             raise ValueError("invalid scale configuration or insufficient maximum K")
-        key = (neighbors, radius_factor, use_eigenvalues)
-        if key in self._prepared:
-            return self._prepared[key]
         keys = tuple((k, radius_factor, use_eigenvalues) for k in neighbors)
         missing = tuple(k for k in dict.fromkeys(keys) if k not in self._scales)
         if missing:
@@ -349,6 +351,7 @@ class Neighborhood:
                 masks = [[] for _ in missing]
                 scales = [[] for _ in missing]
                 stats = [[] for _ in missing]
+                counts = [[] for _ in missing]
                 for start in range(0, self.anchor_count, message_chunk):
                     end = min(start + message_chunk, self.anchor_count)
                     _, delta, distance, valid = self.raw_edges(start, end, max(lengths))
@@ -357,23 +360,25 @@ class Neighborhood:
                         # radius boundary and exact selected relative geometry.
                         mask = (valid[..., :length] &
                                 (self.distances[:, start:end, :length] <= radius[:, None, None]))
+                        count = mask.sum(dim=-1, keepdim=True)
                         rms, stat = _scale_statistics(delta[..., :length, :],
                                                       distance[..., :length], mask, k,
-                                                      use_eigenvalues)
+                                                      use_eigenvalues, count=count)
                         masks[i].append(mask)
                         scales[i].append(rms)
                         stats[i].append(stat)
+                        counts[i].append(count)
                 # Publish only after all missing scales are complete. An
                 # exception leaves previously prepared scales untouched.
                 new_scales = {
-                    scale_key: ScaleGeometry(scale_key[0], radius, torch.cat(m, dim=1),
-                                             torch.cat(r, dim=1), torch.cat(s, dim=1))
-                    for scale_key, radius, m, r, s in zip(missing, radii, masks, scales, stats)
+                    scale_key: ScaleGeometry(scale_key, radius, torch.cat(m, dim=1),
+                                             torch.cat(r, dim=1), torch.cat(s, dim=1),
+                                             torch.cat(count, dim=1))
+                    for scale_key, radius, m, r, s, count in zip(
+                        missing, radii, masks, scales, stats, counts)
                 }
                 self._scales.update(new_scales)
-        prepared = PreparedNeighborhood(tuple(self._scales[k] for k in keys))
-        self._prepared[key] = prepared
-        return prepared
+        return PreparedNeighborhood(tuple(self._scales[k] for k in keys))
 
 
 def _plain_geometry(*tensors):
