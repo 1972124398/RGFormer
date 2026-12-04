@@ -2,6 +2,23 @@
 
 本文件只保留当前基线及最近有效 EC 的摘要。EC-347 及此前的完整施工报告、历史检查输出和旧版记录均由 Git 历史追溯，不再持续累积到活动文档。
 
+## R55 / EC-405 · 增量缓存与 Decoder Block
+
+**生产变化：**
+
+- `Decoder` 在构造时解析固定 heads/head_dim、卷积 context 与 pre/post 层数；统一在外部 `_validate_step` 检查位置、BOS/ADD 输入、FP32 中心/法向前缀、各层 K/V 必要 shape/device/dtype、卷积缓存数量及 shape/device。删除 `DecoderBlock.validate_state` 的每层每步模块遍历及重复布局推导。不读取张量数值、不引入设备同步或可信状态旁路；错误缓存仍在进入计算前拒绝。正式各层使用同一配置但参数独立。
+- `CausalConvUnit` 在 BOS 直接用原生 `F.pad` 按当前 feature dtype 左填充；后续用 `torch.cat` 追加 live 输入，独立 clone 最近 `dilation*(kernel_size-1)` 输入后缀，不缓存输出；width1 独立真空 tensor 无输入存储或 autograd 边。历史 Attention 继续函数式 K/V cat，读取包括当前 token 的全部合法前缀，`is_causal=False`，BOS 不计几何历史，候选板不提前进入缓存。完整训练图不 detach、不 in-place、不截断 BPTT、不设置历史长度上限。
+- `Decoder.forward` 每步解析 checkpoint 开关一次，使用 encode 已准备的固定双记忆 key layout；仅对直接构造且未提供 layout 的 Memory 在 step 外层一次补齐。两组分支有效 mask 从固定 has_key 得到并显式传给所有层和非重入 replay，`MemoryRead` 复用该 mask 处理空间参考 MLP；保留独立直接调用的 fallback。Structure/Observation PreNorm 前仍隔离空读，取消 norm 后重复 mask（reference MLP、Attention Q 与 gate 均在 affine 前自行隔离无效行）。保留 pre-conv/ChannelGate→HistoryAttention/组门→Structure→Observation/组门→post-conv→FFN 六残差、原归一化、LayerScale、Dropout/RNG 次序和固定投影/跨步梯度。
+- 新增真正启用六残差、双 pre/post 膨胀 depthwise 卷积、七 token、多头完整前缀与混合空观测的增量/全序列因果公式对照。逐 token 及最终 K/V、各单元输入后缀均比较；仅末 token 监督比较最早输入及原参数梯度。沿用 width1、普通/分组/膨胀卷积、错误缓存拒绝、真实多步预测梯度、空 memory 隔离及 checkpoint/BF16 用例。不改参数注册、state_dict schema、正式容量、CLI、配置、DESIGN/DATA_SPEC 或训练目标。
+
+**实际功能证据：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0。`TestDecoderMath` 18 项，`TestEmptyMemoryResiduals.test_decoder_observation_gate_with_mixed_empty_keys` 1 项，`TestIncrementalIntegration` 的固定 K/V 跨步梯度、checkpoint equivalence（含冻结 Decoder）及 CPU BF16 4 项，共 23 项通过、0 失败、0 跳过。完整历史套件及独立旧权重 strict-load 未运行；参数构造未改。
+
+**实际训练：** `python diagnose.py train --config configs/smoke.yaml --device cpu --ema-device cpu --updates 1 --skip-generation --output <独立临时目录>`，退出码 0、`status=completed`、版本 4.1.405。原五样本 SQLite fixture，sample_004（64 有效点/1 板）→sample_005（3 有效点/2 板）；2 draw、2 micro-batch、2 backward、5 decode step、1 次真实 AdamW/Weight EMA update（`ema_updated=true`）。`loss=0.4004482925`、`loss_plate=0.2877392992`、`loss_eos=1.1270900369`、`grad_norm=0.2804075181`，与 EC-404 一致。CPU update 区间 0.764 s，不据单次运行宣称加速或学习。外部 spreadsheet runtime 启动警告未影响测试及诊断成功退出；生成按命令跳过。
+
+**边界：** 本轮只完成 R55。外部保留必要的缓存元数据检查，不以跳过保护或截断训练图为优化。目标 Windows/CUDA BF16 的真实缓存 dtype、原生左填充、全历史和长序列跨步梯度、固定双记忆、checkpoint RNG/冻结路径及正式容量显存吞吐随既定统一验收。当前无 CUDA、tensorboard、plyfile；完整历史套件、独立旧权重 strict-load、真实工业学习、自主 EOS、日志/PLY、独立部署及 R11 已有事项继续开放。不增加独立工程审计，不打包临时训练产物。
+
+**下一轮：** R56 / EC-406 / v4.1.406，整网接口和预测头接线。
+
 ## R54 / EC-404 · 历史几何编码与关系偏置
 
 **生产变化：**

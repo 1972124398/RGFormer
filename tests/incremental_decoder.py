@@ -10,7 +10,7 @@ import torch
 from torch.nn import functional as F
 
 from rgformer.config import load_training_config, MODULE_GROUPS
-from rgformer.decoder import (CausalConvUnit, Decoder, HistoryEncoder, HistoryAttention,
+from rgformer.decoder import (CausalConvUnit, Decoder, DecoderBlock, HistoryEncoder, HistoryAttention,
                               PredictionHeads, MemoryRead, ChannelGate, history_relations, sinusoidal_position)
 from rgformer.geometry import Plate, history_geometry, parameterize_plate
 from rgformer.components import four_corner_mean, fp32
@@ -609,6 +609,81 @@ class TestDecoderMath(unittest.TestCase):
         self.assertEqual(new_state.layers[0].pre_conv,())
         self.assertEqual(new_state.layers[0].post_conv,())
         self.assertEqual(new_state.layers[0].key.shape,(2,2,1,4))
+
+    def test_enabled_block_full_sequence_residuals_and_cache_gradients(self):
+        cfg = deepcopy(self.dec)
+        cfg["relation_bias"]["enabled"] = False
+        cfg["cross_attention"]["spatial_bias"] = True
+        cfg["causal_conv"].update(pre_layers=2, post_layers=2, kernel_size=3,
+                                  dilation=2, groups="depthwise")
+        cfg["channel_gate"]["enabled"] = True
+        cfg["self_attention_gate"]["enabled"] = True
+        cfg["memory_gate"]["enabled"] = True
+        model_cfg = self.cfg["model"]
+        a = DecoderBlock(cfg, model_cfg["structure_encoder"]["dim"],
+                         model_cfg["memory"]["dim"]).eval()
+        b = deepcopy(a)
+        memories = banks(model_cfg)
+        kv_a, kv_b = a.project_memory(memories), b.project_memory(memories)
+        x = torch.randn(2, 7, cfg["dim"], requires_grad=True)
+        xx = x.detach().clone().requires_grad_()
+        mask = torch.ones(x.shape[:2], dtype=torch.bool)
+
+        # Reference computes each convolution and causal self-attention
+        # over the full sequence, with the exact original residual order.
+        def conv_full(z, units):
+            suffixes = []
+            for unit in units:
+                inputs = F.pad(z.transpose(1, 2), (unit.context, 0))
+                suffixes.append(inputs[..., -unit.context:])
+                z = unit.dropout(unit.pointwise(
+                    unit.activation(unit.conv(inputs).transpose(1, 2))))
+            return z, suffixes
+
+        y, pre = conv_full(b.pre_norm(xx), b.pre_conv)
+        full = xx + b.pre_scale(b.channel_gate(y))
+        norm = b.self_norm(full)
+        attn = b.self_attention
+        q, k, v = (attn.heads_view(proj(norm)) for proj in (attn.q, attn.k, attn.v))
+        y = F.scaled_dot_product_attention(q, k, v, is_causal=True, dropout_p=0.)
+        y = attn.out(y.transpose(1, 2).reshape(2, 7, -1))
+        full = full + b.self_scale(b.self_gate(norm, y))
+        y = b.structure_read(b.structure_norm(full), memories.structure,
+                             kv_b.structure, mask, 3)
+        full = full + b.structure_scale(y)
+        norm = b.observation_norm(full)
+        y = b.observation_read(norm, memories.observation, kv_b.observation, mask, 3)
+        active = mask & memories.observation.mask.any(-1, keepdim=True)
+        full = full + b.observation_scale(b.memory_gate(norm, y, valid=active))
+        y, post = conv_full(b.post_norm(full), b.post_conv)
+        full = full + b.post_scale(y)
+        full = full + b.ffn_scale(b.ffn(b.ffn_norm(full)))
+
+        state = a.initial_state(kv_a)
+        outputs = []
+        for step in range(x.shape[1]):
+            old = state
+            token, state = a(x[:, step:step+1], state, None, memories.structure,
+                             memories.observation, kv_a, mask[:, step:step+1], 1)
+            outputs.append(token)
+            self.assertEqual(state.key.shape[-2], step+1)
+            torch.testing.assert_close(state.key[..., :step, :], old.key)
+            torch.testing.assert_close(state.value[..., :step, :], old.value)
+        torch.testing.assert_close(torch.cat(outputs, dim=1), full, rtol=3e-5, atol=4e-6)
+        torch.testing.assert_close(state.key, k, rtol=3e-5, atol=4e-6)
+        torch.testing.assert_close(state.value, v, rtol=3e-5, atol=4e-6)
+        for actual, expected in zip((*state.pre_conv, *state.post_conv), (*pre, *post)):
+            torch.testing.assert_close(actual, expected, rtol=3e-5, atol=4e-6)
+
+        # Only the last token contributes to the objective; the first
+        # token still receives gradients through causal convolution/K/V.
+        outputs[-1].square().sum().backward()
+        full[:, -1:].square().sum().backward()
+        self.assertGreater(x.grad[:, 0].abs().sum().item(), 0.)
+        torch.testing.assert_close(x.grad, xx.grad, rtol=5e-4, atol=8e-6)
+        for (name, pa), pb in zip(a.named_parameters(), b.parameters()):
+            self.assertIsNotNone(pa.grad, name)
+            torch.testing.assert_close(pa.grad, pb.grad, rtol=8e-4, atol=1e-5, msg=name)
 
     def test_prediction_head_initialization_and_fp32(self):
         cfg = self.cfg["model"]["prediction_heads"]

@@ -10,6 +10,7 @@ import math
 
 import torch
 from torch import nn
+from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
 from ._activation_checkpoint import checkpoint_allowed
@@ -25,6 +26,7 @@ from .memory import LayerMemoryKV, Memory, MemoryBanks
 
 
 class LayerState(NamedTuple):
+    """One layer's live K/V prefix and each causal unit's input suffix."""
     key: torch.Tensor
     value: torch.Tensor
     pre_conv: tuple[torch.Tensor, ...]
@@ -32,6 +34,7 @@ class LayerState(NamedTuple):
 
 
 class DecodeState(NamedTuple):
+    """Functional sequence state: BOS counts in K/V, never in geometry."""
     layers: tuple[LayerState, ...]
     centers: torch.Tensor  # [B,t,3], excluding BOS
     normals: torch.Tensor  # [B,t,3], excluding BOS
@@ -128,10 +131,12 @@ class CausalConvUnit(nn.Module):
     def forward(self, x, cache):
         current = x.transpose(1, 2)
         if self.context:
-            if cache.shape[-1] == 0:
-                cache = current.new_zeros(current.shape[0], current.shape[1], self.context)
-            inputs = torch.cat((cache, current), dim=-1)
-            # Clone the short suffix to avoid keeping a view of excess storage.
+            # BOS is the only step with an empty left context. Pad at
+            # the actual feature dtype; later steps append the live input.
+            inputs = (torch.cat((cache, current), dim=-1) if cache.shape[-1]
+                      else F.pad(current, (self.context, 0)))
+            # Own just the fixed input suffix, with its full autograd
+            # edge. Never cache the convolution output or detach the past.
             new_cache = inputs[..., -self.context:].clone()
         else:
             inputs = current
@@ -233,7 +238,7 @@ class MemoryRead(nn.Module):
             bank.features, bank.mask, prepared_features=prepared_features,
             use_checkpoint=use_checkpoint)
 
-    def forward(self, x, bank, kv, query_mask, query_chunk, key_layout=None):
+    def forward(self, x, bank, kv, query_mask, query_chunk, key_layout=None, *, active=None):
         if key_layout is None:
             key_layout = prepare_attention_keys(
                 bank.xyz, bank.mask, spatial_bias=self.reference is not None)
@@ -244,7 +249,8 @@ class MemoryRead(nn.Module):
             # Empty memory and padding queries have no read/reference
             # contribution. A late position mask cannot protect hidden MLP
             # activations or Linear weight gradients from ignored values.
-            active = query_mask & key_layout.has_key[:, None]
+            if active is None:
+                active = query_mask & key_layout.has_key[:, None]
             pos = self.reference(x, valid=active).float()
         return self.attention.attend_projected(x, pos, query_mask,
             bank.xyz, bank.mask, kv, query_chunk=query_chunk, key_layout=key_layout)
@@ -299,27 +305,6 @@ class DecoderBlock(nn.Module):
                           tuple(unit.empty(b, k) for unit in self.pre_conv),
                           tuple(unit.empty(b, k) for unit in self.post_conv))
 
-    def validate_state(self, state, batch, index, device):
-        """Validate cache metadata before a token can advance the sequence.
-
-        No tensor values are read and no CUDA synchronization is introduced.
-        The initial state is empty; after BOS every convolution has its full
-        fixed left context (including initial zeros).
-        """
-        shape = (batch, self.self_attention.heads, index, self.self_attention.head_dim)
-        if any(t.shape != shape or t.device != device for t in (state.key, state.value)):
-            raise ValueError("historical K/V cache shape or device does not match position")
-        if state.key.dtype != state.value.dtype:
-            raise ValueError("historical K/V cache dtypes differ")
-        for modules, caches in ((self.pre_conv, state.pre_conv),
-                                (self.post_conv, state.post_conv)):
-            if len(modules) != len(caches):
-                raise ValueError("causal convolution cache count does not match Decoder")
-            for unit, cache in zip(modules, caches):
-                expected = (batch, unit.conv.in_channels, unit.context if index else 0)
-                if cache.shape != expected or cache.device != device:
-                    raise ValueError("causal convolution cache shape or device does not match position")
-
     @staticmethod
     def _conv_stack(x, modules, caches):
         updated = []
@@ -332,9 +317,9 @@ class DecoderBlock(nn.Module):
         return x + scale(self.dropout(update))
 
     def forward(self, x, old, relations, structure, observation, kv, query_mask, query_chunk,
-                structure_keys=None, observation_keys=None):
-        # Direct block callers may omit layouts. The actual sequence always
-        # passes the prepared objects, including during checkpoint replay.
+                structure_keys=None, observation_keys=None, read_masks=None):
+        # Direct block callers may omit layouts/masks. A Decoder step
+        # prepares both once and shares them across all layer replays.
         if structure_keys is None:
             structure_keys = prepare_attention_keys(
                 structure.xyz, structure.mask,
@@ -343,6 +328,11 @@ class DecoderBlock(nn.Module):
             observation_keys = prepare_attention_keys(
                 observation.xyz, observation.mask,
                 spatial_bias=self.observation_read.reference is not None)
+        if read_masks is None:
+            read_masks = (query_mask & structure_keys.has_key[:, None],
+                          query_mask & observation_keys.has_key[:, None])
+        structure_active, observation_active = read_masks
+
         pre = old.pre_conv
         if self.pre_conv:
             y, pre = self._conv_stack(self.pre_norm(x), self.pre_conv, pre)
@@ -355,17 +345,18 @@ class DecoderBlock(nn.Module):
         # A read with no valid keys contributes exactly zero. Isolate its
         # pre-norm input and gate computation without changing the real
         # decoder token, self-history, fixed K/V or subsequent residuals.
-        structure_active = query_mask & structure_keys.has_key[:, None]
-        normalized = zero_invalid(
-            self.structure_norm(zero_invalid(x, structure_active)), structure_active)
+        # Mask before LayerNorm for its input/parameter gradients. The
+        # reference MLP, attention Q and memory gate already mask their
+        # own affine inputs; no second mask on the normalized token.
+        normalized = self.structure_norm(zero_invalid(x, structure_active))
         y = self.structure_read(normalized, structure, kv.structure,
-                                query_mask, query_chunk, structure_keys)
+                                query_mask, query_chunk, structure_keys,
+                                active=structure_active)
         x = self._residual(x, y, self.structure_scale)
-        observation_active = query_mask & observation_keys.has_key[:, None]
-        normalized = zero_invalid(
-            self.observation_norm(zero_invalid(x, observation_active)), observation_active)
+        normalized = self.observation_norm(zero_invalid(x, observation_active))
         y = self.observation_read(normalized, observation, kv.observation,
-                                  query_mask, query_chunk, observation_keys)
+                                  query_mask, query_chunk, observation_keys,
+                                  active=observation_active)
         x = self._residual(x, self.memory_gate(normalized, y, valid=observation_active),
                            self.observation_scale)
 
@@ -391,6 +382,15 @@ class Decoder(nn.Module):
         self.layers = nn.ModuleList(DecoderBlock(cfg, model_cfg["structure_encoder"]["dim"],
                                                 model_cfg["memory"]["dim"])
                                     for _ in range(cfg["layers"]))
+        # All layers use this configured cache layout, although their
+        # parameters and live cache tensors are independent. Resolve fixed
+        # metadata once rather than inspecting every conv module every step.
+        self._heads = cfg["heads"]
+        self._head_dim = cfg["head_dim"] or self.dim // self._heads
+        conv = cfg["causal_conv"]
+        self._conv_context = conv["dilation"] * (conv["kernel_size"] - 1)
+        self._pre_layers = conv["pre_layers"]
+        self._post_layers = conv["post_layers"]
 
     def prepare_memory(self, banks: MemoryBanks, *, use_checkpoint=False,
                        observation_keys=None, observation_features=None) -> Memory:
@@ -436,8 +436,13 @@ class Decoder(nn.Module):
                                  for layer, kv in zip(self.layers, memory.layer_kv)),
                            empty, empty.clone(), 0)
 
-    def forward(self, memory: Memory, state: DecodeState, prev_plate: Plate | None,
-                *, query_chunk: int, use_checkpoint=False):
+    def _validate_step(self, memory, state, prev_plate):
+        """Check caller-supplied metadata once, outside layer/checkpoint execution.
+
+        No data scans, synchronizations or per-unit module traversal.
+        Guard the sequence prefix and fixed layout so zip cannot silently
+        drop a layer/unit or consume a cache from the wrong position.
+        """
         index = state.next_index
         b = memory.observation.features.shape[0]
         device = memory.observation.features.device
@@ -448,16 +453,34 @@ class Decoder(nn.Module):
                 or any(t.dtype != torch.float32 or t.device != device
                        for t in (state.centers, state.normals))):
             raise ValueError("invalid incremental Decoder state")
-        for layer, old in zip(self.layers, state.layers):
-            layer.validate_state(old, b, index, device)
         if (prev_plate is None) != (index == 0):
             raise ValueError("BOS requires prev_plate=None; subsequent positions require the last ADD")
+        if prev_plate is not None:
+            prev_plate.validate_shapes(count=b, device=device)
+        kv_shape = (b, self._heads, index, self._head_dim)
+        conv_shape = (b, self.dim, self._conv_context if index else 0)
+        for old in state.layers:
+            if (old.key.shape != kv_shape or old.value.shape != kv_shape
+                    or old.key.device != device or old.value.device != device
+                    or old.key.dtype != old.value.dtype):
+                raise ValueError("historical K/V cache metadata does not match position")
+            if (len(old.pre_conv) != self._pre_layers
+                    or len(old.post_conv) != self._post_layers):
+                raise ValueError("causal convolution cache count does not match Decoder")
+            if any(cache.shape != conv_shape or cache.device != device
+                   for cache in (*old.pre_conv, *old.post_conv)):
+                raise ValueError("causal convolution cache metadata does not match position")
+        return index, b
+
+    def forward(self, memory: Memory, state: DecodeState, prev_plate: Plate | None,
+                *, query_chunk: int, use_checkpoint=False):
+        index, b = self._validate_step(memory, state, prev_plate)
+        use_checkpoint = checkpoint_allowed(use_checkpoint)
         centers, normals = state.centers, state.normals
         relations = None
         if prev_plate is None:
             token = self.bos[None].expand(b, -1)
         else:
-            prev_plate.validate_shapes(count=b, device=device)
             token = self.history_encoder(prev_plate, use_checkpoint=use_checkpoint)
             with fp32(centers):
                 centers = torch.cat((centers, prev_plate.center[:, None, :]), dim=1)
@@ -469,8 +492,7 @@ class Decoder(nn.Module):
                     # internal dot/norm/abs state on backward as well.
                     # Keep the original live prefixes and relation output;
                     # neither history nor the shared gradient is detached.
-                    if (checkpoint_allowed(use_checkpoint)
-                            and (centers.requires_grad or normals.requires_grad)):
+                    if use_checkpoint and (centers.requires_grad or normals.requires_grad):
                         relations = checkpoint(
                             history_relations, centers, normals,
                             use_reentrant=False, preserve_rng_state=True)
@@ -478,12 +500,24 @@ class Decoder(nn.Module):
                         relations = history_relations(centers, normals)
         x = (token + sinusoidal_position(index, self.dim, token)).unsqueeze(1)
         query_mask = torch.ones((b, 1), dtype=torch.bool, device=x.device)
+        structure_keys, observation_keys = memory.structure_keys, memory.observation_keys
+        # Normally these layouts were prepared at encode. Legacy/direct
+        # Memory construction may omit them; prepare once outside replay.
+        if structure_keys is None:
+            structure_keys = prepare_attention_keys(
+                memory.structure.xyz, memory.structure.mask, spatial_bias=self.spatial_bias)
+        if observation_keys is None:
+            observation_keys = prepare_attention_keys(
+                memory.observation.xyz, memory.observation.mask, spatial_bias=self.spatial_bias)
+        # The current token is valid for every sample. A branch is active
+        # exactly when its fixed memory has a key; share these mask views.
+        read_masks = (structure_keys.has_key[:, None], observation_keys.has_key[:, None])
         updated = []
         for layer, old, kv in zip(self.layers, state.layers, memory.layer_kv):
             args = (x, old, relations, memory.structure, memory.observation,
-                    kv, query_mask, query_chunk, memory.structure_keys,
-                    memory.observation_keys)
-            if checkpoint_allowed(use_checkpoint):
+                    kv, query_mask, query_chunk, structure_keys,
+                    observation_keys, read_masks)
+            if use_checkpoint:
                 x, new = checkpoint(layer, *args, use_reentrant=False, preserve_rng_state=True)
             else:
                 x, new = layer(*args)
