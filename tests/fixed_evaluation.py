@@ -350,6 +350,11 @@ class TestFixedEvaluation(unittest.TestCase):
             self.assertTrue(is_better(variant(.60002, .80002, .09994), base))
             self.assertFalse(is_better(variant(.60004, .80004, .10004), base))
             self.assertFalse(is_better(variant(.59994, 1., 0.), base))
+            low_iou = replace(base, metrics=dict(base.metrics, mean_volume_iou=.1))
+            high_iou = replace(base, metrics=dict(base.metrics, mean_volume_iou=.9))
+            self.assertEqual(ranking_key(low_iou), ranking_key(high_iou))
+            self.assertFalse(is_better(high_iou, low_iou))
+            self.assertFalse(is_better(low_iou, high_iou))
             with self.assertRaises(ValueError):
                 is_better(replace(base, eos_threshold=.9), base)
             with self.assertRaises(ValueError):

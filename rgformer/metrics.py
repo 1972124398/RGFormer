@@ -137,68 +137,6 @@ def _finite(a, what):
     return a
 
 
-# Legacy material-volume reductions only; R62 replaces these with native FP64.
-def _measure_parts(sizes):
-    """Area/volume as float64 mantissa and integer binary exponent.
-
-    Only ratios of measures are needed by DESIGN §7. Multiplying full
-    dimensions first can overflow or underflow even when every required
-    ratio is representable. Each mantissa product has just two or three
-    factors in [0.5, 1); no geometry or coordinate is rescaled.
-    """
-    mantissa, exponent = np.frexp(sizes)
-    product, shift = np.frexp(np.prod(mantissa, axis=1))
-    return product, exponent.sum(axis=1, dtype=np.int64) + shift
-
-
-def _sum_parts(mantissas, exponents):
-    """Sum nonnegative binary-scaled terms without materializing their scale.
-
-    Zero terms do not choose the common exponent. Products of mantissas
-    need not already be normalized (e.g. volume times sample fraction).
-    """
-    mantissas = np.asarray(mantissas, dtype=np.float64)
-    exponents = np.asarray(exponents, dtype=np.int64)
-    active = mantissas > 0
-    if not np.any(active):
-        return 0.0, 0
-    powers = exponents[active]
-    largest = int(powers.max())
-    total = math.fsum(np.ldexp(mantissas[active], powers - largest))
-    mantissa, shift = math.frexp(total)
-    return mantissa, largest + shift
-
-
-def _measure_sum(parts, values):
-    """Represent sum(measure_i * value_i) without materializing either.
-
-    The material estimator retains each weighted volume's exponent
-    until R62 migrates its integration to ordinary FP64 arithmetic.
-    """
-    measure, exponent = parts
-    values = _finite(np.asarray(values, dtype=np.float64), "integral contributions")
-    if np.any(values < 0):
-        raise GeometryEvaluationError("negative integral contribution")
-    factor, shift = np.frexp(values)
-    return _sum_parts(measure * factor, exponent + shift)
-
-
-def _ratio_parts(numerator, denominator):
-    """Represent a ratio of two nonnegative sums with positive denominator."""
-    n, ne = numerator
-    d, de = denominator
-    if d <= 0:
-        raise GeometryEvaluationError("integral denominator must be positive")
-    if not n:
-        return 0.0, 0
-    mantissa, shift = math.frexp(n / d)
-    return mantissa, int(ne) - int(de) + shift
-
-
-def _measure_ratio(numerator, denominator):
-    return math.ldexp(*_ratio_parts(numerator, denominator))
-
-
 def _norm3(v):
     """Native FP64 Euclidean distance without squaring physical coordinates."""
     return np.hypot(np.hypot(v[..., 0], v[..., 1]), v[..., 2])
@@ -928,32 +866,33 @@ class _MaterialMembership:
 
 
 def _material_size_bank(pred, ref, plate_chunk, cancelled):
-    """Build only the shared half-size and scaled volume fields, in order.
+    """Joint-list half sizes and ordinary FP64 volumes, in bounded blocks.
 
-    The original full dimensions are needed for the volume weights and the
-    random source points, even if halving a very small dimension rounds it
-    to zero. Do not reconstruct full dimensions from the rounded half bank.
+    Source points still use the original full dimensions, not reconstructed
+    dimensions from the half-size bank.
     """
     _check_cancelled(cancelled)
     total = len(pred) + len(ref)
     half = np.empty((total, 3), dtype=np.float64)
-    mantissa = np.empty(total, dtype=np.float64)
-    exponent = np.empty(total, dtype=np.int64)
+    volumes = np.empty(total, dtype=np.float64)
     for part, offset in ((pred, 0), (ref, len(pred))):
         for first in range(0, len(part), plate_chunk):
             _check_cancelled(cancelled)
             end = min(first + plate_chunk, len(part))
             sl = slice(first, end)
             dest = slice(offset + first, offset + end)
-            # Preserve the original row-major three-factor measure kernel,
-            # with only one target-sized temporary full-dimension bank.
-            sizes = np.empty((end - first, 3), dtype=np.float64)
-            sizes[:, :2] = part.extent[sl]
-            sizes[:, 2:] = part.thickness[sl]
-            np.multiply(sizes, 0.5, out=half[dest])
-            mantissa[dest], exponent[dest] = _measure_parts(sizes)
-            del sizes
-    return half, (mantissa, exponent)
+            extent = part.extent[sl]
+            thickness = part.thickness[sl, 0]
+            np.multiply(extent, 0.5, out=half[dest, :2])
+            np.multiply(thickness, 0.5, out=half[dest, 2])
+            # V_i = L_i * W_i * h_i in the original units.
+            volume = volumes[dest]
+            np.multiply(extent[:, 0], extent[:, 1], out=volume)
+            np.multiply(volume, thickness, out=volume)
+            if not np.isfinite(volume).all() or np.any(volume <= 0.):
+                raise GeometryEvaluationError(
+                    "material plate volume must be finite and positive")
+    return half, volumes
 
 
 def _volume_integral(pred: _PlateSet, ref: _PlateSet, *, samples: int,
@@ -973,10 +912,10 @@ def _volume_integral(pred: _PlateSet, ref: _PlateSet, *, samples: int,
     """
     split = len(pred)
     total = split + len(ref)
-    half, measures = _material_size_bank(pred, ref, chunks.plates, cancelled)
+    half, volumes = _material_size_bank(pred, ref, chunks.plates, cancelled)
     rng = np.random.Generator(np.random.PCG64(derive_seed(seed, "eval_integral")))
-    union_parts = np.empty(total, dtype=np.float64)
-    intersection_parts = np.empty(total, dtype=np.float64)
+    union_volume = np.empty(total, dtype=np.float64)
+    intersection_volume = np.empty(total, dtype=np.float64)
     # Production JSON/snapshot fields are C-contiguous. Preserve the old
     # concatenation layout for unusual external strided/Fortran frames,
     # rather than changing the traversal order of their float64 einsums.
@@ -1012,14 +951,22 @@ def _volume_integral(pred: _PlateSet, ref: _PlateSet, *, samples: int,
                         membership.uncovered(unique, split, total))
             # Neither candidate banks nor empty-range metadata cross source boards.
             del membership
-            union_parts[i] = union_count / samples
-            intersection_parts[i] = intersection_count / samples
-    union = _measure_sum(measures, union_parts)
-    intersection = _measure_sum(measures, intersection_parts)
-    if union[0] <= 0:
+            # Count over the entire board's K samples, including the actual
+            # tail block. A covered board contributes zero, but still draws K.
+            union_volume[i] = volumes[i] * (union_count / samples)
+            intersection_volume[i] = volumes[i] * (intersection_count / samples)
+
+    # Identical native FP64 reductions preserve an identical union and
+    # intersection exactly (IoU=1), without clipping or exponent recovery.
+    union = np.sum(union_volume, dtype=np.float64)
+    intersection = np.sum(intersection_volume, dtype=np.float64)
+    if not np.isfinite(union) or union <= 0.:
         raise GeometryEvaluationError("material union estimate must be finite and positive")
+    if not np.isfinite(intersection):
+        raise GeometryEvaluationError("non-finite material intersection estimate")
+    iou = float(intersection / union)
     _check_cancelled(cancelled)
-    return _measure_ratio(intersection, union)
+    return iou
 
 
 def _validate_rules(rules: Mapping):

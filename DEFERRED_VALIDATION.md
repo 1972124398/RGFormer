@@ -42,6 +42,12 @@ Native FP32 weighted message products and reductions completed ordinary CPU valu
 
 Native FP32 affine and complementary fusion, feature-dtype grouped residual gates, independent learned group parameters, both feature input gradients, mixed/empty masks, checkpoint and disabled paths passed the focused CPU tests. One real CPU AdamW/Weight EMA update completed with baseline-matching loss and gradient norm. Public gate affine/fusion exceptional cancellation and tail/higher-AD recovery are retired, not pending validation. Geometry EMA's private composite backward remains scheduled for R47–R48. During the existing target Windows/CUDA BF16 and production-capacity runs, confirm ordinary group-gate and FP32 fusion dtype transitions, two-branch gradients and real padding behavior; no new extreme-gradient validation is requested. The full historical suite and a fresh strict-load comparison were not run. CUDA is unavailable; `plyfile` and `tensorboard` are absent, so existing target deployment/logging tasks remain open. Real learning, autonomous EOS and formal capacity remain unverified.
 
+## R62 / EC-412 · 可选材料 IoU 积分
+
+80 项直接 CPU 评价方法通过（普通 FP64 体积、原始 PCG64 采样/联合板序、首覆盖、重叠/错位/厚度、不等体积和尾块、开关/空预测、原生不可表示体积和非有限积分失败、取消、JSON/固定评价与不参与 best）。旧体积指数/尾数及极端比值恢复已按计划退役，不是欠验。
+
+R57–R62 的实际工业完整评价合并确认：代表性真实模型及实际较大板数、K、宽源、多小板、密集重叠、重复板的材料 IoU 与中面 C/Q/F、双向距离、原始参考直径和材料开关，记录完整评价耗时/RSS，尤其关注 R61 已观察到的重叠/重复输入资源取舍。未实际运行工业数据或新资源基准，不承诺性能提升。本轮不重跑历史训练/整仓套件。CPU-only PyTorch、`plyfile` / `tensorboard` 缺失；目标 Windows/CUDA BF16、正式容量、真实工业学习、自主 EOS、日志/PLY、独立部署及 R11 既有待验继续开放，不新增单独工程审计轮。
+
 ## R61 / EC-411 · 材料盒成员关系
 
 最终 77 项相关 CPU 评价方法通过（真实三轴 inclusive 成员、旋转/重叠/错位/厚度、有界 any、原序首覆盖/PCG64、固定评价消费者及失败/取消）。区间直接覆盖、旧递归树、prefix/suffix 排程及独立 cache/LRU 已按计划退役，不列为额外待验；有限坐标范围下的固定目标块真实短路保留。R62 才迁移体积权重及积分归约。

@@ -2,6 +2,21 @@
 
 本文件只保留当前基线及最近有效 EC 的摘要。EC-347 及此前的完整施工报告、历史检查输出和旧版记录均由 Git 历史追溯，不再持续累积到活动文档。
 
+## R62 / EC-412 · 可选材料 IoU 积分
+
+**生产变化：**
+
+- `rgformer/metrics.py:_material_size_bank` 按预测在前、参考在后的原始顺序分块填充 FP64 half 和 volume 数组；直接对原 extent/thickness view 执行 `L*W*h`，不再创建每块完整尺寸副本或尾数/指数 bank。每板源采样仍使用原始完整尺寸，不从 half 反推。
+- `_volume_integral` 每板累计实际 union/intersection 整数点数（含不等长尾块），以 `volume * (count / K)` 写入两组 FP64 贡献数组并统一 `np.sum(..., dtype=np.float64)`；交并集使用相同归约布局，全覆盖自然为 1，不做 clamp。删除 `_measure_parts`、`_sum_parts`、`_measure_sum`、`_ratio_parts`、`_measure_ratio` 五个已无消费者的旧补偿辅助。
+- 原联合板序、每次对象评价的独立 `PCG64(derive_seed(seed, "eval_integral"))`、每板完整 K 个均匀三元组（包括已完全覆盖板）、交并集共用采样点、首覆盖唯一贡献，以及预测板才可能贡献交集的规则均不变。R61 真实三轴 inclusive 成员、保守 AABB、实际点对分块、单源 cache 预算、源板生命周期、取消及失败传播保持。
+- 当 `volume_iou=false` 不进入体积准备及积分；空预测或非 EOS 仍按原零分/null 语义。不可表示的正体积或非有限体积和按现有 `GeometryEvaluationError` 路径处理；普通 FP64 舍入不再额外补偿。保留中面 C/Q/F、距离、参考直径和固定评价分母/排序；IoU 仅报告，不参与 best。正式 DESIGN、DATA_SPEC、配置、训练、网络参数、CLI 及公开输出 schema 均未修改。
+
+**实际功能证据：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0。运行 `tests.geometry_metrics` 与五项直接固定评价消费者，最终 80 项通过、0 失败、0 跳过（unittest 6.803 s）。保留一般旋转的独立逐点积分 oracle、实际 PCG64 联合序列/首覆盖查询对照、原随机状态不消费、不同点/板块及尾部、重复/重叠/错位/厚度、取消、独立 JSON 和固定评价；旧 scaled parts 内部断言改为直接 FP64 体积及普通公式，新增不等体积共享/独占材料、开关与空 EOS、不可表示的体积及非有限联合体积失败。固定评价排序用例另确认仅改变 mean_volume_iou 不改变排名或同分保留旧 best。宿主的 spreadsheet runtime warmup 警告不影响 RGFormer 测试退出码 0。
+
+**边界与待验：** 本轮只施工 CPU 材料积分，未重跑整仓历史套件、历史训练/学习或真实工业评价，未对实际资源/吞吐作改善承诺。R61 的合成重叠/重复板搜索成本仍需在真实工业模型中统一测量；R57–R62 合并验收完整评价时间/RSS、原始参考直径、双向中面及可选材料结果。当前 CPU-only PyTorch，`plyfile` / `tensorboard` 缺失；目标 Windows/CUDA BF16、正式容量、真实工业学习/自主 EOS、日志/PLY/独立部署及 R11 既有待验继续开放。退役的指数/尾数归约、极端体积比恢复不新增待验证专项。
+
+**下一轮：** R63 / EC-413 / v4.1.413，固定评价集合与统计归约。保留固定 K 分母、实际 EOS/非空成功评分的区别、未知板数与未定义距离 null、三项舍入后的 best 顺序和完全同分不替换，按计划收敛普通 FP64 固定评价归约。
+
 ## R61 / EC-411 · 材料盒成员关系
 
 **生产变化：**
@@ -1103,4 +1118,4 @@ python diagnose.py train --config "configs/smoke.yaml" --device cpu --ema-device
 
 ## 当前施工判断
 
-EC-411 是当前代码基线（R61 材料盒成员关系完成）；EC-350 为本计划历史功能基线。77 项直接 CPU 评价方法通过。R62–R80 尚未施工；已退役的区间全覆盖、递归候选和多级缓存不列为欠验。R62 继续原生 FP64 材料体积加权归约，实际工业评价时间/RSS 与目标 Windows/CUDA、正式容量、真实工业学习及部署仍待统一验收。后续仍按唯一 v4.1 计划推进，重心为实际功能与可用性。
+EC-412 是当前代码基线（R62 可选材料 IoU 积分完成）；EC-350 为本计划历史功能基线。80 项直接 CPU 评价功能方法通过，R57–R62 的直径、表面、材料数学及分块/归约迁移已完成。R63–R80 尚未施工；退役的精确体积指数归约与多级材料证书不列为欠验。R63 继续固定评价集合与统计归约。真实工业完整评价时间/RSS、目标 Windows/CUDA、正式容量、真实工业学习及部署仍待统一验收；后续按唯一 v4.1 计划推进，重心为实际功能与可用性。

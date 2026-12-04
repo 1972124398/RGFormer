@@ -1250,39 +1250,29 @@ class TestVolumeMetrics(unittest.TestCase):
         self.assertGreater(sum(p*b for p,b in shapes), 0)
         self.assertLessEqual(max(p*b for p,b in shapes), metrics._MATERIAL_DENSE_MAX_PAIRS)
 
-    def test_material_split_bank_reuses_frames_and_exact_size_parts(self):
+    def test_material_split_bank_reuses_frames_and_native_volumes(self):
         from rgformer import metrics
-        tiny = np.nextafter(0., 1.)
-        huge = np.finfo(np.float64).max
         pred = metrics._PlateSet.read(geometry(
-            board((1., 2., 3.), (tiny, 2., huge), rotation(.2, -.3)),
+            board((1., 2., 3.), (.13, 2., .7), rotation(.2, -.3)),
             board((4., 5., 6.), (1., 3., .1), rotation(-.3, .7)),
             board((7., 8., 9.), (2., 1., .2))))
         ref = metrics._PlateSet.read(geometry(
-            board((10., 11., 12.), (huge, tiny, .5), rotation(.6, .1)),
+            board((10., 11., 12.), (4., .37, .5), rotation(.6, .1)),
             board((13., 14., 15.), (3., 2., .3))), reference=True)
         sizes = np.concatenate((pred.sizes, ref.sizes))
         centers = np.concatenate((pred.center, ref.center))
         frames = np.concatenate((pred.rotation, ref.rotation))
-        original = metrics._measure_parts
-        seen = []
 
-        def observe(values):
-            seen.append(values.copy())
-            return original(values)
-
-        with np.errstate(over="raise", invalid="raise", under="ignore"):
-            expected_half = sizes * .5
-            expected_parts = original(sizes)
-            with patch.object(metrics, "_measure_parts", side_effect=observe):
-                half, parts = metrics._material_size_bank(pred, ref, 2, None)
-        self.assertEqual([len(block) for block in seen], [2, 1, 2])
-        np.testing.assert_array_equal(np.concatenate(seen), sizes)
-        np.testing.assert_array_equal(half, expected_half)
-        for actual, expected in zip(parts, expected_parts):
-            np.testing.assert_array_equal(actual, expected)
-        self.assertEqual(half[0, 0], 0.)
-        self.assertGreater(parts[0][0], 0.)
+        # Nonuniform volumes and non-equal tail chunks must preserve the
+        # original joint-list order and use all three full dimensions.
+        expected = np.array([math.prod(row) for row in sizes], dtype=np.float64)
+        for chunk in (1, 2, 4, 8):
+            with self.subTest(chunk=chunk):
+                half, volumes = metrics._material_size_bank(pred, ref, chunk, None)
+                self.assertEqual(half.dtype, np.float64)
+                self.assertEqual(volumes.dtype, np.float64)
+                np.testing.assert_array_equal(half, sizes * .5)
+                np.testing.assert_array_equal(volumes, expected)
 
         for i in (0, 2, 3, 4):
             member = metrics._MaterialMembership(
@@ -1334,14 +1324,14 @@ class TestVolumeMetrics(unittest.TestCase):
         def reject_full_sizes(_):
             raise AssertionError("full source size bank should not be read")
 
-        # EC-344 joined-bank estimator, with the same unchanged single-bank
-        # membership kernel. Observe its actual sample order and every query.
+        # Joined-bank reference with the same unchanged single-bank membership.
+        # Use literal full-volume weights and observe every query/sample.
         def joined(pred, ref, chunks):
             center = np.concatenate((pred.center, ref.center))
             frames = np.concatenate((pred.rotation, ref.rotation))
             sizes = np.concatenate((pred.sizes, ref.sizes))
             half = sizes * .5
-            measures = metrics._measure_parts(sizes)
+            volumes = [math.prod(row) for row in sizes]
             rng = np.random.Generator(np.random.PCG64(
                 derive_seed(seed, "eval_integral")))
             union, intersection = [], []
@@ -1356,10 +1346,9 @@ class TestVolumeMetrics(unittest.TestCase):
                     u += len(unique)
                     if i < len(pred) and len(unique):
                         v += len(unique)-len(m.uncovered(unique, len(pred), len(center)))
-                union.append(u/samples)
-                intersection.append(v/samples)
-            return metrics._measure_ratio(metrics._measure_sum(measures, intersection),
-                                          metrics._measure_sum(measures, union))
+                union.append(volumes[i] * (u / samples))
+                intersection.append(volumes[i] * (v / samples))
+            return math.fsum(intersection) / math.fsum(union)
 
         for p, r in (([a, a, b], [c, b, d, e, d]),
                      ([d, c], [a, b, a, e])):
@@ -1388,7 +1377,7 @@ class TestVolumeMetrics(unittest.TestCase):
                             actual = metrics._volume_integral(
                                 pred, ref, samples=samples, seed=seed,
                                 chunks=chunks)
-                        self.assertEqual(actual, expected)
+                        self.assertAlmostEqual(actual, expected, places=14)
                         self.assertEqual(split_modes, [not strided]*(len(p)+len(r)))
                         self.assertEqual(len(trace), len(original_trace))
                         for old, new in zip(original_trace, trace):
@@ -1396,7 +1385,7 @@ class TestVolumeMetrics(unittest.TestCase):
                             np.testing.assert_array_equal(old[3], new[3])
                             np.testing.assert_array_equal(old[4], new[4])
                         scored = evaluate_geometry(pred_doc, ref_doc, cfg, chunks=chunks)
-                        self.assertEqual(scored["volume_iou"], expected)
+                        self.assertEqual(scored["volume_iou"], actual)
                         self.assertAlmostEqual(actual, scalar_volume(p, r, cfg), places=14)
 
     def test_material_split_bank_keeps_cross_boundary_range_errors_and_cancel(self):
@@ -1793,6 +1782,63 @@ class TestVolumeMetrics(unittest.TestCase):
             geometry(board((0, 0, 1))), r, cfg)["volume_iou"], 0.)
         with patch("rgformer.metrics._volume_integral", side_effect=AssertionError):
             self.assertNotIn("volume_iou", evaluate_geometry(p, r, rules(volume_iou=False)))
+
+    def test_unequal_material_volumes_first_cover_and_optional_scoring(self):
+        # Separated solids: one shared, one prediction-only, one reference-only.
+        # Duplicates of the shared solid contribute nothing after first cover.
+        shared = board((0., 0., 0.), (1.3, 2.1, .4), rotation(.3, -.2))
+        pred_only = board((5., 0., 0.), (.7, 1.1, .3), rotation(-.2, .4))
+        ref_only = board((-5., 0., 0.), (2.3, 1.9, .5), rotation(.1, .5))
+        pred = geometry(shared, shared, pred_only)
+        ref = geometry(ref_only, shared, shared)
+        v = math.prod(shared[1])
+        expected = v / math.fsum((v, math.prod(pred_only[1]), math.prod(ref_only[1])))
+        cfg = rules(volume_iou=True, volume_samples_per_plate=37, surface_grid_size=3)
+        for chunks in (GeometryChunks(), GeometryChunks(8, 2, 3), SMALL):
+            with self.subTest(chunks=chunks):
+                actual = evaluate_geometry(pred, ref, cfg, chunks=chunks)
+                self.assertAlmostEqual(actual["volume_iou"], expected, places=14)
+                same = evaluate_geometry(pred, pred, cfg, chunks=chunks)
+                self.assertEqual(same["volume_iou"], 1.)
+                empty = evaluate_geometry(geometry(), ref, cfg, termination="eos",
+                                          chunks=chunks)
+                self.assertEqual(empty["geometry_status"], "empty_prediction")
+                self.assertEqual(empty["volume_iou"], 0.)
+                self.assertIsNone(empty["mean_distance"])
+                with patch("rgformer.metrics._volume_integral",
+                           side_effect=AssertionError("disabled material integral")):
+                    disabled = evaluate_geometry(pred, ref, dict(cfg, volume_iou=False),
+                                                 chunks=chunks)
+                self.assertEqual(disabled, {k: val for k, val in actual.items()
+                                            if k != "volume_iou"})
+
+    def test_unrepresentable_native_material_volume_is_evaluation_failure(self):
+        # Surface areas/coordinates are valid; only full volume is outside
+        # ordinary positive finite FP64. The disabled option must not use it.
+        cfg = rules(volume_iou=True, surface_grid_size=2, volume_samples_per_plate=7)
+        cases = (
+            board(sizes=(2., 1., 1.e308)),
+            board(sizes=(.5, .5, float(np.nextafter(0., 1.)))),
+        )
+        for solid in cases:
+            with self.subTest(sizes=solid[1]):
+                doc = geometry(solid)
+                surface = evaluate_geometry(doc, doc, dict(cfg, volume_iou=False))
+                self.assertEqual(surface["F"], 1.)
+                self.assertNotIn("volume_iou", surface)
+                with self.assertRaises(GeometryEvaluationError):
+                    evaluate_geometry(doc, doc, cfg, chunks=SMALL)
+
+    def test_nonfinite_native_material_union_is_evaluation_failure(self):
+        # Both source volumes are positive and individually representable,
+        # but the disjoint union overflows. No ratio-only scaled rescue.
+        cfg = rules(volume_iou=True, surface_grid_size=2, volume_samples_per_plate=7)
+        doc = geometry(board(sizes=(2., 1., 5.e307)),
+                       board((4., 0., 0.), (2., 1., 5.e307)))
+        self.assertEqual(evaluate_geometry(
+            doc, doc, dict(cfg, volume_iou=False))["F"], 1.)
+        with self.assertRaises(GeometryEvaluationError):
+            evaluate_geometry(doc, doc, cfg, chunks=SMALL)
 
     def test_material_screen_keeps_uncertain_rows_and_inclusive_contact(self):
         from rgformer import metrics
