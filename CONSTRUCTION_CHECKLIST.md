@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.327 / EC-327。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-326 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.328 / EC-328。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-327 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
 
 ## P0 · 数据与基础接口
 
@@ -1670,3 +1670,10 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项实�
 - `tests.geometry_metrics.TestSurfaceMetrics.test_surface_diagonal_projection_prunes_exact_pairs`（保留局部投影独立覆盖）
 - `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`
 - `python -m unittest -v test_core`（统一待验）
+
+## EC-328 · 主中面最近距离的实际查询点块保守剪枝
+
+- [x] 原 dense 回退实际点块保守筛选、严格拒绝及补偿字同步压缩；未认证时保留原完整计算。
+- [x] 真实 CPU 专项：同尺寸边缘分离、逐位最近距离、部分压缩与混合旋转补偿、相等保留、有限不确定/真溢出、取消与共享评价；3项通过。
+- [x] 直接相关103项，102通过、1设备跳过、0失败/错误（12.923s）。
+- [ ] 目标环境、真实模型及性能、完整 test_core 与 P5 集中待验；详细边界见 DEFERRED_VALIDATION.md。

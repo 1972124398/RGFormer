@@ -1482,6 +1482,8 @@ class TestSurfaceMetrics(unittest.TestCase):
             return call
 
         with (patch.object(metrics,"_surface_source_lower",new=old_source),
+              # Isolate EC-327 from EC-328's later query-chunk screening.
+              patch.object(metrics,"_surface_tile_lower",return_value=None),
               patch.object(metrics,"_surface_distances",new=count(0))):
             previous = metrics._SurfaceDistance(source,0,target,128,None)
             baseline = previous.nearest(points)
@@ -1515,6 +1517,128 @@ class TestSurfaceMetrics(unittest.TestCase):
         with patch.object(metrics,"_surface_source_lower",new=old_source):
             expected = evaluate_geometry(target_doc,source_doc,cfg,chunks=chunks)
         self.assertEqual(evaluate_geometry(target_doc,source_doc,cfg,chunks=chunks),expected)
+
+    def test_surface_dense_query_interval_prunes_same_size_targets(self):
+        from rgformer import metrics
+        # All physical source/target rectangles touch or overlap in their
+        # planar projections. Only the actual midpoint support establishes
+        # that the side boards cannot improve the real seed's distance.
+        src_doc = geometry(board())
+        target_doc = geometry(board((0.,0.,.01)), *[
+            board((2. if j % 2 else -2., 0., .01)) for j in range(124)])
+        source = metrics._PlateSet.read(src_doc)
+        target = metrics._PlateSet.read(target_doc)
+        index = np.arange(256)
+        points = np.zeros((256,3))
+        points[:,:2] = ((np.column_stack((index//16,index%16))+.5)/16-.5)*2.
+        original = metrics._surface_distances
+        pairs = [0,0]
+        def count(mode):
+            def call(local,c,r,h,*args):
+                pairs[mode] += len(local)*len(h)
+                return original(local,c,r,h,*args)
+            return call
+
+        # In this comparable-size block, suppressing the new interval
+        # pass recovers EC-327's original dense fallback exactly.
+        with (patch.object(metrics,"_surface_tile_lower",return_value=None),
+              patch.object(metrics,"_surface_distances",new=count(0))):
+            previous = metrics._SurfaceDistance(source,0,target,128,None)
+            expected = previous.nearest(points)
+        with patch.object(metrics,"_surface_distances",new=count(1)):
+            search = metrics._SurfaceDistance(source,0,target,128,None)
+            actual = search.nearest(points)
+        c,r,h,_,ct,rt = search.blocks[0]
+        dense = original(points,c,r,h,ct,rt).min(axis=1)
+        self.assertEqual(search.seed,previous.seed)
+        np.testing.assert_array_equal(search._bounds,previous._bounds)
+        np.testing.assert_array_equal(actual.view(np.uint64),expected.view(np.uint64))
+        np.testing.assert_array_equal(actual.view(np.uint64),dense.view(np.uint64))
+        np.testing.assert_array_equal(actual,np.full(len(points),.01))
+        self.assertEqual(pairs,[len(points)*len(target),len(points)])
+
+        # Shared bidirectional scorer with odd grid and non-full query
+        # chunks. These comparisons retain the source-board weights and
+        # also exercise the small-block fallback when it is appropriate.
+        for cfg,chunks in (
+                (rules(surface_grid_size=16),GeometryChunks()),
+                (rules(surface_grid_size=17),GeometryChunks(points=145,plates=128))):
+            with patch.object(metrics,"_surface_tile_lower",return_value=None):
+                expected = evaluate_geometry(target_doc,src_doc,cfg,chunks=chunks)
+            self.assertEqual(evaluate_geometry(target_doc,src_doc,cfg,chunks=chunks),
+                             expected)
+
+    def test_surface_dense_query_interval_keeps_compensated_and_uncertain_rows(self):
+        from rgformer import metrics
+        # Real mixed rotations and their low words, partial compaction,
+        # and exact equality to the unpruned point/target calculation.
+        rng = np.random.default_rng(328)
+        frame = rotation(.37,-.64)
+        local = rng.uniform(-.4,.4,(256,3))
+        local[:,2] = 0.
+        local[0,:2] = 0.
+        centers = np.vstack((rng.uniform(-.2,.2,(8,3)),
+                             rng.uniform(4.,5.,(56,3))))
+        rotations = np.array([rotation(.37+.01*j,-.64+.002*j)
+                              for j in range(len(centers))])
+        c,r,ct,rt = metrics._local_transform(
+            np.zeros(3),frame,centers,rotations,with_tails=True)
+        h = np.ones((len(c),2))
+        self.assertTrue(np.any(rt != 0.))
+        upper = np.full(len(local),.25)
+        original = metrics._surface_distances
+        expected = np.minimum(upper,original(local,c,r,h,ct,rt).min(axis=1))
+        pairs = []
+        def observe(p,c,r,h,*args):
+            pairs.append(len(p)*len(h))
+            return original(p,c,r,h,*args)
+        with patch.object(metrics,"_surface_distances",new=observe):
+            actual = metrics._surface_block_minimum(
+                local,upper.copy(),c,r,h,None,ct,rt)
+        np.testing.assert_array_equal(actual.view(np.uint64),expected.view(np.uint64))
+        self.assertTrue(np.any(actual < upper))
+        self.assertGreater(sum(pairs),0)
+        self.assertLess(sum(pairs),len(local)*len(c))
+
+        # Strict equality cannot reject a potentially competitive target.
+        # One uncertain norm also disables the new screen for the entire
+        # reached dense block, retaining the original finite/error result.
+        r = np.broadcast_to(np.eye(3),(64,3,3)).copy()
+        c = np.full((64,3),0.)
+        c[:,0] = 4.
+        c[0] = [0.,0.,.25]
+        h = np.ones((64,2))
+        pairs.clear()
+        with patch.object(metrics,"_surface_distances",new=observe):
+            actual = metrics._surface_block_minimum(local,upper.copy(),c,r,h,None)
+        np.testing.assert_array_equal(actual,upper)
+        self.assertEqual(pairs,[len(local)])
+
+        c[-1] = [np.finfo(np.float64).max,0.,0.]
+        pairs.clear()
+        with (np.errstate(over="ignore",invalid="ignore",under="ignore"),
+              patch.object(metrics,"_surface_distances",new=observe)):
+            actual = metrics._surface_block_minimum(local,upper.copy(),c,r,h,None)
+        np.testing.assert_array_equal(actual,upper)
+        self.assertEqual(pairs,[len(local)*len(c)])
+        c[-1] = [1.275e308,1.275e308,0.]
+        with np.errstate(over="ignore",invalid="ignore",under="ignore"):
+            with self.assertRaisesRegex(GeometryEvaluationError,"finite rectangle distance"):
+                metrics._surface_block_minimum(local,upper.copy(),c,r,h,None)
+
+        # Cancellation between the real interval and the new rejection
+        # decision must propagate even if all distances would be skipped.
+        c[:] = [4.,4.,0.]
+        calls = 0
+        def cancelled():
+            nonlocal calls
+            calls += 1
+            return calls >= 2
+        with patch.object(metrics,"_surface_distances",new=observe):
+            pairs.clear()
+            with self.assertRaisesRegex(KeyboardInterrupt,"geometry evaluation cancelled"):
+                metrics._surface_block_minimum(local,upper.copy(),c,r,h,cancelled)
+        self.assertEqual(pairs,[])
 
     def test_surface_whole_source_projection_preserves_seed_and_range_errors(self):
         from rgformer import metrics

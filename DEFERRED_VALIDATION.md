@@ -1,6 +1,6 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.327 / EC-327。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.328 / EC-328。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
@@ -3126,5 +3126,21 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu（CUDA 不可用），Geometry EMA �
 - `tests.geometry_metrics.TestSurfaceMetrics.test_surface_whole_source_projection_prunes_same_size_targets`
 - `tests.geometry_metrics.TestSurfaceMetrics.test_surface_whole_source_projection_preserves_seed_and_range_errors`
 - `tests.geometry_metrics.TestSurfaceMetrics.test_surface_diagonal_projection_prunes_exact_pairs`（保留局部投影独立覆盖）
+- `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`
+- `python -m unittest -v test_core`（统一待验）
+
+## EC-328 · 主中面最近距离的实际查询点块保守剪枝
+
+**实测与验证状态：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5。新增2项专项及 EC-327 隔离专项共3项全部通过（0.361s）；直接相关 `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation` 共103项，102通过、1项 CUDA BF16 设备条件跳过、0失败/错误，12.923s，退出码0。实际输入 EC-327 和修改后 EC-328 生产路径分别运行默认16×16中点网格、125个同尺寸目标（1个平行最近板及124个边缘相接侧板）、目标块128的相同算例，原种子(0,0)与整板下界不变，精确点板计算量32,000→256（下降99.2%），窄相位调用2→1，256个 FP64 最近距离逐位一致，SHA256 `3e1f6abef3aeb99bc053fc0017b6f6e64e2d0d8f2f42edd01455b0f9f3b2639a`。新增专项覆盖部分候选压缩、真实混合旋转补偿字、边界相等、有限不确定回退、真实范数溢出报错、取消及共享双向评价的奇数网格/尾块；原 EC-327 专项仅隔离本轮后置筛选以维持原对照意义。合成点板计数不代表真实模型端到端速度、RSS 或训练收益，未做墙钟性能对比。非项目 spreadsheet runtime 启动预热告警未影响测试退出。
+
+**剩余边界：** 新筛选仅适用于原大规模平面块门槛内、未满足小目标局部点组条件且有限跨度的 dense 分支；不新增板数、积分网格或点数限制。整板下界本已充分、候选高度重叠、查询范围覆盖大部分目标、低选择性或任一候选范围不确定时可能没有收益；多一轮区间运算可能增加成本，最坏复杂度不变。沿用原 binary64 正常舍入及 hypot 精度前提；任何不能认证的区间保留完整原计算，不宣称普遍提速、实际 RSS 降低或修复此前全部数值边界。目标 Windows/Python3.11/PyTorch2.10.0 cu128、CUDA BF16、真实长模型/数据库、实际评价时间和 RSS、完整 test_core、TensorBoard/第三方 PLY 与 P5 集中待验；保留 EC-01 至 EC-327 全部有效待验。
+
+- 目标 Windows/NumPy 对真实长板件模型统一复验同/近尺寸、边缘相接、重叠、混合旋转、公共平移、D4、大小尺度、奇数网格、不同点/板块及流式块；比较原序精确点距、C/Q/F、双向距离、失败与取消、正式/独立评价一致性。
+- 记录真实数据的候选率、端到端耗时、RSS、低选择性及不确定回退成本；不将合成窄相位计数外推为正式性能。完整 test_core、CUDA BF16、真实学习及 P5 按原顺序统一待验。
+
+专项入口：
+
+- `tests.geometry_metrics.TestSurfaceMetrics.test_surface_dense_query_interval_prunes_same_size_targets`
+- `tests.geometry_metrics.TestSurfaceMetrics.test_surface_dense_query_interval_keeps_compensated_and_uncertain_rows`
 - `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`
 - `python -m unittest -v test_core`（统一待验）

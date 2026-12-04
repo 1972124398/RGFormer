@@ -1,4 +1,22 @@
-# RGFormer 施工证据 · v4.1.327 / EC-327
+# RGFormer 施工证据 · v4.1.328 / EC-328
+
+## EC-328：主中面最近距离的实际查询点块保守剪枝
+
+当前基线：v4.1.328 / EC-328；输入 v4.1.327 / `74a3b8523afa14073bb1efea6378b168e15228cf`（ZIP SHA256 `b9c08f5da53c3fbbb46db524c5d8374c6a4a5effa8115cf3220dcc14b19631fc`）；下一次有效生产修复为 EC-329。
+
+**本轮生产优化：主中面最近距离的实际查询点块保守剪枝。** 依据 DESIGN §7.1–7.3，EC-327 整板候选下界无法排除某些在整板边缘相接、但与实际中点积分查询块严格分离的近同尺寸目标。EC-328 在 `_surface_block_minimum` 已通过原大规模平面块门槛、但未满足小目标局部点组启用条件的 dense 回退分支，复用 `_surface_tile_lower` 的实际查询点范围、高低字系数/中心补偿、向外区间及有限范数上界认证。以严格大于当前最大最近距离的条件排除目标；所有候选均排除时直接保留原最近距离，部分排除时按原序同步压缩中心、旋转、尺寸和补偿字，使用原精确窄相位。若区间不能认证、存在非有限范数风险或跨度不有限，则维持完整 dense 回退。保留原全局种子、整板候选下界、局部点组、小块路径、缓存、取消、积分顺序、面积权重、C/Q/F、双向距离、容差、best、材料 IoU、正式模型、配置及数据契约。
+
+**实测与验证状态：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5。新增2项专项及 EC-327 隔离专项共3项全部通过（0.361s）；直接相关 `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation` 共103项，102通过、1项 CUDA BF16 设备条件跳过、0失败/错误，12.923s，退出码0。实际输入 EC-327 和修改后 EC-328 生产路径分别运行默认16×16中点网格、125个同尺寸目标（1个平行最近板及124个边缘相接侧板）、目标块128的相同算例，原种子(0,0)与整板下界不变，精确点板计算量32,000→256（下降99.2%），窄相位调用2→1，256个 FP64 最近距离逐位一致，SHA256 `3e1f6abef3aeb99bc053fc0017b6f6e64e2d0d8f2f42edd01455b0f9f3b2639a`。新增专项覆盖部分候选压缩、真实混合旋转补偿字、边界相等、有限不确定回退、真实范数溢出报错、取消及共享双向评价的奇数网格/尾块；原 EC-327 专项仅隔离本轮后置筛选以维持原对照意义。合成点板计数不代表真实模型端到端速度、RSS 或训练收益，未做墙钟性能对比。非项目 spreadsheet runtime 启动预热告警未影响测试退出。
+
+**剩余边界：** 新筛选仅适用于原大规模平面块门槛内、未满足小目标局部点组条件且有限跨度的 dense 分支；不新增板数、积分网格或点数限制。整板下界本已充分、候选高度重叠、查询范围覆盖大部分目标、低选择性或任一候选范围不确定时可能没有收益；多一轮区间运算可能增加成本，最坏复杂度不变。沿用原 binary64 正常舍入及 hypot 精度前提；任何不能认证的区间保留完整原计算，不宣称普遍提速、实际 RSS 降低或修复此前全部数值边界。目标 Windows/Python3.11/PyTorch2.10.0 cu128、CUDA BF16、真实长模型/数据库、实际评价时间和 RSS、完整 test_core、TensorBoard/第三方 PLY 与 P5 集中待验；保留 EC-01 至 EC-327 全部有效待验。
+
+### 实现与专项入口
+
+- `rgformer/metrics.py::_surface_block_minimum`：在原 dense 回退中加入实际活跃查询块区间拒绝；不修改共享距离公式或原候选界。
+- `tests.geometry_metrics.TestSurfaceMetrics.test_surface_dense_query_interval_prunes_same_size_targets`
+- `tests.geometry_metrics.TestSurfaceMetrics.test_surface_dense_query_interval_keeps_compensated_and_uncertain_rows`
+- `tests.geometry_metrics.TestSurfaceMetrics.test_surface_whole_source_projection_prunes_same_size_targets`（隔离本轮后置筛选，保留 EC-327 专项）
+- `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`
 
 ## EC-327：主中面最近距离的整板多轴保守候选下界
 

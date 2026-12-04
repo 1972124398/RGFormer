@@ -1298,6 +1298,29 @@ def _surface_block_minimum(local, nearest, center_local, relative, half, cancell
                   and np.count_nonzero(half.max(axis=1) < span.max() * .125)
                   >= len(half) // 2)
     if not useful:
+        # Comparable-size rectangles can overlap the *entire source board*
+        # while lying strictly beyond every point in this midpoint chunk.
+        # The small-target tiling heuristic deliberately excludes them,
+        # but the existing outward-rounded tile interval is also valid for
+        # the whole active query chunk. One interval pass may avoid a much
+        # larger dense point/target contraction without sorting any points.
+        #
+        # Do not replace the original seed, whole-source bounds or narrow
+        # phase. In particular an uncertain interval (including a possibly
+        # nonfinite norm) must leave the whole original dense block intact.
+        if np.isfinite(span).all():
+            _check_cancelled(cancelled)
+            lower = _surface_tile_lower(local, center_local, relative, half,
+                                        center_tail, relative_tail)
+            _check_cancelled(cancelled)
+            if lower is not None:
+                keep = lower <= nearest.max()
+                if not keep.any():
+                    return nearest
+                if not keep.all():
+                    center_local, relative, half = (
+                        center_local[keep], relative[keep], half[keep])
+                    center_tail, relative_tail = tails_at(keep)
         return np.minimum(nearest, _surface_distances(
             local, center_local, relative, half, center_tail, relative_tail).min(axis=1), out=nearest)
 
