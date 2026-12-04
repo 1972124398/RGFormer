@@ -1,4 +1,5 @@
 """EC-11: real CPU model checkpoints and fixed evaluation integration."""
+from collections import OrderedDict
 from contextlib import closing
 from copy import deepcopy
 from pathlib import Path
@@ -13,7 +14,7 @@ from unittest.mock import patch
 import torch
 
 from rgformer.checkpoint import (CheckpointError, CheckpointWriter, atomic_save_checkpoint,
-                                 load_checkpoint_model, prepare_training_directory)
+                                 load_checkpoint_model, prepare_training_directory, validate_checkpoint)
 from rgformer.config import ConfigError, inference_config, evaluation_config
 from rgformer.data import SnapshotIndex, fixed_evaluation_source
 from rgformer.evaluation import evaluate_formal, EvaluationCancelled, EvaluationAborted
@@ -102,6 +103,69 @@ class TestCheckpointFiles(unittest.TestCase):
                 torch.save(bad, path)
                 with self.assertRaises((CheckpointError, ConfigError)):
                     load_checkpoint_model(path, device="cpu")
+
+    def test_last_validates_both_states_before_selecting_weights(self):
+        payload = make_last(self.cfg, ema=True)
+        key = next(iter(payload["raw"]))
+        path = self.tmp / "two-states.pt"
+        # Real state snapshots remain independent, and the recorded
+        # evaluation kind never overrides the default raw selection.
+        payload["ema"][key] = payload["ema"][key] + 0.125
+        atomic_save_checkpoint(path, payload)
+        raw = load_checkpoint_model(path, device="cpu")
+        ema = load_checkpoint_model(path, weights="ema", device="cpu")
+        self.assertEqual(raw.weights_kind, "raw")
+        self.assertEqual(ema.weights_kind, "ema")
+        equal_state(self, raw.model.state_dict(), payload["raw"])
+        equal_state(self, ema.model.state_dict(), payload["ema"])
+
+        # Incompatible unselected state is still an invalid schema-2 last.
+        for field, selection in (("raw", "ema"), ("ema", "raw")):
+            for case in ("missing", "extra", "shape", "dtype", "non_tensor"):
+                with self.subTest(field=field, case=case):
+                    bad = dict(payload, **{field: dict(payload[field])})
+                    state = bad[field]
+                    if case == "missing":
+                        del state[key]
+                    elif case == "extra":
+                        state["unexpected"] = torch.zeros(1)
+                    elif case == "shape":
+                        state[key] = torch.zeros(1)
+                    elif case == "dtype":
+                        state[key] = state[key].double()
+                    else:
+                        state[key] = [0.0]
+                    torch.save(bad, path)
+                    with self.assertRaises(CheckpointError):
+                        load_checkpoint_model(path, weights=selection, device="cpu")
+
+    def test_schema_metadata_and_strict_model_dtype(self):
+        payload = make_last(self.cfg)
+        path = self.tmp / "metadata.pt"
+        # Schema 2 allows additional plain summary values, not tensors or
+        # nonfinite leaves. Existing ordered state mappings also load.
+        payload["raw"] = OrderedDict(payload["raw"].items())
+        payload["evaluation_metrics"]["extra_summary"] = {"values": [0, None, 1.5]}
+        atomic_save_checkpoint(path, payload)
+        loaded = load_checkpoint_model(path, device="cpu")
+        equal_state(self, loaded.model.state_dict(), payload["raw"])
+        self.assertEqual(loaded.metadata["evaluation_metrics"]["extra_summary"],
+                         {"values": [0, None, 1.5]})
+        for bad_value in (torch.tensor(1), {"values": [float("inf")]}, {1: "bad"}):
+            bad = dict(payload, evaluation_metrics=dict(
+                payload["evaluation_metrics"], extra_summary=bad_value))
+            with self.subTest(value=bad_value), self.assertRaises(CheckpointError):
+                validate_checkpoint(bad)
+
+        # An integer tensor passes the generic nonfloating state contract,
+        # but must not be silently cast into an expected float32 parameter.
+        key = next(iter(payload["raw"]))
+        bad = dict(payload, raw=dict(payload["raw"]))
+        bad["raw"][key] = bad["raw"][key].to(torch.int32)
+        validate_checkpoint(bad)
+        torch.save(bad, path)
+        with self.assertRaisesRegex(CheckpointError, "incompatible shape or dtype"):
+            load_checkpoint_model(path, device="cpu")
 
     def test_checkpoint_construction_is_cpu_and_rng_isolated(self):
         path = self.tmp / "rng.pt"

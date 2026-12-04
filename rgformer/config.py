@@ -487,31 +487,40 @@ def load_json_evaluation_config(path: str | Path) -> dict:
     return merge_config(DEFAULT_CONFIG["evaluation"], rules)
 
 
-def inference_config(base: dict) -> dict:
-    from .data import derive_seed
-    return deepcopy({
+def _inference_fields(base: dict, sampling_seed: int) -> dict:
+    """The single schema-2 projection shared by saving and validation."""
+    return {
         "model": base["model"], "geometry": base["geometry"],
         "data": {k: base["data"][k] for k in ("num_points", "sampling")},
-        "sampling_seed": derive_seed(base["train"]["seed"], "space_sampling"),
+        "sampling_seed": sampling_seed,
         "compute": base["compute"], "amp": base["train"]["amp"],
         "infer": base["infer"], "runtime": base["runtime"],
-    })
+    }
+
+
+def _evaluation_fields(base: dict) -> dict:
+    return {"rules": base["evaluation"], "loader": base["loader"]}
+
+
+def inference_config(base: dict) -> dict:
+    from .data import derive_seed
+    return deepcopy(_inference_fields(
+        base, derive_seed(base["train"]["seed"], "space_sampling")))
 
 
 def evaluation_config(base: dict) -> dict:
-    return deepcopy({"rules": base["evaluation"], "loader": base["loader"]})
+    return deepcopy(_evaluation_fields(base))
 
 
 def validate_checkpoint_configs(inference: dict, evaluation: dict) -> None:
-    """Validate saved schema-2 mappings without supplying deployment defaults."""
-    template = {
-        "model": DEFAULT_CONFIG["model"], "geometry": DEFAULT_CONFIG["geometry"],
-        "data": {k: DEFAULT_CONFIG["data"][k] for k in ("num_points", "sampling")},
-        "sampling_seed": 0, "compute": DEFAULT_CONFIG["compute"],
-        "amp": DEFAULT_CONFIG["train"]["amp"], "infer": DEFAULT_CONFIG["infer"],
-        "runtime": DEFAULT_CONFIG["runtime"],
-    }
-    eval_template = {"rules": DEFAULT_CONFIG["evaluation"], "loader": DEFAULT_CONFIG["loader"]}
-    _check_mapping(inference, template, "inference_config", complete=True)
-    _check_mapping(evaluation, eval_template, "evaluation_config", complete=True)
+    """Validate the exact saved mappings; never merge or supply defaults.
+
+    The projection defines the allowed fixed fields for both directions.
+    _check_mapping checks the ordinary container/leaf types as well as the
+    field contracts, retaining only the documented sparse module overrides.
+    """
+    _check_mapping(inference, _inference_fields(DEFAULT_CONFIG, 0),
+                   "inference_config", complete=True)
+    _check_mapping(evaluation, _evaluation_fields(DEFAULT_CONFIG),
+                   "evaluation_config", complete=True)
     _validate_model_structure(inference["model"])

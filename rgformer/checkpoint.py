@@ -76,34 +76,63 @@ def _number(value, path, *, upper=None):
     _require(valid and (upper is None or value <= upper), f"{path}: invalid metric")
 
 
-def _state(value, name):
-    _require(type(value) in (dict, OrderedDict) and bool(value), f"{name}: expected nonempty state mapping")
+def _check_state_entry(expected, actual, path):
+    # PyTorch strict loading still permits dtype conversion; deployment does
+    # not. Only inspect metadata, never scan state tensor contents.
+    if expected.shape != actual.shape or expected.dtype != actual.dtype:
+        raise CheckpointError(
+            f"{path}: incompatible shape or dtype "
+            f"({tuple(actual.shape)}, {actual.dtype}); "
+            f"expected ({tuple(expected.shape)}, {expected.dtype})")
+
+
+def _check_state_keys(expected, actual, name):
+    # The normal path needs neither duplicate key sets nor sorted diagnostics.
+    if expected.keys() != actual.keys():
+        missing = sorted(expected.keys() - actual.keys())
+        unexpected = sorted(actual.keys() - expected.keys())
+        raise CheckpointError(
+            f"{name}: missing keys {missing}, unexpected keys {unexpected}")
+
+
+def _state(value, name, *, reference=None):
+    """Validate one stored mapping; optionally compare its live tensor metadata.
+
+    The reference, if supplied, has already passed this same validation.
+    Validate EMA and compare it to raw in one tensor traversal.
+    """
+    _require(type(value) in (dict, OrderedDict) and bool(value),
+             f"{name}: expected nonempty state mapping")
     for key, tensor in value.items():
         _require(type(key) is str and bool(key) and type(tensor) is torch.Tensor,
                  f"{name}: expected named tensors only")
+        path = f"{name}.{key}"
         _require(tensor.device.type == "cpu" and tensor.layout == torch.strided
-                 and not tensor.requires_grad and not tensor.is_quantized,
-                 f"{name}.{key}: expected detached dense CPU tensor")
+                 and not tensor.requires_grad and not tensor.is_quantized
+                 and not tensor.is_nested,
+                 f"{path}: expected detached dense CPU tensor")
         _require(not tensor.is_floating_point() or tensor.dtype == torch.float32,
-                 f"{name}.{key}: floating state must be FP32")
-        _require(not tensor.is_complex(), f"{name}.{key}: complex state is unsupported")
+                 f"{path}: floating state must be FP32")
+        _require(not tensor.is_complex(), f"{path}: complex state is unsupported")
+        if reference is not None:
+            if key not in reference:
+                raise CheckpointError(f"{name}: unexpected key {key!r}")
+            _check_state_entry(reference[key], tensor, path)
+    if reference is not None:
+        _check_state_keys(reference, value, name)
 
 
-def _same_structure(a, b, name):
-    missing, unexpected = set(a) - set(b), set(b) - set(a)
-    _require(not missing and not unexpected,
-             f"{name}: missing keys {sorted(missing)}, unexpected keys {sorted(unexpected)}")
-    for key in a:
-        _require(a[key].shape == b[key].shape and a[key].dtype == b[key].dtype,
-                 f"{name}.{key}: incompatible shape or dtype "
-                 f"({tuple(b[key].shape)}, {b[key].dtype}); "
-                 f"expected ({tuple(a[key].shape)}, {a[key].dtype})")
+def _same_structure(expected, actual, name):
+    """Check an already validated selected mapping against the constructed model."""
+    _check_state_keys(expected, actual, name)
+    for key, tensor in actual.items():
+        _check_state_entry(expected[key], tensor, f"{name}.{key}")
 
 
 def _validate_source(source, rules):
     _require(type(source) is dict and set(source) == {
         "database_id", "sample_count", "actual_count", "sample_indices", "sample_ids"
-    }, "invalid evaluation_source fields")
+    } and all(type(key) is str for key in source), "invalid evaluation_source fields")
     _require(type(source["database_id"]) is str and bool(source["database_id"]),
              "evaluation_source.database_id must be nonempty")
     s = _integer(source["sample_count"], "evaluation_source.sample_count", 1, (1 << 63) - 1)
@@ -127,6 +156,17 @@ def _validate_metrics(metrics, source, rules, kind):
              "evaluation_metrics is incomplete")
     _require(rules["volume_iou"] == ("mean_volume_iou" in metrics),
              "evaluation_metrics volume IoU disagrees with saved rules")
+    # Known metrics are checked by their semantic constraints below. Only
+    # extension fields need a generic plain-metadata walk (schema 2 allows
+    # additional summary metrics). Do not walk configs or source lists twice.
+    for key, value in metrics.items():
+        _require(type(key) is str, "evaluation_metrics: mapping keys must be strings")
+        if key not in required:
+            try:
+                _plain(value, f"evaluation_metrics.{key}")
+            except RecursionError as exc:
+                raise CheckpointError(
+                    f"evaluation_metrics.{key}: expected an ordinary metadata tree") from exc
     k = source["actual_count"]
     _require(_integer(metrics["sample_count"], "evaluation_metrics.sample_count", 1) == k,
              "evaluation_metrics count disagrees with fixed source")
@@ -155,15 +195,18 @@ def validate_checkpoint(document):
     _require(type(kind) is str and kind in _STATE_FIELDS, "invalid checkpoint_type")
     _require(set(document) == _COMMON | _STATE_FIELDS[kind],
              "checkpoint fields do not match schema_version=2 and checkpoint_type")
-    for key in _COMMON:
-        _plain(document[key], key)
+    # Every fixed field has its own typed/schema-aware validator below.
+    # In particular, the complete saved configs and fixed source lists do
+    # not also need a generic recursive metadata traversal.
+    _require(all(type(key) is str for key in document), "checkpoint keys must be strings")
     for name in ("run_id", "stage"):
         _require(type(document[name]) is str and bool(document[name].strip()), f"{name} must be nonempty")
     _integer(document["stage_index"], "stage_index")
     total = _integer(document["global_update"], "global_update", 1)
     _integer(document["stage_update"], "stage_update", 1, total)
     weights_kind = document["weights_kind"]
-    _require(weights_kind in ("raw", "ema"), "invalid weights_kind")
+    _require(type(weights_kind) is str and weights_kind in ("raw", "ema"),
+             "invalid weights_kind")
     validate_checkpoint_configs(document["inference_config"], document["evaluation_config"])
     rules = document["evaluation_config"]["rules"]
     _validate_source(document["evaluation_source"], rules)
@@ -171,8 +214,7 @@ def validate_checkpoint(document):
     if kind == "last":
         _state(document["raw"], "raw")
         if document["ema"] is not None:
-            _state(document["ema"], "ema")
-            _same_structure(document["raw"], document["ema"], "ema")
+            _state(document["ema"], "ema", reference=document["raw"])
         expected = "ema" if rules["use_ema"] and document["ema"] is not None else "raw"
         _require(weights_kind == expected, "last weights_kind disagrees with formal evaluation settings")
     else:
@@ -276,7 +318,8 @@ def load_checkpoint_model(path: str | Path, *, weights: str | None = None,
         selected = document["weights"]
         selected_kind = document["weights_kind"]
     else:
-        _require(weights in (None, "raw", "ema"), "last weights must be raw or ema")
+        _require(weights is None or (type(weights) is str and weights in ("raw", "ema")),
+                 "last weights must be raw or ema")
         selected_kind = weights or "raw"
         selected = document[selected_kind]
         _require(selected is not None, "requested EMA weights are absent from last checkpoint")
@@ -287,8 +330,8 @@ def load_checkpoint_model(path: str | Path, *, weights: str | None = None,
     del document
 
     target = execution_device(device, bf16=inference["amp"] == "bf16")
-    # torch.load cannot silently change dtype/shape during a strict load.
-    # Explicit comparison also prevents PyTorch's normal dtype coercion.
+    # A strict load checks keys/shapes, but PyTorch can coerce dtypes.
+    # Compare state metadata explicitly before copying into parameters.
     # The constructor initializes parameters before strict replacement.
     # Keep that throwaway initialization on CPU even if an embedding caller
     # has a non-CPU default device, and do not advance its model RNG.
@@ -297,7 +340,12 @@ def load_checkpoint_model(path: str | Path, *, weights: str | None = None,
             device="cpu", dtype=torch.float32)
     _same_structure(model.state_dict(), selected, "selected weights")
     try:
-        model.load_state_dict(dict(selected), strict=True, assign=False)
+        # Formal snapshots are already plain dicts. Preserve the historical
+        # behavior for an OrderedDict by dropping any auxiliary attributes;
+        # neither file metadata nor version hooks may migrate these weights.
+        if type(selected) is OrderedDict:
+            selected = dict(selected)
+        model.load_state_dict(selected, strict=True, assign=False)
     except RuntimeError as exc:
         raise CheckpointError(f"{path}: strict model state load failed: {exc}") from exc
     del selected

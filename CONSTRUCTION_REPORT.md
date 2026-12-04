@@ -2,6 +2,16 @@
 
 本文件只保留当前基线及最近有效 EC 的摘要。EC-347 及此前的完整施工报告、历史检查输出和旧版记录均由 Git 历史追溯，不再持续累积到活动文档。
 
+## R67 / EC-417 · Checkpoint schema 与加载
+
+**生产变化：** R67 统一 schema-2 保存与校验的自包含配置字段投影，固定字段继续由类型/范围/结构约束直接验证，取消对完整 config 和来源树的重复通用递归检查，扩展评价指标仍须为有限普通元数据。raw 与 EMA 均验证，EMA 在同一张量遍历内核对 raw 参数名、形状及 dtype；严格加载前仍核对实际网络参数/buffer 形状和 dtype，拒绝 PyTorch 隐式类型转换，普通 dict 不再额外浅复制。保留 CPU weights-only、按序列化类型选择、last 默认 raw/显式 EMA、best 固定 weights、未选状态释放、CPU RNG 隔离、strict=True/assign=False 及不执行 h0 初始化。常规构造函数的独立配置校验保留；不修改模型结构、公式、正式配置、schema、CLI、发布事务或训练恢复。
+
+**实际功能证据：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu。15 项配置测试与 6 项直接 Checkpoint 功能测试共 21 项通过，0 失败、0 跳过（unittest 13.646 s）；包括实际两次 AdamW/Weight EMA 更新后的 last/raw、last/EMA、best 权重保存和重载、独立评价来源核对、未选 state 损坏拒绝、整数 dtype 隐式转换拒绝、扩展指标与 OrderedDict 兼容、CPU RNG/设备隔离。另从 Git EC-350（05d1fa1b726ef958742b2fe87722c4c689797bdc）历史源码用相同 smoke 配置真实构造 1387 个 state tensors / 995171 个元素；经 EC-417 strict=True/assign=False 加载、受控阈值实际空 EOS 固定评价、schema-2 保存和再次共用加载，所有名称、形状、dtype 和数值逐项一致。该旧权重仅为未训练构造兼容诊断（计数为诊断 schema 占位），不作为训练权重交付。宿主 spreadsheet warmup 启动警告未影响 Python 测试结果。
+
+**边界与待验：** 目标 Windows/CUDA BF16 正式容量、真实工业训练权重的跨目录部署、真实自主 EOS、TensorBoard/第三方 PLY 及既有 R11 等必要待验继续合并到最终目标联调；本轮未执行完整历史测试或新增正式容量/性能比较。无新增独立工程审计项。
+
+**下一轮：** R68 / EC-418 / v4.1.418，权重保存与结果目录保护。
+
 ## R66 / EC-416 · 独立推理和几何 JSON
 
 **生产变化：** R66 将独立推理收敛为单一结果目录作用域内的 checkpoint 加载、严格 TXT 读取、全量输入 PLY 私有准备、共享采样与自主生成、CPU 前缀导出及最后 run.json 发布。显式 timeout override 只转换一次；将运行异常分类和恢复失败的主终止合并到一个处理入口，保留采样/传输/运行设置/生成/恢复阶段、原已接受板件、耗时和 decode_steps，取消优先且恢复失败不可继续。模型与完整输入在不再需要时释放。独立 JSON 与联合 JSON/PLY 共用一个严格 UTF-8 有界批写出器，复用 schema-1 元数据与 patch 字段构造；CPU FP32 Plate 每块仅提升一次至 FP64，预分配 bank 不重复进行 mapping 形状和 dtype 检查，保留必要的有限值与正尺寸验证、全局连续 ADD 编号及空/失败输出。联合导出保持共享同一数值块、原 PLY 算法与逐文件独占发布，完整输入点云保留原顺序和重复点。CLI、schema、训练及生成数学、模型权重选择和配置契约不变；R67–R69 后续职责不提前施工。
@@ -1160,4 +1170,4 @@ python diagnose.py train --config "configs/smoke.yaml" --device cpu --ema-device
 
 ## 当前施工判断
 
-EC-416 是当前生产基线（R66 独立推理和几何 JSON 完成），EC-350 为本计划历史功能基线。R01–R66 已完成代码施工，R67–R80 尚未施工。真实工业整评价时间/RSS、目标 Windows/CUDA、正式容量、真实学习、自主 EOS 和部署仍待统一验收。下一轮 R67 / EC-417 / v4.1.417，Checkpoint schema 与加载。
+EC-417 是当前生产基线（R67 Checkpoint schema 与加载完成），EC-350 为本计划历史功能基线。R01–R67 已完成代码施工，R68–R80 尚未施工。真实工业整评价时间/RSS、目标 Windows/CUDA、正式容量、真实学习、自主 EOS 和部署仍待统一验收。下一轮 R68 / EC-418 / v4.1.418，权重保存与结果目录保护。
