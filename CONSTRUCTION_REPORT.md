@@ -1,4 +1,25 @@
-# RGFormer 施工证据 · v4.1.343 / EC-343
+# RGFormer 施工证据 · v4.1.344 / EC-344
+
+## EC-344 · 参考中面精确角点直径双轴有界工作区
+
+当前基线：v4.1.344 / EC-344；输入 v4.1.343 / `ca41ee5910bcc97125644c8c072bd440d402feb2`（ZIP SHA256 `1c00e8ea091715ce4729a3e1ca60e0938f72a70e77be8888b1e6add440626a7e`）；下一次有效生产修复为 EC-345。
+
+**实现及依据：** DESIGN §1.1、§7.1–7.3 与施工方案阶段 B。`rgformer/metrics.py::_corner_dense_maximum` 统一承接 `_reference_diameter` 的所有已到达 exact 块对（含小参考三角遍历、初始种子和层级访问、eager/streamed corner bank）。默认 `corners=512` 时，原满块一次计算 262144 对；新内部预算 65536 对，每个满块对按 256×256 四次原精确核调用完成。小块保留原向量化路径，长/短轴自适应，尾块用实际长度选择右轴步长；中心/相对偏移按连续切片同步取视图，不构造绝对角点，不修改原 `_corner_block_diameter` 或 `_norm3`。每个已到达块对的全部原候选均求值（含对角块的两个方向），仅按原精确距离取完整最大值再更新外部下界；内部不剪枝、不因已有大最大值而早停。分片前后检查取消，晚发坐标、偏移或范数异常仍抛出，不发布部分块最大值。外层排序、层级认证、流式角点身份、缓存和积分/评分不改。
+
+**证据：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0 / PyYAML 6.0.3。新增四项专项实际运行 4/4 通过（0.143s）；首次运行发现新测试文本双反斜杠语法错误，已修正后重跑通过。`OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 python -m unittest -q tests.geometry_metrics tests.fixed_evaluation` 实际 146 项、145 通过、1 设备条件跳过、0 失败/错误，16.849s，退出码0。宿主非项目 spreadsheet runtime 启动 warmup 警告未影响回归。真实原核对照覆盖默认无剪枝及层级种子路径，完整达到的对数相等，最大单次 262144→不超过65536，最大距离完全相等；另覆盖双轴尾块、单行/单列、大平移下相对角点、次正规范数、流式银行、取消、三种晚发范围异常（raise/ignore）及共享 EOS/timeout 评价输出一致。不是实际 RSS、端到端加速或学习质量证据。
+
+**边界及待验：** 65536 是自主选定的内部单次角点对预算，不是参考板数、角点数量、搜索对数、精度或容差限制；每次原核仍可持有多组对数级临时数组。外层完整/流式角点银行、排列、层级区间、缓存、临时切片视图及其它评分资源另计，不保证固定总内存或实际峰值 RSS 下降。原已到达的全部点对不减少；额外的 NumPy 调用、次正规精确恢复与取消检查可能有耗时，最坏复杂度不变。极端输入的异常类别保持，但同一原块包含多处错误时分片可能改变首先报告的具体错误位置/原因。原 binary64 数学及外层剪枝的既有边界不变。目标 Windows/Python3.11/PyTorch2.10.0 cu128、CUDA BF16、真实长模型/数据库、默认/自定义角点块实际时间与 RSS、完整 `test_core`、TensorBoard/第三方 PLY 与 P5 均集中待验；EC-01 至 EC-343 所有有效待验保留。
+
+### 专项入口
+
+- `tests.geometry_metrics.TestSurfaceMetrics.test_reference_diameter_default_exact_workspace`
+- `tests.geometry_metrics.TestSurfaceMetrics.test_reference_diameter_exact_tiles_keep_relative_words_and_tails`
+- `tests.geometry_metrics.TestSurfaceMetrics.test_reference_diameter_exact_tiles_keep_late_range_errors_and_cancel`
+- `tests.geometry_metrics.TestSurfaceMetrics.test_reference_diameter_exact_tiles_streamed_and_shared_evaluation`
+- `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`
+- `python -m unittest -v test_core`（统一待验）
+
+---
 
 ## EC-343 · 主中面精确最近距离双轴有界工作区
 

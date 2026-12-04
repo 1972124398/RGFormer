@@ -274,6 +274,46 @@ def _corner_block_diameter(left_centers, left_offsets,
     return float(dist.max())
 
 
+# Internal exact-kernel workspace budget, independent of GeometryChunks.corners.
+# It limits simultaneous corner pairs, not reference size or searched pairs.
+_CORNER_DENSE_MAX_PAIRS = 65536
+
+
+def _corner_dense_maximum(left_centers, left_offsets,
+                          right_centers, right_offsets, cancelled):
+    """Reduce one reached block pair without expanding its full Cartesian bank.
+
+    Retain the original relative-corner arithmetic and tiny-norm recovery
+    for every pair, including both halves of a reached diagonal block.
+    Subdivision is not another pruning stage: a later tile can raise a range
+    error even if an earlier tile has already established a large maximum.
+    Only return the complete block maximum to the caller.
+    """
+    n_left, n_right = len(left_centers), len(right_centers)
+    budget = _CORNER_DENSE_MAX_PAIRS
+    if n_left * n_right <= budget:
+        return _corner_block_diameter(left_centers, left_offsets,
+                                      right_centers, right_offsets)
+
+    # Aim for balanced tiles on two long axes, but use the full short axis
+    # when possible. Tail tiles can use a wider right slice. Slicing keeps
+    # the center/offset identities aligned and creates no copied corner bank.
+    left_step = max(1, budget // min(n_right, math.isqrt(budget)))
+    maximum = 0.
+    for first in range(0, n_left, left_step):
+        left = slice(first, min(first + left_step, n_left))
+        lc, lo = left_centers[left], left_offsets[left]
+        right_step = max(1, budget // len(lc))
+        for begin in range(0, n_right, right_step):
+            _check_cancelled(cancelled)
+            right = slice(begin, min(begin + right_step, n_right))
+            value = _corner_block_diameter(
+                lc, lo, right_centers[right], right_offsets[right])
+            maximum = max(maximum, value)
+            _check_cancelled(cancelled)
+    return maximum
+
+
 def _corner_block_bounds(centers, offsets):
     """Keep independent center and relative-corner bounds for each block."""
     return (centers.min(axis=0), centers.max(axis=0),
@@ -524,7 +564,7 @@ def _reference_diameter(ref: _PlateSet, chunk: int, cancelled=None) -> float:
         _check_cancelled(cancelled)
         left_c, left_o = get_block(a)
         right_c, right_o = get_block(b)
-        return _corner_block_diameter(left_c, left_o, right_c, right_o)
+        return _corner_dense_maximum(left_c, left_o, right_c, right_o, cancelled)
 
     diameter = 0.0
     if prune:

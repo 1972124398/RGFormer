@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.343 / EC-343。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目及截至 EC-343 的历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；近期历史实测及完整旧记录定位见 CONSTRUCTION_REPORT.md；最近交付核验见 FINAL_PACKAGE_CHECK.txt。本轮复工检查的现行源码 CPU 回归结果见 FINAL_PACKAGE_CHECK.txt；不改变各专项原有目标实机待验状态。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.344 / EC-344。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目及截至 EC-344 的历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；近期历史实测及完整旧记录定位见 CONSTRUCTION_REPORT.md；最近交付核验见 FINAL_PACKAGE_CHECK.txt。本轮直接相关 CPU 回归结果见 FINAL_PACKAGE_CHECK.txt；不改变各专项原有目标实机待验状态。
 
 ## P0 · 数据与基础接口
 
@@ -1870,4 +1870,20 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项实�
 - `tests.geometry_metrics.TestSurfaceMetrics.test_surface_dense_slabs_preserve_single_seed_and_compensated_contacts`
 - `tests.geometry_metrics.TestSurfaceMetrics.test_surface_dense_slabs_preserve_shared_rotated_integral`
 - `python -m unittest -v tests.geometry_metrics tests.fixed_evaluation`
+- `python -m unittest -v test_core`（统一待验）
+
+## EC-344 · 参考中面精确角点直径双轴有界工作区
+
+- [x] 已到达精确块对双轴分片，原角点身份、距离核、完整最大值、层级剪枝和异常/取消保持。
+- [x] 新增四项真实专项通过；直接相关146项，145通过、1设备跳过、0失败/错误。
+- [x] 默认满块精确核单次262144→65536对，原达到对数与精确结果一致；不作为端到端资源结论。
+- [ ] 目标环境、真实长模型资源、完整 test_core 与 P5 集中待验；见 DEFERRED_VALIDATION.md。
+
+### 专项入口
+
+- `tests.geometry_metrics.TestSurfaceMetrics.test_reference_diameter_default_exact_workspace`
+- `tests.geometry_metrics.TestSurfaceMetrics.test_reference_diameter_exact_tiles_keep_relative_words_and_tails`
+- `tests.geometry_metrics.TestSurfaceMetrics.test_reference_diameter_exact_tiles_keep_late_range_errors_and_cancel`
+- `tests.geometry_metrics.TestSurfaceMetrics.test_reference_diameter_exact_tiles_streamed_and_shared_evaluation`
+- `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`
 - `python -m unittest -v test_core`（统一待验）

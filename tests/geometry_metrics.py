@@ -3446,6 +3446,149 @@ class TestSurfaceMetrics(unittest.TestCase):
                 with self.assertRaisesRegex(GeometryEvaluationError, "diameter"):
                     metrics._reference_diameter(bad, 3)
 
+    def test_reference_diameter_default_exact_workspace(self):
+        from rgformer import metrics
+        # Both the small triangular path and the hierarchical seed/visit
+        # path must use bounded exact tiles. Keep the actual default chunk.
+        chunk = GeometryChunks().corners
+        self.assertEqual(chunk, 512)
+        kernel = metrics._corner_block_diameter
+        for n in (131, 384):
+            params = geometry(*[
+                board((float(i)*2., math.sin(i)*.3, math.cos(i)*.2),
+                      (1.2, .7, .1), rotation(.13*i, -.07*i))
+                for i in range(n)])
+            ref = metrics._PlateSet.read(params, reference=True)
+            calls = []
+            def observe(lc, lo, rc, ro):
+                calls.append(len(lc)*len(rc))
+                return kernel(lc, lo, rc, ro)
+            with patch.object(metrics, "_corner_block_diameter", observe):
+                with patch.object(metrics, "_CORNER_DENSE_MAX_PAIRS", chunk*chunk):
+                    expected = metrics._reference_diameter(ref, chunk)
+                old = calls[:]
+                calls.clear()
+                actual = metrics._reference_diameter(ref, chunk)
+            with self.subTest(n=n):
+                self.assertEqual(actual, expected)
+                self.assertEqual(max(old), chunk*chunk)
+                self.assertEqual(sum(calls), sum(old))
+                self.assertLessEqual(max(calls), metrics._CORNER_DENSE_MAX_PAIRS)
+                self.assertGreater(len(calls), len(old))
+
+    def test_reference_diameter_exact_tiles_keep_relative_words_and_tails(self):
+        from rgformer import metrics
+        rng = np.random.default_rng(344)
+        kernel = metrics._corner_block_diameter
+        for nl, nr in ((37, 83), (1, 83), (83, 1), (7, 11)):
+            for scale in (0, -1070):
+                c1, c2 = [np.broadcast_to([2.**500, -2.**499, 2.**498],
+                                         (n, 3)).copy() for n in (nl, nr)]
+                o1, o2 = [np.ldexp(rng.integers(-8, 9, size=(n, 3)).astype(
+                    np.float64), scale) for n in (nl, nr)]
+                expected = kernel(c1, o1, c2, o2)
+                seen = []
+                def observe(lc, lo, rc, ro):
+                    self.assertTrue(np.shares_memory(lc, c1))
+                    self.assertTrue(np.shares_memory(lo, o1))
+                    self.assertTrue(np.shares_memory(rc, c2))
+                    self.assertTrue(np.shares_memory(ro, o2))
+                    seen.append(len(lc)*len(rc))
+                    return kernel(lc, lo, rc, ro)
+                with self.subTest(nl=nl, nr=nr, scale=scale), \
+                        patch.object(metrics, "_CORNER_DENSE_MAX_PAIRS", 31), \
+                        patch.object(metrics, "_corner_block_diameter", observe):
+                    actual = metrics._corner_dense_maximum(c1, o1, c2, o2, None)
+                    self.assertEqual(actual, expected)
+                    self.assertEqual(sum(seen), nl*nr)
+                    self.assertLessEqual(max(seen), 31)
+
+    def test_reference_diameter_exact_tiles_keep_late_range_errors_and_cancel(self):
+        from rgformer import metrics
+        kernel = metrics._corner_block_diameter
+        fmax = np.finfo(np.float64).max
+        for mode in ("center", "offset", "norm"):
+            lc, lo = np.zeros((7, 3)), np.zeros((7, 3))
+            rc, ro = np.zeros((11, 3)), np.zeros((11, 3))
+            # A nonzero finite maximum in the first tile cannot suppress
+            # a true arithmetic failure in a late two-axis tail.
+            lo[0, 0] = 1.
+            if mode == "center":
+                lc[-1, 0], rc[-1, 0] = .8*fmax, -.8*fmax
+            elif mode == "offset":
+                lo[-1, 0], ro[-1, 0] = .8*fmax, -.8*fmax
+            else:
+                lc[-1, :2], rc[-1, :2] = .4*fmax, -.4*fmax
+            for err in ("raise", "ignore"):
+                seen = []
+                def observe(*args):
+                    value = kernel(*args)
+                    seen.append(value)
+                    return value
+                with self.subTest(mode=mode, err=err), \
+                        np.errstate(over=err, invalid=err, under="ignore"), \
+                        patch.object(metrics, "_CORNER_DENSE_MAX_PAIRS", 6), \
+                        patch.object(metrics, "_corner_block_diameter", observe):
+                    with self.assertRaises(GeometryEvaluationError):
+                        metrics._corner_dense_maximum(lc, lo, rc, ro, None)
+                    self.assertGreater(seen[0], 0.)
+                    self.assertGreater(len(seen), 1)
+        calls = []
+        def cancel_after_first(*args):
+            value = kernel(*args)
+            calls.append(value)
+            return value
+        with patch.object(metrics, "_CORNER_DENSE_MAX_PAIRS", 6), \
+                patch.object(metrics, "_corner_block_diameter", cancel_after_first):
+            with self.assertRaises(KeyboardInterrupt):
+                metrics._corner_dense_maximum(np.zeros((7, 3)), np.zeros((7, 3)),
+                                              np.zeros((11, 3)), np.zeros((11, 3)),
+                                              lambda: bool(calls))
+        self.assertEqual(len(calls), 1)
+
+    def test_reference_diameter_exact_tiles_streamed_and_shared_evaluation(self):
+        from rgformer import metrics
+        # Exercise the real streamed order/cache implementation with
+        # intentionally small internal admission/workspace policies.
+        params = geometry(*[
+            board((i*.3, math.sin(i), math.cos(i)),
+                  (1.2, .7, .2), rotation(.2*i, -.1*i)) for i in range(137)])
+        ref = metrics._PlateSet.read(params, reference=True)
+        chunk = 64
+        expected = metrics._reference_diameter(ref, chunk)
+        calls, blocks = [], []
+        kernel, get_block = metrics._corner_block_diameter, metrics._reference_corner_block
+        def observe(lc, lo, rc, ro):
+            calls.append(len(lc)*len(rc))
+            return kernel(lc, lo, rc, ro)
+        def observe_block(*args):
+            blocks.append(len(args[1]))
+            return get_block(*args)
+        with patch.object(metrics, "_CORNER_STREAM_PLATES", 7), \
+                patch.object(metrics, "_CORNER_DENSE_MAX_PAIRS", 127), \
+                patch.object(metrics, "_corner_block_diameter", observe), \
+                patch.object(metrics, "_reference_corner_block", observe_block):
+            self.assertEqual(metrics._reference_diameter(ref, chunk), expected)
+        self.assertGreater(len(blocks), 1)
+        self.assertLessEqual(max(blocks), chunk)
+        self.assertLessEqual(max(calls), 127)
+        self.assertGreater(len(calls), len(blocks))
+
+        a = board((.1, -.2, .05), (2., 1.4, .5), rotation(.25, -.15))
+        b = board((.9, .1, .1), (1.3, .9, .4), rotation(-.2, .35))
+        c = board((2.4, .1, .3), (.8, 1., .6), rotation(.3, .1))
+        pred, ref = geometry(a, b), geometry(a, c, c)
+        cfg = rules(volume_iou=False, surface_grid_size=5)
+        for termination in ("eos", "timeout"):
+            expected = evaluate_geometry(pred, ref, cfg, termination=termination)
+            with patch.object(metrics, "_CORNER_DENSE_MAX_PAIRS", 17), \
+                    patch.object(metrics, "_corner_block_diameter", observe):
+                calls.clear()
+                actual = evaluate_geometry(pred, ref, cfg, termination=termination)
+            self.assertEqual(actual, expected)
+            self.assertGreater(len(calls), 1)
+            self.assertLessEqual(max(calls), 17)
+
     def test_invalid_reference_diameter_not_replaced(self):
         # The true separation itself exceeds float64, not merely the
         # resolution of an absolute corner at a large common translation.

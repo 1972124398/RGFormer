@@ -1,8 +1,10 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.343 / EC-343。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.344 / EC-344。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
+
+EC-343 复工基线实际统一 CPU 回归 921 项、911 通过、10 跳过，详见 `git show ca41ee5910bcc97125644c8c072bd440d402feb2:FINAL_PACKAGE_CHECK.txt`。EC-344 当前直接相关回归 146 项、145 通过、1 设备条件跳过；全量 CPU 和目标实机仍需统一复验。
 
 输入 v4.1.243 曾完整执行 CPU `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；历史证据见 FINAL_PACKAGE_CHECK.txt。EC-292 历史执行完整数据模块89项 CPU 回归；EC-293–299 历史执行采样类70/72/74/76/78/80/82项，EC-300 输入版实际执行采样类84项 CPU 回归；EC-301 历史实际执行导出/评价/训练 CLI 相关74项测试；EC-302 历史执行权重文件8项测试全部通过；EC-303 历史执行独立评价、权重文件与推理导出80项全部通过；EC-304 历史实际执行权重文件及训练 CLI 18项（17通过、1项因 TensorBoard 缺失跳过）；EC-305 历史实际执行推理及独立评价相关23项全部通过；EC-306 历史执行导出/评价/权重相关87项全部通过；EC-307 执行推理/导出19项全部通过；EC-308 历史执行推理/导出、几何评价及权重文件96项全部通过；EC-309 历史直接相关回归：103项测试，102通过、1项目标 CUDA BF16 跳过，0失败/错误，45.198s，退出码0；EC-310 历史直接相关回归49项，48通过、1项目标 CUDA BF16 跳过，0失败/错误，25.911s，退出码0；EC-311 历史直接相关52项，51通过、1项目标 CUDA BF16 跳过，0失败/错误，31.282s，退出码0；EC-312 纯 NumPy/标准库源码与5个实际测试方法隔离运行通过；当前无 PyTorch，普通推理测试入口导入阻塞，新增真实模型专项尚未执行；未重跑 `test_core` 全量及目标 Windows/CUDA，不将历史 v4.1.243 全量证据视为本版重跑。目标设备、真实数据、资源及下方待验要求不据此取消。 EC-313 实际执行直接相关 67 项 CPU 测试全部通过，包含完整 tests.inference_exports；EC-312 当时无 torch 的 CPU 推理专项已在本轮补验。其余有效待验不变。EC-314 实际直接相关回归57项，56通过、1环境跳过、0失败/错误；原跨块合法数字误拒绝已修复并通过真实 Dataset 专项。
 
@@ -3393,4 +3395,17 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu（CUDA 不可用），Geometry EMA �
 - `tests.geometry_metrics.TestSurfaceMetrics.test_surface_dense_slabs_preserve_single_seed_and_compensated_contacts`
 - `tests.geometry_metrics.TestSurfaceMetrics.test_surface_dense_slabs_preserve_shared_rotated_integral`
 - `python -m unittest -v tests.geometry_metrics tests.fixed_evaluation`
+- `python -m unittest -v test_core`（统一待验）
+
+## EC-344 · 参考中面精确角点直径双轴有界工作区
+
+**边界及待验：** 65536 是自主选定的内部单次角点对预算，不是参考板数、角点数量、搜索对数、精度或容差限制；每次原核仍可持有多组对数级临时数组。外层完整/流式角点银行、排列、层级区间、缓存、临时切片视图及其它评分资源另计，不保证固定总内存或实际峰值 RSS 下降。原已到达的全部点对不减少；额外的 NumPy 调用、次正规精确恢复与取消检查可能有耗时，最坏复杂度不变。极端输入的异常类别保持，但同一原块包含多处错误时分片可能改变首先报告的具体错误位置/原因。原 binary64 数学及外层剪枝的既有边界不变。目标 Windows/Python3.11/PyTorch2.10.0 cu128、CUDA BF16、真实长模型/数据库、默认/自定义角点块实际时间与 RSS、完整 `test_core`、TensorBoard/第三方 PLY 与 P5 均集中待验；EC-01 至 EC-343 所有有效待验保留。
+
+现有 CPU 专项及真实相关回归见 CONSTRUCTION_REPORT.md。目标实机重点：分别测量默认 512 及较大自定义角点块、偏斜/极小/大平移和真实长参考的直径及完整几何评价，比较分片前后评分、取消、错误语义与实际 RSS/耗时。核对真实固定评价/独立 JSON 入口共享结果。
+
+- `tests.geometry_metrics.TestSurfaceMetrics.test_reference_diameter_default_exact_workspace`
+- `tests.geometry_metrics.TestSurfaceMetrics.test_reference_diameter_exact_tiles_keep_relative_words_and_tails`
+- `tests.geometry_metrics.TestSurfaceMetrics.test_reference_diameter_exact_tiles_keep_late_range_errors_and_cancel`
+- `tests.geometry_metrics.TestSurfaceMetrics.test_reference_diameter_exact_tiles_streamed_and_shared_evaluation`
+- `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`
 - `python -m unittest -v test_core`（统一待验）

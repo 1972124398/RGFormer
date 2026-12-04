@@ -1,62 +1,34 @@
-RGFormer v4.1.343 / EC-343 — 复工检查交付
+RGFormer v4.1.344 / EC-344 — 实际生产施工交付
 
-性质：纯维护与现行源码回归，不占用新 EC；下一真实生产施工为 EC-344。
-输入包：RGFormer_v4.1.343_EC-343_CLEAN.zip
-输入包 SHA256：45b072d29f8ee111fc06b6d4efa6265aa0194d52e0d313e72376bd9311eb2e45
-输入清理包 Git HEAD：122b8574df81c62053b678ec15c37f8647e5ceac
-原生产施工 Git 基线：2b2fd24135280dd8a210e08c48ed4aabb0c50088
-本次仅整理 AGENTS、README、PROJECT_STATUS、验收清单说明、GITHUB_SETUP、交付摘要及哈希清单。
-生产代码、全部测试、正式/诊断配置、正式规范、样例数据、工具、VERSION、
-完整累计待验 DEFERRED_VALIDATION.md 及近期生产报告均逐字节保持输入原样。
-正式 config.yaml 与 DESIGN §9.4 YAML 文本及解析内容一致。
-输入 ZIP CRC、Git fsck、99 项哈希及人工库/几何样例核对通过。
-59 个 Python 源文件 AST 解析通过；不以语法检查替代真实功能测试。
-原生产基线及输入全部可达历史保留，不改写提交，不引入训练产物或过程日志。
+输入：RGFormer_v4.1.343_EC-343.zip
+输入 SHA256：1c00e8ea091715ce4729a3e1ca60e0938f72a70e77be8888b1e6add440626a7e
+输入 Git HEAD：ca41ee5910bcc97125644c8c072bd440d402feb2
+施工：参考中面精确角点直径双轴有界工作区。
+生产代码：rgformer/metrics.py；专项：tests/geometry_metrics.py。
+版本同步：VERSION、rgformer/__init__.py、当前施工说明及待验。
+正式规范、默认/诊断配置、既有测试与人工样例保持；无真实数据或权重。
+原输入可达 Git 历史保留。下一次实际生产施工为 EC-345。
 
-本轮现行源码统一功能回归（非历史结果）
-环境：Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 /
-SciPy 1.17.0 / PyYAML 6.0.3；CUDA unavailable，TensorBoard 未安装。
-执行：OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1
-      python -m unittest -v test_core
-结果：921 项，911 通过、10 跳过，0 失败、0 错误；
-unittest 实际耗时 392.992s，退出码 0。
-范围：数据、采样、几何、卷积/注意力、观测编码、双记忆、增量解码、
-监督与跨步梯度、训练、生成、几何评价、权重、推理导出、CLI、整网贯通与诊断。
-跳过项（实际）：
-  test_cuda_bf16 (tests.geometry_convolution.TestConvolutions.test_cuda_bf16) ... skipped 'target CUDA BF16 device unavailable'
-  test_cuda_bf16 (tests.observation_encoder.TestObservationHierarchy.test_cuda_bf16) ... skipped 'target CUDA BF16 device unavailable'
-  test_cuda_bf16 (tests.dual_memory.TestDualMemoryIntegration.test_cuda_bf16) ... skipped 'target CUDA BF16 device unavailable'
-  test_cuda_bf16 (tests.incremental_decoder.TestIncrementalIntegration.test_cuda_bf16) ... skipped 'target CUDA BF16 device unavailable'
-  test_cuda_bf16_checkpoint (tests.set_supervision.TestRealSampleSupervision.test_cuda_bf16_checkpoint) ... skipped 'target CUDA BF16 device unavailable'
-  test_cuda_bf16_real_update (tests.training_engine.TestTrainingEngine.test_cuda_bf16_real_update) ... skipped 'target CUDA BF16 device unavailable'
-  test_cuda_bf16 (tests.generation.TestRealGeneration.test_cuda_bf16) ... skipped 'target CUDA BF16 device unavailable'
-  test_cuda_real_formal_training (tests.fixed_evaluation.TestFormalTrainingIntegration.test_cuda_real_formal_training) ... skipped 'target CUDA BF16 device unavailable'
-  test_actual_tensorboard_event_readback (tests.training_cli.TestTrainingCLI.test_actual_tensorboard_event_readback) ... skipped 'TensorBoard not installed'
-  test_cuda_actual_timing_and_peaks (tests.performance_diagnostics.TestPerformanceDiagnostics.test_cuda_actual_timing_and_peaks) ... skipped 'target CUDA unavailable'
+本轮实际相关 CPU 回归
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 /
+SciPy 1.17.0 / PyYAML 6.0.3。
+OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1
+python -m unittest -q tests.geometry_metrics tests.fixed_evaluation
+146 项，145 通过，1 条件跳过，0 失败/错误，16.849s，退出码0。
+新增4项专项单独运行全部通过（0.143s）。
+首次新测试文本语法错误已修复并重跑。宿主 spreadsheet runtime warmup 告警
+不属于项目回归，未影响最终测试退出。
+原默认满块单次262144对，新内部预算65536对；全部已到达对数与精确最大值
+在专项原核对照一致。不代表整函数内存上限、端到端 RSS 或速度结论。
 
-真实小容量全工作流 TestFullWorkflow 通过：
-updates=2 draws=4 K=5 best=False fixed={'timeout': 5} inference=timeout plates=126 JSON_F=0.0
-短训练实际完成更新、采样、last 权重保存、移动后严格读取、固定评价、
-独立推理及 JSON/PLY 和独立几何评价。随机模型评价与推理为 timeout，
-未产生 best；这不是学习收敛、正常 EOS 或目标设备性能验收。
-当前缺少 TensorBoard，实际事件读回跳过；相应诊断采用测试所定义的替身，
-真实训练更新、权重、生成、评分与输出仍由正式实现执行。
-宿主非项目 spreadsheet runtime startup warmup 告警未影响 unittest 退出。
-
-续接重点：
-EC-344 首选核查参考中面角点精确直径工作区：当前默认 corners=512，
-单次满块角点对 262144；可评估沿 EC-342/343 思路分片，保持精确公式、
-相对角点、极小值、层级剪枝、原角点身份、晚发范围错误与协作取消。
-65536 对只是候选内部预算，不代表整函数内存、性能或设计容量。
-该候选尚未实施，不含先前其他未附交付包的源码。出现更关键真实缺陷时优先修复。
-不为版本递增制造无意义工作。
-
-目标 Windows/Python3.11/PyTorch cu128/CUDA BF16、真实 TensorBoard、第三方 PLY、
-真实数据库、默认容量与长序列资源、学习质量及 P5 仍按 DEFERRED_VALIDATION.md
-和 README §7 集中验证。现行 CPU 全量回归已完成，累计文件中早期“未重跑”
-描述是历史状态，不能替代后续目标设备统一复验或之后版本回归。
-原完整历史报告可通过以下命令查阅：
+未重跑完整 test_core。上一 EC-343 复工版 921 项/911 通过/10跳过的
+现行源码全量历史回归及具体环境/跳过项：
+  git show ca41ee5910bcc97125644c8c072bd440d402feb2:FINAL_PACKAGE_CHECK.txt
+历史完整施工记录：
   git show 2b2fd24135280dd8a210e08c48ed4aabb0c50088:CONSTRUCTION_REPORT.md
-  git show 2b2fd24135280dd8a210e08c48ed4aabb0c50088:FINAL_PACKAGE_CHECK.txt
-最近生产专项见 CONSTRUCTION_REPORT.md；原静态施工材料记录见 PACKAGE_CHECK.txt。
+
+目标 Windows/Python3.11/PyTorch cu128/CUDA BF16、真实 TensorBoard、
+第三方 PLY、真实数据库、默认容量与长序列资源、真实直径 RSS/耗时、
+学习质量及 P5 按 DEFERRED_VALIDATION.md 和 README §7 集中验证。
+EC-344 仅是代码及可用环境专项施工完成，不等于真实环境统一验收。
 SHA256SUMS.txt 覆盖除自身外全部跟踪工作树文件。
