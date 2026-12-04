@@ -1,14 +1,16 @@
 # RGFormer · 训练优先重构版
 
-**当前版本：** `v4.1.377 / EC-377`
+**当前版本：** `v4.1.378 / EC-378`
 
-**下一轮：** `R28 / EC-378 / v4.1.378`
+**下一轮：** `R29 / EC-379 / v4.1.379`
 
 **施工计划：** `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md`
 
 RGFormer 是面向归一化工业点云与配对矩形板件参考模型的训练、评价和独立推理工程。本包以 EC-350 为功能基线，接下来按 80 轮计划精简过度工程化实现，并以真实训练和可用性为目标。
 
-R27 删除正常 AdamW step 后的参数、两矩及计数全量扫描和失败复扫，保留前向/损失/原生梯度裁剪拒绝及实际 step 异常终止语义。step 抛出异常的窗口不推进 update/EMA，不评价或发布新权重；已发生的原生原地写入不回滚。正常返回不再保证当步识别所有罕见状态溢出，不引入默认周期扫描。EC-377 实际 CPU smoke update 与 EC-376 的 loss/grad_norm 一致。R28 继续 Weight EMA 原生化；目标设备、正式容量与真实学习仍待统一验证。
+R28 将 Weight EMA 恢复为 `no_grad` 下原生 FP32 `lerp_`，移除专用浮点指数、lattice、精确字、packing 及补偿；保持 warmup、成功全局 update 调度、非浮点 buffer 复制、独立设备/快照、跨阶段连续性与禁用语义。普通浮点舍入允许不同于历史位级精确结果；不同设备按单状态张量传输。11 项相关用例通过（含真实训练、评价恢复及权重往返），1 项 CUDA 跨设备用例跳过；真实 CPU smoke update 与 EC-377 的 loss/grad_norm 一致。R29 继续学习率、实际更新预算与指标累积。目标 CUDA、真实学习、自主 EOS 和正式容量仍需最终统一验证。
+
+R27 删除正常 AdamW step 后的参数、两矩及计数全量扫描和失败复扫，保留前向/损失/原生梯度裁剪拒绝及实际 step 异常终止语义。step 抛出异常的窗口不推进 update/EMA，不评价或发布新权重；已发生的原生原地写入不回滚。正常返回不再保证当步识别所有罕见状态溢出，不引入默认周期扫描。EC-377 实际 CPU smoke update 与 EC-376 的 loss/grad_norm 一致。R28 已完成 Weight EMA 原生化；目标设备、正式容量与真实学习仍待统一验证。
 
 R26 使用实际样本数归一化梯度、原生 `clip_grad_norm_(..., error_if_nonfinite=True)` 完成全局 L2 裁剪，删除 FP64 回退及极小系数恢复。真实 FP32/BF16 不同 micro-batch 划分与普通 AdamW 更新通过，异常 norm 不 step/EMA/发布新权重。14 项直接相关 CPU 测试通过、1 TensorBoard 读回因缺依赖跳过；实际 CPU smoke update 与 EC-375 的 loss/grad_norm 一致。R27 已取消每步全状态扫描；真实 GPU、正式容量和学习仍待统一验收。
 

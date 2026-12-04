@@ -2,6 +2,23 @@
 
 本文件只保留当前基线及最近有效 EC 的摘要。EC-347 及此前的完整施工报告、历史检查输出和旧版记录均由 Git 历史追溯，不再持续累积到活动文档。
 
+## R28 / EC-378 · Weight EMA 原生化
+
+**生产变化：**
+
+- `rgformer/optimization.py:WeightEMA.update` 在 `torch.no_grad()` 下以 `shadow.lerp_(source, 1.0 - decay)` 更新 FP32 浮点状态；相同设备/FP32 的 raw 张量直接借用，不同设备/类型逐状态转换，转换临时量限于单个状态张量，不再拼接全模型或构造指数、lattice、候选压缩、精确字工作区。保留 warmup、decay=0、非浮点 buffer 的直接 `copy_`，跳过非调度步且仍推进成功全局编号。保留状态名/形状的写入前检查、独立初始 shadow、借用 state_dict 与独立 snapshot；不改变 raw、参数引用、梯度或阶段冻结逻辑。
+- 删除全部 Weight EMA 专用精确计算、packing/tiling、inert-bit 检查与 `_fp32_words.py:_exact_weight_ema_blend`。仍有 Geometry EMA、GC/CGC、contraction 等生产消费者的通用精确字辅助留待对应轮迁移；`Fraction` 在 R29 调度器仍有用途，本轮不删。选择原生 lerp 而非两乘积的原因是直接原地操作、普通相等端点不漂移且同设备无需额外转换。普通浮点结果可因原生 FP32 运算顺序/系数舍入与历史精确结果略异；不再承诺极端指数差、相反符号最大值、次正规、极端 decay 或最后一位精确恢复，不加入另一套回退。单张量跨设备转换的峰值取决于实际最大状态，不宣称已测 GPU 加速。
+- `TrainingEngine` 已在成功 optimizer.step 后、全局编号边界更新 EMA，禁用时不分配 shadow，多阶段继承/reset 不重置 EMA；本轮保持该调用关系。评价/权重接口仍使用既有 snapshot 与原 raw 恢复逻辑，无修改 checkpoint schema、配置、网络参数结构、训练目标或 Geometry EMA。
+- 将 Weight EMA 旧位级证明、极端 decay/lattice/精确字及 packing 机制专属测试退役（旧实现和用例保留在 Git），保留普通 decay、warmup/cadence、真实冻结/解冻、结构形状拒绝，并以普通参考公式覆盖 FP32 shadow、BF16/FP64 浮点 buffer、非浮点 buffer、非连续/空状态、独立快照、禁用分支及目标跨设备测试；不建立新工程审计体系。
+
+**实际验证：** 12 项直接相关用例运行，11 通过、1 因 CUDA 不可用跳过、0 失败。EMA/训练相关 9 项（8 通过、1 CUDA 跳过，8.223 s），包括普通多步公式、warmup 与全局 cadence、decay=0、浮点/整数/bool/空 buffer、非连续参数、独立存储/快照、禁用真实训练、shape 预检查、真实多阶段及默认 .999 冻结/解冻 FP32/BF16 训练。另 3 项已有评价/保存用例通过（6.591 s），覆盖 raw/EMA 独立快照、真实训练后的评价事务恢复、实际 last/best raw/EMA 权重保存和 strict 加载；评价用例采用已有受控 EOS 或生成替身，不证明自主 EOS 已学习。未运行完整历史套件。
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0。既有 `python diagnose.py train --config configs/smoke.yaml --device cpu --ema-device cpu --updates 1 --skip-generation --output runs/diag_r28` 的等价命令（独立临时目录）实际完成：`status=completed`，版本 4.1.378，995171 参数，h0=0.02；sample_004（64 有效点、1 板）、sample_005（3 有效点、2 板），2 次 encode、5 次 decode step、2 次 Hungarian/live 重算、2 次 backward、1 次 AdamW/Weight EMA update（`ema_updated=true`）。总 loss `0.4004482925`，Plate `0.2877392992`，EOS `1.1270900369`，grad_norm `0.2804075181`，corner `0.2841401994`，加权厚度 `0.0035990886`，归一化厚度 MAE `0.0037496442`，与 EC-377 一致。update interval `1.289 s`（2 CPU threads，与相关测试并行，不用于推导性能收益）。解释器外部 spreadsheet warmup 警告与项目无关，诊断和测试实际退出 0；临时诊断/权重未打包。
+
+**边界：** 本轮无已知普通训练核心阻塞。目标 Windows/CUDA BF16、GPU raw→CPU EMA、CPU raw→GPU EMA、同 GPU EMA 尚未执行（相关用例已保留），需合并到最终目标运行确认 FP32 shadow、设备传输、跨阶段连续性与评价/权重恢复；不要求验证已退役的位级精确舍入。CUDA 不可用，`plyfile` / `tensorboard` 缺失；真实 event/PLY、正式容量、真实数据学习、自主 EOS、完整部署及 R11 既有待验继续开放。不声称 GPU 性能、正式容量或收敛已验证。
+
+**下一轮：** R29 / EC-379 / v4.1.379，学习率、更新预算与指标累积。保留原阶段 warmup/cosine、实际成功 update、实际样本平均和日志契约，收敛累积与重复范围校验；不改变正式学习率调度定义。
+
 ## R27 / EC-377 · 取消每步全状态防御扫描
 
 **生产变化：**
