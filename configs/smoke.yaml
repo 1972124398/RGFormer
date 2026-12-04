@@ -1,4 +1,6 @@
-# 独立小容量诊断 run；不代表正式容量、学习效果或部署权重。
+# 独立小容量整网闭环 run；不代表正式容量、学习效果或部署权重。
+# 原人工五样本库；2 次完整更新、阶段末 K=5；正式模型训练入口也可使用。
+# CPU 仅在独立诊断配置中显式选择 train/EMA 设备，不修改此 CUDA 基线。
 data:
   database: ../examples/database/index.sqlite3
   num_points: 64

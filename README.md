@@ -1,6 +1,6 @@
 # RGFormer · 薄板几何自回归重建
 
-**当前版本：** `v4.1.424 / EC-424`　 **下一轮：** `R75 / EC-425`
+**当前版本：** `v4.1.425 / EC-425`　 **下一轮：** `R76 / EC-426`
 
 RGFormer 从用户已归一化的 XYZ 点云自主生成带厚度的矩形板件。工程包含数据读取与采样、GC/CGC/GRC、Geometry EMA、双记忆、增量 Decoder、D4/Hungarian 无序监督、正式训练、固定集合评价、checkpoint 及独立 JSON/PLY 导出。实现完成不等于模型已经从真实工业数据学会；本包没有真实工业数据库或训练权重。
 
@@ -62,6 +62,22 @@ train:
 ```
 
 `configs/smoke.yaml` 使用包内人工五样本库、64 点小容量及 FP32，不是正式默认容量。`--stage-index` 从 0 开始；`--updates` 是所选阶段的实际更新前缀，不改变该阶段 LR 预算，也不会继承之前阶段的权重。去掉 `--skip-generation` 可观察训练后 raw 自主生成，必要时显式设置 `--timeout-seconds`（仅为失败保护，不是板数上限）。
+
+### 小容量正式整网闭环（目标 CUDA，R75）
+
+安装第 1 节依赖后，用原人工五样本库和完整小容量配置执行正式新 run、固定评价和独立推理：
+
+```powershell
+& $py train.py --config "configs/smoke.yaml" --output "runs/smoke_train_001"
+& $py evaluate.py --config "configs/smoke.yaml" --checkpoint "runs/smoke_train_001/last.pt" --output "runs/smoke_eval_raw_001"
+& $py evaluate.py --config "configs/smoke.yaml" --checkpoint "runs/smoke_train_001/last.pt" --weights ema --output "runs/smoke_eval_ema_001"
+& $py infer.py --checkpoint "runs/smoke_train_001/last.pt" --input "examples/database/scans/sample_001.txt" --weights ema --output "runs/smoke_infer_001"
+& $py evaluate.py --config "configs/smoke.yaml" --prediction "runs/smoke_infer_001/patches.json" --reference "examples/database/references/sample_001.json" --export-reference --output "runs/smoke_geometry_001"
+```
+
+该 run 只训练 2 次完整更新（batch=1、accum=2，共 4 次 draw），阶段末固定评价 K=5。保留原 FP32、小容量结构、EMA、完整 N+1 和 10 秒单样本超时保护。`last.pt` 默认加载 raw；`--weights ema` 选择实际保存的 EMA。只有正式选优成立才产生 `best.pt`。随机短训可能全部 timeout，独立推理此时退出码为 1，已接受 ADD 前缀仍可用于检查 JSON/PLY，但不能算作正常预测或学习成功；若存在上述导出文件，最后一条 JSON 评价仍可执行并按失败语义计分。
+
+没有 CUDA 时，第 3 节的显式 CPU 诊断可运行真实更新；如需 CPU 正式训练链路，在独立的 smoke YAML 中显式设置 `train.device: cpu` 与 `train.ema.device: cpu`，并将数据库路径改为原人工库的绝对路径（不改正式配置）。正式 `train.py` 仍需要实际 TensorBoard；缺失时不会静默使用替身。CPU 上 checkpoint 固定评价及完整导出可由现有 `tests.full_workflow` 调用显式 CPU 接口，正式 `evaluate.py` checkpoint 模式和 `infer.py` 仍选择 CUDA:0。
 
 ### 人工单样本学习
 

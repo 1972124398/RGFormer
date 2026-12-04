@@ -1,4 +1,4 @@
-"""EC-14: one real small-capacity run consumed by every deployment path.
+"""One real small-capacity run consumed by every deployment path (R75).
 
 CPU is an explicit diagnostic device. The only optional test substitute is
 the TensorBoard event writer; model updates, checkpoints, generation, geometry
@@ -6,22 +6,26 @@ and JSON/PLY publication always execute the production implementation.
 """
 from contextlib import nullcontext
 import importlib.util
+import csv
 import json
+import math
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
 
+import numpy as np
 import torch
 import yaml
 
 import evaluate
 import train
 from rgformer.checkpoint import load_checkpoint_model
-from rgformer.data import read_geometry_json, SnapshotIndex
+from rgformer.data import read_geometry_json, read_xyz, SnapshotIndex
 from rgformer.inference import run_inference
 from rgformer.training import run_checkpoint_evaluation
 from tests.training_cli import RecordingWriter
+from tests.inference_exports import read_ply
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -56,6 +60,33 @@ class TestFullWorkflow(unittest.TestCase):
                 self.assertEqual(events[-1]["event"], "run_complete")
                 self.assertEqual(events[-1]["global_update"], 2)
                 self.assertEqual(events[-1]["global_draws"], 4)
+                updates = [e for e in events if e["event"] == "update"]
+                evaluations = [e for e in events if e["event"] == "evaluation"]
+                self.assertEqual([e["global_update"] for e in updates], [1, 2])
+                self.assertEqual([e["global_draws"] for e in updates], [2, 4])
+                for event in updates:
+                    self.assertEqual(event["window_samples"], 2)
+                    self.assertEqual(event["window_micro_batches"], 2)
+                    self.assertTrue(event["ema_updated"])
+                    self.assertTrue(math.isfinite(event["grad_norm"]))
+                    self.assertGreater(event["grad_norm"], 0.)
+                    for key in ("loss", "loss_plate", "loss_eos"):
+                        self.assertTrue(math.isfinite(event["metrics"][key]))
+                self.assertEqual(len(evaluations), 1)
+                formal = evaluations[0]
+                self.assertEqual(formal["weights_kind"], "ema")
+                self.assertEqual(formal["global_update"], 2)
+                self.assertEqual(formal["metrics"]["sample_count"], 5)
+                self.assertEqual(len(formal["samples"]), 5)
+                self.assertEqual((training / "best.pt").is_file(), formal["improved"])
+                # The durable scalar view must represent the actual updates.
+                with (training / "updates.csv").open(encoding="utf-8", newline="") as stream:
+                    rows = list(csv.DictReader(stream))
+                self.assertEqual(len(rows), len(updates))
+                for row, event in zip(rows, updates):
+                    self.assertEqual(int(row["global_update"]), event["global_update"])
+                    self.assertEqual(float(row["grad_norm"]), event["grad_norm"])
+                    self.assertEqual(float(row["loss"]), event["metrics"]["loss"])
                 last = training / "last.pt"
                 self.assertTrue(last.is_file())
                 # Move a real file away from its training output; last defaults
@@ -67,7 +98,16 @@ class TestFullWorkflow(unittest.TestCase):
                 self.assertEqual(loaded.weights_kind, "ema")
                 source = loaded.metadata["evaluation_source"]
                 self.assertEqual(source["actual_count"], 5)
-                del loaded
+                self.assertEqual(source, formal["evaluation_source"])
+                self.assertEqual(loaded.metadata["evaluation_metrics"], formal["metrics"])
+                # A real last defaults to raw even when EMA was evaluated.
+                raw = load_checkpoint_model(moved, device="cpu")
+                self.assertEqual(raw.weights_kind, "raw")
+                self.assertEqual(raw.metadata, loaded.metadata)
+                self.assertTrue(any(
+                    not torch.equal(a, b)
+                    for a, b in zip(raw.model.parameters(), loaded.model.parameters())))
+                del raw, loaded
 
                 eval_config = folder / "database_only.yaml"
                 eval_config.write_text(yaml.safe_dump({"data": {"database": str(database)}}),
@@ -97,9 +137,25 @@ class TestFullWorkflow(unittest.TestCase):
                 self.assertEqual(run["termination"], result.termination)
                 self.assertEqual(len(pred.parameters["center"]), result.plate_count)
                 self.assertEqual(run["weights_kind"], "ema")
-                self.assertTrue((inference / "model.ply").is_file())
-                self.assertTrue((inference / "midplanes.ply").is_file())
-                self.assertTrue((inference / "input_xyz.ply").is_file())
+                # Read the actual published bytes, not only file existence.
+                # Reuse the existing independent reader from the export tests.
+                count = result.plate_count
+                for name, vertices, faces in (("model.ply", 8, 12),
+                                               ("midplanes.ply", 4, 2)):
+                    points, triangles, colors = read_ply(inference / name)
+                    self.assertEqual(points.shape, (count * vertices, 3))
+                    self.assertEqual(triangles.shape, (count * faces, 3))
+                    self.assertEqual(colors.shape, points.shape)
+                    self.assertTrue(np.isfinite(points).all())
+                    if count:
+                        np.testing.assert_allclose(
+                            points.reshape(count, vertices, 3).mean(axis=1),
+                            pred.parameters["center"], rtol=1e-8, atol=1e-8)
+                points, triangles, colors = read_ply(inference / "input_xyz.ply")
+                self.assertEqual(len(points), run["input_point_count"])
+                np.testing.assert_array_equal(points, read_xyz(record.scan).numpy())
+                self.assertEqual(triangles.shape, (0, 3))
+                self.assertIsNone(colors)
 
                 # The geometry CLI consumes the actual exported prediction,
                 # not a fixture or a fabricated completed result.
@@ -118,7 +174,7 @@ class TestFullWorkflow(unittest.TestCase):
                     self.assertEqual((metrics["C"], metrics["Q"], metrics["F"]), (0., 0., 0.))
                     self.assertIsNone(metrics["mean_distance"])
                 self.assertTrue((geometry / "reference.ply").is_file())
-                print("EC-14 workflow: updates=2 draws=4 K=5 "
+                print("R75 workflow: updates=2 draws=4 K=5 "
                       f"best={(training / 'best.pt').is_file()} "
                       f"fixed={fixed_report['metrics']['termination_counts']} "
                       f"inference={result.termination} plates={result.plate_count} "

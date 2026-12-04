@@ -1081,4 +1081,4 @@ py -3.11 -m venv .venv
 
 ---
 
-**Plan status (EC-424):** R01–R74 / EC-351–424 已完成计划内代码与任务范围；R75–R80 待施工，下一轮 R75 / EC-425 / v4.1.425（正式小容量整网闭环）。实际证据与当前阻塞见 `PROJECT_STATUS.md`、`CONSTRUCTION_REPORT.md`；最终统一验收见 `DEFERRED_VALIDATION.md`。R32/R56 已有人工 S=1 真训练及自主非空 EOS 证据，不是工业学习或容量验收。R74 保留单一 `test_core.py` 核心入口，删除已退役专项，历史测试和逐轮记录由 Git 追溯。两份正式规范、正式模型/训练/评价/部署接口及计划任务边界不变。
+**Plan status (EC-425):** R01–R75 / EC-351–425 已完成可用环境内的计划任务；R76–R80 待施工，下一轮 R76 / EC-426 / v4.1.426（单样本真实学习复验与收敛诊断）。R75 实际 CPU 小容量整网证据、依赖阻塞与目标环境待验见 `PROJECT_STATUS.md`、`CONSTRUCTION_REPORT.md`、`DEFERRED_VALIDATION.md`，不将两次短训视为收敛。R32/R56 已有人工 S=1 真训练及自主非空 EOS 证据，不是工业学习或容量验收。保留单一 `test_core.py` 核心入口；两份正式规范、正式模型/训练/评价/部署接口及计划任务边界不变。

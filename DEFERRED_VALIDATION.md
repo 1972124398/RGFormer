@@ -1,8 +1,8 @@
-# RGFormer 训练就绪清单 · EC-424
+# RGFormer 训练就绪清单 · EC-425
 
 本文件是唯一活动待验清单，按计划 R75–R80 集中确认。EC-423 以前的逐轮功能证据及待验原文保留在 Git `e206067185b07d2f65b15f2aa505e477e76bd4c4` 及历史提交；不需重做已退役的浮点最后一位、极端指数、专用 forward AD/高阶 AD、重复工程检查。旧测试不是待验目标，真实普通功能失败仍是代码问题。
 
-**当前状态：** 目标 Windows/CUDA BF16、实际工业数据和默认容量未实测；人工库的真实 CPU 更新与 R32/R56 S=1 学习已有历史证据。R74 的核心测试实际结果见本轮 `CONSTRUCTION_REPORT.md`，不以测试数代替训练证据。
+**当前状态：** 目标 Windows/CUDA BF16、实际工业数据和默认容量未实测；R75 已实际完成原 smoke 的两次 CPU AdamW/EMA 更新、四次 draw、K=5 EMA 与独立 raw 固定评价、真实 last 保存/严格加载、独立 EMA 生成及实际 JSON/PLY 读回；原 CLI 因缺 TensorBoard 明确报错，内部运行仅使用既有测试日志替身。真实 TensorBoard/第三方 PLY 读回仍待实机。R32/R56 S=1 学习已有历史证据；R76 按计划复验，不以测试数代替训练证据。
 
 ## 1. 目标环境与核心功能
 
@@ -12,9 +12,11 @@
 
 ## 2. 正式小容量训练与部署（R75）
 
-- [ ] 使用原 `configs/smoke.yaml`、`examples/database/`，真实完成 N+1 前后向、实际样本平均与裁剪、AdamW/Weight EMA、多阶段配置/冻结/继承或重置（已有 CPU 历史功能证据，目标 CUDA 仍待验证）。记录实际 draw/backward/update、有限 loss/grad、参数变化、生成终止及输出路径。
-- [ ] 真实固定集合 raw/EMA 评价及独立同/异库评价，确认全部固定槽位、失败分母、best 排序、raw/模式/runtime/全局精度/RNG 恢复；真实 last/best（有有效选优时）原子保存、严格加载、移动/重命名后独立生成无需训练 YAML/数据库/h0。EMA 同设备与 CPU/GPU 跨设备在目标配置中确认。
-- [ ] 实际 TensorBoard event 读回（更新与评价步、距离及 grad_norm 双精度投影）、CSV/JSONL 一致；实际 `plyfile` 读回推理实体/可选中面和全部输入点 PLY，坐标及 `patches.json`/`run.json` 一致。缺依赖时记录阻塞，不用替身冒充真实 event 或第三方 PLY 读回。随机模型 timeout/空 EOS/无 best 如实记录；失败前缀不评分。
+CPU 已完成的普通功能不要求用户逐轮重做；以下复用 README 的小容量正式命令确认目标 CUDA 环境及缺失依赖，尤其记录真实日志与生成终止。
+
+- [ ] 使用原 `configs/smoke.yaml`、`examples/database/`，真实完成 N+1 前后向、实际样本平均与裁剪、AdamW/Weight EMA、多阶段配置/冻结/继承或重置（R75 原 smoke CPU 已实测两次完整更新、有限 loss/grad、所有 1387 个 raw 参数张量变化，EMA 1146 个张量变化；多阶段已有 CPU 历史功能证据，目标 CUDA 待验）。记录实际 draw/backward/update、有限 loss/grad、参数变化、生成终止及输出路径。
+- [ ] 真实固定集合 raw/EMA 评价及独立同/异库评价，确认全部固定槽位、失败分母、best 排序、raw/模式/runtime/全局精度/RNG 恢复；真实 last/best（有有效选优时）原子保存、严格加载、移动/重命名后独立生成无需训练 YAML/数据库/h0。R75 原 smoke EMA 固定集合全部 timeout，未产生 best；真实 last 已移动、严格加载 raw 与 EMA，独立 raw 同库 K=5 同为 5 个 timeout；独立 EMA 生成 1390 个失败前缀板件，JSON F=0。异库/目标设备仍待验。EMA 同设备与 CPU/GPU 跨设备在目标配置中确认。
+- [ ] 实际 TensorBoard event 读回（更新与评价步、距离及 grad_norm 双精度投影）、CSV/JSONL 一致（R75 CPU 的实际 CSV/JSONL 已一致）；实际 `plyfile` 读回推理实体/可选中面和全部输入点 PLY，坐标及 `patches.json`/`run.json` 一致（R75 已使用既有独立二进制 reader 读回实际实体、中面和全量输入点，未代替第三方读回）。缺依赖时记录阻塞，不用替身冒充真实 event 或第三方 PLY 读回。随机模型 timeout/空 EOS/无 best 如实记录；失败前缀不评分。
 
 ## 3. 单样本与少量真实对象（R76–R77）
 
