@@ -2,6 +2,24 @@
 
 本文件只保留当前基线及最近有效 EC 的摘要。EC-347 及此前的完整施工报告、历史检查输出和旧版记录均由 Git 历史追溯，不再持续累积到活动文档。
 
+## R20 / EC-370 · 全局 Hungarian 及有界矩阵
+
+**生产变化：**
+
+- `losses.py` 的 `_plate_cost_matrix` 自身使用 `no_grad`，并对 Plate 原字段显式 detach，隔离反向与 forward AD；继续一次构造每组相对角点/原有过渡几何元数据，复用唯一 `_pair_terms` 成本核。公开矩阵为设备 FP32 `[N,M]`，合法矩形矩阵与非整除边界 tile 保持完整；`pair_chunk=8192` 默认与二维 `cols=min(M,pair_chunk)`、`rows=max(1,pair_chunk//cols)` 预算不变。
+- 小矩阵完整 FP32 代价只作一次 host transfer；当 `N*N >= 512*512` 时按 EC-350 既有策略逐 tile 将 FP32 代价值写入 C-contiguous CPU float64 SciPy 矩阵，不在 device 保留额外完整矩阵，不用 float64 重算几何/损失。两条路径都在完整矩阵有限值检查后只调用一次全局 `linear_sum_assignment`；随后释放求解矩阵，将行列索引移回原设备，gather 原 live Plate 重算选中 D4 及代价。保留原全量匹配、并列任选、非有限代价拒绝及参数/跨步梯度。
+- 将 `_match_plate_set` 原 `collect_stage_units`、`corner_stage_weight`、`collect_total_units` 三个彼此关联的私有请求参数收敛为可选 `stage_plate_weight`；公开匹配不传阶段参数、不做遗留 stage 预筛选。实际训练提供已验证的阶段 Plate 系数，在已选 host FP32 代价上直接判断未加权 tiny band 与加权 total candidate；两项判定与旧生产训练调用等价，无额外设备同步。`_pair_terms` / `_matched_plate_terms` 只返回剩余 corner units，匹配后仅有需要时一次组装 `_PlateStageUnits`，移除空 sentinel 后 `_replace` 的过程。R21–R24 再迁移仍有真实消费者的角点/阶段/EOS 旧辅助；本轮不提前更改阶段数学、EOS、正常训练目标、参数注册、配置、DESIGN/DATA_SPEC、公开 API 或 CLI。
+
+**实际验证：** 19 项直接相关及过渡 CPU 功能测试最终全部通过（首次 18 通过、1 失败；修正过时断言后该项单独复测通过，0 跳过）。覆盖独立 D4 参考公式、3×5 矩形完整代价、不同 pair_chunk 及边缘 tile、CPU BF16 autocast、私有矩阵反向/forward AD detach、故意制造的局部最近邻冲突及全局最优、真实 512 板默认 host 路径与非整除 tile 的完整 512×512 FP32 成本逐项一致、同一全局最优索引、大小矩阵坏代价在 SciPy 前拒绝、原 live 原始参数梯度、真实 N+1、真实 FP32/BF16 checkpoint 与阶段厚度/角点梯度。首次失败的 `test_stage_weight_recovers_unrounded_selected_corner_mean` 在未修改的 EC-369 Git HEAD 上复现完全相同的数值断言失败（预期约 3.9613e-15、实际约 3.9968e-15），原因是 R19 已退役的独立厚度次正规数恢复仍被旧测试期望；仅将该段期望改为独立原生 FP32 厚度项加保留的角点工作单位，复测通过，不修改生产精度契约。未运行全部历史测试。
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0。使用现有 `python diagnose.py train --config configs/smoke.yaml --device cpu --ema-device cpu --updates 1 --skip-generation` 在独立临时目录实际完成 EC-370 CPU smoke：`status=completed`，版本 4.1.370，995171 参数，h0=0.02，抽取 `sample_004`（64 有效点、1 板）、`sample_005`（3 有效点、2 板），5 次 decode step、2 次 backward、1 次 AdamW step 和 Weight EMA 更新。总 loss `0.4004482925`、Plate `0.2877392992`、EOS `1.1270900369`、grad_norm `0.2804075480`、加权厚度 `0.0035990886`、原尺度厚度 MAE `0.0037496442`，按记录精度与 EC-369 一致。update interval `1.518 s`（2 CPU threads，不作性能比较）。生成跳过，临时诊断文件不打包。
+
+**边界：** 目标 Windows/CUDA BF16、正式容量与真实长板序列的显存、tile D2H/Hungarian 时间、端到端吞吐、真实数据库/学习、自主 EOS、部署/日志和 R11 剩余事项继续待统一验收。当前环境 CUDA 不可用，`plyfile` / `tensorboard` 缺失；512 板 CPU 成本与匹配成功不代表目标显存或吞吐验收。目标训练时合并确认普通 FP32 代价与全局匹配、host 路径和原 live 反向，不增加历史极端浮点审计轮。未发现本轮普通训练核心阻塞。
+
+**下一轮：** R21 / EC-371 / v4.1.371，匹配后的可微重算：统一普通 detached/live 代价，保留选中匹配及 D4 的原几何可微重算，按计划移除 stage units、私有方向 metadata 和不再需要的自定义 Function，并同步调用方。
+
+---
+
 ## R19 / EC-369 · 厚度代价原生化
 
 **生产变化：**
@@ -345,4 +363,4 @@ python diagnose.py train --config "configs/smoke.yaml" --device cpu --ema-device
 
 ## 当前施工判断
 
-EC-369 是当前代码基线（R19 代码与 CPU smoke 完成），EC-350 是本计划的历史功能基线。R11 剩余运行事项仍按累计待验处理。项目已有主要网络、训练、评价、生成和部署模块，但真实学习、目标 GPU、正式容量和真实数据训练尚未完成验收。后续按 v4.1 计划推进代码精简与训练实用化，不以继续扩张专项验证作为目标。
+EC-370 是当前代码基线（R20 代码与 CPU smoke 完成），EC-350 是本计划的历史功能基线。R11 剩余运行事项仍按累计待验处理。项目已有主要网络、训练、评价、生成和部署模块，但真实学习、目标 GPU、正式容量和真实数据训练尚未完成验收。后续按 v4.1 计划推进代码精简与训练实用化，不以继续扩张专项验证作为目标。

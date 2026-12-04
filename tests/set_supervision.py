@@ -126,8 +126,7 @@ class TestPlateSetMath(unittest.TestCase):
                 pred = Plate(c, target.rotation, target.extent, target.thickness)
                 match, units = losses._match_plate_set(
                     pred, target, 1., 1., 0., pair_chunk=1,
-                    collect_stage_units=(n > 1 or pw != 1.),
-                    corner_stage_weight=pw, collect_total_units=recover)
+                    stage_plate_weight=pw)
                 self.assertEqual(match.col_indices.tolist(), list(range(n)))
                 enabled = recover and units is not None and units.total_candidate
                 if recover:
@@ -209,8 +208,7 @@ class TestPlateSetMath(unittest.TestCase):
                             p = Plate(center, pred.rotation, pred.extent, thickness)
                             match, units = losses._match_plate_set(
                                 p, target, 1., 1., tw, pair_chunk=chunk,
-                                collect_stage_units=(n > 1 or weight != 1.),
-                                corner_stage_weight=weight)
+                                stage_plate_weight=weight)
                             self.assertEqual(match.col_indices.tolist(),
                                              list(range(n - 1, -1, -1)))
                             torch.testing.assert_close(match.terms.total, expected_pairs,
@@ -247,7 +245,7 @@ class TestPlateSetMath(unittest.TestCase):
         pred = axis_plates([.1, 2.2])
         match, units = losses._match_plate_set(
             pred, base, 1., 1., 0., pair_chunk=1,
-            collect_stage_units=True, corner_stage_weight=1.)
+            stage_plate_weight=1.)
         self.assertIsNone(units)
         metric, value = losses._weighted_matched_plate_values(match.terms, 1., units)
         self.assertEqual(metric.item(), value.item())
@@ -309,7 +307,7 @@ class TestPlateSetMath(unittest.TestCase):
                 with torch.autocast("cpu", dtype=torch.bfloat16):
                     match, units = losses._match_plate_set(
                         p, q, beta, h0, tw, pair_chunk=2,
-                        collect_stage_units=True, corner_stage_weight=stage)
+                        stage_plate_weight=stage)
                     reduced = losses._reduce_matched_plate(match.terms, stage, units)
                 self.assertEqual(match.col_indices.tolist(), [2, 4, 1, 3, 0])
                 ref = q.thickness[match.col_indices]
@@ -365,7 +363,7 @@ class TestPlateSetMath(unittest.TestCase):
                         a = Plate(c, pred.rotation, pred.extent, pred.thickness)
                         match, workspace = losses._match_plate_set(
                             a, target, beta, H0, 0., pair_chunk=chunk,
-                            collect_stage_units=True)
+                            stage_plate_weight=weight)
                         metric, value = losses._weighted_matched_plate_values(
                             match.terms, weight, workspace)
                         return metric, value
@@ -399,7 +397,7 @@ class TestPlateSetMath(unittest.TestCase):
             a = Plate(c, base.rotation, base.extent, base.thickness)
             match, workspace = losses._match_plate_set(
                 a, base, tiny_beta, H0, 0., pair_chunk=1,
-                collect_stage_units=True)
+                stage_plate_weight=weight)
             _, value = losses._weighted_matched_plate_values(match.terms, weight, workspace)
             self.assertEqual(value.item(), expected_multiple * u * weight)
 
@@ -410,28 +408,30 @@ class TestPlateSetMath(unittest.TestCase):
         c[:, 2] = (2 * beta * .25 * u) ** .5
         wide = Plate(c, base.rotation, base.extent, base.thickness)
         match, workspace = losses._match_plate_set(
-            wide, base, beta, H0, 0., pair_chunk=1, collect_stage_units=True)
+            wide, base, beta, H0, 0., pair_chunk=1, stage_plate_weight=weight)
         metric, value = losses._weighted_matched_plate_values(match.terms, weight, workspace)
         self.assertEqual(metric.item(), 0.)
         torch.testing.assert_close(value,
             (c[0, 2].double().square() * weight / (2 * beta)).float(),
             rtol=4e-6, atol=0.)
 
-        # EC-140: combine the independently recovered tiny thickness
-        # contribution with the recovered corner, while the public metric
-        # still includes the original stored physical thickness cost.
+        # R19 retired independent thickness recovery. The remaining
+        # corner-stage workspace must combine the stored FP32 thickness
+        # cost, not an unrounded FP64 thickness contribution.
         base = axis_plates([0.], thickness=.04)
         c = base.center.clone()
         c[:, 2] = (2 * beta * .25 * u) ** .5
         thick = Plate(c, base.rotation, base.extent, torch.tensor([[.05]]))
         match, workspace = losses._match_plate_set(
-            thick, base, beta, .01, 2*u, pair_chunk=1, collect_stage_units=True)
+            thick, base, beta, .01, 2*u, pair_chunk=1, stage_plate_weight=weight)
         self.assertGreater(match.terms.weighted_thickness.item(), 0.)
         metric, value = losses._weighted_matched_plate_values(match.terms, weight, workspace)
-        ratio = (thick.thickness[0, 0].double() - base.thickness[0, 0].double()).abs()
-        ratio = ratio / float(torch.tensor(.01))
+        ratio = (thick.thickness[0, 0] - base.thickness[0, 0]).abs() / .01
+        stored_h = (ratio - beta / 2) * (2*u)
+        torch.testing.assert_close(match.terms.weighted_thickness[0], stored_h,
+                                   rtol=0., atol=0.)
         expected = ((c[0, 2].double().square() / (2 * beta)
-                     + (ratio - beta / 2) * (2*u)) * weight).float()
+                     + stored_h.double()) * weight).float()
         torch.testing.assert_close(value, expected, rtol=4e-6, atol=0.)
         self.assertEqual(metric.item(), match.terms.total.item())
 
@@ -441,7 +441,7 @@ class TestPlateSetMath(unittest.TestCase):
         ordinary = axis_plates([.1])
         match, workspace = losses._match_plate_set(
             ordinary, base, beta, H0, 0., pair_chunk=1,
-            collect_stage_units=True)
+            stage_plate_weight=weight)
         self.assertIsNone(workspace)
         _, value = losses._weighted_matched_plate_values(match.terms, weight, workspace)
         torch.testing.assert_close(value, match.terms.total[0] * weight,
@@ -1324,7 +1324,7 @@ class TestPlateSetMath(unittest.TestCase):
             params = (beta,1.,tw)
             def match(plate):
                 return losses._match_plate_set(plate,q,*params,pair_chunk=1,
-                    collect_stage_units=True,corner_stage_weight=lp,collect_total_units=True)
+                    stage_plate_weight=lp)
             base,units = match(p)
             ordinary,pm,em = losses._reduce_sample_objective(
                 base.terms,units,z,lp,le,collect_total_units=True)
@@ -1428,8 +1428,7 @@ class TestPlateSetMath(unittest.TestCase):
         direction64 = sum((g*t.double()).sum() for g,t in zip(ref_grads,pd+qd))
         for stage in (1.7,5*2.**-149):
             baseline, units = losses._match_plate_set(p,q,beta,h0,tw,
-                pair_chunk=1,collect_stage_units=True,corner_stage_weight=stage,
-                collect_total_units=True)
+                pair_chunk=1,stage_plate_weight=stage)
             original = losses._reduce_matched_plate(baseline.terms,stage,units,collect_total_units=True)
             expected = (direction64*float(torch.tensor(stage))).float()
             for grad in (True,False):
@@ -1448,8 +1447,7 @@ class TestPlateSetMath(unittest.TestCase):
                     torch.testing.assert_close(ad.unpack_dual(public.terms.total).tangent.mean(),
                                                direction64.float(),rtol=5e-6,atol=0.)
                     match, units = losses._match_plate_set(a,b,beta,h0,tw,
-                        pair_chunk=1,collect_stage_units=True,corner_stage_weight=stage,
-                        collect_total_units=True)
+                        pair_chunk=1,stage_plate_weight=stage)
                     result = losses._reduce_matched_plate(match.terms,stage,units,collect_total_units=True)
                     value,tangent = ad.unpack_dual(result.value)
                     torch.testing.assert_close(value,original.value,rtol=0.,atol=0.)
@@ -1523,8 +1521,7 @@ class TestPlateSetMath(unittest.TestCase):
             p = Plate(center, base.rotation, base.extent, ph)
             q = Plate(target.center, target.rotation, target.extent, target_h)
             baseline, units = losses._match_plate_set(p, q, beta, h0, tw,
-                pair_chunk=1, collect_stage_units=True, corner_stage_weight=stage,
-                collect_total_units=True)
+                pair_chunk=1, stage_plate_weight=stage)
             original = losses._reduce_matched_plate(baseline.terms, stage, units, collect_total_units=True)
             self.assertEqual(baseline.col_indices.tolist(), [1,2,0])
             diff = (ph.detach() - target_h.detach()[baseline.col_indices])[:,0].double()
@@ -1543,8 +1540,7 @@ class TestPlateSetMath(unittest.TestCase):
                     torch.testing.assert_close(matrix, plate_cost_matrix(p,q,beta,h0,tw),
                                                rtol=0., atol=0.)
                     match, units = losses._match_plate_set(a,b,beta,h0,tw,
-                        pair_chunk=1, collect_stage_units=True, corner_stage_weight=stage,
-                        collect_total_units=True)
+                        pair_chunk=1, stage_plate_weight=stage)
                     self.assertEqual(match.col_indices.tolist(), [1,2,0])
                     # Public matched terms still have their own per-pair
                     # directional semantics, independent of stage weights.
@@ -2329,6 +2325,60 @@ class TestPlateSetMath(unittest.TestCase):
                                 (logits[-1:].sigmoid()-1)/2))
             torch.testing.assert_close(g,target)
 
+    def test_rectangular_cost_matrix_and_conflicting_global_assignment(self):
+        from rgformer import losses
+        from torch.autograd import forward_ad as ad
+
+        torch.manual_seed(370)
+        raw = torch.randn(3, 12, requires_grad=True)
+        p = parameterize_plate(raw, 1e-6)
+        q = parameterize_plate(torch.randn(5, 12), 1e-6)
+        beta, h0, tw = .07, .13, .031
+        expected = brute_matrix(p, q, beta, h0, tw).detach()
+        for chunk in (1, 2, 7, 12, losses.DEFAULT_PAIR_CHUNK):
+            with self.subTest(chunk=chunk), torch.autocast("cpu", dtype=torch.bfloat16):
+                matrix = plate_cost_matrix(p, q, beta, h0, tw, pair_chunk=chunk)
+                self.assertEqual(matrix.shape, (3, 5))
+                self.assertEqual(matrix.dtype, torch.float32)
+                self.assertFalse(matrix.requires_grad)
+                torch.testing.assert_close(matrix, expected, rtol=4e-6, atol=4e-7)
+                # Even the private builder has the detached-matrix contract.
+                with ad.dual_level():
+                    dual = Plate(ad.make_dual(p.center, torch.ones_like(p.center)),
+                                 p.rotation, p.extent, p.thickness)
+                    device_cost = losses._plate_cost_matrix(
+                        dual, q, beta, h0, tw, pair_chunk=chunk, host_assignment=False)
+                    self.assertFalse(device_cost.requires_grad)
+                    self.assertIsNone(ad.unpack_dual(device_cost).tangent)
+                    torch.testing.assert_close(device_cost, matrix, rtol=0, atol=0)
+                    host_cost = losses._plate_cost_matrix(
+                        dual, q, beta, h0, tw, pair_chunk=chunk, host_assignment=True)
+                    self.assertEqual(host_cost.dtype, np.float64)
+                    self.assertTrue(host_cost.flags.c_contiguous)
+                    np.testing.assert_array_equal(host_cost, matrix.numpy())
+        for invalid in (0, -1, True, 1.5):
+            with self.assertRaisesRegex(ValueError, "pair_chunk"):
+                plate_cost_matrix(p, q, beta, h0, tw, pair_chunk=invalid)
+
+        # Both predictions prefer reference 0; assigning the first to its
+        # nearest reference is worse than the complete two-pair optimum.
+        p = axis_plates([.10, 0.])
+        q = axis_plates([.09, .30])
+        matrix = plate_cost_matrix(p, q, .02, H0, 0., pair_chunk=1)
+        self.assertEqual(matrix.argmin(dim=1).tolist(), [0, 0])
+        self.assertLess(matrix[0, 1] + matrix[1, 0],
+                        matrix[0, 0] + matrix[1, 1])
+        for threshold in (1, 10**9):
+            with patch.object(losses, "_HOST_ASSIGNMENT_MIN_PAIRS", threshold), \
+                    patch.object(losses, "linear_sum_assignment",
+                                 wraps=linear_sum_assignment) as solve:
+                match = match_plate_set(p, q, .02, H0, 0., pair_chunk=1)
+            solve.assert_called_once()
+            self.assertEqual(match.row_indices.tolist(), [0, 1])
+            self.assertEqual(match.col_indices.tolist(), [1, 0])
+            torch.testing.assert_close(match.terms.total,
+                                       matrix[match.row_indices, match.col_indices])
+
     def test_host_assignment_tiles_preserve_costs_and_live_derivatives(self):
         from rgformer import losses
 
@@ -2379,7 +2429,7 @@ class TestPlateSetMath(unittest.TestCase):
         order = torch.arange(n-1,-1,-1)
         q = Plate(p.center[order]+torch.tensor([.001,0.,0.]),
                   p.rotation[order],p.extent[order],p.thickness[order])
-        expected = plate_cost_matrix(p,q,.07,H0,.031)
+        expected = plate_cost_matrix(p,q,.07,H0,.031,pair_chunk=8191)
         with patch.object(losses,"linear_sum_assignment",wraps=linear_sum_assignment) as solve:
             match = match_plate_set(p,q,.07,H0,.031)
         solve.assert_called_once()
@@ -2393,12 +2443,13 @@ class TestPlateSetMath(unittest.TestCase):
         # streaming, a small scan block, or SciPy's treatment of infinity.
         p = axis_plates([0.,-3e38])
         q = axis_plates([0.,3e38])
-        with (patch.object(losses,"_HOST_ASSIGNMENT_MIN_PAIRS",1),
-              patch.object(losses,"_HOST_ASSIGNMENT_CHECK_PAIRS",1),
-              patch.object(losses,"linear_sum_assignment",wraps=linear_sum_assignment) as solve):
-            with self.assertRaisesRegex(FloatingPointError,"non-finite matching cost"):
-                match_plate_set(p,q,.02,H0,.02,pair_chunk=1)
-        solve.assert_not_called()
+        for threshold in (1, 10**9):
+            with (patch.object(losses,"_HOST_ASSIGNMENT_MIN_PAIRS",threshold),
+                  patch.object(losses,"_HOST_ASSIGNMENT_CHECK_PAIRS",1),
+                  patch.object(losses,"linear_sum_assignment",wraps=linear_sum_assignment) as solve):
+                with self.assertRaisesRegex(FloatingPointError,"non-finite matching cost"):
+                    match_plate_set(p,q,.02,H0,.02,pair_chunk=1)
+            solve.assert_not_called()
 
     def test_matching_rejects_nonfinite_cost(self):
         # The stable norm now accepts representable lengths such as 1e30.

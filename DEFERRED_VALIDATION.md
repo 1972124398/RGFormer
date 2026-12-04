@@ -42,6 +42,12 @@ Native FP32 weighted message products and reductions completed ordinary CPU valu
 
 Native FP32 affine and complementary fusion, feature-dtype grouped residual gates, independent learned group parameters, both feature input gradients, mixed/empty masks, checkpoint and disabled paths passed the focused CPU tests. One real CPU AdamW/Weight EMA update completed with baseline-matching loss and gradient norm. Public gate affine/fusion exceptional cancellation and tail/higher-AD recovery are retired, not pending validation. Geometry EMA's private composite backward remains scheduled for R47–R48. During the existing target Windows/CUDA BF16 and production-capacity runs, confirm ordinary group-gate and FP32 fusion dtype transitions, two-branch gradients and real padding behavior; no new extreme-gradient validation is requested. The full historical suite and a fresh strict-load comparison were not run. CUDA is unavailable; `plyfile` and `tensorboard` are absent, so existing target deployment/logging tasks remain open. Real learning, autonomous EOS and formal capacity remain unverified.
 
+## R20 / EC-370 · 全局 Hungarian 及有界矩阵
+
+本轮 19 项直接相关及过渡 CPU 测试最终通过，实际 512 板默认 host 阈值、不同分块完整矩阵、一次全局 SciPy 匹配、非有限拒绝、原参数梯度及真实 EC-370 CPU AdamW/Weight EMA update 已有证据（生成跳过）。旧 EC-369 厚度专项残留断言在原版上复现，已按 R19 原生 FP32 厚度契约修正，非 R20 核心缺陷。阶段工作区收敛后仍保留的角点/阶段/EOS 旧辅助继续 R21–R24 迁移，不新增历史极端验证任务。
+
+目标 Windows/CUDA BF16 与正式容量/真实长序列训练中合并确认：实际二维 pair_chunk、完整矩阵有限拒绝、FP32 cost 到 host float64 solver 存储、选中 live 重算和原参数梯度；实测 GPU 峰值显存、分块 D2H、Hungarian 与整网吞吐。CPU 512 板功能结果不能替代目标资源实测。CUDA 不可用，`plyfile` / `tensorboard` 缺失，完整历史套件未运行。真实工业数据、学习、自主 EOS、既有部署/日志与 R11 剩余事项继续按下方统一验收。
+
 ## R19 / EC-369 · 厚度代价
 
 共享原生 FP32 厚度公式、真实 stage beta/系数、原 live 参数梯度、权重 0、误差符号、实际数据库 h0 和原尺度 MAE 已完成。25 项相关 CPU 功能/过渡检查与一次真实 EC-369 AdamW/Weight EMA update 通过（生成跳过）。旧厚度指数/整数恢复、专用 stage VJP、独立 thickness stage units、联合厚度方向和极端混合 AD 契约按计划退役，不列为待验事项。实际模型方向检查和普通反向分别通过；不恢复 R04 已取消的 SiLU 混合高阶 AD 路径。

@@ -2,15 +2,15 @@
 
 ## 当前基线
 
-- 工程版本：`4.1.369`
-- 当前生产基线：`EC-369`（历史功能基线 EC-350）
+- 工程版本：`4.1.370`
+- 当前生产基线：`EC-370`（历史功能基线 EC-350）
 - 历史功能基线 Git commit：`05d1fa1b726ef958742b2fe87722c4c689797bdc`
-- 本轮输入包 Git HEAD：`b6021f73bce32219613734cd58c2b29fb00bda64` (EC-368).
-- 最近完成：`R19 / EC-369 / v4.1.369`
-- 下一轮：`R20 / EC-370 / v4.1.370`
+- 本轮输入包 Git HEAD：`39357c1c6bf1a75318340d7a4c7eeba0895d4baf` (EC-369).
+- 最近完成：`R20 / EC-370 / v4.1.370`
+- 下一轮：`R21 / EC-371 / v4.1.371`
 - 唯一执行计划：`RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md`
 
-R01–R19 / EC-351–369 are complete at the code/task scope. R19 migrates the weighted thickness SmoothL1 to the shared native FP32 formula, including the actual matched-stage derivative, zero weight and original normalized-coordinate MAE. No thickness-specific range or direction recovery remains. Twenty-five focused CPU functional/transitional tests and one actual EC-369 smoke AdamW/Weight EMA update completed. CUDA, production capacity and real learning remain for unified validation. Continue with R20 (one global Hungarian, bounded matrix, and simplification of the remaining stage prefilter/workspace); R21–R24 retain the matched and stage/EOS cleanup tasks. See PROJECT_STATUS.md, CONSTRUCTION_REPORT.md and DEFERRED_VALIDATION.md.
+R01–R20 / EC-351–370 are complete at the code/task scope. R20 keeps one full global Hungarian solve, bounded 2D FP32 tiles, the EC-350 contiguous host float64 solver-buffer path at the 512-plate threshold, finite-cost rejection, and live matched recompute. The private stage request is a single optional stage Plate weight; remaining stage units are assembled only after selection. Nineteen focused CPU functional/transitional tests ultimately passed, including an actual 512-plate matrix and a corrected stale R19 thickness assertion, and one actual EC-370 smoke AdamW/Weight EMA update completed. Target CUDA, production capacity and real learning remain for unified validation. Continue R21 matched differentiable recompute; R22–R24 retain the stage/EOS and geometry cleanup tasks. See PROJECT_STATUS.md, CONSTRUCTION_REPORT.md and DEFERRED_VALIDATION.md.
 
 ## 必读顺序
 
@@ -73,7 +73,7 @@ R01 / EC-351 is the planned baseline task and is now complete; the command below
 python diagnose.py train --config "configs/smoke.yaml" --device cpu --ema-device cpu --updates 1 --skip-generation --output "runs/diag_r01"
 ```
 
-The actual sample identities, configuration, update, loss, grad_norm and environment are recorded below. Generation was intentionally skipped; proceed with R20–R80 according to the plan.
+The actual sample identities, configuration, update, loss, grad_norm and environment are recorded below. Generation was intentionally skipped; proceed with R21–R80 according to the plan.
 
 ### Actual R01 result
 

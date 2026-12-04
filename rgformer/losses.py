@@ -572,7 +572,7 @@ def _pair_terms(pred_centers: torch.Tensor, ref_centers: torch.Tensor,
                 pred_products: _CornerProducts, ref_products: _CornerProducts,
                 corner_indices: torch.Tensor, permutations: torch.Tensor,
                 beta: float, h0: float, thickness_weight: float,
-                collect_stage_units: bool = False) -> tuple[PlateCostTerms, _PlateStageUnits | None]:
+                collect_stage_units: bool = False) -> tuple[PlateCostTerms, _TermStageUnits | None]:
     """Broadcast over paired dimensions; last corner dimensions are [4,3].
 
     Form D[k,l] only once, never an eight-permutation distance tensor.
@@ -619,10 +619,9 @@ def _pair_terms(pred_centers: torch.Tensor, ref_centers: torch.Tensor,
         return terms, None
     # Only the legacy corner workspace remains until the stage migration.
     assert corner.stage_units is not None
-    return terms, _PlateStageUnits(corner.stage_units)
+    return terms, corner.stage_units
 
 
-@torch.no_grad()
 def plate_cost_matrix(pred: Plate, target: Plate, beta: float, h0: float,
                       thickness_weight: float, *,
                       pair_chunk: int = DEFAULT_PAIR_CHUNK) -> torch.Tensor:
@@ -633,6 +632,7 @@ def plate_cost_matrix(pred: Plate, target: Plate, beta: float, h0: float,
                               pair_chunk=pair_chunk, host_assignment=False)
 
 
+@torch.no_grad()
 def _plate_cost_matrix(pred: Plate, target: Plate, beta: float, h0: float,
                        thickness_weight: float, *, pair_chunk: int,
                        host_assignment: bool):
@@ -667,7 +667,7 @@ def _plate_cost_matrix(pred: Plate, target: Plate, beta: float, h0: float,
         for i in range(0, n, rows):
             for j in range(0, m, cols):
                 si, sj = slice(i, i + rows), slice(j, j + cols)
-                terms, stage_units = _pair_terms(
+                terms, _ = _pair_terms(
                     pred.center[si, None], target.center[None, sj],
                     a[si, None], b[None, sj], pred_h[si, None], ref_h[None, sj],
                     pred_products=pred_products.select((si, None)),
@@ -683,7 +683,7 @@ def _plate_cost_matrix(pred: Plate, target: Plate, beta: float, h0: float,
                         costs[si, sj] = tile.cpu().numpy()
                 else:
                     costs[si, sj] = tile
-                del tile, terms, stage_units
+                del tile, terms
         return costs
 
 
@@ -727,66 +727,53 @@ def matched_plate_cost(pred: Plate, target: Plate, beta: float, h0: float,
 
 def _match_plate_set(pred: Plate, target: Plate, beta: float, h0: float,
                      thickness_weight: float, *, pair_chunk: int,
-                     collect_stage_units=False, corner_stage_weight: float | None = None,
-                     collect_total_units=False):
-    """Exactly one global Hungarian assignment, then differentiable recompute.
+                     stage_plate_weight: float | None = None):
+    """One complete Hungarian assignment, then differentiable recompute.
 
-    Only detached FP32 cost values cross to CPU. Large assignments fill
-    the solver's host matrix tile by tile instead of retaining a full
-    device matrix. The matched gather reads the original live FP32 plates.
-    Called with equal, nonempty plate sets and validated cost scalars.
+    Small matrices cross to CPU once; large matrices are assembled directly
+    in the contiguous host solver buffer, with identical FP32 tile costs.
+    The original live plates are gathered only after the discrete solve.
+
+    A stage weight is supplied only by training (or its functional tests).
+    Until R21-R23 retire the remaining stage/EOS value recovery, the
+    selected stored costs can request its small detached corner workspace.
+    This does not alter either the cost matrix or the assignment.
     """
     n = pred.center.shape[0]
-    if collect_total_units and corner_stage_weight is None:
-        raise ValueError("total loss workspace requires the stage Plate weight")
-    total_candidate = False
     host_assignment = n * n >= _HOST_ASSIGNMENT_MIN_PAIRS
+    collect_corner_units = total_candidate = False
     with torch.no_grad():
         with phase("match.cost_matrix"):
-            cost = _plate_cost_matrix(
+            cost_cpu = _plate_cost_matrix(
                 pred, target, beta, h0, thickness_weight,
                 pair_chunk=pair_chunk, host_assignment=host_assignment)
-            if host_assignment:
-                cost_cpu = cost
-                del cost
         if not host_assignment:
             with phase("match.to_cpu", device_time=False):
-                cost_cpu = cost.cpu().numpy()
-                del cost
+                cost_cpu = cost_cpu.cpu().numpy()
         with phase("match.hungarian", device_time=False):
             _require_finite_assignment_costs(cost_cpu)
             row, col = linear_sum_assignment(cost_cpu)
-            if collect_stage_units or collect_total_units:
-                # The matrix is already on CPU for the assignment. Use
-                # its selected FP32 costs to avoid stage-only arithmetic
-                # on ordinary samples, without another device sync.
-                # A factor-two margin leaves the final decision to the
-                # actual matched recompute, not to this detached prefilter.
+            if stage_plate_weight is not None:
+                # Legacy stage-only prefilter, using selected *stored FP32*
+                # costs on the host. The factor-two margin and downstream
+                # live-recompute checks retain the transitional behavior.
                 selected_mean = float(cost_cpu[row, col].mean(dtype=np.float64))
-                if collect_total_units:
-                    # A tiny nonnegative total requires a tiny weighted
-                    # Plate contribution. Even ordinary unweighted costs
-                    # can be candidates with a small stage coefficient.
-                    total_candidate = (
-                        selected_mean * float(np.float32(corner_stage_weight))
-                        < 2.0 * _STAGE_TINY_COST_BAND)
-                collect_stage_units = (
-                    (collect_stage_units or total_candidate)
-                    and selected_mean < 2.0 * _STAGE_TINY_COST_BAND)
+                band = 2.0 * _STAGE_TINY_COST_BAND
+                collect_corner_units = selected_mean < band
+                total_candidate = (
+                    selected_mean * float(np.float32(stage_plate_weight)) < band)
             del cost_cpu
         with phase("match.indices_to_device"):
             row_idx = torch.as_tensor(row, device=pred.center.device, dtype=torch.long)
             col_idx = torch.as_tensor(col, device=pred.center.device, dtype=torch.long)
     with phase("match.matched_recompute"):
-        terms, stage_units = _matched_plate_terms(
+        terms, corner_units = _matched_plate_terms(
             take_plates(pred, row_idx), take_plates(target, col_idx),
-            beta, h0, thickness_weight, collect_stage_units=collect_stage_units)
-    if total_candidate:
-        # The scalar total may need recovery even when no tiny geometric
-        # workspace or joint VJP was requested by the matched recompute.
-        if stage_units is None:
-            stage_units = _PlateStageUnits(None)
-        stage_units = stage_units._replace(total_candidate=True)
+            beta, h0, thickness_weight, collect_stage_units=collect_corner_units)
+    # Assemble the legacy stage result once, after the selected recompute.
+    # Public matching and ordinary training need no stage workspace.
+    stage_units = (_PlateStageUnits(corner_units, total_candidate)
+                   if corner_units is not None or total_candidate else None)
     return PlateMatch(row_idx, col_idx, terms), stage_units
 
 
@@ -1749,13 +1736,7 @@ def sample_training_loss(model, points: torch.Tensor, point_mask: torch.Tensor,
         with phase("train.match"):
             match, stage_units = _match_plate_set(
                 pred, target_plates, beta, h0, thickness_weight,
-                pair_chunk=pair_chunk,
-                # Even a single unit-weight plate can contribute an
-                # unrounded tiny value to the final Plate+EOS total.
-                # The existing CPU assignment prefilter skips ordinary
-                # samples without additional device synchronization.
-                collect_stage_units=(n > 1 or float(np.float32(lambda_plate)) != 1.0),
-                corner_stage_weight=lambda_plate, collect_total_units=True)
+                pair_chunk=pair_chunk, stage_plate_weight=lambda_plate)
         with phase("train.loss_reduce"):
             terms = match.terms
             collect_total_units = stage_units is not None and stage_units.total_candidate
