@@ -1143,6 +1143,44 @@ def _surface_tile_lower(local, center_local, relative, half, center_tail=None,
         return np.nextafter(bound, 0.)
 
 
+def _surface_point_tiles(local, cancelled):
+    """Yield compact planar tiles of original point indices.
+
+    A single global sort along the widest axis makes long strips on a
+    two-dimensional midpoint grid. Re-evaluate the widest axis after each
+    stable spatial split, so the interval for a leaf bounds a small region
+    in both axes. Allocate the existing ceil(N / tile_size) leaf budget
+    proportionally: an odd tail does not create extra seed evaluations.
+    No grid values, weights or caller order are changed.
+    """
+    pending = [np.arange(len(local), dtype=np.intp)]
+    while pending:
+        _check_cancelled(cancelled)
+        ids = pending.pop()
+        groups = (len(ids) + _SURFACE_TILE_POINTS - 1) // _SURFACE_TILE_POINTS
+        if groups <= 1:
+            yield ids
+            continue
+        # The caller has checked that the full planar span is finite.
+        points = local[ids, :2]
+        span = points.max(axis=0) - points.min(axis=0)
+        axis = int(np.argmax(span))
+        order = ids[np.argsort(points[:, axis], kind="stable")]
+        del points
+        if span[1 - axis] <= float(span[axis]) / groups:
+            # An already narrow strip (including collinear points) does
+            # not need another spatial sort. Keep the old contiguous
+            # tile traversal within this region.
+            for start in range(0, len(order), _SURFACE_TILE_POINTS):
+                _check_cancelled(cancelled)
+                yield order[start:start + _SURFACE_TILE_POINTS]
+            continue
+        left_groups = groups // 2
+        mid = len(ids) * left_groups // groups
+        pending.append(order[mid:])
+        pending.append(order[:mid])
+
+
 def _surface_block_minimum(local, nearest, center_local, relative, half, cancelled,
                            center_tail=None, relative_tail=None):
     """Update exact minima for one already screened target block.
@@ -1176,11 +1214,8 @@ def _surface_block_minimum(local, nearest, center_local, relative, half, cancell
         return np.minimum(nearest, _surface_distances(
             local, center_local, relative, half, center_tail, relative_tail).min(axis=1), out=nearest)
 
-    order = np.argsort(local[:, int(np.argmax(span))], kind="stable")
     result = nearest
-    for start in range(0, len(order), _SURFACE_TILE_POINTS):
-        _check_cancelled(cancelled)
-        ids = order[start:start + _SURFACE_TILE_POINTS]
+    for ids in _surface_point_tiles(local, cancelled):
         points = local[ids]
         current = result[ids]
         lower = _surface_tile_lower(points, center_local, relative, half,

@@ -1,6 +1,6 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.324 / EC-324。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.325 / EC-325。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
@@ -3079,3 +3079,19 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu（CUDA 不可用），Geometry EMA �
 - `tests.geometry_metrics.TestVolumeMetrics.test_material_point_tiles_integral_keeps_first_cover_and_rng`
 - `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`
 - `python -m unittest -v test_core`（统一待验）
+
+## EC-325 · 主中面最近距离的自适应二维局部点组
+
+**实测与验证状态：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5。新增2项实际专项全部通过（0.267s）；直接相关 `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation` 共97项，96通过、1项 CUDA BF16 设备条件跳过、0失败/错误，13.717s，退出码0。原 EC-324 真实搜索函数与 EC-325 在合成默认16×16中点网格、128块空间分布小目标（混合旋转、固定 PCG64(325) 目标排列、默认目标分块128）上，通过实际 `_SurfaceDistance.nearest`（含初始化和原全局种子）的精确点板计算量28,928→19,456（下降32.74%），窄相位调用均17次，256个 FP64 最短距离逐位相同，SHA256 `045f15b465f4dbeb993239ced53b5cc046767f009f7b6ddc481e098b2c1a80ef`；单次带计数墙钟0.010728→0.009402s。仅为合成单源最近距离测量，不是实际长模型端到端评价、进程 RSS、训练速度或学习收益，不宣称普遍提速。非项目 spreadsheet runtime 启动预热告警未影响真实 unittest 退出。
+
+**剩余边界：** 32点、至少32个候选、至少8192点板对和相对尺寸等均为沿用的内部工作选择策略；新次轴跨度判据及叶组预算是内部空间分组策略，不是生成板数或积分网格上限。稀疏、非均匀、细长或高度重叠几何的选择性因数据而异，递归稳定排序及索引有额外开销，最坏搜索复杂度不变；旧范围不确定及非适用 dense 路径保持，不承诺任意模型提速、固定内存或实际 RSS 降低。目标 Windows/Python3.11/PyTorch2.10.0 cu128、CUDA BF16、真实长模型/数据库、实际中面评价耗时/RSS、完整 test_core、TensorBoard/第三方 PLY 与 P5 集中待验；保留 EC-01 至 EC-324 全部有效待验。
+
+- 目标 Windows/NumPy 使用实际长参考及预测、默认16×16与其他网格、不同点/板块、方形/长条/旋转/重复/重叠/空间分离、公共平移及极端量级，核对逐点最小距离、C/Q/F、双向距离、参考尺度、失败/取消及正式/独立评价一致；比较实际筛选率、RSS 与端到端时间，不将单源合成计数外推为性能保证。
+- 完整 test_core、目标 CUDA BF16、正式训练与真实数据/P5 按原集中验收顺序；历史有效待验不删除。
+
+### 专项入口
+
+- `tests.geometry_metrics.TestSurfaceMetrics.test_surface_planar_tiles_reduce_strip_pairs`
+- `tests.geometry_metrics.TestSurfaceMetrics.test_surface_planar_tiles_partition_tails_and_narrow_regions`
+- `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`
+- `python -m unittest -v test_core（统一待验）`

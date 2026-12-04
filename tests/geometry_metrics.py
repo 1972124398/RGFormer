@@ -1286,6 +1286,113 @@ class TestSurfaceMetrics(unittest.TestCase):
             self.assertEqual(pairs, n*g*g)
             self.assertEqual(transforms, n*n)
 
+    def test_surface_planar_tiles_reduce_strip_pairs(self):
+        from rgformer import metrics
+
+        # Real default midpoint grid and default-size target block: a
+        # broad source with small, spatially distributed target plates.
+        rng = np.random.Generator(np.random.PCG64(325))
+        grid = (np.arange(16, dtype=np.float64) + .5) - 8.
+        local = np.array([(x, y, 0.) for x in grid for y in grid])
+        source_doc = geometry(board(sizes=(16., 16., .02)))
+        specs = [
+            board((x, y, .15 + .025 * ((i + j) % 5)), (.4, .4, .02),
+                  rotation(.17 + .03 * (i % 7), .11 + .02 * (j % 5))
+                  if (i * 8 + j) % 3 == 0 else None)
+            for i, x in enumerate(np.linspace(-7.5, 7.5, 16))
+            for j, y in enumerate(np.linspace(-7.5, 7.5, 8))
+        ]
+        target_doc = geometry(*(specs[i] for i in rng.permutation(len(specs))))
+        source = metrics._PlateSet.read(source_doc)
+        target = metrics._PlateSet.read(target_doc)
+        search = metrics._SurfaceDistance(source, 0, target, 128, None)
+        original = metrics._surface_distances
+        exact = np.full(len(local), np.inf)
+        for c, r, h, _, ct, rt in search.blocks:
+            np.minimum(exact, original(local, c, r, h, ct, rt).min(axis=1),
+                       out=exact)
+
+        # Reconstruct just the former one-axis work partition. Both
+        # comparisons use the same actual transforms and distance kernel.
+        def strips(points, cancelled):
+            axis = int(np.argmax(np.ptp(points[:, :2], axis=0)))
+            order = np.argsort(points[:, axis], kind="stable")
+            for start in range(0, len(order), metrics._SURFACE_TILE_POINTS):
+                metrics._check_cancelled(cancelled)
+                yield order[start:start + metrics._SURFACE_TILE_POINTS]
+
+        pairs = [0, 0]
+
+        def counted(which):
+            def call(p, c, r, h, *args):
+                pairs[which] += len(p) * len(h)
+                return original(p, c, r, h, *args)
+            return call
+
+        with (patch.object(metrics, "_surface_point_tiles", new=strips),
+              patch.object(metrics, "_surface_distances", new=counted(0))):
+            previous = search.nearest(local)
+        with patch.object(metrics, "_surface_distances", new=counted(1)):
+            actual = search.nearest(local)
+        np.testing.assert_array_equal(actual.view(np.uint64), exact.view(np.uint64))
+        np.testing.assert_array_equal(actual.view(np.uint64), previous.view(np.uint64))
+        self.assertGreater(exact.min(), 0.)
+        self.assertGreater(np.ptp(exact), 0.)
+        self.assertLess(pairs[1], .8 * pairs[0])
+
+        # The real shared evaluator must keep all metric values, including
+        # its original reduction order, with an odd grid and a point tail.
+        cfg = rules(volume_iou=False, surface_grid_size=17)
+        chunks = GeometryChunks(points=257, plates=128, corners=64)
+        with patch.object(metrics, "_surface_point_tiles", new=strips):
+            expected = evaluate_geometry(target_doc, source_doc, cfg, chunks=chunks)
+        with patch.object(metrics, "_SURFACE_TILE_MIN_PAIRS", 10**12):
+            dense = evaluate_geometry(target_doc, source_doc, cfg, chunks=chunks)
+        self.assertEqual(evaluate_geometry(target_doc, source_doc, cfg, chunks=chunks),
+                         expected)
+        self.assertEqual(expected, dense)
+
+    def test_surface_planar_tiles_partition_tails_and_narrow_regions(self):
+        from rgformer import metrics
+
+        rng = np.random.Generator(np.random.PCG64(32502))
+        # Odd and non-power-of-two sizes, repeated coordinates and signed
+        # zero must retain every original index, with no extra leaf budget.
+        for count in (33, 65, 97, 129, 257, 289):
+            local = np.column_stack((rng.integers(-8, 9, size=(count, 2)),
+                                     np.zeros(count))).astype(np.float64)
+            local[::7, 0] = -0.
+            local = local[rng.permutation(count)]
+            groups = list(metrics._surface_point_tiles(local, None))
+            self.assertEqual(len(groups), math.ceil(count / metrics._SURFACE_TILE_POINTS))
+            self.assertTrue(all(0 < len(ids) <= metrics._SURFACE_TILE_POINTS
+                                for ids in groups))
+            np.testing.assert_array_equal(np.sort(np.concatenate(groups)), np.arange(count))
+            repeat = list(metrics._surface_point_tiles(local, None))
+            for a, b in zip(groups, repeat):
+                np.testing.assert_array_equal(a, b)
+
+        # For long narrow strips, avoid recursive sorting and preserve the
+        # former single-axis contiguous chunks, including the final tail.
+        local = np.column_stack((np.arange(97, dtype=np.float64),
+                                 rng.uniform(-.01, .01, 97), np.zeros(97)))
+        local = local[rng.permutation(len(local))]
+        order = np.argsort(local[:, 0], kind="stable")
+        expected = [order[i:i+32] for i in range(0, len(order), 32)]
+        actual = list(metrics._surface_point_tiles(local, None))
+        for a, b in zip(actual, expected):
+            np.testing.assert_array_equal(a, b)
+        self.assertEqual(len(actual), len(expected))
+
+        # Cancellation is cooperative both during partitioning and while
+        # yielding contiguous narrow-region leaves.
+        cancelled = False
+        tiles = metrics._surface_point_tiles(local, lambda: cancelled)
+        next(tiles)
+        cancelled = True
+        with self.assertRaisesRegex(KeyboardInterrupt, "geometry evaluation cancelled"):
+            next(tiles)
+
     def test_surface_tile_bounds_and_full_minimum(self):
         from rgformer import metrics
         rng = np.random.default_rng(11002)
