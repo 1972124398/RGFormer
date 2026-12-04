@@ -1,8 +1,8 @@
 """FP32 unordered plate supervision and balanced EOS (DESIGN §5, §6.1).
 
 The assignment is a discrete, per-sample CPU decision. Both its detached
-cost matrix and the differentiable matched costs use the same 4x4 corner
-distance kernel and D4 reduction. No geometric auxiliary targets are used.
+cost matrix and the differentiable matched costs share the radial
+kernel and D4 reduction; only the selected four vectors are live. No geometric auxiliary targets are used.
 """
 from __future__ import annotations
 
@@ -45,68 +45,36 @@ class _PlateCostFields(NamedTuple):
 
 
 class PlateCostTerms(_PlateCostFields):
-    """Three public component tensors, with an optional joint forward value.
+    """Paired FP32 corner, weighted thickness and absolute thickness error.
 
-    The separately rounded components remain useful diagnostics. In the
-    tiny joint-cost band their sum need not equal the correctly scaled
-    combined objective. Keep that detached numerical value separately;
-    the live sum of the same components still defines the gradient.
-
-    Ordinary tuple construction, unpacking and field replacement keep
-    their original three-field semantics. A general _replace must not
-    carry a stale recovery to changed values. The internal thickness
-    detach below explicitly preserves it because only the VJP changes.
-    With simultaneous actual geometry/thickness duals, a separate private
-    selected-geometry workspace permits one rounding of the total JVP.
-    It is not a public field and is never carried into replacement tuples.
+    The total uses the same two physical components as the assignment.
+    Private joint forward-AD metadata remains transitional until the
+    matched/stage direction migration; it is not part of the tuple.
     """
-
-    def __new__(cls, corner, weighted_thickness, thickness_mae_normalized, *,
-                _recovered_total=None):
-        terms = super().__new__(cls, corner, weighted_thickness,
-                                thickness_mae_normalized)
-        if _recovered_total is not None:
-            terms._recovered_total = _recovered_total.detach()
-        return terms
 
     @property
     def total(self) -> torch.Tensor:
         live = self.corner + self.weighted_thickness
-        recovered = getattr(self, "_recovered_total", None)
         parameters = getattr(self, "_joint_pair_parameters", None)
-        if recovered is None and parameters is None:
+        if parameters is None:
             return live
-        # The selected numerical value has no derivative. no_grad is not
-        # a forward-AD barrier: keep the live primal graph and compute the
-        # joint physical direction before either component is rounded.
         ad = torch.autograd.forward_ad
         primal, tangent = ad.unpack_dual(live)
-        if recovered is None:
-            value = primal
-        elif torch.is_grad_enabled() and primal.requires_grad:
-            value = _RecoveredForwardValue.apply(primal, recovered)
-        else:
-            value = recovered
-        if tangent is not None:
-            # Metadata is private to this live matched call. Require both
-            # actual duals: a tuple replacement, detach or expired dual
-            # level must not resurrect a direction.
-            if parameters is not None:
-                _, corner_tangent = ad.unpack_dual(self.corner)
-                _, thickness_tangent = ad.unpack_dual(self.weighted_thickness)
-                distance, physical = ad.unpack_dual(self.thickness_mae_normalized)
-                if (corner_tangent is not None and thickness_tangent is not None
-                        and physical is not None):
-                    tangent = _joint_plate_pair_direction(
-                        self._corner_direction, distance, physical, tangent, *parameters)
-            value = ad.make_dual(value, tangent)
-        return value
+        if tangent is None:
+            return live
+        _, corner_tangent = ad.unpack_dual(self.corner)
+        _, thickness_tangent = ad.unpack_dual(self.weighted_thickness)
+        distance, physical = ad.unpack_dual(self.thickness_mae_normalized)
+        if (corner_tangent is not None and thickness_tangent is not None
+                and physical is not None):
+            tangent = _joint_plate_pair_direction(
+                self._corner_direction, distance, physical, tangent, *parameters)
+        return ad.make_dual(primal, tangent)
 
     def _detach_weighted_thickness(self):
         return PlateCostTerms(
             self.corner, self.weighted_thickness.detach(),
-            self.thickness_mae_normalized,
-            _recovered_total=getattr(self, "_recovered_total", None))
+            self.thickness_mae_normalized)
 
 
 class PlateMatch(NamedTuple):
@@ -320,9 +288,8 @@ def _weighted_thickness_rho(distance: torch.Tensor, beta: float, h0: float,
     return torch.autograd.forward_ad.make_dual(value, direction)
 
 
-def _scaled_nonnegative_mean(values: torch.Tensor, dim: int, *,
-                             opposite_pairs: bool = False) -> torch.Tensor:
-    """FP32 nonnegative mean, optionally invariant to cyclic D4 reindexing."""
+def _scaled_nonnegative_mean(values: torch.Tensor, dim: int) -> torch.Tensor:
+    """Legacy scaled set reduction, pending the stage reduction migration."""
     count = values.shape[dim]
     # At this conservative threshold, even FP32 reduction rounding has
     # ample headroom. Scale only the affected reduction, not other rows.
@@ -332,16 +299,6 @@ def _scaled_nonnegative_mean(values: torch.Tensor, dim: int, *,
     factor = float(1 << (count - 1).bit_length())
     scale = 1.0 + high.to(dtype=values.dtype) * (factor - 1.0)
     scaled = values / scale
-    if opposite_pairs:
-        # The four terms follow the *prediction's* cyclic corner order.
-        # Every D4 reindexing either swaps members of an opposite pair or
-        # swaps the two pairs. Both operations preserve the finite FP32
-        # sum, unlike a generic reduction whose grouping depends on order.
-        # Keep the same overflow protection, and apply the net mean scale
-        # once. With four terms scale is 1 or 4, so the final multiplier
-        # is exactly 1/4 or 1. No sort, new permutation or extra matching.
-        a, b, c, d = scaled.unbind(dim)
-        return ((a + c) + (b + d)) * (scale.squeeze(dim) * 0.25)
     return scaled.mean(dim=dim) * scale.squeeze(dim)
 
 
@@ -373,33 +330,35 @@ def _mean_nonnegative(values: torch.Tensor, dim: int) -> torch.Tensor:
 
 
 
-# Detached tiny D4/stage-value recovery remains until its scheduled
-# migration. It does not supply the derivative of a radial term.
-_TINY_CORNER_UNIT = 2.0 ** -126
-
-
 def _radial_corner_terms(delta: torch.Tensor, beta: float) -> torch.Tensor:
     """Radial, not componentwise, SmoothL1 with the native zero-safe norm."""
     return _rho(spatial_norm(delta), beta)
 
 
-def _gather_d4_corners(delta, selection, corner_indices, permutations):
-    """Read the four chosen live vectors, without a full radial backward graph."""
-    shape = delta.shape[:-3]
-    flat = delta.reshape(-1, 4, 4, 3)
-    columns = permutations[selection.reshape(-1)]
-    rows = torch.arange(flat.shape[0], device=delta.device)[:, None]
-    return flat[rows, corner_indices, columns, :].reshape(*shape, 4, 3)
+def _gather_d4_corners(delta, selection, permutations):
+    """Gather the chosen reference column for each of the four live rows."""
+    columns = permutations[selection]  # [..., 4], one column per predicted corner
+    indices = columns[..., None, None].expand(*columns.shape, 1, 3)
+    return delta.gather(-2, indices).squeeze(-2)  # [..., 4, 3]
 
 
-# A near-subnormal four-corner mean can lose a full FP32 quantum if
-# each radial term is rounded in physical units before averaging.
-# The band selects numerical work, not a tolerance or a matching rule.
-_CORNER_MEAN_REPAIR_BAND = 2.0 ** -125
-_CORNER_MEAN_REPAIR_CHUNK = 4096
+def _d4_mean(values):
+    """Ordinary FP32 four-term mean in cyclic corner order.
+
+    Opposite-pair grouping also makes the sum invariant to D4 reindexing
+    of the prediction, without sorting, extra candidates or rescaling.
+    """
+    a, b, c, d = values.unbind(-1)
+    return ((a + c) + (b + d)) * 0.25
 
 
-def _corner_radial_work_units(delta, beta, *, unit_exponent=-126):
+# These thresholds now belong only to the legacy stage/direction paths,
+# not to the D4 cost or its discrete permutation selection.
+_STAGE_TINY_COST_BAND = 2.0 ** -125
+_CORNER_DIRECTION_REPAIR_CHUNK = 4096
+
+
+def _corner_radial_work_units(delta, beta, *, unit_exponent):
     """Four finite corner vectors -> rho in the specified binary unit.
 
     Selected rows have a tiny physical radial mean, not necessarily a tiny radius:
@@ -435,121 +394,6 @@ def _corner_radial_work_units(delta, beta, *, unit_exponent=-126):
     return torch.where(quadratic, quad, linear)
 
 
-class _JointThicknessInputs(NamedTuple):
-    distance: torch.Tensor
-    physical: torch.Tensor
-    h0: float
-    weight: float
-
-
-class _D4CostSelection(NamedTuple):
-    values: torch.Tensor
-    indices: torch.Tensor
-    joint_total: torch.Tensor | None = None
-
-
-@torch.no_grad()
-def _repair_tiny_d4_means(delta, means, beta, corner_indices, permutations,
-                         joint_thickness: _JointThicknessInputs | None = None):
-    """Restore a tiny candidate's four-term mean with one physical rounding.
-
-    `delta` is the existing corrected [..,4,4,3] corner geometry. Do not
-    create a dense [...,8,4,3] tensor or run new geometry arithmetic on
-    ordinary candidates. Compact original pair/permutation indices;
-    each work block is bounded independently of the caller's pair tile.
-    Nonfinite vectors (including extended-range sentinels) are not
-    eligible. Exact all-zero candidates already have the correct corner
-    value.
-
-    If thickness supervision is enabled, reuse these same compact
-    candidates and their unrounded corner means. Combine a tiny positive
-    thickness cost in the same normal working units *before* the final
-    physical FP32 rounding. The optional workspace stores only detached
-    combined candidate values; a negative sentinel means no recovery.
-    There is no second candidate compaction or extra device-host sync.
-    """
-    flat = delta.reshape(-1, 4, 4, 3)
-    values = means.reshape(-1, permutations.shape[0])
-    candidates = ((values < _CORNER_MEAN_REPAIR_BAND)
-                  & (values >= 0.)).nonzero(as_tuple=True)
-    joint_values = None
-    if joint_thickness is not None and candidates[0].numel():
-        # Work once per plate pair, not once per D4 permutation. All
-        # inactive values are neutral; the original nonfinite costs
-        # remain on the ordinary path.
-        distance = joint_thickness.distance.reshape(-1)
-        physical = joint_thickness.physical.reshape(-1)
-        valid_h = (torch.isfinite(distance) & (distance > 0.)
-                   & (physical >= 0.) & (physical < _CORNER_MEAN_REPAIR_BAND)
-                   & ((values >= 0.) & (values < _CORNER_MEAN_REPAIR_BAND)).any(-1))
-        b, h, w = (distance.new_tensor(v) for v in
-                   (beta, joint_thickness.h0, joint_thickness.weight))
-        hm, he = _weighted_thickness_binary_value(distance, b, h, w, valid_h)
-        h_work = _restore_fp32_units(hm, he + 126)
-        valid_h &= torch.isfinite(h_work) & (h_work > 0.)
-        h_work = h_work.masked_fill(~valid_h, 0.)
-        joint_values = values.new_full(values.shape, -1.)
-    # `means` is a fresh, detached reduction buffer, owned by the caller.
-    for start in range(0, candidates[0].numel(), _CORNER_MEAN_REPAIR_CHUNK):
-        pair, perm = (ids[start:start + _CORNER_MEAN_REPAIR_CHUNK]
-                      for ids in candidates)
-        vectors = flat[pair[:, None], corner_indices, permutations[perm]]
-        finite = torch.isfinite(vectors).all(dim=(-2, -1))
-        nonzero = (vectors != 0.).any(dim=(-2, -1))
-        valid = finite & nonzero
-        radial = _corner_radial_work_units(
-            vectors.masked_fill(~valid[:, None, None], 0.), beta)
-        # Preserve the existing opposite-pair D4 invariant grouping.
-        a, b, c, d = radial.unbind(-1)
-        mean_work = ((a + c) + (b + d)) * 0.25
-        corrected = mean_work * _TINY_CORNER_UNIT
-        # A correction may not replace a finite cost with an arithmetic
-        # failure of the recovery path.
-        valid &= torch.isfinite(corrected)
-        values[pair, perm] = torch.where(valid, corrected, values[pair, perm])
-        if joint_values is not None:
-            combined = (mean_work + h_work[pair]) * _TINY_CORNER_UNIT
-            joint_valid = (valid & (mean_work > 0.)
-                           & (corrected < _CORNER_MEAN_REPAIR_BAND)
-                           & valid_h[pair] & torch.isfinite(combined))
-            joint_values[pair, perm] = torch.where(joint_valid, combined, -1.)
-    return values.reshape_as(means), (None if joint_values is None
-                                     else joint_values.reshape_as(means))
-
-
-@torch.no_grad()
-def _select_d4_mean(means, joint_values, joint_thickness):
-    """Keep the corner minimum; resolve its rounded ties by joint cost.
-
-    Thickness is permutation-independent. For a strict stored corner
-    minimum the old D4 selection is unchanged. If tiny corner costs
-    tie, their jointly rounded sums can distinguish them. Select the
-    lowest complete cost within that tie, keeping the first minimum
-    when the complete costs also tie. Nonfinite cases retain the old
-    selection and propagate their original value.
-    """
-    best = means.min(dim=-1)
-    if joint_values is None:
-        return _D4CostSelection(best.values, best.indices)
-    physical_h = joint_thickness.physical
-    ordinary = best.values + physical_h
-    # All candidates tied at the stored corner minimum have the same
-    # ordinary total. Reuse the owned, detached recovery workspace
-    # instead of allocating several more [pairs,8] floating buffers.
-    torch.where(joint_values >= 0., joint_values, ordinary.unsqueeze(-1),
-                out=joint_values)
-    joint_values.masked_fill_(means != best.values.unsqueeze(-1), float("inf"))
-    joint_best = joint_values.min(dim=-1)
-    # A strictly ordered ordinary corner row needs no new permutation.
-    # In an exact stored tie, the smallest complete value is the correct
-    # representable cost; the same chosen index drives live recompute.
-    finite = (torch.isfinite(best.values) & torch.isfinite(physical_h)
-              & torch.isfinite(joint_best.values))
-    index = torch.where(finite, joint_best.indices, best.indices)
-    total = torch.where(finite, joint_best.values, ordinary)
-    return _D4CostSelection(best.values, index, total)
-
-
 # Keep potentially restorable unweighted costs in normal working units.
 # Even the smallest positive cost that could yield a nonzero FP32
 # result after the largest finite stage coefficient is about 2**-278;
@@ -572,7 +416,6 @@ class _PlateStageUnits(NamedTuple):
 class _CornerCost(NamedTuple):
     value: torch.Tensor
     stage_units: _TermStageUnits | None
-    joint_total: torch.Tensor | None = None
     selection: torch.Tensor | None = None
 
 
@@ -592,13 +435,12 @@ def _selected_corner_stage_units(chosen, physical, beta):
     workspace cannot change the assignment, permutation or their VJP.
     Use the already corrected live corner differences, not new geometry.
     """
-    valid = ((physical >= 0.) & (physical < _CORNER_MEAN_REPAIR_BAND)
+    valid = ((physical >= 0.) & (physical < _STAGE_TINY_COST_BAND)
              & torch.isfinite(chosen).all(dim=(-2, -1)))
     radial = _corner_radial_work_units(
         chosen.masked_fill(~valid[..., None, None], 0.), beta,
         unit_exponent=_STAGE_PLATE_UNIT_EXPONENT)
-    a, b, c, d = radial.unbind(-1)
-    mean = ((a + c) + (b + d)) * 0.25
+    mean = _d4_mean(radial)
     valid &= torch.isfinite(mean)
     return _TermStageUnits(valid, mean.masked_fill(~valid, 0.))
 
@@ -613,7 +455,7 @@ def _selected_thickness_stage_units(distance, physical, beta, h0, weight):
     positive differences with a finite tiny physical cost are eligible.
     """
     valid = (torch.isfinite(distance) & (distance > 0.)
-             & (physical >= 0.) & (physical < _CORNER_MEAN_REPAIR_BAND))
+             & (physical >= 0.) & (physical < _STAGE_TINY_COST_BAND))
     b, h, w = (distance.new_tensor(v) for v in (beta, h0, weight))
     mantissa, exponent = _weighted_thickness_binary_value(
         distance, b, h, w, valid)
@@ -624,42 +466,30 @@ def _selected_thickness_stage_units(distance, physical, beta, h0, weight):
 
 
 def _d4_corner_result(delta, beta, corner_indices, permutations, *,
-                      collect_stage_units=False, joint_thickness=None,
-                      collect_direction=False):
-    """Select one D4 minimum without a graph, then recompute four live radii.
+                      collect_stage_units=False, collect_direction=False):
+    """DESIGN §5.3: a 4x4 cost table, eight four-term means, one minimum.
 
-    The ordinary radial kernel is identical in both passes. Detached
-    D4/stage value corrections are transitional until the following rounds;
-    none supplies an analytic radial or stage-corner VJP.
+    Only the permutation decision is detached. Matched training gathers
+    four original live vectors and recomputes the same native radial mean.
+    Matrix tiles never build a radial backward graph or eight copies of
+    the corner vectors.
     """
     with torch.no_grad():
-        radial = _radial_corner_terms(delta, beta)
-        selected = radial[..., corner_indices, permutations]
-        means = _scaled_nonnegative_mean(selected, -1, opposite_pairs=True)
-        means, joint_values = _repair_tiny_d4_means(
-            delta, means, beta, corner_indices, permutations, joint_thickness)
-        best = _select_d4_mean(means, joint_values, joint_thickness)
-        del radial, selected, means, joint_values
+        radial = _radial_corner_terms(delta.detach(), beta)  # [..., 4, 4]
+        means = _d4_mean(radial[..., corner_indices, permutations])  # [..., 8]
+        best = means.min(dim=-1)
 
     selection = best.indices if collect_direction else None
     live_required = torch.is_grad_enabled() and delta.requires_grad
     if not live_required and not collect_stage_units:
-        return _CornerCost(best.values, None, best.joint_total, selection)
+        return _CornerCost(best.values, None, selection)
 
-    # Only the discrete index is detached. Gather from the original live
-    # relative-corner differences, including any preceding geometry graph.
-    chosen = _gather_d4_corners(delta, best.indices, corner_indices, permutations)
+    chosen = _gather_d4_corners(delta, best.indices, permutations)
     stage_units = (_selected_corner_stage_units(chosen, best.values, beta)
                    if collect_stage_units else None)
-    if not live_required:
-        return _CornerCost(best.values, stage_units, best.joint_total, selection)
-
-    live = _scaled_nonnegative_mean(
-        _radial_corner_terms(chosen, beta), -1, opposite_pairs=True)
-    # Retain the existing detached D4 value repair until R18. Its
-    # passthrough edge supplies no numerical gradient recovery.
-    return _CornerCost(_RecoveredForwardValue.apply(live, best.values),
-                       stage_units, best.joint_total, selection)
+    value = (_d4_mean(_radial_corner_terms(chosen, beta))
+             if live_required else best.values)
+    return _CornerCost(value, stage_units, selection)
 
 
 def _d4_corner_cost(delta, beta, corner_indices, permutations):
@@ -887,8 +717,8 @@ def _selected_corner_tangent(unpacked, selection, permutations):
         factors = torch.stack((pc, -rc, po, -ro), dim=-1).detach().reshape(-1, 4)
         out = []
         original_flat = ordinary.detach().reshape(-1)
-        for start in range(0, factors.shape[0], _CORNER_MEAN_REPAIR_CHUNK):
-            block = factors[start:start + _CORNER_MEAN_REPAIR_CHUNK]
+        for start in range(0, factors.shape[0], _CORNER_DIRECTION_REPAIR_CHUNK):
+            block = factors[start:start + _CORNER_DIRECTION_REPAIR_CHUNK]
             finite = torch.isfinite(block).all(-1)
             recovered = _exact_four_term_sum(block.masked_fill(~finite[:, None], 0.))
             original = original_flat[start:start + block.shape[0]]
@@ -939,15 +769,9 @@ def _pair_terms(pred_centers: torch.Tensor, ref_centers: torch.Tensor,
         # intermediate ratio or radial derivative need not fit in FP32
         # when the actual weighted cost and VJP do.
         weighted_h = _weighted_thickness_rho(abs_h, beta, h0, thickness_weight)
-    joint_thickness = (_JointThicknessInputs(abs_h.detach(), weighted_h.detach(),
-                                               h0, thickness_weight)
-                       if thickness_weight != 0.0 else None)
-    # The same ordinary radial kernel computes all 16 detached costs
-    # and the four selected live costs. The specialized range/VJP paths
-    # no longer participate in matching or matched reverse-mode training.
     corner = _d4_corner_result(
         delta, beta, corner_indices, permutations,
-        collect_stage_units=collect_stage_units, joint_thickness=joint_thickness,
+        collect_stage_units=collect_stage_units,
         collect_direction=has_corner_direction)
     value = corner.value
     if has_corner_direction:
@@ -955,12 +779,11 @@ def _pair_terms(pred_centers: torch.Tensor, ref_centers: torch.Tensor,
         # the later matched/stage direction migrations. Ordinary reverse
         # mode uses the native norm and radial operations above.
         chosen = _gather_d4_corners(
-            delta, corner.selection, corner_indices, permutations)
+            delta, corner.selection, permutations)
         tangent = _selected_corner_tangent(unpacked, corner.selection, permutations)
         direction = _SelectedCornerDirection(chosen, tangent, beta)
         value = ad.make_dual(value, _corner_direction_action(direction))
-    terms = PlateCostTerms(value, weighted_h, abs_h,
-                           _recovered_total=corner.joint_total)
+    terms = PlateCostTerms(value, weighted_h, abs_h)
     if has_corner_direction:
         # Private, per-call metadata. Tuple replacement cannot retain a
         # stale direction, and stage dispatch requires an actual dual.
@@ -1129,10 +952,10 @@ def _match_plate_set(pred: Plate, target: Plate, beta: float, h0: float,
                     # can be candidates with a small stage coefficient.
                     total_candidate = (
                         selected_mean * float(np.float32(corner_stage_weight))
-                        < 2.0 * _CORNER_MEAN_REPAIR_BAND)
+                        < 2.0 * _STAGE_TINY_COST_BAND)
                 collect_stage_units = (
                     (collect_stage_units or total_candidate)
-                    and selected_mean < 2.0 * _CORNER_MEAN_REPAIR_BAND)
+                    and selected_mean < 2.0 * _STAGE_TINY_COST_BAND)
             del cost_cpu
         with phase("match.indices_to_device"):
             row_idx = torch.as_tensor(row, device=pred.center.device, dtype=torch.long)
@@ -1184,7 +1007,7 @@ def _weighted_loss_tiny_units(mantissa, exponent, weight, physical):
     final correction. The caller still checks the original physical loss.
     """
     active = (torch.isfinite(physical) & (physical >= 0.)
-              & (physical < _CORNER_MEAN_REPAIR_BAND))
+              & (physical < _STAGE_TINY_COST_BAND))
     m, e = torch.frexp(torch.where(active, mantissa, 0.))
     wm, we = math.frexp(float(np.float32(weight)))
     return _restore_fp32_units(
@@ -1331,9 +1154,7 @@ def _reduce_matched_plate(terms: PlateCostTerms, weight: float,
         raise NotImplementedError("stage corner forward AD requires selected geometry")
     if weighted_h_tangent is not None and (tangent is None or thickness_parameters is None):
         raise NotImplementedError("stage thickness forward AD requires thickness parameters")
-    primal_terms = PlateCostTerms(
-        corner, weighted_h, distance,
-        _recovered_total=getattr(terms, "_recovered_total", None))
+    primal_terms = PlateCostTerms(corner, weighted_h, distance)
     result = _reduce_matched_plate_primal(
         primal_terms, weight, stage_units, thickness_parameters=thickness_parameters,
         collect_total_units=collect_total_units)
@@ -1418,7 +1239,7 @@ def _weighted_matched_plate_reduction(terms: PlateCostTerms, weight: float,
 
     with torch.no_grad():
         active = (torch.isfinite(values).all() & (values >= 0.).all()
-                  & torch.isfinite(metric) & (metric < _CORNER_MEAN_REPAIR_BAND))
+                  & torch.isfinite(metric) & (metric < _STAGE_TINY_COST_BAND))
         corner = stage_units.corner
         thickness = stage_units.thickness
         chosen_c = corner.valid & active
@@ -2303,7 +2124,7 @@ def _combine_sample_loss(plate: _LossReduction, eos: _LossReduction) -> torch.Te
         work = (torch.autograd.forward_ad.unpack_dual(plate.tiny_units).primal
                 + torch.autograd.forward_ad.unpack_dual(eos.tiny_units).primal)
         active = (torch.isfinite(live) & (live >= 0.)
-                  & (live < _CORNER_MEAN_REPAIR_BAND)
+                  & (live < _STAGE_TINY_COST_BAND)
                   & torch.isfinite(work) & (work >= 0.))
         safe = torch.where(active, work, 0.)
         exponent = torch.full_like(safe, _STAGE_PLATE_UNIT_EXPONENT,

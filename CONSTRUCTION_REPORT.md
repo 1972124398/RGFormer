@@ -2,6 +2,25 @@
 
 本文件只保留当前基线及最近有效 EC 的摘要。EC-347 及此前的完整施工报告、历史检查输出和旧版记录均由 Git 历史追溯，不再持续累积到活动文档。
 
+## R18 / EC-368 · D4 八种角点排列
+
+**生产变化：**
+
+- `losses.py` 的 `_d4_corner_result` 在 no_grad 下从原生径向 SmoothL1 形成一次 `[... ,4,4]` 代价表，按八种 D4 列索引读取 `[... ,8,4]` 四项，直接用 FP32 四项均值和 `min(dim=-1)` 选择排列。均值采用对角（相对角）两两相加后乘 1/4 的普通公式，保留循环/反向重编号的相同加法分组，不需要动态缩放、极小值候选筛选、联合厚度排序或特殊 min 梯度。
+- `_gather_d4_corners` 按选中排列直接沿参考角点轴 gather 四个原始 live 向量；有反向需求时复用同一个径向核和四项均值重算，无需求时直接返回 detached 最小值。保留相对角点差加中心差、八种 D4、并列任选、原始几何梯度及全局一次 Hungarian、二维 pair_chunk 和 EC-350 host 矩阵资源路径。未创建逐排列八份距离张量或未匹配径向反向图。
+- 删除 `_repair_tiny_d4_means`、`_select_d4_mean`、`_JointThicknessInputs`、`_D4CostSelection`、D4 tiny unit 及 D4 的 `_RecoveredForwardValue` 透传。`PlateCostTerms.total` 的实际普通 primal 为 `corner + weighted_thickness`；移除失去唯一生产来源的 `_recovered_total` 以及对应 stage/厚度 detach 转接。保留公共三字段 tuple 及已有普通反向；旧显式 joint forward-AD metadata 仍供后续 R21/R24 迁移。
+- 厚度代价、独立 stage tiny 工作单位、角点差值/乘积修复和显式旧方向仍有实际消费者，依 R19–R24 继续移除，不提前改变阶段或 EOS 数学。正式模型参数、配置、数据、CLI 与导出 schema 不变。普通 FP32 舍入允许变化，不再承诺 D4 次正规数或角点与厚度联合的逐位恢复。
+
+**实际验证：** 26 项直接相关及过渡 CPU 功能测试通过（0 失败、0 跳过，unittest 8.957 s）。覆盖八种等价排列和并列、非对称矩形/参考乱序、独立直接公式及梯度、非连续/空 prefix 的 selected gather、公共三项和、普通/大矩阵 host Hungarian、受控 N+1 以及真实 FP32/BF16 checkpoint、实际阶段 beta/系数与训练梯度。探索性运行中发现并修正一处旧 `_recovered_total` 调用遗留；旧 D4 次正规数/联合舍入专项替换为直接普通功能用例，仍活跃的阶段/厚度/方向测试仅调整已退役的 D4 primal 前提，复测通过。未运行完整历史套件。
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0。使用现有 `python diagnose.py train --config configs/smoke.yaml --device cpu --ema-device cpu --updates 1 --skip-generation` 在独立临时目录实际完成 EC-368 CPU smoke，`status=completed`，版本 4.1.368、参数量 995171、h0=0.02；抽取 `sample_004`（64 有效点、1 板）、`sample_005`（3 有效点、2 板），5 次 decode、2 次 backward、1 次 AdamW step 和 Weight EMA update。总 loss `0.4004482925`，Plate `0.2877392992`，EOS `1.1270900369`，grad_norm `0.2804075480`，按记录精度与 EC-367 一致。CPU update interval 1.281 s（2 threads，不作性能比较）。生成跳过，诊断临时产物未打包。
+
+**边界：** 目标 Windows/CUDA BF16、正式容量、真实数据学习、自主 EOS、既有部署/日志及 R11 剩余事项继续待统一验收；本环境 CUDA 不可用，`plyfile` / `tensorboard` 缺失。目标训练/容量中合并确认实际 FP32 D4 的八种正常表示、并列、同一 detached/live 公式、全局匹配及原参数和跨步梯度；不增加位级或工程审计轮。未运行完整历史测试；当前无已知本轮普通训练核心阻塞。
+
+**下一轮：** R19 / EC-369 / v4.1.369，厚度代价原生化及必要调用闭包。
+
+---
+
 ## R17 / EC-367 · 径向 SmoothL1 与损失迁移入口
 
 **生产变化：**
@@ -307,4 +326,4 @@ python diagnose.py train --config "configs/smoke.yaml" --device cpu --ema-device
 
 ## 当前施工判断
 
-EC-367 是当前代码基线（R17 代码与 CPU smoke 完成），EC-350 是本计划的历史功能基线。R11 剩余运行事项仍按累计待验处理。项目已有主要网络、训练、评价、生成和部署模块，但真实学习、目标 GPU、正式容量和真实数据训练尚未完成验收。后续按 v4.1 计划推进代码精简与训练实用化，不以继续扩张专项验证作为目标。
+EC-368 是当前代码基线（R18 代码与 CPU smoke 完成），EC-350 是本计划的历史功能基线。R11 剩余运行事项仍按累计待验处理。项目已有主要网络、训练、评价、生成和部署模块，但真实学习、目标 GPU、正式容量和真实数据训练尚未完成验收。后续按 v4.1 计划推进代码精简与训练实用化，不以继续扩张专项验证作为目标。

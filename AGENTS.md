@@ -2,15 +2,15 @@
 
 ## 当前基线
 
-- 工程版本：`4.1.367`
-- 当前生产基线：`EC-367`（历史功能基线 EC-350）
+- 工程版本：`4.1.368`
+- 当前生产基线：`EC-368`（历史功能基线 EC-350）
 - 历史功能基线 Git commit：`05d1fa1b726ef958742b2fe87722c4c689797bdc`
-- 本轮输入包 Git HEAD：`530a20e5793632245b5be8c972c926569d8c42cf` (EC-366).
-- 最近完成：`R17 / EC-367 / v4.1.367`
-- 下一轮：`R18 / EC-368 / v4.1.368`
+- 本轮输入包 Git HEAD：`1d876cd27a6d26df18264c3a087f5ee48860b5a7` (EC-367).
+- 最近完成：`R18 / EC-368 / v4.1.368`
+- 下一轮：`R19 / EC-369 / v4.1.369`
 - 唯一执行计划：`RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md`
 
-R01–R17 / EC-351–367 are complete at the code/task scope. R17 migrates the actual detached matching and selected live corner radial SmoothL1 to native FP32 norm and masked ordinary arithmetic, removes the extended-range/tiny radial and stage-corner reverse-mode recovery, and preserves global Hungarian and selected live recomputation. Twenty focused CPU functional tests and eight retained transitional tests passed; one actual EC-367 smoke AdamW/Weight EMA update completed. CUDA, production capacity and real learning remain for unified validation. Continue with R18 (D4 eight permutations: simplify the remaining detached tiny/joint selection, direct four-by-four costs and selected live mean; retain relative offsets plus center difference). R19–R24 retain the other scheduled thickness, assignment, matched and stage/EOS cleanup tasks. See PROJECT_STATUS.md, CONSTRUCTION_REPORT.md and DEFERRED_VALIDATION.md.
+R01–R18 / EC-351–368 are complete at the code/task scope. R18 replaces detached D4 tiny/joint selection with one native FP32 four-by-four radial table, eight direct means and min, and gathers the selected live four vectors for recomputation. Ordinary pair total is corner plus weighted thickness. Twenty-six focused CPU functional/transitional tests and one actual EC-368 smoke AdamW/Weight EMA update completed. CUDA, production capacity and real learning remain for unified validation. Continue with R19 (native thickness cost, actual h0, stage beta, signed errors, weight zero and original MAE). R20–R24 retain the assignment, matched and stage/EOS cleanup tasks. See PROJECT_STATUS.md, CONSTRUCTION_REPORT.md and DEFERRED_VALIDATION.md.
 
 ## 必读顺序
 
@@ -73,7 +73,7 @@ R01 / EC-351 is the planned baseline task and is now complete; the command below
 python diagnose.py train --config "configs/smoke.yaml" --device cpu --ema-device cpu --updates 1 --skip-generation --output "runs/diag_r01"
 ```
 
-The actual sample identities, configuration, update, loss, grad_norm and environment are recorded below. Generation was intentionally skipped; proceed with R18–R80 according to the plan.
+The actual sample identities, configuration, update, loss, grad_norm and environment are recorded below. Generation was intentionally skipped; proceed with R19–R80 according to the plan.
 
 ### Actual R01 result
 
