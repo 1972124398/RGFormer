@@ -4,16 +4,29 @@
 
 | 项目 | 状态 |
 |---|---|
-| 工程版本 | `4.1.365` |
-| 当前生产基线 | `EC-365` |
-| 本轮输入 Git commit | `b28cf4e90f022f32b4b0b62ae7c2d30d25a11e1f` |
-| 最近完成 | `R15 / EC-365 / v4.1.365`（代码与 CPU smoke 完成） |
-| 下一轮计划 | `R16 / EC-366 / v4.1.366` |
+| 工程版本 | `4.1.366` |
+| 当前生产基线 | `EC-366` |
+| 本轮输入 Git commit | `e0a55467d8668b5acdedafc7c606d3365007cc1f` |
+| 最近完成 | `R16 / EC-366 / v4.1.366`（代码与 CPU smoke 完成） |
+| 下一轮计划 | `R17 / EC-367 / v4.1.367` |
 | 唯一施工计划 | `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md` |
 | 正式技术规范 | `RGFormer_DESIGN_v4.1.1.md` |
 | 正式数据规范 | `RGFormer_DATA_SPEC_v1.1.1.md` |
 
-R01 曾建立真实 CPU smoke optimizer-update 基线；R15 代码任务已完成，30 项直接相关 CPU 功能测试和一次实际 smoke update 通过。版本递增仅标识计划内施工完成，不代表模型已经从真实工业数据学会或收敛。
+R01 曾建立真实 CPU smoke optimizer-update 基线；R16 代码任务已完成，50 项直接相关 CPU 功能测试和一次实际 smoke update 通过。版本递增仅标识计划内施工完成，不代表模型已经从真实工业数据学会或收敛。
+
+## R16 实际施工结果
+
+- `geometry.py` 将 Plate 的四字段顺序统一用于 `tensors`、mapping、设备迁移、stack/take、Decoder 历史与预测打包。`validate_shapes(count=..., device=...)` 是唯一 Plate 元数据检查：保持 `[N,3] / [N,3,3] / [N,2] / [N,1]`、FP32、同设备，可检查消费方的 N 与设备；空 N 合法。构造与内部张量运算不扫描值，不改变合法非连续张量或原始梯度。
+- 训练和生成共用 `prediction_geometry_fields`、`validate_eos_logit`；raw 必须为 FP32 `[N,12]` 且与 Plate 同设备，单样本 EOS 接受 FP32 `[1]` 或标量，不再由 `.float()`、flatten 或 cat 掩盖错误元数据。训练显式使用输入设备，按原 256-step 有界 scratch 合并 N 个 ADD 的 raw12/参数化15 和 N+1 个 logits，最后一次 host finite 判定；只检查实际 ADD，无终端几何访问，也无每字段单独同步。有限真实零、退化回退和 helper 的零 ADD 不误判。
+- `generation.py` 每步先校验并读取 EOS，仍保留原取消/超时优先及正常 EOS 规则；仅 ADD 复用 `pack_prediction_geometry` 和统一 packed finite predicate，保留完整 FP32 raw+参数的单次 host transfer，成功后才独立快照并将原始 Plate 传回历史。非有限值为 numerical_error，非法元数据为显式失败；拒绝候选不进入历史，已接受结果保留。终端即使没有可读 geometry 也不影响有限 EOS。
+- `losses.py` 公开矩阵、配对代价、全局匹配入口校验 Plate 和 cost 标量；训练入口及序列 guard 已校验实际张量，内部矩阵/匹配/配对重算不重复检查。原完整一次 Hungarian、大小矩阵的有界资源路径、匹配代价非有限拒绝、活几何配对重算及总 loss/梯度的必要异常保护不变。EOS 向量从原 live logits 直接 stack；未改变 Plate/EOS 数学、参数、配置、CLI、正式数据或输出 schema。损失内部仍使用的宽值/half-unit/专用方向算法分支（含其资格筛选）留 R17–R24，不误删其实际依赖。
+
+50 项直接相关 CPU 功能测试通过，0 失败、0 跳过（11.722 s unittest 执行时间）：基础几何与元数据/空轴/跨包 finite guard、受控及真实模型生成、实际 N+1 监督与坏预测拒绝、host Hungarian 非有限保护、普通 FP32/BF16 checkpoint 训练与跨步梯度均通过。新增直接功能覆盖错误 raw/Plate/EOS 的 shape/dtype/device、合法退化与零值、训练及生成终端没有 geometry 的情形。完整历史测试未运行，不把历史专项位级比较扩成额外施工轮。
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0，CUDA 不可用。同步版本后在独立临时目录用 `python diagnose.py train --config configs/smoke.yaml --device cpu --ema-device cpu --updates 1 --skip-generation` 实际完成 EC-366 的 CPU smoke：`status=completed`，参数量 995171，h0=0.02，sample_004（64 有效点、1 板）、sample_005（3 有效点、2 板）；5 次 decode、2 次 backward、1 次 AdamW step 及 Weight EMA 更新。loss `0.4004482925`，Plate `0.2877392918`，EOS `1.1270900369`，grad_norm `0.2804075480`，与 EC-365 的记录一致。生成在此诊断中跳过，受控 EOS 联调另由相关测试覆盖；不证明自主 EOS 学习或收敛。诊断产物未打包。
+
+目标 Windows/CUDA BF16 与正式容量、真实工业数据学习、自主 EOS、部署和日志仍待统一验收；当前无 CUDA，缺少 `plyfile` 与 `tensorboard`。本轮不增加独立的工程审计或历史位级专项；训练与生成的必要异常处理随目标实机统一确认。R11 未覆盖的专项仍保留其准确待验记录。
 
 ## R15 实际施工结果
 
@@ -152,6 +165,7 @@ R01 曾建立真实 CPU smoke optimizer-update 基线；R15 代码任务已完�
 
 | 版本 / EC | 实际结果 | 尚未证明的内容 |
 |---|---|---|
+| v4.1.366 / EC-366 | Plate/预测元数据与有限值 guard 集中；50 项相关 CPU 测试及一次实际 AdamW/EMA update 完成 | 目标 CUDA/BF16、正式容量、真实学习、自主 EOS；旧损失辅助按 R17–R24 迁移 |
 | v4.1.365 / EC-365 | 普通 FP32 中面/完整厚度实体角点、D4 历史几何与 live 梯度；30 项相关 CPU 测试通过、实际 AdamW/EMA update 完成 | 目标 CUDA/BF16、正式容量、真实学习、自主 EOS；完整历史测试未运行，损失旧辅助按 R17–R24 迁移 |
 | v4.1.364 / EC-364 | L/W/h 原生 FP32 合并参数化与稳定尺寸初始化；10 项相关 CPU 测试通过、实际 AdamW/EMA update 完成 | 目标 CUDA/BF16、正式容量、真实学习、自主 EOS；完整历史测试未运行 |
 | v4.1.363 / EC-363 | DESIGN 6D 旋转原生 FP32 单位化/回退/正交化；27 项相关 CPU 测试通过、实际 AdamW/EMA update 完成 | 目标 CUDA/BF16、正式容量、真实学习、自主 EOS；完整历史测试未运行 |
@@ -175,7 +189,7 @@ R01 曾建立真实 CPU smoke optimizer-update 基线；R15 代码任务已完�
 
 ## 环境与真实训练状态
 
-R01–R10、R12–R15 的实际 CPU 施工环境为 Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，不具备目标 CUDA 验证条件。R11 当轮环境缺少 PyTorch，未执行其全部指定距离验证；R12–R15 已在有 PyTorch 的环境完成各自相关测试和实际 CPU smoke，R11 剩余待验按 `DEFERRED_VALIDATION.md` 合并处理。
+R01–R10、R12–R16 的实际 CPU 施工环境为 Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，不具备目标 CUDA 验证条件。R11 当轮环境缺少 PyTorch，未执行其全部指定距离验证；R12–R16 已在有 PyTorch 的环境完成各自相关测试和实际 CPU smoke，R11 剩余待验按 `DEFERRED_VALIDATION.md` 合并处理。
 
 目标环境为 Windows 11 / Python 3.11 / PyTorch 2.10.0 官方 cu128 / RTX 50 系列单卡，尚需在实际设备确认安装、CUDA、BF16 和运行兼容性。
 
@@ -196,8 +210,8 @@ R01–R10、R12–R15 的实际 CPU 施工环境为 Linux / Python 3.13.5 / PyTo
 - 已将活动状态、近期报告和待验事项压缩为当前有效信息。
 - 旧审计清单、重复施工检查报告、旧方案及样例校验脚本退出活动目录；Git 历史仍可追溯。
 - 尚有关联的历史测试源码继续保留至后续迁移轮；R08 与 R09 分别将已退役的池化、消息归约极端精确舍入/高阶 AD 专项替换为普通公式与真实调用方测试。
-- `VERSION` 与 `rgformer.__version__` 已同步更新为 `4.1.365`；本轮真实诊断已报告该版本。
+- `VERSION` 与 `rgformer.__version__` 已同步更新为 `4.1.366`；本轮真实诊断已报告该版本。
 
-## 下一步：R16 / EC-366
+## 下一步：R17 / EC-367
 
-按 v4.1 计划集中 `Plate` 结构和必要 shape/dtype/device 边界检查，训练合并检查全部 N+1 EOS 与实际 N 个 ADD raw/参数化几何、终端不检查未使用几何；生成每步检查 EOS，仅 ADD 检查候选。保留真实异常可见性与合法退化/零/空语义，复用共用小容量训练诊断；不新增工程审计框架。不提前迁移 R17–R24 损失后端。
+按 v4.1 计划迁移径向 SmoothL1 与损失入口。从实际 `_pair_terms` 调用追到 `_rho` / `_RadialSmoothL1` / `_quadratic_vjp`，优先替换可独立迁移的普通 FP32 非负径向距离损失，保留零点、beta 阈值、阶段实际参数和普通一阶梯度；如旧 stage-unit 与自定义反向耦合，则迁移最小完整生产调用闭包。不要只添加未使用的 helper，不提前改动 R18 以后的独立任务。

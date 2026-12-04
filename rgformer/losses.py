@@ -23,7 +23,7 @@ from .measurement import phase
 from .numeric_contract import require_fp32_scalar
 from .geometry import (D4_PERMUTATIONS, MIDPLANE_CORNER_SIGNS, Plate, midplane_corners,
                        require_finite_predictions, stack_plates, take_plates,
-                       spatial_norm_half_units, _scaled_norm_parts, _norm_vjp)
+                       validate_eos_logit, spatial_norm_half_units, _scaled_norm_parts, _norm_vjp)
 
 
 # Internal scratch-space budget (plate pairs, not a plate-count limit).
@@ -138,15 +138,10 @@ def _cost_parameters(beta: float, h0: float, thickness_weight: float):
 
 def _validate_pair(pred: Plate, target: Plate, *, matched: bool = False):
     pred.validate_shapes()
-    target.validate_shapes()
-    n, m = pred.center.shape[0], target.center.shape[0]
-    if n == 0 or m == 0:
+    target.validate_shapes(device=pred.center.device,
+                           count=pred.center.shape[0] if matched else None)
+    if pred.center.shape[0] == 0 or target.center.shape[0] == 0:
         raise ValueError("plate supervision requires nonempty predictions and targets")
-    if pred.center.device != target.center.device:
-        raise ValueError("predicted and target plates must be on the same device")
-    if matched and n != m:
-        raise ValueError("one-to-one plate supervision requires equal plate counts")
-    return n, m
 
 
 def _d4_indices(device: torch.device):
@@ -1390,6 +1385,8 @@ def plate_cost_matrix(pred: Plate, target: Plate, beta: float, h0: float,
                       thickness_weight: float, *,
                       pair_chunk: int = DEFAULT_PAIR_CHUNK) -> torch.Tensor:
     """Detached FP32 [N,M] costs on the input device."""
+    _validate_pair(pred, target)
+    beta, h0, thickness_weight = _cost_parameters(beta, h0, thickness_weight)
     return _plate_cost_matrix(pred, target, beta, h0, thickness_weight,
                               pair_chunk=pair_chunk, host_assignment=False)
 
@@ -1403,17 +1400,17 @@ def _plate_cost_matrix(pred: Plate, target: Plate, beta: float, h0: float,
     assignment path instead owns one C-contiguous float64 matrix for
     SciPy: each already-computed FP32 tile is transferred and widened
     exactly, never recomputed in float64. Corner geometry is constructed
-    once per set in both paths.
+    once per set in both paths. Plates and cost scalars have already been
+    validated at the public matching or sample-training boundary.
     """
-    n, m = _validate_pair(pred, target)
-    beta, h0, thickness_weight = _cost_parameters(beta, h0, thickness_weight)
+    n, m = pred.center.shape[0], target.center.shape[0]
     if type(pair_chunk) is not int or pair_chunk < 1:
         raise ValueError("pair_chunk must be a positive integer")
     # The Hungarian matrix is genuinely detached in both AD modes.
     # no_grad alone leaves forward directions active, which can pollute
     # discrete D4 selection and perform needless directional work per tile.
-    pred = Plate(*(x.detach() for x in pred.as_dict().values()))
-    target = Plate(*(x.detach() for x in target.as_dict().values()))
+    pred = Plate(*(x.detach() for x in pred.tensors()))
+    target = Plate(*(x.detach() for x in target.tensors()))
     with fp32(pred.center):
         a = midplane_corners(pred, relative=True)
         b = midplane_corners(target, relative=True)
@@ -1461,9 +1458,7 @@ def _require_finite_assignment_costs(costs: np.ndarray) -> None:
 def _matched_plate_terms(pred: Plate, target: Plate, beta: float, h0: float,
                          thickness_weight: float, *, collect_stage_units=False,
                          collect_stage_vjp=False):
-    """Elementwise paired costs, optionally with private stage working units."""
-    _validate_pair(pred, target, matched=True)
-    beta, h0, thickness_weight = _cost_parameters(beta, h0, thickness_weight)
+    """Elementwise costs for already validated pairs and cost scalars."""
     with fp32(pred.center):
         corner_indices, permutations = _d4_indices(pred.center.device)
         a = midplane_corners(pred, relative=True)
@@ -1482,6 +1477,8 @@ def _matched_plate_terms(pred: Plate, target: Plate, beta: float, h0: float,
 def matched_plate_terms(pred: Plate, target: Plate, beta: float, h0: float,
                         thickness_weight: float) -> PlateCostTerms:
     """Elementwise paired FP32 costs [N], retaining original gradients."""
+    _validate_pair(pred, target, matched=True)
+    beta, h0, thickness_weight = _cost_parameters(beta, h0, thickness_weight)
     return _matched_plate_terms(pred, target, beta, h0, thickness_weight)[0]
 
 
@@ -1499,8 +1496,9 @@ def _match_plate_set(pred: Plate, target: Plate, beta: float, h0: float,
     Only detached FP32 cost values cross to CPU. Large assignments fill
     the solver's host matrix tile by tile instead of retaining a full
     device matrix. The matched gather reads the original live FP32 plates.
+    Called with equal, nonempty plate sets and validated cost scalars.
     """
-    n, _ = _validate_pair(pred, target, matched=True)
+    n = pred.center.shape[0]
     if collect_total_units and corner_stage_weight is None:
         raise ValueError("total loss workspace requires the stage Plate weight")
     total_candidate = False
@@ -1513,13 +1511,12 @@ def _match_plate_set(pred: Plate, target: Plate, beta: float, h0: float,
     host_assignment = n * n >= _HOST_ASSIGNMENT_MIN_PAIRS
     with torch.no_grad():
         with phase("match.cost_matrix"):
+            cost = _plate_cost_matrix(
+                pred, target, beta, h0, thickness_weight,
+                pair_chunk=pair_chunk, host_assignment=host_assignment)
             if host_assignment:
-                cost_cpu = _plate_cost_matrix(
-                    pred, target, beta, h0, thickness_weight,
-                    pair_chunk=pair_chunk, host_assignment=True)
-            else:
-                cost = plate_cost_matrix(pred, target, beta, h0, thickness_weight,
-                                         pair_chunk=pair_chunk)
+                cost_cpu = cost
+                del cost
         if not host_assignment:
             with phase("match.to_cpu", device_time=False):
                 cost_cpu = cost.cpu().numpy()
@@ -1566,14 +1563,16 @@ def match_plate_set(pred: Plate, target: Plate, beta: float, h0: float,
                     thickness_weight: float, *,
                     pair_chunk: int = DEFAULT_PAIR_CHUNK) -> PlateMatch:
     """One global Hungarian assignment and live FP32 matched recompute."""
+    _validate_pair(pred, target, matched=True)
+    beta, h0, thickness_weight = _cost_parameters(beta, h0, thickness_weight)
     return _match_plate_set(pred, target, beta, h0, thickness_weight,
                             pair_chunk=pair_chunk)[0]
 
 
 def _eos_vector(eos_logits: Sequence[torch.Tensor]) -> torch.Tensor:
-    if len(eos_logits) < 2 or any(x.numel() != 1 for x in eos_logits):
-        raise ValueError("expected N+1 single-sample EOS logits with N >= 1")
-    return torch.stack([x.float().reshape(()) for x in eos_logits])
+    # The sequence guard or standalone EOS boundary already checked metadata.
+    # Stack the original tensors so EOS supervision remains differentiable.
+    return torch.stack([x.reshape(()) for x in eos_logits])
 
 
 
@@ -2960,6 +2959,10 @@ def balanced_eos_bce(eos_logits: Sequence[torch.Tensor]) -> torch.Tensor:
     """Equal weight for the ADD group and the single terminal EOS."""
     if len(eos_logits) < 2:
         raise ValueError("balanced EOS requires at least one ADD and one EOS")
+    if not isinstance(eos_logits[0], torch.Tensor):
+        raise ValueError("expected FP32 EOS logits")
+    for logit in eos_logits:
+        validate_eos_logit(logit, eos_logits[0].device)
     with fp32(eos_logits[0]):
         return _balanced_eos(_eos_vector(eos_logits))
 
@@ -2978,14 +2981,13 @@ def sample_training_loss(model, points: torch.Tensor, point_mask: torch.Tensor,
     N determines only the loop length. Neither targets nor the EOS decision
     feed back into the model. The terminal candidate is not an ADD.
     """
-    target_plates.validate_shapes()
+    target_plates.validate_shapes(device=points.device)
     n = target_plates.center.shape[0]
     if n < 1:
         raise ValueError("training requires at least one reference plate")
     if (points.ndim != 3 or points.shape[0] != 1 or points.shape[-1] != 3
             or points.dtype != torch.float32 or point_mask.shape != points.shape[:2]
-            or point_mask.dtype != torch.bool or point_mask.device != points.device
-            or target_plates.center.device != points.device):
+            or point_mask.dtype != torch.bool or point_mask.device != points.device):
         raise ValueError("expected one FP32 [1,M,3] sample, bool mask and FP32 targets on one device")
     if amp not in ("fp32", "bf16"):
         raise ValueError("amp must be fp32 or bf16")
@@ -3016,7 +3018,7 @@ def sample_training_loss(model, points: torch.Tensor, point_mask: torch.Tensor,
     # Do not inspect terminal geometry: even a non-finite unused terminal
     # candidate is not an ADD. Every EOS logit is checked, including t=N.
     with phase("train.finite_sync", device_time=False):
-        require_finite_predictions(pred_raw, pred_plates, eos_logits)
+        require_finite_predictions(pred_raw, pred_plates, eos_logits, device=points.device)
     # Drop the outer references to the final cache and unused terminal head.
     # The autograd graph still owns everything needed by the actual losses.
     del memory, state, out, prev, pred_raw

@@ -132,6 +132,37 @@ class TestGeneration(unittest.TestCase):
                 self.assertTrue(result.recoverable)
                 self.assertEqual(result.plates[0].center[0, 0].item(), 0.)
 
+    def test_prediction_metadata_and_unused_terminal_geometry(self):
+        # The actual action boundary must not promote a malformed logit
+        # or read terminal geometry, even when that geometry is absent.
+        for invalid in (torch.tensor([1.], dtype=torch.float64),
+                        torch.ones(1, 1), torch.ones(2),
+                        torch.empty(1, device="meta")):
+            with self.subTest(dtype=invalid.dtype, shape=invalid.shape,
+                              device=invalid.device):
+                model = ScriptedDecoder(lambda i: (1., None))
+                step = model.decode_step
+                def bad_logit(*args, **kwargs):
+                    out, state = step(*args, **kwargs)
+                    return out._replace(eos_logits=invalid), state
+                with patch.object(model, "decode_step", side_effect=bad_logit):
+                    result = self.run_model(model)
+                self.assertFalse(result.normal_eos)
+                self.assertEqual((result.plate_count, result.error_type),
+                                 (0, "ValueError"))
+
+        model = ScriptedDecoder(lambda i: (-1., None) if i == 0 else (0., None))
+        step = model.decode_step
+        def unused_terminal(*args, **kwargs):
+            out, state = step(*args, **kwargs)
+            if state == 2:
+                out = out._replace(geometry_raw=None, plate=None)
+            return out, state
+        with patch.object(model, "decode_step", side_effect=unused_terminal):
+            result = self.run_model(model)
+        self.assertEqual((result.termination, result.plate_count, result.decode_steps),
+                         ("eos", 1, 2))
+
     def test_pre_cancel_and_timeout_before_encoding(self):
         event = Event()
         event.set()

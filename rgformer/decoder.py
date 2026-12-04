@@ -66,7 +66,7 @@ class HistoryEncoder(nn.Module):
         return self.history(pooled)
 
     def forward(self, plate: Plate, *, use_checkpoint=False):
-        fields = (plate.center, plate.rotation, plate.extent, plate.thickness)
+        fields = plate.tensors()
         # The previously accepted plate is still live geometry. Explicit
         # tensor inputs avoid hiding it inside a changing decode state or
         # requiring a reference plate to reconstruct the token.
@@ -484,9 +484,7 @@ class Decoder(nn.Module):
         if prev_plate is None:
             token = self.bos[None].expand(b, -1)
         else:
-            prev_plate.validate_shapes()
-            if prev_plate.center.shape[0] != b or prev_plate.center.device != centers.device:
-                raise ValueError("previous ADD plate must match the memory batch and device")
+            prev_plate.validate_shapes(count=b, device=device)
             token = self.history_encoder(prev_plate, use_checkpoint=use_checkpoint)
             with fp32(centers):
                 centers = torch.cat((centers, prev_plate.center[:, None, :]), dim=1)

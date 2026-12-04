@@ -17,7 +17,8 @@ import torch
 
 from ._precision import sample_autocast
 from .data import derive_seed, spatial_sample
-from .geometry import Plate
+from .geometry import (Plate, pack_prediction_geometry, validate_eos_logit,
+                       prediction_payload_is_finite as _geometry_payload_is_finite)
 from .measurement import phase
 from .runtime_errors import classify_execution_error as _classify_error, restore_actions
 
@@ -189,23 +190,10 @@ def _copy_add_geometry(raw: torch.Tensor, plate: Plate,
     dtype or device through implicit promotion. The resulting CPU tensor is
     private storage, including when the diagnostic model runs on CPU.
     """
-    plate.validate_shapes()
-    if plate.center.shape[0] != 1 or plate.center.device != device:
-        raise ValueError("an ADD candidate must contain one plate on the generation device")
-    if raw.shape != (1, 12) or raw.dtype != torch.float32 or raw.device != device:
-        raise ValueError("ADD raw geometry must be FP32 [1,12] on the generation device")
-    packed = torch.cat((raw.reshape(-1), plate.center.reshape(-1),
-                        plate.rotation.reshape(-1), plate.extent.reshape(-1),
-                        plate.thickness.reshape(-1)))
+    packed = pack_prediction_geometry(raw, plate, count=1, device=device)
     # cat owns fresh storage even on CPU. No dtype conversion, asynchronous
     # host read, per-field D2H copy, or separate GPU finite-check scalar.
     return packed.detach().to(device="cpu", non_blocking=False)
-
-
-def _geometry_payload_is_finite(payload: torch.Tensor) -> bool:
-    # Exactly the same raw and parameterized values as geometry_is_finite,
-    # checked once after the blocking transfer, not in the CUDA stream.
-    return bool(torch.isfinite(payload).all().item())
 
 
 def _accepted_snapshot(payload: torch.Tensor) -> Plate:
@@ -264,7 +252,8 @@ def generate(model, points: torch.Tensor, point_mask: torch.Tensor, *,
                         out, state = model.decode_step(memory, state, prev_plate=prev)
                     # Scalar read synchronizes this step's CUDA computation.
                     with phase("infer.logit_sync", device_time=False):
-                        logit = out.eos_logits.float().item()
+                        validate_eos_logit(out.eos_logits, points.device)
+                        logit = out.eos_logits.item()
                     termination = guard.check()
                     if termination is not None:
                         break

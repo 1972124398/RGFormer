@@ -662,6 +662,38 @@ class TestPlateGeometry(unittest.TestCase):
             with self.assertRaises(ValueError):
                 require_finite_predictions(r, p, e)
 
+    def test_prediction_boundary_shapes_devices_and_empty_geometry(self):
+        # Degenerate rotation input, zero center/logits and empty geometry
+        # are ordinary legal cases, not a numerical error.
+        raw = torch.zeros(1, 12, requires_grad=True)
+        plate = parameterize_plate(raw, 1e-6)
+        plate.validate_shapes(count=1, device=raw.device)
+        self.assertTrue(geometry_is_finite(raw, plate))
+        empty_raw = raw[:0]
+        empty = parameterize_plate(empty_raw, 1e-6)
+        empty.validate_shapes(count=0, device=raw.device)
+        self.assertTrue(geometry_is_finite(empty_raw, empty))
+        require_finite_predictions([], [], [torch.tensor(0.)], device=raw.device)
+
+        # Reject before a cast, flatten or cat can hide bad metadata.
+        with self.assertRaises(ValueError):
+            plate.validate_shapes(count=2)
+        with self.assertRaises(ValueError):
+            plate.validate_shapes(device=torch.device("meta"))
+        with self.assertRaises(ValueError):
+            geometry_is_finite(raw.double(), plate)
+        with self.assertRaises(ValueError):
+            geometry_is_finite(raw, empty)
+        with self.assertRaises(ValueError):
+            require_finite_predictions([raw], [plate],
+                [torch.zeros(1), torch.zeros(1, 1)], device=raw.device)
+        with self.assertRaises(ValueError):
+            require_finite_predictions([raw], [plate],
+                [torch.zeros(1), torch.zeros(1)], device=torch.device("meta"))
+        with self.assertRaises(ValueError):
+            require_finite_predictions([raw], [plate],
+                [torch.zeros(1), torch.empty(1, device="meta")], device=raw.device)
+
     def test_fp32_inside_cpu_autocast(self):
         x=torch.tensor([[0.,0,0,1,0,0,0,1,0,0,0,0]],requires_grad=True)
         with torch.autocast("cpu",dtype=torch.bfloat16):

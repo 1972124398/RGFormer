@@ -3882,6 +3882,43 @@ class TestTrainingSequence(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"effective loss.plate.*FP32"):
             sample_training_loss(ScriptedModel(),x,mask,target,amp="fp32",h0=H0,effective_loss=huge)
 
+    def test_prediction_metadata_and_unused_terminal_geometry(self):
+        x, mask, target = self.inputs()
+        for field in ("geometry_raw", "plate", "eos_logits"):
+            with self.subTest(field=field):
+                model = ScriptedModel()
+                step = model.decode_step
+                def bad_metadata(*args, **kwargs):
+                    out, state = step(*args, **kwargs)
+                    if state == 1:
+                        if field == "geometry_raw":
+                            out = out._replace(geometry_raw=out.geometry_raw.double())
+                        elif field == "plate":
+                            p = out.plate
+                            out = out._replace(plate=Plate(p.center, p.rotation,
+                                                          p.extent[:, :1], p.thickness))
+                        else:
+                            out = out._replace(eos_logits=out.eos_logits.double())
+                    return out, state
+                with patch.object(model, "decode_step", side_effect=bad_metadata):
+                    with self.assertRaises(ValueError):
+                        sample_training_loss(model, x, mask, target, amp="fp32",
+                                             h0=H0, effective_loss=LOSS)
+
+        model = ScriptedModel()
+        step = model.decode_step
+        def unused_terminal(*args, **kwargs):
+            out, state = step(*args, **kwargs)
+            if state == 3:
+                out = out._replace(geometry_raw=None, plate=None)
+            return out, state
+        with patch.object(model, "decode_step", side_effect=unused_terminal):
+            result = sample_training_loss(model, x, mask, target, amp="fp32",
+                                          h0=H0, effective_loss=LOSS)
+        result.loss.backward()
+        self.assertTrue(torch.isfinite(model.raw.grad).all())
+        self.assertEqual(model.raw.grad[-1].abs().sum().item(), 0.)
+
     def test_backward_adapter_unscaled_sample_and_identity(self):
         x,mask,target = self.inputs()
         sample = dict(points=x[0],point_mask=mask[0],target_plates=target.as_dict(),
@@ -5414,7 +5451,7 @@ class TestRealSampleSupervision(unittest.TestCase):
         # not a substitute loss or model. Force multiple new guard packs.
         from rgformer import geometry
 
-        def reference_guard(raw, plates, eos_logits):
+        def reference_guard(raw, plates, eos_logits, *, device=None):
             with torch.no_grad():
                 checks = [torch.isfinite(v).all() for v in eos_logits]
                 for r, p in zip(raw, plates):

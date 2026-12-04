@@ -2,6 +2,25 @@
 
 本文件只保留当前基线及最近有效 EC 的摘要。EC-347 及此前的完整施工报告、历史检查输出和旧版记录均由 Git 历史追溯，不再持续累积到活动文档。
 
+## R16 / EC-366 · 几何结构与有限值检查集中
+
+**生产变化：**
+
+- `geometry.py` 将 Plate 的四字段顺序统一用于 `tensors`、mapping、设备迁移、stack/take、Decoder 历史与预测打包。`validate_shapes(count=..., device=...)` 是唯一 Plate 元数据检查：保持 `[N,3] / [N,3,3] / [N,2] / [N,1]`、FP32、同设备，可检查消费方的 N 与设备；空 N 合法。构造与内部张量运算不扫描值，不改变合法非连续张量或原始梯度。
+- 训练和生成共用 `prediction_geometry_fields`、`validate_eos_logit`；raw 必须为 FP32 `[N,12]` 且与 Plate 同设备，单样本 EOS 接受 FP32 `[1]` 或标量，不再由 `.float()`、flatten 或 cat 掩盖错误元数据。训练显式使用输入设备，按原 256-step 有界 scratch 合并 N 个 ADD 的 raw12/参数化15 和 N+1 个 logits，最后一次 host finite 判定；只检查实际 ADD，无终端几何访问，也无每字段单独同步。有限真实零、退化回退和 helper 的零 ADD 不误判。
+- `generation.py` 每步先校验并读取 EOS，仍保留原取消/超时优先及正常 EOS 规则；仅 ADD 复用 `pack_prediction_geometry` 和统一 packed finite predicate，保留完整 FP32 raw+参数的单次 host transfer，成功后才独立快照并将原始 Plate 传回历史。非有限值为 numerical_error，非法元数据为显式失败；拒绝候选不进入历史，已接受结果保留。终端即使没有可读 geometry 也不影响有限 EOS。
+- `losses.py` 公开矩阵、配对代价、全局匹配入口校验 Plate 和 cost 标量；训练入口及序列 guard 已校验实际张量，内部矩阵/匹配/配对重算不重复检查。原完整一次 Hungarian、大小矩阵的有界资源路径、匹配代价非有限拒绝、活几何配对重算及总 loss/梯度的必要异常保护不变。EOS 向量从原 live logits 直接 stack；未改变 Plate/EOS 数学、参数、配置、CLI、正式数据或输出 schema。损失内部仍使用的宽值/half-unit/专用方向算法分支（含其资格筛选）留 R17–R24，不误删其实际依赖。
+
+**实际验证：** 50 项直接相关 CPU 功能测试通过，0 失败、0 跳过（11.722 s unittest 执行时间）：基础几何与元数据/空轴/跨包 finite guard、受控及真实模型生成、实际 N+1 监督与坏预测拒绝、host Hungarian 非有限保护、普通 FP32/BF16 checkpoint 训练与跨步梯度均通过。新增直接功能覆盖错误 raw/Plate/EOS 的 shape/dtype/device、合法退化与零值、训练及生成终端没有 geometry 的情形。完整历史测试未运行，不把历史专项位级比较扩成额外施工轮。
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0，CUDA 不可用。同步版本后在独立临时目录用 `python diagnose.py train --config configs/smoke.yaml --device cpu --ema-device cpu --updates 1 --skip-generation` 实际完成 EC-366 的 CPU smoke：`status=completed`，参数量 995171，h0=0.02，sample_004（64 有效点、1 板）、sample_005（3 有效点、2 板）；5 次 decode、2 次 backward、1 次 AdamW step 及 Weight EMA 更新。loss `0.4004482925`，Plate `0.2877392918`，EOS `1.1270900369`，grad_norm `0.2804075480`，与 EC-365 的记录一致。生成在此诊断中跳过，受控 EOS 联调另由相关测试覆盖；不证明自主 EOS 学习或收敛。诊断产物未打包。
+
+**边界：** 目标 Windows/CUDA BF16 与正式容量、真实工业数据学习、自主 EOS、部署和日志仍待统一验收；当前无 CUDA，缺少 `plyfile` 与 `tensorboard`。本轮不增加独立的工程审计或历史位级专项；训练与生成的必要异常处理随目标实机统一确认。R11 未覆盖的专项仍保留其准确待验记录。
+
+**下一轮：** R17 / EC-367 / v4.1.367，径向 SmoothL1 与损失迁移入口。
+
+---
+
 ## R15 / EC-365 · 中面角点、实体角点与历史不变特征
 
 **生产变化：**
@@ -269,4 +288,4 @@ python diagnose.py train --config "configs/smoke.yaml" --device cpu --ema-device
 
 ## 当前施工判断
 
-EC-365 是当前代码基线（R15 代码与 CPU smoke 完成），EC-350 是本计划的历史功能基线。R11 剩余运行事项仍按累计待验处理。项目已有主要网络、训练、评价、生成和部署模块，但真实学习、目标 GPU、正式容量和真实数据训练尚未完成验收。后续按 v4.1 计划推进代码精简与训练实用化，不以继续扩张专项验证作为目标。
+EC-366 是当前代码基线（R16 代码与 CPU smoke 完成），EC-350 是本计划的历史功能基线。R11 剩余运行事项仍按累计待验处理。项目已有主要网络、训练、评价、生成和部署模块，但真实学习、目标 GPU、正式容量和真实数据训练尚未完成验收。后续按 v4.1 计划推进代码精简与训练实用化，不以继续扩张专项验证作为目标。

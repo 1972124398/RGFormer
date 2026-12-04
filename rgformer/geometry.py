@@ -245,8 +245,19 @@ D4_PERMUTATIONS = tuple(
 )
 
 
+# Canonical field order is also the raw/parameterized prediction payload order.
+_PLATE_FIELDS = ("center", "rotation", "extent", "thickness")
+
+
 @dataclass(frozen=True)
 class Plate:
+    """Live FP32 geometry: [N,3], [N,3,3], [N,2], [N,1].
+
+    Construction and tensor transforms do not scan or synchronize values.
+    Validate metadata at a consumer boundary; an unused EOS candidate need
+    not be inspected. N=0 is a legal structure, independent of whether a
+    particular consumer requires a nonempty set.
+    """
     center: torch.Tensor
     rotation: torch.Tensor
     extent: torch.Tensor
@@ -254,25 +265,35 @@ class Plate:
 
     @classmethod
     def from_mapping(cls, value: Mapping[str, torch.Tensor]) -> Plate:
-        return cls(*(value[k] for k in ("center", "rotation", "extent", "thickness")))
+        return cls(*(value[k] for k in _PLATE_FIELDS))
+
+    def tensors(self) -> tuple[torch.Tensor, ...]:
+        return self.center, self.rotation, self.extent, self.thickness
 
     def as_dict(self) -> dict[str, torch.Tensor]:
-        return {k: getattr(self, k) for k in ("center", "rotation", "extent", "thickness")}
+        return dict(zip(_PLATE_FIELDS, self.tensors()))
 
     def to(self, device, *, non_blocking=False) -> Plate:
         return Plate(*(x.to(device=device, dtype=torch.float32, non_blocking=non_blocking)
-                       for x in self.as_dict().values()))
+                       for x in self.tensors()))
 
-    def validate_shapes(self) -> None:
+    def validate_shapes(self, *, count: int | None = None,
+                        device: torch.device | None = None) -> None:
+        """Metadata only: no casts, value checks, or device synchronization."""
+        fields = self.tensors()
+        if not all(isinstance(v, torch.Tensor) for v in fields):
+            raise ValueError("plate parameters must be tensors")
         if self.center.ndim != 2 or self.center.shape[-1] != 3:
             raise ValueError("plate center must have shape [N,3]")
         n = self.center.shape[0]
         if (self.rotation.shape != (n, 3, 3) or self.extent.shape != (n, 2)
                 or self.thickness.shape != (n, 1)):
             raise ValueError("invalid plate tensor shapes")
-        if any(v.device != self.center.device or v.dtype != torch.float32
-               for v in self.as_dict().values()):
-            raise ValueError("plate parameters must be FP32 on one device")
+        if count is not None and n != count:
+            raise ValueError(f"expected {count} plate(s), got {n}")
+        expected_device = self.center.device if device is None else device
+        if any(v.device != expected_device or v.dtype != torch.float32 for v in fields):
+            raise ValueError("plate parameters must be FP32 on the expected device")
 
 
 def _safe_unitize(x: torch.Tensor, fallback: torch.Tensor) -> torch.Tensor:
@@ -353,15 +374,15 @@ def parameterize_plate(raw: torch.Tensor, size_floor: float) -> Plate:
 
 
 def stack_plates(plates: Sequence[Plate]) -> Plate:
-    """Concatenate ADD results along plate dimension without detaching."""
+    """Concatenate validated ADD results without detaching."""
     if not plates:
         raise ValueError("stack_plates requires at least one plate")
-    return Plate(*(torch.cat([getattr(p, key) for p in plates], dim=0)
-                   for key in ("center", "rotation", "extent", "thickness")))
+    return Plate(*(torch.cat(fields, dim=0)
+                   for fields in zip(*(p.tensors() for p in plates))))
 
 
 def take_plates(plates: Plate, indices: torch.Tensor) -> Plate:
-    return Plate(*(value[indices] for value in plates.as_dict().values()))
+    return Plate(*(value[indices] for value in plates.tensors()))
 
 
 def local_to_world(plate: Plate, points: torch.Tensor) -> torch.Tensor:
@@ -935,61 +956,82 @@ def history_geometry(plate: Plate) -> tuple[torch.Tensor, torch.Tensor]:
         return fixed, _relative_midplane_corners(plate)
 
 
+def prediction_geometry_fields(raw: torch.Tensor, plate: Plate, *,
+                               count: int | None = None,
+                               device: torch.device | None = None) -> tuple[torch.Tensor, ...]:
+    """One metadata contract for an ADD's raw12 and four parameter tensors.
+
+    Return the original tensors, in transport order, without inspecting
+    values or changing dtype, layout, device or autograd connectivity.
+    """
+    if not isinstance(plate, Plate):
+        raise ValueError("expected a Plate for ADD geometry")
+    plate.validate_shapes(count=count, device=device)
+    if (not isinstance(raw, torch.Tensor)
+            or raw.shape != (plate.center.shape[0], 12)
+            or raw.dtype != torch.float32 or raw.device != plate.center.device):
+        raise ValueError("ADD raw geometry must be FP32 [N,12] on the plate device")
+    return (raw, *plate.tensors())
+
+
+def validate_eos_logit(logit: torch.Tensor, device: torch.device) -> None:
+    """A single-sample logit: [1] (or a scalar), FP32 on the sample device."""
+    if (not isinstance(logit, torch.Tensor) or logit.ndim > 1
+            or logit.numel() != 1 or logit.dtype != torch.float32
+            or logit.device != device):
+        raise ValueError("expected one FP32 EOS logit per step on the sample device")
+
+
 @torch.no_grad()
+def pack_prediction_geometry(raw: torch.Tensor, plate: Plate, *,
+                             count: int | None = None,
+                             device: torch.device | None = None) -> torch.Tensor:
+    """Detached FP32 transport buffer, with fresh storage even on CPU."""
+    fields = prediction_geometry_fields(raw, plate, count=count, device=device)
+    return torch.cat([x.reshape(-1) for x in fields])
+
+
+def prediction_payload_is_finite(payload: torch.Tensor) -> bool:
+    """One host decision for an already packed prediction."""
+    return bool(torch.isfinite(payload).all().item())
+
+
 def geometry_is_finite(raw: torch.Tensor, plate: Plate) -> bool:
-    checks = [torch.isfinite(raw).all()]
-    checks.extend(torch.isfinite(v).all() for v in plate.as_dict().values())
-    return bool(torch.stack(checks).all().item())
+    """Check raw and parameterized geometry with one host decision."""
+    return prediction_payload_is_finite(pack_prediction_geometry(raw, plate))
 
 
-# One guard block contains at most 256 decode steps, or 7168 FP32
-# values (raw12 + parameterized15 + logit1 per ADD). This is a scratch
-# bound, not a maximum number of supervised or generated plates.
+# Bounded scratch, not a plate-count limit. Each full block has at most
+# 256 * (raw12 + parameterized15 + logit1) FP32 values.
 _PREDICTION_CHECK_STEPS = 256
 
 
 @torch.no_grad()
 def require_finite_predictions(raw: Sequence[torch.Tensor], plates: Sequence[Plate],
-                               eos_logits: Sequence[torch.Tensor]) -> None:
-    """Check all ADD geometries and all N+1 logits with one host decision.
+                               eos_logits: Sequence[torch.Tensor], *,
+                               device: torch.device | None = None) -> None:
+    """All N ADD geometries and N+1 logits, one synchronized host decision.
 
-    Coalesce the many tiny device checks into bounded FP32 packs. No
-    arithmetic or dtype conversion precedes isfinite, no checked values
-    enter the loss through the detached pack, and terminal geometry is
-    absent. The caller still stacks the original differentiable plates.
+    Validate metadata before packing, so cat cannot hide invalid dtypes or
+    shapes. The original live tensors are untouched. No terminal geometry
+    is supplied; zero ADDs and a single EOS logit are also valid here.
     """
     n = len(plates)
     if len(raw) != n or len(eos_logits) != n + 1:
         raise ValueError("expected N ADD predictions and N+1 EOS logits")
-    device = eos_logits[0].device
+    if not isinstance(eos_logits[0], torch.Tensor):
+        raise ValueError("expected one FP32 EOS logit per step on the sample device")
+    device = eos_logits[0].device if device is None else device
     checks = []
-    with fp32(device):
-        for start in range(0, n + 1, _PREDICTION_CHECK_STEPS):
-            stop = min(start + _PREDICTION_CHECK_STEPS, n + 1)
-            values = []
-            for t in range(start, stop):
-                logit = eos_logits[t]
-                if (logit.numel() != 1 or logit.dtype != torch.float32
-                        or logit.device != device):
-                    raise ValueError("expected one FP32 EOS logit per step on one device")
-                values.append(logit.reshape(-1))
-                if t == n:
-                    continue
-                r, p = raw[t], plates[t]
-                # Validate metadata before cat can promote an invalid dtype
-                # or flatten away an invalid per-step tensor shape.
-                p.validate_shapes()
-                if (r.shape != (1, 12) or r.dtype != torch.float32
-                        or r.device != device or p.center.shape[0] != 1
-                        or p.center.device != device):
-                    raise ValueError("expected one FP32 ADD prediction per step on one device")
-                values.append(r.reshape(-1))
-                values.extend(v.reshape(-1) for v in p.as_dict().values())
-            checks.append(torch.isfinite(torch.cat(values)).all())
-            del values
-        # Keep only one scalar per block, and perform one blocking read
-        # for the whole sequence, just as before. All blocks are checked
-        # even if an earlier block contains an invalid value.
-        finite = torch.stack(checks).all()
-    if not bool(finite.item()):
+    for start in range(0, n + 1, _PREDICTION_CHECK_STEPS):
+        values = []
+        for t in range(start, min(start + _PREDICTION_CHECK_STEPS, n + 1)):
+            logit = eos_logits[t]
+            validate_eos_logit(logit, device)
+            values.append(logit.reshape(-1))
+            if t < n:
+                fields = prediction_geometry_fields(raw[t], plates[t], count=1, device=device)
+                values.extend(x.reshape(-1) for x in fields)
+        checks.append(torch.isfinite(torch.cat(values)).all())
+    if not bool(torch.stack(checks).all().item()):
         raise FloatingPointError("non-finite ADD geometry or EOS logit")
