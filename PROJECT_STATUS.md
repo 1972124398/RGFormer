@@ -4,11 +4,11 @@
 
 | 项目 | 状态 |
 |---|---|
-| 工程版本 | `4.1.398` |
-| 当前生产基线 | `EC-398` |
-| 本轮输入 Git commit | `0e8ce2a19a62be914e13617480c7b0bb5d8b9779` |
-| 最近完成 | `R48 / EC-398 / v4.1.398`（观测记忆融合与 contraction 退役；真实 CPU update 完成） |
-| 下一轮计划 | `R49 / EC-399 / v4.1.399` |
+| 工程版本 | `4.1.399` |
+| 当前生产基线 | `EC-399` |
+| 本轮输入 Git commit | `6410bec850d638383d15213dbc11f6ee04911e3b` |
+| 最近完成 | `R49 / EC-399 / v4.1.399`（空间 Attention 几何与缓存；真实 CPU update 完成） |
+| 下一轮计划 | `R50 / EC-400 / v4.1.400` |
 | 唯一施工计划 | `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md` |
 | 正式技术规范 | `RGFormer_DESIGN_v4.1.1.md` |
 | 正式数据规范 | `RGFormer_DATA_SPEC_v1.1.1.md` |
@@ -34,6 +34,26 @@ R46 将 CGC 邻边 softmax、加权消息求和及尺度 softmax 融合恢复为
 R47 将 Geometry EMA 按 DESIGN §3.3 恢复为原生 FP32 masked mean、通道 softmax、交叉内积、独立组 sigmoid 与互补融合；A/B 分支先清零无效 token，有效数共用，避免重复掩码池化。统一输出投影保持 feature autocast；共享/独立组、组内瓶颈、各层独立参数、零层 B 恒等、disabled 整体恒等、GC 分块 checkpoint 和 CGC live U 梯度不变。移除 EMA 私有复合 VJP、精确门参数字和极端融合修复，保留普通原生一阶梯度。11 项直接相关 CPU 功能方法通过，真实 SQLite 双样本 AdamW/Weight EMA update 与 EC-396 loss/grad_norm 一致。Observation Memory 的剩余 contraction 及共享辅助物理退役留 R48；目标 Windows/CUDA BF16、正式容量和工业学习仍待统一验收。
 
 R48 将 Observation Memory 按 DESIGN §3.4 恢复为原生 FP32 masked softmax 与乘权求和，复用融合 MLP 的 stage 顺序拼接作为级别消息 view，不再分配重复 FP32 stack。细源真实索引、其他级逆距离/零距离插值、缺失级 mask、全空处理、独立粗源投影、层级嵌入、可选 LayerNorm、采样与 KNN plan 复用和非重入 checkpoint 保持。物理删除最后调用方已迁移的 `_softmax_contraction.py`，清除 `components.py` 中无调用的联合 softmax、消息与门控 JVP/VJP 补偿；仍服务 Decoder spatial-dot tail 的选定乘积恢复保留至对应后续轮。21 项直接相关 CPU 功能方法通过，真实 SQLite 双样本 AdamW/Weight EMA update 与 EC-397 loss/grad_norm 一致。目标 Windows/CUDA BF16、正式容量与工业学习仍待统一验收。
+
+R49 将空间 Attention 恢复为直接分块 FP32 `[q−k, ||q−k||]`，静态同集合仅缓存原 query 分块的 FP32 距离，保留每锚点集合 1 MiB 距离张量预算和独立短尾准入；删除完整描述/距离多级选择、镜像反向距离、矩形后缀及区段拼接。静态流式描述直接写入最终四通道张量，可微坐标采用原生差值、mask、范数与拼接，不缓存或 detach live U。固定 key layout、原 K/V、各层独立偏置、全 key 读取、空 bank dummy/mask、query 分块及非重入 checkpoint 保持。20 项直接相关 CPU 功能方法最终通过，真实 SQLite 双样本 AdamW/Weight EMA update 与 EC-398 loss/grad_norm 一致。目标 Windows/CUDA BF16、正式容量及工业学习仍待统一验收。
+
+## R49 实际施工结果
+
+**生产变化：**
+
+- `rgformer/attention.py` 按 DESIGN §3.3/3.5 将空间偏置描述统一为 FP32 `delta=q_pos−k_pos` 和 `vector_norm(delta)`。先按真实 query/key mask 清零无效边再求范数；非有限 padding 与全空 bank 的 dummy 不进入学习几何。静态输入可直接将差值写入新建四通道描述张量；live 输入用原生差值、mask、范数及拼接保留普通一阶梯度，也不对已有 forward dual 采用静态 out= 路径。
+- `_StaticAttentionPairs` 仅保留原 query partition 的 FP32 距离块或 `None`。沿用每个有序 anchor set 的 1 MiB 保留距离张量预算，按块顺序准入，独立短尾可利用剩余容量；不保留完整 delta/mask、镜像反向距离、紧凑矩形、区段计划或 learned bias。默认 1024 token、query chunk 128、B=2 的实际准备仅缓存首块 1 MiB；其余块仍按原 partition 读全部 key。此预算仅限保留距离张量，不等于整个模型显存上限。
+- `Encoder` 仍仅在同一 forward 的同一有序锚点集合存在多个 biased reader 时构建静态距离 bank，原 mask-only layout 不持有 pair cache。实际消费要求同一 query/key 坐标对象、mask 对象、layout 位置及 query partition，并排除 live 坐标；独立集合/分块回退直接计算。Structure 每层更新的 U 不缓存 pair geometry，固定 Observation/Structure key layout 和 Decoder 固定 K/V 继续复用。缓存只重用标量距离，故较小 stage 不再跳过完整描述重建；选择此单一策略以换取简单可维护实现及默认规模下明确的保留预算，实际吞吐和显存收益待目标实测。
+- 保留原学习偏置 MLP、隐藏/最终 mask、SDPA、dropout、各层独立 Q/K/V/out、checkpoint 及参数注册；本轮未改变正式模型、默认配置、state_dict 键/形状、CLI 或 DESIGN/DATA_SPEC。SDPA 与固定 K/V 的进一步整理留 R50。
+- `tests/observation_encoder.py` 删除只验证已退役镜像、suffix、精确缓存布局/分配次序的专项，将其替换为独立 FP64 方向/距离/一阶梯度、静态同集合身份与原分块、短尾/实际默认容量、live U 更新、跨集合 mask、真实 Encoder 多 reader 与 checkpoint/dropout 的普通功能测试。保留真实原生 SDPA 和其余 mask 隔离用例。
+
+**实际功能证据：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0。`TestSpatialAttention` 全类 16 项和真实 Encoder 布局/部分距离缓存/多 reader/可微位置相关 4 项，共 20 项最终全部通过（0 失败、0 跳过）。首次运行时一项历史 hidden-row mask 用例使用 `2e38` 级有效位移，其原生 FP32 范数溢出；按 R11 已确定的普通 FP32 契约改写为正常位移、真实非有限 padding、独立参考的 mask 隔离及普通梯度对照后通过。未恢复极端范数补偿，也未降低普通公式检查要求。完整历史套件、目标 CUDA 与独立旧权重 strict-load 对照未运行；本轮不修改参数构造。
+
+**实际训练：** `python diagnose.py train --config configs/smoke.yaml --device cpu --ema-device cpu --updates 1 --skip-generation --output <独立临时目录>`，退出码 0、`status=completed`、版本 4.1.399。原五样本 SQLite `rgformer_construction_fixture_v1`，依次 sample_004（64 有效点/1 板）、sample_005（3 有效点/2 板），2 draw、2 micro-batch、2 backward、5 个 N+1 decode step、1 次实际 AdamW 与 Weight EMA update（`ema_updated=true`）。`loss=0.4004482925`、`loss_plate=0.2877392992`、`loss_eos=1.1270900369`、`grad_norm=0.2804075181`，与 EC-398 一致。实际 CPU update 区间 0.831 s，不据单次运行宣称加速。外部 spreadsheet runtime 启动警告未影响功能测试与诊断成功退出。
+
+**边界：** 本轮只完成 R49。镜像段、紧凑距离压缩及旧极端坐标恢复不属于待验。当前 CUDA、tensorboard、plyfile 不可用；目标 Windows/CUDA BF16 的实际同集合/跨集合偏置、live U 梯度、缓存/分块及正式容量的显存/吞吐，与既定真实工业学习、自主 EOS、日志/PLY、部署及 R11 既有事项统一确认。生成跳过，不打包临时训练输出、模型权重或私人路径。
+
+**下一轮：** R50 / EC-400 / v4.1.400，原生 SDPA 与固定 K/V。
 
 ## R48 实际施工结果
 

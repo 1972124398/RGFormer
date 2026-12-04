@@ -127,7 +127,7 @@ class _SharedEncoderAttention:
 
     This holder is orchestration-only: checkpoint frames receive the layout,
     never the mutable holder. Feature tensors, K/V and learned pairwise bias
-    are not cached. Only budget-eligible static coordinate descriptors can
+    are not cached. Only budget-eligible static distance blocks can
     accompany the layout. Different resampled sets get different holders,
     and equal-capacity stages share only the same coordinate/mask objects.
     """
@@ -152,7 +152,7 @@ class _SharedEncoderAttention:
                               if self.spatial_bias else self.layout)
         elif xyz is not self.xyz or mask is not self.mask:
             raise ValueError("encoder attention preparation belongs to a different anchor set")
-        # Build bounded coordinate-only pairs lazily at the first biased
+        # Build bounded distance blocks lazily at the first biased
         # consumer, and only if another biased consumer will reuse them.
         # A no-bias block must not retain these arrays in its checkpoint.
         if spatial_bias and self.spatial_users > 1 and not self._pairs_attempted:

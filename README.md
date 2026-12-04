@@ -1,12 +1,14 @@
 # RGFormer · 训练优先重构版
 
-**当前版本：** `v4.1.398 / EC-398`
+**当前版本：** `v4.1.399 / EC-399`
 
-**下一轮：** `R49 / EC-399 / v4.1.399`
+**下一轮：** `R50 / EC-400 / v4.1.400`
 
 **施工计划：** `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md`
 
 RGFormer 是面向归一化工业点云与配对矩形板件参考模型的训练、评价和独立推理工程。本包以 EC-350 为功能基线，接下来按 80 轮计划精简过度工程化实现，并以真实训练和可用性为目标。
+
+R49 将空间 Attention 恢复为直接分块 FP32 `[q−k, ||q−k||]`，静态同集合仅缓存原 query 分块的 FP32 距离，保留每锚点集合 1 MiB 距离张量预算和独立短尾准入；删除完整描述/距离多级选择、镜像反向距离、矩形后缀及区段拼接。静态流式描述直接写入最终四通道张量，可微坐标采用原生差值、mask、范数与拼接，不缓存或 detach live U。固定 key layout、原 K/V、各层独立偏置、全 key 读取、空 bank dummy/mask、query 分块及非重入 checkpoint 保持。20 项直接相关 CPU 功能方法最终通过，真实 SQLite 双样本 AdamW/Weight EMA update 与 EC-398 loss/grad_norm 一致。目标 Windows/CUDA BF16、正式容量及工业学习仍待统一验收。
 
 R48 将 Observation Memory 按 DESIGN §3.4 恢复为原生 FP32 masked softmax 与乘权求和，复用融合 MLP 的 stage 顺序拼接作为级别消息 view，不再分配重复 FP32 stack。细源真实索引、其他级逆距离/零距离插值、缺失级 mask、全空处理、独立粗源投影、层级嵌入、可选 LayerNorm、采样与 KNN plan 复用和非重入 checkpoint 保持。物理删除最后调用方已迁移的 `_softmax_contraction.py`，清除 `components.py` 中无调用的联合 softmax、消息与门控 JVP/VJP 补偿；仍服务 Decoder spatial-dot tail 的选定乘积恢复保留至对应后续轮。21 项直接相关 CPU 功能方法通过，真实 SQLite 双样本 AdamW/Weight EMA update 与 EC-397 loss/grad_norm 一致。目标 Windows/CUDA BF16、正式容量与工业学习仍待统一验收。
 
