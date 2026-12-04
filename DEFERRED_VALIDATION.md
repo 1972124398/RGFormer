@@ -1,6 +1,6 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.332 / EC-332。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.333 / EC-333。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
@@ -3214,3 +3214,20 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu（CUDA 不可用），Geometry EMA �
 - `tests.geometry_metrics.TestSurfaceMetrics.test_surface_tile_uncertain_ranges_and_cancel`
 - `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`
 - `python -m unittest -v test_core（统一待验）`
+
+## EC-333 · 主中面最近距离的已认证逐点上界分层剪枝
+
+**实测与验证状态：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5。新增3项真实专项全部通过（0.232s）；全新进程 `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation` 共114项，113通过、1项 CUDA BF16 条件跳过、0失败/错误（15.008s，退出0）。实际上传 EC-332 与 EC-333 生产 `_SurfaceDistance.nearest` 在同一默认16×16中点网格、128个目标（1个覆盖半面的近板、1个中等距离平行板和126个更远的同尺寸平行板）、目标块128下，真实精确核调用从 (256×1, 256×127) 变为 (256×1, 192×1, 64×127)，总点板对32768→8576（减少73.828125%）；256个 FP64 最短距离与完整穷举核及旧版逐位一致，SHA256 `573b0950f380782126f73f3e0bf8ea80b50fa6cce5578ae0e82ac1d4075f8107`。新增专项亦验证真实混合旋转补偿的65点条带及尾点、原序交错查询、严格相等保留、组间取消、17×17双向共享评价及非满点块。合成精确对数不是端到端速度、RSS 或学习收益；没有进行墙钟性能对比。非项目 spreadsheet runtime 启动预热告警未影响测试退出。
+
+**剩余边界：** 1024点板对、至少256个可省点板对及至少四分之一减少量是自主选定的内部工作准入策略，不是距离近似、容差、板数或网格上限。采用一次二分而不是全局最优分组；上界一致、低选择性或不满足门槛时使用原精确计算，新增布尔筛选、索引及分组调用可能增加开销，不保证任意数据提速或 RSS 降低，最坏搜索复杂度不变。依赖原向外区间有限性认证及原 FP64 窄相位，混合不确定块保留 EC-332 回退，不宣称修复此前所有数值边界。目标 Windows/Python3.11/PyTorch2.10.0 cu128、CUDA BF16、真实长模型/数据库、实际几何评分耗时/RSS、完整 test_core、TensorBoard/第三方 PLY 与 P5 集中待验；保留 EC-01 至 EC-332 全部有效待验。
+
+- 目标 Windows/NumPy 和真实长板件：复验全认证 dense 与平面叶组、同上界/分层极不均衡、零与边界相等、无低组候选、混合旋转补偿、非满点块、混合/全不确定及真实范围错误、取消、正式与独立评分；逐点最小距离与 C/Q/F、双向指标同原精确搜索对照。
+- 记录实际触发率、点板对、额外分组开销、端到端耗时、峰值 RSS 及取消响应；完整 test_core、目标 CUDA BF16、真实数据学习及 P5 按原顺序集中验证。
+
+### 专项入口
+
+- `tests.geometry_metrics.TestSurfaceMetrics.test_surface_certified_upper_bands_reduce_dense_pairs`
+- `tests.geometry_metrics.TestSurfaceMetrics.test_surface_certified_upper_bands_reduce_leaf_pairs_and_keep_tails`
+- `tests.geometry_metrics.TestSurfaceMetrics.test_surface_certified_upper_bands_keep_equal_and_cancel`
+- `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`
+- `python -m unittest -v test_core`（统一待验）

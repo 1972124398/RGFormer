@@ -1094,6 +1094,11 @@ _SURFACE_TILE_MIN_PAIRS = 8192
 # Only screen ancestors with enough leaves and candidate work to amortize
 # a further interval contraction. This is a workspace policy, not a limit.
 _SURFACE_TREE_MIN_LEAVES = 4
+# Split by already known point minima only when there is enough exact
+# work to amortize another compact query. These are work policies, not
+# geometric thresholds or limits on points/plates.
+_SURFACE_UPPER_MIN_PAIRS = 1024
+_SURFACE_UPPER_MIN_SAVED = 256
 
 
 def _surface_residual_lower(planar, normal):
@@ -1309,6 +1314,56 @@ def _surface_point_tiles(local, cancelled, bank=None, nearest=None):
         pending.append((order[:mid], candidates))
 
 
+def _surface_certified_minimum(points, current, bank, lower, cancelled):
+    """Contract a certified candidate bank by two actual upper-bound bands.
+
+    Each supplied target lower bound applies to *every* supplied point.
+    The existing group maximum can be dominated by a distant point even
+    when most points already have a close rectangle. Partition the points
+    at the midpoint of the range of their actual minima, and reject a
+    target for the low band only if its bound strictly exceeds that band's
+    maximum. The high band reads the unchanged candidate bank.
+
+    Use a single split only when the reduction in exact pairs is sizable;
+    preserve the dense vectorized kernel otherwise. No distance estimates,
+    new seed, or per-point/target mask matrix are needed. The caller has
+    certified every row and retained only possible improvers for the
+    whole group. Uncertified ranges must use their original exact fallback.
+    """
+    pairs = len(points) * len(lower)
+    if pairs >= _SURFACE_UPPER_MIN_PAIRS and len(points) > 1:
+        low_upper, high_upper = float(current.min()), float(current.max())
+        if math.isfinite(high_upper) and low_upper < high_upper:
+            # Nonnegative finite distances: this avoids overflowing a
+            # sum of two large finite upper bounds.
+            pivot = low_upper + (high_upper - low_upper) * .5
+            low_points = current <= pivot
+            n_low = int(np.count_nonzero(low_points))
+            if 0 < n_low < len(points):
+                low_keep = lower <= current[low_points].max()
+                saved = n_low * (len(lower) - int(np.count_nonzero(low_keep)))
+                if (saved >= _SURFACE_UPPER_MIN_SAVED
+                        and saved * 4 >= pairs):
+                    _check_cancelled(cancelled)
+                    if low_keep.any():
+                        low_bank = _surface_select_targets(bank, low_keep)
+                        distances = _surface_distances(points[low_points], *low_bank)
+                        current[low_points] = np.minimum(
+                            current[low_points], distances.min(axis=1))
+                        del low_bank, distances
+                    # Keep the high group's original point and target
+                    # order. Release the first exact workspace before
+                    # starting the second, and permit cancellation.
+                    _check_cancelled(cancelled)
+                    high_points = ~low_points
+                    distances = _surface_distances(points[high_points], *bank)
+                    current[high_points] = np.minimum(
+                        current[high_points], distances.min(axis=1))
+                    return current
+    return np.minimum(current, _surface_distances(points, *bank).min(axis=1),
+                      out=current)
+
+
 def _surface_block_minimum(local, nearest, center_local, relative, half, cancelled,
                            center_tail=None, relative_tail=None):
     """Update exact minima for one already screened target block.
@@ -1350,6 +1405,12 @@ def _surface_block_minimum(local, nearest, center_local, relative, half, cancell
                     return nearest
                 if not keep.all():
                     bank = _surface_select_targets(bank, keep)
+                    lower = lower[keep]
+                # A mixed or uncertain block keeps EC-332's exact
+                # fallback, including its zero-minimum points.
+                if np.isfinite(lower).all():
+                    return _surface_certified_minimum(
+                        local, nearest, bank, lower, cancelled)
         return np.minimum(nearest, _surface_distances(local, *bank).min(axis=1),
                           out=nearest)
 
@@ -1388,9 +1449,9 @@ def _surface_block_minimum(local, nearest, center_local, relative, half, cancell
             keep &= lower <= current.max()
             keep[seed] = False
             if keep.any():
-                distances = _surface_distances(
-                    points[active], *_surface_select_targets(candidates, keep))
-                current[active] = np.minimum(current[active], distances.min(axis=1))
+                current[active] = _surface_certified_minimum(
+                    points[active], current[active],
+                    _surface_select_targets(candidates, keep), lower[keep], cancelled)
         result[ids] = current
     return result
 

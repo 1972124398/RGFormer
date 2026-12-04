@@ -1,4 +1,26 @@
-# RGFormer 施工证据 · v4.1.332 / EC-332
+# RGFormer 施工证据 · v4.1.333 / EC-333
+
+## EC-333：主中面最近距离的已认证逐点上界分层剪枝
+
+当前基线：v4.1.333 / EC-333；输入 v4.1.332 / `a760865e671b42df577611b1d1b1904039cc2460`（ZIP SHA256 `38ff55782865a2bed493e044df2babc8c2e93950e95e67f5b94cfb2ac7b76cf4`）；下一次有效生产修复为 EC-334。
+
+**本轮生产优化：主中面最近距离的已认证逐点上界分层剪枝。** 依据 DESIGN §7.1–7.3，EC-332 已认证的整查询点块及平面叶组以组内最大精确最近距离筛选目标；少量远距离点会使大量已知近距离点也进入不必要的精确点板计算。EC-333 新增 `_surface_certified_minimum`：在有限已知上界范围中点按原序分成低/高两组，仅当低组可严格排除足够候选时实施分层；低组使用自身最大精确上界，高组保留原候选，候选相等仍计算，空低组候选保持已知最小值。沿用原精确核、全局与叶组真实种子、点序与五组系数/补偿字，组间释放工作区并检查取消。只用于全部候选均已认证的路径，原混合/全不确定范围完整精确回退不变；原积分网格、材料 IoU、C/Q/F、双向距离、容差、best、网络、训练、配置和正式数据契约不变。
+
+**实测与验证状态：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5。新增3项真实专项全部通过（0.232s）；全新进程 `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation` 共114项，113通过、1项 CUDA BF16 条件跳过、0失败/错误（15.008s，退出0）。实际上传 EC-332 与 EC-333 生产 `_SurfaceDistance.nearest` 在同一默认16×16中点网格、128个目标（1个覆盖半面的近板、1个中等距离平行板和126个更远的同尺寸平行板）、目标块128下，真实精确核调用从 (256×1, 256×127) 变为 (256×1, 192×1, 64×127)，总点板对32768→8576（减少73.828125%）；256个 FP64 最短距离与完整穷举核及旧版逐位一致，SHA256 `573b0950f380782126f73f3e0bf8ea80b50fa6cce5578ae0e82ac1d4075f8107`。新增专项亦验证真实混合旋转补偿的65点条带及尾点、原序交错查询、严格相等保留、组间取消、17×17双向共享评价及非满点块。合成精确对数不是端到端速度、RSS 或学习收益；没有进行墙钟性能对比。非项目 spreadsheet runtime 启动预热告警未影响测试退出。
+
+**剩余边界：** 1024点板对、至少256个可省点板对及至少四分之一减少量是自主选定的内部工作准入策略，不是距离近似、容差、板数或网格上限。采用一次二分而不是全局最优分组；上界一致、低选择性或不满足门槛时使用原精确计算，新增布尔筛选、索引及分组调用可能增加开销，不保证任意数据提速或 RSS 降低，最坏搜索复杂度不变。依赖原向外区间有限性认证及原 FP64 窄相位，混合不确定块保留 EC-332 回退，不宣称修复此前所有数值边界。目标 Windows/Python3.11/PyTorch2.10.0 cu128、CUDA BF16、真实长模型/数据库、实际几何评分耗时/RSS、完整 test_core、TensorBoard/第三方 PLY 与 P5 集中待验；保留 EC-01 至 EC-332 全部有效待验。
+
+### 生产实现及专项入口
+
+- `rgformer/metrics.py::_surface_certified_minimum`：使用现有认证下界及实际逐点最小距离，按范围中点对低/高组选择精确计算；保留相等目标及原始组内点/板顺序。
+- `_surface_block_minimum`：接入全部认证的实际查询块及叶种子更新之后的候选银行；不接入任何混合或全不确定叶组。
+- 自主选择本轮：复现共同最大上界造成的精确点板对放大，再以一次有界分层减少实际工作；未改变评分数学或增加工程性门禁。
+
+- `tests.geometry_metrics.TestSurfaceMetrics.test_surface_certified_upper_bands_reduce_dense_pairs`
+- `tests.geometry_metrics.TestSurfaceMetrics.test_surface_certified_upper_bands_reduce_leaf_pairs_and_keep_tails`
+- `tests.geometry_metrics.TestSurfaceMetrics.test_surface_certified_upper_bands_keep_equal_and_cancel`
+- `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`
+- `python -m unittest -v test_core`（统一待验）
 
 ## EC-332：主中面最近距离的逐目标有限性认证与混合候选精确回退
 
