@@ -1,12 +1,14 @@
 # RGFormer · 训练优先重构版
 
-**当前版本：** `v4.1.419 / EC-419`
+**当前版本：** `v4.1.420 / EC-420`
 
-**下一轮：** `R70 / EC-420 / v4.1.420`
+**下一轮：** `R71 / EC-421 / v4.1.421`
 
 **施工计划：** `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md`
 
 RGFormer 是面向归一化工业点云与配对矩形板件参考模型的训练、评价和独立推理工程。本包以 EC-350 为功能基线，接下来按 80 轮计划精简过度工程化实现，并以真实训练和可用性为目标。
+
+R70 将训练日志收敛为一次 JSONL 事件持久化与共用 CSV/TensorBoard 标量投影；每个实际标量事件仅刷新发生变化的 CSV 与 TensorBoard，JSONL 仍逐事件刷新。正式 CLI 直接显示 run/输出目录、阶段预算、实际 global_update/总更新数、loss/loss_plate/loss_eos、grad_norm、base LR、最近评价步及 F、当次 C/Q/F 和距离、真实提交后的 last/best 路径和终止状态。普通输出不再重复打印 run_start 整棵配置或 stage_complete 明细；机器可读事件、字段、顺序和配置快照继续保留。使用原 log_every_updates 与阶段末更新频率，正式评价独立按实际更新边界记录；评价距离和 grad_norm 保留 EC-348 一致 double scalar，null 不生成伪零，真实零保留。训练计数直接转为事件字段，无事件消费者时不复制评价样本明细；保留回调快照隔离、真实 checkpoint 提交边界、启动/取消/写出失败及关闭后才记录 run_complete。终端为辅助显示，普通输出流失效不撤销持久日志或已提交权重。网络、训练数学、正式评价、配置、CLI 参数和 checkpoint schema 不变。12 项直接 CPU 功能测试通过，2 项真实 TensorBoard event 读回因缺依赖跳过；目标实机待统一验收。
 
 R69 将矩形中面与实体 PLY 顶点统一为原生 NumPy FP64 列轴公式 `c + R @ local_corner`，使用原始半长宽和半厚度、固定循环角点次序及全局板索引；删除顶点候选扫描、低字/精确 dyadic 恢复，并物理移除最后一个消费者已迁移的 `rgformer/_fp64_words.py`。独立 PLY 与联合 JSON/PLY 共用顶点块、面块及 header 构造，无色连续 little-endian FP64 XYZ 直接写入，颜色按板广播至 packed RGB 字段，面模板使用 int32、直接写入 packed 面索引字段，不另建完整 int64 索引块或序列化 bytes 副本。保持 4096 板/点数值分块、联合导出每块 CPU FP32 Plate 仅提升一次、原参考 FP64、原全量 XYZ 的顺序/重复点/已存 FP32 值（包括 signed zero）、真实序列化坐标有限性、8 顶点 12 外向三角面及 4 顶点 2 中面三角面、空网格、可选颜色及可视化、R68 私有暂存/逐文件独占发布及原失败分类。网络、生成、正式评价、JSON schema、配置和 CLI 不变。30 项直接 CPU 功能方法通过；第三方 PLY 与目标实机待统一验收。
 
@@ -191,7 +193,7 @@ data:
 .\.venv\Scripts\python.exe train.py --config "config.yaml" --output "runs/production_001"
 ```
 
-每次使用新的输出目录，不覆盖已有 run。训练标量可用 TensorBoard 查看：
+每次使用新的输出目录，不覆盖已有 run。终端按 `train.log_every_updates`（或阶段覆盖值）及阶段末显示实际 update/总预算、loss、loss_plate、loss_eos、grad_norm、LR 与最近一次评价步/F；正式评价按独立评价频率输出 C/Q/F、完成数、距离（未定义为 `null`），实际提交后输出 last/best 路径。`events.jsonl` 保留完整配置、评价样本与失败记录；`updates.csv`、`evaluations.csv` 和 `tensorboard/` 使用同一事件的实际 global_update。缺少 TensorBoard 会明确启动失败，不产生假成功记录。训练标量可用 TensorBoard 查看：
 
 ```powershell
 .\.venv\Scripts\python.exe -m tensorboard.main --logdir "runs/production_001/tensorboard"

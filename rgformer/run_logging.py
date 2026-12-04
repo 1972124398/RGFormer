@@ -7,7 +7,6 @@ All writes occur on the training main process; workers never own these files.
 from __future__ import annotations
 
 import csv
-from dataclasses import asdict
 from datetime import datetime, timezone
 import json
 from pathlib import Path
@@ -35,22 +34,109 @@ EVALUATION_COLUMNS = (
 )
 
 
+
+_TRAIN_SCALARS = (*METRIC_NAMES, "grad_norm", "base_lr", "ema_updated", "window_samples")
+_PROGRESS_SCALARS = ("global_draws", "global_micro_batches", "stage_update", "stage_index",
+                     "stage_draws", "stage_micro_batches")
+_DOUBLE_SCALARS = {
+    "train/grad_norm", "evaluation/mean_distance", "evaluation/mean_normalized_distance",
+}
+
+
 def _summary_writer(path):
-    # This dependency is deliberately loaded at run startup, not package import.
-    # Missing TensorBoard is a visible startup failure, never a silent no-op.
+    # Loaded at run startup: missing TensorBoard is a visible startup failure.
     from torch.utils.tensorboard import SummaryWriter
     return SummaryWriter(log_dir=str(path))
 
 
-class RunLog:
-    """One new run's exclusive event stream and scalar projections.
+def _number(value):
+    # Human-readable only. The persisted records retain the full scalar values.
+    return "null" if value is None else format(value, ".6g")
 
-    Open the authoritative event stream first so initialization/auxiliary
-    logging failures can be diagnosed. Never append to a previous run.
-    Flushing at each event retains completed diagnostics on ordinary errors
-    or cancellation; this is not a crash-proof multi-file transaction.
+
+class _ProgressText:
+    """A compact live view of the same real events, never a second metric source."""
+    def __init__(self, output=None):
+        self.output = output
+        self.total = None
+        self.stage_total = None
+        self.latest_evaluation = None
+        self.created = False
+
+    def _position(self, record):
+        step = record["global_update"]
+        total = self.total if self.total is not None else "?"
+        return f"global_update={step}/{total}"
+
+    def __call__(self, record):
+        event = record["event"]
+        if event in ("run_created", "run_start"):
+            self.total = record["planned_updates"]
+            if event == "run_created":
+                self.output = record["output"]
+                self.created = True
+            elif self.created:
+                # The run-created message already gave the identity and budget.
+                return None
+            path = f" output={self.output}" if self.output is not None else ""
+            return f"run={record['run_id']} planned_updates={self.total}{path}"
+        if event == "stage_start":
+            self.stage_total = record["updates"]
+            return (f"stage={record['stage']} (index={record['stage_index']}) "
+                    f"planned_stage_updates={self.stage_total}")
+        if event == "update":
+            m = record["metrics"]
+            latest = ""
+            if self.latest_evaluation is not None:
+                step, score, kind = self.latest_evaluation
+                latest = f" latest_eval@{step}({kind}): F={_number(score)}"
+            stage_total = self.stage_total if self.stage_total is not None else "?"
+            return (f"stage={record['stage']} {self._position(record)} "
+                    f"stage_update={record['stage_update']}/{stage_total} "
+                    f"loss={_number(m['loss'])} loss_plate={_number(m['loss_plate'])} "
+                    f"loss_eos={_number(m['loss_eos'])} "
+                    f"grad_norm={_number(record['grad_norm'])} "
+                    f"lr={_number(record['base_lr'])}{latest}")
+        if event == "evaluation":
+            m = record["metrics"]
+            kind = record["weights_kind"]
+            self.latest_evaluation = (record["global_update"], m.get("mean_f"), kind)
+            return (f"evaluation stage={record['stage']} {self._position(record)} weights={kind} "
+                    f"C={_number(m.get('mean_c'))} Q={_number(m.get('mean_q'))} "
+                    f"F={_number(m.get('mean_f'))} "
+                    f"nonempty={m.get('nonempty_completion_count', '?')}/{m.get('sample_count', '?')} "
+                    f"failed={m.get('failure_count', '?')} "
+                    f"distance={_number(m.get('mean_distance'))} "
+                    f"normalized_distance={_number(m.get('mean_normalized_distance'))}")
+        if event == "checkpoint_saved":
+            return (f"saved {record['checkpoint_type']} {self._position(record)} "
+                    f"path={record['path']}")
+        if event == "evaluation_aborted":
+            return (f"evaluation_aborted {self._position(record)} "
+                    f"{record['error_type']}: {record['error_message']}")
+        if event == "checkpoint_publication_cancelled":
+            return (f"checkpoint_publication_cancelled {self._position(record)} "
+                    f"published={','.join(record['published_checkpoint_types']) or 'none'} "
+                    f"pending={record['pending_checkpoint_type']}")
+        if event in ("run_complete", "run_failed"):
+            path = f" output={self.output}" if self.output is not None else ""
+            status = "completed" if event == "run_complete" else record["status"]
+            detail = (f" {record['error_type']}: {record['error']}"
+                      if event == "run_failed" else "")
+            return f"run={record['run_id']} status={status} {self._position(record)}{path}{detail}"
+        # Stage completion remains in JSONL; the final update/evaluation/save
+        # already provide its useful human-facing progress.
+        return None
+
+
+class RunLog:
+    """One exclusive event stream with CSV/TensorBoard views and optional console.
+
+    JSONL is flushed at event boundaries. Only the affected CSV and the
+    TensorBoard writer are flushed at a scalar event (configured update
+    cadence, stage end, or completed evaluation). No per-micro-batch writes.
     """
-    def __init__(self, output: Path, run_id: str):
+    def __init__(self, output: Path, run_id: str, *, console=None):
         self.output = Path(output)
         self.run_id = run_id
         self._events = (self.output / "events.jsonl").open("x", encoding="utf-8", newline="\n")
@@ -60,6 +146,8 @@ class RunLog:
         self._sequence = 0
         self.failure_logged = False
         self._terminal = False
+        self._console = console
+        self._progress_text = _ProgressText(self.output) if console is not None else None
 
     def __enter__(self):
         return self
@@ -87,7 +175,7 @@ class RunLog:
         writer = csv.DictWriter(stream, fieldnames=columns)
         writer.writeheader()
         stream.flush()
-        return writer
+        return stream, writer
 
     def start_scalar_logs(self):
         self._update_csv = self._csv("updates.csv", UPDATE_COLUMNS)
@@ -97,8 +185,7 @@ class RunLog:
         self._tb = _summary_writer(path)
 
     def _close_auxiliary(self):
-        # Close each resource even if an earlier one fails. Report the first
-        # failure with notes, rather than hiding it behind a later exception.
+        # Close all resources and retain the primary cleanup error.
         resources = self._aux
         self._aux = []
         if self._tb is not None:
@@ -124,67 +211,67 @@ class RunLog:
         self._events.flush()
         self._sequence += 1
 
-    def _scalars(self, namespace, values, step):
-        for name, value in values.items():
-            # Null distances and disabled IoU are absent points, never zero.
-            if value is not None and type(value) in (bool, int, float):
-                if ((namespace == "train" and name == "grad_norm")
-                        or (namespace == "evaluation" and name in
-                            ("mean_distance", "mean_normalized_distance"))):
-                    # The optimizer's exceptional norm and CPU float64
-                    # geometry distances are not bounded by the FP32 range.
-                    # A legacy simple_value can turn a valid finite value
-                    # into infinity or erase a positive distance to zero.
-                    # Use one consistent double scalar encoding per series,
-                    # including ordinary values, rather than mixing formats.
-                    self._tb.add_scalar(f"{namespace}/{name}", value, global_step=step,
-                                        new_style=True, double_precision=True)
-                else:
-                    self._tb.add_scalar(f"{namespace}/{name}", value, global_step=step)
+    def _scalars(self, namespace, values, names, step):
+        for name in names:
+            value = values[name]
+            # Null distances/disabled IoU are absent points, never zero.
+            if value is None or type(value) not in (bool, int, float):
+                continue
+            tag = f"{namespace}/{name}"
+            if tag in _DOUBLE_SCALARS:
+                # Consistent DT_DOUBLE, including ordinary values (EC-348).
+                self._tb.add_scalar(tag, value, global_step=step,
+                                    new_style=True, double_precision=True)
+            else:
+                self._tb.add_scalar(tag, value, global_step=step)
 
-    def _write_update(self, record):
-        row = {k: record[k] for k in UPDATE_COLUMNS if k in record}
-        row.update(record["metrics"])
-        row.update({f"lr_{k}": v for k, v in record["module_lrs"].items()})
-        self._update_csv.writerow(row)
-        self._scalars("train", {k: row[k] for k in METRIC_NAMES}, record["global_update"])
-        self._scalars("train", {k: row[k] for k in ("grad_norm", "base_lr", "ema_updated",
-                                                   "window_samples")}, record["global_update"])
-        self._scalars("lr", record["module_lrs"], record["global_update"])
-        self._scalars("progress", {k: record[k] for k in (
-            "global_draws", "global_micro_batches", "stage_update", "stage_index",
-            "stage_draws", "stage_micro_batches")}, record["global_update"])
-
-    def _write_evaluation(self, record):
-        metrics = record["metrics"]
-        row = {k: record[k] for k in EVALUATION_COLUMNS if k in record}
-        row.update({k: metrics[k] for k in EVALUATION_SCALARS if k in metrics})
-        self._evaluation_csv.writerow(row)
-        self._scalars("evaluation", {k: metrics[k] for k in EVALUATION_SCALARS if k in metrics},
-                      record["global_update"])
+    def _write_scalars(self, record, event):
+        step = record["global_update"]
+        if event == "update":
+            columns, target = UPDATE_COLUMNS, self._update_csv
+            row = {k: record[k] for k in columns if k in record}
+            row.update(record["metrics"])
+            module_lrs = record["module_lrs"]
+            row.update((f"lr_{name}", value) for name, value in module_lrs.items())
+            groups = (("train", row, _TRAIN_SCALARS),
+                      ("lr", module_lrs, module_lrs),
+                      ("progress", row, _PROGRESS_SCALARS))
+        else:
+            columns, target = EVALUATION_COLUMNS, self._evaluation_csv
+            row = {k: record[k] for k in columns if k in record}
+            metrics = record["metrics"]
+            row.update((k, metrics[k]) for k in EVALUATION_SCALARS if k in metrics)
+            groups = (("evaluation", row, (k for k in EVALUATION_SCALARS if k in metrics)),)
+        stream, writer = target
+        writer.writerow(row)
+        for namespace, values, names in groups:
+            self._scalars(namespace, values, names, step)
+        # Flush the CSV that actually changed, not every auxiliary stream.
+        stream.flush()
+        self._tb.flush()
 
     def __call__(self, record):
         if record["run_id"] != self.run_id or self._terminal:
             raise RuntimeError("event does not belong to an active training run")
         event = record["event"]
         if event == "run_complete":
-            # Do not announce success while scalar writers still have pending
-            # output. A close failure instead becomes a run_failed event.
+            # A close failure becomes run_failed, not a false completion.
             self._close_auxiliary()
+        # Format before the terminal commit; display only after persistence.
+        message = self._progress_text(record) if self._progress_text is not None else None
         self._persist(record)
-        if event == "run_failed":
-            self.failure_logged = True
-            self._terminal = True
-        elif event == "run_complete":
+        if event in ("run_failed", "run_complete"):
+            self.failure_logged = event == "run_failed"
             self._terminal = True
         elif event in ("update", "evaluation"):
-            if event == "update":
-                self._write_update(record)
-            else:
-                self._write_evaluation(record)
-            for stream in self._aux:
-                stream.flush()
-            self._tb.flush()
+            self._write_scalars(record, event)
+        if message is not None:
+            try:
+                print(message, file=self._console, flush=True)
+            except (OSError, ValueError):
+                # A closed/broken/unsupported console must not invalidate
+                # the durable logs or a checkpoint already committed.
+                self._console = self._progress_text = None
 
     def record_failure(self, engine, exc):
         """Also cover failures before TrainingEngine.run starts."""
@@ -192,4 +279,4 @@ class RunLog:
             self({"event": "run_failed", "run_id": self.run_id,
                   "status": "cancelled" if isinstance(exc, KeyboardInterrupt) else "failed",
                   "error_type": type(exc).__name__, "error": str(exc),
-                  "notes": list(getattr(exc, "__notes__", ())), **asdict(engine.progress)})
+                  "notes": list(getattr(exc, "__notes__", ())), **vars(engine.progress)})

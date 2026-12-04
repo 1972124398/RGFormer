@@ -1,5 +1,5 @@
 """EC-13: actual train CLI, persistent event/CSV records and failure semantics."""
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 import csv
 import importlib.util
 import io
@@ -275,10 +275,21 @@ class TestTrainingCLI(unittest.TestCase):
         self.assertEqual(list(owner.output.iterdir()), [marker])
 
     def test_actual_training_cli_and_scalar_projections(self):
-        with patch("rgformer.run_logging._summary_writer", return_value=self.writer):
+        console = io.StringIO()
+        with (patch("rgformer.run_logging._summary_writer", return_value=self.writer),
+              redirect_stdout(console)):
             self.assertEqual(self.cli(), 0)
             events = self.events()
             self.assertEqual(self.cli(), 1)  # No overwrite, no continuation.
+        text = console.getvalue()
+        for field in ("planned_updates=2", "stage=first", "stage=second",
+                      "global_update=1/2", "global_update=2/2", "loss_plate=",
+                      "loss_eos=", "grad_norm=", "lr=", "latest_eval@1(",
+                      "evaluation stage=second", "distance=null",
+                      f"path={self.out / 'last.pt'}", "status=completed"):
+            self.assertIn(field, text)
+        self.assertNotIn("saved best", text)
+        self.assertEqual(text.count("planned_updates=2"), 1)
         self.assertEqual(events, self.events())
         self.assertFalse((self.root / "default-run").exists())
         self.assertEqual([e["sequence"] for e in events], list(range(1, len(events)+1)))
@@ -324,6 +335,36 @@ class TestTrainingCLI(unittest.TestCase):
             self.assertEqual(row["mean_volume_iou"], "")
             self.assertNotIn(("evaluation/mean_distance", record["global_update"]), self.writer.scalars)
         self.assertTrue(self.writer.closed)
+
+    def test_real_update_cadence_and_evaluation_between_log_updates(self):
+        self.cfg["train"]["stages"] = [{"name": "cadence", "updates": 3}]
+        self.cfg["train"].update(log_every_updates=2, eval_every_updates=1)
+        self.path.write_text(yaml.safe_dump(self.cfg, allow_unicode=True), encoding="utf-8")
+        console = io.StringIO()
+        with (patch("rgformer.run_logging._summary_writer", return_value=self.writer),
+              redirect_stdout(console)):
+            self.assertEqual(self.cli(), 0)
+        events = self.events()
+        updates = [e for e in events if e["event"] == "update"]
+        evaluations = [e for e in events if e["event"] == "evaluation"]
+        self.assertEqual([e["global_update"] for e in updates], [2, 3])
+        self.assertEqual([e["global_update"] for e in evaluations], [1, 2, 3])
+        self.assertEqual([int(r["global_update"]) for r in self.csv_rows("updates.csv")], [2, 3])
+        self.assertEqual([int(r["global_update"]) for r in self.csv_rows("evaluations.csv")], [1, 2, 3])
+        self.assertEqual(sorted(step for tag, step in self.writer.scalars
+                                if tag == "train/loss"), [2, 3])
+        self.assertEqual(sorted(step for tag, step in self.writer.scalars
+                                if tag == "evaluation/mean_f"), [1, 2, 3])
+        update_lines = [line for line in console.getvalue().splitlines()
+                        if "loss_plate=" in line]
+        self.assertEqual(len(update_lines), 2)
+        self.assertIn("global_update=2/3", update_lines[0])
+        self.assertIn("latest_eval@1(", update_lines[0])
+        self.assertIn("global_update=3/3", update_lines[1])
+        self.assertIn("latest_eval@2(", update_lines[1])
+        self.assertEqual(events[-1]["event"], "run_complete")
+        self.assertEqual(events[-1]["global_update"], 3)
+        self.assertEqual(torch.load(self.out / "last.pt", weights_only=True)["global_update"], 3)
 
     def test_cancelled_second_stage_preserves_last_and_actual_counts(self):
         original = training.backward_training_sample

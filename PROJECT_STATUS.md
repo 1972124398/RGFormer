@@ -4,11 +4,11 @@
 
 | 项目 | 状态 |
 |---|---|
-| 工程版本 | `4.1.419` |
-| 当前生产基线 | `EC-419` |
-| 本轮输入 Git commit | `5cd6c616770e292ed4521d6045397ef0c1ea2d38` |
-| 最近完成 | `R69 / EC-419 / v4.1.419`（PLY 及导出工作区） |
-| 下一轮计划 | `R70 / EC-420 / v4.1.420` |
+| 工程版本 | `4.1.420` |
+| 当前生产基线 | `EC-420` |
+| 本轮输入 Git commit | `544a4e9e8de996ec144e35848c193b029519b577` |
+| 最近完成 | `R70 / EC-420 / v4.1.420`（训练日志精简） |
+| 下一轮计划 | `R71 / EC-421 / v4.1.421` |
 | 唯一施工计划 | `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md` |
 | 正式技术规范 | `RGFormer_DESIGN_v4.1.1.md` |
 | 正式数据规范 | `RGFormer_DATA_SPEC_v1.1.1.md` |
@@ -53,6 +53,16 @@ R56 将独立双记忆编码与正式 RGFormer.encode 合并至同一 `encode_me
 
 R57 统一 CPU 评价四字段形状定义，保留原始 FP64 reference、生成 CPU FP32 snapshot 的逐 ADD 直接提升、独立最终数组及原合法性/取消边界。参考直径恢复为原生 FP64 相对中面四角、中心差与局部角点差相加、nested hypot 和真实最大值；厚度不参与尺度。移除层次 bounds、双路径角点排序/流式重建及直径专用 tiny norm 恢复；保留一次线性 offset bank、稳定空间排序、简单保守的分块上界筛选、实际端点块 lower bound 和不超过 65,536 对的直接搜索块，每行上界最多 256 块，角点准备每次最多 4096 板。真实非有限或非正直径仍拒绝，未改变表面/材料积分或评价分母。26 项直接 CPU 功能方法通过；700 块一般旋转板的独立全角点对照与 4099 块解析板件、固定评价和独立 JSON 调用完成。同环境三组合成参考的 EC-406/407 直径一致；实际工业超大参考的线性 bank RSS、flat broad-phase 与总评价时间待统一实测。
 
+
+## R70 / EC-420 · 训练日志精简
+
+**生产变化：** R70 将训练日志收敛为一次 JSONL 事件持久化与共用 CSV/TensorBoard 标量投影；每个实际标量事件仅刷新发生变化的 CSV 与 TensorBoard，JSONL 仍逐事件刷新。正式 CLI 直接显示 run/输出目录、阶段预算、实际 global_update/总更新数、loss/loss_plate/loss_eos、grad_norm、base LR、最近评价步及 F、当次 C/Q/F 和距离、真实提交后的 last/best 路径和终止状态。普通输出不再重复打印 run_start 整棵配置或 stage_complete 明细；机器可读事件、字段、顺序和配置快照继续保留。使用原 log_every_updates 与阶段末更新频率，正式评价独立按实际更新边界记录；评价距离和 grad_norm 保留 EC-348 一致 double scalar，null 不生成伪零，真实零保留。训练计数直接转为事件字段，无事件消费者时不复制评价样本明细；保留回调快照隔离、真实 checkpoint 提交边界、启动/取消/写出失败及关闭后才记录 run_complete。终端为辅助显示，普通输出流失效不撤销持久日志或已提交权重。网络、训练数学、正式评价、配置、CLI 参数和 checkpoint schema 不变。
+
+**实际功能证据：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu。实际运行 `python -m unittest -q tests.training_cli` 与 3 项直接 checkpoint 事件发布方法（committed_checkpoint_survives_event_sink_failure、publication_cancel_after_evaluation_event_and_first_sync、publication_cancel_between_best_and_last_keeps_committed_best），合计 14 项，12 通过、2 项因缺少 TensorBoard 跳过、0 失败（unittest 14.233 s，退出码 0）。包括正式 CLI 真实两阶段 AdamW/Weight EMA 更新，实际三次 update 中仅在第 2/3 次记录训练指标、评价在第 1/2/3 次分别产生真实指标与 last；终端显示的最近评价分别为第 1/2 次，CSV、JSONL 与 SummaryWriter 替身的实际步一致。保留真实零/未定义距离及双精度标量、中文输出路径、失败窗口、取消、已有权重保护、已提交权重后的事件失败与标量关闭失败不产生虚假完成。评价采用高 EOS 初始偏置的实际空 EOS 路径，不是自主学习证据。宿主 spreadsheet warmup 警告不影响测试退出码。
+
+**边界与待验：** 当前无 CUDA、目标 Windows、真实工业数据，tensorboard 与 plyfile 未安装。最终目标联调应安装真实依赖，运行短正式训练并用 TensorBoard EventAccumulator/UI 读回 train/loss、loss_plate、loss_eos、lr/*、train/grad_norm 及 evaluation/*，核对实际 global_update、原 DT_DOUBLE 距离/grad_norm、null 缺点与真实零、阶段末/评价独立节奏，并观察真实训练终端及中文路径、评价和模型文件。本轮仅验证实际 CPU 训练与 SummaryWriter 替身，未验证真实 event 文件、UI 曲线、目标 GPU 性能或工业学习；未重跑整仓历史测试。既有 Windows/CUDA BF16、正式容量、真实工业自主 EOS、第三方 PLY、部署、R11 等必要待验继续开放，不额外设立独立工程审计轮。
+
+**下一轮：** R71 / EC-421 / v4.1.421，性能诊断收敛。按原计划处理独立诊断与测量，不提前修改其他生产逻辑。
 
 ## R69 / EC-419 · PLY 及导出工作区
 
@@ -1062,6 +1072,7 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0，CUDA �
 | v4.1.401 / EC-401 | Stem/Transition/GRC 的实际分支与同容量计划收敛；真实 CPU AdamW/EMA update 完成 | 目标 CUDA/BF16、正式容量、真实学习、自主 EOS 与既有部署 |
 | v4.1.408 / EC-408 | 原生 FP64 局部坐标、有限矩形与三轴材料残差、三数组 bank；118 项 CPU 评价功能方法通过 | 真实工业评价 RSS/时间、目标环境与既有部署/学习验收 |
 | v4.1.415 / EC-415 | 统一自主生成提交边界、增量状态、同步及取消/超时；34 CPU 通过、2 CUDA 跳过 | 目标 Windows/CUDA、真实长序列及工业自主 EOS、部署 |
+| v4.1.420 / EC-420 | 真实小训练日志/终端及共用标量投影；12 项直接功能测试通过、2 TensorBoard 跳过。 | 真实 TensorBoard event、目标 Windows/CUDA 与工业学习 |
 | v4.1.419 / EC-419 | 原生 FP64 PLY 顶点、共用有界写入、退役最后精确 dyadic 辅助；30 项直接 CPU 功能方法通过。 | 第三方 PLY、目标 Windows/CUDA、实际工业导出资源与部署 |
 | v4.1.418 / EC-418 | 共用私有文件与目录归属、独立原子提交；24 项直接 CPU 功能方法及 3 项最终复测通过。 | 目标 Windows 文件系统、CUDA、工业权重及部署 |
 | v4.1.417 / EC-417 | schema-2 配置/状态校验收敛；21 项 CPU 功能测试、EC-350 未训练同结构权重严格往返通过。 | 目标 Windows/CUDA、正式训练权重与工业部署 |
@@ -1153,8 +1164,8 @@ R01–R10、R12–R55 的实际 CPU 施工环境为 Linux / Python 3.13.5 / PyTo
 - 已将活动状态、近期报告和待验事项压缩为当前有效信息。
 - 旧审计清单、重复施工检查报告、旧方案及样例校验脚本退出活动目录；Git 历史仍可追溯。
 - 尚有关联的历史测试源码继续保留至后续迁移轮；R08 与 R09 分别将已退役的池化、消息归约极端精确舍入/高阶 AD 专项替换为普通公式与真实调用方测试。
-- `VERSION` 与 `rgformer.__version__` 已同步更新为 `4.1.419`；30 项直接 CPU 功能测试通过，第三方 PLY 与目标实机及工业学习待统一验收。
+- `VERSION` 与 `rgformer.__version__` 已同步更新为 `4.1.420`；12 项直接 CPU 功能测试通过、2 项真实 TensorBoard 读回跳过；目标实机与工业学习待统一验收。
 
-## 下一步：R70 / EC-420
+## 下一步：R71 / EC-421
 
-R70 / EC-420 / v4.1.420，训练日志精简。按原计划处理 JSONL、CSV、TensorBoard 及真实训练指标，不提前改动本轮之外的生产逻辑。 目标实机与工业数据待统一验收。
+R71 / EC-421 / v4.1.421，性能诊断收敛。按原计划处理独立 train/infer 诊断与 measurement，不改变正式训练数学；目标实机与工业数据待统一验收。

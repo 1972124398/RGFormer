@@ -2,6 +2,16 @@
 
 本文件只保留当前基线及最近有效 EC 的摘要。EC-347 及此前的完整施工报告、历史检查输出和旧版记录均由 Git 历史追溯，不再持续累积到活动文档。
 
+## R70 / EC-420 · 训练日志精简
+
+**生产变化：** R70 将训练日志收敛为一次 JSONL 事件持久化与共用 CSV/TensorBoard 标量投影；每个实际标量事件仅刷新发生变化的 CSV 与 TensorBoard，JSONL 仍逐事件刷新。正式 CLI 直接显示 run/输出目录、阶段预算、实际 global_update/总更新数、loss/loss_plate/loss_eos、grad_norm、base LR、最近评价步及 F、当次 C/Q/F 和距离、真实提交后的 last/best 路径和终止状态。普通输出不再重复打印 run_start 整棵配置或 stage_complete 明细；机器可读事件、字段、顺序和配置快照继续保留。使用原 log_every_updates 与阶段末更新频率，正式评价独立按实际更新边界记录；评价距离和 grad_norm 保留 EC-348 一致 double scalar，null 不生成伪零，真实零保留。训练计数直接转为事件字段，无事件消费者时不复制评价样本明细；保留回调快照隔离、真实 checkpoint 提交边界、启动/取消/写出失败及关闭后才记录 run_complete。终端为辅助显示，普通输出流失效不撤销持久日志或已提交权重。网络、训练数学、正式评价、配置、CLI 参数和 checkpoint schema 不变。
+
+**实际功能证据：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu。实际运行 `python -m unittest -q tests.training_cli` 与 3 项直接 checkpoint 事件发布方法（committed_checkpoint_survives_event_sink_failure、publication_cancel_after_evaluation_event_and_first_sync、publication_cancel_between_best_and_last_keeps_committed_best），合计 14 项，12 通过、2 项因缺少 TensorBoard 跳过、0 失败（unittest 14.233 s，退出码 0）。包括正式 CLI 真实两阶段 AdamW/Weight EMA 更新，实际三次 update 中仅在第 2/3 次记录训练指标、评价在第 1/2/3 次分别产生真实指标与 last；终端显示的最近评价分别为第 1/2 次，CSV、JSONL 与 SummaryWriter 替身的实际步一致。保留真实零/未定义距离及双精度标量、中文输出路径、失败窗口、取消、已有权重保护、已提交权重后的事件失败与标量关闭失败不产生虚假完成。评价采用高 EOS 初始偏置的实际空 EOS 路径，不是自主学习证据。宿主 spreadsheet warmup 警告不影响测试退出码。
+
+**边界与待验：** 当前无 CUDA、目标 Windows、真实工业数据，tensorboard 与 plyfile 未安装。最终目标联调应安装真实依赖，运行短正式训练并用 TensorBoard EventAccumulator/UI 读回 train/loss、loss_plate、loss_eos、lr/*、train/grad_norm 及 evaluation/*，核对实际 global_update、原 DT_DOUBLE 距离/grad_norm、null 缺点与真实零、阶段末/评价独立节奏，并观察真实训练终端及中文路径、评价和模型文件。本轮仅验证实际 CPU 训练与 SummaryWriter 替身，未验证真实 event 文件、UI 曲线、目标 GPU 性能或工业学习；未重跑整仓历史测试。既有 Windows/CUDA BF16、正式容量、真实工业自主 EOS、第三方 PLY、部署、R11 等必要待验继续开放，不额外设立独立工程审计轮。
+
+**下一轮：** R71 / EC-421 / v4.1.421，性能诊断收敛。按原计划处理独立诊断与测量，不提前修改其他生产逻辑。
+
 ## R69 / EC-419 · PLY 及导出工作区
 
 **生产变化：** R69 将矩形中面与实体 PLY 顶点统一为原生 NumPy FP64 列轴公式 `c + R @ local_corner`，使用原始半长宽和半厚度、固定循环角点次序及全局板索引；删除顶点候选扫描、低字/精确 dyadic 恢复，并物理移除最后一个消费者已迁移的 `rgformer/_fp64_words.py`。独立 PLY 与联合 JSON/PLY 共用顶点块、面块及 header 构造，无色连续 little-endian FP64 XYZ 直接写入，颜色按板广播至 packed RGB 字段，面模板使用 int32、直接写入 packed 面索引字段，不另建完整 int64 索引块或序列化 bytes 副本。保持 4096 板/点数值分块、联合导出每块 CPU FP32 Plate 仅提升一次、原参考 FP64、原全量 XYZ 的顺序/重复点/已存 FP32 值（包括 signed zero）、真实序列化坐标有限性、8 顶点 12 外向三角面及 4 顶点 2 中面三角面、空网格、可选颜色及可视化、R68 私有暂存/逐文件独占发布及原失败分类。网络、生成、正式评价、JSON schema、配置和 CLI 不变。
@@ -1190,4 +1200,4 @@ python diagnose.py train --config "configs/smoke.yaml" --device cpu --ema-device
 
 ## 当前施工判断
 
-EC-419 是当前生产基线（R69 PLY 及导出工作区完成），EC-350 为历史功能基线。R01–R69 已完成代码施工，R70–R80 尚未施工。第三方 PLY、真实工业评价及导出时间/RSS、目标 Windows/CUDA、正式容量、真实学习、自主 EOS、日志及部署仍待统一验收。下一轮 R70 / EC-420 / v4.1.420，训练日志精简。按原计划处理 JSONL、CSV、TensorBoard 及真实训练指标，不提前改动本轮之外的生产逻辑。
+EC-420 是当前生产基线（R70 训练日志精简完成），EC-350 为历史功能基线。R01–R70 已完成代码施工，R71–R80 尚未施工。真实 TensorBoard event/第三方 PLY、目标 Windows/CUDA、正式容量、真实工业学习、自主 EOS、工业评价/导出及部署仍待统一验收。下一轮 R71 / EC-421 / v4.1.421，性能诊断收敛；按原计划继续。

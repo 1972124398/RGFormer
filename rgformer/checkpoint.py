@@ -441,11 +441,13 @@ class CheckpointWriter:
         # inconsistent reports. No alternative metric or ranking math.
         _require(reduce_fixed_samples(report.samples, report.source, report.rules) == report.metrics,
                  "formal evaluation summary disagrees with sample rows")
-        common = {
-            "schema_version": SCHEMA_VERSION, "run_id": self.run_id,
-            "inference_config": inference, "evaluation_config": evaluation,
+        position = {
             "stage": record.stage, "stage_index": record.stage_index,
             "global_update": record.global_update, "stage_update": record.stage_update,
+        }
+        common = {
+            "schema_version": SCHEMA_VERSION, "run_id": self.run_id,
+            "inference_config": inference, "evaluation_config": evaluation, **position,
             "weights_kind": report.weights_kind, "evaluation_source": deepcopy(report.source),
             "evaluation_metrics": deepcopy(report.metrics),
         }
@@ -457,12 +459,12 @@ class CheckpointWriter:
         if best is not None:
             validate_checkpoint(best)
         best_report = deepcopy(report) if improved else None
-        self._emit("evaluation", stage=record.stage, stage_index=record.stage_index,
-                   global_update=record.global_update, stage_update=record.stage_update,
-                   weights_kind=report.weights_kind, eos_threshold=report.eos_threshold,
-                   evaluation_source=deepcopy(report.source), evaluation_rules=deepcopy(report.rules),
-                   metrics=deepcopy(report.metrics), samples=deepcopy(list(report.samples)),
-                   improved=improved)
+        if self.on_event is not None:
+            self._emit("evaluation", **position,
+                       weights_kind=report.weights_kind, eos_threshold=report.eos_threshold,
+                       evaluation_source=deepcopy(report.source), evaluation_rules=deepcopy(report.rules),
+                       metrics=deepcopy(report.metrics), samples=deepcopy(list(report.samples)),
+                       improved=improved)
         committed = []
         pending = "best" if improved else "last"
 
@@ -484,9 +486,7 @@ class CheckpointWriter:
         except EvaluationCancelled as exc:
             try:
                 self._emit(
-                    "checkpoint_publication_cancelled", stage=record.stage,
-                    stage_index=record.stage_index, global_update=record.global_update,
-                    stage_update=record.stage_update,
+                    "checkpoint_publication_cancelled", **position,
                     published_checkpoint_types=list(committed),
                     pending_checkpoint_type=pending,
                     error_type=type(exc).__name__, error_message=str(exc),

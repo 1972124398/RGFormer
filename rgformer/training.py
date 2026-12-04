@@ -10,6 +10,7 @@ from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 from dataclasses import asdict, dataclass
 import logging
+import sys
 from pathlib import Path
 from traceback import clear_frames
 import uuid
@@ -378,7 +379,7 @@ class TrainingEngine:
             # The sampler's finite budget contains exactly U*A batches;
             # no additional sample is requested to detect a dataset tail.
         self.progress.require_complete_stage(stage)
-        emit("stage_complete", stage=stage.name, **asdict(self.progress))
+        emit("stage_complete", stage=stage.name, **vars(self.progress))
 
     @contextmanager
     def _run_resources(self):
@@ -415,12 +416,19 @@ class TrainingEngine:
         if on_event is not None and not callable(on_event):
             raise TypeError("on_event must be callable")
 
+        if on_event is None:
+            from .run_logging import _ProgressText
+            progress_text = _ProgressText(self.base_config["train"]["output"])
+            logger = logging.getLogger(__name__)
+
         def emit(event, **fields):
             record = {"event": event, "run_id": self.run_id, **fields}
             if on_event is not None:
                 on_event(record)
             else:
-                logging.getLogger(__name__).info("%s", record)
+                message = progress_text(record)
+                if message is not None:
+                    logger.info("%s", message)
 
         self.status = "running"
         try:
@@ -436,7 +444,7 @@ class TrainingEngine:
                     self._run_stage(stage, on_evaluation, emit)
             # The cleanup and the completion sink must both succeed before
             # this single-use run can be reported as completed.
-            emit("run_complete", **asdict(self.progress))
+            emit("run_complete", **vars(self.progress))
             self.status = "completed"
             return self
         except BaseException as exc:
@@ -448,7 +456,7 @@ class TrainingEngine:
             try:
                 emit("run_failed", status=self.status, error_type=type(exc).__name__,
                      error=str(exc), notes=list(getattr(exc, "__notes__", ())),
-                     **asdict(self.progress))
+                     **vars(self.progress))
             except BaseException as log_error:
                 exc.add_note(f"failure logging also failed: {log_error!r}")
             raise
@@ -468,11 +476,11 @@ def run_training(*, config: Path, output: Path | None = None) -> None:
     base = load_training_config(config, output=output)
     engine = TrainingEngine(base)
     writer = CheckpointWriter(base["train"]["output"], engine.run_id)
-    with RunLog(writer.output, engine.run_id) as logs:
+    with RunLog(writer.output, engine.run_id, console=sys.stdout) as logs:
         try:
             logs({"event": "run_created", "run_id": engine.run_id,
                   "config_path": str(Path(config).resolve()), "output": str(writer.output),
-                  "config": deepcopy(engine.base_config),
+                  "config": engine.base_config,
                   "planned_updates": sum(s.updates for s in engine.stages),
                   "planned_draws": sum(s.draws for s in engine.stages)})
             logs.start_scalar_logs()
