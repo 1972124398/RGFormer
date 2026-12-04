@@ -4,16 +4,26 @@
 
 | 项目 | 状态 |
 |---|---|
-| 工程版本 | `4.1.364` |
-| 当前生产基线 | `EC-364` |
-| 本轮输入 Git commit | `596b6737d4d74f036bd20d042daf5133237f5826` |
-| 最近完成 | `R14 / EC-364 / v4.1.364`（代码与 CPU smoke 完成） |
-| 下一轮计划 | `R15 / EC-365 / v4.1.365` |
+| 工程版本 | `4.1.365` |
+| 当前生产基线 | `EC-365` |
+| 本轮输入 Git commit | `b28cf4e90f022f32b4b0b62ae7c2d30d25a11e1f` |
+| 最近完成 | `R15 / EC-365 / v4.1.365`（代码与 CPU smoke 完成） |
+| 下一轮计划 | `R16 / EC-366 / v4.1.366` |
 | 唯一施工计划 | `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md` |
 | 正式技术规范 | `RGFormer_DESIGN_v4.1.1.md` |
 | 正式数据规范 | `RGFormer_DATA_SPEC_v1.1.1.md` |
 
-R01 曾建立真实 CPU smoke optimizer-update 基线；R14 代码任务已完成，10 项直接相关 CPU 功能测试和一次实际 smoke update 通过。版本递增仅标识计划内施工完成，不代表模型已经从真实工业数据学会或收敛。
+R01 曾建立真实 CPU smoke optimizer-update 基线；R15 代码任务已完成，30 项直接相关 CPU 功能测试和一次实际 smoke update 通过。版本递增仅标识计划内施工完成，不代表模型已经从真实工业数据学会或收敛。
+
+## R15 实际施工结果
+
+- `geometry.py` 使用唯一 `_relative_midplane_corners` 原生 FP32 内核：`MIDPLANE_CORNER_SIGNS` 与半长宽广播，沿 R 的前两列作元素乘积并求和；世界中面角点最后加中心，保持 `(-,-),(+,-),(+,+),(-,+)` 顺序。实体下/上四角各沿第三列偏移 `-h/2`、`+h/2`，然后加中心；h 是完整厚度，不是半厚度。元素乘积路径不受 BF16 autocast 或 CUDA matmul 低精度选择影响。支持空 N、非连续张量和正常 autograd；真正参与的非法几何仍可见。
+- `history_geometry` 在同一 FP32 上下文复用相对角点内核，固定特征仍按中心 XYZ、降序 L/W、h、nnᵀ 六分量组织；共享 corner MLP、mean/max、历史 token 和跨步 live 梯度不变。保留八种 D4 物理等价性（法向反转交换实体两面）及原顺序。未改变模型参数、配置、数据、CLI、预测 guard 或评价/导出 schema。
+- 删除 `_corner_diagonals`、`_recover_product_pair`、`_CornerForwardAD`、角点专用精确 JVP/整数恢复及其独占辅助/import；不删除损失内部的 `_prepare_corner_products`、`_recover_corner_products`、half-units、Hungarian、配对重算等仍使用的实现，按 R17–R24 迁移。损失现在读取普通 FP32 相对角点；不承诺被退役的单角点极端抵消和专用高阶精确恢复。
+- 更新相关功能测试：一般旋转非等边厚板、独立 FP64 公式与普通一阶梯度、checkpoint/BF16、八种 D4、真实 history mean/max 与跨步梯度。R12 曾记录的两个 R08 旧极端 history mean 用例在本轮处理：退役溢出/精确极端均值专项，另一项改用普通有符号均值及真实投影/反向，均非继续待验的生产要求。
+- 30 项直接相关 CPU 测试通过（22 项基础几何、4 项 Decoder 历史功能、1 项固定 K/V 与跨步梯度、3 项普通 D4/Hungarian 配对及梯度，0 失败、0 跳过）。未运行完整历史套件；仍属于后续损失轮的旧专项不在本轮批量改写。
+- Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0，CUDA 不可用。同步版本后，在独立临时目录运行 `python diagnose.py train --config configs/smoke.yaml --device cpu --ema-device cpu --updates 1 --skip-generation`，`status=completed`，版本 4.1.365、参数量 995171、h0=0.02；抽到 `sample_004`（64 有效点、1 板）及 `sample_005`（3 有效点、2 板），5 次 decode step、2 次 backward、1 次 AdamW step、Weight EMA 更新。总 loss `0.4004482925`、Plate `0.2877392918`、EOS `1.1270900369`、grad_norm `0.2804075480`，与 EC-364 smoke 记录一致。CPU update interval 1.232 s（2 threads，不作性能比较）。生成跳过；不证明自主 EOS 或真实学习/收敛。诊断产物未打包。
+- 目标 Windows/CUDA BF16、正式容量、真实数据学习、自主 EOS、既有部署/日志事项仍待统一验证。无需为已退役的角点极端精确恢复或专用高阶 AD 增加专项。
 
 ## R14 实际施工结果
 
@@ -142,6 +152,7 @@ R01 曾建立真实 CPU smoke optimizer-update 基线；R14 代码任务已完�
 
 | 版本 / EC | 实际结果 | 尚未证明的内容 |
 |---|---|---|
+| v4.1.365 / EC-365 | 普通 FP32 中面/完整厚度实体角点、D4 历史几何与 live 梯度；30 项相关 CPU 测试通过、实际 AdamW/EMA update 完成 | 目标 CUDA/BF16、正式容量、真实学习、自主 EOS；完整历史测试未运行，损失旧辅助按 R17–R24 迁移 |
 | v4.1.364 / EC-364 | L/W/h 原生 FP32 合并参数化与稳定尺寸初始化；10 项相关 CPU 测试通过、实际 AdamW/EMA update 完成 | 目标 CUDA/BF16、正式容量、真实学习、自主 EOS；完整历史测试未运行 |
 | v4.1.363 / EC-363 | DESIGN 6D 旋转原生 FP32 单位化/回退/正交化；27 项相关 CPU 测试通过、实际 AdamW/EMA update 完成 | 目标 CUDA/BF16、正式容量、真实学习、自主 EOS；完整历史测试未运行 |
 | v4.1.362 / EC-362 | 原生 FP32 点积、叉积与投影；32 项相关 CPU 测试通过、实际 AdamW/EMA update 完成 | 目标 CUDA/BF16、正式容量、真实学习；Decoder tail 暂留 |
@@ -164,7 +175,7 @@ R01 曾建立真实 CPU smoke optimizer-update 基线；R14 代码任务已完�
 
 ## 环境与真实训练状态
 
-R01–R10、R12–R14 的实际 CPU 施工环境为 Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，不具备目标 CUDA 验证条件。R11 当轮环境缺少 PyTorch，未执行其全部指定距离验证；R12–R14 已在有 PyTorch 的环境完成各自相关测试和实际 CPU smoke，R11 剩余待验按 `DEFERRED_VALIDATION.md` 合并处理。
+R01–R10、R12–R15 的实际 CPU 施工环境为 Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，不具备目标 CUDA 验证条件。R11 当轮环境缺少 PyTorch，未执行其全部指定距离验证；R12–R15 已在有 PyTorch 的环境完成各自相关测试和实际 CPU smoke，R11 剩余待验按 `DEFERRED_VALIDATION.md` 合并处理。
 
 目标环境为 Windows 11 / Python 3.11 / PyTorch 2.10.0 官方 cu128 / RTX 50 系列单卡，尚需在实际设备确认安装、CUDA、BF16 和运行兼容性。
 
@@ -185,8 +196,8 @@ R01–R10、R12–R14 的实际 CPU 施工环境为 Linux / Python 3.13.5 / PyTo
 - 已将活动状态、近期报告和待验事项压缩为当前有效信息。
 - 旧审计清单、重复施工检查报告、旧方案及样例校验脚本退出活动目录；Git 历史仍可追溯。
 - 尚有关联的历史测试源码继续保留至后续迁移轮；R08 与 R09 分别将已退役的池化、消息归约极端精确舍入/高阶 AD 专项替换为普通公式与真实调用方测试。
-- `VERSION` 与 `rgformer.__version__` 已同步更新为 `4.1.364`；本轮真实诊断已报告该版本。
+- `VERSION` 与 `rgformer.__version__` 已同步更新为 `4.1.365`；本轮真实诊断已报告该版本。
 
-## 下一步：R15 / EC-365
+## 下一步：R16 / EC-366
 
-按 v4.1 计划迁移 `geometry.py:midplane_corners`、`solid_corners`、`history_geometry`、`_CornerForwardAD` 的中面/实体角点及历史不变特征；用符号矩阵、半尺寸与列轴广播直接计算，保留完整厚度、中面角点顺序、D4 不变性及普通几何梯度。仍被匹配/损失使用的旧辅助只保留至对应迁移轮。继续按真实功能与必要运行证据推进。
+按 v4.1 计划集中 `Plate` 结构和必要 shape/dtype/device 边界检查，训练合并检查全部 N+1 EOS 与实际 N 个 ADD raw/参数化几何、终端不检查未使用几何；生成每步检查 EOS，仅 ADD 检查候选。保留真实异常可见性与合法退化/零/空语义，复用共用小容量训练诊断；不新增工程审计框架。不提前迁移 R17–R24 损失后端。

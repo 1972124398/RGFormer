@@ -17,8 +17,7 @@ from .components import (_repair_selected_product_sum,
 from ._fp32_words import (_two_sum, _mantissa_product_parts, add_words, sum_words,
                           _exact_six_product_sum, _accumulate_fp32_products,
                           _carry_product_digits, _radix_magnitude,
-                          _unsigned_radix_product, _round_signed_std_ratio,
-                          _round_fp32_radix)
+                          _unsigned_radix_product, _round_signed_std_ratio)
 from .numeric_contract import require_fp32_scalar
 
 EPS = 1e-6
@@ -374,36 +373,6 @@ def local_to_world(plate: Plate, points: torch.Tensor) -> torch.Tensor:
 def world_to_local(plate: Plate, points: torch.Tensor) -> torch.Tensor:
     with fp32(points):
         return torch.matmul(points.float() - plate.center.float().unsqueeze(-2), plate.rotation.float())
-
-
-def _recover_product_pair(left: torch.Tensor, right: torch.Tensor,
-                          active: torch.Tensor, subtract: bool | torch.Tensor):
-    """Recover a cancelling pair of finite normal products in common units.
-
-    The final dimension of left/right indexes the two products. `active`
-    identifies their close-magnitude cancellation, not a learned mask.
-    `subtract` may be a fixed operation or a per-coordinate choice. Inactive
-    lanes are neutralized before the exponent/TwoProduct arithmetic.
-    """
-    mask = active[..., None]
-    high, low, exponent = _mantissa_product_parts(
-        torch.where(mask, left, 0.0), right.masked_fill(~mask, 0.0))
-    common = exponent.amax(-1)
-    shift = exponent - common[..., None]
-    hi0, hi1 = torch.ldexp(high, shift).unbind(-1)
-    lo0, lo1 = torch.ldexp(low, shift).unbind(-1)
-    if isinstance(subtract, bool):
-        if subtract:
-            hi1, lo1 = -hi1, -lo1
-    else:
-        hi1 = torch.where(subtract, -hi1, hi1)
-        lo1 = torch.where(subtract, -lo1, lo1)
-    # High terms in the selected region have a close, opposing magnitude.
-    # Add their exact subtraction to the low-part difference before one
-    # restoration of the original scale.
-    mantissa = (hi0 + hi1) + (lo0 + lo1)
-    outer = common.clamp(-126, 126)
-    return torch.ldexp(torch.ldexp(mantissa, common - outer), outer)
 
 
 @torch.no_grad()
@@ -923,244 +892,35 @@ def _rotation_cross(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
         return torch.linalg.cross(a.float(), b.float(), dim=-1)
 
 
-def _corner_diagonals(half_extent: torch.Tensor, axes: torch.Tensor):
-    """The two signed diagonals of the relative four-corner rectangle.
-
-    For a normal finite near-cancellation, two rounded axis products can
-    agree although the actual represented inputs give a nonzero
-    residual. Recover their low parts in common binary units before
-    rounding the cancelled diagonal. This protects real rotated
-    rectangles at ordinary normalized scales, not only wide geometry.
-    Ordinary components retain the FP32 two-product sum/difference.
-
-    The numerical correction is graph-free; the derivative remains that
-    of the original bilinear expression in the two extents and axes.
-    Explicit signed pairs also give central symmetry and equivariance to
-    signed axis exchange, independently of the chosen matmul precision.
-    """
-    half = half_extent[:, None, :]
-    products = half * axes
-    u, v = products.unbind(-1)
-    plus, minus = u + v, u - v
-
-    with torch.no_grad():
-        au, av = u.abs(), v.abs()
-        smaller = torch.minimum(au, av)
-        # Both products must be finite and normal. In the close range the
-        # subtraction of magnitudes is exact (Sterbenz); a signed diagonal
-        # is the cancelling one, irrespective of which axis is listed first.
-        near = (torch.isfinite(products).all(-1)
-                & (smaller >= torch.finfo(torch.float32).tiny)
-                & ((au - av).abs() <= smaller))
-        opposite = torch.signbit(u) != torch.signbit(v)
-        recovered = _recover_product_pair(half, axes, near, ~opposite)
-
-    if torch.is_grad_enabled() and products.requires_grad:
-        # Attach exactly the ordinary signed-product VJP (and its higher
-        # derivatives). Subtract identical finite values, not a rounded
-        # correction from the recovered answer. Inactive nonfinite lanes
-        # must never enter the auxiliary zero-valued expression.
-        live = torch.where(opposite, plus, minus).masked_fill(~near, 0.0)
-        recovered = recovered + (live - live.detach())
-    return (torch.where(near & opposite, recovered, plus),
-            torch.where(near & ~opposite, recovered, minus))
-
-
-def _midplane_corner_value(plate: Plate, relative: bool) -> torch.Tensor:
-    plus, minus = _corner_diagonals(
-        plate.extent.float() * 0.5, plate.rotation.float()[..., :, :2])
-    corners = torch.stack((-plus, minus, plus, -minus), dim=-2)
-    return corners if relative else corners + plate.center.float().unsqueeze(-2)
-
-
-def _solid_corner_value(plate: Plate) -> torch.Tensor:
-    middle = _midplane_corner_value(plate, False)
-    offset = 0.5 * plate.thickness.float() * plate.rotation.float()[..., :, 2]
-    return torch.cat((middle - offset.unsqueeze(-2),
-                      middle + offset.unsqueeze(-2)), dim=-2)
-
-
-# A local term budget, not a bound on total allocator use.
-_CORNER_JVP_REPAIR_ITEMS = 65536
-
-
-def _corner_direction(rotation, extent, thickness, dc, dr, de, dt,
-                      relative, solid):
-    """Analytic tangent of the signed physical corner coordinates.
-
-    Work from the *full* stored extents and directions. For each coordinate
-    the derivative is dc + 1/2 sum_j s_j (de_j R_j + e_j dR_j).
-    The half-unit is applied only after the joint signed reduction, including
-    dc for world coordinates. Selected finite factors are accumulated
-    exactly in 2**-298 units, then rounded in 2**-299 physical units.
-    Neither the primal corner repair nor its detached metadata is AD input.
-    """
-    signs = rotation.new_tensor(((-1., -1.), (1., -1.),
-                                 (1., 1.), (-1., 1.)))
-    axes = 3 if solid else 2
-    if solid:
-        signs = torch.cat((
-            torch.cat((signs, -torch.ones_like(signs[:, :1])), -1),
-            torch.cat((signs, torch.ones_like(signs[:, :1])), -1)), 0)
-        extent = torch.cat((extent, thickness), -1)
-    rotation = rotation[..., :axes]
-    # A missing direction is not a tensor of zero factors: avoid inventing
-    # zero*Inf for inputs which do not participate in the local derivative.
-    if solid and (de is not None or dt is not None):
-        # Separate missing in-plane/thickness directions below.
-        sizes_and_directions = (
-            (slice(0, 2), de), (slice(2, 3), dt))
-    else:
-        sizes_and_directions = ((slice(0, 2), de),)
-    if relative:
-        dc = None
-    banks = []
-    axis_terms = [None] * axes
-
-    def add_bank(left, right, start, stop):
-        # Inputs have shape [N,1,1,A] and [N,1,3,A]. Sign by
-        # negation rather than multiplication to preserve tiny factor words.
-        signed = torch.where(signs[None, :, None, start:stop] < 0,
-                             -right, right)
-        left, signed = torch.broadcast_tensors(left, signed)
-        products = left * signed
-        banks.append((left, signed, products))
-        for j, term in enumerate(products.unbind(-1), start):
-            axis_terms[j] = (term if axis_terms[j] is None
-                             else axis_terms[j] + term)
-
-    for sl, direction in sizes_and_directions:
-        if direction is not None:
-            add_bank(direction[:, None, None, :],
-                     rotation[:, None, :, sl], sl.start, sl.stop)
-    if dr is not None:
-        add_bank(extent[:, None, None, :], dr[:, None, :, :axes], 0, axes)
-
-    # Keep the in-plane pair tree invariant under a signed axis exchange.
-    def add_optional(left, right):
-        if left is None:
-            return right
-        if right is None:
-            return left
-        return left + right
-
-    plane = add_optional(axis_terms[0], axis_terms[1])
-    total = add_optional(plane, axis_terms[2]) if solid else plane
-    if dc is not None:
-        center = dc[:, None, :].expand(-1, signs.shape[0], -1)
-    else:
-        center = None
-    if total is None:
-        return (center if center is not None else
-                rotation.new_zeros((rotation.shape[0], signs.shape[0], 3)))
-    ordinary = add_optional(total * 0.5, center)
-
-    # All arithmetic below is selection/rounding metadata only. An exact
-    # signed sum includes twice dc before the final half-unit, but the
-    # ordinary analytic path never doubles a representable center direction.
-    with torch.no_grad():
-        info = torch.finfo(torch.float32)
-        mass = torch.zeros_like(ordinary)
-        tiny_product = torch.zeros_like(ordinary, dtype=torch.bool)
-        finite = torch.ones_like(tiny_product)
-        for left, right, product in banks:
-            mass = mass + product.detach().abs().sum(-1)
-            tiny_product |= (_stored_fp32_nonzero(left)
-                             & _stored_fp32_nonzero(right)
-                             & (product.detach().abs() <= 2 * info.tiny)).any(-1)
-            finite &= (torch.isfinite(left) & torch.isfinite(right)).all(-1)
-        if center is not None:
-            c = center.detach().unsqueeze(-1)
-            two = torch.full((), 2., device=c.device, dtype=c.dtype).expand_as(c)
-            banks.append((c, two, None))
-            mass = mass + 2 * center.detach().abs()
-            finite &= torch.isfinite(center)
-        result = ordinary.detach().abs()
-        # Compare the *physical* result with the numerator's mass/2.
-        # Include every nonzero tiny product, early overflow and upper
-        # binade, and near cancellation (including center/normal terms).
-        risk = (tiny_product | ~torch.isfinite(mass)
-                | ~torch.isfinite(result)
-                | ((mass > 0) & (result <= mass / 6))
-                | ((mass > 0) & (result <= info.tiny))
-                | (result >= 2.0 ** 127))
-        indices = (finite & risk).reshape(-1).nonzero(as_tuple=True)[0]
-        if indices.numel() == 0:
-            return ordinary
-        terms = sum(left.shape[-1] for left, _, _ in banks)
-        row_chunk = max(1, _CORNER_JVP_REPAIR_ITEMS // terms)
-        values = []
-        for start in range(0, indices.numel(), row_chunk):
-            ids = indices[start:start + row_chunk]
-            ix = torch.unravel_index(ids, ordinary.shape)
-            digits = torch.zeros((ids.numel(), 21), device=rotation.device,
-                                 dtype=torch.int64)
-            for left, right, _ in banks:
-                _accumulate_fp32_products(digits, left.detach()[ix],
-                                          right.detach()[ix])
-            values.append(_round_fp32_radix(digits, -299))
-        repaired = torch.cat(values)
-    # Ordinary live expression supplies reverse-on-forward mixed derivatives.
-    return _SelectedGradientValues.apply(ordinary, indices, repaired)
-
-
-class _CornerForwardAD(torch.autograd.Function):
-    """Attach an analytic direction without replacing the original VJP.
-
-    The first argument is the corner value computed from unpacked primals
-    with its original reverse graph intact. No numerical recovery code
-    sees a dual; the remaining inputs supply the independent corner JVP.
-    """
-
-    @staticmethod
-    def forward(ctx, value, center, rotation, extent, thickness, relative, solid):
-        ctx.save_for_forward(rotation, extent, thickness)
-        ctx.set_materialize_grads(False)
-        ctx.relative, ctx.solid = relative, solid
-        return value.clone()
-
-    @staticmethod
-    def backward(ctx, grad_output):
-        # Only the already-connected primal graph receives the VJP.
-        return grad_output, None, None, None, None, None, None
-
-    @staticmethod
-    def jvp(ctx, _dvalue, dc, dr, de, dt, _relative, _solid):
-        rotation, extent, thickness = ctx.saved_tensors
-        with fp32(rotation):
-            return _corner_direction(rotation, extent, thickness, dc, dr, de, dt,
-                                     ctx.relative, ctx.solid)
-
-
-def _plate_corners(plate: Plate, *, relative: bool, solid: bool):
-    # Preserve the original no-dual graph, including its compensation and
-    # checkpoint VJP. Only participating geometry fields can select the
-    # dual entry. Cast before unpacking so the FP32 precision boundary
-    # applies consistently to the stored primal and tangent.
-    fields = (plate.center, plate.rotation, plate.extent, plate.thickness)
-    active = (not relative, True, True, solid)
-    if not any(use and torch.autograd.forward_ad.unpack_dual(x).tangent is not None
-               for use, x in zip(active, fields)):
-        return (_solid_corner_value(plate) if solid else
-                _midplane_corner_value(plate, relative))
-    fields = tuple(x.float() for x in fields)
-    primal = Plate(*(torch.autograd.forward_ad.unpack_dual(x).primal
-                     for x in fields))
-    value = (_solid_corner_value(primal) if solid else
-             _midplane_corner_value(primal, relative))
-    return _CornerForwardAD.apply(value, *fields, relative, solid)
+def _relative_midplane_corners(plate: Plate) -> torch.Tensor:
+    """FP32 signed half-extents projected onto the two column axes."""
+    half = plate.extent.float() * 0.5
+    signs = half.new_tensor(MIDPLANE_CORNER_SIGNS)
+    local = half.unsqueeze(-2) * signs  # [N,4,2]
+    axes = plate.rotation.float()[..., :, :2]
+    # Elementwise products keep geometry in ordinary FP32, independent of
+    # feature autocast or CUDA matmul precision. Sum the two axis terms.
+    return (local.unsqueeze(-2) * axes.unsqueeze(-3)).sum(dim=-1)
 
 
 def midplane_corners(plate: Plate, *, relative: bool = False) -> torch.Tensor:
     """[N,4,3], cyclic (-,-),(+,-),(+,+),(-,+)."""
     with fp32(plate.center):
-        return _plate_corners(plate, relative=relative, solid=False)
+        corners = _relative_midplane_corners(plate)
+        return corners if relative else corners + plate.center.float().unsqueeze(-2)
 
 
 def solid_corners(plate: Plate) -> torch.Tensor:
-    """[N,8,3]: cyclic four corners on -normal side, then +normal side."""
+    """[N,8,3]: cyclic four corners on -normal side, then +normal side.
+
+    Thickness is the full physical size; each face is h/2 from the middle.
+    """
     with fp32(plate.center):
-        return _plate_corners(plate, relative=False, solid=True)
+        middle = _relative_midplane_corners(plate)
+        offset = (plate.thickness.float() * 0.5
+                  * plate.rotation.float()[..., :, 2]).unsqueeze(-2)
+        corners = torch.cat((middle - offset, middle + offset), dim=-2)
+        return corners + plate.center.float().unsqueeze(-2)
 
 
 def history_geometry(plate: Plate) -> tuple[torch.Tensor, torch.Tensor]:
@@ -1172,7 +932,7 @@ def history_geometry(plate: Plate) -> tuple[torch.Tensor, torch.Tensor]:
         fixed = torch.cat((plate.center.float(),
                            plate.extent.float().sort(dim=-1, descending=True).values,
                            plate.thickness.float(), normal_outer), dim=-1)
-        return fixed, midplane_corners(plate, relative=True)
+        return fixed, _relative_midplane_corners(plate)
 
 
 @torch.no_grad()

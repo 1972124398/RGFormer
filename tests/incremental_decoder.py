@@ -153,59 +153,12 @@ class TestDecoderMath(unittest.TestCase):
             for x, y in zip(*results):
                 torch.testing.assert_close(x, y, rtol=0., atol=0.)
 
-    def test_history_corner_mean_finite_and_d4_consistent(self):
-        # Actual learned corner affine and history projection. Every encoded
-        # value, mathematical mean, max and final token is representable.
-        # Ordinary FP32 mean overflows the first lane; in the second lane
-        # cyclic orders of [large,1,-large,1] lose different residuals.
-        cfg = dict(corner_hidden_dims=[2], hidden_dims=[],
-                   activation="identity", dropout=0.0)
-        module = HistoryEncoder(2, cfg).eval()
-        with torch.no_grad():
-            module.corners.first.weight.copy_(
-                torch.tensor([[1e29, 0., 0.], [1., 1., 0.]]))
-            module.corners.first.bias.copy_(torch.tensor([1e38, 1.]))
-            module.history.first.weight.zero_()
-            module.history.first.bias.zero_()
-            module.history.first.weight[0, 12] = 1e-38
-            module.history.first.weight[1, 13] = 1.
-        plate = Plate(torch.zeros(1, 3), torch.eye(3)[None],
-                      torch.tensor([[2e8, 2e8]]), torch.ones(1, 1))
-        results = []
-        with torch.no_grad():
-            for swap in (False, True):
-                for su in (-1, 1):
-                    for sv in (-1, 1):
-                        u, v = plate.rotation[..., 0], plate.rotation[..., 1]
-                        extent = plate.extent
-                        if swap:
-                            u, v = v, u
-                            extent = extent.flip(-1)
-                        u, v = u * su, v * sv
-                        q = Plate(plate.center, torch.stack(
-                            (u, v, torch.cross(u, v, dim=-1)), dim=-1),
-                            extent, plate.thickness)
-                        fixed, corners = history_geometry(q)
-                        encoded = module.corners(corners)
-                        self.assertTrue(torch.isfinite(encoded).all())
-                        mean_ref = encoded.double().mean(dim=-2).float()
-                        self.assertEqual(mean_ref[0, 1].item(), .5)
-                        expected = module.history(torch.cat(
-                            (fixed, mean_ref, encoded.amax(dim=-2)), dim=-1))
-                        actual = module(q)
-                        self.assertTrue(torch.isfinite(actual).all())
-                        torch.testing.assert_close(actual, expected, rtol=2e-6, atol=0.)
-                        results.append(actual)
-        for actual in results[1:]:
-            torch.testing.assert_close(actual, results[0], rtol=0., atol=0.)
-
     def test_history_corner_signed_mean_reaches_real_history_projection(self):
         from torch.utils.checkpoint import checkpoint
 
         # A real two-layer corner MLP with one ReLU detector per physical
-        # corner. The actual stored features in cyclic order are
-        # [1, -1, 2**-25, 0]: opposite pairs lose the small residual unless
-        # their addition tails survive the final pair addition.
+        # corner. Encoded values [1, -1, .25, 0] exercise signed ordinary
+        # mean pooling through the final projection and checkpoint.
         cfg = dict(corner_hidden_dims=[4, 1], hidden_dims=[],
                    activation="relu", dropout=0.)
         devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
@@ -219,7 +172,7 @@ class TestDecoderMath(unittest.TestCase):
                             with self.subTest(device=device, bf16=bf16, swap=swap,
                                               su=su, sv=sv):
                                 module = HistoryEncoder(1, cfg).to(device)
-                                t = 2. ** -25
+                                t = .25
                                 with torch.no_grad():
                                     module.corners.first.weight.copy_(torch.tensor(
                                         [[-1., -1., 0.], [1., -1., 0.],
@@ -304,7 +257,14 @@ class TestDecoderMath(unittest.TestCase):
         q = parameterize_plate(other, 1e-6)
         actual = module(parameterize_plate(raw, 1e-6))
         with fp32(q.center):
-            fixed, corners = history_geometry(q)
+            n = q.rotation[..., :, 2]
+            nx, ny, nz = n.unbind(-1)
+            fixed = torch.cat((q.center, q.extent.sort(dim=-1, descending=True).values,
+                               q.thickness, torch.stack(
+                                   (nx*nx, ny*ny, nz*nz, nx*ny, nx*nz, ny*nz), -1)), -1)
+            signs = q.extent.new_tensor([[-1., -1.], [1., -1.], [1., 1.], [-1., 1.]])
+            corners = (q.extent.double()[:, None] * signs.double() * .5
+                       @ q.rotation.double()[..., :2].transpose(-1, -2)).float()
             encoded = reference.corners(corners)
             pooled = torch.cat((fixed, encoded.double().mean(dim=-2).float(),
                                 encoded.amax(dim=-2)), dim=-1)

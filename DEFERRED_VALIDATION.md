@@ -42,6 +42,12 @@ Native FP32 weighted message products and reductions completed ordinary CPU valu
 
 Native FP32 affine and complementary fusion, feature-dtype grouped residual gates, independent learned group parameters, both feature input gradients, mixed/empty masks, checkpoint and disabled paths passed the focused CPU tests. One real CPU AdamW/Weight EMA update completed with baseline-matching loss and gradient norm. Public gate affine/fusion exceptional cancellation and tail/higher-AD recovery are retired, not pending validation. Geometry EMA's private composite backward remains scheduled for R47–R48. During the existing target Windows/CUDA BF16 and production-capacity runs, confirm ordinary group-gate and FP32 fusion dtype transitions, two-branch gradients and real padding behavior; no new extreme-gradient validation is requested. The full historical suite and a fresh strict-load comparison were not run. CUDA is unavailable; `plyfile` and `tensorboard` are absent, so existing target deployment/logging tasks remain open. Real learning, autonomous EOS and formal capacity remain unverified.
 
+## R15 / EC-365 · 中面/实体角点与历史不变几何
+
+本轮 30 项直接相关 CPU 测试和真实 EC-365 smoke AdamW/Weight EMA update 完成。一般旋转非对称厚板的相对/世界中面、上下两面及完整 h、D4 八种表示（含法向反转交换实体两面）、独立公式普通一阶梯度、BF16 autocast、非连续/空 N、真实历史 mean/max、checkpoint、跨步梯度、普通 Hungarian 与配对重算均有本轮 CPU 证据。R12 所记两个 R08 旧极端 history mean 用例已在本轮按普通 FP32 契约退役/改写，不再列为待验。角点专用精确乘积恢复、极端切向和专用混合高阶 AD 已按计划退役；损失自己的旧精度辅助留 R17–R24，不为其新增独立的极端校验轮。
+
+目标 Windows/CUDA BF16 与正式容量运行时统一确认实际角点 FP32、历史跨步普通一阶梯度、正常 D4 及匹配后重算，不要求位级一致。生成跳过、CUDA 不可用，完整历史测试未执行；真实学习、自主 EOS、正式容量与既有 R11/部署/日志待验继续保留。未发现本轮普通训练核心阻塞。
+
 ## R14 / EC-364 · 正尺寸与预测参数
 
 本轮 10 项直接相关 CPU 功能测试已通过，L/W/h 原生 FP32 Softplus+floor、稳定反函数初始化、普通梯度、BF16 autocast 下五个真实 FP32 最终 Linear、raw12/EOS 独立、checkpoint 重算、非法配置及 h0 拒绝、严格加载不依赖新训练初始化均得到本轮实际证据。现有 smoke 入口完成 EC-364 的一次 AdamW/Weight EMA update（生成跳过）。不需要再建次正规/极端 bias 专项或逐轮重跑历史测试。
@@ -58,7 +64,7 @@ Native FP32 affine and complementary fusion, feature-dtype grouped residual gate
 
 R12 已在 CPU 环境完成 32 项直接相关测试及一次真实 smoke AdamW/Weight EMA update。普通 dot/cross 的极端抵消、次正规位级恢复与专用高阶 AD 已按施工计划退役，不属于待验事项。仅保留的 `right_tail` 旧 Decoder 路径已由 CPU 实际关系偏置和尾部联合投影测试覆盖。后续统一验证只需在目标 Windows/CUDA BF16 与正式容量真实训练中确认：普通 FP32 dot/cross 在 autocast 下输出精度正确、局部/世界投影列轴和真实坐标梯度正确、Decoder tail 过渡路径在目标设备可运行；不需要新增极端位级矩阵。
 
-全量 `incremental_decoder` 本轮未完整运行；探索性执行中两个 EC-358 旧四角均值极端用例失败，与 R12 代码无关，需在后续整理 R08 历史测试时处理，不应将其记作 R12 失败或目标设备待验。
+全量 `incremental_decoder` 本轮未完整运行；探索性执行中两个 EC-358 旧四角均值极端用例失败，与 R12 代码无关，当时应在后续整理 R08 历史测试时处理，不应将其记作 R12 失败或目标设备待验。R15 已按普通 FP32 契约退役/改写这两项，见 R15 记录。
 
 ## R11 / EC-361 · 距离与范数原生化（历史运行待验记录）
 

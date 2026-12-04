@@ -2,6 +2,25 @@
 
 本文件只保留当前基线及最近有效 EC 的摘要。EC-347 及此前的完整施工报告、历史检查输出和旧版记录均由 Git 历史追溯，不再持续累积到活动文档。
 
+## R15 / EC-365 · 中面角点、实体角点与历史不变特征
+
+**生产变化：**
+
+- `geometry.py` 使用唯一 `_relative_midplane_corners` 原生 FP32 内核：`MIDPLANE_CORNER_SIGNS` 与半长宽广播，沿 R 的前两列作元素乘积并求和；世界中面角点最后加中心，保持 `(-,-),(+,-),(+,+),(-,+)` 顺序。实体下/上四角各沿第三列偏移 `-h/2`、`+h/2`，然后加中心；h 是完整厚度，不是半厚度。元素乘积路径不受 BF16 autocast 或 CUDA matmul 低精度选择影响。支持空 N、非连续张量和正常 autograd；真正参与的非法几何仍可见。
+- `history_geometry` 在同一 FP32 上下文复用相对角点内核，固定特征仍按中心 XYZ、降序 L/W、h、nnᵀ 六分量组织；共享 corner MLP、mean/max、历史 token 和跨步 live 梯度不变。保留八种 D4 物理等价性（法向反转交换实体两面）及原顺序。未改变模型参数、配置、数据、CLI、预测 guard 或评价/导出 schema。
+- 删除 `_corner_diagonals`、`_recover_product_pair`、`_CornerForwardAD`、角点专用精确 JVP/整数恢复及其独占辅助/import；不删除损失内部的 `_prepare_corner_products`、`_recover_corner_products`、half-units、Hungarian、配对重算等仍使用的实现，按 R17–R24 迁移。损失现在读取普通 FP32 相对角点；不承诺被退役的单角点极端抵消和专用高阶精确恢复。
+- 更新相关功能测试：一般旋转非等边厚板、独立 FP64 公式与普通一阶梯度、checkpoint/BF16、八种 D4、真实 history mean/max 与跨步梯度。R12 曾记录的两个 R08 旧极端 history mean 用例在本轮处理：退役溢出/精确极端均值专项，另一项改用普通有符号均值及真实投影/反向，均非继续待验的生产要求。
+
+**实际验证：** 30 项直接相关 CPU 测试通过（22 项基础几何、4 项 Decoder 历史功能、1 项固定 K/V 与跨步梯度、3 项普通 D4/Hungarian 配对及梯度，0 失败、0 跳过）。未运行完整历史套件；仍属于后续损失轮的旧专项不在本轮批量改写。
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0，CUDA 不可用。同步版本后，在独立临时目录运行 `python diagnose.py train --config configs/smoke.yaml --device cpu --ema-device cpu --updates 1 --skip-generation`，`status=completed`，版本 4.1.365、参数量 995171、h0=0.02；抽到 `sample_004`（64 有效点、1 板）及 `sample_005`（3 有效点、2 板），5 次 decode step、2 次 backward、1 次 AdamW step、Weight EMA 更新。总 loss `0.4004482925`、Plate `0.2877392918`、EOS `1.1270900369`、grad_norm `0.2804075480`，与 EC-364 smoke 记录一致。CPU update interval 1.232 s（2 threads，不作性能比较）。生成跳过；不证明自主 EOS 或真实学习/收敛。诊断产物未打包。
+
+**边界：** 目标 Windows/CUDA BF16、正式容量、真实数据学习、自主 EOS、既有部署/日志事项仍待统一验证。无需为已退役的角点极端精确恢复或专用高阶 AD 增加专项。
+
+**下一轮：** R16 / EC-366 / v4.1.366，几何结构与有限值检查集中。
+
+---
+
 ## R14 / EC-364 · 正尺寸与预测参数
 
 **生产变化：**
@@ -250,4 +269,4 @@ python diagnose.py train --config "configs/smoke.yaml" --device cpu --ema-device
 
 ## 当前施工判断
 
-EC-364 是当前代码基线（R14 代码与 CPU smoke 完成），EC-350 是本计划的历史功能基线。R11 剩余运行事项仍按累计待验处理。项目已有主要网络、训练、评价、生成和部署模块，但真实学习、目标 GPU、正式容量和真实数据训练尚未完成验收。后续按 v4.1 计划推进代码精简与训练实用化，不以继续扩张专项验证作为目标。
+EC-365 是当前代码基线（R15 代码与 CPU smoke 完成），EC-350 是本计划的历史功能基线。R11 剩余运行事项仍按累计待验处理。项目已有主要网络、训练、评价、生成和部署模块，但真实学习、目标 GPU、正式容量和真实数据训练尚未完成验收。后续按 v4.1 计划推进代码精简与训练实用化，不以继续扩张专项验证作为目标。
