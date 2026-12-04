@@ -1,6 +1,6 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.335 / EC-335。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.338 / EC-338。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
@@ -3300,3 +3300,22 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu（CUDA 不可用），Geometry EMA �
 - `tests.geometry_metrics.TestVolumeMetrics.test_material_complete_coverage_preserves_ordered_shared_integral`
 - `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`
 - `python -m unittest -v test_core`（统一待验）
+
+## EC-338 · 材料 IoU 已认证目标块的有界精确前缀覆盖短路
+
+**实测与验证状态：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5。新增4项真实专项全部通过（0.368s）；独立进程 `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation` 共127项，126通过、1项 CUDA BF16 条件跳过、0失败/错误（21.941s，退出0）。实际输入 EC-337 与修改后 EC-338 生产 `_MaterialMembership.uncovered` 在 PCG64(338) 生成1025个源盒局部点、128个重叠目标、目标块128的同一算例中（没有单目标完整覆盖，前4个目标联合覆盖），精确核从 `(1025×128)` 变为 `(1025×4)`，精确点板对131200→4100（减少96.875%），两版均与完整窄相位穷举成员关系一致，未覆盖点均为空。专项覆盖部分命中、前缀全未命中、原序交错、奇数尾点、空间树叶组、正负补偿字及接触、真实范围溢出、组间取消和旋转重复板的完整共享积分。首次专项执行发现构造算例的目标坐标偏移符号错误，修正测试夹具后四项通过；没有放宽生产精度或断言。合成精确点板对数不是端到端加速或学习收益，未进行墙钟性能对比。非项目 spreadsheet runtime 启动预热告警未影响实际测试退出。
+
+**剩余边界：** 自主选定前缀4个目标、至少16个紧凑目标及8192点板对为内部工作策略，不是正式参数、板数上限、采样限制、容差或积分近似。原区间/树准入不变；只有已筛选且全部行有限认证的查询可使用短路。前缀选择固定为原序前4个，不保证最优覆盖；低命中率可能增加一次精确调用和点索引开销，最坏精确点板对数不变。不改变混合/全不确定精确路径，不宣称修复全部已有数值边界或任意模型提速。目标 Windows/Python3.11/PyTorch2.10.0 cu128、CUDA BF16、真实长模型/数据库、实际材料 IoU 耗时与峰值 RSS、完整 test_core、TensorBoard/第三方 PLY 与 P5 集中待验；保留 EC-01 至 EC-337 全部有效待验。
+
+- 目标 Windows/NumPy 实测前缀全部/部分/零命中、树叶组、原序与尾点、真实旋转高低字、接触与混合范围异常、取消，核对完整积分与正式/独立评价一致性。
+- 真实板数分布下记录前缀命中率、精确对数、紧凑点工作区、实际材料 IoU 耗时及峰值 RSS；完整 test_core、目标 CUDA BF16、真实训练与 P5 集中验收。
+
+### 专项入口
+
+- `tests.geometry_metrics.TestVolumeMetrics.test_material_certified_prefix_resolves_partial_and_complete_hits`
+- `tests.geometry_metrics.TestVolumeMetrics.test_material_certified_prefix_keeps_tails_ranges_and_cancel`
+- `tests.geometry_metrics.TestVolumeMetrics.test_material_certified_prefix_inherits_tree_leaf_banks`
+- `tests.geometry_metrics.TestVolumeMetrics.test_material_certified_prefix_preserves_rotated_ordered_integral`
+- `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`
+- `python -m unittest -v test_core`（统一待验）
+

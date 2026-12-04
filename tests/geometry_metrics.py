@@ -3280,6 +3280,201 @@ class TestSurfaceMetrics(unittest.TestCase):
 class TestVolumeMetrics(unittest.TestCase):
 
 
+
+    def test_material_certified_prefix_resolves_partial_and_complete_hits(self):
+        from rgformer import metrics
+        rng = np.random.Generator(np.random.PCG64(338))
+        n = 128
+        points = rng.uniform(-1., 1., (1025, 3))
+        points[:, 2] *= .1
+        points = points[rng.permutation(len(points))]
+        centers = np.zeros((n+1, 3))
+        centers[1:5, 0] = [-.45, .45, -.45, .45]
+        centers[5:, 0] = rng.uniform(-.6, .6, n-4)
+        frames = np.repeat(np.eye(3)[None], n+1, axis=0)
+        half = np.tile([.8, 1.2, .15], (n+1, 1))
+        half[0] = [1., 1., .1]
+        original = metrics._local_box_residual
+
+        def compare(expected_shapes):
+            block = metrics._material_block(
+                centers[0], frames[0], half[0], centers[1:], frames[1:], half[1:])
+            self.assertEqual(len(block[2]), n)
+            keep, covered, certain = metrics._material_tile_candidates(points, *block)
+            self.assertTrue(keep.all() and certain)
+            self.assertFalse(covered)
+            expected_hit = (original(points, *block) <= 0.).all(axis=-1).any(axis=1)
+            prefix_hit = (original(points, *(a[:4] for a in block)) <= 0.).all(axis=-1).any(axis=1)
+            observed = []
+            def observe(p, c, *args):
+                observed.append((p.copy(), len(c)))
+                return original(p, c, *args)
+            with patch.object(metrics, "_local_box_residual", new=observe):
+                actual = metrics._MaterialMembership(
+                    centers, frames, half, 0, n, None).uncovered(points, 1, n+1)
+            np.testing.assert_array_equal(actual.view(np.uint64),
+                                          points[~expected_hit].view(np.uint64))
+            self.assertEqual([(len(p), b) for p, b in observed],
+                             expected_shapes(prefix_hit))
+            np.testing.assert_array_equal(observed[0][0], points)
+            if len(observed) == 2:
+                np.testing.assert_array_equal(observed[1][0], points[~prefix_hit])
+            return prefix_hit, expected_hit
+
+        # No single box encloses the full interval, but the first four
+        # exact candidates jointly cover every actual source sample.
+        prefix, final = compare(lambda h: [(len(points), 4)])
+        self.assertTrue(prefix.all() and final.all())
+
+        # Duplicate early boxes cover only part of the source. The suffix
+        # can cover more points but must see only the unresolved original
+        # points, including the odd tail. Keep a genuinely uncovered set.
+        centers[1:5, 0] = -.45
+        centers[5:, 0] = .4
+        half[5:, 0] = .45
+        prefix, final = compare(lambda h: [(len(points), 4),
+                                           (int((~h).sum()), n-4)])
+        self.assertTrue(0 < prefix.sum() < final.sum() < len(points))
+
+        # A prefix may intersect the point bounding box without containing
+        # any actual sample (correlated x/y positions). No-hit must not
+        # discard or reorder any source point, nor repeat the prefix.
+        points[:, 1] = points[:, 0]
+        centers[1:5] = [0., .8, 0.]
+        half[1:5] = [.1, .1, .15]
+        prefix, final = compare(lambda h: [(len(points), 4), (len(points), n-4)])
+        self.assertFalse(prefix.any())
+        self.assertTrue(final.any())
+
+    def test_material_certified_prefix_keeps_tails_ranges_and_cancel(self):
+        from rgformer import metrics
+        rng = np.random.Generator(np.random.PCG64(338))
+        n = 32
+        points = rng.uniform(-.5, .5, (1025, 3))
+        points[:3] = [[.5, 0., 0.], [.5, 0., 0.], [.5, 0., 0.]]
+        c = np.zeros((n, 3))
+        c[:4, 0] = [.25, -.25, .25, -.25]
+        r = np.repeat(np.eye(3)[None], n, axis=0)
+        h = np.full((n, 3), .25)
+        h[:4, 1:] = .75
+        ct, rt = np.zeros_like(c), np.zeros_like(r)
+        ct[1, 0] = 2.**-58
+        ct[3, 0] = 2.**-58
+        rt[1, 0, 0] = 2.**-58
+        rt[3, 0, 0] = 2.**-58
+        # Tail-bearing suffix supplies the actual face contact for some
+        # points, but must not turn just-outside prefix faces into hits.
+        c[4] = [-.25, 0., 0.]
+        h[4] = [.25, .75, .75]
+        ct[4, 0] = -2.**-58
+        rt[4, 0, 0] = -2.**-58
+        block = c, r, h, ct, rt
+        original = metrics._local_box_residual
+        expected = (original(points, *block) <= 0.).all(axis=-1).any(axis=1)
+        prefix = (original(points, *(a[:4] for a in block)) <= 0.).all(axis=-1).any(axis=1)
+        self.assertFalse(prefix[0])
+        self.assertTrue(expected[0])
+        shapes = []
+        def observe(p, center, *args):
+            shapes.append((len(p), len(center)))
+            return original(p, center, *args)
+        with patch.object(metrics, "_local_box_residual", new=observe):
+            actual = metrics._material_block_hits(points, block, None)
+        np.testing.assert_array_equal(actual, expected)
+        self.assertEqual(shapes, [(len(points), 4), (int((~prefix).sum()), n-4)])
+
+        # Cancel at the prefix boundary, even if its exact union already
+        # solved all points; no suffix evaluation may begin.
+        points[:] = rng.uniform(-.49, .49, points.shape)
+        ct.fill(0.)
+        rt.fill(0.)
+        checks = 0
+        def cancel():
+            nonlocal checks
+            checks += 1
+            return checks == 3
+        shapes.clear()
+        with patch.object(metrics, "_local_box_residual", new=observe):
+            with self.assertRaisesRegex(KeyboardInterrupt, "geometry evaluation cancelled"):
+                metrics._material_block_hits(points, block, cancel)
+        self.assertEqual(shapes, [(len(points), 4)])
+
+        # The first four boxes jointly cover these points, but the last
+        # row has a real finite-range failure. A mixed certificate must
+        # execute the original dense bank, not the certified-prefix path.
+        points[:, 0] = np.linspace(-8.e307, 8.e307, len(points))
+        points[:, 1:] = 0.
+        c.fill(0.)
+        c[:4, 0] = [4.e307, -4.e307, 4.e307, -4.e307]
+        h.fill(1.)
+        h[:4, 0] = 4.1e307
+        h[4:, 0] = 1.e308
+        c[-1] = [1.3e308, 0., 0.]
+        keep, covered, certain = metrics._material_tile_candidates(points, *block)
+        self.assertTrue(keep.all())
+        self.assertFalse(covered or certain)
+        self.assertTrue((original(points, *(a[:4] for a in block)) <= 0.).all(axis=-1).any(axis=1).all())
+        shapes.clear()
+        with (patch.object(metrics, "_local_box_residual", new=observe),
+              np.errstate(over="raise", invalid="raise", under="ignore")):
+            with self.assertRaises((FloatingPointError, GeometryEvaluationError)):
+                metrics._material_block_hits(points, block, None)
+        self.assertEqual(shapes, [(len(points), n)])
+
+
+    def test_material_certified_prefix_inherits_tree_leaf_banks(self):
+        from rgformer import metrics
+        rng = np.random.Generator(np.random.PCG64(338))
+        n = 128
+        points = np.column_stack((rng.uniform(-.45,.45,1024),
+                                  np.linspace(-32.,32.,1024),
+                                  rng.uniform(-.02,.02,1024)))
+        points = points[rng.permutation(len(points))]
+        c = np.zeros((n,3))
+        c[:,0] = np.resize([-.2,.2], n)
+        r = np.repeat(np.eye(3)[None],n,axis=0)
+        h = np.tile([.3,3.,.1],(n,1))
+        block = c,r,h,np.zeros_like(c),np.zeros_like(r)
+        original = metrics._local_box_residual
+        expected = (original(points,*block) <= 0.).all(axis=-1).any(axis=1)
+        self.assertTrue(expected.any() and (~expected).any())
+        calls = []
+        def observe(p,center,*args):
+            calls.append((len(p),len(center)))
+            return original(p,center,*args)
+        with (patch.object(metrics,"_MATERIAL_PREFIX_MIN_PAIRS",10**12),
+              patch.object(metrics,"_local_box_residual",new=observe)):
+            dense_leaf = metrics._material_block_hits(points,block,None)
+        previous = list(calls)
+        calls.clear()
+        with patch.object(metrics,"_local_box_residual",new=observe):
+            actual = metrics._material_block_hits(points,block,None)
+        np.testing.assert_array_equal(actual,expected)
+        np.testing.assert_array_equal(dense_leaf,expected)
+        self.assertTrue(any(b == 4 for p,b in calls))
+        self.assertLess(sum(p*b for p,b in calls),sum(p*b for p,b in previous))
+        self.assertLessEqual(max(p for p,b in calls),metrics._MATERIAL_TILE_POINTS)
+
+    def test_material_certified_prefix_preserves_rotated_ordered_integral(self):
+        from rgformer import metrics
+        # Mixed rotations produce real high/low coefficient words.
+        # Duplicates and overlapping boxes exercise first-cover order,
+        # PCG64 draws, independent reference membership and final tails.
+        pred = [board(sizes=(2., 2., .4), rotation=rotation(.37, -.64))]
+        ref = [board(((-1 if j%2 else 1)*.4, 0., 0.), (1.7, 2.2, .5),
+                     rotation(.37+.004*j, -.64-.003*j)) for j in range(20)]
+        ref += [ref[0], ref[1]]
+        cfg = rules(volume_iou=True, volume_samples_per_plate=1025,
+                    surface_grid_size=1, seed=338)
+        chunks = GeometryChunks(1024, 128, 32)
+        with patch.object(metrics, "_MATERIAL_PREFIX_MIN_PAIRS", 10**12):
+            expected = evaluate_geometry(geometry(*pred), geometry(*ref), cfg,
+                                         chunks=chunks)
+        actual = evaluate_geometry(geometry(*pred), geometry(*ref), cfg,
+                                   chunks=chunks)
+        self.assertEqual(actual, expected)
+        self.assertTrue(0. < actual["volume_iou"] < 1.)
+
     def test_material_complete_tile_coverage_skips_dense_and_tree_pairs(self):
         from rgformer import metrics
         rng = np.random.Generator(np.random.PCG64(337))
@@ -3301,7 +3496,7 @@ class TestVolumeMetrics(unittest.TestCase):
                 h[:] = .015
                 h[17] = 2.
             block = c, r, h, ct, rt
-            keep, covered = metrics._material_tile_candidates(points, *block)
+            keep, covered, _ = metrics._material_tile_candidates(points, *block)
             self.assertTrue(keep[17] and covered)
             expected = (original(points, *block) <= 0.).all(axis=-1).any(axis=1)
             self.assertTrue(expected.all())
@@ -3326,7 +3521,7 @@ class TestVolumeMetrics(unittest.TestCase):
         h[0] = .25
         h[1] = .1
         block = c, r, h, np.zeros_like(c), np.zeros_like(r)
-        _, covered = metrics._material_tile_candidates(points, *block)
+        _, covered, _ = metrics._material_tile_candidates(points, *block)
         self.assertFalse(covered)
         expected = (original(points, *block) <= 0.).all(axis=-1).any(axis=1)
         self.assertTrue(expected[points[:, 0] < 0.].all())
@@ -3359,7 +3554,7 @@ class TestVolumeMetrics(unittest.TestCase):
         for tail in (2.**-58, -2.**-58, 0.):
             ct[0, 0] = tail
             rt[0, 0, 0] = tail
-            keep, covered = metrics._material_tile_candidates(points, *block)
+            keep, covered, _ = metrics._material_tile_candidates(points, *block)
             self.assertTrue(keep[0])
             self.assertFalse(covered)
             expected = (original(points, *block) <= 0.).all(axis=-1).any(axis=1)
@@ -3374,7 +3569,7 @@ class TestVolumeMetrics(unittest.TestCase):
         h[0] = [1.e308, 1., 1.]
         c[-1] = [1.3e308, 4., 0.]
         h[-1, 0] = 1.e308
-        keep, covered = metrics._material_tile_candidates(points, *block)
+        keep, covered, _ = metrics._material_tile_candidates(points, *block)
         self.assertTrue(keep[0] and keep[-1])
         self.assertFalse(covered)
         with np.errstate(over="raise", invalid="raise", under="ignore"):
@@ -3395,7 +3590,7 @@ class TestVolumeMetrics(unittest.TestCase):
                 nonlocal checks
                 checks += 1
                 return checks == 2
-            _, covered = metrics._material_tile_candidates(points, *block)
+            _, covered, _ = metrics._material_tile_candidates(points, *block)
             self.assertTrue(covered)
             with patch.object(metrics, "_local_box_residual", wraps=original) as narrow:
                 with self.assertRaisesRegex(KeyboardInterrupt, "geometry evaluation cancelled"):
@@ -3516,7 +3711,7 @@ class TestVolumeMetrics(unittest.TestCase):
         points = np.column_stack((np.linspace(0., 8.e307, 1024),
                                   np.zeros(1024), np.zeros(1024)))
         block = c,r,h,ct,rt
-        keep, _ = metrics._material_tile_candidates(points, *block)
+        keep, _, _ = metrics._material_tile_candidates(points, *block)
         self.assertTrue(keep[0] and keep[-1])
         self.assertFalse(keep[1:-1].any())
         with np.errstate(over="raise", invalid="raise", under="ignore"):
@@ -3624,7 +3819,7 @@ class TestVolumeMetrics(unittest.TestCase):
         rt[2, 0, 0] = -tiny
         rt[3, 0, 0] = tiny
         center[4, 1] = 4.
-        keep, _ = metrics._material_tile_candidates(points, center, relative, half, ct, rt)
+        keep, _, _ = metrics._material_tile_candidates(points, center, relative, half, ct, rt)
         self.assertTrue(keep[:4].all())
         self.assertFalse(keep[4])
         residual = metrics._local_box_residual(points, center, relative, half, ct, rt)
@@ -3650,7 +3845,7 @@ class TestVolumeMetrics(unittest.TestCase):
             block = metrics._material_block(centers[0], frames[0], half[0],
                                             centers[1:], frames[1:], half[1:])
             self.assertEqual(len(block[2]), n)
-            keep, _ = metrics._material_tile_candidates(local[-64:], *block)
+            keep, _, _ = metrics._material_tile_candidates(local[-64:], *block)
             self.assertTrue(keep[0])
             with self.assertRaises((FloatingPointError, GeometryEvaluationError)):
                 metrics._local_box_residual(local, *block)
@@ -3791,7 +3986,7 @@ class TestVolumeMetrics(unittest.TestCase):
         rt.fill(0.)
         wide = np.column_stack((np.linspace(-8.e307, 8.e307, 1025),
                                 np.zeros(1025), np.zeros(1025)))
-        keep, _ = metrics._material_tile_candidates(wide, *mixed)
+        keep, _, _ = metrics._material_tile_candidates(wide, *mixed)
         self.assertTrue(keep[0] and keep[-1])
         self.assertFalse(keep[1:-1].any())
         with np.errstate(over="raise", invalid="raise", under="ignore"):

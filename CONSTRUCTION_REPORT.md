@@ -1,3 +1,32 @@
+# RGFormer 施工证据 · v4.1.338 / EC-338
+
+## EC-338：材料 IoU 已认证目标块的有界精确前缀覆盖短路
+
+当前基线：v4.1.338 / EC-338；输入 v4.1.337 / `6b611908f8bb099524a7ddc5fc9a50048250c653`（ZIP SHA256 `5446e9bb16ad7507595f9454e32eebc4565a9eccbfb3a0a4b97c14ce8eff229d`）；下一次有效生产修复为 EC-339。
+
+**本轮生产优化：材料 IoU 已认证目标块的有界精确前缀覆盖短路。** 依据 DESIGN §1.1、§7.2–7.3，EC-337 能识别单目标完整区间覆盖，但多个重叠目标联合覆盖或部分覆盖时仍将全部点送入剩余目标窄相位。EC-338 在 `_material_tile_candidates` 复用已有逐行有限性认证并返回全行认证状态；在 `_material_block_hits` 已筛选的 dense 或空间树叶组中，仅对全部候选已认证且工作量达门槛的实际紧凑目标银行，先用原 FP64 精确核计算顺序前4个候选。全部点命中则跳过剩余目标；部分命中只对原序未命中点计算后缀；前缀全未命中直接使用原点数组计算后缀。前后缀不重复计算，组间检查取消，保留原索引、五组高低字及严格接触；任一不确定行禁用前缀短路并沿用完整精确回退。原整源筛选、空间树、完整覆盖证书、点板块、PCG64 样本及数量、首覆盖与联合列表顺序、材料 IoU 估计、C/Q/F、双向距离、best、网络、训练、配置和正式数据契约不变。
+
+**实测与验证状态：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5。新增4项真实专项全部通过（0.368s）；独立进程 `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation` 共127项，126通过、1项 CUDA BF16 条件跳过、0失败/错误（21.941s，退出0）。实际输入 EC-337 与修改后 EC-338 生产 `_MaterialMembership.uncovered` 在 PCG64(338) 生成1025个源盒局部点、128个重叠目标、目标块128的同一算例中（没有单目标完整覆盖，前4个目标联合覆盖），精确核从 `(1025×128)` 变为 `(1025×4)`，精确点板对131200→4100（减少96.875%），两版均与完整窄相位穷举成员关系一致，未覆盖点均为空。专项覆盖部分命中、前缀全未命中、原序交错、奇数尾点、空间树叶组、正负补偿字及接触、真实范围溢出、组间取消和旋转重复板的完整共享积分。首次专项执行发现构造算例的目标坐标偏移符号错误，修正测试夹具后四项通过；没有放宽生产精度或断言。合成精确点板对数不是端到端加速或学习收益，未进行墙钟性能对比。非项目 spreadsheet runtime 启动预热告警未影响实际测试退出。
+
+**剩余边界：** 自主选定前缀4个目标、至少16个紧凑目标及8192点板对为内部工作策略，不是正式参数、板数上限、采样限制、容差或积分近似。原区间/树准入不变；只有已筛选且全部行有限认证的查询可使用短路。前缀选择固定为原序前4个，不保证最优覆盖；低命中率可能增加一次精确调用和点索引开销，最坏精确点板对数不变。不改变混合/全不确定精确路径，不宣称修复全部已有数值边界或任意模型提速。目标 Windows/Python3.11/PyTorch2.10.0 cu128、CUDA BF16、真实长模型/数据库、实际材料 IoU 耗时与峰值 RSS、完整 test_core、TensorBoard/第三方 PLY 与 P5 集中待验；保留 EC-01 至 EC-337 全部有效待验。
+
+### 生产实现及专项入口
+
+- `rgformer/metrics.py::_material_tile_candidates`：返回复用现有区间的全行范围认证，原严格拒绝及完整覆盖证书保持。
+- `_material_block_hits`：原序前缀精确命中后仅保留未解决点；已认证 dense 与树叶组共用，任一不确定行回退原完整核，组间检查取消。
+- `tests/geometry_metrics.py`：新增四项真实专项，既有私有证书调用同步解包，原成员关系、误差及范围异常覆盖保持。
+- 自主选择：解决已复现的联合/部分覆盖后的无效精确点板工作，不改评分数学、正式参数或添加工程门禁。
+
+- `tests.geometry_metrics.TestVolumeMetrics.test_material_certified_prefix_resolves_partial_and_complete_hits`
+- `tests.geometry_metrics.TestVolumeMetrics.test_material_certified_prefix_keeps_tails_ranges_and_cancel`
+- `tests.geometry_metrics.TestVolumeMetrics.test_material_certified_prefix_inherits_tree_leaf_banks`
+- `tests.geometry_metrics.TestVolumeMetrics.test_material_certified_prefix_preserves_rotated_ordered_integral`
+- `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`
+- `python -m unittest -v test_core`（统一待验）
+
+
+---
+
 # RGFormer 施工证据 · v4.1.337 / EC-337
 
 ## EC-337：材料 IoU 实际三维点组的保守完整覆盖判定

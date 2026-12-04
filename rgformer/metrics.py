@@ -1742,11 +1742,17 @@ _MATERIAL_TILE_MIN_PAIRS = 16384
 # Parent screens amortize their interval work across at least four
 # nominal leaf tiles; the existing pair threshold also applies.
 _MATERIAL_TREE_MIN_LEAVES = 4
+# A small exact prefix can settle many points in overlapping target banks.
+# Only attempt it after certifying the entire reached coordinate range.
+# These are internal work thresholds, not limits on boards or samples.
+_MATERIAL_PREFIX_MIN_PAIRS = 8192
+_MATERIAL_PREFIX_MIN_TARGETS = 16
+_MATERIAL_PREFIX_TARGETS = 4
 
 
 def _material_tile_candidates(points, center_local, relative, half,
                               center_tail, relative_tail):
-    """Return (possible target mask, certified complete tile coverage).
+    """Return (possible target mask, complete coverage, all rows certified).
 
     Work in the *actual* three-dimensional target frames. Outward bounds
     enclose both the ordinary projection and its compensated coefficients
@@ -1804,9 +1810,10 @@ def _material_tile_candidates(points, center_local, relative, half,
         # coordinates. Strict interior proves both signed face residuals
         # nonpositive. All rows must be range-certified: the old dense
         # query would read even a disjoint, uncertain row in this block.
-        covered = bool(certain.all() and
+        all_certain = bool(certain.all())
+        covered = bool(all_certain and
                        np.any(((lower > -half) & (upper < half)).all(axis=1)))
-    return ~(certain & separated), covered
+    return ~(certain & separated), covered, all_certain
 
 
 def _material_block_hits(local, block, cancelled):
@@ -1816,6 +1823,32 @@ def _material_block_hits(local, block, cancelled):
     def dense(points, candidates=block):
         residual = _local_box_residual(points, *candidates)
         return (residual <= 0.).all(axis=-1).any(axis=1)
+
+    def screened_hits(points, candidates, all_certain):
+        # Membership is an existential query. Once a point is covered by
+        # an exact prefix, none of the remaining *range-certified* rows
+        # can change its result. Never apply this to mixed or uncertain
+        # banks: even an already covered point must reach those rows so
+        # that a genuine local-coordinate failure is still observable.
+        n_targets = len(candidates[2])
+        if (not all_certain or n_targets < _MATERIAL_PREFIX_MIN_TARGETS
+                or n_targets <= _MATERIAL_PREFIX_TARGETS
+                or len(points) * n_targets < _MATERIAL_PREFIX_MIN_PAIRS):
+            return dense(points, candidates)
+        prefix = tuple(a[:_MATERIAL_PREFIX_TARGETS] for a in candidates)
+        rest = tuple(a[_MATERIAL_PREFIX_TARGETS:] for a in candidates)
+        hit = dense(points, prefix)
+        _check_cancelled(cancelled)
+        if hit.all():
+            return hit
+        if not hit.any():
+            # No compaction or extra point copy on a poor prefix.
+            return dense(points, rest)
+        # Keep the original point order and all five aligned coefficient
+        # arrays. The prefix pairs are never evaluated a second time.
+        missing = ~hit
+        hit[missing] = dense(points[missing], rest)
+        return hit
 
     # Small blocks benefit from the original dense vectorized path.
     # These thresholds select work only, never integral sample counts.
@@ -1838,29 +1871,30 @@ def _material_block_hits(local, block, cancelled):
 
     def screen(points, candidates):
         c, r, h, ct, rt = candidates
-        keep, covered = _material_tile_candidates(
+        keep, covered, all_certain = _material_tile_candidates(
             points, c, r, h, ct if has_center_tail else None,
             rt if has_relative_tail else None)
         _check_cancelled(cancelled)
         if covered:
             # Do not compact an unused bank for an already solved subtree.
-            return None, True
+            return None, True, all_certain
         if not keep.any():
-            return None, False
+            return None, False, all_certain
         if keep.all():
-            return candidates, False
+            return candidates, False, all_certain
         # The original high/low words and target order are preserved.
-        return tuple(a[keep] for a in candidates), False
+        # Any uncertain row is necessarily in the retained bank.
+        return tuple(a[keep] for a in candidates), False, all_certain
 
     if not useful:
         # Comparable-size boxes may touch the entire source box but not
         # any actual random sample in this reached point chunk. Screen
         # without sorting and retain the original exact dense fallback.
         _check_cancelled(cancelled)
-        candidates, covered = screen(local, block)
+        candidates, covered, all_certain = screen(local, block)
         if candidates is None:
             return np.full(len(local), covered, dtype=bool)
-        return dense(local, candidates)
+        return screened_hits(local, candidates, all_certain)
 
     # Spatially coherent tiles retain original point indices. A target
     # certified disjoint from every point in an ancestor cannot contain
@@ -1882,7 +1916,7 @@ def _material_block_hits(local, block, cancelled):
                 (len(ids) >= _MATERIAL_TREE_MIN_LEAVES * _MATERIAL_TILE_POINTS
                  and n_targets >= 16
                  and len(ids) * n_targets >= _MATERIAL_TILE_MIN_PAIRS)):
-            candidates, covered = screen(points, candidates)
+            candidates, covered, all_certain = screen(points, candidates)
             if candidates is None:
                 # Resolve a certified empty or completely covered subtree
                 # in original point order, without sorting or exact pairs.
@@ -1890,7 +1924,8 @@ def _material_block_hits(local, block, cancelled):
                     hit[ids] = True
                 continue
         if leaf:
-            hit[ids] = dense(points, candidates)
+            # Every leaf was screened above, independently of its parent.
+            hit[ids] = screened_hits(points, candidates, all_certain)
         else:
             spread = points.max(axis=0) - points.min(axis=0)
             axis = int(np.argmax(spread))
