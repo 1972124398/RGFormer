@@ -5590,7 +5590,7 @@ class TestVolumeMetrics(unittest.TestCase):
             np.testing.assert_array_equal(
                 member.uncovered(points, 1, len(centers)), points[1:])
             all_ranges = {key for key, _ in observations}
-            self.assertEqual(member._empty_ranges, {(1, 129), (257, 385)})
+            self.assertEqual(set(member._empty_ranges), {(1, 129), (257, 385)})
             self.assertIn((6657, 6660), all_ranges)
             self.assertEqual(len(observations), (n + 127) // 128)
             self.assertGreater(len(member.blocks), 0)
@@ -5608,9 +5608,42 @@ class TestVolumeMetrics(unittest.TestCase):
             np.testing.assert_array_equal(
                 member.uncovered(points[::-1], 1, len(centers)), points[:0:-1])
             self.assertEqual({key for key, _ in observations},
-                             all_ranges - retained - member._empty_ranges)
+                             all_ranges - retained - set(member._empty_ranges))
             self.assertEqual(set(member.blocks), retained)
             self.assertTrue(all(ref() is None for _, ref in observations))
+
+    def test_material_empty_range_memo_is_bounded_lru(self):
+        from rgformer import metrics
+        centers = np.array([[0., 0., 0.], [4., 0., 0.], [5., 0., 0.],
+                            [6., 0., 0.], [7., 0., 0.]])
+        rotations = np.repeat(np.eye(3)[None], len(centers), axis=0)
+        half = np.full((len(centers), 3), .05)
+        half[0] = 1.
+        points = np.array([[0., 0., 0.]])
+        member = metrics._MaterialMembership(
+            centers, rotations, half, 0, 1, None)
+        calls = []
+        prepare = metrics._material_block
+
+        def observe(*args):
+            calls.append(args[3].copy())
+            return prepare(*args)
+
+        with (patch.object(metrics, "_MATERIAL_EMPTY_CACHE_RANGES", 2),
+              patch("rgformer.metrics._material_block", new=observe)):
+            for first in (1, 2, 3):
+                np.testing.assert_array_equal(
+                    member.uncovered(points, first, first + 1), points)
+            self.assertEqual(list(member._empty_ranges), [(2, 3), (3, 4)])
+            self.assertLessEqual(len(member._empty_ranges), 2)
+            # Touch the oldest retained range; the middle entry becomes LRU.
+            np.testing.assert_array_equal(member.uncovered(points, 2, 3), points)
+            self.assertEqual(list(member._empty_ranges), [(3, 4), (2, 3)])
+            before = len(calls)
+            # The evicted exact range is safely recomputed, then retained again.
+            np.testing.assert_array_equal(member.uncovered(points, 1, 2), points)
+            self.assertEqual(len(calls), before + 1)
+            self.assertEqual(list(member._empty_ranges), [(2, 3), (1, 2)])
 
     def test_material_cache_exact_range_keys_and_lazy_errors(self):
         from rgformer import metrics
@@ -5624,7 +5657,7 @@ class TestVolumeMetrics(unittest.TestCase):
             member = metrics._MaterialMembership(
                 centers, rotations, half, 0, 2, None)
             np.testing.assert_array_equal(member.uncovered(points, 1, 2), points)
-            self.assertEqual(member._empty_ranges, {(1, 2)})
+            self.assertEqual(set(member._empty_ranges), {(1, 2)})
             # Same first index but different end: the actual covering
             # second target must not be skipped by the empty-range marker.
             np.testing.assert_array_equal(member.uncovered(points, 1, 3), points[1:])

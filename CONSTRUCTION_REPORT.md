@@ -1,3 +1,26 @@
+# RGFormer 施工证据 · v4.1.346 / EC-346
+
+## EC-346 · 材料 IoU 空范围证书缓存有界化
+
+当前基线：v4.1.346 / EC-346；输入 v4.1.345 / `4e87e198f8bca2df47d0937356f79b83d42c44b8`；下一次有效生产施工为 EC-347。
+
+**生产实现及依据：** DESIGN §7.2–7.3。EC-345 后 `_MaterialMembership` 的非空物理变换块缓存受 64 项与 1 MiB 双预算约束，但完全拒绝的精确范围只存入 `_empty_ranges` 普通集合，没有数量上限。每个源板会独立创建 membership，因此在超大目标银行/小 `plate_chunk` 下，空范围元数据仍可随已扫描目标块数线性增长，绕过现有物理缓存的有界生命周期设计。EC-346 将空范围证书改为独立 64 项 LRU：命中时更新最近使用顺序，超限时只淘汰最久未使用的键；被淘汰范围再次访问时重新执行原 `_material_block` 证书计算。仅缓存元数据生命周期变化，不缓存部分结果，不改变精确 `(first,end)` 键、候选筛选、命中点顺序、首覆盖、PCG64 消耗、取消检查、异常传播或材料 IoU 数学。关闭复用的单点块路径仍不保留任何空范围条目。
+
+**实测证据：** 新增 `test_material_empty_range_memo_is_bounded_lru`，以两项预算验证第三个空范围触发最旧键淘汰、命中更新 LRU 顺序、淘汰键重新访问时确实重新计算并重新缓存。直接相关四项专项 4/4 通过。`OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 python -m unittest -q tests.geometry_metrics tests.fixed_evaluation` 实际 150 项全部通过，1 项因目标 CUDA BF16 设备不可用跳过，0 失败/错误，15.605s，退出码 0。运行环境 Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0 / PyYAML 6.0.3。
+
+**边界及待验：** 64 项是内部空证书元数据预算，不是几何板数、样本数、积分块大小或精度限制。淘汰只会使未来同一精确范围重新计算，不改变评分值；可能增加重复区间筛选/变换开销。未声称端到端 RSS 或耗时改善。目标 Windows/Python 3.11/PyTorch 2.10.0 cu128、CUDA BF16、真实长模型/数据库、材料 IoU 实际峰值 RSS/耗时、完整 `test_core`、TensorBoard/第三方 PLY 与 P5 学习质量仍待统一验证，EC-01 至 EC-345 的有效待验全部保留。
+
+### 专项入口
+
+- `tests.geometry_metrics.TestVolumeMetrics.test_material_empty_range_memo_is_bounded_lru`
+- `tests.geometry_metrics.TestVolumeMetrics.test_material_cache_bounds_physical_blocks_and_reuses_empty_ranges`
+- `tests.geometry_metrics.TestVolumeMetrics.test_material_cache_exact_range_keys_and_lazy_errors`
+- `tests.geometry_metrics.TestVolumeMetrics.test_material_cache_integral_preserves_order_rng_and_source_lifetime`
+- `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`
+- `python -m unittest -v test_core`（统一待验）
+
+---
+
 # RGFormer 施工证据 · v4.1.345 / EC-345
 
 ## EC-345 · 材料 IoU 预测/参考原始几何银行复用与分块尺寸准备

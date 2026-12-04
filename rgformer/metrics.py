@@ -1816,6 +1816,7 @@ def _material_block(source_center, source_rotation, source_half,
 # these are internal workspace policies, not limits on any plate set.
 _MATERIAL_CACHE_BYTES = 1024 * 1024
 _MATERIAL_CACHE_BLOCKS = 64
+_MATERIAL_EMPTY_CACHE_RANGES = 64
 
 
 
@@ -2183,7 +2184,11 @@ class _MaterialMembership:
         self.cancelled = cancelled
         self._reuse = reuse
         self.blocks = {}
-        self._empty_ranges = set()
+        # Empty-range certificates are useful across point chunks, but unlike
+        # physical blocks they consume Python-object overhead per entry. Keep
+        # them in a small LRU so very large target banks cannot grow metadata
+        # in proportion to every rejected plate range.
+        self._empty_ranges = OrderedDict()
         self._cached_bytes = 0
 
     def _target_geometry(self, first, end):
@@ -2207,6 +2212,7 @@ class _MaterialMembership:
     def _get_block(self, first, end):
         key = first, end
         if key in self._empty_ranges:
+            self._empty_ranges.move_to_end(key)
             return None
         block = self.blocks.get(key)
         if block is not None:
@@ -2218,8 +2224,11 @@ class _MaterialMembership:
         if not len(block[2]):
             # Record only a fully computed, conservatively rejected slice.
             # A partial range with the same start is a different key.
-            if self._reuse:
-                self._empty_ranges.add(key)
+            if self._reuse and _MATERIAL_EMPTY_CACHE_RANGES > 0:
+                self._empty_ranges[key] = None
+                self._empty_ranges.move_to_end(key)
+                if len(self._empty_ranges) > _MATERIAL_EMPTY_CACHE_RANGES:
+                    self._empty_ranges.popitem(last=False)
             return None
         if self._reuse and len(self.blocks) < _MATERIAL_CACHE_BLOCKS:
             size = sum(a.nbytes for a in block)

@@ -1,3 +1,17 @@
+## EC-346 增补 · 材料 IoU 空范围 LRU 目标环境待验
+
+- 在目标 Windows/Python 3.11 环境复验 `tests.geometry_metrics.TestVolumeMetrics.test_material_empty_range_memo_is_bounded_lru` 及材料 IoU 相关回归，确认 OrderedDict/LRU 行为和取消检查一致。
+- 使用真实长预测/参考板件数与正式 `chunks.plates`，记录每个源板的空范围命中、淘汰/重算次数及材料积分端到端耗时；确认有界元数据未引入不可接受的重复几何准备开销。
+- 记录实际 RSS；本轮只建立空范围元数据项数上限，不宣称总峰值内存上限或 RSS 改善。EC-01 至 EC-345 其它有效待验全部保留。
+
+### 专项入口
+
+- `tests.geometry_metrics.TestVolumeMetrics.test_material_empty_range_memo_is_bounded_lru`
+- `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`
+
+---
+
+
 # RGFormer 当前待验证事项
 
 工程版本 v4.1.345 / EC-345。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
