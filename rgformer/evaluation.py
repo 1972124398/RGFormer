@@ -169,13 +169,10 @@ def _empty_row(sample):
     }
 
 
-def _failed(row, rules, status, *, phase, error_type=None, error=None,
-            recoverable=True, termination=None):
-    row.update(failed_geometry_metrics(rules, status=status))
-    row.update(error_phase=phase, error_type=error_type, error=error,
-               recoverable=recoverable)
-    if termination is not None:
-        row["termination"] = termination
+def _failed(row, rules, status, *, phase, **diagnostics):
+    """Attach zero/null geometry without changing known counts or actual EOS."""
+    row.update(failed_geometry_metrics(rules, status=status),
+               error_phase=phase, **diagnostics)
     return row
 
 
@@ -214,9 +211,7 @@ def _evaluate_sample(model, sample, *, device, inference, config, threshold, can
     if not result.normal_eos:
         # Never score a prefix of a failed autoregressive sequence. Avoid
         # costly conversions/integrals for arbitrary long failed prefixes.
-        row.update(failed_geometry_metrics(rules, status="generation_failed"))
-        row["error_phase"] = "generation"
-        return row
+        return _failed(row, rules, "generation_failed", phase="generation")
     try:
         prediction = parameters_from_plates(result.plates, cancelled=cancelled)
         # The row already owns all generation diagnostics and the float64
@@ -226,106 +221,123 @@ def _evaluate_sample(model, sample, *, device, inference, config, threshold, can
         del result
         row.update(evaluate_geometry(prediction, reference, rules,
                                      termination=row["termination"], cancelled=cancelled))
-    except GeometryEvaluationError as exc:
-        return _failed(row, rules, "numerical_error", phase="geometry",
-                       error_type=type(exc).__name__, error=str(exc))
     except (Exception, KeyboardInterrupt) as exc:
-        status, recoverable = classify_execution_error(exc, torch.device("cpu"))
-        # Preserve the actual EOS, not a fictional generation failure.
-        # Cancel during CPU scoring is overall cancellation, not a failed EOS.
+        if isinstance(exc, GeometryEvaluationError):
+            status, recoverable = "numerical_error", True
+        else:
+            status, recoverable = classify_execution_error(exc, torch.device("cpu"))
+        message = str(exc)
         if status == "cancelled":
-            # Preserve the actual generation EOS and exception type; a
-            # KeyboardInterrupt subclass must also cancel the whole run.
+            # CPU scoring cancellation does not rewrite the actual generation EOS.
             row["evaluation_cancelled"] = True
-            return _failed(row, rules, "runtime_error", phase="geometry",
-                           error_type=type(exc).__name__, error=str(exc) or "cancelled",
-                           recoverable=False)
+            status, recoverable = "runtime_error", False
+            message = message or "cancelled"
         return _failed(row, rules, status, phase="geometry",
-                       error_type=type(exc).__name__, error=str(exc),
+                       error_type=type(exc).__name__, error=message,
                        recoverable=recoverable)
     return row
 
 
 def _complete_sample(row):
-    return (row["termination"] == "eos" and (row["prediction_count"] or 0) > 0
+    count = row["prediction_count"]
+    return (row["termination"] == "eos" and count is not None and count > 0
             and row["geometry_status"] == "scored")
 
 
-def _mean(values):
-    """Equal-weight mean of finite nonnegative metrics, including subnormals."""
-    if not values:
+def _sample_cancelled(row):
+    return (row["termination"] == "cancelled" or row.get("evaluation_cancelled", False)
+            or row.get("error_type") == "KeyboardInterrupt")
+
+
+def _validate_fixed_rows(samples, source):
+    """Only the complete, ordered, recoverable fixed set can be reduced or ranked."""
+    k = source["actual_count"]
+    if (type(k) is not int or k < 1 or len(samples) != k
+            or len(source["sample_indices"]) != k or len(source["sample_ids"]) != k):
+        raise ValueError("cannot reduce or rank an incomplete fixed evaluation")
+    for row, index, ident in zip(samples, source["sample_indices"], source["sample_ids"]):
+        if (row["sample_index"] != index or row["sample_id"] != ident
+                or not row["recoverable"] or _sample_cancelled(row)):
+            raise ValueError("invalid, cancelled or unsafe fixed evaluation slot")
+    return k
+
+
+def _mean(values, count):
+    """Ordinary binary64 sum / count; no exponent scaling or invented distance."""
+    if count == 0:
         return None
-    largest = max(values)
-    if largest == 0.0:
-        return 0.0
-    # A common binary scale prevents overflow in the sum without dividing
-    # each tiny metric by K before summing. Restore the scale only once.
-    _, power = math.frexp(largest)
-    total = math.fsum(math.ldexp(value, -power) for value in values)
-    return math.ldexp(total / len(values), power)
+    mean = math.fsum(values) / count
+    if not math.isfinite(mean):
+        raise ValueError("non-finite fixed evaluation mean")
+    return mean
 
 
 def reduce_fixed_samples(samples, source, rules):
-    """DESIGN §7.3: K-denominator scores, successful-only distances/counts.
+    """DESIGN §7.3: all K score rows, successful-only paired distances/counts."""
+    k = _validate_fixed_rows(samples, source)
+    terms, geometry = Counter(), Counter()
+    completed = empty_eos = fewer = equal = more = 0
+    distances, normalized = [], []
+    for row in samples:
+        termination, status = row["termination"], row["geometry_status"]
+        terms[termination] += 1
+        geometry[status] += 1
+        if termination != "eos":
+            continue
+        pred, ref = row["prediction_count"], row["reference_count"]
+        if pred == 0:
+            empty_eos += 1
+        if _complete_sample(row):
+            completed += 1
+            # Both distances describe the same successful object. A real zero
+            # is valid; an undefined member leaves the pair out of both means.
+            d, dn = row["mean_distance"], row["mean_normalized_distance"]
+            if d is not None and dn is not None:
+                distances.append(d)
+                normalized.append(dn)
+        # Empty normal EOS is a known zero-board result. A scored nonempty
+        # result may have F=0 and still be a normal completion. Failed scoring
+        # and failed-generation prefixes never contribute to board comparisons.
+        if status in ("scored", "empty_prediction") and pred is not None and ref is not None:
+            if pred < ref:
+                fewer += 1
+            elif pred == ref:
+                equal += 1
+            else:
+                more += 1
 
-    No prefix, reordered/missing slot, cancellation or unsafe row is eligible.
-    F is the mean of per-object F, not the harmonic mean of mean C and Q.
-    """
-    k = source["actual_count"]
-    if (k < 1 or len(samples) != k
-            or len(source["sample_indices"]) != k or len(source["sample_ids"]) != k):
-        raise ValueError("cannot reduce an incomplete fixed evaluation")
-    for row, index, ident in zip(samples, source["sample_indices"], source["sample_ids"]):
-        if (row["sample_index"] != index or row["sample_id"] != ident
-                or not row["recoverable"] or row["termination"] == "cancelled"):
-            raise ValueError("invalid, cancelled or unsafe fixed evaluation slot")
-    completed = [row for row in samples if _complete_sample(row)]
-    distances = [row for row in completed if row["mean_distance"] is not None
-                 and row["mean_normalized_distance"] is not None]
-    # Board-count diagnostics are not geometry-distance diagnostics.
-    # A normal empty EOS is an actual prediction of zero plates, not an
-    # unknown or partial count. Include it in the "fewer" category, while
-    # retaining zero geometry scores and no distance/best eligibility.
-    # Failed geometry scoring is not a normally completed sample.
-    compared = [row for row in samples if row["termination"] == "eos"
-                and row["geometry_status"] in ("scored", "empty_prediction")
-                and row["reference_count"] is not None
-                and row["prediction_count"] is not None]
-    terms = Counter(row["termination"] for row in samples)
-    geometry = Counter(row["geometry_status"] for row in samples)
+    n = len(distances)
     metrics = {
         "sample_count": k,
-        "mean_c": _mean([row["C"] for row in samples]),
-        "mean_q": _mean([row["Q"] for row in samples]),
-        "mean_f": _mean([row["F"] for row in samples]),
+        "mean_c": _mean((row["C"] for row in samples), k),
+        "mean_q": _mean((row["Q"] for row in samples), k),
+        "mean_f": _mean((row["F"] for row in samples), k),
         "eos_count": terms["eos"], "eos_rate": terms["eos"] / k,
-        "empty_eos_count": sum(row["termination"] == "eos" and row["prediction_count"] == 0
-                               for row in samples),
-        "nonempty_completion_count": len(completed),
-        "nonempty_completion_rate": len(completed) / k,
-        "failure_count": k - len(completed),
-        "mean_distance": _mean([row["mean_distance"] for row in distances]),
-        "mean_normalized_distance": _mean([row["mean_normalized_distance"] for row in distances]),
-        "valid_distance_count": len(distances),
-        "valid_plate_count": len(compared),
-        "prediction_fewer_count": sum(r["prediction_count"] < r["reference_count"] for r in compared),
-        "prediction_equal_count": sum(r["prediction_count"] == r["reference_count"] for r in compared),
-        "prediction_more_count": sum(r["prediction_count"] > r["reference_count"] for r in compared),
+        "empty_eos_count": empty_eos,
+        "nonempty_completion_count": completed,
+        "nonempty_completion_rate": completed / k,
+        "failure_count": k - completed,
+        "mean_distance": _mean(distances, n),
+        "mean_normalized_distance": _mean(normalized, n),
+        "valid_distance_count": n,
+        "valid_plate_count": fewer + equal + more,
+        "prediction_fewer_count": fewer,
+        "prediction_equal_count": equal,
+        "prediction_more_count": more,
         "termination_counts": dict(terms), "geometry_status_counts": dict(geometry),
     }
     if rules["volume_iou"]:
-        metrics["mean_volume_iou"] = _mean([row["volume_iou"] for row in samples])
+        metrics["mean_volume_iou"] = _mean((row["volume_iou"] for row in samples), k)
     return metrics
 
 
 def ranking_key(evaluation: FixedEvaluation):
     """Strict lexicographic best key after Python round, or None if ineligible."""
+    k = _validate_fixed_rows(evaluation.samples, evaluation.source)
     m = evaluation.metrics
-    if (len(evaluation.samples) != evaluation.source["actual_count"]
-            or m["sample_count"] != evaluation.source["actual_count"]
-            or any(not row["recoverable"] or row["termination"] == "cancelled"
-                   for row in evaluation.samples)):
-        raise ValueError("only complete fixed evaluations can be ranked")
+    if (m["sample_count"] != k or m["nonempty_completion_count"] !=
+            sum(_complete_sample(row) for row in evaluation.samples)):
+        raise ValueError("fixed evaluation summary does not match completion rows")
     if not m["nonempty_completion_count"]:
         return None
     d = evaluation.rules["ranking_decimals"]
@@ -363,7 +375,10 @@ def _fixed_evaluation(model, index, source, inference, config, *, device,
             with _evaluation_batches(index, source, inference, config) as batches:
                 for i, ident in zip(source["sample_indices"], source["sample_ids"]):
                     check_cancel()
-                    batch = next(batches)
+                    try:
+                        batch = next(batches)
+                    except StopIteration:
+                        raise RuntimeError(f"fixed evaluation loader ended before sample {i}") from None
                     if not isinstance(batch, list) or len(batch) != 1:
                         raise RuntimeError("fixed evaluation requires ordered single-sample batches")
                     sample = batch[0]
@@ -374,8 +389,7 @@ def _fixed_evaluation(model, index, source, inference, config, *, device,
                                            config=config, threshold=threshold, cancelled=cancelled)
                     rows.append(row)
                     del sample, batch
-                    if (row["termination"] == "cancelled" or row.get("evaluation_cancelled", False)
-                            or row["error_type"] == "KeyboardInterrupt"):
+                    if _sample_cancelled(row):
                         raise EvaluationCancelled("sample evaluation cancelled", source, rows)
                     if not row["recoverable"]:
                         raise EvaluationAborted(

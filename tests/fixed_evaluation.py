@@ -298,29 +298,46 @@ class TestFixedEvaluation(unittest.TestCase):
         with self.assertRaises(ValueError):
             reduce_fixed_samples(rows, source, rules)
 
-    def test_fixed_metric_mean_preserves_tiny_and_large_values(self):
-        # Exercise the actual fixed-set reducer, not just the scalar helper.
-        # Repeated min-subnormals have a positive mean; repeated max-finite
-        # distances must not overflow their intermediate sum.
-        tiny = float(np.nextafter(0., 1.))
-        large = float(np.finfo(np.float64).max)
-        rules = self.config["rules"]
-        source = dict(actual_count=3, sample_indices=[0, 1, 2], sample_ids=list("abc"))
-        for distance in (tiny, large):
-            with self.subTest(distance=distance):
-                rows = [dict(sample_index=i, sample_id=ident,
+    def test_fixed_metric_mean_preserves_zero_and_undefined_distance(self):
+        # Ordinary FP64, equal object weighting, and one common valid-distance
+        # denominator. Undefined is not zero; a scored F=0 is still complete.
+        rules = dict(self.config["rules"], volume_iou=False)
+        source = dict(actual_count=4, sample_indices=[0, 1, 2, 3], sample_ids=list("abcd"))
+        rows = []
+        for i, (pred, ref, f, distance, normalized) in enumerate([
+                (1, 1, 1., 0., 0.),
+                (2, 1, 0., .8, .4),
+                (1, None, .5, None, .2)]):
+            rows.append(dict(sample_index=i, sample_id=source["sample_ids"][i],
                              recoverable=True, termination="eos",
-                             prediction_count=1, reference_count=1,
-                             C=tiny, Q=tiny, F=tiny, volume_iou=tiny,
-                             geometry_status="scored", mean_distance=distance,
-                             mean_normalized_distance=distance)
-                        for i, ident in enumerate(source["sample_ids"])]
-                metrics = reduce_fixed_samples(rows, source, rules)
-                for key in ("mean_c", "mean_q", "mean_f", "mean_volume_iou"):
-                    self.assertEqual(metrics[key], tiny)
-                self.assertEqual(metrics["mean_distance"], distance)
-                self.assertEqual(metrics["mean_normalized_distance"], distance)
-                self.assertEqual(metrics["valid_distance_count"], 3)
+                             prediction_count=pred, reference_count=ref,
+                             C=f, Q=f, F=f, geometry_status="scored",
+                             mean_distance=distance, mean_normalized_distance=normalized))
+        rows.append(dict(sample_index=3, sample_id="d", recoverable=True,
+                         termination="input_error", prediction_count=None, reference_count=None,
+                         **failed_geometry_metrics(rules, status="input_error")))
+        metrics = reduce_fixed_samples(rows, source, rules)
+        self.assertEqual(metrics["mean_f"], .375)
+        self.assertEqual(metrics["eos_count"], 3)
+        self.assertEqual(metrics["nonempty_completion_count"], 3)
+        self.assertEqual(metrics["failure_count"], 1)
+        self.assertEqual(metrics["valid_distance_count"], 2)
+        self.assertEqual(metrics["mean_distance"], .4)
+        self.assertEqual(metrics["mean_normalized_distance"], .2)
+        self.assertEqual(metrics["valid_plate_count"], 2)
+        self.assertEqual(metrics["prediction_equal_count"], 1)
+        self.assertEqual(metrics["prediction_more_count"], 1)
+        self.assertNotIn("mean_volume_iou", metrics)
+        # A missing pair cannot turn into a zero distance, even if other
+        # rows have successfully scored and remain eligible for selection.
+        for row in rows[:2]:
+            row["mean_normalized_distance"] = None
+        metrics = reduce_fixed_samples(rows, source, rules)
+        self.assertEqual(metrics["valid_distance_count"], 0)
+        self.assertIsNone(metrics["mean_distance"])
+        self.assertIsNone(metrics["mean_normalized_distance"])
+        self.assertEqual(metrics["nonempty_completion_count"], 3)
+        json.dumps(metrics, allow_nan=False)
 
     def test_all_fail_no_best_and_ranking_rounded_order(self):
         with SnapshotIndex(self.cfg["data"]["database"]) as index:
@@ -359,6 +376,20 @@ class TestFixedEvaluation(unittest.TestCase):
                 is_better(replace(base, eos_threshold=.9), base)
             with self.assertRaises(ValueError):
                 ranking_key(replace(base, samples=base.samples[:-1]))
+            with self.assertRaises(ValueError):
+                ranking_key(replace(base, samples=base.samples[::-1]))
+            with self.assertRaises(ValueError):
+                ranking_key(replace(failed, metrics=dict(
+                    failed.metrics, nonempty_completion_count=1)))
+            for change in (dict(termination="cancelled"),
+                           dict(evaluation_cancelled=True),
+                           dict(recoverable=False)):
+                rows = (dict(base.samples[0], **change), *base.samples[1:])
+                with self.assertRaises(ValueError):
+                    reduce_fixed_samples(rows, base.source, base.rules)
+                with self.assertRaises(ValueError):
+                    ranking_key(replace(base, samples=rows))
+            self.assertTrue(is_better(variant(.6, .8, 0.), variant(.6, .8, None)))
 
     def test_cancellation_unsafe_failure_and_loader_failure_restore(self):
         cfg = self.cfg
@@ -398,6 +429,19 @@ class TestFixedEvaluation(unittest.TestCase):
                 with self.assertRaises(EvaluationAborted) as cm:
                     evaluate_formal(model, index, source, cfg, device="cpu", ema=ema)
             self.assertEqual(cm.exception.samples, ())
+            _assert_state(self, model, raw)
+            # Exhaustion after one real fixed input is incomplete, never a
+            # smaller denominator or a replacement draw.
+            dataset = EvaluationDataset(index, 32, 16, 17, source)
+            with patch("rgformer.evaluation.make_eval_loader", return_value=[[dataset[0]]]), \
+                 patch("rgformer.evaluation.generate",
+                       return_value=GenerationResult((), "eos", .1, 1)):
+                with self.assertRaisesRegex(EvaluationAborted,
+                                            "loader ended before sample") as cm:
+                    evaluate_formal(model, index, source, cfg, device="cpu", ema=ema)
+            self.assertEqual(len(cm.exception.samples), 1)
+            self.assertEqual(cm.exception.samples[0]["sample_index"], source["sample_indices"][0])
+            self.assertFalse(hasattr(cm.exception, "metrics"))
             _assert_state(self, model, raw)
             before = _rng_state()
             # Cancellation even at a completely finished sample is not a

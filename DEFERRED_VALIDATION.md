@@ -42,7 +42,13 @@ Native FP32 weighted message products and reductions completed ordinary CPU valu
 
 Native FP32 affine and complementary fusion, feature-dtype grouped residual gates, independent learned group parameters, both feature input gradients, mixed/empty masks, checkpoint and disabled paths passed the focused CPU tests. One real CPU AdamW/Weight EMA update completed with baseline-matching loss and gradient norm. Public gate affine/fusion exceptional cancellation and tail/higher-AD recovery are retired, not pending validation. Geometry EMA's private composite backward remains scheduled for R47–R48. During the existing target Windows/CUDA BF16 and production-capacity runs, confirm ordinary group-gate and FP32 fusion dtype transitions, two-branch gradients and real padding behavior; no new extreme-gradient validation is requested. The full historical suite and a fresh strict-load comparison were not run. CUDA is unavailable; `plyfile` and `tensorboard` are absent, so existing target deployment/logging tasks remain open. Real learning, autonomous EOS and formal capacity remain unverified.
 
-## R62 / EC-412 · 可选材料 IoU 积分
+## R63 / EC-413 · 固定评价集合与统计归约
+
+**实际功能证据：** Linux / Python 3.13.5 / CPU PyTorch，`tests.fixed_evaluation` 16 项中 15 项通过、1 项目标 CUDA BF16 跳过，0 失败（unittest 7.846 s）。真实短训练执行两次优化更新、四个固定样本的真实编码/增量生成及 CPU 几何（仅用 hook 控制 EOS 行为，不能当作自主学习证据）；还覆盖真实缺失扫描、空 EOS、timeout 前缀、EOS 后几何异常、固定分母、未知板数、成对 null/真实零距离、F=0 的成功样本、关闭 IoU、舍入优先级/完全同分、非法次序、伪造完成数、取消及 loader 提前结束。旧最大有限值指数补偿专项按计划退役。 另外两项直接 checkpoint 消费者功能测试通过（真实更新后发布/独立模型往返、全失败及取消不破坏既有文件，10.252 s）；合计 17 通过、1 CUDA 跳过、0 失败。宿主 Python 启动时的 spreadsheet warmup 警告与 RGFormer 无关，两次测试进程均退出 0。
+
+**边界与待验：** 当前无目标 CUDA/BF16、真实工业数据库、`plyfile`/`tensorboard`。未重跑整仓历史专项、100 次人工学习或真实工业评价；R57–R63 在实际工业完整评价中统一确认时间/RSS、真实评分、固定身份/分母、可恢复失败、null/零及 best 选择；目标 Windows/CUDA、正式容量、真实学习/自主 EOS、日志/PLY、部署和 R11 既有待验继续开放。标准 FP64 归约容许正常舍入，求和溢出明确失败；退役极端指数恢复不列为待验。
+
+ · 可选材料 IoU 积分
 
 80 项直接 CPU 评价方法通过（普通 FP64 体积、原始 PCG64 采样/联合板序、首覆盖、重叠/错位/厚度、不等体积和尾块、开关/空预测、原生不可表示体积和非有限积分失败、取消、JSON/固定评价与不参与 best）。旧体积指数/尾数及极端比值恢复已按计划退役，不是欠验。
 
