@@ -1,8 +1,8 @@
-# RGFormer 当前工程状态 · v4.1.346 / EC-346
+# RGFormer 当前工程状态 · v4.1.347 / EC-347
 
-当前施工基线：v4.1.346 / EC-346。输入 v4.1.345 / EC-345，保留父提交及完整 Git 历史。本轮为材料 IoU 空范围证书缓存增加独立 64 项 LRU；淘汰后重新计算原范围，不改变成员判定、首覆盖或 PCG64 积分语义。
+当前施工基线：v4.1.347 / EC-347。输入 v4.1.346 / EC-346，Git HEAD `83c296865758ad56d872eaeefe658cd81500b0ea`，保留完整历史。本轮修复正式训练评价后权重发布的协作取消边界，已提交权重与未提交权重独立处理。
 
-最近生产施工 EC-346：直接相关 CPU 回归 150 项全部通过、1 项目标 CUDA BF16 条件跳过、0 失败/错误。EC-345 继续保留原始中心/旋转银行复用与尺寸分块准备。详见 `CONSTRUCTION_REPORT.md` 与 `FINAL_PACKAGE_CHECK.txt`。目标环境、真实数据和资源待验集中见 `DEFERRED_VALIDATION.md`。
+最近生产施工 EC-347：原版真实 CPU 训练已复现评价事件发出取消后仍写 best/last 并误报 completed；现已修复，直接相关专项及回归见 `CONSTRUCTION_REPORT.md` 与 `FINAL_PACKAGE_CHECK.txt`。EC-346 空范围证书 LRU 及此前全部功能保留。目标环境、真实数据和资源待验集中见 `DEFERRED_VALIDATION.md`。
 
 原完整施工历史及旧交付证据可由 Git 基线 `2b2fd24135280dd8a210e08c48ed4aabb0c50088` 查阅；EC-343 复工全量 CPU 回归见 `git show ca41ee5910bcc97125644c8c072bd440d402feb2:FINAL_PACKAGE_CHECK.txt`，不是本轮重跑结果。功能验收清单见 `CONSTRUCTION_CHECKLIST.md`。
 
@@ -29,12 +29,12 @@
 | `rgformer/generation.py`（EC-08） | 单样本一次编码/固定双记忆、直接 logit 阈值、无限板数 ADD/EOS、单调时钟/协作取消、同步边界保护、有限检查、CPU 独立已 ADD 板快照及异常分类；共用输入采样及 eval/compute/checkpoint 模式作用域；EC-94 ADD 原始12项/参数15项 FP32 合并阻塞读回、CPU 完整有限性检查、独立15项快照，EOS 不读取几何 |
 | `rgformer/metrics.py`（EC-09） | CPU float64 有限矩形距离、参考全部中面角点精确分块直径、各板面积权重中点积分 C/Q/F、双向与归一化距离；可选 PCG64 材料并集/交集首覆盖积分；失败/空预测零分及 null；独立 JSON 评价与 CPU 已 ADD Plate 转换共用评分内核；EC-110 大板/小目标候选的原局部中面点tile保守区间筛选，保留真实精确距离、点序/积分/评分，范围不确定完整回退；EC-117 在有限盒面恰舍入相等时恢复最终加法低字，共享中面距离与材料成员判定，原筛选和积分不变；EC-118 共享中心位移投影近抵消低字恢复，中面和材料共用；EC-119 非共享相对旋转轴近抵消点积补偿，保留共享轴原精确身份；EC-120 局部采样点三项投影、中心位移与有符号盒面同和低字补偿，窄相位共用；EC-121 在近抵消中心投影内从原中心恢复相减低字并与高字共用乘积补偿；EC-309 一次分配最终四字段 FP64 参数银行，直接按 ADD 行精确提升，省去每板小数组与全银行拼接；EC-310 独立 JSON 评价仅保留非 patches 顶层元数据及最终参数银行，原评分与参考 PLY 保持；EC-320 参考直径多级保守块上界剪枝，复用原真实精确种子和窄相位，范围不确定下钻、保留取消与原评分；EC-321 大参考分块角点验证/单轴稳定排序/按源身份物化、有限缓存及工作区及时释放，精确公式和剪枝不变；EC-322 大目标中面距离按原变换块完整验证、连续下界和有限缓存按需重建、源板间及时释放，原距离积分不变；EC-323 材料 IoU 精确空范围复用及非空变换字节/条目有界准入、单点块无缓存、源板及时释放，原首覆盖与 PCG64 积分不变；EC-324 三维局部积分点组保守区间剪枝、原点索引回写与范围不确定精确回退，保持真实盒体判定及首覆盖；EC-325 主中面自适应二维点组、窄区域原条带、叶组预算与逐点精确结果保持；EC-326 已认证局部点组多轴保守投影下界，原精确窄相位和范围回退保持；EC-327 整板多轴候选拒绝下界逐目标有限范围认证，原单轴种子、精确距离和不确定回退保持；EC-328 大规模非小目标平面查询块 dense 回退复用实际点块区间，严格拒绝、同步补偿字压缩、全不确定回退与原精确距离保持；EC-329 材料 IoU 非小目标大块实际三维点区间保守拒绝，逐行范围不确定保留精确计算，原首覆盖与 RNG 不变；EC-330 三维局部点组树继承逐目标认证拒绝、共享紧凑补偿银行、空子树早释及原精确叶组计算；EC-331 主中面平面点组树继承严格距离下界认证拒绝、保留相等和不确定区间、原点序及精确叶组更新；EC-332 实际平面区间逐目标认证、保留未认证行、混合叶组完整精确回退；EC-333 已认证实际查询块及叶组按真实点上界分层剪枝、保持精确核、相等边界、补偿字与原序；EC-334 对全部认证分层用标量秩计数选取最佳单次双组分界，原序、相等及混合不确定回退保持；EC-335 复用认证秩统计有界贪心细化、固定原上界分类与分组原精确核，保留两组及 dense 回退；EC-336 单次实际中面区间与空间树工作准入分离，中等银行/短有效点块保守候选拒绝与有界上界分层，原精确/不确定回退保持；EC-337 材料 IoU 复用三维逐目标有限向外区间的完整覆盖认证，dense/空间子树早释，保留接触与任意不确定行原精确回退；EC-339 已认证前缀部分命中后，实际剩余点一次保守后缀再筛选、严格覆盖/分离短路、精确原序及混合范围回退保持；EC-340 全认证后缀按实际剩余点数自适应分段，限制单次窄相位点板对数，原高低字、精确成员、取消与不确定回退保持；EC-341 区间证书拒绝非有限中心补偿尾项；EC-342 普通精确成员查询双轴有界分片，保留已到达全部点板对与后续范围错误；EC-343 主中面精确最近距离统一双轴有界工作区，覆盖种子、dense、不确定及认证分层，保持原距离与后续异常；EC-344 参考中面直径所有已到达块对共用双轴有界精确最大值归约，原中心/偏移、极小范数、层级剪枝和晚发异常保持；EC-345 材料 IoU 连续中心/旋转原银行复用、跨界原块整体查询、半尺寸及体积权重分块准备、原尺寸采样和首覆盖顺序保持；EC-346 完全拒绝范围证书独立 64 项 LRU，淘汰后原范围惰性重算，避免空范围元数据无界增长 |
 | `rgformer/evaluation.py`（EC-10） | 固定身份单样本基础 loader、生成/读取/评分失败保留、K 等权归约、有效距离与板数、舍入字典序 best、raw/EMA 独立 CPU 快照、原位严格权重加载、训练模式/运行设置/Python/NumPy/Torch CPU/CUDA RNG finally 恢复、取消/不可恢复异常仅诊断、不返回可选优报告；同一内核已供独立 checkpoint 评价；EC-309 转换成功并记录终态后先释放评价器持有的 CPU Plate 快照，再进入原评分；非 EOS、取消及失败规则保持 |
-| `rgformer/checkpoint.py`（EC-11） | schema2 last/best、首次无覆盖原子发布及已拥有文件的原子替换（EC-302）、run 目录归属永久独占及 best/last 来源一致性（EC-304）、真实正式评价保存回调、严格 weights-only CPU 加载与 raw/EMA 选择、自包含配置及来源校验、模型改名迁移 |
+| `rgformer/checkpoint.py`（EC-11） | schema2 last/best、首次无覆盖原子发布及已拥有文件的原子替换（EC-302）、run 目录归属永久独占及 best/last 来源一致性（EC-304）、真实正式评价保存回调、严格 weights-only CPU 加载与 raw/EMA 选择、自包含配置及来源校验、模型改名迁移；EC-347 每次序列化前和临时文件 fsync/close 后原子提交前检查协作取消，保留已提交文件，单独记录发布取消 |
 | `rgformer/runtime_errors.py`（EC-10/11） | 输入采样/生成/传输/评分共用执行错误分类；未知 worker/契约错误不吞掉 |
 | `rgformer/export.py`、`inference.py`（EC-12） | 统一加载/采样/生成；schema1 预测 JSON、run.json、厚板及可选中面/完整 XYZ、单对象参考 PLY；float64 坐标、三角面外向绕序；EC-301 JSON/PLY 同目录暂存、flush/fsync 后单文件原子不覆盖发布，失败不留残缺最终文件，run.json 最后发布；EC-303 评价结果目录独占标记、计算前双重预检、异常释放及保留已发布文件；EC-305 独立推理独立命名空间预留与加载前拒绝竞争；EC-306 预测 JSON 直接流式序列化至原子临时文件；EC-307 JSON 板件记录有界批次编码；EC-308 独立推理共用一个有界 FP64 数值批次写出 JSON/实体 PLY/可选中面 PLY，避免完整参数银行和重复转换，保持原字节格式及逐文件无覆盖发布；EC-312 完整输入 XYZ 分块暂存并释放写入闭包、采样后全量银行早释放、既定顺序无覆盖发布、晚发非法点及异常清理 |
 | `rgformer/run_logging.py`（EC-13） | 单 run 独占 JSONL、训练/正式评价 CSV、真实 TensorBoard 标量；启动/阶段/实际 update/逐样本评价/保存/失败/完成日志，空值语义及资源关闭 |
 | `diagnose.py`、`rgformer/diagnostics.py`、`measurement.py`（EC-16） | 真实 stage-prefix 训练和独立 checkpoint 推理的独立性能诊断；真实 DataLoader/一次编码/固定 K/V/GC/CGC/增量解码/匹配/反向/AdamW/EMA/生成同步、可选实际 SDPA 算子、CUDA allocator 峰值及异常证据；正式路径无 collector，不改变行为。 |
-| `test_core.py`、`tests/` | 全部统一测试入口与截至 EC-346 的真实专项测试保留；历史证据见 CONSTRUCTION_REPORT.md，现行待验见 DEFERRED_VALIDATION.md |
+| `test_core.py`、`tests/` | 全部统一测试入口与截至 EC-347 的真实专项测试保留；历史证据见 CONSTRUCTION_REPORT.md，现行待验见 DEFERRED_VALIDATION.md |
 
 ## 当前验证和剩余范围
 
@@ -93,9 +93,9 @@
 
 ## EC-11 接线契约
 
-`rgformer.checkpoint.CheckpointWriter(output, run_id, *, on_event=None, cancelled=None)` 在新目录为空或不存在时独占创建永久 `.rgformer-training-owner.json` 并写入实际 run_id；取得后再次检查其他文件，不读取旧 run 权重。已认领目录即使未启动或取消也不允许新 writer 复用。构造后作为 `TrainingEngine.run` 的正式评价回调。它只接受当前 run 且递增的成功 update，调用 `evaluate_training_update` 取得已恢复 raw/RNG 的真实完整报告和独立 CPU 快照，复用原固定集合归约与 `is_better`，完整评价才有保存资格。改善时先保存实际选中权重到 best.pt，再保存本次 raw/EMA 到 last.pt；无有效 best 或同分仍保存 last。每个目标文件独立原子替换，不提供跨文件事务。可选事件回调接收 `evaluation`（汇总、逐样本、来源和阈值）、`checkpoint_saved`（仅成功 replace 后）、`evaluation_aborted`（取消或不完整评价诊断，无汇总）；EC-13 训练 CLI 已持久化上述事件及标量视图。
+`rgformer.checkpoint.CheckpointWriter(output, run_id, *, on_event=None, cancelled=None)` 在新目录为空或不存在时独占创建永久 `.rgformer-training-owner.json` 并写入实际 run_id；取得后再次检查其他文件，不读取旧 run 权重。已认领目录即使未启动或取消也不允许新 writer 复用。构造后作为 `TrainingEngine.run` 的正式评价回调。它只接受当前 run 且递增的成功 update，调用 `evaluate_training_update` 取得已恢复 raw/RNG 的真实完整报告和独立 CPU 快照，复用原固定集合归约与 `is_better`，完整评价才有保存资格。改善时先保存实际选中权重到 best.pt，再保存本次 raw/EMA 到 last.pt；无有效 best 或同分仍保存 last。每个目标文件独立原子替换，不提供跨文件事务。可选事件回调接收 `evaluation`（汇总、逐样本、来源和阈值）、`checkpoint_saved`（仅成功 replace 后）、`evaluation_aborted`（取消或不完整评价诊断，无汇总）；EC-13 训练 CLI 已持久化上述事件及标量视图。 EC-347 起在每个目标序列化前以及同步/关闭临时文件后、原子发布前检查协作取消；在完整评价事件之后的发布取消单独记录 `checkpoint_publication_cancelled`（本 update 已提交类型列表、待提交类型），此前已成功提交的文件保留，未提交的旧文件不覆盖。
 
-`atomic_save_checkpoint(path, document)` 仅保存 schema_version=2 的指定普通容器/基础标量和 CPU Tensor；完整配置、来源和指标先校验，再在同目录创建唯一临时文件，torch.save/flush/fsync/关闭文件句柄/replace。失败保留此前有效目标，尝试删除临时文件；若清理也失败给原异常附注。模型文件不包含 optimizer/RNG/采样器、数据库路径、h0 或任何训练恢复状态。
+`atomic_save_checkpoint(path, document)` 仅保存 schema_version=2 的指定普通容器/基础标量和 CPU Tensor；完整配置、来源和指标先校验，再在同目录创建唯一临时文件，torch.save/flush/fsync/关闭文件句柄/replace。失败保留此前有效目标，尝试删除临时文件；若清理也失败给原异常附注。模型文件不包含 optimizer/RNG/采样器、数据库路径、h0 或任何训练恢复状态。 可选内部 `before_publish` 回调在关闭已同步的临时文件后、原子发布前执行，抛出异常时按原清理路径处理；不引入跨文件事务。
 
 `load_checkpoint_model(path, *, weights=None, device="cuda:0")` 返回 `LoadedModel`（live model、device、保存的推理和评价配置、普通来源 metadata、实际 weights_kind 及绝对文件路径），只使用 `torch.load(map_location="cpu", weights_only=True)`。按 schema 类型而非文件名选择：last 默认 raw，可显式 raw/ema；无 EMA 报错；best 使用自身 weights，禁止 `--weights`。完整配置不补默认字段，保留模块局部 GC/stage 构造覆盖；精度与 Tensor 键/shape/dtype 严格校验，释放完整容器和未选权重后 CPU 构造，不调用 h0 特殊初始化；`strict=True, assign=False`，释放选定权重引用后将唯一 live 网络移至目标设备并 eval。CPU 为明确的内部诊断选项，不是自动 CUDA 回退。模型文件与训练目录、原 YAML、原数据库无关。部署运行设置仍由 `generation_session` 应用。
 
@@ -117,7 +117,7 @@
 
 ## 当前重点与继续施工
 
-- 从 EC-346 / v4.1.346 基线接续；下一正式施工轮为 EC-347。以 AGENTS.md 的恢复施工入口为准，先复现再修复，不虚增 EC 或工程版本。
-- 截至 EC-346 的原有效待验、历史实测与既有测试均保留，具体见 CONSTRUCTION_REPORT.md、DEFERRED_VALIDATION.md 与 CONSTRUCTION_CHECKLIST.md。
+- 从 EC-347 / v4.1.347 基线接续；下一正式施工轮为 EC-348。以 AGENTS.md 的恢复施工入口为准，先复现再修复，不虚增 EC 或工程版本。
+- 截至 EC-347 的原有效待验、历史实测与既有测试均保留，具体见 CONSTRUCTION_REPORT.md、DEFERRED_VALIDATION.md 与 CONSTRUCTION_CHECKLIST.md。
 - 正式默认网络参数量为历史 CPU 构造实测 33,642,375；目标默认容量前后向、资源与真实数据学习未验收。
 - 按 README §7 / DESIGN §11.2 依次完成目标小容量整网、单样本学习、少量真实对象、默认容量性能、正式随机训练及独立部署。待验项不因本轮 CPU 施工删除或视为通过。

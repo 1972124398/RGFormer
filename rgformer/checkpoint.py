@@ -182,15 +182,22 @@ def validate_checkpoint(document):
 
 
 def atomic_save_checkpoint(path: str | Path, document: dict, *,
-                           replace_existing: bool = True) -> None:
+                           replace_existing: bool = True,
+                           before_publish=None) -> None:
     """Publish one complete checkpoint; failures leave a prior target intact.
 
     The default replaces a target already owned by the caller. For the first
     publication in a run, ``replace_existing=False`` makes destination
     nonexistence a condition of the atomic operation itself, not just an
     earlier existence check. The temporary file is closed before publication
-    (Windows) and removed on failure. No cross-file transaction or resume.
+    (Windows) and removed on failure. The optional before_publish check runs
+    after serialization, flush, fsync and close, immediately before the
+    atomic filesystem operation. If it raises, the private temporary is
+    discarded and any existing destination remains untouched.
+    No cross-file transaction or resume.
     """
+    if before_publish is not None and not callable(before_publish):
+        raise TypeError("before_publish must be callable or None")
     validate_checkpoint(document)
     path = Path(path)
     temporary = None
@@ -202,6 +209,8 @@ def atomic_save_checkpoint(path: str | Path, document: dict, *,
             torch.save(document, stream)
             stream.flush()
             os.fsync(stream.fileno())
+        if before_publish is not None:
+            before_publish()
         if replace_existing:
             # Subsequent publications of an owned last/best retain the
             # original atomic replacement contract.
@@ -361,6 +370,8 @@ class CheckpointWriter:
         _require(type(run_id) is str and bool(run_id.strip()), "run_id required")
         if on_event is not None and not callable(on_event):
             raise TypeError("on_event must be callable")
+        if cancelled is not None and not callable(cancelled):
+            raise TypeError("cancelled must be callable or None")
         self.output = _claim_training_directory(output, run_id)
         self.run_id = run_id
         self.on_event = on_event
@@ -373,11 +384,29 @@ class CheckpointWriter:
         if self.on_event is not None:
             self.on_event({"event": event, "run_id": self.run_id, **fields})
 
-    def _save(self, kind, payload):
+    def _check_cancelled(self, report, message):
+        if self.cancelled is None:
+            return
+        try:
+            requested = self.cancelled()
+        except KeyboardInterrupt as exc:
+            error = EvaluationCancelled(message, report.source, report.samples)
+            for note in getattr(exc, "__notes__", ()):
+                error.add_note(note)
+            raise error from exc
+        if requested:
+            raise EvaluationCancelled(message, report.source, report.samples)
+
+    def _save(self, kind, payload, *, check_cancel=None, committed=None):
         _require(payload.get("run_id") == self.run_id,
                  "checkpoint payload belongs to a different run")
         _require(kind in _STATE_FIELDS and payload.get("checkpoint_type") == kind,
                  "checkpoint payload type disagrees with publication target")
+        # Cancellation during report validation/event emission must not
+        # start a new serialization. Check again at the actual commit
+        # boundary: writing a large state_dict can take substantial time.
+        if check_cancel is not None:
+            check_cancel()
         path = self.output / f"{kind}.pt"
         owned = kind in self._owned
         if not owned and (path.exists() or path.is_symlink()):
@@ -386,8 +415,13 @@ class CheckpointWriter:
         # It cannot grant ownership: another process may create the path
         # while torch.save/fsync is running. Only a successful no-replace
         # first publication grants this writer subsequent replacement rights.
-        atomic_save_checkpoint(path, payload, replace_existing=owned)
+        atomic_save_checkpoint(path, payload, replace_existing=owned,
+                               before_publish=check_cancel)
         self._owned.add(kind)
+        # The file is committed, even if a later event or the other
+        # checkpoint's publication is cancelled. Never roll it back.
+        if committed is not None:
+            committed.append(kind)
         self._emit("checkpoint_saved", checkpoint_type=kind, path=str(path),
                    stage=payload["stage"], stage_index=payload["stage_index"],
                    global_update=payload["global_update"], stage_update=payload["stage_update"],
@@ -398,9 +432,7 @@ class CheckpointWriter:
         _require(record.global_update > self.last_update, "duplicate or stale checkpoint update")
         try:
             formal = evaluate_training_update(engine, record, cancelled=self.cancelled)
-            if self.cancelled is not None and self.cancelled():
-                raise EvaluationCancelled("evaluation cancelled before publication",
-                                          formal.evaluation.source, formal.evaluation.samples)
+            self._check_cancelled(formal.evaluation, "evaluation cancelled before publication")
         except (EvaluationAborted, EvaluationCancelled) as exc:
             try:
                 self._emit("evaluation_aborted", stage=record.stage,
@@ -442,8 +474,35 @@ class CheckpointWriter:
                    evaluation_source=deepcopy(report.source), evaluation_rules=deepcopy(report.rules),
                    metrics=deepcopy(report.metrics), samples=deepcopy(list(report.samples)),
                    improved=improved)
-        if improved:
-            self._save("best", dict(common, checkpoint_type="best", weights=formal.weights))
-            self.best = deepcopy(report)
-        self._save("last", last)
-        self.last_update = record.global_update
+        committed = []
+        pending = "best" if improved else "last"
+
+        def check_cancel():
+            self._check_cancelled(
+                report, f"checkpoint publication cancelled before {pending}.pt commit")
+
+        # The evaluation above really did finish and its event is valid.
+        # Publication is a separate transaction per target, so cancellation
+        # here must not emit a fictional incomplete evaluation or undo a
+        # previously successful best. Preserve the exact committed prefix.
+        try:
+            if improved:
+                self._save("best", dict(common, checkpoint_type="best", weights=formal.weights),
+                           check_cancel=check_cancel, committed=committed)
+                self.best = deepcopy(report)
+            pending = "last"
+            self._save("last", last, check_cancel=check_cancel, committed=committed)
+            self.last_update = record.global_update
+        except EvaluationCancelled as exc:
+            try:
+                self._emit(
+                    "checkpoint_publication_cancelled", stage=record.stage,
+                    stage_index=record.stage_index, global_update=record.global_update,
+                    stage_update=record.stage_update,
+                    published_checkpoint_types=list(committed),
+                    pending_checkpoint_type=pending,
+                    error_type=type(exc).__name__, error_message=str(exc),
+                    error_notes=list(getattr(exc, "__notes__", ())))
+            except BaseException as event_error:
+                exc.add_note(f"checkpoint publication cancellation logging also failed: {event_error!r}")
+            raise

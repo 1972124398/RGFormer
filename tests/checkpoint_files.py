@@ -483,6 +483,126 @@ class TestCheckpointFiles(unittest.TestCase):
         self.assertEqual(report2["evaluation_source"]["database_id"], "new-database")
         self.assertEqual(report2["evaluation_source"]["sample_ids"], ["changed-id"])
 
+    def _cancel_checkpoint_publication(self, scenario):
+        cfg = self.cfg
+        cfg["train"]["ema"]["enabled"] = True
+        cfg["train"]["stages"] = [{
+            "name": "publication", "updates": 1 if scenario in ("event", "first_sync") else 2,
+            "train": {"eval_every_updates": 1},
+        }]
+        engine = TrainingEngine(cfg)
+        events, prior = [], {}
+        stop = False
+        real_fsync = os.fsync
+        synced = []
+
+        def event(row):
+            nonlocal stop
+            events.append(row)
+            if scenario == "event" and row["event"] == "evaluation":
+                stop = True
+            if (scenario == "between" and row["event"] == "checkpoint_saved"
+                    and row["checkpoint_type"] == "best" and row["global_update"] == 2):
+                stop = True
+
+        writer = CheckpointWriter(self.tmp / scenario, engine.run_id, on_event=event,
+                                  cancelled=lambda: stop)
+
+        def cancel_after_sync(fd):
+            nonlocal stop
+            real_fsync(fd)
+            # A real, fully serialized but still private file exists here.
+            paths = list(writer.output.glob(".*.pt.*.tmp"))
+            self.assertEqual(len(paths), 1)
+            self.assertGreater(paths[0].stat().st_size, 0)
+            synced.append(paths[0].name)
+            stop = True
+
+        def evaluate(e, record):
+            calls = 0
+            # Fix just the EOS decision; keep real model geometry, training
+            # gradients, evaluation scoring, weight snapshots and file I/O.
+            add = (scenario in ("event", "first_sync")
+                   or (scenario == "replace" and record.global_update == 1)
+                   or (scenario == "between" and record.global_update == 2))
+
+            def eos(module, args, out):
+                nonlocal calls
+                calls += 1
+                return out._replace(eos_logits=torch.full_like(
+                    out.eos_logits, -5. if add and calls == 1 else 5.))
+
+            handle = e.model.prediction_heads.register_forward_hook(eos)
+            try:
+                cancel_sync = (scenario == "first_sync" or
+                               (scenario == "replace" and record.global_update == 2))
+                if cancel_sync:
+                    with patch("rgformer.checkpoint.os.fsync", side_effect=cancel_after_sync):
+                        writer(e, record)
+                else:
+                    writer(e, record)
+                for kind in ("best", "last"):
+                    path = writer.output / f"{kind}.pt"
+                    if path.exists():
+                        prior[kind] = path.read_bytes()
+            finally:
+                handle.remove()
+
+        with self.assertRaises(EvaluationCancelled) as caught:
+            engine.run(on_evaluation=evaluate, on_event=lambda row: None)
+        self.assertEqual(engine.status, "cancelled")
+        self.assertTrue(stop)
+        self.assertTrue(all(param.grad is None for param in engine.model.parameters()))
+        self.assertEqual(len(caught.exception.samples), 1)
+        self.assertEqual(caught.exception.samples[0]["termination"], "eos")
+        cancelled = events[-1]
+        self.assertEqual(cancelled["event"], "checkpoint_publication_cancelled")
+        self.assertEqual(cancelled["global_update"], engine.progress.global_update)
+        self.assertEqual(cancelled["published_checkpoint_types"],
+                         ["best"] if scenario == "between" else [])
+        self.assertEqual(cancelled["pending_checkpoint_type"],
+                         "best" if scenario in ("event", "first_sync") else "last")
+        self.assertFalse(any(row["event"] == "evaluation_aborted" for row in events))
+        self.assertEqual(len(synced), int(scenario in ("first_sync", "replace")))
+        self.assertEqual(writer.last_update, 0 if scenario in ("event", "first_sync") else 1)
+        self.assertFalse(list(writer.output.glob("*.tmp")))
+        self.assertFalse(list(writer.output.glob(".*.tmp")))
+        saved = [(row["global_update"], row["checkpoint_type"]) for row in events
+                 if row["event"] == "checkpoint_saved"]
+        if scenario in ("event", "first_sync"):
+            self.assertEqual(engine.progress.global_update, 1)
+            self.assertEqual(saved, [])
+            self.assertEqual(writer._owned, set())
+            self.assertIsNone(writer.best)
+            self.assertFalse((writer.output / "best.pt").exists())
+            self.assertFalse((writer.output / "last.pt").exists())
+        else:
+            self.assertEqual(engine.progress.global_update, 2)
+            self.assertEqual((writer.output / "last.pt").read_bytes(), prior["last"])
+            self.assertEqual(read_file(writer.output / "last.pt")["global_update"], 1)
+            if scenario == "replace":
+                self.assertEqual(saved, [(1, "best"), (1, "last")])
+                self.assertEqual((writer.output / "best.pt").read_bytes(), prior["best"])
+            else:
+                self.assertEqual(saved, [(1, "last"), (2, "best")])
+                best = read_file(writer.output / "best.pt")
+                self.assertEqual(best["global_update"], 2)
+                self.assertEqual(best["weights_kind"], "ema")
+                self.assertGreater(best["evaluation_metrics"]["nonempty_completion_rate"], 0.)
+            self.assertIsNotNone(writer.best)
+            self.assertEqual(writer._owned, {"best", "last"})
+
+    def test_publication_cancel_after_evaluation_event_and_first_sync(self):
+        for scenario in ("event", "first_sync"):
+            with self.subTest(scenario=scenario):
+                self._cancel_checkpoint_publication(scenario)
+
+    def test_publication_cancel_after_sync_preserves_existing_checkpoints(self):
+        self._cancel_checkpoint_publication("replace")
+
+    def test_publication_cancel_between_best_and_last_keeps_committed_best(self):
+        self._cancel_checkpoint_publication("between")
+
     def test_all_failed_evaluation_and_cancel_preserve_files(self):
         cfg = self.cfg
         cfg["train"]["ema"]["enabled"] = False

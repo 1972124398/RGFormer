@@ -1,3 +1,27 @@
+# RGFormer 施工证据 · v4.1.347 / EC-347
+
+## EC-347 · 正式训练评价后 best/last 发布的协作取消边界
+
+当前基线：v4.1.347 / EC-347；输入 v4.1.346 / `83c296865758ad56d872eaeefe658cd81500b0ea`（ZIP SHA256 `71418cc66f79aec133341d87586a7b2deb58cfd2abe3553bfaefa7a55aa3161c`）；下一次实际生产施工为 EC-348。
+
+**生产问题及复现：** DESIGN §7.3、§8.5。原 `CheckpointWriter.__call__` 在 `evaluate_training_update` 返回后仅检查一次协作取消。随后的完整报告复核、评价事件回调、权重序列化/同步，以及 best 到 last 的发布间隔不再检查。用输入版实际 `TrainingEngine` 小容量训练（1 个成功更新、人工数据库、真实模型前后向、真实固定评价；仅用头部 hook 固定 ADD/EOS 决策）复现：`on_event` 接收到完整 `evaluation` 时设置持续取消标志，结果仍为 `engine.status=completed`，事件依次为 `evaluation, checkpoint_saved, checkpoint_saved`，best.pt 和 last.pt 均实际存在。说明原取消缺口能让已请求停止的正式训练继续提交权重并报告完成。
+
+**生产实现：** `rgformer/checkpoint.py`。保留评价返回后的初始检查；每个目标文件序列化前再次检查，并给原 `atomic_save_checkpoint` 增加可选的 `before_publish` 检查，在 `torch.save`、flush、fsync 和关闭私有临时文件之后、原 rename/link/replace 前调用。检查抛出取消时沿原异常清理路径清除私有临时文件，不覆盖既有目标、不取得首次发布所有权。best/last 仍各自独立原子提交：如果 best 已成功提交，随后取消则保留该 best，不回滚、不继续提交 last；`last_update` 仍表示实际完成 last 发布的更新。真实成功训练 update 和 EMA 不回滚；`TrainingEngine` 沿原 KeyboardInterrupt 路径停止并清理梯度。完整评价和权重发布是两个不同边界，完整评价之后的协作取消新增 `checkpoint_publication_cancelled` 事件，记录本 update 已成功提交的文件类型及待提交类型，而不是伪造未完成评价。正常评分、选优、保存权重类型、schema2、严格 CPU 加载、模型、训练、数据契约、默认配置均保持原实现。
+
+**实测证据：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0 / PyYAML 6.0.3。新增三个专项均实际通过（8.691s，退出 0），包含四个场景：完整评价事件触发取消、首次发布实际 fsync 后取消、已拥有 last 的实际 fsync 后取消、best 已提交而 last 未提交的取消。全部实际执行小容量训练/固定评价/EMA，采用真实序列化和文件操作，检查引擎状态、已提交文件/旧文件的真实字节及权重可加载性、成功 update 计数、梯度清理、事件与临时文件。独立相关回归 `OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 python -m unittest -q tests.checkpoint_files tests.fixed_evaluation tests.training_cli` 共 37 项，35 通过、2 项条件跳过（目标 CUDA BF16、TensorBoard 未安装），0 失败/错误，43.699s，退出码 0。宿主非项目 spreadsheet runtime 启动预热告警未影响实际测试退出。未重跑几何专项或完整 test_core；既有实测记录保留。
+
+**边界与待验：** 这是已有 `CheckpointWriter(cancelled=...)` 协作取消的发布边界修复，不新增全训练循环取消协议、线程或跨文件事务。正在运行的 torch.save/fsync 无法由该检查立即打断；检查与单个原子系统调用之间仍存在不可避免的竞态，已提交文件不回滚。原 Ctrl+C 异常及临时文件清理保持，不将所有异步信号竞态宣称为已消除。目标 Windows 的 rename/replace 与实际文件系统行为、CUDA BF16、真实长模型/数据库、TensorBoard、第三方 PLY、完整 test_core、P5 学习及资源仍集中待验；EC-01 至 EC-346 有效待验全部保留。
+
+### 专项入口
+
+- `tests.checkpoint_files.TestCheckpointFiles.test_publication_cancel_after_evaluation_event_and_first_sync`
+- `tests.checkpoint_files.TestCheckpointFiles.test_publication_cancel_after_sync_preserves_existing_checkpoints`
+- `tests.checkpoint_files.TestCheckpointFiles.test_publication_cancel_between_best_and_last_keeps_committed_best`
+- `python -m unittest -q tests.checkpoint_files tests.fixed_evaluation tests.training_cli`
+- `python -m unittest -v test_core`（统一待验）
+
+---
+
 # RGFormer 施工证据 · v4.1.346 / EC-346
 
 ## EC-346 · 材料 IoU 空范围证书缓存有界化

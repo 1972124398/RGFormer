@@ -1,3 +1,19 @@
+## EC-347 增补 · 正式评价后 best/last 发布协作取消边界
+
+- 在目标 Windows/Python 3.11/PyTorch 2.10.0 cu128 环境复验首次无覆盖 rename、已拥有文件 replace、临时文件关闭和清理；发出持续协作取消请求的场景包括完整评价事件回调、真实 `torch.save`/fsync 过程中，以及 best 已成功提交而 last 尚未开始或提交。
+- 核对目标设备真实训练及 EMA 权重：取消发生在原子提交检查前时，未提交文件不覆盖、临时文件按原清理路径处理，已成功提交文件不回滚；训练状态 cancelled、成功 update 计数保持真实，完整评价事件与 `checkpoint_publication_cancelled` 区分，实际 `checkpoint_saved` 顺序和可加载权重一致。
+- 本轮仅保证检查点间的协作取消，不保证中断正在执行的序列化/fsync 或原子系统调用；取消检查与系统调用之间仍有不可避免的竞态，不引入 best/last 跨文件事务或全局训练取消协议。原 Ctrl+C 异常传播及原子文件清理路径保留。
+- 目标 TensorBoard 实际事件/完整 test_core、真实数据库和长模型、CUDA BF16、P5 学习及资源验收继续集中待验；EC-01 至 EC-346 所有有效待验保留。
+
+### 专项入口
+
+- `tests.checkpoint_files.TestCheckpointFiles.test_publication_cancel_after_evaluation_event_and_first_sync`
+- `tests.checkpoint_files.TestCheckpointFiles.test_publication_cancel_after_sync_preserves_existing_checkpoints`
+- `tests.checkpoint_files.TestCheckpointFiles.test_publication_cancel_between_best_and_last_keeps_committed_best`
+- `python -m unittest -q tests.checkpoint_files tests.fixed_evaluation tests.training_cli`
+
+---
+
 ## EC-346 增补 · 材料 IoU 空范围 LRU 目标环境待验
 
 - 在目标 Windows/Python 3.11 环境复验 `tests.geometry_metrics.TestVolumeMetrics.test_material_empty_range_memo_is_bounded_lru` 及材料 IoU 相关回归，确认 OrderedDict/LRU 行为和取消检查一致。
@@ -14,7 +30,7 @@
 
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.345 / EC-345。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.347 / EC-347。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
