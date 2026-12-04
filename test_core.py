@@ -124,7 +124,7 @@ class TestCLIContracts(unittest.TestCase):
 
 
 def load_tests(loader, tests, pattern):
-    for module in ("tests.foundation_config", "tests.foundation_data", "tests.foundation_geometry", "tests.geometry_convolution", "tests.observation_encoder", "tests.dual_memory", "tests.incremental_decoder", "tests.memory_residuals", "tests.set_supervision", "tests.training_engine", "tests.generation", "tests.geometry_metrics", "tests.fixed_evaluation", "tests.checkpoint_files", "tests.inference_exports", "tests.training_cli", "tests.full_workflow", "tests.performance_diagnostics"):
+    for module in ("tests.foundation_config", "tests.foundation_data", "tests.foundation_geometry", "tests.geometry_convolution", "tests.feature_components", "tests.observation_encoder", "tests.dual_memory", "tests.incremental_decoder", "tests.memory_residuals", "tests.set_supervision", "tests.training_engine", "tests.generation", "tests.geometry_metrics", "tests.fixed_evaluation", "tests.checkpoint_files", "tests.inference_exports", "tests.training_cli", "tests.full_workflow", "tests.performance_diagnostics"):
         tests.addTests(loader.loadTestsFromName(module))
     return tests
 

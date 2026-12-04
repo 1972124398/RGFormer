@@ -149,14 +149,20 @@ def activation(name: str) -> nn.Module:
 
 
 class MLP(nn.Module):
-    """Hidden layers: Linear -> activation -> dropout; final Linear only."""
+    """Hidden Linear -> activation -> dropout, then one output Linear.
+
+    Feature affines follow the caller's autocast. Prediction heads select
+    an explicit FP32 output affine without registering a different model.
+    """
     def __init__(self, in_dim: int, hidden_dims: Sequence[int], out_dim: int,
-                 *, act: str = "gelu", dropout: float = 0.0):
+                 *, act: str = "gelu", dropout: float = 0.0,
+                 final_fp32: bool = False):
         super().__init__()
         dims = [in_dim, *hidden_dims, out_dim]
         self.linears = nn.ModuleList(nn.Linear(a, b) for a, b in zip(dims, dims[1:]))
         self.activation = activation(act)
         self.dropout = nn.Dropout(dropout)
+        self.final_fp32 = final_fp32
 
     @property
     def first(self) -> nn.Linear:
@@ -166,48 +172,54 @@ class MLP(nn.Module):
     def last(self) -> nn.Linear:
         return self.linears[-1]
 
+    def _run(self, x: torch.Tensor, invalid: torch.Tensor | None, *,
+             first_done: bool = False, defer_final_mask: bool = False) -> torch.Tensor:
+        # The factorized edge projection supplies its first affine directly.
+        # Both entry points use exactly the same hidden and output sequence.
+        last = len(self.linears) - 1
+        for index, layer in enumerate(self.linears):
+            if not (first_done and index == 0):
+                if index == last and self.final_fp32:
+                    with fp32(x):
+                        x = layer(x.float())
+                else:
+                    x = layer(x)
+            if invalid is not None and (index != last or not defer_final_mask):
+                x = x.masked_fill(invalid, 0)
+            if index != last:
+                x = self.dropout(self.activation(x))
+        return x
+
     def after_first(self, x: torch.Tensor, *, valid: torch.Tensor | None = None,
                     _defer_final_mask: bool = False) -> torch.Tensor:
-        """Continue from the first affine, masking ignored rows before activation.
+        """Continue an externally computed first affine (GC/CGC).
 
-        `valid`, when supplied, broadcasts over all non-channel dimensions.
-        Mask every hidden affine before activation: a discarded non-finite
-        hidden value can otherwise poison backward (0*Inf). By default the
-        final affine is masked too. Only the spatial Attention reader may
-        defer that final mask to its immediately following SDPA mask builder.
-        The same dense shapes and dropout calls are retained.
+        If there are no hidden layers, that affine is already the output;
+        its producer owns the precision and no activation/dropout follows.
         """
         invalid = ~valid[..., None] if valid is not None else None
-        last = len(self.linears) - 1
-        if invalid is not None and (last or not _defer_final_mask):
-            x = x.masked_fill(invalid, 0)
-        for index, layer in enumerate(self.linears[1:], 1):
-            x = layer(self.dropout(self.activation(x)))
-            if invalid is not None and (index != last or not _defer_final_mask):
-                x = x.masked_fill(invalid, 0)
-        return x
+        return self._run(x, invalid, first_done=True,
+                         defer_final_mask=_defer_final_mask)
 
     def forward(self, x: torch.Tensor, *, valid: torch.Tensor | None = None,
                 _input_masked: bool = False,
                 _defer_final_mask: bool = False) -> torch.Tensor:
-        """Apply the dense MLP with optional ignored-row isolation.
+        """Mask ignored rows before learned affines and hidden activations.
 
-        Internal producers of already masked geometry may certify that
-        every ignored input row is exactly zero with an isolated gradient.
-        Only the redundant input mask is skipped. The private final-mask
-        deferral is valid solely when the caller immediately masks the raw
-        final affine (including its VJP) before using it in any computation
-        other than a layout/dtype copy. Every hidden affine remains masked.
-        Ordinary callers retain both defensive input and output masks.
+        The two private mask options avoid large redundant allocations:
+        GC/spatial attention can supply already isolated input descriptors,
+        and spatial attention masks the final affine in its SDPA mask.
+        Neither option bypasses hidden-row isolation.
         """
-        if valid is not None and not _input_masked:
-            x = x.masked_fill(~valid[..., None], 0)
-        return self.after_first(self.first(x), valid=valid,
-                                _defer_final_mask=_defer_final_mask)
+        invalid = ~valid[..., None] if valid is not None else None
+        if invalid is not None and not _input_masked:
+            x = x.masked_fill(invalid, 0)
+        return self._run(x, invalid, defer_final_mask=_defer_final_mask)
 
 
-def feature_stack(in_dim: int, widths: Sequence[int], *, act="gelu", dropout=0.0):
-    """For corner/shared-head stacks the last width is the output dimension."""
+def feature_stack(in_dim: int, widths: Sequence[int], *,
+                  act: str = "gelu", dropout: float = 0.0) -> nn.Module:
+    """A feature stack ends at its last width; an empty stack is identity."""
     if not widths:
         return nn.Identity()
     return MLP(in_dim, widths[:-1], widths[-1], act=act, dropout=dropout)
@@ -2145,11 +2157,12 @@ def masked_mean_std(x: torch.Tensor, mask: torch.Tensor):
 
 
 class LayerScale(nn.Module):
+    """An independently learned multiplier for each residual channel."""
     def __init__(self, dim: int, initial: float):
         super().__init__()
         self.weight = nn.Parameter(torch.full((dim,), float(initial)))
 
-    def forward(self, x):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
         return x * self.weight
 
 
@@ -2161,12 +2174,14 @@ class DropPath(nn.Module):
             raise ValueError("DropPath probability must be in [0,1)")
         self.probability = probability
 
-    def forward(self, x):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
         if not self.training or self.probability == 0:
             return x
         keep = 1.0 - self.probability
-        draw = torch.rand((x.shape[0],) + (1,) * (x.ndim - 1), device=x.device)
-        return x * (draw < keep).to(x.dtype) / keep
+        shape = (x.shape[0],) + (1,) * (x.ndim - 1)
+        survives = torch.rand(shape, device=x.device) < keep
+        # A discarded branch contributes exactly zero, not NaN * 0.
+        return x.masked_fill(~survives, 0) / keep
 
 
 class SwiGLU(nn.Module):
@@ -2182,18 +2197,17 @@ class SwiGLU(nn.Module):
         self.dropout = nn.Dropout(cfg["dropout"])
         self.out = nn.Linear(hidden, dim)
 
-    def forward(self, x, *, valid: torch.Tensor | None = None):
-        # The unmasked path is used by the all-real Structure/Decoder.
-        # For observation padding, mask both affine branches before SiLU
-        # and the product. Masking the final FFN output alone is too late
-        # for the output projection and the two branches' weight gradients.
-        if valid is None:
-            return self.out(self.dropout(F.silu(self.gate(x)) * self.value(x)))
-        x = zero_invalid(x, valid)
-        gate = zero_invalid(self.gate(x), valid)
-        value = zero_invalid(self.value(x), valid)
+    def forward(self, x: torch.Tensor, *,
+                valid: torch.Tensor | None = None) -> torch.Tensor:
+        if valid is not None:
+            x = zero_invalid(x, valid)
+        gate, value = self.gate(x), self.value(x)
+        if valid is not None:
+            # Isolate actual observation padding before the nonlinear product.
+            gate = zero_invalid(gate, valid)
+            value = zero_invalid(value, valid)
         y = self.out(self.dropout(F.silu(gate) * value))
-        return zero_invalid(y, valid)
+        return zero_invalid(y, valid) if valid is not None else y
 
 
 class GroupResidualGate(nn.Module):

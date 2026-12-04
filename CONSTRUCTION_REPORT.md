@@ -2,6 +2,20 @@
 
 本文件只保留当前基线及最近有效 EC 的摘要。EC-347 及此前的完整施工报告、历史检查输出和旧版记录均由 Git 历史追溯，不再持续累积到活动文档。
 
+## R06 / EC-356 · 整理 MLP、特征投影与 FFN
+
+**生产变化：**
+
+- `components.MLP` 以单一原生 Linear/activation/Dropout 执行序列处理普通前向和 DynamicEdgeMLP 的分解首层续接；不重建 ModuleList 切片，不重复预测 Head 隐层循环。`decoder.PredictionHeads` 五个独立 MLP 构造时指定 FP32 最终 Linear，隐藏及共享投影保留 caller autocast；空隐藏列表直接执行末层，GC/CGC 单层分解首层保持原 FP32 求和及无 activation/dropout。
+- `feature_stack` 空列表为无参数恒等，非空宽度末项为线性输出。SwiGLU 合并有/无 padding 的共同计算，保留 `gate`/`value`/`out` 权重、SiLU 乘积后且输出投影前的 Dropout、真实 padding 的输入与两支路隔离。LayerScale 保持独立逐通道 `weight`；DropPath 按样本、按分支独立抽样和存活率缩放，训练关闭或 p=0 时返回原输入且不消耗随机数，使用原生 `masked_fill` 使被丢弃更新贡献零而非非有限值乘零。
+- 保留 GC 已掩码 descriptor、首层共享点投影及 Attention 直接构造 head-major SDPA mask 的实际资源优化；不删真正 padding 隔离，也不改变动态边权、几何描述、Softmax、池化或门控数学。所有公开配置、正式默认结构、权重键和初始化保持。新增一个小型普通功能回归模块并接入现有 `test_core.py`。
+
+**实际验证：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0，CUDA 不可用。11 项直接相关 CPU 测试通过，无失败、无跳过；覆盖典型/空隐藏/关闭 dropout、train/eval、FP32/BF16 输出与普通反向、随机流、首层续接、共享真实 GC descriptor、SpatialAttention 最终 mask、GRC padding、SwiGLU/LayerScale/DropPath、预测 Head 初始化、checkpoint 与增量卷积。相同 seed=356 的 EC-355/EC-356 smoke 模型 1387 个 state_dict 键（顺序、形状、dtype 与初值逐张量一致），995171 个参数；旧权重 strict=True 加载成功。未运行全部历史测试。
+
+生产代码完成后、版本递增前，通过现有 `diagnose.py train --config configs/smoke.yaml --device cpu --ema-device cpu --updates 1 --skip-generation` 在独立临时目录完成一次真实 CPU update。`status=completed`，`sample_004`（64 有效点、1 参考板）、`sample_005`（3 有效点、2 参考板），2 次 backward、1 次 AdamW step、Weight EMA 已更新；总 loss `0.4004482925`、Plate `0.2877392918`、EOS `1.1270900369`、grad_norm `0.2804075480`，与 R01–R05 一致。CPU 更新区间 `1.673 s`（2 threads，不作性能比较）。生成明确跳过；不能证明目标 CUDA/BF16 性能、正式容量、真实学习或自主 EOS。诊断输出与临时权重不进入 ZIP。
+
+**下一轮：** R07 / EC-357 / v4.1.357，Softmax 与无效位置处理。
+
 ## R05 / EC-355 · 恢复标准 LayerNorm
 
 **生产变化：**
@@ -111,4 +125,4 @@ python diagnose.py train --config "configs/smoke.yaml" --device cpu --ema-device
 
 ## 当前施工判断
 
-EC-355 是当前生产基线，EC-350 是本计划的历史功能基线。项目已有主要网络、训练、评价、生成和部署模块，但真实学习、目标 GPU、正式容量和真实数据训练尚未完成验收。后续按 v4.1 计划推进代码精简与训练实用化，不以继续扩张专项验证作为目标。
+EC-356 是当前生产基线，EC-350 是本计划的历史功能基线。项目已有主要网络、训练、评价、生成和部署模块，但真实学习、目标 GPU、正式容量和真实数据训练尚未完成验收。后续按 v4.1 计划推进代码精简与训练实用化，不以继续扩张专项验证作为目标。

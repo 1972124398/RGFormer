@@ -4,16 +4,23 @@
 
 | 项目 | 状态 |
 |---|---|
-| 工程版本 | `4.1.355` |
-| 当前生产基线 | `EC-355` |
-| 本轮输入 Git commit | `0eec4c9dce6dde324cfb063704c6648cdd93dedb` |
-| 最近完成 | `R05 / EC-355 / v4.1.355` |
-| 下一轮计划 | `R06 / EC-356 / v4.1.356` |
+| 工程版本 | `4.1.356` |
+| 当前生产基线 | `EC-356` |
+| 本轮输入 Git commit | `8a30f47a1be362b024c5b7aa5d96ad3ed394fb99` |
+| 最近完成 | `R06 / EC-356 / v4.1.356` |
+| 下一轮计划 | `R07 / EC-357 / v4.1.357` |
 | 唯一施工计划 | `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md` |
 | 正式技术规范 | `RGFormer_DESIGN_v4.1.1.md` |
 | 正式数据规范 | `RGFormer_DATA_SPEC_v1.1.1.md` |
 
 R01 已完成一次真实 CPU smoke optimizer update。未修改模型数学、网络结构、正式配置、CLI 或数据契约；版本递增用于记录计划内的训练基线施工，不代表模型已经学会。
+
+## R06 实际施工结果
+
+- `components.MLP` 统一普通前向与 GC/CGC 分解首层后的顺序执行；移除每次前向的 ModuleList 切片和 PredictionHeads 另写的隐藏层循环。末层默认线性且无 Dropout；五个预测 Head 构造时明确指定 `final_fp32=True`，包括空隐藏列表的单 Linear，保持 BF16 隐层与 FP32 输出边界。参数注册、初始化、`first`/`last` 和既有权重键不变。
+- `feature_stack` 保持空列表恒等；SwiGLU 只保留一套投影、SiLU 乘积、Dropout 和输出投影执行逻辑，保留真实 padding 的输入/双支路/输出隔离。保留 GC 共享首层投影与已掩码几何、Attention 最终 mask 直接构造，避免重复的大尺寸分配。LayerScale 保持独立可学习逐通道比例；DropPath 每次调用按样本独立抽取、存活率缩放，eval/零概率直接恒等，原生 mask 令丢弃分支贡献严格为零。未改变残差顺序、模型架构、正式配置或训练目标。
+- 11 项直接相关 CPU 测试通过（0 失败、0 跳过）。EC-355 与 EC-356 同 seed=356 smoke 模型 1387 个 state_dict 键的顺序、形状、dtype、初值一致，995171 个参数，旧权重 strict=True 加载成功。真实 CPU smoke 完成一次 AdamW/Weight EMA 更新，总 loss `0.4004482925`、Plate `0.2877392918`、EOS `1.1270900369`、grad_norm `0.2804075480`，与 R01–R05 一致。
+- 未运行全套历史测试；目标 CUDA BF16、正式容量、真实学习及自主 EOS 保留统一验证。下一轮 R07 处理 Softmax 与无效位置，不在本轮提前迁移其旧数值辅助。
 
 ## R05 实际施工结果
 
@@ -72,6 +79,7 @@ R01 已完成一次真实 CPU smoke optimizer update。未修改模型数学、�
 
 | 版本 / EC | 实际结果 | 尚未证明的内容 |
 |---|---|---|
+| v4.1.356 / EC-356 | 统一 MLP/FFN 与 FP32 预测末层；11 项 CPU 相关测试通过；EC-355 smoke 权重 strict 加载成功，真实 AdamW/EMA update 完成 | 目标 CUDA/BF16、正式容量、自主 EOS 学习、真实数据 |
 | v4.1.355 / EC-355 | 原生 LayerNorm；7 项 CPU 相关测试通过；EC-354 smoke 权重 strict 加载成功，真实 AdamW/EMA update 完成 | 目标 CUDA/BF16、正式容量、自主 EOS 学习、真实数据 |
 | v4.1.354 / EC-354 | 原生激活；17 项 CPU 相关测试通过，旧整网 smoke 权重 strict 加载成功，真实 AdamW/EMA update 完成 | 目标 CUDA/BF16、正式容量、自主 EOS 学习、真实数据 |
 | v4.1.353 / EC-353 | 共享精度上下文、普通反向 checkpoint；7 项 CPU 相关测试通过，真实 smoke update 完成 | 目标 CUDA/BF16、正式容量、自主 EOS 学习、真实数据 |
@@ -106,8 +114,8 @@ R01 已完成一次真实 CPU smoke optimizer update。未修改模型数学、�
 - 已将活动状态、近期报告和待验事项压缩为当前有效信息。
 - 旧审计清单、重复施工检查报告、旧方案及样例校验脚本退出活动目录；Git 历史仍可追溯。
 - 现有测试源码暂时保留，待生产实现按 R05–R73 迁移后，在 R74 统一精简，避免提前删除仍有关联的回归依据。
-- `VERSION` 与 `rgformer.__version__` 已更新为 `4.1.355`。
+- `VERSION` 与 `rgformer.__version__` 已更新为 `4.1.356`。
 
-## 下一步：R06 / EC-356
+## 下一步：R07 / EC-357
 
-按 v4.1 计划整理 `components.py` 中的 MLP、feature_stack、SwiGLU、LayerScale 和 DropPath。合并重复 Linear/activation/dropout 组织，保留空隐藏列表、末层无激活、SwiGLU、独立残差比例及训练/推理的随机层语义。保持权重名称、参数归属、结构和必要 mask；不提前迁移 R07/R08 的 Softmax 与池化。
+按 v4.1 计划整理 `components.py` 中的 `fp32_softmax`、`masked_softmax`、`zero_invalid`、`gather_tokens`。原生 softmax 保持 FP32 权重、部分 mask 及全空行安全处理；先构造安全 logits，再清零无效输出。旧 contraction 仍消费的私有辅助留至指定迁移轮，不提前改变 R08 池化数学。

@@ -2,14 +2,14 @@
 
 ## 当前基线
 
-- 工程版本：`4.1.355`
-- 当前生产基线：`EC-355`（历史功能基线 EC-350）
+- 工程版本：`4.1.356`
+- 当前生产基线：`EC-356`（历史功能基线 EC-350）
 - 历史功能基线 Git commit：`05d1fa1b726ef958742b2fe87722c4c689797bdc`
-- 本轮输入包 Git HEAD：`0eec4c9dce6dde324cfb063704c6648cdd93dedb` (EC-354).
-- 下一轮：`R06 / EC-356 / v4.1.356`
+- 本轮输入包 Git HEAD：`8a30f47a1be362b024c5b7aa5d96ad3ed394fb99` (EC-355).
+- 下一轮：`R07 / EC-357 / v4.1.357`
 - 唯一执行计划：`RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md`
 
-R01–R05 / EC-351–355 are complete. R05 replaces all production RangeSafeLayerNorm instances with native nn.LayerNorm, preserving feature dimensions, eps, affine keys, native autocast, optional output norms and padding/empty-key masks. The historical import is only an alias; normalization-only recovery and custom AD have been removed. Seven relevant CPU tests, strict EC-354 smoke state_dict loading, and a real CPU optimizer update completed. Target CUDA, real-data learning and formal capacity remain open; continue with R06 (MLP, feature projection and FFN). See PROJECT_STATUS.md, CONSTRUCTION_REPORT.md and DEFERRED_VALIDATION.md.
+R01–R06 / EC-351–356 are complete. R06 unifies ordinary MLP, factorized-first-affine continuation and prediction-head hidden/output execution; all five prediction heads retain an explicit FP32 final Linear. Feature-stack identity, SwiGLU, actual padding isolation, shared edge descriptors and SDPA mask allocation, independent LayerScale and per-sample DropPath are retained. Eleven focused CPU tests, strict EC-355 smoke state loading and a real CPU optimizer update completed. Target CUDA, formal capacity and real-data learning remain open; continue with R07 (softmax and invalid positions). See PROJECT_STATUS.md, CONSTRUCTION_REPORT.md and DEFERRED_VALIDATION.md.
 
 ## 必读顺序
 
@@ -72,7 +72,7 @@ R01 / EC-351 is the planned baseline task and is now complete; the command below
 python diagnose.py train --config "configs/smoke.yaml" --device cpu --ema-device cpu --updates 1 --skip-generation --output "runs/diag_r01"
 ```
 
-The actual sample identities, configuration, update, loss, grad_norm and environment are recorded below. Generation was intentionally skipped; proceed with R06–R80 according to the plan.
+The actual sample identities, configuration, update, loss, grad_norm and environment are recorded below. Generation was intentionally skipped; proceed with R07–R80 according to the plan.
 
 ### Actual R01 result
 

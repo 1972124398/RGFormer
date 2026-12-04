@@ -22,6 +22,10 @@ Native activation values and first gradients, actual FP32/BF16 feature and geome
 
 Native LayerNorm ordinary FP32/BF16 values and first gradients (including constant and small-variance rows), real padding/empty-source handling, checkpoint and frozen-Decoder input gradients, strict EC-354 smoke state loading and one CPU AdamW/Weight EMA update completed. Retired normalization-only extreme-range/constant/radial recovery and mixed higher-AD contracts are not pending verification. During the existing target CUDA BF16 training/capacity runs below, confirm native normalization and feature dtype transitions with real observations, padding and optional memory output norms. No additional standalone extreme-gradient suite is requested. CUDA, formal capacity, autonomous EOS and real-data learning remain open; `plyfile` and `tensorboard` are absent in this construction environment and their existing deployment/logging verification remains open.
 
+## R06 completion note
+
+The common MLP/first-affine continuation and prediction-head FP32 output path, feature stack, SwiGLU, LayerScale and DropPath ordinary CPU behavior passed the focused checks, including BF16 autocast and checkpoint RNG, actual GC and attention masks, and strict EC-355 smoke state loading. A real CPU AdamW/Weight EMA update completed with baseline-matching loss and gradient norm. The target Windows/CUDA BF16 training/capacity runs below must confirm ordinary feature/geometry dtype transitions, the five FP32 final prediction affines (including EOS), dropout/DropPath and checkpoint behavior at representative production sizes. No new extreme-gradient or higher-AD suite is requested. Full historical tests were not run; CUDA, real data, formal capacity, autonomous EOS and existing deployment/logging validations remain open.
+
 ## 1. 目标 Windows / CUDA 环境
 
 在目标机器确认：

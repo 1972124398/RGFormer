@@ -533,8 +533,11 @@ class PredictionHeads(nn.Module):
         width = widths[-1] if widths else dim
         for name, output_dim in (("center",3), ("rotation",6), ("extent",2),
                                  ("thickness",1), ("eos",1)):
+            # Shared/hidden features use autocast; each prediction's final
+            # affine (including EOS) explicitly stays in FP32.
             setattr(self, name, MLP(width, cfg[name]["hidden_dims"], output_dim,
-                                   act=cfg["activation"], dropout=cfg["dropout"]))
+                                   act=cfg["activation"], dropout=cfg["dropout"],
+                                   final_fp32=True))
 
     @torch.no_grad()
     def initialize_for_training(self, h0: float):
@@ -551,20 +554,11 @@ class PredictionHeads(nn.Module):
         self.thickness.last.bias.copy_(thickness_bias)
         nn.init.constant_(self.eos.last.bias, self.eos_bias)
 
-    @staticmethod
-    def _head(head, x):
-        # Hidden feature layers use BF16 autocast; the final Linear
-        # (including EOS) never does. Parameters remain FP32.
-        for layer in head.linears[:-1]:
-            x = head.dropout(head.activation(layer(x)))
-        with fp32(x):
-            return head.last(x.float())
-
     def _predict_raw(self, x):
         x = self.shared(x)
-        raw = torch.cat(tuple(self._head(head, x) for head in
+        raw = torch.cat(tuple(head(x) for head in
                              (self.center, self.rotation, self.extent, self.thickness)), dim=-1)
-        eos = self._head(self.eos, x).squeeze(-1)
+        eos = self.eos(x).squeeze(-1)
         return raw, eos
 
     def forward(self, x, *, use_checkpoint=False):
