@@ -1,3 +1,17 @@
+## EC-350 增补 · 大型 Hungarian 代价矩阵目标设备与训练资源
+
+- 目标 Windows/Python 3.11/PyTorch 2.10.0 cu128：运行三个新增匹配专项和原 D4/forward AD/训练损失回归，核对 CUDA FP32 代价逐值一致、N² 阈值两侧、列块尾块、有限性拒绝、一次全局 Hungarian、实际 FP32/BF16+checkpoint 整网梯度及 CPU 代价输入。
+- 在真实长板件序列及训练配置下测量 `match.cost_matrix`、`match.to_cpu`、`match.hungarian`、`match.matched_recompute`，对照原完整设备矩阵和新逐块阻塞 D2H 路径的设备峰值、CPU RSS、吞吐及同步开销。N²≥262144、有限值扫描块1048576 为内部策略，不能按理论 4N² 存储差推定整网峰值下降；CPU 仍有全量 float64 矩阵及 SciPy 工作区。`match.to_cpu` 大型路径子阶段包含于外层代价构建，不能重复累计时间。
+- 如目标设备验证发现精度差、传输瓶颈或资源问题，记录实际形状、模型配置与证据后继续整改；保持原全局匹配与板数语义。全部此前有效待验保留，完整 test_core、真实数据/学习质量、TensorBoard、P5 仍最终集中验收。
+
+### 专项入口
+
+- `tests.set_supervision.TestPlateSetMath.test_host_assignment_tiles_preserve_costs_and_live_derivatives`
+- `tests.set_supervision.TestPlateSetMath.test_host_assignment_default_threshold_and_nonfinite_guard`
+- `tests.set_supervision.TestRealSampleSupervision.test_host_assignment_preserves_real_sample_objective_and_gradients`
+
+---
+
 ## EC-349 增补 · 训练参考板件缓存与真实供数资源
 
 - 在目标 Windows/Python 3.11/PyTorch 2.10.0 cu128 实际 DataLoader spawn/persistent worker 环境复验两个参考缓存专项和扩展的真实 worker 专项；核对重复主键/共享路径、参考张量独立存储、原 FP32 字节、原始 FP64 评价、严格 miss、进程与阶段切换、文件缺失/普通签名变化、条目和字节淘汰，确保正常训练与固定评价的数据契约不变。

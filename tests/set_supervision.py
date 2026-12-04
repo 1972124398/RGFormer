@@ -3734,6 +3734,77 @@ class TestPlateSetMath(unittest.TestCase):
                                 (logits[-1:].sigmoid()-1)/2))
             torch.testing.assert_close(g,target)
 
+    def test_host_assignment_tiles_preserve_costs_and_live_derivatives(self):
+        from rgformer import losses
+
+        devices = ["cpu"]
+        if torch.cuda.is_available():
+            devices.append("cuda")
+        for device in devices:
+            for chunk in (2, 7, 32):
+                with self.subTest(device=device, chunk=chunk):
+                    raw = torch.tensor([
+                        [.01,.02,.03,1.,0.,0.,0.,1.,0.,.1,-.2,-3.],
+                        [1.02,.1,0.,0.,1.,0.,-1.,0.,0.,-.1,.2,-2.],
+                        [2.03,0.,.1,1.,1.,0.,-1.,1.,0.,.2,.3,-4.],
+                        [3.04,0.,0.,1.,0.,0.,0.,1.,0.,.3,-.3,-3.],
+                        [4.05,0.,0.,1.,0.,0.,0.,1.,0.,.4,-.4,-2.],
+                    ], device=device, requires_grad=True)
+                    p = parameterize_plate(raw, 1e-6)
+                    q0 = axis_plates([3., 0., 4., 1., 2.])
+                    q = Plate(*(v.to(device) for v in q0.as_dict().values()))
+                    expected = plate_cost_matrix(p,q,.07,H0,.031,pair_chunk=chunk)
+                    with patch.object(losses, "_HOST_ASSIGNMENT_MIN_PAIRS", 10**9):
+                        ordinary = match_plate_set(p,q,.07,H0,.031,pair_chunk=chunk)
+                    with (patch.object(losses, "_HOST_ASSIGNMENT_MIN_PAIRS", 1),
+                          patch.object(losses, "linear_sum_assignment",
+                                       wraps=linear_sum_assignment) as solve,
+                          patch.object(losses, "_HOST_ASSIGNMENT_CHECK_PAIRS", 3)):
+                        streamed = match_plate_set(p,q,.07,H0,.031,pair_chunk=chunk)
+                    solve.assert_called_once()
+                    matrix = solve.call_args.args[0]
+                    self.assertEqual(matrix.dtype, np.float64)
+                    self.assertTrue(matrix.flags.c_contiguous)
+                    np.testing.assert_array_equal(matrix, expected.cpu().numpy().astype(np.float64))
+                    for a, b in zip(ordinary[:2], streamed[:2]):
+                        torch.testing.assert_close(a,b,rtol=0,atol=0)
+                    torch.testing.assert_close(ordinary.terms.total,streamed.terms.total,rtol=0,atol=0)
+                    g1, = torch.autograd.grad(ordinary.terms.total.mean(),raw,retain_graph=True)
+                    g2, = torch.autograd.grad(streamed.terms.total.mean(),raw)
+                    torch.testing.assert_close(g1,g2,rtol=0,atol=0)
+                    self.assertTrue(torch.isfinite(g2).all())
+                    self.assertGreater(g2.abs().sum().item(),0.)
+
+    def test_host_assignment_default_threshold_and_nonfinite_guard(self):
+        from rgformer import losses
+
+        # A real 512-plate set reaches the default production threshold.
+        n = 512
+        p = axis_plates((torch.arange(n,dtype=torch.float32)*.015).tolist())
+        order = torch.arange(n-1,-1,-1)
+        q = Plate(p.center[order]+torch.tensor([.001,0.,0.]),
+                  p.rotation[order],p.extent[order],p.thickness[order])
+        expected = plate_cost_matrix(p,q,.07,H0,.031)
+        with patch.object(losses,"linear_sum_assignment",wraps=linear_sum_assignment) as solve:
+            match = match_plate_set(p,q,.07,H0,.031)
+        solve.assert_called_once()
+        matrix = solve.call_args.args[0]
+        self.assertEqual(matrix.dtype,np.float64)
+        self.assertTrue(matrix.flags.c_contiguous)
+        np.testing.assert_array_equal(matrix,expected.numpy().astype(np.float64))
+        torch.testing.assert_close(match.col_indices,order,rtol=0,atol=0)
+
+        # An invalid value at the final row/column cannot be hidden by
+        # streaming, a small scan block, or SciPy's treatment of infinity.
+        p = axis_plates([0.,-3e38])
+        q = axis_plates([0.,3e38])
+        with (patch.object(losses,"_HOST_ASSIGNMENT_MIN_PAIRS",1),
+              patch.object(losses,"_HOST_ASSIGNMENT_CHECK_PAIRS",1),
+              patch.object(losses,"linear_sum_assignment",wraps=linear_sum_assignment) as solve):
+            with self.assertRaisesRegex(FloatingPointError,"non-finite matching cost"):
+                match_plate_set(p,q,.02,H0,.02,pair_chunk=1)
+        solve.assert_not_called()
+
     def test_matching_rejects_nonfinite_cost(self):
         # The stable norm now accepts representable lengths such as 1e30.
         # Opposite finite endpoints here have an actually unrepresentable
@@ -5381,6 +5452,44 @@ class TestRealSampleSupervision(unittest.TestCase):
                     self.assertTrue(torch.isfinite(last.bias.grad).all())
                 finally:
                     handle.remove()
+
+    def test_host_assignment_preserves_real_sample_objective_and_gradients(self):
+        from rgformer import losses
+
+        cfg = load_training_config(ROOT / "configs/smoke.yaml")
+        seed = derive_seed(cfg["train"]["seed"],"space_sampling")
+        with SnapshotIndex(cfg["data"]["database"]) as index:
+            h0 = index.metadata.thickness_scale(cfg["geometry"]["size_floor_normalized"])
+            sample = PlateDataset(index,cfg["data"]["num_points"],
+                                  cfg["data"]["sampling"]["grid_resolution"],seed)[1]
+        effective = resolve_stages(cfg)[0].effective_loss
+        for amp, cp in (("fp32",False),("bf16",True)):
+            with self.subTest(amp=amp,checkpoint=cp):
+                torch.manual_seed(35001)
+                model = RGFormer(cfg["model"],cfg["geometry"]).train()
+                model.initialize_for_training(h0)
+                model.set_runtime(sampling_seed=seed,
+                    grid_resolution=cfg["data"]["sampling"]["grid_resolution"],
+                    compute=cfg["compute"],
+                    checkpoint=dict.fromkeys(("encoder","structure","decoder"),cp))
+                results = []
+                for threshold in (10**9,1):
+                    torch.manual_seed(35002)
+                    model.zero_grad(set_to_none=True)
+                    with patch.object(losses,"_HOST_ASSIGNMENT_MIN_PAIRS",threshold):
+                        metrics = backward_training_sample(model,sample,device="cpu",
+                            amp=amp,h0=h0,effective_loss=effective)
+                    results.append((metrics,{name: None if p.grad is None else p.grad.clone()
+                                            for name,p in model.named_parameters()}))
+                for name, value in results[0][0].items():
+                    torch.testing.assert_close(results[1][0][name],value,rtol=0,atol=0)
+                for name, value in results[0][1].items():
+                    if value is None:
+                        self.assertIsNone(results[1][1][name],name)
+                    else:
+                        torch.testing.assert_close(results[1][1][name],value,rtol=0,atol=0,msg=name)
+                self.assertTrue(any(v is not None and v.abs().sum().item() > 0
+                                    for v in results[1][1].values()))
 
     def test_real_loss_and_gradients_unchanged_by_packed_guard(self):
         # Actual N+1 model, same immutable raw parameters, input and RNG.

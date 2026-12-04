@@ -1,4 +1,25 @@
-# RGFormer 施工证据 · v4.1.349 / EC-349
+# RGFormer 施工证据 · v4.1.350 / EC-350
+
+## EC-350 · 大型 Hungarian 全局匹配的设备矩阵工作区优化
+
+当前基线：v4.1.350 / EC-350；输入 v4.1.349 / `e56a2a551b83ac6f3811dbadeb6d144ee511b207`（ZIP SHA256 `eea94fbc81cbf9cfa046fc7ce797649208711b169f9471cf763d40d66f389c49`）；下一次实际生产施工为 EC-351。
+
+**生产依据与问题：** DESIGN §5.3、§6.1、§8.3 要求原 FP32 no_grad 完整代价、每样本一次 CPU Hungarian 全局最优一一匹配、从原预测张量重新计算可微损失。原 `plate_cost_matrix` 已按板件对分块计算 D4 与厚度代价，但正式匹配仍需先在设备创建完整 N×N FP32 矩阵，随后再生成 CPU 求解输入；该设备矩阵额外占用 4N² 字节。输入版真实 CPU 512 板例的求解器输入为 float32、1048576 字节，说明完整矩阵仍存在。该事实不是目标 GPU OOM 复现。
+
+**生产实现：** `rgformer/losses.py` 提取唯一共享 `_plate_cost_matrix` 分块计算实现。原公开 `plate_cost_matrix` 保持输入设备上的 FP32 Tensor 接口；正式 `match_plate_set`/样本训练损失在 N²≥262144 时直接创建 CPU C-contiguous float64 求解矩阵，每块仍完整使用原 FP32 D4 角点与厚度核，完成后通过阻塞 `.cpu()` 传输，精确提升 FP32 已计算结果填入相应矩阵切片。没有改变计算精度或代价公式，也没有把原代价计算搬到 CPU。块的行列规划、pair_chunk=8192 默认预算、离散选优、原 live 参数与 forward AD/VJP 路径保持；无整张设备代价矩阵，无整张额外 CPU FP32 代价矩阵。对全部求解输入按最多 1048576 个值的块进行有限性检查，任一非有限值仍拒绝求解。每样本依旧恰好一次 scipy.optimize.linear_sum_assignment，全部 N 个索引对仍从原参数重新计算真实可微代价。小矩阵保留原一次完整传输与原 FP32 求解输入；没有新增配置项或板数上限。大型路径的 `match.to_cpu` 为多个子阶段，包含于 `match.cost_matrix` 外阶段，诊断时间不能重复累加。
+
+**实测：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，OMP/MKL/OpenBLAS 单线程。输入版真实 512 板代价矩阵与 SciPy 求解通过。修改版以同一 512 板、反序参考及固定中心偏移，对比原存储路径与默认大型路径：求解输入分别为 float32 1048576 字节、float64 2097152 字节；均为连续矩阵，全部成本提升前的 FP32 字节 SHA256 一致（`3b79f3c7cbf5e7f6c86b59d7edf5326c2dc774f62d6068bf38a91c7ca60d7069`），匹配索引和重算的匹配代价值一致。局部真实匹配调用单次测得 0.8204s / 0.7650s，仅供描述算例，不能作为稳定加速证据。此处记录的是实际输入矩阵字节数与根据生产实现推导的完整设备矩阵存储量，不是 CPU RSS 或目标 CUDA 峰值实测。新增真实 512 板默认阈值专项、强制小块和跨列专项、真实 N+1 小容量模型 FP32 与 BF16/checkpoint 全参数梯度逐值对照；相关旧 D4、forward AD、非有限匹配和自身历史训练序列回归同次运行 10 项全部通过、0 失败/错误/跳过，6.953s，退出 0。宿主非项目 spreadsheet runtime 启动告警未影响测试结果。
+
+**边界与待验：** N²≥262144 和有限值扫描块 1048576 为自主选择的内部工作区策略，不是板数/模型限制。CPU 仍需要 N×N float64 求解矩阵及 SciPy 内部工作区；仅省去大型路径的完整设备 FP32 代价矩阵与显式整张 CPU FP32 中间矩阵，不宣称整网显存或主机总内存降幅。每块阻塞 D2H 可能增加同步开销；目标 CUDA 需真实测量峰值、D2H 次数/耗时、匹配与整网吞吐并核对精度。原所有实际训练/数据/目标环境待验保持，尤其真实工业数据、完整 test_core、TensorBoard、P5 实测；本轮未执行目标 GPU 或完整 test_core。
+
+### 专项入口
+
+- `tests.set_supervision.TestPlateSetMath.test_host_assignment_tiles_preserve_costs_and_live_derivatives`
+- `tests.set_supervision.TestPlateSetMath.test_host_assignment_default_threshold_and_nonfinite_guard`
+- `tests.set_supervision.TestRealSampleSupervision.test_host_assignment_preserves_real_sample_objective_and_gradients`
+- 相关旧回归：`test_chunked_matrix_hungarian_and_direct_gradient`、`test_matching_rejects_nonfinite_cost`、`test_matched_corner_forward_ad_preserves_assignment_and_reverse`、`test_matched_thickness_forward_ad_preserves_assignment_and_reverse`、`tests.set_supervision.TestTrainingSequence`。
+
+---
 
 ## EC-349 · 正式训练参考板件按需有界解析缓存
 

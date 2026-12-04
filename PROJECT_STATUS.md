@@ -1,8 +1,8 @@
-# RGFormer 当前工程状态 · v4.1.349 / EC-349
+# RGFormer 当前工程状态 · v4.1.350 / EC-350
 
-当前施工基线：v4.1.349 / EC-349。输入 v4.1.348 / EC-348，Git HEAD `257c9fe5f8e85bf025255f983f8a724841c93ade`。本轮实现正式训练参考板件的按需有界解析缓存；正式规范、配置、模型数学及 FP64 评价读取保持不变。
+当前施工基线：v4.1.350 / EC-350。输入 v4.1.349 / EC-349，Git HEAD `e56a2a551b83ac6f3811dbadeb6d144ee511b207`。本轮优化大型 Hungarian 匹配矩阵的设备工作区；正式规范、配置、FP32 代价数学及全局匹配语义保持不变。
 
-最近生产施工 EC-349：`PlateDataset` 对大型参考 JSON 的严格解析结果使用独立进程内 LRU，每次抽样仍查询主键并打开实际文件核对签名；命中返回独立 FP32 张量，未命中仍完整验证原文。EC-348 距离日志双精度投影、EC-347 权重发布取消及此前功能保持。实测见 `CONSTRUCTION_REPORT.md`，累计待验见 `DEFERRED_VALIDATION.md`。
+最近生产施工 EC-350：大型匹配将原 FP32 代价逐块精确写入连续 CPU float64 求解矩阵，不保留整张设备代价矩阵，小规模沿用原路径；匹配索引及可微重算不变。EC-349 参考板件缓存、EC-348 距离日志双精度投影及此前功能保持。实测见 `CONSTRUCTION_REPORT.md`，累计待验见 `DEFERRED_VALIDATION.md`。
 
 原完整施工历史及旧交付证据可由 Git 基线 `2b2fd24135280dd8a210e08c48ed4aabb0c50088` 查阅；EC-343 复工全量 CPU 回归见 `git show ca41ee5910bcc97125644c8c072bd440d402feb2:FINAL_PACKAGE_CHECK.txt`，不是本轮重跑结果。功能验收清单见 `CONSTRUCTION_CHECKLIST.md`。
 
@@ -23,7 +23,7 @@
 | `rgformer/structure.py`（EC-04） | 学习查询、全局观测池化、FP32 连续参考、CGC/CA/EMA、固定观测 Cross-Attention、CGC/自注意力/CGC、FFN、各分支独立残差与可微参考更新；EC-99 层局部复用几何，仅多次消费时启用，最后 CGC 后释放，参考更新/新层/checkpoint 重放各建新对象；EC-102 多消费者预算内独立几何及各残差checkpoint，真实 U 显式传递；超预算/单消费者原整层，关闭checkpoint保持原路径 |
 | `rgformer/decoder.py`（EC-05） | D4 历史编码、BOS、动态 PE、FP32 关系偏置、逐单元增量因果卷积、历史 Attention、固定双记忆串联读取、门控与六独立残差、SwiGLU、函数式缓存、五 Head 与训练专用初始化；EC-24 无读贡献的 query-reference MLP 逐层隔离；EC-73 三项历史关系投影共用补偿 FP32 点积，保留原绝对值、关系顺序及增量语义；EC-103 独立重算共享 FP32 历史关系；EC-114 在原 decoder checkpoint 选项下历史编码显式四项板参数重算及预测头 raw/EOS MLP 重算，保留完整跨步梯度、dropout/RNG、FP32 参数化及无梯度直接路径；EC-115 固定双记忆各层 K/V 投影激活重算，显式原始 bank 特征/mask，前向仍一次投影 |
 | `rgformer/model.py`（EC-05） | 正式 `RGFormer(model, geometry)`，六独立模块参数组；`encode`/`init_decode_state`/`decode_step`；每层固定双记忆 K/V 一次投影，三个独立 checkpoint 开关，外层运行设置及 h0 初始化接口；完整跨步梯度；EC-114 统一传递原 decoder checkpoint 开关到 Decoder 和预测头学习型计算，不新增配置或改变模块归属；EC-115 `encode` 向 `prepare_memory` 传递同一 decoder checkpoint 运行开关 |
-| `rgformer/losses.py`（EC-06） | 统一 FP32 4×4 角点距离与 D4 最小代价、h0 厚度 SmoothL1、二维分块无梯度矩阵、每样本一次 CPU Hungarian、原预测参数可微重算、平衡 EOS、N+1 自身预测展开与唯一总损失、有限值保护、脱图逐样本日志；EC-64 共用加权归一化厚度 SmoothL1 的二进制范围保护与整体解析 VJP；EC-65 角点径向代价的候选级混合单位归约与直接平均 VJP；EC-66 有限近抵消中心/角点偏移差的低位补偿及原解析梯度路径；EC-67 四角非负代价采用安全单位的对角配对一致归约，保留半单位 VJP；EC-98 D4 完整离散选优后从原可微角点差重算最优四组径向损失，保留原公式、并列规则及全部匹配/梯度语义；EC-112 私有TwoDiff补偿scratch原位复用、提前释放及无梯度delta存储复用，原运算/匹配/高阶梯度保持；EC-116 有限宽角点差 1/8 单位恢复、D4 候选物理平均及选中宽角点直接物理 VJP，普通行原路径不变 |
+| `rgformer/losses.py`（EC-06） | 统一 FP32 4×4 角点距离与 D4 最小代价、h0 厚度 SmoothL1、二维分块无梯度矩阵、每样本一次 CPU Hungarian、原预测参数可微重算、平衡 EOS、N+1 自身预测展开与唯一总损失、有限值保护、脱图逐样本日志；EC-64 共用加权归一化厚度 SmoothL1 的二进制范围保护与整体解析 VJP；EC-65 角点径向代价的候选级混合单位归约与直接平均 VJP；EC-66 有限近抵消中心/角点偏移差的低位补偿及原解析梯度路径；EC-67 四角非负代价采用安全单位的对角配对一致归约，保留半单位 VJP；EC-98 D4 完整离散选优后从原可微角点差重算最优四组径向损失，保留原公式、并列规则及全部匹配/梯度语义；EC-112 私有TwoDiff补偿scratch原位复用、提前释放及无梯度delta存储复用，原运算/匹配/高阶梯度保持；EC-116 有限宽角点差 1/8 单位恢复、D4 候选物理平均及选中宽角点直接物理 VJP，普通行原路径不变；EC-350 大型匹配原 FP32 tile 直接填充连续 CPU float64 求解矩阵、完整设备矩阵省去、有限值检查有界、原单次全局求解与实时梯度重算保持 |
 | `rgformer/optimization.py`（EC-07） | 六固定 AdamW 参数组、冻结/解冻、状态继承与重置、阶段精确 LR 公式、实际样本数梯度归约与非有限剪裁、独立 FP32 Weight EMA（warmup/全局周期/浮点和非浮点 buffer）、等权窗口日志；EC-68 保持相同有限 raw/shadow 的稳定插值，异号保留原凸组合，修复冻结状态的虚假 EMA 漂移；EC-90 对有限异号近抵消候选保留系数及乘积低字，先主项相消再恢复补数修正；EC-91 扩展全局 L2 裁剪范围保护至有限低范数和极小裁剪系数，保留原普通 FP32 与 AdamW 状态；EC-96 Weight EMA 同源设备小状态有界打包，复用原逐元素补偿，原位写回与形状预检，较大/其他 dtype 直接路径；EC-111 原生AdamW实际写入参数/一二阶矩/step有限性分组归约，失败不推进update/EMA/评价、不回滚重试，原优化数学不变 |
 | `rgformer/training.py`（EC-06/07） | `backward_training_sample` 唯一正式逐样本反向；`TrainingEngine` 一次构造固定网络、run 固定 h0 和评价集合、独立模型 RNG、阶段 DataLoader/计算设置/冻结、完整累积窗口、实际 micro-batch/draw/update 计数、严格评价触发与事件日志、异常停止与资源清理；真实正式评价通过 EC-10 回调接口接通，EC-11 已接通权重保存回调及独立 checkpoint 评价；EC-13 已接通训练 CLI 和持久化日志；EC-303 独立 checkpoint 与 JSON 评价共享输出命名空间，拒绝来源混合 |
 | `rgformer/generation.py`（EC-08） | 单样本一次编码/固定双记忆、直接 logit 阈值、无限板数 ADD/EOS、单调时钟/协作取消、同步边界保护、有限检查、CPU 独立已 ADD 板快照及异常分类；共用输入采样及 eval/compute/checkpoint 模式作用域；EC-94 ADD 原始12项/参数15项 FP32 合并阻塞读回、CPU 完整有限性检查、独立15项快照，EOS 不读取几何 |
@@ -34,7 +34,7 @@
 | `rgformer/export.py`、`inference.py`（EC-12） | 统一加载/采样/生成；schema1 预测 JSON、run.json、厚板及可选中面/完整 XYZ、单对象参考 PLY；float64 坐标、三角面外向绕序；EC-301 JSON/PLY 同目录暂存、flush/fsync 后单文件原子不覆盖发布，失败不留残缺最终文件，run.json 最后发布；EC-303 评价结果目录独占标记、计算前双重预检、异常释放及保留已发布文件；EC-305 独立推理独立命名空间预留与加载前拒绝竞争；EC-306 预测 JSON 直接流式序列化至原子临时文件；EC-307 JSON 板件记录有界批次编码；EC-308 独立推理共用一个有界 FP64 数值批次写出 JSON/实体 PLY/可选中面 PLY，避免完整参数银行和重复转换，保持原字节格式及逐文件无覆盖发布；EC-312 完整输入 XYZ 分块暂存并释放写入闭包、采样后全量银行早释放、既定顺序无覆盖发布、晚发非法点及异常清理 |
 | `rgformer/run_logging.py`（EC-13） | 单 run 独占 JSONL、训练/正式评价 CSV、真实 TensorBoard 标量（EC-348 两条评价距离固定双精度编码）；启动/阶段/实际 update/逐样本评价/保存/失败/完成日志，空值语义及资源关闭 |
 | `diagnose.py`、`rgformer/diagnostics.py`、`measurement.py`（EC-16） | 真实 stage-prefix 训练和独立 checkpoint 推理的独立性能诊断；真实 DataLoader/一次编码/固定 K/V/GC/CGC/增量解码/匹配/反向/AdamW/EMA/生成同步、可选实际 SDPA 算子、CUDA allocator 峰值及异常证据；正式路径无 collector，不改变行为。 |
-| `test_core.py`、`tests/` | 全部统一测试入口与截至 EC-349 的真实专项测试保留；历史证据见 CONSTRUCTION_REPORT.md，现行待验见 DEFERRED_VALIDATION.md |
+| `test_core.py`、`tests/` | 全部统一测试入口与截至 EC-350 的真实专项测试保留；历史证据见 CONSTRUCTION_REPORT.md，现行待验见 DEFERRED_VALIDATION.md |
 
 ## 当前验证和剩余范围
 
@@ -117,7 +117,7 @@
 
 ## 当前重点与继续施工
 
-- 从 EC-349 / v4.1.349 基线接续；下一正式施工轮为 EC-350。以 AGENTS.md 的恢复施工入口为准，先复现再修复，不虚增 EC 或工程版本。
-- 截至 EC-349 的原有效待验、历史实测与既有测试均保留，具体见 CONSTRUCTION_REPORT.md、DEFERRED_VALIDATION.md 与 CONSTRUCTION_CHECKLIST.md。
+- 从 EC-350 / v4.1.350 基线接续；下一正式施工轮为 EC-351。以 AGENTS.md 的恢复施工入口为准，先复现再修复，不虚增 EC 或工程版本。
+- 截至 EC-350 的原有效待验、历史实测与既有测试均保留，具体见 CONSTRUCTION_REPORT.md、DEFERRED_VALIDATION.md 与 CONSTRUCTION_CHECKLIST.md。
 - 正式默认网络参数量为历史 CPU 构造实测 33,642,375；目标默认容量前后向、资源与真实数据学习未验收。
 - 按 README §7 / DESIGN §11.2 依次完成目标小容量整网、单样本学习、少量真实对象、默认容量性能、正式随机训练及独立部署。待验项不因本轮 CPU 施工删除或视为通过。

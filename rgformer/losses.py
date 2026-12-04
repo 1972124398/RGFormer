@@ -29,6 +29,13 @@ from .geometry import (D4_PERMUTATIONS, MIDPLANE_CORNER_SIGNS, Plate, midplane_c
 # The N x N assignment matrix itself is required by the Hungarian solver.
 DEFAULT_PAIR_CHUNK = 8192
 
+# Keep the original single-transfer path for small matrices. For larger
+# assignments, write the exact FP32 cost tiles to the host solver's
+# contiguous float64 matrix, avoiding a second full matrix on the device.
+# This threshold is a workspace policy, not a limit on the plate count.
+_HOST_ASSIGNMENT_MIN_PAIRS = 512 * 512
+_HOST_ASSIGNMENT_CHECK_PAIRS = 1 << 20
+
 
 class _PlateCostFields(NamedTuple):
     corner: torch.Tensor
@@ -1381,11 +1388,21 @@ def _pair_terms(pred_centers: torch.Tensor, ref_centers: torch.Tensor,
 def plate_cost_matrix(pred: Plate, target: Plate, beta: float, h0: float,
                       thickness_weight: float, *,
                       pair_chunk: int = DEFAULT_PAIR_CHUNK) -> torch.Tensor:
-    """Detached FP32 [N,M] costs on the input device.
+    """Detached FP32 [N,M] costs on the input device."""
+    return _plate_cost_matrix(pred, target, beta, h0, thickness_weight,
+                              pair_chunk=pair_chunk, host_assignment=False)
 
-    Tile both axes so each call to the common kernel handles at most
-    pair_chunk plate pairs, including when the reference set exceeds the
-    scratch-space budget. Corner geometry is constructed once per set.
+
+def _plate_cost_matrix(pred: Plate, target: Plate, beta: float, h0: float,
+                       thickness_weight: float, *, pair_chunk: int,
+                       host_assignment: bool):
+    """Compute the same detached FP32 costs in bounded pair tiles.
+
+    The public matrix stays FP32 on the input device. The private host
+    assignment path instead owns one C-contiguous float64 matrix for
+    SciPy: each already-computed FP32 tile is transferred and widened
+    exactly, never recomputed in float64. Corner geometry is constructed
+    once per set in both paths.
     """
     n, m = _validate_pair(pred, target)
     beta, h0, thickness_weight = _cost_parameters(beta, h0, thickness_weight)
@@ -1404,13 +1421,14 @@ def plate_cost_matrix(pred: Plate, target: Plate, beta: float, h0: float,
         protect_wide = _corner_range_risk(pred.center, target.center, a, b)
         pred_products = _prepare_corner_products(pred)
         ref_products = _prepare_corner_products(target)
-        costs = a.new_empty((n, m), dtype=torch.float32)
+        costs = (np.empty((n, m), dtype=np.float64, order="C") if host_assignment
+                 else a.new_empty((n, m), dtype=torch.float32))
         cols = min(m, pair_chunk)
         rows = max(1, pair_chunk // cols)
         for i in range(0, n, rows):
             for j in range(0, m, cols):
                 si, sj = slice(i, i + rows), slice(j, j + cols)
-                terms, _ = _pair_terms(
+                terms, stage_units = _pair_terms(
                     pred.center[si, None], target.center[None, sj],
                     a[si, None], b[None, sj], pred_h[si, None], ref_h[None, sj],
                     pred_products=pred_products.select((si, None)),
@@ -1418,8 +1436,25 @@ def plate_cost_matrix(pred: Plate, target: Plate, beta: float, h0: float,
                     corner_indices=corner_indices, permutations=permutations,
                     beta=beta, h0=h0, thickness_weight=thickness_weight,
                     protect_wide=protect_wide)
-                costs[si, sj] = terms.total
+                tile = terms.total
+                if host_assignment:
+                    # Blocking transfer makes CPU reads safe and does not
+                    # retain a bank of pending device copies. NumPy widens
+                    # the FP32 words directly into the solver matrix.
+                    with phase("match.to_cpu", device_time=False):
+                        costs[si, sj] = tile.cpu().numpy()
+                else:
+                    costs[si, sj] = tile
+                del tile, terms, stage_units
         return costs
+
+
+def _require_finite_assignment_costs(costs: np.ndarray) -> None:
+    """Check all solver costs without allocating a full quadratic mask."""
+    flat = costs.reshape(-1)  # contiguous on both production paths
+    for start in range(0, flat.size, _HOST_ASSIGNMENT_CHECK_PAIRS):
+        if not np.isfinite(flat[start:start + _HOST_ASSIGNMENT_CHECK_PAIRS]).all():
+            raise FloatingPointError("non-finite matching cost")
 
 
 def _matched_plate_terms(pred: Plate, target: Plate, beta: float, h0: float,
@@ -1460,8 +1495,9 @@ def _match_plate_set(pred: Plate, target: Plate, beta: float, h0: float,
                      collect_total_units=False):
     """Exactly one global Hungarian assignment, then differentiable recompute.
 
-    Only the cost matrix crosses to CPU; its graph does not exist. The
-    matched gather reads original FP32 plate parameters, not detached copies.
+    Only detached FP32 cost values cross to CPU. Large assignments fill
+    the solver's host matrix tile by tile instead of retaining a full
+    device matrix. The matched gather reads the original live FP32 plates.
     """
     n, _ = _validate_pair(pred, target, matched=True)
     if collect_total_units and corner_stage_weight is None:
@@ -1473,16 +1509,22 @@ def _match_plate_set(pred: Plate, target: Plate, beta: float, h0: float,
         corner_stage_weight is not None and torch.is_grad_enabled()
         and 0.0 < float(np.float32(corner_stage_weight)) / (4 * n)
                   < torch.finfo(torch.float32).tiny)
+    host_assignment = n * n >= _HOST_ASSIGNMENT_MIN_PAIRS
     with torch.no_grad():
         with phase("match.cost_matrix"):
-            cost = plate_cost_matrix(pred, target, beta, h0, thickness_weight,
-                                     pair_chunk=pair_chunk)
-        with phase("match.to_cpu", device_time=False):
-            cost_cpu = cost.cpu().numpy()
-            del cost
+            if host_assignment:
+                cost_cpu = _plate_cost_matrix(
+                    pred, target, beta, h0, thickness_weight,
+                    pair_chunk=pair_chunk, host_assignment=True)
+            else:
+                cost = plate_cost_matrix(pred, target, beta, h0, thickness_weight,
+                                         pair_chunk=pair_chunk)
+        if not host_assignment:
+            with phase("match.to_cpu", device_time=False):
+                cost_cpu = cost.cpu().numpy()
+                del cost
         with phase("match.hungarian", device_time=False):
-            if not np.isfinite(cost_cpu).all():
-                raise FloatingPointError("non-finite matching cost")
+            _require_finite_assignment_costs(cost_cpu)
             row, col = linear_sum_assignment(cost_cpu)
             if collect_stage_units or collect_total_units:
                 # The matrix is already on CPU for the assignment. Use

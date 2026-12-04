@@ -1,22 +1,29 @@
-RGFormer v4.1.349 / EC-349 — 实际生产施工交付
+RGFormer v4.1.350 / EC-350 — 实际生产施工交付
 
-输入：RGFormer_v4.1.348_EC-348.zip
-输入 Git HEAD：257c9fe5f8e85bf025255f983f8a724841c93ade
-输入 ZIP SHA256：c1458162b0c6622c1f7b28c51e8be5cb2aefb4802bd5219b9178d40d2d778c22
-施工：正式训练参考板件按需有界解析缓存。
-生产代码：rgformer/data.py；专项：tests/foundation_data.py。
-版本同步：VERSION、rgformer/__init__.py、AGENTS.md、README.md、PROJECT_STATUS.md、CONSTRUCTION_CHECKLIST.md、CONSTRUCTION_REPORT.md、DEFERRED_VALIDATION.md。
-正式规范、默认/诊断配置、模型数学、损失、抽样及 FP64 评价契约、既有测试和历史 Git 提交保持；无真实用户数据或训练权重。
-下一次实际生产施工为 EC-350。
+输入：RGFormer_v4.1.349_EC-349.zip
+输入 Git HEAD：e56a2a551b83ac6f3811dbadeb6d144ee511b207
+输入 ZIP SHA256：eea94fbc81cbf9cfa046fc7ce797649208711b169f9471cf763d40d66f389c49
+施工：大型 Hungarian 全局匹配矩阵工作区优化。
+生产代码：rgformer/losses.py；专项：tests/set_supervision.py。
+版本、状态与证据：VERSION、rgformer/__init__.py、AGENTS.md、README.md、PROJECT_STATUS.md、CONSTRUCTION_CHECKLIST.md、CONSTRUCTION_REPORT.md、DEFERRED_VALIDATION.md。
+原正式规范、配置、FP32 代价数学、一次完整 CPU 全局 Hungarian、原 live 参数可微重算及完整跨步梯度保留；无真实用户数据或训练权重。
+下一次实际生产施工为 EC-351。
 
 本轮实际验证：
-真实 SQLite 临时副本、4096板参考/605366字节、同一 Dataset 四抽：严格参考解析4→1，全部四字段 FP32 字节摘要一致。
-局部耗时ms：原版 53.298, 58.427, 48.673, 57.374；新版 51.226, 1.016, 0.398, 0.448。
-Linux / Python 3.13.5 / PyTorch 2.10.0+cpu；CUDA不可用。
-OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 python -m unittest -q tests.foundation_data.TestSnapshot tests.foundation_data.TestStrictData
-42 项全部通过，0失败/错误/跳过，18.826s，退出码0。
-含严格 JSON、数据库、真实 spawn 及新增参考缓存专项；宿主非项目 spreadsheet runtime 启动告警不影响测试退出。
-未运行完整 test_core、目标 Windows/CUDA、真实工业库或正式学习/资源测量。
+真实 CPU 512 板反序集合原/新匹配求解输入分别为 float32 1048576 字节及 float64 2097152 字节，FP32 全矩阵字节 SHA256、匹配索引及重算代价一致。局部单次匹配耗时 0.8204s / 0.7650s，不作为加速保证。
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu；CUDA 不可用。
+专项与直接相关回归 10 项全部通过，0失败/错误/跳过，6.953s，退出码0。
+命令：OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 python -m unittest -q
+  tests.set_supervision.TestPlateSetMath.test_host_assignment_tiles_preserve_costs_and_live_derivatives
+  tests.set_supervision.TestPlateSetMath.test_host_assignment_default_threshold_and_nonfinite_guard
+  tests.set_supervision.TestRealSampleSupervision.test_host_assignment_preserves_real_sample_objective_and_gradients
+  tests.set_supervision.TestPlateSetMath.test_chunked_matrix_hungarian_and_direct_gradient
+  tests.set_supervision.TestPlateSetMath.test_matching_rejects_nonfinite_cost
+  tests.set_supervision.TestPlateSetMath.test_matched_corner_forward_ad_preserves_assignment_and_reverse
+  tests.set_supervision.TestPlateSetMath.test_matched_thickness_forward_ad_preserves_assignment_and_reverse
+  tests.set_supervision.TestTrainingSequence
+宿主非项目 spreadsheet runtime 启动告警未影响测试退出。
+未运行完整 test_core、目标 Windows/CUDA、真实工业库及 P5 学习/资源实测。
 交付 SHA256SUMS.txt 覆盖除自身外全部跟踪工作树文件。
 
-内部参考准入64KiB、有效载荷4MiB/64项每 Dataset/进程，原扫描限额独立；不改变抽样、板数、数据契约或精度。签名是最佳努力，不是内容哈希；严格不可变快照要求保持。局部热缓存测量不推定整网加速。目标环境与此前全部有效待验保留。
+大型矩阵 N²≥262144 直接向 CPU float64 连续矩阵写入 FP32 已计算 tile，默认 pair_chunk 8192 不变；不保留完整设备矩阵。CPU 仍保留全局求解矩阵，目标 GPU 峰值与阻塞传输开销须实测。全部此前有效待验保留。
