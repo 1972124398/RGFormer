@@ -1,14 +1,10 @@
 # RGFormer · v4.1.343 / EC-343
 
-当前基线：v4.1.343 / EC-343；输入 v4.1.342 / `a31f8d35d0a27afcf110a56b3d7ef4a23104b48d`（ZIP SHA256 `5a05be2e7bcb1e6ee035e8e71458285694d27b854efd3485e3de330f1e200c1f`）；下一次有效生产修复为 EC-344。
+当前基线：v4.1.343 / EC-343（清理整理版）；源工作树 Git HEAD `2b2fd24135280dd8a210e08c48ed4aabb0c50088`。本次仅维护施工资料与 Git 存储，不修改生产代码、不新增 EC，下一次真实生产修复仍为 EC-344。
 
-**本轮生产优化：** `rgformer/metrics.py::_surface_dense_minimum` 统一约束主中面初始种子、普通/混合不确定 dense、空间树叶组及认证上界分层的已到达精确距离工作区；单次原窄相位最多65536点板对。按连续点段与目标段归约原精确距离，已到达银行内即使出现零距离仍完整遍历，不掩盖后续坐标/范数异常。原候选准入、补偿字、距离公式、积分和评分不变。 详见 `CONSTRUCTION_REPORT.md` 的 EC-343 记录。
+最近生产施工 EC-343：主中面精确最近距离双轴有界工作区；历史直接相关回归142项、141通过、1项CUDA BF16条件跳过、0失败/错误。具体实现、验证证据与边界见 `CONSTRUCTION_REPORT.md`；本整理版未重跑模型测试，全部有效待验继续见 `DEFERRED_VALIDATION.md`。
 
-**实测与验证状态：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5；`python -m unittest -v tests.geometry_metrics tests.fixed_evaluation` 共142项，141通过、1项目标CUDA BF16条件跳过、0失败/错误（24.431s，退出0）。四项新增专项全部通过。
-
-**累计待验边界：** 65536点板对为自主选定的内部单次精确核预算，与EC-342材料 dense 预算独立，不是板数、样本数、几何容差或近似。只约束已到达窄相位的点板维度，不保证整个评价峰值RSS，变换银行、区间和排序工作区仍由原策略控制。分片不会减少该已到达银行的总精确对数，可能增加调用和取消检查；未实测端到端耗时或RSS，不承诺加速。原整板/点树/上界分层准入及已知数值边界保持，不宣称消除全部极端数值问题。目标 Windows/Python3.11/PyTorch2.10.0 cu128、CUDA BF16、真实长模型/数据库、完整test_core、TensorBoard/第三方PLY、实际资源与P5仍按 DEFERRED_VALIDATION.md 集中待验；EC-01至EC-342全部有效待验保留。
-
-历轮施工证据统一查阅 `CONSTRUCTION_REPORT.md`，全部有效待验查阅 `DEFERRED_VALIDATION.md`，验收状态查阅 `CONSTRUCTION_CHECKLIST.md`。整理前入口文档原文保留在 Git 提交 `d2f9f55563fb46d408998572d47e1f47bae85836`（例如 `git show d2f9f55563fb46d408998572d47e1f47bae85836:AGENTS.md`），不在现行入口反复复制历史记录。
+历史施工证据和交付记录可通过 Git 基线 `2b2fd24135280dd8a210e08c48ed4aabb0c50088` 查阅；现行功能验收状态见 `CONSTRUCTION_CHECKLIST.md`，整理结果见 `FINAL_PACKAGE_CHECK.txt`。
 
 用户在工程施工期间独立制作已归一化、已增强的大型数据库，双方按 DATA_SPEC 对接。
 
@@ -34,8 +30,8 @@
 | `examples/geometry/` | 6 个几何及终止状态测试样例、预期值 |
 | `tools/check_package.py` | 标准库联调材料核验脚本（不是模型实现或生产数据审查器） |
 | `PACKAGE_CHECK.txt` | 原施工包静态/人工样例检查记录 |
-| `FINAL_PACKAGE_CHECK.txt` | 当前基线、本轮实测与历史交付记录（非模型验收报告） |
-| `CONSTRUCTION_REPORT.md` | 当前施工证据、关键历史实测及最新 EC-343 记录 |
+| `FINAL_PACKAGE_CHECK.txt` | 当前基线、整理核验与历史交付证据定位（非模型验收报告） |
+| `CONSTRUCTION_REPORT.md` | 近期施工证据及完整历史记录的 Git 定位 |
 | `DEFERRED_VALIDATION.md` | 累计环境待验证事项及后续联调要求 |
 | `VERSION` | 工程交付版本（独立于技术规范版本） |
 | `SHA256SUMS.txt` | 当前施工快照完整性清单 |
@@ -219,4 +215,4 @@ JSONL 为完整事件记录；CSV/TensorBoard 不重新计算指标。训练更�
 4. 小规模学习链路确认后，再使用原默认容量、真实数据库和真实板数执行第4节独立性能诊断。先不启用 profiler 记录实际峰值/墙钟/数据等待，然后另开目录记录 SDPA 实际算子。单样本/少量样本、默认容量资源、正式随机训练按此顺序推进，不能用 CPU 时间推断目标 GPU。
 5. 最后正式训练及独立部署：在新 run 中使用指向实际快照的正式配置；保存 `events.jsonl`、CSV、TensorBoard events、模型来源、独立 `metrics.json` / `run.json`、必要预测与环境信息。真实失败时回传日志与可复现配置，按问题修复。无训练恢复功能，不覆盖已完成 run。
 
-有效待验要求集中在 DEFERRED_VALIDATION.md；关键历史实测及最新 EC-343 证据见 CONSTRUCTION_REPORT.md。整理前的入口文档可由上述 Git 基线恢复，更早的完整历史见原始备份 ZIP。正式配置未被调整为 CPU 或缩减容量；实际依赖版本与驱动兼容性在目标设备确认后记录。
+有效待验要求集中在 DEFERRED_VALIDATION.md；近期施工证据见 CONSTRUCTION_REPORT.md；整理前完整入口和历史报告可由上述 Git 基线恢复。输入包早期已精简掉的 Git 对象不在本包中。正式配置未被调整为 CPU 或缩减容量；实际依赖版本与驱动兼容性在目标设备确认后记录。

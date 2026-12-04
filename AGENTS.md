@@ -1,14 +1,10 @@
 # RGFormer 施工续接约定 · v4.1.343 / EC-343
 
-当前基线：v4.1.343 / EC-343；输入 v4.1.342 / `a31f8d35d0a27afcf110a56b3d7ef4a23104b48d`（ZIP SHA256 `5a05be2e7bcb1e6ee035e8e71458285694d27b854efd3485e3de330f1e200c1f`）；下一次有效生产修复为 EC-344。
+当前基线：v4.1.343 / EC-343（清理整理版）；源工作树 Git HEAD `2b2fd24135280dd8a210e08c48ed4aabb0c50088`。本次仅维护施工资料与 Git 存储，不修改生产代码、不新增 EC，下一次真实生产修复仍为 EC-344。
 
-**本轮生产优化：** `rgformer/metrics.py::_surface_dense_minimum` 统一约束主中面初始种子、普通/混合不确定 dense、空间树叶组及认证上界分层的已到达精确距离工作区；单次原窄相位最多65536点板对。按连续点段与目标段归约原精确距离，已到达银行内即使出现零距离仍完整遍历，不掩盖后续坐标/范数异常。原候选准入、补偿字、距离公式、积分和评分不变。 详见 `CONSTRUCTION_REPORT.md` 的 EC-343 记录。
+最近生产施工 EC-343：主中面精确最近距离双轴有界工作区；历史直接相关回归142项、141通过、1项CUDA BF16条件跳过、0失败/错误。具体实现、验证证据与边界见 `CONSTRUCTION_REPORT.md`；本整理版未重跑模型测试，全部有效待验继续见 `DEFERRED_VALIDATION.md`。
 
-**实测与验证状态：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5；`python -m unittest -v tests.geometry_metrics tests.fixed_evaluation` 共142项，141通过、1项目标CUDA BF16条件跳过、0失败/错误（24.431s，退出0）。四项新增专项全部通过。
-
-**累计待验边界：** 65536点板对为自主选定的内部单次精确核预算，与EC-342材料 dense 预算独立，不是板数、样本数、几何容差或近似。只约束已到达窄相位的点板维度，不保证整个评价峰值RSS，变换银行、区间和排序工作区仍由原策略控制。分片不会减少该已到达银行的总精确对数，可能增加调用和取消检查；未实测端到端耗时或RSS，不承诺加速。原整板/点树/上界分层准入及已知数值边界保持，不宣称消除全部极端数值问题。目标 Windows/Python3.11/PyTorch2.10.0 cu128、CUDA BF16、真实长模型/数据库、完整test_core、TensorBoard/第三方PLY、实际资源与P5仍按 DEFERRED_VALIDATION.md 集中待验；EC-01至EC-342全部有效待验保留。
-
-历轮施工证据统一查阅 `CONSTRUCTION_REPORT.md`，全部有效待验查阅 `DEFERRED_VALIDATION.md`，验收状态查阅 `CONSTRUCTION_CHECKLIST.md`。整理前入口文档原文保留在 Git 提交 `d2f9f55563fb46d408998572d47e1f47bae85836`（例如 `git show d2f9f55563fb46d408998572d47e1f47bae85836:AGENTS.md`），不在现行入口反复复制历史记录。
+历史施工证据和交付记录可通过 Git 基线 `2b2fd24135280dd8a210e08c48ed4aabb0c50088` 查阅；现行功能验收状态见 `CONSTRUCTION_CHECKLIST.md`，整理结果见 `FINAL_PACKAGE_CHECK.txt`。
 
 恢复施工前先读下列正式规范和现行入口；累计证据和待验按相关模块定位，保留完整上下文，不要求机械重做每个历史 EC：
 - `RGFormer_DESIGN_v4.1.1.md`（网络、数学、训练、推理、评价、工程）
@@ -17,8 +13,8 @@
 - `CONSTRUCTION_CHECKLIST.md`（功能覆盖及验收参考）
 - `AUDIT.md`（原规范消歧内容与剩余风险）
 - `PROJECT_STATUS.md`（现行实现与接口契约）
-- `FINAL_PACKAGE_CHECK.txt`（最近交付核验及本次恢复基线实测）
-- `CONSTRUCTION_REPORT.md`（关键历史实测、EC-343 生产证据；按问题定位历史 EC）
+- `FINAL_PACKAGE_CHECK.txt`（最近交付核验、整理与历史证据定位）
+- `CONSTRUCTION_REPORT.md`（近期生产证据与完整旧记录的 Git 定位）
 - `DEFERRED_VALIDATION.md`（全部现行待验及专项入口）
 
 以规范为准，正文与默认 YAML 联合解释。对于规范明确的行为，按原公式、参数归属、层顺序、缓存语义和精度实现；不凭经验替换。测试可使用固定的小容量网络和测试替身，但正式实现只有一套后端。
@@ -46,10 +42,10 @@
 
 ## 恢复施工与交付入口
 
-下一次实际生产修复编号 **EC-344**；真实修复优先级以实测失败、规范偏差、核心训练/生成链路可靠性和实际资源问题为依据。EC-343 及此前已记录的剩余边界是可核查候选，不预设必须机械扩展；只有复现具有生产意义的问题才进入正式施工。最新实际回归见 FINAL_PACKAGE_CHECK.txt。
+下一次实际生产修复编号 **EC-344**；真实修复优先级以实测失败、规范偏差、核心训练/生成链路可靠性和实际资源问题为依据。EC-343 及此前已记录的剩余边界是可核查候选，不预设必须机械扩展；只有复现具有生产意义的问题才进入正式施工。最近一次实际生产回归及其历史性质见 FINAL_PACKAGE_CHECK.txt。
 
 1. 解压后在工程根目录运行 `python tools/check_package.py`，核对 `VERSION`、`rgformer.__version__`、Git 状态和已有测试证据；执行 `git status --short`、`git rev-parse HEAD` 和 `git fsck --full`。正常开发修改后使用 `--fixtures-only`，交付前重建 SHA256 清单。
 2. 先复现有证据的失败或规范偏差；优先保障真实训练/推理链路、数值与梯度正确性、状态事务、资源可用性及目标设备验证准备。可用环境中实际执行相关回归；涉及共享底层数学或整网语义时安排足够的组合/整网回归。不因环境缺失制造假测试或改小正式模型。
 3. 实际修复时记录规范条款、最小复现、变更、测试结果与已知边界。没有证据的潜在问题先标为待核查，不直接宣称缺陷，不把极端算例本身当成真实训练收益。
-4. 每次正式 EC 完成后同步 `VERSION` 与 `rgformer/__init__.py` 的版本、当前状态和必要证据，保留未通过项；不重新复制整套累计历史。`README.md` 仅保持现行使用入口，`PROJECT_STATUS.md` 保持当前状态，`CONSTRUCTION_REPORT.md` 记录必要实测，`DEFERRED_VALIDATION.md` 记录尚待验证。清理临时日志、缓存、生成权重与实际数据后交付完整 ZIP。Git 对象压缩不得重写可达提交；打包必须保留 `.git/refs/`、`.git/objects/` 等仓库结构，并在全新目录真实解压验证 `git status`、`git fsck --full` 和完整哈希。
+4. 每次正式 EC 完成后同步 `VERSION` 与 `rgformer/__init__.py` 的版本、当前状态和必要证据，保留未通过项；不重新复制整套累计历史。近期报告保留有用实测，旧报告从可达 Git 基线查阅；每次整理/打包优先压缩 Git 对象，不改写可达提交，不复制历史交付日志。`README.md` 仅保持现行使用入口，`PROJECT_STATUS.md` 保持当前状态，`CONSTRUCTION_REPORT.md` 记录必要实测，`DEFERRED_VALIDATION.md` 记录尚待验证。清理临时日志、缓存、生成权重与实际数据后交付完整 ZIP。Git 对象压缩不得重写可达提交；打包必须保留 `.git/refs/`、`.git/objects/` 等仓库结构，并在全新目录真实解压验证 `git status`、`git fsck --full` 和完整哈希。
 5. 真实目标 Windows/CUDA、TensorBoard、第三方 PLY、真实数据及 P5 学习/资源仍依正式规范统一验证；CPU 通过不得替代目标验收。若本轮未形成真实生产修复，不以新 EC 或工程版本宣称施工完成。
