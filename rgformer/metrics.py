@@ -1637,18 +1637,38 @@ def _material_block_hits(local, block, cancelled):
         residual = _local_box_residual(points, c, r, h, ct, rt)
         return (residual <= 0.).all(axis=-1).any(axis=1)
 
-    # Small blocks and similarly sized overlapping boards benefit from
-    # the original dense vectorized path. This is a work heuristic only.
+    # Small blocks benefit from the original dense vectorized path.
+    # These thresholds select work only, never integral sample counts.
     if (len(local) <= _MATERIAL_TILE_POINTS or len(half) < 16
             or len(local) * len(half) < _MATERIAL_TILE_MIN_PAIRS):
         return dense(local)
     with np.errstate(over="ignore", invalid="ignore", under="ignore"):
         span = local.max(axis=0) - local.min(axis=0)
-        useful = (np.isfinite(span).all() and
+        finite_span = np.isfinite(span).all()
+        useful = (finite_span and
                   np.count_nonzero(half.max(axis=1) < span.max() * .125)
                   >= len(half) // 2)
-    if not useful:
+    if not finite_span:
         return dense(local)
+    # Zero tails need not enter interval arithmetic. Still pass the
+    # original stored arrays to the exact narrow phase.
+    ct = center_tail if np.any(center_tail) else None
+    rt = relative_tail if np.any(relative_tail) else None
+    if not useful:
+        # Comparable-size boxes may touch the entire source box but not
+        # any actual random sample in this reached (possibly already
+        # compacted) point chunk. Avoid sorting those points: one outward
+        # interval pass can reject strictly separated, certified targets.
+        # Uncertain rows remain candidates, even when another axis
+        # proves separation. Keep original order and all narrow-phase
+        # coefficients, and do not bypass errors merely because another
+        # target covers every point.
+        _check_cancelled(cancelled)
+        keep = _material_tile_candidates(local, center, relative, half, ct, rt)
+        _check_cancelled(cancelled)
+        if not keep.any():
+            return np.zeros(len(local), dtype=bool)
+        return dense(local, None if keep.all() else keep)
 
     # A median split on the widest source-local axis keeps random samples
     # spatially coherent in all three axes, including the plate thickness.
@@ -1656,10 +1676,6 @@ def _material_block_hits(local, block, cancelled):
     # caller's sample order or skips a target merely because another hits.
     hit = np.zeros(len(local), dtype=bool)
     pending = [np.arange(len(local), dtype=np.intp)]
-    # Zero tails need not enter interval arithmetic. Still pass the
-    # original stored arrays to the exact narrow phase.
-    ct = center_tail if np.any(center_tail) else None
-    rt = relative_tail if np.any(relative_tail) else None
     while pending:
         _check_cancelled(cancelled)
         ids = pending.pop()

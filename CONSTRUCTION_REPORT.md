@@ -1,4 +1,22 @@
-# RGFormer 施工证据 · v4.1.328 / EC-328
+# RGFormer 施工证据 · v4.1.329 / EC-329
+
+## EC-329：材料 IoU 实际查询点块的三维保守候选剪枝
+
+当前基线：v4.1.329 / EC-329；输入 v4.1.328 / `489d7e82d1e66d7bb47636599e4dfccc542c9947`（ZIP SHA256 `e3afa696e5c81d3c85a218a1da11b2194824c553f84edcf62996fe428e695033`）；下一次有效生产修复为 EC-330。
+
+**本轮生产优化：材料 IoU 实际查询点块的三维保守候选剪枝。** 依据 DESIGN §7.2–7.3，原整源盒区间无法排除部分仅在源板边缘接触、但与实际随机积分点块严格分离的近同尺寸目标。EC-329 在 `_material_block_hits` 的原大块、非小目标 dense 分支复用 `_material_tile_candidates`，一次计算实际活跃点块的三维向外区间，同时包围原高字、补偿字、三项求和各结合顺序及平移。逐目标有限性认证且严格分离才拒绝；接触及不确定行保留。全拒绝返回原序全 false 掩码，部分拒绝按原序同步压缩五组数组，保留精确 `_local_box_residual`；跨度非有限、小块和原小目标分组路径不变。新增取消检查，不因其他目标覆盖全部点而跳过未认证行。保持 PCG64 抽样顺序、首覆盖归约、面积/体积权重、主中面 C/Q/F 与双向距离、best、网络、训练与正式规范/配置/数据契约。
+
+**实测与验证状态：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5。新增3项专项全部通过（0.194s）；直接相关 `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation` 共106项，105通过、1项 CUDA BF16 设备条件跳过、0失败/错误，13.726s，退出码0。实际输入 EC-328 与修改后 EC-329 的 `_MaterialMembership.uncovered` 在默认1024点/128目标分块、PCG64(329) 固定样本、128块同尺寸目标（3块部分覆盖、125块边缘接触）上，整源候选均为128，实际点块认证后剩3个目标，精确点板计算量131,072→3,072（下降97.65625%），窄相位调用均1次，334个未覆盖点原序及 FP64 位模式相同，SHA256 `a7cc5132421548868150627ebc86f66c1b2d8d97eaa91da3d562b18e7f2b979c`。专项覆盖全拒绝/部分拒绝、严格接触、真实混合旋转补偿、范围不确定行与真实溢出、取消、完整共享 IoU 和1025样本尾块；原小目标分组与主中面测试通过。合成单源计数不代表端到端性能、RSS 或学习收益；未做墙钟对比。非项目 spreadsheet runtime 启动预热告警未影响实际测试退出。
+
+**剩余边界：** 仅原64点、16目标、16384点板对等大块策略准入且有限跨度、非小目标分组的路径新增一次区间筛选；这些是内部工作选择策略，不是积分、生成或板数限制。高度重叠、低选择性、范围不确定时可能无收益，附加区间运算有成本，最坏复杂度不变。沿用原 binary64 正常舍入和补偿边界；任何逐目标不能认证的行保留原精确计算。不宣称普遍提速、实际 RSS 降低或修复全部既有数值边界。目标 Windows/Python3.11/PyTorch2.10.0 cu128、CUDA BF16、真实长模型/数据库、实际 IoU 耗时/RSS、完整 test_core、TensorBoard/第三方 PLY 与 P5 集中待验；保留 EC-01 至 EC-328 全部有效待验。
+
+### 实现与专项入口
+
+- `rgformer/metrics.py::_material_block_hits`：复用实际三维查询点区间，在原 dense 回退中排除严格分离且有限认证的候选。
+- `tests.geometry_metrics.TestVolumeMetrics.test_material_dense_query_interval_prunes_same_size_targets`
+- `tests.geometry_metrics.TestVolumeMetrics.test_material_dense_query_interval_preserves_tails_and_range_errors`
+- `tests.geometry_metrics.TestVolumeMetrics.test_material_dense_query_interval_keeps_shared_first_cover_integral`
+- `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`
 
 ## EC-328：主中面最近距离的实际查询点块保守剪枝
 

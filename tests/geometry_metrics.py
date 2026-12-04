@@ -2526,6 +2526,137 @@ class TestSurfaceMetrics(unittest.TestCase):
 class TestVolumeMetrics(unittest.TestCase):
 
 
+    def test_material_dense_query_interval_prunes_same_size_targets(self):
+        from rgformer import metrics
+        rng = np.random.Generator(np.random.PCG64(329))
+        n = 128
+        centers = np.zeros((n+1, 3))
+        centers[1:] = np.resize(
+            [[2., 0., 0.], [-2., 0., 0.], [0., 2., 0.], [0., -2., 0.]], (n, 3))
+        centers[1:4] = [[1.4, 0., 0.], [-1.4, 0., 0.], [0., 1.5, 0.]]
+        frames = np.repeat(np.eye(3)[None], n+1, axis=0)
+        half = np.broadcast_to([1., 1., .1], (n+1, 3)).copy()
+        points = (rng.random((1024, 3))-.5)*(2*half[0])
+        block = metrics._material_block(centers[0], frames[0], half[0],
+                                        centers[1:], frames[1:], half[1:])
+        self.assertEqual(len(block[2]), n)
+        original = metrics._local_box_residual
+        expected = points[~(original(points, *block) <= 0.).all(axis=-1).any(axis=1)]
+        self.assertTrue(0 < len(expected) < len(points))
+        shapes = []
+        def observe(p, c, *args):
+            shapes.append((len(p), len(c)))
+            return original(p, c, *args)
+        with patch.object(metrics, "_local_box_residual", new=observe):
+            actual = metrics._MaterialMembership(
+                centers, frames, half, 0, n, None).uncovered(points, 1, n+1)
+        np.testing.assert_array_equal(actual.view(np.uint64), expected.view(np.uint64))
+        self.assertEqual(shapes, [(len(points), 3)])
+
+        # The entire physical source overlaps/touches these side boxes,
+        # yet every actual sample can be outside. The empty mask needs no
+        # narrow phase; an exactly touching point restores the candidates.
+        sides = tuple(a[3:] for a in block)
+        shapes.clear()
+        with patch.object(metrics, "_local_box_residual", new=observe):
+            hit = metrics._material_block_hits(points, sides, None)
+            self.assertFalse(hit.any())
+            self.assertEqual(shapes, [])
+            contact = points.copy()
+            contact[0] = [1., 0., 0.]
+            hit = metrics._material_block_hits(contact, sides, None)
+        np.testing.assert_array_equal(hit,
+            (original(contact, *sides) <= 0.).all(axis=-1).any(axis=1))
+        self.assertTrue(hit[0])
+        self.assertGreater(sum(p*b for p,b in shapes), 0)
+
+    def test_material_dense_query_interval_preserves_tails_and_range_errors(self):
+        from rgformer import metrics
+        rng = np.random.default_rng(329)
+        n = 64
+        points = rng.uniform(-.4, .4, (1024, 3))
+        frame = rotation(.37, -.64)
+        centers = np.vstack((rng.uniform(-.2, .2, (8, 3)),
+                             rng.uniform(4., 5., (n-8, 3))))
+        rotations = np.array([rotation(.37+.01*j, -.64+.002*j)
+                              for j in range(n)])
+        c, r, ct, rt = metrics._local_transform(
+            np.zeros(3), frame, centers, rotations, with_tails=True)
+        h = np.full((n, 3), .25)
+        self.assertTrue(np.any(rt != 0.))
+        original = metrics._local_box_residual
+        expected = (original(points, c, r, h, ct, rt) <= 0.).all(axis=-1).any(axis=1)
+        self.assertTrue(expected.any())
+        self.assertTrue((~expected).any())
+        shapes = []
+        def observe(p, c, *args):
+            shapes.append((len(p), len(c)))
+            return original(p, c, *args)
+        with patch.object(metrics, "_local_box_residual", new=observe):
+            hit = metrics._material_block_hits(points, (c,r,h,ct,rt), None)
+        np.testing.assert_array_equal(hit, expected)
+        self.assertEqual(shapes, [(len(points), 8)])
+
+        # A certified rejection in one row must not hide an uncertain
+        # row in another, even if an overlapping target covers all points.
+        # Keep the original overflow from the exact projection/addition.
+        c = np.zeros((n,3))
+        c[1:] = [0., 4., 0.]
+        c[-1] = [1.3e308, 4., 0.]
+        r = np.repeat(np.eye(3)[None], n, axis=0)
+        h = np.full((n,3), 2.)
+        h[:,0] = 1.e308
+        ct, rt = np.zeros_like(c), np.zeros_like(r)
+        points = np.column_stack((np.linspace(0., 8.e307, 1024),
+                                  np.zeros(1024), np.zeros(1024)))
+        block = c,r,h,ct,rt
+        keep = metrics._material_tile_candidates(points, *block)
+        self.assertTrue(keep[0] and keep[-1])
+        self.assertFalse(keep[1:-1].any())
+        with np.errstate(over="raise", invalid="raise", under="ignore"):
+            with self.assertRaises((FloatingPointError, GeometryEvaluationError)):
+                metrics._material_block_hits(points, block, None)
+
+        # Cancellation at the new screen is propagated before the
+        # all-rejected fast return.
+        c[:] = [0., 4., 0.]
+        checks = 0
+        def cancelled():
+            nonlocal checks
+            checks += 1
+            return checks == 2
+        shapes.clear()
+        with patch.object(metrics, "_local_box_residual", new=observe):
+            with self.assertRaisesRegex(KeyboardInterrupt, "geometry evaluation cancelled"):
+                metrics._material_block_hits(points, block, cancelled)
+        self.assertEqual(shapes, [])
+
+    def test_material_dense_query_interval_keeps_shared_first_cover_integral(self):
+        from rgformer import metrics
+        src = board(sizes=(2., 2., .2))
+        # Duplicate and overlapping side boards make the first-cover
+        # reduction order meaningful. Full chunks and the final tail
+        # must still consume the same original RNG positions.
+        ref = [board((1.4,0.,0.),(2.,2.,.2)),
+               board((-1.4,0.,0.),(2.,2.,.2))]
+        ref += [board((2. if j%2 else -2.,0.,0.),(2.,2.,.2)) for j in range(16)]
+        cfg = rules(volume_iou=True, volume_samples_per_plate=1025,
+                    surface_grid_size=1, seed=329)
+        for chunk in (GeometryChunks(1024,128,32), GeometryChunks(137,128,32)):
+            # Disable only the material interval work, not the main
+            # surface scorer, RNG, or original whole-source candidates.
+            with patch.object(metrics, "_MATERIAL_TILE_MIN_PAIRS", 10**12):
+                expected = evaluate_geometry(geometry(src), geometry(*ref), cfg,
+                                             chunks=chunk)
+            with patch.object(metrics, "_material_tile_candidates",
+                              wraps=metrics._material_tile_candidates) as screened:
+                actual = evaluate_geometry(geometry(src), geometry(*ref), cfg,
+                                           chunks=chunk)
+            self.assertEqual(actual, expected)
+            self.assertTrue(0. < actual["volume_iou"] < 1.)
+            if chunk.points == 1024:
+                self.assertGreater(screened.call_count, 0)
+
     def test_material_point_tiles_reduce_pairs_without_changing_membership(self):
         from rgformer import metrics
         rng = np.random.Generator(np.random.PCG64(324))
