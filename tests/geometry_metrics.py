@@ -1347,7 +1347,8 @@ class TestSurfaceMetrics(unittest.TestCase):
         chunks = GeometryChunks(points=257, plates=128, corners=64)
         with patch.object(metrics, "_surface_point_tiles", new=strips):
             expected = evaluate_geometry(target_doc, source_doc, cfg, chunks=chunks)
-        with patch.object(metrics, "_SURFACE_TILE_MIN_PAIRS", 10**12):
+        with (patch.object(metrics, "_SURFACE_TILE_MIN_PAIRS", 10**12),
+              patch.object(metrics, "_SURFACE_DENSE_MIN_PAIRS", 10**12)):
             dense = evaluate_geometry(target_doc, source_doc, cfg, chunks=chunks)
         self.assertEqual(evaluate_geometry(target_doc, source_doc, cfg, chunks=chunks),
                          expected)
@@ -1834,6 +1835,7 @@ class TestSurfaceMetrics(unittest.TestCase):
                 return original(local,c,r,h,*args,**kwargs)
             return call
         with (patch.object(metrics,"_SURFACE_TILE_MIN_PAIRS",10**12),
+              patch.object(metrics,"_SURFACE_DENSE_MIN_PAIRS",10**12),
               patch.object(metrics,"_surface_distances",side_effect=observe(0))):
             expected = evaluate_geometry(target,source,cfg)
         with patch.object(metrics,"_surface_distances",side_effect=observe(1)):
@@ -1858,7 +1860,8 @@ class TestSurfaceMetrics(unittest.TestCase):
         # conventions. Different outer chunks can have ordinary rounding.
         for chunks in (GeometryChunks(points=128,plates=64,corners=32),
                        GeometryChunks(points=1024,plates=128,corners=512)):
-            with patch.object(metrics,"_SURFACE_TILE_MIN_PAIRS",10**12):
+            with (patch.object(metrics,"_SURFACE_TILE_MIN_PAIRS",10**12),
+                  patch.object(metrics,"_SURFACE_DENSE_MIN_PAIRS",10**12)):
                 expected = evaluate_geometry(target,source,cfg,chunks=chunks)
             self.assertEqual(evaluate_geometry(target,source,cfg,chunks=chunks),
                              expected)
@@ -2516,6 +2519,145 @@ class TestSurfaceMetrics(unittest.TestCase):
         np.testing.assert_array_equal(calls[0], points)
         np.testing.assert_array_equal(result.view(np.uint64), exact.view(np.uint64))
 
+
+    def test_surface_moderate_bank_uses_certified_upper_bands(self):
+        from rgformer import metrics
+
+        # Default midpoint grid, normalized-size source and only 24
+        # target plates. The original tree admission forced a dense
+        # 23-target query even though the real seed provides tight uppers.
+        source_doc = geometry(board(sizes=(1., 1., .02)))
+        specs = [board((-.25, 0., .01), (.5, 1., .02))]
+        specs.extend(board((0., 0., .025 + .018*j), (1., 1., .02))
+                     for j in range(23))
+        target_doc = geometry(*specs)
+        source = metrics._PlateSet.read(source_doc)
+        target = metrics._PlateSet.read(target_doc)
+        axis = (np.arange(16, dtype=np.float64) + .5)/16 - .5
+        points = np.array([(x, y, 0.) for x in axis for y in axis])
+        points = points[np.random.default_rng(336).permutation(len(points))]
+        search = metrics._SurfaceDistance(source, 0, target, 128, None)
+        self.assertEqual(search.seed, (0, 0))
+        c, r, h, _, ct, rt = search.blocks[0]
+        kernel = metrics._surface_distances
+        expected = kernel(points, c, r, h, ct, rt).min(axis=1)
+        calls = []
+
+        def observe(q, *bank):
+            calls.append((len(q), len(bank[2])))
+            return kernel(q, *bank)
+
+        with (patch.object(metrics, "_SURFACE_DENSE_MIN_PAIRS",
+                           metrics._SURFACE_TILE_MIN_PAIRS),
+              patch.object(metrics, "_surface_distances", new=observe)):
+            previous = search.nearest(points)
+        self.assertEqual(calls, [(256, 1), (256, 23)])
+        old_pairs = sum(p*b for p, b in calls)
+        calls.clear()
+        with (patch.object(metrics, "_surface_distances", new=observe),
+              patch.object(metrics, "_surface_point_tiles",
+                           side_effect=AssertionError("unexpected spatial tree"))):
+            actual = search.nearest(points)
+        np.testing.assert_array_equal(actual.view(np.uint64),
+                                      previous.view(np.uint64))
+        np.testing.assert_array_equal(actual.view(np.uint64),
+                                      expected.view(np.uint64))
+        self.assertLess(sum(p*b for p, b in calls), old_pairs * .6)
+
+        # A genuine mixed-frame moderate bank retains both compensation
+        # words, and an odd grid with a non-full chunk uses the same scorer.
+        frame = rotation(.31, -.23)
+        rotated_source = geometry(board(sizes=(1., 1., .02), rotation=frame))
+        rotated_specs = [board(frame @ np.asarray(specs[0][0]),
+                               specs[0][1], frame)]
+        rotated_specs.extend(board(frame @ np.asarray(b[0]), b[1],
+                                   rotation(.31+.0001*j, -.23-.0002*j))
+                             for j, b in enumerate(specs[1:], 1))
+        rotated_target = geometry(*rotated_specs)
+        search = metrics._SurfaceDistance(
+            metrics._PlateSet.read(rotated_source), 0,
+            metrics._PlateSet.read(rotated_target), 128, None)
+        c, r, h, _, ct, rt = search.blocks[0]
+        self.assertTrue(np.any(ct))
+        self.assertTrue(np.any(rt))
+        expected = kernel(points, c, r, h, ct, rt).min(axis=1)
+        np.testing.assert_array_equal(search.nearest(points).view(np.uint64),
+                                      expected.view(np.uint64))
+        cfg = rules(volume_iou=False, surface_grid_size=17)
+        chunks = GeometryChunks(points=257, plates=128, corners=64)
+        with patch.object(metrics, "_SURFACE_DENSE_MIN_PAIRS",
+                          metrics._SURFACE_TILE_MIN_PAIRS):
+            previous = evaluate_geometry(rotated_target, rotated_source,
+                                         cfg, chunks=chunks)
+        self.assertEqual(evaluate_geometry(rotated_target, rotated_source,
+                                           cfg, chunks=chunks), previous)
+
+    def test_surface_short_active_bank_keeps_mixed_ranges_and_dense_fallback(self):
+        from rgformer import metrics
+
+        # Short active chunks formerly bypassed all query screening.
+        # Keep equality, every reached uncertain row, and original
+        # point order. A genuine overflowing norm must still fail.
+        points = np.zeros((20, 3), dtype=np.float64)
+        points[:, 0] = np.linspace(-.4, .4, len(points))
+        c = np.zeros((128, 3), dtype=np.float64)
+        c[:, 0] = 4.
+        c[0] = [0., 0., .25]
+        c[-1] = [np.finfo(np.float64).max, 0., 0.]
+        r = np.broadcast_to(np.eye(3), (len(c), 3, 3)).copy()
+        h = np.ones((len(c), 2))
+        upper = np.full(len(points), .25)
+        kernel = metrics._surface_distances
+        calls = []
+
+        def observe(q, *bank):
+            calls.append((q.copy(), bank[0].copy()))
+            return kernel(q, *bank)
+
+        with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+            expected = np.minimum(upper, kernel(points, c, r, h).min(axis=1))
+            with patch.object(metrics, "_surface_distances", new=observe):
+                actual = metrics._surface_block_minimum(
+                    points, upper.copy(), c, r, h, None)
+        np.testing.assert_array_equal(actual.view(np.uint64),
+                                      expected.view(np.uint64))
+        self.assertEqual(len(calls), 1)
+        np.testing.assert_array_equal(calls[0][0], points)
+        np.testing.assert_array_equal(calls[0][1], c[[0, -1]])
+
+        c[-1] = [1.275e308, 1.275e308, 0.]
+        with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+            with self.assertRaisesRegex(GeometryEvaluationError,
+                                        "finite rectangle distance"):
+                metrics._surface_block_minimum(
+                    points, upper.copy(), c, r, h, None)
+        c[-1] = [4., 0., 0.]
+        calls.clear()
+        checks = 0
+
+        def cancelled():
+            nonlocal checks
+            checks += 1
+            return checks >= 2
+
+        with patch.object(metrics, "_surface_distances", new=observe):
+            with self.assertRaisesRegex(KeyboardInterrupt, "geometry evaluation cancelled"):
+                metrics._surface_block_minimum(
+                    points, upper.copy(), c, r, h, cancelled)
+        self.assertEqual(calls, [])
+
+        # Small work and nonplanar points still go directly to the
+        # original dense narrow phase; no accidental 2D projection.
+        nonplanar = points.copy()
+        nonplanar[:, 2] = .01
+        for q, current in ((points[:7], upper[:7]), (nonplanar, upper)):
+            with patch.object(metrics, "_surface_tile_lower",
+                              side_effect=AssertionError("unexpected screen")):
+                actual = metrics._surface_block_minimum(
+                    q, current.copy(), c, r, h, None)
+            expected = np.minimum(current, kernel(q, c, r, h).min(axis=1))
+            np.testing.assert_array_equal(actual.view(np.uint64),
+                                          expected.view(np.uint64))
 
     def test_surface_streamed_large_target_bank_and_release(self):
         from rgformer import metrics

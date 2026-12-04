@@ -1777,3 +1777,18 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项实�
 - `tests.geometry_metrics.TestSurfaceMetrics.test_surface_upper_refinement_preserves_compensation_and_cancel`
 - `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`
 - `python -m unittest -v test_core`（统一待验）
+
+
+## EC-336 · 主中面最近距离的中等候选银行与短有效点块保守剪枝
+
+- [x] 单次区间筛选与空间树独立准入，中等候选银行及短有效点块保守剪枝，原精确距离、严格拒绝和不确定回退保持。
+- [x] 新增2项真实专项通过；直接相关120项，119通过、1设备跳过、0失败/错误。
+- [x] 合成实际生产对照精确点板对6144→2400，256个距离逐位一致；仅合成查询测量，不作为端到端性能结论。
+- [ ] 目标设备、真实模型资源、完整 test_core 与 P5 集中待验；详见 DEFERRED_VALIDATION.md。
+
+### 专项入口
+
+- `tests.geometry_metrics.TestSurfaceMetrics.test_surface_moderate_bank_uses_certified_upper_bands`
+- `tests.geometry_metrics.TestSurfaceMetrics.test_surface_short_active_bank_keeps_mixed_ranges_and_dense_fallback`
+- `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`
+- `python -m unittest -v test_core`（统一待验）

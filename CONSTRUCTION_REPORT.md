@@ -1,3 +1,26 @@
+# RGFormer 施工证据 · v4.1.336 / EC-336
+
+## EC-336：主中面最近距离的中等候选银行与短有效点块保守剪枝
+
+当前基线：v4.1.336 / EC-336；输入 v4.1.335 / `bafe1f4145e59f74f4cb8e0c408e628dbc2afc6e`（ZIP SHA256 `3e7dd5b0ae9a48be9a6eac7033a34b0d9b4c21e5eaf77cb9cdc893b87a70795c`）；下一次有效生产修复为 EC-337。
+
+**本轮生产优化：主中面最近距离的中等候选银行与短有效点块保守剪枝。** 依据 DESIGN §7.1–7.3，EC-335 将单次实际点区间筛选与空间树共同绑定于8192点板对、超过32点且至少32候选的准入条件，导致默认16×16中点网格的中等板数或部分已解决的短点块即使具有真实可用上界也直接进入完整窄相位。EC-336 将单次区间筛选与空间树的工作准入分离：至少2048点板对、至少2个实际中面点且跨度有限时，未达到原空间树准入的查询可复用原 `_surface_tile_lower`、严格候选拒绝及全认证 `_surface_certified_minimum` 的有界上界分层。空间树继续保留原8192点板对、32候选、点数及尺寸策略。混合和全不确定范围仍按原完整精确回退语义，保留不确定行及严格相等；非平面、极小工作量、非有限跨度仍走原密集核。原种子、点板序、补偿字、实际 FP64 距离、积分网格、材料 IoU、C/Q/F、双向距离、容差、best、网络、训练、配置与数据契约不变。
+
+**实测与验证状态：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5。新增2项真实专项通过（0.131s）；全新进程 `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation` 共120项，119通过、1项 CUDA BF16 条件跳过、0失败/错误（19.551s，退出0）。实际输入 EC-335 与修改后 EC-336 生产 `_SurfaceDistance.nearest` 使用相同默认16×16中点网格、24块目标（覆盖半面的近板、23块0.025至0.421距离平行板）、目标块128，原精确核调用 `(256×1,256×23)`，新 `(256×1,144×1,48×11,64×23)`，精确点板对6144→2400（减少60.9375%）；256个最近距离与原版及完整穷举核逐位一致，SHA256 `587a400bcf99cffe7c6215e39f2cd44dc2dca1dbd3fb729430dd1cb8dbf7ef77`。同一已构造搜索实例、预热后各30次CPU nearest() 查询的单组合成计时中，原准入中位数约1.174 ms、新准入约1.113 ms；该微测量未隔离系统波动、不是统计显著或端到端性能结论。专项还覆盖真实混合旋转及高低补偿字、17×17非满点块双向共享评分、20点×128候选短块、相等边界、混合不确定、真实范围溢出、取消与小块/非平面回退。非项目 spreadsheet runtime 启动预热告警未影响 unittest 实际退出码。
+
+**剩余边界：** 2048点板对及至少2点为自主选择的内部单次区间工作准入，不是板数、积分网格、距离近似或几何容差。只将已有保守筛选扩大到之前绕过它的中等工作量和短有效点块，不改变原空间树和分层门槛。低选择性或全部候选不确定时可能增加区间/排序开销；未证明任意输入加速、RSS 下降或真实学习收益，最坏精确搜索复杂度不变。目标 Windows/Python3.11/PyTorch2.10.0 cu128、CUDA BF16、真实长模型/数据库、真实板数分布下评分耗时/RSS、完整 test_core、TensorBoard/第三方 PLY 与 P5 集中待验；保留 EC-01 至 EC-335 全部有效待验。
+
+### 生产实现及专项入口
+
+- `rgformer/metrics.py::_surface_block_minimum`：将单次实际点区间筛选工作准入与空间树分离；复用原区间有限性认证、同步候选压缩及多上界分层。
+- `tests/geometry_metrics.py`：新增真实中等目标集与短有效点块专项；旧显式密集参考同时关闭两个独立准入，保留原测试意图。
+- 自主选择：仅扩展原有保守搜索工作路径，不增加正式参数、替代后端或工程性门禁。
+
+- `tests.geometry_metrics.TestSurfaceMetrics.test_surface_moderate_bank_uses_certified_upper_bands`
+- `tests.geometry_metrics.TestSurfaceMetrics.test_surface_short_active_bank_keeps_mixed_ranges_and_dense_fallback`
+- `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`
+- `python -m unittest -v test_core`（统一待验）
+
 # RGFormer 施工证据 · v4.1.335 / EC-335
 
 ## EC-335：主中面最近距离的有界多上界分层

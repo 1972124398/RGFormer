@@ -1091,6 +1091,10 @@ def _surface_distances(local, center_local, relative, half, center_tail=None,
 # small blocks or similarly sized overlapping plates.
 _SURFACE_TILE_POINTS = 32
 _SURFACE_TILE_MIN_PAIRS = 8192
+# A single actual-query interval needs less work to amortize than
+# spatial sorting and repeated leaf queries. Admit moderate dense
+# banks independently; this is not a geometry or integration limit.
+_SURFACE_DENSE_MIN_PAIRS = 2048
 # Only screen ancestors with enough leaves and candidate work to amortize
 # a further interval contraction. This is a workspace policy, not a limit.
 _SURFACE_TREE_MIN_LEAVES = 4
@@ -1435,26 +1439,32 @@ def _surface_block_minimum(local, nearest, center_local, relative, half, cancell
     """
     bank = (center_local, relative, half, center_tail, relative_tail)
 
-    # This heuristic controls work, not correctness. Small target
-    # extents relative to the local sample spread are where an entire
-    # source-board bound is most likely to be overly loose.
-    if (len(local) * len(half) < _SURFACE_TILE_MIN_PAIRS
-            or len(local) <= _SURFACE_TILE_POINTS
-            or len(half) < 32
+    # Single-interval screening and the spatial tree have distinct
+    # costs. A moderate bank (e.g. 23 targets on the default 16x16
+    # grid), or a partially resolved point chunk, may already justify
+    # an interval without justifying sorting and multiple leaf queries.
+    # The interval is defined only for midplane points. Tiny/nonplanar
+    # queries keep the original direct dense narrow phase.
+    pairs = len(local) * len(half)
+    if (pairs < _SURFACE_DENSE_MIN_PAIRS or len(local) <= 1
             or np.any(local[:, 2] != 0.)):
         return np.minimum(nearest, _surface_distances(local, *bank).min(axis=1),
                           out=nearest)
     with np.errstate(over="ignore", invalid="ignore", under="ignore"):
         span = local[:, :2].max(axis=0) - local[:, :2].min(axis=0)
+        finite_span = np.isfinite(span).all()
+        # Preserve the spatial tree's original admission independently.
         # Compare in half units to avoid scaling up large finite extents.
-        useful = (np.isfinite(span).all()
+        useful = (finite_span and pairs >= _SURFACE_TILE_MIN_PAIRS
+                  and len(local) > _SURFACE_TILE_POINTS and len(half) >= 32
                   and np.count_nonzero(half.max(axis=1) < span.max() * .125)
                   >= len(half) // 2)
     if not useful:
-        # Comparable-size rectangles can overlap the entire source board
-        # while lying strictly beyond every point in this midpoint chunk.
-        # Retain the EC-328 whole-active-query interval and dense fallback.
-        if np.isfinite(span).all():
+        # The original whole-active-query screen is equally valid for
+        # moderate banks and short active tails. Use exactly the same
+        # certificate and upper-band path as large comparable-size banks.
+        # No new finite-range assumptions are made.
+        if finite_span:
             _check_cancelled(cancelled)
             lower = _surface_tile_lower(local, *bank)
             _check_cancelled(cancelled)

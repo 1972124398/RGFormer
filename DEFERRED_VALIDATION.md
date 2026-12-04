@@ -3266,3 +3266,20 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu（CUDA 不可用），Geometry EMA �
 - `tests.geometry_metrics.TestSurfaceMetrics.test_surface_upper_refinement_preserves_compensation_and_cancel`
 - `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`
 - `python -m unittest -v test_core`（统一待验）
+
+
+## EC-336 · 主中面最近距离的中等候选银行与短有效点块保守剪枝
+
+**实测与验证状态：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5。新增2项真实专项通过（0.131s）；全新进程 `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation` 共120项，119通过、1项 CUDA BF16 条件跳过、0失败/错误（19.551s，退出0）。实际输入 EC-335 与修改后 EC-336 生产 `_SurfaceDistance.nearest` 使用相同默认16×16中点网格、24块目标（覆盖半面的近板、23块0.025至0.421距离平行板）、目标块128，原精确核调用 `(256×1,256×23)`，新 `(256×1,144×1,48×11,64×23)`，精确点板对6144→2400（减少60.9375%）；256个最近距离与原版及完整穷举核逐位一致，SHA256 `587a400bcf99cffe7c6215e39f2cd44dc2dca1dbd3fb729430dd1cb8dbf7ef77`。同一已构造搜索实例、预热后各30次CPU nearest() 查询的单组合成计时中，原准入中位数约1.174 ms、新准入约1.113 ms；该微测量未隔离系统波动、不是统计显著或端到端性能结论。专项还覆盖真实混合旋转及高低补偿字、17×17非满点块双向共享评分、20点×128候选短块、相等边界、混合不确定、真实范围溢出、取消与小块/非平面回退。非项目 spreadsheet runtime 启动预热告警未影响 unittest 实际退出码。
+
+**剩余边界：** 2048点板对及至少2点为自主选择的内部单次区间工作准入，不是板数、积分网格、距离近似或几何容差。只将已有保守筛选扩大到之前绕过它的中等工作量和短有效点块，不改变原空间树和分层门槛。低选择性或全部候选不确定时可能增加区间/排序开销；未证明任意输入加速、RSS 下降或真实学习收益，最坏精确搜索复杂度不变。目标 Windows/Python3.11/PyTorch2.10.0 cu128、CUDA BF16、真实长模型/数据库、真实板数分布下评分耗时/RSS、完整 test_core、TensorBoard/第三方 PLY 与 P5 集中待验；保留 EC-01 至 EC-335 全部有效待验。
+
+- 目标 Windows/NumPy 与真实板数分布：复验中等目标数、短有效点块、默认及奇数网格、低选择性、全认证/混合/全不确定、严格相等、补偿旋转、非有限跨度、范围错误、取消及正式和独立评分一致性。
+- 测量准入触发率、实际精确点板对、区间筛选开销、端到端评价时间和峰值 RSS；真实数据及 P5 按原顺序统一验证。
+
+### 专项入口
+
+- `tests.geometry_metrics.TestSurfaceMetrics.test_surface_moderate_bank_uses_certified_upper_bands`
+- `tests.geometry_metrics.TestSurfaceMetrics.test_surface_short_active_bank_keeps_mixed_ranges_and_dense_fallback`
+- `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`
+- `python -m unittest -v test_core`（统一待验）
