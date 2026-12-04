@@ -1,8 +1,8 @@
 # RGFormer · 训练优先重构版
 
-**当前版本：** `v4.1.400 / EC-400`
+**当前版本：** `v4.1.401 / EC-401`
 
-**下一轮：** `R51 / EC-401 / v4.1.401`
+**下一轮：** `R52 / EC-402 / v4.1.402`
 
 **施工计划：** `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md`
 
@@ -98,6 +98,8 @@ R20 收敛全局 Hungarian 匹配调用及遗留阶段工作区；保留一次�
 现有工程已包含数据读取与采样、板件几何、GC/CGC/GRC、Geometry EMA、双记忆、增量自回归 Decoder、D4/Hungarian 无序监督、Plate/EOS 损失、训练与优化、固定集合评价、checkpoint、统一自主生成、独立推理及 JSON/PLY 导出入口。
 
 这些是代码实现范围，不代表正式容量性能、真实数据收敛或目标 GPU 验收已经通过。准确状态见 `PROJECT_STATUS.md`。
+
+R51 将 Stem/Transition/Encoder/GRC 的最大 K、Attention 与 spatial-bias 消费计数统一为每个连续同容量锚点集合的不可变计划，由实际注册的 GC/EMA、local gate 和 Attention 分支确定。减少逐 Block checkpoint 条件重复、逐 stage 最大 K 检查、Stem 投影后的重复 padding mask 及恒等 Transition 的重复 mask；local gate 只准备其公式所需的最大 K 密度/RMS，gate-only 分支不构造无用小尺度统计。保留 GC→CA→EMA、局部 sigmoid、全局 GC→SDPA→GC/分组门、FFN、Dropout/DropPath/LayerScale 的顺序、同容量锚点身份、降容量真实采样及非重入 replay；正式配置及 YAML stage depth≥1 约束不改，模块零 Block 路径仍可用。实际 CPU 双样本 AdamW/Weight EMA update 与 EC-400 loss/grad_norm 一致。
 
 ## 环境准备
 

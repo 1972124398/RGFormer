@@ -4,11 +4,11 @@
 
 | 项目 | 状态 |
 |---|---|
-| 工程版本 | `4.1.400` |
-| 当前生产基线 | `EC-400` |
-| 本轮输入 Git commit | `eafb5b4127a5b3a6b63076593152fce9f830daac` |
-| 最近完成 | `R50 / EC-400 / v4.1.400`（原生 SDPA 与固定 K/V；真实 CPU update 完成） |
-| 下一轮计划 | `R51 / EC-401 / v4.1.401` |
+| 工程版本 | `4.1.401` |
+| 当前生产基线 | `EC-401` |
+| 本轮输入 Git commit | `4b88ba54fc7ea7d473f20b8edb174131c2db8037` |
+| 最近完成 | `R51 / EC-401 / v4.1.401`（Stem/Transition/Encoder/GRC；真实 CPU update 完成） |
+| 下一轮计划 | `R52 / EC-402 / v4.1.402` |
 | 唯一施工计划 | `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md` |
 | 正式技术规范 | `RGFormer_DESIGN_v4.1.1.md` |
 | 正式数据规范 | `RGFormer_DATA_SPEC_v1.1.1.md` |
@@ -38,6 +38,25 @@ R48 将 Observation Memory 按 DESIGN §3.4 恢复为原生 FP32 masked softmax 
 R49 将空间 Attention 恢复为直接分块 FP32 `[q−k, ||q−k||]`，静态同集合仅缓存原 query 分块的 FP32 距离，保留每锚点集合 1 MiB 距离张量预算和独立短尾准入；删除完整描述/距离多级选择、镜像反向距离、矩形后缀及区段拼接。静态流式描述直接写入最终四通道张量，可微坐标采用原生差值、mask、范数与拼接，不缓存或 detach live U。固定 key layout、原 K/V、各层独立偏置、全 key 读取、空 bank dummy/mask、query 分块及非重入 checkpoint 保持。20 项直接相关 CPU 功能方法最终通过，真实 SQLite 双样本 AdamW/Weight EMA update 与 EC-398 loss/grad_norm 一致。目标 Windows/CUDA BF16、正式容量及工业学习仍待统一验收。
 
 R50 将空间 Attention 与 Decoder 增量历史统一到一个原生 SDPA 调用，删除仅为特殊 forward AD 选择 math backend 的逐调用 dual 检查，统一 train/eval dropout_p（eval=0）与 is_causal=False。FP32 学习空间偏置在进入 SDPA 时转换为 Q/K/V dtype，保持拥有独立存储的 head-major mask、真实边偏置隔离、全空 bank dummy、无空间偏置的 bool key mask、无效 query 输出及梯度隔离。SpatialAttention.project_kv 统一常规及固定 bank 的预掩码、独立 K/V 投影与可选非重入 checkpoint；共享输入准备移至投影重放之外，MemoryRead 仅委托该入口。每序列每层两组 K/V 前向各投影一次，后续全部 step 复用；必要的反向 checkpoint 重算不是重新编码或新建 Memory。保留冻结权重的输入梯度、全 key query 分块、静态距离缓存、live U 与完整跨步图。29 项相关 CPU 功能方法最终通过，真实 SQLite 双样本 AdamW/Weight EMA update 与 EC-399 的 loss/grad_norm 一致。目标 Windows/CUDA BF16、正式容量及工业学习仍待统一验收。
+
+R51 将 Stem/Transition/Encoder/GRC 的最大 K、Attention 与 spatial-bias 消费计数统一为每个连续同容量锚点集合的不可变计划，由实际注册的 GC/EMA、local gate 和 Attention 分支确定。减少逐 Block checkpoint 条件重复、逐 stage 最大 K 检查、Stem 投影后的重复 padding mask 及恒等 Transition 的重复 mask；local gate 只准备其公式所需的最大 K 密度/RMS，gate-only 分支不构造无用小尺度统计。保留 GC→CA→EMA、局部 sigmoid、全局 GC→SDPA→GC/分组门、FFN、Dropout/DropPath/LayerScale 的顺序、同容量锚点身份、降容量真实采样及非重入 replay；正式配置及 YAML stage depth≥1 约束不改，模块零 Block 路径仍可用。实际 CPU 双样本 AdamW/Weight EMA update 与 EC-400 loss/grad_norm 一致。
+
+## R51 实际施工结果
+
+**生产变化：**
+
+- `GRCBlock` 从实际注册的 GeometryConvolution（包含各 EMA group bank）与已启用的 local gate 确定最大 K，并在构造时固定是否存在局部/全局 GC 的 checkpoint 分段条件；删除另一套按配置推演的 `_block_max_k`。局部门只需要最大 K 的密度与 RMS，直接准备该尺度；普通 GC 仍完整计算各配置尺度。保留 local GC→CA→EMA→sigmoid gate、global pre-GC→SDPA→post-GC→分组 gate、SwiGLU 及原 Dropout、DropPath、LayerScale 顺序。
+- `EncoderStage` 从实际 Block 及 Transition rest 汇总 K/Attention 消费数。`Encoder` 用 `_AnchorPlan` 统一原三份并行容量映射；同容量共享一个计划及有序 Neighborhood/Attention holder，降容量新建实际采样、cross-set GC 与必要的 same-set Neighborhood。仅在 Encoder 外部 Stem 输入边界检查规划 K，不在内部每 stage 重复；保留 holder 的坐标/mask 身份保护、空间偏置距离预算、无偏置布局隔离与真实 source/input indices。
+- `GCResidual` 和 GRC 将整体残差与细粒度 chunk replay 的选择收敛到一次已解析的 checkpoint 开关；不嵌套重复 replay，保持冻结分支的输入梯度、RNG 和 live-coordinate fallback。Stem 原始输入仍在投影前清除 padding，投影后的无效行由第一 GCResidual 统一隔离；恒等宽度 Transition 只 mask 一次，学习 Linear 仍保留前后 mask。归一化、门控、参数注册、正式模型配置、CLI、DESIGN/DATA_SPEC 不改。
+- 新增真实多 stage 混合测试：模块级零 Block、恒等/变宽 Transition、gate-only、独立 EMA K、降容量零 Block 与 transition rest、最终 cross-only set、原始输入身份及 padding/普通梯度。首次新测试因正式 YAML 拒绝 stage depth=0 而停止；保留既有配置约束（正深度），在解析合法配置后直接构造模块测试零 Block 路径，最终通过。不是新增 YAML 功能或降低旧配置校验。
+
+**实际功能证据：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0。原 `TestObservationHierarchy` 与 `TestObservationPaddingIsolation` 共 19 项通过、1 CUDA 跳过；最后的 local gate 最大 K 改动后重跑 3 项直接相关 gate/真实几何复用功能方法通过，新增混合 stage 用例最终通过。原有 FP32/BF16、实际 checkpoint、冻结梯度、有效/全空 mask、同容量身份及分块 replay 有 CPU 证据。默认 Stem/Encoder 实例的 state_dict 键、shape、dtype 与 EC-400 完全一致，实际 strict=True 加载成功；参数量分别为 120,594 和 11,582,854。完整历史测试、目标 GPU 和默认容量实际训练未执行。
+
+**实际训练：** `python diagnose.py train --config configs/smoke.yaml --device cpu --ema-device cpu --updates 1 --skip-generation --output <独立临时目录>`；退出码 0，`status=completed`，版本 4.1.401。原五样本 SQLite fixture，依次 sample_004（64 有效点/1 板）、sample_005（3 有效点/2 板）；2 draw、2 micro-batch、2 backward、5 decode step、1 次 AdamW/Weight EMA update（`ema_updated=true`）。`loss=0.4004482925`、`loss_plate=0.2877392992`、`loss_eos=1.1270900369`、`grad_norm=0.2804075181`，与 EC-400 一致。生成按命令跳过；不宣称性能提升、学习或收敛。外部 spreadsheet runtime 启动警告未影响实际成功退出。
+
+**边界：** 本轮只完成 R51。目标 Windows/CUDA BF16、默认容量/真实数据资源、真实学习、自主 EOS、日志/PLY 及独立部署和 R11 已有事项继续统一验收。保持正式 YAML stage depth>=1 约束；模块零 Block 并不表示 YAML 可以声明零深度。不打包运行输出或私人临时路径。
+
+**下一轮：** R52 / EC-402 / v4.1.402，Observation Memory 采样与插值。
 
 ## R50 实际施工结果
 
@@ -735,6 +754,7 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0，CUDA �
 
 | 版本 / EC | 实际结果 | 尚未证明的内容 |
 |---|---|---|
+| v4.1.401 / EC-401 | Stem/Transition/GRC 的实际分支与同容量计划收敛；真实 CPU AdamW/EMA update 完成 | 目标 CUDA/BF16、正式容量、真实学习、自主 EOS 与既有部署 |
 | v4.1.384 / EC-384 | 共享严格 JSON、连续区间加精确集合、训练 FP32/评价 FP64 分块；45 项相关 CPU 测试和实际 smoke update 完成 | 真实大型/乱序参考供数、Windows/CUDA、正式容量及真实学习 |
 | v4.1.395 / EC-395 | 原生分块 CGC 连续描述、固定尺度 bank、live U 同层复用及不可变 checkpoint 输入；12 项 CPU 用例及真实 AdamW/EMA update 完成 | 目标 CUDA/BF16、正式容量、工业学习 |
 | v4.1.396 / EC-396 | 原生 FP32 CGC 邻边 softmax、乘权消息及尺度门；15 项 CPU 用例及真实 AdamW/EMA update 完成 | 目标 CUDA/BF16、正式容量、工业学习 |
@@ -789,7 +809,7 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0，CUDA �
 
 ## 环境与真实训练状态
 
-R01–R10、R12–R45 的实际 CPU 施工环境为 Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，不具备目标 CUDA 验证条件。R11 当轮环境缺少 PyTorch，未执行其全部指定距离验证；R12–R45 已在有 PyTorch 的环境执行各自相关测试和实际 CPU smoke，R11 剩余待验按 `DEFERRED_VALIDATION.md` 合并处理。
+R01–R10、R12–R51 的实际 CPU 施工环境为 Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，不具备目标 CUDA 验证条件。R11 当轮环境缺少 PyTorch，未执行其全部指定距离验证；R12–R51 已在有 PyTorch 的环境执行各自相关测试和实际 CPU smoke，R11 剩余待验按 `DEFERRED_VALIDATION.md` 合并处理。
 
 目标环境为 Windows 11 / Python 3.11 / PyTorch 2.10.0 官方 cu128 / RTX 50 系列单卡，尚需在实际设备确认安装、CUDA、BF16 和运行兼容性。
 
@@ -810,8 +830,8 @@ R01–R10、R12–R45 的实际 CPU 施工环境为 Linux / Python 3.13.5 / PyTo
 - 已将活动状态、近期报告和待验事项压缩为当前有效信息。
 - 旧审计清单、重复施工检查报告、旧方案及样例校验脚本退出活动目录；Git 历史仍可追溯。
 - 尚有关联的历史测试源码继续保留至后续迁移轮；R08 与 R09 分别将已退役的池化、消息归约极端精确舍入/高阶 AD 专项替换为普通公式与真实调用方测试。
-- `VERSION` 与 `rgformer.__version__` 已同步更新为 `4.1.395`；本轮真实诊断已报告该版本。
+- `VERSION` 与 `rgformer.__version__` 已同步更新为 `4.1.401`；本轮真实诊断已报告该版本。
 
-## 下一步：R47 / EC-397
+## 下一步：R52 / EC-402
 
-R47 / EC-397 / v4.1.397，Geometry EMA 组门控原生化。按 DESIGN §3.3 保留共享/独立组、交叉池化、每组 sigmoid、互补融合及统一投影，移除旧融合梯度修复；不提前施工 R48。EC-396 已完成。
+R52 / EC-402 / v4.1.402，Observation Memory 采样与插值。保留细源索引、粗源独立采样、各级真实 mask 与零距离/逆距离规则，复用已构造的实际采样和位置。本轮 EC-401 已完成。

@@ -2,6 +2,23 @@
 
 本文件只保留当前基线及最近有效 EC 的摘要。EC-347 及此前的完整施工报告、历史检查输出和旧版记录均由 Git 历史追溯，不再持续累积到活动文档。
 
+## R51 / EC-401 · Stem、Transition、Encoder 与 GRC
+
+**生产变化：**
+
+- `GRCBlock` 从实际注册的 GeometryConvolution（包含各 EMA group bank）与已启用的 local gate 确定最大 K，并在构造时固定是否存在局部/全局 GC 的 checkpoint 分段条件；删除另一套按配置推演的 `_block_max_k`。局部门只需要最大 K 的密度与 RMS，直接准备该尺度；普通 GC 仍完整计算各配置尺度。保留 local GC→CA→EMA→sigmoid gate、global pre-GC→SDPA→post-GC→分组 gate、SwiGLU 及原 Dropout、DropPath、LayerScale 顺序。
+- `EncoderStage` 从实际 Block 及 Transition rest 汇总 K/Attention 消费数。`Encoder` 用 `_AnchorPlan` 统一原三份并行容量映射；同容量共享一个计划及有序 Neighborhood/Attention holder，降容量新建实际采样、cross-set GC 与必要的 same-set Neighborhood。仅在 Encoder 外部 Stem 输入边界检查规划 K，不在内部每 stage 重复；保留 holder 的坐标/mask 身份保护、空间偏置距离预算、无偏置布局隔离与真实 source/input indices。
+- `GCResidual` 和 GRC 将整体残差与细粒度 chunk replay 的选择收敛到一次已解析的 checkpoint 开关；不嵌套重复 replay，保持冻结分支的输入梯度、RNG 和 live-coordinate fallback。Stem 原始输入仍在投影前清除 padding，投影后的无效行由第一 GCResidual 统一隔离；恒等宽度 Transition 只 mask 一次，学习 Linear 仍保留前后 mask。归一化、门控、参数注册、正式模型配置、CLI、DESIGN/DATA_SPEC 不改。
+- 新增真实多 stage 混合测试：模块级零 Block、恒等/变宽 Transition、gate-only、独立 EMA K、降容量零 Block 与 transition rest、最终 cross-only set、原始输入身份及 padding/普通梯度。首次新测试因正式 YAML 拒绝 stage depth=0 而停止；保留既有配置约束（正深度），在解析合法配置后直接构造模块测试零 Block 路径，最终通过。不是新增 YAML 功能或降低旧配置校验。
+
+**实际功能证据：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0。原 `TestObservationHierarchy` 与 `TestObservationPaddingIsolation` 共 19 项通过、1 CUDA 跳过；最后的 local gate 最大 K 改动后重跑 3 项直接相关 gate/真实几何复用功能方法通过，新增混合 stage 用例最终通过。原有 FP32/BF16、实际 checkpoint、冻结梯度、有效/全空 mask、同容量身份及分块 replay 有 CPU 证据。默认 Stem/Encoder 实例的 state_dict 键、shape、dtype 与 EC-400 完全一致，实际 strict=True 加载成功；参数量分别为 120,594 和 11,582,854。完整历史测试、目标 GPU 和默认容量实际训练未执行。
+
+**实际训练：** `python diagnose.py train --config configs/smoke.yaml --device cpu --ema-device cpu --updates 1 --skip-generation --output <独立临时目录>`；退出码 0，`status=completed`，版本 4.1.401。原五样本 SQLite fixture，依次 sample_004（64 有效点/1 板）、sample_005（3 有效点/2 板）；2 draw、2 micro-batch、2 backward、5 decode step、1 次 AdamW/Weight EMA update（`ema_updated=true`）。`loss=0.4004482925`、`loss_plate=0.2877392992`、`loss_eos=1.1270900369`、`grad_norm=0.2804075181`，与 EC-400 一致。生成按命令跳过；不宣称性能提升、学习或收敛。外部 spreadsheet runtime 启动警告未影响实际成功退出。
+
+**边界：** 本轮只完成 R51。目标 Windows/CUDA BF16、默认容量/真实数据资源、真实学习、自主 EOS、日志/PLY 及独立部署和 R11 已有事项继续统一验收。保持正式 YAML stage depth>=1 约束；模块零 Block 并不表示 YAML 可以声明零深度。不打包运行输出或私人临时路径。
+
+**下一轮：** R52 / EC-402 / v4.1.402，Observation Memory 采样与插值。
+
 ## R50 / EC-400 · 原生 SDPA 与固定 K/V
 
 **生产变化：**
@@ -878,4 +895,4 @@ python diagnose.py train --config "configs/smoke.yaml" --device cpu --ema-device
 
 ## 当前施工判断
 
-EC-391 是当前代码基线（R41 原生动态仿射、相关 CPU 功能及真实 SQLite 双样本 update 完成），EC-350 是本计划的历史功能基线。R11 剩余运行事项仍按累计待验处理。项目已有主要网络、训练、评价、生成和部署模块，但真实学习、目标 GPU、正式容量和真实数据训练尚未完成验收。后续按 v4.1 计划推进代码精简与训练实用化，不以继续扩张专项验证作为目标。
+EC-401 是当前代码基线（R51 Stem/Transition/Encoder/GRC、相关 CPU 功能及真实 SQLite 双样本 update 完成），EC-350 是本计划的历史功能基线。R11 剩余运行事项仍按累计待验处理。项目已有主要网络、训练、评价、生成和部署模块，但真实学习、目标 GPU、正式容量和真实数据训练尚未完成验收。后续按 v4.1 计划推进代码精简与训练实用化，不以继续扩张专项验证作为目标。

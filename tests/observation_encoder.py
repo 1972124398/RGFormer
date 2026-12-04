@@ -1530,7 +1530,7 @@ class TestObservationHierarchy(unittest.TestCase):
         model, _ = resolve_model_config(model, self.cfg["geometry"])
         torch.manual_seed(16601)
         stem, encoder = Stem(model), Encoder(model)
-        self.assertEqual(encoder._stage_spatial_users, (2, 2, 2, 1, 2))
+        self.assertEqual(tuple(p.spatial_users for p in encoder._stage_plans), (2, 2, 2, 1, 2))
         compute = dict(self.compute, geometry_message_chunk=5,
                        attention_query_chunk=5, knn_query_chunk=7)
         xyz0 = self.xyz.clone()
@@ -1651,8 +1651,8 @@ class TestObservationHierarchy(unittest.TestCase):
         model, _ = resolve_model_config(model, self.cfg["geometry"])
         torch.manual_seed(16501)
         stem, encoder = Stem(model), Encoder(model)
-        self.assertEqual(encoder._stage_attention_plans,
-                         ((3, True), (3, True), (2, False), (2, True)))
+        self.assertEqual(tuple((p.attention_users, p.spatial_users) for p in encoder._stage_plans),
+                         ((3, 1), (3, 1), (2, 0), (2, 2)))
         compute = dict(self.compute, geometry_message_chunk=5,
                        attention_query_chunk=3, knn_query_chunk=7)
         xyz0 = self.xyz.clone()
@@ -1852,6 +1852,74 @@ class TestObservationHierarchy(unittest.TestCase):
                   patch.object(attention, "prepare_attention_keys", wraps=original) as local):
                 module(TokenSet(x0, xyz0, mask, indices, indices), None, **kwargs)
             self.assertEqual(local.call_count, users)
+
+    def test_zero_depth_and_active_consumers_across_transitions(self):
+        model = deepcopy(self.model)
+        model["stem"]["conv_layers"] = 1
+        block = model["encoder"]["block"]
+        block.update(local_conv_layers=0, attention_pre_conv_layers=0,
+                     attention_post_conv_layers=0)
+        block["channel_attention"]["enabled"] = False
+        block["geometry_ema"]["enabled"] = False
+        block["global_attention"]["enabled"] = False
+        model["encoder"]["stages"] = [
+            dict(tokens=16, channels=32, depth=0, neighbors=[31], heads=4),
+            dict(tokens=16, channels=40, depth=0, neighbors=[29], heads=5),
+            dict(tokens=16, channels=40, depth=1, neighbors=[3, 7], heads=5,
+                 channel_attention={"enabled": True}),
+            dict(tokens=8, channels=48, depth=0, neighbors=[5], heads=4,
+                 transition_conv_layers=2),
+            dict(tokens=8, channels=48, depth=1, neighbors=[2], heads=4,
+                 local_gate={"enabled": False},
+                 geometry_ema={"enabled": True, "neighbors": [11],
+                               "share_group_weights": False}),
+            dict(tokens=4, channels=64, depth=0, neighbors=[3], heads=4),
+        ]
+        model["memory"].update(fine_source_stage=2, coarse_source_stage=-1)
+        # The public YAML schema requires positive stage depth. Exercise
+        # the existing zero-block behavior at the Encoder module boundary,
+        # without broadening that separate configuration contract.
+        depths = [stage["depth"] for stage in model["encoder"]["stages"]]
+        for stage in model["encoder"]["stages"]:
+            stage["depth"] = max(1, stage["depth"])
+        model, _ = resolve_model_config(model, self.cfg["geometry"])
+        for stage, depth in zip(model["encoder"]["stages"], depths):
+            stage["depth"] = depth
+        stem, encoder = Stem(model), Encoder(model)
+        self.assertEqual(encoder.stem_max_neighbors, 7)
+        self.assertEqual(encoder.stage_max_neighbors, (7, 7, 7, 11, 11, 0))
+        self.assertEqual([len(stage.blocks) for stage in encoder.stages],
+                         [0, 0, 1, 0, 1, 0])
+        self.assertTrue(all(p.attention_users == 0 for p in encoder._stage_plans))
+        xyz = self.xyz.detach().clone().requires_grad_()
+        with patch.object(Neighborhood, "__init__", autospec=True,
+                          side_effect=Neighborhood.__init__) as init:
+            levels = encode_observation_levels(
+                stem, encoder, xyz, self.mask, sampling_seed=42,
+                grid_resolution=32, compute=self.compute, use_checkpoint=True)
+        # Cross/same Stem, cross/same 8-token set, cross-only final set.
+        self.assertEqual(init.call_count, 5)
+        self.assertEqual([tuple(t.features.shape) for t in levels],
+                         [(2,16,32), (2,16,40), (2,16,40),
+                          (2,8,48), (2,8,48), (2,4,64)])
+        self.assertIs(levels[0].xyz, levels[2].xyz)
+        self.assertIs(levels[0].mask, levels[2].mask)
+        self.assertIs(levels[3].xyz, levels[4].xyz)
+        for level in levels:
+            self.assertTrue(torch.isfinite(level.features).all())
+            self.assertTrue((level.features[~level.mask] == 0).all())
+            for batch in range(2):
+                valid = level.mask[batch]
+                torch.testing.assert_close(level.xyz[batch, valid],
+                    xyz.detach()[batch, level.input_indices[batch, valid]])
+        sum(level.features.square().mean() for level in levels).backward()
+        self.assertTrue(torch.isfinite(xyz.grad).all())
+        self.assertTrue((xyz.grad[~self.mask] == 0).all())
+        self.assertGreater(xyz.grad[self.mask].abs().sum().item(), 0.)
+        gate = encoder.stages[2].blocks[0].local_gate
+        self.assertGreater(gate.first.weight.grad.abs().sum().item(), 0.)
+        ema = encoder.stages[4].blocks[0].ema
+        self.assertGreater(ema.geometry[0][0].source.weight.grad.abs().sum().item(), 0.)
 
     def test_disabled_and_gate_only(self):
         from rgformer.config import effective_encoder_stage
