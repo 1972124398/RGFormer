@@ -1746,13 +1746,19 @@ _MATERIAL_TREE_MIN_LEAVES = 4
 
 def _material_tile_candidates(points, center_local, relative, half,
                               center_tail, relative_tail):
-    """Keep every box that could contain any of these source-local points.
+    """Return (possible target mask, certified complete tile coverage).
 
     Work in the *actual* three-dimensional target frames. Outward bounds
     enclose both the ordinary projection and its compensated coefficients
     and translation. All three associations of the length-three sum are
     included; a potentially nonfinite intermediate is never screened out
     even if a different coordinate would prove separation.
+
+    If every reached row has finite coordinate/intermediate bounds, a
+    single target with the entire outward interval strictly inside its
+    box establishes membership for every point. Strict interior avoids
+    relying on any rounded face contact. A covering target must never
+    suppress the original exact evaluation of a range-uncertain row.
     """
     lo, hi = points.min(axis=0), points.max(axis=0)
     with np.errstate(over="ignore", invalid="ignore", under="ignore"):
@@ -1794,7 +1800,13 @@ def _material_tile_candidates(points, center_local, relative, half,
         # Contact is inclusive. In particular, never prune a box whose
         # boundary merely coincides with an outward interval endpoint.
         separated = ((lower > half) | (upper < -half)).any(axis=1)
-    return ~(certain & separated)
+        # The same outward intervals enclose the ordinary and compensated
+        # coordinates. Strict interior proves both signed face residuals
+        # nonpositive. All rows must be range-certified: the old dense
+        # query would read even a disjoint, uncertain row in this block.
+        covered = bool(certain.all() and
+                       np.any(((lower > -half) & (upper < half)).all(axis=1)))
+    return ~(certain & separated), covered
 
 
 def _material_block_hits(local, block, cancelled):
@@ -1826,25 +1838,28 @@ def _material_block_hits(local, block, cancelled):
 
     def screen(points, candidates):
         c, r, h, ct, rt = candidates
-        keep = _material_tile_candidates(
+        keep, covered = _material_tile_candidates(
             points, c, r, h, ct if has_center_tail else None,
             rt if has_relative_tail else None)
         _check_cancelled(cancelled)
+        if covered:
+            # Do not compact an unused bank for an already solved subtree.
+            return None, True
         if not keep.any():
-            return None
+            return None, False
         if keep.all():
-            return candidates
+            return candidates, False
         # The original high/low words and target order are preserved.
-        return tuple(a[keep] for a in candidates)
+        return tuple(a[keep] for a in candidates), False
 
     if not useful:
         # Comparable-size boxes may touch the entire source box but not
         # any actual random sample in this reached point chunk. Screen
         # without sorting and retain the original exact dense fallback.
         _check_cancelled(cancelled)
-        candidates = screen(local, block)
+        candidates, covered = screen(local, block)
         if candidates is None:
-            return np.zeros(len(local), dtype=bool)
+            return np.full(len(local), covered, dtype=bool)
         return dense(local, candidates)
 
     # Spatially coherent tiles retain original point indices. A target
@@ -1867,9 +1882,12 @@ def _material_block_hits(local, block, cancelled):
                 (len(ids) >= _MATERIAL_TREE_MIN_LEAVES * _MATERIAL_TILE_POINTS
                  and n_targets >= 16
                  and len(ids) * n_targets >= _MATERIAL_TILE_MIN_PAIRS)):
-            candidates = screen(points, candidates)
+            candidates, covered = screen(points, candidates)
             if candidates is None:
-                # Every original point in this subtree remains false.
+                # Resolve a certified empty or completely covered subtree
+                # in original point order, without sorting or exact pairs.
+                if covered:
+                    hit[ids] = True
                 continue
         if leaf:
             hit[ids] = dense(points, candidates)

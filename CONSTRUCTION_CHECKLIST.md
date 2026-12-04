@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.335 / EC-335。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-334 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.337 / EC-337。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-336 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
 
 ## P0 · 数据与基础接口
 
@@ -1790,5 +1790,20 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项实�
 
 - `tests.geometry_metrics.TestSurfaceMetrics.test_surface_moderate_bank_uses_certified_upper_bands`
 - `tests.geometry_metrics.TestSurfaceMetrics.test_surface_short_active_bank_keeps_mixed_ranges_and_dense_fallback`
+- `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`
+- `python -m unittest -v test_core`（统一待验）
+
+## EC-337 · 材料 IoU 实际三维点组的保守完整覆盖判定
+
+- [x] 全部当前候选范围认证、严格内部完整覆盖；dense 与空间树原点索引回写，边界与不确定范围保留精确计算。
+- [x] 新增3项真实专项通过；直接相关123项，122通过、1设备跳过、0失败/错误。
+- [x] 合成生产对照精确点板对131072→0，成员关系与原版和穷举一致；不作为端到端速度结论。
+- [ ] 目标设备、真实长模型资源、完整 test_core 与 P5 集中待验；详见 DEFERRED_VALIDATION.md。
+
+### 专项入口
+
+- `tests.geometry_metrics.TestVolumeMetrics.test_material_complete_tile_coverage_skips_dense_and_tree_pairs`
+- `tests.geometry_metrics.TestVolumeMetrics.test_material_complete_coverage_keeps_boundary_uncertainty_and_cancel`
+- `tests.geometry_metrics.TestVolumeMetrics.test_material_complete_coverage_preserves_ordered_shared_integral`
 - `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`
 - `python -m unittest -v test_core`（统一待验）

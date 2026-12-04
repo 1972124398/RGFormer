@@ -3283,3 +3283,20 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu（CUDA 不可用），Geometry EMA �
 - `tests.geometry_metrics.TestSurfaceMetrics.test_surface_short_active_bank_keeps_mixed_ranges_and_dense_fallback`
 - `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`
 - `python -m unittest -v test_core`（统一待验）
+
+## EC-337 · 材料 IoU 实际三维点组的保守完整覆盖判定
+
+**实测与验证状态：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5。新增3项真实专项通过（0.329s）；独立进程 `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation` 共123项，122通过、1项 CUDA BF16 条件跳过、0失败/错误（14.706s，退出0）。实际输入 EC-336 与修改后 EC-337 生产 `_MaterialMembership.uncovered` 在 PCG64(337) 生成1024个源盒局部样本、128个重叠目标（其中一个严格包容查询点组）、目标块128的同一算例中，精确核调用从 `(1024×128)` 变为0次，精确点板对131072→0，均与完整穷举成员关系一致，未覆盖点均为空（空数组 SHA256 `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`）。专项覆盖真实混合旋转及高低补偿字、非小目标与空间树根/部分子树完整覆盖、交错原序和1025点、严格接触与正负补偿字、真实范围溢出、取消、重复/嵌套/部分重叠的完整共享 IoU 及独立标量积分。合成精确点板对计数不代表真实端到端时间、RSS 或训练收益；未做墙钟性能比较。非项目 spreadsheet runtime 启动预热告警未影响实际 unittest 退出码。
+
+**剩余边界：** 严格内部且全部目标行有限认证是自主选择的保守工作策略，不是几何容差、积分近似或新板数限制。保留 EC-329/330 原工作门槛（64点、16候选、16384点板对等），小块及未达到原筛选条件的查询不新增捷径。只有一个目标能覆盖当前点组的整个区间时才直接判定，多个目标联合覆盖但无单目标完整认证、区间过宽、边界接触或存在任意不确定行时不触发。额外逐行布尔判定可能增加少量开销；沿用原向外区间、binary64 正常舍入和原精确回退，不宣称修复全部既有数值边界、任意模型提速或实际 RSS 下降，最坏复杂度不变。目标 Windows/Python3.11/PyTorch2.10.0 cu128、CUDA BF16、真实长模型/数据库、实际材料 IoU 耗时与 RSS、完整 test_core、TensorBoard/第三方 PLY 与 P5 集中待验；保留 EC-01 至 EC-336 全部有效待验。
+
+- 目标 Windows/NumPy 统一复验完整覆盖的 dense/父组/叶组、重复及嵌套板、部分覆盖、奇数尾点、真实混合旋转与补偿字、极端有限与溢出范围、严格接触、取消及原序首覆盖、PCG64 随机积分和正式/独立评分一致性。
+- 真实长板件记录完整覆盖触发率、实际精确点板对、额外区间判定成本、材料 IoU 端到端耗时和峰值 RSS；保留此前全部有效待验，完整 test_core、目标 CUDA BF16、真实训练及 P5 按原顺序统一验收。
+
+### 专项入口
+
+- `tests.geometry_metrics.TestVolumeMetrics.test_material_complete_tile_coverage_skips_dense_and_tree_pairs`
+- `tests.geometry_metrics.TestVolumeMetrics.test_material_complete_coverage_keeps_boundary_uncertainty_and_cancel`
+- `tests.geometry_metrics.TestVolumeMetrics.test_material_complete_coverage_preserves_ordered_shared_integral`
+- `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`
+- `python -m unittest -v test_core`（统一待验）

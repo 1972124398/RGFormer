@@ -1,3 +1,28 @@
+# RGFormer 施工证据 · v4.1.337 / EC-337
+
+## EC-337：材料 IoU 实际三维点组的保守完整覆盖判定
+
+当前基线：v4.1.337 / EC-337；输入 v4.1.336 / `f63694b6bc242d86d281e2a0556b6f5c27383c43`（ZIP SHA256 `578ef25f06af906d38979b0d7160dea3eb42c7dbcb211a43c6646636614a3c4a`）；下一次有效生产修复为 EC-338。
+
+**本轮生产优化：材料 IoU 实际三维点组的保守完整覆盖判定。** 依据 DESIGN §1.1、§7.2–7.3，EC-336 的材料查询区间仅支持严格分离拒绝；已知一个目标完全包容实际查询点组时仍计算所有剩余点板对。在 `_material_tile_candidates` 的原三维向外区间中复用逐行有限性认证，额外判定是否有一个目标的三个轴区间均严格位于盒面内部，且全部当前目标行的坐标和中间量范围均已认证。在 `_material_block_hits` 原非小目标 dense 区间与空间树的父/叶组筛选中，完整覆盖直接返回全真或按原点索引写入真，不再构建无用紧凑银行、排序或执行窄相位；全拒绝仍全假，部分/接触/不确定情况仍执行原精确成员关系，任何不确定行均禁止该完整覆盖捷径，保留真实范围失败。沿用原工作准入、原目标顺序、首覆盖、PCG64 样本与数量、联合列表顺序、面积/体积积分、实际 FP64 评分、C/Q/F、双向距离、best、训练、网络、配置及数据契约。
+
+**实测与验证状态：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5。新增3项真实专项通过（0.329s）；独立进程 `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation` 共123项，122通过、1项 CUDA BF16 条件跳过、0失败/错误（14.706s，退出0）。实际输入 EC-336 与修改后 EC-337 生产 `_MaterialMembership.uncovered` 在 PCG64(337) 生成1024个源盒局部样本、128个重叠目标（其中一个严格包容查询点组）、目标块128的同一算例中，精确核调用从 `(1024×128)` 变为0次，精确点板对131072→0，均与完整穷举成员关系一致，未覆盖点均为空（空数组 SHA256 `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`）。专项覆盖真实混合旋转及高低补偿字、非小目标与空间树根/部分子树完整覆盖、交错原序和1025点、严格接触与正负补偿字、真实范围溢出、取消、重复/嵌套/部分重叠的完整共享 IoU 及独立标量积分。合成精确点板对计数不代表真实端到端时间、RSS 或训练收益；未做墙钟性能比较。非项目 spreadsheet runtime 启动预热告警未影响实际 unittest 退出码。
+
+**剩余边界：** 严格内部且全部目标行有限认证是自主选择的保守工作策略，不是几何容差、积分近似或新板数限制。保留 EC-329/330 原工作门槛（64点、16候选、16384点板对等），小块及未达到原筛选条件的查询不新增捷径。只有一个目标能覆盖当前点组的整个区间时才直接判定，多个目标联合覆盖但无单目标完整认证、区间过宽、边界接触或存在任意不确定行时不触发。额外逐行布尔判定可能增加少量开销；沿用原向外区间、binary64 正常舍入和原精确回退，不宣称修复全部既有数值边界、任意模型提速或实际 RSS 下降，最坏复杂度不变。目标 Windows/Python3.11/PyTorch2.10.0 cu128、CUDA BF16、真实长模型/数据库、实际材料 IoU 耗时与 RSS、完整 test_core、TensorBoard/第三方 PLY 与 P5 集中待验；保留 EC-01 至 EC-336 全部有效待验。
+
+### 生产实现及专项入口
+
+- `rgformer/metrics.py::_material_tile_candidates`：复用原向外区间，在全部当前目标行有限认证且至少一个目标严格包容点组时返回完整覆盖证书；严格分离筛选不变。
+- `rgformer/metrics.py::_material_block_hits`：在 dense 与空间树的实际筛选节点消费证书，按原点索引返回精确成员关系，不构造无用候选数组；任一不确定行仍保留精确回退。
+- `tests/geometry_metrics.py`：新增三项专项；原私有筛选调用同步解包，旧 broad 完整覆盖算例的窄相位数量断言更新为0，保留其成员关系断言。
+- 自主选择：只复用现有工作门槛，严格内部而不是相等边界准入，不引入额外正式参数或近似算法。
+
+- `tests.geometry_metrics.TestVolumeMetrics.test_material_complete_tile_coverage_skips_dense_and_tree_pairs`
+- `tests.geometry_metrics.TestVolumeMetrics.test_material_complete_coverage_keeps_boundary_uncertainty_and_cancel`
+- `tests.geometry_metrics.TestVolumeMetrics.test_material_complete_coverage_preserves_ordered_shared_integral`
+- `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`
+- `python -m unittest -v test_core`（统一待验）
+
 # RGFormer 施工证据 · v4.1.336 / EC-336
 
 ## EC-336：主中面最近距离的中等候选银行与短有效点块保守剪枝
