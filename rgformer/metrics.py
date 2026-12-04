@@ -7,7 +7,6 @@ weights. Bounded temporary pair blocks do not alter the mathematical rule.
 """
 from __future__ import annotations
 
-from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import math
@@ -404,32 +403,6 @@ def _local_coordinates(source_center, local, source_rotation, center, rotation):
         local, *_local_transform(source_center, source_rotation, center, rotation))
 
 
-def _local_abs_interval(center_local, relative, source_half):
-    """Conservative lower bounds on |q| for |local_i| <= source_half_i.
-
-    The existing broad-phase search bounds the native rounded transform.
-    An unrepresentable interval remains uncertain and cannot reject a target.
-    """
-    def add_up(a, b):
-        return np.nextafter(a + b, np.inf)
-
-    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
-        products = np.nextafter(
-            np.abs(relative) * source_half[None, :, None], np.inf)
-        a, b, c = products[:, 0], products[:, 1], products[:, 2]
-        reach = np.maximum(
-            np.maximum(add_up(add_up(a, b), c), add_up(add_up(a, c), b)),
-            add_up(add_up(b, c), a))
-        lower = np.nextafter(np.abs(center_local) - reach, -np.inf)
-    certain = np.isfinite(reach).all(axis=1) & np.isfinite(lower).all(axis=1)
-    return lower, reach, certain
-
-
-def _local_abs_lower(center_local, relative, source_half):
-    lower, _, certain = _local_abs_interval(center_local, relative, source_half)
-    return lower, certain
-
-
 def _local_box_residual(local, center_local, relative, half):
     """Signed FP64 box-face residuals in a bounded point/target block.
 
@@ -710,86 +683,35 @@ def _surface_direction(source: _PlateSet, target: _PlateSet, *,
     return coverage, mean_distance
 
 
-def _material_block(source_center, source_rotation, source_half,
-                    center, rotation, half):
-    """Conservative source-box rejection in the actual target local frames.
-
-    Only a strict separation on at least one axis can reject a target:
-    touching boxes remain candidates. No world AABB, tolerance, approximate
-    rotation comparison or change to the narrow-phase test. Reuse the
-    same transform coefficients after candidate compaction.
-    """
-    center_local, relative = _local_transform(
-        source_center, source_rotation, center, rotation)
-    lower, certain = _local_abs_lower(
-        center_local, relative, source_half)
-    separated = certain & (lower > half).any(axis=1)
-    keep = ~separated
-    if keep.all():
-        return center_local, relative, half
-    return center_local[keep], relative[keep], half[keep]
-
-
-# Material membership can revisit the same source/target slices for every
-# point chunk. Retain a bounded amount of actual candidate coefficients;
-# these are internal workspace policies, not limits on any plate set.
+# Material membership uses the same native FP64 local transform as surface
+# distance. Bounds only reject impossible candidates; a hit always comes from
+# the actual inclusive three-axis box test.
 _MATERIAL_CACHE_BYTES = 1024 * 1024
-_MATERIAL_CACHE_BLOCKS = 64
-_MATERIAL_EMPTY_CACHE_RANGES = 64
-
-
-
-# Internal work-selection policy only: tiles never change the sampling
-# grid, the plate order, or the number of integral samples.
+_MATERIAL_CACHE_BLOCKS = 128
+_MATERIAL_DENSE_MAX_PAIRS = 65536
+_MATERIAL_HIT_TARGETS = 8
 _MATERIAL_TILE_POINTS = 64
 _MATERIAL_TILE_MIN_PAIRS = 16384
-# Parent screens amortize their interval work across at least four
-# nominal leaf tiles; the existing pair threshold also applies.
-_MATERIAL_TREE_MIN_LEAVES = 4
-# A small exact prefix can settle many points in overlapping target banks.
-# Only attempt it after certifying the entire reached coordinate range.
-# These are internal work thresholds, not limits on boards or samples.
-_MATERIAL_PREFIX_MIN_PAIRS = 8192
-_MATERIAL_PREFIX_MIN_TARGETS = 16
-_MATERIAL_PREFIX_TARGETS = 4
-# Re-screen the suffix only when the exact prefix removed a meaningful
-# fraction of points and the remaining pair work still warrants a screen.
-# One extra screen at most per admitted prefix; no recursive re-screening.
-_MATERIAL_SUFFIX_SHRINK_DIVISOR = 8
-# Bound each certified suffix narrow-phase call by its actual point/target
-# pair work, independently of the caller's outer geometry chunks. This is
-# a temporary workspace policy, not a limit on the integral or board set.
-_MATERIAL_SUFFIX_MAX_PAIRS = 32768
-# The ordinary exact path also needs a bounded temporary pair workspace.
-# In particular, mixed/uncertain banks may not short-circuit covered points
-# or skip later targets. This separate budget bounds each exact call while
-# preserving the reached bank's exhaustive member/error semantics.
-_MATERIAL_DENSE_MAX_PAIRS = 65536
 
 
-def _material_tile_candidates(points, center_local, relative, half):
-    """Return (possible target mask, complete coverage, all rows certified).
+def _material_candidates(lo, hi, center_local, relative, half):
+    """Conservative target-local AABB rejection for a source-local box.
 
-    Work in the *actual* three-dimensional target frames. Outward bounds
-    enclose the ordinary projection and translation. All three associations of
-    the length-three sum are included; a potentially nonfinite intermediate is never screened out
-    even if a different coordinate would prove separation.
-
-    If every reached row has finite coordinate/intermediate bounds, a
-    single target with the entire outward interval strictly inside its
-    box establishes membership for every point. Strict interior avoids
-    relying on any rounded face contact. A covering target must never
-    suppress the original exact evaluation of a range-uncertain row.
+    Round interval endpoints outward to enclose the native FP64 dot and
+    translation, including all associations of the three-term sum.
+    Uncertain (possibly overflowing) intervals are never rejected.
+    This is only a broad phase: contact and possible overlap need the
+    actual box test, and no bound declares a point covered.
     """
-    lo, hi = points.min(axis=0), points.max(axis=0)
     with np.errstate(over="ignore", invalid="ignore", under="ignore"):
         a = lo[None, :, None] * relative
         b = hi[None, :, None] * relative
         low = np.nextafter(np.minimum(a, b), -np.inf)
         high = np.nextafter(np.maximum(a, b), np.inf)
-        certain = np.isfinite(low).all(axis=(1, 2)) & np.isfinite(high).all(axis=(1, 2))
         lower = np.full_like(center_local, np.inf)
         upper = np.full_like(center_local, -np.inf)
+        certain = (np.isfinite(low).all(axis=(1, 2))
+                   & np.isfinite(high).all(axis=(1, 2)))
         for i, j, k in ((0, 1, 2), (0, 2, 1), (1, 2, 0)):
             partial_low = np.nextafter(low[:, i] + low[:, j], -np.inf)
             partial_high = np.nextafter(high[:, i] + high[:, j], np.inf)
@@ -803,259 +725,139 @@ def _material_tile_candidates(points, center_local, relative, half):
             np.maximum(upper, sum_high, out=upper)
         lower = np.nextafter(lower + center_local, -np.inf)
         upper = np.nextafter(upper + center_local, np.inf)
-        certain &= np.isfinite(lower).all(axis=1) & np.isfinite(upper).all(axis=1)
-        # Contact is inclusive. In particular, never prune a box whose
-        # boundary merely coincides with an outward interval endpoint.
+        certain &= (np.isfinite(lower).all(axis=1)
+                    & np.isfinite(upper).all(axis=1))
         separated = ((lower > half) | (upper < -half)).any(axis=1)
-        # The outward intervals enclose the rounded coordinates. Strict interior
-        # proves all signed face residuals nonpositive. All rows must be range-certified: the old dense
-        # query would read even a disjoint, uncertain row in this block.
-        all_certain = bool(certain.all())
-        covered = bool(all_certain and
-                       np.any(((lower > -half) & (upper < half)).all(axis=1)))
-    return ~(certain & separated), covered, all_certain
+    return ~(certain & separated), bool(certain.all())
 
 
-def _material_dense_hits(points, candidates, cancelled):
-    """Exhaustive reached-bank membership, with bounded exact workspaces.
+def _material_select_targets(bank, keep):
+    return bank if keep.all() else tuple(a[keep] for a in bank)
 
-    Unlike the certified suffix, an ordinary dense bank may contain a
-    range-uncertain target. Every point must reach every target, even
-    after its membership is true. Keep both axes in original order,
-    preserve all three aligned transform arrays, and only OR exact hit
-    masks. Never discard a later arithmetic failure behind an earlier
-    hit. This bounds the pair dimensions of the narrow phase, not the
-    coefficient bank, total integral samples, or process memory.
+
+def _material_block(source_center, source_rotation, source_half,
+                    center, rotation, half):
+    """Prepare one reached target range; reject only disjoint source boxes."""
+    center_local, relative = _local_transform(
+        source_center, source_rotation, center, rotation)
+    bank = center_local, relative, half
+    keep, _ = _material_candidates(-source_half, source_half, *bank)
+    return _material_select_targets(bank, keep)
+
+
+def _material_tile_candidates(points, bank):
+    """Return possible targets and finite-coordinate status for actual points."""
+    keep, finite_range = _material_candidates(
+        points.min(axis=0), points.max(axis=0), *bank)
+    return _material_select_targets(bank, keep), finite_range
+
+
+def _material_dense_hits(points, candidates, cancelled, *, finite_range=False):
+    """Exact FP64 any over bounded point/target slabs.
+
+    A finite interval for the actual points permits the ordinary
+    existential short-circuit: covered points need no later box test.
+    Otherwise all retained pairs are evaluated, so a later arithmetic
+    failure in the reached bank cannot disappear behind an earlier hit.
     """
     n_points, n_targets = len(points), len(candidates[2])
     budget = _MATERIAL_DENSE_MAX_PAIRS
-
-    def exact(query, bank):
-        residual = _local_box_residual(query, *bank)
-        return (residual <= 0.).all(axis=-1).any(axis=1)
-
-    if n_points * n_targets <= budget:
-        # Preserve the existing vectorized kernel for small work.
-        return exact(points, candidates)
-
-    # Prefer complete target banks when they leave room for a useful
-    # point slab. A very wide bank must also be sliced along the target
-    # axis, rather than allowing even a single point to exceed the budget.
-    width = min(n_targets, max(1, budget // min(n_points, _MATERIAL_TILE_POINTS)))
-    slab_size = max(1, budget // width)
+    _check_cancelled(cancelled)
     hit = np.zeros(n_points, dtype=bool)
-    for first in range(0, n_points, slab_size):
-        stop = min(first + slab_size, n_points)
-        query = points[first:stop]
-        slab_hit = hit[first:stop]
-        # The last short slab can consume wider target slices. In all
-        # cases, the complete Cartesian product is visited exactly once.
-        step = max(1, budget // len(query))
-        for begin in range(0, n_targets, step):
+    if not n_points or not n_targets:
+        return hit
+
+    # Both axes can be split. A fixed small target slab on screened
+    # banks permits real early coverage without rank/prefix planning.
+    width = min(n_targets, max(1, budget // min(n_points, _MATERIAL_TILE_POINTS)))
+    if finite_range:
+        width = min(width, _MATERIAL_HIT_TARGETS)
+    for begin in range(0, n_targets, width):
+        _check_cancelled(cancelled)
+        end = min(begin + width, n_targets)
+        bank = tuple(a[begin:end] for a in candidates)
+        active = np.flatnonzero(~hit) if finite_range and hit.any() else None
+        count = n_points if active is None else len(active)
+        if not count:
+            break
+        slab_size = max(1, budget // (end - begin))
+        for first in range(0, count, slab_size):
             _check_cancelled(cancelled)
-            end = min(begin + step, n_targets)
-            slab_hit |= exact(query, tuple(a[begin:end] for a in candidates))
+            stop = min(first + slab_size, count)
+            ids = slice(first, stop) if active is None else active[first:stop]
+            residual = _local_box_residual(points[ids], *bank)
+            hit[ids] |= (residual <= 0.).all(axis=-1).any(axis=1)
+            del residual
             _check_cancelled(cancelled)
-            # Do NOT break when slab_hit.all(): an uncertain later row
-            # can still produce a real error for any already covered point.
     return hit
 
 
+def _material_tiles(local, span):
+    """Disjoint flat tiles, with stable original point identities."""
+    axes = np.argsort(-span, kind="stable")
+    first, second = axes[:2]
+    order = np.argsort(local[:, first], kind="stable")
+    stripe_size = len(order)
+    if span[second] >= .25 * span[first]:
+        stripe_size = _MATERIAL_TILE_POINTS * math.ceil(
+            math.sqrt(len(order) / _MATERIAL_TILE_POINTS))
+    for start in range(0, len(order), stripe_size):
+        stripe = order[start:start + stripe_size]
+        if stripe_size < len(order):
+            stripe = stripe[np.argsort(local[stripe, second], kind="stable")]
+        for begin in range(0, len(stripe), _MATERIAL_TILE_POINTS):
+            yield stripe[begin:begin + _MATERIAL_TILE_POINTS]
+
+
 def _material_block_hits(local, block, cancelled):
-    """Exact hit mask in original point order for one reached target slice."""
-    half = block[2]
+    """One optional query AABB screen and flat tiles, then exact any."""
+    _check_cancelled(cancelled)
+    count = len(block[2])
+    if (len(local) <= _MATERIAL_TILE_POINTS or count < 16
+            or len(local) * count < _MATERIAL_TILE_MIN_PAIRS):
+        return _material_dense_hits(local, block, cancelled)
 
-    def dense(points, candidates=block):
-        return _material_dense_hits(points, candidates, cancelled)
-
-    # Small blocks benefit from the original dense vectorized path.
-    # These thresholds select work only, never integral sample counts.
-    if (len(local) <= _MATERIAL_TILE_POINTS or len(half) < 16
-            or len(local) * len(half) < _MATERIAL_TILE_MIN_PAIRS):
-        return dense(local)
+    candidates, finite_range = _material_tile_candidates(local, block)
+    _check_cancelled(cancelled)
+    count = len(candidates[2])
+    if not count:
+        return np.zeros(len(local), dtype=bool)
     with np.errstate(over="ignore", invalid="ignore", under="ignore"):
         span = local.max(axis=0) - local.min(axis=0)
-        finite_span = np.isfinite(span).all()
-        useful = (finite_span and
-                  np.count_nonzero(half.max(axis=1) < span.max() * .125)
-                  >= len(half) // 2)
-    if not finite_span:
-        return dense(local)
+    # Many small boxes distributed over a broad source benefit from
+    # tighter point boxes. Reuse the same screen on disjoint flat tiles,
+    # without a recursive tree, coverage certificate, or prefix/suffix plan.
+    tiled = (count >= 16 and len(local) * count >= _MATERIAL_TILE_MIN_PAIRS
+             and np.isfinite(span).all()
+             and np.count_nonzero(candidates[2].max(axis=1) < span.max() * .125)
+                 >= count // 2)
+    if not tiled:
+        return _material_dense_hits(local, candidates, cancelled,
+                                    finite_range=finite_range)
 
-    def screen(points, candidates):
-        keep, covered, all_certain = _material_tile_candidates(points, *candidates)
-        _check_cancelled(cancelled)
-        if covered:
-            # Do not compact an unused bank for an already solved subtree.
-            return None, True, all_certain
-        if not keep.any():
-            return None, False, all_certain
-        if keep.all():
-            return candidates, False, all_certain
-        # The original transform arrays and target order are preserved.
-        # Any uncertain row is necessarily in the retained bank.
-        return tuple(a[keep] for a in candidates), False, all_certain
-
-    def suffix_hits(points, candidates, all_certain):
-        """Stream exact certified pairs; only unresolved points advance.
-
-        The interval certificate belongs to the whole reached point/target
-        bank. Subsets cannot introduce a coordinate range failure that it
-        excluded. Uncertain banks retain the original dense evaluation, so
-        that a hit in an earlier slice cannot conceal a later range error.
-        """
-        n_targets = len(candidates[2])
-        budget = _MATERIAL_SUFFIX_MAX_PAIRS
-        if not all_certain or len(points) * n_targets <= budget:
-            return dense(points, candidates)
-
-        hit = np.zeros(len(points), dtype=bool)
-        # Also handle a caller's unusually large point chunk. Keep enough
-        # room for a useful target slice while bounding every exact suffix
-        # call, even when there are more points than the pair budget.
-        slab_size = max(1, budget // min(n_targets, _MATERIAL_PREFIX_TARGETS))
-        for start in range(0, len(points), slab_size):
-            stop = min(start + slab_size, len(points))
-            active = points[start:stop]
-            slab_hit = hit[start:stop]
-            # Until the first partial hit, the original point view is
-            # sufficient. No index bank or point copy on an all-miss slab.
-            ids = None
-            first = 0
-            while first < n_targets:
-                _check_cancelled(cancelled)
-                width = max(1, budget // len(active))
-                end = min(first + width, n_targets)
-                found = dense(active, tuple(a[first:end] for a in candidates))
-                _check_cancelled(cancelled)
-                if found.any():
-                    if ids is None:
-                        slab_hit[:] = found
-                    else:
-                        slab_hit[ids[found]] = True
-                    if found.all() or end == n_targets:
-                        break
-                    missing = ~found
-                    ids = np.flatnonzero(missing) if ids is None else ids[missing]
-                    active = active[missing]
-                # Each target slice is visited once, in original order.
-                # A smaller active set can use a wider next slice.
-                first = end
-        return hit
-
-    def screened_hits(points, candidates, all_certain):
-        # Membership is an existential query. Once a point is covered by
-        # an exact prefix, none of the remaining *range-certified* rows
-        # can change its result. Never apply this to mixed or uncertain
-        # banks: even an already covered point must reach those rows so
-        # that a genuine local-coordinate failure is still observable.
-        n_targets = len(candidates[2])
-        if (not all_certain or n_targets < _MATERIAL_PREFIX_MIN_TARGETS
-                or n_targets <= _MATERIAL_PREFIX_TARGETS
-                or len(points) * n_targets < _MATERIAL_PREFIX_MIN_PAIRS):
-            return dense(points, candidates)
-        prefix = tuple(a[:_MATERIAL_PREFIX_TARGETS] for a in candidates)
-        rest = tuple(a[_MATERIAL_PREFIX_TARGETS:] for a in candidates)
-        hit = dense(points, prefix)
-        _check_cancelled(cancelled)
-        if hit.all():
-            return hit
-        if not hit.any():
-            # No compaction or extra point copy on a poor prefix.
-            return suffix_hits(points, rest, all_certain)
-        # Keep the original point order and all three aligned coefficient
-        # arrays. The prefix pairs are never evaluated a second time.
-        missing = ~hit
-        unresolved = points[missing]
-        # The exact prefix can remove one spatial side of the tile. Its
-        # old interval is then unnecessarily wide for the suffix. Reuse
-        # the same conservative screen on the *actual* unresolved points,
-        # never a guessed sub-box or an approximate hit. The original
-        # full-bank certificate is essential: a solved point cannot hide
-        # a genuinely range-uncertain row.
-        if (len(rest[2]) >= _MATERIAL_PREFIX_MIN_TARGETS
-                and len(unresolved) * len(rest[2]) >= _MATERIAL_PREFIX_MIN_PAIRS
-                and (len(points) - len(unresolved)) * _MATERIAL_SUFFIX_SHRINK_DIVISOR
-                    >= len(points)):
-            rest, covered, all_certain = screen(unresolved, rest)
-            if rest is None:
-                if covered:
-                    hit[missing] = True
-                return hit
-        # Any remaining or uncertain row from the new screen goes through
-        # the original narrow phase, with the three aligned stored arrays.
-        # Only certified suffixes can advance in bounded exact slices;
-        # never repeat prefix pairs or run another interval screen.
-        hit[missing] = suffix_hits(unresolved, rest, all_certain)
-        return hit
-
-    if not useful:
-        # Comparable-size boxes may touch the entire source box but not
-        # any actual random sample in this reached point chunk. Screen
-        # without sorting and retain the original exact dense fallback.
-        _check_cancelled(cancelled)
-        candidates, covered, all_certain = screen(local, block)
-        if candidates is None:
-            return np.full(len(local), covered, dtype=bool)
-        return screened_hits(local, candidates, all_certain)
-
-    # Spatially coherent tiles retain original point indices. A target
-    # certified disjoint from every point in an ancestor cannot contain
-    # any of its descendants. Propagate only such exclusions; an
-    # uncertain row is retained, even if another row covers every point.
-    # Both children share the same compact coefficient bank until a
-    # further rejection actually warrants a new bank. No per-target
-    # transforms are recomputed, and no dense point/target bank is held
-    # across nodes. Small subtrees still use the original leaf screen.
     hit = np.zeros(len(local), dtype=bool)
-    pending = [(np.arange(len(local), dtype=np.intp), block)]
-    while pending:
+    for ids in _material_tiles(local, span):
         _check_cancelled(cancelled)
-        ids, candidates = pending.pop()
         points = local[ids]
-        leaf = len(ids) <= _MATERIAL_TILE_POINTS
-        n_targets = len(candidates[2])
-        if (leaf or
-                (len(ids) >= _MATERIAL_TREE_MIN_LEAVES * _MATERIAL_TILE_POINTS
-                 and n_targets >= 16
-                 and len(ids) * n_targets >= _MATERIAL_TILE_MIN_PAIRS)):
-            candidates, covered, all_certain = screen(points, candidates)
-            if candidates is None:
-                # Resolve a certified empty or completely covered subtree
-                # in original point order, without sorting or exact pairs.
-                if covered:
-                    hit[ids] = True
-                continue
-        if leaf:
-            # Every leaf was screened above, independently of its parent.
-            hit[ids] = screened_hits(points, candidates, all_certain)
-        else:
-            spread = points.max(axis=0) - points.min(axis=0)
-            axis = int(np.argmax(spread))
-            order = ids[np.argsort(points[:, axis], kind="stable")]
-            mid = len(order) // 2
-            pending.append((order[mid:], candidates))
-            pending.append((order[:mid], candidates))
+        bank, finite_range = _material_tile_candidates(points, candidates)
+        hit[ids] = _material_dense_hits(points, bank, cancelled,
+                                        finite_range=finite_range)
     return hit
 
 
 class _MaterialMembership:
-    """Lazy, bounded per-source cache for the ordered first-cover integral.
+    """Ordered first-cover queries using one bounded, lazy range cache.
 
-    Only reached ranges are prepared. Remember fully rejected ranges by
-    their exact (first, end) key, without retaining three empty arrays.
-    Admit nonempty blocks while the byte and entry budgets permit; later
-    blocks are evaluated in their original slices and released after use.
-    Keep admitted blocks rather than evicting them on each sequential scan:
-    an unresolved sample always visits the earlier ranges first.
+    A single cache admits reached candidate banks (including empty ranges)
+    until its byte or entry budget is full. Unadmitted banks are released
+    after use. Original ranges are still processed in order; an already
+    covered point never enters a later range. No cache crosses a source.
     """
 
     def __init__(self, center, rotation, half, source, plate_chunk, cancelled,
-                 *, reuse=True, reference=None):
-        # Global IDs remain prediction-first. In the production integral the
-        # original prediction and reference center/frame banks stay separate;
-        # half is the shared, globally indexed three-axis size bank. A single
-        # physical bank is also supported for direct membership queries.
+                 *, reference=None):
+        # Global IDs remain prediction-first. Keep the original geometry
+        # banks separate; only a range straddling the split needs a copy.
         self.center = center
         self.rotation = rotation
         self.half = half
@@ -1071,23 +873,11 @@ class _MaterialMembership:
             self._source_rotation = rotation[source]
         self.plate_chunk = plate_chunk
         self.cancelled = cancelled
-        self._reuse = reuse
         self.blocks = {}
-        # Empty-range certificates are useful across point chunks, but unlike
-        # physical blocks they consume Python-object overhead per entry. Keep
-        # them in a small LRU so very large target banks cannot grow metadata
-        # in proportion to every rejected plate range.
-        self._empty_ranges = OrderedDict()
         self._cached_bytes = 0
 
     def _target_geometry(self, first, end):
-        """Resolve one original target range without joining whole banks.
-
-        A range crossing the prediction/reference boundary must still be
-        evaluated as ONE original block. Splitting its membership query
-        could let an early hit suppress a later range error, or change the
-        certified/dense decision for the reached candidate group.
-        """
+        """Keep a crossing range intact, including its failure boundary."""
         if self._reference is None or end <= self._split:
             return self.center[first:end], self.rotation[first:end]
         center, rotation = self._reference
@@ -1100,51 +890,40 @@ class _MaterialMembership:
 
     def _get_block(self, first, end):
         key = first, end
-        if key in self._empty_ranges:
-            self._empty_ranges.move_to_end(key)
-            return None
-        block = self.blocks.get(key)
-        if block is not None:
-            return block
+        if key in self.blocks:
+            return self.blocks[key]
         center, rotation = self._target_geometry(first, end)
         block = _material_block(
             self._source_center, self._source_rotation, self.half[self.source],
             center, rotation, self.half[first:end])
+        _check_cancelled(self.cancelled)
+        size = sum(a.nbytes for a in block)
+        # Empty ranges use the same entry policy as physical banks, but
+        # retain no empty arrays. Exact range keys preserve original order.
         if not len(block[2]):
-            # Record only a fully computed, conservatively rejected slice.
-            # A partial range with the same start is a different key.
-            if self._reuse and _MATERIAL_EMPTY_CACHE_RANGES > 0:
-                self._empty_ranges[key] = None
-                self._empty_ranges.move_to_end(key)
-                if len(self._empty_ranges) > _MATERIAL_EMPTY_CACHE_RANGES:
-                    self._empty_ranges.popitem(last=False)
-            return None
-        if self._reuse and len(self.blocks) < _MATERIAL_CACHE_BLOCKS:
-            size = sum(a.nbytes for a in block)
-            if size <= _MATERIAL_CACHE_BYTES - self._cached_bytes:
-                self.blocks[key] = block
-                self._cached_bytes += size
+            block = None
+        if (len(self.blocks) < _MATERIAL_CACHE_BLOCKS
+                and size <= _MATERIAL_CACHE_BYTES - self._cached_bytes):
+            self.blocks[key] = block
+            self._cached_bytes += size
         return block
 
     def uncovered(self, local, start, stop):
-        """Return source-local samples outside every box in [start, stop)."""
+        """Return samples outside every box in [start, stop), in input order."""
+        _check_cancelled(self.cancelled)
         remaining = local
         for first in range(start, stop, self.plate_chunk):
-            _check_cancelled(self.cancelled)
             if not len(remaining):
                 break
+            _check_cancelled(self.cancelled)
             end = min(first + self.plate_chunk, stop)
             block = self._get_block(first, end)
-            if block is None:
-                continue
-            hit = _material_block_hits(remaining, block, self.cancelled)
-            # Preserve EC-32 point short-circuit: solved points never
-            # enter later blocks, and disjoint blocks need no point copy.
-            if hit.any():
-                remaining = remaining[~hit]
-            # Unadmitted transforms and pair workspaces must not survive
-            # into preparation of the next target range.
-            del block, hit
+            if block is not None:
+                hit = _material_block_hits(remaining, block, self.cancelled)
+                if hit.any():
+                    remaining = remaining[~hit]
+                del hit
+            del block
         return remaining
 
 
@@ -1219,7 +998,7 @@ def _volume_integral(pred: _PlateSet, ref: _PlateSet, *, samples: int,
             union_count = intersection_count = 0
             membership = _MaterialMembership(
                 center, rotation, half, i, chunks.plates, cancelled,
-                reuse=samples > chunks.points, reference=reference)
+                reference=reference)
             for start in range(0, samples, chunks.points):
                 # Even if every point is covered, consume exactly the original
                 # random block. Never skip a source board's RNG draws.
