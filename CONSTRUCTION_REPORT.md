@@ -2,6 +2,22 @@
 
 本文件只保留当前基线及最近有效 EC 的摘要。EC-347 及此前的完整施工报告、历史检查输出和旧版记录均由 Git 历史追溯，不再持续累积到活动文档。
 
+## R09 / EC-359 · 消息加权归约原生化
+
+**生产变化：**
+
+- `fp32_weighted_sum` 与 `_weighted_product_reduction` 直接执行 FP32 operands 的广播乘法和 `sum`；`_FP32WeightedSum` 自定义 autograd 包装、手写 bilinear VJP/JVP 与加权归约专用的整数尾部/取消抵消恢复不再参与生产路径。
+- 保留 item 轴 `-2`、VJP 通道轴 `-1`、合法 batch 广播、非连续张量、空邻域和 FP32 输出。权重为零时仍是普通乘法图，因此权重导数仍由消息值决定；调用方负责 padding/mask 和零占位。
+- Geometry EMA 互补门的局部权重 VJP 继续复用普通 `_weighted_sum_weight_vjp`；没有提前更改 R10 门控融合，也未更改模型参数、配置、state_dict 或训练目标。
+
+**实际验证：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu。`TestComponents` 现存 37 项通过，另 1 项 Structure Memory 禁用门/空观测集成测试通过；普通 FP32/BF16 输入、输出 dtype、权重和消息梯度、forward AD、广播/非连续输入及空 item 轴均覆盖。12 项仅验证旧极端整数积、次正规数尾部或 cancellation recovery 的历史专项退出活动测试集，保留 Git 历史。CPU smoke 实际完成 1 次 AdamW/Weight EMA update（2 micro-batches）：loss `0.4004482925`、Plate `0.2877392918`、EOS `1.1270900369`、grad_norm `0.28040754795`，与 R01–R08 相同。CUDA 不可用；目标 GPU、正式容量、真实学习与自主 EOS 未验证。
+
+**迁移边界：** 未运行全部历史测试。依赖旧加权 contraction 极端整数尾部/次正规数恢复的旧专项不再代表本轮普通 FP32 数学契约；GC/CGC 与 `_softmax_contraction.py` 的其余消费者和旧辅助将在计划后续轮次统一迁移，不把其极端恢复重新接回本轮普通消息归约。
+
+**下一轮：** R10 / EC-360 / v4.1.360，门控仿射与互补融合原生化。
+
+---
+
 ## R08 / EC-358 · 池化与通道统计
 
 **生产变化：**

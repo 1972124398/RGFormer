@@ -4,16 +4,23 @@
 
 | 项目 | 状态 |
 |---|---|
-| 工程版本 | `4.1.358` |
-| 当前生产基线 | `EC-358` |
-| 本轮输入 Git commit | `8c3d2deab1e875ab0038009c74be044b9e7886ca` |
-| 最近完成 | `R08 / EC-358 / v4.1.358` |
-| 下一轮计划 | `R09 / EC-359 / v4.1.359` |
+| 工程版本 | `4.1.359` |
+| 当前生产基线 | `EC-359` |
+| 本轮输入 Git commit | `88f66286d15df8d9c351dc92273c714625467270` |
+| 最近完成 | `R09 / EC-359 / v4.1.359` |
+| 下一轮计划 | `R10 / EC-360 / v4.1.360` |
 | 唯一施工计划 | `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md` |
 | 正式技术规范 | `RGFormer_DESIGN_v4.1.1.md` |
 | 正式数据规范 | `RGFormer_DATA_SPEC_v1.1.1.md` |
 
 R01 已完成一次真实 CPU smoke optimizer update。未修改模型数学、网络结构、正式配置、CLI 或数据契约；版本递增用于记录计划内的训练基线施工，不代表模型已经学会。
+
+## R09 实际施工结果
+
+- `fp32_weighted_sum` 与 `_weighted_product_reduction` 已回归普通 FP32 广播、乘法和 `sum`；`_FP32WeightedSum` 自定义 autograd 包装及其专用联合 JVP/VJP 计算已删除。输入权重/消息按 FP32 计算，输出为 FP32；保留 `[..., K] × [..., K, C] -> [..., C]`、广播 batch 维、非连续张量、空邻域和普通双线性一阶/前向梯度。调用方仍负责 mask 与无效项占位。
+- Geometry EMA 的互补门 VJP 仍通过共享 `_weighted_sum_weight_vjp` 获得普通 FP32 通道点积；其余门控/几何旧辅助不在本轮提前迁移。未改变参数注册、模型结构、正式配置、消息布局或训练目标。
+- 新增普通公式测试覆盖 FP32/BF16 输入、输出精度、权重/消息梯度、前向 AD、广播与非连续输入、空 item 轴；`TestComponents` 现存 37 项通过，另 1 项 Structure Memory 禁用门/空观测集成测试通过。12 项只断言旧极端整数积、次正规数尾部或 cancellation recovery 的历史专项已从活动测试集退役，Git 历史仍可追溯。
+- CPU smoke 实际完成 1 次 AdamW/Weight EMA update、2 个 micro-batch：loss `0.4004482925`、Plate `0.2877392918`、EOS `1.1270900369`、grad_norm `0.28040754795`，与 EC-351–358 记录一致。生成跳过；CUDA 不可用，目标 CUDA/BF16、正式容量、真实数据学习及自主 EOS 仍待统一验证。
 
 ## R08 实际施工结果
 
@@ -34,7 +41,7 @@ R01 已完成一次真实 CPU smoke optimizer update。未修改模型数学、�
 - `components.MLP` 统一普通前向与 GC/CGC 分解首层后的顺序执行；移除每次前向的 ModuleList 切片和 PredictionHeads 另写的隐藏层循环。末层默认线性且无 Dropout；五个预测 Head 构造时明确指定 `final_fp32=True`，包括空隐藏列表的单 Linear，保持 BF16 隐层与 FP32 输出边界。参数注册、初始化、`first`/`last` 和既有权重键不变。
 - `feature_stack` 保持空列表恒等；SwiGLU 只保留一套投影、SiLU 乘积、Dropout 和输出投影执行逻辑，保留真实 padding 的输入/双支路/输出隔离。保留 GC 共享首层投影与已掩码几何、Attention 最终 mask 直接构造，避免重复的大尺寸分配。LayerScale 保持独立可学习逐通道比例；DropPath 每次调用按样本独立抽取、存活率缩放，eval/零概率直接恒等，原生 mask 令丢弃分支贡献严格为零。未改变残差顺序、模型架构、正式配置或训练目标。
 - 11 项直接相关 CPU 测试通过（0 失败、0 跳过）。EC-355 与 EC-356 同 seed=356 smoke 模型 1387 个 state_dict 键的顺序、形状、dtype、初值一致，995171 个参数，旧权重 strict=True 加载成功。真实 CPU smoke 完成一次 AdamW/Weight EMA 更新，总 loss `0.4004482925`、Plate `0.2877392918`、EOS `1.1270900369`、grad_norm `0.2804075480`，与 R01–R05 一致。
-- 未运行全套历史测试；目标 CUDA BF16、正式容量、真实学习及自主 EOS 保留统一验证。R07 的 Softmax 迁移已完成；本轮不提前迁移 R09 消息归约或 R10 门控的旧辅助。
+- 未运行全套历史测试；目标 CUDA BF16、正式容量、真实学习及自主 EOS 保留统一验证。
 
 ## R05 实际施工结果
 
@@ -93,6 +100,7 @@ R01 已完成一次真实 CPU smoke optimizer update。未修改模型数学、�
 
 | 版本 / EC | 实际结果 | 尚未证明的内容 |
 |---|---|---|
+| v4.1.359 / EC-359 | 原生 FP32 加权消息乘积归约，删除专用 autograd/JVP/VJP；普通公式前后向/AD 专项通过，真实 AdamW/EMA update 完成 | 目标 CUDA/BF16、正式容量、真实数据学习、自主 EOS；旧 contraction 内部迁移待后续轮次 |
 | v4.1.358 / EC-358 | 原生 FP32 mean/population std/四角池化与 CA；14 项直接相关 CPU 测试通过，真实 AdamW/EMA update 完成 |
 | v4.1.357 / EC-357 | 原生 FP32 Softmax、全空与广播 mask；14 项 CPU 相关测试通过，真实 AdamW/EMA update 完成 | 目标 CUDA/BF16、正式容量、自主 EOS 学习、真实数据 |
 | v4.1.356 / EC-356 | 统一 MLP/FFN 与 FP32 预测末层；11 项 CPU 相关测试通过；EC-355 smoke 权重 strict 加载成功，真实 AdamW/EMA update 完成 | 目标 CUDA/BF16、正式容量、自主 EOS 学习、真实数据 |
@@ -129,9 +137,9 @@ R01 已完成一次真实 CPU smoke optimizer update。未修改模型数学、�
 - 已嵌入唯一施工方案 v4.1，替代活动目录中的旧 v3.1 方案。
 - 已将活动状态、近期报告和待验事项压缩为当前有效信息。
 - 旧审计清单、重复施工检查报告、旧方案及样例校验脚本退出活动目录；Git 历史仍可追溯。
-- 尚有关联的历史测试源码继续保留至 R74；本轮仅将已退役的池化精确舍入/高阶 AD 专项替换为普通公式与真实调用方测试。
-- `VERSION` 与 `rgformer.__version__` 已更新为 `4.1.358`。
+- 尚有关联的历史测试源码继续保留至后续迁移轮；R08 与 R09 分别将已退役的池化、消息归约极端精确舍入/高阶 AD 专项替换为普通公式与真实调用方测试。
+- `VERSION` 与 `rgformer.__version__` 已更新为 `4.1.359`。
 
-## 下一步：R09 / EC-359
+## 下一步：R10 / EC-360
 
-按 v4.1 计划将 `components.py` 中 `fp32_weighted_sum`、`_FP32WeightedSum` 与 `_weighted_product_reduction` 迁移为普通 FP32 广播、乘法及求和。保留 mask、归约轴、合法广播、必要 query chunk 和普通一阶梯度；停止通过概率尾部和整数积恢复舍入，旧 contraction 内部调用按计划后续迁移。
+按 v4.1 计划将 `fp32_gate_affine`、`fp32_complementary_gate_fusion` 与 `GroupResidualGate` 的普通路径迁移为规范 FP32 仿射、sigmoid 和互补融合；保留各门的参数初值、分组、2sigmoid 及无门/恒等约定。Geometry EMA 专用旧辅助按后续迁移边界处理。

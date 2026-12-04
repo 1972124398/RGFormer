@@ -918,161 +918,31 @@ def _stored_fp32_nonzero(x: torch.Tensor):
 
 
 def _weighted_product_reduction(left, right, dim):
-    """Native product sum with exact exceptional FP32 contractions.
-
-    All-tiny lanes cannot safely use a floating enlarged sum: rounding the
-    enlarged product (even for one term), or cancellation in its reduction,
-    can cross a subnormal midpoint when restoring the physical units.
-    Select every such lane with a nonzero stored factor pair, including
-    products that already rounded to zero. Structurally zero lanes need no
-    integer work. Retain the existing normal cancellation/range candidates.
-
-    The *native* product sum is the live analytic graph. Only the selected
-    value is replaced by the exact signed integer contraction, so no work
-    scale participates in higher-order derivatives of the weight VJP.
-    """
-    products = left * right
-    ordinary = products.sum(dim=dim)
-    if products.shape[dim] == 0:
-        return ordinary
-    info = torch.finfo(torch.float32)
-    with torch.no_grad():
-        magnitude = products.detach().abs()
-        tiny = magnitude.amax(dim=dim) < info.tiny
-        active = (_stored_fp32_nonzero(left)
-                  & _stored_fp32_nonzero(right)).any(dim=dim)
-        candidate = tiny & active
-        if products.shape[dim] > 1:
-            absolute_sum = magnitude.sum(dim=dim)
-            total = ordinary.detach()
-            candidate |= (~tiny &
-                          (~torch.isfinite(absolute_sum) | ~torch.isfinite(total) |
-                           ((absolute_sum > 0) &
-                            (total.abs() <= absolute_sum * (32 * info.eps)))))
-            del absolute_sum, total
-        del magnitude, tiny, active
-    del products
-    return _repair_selected_product_sum(
-        ordinary, candidate, left.movedim(dim, -1), right.movedim(dim, -1))
+    """Ordinary FP32 product-and-sum contraction along ``dim``."""
+    with fp32(left):
+        return (left.float() * right.float()).sum(dim=dim)
 
 
 def _weighted_sum_forward(weights: torch.Tensor, messages: torch.Tensor):
-    """Reduce stored FP32 normalized weights times features over items.
-
-    Weights are nonnegative, bounded by one; their sum need not be one
-    (GC epsilon mass and fully masked rows).
-    """
-    return _weighted_product_reduction(weights.unsqueeze(-1), messages, -2)
+    """Reduce FP32 weights times FP32 feature messages over the item axis."""
+    with fp32(messages):
+        return _weighted_product_reduction(weights.unsqueeze(-1), messages, -2)
 
 
 def _weighted_sum_weight_vjp(upstream: torch.Tensor, messages: torch.Tensor):
-    """Channel contraction for the weight VJP, with arbitrary FP32 factors.
-
-    The upstream is [...,1,C] and messages are [...,K,C]. Even for a
-    valid zero weight the derivative is the same stored-product dot.
-    """
-    return _weighted_product_reduction(upstream, messages, -1)
-
-
-def _weighted_sum_direction(weights, messages, dweights, dmessages):
-    """Bilinear JVP, with one selected contraction across both directions.
-
-    In the two-direction case summing independently rounded contractions
-    can lose a real residual (or form Inf-Inf). Keep their live combined
-    expression, but recover selected values from both stored factor pairs
-    before the final FP32 rounding. Single-direction/static-weight
-    interpolation uses the existing shared product-reduction path.
-    """
-    if dweights is None:
-        if dmessages is None:
-            return torch.zeros_like(_weighted_sum_forward(weights, messages))
-        return _weighted_sum_forward(weights, dmessages)
-    if dmessages is None:
-        return _weighted_sum_forward(dweights, messages)
-
-    dw = dweights.unsqueeze(-1)
-    w = weights.unsqueeze(-1)
-    left, right = dw * messages, w * dmessages
-    ordinary = (left + right).sum(dim=-2)
-    if left.shape[-2] == 0:
-        return ordinary
-
-    # Select using the two original products, not their rounded sum.
-    # In particular, both tiny products or two individually overflowing
-    # contractions may still have a representable combined derivative.
-    info = torch.finfo(torch.float32)
-    with torch.no_grad():
-        lm, rm = left.detach().abs(), right.detach().abs()
-        peak = torch.maximum(lm.amax(-2), rm.amax(-2))
-        mass = lm.sum(-2) + rm.sum(-2)
-        active = ((_stored_fp32_nonzero(dw) & _stored_fp32_nonzero(messages))
-                  | (_stored_fp32_nonzero(w) & _stored_fp32_nonzero(dmessages))).any(-2)
-        tiny = peak < info.tiny
-        total = ordinary.detach()
-        candidates = ((tiny & active)
-                      | (~tiny & (~torch.isfinite(mass) | ~torch.isfinite(total)
-                                 | ((mass > 0) &
-                                    (total.abs() <= mass * (32 * info.eps))))))
-    del left, right, lm, rm, peak, mass, active, tiny, total
-    return _repair_selected_product_sum(
-        ordinary, candidates, dw.movedim(-2, -1), messages.movedim(-2, -1),
-        w.movedim(-2, -1), dmessages.movedim(-2, -1))
-
-
-class _FP32WeightedSum(torch.autograd.Function):
-    """Analytic VJP and JVP of sum_k p_k*m_k, independent of working units."""
-
-    @staticmethod
-    def forward(ctx, weights, messages):
-        # Static interpolation weights do not require a weight VJP. In
-        # that case retain only the weights, not the gathered feature bank.
-        ctx.save_for_backward(weights if ctx.needs_input_grad[1] else None,
-                              messages if ctx.needs_input_grad[0] else None)
-        # Forward-mode directions have independent requirements from
-        # requires_grad; keep both primals for the local JVP only. Do not
-        # materialize absent tangents: interpolation has static weights.
-        ctx.set_materialize_grads(False)
-        ctx.save_for_forward(weights, messages)
-        return _weighted_sum_forward(weights, messages)
-
-    @staticmethod
-    def backward(ctx, grad_output):
-        if grad_output is None:
-            return None, None
-        weights, messages = ctx.saved_tensors
-        with fp32(grad_output):
-            g = grad_output.unsqueeze(-2)
-            # The forward's work units are not part of the Jacobian.
-            # Use the true bilinear VJP, including the derivative with
-            # respect to an effective zero weight. The channel dot has
-            # its own tiny, wide and finite near-cancellation protection;
-            # the message VJP has no reduction to recover.
-            dw = (_weighted_sum_weight_vjp(g, messages)
-                  if ctx.needs_input_grad[0] else None)
-            dm = g * weights.unsqueeze(-1) if ctx.needs_input_grad[1] else None
-        return dw, dm
-
-    @staticmethod
-    def jvp(ctx, dweights, dmessages):
-        weights, messages = ctx.saved_tensors
-        with fp32(messages):
-            return _weighted_sum_direction(weights, messages, dweights, dmessages)
+    """Native FP32 channel contraction used by the complementary-gate VJP."""
+    with fp32(messages):
+        return _weighted_product_reduction(upstream, messages, -1)
 
 
 def fp32_weighted_sum(weights: torch.Tensor, messages: torch.Tensor):
-    """Weighted FP32 feature sum, inputs [...,K] and [...,K,C].
+    """FP32 weighted feature sum for weights [..., K] and messages [..., K, C].
 
-    Callers supply the actual normalized weights and finite zero placeholders
-    for rejected items. A valid zero weight still has its bilinear derivative;
-    masking and interpolation's zero-distance selection remain caller policy.
+    Masking and interpolation's zero-distance selection belong to callers;
+    zero weights retain the ordinary bilinear derivative.
     """
     with fp32(messages):
-        if (torch.is_grad_enabled() and (weights.requires_grad or messages.requires_grad)
-                or torch.autograd.forward_ad.unpack_dual(weights).tangent is not None
-                or torch.autograd.forward_ad.unpack_dual(messages).tangent is not None):
-            return _FP32WeightedSum.apply(weights, messages)
         return _weighted_sum_forward(weights, messages)
-
 
 
 def _gate_slope_product_digits(bank, logits, power):

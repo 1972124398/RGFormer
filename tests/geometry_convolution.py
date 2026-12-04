@@ -6370,100 +6370,6 @@ class TestComponents(unittest.TestCase):
                             ("weight", "bias") if bias else ("weight",) if affine else ())
 
 
-    def test_weighted_all_tiny_contractions_single_rounding(self):
-        """Tiny stored products are rounded only after their exact sum."""
-        from torch.utils.checkpoint import checkpoint
-        from rgformer.components import _weighted_product_reduction
-
-        def bits(a, b):
-            return _product_reference_bits(sum(
-                Fraction.from_float(float(x.detach())) * Fraction.from_float(float(y.detach()))
-                for x, y in zip(a, b)))
-
-        m = 2.**-149
-        A = 2.**-124
-        # A singleton product strictly above half a minimum subnormal:
-        # the old 2**24 working product rounded to the exact midpoint.
-        a = torch.tensor(2.**-75 * (1 + 2.**-23))
-        b = torch.tensor(2.**-75 * (1 - 2.**-24))
-        self.assertEqual(bits([a], [b]), 1)
-        for sign in (1., -1.):
-            w = a.reshape(1).clone().requires_grad_()
-            bank = (sign*b).reshape(1, 1).clone().requires_grad_()
-            y = _weighted_message_sum(w, bank)
-            self.assertEqual(y.view(torch.int32).item(), bits(w, bank[:, 0]))
-            g = a.reshape(1).clone().requires_grad_()
-            zero = torch.zeros_like(w, requires_grad=True)
-            dw, dm = torch.autograd.grad(_weighted_message_sum(zero, bank),
-                                        (zero, bank), g, create_graph=True)
-            self.assertEqual(dw.view(torch.int32).item(), bits(g, bank[:, 0]))
-            self.assertEqual(dm.item(), 0.)
-            dg, db = torch.autograd.grad(dw.sum(), (g, bank))
-            torch.testing.assert_close(dg, bank[:, 0], atol=0., rtol=0.)
-            torch.testing.assert_close(db, g.reshape_as(bank), atol=0., rtol=0.)
-
-        # Ordinary, structural-zero, exact cancellation, subnormal midpoint
-        # on both sides, and a sum that returns to the normal range.
-        rows = torch.tensor([
-            [0., A, 5*m, -A, 0., 0., 0., 0.],
-            [0., -A, -5*m, A, 0., 0., 0., 0.],
-            [0., A, 4*m, -A, 0., 0., 0., 0.],
-            [0., -A, -4*m, A, 0., 0., 0., 0.],
-            [0., A, 3*m, -A, 0., 0., 0., 0.],
-            [0., A, 0., -A, 0., 0., 0., 0.],
-            [A]*8,
-            [0.]*8,
-            [1., 2., 3., 4., 5., 6., 7., 8.],
-        ])
-        w = torch.full((8,), .125)
-        ref = torch.tensor([bits(w, row) for row in rows], dtype=torch.int32)
-        self.assertEqual(ref[:6].tolist(), [1, -2147483647, 0, -2147483648, 0, 0])
-        for budget in (3, 65536):
-            with self.subTest(budget=budget), patch(
-                    "rgformer.components._WEIGHTED_REPAIR_ITEMS", budget):
-                # Shared weights, transposed feature layout and non-reentrant
-                # recomputation; the integer work must stream an oversized axis.
-                wb = w[None, None].expand(2, 1, -1)
-                bank = rows[None, None].expand(2, 2, -1, -1).transpose(-1, -2)
-                bank = bank.clone().requires_grad_()
-                y = checkpoint(_weighted_message_sum, wb, bank, use_reentrant=False)
-                self.assertTrue(torch.equal(y.view(torch.int32), ref.expand_as(y)))
-                with torch.no_grad(), torch.autocast("cpu", dtype=torch.bfloat16):
-                    inferred = _weighted_message_sum(wb, bank)
-                self.assertTrue(torch.equal(inferred.view(torch.int32), ref.expand_as(y)))
-                dm, = torch.autograd.grad(y, bank, torch.ones_like(y))
-                torch.testing.assert_close(dm, wb.unsqueeze(-1).expand_as(bank),
-                                           atol=0., rtol=0.)
-
-                # The same stored products are the real weight VJP across
-                # channels, including valid zero-weight edges.
-                bank2 = rows[None].expand(2, -1, -1).clone().requires_grad_()
-                w2 = torch.zeros(bank2.shape[:-1], requires_grad=True)
-                g = w.expand(2, -1).clone().requires_grad_()
-                dw, = torch.autograd.grad(_weighted_message_sum(w2, bank2),
-                                          w2, g, create_graph=True)
-                self.assertTrue(torch.equal(dw.view(torch.int32), ref.expand_as(dw)))
-                dg, db = torch.autograd.grad(dw[0, 0], (g, bank2))
-                torch.testing.assert_close(dg[0], rows[0], rtol=0., atol=0.)
-                torch.testing.assert_close(db[0, 0], w, rtol=0., atol=0.)
-                self.assertEqual(db[1].count_nonzero().item(), 0)
-
-        # A true nonfinite factor is not an inactive edge; only the caller
-        # may mask it. Empty axes retain native empty sum semantics.
-        bad = torch.tensor([[float("inf"), 0.], [1., m]])
-        out = _weighted_message_sum(torch.tensor([0., .75]), bad)
-        self.assertTrue(torch.isnan(out[0]))
-        self.assertEqual(out[1].view(torch.int32).item(), 1)
-        self.assertTrue(torch.equal(_weighted_message_sum(
-            torch.empty(0), torch.empty(0, 2)), torch.zeros(2)))
-        # Local analytic forward AD passes through the value correction.
-        with torch.autograd.forward_ad.dual_level():
-            dual = torch.autograd.forward_ad.make_dual(
-                a.reshape(1, 1), torch.ones(1, 1))
-            y = _weighted_product_reduction(dual, b.reshape(1, 1), -1)
-            primal, tangent = torch.autograd.forward_ad.unpack_dual(y)
-        self.assertEqual(primal.view(torch.int32).item(), 1)
-        self.assertEqual(tangent.item(), b.item())
 
     def test_cgc_all_tiny_contraction_reaches_real_output(self):
         """A real shared-group CGC must not erase a signed aggregate tail."""
@@ -6503,427 +6409,12 @@ class TestComponents(unittest.TestCase):
                 self.assertTrue(all(p.grad is None or torch.isfinite(p.grad).all()
                                     for p in net.parameters()))
 
-    def test_weighted_message_sum_wide_channel_weight_vjp(self):
-        maximum = torch.finfo(torch.float32).max
-        # Actual stored FP32 values. In row 0 two individual products
-        # overflow, in row 1 all products are finite but a partial sum
-        # can overflow. The final signed dots are representable.
-        g = torch.tensor([[[2.**120]*4], [[-2.**120]*4],
-                          [[maximum, maximum, 0., 0.]]])
-        m = torch.tensor([
-            [[[2.**10, -2.**10, 2.**-4, 0.],
-              [128., 128., -128., -64.],
-              [2.**10, 2.**10, 0., 0.],
-              [1., 2., 3., 4.],
-              [2.**10, -2.**10, 0., 0.]]],
-            [[[2.**10, -2.**10, 2.**-4, 0.],
-              [128., 128., -128., -64.],
-              [2.**10, 2.**10, 0., 0.],
-              [1., 2., 3., 4.],
-              [2.**10, -2.**10, 0., 0.]]],
-            [[[maximum, -maximum, 0., 0.],
-              [1., -1., maximum, 0.],
-              [0., 0., 0., 0.],
-              [.25, -.125, 0., 0.],
-              [float("inf"), 0., 0., 0.]]],
-        ])
-        w = torch.zeros(m.shape[:-1])
-        # fsum of exact FP64 products of the stored FP32 operands:
-        # independent of either FP32 reduction and its work exponents.
-        expected = torch.tensor([
-            [math.fsum(float(a)*float(b) for a, b in zip(g[i, 0], row))
-             for row in m[i, 0]] for i in range(3)], dtype=torch.float32)[:, None]
-        raw = (g.unsqueeze(-2)*m).sum(dim=-1)
-        self.assertTrue(torch.isnan(raw[0, 0, 0]))
-        self.assertTrue(torch.isfinite(expected[0, 0, 0]))
-        for bf16 in (False, True):
-            with self.subTest(bf16=bf16):
-                weights = w.clone().requires_grad_()
-                messages = m.clone().requires_grad_()
-                with torch.autocast("cpu", dtype=torch.bfloat16, enabled=bf16):
-                    y = _weighted_message_sum(weights, messages)
-                dw, dm = torch.autograd.grad(y, (weights, messages), g)
-                torch.testing.assert_close(dw, expected, atol=0., rtol=2e-6)
-                # No change to ordinary rows, effective zero weights,
-                # or the independent message derivative.
-                torch.testing.assert_close(dw[:2, :, 3], raw[:2, :, 3],
-                                           atol=0., rtol=0.)
-                torch.testing.assert_close(dm, torch.zeros_like(dm), atol=0., rtol=0.)
-                self.assertTrue(torch.isinf(dw[0, 0, 2]))
-                self.assertTrue(torch.isinf(dw[2, 0, 4]))
-                self.assertEqual(dw[2, 0, 0].item(), 0.)
 
-    def test_weighted_message_sum_tiny_channel_weight_vjp(self):
-        unit = 2.**-149
-        width = 128
-        # Multiple item rows share the same upstream: ordinary, tiny,
-        # mixed sign, zero weight, and a finite maximum upstream paired
-        # with zero message. Scale the *products*, not all upstreams
-        # indiscriminately (which would overflow the maximum).
-        g = torch.full((2, 2, 1, width), 2.**-80)
-        g[1] = -g[1]
-        g[..., -3] = unit
-        g[..., -2] = torch.finfo(torch.float32).max
-        g[..., -1] = 0.
-        m = torch.zeros(2, 2, 1, 5, width)
-        m[..., 0, :125] = 2.**-70
-        m[..., 1, :125] = -2.**-70
-        m[..., 1, :32] = 2.**-70
-        m[..., 2, :125] = 2.**70  # ordinary product, original order
-        m[..., 3, -3] = .75
-        m[..., 3, :125] = 2.**-71
-        m[..., 4, -1] = torch.finfo(torch.float32).max
-        # Keep effective zero weights differentiable. All operands
-        # used here are actually stored FP32 values, even in autocast.
-        w = torch.full(m.shape[:-1], .25)
-        w[..., 0] = 0.
-        w[..., 4] = 0.
-        old = (g.unsqueeze(-2)*m).sum(-1)
-        ref = (g.double().unsqueeze(-2)*m.double()).sum(-1).float()
-        self.assertEqual(old[..., :2].count_nonzero().item(), 0)
-        self.assertGreater(ref[..., :2].abs().min().item(), 0.)
-        for bf16 in (False, True):
-            with self.subTest(bf16=bf16):
-                weights = w.clone().requires_grad_()
-                messages = m.clone().requires_grad_()
-                with torch.autocast("cpu", dtype=torch.bfloat16, enabled=bf16):
-                    y = _weighted_message_sum(weights, messages)
-                dw, dm = torch.autograd.grad(y, (weights, messages), g)
-                torch.testing.assert_close(dw, ref, atol=unit, rtol=0.)
-                torch.testing.assert_close(dw[..., 2], old[..., 2], atol=0., rtol=0.)
-                torch.testing.assert_close(dm, g.unsqueeze(-2)*w.unsqueeze(-1),
-                                           atol=0., rtol=0.)
-                self.assertEqual(dw.dtype, torch.float32)
-                self.assertTrue(torch.isfinite(dw).all())
-        # Real nonfinite operands are not treated as padding or repaired
-        # by the alternate arithmetic. Ordinary higher derivatives stay
-        # bilinear even when both g and messages require gradients.
-        bad_m = torch.tensor([[[float("inf"), 1.], [1., 2.]]])
-        bad_w = torch.tensor([[0., .5]], requires_grad=True)
-        bad_g = torch.tensor([[0., 1.]])
-        bad_dw, = torch.autograd.grad(_weighted_message_sum(bad_w, bad_m),
-                                      bad_w, bad_g)
-        self.assertTrue(torch.isnan(bad_dw[0, 0]))
-        self.assertEqual(bad_dw[0, 1].item(), 2.)
-        m2 = torch.tensor([[[1., -2.], [3., 4.]]], requires_grad=True)
-        w2 = torch.tensor([[.25, .75]], requires_grad=True)
-        g2 = torch.tensor([[.5, -1.]], requires_grad=True)
-        dw2, = torch.autograd.grad(_weighted_message_sum(w2, m2), w2, g2,
-                                   create_graph=True)
-        dg2, dm2 = torch.autograd.grad(dw2.sum(), (g2, m2))
-        torch.testing.assert_close(dg2, m2.sum(-2), atol=0., rtol=0.)
-        torch.testing.assert_close(dm2, g2.unsqueeze(-2).expand_as(m2),
-                                   atol=0., rtol=0.)
 
-    def test_weighted_message_sum_cancelling_channel_weight_vjp(self):
-        """Weight gradients need the stored products' tails, not rounded products."""
-        from torch.utils.checkpoint import checkpoint
-        generator = torch.Generator().manual_seed(8501)
-        g = torch.rand(4096, 2, generator=generator) + .25
-        a = torch.rand(4096, generator=generator) + .25
-        b = g[:, 0] * a / g[:, 1]
-        m = torch.stack((a, -b), -1)[:, None, :]
-        # Two stored FP32 factors have exact FP64 products; two terms
-        # with opposite signs can be added exactly in the reference.
-        ref = (g.double()[:, None, :] * m.double()).sum(-1).float()
-        raw = (g[:, None, :] * m).sum(-1)
-        self.assertGreater(((raw == 0) & (ref != 0)).sum().item(), 1000)
 
-        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
-            for bf16 in (False, True):
-                with self.subTest(device=device, bf16=bf16):
-                    gg = g.to(device)
-                    mm = m.to(device)
-                    p = torch.zeros(mm.shape[:-1], device=device, requires_grad=True)
-                    with patch("rgformer.components._WEIGHTED_REPAIR_ITEMS", 91):
-                        with torch.autocast(device, dtype=torch.bfloat16, enabled=bf16):
-                            y = _weighted_message_sum(p, mm)
-                        dw, = torch.autograd.grad(y, p, gg)
-                    torch.testing.assert_close(dw, ref.to(device), atol=0., rtol=0.)
 
-                    # Odd-width dot, signed residuals, zero weight, exact
-                    # cancellation, ordinary row and a wide-spread fallback.
-                    # Transposed storage and a singleton shared upstream
-                    # match grouped production aggregation.
-                    stored = torch.tensor([[1., 2.**-25, -1., 0., 0.],
-                                           [-1., -2.**-25, 1., 0., 0.],
-                                           [1., 0., -1., 0., 0.],
-                                           [1., 2., 3., 4., 5.],
-                                           [1., 2.**-100, -1., 0., 0.]],
-                                          device=device)
-                    bank = stored.t().contiguous().t()[None, None].requires_grad_()
-                    weights = torch.tensor([[[0., .25, .25, .25, .25]]],
-                                           device=device, requires_grad=True)
-                    upstream = torch.ones(1, 1, 5, device=device, requires_grad=True)
-                    with patch("rgformer.components._WEIGHTED_REPAIR_ITEMS", 7):
-                        with torch.autocast(device, dtype=torch.bfloat16, enabled=bf16):
-                            y = checkpoint(_weighted_message_sum, weights, bank,
-                                           use_reentrant=False)
-                        dw, dm = torch.autograd.grad(y, (weights, bank), upstream,
-                                                     create_graph=True)
-                    expected = torch.tensor([[[2.**-25, -2.**-25, 0., 15., 0.]]],
-                                            device=device)
-                    # The last row exceeds the old two-word exponent span.
-                    # Its selected stored-product dot is now rounded once.
-                    expected[..., -1] = 2.**-100
-                    torch.testing.assert_close(dw, expected, atol=0., rtol=0.)
-                    torch.testing.assert_close(dm, weights[..., None] * upstream[..., None, :],
-                                               atol=0., rtol=0.)
-                    # Differentiate a selected repaired dot, not the
-                    # frexp/TwoProduct implementation or a detached value.
-                    h = torch.tensor([[[2., -3., 0., 1., 0.]]], device=device)
-                    dg, db = torch.autograd.grad(dw, (upstream, bank), h)
-                    torch.testing.assert_close(dg, (h[..., None] * bank).sum(-2),
-                                               atol=0., rtol=0.)
-                    torch.testing.assert_close(db, h[..., None] * upstream[..., None, :],
-                                               atol=0., rtol=0.)
 
-                    bad = torch.tensor([[[float("inf"), 1., 0.],
-                                         [1., 2., 3.]]], device=device)
-                    p_bad = torch.zeros(1, 2, device=device, requires_grad=True)
-                    bad_g = torch.tensor([[0., 1., 1.]], device=device)
-                    bad_dw, = torch.autograd.grad(_weighted_message_sum(p_bad, bad),
-                                                   p_bad, bad_g)
-                    self.assertTrue(torch.isnan(bad_dw[0, 0]))
-                    self.assertEqual(bad_dw[0, 1].item(), 5.)
 
-    def test_selected_weighted_reduction_wide_span_streamed_exact(self):
-        """Stored-product sums survive wide cancellation, ties and true overflow."""
-        from torch.utils.checkpoint import checkpoint
-        from rgformer.components import _repair_selected_product_sum
-
-        def bits(a, b):
-            return _product_reference_bits(sum(
-                Fraction.from_float(float(x)) * Fraction.from_float(float(y))
-                for x, y in zip(a, b)))
-
-        # The largest finite products cancel with a tiny residue well
-        # outside the old common-unit span; sticky bits decide a midpoint.
-        f = torch.finfo(torch.float32).max
-        rows = torch.tensor([
-            [2.**120, 2.**-100, -2.**120, 0., 0., 0., 0., 0., 0.],
-            [-2.**120, -2.**-100, 2.**120, 0., 0., 0., 0., 0., 0.],
-            [2.**100, 1., 2.**-24, 2.**-100, -2.**100, 0., 0., 0., 0.],
-            [-2.**100, -1., -2.**-24, -2.**-100, 2.**100, 0., 0., 0., 0.],
-            [f, -f, 2.**-146, 0., 0., 0., 0., 0., 0.],
-            [1., 2., 3., 4., 5., 6., 7., 8., 0.],
-        ])
-        weights = torch.tensor([.125]*8+[0.])
-        expected = torch.tensor([bits(weights, row) for row in rows],
-                                dtype=torch.int32)
-        # Transposed/grouped broadcast, odd width, both carry signs,
-        # and a work budget smaller than a single legal reduction axis.
-        for bf16 in (False, True):
-            for budget in (3, 17, 65536):
-                with self.subTest(bf16=bf16,budget=budget):
-                    bank = rows[None,None].expand(2,2,-1,-1).transpose(-2,-1)
-                    bank = bank.clone().requires_grad_()
-                    w = weights[None,None].expand(2,1,-1).clone().requires_grad_()
-                    with patch("rgformer.components._WEIGHTED_REPAIR_ITEMS",budget):
-                        with torch.autocast("cpu",dtype=torch.bfloat16,enabled=bf16):
-                            out = checkpoint(_weighted_message_sum,w,bank,
-                                             use_reentrant=False)
-                        self.assertTrue(torch.equal(out.view(torch.int32),
-                                                    expected.expand_as(out)))
-                        with torch.no_grad():
-                            self.assertTrue(torch.equal(_weighted_message_sum(w,bank),
-                                                        out))
-                        # Bilinear feature VJP and its broadcast reduction.
-                        g = torch.full_like(out,.25)
-                        dm, = torch.autograd.grad(out,bank,g)
-                        torch.testing.assert_close(dm,g.unsqueeze(-2)*w.unsqueeze(-1),
-                                                   atol=0.,rtol=0.)
-
-        upstream = torch.tensor([2.**120,2.**120,1.,1.,1.,1.,1.],
-                                requires_grad=True)
-        m = torch.tensor([[2.**120,-2.**120,2.**-100,0.,0.,0.,0.],
-                          [-2.**120,2.**120,-2.**-100,0.,0.,0.,0.],
-                          [2.**120,2.**120,0.,0.,0.,0.,0.],
-                          [-2.**120,-2.**120,0.,0.,0.,0.,0.],
-                          [0.,0.,1.,2.,3.,4.,5.],
-                          [0.,0.,float("inf"),0.,0.,0.,0.]],
-                         requires_grad=True)
-        w = torch.zeros(len(m),requires_grad=True)
-        with patch("rgformer.components._WEIGHTED_REPAIR_ITEMS",3):
-            dw, = torch.autograd.grad(_weighted_message_sum(w,m),w,upstream,
-                                      create_graph=True)
-        expected = torch.tensor([bits(upstream.detach(),row.detach()) for row in m[:5]],
-                                dtype=torch.int32)
-        self.assertTrue(torch.equal(dw[:5].view(torch.int32),expected))
-        self.assertTrue(torch.isposinf(dw[5]))
-        # Use a finite bank for the bilinear higher-order derivative.
-        # Genuine nonfinite rows retain native nonfinite propagation.
-        finite_bank = m[:5].detach().clone().requires_grad_()
-        wf = torch.zeros(len(finite_bank),requires_grad=True)
-        with patch("rgformer.components._WEIGHTED_REPAIR_ITEMS",3):
-            dwf, = torch.autograd.grad(_weighted_message_sum(wf,finite_bank),wf,
-                                       upstream,create_graph=True)
-        dg, db = torch.autograd.grad(dwf[0],(upstream,finite_bank))
-        torch.testing.assert_close(dg,finite_bank[0],rtol=0.,atol=0.)
-        torch.testing.assert_close(db[0],upstream,rtol=0.,atol=0.)
-        self.assertEqual(db[1:].count_nonzero().item(),0)
-
-        # Local correction's JVP follows its native differentiable dot.
-        a = torch.tensor([[1.,2.**-100,-1.]])
-        b = torch.ones_like(a)
-        with torch.autograd.forward_ad.dual_level():
-            dual = torch.autograd.forward_ad.make_dual(a,torch.ones_like(a))
-            out = _repair_selected_product_sum((dual*b).sum(-1),
-                                               torch.tensor([True]),dual,b)
-            primal, tangent = torch.autograd.forward_ad.unpack_dual(out)
-        self.assertEqual(primal.item(),2.**-100)
-        self.assertEqual(tangent.item(),3.)
-
-    def test_cgc_wide_span_residual_reaches_real_output_and_dynamic_weight(self):
-        """The same exact signed contraction is needed in the softmax VJP."""
-        from torch.utils.checkpoint import checkpoint
-        cfg = gc_config(bottleneck_dim=2,kernel_hidden_dims=[],
-                        position_hidden_dims=[],weight_hidden_dims=[],
-                        scale_gate_hidden_dims=[],activation="identity",dropout=0.)
-        for bf16 in (False,True):
-            for sign in (1.,-1.):
-                for chunk,replay in ((1,False),(3,True)):
-                    with self.subTest(bf16=bf16,sign=sign,chunk=chunk,replay=replay):
-                        net = ContinuousGeometryConvolution(2,1,[1.],cfg,[]).eval()
-                        with torch.no_grad():
-                            for p in net.parameters():
-                                p.zero_()
-                            net.source.weight.copy_(torch.eye(2))
-                            net.scales[0].kernel.last.bias[0] = 20.
-                            net.out.weight[0,2] = 1.
-                        x = torch.zeros(1,2,8,2)
-                        x[0,:,:4,0] = sign*torch.tensor([0.,1.,2.**-100,-1.])
-                        x[0,:,4,1] = 1.
-                        x.requires_grad_()
-                        u = torch.zeros(1,8,3,requires_grad=True)
-                        def compute(f,r):
-                            return net(f,ContinuousGeometry(r),message_chunk=chunk)
-                        with torch.autocast("cpu",dtype=torch.bfloat16,enabled=bf16):
-                            out = (checkpoint(compute,x,u,use_reentrant=False)
-                                   if replay else compute(x,u))
-                        out[0,:,0,0].float().sum().backward()
-                        self.assertEqual(out[0,0,0,0].item(),sign*2.**-103)
-                        self.assertEqual(
-                            net.scales[0].weight.mlp.first.weight.grad[0,3].item(),
-                            -sign*2.**-105)
-                        self.assertTrue(torch.isfinite(x.grad).all())
-                        self.assertTrue(torch.isfinite(u.grad).all())
-                        self.assertTrue(all(p.grad is None or torch.isfinite(p.grad).all()
-                                            for p in net.parameters()))
-
-    def test_weighted_message_sum_cancelling_product_and_reduction_tails(self):
-        # Exact independent double products of the stored FP32 operands.
-        # The two-term case loses product tails, the odd three-term case
-        # loses a genuine small addend even though each product is exact.
-        generator = torch.Generator().manual_seed(8401)
-        p = torch.rand(4096, 2, generator=generator)
-        p = p / p.sum(-1, keepdim=True)
-        a = torch.rand(4096, generator=generator) + .25
-        b = p[:, 0] * a / p[:, 1]
-        m = torch.stack((a, -b), dim=-1)[..., None]
-        expected = (p.double()[..., None] * m.double()).sum(-2).float()
-        old = (p[..., None] * m).sum(-2)
-        self.assertGreater(((old == 0) & (expected != 0)).sum().item(), 1000)
-
-        from torch.utils.checkpoint import checkpoint
-        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
-            for bf16 in (False, True):
-                with self.subTest(device=device, bf16=bf16):
-                    pw, mw = p.to(device), m.to(device)
-                    with patch("rgformer.components._WEIGHTED_REPAIR_ITEMS", 97):
-                        with torch.autocast(device, dtype=torch.bfloat16, enabled=bf16):
-                            actual = _weighted_message_sum(pw, mw)
-                    torch.testing.assert_close(actual, expected.to(device), atol=0., rtol=0.)
-
-                    # Noncontiguous channel bank (EMA's transposed layout),
-                    # odd item count, exact cancellation, ordinary noncandidate,
-                    # zero-weight lane and nonfinite input (not padding).
-                    weights = torch.tensor([[.5, .25, .25, 0., 0.]],
-                                           device=device).requires_grad_()
-                    bank = torch.tensor([[1., 2.**-25, -2., 7., 0.],
-                                         [-1., -2.**-25, 2., 0., 0.],
-                                         [1., 0., -2., 0., 0.],
-                                         [1., 2., 3., 5., 0.]],
-                                        device=device)[None].transpose(-1,-2).requires_grad_()
-                    ref = (weights.detach().double()[..., None] *
-                           bank.detach().double()).sum(-2).float()
-                    self.assertEqual(ref[0,0].item(), 2.**-27)
-                    with torch.autocast(device, dtype=torch.bfloat16, enabled=bf16):
-                        out = checkpoint(_weighted_message_sum, weights, bank,
-                                         use_reentrant=False)
-                    torch.testing.assert_close(out, ref, atol=0., rtol=0.)
-                    with torch.no_grad():
-                        torch.testing.assert_close(_weighted_message_sum(weights, bank),
-                                                   out, atol=0., rtol=0.)
-                    g = torch.tensor([[.5, -.25, .125, 2.]], device=device)
-                    dw, dm = torch.autograd.grad(out, (weights, bank), g, create_graph=True)
-                    torch.testing.assert_close(dw, (g[:, None] * bank).sum(-1),
-                                               atol=0., rtol=0.)
-                    torch.testing.assert_close(dm, weights[..., None] * g[:, None],
-                                               atol=0., rtol=0.)
-                    d2, = torch.autograd.grad(dm.sum(), weights)
-                    torch.testing.assert_close(d2, g.sum(-1, keepdim=True).expand_as(weights),
-                                               atol=0., rtol=0.)
-                    # Real nonfinite products keep their native result.
-                    # Finite wide-spread cancellation now retains the tail.
-                    bad = torch.tensor([[float("inf")], [1.]], device=device)
-                    self.assertTrue(torch.isnan(_weighted_message_sum(
-                        torch.tensor([0., 1.], device=device), bad)).all())
-                    wide_p = torch.full((3,), .25, device=device)
-                    wide_m = torch.tensor([[1.], [2.**-100], [-1.]], device=device)
-                    torch.testing.assert_close(_weighted_message_sum(wide_p, wide_m),
-                                               torch.tensor([2.**-102], device=device),
-                                               atol=0., rtol=0.)
-
-    def test_weighted_message_sum_tiny_products_and_bilinear_vjp(self):
-        unit = 2.**-149
-        k = 128
-        # Separate ordinary, tiny positive/negative, mixed-sign and zero
-        # channels in the same grouped/chunked layout. Every tiny product
-        # is below half a subnormal, but several sums are representable.
-        w = torch.full((2, 2, 1, k), 1./k)
-        w[1, :, :, 0] = 0.
-        m = torch.empty(2, 2, 1, k, 5)
-        m[..., 0] = 1.25
-        m[..., 1] = 16*unit
-        m[..., 2] = -24*unit
-        m[..., 3] = 12*unit
-        m[..., :32, 3] = -8*unit
-        m[..., 4] = 0.
-        m[1, :, :, 0, 1] = 1.e30  # effective zero weight, finite message
-        w.requires_grad_()
-        m.requires_grad_()
-        old = (w[..., None]*m).sum(-2)
-        self.assertEqual(old[..., 1:4].count_nonzero().item(), 0)
-        ref = (w.double()[..., None]*m.double()).sum(-2).float()
-        y = _weighted_message_sum(w, m)
-        torch.testing.assert_close(y, ref, rtol=0., atol=0.)
-        with torch.no_grad():
-            torch.testing.assert_close(_weighted_message_sum(w, m), y, rtol=0., atol=0.)
-        torch.testing.assert_close(y[..., 0], old[..., 0], rtol=0., atol=0.)
-        # A large upstream on a tiny message and a small upstream on a
-        # zero-weight edge use the true bilinear VJP, not scaled inputs.
-        g = torch.tensor([.5, 2.**100, -2.**100, 2.**90, 2.**-100])
-        g = g.expand_as(y).clone().requires_grad_()
-        # Avoid a genuinely overflowing channel in the derivative while
-        # keeping the effective-zero-edge forward case above.
-        small_m = m.detach().clone()
-        small_m[1, :, :, 0, 1] = 2.**-40
-        small_m.requires_grad_()
-        out = _weighted_message_sum(w, small_m)
-        dw, dm = torch.autograd.grad(out, (w, small_m), g, create_graph=True)
-        torch.testing.assert_close(dw, (g[..., None, :]*small_m).sum(-1),
-                                   rtol=0., atol=0.)
-        torch.testing.assert_close(dm, g[..., None, :]*w[..., None], rtol=0., atol=0.)
-        h, = torch.autograd.grad(dm.sum(), w)
-        torch.testing.assert_close(h, g.sum(-1)[..., None].expand_as(w), rtol=0., atol=0.)
-        # Real nonfinite products propagate, rather than being mistaken
-        # for padding. GC masks rejected edges before invoking the helper.
-        bad = torch.tensor([[[float("inf"), 16*unit], [1., 16*unit]]])
-        bad_w = torch.tensor([[0., .5]])
-        z = _weighted_message_sum(bad_w, bad)
-        self.assertTrue(torch.isnan(z[0, 0]))
-        self.assertEqual(z[0, 1].item(), 8*unit)
 
 
     def test_gc_selected_quotient_exact_wide_span_and_rounding(self):
@@ -7954,176 +7445,61 @@ class TestComponents(unittest.TestCase):
                             torch.testing.assert_close(fn(x), y, rtol=0, atol=0)
 
 
-    def test_fp32_weighted_sum_bilinear_forward_ad(self):
-        """Joint range recovery must precede rounding either direction."""
+    def test_fp32_weighted_sum_native_forward_backward_and_forward_ad(self):
+        """Weighted messages follow the ordinary FP32 bilinear formula."""
         from torch.autograd import forward_ad
         from rgformer.components import fp32_weighted_sum
 
         devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
         for device in devices:
-            # In each case the primal weights are genuine normalized weights.
-            # The first two signed products overflow; the feature tangent
-            # nevertheless contributes a finite unit. The second channel
-            # exposes a normal-scale cancellation with a small signed tail.
-            w = torch.tensor([.5,.5],device=device)
-            m = torch.tensor([[2.**100,2.**60],[2.**100,2.**60]],device=device)
-            dw = torch.tensor([2.**40,-2.**40],device=device)
-            dm = torch.tensor([[1.,-2.],[1.,-4.]],device=device)
-            for req in (False,True):
-                for grad_enabled in (False,True):
-                    with self.subTest(device=device,req=req,grad_enabled=grad_enabled):
-                        weight = w.detach().requires_grad_(req)
-                        message = m.detach().requires_grad_(req)
-                        with torch.set_grad_enabled(grad_enabled),forward_ad.dual_level():
-                            p,j = forward_ad.unpack_dual(fp32_weighted_sum(
-                                forward_ad.make_dual(weight,dw),
-                                forward_ad.make_dual(message,dm)))
-                        torch.testing.assert_close(p,m[0],rtol=0.,atol=0.)
-                        torch.testing.assert_close(j,torch.tensor([1.,-3.],device=device),
-                                                   rtol=0.,atol=0.)
-            # Both direction banks can be noncontiguous; zero effective
-            # weight still differentiates with respect to that weight.
-            w = torch.tensor([[1.,0.],[.5,.5]],device=device).T
-            m = torch.arange(12.,device=device).reshape(2,3,2).transpose(1,2)
-            dw = torch.tensor([[0.,1.],[-.5,.5]],device=device).T
-            dm = -torch.ones_like(m)
-            for use_dw,use_dm in [(True,False),(False,True),(True,True)]:
-                with forward_ad.dual_level():
-                    wd = forward_ad.make_dual(w,dw) if use_dw else w
-                    md = forward_ad.make_dual(m,dm) if use_dm else m
-                    _,j = forward_ad.unpack_dual(fp32_weighted_sum(wd,md))
-                ref = torch.zeros_like(j)
-                if use_dw:
-                    ref += (dw[...,None].double()*m.double()).sum(-2).float()
-                if use_dm:
-                    ref += (w[...,None].double()*dm.double()).sum(-2).float()
-                torch.testing.assert_close(j,ref,rtol=0.,atol=0.)
-            # True nonfinite input factors must retain native propagation.
+            for dtype in (torch.float32, torch.bfloat16):
+                weights = torch.tensor([[.2, .3, .5], [1., 0., 0.]],
+                                       device=device, dtype=dtype, requires_grad=True)
+                messages = torch.arange(24, device=device, dtype=dtype).reshape(2, 3, 4)
+                messages.requires_grad_()
+                actual = fp32_weighted_sum(weights, messages)
+                expected = (weights.float().unsqueeze(-1) * messages.float()).sum(-2)
+                self.assertEqual(actual.dtype, torch.float32)
+                torch.testing.assert_close(actual, expected, rtol=0., atol=0.)
+                grad_w, grad_m = torch.autograd.grad(actual.sum(), (weights, messages))
+                torch.testing.assert_close(grad_w.float(), messages.float().sum(-1),
+                                           rtol=0., atol=0.)
+                torch.testing.assert_close(grad_m.float(),
+                    weights.float().unsqueeze(-1).expand_as(messages.float()),
+                    rtol=0., atol=0.)
+
+            # A shared item-weight vector broadcasts over batch dimensions.
+            shared = torch.tensor([.2, .3, .5], device=device, requires_grad=True)
+            bank = torch.arange(24., device=device).reshape(2, 3, 4).requires_grad_()
+            broadcast = fp32_weighted_sum(shared, bank)
+            broadcast_ref = (shared[None, :, None] * bank).sum(-2)
+            torch.testing.assert_close(broadcast, broadcast_ref, rtol=0., atol=0.)
+            shared_grad, = torch.autograd.grad(broadcast.sum(), (shared,))
+            torch.testing.assert_close(shared_grad, bank.detach().sum((0, 2)),
+                                       rtol=0., atol=0.)
+
+            # Non-contiguous inputs and an empty item axis retain the direct
+            # formula and its native JVP.
+            w = torch.tensor([[.25, .75], [.5, .5], [.8, .2]], device=device).T
+            m = torch.arange(36., device=device).reshape(3, 2, 6).transpose(0, 1)
+            dw, dm = torch.full_like(w, .1), torch.full_like(m, -.2)
             with forward_ad.dual_level():
-                _,j = forward_ad.unpack_dual(fp32_weighted_sum(
-                    forward_ad.make_dual(torch.ones(1,device=device),
-                                         torch.tensor([float("inf")],device=device)),
-                    forward_ad.make_dual(torch.ones(1,1,device=device),
-                                         torch.tensor([[-float("inf")]],device=device))))
-                self.assertTrue(torch.isnan(j).all())
-            w = torch.empty(2,0,device=device)
-            m = torch.empty(2,0,3,device=device)
-            with forward_ad.dual_level():
-                p,j = forward_ad.unpack_dual(fp32_weighted_sum(
-                    forward_ad.make_dual(w,w),forward_ad.make_dual(m,m)))
-            self.assertEqual(j.shape,(2,3))
-            self.assertTrue((j == 0).all())
-            self.assertTrue((p == 0).all())
+                wd = forward_ad.make_dual(w, dw)
+                md = forward_ad.make_dual(m, dm)
+                primal, tangent = forward_ad.unpack_dual(fp32_weighted_sum(wd, md))
+            expected_p = (w[..., None] * m).sum(-2)
+            expected_j = (dw[..., None] * m + w[..., None] * dm).sum(-2)
+            torch.testing.assert_close(primal, expected_p, rtol=0., atol=0.)
+            torch.testing.assert_close(tangent, expected_j, rtol=0., atol=0.)
 
-        # Each half-minsub product rounds to zero on its own; the combined
-        # signed stored-product contraction must round exactly once.
-        w = torch.tensor([.5])
-        m = torch.tensor([[.5,-.5]])
-        dw = torch.tensor([2.**-149])
-        dm = torch.tensor([[2.**-149,-2.**-149]])
-        with forward_ad.dual_level():
-            _,j = forward_ad.unpack_dual(fp32_weighted_sum(
-                forward_ad.make_dual(w,dw),forward_ad.make_dual(m,dm)))
-        self.assertEqual(j.view(torch.int32).tolist(),[1,-2147483647])
-
-        # Check a live mixed derivative of both directional terms, not
-        # just their numerical replacement.
-        w = torch.tensor([.25,.75],requires_grad=True)
-        m = torch.tensor([[1.,-2.],[3.,.5]],requires_grad=True)
-        dw = torch.tensor([.5,-.25],requires_grad=True)
-        dm = torch.tensor([[-.5,1.],[.25,-1.]],requires_grad=True)
-        v = torch.tensor([1.,-2.])
-        with forward_ad.dual_level():
-            _,j = forward_ad.unpack_dual(fp32_weighted_sum(
-                forward_ad.make_dual(w,dw),forward_ad.make_dual(m,dm)))
-        actual = torch.autograd.grad((j*v).sum(),(w,m,dw,dm))
-        wr,mr,dwr,dmr = [x.detach().double().requires_grad_() for x in (w,m,dw,dm)]
-        ref = ((dwr[:,None]*mr+wr[:,None]*dmr).sum(-2)*v.double()).sum()
-        expected = torch.autograd.grad(ref,(wr,mr,dwr,dmr))
-        for a,b in zip(actual,expected):
-            torch.testing.assert_close(a,b.float(),rtol=0.,atol=0.)
+            empty_w = torch.empty(2, 0, device=device)
+            empty_m = torch.empty(2, 0, 3, device=device)
+            empty = fp32_weighted_sum(empty_w, empty_m)
+            self.assertEqual(tuple(empty.shape), (2, 3))
+            self.assertTrue(torch.equal(empty, torch.zeros_like(empty)))
 
 
-    def test_cgc_softmax_all_tiny_retains_geometry_gradient(self):
-        """A true all-tiny competition reaches grouped CGC geometry."""
-        from torch.utils.checkpoint import checkpoint
-        cfg = gc_config(bottleneck_dim=1,kernel_hidden_dims=[],
-                        position_hidden_dims=[],weight_hidden_dims=[],
-                        scale_gate_hidden_dims=[],activation="identity",dropout=0.)
-        m, a = 2.**-149, 2.**-124
-        # All probabilities are 1/8, and the centered products are tiny.
-        # Key 1 has zero message but nonzero distance/learned bias
-        # derivative. The dot's exact tail gives -33/64*m for that key,
-        # whereas the old enlarged FP32 path returned signed zero.
-        for sign in (1.,-1.):
-            for chunk,replay in ((1,False),(3,True)):
-                net = ContinuousGeometryConvolution(1,1,[1.],cfg,[]).eval()
-                with torch.no_grad():
-                    for param in net.parameters():
-                        param.zero_()
-                    net.source.weight.fill_(1.)
-                    scale = net.scales[0]
-                    scale.kernel.last.bias.fill_(20.)
-                    scale.weight.mlp.first.weight[0,2] = 1.
-                    net.out.weight[0,1] = 1.
-                row = sign*torch.tensor([0.,0.,a,33*m,-a,0.,0.,0.])
-                x = row.view(1,1,8,1).expand(1,2,8,1).clone().requires_grad_()
-                u = torch.zeros(1,8,3)
-                u[0,1,0] = 1.
-                u.requires_grad_()
-                def compute(f,r):
-                    return net(f,ContinuousGeometry(r),message_chunk=chunk)
-                out = (checkpoint(compute,x,u,use_reentrant=False)
-                       if replay else compute(x,u))
-                out[0,:,0,0].sum().backward()
-                self.assertEqual(scale.weight.mlp.first.weight.grad[0,2].item(),
-                                 -sign*2*m)
-                self.assertEqual(u.grad[0,1,0].item(),sign*2*m)
-                self.assertTrue(torch.isfinite(x.grad).all())
-                self.assertTrue(torch.isfinite(u.grad).all())
-                self.assertTrue(all(v.grad is None or torch.isfinite(v.grad).all()
-                                    for v in net.parameters()))
 
-
-    def test_cgc_softmax_finite_range_reaches_bias_and_reference(self):
-        """Exercise the real continuous weight graph with finite features."""
-        from torch.utils.checkpoint import checkpoint
-        cfg = gc_config(bottleneck_dim=1,kernel_hidden_dims=[],
-                        position_hidden_dims=[],weight_hidden_dims=[],
-                        scale_gate_hidden_dims=[],activation="identity",dropout=0.)
-        for sign in (1.,-1.):
-            for chunk,replay in ((1,False),(3,True)):
-                net = ContinuousGeometryConvolution(1,1,[1.],cfg,[]).eval()
-                with torch.no_grad():
-                    for param in net.parameters():
-                        param.zero_()
-                    net.source.weight.fill_(1.)
-                    scale = net.scales[0]
-                    scale.kernel.last.bias.fill_(20.)
-                    # At query 0: logits [0,ln4,ln2,0], p=[1/8,1/2,1/4,1/8].
-                    # The z-only edge isolates the near-mean gradient.
-                    scale.weight.mlp.first.weight[0,2:5] = torch.tensor(
-                        [1.+math.log(4.),1.+math.log(2.),1.])
-                    net.out.weight[0,1] = 1.
-                x = torch.tensor([[[0.],[1.],[-1.],[2./7.]]],requires_grad=True)
-                u = torch.tensor([[[0.,0.,0.],[1.,0.,0.],[0.,1.,0.],[0.,0.,1.]]],
-                                 requires_grad=True)
-                def compute(f,r):
-                    return net(f,ContinuousGeometry(r),message_chunk=chunk)
-                out = (checkpoint(compute,x,u,use_reentrant=False)
-                       if replay else compute(x,u))
-                self.assertTrue(torch.isfinite(out).all())
-                out[0,0,0].backward(torch.tensor(sign*2.**127))
-                # The forward features are ordinary. Only dL/dweight has
-                # an overflowing finite center difference. For stored x3,
-                # the exact residual product at z is sign*3*2**96.
-                self.assertEqual(scale.weight.mlp.first.weight.grad[0,4].item(),
-                                 sign*3*2.**96)
-                self.assertEqual(u.grad[0,3,2].item(),-sign*3*2.**96)
-                self.assertTrue(torch.isfinite(x.grad).all())
-                self.assertTrue(torch.isfinite(u.grad).all())
-                self.assertTrue(all(v.grad is None or torch.isfinite(v.grad).all()
-                                    for v in net.parameters()))
 
 
     def test_native_mlp_swiglu_checkpoint_mask_and_parameters(self):
@@ -8398,90 +7774,7 @@ class TestComponents(unittest.TestCase):
         self.assertEqual(primal[1].item(),-m)
         torch.testing.assert_close(jvp,q*(tangent-tangent.mean()),rtol=0.,atol=0.)
 
-    def test_cgc_softmax_final_product_retains_subnormal_geometry_gradient(self):
-        """The repaired VJP reaches real grouped CGC parameters/references."""
-        from torch.utils.checkpoint import checkpoint
-        cfg = gc_config(bottleneck_dim=1,kernel_hidden_dims=[],
-                        position_hidden_dims=[],weight_hidden_dims=[],
-                        scale_gate_hidden_dims=[],activation="identity",dropout=0.)
-        m = 2.**-149
-        a = 2.**-125
-        for sign in (1.,-1.):
-            for chunk,replay in ((1,False),(3,True)):
-                net = ContinuousGeometryConvolution(1,1,[1.],cfg,[]).eval()
-                with torch.no_grad():
-                    for param in net.parameters():
-                        param.zero_()
-                    net.source.weight.fill_(1.)
-                    scale = net.scales[0]
-                    scale.kernel.last.bias.fill_(20.)
-                    # The learned bias cancels -d**2 exactly at key 1.
-                    scale.weight.mlp.first.weight[0,2] = 1.
-                    net.out.weight[0,1] = 1.
-                row = sign*torch.tensor([0.,a,a+2*m,2*a+8*m])
-                x = row.view(1,1,4,1).expand(1,2,4,1).clone().requires_grad_()
-                u = torch.zeros(1,4,3)
-                u[0,1,0] = 1.
-                u.requires_grad_()
-                def compute(f,r):
-                    return net(f,ContinuousGeometry(r),message_chunk=chunk)
-                out = (checkpoint(compute,x,u,use_reentrant=False)
-                       if replay else compute(x,u))
-                out[0,:,0,0].sum().backward()
-                self.assertEqual(scale.weight.mlp.first.weight.grad[0,2].item(),
-                                 -sign*2*m)
-                self.assertEqual(u.grad[0,1,0].item(),sign*2*m)
-                self.assertTrue(torch.isfinite(x.grad).all())
-                self.assertTrue(torch.isfinite(u.grad).all())
-                self.assertTrue(all(v.grad is None or torch.isfinite(v.grad).all()
-                                    for v in net.parameters()))
 
-    def test_cgc_softmax_final_residual_reaches_geometry_bias_and_reference(self):
-        """A near-mean key competes through the real CGC weight and geometry."""
-        from torch.utils.checkpoint import checkpoint
-        cfg = gc_config(bottleneck_dim=1,kernel_hidden_dims=[],
-                        position_hidden_dims=[],weight_hidden_dims=[],
-                        scale_gate_hidden_dims=[],activation="identity",dropout=0.)
-        for bf16 in (False,True):
-            for sign in (1.,-1.):
-                for chunk,replay in ((1,False),(3,True)):
-                    with self.subTest(bf16=bf16,sign=sign,chunk=chunk,replay=replay):
-                        net = ContinuousGeometryConvolution(1,1,[1.],cfg,[]).eval()
-                        with torch.no_grad():
-                            for p in net.parameters():
-                                p.zero_()
-                            net.source.weight.fill_(1.)
-                            scale = net.scales[0]
-                            scale.kernel.last.bias.fill_(20.)
-                            # For query 0, key 1 has displacement x=1.
-                            # Its learned +x bias exactly cancels -d**2.
-                            # Only that key contributes to dL/d(w_x).
-                            scale.weight.mlp.first.weight[0,2] = 1.
-                            net.out.weight[0,1] = 1.
-                        a = 2.**60
-                        row = sign*torch.tensor([0.,a,2*a,a,2*a,2*a,2.**-40,0.])
-                        x = row.view(1,1,8,1).expand(1,2,8,1).clone().requires_grad_()
-                        u = torch.zeros(1,8,3)
-                        u[0,1,0] = 1.
-                        u.requires_grad_()
-                        def compute(f,r):
-                            return net(f,ContinuousGeometry(r),message_chunk=chunk)
-                        with torch.autocast("cpu",dtype=torch.bfloat16,enabled=bf16):
-                            out = (checkpoint(compute,x,u,use_reentrant=False)
-                                   if replay else compute(x,u))
-                        out[0,:,0,0].float().sum().backward()
-                        self.assertTrue(torch.equal(out[0,:,0,0],
-                                                    out.new_full((2,),sign*a)))
-                        # p=1/8, dot=a+2**-43; key 1 gradient=-2**-46.
-                        # The two groups share the geometry-bias parameter
-                        # and live references, with opposite slope signs.
-                        self.assertEqual(scale.weight.mlp.first.weight.grad[0,2].item(),
-                                         -sign*2.**-45)
-                        self.assertEqual(u.grad[0,1,0].item(),sign*2.**-45)
-                        self.assertTrue(torch.isfinite(x.grad).all())
-                        self.assertTrue(torch.isfinite(u.grad).all())
-                        self.assertTrue(all(p.grad is None or torch.isfinite(p.grad).all()
-                                            for p in net.parameters()))
 
     def test_native_fp32_softmax_values_and_backward(self):
         for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
