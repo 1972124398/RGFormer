@@ -1752,6 +1752,10 @@ _MATERIAL_PREFIX_TARGETS = 4
 # fraction of points and the remaining pair work still warrants a screen.
 # One extra screen at most per admitted prefix; no recursive re-screening.
 _MATERIAL_SUFFIX_SHRINK_DIVISOR = 8
+# Bound each certified suffix narrow-phase call by its actual point/target
+# pair work, independently of the caller's outer geometry chunks. This is
+# a temporary workspace policy, not a limit on the integral or board set.
+_MATERIAL_SUFFIX_MAX_PAIRS = 32768
 
 
 def _material_tile_candidates(points, center_local, relative, half,
@@ -1864,6 +1868,53 @@ def _material_block_hits(local, block, cancelled):
         # Any uncertain row is necessarily in the retained bank.
         return tuple(a[keep] for a in candidates), False, all_certain
 
+    def suffix_hits(points, candidates, all_certain):
+        """Stream exact certified pairs; only unresolved points advance.
+
+        The interval certificate belongs to the whole reached point/target
+        bank. Subsets cannot introduce a coordinate range failure that it
+        excluded. Uncertain banks retain the original dense evaluation, so
+        that a hit in an earlier slice cannot conceal a later range error.
+        """
+        n_targets = len(candidates[2])
+        budget = _MATERIAL_SUFFIX_MAX_PAIRS
+        if not all_certain or len(points) * n_targets <= budget:
+            return dense(points, candidates)
+
+        hit = np.zeros(len(points), dtype=bool)
+        # Also handle a caller's unusually large point chunk. Keep enough
+        # room for a useful target slice while bounding every exact suffix
+        # call, even when there are more points than the pair budget.
+        slab_size = max(1, budget // min(n_targets, _MATERIAL_PREFIX_TARGETS))
+        for start in range(0, len(points), slab_size):
+            stop = min(start + slab_size, len(points))
+            active = points[start:stop]
+            slab_hit = hit[start:stop]
+            # Until the first partial hit, the original point view is
+            # sufficient. No index bank or point copy on an all-miss slab.
+            ids = None
+            first = 0
+            while first < n_targets:
+                _check_cancelled(cancelled)
+                width = max(1, budget // len(active))
+                end = min(first + width, n_targets)
+                found = dense(active, tuple(a[first:end] for a in candidates))
+                _check_cancelled(cancelled)
+                if found.any():
+                    if ids is None:
+                        slab_hit[:] = found
+                    else:
+                        slab_hit[ids[found]] = True
+                    if found.all() or end == n_targets:
+                        break
+                    missing = ~found
+                    ids = np.flatnonzero(missing) if ids is None else ids[missing]
+                    active = active[missing]
+                # Each target slice is visited once, in original order.
+                # A smaller active set can use a wider next slice.
+                first = end
+        return hit
+
     def screened_hits(points, candidates, all_certain):
         # Membership is an existential query. Once a point is covered by
         # an exact prefix, none of the remaining *range-certified* rows
@@ -1883,7 +1934,7 @@ def _material_block_hits(local, block, cancelled):
             return hit
         if not hit.any():
             # No compaction or extra point copy on a poor prefix.
-            return dense(points, rest)
+            return suffix_hits(points, rest, all_certain)
         # Keep the original point order and all five aligned coefficient
         # arrays. The prefix pairs are never evaluated a second time.
         missing = ~hit
@@ -1898,15 +1949,16 @@ def _material_block_hits(local, block, cancelled):
                 and len(unresolved) * len(rest[2]) >= _MATERIAL_PREFIX_MIN_PAIRS
                 and (len(points) - len(unresolved)) * _MATERIAL_SUFFIX_SHRINK_DIVISOR
                     >= len(points)):
-            rest, covered, _ = screen(unresolved, rest)
+            rest, covered, all_certain = screen(unresolved, rest)
             if rest is None:
                 if covered:
                     hit[missing] = True
                 return hit
         # Any remaining or uncertain row from the new screen goes through
         # the original narrow phase, with the five aligned stored arrays.
-        # Do not re-run the prefix or split the suffix again.
-        hit[missing] = dense(unresolved, rest)
+        # Only certified suffixes can advance in bounded exact slices;
+        # never repeat prefix pairs or run another interval screen.
+        hit[missing] = suffix_hits(unresolved, rest, all_certain)
         return hit
 
     if not useful:

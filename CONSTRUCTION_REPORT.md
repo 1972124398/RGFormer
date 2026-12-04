@@ -1,3 +1,25 @@
+# RGFormer 施工证据 · v4.1.340 / EC-340
+
+## EC-340：材料 IoU 已认证后缀的有界自适应分段精确成员查询
+
+当前基线：v4.1.340 / EC-340；输入 v4.1.339 / `17bfc14057c34bd652d3b1295917688945a3a417`（ZIP SHA256 `f89289a739f3ed0512dd4c7805610c8b4f684c3db7a5ef9dc8ab2950df6de13c`）；下一次有效生产修复为 EC-341。
+
+**本轮生产优化：材料 IoU 已认证后缀的有界自适应分段精确成员查询。** 依据 DESIGN §1.1、§7.2–7.3，EC-339 在已认证前缀零命中或部分命中后的未解决目标中，仍可一次性构造整个后缀的点板窄相位工作区。EC-340 在 `rgformer/metrics.py::_material_block_hits` 增加共用 `suffix_hits`，对全范围认证且超过内部32768点板对预算的剩余目标，按原目标顺序进行精确分段；仅实际未命中点进入下一段，按剩余点数动态调整目标段宽，非满末段与大点块的原序点分片均保持完整。全部命中及时停止，零命中不复制活跃点或建立索引银行；每个目标段使用原五组高低字和原 FP64 窄相位，段前后检查取消。EC-339 后缀再筛选保留，仅在其新证书仍为全认证时分段；混合/全不确定银行、原小工作量及未准入路径保留原精确 dense 回退，不以早期命中掩盖范围错误。不重复前缀、不改变积分样本数、PCG64 随机顺序、首覆盖板件顺序、严格接触、材料 IoU、C/Q/F、双向距离、best、网络、训练、正式配置和数据契约。
+
+**实测与验证状态：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5，CUDA 不可用。新增3项实际专项通过（0.776s）；独立进程 `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation` 共133项，132通过、1项条件跳过、0失败/错误（19.160s，退出0）。PCG64(340) 固定1025点、128个同/近尺寸目标、原序前4行零命中、后续两组联合覆盖的真实 `_MaterialMembership.uncovered` 对照中，关闭新分段预算等价于 EC-339 后缀路径，精确核调用 `(1025×4,1025×124)`；EC-340 为 `(1025×4,1025×31,512×64)`，精确点板对131200→68643（减少47.68%），后缀最大单次点板对127100→32768，两版均与完整穷举成员判定一致，未覆盖点均为空。专项还覆盖部分覆盖的未命中点位模式及原序、全部未命中等量精确对数、取消、正负高低字接触、缩小测试工作预算后的多点分片与尾片、真实范围溢出回退、混合旋转及重复板的完整共享评价积分。三项旧前缀/再筛选专项仅禁用本轮新增分段以独立保持原计数对照，既有精度与异常断言不变。一次专项启动命令的正则转义错误在真正运行前修正；宿主非项目 spreadsheet runtime 启动预热告警不影响实际 unittest 退出。合成点板对和单次工作规模不是实测墙钟加速、峰值 RSS 或学习收益。
+
+**剩余边界：** 自主选定32768点板对为内部后缀精确核单次工作预算，不是模型板数、积分采样数、容差或近似精度限制。只适用于原已认证前缀准入及仍全认证的后缀；原前缀、未准入/不确定 dense、外层系数银行、区间工作区和其它阶段不受此预算约束，因此不宣称全函数内存上限或真实 RSS 降低。零命中时不会增加精确点板对，但增加分段调用和取消检查，部分命中增加必要紧凑索引及点拷贝；实际运行速度依赖数据分布，不保证任意输入提速。沿用原向外区间、binary64 正常舍入和补偿语义，不声称修复所有既有数值边界。目标 Windows/Python3.11/PyTorch2.10.0 cu128、CUDA BF16、真实长模型/数据库、实际材料 IoU 耗时和峰值 RSS、完整 test_core、TensorBoard/第三方 PLY 与 P5 集中待验；保留 EC-01 至 EC-339 全部有效待验。
+
+### 专项入口
+
+- `tests.geometry_metrics.TestVolumeMetrics.test_material_certified_suffix_streams_late_coverage_and_all_misses`
+- `tests.geometry_metrics.TestVolumeMetrics.test_material_certified_suffix_bounded_slabs_keep_contact_and_uncertainty`
+- `tests.geometry_metrics.TestVolumeMetrics.test_material_certified_suffix_preserves_rotated_shared_integral`
+- `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`
+- `python -m unittest -v test_core`（统一待验）
+
+---
+
 # RGFormer 施工证据 · v4.1.339 / EC-339
 
 ## EC-339：材料 IoU 前缀部分命中后实际剩余点的保守后缀再筛选

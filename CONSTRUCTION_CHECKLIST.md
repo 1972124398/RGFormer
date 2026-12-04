@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.339 / EC-339。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-338 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.340 / EC-340。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-339 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
 
 ## P0 · 数据与基础接口
 
@@ -1833,5 +1833,20 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项实�
 - `tests.geometry_metrics.TestVolumeMetrics.test_material_suffix_rescreen_uses_actual_unresolved_points`
 - `tests.geometry_metrics.TestVolumeMetrics.test_material_suffix_rescreen_keeps_contact_and_compensation`
 - `tests.geometry_metrics.TestVolumeMetrics.test_material_suffix_rescreen_preserves_spatial_tree_and_integral`
+- `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`
+- `python -m unittest -v test_core`（统一待验）
+
+## EC-340 · 材料 IoU 已认证后缀的有界自适应分段精确成员查询
+
+- [x] 全认证后缀自适应有界精确分段，晚命中、部分/全部/零命中、点分片尾块、原序、高低字、取消及原混合范围回退保持。
+- [x] 新增3项专项通过；直接相关133项，132通过、1项条件跳过、0失败/错误；完整共享积分一致。
+- [x] 合成实际生产精确对数131200→68643，后缀最大单次精确对数127100→32768；非端到端性能结论。
+- [ ] 目标设备、真实材料 IoU 资源/耗时、完整 test_core、CUDA BF16、真实学习与 P5 集中待验。
+
+### 专项入口
+
+- `tests.geometry_metrics.TestVolumeMetrics.test_material_certified_suffix_streams_late_coverage_and_all_misses`
+- `tests.geometry_metrics.TestVolumeMetrics.test_material_certified_suffix_bounded_slabs_keep_contact_and_uncertainty`
+- `tests.geometry_metrics.TestVolumeMetrics.test_material_certified_suffix_preserves_rotated_shared_integral`
 - `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`
 - `python -m unittest -v test_core`（统一待验）

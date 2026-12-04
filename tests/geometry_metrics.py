@@ -3282,8 +3282,187 @@ class TestVolumeMetrics(unittest.TestCase):
 
 
 
+    def test_material_certified_suffix_streams_late_coverage_and_all_misses(self):
+        from rgformer import metrics
+        rng = np.random.Generator(np.random.PCG64(340))
+        n = 128
+        points = np.column_stack((np.resize([-.5, .5], 1025),
+                                  np.zeros(1025), rng.uniform(-.05, .05, 1025)))
+        points[:, 1] = points[:, 0]
+        points = points[rng.permutation(len(points))]
+        centers = np.zeros((n+1, 3))
+        frames = np.repeat(np.eye(3)[None], n+1, axis=0)
+        half = np.tile([.3, 1.2, .25], (n+1, 1))
+        half[0] = [1., 1., .1]
+        centers[1:5] = [0., -.5, 0.]
+        half[1:5] = [.1, .1, .25]
+        centers[5:36, 0] = -.5
+        centers[36:, 0] = .5
+        original = metrics._local_box_residual
+        budget = metrics._MATERIAL_SUFFIX_MAX_PAIRS
+
+        def compare(kind):
+            block = metrics._material_block(centers[0], frames[0], half[0],
+                                            centers[1:], frames[1:], half[1:])
+            keep, covered, certain = metrics._material_tile_candidates(points, *block)
+            self.assertTrue(keep.all() and certain)
+            self.assertFalse(covered)
+            expected = (original(points, *block) <= 0.).all(axis=-1).any(axis=1)
+            prefix = (original(points, *(a[:4] for a in block))
+                      <= 0.).all(axis=-1).any(axis=1)
+            self.assertFalse(prefix.any())
+            calls = []
+            def observe(p, c, *args):
+                calls.append((p.copy(), len(c)))
+                return original(p, c, *args)
+            def query(cancelled=None):
+                return metrics._MaterialMembership(
+                    centers, frames, half, 0, n, cancelled).uncovered(points, 1, n+1)
+            with (patch.object(metrics, "_MATERIAL_SUFFIX_MAX_PAIRS", 1 << 60),
+                  patch.object(metrics, "_local_box_residual", new=observe)):
+                previous = query()
+            self.assertEqual([(len(p), b) for p, b in calls],
+                             [(len(points), 4), (len(points), n-4)])
+            prior_pairs = sum(len(p)*b for p, b in calls)
+            calls.clear()
+            with patch.object(metrics, "_local_box_residual", new=observe):
+                current = query()
+            np.testing.assert_array_equal(current.view(np.uint64),
+                                          points[~expected].view(np.uint64))
+            np.testing.assert_array_equal(current.view(np.uint64),
+                                          previous.view(np.uint64))
+            self.assertGreater(len(calls), 2)
+            self.assertTrue(all(len(p)*b <= budget for p, b in calls[1:]))
+            self.assertLessEqual(sum(len(p)*b for p, b in calls), prior_pairs)
+            # Each stage keeps the exact source-point order.
+            rank = {z: i for i, z in enumerate(points[:, 2])}
+            for p, _ in calls:
+                ids = [rank[z] for z in p[:, 2]]
+                self.assertEqual(ids, sorted(ids))
+            if kind == "full":
+                self.assertEqual(len(current), 0)
+                self.assertLess(sum(len(p)*b for p, b in calls), prior_pairs)
+                self.assertLess(len(calls[2][0]), len(calls[1][0]))
+                calls.clear()
+                with patch.object(metrics, "_local_box_residual", new=observe):
+                    with self.assertRaisesRegex(KeyboardInterrupt, "geometry evaluation cancelled"):
+                        query(lambda: len(calls) >= 2)
+                self.assertEqual(len(calls), 2)
+            elif kind == "partial":
+                self.assertTrue(0 < len(current) < len(points))
+                self.assertLess(sum(len(p)*b for p, b in calls), prior_pairs)
+            else:
+                self.assertEqual(len(current), len(points))
+                self.assertEqual(sum(len(p)*b for p, b in calls), prior_pairs)
+                self.assertTrue(all(len(p) == len(points) for p, _ in calls))
+        compare("full")
+        points[::5, :2] = .9
+        compare("partial")
+        # Correlated coordinates make every candidate interval overlap,
+        # while the exact narrow phase rejects every actual point.
+        centers[5:] = centers[1]
+        half[5:] = half[1]
+        compare("none")
+
+    def test_material_certified_suffix_bounded_slabs_keep_contact_and_uncertainty(self):
+        from rgformer import metrics
+        rng = np.random.Generator(np.random.PCG64(340))
+        n = 32
+        points = rng.uniform(-.02, .02, (1025, 3))
+        points[::2, 0] = -.5
+        points[1::2, 0] = .5
+        points = points[rng.permutation(len(points))]
+        c = np.zeros((n, 3))
+        c[:4, 0] = .5
+        c[4:, 0] = -.25
+        r = np.repeat(np.eye(3)[None], n, axis=0)
+        h = np.tile([.25, .25, .25], (n, 1))
+        ct, rt = np.zeros_like(c), np.zeros_like(r)
+        rt[4:, 0, 0] = 2.**-58
+        ct[4:, 0] = 2.**-58
+        block = c, r, h, ct, rt
+        original = metrics._local_box_residual
+        # A small test-only budget exercises multiple original-order point
+        # slabs, including a non-full final slab, without a huge fixture.
+        budget = 512
+        for shift in (2.**-58, -2.**-59, -2.**-58):
+            ct[-1, 0] = shift
+            expected = (original(points, *block) <= 0.).all(axis=-1).any(axis=1)
+            self.assertEqual(bool(expected[points[:, 0] > 0].all()),
+                             shift <= -2.**-59)
+            calls = []
+            def observe(p, center, *args):
+                calls.append((len(p), len(center)))
+                return original(p, center, *args)
+            with (patch.object(metrics, "_MATERIAL_SUFFIX_MAX_PAIRS", budget),
+                  patch.object(metrics, "_local_box_residual", new=observe)):
+                actual = metrics._material_block_hits(points, block, None)
+            np.testing.assert_array_equal(actual, expected)
+            self.assertEqual(calls[0], (len(points), 4))
+            self.assertGreater(len(calls), 3)
+            self.assertTrue(all(p*b <= budget for p, b in calls[1:]))
+
+        # Mixed range certificates must still evaluate the full reached
+        # bank, not hide a later overflow behind an earlier exact hit.
+        points[:, 0] = np.linspace(-8.e307, 8.e307, len(points))
+        points[:, 1:] = 0.
+        c.fill(0.)
+        c[:4, 0] = [4.e307, -4.e307, 4.e307, -4.e307]
+        h.fill(1.)
+        h[:4, 0] = 4.1e307
+        h[4:, 0] = 1.e308
+        c[-1] = [1.3e308, 0., 0.]
+        ct.fill(0.)
+        rt.fill(0.)
+        keep, covered, certain = metrics._material_tile_candidates(points, *block)
+        self.assertTrue(keep.all())
+        self.assertFalse(covered or certain)
+        calls.clear()
+        with (patch.object(metrics, "_MATERIAL_SUFFIX_MAX_PAIRS", budget),
+              patch.object(metrics, "_local_box_residual", new=observe),
+              np.errstate(over="raise", invalid="raise", under="ignore")):
+            with self.assertRaises((FloatingPointError, GeometryEvaluationError)):
+                metrics._material_block_hits(points, block, None)
+        self.assertEqual(calls, [(len(points), n)])
+
+    def test_material_certified_suffix_preserves_rotated_shared_integral(self):
+        from rgformer import metrics
+        # Real relative rotations and translations supply nonzero stored
+        # low words. Overlapping/duplicate boards and a tail sample retain
+        # the first-cover estimator and the complete shared metrics.
+        pred = [board(sizes=(2., 2., .4), rotation=rotation(.01, -.02))]
+        ref = [board((-.55, 0., 0.), (.8, 2.4, .5),
+                     rotation(.01+.0001*j, -.02-.0001*j)) for j in range(16)]
+        ref += [board((.5, 0., 0.), (.7, 2.4, .5),
+                      rotation(.012+.0001*j, -.023)) for j in range(16)]
+        ref += [ref[0]]
+        cfg = rules(volume_iou=True, volume_samples_per_plate=1025,
+                    surface_grid_size=1, seed=340)
+        chunks = GeometryChunks(1024, 128, 32)
+        original = metrics._local_box_residual
+        def query(budget):
+            calls = []
+            def observe(p, c, r, h, *tails):
+                if h.shape[1] == 3:
+                    calls.append((len(p), len(c)))
+                return original(p, c, r, h, *tails)
+            with (patch.object(metrics, "_MATERIAL_SUFFIX_MAX_PAIRS", budget),
+                  patch.object(metrics, "_local_box_residual", new=observe)):
+                result = evaluate_geometry(geometry(*pred), geometry(*ref),
+                                           cfg, chunks=chunks)
+            return result, calls
+        previous, before = query(1 << 60)
+        actual, after = query(4096)
+        self.assertEqual(actual, previous)
+        self.assertTrue(0. < actual["volume_iou"] < 1.)
+        self.assertNotEqual(after, before)
+        self.assertLessEqual(sum(p*b for p,b in after),
+                             sum(p*b for p,b in before))
+
     def test_material_suffix_rescreen_uses_actual_unresolved_points(self):
         from rgformer import metrics
+        # Isolate the historical prefix/re-screen pair-count contract.
+        self.enterContext(patch.object(metrics, "_MATERIAL_SUFFIX_MAX_PAIRS", 1 << 60))
         rng = np.random.Generator(np.random.PCG64(339))
         n = 128
         points = rng.uniform(-.95, .95, (1025, 3))
@@ -3458,6 +3637,8 @@ class TestVolumeMetrics(unittest.TestCase):
 
     def test_material_certified_prefix_resolves_partial_and_complete_hits(self):
         from rgformer import metrics
+        # Isolate the historical prefix/re-screen pair-count contract.
+        self.enterContext(patch.object(metrics, "_MATERIAL_SUFFIX_MAX_PAIRS", 1 << 60))
         rng = np.random.Generator(np.random.PCG64(338))
         n = 128
         points = rng.uniform(-1., 1., (1025, 3))
@@ -3523,6 +3704,8 @@ class TestVolumeMetrics(unittest.TestCase):
 
     def test_material_certified_prefix_keeps_tails_ranges_and_cancel(self):
         from rgformer import metrics
+        # Isolate the historical prefix/re-screen pair-count contract.
+        self.enterContext(patch.object(metrics, "_MATERIAL_SUFFIX_MAX_PAIRS", 1 << 60))
         rng = np.random.Generator(np.random.PCG64(338))
         n = 32
         points = rng.uniform(-.5, .5, (1025, 3))
