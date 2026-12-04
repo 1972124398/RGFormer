@@ -42,6 +42,10 @@ Native FP32 weighted message products and reductions completed ordinary CPU valu
 
 Native FP32 affine and complementary fusion, feature-dtype grouped residual gates, independent learned group parameters, both feature input gradients, mixed/empty masks, checkpoint and disabled paths passed the focused CPU tests. One real CPU AdamW/Weight EMA update completed with baseline-matching loss and gradient norm. Public gate affine/fusion exceptional cancellation and tail/higher-AD recovery are retired, not pending validation. Geometry EMA's private composite backward remains scheduled for R47–R48. During the existing target Windows/CUDA BF16 and production-capacity runs, confirm ordinary group-gate and FP32 fusion dtype transitions, two-branch gradients and real padding behavior; no new extreme-gradient validation is requested. The full historical suite and a fresh strict-load comparison were not run. CUDA is unavailable; `plyfile` and `tensorboard` are absent, so existing target deployment/logging tasks remain open. Real learning, autonomous EOS and formal capacity remain unverified.
 
+## R57 / EC-407 · 评价参数银行与参考直径
+
+26 项直接 CPU 功能方法全部通过；一般旋转板件、解析参考、4099 板件真实有界工作区及固定评价/独立 JSON 消费者已验证。三组合成参考 EC-406/EC-407 实际直径一致、实测 pair 核工作量下降。本轮未改训练路径，未重复旧 smoke/学习；不是新的真实学习证据。实际工业最大 reference 板数下，需在统一验收测量线性 offset bank、整数排序和块 bounds 的 CPU RSS、单层上界扫描及完整评价时间；极端下的末位精确字/递归证书已退役，不列为待验。目标 Windows/CUDA BF16、真实工业数据、正式容量与部署等既有项目继续保留。
+
 ## R56 / EC-406 · 整网接口与五 Head
 
 18 项相关 CPU 功能方法最终通过、1 CUDA 跳过；实际 EC-405 小容量 state_dict 全 1387 项严格加载、正式默认模型 CPU 构造、实际 SQLite 双样本 AdamW/Weight EMA update 及原 R32 独立人工 S=1 的 100 次正式训练/raw 自主评价均完成。原始 R32 同源诊断第 40/60/80/100 次正常一板 EOS、C/Q/F=1 的结果已复现，末次平均距离 1.500736103e-05；不再将 R56 原人工学习复验列为欠验。

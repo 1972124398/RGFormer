@@ -1,12 +1,14 @@
 # RGFormer · 训练优先重构版
 
-**当前版本：** `v4.1.406 / EC-406`
+**当前版本：** `v4.1.407 / EC-407`
 
-**下一轮：** `R57 / EC-407 / v4.1.407`
+**下一轮：** `R58 / EC-408 / v4.1.408`
 
 **施工计划：** `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md`
 
 RGFormer 是面向归一化工业点云与配对矩形板件参考模型的训练、评价和独立推理工程。本包以 EC-350 为功能基线，接下来按 80 轮计划精简过度工程化实现，并以真实训练和可用性为目标。
+
+R57 统一 CPU 评价四字段形状定义，保留原始 FP64 reference、生成 CPU FP32 snapshot 的逐 ADD 直接提升、独立最终数组及原合法性/取消边界。参考直径恢复为原生 FP64 相对中面四角、中心差与局部角点差相加、nested hypot 和真实最大值；厚度不参与尺度。移除层次 bounds、双路径角点排序/流式重建及直径专用 tiny norm 恢复；保留一次线性 offset bank、稳定空间排序、简单保守的分块上界筛选、实际端点块 lower bound 和不超过 65,536 对的直接搜索块，每行上界最多 256 块，角点准备每次最多 4096 板。真实非有限或非正直径仍拒绝，未改变表面/材料积分或评价分母。26 项直接 CPU 功能方法通过；700 块一般旋转板的独立全角点对照与 4099 块解析板件、固定评价和独立 JSON 调用完成。同环境三组合成参考的 EC-406/407 直径一致；实际工业超大参考的线性 bank RSS、flat broad-phase 与总评价时间待统一实测。
 
 R56 将独立双记忆编码与正式 RGFormer.encode 合并至同一 `encode_memories` 路径，共享一次 FP32 点云/布尔 mask 入口检查、Stem/Encoder/Observation/Structure 及按需 Decoder 固定 K/V 投影；仅双消费者存在时共享 live Observation 掩码、坐标与特征，空间 bias 不对称时仅为禁用者提供 mask-only layout。runtime 复用正式配置的完整字段/标量校验，独立拥有两份浅层 scalar mapping，失败更新不覆盖既有设置；三个 checkpoint 开关仍独立，root 训练状态允许冻结子模块的 live 输入重放。五 Head 保持各自独立参数、原始注册/初始化顺序、四组 12 维几何 raw 与独立 EOS，末层均为 FP32。18 项直接 CPU 功能方法最终通过、1 CUDA 跳过；EC-405 小容量 state_dict 严格加载全部 1387 项，默认模型实际构造 33,642,375 参数。真实双样本 AdamW/Weight EMA update 与 EC-405 loss/grad_norm 一致；复用 R32 的独立 S=1 人工样本完成 100 次真实更新，第 40/60/80/100 次 raw 自主生成均为一板正常 EOS、C/Q/F=1，末次平均距离 1.500736103e-05（R32 为 1.501513878e-05），未见该诊断的明显退化。目标 Windows/CUDA BF16、正式容量实际运行、真实工业学习及部署仍待统一验收。
 

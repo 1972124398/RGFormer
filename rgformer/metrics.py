@@ -10,7 +10,6 @@ from __future__ import annotations
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from functools import lru_cache
 import math
 from pathlib import Path
 
@@ -42,7 +41,8 @@ class GeometryChunks:
 
 
 _DEFAULT_CHUNKS = GeometryChunks()
-_FIELDS = ("center", "rotation", "extent", "thickness")
+_FIELD_SHAPES = (("center", (3,)), ("rotation", (3, 3)),
+                 ("extent", (2,)), ("thickness", (1,)))
 _MIDPLANE_SIGNS = np.array([[-1., -1.], [-1., 1.],
                             [1., -1.], [1., 1.]], dtype=np.float64)
 
@@ -60,7 +60,7 @@ class _PlateSet:
         if not isinstance(parameters, Mapping):
             raise GeometryEvaluationError("expected plate parameter mapping")
         arrays = []
-        for key, tail in zip(_FIELDS, ((3,), (3, 3), (2,), (1,))):
+        for key, tail in _FIELD_SHAPES:
             if key not in parameters:
                 raise GeometryEvaluationError(f"missing plate field {key}")
             # Do not accept GPU tensors or silently evaluate FP32 arrays in
@@ -117,7 +117,7 @@ def parameters_from_plates(plates: Sequence[Plate], *,
     if count:
         _check_cancelled(cancelled)
     fields = {key: np.empty((count, *tail), dtype=np.float64)
-              for key, tail in zip(_FIELDS, ((3,), (3, 3), (2,), (1,)))}
+              for key, tail in _FIELD_SHAPES}
     for index in range(count):
         if index:
             _check_cancelled(cancelled)
@@ -261,331 +261,151 @@ def _norm3(v):
     return result[()] if result.ndim == 0 else result
 
 
-def _corner_block_diameter(left_centers, left_offsets,
-                           right_centers, right_offsets) -> float:
-    """Original relative-corner narrow phase; neither input is an absolute corner."""
-    try:
-        delta = left_offsets[:, None, :] - right_offsets[None, :, :]
-        delta += left_centers[:, None, :] - right_centers[None, :, :]
-        dist = _finite(_norm3(delta), "reference corner distance")
-    except FloatingPointError as exc:
-        raise GeometryEvaluationError(
-            f"float64 reference diameter arithmetic failed: {exc}") from exc
-    return float(dist.max())
-
-
-# Internal exact-kernel workspace budget, independent of GeometryChunks.corners.
-# It limits simultaneous corner pairs, not reference size or searched pairs.
+# Limit the actual Cartesian workspace, even when a caller requests
+# a larger corner chunk. Geometry size and searched pairs are not capped.
 _CORNER_DENSE_MAX_PAIRS = 65536
-
-
-def _corner_dense_maximum(left_centers, left_offsets,
-                          right_centers, right_offsets, cancelled):
-    """Reduce one reached block pair without expanding its full Cartesian bank.
-
-    Retain the original relative-corner arithmetic and tiny-norm recovery
-    for every pair, including both halves of a reached diagonal block.
-    Subdivision is not another pruning stage: a later tile can raise a range
-    error even if an earlier tile has already established a large maximum.
-    Only return the complete block maximum to the caller.
-    """
-    n_left, n_right = len(left_centers), len(right_centers)
-    budget = _CORNER_DENSE_MAX_PAIRS
-    if n_left * n_right <= budget:
-        return _corner_block_diameter(left_centers, left_offsets,
-                                      right_centers, right_offsets)
-
-    # Aim for balanced tiles on two long axes, but use the full short axis
-    # when possible. Tail tiles can use a wider right slice. Slicing keeps
-    # the center/offset identities aligned and creates no copied corner bank.
-    left_step = max(1, budget // min(n_right, math.isqrt(budget)))
-    maximum = 0.
-    for first in range(0, n_left, left_step):
-        left = slice(first, min(first + left_step, n_left))
-        lc, lo = left_centers[left], left_offsets[left]
-        right_step = max(1, budget // len(lc))
-        for begin in range(0, n_right, right_step):
-            _check_cancelled(cancelled)
-            right = slice(begin, min(begin + right_step, n_right))
-            value = _corner_block_diameter(
-                lc, lo, right_centers[right], right_offsets[right])
-            maximum = max(maximum, value)
-            _check_cancelled(cancelled)
-    return maximum
-
-
-def _corner_block_bounds(centers, offsets):
-    """Keep independent center and relative-corner bounds for each block."""
-    return (centers.min(axis=0), centers.max(axis=0),
-            offsets.min(axis=0), offsets.max(axis=0))
-
-
-def _corner_block_upper(left, right):
-    """Upper bounds for the *rounded* narrow-phase distances to right blocks.
-
-    Subtraction and addition in float64 are monotone. Applying the same
-    ordered arithmetic as _corner_block_diameter to the component extrema
-    therefore encloses every rounded delta (including small offsets at a
-    large common center). Do not bound rounded absolute world corners.
-    The two hypot stages are padded upward to guard their rounding; a
-    nonfinite interval or bound is uncertain, never a pruning decision.
-    """
-    c_lo, c_hi, o_lo, o_hi = left
-    rc_lo, rc_hi, ro_lo, ro_hi = right
-    with np.errstate(over="ignore", invalid="ignore", under="ignore"):
-        lower = (o_lo - ro_hi) + (c_lo - rc_hi)
-        upper = (o_hi - ro_lo) + (c_hi - rc_lo)
-        absolute = np.maximum(np.abs(lower), np.abs(upper))
-        # An overflowing intermediate subtraction cannot be hidden by
-        # the following addition (it remains inf or becomes nan).
-        xy = np.hypot(absolute[..., 0], absolute[..., 1])
-        xy = np.nextafter(np.nextafter(xy, np.inf), np.inf)
-        bound = np.hypot(xy, absolute[..., 2])
-        bound = np.nextafter(np.nextafter(bound, np.inf), np.inf)
-    certain = (np.isfinite(lower).all(axis=-1) &
-               np.isfinite(upper).all(axis=-1) & np.isfinite(bound))
-    return np.where(certain, bound, np.inf)
-
-
-def _corner_search_order(centers, offsets):
-    """Group spatially close corners for pruning, not for distance arithmetic.
-
-    Half-scaled, centered keys avoid avoidable overflow and loss of small
-    offsets under a common translation. Key rounding/ties can only affect
-    search efficiency: the paired original center and offset are retained.
-    """
-    with np.errstate(over="ignore", invalid="ignore", under="ignore"):
-        lo, hi = centers.min(axis=0), centers.max(axis=0)
-        anchor = lo * 0.5 + hi * 0.5
-        keys = (centers * 0.5 - anchor * 0.5) + offsets * 0.5
-        # Also scale the span computation so opposing finite keys cannot
-        # overflow when choosing the sort axis.
-        span = keys.max(axis=0) * 0.5 - keys.min(axis=0) * 0.5
-    if not np.isfinite(span).all() or not np.isfinite(keys).all():
-        return np.arange(len(centers))
-    axis = int(np.argmax(span))
-    return np.argsort(keys[:, axis], kind="stable")
-
-
-# Each internal node covers a consecutive group of spatially ordered
-# corner blocks. Fanout is a search-workspace choice, not a geometry limit.
-_CORNER_BOUND_FANOUT = 16
-
-
-def _corner_bound_levels(bounds, cancelled):
-    """Bottom-up conservative bounds for contiguous groups of fine blocks.
-
-    Keep centers and offsets separate at EVERY level. Merging their extrema
-    (rather than constructing rounded absolute world corners) preserves the
-    enclosure of the existing relative-corner narrow phase, including its
-    intermediate range errors. Total retained bounds are linear in the
-    number of fine blocks; no block-pair matrix is constructed.
-    """
-    levels = [bounds]
-    while len(bounds) > _CORNER_BOUND_FANOUT:
-        _check_cancelled(cancelled)
-        starts = np.arange(0, len(bounds), _CORNER_BOUND_FANOUT)
-        parent = np.empty((len(starts), 4, 3), dtype=np.float64)
-        for field in (0, 2):
-            parent[:, field] = np.minimum.reduceat(bounds[:, field], starts, axis=0)
-        for field in (1, 3):
-            parent[:, field] = np.maximum.reduceat(bounds[:, field], starts, axis=0)
-        levels.append(parent)
-        bounds = parent
-    _check_cancelled(cancelled)
-    return levels
-
-
-def _corner_hierarchical_maximum(bounds, seed, diameter, exact, cancelled):
-    """Visit only block pairs whose conservative upper bound can still win.
-
-    At the top, traverse the unordered node pairs once. A same-node pair
-    expands to a triangular child tile; distinct-node pairs expand to the
-    full Cartesian child tile. Since groups partition contiguous fine
-    blocks, each unordered fine pair has exactly one ancestor path.
-    An infinite/uncertain bound MUST descend, so a true narrow-phase
-    arithmetic failure cannot be suppressed by broad-phase pruning.
-    """
-    levels = _corner_bound_levels(bounds, cancelled)
-    fanout = _CORNER_BOUND_FANOUT
-
-    def visit(recurse, level, a0, a1, b0, b1, diagonal):
-        nonlocal diameter
-        values = levels[level]
-        for a in range(a0, a1):
-            _check_cancelled(cancelled)
-            first = a if diagonal else b0
-            # At most one bounded child row, or a small top-level row.
-            upper = _corner_block_upper(
-                values[a], values[first:b1].transpose(1, 0, 2))
-            _check_cancelled(cancelled)
-            for offset in np.flatnonzero(upper >= diameter):
-                # A previously visited descendant may have raised the
-                # exact lower bound. Do not descend on a stale candidate.
-                if upper[offset] < diameter:
-                    continue
-                b = first + int(offset)
-                if level == 0:
-                    if (a, b) != seed:
-                        diameter = max(diameter, exact(a, b))
-                else:
-                    child_count = len(levels[level - 1])
-                    recurse(recurse, level - 1,
-                          a * fanout, min((a + 1) * fanout, child_count),
-                          b * fanout, min((b + 1) * fanout, child_count),
-                          a == b)
-
-    top = len(levels) - 1
-    count = len(levels[top])
-    visit(visit, top, 0, count, 0, count, True)
-    return diameter
-
-
-# Large references retain only a stable integer corner permutation and
-# bounded physical corner blocks, not repeated/sorted full XYZ banks.
-# This is an internal workspace policy, not a limit on reference geometry.
-_CORNER_STREAM_PLATES = 4096
-_CORNER_BLOCK_CACHE = 4
+_CORNER_BUILD_PLATES = 4096
+_CORNER_BOUND_ROW = 256
 
 
 def _reference_corner_offsets(extent, rotation):
-    """The original relative midplane corners, in board/sign order."""
+    """Four rotated midplane offsets per board, in original sign order."""
     uv = extent[:, None, :] * 0.5 * _MIDPLANE_SIGNS[None, :, :]
     return _finite(np.einsum("nki,nji->nkj", uv, rotation[:, :, :2]),
                    "reference midplane corner offsets")
 
 
-def _reference_corner_order(ref, cancelled):
-    """Two bounded passes reproduce the original stable spatial ordering.
+def _corner_block_diameter(left_centers, left_offsets,
+                           right_centers, right_offsets) -> float:
+    """Exact pair search in ordinary FP64, not rounded world corners.
 
-    First determine the three global key spans and validate EVERY corner.
-    Then write only the winning axis to a one-dimensional sort bank.
-    A nonfinite key selects the original unsorted fallback, but does not
-    bypass validation of any remaining relative corner offsets.
+    Keeping the center difference separate from the two local offsets
+    also preserves small boards at a common translated center. Native
+    hypot avoids unnecessary square overflow without special word arithmetic.
     """
-    count = len(ref)
-    signs = len(_MIDPLANE_SIGNS)
-    with np.errstate(over="ignore", invalid="ignore", under="ignore"):
-        anchor = ref.center.min(axis=0) * 0.5 + ref.center.max(axis=0) * 0.5
-    low = np.full(3, np.inf, dtype=np.float64)
-    high = np.full(3, -np.inf, dtype=np.float64)
-    certain = True
-    for start in range(0, count, _CORNER_STREAM_PLATES):
-        _check_cancelled(cancelled)
-        sl = slice(start, start + _CORNER_STREAM_PLATES)
-        offsets = _reference_corner_offsets(ref.extent[sl], ref.rotation[sl])
-        # All actual offsets are validated even if an earlier sort key
-        # could not be represented.
-        if not certain:
-            continue
-        with np.errstate(over="ignore", invalid="ignore", under="ignore"):
-            keys = ((ref.center[sl, None, :] * 0.5 - anchor * 0.5)
-                    + offsets * 0.5).reshape(-1, 3)
-            if not np.isfinite(keys).all():
-                certain = False
-            else:
-                np.minimum(low, keys.min(axis=0), out=low)
-                np.maximum(high, keys.max(axis=0), out=high)
-        del keys
-    del offsets
-    _check_cancelled(cancelled)
-    with np.errstate(over="ignore", invalid="ignore", under="ignore"):
-        span = high * 0.5 - low * 0.5
-    if not certain or not np.isfinite(span).all():
-        return None
-    axis = int(np.argmax(span))
-    keys = np.empty(count * signs, dtype=np.float64)
-    for start in range(0, count, _CORNER_STREAM_PLATES):
-        _check_cancelled(cancelled)
-        end = min(start + _CORNER_STREAM_PLATES, count)
-        sl = slice(start, end)
-        # Keep the original two-term einsum, including its float64
-        # rounding, instead of evaluating an alternative corner formula.
-        offsets = _reference_corner_offsets(ref.extent[sl], ref.rotation[sl])
-        with np.errstate(over="ignore", invalid="ignore", under="ignore"):
-            keys[start * signs:end * signs] = (
-                (ref.center[sl, axis, None] * 0.5 - anchor[axis] * 0.5)
-                + offsets[:, :, axis] * 0.5).reshape(-1)
-        del offsets
-    _check_cancelled(cancelled)
-    order = np.argsort(keys, kind="stable")
-    _check_cancelled(cancelled)
-    return order
+    try:
+        with np.errstate(over="raise", invalid="raise", under="ignore"):
+            delta = left_offsets[:, None, :] - right_offsets[None, :, :]
+            delta += left_centers[:, None, :] - right_centers[None, :, :]
+            distance = np.hypot(np.hypot(delta[..., 0], delta[..., 1]),
+                                delta[..., 2])
+            return float(_finite(distance, "reference diameter distance").max())
+    except FloatingPointError as exc:
+        raise GeometryEvaluationError(
+            f"float64 reference diameter arithmetic failed: {exc}") from exc
 
 
-def _reference_corner_block(ref, ids):
-    """Materialize one ordered block by exact source board/sign identity.
+def _corner_block_bounds(centers, offsets):
+    return (centers.min(axis=0), centers.max(axis=0),
+            offsets.min(axis=0), offsets.max(axis=0))
 
-    Multiple corners of a board may be scattered across sorted blocks.
-    Compute its original four offsets together, then gather the requested
-    signs. Unique board indices avoid redundant per-corner rotations.
-    Neither the board's center nor its offset is ever folded into an
-    absolute world coordinate.
+
+def _corner_block_upper(left, right):
+    """Conservative upper distance for one row of block pairs.
+
+    Independent center and offset extrema enclose the same subtraction
+    and addition as the direct kernel. Round the two native norms upward
+    for pruning only. An unrepresentable bound is not evidence of a
+    small distance; that pair must go through the real kernel.
     """
-    signs = len(_MIDPLANE_SIGNS)
-    boards, inverse = np.unique(ids // signs, return_inverse=True)
-    offsets = _reference_corner_offsets(ref.extent[boards], ref.rotation[boards])
-    return ref.center[boards[inverse]], offsets[inverse, ids % signs]
+    c_lo, c_hi, o_lo, o_hi = left
+    rc_lo, rc_hi, ro_lo, ro_hi = right
+    with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+        low = (o_lo - ro_hi) + (c_lo - rc_hi)
+        high = (o_hi - ro_lo) + (c_hi - rc_lo)
+        absolute = np.maximum(np.abs(low), np.abs(high))
+        xy = np.nextafter(np.hypot(absolute[..., 0], absolute[..., 1]), np.inf)
+        upper = np.nextafter(np.hypot(xy, absolute[..., 2]), np.inf)
+    return np.where(np.isfinite(upper), upper, np.inf)
 
 
 def _reference_diameter(ref: _PlateSet, chunk: int, cancelled=None) -> float:
-    # Keep the parent center and the relative corner separate. Forming
-    # absolute corners first can collapse a valid small rectangle when
-    # its dimensions are below the spacing of its world coordinates.
+    """Maximum distance over all reference midplane corners.
+
+    A single linear offset bank and optional stable corner permutation
+    retain exact board/sign identities. Only small corner-pair blocks
+    and bounded rows of simple upper bounds are evaluated. The sort and
+    bounds merely skip pairs that cannot exceed an observed distance;
+    no box diagonal, projection, hull approximation or fallback scale
+    is ever returned as the reference diameter.
+    """
     _check_cancelled(cancelled)
-    count = len(ref) * len(_MIDPLANE_SIGNS)
-    # Small searches retain the original vectorized direct path.
-    prune = count > max(2 * chunk, 64)
+    if not len(ref):
+        raise GeometryEvaluationError("reference plates must be nonempty")
+    signs = len(_MIDPLANE_SIGNS)
+    count = len(ref) * signs
+    chunk = min(chunk, math.isqrt(_CORNER_DENSE_MAX_PAIRS))
     block_count = (count + chunk - 1) // chunk
-    if prune and len(ref) > _CORNER_STREAM_PLATES and count > 8 * chunk:
-        order = _reference_corner_order(ref, cancelled)
 
-        @lru_cache(maxsize=_CORNER_BLOCK_CACHE)
-        def get_block(index):
-            _check_cancelled(cancelled)
-            first, end = index * chunk, min((index + 1) * chunk, count)
-            ids = (np.arange(first, end, dtype=np.intp) if order is None
-                   else order[first:end])
-            return _reference_corner_block(ref, ids)
-    else:
-        offsets = _reference_corner_offsets(ref.extent, ref.rotation).reshape(-1, 3)
-        centers = np.repeat(ref.center, len(_MIDPLANE_SIGNS), axis=0)
+    # Allocate only the relative corners. The centers remain in the
+    # original parameter bank; compute the offsets in bounded slabs.
+    offsets = np.empty((len(ref), signs, 3), dtype=np.float64)
+    for start in range(0, len(ref), _CORNER_BUILD_PLATES):
         _check_cancelled(cancelled)
-        if prune:
-            order = _corner_search_order(centers, offsets)
-            centers, offsets = centers[order], offsets[order]
-            _check_cancelled(cancelled)
+        sl = slice(start, start + _CORNER_BUILD_PLATES)
+        offsets[sl] = _reference_corner_offsets(ref.extent[sl], ref.rotation[sl])
+    offsets = offsets.reshape(-1, 3)
 
-        def get_block(index):
-            sl = slice(index * chunk, (index + 1) * chunk)
-            return centers[sl], offsets[sl]
-
-    def exact(a, b):
+    # The ordinary small path needs no sorting or broad phase. For
+    # larger references, group corners by a spatial axis to make the
+    # upper bounds useful. Key rounding affects efficiency, not distance.
+    order = None
+    prune = count > max(2 * chunk, 64)
+    if prune:
+        with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+            span = np.ptp(ref.center, axis=0) + np.ptp(offsets, axis=0)
+            axis = int(np.argmax(span))
+            keys = ((ref.center[:, axis, None] - ref.center[0, axis])
+                    + offsets[:, axis].reshape(-1, signs))
+        order = np.argsort(keys.ravel(), kind="stable")
+        del keys
         _check_cancelled(cancelled)
-        left_c, left_o = get_block(a)
-        right_c, right_o = get_block(b)
-        return _corner_dense_maximum(left_c, left_o, right_c, right_o, cancelled)
+
+    def get_block(index):
+        first, end = index * chunk, min((index + 1) * chunk, count)
+        if order is None:
+            ids = np.arange(first, end, dtype=np.intp)
+            local = offsets[first:end]
+        else:
+            ids = order[first:end]
+            local = offsets[ids]
+        return ref.center[ids // signs], local
 
     diameter = 0.0
+    bounds = None
     if prune:
-        # A real opposite-end block pair supplies an initial lower bound,
-        # never an approximate projected/box distance used as the answer.
-        seed = (0, block_count - 1)
-        diameter = exact(*seed)
+        # Seed with a real pair of opposite sorted blocks, not its bound.
+        diameter = _corner_block_diameter(*get_block(0), *get_block(block_count - 1))
+        _check_cancelled(cancelled)
         bounds = np.empty((block_count, 4, 3), dtype=np.float64)
         for index in range(block_count):
             _check_cancelled(cancelled)
             bounds[index] = _corner_block_bounds(*get_block(index))
-        # Small block sets use the same flat triangular upper-bound rows
-        # (one level); large sets descend through conservative parent
-        # groups rather than comparing every pair of fine block bounds.
-        diameter = _corner_hierarchical_maximum(
-            bounds, seed, diameter, exact, cancelled)
-    else:
-        for a in range(block_count):
+
+    for a in range(block_count):
+        _check_cancelled(cancelled)
+        left = get_block(a)
+        # Each unordered block pair occurs once (diagonal included).
+        # Bound rows are tiled as well: a small requested corner chunk
+        # must not imply an unbounded intermediate block-pair matrix.
+        for first in range(a, block_count, _CORNER_BOUND_ROW):
             _check_cancelled(cancelled)
-            for b in range(a, block_count):
-                diameter = max(diameter, exact(a, b))
+            end = min(first + _CORNER_BOUND_ROW, block_count)
+            if bounds is None:
+                upper = None
+                candidates = range(end - first)
+            else:
+                upper = _corner_block_upper(bounds[a], bounds[first:end].transpose(1, 0, 2))
+                candidates = np.flatnonzero(upper >= diameter)
+            for i in candidates:
+                # The lower bound may have improved since this row was
+                # computed. Do not evaluate a previously seeded pair twice.
+                b = first + int(i)
+                if bounds is not None and ((a == 0 and b == block_count - 1)
+                                           or upper[i] < diameter):
+                    continue
+                _check_cancelled(cancelled)
+                diameter = max(diameter, _corner_block_diameter(*left, *get_block(b)))
     _check_cancelled(cancelled)
     if not math.isfinite(diameter) or diameter <= 0:
         raise GeometryEvaluationError("reference diameter must be finite and positive")

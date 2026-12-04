@@ -208,31 +208,6 @@ class TestSurfaceMetrics(unittest.TestCase):
                     self.assertEqual(scored["Q"], 0.)
                     self.assertEqual(scored["C"], 0.)
 
-    def test_tiny_reference_diameter_rounds_once_with_block_pruning(self):
-        from rgformer import metrics
-
-        unit = float(np.nextafter(0., 1.))
-        # The maximum corner difference is exactly (2,2,2) quanta;
-        # sqrt(12) is strictly between 3 and 3.5, so it rounds to 3.
-        # Each half dimension is exactly representable, isolating the
-        # shared norm defect from half-size and transform rounding.
-        first = board((0., 0., 0.), (2*unit, 2*unit, 2*unit))
-        second = board((0., 0., 2*unit), (2*unit, 2*unit, 2*unit))
-        ref = geometry(first, second)
-        cfg = rules(surface_grid_size=1, surface_tolerance_ratio=1.,
-                    volume_iou=False)
-        actual = evaluate_geometry(ref, ref, cfg, chunks=SMALL)
-        self.assertEqual(actual["reference_diameter"], 3*unit)
-        self.assertEqual(actual["surface_tolerance"], 3*unit)
-        self.assertEqual(actual["F"], 1.)
-        # More than 64 corners forces the actual bounded triangular
-        # search; repeated plates do not change the true maximum.
-        repeated = geometry(*([second, first]*10))
-        plates = metrics._PlateSet.read(repeated, reference=True)
-        for chunk in (2, 7, 32, 128):
-            with self.subTest(chunk=chunk):
-                self.assertEqual(metrics._reference_diameter(plates, chunk), 3*unit)
-
     def test_wide_exponent_compensation_preserves_subnormal_surface_gap(self):
         from fractions import Fraction
         from rgformer import metrics
@@ -3042,552 +3017,157 @@ class TestSurfaceMetrics(unittest.TestCase):
         self.assertGreater(pairs, 0)
 
     @staticmethod
-    def _unpruned_reference_diameter(params):
-        """EC-34 relative-corner formula, exhaustively evaluated for small sets."""
-        signs = np.array([[-1., -1.], [-1., 1.], [1., -1.], [1., 1.]])
-        uv = params["extent"][:, None, :] * .5 * signs[None]
-        offsets = np.einsum("nki,nji->nkj", uv,
-                            params["rotation"][:, :, :2]).reshape(-1, 3)
-        centers = np.repeat(params["center"], 4, axis=0)
-        delta = (offsets[:, None] - offsets[None]) + (centers[:, None] - centers[None])
-        return float(np.hypot(np.hypot(delta[..., 0], delta[..., 1]),
-                              delta[..., 2]).max())
+    def _literal_reference_diameter(params):
+        """Independent ordinary-coordinate oracle, in bounded distance slabs."""
+        from scipy.spatial.distance import cdist
+        corners = np.array([
+            center + frame @ np.array([a * extent[0] / 2, b * extent[1] / 2, 0.])
+            for center, frame, extent in zip(params["center"], params["rotation"],
+                                             params["extent"])
+            for a in (-1., 1.) for b in (-1., 1.)])
+        return max(float(cdist(corners[i:i+128], corners[j:j+128]).max())
+                   for i in range(0, len(corners), 128)
+                   for j in range(i, len(corners), 128))
 
-    def test_reference_diameter_pruning_preserves_exhaustive_corner_maximum(self):
+    def test_reference_diameter_analytic_rotated_and_translated(self):
         from rgformer import metrics
-        rng = np.random.default_rng(3501)
-        plates = [board(tuple(rng.normal(size=3)), tuple(rng.uniform(.05, 2., size=3)),
-                        rotation(*rng.uniform(-2., 2., size=2))) for _ in range(35)]
-        # Include a D4-equivalent swapped frame and exact duplicates.
+        R = rotation(.73, -.42)
+        one = geometry(board((12., -7., 3.), (3., 4., .25), R))
+        translated = geometry(board((2.**55, -2.**55, 2.**55), (3., 4., 17.), R))
+        # A single board's middle-plane diagonal ignores thickness and
+        # remains intact when world coordinates cannot resolve its corners.
+        for params in (one, translated):
+            ref = metrics._PlateSet.read(params, reference=True)
+            for chunk in (1, 3, 512):
+                self.assertAlmostEqual(metrics._reference_diameter(ref, chunk), 5., places=12)
+        two = geometry(board((0., 0., 0.), (3., 4., .25), R),
+                       board(tuple(R[:, 2]*12.), (3., 4., 9.), R))
+        ref = metrics._PlateSet.read(two, reference=True)
+        self.assertAlmostEqual(metrics._reference_diameter(ref, 3), 13., places=12)
+
+    def test_reference_diameter_matches_exhaustive_rotated_corners(self):
+        from rgformer import metrics
+        rng = np.random.default_rng(407)
+        plates = [board(tuple(rng.normal(size=3)*3.),
+                        tuple(rng.uniform(.05, 2., size=3)),
+                        rotation(*rng.uniform(-2., 2., size=2))) for _ in range(91)]
         c, size, R = plates[7]
         equivalent = R[:, [1, 0, 2]].copy()
         equivalent[:, 2] *= -1
         plates.extend([board(c, (size[1], size[0], size[2]), equivalent), plates[7]])
-        base = geometry(*plates)
-        # Separate center/offset arithmetic also at large common translations
-        # with sub-ULP dimensions, and at extreme but finite binary scales.
-        cases = [base]
-        for exponent in (-1070, -450, 450, 970):
-            params = {k: v.copy() for k, v in base.items()}
-            for k in ("center", "extent", "thickness"):
-                params[k] = np.ldexp(params[k], exponent)
-            # Very small positive dimensions must remain positive.
-            params["extent"] = np.maximum(params["extent"], np.nextafter(0., 1.))
-            params["thickness"] = np.maximum(params["thickness"], np.nextafter(0., 1.))
-            cases.append(params)
-        common = {k: v.copy() for k, v in base.items()}
-        common["center"][:] = [2.**500, -2.**499, 2.**498]
-        cases.append(common)
+        params = geometry(*plates)
+        expected = self._literal_reference_diameter(params)
         perm = rng.permutation(len(plates))
-        with np.errstate(over="raise", invalid="raise", under="ignore"):
-            for i, case in enumerate(cases):
-                want = self._unpruned_reference_diameter(case)
-                self.assertGreater(want, 0.)
-                for ordered in (case, {k: v[perm] for k, v in case.items()}):
-                    ref = metrics._PlateSet.read(ordered, reference=True)
-                    for chunk in (1, 7, 16, 64, 512):
-                        with self.subTest(case=i, chunk=chunk):
-                            self.assertEqual(metrics._reference_diameter(ref, chunk), want)
-        # The production public entry must retain the exact same diameter
-        # and tolerance, even when a generation failed and is not scored.
-        expected = self._unpruned_reference_diameter(base)
+        for order in (params, {k: v[perm] for k, v in params.items()}):
+            ref = metrics._PlateSet.read(order, reference=True)
+            for chunk in (1, 7, 16, 64, 512, 2048):
+                with self.subTest(chunk=chunk):
+                    self.assertAlmostEqual(metrics._reference_diameter(ref, chunk), expected,
+                                           delta=expected*2.e-14)
         cfg = rules(surface_grid_size=2)
-        result = evaluate_geometry(geometry(), base, cfg, termination="timeout",
+        actual = evaluate_geometry(geometry(), params, cfg, termination="timeout",
                                    chunks=GeometryChunks(corners=16))
-        self.assertEqual(result["reference_diameter"], expected)
-        self.assertEqual(result["surface_tolerance"],
-                         expected * cfg["surface_tolerance_ratio"])
-        self.assertEqual(result["geometry_status"], "generation_failed")
+        self.assertAlmostEqual(actual["reference_diameter"], expected, delta=expected*2.e-14)
+        self.assertEqual(actual["surface_tolerance"],
+                         actual["reference_diameter"]*cfg["surface_tolerance_ratio"])
+        self.assertEqual(actual["geometry_status"], "generation_failed")
 
-    def test_reference_diameter_uncertain_bounds_use_exact_narrow_phase(self):
+    def test_reference_diameter_large_rotated_bank_matches_direct(self):
         from rgformer import metrics
-        # A bounding box may combine mutually exclusive axis extrema.
-        # Actual axis-cluster separations fit, but the box diagonal does not.
-        fmax = np.finfo(np.float64).max
-        high = fmax * .7
-        size = (2.**970, 2.**969, 2.**968)
-        plates = [board((0., 0., 0.), size)]
-        for axis in range(3):
-            center = np.zeros(3)
-            center[axis] = high
-            plates.extend(board(center, size, rotation(.2*i, .1*i))
-                          for i in range(8))
-        params = geometry(*plates)
-        ref = metrics._PlateSet.read(params, reference=True)
-        with np.errstate(over="raise", invalid="raise", under="ignore"):
-            expected = self._unpruned_reference_diameter(params)
-            self.assertTrue(math.isfinite(expected))
-            original_upper = metrics._corner_block_upper
-            uncertain = [0]
-
-            def tracked_upper(left, right):
-                upper = original_upper(left, right)
-                uncertain[0] += np.count_nonzero(np.isinf(upper))
-                return upper
-
-            with patch.object(metrics, "_corner_block_upper", tracked_upper):
-                self.assertEqual(metrics._reference_diameter(ref, 13), expected)
-            self.assertGreater(uncertain[0], 0)
-            # If the exact arithmetic really overflows, it is still an error,
-            # not an approximate finite diameter accepted by pruning.
-            invalid = {k: v.copy() for k, v in params.items()}
-            invalid["center"][-1] = [-high, 0., 0.]
-            bad = metrics._PlateSet.read(invalid, reference=True)
-            with self.assertRaises(GeometryEvaluationError):
-                metrics._reference_diameter(bad, 13)
-            # Direct interval comparison on near-cancelling center/offset
-            # pairs: separate extrema must bound the original rounded sum.
-            left_c = np.array([[2.**500, 0., 0.], [2.**500, 2.**-450, 0.]])
-            left_o = np.array([[-2.**499, 2.**-450, 0.], [-2.**499, 0., 0.]])
-            right_c = np.array([[2.**499, 0., 0.], [2.**499, -2.**-450, 0.]])
-            right_o = np.array([[0., 0., 2.**-450], [0., 0., -2.**-450]])
-            bound = metrics._corner_block_upper(
-                metrics._corner_block_bounds(left_c, left_o),
-                metrics._corner_block_bounds(right_c, right_o))
-            exact = metrics._corner_block_diameter(left_c, left_o, right_c, right_o)
-            self.assertGreater(exact, 0.)
-            self.assertGreaterEqual(float(bound), exact)
-
-    def test_reference_diameter_prunes_shuffled_clusters_and_cancels(self):
-        from rgformer import metrics
-        rng = np.random.default_rng(3502)
-        plates = [board((float(i)*2., .04*math.sin(i), .03*math.cos(i)),
-                        (1.2, .8, .2), rotation(.1*i, .02*i))
-                  for i in rng.permutation(128)]
-        params = geometry(*plates)
-        ref = metrics._PlateSet.read(params, reference=True)
-        expected = self._unpruned_reference_diameter(params)
-        original = metrics._corner_block_diameter
-        for chunk in (16, 128):
-            calls = []
-
-            def measured(lc, lo, rc, ro):
-                self.assertLessEqual(len(lc), chunk)
-                self.assertLessEqual(len(rc), chunk)
-                calls.append(len(lc)*len(rc))
-                return original(lc, lo, rc, ro)
-
-            with patch.object(metrics, "_corner_block_diameter", measured):
-                self.assertEqual(metrics._reference_diameter(ref, chunk), expected)
-            count = 4 * len(plates)
-            old_pairs = (count*count + count*chunk)//2  # divisible here
-            self.assertLess(sum(calls), old_pairs//4)
-            self.assertGreater(sum(calls), 0)
-        # Cancel after an actual narrow phase completes, rather than by a
-        # brittle count of how many times the callback happens to be polled.
-        stop = [False]
-
-        def cancel_after_distance(*args):
-            value = original(*args)
-            stop[0] = True
-            return value
-
-        with patch.object(metrics, "_corner_block_diameter", cancel_after_distance):
-            with self.assertRaises(KeyboardInterrupt):
-                evaluate_geometry(geometry(), params, rules(),
-                                  chunks=GeometryChunks(corners=16),
-                                  cancelled=lambda: stop[0])
-
-    def test_reference_diameter_hierarchy_prunes_broad_phase(self):
-        from rgformer import metrics
-        rng = np.random.default_rng(320)
-        plates = [board((float(i)*2., .04*math.sin(i), .03*math.cos(i)),
-                        (1.2, .8, .2), rotation(.1*i, .02*i))
-                  for i in rng.permutation(161)]
-        params = geometry(*plates)
-        expected = self._unpruned_reference_diameter(params)
-        original_upper = metrics._corner_block_upper
-        original_exact = metrics._corner_block_diameter
-        with np.errstate(over="raise", invalid="raise", under="ignore"):
-            # Ragged final blocks and multiple parent levels. The public
-            # failed-prediction path still needs the true reference scale.
-            for chunk in (2, 7):
-                stats = [0, 0]
-
-                def count_upper(left, right):
-                    values = original_upper(left, right)
-                    stats[0] += values.size
-                    self.assertLessEqual(values.size, metrics._CORNER_BOUND_FANOUT)
-                    return values
-
-                def count_exact(lc, lo, rc, ro):
-                    self.assertLessEqual(len(lc), chunk)
-                    self.assertLessEqual(len(rc), chunk)
-                    stats[1] += len(lc) * len(rc)
-                    return original_exact(lc, lo, rc, ro)
-
-                with self.subTest(chunk=chunk), \
-                        patch.object(metrics, "_corner_block_upper", count_upper), \
-                        patch.object(metrics, "_corner_block_diameter", count_exact):
-                    result = evaluate_geometry(
-                        geometry(), params, rules(), termination="timeout",
-                        chunks=GeometryChunks(corners=chunk))
-                    self.assertEqual(result["geometry_status"], "generation_failed")
-                    self.assertEqual(result["reference_diameter"], expected)
-                    self.assertEqual(result["surface_tolerance"],
-                                     expected * rules()["surface_tolerance_ratio"])
-                    blocks = math.ceil(4 * len(plates) / chunk)
-                    flat_pairs = blocks * (blocks + 1) // 2
-                    self.assertLess(stats[0], flat_pairs // 4)
-                    self.assertGreater(stats[1], 0)
-
-    def test_reference_diameter_hierarchy_uncertain_ranges_and_cancel(self):
-        from rgformer import metrics
-        fmax = np.finfo(np.float64).max
-        high = fmax * .7
-        size = (2.**970, 2.**969, 2.**968)
-        plates = [board((0., 0., 0.), size)]
-        # Mutually exclusive extreme coordinates: some enclosing boxes
-        # overflow, while every actual pairwise distance remains finite.
-        for axis in range(3):
-            center = np.zeros(3)
-            center[axis] = high
-            plates.extend(board(center, size, rotation(.2*i, .1*i))
-                          for i in range(19))
-        params = geometry(*plates)
-        original_upper = metrics._corner_block_upper
-        uncertain = [0]
-
-        def track_upper(left, right):
-            values = original_upper(left, right)
-            uncertain[0] += np.count_nonzero(np.isinf(values))
-            return values
-
-        with np.errstate(over="raise", invalid="raise", under="ignore"):
-            expected = self._unpruned_reference_diameter(params)
-            self.assertTrue(math.isfinite(expected))
-            ref = metrics._PlateSet.read(params, reference=True)
-            with patch.object(metrics, "_corner_block_upper", track_upper):
-                self.assertEqual(metrics._reference_diameter(ref, 2), expected)
-            self.assertGreater(uncertain[0], 0)
-
-            # True overflow in a descendant, not in the opposite-end
-            # seed. The x-extreme boards alone have a finite distance.
-            plates = ([board((-fmax*.49, 0., 0.), size)] * 18 +
-                      [board((-fmax*.46, -fmax*.44, 0.), size)] * 18 +
-                      [board((fmax*.46, fmax*.44, 0.), size)] * 18 +
-                      [board((fmax*.49, 0., 0.), size)] * 18)
-            bad = metrics._PlateSet.read(geometry(*plates), reference=True)
-            original_exact = metrics._corner_block_diameter
-            completed = []
-
-            def track_exact(*args):
-                value = original_exact(*args)
-                completed.append(value)
-                return value
-
-            with patch.object(metrics, "_corner_block_diameter", track_exact):
-                with self.assertRaisesRegex(GeometryEvaluationError, "diameter"):
-                    metrics._reference_diameter(bad, 2)
-            self.assertGreater(len(completed), 0)
-            self.assertTrue(math.isfinite(completed[0]))
-
-            # A cancellation raised during broad-phase evaluation must
-            # not be lost even if no subsequent exact pair is needed.
-            stop = [False]
-
-            def cancel_after_upper(left, right):
-                values = original_upper(left, right)
-                stop[0] = True
-                return values
-
-            with patch.object(metrics, "_corner_block_upper", cancel_after_upper):
-                with self.assertRaises(KeyboardInterrupt):
-                    metrics._reference_diameter(ref, 2, cancelled=lambda: stop[0])
-
-    def test_reference_diameter_streamed_order_and_corner_identity(self):
-        from rgformer import metrics
-        rng = np.random.default_rng(321)
-        # Non-symmetric rotations, ragged slabs/tiles, repeated centers and
-        # actual tied sort keys (including signed zero). Preserve corner
-        # identity even when different signs of one board sort far apart.
-        plates = [
-            board(rng.normal(size=3), tuple(rng.uniform(.01, 2., size=3)),
-                  rotation(rng.normal(), rng.normal()))
-            for _ in range(73)]
-        plates += [board((0., -0., 0.), (2., 1., .1)),
-                   board((-0., 0., -0.), (2., 1., .1))]
-        for shift in (np.zeros(3), np.array([2.**55, -2.**56, 2.**54])):
-            params = geometry(*plates)
-            params["center"] += shift
-            ref = metrics._PlateSet.read(params, reference=True)
-            # Independent reproduction of the pre-streamed corner formula.
-            signs = np.array([[-1., -1.], [-1., 1.], [1., -1.], [1., 1.]])
-            uv = ref.extent[:, None, :] * 0.5 * signs[None, :, :]
-            offsets = np.einsum("nki,nji->nkj", uv,
-                                ref.rotation[:, :, :2]).reshape(-1, 3)
-            centers = np.repeat(ref.center, 4, axis=0)
-            order = metrics._corner_search_order(centers, offsets)
-            expected = metrics._reference_diameter(ref, 13)
-            with self.subTest(shift=shift), \
-                    patch.object(metrics, "_CORNER_STREAM_PLATES", 7):
-                streamed = metrics._reference_corner_order(ref, None)
-                np.testing.assert_array_equal(streamed, order)
-                for first in range(0, len(order), 13):
-                    ids = streamed[first:first+13]
-                    c, o = metrics._reference_corner_block(ref, ids)
-                    np.testing.assert_array_equal(
-                        c.view(np.uint64), centers[ids].view(np.uint64))
-                    np.testing.assert_array_equal(
-                        o.view(np.uint64), offsets[ids].view(np.uint64))
-                # Normal EOS/failed paths share the same true reference
-                # diameter, inclusive tolerance, and failure classification.
-                result = evaluate_geometry(
-                    geometry(), params, rules(), termination="timeout",
-                    chunks=GeometryChunks(corners=13))
-                self.assertEqual(result["reference_diameter"], expected)
-                self.assertEqual(result["surface_tolerance"],
-                                 expected * rules()["surface_tolerance_ratio"])
-                self.assertEqual(result["geometry_status"], "generation_failed")
-                # The uncertain-key fallback keeps original corner order.
-                with patch.object(metrics, "_reference_corner_order",
-                                  return_value=None):
-                    self.assertEqual(metrics._reference_diameter(ref, 13), expected)
-
-    def test_reference_diameter_streamed_large_workspace_and_release(self):
-        import gc
-        from rgformer import metrics
-        rng = np.random.default_rng(3211)
-        count = metrics._CORNER_STREAM_PLATES + 3
-        centers = np.zeros((count, 3), dtype=np.float64)
-        centers[:, 0] = rng.permutation(count) * 2.
-        centers[:, 1] = np.sin(centers[:, 0]) * .1
-        params = {
-            "center": centers,
-            "rotation": np.broadcast_to(rotation(.7, -.2),
-                                         (count, 3, 3)).copy(),
-            "extent": np.broadcast_to([1.2, .7], (count, 2)).copy(),
-            "thickness": np.full((count, 1), .2),
-        }
-        ref = metrics._PlateSet.read(params, reference=True)
-        chunk = 127  # deliberately ragged final tile
-        with patch.object(metrics, "_CORNER_STREAM_PLATES", count):
-            expected = metrics._reference_diameter(ref, chunk)
-        original_order = metrics._reference_corner_order
-        original_block = metrics._reference_corner_block
-        original_offsets = metrics._reference_corner_offsets
-        refs = []
-        offset_rows = []
-        block_rows = []
-
-        def tracked_order(*args):
-            order = original_order(*args)
-            refs.append(weakref.ref(order))
-            return order
-
-        def tracked_offsets(extent, rotation):
-            offset_rows.append(len(extent))
-            return original_offsets(extent, rotation)
-
-        def tracked_block(ref, ids):
-            c, o = original_block(ref, ids)
-            block_rows.append(len(ids))
-            refs.extend((weakref.ref(c), weakref.ref(o)))
-            return c, o
-
-        was_enabled = gc.isenabled()
-        gc.disable()
-        try:
-            with patch.object(metrics, "_reference_corner_order", tracked_order), \
-                    patch.object(metrics, "_reference_corner_offsets", tracked_offsets), \
-                    patch.object(metrics, "_reference_corner_block", tracked_block):
-                self.assertEqual(metrics._reference_diameter(ref, chunk), expected)
-            # Returning normally releases the permutation and all materialized
-            # corner blocks without depending on a later cyclic-GC pass.
-            self.assertTrue(refs)
-            self.assertTrue(all(r() is None for r in refs))
-        finally:
-            if was_enabled:
-                gc.enable()
-        self.assertGreater(len(block_rows), 1)
-        self.assertLessEqual(max(block_rows), chunk)
-        self.assertLessEqual(max(offset_rows),
-                             max(chunk, metrics._CORNER_STREAM_PLATES))
-        self.assertLess(max(offset_rows), count)
-
-    def test_reference_diameter_streamed_late_validation_and_cancel(self):
-        from rgformer import metrics
-        params = geometry(*[board((float(i), 0., 0.)) for i in range(31)])
-        ref = metrics._PlateSet.read(params, reference=True)
-        original_offsets = metrics._reference_corner_offsets
-        stop = [False]
-
-        def cancel_after_slab(*args):
-            value = original_offsets(*args)
-            stop[0] = True
-            return value
-
-        with patch.object(metrics, "_CORNER_STREAM_PLATES", 5):
-            with patch.object(metrics, "_reference_corner_offsets", cancel_after_slab):
-                with self.assertRaises(KeyboardInterrupt):
-                    metrics._reference_diameter(ref, 3, cancelled=lambda: stop[0])
-
-            # All offsets, including the last ragged slab, must be validated
-            # before a seed or any bound can produce a diameter. An invalid
-            # stored rotation is not repaired or silently dropped by streaming.
-            invalid = {key: val.copy() for key, val in params.items()}
-            invalid["extent"][-1] = np.finfo(np.float64).max
-            invalid["rotation"][-1, :, :2] = 2.
-            bad = metrics._PlateSet.read(invalid, reference=True)
-            with np.errstate(over="ignore", invalid="ignore"), \
-                    patch.object(metrics, "_corner_block_diameter",
-                                 side_effect=AssertionError("premature exact pair")):
-                with self.assertRaisesRegex(GeometryEvaluationError, "corner offsets"):
-                    metrics._reference_diameter(bad, 3)
-
-            # Finite extreme values can yield uncertain parent bounds; an
-            # actual unrepresentable distance still raises, not a finite seed.
-            fmax = np.finfo(np.float64).max
-            invalid = {key: val.copy() for key, val in params.items()}
-            invalid["center"][0, 0] = -fmax * .8
-            invalid["center"][-1, 0] = fmax * .8
-            bad = metrics._PlateSet.read(invalid, reference=True)
-            with np.errstate(over="raise", invalid="raise", under="ignore"):
-                with self.assertRaisesRegex(GeometryEvaluationError, "diameter"):
-                    metrics._reference_diameter(bad, 3)
-
-    def test_reference_diameter_default_exact_workspace(self):
-        from rgformer import metrics
-        # Both the small triangular path and the hierarchical seed/visit
-        # path must use bounded exact tiles. Keep the actual default chunk.
-        chunk = GeometryChunks().corners
-        self.assertEqual(chunk, 512)
-        kernel = metrics._corner_block_diameter
-        for n in (131, 384):
-            params = geometry(*[
-                board((float(i)*2., math.sin(i)*.3, math.cos(i)*.2),
-                      (1.2, .7, .1), rotation(.13*i, -.07*i))
-                for i in range(n)])
-            ref = metrics._PlateSet.read(params, reference=True)
-            calls = []
-            def observe(lc, lo, rc, ro):
-                calls.append(len(lc)*len(rc))
-                return kernel(lc, lo, rc, ro)
-            with patch.object(metrics, "_corner_block_diameter", observe):
-                with patch.object(metrics, "_CORNER_DENSE_MAX_PAIRS", chunk*chunk):
-                    expected = metrics._reference_diameter(ref, chunk)
-                old = calls[:]
-                calls.clear()
-                actual = metrics._reference_diameter(ref, chunk)
-            with self.subTest(n=n):
-                self.assertEqual(actual, expected)
-                self.assertEqual(max(old), chunk*chunk)
-                self.assertEqual(sum(calls), sum(old))
-                self.assertLessEqual(max(calls), metrics._CORNER_DENSE_MAX_PAIRS)
-                self.assertGreater(len(calls), len(old))
-
-    def test_reference_diameter_exact_tiles_keep_relative_words_and_tails(self):
-        from rgformer import metrics
-        rng = np.random.default_rng(344)
-        kernel = metrics._corner_block_diameter
-        for nl, nr in ((37, 83), (1, 83), (83, 1), (7, 11)):
-            for scale in (0, -1070):
-                c1, c2 = [np.broadcast_to([2.**500, -2.**499, 2.**498],
-                                         (n, 3)).copy() for n in (nl, nr)]
-                o1, o2 = [np.ldexp(rng.integers(-8, 9, size=(n, 3)).astype(
-                    np.float64), scale) for n in (nl, nr)]
-                expected = kernel(c1, o1, c2, o2)
-                seen = []
-                def observe(lc, lo, rc, ro):
-                    self.assertTrue(np.shares_memory(lc, c1))
-                    self.assertTrue(np.shares_memory(lo, o1))
-                    self.assertTrue(np.shares_memory(rc, c2))
-                    self.assertTrue(np.shares_memory(ro, o2))
-                    seen.append(len(lc)*len(rc))
-                    return kernel(lc, lo, rc, ro)
-                with self.subTest(nl=nl, nr=nr, scale=scale), \
-                        patch.object(metrics, "_CORNER_DENSE_MAX_PAIRS", 31), \
-                        patch.object(metrics, "_corner_block_diameter", observe):
-                    actual = metrics._corner_dense_maximum(c1, o1, c2, o2, None)
-                    self.assertEqual(actual, expected)
-                    self.assertEqual(sum(seen), nl*nr)
-                    self.assertLessEqual(max(seen), 31)
-
-    def test_reference_diameter_exact_tiles_keep_late_range_errors_and_cancel(self):
-        from rgformer import metrics
-        kernel = metrics._corner_block_diameter
-        fmax = np.finfo(np.float64).max
-        for mode in ("center", "offset", "norm"):
-            lc, lo = np.zeros((7, 3)), np.zeros((7, 3))
-            rc, ro = np.zeros((11, 3)), np.zeros((11, 3))
-            # A nonzero finite maximum in the first tile cannot suppress
-            # a true arithmetic failure in a late two-axis tail.
-            lo[0, 0] = 1.
-            if mode == "center":
-                lc[-1, 0], rc[-1, 0] = .8*fmax, -.8*fmax
-            elif mode == "offset":
-                lo[-1, 0], ro[-1, 0] = .8*fmax, -.8*fmax
-            else:
-                lc[-1, :2], rc[-1, :2] = .4*fmax, -.4*fmax
-            for err in ("raise", "ignore"):
-                seen = []
-                def observe(*args):
-                    value = kernel(*args)
-                    seen.append(value)
-                    return value
-                with self.subTest(mode=mode, err=err), \
-                        np.errstate(over=err, invalid=err, under="ignore"), \
-                        patch.object(metrics, "_CORNER_DENSE_MAX_PAIRS", 6), \
-                        patch.object(metrics, "_corner_block_diameter", observe):
-                    with self.assertRaises(GeometryEvaluationError):
-                        metrics._corner_dense_maximum(lc, lo, rc, ro, None)
-                    self.assertGreater(seen[0], 0.)
-                    self.assertGreater(len(seen), 1)
-        calls = []
-        def cancel_after_first(*args):
-            value = kernel(*args)
-            calls.append(value)
-            return value
-        with patch.object(metrics, "_CORNER_DENSE_MAX_PAIRS", 6), \
-                patch.object(metrics, "_corner_block_diameter", cancel_after_first):
-            with self.assertRaises(KeyboardInterrupt):
-                metrics._corner_dense_maximum(np.zeros((7, 3)), np.zeros((7, 3)),
-                                              np.zeros((11, 3)), np.zeros((11, 3)),
-                                              lambda: bool(calls))
-        self.assertEqual(len(calls), 1)
-
-    def test_reference_diameter_exact_tiles_streamed_and_shared_evaluation(self):
-        from rgformer import metrics
-        # Exercise the real streamed order/cache implementation with
-        # intentionally small internal admission/workspace policies.
+        rng = np.random.default_rng(408)
         params = geometry(*[
-            board((i*.3, math.sin(i), math.cos(i)),
-                  (1.2, .7, .2), rotation(.2*i, -.1*i)) for i in range(137)])
+            board(tuple(rng.uniform(-30., 30., size=3)),
+                  tuple(rng.uniform(.2, 4., size=3)), rotation(*rng.uniform(-2., 2., 2)))
+            for _ in range(700)])
+        expected = self._literal_reference_diameter(params)
         ref = metrics._PlateSet.read(params, reference=True)
-        chunk = 64
-        expected = metrics._reference_diameter(ref, chunk)
-        calls, blocks = [], []
-        kernel, get_block = metrics._corner_block_diameter, metrics._reference_corner_block
-        def observe(lc, lo, rc, ro):
-            calls.append(len(lc)*len(rc))
-            return kernel(lc, lo, rc, ro)
-        def observe_block(*args):
-            blocks.append(len(args[1]))
-            return get_block(*args)
-        with patch.object(metrics, "_CORNER_STREAM_PLATES", 7), \
-                patch.object(metrics, "_CORNER_DENSE_MAX_PAIRS", 127), \
-                patch.object(metrics, "_corner_block_diameter", observe), \
-                patch.object(metrics, "_reference_corner_block", observe_block):
-            self.assertEqual(metrics._reference_diameter(ref, chunk), expected)
-        self.assertGreater(len(blocks), 1)
-        self.assertLessEqual(max(blocks), chunk)
-        self.assertLessEqual(max(calls), 127)
-        self.assertGreater(len(calls), len(blocks))
+        for chunk in (127, 512):
+            actual = metrics._reference_diameter(ref, chunk)
+            self.assertAlmostEqual(actual, expected, delta=expected*2.e-14)
 
-        a = board((.1, -.2, .05), (2., 1.4, .5), rotation(.25, -.15))
-        b = board((.9, .1, .1), (1.3, .9, .4), rotation(-.2, .35))
-        c = board((2.4, .1, .3), (.8, 1., .6), rotation(.3, .1))
-        pred, ref = geometry(a, b), geometry(a, c, c)
-        cfg = rules(volume_iou=False, surface_grid_size=5)
-        for termination in ("eos", "timeout"):
-            expected = evaluate_geometry(pred, ref, cfg, termination=termination)
-            with patch.object(metrics, "_CORNER_DENSE_MAX_PAIRS", 17), \
-                    patch.object(metrics, "_corner_block_diameter", observe):
-                calls.clear()
-                actual = evaluate_geometry(pred, ref, cfg, termination=termination)
-            self.assertEqual(actual, expected)
-            self.assertGreater(len(calls), 1)
-            self.assertLessEqual(max(calls), 17)
+    def test_reference_diameter_large_bank_bounded_and_pruned(self):
+        from rgformer import metrics
+        rng = np.random.default_rng(409)
+        count = 4099
+        params = geometry(*[
+            board((float(i)*2., 0., 0.), (1.25, .75, .2))
+            for i in rng.permutation(count)])
+        ref = metrics._PlateSet.read(params, reference=True)
+        expected = math.hypot((count-1)*2.+1.25, .75)
+        kernel = metrics._corner_block_diameter
+        offsets = metrics._reference_corner_offsets
+        upper = metrics._corner_block_upper
+        pair_counts, slab_counts, row_counts = [], [], []
+
+        def measured(lc, lo, rc, ro):
+            pair_counts.append(len(lc)*len(rc))
+            return kernel(lc, lo, rc, ro)
+
+        def measured_offsets(extent, rotation):
+            slab_counts.append(len(extent))
+            return offsets(extent, rotation)
+
+        def measured_upper(left, right):
+            result = upper(left, right)
+            row_counts.append(result.size)
+            return result
+
+        with patch.object(metrics, "_corner_block_diameter", measured), \
+                patch.object(metrics, "_reference_corner_offsets", measured_offsets), \
+                patch.object(metrics, "_corner_block_upper", measured_upper):
+            actual = metrics._reference_diameter(ref, 4096)
+        self.assertAlmostEqual(actual, expected, delta=expected*2.e-14)
+        self.assertEqual(sum(slab_counts), count)
+        self.assertLessEqual(max(slab_counts), metrics._CORNER_BUILD_PLATES)
+        self.assertLessEqual(max(pair_counts), metrics._CORNER_DENSE_MAX_PAIRS)
+        self.assertLessEqual(max(row_counts), metrics._CORNER_BOUND_ROW)
+        self.assertLess(sum(pair_counts), (count*4)**2//20)
+
+    def test_reference_diameter_cancellation_and_invalid_pruned_bank(self):
+        from rgformer import metrics
+        params = geometry(*[board((float(i)*2., .1*i, 0.), (1., 2., .25))
+                            for i in range(100)])
+        ref = metrics._PlateSet.read(params, reference=True)
+        kernel = metrics._corner_block_diameter
+        stop = [False]
+
+        def cancel_after_pair(*args):
+            value = kernel(*args)
+            stop[0] = True
+            return value
+
+        with patch.object(metrics, "_corner_block_diameter", cancel_after_pair):
+            with self.assertRaisesRegex(KeyboardInterrupt, "geometry evaluation cancelled"):
+                metrics._reference_diameter(ref, 16, cancelled=lambda: stop[0])
+        # A real nonrepresentable diameter must fail, even on the
+        # spatially ordered path and when the prediction is already failed.
+        params["center"][0, 0] = -1.e308
+        params["center"][-1, 0] = 1.e308
+        with self.assertRaisesRegex(GeometryEvaluationError, "diameter"):
+            evaluate_geometry(geometry(), params, rules(), termination="timeout",
+                              chunks=GeometryChunks(corners=16))
+
+    def test_plate_parameter_bank_contract(self):
+        from rgformer import metrics
+        params = geometry(board(), board((1., 2., 3.)))
+        params["center"][0, 2] = 1.+2.**-40
+        ref = metrics._PlateSet.read(params, reference=True)
+        self.assertIs(ref.center, params["center"])
+        self.assertEqual(ref.center[0, 2], 1.+2.**-40)
+        self.assertEqual(ref.sizes.shape, (2, 3))
+        converted = metrics._PlateSet.read({k: v.astype(np.float32) for k,v in params.items()})
+        self.assertTrue(all(getattr(converted, k).dtype == np.float64 for k in params))
+        for key, invalid in (("center", np.zeros((2, 4))),
+                             ("rotation", np.eye(3)[None]),
+                             ("extent", np.zeros((2, 2))),
+                             ("thickness", np.full((2, 1), np.nan)),
+                             ("center", np.zeros((2, 3), dtype=bool))):
+            with self.subTest(key=key, shape=invalid.shape, dtype=invalid.dtype):
+                with self.assertRaises(GeometryEvaluationError):
+                    metrics._PlateSet.read({**params, key: invalid})
+        self.assertEqual(len(metrics._PlateSet.read(geometry())), 0)
+        with self.assertRaises(GeometryEvaluationError):
+            metrics._PlateSet.read(geometry(), reference=True)
 
     def test_invalid_reference_diameter_not_replaced(self):
         # The true separation itself exceeds float64, not merely the
