@@ -76,7 +76,6 @@ _CPU_GRID_BUILD_MIN_POINTS = 262144
 _CPU_GRID_BUILD_BLOCK_POINTS = 65536
 _CPU_REPRESENTATIVE_MIN_POINTS = 262144
 _CPU_REPRESENTATIVE_BLOCK_POINTS = 65536
-_CPU_SORTED_RUN_SELECTION_MIN_POINTS = 262144
 
 
 def _sampling_grid_block(xyz, scale):
@@ -219,20 +218,7 @@ def _cpu_grid_run_representatives(xyz, grid, order, first, lengths, grid_resolut
     return result
 
 
-def _cpu_sorted_grid_offsets(grid, order):
-    """Find grid-run starts without materializing a sorted coordinate bank."""
-    keys, permutation = grid.numpy(), order.numpy()
-    starts = [np.array([0], dtype=np.int64)]
-    block = _CPU_REPRESENTATIVE_BLOCK_POINTS
-    for lo in range(1, len(order), block):
-        hi = min(lo + block, len(order))
-        ordered = keys[permutation[lo - 1:hi]]
-        changed = np.any(ordered[1:] != ordered[:-1], axis=1)
-        starts.append(np.flatnonzero(changed) + lo)
-    return torch.from_numpy(np.concatenate(starts))
-
-
-def _cpu_sorted_run_selection(keys, order, capacity, seed):
+def _cpu_sorted_run_selection(keys, order, capacity, generator):
     """Count occupied grids and locate only the needed complete sorted runs.
 
     `keys` is the [N,3] integral-valued numeric grid bank. `order` is
@@ -241,19 +227,20 @@ def _cpu_sorted_run_selection(keys, order, capacity, seed):
     block owns the potential boundaries in [lo, hi), including comparison
     with the predecessor at lo-1. The first run always starts at zero.
 
-    Retain at most `capacity` starts while counting. If more are found,
-    keep just the per-block counts, draw the same sorted occupied-grid
-    ordinals as the old full-offset path, and revisit only blocks containing
-    requested starts or ends. In particular, singleton-heavy scans do not
-    allocate a full occupied-grid offset bank. No run is truncated.
+    For sparse output retain at most `capacity` starts while counting.
+    If more are found, keep per-block counts and revisit only the blocks
+    containing the selected boundaries. For dense output a single offset
+    bank costs less than replaying O(capacity) boundary requests. Both
+    modes use the same bounded boundary scan and independent draw.
     """
     key_bank = keys.numpy()
     permutation = order.numpy()
     n = permutation.size
     block = _CPU_REPRESENTATIVE_BLOCK_POINTS
     counts = np.empty((n - 1 + block - 1) // block, dtype=np.int64)
-    small = np.empty(capacity, dtype=np.int64)
-    small[0] = 0
+    retain_limit = n if capacity > n // 4 else capacity
+    retained = np.empty(retain_limit + 1, dtype=np.int64)
+    retained[0] = 0
     group_count = 1
 
     def changes(lo, hi):
@@ -263,15 +250,14 @@ def _cpu_sorted_run_selection(keys, order, capacity, seed):
     for bi, lo in enumerate(range(1, n, block)):
         hi = min(lo + block, n)
         changed = changes(lo, hi)
-        if small is not None:
+        if retained is not None:
             local = np.flatnonzero(changed)
             k = local.size
-            if group_count + k <= capacity:
-                small[group_count:group_count + k] = local + lo
+            if group_count + k <= retain_limit:
+                retained[group_count:group_count + k] = local + lo
             else:
-                # No complete-offset bank is needed on the over-capacity
-                # path. Release even the cached prefix before drawing.
-                small = None
+                # Sparse over-capacity: release the prefix before drawing.
+                retained = None
             del local
         else:
             k = np.count_nonzero(changed)
@@ -279,20 +265,23 @@ def _cpu_sorted_run_selection(keys, order, capacity, seed):
         group_count += k
         del changed
 
-    if small is not None:
-        # Equal/under-capacity paths need every occupied grid; no grid
-        # permutation is drawn. Return independent compact int64 storage.
-        first = small[:group_count].copy()
+    if retained is not None and group_count <= capacity:
+        # Equal/under-capacity paths draw no grid permutation.
+        first = retained[:group_count].copy()
         lengths = np.diff(first, append=n)
-        return group_count, torch.from_numpy(first), torch.from_numpy(lengths)
+        return torch.from_numpy(first), torch.from_numpy(lengths)
 
-    g = torch.Generator(device=keys.device).manual_seed(seed)
-    selected = torch.randperm(group_count, generator=g,
-                              device=keys.device)[:capacity].sort().values
+    selected = _draw_grid_ordinals(group_count, capacity, generator, keys.device)
     if group_count == n:
         # All runs are singleton, so the occupied ordinal is the sorted
         # position itself. There is no boundary bank or replay at all.
-        return group_count, selected, torch.ones_like(selected)
+        return selected, torch.ones_like(selected)
+    if retained is not None:
+        retained[group_count] = n
+        ordinals = selected.numpy()
+        first = retained[ordinals]
+        lengths = retained[ordinals + 1] - first
+        return torch.from_numpy(first), torch.from_numpy(lengths)
 
     # Locate the start and successor ordinal of each selected grid.
     # Ordinal 0 and the terminal sentinel are known without a replay.
@@ -326,35 +315,125 @@ def _cpu_sorted_run_selection(keys, order, capacity, seed):
 
     first = resolved[inverse[:capacity]]
     lengths = resolved[inverse[capacity:]] - first
-    return group_count, torch.from_numpy(first), torch.from_numpy(lengths)
+    return torch.from_numpy(first), torch.from_numpy(lengths)
 
 
-def _cpu_complement_positions(representatives, drawn):
-    """Map remaining-population ordinals to stable physical positions.
+def _draw_grid_ordinals(group_count, capacity, generator, device):
+    """Choose occupied cells without replacement, in stable cell order."""
+    return torch.randperm(group_count, generator=generator,
+                          device=device)[:capacity].sort().values
 
-    If r_i is the i-th excluded position (zero-based), r_i - i is the
-    number of remaining positions strictly before it. These boundaries
-    are nondecreasing, including repeated values for adjacent exclusions.
-    For a remaining-population ordinal j, the number of excluded positions
-    before its source position is upper_bound(r_i - i, j). Thus j plus
-    that count is exactly the j-th position of the old stable complement.
-    Only the requested ordinals are mapped; no full complement bank is
-    needed. Return fresh compact storage, not a view of the permutation.
+
+def _select_grid_runs(grid, order, capacity, generator):
+    """Return complete runs for all or randomly selected occupied cells."""
+    n = len(order)
+    if grid.device.type == "cpu" and n >= _CPU_REPRESENTATIVE_MIN_POINTS:
+        return _cpu_sorted_run_selection(grid, order, capacity, generator)
+
+    ordered = grid[order]
+    starts = torch.ones(n, dtype=torch.bool, device=grid.device)
+    starts[1:] = (ordered[1:] != ordered[:-1]).any(dim=-1)
+    del ordered
+    first = starts.nonzero(as_tuple=True)[0]
+    lengths = torch.diff(first, append=first.new_tensor([n]))
+    if len(first) > capacity:
+        selected = _draw_grid_ordinals(len(first), capacity, generator, grid.device)
+        first, lengths = first[selected], lengths[selected]
+    return first, lengths
+
+
+def _run_representatives(xyz, grid, order, first, lengths, grid_resolution):
+    """Find representatives only within the selected complete grid runs."""
+    if xyz.device.type == "cpu" and len(order) >= _CPU_REPRESENTATIVE_MIN_POINTS:
+        return _cpu_grid_run_representatives(
+            xyz, grid, order, first, lengths, grid_resolution)
+
+    groups = torch.repeat_interleave(
+        torch.arange(len(first), device=xyz.device), lengths)
+    if len(groups) == len(first):
+        return first  # Every selected cell contains exactly one point.
+    offsets = lengths.cumsum(0) - lengths
+    positions = (torch.arange(len(groups), device=xyz.device)
+                 + (first - offsets)[groups])
+    source = order[positions]
+    winners = _grid_representatives(
+        xyz[source], grid[source], groups, len(first), grid_resolution)
+    return positions[winners]
+
+
+def _random_fill(n, representatives, count, generator):
+    """Sample the stable complement without constructing a full index bank.
+
+    For sorted excluded position r_i, r_i - i is the number of remaining
+    records before it. The upper bound of a drawn remaining ordinal j in
+    those boundaries counts the excluded positions to skip. This works
+    for adjacent exclusions and retains independent duplicate records.
     """
-    boundaries = representatives - torch.arange(
-        representatives.numel(), dtype=torch.long, device=representatives.device)
+    device = representatives.device
+    drawn = torch.randperm(n - len(representatives), generator=generator,
+                           device=device)[:count]
+    boundaries = representatives - torch.arange(len(representatives), device=device)
     return torch.searchsorted(boundaries, drawn, right=True).add_(drawn)
 
 
-def _cpu_sparse_random_fill(n, representatives, count, generator):
-    """Draw the original CPU permutation prefix, then map its ordinals.
+def _sampling_parameters(capacity, grid_resolution, seed):
+    _integer(capacity, "capacity", 1)
+    _integer(grid_resolution, "grid_resolution", 1)
+    _integer(seed, "sampling seed", maximum=MAX_SEED)
 
-    Preserve the exact permutation length, device, dtype and local RNG.
-    Duplicate coordinates remain independent records.
-    """
-    drawn = torch.randperm(n - representatives.numel(), generator=generator,
-                           device=representatives.device)[:count]
-    return _cpu_complement_positions(representatives, drawn)
+
+def _empty_space_sample(points, shape):
+    """Allocate only the final fixed-capacity output, with safe padding."""
+    device = points.device
+    return SpaceSample(
+        torch.zeros((*shape, 3), device=device, dtype=torch.float32),
+        torch.zeros(shape, device=device, dtype=torch.bool),
+        torch.zeros(shape, device=device, dtype=torch.long),
+    )
+
+
+def _sample_into(points, mask, capacity, grid_resolution, seed, out):
+    """Shared single-sample selection and write into zero-initialized storage."""
+    points = points.float()
+    # A mask-less scan is already in source order. Avoid an all-true mask,
+    # a full source-index bank and an advanced-indexing XYZ copy.
+    ids = None if mask is None else mask.nonzero(as_tuple=True)[0]
+    n = len(points) if ids is None else len(ids)
+    if not n:
+        return
+
+    xyz = points if ids is None else points[ids]
+    if xyz.device.type == "cpu":
+        xyz = xyz.resolve_neg().contiguous()
+    grid = _sampling_grid(xyz, grid_resolution)
+    order = _stable_point_order(xyz, grid)
+
+    if n <= capacity:
+        chosen = order
+        del xyz, grid
+    else:
+        # The position-derived seed is supplied by the caller. Each
+        # sample owns one generator; only over-capacity selection or
+        # complement fill consumes it, never the model or database RNG.
+        generator = torch.Generator(device=points.device).manual_seed(seed)
+        first, lengths = _select_grid_runs(grid, order, capacity, generator)
+        representatives = _run_representatives(
+            xyz, grid, order, first, lengths, grid_resolution)
+        # No geometry or run banks are needed while drawing the complement.
+        del xyz, grid, first, lengths
+        if len(representatives) < capacity:
+            extra = _random_fill(n, representatives,
+                                 capacity - len(representatives), generator)
+            representatives = torch.cat((representatives, extra)).sort().values
+        # Representative positions are already sorted when there is no fill.
+        chosen = order[representatives]
+
+    if ids is not None:
+        chosen = ids[chosen]
+    k = len(chosen)
+    out.points[:k] = points[chosen]
+    out.mask[:k] = True
+    out.indices[:k] = chosen
 
 
 @torch.no_grad()
@@ -365,170 +444,33 @@ def spatial_sample(points: torch.Tensor, capacity: int, grid_resolution: int,
     Stable lexicographic order is (grid_x, grid_y, grid_z, x, y, z, source index).
     Uses only a local generator on the input device. Does not normalize data.
     """
-    _integer(capacity, "capacity", 1)
-    _integer(grid_resolution, "grid_resolution", 1)
-    _integer(seed, "sampling seed", maximum=MAX_SEED)
+    _sampling_parameters(capacity, grid_resolution, seed)
     if points.ndim != 2 or points.shape[1] != 3:
         raise DataError("spatial_sample expects [M,3] points")
-    implicit_source = (mask is None and points.device.type == "cpu"
-                       and points.shape[0] >= _CPU_GRID_BUILD_MIN_POINTS)
-    if mask is None and not implicit_source:
-        mask = torch.ones(points.shape[0], device=points.device, dtype=torch.bool)
     if mask is not None and (mask.shape != (points.shape[0],)
                              or mask.dtype != torch.bool or mask.device != points.device):
         raise DataError("invalid sampling mask")
+    out = _empty_space_sample(points, (capacity,))
     with fp32(points):
-        points = points.float()
-        device = points.device
-        # A large mask-less scan is already in ascending source order.
-        # Do not allocate a full true mask, arange-equivalent nonzero
-        # result or an advanced-indexing XYZ copy. Nonstandard views
-        # retain the contiguous, resolved numeric layout of the old gather.
-        ids = None if implicit_source else torch.nonzero(mask, as_tuple=False).flatten()
-        chosen = ids
-        n = points.shape[0] if implicit_source else ids.numel()
-        if n:
-            xyz = points.resolve_neg().contiguous() if implicit_source else points[ids]
-            grid = _sampling_grid(xyz, grid_resolution)
-            order = _stable_point_order(xyz, grid)
-            if n <= capacity:
-                local_chosen = order
-            else:
-                bounded_cpu = (device.type == "cpu" and
-                               n >= _CPU_REPRESENTATIVE_MIN_POINTS)
-                bounded_runs = (bounded_cpu and
-                                n >= _CPU_SORTED_RUN_SELECTION_MIN_POINTS and
-                                capacity <= n // 4)
-                if bounded_cpu:
-                    sg = None
-                    if bounded_runs:
-                        group_count, first, lengths = _cpu_sorted_run_selection(
-                            grid, order, capacity, seed)
-                    else:
-                        offsets = _cpu_sorted_grid_offsets(grid, order)
-                else:
-                    sg = grid[order]
-                    starts = torch.ones(n, dtype=torch.bool, device=device)
-                    starts[1:] = (sg[1:] != sg[:-1]).any(dim=-1)
-                    offsets = starts.nonzero(as_tuple=True)[0]
-                if not bounded_runs:
-                    group_count = offsets.numel()
-                # A bounded over-capacity selection has already drawn
-                # from its private generator. Under capacity it drew
-                # nothing, so the original complement draw starts at
-                # the original seed exactly as before.
-                g = (torch.Generator(device=device).manual_seed(seed)
-                     if not bounded_runs or group_count < capacity else None)
-                if group_count == n:
-                    # Each occupied grid contains exactly one real record.
-                    # Its representative is already known, irrespective
-                    # of distance. Here n > capacity, so draw the same
-                    # grid ordinals as the general over-capacity branch.
-                    take = (first if bounded_runs else
-                            torch.randperm(group_count, generator=g,
-                                           device=device)[:capacity])
-                else:
-                    if group_count > capacity:
-                        # Representative choice is local to a grid. The
-                        # independent random draw depends only on the
-                        # sorted occupied-grid count, not their points
-                        # or distances. Thus choose grids before spending
-                        # geometry work on their representatives.
-                        if not bounded_runs:
-                            selected = torch.randperm(group_count, generator=g,
-                                                      device=device)[:capacity].sort().values
-                            # Occupied-grid runs are contiguous in the stable
-                            # order. Expand only selected runs; do not allocate
-                            # a group-id/remap array for all n input points.
-                            ends = torch.cat((offsets[1:], offsets.new_tensor([n])))
-                            first = offsets[selected]
-                            lengths = ends[selected] - first
-                        # Both discovery routes now supply complete runs
-                        # in the same full stable XYZ permutation.
-                        cpu_total = int(lengths.sum()) if device.type == "cpu" else None
-                        if cpu_total == capacity:
-                            # Preserve the singleton shortcut at any CPU capacity.
-                            take = first
-                        elif (cpu_total is not None and
-                              cpu_total >= _CPU_REPRESENTATIVE_MIN_POINTS):
-                            take = _cpu_grid_run_representatives(
-                                xyz, grid, order, first, lengths, grid_resolution)
-                        else:
-                            compact_groups = torch.repeat_interleave(
-                                torch.arange(capacity, device=device), lengths)
-                            if compact_groups.numel() == capacity:
-                                # Every chosen grid contains one record.
-                                take = first
-                            else:
-                                local_start = lengths.cumsum(0) - lengths
-                                positions = (torch.arange(compact_groups.numel(), device=device)
-                                             + (first - local_start)[compact_groups])
-                                source = order[positions]
-                                sx = xyz[source]
-                                selected_grid = grid[source] if sg is None else sg[positions]
-                                representatives = _grid_representatives(
-                                    sx, selected_grid, compact_groups, capacity, grid_resolution)
-                                take = positions[representatives]
-                    else:
-                        # Under capacity every representative is needed
-                        # to define the unchanged random-fill population.
-                        if bounded_cpu:
-                            if not bounded_runs:
-                                first = offsets
-                                ends = torch.cat((offsets[1:], offsets.new_tensor([n])))
-                                lengths = ends - offsets
-                            representatives = _cpu_grid_run_representatives(
-                                xyz, grid, order, first, lengths, grid_resolution)
-                        else:
-                            groups = starts.long().cumsum(0) - 1
-                            sx = xyz[order]
-                            representatives = _grid_representatives(
-                                sx, sg, groups, group_count, grid_resolution)
-                        if group_count < capacity:
-                            if bounded_cpu and capacity <= n // 4:
-                                # Representatives are in increasing
-                                # stable-run order. The geometry banks
-                                # are dead once they have been chosen;
-                                # release them before the full randperm.
-                                del grid, xyz
-                                extra = _cpu_sparse_random_fill(
-                                    n, representatives, capacity - group_count, g)
-                            else:
-                                # Small inputs, CUDA, and dense output
-                                # keep the existing vectorized path.
-                                other = torch.ones(n, device=device, dtype=torch.bool)
-                                other[representatives] = False
-                                remaining = torch.arange(n, device=device)[other]
-                                extra = remaining[torch.randperm(
-                                    remaining.numel(), generator=g,
-                                    device=device)[:capacity-group_count]]
-                            take = torch.cat((representatives, extra))
-                        else:
-                            take = representatives
-                local_chosen = order[take.sort().values]
-            chosen = local_chosen if implicit_source else ids[local_chosen]
-        out = torch.zeros((capacity, 3), device=device, dtype=torch.float32)
-        out_mask = torch.zeros(capacity, device=device, dtype=torch.bool)
-        indices = torch.zeros(capacity, device=device, dtype=torch.long)
-        k = chosen.numel()
-        if k:
-            out[:k] = points[chosen]
-            out_mask[:k] = True
-            indices[:k] = chosen
-        return SpaceSample(out, out_mask, indices)
+        _sample_into(points, mask, capacity, grid_resolution, seed, out)
+    return out
 
 
 @torch.no_grad()
 def sample_batched(points: torch.Tensor, mask: torch.Tensor, capacity: int,
                    grid_resolution: int, seed: int) -> SpaceSample:
-    """Batched adapter using precisely the same per-sample sampling rule."""
+    """Apply the same selection per sample with the same position seed."""
     if points.ndim != 3 or points.shape[-1] != 3 or points.shape[0] == 0:
         raise DataError("sample_batched expects nonempty [B,M,3]")
     if mask.shape != points.shape[:2] or mask.dtype != torch.bool or mask.device != points.device:
         raise DataError("invalid batched sampling mask")
-    samples = [spatial_sample(x, capacity, grid_resolution, seed, m)
-               for x, m in zip(points, mask)]
-    return SpaceSample(*(torch.stack(parts) for parts in zip(*samples)))
+    _sampling_parameters(capacity, grid_resolution, seed)
+    out = _empty_space_sample(points, (len(points), capacity))
+    with fp32(points):
+        for i in range(len(points)):
+            _sample_into(points[i], mask[i], capacity, grid_resolution, seed,
+                         SpaceSample(out.points[i], out.mask[i], out.indices[i]))
+    return out
 
 
 # Strict TXT grammar: ASCII separators, decimal/scientific tokens, LF/CRLF.

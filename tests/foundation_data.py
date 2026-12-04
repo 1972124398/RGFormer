@@ -1556,7 +1556,7 @@ class TestSampling(unittest.TestCase):
         torch.testing.assert_close(a.points,b.points,rtol=0,atol=0)
         self.assertTrue(torch.equal(state,torch.get_rng_state()))
 
-    def test_cpu_sparse_random_fill_exact_complement(self):
+    def test_random_fill_exact_complement(self):
         # Consecutive excluded positions produce equal boundaries; leading
         # and trailing exclusions must not shift the wrong ordinal. The
         # generator state and drawn order must match the old population.
@@ -1575,7 +1575,7 @@ class TestSampling(unittest.TestCase):
                         old_g = torch.Generator().manual_seed(seed)
                         new_g = torch.Generator().manual_seed(seed)
                         expected = remaining[torch.randperm(len(remaining), generator=old_g)[:count]]
-                        actual = data._cpu_sparse_random_fill(
+                        actual = data._random_fill(
                             n, representatives, count, new_g)
                         self.assertTrue(torch.equal(actual, expected))
                         self.assertTrue(torch.equal(new_g.get_state(), old_g.get_state()))
@@ -1585,7 +1585,7 @@ class TestSampling(unittest.TestCase):
         self.assertTrue(torch.equal(torch.get_rng_state(), global_state))
 
     @staticmethod
-    def reference(x, capacity, res, seed):
+    def reference(x, capacity, res, seed, device="cpu"):
         # Independent small Python grouping and native FP32 distance.
         keys = [tuple(np.floor(a * np.float32(res / 2))) for a in x]
         order = sorted(range(len(x)), key=lambda i: (keys[i], tuple(x[i]), i))
@@ -1600,14 +1600,15 @@ class TestSampling(unittest.TestCase):
                       * np.float32(2) / np.float32(res))
             reps.append(min(group, key=lambda i: np.sum((x[i] - center)**2,
                                                         dtype=np.float32)))
-        g = torch.Generator().manual_seed(seed)
+        g = torch.Generator(device=device).manual_seed(seed)
         if len(reps) > capacity:
-            chosen = [reps[j] for j in torch.randperm(len(reps), generator=g)[:capacity].tolist()]
+            chosen = [reps[j] for j in torch.randperm(
+                len(reps), generator=g, device=device)[:capacity].tolist()]
         elif len(reps) < capacity:
             excluded = set(reps)
             rest = [i for i in order if i not in excluded]
             chosen = reps + [rest[j] for j in torch.randperm(
-                len(rest), generator=g)[:capacity-len(reps)].tolist()]
+                len(rest), generator=g, device=device)[:capacity-len(reps)].tolist()]
         else:
             chosen = reps
         chosen = set(chosen)
@@ -1791,6 +1792,112 @@ class TestSampling(unittest.TestCase):
              patch.object(data, "_CPU_GRID_BUILD_BLOCK_POINTS", 2):
             with self.assertRaisesRegex(data.DataError, "non-finite sampling"):
                 data.spatial_sample(x, 5, 32, 1)
+
+    def test_batched_capacity_seed_and_padding(self):
+        # Rows use the same position seed, not a sample ID or batch position.
+        # The second row has fewer valid points and the third is empty.
+        x = torch.tensor([[-.25, -.25, -.25], [.125, .25, .25],
+                          [.375, .25, .25], [.75, .25, .25],
+                          [.625, .25, .25], [1.25, .25, .25]])
+        batch = torch.stack((x, x.flip(0), torch.full_like(x, float("nan")), x, x.flip(0)))
+        mask = torch.tensor([[True]*6, [False, True, False, False, True, False],
+                             [False]*6, [True]*6, [True]*6])
+        seed = data.derive_seed(data.derive_seed(42, "space_sampling"), "stem")
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for device in devices:
+            a, m = batch.to(device), mask.to(device)
+            cpu_rng = torch.get_rng_state().clone()
+            device_rng = torch.cuda.get_rng_state(a.device).clone() if device == "cuda" else None
+            for capacity in (1, 3, 4, 5, 6, 9):
+                with self.subTest(device=device, capacity=capacity):
+                    out = data.sample_batched(a, m, capacity, 4, seed)
+                    repeat = data.sample_batched(a, m, capacity, 4, seed)
+                    self.assertEqual(out.points.shape, (5, capacity, 3))
+                    self.assertEqual(out.points.dtype, torch.float32)
+                    self.assertEqual(out.indices.dtype, torch.long)
+                    self.assertEqual(out.mask.dtype, torch.bool)
+                    for actual, expected in zip(out, repeat):
+                        self.assertTrue(torch.equal(actual, expected))
+                    for i in range(len(a)):
+                        single = data.spatial_sample(a[i], capacity, 4, seed, m[i])
+                        valid = out.mask[i]
+                        self.assertEqual(int(valid.sum()), min(capacity, int(m[i].sum())))
+                        for actual, expected in zip(out, single):
+                            self.assertTrue(torch.equal(actual[i], expected))
+                        ids = m[i].nonzero(as_tuple=True)[0]
+                        expected_local = self.reference(a[i, ids].cpu().numpy(), capacity,
+                                                        4, seed, device=device)
+                        self.assertEqual(out.indices[i, valid].cpu().tolist(),
+                                         ids[expected_local].cpu().tolist())
+                        self.assertTrue(m[i, out.indices[i, valid]].all())
+                        torch.testing.assert_close(out.points[i, valid], a[i, out.indices[i, valid]])
+                        self.assertEqual(out.indices[i, valid].unique().numel(), int(valid.sum()))
+                        self.assertTrue((out.points[i, ~valid] == 0).all())
+                        self.assertTrue((out.indices[i, ~valid] == 0).all())
+                    self.assertTrue(torch.equal(out.points[0], out.points[3]))
+                    self.assertTrue(torch.equal(out.indices[0], out.indices[3]))
+                    self.assertTrue(torch.equal(out.points[0], out.points[4]))
+                    self.assertTrue(torch.equal(out.indices[0, out.mask[0]],
+                                                len(x)-1-out.indices[4, out.mask[4]]))
+            empty = data.sample_batched(a[:, :0], m[:, :0], 3, 4, seed)
+            self.assertFalse(empty.mask.any())
+            self.assertTrue((empty.points == 0).all())
+            self.assertTrue((empty.indices == 0).all())
+            self.assertTrue(torch.equal(torch.get_rng_state(), cpu_rng))
+            if device_rng is not None:
+                self.assertTrue(torch.equal(torch.cuda.get_rng_state(a.device), device_rng))
+
+    def test_large_singleton_and_dense_capacity_paths(self):
+        # Actual large CPU scan, with a known stable permutation and
+        # distinct cells. Exercise sparse and dense output without a
+        # fabricated small threshold or alternative grid backend.
+        n = data._CPU_REPRESENTATIVE_MIN_POINTS + 19
+        cell = torch.arange(n, dtype=torch.float32)
+        xyz = torch.stack((cell + .25, torch.full_like(cell, .25),
+                           torch.full_like(cell, .25)), dim=1)
+        cloud = xyz.flip(0)
+        for capacity in (8192, n // 2, n, n + 3):
+            with self.subTest(capacity=capacity):
+                seed = 9503
+                result = data.spatial_sample(cloud, capacity, 2, seed)
+                count = min(n, capacity)
+                chosen = (torch.randperm(n, generator=torch.Generator().manual_seed(seed))
+                          [:capacity].sort().values if capacity < n else torch.arange(n))
+                self.assertTrue(torch.equal(result.indices[:count], n - 1 - chosen))
+                torch.testing.assert_close(result.points[:count], xyz[chosen], rtol=0, atol=0)
+                self.assertEqual(int(result.mask.sum()), count)
+                self.assertTrue((result.points[count:] == 0).all())
+                self.assertTrue((result.indices[count:] == 0).all())
+
+    def test_dense_output_with_non_singleton_runs(self):
+        # A large CPU scan with two records per cell exercises the
+        # dense retained-offset branch, plus exact complement fill.
+        cells = data._CPU_REPRESENTATIVE_MIN_POINTS // 2 + 17
+        x = torch.arange(cells, dtype=torch.float32)
+        centers = torch.stack((x + .5, torch.full_like(x, .5),
+                               torch.full_like(x, .5)), dim=1)
+        cloud = torch.stack((centers, centers - torch.tensor([.25,0,0])), dim=1).reshape(-1,3).flip(0)
+        # The lower XYZ record comes before the exact center in each cell,
+        # regardless of the reversed source order.
+        i = torch.arange(cells)
+        order = torch.stack((len(cloud)-2-2*i, len(cloud)-1-2*i), dim=1).flatten()
+        for capacity in (cells - 7, cells, cells + 37):
+            with self.subTest(capacity=capacity):
+                seed = 9504
+                g = torch.Generator().manual_seed(seed)
+                if capacity < cells:
+                    selected = torch.randperm(cells, generator=g)[:capacity].sort().values
+                    positions = 2 * selected + 1
+                else:
+                    positions = 2 * i + 1
+                    if capacity > cells:
+                        extra = torch.randperm(cells, generator=g)[:capacity-cells]
+                        positions = torch.cat((positions, 2*extra)).sort().values
+                expected = order[positions]
+                result = data.spatial_sample(cloud, capacity, 2, seed)
+                self.assertTrue(result.mask.all())
+                self.assertTrue(torch.equal(result.indices, expected))
+                torch.testing.assert_close(result.points, cloud[expected], rtol=0, atol=0)
 
     def test_shared_sampling_adapters_and_source_indices(self):
         from rgformer.generation import sample_inference_input

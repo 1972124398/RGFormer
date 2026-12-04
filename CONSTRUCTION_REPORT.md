@@ -2,6 +2,23 @@
 
 本文件只保留当前基线及最近有效 EC 的摘要。EC-347 及此前的完整施工报告、历史检查输出和旧版记录均由 Git 历史追溯，不再持续累积到活动文档。
 
+## R36 / EC-386 · 空间采样：容量、种子与 padding
+
+**生产变化：**
+
+- `rgformer/data.py` 将 `spatial_sample` 和 `sample_batched` 收敛至 `_sample_into`。无 mask 输入直接使用源记录，不再构造全 true mask、完整 nonzero 索引和额外 XYZ gather；有 mask 时保留有效记录的真实源索引。有效点数不超过容量时全保留，不计算代表点、不构造 Generator；空源或全空 mask 返回全零结果。过容量时仅建立一个输入设备的独立 Generator，选择完整网格 run 后计算代表点；占用格数小于容量才补点，相等不抽样。现有 SHA256 `derive_seed`、固定位置 tag、训练/评价/推理/层级调用接口均保持。
+- 大 CPU 输入统一在 `_cpu_sorted_run_selection` 分块发现边界。稀疏输出只暂留 capacity 个边界和每块计数，超容量时定位所选完整 run；高输出容量（capacity > n//4）保留单 offset bank，避免高容量回放的 O(capacity) 额外请求工作区。单点格直接确定代表位置，多点格沿用 R35 有界距离归约及跨块稳定并列。小 CPU/GPU 使用原生 run 分组与同一代表点数学；不引入额外网格编码、排序后端、全量 GPU 拷贝或坐标范围限制。
+- `_random_fill` 在 CPU/GPU 共用稳定 complement ordinal 映射（`searchsorted`），无需完整剩余索引 bank；仍按原人口执行相应设备 `randperm` 无放回抽取，其 permutation 自身仍为 O(人口数)。补点后按稳定位置排序，无补点时代表点已按 run 顺序排列。批量结果只预分配一次最终 FP32 points、bool mask 和 long indices，直接逐行写入，不再堆叠各样本的完整输出。padding points/indices 为 0、mask 为 false；重合记录独立，真实索引可安全 gather。模型、损失、配置、CLI、权重 schema 和正式规范不变。
+- 迁移旧 CPU 专属补点测试，并添加实际大扫描单点格、非单点格高容量和混合 batch 独立预期测试。保留原稳定 tie、真实 Dataset/推理与双记忆锚点用例。
+
+**实际功能证据：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0。`tests.foundation_data.TestSampling` 16 项及 `tests.dual_memory.TestObservationMemory.test_sampling_real_anchors_and_empty_source` 1 项，共 17 项（最终 0.526 s，0 失败、0 跳过）。覆盖容量、空源/混合 mask、批量同位置种子、重排、真实源索引、零 padding、补点人口和独立 RNG；294912 点/32768 格低容量、262171 点跨块长 run、262163 点独占格及 262178 点两记录/格高容量。新增高容量补点用例初始预期错误地按反向源索引排列格内两点，修正为正式 XYZ 顺序后全部通过，未改变生产语义以迁就测试。CUDA 条件分支未执行。
+
+**实际训练联调：** `python diagnose.py train --config configs/smoke.yaml --device cpu --ema-device cpu --updates 1 --skip-generation --output <独立临时目录>`，退出码 0，`status=completed`，版本 4.1.386。原 sample_004（64 有效点、1 板）和 sample_005（3 有效点、2 板），2 次 draw、2 次 micro-batch、2 次 backward、1 次真实 AdamW/Weight EMA update，`ema_updated=true`。`loss=0.4004482925`、`loss_plate=0.2877392992`、`loss_eos=1.1270900369`、`grad_norm=0.2804075181`，与 EC-385 一致。外部 spreadsheet warmup 警告未影响测试/训练退出码。生成跳过，不新增学习/EOS 结论。
+
+**边界：** CUDA、tensorboard、plyfile 不可用；完整历史套件、新工业 RSS/吞吐测量及正式容量未运行。高容量单 offset bank、稀疏边界定位、GPU 共用 `searchsorted` 补点及预分配 batch 输出为本轮资源取舍；不声称速度提升，随目标 Windows/CUDA BF16、真实工业长扫描和正式容量统一实测。原随机人口和设备独立 RNG 不变，不要求跨设备逐位一致。真实学习、自主变长 EOS、event/PLY、部署及 R11 既有待验继续开放。训练临时产物和权重不打包。
+
+**下一轮：** R37 / EC-387 / v4.1.387，大文件资源与有界数据缓存；整理 `_TrainingTensorCache`、文件签名与训练扫描/参考缓存，不提前施工 R37。
+
 ## R35 / EC-385 · 空间采样：稳定顺序与代表点
 
 **生产变化：**
@@ -627,4 +644,4 @@ python diagnose.py train --config "configs/smoke.yaml" --device cpu --ema-device
 
 ## 当前施工判断
 
-EC-385 是当前代码基线（R35 代码、相关 CPU 功能及真实 smoke 完成），EC-350 是本计划的历史功能基线。R11 剩余运行事项仍按累计待验处理。项目已有主要网络、训练、评价、生成和部署模块，但真实学习、目标 GPU、正式容量和真实数据训练尚未完成验收。后续按 v4.1 计划推进代码精简与训练实用化，不以继续扩张专项验证作为目标。
+EC-386 是当前代码基线（R36 代码、相关 CPU 功能及真实 smoke 完成），EC-350 是本计划的历史功能基线。R11 剩余运行事项仍按累计待验处理。项目已有主要网络、训练、评价、生成和部署模块，但真实学习、目标 GPU、正式容量和真实数据训练尚未完成验收。后续按 v4.1 计划推进代码精简与训练实用化，不以继续扩张专项验证作为目标。

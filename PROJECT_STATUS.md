@@ -4,16 +4,33 @@
 
 | 项目 | 状态 |
 |---|---|
-| 工程版本 | `4.1.385` |
-| 当前生产基线 | `EC-385` |
-| 本轮输入 Git commit | `f0b31c8d74da304c6f8aaecfe90f0475fec51c1e` |
-| 最近完成 | `R35 / EC-385 / v4.1.385`（稳定数值采样与代表点、相关 CPU 功能及真实 smoke update 完成） |
-| 下一轮计划 | `R36 / EC-386 / v4.1.386` |
+| 工程版本 | `4.1.386` |
+| 当前生产基线 | `EC-386` |
+| 本轮输入 Git commit | `e71a1b941c6968e6fc0537175de61faf0c221a70` |
+| 最近完成 | `R36 / EC-386 / v4.1.386`（容量、独立种子、padding 与有界大扫描采样；相关 CPU 功能及真实 smoke update 完成） |
+| 下一轮计划 | `R37 / EC-387 / v4.1.387` |
 | 唯一施工计划 | `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md` |
 | 正式技术规范 | `RGFormer_DESIGN_v4.1.1.md` |
 | 正式数据规范 | `RGFormer_DATA_SPEC_v1.1.1.md` |
 
-R01 建立真实 CPU smoke optimizer-update 基线；R24 完成正式 N+1 监督闭环与剩余 loss 专用辅助清理，结束 R17–R24 损失阶段。实际 FP32/BF16 checkpoint 自身历史梯度及 CPU smoke AdamW/Weight EMA update 完成。R25 完成固定六组、冻结/解冻、原生 AdamW 构造与继承/重置；实际多阶段训练及 CPU smoke 完成。R26 完成真实样本平均及原生 FP32 全局 L2 裁剪，native norm 非有限直接拒绝；实际不同 micro-batch 划分的 FP32/BF16 更新与 CPU smoke 完成。R27 取消 AdamW 每步状态扫描，保留原生异常停止及成功 update/EMA 边界，实际 CPU smoke 与失败窗口功能用例通过。R28 将 Weight EMA 恢复为原生 FP32 lerp，保留 cadence、独立 shadow/设备、冻结/解冻和评价快照；CPU smoke、相关真实训练及权重往返通过。R29 完成阶段学习率、实际更新预算与窗口指标累积。R30 完成逐样本/批次/窗口资源生命周期及 stage loader 清理，9 项 CPU 相关用例及真实 smoke 通过。R31 完成固定运行配置与阶段配置收敛、共享初始化/运行资源清理、真实多阶段继承与 reset；22 项 CPU 相关用例及实际 smoke 通过。R32 完成训练热路径收尾及首次 S=1 人工样本 raw 学习、自主非空 EOS 和实际几何评分。R33 完成严格 TXT 行语法与原生流式 FP32 读取、分块有限性检查，真实 smoke update 完成。R34 统一参考、预测及训练的严格 JSON 读取与 ID 校验，保留有实际资源价值的流式 FP32/FP64 数值块及失败预测计数，实际 smoke update 完成。R35 完成直接稳定数值网格/XYZ 排序、原生距离代表点与有界长 run 处理，真实 smoke update 完成。版本递增仅标识计划内施工完成，不代表模型已经从真实工业数据学会或收敛。
+R01 建立真实 CPU smoke optimizer-update 基线；R24 完成正式 N+1 监督闭环与剩余 loss 专用辅助清理，结束 R17–R24 损失阶段。实际 FP32/BF16 checkpoint 自身历史梯度及 CPU smoke AdamW/Weight EMA update 完成。R25 完成固定六组、冻结/解冻、原生 AdamW 构造与继承/重置；实际多阶段训练及 CPU smoke 完成。R26 完成真实样本平均及原生 FP32 全局 L2 裁剪，native norm 非有限直接拒绝；实际不同 micro-batch 划分的 FP32/BF16 更新与 CPU smoke 完成。R27 取消 AdamW 每步状态扫描，保留原生异常停止及成功 update/EMA 边界，实际 CPU smoke 与失败窗口功能用例通过。R28 将 Weight EMA 恢复为原生 FP32 lerp，保留 cadence、独立 shadow/设备、冻结/解冻和评价快照；CPU smoke、相关真实训练及权重往返通过。R29 完成阶段学习率、实际更新预算与窗口指标累积。R30 完成逐样本/批次/窗口资源生命周期及 stage loader 清理，9 项 CPU 相关用例及真实 smoke 通过。R31 完成固定运行配置与阶段配置收敛、共享初始化/运行资源清理、真实多阶段继承与 reset；22 项 CPU 相关用例及实际 smoke 通过。R32 完成训练热路径收尾及首次 S=1 人工样本 raw 学习、自主非空 EOS 和实际几何评分。R33 完成严格 TXT 行语法与原生流式 FP32 读取、分块有限性检查，真实 smoke update 完成。R34 统一参考、预测及训练的严格 JSON 读取与 ID 校验，保留有实际资源价值的流式 FP32/FP64 数值块及失败预测计数，实际 smoke update 完成。R35 完成直接稳定数值网格/XYZ 排序、原生距离代表点与有界长 run 处理，真实 smoke update 完成。R36 完成共享容量选择、独立设备 RNG、稳定 complement 补点和直接批量 padding，保留大 CPU 扫描有界工作区，真实 smoke update 完成。版本递增仅标识计划内施工完成，不代表模型已经从真实工业数据学会或收敛。
+
+## R36 实际施工结果
+
+**生产变化：**
+
+- `rgformer/data.py` 将 `spatial_sample` 和 `sample_batched` 收敛至 `_sample_into`。无 mask 输入直接使用源记录，不再构造全 true mask、完整 nonzero 索引和额外 XYZ gather；有 mask 时保留有效记录的真实源索引。有效点数不超过容量时全保留，不计算代表点、不构造 Generator；空源或全空 mask 返回全零结果。过容量时仅建立一个输入设备的独立 Generator，选择完整网格 run 后计算代表点；占用格数小于容量才补点，相等不抽样。现有 SHA256 `derive_seed`、固定位置 tag、训练/评价/推理/层级调用接口均保持。
+- 大 CPU 输入统一在 `_cpu_sorted_run_selection` 分块发现边界。稀疏输出只暂留 capacity 个边界和每块计数，超容量时定位所选完整 run；高输出容量（capacity > n//4）保留单 offset bank，避免高容量回放的 O(capacity) 额外请求工作区。单点格直接确定代表位置，多点格沿用 R35 有界距离归约及跨块稳定并列。小 CPU/GPU 使用原生 run 分组与同一代表点数学；不引入额外网格编码、排序后端、全量 GPU 拷贝或坐标范围限制。
+- `_random_fill` 在 CPU/GPU 共用稳定 complement ordinal 映射（`searchsorted`），无需完整剩余索引 bank；仍按原人口执行相应设备 `randperm` 无放回抽取，其 permutation 自身仍为 O(人口数)。补点后按稳定位置排序，无补点时代表点已按 run 顺序排列。批量结果只预分配一次最终 FP32 points、bool mask 和 long indices，直接逐行写入，不再堆叠各样本的完整输出。padding points/indices 为 0、mask 为 false；重合记录独立，真实索引可安全 gather。模型、损失、配置、CLI、权重 schema 和正式规范不变。
+- 迁移旧 CPU 专属补点测试，并添加实际大扫描单点格、非单点格高容量和混合 batch 独立预期测试。保留原稳定 tie、真实 Dataset/推理与双记忆锚点用例。
+
+**实际功能证据：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0。`tests.foundation_data.TestSampling` 16 项及 `tests.dual_memory.TestObservationMemory.test_sampling_real_anchors_and_empty_source` 1 项，共 17 项（最终 0.526 s，0 失败、0 跳过）。覆盖容量、空源/混合 mask、批量同位置种子、重排、真实源索引、零 padding、补点人口和独立 RNG；294912 点/32768 格低容量、262171 点跨块长 run、262163 点独占格及 262178 点两记录/格高容量。新增高容量补点用例初始预期错误地按反向源索引排列格内两点，修正为正式 XYZ 顺序后全部通过，未改变生产语义以迁就测试。CUDA 条件分支未执行。
+
+**实际训练联调：** `python diagnose.py train --config configs/smoke.yaml --device cpu --ema-device cpu --updates 1 --skip-generation --output <独立临时目录>`，退出码 0，`status=completed`，版本 4.1.386。原 sample_004（64 有效点、1 板）和 sample_005（3 有效点、2 板），2 次 draw、2 次 micro-batch、2 次 backward、1 次真实 AdamW/Weight EMA update，`ema_updated=true`。`loss=0.4004482925`、`loss_plate=0.2877392992`、`loss_eos=1.1270900369`、`grad_norm=0.2804075181`，与 EC-385 一致。外部 spreadsheet warmup 警告未影响测试/训练退出码。生成跳过，不新增学习/EOS 结论。
+
+**边界：** CUDA、tensorboard、plyfile 不可用；完整历史套件、新工业 RSS/吞吐测量及正式容量未运行。高容量单 offset bank、稀疏边界定位、GPU 共用 `searchsorted` 补点及预分配 batch 输出为本轮资源取舍；不声称速度提升，随目标 Windows/CUDA BF16、真实工业长扫描和正式容量统一实测。原随机人口和设备独立 RNG 不变，不要求跨设备逐位一致。真实学习、自主变长 EOS、event/PLY、部署及 R11 既有待验继续开放。训练临时产物和权重不打包。
+
+**下一轮：** R37 / EC-387 / v4.1.387，大文件资源与有界数据缓存；整理 `_TrainingTensorCache`、文件签名与训练扫描/参考缓存，不提前施工 R37。
 
 ## R35 实际施工结果
 
@@ -461,6 +478,7 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0，CUDA �
 | 版本 / EC | 实际结果 | 尚未证明的内容 |
 |---|---|---|
 | v4.1.384 / EC-384 | 共享严格 JSON、连续区间加精确集合、训练 FP32/评价 FP64 分块；45 项相关 CPU 测试和实际 smoke update 完成 | 真实大型/乱序参考供数、Windows/CUDA、正式容量及真实学习 |
+| v4.1.386 / EC-386 | 共享容量/种子/padding、独立设备补点与大 CPU run 路径；17 项相关 CPU 功能及真实 smoke update 完成 | CUDA 补点与层级采样、真实工业扫描资源、正式容量及真实学习 |
 | v4.1.385 / EC-385 | 稳定数值排序、普通距离代表点与有界长 run；14 项相关 CPU 功能及真实 smoke update 完成 | 真实工业扫描排序/RSS/吞吐、Windows/CUDA、正式容量及真实学习 |
 | v4.1.383 / EC-383 | 原生流式 TXT 读取、严格三列与分块 FP32 有限性检查；10 项相关 CPU 测试通过，实际 smoke update 完成 | 真实大扫描供数、Windows/CUDA、正式容量及真实学习 |
 | v4.1.382 / EC-382 | 训练热路径收尾；独立 S=1 人工样本 100 次真实 AdamW/EMA 更新，第 40–100 次观察正常非空自主 EOS，C/Q/F=1/1/1 | 真实工业数据泛化、变长自主 EOS、目标环境和默认容量 |
@@ -524,8 +542,8 @@ R01–R10、R12–R35 的实际 CPU 施工环境为 Linux / Python 3.13.5 / PyTo
 - 已将活动状态、近期报告和待验事项压缩为当前有效信息。
 - 旧审计清单、重复施工检查报告、旧方案及样例校验脚本退出活动目录；Git 历史仍可追溯。
 - 尚有关联的历史测试源码继续保留至后续迁移轮；R08 与 R09 分别将已退役的池化、消息归约极端精确舍入/高阶 AD 专项替换为普通公式与真实调用方测试。
-- `VERSION` 与 `rgformer.__version__` 已同步更新为 `4.1.385`；本轮真实诊断已报告该版本。
+- `VERSION` 与 `rgformer.__version__` 已同步更新为 `4.1.386`；本轮真实诊断已报告该版本。
 
-## 下一步：R36 / EC-386
+## 下一步：R37 / EC-387
 
-R36 / EC-386 / v4.1.386，空间采样：容量、种子与 padding。按唯一施工计划整理真实点全保留、代表点过容量抽取、剩余点补足、独立设备 Generator、稳定输出与源索引，保留大 CPU 扫描资源价值。本轮止于 R35，不提前完成 R36。
+R37 / EC-387 / v4.1.387，大文件资源与有界数据缓存。按唯一施工计划整理 `_TrainingTensorCache`、`_file_signature`、`PlateDataset._training_scan` 和 `_training_reference`，保留实际资源收益、独立返回张量及快照契约。本轮止于 R36，不提前完成 R37。
