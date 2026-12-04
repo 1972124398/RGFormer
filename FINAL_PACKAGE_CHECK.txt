@@ -1,3 +1,14 @@
+RGFormer v4.1.326 / EC-326 施工交付证据
+输入 Git：89999a4a11d7eba8a713ad8ac9f0b1f02a1c76a3
+输入 ZIP SHA256：332383afeb2a6d2b7b015c04160fc497ad81bbfd4e92af14b365419b0a4f38db
+输出版本：v4.1.326 / EC-326；下一次有效生产修复 EC-327。
+生产改动：主中面最近距离的多轴保守投影下界；正式规范/配置、精确距离、原中面及材料 IoU 评价语义不变。
+**实测与验证状态：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5。新增2项真实专项全部通过（0.131s）；直接相关 `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation` 共99项，98通过、1项 CUDA BF16 设备条件跳过、0失败/错误，12.078s，退出码0。原 EC-325 真实搜索函数与 EC-326 内存加载的相同生产实现，在默认16×16中点网格、125目标（1个平行最近板、124个四象限斜向分离小板）、目标块128上实际 `_SurfaceDistance.nearest` 精确点板计算量8,384→512（下降93.89%），窄相位调用13→9，256个 FP64 最短距离逐位相同且均为1，SHA256 `ec9d9827912e6fc384605ff044ae1117cb51deba78e578a2a9ca6e5979dba98a`。最终落盘生产源码专项另与旧单轴筛选、完整精确距离及共享双向评分对照通过。合成计数不是实际端到端性能、RSS 或学习收益；未进行墙钟性能对比。非项目 spreadsheet runtime 启动预热告警未影响 unittest 退出。
+**剩余边界：** 新投影仅用于已准入并通过原有限范围检查的局部点组；固定二进制权重是内部保守筛选策略，不是距离近似或几何容差。仅在至少两个轴具有足够共同分离时可能改进下界，单轴主导、次正规、低选择性及 dense 场景可能无收益，额外向量运算存在成本，最坏复杂度不变。浮点裕量依赖目标平台正常 binary64 舍入及原 hypot 实现的常规精度；目标 Windows/NumPy 仍须验证。未承诺普遍提速、实际 RSS 下降或修复此前全部数值边界。目标 Windows/Python3.11/PyTorch2.10.0 cu128、CUDA BF16、真实长模型/数据库、实际评价时间/RSS、完整 test_core、TensorBoard/第三方 PLY 与 P5 集中待验；保留 EC-01 至 EC-325 全部有效待验。
+真实功能回归：python -m unittest -q tests.geometry_metrics tests.fixed_evaluation
+结果：99项，98通过、1目标 CUDA BF16 跳过、0失败/错误，12.078s，退出0。
+交付方式：完整源码、配置、正式规范、样例、全部既有测试及本地 Git 历史；SHA256SUMS.txt 覆盖除自身之外的跟踪工作树文件。无远程推送。
+
 RGFormer v4.1.325 / EC-325 施工交付证据
 输入 Git：b726a68c38eaebdfa01b9875df9ae64b5a458a38
 输入 ZIP SHA256：577de2aeb416173c76937a6b34cea29ef10df9a5f3ee8962591af2f8217e3062

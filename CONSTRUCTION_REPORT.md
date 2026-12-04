@@ -1,3 +1,30 @@
+# RGFormer 施工证据 · v4.1.326 / EC-326
+
+## EC-326：主中面最近距离的多轴保守投影下界
+
+当前基线：v4.1.326 / EC-326；输入 v4.1.325 / `89999a4a11d7eba8a713ad8ac9f0b1f02a1c76a3`（ZIP SHA256 `332383afeb2a6d2b7b015c04160fc497ad81bbfd4e92af14b365419b0a4f38db`）；下一次有效生产修复为 EC-327。
+
+**本轮生产优化：主中面最近距离的多轴保守投影下界。** 依据 DESIGN §7.1–7.3，EC-325 已采用空间连贯二维点组，但每组目标候选下界仍取三个残差轴的最大值；斜向分离目标可能在各单轴上均不足以排除，却已在欧氏距离上确定不能改善现有最小值。本轮仅在原局部区间及距离上界全部通过有限范围检查后，增加最强两轴的 45/64 等权投影和三轴的 36/64 等权投影；二者系数向量的 L2 范数严格小于1，留有明确的浮点舍入裕量。与原最大轴下界取最大值后向零方向舍入；次正规尺度和非有限投影保留原单轴下界。真实距离、全局种子、原点组、补偿、范围不确定 dense 回退、严格比较、取消、积分顺序、C/Q/F、双向距离、容差、best、材料 IoU、网络、配置及公开接口保持。
+
+**实测与验证状态：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5。新增2项真实专项全部通过（0.131s）；直接相关 `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation` 共99项，98通过、1项 CUDA BF16 设备条件跳过、0失败/错误，12.078s，退出码0。原 EC-325 真实搜索函数与 EC-326 内存加载的相同生产实现，在默认16×16中点网格、125目标（1个平行最近板、124个四象限斜向分离小板）、目标块128上实际 `_SurfaceDistance.nearest` 精确点板计算量8,384→512（下降93.89%），窄相位调用13→9，256个 FP64 最短距离逐位相同且均为1，SHA256 `ec9d9827912e6fc384605ff044ae1117cb51deba78e578a2a9ca6e5979dba98a`。最终落盘生产源码专项另与旧单轴筛选、完整精确距离及共享双向评分对照通过。合成计数不是实际端到端性能、RSS 或学习收益；未进行墙钟性能对比。非项目 spreadsheet runtime 启动预热告警未影响 unittest 退出。
+
+**剩余边界：** 新投影仅用于已准入并通过原有限范围检查的局部点组；固定二进制权重是内部保守筛选策略，不是距离近似或几何容差。仅在至少两个轴具有足够共同分离时可能改进下界，单轴主导、次正规、低选择性及 dense 场景可能无收益，额外向量运算存在成本，最坏复杂度不变。浮点裕量依赖目标平台正常 binary64 舍入及原 hypot 实现的常规精度；目标 Windows/NumPy 仍须验证。未承诺普遍提速、实际 RSS 下降或修复此前全部数值边界。目标 Windows/Python3.11/PyTorch2.10.0 cu128、CUDA BF16、真实长模型/数据库、实际评价时间/RSS、完整 test_core、TensorBoard/第三方 PLY 与 P5 集中待验；保留 EC-01 至 EC-325 全部有效待验。
+
+### 施工依据与生产实现
+
+- `rgformer/metrics.py` 新增 `_surface_residual_lower`，使用非负残差下界中最大两项与三项的保守投影。两轴权重平方和 2×(45/64)^2=0.98876953125，三轴权重平方和 3×(36/64)^2=0.94921875，均严格小于1；有意保留远大于正常 FP64 数次舍入误差的相对裕量。只强化原 `_surface_tile_lower`，不改变 `_surface_distances` 或原整板下界、种子、点组组织及遍历顺序。次正规和非有限投影采用原下界；原区间不确定仍直接返回 None 并进行完整窄相位。
+- `tests/geometry_metrics.py` 两项专项分别验证真实125目标搜索与全双向共享评价、实际精确计算量和位模式、两轴/三轴/零/次正规/极大有限尺度，以及混合旋转真实补偿距离和原范围不确定回退。保留所有旧测试。
+- 自主选择本 EC：处理默认启用主中面评价中的斜向分离剪枝选择性；不新增模型结构、评分阈值或新的近似距离，不进行额外工程性门禁。
+
+### 专项入口
+
+- `tests.geometry_metrics.TestSurfaceMetrics.test_surface_diagonal_projection_prunes_exact_pairs`
+- `tests.geometry_metrics.TestSurfaceMetrics.test_surface_diagonal_projection_keeps_bounds_and_range_fallback`
+- `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`
+- `python -m unittest -v test_core`（统一待验）
+
+---
+
 # RGFormer 施工证据 · v4.1.325 / EC-325
 
 ## EC-325：主中面最近距离的自适应二维局部点组

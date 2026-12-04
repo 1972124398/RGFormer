@@ -1393,6 +1393,98 @@ class TestSurfaceMetrics(unittest.TestCase):
         with self.assertRaisesRegex(KeyboardInterrupt, "geometry evaluation cancelled"):
             next(tiles)
 
+    def test_surface_diagonal_projection_prunes_exact_pairs(self):
+        from rgformer import metrics
+        # Many targets are separated diagonally, but neither individual
+        # axis alone establishes that they are farther than the real
+        # nearest parallel plate. Exercise the actual search (including
+        # its unchanged global seed and block screening).
+        source_doc = geometry(board(sizes=(2., 2., .1)))
+        target_doc = geometry(board((0., 0., 1.), (2., 2., .1)), *[
+            board((sx*(1.78+.001*j), sy*(1.78+.001*j), 0.), (.1,.1,.1))
+            for sx, sy in ((1,1), (1,-1), (-1,1), (-1,-1))
+            for j in range(31)])
+        source = metrics._PlateSet.read(source_doc)
+        target = metrics._PlateSet.read(target_doc)
+        points = np.array([((i+.5)/8-1, (j+.5)/8-1, 0.)
+                           for i in range(16) for j in range(16)])
+        original = metrics._surface_distances
+        counts = [0, 0]
+        def single_axis(planar, normal):
+            return np.nextafter(np.maximum(planar.max(axis=1), normal), 0.)
+        def observed(mode):
+            def call(local, c, r, h, *args, **kwargs):
+                counts[mode] += len(local)*len(h)
+                return original(local, c, r, h, *args, **kwargs)
+            return call
+
+        with (patch.object(metrics, "_surface_residual_lower", side_effect=single_axis),
+              patch.object(metrics, "_surface_distances", side_effect=observed(0))):
+            baseline = metrics._SurfaceDistance(source, 0, target, 128, None).nearest(points)
+        with patch.object(metrics, "_surface_distances", side_effect=observed(1)):
+            search = metrics._SurfaceDistance(source, 0, target, 128, None)
+            actual = search.nearest(points)
+        c, r, h, _, ct, rt = search.blocks[0]
+        expected = original(points, c, r, h, ct, rt).min(axis=1)
+        np.testing.assert_array_equal(actual.view(np.uint64), baseline.view(np.uint64))
+        np.testing.assert_array_equal(actual.view(np.uint64), expected.view(np.uint64))
+        np.testing.assert_array_equal(actual, np.ones(len(points)))
+        self.assertLess(counts[1], counts[0] // 2)
+
+        # Compare complete shared evaluation, including unchanged reverse
+        # direction, reference scale and weighted reductions.
+        cfg = rules(volume_iou=False, surface_grid_size=16)
+        with patch.object(metrics, "_surface_residual_lower", side_effect=single_axis):
+            previous = evaluate_geometry(target_doc, source_doc, cfg)
+        self.assertEqual(evaluate_geometry(target_doc, source_doc, cfg), previous)
+
+    def test_surface_diagonal_projection_keeps_bounds_and_range_fallback(self):
+        from rgformer import metrics
+        # Exercise two- and three-axis strengthening, axes aligned with
+        # a face, true zero, tiny components and finite large residuals.
+        rows = np.array([[1.,1.,0.], [1.,0.,1.], [0.,1.,1.], [1.,1.,1.],
+                         [1.,0.,0.], [0.,0.,0.], [1.,1.e-16,0.]])
+        for exponent in (-1074, -1022, -450, 0, 450, 1022):
+            with self.subTest(exponent=exponent):
+                values = np.ldexp(rows, exponent)
+                got = metrics._surface_residual_lower(values[:,:2], values[:,2])
+                old = np.nextafter(values.max(axis=1), 0.)
+                self.assertTrue(np.all(got >= old))
+                self.assertTrue(np.all(got <= metrics._norm3(values)))
+                if exponent == -1074:
+                    np.testing.assert_array_equal(got, old)
+                else:
+                    self.assertTrue(np.all(got[:4] > old[:4]))
+                np.testing.assert_array_equal(got[4:], old[4:])
+        # Check the real compensated local transform and rectangle kernel
+        # on mixed frames, normal offsets and broad exponents.
+        rng = np.random.default_rng(326)
+        R = rotation(.37, -.64)
+        for exponent in (-1020, -450, 0, 450, 1017):
+            scale = math.ldexp(1., exponent)
+            local = rng.uniform(-.2,.2,(32,3))*scale
+            local[:,2] = 0.
+            centers = rng.uniform(-2.,2.,(64,3))*scale
+            frames = np.array([R if j%3 == 0 else rotation(
+                float(rng.uniform(-1,1)), float(rng.uniform(-1,1)))
+                for j in range(len(centers))])
+            c,r,ct,rt = metrics._local_transform(
+                np.zeros(3),R,centers,frames,with_tails=True)
+            h = np.full((len(centers),2),.03*scale)
+            lower = metrics._surface_tile_lower(local,c,r,h,ct,rt)
+            self.assertIsNotNone(lower)
+            actual = metrics._surface_distances(local,c,r,h,ct,rt)
+            self.assertTrue(np.all(lower <= actual.min(axis=0)))
+        # Range uncertainty still invokes the established dense fallback;
+        # the new projection must not turn an uncertain tile into a reject.
+        c = np.full((32,3),np.finfo(np.float64).max)
+        r = np.broadcast_to(np.eye(3),(32,3,3)).copy()
+        h = np.full((32,2),.01)
+        local = np.zeros((32,3))
+        with patch.object(metrics, "_surface_residual_lower", wraps=metrics._surface_residual_lower) as project:
+            self.assertIsNone(metrics._surface_tile_lower(local,c,r,h))
+        project.assert_not_called()
+
     def test_surface_tile_bounds_and_full_minimum(self):
         from rgformer import metrics
         rng = np.random.default_rng(11002)

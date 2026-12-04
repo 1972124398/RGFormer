@@ -1084,6 +1084,36 @@ _SURFACE_TILE_POINTS = 32
 _SURFACE_TILE_MIN_PAIRS = 8192
 
 
+def _surface_residual_lower(planar, normal):
+    """Conservative multi-axis lower bound for an already certified tile.
+
+    The residual components are nonnegative lower bounds in the target
+    frame. In addition to their maximum, project onto the two strongest
+    axes with equal weights 45/64 and all three axes with weights 36/64.
+    Both projection vectors have Euclidean length strictly below one
+    (2*(45/64)**2 < 1 and 3*(36/64)**2 < 1). Their deliberate slack is
+    far larger than the few binary64 rounding steps in the projections
+    or the ordinary nested hypot narrow phase. No distance is estimated
+    from these bounds; they only reject strictly worse candidates.
+
+    At subnormal component scales the relative slack cannot dominate
+    absolute rounding. Retain the original single-axis bound there.
+    The caller has already certified a finite norm upper bound; still
+    fall back to the original bound if a projection is nonfinite.
+    """
+    x, y = planar[:, 0], planar[:, 1]
+    xy_max = np.maximum(x, y)
+    largest = np.maximum(xy_max, normal)
+    second = np.maximum(np.minimum(x, y), np.minimum(xy_max, normal))
+    with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+        pair = largest * (45. / 64.) + second * (45. / 64.)
+        triple = (x * (36. / 64.) + y * (36. / 64.)) + normal * (36. / 64.)
+        stronger = np.maximum(pair, triple)
+        usable = (largest >= np.finfo(np.float64).tiny) & np.isfinite(stronger)
+        bound = np.where(usable, np.maximum(largest, stronger), largest)
+        return np.nextafter(bound, 0.)
+
+
 def _surface_tile_lower(local, center_local, relative, half, center_tail=None,
                         relative_tail=None):
     """Conservative bounds for a source-local *midplane* point tile.
@@ -1134,13 +1164,12 @@ def _surface_tile_lower(local, center_local, relative, half, center_tail=None,
         if not certain:
             return None
         # The interval's minimum absolute value is zero if it crosses
-        # zero, otherwise the nearer endpoint. Each residual coordinate
-        # bounds the Euclidean distance from below.
+        # zero, otherwise the nearer endpoint. Combine the independent
+        # residual lower bounds conservatively in the Euclidean metric.
         absolute = np.maximum(np.maximum(lower, -upper), 0.)
         planar = np.maximum(
             np.nextafter(absolute[:, :2] - half, -np.inf), 0.)
-        bound = np.maximum(planar.max(axis=1), absolute[:, 2])
-        return np.nextafter(bound, 0.)
+        return _surface_residual_lower(planar, absolute[:, 2])
 
 
 def _surface_point_tiles(local, cancelled):

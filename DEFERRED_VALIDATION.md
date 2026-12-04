@@ -1,6 +1,6 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.325 / EC-325。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.326 / EC-326。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
@@ -3095,3 +3095,19 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu（CUDA 不可用），Geometry EMA �
 - `tests.geometry_metrics.TestSurfaceMetrics.test_surface_planar_tiles_partition_tails_and_narrow_regions`
 - `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`
 - `python -m unittest -v test_core（统一待验）`
+
+## EC-326 · 主中面最近距离的多轴保守投影下界
+
+**实测与验证状态：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5。新增2项真实专项全部通过（0.131s）；直接相关 `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation` 共99项，98通过、1项 CUDA BF16 设备条件跳过、0失败/错误，12.078s，退出码0。原 EC-325 真实搜索函数与 EC-326 内存加载的相同生产实现，在默认16×16中点网格、125目标（1个平行最近板、124个四象限斜向分离小板）、目标块128上实际 `_SurfaceDistance.nearest` 精确点板计算量8,384→512（下降93.89%），窄相位调用13→9，256个 FP64 最短距离逐位相同且均为1，SHA256 `ec9d9827912e6fc384605ff044ae1117cb51deba78e578a2a9ca6e5979dba98a`。最终落盘生产源码专项另与旧单轴筛选、完整精确距离及共享双向评分对照通过。合成计数不是实际端到端性能、RSS 或学习收益；未进行墙钟性能对比。非项目 spreadsheet runtime 启动预热告警未影响 unittest 退出。
+
+**剩余边界：** 新投影仅用于已准入并通过原有限范围检查的局部点组；固定二进制权重是内部保守筛选策略，不是距离近似或几何容差。仅在至少两个轴具有足够共同分离时可能改进下界，单轴主导、次正规、低选择性及 dense 场景可能无收益，额外向量运算存在成本，最坏复杂度不变。浮点裕量依赖目标平台正常 binary64 舍入及原 hypot 实现的常规精度；目标 Windows/NumPy 仍须验证。未承诺普遍提速、实际 RSS 下降或修复此前全部数值边界。目标 Windows/Python3.11/PyTorch2.10.0 cu128、CUDA BF16、真实长模型/数据库、实际评价时间/RSS、完整 test_core、TensorBoard/第三方 PLY 与 P5 集中待验；保留 EC-01 至 EC-325 全部有效待验。
+
+- 目标 Windows/NumPy 复验实际长参考与预测的双轴/三轴斜向分离、近阈值、薄板、极端尺度及旋转补偿；检查实际逐点距离、双向评分、容差、取消、真溢出和旧范围不确定回退。对真实模型记录精确候选对数、实际 RSS 与端到端耗时；不将合成计数外推为性能保证。
+- 目标设备完整 test_core、CUDA BF16、真实数据学习、P5 与全部此前待验保留。
+
+### 专项入口
+
+- `tests.geometry_metrics.TestSurfaceMetrics.test_surface_diagonal_projection_prunes_exact_pairs`
+- `tests.geometry_metrics.TestSurfaceMetrics.test_surface_diagonal_projection_keeps_bounds_and_range_fallback`
+- `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`
+- `python -m unittest -v test_core`（统一待验）
