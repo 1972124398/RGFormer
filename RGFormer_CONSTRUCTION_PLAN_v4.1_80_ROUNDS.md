@@ -1081,4 +1081,4 @@ py -3.11 -m venv .venv
 
 ---
 
-**本文件状态：** v4.1 为 v4.0 的完整优化替代方案；80轮工作均待执行。此次只修订 Markdown 方案，未修改 RGFormer 生产源码、未递增工程版本，未声称新测试、GPU 性能或实际学习已通过。
+**Plan status:** R01 / EC-351 is complete. R02-R80 remain pending. The actual R01 CPU training baseline is recorded in `PROJECT_STATUS.md` and `CONSTRUCTION_REPORT.md`; it does not establish EOS learning, convergence, CUDA performance or production-capacity readiness.

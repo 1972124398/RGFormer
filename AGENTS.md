@@ -2,13 +2,14 @@
 
 ## 当前基线
 
-- 工程版本：`4.1.350`
+- 工程版本：`4.1.351`
 - 当前生产基线：`EC-350`
 - 输入 Git commit：`05d1fa1b726ef958742b2fe87722c4c689797bdc`
-- 下一轮：`R01 / EC-351 / v4.1.351`
+- Input package HEAD: `0f3b7c9d3d2340a2bddc034d2ddc5262a9275517` (TrainingFirst CleanPackage maintenance commit).
+- 下一轮：`R02 / EC-352 / v4.1.352`
 - 唯一执行计划：`RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md`
 
-本次包整理属于维护工作，不是生产 EC，不计入 R01，不修改 `VERSION` 或 `rgformer.__version__`，也不宣称训练验收完成。
+R01 / EC-351 is complete. The CPU smoke diagnostic executed one real training update; the exact evidence and remaining target-environment work are recorded in `PROJECT_STATUS.md`, `CONSTRUCTION_REPORT.md` and `DEFERRED_VALIDATION.md`. No model mathematics or architecture was changed in R01.
 
 ## 必读顺序
 
@@ -56,14 +57,14 @@
 - 一轮对话完成一个有实际价值的生产任务闭环；相关生产调用方和必要测试一起迁移。
 - 只做能说明本轮功能正确的相关验证。不要把自动校验、测试数量、行数统计或报告篇幅作为施工成果。
 - 缺少 CUDA、真实数据或依赖时，先完成可完成的代码；把准确的未运行事项及原因累计到 `DEFERRED_VALIDATION.md`。不伪造性能、学习效果、EOS 或测试结果。
-- 只有实际生产改动完成后才递增版本、更新 `VERSION` 与 `rgformer.__version__` 并发布 EC。没有真实改动时不制造空 EC。
+- Increment the version after the planned EC task is actually completed, including an explicitly planned real training-baseline task such as R01; never create an empty EC.
 - 每轮交付完整源码 ZIP，保留 Git 历史、正式规范、现行配置、核心测试和人工联调样例。
 - 不把真实工业数据、模型权重、训练输出、临时日志、私人绝对路径或凭据放入施工包。
 - 不执行远程仓库推送，不覆盖用户已有 run 或模型文件。
 
-## R01 开工任务
+## R01 / EC-351 Completion Record
 
-R01 是 `EC-351 / v4.1.351`，不是本次包整理。
+R01 / EC-351 is the planned baseline task and is now complete; the command below is retained for reproducibility.
 
 按施工方案 §6 和 §7.2，优先用现有 `diagnose.py` 建立一次真实完整 optimizer update 基线。当前可用 CPU 环境可使用：
 
@@ -71,7 +72,16 @@ R01 是 `EC-351 / v4.1.351`，不是本次包整理。
 python diagnose.py train --config "configs/smoke.yaml" --device cpu --ema-device cpu --updates 1 --skip-generation --output "runs/diag_r01"
 ```
 
-记录实际样本身份、配置、update、loss、grad_norm 和环境。该诊断必须执行真实模型、损失、反向、AdamW/Weight EMA；不能用静态检查或模拟训练代替。若目标 GPU 可用，再按计划补充目标设备证据。随后按 v4.1 计划推进 R02–R80。
+The actual sample identities, configuration, update, loss, grad_norm and environment are recorded below. Generation was intentionally skipped; proceed with R02–R80 according to the plan.
+
+### Actual R01 result
+
+- Command: `python diagnose.py train --config "configs/smoke.yaml" --device cpu --ema-device cpu --updates 1 --skip-generation --output "runs/diag_r01"`.
+- Result: `performance.json` reported `status=completed`; one optimizer update completed across two micro-batches and two sample draws.
+- Samples: `sample_004` (64 valid points, 1 reference plate) and `sample_005` (3 valid points, 2 reference plates).
+- Metrics: total loss `0.4004482925`; Plate `0.2877392918`; EOS `1.1270900369`; grad norm `0.2804075480`.
+- AdamW step executed; Weight EMA updated. Update interval: `2.414 s` on CPU.
+- Generation was intentionally skipped. This is a real update baseline, not evidence of EOS learning, convergence, CUDA performance or production-capacity readiness.
 
 ## 历史资料
 

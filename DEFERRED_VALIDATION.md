@@ -2,6 +2,10 @@
 
 本清单只保留会影响真实训练、目标部署或资源判断的事项。历史 EC 的极端数值专项、重复数据审查和已退役特性的验证记录不再逐条累积；历史证据可由 Git 追溯。
 
+## R01 completion note
+
+Completed in the available CPU environment: one real smoke training update through `diagnose.py`, including data draws, model forward, N+1 supervision, backward, the configured `clip_grad_norm_` call, AdamW and Weight EMA. The diagnostic reported `status=completed`; two samples were drawn and one optimizer update finished. This closes only the CPU one-update baseline item. It does not close real-data learning, autonomous EOS, target CUDA, default-capacity performance, TensorBoard event readback, checkpoint deployment or convergence.
+
 ## 1. 目标 Windows / CUDA 环境
 
 在目标机器确认：
@@ -17,7 +21,7 @@
 
 使用人工 smoke 配置先完成可运行闭环，再在真实数据上复验：
 
-- 正常完成真实前向、N+1 监督、反向、AdamW/Weight EMA 和更新计数。
+- CPU smoke 配置已在 R01 实际完成一次前向、N+1 监督、反向、梯度裁剪、AdamW/Weight EMA 和更新计数；真实工业数据及目标 GPU 仍待复验。
 - 真实 TensorBoard event 文件读回，核对评价距离的双精度事件和曲线；EC-348 的两项 event 读回测试曾因缺少 TensorBoard 依赖跳过。
 - 使用 `plyfile` 读回真实推理输出 PLY；确认 JSON、PLY 和 `run.json` 的终止状态一致。
 - 真实 last/best 权重严格加载、固定集合评价和独立推理完成。

@@ -4,15 +4,25 @@
 
 | 项目 | 状态 |
 |---|---|
-| 工程版本 | `4.1.350` |
+| 工程版本 | `4.1.351` |
 | 当前生产基线 | `EC-350` |
 | 输入 Git commit | `05d1fa1b726ef958742b2fe87722c4c689797bdc` |
-| 下一轮计划 | `R01 / EC-351 / v4.1.351` |
+| 最近完成 | `R01 / EC-351 / v4.1.351` |
+| 下一轮计划 | `R02 / EC-352 / v4.1.352` |
 | 唯一施工计划 | `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md` |
 | 正式技术规范 | `RGFormer_DESIGN_v4.1.1.md` |
 | 正式数据规范 | `RGFormer_DATA_SPEC_v1.1.1.md` |
 
-本次仅整理施工包和活动文档，不修改生产 Python、模型数学、正式配置、CLI、数据契约或版本号；不计为 EC，也不代表 R01 已完成。
+R01 已完成一次真实 CPU smoke optimizer update。未修改模型数学、网络结构、正式配置、CLI 或数据契约；版本递增用于记录计划内的训练基线施工，不代表模型已经学会。
+
+## R01 实际训练基线
+
+- 命令：`python diagnose.py train --config "configs/smoke.yaml" --device cpu --ema-device cpu --updates 1 --skip-generation --output "runs/diag_r01"`。
+- 环境：Linux x86_64、Python 3.13.5、PyTorch 2.10.0+cpu、NumPy 2.3.5、SciPy 1.17.0；CUDA 不可用。
+- 配置：Smoke stage、FP32、batch size 1、accumulation 2、AdamW lr `0.0002`、Weight EMA enabled。
+- 数据：人工数据库 `rgformer_construction_fixture_v1`，共 5 条记录；本次抽到 `sample_004`（64 有效点、1 块参考板）和 `sample_005`（3 有效点、2 块参考板）。
+- 结果：1 次 global update、2 个 micro-batch、2 次 sample draw；总 loss `0.4004482925`，Plate `0.2877392918`，EOS `1.1270900369`，grad_norm `0.2804075480`（低于 `grad_clip=1.0`，未触发缩放）；`clip_grad_norm_` 调用完成，AdamW step 与 Weight EMA 均已执行。更新区间耗时 `2.414 s`。
+- 诊断 `status=completed`。生成按要求跳过；该结果不证明 EOS 学习、收敛、目标 CUDA 或正式容量可用。原始诊断输出保留在本机 ignored `runs/`，不进入施工包。
 
 ## 代码功能覆盖
 
@@ -33,6 +43,7 @@
 
 | 版本 / EC | 实际结果 | 尚未证明的内容 |
 |---|---|---|
+| v4.1.351 / EC-351 | CPU smoke 真实完成 1 次 optimizer update；2 个样本抽取，AdamW 与 Weight EMA 均执行 | 单样本学习、EOS、目标 CUDA、正式容量及真实数据效果 |
 | v4.1.350 / EC-350 | CPU 上 512 板件匹配路径对照；相关测试 10 项通过，0 失败、0 跳过 | 目标 CUDA 峰值显存、D2H 开销和真实训练吞吐 |
 | v4.1.349 / EC-349 | 合成大参考数据集重复读取实验；相关数据测试 42 项通过 | 真实工业库命中率、DataLoader 供数和端到端吞吐 |
 | v4.1.348 / EC-348 | 相关测试 21 项通过、2 项因 TensorBoard 依赖缺失跳过、0 失败 | 真实 TensorBoard event 读回和 UI 曲线 |
@@ -62,8 +73,8 @@
 - 已将活动状态、近期报告和待验事项压缩为当前有效信息。
 - 旧审计清单、重复施工检查报告、旧方案及样例校验脚本退出活动目录；Git 历史仍可追溯。
 - 现有测试源码暂时保留，待生产实现按 R04–R73 迁移后，在 R74 统一精简，避免提前删除仍有关联的回归依据。
-- `VERSION` 与 `rgformer.__version__` 仍为 `4.1.350`。
+- `VERSION` 与 `rgformer.__version__` 已更新为 `4.1.351`。
 
-## 下一步：R01 / EC-351
+## 下一步：R02 / EC-352
 
-按 v4.1 计划 §6、§7.2，使用已有 `diagnose.py` 执行一次真实完整 optimizer update，建立可复用训练基线。优先记录实际样本、loss、grad_norm、update 和运行环境；不以静态检查代替训练，不在本次包整理中提前宣称 R01 已完成。
+按 v4.1 计划精简配置解析与检查边界，范围为 `rgformer/config.py`、`_defaults.py`、`numeric_contract.py` 及直接相关配置测试。只合并配置构造边界上的重复检查，保留真实结构、维度、正尺度、阶段覆盖和设备/精度约束；不引入新审计框架，不改变正式默认配置。
