@@ -1,34 +1,30 @@
-RGFormer v4.1.344 / EC-344 — 实际生产施工交付
+RGFormer v4.1.345 / EC-345 — 实际生产施工交付
 
-输入：RGFormer_v4.1.343_EC-343.zip
-输入 SHA256：1c00e8ea091715ce4729a3e1ca60e0938f72a70e77be8888b1e6add440626a7e
-输入 Git HEAD：ca41ee5910bcc97125644c8c072bd440d402feb2
-施工：参考中面精确角点直径双轴有界工作区。
+输入：RGFormer_v4.1.344_EC-344.zip
+输入 SHA256：5ea6259edc8ff4ca4a4239d15c764d33e23081a9f0f6a64b95c8d262817780cb
+输入 Git HEAD：14a32291a92dc944ed7e446d0c58d0bbb80c0464
+施工：材料 IoU 预测/参考原始几何银行复用与分块尺寸准备。
 生产代码：rgformer/metrics.py；专项：tests/geometry_metrics.py。
 版本同步：VERSION、rgformer/__init__.py、当前施工说明及待验。
 正式规范、默认/诊断配置、既有测试与人工样例保持；无真实数据或权重。
-原输入可达 Git 历史保留。下一次实际生产施工为 EC-345。
+原输入可达 Git 历史保留。下一次实际生产施工为 EC-346。
 
 本轮实际相关 CPU 回归
-Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 /
-SciPy 1.17.0 / PyYAML 6.0.3。
-OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1
-python -m unittest -q tests.geometry_metrics tests.fixed_evaluation
-146 项，145 通过，1 条件跳过，0 失败/错误，16.849s，退出码0。
-新增4项专项单独运行全部通过（0.143s）。
-首次新测试文本语法错误已修复并重跑。宿主 spreadsheet runtime warmup 告警
-不属于项目回归，未影响最终测试退出。
-原默认满块单次262144对，新内部预算65536对；全部已到达对数与精确最大值
-在专项原核对照一致。不代表整函数内存上限、端到端 RSS 或速度结论。
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0 / PyYAML 6.0.3；新增三项专项初次运行全部通过（0.728s）。随后整理测试可读性时引入一处括号语法错误，正式相关回归在导入阶段失败；已修复并重新完整运行相关模块。`OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 python -m unittest -q tests.geometry_metrics tests.fixed_evaluation` 最终 149 项、148 通过、1 项设备条件跳过、0 失败/错误（22.806s，退出 0）。宿主非项目 spreadsheet runtime 启动预热告警未影响真实测试结果。
 
-未重跑完整 test_core。上一 EC-343 复工版 921 项/911 通过/10跳过的
-现行源码全量历史回归及具体环境/跳过项：
+正常连续输入消除三个完整联合几何副本，共120字节/联合板的原长期副本；
+这是数组规模分析，不是整进程峰值RSS或实际速度结论。
+跨界原目标块仍整体计算，非常规非C连续中心/旋转保留原拼接。
+原全尺寸仍用于源采样，半尺寸与权重按既有板块准备。
+原全部有效测试与验证待验保持。
+
+未重跑完整 test_core。上一 EC-344 直接相关实际结果：
+  git show 14a32291a92dc944ed7e446d0c58d0bbb80c0464:FINAL_PACKAGE_CHECK.txt
+EC-343 复工版 921 项/911 通过/10跳过的全量历史回归：
   git show ca41ee5910bcc97125644c8c072bd440d402feb2:FINAL_PACKAGE_CHECK.txt
 历史完整施工记录：
   git show 2b2fd24135280dd8a210e08c48ed4aabb0c50088:CONSTRUCTION_REPORT.md
 
-目标 Windows/Python3.11/PyTorch cu128/CUDA BF16、真实 TensorBoard、
-第三方 PLY、真实数据库、默认容量与长序列资源、真实直径 RSS/耗时、
-学习质量及 P5 按 DEFERRED_VALIDATION.md 和 README §7 集中验证。
-EC-344 仅是代码及可用环境专项施工完成，不等于真实环境统一验收。
+目标 Windows/Python 3.11/PyTorch 2.10.0 cu128、CUDA BF16、真实长模型/数据库、材料 IoU 实际峰值 RSS 和端到端耗时、完整 test_core、TensorBoard/第三方 PLY 与 P5 学习质量仍集中待验；EC-01 至 EC-344 所有有效待验保留。
+EC-345 仅为代码及可用环境专项施工完成，不等于目标实机统一验收。
 SHA256SUMS.txt 覆盖除自身外全部跟踪工作树文件。

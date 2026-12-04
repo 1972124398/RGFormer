@@ -1,4 +1,24 @@
-# RGFormer 施工证据 · v4.1.344 / EC-344
+# RGFormer 施工证据 · v4.1.345 / EC-345
+
+## EC-345 · 材料 IoU 预测/参考原始几何银行复用与分块尺寸准备
+
+当前基线：v4.1.345 / EC-345；输入 v4.1.344 / `14a32291a92dc944ed7e446d0c58d0bbb80c0464`（ZIP SHA256 `5ea6259edc8ff4ca4a4239d15c764d33e23081a9f0f6a64b95c8d262817780cb`）；下一次有效生产施工为 EC-346。
+
+**生产实现及依据：** DESIGN §1.1、§7.2–7.3 与施工方案阶段 B。输入版 `_volume_integral` 在每次材料积分中完整拼接预测/参考 center、rotation、sizes，再建立半尺寸及体积权重。EC-345 在 `rgformer/metrics.py` 中以原全局索引直接复用两组连续中心/旋转银行；`_MaterialMembership._target_geometry` 对单侧范围返回原数组视图，跨越预测/参考分界的原范围才按原顺序拼接，并作为同一原目标块整体变换及查询，禁止因提前命中遮蔽同块后段范围异常。原 exact range key、非空/空缓存、块大小及早停顺序不变。`_material_size_bank` 按既有 plate chunk 从原始 extent/thickness 构建半尺寸与二进制缩放体积权重；直接使用各源板原始完整尺寸乘 PCG64 局部样本，不从可能舍入为零的半尺寸反推。联合贡献存入连续 FP64 数组，仍调用原 `_measure_sum` 与 `_measure_ratio`。保留单银行私有查询入口及非连续布局旧回退。仅变更材料积分几何准备及生命周期，不改变成员残差、双轴精确工作区、采样数量/顺序、首覆盖、C/Q/F、距离、best、模型、训练或正式配置。
+
+**实测证据：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0 / PyYAML 6.0.3；新增三项专项初次运行全部通过（0.728s）。随后整理测试可读性时引入一处括号语法错误，正式相关回归在导入阶段失败；已修复并重新完整运行相关模块。`OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 python -m unittest -q tests.geometry_metrics tests.fixed_evaluation` 最终 149 项、148 通过、1 项设备条件跳过、0 失败/错误（22.806s，退出 0）。宿主非项目 spreadsheet runtime 启动预热告警未影响真实测试结果。 三个新增专项在真实几何实现上覆盖原视图共享与跨界范围值、最大有限/最小次正规尺寸的半尺寸和体积高低尺度、不同块大小及最后短块、重复/嵌套/混合旋转板、PCG64 实际积分样本和每次未覆盖点逐项相等、完整 IoU 与独立标量积分一致、非常规布局回退、同块晚发真实范围溢出、原分块早停与取消；不允许完整尺寸属性在新积分中被调用。测试对照用原 EC-344 联合银行积分算法和未改变的精确成员内核。
+
+**边界及待验：** 普通生产连续 FP64 输入不再在整个积分生命周期内持有中心（24 字节/板）、旋转（72 字节/板）和全尺寸（24 字节/板）三个联合副本，合计少持有 120 字节/联合板；原输入、全局半尺寸、权重及积分计数数组、缓存、切片与其它工作区仍存在。跨界块只复制实际原范围；自定义超大板块时仍可能有大临时拼接。非常规非 C 连续中心/旋转布局保留旧完整拼接路径，以免改变 einsum 运算遍历。尺寸临时块使用既有 chunks.plates，不新增正式配置、容差、板数/样本数上限。附加分块和跨界复制可能增加调用或耗时；未测真实 RSS/耗时，不保证任意输入加速或整体固定内存上限。 目标 Windows/Python 3.11/PyTorch 2.10.0 cu128、CUDA BF16、真实长模型/数据库、材料 IoU 实际峰值 RSS 和端到端耗时、完整 test_core、TensorBoard/第三方 PLY 与 P5 学习质量仍集中待验；EC-01 至 EC-344 所有有效待验保留。
+
+### 专项入口
+
+- `tests.geometry_metrics.TestVolumeMetrics.test_material_split_bank_reuses_frames_and_exact_size_parts`
+- `tests.geometry_metrics.TestVolumeMetrics.test_material_split_bank_preserves_first_cover_samples_and_integral`
+- `tests.geometry_metrics.TestVolumeMetrics.test_material_split_bank_keeps_cross_boundary_range_errors_and_cancel`
+- `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`
+- `python -m unittest -v test_core`（统一待验）
+
+---
 
 ## EC-344 · 参考中面精确角点直径双轴有界工作区
 

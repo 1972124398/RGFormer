@@ -1,6 +1,6 @@
 # GitHub 初始化及首次推送
 
-本 ZIP 包含现行本地 Git 仓库（`.git/`）、`main` 分支 v4.1.344 / EC-344 及其输入包全部可达历史，包含纯整理与复工检查维护提交。本轮输入基线为 `ca41ee5910bcc97125644c8c072bd440d402feb2`，早期生产历史基线 `2b2fd24135280dd8a210e08c48ed4aabb0c50088` 保留。原 v4.1.91 之前的完整 Git 对象已在历史输入包精简时移出；本次不改写或进一步截断可达提交。不包含 GitHub 账号、访问令牌、远程地址、真实工业数据库或模型权重。
+本 ZIP 包含现行本地 Git 仓库（`.git/`）、`main` 分支 v4.1.345 / EC-345 及其输入包全部可达历史，包含纯整理与复工检查维护提交。本轮输入基线为 `14a32291a92dc944ed7e446d0c58d0bbb80c0464`，早期生产历史基线 `2b2fd24135280dd8a210e08c48ed4aabb0c50088` 保留。原 v4.1.91 之前的完整 Git 对象已在历史输入包精简时移出；本次不改写或进一步截断可达提交。不包含 GitHub 账号、访问令牌、远程地址、真实工业数据库或模型权重。
 
 ## 1. 解压与核对
 
@@ -42,7 +42,7 @@ git push -u origin main
 ```powershell
 git init -b main
 git add .
-git commit -m "Initialize RGFormer construction package v4.1.344"
+git commit -m "Initialize RGFormer construction package v4.1.345"
 ```
 
 后续提交前如尚未设置本地 Git 身份，请以真实名称及 GitHub 认可的邮箱设置 `git config user.name` 和 `git config user.email`。本包初始提交使用不关联用户账号的中性本地作者 `RGFormer Bootstrap <bootstrap@local.invalid>`；没有写入用户级 Git 配置。
@@ -57,4 +57,4 @@ GitHub Actions 工作流 `construction-fixtures.yml` 在 push、pull request 或
 
 `.gitignore` 排除了正式数据目录、训练输出、权重、环境和本地配置，但保留随包提供的5组人工联调配对以及 SQLite 索引。实际工业数据建议放在仓库外或根目录 `data/` 下；特别注意任意目录下的真实 `.txt`/`.json` 不会全局忽略，因为工程本身需要这些格式。每次提交前检查 `git status` 和暂存文件，避免误提交数据、模型、密钥或私人路径。
 
-纯整理维护提交不占用生产 EC 编号；下一次真实修复为 EC-345。GitHub 云端仓库创建、权限设置、推送及实际 Actions 执行由用户完成。
+纯整理维护提交不占用生产 EC 编号；下一次真实修复为 EC-346。GitHub 云端仓库创建、权限设置、推送及实际 Actions 执行由用户完成。

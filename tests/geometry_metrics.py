@@ -5211,6 +5211,203 @@ class TestVolumeMetrics(unittest.TestCase):
             got = evaluate_geometry(pred, ref, cfg, chunks=chunks)
             self.assertAlmostEqual(got["volume_iou"]/expected, 1., places=14)
 
+    def test_material_split_bank_reuses_frames_and_exact_size_parts(self):
+        from rgformer import metrics
+        tiny = np.nextafter(0., 1.)
+        huge = np.finfo(np.float64).max
+        pred = metrics._PlateSet.read(geometry(
+            board((1., 2., 3.), (tiny, 2., huge), rotation(.2, -.3)),
+            board((4., 5., 6.), (1., 3., .1), rotation(-.3, .7)),
+            board((7., 8., 9.), (2., 1., .2))))
+        ref = metrics._PlateSet.read(geometry(
+            board((10., 11., 12.), (huge, tiny, .5), rotation(.6, .1)),
+            board((13., 14., 15.), (3., 2., .3))), reference=True)
+        sizes = np.concatenate((pred.sizes, ref.sizes))
+        centers = np.concatenate((pred.center, ref.center))
+        frames = np.concatenate((pred.rotation, ref.rotation))
+        original = metrics._measure_parts
+        seen = []
+
+        def observe(values):
+            seen.append(values.copy())
+            return original(values)
+
+        with np.errstate(over="raise", invalid="raise", under="ignore"):
+            expected_half = sizes * .5
+            expected_parts = original(sizes)
+            with patch.object(metrics, "_measure_parts", side_effect=observe):
+                half, parts = metrics._material_size_bank(pred, ref, 2, None)
+        self.assertEqual([len(block) for block in seen], [2, 1, 2])
+        np.testing.assert_array_equal(np.concatenate(seen), sizes)
+        np.testing.assert_array_equal(half, expected_half)
+        for actual, expected in zip(parts, expected_parts):
+            np.testing.assert_array_equal(actual, expected)
+        self.assertEqual(half[0, 0], 0.)
+        self.assertGreater(parts[0][0], 0.)
+
+        for i in (0, 2, 3, 4):
+            member = metrics._MaterialMembership(
+                pred.center, pred.rotation, half, i, 3, None,
+                reference=(ref.center, ref.rotation))
+            np.testing.assert_array_equal(member._source_center, centers[i])
+            np.testing.assert_array_equal(member._source_rotation, frames[i])
+            for first, end in ((0, 2), (3, 5), (1, 4)):
+                c, r = member._target_geometry(first, end)
+                np.testing.assert_array_equal(c, centers[first:end])
+                np.testing.assert_array_equal(r, frames[first:end])
+                if end <= len(pred):
+                    self.assertTrue(np.shares_memory(c, pred.center))
+                    self.assertTrue(np.shares_memory(r, pred.rotation))
+                elif first >= len(pred):
+                    self.assertTrue(np.shares_memory(c, ref.center))
+                    self.assertTrue(np.shares_memory(r, ref.rotation))
+                else:
+                    # Only the actual cross-boundary block owns copies.
+                    self.assertFalse(np.shares_memory(c, pred.center))
+                    self.assertFalse(np.shares_memory(c, ref.center))
+                    self.assertEqual(len(c), end - first)
+
+    def test_material_split_bank_preserves_first_cover_samples_and_integral(self):
+        from rgformer import metrics
+        a = board((.1, -.2, .05), (2., 1.4, .5), rotation(.25, -.15))
+        b = board((.9, .1, .1), (1.3, .9, .4), rotation(-.2, .35))
+        c = board((.1, -.2, .05), (.7, .4, .2), a[2])
+        d = board((2.4, .1, .3), (.8, 1., .6), rotation(.3, .1))
+        e = board((.3, -.15, .12), (1.1, .6, .2), rotation(-.5, .4))
+        cfg = rules(volume_iou=True, volume_samples_per_plate=67,
+                    surface_grid_size=3, seed=345)
+        samples, seed = cfg["volume_samples_per_plate"], cfg["seed"]
+        real = metrics._MaterialMembership
+        trace = []
+        split_modes = []
+
+        class ObservedMembership(real):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                split_modes.append(self._reference is not None)
+
+            def uncovered(self, local, start, stop):
+                result = super().uncovered(local, start, stop)
+                trace.append((self.source, start, stop,
+                              local.copy(), result.copy()))
+                return result
+
+        def reject_full_sizes(_):
+            raise AssertionError("full source size bank should not be read")
+
+        # EC-344 joined-bank estimator, with the same unchanged single-bank
+        # membership kernel. Observe its actual sample order and every query.
+        def joined(pred, ref, chunks):
+            center = np.concatenate((pred.center, ref.center))
+            frames = np.concatenate((pred.rotation, ref.rotation))
+            sizes = np.concatenate((pred.sizes, ref.sizes))
+            half = sizes * .5
+            measures = metrics._measure_parts(sizes)
+            rng = np.random.Generator(np.random.PCG64(
+                derive_seed(seed, "eval_integral")))
+            union, intersection = [], []
+            for i in range(len(center)):
+                m = ObservedMembership(
+                    center, frames, half, i, chunks.plates, None,
+                    reuse=samples > chunks.points)
+                u = v = 0
+                for start in range(0, samples, chunks.points):
+                    n = min(chunks.points, samples-start)
+                    local = (rng.random((n, 3), dtype=np.float64)-.5)*sizes[i]
+                    unique = m.uncovered(local, 0, i)
+                    u += len(unique)
+                    if i < len(pred) and len(unique):
+                        v += len(unique)-len(m.uncovered(unique, len(pred), len(center)))
+                union.append(u/samples)
+                intersection.append(v/samples)
+            return metrics._measure_ratio(metrics._measure_sum(measures, intersection),
+                                          metrics._measure_sum(measures, union))
+
+        for p, r in (([a, a, b], [c, b, d, e, d]),
+                     ([d, c], [a, b, a, e])):
+            for strided in (False, True):
+                pred_doc, ref_doc = geometry(*p), geometry(*r)
+                if strided:
+                    # Mixed original layout is a supported public mapping.
+                    # Its frame bank takes the old concatenation fallback.
+                    for key in ("center", "rotation", "extent"):
+                        ref_doc[key] = np.asfortranarray(ref_doc[key])
+                pred = metrics._PlateSet.read(pred_doc)
+                ref = metrics._PlateSet.read(ref_doc, reference=True)
+                for chunks in (GeometryChunks(), GeometryChunks(13, 4, 3),
+                               GeometryChunks(67, 2, 3)):
+                    with self.subTest(strided=strided, chunks=chunks):
+                        trace.clear()
+                        split_modes.clear()
+                        expected = joined(pred, ref, chunks)
+                        original_trace = trace[:]
+                        trace.clear()
+                        split_modes.clear()
+                        with (patch.object(metrics, "_MaterialMembership",
+                                           new=ObservedMembership),
+                              patch.object(metrics._PlateSet, "sizes",
+                                           new=property(reject_full_sizes))):
+                            actual = metrics._volume_integral(
+                                pred, ref, samples=samples, seed=seed,
+                                chunks=chunks)
+                        self.assertEqual(actual, expected)
+                        self.assertEqual(split_modes, [not strided]*(len(p)+len(r)))
+                        self.assertEqual(len(trace), len(original_trace))
+                        for old, new in zip(original_trace, trace):
+                            self.assertEqual(old[:3], new[:3])
+                            np.testing.assert_array_equal(old[3], new[3])
+                            np.testing.assert_array_equal(old[4], new[4])
+                        scored = evaluate_geometry(pred_doc, ref_doc, cfg, chunks=chunks)
+                        self.assertEqual(scored["volume_iou"], expected)
+                        self.assertAlmostEqual(actual, scalar_volume(p, r, cfg), places=14)
+
+    def test_material_split_bank_keeps_cross_boundary_range_errors_and_cancel(self):
+        from rgformer import metrics
+        big = np.finfo(np.float64).max * .75
+        pred = metrics._PlateSet.read(geometry(
+            board((big, 0., 0.)), board((big, 0., 0.))))
+        ref = metrics._PlateSet.read(geometry(
+            board((-big, 0., 0.)), board((big, 0., 0.))))
+        points = np.zeros((7, 3), dtype=np.float64)
+        half, _ = metrics._material_size_bank(pred, ref, 2, None)
+        centers = np.concatenate((pred.center, ref.center))
+        frames = np.concatenate((pred.rotation, ref.rotation))
+        with np.errstate(over="raise", invalid="raise", under="ignore"):
+            for split_bank in (False, True):
+                for plate_chunk in (1, 2):
+                    member = metrics._MaterialMembership(
+                        pred.center if split_bank else centers,
+                        pred.rotation if split_bank else frames,
+                        half, 3, plate_chunk, None,
+                        reference=(ref.center, ref.rotation) if split_bank else None)
+                    if plate_chunk == 1:
+                        # First block covers all points, so the overflowing
+                        # later block is not reached in either implementation.
+                        self.assertEqual(len(member.uncovered(points, 1, 3)), 0)
+                        self.assertNotIn((2, 3), member.blocks)
+                    else:
+                        # A single cross-boundary original range must not be
+                        # split into separately short-circuiting queries.
+                        with self.assertRaises((FloatingPointError, GeometryEvaluationError)):
+                            member.uncovered(points, 1, 3)
+                        self.assertNotIn((1, 3), member.blocks)
+                        self.assertNotIn((1, 3), member._empty_ranges)
+                    member.cancelled = lambda: True
+                    with self.assertRaisesRegex(KeyboardInterrupt, "geometry evaluation cancelled"):
+                        member.uncovered(points, 1, 3)
+        checks = 0
+
+        def cancel_preparation():
+            nonlocal checks
+            checks += 1
+            return checks == 3
+
+        with self.assertRaisesRegex(KeyboardInterrupt, "geometry evaluation cancelled"):
+            metrics._volume_integral(pred, ref, samples=7, seed=345,
+                                     chunks=GeometryChunks(3, 1, 2),
+                                     cancelled=cancel_preparation)
+        self.assertEqual(checks, 3)
+
     def test_cooperative_cancel_inside_volume_integral(self):
         # Score identical real boxes; stop during the actual material loop.
         # Counting is tied to the real local-coordinate function, not to

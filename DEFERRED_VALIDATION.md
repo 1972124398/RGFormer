@@ -1,10 +1,10 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.344 / EC-344。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.345 / EC-345。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
-EC-343 复工基线实际统一 CPU 回归 921 项、911 通过、10 跳过，详见 `git show ca41ee5910bcc97125644c8c072bd440d402feb2:FINAL_PACKAGE_CHECK.txt`。EC-344 当前直接相关回归 146 项、145 通过、1 设备条件跳过；全量 CPU 和目标实机仍需统一复验。
+EC-343 复工基线实际统一 CPU 回归 921 项、911 通过、10 跳过，详见 `git show ca41ee5910bcc97125644c8c072bd440d402feb2:FINAL_PACKAGE_CHECK.txt`。EC-344 历史直接相关回归 146 项、145 通过、1 设备条件跳过；EC-345 当前直接相关回归 149 项、148 通过、1 设备条件跳过；全量 CPU 和目标实机仍需统一复验。
 
 输入 v4.1.243 曾完整执行 CPU `test_core`（686 项、676 通过、10 环境跳过，0 失败/错误）；历史证据见 FINAL_PACKAGE_CHECK.txt。EC-292 历史执行完整数据模块89项 CPU 回归；EC-293–299 历史执行采样类70/72/74/76/78/80/82项，EC-300 输入版实际执行采样类84项 CPU 回归；EC-301 历史实际执行导出/评价/训练 CLI 相关74项测试；EC-302 历史执行权重文件8项测试全部通过；EC-303 历史执行独立评价、权重文件与推理导出80项全部通过；EC-304 历史实际执行权重文件及训练 CLI 18项（17通过、1项因 TensorBoard 缺失跳过）；EC-305 历史实际执行推理及独立评价相关23项全部通过；EC-306 历史执行导出/评价/权重相关87项全部通过；EC-307 执行推理/导出19项全部通过；EC-308 历史执行推理/导出、几何评价及权重文件96项全部通过；EC-309 历史直接相关回归：103项测试，102通过、1项目标 CUDA BF16 跳过，0失败/错误，45.198s，退出码0；EC-310 历史直接相关回归49项，48通过、1项目标 CUDA BF16 跳过，0失败/错误，25.911s，退出码0；EC-311 历史直接相关52项，51通过、1项目标 CUDA BF16 跳过，0失败/错误，31.282s，退出码0；EC-312 纯 NumPy/标准库源码与5个实际测试方法隔离运行通过；当前无 PyTorch，普通推理测试入口导入阻塞，新增真实模型专项尚未执行；未重跑 `test_core` 全量及目标 Windows/CUDA，不将历史 v4.1.243 全量证据视为本版重跑。目标设备、真实数据、资源及下方待验要求不据此取消。 EC-313 实际执行直接相关 67 项 CPU 测试全部通过，包含完整 tests.inference_exports；EC-312 当时无 torch 的 CPU 推理专项已在本轮补验。其余有效待验不变。EC-314 实际直接相关回归57项，56通过、1环境跳过、0失败/错误；原跨块合法数字误拒绝已修复并通过真实 Dataset 专项。
 
@@ -3407,5 +3407,22 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu（CUDA 不可用），Geometry EMA �
 - `tests.geometry_metrics.TestSurfaceMetrics.test_reference_diameter_exact_tiles_keep_relative_words_and_tails`
 - `tests.geometry_metrics.TestSurfaceMetrics.test_reference_diameter_exact_tiles_keep_late_range_errors_and_cancel`
 - `tests.geometry_metrics.TestSurfaceMetrics.test_reference_diameter_exact_tiles_streamed_and_shared_evaluation`
+- `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`
+- `python -m unittest -v test_core`（统一待验）
+
+## EC-345 · 材料 IoU 预测/参考原始几何银行复用与分块尺寸准备
+
+**实测：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0 / PyYAML 6.0.3；新增三项专项初次运行全部通过（0.728s）。随后整理测试可读性时引入一处括号语法错误，正式相关回归在导入阶段失败；已修复并重新完整运行相关模块。`OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 python -m unittest -q tests.geometry_metrics tests.fixed_evaluation` 最终 149 项、148 通过、1 项设备条件跳过、0 失败/错误（22.806s，退出 0）。宿主非项目 spreadsheet runtime 启动预热告警未影响真实测试结果。
+
+**剩余边界：** 普通生产连续 FP64 输入不再在整个积分生命周期内持有中心（24 字节/板）、旋转（72 字节/板）和全尺寸（24 字节/板）三个联合副本，合计少持有 120 字节/联合板；原输入、全局半尺寸、权重及积分计数数组、缓存、切片与其它工作区仍存在。跨界块只复制实际原范围；自定义超大板块时仍可能有大临时拼接。非常规非 C 连续中心/旋转布局保留旧完整拼接路径，以免改变 einsum 运算遍历。尺寸临时块使用既有 chunks.plates，不新增正式配置、容差、板数/样本数上限。附加分块和跨界复制可能增加调用或耗时；未测真实 RSS/耗时，不保证任意输入加速或整体固定内存上限。 目标 Windows/Python 3.11/PyTorch 2.10.0 cu128、CUDA BF16、真实长模型/数据库、材料 IoU 实际峰值 RSS 和端到端耗时、完整 test_core、TensorBoard/第三方 PLY 与 P5 学习质量仍集中待验；EC-01 至 EC-344 所有有效待验保留。
+
+- 在目标 Windows/NumPy 上复验单侧/跨界/尾块、不同板块与点块、非常规布局、最小次正规/大尺寸、混合旋转、缓存重复查询、晚发范围异常与取消；逐项核对原联合银行积分的 PCG64 样本、未覆盖点、权重与正式/独立几何评分。
+- 用真实长模型记录两组板件数量、实际跨界块尺寸、旧/新材料积分端到端耗时与峰值 RSS；特别关注低缓存命中、超大自定义板块和非常规内存布局。其余累计验证按原顺序推进。
+
+### 专项入口
+
+- `tests.geometry_metrics.TestVolumeMetrics.test_material_split_bank_reuses_frames_and_exact_size_parts`
+- `tests.geometry_metrics.TestVolumeMetrics.test_material_split_bank_preserves_first_cover_samples_and_integral`
+- `tests.geometry_metrics.TestVolumeMetrics.test_material_split_bank_keeps_cross_boundary_range_errors_and_cancel`
 - `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`
 - `python -m unittest -v test_core`（统一待验）

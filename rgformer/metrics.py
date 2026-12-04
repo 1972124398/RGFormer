@@ -2161,17 +2161,48 @@ class _MaterialMembership:
     """
 
     def __init__(self, center, rotation, half, source, plate_chunk, cancelled,
-                 *, reuse=True):
+                 *, reuse=True, reference=None):
+        # Global IDs remain prediction-first. In the production integral the
+        # original prediction and reference center/frame banks stay separate;
+        # half is the shared, globally indexed three-axis size bank. A single
+        # physical bank is also supported for direct membership queries.
         self.center = center
         self.rotation = rotation
         self.half = half
         self.source = source
+        self._reference = reference
+        self._split = len(center)
+        if reference is not None and source >= self._split:
+            j = source - self._split
+            self._source_center = reference[0][j]
+            self._source_rotation = reference[1][j]
+        else:
+            self._source_center = center[source]
+            self._source_rotation = rotation[source]
         self.plate_chunk = plate_chunk
         self.cancelled = cancelled
         self._reuse = reuse
         self.blocks = {}
         self._empty_ranges = set()
         self._cached_bytes = 0
+
+    def _target_geometry(self, first, end):
+        """Resolve one original target range without joining whole banks.
+
+        A range crossing the prediction/reference boundary must still be
+        evaluated as ONE original block. Splitting its membership query
+        could let an early hit suppress a later range error, or change the
+        certified/dense decision for the reached candidate group.
+        """
+        if self._reference is None or end <= self._split:
+            return self.center[first:end], self.rotation[first:end]
+        center, rotation = self._reference
+        if first >= self._split:
+            sl = slice(first - self._split, end - self._split)
+            return center[sl], rotation[sl]
+        tail = end - self._split
+        return (np.concatenate((self.center[first:], center[:tail]), axis=0),
+                np.concatenate((self.rotation[first:], rotation[:tail]), axis=0))
 
     def _get_block(self, first, end):
         key = first, end
@@ -2180,11 +2211,10 @@ class _MaterialMembership:
         block = self.blocks.get(key)
         if block is not None:
             return block
-        i = self.source
+        center, rotation = self._target_geometry(first, end)
         block = _material_block(
-            self.center[i], self.rotation[i], self.half[i],
-            self.center[first:end], self.rotation[first:end],
-            self.half[first:end])
+            self._source_center, self._source_rotation, self.half[self.source],
+            center, rotation, self.half[first:end])
         if not len(block[2]):
             # Record only a fully computed, conservatively rejected slice.
             # A partial range with the same start is a different key.
@@ -2220,6 +2250,35 @@ class _MaterialMembership:
         return remaining
 
 
+def _material_size_bank(pred, ref, plate_chunk, cancelled):
+    """Build only the shared half-size and scaled volume fields, in order.
+
+    The original full dimensions are needed for the volume weights and the
+    random source points, even if halving a very small dimension rounds it
+    to zero. Do not reconstruct full dimensions from the rounded half bank.
+    """
+    _check_cancelled(cancelled)
+    total = len(pred) + len(ref)
+    half = np.empty((total, 3), dtype=np.float64)
+    mantissa = np.empty(total, dtype=np.float64)
+    exponent = np.empty(total, dtype=np.int64)
+    for part, offset in ((pred, 0), (ref, len(pred))):
+        for first in range(0, len(part), plate_chunk):
+            _check_cancelled(cancelled)
+            end = min(first + plate_chunk, len(part))
+            sl = slice(first, end)
+            dest = slice(offset + first, offset + end)
+            # Preserve the original row-major three-factor measure kernel,
+            # with only one target-sized temporary full-dimension bank.
+            sizes = np.empty((end - first, 3), dtype=np.float64)
+            sizes[:, :2] = part.extent[sl]
+            sizes[:, 2:] = part.thickness[sl]
+            np.multiply(sizes, 0.5, out=half[dest])
+            mantissa[dest], exponent[dest] = _measure_parts(sizes)
+            del sizes
+    return half, (mantissa, exponent)
+
+
 def _volume_integral(pred: _PlateSet, ref: _PlateSet, *, samples: int,
                      seed: int, chunks: GeometryChunks, cancelled=None) -> float:
     """Ordered first-cover union and intersection estimates, common points.
@@ -2235,34 +2294,49 @@ def _volume_integral(pred: _PlateSet, ref: _PlateSet, *, samples: int,
     so they can contribute to the union but never to the intersection.
     This is the original first-cover estimator, not a new integration rule.
     """
-    center = np.concatenate((pred.center, ref.center), axis=0)
-    rotation = np.concatenate((pred.rotation, ref.rotation), axis=0)
-    sizes = np.concatenate((pred.sizes, ref.sizes), axis=0)
-    half = sizes * 0.5
-    measures = _measure_parts(sizes)
-    rng = np.random.Generator(np.random.PCG64(derive_seed(seed, "eval_integral")))
     split = len(pred)
-    union_parts, intersection_parts = [], []
-    for i in range(len(center)):
-        union_count = intersection_count = 0
-        membership = _MaterialMembership(center, rotation, half, i,
-                                         chunks.plates, cancelled,
-                                         reuse=samples > chunks.points)
-        for start in range(0, samples, chunks.points):
-            # Even if every point is covered, consume exactly the original
-            # random block. Never skip a source board's RNG draws.
+    total = split + len(ref)
+    half, measures = _material_size_bank(pred, ref, chunks.plates, cancelled)
+    rng = np.random.Generator(np.random.PCG64(derive_seed(seed, "eval_integral")))
+    union_parts = np.empty(total, dtype=np.float64)
+    intersection_parts = np.empty(total, dtype=np.float64)
+    # Production JSON/snapshot fields are C-contiguous. Preserve the old
+    # concatenation layout for unusual external strided/Fortran frames,
+    # rather than changing the traversal order of their float64 einsums.
+    if all(a.flags.c_contiguous for a in
+           (pred.center, pred.rotation, ref.center, ref.rotation)):
+        center, rotation = pred.center, pred.rotation
+        reference = (ref.center, ref.rotation)
+    else:
+        center = np.concatenate((pred.center, ref.center), axis=0)
+        rotation = np.concatenate((pred.rotation, ref.rotation), axis=0)
+        reference = None
+    for part, offset in ((pred, 0), (ref, split)):
+        for j in range(len(part)):
+            i = offset + j
             _check_cancelled(cancelled)
-            n = min(chunks.points, samples-start)
-            local = (rng.random((n, 3), dtype=np.float64) - 0.5) * sizes[i]
-            unique = membership.uncovered(local, 0, i)
-            union_count += len(unique)
-            if i < split and len(unique):
-                intersection_count += len(unique) - len(
-                    membership.uncovered(unique, split, len(center)))
-        # Neither candidate banks nor empty-range metadata cross source boards.
-        del membership
-        union_parts.append(union_count / samples)
-        intersection_parts.append(intersection_count / samples)
+            sizes = np.empty(3, dtype=np.float64)
+            sizes[:2] = part.extent[j]
+            sizes[2] = part.thickness[j, 0]
+            union_count = intersection_count = 0
+            membership = _MaterialMembership(
+                center, rotation, half, i, chunks.plates, cancelled,
+                reuse=samples > chunks.points, reference=reference)
+            for start in range(0, samples, chunks.points):
+                # Even if every point is covered, consume exactly the original
+                # random block. Never skip a source board's RNG draws.
+                _check_cancelled(cancelled)
+                n = min(chunks.points, samples-start)
+                local = (rng.random((n, 3), dtype=np.float64) - 0.5) * sizes
+                unique = membership.uncovered(local, 0, i)
+                union_count += len(unique)
+                if i < split and len(unique):
+                    intersection_count += len(unique) - len(
+                        membership.uncovered(unique, split, total))
+            # Neither candidate banks nor empty-range metadata cross source boards.
+            del membership
+            union_parts[i] = union_count / samples
+            intersection_parts[i] = intersection_count / samples
     union = _measure_sum(measures, union_parts)
     intersection = _measure_sum(measures, intersection_parts)
     if union[0] <= 0:
