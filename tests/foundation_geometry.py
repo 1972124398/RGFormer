@@ -560,6 +560,33 @@ class TestPlateGeometry(unittest.TestCase):
                                    torch.nn.functional.softplus(bad) + 1e-6,
                                    rtol=0., atol=0., equal_nan=True)
 
+    def test_parameterize_all_sizes_preserves_raw_and_native_gradients(self):
+        # Noncontiguous input, different L/W/h values, unconstrained center.
+        values = torch.tensor([[2., -3., .5, 1., 0., 0., 0., 1., 0., -8., .7, 4.],
+                               [-4., .1, 3., 1., 0., 0., 0., 1., 0., 21., -2., -100.]])
+        for dtype in (torch.float32, torch.bfloat16):
+            raw = values.to(dtype).T.contiguous().T.detach().requires_grad_()
+            self.assertFalse(raw.is_contiguous())
+            before = raw.detach().clone()
+            with torch.autocast("cpu", dtype=torch.bfloat16):
+                plate = parameterize_plate(raw, 1e-6)
+            plate.validate_shapes()
+            expected = torch.nn.functional.softplus(raw[:, 9:].float()) + 1e-6
+            sizes = torch.cat((plate.extent, plate.thickness), dim=-1)
+            torch.testing.assert_close(sizes, expected, rtol=1e-6, atol=1e-7)
+            torch.testing.assert_close(plate.center, raw[:, :3].float())
+            torch.testing.assert_close(raw, before, rtol=0, atol=0)
+            self.assertGreater(plate.extent[1, 0].item(), 20.)
+            self.assertTrue((sizes >= 1e-6).all())
+            weights = torch.tensor([[.3, -.8, 1.1], [.2, .4, -.6]])
+            actual, = torch.autograd.grad((sizes * weights).sum(), raw)
+            want, = torch.autograd.grad((expected * weights).sum(), raw)
+            torch.testing.assert_close(actual, want)
+            self.assertEqual(actual[:, :9].count_nonzero().item(), 0)
+        empty = parameterize_plate(torch.empty(0, 12), 1e-6)
+        empty.validate_shapes()
+        self.assertEqual(empty.thickness.shape, (0, 1))
+
     @staticmethod
     def plate():
         return Plate(torch.tensor([[1.,2,3]]),torch.tensor([[[0.,0,1],[1,0,0],[0,1,0]]]),

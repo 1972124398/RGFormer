@@ -12,7 +12,7 @@ import torch
 from torch.nn import functional as F
 
 from ._precision import fp32
-from .components import (fp32_softplus, _repair_selected_product_sum,
+from .components import (_repair_selected_product_sum,
                          _stored_fp32_nonzero, _SelectedGradientValues)
 from ._fp32_words import (_two_sum, _mantissa_product_parts, add_words, sum_words,
                           _exact_six_product_sum, _accumulate_fp32_products,
@@ -239,8 +239,6 @@ def spatial_norm_half_units(delta: torch.Tensor) -> tuple[torch.Tensor, torch.Te
         return value.squeeze(-1), half_units.squeeze(-1)
 
 
-def _validate_floor(size_floor: float) -> None:
-    require_fp32_scalar(size_floor, "size_floor", positive=True)
 MIDPLANE_CORNER_SIGNS = ((-1, -1), (1, -1), (1, 1), (-1, 1))
 D4_PERMUTATIONS = tuple(
     tuple((start + direction * k) % 4 for k in range(4))
@@ -318,19 +316,24 @@ def rotation_6d_to_matrix(raw: torch.Tensor) -> torch.Tensor:
 
 
 def positive_size(raw: torch.Tensor, size_floor: float) -> torch.Tensor:
-    _validate_floor(size_floor)
+    """DESIGN §4.3: one FP32 Softplus and a positive floor, no upper cap.
+
+    The scalar guard also supports standalone geometry calls; parameterization
+    passes all three size channels together, not one validation per head.
+    """
+    floor = require_fp32_scalar(size_floor, "size_floor", positive=True)
     with fp32(raw):
-        return fp32_softplus(raw) + size_floor
+        return F.softplus(raw.float()) + floor
 
 
 def size_initial_bias(size: torch.Tensor, size_floor: float) -> torch.Tensor:
     """Stable inverse Softplus with the specified floor-relative bias."""
-    _validate_floor(size_floor)
+    floor = require_fp32_scalar(size_floor, "size_floor", positive=True)
     with fp32(size):
         size = size.float()
         if not bool(torch.isfinite(size).all() & (size > 0).all()):
             raise ValueError("initial sizes must be finite and positive")
-        x = (size - size_floor).clamp_min(size_floor)
+        x = (size - floor).clamp_min(floor)
         return x + torch.log(-torch.expm1(-x))
 
 
@@ -341,11 +344,13 @@ def parameterize_plate(raw: torch.Tensor, size_floor: float) -> Plate:
     """
     if raw.ndim != 2 or raw.shape[-1] != 12:
         raise ValueError("geometry_raw must be [B,12]")
-    with fp32(raw):
-        raw = raw.float()
-        return Plate(raw[:, :3], rotation_6d_to_matrix(raw[:, 3:9]),
-                     positive_size(raw[:, 9:11], size_floor),
-                     positive_size(raw[:, 11:12], size_floor))
+    # The helpers own their FP32 arithmetic scopes. Casting and slicing do
+    # not need an additional autocast context. One Softplus covers L/W/h.
+    raw = raw.float()
+    rotation = rotation_6d_to_matrix(raw[:, 3:9])
+    sizes = positive_size(raw[:, 9:12], size_floor)
+    extent, thickness = sizes.split((2, 1), dim=-1)
+    return Plate(raw[:, :3], rotation, extent, thickness)
 
 
 def stack_plates(plates: Sequence[Plate]) -> Plate:

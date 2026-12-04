@@ -175,8 +175,18 @@ class TestConfiguration(unittest.TestCase):
         self.assertTrue(resolve_stages(c)[1].reset_optimizer)
 
     def test_numeric_configuration_boundaries(self):
-        with self.assertRaises(ConfigError):
-            resolve_model_config({}, {"size_floor_normalized":1e-100})
+        for floor in (0., -1., float("nan"), float("inf"), 1e-100):
+            with self.subTest(floor=floor), self.assertRaises(ConfigError):
+                resolve_model_config({}, {"size_floor_normalized": floor})
+        for heads in (
+            {"extent": {"init_normalized": [0., .3]}},
+            {"extent": {"init_normalized": [.6]}},
+            {"thickness": {"init_normalized": -1.}},
+            {"thickness": {"init_normalized": float("nan")}},
+            {"eos": {"bias_init": float("inf")}},
+        ):
+            with self.subTest(heads=heads), self.assertRaises(ConfigError):
+                resolve_model_config({"prediction_heads": heads}, {})
         with tempfile.TemporaryDirectory() as td:
             p=Path(td)/"test.yaml"
             p.write_text("data: {database: foo}\ntrain: {stages: [{name: a, updates: 1}]}\nevaluation: {sample_timeout_seconds: 0.5}\n")

@@ -2,6 +2,22 @@
 
 本文件只保留当前基线及最近有效 EC 的摘要。EC-347 及此前的完整施工报告、历史检查输出和旧版记录均由 Git 历史追溯，不再持续累积到活动文档。
 
+## R14 / EC-364 · 正尺寸与预测参数
+
+**生产变化：**
+
+- `geometry.py` 将正尺寸统一为单次 native FP32 `F.softplus(raw.float()) + floor`。`parameterize_plate` 保留原始 raw12，中心和 R 保持原公式，最后 3 个尺寸通道一起计算再拆分；消除重复 floor 校验、Softplus 转接及外层嵌套 autocast。保留公共几何调用的单次 floor 合法性检查和构造期配置校验。
+- `decoder.py` 的新训练初始化将 L/W/h 三个初值构成同一个 FP32 张量，经一次正尺寸检查和 `x + log(-expm1(-x))` 稳定反函数再拆分，所有 bias 在改动权重前准备。`h0` 的有限正值检查、默认 `max(h0,floor)`、显式厚度与 loss 尺度的独立性、五个 Head 的 N(0,0.001²) 最终权重和其他 bias 保持。没有增加极端 bias/次正规补偿；该路径的旧自定义激活梯度早已在 R04 移除，保留仍供损失使用的 helper 至其计划轮次。
+- `PredictionHeads` 的五个独立最终 FP32 Linear、raw12/EOS 分离、共享特征、参数注册和普通跨步梯度不变；checkpoint 仍只重算 learned head，参数化在其外。加载不依赖数据库 h0、不重新初始化。正式配置、DESIGN/DATA_SPEC、数据、CLI、训练目标、生成终止语义不变。未提前迁移 R15 角点、R16 guard 或损失路径。
+
+**实际验证：** 10 项直接相关 CPU 测试通过（0 失败、0 跳过），涵盖 `positive_size` / 稳定 bias、L/W/h 联合参数化及普通梯度、非连续/空 batch、非法 raw 保留、默认/显式/极小 h0 初始化、BF16 下五个真实 FP32 final Linear 与 size/EOS 独立梯度和 checkpoint 重算、非法配置/数据库 h0 拒绝及实际严格 checkpoint 加载。未运行全套历史专项。
+
+同步 `VERSION` 和 Python 版本后，实际执行 `python diagnose.py train --config configs/smoke.yaml --device cpu --ema-device cpu --updates 1 --skip-generation`（独立临时输出目录）。Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0；CUDA 不可用。`status=completed`，版本 `4.1.364`，参数量 995171，h0=0.02。抽到 `sample_004`（64 有效点、1 板）与 `sample_005`（3 有效点、2 板），5 次 decode step、2 次 backward、1 次 AdamW step、Weight EMA 已更新；总 loss `0.4004482925`，Plate `0.2877392918`，EOS `1.1270900369`，grad_norm `0.2804075480`。与历史 smoke 一致；CPU update interval 1.406 s（2 threads，不作性能比较），生成跳过。没有 CUDA、正式容量、真实学习或自主 EOS 证据。诊断产物及临时文件不进入交付包。
+
+**下一轮：** R15 / EC-365 / v4.1.365，中面角点、实体角点与历史不变特征。
+
+---
+
 ## R13 / EC-363 · 6D 旋转参数化
 
 **生产变化：**
@@ -234,4 +250,4 @@ python diagnose.py train --config "configs/smoke.yaml" --device cpu --ema-device
 
 ## 当前施工判断
 
-EC-361 是当前代码基线（R11 运行待验），EC-350 是本计划的历史功能基线。项目已有主要网络、训练、评价、生成和部署模块，但真实学习、目标 GPU、正式容量和真实数据训练尚未完成验收。后续按 v4.1 计划推进代码精简与训练实用化，不以继续扩张专项验证作为目标。
+EC-364 是当前代码基线（R14 代码与 CPU smoke 完成），EC-350 是本计划的历史功能基线。R11 剩余运行事项仍按累计待验处理。项目已有主要网络、训练、评价、生成和部署模块，但真实学习、目标 GPU、正式容量和真实数据训练尚未完成验收。后续按 v4.1 计划推进代码精简与训练实用化，不以继续扩张专项验证作为目标。

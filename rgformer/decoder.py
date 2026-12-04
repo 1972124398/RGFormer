@@ -541,11 +541,14 @@ class PredictionHeads(nn.Module):
 
     @torch.no_grad()
     def initialize_for_training(self, h0: float):
-        require_fp32_scalar(h0, "h0", positive=True)
+        h0 = require_fp32_scalar(h0, "h0", positive=True)
         thick = max(h0, self.size_floor) if self.thickness_init is None else self.thickness_init
-        # Prepare size biases before mutating the heads.
-        extent_bias = size_initial_bias(self.extent.last.bias.new_tensor(self.extent_init), self.size_floor)
-        thickness_bias = size_initial_bias(self.thickness.last.bias.new_tensor([thick]), self.size_floor)
+        # The same floor and inverse apply to L, W and h. Prepare all
+        # three biases together, before changing any of the learned heads.
+        sizes = self.extent.last.bias.new_tensor((*self.extent_init, thick),
+                                                dtype=torch.float32)
+        extent_bias, thickness_bias = size_initial_bias(
+            sizes, self.size_floor).split((2, 1))
         for head in (self.center, self.rotation, self.extent, self.thickness, self.eos):
             nn.init.normal_(head.last.weight, std=0.001)
         nn.init.zeros_(self.center.last.bias)
@@ -564,8 +567,8 @@ class PredictionHeads(nn.Module):
     def forward(self, x, *, use_checkpoint=False):
         # Recompute the shared and independent learned head activations,
         # not the autoregressive action or the accepted geometry history.
-        # Keep raw/EOS outputs and their original FP32 parameterization
-        # live outside the frame, including its analytic geometry VJPs.
+        # Keep raw/EOS outputs and native FP32 geometry parameterization
+        # live outside the frame; no history or prediction is detached.
         if (checkpoint_allowed(use_checkpoint)
                 and (x.requires_grad or any(p.requires_grad for p in self.parameters()))):
             raw, eos = checkpoint(self._predict_raw, x,

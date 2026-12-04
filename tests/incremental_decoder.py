@@ -1643,10 +1643,78 @@ class TestDecoderMath(unittest.TestCase):
         other = PredictionHeads(12,cfg,self.cfg["geometry"])
         other.load_state_dict(head.state_dict(),strict=True)
         torch.testing.assert_close(other(x).geometry_raw,out.geometry_raw)
+        # A fresh training scale at/below the floor uses the specified
+        # floor-relative inverse, not a cap on future predicted thickness.
+        floor = self.cfg["geometry"]["size_floor_normalized"]
+        head.initialize_for_training(floor / 2)
+        torch.testing.assert_close(head(x).plate.thickness,
+                                   torch.full((2, 1), 2 * floor))
         cfg["thickness"]["init_normalized"] = .09
         head = PredictionHeads(12,cfg,self.cfg["geometry"])
         head.initialize_for_training(.04)
         torch.testing.assert_close(head(x).plate.thickness,torch.full((2,1),.09))
+
+
+    def test_prediction_heads_native_sizes_and_independent_eos(self):
+        cfg = deepcopy(self.cfg["model"]["prediction_heads"])
+        cfg["shared_hidden_dims"] = [8, 6]
+        cfg["dropout"] = 0.
+        names = ("center", "rotation", "extent", "thickness", "eos")
+        for name in names:
+            cfg[name]["hidden_dims"] = [7]
+        head = PredictionHeads(12, cfg, self.cfg["geometry"])
+        head.initialize_for_training(.071)
+        floor = self.cfg["geometry"]["size_floor_normalized"]
+        x = torch.linspace(-1., 1., 24).reshape(2, 12).requires_grad_()
+        # Inspect actual final affines following autocast hidden features.
+        seen = {}
+        def capture(name):
+            def hook(module, args, output):
+                seen[name] = (args[0], output)
+            return hook
+        handles = [getattr(head, name).last.register_forward_hook(capture(name))
+                   for name in names]
+        try:
+            with torch.autocast("cpu", dtype=torch.bfloat16):
+                out = head(x)
+        finally:
+            for handle in handles:
+                handle.remove()
+        for name in names:
+            affine = getattr(head, name).last
+            hidden, output = seen[name]
+            self.assertEqual(hidden.dtype, torch.float32)
+            self.assertEqual(output.dtype, torch.float32)
+            torch.testing.assert_close(output, F.linear(hidden, affine.weight, affine.bias))
+        torch.testing.assert_close(out.geometry_raw,
+                                   torch.cat([seen[name][1] for name in names[:-1]], dim=-1))
+        torch.testing.assert_close(out.eos_logits, seen["eos"][1].squeeze(-1))
+        sizes = torch.cat((out.plate.extent, out.plate.thickness), dim=-1)
+        torch.testing.assert_close(sizes, F.softplus(out.geometry_raw[:, 9:]) + floor)
+        # Geometry and EOS have separate final weights; both remain live
+        # through the shared projection and through checkpoint replay.
+        size_loss = (sizes * torch.tensor([.4, -.7, 1.2])).sum()
+        size_raw_grad, eos_grad = torch.autograd.grad(
+            size_loss, (out.geometry_raw, head.eos.last.weight),
+            allow_unused=True, retain_graph=True)
+        self.assertIsNone(eos_grad)
+        self.assertEqual(size_raw_grad[:, :9].count_nonzero().item(), 0)
+        self.assertTrue((size_raw_grad[:, 9:].abs() > 0).all())
+        def loss(output):
+            return (output.plate.extent.sum() + output.plate.thickness.sum()
+                    + output.eos_logits.sum())
+        params = (x, head.shared.last.weight, head.extent.last.weight,
+                  head.thickness.last.weight, head.eos.last.weight)
+        grads = torch.autograd.grad(loss(out), params)
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            replay = head(x, use_checkpoint=True)
+        torch.testing.assert_close(replay.geometry_raw, out.geometry_raw)
+        torch.testing.assert_close(replay.eos_logits, out.eos_logits)
+        replay_grads = torch.autograd.grad(loss(replay), params)
+        for direct, recomputed in zip(grads, replay_grads):
+            self.assertTrue(torch.isfinite(direct).all())
+            self.assertGreater(direct.abs().sum().item(), 0.)
+            torch.testing.assert_close(direct, recomputed)
 
 
 class TestIncrementalIntegration(unittest.TestCase):

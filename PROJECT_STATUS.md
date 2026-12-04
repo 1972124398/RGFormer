@@ -4,16 +4,23 @@
 
 | 项目 | 状态 |
 |---|---|
-| 工程版本 | `4.1.363` |
-| 当前生产基线 | `EC-363` |
-| 本轮输入 Git commit | `ee9445fddbe76176f758c2736c427603116121ab` |
-| 最近完成 | `R13 / EC-363 / v4.1.363`（代码与 CPU smoke 完成） |
-| 下一轮计划 | `R14 / EC-364 / v4.1.364` |
+| 工程版本 | `4.1.364` |
+| 当前生产基线 | `EC-364` |
+| 本轮输入 Git commit | `596b6737d4d74f036bd20d042daf5133237f5826` |
+| 最近完成 | `R14 / EC-364 / v4.1.364`（代码与 CPU smoke 完成） |
+| 下一轮计划 | `R15 / EC-365 / v4.1.365` |
 | 唯一施工计划 | `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md` |
 | 正式技术规范 | `RGFormer_DESIGN_v4.1.1.md` |
 | 正式数据规范 | `RGFormer_DATA_SPEC_v1.1.1.md` |
 
-R01 曾建立真实 CPU smoke optimizer-update 基线；R13 代码任务已完成，并在 CPU 上通过 23 项基础几何测试和 4 项额外 Decoder 真实集成测试及一次真实 smoke update。版本递增仅标识计划内施工完成，不代表模型已经从真实工业数据学会或收敛。
+R01 曾建立真实 CPU smoke optimizer-update 基线；R14 代码任务已完成，10 项直接相关 CPU 功能测试和一次实际 smoke update 通过。版本递增仅标识计划内施工完成，不代表模型已经从真实工业数据学会或收敛。
+
+## R14 实际施工结果
+
+- `geometry.positive_size` 直接使用 `F.softplus(raw.float()) + floor`，去掉尺寸路径的嵌套 FP32 上下文与 `_validate_floor` 转接；`parameterize_plate` 对 raw 的最后 3 维一次映射，再拆分 `[B,2]` extent 与 `[B,1]` thickness，不改变中心、旋转、raw 顺序、正下限或无上限语义。保留直接几何调用的一次 host-only floor 检查；配置入口的真实非法值拒绝不变，不增加特殊次正规/极端梯度恢复。
+- `PredictionHeads.initialize_for_training` 合并 L/W/h 的 bias 张量，统一检查实际 FP32 初始尺寸，按 `x=(size-floor).clamp_min(floor)`、`x+log(-expm1(-x))` 计算稳定反函数后拆分复制；在改动参数前准备尺寸偏置。默认厚度取 `max(h0,floor)`，显式厚度初值不改变 run 的 h0 损失尺度。各 Head 的最终权重 N(0,0.001²)、Center/Rotation/EOS 初值、参数键/形状、五个最终 FP32 Linear、checkpoint 的原生重算及独立 EOS 不变。部署依然只构造并严格加载，不调用新训练初始化。
+- 10 项直接相关 CPU 测试通过：原生 Softplus、所有尺寸的非连续/空输入及 BF16 普通梯度、原始非有限值 guard、旋转预测头、默认/显式/低于 floor 的厚度初始化、带隐藏层的五个真实 FP32 最终 affine 与独立 EOS/尺寸梯度及 checkpoint 重算、配置非法值、非法 metadata h0、实际 checkpoint 严格加载。未运行全部历史测试；保留 R15 角点、R16 有限性检查集中及后续损失任务的范围。
+- Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0；CUDA 不可用。同步版本后运行现有 `diagnose.py train --config configs/smoke.yaml --device cpu --ema-device cpu --updates 1 --skip-generation`，`status=completed`，模型版本 4.1.364、参数量 995171、h0=0.02；`sample_004`（64 有效点、1 板）和 `sample_005`（3 有效点、2 板），5 次 decode step、2 次 backward、1 次 AdamW step、Weight EMA 已更新。总 loss `0.4004482925`、Plate `0.2877392918`、EOS `1.1270900369`、grad_norm `0.2804075480`，与历史 smoke 一致。生成跳过，不构成学习/收敛证据。
 
 ## R13 实际施工结果
 
@@ -135,6 +142,7 @@ R01 曾建立真实 CPU smoke optimizer-update 基线；R13 代码任务已完�
 
 | 版本 / EC | 实际结果 | 尚未证明的内容 |
 |---|---|---|
+| v4.1.364 / EC-364 | L/W/h 原生 FP32 合并参数化与稳定尺寸初始化；10 项相关 CPU 测试通过、实际 AdamW/EMA update 完成 | 目标 CUDA/BF16、正式容量、真实学习、自主 EOS；完整历史测试未运行 |
 | v4.1.363 / EC-363 | DESIGN 6D 旋转原生 FP32 单位化/回退/正交化；27 项相关 CPU 测试通过、实际 AdamW/EMA update 完成 | 目标 CUDA/BF16、正式容量、真实学习、自主 EOS；完整历史测试未运行 |
 | v4.1.362 / EC-362 | 原生 FP32 点积、叉积与投影；32 项相关 CPU 测试通过、实际 AdamW/EMA update 完成 | 目标 CUDA/BF16、正式容量、真实学习；Decoder tail 暂留 |
 | v4.1.361 / EC-361 | 原生 FP32 欧氏/平方距离及 live 连续参考几何；修改文件语法检查通过，代码完成 | 当前无 PyTorch，相关运行测试、CPU smoke update 未运行；目标 CUDA/BF16、容量、真实学习、自主 EOS 待统一验证 |
@@ -156,7 +164,7 @@ R01 曾建立真实 CPU smoke optimizer-update 基线；R13 代码任务已完�
 
 ## 环境与真实训练状态
 
-R01–R10、R12–R13 的实际 CPU 施工环境为 Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，不具备目标 CUDA 验证条件。R11 当轮环境缺少 PyTorch，未执行其全部指定距离验证；R12 和 R13 已在有 PyTorch 的环境完成各自相关测试和实际 CPU smoke，R11 剩余待验按 `DEFERRED_VALIDATION.md` 合并处理。
+R01–R10、R12–R14 的实际 CPU 施工环境为 Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，不具备目标 CUDA 验证条件。R11 当轮环境缺少 PyTorch，未执行其全部指定距离验证；R12–R14 已在有 PyTorch 的环境完成各自相关测试和实际 CPU smoke，R11 剩余待验按 `DEFERRED_VALIDATION.md` 合并处理。
 
 目标环境为 Windows 11 / Python 3.11 / PyTorch 2.10.0 官方 cu128 / RTX 50 系列单卡，尚需在实际设备确认安装、CUDA、BF16 和运行兼容性。
 
@@ -177,8 +185,8 @@ R01–R10、R12–R13 的实际 CPU 施工环境为 Linux / Python 3.13.5 / PyTo
 - 已将活动状态、近期报告和待验事项压缩为当前有效信息。
 - 旧审计清单、重复施工检查报告、旧方案及样例校验脚本退出活动目录；Git 历史仍可追溯。
 - 尚有关联的历史测试源码继续保留至后续迁移轮；R08 与 R09 分别将已退役的池化、消息归约极端精确舍入/高阶 AD 专项替换为普通公式与真实调用方测试。
-- `VERSION` 与 `rgformer.__version__` 已同步更新为 `4.1.363`，修正输入包中 Python 版本字段滞后。
+- `VERSION` 与 `rgformer.__version__` 已同步更新为 `4.1.364`；本轮真实诊断已报告该版本。
 
-## 下一步：R14 / EC-364
+## 下一步：R15 / EC-365
 
-按 v4.1 计划迁移 `geometry.py:positive_size`、`size_initial_bias`、`parameterize_plate` 及 `decoder.py:PredictionHeads` 的正尺寸和预测参数边界；保留 Softplus+size_floor、稳定反函数、五个 Head 的 FP32 最终 Linear、raw12/EOS 分离、初始偏置与严格权重加载不依赖 h0。只处理 R14 范围，不提前改动 R15 的角点实现。继续按真实功能与必要运行证据推进。
+按 v4.1 计划迁移 `geometry.py:midplane_corners`、`solid_corners`、`history_geometry`、`_CornerForwardAD` 的中面/实体角点及历史不变特征；用符号矩阵、半尺寸与列轴广播直接计算，保留完整厚度、中面角点顺序、D4 不变性及普通几何梯度。仍被匹配/损失使用的旧辅助只保留至对应迁移轮。继续按真实功能与必要运行证据推进。
