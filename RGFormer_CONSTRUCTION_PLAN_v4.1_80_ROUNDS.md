@@ -1081,4 +1081,4 @@ py -3.11 -m venv .venv
 
 ---
 
-**Plan status:** R01–R33 / EC-351–383 are complete at the planned code/task scope. R34–R80 remain pending; next is R34 / EC-384 / v4.1.384. Actual CPU updates and R32's real artificial single-sample learning (nonempty autonomous EOS and geometry) are recorded in `PROJECT_STATUS.md` and `CONSTRUCTION_REPORT.md`. R33 completed strict streaming FP32 TXT reading with an actual smoke update. These results do not establish industrial generalization, real-data learning, production-capacity readiness or target CUDA performance.
+**Plan status:** R01–R35 / EC-351–385 are complete at the planned code/task scope. R36–R80 remain pending; next is R36 / EC-386 / v4.1.386. Actual CPU updates and R32's real artificial single-sample learning (nonempty autonomous EOS and geometry) are recorded in `PROJECT_STATUS.md` and `CONSTRUCTION_REPORT.md`. R35 completed direct stable numeric spatial sorting and ordinary grid representatives, with focused CPU cases and a real smoke update. These results do not establish industrial generalization, real-data learning, production-capacity readiness or target CUDA performance.

@@ -2,6 +2,23 @@
 
 本文件只保留当前基线及最近有效 EC 的摘要。EC-347 及此前的完整施工报告、历史检查输出和旧版记录均由 Git 历史追溯，不再持续累积到活动文档。
 
+## R35 / EC-385 · 空间采样：稳定顺序与代表点
+
+**生产变化：**
+
+- `rgformer/data.py` 的 `_sampling_grid` 采用 FP32 `floor(x*(resolution/2))` 普通网格键，键为整数值而非必须能转换为 signed int64 的编码。分块构造大型 CPU 网格，移除 int64 范围拒绝及复合网格 rank/浮点字编码。仅在有限输入使 FP32 网格键溢出时使用原生 FP64 计算该键，保留普通 FP32 键；真正非有限有效点仍报错。没有新增坐标范围、裁剪或筛选。
+- CPU 使用 NumPy 稳定数值 `lexsort`，GPU 使用原生稳定 `argsort`，按 `(grid_x,grid_y,grid_z,x,y,z,source index)` 排列真实记录。保留负坐标 floor、正常网格边界、重合记录和源索引。代表点按普通 FP32 中心及平方距离选择，每格取稳定顺序中第一个最小距离位置；删除原多级近候选 admission、两字精确距离恢复、特殊浮点字排序、复合编码和多套依赖这些实现的 CPU 专用选择分支。有限宽坐标造成普通 FP32 中心/平方距离溢出时，仅对非有限距离使用直接 FP64 算术，不引入精确恢复或人为范围。
+- 大型 CPU 扫描保留一个网格数组、一个稳定排序及有界网格边界/代表点工作块（65536 记录）。大规模低输出容量时保留原按占用格数抽取后定位所需完整 run 的有界路径，单点格无需计算距离；长 run 分块累积最小距离，只有严格改善才更新，跨块并列保留先前稳定位置。普通 CPU 排序现在完整数值 lexsort，不再依赖旧 dense/sparse rank 与 near 回放；其真实工业吞吐/RSS 尚未测量，不宣称性能提升。
+- 保留原独立设备 Generator、代表点超容量抽取、剩余点补足、稳定输出、源索引和 padding/mask；原 CPU 稳定补点 ordinal 映射及 `sample_batched` 仍在。R36 将专门收敛容量/种子/padding 主流程。本轮同时迁移直接依赖已退役键编码/精确代表点的调用方及旧私有实现专项测试，换为正常采样、真实大扫描、真实平局与共享 Dataset/推理/层级采样功能测试。模型、损失、KNN 数学、配置、CLI 和权重 schema 未改变。
+
+**实际功能证据：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0。`tests.foundation_data.TestSampling` 的 13 项直接功能测试及 `tests.dual_memory.TestObservationMemory.test_sampling_real_anchors_and_empty_source` 共 14 项（0.327 s），全部通过，0 失败、0 跳过；测试内部仅在 CUDA 可用时执行 CUDA 路径，本机未实际执行。覆盖普通非二次幂 resolution、负坐标/边界、真实平局、重复身份、非有限 mask、宽有限坐标、实际 294912 点/32768 网格/8192 代表点、实际 262171 点跨块长 run 与补点，以及真实训练/评价/推理和层级锚点的共享采样。原环境外部 spreadsheet warmup 警告未影响退出码。未执行完整历史套件。
+
+**实际训练联调：** `python diagnose.py train --config configs/smoke.yaml --device cpu --ema-device cpu --updates 1 --skip-generation --output <独立临时目录>`，`status=completed`，版本 4.1.385。原 sample_004（64 有效点、1 板）及 sample_005（3 有效点、2 板），2 次 draw、2 次 micro-batch、2 次 backward、1 次真实 AdamW/Weight EMA update。`loss=0.4004482925`、`loss_plate=0.2877392992`、`loss_eos=1.1270900369`、`grad_norm=0.2804075181`，与 EC-384 一致。生成跳过，不新增学习/EOS 结论；不重复 R32 学习。
+
+**边界：** CUDA、tensorboard、plyfile 不可用，实际 Windows/CUDA BF16 层级采样与真实工业长扫描的 CPU sort/worker RSS/吞吐、默认容量、真实学习、自主 EOS 和部署仍待统一验收。普通 FP32 近距离可能因舍入变为并列，此时按稳定 XYZ 选择；旧近并列精确补偿与位级编码专项按计划退役，不属于待验。大型 CPU 数值排序使用单一直接排序（NumPy 内部仍有排序工作区），未对比历史特殊路径的工业资源性能；随 R36/R37 和最终统一供数联调观察。训练临时文件与权重不打包。
+
+**下一轮：** R36 / EC-386 / v4.1.386，按计划整理容量、独立种子与 padding，保留实际采样和源索引语义。
+
 ## R34 / EC-384 · 参考 JSON 读取精简
 
 **生产变化：**
@@ -610,4 +627,4 @@ python diagnose.py train --config "configs/smoke.yaml" --device cpu --ema-device
 
 ## 当前施工判断
 
-EC-381 是当前代码基线（R31 代码、相关 CPU 功能及 smoke 完成），EC-350 是本计划的历史功能基线。R11 剩余运行事项仍按累计待验处理。项目已有主要网络、训练、评价、生成和部署模块，但真实学习、目标 GPU、正式容量和真实数据训练尚未完成验收。后续按 v4.1 计划推进代码精简与训练实用化，不以继续扩张专项验证作为目标。
+EC-385 是当前代码基线（R35 代码、相关 CPU 功能及真实 smoke 完成），EC-350 是本计划的历史功能基线。R11 剩余运行事项仍按累计待验处理。项目已有主要网络、训练、评价、生成和部署模块，但真实学习、目标 GPU、正式容量和真实数据训练尚未完成验收。后续按 v4.1 计划推进代码精简与训练实用化，不以继续扩张专项验证作为目标。
