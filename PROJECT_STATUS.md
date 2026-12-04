@@ -4,16 +4,24 @@
 
 | 项目 | 状态 |
 |---|---|
-| 工程版本 | `4.1.359` |
-| 当前生产基线 | `EC-359` |
-| 本轮输入 Git commit | `88f66286d15df8d9c351dc92273c714625467270` |
-| 最近完成 | `R09 / EC-359 / v4.1.359` |
-| 下一轮计划 | `R10 / EC-360 / v4.1.360` |
+| 工程版本 | `4.1.360` |
+| 当前生产基线 | `EC-360` |
+| 本轮输入 Git commit | `b3de63cf5e0269984156e9119b6f1e87f384584e` |
+| 最近完成 | `R10 / EC-360 / v4.1.360` |
+| 下一轮计划 | `R11 / EC-361 / v4.1.361` |
 | 唯一施工计划 | `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md` |
 | 正式技术规范 | `RGFormer_DESIGN_v4.1.1.md` |
 | 正式数据规范 | `RGFormer_DATA_SPEC_v1.1.1.md` |
 
 R01 已完成一次真实 CPU smoke optimizer update。未修改模型数学、网络结构、正式配置、CLI 或数据契约；版本递增用于记录计划内的训练基线施工，不代表模型已经学会。
+
+## R10 实际施工结果
+
+- `fp32_gate_affine` 以显式关闭 autocast 后的 FP32 `score * scale + bias` 实现，保留合法广播与独立 scale/bias 梯度。`fp32_complementary_gate_fusion` 直接使用 FP32 sigmoid 和 `(1-g)*A+g*B`，保留两个特征分支梯度、标量及空 token 轴，不再建立堆叠消息工作区。两个函数保留 `valid` 兼容关键字；真实 padding 仍由原调用方隔离，仿射的 bias 不额外屏蔽。
+- 移除公共门控专用 `_GateAffineVJP`、`_ComplementaryGateVJP`、前向 AD 分支、候选选择和专用融合方向整数恢复。仍由 Geometry EMA / contraction 使用的私有参数 VJP、联合 logit VJP 及其低字辅助保留到 R47–R48；新公共路径不调用它们。
+- `GroupResidualGate` 保留 MLP、门初值、隐藏宽度、组内 sigmoid 系数、特征 autocast 及原禁用/掩码语义，改用分组 view/broadcast 而非整通道重复 gate；不改变 CA/Decoder 2sigmoid、参数注册、正式配置或损失。
+- 11 项直接相关 CPU 测试通过（9 项普通公式与实际集成、2 项留存 Geometry EMA 私有反向的实际集成）。7 项直接要求已退役公共极端精确恢复的历史用例退出活动测试集，新增 3 项普通功能用例。全套历史测试未运行。
+- 实际 CPU smoke 完成 1 次 AdamW/Weight EMA update，2 次 backward；总 loss `0.4004482925`、Plate `0.2877392918`、EOS `1.1270900369`、grad_norm `0.28040754795`，与 R01–R09 相同。CUDA 不可用，目标 GPU/BF16、正式容量、真实学习、自主 EOS 待统一验证。
 
 ## R09 实际施工结果
 
@@ -100,6 +108,7 @@ R01 已完成一次真实 CPU smoke optimizer update。未修改模型数学、�
 
 | 版本 / EC | 实际结果 | 尚未证明的内容 |
 |---|---|---|
+| v4.1.360 / EC-360 | 原生 FP32 门控仿射/互补融合及紧凑分组残差门；11 项相关 CPU 测试通过，实际 AdamW/EMA update 完成 | 目标 CUDA/BF16、正式容量、真实学习、自主 EOS；Geometry EMA 私有反向及 contraction 留 R47–R48 |
 | v4.1.359 / EC-359 | 原生 FP32 加权消息乘积归约，删除专用 autograd/JVP/VJP；普通公式前后向/AD 专项通过，真实 AdamW/EMA update 完成 | 目标 CUDA/BF16、正式容量、真实数据学习、自主 EOS；旧 contraction 内部迁移待后续轮次 |
 | v4.1.358 / EC-358 | 原生 FP32 mean/population std/四角池化与 CA；14 项直接相关 CPU 测试通过，真实 AdamW/EMA update 完成 |
 | v4.1.357 / EC-357 | 原生 FP32 Softmax、全空与广播 mask；14 项 CPU 相关测试通过，真实 AdamW/EMA update 完成 | 目标 CUDA/BF16、正式容量、自主 EOS 学习、真实数据 |
@@ -138,8 +147,8 @@ R01 已完成一次真实 CPU smoke optimizer update。未修改模型数学、�
 - 已将活动状态、近期报告和待验事项压缩为当前有效信息。
 - 旧审计清单、重复施工检查报告、旧方案及样例校验脚本退出活动目录；Git 历史仍可追溯。
 - 尚有关联的历史测试源码继续保留至后续迁移轮；R08 与 R09 分别将已退役的池化、消息归约极端精确舍入/高阶 AD 专项替换为普通公式与真实调用方测试。
-- `VERSION` 与 `rgformer.__version__` 已更新为 `4.1.359`。
+- `VERSION` 与 `rgformer.__version__` 已更新为 `4.1.360`。
 
-## 下一步：R10 / EC-360
+## 下一步：R11 / EC-361
 
-按 v4.1 计划将 `fp32_gate_affine`、`fp32_complementary_gate_fusion` 与 `GroupResidualGate` 的普通路径迁移为规范 FP32 仿射、sigmoid 和互补融合；保留各门的参数初值、分组、2sigmoid 及无门/恒等约定。Geometry EMA 专用旧辅助按后续迁移边界处理。
+按 v4.1 计划将 `geometry.py:spatial_norm`、`_spatial_squared_norm`、`_SpatialNorm` 的普通距离与范数路径迁移到 `torch.linalg.vector_norm` 和 `delta.square().sum`，保留重合点原生零点梯度、可微参考点和正常 FP32 精度；仍服务损失的 half-units 私有路径留 R24。

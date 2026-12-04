@@ -2,6 +2,22 @@
 
 本文件只保留当前基线及最近有效 EC 的摘要。EC-347 及此前的完整施工报告、历史检查输出和旧版记录均由 Git 历史追溯，不再持续累积到活动文档。
 
+## R10 / EC-360 · 门控仿射与互补融合
+
+**生产变化：**
+
+- `components.fp32_gate_affine` 直接对 score、scale、bias 转 FP32 并计算 `score * scale + bias`。保留原广播规则、每组独立可学习参数和原调用方的 padding 责任。`fp32_complementary_gate_fusion` 以原生 FP32 sigmoid 和 `(1-g)*A+g*B` 实现；不再堆叠完整的 A/B 消息 bank，两个特征分支和 logits 均保留普通 autograd。`valid` 关键字只保留原调用接口，既不新增 mask 规则也不吞掉有效非有限值。
+- 删除公共仿射、互补融合各自的自定义 VJP、JVP 及其专用候选/方向精确舍入。Geometry EMA 的 `_GeometryEMAFusedFeatureVJP`、私有 `_gate_affine_broadcast_vjp`、`_complementary_gate_logit_vjp` 和其仍有生产消费者的低字辅助未提前迁移；按 R47–R48 处理。公共普通函数不反向调用旧补偿。
+- `GroupResidualGate` 以 `[..., groups, group_width]` 和紧凑 sigmoid gate 广播相乘，保持原特征 MLP/activation autocast、update dtype、独立分组、bias 初始化、无门直接返回 update（有 mask 时先清零）。不混淆残差 gate 的 sigmoid 与 CA/Decoder 通道门的 2sigmoid。未改变参数注册、网络结构、正式配置、数据、CLI 或训练目标。
+
+**实际验证：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0，CUDA 不可用。直接相关 CPU 测试 11 项通过（9 项普通功能及真实集成、2 项现有 Geometry EMA 私有反向集成），无失败、无跳过。覆盖 FP32/BF16 显式精度、非连续输入、独立组参数、两个特征分支和门梯度、标量与空轴、padding NaN/Inf 隔离、关闭门、checkpoint、Geometry EMA 共享/独立组及零层、Structure/Decoder 混合空 key。7 项专门要求已退役公共仿射/融合极端精确恢复的历史用例退出活动测试集，新增 3 项普通功能测试。未运行全套历史测试，也未重新进行旧整网 state_dict 严格加载对照；参数注册未改变。
+
+生产改动完成后、版本递增前，复用现有 `diagnose.py train --config configs/smoke.yaml --device cpu --ema-device cpu --updates 1 --skip-generation` 在独立临时目录实际完成一次 optimizer update。`status=completed`，`sample_004`（64 有效点、1 参考板）、`sample_005`（3 有效点、2 参考板），2 次 backward、1 次 AdamW step、Weight EMA 已更新，参数量 995171。总 loss `0.4004482925`、Plate `0.2877392918`、EOS `1.1270900369`、grad_norm `0.28040754795`，与 R01–R09 一致；update 区间 `1.336 s`（2 CPU threads，不作性能比较）。生成明确跳过；不证明自主 EOS、真实学习或目标 CUDA/正式容量性能。临时诊断产物未打包。
+
+**下一轮：** R11 / EC-361 / v4.1.361，距离与范数原生化。
+
+---
+
 ## R09 / EC-359 · 消息加权归约原生化
 
 **生产变化：**
@@ -169,4 +185,4 @@ python diagnose.py train --config "configs/smoke.yaml" --device cpu --ema-device
 
 ## 当前施工判断
 
-EC-358 是当前生产基线，EC-350 是本计划的历史功能基线。项目已有主要网络、训练、评价、生成和部署模块，但真实学习、目标 GPU、正式容量和真实数据训练尚未完成验收。后续按 v4.1 计划推进代码精简与训练实用化，不以继续扩张专项验证作为目标。
+EC-360 是当前生产基线，EC-350 是本计划的历史功能基线。项目已有主要网络、训练、评价、生成和部署模块，但真实学习、目标 GPU、正式容量和真实数据训练尚未完成验收。后续按 v4.1 计划推进代码精简与训练实用化，不以继续扩张专项验证作为目标。

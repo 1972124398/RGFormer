@@ -7549,6 +7549,44 @@ class TestComponents(unittest.TestCase):
         with self.assertRaises(ValueError):
             activation("not-an-activation")
 
+    def test_group_residual_gate_native_group_broadcast(self):
+        cfg = dict(enabled=True, groups=3, hidden_dims=[], hidden_ratio=.5, bias_init=-.2)
+        for amp in (False, True):
+            module = GroupResidualGate(6, cfg)
+            torch.testing.assert_close(module.mlp.last.bias, torch.full((3,), -.2))
+            with torch.no_grad():
+                module.mlp.last.weight.copy_(
+                    torch.linspace(-.15, .25, 36).reshape(3, 12))
+            dtype = torch.bfloat16 if amp else torch.float32
+            n = torch.linspace(-1., 1., 36).reshape(2, 6, 3).transpose(1, 2).to(dtype)
+            u = torch.linspace(.3, 1.7, 36).reshape(2, 3, 6).to(dtype)
+            valid = torch.tensor([[True, False, True], [False, False, False]])
+            n = n.masked_fill(~valid[..., None], float("nan")).requires_grad_()
+            u = u.masked_fill(~valid[..., None], float("inf")).requires_grad_()
+            ref = deepcopy(module)
+            n_ref, u_ref = (v.detach().clone().requires_grad_() for v in (n, u))
+            with torch.autocast("cpu", dtype=torch.bfloat16, enabled=amp):
+                actual = module(n, u, valid=valid)
+                clean_n = n_ref.masked_fill(~valid[..., None], 0.)
+                clean_u = u_ref.masked_fill(~valid[..., None], 0.)
+                logits = ref.mlp.last(torch.cat((clean_n, clean_u), -1))
+                expected = clean_u * logits.sigmoid().to(dtype).repeat_interleave(2, dim=-1)
+            self.assertEqual(actual.dtype, dtype)
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+            actual.float().sum().backward()
+            expected.float().sum().backward()
+            for got, want in zip((n, u, *module.parameters()), (n_ref, u_ref, *ref.parameters())):
+                torch.testing.assert_close(got.grad, want.grad, rtol=0, atol=0)
+                self.assertTrue(torch.isfinite(got.grad).all())
+            self.assertTrue((module.mlp.last.bias.grad != 0).all())
+            self.assertTrue((n.grad[~valid] == 0).all() and (u.grad[~valid] == 0).all())
+
+            disabled = GroupResidualGate(6, dict(cfg, enabled=False))
+            self.assertEqual(list(disabled.parameters()), [])
+            self.assertIs(disabled(n, u), u)
+            torch.testing.assert_close(disabled(n, u, valid=valid),
+                                       u.masked_fill(~valid[..., None], 0.))
+
     def test_saturated_group_gate_bf16_checkpoint_and_mask(self):
         from torch.utils.checkpoint import checkpoint
         cfg = dict(enabled=True, groups=2, hidden_dims=[], hidden_ratio=.5, bias_init=0.)

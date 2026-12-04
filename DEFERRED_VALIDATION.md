@@ -34,6 +34,14 @@ Native FP32 softmax and ordinary first gradients, broadcast/partial/empty masks,
 
 Native FP32 masked mean, population standard deviation, four-corner mean and ECA/MLP channel attention passed the focused CPU checks, including invalid NaN/Inf padding, empty masks and token axes, zero variance, grouped/broadcast counts, GC's rank-five neighborhood reduction, Geometry EMA's grouped pool and the real HistoryEncoder corner path. Pooling-only integer exact-rounding and specialized higher-order AD are retired by plan, not pending target validation. A real CPU smoke AdamW/Weight EMA update completed with the R01–R07 loss and gradient norm. The construction environment has no CUDA; during the existing target Windows/CUDA BF16 and production-capacity runs, confirm the same ordinary FP32 pooling boundaries and gradients on representative real batches. No separate extreme-range or higher-AD pooling suite is requested. Real-data learning, autonomous EOS, formal capacity and deployment/logging items remain open.
 
+## R09 completion note
+
+Native FP32 weighted message products and reductions completed ordinary CPU value/gradient tests and one real smoke optimizer update. The public integer product recovery and custom weighted-sum AD are retired. Target CUDA/BF16 and representative production-capacity runs should confirm the actual ordinary reductions and feature gradients; no separate extreme-range matrix is requested. Legacy contraction consumers remain scheduled for their corresponding migration.
+
+## R10 completion note
+
+Native FP32 affine and complementary fusion, feature-dtype grouped residual gates, independent learned group parameters, both feature input gradients, mixed/empty masks, checkpoint and disabled paths passed the focused CPU tests. One real CPU AdamW/Weight EMA update completed with baseline-matching loss and gradient norm. Public gate affine/fusion exceptional cancellation and tail/higher-AD recovery are retired, not pending validation. Geometry EMA's private composite backward remains scheduled for R47–R48. During the existing target Windows/CUDA BF16 and production-capacity runs, confirm ordinary group-gate and FP32 fusion dtype transitions, two-branch gradients and real padding behavior; no new extreme-gradient validation is requested. The full historical suite and a fresh strict-load comparison were not run. CUDA is unavailable; `plyfile` and `tensorboard` are absent, so existing target deployment/logging tasks remain open. Real learning, autonomous EOS and formal capacity remain unverified.
+
 ## 1. 目标 Windows / CUDA 环境
 
 在目标机器确认：

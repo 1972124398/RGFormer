@@ -526,17 +526,6 @@ def _repair_selected_product_sum(ordinary, candidates, *factors):
         ordinary, indices, *(x.detach() for x in factors))
 
 
-def _gate_affine_candidates(ordinary, terms, active):
-    """Range/cancellation candidates, not an all-input rounding bound."""
-    peak = terms[0].abs()
-    for term in terms[1:]:
-        peak = torch.maximum(peak, term.abs())
-    word = ordinary.resolve_neg().view(torch.int32) & 0x7fffffff
-    return active & ((word < 0x01000000) | (word >= 0x7f7fffbf)
-                     | ~torch.isfinite(peak)
-                     | (ordinary.abs() <= peak * (2.0 ** -18)))
-
-
 def _gate_affine_broadcast_values(upstream, factor, ids, keep, axes, count):
     """Stream only selected broadcast contractions in bounded term blocks.
 
@@ -619,114 +608,14 @@ def _gate_affine_broadcast_vjp(ordinary, upstream, factor, shape, valid):
         ordinary.reshape(-1), ids, values).reshape(shape)
 
 
-class _GateAffineVJP(torch.autograd.Function):
-    """Attach stable parameter contractions to the stored affine primal."""
-
-    @staticmethod
-    def forward(ctx, primal, score, scale, bias, valid):
-        ctx.score_shape, ctx.scale_shape, ctx.bias_shape = score.shape, scale.shape, bias.shape
-        ctx.product_shape = torch.broadcast_shapes(score.shape, scale.shape)
-        ctx.save_for_backward(score if ctx.needs_input_grad[2] else None,
-                              scale if ctx.needs_input_grad[1] else None, valid)
-        ctx.set_materialize_grads(False)
-        return primal
-
-    @staticmethod
-    def backward(ctx, upstream):
-        if upstream is None:
-            return None, None, None, None, None
-        score, scale, valid = ctx.saved_tensors
-        ds = dg = db = None
-        with fp32(upstream):
-            # Preserve the original multiply/add broadcast order, even
-            # when bias introduces additional output dimensions.
-            if ctx.needs_input_grad[1] or ctx.needs_input_grad[2]:
-                gp = upstream.sum_to_size(ctx.product_shape)
-            if ctx.needs_input_grad[1]:
-                ds = (gp * scale).sum_to_size(ctx.score_shape)
-            if ctx.needs_input_grad[2]:
-                dg = (gp * score).sum_to_size(ctx.scale_shape)
-                dg = _gate_affine_broadcast_vjp(
-                    dg, upstream, score, ctx.scale_shape, valid)
-            if ctx.needs_input_grad[3]:
-                db = upstream.sum_to_size(ctx.bias_shape)
-                db = _gate_affine_broadcast_vjp(
-                    db, upstream, None, ctx.bias_shape, valid)
-        return None, ds, dg, db, None
-
-
-def _attach_gate_affine_vjp(primal, tangent, score, scale, bias, valid):
-    ad = torch.autograd.forward_ad
-    if torch.is_grad_enabled() and any(v.requires_grad for v in (score, scale, bias)):
-        primal = _GateAffineVJP.apply(primal.detach(), score, scale, bias, valid)
-    return ad.make_dual(primal, tangent) if tangent is not None else primal
-
-
 def fp32_gate_affine(score, scale, bias, *, valid=None):
-    """Stored-FP32 gate logit ``score*scale+bias`` and its local JVP.
+    """FP32 group affine ``score * scale + bias`` with native broadcasting.
 
-    Keep the original multiply/add graph and parameter broadcasting.
-    The parameter VJPs additionally protect exceptional broadcast sums.
-    Selected finite lanes round the two primal terms, or the three
-    directional terms, together in the existing compact product bank.
-    Neither a rounded intermediate product nor a rounded partial
-    direction is used as an operand in that bank. Padding may be
-    excluded from repair without changing the caller's mask semantics.
+    ``valid`` is retained for callers; padding is isolated by the producer
+    and consumer, not by changing the affine (including its learned bias).
     """
-    ad = torch.autograd.forward_ad
     with fp32(score):
-        product = score * scale
-        result = product + bias
-        primal, tangent = ad.unpack_dual(result)
-        s, ds = ad.unpack_dual(score)
-        g, dg = ad.unpack_dual(scale)
-        b, db = ad.unpack_dual(bias)
-        # Use only stored factors in the numerical selector. In particular,
-        # comparisons of a subnormal product must not rely on a floating
-        # nonzero test on a device with FTZ.
-        with torch.no_grad():
-            p, _ = ad.unpack_dual(product)
-            finite = torch.isfinite(s) & torch.isfinite(g) & torch.isfinite(b)
-            active = ((_stored_fp32_nonzero(s.resolve_neg())
-                       & _stored_fp32_nonzero(g.resolve_neg()))
-                      | _stored_fp32_nonzero(b.resolve_neg()))
-            candidates = _gate_affine_candidates(primal, (p, b), active) & finite
-            if valid is not None:
-                candidates &= valid
-            one = torch.ones((), dtype=torch.float32, device=score.device)
-        primal = _repair_selected_product_sum(
-            primal, candidates, s.resolve_neg().unsqueeze(-1),
-            g.resolve_neg().unsqueeze(-1), b.resolve_neg().unsqueeze(-1),
-            one.unsqueeze(-1))
-        if tangent is None:
-            return _attach_gate_affine_vjp(primal, None, s, g, b, valid)
-
-        # Native AD already supplies the live tangent graph. Missing
-        # directions are absent terms, not synthetic zero*Inf products.
-        # Explicitly retain the additive bias as a unit product.
-        pairs = []
-        if ds is not None:
-            pairs.append((ds, g))
-        if dg is not None:
-            pairs.append((s, dg))
-        if db is not None:
-            pairs.append((db, one))
-        if not pairs:
-            return _attach_gate_affine_vjp(primal, tangent, s, g, b, valid)
-        with torch.no_grad():
-            terms = tuple(left * right for left, right in pairs)
-            active = torch.zeros_like(tangent, dtype=torch.bool)
-            for left, right in pairs:
-                active |= (_stored_fp32_nonzero(left.resolve_neg())
-                           & _stored_fp32_nonzero(right.resolve_neg()))
-                finite = finite & torch.isfinite(left) & torch.isfinite(right)
-            candidates = _gate_affine_candidates(tangent, terms, active) & finite
-            if valid is not None:
-                candidates &= valid
-        repaired = _repair_selected_product_sum(
-            tangent, candidates,
-            *(factor.resolve_neg().unsqueeze(-1) for pair in pairs for factor in pair))
-        return _attach_gate_affine_vjp(primal, repaired, s, g, b, valid)
+        return score.float() * scale.float() + bias.float()
 
 
 def _repair_softmax_dot_cancellation(p, g, anchor, dot, candidates, dim):
@@ -963,74 +852,6 @@ def _gate_slope_product_digits(bank, logits, power):
 
 
 @torch.no_grad()
-def _complementary_gate_direction_values(logits, dlogits, a, z, ca, cz,
-                                         da, dz, candidates):
-    """Selected JVP of ca*a+cz*z with a shared analytic sigmoid direction.
-
-    Compute dlogit*(z-a)*f**2 + ca*da + cz*dz from the stored factors,
-    where f is the same FP32 square-root slope factor as the gate JVP.
-    Beyond |logit|=160, use four quarter-exponential factors instead:
-    the denominator differs from one by far below FP32 precision, and
-    the half-exponential can itself underflow before a large feature
-    and a large dlogit have both been applied.
-
-    Work in signed radix-2**30 integer units, with a single final FP32
-    RN-even rounding. No prematurely rounded dgate or feature difference
-    is a numerical operand. Direct feature terms keep the actual stored
-    forward coefficients, not a recomputed complementary sigmoid.
-    """
-    ids = candidates.reshape(-1).nonzero(as_tuple=True)[0]
-    if ids.numel() == 0:
-        return ids, a.new_empty(0)
-    values = a.new_empty(ids.numel())
-    # Output shape includes channels; expand scalar factors as read-only
-    # views. Gather only the selected lanes, not a dense integer tensor.
-    def gather(x, ix):
-        return x.expand_as(a)[ix].resolve_neg()
-
-    for start in range(0, ids.numel(), 1024):
-        part = ids[start:start + 1024]
-        ix = torch.unravel_index(part, a.shape)
-        x = gather(logits[..., None], ix)
-        dl = gather(dlogits[..., None], ix)
-        aa, zz = gather(a, ix), gather(z, ix)
-        c0, c1 = gather(ca, ix), gather(cz, ix)
-        daa = None if da is None else gather(da, ix)
-        dzz = None if dz is None else gather(dz, ix)
-        # Partition by slope representation, not by rounded dgate.
-        tail = x.abs() > 160.
-        for use_tail, power in ((False, 2), (True, 4)):
-            chosen = (tail if use_tail else ~tail).nonzero(as_tuple=True)[0]
-            if chosen.numel() == 0:
-                continue
-            xx, dd = x[chosen], dl[chosen]
-            bank = torch.zeros((chosen.numel(), 21), dtype=torch.int64,
-                               device=a.device)
-            _accumulate_fp32_products(
-                bank, torch.stack((dd, dd), -1),
-                torch.stack((zz[chosen], -aa[chosen]), -1))
-            total = _gate_slope_product_digits(bank, xx, power)
-            if da is not None or dz is not None:
-                direct = torch.zeros_like(bank)
-                if da is not None:
-                    _accumulate_fp32_products(
-                        direct, c0[chosen, None],
-                        daa[chosen, None])
-                if dz is not None:
-                    _accumulate_fp32_products(
-                        direct, c1[chosen, None],
-                        dzz[chosen, None])
-                _carry_product_digits(direct)
-                # Align the 2**-298 direct bank to the gate bank's
-                # 2**(-298-149*power) unit. Canonical low limbs and
-                # the signed top limb remain within int64 on the shift.
-                limb, shift = divmod(149 * power, 30)
-                total[:, limb:limb + 21].add_(direct << shift)
-            values[start + chosen] = _round_fp32_radix(total, -298 - 149 * power)
-    return ids, values
-
-
-@torch.no_grad()
 def _complementary_gate_vjp_values(logits, a, z, g, candidates):
     """Selected logit VJP: sigma'(x) * sum_c g_c * (z_c-a_c).
 
@@ -1097,117 +918,16 @@ def _complementary_gate_logit_vjp(logits, a, z, g, valid):
     return ordinary
 
 
-class _ComplementaryGateVJP(torch.autograd.Function):
-    """Attach the joint logit VJP without changing the stored primal.
-
-    The direct feature VJPs retain the actual stored sigmoid and
-    complement. Only the shared logit derivative spans the two dots
-    and sigmoid slope. Recompute the sigmoid from the live logits for
-    the analytic graph when create_graph=True.
-    """
-
-    @staticmethod
-    def forward(ctx, primal, logits, a, z, valid):
-        need_logit = ctx.needs_input_grad[1]
-        ctx.save_for_backward(logits, a if need_logit else None,
-                              z if need_logit else None, valid)
-        ctx.set_materialize_grads(False)
-        return primal
-
-    @staticmethod
-    def backward(ctx, g):
-        if g is None:
-            return None, None, None, None, None
-        logits, a, z, valid = ctx.saved_tensors
-        with fp32(g):
-            dl = (_complementary_gate_logit_vjp(logits, a, z, g, valid)
-                  if ctx.needs_input_grad[1] else None)
-            gate = (torch.sigmoid(logits)[..., None]
-                    if ctx.needs_input_grad[2] or ctx.needs_input_grad[3] else None)
-            da = g * (1. - gate) if ctx.needs_input_grad[2] else None
-            dz = g * gate if ctx.needs_input_grad[3] else None
-        return None, dl, da, dz, None
-
-
-def _attach_complementary_gate_vjp(primal, tangent, logits, a, z, valid):
-    ad = torch.autograd.forward_ad
-    x, aa, zz = (ad.unpack_dual(v).primal for v in (logits, a, z))
-    if torch.is_grad_enabled() and any(v.requires_grad for v in (x, aa, zz)):
-        primal = _ComplementaryGateVJP.apply(primal.detach(), x, aa, zz, valid)
-    return ad.make_dual(primal, tangent) if tangent is not None else primal
-
-
 def fp32_complementary_gate_fusion(logits, a, z, *, valid=None):
-    """FP32 Geometry EMA fusion with joint exceptional JVP and logit VJP.
+    """FP32 ``(1 - sigmoid(logits)) * a + sigmoid(logits) * z``.
 
-    The stored sigmoid, complement, direct feature derivatives and
-    ordinary well-conditioned path are unchanged. Recover the joint
-    logit derivative from finite stored factors before the intermediate
-    branch dots or sigmoid slope can lose a representable result.
+    One scalar gate per feature row, with ordinary broadcast gradients to
+    both branches and the logits. Callers own padding isolation; ``valid``
+    remains an accepted compatibility keyword, not a second masking rule.
     """
-    # Internally a token row has at least one index (also support a
-    # scalar logit and a single channel vector for direct callers).
-    if logits.ndim == 0:
-        return fp32_complementary_gate_fusion(
-            logits[None], a[None], z[None],
-            valid=None if valid is None else valid[None]).squeeze(0)
-    ad = torch.autograd.forward_ad
     with fp32(a):
-        has_dual = any(ad.unpack_dual(v).tangent is not None for v in (logits, a, z))
-        # Ordinary training/inference needs only the compact fused
-        # backward context, not the old weighted sum's reverse graph.
-        if not has_dual:
-            with torch.no_grad():
-                gate = torch.sigmoid(logits)[..., None]
-                primal = fp32_weighted_sum(torch.cat((1. - gate, gate), -1),
-                                            torch.stack((a, z), -2))
-            return _attach_complementary_gate_vjp(primal, None, logits, a, z, valid)
-        # The EC-241 live analytic tangent is independent of the fused
-        # primal VJP. Keep it intact for mixed differentiation.
-        gate = torch.sigmoid(logits)[..., None]
-        complement = 1. - gate
-        ordinary = fp32_weighted_sum(torch.cat((complement, gate), -1),
-                                     torch.stack((a, z), -2))
-        x, dx = ad.unpack_dual(logits)
-        primal, tangent = ad.unpack_dual(ordinary)
-        if dx is None or tangent is None:
-            return _attach_complementary_gate_vjp(primal, tangent, logits, a, z, valid)
-        aa, da = ad.unpack_dual(a)
-        zz, dz = ad.unpack_dual(z)
-        c0, _ = ad.unpack_dual(complement)
-        c1, dp = ad.unpack_dual(gate)
-        with torch.no_grad():
-            # Only actual logit-direction lanes need this cross-boundary
-            # repair. Use storage bits even if a device flushes a tiny
-            # floating value. A zero dgate is NOT proof of inactivity.
-            active = (_stored_fp32_nonzero(dx.resolve_neg())[..., None]
-                      & (_stored_fp32_nonzero(aa.resolve_neg())
-                         | _stored_fp32_nonzero(zz.resolve_neg())))
-            finite = (torch.isfinite(x)[..., None] & torch.isfinite(dx)[..., None]
-                      & torch.isfinite(aa) & torch.isfinite(zz)
-                      & torch.isfinite(c0) & torch.isfinite(c1))
-            terms = [dp * aa, dp * zz]
-            if da is not None:
-                finite &= torch.isfinite(da)
-                terms.append(c0 * da)
-            if dz is not None:
-                finite &= torch.isfinite(dz)
-                terms.append(c1 * dz)
-            dpword = dp.resolve_neg().view(torch.int32) & 0x7fffffff
-            # A tiny or lost local dgate can be amplified into a strong
-            # output; select it independently of the output-scale test.
-            # The remaining thresholds are conservative risk candidates,
-            # not a full-domain error or correct-rounding bound.
-            candidates = active & finite & (
-                (dpword < 0x00800000) | (dpword >= 0x7f800000)
-                | _gate_affine_candidates(tangent, terms, active))
-            if valid is not None:
-                candidates &= valid[..., None]
-            ids, values = _complementary_gate_direction_values(
-                x, dx, aa, zz, c0, c1, da, dz, candidates)
-        if ids.numel():
-            tangent = _SelectedGradientValues.apply(tangent, ids, values)
-        return _attach_complementary_gate_vjp(primal, tangent, x, aa, zz, valid)
+        gate = torch.sigmoid(logits.float()).unsqueeze(-1)
+        return (1.0 - gate) * a.float() + gate * z.float()
 
 
 def _token_count(x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
@@ -1338,8 +1058,11 @@ class GroupResidualGate(nn.Module):
         if not self.enabled:
             return update
         logits = self.mlp(torch.cat((normalized, update), dim=-1), valid=valid)
-        gate = torch.sigmoid(logits).repeat_interleave(self.dim // self.groups, dim=-1)
-        return update * gate.to(update.dtype)
+        # Feature gates follow the MLP's autocast dtype, unlike Geometry
+        # EMA's FP32 scalar fusion. Broadcast within each contiguous group.
+        gate = torch.sigmoid(logits).to(update.dtype).unsqueeze(-1)
+        grouped = update.reshape(*update.shape[:-1], self.groups, self.dim // self.groups)
+        return (grouped * gate).reshape_as(update)
 
 
 class ChannelAttention(nn.Module):

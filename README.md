@@ -1,8 +1,8 @@
 # RGFormer · 训练优先重构版
 
-**当前版本：** `v4.1.359 / EC-359`
+**当前版本：** `v4.1.360 / EC-360`
 
-**下一轮：** `R10 / EC-360 / v4.1.360`
+**下一轮：** `R11 / EC-361 / v4.1.361`
 
 **施工计划：** `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md`
 
@@ -11,6 +11,9 @@ RGFormer 是面向归一化工业点云与配对矩形板件参考模型的训�
 > 本包不包含真实工业数据库、训练权重或训练输出。代码功能覆盖不等于模型已经学会；目标 Windows/CUDA、真实数据和实际学习效果仍需实测。
 
 R01 建立真实 CPU smoke update 基线；R02 收敛配置与阶段边界；R03 统一精度上下文和原生非重入普通反向 checkpoint，保留冻结模块输入梯度、RNG 和实际分块。CPU smoke 实际 update 与基线一致，FP32/BF16 反向和受控 EOS 生成联调通过；正式配置及模型结构不变。受控生成不代表自主 EOS 学习或收敛。R04 恢复原生激活函数，保留 FP32 几何/损失边界与原参数结构，真实 CPU smoke update 与基线一致；旧融合/损失/归约的独立辅助仍留对应施工轮。R05 将 Encoder、双记忆与增量 Decoder 的归一化恢复为原生 `nn.LayerNorm`，保留 eps、affine、特征精度及必要 padding mask；旧 smoke 权重严格加载成功，真实 CPU smoke update 与基线一致。 R06 合并普通 MLP、GC/CGC 首层投影续接与预测 Head 的执行逻辑，保留预测末层 FP32、特征堆栈恒等映射、SwiGLU、独立 LayerScale、DropPath 及实际 mask/分块资源策略。EC-355 smoke 权重 strict 加载成功，真实 CPU 更新与历史基线一致。 R07 恢复普通 FP32 Softmax 的原生前后向，安全处理部分/全空及广播 mask，保留直接 padding 清零和 gather；真实 CPU 更新与历史基线一致，旧 contraction 辅助留至对应迁移轮。R08 将有效 token mean、population std、四角点均值和 CA 统计恢复为原生 FP32 池化；保留空 mask 安全分母、padding 隔离、ECA/MLP 参数结构及初始化，移除池化专用整数精确舍入和高阶恢复。HistoryEncoder、Geometry EMA、Structure/Observation 及真实 CA 调用路径完成普通公式验证，真实 CPU smoke update 与历史基线一致。
+
+
+R10 恢复门控 FP32 仿射与互补融合的原生广播运算及普通梯度；GroupResidualGate 保留特征精度与独立分组，改为紧凑广播，禁用门仍符合原恒等/无门语义。CA 和 Decoder 通道门保留 2sigmoid。Geometry EMA 专用联合反向及 contraction 留 R47–R48；真实 CPU smoke update 与历史基线一致。
 
 ## 项目入口
 
