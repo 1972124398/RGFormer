@@ -1,8 +1,8 @@
-# RGFormer 训练就绪清单 · EC-427
+# RGFormer 训练就绪清单 · EC-428
 
 本文件是唯一活动待验清单，按计划 R75–R80 集中确认。EC-423 以前的逐轮功能证据及待验原文保留在 Git `e206067185b07d2f65b15f2aa505e477e76bd4c4` 及历史提交；不需重做已退役的浮点最后一位、极端指数、专用 forward AD/高阶 AD、重复工程检查。旧测试不是待验目标，真实普通功能失败仍是代码问题。
 
-**当前状态：** 目标 Windows/CUDA BF16、实际工业数据和默认容量未实测；R75 已实际完成原 smoke 的两次 CPU AdamW/EMA 更新、四次 draw、K=5 EMA 与独立 raw 固定评价、真实 last 保存/严格加载、独立 EMA 生成及实际 JSON/PLY 读回；原 CLI 因缺 TensorBoard 明确报错，内部运行仅使用既有测试日志替身。真实 TensorBoard/第三方 PLY 读回仍待实机。R76 已复验原 S=1 人工配置 100 次真实 CPU 更新，第 40/60/80/100 次自主 1 板正常 EOS，C/Q/F=1/1/1；不以人工学习代替真实数据、目标环境或正式容量验收。R77 已提供真实 1–3 配对独立小库准备入口、完整变长学习诊断与真实 N=1/2 CPU 前后向功能联调；工业配对及真实学习/可视化尚待用户统一配合。
+**当前状态：** 目标 Windows/CUDA BF16、实际工业数据和目标 GPU 正式默认容量资源未实测；R75 已实际完成原 smoke 的两次 CPU AdamW/EMA 更新、四次 draw、K=5 EMA 与独立 raw 固定评价、真实 last 保存/严格加载、独立 EMA 生成及实际 JSON/PLY 读回；原 CLI 因缺 TensorBoard 明确报错，内部运行仅使用既有测试日志替身。真实 TensorBoard/第三方 PLY 读回仍待实机。R76 已复验原 S=1 人工配置 100 次真实 CPU 更新，第 40/60/80/100 次自主 1 板正常 EOS，C/Q/F=1/1/1；不以人工学习代替真实数据、目标环境或正式容量验收。R77 已提供真实 1–3 配对独立小库准备入口、完整变长学习诊断与真实 N=1/2 CPU 前后向功能联调；工业配对及真实学习/可视化尚待用户统一配合。R78 已实际完成原正式 33,642,375 参数容量在人工五样本库上的 CPU BF16 完整 update，保留 8192 采样槽、batch=1/accum=4、全部 checkpoint 和原阶段预算；实际点数 3–100、N=1/2，不代表工业资源或 GPU 性能。
 
 ## 1. 目标环境与核心功能
 
@@ -27,7 +27,8 @@ CPU 已完成的普通功能不要求用户逐轮重做；以下复用 README �
 
 ## 4. 正式默认容量资源（R78）
 
-- [ ] 在目标 GPU、真实代表性数据库、原正式模型/AMP/checkpoint 和 batch/accum 下，运行完整 optimizer update，记录实际峰值显存、wall time、数据等待/worker RSS、缓存、编码/N+1、完整匹配矩阵 D2H/Hungarian/重算、反向/AdamW/EMA 及生成/评价耗时；可选诊断 SDPA 实际算子。只对实测瓶颈作必要分块/临时量修复，不缩正式网络、降低精度或截断历史隐藏 OOM。无 GPU 实测不宣称资源通过或加速。
+- [x] R78 原默认容量、BF16、4 个累积 micro-batch、原 checkpoint/阶段 LR 预算在显式 CPU 和原人工五样本库上实际完成完整 4 draw、4 sample backward、1 AdamW 和 1 EMA 更新，有限 loss 与 grad_norm；记录实际点数、参考 N、数据等待、编码/N+1、完整匹配、反向、AdamW/EMA 及整体时间，具体见 `CONSTRUCTION_REPORT.md`。终端直接显示已有窗口资源测量，不新增训练同步或审计。此项是现有环境的真实功能证据，不是 CUDA/工业资源验收，无需用户重跑 CPU。
+- [ ] 在目标 GPU、真实代表性数据库、原正式模型/AMP/checkpoint 和 batch/accum 下，按 README §3 使用 `diagnose.py train --config config.yaml --device cuda:0 --ema-device cuda:0 --updates 1 --skip-generation --output runs/diag_default_001`（先正确设置 data.database，新输出目录）运行完整 optimizer update。用终端及 `performance.json` 的 `training_update_1` 记录实际峰值分配/保留显存、wall time、实际有效点与参考板数、数据等待、编码/N+1、完整匹配矩阵 D2H/Hungarian/重算、反向/AdamW/EMA；另用新目录按 README 有保护地观察自主生成，并在 R79 真实固定评价中记录评价耗时。真实长 TXT/JSON 的 worker RSS 与缓存命中还需单独实机观测（当前诊断 JSON 未自动记录这两项；不能由 data_wait 或 CPU 人工短前缀推算）；可选诊断 SDPA 实际算子。只对实测瓶颈作必要分块/临时量修复，不缩正式网络、降低精度或截断历史隐藏 OOM。无 GPU 实测不宣称资源通过或加速。
 
 ## 5. 短正式训练与最终交付（R79–R80）
 

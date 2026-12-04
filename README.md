@@ -1,6 +1,6 @@
 # RGFormer · 薄板几何自回归重建
 
-**当前版本：** `v4.1.427 / EC-427`　 **下一轮：** `R78 / EC-428`
+**当前版本：** `v4.1.428 / EC-428`　 **下一轮：** `R79 / EC-429`
 
 RGFormer 从用户已归一化的 XYZ 点云自主生成带厚度的矩形板件。工程包含数据读取与采样、GC/CGC/GRC、Geometry EMA、双记忆、增量 Decoder、D4/Hungarian 无序监督、正式训练、固定集合评价、checkpoint 及独立 JSON/PLY 导出。实现完成不等于模型已经从真实工业数据学会；本包没有真实工业数据库或训练权重。
 
@@ -139,13 +139,23 @@ train:
 
 `model.ply`、`midplanes.ply`（配置启用时）、`input_xyz.ply`（配置启用时）与 `reference.ply` 可在支持 PLY 的查看器中同坐标系叠加；`patches.json` 给出各预测板长度/宽度/厚度/姿态，参考 JSON 提供相同语义的参数。对少量对象的自主板数、漏板、重复板和厚度逐项查看，不把小库拟合当成工业泛化，不为得到 best 修改正式选优规则。真实数据、目标设备与正式日志/第三方 PLY 待读回的状态统一见 `DEFERRED_VALIDATION.md`。
 
-### 正式默认容量的短资源诊断（需真实数据库和目标 GPU）
+### 正式默认容量的短资源诊断（R78；目标 GPU 与真实数据库待实测）
+
+先按第 2 节把 `config.yaml` 的 `data.database` 指向真实代表性快照。保持原 8192 采样槽、正式模型、BF16、batch=1、accum=4、checkpoint（encoder/structure/decoder 均启用）及 EMA 设备，不用小容量 YAML 代替资源验收。
 
 ```powershell
 & $py diagnose.py train --config "config.yaml" --device cuda:0 --ema-device cuda:0 --updates 1 --skip-generation --output "runs/diag_default_001"
 ```
 
-这会使用正式 YAML 的真实模型、数据、batch/accum、AMP、checkpoint 和阶段 LR 预算，只运行所选阶段的一个完整更新；不保存正式 last/best。不同 GPU/数据库的真实资源需实测。
+这会使用正式 YAML 的真实模型、数据、batch/accum、AMP、checkpoint 和阶段 LR 预算，只运行所选阶段的一个完整更新（默认阶段 0 的 3000-update LR 预算不变）；不保存正式 last/best。终端直接显示所完成窗口的实际 draw、micro-batch、参考 N 范围/总数、有效点数/采样槽、loss/Plate/EOS、裁剪前 grad_norm、LR、EMA 状态、wall time、各阶段 host scope 时间及可用的 CUDA stream/allocator 峰值。各 scope 有重叠，不能相加；CUDA allocator 指被测设备的 PyTorch 分配器，不是整卡占用。CPU 不伪造 CUDA 数字。R78 已在 Linux 显式 CPU BF16 用原默认 33,642,375 参数网络与人工五样本库完成真实完整更新（4 个 micro-batch、4 个 draw、4 个 sample backward、1 次 AdamW/EMA 更新）。人工输入实际仅 3–100 个有效点，不能代表工业点云或目标 GPU 的速度、显存和长 N 历史资源。
+
+如需同时观察训练后 raw 自主生成，用新的输出目录去掉 `--skip-generation`，显式提供运行保护（单位秒，不是生成板数上限）：
+
+```powershell
+& $py diagnose.py train --config "config.yaml" --device cuda:0 --ema-device cuda:0 --updates 1 --timeout-seconds 120 --output "runs/diag_default_generation_001"
+```
+
+`train` 诊断的 raw 生成只测真实终止、尝试步数、接受板数与时间，不做几何评分或正式 best。超时/空 EOS 与正常非空 EOS 应区分；生成失败不抹去已经完成的 update 记录，CLI 保持原失败退出码。代表性长 N、真实数据读入、worker RSS/缓存和固定评价资源仍需目标设备实测，见唯一待验清单。
 
 诊断输出为 `performance.json`，记录实际样本、update、wall_seconds、训练/生成结果及粗粒度 timings。`train.encode`、`train.decode` 分别是实际样本编码和完整 N+1 展开，`match.cost_matrix` 含所有阻塞 D2H 与代价组装；`match.hungarian`、`match.matched_recompute` 分别为匹配与重算。`infer.decode` 是完整 guarded decode，实际步数与已接受 ADD 数见 `generation`。CPU 的 CUDA 时间/显存为 null；CUDA stream elapsed 含可能的 host 空隙，不能作为 kernel 总时长。不要累加重叠父子时间。需要观察真实 SDPA operator 时另起目录加 `--profile-sdpa`，它会扰动时间。
 
@@ -214,4 +224,4 @@ train:
 
 各入口参数：`train.py --help`、`evaluate.py --help`、`infer.py --help`、`diagnose.py --help`（以及 `diagnose.py train/learn/infer --help`）、`prepare_small_database.py --help`。
 
-正式规范：`RGFormer_DESIGN_v4.1.1.md`、`RGFormer_DATA_SPEC_v1.1.1.md`。继续施工以 `AGENTS.md` 和 `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md` 为准。当前状态及近期实际证据见 `PROJECT_STATUS.md`、`CONSTRUCTION_REPORT.md`；唯一活动训练就绪清单见 `DEFERRED_VALIDATION.md`，逐轮旧记录由 Git 追溯。本包保留完整 Git 历史、测试与人工联调材料；目标 Windows/CUDA BF16、正式容量、工业训练与部署、实际 TensorBoard/第三方 PLY 仍需最终统一验收。
+正式规范：`RGFormer_DESIGN_v4.1.1.md`、`RGFormer_DATA_SPEC_v1.1.1.md`。继续施工以 `AGENTS.md` 和 `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md` 为准。当前状态及近期实际证据见 `PROJECT_STATUS.md`、`CONSTRUCTION_REPORT.md`；唯一活动训练就绪清单见 `DEFERRED_VALIDATION.md`，逐轮旧记录由 Git 追溯。本包保留完整 Git 历史、测试与人工联调材料；目标 Windows/CUDA BF16 正式容量资源、工业训练与部署、实际 TensorBoard/第三方 PLY 仍需最终统一验收。

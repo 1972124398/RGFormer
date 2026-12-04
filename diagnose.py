@@ -87,6 +87,74 @@ def _print_learning_observation(observation):
             f"normalized_distance={distance_text}", flush=True)
 
 
+def _print_training_resources(report):
+    """Summarize completed real windows from the published measurement report.
+
+    Host scope times overlap, and CUDA stream elapsed is not kernel time.
+    Rendering only after report publication adds no measured CUDA work.
+    """
+    train = report["stage_config"]["train"]
+    checkpoint = train["checkpoint"]
+    print_result(
+        f"train resources: device={report['execution_device']['device']} "
+        f"amp={train['amp']} parameters={report['model']['parameters']:,} "
+        f"batch={train['batch_size']} accum={train['accum_steps']} "
+        f"checkpoint(enc/struct/dec)={checkpoint['encoder']}/"
+        f"{checkpoint['structure']}/{checkpoint['decoder']}")
+    measurements = {row["name"]: row for row in report["measurements"]}
+    phases = (
+        ("data_wait", "train.data_wait"), ("encode", "train.encode"),
+        ("decode", "train.decode"), ("match", "train.match"),
+        ("cost_matrix", "match.cost_matrix"), ("hungarian", "match.hungarian"),
+        ("matched_recompute", "match.matched_recompute"),
+        ("backward", "train.backward"), ("adamw", "train.adamw"),
+        ("ema", "train.weight_ema"),
+    )
+    for i, update in enumerate(report["completed_updates"], 1):
+        row = measurements[f"training_update_{i}"]
+        samples = row["samples"]
+        ns = [s["reference_plate_count"] for s in samples]
+        valid = [s["valid_points"] for s in samples]
+        slots = [s["allocated_points"] for s in samples]
+        metrics = update["metrics"]
+        print_result(
+            f"  update={update['global_update']} wall={row['wall_seconds']:.3f}s "
+            f"draws={update['window_samples']} micro_batches={update['window_micro_batches']} "
+            f"reference_N={min(ns)}..{max(ns)} (sum={sum(ns)}) "
+            f"valid_points={min(valid)}..{max(valid)} slots={min(slots)}..{max(slots)} "
+            f"loss={metrics['loss']:.6g} Plate={metrics['loss_plate']:.6g} "
+            f"EOS={metrics['loss_eos']:.6g} grad_norm={update['grad_norm']:.6g} "
+            f"lr={update['base_lr']:.6g} ema_updated={update['ema_updated']}")
+        for key, label in (("host_seconds", "host scopes"),
+                           ("device_stream_seconds", "CUDA stream scopes")):
+            values = [(short, row["timings"][phase][key])
+                      for short, phase in phases if phase in row["timings"]
+                      and row["timings"][phase][key] is not None]
+            if values:
+                print_result(f"    {label} (overlap; do not sum): " +
+                             " ".join(f"{name}={seconds:.3f}s" for name, seconds in values))
+        memory = row["cuda_memory"]
+        if memory is None:
+            print_result("    CUDA allocator memory: n/a (CPU interval)")
+        else:
+            # Only report the measured allocator and device, not total GPU usage.
+            mib = 1024 ** 2
+            print_result(
+                "    CUDA allocator MiB: "
+                f"allocated baseline/peak={memory['baseline_allocated_bytes']/mib:.1f}/"
+                f"{memory['peak_allocated_bytes']/mib:.1f} "
+                f"reserved baseline/peak={memory['baseline_reserved_bytes']/mib:.1f}/"
+                f"{memory['peak_reserved_bytes']/mib:.1f}")
+    if report["generation_requested"]:
+        generation = report["generation"]
+        row = measurements["autonomous_generation"]
+        print_result(
+            f"  raw generation: termination={generation['termination']} "
+            f"steps={generation['decode_steps']} accepted_plates={generation['accepted_plates']} "
+            f"wall={row['wall_seconds']:.3f}s"
+            + ("" if generation["normal_eos"] else " (failed prefix; not scored)"))
+
+
 def main(argv=None):
     parser = build_parser()
     args = vars(parser.parse_args(argv))
@@ -102,6 +170,8 @@ def main(argv=None):
         report = runner(**args)
     except (Exception, KeyboardInterrupt) as exc:
         return report_failure("diagnostic", exc)
+    if mode == "train":
+        _print_training_resources(report)
     status = report["status"]
     result_path = output / "performance.json"
     if status != "completed":

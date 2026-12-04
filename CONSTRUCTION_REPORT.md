@@ -1,117 +1,74 @@
 # RGFormer 施工记录
 
-## R77 / EC-427 · 少量配对对象变长训练入口与真实人工联调
+## R78 / EC-428 · 正式默认容量资源与热路径收尾
 
-- 输入：`EC-426 / v4.1.426`，Git `6324376ef8bdd12d75623011b9fbda214e4ec036`。
-- 输出：`EC-427 / v4.1.427`。
-- 唯一范围 R77；不提前施工 R78–R80。当前没有用户工业真实配对及目标 Windows/CUDA，因此不宣称工业小库拟合或默认容量资源通过。
-- 保留正式模型/容量、N+1 自身预测的完整历史梯度、D4/Hungarian、原生 AdamW/Weight EMA、LR 调度公式、正式数据/权重/评价/输出契约及 EOS 阈值/失败语义。不使用 teacher forcing、参考 N 终止、额外 loss 或更改正式选优。
+- 输入：`EC-427 / v4.1.427`，Git `937f5646a4249122069f243bfe074b1e9d319df2`。
+- 输出：`EC-428 / v4.1.428`。
+- 唯一范围 R78；不提前施工 R79–R80。已实际完成原正式默认结构的完整 CPU BF16 optimizer update；没有目标 Windows/CUDA 或代表性工业数据，不将此当成 GPU 显存、速度或长 N 资源验收。
+- `config.yaml` 原字节保持不变；正式模型、参数容量、AMP、FP32 几何/监督边界、原 checkpoint、N+1 自身预测完整历史梯度、D4/Hungarian、原生 AdamW/Weight EMA、数据/权重/评价/生成契约保持不变。
 
-### 本轮生产使用功能
+### 本轮实际代码与资源处理
 
-1. 新增根目录 `prepare_small_database.py` 与 `rgformer/small_database.py`。显式接收 1–3 条 `--pair ID SCAN REFERENCE`，新建独立快照，按连续索引安全命名并逐文件原样复制，ID 不作文件名。使用现有生产 TXT/JSON 解析与训练 FP32 转换，按所有参考板等权统计原始归一化 FP64 厚度中位数。写入 DATA_SPEC schema-1 SQLite、连续 sample_index 与新唯一 database_id。已有目标目录不覆盖，失败仅清理本次新建目录，不修改源库。配对正确性及归一化坐标一致性仍由数据方负责，不自动推断配对或进行重新归一化。
-2. 新增 `configs/variable_length.yaml` 和 `examples/variable_length/index.sqlite3`：独立小容量诊断，复用原 `sample_004`、`sample_002`、`sample_005` 文件，真实参考 N=1/2/2，全部参考板厚度中位数 0.025，原始点数 100/8/3，64 个采样槽。原五样本人工库及原 S=1 配置不变。最终诊断预算为 360 更新，每 120 次及阶段末 raw 固定评价；这是独立配置选择，非生产模型变更。
-3. `diagnose learn` 由只接受 S=1 扩展到 1–3 配对对象，要求既有固定集合实际 K=S，不改变随机训练抽样、生产 evaluator 或正式选优。初始及计划评价保留全部固定对象结果；失败前缀不评分，不丢对象。终端显示完整集合、逐对象 ID/板数/终止/C/Q/F/距离、最近一次真实训练指标。`learning_summary` 保留 S=1 兼容键，新增所有对象有效非空 EOS 的观察更新及各对象独立历史/末次结果；不能把存在一个有效对象或全部 EOS 当成所有对象几何收敛。
-4. README 第 3 节给出真实数据从准备快照、复制独立 YAML、CPU/CUDA 显式运行，到原 `train.py`、`evaluate.py`、`infer.py` 的正式权重与真实 PLY/JSON 可视化命令。`diagnose learn` 仍不发布权重或正式 best；真实训练另起新 run。没有修改正式训练、推理、评分入口，因为没有观察到需改动其生产契约的普通接口缺陷。
-5. 现有核心数据模块增加一个普通小库功能回归：原样复制、全板中位数、生产 SnapshotIndex 读取以及不覆盖已有快照（本次实际通过）。不新增独立工程性验收体系，不重跑全套核心测试。
+1. 原 `diagnose.py train` 的真实窗口测量已可覆盖 setup、供数等待、完整编码、N+1 展开、代价矩阵、Hungarian、匹配重算、普通反向、AdamW、Weight EMA 及可选自主生成。初次正式容量 CPU BF16 诊断实际退出 0；完整窗口 33.155299 秒，未触发 OOM。其版本为 4.1.427，作为本轮初测，不是最终版本运行。
+2. `diagnose.py` 新增资源结果的终端摘要，直接使用原 `run_training_diagnostic` 已发布的 `performance.json` 对应报告；打印真实阶段设置、模型参数数、每个实际完整 update 的 draw、micro-batch、参考 N 范围及总数、有效点/采样槽、loss/Plate/EOS、裁剪前 grad_norm、LR、EMA 状态、wall time、host scope 与可用 CUDA stream scope/allocator baseline/peak。CPU 明确显示 CUDA allocator memory n/a。若请求 raw 生成，也显示原真实终止、尝试步数、接受板数与生成区间耗时，失败前缀不评分，原退出码不变。结果展示不进入被测窗口，不新增训练计算、模型前后向、CUDA 同步、事件、缓存或工程审计。原 JSON schema、正式 train/evaluate/infer 及学习诊断保持不变。
+3. 初测与最终实测均显示人工 CPU 窗口中编码与反向是主要耗时，但无证据表明是应修改生产数学的资源缺陷。由于实际有效点数只有 3–100，参考 N 只有 1/2，不能将人工稀疏样本上的时间归因为工业 GPU 热路径问题。本轮不强行改写 GC/CGC/SDPA/匹配/历史、不减少正式容量、不改 checkpoint 或精度制造资源通过。无 CUDA 证据，不宣称加速；最终实际时间变化也不是性能对比基准。
+4. README 给出原默认真实 GPU 一次完整窗口命令、独立有保护的 raw 生成命令和测量解释；唯一 `DEFERRED_VALIDATION.md` 保留目标 GPU 的必要资源待验（实际长点云/长 N、显存、数据等待、worker RSS/缓存、生成和评价）。当前诊断不自动记录 worker RSS/缓存命中，不能由 data_wait 推算。未添加重复检查体系；本轮未重跑全套核心测试。
 
-### 实际环境与数据准备
+### 最终 EC-428 真实正式容量更新
 
-Linux、Python 3.13.5、Torch 2.10.0+cpu、NumPy 2.3.5、SciPy 1.17.0，单 Torch CPU 线程，CPU FP32，无 CUDA。缺 TensorBoard/plyfile，本次独立诊断不需要两项依赖。环境的 Python 启动附带 artifact_tool spreadsheet warmup 告警，不是 RGFormer 依赖错误；实际小库命令和两次诊断的结果分别记录，不以告警冒充失败或通过。
+环境 Linux、Python 3.13.5、Torch 2.10.0+cpu、NumPy 2.3.5、SciPy 1.17.0；AMD EPYC 9V74 CPU，2 Torch 计算线程，CPU 支持 AVX512_BF16，CUDA 不可用。4 GiB cgroup 内存上限，4 CPU 核配额。TensorBoard/plyfile 缺失（本次 `diagnose train --skip-generation` 不使用它们）。工具环境 Python 启动的 artifact_tool warmup 告警与 CPU DataLoader 的 pin_memory 无加速器告警并非本轮模型失败；实际诊断退出 0。没有隐藏 CPU 回退，明确指定 CPU 及 EMA CPU。
 
-本次使用新入口实际从原三条人工配对创建独立快照（工程外 `ec427_runtime/small_snapshot/`），退出 0，S=3、h0=0.025，索引 0/1/2 对应 sample_004/002/005，原始点数 100/8/3，参考板数 1/2/2；数据未合成、未改写。另在完整包内交付引用原数据的独立示范 SQLite，不重复存放几何数据。
-
-固定训练诊断使用 995171 个参数元素，batch=1、accum=1、seed=42、FP32、原小容量 R76 网络、AdamW lr=0.001、5% warmup、cosine、min_lr_ratio=0.1、grad_clip=1.0、EMA decay=0.999、原 EOS threshold=0.5 与 10 秒每对象 guard。没有修改原 R76 配置。以下均是真实运行，不使用替身模型或假结果。
-
-### 初次 120-update 实际联调（较短预算，不是最终配置）
-
-使用新建的小库及独立 120-update / 每 40 更新观察配置，实际退出 0：120 update、120 micro-batch、120 draw、120 sample backward、120 次 EMA 更新。运行在本轮代码完成但版本字符串递增前启动，JSON environment.rgformer 为 4.1.426；源功能为本轮新增小库及多对象诊断，不能将该 metadata 误读为原 EC-426 已支持多对象。
-
-| update | loss | Plate | EOS | matched thickness MAE | grad_norm | base LR |
-|---:|---:|---:|---:|---:|---:|---:|
-| 1 | 0.473243177 | 0.360532641 | 1.12710547 | 0.00750200031 | 0.51392138 | 0.000166666667 |
-| 40 | 0.265895784 | 0.224119604 | 0.417761743 | 0.00045170635 | 4.20257711 | 0.000816505864 |
-| 80 | 0.625984669 | 0.576642096 | 0.493426025 | 0.00994817913 | 2.35988879 | 0.000346809989 |
-| 120 | 0.344141901 | 0.313687503 | 0.304543883 | 1.74343586e-05 | 5.13376284 | 0.0001 |
-
-| update 区间 | mean Plate | mean EOS | mean matched thickness MAE | grad_norm 范围 |
-|---|---:|---:|---:|---|
-| 1–40 | 0.418501369 | 0.899884121 | 0.00585141812 | 0.24267152–4.26494932 |
-| 41–80 | 0.377024299 | 0.437402887 | 0.00559982001 | 1.08723426–4.34563494 |
-| 81–120 | 0.398836111 | 0.422325105 | 0.00653090974 | 1.80085409–5.50560045 |
-
-| update | 样本 | 终止 / 几何状态 | 预测板数/参考 N | C/Q/F | normalized distance |
-|---:|---|---|---|---|---:|
-| 0 | sample_004 | timeout / generation_failed | 1676（失败前缀）/1 | 0/0/0 | null |
-| 0 | sample_002 | timeout / generation_failed | 1754（失败前缀）/2 | 0/0/0 | null |
-| 0 | sample_005 | timeout / generation_failed | 1718（失败前缀）/2 | 0/0/0 | null |
-| 40 | sample_004 | eos / scored | 1/1 | 0/0/0 | 0.10971747 |
-| 40 | sample_002 | eos / scored | 1/2 | 0/0/0 | 0.11735604 |
-| 40 | sample_005 | eos / scored | 1/2 | 0/0/0 | 0.19741435 |
-| 80 | sample_004 | eos / scored | 1/1 | 0/0/0 | 0.089231189 |
-| 80 | sample_002 | eos / scored | 1/2 | 0.0096154/0/0 | 0.11456772 |
-| 80 | sample_005 | eos / scored | 1/2 | 0/0/0 | 0.18341337 |
-| 120 | sample_004 | eos / scored | 1/1 | 0/0/0 | 0.15155799 |
-| 120 | sample_002 | eos / scored | 1/2 | 0/0.015625/0 | 0.086740758 |
-| 120 | sample_005 | eos / scored | 1/2 | 0/0/0 | 0.22527305 |
-
-第 40/80/120 次观察全部 3 对象获得正常非空 EOS；初始全部 timeout。三个对象的末次板数均为 1，因此两个双板对象存在少板；F=0，归一化距离没有稳定改善。区间 EOS loss 降低，但 Plate 与厚度未持续改善，属于实际欠拟合。真实变长训练/生成/评分链路已通，不能将执行成功当学习成功。没有据此改变生产数学。延长独立诊断更新预算至 360，验证更长普通训练是否改善。
-
-### 最终配置的真实变长更新前缀
-
-使用已交付 `configs/variable_length.yaml`，执行：
+使用 `config.yaml` 的临时完整副本，仅在 YAML 中将 `data.database` 指向包内原五样本人工库的绝对索引路径；从工程根目录用现有 CLI 显式覆盖 CPU/EMA CPU。未把临时配置写回正式配置。实际操作可复现为复制正式 YAML 到独立位置，修改其 `data.database`，然后：
 
 ```text
-python diagnose.py train --config configs/variable_length.yaml --device cpu --ema-device cpu --updates 6 --skip-generation --output <new_output>
+python diagnose.py train --config <default_artificial.yaml> --device cpu --ema-device cpu --updates 1 --skip-generation --output <new_output>
 ```
 
-真实完成 6 个更新、6 个 micro-batch、6 个 draw、6 个 sample backward 和 6 次 EMA 更新。既有 measurement 记录的实际 draw 顺序为 `sample_005 (N=2), sample_004 (N=1), sample_002 (N=2), sample_004 (N=1), sample_002 (N=2), sample_002 (N=2)`，直接证明原 N+1 后端在不同参考 N 上执行真实前后向与更新；这不是推测的抽样顺序，也不是独立假模型。该前缀保留 360-update 原 LR 预算，不是另一个 6-update 训练配置。不以短前缀测量作 GPU 性能结论。
+- 保留原 8192 采样槽、正式网络 33,642,375 个 FP32 参数元素（134,569,500 参数字节）、BF16 特征 autocast 与原 FP32 几何/损失、batch=1 / accum=4、4 个 loader worker、prefetch=2、persistent workers、全部 encoder/structure/decoder checkpoint、AdamW lr=0.0002、cosine 5% warmup/0.1 最小比例、EMA decay=0.999。CPU 下 pin_memory 不生效，无假定 GPU 传输。所选 stage_1 原 3000-update LR 预算不变；实际首步 LR 1.33333333333e-06。
+- 真实完成 1 次 optimizer update、4 次 micro-batch、4 次 draw、4 次 sample backward、1 次 Weight EMA 更新（`ema_updated=true`）；`performance.json` status=completed，environment.rgformer=4.1.428。诊断不保存训练权重，不跑生成/评价，故不宣称模型学会。
+- 实际训练抽样如下（包括重复 draw，未人工改样本顺序）。每次样本拥有完整 N+1 展开，四次参考 N 总和为 7；不是实际工业 N。
 
-### 最终交付配置的 360-update 真实变长学习
+| draw | index / sample ID | 采样槽 | 有效点 | 参考 N |
+|---:|---|---:|---:|---:|
+| 1 | 3 / `sample_004` | 8192 | 100 | 1 |
+| 2 | 4 / `sample_005` | 8192 | 3 | 2 |
+| 3 | 4 / `sample_005` | 8192 | 3 | 2 |
+| 4 | 4 / `sample_005` | 8192 | 3 | 2 |
 
-命令：
-
-```text
-python diagnose.py learn --config configs/variable_length.yaml --device cpu --ema-device cpu --output <new_output>
-```
-
-真实退出 0，环境版本 4.1.427，360 update、360 micro-batch、360 draw、360 sample backward、360 次 EMA 更新。使用包内原人工三对象独立索引；配置内原 EOS threshold=0.5、10 秒每对象 guard 与正式训练后端保持不变。
-
-| update | loss | Plate | EOS | matched thickness MAE | grad_norm | base LR |
+| 实际 update | loss | Plate | EOS | matched 厚度 MAE | grad_norm（裁剪前） | base LR |
 |---:|---:|---:|---:|---:|---:|---:|
-| 1 | 0.473243177 | 0.360532641 | 1.12710547 | 0.00750200031 | 0.51392138 | 5.55555556e-05 |
-| 120 | 0.0802460164 | 0.0603870265 | 0.198589921 | 0.000198939815 | 2.53454542 | 0.000816505864 |
-| 240 | 0.0704945624 | 0.0321969427 | 0.382976204 | 0.00378664164 | 5.05819893 | 0.000346809989 |
-| 360 | 0.0371856466 | 0.015489378 | 0.216962695 | 0.00172689138 | 0.591750622 | 0.0001 |
+| 1 | 0.4247571155 | 0.3120550588 | 1.1270206273 | 0.0031257874 | 0.3653554916 | 1.33333333333e-06 |
 
-| update 区间 | mean Plate | mean EOS | mean matched thickness MAE | grad_norm 范围 |
-|---|---:|---:|---:|---|
-| 1–120 | 0.350391119 | 0.61536255 | 0.00600875409 | 0.242566034–5.09724283 |
-| 121–240 | 0.170163848 | 0.275585504 | 0.00444504217 | 0.811762452–5.91873693 |
-| 241–360 | 0.0308763389 | 0.142383147 | 0.00145737907 | 0.591750622–6.64574862 |
+### 最终完整窗口的实际资源
 
-| update | 样本 | 终止 / 几何状态 | 预测板数/参考 N | C/Q/F | normalized distance |
-|---:|---|---|---|---|---:|
-| 0 | sample_004 | timeout / generation_failed | 1647（失败前缀）/1 | 0/0/0 | null |
-| 0 | sample_002 | timeout / generation_failed | 1447（失败前缀）/2 | 0/0/0 | null |
-| 0 | sample_005 | timeout / generation_failed | 1053（失败前缀）/2 | 0/0/0 | null |
-| 120 | sample_004 | eos / scored | 1/1 | 0.875/1/0.93333 | 0.005568675 |
-| 120 | sample_002 | eos / scored | 1/2 | 0.038462/0/0 | 0.1565426 |
-| 120 | sample_005 | eos / scored | 1/2 | 0.61538/0.625/0.62016 | 0.12959315 |
-| 240 | sample_004 | eos / scored | 1/1 | 1/1/1 | 0.0046242725 |
-| 240 | sample_002 | eos / scored | 2/2 | 0.76923/0.5142/0.61638 | 0.021181705 |
-| 240 | sample_005 | eos / scored | 1/2 | 0.41346/0.84375/0.55497 | 0.12568497 |
-| 360 | sample_004 | eos / scored | 1/1 | 1/1/1 | 0.00036183774 |
-| 360 | sample_002 | eos / scored | 2/2 | 1/1/1 | 0.0017827444 |
-| 360 | sample_005 | eos / scored | 2/2 | 0.92308/1/0.96 | 0.0018927746 |
+实际完整 update wall=35.111115 秒；setup=1.247374 秒、loader 启动=0.034643 秒、loader 关闭=0.015777 秒分别测量，不计入该 update 的 wall。外部 GNU time 整个命令（含 Python/依赖初始化）elapsed=43.04 秒，报告 maximum RSS=1247176 KiB（约 1217.9 MiB）；它不是跨 worker 的合计/峰值进程树内存，更不是 GPU 显存。实际 CPU 区间 `cuda_memory=null`、`device_stream_seconds=null`，未发生 CUDA 调用。以下 host scope 有父子重叠，不能相加作为整体时间。
 
-第 120 次观察全部正常非空 EOS，但两个双板对象仍少板；第 240 次有一个双板对象获得正确板数；第 360 次三个对象均正常非空 EOS、独立几何评分完成、预测板数等于参考 N（1/2/2），固定集 mean C=0.97435897、Q=1.00000000、F=0.98666667，mean normalized distance=0.00134578558。三段真实更新的 mean Plate、EOS 与 matched 厚度 MAE 总体下降；终末对象 sample_005 的 C 仍低于 1，不能宣称几何完全一致。这里的 matched thickness MAE 是训练自身预测 N+1 的 Hungarian 对应监督指标，不是自主推理厚度准确性的独立验证。
+| 实际阶段 | 调用数 | host_seconds |
+|---|---:|---:|
+| `train.data_wait` · 实际供数等待 | 4 | 0.023059 |
+| `train.transfer` · 样本传输 | 4 | 0.000278 |
+| `train.encode` · 完整编码 | 4 | 10.585887 |
+| `train.decode` · 完整 N+1 展开 | 4 | 0.662590 |
+| `train.match` · 全部匹配（父 scope） | 4 | 0.004903 |
+| `match.cost_matrix` · 代价矩阵构造/CPU 传输（子 scope） | 4 | 0.002047 |
+| `match.hungarian` · Hungarian（子 scope） | 4 | 0.000695 |
+| `match.matched_recompute` · 匹配重算（子 scope） | 4 | 0.002041 |
+| `train.loss_reduce` · 监督损失归约 | 4 | 0.000751 |
+| `train.backward` · 普通反向 | 4 | 22.682058 |
+| `train.adamw` · 样本平均、裁剪、AdamW | 1 | 0.665205 |
+| `train.weight_ema` · Weight EMA | 1 | 0.378688 |
 
-与 120-update 的新初始化短 run 对照，本轮独立预算增加并保持 cosine/warmup 比例，实际几何与板数均改善；因此保留 360-update 诊断配置作为可复现的人工变长入口。不修改正式默认配置或模型，不将人工样本拟合解释为工业泛化或真实数据库可收敛。
+数据等待是消费者等待时间，不是完整数据解析/采样耗时；CPU 区间的 cost_matrix 也不能代表 GPU D2H 代价。匹配的 N=1/2 过小，不能推断工业长 N 矩阵效率。未额外启用 SDPA profiler，未把算子类型或 GPU kernel 时长推测为实测。最终真实 CLI 新摘要已显示上述资源和 CPU n/a，退出 0。初测与最终完整 update 的实际 draw、样本 N、窗口 loss、grad_norm 与 LR 相同；不是 GPU 加速证据，也不外推训练收敛。
 
-### 环境限制与下一轮
+### 目标环境仍需完成的资源观察
 
-- 缺目标 Windows/CUDA、TensorBoard、plyfile 与用户真实工业配对。本轮无实际正式训练日志/权重、第三方 PLY 读回、真实自主厚度或工业可视化证据；README 提供原正式 train/evaluate/infer 的完整操作路径，活动待验统一登记于 `DEFERRED_VALIDATION.md`。
-- 当前未发现必须修改正式训练、生成和评价数学的普通功能缺陷。人工三对象代码路径已实际运行；真实复杂对象学习仍需依据实际数据，不提前作结论。
-- 下一轮 R78 / EC-428 / v4.1.428：正式默认容量资源与热路径收尾，只处理实测确认的缺陷，不提前施工 R79–R80。
-- 本轮运行临时目录与权重不进入源码包。历史 R76 及以前证据保留在 Git 中，当前文档仅记录本轮必要实测结果。
+在真实目标 GPU 与代表性数据库中，先配置正式 `config.yaml` 的 `data.database`，保留正式 AMP/模型/8192 点/batch/accum/checkpoint 等，再按 README 以新输出目录运行：
+
+```powershell
+& $py diagnose.py train --config "config.yaml" --device cuda:0 --ema-device cuda:0 --updates 1 --skip-generation --output "runs/diag_default_001"
+& $py diagnose.py train --config "config.yaml" --device cuda:0 --ema-device cuda:0 --updates 1 --timeout-seconds 120 --output "runs/diag_default_generation_001"
+```
+
+第一项记录完整 update 的真实 allocator 分配/保留基线和峰值、CPU host 与 GPU stream 资源；第二项独立观察有运行保护的 raw 生成，不能以参考 N 终止。固定评价时间在 R79 正式短训练观察；真实长 TXT/JSON、worker RSS/缓存命中在目标实机观察。若代表性工业 N 出现 OOM 或实测热路径缺陷，依据实际原因修复，不降正式模型/精度、不截断历史。所有未完成项集中于 `DEFERRED_VALIDATION.md`，无需用户本轮重跑。R77 人工变长学习证据保留在输入 Git 提交；本轮不重新训练该小库。
+
+下一轮：**R79 / EC-429 / v4.1.429**（短正式训练与部署可用性）。最后 R80 / EC-430 收口，不扩展计划。本轮运行临时目录、日志和未发布的训练状态不进入完整源码包，实际结果摘录保存在本报告。
