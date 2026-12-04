@@ -5086,6 +5086,33 @@ class TestVolumeMetrics(unittest.TestCase):
             self.assertNotIn("volume_iou", evaluate_geometry(p, r, rules(volume_iou=False)))
 
 
+    def test_material_tile_certificate_rejects_nonfinite_center_tail(self):
+        from rgformer import metrics
+        points = np.array([
+            [-.1, -.1, -.1], [.1, .1, .1],
+            [-.05, .05, 0.], [.05, -.05, 0.],
+        ], dtype=np.float64)
+        center = np.zeros((16, 3), dtype=np.float64)
+        relative = np.repeat(np.eye(3)[None], 16, axis=0)
+        half = np.ones((16, 3), dtype=np.float64)
+        relative_tail = np.zeros_like(relative)
+
+        valid_tail = np.zeros_like(center)
+        keep, covered, certain = metrics._material_tile_candidates(
+            points, center, relative, half, valid_tail, relative_tail)
+        self.assertTrue(keep.all())
+        self.assertTrue(covered)
+        self.assertTrue(certain)
+
+        invalid_tail = valid_tail.copy()
+        invalid_tail[7, 1] = np.nan
+        keep, covered, certain = metrics._material_tile_candidates(
+            points, center, relative, half, invalid_tail, relative_tail)
+        self.assertTrue(keep.all())
+        self.assertFalse(covered)
+        self.assertFalse(certain)
+
+
 class TestIndependentGeometryCLI(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

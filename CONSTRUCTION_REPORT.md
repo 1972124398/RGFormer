@@ -1,4 +1,19 @@
-# RGFormer 施工证据 · v4.1.340 / EC-340
+# RGFormer 施工证据 · v4.1.341 / EC-341
+
+## EC-341：材料 IoU 区间证书拒绝非有限中心补偿尾项
+
+当前基线：v4.1.341 / EC-341；输入 v4.1.340 / `b28d56aae397a5657a47cff2c1128c769ac9828d`；下一次有效生产修复为 EC-342。
+
+**生产修复：** `rgformer/metrics.py::_material_tile_candidates` 在构造 outward interval 后，原本仅以 `center_tail < 0` 和 `center_tail > 0` 分别决定是否向下/向上扩张。若中心补偿尾项某坐标为 NaN，两项比较都会为 False；该尾项因此没有扩张上下界，也没有使 `certain` 失效。若其余高位区间恰好严格位于目标盒内部，`covered` 可能错误认证整组点均已命中，跳过原窄相位。EC-341 将每行 `center_tail` 的有限性显式纳入 `certain`，非有限尾项只能保留为不确定候选，不能用于分离或完整覆盖短路。有限尾项原有 outward 扩张、严格接触处理、窄相位与积分顺序均不变。
+
+新增专项 `tests.geometry_metrics.TestVolumeMetrics.test_material_tile_certificate_rejects_nonfinite_center_tail` 对照有效零尾项的严格内部完整覆盖证书，并将其中一个目标轴的中心尾项替换为 NaN；修复后必须保留全部候选、`covered=False`、`all_certain=False`。此项是证书安全性回归，不代表已从用户真实数据中观测到 NaN；其生产意义是确保任何非有限补偿残差都不会被布尔符号比较静默忽略。
+
+**实测与验证状态：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5，CUDA 不可用。新增专项 1 项通过（0.001s）；`python -m unittest -q tests.geometry_metrics tests.fixed_evaluation` 共 134 项，133 通过、1 项目标 CUDA BF16 条件跳过、0 失败、0 错误（实际耗时见 `FINAL_PACKAGE_CHECK.txt`）。目标 Windows/Python 3.11/CUDA、真实长板件与极端有限输入下的尾项分布、材料 IoU 耗时/RSS、完整 `test_core` 与 P5 仍待统一验证。
+
+**边界：** 仅补足区间证书对 `center_tail` 非有限值的认证门槛；不改变非有限输入的正式评分策略，不将不确定值转成有限值，不改动精确窄相位、容差、采样、PCG64 顺序或模型。非有限行继续进入原精确路径，后续是否报告数值错误仍由既有窄相位/评分契约决定。
+
+---
+
 
 ## EC-340：材料 IoU 已认证后缀的有界自适应分段精确成员查询
 

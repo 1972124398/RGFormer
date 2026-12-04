@@ -1806,6 +1806,11 @@ def _material_tile_candidates(points, center_local, relative, half,
         lower = np.nextafter(lower + center_local, -np.inf)
         upper = np.nextafter(upper + center_local, np.inf)
         if center_tail is not None:
+            # A NaN residual word compares false against both signs. Without
+            # this explicit check it could be silently omitted from the
+            # outward interval and let a false separation/coverage certificate
+            # bypass the exact narrow phase.
+            certain &= np.isfinite(center_tail).all(axis=1)
             lower = np.where(center_tail < 0.,
                              np.nextafter(lower + center_tail, -np.inf), lower)
             upper = np.where(center_tail > 0.,

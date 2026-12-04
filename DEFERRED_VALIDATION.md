@@ -1,6 +1,6 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.340 / EC-340。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.341 / EC-341。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
@@ -3335,6 +3335,12 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu（CUDA 不可用），Geometry EMA �
 - `tests.geometry_metrics.TestVolumeMetrics.test_material_suffix_rescreen_preserves_spatial_tree_and_integral`
 - `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`
 - `python -m unittest -v test_core`（统一待验）
+
+## EC-341 · 材料 IoU 区间证书对非有限中心补偿尾项的拒绝认证
+
+- 目标 Windows/Python 3.11/NumPy 与 CUDA 目标环境复验 `center_tail` 有限/NaN/±Inf 的实际生成边界；检查所有非有限尾项均不能触发区间分离或完整覆盖短路，且仍进入原精确窄相位。
+- 对照真实 `_local_transform` 产生的中心高低字、混合旋转、极端有限中心、溢出/取消路径，核对材料成员关系、首覆盖顺序、PCG64 样本及正式/独立评价结果；记录非有限尾项是否可由合法有限输入触发。
+- 入口：`tests.geometry_metrics.TestVolumeMetrics.test_material_tile_certificate_rejects_nonfinite_center_tail`；相关回归 `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`；统一待验 `python -m unittest -v test_core`。
 
 ## EC-340 · 材料 IoU 已认证后缀的有界自适应分段精确成员查询
 

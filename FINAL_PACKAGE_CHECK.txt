@@ -1,3 +1,18 @@
+RGFormer v4.1.341 / EC-341 施工交付核验
+
+输入 Git HEAD：`b28d56aae397a5657a47cff2c1128c769ac9828d`
+输出版本：v4.1.341 / EC-341；下一次有效生产修复 EC-342。
+
+生产修复：材料 IoU `_material_tile_candidates` 将每个目标的 `center_tail` 有限性纳入 `certain`。避免 NaN 中心补偿尾项因 `<0`/`>0` 均为 False 而被区间证书忽略，进而错误认证完整覆盖或分离。非有限尾项保留候选并走原精确路径；有限值的区间外扩、窄相位、采样和积分规则不变。
+
+新增回归：`tests.geometry_metrics.TestVolumeMetrics.test_material_tile_certificate_rejects_nonfinite_center_tail`，通过。该测试验证有限零尾项仍可产生严格内部完整覆盖证书，而单个 NaN 尾项使 `keep` 全保留、`covered=False`、`all_certain=False`。
+
+环境：Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5；CUDA 不可用。
+实际相关回归：`python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`
+结果：134 项，133 通过、1 项目标 CUDA BF16 条件跳过、0 失败、0 错误；17.657s；退出码 0。
+Python 启动期间宿主 spreadsheet runtime warmup 打印 RemoteError（Element ordering requires an owning element collection）；不属于 RGFormer 测试，unittest 仍以退出码 0 正常结束。
+本轮未重跑完整 `test_core`；目标 Windows/Python 3.11/CUDA、真实数据、极端有限输入尾项生成边界、长模型/数据库资源与 P5 仍按 DEFERRED_VALIDATION.md 统一待验。未宣称真实数据已触发该输入，也未将 CPU 测试替代目标设备验收。
+
 RGFormer v4.1.340 / EC-340 施工交付证据
 输入 Git：17bfc14057c34bd652d3b1295917688945a3a417
 输入 ZIP SHA256：f89289a739f3ed0512dd4c7805610c8b4f684c3db7a5ef9dc8ab2950df6de13c
