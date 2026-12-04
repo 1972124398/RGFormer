@@ -2269,6 +2269,9 @@ class TestConvolutions(unittest.TestCase):
                                                rtol=2e-6, atol=1e-7)
                     torch.testing.assert_close(eta[..., 3], (distance/radius).float(),
                                                rtol=2e-6, atol=1e-7)
+                    torch.testing.assert_close(
+                        eta[..., 4], torch.full_like(d2, math.log(radius + EPS)),
+                        rtol=2e-6, atol=1e-7)
                     torch.testing.assert_close(d2, expected_d2.float(),
                                                rtol=2e-6, atol=1e-7)
                     self.assertTrue((eta[..., 3][distance == 0] == 0).all())
@@ -4225,6 +4228,50 @@ class TestConvolutions(unittest.TestCase):
                     self.assertTrue(torch.isfinite(u.grad).all())
                     self.assertTrue(all(p.grad is None or torch.isfinite(p.grad).all()
                                         for p in module.parameters()))
+
+    def test_cgc_fixed_radii_grouped_chunk_and_live_reference(self):
+        from rgformer.neighborhood import (_LayerContinuousGeometry,
+                                           _prepare_continuous_checkpoint_geometry)
+        torch.manual_seed(395)
+        scales = (.3, 1.1, .3)
+        model = ContinuousGeometryConvolution(4, 5, scales, gc_config(), [6]).eval()
+        reference = deepcopy(model).double()
+        x0 = torch.randn(2, 2, 5, 4) * .3
+        u0 = torch.randn(2, 5, 3) * .4
+        u0[:, 1] = u0[:, 0]
+        upstream = torch.randn(2, 2, 5, 5)
+        xref = x0.double().requires_grad_()
+        uref = u0.double().requires_grad_()
+        target = torch.stack([direct_cgc(reference, xref[:, g], uref)
+                              for g in range(x0.shape[1])], dim=1)
+        expected_grads = torch.autograd.grad(
+            (target * upstream.double()).sum(),
+            (xref, uref, *reference.parameters()))
+        self.assertGreater(expected_grads[1].abs().sum().item(), 0.)
+        for chunk, mode in ((1, "stream"), (2, "layer"), (3, "prepared"),
+                            (5, "stream")):
+            with self.subTest(chunk=chunk, mode=mode):
+                x = x0.clone().requires_grad_()
+                u = u0.clone().requires_grad_()
+                if mode == "layer":
+                    geometry = _LayerContinuousGeometry(u, scales, chunk, reuse=True)
+                elif mode == "prepared":
+                    geometry = _prepare_continuous_checkpoint_geometry(u, scales, chunk)
+                else:
+                    geometry = ContinuousGeometry(u)
+                out = model(x, geometry, message_chunk=chunk)
+                torch.testing.assert_close(out, target.float(), rtol=3e-5, atol=2e-6)
+                grads = torch.autograd.grad((out * upstream).sum(),
+                                            (x, u, *model.parameters()))
+                for actual, expected in zip(grads, expected_grads):
+                    self.assertTrue(torch.isfinite(actual).all())
+                    torch.testing.assert_close(actual, expected.float(),
+                                               rtol=8e-5, atol=5e-6)
+                # A new graph uses updated U, not a previous layer bank.
+                moved = u.detach().clone()
+                moved[:, 3, 0] += .4
+                updated = model(x.detach(), ContinuousGeometry(moved), message_chunk=chunk)
+                self.assertGreater((updated - out.detach()).abs().max().item(), 1e-5)
 
     def test_cgc_forward_backward_and_references(self):
         torch.manual_seed(11)

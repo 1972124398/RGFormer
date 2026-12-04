@@ -22,6 +22,7 @@ from .convolution import ContinuousGeometryConvolution
 from .geometry_ema import GeometryEMA
 from .memory import MemoryBank
 from .neighborhood import (_LayerContinuousGeometry,
+                           _continuous_geometry_reusable,
                            _prepare_continuous_checkpoint_geometry)
 
 
@@ -160,14 +161,11 @@ class StructureLayer(nn.Module):
         # eligible layers, separate geometry construction and residuals
         # so the local and self CGC graphs need not be reconstructed at
         # once. Never pass a mutable lazy cache between checkpoint frames.
-        candidate = _LayerContinuousGeometry(
-            u, self._continuous_scales, message_chunk,
-            reuse=self._reuse_continuous_geometry)
         def cp(fn, *inputs):
             return checkpoint(fn, *inputs, use_reentrant=False, preserve_rng_state=True)
-        if not candidate._reuse:
+        if not _continuous_geometry_reusable(
+                u, self._continuous_scales, reuse=self._reuse_continuous_geometry):
             return cp(self._whole_layer, *args)
-        del candidate
         geometry = cp(_prepare_continuous_checkpoint_geometry, u,
                       self._continuous_scales, message_chunk)
         if self.local_active:

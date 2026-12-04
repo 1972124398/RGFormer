@@ -1521,7 +1521,7 @@ class TestStructureMemory(unittest.TestCase):
                                 return original_raw(geometry, start, end)
                             def descriptor(delta, distance, scale):
                                 value = original_descriptor(delta, distance, scale)
-                                desc_calls.append((scale, value.requires_grad))
+                                desc_calls.append((scale, all(v.requires_grad for v in value)))
                                 return value
                             features = obs.features.detach().clone().requires_grad_()
                             xyz = obs.xyz.detach().clone().requires_grad_()
@@ -1550,8 +1550,14 @@ class TestStructureMemory(unittest.TestCase):
                                 self.assertFalse(torch.equal(geometries[0].references,
                                                              geometries[1].references))
                                 for g in geometries:
-                                    self.assertEqual(g._scale_geometry, {})
-                                    self.assertFalse(g._reuse)
+                                    if isinstance(g, neighborhood._LayerContinuousGeometry):
+                                        self.assertEqual(g._scale_geometry, {})
+                                        self.assertFalse(g._reuse)
+                                    else:
+                                        # Split checkpoints build the immutable output
+                                        # directly, without a second lazy cache.
+                                        self.assertTrue(cp and reuse)
+                                        self.assertIs(type(g), ContinuousGeometry)
                                 rng_forward = torch.get_rng_state().clone()
                                 cuda_forward = (torch.cuda.get_rng_state().clone()
                                                 if device == "cuda" else None)

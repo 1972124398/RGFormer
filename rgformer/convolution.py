@@ -704,10 +704,14 @@ class ContinuousGeometryConvolution(nn.Module):
         v = self.source(x)
         projected = tuple(scale.weight.project_points(v) for scale in self.scales)
         outputs = []
-        for start in range(0, geometry.token_count, message_chunk):
-            end = min(start + message_chunk, geometry.token_count)
+        token_count = geometry.token_count
+        # The same key bank serves every query block and every scale.
+        # Geometry arrives as one live [B,Q,M,5] descriptor per scale,
+        # independent of the feature group count.
+        neighbor = v[:, :, None, :, :]
+        for start in range(0, token_count, message_chunk):
+            end = min(start + message_chunk, token_count)
             center = v[:, :, start:end]
-            neighbor = v[:, :, None, :, :]
             messages = []
             scale_geometry = geometry.iter_scale_geometry(start, end, self.kernel_scales)
             for (eta, squared_distance), scale, (left, right) in zip(

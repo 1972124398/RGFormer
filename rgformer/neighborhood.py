@@ -20,7 +20,7 @@ import torch
 
 from ._precision import fp32
 from .components import gather_tokens
-from .geometry import EPS, spatial_norm, _spatial_squared_norm
+from .geometry import EPS, spatial_norm
 
 _DISTANCE_MODES = {
     "direct": "donot_use_mm_for_euclid_dist",
@@ -430,7 +430,11 @@ def observation_descriptor(delta, distance, mask, rms):
 
 
 class ContinuousGeometry:
-    """Current layer's continuous references; all keys, no KNN or detach."""
+    """Current layer's continuous references; all keys, no KNN or detach.
+
+    Standalone geometry has no cache of live coordinate tensors. A layer
+    can supply its fixed radii once and reuse their FP32 scalar terms.
+    """
     def __init__(self, references):
         if references.ndim != 3 or references.shape[-1] != 3 or references.shape[1] == 0:
             raise ValueError("continuous references must be [B,M,3], M >= 1")
@@ -442,89 +446,114 @@ class ContinuousGeometry:
 
     def raw_edges(self, start, end):
         with fp32(self.references):
+            # Key minus query, including self and coincident pairs. Native
+            # vector_norm supplies the ordinary zero derivative at zero.
             delta = self.references[:, None, :, :] - self.references[:, start:end, None, :]
-            return delta, spatial_norm(delta)
+            return delta, torch.linalg.vector_norm(delta, dim=-1)
 
-    def iter_scale_geometry(self, start, end, scales):
-        """One raw-edge pass; yield FP32 descriptor and squared distance per scale."""
-        delta, distance = self.raw_edges(start, end)
-        for scale in scales:
-            eta = self.descriptor(delta, distance, scale)
-            # Compute the squared normalized displacement directly;
-            # do not square the rounded scalar distance or detach U.
-            yield eta, _spatial_squared_norm(eta[..., :3])
+    def _scale_terms(self, scales):
+        # One small fixed bank, independent of U and learned features.
+        # Keep the configured scale order, even for repeated radii.
+        with fp32(self.references):
+            radii = self.references.new_tensor(scales, dtype=torch.float32)
+            logs = (radii + EPS).log()
+        return tuple(zip(radii.unbind(), logs.unbind()))
 
     @staticmethod
     def descriptor(delta, distance, scale):
+        """FP32 eta and its squared normalized distance for one radius."""
+        radius, log_radius = scale
         with fp32(delta):
-            r = delta.new_tensor(scale)
-            eta = torch.cat((delta / r, distance[..., None] / r,
-                             (r + EPS).log().expand(*distance.shape, 1)), dim=-1)
-            return eta
+            relative = delta / radius
+            eta = torch.cat((relative, (distance / radius)[..., None],
+                             log_radius.expand(*distance.shape, 1)), dim=-1)
+            # Use the same normalized vector, not the rounded scalar norm
+            # squared. Both eta and radial retain their ordinary U gradient.
+            return eta, relative.square().sum(dim=-1)
 
-# Limit the visible FP32 geometry arrays retained by the layer-local
-# reuse path to 1 MiB. This does not bound the actual autograd/allocator
-# footprint and is not a limit on legal token counts or kernel scales.
+    def _iter_geometry(self, start, end, scale_terms):
+        delta, distance = self.raw_edges(start, end)
+        for scale in scale_terms:
+            # No autocast context is held across yield: the consuming
+            # feature MLPs must still run in their configured autocast dtype.
+            yield self.descriptor(delta, distance, scale)
+
+    def iter_scale_geometry(self, start, end, scales):
+        """Stream one raw-edge block and one FP32 descriptor per scale."""
+        yield from self._iter_geometry(start, end, self._scale_terms(scales))
+
+
+# Bound the visible FP32 eta + squared-distance arrays retained by one
+# layer to 1 MiB, not the total autograd/allocator footprint or legal M.
 _CONTINUOUS_GEOMETRY_CACHE_ELEMENTS = 262144
 
 
-class _LayerContinuousGeometry(ContinuousGeometry):
-    """Coordinate-only reuse for exactly one StructureLayer invocation.
+def _continuous_geometry_reusable(references, scales, *, reuse):
+    return (reuse and references.shape[0] * references.shape[1]**2
+            * len(scales) * 6 <= _CONTINUOUS_GEOMETRY_CACHE_ELEMENTS)
 
-    All consumers use the same live U, configured scales and query chunk
-    partition. No learned features, bias, weights, or detached geometry
-    are cached. A new layer call (including checkpoint replay) constructs
-    a new instance. Standalone ContinuousGeometry deliberately remains
-    stateless, since it can be reused by callers across separate graphs.
+
+def _continuous_chunk_index(start, end, token_count, message_chunk):
+    """Canonical layer partition; None denotes a streaming-only request."""
+    if (message_chunk > 0 and 0 <= start < token_count
+            and start % message_chunk == 0
+            and end == min(start + message_chunk, token_count)):
+        return start // message_chunk
+    return None
+
+
+class _LayerContinuousGeometry(ContinuousGeometry):
+    """Bounded, live coordinate reuse for exactly one StructureLayer call.
+
+    Stream large geometries, or keep each small configured block once
+    across local, pre/post CGC and independent/shared EMA groups. Never
+    cache learned messages, logits or weights. A new layer/replay owns a
+    new bank built from its own current U.
     """
     def __init__(self, references, scales, message_chunk, *, reuse):
         super().__init__(references)
         self._scales = tuple(scales)
         self._message_chunk = message_chunk
-        elements = references.shape[0] * self.token_count**2 * len(self._scales) * 6
-        self._reuse = reuse and elements <= _CONTINUOUS_GEOMETRY_CACHE_ELEMENTS
+        self._reuse = _continuous_geometry_reusable(
+            references, self._scales, reuse=reuse)
         self._scale_geometry = {}
-        # The layer owns this object only until its reference update.
-        # Record execution mode as well so an incidental different-mode
-        # call cannot consume tensors from an incompatible graph.
+        self._fixed_terms = self._scale_terms(self._scales)
         self._grad_enabled = torch.is_grad_enabled()
         self._inference_mode = torch.is_inference_mode_enabled()
 
     def iter_scale_geometry(self, start, end, scales):
         scales = tuple(scales)
-        # Only the layer's configured partition participates in reuse.
-        # A different scale list, mode, or partition follows the ordinary
-        # streaming path without adding arbitrary cache entries.
-        if (not self._reuse or scales != self._scales
-                or self._message_chunk < 1
-                or start < 0 or start % self._message_chunk != 0
-                or start >= self.token_count
-                or end != min(start + self._message_chunk, self.token_count)
+        # Only one fixed configuration and execution mode can consume
+        # this layer's scalars and graph. Other requests remain stateless.
+        if (scales != self._scales
                 or torch.is_grad_enabled() != self._grad_enabled
                 or torch.is_inference_mode_enabled() != self._inference_mode):
             yield from super().iter_scale_geometry(start, end, scales)
             return
+
+        index = _continuous_chunk_index(
+            start, end, self.token_count, self._message_chunk)
+        if not self._reuse or index is None:
+            yield from self._iter_geometry(start, end, self._fixed_terms)
+            return
+
         key = (start, end)
-        geometry = self._scale_geometry.get(key)
-        if geometry is None:
-            # Publish only a complete tuple; retain the live FP32
-            # reference graph and native distance gradients.
-            geometry = tuple(super().iter_scale_geometry(start, end, scales))
-            self._scale_geometry[key] = geometry
-        yield from geometry
+        block = self._scale_geometry.get(key)
+        if block is None:
+            block = tuple(self._iter_geometry(start, end, self._fixed_terms))
+            self._scale_geometry[key] = block
+        yield from block
 
     def release_scale_geometry(self):
         self._scale_geometry.clear()
         self._reuse = False
 
-class _PreparedContinuousGeometry(NamedTuple):
-    """Immutable live geometry inputs for separate residual checkpoints.
 
-    The tuple is owned by a single StructureLayer forward graph. Unlike
-    the lazy layer cache, no checkpoint consumer can publish or clear its
-    entries during replay. The original differentiable reference graph is
-    shared by all consumers; no detached geometry or learned feature
-    becomes part of this object.
+class _PreparedContinuousGeometry(NamedTuple):
+    """Immutable live block inputs for separate residual checkpoints.
+
+    Owned by one layer graph. Replay can read but never populate or clear
+    this bank; no learned feature or detached U is stored here.
     """
     references: torch.Tensor
     scales: tuple
@@ -536,29 +565,29 @@ class _PreparedContinuousGeometry(NamedTuple):
         return self.references.shape[1]
 
     def iter_scale_geometry(self, start, end, scales):
-        if (tuple(scales) == self.scales and start >= 0
-                and start < self.token_count
-                and start % self.message_chunk == 0
-                and end == min(start + self.message_chunk, self.token_count)):
-            yield from self.chunks[start // self.message_chunk]
+        scales = tuple(scales)
+        index = _continuous_chunk_index(
+            start, end, self.token_count, self.message_chunk)
+        if scales == self.scales and index is not None:
+            yield from self.chunks[index]
         else:
-            # Keep an unexpected partition/scale on the original live
-            # streaming path. Never mutate the checkpoint's input bank.
             yield from ContinuousGeometry(self.references).iter_scale_geometry(
                 start, end, scales)
 
 
 def _prepare_continuous_checkpoint_geometry(references, scales, message_chunk):
-    """Produce the bounded, differentiable bank once per layer.
+    """Build the budget-eligible immutable bank directly, once per layer.
 
-    Called inside its own non-reentrant checkpoint. Backward may replay
-    this construction, but not any of the learned CGC/attention branches.
-    Only the caller's budget-eligible layer invokes this function.
+    The geometry construction has its own non-reentrant checkpoint.
+    No second lazy descriptor cache is populated while building the
+    immutable output. Residuals consume that output as an explicit input.
     """
-    geometry = _LayerContinuousGeometry(references, scales, message_chunk, reuse=True)
-    chunks = tuple(tuple(geometry.iter_scale_geometry(
-        start, min(start + message_chunk, geometry.token_count), scales))
+    scales = tuple(scales)
+    geometry = ContinuousGeometry(references)
+    terms = geometry._scale_terms(scales)
+    chunks = tuple(
+        tuple(geometry._iter_geometry(
+            start, min(start + message_chunk, geometry.token_count), terms))
         for start in range(0, geometry.token_count, message_chunk))
-    geometry.release_scale_geometry()
-    return _PreparedContinuousGeometry(geometry.references, tuple(scales),
+    return _PreparedContinuousGeometry(geometry.references, scales,
                                        message_chunk, chunks)

@@ -2,6 +2,23 @@
 
 本文件只保留当前基线及最近有效 EC 的摘要。EC-347 及此前的完整施工报告、历史检查输出和旧版记录均由 Git 历史追溯，不再持续累积到活动文档。
 
+## R45 / EC-395 · CGC 连续几何构造
+
+**生产变化：**
+
+- `rgformer/neighborhood.py:ContinuousGeometry` 直接采用 FP32 `U_key-U_query` 和 `torch.linalg.vector_norm`，同一 query block 的 raw delta/d 只构造一次；每尺度用同一个 `relative=delta/r` 构造 5 维 eta 与 `relative.square().sum(-1)`，不再通过 eta 切片回算平方距离。零/重合距离使用原生零范数梯度，不添加距离 epsilon 或裁剪；EPS 仅用于规范 log 半径。极端距离位级补偿已在 R11 前序迁移退出，本轮不恢复它。`descriptor` 是内部几何辅助，现直接返回 `(eta, squared_distance)`。
+- `_LayerContinuousGeometry` 一次构造同层 FP32 固定半径/对数标量 bank，复用到每个 query block，包括超过预算的流式路径；配置重复半径保持原顺序，不合并独立尺度 MLP。原 262144 FP32 元素（约 1 MiB 可见 eta/d² 数组）预算不变；这不是总激活显存上限。仍只缓存本层 live 坐标描述，不缓存学习结果；不同尺度/执行模式/非标准分块采用正确的流式回退。层结束释放缓存，下一层由更新后的 U 重新构造。
+- `_PreparedContinuousGeometry` 及 `_LayerContinuousGeometry` 共用 canonical chunk 判断，`StructureLayer` checkpoint 分流与普通层共用预算规则，不再实例化仅用于判断预算的临时几何对象。小容量分段非重入 checkpoint 直接构建不可变 chunk tuple，避免先填 lazy cache 再清除，local/self 残差仍显式接收 live bank；大容量仍整层 streaming checkpoint，保持 RNG 和普通 U/参数反向。
+- `ContinuousGeometryConvolution` 保留全 key、每尺度独立 kernel/position/bias MLP、共享一次源投影和每尺度点 bank，所有 query chunk 复用同一 key feature view，几何不按 G 复制。原 CGC Softmax、学习偏置及消息/尺度融合的旧补偿仍由 R46 统一处理；正式 DESIGN/DATA_SPEC、state_dict 键/形状、配置、CLI、训练目标与层序均未修改。
+
+**实际功能证据：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0。12 项直接相关 CPU 功能方法全部通过（8.953 s，0 失败、0 跳过）。包括 BF16 下原生 FP32 5 维 eta 和平方距离独立公式，重合点普通 U 梯度，重复尺度及两组两样本 CGC 与独立 FP64 全对公式的输出/输入/原参数梯度，1/2/3/5 query chunk，参考更新，真实多层 Structure 与共享/独立 EMA，分段/整层 checkpoint、冻结参数、空观测、缓存预算和 RNG。未执行完整历史套件及 CUDA 条件分支，未提前清理或执行 R46 的极端 CGC 权重方向专项。
+
+**实际训练：** `python diagnose.py train --config configs/smoke.yaml --device cpu --ema-device cpu --updates 1 --skip-generation --output <独立临时目录>`，退出码 0、`status=completed`、版本 4.1.395。原五样本 SQLite `rgformer_construction_fixture_v1`，独立抽样 seed `3147289516606765188`；依次 sample_004（64 有效点/1 板）、sample_005（3 有效点/2 板），2 draw、2 micro-batch、2 backward、5 个 N+1 decode step、1 真实 AdamW 与 1 Weight EMA update（`ema_updated=true`）。`loss=0.4004482925`、`loss_plate=0.2877392992`、`loss_eos=1.1270900369`、`grad_norm=0.2804075181`，与 EC-394 记录一致。实际 CPU update 区间 0.856 s，不据此推断性能变化。解释器外部 spreadsheet runtime warmup 警告未影响两个进程最终成功退出。
+
+**边界：** 当前 CUDA 不可用，`tensorboard` / `plyfile` 缺失。目标 Windows/CUDA BF16 下连续几何普通梯度、实际正式容量及几何复用/分块显存与吞吐尚未实测；生成跳过，不宣称工业学习、EOS 或模型收敛。R11 既有待验及真实工业数据、日志/PLY、部署保持开放。训练临时输出、权重及日志不打包。仅完成 R45；旧 CGC Softmax/消息归约与尺度门保留给 R46。
+
+**下一轮：** R46 / EC-396 / v4.1.396，CGC Softmax、消息聚合及尺度门。
+
 ## R44 / EC-394 · GC 多尺度、统计及输出融合
 
 **生产变化：**
