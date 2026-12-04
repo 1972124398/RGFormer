@@ -2,6 +2,22 @@
 
 本文件只保留当前基线及最近有效 EC 的摘要。EC-347 及此前的完整施工报告、历史检查输出和旧版记录均由 Git 历史追溯，不再持续累积到活动文档。
 
+## R25 / EC-375 · 参数组、冻结与 AdamW 构造
+
+**生产变化：**
+
+- `rgformer/optimization.py` 在首次 AdamW 构造与显式 reset 时直接创建固定顺序六组原生 param_groups，并检查覆盖全部模型 FP32 参数、无重复/遗漏；保留空组与冻结参数，不根据 requires_grad 过滤。普通阶段继承不再重新枚举并比较整网参数身份，只检查原生 AdamW 类型、同一固定 run model（轻量弱引用身份）及六组顺序和 betas；状态仍全部由原生 AdamW 管理，无外部矩状态、重建或复制。前提遵循 DESIGN §8.5：同一 run 不替换网络或其参数；不再支持在继承边界逐参数检测外部擅自改组。
+- `apply_stage_freeze` 不再重复构造/验证 optimizer 分组：按实际未冻结参数判定阶段非空，root `train()` 后仅冻结子模块切换 `eval()`，所有组参数设置 requires_grad 与 grad=None；冻结模块前向不加 no_grad，保留上游和自身历史路径。初始化/重置和继承均应用当前有效 stage 的 LR、模块 multiplier（含 0、未覆盖默认 1）、weight_decay；betas 改变必须 reset，reset 只重建优化器并丢弃矩状态，raw/EMA 与全局计数仍由原训练引擎继承。
+- 保留实际窗口至少一个 optimizer-owned trainable grad 非 None 的检查及原始失败语义；不要求每个参数都有非零梯度。没有提前修改 R26 梯度裁剪、R27 每步状态扫描、R28 Weight EMA 或 R29 调度器。模型数学、N+1 自身预测、参数键/形状、正式配置、DESIGN/DATA_SPEC、CLI、输出 schema 不变。
+
+**实际验证：** 7 项直接相关 CPU 功能测试全部通过（8.910 s，0 失败、0 跳过），含真实多阶段 FP32/BF16 训练、固定六组/空组/初始冻结、冻结上游梯度、未初始化状态的解冻、已有状态的两矩与 step 继承、reset 时冻结组仍在、参数重复/遗漏/非 FP32 拒绝、跨模型误继承拒绝、阶段 LR/weight decay 覆盖、普通 AdamW 对照及无梯度/非有限拒绝。真实多阶段 4 次 update（含冻结与 reset）及独立冻结→解冻 3 次 update 均实际运行；测试使用已有评价回调边界，不等于正式生成/评价完成。
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0。`python diagnose.py train --config configs/smoke.yaml --device cpu --ema-device cpu --updates 1 --skip-generation --output runs/diag_r25` 的等价命令（独立临时输出目录）实际完成 EC-375 CPU smoke：`status=completed`、版本 4.1.375、995171 参数、h0=0.02；sample_004（64 有效点、1 板）、sample_005（3 有效点、2 板）。2 次 encode、5 次 decode step、2 次 Hungarian/live 重算、2 次 backward、1 次 AdamW/Weight EMA update。总 loss `0.4004482925`、Plate `0.2877392992`、EOS `1.1270900369`、grad_norm `0.2804075181`、corner `0.2841401994`、加权厚度 `0.0035990886`、归一化厚度 MAE `0.0037496442`，与 EC-374 记录一致。update interval `1.515 s`（2 CPU threads，不作性能比较）。外部 spreadsheet runtime warmup 有无关警告，测试与诊断退出 0，临时输出不打包。
+
+**边界：** 当前无已发现的 R25 普通训练核心阻塞。目标 Windows/CUDA BF16、正式容量与真实数据训练时统一确认固定组参数更新、冻结/解冻、非默认 LR/weight_decay 和 reset/继承。CUDA 不可用，`plyfile` / `tensorboard` 缺失；生成跳过，完整历史套件未运行。真实学习、自主 EOS、资源、正式评价/部署/日志和 R11 既有待验继续开放。R26–R29 是后续代码施工，不是本轮待验或完成项。
+
+**下一轮：** R26 / EC-376 / v4.1.376，梯度累积与原生裁剪。按计划使用实际样本数归一化和原生 `clip_grad_norm_(..., error_if_nonfinite=True)`，移除特殊 FP64 裁剪回退；本轮不提前施工。
+
 ## R24 / EC-374 · 正式 N+1 损失闭环与旧辅助清理
 
 **生产变化：**
@@ -430,4 +446,4 @@ python diagnose.py train --config "configs/smoke.yaml" --device cpu --ema-device
 
 ## 当前施工判断
 
-EC-374 是当前代码基线（R24 代码与 CPU smoke 完成），EC-350 是本计划的历史功能基线。R11 剩余运行事项仍按累计待验处理。项目已有主要网络、训练、评价、生成和部署模块，但真实学习、目标 GPU、正式容量和真实数据训练尚未完成验收。后续按 v4.1 计划推进代码精简与训练实用化，不以继续扩张专项验证作为目标。
+EC-375 是当前代码基线（R25 代码与 CPU smoke 完成），EC-350 是本计划的历史功能基线。R11 剩余运行事项仍按累计待验处理。项目已有主要网络、训练、评价、生成和部署模块，但真实学习、目标 GPU、正式容量和真实数据训练尚未完成验收。后续按 v4.1 计划推进代码精简与训练实用化，不以继续扩张专项验证作为目标。

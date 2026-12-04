@@ -42,6 +42,12 @@ Native FP32 weighted message products and reductions completed ordinary CPU valu
 
 Native FP32 affine and complementary fusion, feature-dtype grouped residual gates, independent learned group parameters, both feature input gradients, mixed/empty masks, checkpoint and disabled paths passed the focused CPU tests. One real CPU AdamW/Weight EMA update completed with baseline-matching loss and gradient norm. Public gate affine/fusion exceptional cancellation and tail/higher-AD recovery are retired, not pending validation. Geometry EMA's private composite backward remains scheduled for R47–R48. During the existing target Windows/CUDA BF16 and production-capacity runs, confirm ordinary group-gate and FP32 fusion dtype transitions, two-branch gradients and real padding behavior; no new extreme-gradient validation is requested. The full historical suite and a fresh strict-load comparison were not run. CUDA is unavailable; `plyfile` and `tensorboard` are absent, so existing target deployment/logging tasks remain open. Real learning, autonomous EOS and formal capacity remain unverified.
 
+## R25 / EC-375 · 参数组、冻结与 AdamW 构造
+
+固定六组（含冻结与空组）、实际参数覆盖、冻结 eval/requires_grad/grad=None 和上游梯度、原生 AdamW 的矩状态与计数继承、解冻及 reset、实际 stage LR/weight_decay/betas 已有 7 项相关 CPU 功能测试证据（0 失败），其中包括真实多阶段 FP32/BF16 训练。实际 EC-375 CPU AdamW/Weight EMA update 完成，loss/grad_norm 与 EC-374 记录一致。继承不重新扫描整网参数身份，遵循固定 run model/参数约定；不存在另外一套优化器状态。
+
+在既定目标 Windows/CUDA BF16 与正式容量/真实训练中合并确认实际固定组、冻结/解冻及阶段 AdamW 继承/reset。CUDA 不可用、`plyfile` / `tensorboard` 缺失，生成跳过，完整历史套件未运行。真实学习、自主 EOS、正式容量、部署/日志及 R11 既有待验保持开放。不增加独立参数审计轮；R26–R29 是后续代码施工任务。
+
 ## R24 / EC-374 · 正式 N+1 损失闭环与旧辅助清理
 
 实际小容量 FP32/BF16 checkpoint 下，终端 EOS 到两步原始 ADD 几何的有限非零梯度、终端 raw 排除、唯一 live loss、所有 EOS logits 梯度、脱图日志及五个预测头的真实 AdamW 参数更新均通过；相关 geometry/supervision 套件 71 通过、1 CUDA 跳过。实际 EC-374 CPU AdamW/Weight EMA update 完成，loss/grad_norm 与 EC-373 记录一致。旧 half-units、独立范数 VJP/JVP、EOS Jacobian 及其无消费者舍入包装按计划退役，不属于待验。R17–R24 损失阶段代码闭环完成。

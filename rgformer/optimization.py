@@ -8,6 +8,7 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping
 from fractions import Fraction
+from weakref import ref
 
 import torch
 
@@ -56,40 +57,44 @@ def stage_learning_rate(updates: int, update: int, train: dict) -> float:
 
 
 def _fixed_groups(model):
-    modules = model.parameter_modules()
-    if tuple(name for name, _ in modules) != MODULE_GROUPS:
+    """Build the six AdamW groups once, including frozen/empty modules."""
+    groups = [{"name": name, "params": list(module.parameters())}
+              for name, module in model.parameter_modules()]
+    if tuple(group["name"] for group in groups) != MODULE_GROUPS:
         raise RuntimeError("unexpected RGFormer parameter module order")
-    groups = [(name, list(module.parameters())) for name, module in modules]
-    ids = [id(p) for _, params in groups for p in params]
+    ids = [id(param) for group in groups for param in group["params"]]
     if len(ids) != len(set(ids)) or set(ids) != {id(p) for p in model.parameters()}:
         raise RuntimeError("optimizer modules must partition all model parameters")
-    if any(p.dtype != torch.float32 for _, params in groups for p in params):
+    if any(p.dtype != torch.float32 for group in groups for p in group["params"]):
         raise TypeError("training model parameters must be FP32")
     return groups
 
 
 def apply_stage_freeze(model, freeze_modules) -> None:
-    """Freeze weights and stochastic behavior, but preserve input gradients.
-
-    No no_grad wrapper is used: a frozen module can still transmit a
-    differentiable signal to an earlier trainable module.
-    """
-    groups = _fixed_groups(model)
+    """Freeze weights and stochastic behavior, not the input gradient path."""
+    modules = model.parameter_modules()
     frozen = set(freeze_modules)
     if not frozen <= set(MODULE_GROUPS):
         raise ValueError("unknown frozen parameter module")
-    if not any(params for name, params in groups if name not in frozen):
+    # Check actual parameters, not just names: an optional module can be empty.
+    if not any(next(module.parameters(), None) is not None
+               for name, module in modules if name not in frozen):
         raise RuntimeError("stage has no trainable parameters")
+
+    # Restore training mode after the preceding stage/evaluation, then put
+    # frozen children in eval. No no_grad wrapper around their forward.
     model.train()
-    for name, module in model.parameter_modules():
+    for name, module in modules:
         enabled = name not in frozen
-        module.train(enabled)
+        if not enabled:
+            module.eval()
         for param in module.parameters():
             param.requires_grad_(enabled)
             param.grad = None
 
 
 def set_optimizer_lr(optimizer, base_lr: float, multipliers: Mapping) -> dict[str, float]:
+    """Set all group rates, including frozen groups and zero multipliers."""
     rates = {group["name"]: float(base_lr * multipliers.get(group["name"], 1.0))
              for group in optimizer.param_groups}
     if any(not math.isfinite(rate) or rate < 0 for rate in rates.values()):
@@ -100,30 +105,37 @@ def set_optimizer_lr(optimizer, base_lr: float, multipliers: Mapping) -> dict[st
 
 
 def configure_adamw(model, train: dict, previous=None, *, reset=False):
-    """Create all six fixed groups, or retain the existing optimizer and moments."""
-    groups = _fixed_groups(model)
+    """Construct native AdamW or inherit it for the same fixed run model.
+
+    The network and parameter ownership are fixed for the entire run.
+    Validate the full partition only when creating an optimizer, not again
+    at each freeze/inherit boundary. AdamW skips grad=None parameters and
+    keeps their existing state until they receive gradients again.
+    """
     cfg = train["optimizer"]
     betas = tuple(cfg["betas"])
     if previous is None or reset:
         optimizer = torch.optim.AdamW(
-            [{"name": name, "params": params} for name, params in groups],
-            lr=cfg["lr"], betas=betas, weight_decay=cfg["weight_decay"])
+            _fixed_groups(model), lr=cfg["lr"], betas=betas,
+            weight_decay=cfg["weight_decay"])
+        # An inexpensive owner identity guard, not another optimizer state
+        # store. Do not keep a second strong reference to the model.
+        optimizer._rgformer_model = ref(model)
     else:
         optimizer = previous
         if (not isinstance(optimizer, torch.optim.AdamW)
-                or len(optimizer.param_groups) != len(groups)):
-            raise RuntimeError("incompatible inherited optimizer")
-        for group, (name, params) in zip(optimizer.param_groups, groups):
-            if (group["name"] != name
-                    or [id(p) for p in group["params"]] != [id(p) for p in params]):
-                raise RuntimeError("parameter groups changed within the run")
-            if tuple(group["betas"]) != betas:
-                raise ValueError("AdamW betas change requires reset_optimizer")
-        # Do not re-create groups or touch moment tensors, including frozen ones.
-        for group in optimizer.param_groups:
-            group["weight_decay"] = cfg["weight_decay"]
-        optimizer.defaults.update(lr=cfg["lr"], weight_decay=cfg["weight_decay"])
+                or getattr(optimizer, "_rgformer_model", lambda: None)() is not model
+                or tuple(g["name"] for g in optimizer.param_groups) != MODULE_GROUPS):
+            raise RuntimeError("incompatible inherited optimizer for the fixed model")
+        if any(tuple(g["betas"]) != betas for g in optimizer.param_groups):
+            raise ValueError("AdamW betas change requires reset_optimizer")
+
+    # Reapply the effective stage (not the preceding stage's overrides).
+    # Validate all LR products before changing the inherited weight decay.
     set_optimizer_lr(optimizer, cfg["lr"], train["module_lr_multipliers"])
+    for group in optimizer.param_groups:
+        group["weight_decay"] = cfg["weight_decay"]
+    optimizer.defaults.update(lr=cfg["lr"], weight_decay=cfg["weight_decay"])
     optimizer.zero_grad(set_to_none=True)
     return optimizer
 

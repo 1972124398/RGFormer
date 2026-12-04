@@ -489,6 +489,81 @@ class TestOptimization(unittest.TestCase):
                         torch.testing.assert_close(optimizer.state[p][key], value,
                                                    rtol=0, atol=0)
 
+    def test_fixed_groups_include_initially_frozen_and_empty_modules(self):
+        model = SixModules()
+        model.memory = nn.Identity()
+        # The model contains one legal parameterless module. Freezing every
+        # other group must not allow an empty training stage to start.
+        with self.assertRaisesRegex(RuntimeError, "no trainable parameters"):
+            apply_stage_freeze(model, [n for n in MODULE_GROUPS if n != "memory"])
+
+        train = smoke_config()["train"]
+        train["optimizer"].update(lr=.01, weight_decay=.2)
+        train["module_lr_multipliers"] = {"stem": .5, "decoder": 2., "memory": 0.}
+        frozen = model.decoder.weight
+        frozen.grad = torch.ones_like(frozen)
+        apply_stage_freeze(model, ["decoder"])
+        optimizer = configure_adamw(model, train)
+        self.assertEqual(tuple(g["name"] for g in optimizer.param_groups), MODULE_GROUPS)
+        for group, (name, module) in zip(optimizer.param_groups, model.parameter_modules()):
+            self.assertEqual([id(p) for p in group["params"]],
+                             [id(p) for p in module.parameters()])
+            self.assertEqual(group["lr"], .01 * train["module_lr_multipliers"].get(name, 1.))
+        self.assertEqual(optimizer.param_groups[2]["params"], [])
+        self.assertIsNone(frozen.grad)
+        self.assertFalse(frozen.requires_grad or model.decoder.training)
+        before = frozen.detach().clone()
+        model(torch.ones(1, 1)).sum().backward()
+        self.assertIsNotNone(model.stem.weight.grad)
+        self.assertIsNone(frozen.grad)
+        adamw_window_step(optimizer, sample_count=1, base_lr=.01, train=train)
+        self.assertNotIn(frozen, optimizer.state)
+        torch.testing.assert_close(frozen, before, rtol=0, atol=0)
+
+        # The next stage drops the earlier LR overrides. The six native
+        # groups and parameters stay in place, including the empty group.
+        groups = tuple(optimizer.param_groups)
+        apply_stage_freeze(model, [])
+        train["module_lr_multipliers"] = {}
+        train["optimizer"].update(lr=.003, weight_decay=0.)
+        self.assertIs(configure_adamw(model, train, optimizer), optimizer)
+        for actual, original in zip(optimizer.param_groups, groups):
+            self.assertIs(actual, original)
+            self.assertEqual(actual["lr"], .003)
+            self.assertEqual(actual["weight_decay"], 0.)
+        self.assertTrue(frozen.requires_grad and model.decoder.training)
+        model(torch.ones(1, 1)).sum().backward()
+        adamw_window_step(optimizer, sample_count=1, base_lr=.003, train=train)
+        self.assertEqual(optimizer.state[frozen]["step"].item(), 1.)
+        self.assertFalse(torch.equal(frozen, before))
+
+        # Reset while frozen discards moments, not parameter ownership.
+        apply_stage_freeze(model, ["decoder"])
+        train["optimizer"]["betas"] = [.8, .95]
+        reset = configure_adamw(model, train, optimizer, reset=True)
+        self.assertIsNot(reset, optimizer)
+        self.assertFalse(reset.state)
+        self.assertIs(reset.param_groups[4]["params"][0], frozen)
+        self.assertIsNone(frozen.grad)
+        self.assertFalse(frozen.requires_grad)
+
+    def test_optimizer_construction_rejects_invalid_parameter_ownership(self):
+        train = smoke_config()["train"]
+        model = SixModules()
+        optimizer = configure_adamw(model, train)
+        with self.assertRaisesRegex(RuntimeError, "incompatible inherited optimizer"):
+            configure_adamw(SixModules(), train, optimizer)
+        model.encoder = model.stem
+        with self.assertRaisesRegex(RuntimeError, "partition"):
+            configure_adamw(model, train, optimizer, reset=True)
+        model = SixModules()
+        model.unassigned = nn.Parameter(torch.ones(1))
+        with self.assertRaisesRegex(RuntimeError, "partition"):
+            configure_adamw(model, train)
+        model = SixModules().double()
+        with self.assertRaisesRegex(TypeError, "FP32"):
+            configure_adamw(model, train)
+
     def test_frozen_moments_and_reset(self):
         m = SixModules()
         train = smoke_config()["train"]
@@ -499,6 +574,7 @@ class TestOptimization(unittest.TestCase):
         saved_param = p.detach().clone()
         state = opt.state[p]
         saved_moment = state["exp_avg"].clone()
+        saved_second_moment = state["exp_avg_sq"].clone()
         apply_stage_freeze(m, ["decoder"])
         self.assertFalse(m.decoder.training)
         self.assertFalse(p.requires_grad)
@@ -514,6 +590,7 @@ class TestOptimization(unittest.TestCase):
         torch.testing.assert_close(p, saved_param, rtol=0, atol=0)
         self.assertIs(opt.state[p], state)
         torch.testing.assert_close(state["exp_avg"], saved_moment, rtol=0, atol=0)
+        torch.testing.assert_close(state["exp_avg_sq"], saved_second_moment, rtol=0, atol=0)
         self.assertEqual(state["step"].item(), 1)
         apply_stage_freeze(m, [])
         self.assertTrue(m.decoder.training and p.requires_grad)

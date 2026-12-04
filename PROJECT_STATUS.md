@@ -4,16 +4,30 @@
 
 | 项目 | 状态 |
 |---|---|
-| 工程版本 | `4.1.374` |
-| 当前生产基线 | `EC-374` |
-| 本轮输入 Git commit | `e90c8da1c983798c430e2b1cc7b6135faddd5d53` |
-| 最近完成 | `R24 / EC-374 / v4.1.374`（代码与 CPU smoke 完成） |
-| 下一轮计划 | `R25 / EC-375 / v4.1.375` |
+| 工程版本 | `4.1.375` |
+| 当前生产基线 | `EC-375` |
+| 本轮输入 Git commit | `569c52d9f4e13523e7110ff47eee17cb88a6f0ed` |
+| 最近完成 | `R25 / EC-375 / v4.1.375`（代码与 CPU smoke 完成） |
+| 下一轮计划 | `R26 / EC-376 / v4.1.376` |
 | 唯一施工计划 | `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md` |
 | 正式技术规范 | `RGFormer_DESIGN_v4.1.1.md` |
 | 正式数据规范 | `RGFormer_DATA_SPEC_v1.1.1.md` |
 
-R01 建立真实 CPU smoke optimizer-update 基线；R24 完成正式 N+1 监督闭环与剩余 loss 专用辅助清理，结束 R17–R24 损失阶段。实际 FP32/BF16 checkpoint 自身历史梯度及 CPU smoke AdamW/Weight EMA update 完成。版本递增仅标识计划内施工完成，不代表模型已经从真实工业数据学会或收敛。
+R01 建立真实 CPU smoke optimizer-update 基线；R24 完成正式 N+1 监督闭环与剩余 loss 专用辅助清理，结束 R17–R24 损失阶段。实际 FP32/BF16 checkpoint 自身历史梯度及 CPU smoke AdamW/Weight EMA update 完成。R25 完成固定六组、冻结/解冻、原生 AdamW 构造与继承/重置；实际多阶段训练及 CPU smoke 完成。版本递增仅标识计划内施工完成，不代表模型已经从真实工业数据学会或收敛。
+
+## R25 实际施工结果
+
+- `rgformer/optimization.py` 在首次 AdamW 构造与显式 reset 时直接创建固定顺序六组原生 param_groups，并检查覆盖全部模型 FP32 参数、无重复/遗漏；保留空组与冻结参数，不根据 requires_grad 过滤。普通阶段继承不再重新枚举并比较整网参数身份，只检查原生 AdamW 类型、同一固定 run model（轻量弱引用身份）及六组顺序和 betas；状态仍全部由原生 AdamW 管理，无外部矩状态、重建或复制。前提遵循 DESIGN §8.5：同一 run 不替换网络或其参数；不再支持在继承边界逐参数检测外部擅自改组。
+- `apply_stage_freeze` 不再重复构造/验证 optimizer 分组：按实际未冻结参数判定阶段非空，root `train()` 后仅冻结子模块切换 `eval()`，所有组参数设置 requires_grad 与 grad=None；冻结模块前向不加 no_grad，保留上游和自身历史路径。初始化/重置和继承均应用当前有效 stage 的 LR、模块 multiplier（含 0、未覆盖默认 1）、weight_decay；betas 改变必须 reset，reset 只重建优化器并丢弃矩状态，raw/EMA 与全局计数仍由原训练引擎继承。
+- 保留实际窗口至少一个 optimizer-owned trainable grad 非 None 的检查及原始失败语义；不要求每个参数都有非零梯度。没有提前修改 R26 梯度裁剪、R27 每步状态扫描、R28 Weight EMA 或 R29 调度器。模型数学、N+1 自身预测、参数键/形状、正式配置、DESIGN/DATA_SPEC、CLI、输出 schema 不变。
+
+**实际验证：** 7 项直接相关 CPU 功能测试全部通过（8.910 s，0 失败、0 跳过），含真实多阶段 FP32/BF16 训练、固定六组/空组/初始冻结、冻结上游梯度、未初始化状态的解冻、已有状态的两矩与 step 继承、reset 时冻结组仍在、参数重复/遗漏/非 FP32 拒绝、跨模型误继承拒绝、阶段 LR/weight decay 覆盖、普通 AdamW 对照及无梯度/非有限拒绝。真实多阶段 4 次 update（含冻结与 reset）及独立冻结→解冻 3 次 update 均实际运行；测试使用已有评价回调边界，不等于正式生成/评价完成。
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0。`python diagnose.py train --config configs/smoke.yaml --device cpu --ema-device cpu --updates 1 --skip-generation --output runs/diag_r25` 的等价命令（独立临时输出目录）实际完成 EC-375 CPU smoke：`status=completed`、版本 4.1.375、995171 参数、h0=0.02；sample_004（64 有效点、1 板）、sample_005（3 有效点、2 板）。2 次 encode、5 次 decode step、2 次 Hungarian/live 重算、2 次 backward、1 次 AdamW/Weight EMA update。总 loss `0.4004482925`、Plate `0.2877392992`、EOS `1.1270900369`、grad_norm `0.2804075181`、corner `0.2841401994`、加权厚度 `0.0035990886`、归一化厚度 MAE `0.0037496442`，与 EC-374 记录一致。update interval `1.515 s`（2 CPU threads，不作性能比较）。外部 spreadsheet runtime warmup 有无关警告，测试与诊断退出 0，临时输出不打包。
+
+**边界：** 当前无已发现的 R25 普通训练核心阻塞。目标 Windows/CUDA BF16、正式容量与真实数据训练时统一确认固定组参数更新、冻结/解冻、非默认 LR/weight_decay 和 reset/继承。CUDA 不可用，`plyfile` / `tensorboard` 缺失；生成跳过，完整历史套件未运行。真实学习、自主 EOS、资源、正式评价/部署/日志和 R11 既有待验继续开放。R26–R29 是后续代码施工，不是本轮待验或完成项。
+
+**下一轮：** R26 / EC-376 / v4.1.376，梯度累积与原生裁剪。按计划使用实际样本数归一化和原生 `clip_grad_norm_(..., error_if_nonfinite=True)`，移除特殊 FP64 裁剪回退；本轮不提前施工。
 
 ## R24 实际施工结果
 
@@ -267,6 +281,8 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0，CUDA �
 
 | 版本 / EC | 实际结果 | 尚未证明的内容 |
 |---|---|---|
+| v4.1.375 / EC-375 | 原生 AdamW 六组、冻结/解冻及矩状态继承/reset；7 项直接相关测试与实际 CPU smoke update 完成 | 目标 CUDA、正式容量、真实学习、自主 EOS；R26–R29 后续施工 |
+| v4.1.374 / EC-374 | 正式 N+1 损失闭环，FP32/BF16 checkpoint 跨步梯度，71 项相关测试通过、1 CUDA 跳过及实际 CPU smoke update | 目标 CUDA、正式容量、真实学习、自主 EOS |
 | v4.1.373 / EC-373 | 原生平衡 ADD/EOS、独立 stage 系数与唯一总损失；48 项相关测试通过、1 CUDA 跳过、实际 AdamW/EMA update 完成 | R24 闭环及旧辅助施工；目标 CUDA、正式容量、真实学习、自主 EOS |
 | v4.1.372 / EC-372 | 原生 FP32 选中 Plate mean 与阶段系数、脱图指标；15 项相关 CPU 功能测试及一次实际 AdamW/EMA update 完成 | R23–R24 EOS/旧辅助施工；目标 CUDA、正式容量、真实学习、自主 EOS |
 | v4.1.371 / EC-371 | 共享普通 FP32 pair/D4，脱图选择及四角 live 重算；48 个相关测试通过，1 CUDA 跳过，2 个 EOS 旧测试方法在原版复现失败；实际 AdamW/EMA update 完成 | R22–R24 独立集合/EOS/旧辅助施工；目标 CUDA、正式容量、真实学习、自主 EOS |
@@ -298,7 +314,7 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0，CUDA �
 
 ## 环境与真实训练状态
 
-R01–R10、R12–R23 的实际 CPU 施工环境为 Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，不具备目标 CUDA 验证条件。R11 当轮环境缺少 PyTorch，未执行其全部指定距离验证；R12–R23 已在有 PyTorch 的环境执行各自相关测试和实际 CPU smoke，R11 剩余待验按 `DEFERRED_VALIDATION.md` 合并处理。
+R01–R10、R12–R25 的实际 CPU 施工环境为 Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，不具备目标 CUDA 验证条件。R11 当轮环境缺少 PyTorch，未执行其全部指定距离验证；R12–R25 已在有 PyTorch 的环境执行各自相关测试和实际 CPU smoke，R11 剩余待验按 `DEFERRED_VALIDATION.md` 合并处理。
 
 目标环境为 Windows 11 / Python 3.11 / PyTorch 2.10.0 官方 cu128 / RTX 50 系列单卡，尚需在实际设备确认安装、CUDA、BF16 和运行兼容性。
 
@@ -319,8 +335,8 @@ R01–R10、R12–R23 的实际 CPU 施工环境为 Linux / Python 3.13.5 / PyTo
 - 已将活动状态、近期报告和待验事项压缩为当前有效信息。
 - 旧审计清单、重复施工检查报告、旧方案及样例校验脚本退出活动目录；Git 历史仍可追溯。
 - 尚有关联的历史测试源码继续保留至后续迁移轮；R08 与 R09 分别将已退役的池化、消息归约极端精确舍入/高阶 AD 专项替换为普通公式与真实调用方测试。
-- `VERSION` 与 `rgformer.__version__` 已同步更新为 `4.1.373`；本轮真实诊断已报告该版本。
+- `VERSION` 与 `rgformer.__version__` 已同步更新为 `4.1.375`；本轮真实诊断已报告该版本。
 
-## 下一步：R24 / EC-374
+## 下一步：R26 / EC-376
 
-R24 / EC-374 / v4.1.374，正式 N+1 损失闭环与旧辅助清理：梳理真实一次编码、N+1 自身预测、终端几何排除、合并预测检查、匹配/live 重算、脱图日志与 backward，移除剩余无消费者的 loss 专用辅助，保留其他生产模块实际使用的共享运算。
+R26 / EC-376 / v4.1.376，梯度累积与原生裁剪。实际样本数归一化、原生全局 L2 裁剪及非有限拒绝；保持普通 AdamW 更新与失败窗口不 step，移除旧 FP64 极端回退。按唯一施工方案继续。
