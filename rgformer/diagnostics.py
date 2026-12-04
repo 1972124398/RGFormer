@@ -90,13 +90,16 @@ def _publish(output, mode, profile_sdpa):
         "environment": {}, "measurements": [],
         "measurement_contract": {
             "profile_sdpa": profile_sdpa,
-            "host_seconds": "host elapsed interval, includes launch, CPU work and any wait",
-            "device_stream_seconds": "CUDA events on the model current stream; elapsed, not summed kernel time",
-            "wall_seconds": "interval wall time including final device synchronization",
-            "nested_intervals": "inclusive and overlapping; do not sum host/device/child timings",
-            "cuda_memory": "PyTorch model-device allocator bytes, baseline and peak; not whole process/driver or other EMA device",
-            "sdpa_operator_events": "observed CPU dispatcher operator names/counts; first occurrence of selected phases only; no inference from enable flags",
-            "instrumentation": "extra events, interval boundaries and optional profiler perturb time; compare like settings; generation guard uses actual instrumented wall time",
+            "host_seconds": "host elapsed scope, includes launches, CPU work and waits",
+            "device_stream_seconds": "CUDA event elapsed on the measured current stream, including possible idle/host gaps; not summed kernel time",
+            "wall_seconds": "whole interval wall time including final device synchronization, if CUDA",
+            "nested_intervals": "train.match includes cost construction, Hungarian and matched recompute; host/device and parent/child timings overlap and must not be summed",
+            "cuda_memory": "PyTorch measured-device allocator bytes, baseline and peak; null for CPU-only intervals; excludes other devices and non-allocator memory",
+            "train.decode": "one complete N+1 supervised rollout per sample; calls count rollouts, not individual steps",
+            "infer.decode": "complete guarded decode loop, including logit read, ADD transfer, validation and snapshot; actual attempted steps and accepted plates are in generation",
+            "match.cost_matrix": "complete detached cost construction including all blocking D2H and host assembly",
+            "sdpa_operator_events": "optional actual CPU dispatcher operator names/counts; first selected encode/backward scope and first actual decode step per interval, not a full-run trace or inference from backend flags",
+            "instrumentation": "coarse events and optional profiler perturb elapsed time; compare like settings; generation guard uses actual instrumented wall time",
         },
     }
     try:
@@ -129,10 +132,9 @@ def _generation(report, model, device, cfg, scan, *, threshold=None,
         "config": cfg, "termination": None,
     }
     with _interval(report, "inference_input", device):
-        with phase("infer.read_xyz", device_time=False):
+        with phase("infer.input_prepare", device_time=False):
             xyz = read_xyz(scan)
-        info["input_points"] = int(xyz.shape[0])
-        with phase("infer.input_sampling", device_time=False):
+            info["input_points"] = int(xyz.shape[0])
             sampled = sample_inference_input(xyz, cfg)
         del xyz
         info["allocated_points"] = int(sampled.points.shape[0])
@@ -201,10 +203,8 @@ def run_training_diagnostic(*, config: Path, output: Path, stage_index=0,
         with engine._run_resources():
             try:
                 with _interval(report, "training_setup", target):
-                    with phase("train.initialize"):
-                        engine._initialize(device=target)
-                    with phase("train.stage_setup"):
-                        engine._begin_stage(stage)
+                    engine._initialize(device=target)
+                    engine._begin_stage(stage)
                     report.update(
                         model=_model_info(engine.model), h0=engine.h0,
                         database_id=engine.index.metadata.database_id,
@@ -217,7 +217,9 @@ def run_training_diagnostic(*, config: Path, output: Path, stage_index=0,
                 prefix = replace(stage, updates=updates)
                 last_index = None
                 with ExitStack() as stack:
-                    with _interval(report, "training_loader_start", target):
+                    # Worker startup/teardown are host-only measurements;
+                    # do not reset CUDA peaks or synchronize for these scopes.
+                    with _interval(report, "training_loader_start", torch.device("cpu")):
                         batches = stack.enter_context(
                             _stage_batches(engine.index, prefix, engine.sampling_seed))
                     for i in range(updates):
@@ -226,7 +228,7 @@ def run_training_diagnostic(*, config: Path, output: Path, stage_index=0,
                             record = engine._window(batches)
                             report["completed_updates"].append(asdict(record))
                             last_index = m.samples[-1]["sample_index"]
-                    with _interval(report, "training_loader_close", target):
+                    with _interval(report, "training_loader_close", torch.device("cpu")):
                         stack.close()
                     del batches
                 if not skip_generation:
@@ -341,8 +343,7 @@ def run_inference_diagnostic(*, checkpoint: Path, input_path: Path, output: Path
         target = execution_device(device)
         report["execution_device"] = _device_info(target)
         with _interval(report, "checkpoint_load", target):
-            with phase("infer.checkpoint_load"):
-                loaded = load_checkpoint_model(checkpoint, weights=weights, device=target)
+            loaded = load_checkpoint_model(checkpoint, weights=weights, device=target)
             report.update(model=_model_info(loaded.model),
                           weights_kind=loaded.weights_kind,
                           checkpoint_type=loaded.metadata["checkpoint_type"],

@@ -1,12 +1,14 @@
 # RGFormer · 训练优先重构版
 
-**当前版本：** `v4.1.420 / EC-420`
+**当前版本：** `v4.1.421 / EC-421`
 
-**下一轮：** `R71 / EC-421 / v4.1.421`
+**下一轮：** `R72 / EC-422 / v4.1.422`
 
 **施工计划：** `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md`
 
 RGFormer 是面向归一化工业点云与配对矩形板件参考模型的训练、评价和独立推理工程。本包以 EC-350 为功能基线，接下来按 80 轮计划精简过度工程化实现，并以真实训练和可用性为目标。
+
+R71 将独立性能诊断收敛为真实完整 update、样本级编码/N+1 解码/反向、数据等待与传输、完整匹配代价（含所有阻塞 D2H 和 host 组装）、Hungarian、匹配后重算、AdamW、Weight EMA；自主生成仅按完整编码与守卫解码循环计时，实际尝试步数和已提交 ADD 数仍由原生成结果报告。移除 GC/CGC 包装、固定 K/V 子计时、逐 token CUDA Event、逐 tile D2H 计时及重复 loader/setup 子计时。loader 启停以 CPU interval 记录，不重置 CUDA 峰值或同步 GPU。默认无 collector、无额外 CUDA 同步或 profiler；--profile-sdpa 显式采集首个实际 decode step 及首个选定 encode/backward 的真实 CPU dispatcher SDPA 算子，不对长序列逐步开启 profiler。保留 CUDA interval 峰值/基线与粗粒度 current-stream elapsed、异常时部分 host 记录和不可用值 null；device elapsed 含可能的 host/idle 间隙，不是 kernel 总时间。保持 train/infer/learn 参数、原 stage LR 前缀、真实权重加载、匹配及学习数学、生成 guard/终止、正式配置、checkpoint/schema 和结果无覆盖语义不变。诊断 performance.json 保留顶层 schema 1，内部 timings 名称/粒度有意调整，并添加 measurement_device 与清晰测量契约。 22 项直接 CPU 功能测试通过、2 CUDA 跳过，原 smoke 完成真实一次更新；目标实机待统一验收。
 
 R70 将训练日志收敛为一次 JSONL 事件持久化与共用 CSV/TensorBoard 标量投影；每个实际标量事件仅刷新发生变化的 CSV 与 TensorBoard，JSONL 仍逐事件刷新。正式 CLI 直接显示 run/输出目录、阶段预算、实际 global_update/总更新数、loss/loss_plate/loss_eos、grad_norm、base LR、最近评价步及 F、当次 C/Q/F 和距离、真实提交后的 last/best 路径和终止状态。普通输出不再重复打印 run_start 整棵配置或 stage_complete 明细；机器可读事件、字段、顺序和配置快照继续保留。使用原 log_every_updates 与阶段末更新频率，正式评价独立按实际更新边界记录；评价距离和 grad_norm 保留 EC-348 一致 double scalar，null 不生成伪零，真实零保留。训练计数直接转为事件字段，无事件消费者时不复制评价样本明细；保留回调快照隔离、真实 checkpoint 提交边界、启动/取消/写出失败及关闭后才记录 run_complete。终端为辅助显示，普通输出流失效不撤销持久日志或已提交权重。网络、训练数学、正式评价、配置、CLI 参数和 checkpoint schema 不变。12 项直接 CPU 功能测试通过，2 项真实 TensorBoard event 读回因缺依赖跳过；目标实机待统一验收。
 
@@ -176,6 +178,8 @@ data:
 ```
 
 该命令执行真实模型前向、N+1 监督、反向、AdamW 和 Weight EMA 更新；不执行生成，也不保存正式 last/best。它用于建立训练基线，不证明模型已经学会。
+
+R71 的 `performance.json` 按完整 update 保存 wall_seconds、实际样本和更新记录；timings 中的 train.encode/train.decode 是样本级完整编码和 N+1 展开，match.cost_matrix 含完整代价构造与 D2H，match.hungarian 和 match.matched_recompute 分别对应求解/配对重算。自主生成报告的 infer.decode 是整个带 guard 的解码循环，实际步数与 ADD 数见 generation。CPU-only interval 不产生虚构显存或设备时间。CUDA stream elapsed 含可能的 host 间隙，不能视为 kernel 总时长或与 host/父子阶段相加。通常不启用 profiler；确需查看 SDPA 路径时以新 output 目录添加 `--profile-sdpa`，仅观测首个选定 encode/backward 和首个实际 decode step，时间会被观测扰动。
 
 ### 独立人工单样本学习（R32 / R56 / R76）
 

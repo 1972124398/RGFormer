@@ -20,7 +20,6 @@ from .decoder import Decoder, PredictionHeads, DecodeState, DecodeOutput
 from .encoder import Stem, Encoder, encode_observation_levels
 from .geometry import Plate
 from .memory import Memory, MemoryBanks, ObservationMemory
-from .measurement import phase
 from .structure import StructureEncoder
 
 
@@ -81,10 +80,9 @@ def encode_memories(stem, encoder, memory, structure_encoder, points, point_mask
     banks = MemoryBanks(observation, structure)
     if decoder is None:
         return banks
-    with phase("encode.fixed_memory_kv"):
-        return decoder.prepare_memory(
-            banks, use_checkpoint=checkpoint_decoder,
-            observation_keys=decoder_keys, observation_features=observation_input)
+    return decoder.prepare_memory(
+        banks, use_checkpoint=checkpoint_decoder,
+        observation_keys=decoder_keys, observation_features=observation_input)
 
 
 class RGFormer(nn.Module):

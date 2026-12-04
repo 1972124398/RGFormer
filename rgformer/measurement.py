@@ -17,9 +17,10 @@ import time
 import torch
 
 _ACTIVE = ContextVar("rgformer_measurement", default=None)
-_PROFILE_PHASES = frozenset(("train.encode", "train.decode", "train.backward",
-                             "infer.encode", "infer.decode"))
-# Bound outstanding diagnostic event objects even on long autoregressive graphs.
+# Decode profiling is limited to the first actual step, separately from the
+# timing of the complete rollout. Other selected scopes occur once per sample.
+_PROFILE_PHASES = frozenset(("train.encode", "train.backward", "infer.encode"))
+# Bound outstanding events even with unusually large accumulation windows.
 _MAX_PENDING = 2048
 
 
@@ -28,19 +29,21 @@ def phase(name: str, *, device_time: bool = True):
     return nullcontext() if active is None else active.phase(name, device_time=device_time)
 
 
-def geometry_phase(name: str):
-    """Attribute GC/CGC calls to the enclosing encode/backward phase."""
-    def decorate(fn):
-        @wraps(fn)
-        def measured(*args, **kwargs):
-            active = _ACTIVE.get()
-            if active is None:
-                return fn(*args, **kwargs)
-            prefix = active.stack[-1] if active.stack else "other"
-            with active.phase(f"{prefix}.{name}"):
-                return fn(*args, **kwargs)
-        return measured
-    return decorate
+def profile_first_call(name: str, fn):
+    """Return a profiler-wrapped first decode call only when requested.
+
+    The caller uses the ordinary callable for subsequent steps. No per-step
+    CUDA event or profiler check is needed in an autoregressive loop.
+    """
+    active = _ACTIVE.get()
+    if active is None or not active.wants_profile(name):
+        return fn
+
+    @wraps(fn)
+    def observed(*args, **kwargs):
+        with active.profile(name):
+            return fn(*args, **kwargs)
+    return observed
 
 
 def observe_sample(sample):
@@ -73,7 +76,6 @@ class Measurement:
     def __init__(self, device: torch.device, *, profile_sdpa=False):
         self.device = torch.device(device)
         self.profile_sdpa = profile_sdpa
-        self.stack = []
         self.stats = {}
         self.pending = deque()
         self.samples = []
@@ -125,6 +127,17 @@ class Measurement:
             row["device_stream_seconds"] += start.elapsed_time(end) / 1000.0
             row["device_timed_calls"] += 1
 
+    def wants_profile(self, name):
+        return self.profile_sdpa and name not in self.sdpa
+
+    @contextmanager
+    def profile(self, name):
+        # CPU dispatcher traces expose actual ATen SDPA operators on CPU
+        # and CUDA without requiring a CUDA/CUPTI profiling session.
+        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as p:
+            yield
+        self.sdpa[name] = _sdpa_events(p)
+
     @contextmanager
     def phase(self, name, *, device_time=True):
         gpu = device_time and self.device.type == "cuda"
@@ -134,33 +147,21 @@ class Measurement:
             "device_timed_calls": 0,
         })
         row["calls"] += 1
-        # Profile at most the first occurrence of each selected phase in this
-        # interval, not every step of an unbounded inference sequence.
-        profile = self.profile_sdpa and name in _PROFILE_PHASES and name not in self.sdpa
+        profile = name in _PROFILE_PHASES and self.wants_profile(name)
         start = self._record_event() if gpu else None
         started = time.perf_counter()
-        self.stack.append(name)
-        failure = None
+        completed = False
         try:
-            if profile:
-                with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as p:
-                    yield
-                self.sdpa[name] = _sdpa_events(p)
-            else:
+            with self.profile(name) if profile else nullcontext():
                 yield
-        except BaseException as exc:
-            failure = exc
-            # Non-reentrant checkpoint early-stop can legitimately interrupt
-            # a recomputed module. Record it, without calling it a model failure.
-            row["interrupted_calls"] += 1
-            raise
+            completed = True
         finally:
             row["host_seconds"] += time.perf_counter() - started
-            self.stack.pop()
-            # Do not interact with a potentially poisoned CUDA context while
-            # unwinding a model error. Partial host evidence remains available.
-            # Checkpoint's internal early-stop is also omitted from GPU timing.
-            if gpu and failure is None:
+            if not completed:
+                # Preserve partial host evidence; never query CUDA while
+                # unwinding an execution failure.
+                row["interrupted_calls"] += 1
+            elif gpu:
                 end = self._record_event()
                 self.pending.append((name, start, end))
                 if len(self.pending) >= _MAX_PENDING:
@@ -193,7 +194,7 @@ class Measurement:
                 value["device_stream_seconds"] = None
             rows[name] = value
         return {
-            "complete": self.complete,
+            "complete": self.complete, "measurement_device": str(self.device),
             "wall_seconds": self.elapsed_seconds if self.complete else (
                 None if self.started is None else time.perf_counter() - self.started),
             "timings": rows, "cuda_memory": self.memory,

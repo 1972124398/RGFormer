@@ -2,6 +2,16 @@
 
 本文件只保留当前基线及最近有效 EC 的摘要。EC-347 及此前的完整施工报告、历史检查输出和旧版记录均由 Git 历史追溯，不再持续累积到活动文档。
 
+## R71 / EC-421 · 性能诊断收敛
+
+**生产变化：** R71 将独立性能诊断收敛为真实完整 update、样本级编码/N+1 解码/反向、数据等待与传输、完整匹配代价（含所有阻塞 D2H 和 host 组装）、Hungarian、匹配后重算、AdamW、Weight EMA；自主生成仅按完整编码与守卫解码循环计时，实际尝试步数和已提交 ADD 数仍由原生成结果报告。移除 GC/CGC 包装、固定 K/V 子计时、逐 token CUDA Event、逐 tile D2H 计时及重复 loader/setup 子计时。loader 启停以 CPU interval 记录，不重置 CUDA 峰值或同步 GPU。默认无 collector、无额外 CUDA 同步或 profiler；--profile-sdpa 显式采集首个实际 decode step 及首个选定 encode/backward 的真实 CPU dispatcher SDPA 算子，不对长序列逐步开启 profiler。保留 CUDA interval 峰值/基线与粗粒度 current-stream elapsed、异常时部分 host 记录和不可用值 null；device elapsed 含可能的 host/idle 间隙，不是 kernel 总时间。保持 train/infer/learn 参数、原 stage LR 前缀、真实权重加载、匹配及学习数学、生成 guard/终止、正式配置、checkpoint/schema 和结果无覆盖语义不变。诊断 performance.json 保留顶层 schema 1，内部 timings 名称/粒度有意调整，并添加 measurement_device 与清晰测量契约。
+
+**实际功能证据：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu。实际执行 `python -m unittest -v tests.performance_diagnostics`：4 通过、1 CUDA 跳过、0 失败（22.025 s）；`python -m unittest -q tests.generation`：18 通过、1 CUDA 跳过、0 失败（1.129 s）。合计 22 个直接相关方法通过、2 跳过；包括真实有/无计时训练 UpdateRecord、模型 state、EMA state 和 CPU RNG 完全相同，真实 opt-in SDPA 算子、checkpoint 独立诊断、正常空 EOS/真实 timeout、长 ADD 序列及生成停止边界。额外执行原 `diagnose.py train --config configs/smoke.yaml --device cpu --ema-device cpu --updates 1 --skip-generation`（使用工程外独立临时 output），退出码 0，status=completed；sample_004（index=3，64/64 点，1 板）与 sample_005（index=4，3/64 有效点，2 板），2 micro-batches/2 draws/2 backward、1 global_update，EMA 已更新。base_lr=0.0002，loss=0.4004482924938202，loss_plate=0.2877392992377281，loss_eos=1.127090036869049，grad_norm=0.28040751814842224。本次 CPU 测得完整 update 6.0044 s，数据等待 0.01715 s，encode 1.67658 s，decode 0.44126 s，match 0.00661 s（含 cost 0.00117 s / Hungarian 0.00348 s / recompute 0.00182 s），backward 3.54426 s；仅为本机小容量单次有测量运行，不用于正式吞吐或 GPU 加速结论；generation 在此 smoke 命令中显式跳过。宿主无关 spreadsheet warmup 警告与 opt-in profiler 说明未影响退出码 0。
+
+**边界与待验：** 目标 Windows/CUDA BF16、正式容量、真实工业数据库与训练/自主 EOS 尚未验证。在 R78 及最终统一实机联调中，用现有 diagnose train/infer（默认无 --profile-sdpa）读取实际 wall_seconds、data_wait、encode/decode、cost_matrix/Hungarian/recompute、backward、optimizer/EMA 和 model-device allocator baseline/peak；按实际问题另起独立目录使用 --profile-sdpa 获取首个真实算子路径；比较相同配置与测量设置，不叠加重叠时间。CUDA timing/peak 与后端算子实测缺失，CPU 的 cuda_memory/device_stream_seconds 为 null，loader interval 也是 CPU-only；未宣称 GPU 速度、显存提升或工业收敛。既有 TensorBoard event、第三方 PLY、目标部署及 R11 等必要待验保持开放。未运行完整历史测试，无新增独立审计轮。
+
+**下一轮：** R72 / EC-422 / v4.1.422，运行入口、依赖及路径体验。按原计划继续，不提前修改后续功能。
+
 ## R70 / EC-420 · 训练日志精简
 
 **生产变化：** R70 将训练日志收敛为一次 JSONL 事件持久化与共用 CSV/TensorBoard 标量投影；每个实际标量事件仅刷新发生变化的 CSV 与 TensorBoard，JSONL 仍逐事件刷新。正式 CLI 直接显示 run/输出目录、阶段预算、实际 global_update/总更新数、loss/loss_plate/loss_eos、grad_norm、base LR、最近评价步及 F、当次 C/Q/F 和距离、真实提交后的 last/best 路径和终止状态。普通输出不再重复打印 run_start 整棵配置或 stage_complete 明细；机器可读事件、字段、顺序和配置快照继续保留。使用原 log_every_updates 与阶段末更新频率，正式评价独立按实际更新边界记录；评价距离和 grad_norm 保留 EC-348 一致 double scalar，null 不生成伪零，真实零保留。训练计数直接转为事件字段，无事件消费者时不复制评价样本明细；保留回调快照隔离、真实 checkpoint 提交边界、启动/取消/写出失败及关闭后才记录 run_complete。终端为辅助显示，普通输出流失效不撤销持久日志或已提交权重。网络、训练数学、正式评价、配置、CLI 参数和 checkpoint schema 不变。
@@ -1200,4 +1210,4 @@ python diagnose.py train --config "configs/smoke.yaml" --device cpu --ema-device
 
 ## 当前施工判断
 
-EC-420 是当前生产基线（R70 训练日志精简完成），EC-350 为历史功能基线。R01–R70 已完成代码施工，R71–R80 尚未施工。真实 TensorBoard event/第三方 PLY、目标 Windows/CUDA、正式容量、真实工业学习、自主 EOS、工业评价/导出及部署仍待统一验收。下一轮 R71 / EC-421 / v4.1.421，性能诊断收敛；按原计划继续。
+EC-421 是当前生产基线（R71 性能诊断收敛完成），EC-350 为历史功能基线。R01–R71 已完成代码施工，R72–R80 尚未施工。真实 TensorBoard event/第三方 PLY、目标 Windows/CUDA、正式容量、真实工业学习、自主 EOS、工业评价/导出及部署仍待统一验收。下一轮 R72 / EC-422 / v4.1.422，运行入口、依赖及路径体验；按原计划继续。

@@ -20,7 +20,7 @@ import torch
 from torch.nn import functional as F
 
 from ._precision import fp32, sample_autocast
-from .measurement import phase
+from .measurement import phase, profile_first_call
 from .numeric_contract import require_fp32_scalar
 from .geometry import (D4_PERMUTATIONS, Plate, midplane_corners,
                        require_finite_predictions, stack_plates, take_plates,
@@ -285,8 +285,7 @@ def _plate_cost_matrix(pred: Plate, target: Plate, beta: float, h0: float,
                     # Blocking transfer makes CPU reads safe and does not
                     # retain a bank of pending device copies. NumPy widens
                     # the FP32 words directly into the solver matrix.
-                    with phase("match.to_cpu", device_time=False):
-                        costs[si, sj] = tile.cpu().numpy()
+                    costs[si, sj] = tile.cpu().numpy()
                 else:
                     costs[si, sj] = tile
                 del tile, terms
@@ -339,21 +338,22 @@ def _match_plate_set(pred: Plate, target: Plate, beta: float, h0: float,
     n = pred.center.shape[0]
     host_assignment = n * n >= _HOST_ASSIGNMENT_MIN_PAIRS
     with torch.no_grad():
+        # Include all cost construction and blocking D2H in a single
+        # scope, regardless of which existing matrix assembly path is used.
         with phase("match.cost_matrix"):
             cost_cpu = _plate_cost_matrix(
                 pred, target, beta, h0, thickness_weight,
                 pair_chunk=pair_chunk, host_assignment=host_assignment)
-        if not host_assignment:
-            with phase("match.to_cpu", device_time=False):
+            if not host_assignment:
                 cost_cpu = cost_cpu.cpu().numpy()
         with phase("match.hungarian", device_time=False):
             _require_finite_assignment_costs(cost_cpu)
             row, col = linear_sum_assignment(cost_cpu)
             del cost_cpu
-        with phase("match.indices_to_device"):
+    with phase("match.matched_recompute"):
+        with torch.no_grad():
             row_idx = torch.as_tensor(row, device=pred.center.device, dtype=torch.long)
             col_idx = torch.as_tensor(col, device=pred.center.device, dtype=torch.long)
-    with phase("match.matched_recompute"):
         terms = _matched_plate_terms(
             take_plates(pred, row_idx), take_plates(target, col_idx),
             beta, h0, thickness_weight)
@@ -465,9 +465,11 @@ def sample_training_loss(model, points: torch.Tensor, point_mask: torch.Tensor,
             state = model.init_decode_state(memory)
         with phase("train.decode"):
             prev = None
+            decode_step = model.decode_step
+            decode = profile_first_call("train.decode", decode_step)
             for t in range(n + 1):
-                with phase("train.decode_step"):
-                    out, state = model.decode_step(memory, state, prev_plate=prev)
+                out, state = decode(memory, state, prev_plate=prev)
+                decode = decode_step
                 eos_logits.append(out.eos_logits)
                 if t < n:
                     prev = out.plate
@@ -478,15 +480,14 @@ def sample_training_loss(model, points: torch.Tensor, point_mask: torch.Tensor,
     # everything autograd needs, including the self-history graph.
     del memory, state, out, prev
     # Only ADD geometry and all N+1 EOS logits are supervised/checked.
-    with phase("train.finite_sync", device_time=False):
-        require_finite_predictions(pred_raw, pred_plates, eos_logits, device=points.device)
+    require_finite_predictions(pred_raw, pred_plates, eos_logits, device=points.device)
     del pred_raw
 
     with fp32(points):
         pred = stack_plates(pred_plates)
         logits = _eos_vector(eos_logits)
         del pred_plates, eos_logits
-        with phase("train.match"):
+        with phase("train.match", device_time=False):
             match = _match_plate_set(
                 pred, target_plates, objective.beta, objective.h0,
                 objective.thickness_weight, pair_chunk=pair_chunk)

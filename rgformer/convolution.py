@@ -23,7 +23,6 @@ from .components import (MLP, fp32_geometry_tanh, gather_tokens,
                          zero_masked_mean, fp32_weighted_sum as _weighted_message_sum)
 from .geometry import EPS
 from .numeric_contract import require_fp32_scalar
-from .measurement import geometry_phase
 from .neighborhood import (Neighborhood, PreparedNeighborhood, ContinuousGeometry)
 
 
@@ -236,7 +235,6 @@ class GeometryConvolution(nn.Module):
         y = self.out(torch.cat(parts, dim=-1))
         return zero_invalid(y, geometry.anchor_mask[:, start:end])
 
-    @geometry_phase("gc")
     def forward(self, features: torch.Tensor, geometry: Neighborhood, *, message_chunk: int,
                 checkpoint_chunks: bool = False):
         if message_chunk < 1:
@@ -310,7 +308,6 @@ class ContinuousGeometryConvolution(nn.Module):
                               len(self.scales), **options)
         self.out = nn.Linear(2 * d, out_dim)
 
-    @geometry_phase("cgc")
     def forward(self, features: torch.Tensor, geometry: ContinuousGeometry, *, message_chunk: int):
         if message_chunk < 1:
             raise ValueError("message_chunk must be positive")

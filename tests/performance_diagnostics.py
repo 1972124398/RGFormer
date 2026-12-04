@@ -59,17 +59,21 @@ class TestPerformanceDiagnostics(unittest.TestCase):
         m = timed[4]
         self.assertTrue(m["complete"])
         self.assertIsNone(m["cuda_memory"])
-        sample = m["samples"][0]
         rows = m["timings"]
-        self.assertEqual(rows["train.encode"]["calls"], 1)
-        self.assertEqual(rows["encode.fixed_memory_kv"]["calls"], 1)
-        self.assertEqual(rows["train.decode_step"]["calls"], sample["reference_plate_count"] + 1)
-        for phase in ("train.data_wait", "train.encode.gc", "train.encode.cgc",
-                      "match.cost_matrix", "match.to_cpu", "match.hungarian",
-                      "match.matched_recompute", "train.backward",
-                      "train.adamw", "train.weight_ema"):
-            self.assertGreater(rows[phase]["calls"], 0)
-            self.assertIsNone(rows[phase]["device_stream_seconds"])
+        # One coarse encode/decode per actual sample, not per layer or token.
+        self.assertEqual(rows["train.encode"]["calls"], len(m["samples"]))
+        self.assertEqual(rows["train.decode"]["calls"], len(m["samples"]))
+        for name in ("train.data_wait", "train.transfer", "train.match",
+                     "match.cost_matrix", "match.hungarian",
+                     "match.matched_recompute", "train.backward",
+                     "train.adamw", "train.weight_ema"):
+            self.assertGreater(rows[name]["calls"], 0)
+            self.assertIsNone(rows[name]["device_stream_seconds"])
+        for retired in ("encode.fixed_memory_kv", "train.decode_step",
+                        "train.encode.gc", "train.encode.cgc", "match.to_cpu"):
+            self.assertNotIn(retired, rows)
+        self.assertEqual(m["sdpa_operator_events"], {})
+        self.assertEqual(m["measurement_device"], "cpu")
 
     def _yaml(self):
         cfg = yaml.safe_load((ROOT / "configs/smoke.yaml").read_text(encoding="utf-8"))
@@ -122,11 +126,28 @@ class TestPerformanceDiagnostics(unittest.TestCase):
         self.assertEqual(doc["generation"]["termination"], "eos")
         rows = doc["measurements"][-1]["timings"]
         self.assertEqual(rows["infer.decode"]["calls"], 1)
-        self.assertEqual(rows["infer.logit_sync"]["calls"], 1)
-        self.assertNotIn("infer.snapshot_sync", rows)
+        self.assertEqual(doc["generation"]["decode_steps"], 1)
+        self.assertEqual(set(rows), {"infer.encode", "infer.decode"})
         self.assertEqual(failed["status"], "generation_failed")
         self.assertEqual(failed["generation"]["termination"], "timeout")
         self.assertFalse(failed["generation"]["normal_eos"])
+
+    def test_opt_in_sdpa_observes_actual_first_steps(self):
+        doc = run_training_diagnostic(config=self._yaml(), output=self.tmp / "profile",
+                                      device="cpu", ema_device="cpu",
+                                      profile_sdpa=True, timeout_seconds=10)
+        self.assertEqual(doc["status"], "completed")
+        update = next(r for r in doc["measurements"] if r["name"] == "training_update_1")
+        self.assertTrue(update["sdpa_profile_requested"])
+        self.assertEqual(set(update["sdpa_operator_events"]),
+                         {"train.encode", "train.decode", "train.backward"})
+        self.assertTrue(any("scaled_dot_product" in x["operator"] and x["calls"] > 0
+                            for x in update["sdpa_operator_events"]["train.decode"]))
+        generation = doc["measurements"][-1]
+        self.assertEqual(set(generation["sdpa_operator_events"]),
+                         {"infer.encode", "infer.decode"})
+        self.assertTrue(any("scaled_dot_product" in x["operator"] and x["calls"] > 0
+                            for x in generation["sdpa_operator_events"]["infer.decode"]))
 
     @unittest.skipUnless(torch.cuda.is_available(), "target CUDA unavailable")
     def test_cuda_actual_timing_and_peaks(self):

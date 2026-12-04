@@ -158,19 +158,14 @@ def _stage_batches(index, stage, sampling_seed):
         # DataLoader iterator to callers. It retains no yielded batch.
         yield from iterator
 
-    def shutdown_workers():
-        with phase("train.loader_shutdown", device_time=False):
-            iterator._shutdown_workers()
-
     try:
         # No persistent SQLite connection is inherited by worker processes.
         index.close()
-        with phase("train.loader_start", device_time=False):
-            loader = make_train_loader(dataset, config, stage.updates, stage.index)
-            iterator = iter(loader)
-            # PyTorch has no public close for persistent DataLoader workers.
-            if hasattr(iterator, "_shutdown_workers"):
-                resources.callback(shutdown_workers)
+        loader = make_train_loader(dataset, config, stage.updates, stage.index)
+        iterator = iter(loader)
+        # PyTorch has no public close for persistent DataLoader workers.
+        if hasattr(iterator, "_shutdown_workers"):
+            resources.callback(iterator._shutdown_workers)
         batches = consume()
         resources.callback(batches.close)
         yield batches

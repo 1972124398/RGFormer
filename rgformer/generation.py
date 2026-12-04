@@ -19,7 +19,7 @@ from ._precision import sample_autocast
 from .data import derive_seed, spatial_sample
 from .geometry import (Plate, pack_prediction_geometry, validate_eos_logit,
                        prediction_payload_is_finite as _geometry_payload_is_finite)
-from .measurement import phase
+from .measurement import phase, profile_first_call
 from .runtime_errors import classify_execution_error as _classify_error, restore_actions
 
 Termination = Literal["eos", "timeout", "cancelled", "numerical_error",
@@ -248,58 +248,47 @@ def generate(model, points: torch.Tensor, point_mask: torch.Tensor, *,
                 with phase("infer.encode"):
                     memory = model.encode(points, point_mask)
                     state = model.init_decode_state(memory)
-                # When the guard can stop after encoding, wait for the
-                # actual encode work before deciding whether BOS may run.
-                # Without a guard the first logit read is sufficient: the
-                # eager decode uses the same stream and depends on memory.
-                if guard.active:
-                    with phase("infer.encoding_sync", device_time=False):
+                    # Preserve the existing completed-encode guard boundary.
+                    # Without a guard the first logit read synchronizes its
+                    # dependent encode/decode work on the same stream.
+                    if guard.active:
                         _sync_encoding(points.device)
                 prev = None
-                while (termination := guard.check()) is None:
-                    steps += 1
-                    with phase("infer.decode"):
-                        out, next_state = model.decode_step(memory, state, prev_plate=prev)
-                    # The old functional state is no longer needed, even if
-                    # this candidate fails. Do not retain two full K/V prefixes
-                    # across the blocking host transfer and snapshot work.
-                    del state
-                    # Scalar read synchronizes this step's CUDA computation.
-                    with phase("infer.logit_sync", device_time=False):
+                with phase("infer.decode"):
+                    decode_step = model.decode_step
+                    decode = profile_first_call("infer.decode", decode_step)
+                    while (termination := guard.check()) is None:
+                        steps += 1
+                        out, next_state = decode(memory, state, prev_plate=prev)
+                        decode = decode_step
+                        # Do not retain two full functional K/V prefixes
+                        # across the blocking host transfer and snapshot work.
+                        del state
+                        # Scalar read synchronizes this step's CUDA computation.
                         validate_eos_logit(out.eos_logits, points.device)
                         logit = out.eos_logits.item()
-                    termination = guard.check()
-                    if termination is not None:
-                        break
-                    if not math.isfinite(logit):
-                        raise FloatingPointError("non-finite EOS logit")
-                    if logit >= threshold:
-                        termination = "eos"
-                        break
-                    # Only an ADD reads candidate geometry. The blocking
-                    # packed transfer includes everything needed for both
-                    # finite validation and the independent CPU snapshot.
-                    # Neither a rejected candidate nor its raw geometry
-                    # enters the history or survives in the result.
-                    with phase("infer.snapshot_sync", device_time=False):
+                        termination = guard.check()
+                        if termination is not None:
+                            break
+                        if not math.isfinite(logit):
+                            raise FloatingPointError("non-finite EOS logit")
+                        if logit >= threshold:
+                            termination = "eos"
+                            break
+                        # Only ADD reads candidate geometry. Copy, finite check
+                        # and independent snapshot all precede the commit guard.
                         payload = _copy_add_geometry(out.geometry_raw, out.plate,
                                                      points.device)
-                    with phase("infer.geometry_sync", device_time=False):
                         if not _geometry_payload_is_finite(payload):
                             raise FloatingPointError("non-finite ADD raw or parameterized geometry")
-                    with phase("infer.snapshot_commit", device_time=False):
                         snapshot = _accepted_snapshot(payload)
-                    # Copy, finite check and private snapshot are preparation,
-                    # not acceptance. One check at the completed ADD boundary
-                    # covers all three, including cancellation during clone.
-                    termination = guard.check()
-                    if termination is not None:
-                        break
-                    plates.append(snapshot)
-                    state, prev = next_state, out.plate
-                    # Only a committed ADD supplies state/geometry to the
-                    # next decode. No raw payload or old state is retained.
-                    del next_state, out, payload, snapshot
+                        termination = guard.check()
+                        if termination is not None:
+                            break
+                        plates.append(snapshot)
+                        state, prev = next_state, out.plate
+                        # Only a committed ADD supplies the next step's history.
+                        del next_state, out, payload, snapshot
     except (Exception, KeyboardInterrupt) as exc:
         termination, recoverable = _classify_error(exc, points.device)
         error_type = type(exc).__name__

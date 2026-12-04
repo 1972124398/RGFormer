@@ -72,7 +72,7 @@ def main(argv=None):
                           help="explicit device; CPU diagnostic only, no automatic fallback")
         mode.add_argument("--timeout-seconds", type=_positive_float)
         mode.add_argument("--profile-sdpa", action="store_true",
-                          help="opt-in CPU operator profiling of selected phases; timing perturbed")
+                          help="opt-in actual SDPA operator observation (first selected encode/backward and first decode step); timing perturbed")
     args = vars(parser.parse_args(argv))
     mode = args.pop("mode")
     try:
