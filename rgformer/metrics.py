@@ -844,9 +844,11 @@ def _local_coordinates(source_center, local, source_rotation, center, rotation):
         local, *_local_transform(source_center, source_rotation, center, rotation))
 
 
-def _local_abs_lower(center_local, relative, source_half, center_tail=None,
-                     relative_tail=None):
-    """Conservative lower bounds on |q| for |p_i| <= source_half_i.
+def _local_abs_interval(center_local, relative, source_half, center_tail=None,
+                        relative_tail=None):
+    """Conservative lower bounds on |q| and outward projection reach.
+
+    Applies for |p_i| <= source_half_i.
 
     Outward-round each nonnegative product and addition, including all
     three associations of a length-three sum, then round |center|-reach
@@ -878,6 +880,13 @@ def _local_abs_lower(center_local, relative, source_half, center_tail=None,
                              np.nextafter(lower - np.abs(center_tail), -np.inf),
                              lower)
     certain = np.isfinite(reach).all(axis=1) & np.isfinite(lower).all(axis=1)
+    return lower, reach, certain
+
+
+def _local_abs_lower(center_local, relative, source_half, center_tail=None,
+                     relative_tail=None):
+    lower, _, certain = _local_abs_interval(
+        center_local, relative, source_half, center_tail, relative_tail)
     return lower, certain
 
 
@@ -1085,7 +1094,7 @@ _SURFACE_TILE_MIN_PAIRS = 8192
 
 
 def _surface_residual_lower(planar, normal):
-    """Conservative multi-axis lower bound for an already certified tile.
+    """Conservative multi-axis lower bound candidate for residual components.
 
     The residual components are nonnegative lower bounds in the target
     frame. In addition to their maximum, project onto the two strongest
@@ -1098,8 +1107,9 @@ def _surface_residual_lower(planar, normal):
 
     At subnormal component scales the relative slack cannot dominate
     absolute rounding. Retain the original single-axis bound there.
-    The caller has already certified a finite norm upper bound; still
-    fall back to the original bound if a projection is nonfinite.
+    The caller must certify a finite norm upper bound before using a
+    strengthened value for rejection. Fall back to the original bound
+    if a projection is nonfinite.
     """
     x, y = planar[:, 0], planar[:, 1]
     xy_max = np.maximum(x, y)
@@ -1112,6 +1122,54 @@ def _surface_residual_lower(planar, normal):
         usable = (largest >= np.finfo(np.float64).tiny) & np.isfinite(stronger)
         bound = np.where(usable, np.maximum(largest, stronger), largest)
         return np.nextafter(bound, 0.)
+
+
+def _surface_source_lower(center_local, relative, half, source_half,
+                          center_tail=None, relative_tail=None):
+    """Original seed bound and stronger certified whole-source rejection bound.
+
+    The old maximum-axis bound still selects the first real seed, including
+    across target blocks. Strengthening only rejection keeps that seed and
+    the order of surviving blocks unchanged. Reuse the symmetric source
+    interval (including high/low transform words); no point samples need
+    to be generated to screen a target.
+
+    A stronger bound may skip a rectangle the old search would have read.
+    Certify that its projection, translated coordinates and distance have
+    finite upper bounds first. This certification is per target, and only
+    needed for genuinely improved bounds. Uncertain ranges retain the old
+    bound, not a new rejection or a newly forced narrow phase.
+    """
+    local_lower, reach, certain = _local_abs_interval(
+        center_local, relative, source_half, center_tail, relative_tail)
+    with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+        residual = np.maximum(np.maximum(local_lower[:, :2], 0.) - half, 0.)
+        normal = np.maximum(local_lower[:, 2], 0.)
+        axis = np.nextafter(np.maximum(residual.max(axis=1), normal), 0.)
+        seed_lower = np.where(certain, axis, 0.)
+        # The original residual subtraction may have rounded up; round
+        # down before combining axes. Keep the old axis bound separately.
+        projected = _surface_residual_lower(
+            np.nextafter(residual, 0.), normal)
+        improved = np.flatnonzero(certain & (projected > seed_lower))
+        if not len(improved):
+            return seed_lower, seed_lower
+
+        upper = np.nextafter(np.abs(center_local[improved]) + reach[improved],
+                             np.inf)
+        if center_tail is not None:
+            tail = np.abs(center_tail[improved])
+            upper = np.where(tail != 0., np.nextafter(upper + tail, np.inf),
+                             upper)
+        # Bound even the unclamped local coordinate norm, as in the
+        # point-tile screen. A finite residual alone is insufficient to
+        # certify the preceding projection/translation arithmetic.
+        norm_upper = np.nextafter(_norm3(upper), np.inf)
+        safe = np.isfinite(upper).all(axis=1) & np.isfinite(norm_upper)
+        lower = seed_lower.copy()
+        ids = improved[safe]
+        lower[ids] = projected[ids]
+    return seed_lower, lower
 
 
 def _surface_tile_lower(local, center_local, relative, half, center_tail=None,
@@ -1318,28 +1376,15 @@ class _SurfaceDistance:
             center_local, relative, half, center_tail, relative_tail = block
             if target_count == 1:
                 # No competing rectangle: no bounding arithmetic needed.
-                lower = np.zeros(1, dtype=np.float64)
+                seed_lower = lower = np.zeros(1, dtype=np.float64)
             else:
-                local_lower, certain = _local_abs_lower(
-                    center_local, relative, source_half, center_tail, relative_tail)
-                # Each coordinate residual is a lower bound on the
-                # Euclidean distance. Clamp the in-plane lower bounds
-                # before subtracting half extents to avoid spurious
-                # overflow on negative lower bounds. Round down again
-                # for the residual arithmetic; no tolerance is added.
-                with np.errstate(under="ignore"):
-                    residual = np.maximum(
-                        np.maximum(local_lower[:, :2], 0.0) - half, 0.0)
-                    axis_bound = np.maximum(residual.max(axis=1),
-                                            np.maximum(local_lower[:, 2], 0.0))
-                    # One further downward step before comparing against
-                    # the float64 hypot result, including subnormal bounds.
-                    lower = np.nextafter(axis_bound, 0.0)
-                lower = np.where(certain, lower, 0.0)
+                seed_lower, lower = _surface_source_lower(
+                    center_local, relative, half, source_half,
+                    center_tail, relative_tail)
             index = first // plate_chunk
-            j = int(np.argmin(lower))
-            if lower[j] < best_lower:
-                best_lower = float(lower[j])
+            j = int(np.argmin(seed_lower))
+            if seed_lower[j] < best_lower:
+                best_lower = float(seed_lower[j])
                 self.seed = index, j
                 if self._streamed:
                     # The seed survives cache eviction independently. Keep

@@ -1410,6 +1410,14 @@ class TestSurfaceMetrics(unittest.TestCase):
                            for i in range(16) for j in range(16)])
         original = metrics._surface_distances
         counts = [0, 0]
+        # Isolate the EC-326 tile improvement from the later whole-source
+        # screening improvement, which could otherwise reject these
+        # targets before reaching the local tiles at all.
+        source_lower = metrics._surface_source_lower
+        def original_source(*args):
+            axis, _ = source_lower(*args)
+            return axis, axis
+
         def single_axis(planar, normal):
             return np.nextafter(np.maximum(planar.max(axis=1), normal), 0.)
         def observed(mode):
@@ -1418,10 +1426,12 @@ class TestSurfaceMetrics(unittest.TestCase):
                 return original(local, c, r, h, *args, **kwargs)
             return call
 
-        with (patch.object(metrics, "_surface_residual_lower", side_effect=single_axis),
+        with (patch.object(metrics, "_surface_source_lower", new=original_source),
+              patch.object(metrics, "_surface_residual_lower", side_effect=single_axis),
               patch.object(metrics, "_surface_distances", side_effect=observed(0))):
             baseline = metrics._SurfaceDistance(source, 0, target, 128, None).nearest(points)
-        with patch.object(metrics, "_surface_distances", side_effect=observed(1)):
+        with (patch.object(metrics, "_surface_source_lower", new=original_source),
+              patch.object(metrics, "_surface_distances", side_effect=observed(1))):
             search = metrics._SurfaceDistance(source, 0, target, 128, None)
             actual = search.nearest(points)
         c, r, h, _, ct, rt = search.blocks[0]
@@ -1434,9 +1444,143 @@ class TestSurfaceMetrics(unittest.TestCase):
         # Compare complete shared evaluation, including unchanged reverse
         # direction, reference scale and weighted reductions.
         cfg = rules(volume_iou=False, surface_grid_size=16)
-        with patch.object(metrics, "_surface_residual_lower", side_effect=single_axis):
-            previous = evaluate_geometry(target_doc, source_doc, cfg)
-        self.assertEqual(evaluate_geometry(target_doc, source_doc, cfg), previous)
+        with patch.object(metrics, "_surface_source_lower", new=original_source):
+            with patch.object(metrics, "_surface_residual_lower", side_effect=single_axis):
+                previous = evaluate_geometry(target_doc, source_doc, cfg)
+            self.assertEqual(evaluate_geometry(target_doc, source_doc, cfg), previous)
+
+    def test_surface_whole_source_projection_prunes_same_size_targets(self):
+        from rgformer import metrics
+        # Similar-sized targets never need the small-target point tiles.
+        # The real seed overlaps the source in one axis, but its distance
+        # to some source points is larger than either distractor-axis gap.
+        source_doc = geometry(board(sizes=(2., 2., .1)))
+        target_doc = geometry(board((.9, 0., .1), (2., 2., .1)), *[
+            board((sx*(2.7+.0005*j), sy*(2.7+.0005*j), 0.), (2.,2.,.1))
+            for sx, sy in ((1,1), (1,-1), (-1,1), (-1,-1))
+            for j in range(31)])
+        source = metrics._PlateSet.read(source_doc)
+        target = metrics._PlateSet.read(target_doc)
+        points = np.array([((i+.5)/8-1, (j+.5)/8-1, 0.)
+                           for i in range(16) for j in range(16)])
+        original = metrics._surface_distances
+
+        def old_source(c, r, h, source_half, ct, rt):
+            lower, certain = metrics._local_abs_lower(c,r,source_half,ct,rt)
+            with np.errstate(under="ignore"):
+                planar = np.maximum(np.maximum(lower[:,:2],0.)-h,0.)
+                axis = np.nextafter(np.maximum(planar.max(axis=1),
+                                               np.maximum(lower[:,2],0.)),0.)
+            axis = np.where(certain,axis,0.)
+            return axis, axis
+
+        pairs = [0, 0]
+        def count(mode):
+            def call(local,c,r,h,*args):
+                pairs[mode] += len(local)*len(h)
+                return original(local,c,r,h,*args)
+            return call
+
+        with (patch.object(metrics,"_surface_source_lower",new=old_source),
+              patch.object(metrics,"_surface_distances",new=count(0))):
+            previous = metrics._SurfaceDistance(source,0,target,128,None)
+            baseline = previous.nearest(points)
+        with patch.object(metrics,"_surface_distances",new=count(1)):
+            search = metrics._SurfaceDistance(source,0,target,128,None)
+            actual = search.nearest(points)
+        c,r,h,_,ct,rt = search.blocks[0]
+        dense = original(points,c,r,h,ct,rt).min(axis=1)
+        self.assertEqual(previous.seed, search.seed)
+        self.assertEqual(search.seed, (0,0))
+        self.assertTrue(np.all(search._bounds >= previous._bounds))
+        np.testing.assert_array_equal(actual.view(np.uint64),baseline.view(np.uint64))
+        np.testing.assert_array_equal(actual.view(np.uint64),dense.view(np.uint64))
+        self.assertGreater(np.ptp(actual),0.)
+        self.assertEqual(pairs, [len(points)*len(target), len(points)])
+
+        # Streaming and a non-full target tail: exactly the same original
+        # global seed, bounds, and per-point distances after reconstruction.
+        with patch.object(metrics,"_SURFACE_STREAM_TARGETS",0):
+            streamed = metrics._SurfaceDistance(source,0,target,11,None)
+            self.assertTrue(streamed._streamed)
+            np.testing.assert_array_equal(streamed._bounds,search._bounds)
+            tiled = np.concatenate([streamed.nearest(points[i:i+19])
+                                    for i in range(0,len(points),19)])
+            np.testing.assert_array_equal(tiled.view(np.uint64),dense.view(np.uint64))
+
+        # Use the real shared scorer in both directions, with the same
+        # formal rule and odd midpoint grid / partial point and plate blocks.
+        cfg = rules(volume_iou=False,surface_grid_size=5)
+        chunks = GeometryChunks(points=17,plates=11,corners=64)
+        with patch.object(metrics,"_surface_source_lower",new=old_source):
+            expected = evaluate_geometry(target_doc,source_doc,cfg,chunks=chunks)
+        self.assertEqual(evaluate_geometry(target_doc,source_doc,cfg,chunks=chunks),expected)
+
+    def test_surface_whole_source_projection_preserves_seed_and_range_errors(self):
+        from rgformer import metrics
+        # Even when the improved rejection order differs, the original
+        # first seed remains unchanged across block boundaries.
+        source = metrics._PlateSet.read(geometry(board(sizes=(2.,2.,.1))))
+        target = metrics._PlateSet.read(geometry(
+            board((2.8,2.8,0.),(2.,2.,.1)),
+            board((0.,0.,1.),(2.,2.,.1))))
+        search = metrics._SurfaceDistance(source,0,target,1,None)
+        self.assertEqual(search.seed,(0,0))
+        self.assertGreater(search._bounds[0],search._bounds[1])
+        points = np.array([[-.9,-.9,0.],[.9,.9,0.],[0.,0.,0.]])
+        np.testing.assert_array_equal(search.nearest(points),np.ones(len(points)))
+
+        # Certify whole-source bounds against the real compensated kernel
+        # for full source extents, random interior points, mixed rotations,
+        # tails and small/large finite scales.
+        rng = np.random.default_rng(327)
+        frame = rotation(.37,-.64)
+        for exponent in (-1020,-450,0,450,1017):
+            with self.subTest(exponent=exponent):
+                scale = math.ldexp(1.,exponent)
+                source_half = np.array([.4,.3,0.])*scale
+                local = np.vstack((rng.uniform(-1.,1.,(31,3))*source_half,
+                                   [[sx*source_half[0],sy*source_half[1],0.]
+                                    for sx in (-1,1) for sy in (-1,1)]))
+                centers = rng.uniform(-2.,2.,(64,3))*scale
+                frames = np.array([frame if j%3==0 else rotation(
+                    float(rng.uniform(-1,1)),float(rng.uniform(-1,1)))
+                    for j in range(len(centers))])
+                c,r,ct,rt = metrics._local_transform(
+                    np.zeros(3),frame,centers,frames,with_tails=True)
+                h = np.full((len(c),2),.03*scale)
+                old,lower = metrics._surface_source_lower(c,r,h,source_half,ct,rt)
+                actual = metrics._surface_distances(local,c,r,h,ct,rt)
+                self.assertTrue(np.any(lower>old))
+                self.assertTrue(np.all(lower>=old))
+                self.assertTrue(np.all(lower<=actual.min(axis=0)))
+
+        # A finite axis bound and even a finite improved projection do
+        # not certify a finite Euclidean upper range. The unsafe row
+        # retains the original bound; a different safe row can improve.
+        c = np.array([[2.8,2.8,0.],[1.275e308,1.275e308,0.]])
+        r = np.broadcast_to(np.eye(3),(2,3,3))
+        h = np.ones((2,2))
+        old,lower = metrics._surface_source_lower(c,r,h,np.array([1.,1.,0.]))
+        self.assertGreater(lower[0],old[0])
+        self.assertEqual(lower[1],old[1])
+        self.assertTrue(np.isfinite(lower).all())
+
+        # Real previously visited overflow: the old seed has a smaller
+        # lower bound but a larger actual point-wise upper bound than the
+        # unsafe row's single-axis bound. The new projection would skip
+        # that row without its independent finite-range certification.
+        frame = rotation(0.,math.pi/4)
+        source = metrics._PlateSet.read(geometry(board(sizes=(2.e307,2.e307,1.))))
+        target = metrics._PlateSet.read(geometry(
+            board(frame[:,2]*1.175e308,(2.e307,2.e307,1.),frame),
+            board((1.275e308,1.275e308,0.),(2.,2.,1.))))
+        local = np.array([[-9.e306,-9.e306,0.],[9.e306,9.e306,0.]])
+        with np.errstate(over="ignore",invalid="ignore",under="ignore"):
+            search = metrics._SurfaceDistance(source,0,target,2,None)
+            self.assertEqual(search.seed,(0,0))
+            with self.assertRaisesRegex(GeometryEvaluationError,"finite rectangle distance"):
+                search.nearest(local)
 
     def test_surface_diagonal_projection_keeps_bounds_and_range_fallback(self):
         from rgformer import metrics

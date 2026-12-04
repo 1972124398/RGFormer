@@ -1,3 +1,32 @@
+# RGFormer 施工证据 · v4.1.327 / EC-327
+
+## EC-327：主中面最近距离的整板多轴保守候选下界
+
+当前基线：v4.1.327 / EC-327；输入 v4.1.326 / `fc70973c7073d1e2db1f27bd77dcd9589f4802ba`（ZIP SHA256 `f71722ce4c52dfb7e0bde5a96cdf9c3ecd0762ecb02503bdafbbe3a063a7d47f`）；下一次有效生产修复为 EC-328。
+
+**本轮生产优化：主中面最近距离的整板多轴保守候选下界。** 依据 DESIGN §7.1–7.3，EC-326 的多轴投影仅在局部点组路径生效；同尺寸板件、小点块和未准入局部组的路径仍使用整板单轴下界。EC-327 复用原对称源板区间的向外投影 reach 及高/低字补偿，保持原单轴下界独立选择第一个全局精确种子；仅对真正可加强的候选逐目标核查投影、平移及未截断局部坐标范数的有限上界，允许使用原45/64两轴与36/64三轴保守投影强化整板拒绝下界。范围不确定的候选保留原单轴筛选，不强制提前访问，也不掩盖旧路径实际发生的距离错误。保留精确距离、原候选块和种子顺序、缓存、局部点组、严格比较、取消、原积分顺序、C/Q/F、双向距离、容差、best、材料 IoU、正式网络、配置及公开接口。
+
+**实测与验证状态：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5。新增2项真实专项及 EC-326 局部剪枝专项共3项全部通过（0.261s）；直接相关 `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation` 共101项，100通过、1项 CUDA BF16 设备条件跳过、0失败/错误，13.199s，退出码0。实际上传 EC-326 原生产搜索与修改后 EC-327 生产搜索，在默认16×16中点网格、125个同尺寸目标（一个部分重叠的真实最近板与124个斜向分离板）、目标块128上，精确点板计算量32,000→256（下降99.20%），窄相位调用2→1，256个 FP64 最短距离逐位相同，SHA256 `4f9279204aa3cac8b7a2b6e3d5df7489938babe105ec7a53d6634377147687ec`。新专项另与原单轴规则和完整穷举距离、流式缓存及共享双向评价对照；真实极端距离溢出仍报错。合成计数不代表实际端到端速度、RSS 或训练学习收益；未做墙钟性能对比。非项目 spreadsheet runtime 启动预热告警未影响 unittest 实际退出。
+
+**剩余边界：** 整板投影必须具有足够的多轴共同分离且通过逐目标有限上界认证才可能改善原筛选。重叠、单轴主导、极小尺度或范围不确定时可能无收益，附加向量工作有成本；保守未截断坐标范数上界可能拒绝某些本可安全加强的候选；最坏复杂度不变。保守权重和有限性认证不是距离近似、几何容差、积分网格或板数限制。目标平台正常 binary64 舍入及 hypot 精度、Windows/NumPy、真实板数分布的端到端评价时间和 RSS 仍须验证，不承诺普遍提速或实际 RSS 降低。目标 Windows/Python3.11/PyTorch2.10.0 cu128、CUDA BF16、真实长模型/数据库、完整 test_core、TensorBoard/第三方 PLY 与 P5 集中待验；保留 EC-01 至 EC-326 全部有效待验。
+
+### 施工依据与生产实现
+
+- `rgformer/metrics.py` 将原 `_local_abs_lower` 的向外区间计算提取为 `_local_abs_interval`，同时返回既有绝对值下界和投影 reach；材料调用原包装接口，计算行为保持。新 `_surface_source_lower` 独立返回旧种子下界及新拒绝下界；平面残差再向零舍入后才计算候选多轴投影。对确有改善且原区间确定的目标逐行用 |中心高字|+reach+|中心低字| 向外舍入包围局部坐标，对未截断坐标范数取向外上界，任一非有限则不加强该目标。多轴投影保留 EC-326 的严格小于1的 L2 权重与次正规回退；有限但无法认证上界的候选保留原单轴下界。
+- `_SurfaceDistance` 全局 seed 始终由原单轴下界首次严格最小者选出，不以新下界重排序，不改变各目标块的完整变换校验、stream 缓存、候选访问或 `nearest` 内原局部窄相位。新增整板筛选适用于此前未准入局部分组的同尺寸及小点块；不改变各源板面积积分、原点索引和双向距离公式。
+- `tests/geometry_metrics.py` 新增两个真实生产专项：默认网格同尺寸125目标的实际点板对计数、逐位全精确对照、强制流式缓存和非满尾块、正式共享双向评价；原种子排序不同于强化下界时保持种子、混合旋转及补偿宽指数全源区间与精确核对照、逐目标范围不确定保留及真实窄相位溢出。原 EC-326 局部投影专项隔离本轮整板筛选，确保仍验证其本来的局部改善；全部旧测试保留。
+- 自主选择本 EC：将此前的保守投影改善扩展到默认主指标的整板候选筛选，尤其同尺寸板件；不修改正式规范、配置、网络或训练语义，不增加工程性门禁。
+
+### 专项入口
+
+- `tests.geometry_metrics.TestSurfaceMetrics.test_surface_whole_source_projection_prunes_same_size_targets`
+- `tests.geometry_metrics.TestSurfaceMetrics.test_surface_whole_source_projection_preserves_seed_and_range_errors`
+- `tests.geometry_metrics.TestSurfaceMetrics.test_surface_diagonal_projection_prunes_exact_pairs`（保留局部投影独立覆盖）
+- `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`
+- `python -m unittest -v test_core`（统一待验）
+
+---
+
 # RGFormer 施工证据 · v4.1.326 / EC-326
 
 ## EC-326：主中面最近距离的多轴保守投影下界

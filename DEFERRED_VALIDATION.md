@@ -1,6 +1,6 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.326 / EC-326。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.327 / EC-327。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
@@ -3109,5 +3109,22 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu（CUDA 不可用），Geometry EMA �
 
 - `tests.geometry_metrics.TestSurfaceMetrics.test_surface_diagonal_projection_prunes_exact_pairs`
 - `tests.geometry_metrics.TestSurfaceMetrics.test_surface_diagonal_projection_keeps_bounds_and_range_fallback`
+- `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`
+- `python -m unittest -v test_core`（统一待验）
+
+## EC-327 · 主中面最近距离的整板多轴保守候选下界
+
+**实测与验证状态：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5。新增2项真实专项及 EC-326 局部剪枝专项共3项全部通过（0.261s）；直接相关 `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation` 共101项，100通过、1项 CUDA BF16 设备条件跳过、0失败/错误，13.199s，退出码0。实际上传 EC-326 原生产搜索与修改后 EC-327 生产搜索，在默认16×16中点网格、125个同尺寸目标（一个部分重叠的真实最近板与124个斜向分离板）、目标块128上，精确点板计算量32,000→256（下降99.20%），窄相位调用2→1，256个 FP64 最短距离逐位相同，SHA256 `4f9279204aa3cac8b7a2b6e3d5df7489938babe105ec7a53d6634377147687ec`。新专项另与原单轴规则和完整穷举距离、流式缓存及共享双向评价对照；真实极端距离溢出仍报错。合成计数不代表实际端到端速度、RSS 或训练学习收益；未做墙钟性能对比。非项目 spreadsheet runtime 启动预热告警未影响 unittest 实际退出。
+
+**剩余边界：** 整板投影必须具有足够的多轴共同分离且通过逐目标有限上界认证才可能改善原筛选。重叠、单轴主导、极小尺度或范围不确定时可能无收益，附加向量工作有成本；保守未截断坐标范数上界可能拒绝某些本可安全加强的候选；最坏复杂度不变。保守权重和有限性认证不是距离近似、几何容差、积分网格或板数限制。目标平台正常 binary64 舍入及 hypot 精度、Windows/NumPy、真实板数分布的端到端评价时间和 RSS 仍须验证，不承诺普遍提速或实际 RSS 降低。目标 Windows/Python3.11/PyTorch2.10.0 cu128、CUDA BF16、真实长模型/数据库、完整 test_core、TensorBoard/第三方 PLY 与 P5 集中待验；保留 EC-01 至 EC-326 全部有效待验。
+
+- 目标 Windows/NumPy 统一复验相近尺寸、局部分组与非分组、小点块、旋转补偿、斜向双/三轴分离、极大/次正规尺度、原单轴种子及有限范围认证。对照逐点最小距离、C/Q/F、双向距离、真溢出、取消及正式/独立评价一致性。
+- 在真实长模型与真实板件分布下对照原整板筛选和当前实现的精确候选量、实际端到端耗时及 RSS，包含高度重叠、低选择性以及流式块。附加区间工作可能增加耗时；保留全量 test_core、CUDA BF16、P5 及全部此前有效待验，不要求用户逐轮分散测试。
+
+### 专项入口
+
+- `tests.geometry_metrics.TestSurfaceMetrics.test_surface_whole_source_projection_prunes_same_size_targets`
+- `tests.geometry_metrics.TestSurfaceMetrics.test_surface_whole_source_projection_preserves_seed_and_range_errors`
+- `tests.geometry_metrics.TestSurfaceMetrics.test_surface_diagonal_projection_prunes_exact_pairs`（保留局部投影独立覆盖）
 - `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`
 - `python -m unittest -v test_core`（统一待验）
