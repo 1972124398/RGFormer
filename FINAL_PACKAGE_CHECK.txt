@@ -7,12 +7,13 @@ RGFormer v4.1.346 / EC-346 — 实际生产施工交付
 版本同步：VERSION、rgformer/__init__.py、AGENTS.md、README.md、PROJECT_STATUS.md、CONSTRUCTION_REPORT.md、DEFERRED_VALIDATION.md。
 正式规范、默认/诊断配置、模型数学、数据契约、历史 Git 提交及既有测试保持；无真实数据或权重。
 下一次实际生产施工为 EC-347。
+交付 Git HEAD（施工提交 + 清单维护提交）：e95fcbc（完整对象 ID 见随包 Git 仓库）；EC-346 生产施工提交：f0f2862。
 
 本轮实际相关 CPU 回归
 Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0 / PyYAML 6.0.3。
 `OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`：150 项全部通过，1 项目标 CUDA BF16 条件跳过，0 失败/错误，15.605s，退出码 0。
 新增 LRU 专项及三项原缓存/积分生命周期专项 4/4 通过。
-`python tools/check_package.py --fixtures-only`、Git 完整性、最终哈希及全新目录解包核验在交付整理阶段记录实际结果。
+`python tools/check_package.py` 实际通过：99 个文件哈希、SQLite 人工数据库及 6 组几何样例。`git fsck --full` 通过，提交后 `git status --short` 干净。全新目录解包后的 Git/哈希核验随最终 ZIP 交付前执行。
 
 EC-346 只将完全拒绝的精确范围元数据缓存限制为独立 64 项 LRU。超限淘汰只导致原范围未来重新计算，不改变精确成员判定、首覆盖顺序、PCG64 抽样/消耗、积分权重或 IoU 数学。此为缓存元数据项数上限，不代表整个评分流程固定内存上限；未测真实 RSS 或端到端耗时。
 
