@@ -2,6 +2,20 @@
 
 本文件只保留当前基线及最近有效 EC 的摘要。EC-347 及此前的完整施工报告、历史检查输出和旧版记录均由 Git 历史追溯，不再持续累积到活动文档。
 
+## R04 / EC-354 · 恢复原生激活函数
+
+**生产变化：**
+
+- `components.py` 的 Softplus、Tanh、Sigmoid、SiLU 和 exact GELU 回到原生 PyTorch 前向及普通一阶反向；配置激活使用无参数原生 Module。移除五个专用 autograd.Function 及无消费者的 Tanh/SiLU/GELU 补偿函数；兼容函数名仍可用，但不再执行旧补偿。
+- GC/CGC 几何核、GC 边权、GRC、GroupResidualGate、CA、Decoder ChannelGate、SwiGLU 和连续 U 更新接入原生激活；正尺寸仍为 FP32 Softplus + floor，EOS 普通 Softplus 路径同样迁移。原有 mask、BF16/FP32 边界、GELU `approximate="none"`、MLP 最后一层、参数初始化和 state_dict 键/形状不变。
+- 尚被 EOS direction、Geometry EMA 互补融合以及旧池化/归约使用的私有辅助保留，按相应后续轮迁移；本轮不改变其独立融合、归约或损失数学，不提前实施 R05/R06。原生饱和产生的零导数是本计划预期，不再承诺极端尾部/驻点补偿或混合高阶 AD。
+
+**实际验证：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0，CUDA 不可用。17 项直接相关 CPU 测试通过，无失败、无跳过；覆盖上述真实路径、普通及饱和激活的一阶反向、FP32/BF16、掩码、checkpoint、跨步输入梯度和原生尺寸/EOS 梯度。旧激活极端恢复及高阶专项在直接相关测试中退出；未运行全部历史测试。GC/CGC 普通梯度对照中，epsilon 量级描述子的近零梯度采用 `1e-8` 绝对容差（最初 FP64 对照在约 `1e-8` 的梯度上出现约 `1e-9` 的 FP32 差值）；没有调整生产公式。另以相同 seed=354 构建并初始化 EC-353 与本轮 smoke 模型，1387 个 state_dict 键的名称、顺序、形状、dtype、初始值完全一致，本轮整网 strict=True 加载旧 state_dict 成功。
+
+现有 `diagnose.py train --config configs/smoke.yaml --device cpu --ema-device cpu --updates 1 --skip-generation` 在独立临时目录实际完成 1 次 update（版本递增前执行）。`status=completed`，抽取 `sample_004`（64 有效点、1 参考板）和 `sample_005`（3 有效点、2 参考板），2 次 backward、1 次 AdamW step、Weight EMA 已更新。总 loss `0.4004482925`、Plate `0.2877392918`、EOS `1.1270900369`、grad_norm `0.2804075480`，与 R01–R03 记录一致。CPU 更新区间 `1.374 s`（2 CPU threads，本轮不作性能比较）。生成按要求跳过；不能证明自主 EOS、真实学习、收敛、正式模型容量或 CUDA 性能。未将临时权重/诊断输出纳入 ZIP。
+
+**下一轮：** R05 / EC-355 / v4.1.355，恢复标准 LayerNorm。
+
 ## R03 / EC-353 · 精度上下文与普通反向 checkpoint
 
 **生产变化：** 新的 `_precision.py` 统一 `sample_autocast` 和 `fp32`，训练 N+1 前向和共享生成分别使用单样本上下文；损失在外部 FP32 区域计算，backward 在样本 autocast 之外。模型、几何、采样及旧辅助的局部禁用 autocast 迁移至同一入口，所有原显式转换、CPU float64 评价、缓存策略和 dtype 保持；`components.fp32` 保留兼容导入，不提供第二套实现。`_activation_checkpoint.py` 不再访问 forward AD 私有 level；整网 training 与配置决定执行请求，grad-enabled 决定是否重算。阶段冻结的子模块虽为 eval 模式，仍在根模块训练时按请求进行原生非重入 checkpoint，保持输入梯度和原有有效的无图跳过条件。GC/Attention 分块、结构 U、双记忆、固定 K/V、跨步历史和 RNG 保持；拆分静态分块的几何资格与执行门控，避免重复选择逻辑。未改网络层数、训练目标、模型参数键、配置、CLI、数据和文件 schema。
@@ -83,4 +97,4 @@ python diagnose.py train --config "configs/smoke.yaml" --device cpu --ema-device
 
 ## 当前施工判断
 
-EC-353 是当前生产基线，EC-350 是本计划的历史功能基线。项目已有主要网络、训练、评价、生成和部署模块，但真实学习、目标 GPU、正式容量和真实数据训练尚未完成验收。后续按 v4.1 计划推进代码精简与训练实用化，不以继续扩张专项验证作为目标。
+EC-354 是当前生产基线，EC-350 是本计划的历史功能基线。项目已有主要网络、训练、评价、生成和部署模块，但真实学习、目标 GPU、正式容量和真实数据训练尚未完成验收。后续按 v4.1 计划推进代码精简与训练实用化，不以继续扩张专项验证作为目标。

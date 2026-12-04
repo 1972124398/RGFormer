@@ -2400,9 +2400,8 @@ class TestStructureMemory(unittest.TestCase):
 
     def test_reference_update_saturated_tanh_checkpoint_autocast(self):
         from torch.utils.checkpoint import checkpoint
-        # The actual layer's last reference affine produces saturated
-        # finite values. The original FP32 tanh forward is retained, but
-        # the reference-update parameters must still receive its slope.
+        # Exercise ordinary and saturated FP32 tanh in the real U update.
+        # Native saturation may zero the derivative; ordinary lanes stay live.
         for autocast in (False, True):
             for use_checkpoint in (False, True):
                 with self.subTest(autocast=autocast, checkpoint=use_checkpoint):
@@ -2413,7 +2412,7 @@ class TestStructureMemory(unittest.TestCase):
                     bias = layer.reference_update.last.bias
                     with torch.no_grad():
                         layer.reference_update.last.weight.zero_()
-                        bias.copy_(torch.tensor([10., -10., 20.]))
+                        bias.copy_(torch.tensor([1., -2., 20.]))
                     before = u.detach().clone()
                     args = (z, u, mask, obs.features, obs.xyz, obs.mask, 2, 2)
                     with torch.autocast(device_type="cpu", dtype=torch.bfloat16,
@@ -2427,15 +2426,16 @@ class TestStructureMemory(unittest.TestCase):
                     self.assertEqual(updated.dtype, torch.float32)
                     weight = torch.tensor([1., -2., .5]).expand_as(updated)
                     (updated * weight).sum().backward()
-                    r = torch.exp(-2 * bias.detach().double().abs())
-                    slope = 4 * r / (1 + r)**2
-                    per_token = (weight.double() * layer.reference_step * slope).float()
+                    direct = bias.detach().expand_as(updated).clone().requires_grad_()
+                    per_token, = torch.autograd.grad(
+                        direct.tanh(), direct, weight * layer.reference_step)
                     if autocast:
                         # The final feature Linear's BF16 output is cast
                         # to FP32 before tanh; its backward casts back.
                         per_token = per_token.bfloat16().float()
                     expected = per_token.sum(dim=(0, 1))
-                    self.assertTrue((bias.grad != 0).all())
+                    self.assertTrue((bias.grad[:2] != 0).all())
+                    self.assertEqual(bias.grad[2].item(), 0.)
                     torch.testing.assert_close(bias.grad, expected,
                                                rtol=0.009 if autocast else 4e-6,
                                                atol=1e-22)

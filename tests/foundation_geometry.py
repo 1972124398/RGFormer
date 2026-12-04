@@ -1055,135 +1055,27 @@ class TestPlateGeometry(unittest.TestCase):
         s.sum().backward()
         self.assertTrue(torch.isfinite(raw.grad).all())
 
-    def test_size_softplus_vjp_full_range(self):
-        # Finite positive sizes can have an overflowing or prematurely
-        # rounded native SoftplusBackward derivative. Test the actual
-        # geometry API against a double-precision analytic reference.
-        raw = torch.tensor([[-80., -81., -90., -100., -110., -150.],
-                            [-170., -190., -192., -200., 20., 21.],
-                            [-3e38, 3e38, -2., 0., 2., 19.]],
-                           requires_grad=True)
-        g = torch.tensor([[1e30, -1e30, 1e30, -1e30, 1e30, -1e30],
-                          [3e38, -3e38, 3e38, 3e38, -1e30, 1e30],
-                          [3e38, -3e38, 1e-30, -3e38, 3e38, 1e30]])
-        floor = 1e-6
-        with torch.autocast("cpu", dtype=torch.bfloat16):
-            size = positive_size(raw, floor)
-        self.assertEqual(size.dtype, torch.float32)
-        with torch.no_grad():
-            expected_size = torch.nn.functional.softplus(raw) + floor
-            torch.testing.assert_close(size, expected_size, rtol=0., atol=0.)
-            torch.testing.assert_close(positive_size(raw, floor), expected_size,
-                                       rtol=0., atol=0.)
-            x64 = raw.double()
-            slope = torch.where(x64 > 20., 1., torch.sigmoid(x64))
-            expected = (g.double() * slope).float()
-        actual, = torch.autograd.grad(size, raw, g)
-        self.assertTrue(torch.isfinite(actual).all())
-        torch.testing.assert_close(actual, expected, rtol=3e-6, atol=0.)
-        self.assertTrue((actual[0, 1:] != 0).all())
-        self.assertTrue((actual[1, :3] != 0).all())
-        self.assertEqual(actual[1, 3].item(), 0.)
-
-    def test_size_softplus_positive_tail_vjp_and_curvature(self):
-        # The still nonlinear upper branch is different from the x>20
-        # native linear branch. Its slope is near one, but its small
-        # complement and curvature are both real and representable.
-        below8 = torch.nextafter(torch.tensor(8.), torch.tensor(-math.inf))
-        above20 = torch.nextafter(torch.tensor(20.), torch.tensor(math.inf))
-        x = torch.tensor([[below8, 8., 12., 16.5, 16.7, 17.],
-                          [17.25, 17.5, 18., 19., 20., above20]]
-                         ).T.detach().requires_grad_()
-        g = torch.tensor([[1., -1., 3e38, 1., -1., 1.],
-                          [1., -3e38, 2e30, -1., 1., -1.]]).T
-        with torch.autocast("cpu", dtype=torch.bfloat16):
-            size = positive_size(x, 1e-6)
-        self.assertEqual(size.dtype, torch.float32)
-        torch.testing.assert_close(size, torch.nn.functional.softplus(x) + 1e-6,
-                                   rtol=0., atol=0.)
-        actual, = torch.autograd.grad(size, x, g, create_graph=True)
-        curvature, = torch.autograd.grad(actual.sum(), x)
-        with torch.no_grad():
-            x64, g64 = x.double(), g.double()
-            t = torch.exp(-x64)
-            reference = torch.where(x64 > 20., g64,
-                                    g64 - g64 * t / (1. + t))
-            reference_curvature = torch.where(
-                x64 > 20., 0., g64 * t / (1. + t).square())
-            upper = x >= 8.
-        # Chosen stored inputs expose a one-word premature saturation
-        # in the old path. Require the independent rounded VJP exactly.
-        torch.testing.assert_close(actual[upper], reference.float()[upper],
-                                   rtol=0., atol=0.)
-        torch.testing.assert_close(curvature[upper],
-                                   reference_curvature.float()[upper],
-                                   rtol=2e-6, atol=0.)
-        torch.testing.assert_close(actual[~upper], reference.float()[~upper],
-                                   rtol=2e-7, atol=0.)
-        torch.testing.assert_close(curvature[~upper],
-                                   reference_curvature.float()[~upper],
-                                   rtol=5e-4, atol=0.)
-        self.assertTrue((curvature[(x >= 16.5) & (x <= 20.)] != 0).all())
-        self.assertEqual(curvature[-1, 1].item(), 0.)
-
-        # Both actual size heads and thickness consume the shared path.
-        raw = torch.tensor([[0., 0., 0., 1., 0., 0., 0., 1., 0.,
-                             16.5, 17., 17.25]], requires_grad=True)
-        with torch.autocast("cpu", dtype=torch.bfloat16):
-            plate = parameterize_plate(raw, 1e-6)
-            total = plate.extent.sum() + plate.thickness.sum()
-        gradient, = torch.autograd.grad(total, raw, create_graph=True)
-        hessian, = torch.autograd.grad(gradient[:, 9:].sum(), raw)
-        z = torch.exp(-raw.detach()[:, 9:].double())
-        torch.testing.assert_close(gradient[:, 9:], (1. - z/(1. + z)).float(),
-                                   rtol=0., atol=0.)
-        torch.testing.assert_close(hessian[:, 9:], (z/(1. + z).square()).float(),
-                                   rtol=2e-6, atol=0.)
-        self.assertTrue((hessian[:, 9:] > 0).all())
-
-        # Signed zero, true nonfinite inputs/upstreams, and the original
-        # nonlinear/linear boundary must not be sanitized by the repair.
-        z = torch.tensor([17., 17., 17., 20., 20., math.inf, math.nan],
-                         requires_grad=True)
-        h = torch.tensor([-0., 0., math.inf, -math.inf, math.nan, 1., 1.])
-        grad, = torch.autograd.grad(positive_size(z, 1e-6), z, h)
-        self.assertTrue(torch.signbit(grad[0]))
-        self.assertFalse(torch.signbit(grad[1]))
-        self.assertEqual(grad[2].item(), math.inf)
-        self.assertEqual(grad[3].item(), -math.inf)
-        self.assertTrue(torch.isnan(grad[[4, 6]]).all())
-        self.assertEqual(grad[5].item(), 1.)
-
-    def test_size_softplus_ordinary_second_derivative_and_nonfinite(self):
-        raw = torch.tensor([-3., -.4, 0., .7, 4., 21.], requires_grad=True)
-        ref = raw.detach().double().requires_grad_()
-        g = torch.tensor([.3, -.7, 1.2, -1., .9, .5])
-        direction = torch.tensor([.5, .9, -.3, .2, -.1, .6])
-        actual, = torch.autograd.grad(positive_size(raw, 1e-6), raw, g,
-                                       create_graph=True)
-        expected, = torch.autograd.grad(torch.nn.functional.softplus(ref), ref,
-                                         g.double(), create_graph=True)
-        second, = torch.autograd.grad((actual * direction).sum(), raw)
-        expected_second, = torch.autograd.grad(
-            (expected * direction.double()).sum(), ref)
-        torch.testing.assert_close(actual, expected.float(), rtol=2e-6, atol=0.)
-        torch.testing.assert_close(second, expected_second.float(),
-                                   rtol=3e-6, atol=1e-8)
-
-        # Keep non-finite forward semantics and do not sanitize a
-        # non-finite upstream gradient. The caller still guards raw sizes.
-        bad = torch.tensor([float("nan"), -float("inf"), float("inf"),
-                            -110., 20., -3.], requires_grad=True)
-        g = torch.tensor([1., 1., 1., float("inf"), float("nan"), 2.])
-        size = positive_size(bad, 1e-6)
-        with torch.no_grad():
-            native = torch.nn.functional.softplus(bad) + 1e-6
-        torch.testing.assert_close(size, native, rtol=0., atol=0., equal_nan=True)
-        grad, = torch.autograd.grad(size, bad, g)
-        self.assertFalse(torch.isfinite(grad[[0, 3, 4]]).any())
-        self.assertEqual(grad[1].item(), 0.)
-        self.assertEqual(grad[2].item(), 1.)
-        torch.testing.assert_close(grad[5], 2 * torch.sigmoid(bad[5]))
+    def test_size_softplus_native_fp32_value_and_gradient(self):
+        for dtype in (torch.float32, torch.bfloat16):
+            raw = torch.tensor([-20., -8., -2., 0., 2., 19., 20., 21.],
+                               dtype=dtype, requires_grad=True)
+            ref = raw.detach().clone().requires_grad_()
+            with torch.autocast("cpu", dtype=torch.bfloat16):
+                size = positive_size(raw, 1e-6)
+            expected = torch.nn.functional.softplus(ref.float()) + 1e-6
+            self.assertEqual(size.dtype, torch.float32)
+            torch.testing.assert_close(size, expected, rtol=0., atol=0.)
+            self.assertTrue((size >= 1e-6).all())
+            g = torch.linspace(-1., 1., size.numel())
+            actual, = torch.autograd.grad(size, raw, g)
+            want, = torch.autograd.grad(expected, ref, g)
+            self.assertTrue(torch.isfinite(actual).all())
+            torch.testing.assert_close(actual, want, rtol=0., atol=0.)
+            self.assertEqual(actual.dtype, dtype)
+        bad = torch.tensor([float("nan"), -float("inf"), float("inf")])
+        torch.testing.assert_close(positive_size(bad, 1e-6),
+                                   torch.nn.functional.softplus(bad) + 1e-6,
+                                   rtol=0., atol=0., equal_nan=True)
 
     @staticmethod
     def plate():

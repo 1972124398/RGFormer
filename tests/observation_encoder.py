@@ -7478,14 +7478,14 @@ class TestObservationPaddingIsolation(unittest.TestCase):
 
 
 class TestObservationHierarchy(unittest.TestCase):
-    def test_saturated_grc_local_residual_gate(self):
+    def test_grc_local_residual_gate_gradient(self):
         from rgformer.config import effective_encoder_stage
         cfg = effective_encoder_stage(self.model,0)
         cfg.update(local_conv_layers=0, neighbors=[1], dropout=0.)
         cfg["channel_attention"].update(enabled=True,type="eca")
         cfg["geometry_ema"]["enabled"] = False
         cfg["global_attention"]["enabled"] = False
-        cfg["local_gate"].update(enabled=True,hidden_dims=[],bias_init=20.)
+        cfg["local_gate"].update(enabled=True,hidden_dims=[],bias_init=2.)
         module = GRCBlock(cfg,0.).eval()
         with torch.no_grad():
             module.local_gate.last.weight.zero_()

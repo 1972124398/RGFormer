@@ -18,7 +18,7 @@ from .attention import (SpatialAttention, _attention_sdpa, prepare_attention_fea
 from ._precision import fp32
 from .components import (GroupResidualGate, LayerScale, MLP, RangeSafeLayerNorm, SwiGLU,
                          activation, feature_stack, four_corner_mean,
-                         learned_gate_sigmoid, zero_invalid)
+                         zero_invalid)
 from .geometry import (Plate, history_geometry, parameterize_plate, size_initial_bias,
                        spatial_dot3, spatial_norm)
 from .numeric_contract import require_fp32_scalar
@@ -176,7 +176,7 @@ class ChannelGate(nn.Module):
             return x
         logits = self.mlp(x)
         with fp32(x):
-            return (x.float() * (2 * learned_gate_sigmoid(logits.float()))).to(x.dtype)
+            return (x.float() * (2 * torch.sigmoid(logits.float()))).to(x.dtype)
 
 
 class HistoryAttention(nn.Module):

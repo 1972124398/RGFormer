@@ -20,7 +20,7 @@ from .attention import (AttentionKeyLayout, SpatialAttention, prepare_attention_
 from ._precision import fp32
 from .components import (ChannelAttention, DropPath, GroupResidualGate,
                          LayerScale, MLP, RangeSafeLayerNorm, SwiGLU, gather_tokens,
-                         learned_gate_sigmoid, zero_invalid)
+                         zero_invalid)
 from .config import effective_encoder_stage, effective_module_gc
 from .convolution import GeometryConvolution
 from .data import derive_seed, sample_batched
@@ -230,7 +230,7 @@ class GRCBlock(nn.Module):
             logits = self.local_gate(torch.cat((normalized, stat), dim=-1),
                                      valid=mask)
             with fp32(logits):
-                gate = learned_gate_sigmoid(logits.float())
+                gate = torch.sigmoid(logits.float())
             local = local * gate.to(local.dtype)
         return self._residual(x, local, self.local_scale, mask)
 

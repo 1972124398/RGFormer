@@ -2,14 +2,14 @@
 
 ## 当前基线
 
-- 工程版本：`4.1.353`
-- 当前生产基线：`EC-353`（历史功能基线 EC-350）
+- 工程版本：`4.1.354`
+- 当前生产基线：`EC-354`（历史功能基线 EC-350）
 - 历史功能基线 Git commit：`05d1fa1b726ef958742b2fe87722c4c689797bdc`
-- 本轮输入包 Git HEAD：`127cb8e425574f10e870ce22f3cf1b3e113225d5` (EC-352).
-- 下一轮：`R04 / EC-354 / v4.1.354`
+- 本轮输入包 Git HEAD：`117230ad760db9481505531538dd4e6330a3f940` (EC-353).
+- 下一轮：`R05 / EC-355 / v4.1.355`
 - 唯一执行计划：`RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md`
 
-R01–R03 / EC-351–353 are complete. R03 shares the sample autocast and FP32 context, removes private forward-AD checkpoint dispatch, and preserves native non-reentrant RNG-preserving replay and live input gradients even in frozen eval-mode children of a training model. Seven directly relevant CPU tests and one actual smoke optimizer update completed. CUDA/real-data learning and formal capacity remain open; continue with R04. See PROJECT_STATUS.md, CONSTRUCTION_REPORT.md and DEFERRED_VALIDATION.md.
+R01–R04 / EC-351–354 are complete. R04 restores native PyTorch activations (exact GELU, SiLU, tanh, sigmoid, FP32 Softplus), removes standalone custom activation backward/JVP, and preserves geometry precision, masks and parameter ownership. Legacy helpers for existing fusion, reductions and EOS direction remain until their scheduled migration. Seventeen relevant CPU tests, strict old smoke state_dict loading, and one real CPU optimizer update completed. Target CUDA, real-data learning and formal capacity remain open; continue with R05 (standard LayerNorm). See PROJECT_STATUS.md, CONSTRUCTION_REPORT.md and DEFERRED_VALIDATION.md.
 
 ## 必读顺序
 
@@ -72,7 +72,7 @@ R01 / EC-351 is the planned baseline task and is now complete; the command below
 python diagnose.py train --config "configs/smoke.yaml" --device cpu --ema-device cpu --updates 1 --skip-generation --output "runs/diag_r01"
 ```
 
-The actual sample identities, configuration, update, loss, grad_norm and environment are recorded below. Generation was intentionally skipped; proceed with R04–R80 according to the plan.
+The actual sample identities, configuration, update, loss, grad_norm and environment are recorded below. Generation was intentionally skipped; proceed with R05–R80 according to the plan.
 
 ### Actual R01 result
 

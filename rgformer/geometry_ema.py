@@ -24,7 +24,7 @@ from .components import (
     _gate_slope_product_digits, _product_row_digits, _SelectedGradientValues,
     _stored_fp32_nonzero, _WEIGHTED_REPAIR_ITEMS,
     fp32_complementary_gate_fusion, fp32_gate_affine, fp32_softmax,
-    learned_gate_sigmoid, masked_mean, zero_invalid,
+    masked_mean, zero_invalid,
 )
 
 
@@ -187,7 +187,7 @@ class _GeometryEMAFusedFeatureVJP(torch.autograd.Function):
             dl = _complementary_gate_logit_vjp(logits, a, z, g, valid)
             da = dz = dscale = dbias = None
             if ctx.needs_input_grad[1] or ctx.needs_input_grad[2]:
-                gate = learned_gate_sigmoid(logits)
+                gate = torch.sigmoid(logits)
                 upstream = g.transpose(-2, -1)
                 def feature_vjp(p, q, messages, coefficient):
                     # Keep the ordinary EC-248 path and live graph.

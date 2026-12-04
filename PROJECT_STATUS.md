@@ -4,16 +4,23 @@
 
 | 项目 | 状态 |
 |---|---|
-| 工程版本 | `4.1.353` |
-| 当前生产基线 | `EC-353` |
-| 本轮输入 Git commit | `127cb8e425574f10e870ce22f3cf1b3e113225d5` |
-| 最近完成 | `R03 / EC-353 / v4.1.353` |
-| 下一轮计划 | `R04 / EC-354 / v4.1.354` |
+| 工程版本 | `4.1.354` |
+| 当前生产基线 | `EC-354` |
+| 本轮输入 Git commit | `117230ad760db9481505531538dd4e6330a3f940` |
+| 最近完成 | `R04 / EC-354 / v4.1.354` |
+| 下一轮计划 | `R05 / EC-355 / v4.1.355` |
 | 唯一施工计划 | `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md` |
 | 正式技术规范 | `RGFormer_DESIGN_v4.1.1.md` |
 | 正式数据规范 | `RGFormer_DATA_SPEC_v1.1.1.md` |
 
 R01 已完成一次真实 CPU smoke optimizer update。未修改模型数学、网络结构、正式配置、CLI 或数据契约；版本递增用于记录计划内的训练基线施工，不代表模型已经学会。
+
+## R04 实际施工结果
+
+- `components.py` 的 Softplus、Tanh、Sigmoid、SiLU 和 exact GELU 回到原生 PyTorch 前向及普通一阶反向；配置激活使用无参数原生 Module。移除五个专用 autograd.Function 及无消费者的 Tanh/SiLU/GELU 补偿函数；兼容函数名仍可用，但不再执行旧补偿。
+- GC/CGC 几何核、GC 边权、GRC、GroupResidualGate、CA、Decoder ChannelGate、SwiGLU 和连续 U 更新接入原生激活；正尺寸仍为 FP32 Softplus + floor，EOS 普通 Softplus 路径同样迁移。原有 mask、BF16/FP32 边界、GELU `approximate="none"`、MLP 最后一层、参数初始化和 state_dict 键/形状不变。
+- 尚被 EOS direction、Geometry EMA 互补融合以及旧池化/归约使用的私有辅助保留，按相应后续轮迁移；本轮不改变其独立融合、归约或损失数学，不提前实施 R05/R06。原生饱和产生的零导数是本计划预期，不再承诺极端尾部/驻点补偿或混合高阶 AD。
+- 17 项直接相关 CPU 测试通过（包括普通/饱和输入、FP32/BF16、真实 GC/CGC/门控、增量缓存、N+1 反向和冻结 Decoder）。相同 seed 的 EC-353/EC-354 smoke 整网初始化逐张量相同，1387 个 state_dict 键严格加载成功。真实 CPU smoke 完成一次 AdamW/Weight EMA 更新；目标 CUDA、正式容量及真实学习待验证。
 
 ## R03 实际施工结果
 
@@ -58,6 +65,7 @@ R01 已完成一次真实 CPU smoke optimizer update。未修改模型数学、�
 
 | 版本 / EC | 实际结果 | 尚未证明的内容 |
 |---|---|---|
+| v4.1.354 / EC-354 | 原生激活；17 项 CPU 相关测试通过，旧整网 smoke 权重 strict 加载成功，真实 AdamW/EMA update 完成 | 目标 CUDA/BF16、正式容量、自主 EOS 学习、真实数据 |
 | v4.1.353 / EC-353 | 共享精度上下文、普通反向 checkpoint；7 项 CPU 相关测试通过，真实 smoke update 完成 | 目标 CUDA/BF16、正式容量、自主 EOS 学习、真实数据 |
 | v4.1.352 / EC-352 | 配置与阶段边界收敛；17 项直接相关测试通过；CPU smoke 再次完成真实 update | 目标 Windows/CUDA、正式容量、真实学习、生成 |
 | v4.1.351 / EC-351 | CPU smoke 真实完成 1 次 optimizer update；2 个样本抽取，AdamW 与 Weight EMA 均执行 | 单样本学习、EOS、目标 CUDA、正式容量及真实数据效果 |
@@ -89,9 +97,9 @@ R01 已完成一次真实 CPU smoke optimizer update。未修改模型数学、�
 - 已嵌入唯一施工方案 v4.1，替代活动目录中的旧 v3.1 方案。
 - 已将活动状态、近期报告和待验事项压缩为当前有效信息。
 - 旧审计清单、重复施工检查报告、旧方案及样例校验脚本退出活动目录；Git 历史仍可追溯。
-- 现有测试源码暂时保留，待生产实现按 R04–R73 迁移后，在 R74 统一精简，避免提前删除仍有关联的回归依据。
-- `VERSION` 与 `rgformer.__version__` 已更新为 `4.1.353`。
+- 现有测试源码暂时保留，待生产实现按 R05–R73 迁移后，在 R74 统一精简，避免提前删除仍有关联的回归依据。
+- `VERSION` 与 `rgformer.__version__` 已更新为 `4.1.354`。
 
-## 下一步：R04 / EC-354
+## 下一步：R05 / EC-355
 
-按 v4.1 计划恢复原生激活函数，范围为 `components.py` 中 `fp32_softplus`、`learned_tanh`、`learned_gate_sigmoid`、`learned_silu`、`learned_gelu`、`activation` 及直接生产调用方。保持正常一阶梯度、原激活参数和 GELU approximate、FP32 关键位置、dtype、MLP 形状及 state_dict；不提前修改后续损失或 LayerNorm 数学。仍有旧消费者的私有辅助暂留至对应迁移轮。
+按 v4.1 计划恢复标准 LayerNorm。范围为 `components.py:RangeSafeLayerNorm` 及 Encoder、Observation/Structure Memory、Decoder 直接调用方；保留原维度、eps、affine、精度和 state_dict 路径，保留调用方必要 padding mask。退出自定义径向恢复、常量行补偿及混合 AD；仍有后续轮消费者的通用辅助留待对应迁移。本轮已迁移原生激活，不再增加特殊激活梯度。

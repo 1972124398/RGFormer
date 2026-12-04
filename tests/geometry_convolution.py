@@ -3288,9 +3288,9 @@ class TestConvolutions(unittest.TestCase):
                         torch.tensor([2*k*.5/(EPS + k*.5)]),
                         rtol=.01 if bf16 else 3e-6, atol=0.)
 
-    def test_gc_saturated_learned_edge_weights(self):
+    def test_gc_learned_edge_weight_gradients(self):
         # Two distinct real neighbors contribute different messages.
-        # Positive learned edge logits near 20 have native rounded weight 1.
+        # Ordinary learned logits preserve live edge-weight gradients.
         cfg = gc_config(bottleneck_dim=1, kernel_hidden_dims=[],
                         position_hidden_dims=[], weight_hidden_dims=[],
                         stats_hidden_dims=[], scale_gate_hidden_dims=[],
@@ -3303,7 +3303,7 @@ class TestConvolutions(unittest.TestCase):
             module.source.weight.fill_(1.)
             scale = module.scales[0]
             scale.position.last.weight[0,0] = 1.
-            scale.weight.mlp.last.bias.fill_(20.)
+            scale.weight.mlp.last.bias.fill_(2.)
             scale.weight.mlp.last.weight[0,2] = 1.
             module.out.weight[0,1] = 1.
         xyz = torch.tensor([[[0.,0.,0.],[1.,0.,0.],[9.,0.,0.]]])
@@ -3326,7 +3326,7 @@ class TestConvolutions(unittest.TestCase):
         self.assertGreater(p.weight.grad.abs().max().item(),0.)
         self.assertEqual(x.grad[0,2].item(),0.)
 
-    def test_saturated_geometry_kernel_gc_and_cgc_gradients(self):
+    def test_geometry_kernel_gc_and_cgc_gradients(self):
         # Exercise the shared production message path from both full
         # convolution operators, against independent direct FP64 formulas.
         cfg = gc_config(bottleneck_dim=1, kernel_hidden_dims=[],
@@ -3339,7 +3339,7 @@ class TestConvolutions(unittest.TestCase):
         centers = torch.arange(2)[None]
         args = (xyz, mask, xyz, mask, centers)
         for kind in ("gc", "cgc"):
-            for bias in (10., -10.):
+            for bias in (2., -2.):
                 with self.subTest(kind=kind, bias=bias):
                     if kind == "gc":
                         model = GeometryConvolution(1, 1, [2], cfg)
@@ -3378,8 +3378,10 @@ class TestConvolutions(unittest.TestCase):
                         self.assertTrue(torch.isfinite(param.grad).all(), name)
                         if name.startswith("scales.0.kernel."):
                             self.assertGreater(param.grad.abs().sum().item(), 0., name)
+                            # CGC has an epsilon-sized descriptor: its near-zero
+                            # gradient is compared at a small absolute tolerance.
                             torch.testing.assert_close(param.grad, other.grad.float(),
-                                                       rtol=5e-5, atol=1e-14, msg=name)
+                                                       rtol=5e-5, atol=1e-8, msg=name)
                         else:
                             torch.testing.assert_close(param.grad, other.grad.float(),
                                                        rtol=3e-5, atol=2e-6, msg=name)
@@ -9018,102 +9020,46 @@ class TestComponents(unittest.TestCase):
         self.assertFalse(torch.isfinite(grad[:,:2]).any())
         self.assertEqual(grad[:,2].count_nonzero().item(),0)
 
-    def test_shared_activation_stable_forward_ad(self):
-        """Native primals, stored-input tail/root slopes, and live mixed AD."""
-        from torch.autograd import forward_ad
-        from rgformer.components import fp32_softplus
-
-        # Independent double-precision derivatives, including tails in which
-        # native FP32 slopes are already zero before a large direction arrives.
-        def reference(name, x):
-            t = torch.exp(-x.abs())
-            if name == "gelu":
-                return (.5 * torch.erfc(-x / math.sqrt(2.))
-                        + x * torch.exp(-.5*x*x) / math.sqrt(2.*math.pi))
-            if name == "silu":
-                p = torch.where(x >= 0, 1./(1.+t), t/(1.+t))
-                return p * (1.+x*torch.where(x >= 0,t/(1.+t),1./(1.+t)))
-            if name == "tanh":
-                return (2.*t/(1.+t*t)).square()
-            if name == "sigmoid":
-                return t/(1.+t).square()
-            return torch.where(x > 20., 1., torch.sigmoid(x))
-
+    def test_native_activation_values_and_first_gradients(self):
+        from rgformer.components import fp32_softplus, activation
         cases = (
-            ("gelu", learned_gelu, F.gelu,
-             [-16., -12., -0.7517915368080139, -1., 0., 1., 4., 16.]),
-            ("silu", learned_silu, F.silu,
-             [-130., -90., -1.2784645557403564, -2., 0., 1., 80., 130.]),
-            ("tanh", learned_tanh, torch.tanh,
-             [-60., -20., -1., -.5, 0., 1., 20., 60.]),
-            ("sigmoid", learned_gate_sigmoid, torch.sigmoid,
-             [-120., -90., -1., -.5, 0., 1., 90., 120.]),
-            ("softplus", fp32_softplus, lambda x: F.softplus(x.float()),
-             [-130., -100., -1., 0., 8., 16., 20., 21.]),
+            ("gelu", learned_gelu, lambda x: F.gelu(x, approximate="none")),
+            ("silu", learned_silu, F.silu),
+            ("tanh", learned_tanh, torch.tanh),
+            ("sigmoid", learned_gate_sigmoid, torch.sigmoid),
+            ("softplus", fp32_softplus, lambda x: F.softplus(x.float())),
+            ("geometry_tanh", fp32_geometry_tanh, lambda x: torch.tanh(x.float())),
         )
         devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
         for device in devices:
-            dtypes = [torch.float32] + ([torch.bfloat16] if device == "cpu" or
-                                       torch.cuda.is_bf16_supported() else [])
+            dtypes = [torch.float32]
+            if device == "cpu" or torch.cuda.is_bf16_supported():
+                dtypes.append(torch.bfloat16)
             for dtype in dtypes:
-                for name, activation_fn, native_fn, values in cases:
-                    with self.subTest(device=device,dtype=dtype,activation=name):
-                        # Strided feature lanes, large signed tail directions,
-                        # ordinary directions and a real zero.
-                        x = torch.tensor(values,device=device,dtype=dtype).repeat(2,1).T
-                        ds = [2.**110,-2.**100,1.,-2.,0.,.5,-1.,2.]
-                        if name in ("tanh","sigmoid"):
-                            ds[-1] = -2.**110
-                            ds[-2] = 2.**100
-                        d = torch.tensor(ds,device=device,dtype=dtype).repeat(2,1).T
-                        self.assertFalse(x.is_contiguous())
-                        native = native_fn(x)
-                        expected = reference(name,x.double()) * d.double()
-                        expected = expected.to(native.dtype)
-                        for reverse, no_grad in ((True,False),(False,False),(True,True)):
-                            xlive = x.detach().requires_grad_(reverse)
-                            with torch.set_grad_enabled(not no_grad),forward_ad.dual_level():
-                                y = activation_fn(forward_ad.make_dual(xlive,d))
-                                primal,jvp = forward_ad.unpack_dual(y)
-                            torch.testing.assert_close(primal,native,rtol=0.,atol=0.)
-                            torch.testing.assert_close(jvp,expected,
-                                rtol=.012 if dtype == torch.bfloat16 else 4e-4,atol=0.)
-                            self.assertEqual(jvp.dtype,native.dtype)
-                            self.assertTrue((jvp[4] == expected[4]).all())
-                            if reverse and not no_grad:
-                                vjp, = torch.autograd.grad(primal,xlive,d.to(primal.dtype),
-                                                           create_graph=True)
-                                torch.testing.assert_close(jvp.to(dtype),vjp,rtol=0.,atol=0.)
-                        self.assertTrue((expected[:2] != 0).all())
-                        # Verify reverse-over-forward derivatives independently,
-                        # not just equality of the two shared implementations.
-                        a = torch.tensor([-1.25,-.3,.4,1.5],device=device,
-                                         requires_grad=True)
-                        b = torch.tensor([1.25,-.5,2.,-1.],device=device,
-                                         requires_grad=True)
-                        with forward_ad.dual_level():
-                            _, direction = forward_ad.unpack_dual(
-                                activation_fn(forward_ad.make_dual(a,b)))
-                        actual = torch.autograd.grad(direction.sum(),(a,b))
-                        aa = a.detach().double().requires_grad_()
-                        bb = b.detach().double().requires_grad_()
-                        exact = torch.autograd.grad((reference(name,aa)*bb).sum(),(aa,bb))
-                        for got,want in zip(actual,exact):
-                            torch.testing.assert_close(got,want.float(),rtol=4e-5,atol=2e-7)
-
-                        # Preserve the original non-finite derivative policy;
-                        # forward AD must not turn genuine NaN/Inf into a
-                        # finite number or couple independent element lanes.
-                        bad = torch.tensor([float("nan"),float("inf"),-float("inf"),
-                                            1.,-1.,0.],device=device,requires_grad=True)
-                        dbad = torch.tensor([1.,1.,1.,float("inf"),float("nan"),2.],
-                                            device=device)
-                        with forward_ad.dual_level():
-                            primal,jvp = forward_ad.unpack_dual(
-                                activation_fn(forward_ad.make_dual(bad,dbad)))
-                        vjp, = torch.autograd.grad(primal,bad,dbad)
-                        torch.testing.assert_close(jvp,vjp,rtol=0.,atol=0.,equal_nan=True)
-                        self.assertTrue(torch.isfinite(jvp[-1]))
+                for name, fn, native in cases:
+                    with self.subTest(device=device, dtype=dtype, activation=name):
+                        values = torch.tensor([-20., -8., -2., -.75, 0., .5, 2., 8., 20., 21.],
+                                              device=device, dtype=dtype).repeat(2, 1).T
+                        x = values.detach().requires_grad_()
+                        ref = values.detach().requires_grad_()
+                        with torch.autocast(device, dtype=torch.bfloat16,
+                                            enabled=dtype == torch.bfloat16):
+                            y, expected = fn(x), native(ref)
+                            if name in ("gelu", "silu", "tanh"):
+                                torch.testing.assert_close(activation(name)(x), expected,
+                                                           rtol=0, atol=0)
+                        self.assertEqual(y.dtype, expected.dtype)
+                        torch.testing.assert_close(y, expected, rtol=0, atol=0)
+                        g = torch.linspace(-1., 1., y.numel(), device=device,
+                                           dtype=y.dtype).reshape_as(y)
+                        actual, = torch.autograd.grad(y, x, g)
+                        want, = torch.autograd.grad(expected, ref, g)
+                        self.assertTrue(torch.isfinite(actual).all())
+                        torch.testing.assert_close(actual, want, rtol=0, atol=0)
+                        self.assertEqual(actual.dtype, dtype)
+                        self.assertGreater(actual[5].abs().sum().item(), 0.)
+                        with torch.no_grad():
+                            torch.testing.assert_close(fn(x), y, rtol=0, atol=0)
 
     def test_fp32_softmax_stable_forward_ad(self):
         """One Jacobian action for real forward AD and the trained VJP."""
@@ -9860,526 +9806,52 @@ class TestComponents(unittest.TestCase):
                                    [float("inf"), 1.]]))
         self.assertTrue((~torch.isfinite(bad.grad)).all())
 
-    @staticmethod
-    def _gelu_reference(x, g):
-        # Independent exact derivative evaluated in FP64 at the stored
-        # feature and incoming gradient, not a second production VJP.
-        x, g = x.detach().double(), g.detach().double()
-        cdf = .5 * torch.special.erfc(-x / math.sqrt(2.))
-        pdf = torch.exp(-.5 * x.square()) / math.sqrt(2. * math.pi)
-        return g * (cdf + x * pdf)
-
-    def test_learned_gelu_stationary_slope_and_mixed_derivatives(self):
-        # The closest FP32 input to the exact stationary point still has
-        # a nonzero derivative. Include both sides and the Taylor switch.
-        root_word = torch.tensor(-0.7517915368080139).view(torch.int32).item()
-        close = torch.arange(root_word - 32, root_word + 33,
-                             dtype=torch.int32).view(torch.float32)
-        local = torch.linspace(-0.03125, 0.03125, 65) + close[32]
-        edges = torch.stack([
-            torch.nextafter(local[0], torch.tensor(-float("inf"))),
-            torch.nextafter(local[-1], torch.tensor(float("inf"))),
-            torch.tensor(-0.8), torch.tensor(-0.7)])
-        values = torch.cat((close, local, edges))
-        # Use a strided tensor and signed upstreams, including large
-        # finite upstreams for which the relative error becomes material.
-        for dtype in (torch.float32, torch.bfloat16):
-            with self.subTest(dtype=dtype):
-                if dtype == torch.bfloat16:
-                    values_d = torch.linspace(-0.79, -0.71, 41).to(dtype)
-                else:
-                    values_d = values
-                x = torch.stack((values_d, values_d), dim=1).t().requires_grad_()
-                self.assertFalse(x.is_contiguous())
-                g = torch.empty_like(x)
-                g[0] = 2.**100
-                g[1] = -2.**90
-                with torch.autocast("cpu", dtype=torch.bfloat16):
-                    y = learned_gelu(x)
-                torch.testing.assert_close(y, F.gelu(x.detach()), rtol=0, atol=0)
-                got, = torch.autograd.grad(y, x, g)
-                expected = self._gelu_reference(x, g).to(dtype)
-                self.assertTrue((got != 0).all())
-                self.assertTrue((got.sign() == expected.sign()).all())
-                tol = 5e-7 if dtype == torch.float32 else .008
-                # Outside the local interval retain the original erfcx
-                # path and its normal FP32 error, rather than globally
-                # changing the analytic backward.
-                if dtype == torch.float32:
-                    torch.testing.assert_close(got[:, :-4], expected[:, :-4],
-                                               rtol=tol, atol=0)
-                    torch.testing.assert_close(got[:, -4:], expected[:, -4:],
-                                               rtol=2e-5, atol=0)
-                else:
-                    torch.testing.assert_close(got, expected, rtol=tol, atol=0)
-
-        # A differentiable upstream must retain its VJP; derivatives
-        # through the local expansion are not detached numerical patches.
-        x = close[::8].clone().requires_grad_()
-        g = torch.linspace(-2., 3., x.numel(), requires_grad=True)
-        ref = x.detach().double().requires_grad_()
-        ref_g = g.detach().double().requires_grad_()
-        y = learned_gelu(x)
-        z = .5 * ref * torch.special.erfc(-ref / math.sqrt(2.))
-        dx, = torch.autograd.grad(y, x, g, create_graph=True)
-        dz, = torch.autograd.grad(z, ref, ref_g, create_graph=True)
-        torch.testing.assert_close(dx, dz.float(), rtol=5e-7, atol=0)
-        dg, = torch.autograd.grad(dx.sum(), g, retain_graph=True)
-        ref_dg, = torch.autograd.grad(dz.sum(), ref_g, retain_graph=True)
-        torch.testing.assert_close(dg, ref_dg.float(), rtol=5e-7, atol=0)
-        for _ in range(2):
-            dx, = torch.autograd.grad(dx.sum(), x, create_graph=True)
-            dz, = torch.autograd.grad(dz.sum(), ref, create_graph=True)
-            torch.testing.assert_close(dx, dz.float(), rtol=2e-6, atol=2e-7)
-
-    def test_default_mlp_gelu_stationary_gradient_checkpoint_and_padding(self):
+    def test_native_mlp_swiglu_checkpoint_mask_and_parameters(self):
         from torch.utils.checkpoint import checkpoint
-        for bf16 in (False, True):
-            with self.subTest(bf16=bf16):
-                # Real default MLP, not a mocked derivative. Identity
-                # affines expose the slope at actual stored preactivations
-                # to both learning parameters and input features.
-                mlp = MLP(2, [2], 2, dropout=0.0)
-                with torch.no_grad():
-                    mlp.first.weight.copy_(torch.eye(2))
-                    mlp.first.bias.zero_()
-                    mlp.last.weight.copy_(torch.eye(2))
-                    mlp.last.bias.zero_()
-                x = torch.tensor([[[-0.7517915368080139, -0.7517914772033691],
-                                   [float("nan"), float("inf")]],
-                                  [[float("inf"), float("nan")],
-                                   [float("nan"), float("inf")]]],
-                                 requires_grad=True)
-                valid = torch.tensor([[True, False], [False, False]])
-                with torch.no_grad(), torch.autocast(
-                        "cpu", dtype=torch.bfloat16, enabled=bf16):
-                    with patch("rgformer.components.learned_gelu", F.gelu):
-                        native = mlp(x, valid=valid)
-                    stored = mlp.first(x.detach()[0, :1])[0]
-                rng = torch.random.get_rng_state().clone()
-                with torch.autocast("cpu", dtype=torch.bfloat16, enabled=bf16):
-                    y = checkpoint(lambda a: mlp(a, valid=valid), x,
-                                   use_reentrant=False)
-                torch.testing.assert_close(y, native, rtol=0, atol=0)
-                g = torch.zeros_like(y)
-                g[0, 0] = g.new_tensor([2.**100, -2.**90])
-                expected = self._gelu_reference(stored, g[0, 0]).to(y.dtype)
-                y.backward(g)
-                tol = .008 if bf16 else 5e-7
-                torch.testing.assert_close(mlp.first.bias.grad, expected.float(),
-                                           rtol=tol, atol=0)
-                want_weight = (expected[:, None] *
-                               x.detach()[0, 0].to(y.dtype)).float()
-                torch.testing.assert_close(mlp.first.weight.grad, want_weight,
-                                           rtol=tol, atol=0)
-                torch.testing.assert_close(x.grad[0, 0], expected.float(),
-                                           rtol=tol, atol=0)
-                self.assertTrue((expected != 0).all())
-                self.assertEqual(x.grad[~valid].count_nonzero().item(), 0)
-                self.assertTrue(torch.isfinite(x.grad).all())
-                self.assertTrue(all(torch.isfinite(p.grad).all()
-                                    for p in mlp.parameters()))
-                self.assertTrue(torch.equal(torch.random.get_rng_state(), rng))
-
-    def test_learned_gelu_range_and_dtype(self):
-        for dtype in (torch.float32, torch.bfloat16):
-            with self.subTest(dtype=dtype):
-                maximum = torch.finfo(dtype).max
-                x = torch.tensor([-1e30, -20., -19., -18., -16., -15., -14.,
-                                  -13., -10.125, -10., -9.875, -7., -6., -5.,
-                                  -3., -1., -.5, 0., .5, 1., 3., 7., 1e30],
-                                 dtype=dtype, requires_grad=True)
-                g = torch.tensor([maximum, maximum, -maximum, 1e30,
-                                  -1e30, 1e30, -1e30, 1e30, -1e30, 1e30,
-                                  -1e30, 1., -1., 2., 0., -2., 3., -4.,
-                                  2., -1., 2., -1., 1.], dtype=dtype)
-                with torch.autocast("cpu", dtype=torch.bfloat16):
-                    y = learned_gelu(x)
-                    native = F.gelu(x.detach(), approximate="none")
-                    self.assertEqual(y.dtype, dtype)
-                    torch.testing.assert_close(y, native, rtol=0, atol=0)
-                    with torch.no_grad():
-                        torch.testing.assert_close(learned_gelu(x), native,
-                                                   rtol=0, atol=0)
-                y.backward(g)
-                expected = self._gelu_reference(x, g).to(dtype)
-                tiny = 2.0**(-149 if dtype == torch.float32 else -133)
-                torch.testing.assert_close(x.grad, expected, atol=2*tiny,
-                                           rtol=2e-5 if dtype == torch.float32 else .008)
-                self.assertTrue(torch.isfinite(x.grad).all())
-                self.assertTrue((x.grad[2:13] != 0).all())
-                self.assertEqual(x.grad[:2].count_nonzero().item(), 0)
-                self.assertEqual(x.grad[14].item(), 0.)
-
-    def test_learned_gelu_higher_derivatives_and_nonfinite(self):
-        x = torch.tensor([-3., -1., 0., 1., 3.], requires_grad=True)
-        ref = x.detach().double().requires_grad_()
-        y = learned_gelu(x)
-        z = .5 * ref * torch.special.erfc(-ref / math.sqrt(2.))
-        for _ in range(3):
-            y, = torch.autograd.grad(y.sum(), x, create_graph=True)
-            z, = torch.autograd.grad(z.sum(), ref, create_graph=True)
-            torch.testing.assert_close(y, z.float(), rtol=4e-6, atol=4e-7)
-        x = torch.tensor([float("inf"), -float("inf"), float("nan"),
-                          -15., -7., 1., 3.], requires_grad=True)
-        g = torch.tensor([1., 1., 1., 0., float("inf"), float("inf"),
-                          float("nan")])
-        y = learned_gelu(x)
-        torch.testing.assert_close(y, F.gelu(x.detach()), rtol=0, atol=0,
-                                   equal_nan=True)
-        y.backward(g)
-        self.assertTrue(x.grad[:3].isnan().all())
-        self.assertEqual(x.grad[3].item(), 0.)
-        self.assertTrue(x.grad[4].isneginf())
-        self.assertTrue(x.grad[5].isposinf())
-        self.assertTrue(x.grad[6].isnan())
-        d = torch.tensor([-7., 1.], dtype=torch.float64, requires_grad=True)
-        y, z = learned_gelu(d), F.gelu(d)
-        torch.testing.assert_close(y, z, rtol=0, atol=0)
-        torch.testing.assert_close(torch.autograd.grad(y.sum(), d)[0],
-                                   torch.autograd.grad(z.sum(), d)[0], rtol=0, atol=0)
-
-    def test_default_mlp_gelu_tail_checkpoint_and_padding(self):
-        from torch.utils.checkpoint import checkpoint
-        from unittest.mock import patch
-        for bf16 in (False, True):
-            with self.subTest(bf16=bf16):
-                # Default MLP activation is used by the actual geometry
-                # kernels, dynamic weights, memories and prediction heads.
-                mlp = MLP(2, [2], 2, dropout=0.0)
-                with torch.no_grad():
-                    mlp.first.weight.copy_(torch.eye(2))
-                    mlp.first.bias.copy_(torch.tensor([-8., -16.]))
-                    mlp.last.weight.copy_(torch.eye(2))
-                    mlp.last.bias.zero_()
-                x = torch.tensor([[[1., 2.], [float("nan"), float("inf")]],
-                                  [[float("nan"), float("inf")],
-                                   [float("inf"), float("nan")]]],
-                                 requires_grad=True)
-                valid = torch.tensor([[True, False], [False, False]])
-                with torch.no_grad(), torch.autocast(
-                        "cpu", dtype=torch.bfloat16, enabled=bf16):
-                    with patch("rgformer.components.learned_gelu", F.gelu):
-                        native = mlp(x, valid=valid)
-                    stored = mlp.first(x.detach()[0, :1])[0]
-                with torch.autocast("cpu", dtype=torch.bfloat16, enabled=bf16):
-                    y = checkpoint(lambda a: mlp(a, valid=valid), x,
-                                   use_reentrant=False)
-                torch.testing.assert_close(y, native, rtol=0, atol=0)
-                g = torch.zeros_like(y)
-                g[0, 0] = g.new_tensor([1., -1e30])
-                expected = self._gelu_reference(stored, g[0, 0]).to(y.dtype)
-                y.backward(g)
-                tol = .008 if bf16 else 2e-5
-                torch.testing.assert_close(mlp.first.bias.grad, expected.float(),
-                                           rtol=tol, atol=0)
-                want_weight = (expected[:, None] * x.detach()[0, 0].to(y.dtype)).float()
-                torch.testing.assert_close(mlp.first.weight.grad, want_weight,
-                                           rtol=tol, atol=0)
-                torch.testing.assert_close(x.grad[0, 0], expected.float(),
-                                           rtol=tol, atol=0)
-                self.assertTrue((expected != 0).all())
-                self.assertEqual(x.grad[~valid].count_nonzero().item(), 0)
-                self.assertTrue(torch.isfinite(x.grad).all())
-                self.assertTrue(all(torch.isfinite(p.grad).all() for p in mlp.parameters()))
-
-    @staticmethod
-    def _silu_reference(x, g):
-        # Independent FP64 derivative, evaluated at stored input/upstream.
-        x, g = x.detach().double(), g.detach().double()
-        e = torch.exp(-x.abs())
-        s = torch.where(x >= 0, 1 / (1 + e), e / (1 + e))
-        return g * (s + x * e / (1 + e).square())
-
-    def test_learned_silu_stationary_slope_and_mixed_derivatives(self):
-        # Compare against the independent FP64 analytic reference at
-        # stored inputs, not the rounded SiLU output or a rounded root.
-        center = torch.tensor(-1.2784645557403564)
-        word = center.view(torch.int32).item()
-        adjacent = torch.arange(word - 32, word + 33,
-                                dtype=torch.int32).view(torch.float32)
-        local = center + torch.linspace(-0.03125, 0.03125, 65)
-        outside = torch.stack((
-            torch.nextafter(local[0], torch.tensor(-float("inf"))),
-            torch.nextafter(local[-1], torch.tensor(float("inf"))),
-            torch.tensor(-1.4), torch.tensor(-1.2)))
-        for dtype in (torch.float32, torch.bfloat16):
-            with self.subTest(dtype=dtype):
-                values = (torch.cat((adjacent, local, outside))
-                          if dtype == torch.float32 else
-                          torch.linspace(-1.35, -1.20, 81).to(dtype))
-                x = torch.stack((values, values), dim=1).t().requires_grad_()
-                self.assertFalse(x.is_contiguous())
-                g = torch.empty_like(x)
-                g[0] = 2.**100
-                g[1] = -2.**90
-                with torch.autocast("cpu", dtype=torch.bfloat16):
-                    y = learned_silu(x)
-                torch.testing.assert_close(y, F.silu(x.detach()), rtol=0, atol=0)
-                got, = torch.autograd.grad(y, x, g)
-                expected = self._silu_reference(x, g).to(dtype)
-                self.assertTrue((got != 0).all())
-                self.assertTrue((got.sign() == expected.sign()).all())
-                if dtype == torch.float32:
-                    torch.testing.assert_close(got[:, :-4], expected[:, :-4],
-                                               rtol=5e-7, atol=0)
-                    torch.testing.assert_close(got[:, -4:], expected[:, -4:],
-                                               rtol=2e-5, atol=0)
-                else:
-                    torch.testing.assert_close(got, expected, rtol=.008, atol=0)
-
-        # The expm1 identity must remain differentiable with respect to
-        # both the preactivation and an independent, live upstream.
-        x = torch.cat((adjacent[::8], local[::8], outside)).requires_grad_()
-        g = torch.linspace(-2., 3., x.numel(), requires_grad=True)
-        ref = x.detach().double().requires_grad_()
-        ref_g = g.detach().double().requires_grad_()
-        y, z = learned_silu(x), ref * ref.sigmoid()
-        dx, = torch.autograd.grad(y, x, g, create_graph=True)
-        dz, = torch.autograd.grad(z, ref, ref_g, create_graph=True)
-        torch.testing.assert_close(dx, dz.float(), rtol=2e-5, atol=0)
-        dg, = torch.autograd.grad(dx.sum(), g, retain_graph=True)
-        ref_dg, = torch.autograd.grad(dz.sum(), ref_g, retain_graph=True)
-        torch.testing.assert_close(dg, ref_dg.float(), rtol=2e-5, atol=0)
-        for _ in range(2):
-            dx, = torch.autograd.grad(dx.sum(), x, create_graph=True)
-            dz, = torch.autograd.grad(dz.sum(), ref, create_graph=True)
-            torch.testing.assert_close(dx, dz.float(), rtol=3e-6, atol=2e-7)
-
-    def test_silu_stationary_gradient_real_swiglu_and_mlp(self):
-        from torch.utils.checkpoint import checkpoint
-        for swiglu in (True, False):
+        from rgformer.components import activation
+        for act in ("gelu", "silu", "tanh", "relu", "identity", "swiglu"):
             for bf16 in (False, True):
-                with self.subTest(swiglu=swiglu, bf16=bf16):
-                    if swiglu:
-                        model = SwiGLU(2, dict(activation="swiglu", hidden_dim=2,
-                                               dropout=0.0))
-                        first, last = model.gate, model.out
-                    else:
-                        model = MLP(2, [2], 2, act="silu", dropout=0.0)
-                        first, last = model.first, model.last
-                    with torch.no_grad():
-                        first.weight.copy_(torch.eye(2))
-                        first.bias.zero_()
-                        last.weight.copy_(torch.eye(2))
-                        last.bias.zero_()
-                        if swiglu:
-                            model.value.weight.zero_()
-                            model.value.bias.copy_(torch.tensor([2., -.5]))
-                    x = torch.tensor([[[-1.2784645557403564, -1.2784644365310669],
-                                       [float("nan"), float("inf")]],
-                                      [[float("inf"), float("nan")],
-                                       [float("nan"), float("inf")]]],
-                                     requires_grad=True)
-                    valid = torch.tensor([[True, False], [False, False]])
-                    with torch.no_grad(), torch.autocast(
-                            "cpu", dtype=torch.bfloat16, enabled=bf16):
-                        with patch("rgformer.components.learned_silu", F.silu):
-                            native = model(x, valid=valid)
-                        stored = first(x.detach()[0, :1])[0]
-                    rng = torch.random.get_rng_state().clone()
+                with self.subTest(activation=act, bf16=bf16):
+                    torch.manual_seed(42)
+                    swiglu = act == "swiglu"
+                    model = (SwiGLU(2, dict(activation="swiglu", hidden_dim=3, dropout=0.))
+                             if swiglu else MLP(2, [3], 2, act=act, dropout=0.))
+                    ref = deepcopy(model)
+                    ref.load_state_dict(model.state_dict(), strict=True)
+                    keys = ({"gate.weight", "gate.bias", "value.weight", "value.bias",
+                             "out.weight", "out.bias"} if swiglu else
+                            {"linears.0.weight", "linears.0.bias",
+                             "linears.1.weight", "linears.1.bias"})
+                    self.assertEqual(set(model.state_dict()), keys)
+                    valid = torch.tensor([[True, False, True], [False, False, False]])
+                    x = torch.tensor([[[.5, -2.], [float("nan"), float("inf")], [2., 1.]],
+                                      [[float("nan"), float("inf")]] * 3], requires_grad=True)
+                    clean = x.detach()[valid].clone().requires_grad_()
                     with torch.autocast("cpu", dtype=torch.bfloat16, enabled=bf16):
                         y = checkpoint(lambda a: model(a, valid=valid), x,
                                        use_reentrant=False, preserve_rng_state=True)
-                    torch.testing.assert_close(y, native, rtol=0, atol=0)
-                    g = torch.zeros_like(y)
-                    g[0, 0] = g.new_tensor([2.**100, -2.**90])
-                    upstream = g[0, 0]
-                    if swiglu:
-                        # The actual gate-product gradient is rounded at
-                        # the original feature boundary before SiLU VJP.
-                        upstream = upstream * model.value.bias.detach().to(y.dtype)
-                    expected = self._silu_reference(stored, upstream).to(y.dtype)
-                    y.backward(g)
-                    tol = .008 if bf16 else 5e-7
-                    self.assertTrue((expected != 0).all())
-                    torch.testing.assert_close(first.bias.grad, expected.float(),
-                                               rtol=tol, atol=0)
-                    want_weight = (expected[:, None] *
-                                   x.detach()[0, 0].to(y.dtype)).float()
-                    torch.testing.assert_close(first.weight.grad, want_weight,
-                                               rtol=tol, atol=0)
-                    torch.testing.assert_close(x.grad[0, 0], expected.float(),
-                                               rtol=tol, atol=0)
-                    self.assertEqual(x.grad[~valid].count_nonzero().item(), 0)
+                        if swiglu:
+                            expected = ref.out(F.silu(ref.gate(clean)) * ref.value(clean))
+                        else:
+                            native = {"gelu": F.gelu, "silu": F.silu, "tanh": torch.tanh,
+                                      "relu": F.relu, "identity": lambda t: t}[act]
+                            expected = ref.last(native(ref.first(clean)))
+                    self.assertEqual(tuple(y.shape), (2, 3, 2))
+                    self.assertEqual(y.dtype, torch.bfloat16 if bf16 else torch.float32)
+                    tol = .02 if bf16 else 2e-6
+                    torch.testing.assert_close(y[valid], expected, rtol=tol, atol=tol)
+                    self.assertEqual(y[~valid].count_nonzero().item(), 0)
+                    y.float().square().sum().backward()
+                    expected.float().square().sum().backward()
                     self.assertTrue(torch.isfinite(x.grad).all())
-                    self.assertTrue(all(p.grad is not None and torch.isfinite(p.grad).all()
-                                        for p in model.parameters()))
-                    self.assertTrue(torch.equal(torch.random.get_rng_state(), rng))
-
-    def test_learned_silu_range_and_dtype(self):
-        for dtype in (torch.float32, torch.bfloat16):
-            with self.subTest(dtype=dtype):
-                x = torch.tensor([-196., -190., -160., -120., -100., -90.,
-                                  -81., -80., -79., -20., -3., -1.3, -1.,
-                                  0., 1., 3., 20., 100., -1e30, 1e30],
-                                 dtype=dtype, requires_grad=True)
-                g = torch.tensor([torch.finfo(dtype).max, -torch.finfo(dtype).max,
-                                  1e30, -1e30, 1e30, -1e30, 1e30, -1e30,
-                                  1e30, -2., 1., 3., -2., 4., -1., 2., 1e30,
-                                  -1e30, 1., -1.], dtype=dtype)
-                with torch.autocast("cpu", dtype=torch.bfloat16):
-                    y = learned_silu(x)
-                    native = F.silu(x.detach())
-                    self.assertEqual(y.dtype, dtype)
-                    torch.testing.assert_close(y, native, atol=0, rtol=0)
-                    with torch.no_grad():
-                        torch.testing.assert_close(learned_silu(x), native,
-                                                   atol=0, rtol=0)
-                y.backward(g)
-                expected = self._silu_reference(x, g).to(dtype)
-                tiny = 2.0**(-149 if dtype == torch.float32 else -133)
-                torch.testing.assert_close(x.grad, expected, atol=2*tiny,
-                                           rtol=2e-5 if dtype == torch.float32 else .008)
-                self.assertTrue(torch.isfinite(x.grad).all())
-                for i in (2, 3, 4, 5):
-                    self.assertNotEqual(x.grad[i].item(), 0.)
-
-    def test_learned_silu_higher_derivatives_and_nonfinite(self):
-        x = torch.tensor([-3., -1., 0., 1., 3.], requires_grad=True)
-        ref = x.detach().double().requires_grad_()
-        y, z = learned_silu(x), ref * ref.sigmoid()
-        for _ in range(3):
-            y, = torch.autograd.grad(y.sum(), x, create_graph=True)
-            z, = torch.autograd.grad(z.sum(), ref, create_graph=True)
-            torch.testing.assert_close(y, z.float(), rtol=3e-6, atol=3e-7)
-        x = torch.tensor([float("inf"), -float("inf"), float("nan"),
-                          -100., 1., 3.], requires_grad=True)
-        g = torch.tensor([1., 1., 1., 0., float("inf"), float("nan")])
-        y = learned_silu(x)
-        torch.testing.assert_close(y, F.silu(x.detach()), rtol=0, atol=0,
-                                   equal_nan=True)
-        y.backward(g)
-        self.assertTrue(x.grad[:3].isnan().all())
-        self.assertEqual(x.grad[3].item(), 0.)
-        self.assertTrue(x.grad[4].isposinf())
-        self.assertTrue(x.grad[5].isnan())
-        # No FP64 reference-path substitution.
-        d = torch.tensor([-100., 1.], dtype=torch.float64, requires_grad=True)
-        torch.testing.assert_close(learned_silu(d), F.silu(d), rtol=0, atol=0)
-
-    def test_swiglu_saturated_tail_checkpoint_and_padding(self):
-        from torch.utils.checkpoint import checkpoint
-        from unittest.mock import patch
-        for bf16 in (False, True):
-            with self.subTest(bf16=bf16):
-                ffn = SwiGLU(2, dict(activation="swiglu", hidden_dim=2,
-                                     dropout=0.0))
-                with torch.no_grad():
-                    ffn.gate.weight.zero_()
-                    ffn.gate.bias.copy_(torch.tensor([-90., -100.]))
-                    ffn.value.weight.zero_()
-                    ffn.value.bias.copy_(torch.tensor([2., 3.]))
-                    ffn.out.weight.copy_(torch.eye(2))
-                    ffn.out.bias.zero_()
-                if bf16:
-                    x = torch.tensor([[[1., 2.], [float("nan"), float("nan")]],
-                                      [[float("nan"), float("nan")],
-                                       [float("nan"), float("nan")]]],
-                                     requires_grad=True)
-                    valid = torch.tensor([[True, False], [False, False]])
-                else:
-                    x = torch.tensor([[[1., 2.]]], requires_grad=True)
-                    valid = None
-                # Separate autocast scopes: a no-grad reference must not
-                # populate the training forward's cached affine casts.
-                with torch.no_grad(), torch.autocast(
-                        "cpu", dtype=torch.bfloat16, enabled=bf16):
-                    with patch("rgformer.components.learned_silu", F.silu):
-                        native = ffn(x, valid=valid)
-                with torch.autocast("cpu", dtype=torch.bfloat16, enabled=bf16):
-                    if bf16:
-                        y = checkpoint(lambda a: ffn(a, valid=valid), x,
-                                       use_reentrant=False)
-                    else:
-                        y = ffn(x)
-                torch.testing.assert_close(y, native, rtol=0, atol=0)
-                g = torch.zeros_like(y)
-                g[0, 0] = g.new_tensor([1e30, -1e30])
-                # The actual product/affine backward first rounds g*value
-                # in the feature dtype. The SiLU VJP must respect it.
-                dtype = y.dtype
-                upstream = g[0, 0] * ffn.value.bias.detach().to(dtype)
-                expected = self._silu_reference(ffn.gate.bias.to(dtype), upstream).to(dtype)
-                y.backward(g)
-                torch.testing.assert_close(ffn.gate.bias.grad, expected.float(),
-                                           rtol=.008 if bf16 else 2e-6, atol=0)
-                self.assertTrue((ffn.gate.bias.grad != 0).all())
-                want_weight = (expected[:, None] *
-                               x.detach()[0, 0].to(dtype)[None, :]).float()
-                torch.testing.assert_close(ffn.gate.weight.grad, want_weight,
-                                           rtol=.008 if bf16 else 2e-6, atol=0)
-                self.assertTrue(torch.isfinite(x.grad).all())
-                self.assertEqual(x.grad.count_nonzero().item(), 0)
-                self.assertTrue(all(torch.isfinite(p.grad).all() for p in ffn.parameters()))
-
-    def test_configurable_mlp_silu_tail(self):
-        mlp = MLP(2, [2], 2, act="silu", dropout=0.0)
-        with torch.no_grad():
-            mlp.first.weight.zero_()
-            mlp.first.bias.copy_(torch.tensor([-90., -120.]))
-            mlp.last.weight.copy_(torch.eye(2))
-            mlp.last.bias.zero_()
-        x = torch.tensor([[1., 2.]], requires_grad=True)
-        y = mlp(x)
-        native = mlp.last(F.silu(mlp.first(x)))
-        torch.testing.assert_close(y, native, rtol=0, atol=0)
-        g = torch.tensor([[1e30, -1e30]])
-        y.backward(g)
-        expected = self._silu_reference(mlp.first.bias, g[0]).float()
-        torch.testing.assert_close(mlp.first.bias.grad, expected,
-                                   rtol=2e-6, atol=0)
-        torch.testing.assert_close(mlp.first.weight.grad,
-                                   expected[:, None] * x.detach(),
-                                   rtol=2e-6, atol=0)
-        self.assertTrue((mlp.first.bias.grad != 0).all())
-
-    def test_learned_sigmoid_range_dtype_and_higher_derivatives(self):
-        # Independent FP64 formula, using the actual stored inputs/upstream.
-        # Native BF16 saturates even at x=8; FP32 at x=17 on this backend.
-        for dtype in (torch.float32, torch.bfloat16):
-            with self.subTest(dtype=dtype):
-                max_g = torch.finfo(dtype).max
-                x = torch.tensor([0., .25, -2., 8., -8., 17., 20., -90.,
-                                  110., -150., 180., -200., 1e30, -1e30],
-                                 dtype=dtype, requires_grad=True)
-                g = torch.tensor([1., -3., 2., 1., -1., 1., -1., 1.,
-                                  1e30, -1e30, max_g, max_g, 1., -1.],
-                                 dtype=dtype)
-                with torch.autocast("cpu", dtype=torch.bfloat16):
-                    y = learned_gate_sigmoid(x)
-                    native = torch.sigmoid(x.detach())
-                    torch.testing.assert_close(y, native, rtol=0, atol=0)
-                    with torch.no_grad():
-                        torch.testing.assert_close(learned_gate_sigmoid(x), native,
-                                                   rtol=0, atol=0)
-                self.assertEqual(y.dtype, dtype)
-                y.backward(g)
-                e = torch.exp(-x.detach().double().abs())
-                expected = (g.double() * e / (1 + e)**2).to(dtype)
-                tiny = (2.0**-149 if dtype == torch.float32 else 2.0**-133)
-                torch.testing.assert_close(x.grad, expected, rtol=8e-6 if dtype ==
-                                           torch.float32 else .008, atol=2*tiny)
-                self.assertTrue(torch.isfinite(x.grad).all())
-                self.assertNotEqual(x.grad[3].item(), 0.)
-                self.assertNotEqual(x.grad[6].item(), 0.)
-                self.assertNotEqual(x.grad[8].item(), 0.)
-        x = torch.tensor([-1., 0., 1.], requires_grad=True)
-        ref = x.detach().double().requires_grad_()
-        y, z = learned_gate_sigmoid(x), ref.sigmoid()
-        for _ in range(3):
-            y, = torch.autograd.grad(y.sum(), x, create_graph=True)
-            z, = torch.autograd.grad(z.sum(), ref, create_graph=True)
-            torch.testing.assert_close(y, z.float(), rtol=2e-6, atol=2e-7)
-        x = torch.tensor([float("nan"), float("inf"), -float("inf"), 2.],
-                         requires_grad=True)
-        y = learned_gate_sigmoid(x)
-        y.backward(torch.tensor([1., 1., float("inf"), 1.]))
-        self.assertTrue(torch.isnan(y[0]))
-        self.assertTrue(torch.isnan(x.grad[0]))
-        self.assertEqual(x.grad[1].item(), 0.)
-        self.assertTrue(torch.isnan(x.grad[2]))
-        self.assertTrue(torch.isfinite(x.grad[3]))
+                    self.assertEqual(x.grad[~valid].count_nonzero().item(), 0)
+                    torch.testing.assert_close(x.grad[valid], clean.grad, rtol=tol, atol=tol)
+                    for actual, want in zip(model.parameters(), ref.parameters()):
+                        self.assertTrue(torch.isfinite(actual.grad).all())
+                        torch.testing.assert_close(actual.grad, want.grad, rtol=tol, atol=tol)
+        self.assertEqual(activation("gelu").approximate, "none")
+        with self.assertRaises(ValueError):
+            activation("not-an-activation")
 
     def test_saturated_group_gate_bf16_checkpoint_and_mask(self):
         from torch.utils.checkpoint import checkpoint
@@ -10405,13 +9877,14 @@ class TestComponents(unittest.TestCase):
         torch.testing.assert_close(a,expected_forward,rtol=0,atol=0)
         a.float().sum().backward()
         b.float().sum().backward()
-        e = torch.exp(-logits.double().abs())
-        # The per-token gradient returns through the original BF16 affine.
-        expected = (u.detach().double()[mask] * e / (1+e)**2).to(torch.bfloat16)
-        expected = expected.float().sum(dim=0).to(torch.bfloat16).float()
-        torch.testing.assert_close(module.mlp.last.bias.grad, expected,
-                                   rtol=.008, atol=0)
-        self.assertGreater(module.mlp.last.bias.grad[0].item(),0.)
+        # Native BF16 sigmoid may round the positive gate to one. Its
+        # gradient must agree with native autograd, including that zero.
+        direct = logits.expand(mask.sum().item(), -1).clone().requires_grad_()
+        (direct.sigmoid() * u.detach()[mask]).float().sum().backward()
+        expected = direct.grad.sum(dim=0).float()
+        torch.testing.assert_close(module.mlp.last.bias.grad, expected, rtol=0, atol=0)
+        self.assertEqual(module.mlp.last.bias.grad[0].item(), 0.)
+        self.assertNotEqual(module.mlp.last.bias.grad[1].item(), 0.)
         torch.testing.assert_close(u.grad,other.grad,rtol=0,atol=0)
         self.assertTrue((u.grad[~mask]==0).all())
         for p,q in zip(module.parameters(),ref.parameters()):
@@ -10427,208 +9900,16 @@ class TestComponents(unittest.TestCase):
         mask = torch.tensor([[True,False,True]])
         x = torch.tensor([[[2.,3.],[99.,99.],[4.,-1.]]],requires_grad=True)
         y = module(x,mask)
-        bias = module.mlp.last.bias.detach().double().requires_grad_()
-        expected = 2*x.detach().double().masked_fill(~mask[...,None],0)*bias.sigmoid()
+        bias = module.mlp.last.bias.detach().clone().requires_grad_()
+        expected = 2*x.detach().masked_fill(~mask[...,None],0)*bias.sigmoid()
         expected.sum().backward()
         torch.testing.assert_close(y,expected.float(),rtol=2e-6,atol=0)
         y.sum().backward()
         torch.testing.assert_close(module.mlp.last.bias.grad,bias.grad.float(),
                                    rtol=3e-6,atol=0)
-        self.assertGreater(module.mlp.last.bias.grad[0].item(),0.)
+        self.assertEqual(module.mlp.last.bias.grad[0].item(), 0.)
+        self.assertNotEqual(module.mlp.last.bias.grad[1].item(), 0.)
         self.assertTrue((x.grad[~mask]==0).all())
-
-    @staticmethod
-    def _tanh_reference(x, g):
-        # Evaluate the exact derivative at the actual stored input and
-        # upstream, independently of the production factorization.
-        e = torch.exp(-2.0 * x.detach().double().abs())
-        return g.detach().double() * (4.0 * e / (1.0 + e).square())
-
-    def test_learned_tanh_range_native_dtype_and_fallback(self):
-        # In BF16, x=4 already rounds to tanh(x)=1; in FP32, x=10
-        # does the same. Test both signs and the upstream-weighted tail.
-        values = [-100., -95., -90., -81., -80., -50., -20., -10.,
-                  -4., -1., 0., 1., 4., 10., 20., 50., 80., 81., 90., 95., 100.]
-        for dtype in (torch.float32, torch.bfloat16):
-            with self.subTest(dtype=dtype):
-                x = torch.tensor(values, dtype=dtype).reshape(3, 7).T
-                x.requires_grad_()
-                magnitudes = torch.tensor(
-                    [1e38 if abs(v) >= 80 else 1e30 if abs(v) >= 50 else 1.
-                     for v in values], dtype=dtype).reshape(3, 7).T
-                for g in (magnitudes, -magnitudes, torch.zeros_like(magnitudes)):
-                    with torch.autocast("cpu", dtype=torch.bfloat16):
-                        y = learned_tanh(x)
-                    self.assertEqual(y.dtype, dtype)
-                    torch.testing.assert_close(y, x.detach().tanh(), rtol=0, atol=0)
-                    actual, = torch.autograd.grad(y, x, g)
-                    want = self._tanh_reference(x, g).to(dtype)
-                    self.assertEqual(actual.dtype, dtype)
-                    self.assertTrue(torch.isfinite(actual).all())
-                    unit = float(torch.nextafter(torch.tensor(0., dtype=dtype),
-                                                 torch.tensor(1., dtype=dtype)))
-                    torch.testing.assert_close(actual, want,
-                                               rtol=3e-6 if dtype == torch.float32 else .008,
-                                               atol=unit)
-                    self.assertTrue((actual[want != 0] != 0).all())
-                with torch.no_grad():
-                    torch.testing.assert_close(learned_tanh(x), x.tanh(), rtol=0, atol=0)
-                # Frozen/no-grad input follows the native path too.
-                torch.testing.assert_close(learned_tanh(x.detach()), x.detach().tanh(),
-                                           rtol=0, atol=0)
-
-                old = x.detach().clone().requires_grad_()
-                old_grad, = torch.autograd.grad(old.tanh(), old, torch.ones_like(old))
-                new_grad, = torch.autograd.grad(learned_tanh(x), x, torch.ones_like(x))
-                saturated = x.detach().abs() == (4 if dtype == torch.bfloat16 else 10)
-                self.assertTrue((old_grad[saturated] == 0).all())
-                self.assertTrue((new_grad[saturated] > 0).all())
-
-        # Do not silently route other dtypes through the FP32 feature VJP.
-        for dtype in (torch.float64, torch.float16):
-            x = torch.tensor([-4., -.5, 0., .5, 4.], dtype=dtype, requires_grad=True)
-            native = x.tanh()
-            actual = learned_tanh(x)
-            torch.testing.assert_close(actual, native, rtol=0, atol=0)
-            grad, = torch.autograd.grad(actual.sum(), x)
-            ref, = torch.autograd.grad(native.sum(), x)
-            torch.testing.assert_close(grad, ref, rtol=0, atol=0)
-
-    def test_learned_tanh_higher_derivatives_and_nonfinite(self):
-        x = torch.tensor([-10., -2., -.5, 0., .5, 2., 10.], requires_grad=True)
-        first, = torch.autograd.grad(learned_tanh(x).sum(), x, create_graph=True)
-        second, = torch.autograd.grad(first.sum(), x, create_graph=True)
-        third, = torch.autograd.grad(second.sum(), x)
-        slope = self._tanh_reference(x, torch.ones_like(x))
-        y = x.detach().double().tanh()
-        torch.testing.assert_close(first, slope.float(), rtol=4e-6, atol=1e-13)
-        torch.testing.assert_close(second, (-2*y*slope).float(), rtol=5e-6, atol=1e-13)
-        torch.testing.assert_close(third, (4*y*y*slope-2*slope*slope).float(),
-                                   rtol=8e-6, atol=1e-12)
-        for dtype in (torch.float32, torch.bfloat16):
-            bad = torch.tensor([float("nan"), float("inf"), -float("inf"),
-                                4., -4., 0.], dtype=dtype, requires_grad=True)
-            y = learned_tanh(bad)
-            self.assertTrue(torch.isnan(y[0]))
-            torch.testing.assert_close(y[1:3], bad.new_tensor([1., -1.]))
-            g = bad.new_tensor([0., float("inf"), 1., float("inf"), -1., 1.])
-            grad, = torch.autograd.grad(y, bad, g)
-            self.assertTrue(torch.isnan(grad[:2]).all())
-            self.assertEqual(grad[2].item(), 0.)
-            self.assertTrue(torch.isinf(grad[3]))
-            self.assertLess(grad[4].item(), 0.)
-            self.assertEqual(grad[5].item(), 1.)
-
-    def test_configurable_mlp_tanh_checkpoint_padding(self):
-        from torch.utils.checkpoint import checkpoint
-
-        for bf16 in (False, True):
-            with self.subTest(bf16=bf16):
-                mlp = MLP(2, [2], 2, act="tanh", dropout=0.0)
-                with torch.no_grad():
-                    mlp.first.weight.copy_(torch.eye(2))
-                    mlp.first.bias.copy_(torch.tensor([3., -12.]))
-                    mlp.last.weight.copy_(torch.eye(2))
-                    mlp.last.bias.zero_()
-                # A non-prefix valid token and an all-empty batch row.
-                x = torch.tensor([[[float("nan"), float("inf")], [1., 2.]],
-                                  [[float("nan"), float("inf")],
-                                   [float("inf"), float("nan")]]],
-                                 requires_grad=True)
-                valid = torch.tensor([[False, True], [False, False]])
-                with torch.no_grad(), torch.autocast(
-                        "cpu", dtype=torch.bfloat16, enabled=bf16):
-                    native = mlp(x, valid=valid)
-                    stored = mlp.first(x.detach()[0, 1:])[0]
-                with torch.autocast("cpu", dtype=torch.bfloat16, enabled=bf16):
-                    y = checkpoint(lambda a: mlp(a, valid=valid), x,
-                                   use_reentrant=False)
-                torch.testing.assert_close(y, native, rtol=0, atol=0)
-                # Use a nonzero upstream in every padded row: the actual
-                # masking path must eliminate its parameter/input contribution.
-                g = torch.ones_like(y)
-                g[0, 1] = g.new_tensor([1., -1.5])
-                expected = self._tanh_reference(stored, g[0, 1]).to(y.dtype)
-                y.backward(g)
-                tol = .008 if bf16 else 3e-6
-                torch.testing.assert_close(mlp.first.bias.grad, expected.float(),
-                                           rtol=tol, atol=0)
-                want_weight = (expected[:, None] * x.detach()[0, 1].to(y.dtype)).float()
-                torch.testing.assert_close(mlp.first.weight.grad, want_weight,
-                                           rtol=tol, atol=0)
-                torch.testing.assert_close(x.grad[0, 1], expected.float(), rtol=tol, atol=0)
-                self.assertTrue((expected != 0).all())
-                self.assertEqual(x.grad[~valid].count_nonzero().item(), 0)
-                self.assertTrue(torch.isfinite(x.grad).all())
-                self.assertTrue(all(torch.isfinite(p.grad).all() for p in mlp.parameters()))
-
-    def test_geometric_tanh_saturation_vjp(self):
-        # Native FP32 tanh rounds to +/-1 at ordinary finite logits (10).
-        # The input-based derivative remains nonzero, even far into the
-        # tail if the finite incoming gradient compensates its magnitude.
-        values = [-100., -95., -90., -81., -80., -50., -20., -10.,
-                  -3., -1., -0.001, 0., 0.001, 1., 3., 10., 20.,
-                  50., 80., 81., 90., 95., 100.]
-        x = torch.tensor(values, requires_grad=True)
-        magnitudes = torch.tensor([1e38 if abs(v) >= 80 else
-                                   1e30 if abs(v) >= 50 else 1.
-                                   for v in values])
-        # Both signs of the incoming gradient, including an exact zero.
-        for g in (magnitudes, -magnitudes, torch.zeros_like(magnitudes)):
-            with torch.autocast(device_type="cpu", dtype=torch.bfloat16):
-                y = fp32_geometry_tanh(x)
-            self.assertEqual(y.dtype, torch.float32)
-            torch.testing.assert_close(y, x.detach().tanh(), rtol=0, atol=0)
-            actual, = torch.autograd.grad(y, x, g)
-            r = torch.exp(-2. * x.detach().double().abs())
-            expected = (g.double() * 4. * r / (1. + r)**2).float()
-            self.assertTrue(torch.isfinite(actual).all())
-            # Include subnormal results, with one least-positive FP32
-            # unit for final rounding only (not an absolute 1e-8 tolerance).
-            smallest = float(torch.nextafter(torch.tensor(0.), torch.tensor(1.)))
-            torch.testing.assert_close(actual, expected, rtol=3e-6, atol=smallest)
-            self.assertTrue((actual[expected != 0] != 0).all())
-        with torch.no_grad():
-            torch.testing.assert_close(fp32_geometry_tanh(x), x.tanh(), rtol=0, atol=0)
-        # At maximum finite g, neither the ordinary nor tail factorization
-        # may introduce a large intermediate such as 4*g.
-        extreme = torch.full_like(x, torch.finfo(torch.float32).max)
-        grad, = torch.autograd.grad(fp32_geometry_tanh(x), x, extreme)
-        self.assertTrue(torch.isfinite(grad).all())
-        self.assertEqual(grad[11].item(), extreme[11].item())
-
-    def test_geometric_tanh_ordinary_higher_order_and_nonfinite(self):
-        x = torch.tensor([-10., -2., -.5, 0., .5, 2., 10.], requires_grad=True)
-        first, = torch.autograd.grad(fp32_geometry_tanh(x).sum(), x, create_graph=True)
-        second, = torch.autograd.grad(first.sum(), x, create_graph=True)
-        third, = torch.autograd.grad(second.sum(), x)
-        # Independent FP64 derivative formulas using a stable sech^2,
-        # not a rounded native tanh backward at the saturated inputs.
-        xd = x.detach().double()
-        r = torch.exp(-2 * xd.abs())
-        slope = 4 * r / (1 + r)**2
-        y = xd.tanh()
-        torch.testing.assert_close(first, slope.float(), rtol=4e-6, atol=1e-13)
-        torch.testing.assert_close(second, (-2*y*slope).float(), rtol=5e-6, atol=1e-13)
-        torch.testing.assert_close(third, (4*y*y*slope-2*slope*slope).float(),
-                                   rtol=8e-6, atol=1e-12)
-        mixed = torch.tensor([float("nan"), float("inf"), -float("inf"),
-                              10., -10., 0.], requires_grad=True)
-        y = fp32_geometry_tanh(mixed)
-        self.assertTrue(torch.isnan(y[0]))
-        torch.testing.assert_close(y[1:3], torch.tensor([1., -1.]))
-        grad, = torch.autograd.grad(y, mixed, torch.tensor([1., 1., 1., 1., -1., 1.]))
-        self.assertTrue(torch.isnan(grad[0]))
-        torch.testing.assert_close(grad[1:3], torch.zeros(2))
-        self.assertGreater(grad[3].item(), 0.)
-        self.assertLess(grad[4].item(), 0.)
-        self.assertEqual(grad[5].item(), 1.)
-        g, = torch.autograd.grad(fp32_geometry_tanh(mixed), mixed,
-                                 torch.tensor([0., float("inf"), 0., float("inf"), 1., 1.]))
-        self.assertTrue(torch.isnan(g[0]))
-        self.assertTrue(torch.isnan(g[1]))
-        self.assertFalse(torch.isfinite(g[3]))
-        self.assertTrue(torch.isfinite(g[4:]).all())
 
     def test_fp32_softmax_centered_dot_preserves_signed_tails(self):
         # The anchor lane has a genuine gradient even when its upstream

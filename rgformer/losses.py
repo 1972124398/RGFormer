@@ -2726,9 +2726,9 @@ def _reduce_balanced_eos_primal(logits: torch.Tensor, weight: float = 1.0, *,
     using exp(p/4) and its mantissa/exponent. The unweighted and weighted
     results are restored independently, not by weighting a rounded metric.
     No FP64 device computation, scalar synchronization, or saved recovery
-    intermediates are needed. Ordinary stage coefficients retain the
-    original live analytic VJP. Only when the stored ADD group coefficient
-    is subnormal do we attach the joint stage/half/count VJP.
+    intermediates are needed. Ordinary stage coefficients use the native
+    Softplus VJP. Only when the stored ADD group coefficient is subnormal
+    do we attach the joint stage/half/count VJP.
     """
     # Host-only configuration/count test; no device scalar synchronization.
     # The terminal coefficient can be normal even when the ADD coefficient

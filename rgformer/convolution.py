@@ -20,7 +20,7 @@ from torch.utils.checkpoint import checkpoint
 from ._activation_checkpoint import checkpoint_allowed
 from ._precision import fp32
 from .components import (MLP, fp32_geometry_tanh, gather_tokens,
-                         learned_gate_sigmoid, fp32_softmax, masked_softmax, zero_invalid,
+                         fp32_softmax, masked_softmax, zero_invalid,
                          zero_masked_mean, fp32_weighted_sum as _weighted_message_sum,
                          _product_row_digits, _accumulate_probability_mass_product,
                          _WEIGHTED_REPAIR_ITEMS, _stored_fp32_nonzero,
@@ -945,7 +945,7 @@ class GeometryConvolution(nn.Module):
                 # reduction; do not modify any operand saved by autograd.
                 m = _mask_owned_edges(m, ~valid_edge[..., None])
                 w = _mask_owned_edges(
-                    radial[:, None] * learned_gate_sigmoid(logits.float()),
+                    radial[:, None] * torch.sigmoid(logits.float()),
                     ~valid_edge)
                 # Normalize before multiplying/reducing messages:
                 # an unnormalized weighted numerator can overflow even

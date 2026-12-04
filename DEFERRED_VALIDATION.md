@@ -14,6 +14,10 @@ Configuration resolution, sparse overrides, independent stages, legal disabled/z
 
 CPU FP32/BF16 ordinary backward, frozen-Decoder input-gradient propagation, native non-reentrant RNG restoration, chunked attention and dual-memory replay, controlled EOS generation and an actual smoke AdamW/Weight EMA update completed. The shared sample autocast and FP32 geometry context preserve the previous dtype contracts. The former checkpoint+forward AD/private-level capability is retired by plan, not a pending validation. In the target environment, verify the same FP32/BF16 ordinary backward and RNG preservation with checkpoint enabled/disabled, including a stage-frozen child, using the planned real training and capacity runs below. CUDA is unavailable in the construction environment; no formal GPU memory/performance or autonomous learning claim is made.
 
+## R04 completion note
+
+Native activation values and first gradients, actual FP32/BF16 feature and geometry paths, strict EC-353 smoke model state loading, and a real CPU AdamW/Weight EMA update completed. The old standalone activation tail/stationary-point and higher-AD contracts are retired, not pending verification. Remaining legacy fusion/EOS/normalization/reduction implementations are assigned to their scheduled rounds. Target CUDA BF16 native activation/geometry training, formal capacity and real-data learning will be checked together in the existing target environment runs below; no extra standalone extreme-gradient validation is requested.
+
 ## 1. 目标 Windows / CUDA 环境
 
 在目标机器确认：
