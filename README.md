@@ -1,12 +1,14 @@
 # RGFormer · 训练优先重构版
 
-**当前版本：** `v4.1.396 / EC-396`
+**当前版本：** `v4.1.397 / EC-397`
 
-**下一轮：** `R47 / EC-397 / v4.1.397`
+**下一轮：** `R48 / EC-398 / v4.1.398`
 
 **施工计划：** `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md`
 
 RGFormer 是面向归一化工业点云与配对矩形板件参考模型的训练、评价和独立推理工程。本包以 EC-350 为功能基线，接下来按 80 轮计划精简过度工程化实现，并以真实训练和可用性为目标。
+
+R47 将 Geometry EMA 按 DESIGN §3.3 恢复为原生 FP32 masked mean、通道 softmax、交叉内积、独立组 sigmoid 与互补融合；A/B 分支先清零无效 token，有效数共用，避免重复掩码池化。统一输出投影保持 feature autocast；共享/独立组、组内瓶颈、各层独立参数、零层 B 恒等、disabled 整体恒等、GC 分块 checkpoint 和 CGC live U 梯度不变。移除 EMA 私有复合 VJP、精确门参数字和极端融合修复，保留普通原生一阶梯度。11 项直接相关 CPU 功能方法通过，真实 SQLite 双样本 AdamW/Weight EMA update 与 EC-396 loss/grad_norm 一致。Observation Memory 的剩余 contraction 及共享辅助物理退役留 R48；目标 Windows/CUDA BF16、正式容量和工业学习仍待统一验收。
 
 R46 将 CGC 邻边 softmax、加权消息求和及尺度 softmax 融合恢复为原生 FP32 运算，尺度 gate 输入复用聚合消息 view；保留全对连续几何、共享/独立组、独立尺度参数、等价偏置分解、query chunk 和可微 U。移除 CGC 专用极端 logit/方向/contraction 补偿；剩余共享 contraction 的清理由 R48 按调用方完成。15 项直接相关 CPU 功能用例最终通过，实际双样本 AdamW/Weight EMA update 与 EC-395 loss/grad_norm 一致。目标 Windows/CUDA BF16、正式容量和工业学习仍待统一验收。
 

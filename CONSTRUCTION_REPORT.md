@@ -2,6 +2,23 @@
 
 本文件只保留当前基线及最近有效 EC 的摘要。EC-347 及此前的完整施工报告、历史检查输出和旧版记录均由 Git 历史追溯，不再持续累积到活动文档。
 
+## R47 / EC-397 · Geometry EMA 组门控原生化
+
+**生产变化：**
+
+- `rgformer/geometry_ema.py` 移除 `_GeometryEMAFusedFeatureVJP`、`_geometry_ema_gate_parameter_vjp`、`_gate_parameter_values`、复合反向挂接及其精确字 import。A/B 分支统一在 autocast-disabled FP32 范围内清零 padding，共用有效 token 计数，用原生 masked mean 和通道 softmax 获得各组分布；`score = sum(B*a) + sum(A*b)`，`g = sigmoid(gamma*score+beta)`，`U=(1-g)*A+g*B`。只在 `[B,G,M,C/G]` 上计算，不重建逐边、跨组或整数修复工作区，所有正常反向通过原生 autograd。
+- 保留同组瓶颈、共享/独立 A/B 权重、不同层独立参数、每组独立 gamma/beta、原有组拼接顺序及完整通道投影。GC 静态几何、分块 checkpoint 及 CGC 连续几何共享与 live U 保持；B 深度 0 为输入恒等，disabled 返回原输入，不改变配置、参数注册、state_dict 键/形状、CLI 或正式规范。输出投影仍遵循 feature autocast，输出 padding 清零。
+- 将 `tests/observation_encoder.py` 里已经退出契约的 Geometry EMA 精确字、极端补偿与专用 AD 测试换成实际 GC/CGC 分支的逐样本逐组 FP64 公式参考、两分支及各参数梯度、真实共享/独立组、BF16、混合/全空 mask、零 token 的零深度路径及 checkpoint 测试。保留普通 gate、真实 GC 共享、CGC reference 梯度、disabled 和 padding 功能用例。原生 FP32 sigmoid 正饱和到 1 时梯度为 0，不再追求旧尾部恢复。
+- `_softmax_contraction.py` 仍由 `ObservationMemory` 调用，故本轮不物理删除该共享模块及 `components.py` 的遗留辅助，按计划 R48 一并迁移；Geometry EMA 生产路径已无其依赖。
+
+**实际功能证据：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0。11 项直接相关 CPU 功能方法全部通过（0 失败、0 跳过）：`TestGeometryEMA` 全类 8 项、Geometry EMA padding isolation 1 项、Structure residual checkpoint 与层几何复用 2 项。真实 GC/CGC 双分支用实际输出构建独立逐样本/逐组 FP64 交叉公式，对照 A/B 输出、X、全参数和 CGC U 的一阶梯度；GC 混合及空样本、FP32/BF16、共享/独立权重、真实 GC chunk checkpoint，零深度全空/零 token 和非重入 checkpoint 均已覆盖。完整历史套件与新一轮严格旧权重加载对照未运行；构造参数键/形状未修改。
+
+**实际训练：** `python diagnose.py train --config configs/smoke.yaml --device cpu --ema-device cpu --updates 1 --skip-generation --output <独立临时目录>`，退出码 0、`status=completed`、版本 4.1.397。原五样本 SQLite `rgformer_construction_fixture_v1`，依次 sample_004（64 有效点/1 板）、sample_005（3 有效点/2 板），2 draw、2 micro-batch、2 backward、1 真实 AdamW 与 Weight EMA update（`ema_updated=true`）。`loss=0.4004482925`、`loss_plate=0.2877392992`、`loss_eos=1.1270900369`、`grad_norm=0.2804075181`，与 EC-396 一致。CPU update 区间 0.826 s，不据单次运行声称加速。外部 spreadsheet runtime 启动警告不影响两个进程的成功退出。
+
+**边界：** Geometry EMA 旧极端精确字、饱和尾部、专用高阶 AD 和复合反向修复按计划退役，不新增待验。当前 CUDA、tensorboard、plyfile 不可用；目标 Windows/CUDA BF16 下实际 GC/CGC 分支与组门正常值、梯度、checkpoint/显存/吞吐，连同真实工业学习、正式容量、生成/EOS、日志/PLY、部署和既有 R11 项目留待统一验收。没有打包临时训练输出、缓存或模型权重。本轮只完成 R47。
+
+**下一轮：** R48 / EC-398 / v4.1.398，观测记忆融合与 contraction 退役。
+
 ## R46 / EC-396 · CGC Softmax、消息聚合及尺度门
 
 **生产变化：**

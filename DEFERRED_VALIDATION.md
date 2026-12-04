@@ -42,6 +42,12 @@ Native FP32 weighted message products and reductions completed ordinary CPU valu
 
 Native FP32 affine and complementary fusion, feature-dtype grouped residual gates, independent learned group parameters, both feature input gradients, mixed/empty masks, checkpoint and disabled paths passed the focused CPU tests. One real CPU AdamW/Weight EMA update completed with baseline-matching loss and gradient norm. Public gate affine/fusion exceptional cancellation and tail/higher-AD recovery are retired, not pending validation. Geometry EMA's private composite backward remains scheduled for R47–R48. During the existing target Windows/CUDA BF16 and production-capacity runs, confirm ordinary group-gate and FP32 fusion dtype transitions, two-branch gradients and real padding behavior; no new extreme-gradient validation is requested. The full historical suite and a fresh strict-load comparison were not run. CUDA is unavailable; `plyfile` and `tensorboard` are absent, so existing target deployment/logging tasks remain open. Real learning, autonomous EOS and formal capacity remain unverified.
 
+## R47 / EC-397 · Geometry EMA 组门控原生化
+
+11 项直接相关 CPU 功能方法通过，实际双样本 AdamW/Weight EMA update 与 EC-396 loss/grad_norm 一致。真实 GC/CGC A/B 分支、逐样本逐组 FP64 交叉池化公式及普通 X/U/各参数梯度、共享/独立组、原生正饱和、混合/全空 mask、零层/disabled、零深度零 token、CPU BF16 与真实 chunk/Structure checkpoint 已有证据。旧私有复合 VJP、门参数精确字、极端饱和尾部与专用 AD 按计划退出契约，不列为新增待验。
+
+在既定目标 Windows/CUDA BF16、真实工业数据和正式容量训练中合并确认实际 A/B 特征 dtype、FP32 组池化/交叉内积/门融合、各组 gamma/beta 与两分支的正常一阶梯度、共享/独立组、真实分块与 checkpoint、显存及吞吐。当前 CUDA、tensorboard、plyfile 不可用；生成跳过、完整历史套件及本轮独立 strict-load 对照未运行。真实工业学习、自主 EOS、正式容量、日志/PLY、部署及 R11 既有项目保持开放，不增加独立极端或工程审计轮。Observation Memory 剩余 contraction 和共享辅助清理按 R48 继续。
+
 ## R46 / EC-396 · CGC Softmax、消息聚合及尺度门
 
 15 项直接相关 CPU 功能方法最终通过；真实双样本 AdamW/Weight EMA update 完成且 loss/grad_norm 与 EC-395 一致。CGC 旧极端 logit、方向及 joint contraction 修复退出当前契约，不作为新增待验。目标 Windows/CUDA BF16 的普通多尺度 CGC 值、U/参数一阶梯度、真实分块/共享组、正式容量显存与吞吐，随既有目标训练和容量验收统一完成。当前 CUDA、tensorboard、plyfile 缺失；完整历史套件未运行，真实工业学习、生成/EOS、日志/PLY 和部署依旧开放。共享 contraction 退役留 R48。

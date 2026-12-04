@@ -4,11 +4,11 @@
 
 | 项目 | 状态 |
 |---|---|
-| 工程版本 | `4.1.396` |
-| 当前生产基线 | `EC-396` |
-| 本轮输入 Git commit | `2638bd26ae4c320cdcc33eee2c069611776efa2f` |
-| 最近完成 | `R46 / EC-396 / v4.1.396`（CGC Softmax、消息聚合及尺度门；真实 CPU update 完成） |
-| 下一轮计划 | `R47 / EC-397 / v4.1.397` |
+| 工程版本 | `4.1.397` |
+| 当前生产基线 | `EC-397` |
+| 本轮输入 Git commit | `8fb4cc58b3e0b65d2153eb6d612d8bf280897cd2` |
+| 最近完成 | `R47 / EC-397 / v4.1.397`（Geometry EMA 组门控原生化；真实 CPU update 完成） |
+| 下一轮计划 | `R48 / EC-398 / v4.1.398` |
 | 唯一施工计划 | `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md` |
 | 正式技术规范 | `RGFormer_DESIGN_v4.1.1.md` |
 | 正式数据规范 | `RGFormer_DATA_SPEC_v1.1.1.md` |
@@ -30,6 +30,25 @@ R44 将 GC 多尺度融合恢复为原生 FP32 masked softmax 与普通乘权求
 R45 将同层 CGC 连续参考几何收敛为原生 FP32 的分块 `delta=U_key-U_query`、`vector_norm(delta)`、`eta=[delta/r,d/r,log(r+EPS)]` 与 `sum((delta/r)^2)`。固定半径和对数每层仅构造一次（独立几何按块构造），保留配置尺度顺序与重复半径的独立学习参数。小容量沿用 1 MiB 可见几何预算内的 live 同层复用；大容量按 query chunk 流式构造，分段 checkpoint 直接生成不可变几何 bank 并显式传给残差，不再先填充一份临时 lazy 缓存。组间共享几何、参考 U 的普通梯度、下一层重算、参数和正式配置不变。12 项直接相关 CPU 功能测试通过，真实 SQLite 双样本 AdamW/Weight EMA update 与 EC-394 loss/grad_norm 一致。目标 CUDA/BF16、正式容量及工业学习仍待统一验收，CGC 学习权重和融合迁移留 R46。
 
 R46 将 CGC 邻边 softmax、加权消息求和及尺度 softmax 融合恢复为原生 FP32 运算，尺度 gate 输入复用聚合消息 view；保留全对连续几何、共享/独立组、独立尺度参数、等价偏置分解、query chunk 和可微 U。移除 CGC 专用极端 logit/方向/contraction 补偿；剩余共享 contraction 的清理由 R48 按调用方完成。15 项直接相关 CPU 功能用例最终通过，实际双样本 AdamW/Weight EMA update 与 EC-395 loss/grad_norm 一致。目标 Windows/CUDA BF16、正式容量和工业学习仍待统一验收。
+
+R47 将 Geometry EMA 按 DESIGN §3.3 恢复为原生 FP32 masked mean、通道 softmax、交叉内积、独立组 sigmoid 与互补融合；A/B 分支先清零无效 token，有效数共用，避免重复掩码池化。统一输出投影保持 feature autocast；共享/独立组、组内瓶颈、各层独立参数、零层 B 恒等、disabled 整体恒等、GC 分块 checkpoint 和 CGC live U 梯度不变。移除 EMA 私有复合 VJP、精确门参数字和极端融合修复，保留普通原生一阶梯度。11 项直接相关 CPU 功能方法通过，真实 SQLite 双样本 AdamW/Weight EMA update 与 EC-396 loss/grad_norm 一致。Observation Memory 的剩余 contraction 及共享辅助物理退役留 R48；目标 Windows/CUDA BF16、正式容量和工业学习仍待统一验收。
+
+## R47 实际施工结果
+
+**生产变化：**
+
+- `rgformer/geometry_ema.py` 移除 `_GeometryEMAFusedFeatureVJP`、`_geometry_ema_gate_parameter_vjp`、`_gate_parameter_values`、复合反向挂接及其精确字 import。A/B 分支统一在 autocast-disabled FP32 范围内清零 padding，共用有效 token 计数，用原生 masked mean 和通道 softmax 获得各组分布；`score = sum(B*a) + sum(A*b)`，`g = sigmoid(gamma*score+beta)`，`U=(1-g)*A+g*B`。只在 `[B,G,M,C/G]` 上计算，不重建逐边、跨组或整数修复工作区，所有正常反向通过原生 autograd。
+- 保留同组瓶颈、共享/独立 A/B 权重、不同层独立参数、每组独立 gamma/beta、原有组拼接顺序及完整通道投影。GC 静态几何、分块 checkpoint 及 CGC 连续几何共享与 live U 保持；B 深度 0 为输入恒等，disabled 返回原输入，不改变配置、参数注册、state_dict 键/形状、CLI 或正式规范。输出投影仍遵循 feature autocast，输出 padding 清零。
+- 将 `tests/observation_encoder.py` 里已经退出契约的 Geometry EMA 精确字、极端补偿与专用 AD 测试换成实际 GC/CGC 分支的逐样本逐组 FP64 公式参考、两分支及各参数梯度、真实共享/独立组、BF16、混合/全空 mask、零 token 的零深度路径及 checkpoint 测试。保留普通 gate、真实 GC 共享、CGC reference 梯度、disabled 和 padding 功能用例。原生 FP32 sigmoid 正饱和到 1 时梯度为 0，不再追求旧尾部恢复。
+- `_softmax_contraction.py` 仍由 `ObservationMemory` 调用，故本轮不物理删除该共享模块及 `components.py` 的遗留辅助，按计划 R48 一并迁移；Geometry EMA 生产路径已无其依赖。
+
+**实际功能证据：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0。11 项直接相关 CPU 功能方法全部通过（0 失败、0 跳过）：`TestGeometryEMA` 全类 8 项、Geometry EMA padding isolation 1 项、Structure residual checkpoint 与层几何复用 2 项。真实 GC/CGC 双分支用实际输出构建独立逐样本/逐组 FP64 交叉公式，对照 A/B 输出、X、全参数和 CGC U 的一阶梯度；GC 混合及空样本、FP32/BF16、共享/独立权重、真实 GC chunk checkpoint，零深度全空/零 token 和非重入 checkpoint 均已覆盖。完整历史套件与新一轮严格旧权重加载对照未运行；构造参数键/形状未修改。
+
+**实际训练：** `python diagnose.py train --config configs/smoke.yaml --device cpu --ema-device cpu --updates 1 --skip-generation --output <独立临时目录>`，退出码 0、`status=completed`、版本 4.1.397。原五样本 SQLite `rgformer_construction_fixture_v1`，依次 sample_004（64 有效点/1 板）、sample_005（3 有效点/2 板），2 draw、2 micro-batch、2 backward、1 真实 AdamW 与 Weight EMA update（`ema_updated=true`）。`loss=0.4004482925`、`loss_plate=0.2877392992`、`loss_eos=1.1270900369`、`grad_norm=0.2804075181`，与 EC-396 一致。CPU update 区间 0.826 s，不据单次运行声称加速。外部 spreadsheet runtime 启动警告不影响两个进程的成功退出。
+
+**边界：** Geometry EMA 旧极端精确字、饱和尾部、专用高阶 AD 和复合反向修复按计划退役，不新增待验。当前 CUDA、tensorboard、plyfile 不可用；目标 Windows/CUDA BF16 下实际 GC/CGC 分支与组门正常值、梯度、checkpoint/显存/吞吐，连同真实工业学习、正式容量、生成/EOS、日志/PLY、部署和既有 R11 项目留待统一验收。没有打包临时训练输出、缓存或模型权重。本轮只完成 R47。
+
+**下一轮：** R48 / EC-398 / v4.1.398，观测记忆融合与 contraction 退役。
 
 ## R46 实际施工结果
 
