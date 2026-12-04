@@ -1,4 +1,26 @@
-# RGFormer 施工证据 · v4.1.348 / EC-348
+# RGFormer 施工证据 · v4.1.349 / EC-349
+
+## EC-349 · 正式训练参考板件按需有界解析缓存
+
+当前基线：v4.1.349 / EC-349；输入 v4.1.348 / `257c9fe5f8e85bf025255f983f8a724841c93ade`（ZIP SHA256 `c1458162b0c6622c1f7b28c51e8be5cb2aefb4802bd5219b9178d40d2d778c22`）；下一次实际生产施工为 EC-350。
+
+**生产依据与实测问题：** DESIGN §2.1、DATA_SPEC §5.4–5.5 允许固定数据库快照的按需有界读取/解析缓存。输入版训练已具备固定扫描采样缓存，但每次命中同一参考文件仍完整执行 JSON 流式解析、板件验证、FP32 转换及组装。在临时 SQLite 人工库副本中把一份参考扩充为 4096 块板件（605366 字节 JSON），实际 `PlateDataset` 重复抽取同一主键四次，原版 `_read_training_geometry` 调用四次；修改后只调用一次。
+
+**生产实现：** `rgformer/data.py` 将原严格 compact 解码器提取为同一打开流的内部函数，普通 FP64/FP32 读取仍使用原解析逻辑。`PlateDataset` 单独拥有进程内参考 LRU；每次抽样仍按主键读取配对记录并打开实际参考文件。普通文件大小至少 64 KiB 且缓存容量有效时，以实际文件路径及打开句柄 fstat 签名（设备、文件号、大小、mtime_ns、ctime_ns）查找；命中返回四个独立 FP32 张量副本，miss 完整解析并验证 JSON 与转换后数据，读前后签名相同且文件正常关闭后才允许缓存。共用 `_TrainingTensorCache` 的 LRU/有效载荷核算，保留原扫描缓存独立限额；参考缓存每个 Dataset/进程最多 64 项、4 MiB 张量有效载荷，超预算的单份参考正常读取而不缓存。进程切换、spawn 序列化和 Dataset close 清理缓存；阶段重建沿用原逻辑。索引、抽样概率、RNG、板件顺序与 FP32 位模式不变，未新增网络特征缓存、预加载、配置项、板数限制或数据质量筛选。评价继续严格读取原始 FP64 参考，独立预测 JSON 解析及其它生产功能不变。
+
+**实测：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，CPU 单线程；上述真实 Dataset 局部四次读取耗时（ms）原版 53.298, 58.427, 48.673, 57.374，新版 51.226, 1.016, 0.398, 0.448。四字段 FP32 字节 SHA256 一致，缓存有效载荷 245760 字节。此为同一合成参考文件的单次四抽热缓存对照，未控制磁盘冷缓存和统计波动，不是正式整网训练加速比例。
+`OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 python -m unittest -q tests.foundation_data.TestSnapshot tests.foundation_data.TestStrictData` 实际 42 项全部通过，0 失败/错误/跳过，18.826s，退出 0。新增两个专项覆盖共享文件身份、全部字段独立存储、RNG、严格晚发错误与文件缺失、原 FP64 评价、大小/条目/字节限额、LRU、进程切换、序列化及签名不一致。原真实 spawn worker 测试扩展至大型参考及跨样本修改隔离，原严格解析和数据库回归保留。宿主非项目 spreadsheet runtime 启动告警未影响测试结果。
+
+**边界：** 64 KiB 文件准入、4 MiB/64 项缓存是自主选择的内部资源策略，不是数据容量或模型约束。参考缓存新增的张量有效载荷上限为每个活跃 Dataset/进程 4 MiB（原扫描 8 MiB 独立）；不包括返回副本、解析临时块、预取、pinned 内存、Python 对象及分配器，非总 RSS 上限。文件打开和签名检查是最佳努力，不是内容哈希或运行中修改快照的支持；遵守原不可变文件契约，命中不会重读整份文档。未命中仍有原完整解析代价和额外签名/副本开销，实际加速取决于重复命中比例与板数；未测正式训练端到端吞吐、真实工业数据库和目标 Windows/CUDA。完整 test_core、TensorBoard/第三方 PLY、真实学习/P5 与此前全部有效待验继续集中验证。
+
+### 专项入口
+
+- `tests.foundation_data.TestSnapshot.test_training_reference_cache_reuses_strict_targets_without_aliasing`
+- `tests.foundation_data.TestSnapshot.test_training_reference_cache_limits_and_process_lifecycle`
+- `tests.foundation_data.TestSnapshot.test_training_scan_cache_spawned_loader_owns_samples`
+- `python -m unittest -q tests.foundation_data.TestSnapshot tests.foundation_data.TestStrictData`
+
+---
 
 ## EC-348 · 正式评价 FP64 距离的 TensorBoard 完整精度投影
 

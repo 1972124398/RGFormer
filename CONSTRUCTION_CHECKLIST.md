@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.348 / EC-348。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目及原有历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；近期历史实测及完整旧记录定位见 CONSTRUCTION_REPORT.md；最近交付核验见 FINAL_PACKAGE_CHECK.txt。本轮直接相关 CPU 回归结果见 FINAL_PACKAGE_CHECK.txt；不改变各专项原有目标实机待验状态。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.349 / EC-349。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目及原有历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；近期历史实测及完整旧记录定位见 CONSTRUCTION_REPORT.md；最近交付核验见 FINAL_PACKAGE_CHECK.txt。本轮直接相关 CPU 回归结果见 FINAL_PACKAGE_CHECK.txt；不改变各专项原有目标实机待验状态。
 
 ## P0 · 数据与基础接口
 
@@ -1892,3 +1892,8 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项实�
 
 - [x] 实际 CPU 几何评分与固定集合归约；普通值、超 FP32 范围、正距离下溢、真实零与失败 null；JSONL/CSV 读回及双精度标量调用替身通过。
 - [ ] 目标 TensorBoard 真实 DT_DOUBLE event 读回及 UI，完整 test_core 与其它原有实机验收集中待验（DEFERRED_VALIDATION.md）。
+
+## EC-349 · 训练参考板件按需有界解析缓存
+
+- [x] 真实 CPU Dataset 四抽参考解析次数 4→1；全部 FP32 字段字节一致；严格读取、独立副本、共享路径、限额、LRU、spawn、文件错误及原 FP64 评价相关 42 项全部通过。
+- [ ] 目标 Windows 多 worker/真实数据库命中率、RSS、实际供数/完整训练吞吐、完整 test_core 及其它原累计验收集中待验（DEFERRED_VALIDATION.md）。

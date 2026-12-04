@@ -1,22 +1,22 @@
-RGFormer v4.1.348 / EC-348 — 实际生产施工交付
+RGFormer v4.1.349 / EC-349 — 实际生产施工交付
 
-输入：RGFormer_v4.1.347_EC-347.zip
-输入 Git HEAD：aa55cf753f37de854ea91d3682cc6c51d6758fcf
-输入 ZIP SHA256：5cdb2438053ea5c227167db7bcd7758313bd90d052e2189c2afee19134b35352
-施工：正式评价 FP64 平均距离及归一化距离的 TensorBoard 完整精度投影。
-生产代码：rgformer/run_logging.py；专项：tests/training_cli.py。
+输入：RGFormer_v4.1.348_EC-348.zip
+输入 Git HEAD：257c9fe5f8e85bf025255f983f8a724841c93ade
+输入 ZIP SHA256：c1458162b0c6622c1f7b28c51e8be5cb2aefb4802bd5219b9178d40d2d778c22
+施工：正式训练参考板件按需有界解析缓存。
+生产代码：rgformer/data.py；专项：tests/foundation_data.py。
 版本同步：VERSION、rgformer/__init__.py、AGENTS.md、README.md、PROJECT_STATUS.md、CONSTRUCTION_CHECKLIST.md、CONSTRUCTION_REPORT.md、DEFERRED_VALIDATION.md。
-正式规范、配置、模型数学、评价归约、选优、数据契约和历史 Git 提交保持；无真实数据或权重。
-下一次实际生产施工为 EC-349；施工提交及父提交由随包 Git 仓库提供。
+正式规范、默认/诊断配置、模型数学、损失、抽样及 FP64 评价契约、既有测试和历史 Git 提交保持；无真实用户数据或训练权重。
+下一次实际生产施工为 EC-350。
 
 本轮实际验证：
-原版实际 CPU 几何评分与固定集合归约复现有限距离 7.285533905932737e39、1e-50、1e40 的旧 FP32 投影 inf、0、inf；protobuf FloatValue 定向转换复现范围丢失。
-Linux / Python 3.13.5 / PyTorch 2.10.0+cpu。
-OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 python -m unittest -q tests.training_cli tests.checkpoint_files
-23 项，21 通过、2 项 TensorBoard 缺失条件跳过、0 失败/错误，33.182s，退出码0。
-新增真实几何评分/固定归约/JSONL/CSV/标量替身专项通过；新增真实 TensorBoard 读回专项因缺依赖跳过。宿主非项目 spreadsheet runtime 启动告警不影响测试结果。
-本轮未运行完整 test_core、目标 Windows/CUDA BF16 或真实 TensorBoard。
-交付清单 SHA256SUMS.txt 覆盖除自身外全部跟踪工作树文件。
+真实 SQLite 临时副本、4096板参考/605366字节、同一 Dataset 四抽：严格参考解析4→1，全部四字段 FP32 字节摘要一致。
+局部耗时ms：原版 53.298, 58.427, 48.673, 57.374；新版 51.226, 1.016, 0.398, 0.448。
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu；CUDA不可用。
+OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 python -m unittest -q tests.foundation_data.TestSnapshot tests.foundation_data.TestStrictData
+42 项全部通过，0失败/错误/跳过，18.826s，退出码0。
+含严格 JSON、数据库、真实 spawn 及新增参考缓存专项；宿主非项目 spreadsheet runtime 启动告警不影响测试退出。
+未运行完整 test_core、目标 Windows/CUDA、真实工业库或正式学习/资源测量。
+交付 SHA256SUMS.txt 覆盖除自身外全部跟踪工作树文件。
 
-距离标签和步数不变；固定双精度 tensor scalar 编码，EventAccumulator 使用 Tensors 而非 Scalars。其余标量编码及已有日志不变。
-目标 Windows/Python 3.11/PyTorch 2.10.0 cu128、CUDA BF16、真实长模型/数据库、TensorBoard/第三方 PLY、完整 test_core、端到端资源与 P5 学习质量仍集中待验；此前全部有效待验保留。
+内部参考准入64KiB、有效载荷4MiB/64项每 Dataset/进程，原扫描限额独立；不改变抽样、板数、数据契约或精度。签名是最佳努力，不是内容哈希；严格不可变快照要求保持。局部热缓存测量不推定整网加速。目标环境与此前全部有效待验保留。

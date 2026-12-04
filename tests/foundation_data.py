@@ -1103,7 +1103,8 @@ class TestSnapshot(unittest.TestCase):
                         self.assertEqual(sampler.call_count,1)
                         self.assertEqual(ds._scan_cache.bytes,16*13)
                         # Neither the first miss nor later hits expose the
-                        # private cached storage. Targets are not cached.
+                        # private cached storage. These small fixture targets
+                        # do not qualify for the separate reference cache.
                         a["points"].fill_(123.)
                         a["point_mask"].zero_()
                         a["target_plates"]["center"].fill_(123.)
@@ -1227,6 +1228,148 @@ class TestSnapshot(unittest.TestCase):
             finally:
                 ds.close()
 
+    def test_training_reference_cache_reuses_strict_targets_without_aliasing(self):
+        with tempfile.TemporaryDirectory() as td:
+            dst = Path(td) / "db"
+            shutil.copytree(DB.parent, dst)
+            with closing(sqlite3.connect(dst / DB.name)) as con, con:
+                model, = con.execute("SELECT model FROM samples WHERE sample_index=0").fetchone()
+                con.execute("UPDATE samples SET model=? WHERE sample_index=1", (model,))
+            with data.SnapshotIndex(dst / DB.name) as index:
+                record = index.lookup(0)
+                doc = json.loads(record.model.read_text(encoding="utf-8"))
+                template = doc["patches"][0]
+                doc["patches"] = [
+                    dict(template, patch_id=i, center=[i / 1024 + 1e-12, 0., 0.])
+                    for i in range(1024)]
+                original = json.dumps(doc, separators=(",", ":"))
+                record.model.write_text(original, encoding="utf-8")
+                self.assertGreater(record.model.stat().st_size,
+                                   data._TRAIN_REFERENCE_CACHE_MIN_FILE_BYTES)
+                want = data.read_geometry_json(record.model).training_tensors()
+                ds = data.PlateDataset(index, 16, 32, 34901)
+                try:
+                    state = torch.get_rng_state().clone()
+                    with (patch.object(data, "_read_training_geometry",
+                                       wraps=data._read_training_geometry) as reader,
+                          patch.object(index, "lookup", wraps=index.lookup) as lookup):
+                        a = ds[0]
+                        self.assertEqual(reader.call_count, 1)
+                        self.assertEqual(ds._reference_cache.bytes, 1024 * 15 * 4)
+                        for value in a["target_plates"].values():
+                            value.fill_(123.)
+                        b = ds[1]
+                        c = ds[0]
+                        self.assertEqual(reader.call_count, 1)
+                        self.assertEqual(lookup.call_count, 3)
+                        self.assertEqual((b["sample_index"], b["sample_id"]), (1, "sample_002"))
+                        for key, expected in want.items():
+                            self.assertEqual(b["target_plates"][key].numpy().tobytes(),
+                                             expected.numpy().tobytes())
+                            self.assertEqual(c["target_plates"][key].numpy().tobytes(),
+                                             expected.numpy().tobytes())
+                            self.assertNotEqual(b["target_plates"][key].data_ptr(),
+                                                c["target_plates"][key].data_ptr())
+                            b["target_plates"][key].zero_()
+                            self.assertTrue(torch.equal(c["target_plates"][key], expected))
+                        self.assertTrue(torch.equal(state, torch.get_rng_state()))
+                        # A changed opened file must never reuse the prior
+                        # valid reference or admit a partially parsed bank.
+                        record.model.write_text(original + " invalid trailing data",
+                                                encoding="utf-8")
+                        with self.assertRaisesRegex(data.DataError, "sample_index=0"):
+                            ds[0]
+                        self.assertEqual(reader.call_count, 2)
+                        self.assertEqual(ds._reference_cache.bytes, 0)
+                        record.model.write_text(original, encoding="utf-8")
+                        ds[0]
+                        self.assertEqual(reader.call_count, 3)
+                        record.model.unlink()
+                        with self.assertRaisesRegex(data.DataError, "sample_index=1"):
+                            ds[1]
+                        self.assertEqual(ds._reference_cache.bytes, 0)
+                        record.model.write_text(original, encoding="utf-8")
+                        ds[1]
+                        self.assertEqual(reader.call_count, 4)
+                        self.assertEqual(ds._reference_cache.bytes, 1024 * 15 * 4)
+                    # Evaluation reads the original FP64 reference every
+                    # time, even when a training Dataset has a warm cache.
+                    source = data.fixed_evaluation_source(index, 5, 42)
+                    ev = data.EvaluationDataset(index, 16, 32, 34901, source)
+                    try:
+                        with patch.object(data, "read_geometry_json",
+                                          wraps=data.read_geometry_json) as reader:
+                            first, second = ev[0], ev[0]
+                            self.assertEqual(reader.call_count, 2)
+                        self.assertEqual(ev._reference_cache.bytes, 0)
+                        for sample in (first, second):
+                            self.assertEqual(sample["reference_plates"]["center"].dtype,
+                                             np.float64)
+                            self.assertEqual(sample["reference_plates"]["center"][0, 0], 1e-12)
+                    finally:
+                        ev.close()
+                finally:
+                    ds.close()
+
+    def test_training_reference_cache_limits_and_process_lifecycle(self):
+        with data.SnapshotIndex(DB) as index:
+            ds = data.PlateDataset(index, 8, 32, 34902)
+            try:
+                self.assertEqual(ds._reference_cache.bytes, 0)
+                ds[0]  # Small files keep the normal parsing path.
+                self.assertEqual(ds._reference_cache.bytes, 0)
+                with (patch.object(data, "_TRAIN_REFERENCE_CACHE_MIN_FILE_BYTES", 0),
+                      patch.object(data, "_TRAIN_REFERENCE_CACHE_ENTRIES", 2),
+                      patch.object(data, "_read_training_geometry",
+                                   wraps=data._read_training_geometry) as reader):
+                    for i in (0, 1, 0, 2):
+                        ds[i]
+                    self.assertEqual(reader.call_count, 3)
+                    self.assertEqual(list(ds._reference_cache.entries),
+                                     [index.lookup(0).model, index.lookup(2).model])
+                    restored = pickle.loads(pickle.dumps(ds))
+                    try:
+                        self.assertEqual(restored._reference_cache.bytes, 0)
+                        self.assertIsNone(restored.index._connection)
+                        restored[0]
+                        self.assertEqual(len(restored._reference_cache.entries), 1)
+                    finally:
+                        restored.close()
+                    ds._reference_cache.pid = -1
+                    before = reader.call_count
+                    ds[0]
+                    self.assertEqual(reader.call_count, before + 1)
+                    self.assertEqual(len(ds._reference_cache.entries), 1)
+                    ds.close()
+                    self.assertEqual(ds._reference_cache.bytes, 0)
+                # One plate is 60 bytes. Two-plate fixture fits by itself,
+                # but not alongside the first one under this budget.
+                with (patch.object(data, "_TRAIN_REFERENCE_CACHE_MIN_FILE_BYTES", 0),
+                      patch.object(data, "_TRAIN_REFERENCE_CACHE_BYTES", 120)):
+                    ds[0]; ds[1]
+                    self.assertEqual(ds._reference_cache.bytes, 120)
+                    self.assertEqual(list(ds._reference_cache.entries), [index.lookup(1).model])
+                    ds[0]
+                    self.assertEqual(ds._reference_cache.bytes, 60)
+                ds.close()
+                with (patch.object(data, "_TRAIN_REFERENCE_CACHE_MIN_FILE_BYTES", 0),
+                      patch.object(data, "_TRAIN_REFERENCE_CACHE_BYTES", 59),
+                      patch.object(data, "_read_training_geometry",
+                                   wraps=data._read_training_geometry) as reader):
+                    ds[0]; ds[0]
+                    self.assertEqual(reader.call_count, 2)
+                    self.assertEqual(ds._reference_cache.bytes, 0)
+                # Reject a cache insertion if the file changed during the
+                # original successful parse; preserve the actual read.
+                def changed_signature(info):
+                    return object()
+                with (patch.object(data, "_TRAIN_REFERENCE_CACHE_MIN_FILE_BYTES", 0),
+                      patch.object(data, "_file_signature", side_effect=changed_signature)):
+                    self.assertTrue(ds[0]["target_plates"])
+                    self.assertEqual(ds._reference_cache.bytes, 0)
+            finally:
+                ds.close()
+
     def test_training_scan_cache_spawned_loader_owns_samples(self):
         # A real regular file above the production admission threshold,
         # not a patched threshold that is lost on Windows spawn.
@@ -1238,13 +1381,22 @@ class TestSnapshot(unittest.TestCase):
                 record.scan.write_bytes(b"0.125 0.25 0.5\n"*80000)
                 self.assertGreater(record.scan.stat().st_size,
                                    data._TRAIN_SCAN_CACHE_MIN_FILE_BYTES)
+                doc = json.loads(record.model.read_text(encoding="utf-8"))
+                template = doc["patches"][0]
+                doc["patches"] = [dict(template, patch_id=i, center=[i / 1024, 0., 0.])
+                                  for i in range(1024)]
+                record.model.write_text(json.dumps(doc), encoding="utf-8")
+                self.assertGreater(record.model.stat().st_size,
+                                   data._TRAIN_REFERENCE_CACHE_MIN_FILE_BYTES)
                 ds = data.PlateDataset(index,32,32,10905)
                 try:
                     # A warm parent dataset does not ship its cache.
                     first = ds[0]
                     self.assertEqual(len(ds._scan_cache.entries),1)
+                    self.assertEqual(len(ds._reference_cache.entries),1)
                     wanted = first["points"].clone()
                     mask = first["point_mask"].clone()
+                    targets = {k: v.clone() for k, v in first["target_plates"].items()}
                     opts = load_training_config(ROOT/"configs/smoke.yaml")["loader"]
                     opts = dict(opts,num_workers=1,persistent_workers=False,
                                 pin_memory=False,prefetch_factor=1)
@@ -1257,16 +1409,24 @@ class TestSnapshot(unittest.TestCase):
                         self.assertTrue(torch.equal(a["points"],wanted))
                         a["points"].zero_()
                         a["point_mask"].zero_()
+                        for value in a["target_plates"].values():
+                            value.fill_(123.)
                         for _ in range(2):
                             b = next(iterator)[0]
                             self.assertTrue(torch.equal(b["points"],wanted))
                             self.assertTrue(torch.equal(b["point_mask"],mask))
                             self.assertEqual(b["sample_id"],"sample_001")
+                            for key, expected in targets.items():
+                                self.assertTrue(torch.equal(b["target_plates"][key], expected))
+                                b["target_plates"][key].zero_()
                         with self.assertRaises(StopIteration):
                             next(iterator)
                     finally:
                         iterator._shutdown_workers()
-                    self.assertTrue(torch.equal(ds[0]["points"],wanted))
+                    parent = ds[0]
+                    self.assertTrue(torch.equal(parent["points"], wanted))
+                    for key, expected in targets.items():
+                        self.assertTrue(torch.equal(parent["target_plates"][key], expected))
                 finally:
                     ds.close()
 
@@ -1285,9 +1445,9 @@ class TestSnapshot(unittest.TestCase):
                 seen.append(("evaluation", path))
                 return record
 
-            def training_reader(path):
+            def training_reader(path, **kwargs):
                 seen.append(("training", path))
-                return original_training(path)
+                return original_training(path, **kwargs)
 
             for pos, i in enumerate(source["sample_indices"]):
                 path = index.lookup(i).model

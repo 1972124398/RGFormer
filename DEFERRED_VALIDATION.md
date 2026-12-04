@@ -1,3 +1,18 @@
+## EC-349 增补 · 训练参考板件缓存与真实供数资源
+
+- 在目标 Windows/Python 3.11/PyTorch 2.10.0 cu128 实际 DataLoader spawn/persistent worker 环境复验两个参考缓存专项和扩展的真实 worker 专项；核对重复主键/共享路径、参考张量独立存储、原 FP32 字节、原始 FP64 评价、严格 miss、进程与阶段切换、文件缺失/普通签名变化、条目和字节淘汰，确保正常训练与固定评价的数据契约不变。
+- 在真实工业数据库和正式训练 worker 配置下记录参考文件尺寸、板数、重复命中率、解析耗时、实际 `train.data_wait`、进程 RSS/预取/pinned 内存及整网吞吐；4 MiB/64 项参考缓存与原 8 MiB 扫描缓存独立，仅为有效载荷限额。低命中、大文件超预算及无缓存路径需实测；合成四抽局部测量不代替正式数据训练。
+- 真实文件不可变契约保持；签名非强内容标识，不支持运行中更改快照。目标 CUDA BF16、完整 test_core、真实 TensorBoard/第三方 PLY、正式学习与 P5 仍集中待验；EC-01 至 EC-348 全部有效待验保留。
+
+### 专项入口
+
+- `tests.foundation_data.TestSnapshot.test_training_reference_cache_reuses_strict_targets_without_aliasing`
+- `tests.foundation_data.TestSnapshot.test_training_reference_cache_limits_and_process_lifecycle`
+- `tests.foundation_data.TestSnapshot.test_training_scan_cache_spawned_loader_owns_samples`
+- `python -m unittest -q tests.foundation_data.TestSnapshot tests.foundation_data.TestStrictData`
+
+---
+
 ## EC-348 增补 · 正式评价 FP64 距离的真实 TensorBoard event 读回
 
 - 在原目标 Python 3.11 / PyTorch 2.10.0 cu128 / TensorBoard 依赖环境执行 `tests.training_cli.TestTrainingCLI.test_actual_tensorboard_distance_event_readback` 与原 `test_actual_tensorboard_event_readback`；核对两条评价距离序列均为 DT_DOUBLE、标签和 global_update 原样保留、JSONL/CSV/event 的有限距离一致，正常值、超 FP32 范围、正距离下溢、真实零与缺失值均保持其语义。

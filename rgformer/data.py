@@ -2720,61 +2720,68 @@ def _assemble_geometry_patch_bank(blocks, n, *, training=False):
 
 def _read_geometry_compact(path, reference, *, training=False,
                            discard_failed_prediction=False):
+    with path.open("r", encoding="utf-8") as stream:
+        return _read_geometry_compact_stream(
+            stream, reference, training=training,
+            discard_failed_prediction=discard_failed_prediction)
+
+
+def _read_geometry_compact_stream(stream, reference, *, training=False,
+                                  discard_failed_prediction=False):
     # The discard policy is private to independent JSON evaluation. Public
     # geometry reads and training always return the real parameter bank.
     if discard_failed_prediction and (reference or training):
         raise ValueError("only independent predictions may omit parameters")
-    with path.open("r", encoding="utf-8") as stream:
-        reader = _GeometryJSONStream(stream)
-        if reader.peek() != "{":
-            raise DataError("expected JSON object")
-        reader.expect("{")
-        doc = {}
-        keys = set()
-        patch_blocks = None
-        omit_parameters = False
-        if reader.peek() != "}":
-            while True:
-                key = reader.value()
-                if type(key) is not str:
-                    raise DataError("expected JSON object key")
-                if key in keys:
-                    raise DataError(f"duplicate JSON key: {key!r}")
-                keys.add(key)
-                reader.expect(":")
-                if key == "patches":
-                    patch_blocks = _read_geometry_patch_blocks(
-                        reader, reference, training=training,
-                        retain_parameters=not omit_parameters)
-                else:
-                    doc[key] = reader.value()
-                    if (discard_failed_prediction and key == "termination"
-                            and type(doc[key]) is str and doc[key]
-                            and doc[key] != "eos"):
-                        # Termination may appear before OR after patches.
-                        # Duplicate keys remain illegal, so a valid non-EOS
-                        # value cannot later become EOS. Continue validating
-                        # the complete document even after releasing blocks.
-                        omit_parameters = True
-                        if patch_blocks is not None:
-                            patch_blocks[0].clear()
-                if reader.peek() == "}":
-                    break
-                reader.expect(",")
-        reader.expect("}")
-        if reader.peek():
-            raise DataError("extra data after JSON object")
-        _validate_geometry_metadata(doc, reference)
-        if patch_blocks is None:
-            raise DataError("invalid patches array")
-        # Do not allocate the final numeric bank for a document rejected
-        # by trailing syntax, duplicate keys or schema metadata.
-        blocks, n, conversion_error = patch_blocks
-        if conversion_error is not None:
-            raise DataError(conversion_error)
-        parameters = (None if omit_parameters else
-                      _assemble_geometry_patch_bank(blocks, n, training=training))
-        return parameters, doc, n
+    reader = _GeometryJSONStream(stream)
+    if reader.peek() != "{":
+        raise DataError("expected JSON object")
+    reader.expect("{")
+    doc = {}
+    keys = set()
+    patch_blocks = None
+    omit_parameters = False
+    if reader.peek() != "}":
+        while True:
+            key = reader.value()
+            if type(key) is not str:
+                raise DataError("expected JSON object key")
+            if key in keys:
+                raise DataError(f"duplicate JSON key: {key!r}")
+            keys.add(key)
+            reader.expect(":")
+            if key == "patches":
+                patch_blocks = _read_geometry_patch_blocks(
+                    reader, reference, training=training,
+                    retain_parameters=not omit_parameters)
+            else:
+                doc[key] = reader.value()
+                if (discard_failed_prediction and key == "termination"
+                        and type(doc[key]) is str and doc[key]
+                        and doc[key] != "eos"):
+                    # Termination may appear before OR after patches.
+                    # Duplicate keys remain illegal, so a valid non-EOS
+                    # value cannot later become EOS. Continue validating
+                    # the complete document even after releasing blocks.
+                    omit_parameters = True
+                    if patch_blocks is not None:
+                        patch_blocks[0].clear()
+            if reader.peek() == "}":
+                break
+            reader.expect(",")
+    reader.expect("}")
+    if reader.peek():
+        raise DataError("extra data after JSON object")
+    _validate_geometry_metadata(doc, reference)
+    if patch_blocks is None:
+        raise DataError("invalid patches array")
+    # Do not allocate the final numeric bank for a document rejected
+    # by trailing syntax, duplicate keys or schema metadata.
+    blocks, n, conversion_error = patch_blocks
+    if conversion_error is not None:
+        raise DataError(conversion_error)
+    parameters = (None if omit_parameters else
+                  _assemble_geometry_patch_bank(blocks, n, training=training))
+    return parameters, doc, n
 
 
 def read_geometry_json(path: str | Path, *, reference: bool = True,
@@ -2827,7 +2834,7 @@ def _read_evaluation_prediction(path: str | Path):
         raise DataError(f"{path}: {exc}") from exc
 
 
-def _read_training_geometry(path: str | Path) -> dict[str, torch.Tensor]:
+def _read_training_geometry(path: str | Path, *, stream=None) -> dict[str, torch.Tensor]:
     """Strict schema-1 reference read directly into owned CPU FP32 targets.
 
     The same stream decoder, FP64 scalar/shape checks, ID validation and
@@ -2836,7 +2843,12 @@ def _read_training_geometry(path: str | Path) -> dict[str, torch.Tensor]:
     """
     path = Path(path)
     try:
-        arrays, _, _ = _read_geometry_compact(path, True, training=True)
+        # The Dataset can pass the opened file used for cache identity.
+        # Do not reopen a path that may refer to another file by now.
+        if stream is None:
+            arrays, _, _ = _read_geometry_compact(path, True, training=True)
+        else:
+            arrays, _, _ = _read_geometry_compact_stream(stream, True, training=True)
         # Each stored FP32 block was checked before assembly. Assembly
         # only copies valid rows; avoid full-bank boolean temporaries.
         return {k: torch.from_numpy(v) for k, v in arrays.items()}
@@ -3021,17 +3033,23 @@ class SnapshotIndex:
 _TRAIN_SCAN_CACHE_BYTES = 8 * 1024 * 1024
 _TRAIN_SCAN_CACHE_ENTRIES = 64
 _TRAIN_SCAN_CACHE_MIN_FILE_BYTES = 1024 * 1024
+# Reference JSON parsing is CPU-heavy even for much smaller files than a
+# full scan. Separate limits keep the existing scan cache budget intact.
+_TRAIN_REFERENCE_CACHE_BYTES = 4 * 1024 * 1024
+_TRAIN_REFERENCE_CACHE_ENTRIES = 64
+_TRAIN_REFERENCE_CACHE_MIN_FILE_BYTES = 64 * 1024
+_TRAIN_REFERENCE_FIELDS = ("center", "rotation", "extent", "thickness")
 
 
-def _scan_signature(info):
+def _file_signature(info):
     # A best-effort freshness check, not a mutable-dataset protocol or a
     # cryptographic identity. DATA_SPEC §5.5 requires immutable files.
     return (info.st_dev, info.st_ino, info.st_size,
             info.st_mtime_ns, info.st_ctime_ns)
 
 
-class _TrainingScanCache:
-    """Private, process-local LRU of sampled CPU points and mask only."""
+class _TrainingTensorCache:
+    """Private, process-local LRU of independent CPU tensor payloads."""
     def __init__(self):
         self.pid = os.getpid()
         self.entries = OrderedDict()
@@ -3045,7 +3063,7 @@ class _TrainingScanCache:
     def discard(self, key):
         entry = self.entries.pop(key, None)
         if entry is not None:
-            self.bytes -= entry[3]
+            self.bytes -= entry[2]
 
     def get(self, key, signature):
         entry = self.entries.get(key)
@@ -3058,19 +3076,18 @@ class _TrainingScanCache:
         # DataLoader can move/serialize returned tensors into shared
         # storage; callers can also mutate samples. Never expose cache
         # storage, even with a single-process loader.
-        return entry[1].clone(), entry[2].clone()
+        return tuple(value.clone() for value in entry[1])
 
-    def put(self, key, signature, points, mask):
-        size = points.numel() * points.element_size() + mask.numel() * mask.element_size()
+    def put(self, key, signature, tensors, *, byte_limit, entry_limit):
+        size = sum(value.numel() * value.element_size() for value in tensors)
         self.discard(key)
-        if (size > _TRAIN_SCAN_CACHE_BYTES
-                or _TRAIN_SCAN_CACHE_ENTRIES < 1):
+        if size > byte_limit or entry_limit < 1:
             return
-        while self.entries and (self.bytes + size > _TRAIN_SCAN_CACHE_BYTES
-                                or len(self.entries) >= _TRAIN_SCAN_CACHE_ENTRIES):
+        while self.entries and (self.bytes + size > byte_limit
+                                or len(self.entries) >= entry_limit):
             _, removed = self.entries.popitem(last=False)
-            self.bytes -= removed[3]
-        self.entries[key] = (signature, points.clone(), mask.clone(), size)
+            self.bytes -= removed[2]
+        self.entries[key] = (signature, tuple(value.clone() for value in tensors), size)
         self.bytes += size
 
 
@@ -3082,13 +3099,15 @@ class PlateDataset(Dataset):
         self.num_points = _integer(num_points, "num_points", 1)
         self.grid_resolution = _integer(grid_resolution, "grid_resolution", 1)
         self.input_seed = derive_seed(sampling_seed, "input")
-        self._scan_cache = _TrainingScanCache()
+        self._scan_cache = _TrainingTensorCache()
+        self._reference_cache = _TrainingTensorCache()
 
     def __getstate__(self):
         state = self.__dict__.copy()
         # Windows spawn serializes a dataset before worker execution.
-        # Do not serialize sampled tensor banks from the parent process.
-        state["_scan_cache"] = _TrainingScanCache()
+        # Do not serialize sampled scans or target banks from the parent.
+        state["_scan_cache"] = _TrainingTensorCache()
+        state["_reference_cache"] = _TrainingTensorCache()
         return state
 
     def __len__(self):
@@ -3103,7 +3122,7 @@ class PlateDataset(Dataset):
         if cache.pid != os.getpid():
             cache.clear()
         # A scan may be legitimately shared by more than one indexed
-        # record. The reference is NEVER cached here and the row lookup
+        # record. Reference parsing/cache is separate and the row lookup
         # precedes this function for every draw. Include sampling settings
         # in the key even though the production dataset fixes them.
         path = record.scan
@@ -3120,17 +3139,19 @@ class PlateDataset(Dataset):
                             and self.num_points * (3 * 4 + 1) <= _TRAIN_SCAN_CACHE_BYTES
                             and _TRAIN_SCAN_CACHE_ENTRIES > 0)
                 if eligible:
-                    signature = _scan_signature(info)
+                    signature = _file_signature(info)
                     hit = cache.get(key, signature)
                     if hit is not None:
                         return hit
                 else:
                     cache.discard(key)
                 xyz = _read_xyz_stream(stream, path)
-                unchanged = eligible and _scan_signature(os.fstat(stream.fileno())) == signature
+                unchanged = eligible and _file_signature(os.fstat(stream.fileno())) == signature
             sample = spatial_sample(xyz, self.num_points, self.grid_resolution, self.input_seed)
             if unchanged:
-                cache.put(key, signature, sample.points, sample.mask)
+                cache.put(key, signature, (sample.points, sample.mask),
+                          byte_limit=_TRAIN_SCAN_CACHE_BYTES,
+                          entry_limit=_TRAIN_SCAN_CACHE_ENTRIES)
             return sample.points, sample.mask
         except (OSError, DataError) as exc:
             cache.discard(key)
@@ -3138,10 +3159,51 @@ class PlateDataset(Dataset):
                 raise DataError(f"{path}: {exc}") from exc
             raise
 
+    def _training_reference(self, record: SampleRecord):
+        """Reuse only fully validated FP32 targets of the same opened file.
+
+        Each draw still queries its database row and opens its own reference.
+        An immutable snapshot is required by DATA_SPEC; file signatures only
+        detect ordinary changes, not arbitrary in-place rewrites.
+        """
+        cache = self._reference_cache
+        if cache.pid != os.getpid():
+            cache.clear()
+        path = record.model
+        try:
+            with path.open("r", encoding="utf-8") as stream:
+                info = os.fstat(stream.fileno())
+                eligible = (stat.S_ISREG(info.st_mode)
+                            and info.st_size >= _TRAIN_REFERENCE_CACHE_MIN_FILE_BYTES
+                            and _TRAIN_REFERENCE_CACHE_BYTES > 0
+                            and _TRAIN_REFERENCE_CACHE_ENTRIES > 0)
+                if eligible:
+                    signature = _file_signature(info)
+                    hit = cache.get(path, signature)
+                    if hit is not None:
+                        return dict(zip(_TRAIN_REFERENCE_FIELDS, hit, strict=True))
+                else:
+                    cache.discard(path)
+                targets = _read_training_geometry(path, stream=stream)
+                unchanged = eligible and _file_signature(os.fstat(stream.fileno())) == signature
+            # Cache insertion occurs only after the complete original JSON
+            # and FP32 conversion have succeeded and the file has closed.
+            if unchanged:
+                cache.put(path, signature,
+                          tuple(targets[key] for key in _TRAIN_REFERENCE_FIELDS),
+                          byte_limit=_TRAIN_REFERENCE_CACHE_BYTES,
+                          entry_limit=_TRAIN_REFERENCE_CACHE_ENTRIES)
+            return targets
+        except (OSError, DataError) as exc:
+            cache.discard(path)
+            if isinstance(exc, OSError):
+                raise DataError(f"{path}: {exc}") from exc
+            raise
+
     def _load(self, record: SampleRecord):
         try:
             points, point_mask = self._training_scan(record)
-            targets = _read_training_geometry(record.model)
+            targets = self._training_reference(record)
             return {"points": points, "point_mask": point_mask,
                     "sample_index": record.sample_index, "sample_id": record.sample_id,
                     "target_plates": targets}
@@ -3153,6 +3215,7 @@ class PlateDataset(Dataset):
 
     def close(self):
         self._scan_cache.clear()
+        self._reference_cache.clear()
         self.index.close()
 
 
