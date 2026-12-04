@@ -2,6 +2,23 @@
 
 本文件只保留当前基线及最近有效 EC 的摘要。EC-347 及此前的完整施工报告、历史检查输出和旧版记录均由 Git 历史追溯，不再持续累积到活动文档。
 
+## R26 / EC-376 · 梯度累积与原生裁剪
+
+**生产变化：**
+
+- `rgformer/optimization.py:_clip_window_gradients` 直接调用 `torch.nn.utils.clip_grad_norm_(params, max_norm, norm_type=2.0, error_if_nonfinite=True)`，返回原生裁剪前全局 L2 的 host float。删除专用 FP64 范数重算、低范数区间判定、极小裁剪系数恢复和逐参数 float64 乘积回写；不构造全网展平梯度，也不再为正常窗口先计算一次 norm 再选择另一套裁剪实现。原生 FP32 norm 溢出即使各梯度元素均有限也直接报错，不以清零、宽精度恢复或重试继续训练。
+- `adamw_window_step` 保留固定六组中实际 `grad is not None` 的可训练参数集合、冻结参数异常检查、窗口非空检查和实际样本数原地 FP32 除法；同一组参数接受一次原生全局裁剪，再执行一次 AdamW。`TrainingEngine._window` 原来已经使用实际 `metrics.count`（完整 `batch_size × accum_steps`），逐样本反向并在成功 step 后才推进 update/EMA、清梯度，因此无须重写训练循环。梯度允许真实零；未使用与冻结参数仍由 AdamW 跳过，不要求每个参数均有非零梯度。
+- 非有限梯度、非有限 norm 和未完整窗口均不 step、不推进成功 update/EMA，不发布该窗口权重；保持已有失败清理与日志、上一次有效 last 权重、原生 AdamW 参数组/阶段 LR 和兼容输出 schema。`grad_norm` 仍记录裁剪前平均梯度的原生范数，现有 JSON/CSV/TensorBoard double 标量投影不改。R27 的 `_require_finite_adamw_update` 仍原样保留（其异常不是原子 rollback），R28 EMA 算术及 R29 调度器不提前施工。
+- 相关测试迁移到真实普通样本平均、裁剪触发/不触发/零梯度、未使用/冻结参数与真实原生 AdamW；旧“有限梯度但 norm 超出 FP32 仍成功更新”、极小范数及次正规系数恢复断言按计划退役。真实大 EOS 系数测试现在在裁剪阶段失败而非污染二阶矩；独立普通梯度但 native step 参数溢出测试继续覆盖 R27 现有保护。CLI 第二窗口范数失败验证上一次有效 last 与成功日志保留，实际普通范数日志投影测试保留，不改模型数学、正式配置、数据规范、参数键/形状或训练目标。
+
+**实际验证：** 15 项直接相关测试运行，14 通过、1 项因缺少 TensorBoard 跳过、0 失败（19.026 s）。包括普通 FP32 全局范数与原生 AdamW 两矩/step 对照、多个 batch/accum 组合、真实零梯度、冻结/无 grad、NaN/Inf 及有限元素的 native norm 溢出拒绝、既有 AdamW 状态在失败窗口保持；实际包内数据库 FP32/BF16 采用 `(batch_size, accum_steps)=(2,1)` 与 `(1,2)` 的同样抽样序列，分别完成两次样本反向和一次真实裁剪（阈值 0.05）、AdamW/EMA，对照 loss/grad_norm、raw 权重、两矩/step、EMA 一致；实际多阶段、第二样本失败、真实有限 loss 下范数溢出、CLI 成功日志/last 及第二窗口失败不发布新权重也通过。CLI 使用已有测试 SummaryWriter 替身，真实 event 读回尚未运行。未运行完整历史套件。
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0。既有 `python diagnose.py train --config configs/smoke.yaml --device cpu --ema-device cpu --updates 1 --skip-generation --output runs/diag_r26` 的等价命令（独立临时输出目录）实际完成 EC-376 smoke：`status=completed`，版本 4.1.376，995171 参数，h0=0.02；sample_004（64 有效点、1 板）、sample_005（3 有效点、2 板）。2 次 encode、5 次 decode step、2 次 Hungarian/live 重算、2 次 backward、1 次 AdamW/Weight EMA update。总 loss `0.4004482925`，Plate `0.2877392992`，EOS `1.1270900369`，grad_norm `0.2804075181`，corner `0.2841401994`，加权厚度 `0.0035990886`，归一化厚度 MAE `0.0037496442`，与 EC-375 记录一致。正式 smoke `grad_clip=1.0` 未触发缩放；上面的实际低阈值测试覆盖缩放。update interval `1.366 s`（2 CPU threads，与其他测试并行，不作性能比较）。解释器外部 spreadsheet warmup 警告与工程无关；测试及诊断退出 0，临时输出不打包。
+
+**边界：** 本轮无已知普通训练核心阻塞。目标 Windows/CUDA BF16、正式容量和真实训练中合并确认实际样本平均、原生 FP32 裁剪（含实际触发）、正常梯度与参数更新、非有限拒绝；不要求复验已退役的 FP64/次正规恢复契约。CUDA 不可用，`plyfile` / `tensorboard` 缺失；真实 event/PLY 读回、正式资源、真实学习、自主 EOS、部署及 R11 既有待验保持开放。生成按诊断命令跳过。R27 的更新后全状态扫描、R28 Weight EMA 和 R29 调度器是后续施工，不作为本轮待验。
+
+**下一轮：** R27 / EC-377 / v4.1.377，取消每步全状态防御扫描；保留前向/损失/原生裁剪非有限拒绝、native step 异常及停止语义，不引入另一套周期扫描或原子回滚。
+
 ## R25 / EC-375 · 参数组、冻结与 AdamW 构造
 
 **生产变化：**
@@ -446,4 +463,4 @@ python diagnose.py train --config "configs/smoke.yaml" --device cpu --ema-device
 
 ## 当前施工判断
 
-EC-375 是当前代码基线（R25 代码与 CPU smoke 完成），EC-350 是本计划的历史功能基线。R11 剩余运行事项仍按累计待验处理。项目已有主要网络、训练、评价、生成和部署模块，但真实学习、目标 GPU、正式容量和真实数据训练尚未完成验收。后续按 v4.1 计划推进代码精简与训练实用化，不以继续扩张专项验证作为目标。
+EC-376 是当前代码基线（R26 代码与 CPU smoke 完成），EC-350 是本计划的历史功能基线。R11 剩余运行事项仍按累计待验处理。项目已有主要网络、训练、评价、生成和部署模块，但真实学习、目标 GPU、正式容量和真实数据训练尚未完成验收。后续按 v4.1 计划推进代码精简与训练实用化，不以继续扩张专项验证作为目标。

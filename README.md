@@ -1,14 +1,16 @@
 # RGFormer · 训练优先重构版
 
-**当前版本：** `v4.1.375 / EC-375`
+**当前版本：** `v4.1.376 / EC-376`
 
-**下一轮：** `R26 / EC-376 / v4.1.376`
+**下一轮：** `R27 / EC-377 / v4.1.377`
 
 **施工计划：** `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md`
 
 RGFormer 是面向归一化工业点云与配对矩形板件参考模型的训练、评价和独立推理工程。本包以 EC-350 为功能基线，接下来按 80 轮计划精简过度工程化实现，并以真实训练和可用性为目标。
 
-R25 统一固定六组原生 AdamW 构造与阶段冻结/解冻，构造/reset 检查全部 FP32 参数归属，继承不再重新扫描参数身份；保留实际空组与冻结参数、上游梯度、组 LR multiplier、两矩及 step 继承、显式 reset。7 项直接相关 CPU 测试（含真实多阶段 FP32/BF16 训练）及一次实际 CPU AdamW/Weight EMA update 完成，loss/grad_norm 与 EC-374 一致。R26 继续原生梯度累积与裁剪；目标 GPU、真实学习及正式容量仍待统一验证。
+R26 使用实际样本数归一化梯度、原生 `clip_grad_norm_(..., error_if_nonfinite=True)` 完成全局 L2 裁剪，删除 FP64 回退及极小系数恢复。真实 FP32/BF16 不同 micro-batch 划分与普通 AdamW 更新通过，异常 norm 不 step/EMA/发布新权重。14 项直接相关 CPU 测试通过、1 TensorBoard 读回因缺依赖跳过；实际 CPU smoke update 与 EC-375 的 loss/grad_norm 一致。R27 将取消每步全状态扫描，本轮原样保留；真实 GPU、正式容量和学习仍待统一验收。
+
+R25 统一固定六组原生 AdamW 构造与阶段冻结/解冻，构造/reset 检查全部 FP32 参数归属，继承不再重新扫描参数身份；保留实际空组与冻结参数、上游梯度、组 LR multiplier、两矩及 step 继承、显式 reset。7 项直接相关 CPU 测试（含真实多阶段 FP32/BF16 训练）及一次实际 CPU AdamW/Weight EMA update 完成，loss/grad_norm 与 EC-374 一致。R26 已完成原生梯度累积与裁剪；目标 GPU、真实学习及正式容量仍待统一验证。
 
 R24 收拢正式 N+1 自身历史监督、终端几何排除、脱图合并预测检查、全局 Hungarian/live 重算与唯一总损失，清理无生产消费者的半单位范数、旧 EOS Jacobian 和独立舍入辅助；仍有生产调用者的共享运算保留。真实 FP32/BF16 checkpoint 的跨步梯度、五头参数更新与一次 CPU AdamW/Weight EMA smoke update 完成；相关功能测试 71 通过、1 CUDA 跳过。R25 进入参数组、冻结与 AdamW 构造。
 

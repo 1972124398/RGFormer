@@ -226,176 +226,124 @@ class TestOptimization(unittest.TestCase):
             torch.testing.assert_close(opt.state[p]["exp_avg"], ref_opt.state[q]["exp_avg"])
             torch.testing.assert_close(opt.state[p]["exp_avg_sq"], ref_opt.state[q]["exp_avg_sq"])
 
-    def test_wide_finite_global_gradient_clipping(self):
-        # First case: true norm fits FP32, but the native squared sum
-        # overflows. Second: even the true L2 norm exceeds FP32. Both
-        # have a perfectly finite, representable clipped gradient.
-        maximum = torch.finfo(torch.float32).max
-        for values, count in (
-            ([1e20, -2e20, 3e20, -4e20, 5e20, -6e20], 2),
-            ([maximum, -maximum, maximum, -maximum, 1., -1.], 1),
-        ):
-            with self.subTest(count=count, values=values):
-                model = SixModules()
-                reference = deepcopy(model)
-                train = smoke_config()["train"]
-                train["optimizer"].update(grad_clip=.3, weight_decay=.02)
-                optimizer = configure_adamw(model, train)
-                ref_optimizer = configure_adamw(reference, train)
-                for p, value in zip(model.parameters(), values, strict=True):
-                    p.grad = torch.full_like(p, value)
-                averaged = [p.grad.clone().div_(count) for p in model.parameters()]
-                # Independent dense float64 L2 and coefficient, not the
-                # production per-parameter reduction or native clip.
-                flattened = torch.cat([g.reshape(-1).double() for g in averaged])
-                expected_norm = flattened.square().sum().sqrt().item()
-                self.assertTrue(torch.isinf(torch.linalg.vector_norm(flattened.float())))
-                expected_coef = .3 / (expected_norm + 1e-6)
-                for p, g in zip(reference.parameters(), averaged, strict=True):
-                    p.grad = (g.double() * expected_coef).float()
-                ref_optimizer.step()
-                actual_norm, _ = adamw_window_step(
-                    optimizer, sample_count=count, base_lr=train["optimizer"]["lr"],
-                    train=train)
-                self.assertAlmostEqual(actual_norm / expected_norm, 1., places=14)
-                for p, q in zip(model.parameters(), reference.parameters(), strict=True):
-                    torch.testing.assert_close(p.grad, q.grad, rtol=0, atol=0)
-                    torch.testing.assert_close(p, q, rtol=0, atol=0)
-                    for key in ("exp_avg", "exp_avg_sq", "step"):
-                        torch.testing.assert_close(
-                            optimizer.state[p][key], ref_optimizer.state[q][key],
-                            rtol=0, atol=0)
-                    self.assertTrue(torch.isfinite(p.grad).all())
-                actual_clipped = torch.cat(
-                    [p.grad.flatten().double() for p in model.parameters()]).norm().item()
-                self.assertAlmostEqual(actual_clipped, .3, places=6)
-
-    def _assert_range_safe_window(self, device, rows, limit, count):
-        model = SixModules()
-        # Exercise both the per-parameter vector norm and the outer
-        # reduction across parameter groups, not just scalar norm fast paths.
-        model.stem = nn.Linear(len(rows[0]), 1, bias=False)
-        model = model.to(device)
-        reference = deepcopy(model)
-        train = smoke_config()["train"]
-        train["optimizer"].update(grad_clip=limit, weight_decay=.02)
-        optimizer = configure_adamw(model, train)
-        ref_optimizer = configure_adamw(reference, train)
-        params = list(model.parameters())
-        ref_params = list(reference.parameters())
-        targets = [torch.tensor(row, dtype=p.dtype, device=device).reshape_as(p)
-                   for p, row in zip(params, rows, strict=True)]
-        # Actual sample-wise backward and the prescribed FP32 averaging.
-        for _ in range(count):
-            sum((p * target).sum() for p, target in zip(params, targets)).backward()
-        storage = [p.grad for p in params]
-        averaged = [g.detach().cpu().clone().div_(count) for g in storage]
-        flat = torch.cat([g.reshape(-1).double() for g in averaged])
-        want_norm = flat.square().sum().sqrt().item()
-        coefficient = min(1., limit / (want_norm + 1e-6))
-        for p, g in zip(ref_params, averaged, strict=True):
-            p.grad = (g.double() * coefficient).float().to(device)
-        ref_optimizer.step()
-
-        norm, _ = adamw_window_step(
-            optimizer, sample_count=count,
-            base_lr=train["optimizer"]["lr"], train=train)
-        if want_norm == 0.:
-            self.assertEqual(norm, 0.)
-        else:
-            self.assertAlmostEqual(norm / want_norm, 1., places=14)
-        for p, q, original in zip(params, ref_params, storage, strict=True):
-            self.assertIs(p.grad, original)
-            torch.testing.assert_close(p.grad, q.grad, rtol=0, atol=0)
-            torch.testing.assert_close(p, q, rtol=0, atol=0)
-            for key in ("exp_avg", "exp_avg_sq", "step"):
-                torch.testing.assert_close(optimizer.state[p][key],
-                                           ref_optimizer.state[q][key],
-                                           rtol=0, atol=0)
-        return want_norm
-
-    def test_finite_norm_clipping_preserves_tiny_coefficient_products(self):
-        # The native L2 can be finite while a positive FP32 coefficient
-        # underflows, or has only a handful of significant subnormal bits.
-        # A wide coefficient multiplied by the original FP32 gradients
-        # must still produce the representable final clipped gradients.
-        wide = [[1e18, -3e17, 0., 2e17, -1e18], [1e17], [-2e17],
-                [1e-5], [0.], [-1e17]]
-        ordinary = [[1e-6, -2e-6, 0., 3e-6, -1e-6], [2e-6], [-1e-6],
-                    [1e-7], [0.], [-2e-6]]
+    def test_native_clipping_averages_actual_samples_and_skips_unused_parameters(self):
+        # Multiple gradient shapes/groups, an unused trainable parameter and
+        # a frozen parameter. Compare each complete window against an
+        # independent ordinary mean-gradient reference and native AdamW.
         for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
-            for rows, limit, count in (
-                (wide, 1e-30, 2), (wide, 1e-22, 1),
-                (ordinary, 1.2e-40, 2),
-                (ordinary, 1e-46, 1),
-                (ordinary, 1e100, 1),
+            for batch_size, accum_steps, scale, limit in (
+                (1, 1, 1., .3), (1, 4, 1., .3), (2, 2, 1., .3),
+                (4, 1, 1., 100.), (3, 2, 1., .7), (2, 2, 0., .3),
             ):
-                with self.subTest(device=device, limit=limit, count=count):
-                    norm = self._assert_range_safe_window(device, rows, limit, count)
-                    self.assertTrue(0. < norm < torch.finfo(torch.float32).max)
+                with self.subTest(device=device, batch_size=batch_size,
+                                  accum_steps=accum_steps, scale=scale, limit=limit):
+                    model = SixModules()
+                    model.stem = nn.Linear(3, 1, bias=False)
+                    model = model.to(device)
+                    apply_stage_freeze(model, ["decoder"])
+                    reference = deepcopy(model)
+                    train = smoke_config()["train"]
+                    train["optimizer"].update(grad_clip=limit, weight_decay=.02)
+                    optimizer = configure_adamw(model, train)
+                    ref_optimizer = configure_adamw(reference, train)
+                    params = list(model.parameters())
+                    ref_params = list(reference.parameters())
+                    active = [i for i, p in enumerate(params)
+                              if p.requires_grad and i != 2]
+                    count = batch_size * accum_steps
+                    # Distinct sample gradients; no division by micro-batches
+                    # or by the number of parameters is permitted.
+                    for micro in range(accum_steps):
+                        for slot in range(batch_size):
+                            sample = micro * batch_size + slot
+                            sum((params[i] * (scale * (sample + i + 1) *
+                                 torch.arange(1, params[i].numel() + 1,
+                                              device=device).reshape_as(params[i]))).sum()
+                                for i in active).backward()
+                    storage = [p.grad for p in params]
+                    for i in active:
+                        p = ref_params[i]
+                        p.grad = (scale * ((count + 1) / 2 + i) *
+                                  torch.arange(1, p.numel() + 1,
+                                               device=device).reshape_as(p))
+                    ref_grads = [ref_params[i].grad for i in active]
+                    expected_norm = math.sqrt(sum(
+                        g.double().square().sum().item() for g in ref_grads))
+                    expected_coef = min(1., limit / (expected_norm + 1e-6))
+                    before_clip = [g.clone() for g in ref_grads]
+                    native = torch.nn.utils.clip_grad_norm_(
+                        ref_params, limit, error_if_nonfinite=True)
+                    self.assertAlmostEqual(native.item(), expected_norm, places=5)
+                    ref_optimizer.step()
 
-    def test_small_global_gradient_norm_recovers_squared_reduction(self):
-        # A zero or inaccurate native squared sum is not a zero gradient.
-        # Cover both levels of L2 reduction, legitimate zero windows,
-        # and clipping with the original denominator epsilon.
+                    with patch.object(optimizer, "step", wraps=optimizer.step) as step:
+                        norm, _ = adamw_window_step(
+                            optimizer, sample_count=count,
+                            base_lr=train["optimizer"]["lr"], train=train)
+                    step.assert_called_once()
+                    self.assertEqual(norm, native.item())
+                    for i, p, q in zip(range(len(params)), params, ref_params, strict=True):
+                        torch.testing.assert_close(p, q)
+                        if i not in active:
+                            self.assertIsNone(p.grad)
+                            self.assertNotIn(p, optimizer.state)
+                            continue
+                        self.assertIs(p.grad, storage[i])
+                        torch.testing.assert_close(p.grad, q.grad)
+                        for key in ("exp_avg", "exp_avg_sq", "step"):
+                            torch.testing.assert_close(optimizer.state[p][key],
+                                                       ref_optimizer.state[q][key])
+                    for i, raw in zip(active, before_clip, strict=True):
+                        torch.testing.assert_close(params[i].grad, raw * expected_coef)
+
+    def test_native_nonfinite_norm_rejects_even_finite_gradients(self):
+        # The finite FP32 entries have a true global L2 greater than FP32
+        # max, so the native norm must be nonfinite. Do not recover it in
+        # FP64, clip to zero, or step even though all entries are finite.
         for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
-            for scale, limit, count in (
-                (1e-23, 1., 1), (1e-20, 1., 2), (1e-19, 1e-8, 1),
-                (1e-23, 1e-10, 2), (0., 1., 1),
-            ):
-                rows = [[scale, -scale, 0., 2*scale, -scale],
-                        [-scale], [scale], [0.], [-scale], [scale]]
-                with self.subTest(device=device, scale=scale, limit=limit):
-                    norm = self._assert_range_safe_window(device, rows, limit, count)
-                    self.assertEqual(norm == 0., scale == 0.)
+            model = SixModules().to(device)
+            train = smoke_config()["train"]
+            optimizer = configure_adamw(model, train)
+            params = list(model.parameters())
+            maximum = torch.finfo(torch.float32).max
+            for p in params:
+                p.grad = torch.full_like(p, maximum)
+            before = [p.detach().clone() for p in params]
+            with patch.object(optimizer, "step", wraps=optimizer.step) as step:
+                with self.assertRaisesRegex(RuntimeError, "non-finite"):
+                    adamw_window_step(optimizer, sample_count=1,
+                                      base_lr=train["optimizer"]["lr"], train=train)
+            step.assert_not_called()
+            self.assertFalse(optimizer.state)
+            for p, old in zip(params, before, strict=True):
+                torch.testing.assert_close(p, old, rtol=0, atol=0)
+                self.assertTrue(torch.equal(p.grad, torch.full_like(p, maximum)))
 
     def test_native_adamw_nonfinite_written_state_rejects_update(self):
+        # Keep R27's existing post-step guard covered independently of
+        # R26: ordinary finite gradients/norm, but native weight decay
+        # overflows an actual parameter. The step is not rolled back.
         for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
-            for scenario in ("second_moment", "parameter"):
-                with self.subTest(device=device, scenario=scenario):
-                    model = SixModules().to(device)
-                    train = smoke_config()["train"]
-                    optimizer = configure_adamw(model, train)
-                    # Establish a successful, finite native moment history.
-                    for p in model.parameters():
-                        p.grad = torch.full_like(p,.1)
-                    adamw_window_step(optimizer,sample_count=1,base_lr=.001,train=train)
-                    if scenario == "second_moment":
-                        train["optimizer"]["grad_clip"] = 1e30
-                        lr, gradient = .001, 1e21
-                        expected = "exp_avg_sq"
-                    else:
-                        # The decay scalar itself fits FP32, as does the
-                        # adaptive step size, but the actual parameter
-                        # multiplication can overflow. A prior finite
-                        # moment history must not make this successful.
-                        train["optimizer"]["grad_clip"] = 1.
-                        for group in optimizer.param_groups:
-                            group["weight_decay"] = 1e19
-                        lr, gradient = 1e19, .1
-                        expected = "parameter"
-                    for p in model.parameters():
-                        if scenario == "parameter":
-                            with torch.no_grad():
-                                p.fill_(10.)
-                        p.grad = torch.full_like(p,gradient)
-                        self.assertTrue(torch.isfinite(p.grad).all().item())
-                    with patch.object(optimizer,"step",wraps=optimizer.step) as step:
-                        with self.assertRaisesRegex(FloatingPointError,
-                                f"non-finite AdamW {expected} after step"):
-                            adamw_window_step(optimizer,sample_count=1,base_lr=lr,train=train)
-                    step.assert_called_once()
-                    # A detected failure is not a transactional rollback.
-                    # The native state really has been written. The engine
-                    # must discard this failed run rather than retry it.
-                    if scenario == "second_moment":
-                        self.assertTrue(any(not torch.isfinite(st["exp_avg_sq"]).all().item()
-                                            for st in optimizer.state.values()))
-                        self.assertTrue(all(torch.isfinite(p).all().item()
-                                            for p in model.parameters()))
-                    else:
-                        self.assertTrue(any(not torch.isfinite(p).all().item()
-                                            for p in model.parameters()))
+            model = SixModules().to(device)
+            train = smoke_config()["train"]
+            optimizer = configure_adamw(model, train)
+            for p in model.parameters():
+                p.grad = torch.full_like(p, .1)
+            adamw_window_step(optimizer, sample_count=1, base_lr=.001, train=train)
+            train["optimizer"]["grad_clip"] = 1.
+            for group in optimizer.param_groups:
+                group["weight_decay"] = 1e19
+            for p in model.parameters():
+                with torch.no_grad():
+                    p.fill_(10.)
+                p.grad = torch.full_like(p, .1)
+            with patch.object(optimizer, "step", wraps=optimizer.step) as step:
+                with self.assertRaisesRegex(FloatingPointError,
+                                            "non-finite AdamW parameter after step"):
+                    adamw_window_step(optimizer, sample_count=1, base_lr=1e19, train=train)
+            step.assert_called_once()
+            self.assertTrue(any(not torch.isfinite(p).all().item()
+                                for p in model.parameters()))
 
     def test_adamw_finite_result_guard_preserves_range_and_frozen_state(self):
         from rgformer import optimization
@@ -465,7 +413,7 @@ class TestOptimization(unittest.TestCase):
             adamw_window_step(opt2,sample_count=1,base_lr=.001,train=train)
             self.assertEqual(set(opt2.state),{first})
 
-    def test_wide_gradient_failure_preserves_existing_adamw_state(self):
+    def test_nonfinite_gradient_failure_preserves_existing_adamw_state(self):
         model = SixModules()
         train = smoke_config()["train"]
         optimizer = configure_adamw(model, train)
@@ -480,8 +428,10 @@ class TestOptimization(unittest.TestCase):
                     p.grad = torch.full_like(p, 1e25)
                 params[-1].grad.fill_(bad)
                 before = [p.grad.clone() for p in params]
-                with self.assertRaisesRegex(RuntimeError, "non-finite"):
-                    adamw_window_step(optimizer, sample_count=1, base_lr=.001, train=train)
+                with patch.object(optimizer, "step", wraps=optimizer.step) as step:
+                    with self.assertRaisesRegex(RuntimeError, "non-finite"):
+                        adamw_window_step(optimizer, sample_count=1, base_lr=.001, train=train)
+                step.assert_not_called()
                 for p, raw, grad, state in zip(params, previous, before, states, strict=True):
                     torch.testing.assert_close(p, raw, rtol=0, atol=0)
                     torch.testing.assert_close(p.grad, grad, rtol=0, atol=0, equal_nan=True)
@@ -2732,6 +2682,51 @@ class TestTrainingEngine(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError,"single-use"):
             engine.run(on_evaluation=evaluate_boundary)
 
+    def test_real_accumulation_is_independent_of_micro_batch_partition(self):
+        for amp in ("fp32", "bf16"):
+            with self.subTest(amp=amp):
+                runs = []
+                for batch_size, accum_steps in ((2, 1), (1, 2)):
+                    cfg = smoke_config(amp=amp)
+                    cfg["train"].update(batch_size=batch_size, accum_steps=accum_steps)
+                    cfg["train"]["optimizer"]["grad_clip"] = .05
+                    engine = TrainingEngine(cfg)
+                    events, draws = [], []
+
+                    def observed(model, sample, **kwargs):
+                        draws.append(sample["sample_index"])
+                        return backward_training_sample(model, sample, **kwargs)
+
+                    with patch("rgformer.training.backward_training_sample",
+                               side_effect=observed):
+                        engine.run(on_evaluation=lambda *a: None, on_event=events.append)
+                    record, = [e for e in events if e["event"] == "update"]
+                    self.assertEqual(record["window_samples"], 2)
+                    self.assertEqual(record["window_micro_batches"], accum_steps)
+                    self.assertEqual(engine.progress.global_update, 1)
+                    self.assertEqual(engine.progress.global_backward_samples, 2)
+                    self.assertEqual(engine.ema.last_update, 1)
+                    self.assertGreater(record["grad_norm"], .05)
+                    self.assertTrue(all(p.grad is None for p in engine.model.parameters()))
+                    runs.append((engine, record, draws))
+
+                (first, one, draws1), (second, two, draws2) = runs
+                self.assertEqual(draws1, draws2)
+                self.assertAlmostEqual(one["grad_norm"], two["grad_norm"], places=6)
+                for name in METRIC_NAMES:
+                    self.assertAlmostEqual(one["metrics"][name], two["metrics"][name], places=6)
+                for (name, p), (other, q) in zip(first.model.named_parameters(),
+                                                second.model.named_parameters(), strict=True):
+                    self.assertEqual(name, other)
+                    torch.testing.assert_close(p, q)
+                    self.assertEqual(p in first.optimizer.state, q in second.optimizer.state)
+                    if p in first.optimizer.state:
+                        for key in ("exp_avg", "exp_avg_sq", "step"):
+                            torch.testing.assert_close(first.optimizer.state[p][key],
+                                                       second.optimizer.state[q][key])
+                for name, value in first.ema.state_dict().items():
+                    torch.testing.assert_close(value, second.ema.state_dict()[name])
+
     def test_real_default_decay_frozen_then_unfrozen_ema(self):
         # Real bundled database, N+1 loss, optimizer steps and stage boundary.
         # The initially frozen Stem must not move in the EMA solely because
@@ -2830,7 +2825,7 @@ class TestTrainingEngine(unittest.TestCase):
         self.assertTrue(all(p.grad is None for p in engine.model.parameters()))
         self.assertFalse(any(x["event"]=="update" for x in events))
 
-    def test_real_finite_loss_adamw_overflow_aborts_before_ema_and_evaluation(self):
+    def test_real_finite_loss_norm_overflow_aborts_before_adamw_ema_and_evaluation(self):
         # Actual valid smoke network, real database and formal loss.
         # This deliberately extreme diagnostic config is not a proposed
         # change to the default optimizer or loss. No fault injection.
@@ -2841,7 +2836,7 @@ class TestTrainingEngine(unittest.TestCase):
             name for name in MODULE_GROUPS if name != "prediction_heads"]
         engine = TrainingEngine(cfg)
         events = []
-        with self.assertRaisesRegex(FloatingPointError,"non-finite AdamW exp_avg_sq"):
+        with self.assertRaisesRegex(RuntimeError, "non-finite"):
             engine.run(on_evaluation=lambda *a:self.fail("invalid update evaluated"),
                        on_event=events.append)
         self.assertEqual(engine.status,"failed")
@@ -2852,8 +2847,7 @@ class TestTrainingEngine(unittest.TestCase):
         self.assertEqual(engine.ema.last_update,0)
         self.assertTrue(all(p.grad is None for p in engine.model.parameters()))
         self.assertTrue(all(torch.isfinite(p).all().item() for p in engine.model.parameters()))
-        self.assertTrue(any(not torch.isfinite(st["exp_avg_sq"]).all().item()
-                            for st in engine.optimizer.state.values()))
+        self.assertFalse(engine.optimizer.state)
         self.assertTrue(all(torch.isfinite(t).all().item()
                             for t in engine.ema.state_dict().values()))
         self.assertFalse(any(e["event"] in ("update","run_complete","stage_complete")

@@ -70,52 +70,42 @@ class TestTrainingCLI(unittest.TestCase):
         with (self.out / name).open(encoding="utf-8", newline="") as f:
             return list(csv.DictReader(f))
 
-    def _wide_gradient_backward(self, model, sample, **kwargs):
-        # Complete the real N+1 loss and backward first. Force a wide
-        # finite norm at the optimizer boundary, without a fake network,
-        # optimizer, metrics, evaluation or checkpoint implementation.
-        result = self._real_backward(model, sample, **kwargs)
-        grads = [p.grad for p in model.parameters() if p.grad is not None]
-        self.assertTrue(all(torch.isfinite(g).all() for g in grads))
-        target = next(g for g in grads if g.numel() >= 2 and g.is_contiguous())
-        target.view(-1)[:2] = torch.tensor(
-            [torch.finfo(torch.float32).max, -torch.finfo(torch.float32).max],
-            device=target.device)
-        flattened = torch.cat([g.reshape(-1).double() for g in grads])
-        self.wide_norms.append(flattened.square().sum().sqrt().item())
-        return result
+    def test_native_norm_overflow_stops_cli_without_publishing_failed_update(self):
+        original = training.backward_training_sample
+        calls = 0
 
-    def test_wide_finite_gradient_update_and_durable_logs(self):
-        self._real_backward = training.backward_training_sample
-        self.wide_norms = []
+        def overflow_second(model, sample, **kwargs):
+            nonlocal calls
+            result = original(model, sample, **kwargs)
+            calls += 1
+            if calls == 2:
+                target = next(p.grad for p in model.parameters()
+                              if p.grad is not None and p.grad.numel() >= 2
+                              and p.grad.is_contiguous())
+                target.view(-1)[:2] = torch.tensor(
+                    [torch.finfo(torch.float32).max, -torch.finfo(torch.float32).max],
+                    device=target.device)
+            return result
+
         with patch("rgformer.training.backward_training_sample",
-                   side_effect=self._wide_gradient_backward), \
+                   side_effect=overflow_second), \
              patch("rgformer.run_logging._summary_writer", return_value=self.writer):
-            self.assertEqual(self.cli(), 0)
+            self.assertEqual(self.cli(), 1)
         events = self.events()
+        self.assertEqual(calls, 2)
         records = [e for e in events if e["event"] == "update"]
-        self.assertEqual(len(records), 2)
-        self.assertEqual(events[-1]["event"], "run_complete")
-        self.assertEqual(events[-1]["global_update"], 2)
+        self.assertEqual([r["global_update"] for r in records], [1])
+        self.assertEqual(events[-1]["event"], "run_failed")
+        self.assertEqual(events[-1]["global_update"], 1)
         self.assertEqual(events[-1]["global_backward_samples"], 2)
-        rows = self.csv_rows("updates.csv")
-        for record, expected, row in zip(records, self.wide_norms, rows, strict=True):
-            norm = record["grad_norm"]
-            self.assertTrue(math.isfinite(norm))
-            self.assertGreater(norm, torch.finfo(torch.float32).max)
-            self.assertAlmostEqual(norm / expected, 1., places=14)
-            self.assertEqual(float(row["grad_norm"]), norm)
-            key = ("train/grad_norm", record["global_update"])
-            self.assertEqual(self.writer.scalars[key], norm)
-            self.assertEqual(self.writer.scalar_options[key],
-                             {"new_style": True, "double_precision": True})
+        self.assertFalse(any(e["event"] == "run_complete" for e in events))
+        self.assertEqual(len(self.csv_rows("updates.csv")), 1)
+        self.assertNotIn(("train/grad_norm", 2), self.writer.scalars)
         last = torch.load(self.out / "last.pt", map_location="cpu", weights_only=True)
-        self.assertEqual(last["global_update"], 2)
-        # The existing actual checkpoint test covers strict round-trip
-        # loading; here require both stored weight sets to remain finite.
+        self.assertEqual(last["global_update"], 1)
         for key in ("raw", "ema"):
-            self.assertIsInstance(last[key], dict)
             self.assertTrue(all(torch.isfinite(v).all() for v in last[key].values()))
+        self.assertTrue(self.writer.closed)
 
     def _write_distance_evaluations(self):
         import numpy as np
@@ -265,6 +255,13 @@ class TestTrainingCLI(unittest.TestCase):
         self.assertEqual(last["global_update"], 2)
         self.assertEqual(last["evaluation_metrics"], evaluations[-1]["metrics"])
         for record, row in zip(updates, self.csv_rows("updates.csv"), strict=True):
+            norm = record["grad_norm"]
+            self.assertTrue(math.isfinite(norm) and norm >= 0.)
+            self.assertEqual(float(row["grad_norm"]), norm)
+            key = ("train/grad_norm", record["global_update"])
+            self.assertEqual(self.writer.scalars[key], norm)
+            self.assertEqual(self.writer.scalar_options[key],
+                             {"new_style": True, "double_precision": True})
             for name in METRIC_NAMES:
                 self.assertEqual(float(row[name]), record["metrics"][name])
                 self.assertEqual(self.writer.scalars["train/"+name, record["global_update"]],
@@ -325,11 +322,7 @@ class TestTrainingCLI(unittest.TestCase):
     @unittest.skipUnless(importlib.util.find_spec("tensorboard"), "TensorBoard not installed")
     def test_actual_tensorboard_event_readback(self):
         from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
-        self._real_backward = training.backward_training_sample
-        self.wide_norms = []
-        with patch("rgformer.training.backward_training_sample",
-                   side_effect=self._wide_gradient_backward):
-            self.assertEqual(self.cli(), 0)
+        self.assertEqual(self.cli(), 0)
         acc = EventAccumulator(str(self.out / "tensorboard"))
         acc.Reload()
         events = self.events()
@@ -340,9 +333,9 @@ class TestTrainingCLI(unittest.TestCase):
             self.assertAlmostEqual(scalar.value, record["metrics"]["loss"], places=5)
         self.assertNotIn("evaluation/mean_distance", acc.Tags()["scalars"])
         from tensorboard.util.tensor_util import make_ndarray
-        wide = acc.Tensors("train/grad_norm")
-        self.assertEqual([s.step for s in wide], [r["global_update"] for r in records])
-        for scalar, record in zip(wide, records, strict=True):
+        norms = acc.Tensors("train/grad_norm")
+        self.assertEqual([s.step for s in norms], [r["global_update"] for r in records])
+        for scalar, record in zip(norms, records, strict=True):
             value = make_ndarray(scalar.tensor_proto)
             self.assertEqual(str(value.dtype), "float64")
             self.assertEqual(value.item(), record["grad_norm"])

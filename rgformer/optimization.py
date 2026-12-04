@@ -178,67 +178,14 @@ class WindowMetrics:
 
 @torch.no_grad()
 def _clip_window_gradients(params, max_norm: float) -> float:
-    """Native global L2 clipping with range-safe exceptional arithmetic.
+    """Clip the averaged gradients once; return the native pre-clip L2 norm.
 
-    Retain PyTorch's native norm and clipping for ordinary FP32 windows.
-    Inspect the norm *before* modifying gradients. A finite FP32 norm can
-    still hide underflow in its squared reduction, and a positive clipping
-    coefficient (or the configured threshold itself) can round to zero
-    before multiplication by a large, finite gradient.
-
-    For exceptional ranges only, recompute the global L2 and the guarded
-    clipping coefficient in float64, then multiply and cast each gradient
-    once. As in EC-69, this is optimizer-side temporary arithmetic, not a
-    change to network precision, parameter/gradient storage or AdamW state.
+    A non-finite gradient or native norm (including FP32 norm overflow)
+    is a failed window, not a request to recover or rescale in wider precision.
     """
-    grads = [param.grad for param in params]
-    native = torch.nn.utils.get_total_norm(
-        grads, norm_type=2.0, error_if_nonfinite=False)
-    norm = float(native.item())
-    if math.isnan(norm):
-        # A NaN cannot arise from a squared reduction of finite FP32
-        # elements. Reject it before modifying any gradient.
-        raise RuntimeError("non-finite gradient norm (NaN); cannot clip")
-
-    max_norm = float(max_norm)
-    fp32 = torch.finfo(torch.float32)
-    if math.isfinite(norm):
-        # If every squared element is below the normal range, the L2
-        # can still be as large as sqrt(numel * tiny). Include that low
-        # global-norm band, not only a native zero: individual or outer
-        # squared reductions can have lost nonzero small contributions.
-        low_norm = math.sqrt(fp32.tiny * sum(g.numel() for g in grads))
-        coefficient = max_norm / (norm + 1e-6)
-        # Native clipping converts the threshold and coefficient to FP32.
-        # Below the normal range, that conversion may erase a coefficient
-        # whose product with a stored gradient is quite representable.
-        # Do not force ordinary windows through the wide reduction.
-        if (norm > low_norm
-                and fp32.tiny <= max_norm <= fp32.max
-                and coefficient >= fp32.tiny):
-            torch.nn.utils.clip_grads_with_norm_(params, max_norm, native)
-            return norm
-
-    # An infinite native norm may be actual nonfinite data or a range
-    # failure. The wide reduction also resolves small finite native norms
-    # and small coefficients. A finite FP32 element's square and their
-    # sum over any addressable parameter set fit in float64.
-    # Keep temporary storage local to one parameter, as in EC-69.
-    device = native.device
-    norms = [torch.linalg.vector_norm(grad, ord=2, dtype=torch.float64).to(device)
-             for grad in grads]
-    norm = float(torch.linalg.vector_norm(torch.stack(norms), ord=2).item())
-    if not math.isfinite(norm):
-        raise RuntimeError("non-finite gradients; cannot clip")
-
-    # Retain the original global formula and PyTorch's 1e-6 guard.
-    # Compute the scalar on the host without first rounding it to FP32.
-    # Do not amplify gradients, even when the norm is exactly zero.
-    coefficient = min(1.0, max_norm / (norm + 1e-6))
-    if coefficient < 1.0:
-        for grad in grads:
-            grad.copy_(grad.to(dtype=torch.float64).mul_(coefficient))
-    return norm
+    norm = torch.nn.utils.clip_grad_norm_(
+        params, max_norm, norm_type=2.0, error_if_nonfinite=True)
+    return float(norm.item())
 
 
 @torch.no_grad()
@@ -309,10 +256,9 @@ def adamw_window_step(optimizer, *, sample_count: int, base_lr: float,
         for param in params:
             param.grad.div_(sample_count)
     rates = set_optimizer_lr(optimizer, base_lr, train["module_lr_multipliers"])
-    # The native norm/clipping operations retain the prescribed global L2
-    # semantics. Reject actual nonfinite gradients before the AdamW step;
-    # a range failure of the FP32 norm alone is not a nonfinite gradient.
-    # Small finite norms/coefficients also need range-safe arithmetic.
+    # Global L2 is measured after division by the actual number of draws.
+    # Native clipping rejects a nonfinite norm before writing clipped
+    # gradients; in that case neither AdamW nor the caller's EMA can advance.
     grad_norm = _clip_window_gradients(params, train["optimizer"]["grad_clip"])
     optimizer.step()
     _require_finite_adamw_update(optimizer, params)
