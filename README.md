@@ -1,12 +1,14 @@
 # RGFormer · 训练优先重构版
 
-**当前版本：** `v4.1.389 / EC-389`
+**当前版本：** `v4.1.390 / EC-390`
 
-**下一轮：** `R40 / EC-390 / v4.1.390`
+**下一轮：** `R41 / EC-391 / v4.1.391`
 
 **施工计划：** `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md`
 
 RGFormer 是面向归一化工业点云与配对矩形板件参考模型的训练、评价和独立推理工程。本包以 EC-350 为功能基线，接下来按 80 轮计划精简过度工程化实现，并以真实训练和可用性为目标。
+
+R40 将局部距离 RMS、归一化相对坐标均值及总体协方差恢复为原生 FP32 运算：在原有 anchor chunk 内使用带 mask 的 vector_norm、有效数归一化与六项独立标量矩；保留样本级 Kth 中位数半径、最大 K 前缀、inclusive radius mask、12/15 维次序及同一协方差矩阵的 eigvalsh。空邻域 RMS 为 EPS、统计为零；有效重合点正常保留。移除二进制单位、补偿均值/交叉矩及二次残差修复，保留有实际资源价值的静态描述缓存。21 项直接相关 CPU 功能用例和原 SQLite 双样本真实 AdamW/Weight EMA update 完成，loss/grad_norm 与 EC-389 一致。
 
 R39 将 GC/Observation 共用的静态 KNN 查询恢复为分块原生 FP32 cdist/topk：默认 direct 无近距预扫描、补偿排序或距离恢复；可选 mm/auto 仅保留普通近重合消差保护，以有界候选块直接计算坐标差范数，仍只执行一次原生 topk。保留源/目标 mask、真实索引、最大 K 前缀、跨集合查询、非有限真实距离拒绝及零 padding；GC 相对几何和 Observation 插值由最终索引重算实际 FP32 距离。移除无消费者的两字距离 key 和恢复函数；并列按原生 topk 任取。20 项相关 CPU 功能测试最终通过，真实 smoke AdamW/Weight EMA update 的 loss/grad_norm 与 EC-388 一致。目标 Windows/CUDA、正式容量及工业数据仍待统一验收。
 

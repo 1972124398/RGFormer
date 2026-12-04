@@ -20,10 +20,7 @@ import torch
 
 from ._precision import fp32
 from .components import gather_tokens
-from ._fp32_words import (add_words as _covariance_add_words,
-                         sum_words as _covariance_sum_words)
-from .geometry import (EPS, _mantissa_product_parts, _two_sum,
-                       spatial_norm, _spatial_squared_norm)
+from .geometry import EPS, spatial_norm, _spatial_squared_norm
 
 _DISTANCE_MODES = {
     "direct": "donot_use_mm_for_euclid_dist",
@@ -128,7 +125,11 @@ class PreparedNeighborhood:
 
 
 def _median_valid(values, valid):
-    """Per-row midpoint median; empty rows are zero, not +/-inf."""
+    """Midpoint median of each sample's valid Kth distances.
+
+    This reduction is over the complete anchor axis, never a message chunk.
+    Empty samples have radius zero.
+    """
     ordered = values.masked_fill(~valid, torch.inf).sort(dim=-1).values
     count = valid.sum(dim=-1)
     lo = ((count - 1).clamp_min(0) // 2).unsqueeze(-1)
@@ -141,186 +142,36 @@ def _median_valid(values, valid):
     return a * 0.5 + b * 0.5
 
 
-# Limit temporary compensated edge rows independently of the caller's
-# message chunk. One complete neighborhood is the minimum work unit.
-_COVARIANCE_REPAIR_EDGES = 65536
-
-
-def _covariance_product_words(ah, al, bh, bl):
-    """Product of two two-word residuals in binary working coordinates."""
-    high, low, exponent = _mantissa_product_parts(ah, bh)
-    outer = exponent.clamp(-126, 126)
-    high = torch.ldexp(torch.ldexp(high, exponent - outer), outer)
-    low = torch.ldexp(torch.ldexp(low, exponent - outer), outer)
-    # The subtraction tails are already small relative to their high
-    # words. Their products correct the original rounded coordinate
-    # subtraction, rather than merely the subsequently rounded products.
-    return _covariance_add_words(high, low, ah * bl, al * bh + al * bl)
-
-
-def _work_mean_with_cancellation_repair(work, denom):
-    """Preserve a small signed GC mean after cancellation of FP32 edges.
-
-    The normalized local mean is part of the learned 12/15-value descriptor,
-    not just an intermediate for the population covariance. A regular FP32
-    reduction can round the signed residue of opposing neighbors to zero (or
-    to the wrong multiple of an ULP). Recompute only cancellation candidates
-    by pairwise TwoSum in the *same binary units* used for covariance. This
-    repairs the actual stored work coordinates, not lost input precision.
-    """
-    summed = work.sum(dim=-2)
-    magnitude = work.abs().sum(dim=-2)
-    band = 32 * torch.finfo(torch.float32).eps
-    candidate = ((magnitude > 0) & torch.isfinite(magnitude) &
-                 torch.isfinite(summed) & (summed.abs() <= magnitude * band))
-    row, axis = torch.nonzero(candidate.reshape(-1, 3), as_tuple=True)
-    if row.numel() == 0:
-        return summed / denom
-
-    k = work.shape[-2]
-    coordinates = work.reshape(-1, k, 3)
-    flat = summed.reshape(-1, 3).clone()
-    # The compensated rows stay compact; a full-sized copy of the edge
-    # coordinates is not retained for the repair. The absolute-sum candidate
-    # selector above is still an ordinary temporary reduction.
-    chunk = max(1, _COVARIANCE_REPAIR_EDGES // k)
-    for start in range(0, row.numel(), chunk):
-        r, a = row[start:start + chunk], axis[start:start + chunk]
-        values = coordinates[r, :, a]
-        high, low = _covariance_sum_words(values, torch.zeros_like(values))
-        recovered = high + low
-        flat[r, a] = torch.where(torch.isfinite(recovered), recovered, flat[r, a])
-    return flat.reshape(summed.shape) / denom
-
-
-def _cross_covariances(work, work_mean, centered, mask, denom, normalizer):
-    """Three off-diagonal population moments, with local cancellation repair.
-
-    Most rows use the original centered FP32 products and reduction.
-    Near cancellation, compute the moment from the actual binary-unit
-    coordinates using error-free subtraction and compensated products
-    and sums. With a,b residuals about the *rounded* working mean and
-    n valid edges, the exact population covariance in those units is
-
-        (n * sum(a*b) - sum(a) * sum(b)) / n**2.
-
-    The residual mean correction is applied before division, not by
-    rounding each edge a second time. This retains genuine small signed
-    cross-axis signals and avoids inventing a covariance on exactly
-    symmetric data. Geometry is static; no feature or parameter graph,
-    dense per-edge 3x3 matrix, or reduced-precision matmul is involved.
-    """
-    count = denom.squeeze(-1)
-    divisor = normalizer.squeeze(-1)
-    moments, candidates = [], []
-    for i, j in ((0, 1), (0, 2), (1, 2)):
-        product = centered[..., i] * centered[..., j]
-        total = product.sum(dim=-1)
-        magnitude = product.abs().sum(dim=-1)
-        moments.append((total / count) / divisor)
-        # Only an actual nonzero sum of magnitudes with a small signed
-        # residual is eligible. Empty/constant axes and ordinary moments
-        # retain their original value. This is a selection band, not an
-        # arbitrary-precision error bound for all input ranges.
-        candidates.append((magnitude > 0) & torch.isfinite(magnitude)
-                          & (total.abs() <= magnitude * (32 * torch.finfo(torch.float32).eps)))
-    result = torch.stack(moments, dim=-1)
-    rows, pairs = torch.stack(candidates, dim=-1).reshape(-1, 3).nonzero(as_tuple=True)
-    if rows.numel() == 0:
-        return result.unbind(-1)
-
-    k = work.shape[-2]
-    coordinates = work.reshape(-1, k, 3)
-    means = work_mean.reshape(-1, 3)
-    valid = mask.reshape(-1, k)
-    counts = count.reshape(-1)
-    divisors = divisor.reshape(-1)
-    flat = result.reshape(-1, 3)
-    chunk = max(1, _COVARIANCE_REPAIR_EDGES // k)
-    for start in range(0, rows.numel(), chunk):
-        row, pair = rows[start:start + chunk], pairs[start:start + chunk]
-        i = (pair == 2).long()
-        j = (pair != 0).long() + 1
-        active = valid[row]
-        a, at = _two_sum(coordinates[row, :, i], -means[row, i, None])
-        b, bt = _two_sum(coordinates[row, :, j], -means[row, j, None])
-        a, at = a.masked_fill(~active, 0), at.masked_fill(~active, 0)
-        b, bt = b.masked_fill(~active, 0), bt.masked_fill(~active, 0)
-
-        ph, pl = _covariance_product_words(a, at, b, bt)
-        # The repair operates on finite normal principal products.
-        # Do not claim reliable compensation of underflowed products or
-        # nonfinite data; preserve the ordinary result for unsafe rows.
-        normal = ((a == 0) | (b == 0) |
-                  (ph.abs() >= torch.finfo(torch.float32).tiny))
-        safe = (normal & torch.isfinite(ph) & torch.isfinite(pl)).all(dim=-1)
-        ph, pl = _covariance_sum_words(ph, pl)
-        ah, al = _covariance_sum_words(a, at)
-        bh, bl = _covariance_sum_words(b, bt)
-
-        n = counts[row]
-        nh, nl = _covariance_product_words(ph, pl, n, torch.zeros_like(n))
-        ch, cl = _covariance_product_words(ah, al, bh, bl)
-        h, l = _covariance_add_words(nh, nl, -ch, -cl)
-        recovered = (((h + l) / n) / n) / divisors[row]
-        flat[row, pair] = torch.where(safe & torch.isfinite(recovered),
-                                      recovered, flat[row, pair])
-    return result.unbind(-1)
-
-
 def _scale_statistics(delta, distance, mask, k, use_eigenvalues):
-    """All operations are called inside disabled autocast.
+    """DESIGN §3.2: masked FP32 RMS and population covariance.
 
-    Invalid positions already have finite coordinates. Mask before divisions
-    and covariance. vector_norm has a defined zero-gradient at zero.
+    Called inside disabled autocast, on one bounded anchor chunk.
+    Mask before normalization/centering: even a radius-rejected real
+    neighbor must not contribute to any of the moments.
     """
     valid = mask[..., None]
     count = mask.sum(dim=-1, keepdim=True)
     denom = count.clamp_min(1).float()
-    # Compute RMS without first squaring/summing potentially large finite
-    # distances. The ratio is at most one; multiplying by the largest
-    # distance last cannot overflow for finite inputs. Empty/zero rows use
-    # a safe divisor and retain the specified EPS floor.
     d = distance.masked_fill(~mask, 0)
-    largest = d.amax(dim=-1, keepdim=True)
-    safe = torch.where(largest > 0, largest, 1.0)
-    ratio = (torch.linalg.vector_norm(d / safe, dim=-1, keepdim=True)
-             / denom.sqrt()).clamp_max(1.0)
-    rms = (largest * ratio).clamp_min(EPS)
-    # Dividing every edge by an arbitrary RMS before centering can round
-    # distinct, nearly equal coordinates to the same value. A second
-    # centering pass cannot recover variation that is already gone.
-    # Use one binary unit per anchor instead: ordinary FP32 coordinates
-    # retain their significand while the working range stays comparable
-    # to the RMS-normalized coordinates. Cap the exponent at 126 so both
-    # the unit and its reciprocal remain normal FP32 values even near
-    # the largest finite RMS. The remaining mantissa is in [1, 4).
-    exponent = (torch.frexp(rms).exponent - 1).clamp_max(126)
-    unit = torch.ldexp(torch.ones_like(rms), exponent)
-    mantissa = rms / unit
-    work = delta.masked_fill(~valid, 0) / unit[..., None]
-    # The mean is a learned descriptor as well as the covariance center.
-    # Retain small signed residues when opposing FP32 edges nearly cancel.
-    work_mean = _work_mean_with_cancellation_repair(work, denom)
-    mean = work_mean / mantissa
-    centered = (work - work_mean[..., None, :]).masked_fill(~valid, 0)
-    # Remove the rounding residual of the first mean in the same working
-    # units, before the quadratic reduction. Padding is excluded twice.
-    residual_mean = centered.sum(dim=-2) / denom
-    centered = (centered - residual_mean[..., None, :]).masked_fill(~valid, 0)
-    # Cov(delta / rms) = Cov(delta / unit) / (rms / unit)^2.
-    # Apply the bounded, non-binary divisor once to each reduced moment,
-    # not to individual edges. As in EC-77, independent scalar products
-    # keep critical geometry out of reduced-precision feature matmul.
-    normalizer = mantissa.square()
-    diagonal = (centered.square().sum(dim=-2) / denom) / normalizer
-    xy, xz, yz = _cross_covariances(work, work_mean, centered, mask, denom, normalizer)
-    xx, yy, zz = diagonal.unbind(dim=-1)
+    # RMS = ||d / sqrt(n)||_2. Dividing before the norm also avoids
+    # accumulating the full unnormalized sum of squares.
+    rms = torch.linalg.vector_norm(d / denom.sqrt(), dim=-1,
+                                   keepdim=True).clamp_min(EPS)
+
+    relative = delta.masked_fill(~valid, 0) / rms[..., None]
+    mean = relative.sum(dim=-2) / denom
+    centered = (relative - mean[..., None, :]).masked_fill(~valid, 0)
+    xx, yy, zz = (centered.square().sum(dim=-2) / denom).unbind(dim=-1)
+    x, y, z = centered.unbind(dim=-1)
+    n = denom.squeeze(-1)
+    # Three scalar reductions avoid a per-edge 3x3 outer-product bank
+    # and keep geometry independent of the feature matmul precision.
+    xy = (x * y).sum(dim=-1) / n
+    xz = (x * z).sum(dim=-1) / n
+    yz = (y * z).sum(dim=-1) / n
     moments = torch.stack((xx, yy, zz, xy, xz, yz, xx + yy + zz), dim=-1)
     stats = torch.cat((count.float() / k, rms, mean, moments), dim=-1)
     if use_eigenvalues:
-        # Reuse the *same* six moments in the symmetric eigensolver input.
-        # No separate Gram product or eigenvalue clamping.
         cov = torch.stack((xx, xy, xz, xy, yy, yz, xz, yz, zz), dim=-1)
         cov = cov.reshape(*xx.shape, 3, 3)
         stats = torch.cat((stats, torch.linalg.eigvalsh(cov)), dim=-1)
@@ -566,10 +417,8 @@ def observation_descriptor(delta, distance, mask, rms):
             distance = distance.float().masked_fill(invalid, 0)
             eta = torch.cat((delta / r, distance[..., None] / r,
                              (r + EPS).log().expand(*distance.shape, 1)), dim=-1)
-        # Both branches own their final storage. Cat's backward needs its
-        # input sizes, not the unmasked output. Keep this mask in the live
-        # graph (including forward-mode AD), and preserve the old layout
-        # if a nonstandard input memory format yields a strided cat.
+        # Both branches own their final storage. The final mask also
+        # clears the log-scale channel for every excluded neighbor.
         if eta.is_contiguous():
             return eta.masked_fill_(invalid[..., None], 0)
         return eta.masked_fill(invalid[..., None], 0)

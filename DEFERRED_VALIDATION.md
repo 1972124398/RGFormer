@@ -42,6 +42,12 @@ Native FP32 weighted message products and reductions completed ordinary CPU valu
 
 Native FP32 affine and complementary fusion, feature-dtype grouped residual gates, independent learned group parameters, both feature input gradients, mixed/empty masks, checkpoint and disabled paths passed the focused CPU tests. One real CPU AdamW/Weight EMA update completed with baseline-matching loss and gradient norm. Public gate affine/fusion exceptional cancellation and tail/higher-AD recovery are retired, not pending validation. Geometry EMA's private composite backward remains scheduled for R47–R48. During the existing target Windows/CUDA BF16 and production-capacity runs, confirm ordinary group-gate and FP32 fusion dtype transitions, two-branch gradients and real padding behavior; no new extreme-gradient validation is requested. The full historical suite and a fresh strict-load comparison were not run. CUDA is unavailable; `plyfile` and `tensorboard` are absent, so existing target deployment/logging tasks remain open. Real learning, autonomous EOS and formal capacity remain unverified.
 
+## R40 / EC-390 · 局部半径、RMS 与总体统计
+
+原生 FP32 RMS、12/15 维总体统计、全样本半径、正常薄轴/单邻居/重复点/空邻域、GC 实际统计 MLP 梯度及 padding/checkpoint/CPU BF16 已通过相关功能用例；原五样本 SQLite 实际 sample_004→sample_005（有效点 64→3，板数 1→2）完成 2 draw/2 backward/1 AdamW 与 Weight EMA update，loss/grad_norm 与 EC-389 一致。21 项相关 CPU 用例通过，含真实 loader 顺序、独立 RNG 和预算。旧二进制矩、精确抵消及单 ulp 薄轴恢复按计划退役，不列为待验。
+
+在既定目标 Windows/CUDA BF16 和正式容量、真实工业数据训练中统一确认 native RMS、总体协方差和可选 eigvalsh、混合/空 mask、真实 GC 统计输入及参数梯度、全样本半径在 query/message chunk 下的正常一致性，观察实际 chunk 工作区与吞吐。R40 真实多样本更新仅为现有人工 SQLite 样例，不代表工业学习；不新设位级精确或单独工程校验轮。当前 CUDA、tensorboard、plyfile 不可用，完整历史套件、真实学习、自主 EOS、正式容量、event/PLY、部署和 R11 既有待验继续开放。下一轮 R41 动态权重 MLP。
+
 ## R39 / EC-389 · KNN 原生查询
 
 20 项直接相关 CPU 功能用例最终通过；原生 direct 距离/并列 cutoff、真实索引及最大 K 前缀、普通近重合点、跨集合/缺失源及 padding、auto 查询阈值和尾块、GC 相对几何与真实 Observation 插值梯度均有证据；真实 CPU smoke 完成一次 AdamW/Weight EMA update（与 EC-388 指标一致，生成跳过）。旧精确近并列排序、两字 key、恢复距离 flag 及 direct 极端范围恢复按 R39 退役，不属于待验。R40 的 RMS/总体统计仍是下一轮代码任务。

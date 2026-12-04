@@ -2,6 +2,22 @@
 
 本文件只保留当前基线及最近有效 EC 的摘要。EC-347 及此前的完整施工报告、历史检查输出和旧版记录均由 Git 历史追溯，不再持续累积到活动文档。
 
+## R40 / EC-390 · 局部半径、RMS 与总体统计
+
+**生产变化：**
+
+- `rgformer/neighborhood.py:_scale_statistics` 使用原生 FP32 mask、`vector_norm(d / sqrt(n))` 与 EPS 下限计算 RMS（先除有效数平方根，避免直接累加未归一化距离平方）；归一化相对坐标取有效均值，中心化后按有效数计算总体协方差。三个对角矩和 xy/xz/yz 逐项乘积归约，不构造逐边 3×3 外积、不受 feature matmul precision 影响。trace 为三对角矩之和，可选 `eigvalsh` 复用同一六矩组成的对称矩阵。保留 12/15 维、配置 K 密度分母、非空单邻居/零距离、空邻域统计零与局部 RMS=EPS；无效及半径拒绝边在除法和中心化前后正确清零。
+- 删除 `_COVARIANCE_REPAIR_EDGES`、`_covariance_product_words`、`_work_mean_with_cancellation_repair`、`_cross_covariances` 和仅供该路径使用的字运算导入；删除 `frexp/ldexp` 二进制单位、抵消检测、候选重排、双字交叉矩与残差二次中心化。原生普通 FP32 舍入是本轮明确取舍，不再恢复单 ulp 薄轴或近抵消精确残差。没有改变其他模块仍使用的私有辅助。
+- 原有 `Neighborhood.prepare` 已符合 DESIGN §3.2，保留全部有效锚点的 midpoint 中位数×radius_factor、少邻居取最远有效距离、完全空样本半径零、`<=` 筛选、非有限半径拒绝、全样本半径先于 message chunk 的语义，以及静态同集合/跨集合最大 K 前缀与匹配尺度复用。`observation_descriptor` 已是直接 FP32 `[delta/r,d/r,log(r+EPS)]`，保留其有实际内存价值的静态最终缓冲写入、live 直接公式及无效边预清零；未提前重构 R44 的缓存所有权或 R41 的动态权重 MLP。保持网络、state_dict 键/形状、正式配置、CLI、损失、DESIGN/DATA_SPEC 不变。
+
+**实际功能证据：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0。21 项直接相关 CPU 用例通过（3.486 s，0 失败、0 跳过）：全 `TestNeighborhood`、真实 GC 直接公式/描述 checkpoint 重放/全空 padding/CPU BF16、原 SQLite 五样本 loader、精确预算与独立 RNG、真实诊断与普通更新一致性。七项旧均值/协方差精确抵消、二进制单位及单 ulp 薄轴专项按计划退役，替换为独立 FP64 总体协方差参考及普通一阶梯度、混合/空 mask、单邻居、重复点与正常薄轴；保留 512 邻居的真实 stats MLP 参数梯度、不同 matmul precision 及大有限 RMS/半径拒绝用例。未运行完整历史套件和条件 CUDA 分支。
+
+**计划内真实多样本训练：** `python diagnose.py train --config configs/smoke.yaml --device cpu --ema-device cpu --updates 1 --skip-generation --output <独立临时目录>`，退出码 0，`status=completed`，版本 4.1.390。来自原五样本 SQLite `rgformer_construction_fixture_v1`，独立抽样种子 `3147289516606765188`；顺序为 index 3/sample_004（64/64 有效点、1 板）与 index 4/sample_005（3/64 有效点、2 板），2 draw、2 micro-batch、2 backward、5 个 N+1 decode step、1 AdamW 与 1 Weight EMA update（`ema_updated=true`）。`loss=0.4004482925`、`loss_plate=0.2877392992`、`loss_eos=1.1270900369`、`grad_norm=0.2804075181`，与 EC-389 记录一致。原数据顺序/mask、变长 N 和独立 RNG 由相关实际 loader/训练诊断用例共同覆盖。外部 spreadsheet warmup 警告未影响实际成功退出。
+
+**边界：** 只完成原人工数据库的真实训练更新，生成跳过，不能宣称工业数据学习或收敛；不要求精确抵消或单 ulp 级统计位一致。保留 CUDA/Windows BF16、正式容量、工业数据、日志/PLY、部署及 R11 既有待验，未测实际工业峰值显存与吞吐。CUDA、tensorboard、plyfile 当前不可用。训练临时产物及权重不入包。
+
+**下一轮：** R41 / EC-391 / v4.1.391，动态权重 MLP 等价分解；只完成 R40，不提前施工 R41。
+
 ## R39 / EC-389 · KNN 原生查询
 
 **生产变化：**
@@ -695,4 +711,4 @@ python diagnose.py train --config "configs/smoke.yaml" --device cpu --ema-device
 
 ## 当前施工判断
 
-EC-388 是当前代码基线（R38 代码、相关 CPU 功能及真实 smoke 完成），EC-350 是本计划的历史功能基线。R11 剩余运行事项仍按累计待验处理。项目已有主要网络、训练、评价、生成和部署模块，但真实学习、目标 GPU、正式容量和真实数据训练尚未完成验收。后续按 v4.1 计划推进代码精简与训练实用化，不以继续扩张专项验证作为目标。
+EC-390 是当前代码基线（R40 代码、相关 CPU 功能及真实 SQLite 多样本 update 完成），EC-350 是本计划的历史功能基线。R11 剩余运行事项仍按累计待验处理。项目已有主要网络、训练、评价、生成和部署模块，但真实学习、目标 GPU、正式容量和真实数据训练尚未完成验收。后续按 v4.1 计划推进代码精简与训练实用化，不以继续扩张专项验证作为目标。

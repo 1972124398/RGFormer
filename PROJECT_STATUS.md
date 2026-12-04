@@ -4,11 +4,11 @@
 
 | 项目 | 状态 |
 |---|---|
-| 工程版本 | `4.1.389` |
-| 当前生产基线 | `EC-389` |
-| 本轮输入 Git commit | `5b9f66a3f8f2f18f6641258c9ce6390dc7c44c58` |
-| 最近完成 | `R39 / EC-389 / v4.1.389`（KNN 原生查询及 Observation 插值迁移；相关 CPU 功能及真实 smoke update 完成） |
-| 下一轮计划 | `R40 / EC-390 / v4.1.390` |
+| 工程版本 | `4.1.390` |
+| 当前生产基线 | `EC-390` |
+| 本轮输入 Git commit | `b01da1005edddb45c206260e14cb6966147fff2b` |
+| 最近完成 | `R40 / EC-390 / v4.1.390`（原生局部 RMS 与总体统计；真实 SQLite 多样本 update 完成） |
+| 下一轮计划 | `R41 / EC-391 / v4.1.391` |
 | 唯一施工计划 | `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md` |
 | 正式技术规范 | `RGFormer_DESIGN_v4.1.1.md` |
 | 正式数据规范 | `RGFormer_DATA_SPEC_v1.1.1.md` |
@@ -16,6 +16,24 @@
 R01 建立真实 CPU smoke optimizer-update 基线；R24 完成正式 N+1 监督闭环与剩余 loss 专用辅助清理，结束 R17–R24 损失阶段。实际 FP32/BF16 checkpoint 自身历史梯度及 CPU smoke AdamW/Weight EMA update 完成。R25 完成固定六组、冻结/解冻、原生 AdamW 构造与继承/重置；实际多阶段训练及 CPU smoke 完成。R26 完成真实样本平均及原生 FP32 全局 L2 裁剪，native norm 非有限直接拒绝；实际不同 micro-batch 划分的 FP32/BF16 更新与 CPU smoke 完成。R27 取消 AdamW 每步状态扫描，保留原生异常停止及成功 update/EMA 边界，实际 CPU smoke 与失败窗口功能用例通过。R28 将 Weight EMA 恢复为原生 FP32 lerp，保留 cadence、独立 shadow/设备、冻结/解冻和评价快照；CPU smoke、相关真实训练及权重往返通过。R29 完成阶段学习率、实际更新预算与窗口指标累积。R30 完成逐样本/批次/窗口资源生命周期及 stage loader 清理，9 项 CPU 相关用例及真实 smoke 通过。R31 完成固定运行配置与阶段配置收敛、共享初始化/运行资源清理、真实多阶段继承与 reset；22 项 CPU 相关用例及实际 smoke 通过。R32 完成训练热路径收尾及首次 S=1 人工样本 raw 学习、自主非空 EOS 和实际几何评分。R33 完成严格 TXT 行语法与原生流式 FP32 读取、分块有限性检查，真实 smoke update 完成。R34 统一参考、预测及训练的严格 JSON 读取与 ID 校验，保留有实际资源价值的流式 FP32/FP64 数值块及失败预测计数，实际 smoke update 完成。R35 完成直接稳定数值网格/XYZ 排序、原生距离代表点与有界长 run 处理，真实 smoke update 完成。R36 完成共享容量选择、独立设备 RNG、稳定 complement 补点和直接批量 padding，保留大 CPU 扫描有界工作区，真实 smoke update 完成。R37 共用训练扫描与参考的文件打开、轻量签名、LRU 准入/读写和错误处理，缓存自身负责 spawn 空缓存与进程隔离；保留原 8 MiB/4 MiB、各 64 项及独立副本。大型 CPU 稀疏网格边界直接合并两个有序请求流，代表点按块直接写结果，仅保留跨块 run 的标量最小距离。23 项直接 CPU 功能用例和一次真实 smoke AdamW/EMA update 完成，loss/grad_norm 与 EC-386 一致。目标 Windows/CUDA 与实际工业供数资源仍待统一联调。R38 统一首次及重新打开的 SQLite 连接，首次元数据读取的实际只读连接直接服务主键查询；固定评价使用绑定原快照、初始无连接的独立 reader，按实际连接校验一次 metadata，不重复建立身份集合。训练和评价 Dataset 仅共用固定采样设置与读取适配，评价不创建训练缓存、保留 FP64 参考；训练坏路径及读取异常携带实际样本身份。保留有放回精确预算、固定无放回评价、不补抽、独立 RNG、list collate 和 worker 连接/缓存隔离。24 项直接相关 CPU 功能用例最终通过，实际 CPU smoke update 与 EC-387 loss/grad_norm 一致。目标 Windows/CUDA 和真实工业供数继续待验。版本递增仅标识计划内施工完成，不代表模型已经从真实工业数据学会或收敛。
 
 R39 将 GC/Observation 共用的静态 KNN 查询恢复为分块原生 FP32 cdist/topk：默认 direct 无近距预扫描、补偿排序或距离恢复；可选 mm/auto 仅保留普通近重合消差保护，以有界候选块直接计算坐标差范数，仍只执行一次原生 topk。保留源/目标 mask、真实索引、最大 K 前缀、跨集合查询、非有限真实距离拒绝及零 padding；GC 相对几何和 Observation 插值由最终索引重算实际 FP32 距离。移除无消费者的两字距离 key 和恢复函数；并列按原生 topk 任取。20 项相关 CPU 功能测试最终通过，真实 smoke AdamW/Weight EMA update 的 loss/grad_norm 与 EC-388 一致。目标 Windows/CUDA、正式容量及工业数据仍待统一验收。
+
+R40 将局部距离 RMS、归一化相对坐标均值及总体协方差恢复为原生 FP32 运算：在原有 anchor chunk 内使用带 mask 的 vector_norm、有效数归一化与六项独立标量矩；保留样本级 Kth 中位数半径、最大 K 前缀、inclusive radius mask、12/15 维次序及同一协方差矩阵的 eigvalsh。空邻域 RMS 为 EPS、统计为零；有效重合点正常保留。移除二进制单位、补偿均值/交叉矩及二次残差修复，保留有实际资源价值的静态描述缓存。21 项直接相关 CPU 功能用例和原 SQLite 双样本真实 AdamW/Weight EMA update 完成，loss/grad_norm 与 EC-389 一致。
+
+## R40 实际施工结果
+
+**生产变化：**
+
+- `rgformer/neighborhood.py:_scale_statistics` 使用原生 FP32 mask、`vector_norm(d / sqrt(n))` 与 EPS 下限计算 RMS（先除有效数平方根，避免直接累加未归一化距离平方）；归一化相对坐标取有效均值，中心化后按有效数计算总体协方差。三个对角矩和 xy/xz/yz 逐项乘积归约，不构造逐边 3×3 外积、不受 feature matmul precision 影响。trace 为三对角矩之和，可选 `eigvalsh` 复用同一六矩组成的对称矩阵。保留 12/15 维、配置 K 密度分母、非空单邻居/零距离、空邻域统计零与局部 RMS=EPS；无效及半径拒绝边在除法和中心化前后正确清零。
+- 删除 `_COVARIANCE_REPAIR_EDGES`、`_covariance_product_words`、`_work_mean_with_cancellation_repair`、`_cross_covariances` 和仅供该路径使用的字运算导入；删除 `frexp/ldexp` 二进制单位、抵消检测、候选重排、双字交叉矩与残差二次中心化。原生普通 FP32 舍入是本轮明确取舍，不再恢复单 ulp 薄轴或近抵消精确残差。没有改变其他模块仍使用的私有辅助。
+- 原有 `Neighborhood.prepare` 已符合 DESIGN §3.2，保留全部有效锚点的 midpoint 中位数×radius_factor、少邻居取最远有效距离、完全空样本半径零、`<=` 筛选、非有限半径拒绝、全样本半径先于 message chunk 的语义，以及静态同集合/跨集合最大 K 前缀与匹配尺度复用。`observation_descriptor` 已是直接 FP32 `[delta/r,d/r,log(r+EPS)]`，保留其有实际内存价值的静态最终缓冲写入、live 直接公式及无效边预清零；未提前重构 R44 的缓存所有权或 R41 的动态权重 MLP。保持网络、state_dict 键/形状、正式配置、CLI、损失、DESIGN/DATA_SPEC 不变。
+
+**实际功能证据：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0。21 项直接相关 CPU 用例通过（3.486 s，0 失败、0 跳过）：全 `TestNeighborhood`、真实 GC 直接公式/描述 checkpoint 重放/全空 padding/CPU BF16、原 SQLite 五样本 loader、精确预算与独立 RNG、真实诊断与普通更新一致性。七项旧均值/协方差精确抵消、二进制单位及单 ulp 薄轴专项按计划退役，替换为独立 FP64 总体协方差参考及普通一阶梯度、混合/空 mask、单邻居、重复点与正常薄轴；保留 512 邻居的真实 stats MLP 参数梯度、不同 matmul precision 及大有限 RMS/半径拒绝用例。未运行完整历史套件和条件 CUDA 分支。
+
+**计划内真实多样本训练：** `python diagnose.py train --config configs/smoke.yaml --device cpu --ema-device cpu --updates 1 --skip-generation --output <独立临时目录>`，退出码 0，`status=completed`，版本 4.1.390。来自原五样本 SQLite `rgformer_construction_fixture_v1`，独立抽样种子 `3147289516606765188`；顺序为 index 3/sample_004（64/64 有效点、1 板）与 index 4/sample_005（3/64 有效点、2 板），2 draw、2 micro-batch、2 backward、5 个 N+1 decode step、1 AdamW 与 1 Weight EMA update（`ema_updated=true`）。`loss=0.4004482925`、`loss_plate=0.2877392992`、`loss_eos=1.1270900369`、`grad_norm=0.2804075181`，与 EC-389 记录一致。原数据顺序/mask、变长 N 和独立 RNG 由相关实际 loader/训练诊断用例共同覆盖。外部 spreadsheet warmup 警告未影响实际成功退出。
+
+**边界：** 只完成原人工数据库的真实训练更新，生成跳过，不能宣称工业数据学习或收敛；不要求精确抵消或单 ulp 级统计位一致。保留 CUDA/Windows BF16、正式容量、工业数据、日志/PLY、部署及 R11 既有待验，未测实际工业峰值显存与吞吐。CUDA、tensorboard、plyfile 当前不可用。训练临时产物及权重不入包。
+
+**下一轮：** R41 / EC-391 / v4.1.391，动态权重 MLP 等价分解；只完成 R40，不提前施工 R41。
 
 ## R39 实际施工结果
 
@@ -531,6 +549,7 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0，CUDA �
 | 版本 / EC | 实际结果 | 尚未证明的内容 |
 |---|---|---|
 | v4.1.384 / EC-384 | 共享严格 JSON、连续区间加精确集合、训练 FP32/评价 FP64 分块；45 项相关 CPU 测试和实际 smoke update 完成 | 真实大型/乱序参考供数、Windows/CUDA、正式容量及真实学习 |
+| v4.1.390 / EC-390 | 原生 FP32 局部 RMS 与总体协方差、全样本半径/静态前缀复用；21 项相关 CPU 用例和 SQLite 双样本 AdamW/EMA update 完成 | 目标 CUDA/BF16、正式容量、工业数据及学习 |
 | v4.1.389 / EC-389 | 原生分块 FP32 KNN/topk、共享 GC/Observation 查询与真实相对距离；20 项 CPU 功能及真实 smoke update 完成 | 目标 CUDA/BF16、正式容量、工业资源与真实学习 |
 | v4.1.388 / EC-388 | 只读 SQLite 首次连接复用与绑定 reader、训练/评价 Dataset 分离、错误身份与独立 DataLoader；24 项相关 CPU 功能及真实 smoke update 完成 | 目标 Windows/CUDA、真实工业供数与 worker RSS/吞吐、正式容量、真实学习 |
 | v4.1.387 / EC-387 | 共用训练缓存、spawn 归属、稀疏边界双流及跨块标量；23 项相关 CPU 功能及真实 smoke update 完成 | 目标 Windows/CUDA、真实工业缓存命中与 worker RSS/吞吐、正式容量、真实学习 |
@@ -577,7 +596,7 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0，CUDA �
 
 ## 环境与真实训练状态
 
-R01–R10、R12–R39 的实际 CPU 施工环境为 Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，不具备目标 CUDA 验证条件。R11 当轮环境缺少 PyTorch，未执行其全部指定距离验证；R12–R39 已在有 PyTorch 的环境执行各自相关测试和实际 CPU smoke，R11 剩余待验按 `DEFERRED_VALIDATION.md` 合并处理。
+R01–R10、R12–R40 的实际 CPU 施工环境为 Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，不具备目标 CUDA 验证条件。R11 当轮环境缺少 PyTorch，未执行其全部指定距离验证；R12–R40 已在有 PyTorch 的环境执行各自相关测试和实际 CPU smoke，R11 剩余待验按 `DEFERRED_VALIDATION.md` 合并处理。
 
 目标环境为 Windows 11 / Python 3.11 / PyTorch 2.10.0 官方 cu128 / RTX 50 系列单卡，尚需在实际设备确认安装、CUDA、BF16 和运行兼容性。
 
@@ -598,8 +617,8 @@ R01–R10、R12–R39 的实际 CPU 施工环境为 Linux / Python 3.13.5 / PyTo
 - 已将活动状态、近期报告和待验事项压缩为当前有效信息。
 - 旧审计清单、重复施工检查报告、旧方案及样例校验脚本退出活动目录；Git 历史仍可追溯。
 - 尚有关联的历史测试源码继续保留至后续迁移轮；R08 与 R09 分别将已退役的池化、消息归约极端精确舍入/高阶 AD 专项替换为普通公式与真实调用方测试。
-- `VERSION` 与 `rgformer.__version__` 已同步更新为 `4.1.389`；本轮真实诊断已报告该版本。
+- `VERSION` 与 `rgformer.__version__` 已同步更新为 `4.1.390`；本轮真实诊断已报告该版本。
 
-## 下一步：R40 / EC-390
+## 下一步：R41 / EC-391
 
-R40 / EC-390 / v4.1.390，局部半径、RMS 与总体统计。按唯一施工计划原生化样本级各尺度半径、mask、RMS 和总体协方差，保留 12/15 维统计、可选 eigvalsh、空邻域与尺度下限；完成计划中的实际多样本训练联调。EC-389 已完成，不提前施工 R40。
+R41 / EC-391 / v4.1.391，动态权重 MLP 等价分解。保留 W1-W2、W2、W3 三段权重视图及源点预投影、BF16 投影与 FP32 和；原生相加一次 bias，按计划移除抵消补偿与自定义 AD，保留空隐藏层路径。EC-390 已完成，不提前施工 R41。

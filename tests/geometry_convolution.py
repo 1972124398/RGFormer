@@ -231,444 +231,84 @@ def direct_cgc(model,x,u):
 
 
 class TestNeighborhood(unittest.TestCase):
-    def test_gc_mean_cancellation_keeps_stored_signed_residual(self):
-        """A FP32 sum must not erase the small signed local *mean*."""
-        gen = torch.Generator().manual_seed(8301)
-        size, k = 512, 8
-        positive = torch.rand(size, 4, generator=gen) * .9 + .1
-        x = torch.cat((positive, -torch.roll(positive, 1, -1)), dim=-1)
-        # Only one stored coordinate changes by one FP32 representable step.
-        # Alternate directions; no source coordinate is invented by the test.
-        x[::2, 5] = torch.nextafter(x[::2, 5], torch.zeros_like(x[::2, 5]))
-        x[1::2, 3] = torch.nextafter(x[1::2, 3], torch.zeros_like(x[1::2, 3]))
-        raw = torch.zeros(size + 4, k + 1, 3)
-        mask = torch.zeros(size + 4, k + 1, dtype=torch.bool)
-        raw[:size, :k, 0] = x
-        raw[:size, :k, 1] = torch.roll(x, 3, -1) * .25
-        raw[:size, :k, 2] = .125
-        mask[:size, :k] = True
-        # Cover all three mean axes, an ordinary unbalanced row, exact
-        # cancellation, single neighbor and entirely empty neighborhoods.
-        raw[::3, :k] = raw[::3, :k, [2, 0, 1]]
-        raw[1::3, :k] = raw[1::3, :k, [1, 2, 0]]
-        raw[-4, :2] = torch.tensor([[.125, .25, .5], [.5, -.125, .375]])
-        mask[-4, :2] = True
-        raw[-3, :k, 0] = torch.tensor([.125, -.125, .25, -.25] * 2)
-        raw[-3, :k, 1] = torch.tensor([.25, .25, -.25, -.25] * 2)
-        raw[-3, :k, 2] = .125
-        mask[-3, :k] = True
-        raw[-2, 0] = torch.tensor([.375, -.25, .125])
-        mask[-2, 0] = True
+    def test_native_population_statistics_and_empty_rows(self):
+        # Independent reference uses only the selected real coordinates.
+        # Include a non-axis-aligned cloud, a singleton, coincident points,
+        # a thin but ordinary cloud, and an entirely empty neighborhood.
+        coords = torch.tensor([
+            [[.3, -.2, .5], [-.7, .4, .1], [.1, .8, -.4], [.4, -.1, .2]],
+            [[.2, .3, -.6], [0., 0., 0.], [0., 0., 0.], [0., 0., 0.]],
+            [[0., 0., 0.], [0., 0., 0.], [0., 0., 0.], [0., 0., 0.]],
+            [[.6, -.5, .125], [.601, 0., .125], [.599, .5, .125], [0., 0., 0.]],
+            [[0., 0., 0.], [0., 0., 0.], [0., 0., 0.], [0., 0., 0.]],
+        ])
+        valid = torch.tensor([[1, 1, 0, 1], [0, 1, 0, 0], [1, 1, 1, 0],
+                              [1, 1, 1, 0], [0, 0, 0, 0]], dtype=torch.bool)
+        # Use a nonzero singleton and invalid, nonfinite padding/edges.
+        coords[1, 1] = torch.tensor([.2, .3, -.6])
         for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
-            for order in (torch.arange(k+1), torch.tensor([8, 3, 6, 0, 4, 1, 7, 2, 5])):
-                for mixed in (False, True) if (device == "cpu" or
-                        torch.cuda.is_bf16_supported()) else (False,):
-                    with self.subTest(device=device, order=order.tolist(), bf16=mixed):
-                        m = mask[:, order].to(device)
-                        raw_device = raw[:, order].to(device)
-                        coords = raw_device.masked_fill(~m[..., None], float("nan"))
-                        clean = coords.masked_fill(~m[..., None], 0)
-                        distance = spatial_norm(clean)
-                        with patch("rgformer.neighborhood._COVARIANCE_REPAIR_EDGES", 48):
-                            with torch.autocast(device, dtype=torch.bfloat16, enabled=mixed):
-                                rms, stat = _scale_statistics(coords, distance, m,
-                                                              k+1, True)
-                        self.assertTrue(stat.isfinite().all())
-                        self.assertEqual(stat[-1].count_nonzero().item(), 0)
-                        self.assertEqual(stat[-3, 2:4].count_nonzero().item(), 0)
-                        # Independent FP64 reference from the stored FP32 input,
-                        # without the production binary-unit or summation path.
-                        counts = m.sum(-1).clamp_min(1).double()
-                        expected = ((clean.double().sum(-2) / counts[:, None]) /
-                                    rms.double()).float()
-                        torch.testing.assert_close(stat[:, 2:5], expected,
-                                                   rtol=4e-6, atol=0.)
-                        # Reproduce the *old* plain FP32 mean using the actual
-                        # current RMS, to ensure this test really exercises a
-                        # defect and not simply already-exact ordinary rows.
-                        exponent = (torch.frexp(rms).exponent - 1).clamp_max(126)
-                        unit = torch.ldexp(torch.ones_like(rms), exponent)
-                        work = clean / unit[:, None]
-                        old = (work.sum(-2) / counts.float()[:, None]) / (rms / unit)
-                        lost = (old[:size] == 0) & (expected[:size] != 0)
-                        self.assertGreater(lost.sum().item(), 70)
-                        # A normal, non-cancelling coordinate keeps the
-                        # previous simple FP32 value exactly.
-                        torch.testing.assert_close(stat[-4, 2:5], old[-4],
-                                                   rtol=0., atol=0.)
-                        near = (expected[:size].abs() > 1e-9) & (expected[:size].abs() < 1e-6)
-                        self.assertGreater(near.sum().item(), 200)
-                        self.assertTrue((stat[:size, 2:5][near] * expected[:size][near] > 0).all())
-
-    def test_gc_mean_cancellation_reaches_real_statistics_mlp_and_vjp(self):
-        """Actual GC, after sorted KNN and self-neighbor, consumes signed mean."""
-        values = [.5981238484382629, .18637560307979584,
-                  .8254117965698242, .2087506204843521,
-                  -.2087506353855133, -.5981238484382629,
-                  -.18637560307979584, -.8254117965698242]
-        base = [[0., 0., 0.]] + [[v, 0., 0.] for v in values]
-        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
-            src = torch.tensor([base + [[float("nan")]*3], [[0.,0.,0.]]*10],
-                               device=device)
-            sm = torch.tensor([[True]*9+[False], [False]*10], device=device)
-            ci = torch.tensor([[0, 1, 0], [0, 0, 0]], device=device)
-            am = torch.tensor([[True, True, False], [False]*3], device=device)
-            dst = src.gather(1, ci[..., None].expand(-1, -1, 3))
-            dst = dst.masked_fill(~am[..., None], float("nan"))
-            cfg = gc_config(radius_factor=4., stats_hidden_dims=[],
-                            use_eigenvalues=False, include_unweighted_mean=False)
-            gc = GeometryConvolution(4, 4, [9], cfg).to(device)
-            amplifier = 2.**23
-            with torch.no_grad():
-                gc.statistics.first.weight.zero_()
-                gc.statistics.first.bias.zero_()
-                gc.statistics.first.weight[0, 2] = amplifier
-                gc.source.weight.zero_()
-                gc.source.bias.zero_()
-                gc.source.weight[0, 0] = 1.
-                gc.out.weight.zero_()
-                gc.out.bias.zero_()
-                gc.out.weight[0, 2*gc.bottleneck_dim] = 1.
-                gc.out.weight[1, 0] = 1.
-            for chunk in (1, 3):
-                for mixed in (False, True) if (device == "cpu" or
-                        torch.cuda.is_bf16_supported()) else (False,):
-                    with self.subTest(device=device, chunk=chunk, bf16=mixed):
-                        geom = Neighborhood(src, sm, dst, am, ci, max_neighbors=9,
-                                            query_chunk=chunk, distance_mode="direct")
-                        scale = gc.prepare(geom, chunk).scales[0]
-                        self.assertEqual(scale.mask[0, 0].sum().item(), 9)
-                        r = scale.rms[0, 0, 0].double()
-                        expected = src[0, :9, 0].double().sum() / (9 * r)
-                        self.assertLess(expected.item(), 0.)
-                        self.assertGreater(expected.abs().item(), 1e-9)
-                        torch.testing.assert_close(scale.stats[0, 0, 2].double(),
-                                                   expected, rtol=2e-6, atol=0.)
-                        self.assertEqual(scale.stats[~am].count_nonzero().item(), 0)
-                        features = torch.linspace(-1., 1., 80, device=device).reshape(2,10,4)
-                        features = features.masked_fill(~sm[..., None], float("nan")).requires_grad_()
-                        gc.zero_grad(set_to_none=True)
-                        with torch.autocast(device, dtype=torch.bfloat16, enabled=mixed):
-                            result = gc(features, geom, message_chunk=chunk)
-                        self.assertTrue(result.isfinite().all())
-                        self.assertEqual(result[~am].count_nonzero().item(), 0)
-                        torch.testing.assert_close(result[0, 0, 0].double(),
-                            expected*amplifier, rtol=.015 if mixed else 2e-6, atol=0.)
-                        (result[0, 0, 0].float() + result[0, 0, 1].float()).backward()
-                        torch.testing.assert_close(
-                            gc.statistics.first.weight.grad[0, 2].double(), expected,
-                            rtol=.015 if mixed else 2e-6, atol=0.)
-                        self.assertEqual(features.grad[0, 0, 0].item(), 1.)
-                        self.assertEqual(features.grad[~sm].count_nonzero().item(), 0)
-                        self.assertTrue(all(p.grad is None or torch.isfinite(p.grad).all()
-                                            for p in gc.parameters()))
-
-    def test_cross_covariance_compensates_cancelling_products_and_residual_mean(self):
-        """Ordinary FP32 point coordinates, near-zero signed population moments."""
-        # The symmetric corpus exposes separately rounded opposing products.
-        # The asymmetric corpus also exposes the rounded centering residual.
-        gen = torch.Generator().manual_seed(8201)
-        size = 512
-        a, b, c = torch.rand(3, size, generator=gen) * .25 + .125
-        d = (a.double() * c.double() / b.double()).float()
-        x = torch.stack((a, -a, b, -b, torch.zeros_like(a)), -1)
-        y = torch.stack((c, -c, -d, d, torch.zeros_like(a)), -1)
-        symmetric = torch.stack((x, y, torch.zeros_like(x)), -1)
-        # This explicit point set gives a true positive xy covariance,
-        # although each opposing FP32 product rounds to the same value.
-        symmetric[0] = torch.tensor([[.15697215497493744, .369472861289978, 0.],
-                                    [-.15697215497493744, -.369472861289978, 0.],
-                                    [.31640511751174927, -.18329966068267822, 0.],
-                                    [-.31640511751174927, .18329966068267822, 0.],
-                                    [0., 0., 0.]])
-        # Exactly symmetric products and a constant axis must stay zero.
-        symmetric[1] = torch.tensor([[.25, .125, .125], [-.25, -.125, .125],
-                                     [.25, -.125, .125], [-.25, .125, .125],
-                                     [0., 0., .125]])
-        gen = torch.Generator().manual_seed(8202)
-        k = 7
-        x = torch.rand(size, k, generator=gen) * .6 - .2
-        y = torch.rand(size, k, generator=gen) * .5 - .15
-        xd = x.double()
-        coef = xd - xd.mean(-1, keepdim=True)
-        j = coef.abs().argmax(-1, keepdim=True)
-        partial = (coef * y.double().scatter(-1, j, 0.)).sum(-1, keepdim=True)
-        y = y.scatter(-1, j, (-partial / coef.gather(-1, j)).float())
-        asymmetric = torch.stack((x, y, torch.rand(size, k, generator=gen) * .2), -1)
-
-        raw = torch.zeros(2 * size + 2, k + 2, 3)
-        mask = torch.zeros(raw.shape[:-1], dtype=torch.bool)
-        raw[:size, :5], mask[:size, :5] = symmetric, True
-        raw[size:2*size, :k], mask[size:2*size, :k] = asymmetric, True
-        raw[-2, 0], mask[-2, 0] = torch.tensor([.2, -.1, .15]), True
-        # Rotate the coordinate names to exercise every off-diagonal entry.
-        raw[2:size:3] = raw[2:size:3, :, [2, 0, 1]]
-        raw[3:size:3] = raw[3:size:3, :, [1, 2, 0]]
-        raw[size+1:2*size:3] = raw[size+1:2*size:3, :, [2, 0, 1]]
-        raw[size+2:2*size:3] = raw[size+2:2*size:3, :, [1, 2, 0]]
-        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
-            raw_device, valid = raw.to(device), mask.to(device)
-            for order in (torch.arange(k + 2), torch.tensor([8, 3, 6, 0, 4, 1, 7, 2, 5])):
-                with self.subTest(device=device, order=order.tolist()):
-                    coords = raw_device[:, order].masked_fill(
-                        ~valid[:, order, None], float("nan"))
-                    m = valid[:, order]
-                    distances = spatial_norm(coords.masked_fill(~m[..., None], 0))
-                    # Force multiple bounded repair blocks without changing the math.
-                    with patch("rgformer.neighborhood._COVARIANCE_REPAIR_EDGES", 512):
-                        with torch.autocast(device_type=device, enabled=False):
-                            rms, stats = _scale_statistics(coords, distances, m, k+2, True)
+            m = valid.to(device)
+            delta = coords.to(device).masked_fill(~m[..., None], float("nan"))
+            distance = spatial_norm(coords.to(device)).masked_fill(~m, float("inf"))
+            for eigenvalues in (False, True):
+                with self.subTest(device=device, eigenvalues=eigenvalues):
+                    with torch.autocast(device_type=device, enabled=False):
+                        rms, stats = _scale_statistics(delta[None], distance[None],
+                                                       m[None], 7, eigenvalues)
+                    self.assertEqual(stats.dtype, torch.float32)
+                    self.assertEqual(stats.shape, (1, 5, 15 if eigenvalues else 12))
                     self.assertTrue(stats.isfinite().all())
-                    self.assertEqual(stats[-1].count_nonzero().item(), 0)
-                    self.assertEqual(stats[-2, 5:12].count_nonzero().item(), 0)
-                    self.assertEqual(stats[1, 8:11].count_nonzero().item(), 0)
-                    # Independent FP64 population moments from the stored input
-                    # coordinates; no preliminary FP32 quotient or centering.
-                    r = raw_device.double()
-                    n = valid.sum(-1).clamp_min(1).double()
-                    summed = r.sum(-2)
-                    gram = (r[..., :, None] * r[..., None, :]).sum(-3)
-                    cov = (n[:, None, None] * gram -
-                           summed[..., :, None] * summed[..., None, :])
-                    cov = cov / n[:, None, None].square() / rms.double()[..., None].square()
-                    expected = torch.stack((cov[:, 0, 0], cov[:, 1, 1], cov[:, 2, 2],
-                                            cov[:, 0, 1], cov[:, 0, 2], cov[:, 1, 2],
-                                            cov.diagonal(dim1=-2, dim2=-1).sum(-1)), -1)
-                    torch.testing.assert_close(stats[:, 5:12], expected.float(),
-                                               rtol=6e-6, atol=3e-7)
-                    torch.testing.assert_close(stats[:, 12:],
-                        torch.linalg.eigvalsh(cov).float(), rtol=6e-6, atol=3e-7)
-                    # Compare signed near-cancellation entries at their own
-                    # scale, not an absolute tolerance that hides a false zero.
-                    ref = expected[:, 3:6]
-                    small = (ref.abs() > 1e-11) & (ref.abs() < 1e-6)
-                    self.assertGreater(small.sum().item(), 950)
-                    actual = stats[:, 8:11].double()
-                    self.assertTrue((actual[small] * ref[small] > 0).all())
-                    torch.testing.assert_close(actual[small], ref[small],
-                                               rtol=5e-4, atol=0.)
-                    self.assertGreater(stats[0, 8].item(), 0.)
+                    for i in range(len(coords)):
+                        real = coords[i][valid[i]].double()
+                        if not len(real):
+                            self.assertEqual(stats[0, i].count_nonzero().item(), 0)
+                            torch.testing.assert_close(rms[0, i], rms.new_tensor([EPS]))
+                            continue
+                        r = real.square().sum(-1).mean().sqrt().clamp_min(EPS)
+                        normalized = real / r
+                        mean = normalized.mean(0)
+                        c = normalized - mean
+                        cov = c.T @ c / len(real)
+                        expected = torch.cat((torch.tensor([len(real)/7], dtype=torch.float64),
+                                              r[None], mean, torch.stack((
+                                                  cov[0,0], cov[1,1], cov[2,2],
+                                                  cov[0,1], cov[0,2], cov[1,2], cov.trace()))))
+                        if eigenvalues:
+                            expected = torch.cat((expected, torch.linalg.eigvalsh(cov)))
+                        torch.testing.assert_close(rms[0, i], r[None].float().to(device))
+                        torch.testing.assert_close(stats[0, i], expected.float().to(device),
+                                                   atol=3e-7, rtol=5e-6)
+                    self.assertEqual(stats[0, 1, 5:12].count_nonzero().item(), 0)
+                    self.assertEqual(stats[0, 2, 2:12].count_nonzero().item(), 0)
+                    self.assertGreater(stats[0, 3, 5].item(), 0.)
 
-    def test_cross_covariance_signal_reaches_real_gc_statistics_branch(self):
-        """The recovered signed moment must reach actual learned output and VJP."""
-        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
-            src = torch.tensor([[[0., 0., 0.],
-                                 [.15697215497493744, .369472861289978, 0.],
-                                 [-.15697215497493744, -.369472861289978, 0.],
-                                 [.31640511751174927, -.18329966068267822, 0.],
-                                 [-.31640511751174927, .18329966068267822, 0.],
-                                 [float("nan"), 0., 0.]],
-                                [[0., 0., 0.]] * 6], device=device)
-            sm = torch.tensor([[1,1,1,1,1,0], [0,0,0,0,0,0]],
-                              dtype=torch.bool, device=device)
-            ci = torch.tensor([[0,1,0], [0,0,0]], device=device)
-            am = torch.tensor([[1,1,0], [0,0,0]], dtype=torch.bool, device=device)
-            dst = src.gather(1, ci[..., None].expand(-1, -1, 3))
-            dst = dst.masked_fill(~am[..., None], float("nan"))
-            cfg = gc_config(radius_factor=4., stats_hidden_dims=[],
-                            include_unweighted_mean=False)
-            gc = GeometryConvolution(4, 4, [5], cfg).to(device)
-            # A legitimate linear statistics branch exposes a small geometry
-            # signal without a larger affine bias drowning it. The second
-            # output also reads a real learned center feature.
-            amp = 2.**20
-            with torch.no_grad():
-                gc.statistics.first.weight.zero_()
-                gc.statistics.first.bias.zero_()
-                gc.statistics.first.weight[0, 8] = amp
-                gc.source.weight.zero_()
-                gc.source.bias.zero_()
-                gc.source.weight[0, 0] = 1.
-                gc.out.weight.zero_()
-                gc.out.bias.zero_()
-                gc.out.weight[0, 2*gc.bottleneck_dim] = 1.
-                gc.out.weight[1, 0] = 1.
-            bf16 = device == "cpu" or torch.cuda.is_bf16_supported()
-            for chunk in (1, 3):
-                for mixed in (False, True) if bf16 else (False,):
-                    with self.subTest(device=device, chunk=chunk, bf16=mixed):
-                        g = Neighborhood(src, sm, dst, am, ci, max_neighbors=5,
-                                         query_chunk=chunk, distance_mode="direct")
-                        scale = gc.prepare(g, chunk).scales[0]
-                        self.assertEqual(scale.mask[0, 0].sum().item(), 5)
-                        r = scale.rms[0, 0, 0].double()
-                        point = src[0, :5].double()
-                        expected = (point[:, 0]*point[:, 1]).sum() / (5*r.square())
-                        self.assertGreater(expected.item(), 0.)
-                        torch.testing.assert_close(scale.stats[0, 0, 8].double(),
-                                                   expected, rtol=2e-5, atol=0.)
-                        self.assertEqual(scale.stats[~am].count_nonzero().item(), 0)
-                        features = torch.linspace(-1., 1., 48, device=device).reshape(2,6,4)
-                        features = features.masked_fill(~sm[..., None], float("nan")).requires_grad_()
-                        gc.zero_grad(set_to_none=True)
-                        with torch.autocast(device_type=device, dtype=torch.bfloat16,
-                                            enabled=mixed):
-                            result = gc(features, g, message_chunk=chunk)
-                        self.assertTrue(result.isfinite().all())
-                        self.assertEqual(result[~am].count_nonzero().item(), 0)
-                        torch.testing.assert_close(result[0, 0, 0].double(), expected*amp,
-                            rtol=.01 if mixed else 2e-5, atol=0.)
-                        (result[0, 0, 0].float() + result[0, 0, 1].float()).backward()
-                        torch.testing.assert_close(gc.statistics.first.weight.grad[0, 8].double(),
-                            expected, rtol=.01 if mixed else 2e-5, atol=0.)
-                        self.assertEqual(features.grad[0, 0, 0].item(), 1.)
-                        self.assertEqual(features.grad[~sm].count_nonzero().item(), 0)
-                        self.assertTrue(all(p.grad is None or p.grad.isfinite().all()
-                                            for p in gc.parameters()))
-
-    def test_binary_unit_covariance_preserves_predivision_thin_variation(self):
-        """Do not discard a stored coordinate difference before covariance."""
-        fixed = [[.10003592073917389, -.03978271037340164, -.014032859355211258],
-                 [.10003591328859329, .24444954097270966, -.017062949016690254],
-                 [.10003591328859329, -.2081313133239746, .17217691242694855],
-                 [.10003591328859329, .03980560600757599, -.23356175422668457],
-                 [.10003591328859329, .01896028406918049, .08285318315029144],
-                 [.10003591328859329, .06289706379175186, -.004206754267215729],
-                 [.10003591328859329, .045417897403240204, .023597275838255882]]
-        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
-            with self.subTest(device=device):
-                gen = torch.Generator().manual_seed(8101)
-                n = 7
-                delta = torch.randn(256, n, 3, generator=gen) * .12
-                base = torch.rand(256, generator=gen) * .25 + .1
-                delta[..., 0] = base[:, None]
-                delta[:, 0, 0] = torch.nextafter(base, torch.full_like(base, float("inf")))
-                delta[0] = torch.tensor(fixed)
-                delta[1, :, 0] = .125  # Exactly constant axis.
-                # Exercise the EPS floor and wide binary working units
-                # within the ordinary FP32 squared-distance range.
-                delta[2] *= 2. ** -30
-                delta[3] = 0.
-                delta[3, :4, 0] = torch.tensor([1., -1., .5, -.5]) * (2. ** 60)
-                delta[3, :4, 1] = torch.tensor([.25, -.25, .125, -.125]) * (2. ** 60)
-                padded = torch.zeros(257, n + 2, 3, device=device)
-                padded[:256, :n] = delta.to(device)
-                mask = torch.zeros(257, n + 2, dtype=torch.bool, device=device)
-                mask[:256, :n] = True
-                padded = padded.masked_fill(~mask[..., None], float("nan"))
-                distance = spatial_norm(padded.masked_fill(~mask[..., None], 0))
-                with torch.autocast(device_type=device, enabled=False):
-                    rms, stat = _scale_statistics(padded, distance, mask, n + 2, True)
-                self.assertTrue(torch.isfinite(stat).all())
-                self.assertEqual(stat[-1].count_nonzero().item(), 0)
-                self.assertEqual(stat[1, 5].item(), 0.)
-                raw = delta.to(device).double()
-                c = (raw - raw.mean(dim=-2, keepdim=True)) / rms[:256].double()[..., None]
-                cov = c.transpose(-1, -2) @ c / n
-                expected = torch.stack((cov[:, 0, 0], cov[:, 1, 1], cov[:, 2, 2],
-                                        cov[:, 0, 1], cov[:, 0, 2], cov[:, 1, 2],
-                                        cov.diagonal(dim1=-2, dim2=-1).sum(-1)), -1).float()
-                # No absolute tolerance may hide a lost thin axis. The EPS-floor
-                # row may have extremely small moments; use representable values.
-                self.assertGreater(stat[0, 5].item(), 0.)
-                torch.testing.assert_close(stat[:256, 5], expected[:, 0], rtol=3e-5, atol=0.)
-                torch.testing.assert_close(stat[:256, 5:12], expected, rtol=6e-6, atol=3e-7)
-                torch.testing.assert_close(stat[:256, 2:5],
-                    (raw.mean(dim=-2) / rms[:256].double()).float(), rtol=6e-6, atol=3e-7)
-                torch.testing.assert_close(stat[:256, 12:],
-                    torch.linalg.eigvalsh(cov).float(), rtol=6e-6, atol=3e-7)
-
-    def test_binary_unit_covariance_real_gc_cross_axis_signal(self):
-        """Self-neighbor plus a one-ULP asymmetry gives nonzero xy covariance."""
-        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
-            with self.subTest(device=device):
-                src = torch.tensor([[[0., 0., 0.],
-                                     [.22584395110607147, .0625, 0.],
-                                     [.22584396600723267, -.0625, 0.],
-                                     [float("nan"), float("nan"), float("nan")]],
-                                    [[0., 0., 0.], [0., 0., 0.],
-                                     [0., 0., 0.], [0., 0., 0.]]], device=device)
-                sm = torch.tensor([[True, True, True, False],
-                                   [False, False, False, False]], device=device)
-                ci = torch.zeros(2, 2, dtype=torch.long, device=device)
-                am = torch.tensor([[True, False], [False, False]], device=device)
-                dst = src[:, :1].expand(-1, 2, -1)
-                cfg = gc_config(radius_factor=2.)
-                gc = GeometryConvolution(4, 4, [3], cfg).to(device)
-                bf16 = device == "cpu" or torch.cuda.is_bf16_supported()
-                for chunk in (1, 2):
-                    g = Neighborhood(src, sm, dst, am, ci, max_neighbors=3,
-                                     query_chunk=chunk, distance_mode="direct")
-                    s = g.prepare([3], radius_factor=2., use_eigenvalues=True,
-                                  message_chunk=chunk).scales[0]
-                    self.assertEqual(s.mask[0, 0].sum().item(), 3)
-                    r = s.rms[0, 0].double()
-                    reference = ((src[0, 1, 0].double() - src[0, 2, 0].double())
-                                 * .0625 / (3 * r.square())).float()
-                    self.assertLess(s.stats[0, 0, 8].item(), 0.)
-                    torch.testing.assert_close(s.stats[0, 0, 8], reference.squeeze(),
-                                               rtol=3e-5, atol=0.)
-                    self.assertEqual(s.stats[~am].count_nonzero().item(), 0)
-                    features = torch.linspace(-1., 1., 32, device=device).reshape(2,4,4)
-                    features = features.masked_fill(~sm[..., None], float("nan")).requires_grad_()
-                    gc.zero_grad(set_to_none=True)
-                    with torch.autocast(device_type=device, dtype=torch.bfloat16,
-                                        enabled=bf16 and chunk == 2):
-                        result = gc(features, g, message_chunk=chunk)
-                    self.assertTrue(result.isfinite().all())
-                    self.assertEqual(result[~am].count_nonzero().item(), 0)
-                    result.float().square().sum().backward()
-                    self.assertTrue(features.grad.isfinite().all())
-                    self.assertEqual(features.grad[~sm].count_nonzero().item(), 0)
-                    self.assertGreater(features.grad[sm].abs().sum().item(), 0.)
-                    self.assertTrue(any(p.grad is not None and p.grad.abs().sum() > 0
-                                        for p in gc.statistics.parameters()))
-                    self.assertTrue(all(p.grad is None or p.grad.isfinite().all()
-                                        for p in gc.parameters()))
-
-    def test_local_covariance_retains_thin_axis_variance(self):
-        """The rounded mean must not become a fictitious coordinate variance."""
-        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
-            for n in (3, 5, 7, 17, 31):
-                with self.subTest(device=device, neighbors=n):
-                    # Real finite relative coordinates in a thin cluster.
-                    # The extra rows exercise partial and entirely empty masks.
-                    delta = torch.full((2, 2, n + 2, 3), float("nan"), device=device)
-                    mask = torch.zeros((2, 2, n + 2), dtype=torch.bool, device=device)
-                    delta[0, 0, :n, 0] = .6
-                    delta[0, 0, :n, 1] = torch.linspace(-.5, .5, n, device=device)
-                    delta[0, 0, :n, 2] = .125
-                    delta[0, 0, 0, 0] = torch.nextafter(
-                        delta[0, 0, 0, 0], delta.new_tensor(float("inf")))
-                    delta[0, 1, :n] = delta[0, 0, :n]
-                    delta[0, 1, :n, 0] = .6
-                    mask[0, :, :n] = True
-                    # The production caller supplies finite zero padding.
-                    delta = delta.masked_fill(~mask[..., None], 0.)
-                    distance = spatial_norm(delta)
-                    for eigenvalues in (False, True):
-                        # Match prepare's explicit FP32 critical section.
-                        with torch.autocast(device_type=device, enabled=False):
-                            rms, stat = _scale_statistics(
-                                delta, distance, mask, n + 2, eigenvalues)
-                        self.assertEqual(stat.shape[-1], 15 if eigenvalues else 12)
-                        self.assertEqual(stat[1].count_nonzero().item(), 0)
-                        self.assertTrue(stat.isfinite().all())
-                        # Independent double reference from stored FP32
-                        # physical coordinates and the actual production RMS.
-                        # Do not round each quotient before taking covariance.
-                        for i in (0, 1):
-                            raw = delta[0, i, :n].double()
-                            shifted = raw - raw[:1]
-                            c = (shifted - shifted.mean(dim=0)) / rms[0, i].double()
-                            cov = c.T @ c / n
-                            ref = torch.stack((cov[0,0], cov[1,1], cov[2,2],
-                                               cov[0,1], cov[0,2], cov[1,2],
-                                               cov.trace())).float()
-                            torch.testing.assert_close(stat[0, i, 5:12], ref,
-                                                       rtol=4e-6, atol=1e-7)
-                            # A normal absolute tolerance would hide the thin-axis bug.
-                            torch.testing.assert_close(stat[0, i, 5], ref[0],
-                                                       rtol=4e-6, atol=0.)
-                            self.assertEqual(stat[0, i, 7].item(), 0.)
-                            if i == 0:
-                                self.assertGreater(stat[0, i, 5].item(), 0.)
-                            else:
-                                self.assertEqual(stat[0, i, 5].item(), 0.)
-                            if eigenvalues:
-                                torch.testing.assert_close(stat[0, i, 12:],
-                                    torch.linalg.eigvalsh(cov).float(),
-                                    rtol=5e-6, atol=2e-7)
+    def test_native_statistics_first_gradients_ignore_invalid_edges(self):
+        # The production observation statistics are static. Check the
+        # direct formula's ordinary gradients as well as zero RMS rows.
+        delta = torch.tensor([[[[.3, .4, -.2], [float("nan"), 0., 0.],
+                                [-.2, .5, .6]], [[0., 0., 0.], [0., 0., 0.],
+                                [float("nan"), 0., 0.]]]], requires_grad=True)
+        mask = torch.tensor([[[True, False, True], [True, True, False]]])
+        distance = spatial_norm(delta.masked_fill(~mask[..., None], 0))
+        rms, stats = _scale_statistics(delta, distance, mask, 3, False)
+        self.assertTrue(stats.isfinite().all())
+        actual, = torch.autograd.grad(stats.square().sum() + rms.sum(), delta)
+        self.assertTrue(actual.isfinite().all())
+        self.assertEqual(actual[~mask].count_nonzero().item(), 0)
+        selected = delta.detach()[0, 0, mask[0, 0]].clone().requires_grad_()
+        r = selected.square().sum(-1).mean().sqrt()
+        q = selected / r
+        mean = q.mean(0)
+        c = q - mean
+        cov = c.T @ c / len(selected)
+        expected = (r.square() + mean.square().sum() + cov[0,0].square()
+                    + cov[1,1].square() + cov[2,2].square()
+                    + cov[0,1].square() + cov[0,2].square() + cov[1,2].square()
+                    + cov.trace().square() + r)
+        grad, = torch.autograd.grad(expected, selected)
+        torch.testing.assert_close(actual[0, 0, mask[0, 0]], grad,
+                                   atol=5e-7, rtol=5e-6)
+        self.assertEqual(actual[0, 1].count_nonzero().item(), 0)
 
     def test_local_covariance_independent_of_feature_matmul_precision(self):
         """Actual Neighborhood/GC: six FP32 moments, shared eigen input and padding."""
