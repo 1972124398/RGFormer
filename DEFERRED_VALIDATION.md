@@ -42,6 +42,12 @@ Native FP32 weighted message products and reductions completed ordinary CPU valu
 
 Native FP32 affine and complementary fusion, feature-dtype grouped residual gates, independent learned group parameters, both feature input gradients, mixed/empty masks, checkpoint and disabled paths passed the focused CPU tests. One real CPU AdamW/Weight EMA update completed with baseline-matching loss and gradient norm. Public gate affine/fusion exceptional cancellation and tail/higher-AD recovery are retired, not pending validation. Geometry EMA's private composite backward remains scheduled for R47–R48. During the existing target Windows/CUDA BF16 and production-capacity runs, confirm ordinary group-gate and FP32 fusion dtype transitions, two-branch gradients and real padding behavior; no new extreme-gradient validation is requested. The full historical suite and a fresh strict-load comparison were not run. CUDA is unavailable; `plyfile` and `tensorboard` are absent, so existing target deployment/logging tasks remain open. Real learning, autonomous EOS and formal capacity remain unverified.
 
+## R24 / EC-374 · 正式 N+1 损失闭环与旧辅助清理
+
+实际小容量 FP32/BF16 checkpoint 下，终端 EOS 到两步原始 ADD 几何的有限非零梯度、终端 raw 排除、唯一 live loss、所有 EOS logits 梯度、脱图日志及五个预测头的真实 AdamW 参数更新均通过；相关 geometry/supervision 套件 71 通过、1 CUDA 跳过。实际 EC-374 CPU AdamW/Weight EMA update 完成，loss/grad_norm 与 EC-373 记录一致。旧 half-units、独立范数 VJP/JVP、EOS Jacobian 及其无消费者舍入包装按计划退役，不属于待验。R17–R24 损失阶段代码闭环完成。
+
+目标 Windows/CUDA BF16、正式容量与真实工业数据训练中统一确认实际变长 N 的一次编码、完整自身历史、终端几何排除、合并预测检查、匹配/live 重算、脱图日志和普通一阶梯度；`plyfile` / `tensorboard` 缺失，生成跳过，完整历史套件未运行。真实学习、自主 EOS、正式容量、部署/日志及 R11 既有待验继续开放。不增加独立极端数值或工程审计任务。
+
 ## R23 / EC-373 · 平衡 EOS 与唯一总损失
 
 原生 FP32 signed-logit Softplus 的 ADD/EOS 两组等权、N=1/2/7/33、非默认 stage 权重、普通大 logits 及其原生梯度、脱图 EOS 日志、真实 N+1 FP32/BF16 checkpoint 及五头梯度均有本轮 CPU 证据。相关监督套件最终 48 通过、1 CUDA 跳过、0 失败；实际 EC-373 CPU AdamW/Weight EMA update 完成，loss/grad_norm 与 EC-372 记录一致。R21/R22 记录的旧 EOS 极端尾部、subnormal stage VJP 和精确方向恢复，以及旧 FP32 上限 mean 恢复断言按 R23 计划退役，不属于运行待验；原生非有限总损失拒绝继续保留。R24 为后续代码施工任务。

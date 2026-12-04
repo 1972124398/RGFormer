@@ -1,5 +1,3 @@
-import math
-from decimal import Decimal, localcontext
 import unittest
 from unittest.mock import patch
 
@@ -10,7 +8,7 @@ from rgformer.geometry import (
     parameterize_plate, midplane_corners, solid_corners, stack_plates, take_plates,
     local_to_world, world_to_local, history_geometry, geometry_is_finite,
     require_finite_predictions, spatial_norm, _spatial_squared_norm,
-    spatial_norm_half_units, spatial_dot3,
+    spatial_dot3,
 )
 
 
@@ -21,54 +19,6 @@ class TestPlateGeometry(unittest.TestCase):
         eye=torch.eye(3).expand_as(r)
         torch.testing.assert_close(r.transpose(-1,-2)@r,eye,rtol=1e-5,atol=1e-5)
         torch.testing.assert_close(torch.linalg.det(r),torch.ones(r.shape[:-2]),rtol=1e-5,atol=1e-5)
-
-    def test_loss_half_unit_norm_stable_forward_ad(self):
-        # Transitional loss-only path (R17–R24), not the ordinary norm.
-        maximum = torch.finfo(torch.float32).max
-        u = 2.0 ** -149
-        x = torch.tensor([
-            [1., 1., 1.], [1., 1., 1.],
-            [maximum, maximum, maximum], [maximum, u, -u],
-            [1., 0., 0.], [0., 0., 0.], [u, 0., 0.],
-            [1.e-30, -2.e-30, 3.e-30], [1.e30, 1.e-30, 0.],
-        ])
-        dx = torch.tensor([
-            [2.**100, 1., -2.**100], [-2.**100, -1., 2.**100],
-            [maximum, maximum, maximum], [0., maximum, 0.],
-            [u, 1., 2.], [2., -3., 4.], [-u, 1., 0.],
-            [.25, -.75, 1.5], [0., 1.e30, 0.],
-        ])
-        x, dx = x.T.contiguous().T, dx.T.contiguous().T
-        expected_primal, expected_units = spatial_norm_half_units(x)
-        for grad in (True, False):
-            with torch.set_grad_enabled(grad), torch.autograd.forward_ad.dual_level():
-                v = x.detach().requires_grad_(grad)
-                dual = torch.autograd.forward_ad.make_dual(v, dx)
-                result, units = spatial_norm_half_units(dual)
-                primal, tangent = torch.autograd.forward_ad.unpack_dual(result)
-                self.assertIsNone(torch.autograd.forward_ad.unpack_dual(units).tangent)
-                self.assertTrue(torch.equal(units, expected_units))
-                torch.testing.assert_close(primal, expected_primal, rtol=0, atol=0)
-                reference = []
-                with localcontext() as ctx:
-                    ctx.prec = 240
-                    for a, b, half in zip(x.tolist(), dx.tolist(), units.tolist()):
-                        a = [Decimal.from_float(i) for i in a]
-                        b = [Decimal.from_float(i) for i in b]
-                        q = sum(i*i for i in a)
-                        c = sum(i*j for i, j in zip(a, b))
-                        reference.append(float(c / q.sqrt() / (2 if half else 1))
-                                         if q else 0.)
-                torch.testing.assert_close(tangent, torch.tensor(reference),
-                                           rtol=2e-6, atol=0.)
-                self.assertTrue(units[2])
-                self.assertEqual(tangent[0].item(), torch.tensor(1/math.sqrt(3)).item())
-                self.assertEqual(tangent[1].item(), -tangent[0].item())
-                self.assertEqual(tangent[3].item(), u / (2 if units[3] else 1))
-                self.assertEqual(tangent[4].item(), u)
-                self.assertEqual(tangent[6].item(), -u)
-                self.assertEqual(tangent[5].item(), 0.)
-                self.assertTrue(torch.isfinite(tangent[2]))
 
     def test_spatial_dot_native_forward_ad_and_gradient(self):
         a = torch.tensor([[.3, .8, -.2], [.5, -.1, .7]], requires_grad=True)

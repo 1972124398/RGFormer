@@ -12,12 +12,9 @@ import torch
 from torch.nn import functional as F
 
 from ._precision import fp32
-from .components import (_repair_selected_product_sum,
-                         _stored_fp32_nonzero, _SelectedGradientValues)
+from .components import _repair_selected_product_sum, _stored_fp32_nonzero
 from ._fp32_words import (_two_sum, _mantissa_product_parts, add_words, sum_words,
-                          _exact_six_product_sum, _accumulate_fp32_products,
-                          _carry_product_digits, _radix_magnitude,
-                          _unsigned_radix_product, _round_signed_std_ratio)
+                         _exact_six_product_sum)
 from .numeric_contract import require_fp32_scalar
 
 EPS = 1e-6
@@ -38,204 +35,6 @@ def _spatial_squared_norm(delta: torch.Tensor) -> torch.Tensor:
     """Squared Euclidean distance in FP32, without a sqrt or custom AD."""
     with fp32(delta):
         return delta.float().square().sum(dim=-1)
-
-
-# Transitional range/half-unit helpers used by losses.py only. The ordinary
-# distance paths above never enter these helpers; R24 removes them with the
-# remaining legacy radial-loss consumers.
-def _scaled_norm_parts(x: torch.Tensor):
-    """FP32 numerical units and scaled Euclidean length, trailing dim kept."""
-    # The scale is a choice of units, not a geometric parameter. Its
-    # derivative cancels in the exact homogeneous norm.
-    scale = x.detach().abs().amax(dim=-1, keepdim=True).clamp_min(
-        torch.finfo(torch.float32).tiny)
-    scaled = x / scale
-    length = torch.linalg.vector_norm(scaled, dim=-1, keepdim=True)
-    return scale, scaled, length
-
-
-def _norm_direction(scaled: torch.Tensor, length: torch.Tensor) -> torch.Tensor:
-    # A real zero vector uses the same zero subgradient as vector_norm.
-    # Do not turn non-finite lengths into zero or hide invalid coordinates.
-    zero = length == 0
-    return (scaled / length.masked_fill(zero, 1)).masked_fill(zero, 0)
-
-
-def _norm_vjp(x: torch.Tensor, scale: torch.Tensor, scaled: torch.Tensor,
-              length: torch.Tensor, upstream: torch.Tensor) -> torch.Tensor:
-    """Compute g*x/||x|| without prematurely rounding a tiny direction.
-
-    The normal direction is bounded and is the inexpensive numerical
-    expression for ordinary components. A nonzero component of a very
-    anisotropic vector can, however, have a subnormal (even rounded-to-zero)
-    direction. Its product with g can still be representable. On those
-    lanes combine the original component, g and the forward units in
-    mantissa/exponent form before rounding the final FP32 gradient.
-    """
-    direction = _norm_direction(scaled, length)
-    normal = upstream * direction
-    # Preserve the existing zero-vector convention and the propagation
-    # of genuinely non-finite operands. Only finite nonzero components
-    # with a subnormal direction need the alternate expression.
-    finite_row = ((length > 0) & torch.isfinite(length)
-                  & torch.isfinite(scale) & torch.isfinite(upstream))
-    recover = (finite_row & (x != 0)
-               & (direction.abs() < torch.finfo(torch.float32).tiny))
-    active = recover.any(dim=-1, keepdim=True)
-
-    # Decompose the shared per-vector units and upstream once, not once
-    # per component. Inactive rows use finite neutral values, including
-    # when another row in the same batch has non-finite geometry.
-    xm, xe = torch.frexp(x.masked_fill(~recover, 0.0))
-    gm, ge = torch.frexp(upstream.masked_fill(~active, 0.0))
-    sm, se = torch.frexp(scale.masked_fill(~active, 1.0))
-    safe_length = length.masked_fill(~active, 1.0)
-    mantissa = (xm * gm) / (sm * safe_length)
-    exponent = (xe + ge - se).masked_fill(~recover, 0)
-    # For a tiny direction and finite g the final magnitude is bounded
-    # by a few units. Split the exponent so ldexp does not first round
-    # a subnormal power of two; only the final product may be subnormal.
-    tail = exponent.clamp(-126, 0)
-    recovered = torch.ldexp(torch.ldexp(mantissa, exponent - tail), tail)
-    return torch.where(recover, recovered, normal)
-
-
-def _half_units_norm_jvp(x, dx, half_units):
-    """Apply the Euclidean derivative in the selected forward units.
-
-    Keep the ordinary analytic graph. For finite, risky rows, accumulate
-    C=sum(x_i*dx_i) and Q=sum(x_i*x_i) from the original FP32 words.
-    The derivative in minsub units is C/sqrt(Q), or C/(2*sqrt(Q))
-    for the packed half-unit result. Compare squared integer midpoints
-    directly, avoiding an overflowing dot, rounded direction components,
-    premature halving, or an independently rounded numerator/norm.
-    """
-    scale, scaled, length = _scaled_norm_parts(x)
-    # The VJP kernel accepts one upstream per component here, preserving
-    # representable products of even very small unit-vector components.
-    terms = _norm_vjp(x, scale, scaled, length, dx)
-    terms = torch.where(half_units, terms * 0.5, terms)
-    ordinary = terms.sum(-1, keepdim=True)
-    with torch.no_grad():
-        info = torch.finfo(torch.float32)
-        mass = terms.detach().abs().sum(-1, keepdim=True)
-        magnitude = ordinary.detach().abs()
-        stored_x = _stored_fp32_nonzero(x)
-        active = stored_x & _stored_fp32_nonzero(dx)
-        finite = (torch.isfinite(x).all(-1, keepdim=True)
-                  & torch.isfinite(dx).all(-1, keepdim=True))
-        tiny_term = (active & (terms.detach().abs() <= info.tiny)).any(-1, keepdim=True)
-        candidates = (finite & stored_x.any(-1, keepdim=True)
-                      & (tiny_term | ~torch.isfinite(mass)
-                         | ~torch.isfinite(magnitude)
-                         | ((mass > 0) & (magnitude <= mass / 3))
-                         | (magnitude >= 2.0 ** 127)
-                         | ((length == 0) & active.any(-1, keepdim=True))))
-        ids = candidates.reshape(-1).nonzero(as_tuple=True)[0]
-        if not ids.numel():
-            return ordinary
-
-        # 21 limbs in units of 2**-298 allow the full finite FP32
-        # product range and an int64-sized vector length. Split both rows
-        # and terms; do not flatten a noncontiguous expanded input bank.
-        width = x.shape[-1]
-        budget = 65536
-        values = []
-        for block in ids.split(max(1, min(4096, budget // width))):
-            ix = (torch.unravel_index(block, x.shape[:-1])
-                  if x.ndim > 1 else None)
-            q = torch.zeros((block.numel(), 21), dtype=torch.int64, device=x.device)
-            c = torch.zeros_like(q)
-            for start in range(0, width, max(1, budget // block.numel())):
-                stop = start + max(1, budget // block.numel())
-                av = (x[ix + (slice(start, stop),)] if ix is not None
-                      else x[None, start:stop])
-                dv = (dx[ix + (slice(start, stop),)] if ix is not None
-                      else dx[None, start:stop])
-                _accumulate_fp32_products(q, av, av)
-                _accumulate_fp32_products(c, av, dv)
-                _carry_product_digits(q)
-                _carry_product_digits(c)
-            qm, _ = _radix_magnitude(q)
-            cm, negative = _radix_magnitude(c)
-            # The midpoint helper rounds sqrt(N/D)/2 in minsub units.
-            # Double C only for the full-unit output, *before* squaring.
-            packed = half_units.reshape(-1).index_select(0, block)
-            twice = torch.where(packed[:, None], cm, cm * 2)
-            _carry_product_digits(twice)
-            numerator = _unsigned_radix_product(twice, twice)
-            seed = ordinary.detach().reshape(-1).index_select(0, block)
-            # All candidate rows contain at least one nonzero finite x,
-            # hence Q>0 in the exact integer representation.
-            values.append(_round_signed_std_ratio(numerator, qm, negative, seed))
-    return _SelectedGradientValues.apply(ordinary, ids, torch.cat(values))
-
-
-def _needs_spatial_ad(x):
-    return ((torch.is_grad_enabled() and x.requires_grad)
-            or torch.autograd.forward_ad.unpack_dual(x).tangent is not None)
-
-
-def _norm_with_half_units(scale, length):
-    """Keep an overflowing finite norm in half units, not as a saturated value."""
-    ordinary = length * scale
-    # With finite x and three components, length <= sqrt(3) (up to
-    # rounding), so half the norm fits even if the actual norm does not.
-    # Nonfinite input must not be disguised as an extended finite distance.
-    half_units = (torch.isposinf(ordinary) & torch.isfinite(scale)
-                  & torch.isfinite(length))
-    value = torch.where(half_units, length * (scale * 0.5), ordinary)
-    return value, half_units
-
-
-class _SpatialNormHalfUnits(torch.autograd.Function):
-    """Per-vector numerical units for a downstream range-safe reduction."""
-
-    @staticmethod
-    def forward(ctx, x):
-        scale, scaled, length = _scaled_norm_parts(x)
-        value, half_units = _norm_with_half_units(scale, length)
-        ctx.save_for_backward(x, scale, scaled, length, half_units)
-        ctx.save_for_forward(x, half_units)
-        ctx.mark_non_differentiable(half_units)
-        return value, half_units
-
-    @staticmethod
-    def backward(ctx, grad_output, _grad_units):
-        x, scale, scaled, length, half_units = ctx.saved_tensors
-        with fp32(x):
-            if torch.is_grad_enabled():
-                scale, scaled, length = _scaled_norm_parts(x)
-            # Use the original components, including tiny directions that
-            # could disappear if the actual input vector were halved.
-            upstream = torch.where(half_units, grad_output * 0.5, grad_output)
-            return _norm_vjp(x, scale, scaled, length, upstream)
-
-    @staticmethod
-    def jvp(ctx, dx):
-        x, half_units = ctx.saved_tensors
-        with fp32(x):
-            return _half_units_norm_jvp(x, dx, half_units), None
-
-
-def spatial_norm_half_units(delta: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """FP32 3D norm, with a bool identifying exceptional half-unit results.
-
-    Only a finite vector whose original norm overflows uses half units.
-    The caller must restore the units in its reduction; these packed
-    values are not standalone physical distances. This is an interim
-    loss-only representation, not the ordinary spatial_norm path.
-    """
-    if delta.shape[-1] != 3:
-        raise ValueError("half-unit spatial norm requires three components")
-    with fp32(delta):
-        x = delta.float()
-        if _needs_spatial_ad(x):
-            value, half_units = _SpatialNormHalfUnits.apply(x)
-        else:
-            scale, _, length = _scaled_norm_parts(x)
-            value, half_units = _norm_with_half_units(scale, length)
-        return value.squeeze(-1), half_units.squeeze(-1)
 
 
 MIDPLANE_CORNER_SIGNS = ((-1, -1), (1, -1), (1, 1), (-1, 1))
@@ -1013,8 +812,9 @@ def require_finite_predictions(raw: Sequence[torch.Tensor], plates: Sequence[Pla
     """All N ADD geometries and N+1 logits, one synchronized host decision.
 
     Validate metadata before packing, so cat cannot hide invalid dtypes or
-    shapes. The original live tensors are untouched. No terminal geometry
-    is supplied; zero ADDs and a single EOS logit are also valid here.
+    shapes. Only detached values enter the bounded scratch buffers; the
+    original live tensors remain available for matching and supervision.
+    No terminal geometry is supplied; zero ADDs and one EOS are also valid.
     """
     n = len(plates)
     if len(raw) != n or len(eos_logits) != n + 1:
@@ -1028,10 +828,10 @@ def require_finite_predictions(raw: Sequence[torch.Tensor], plates: Sequence[Pla
         for t in range(start, min(start + _PREDICTION_CHECK_STEPS, n + 1)):
             logit = eos_logits[t]
             validate_eos_logit(logit, device)
-            values.append(logit.reshape(-1))
+            values.append(logit.detach().reshape(-1))
             if t < n:
                 fields = prediction_geometry_fields(raw[t], plates[t], count=1, device=device)
-                values.extend(x.reshape(-1) for x in fields)
+                values.extend(x.detach().reshape(-1) for x in fields)
         checks.append(torch.isfinite(torch.cat(values)).all())
     if not bool(torch.stack(checks).all().item()):
         raise FloatingPointError("non-finite ADD geometry or EOS logit")

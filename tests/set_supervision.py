@@ -1895,6 +1895,77 @@ class TestRealSampleSupervision(unittest.TestCase):
                 self.assertTrue(any(p is not None and p.abs().sum() > 0
                                     for p in results[1][1].values()))
 
+    def test_real_self_history_loss_and_optimizer_update(self):
+        """Later EOS supervises earlier live geometry; terminal raw stays unused."""
+        cfg = load_training_config(ROOT / "configs/smoke.yaml")
+        seed = derive_seed(cfg["train"]["seed"], "space_sampling")
+        with SnapshotIndex(cfg["data"]["database"]) as index:
+            h0 = index.metadata.thickness_scale(cfg["geometry"]["size_floor_normalized"])
+            sample = PlateDataset(index, cfg["data"]["num_points"],
+                cfg["data"]["sampling"]["grid_resolution"], seed)[1]
+        target = Plate.from_mapping(sample["target_plates"])
+        self.assertEqual(target.center.shape[0], 2)
+        points, mask = sample["points"][None], sample["point_mask"][None]
+        for amp in ("fp32", "bf16"):
+            with self.subTest(amp=amp):
+                torch.manual_seed(37401)
+                model = RGFormer(cfg["model"], cfg["geometry"]).train()
+                model.initialize_for_training(h0)
+                model.set_runtime(sampling_seed=seed,
+                    grid_resolution=cfg["data"]["sampling"]["grid_resolution"],
+                    compute=cfg["compute"],
+                    checkpoint=dict.fromkeys(("encoder", "structure", "decoder"), True))
+                heads = model.prediction_heads
+                # Use ordinary nonzero EOS weights to expose the history path.
+                with torch.no_grad():
+                    heads.eos.last.weight.normal_(std=.01)
+                optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+                seen = []
+                handle = heads.register_forward_hook(
+                    lambda _module, _args, output: seen.append(output))
+                try:
+                    result = sample_training_loss(
+                        model, points, mask, target, amp=amp, h0=h0,
+                        effective_loss=LOSS)
+                finally:
+                    handle.remove()
+                self.assertEqual(len(seen), 3)
+                self.assertTrue(result.loss.requires_grad)
+                self.assertTrue(torch.isfinite(result.loss))
+                self.assertEqual(result.loss.dtype, torch.float32)
+                # Only terminal EOS, without any direct ADD Plate term:
+                # a nonzero derivative proves that self-history is live.
+                terminal = F.softplus(-seen[-1].eos_logits).sum()
+                history_grads = torch.autograd.grad(
+                    terminal, (seen[0].geometry_raw, seen[1].geometry_raw),
+                    retain_graph=True)
+                for grad in history_grads:
+                    self.assertTrue(torch.isfinite(grad).all())
+                    self.assertTrue(grad.ne(0).any())
+                for output in seen:
+                    output.geometry_raw.retain_grad()
+                    output.eos_logits.retain_grad()
+                weights = [head.last.weight for head in
+                           (heads.center, heads.rotation, heads.extent,
+                            heads.thickness, heads.eos)]
+                before = [weight.detach().clone() for weight in weights]
+                result.loss.backward()
+                self.assertIsNone(seen[-1].geometry_raw.grad)
+                for output in seen[:-1]:
+                    self.assertTrue(torch.isfinite(output.geometry_raw.grad).all())
+                    self.assertTrue(output.geometry_raw.grad.ne(0).any())
+                for output in seen:
+                    self.assertTrue(torch.isfinite(output.eos_logits.grad).all())
+                    self.assertTrue(output.eos_logits.grad.ne(0).any())
+                for value in result.metrics.values():
+                    self.assertFalse(value.requires_grad)
+                    self.assertIsNone(value.grad_fn)
+                    self.assertTrue(torch.isfinite(value))
+                optimizer.step()
+                for weight, old in zip(weights, before):
+                    self.assertTrue(torch.isfinite(weight).all())
+                    self.assertFalse(torch.equal(weight, old))
+
     def test_cpu_fp32(self):
         self._sample("cpu","fp32",False)
 

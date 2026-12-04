@@ -19,58 +19,6 @@ from ._fp32_words import (_mantissa_product_parts, sum_words,
                           _radix_magnitude, _unsigned_radix_product, _fp32_word_integer)
 
 
-def _softplus_jacobian_action(x, grad_output):
-    """Legacy EOS direction helper, retained until loss migration."""
-    with fp32(x):
-        # Match the default Softplus linear branch (x > 20).
-        # Form the bounded slope before multiplying by g: exp(x)*g
-        # can overflow in SoftplusBackward even if g*sigmoid(x) fits.
-        slope = torch.where(x > 20.0, 1.0, torch.sigmoid(x))
-        normal = grad_output * slope
-
-        # On the positive, still nonlinear branch, sigma(x) =
-        # 1 - exp(-x)/(1+exp(-x)). Native sigmoid first rounds its
-        # denominator 1+exp(-x); that can round the slope to one
-        # prematurely and erase its live curvature. Apply the small
-        # complement to the incoming gradient *before* subtraction.
-        # Restrict this evaluation to the well-conditioned upper
-        # branch (complement <= exp(-8)), so there is no large
-        # cancellation of the incoming gradient. Keep the exact
-        # native Softplus threshold: x==20 is nonlinear, x>20 linear.
-        # Nonfinite upstream values retain the original propagation;
-        # neutralize inactive operands before the extra arithmetic.
-        upper = ((x >= 8.0) & (x <= 20.0)
-                 & torch.isfinite(grad_output))
-        upper_x = torch.where(upper, x, 8.0)
-        upper_g = torch.where(upper, grad_output, 0.0)
-        t = torch.exp(-upper_x)
-        complement = t / (1.0 + t)
-        corrected = torch.addcmul(upper_g, upper_g, complement,
-                                 value=-1.0)
-        # A subtraction of equal signed zeros may produce +0. Use
-        # the equivalent product at zero to preserve its sign and
-        # the live derivative with respect to the upstream gradient.
-        corrected = torch.where(upper_g == 0.0,
-                                upper_g * (1.0 - complement),
-                                corrected)
-        normal = torch.where(upper, corrected, normal)
-
-        # In the very negative tail, sigmoid(x) == exp(x) to far
-        # better than FP32 precision, but exp(x) can itself round
-        # to zero before a large finite upstream gradient is applied.
-        # Quarter the exponent (exact binary scaling) and multiply
-        # the upstream first. Each factor is <= 1, so no intermediate
-        # overflows; if the final product is representable, the
-        # earlier products have larger magnitude. For x so negative
-        # that even exp(x/4) underflows, any finite FP32 g*exp(x)
-        # is already unrepresentable. Neutral inactive lanes keep
-        # large positive x out of the exponential.
-        tail = x < -80.0
-        factor = torch.exp(torch.where(tail, x, 0.0) * 0.25)
-        recovered = (((grad_output * factor) * factor) * factor) * factor
-        return torch.where(tail, recovered, normal)
-
-
 def fp32_softplus(x: torch.Tensor) -> torch.Tensor:
     """Default Softplus (beta=1, threshold=20) in FP32 for sizes and EOS."""
     with fp32(x):

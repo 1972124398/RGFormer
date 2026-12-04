@@ -2,15 +2,15 @@
 
 ## 当前基线
 
-- 工程版本：`4.1.373`
-- 当前生产基线：`EC-373`（历史功能基线 EC-350）
+- 工程版本：`4.1.374`
+- 当前生产基线：`EC-374`（历史功能基线 EC-350）
 - 历史功能基线 Git commit：`05d1fa1b726ef958742b2fe87722c4c689797bdc`
-- 本轮输入包 Git HEAD：`4fc8f2b190614edd9e569c3b1867bb2db6722e6c` (EC-372).
-- 最近完成：`R23 / EC-373 / v4.1.373`
-- 下一轮：`R24 / EC-374 / v4.1.374`
+- 本轮输入包 Git HEAD：`e90c8da1c983798c430e2b1cc7b6135faddd5d53` (EC-373).
+- 最近完成：`R24 / EC-374 / v4.1.374`
+- 下一轮：`R25 / EC-375 / v4.1.375`
 - 唯一执行计划：`RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md`
 
-R01–R23 / EC-351–373 are complete at the planned code/task scope. R23 restores native FP32 signed-logit Softplus for equally weighted ADD and terminal EOS groups, with only the two stage-weighted Plate/EOS terms in the live sample loss. The legacy EOS tail, stage VJP, forward-value recovery and explicit direction backend are retired. The focused supervision suite finished with 48 passes and one CUDA skip; one actual EC-373 CPU AdamW/Weight EMA smoke update completed. R24 remains for the planned N+1 loss-path cleanup. See PROJECT_STATUS.md, CONSTRUCTION_REPORT.md and DEFERRED_VALIDATION.md.
+R01–R24 / EC-351–374 are complete at the planned code/task scope. R24 closes the native FP32 N+1 supervision path: one encoding, self-predicted live ADD history, terminal geometry exclusion, detached bounded prediction checks, global Hungarian/live matched recompute, two-term stage-weighted objective and detached metrics. Unused loss half-unit, legacy Softplus Jacobian and associated rounding helpers are retired, while shared arithmetic with active production consumers is retained. Real FP32/BF16 checkpoint history gradients and five-head AdamW updates passed; the related suites finished with 71 passes and one CUDA skip. One actual EC-374 CPU AdamW/Weight EMA smoke update completed. Next is R25 / EC-375. See PROJECT_STATUS.md, CONSTRUCTION_REPORT.md and DEFERRED_VALIDATION.md.
 
 ## 必读顺序
 
@@ -73,7 +73,7 @@ R01 / EC-351 is the planned baseline task and is now complete; the command below
 python diagnose.py train --config "configs/smoke.yaml" --device cpu --ema-device cpu --updates 1 --skip-generation --output "runs/diag_r01"
 ```
 
-The actual sample identities, configuration, update, loss, grad_norm and environment are recorded below. Generation was intentionally skipped; proceed with R24–R80 according to the plan.
+The actual sample identities, configuration, update, loss, grad_norm and environment are recorded below. Generation was intentionally skipped; proceed with R25–R80 according to the plan.
 
 ### Actual R01 result
 

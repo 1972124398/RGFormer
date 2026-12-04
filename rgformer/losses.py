@@ -432,8 +432,9 @@ def sample_training_loss(model, points: torch.Tensor, point_mask: torch.Tensor,
                                      positive=True)
 
     pred_plates, pred_raw, eos_logits = [], [], []
-    # A fresh autocast scope for exactly one encode and all N+1 steps.
-    # The same implementation also runs small CPU diagnostics.
+    # Exactly one encode and N+1 self-predicted decode steps. Keep the
+    # original ADD plates live both for history and for the final set loss;
+    # neither targets nor any predicted EOS decision controls the rollout.
     with sample_autocast(points, amp):
         with phase("train.encode"):
             memory = model.encode(points, point_mask)
@@ -448,24 +449,25 @@ def sample_training_loss(model, points: torch.Tensor, point_mask: torch.Tensor,
                     prev = out.plate
                     pred_plates.append(prev)
                     pred_raw.append(out.geometry_raw)
-    # Do not inspect terminal geometry: even a non-finite unused terminal
-    # candidate is not an ADD. Every EOS logit is checked, including t=N.
+    # Release the outer cache and unused terminal geometry before the
+    # combined guard and matching. The live ADDs and EOS logits retain
+    # everything autograd needs, including the self-history graph.
+    del memory, state, out, prev
+    # Only ADD geometry and all N+1 EOS logits are supervised/checked.
     with phase("train.finite_sync", device_time=False):
         require_finite_predictions(pred_raw, pred_plates, eos_logits, device=points.device)
-    # Drop the outer references to the final cache and unused terminal head.
-    # The autograd graph still owns everything needed by the actual losses.
-    del memory, state, out, prev, pred_raw
+    del pred_raw
 
     with fp32(points):
         pred = stack_plates(pred_plates)
-        del pred_plates
+        logits = _eos_vector(eos_logits)
+        del pred_plates, eos_logits
         with phase("train.match"):
             match = _match_plate_set(
                 pred, target_plates, beta, h0, thickness_weight,
                 pair_chunk=pair_chunk)
         with phase("train.loss_reduce"):
             terms = match.terms
-            logits = _eos_vector(eos_logits)
             loss, plate_loss, eos_loss = _reduce_sample_objective(
                 terms, logits, lambda_plate, lambda_eos)
             if not bool(torch.isfinite(loss).item()):
@@ -478,8 +480,8 @@ def sample_training_loss(model, points: torch.Tensor, point_mask: torch.Tensor,
             with torch.no_grad():
                 metrics = {
                     "loss": loss.detach(),
-                    "loss_plate": plate_loss.detach(),
-                    "loss_eos": eos_loss.detach(),
+                    "loss_plate": plate_loss,
+                    "loss_eos": eos_loss,
                     "corner_loss": _mean_nonnegative(terms.corner.detach(), 0),
                     "weighted_thickness_loss": _mean_nonnegative(terms.weighted_thickness.detach(), 0),
                     "thickness_mae_normalized": _mean_nonnegative(terms.thickness_mae_normalized.detach(), 0),

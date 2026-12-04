@@ -1,12 +1,14 @@
 # RGFormer · 训练优先重构版
 
-**当前版本：** `v4.1.373 / EC-373`
+**当前版本：** `v4.1.374 / EC-374`
 
-**下一轮：** `R24 / EC-374 / v4.1.374`
+**下一轮：** `R25 / EC-375 / v4.1.375`
 
 **施工计划：** `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md`
 
 RGFormer 是面向归一化工业点云与配对矩形板件参考模型的训练、评价和独立推理工程。本包以 EC-350 为功能基线，接下来按 80 轮计划精简过度工程化实现，并以真实训练和可用性为目标。
+
+R24 收拢正式 N+1 自身历史监督、终端几何排除、脱图合并预测检查、全局 Hungarian/live 重算与唯一总损失，清理无生产消费者的半单位范数、旧 EOS Jacobian 和独立舍入辅助；仍有生产调用者的共享运算保留。真实 FP32/BF16 checkpoint 的跨步梯度、五头参数更新与一次 CPU AdamW/Weight EMA smoke update 完成；相关功能测试 71 通过、1 CUDA 跳过。R25 进入参数组、冻结与 AdamW 构造。
 
 R23 将平衡 EOS 恢复为原生 FP32 signed-logit Softplus：ADD 组按实际 N 均值，与终端 EOS 各占 1/2；总目标只含阶段加权的 Plate 与 EOS，原始 EOS 指标脱图。移除 EOS 专用尾部/阶段 VJP/方向恢复，保持 N+1 自身历史、终端几何排除、模型结构、配置和必要非有限检查。相关监督套件 48 通过、1 CUDA 跳过，真实 CPU AdamW/Weight EMA update 完成；R24 继续 N+1 损失闭环与旧辅助清理。
 

@@ -267,41 +267,6 @@ def _unsigned_radix_product(left, right):
     return out
 
 
-def _std_above_midpoint(numerator, denominator, lower_bits):
-    """Compare ``sqrt(numerator / denominator) / 2`` to an FP32 midpoint.
-
-    The nonnegative operands are canonical radix integers in minsub units.
-    For float word b, the midpoint to b+1 is
-    (2*M+1)*2**(E-151), including zero, subnormals and binade boundaries.
-    Compare integers only, choosing the even word on exact ties.
-    """
-    radix_mask = (1 << 30) - 1
-    exponent = ((lower_bits >> 23) & 255).clamp_min(1)
-    significand = ((lower_bits & ((1 << 23) - 1))
-                   | (((lower_bits >> 23) != 0).to(torch.int64) << 23))
-    middle_square = (2 * significand + 1).square()
-    multiplier = torch.stack((middle_square & radix_mask, middle_square >> 30), -1)
-    # Only two limbs in the multiplier; the denominator is shared across
-    # the midpoint comparisons. No floating sqrt or divide is involved.
-    rhs = _unsigned_radix_product(multiplier, denominator)
-    shift = 2 * (exponent - 1)
-    offset = (shift % 30)[:, None]
-    words = rhs << offset
-    index = (shift // 30)[:, None] + torch.arange(
-        rhs.shape[1], device=rhs.device, dtype=torch.int64)
-    threshold = torch.zeros_like(numerator)
-    threshold.scatter_add_(1, index, words & radix_mask)
-    threshold.scatter_add_(1, index + 1, words >> 30)
-    # The shifted low/high pieces occupy disjoint bit ranges. The highest
-    # differing canonical limb decides the unsigned integer comparison.
-    different = numerator != threshold
-    positions = torch.arange(numerator.shape[1], device=rhs.device, dtype=torch.int64)
-    highest = torch.where(different, positions, 0).amax(-1, keepdim=True)
-    a = numerator.gather(1, highest).squeeze(-1)
-    b = threshold.gather(1, highest).squeeze(-1)
-    return (a > b) | ((a == b) & ((lower_bits & 1) != 0))
-
-
 def _fp32_word_integer(word, *, twice=False, midpoint=False):
     """Decode finite FP32 magnitude in 2**-149 integer units.
 
@@ -321,56 +286,6 @@ def _fp32_word_integer(word, *, twice=False, midpoint=False):
     digits.scatter_(1, index, (shifted & ((1 << 30) - 1))[:, None])
     digits.scatter_(1, index + 1, (shifted >> 30)[:, None])
     return digits
-
-
-def _round_signed_std_ratio(numerator, denominator, negative, seed):
-    """Round a signed sqrt(numerator/denominator)/2 in minsub units.
-
-    Exact midpoint comparisons include subnormals and the overflow
-    threshold. The FP32 seed only accelerates the search; it never
-    decides the result.
-    """
-    max_word, inf_word = 0x7f7fffff, 0x7f800000
-    estimate = (seed.resolve_neg().contiguous().view(torch.int32).to(torch.int64)
-                & 0x7fffffff)
-    estimate = estimate.clamp_max(inf_word)
-    lo = (estimate - 4).clamp_min(0)
-    hi = (estimate + 4).clamp_max(inf_word)
-
-    def above(bits):
-        return _std_above_midpoint(numerator, denominator, bits.clamp_max(max_word))
-
-    bracketed = ((lo == 0) | above((lo - 1).clamp_min(0))) & (
-        (hi == inf_word) | ~above(hi))
-    if bool(bracketed.all()):
-        steps = 4
-    else:
-        lo = torch.where(bracketed, lo, 0)
-        hi = torch.where(bracketed, hi, inf_word)
-        steps = 31
-    for _ in range(steps):
-        mid = (lo + hi) >> 1
-        up = above(mid) & (lo < hi)
-        hi = torch.where(up, hi, mid)
-        lo = torch.where(up, mid + 1, lo)
-    return (lo | (negative.to(torch.int64) << 31)).to(torch.int32).view(torch.float32)
-
-
-@torch.no_grad()
-def _round_fp32_radix_divide(digits, denominator, unit_exponent):
-    """Round a signed radix numerator / positive normal stored FP32.
-
-    The caller supplies enough signed high limbs and a numerator unit
-    fine enough that the quotient rounding cut is above the lowest limb.
-    Long division by the 24-bit significand is exact in int64; the
-    remainder becomes sticky, never an intermediate floating quotient.
-    """
-    magnitude, negative = _radix_magnitude(digits)
-    quotient, remainder, exponent = _divide_fp32_radix_magnitude(
-        magnitude, denominator)
-    return _round_fp32_radix_magnitude(
-        quotient, negative, unit_exponent + 150 - exponent,
-        extra_sticky=remainder != 0)
 
 
 def _divide_fp32_radix_magnitude(magnitude, denominator):

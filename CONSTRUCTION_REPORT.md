@@ -2,6 +2,23 @@
 
 本文件只保留当前基线及最近有效 EC 的摘要。EC-347 及此前的完整施工报告、历史检查输出和旧版记录均由 Git 历史追溯，不再持续累积到活动文档。
 
+## R24 / EC-374 · 正式 N+1 损失闭环与旧辅助清理
+
+**生产变化：**
+
+- `rgformer/losses.py` 收拢单样本真实监督生命周期：一次编码、N+1 自身预测，只有 N 个 ADD 的原 live Plate/raw 和 N+1 EOS logits 进入监督检查；释放外部终端候选与 cache 引用，再进行有界合并预测检查、FP32 全局 Hungarian 和选中项可微重算。ADD 历史不 detach，终端几何不检查、不参与匹配或 loss，模型自己的 EOS 决策不缩短训练展开。
+- `rgformer/geometry.py` 的合并预测检查只打包脱图值，仍先检查原始 shape/dtype/device，再按原有有界块一次同步作出有限性判断；原 live 几何和 logits 留给训练。匹配后同一 FP32 Plate mean 与平衡 EOS 组成唯一 `lambda_p * Plate + lambda_e * EOS`，日志从同一 live 标量或选中项脱图生成，原逐样本 backward、累积窗口与 optimizer 接口保持。
+- 删除已无生产消费者的 half-units 范数及其解析 VJP/JVP、`_softplus_jacobian_action`、仅供该范数的整数平方根 midpoint/有符号比率舍入，以及无调用者的 `_round_fp32_radix_divide` 包装；保留卷积、Decoder、双记忆、Geometry EMA、Weight EMA、contraction 等仍使用的共享字运算。R17–R23 已删除的角点/厚度/EOS stage VJP、loss JVP 和补偿工作区未重建。`losses.py` 没有自定义 AD 或第二生产数学后端。
+- 正式网络结构、参数键与形状、配置、DESIGN/DATA_SPEC、公开 CLI、输出 schema、分块与 host Hungarian 路径均不变。移除旧 half-units 专项测试，增加实际两板 N+1、FP32/BF16 checkpoint 的终端 EOS 到两步 ADD 原始几何的独立反向及完整五头 AdamW 更新功能测试，不新增极端数值或高阶 AD 契约。
+
+**实际验证：** `python -m unittest tests.foundation_geometry tests.set_supervision` 共 72 项：71 通过、1 CUDA BF16 条件跳过、0 失败（20.002 s）。新增真实两板功能测试分别在 CPU FP32 与 BF16（均启用 Encoder/Structure/Decoder checkpoint）下验证：终端 EOS 单独对前两步 ADD 原始几何具有有限非零梯度，完整唯一损失有图且有限，终端 raw 无梯度，所有 EOS logits 有梯度，日志脱图，五个预测头的实际末层权重完成 AdamW 更新。覆盖实际匹配与阶段系数、合并预测检查的元数据/有限性、异常处理、实际 512 板矩阵及 checkpoint 反向。未运行完整历史工程套件。
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0。使用既有 `python diagnose.py train --config configs/smoke.yaml --device cpu --ema-device cpu --updates 1 --skip-generation --output runs/diag_r24` 的等价命令（实际使用独立临时输出目录）真实完成 EC-374 CPU smoke：`status=completed`、版本 4.1.374、995171 参数、h0=0.02；sample_004（64 有效点、1 板）、sample_005（3 有效点、2 板）。实际 2 次 encode、5 次 decode step、2 次全局 Hungarian/live 重算、2 次 backward、1 次 AdamW 与 Weight EMA update。总 loss `0.4004482925`、Plate `0.2877392992`、EOS `1.1270900369`、grad_norm `0.2804075181`、corner `0.2841401994`、加权厚度 `0.0035990886`、归一化厚度 MAE `0.0037496442`，与 EC-373 记录一致。update interval `1.411 s`（2 CPU threads，并行运行相关测试，不作性能比较）。生成按命令跳过。解释器启动存在外部 spreadsheet warmup 警告，与本项目无关；相关测试和诊断均退出 0。临时输出不打包。
+
+**边界：** CUDA 不可用，`plyfile` / `tensorboard` 未安装；目标 Windows/CUDA BF16、真实工业数据、正式容量、真实学习、自主 EOS、资源及部署/日志验收仍开放。结合既定目标训练确认真实变长 N 的完整自身历史梯度、终端几何排除、真实匹配和脱图指标；不再验证已退役的 half-units/极端精确舍入/专用 loss AD。R11 已登记的其余待验事项继续保留。本轮没有发现普通训练核心阻塞，未宣称学习收敛或目标 GPU 性能。
+
+**下一轮：** R25 / EC-375 / v4.1.375，参数组、冻结与 AdamW 构造。 按计划统一六组参数、阶段冻结/解冻及原生 AdamW 构造；本轮未提前施工。
+
 ## R23 / EC-373 · 平衡 EOS 与唯一总损失
 
 **生产变化：**
@@ -413,4 +430,4 @@ python diagnose.py train --config "configs/smoke.yaml" --device cpu --ema-device
 
 ## 当前施工判断
 
-EC-373 是当前代码基线（R23 代码与 CPU smoke 完成），EC-350 是本计划的历史功能基线。R11 剩余运行事项仍按累计待验处理。项目已有主要网络、训练、评价、生成和部署模块，但真实学习、目标 GPU、正式容量和真实数据训练尚未完成验收。后续按 v4.1 计划推进代码精简与训练实用化，不以继续扩张专项验证作为目标。
+EC-374 是当前代码基线（R24 代码与 CPU smoke 完成），EC-350 是本计划的历史功能基线。R11 剩余运行事项仍按累计待验处理。项目已有主要网络、训练、评价、生成和部署模块，但真实学习、目标 GPU、正式容量和真实数据训练尚未完成验收。后续按 v4.1 计划推进代码精简与训练实用化，不以继续扩张专项验证作为目标。
