@@ -46,83 +46,6 @@ def _bottleneck(out_dim: int, cfg: dict) -> int:
     return explicit if explicit is not None else max(1, math.floor(out_dim * cfg["bottleneck_ratio"]))
 
 
-# Repair strong cancellation, intermediate overflow and the finite upper
-# range boundary of the four *stored* projection terms. The three projections
-# themselves, including their optional BF16 rounding, remain exactly the
-# prescribed projections.
-_EDGE_AFFINE_REPAIR_ITEMS = 65536
-# Three finite FP32 additions have at most three half-ULPs of absolute
-# rounding error at the top binade. Include two ULPs below max as a
-# conservative guard for a true sum that reaches the overflow midpoint.
-_EDGE_AFFINE_UPPER_BOUND = torch.finfo(torch.float32).max - 2.**105
-
-
-class _EdgeAffineForward(torch.autograd.Function):
-    """Selected exact forward values with the original additive derivative.
-
-    Only the ordinary sum carries derivatives. The detached stored operands
-    and lane indices are used solely for the primal correction. Construct
-    independent output storage here (not a returned view of a detached
-    argument), so both VJP and JVP can pass through the native addition
-    graph, including the original broadcast reductions and tangent order.
-    """
-    @staticmethod
-    def forward(ctx, ordinary, indices, left, right, geometric, bias):
-        repaired = ordinary.clone()
-        operands = torch.broadcast_tensors(left, right, geometric, bias)
-        for start in range(0, indices.numel(), _EDGE_AFFINE_REPAIR_ITEMS):
-            ix = torch.unravel_index(
-                indices[start:start + _EDGE_AFFINE_REPAIR_ITEMS], ordinary.shape)
-            terms = torch.stack(tuple(term[ix] for term in operands), dim=-1)
-            # Every selected operand is finite. The exact result may be
-            # finite OR genuinely overflow; neither is replaced by a
-            # misleading value from the original rounded association.
-            repaired[ix] = _exact_four_term_sum(terms)
-        return repaired
-
-    @staticmethod
-    def backward(ctx, grad_output):
-        return grad_output, None, None, None, None, None
-
-    @staticmethod
-    def jvp(ctx, dordinary, _indices, _left, _right, _geometric, _bias):
-        return dordinary
-
-
-def _sum_edge_affine(left, right, geometric, bias, valid=None):
-    """FP32 split-affine sum with bounded cancellation/range repair (§3.2).
-
-    Normal lanes retain the original association and rounding. For
-    selected finite operands, sum the four stored FP32 terms exactly in a
-    bounded integer accumulator, then round once to FP32 (including true
-    overflow). Even an entirely finite native sum can miss overflow when
-    several increments individually round away near FP32.max.
-    Nonfinite input projections are not sanitized; rejected GC edges
-    are not repaired. This repairs the sum, not the individual projections.
-    """
-    ordinary = left + right + geometric + bias
-    with torch.no_grad():
-        # no_grad alone does not disable forward-mode AD. Use only the
-        # primal values for the discrete candidate selection and recovery.
-        operands = tuple(x.detach() for x in (left, right, geometric, bias))
-        a, b, c, d = operands
-        largest = torch.maximum(
-            torch.maximum(a.abs(), b.abs()),
-            torch.maximum(c.abs(), d.abs()))
-        magnitude = ordinary.detach().abs()
-        selected = (torch.isfinite(largest) & (largest > 0) &
-                    ((magnitude <= largest * (2.0 ** -8)) |
-                     ~torch.isfinite(magnitude) |
-                     (magnitude >= _EDGE_AFFINE_UPPER_BOUND)))
-        if valid is not None:
-            selected &= valid[..., None]
-        indices = selected.reshape(-1).nonzero(as_tuple=True)[0]
-        del largest, magnitude, selected
-    if indices.numel() == 0:
-        return ordinary
-    return _EdgeAffineForward.apply(ordinary, indices, *operands)
-
-
 class DynamicEdgeMLP(nn.Module):
     """Original affine parameters for [v_i, v_j-v_i, eta].
 
@@ -147,18 +70,17 @@ class DynamicEdgeMLP(nn.Module):
     def from_projections(self, left, right, eta, *, valid=None):
         """left [B,G,Q,1,H], right [B,G,Q or 1,K,H], eta [B,Q,K,5].
 
-        GC supplies [B,1,Q,K] validity. The split affine sum may be
-        unrepresentable on a rejected pair even with finite point banks.
-        Mask it before any hidden nonlinearities or subsequent Linear.
+        GC supplies [B,1,Q,K] validity and already masked descriptors.
+        The shared MLP continuation masks rejected edges before hidden
+        activations and further affines, including the no-hidden case.
         CGC reads all pairs and supplies no mask.
         """
         first = self.mlp.first
         w3 = first.weight[:, 2*self.dim:]
         geometric = F.linear(eta, w3)
         with fp32(eta):
-            first_value = _sum_edge_affine(
-                left.float(), right.float(), geometric[:, None].float(),
-                first.bias.float(), valid)
+            first_value = (left.float() + right.float()
+                           + geometric[:, None].float() + first.bias.float())
         return self.mlp.after_first(first_value, valid=valid).squeeze(-1)
 
 

@@ -42,6 +42,12 @@ Native FP32 weighted message products and reductions completed ordinary CPU valu
 
 Native FP32 affine and complementary fusion, feature-dtype grouped residual gates, independent learned group parameters, both feature input gradients, mixed/empty masks, checkpoint and disabled paths passed the focused CPU tests. One real CPU AdamW/Weight EMA update completed with baseline-matching loss and gradient norm. Public gate affine/fusion exceptional cancellation and tail/higher-AD recovery are retired, not pending validation. Geometry EMA's private composite backward remains scheduled for R47–R48. During the existing target Windows/CUDA BF16 and production-capacity runs, confirm ordinary group-gate and FP32 fusion dtype transitions, two-branch gradients and real padding behavior; no new extreme-gradient validation is requested. The full historical suite and a fresh strict-load comparison were not run. CUDA is unavailable; `plyfile` and `tensorboard` are absent, so existing target deployment/logging tasks remain open. Real learning, autonomous EOS and formal capacity remain unverified.
 
+## R41 / EC-391 · 动态权重 MLP 等价分解
+
+9 项直接相关 CPU 用例和真实 EC-391 SQLite 双样本 AdamW/Weight EMA update 已完成。普通 FP32 concat 公式、特征/坐标/MLP 参数一阶梯度、GC mask、空隐藏层 FP32 输出、CPU BF16 三段投影和分组 checkpoint 点 bank 复用已得到实际证据。旧仿射精确抵消、极端上界与专用 AD 按计划退役，不纳入待验。
+
+在既定目标 Windows/CUDA BF16 与正式容量训练中统一确认三段投影的实际 dtype、普通梯度及原有分块/共享组资源，测真实显存与吞吐；没有 CUDA 实测，不宣称加速。生成跳过；真实工业数据学习、正式容量、日志/PLY、部署、R11 既有待验继续开放。无需另建历史极端验证轮。下一轮 R42 消息核与位置消息。
+
 ## R40 / EC-390 · 局部半径、RMS 与总体统计
 
 原生 FP32 RMS、12/15 维总体统计、全样本半径、正常薄轴/单邻居/重复点/空邻域、GC 实际统计 MLP 梯度及 padding/checkpoint/CPU BF16 已通过相关功能用例；原五样本 SQLite 实际 sample_004→sample_005（有效点 64→3，板数 1→2）完成 2 draw/2 backward/1 AdamW 与 Weight EMA update，loss/grad_norm 与 EC-389 一致。21 项相关 CPU 用例通过，含真实 loader 顺序、独立 RNG 和预算。旧二进制矩、精确抵消及单 ulp 薄轴恢复按计划退役，不列为待验。

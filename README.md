@@ -1,12 +1,14 @@
 # RGFormer · 训练优先重构版
 
-**当前版本：** `v4.1.390 / EC-390`
+**当前版本：** `v4.1.391 / EC-391`
 
-**下一轮：** `R41 / EC-391 / v4.1.391`
+**下一轮：** `R42 / EC-392 / v4.1.392`
 
 **施工计划：** `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md`
 
 RGFormer 是面向归一化工业点云与配对矩形板件参考模型的训练、评价和独立推理工程。本包以 EC-350 为功能基线，接下来按 80 轮计划精简过度工程化实现，并以真实训练和可用性为目标。
+
+R41 恢复 GC/CGC 动态权重 MLP 的原生分解仿射：原 FP32 权重视图、W1−W2 的 FP32 差、两次源点预投影、分块几何投影及 FP32 三项和加一次 bias 保留；删除动态仿射候选扫描、精确四项恢复与自定义 AD。共享组广播、GC 无效边隔离、空隐藏列表直接输出、原 MLP 激活/Dropout 顺序与 checkpoint live 点 bank 均保持。9 项直接 CPU 功能测试通过，真实 SQLite 双样本 AdamW/Weight EMA update 与 EC-390 loss/grad_norm 一致。目标 CUDA/BF16 和正式容量资源继续待统一实测。
 
 R40 将局部距离 RMS、归一化相对坐标均值及总体协方差恢复为原生 FP32 运算：在原有 anchor chunk 内使用带 mask 的 vector_norm、有效数归一化与六项独立标量矩；保留样本级 Kth 中位数半径、最大 K 前缀、inclusive radius mask、12/15 维次序及同一协方差矩阵的 eigvalsh。空邻域 RMS 为 EPS、统计为零；有效重合点正常保留。移除二进制单位、补偿均值/交叉矩及二次残差修复，保留有实际资源价值的静态描述缓存。21 项直接相关 CPU 功能用例和原 SQLite 双样本真实 AdamW/Weight EMA update 完成，loss/grad_norm 与 EC-389 一致。
 

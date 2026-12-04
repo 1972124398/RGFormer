@@ -2,6 +2,22 @@
 
 本文件只保留当前基线及最近有效 EC 的摘要。EC-347 及此前的完整施工报告、历史检查输出和旧版记录均由 Git 历史追溯，不再持续累积到活动文档。
 
+## R41 / EC-391 · 动态权重 MLP 等价分解
+
+**生产变化：**
+
+- `rgformer/convolution.py:DynamicEdgeMLP` 按 DESIGN §3.2、§3.5 直接执行 `(W1-W2)v_i + W2v_j + W3eta + b`；保留原第一层权重的三个视图，权重差在禁用 autocast 的 FP32 中构造并保留梯度。三个无 bias Linear 沿用特征 autocast，三个投影转 FP32 后依序相加，最后只加一次原 bias。
+- 删除 `_EdgeAffineForward`、`_sum_edge_affine`、`_EDGE_AFFINE_REPAIR_ITEMS`、`_EDGE_AFFINE_UPPER_BOUND` 及该路径的幅度/有限性候选扫描、`nonzero`、精确恢复和自定义 AD。普通加法的 VJP 由 PyTorch 原生实现。独立 CGC 中心化 logit 仍消费 `_exact_four_term_sum`，本轮保留该辅助及导入，按后续计划迁移，不误删其他后端。
+- GC/CGC 原调用方继续每个尺度一次建立两份 live 源点投影，GC 按真实索引 gather，CGC 广播 all-pairs bank；几何项仅在 query chunk 内投影，保持共享组和原 checkpoint 输入，不回退到逐边拼接 `[v_i,v_j-v_i,eta]`。GC 原预清零 descriptor、`MLP.after_first` 在隐藏激活及后续 affine 前掩码、最终无效 logit 为零的行为不变。隐藏列表为空时直接返回 FP32 分解和，不执行激活/Dropout。原有参数键、参数数量、配置、训练/生成接口、正式规范均未改变。
+
+**实际功能证据：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0。9 项直接相关测试通过（1.404 s，0 失败、0 跳过）；独立普通 FP32 concat 公式覆盖分组 GC/CGC、非空及空隐藏层、全部/部分无效行、特征/几何/全部 MLP 参数一阶梯度。CPU BF16 对照覆盖三次 BF16 无 bias 投影、FP32 和加一次 bias、后续特征 dtype 与普通梯度误差。实际多尺度 GC/CGC 分块、GC checkpoint 重放、真实学习权重及无效边梯度用例通过。6 项旧动态仿射位级/上界/强抵消/专用 forward AD 测试由 3 项普通功能方法取代；不要求逐位恢复，不运行完整历史套件或 CUDA 条件分支。
+
+**实际训练：** `python diagnose.py train --config configs/smoke.yaml --device cpu --ema-device cpu --updates 1 --skip-generation --output <独立临时目录>`，退出码 0，`status=completed`，版本 4.1.391；原五样本 SQLite `rgformer_construction_fixture_v1`，独立抽样 seed `3147289516606765188`，依次 sample_004（64 有效点/1 板）、sample_005（3 有效点/2 板），2 draw、2 micro-batch、2 backward、5 个 N+1 decode step、1 AdamW 与 1 Weight EMA update。`loss=0.4004482925`、`loss_plate=0.2877392992`、`loss_eos=1.1270900369`、`grad_norm=0.2804075181`，与 EC-390 记录一致。实际 CPU update 区间 0.964 s；不据此声称提速。外部 spreadsheet runtime warmup 警告未影响成功退出。
+
+**边界：** 未提前迁移 R42 消息核、R43 归一化、CGC logits/contraction；动态仿射采用普通 FP32 舍入，旧强抵消、极端指数及专用高阶 AD 不是待验契约。当前 CUDA 不可用，实际 CUDA BF16、工业容量资源/学习、正式生成、日志/PLY、部署和既有 R11 待验继续开放。生成在本诊断跳过，不声称 EOS 或收敛。临时训练产物不入包。
+
+**下一轮：** R42 / EC-392 / v4.1.392，GC 消息核与位置消息。
+
 ## R40 / EC-390 · 局部半径、RMS 与总体统计
 
 **生产变化：**
@@ -711,4 +727,4 @@ python diagnose.py train --config "configs/smoke.yaml" --device cpu --ema-device
 
 ## 当前施工判断
 
-EC-390 是当前代码基线（R40 代码、相关 CPU 功能及真实 SQLite 多样本 update 完成），EC-350 是本计划的历史功能基线。R11 剩余运行事项仍按累计待验处理。项目已有主要网络、训练、评价、生成和部署模块，但真实学习、目标 GPU、正式容量和真实数据训练尚未完成验收。后续按 v4.1 计划推进代码精简与训练实用化，不以继续扩张专项验证作为目标。
+EC-391 是当前代码基线（R41 原生动态仿射、相关 CPU 功能及真实 SQLite 双样本 update 完成），EC-350 是本计划的历史功能基线。R11 剩余运行事项仍按累计待验处理。项目已有主要网络、训练、评价、生成和部署模块，但真实学习、目标 GPU、正式容量和真实数据训练尚未完成验收。后续按 v4.1 计划推进代码精简与训练实用化，不以继续扩张专项验证作为目标。
