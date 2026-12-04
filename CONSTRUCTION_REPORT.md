@@ -2,6 +2,22 @@
 
 本文件只保留当前基线及最近有效 EC 的摘要。EC-347 及此前的完整施工报告、历史检查输出和旧版记录均由 Git 历史追溯，不再持续累积到活动文档。
 
+## R22 / EC-372 · Plate 集合归约与阶段权重
+
+**生产变化：**
+
+- `rgformer/losses.py` 的 `_mean_nonnegative` 恢复为直接 `Tensor.mean(dim=..., dtype=torch.float32)`；删除 `_scaled_nonnegative_mean`、`_NonnegativeMean` 自定义反向及集合归约的指数/次正规恢复。`_weighted_plate_values` 只从同一个 live mean 返回脱图原始指标与阶段加权标量；`_reduce_matched_plate` 直接消费 `terms.total`，不再使用私有 `_LossReduction` 对象或独立的 `_reduce_plate_values` 补偿后端。阶段角点/厚度专用 VJP 已在 R17/R19/R21 退役，本轮没有重建。
+- 真实训练 `_reduce_sample_objective` 同步使用该 tuple，保持 `lambda_p * mean(selected corner + weighted thickness)` 加独立 EOS 项。日志继续从实际选中项脱图求同一 FP32 mean，保留未加阶段系数的 `loss_plate`、`corner_loss`、`weighted_thickness_loss`、不除 h0 的 `thickness_mae_normalized`；每样本等权、实际 N、阶段 beta、数据库 h0、匹配及自身历史均不变。保留训练损失非有限/无梯度拒绝，不再承诺极端 FP32 集合溢出或次正规乘积恢复。
+- `_RecoveredForwardValue`、`_LossReduction` 与 `_restore_fp32_units` 仍由独立 EOS 路径使用，按计划留 R23；共享 mean 已原生化，不提前修改 EOS 专用数学。R24 负责剩余旧辅助清理。模型架构、参数键/形状、配置、公开 CLI 和输出 schema 未改变。
+
+**实际验证：** 15 个直接相关 CPU 测试方法全部通过（7.482 s）。覆盖普通 strided/singleton mean、脱图指标、N=1/N=3 实际全局匹配后 center/rotation/extent/thickness 一阶梯度、不同 stage beta/plate 系数/thickness_weight（含 0）、独立 D4 成本公式、N=1/N=2 完整监督及全部 Plate 日志、终端不监督、非有限拒绝、普通 EOS、真实 FP32/BF16 checkpoint 及 host 匹配路径。两项旧 Plate 极端恢复测试已按 R22 普通 FP32 契约替换；没有放宽正式普通公式或梯度断言。未运行完整历史套件或旧 EOS 极端专项；R21 所记 2 个 EOS 方法的 5 个旧尾部失败留 R23，不伪称本轮已修复。
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0。现有 `python diagnose.py train --config configs/smoke.yaml --device cpu --ema-device cpu --updates 1 --skip-generation` 实际完成 EC-372 CPU smoke，`status=completed`，版本 4.1.372、995171 参数、h0=0.02；sample_004（64 点、1 板）、sample_005（3 点、2 板），5 次 decode step、2 次 backward、1 次 AdamW step、Weight EMA 更新。总 loss `0.4004482925`、Plate `0.2877392992`、EOS `1.1270900369`、grad_norm `0.2804075181`、corner `0.2841401994`、加权厚度 `0.0035990886`、原尺度厚度 MAE `0.0037496442`，与 EC-371 记录一致。update interval `1.299 s`（2 CPU threads，不作性能比较）；生成跳过。解释器的外部 spreadsheet warmup 发出无关警告，测试和诊断均退出 0；该环境警告不属于 RGFormer 代码错误。临时诊断文件不打包。
+
+**边界：** CUDA 不可用，`plyfile` / `tensorboard` 未安装；目标 Windows/CUDA BF16、真实工业数据和学习、自主 EOS、正式容量、资源测量、部署/日志及 R11 既有待验仍开放。在既定目标训练中统一确认实际 N 对 live mean、阶段系数、脱图日志和跨步普通梯度，不新增极端精确舍入或工程审计轮。未发现本轮普通训练核心阻塞；R23/R24 仍是代码施工任务，不是已完成任务。
+
+**下一轮：** R23 / EC-373 / v4.1.373，平衡 EOS 与唯一总损失：按阶段实际系数使用原生 BCE-with-logits 或等价 Softplus，保持 ADD 组与唯一 EOS 组等权，删除 EOS 独立尾部和方向恢复；保留本轮原生 Plate 归约。
+
 ## R21 / EC-371 · 匹配后的可微重算
 
 **生产变化：**

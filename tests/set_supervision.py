@@ -144,7 +144,7 @@ class TestPlateSetMath(unittest.TestCase):
                 with torch.autocast("cpu", dtype=torch.bfloat16):
                     match = losses._match_plate_set(
                         p, q, beta, h0, tw, pair_chunk=2)
-                    reduced = losses._reduce_matched_plate(match.terms, stage)
+                    metric, value = losses._reduce_matched_plate(match.terms, stage)
                 self.assertEqual(match.col_indices.tolist(), [2, 4, 1, 3, 0])
                 ref = q.thickness[match.col_indices]
                 diff = (pred_h - ref).flatten()
@@ -154,11 +154,11 @@ class TestPlateSetMath(unittest.TestCase):
                 torch.testing.assert_close(match.terms.weighted_thickness, expected)
                 torch.testing.assert_close(match.terms.thickness_mae_normalized,
                                            diff.abs())
-                torch.testing.assert_close(reduced.metric, expected.detach().mean())
-                torch.testing.assert_close(reduced.value, stage * expected.mean())
-                self.assertFalse(reduced.metric.requires_grad)
-                self.assertEqual(reduced.value.dtype, torch.float32)
-                gp, gq = torch.autograd.grad(reduced.value, (pred_h, target_h))
+                torch.testing.assert_close(metric, expected.detach().mean())
+                torch.testing.assert_close(value, stage * expected.mean())
+                self.assertFalse(metric.requires_grad)
+                self.assertEqual(value.dtype, torch.float32)
+                gp, gq = torch.autograd.grad(value, (pred_h, target_h))
                 signed = (stage * tw / (len(diff) * h0)
                           * diff.detach().sign()
                           * (diff.detach().abs() / h0 / beta).clamp_max(1.))
@@ -708,24 +708,26 @@ class TestPlateSetMath(unittest.TestCase):
         self.assertTrue(torch.isnan(nonfinite[0]))
         self.assertTrue(torch.isposinf(nonfinite[1]))
 
-    def test_nonnegative_mean_vjp_independent_of_forward_scale(self):
-        x = torch.tensor([[1e38, 1e38, 1e38, 1e38],
-                          [.1, .3, .6, .8]], requires_grad=True)
-        g = torch.tensor([1e38, -1e-30])
-        # Exercise negative and positive axis indices and the true
-        # singleton reduction, including the no-grad assignment path.
+    def test_native_nonnegative_mean_values_and_gradients(self):
+        # Ordinary sample values, strided inputs and singleton reductions.
+        x = torch.tensor([[.1, .3, .6, .8],
+                          [0., .2, .4, 1.2]]).T.contiguous().T.requires_grad_()
+        self.assertFalse(x.is_contiguous())
+        upstream = torch.tensor([1.7, -.23])
         for dim in (-1, 1):
             with self.subTest(dim=dim):
-                actual = _mean_nonnegative(x, dim)
+                with torch.autocast("cpu", dtype=torch.bfloat16):
+                    actual = _mean_nonnegative(x, dim)
                 expected = x.detach().double().mean(dim=dim).float()
-                torch.testing.assert_close(actual, expected, rtol=2e-6, atol=0.)
+                self.assertEqual(actual.dtype, torch.float32)
+                torch.testing.assert_close(actual, expected)
                 with torch.no_grad():
                     frozen = _mean_nonnegative(x, dim)
                     self.assertFalse(frozen.requires_grad)
-                    torch.testing.assert_close(actual, frozen, rtol=0., atol=0.)
-                grad, = torch.autograd.grad(actual, x, g)
-                reference = (g.double()/4).float()[:, None].expand_as(x)
-                torch.testing.assert_close(grad, reference, rtol=0., atol=0.)
+                    torch.testing.assert_close(actual, frozen)
+                grad, = torch.autograd.grad(actual, x, upstream)
+                reference = (upstream / 4)[:, None].expand_as(x)
+                torch.testing.assert_close(grad, reference)
         singleton = x[:, :1]
         torch.testing.assert_close(_mean_nonnegative(singleton, 1), x[:, 0])
         with torch.no_grad():
@@ -979,49 +981,71 @@ class TestPlateSetMath(unittest.TestCase):
         gb, = torch.autograd.grad(b.terms.total.mean(),p.center)
         torch.testing.assert_close(ga,gb)
 
-    def test_weighted_plate_mean_preserves_subnormal_matched_cost(self):
-        unit = 2.0 ** -149
-        # A mixed row can contain normal FP32 costs even though its
-        # sample mean is subnormal. Test independently from geometry,
-        # using the exact stored inputs and coefficients in binary64.
-        tiny = torch.finfo(torch.float32).tiny
-        cases = [
-            ([unit, 0., 0.], 2. ** 80, True),
-            ([3 * unit, unit, 0., 0.], 2. ** 90, True),
-            ([tiny, 0., 0., 0.], 2. ** 80, True),
-            ([3 * unit, 0.], 2. ** 100, True),
-            ([3 * unit, 0.], .4, True),
-            ([tiny, tiny, 0.], 3., True),
-            ([unit, 0.], 1., False),
-            ([unit], 2. ** 100, False),
-            ([0., 0.], 2. ** 100, False),
-            ([.03125, .0625, .125], 1.7, False),
-            ([torch.finfo(torch.float32).max, 0.], .5, False),
-        ]
-        for items, w, active in cases:
-            with self.subTest(items=items, weight=w):
-                costs = torch.tensor(items, requires_grad=True)
-                base = _mean_nonnegative(costs, 0)
-                old = base * w
-                metric, value = _weighted_plate_values(costs, w)
-                torch.testing.assert_close(metric, base.detach(), rtol=0., atol=0.)
-                ref = (costs.detach().double().mean()
-                       * torch.tensor(w).double()).float() if active else old.detach()
-                torch.testing.assert_close(value, ref, rtol=3e-7, atol=0.)
-                with torch.no_grad():
-                    other_metric, other_value = _weighted_plate_values(costs, w)
-                torch.testing.assert_close(other_value, value.detach(), rtol=0., atol=0.)
-                self.assertFalse(other_metric.requires_grad)
-                self.assertFalse(other_value.requires_grad)
-                g = torch.tensor(-.75)
-                a, = torch.autograd.grad(value, costs, g)
-                b, = torch.autograd.grad(old, costs, g)
-                torch.testing.assert_close(a, b, rtol=0., atol=0.)
+    def test_native_weighted_plate_mean_and_detached_metric(self):
+        for items in ([.125], [0.], [.03125, .0625, .125], [0., .2, 0., .7]):
+            for weight in (.23, 1., 1.7):
+                with self.subTest(items=items, weight=weight):
+                    costs = torch.tensor(items, requires_grad=True)
+                    with torch.autocast("cpu", dtype=torch.bfloat16):
+                        metric, value = _weighted_plate_values(costs, weight)
+                    expected = costs.detach().double().mean().float()
+                    torch.testing.assert_close(metric, expected)
+                    torch.testing.assert_close(value, weight * expected)
+                    self.assertEqual(metric.dtype, torch.float32)
+                    self.assertEqual(value.dtype, torch.float32)
+                    self.assertFalse(metric.requires_grad)
+                    self.assertTrue(value.requires_grad)
+                    with torch.no_grad():
+                        other_metric, other_value = _weighted_plate_values(costs, weight)
+                        self.assertFalse(other_metric.requires_grad)
+                        self.assertFalse(other_value.requires_grad)
+                        torch.testing.assert_close(other_metric, metric)
+                        torch.testing.assert_close(other_value, value)
+                    upstream = torch.tensor(-.75)
+                    grad, = torch.autograd.grad(value, costs, upstream)
+                    torch.testing.assert_close(
+                        grad, torch.full_like(costs, -.75 * weight / len(items)))
+        # An invalid cost is never converted into a usable finite loss.
         for invalid in (float("inf"), float("nan")):
-            costs = torch.tensor([invalid, 0.])
-            metric, value = _weighted_plate_values(costs, 2.)
+            metric, value = _weighted_plate_values(torch.tensor([invalid, 0.]), 2.)
             self.assertFalse(torch.isfinite(metric))
             self.assertFalse(torch.isfinite(value))
+
+    def test_native_stage_plate_reduction_of_actual_matched_geometry(self):
+        from rgformer.losses import _reduce_matched_plate
+
+        # Real Hungarian assignments and independently calculated D4 costs.
+        # Cover one/multiple plates, nonunit stage and thickness weights,
+        # ordinary gradients to all original predicted geometry fields.
+        for n in (1, 3):
+            for beta, stage, tw in ((.07, 1.7, .031), (.15, .23, 0.), (.035, 1., .4)):
+                with self.subTest(n=n, beta=beta, stage=stage, tw=tw):
+                    ref = axis_plates([0., 3., 6.][:n])
+                    pred = Plate(
+                        (ref.center + torch.tensor([[.015, -.02, .01],
+                                                    [-.09, .04, .03],
+                                                    [.02, .06, -.05]])[:n]).requires_grad_(),
+                        ref.rotation.clone().requires_grad_(),
+                        (ref.extent + torch.tensor([[.015, -.025],
+                                                    [.07, .025],
+                                                    [-.02, .04]])[:n]).requires_grad_(),
+                        (ref.thickness + torch.tensor([[.003], [-.006], [.01]])[:n]).requires_grad_())
+                    target = take_plates(ref, torch.arange(n - 1, -1, -1))
+                    with torch.autocast("cpu", dtype=torch.bfloat16):
+                        match = match_plate_set(pred, target, beta, H0, tw, pair_chunk=2)
+                        metric, value = _reduce_matched_plate(match.terms, stage)
+                    self.assertEqual(match.col_indices.tolist(), list(range(n-1, -1, -1)))
+                    expected = torch.stack([
+                        direct_pair(pred, target, i, n-1-i, beta, H0, tw)
+                        for i in range(n)]).mean()
+                    torch.testing.assert_close(metric, expected.detach(), rtol=1e-5, atol=1e-7)
+                    torch.testing.assert_close(value, stage * expected, rtol=1e-5, atol=1e-7)
+                    self.assertFalse(metric.requires_grad)
+                    fields = (pred.center, pred.rotation, pred.extent, pred.thickness)
+                    actual_grad = torch.autograd.grad(value, fields)
+                    expected_grad = torch.autograd.grad(stage * expected, fields)
+                    for actual, wanted in zip(actual_grad, expected_grad):
+                        torch.testing.assert_close(actual, wanted, rtol=3e-5, atol=3e-7)
 
     def test_balanced_eos_stable_forward_ad(self):
         """EC-221: signed ADD/EOS directions before the stage/count rounding."""
@@ -1527,6 +1551,48 @@ class TestTrainingSequence(unittest.TestCase):
         self.assertTrue(torch.isfinite(m.raw.grad).all())
         self.assertTrue(torch.isfinite(m.logits.grad).all())
         self.assertEqual(m.raw.grad[2].abs().sum().item(),0.)
+
+    def test_sample_native_plate_stage_weight_and_metrics_for_one_and_multiple(self):
+        x, mask, targets = self.inputs()
+        for n in (1, 2):
+            for stage, tw in ((.23, 0.), (1.7, .031), (2.5, .12)):
+                with self.subTest(n=n, stage=stage, tw=tw):
+                    model = ScriptedModel()
+                    target = take_plates(targets, torch.arange(n))
+                    effective = dict(LOSS, plate=stage, thickness_weight=tw)
+                    result = sample_training_loss(
+                        model, x, mask, target, amp="fp32", h0=H0,
+                        effective_loss=effective, pair_chunk=1)
+                    pred = Plate(*(torch.cat([getattr(o.plate, k) for o in model.outputs[:n]])
+                                   for k in target.as_dict()))
+                    matrix = brute_matrix(pred, target, effective["smooth_l1_beta"], H0, tw)
+                    row, col = linear_sum_assignment(matrix.detach().numpy())
+                    plate = matrix[row, col].mean()
+                    corner = torch.stack([
+                        direct_pair(pred, target, i, j, effective["smooth_l1_beta"], H0, 0.)
+                        for i, j in zip(row, col)]).mean()
+                    mae = (pred.thickness[row] - target.thickness[col]).abs().mean()
+                    logits = torch.cat([o.eos_logits for o in model.outputs])
+                    eos = .5 * (F.softplus(logits[:n]).mean() + F.softplus(-logits[n]))
+                    expected = stage * plate + effective["eos"] * eos
+                    expected_metrics = {
+                        "loss": expected, "loss_plate": plate, "loss_eos": eos,
+                        "corner_loss": corner, "weighted_thickness_loss": plate - corner,
+                        "thickness_mae_normalized": mae,
+                    }
+                    for name, wanted in expected_metrics.items():
+                        actual = result.metrics[name]
+                        self.assertEqual(actual.dtype, torch.float32)
+                        self.assertEqual(actual.ndim, 0)
+                        self.assertFalse(actual.requires_grad)
+                        torch.testing.assert_close(actual, wanted.detach(), rtol=2e-5, atol=1e-7)
+                    torch.testing.assert_close(result.loss, expected)
+                    params = (model.raw, model.logits)
+                    actual = torch.autograd.grad(result.loss, params, retain_graph=True)
+                    wanted = torch.autograd.grad(expected, params)
+                    for a, b in zip(actual, wanted):
+                        torch.testing.assert_close(a, b, rtol=3e-5, atol=3e-7)
+                    self.assertTrue(actual[0][n:].eq(0.).all())
 
     def test_nonfinite_and_no_gradient_are_not_silent(self):
         x,mask,target = self.inputs()

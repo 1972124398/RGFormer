@@ -3,7 +3,8 @@
 The assignment is a discrete, per-sample CPU decision. Both its detached
 cost matrix and the differentiable matched costs share the ordinary FP32
 corner difference, radial kernel and D4 reduction. Only the selected four
-vectors are live; no geometric auxiliary targets are used.
+vectors are live; their paired totals use a native FP32 mean and stage
+coefficient. No geometric auxiliary targets are used.
 """
 from __future__ import annotations
 
@@ -144,45 +145,9 @@ def _weighted_thickness_rho(distance: torch.Tensor, beta: float, h0: float,
         return weight * _rho_forward(distance / h0, distance.new_tensor(beta))
 
 
-def _scaled_nonnegative_mean(values: torch.Tensor, dim: int) -> torch.Tensor:
-    """Legacy scaled set reduction, pending the stage reduction migration."""
-    count = values.shape[dim]
-    # At this conservative threshold, even FP32 reduction rounding has
-    # ample headroom. Scale only the affected reduction, not other rows.
-    # A power of two preserves the significand of normal FP32 terms.
-    high = torch.amax(values.detach(), dim=dim, keepdim=True) > (
-        torch.finfo(torch.float32).max / (2 * count))
-    factor = float(1 << (count - 1).bit_length())
-    scale = 1.0 + high.to(dtype=values.dtype) * (factor - 1.0)
-    scaled = values / scale
-    return scaled.mean(dim=dim) * scale.squeeze(dim)
-
-
-class _NonnegativeMean(torch.autograd.Function):
-    """Keep the forward reduction units out of the mathematical mean VJP."""
-
-    @staticmethod
-    def forward(ctx, values, dim):
-        ctx.dim = dim
-        ctx.shape = values.shape
-        return _scaled_nonnegative_mean(values, dim)
-
-    @staticmethod
-    def backward(ctx, grad_output):
-        with fp32(grad_output):
-            grad = grad_output / ctx.shape[ctx.dim]
-            return grad.unsqueeze(ctx.dim).expand(ctx.shape), None
-
-
 def _mean_nonnegative(values: torch.Tensor, dim: int) -> torch.Tensor:
-    """Stable FP32 nonnegative mean and direct equal-weight derivative."""
-    if values.shape[dim] == 1:
-        # A squeeze view can retain requires_grad inside no_grad (the metric
-        # path). A true reduction preserves the caller's autograd mode.
-        return values.mean(dim=dim)
-    if torch.is_grad_enabled() and values.requires_grad:
-        return _NonnegativeMean.apply(values, dim)
-    return _scaled_nonnegative_mean(values, dim)
+    """Ordinary FP32 mean; native autograd supplies equal-weight gradients."""
+    return values.mean(dim=dim, dtype=torch.float32)
 
 
 def _radial_corner_terms(delta: torch.Tensor, beta: float) -> torch.Tensor:
@@ -401,7 +366,7 @@ def _eos_vector(eos_logits: Sequence[torch.Tensor]) -> torch.Tensor:
 
 
 class _RecoveredForwardValue(torch.autograd.Function):
-    """Transitional value recovery for the independent Plate/EOS reductions."""
+    """Transitional value recovery for EOS only, pending R23."""
 
     @staticmethod
     def forward(ctx, live, value):
@@ -413,64 +378,21 @@ class _RecoveredForwardValue(torch.autograd.Function):
 
 
 class _LossReduction(NamedTuple):
+    """Legacy EOS reduction result, pending R23."""
+
     metric: torch.Tensor
     value: torch.Tensor
 
 
 def _weighted_plate_values(values: torch.Tensor, weight: float):
-    result = _reduce_plate_values(values, weight)
-    return result.metric, result.value
+    """Unweighted detached Plate metric and stage-weighted live FP32 loss."""
+    plate = _mean_nonnegative(values, 0)
+    return plate.detach(), plate * weight
 
 
-def _reduce_plate_values(values: torch.Tensor, weight: float):
-    """Return the ordinary Plate metric and its live stage-weighted mean.
-
-    The detached Hungarian matrix and matched per-plate costs are FP32.
-    A mean of those finite nonnegative stored costs can round to zero (or
-    lose most of its significand) before a nonunit stage weight restores
-    a representable contribution. Keep that contribution in binary
-    working units until *after* the mean and the stage multiplication.
-
-    Only subnormal unweighted means are eligible. Normal means, a unit
-    weight, a single stored cost, true all-zero costs and nonfinite costs
-    retain the original path. The metric is still the original rounded
-    unweighted mean. This does not recover information already lost in
-    a corner, thickness term or matched cost, change matching, or
-    promise correctly rounded results at every FP32 midpoint.
-    """
-    ordinary = _mean_nonnegative(values, 0)
-    stored_weight = float(np.float32(weight))
-    live = ordinary if stored_weight == 1.0 else ordinary * weight
-    if stored_weight == 1.0 or values.shape[0] == 1:
-        return _LossReduction(ordinary.detach(), live)
-
-    with torch.no_grad():
-        peak = values.amax()
-        active = (torch.isfinite(peak) & (peak > 0)
-                  & torch.isfinite(ordinary)
-                  & (ordinary < torch.finfo(torch.float32).tiny))
-        # Neutral inactive lanes, including NaN and Inf. The entire
-        # candidate is device-local: no per-sample host scalar decision.
-        safe_peak = torch.where(active, peak, 1.0)
-        _, exponent = torch.frexp(safe_peak)
-        shift = -exponent
-        first = shift.clamp(-126, 126)
-        safe_values = torch.where(active, values, 0.0)
-        scaled = torch.ldexp(torch.ldexp(safe_values, first), shift - first)
-        # Each scaled term is < 1; mean cannot overflow and the largest
-        # selected term is >= 1/2. No subnormal mean is formed here.
-        mean = scaled.mean()
-        wm, we = math.frexp(stored_weight)
-        restored = _restore_fp32_units(mean * wm, exponent + we)
-        value = torch.where(active, restored, live)
-    if torch.is_grad_enabled() and live.requires_grad:
-        value = _RecoveredForwardValue.apply(live, value)
-    return _LossReduction(ordinary.detach(), value)
-
-
-def _reduce_matched_plate(terms: PlateCostTerms, weight: float) -> _LossReduction:
-    """Reduce the actual selected live pair totals, with no pair metadata."""
-    return _reduce_plate_values(terms.total, weight)
+def _reduce_matched_plate(terms: PlateCostTerms, weight: float):
+    """Reduce the actual selected live pair totals (DESIGN §5.3, §5.5)."""
+    return _weighted_plate_values(terms.total, weight)
 
 
 def _eos_tail_value(mantissa, exponent, weight):
@@ -810,9 +732,9 @@ def _reduce_balanced_eos_primal(logits: torch.Tensor, weight: float = 1.0):
 
 def _reduce_sample_objective(terms, logits, plate_weight, eos_weight):
     """The only two formal loss components, using the selected live totals."""
-    plate = _reduce_matched_plate(terms, plate_weight)
+    plate_metric, plate_value = _reduce_matched_plate(terms, plate_weight)
     eos = _reduce_balanced_eos(logits, eos_weight)
-    return plate.value + eos.value, plate.metric, eos.metric
+    return plate_value + eos.value, plate_metric, eos.metric
 
 
 def _balanced_eos(logits: torch.Tensor) -> torch.Tensor:

@@ -4,16 +4,28 @@
 
 | 项目 | 状态 |
 |---|---|
-| 工程版本 | `4.1.371` |
-| 当前生产基线 | `EC-371` |
-| 本轮输入 Git commit | `2f567be86c102a46957cd5b7dd55a72029add7f8` |
-| 最近完成 | `R21 / EC-371 / v4.1.371`（代码与 CPU smoke 完成） |
-| 下一轮计划 | `R22 / EC-372 / v4.1.372` |
+| 工程版本 | `4.1.372` |
+| 当前生产基线 | `EC-372` |
+| 本轮输入 Git commit | `82068e9dea264d0294980402a39daf785444e5dd` |
+| 最近完成 | `R22 / EC-372 / v4.1.372`（代码与 CPU smoke 完成） |
+| 下一轮计划 | `R23 / EC-373 / v4.1.373` |
 | 唯一施工计划 | `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md` |
 | 正式技术规范 | `RGFormer_DESIGN_v4.1.1.md` |
 | 正式数据规范 | `RGFormer_DATA_SPEC_v1.1.1.md` |
 
-R01 曾建立真实 CPU smoke optimizer-update 基线；R21 完成原生 FP32 detached/live 配对、选中 D4 可微重算及配对阶段/方向工作区退役。相关普通功能测试通过，实际 CPU smoke update 完成；两个旧 EOS 极端测试方法的失败已在 EC-370 原版复现，留 R23 计划内迁移。版本递增仅标识计划内施工完成，不代表模型已经从真实工业数据学会或收敛。
+R01 建立真实 CPU smoke optimizer-update 基线；R22 完成原生 FP32 Plate 集合归约和阶段加权，真实日志无图，实际 CPU smoke 更新完成。版本递增仅标识计划内施工完成，不代表模型已经从真实工业数据学会或收敛。
+
+## R22 实际施工结果
+
+- `rgformer/losses.py` 的 `_mean_nonnegative` 恢复为直接 `Tensor.mean(dim=..., dtype=torch.float32)`；删除 `_scaled_nonnegative_mean`、`_NonnegativeMean` 自定义反向及集合归约的指数/次正规恢复。`_weighted_plate_values` 只从同一个 live mean 返回脱图原始指标与阶段加权标量；`_reduce_matched_plate` 直接消费 `terms.total`，不再使用私有 `_LossReduction` 对象或独立的 `_reduce_plate_values` 补偿后端。阶段角点/厚度专用 VJP 已在 R17/R19/R21 退役，本轮没有重建。
+- 真实训练 `_reduce_sample_objective` 同步使用该 tuple，保持 `lambda_p * mean(selected corner + weighted thickness)` 加独立 EOS 项。日志继续从实际选中项脱图求同一 FP32 mean，保留未加阶段系数的 `loss_plate`、`corner_loss`、`weighted_thickness_loss`、不除 h0 的 `thickness_mae_normalized`；每样本等权、实际 N、阶段 beta、数据库 h0、匹配及自身历史均不变。保留训练损失非有限/无梯度拒绝，不再承诺极端 FP32 集合溢出或次正规乘积恢复。
+- `_RecoveredForwardValue`、`_LossReduction` 与 `_restore_fp32_units` 仍由独立 EOS 路径使用，按计划留 R23；共享 mean 已原生化，不提前修改 EOS 专用数学。R24 负责剩余旧辅助清理。模型架构、参数键/形状、配置、公开 CLI 和输出 schema 未改变。
+
+**实际验证：** 15 个直接相关 CPU 测试方法全部通过（7.482 s）。覆盖普通 strided/singleton mean、脱图指标、N=1/N=3 实际全局匹配后 center/rotation/extent/thickness 一阶梯度、不同 stage beta/plate 系数/thickness_weight（含 0）、独立 D4 成本公式、N=1/N=2 完整监督及全部 Plate 日志、终端不监督、非有限拒绝、普通 EOS、真实 FP32/BF16 checkpoint 及 host 匹配路径。两项旧 Plate 极端恢复测试已按 R22 普通 FP32 契约替换；没有放宽正式普通公式或梯度断言。未运行完整历史套件或旧 EOS 极端专项；R21 所记 2 个 EOS 方法的 5 个旧尾部失败留 R23，不伪称本轮已修复。
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0。现有 `python diagnose.py train --config configs/smoke.yaml --device cpu --ema-device cpu --updates 1 --skip-generation` 实际完成 EC-372 CPU smoke，`status=completed`，版本 4.1.372、995171 参数、h0=0.02；sample_004（64 点、1 板）、sample_005（3 点、2 板），5 次 decode step、2 次 backward、1 次 AdamW step、Weight EMA 更新。总 loss `0.4004482925`、Plate `0.2877392992`、EOS `1.1270900369`、grad_norm `0.2804075181`、corner `0.2841401994`、加权厚度 `0.0035990886`、原尺度厚度 MAE `0.0037496442`，与 EC-371 记录一致。update interval `1.299 s`（2 CPU threads，不作性能比较）；生成跳过。解释器的外部 spreadsheet warmup 发出无关警告，测试和诊断均退出 0；该环境警告不属于 RGFormer 代码错误。临时诊断文件不打包。
+
+**边界：** CUDA 不可用，`plyfile` / `tensorboard` 未安装；目标 Windows/CUDA BF16、真实工业数据和学习、自主 EOS、正式容量、资源测量、部署/日志及 R11 既有待验仍开放。在既定目标训练中统一确认实际 N 对 live mean、阶段系数、脱图日志和跨步普通梯度，不新增极端精确舍入或工程审计轮。未发现本轮普通训练核心阻塞；R23/R24 仍是代码施工任务，不是已完成任务。
 
 ## R21 实际施工结果
 
@@ -228,6 +240,7 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0，CUDA �
 
 | 版本 / EC | 实际结果 | 尚未证明的内容 |
 |---|---|---|
+| v4.1.372 / EC-372 | 原生 FP32 选中 Plate mean 与阶段系数、脱图指标；15 项相关 CPU 功能测试及一次实际 AdamW/EMA update 完成 | R23–R24 EOS/旧辅助施工；目标 CUDA、正式容量、真实学习、自主 EOS |
 | v4.1.371 / EC-371 | 共享普通 FP32 pair/D4，脱图选择及四角 live 重算；48 个相关测试通过，1 CUDA 跳过，2 个 EOS 旧测试方法在原版复现失败；实际 AdamW/EMA update 完成 | R22–R24 独立集合/EOS/旧辅助施工；目标 CUDA、正式容量、真实学习、自主 EOS |
 | v4.1.370 / EC-370 | 全局一次 Hungarian、二维有界 FP32 代价、512 板 host float64 存储及阶段工作区收敛；19 项相关 CPU 检查最终通过，实际 AdamW/EMA update 完成 | 目标 CUDA/BF16、真实长序列资源、正式容量、真实学习、自主 EOS；R21–R24 继续损失迁移 |
 | v4.1.369 / EC-369 | 共享原生 FP32 厚度代价及 live 阶段反向、真实 h0、权重 0 与原尺度 MAE；25 项相关 CPU 检查及实际 AdamW/EMA update 通过 | 目标 CUDA/BF16、正式容量、真实学习、自主 EOS；剩余匹配和阶段辅助按 R20–R24 迁移 |
@@ -257,7 +270,7 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0，CUDA �
 
 ## 环境与真实训练状态
 
-R01–R10、R12–R21 的实际 CPU 施工环境为 Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，不具备目标 CUDA 验证条件。R11 当轮环境缺少 PyTorch，未执行其全部指定距离验证；R12–R21 已在有 PyTorch 的环境执行各自相关测试和实际 CPU smoke，R11 剩余待验按 `DEFERRED_VALIDATION.md` 合并处理。
+R01–R10、R12–R22 的实际 CPU 施工环境为 Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，不具备目标 CUDA 验证条件。R11 当轮环境缺少 PyTorch，未执行其全部指定距离验证；R12–R22 已在有 PyTorch 的环境执行各自相关测试和实际 CPU smoke，R11 剩余待验按 `DEFERRED_VALIDATION.md` 合并处理。
 
 目标环境为 Windows 11 / Python 3.11 / PyTorch 2.10.0 官方 cu128 / RTX 50 系列单卡，尚需在实际设备确认安装、CUDA、BF16 和运行兼容性。
 
@@ -278,8 +291,8 @@ R01–R10、R12–R21 的实际 CPU 施工环境为 Linux / Python 3.13.5 / PyTo
 - 已将活动状态、近期报告和待验事项压缩为当前有效信息。
 - 旧审计清单、重复施工检查报告、旧方案及样例校验脚本退出活动目录；Git 历史仍可追溯。
 - 尚有关联的历史测试源码继续保留至后续迁移轮；R08 与 R09 分别将已退役的池化、消息归约极端精确舍入/高阶 AD 专项替换为普通公式与真实调用方测试。
-- `VERSION` 与 `rgformer.__version__` 已同步更新为 `4.1.371`；本轮真实诊断已报告该版本。
+- `VERSION` 与 `rgformer.__version__` 已同步更新为 `4.1.372`；本轮真实诊断已报告该版本。
 
-## 下一步：R22 / EC-372
+## 下一步：R23 / EC-373
 
-R22 / EC-372 / v4.1.372，Plate 集合归约与阶段权重：从选中 live total 直接 FP32 mean 与阶段系数乘法，保留脱图 corner/weighted thickness/MAE 指标，移除独立集合归约的 legacy 缩放/自定义反向；R23 再完成 EOS 原生化。
+R23 / EC-373 / v4.1.373，平衡 EOS 与唯一总损失：按阶段实际系数使用原生 BCE-with-logits 或等价 Softplus，保持 ADD 组与唯一 EOS 组等权，删除 EOS 独立尾部和方向恢复；保留本轮原生 Plate 归约。

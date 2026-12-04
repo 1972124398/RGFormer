@@ -2,15 +2,15 @@
 
 ## 当前基线
 
-- 工程版本：`4.1.371`
-- 当前生产基线：`EC-371`（历史功能基线 EC-350）
+- 工程版本：`4.1.372`
+- 当前生产基线：`EC-372`（历史功能基线 EC-350）
 - 历史功能基线 Git commit：`05d1fa1b726ef958742b2fe87722c4c689797bdc`
-- 本轮输入包 Git HEAD：`2f567be86c102a46957cd5b7dd55a72029add7f8` (EC-370).
-- 最近完成：`R21 / EC-371 / v4.1.371`
-- 下一轮：`R22 / EC-372 / v4.1.372`
+- 本轮输入包 Git HEAD：`82068e9dea264d0294980402a39daf785444e5dd` (EC-371).
+- 最近完成：`R22 / EC-372 / v4.1.372`
+- 下一轮：`R23 / EC-373 / v4.1.373`
 - 唯一执行计划：`RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md`
 
-R01–R21 / EC-351–371 are complete at the planned code/task scope. R21 uses a shared native FP32 pair formula, detached D4 selection and four selected live corner vectors; all pair stage workspaces, product/difference repairs and private joint directions are retired. One full global Hungarian solve and the existing bounded host matrix path remain. The related CPU suite passed 48 methods, skipped 1 CUDA method, and reproduced 5 failures in 2 independent extreme EOS methods on the untouched EC-370 baseline; their planned migration remains R23. An actual EC-371 AdamW/Weight EMA smoke update completed. Continue R22 independent Plate set reduction, then R23 EOS and R24 cleanup. See PROJECT_STATUS.md, CONSTRUCTION_REPORT.md and DEFERRED_VALIDATION.md.
+R01–R22 / EC-351–372 are complete at the planned code/task scope. R22 reduces the actual selected live Plate totals using a native FP32 mean and stage coefficient; component metrics are detached and keep their original meaning. The legacy scaled mean, custom mean VJP and stage recovery are retired. Fifteen related CPU tests and one actual EC-372 AdamW/Weight EMA smoke update completed. The independent EOS tail and direction backend remains for R23, followed by R24 cleanup. R21's previously reproduced extreme EOS failures were not rerun in R22. See PROJECT_STATUS.md, CONSTRUCTION_REPORT.md and DEFERRED_VALIDATION.md.
 
 ## 必读顺序
 
@@ -73,7 +73,7 @@ R01 / EC-351 is the planned baseline task and is now complete; the command below
 python diagnose.py train --config "configs/smoke.yaml" --device cpu --ema-device cpu --updates 1 --skip-generation --output "runs/diag_r01"
 ```
 
-The actual sample identities, configuration, update, loss, grad_norm and environment are recorded below. Generation was intentionally skipped; proceed with R22–R80 according to the plan.
+The actual sample identities, configuration, update, loss, grad_norm and environment are recorded below. Generation was intentionally skipped; proceed with R23–R80 according to the plan.
 
 ### Actual R01 result
 
