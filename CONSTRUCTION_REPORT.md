@@ -2,6 +2,24 @@
 
 本文件只保留当前基线及最近有效 EC 的摘要。EC-347 及此前的完整施工报告、历史检查输出和旧版记录均由 Git 历史追溯，不再持续累积到活动文档。
 
+## R21 / EC-371 · 匹配后的可微重算
+
+**生产变化：**
+
+- `losses.py` 的 `_pair_terms` 统一 detached 矩阵与 matched live 公式：先以普通 FP32 `(cp-cr)+(op-or)` 计算脱图 4×4 径向表，通过八个 D4 四项均值选最小；已匹配时从原始 live 参考偏移 gather 四角，直接重算四个向量、径向 SmoothL1 与同一四项均值。无须构造 live 全角点对向量或其 gather 反向工作区，保留 center/rotation/extent/thickness 及自身历史的真实梯度；共同平移仍在中心差中消除，不先生成绝对角点。
+- 删除配对差值 TwoDiff/low-tail、原轴乘积整数补偿、`_CornerProducts`、配对 corner stage units、`_SelectedCornerDirection` 及对应解析方向/联合角点-EOS 方向、host stage tiny prefilter、跨组件 tiny-unit 交换和最终联合补偿。`PlateCostTerms` 为不可附加私有属性的三字段 NamedTuple，`total` 直接相加；`_matched_plate_terms` 与 `_match_plate_set` 返回单一正式结果，训练调用方同步改为从实际 live total 归约。`_RecoveredForwardValue` 不再参与配对，仍供 R22 独立集合归约及 R23 独立 EOS 使用；这两项其余 legacy 算术留后续计划内施工。
+- 保留同一 FP32 代价、D4 八种排列、一次完整 SciPy Hungarian、非有限成本拒绝、二维 `pair_chunk`、512 板 host float64 仅保存 FP32 cost 的工作区、选中原参数梯度、N+1 自回归、终端几何排除、正尺寸、原尺度厚度 MAE、原 beta/h0/阶段系数及两个正式损失。总 loss 为两个阶段加权 live 标量的普通加法。正式规范、默认配置、模型参数名/形状、公开成本接口与 CLI/schema 不改。
+
+**实际验证：** 直接相关 `python -m unittest tests.set_supervision` 实际运行 51 个测试方法：48 通过、1 CUDA 条件跳过、2 个独立 EOS 极端尾部测试方法出现 5 个子用例失败（20.904 s）。本轮改动的匹配/几何、原始 raw 参数与参考梯度、非连续和广播、D4 八排列和并列、真实 512 板矩阵、矩阵/选中代价、四向量 live 重算、普通 N+1、FP32/BF16 checkpoint 及实际五个 prediction head 梯度均通过。用未修改的 EC-370 ZIP 独立执行 `test_balanced_eos_joint_tail_and_stage_weight` 和 `test_real_weighted_eos_tail_reaches_training_loss`，复现完全相同的 5 个子用例断言失败（5.141 s）；这些依赖旧极端 Softplus 尾部/巨阶段权重梯度恢复，R04 已换普通原生 Softplus，R23 将按普通稳定 EOS 契约统一迁移。未改变其余 EOS 测试预期或容差来隐藏失败，不列为新增目标设备待验。R21 退役的 pair 精确舍入/联合方向测试由普通公式、原参数两侧一阶梯度和真实模型一阶梯度用例替代；不要求专用混合高阶 AD。未运行完整工程历史测试。
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0。通过现有 `python diagnose.py train --config configs/smoke.yaml --device cpu --ema-device cpu --updates 1 --skip-generation` 实际完成 EC-371 CPU smoke，`status=completed`，版本 4.1.371，995171 参数，h0=0.02；sample_004（64 点、1 板）、sample_005（3 点、2 板），5 次 decode step、2 次 backward、1 次 AdamW step、Weight EMA 更新。总 loss `0.4004482925`、Plate `0.2877392992`、EOS `1.1270900369`、grad_norm `0.2804075181`、加权厚度 `0.0035990886`、原尺度厚度 MAE `0.0037496442`。loss/Plate/EOS 与 EC-370 按记录精度一致，grad_norm 为普通 FP32 舍入差异。update interval `1.203 s`（2 CPU threads，不作性能比较）。生成跳过，临时输出不打包。
+
+**边界：** 目标 Windows/CUDA BF16、正式容量和真实长序列资源/学习、自主 EOS、真实库、部署/日志及 R11 剩余事项继续统一验收；本环境 CUDA 不可用，`plyfile` / `tensorboard` 未安装。目标运行合并确认选中 D4/匹配的普通 FP32 代价、原参数与跨步梯度及实际显存/吞吐。无需验证已退役的极端补偿和专用高阶 AD。当前未发现本轮普通训练核心阻塞；尚有独立 Plate 集合归约、EOS 后端以及 R24 旧辅助清理任务，不宣称全项目通过或已学习。
+
+**下一轮：** R22 / EC-372 / v4.1.372，Plate 集合归约与阶段权重：从选中 live total 直接 FP32 mean 与阶段系数乘法，保留脱图 corner/weighted thickness/MAE 指标，移除独立集合归约的 legacy 缩放/自定义反向；R23 再完成 EOS 原生化。
+
+---
+
 ## R20 / EC-370 · 全局 Hungarian 及有界矩阵
 
 **生产变化：**

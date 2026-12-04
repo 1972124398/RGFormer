@@ -42,6 +42,12 @@ Native FP32 weighted message products and reductions completed ordinary CPU valu
 
 Native FP32 affine and complementary fusion, feature-dtype grouped residual gates, independent learned group parameters, both feature input gradients, mixed/empty masks, checkpoint and disabled paths passed the focused CPU tests. One real CPU AdamW/Weight EMA update completed with baseline-matching loss and gradient norm. Public gate affine/fusion exceptional cancellation and tail/higher-AD recovery are retired, not pending validation. Geometry EMA's private composite backward remains scheduled for R47–R48. During the existing target Windows/CUDA BF16 and production-capacity runs, confirm ordinary group-gate and FP32 fusion dtype transitions, two-branch gradients and real padding behavior; no new extreme-gradient validation is requested. The full historical suite and a fresh strict-load comparison were not run. CUDA is unavailable; `plyfile` and `tensorboard` are absent, so existing target deployment/logging tasks remain open. Real learning, autonomous EOS and formal capacity remain unverified.
 
+## R21 / EC-371 · 匹配后普通可微重算
+
+配对工作区已退役：共享普通 FP32 角点差值/径向/D4、脱图全局索引及四个原 live 向量的真实重算与普通梯度、原参数两侧及实际 N+1 FP32/BF16 checkpoint、实际 512 板矩阵/匹配和一次真实 AdamW/Weight EMA update 有 CPU 证据。相关套件 48 个方法通过，1 CUDA 跳过，两个独立 EOS 极端尾部测试方法的 5 个子用例失败在未修改 EC-370 原版完全复现，留 R23 既定 EOS 原生化处理，不新增历史极端专项待验；R22–R24 是代码施工任务。
+
+在目标 Windows/CUDA BF16、正式容量和真实训练中合并确认实际 selected live 重算、原参数/自身历史梯度、匹配矩阵与选中成本、二维 tile/host 路径及真实显存吞吐。CUDA 不可用，`plyfile` / `tensorboard` 缺失，生成跳过，未执行完整历史工程测试。真实工业数据、学习、自主 EOS、部署/日志和 R11 既有待验继续开放。
+
 ## R20 / EC-370 · 全局 Hungarian 及有界矩阵
 
 本轮 19 项直接相关及过渡 CPU 测试最终通过，实际 512 板默认 host 阈值、不同分块完整矩阵、一次全局 SciPy 匹配、非有限拒绝、原参数梯度及真实 EC-370 CPU AdamW/Weight EMA update 已有证据（生成跳过）。旧 EC-369 厚度专项残留断言在原版上复现，已按 R19 原生 FP32 厚度契约修正，非 R20 核心缺陷。阶段工作区收敛后仍保留的角点/阶段/EOS 旧辅助继续 R21–R24 迁移，不新增历史极端验证任务。
