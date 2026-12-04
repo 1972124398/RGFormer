@@ -1,3 +1,31 @@
+# RGFormer 施工证据 · v4.1.332 / EC-332
+
+## EC-332：主中面最近距离的逐目标有限性认证与混合候选精确回退
+
+当前基线：v4.1.332 / EC-332；输入 v4.1.331 / `7d3c185991ae9e876613b0afbd7443cd86840476`（ZIP SHA256 `17a337b9144496ea7aeb86ed909dcab8a841baacba28755af591541b9886688c`）；下一次有效生产修复为 EC-333。
+
+**本轮生产优化：主中面最近距离的逐目标有限性认证与混合候选精确回退。** 依据 DESIGN §7.1–7.3，EC-331 的实际平面点区间在任一目标的坐标或范数上界不确定时整块放弃筛选，导致其他已可安全拒绝的目标进入精确计算。EC-332 将原向外舍入及有限性认证改为逐目标判断：仅认证行计算原保守残差下界，未认证行以内部负无穷哨兵保留（并非物理距离）；全部未认证时仍返回原 None。整块 dense 路径与父组继承只拒绝下界严格超过现有精确上界的已认证目标；混合叶组对保留的完整点组和候选按原精确核计算，不选新种子、不跳过零距离点，保持实际范围错误、原序回写、中心/旋转/尺寸及补偿字对齐。全部认证时保持旧种子及叶更新；原整板种子、积分点、取消检查、缓存、C/Q/F、双向距离、容差、best、材料 IoU、正式网络/训练/配置及数据规范不变。
+
+**实测与验证状态：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5。新增1项混合叶组专项及3项直接相关既有专项共4项通过（0.047s）；全新进程 `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation` 共111项，110通过、1项 CUDA BF16 设备条件跳过、0失败/错误，17.560s，退出码0。实际输入 EC-331 与修改后 EC-332 生产 `_surface_block_minimum` 在默认16×16点网格、128块同向目标（2个极端有限但区间未认证目标、1个可能改善目标、125个认证分离目标）、人工给定0.25及部分0的已知上界上，精确点板对32768→768（减少97.65625%），窄相位均8次，256个最短距离位模式一致，SHA256 `507fb26740df11bc66919522d7c6b7db7aaee9666bf2ca202d97270795d7db54`。专项另覆盖真实混合旋转补偿、交错目标顺序、奇数点组、边界相等、全部未认证、零上界仍执行不确定行及真实范数/坐标溢出；全套相关回归包括共享评价。该合成单块计数不是实际端到端速度、RSS 或训练收益；未做墙钟性能对比。非项目 spreadsheet runtime 启动预热告警未影响 unittest 实际退出码。
+
+**剩余边界：** 逐目标有限性认证及负无穷哨兵是内部保守搜索策略，不是新的物理距离、几何容差或生成限制；沿用原点块/目标数量及树工作准入。收益限于实际到达、同时具有不确定行和可严格排除的认证行的块；全认证或全不确定、低选择性时无新增拒绝，逐行布尔归约与混合压缩有额外成本，最坏复杂度不变。不改变此前整板筛选、全局零距离短路或已存在的范围语义；不声称修复所有浮点边界。目标 Windows/Python3.11/PyTorch2.10.0 cu128、CUDA BF16、真实长模型/数据库、实际几何评分耗时和 RSS、完整 test_core、TensorBoard/第三方 PLY 与 P5 集中待验；保留 EC-01 至 EC-331 全部有效待验。
+
+### 生产实现及专项入口
+
+- `rgformer/metrics.py::_surface_tile_lower`：逐目标认证两项投影、加法及未截断范数上界；混合银行只对认证行计算原下界，按原索引回填。
+- `_surface_point_tiles` 与 `_surface_block_minimum`：严格比较保留未认证行；混合叶组对全部原叶点和剩余目标直接走精确核，避免新增种子或零距离点短路隐藏失败。
+- `tests/geometry_metrics.py`：新增混合叶组实际专项；更新两项原本针对整块回退的工作量断言，保留原有限性、误差和取消覆盖。
+- 自主选择本 EC：修复 EC-331 遇到混合范围目标时不必要的全块精确工作，不更改正式评分数学或新增工程性门禁。
+
+- `tests.geometry_metrics.TestSurfaceMetrics.test_surface_mixed_certificates_preserve_full_uncertain_leaf`
+- `tests.geometry_metrics.TestSurfaceMetrics.test_surface_dense_query_interval_keeps_compensated_and_uncertain_rows`
+- `tests.geometry_metrics.TestSurfaceMetrics.test_surface_candidate_tree_empty_equal_and_uncertain_subtrees`
+- `tests.geometry_metrics.TestSurfaceMetrics.test_surface_tile_uncertain_ranges_and_cancel`
+- `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`
+- `python -m unittest -v test_core（统一待验）`
+
+---
+
 # RGFormer 施工证据 · v4.1.331 / EC-331
 
 ## EC-331：主中面最近距离的平面点组树保守候选继承

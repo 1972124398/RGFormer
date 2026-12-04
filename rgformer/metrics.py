@@ -1184,7 +1184,9 @@ def _surface_tile_lower(local, center_local, relative, half, center_tail=None,
     This encloses both the rounded narrow phase and the final addition's
     exact boundary residual, including a fused product and sum. Do not
     construct world coordinates or change the rotation.
-    Return None for any uncertain range, preserving the full narrow phase.
+    Return nonnegative rejection bounds for certified rows and -inf for
+    uncertain rows, which must remain exact candidates. Return None when
+    no row can be certified. The sentinel is never a seed distance.
     """
     lo, hi = local[:, :2].min(axis=0), local[:, :2].max(axis=0)
     with np.errstate(over="ignore", invalid="ignore", under="ignore"):
@@ -1214,23 +1216,35 @@ def _surface_tile_lower(local, center_local, relative, half, center_tail=None,
                              np.nextafter(lower + center_tail, -np.inf), lower)
             upper = np.where(center_tail > 0.,
                              np.nextafter(upper + center_tail, np.inf), upper)
-        # If the actual coordinate or norm could overflow, retain the
-        # original full tile computation rather than mask an error with
-        # a newly chosen seed or pruning decision.
+        # Certify the full coordinate and norm range per target. One
+        # uncertain rectangle must not disable independent certificates
+        # for every other rectangle in this tile.
         max_abs = np.maximum(np.abs(lower), np.abs(upper))
         norm_upper = np.nextafter(_norm3(max_abs), np.inf)
-        certain = (np.isfinite(low).all() and np.isfinite(high).all()
-                   and np.isfinite(lower).all() and np.isfinite(upper).all()
-                   and np.isfinite(norm_upper).all())
-        if not certain:
+        certain = (np.isfinite(low).all(axis=(1, 2))
+                   & np.isfinite(high).all(axis=(1, 2))
+                   & np.isfinite(lower).all(axis=1)
+                   & np.isfinite(upper).all(axis=1)
+                   & np.isfinite(norm_upper))
+        if not certain.any():
             return None
+        all_certain = certain.all()
+        if not all_certain:
+            # Do not pass nonfinite intervals into the residual bound
+            # calculation. Restore the bounds at their original indices.
+            lower, upper, half = lower[certain], upper[certain], half[certain]
         # The interval's minimum absolute value is zero if it crosses
         # zero, otherwise the nearer endpoint. Combine the independent
         # residual lower bounds conservatively in the Euclidean metric.
         absolute = np.maximum(np.maximum(lower, -upper), 0.)
         planar = np.maximum(
             np.nextafter(absolute[:, :2] - half, -np.inf), 0.)
-        return _surface_residual_lower(planar, absolute[:, 2])
+        bound = _surface_residual_lower(planar, absolute[:, 2])
+        if all_certain:
+            return bound
+        result = np.full(len(certain), -np.inf, dtype=np.float64)
+        result[certain] = bound
+        return result
 
 
 def _surface_select_targets(bank, index):
@@ -1264,8 +1278,8 @@ def _surface_point_tiles(local, cancelled, bank=None, nearest=None):
             # Current minima are actual distances to already visited
             # rectangles, not lower bounds or estimates. Their maximum
             # bounds every point in this subtree, and later minima can
-            # only decrease. If any interval is uncertain, inherit the
-            # entire bank so the original leaf fallback remains reachable.
+            # only decrease. Uncertain rows have no rejection bound;
+            # inherit them alongside any certified possible improvers.
             upper = nearest[ids].max()
             if np.isfinite(upper):
                 lower = _surface_tile_lower(points, *candidates)
@@ -1353,6 +1367,16 @@ def _surface_block_minimum(local, nearest, center_local, relative, half, cancell
             continue
         keep = lower <= current.max()
         if not keep.any():
+            continue
+        if np.any(lower == -np.inf):
+            # A mixed certificate retains the old dense fallback for all
+            # uncertain rows and certified possible improvers. In
+            # particular, do not choose a new seed or drop zero-minimum
+            # points: their reached uncertain distances may still fail.
+            if not keep.all():
+                candidates = _surface_select_targets(candidates, keep)
+            result[ids] = np.minimum(current, _surface_distances(
+                points, *candidates).min(axis=1))
             continue
         seed = int(np.argmin(lower))
         sl = slice(seed, seed+1)

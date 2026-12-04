@@ -1602,8 +1602,8 @@ class TestSurfaceMetrics(unittest.TestCase):
         self.assertLess(sum(pairs),len(local)*len(c))
 
         # Strict equality cannot reject a potentially competitive target.
-        # One uncertain norm also disables the new screen for the entire
-        # reached dense block, retaining the original finite/error result.
+        # EC-332 also retains an uncertain norm without disabling the
+        # certificates for unrelated targets in the reached dense block.
         r = np.broadcast_to(np.eye(3),(64,3,3)).copy()
         c = np.full((64,3),0.)
         c[:,0] = 4.
@@ -1621,7 +1621,7 @@ class TestSurfaceMetrics(unittest.TestCase):
               patch.object(metrics,"_surface_distances",new=observe)):
             actual = metrics._surface_block_minimum(local,upper.copy(),c,r,h,None)
         np.testing.assert_array_equal(actual,upper)
-        self.assertEqual(pairs,[len(local)*len(c)])
+        self.assertEqual(pairs,[2*len(local)])
         c[-1] = [1.275e308,1.275e308,0.]
         with np.errstate(over="ignore",invalid="ignore",under="ignore"):
             with self.assertRaisesRegex(GeometryEvaluationError,"finite rectangle distance"):
@@ -2038,14 +2038,16 @@ class TestSurfaceMetrics(unittest.TestCase):
         np.testing.assert_array_equal(metrics._surface_block_minimum(
             points, upper.copy(), *bank[:3], None, *bank[3:]), expected)
 
-        # One uncertain row forces the original all-row leaf fallback.
-        # It may not disappear just because another coordinate is distant.
+        # One uncertain row must survive every parent/leaf screen.
+        # The independently certified distant rows need not follow it.
         c[:] = [0., 0., 2.]
         c[-1] = [np.finfo(np.float64).max, 0., 2.]
         ct.fill(0.)
         rt.fill(0.)
         upper.fill(.25)
-        self.assertIsNone(metrics._surface_tile_lower(points, *bank))
+        lower = metrics._surface_tile_lower(points, *bank)
+        self.assertTrue(np.all(lower[:-1] > upper[0]))
+        self.assertEqual(lower[-1], -np.inf)
         with (np.errstate(over="raise", invalid="raise", under="ignore"),
               patch.object(metrics, "_surface_distances",
                            wraps=metrics._surface_distances) as narrow):
@@ -2053,7 +2055,7 @@ class TestSurfaceMetrics(unittest.TestCase):
                 points, upper.copy(), *bank[:3], None, *bank[3:])
         np.testing.assert_array_equal(actual, upper)
         self.assertEqual(sum(len(call.args[0]) * len(call.args[1])
-                             for call in narrow.call_args_list), len(points) * len(c))
+                             for call in narrow.call_args_list), len(points))
 
         # A real overflowing local coordinate in a reached row must fail.
         c[-1, 0] = 1.3e308
@@ -2073,6 +2075,76 @@ class TestSurfaceMetrics(unittest.TestCase):
                 metrics._surface_block_minimum(
                     points, upper.copy(), *bank[:3], lambda: screen.call_count > 0,
                     *bank[3:])
+
+    def test_surface_mixed_certificates_preserve_full_uncertain_leaf(self):
+        from rgformer import metrics
+
+        # Use real local transforms, including rotation compensation,
+        # with interleaved safe far, competitive and uncertain targets.
+        rng = np.random.Generator(np.random.PCG64(332))
+        points = np.column_stack((rng.uniform(-1., 1., (257, 2)), np.zeros(257)))
+        points[0] = [0., 0., 0.]
+        centers = np.zeros((128, 3))
+        centers[:, 2] = 4.
+        frame = rotation(.37, -.64)
+        rotations = np.array([rotation(.37 + .001*j, -.64 + .002*j)
+                              for j in range(len(centers))])
+        centers = centers @ frame.T
+        c, r, ct, rt = metrics._local_transform(
+            np.zeros(3), frame, centers, rotations, with_tails=True)
+        h = np.full((len(c), 2), .04)
+        self.assertTrue(np.any(rt))
+        # Keep a real near rectangle and two uncertain rows in distinct
+        # positions. The near rectangle can improve nonzero minima.
+        c[17] = [0., 0., .01]
+        c[3] = [np.finfo(np.float64).max, 0., 0.]
+        c[102] = [-np.finfo(np.float64).max, 0., 0.]
+        # A large local rectangle keeps the competitive row in every leaf;
+        # the other small rectangles still admit the spatial tree.
+        h[17] = 2.
+        ct[17] = [2.**-58, 0., 0.]
+        bank = c, r, h, ct, rt
+        # Compare the mixed bounds against independently computed rows:
+        # each certified result must be identical to its isolated value.
+        lower = metrics._surface_tile_lower(points, *bank)
+        uncertain = np.array([3, 102])
+        np.testing.assert_array_equal(np.flatnonzero(np.isneginf(lower)), uncertain)
+        for j in (0, 17, 63, 127):
+            isolated = tuple(a[j:j+1] for a in bank)
+            np.testing.assert_array_equal(
+                lower[j:j+1], metrics._surface_tile_lower(points, *isolated))
+        all_uncertain = tuple(a[uncertain] for a in bank)
+        self.assertIsNone(metrics._surface_tile_lower(points, *all_uncertain))
+
+        upper = np.full(len(points), .25)
+        upper[::3] = 0.
+        original = metrics._surface_distances
+        with np.errstate(over="raise", invalid="raise", under="ignore"):
+            exact = original(points, *bank)
+            expected = np.minimum(upper, exact.min(axis=1))
+            self.assertTrue(np.any(expected < upper))
+            seen = []
+            def observe(p, *candidate):
+                # The mixed fallback must not seed, drop zero minima, or
+                # misalign the five arrays while compacting the bank.
+                for a, b in zip(candidate, bank):
+                    np.testing.assert_array_equal(a, b[[3, 17, 102]])
+                seen.extend(p.copy())
+                return original(p, *candidate)
+            with patch.object(metrics, "_surface_distances", new=observe):
+                actual = metrics._surface_block_minimum(
+                    points, upper.copy(), *bank[:3], None, *bank[3:])
+        np.testing.assert_array_equal(actual.view(np.uint64), expected.view(np.uint64))
+        np.testing.assert_array_equal(
+            np.array(sorted(map(tuple, seen))), np.array(sorted(map(tuple, points))))
+
+        # An uncertain row whose exact coordinate norm really overflows
+        # must still raise, even when a point already has a zero minimum.
+        c[3] = [1.275e308, 1.275e308, 0.]
+        with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+            with self.assertRaisesRegex(GeometryEvaluationError, "finite rectangle distance"):
+                metrics._surface_block_minimum(
+                    points, np.zeros(len(points)), *bank[:3], None, *bank[3:])
 
     def test_surface_streamed_large_target_bank_and_release(self):
         from rgformer import metrics

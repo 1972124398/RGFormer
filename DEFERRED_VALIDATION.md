@@ -1,6 +1,6 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.331 / EC-331。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.332 / EC-332。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
@@ -3195,3 +3195,22 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu（CUDA 不可用），Geometry EMA �
 - `tests.geometry_metrics.TestSurfaceMetrics.test_surface_candidate_tree_empty_equal_and_uncertain_subtrees`
 - `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`
 - `python -m unittest -v test_core`（统一待验）
+
+
+## EC-332 · 主中面最近距离的逐目标有限性认证与混合候选精确回退
+
+**实测与验证状态：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5。新增1项混合叶组专项及3项直接相关既有专项共4项通过（0.047s）；全新进程 `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation` 共111项，110通过、1项 CUDA BF16 设备条件跳过、0失败/错误，17.560s，退出码0。实际输入 EC-331 与修改后 EC-332 生产 `_surface_block_minimum` 在默认16×16点网格、128块同向目标（2个极端有限但区间未认证目标、1个可能改善目标、125个认证分离目标）、人工给定0.25及部分0的已知上界上，精确点板对32768→768（减少97.65625%），窄相位均8次，256个最短距离位模式一致，SHA256 `507fb26740df11bc66919522d7c6b7db7aaee9666bf2ca202d97270795d7db54`。专项另覆盖真实混合旋转补偿、交错目标顺序、奇数点组、边界相等、全部未认证、零上界仍执行不确定行及真实范数/坐标溢出；全套相关回归包括共享评价。该合成单块计数不是实际端到端速度、RSS 或训练收益；未做墙钟性能对比。非项目 spreadsheet runtime 启动预热告警未影响 unittest 实际退出码。
+
+**剩余边界：** 逐目标有限性认证及负无穷哨兵是内部保守搜索策略，不是新的物理距离、几何容差或生成限制；沿用原点块/目标数量及树工作准入。收益限于实际到达、同时具有不确定行和可严格排除的认证行的块；全认证或全不确定、低选择性时无新增拒绝，逐行布尔归约与混合压缩有额外成本，最坏复杂度不变。不改变此前整板筛选、全局零距离短路或已存在的范围语义；不声称修复所有浮点边界。目标 Windows/Python3.11/PyTorch2.10.0 cu128、CUDA BF16、真实长模型/数据库、实际几何评分耗时和 RSS、完整 test_core、TensorBoard/第三方 PLY 与 P5 集中待验；保留 EC-01 至 EC-331 全部有效待验。
+
+- 在目标 Windows/NumPy 和真实长模型统一复验混合认证/全认证/全不确定、实际查询 dense 与树父组/叶组、交错候选、严格边界、补偿高低字、零上界、奇数尾组、极端有限及真实溢出；核对原精确点距、C/Q/F、双向距离、正式与独立评分及取消。
+- 记录真实模型混合认证出现率、精确点板对、端到端时间和峰值 RSS；不把合成单块计数外推为真实速度。此前全部有效待验及 P5 按原顺序统一验收。
+
+### 专项入口
+
+- `tests.geometry_metrics.TestSurfaceMetrics.test_surface_mixed_certificates_preserve_full_uncertain_leaf`
+- `tests.geometry_metrics.TestSurfaceMetrics.test_surface_dense_query_interval_keeps_compensated_and_uncertain_rows`
+- `tests.geometry_metrics.TestSurfaceMetrics.test_surface_candidate_tree_empty_equal_and_uncertain_subtrees`
+- `tests.geometry_metrics.TestSurfaceMetrics.test_surface_tile_uncertain_ranges_and_cancel`
+- `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`
+- `python -m unittest -v test_core（统一待验）`
