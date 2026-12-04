@@ -18,7 +18,8 @@ import math
 
 import torch
 
-from .components import fp32, gather_tokens
+from ._precision import fp32
+from .components import gather_tokens
 from ._fp32_words import (add_words as _covariance_add_words,
                          sum_words as _covariance_sum_words)
 from .geometry import (EPS, _mantissa_product_parts, _two_sum,

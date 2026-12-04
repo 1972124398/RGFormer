@@ -10,6 +10,10 @@ Completed in the available CPU environment: one real smoke training update throu
 
 Configuration resolution, sparse overrides, independent stages, legal disabled/zero-depth branches and strict checkpoint config loading were exercised on CPU. The existing CPU smoke diagnostic completed one additional real optimizer update with R01-matching loss and gradient norm. No new target-only validation category is introduced; the device/BF16, production capacity, learning, generation and deployment items below remain open.
 
+## R03 completion note
+
+CPU FP32/BF16 ordinary backward, frozen-Decoder input-gradient propagation, native non-reentrant RNG restoration, chunked attention and dual-memory replay, controlled EOS generation and an actual smoke AdamW/Weight EMA update completed. The shared sample autocast and FP32 geometry context preserve the previous dtype contracts. The former checkpoint+forward AD/private-level capability is retired by plan, not a pending validation. In the target environment, verify the same FP32/BF16 ordinary backward and RNG preservation with checkpoint enabled/disabled, including a stage-frozen child, using the planned real training and capacity runs below. CUDA is unavailable in the construction environment; no formal GPU memory/performance or autonomous learning claim is made.
+
 ## 1. 目标 Windows / CUDA 环境
 
 在目标机器确认：

@@ -22,6 +22,8 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader, Dataset, Sampler
 
+from ._precision import fp32
+
 from .geometry import spatial_squared_distance_key
 from .runtime_errors import classify_execution_error
 from .numeric_contract import MAX_SEED
@@ -1989,7 +1991,7 @@ def spatial_sample(points: torch.Tensor, capacity: int, grid_resolution: int,
     if mask is not None and (mask.shape != (points.shape[0],)
                              or mask.dtype != torch.bool or mask.device != points.device):
         raise DataError("invalid sampling mask")
-    with torch.autocast(device_type=points.device.type, enabled=False):
+    with fp32(points):
         points = points.float()
         device = points.device
         # A large mask-less scan is already in ascending source order.

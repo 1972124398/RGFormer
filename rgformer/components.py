@@ -12,6 +12,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from ._precision import fp32
 from ._fp32_words import (_mantissa_product_parts, _two_sum, add_words, sum_words,
                           _accumulate_fp32_products, _carry_product_digits,
                           _round_fp32_radix, _round_scaled_fp32_radix,
@@ -20,10 +21,6 @@ from ._fp32_words import (_mantissa_product_parts, _two_sum, add_words, sum_word
                           _population_integer_moments, _round_fp32_joint_moment_vjp,
                           _round_fp32_std_vjp, _round_fp32_std_jvp,
                           _radix_magnitude, _unsigned_radix_product, _fp32_word_integer)
-
-
-def fp32(x: torch.Tensor):
-    return torch.autocast(device_type=x.device.type, enabled=False)
 
 
 def _activation_needs_analytic_ad(x: torch.Tensor) -> bool:

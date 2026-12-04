@@ -13,8 +13,9 @@ from torch.utils.checkpoint import checkpoint
 from ._activation_checkpoint import checkpoint_allowed
 from .attention import (SpatialAttention, prepare_attention_features,
                         prepare_attention_keys)
+from ._precision import fp32
 from .components import (ChannelAttention, GroupResidualGate, LayerScale, MLP,
-                         RangeSafeLayerNorm, SwiGLU, fp32, fp32_geometry_tanh,
+                         RangeSafeLayerNorm, SwiGLU, fp32_geometry_tanh,
                          masked_mean, zero_invalid)
 from .config import effective_module_gc
 from .convolution import ContinuousGeometryConvolution

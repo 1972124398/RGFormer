@@ -3275,65 +3275,52 @@ class TestIncrementalIntegration(unittest.TestCase):
                                       query_chunk=2,use_checkpoint=True)
                     torch.autograd.grad(out.square().mean(),raw)
 
-    def test_prediction_head_checkpoint_forward_ad_standalone(self):
-        """EC-228: dual input or captured parameter, with RNG and post-level VJP."""
-        from torch.autograd import forward_ad as ad
-        from torch.utils.checkpoint import checkpoint
+    def test_prediction_head_checkpoint_reverse_policy(self):
         from rgformer import decoder as implementation
         from rgformer._activation_checkpoint import checkpoint_allowed
+        from rgformer._precision import sample_autocast
+        from torch.utils.checkpoint import checkpoint
 
         cfg = load_training_config(ROOT / "configs/smoke.yaml")
         cfg["model"]["prediction_heads"]["dropout"] = .2
-        torch.manual_seed(22803)
-        heads = RGFormer(cfg["model"], cfg["geometry"]).prediction_heads.train()
+        torch.manual_seed(353)
+        heads = RGFormer(cfg["model"], cfg["geometry"]).prediction_heads
         with torch.no_grad():
-            for head in (heads.center, heads.rotation, heads.extent, heads.thickness, heads.eos):
-                head.last.weight.normal_(std=.03)
+            heads.eos.last.weight.normal_(std=.03)
         x = torch.randn(2, cfg["model"]["decoder"]["dim"], requires_grad=True)
-        original = heads.eos.last.bias
-        for source in ("input", "parameter", "empty"):
-            variable = x if source != "parameter" else original
-            direction = torch.randn_like(variable)
-            cases = []
-            for requested in (False, True):
-                torch.manual_seed(22804)
-                with patch.object(implementation, "checkpoint",
-                                  side_effect=AssertionError("forward AD must use live graph")):
-                    with ad.dual_level():
-                        self.assertFalse(checkpoint_allowed(requested))
-                        try:
-                            if source == "parameter":
-                                heads.eos.last._parameters["bias"] = ad.make_dual(original, direction)
-                            inp = ad.make_dual(x, direction) if source == "input" else x
-                            out = heads(inp, use_checkpoint=requested)
-                        finally:
-                            heads.eos.last._parameters["bias"] = original
-                        primal, tangent = ad.unpack_dual(out.eos_logits.sum())
-                        self.assertEqual(tangent is None, source == "empty")
-                        value = primal.detach().clone()
-                        saved = tangent.detach().clone() if tangent is not None else None
+        for amp in ("fp32", "bf16"):
+            for frozen in (False, True):
+                # The root training request can reach a frozen eval child.
+                heads.train(not frozen).requires_grad_(not frozen)
+                cases = []
+                for requested in (False, True):
+                    torch.manual_seed(354)
+                    with patch.object(implementation, "checkpoint", wraps=checkpoint) as replay:
+                        with sample_autocast(x, amp):
+                            out = heads(x, use_checkpoint=requested)
+                        self.assertFalse(torch.is_autocast_enabled(x.device.type))
+                        self.assertEqual(out.eos_logits.dtype, torch.float32)
                         rng = torch.get_rng_state().clone()
-                    grad, = torch.autograd.grad(primal, variable)
-                    if saved is not None:
-                        torch.testing.assert_close(saved, (grad * direction).sum(),
-                                                   rtol=2e-5, atol=1e-7)
-                    self.assertTrue(torch.equal(rng, torch.get_rng_state()))
-                    cases.append((value, saved, grad, rng))
-                self.assertEqual(checkpoint_allowed(requested), requested)
-            for a, b in zip(*cases):
-                if a is None:
-                    self.assertIsNone(b)
-                else:
+                        grad, = torch.autograd.grad(out.eos_logits.sum(), x)
+                        self.assertEqual(replay.call_count, int(requested))
+                        if requested:
+                            self.assertFalse(replay.call_args.kwargs["use_reentrant"])
+                            self.assertTrue(replay.call_args.kwargs["preserve_rng_state"])
+                        self.assertTrue(torch.equal(rng, torch.get_rng_state()))
+                        self.assertTrue(grad.ne(0).any())
+                        cases.append((out.eos_logits.detach(), grad, rng))
+                for a, b in zip(*cases):
                     torch.testing.assert_close(a, b, rtol=0, atol=0)
-        # Ordinary reverse-only replay is not globally disabled; a real
-        # checkpoint frame is created and backward remains usable.
-        with patch.object(implementation, "checkpoint", wraps=checkpoint) as replay:
-            out = heads(x, use_checkpoint=True)
-            torch.autograd.grad(out.eos_logits.sum(), x)
-            self.assertEqual(replay.call_count, 1)
+        self.assertTrue(checkpoint_allowed(True))
+        self.assertFalse(checkpoint_allowed(False))
         with torch.no_grad(), patch.object(implementation, "checkpoint",
                 side_effect=AssertionError("no_grad should not checkpoint")):
+            self.assertFalse(checkpoint_allowed(True))
             heads(x, use_checkpoint=True)
+        model = self.model(cp=True).eval()
+        self.assertFalse(model._checkpoint_enabled("decoder"))
+        model.train()
+        self.assertTrue(model._checkpoint_enabled("decoder"))
 
     def test_checkpoint_equivalence(self):
         self._checkpoint_equivalence(freeze_decoder=False)

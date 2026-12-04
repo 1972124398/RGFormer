@@ -15,6 +15,7 @@ import numpy as np
 from scipy.optimize import linear_sum_assignment
 import torch
 
+from ._precision import fp32, sample_autocast
 from .components import fp32_softplus, _softplus_jacobian_action
 from ._fp32_words import (_exact_six_product_sum, _exact_four_term_sum, _carry_product_digits,
                           _radix_magnitude, _round_fp32_radix)
@@ -199,7 +200,7 @@ class _RadialSmoothL1(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output):
         distance, beta_t = ctx.saved_tensors
-        with torch.autocast(device_type=distance.device.type, enabled=False):
+        with fp32(distance):
             small = distance < beta_t
             x = distance.masked_fill(~small, 0)
             upstream = grad_output.masked_fill(~small, 0)
@@ -323,7 +324,7 @@ def _weighted_thickness_action(distance, beta, h0, weight, direction):
     those of the established thickness VJP; do not differentiate the
     detached numerical value recovery.
     """
-    with torch.autocast(device_type=distance.device.type, enabled=False):
+    with fp32(distance):
         ratio = distance / h0
         small = ratio < beta
         slope = torch.where(small, ratio.masked_fill(~small, 0.) / beta, 1.)
@@ -408,7 +409,7 @@ class _NonnegativeMean(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output):
-        with torch.autocast(device_type=grad_output.device.type, enabled=False):
+        with fp32(grad_output):
             grad = grad_output / ctx.shape[ctx.dim]
             return grad.unsqueeze(ctx.dim).expand(ctx.shape), None
 
@@ -452,7 +453,7 @@ class _MixedUnitCornerMean(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output):
         half_units, = ctx.saved_tensors
-        with torch.autocast(device_type=grad_output.device.type, enabled=False):
+        with fp32(grad_output):
             g = grad_output.unsqueeze(-1)
             # Avoid multiplying g by 2 before dividing by the four
             # corners: that can overflow for an otherwise finite VJP.
@@ -533,7 +534,7 @@ class _TinyCornerRadial(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output):
         delta, active = ctx.saved_tensors
-        with torch.autocast(device_type=delta.device.type, enabled=False):
+        with fp32(delta):
             grad = _tiny_corner_vjp(delta, active, ctx.beta, grad_output[..., None])
             return grad, grad_output.masked_fill(active, 0.0), None, None
 
@@ -1157,7 +1158,7 @@ class _ExtendedSelectedCornerMean(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output):
         delta, scaled, wide = ctx.saved_tensors
-        with torch.autocast(device_type=delta.device.type, enabled=False):
+        with fp32(delta):
             vector = torch.where(wide[..., None], scaled, delta)
             scale, direction_units, length = _scaled_norm_parts(vector)
             distance = scale * length
@@ -1413,7 +1414,7 @@ def _plate_cost_matrix(pred: Plate, target: Plate, beta: float, h0: float,
     # discrete D4 selection and perform needless directional work per tile.
     pred = Plate(*(x.detach() for x in pred.as_dict().values()))
     target = Plate(*(x.detach() for x in target.as_dict().values()))
-    with torch.autocast(device_type=pred.center.device.type, enabled=False):
+    with fp32(pred.center):
         a = midplane_corners(pred, relative=True)
         b = midplane_corners(target, relative=True)
         pred_h, ref_h = pred.thickness[:, 0], target.thickness[:, 0]
@@ -1463,7 +1464,7 @@ def _matched_plate_terms(pred: Plate, target: Plate, beta: float, h0: float,
     """Elementwise paired costs, optionally with private stage working units."""
     _validate_pair(pred, target, matched=True)
     beta, h0, thickness_weight = _cost_parameters(beta, h0, thickness_weight)
-    with torch.autocast(device_type=pred.center.device.type, enabled=False):
+    with fp32(pred.center):
         corner_indices, permutations = _d4_indices(pred.center.device)
         a = midplane_corners(pred, relative=True)
         b = midplane_corners(target, relative=True)
@@ -1681,7 +1682,7 @@ class _StageCornerVJP(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output):
         delta, scaled, wide = ctx.saved_tensors
-        with torch.autocast(device_type=delta.device.type, enabled=False):
+        with fp32(delta):
             # Reuse exactly the same selected eighth-unit vector for
             # overflowing components as the original extended D4 VJP.
             # Its units affect the slope, not the physical gradient edge.
@@ -1759,7 +1760,7 @@ class _StageThicknessVJP(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output):
         distance, beta, h0, weight = ctx.saved_tensors
-        with torch.autocast(device_type=distance.device.type, enabled=False):
+        with fp32(distance):
             finite = torch.isfinite(distance) & torch.isfinite(grad_output)
             rm, re, bm, be, hm, he, wm, we, small = _thickness_binary_parts(
                 distance, beta, h0, weight, finite)
@@ -1990,7 +1991,7 @@ class _StageEOSVJP(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output):
         logits, = ctx.saved_tensors
-        with torch.autocast(device_type=logits.device.type, enabled=False):
+        with fp32(logits):
             signed = torch.cat((logits[:-1], -logits[-1:]))
             # Match the existing FP32 Softplus derivative, including the
             # threshold=20 linear branch and the extreme negative tail.
@@ -2312,7 +2313,7 @@ def _ordinary_corner_direction(selected, stage_weight):
 
 def _corner_direction_action(selected, *, stage_weight=None):
     """Fixed-selection JVP retaining the ordinary live mixed-AD graph."""
-    with torch.autocast(device_type=selected.vector.device.type, enabled=False):
+    with fp32(selected.vector):
         ordinary, finite = _ordinary_corner_direction(selected, stage_weight)
         with torch.no_grad():
             recovered = _recover_corner_direction(selected, stage_weight)
@@ -2436,7 +2437,7 @@ def _ordinary_thickness_stage_direction(distance, tangent, stage_weight, beta, h
 
 def _thickness_stage_direction(distance, tangent, stage_weight, beta, h0, weight):
     """Joint thickness action with a live ordinary mixed-AD graph."""
-    with torch.autocast(device_type=distance.device.type, enabled=False):
+    with fp32(distance):
         ordinary = _ordinary_thickness_stage_direction(
             distance, tangent, stage_weight, beta, h0, weight)
         if weight == 0.:
@@ -2583,7 +2584,7 @@ def _joint_plate_pair_direction(selected, distance, tangent, live, beta, h0, wei
             or distance.shape != tangent.shape or distance.shape != live.shape
             or float(np.float32(selected.beta)) != float(np.float32(beta))):
         raise ValueError("joint paired direction requires aligned selected geometry")
-    with torch.autocast(device_type=distance.device.type, enabled=False):
+    with fp32(distance):
         recovered = _recover_joint_plate_pair_direction(
             selected, distance, tangent, live, beta, h0, weight)
         if torch.is_grad_enabled() and live.requires_grad:
@@ -2598,7 +2599,7 @@ def _joint_plate_stage_direction(selected, distance, tangent, stage_weight,
             selected.vector.numel() != 12 * distance.numel() or
             distance.shape != tangent.shape):
         raise ValueError("joint Plate direction requires matching stage geometry and beta")
-    with torch.autocast(device_type=distance.device.type, enabled=False):
+    with fp32(distance):
         corner, finite = _ordinary_corner_direction(selected, stage_weight)
         finite = finite & torch.isfinite(distance).all() & torch.isfinite(tangent).all()
         # Explicitly preserve the previous per-term propagation for genuine
@@ -2677,7 +2678,7 @@ def _balanced_eos_direction(logits, tangent, weight):
     terms, ADD count, half coefficient and stage weight. True nonfinite
     operands keep ordinary propagation; no finiteization or new objective.
     """
-    with torch.autocast(device_type=logits.device.type, enabled=False):
+    with fp32(logits):
         signed, direction = _signed_eos_direction(logits, tangent)
         ordinary = _ordinary_eos_direction(signed, direction, weight)
         if not math.isfinite(float(np.float32(weight))):
@@ -2895,7 +2896,7 @@ def _sample_joint_direction(selected, distance, tangent, logits, eos_tangent,
                  selected.vector.shape != selected.tangent.shape or
                  float(np.float32(selected.beta)) != float(np.float32(beta))))):
         raise ValueError("joint sample direction requires the same matched and ADD count")
-    with torch.autocast(device_type=logits.device.type, enabled=False):
+    with fp32(logits):
         signed, direction = _signed_eos_direction(logits, eos_tangent)
         finite = torch.isfinite(signed).all() & torch.isfinite(direction).all()
         if selected is not None:
@@ -2959,7 +2960,7 @@ def balanced_eos_bce(eos_logits: Sequence[torch.Tensor]) -> torch.Tensor:
     """Equal weight for the ADD group and the single terminal EOS."""
     if len(eos_logits) < 2:
         raise ValueError("balanced EOS requires at least one ADD and one EOS")
-    with torch.autocast(device_type=eos_logits[0].device.type, enabled=False):
+    with fp32(eos_logits[0]):
         return _balanced_eos(_eos_vector(eos_logits))
 
 
@@ -2998,8 +2999,7 @@ def sample_training_loss(model, points: torch.Tensor, point_mask: torch.Tensor,
     pred_plates, pred_raw, eos_logits = [], [], []
     # A fresh autocast scope for exactly one encode and all N+1 steps.
     # The same implementation also runs small CPU diagnostics.
-    with torch.autocast(device_type=points.device.type, dtype=torch.bfloat16,
-                        enabled=(amp == "bf16")):
+    with sample_autocast(points, amp):
         with phase("train.encode"):
             memory = model.encode(points, point_mask)
             state = model.init_decode_state(memory)
@@ -3021,7 +3021,7 @@ def sample_training_loss(model, points: torch.Tensor, point_mask: torch.Tensor,
     # The autograd graph still owns everything needed by the actual losses.
     del memory, state, out, prev, pred_raw
 
-    with torch.autocast(device_type=points.device.type, enabled=False):
+    with fp32(points):
         pred = stack_plates(pred_plates)
         del pred_plates
         with phase("train.match"):

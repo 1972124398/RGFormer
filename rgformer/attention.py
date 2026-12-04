@@ -15,7 +15,8 @@ from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.utils.checkpoint import checkpoint
 
 from ._activation_checkpoint import checkpoint_allowed
-from .components import MLP, fp32, zero_invalid
+from ._precision import fp32
+from .components import MLP, zero_invalid
 from .geometry import spatial_norm
 
 

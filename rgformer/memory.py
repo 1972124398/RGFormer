@@ -15,7 +15,8 @@ from torch.utils.checkpoint import checkpoint
 from ._activation_checkpoint import checkpoint_allowed
 from ._softmax_contraction import softmax_weighted_sum
 from .attention import AttentionKeyLayout
-from .components import (MLP, RangeSafeLayerNorm, fp32, fp32_weighted_sum, gather_tokens,
+from ._precision import fp32
+from .components import (MLP, RangeSafeLayerNorm, fp32_weighted_sum, gather_tokens,
                          masked_softmax, zero_invalid)
 from .data import derive_seed, sample_batched
 from .neighborhood import (_DISTANCE_MODES, _direct_knn_repair_possible,

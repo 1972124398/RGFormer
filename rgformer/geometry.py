@@ -11,6 +11,7 @@ from collections.abc import Mapping, Sequence
 import torch
 from torch.nn import functional as F
 
+from ._precision import fp32
 from .components import (fp32_softplus, _repair_selected_product_sum,
                          _stored_fp32_nonzero, _SelectedGradientValues)
 from ._fp32_words import (_two_sum, _mantissa_product_parts, add_words, sum_words,
@@ -183,7 +184,7 @@ class _SpatialNorm(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output):
         x, scale, scaled, length = ctx.saved_tensors
-        with torch.autocast(device_type=x.device.type, enabled=False):
+        with fp32(x):
             # Saved intermediates from custom forward do not carry an
             # autograd graph. Recompute only for higher-order derivatives,
             # so ordinary training reuses the forward numerical units.
@@ -194,7 +195,7 @@ class _SpatialNorm(torch.autograd.Function):
     @staticmethod
     def jvp(ctx, dx):
         (x,) = ctx.saved_tensors
-        with torch.autocast(device_type=x.device.type, enabled=False):
+        with fp32(x):
             return _norm_jvp(x, dx)
 
 
@@ -207,7 +208,7 @@ def spatial_norm(delta: torch.Tensor, *, keepdim: bool = False) -> torch.Tensor:
     Zero vectors have zero gradient. Subnormal directions are combined\n    with the upstream gradient before final rounding. Actual FP32 input\n    and result limits still apply; non-finite forward values remain visible.
     This does not replace the configured cdist/topk neighbor selection.
     """
-    with torch.autocast(device_type=delta.device.type, enabled=False):
+    with fp32(delta):
         x = delta.float()
         if _needs_spatial_ad(x):
             result = _SpatialNorm.apply(x)
@@ -245,7 +246,7 @@ class _SpatialNormHalfUnits(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output, _grad_units):
         x, scale, scaled, length, half_units = ctx.saved_tensors
-        with torch.autocast(device_type=x.device.type, enabled=False):
+        with fp32(x):
             if torch.is_grad_enabled():
                 scale, scaled, length = _scaled_norm_parts(x)
             # Use the original components, including tiny directions that
@@ -256,7 +257,7 @@ class _SpatialNormHalfUnits(torch.autograd.Function):
     @staticmethod
     def jvp(ctx, dx):
         x, half_units = ctx.saved_tensors
-        with torch.autocast(device_type=x.device.type, enabled=False):
+        with fp32(x):
             return _norm_jvp(x, dx, half_units), None
 
 
@@ -270,7 +271,7 @@ def spatial_norm_half_units(delta: torch.Tensor) -> tuple[torch.Tensor, torch.Te
     """
     if delta.shape[-1] != 3:
         raise ValueError("half-unit spatial norm requires three components")
-    with torch.autocast(device_type=delta.device.type, enabled=False):
+    with fp32(delta):
         x = delta.float()
         if _needs_spatial_ad(x):
             value, half_units = _SpatialNormHalfUnits.apply(x)
@@ -452,7 +453,7 @@ class _ScaledUnitize(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output):
         x, units, length = ctx.saved_tensors
-        with torch.autocast(device_type=x.device.type, enabled=False):
+        with fp32(x):
             if torch.is_grad_enabled():
                 # Forward intermediates are detached inside custom autograd.
                 # Recompute the norm for ordinary higher-order derivatives.
@@ -462,7 +463,7 @@ class _ScaledUnitize(torch.autograd.Function):
     @staticmethod
     def jvp(ctx, dx, _dunits, _dsafe):
         x, units, length = ctx.saved_tensors
-        with torch.autocast(device_type=x.device.type, enabled=False):
+        with fp32(x):
             # The normalization Jacobian is symmetric. Use the same
             # original-component tangent projection, not derivatives of
             # the detached scale or the rounded normalized output.
@@ -496,7 +497,7 @@ def rotation_6d_to_matrix(raw: torch.Tensor) -> torch.Tensor:
     """Columns are u, v, n; ties in fallback axes are resolved x/y/z."""
     if raw.ndim < 1 or raw.shape[-1] != 6:
         raise ValueError("rotation raw must end in six components")
-    with torch.autocast(device_type=raw.device.type, enabled=False):
+    with fp32(raw):
         raw = raw.float()
         a, b = raw[..., :3], raw[..., 3:]
         x_axis = torch.zeros_like(a)
@@ -525,14 +526,14 @@ def rotation_6d_to_matrix(raw: torch.Tensor) -> torch.Tensor:
 
 def positive_size(raw: torch.Tensor, size_floor: float) -> torch.Tensor:
     _validate_floor(size_floor)
-    with torch.autocast(device_type=raw.device.type, enabled=False):
+    with fp32(raw):
         return fp32_softplus(raw) + size_floor
 
 
 def size_initial_bias(size: torch.Tensor, size_floor: float) -> torch.Tensor:
     """Stable inverse Softplus with the specified floor-relative bias."""
     _validate_floor(size_floor)
-    with torch.autocast(device_type=size.device.type, enabled=False):
+    with fp32(size):
         size = size.float()
         if not bool(torch.isfinite(size).all() & (size > 0).all()):
             raise ValueError("initial sizes must be finite and positive")
@@ -547,7 +548,7 @@ def parameterize_plate(raw: torch.Tensor, size_floor: float) -> Plate:
     """
     if raw.ndim != 2 or raw.shape[-1] != 12:
         raise ValueError("geometry_raw must be [B,12]")
-    with torch.autocast(device_type=raw.device.type, enabled=False):
+    with fp32(raw):
         raw = raw.float()
         return Plate(raw[:, :3], rotation_6d_to_matrix(raw[:, 3:9]),
                      positive_size(raw[:, 9:11], size_floor),
@@ -568,12 +569,12 @@ def take_plates(plates: Plate, indices: torch.Tensor) -> Plate:
 
 def local_to_world(plate: Plate, points: torch.Tensor) -> torch.Tensor:
     """Local points [...,K,3] to world; R stores column axes."""
-    with torch.autocast(device_type=points.device.type, enabled=False):
+    with fp32(points):
         return points.float() @ plate.rotation.float().transpose(-1, -2) + plate.center.float().unsqueeze(-2)
 
 
 def world_to_local(plate: Plate, points: torch.Tensor) -> torch.Tensor:
-    with torch.autocast(device_type=points.device.type, enabled=False):
+    with fp32(points):
         return (points.float() - plate.center.float().unsqueeze(-2)) @ plate.rotation.float()
 
 
@@ -626,7 +627,7 @@ def spatial_squared_distance_key(points: torch.Tensor, centers: torch.Tensor,
     their signed corrections) makes axis permutations use the same sum
     order. This is a compensated key, not arbitrary precision arithmetic.
     """
-    with torch.autocast(device_type=points.device.type, enabled=False):
+    with fp32(points):
         delta, tail = _two_sum(points.float(), -centers.float())
         shift = -power[..., None]
         outer = shift.clamp(-126, 126)
@@ -686,7 +687,7 @@ def spatial_distance_from_key(high: torch.Tensor, low: torch.Tensor,
     an arbitrary-precision or differentiable distance implementation.
     The caller rejects unsafe keys as a group; do not clamp a real norm.
     """
-    with torch.autocast(device_type=high.device.type, enabled=False):
+    with fp32(high):
         h = high.float()
         valid = (h > 0) & torch.isfinite(h) & torch.isfinite(low)
         h = torch.where(valid, h, 1.0)
@@ -956,7 +957,7 @@ class _SpatialSquaredNormForwardAD(torch.autograd.Function):
         if grad_output is None:
             return None
         relative, = ctx.saved_tensors
-        with torch.autocast(device_type=relative.device.type, enabled=False):
+        with fp32(relative):
             # Match the original multiplication graph, not 2*x first:
             # saturated remote edges can receive an exactly zero VJP.
             term = grad_output.unsqueeze(-1) * relative
@@ -965,14 +966,14 @@ class _SpatialSquaredNormForwardAD(torch.autograd.Function):
     @staticmethod
     def jvp(ctx, direction):
         relative, = ctx.saved_tensors
-        with torch.autocast(device_type=relative.device.type, enabled=False):
+        with fp32(relative):
             return _spatial_dot_direction(relative, relative, direction, direction,
                                           pairwise_sum=True)
 
 
 def _spatial_squared_norm(relative: torch.Tensor) -> torch.Tensor:
     """FP32 three-axis squared distance, with stable live dual reduction."""
-    with torch.autocast(device_type=relative.device.type, enabled=False):
+    with fp32(relative):
         relative = relative.float()
         if torch.autograd.forward_ad.unpack_dual(relative).tangent is not None:
             return _SpatialSquaredNormForwardAD.apply(relative)
@@ -995,7 +996,7 @@ class _SpatialDotForwardAD(torch.autograd.Function):
         if grad_output is None:
             return None, None, None
         a, b = ctx.saved_tensors
-        with torch.autocast(device_type=a.device.type, enabled=False):
+        with fp32(a):
             g = grad_output.unsqueeze(-1)
             ga = (g * b).sum_to_size(a.shape) if ctx.needs_input_grad[0] else None
             gb = (g * a).sum_to_size(b.shape) if ctx.needs_input_grad[1] else None
@@ -1004,7 +1005,7 @@ class _SpatialDotForwardAD(torch.autograd.Function):
     @staticmethod
     def jvp(ctx, da, db, _dtail):
         a, b = ctx.saved_tensors
-        with torch.autocast(device_type=a.device.type, enabled=False):
+        with fp32(a):
             return _spatial_dot_direction(a, b, da, db)
 
 
@@ -1058,7 +1059,7 @@ def spatial_dot3(left: torch.Tensor, right: torch.Tensor, *,
         raise ValueError("spatial_dot3 right_tail must match right")
     if left.shape[-1] != 3 or right.shape[-1] != 3:
         raise ValueError("spatial_dot3 requires three-component vectors")
-    with torch.autocast(device_type=left.device.type, enabled=False):
+    with fp32(left):
         a, b = left.float(), right.float()
         # no_grad alone does not disable forward AD. The center-difference
         # low word is rounding metadata and must not carry a tangent.
@@ -1236,7 +1237,7 @@ class _RotationCross(torch.autograd.Function):
         if grad_output is None:
             return None, None
         a, b = ctx.saved_tensors
-        with torch.autocast(device_type=a.device.type, enabled=False):
+        with fp32(a):
             # g·(da×b + a×db) = da·(b×g) + db·(g×a).
             # Reuse the compensated operation for finite cancelling VJPs;
             # apply recursively only through autograd when a higher
@@ -1249,7 +1250,7 @@ class _RotationCross(torch.autograd.Function):
     @staticmethod
     def jvp(ctx, da, db):
         a, b = ctx.saved_tensors
-        with torch.autocast(device_type=a.device.type, enabled=False):
+        with fp32(a):
             return _cross_direction(a, b, da, db)
 
 
@@ -1467,7 +1468,7 @@ class _CornerForwardAD(torch.autograd.Function):
     @staticmethod
     def jvp(ctx, _dvalue, dc, dr, de, dt, _relative, _solid):
         rotation, extent, thickness = ctx.saved_tensors
-        with torch.autocast(device_type=rotation.device.type, enabled=False):
+        with fp32(rotation):
             return _corner_direction(rotation, extent, thickness, dc, dr, de, dt,
                                      ctx.relative, ctx.solid)
 
@@ -1493,19 +1494,19 @@ def _plate_corners(plate: Plate, *, relative: bool, solid: bool):
 
 def midplane_corners(plate: Plate, *, relative: bool = False) -> torch.Tensor:
     """[N,4,3], cyclic (-,-),(+,-),(+,+),(-,+)."""
-    with torch.autocast(device_type=plate.center.device.type, enabled=False):
+    with fp32(plate.center):
         return _plate_corners(plate, relative=relative, solid=False)
 
 
 def solid_corners(plate: Plate) -> torch.Tensor:
     """[N,8,3]: cyclic four corners on -normal side, then +normal side."""
-    with torch.autocast(device_type=plate.center.device.type, enabled=False):
+    with fp32(plate.center):
         return _plate_corners(plate, relative=False, solid=True)
 
 
 def history_geometry(plate: Plate) -> tuple[torch.Tensor, torch.Tensor]:
     """Fixed invariant 12 features and the four relative corners, §4.1."""
-    with torch.autocast(device_type=plate.center.device.type, enabled=False):
+    with fp32(plate.center):
         n = plate.rotation.float()[..., :, 2]
         nx, ny, nz = n.unbind(dim=-1)
         normal_outer = torch.stack((nx*nx, ny*ny, nz*nz, nx*ny, nx*nz, ny*nz), dim=-1)
@@ -1543,7 +1544,7 @@ def require_finite_predictions(raw: Sequence[torch.Tensor], plates: Sequence[Pla
         raise ValueError("expected N ADD predictions and N+1 EOS logits")
     device = eos_logits[0].device
     checks = []
-    with torch.autocast(device_type=device.type, enabled=False):
+    with fp32(device):
         for start in range(0, n + 1, _PREDICTION_CHECK_STEPS):
             stop = min(start + _PREDICTION_CHECK_STEPS, n + 1)
             values = []

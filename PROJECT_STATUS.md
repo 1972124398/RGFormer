@@ -4,16 +4,23 @@
 
 | 项目 | 状态 |
 |---|---|
-| 工程版本 | `4.1.352` |
-| 当前生产基线 | `EC-352` |
-| 本轮输入 Git commit | `4b0fba642eaa40c8e18a518107e7d9c1595790f1` |
-| 最近完成 | `R02 / EC-352 / v4.1.352` |
-| 下一轮计划 | `R03 / EC-353 / v4.1.353` |
+| 工程版本 | `4.1.353` |
+| 当前生产基线 | `EC-353` |
+| 本轮输入 Git commit | `127cb8e425574f10e870ce22f3cf1b3e113225d5` |
+| 最近完成 | `R03 / EC-353 / v4.1.353` |
+| 下一轮计划 | `R04 / EC-354 / v4.1.354` |
 | 唯一施工计划 | `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md` |
 | 正式技术规范 | `RGFormer_DESIGN_v4.1.1.md` |
 | 正式数据规范 | `RGFormer_DATA_SPEC_v1.1.1.md` |
 
 R01 已完成一次真实 CPU smoke optimizer update。未修改模型数学、网络结构、正式配置、CLI 或数据契约；版本递增用于记录计划内的训练基线施工，不代表模型已经学会。
+
+## R03 实际施工结果
+
+- `_precision.py` 统一每个样本的 BF16/FP32 autocast 与局部关闭 autocast 的边界；训练、生成、几何及模型原有 FP32 操作均使用同一上下文，保持显式 dtype 转换、默认权重缓存与 CPU float64 评价。
+- 激活 checkpoint 由整网 training 状态、运行开关与 grad-enabled 控制；退出私有 forward AD level 探测。原生非重入重算与 RNG 保存保持不变，冻结的 eval 子模块仍可在训练根模块下传递输入梯度并按请求重算。独立推理关闭重算。
+- 保留分块、固定 K/V、共享结构几何、历史缓存和显式 live 输入。替换两个专门要求 checkpoint+forward AD 的旧用例为普通反向用例；不再承诺 checkpoint 下 JVP/混合高阶 AD。其余历史数学实现留到对应施工轮。
+- 7 项直接相关 CPU 测试通过，包括真实 N+1 监督 FP32/BF16、冻结 Decoder、RNG、分块重算、双记忆以及受控 EOS 生成。CPU smoke 一次真实 update 的 loss 与 grad_norm 同 R01/R02 一致；目标 CUDA、正式容量及学习效果仍待验证。
 
 ## R02 实际施工结果
 
@@ -51,6 +58,7 @@ R01 已完成一次真实 CPU smoke optimizer update。未修改模型数学、�
 
 | 版本 / EC | 实际结果 | 尚未证明的内容 |
 |---|---|---|
+| v4.1.353 / EC-353 | 共享精度上下文、普通反向 checkpoint；7 项 CPU 相关测试通过，真实 smoke update 完成 | 目标 CUDA/BF16、正式容量、自主 EOS 学习、真实数据 |
 | v4.1.352 / EC-352 | 配置与阶段边界收敛；17 项直接相关测试通过；CPU smoke 再次完成真实 update | 目标 Windows/CUDA、正式容量、真实学习、生成 |
 | v4.1.351 / EC-351 | CPU smoke 真实完成 1 次 optimizer update；2 个样本抽取，AdamW 与 Weight EMA 均执行 | 单样本学习、EOS、目标 CUDA、正式容量及真实数据效果 |
 | v4.1.350 / EC-350 | CPU 上 512 板件匹配路径对照；相关测试 10 项通过，0 失败、0 跳过 | 目标 CUDA 峰值显存、D2H 开销和真实训练吞吐 |
@@ -82,8 +90,8 @@ R01 已完成一次真实 CPU smoke optimizer update。未修改模型数学、�
 - 已将活动状态、近期报告和待验事项压缩为当前有效信息。
 - 旧审计清单、重复施工检查报告、旧方案及样例校验脚本退出活动目录；Git 历史仍可追溯。
 - 现有测试源码暂时保留，待生产实现按 R04–R73 迁移后，在 R74 统一精简，避免提前删除仍有关联的回归依据。
-- `VERSION` 与 `rgformer.__version__` 已更新为 `4.1.352`。
+- `VERSION` 与 `rgformer.__version__` 已更新为 `4.1.353`。
 
-## 下一步：R03 / EC-353
+## 下一步：R04 / EC-354
 
-按 v4.1 计划统一精度上下文与普通反向 activation checkpoint，范围为 `_activation_checkpoint.py`、`components.py:fp32` 及实际模型调用方。保留 BF16 特征主干、FP32 关键几何、非重入 checkpoint、RNG 恢复、显式可微输入和冻结模块传递输入梯度的能力；退出专用 forward AD/private-level 选择，不改变正式数学或网络规模。
+按 v4.1 计划恢复原生激活函数，范围为 `components.py` 中 `fp32_softplus`、`learned_tanh`、`learned_gate_sigmoid`、`learned_silu`、`learned_gelu`、`activation` 及直接生产调用方。保持正常一阶梯度、原激活参数和 GELU approximate、FP32 关键位置、dtype、MLP 形状及 state_dict；不提前修改后续损失或 LayerNorm 数学。仍有旧消费者的私有辅助暂留至对应迁移轮。

@@ -18,10 +18,11 @@ from ._fp32_words import (
     _carry_product_digits, _fp32_word_integer, _radix_magnitude,
     _round_fp32_radix, _unsigned_radix_product,
 )
+from ._precision import fp32
 from .components import (
     MLP, _complementary_gate_logit_vjp, _gate_affine_broadcast_vjp,
     _gate_slope_product_digits, _product_row_digits, _SelectedGradientValues,
-    _stored_fp32_nonzero, _WEIGHTED_REPAIR_ITEMS, fp32,
+    _stored_fp32_nonzero, _WEIGHTED_REPAIR_ITEMS,
     fp32_complementary_gate_fusion, fp32_gate_affine, fp32_softmax,
     learned_gate_sigmoid, masked_mean, zero_invalid,
 )

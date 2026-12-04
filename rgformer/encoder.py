@@ -17,8 +17,9 @@ from torch.utils.checkpoint import checkpoint
 from ._activation_checkpoint import checkpoint_allowed
 from .attention import (AttentionKeyLayout, SpatialAttention, prepare_attention_keys,
                         _prepare_static_attention_pairs)
+from ._precision import fp32
 from .components import (ChannelAttention, DropPath, GroupResidualGate,
-                         LayerScale, MLP, RangeSafeLayerNorm, SwiGLU, fp32, gather_tokens,
+                         LayerScale, MLP, RangeSafeLayerNorm, SwiGLU, gather_tokens,
                          learned_gate_sigmoid, zero_invalid)
 from .config import effective_encoder_stage, effective_module_gc
 from .convolution import GeometryConvolution
@@ -71,8 +72,8 @@ def _identity_indices(mask):
     return torch.arange(mask.shape[1], device=mask.device).expand_as(mask).masked_fill(~mask, 0)
 
 
-def _checkpoint_static_chunks(geometry, message_chunk, enabled):
-    return (checkpoint_allowed(enabled) and geometry is not None
+def _checkpoint_static_chunks(geometry, message_chunk):
+    return (geometry is not None
             and geometry.anchor_count > message_chunk
             and not geometry.source_xyz.requires_grad
             and not geometry.anchor_xyz.requires_grad)
@@ -115,7 +116,7 @@ class GCResidual(nn.Module):
             # learned edge/aggregation graph of the requested chunk.
             # For a single block (or externally supplied live coordinates)
             # preserve the previous whole-residual checkpoint policy.
-            if _checkpoint_static_chunks(geometry, message_chunk, True):
+            if _checkpoint_static_chunks(geometry, message_chunk):
                 return self._residual(x, geometry, message_chunk, True)
             return _run(self._residual, x, geometry, message_chunk, False, enabled=True)
         return self._residual(x, geometry, message_chunk, False)
@@ -268,7 +269,8 @@ class GRCBlock(nn.Module):
         # Do not wrap these finer checkpoints in another residual frame.
         # Single-chunk/live-coordinate or geometry-free branches keep
         # the existing residual checkpoint policy.
-        split = _checkpoint_static_chunks(geometry, message_chunk, use_checkpoint)
+        use_checkpoint = checkpoint_allowed(use_checkpoint)
+        split = use_checkpoint and _checkpoint_static_chunks(geometry, message_chunk)
         x = zero_invalid(x, mask)
         if self.local_active:
             local_has_gc = bool(self.local_gc) or (

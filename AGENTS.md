@@ -2,14 +2,14 @@
 
 ## 当前基线
 
-- 工程版本：`4.1.352`
-- 当前生产基线：`EC-352`（历史功能基线 EC-350）
+- 工程版本：`4.1.353`
+- 当前生产基线：`EC-353`（历史功能基线 EC-350）
 - 历史功能基线 Git commit：`05d1fa1b726ef958742b2fe87722c4c689797bdc`
-- 本轮输入包 Git HEAD：`4b0fba642eaa40c8e18a518107e7d9c1595790f1` (EC-351).
-- 下一轮：`R03 / EC-353 / v4.1.353`
+- 本轮输入包 Git HEAD：`127cb8e425574f10e870ce22f3cf1b3e113225d5` (EC-352).
+- 下一轮：`R04 / EC-354 / v4.1.354`
 - 唯一执行计划：`RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md`
 
-R01 / EC-351 and R02 / EC-352 are complete. R02 consolidated configuration validation, stage resolution and saved configuration completeness checks without changing the model architecture, formal defaults or training objective. The CPU smoke diagnostic completed another real optimizer update. Current evidence and remaining target-environment work are recorded in `PROJECT_STATUS.md`, `CONSTRUCTION_REPORT.md` and `DEFERRED_VALIDATION.md`.
+R01–R03 / EC-351–353 are complete. R03 shares the sample autocast and FP32 context, removes private forward-AD checkpoint dispatch, and preserves native non-reentrant RNG-preserving replay and live input gradients even in frozen eval-mode children of a training model. Seven directly relevant CPU tests and one actual smoke optimizer update completed. CUDA/real-data learning and formal capacity remain open; continue with R04. See PROJECT_STATUS.md, CONSTRUCTION_REPORT.md and DEFERRED_VALIDATION.md.
 
 ## 必读顺序
 
@@ -72,7 +72,7 @@ R01 / EC-351 is the planned baseline task and is now complete; the command below
 python diagnose.py train --config "configs/smoke.yaml" --device cpu --ema-device cpu --updates 1 --skip-generation --output "runs/diag_r01"
 ```
 
-The actual sample identities, configuration, update, loss, grad_norm and environment are recorded below. Generation was intentionally skipped; proceed with R03–R80 according to the plan.
+The actual sample identities, configuration, update, loss, grad_norm and environment are recorded below. Generation was intentionally skipped; proceed with R04–R80 according to the plan.
 
 ### Actual R01 result
 

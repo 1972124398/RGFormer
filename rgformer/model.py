@@ -128,7 +128,9 @@ class RGFormer(nn.Module):
         self.prediction_heads.initialize_for_training(h0)
 
     def _checkpoint_enabled(self, name):
-        return self.training and checkpoint_allowed(self._runtime["checkpoint"][name])
+        # Root training mode owns the execution request. Stage-frozen
+        # children run in eval mode, but still need upstream gradients.
+        return checkpoint_allowed(self.training and self._runtime["checkpoint"][name])
 
     def encode(self, points: torch.Tensor, point_mask: torch.Tensor) -> Memory:
         """Encode once and project each layer's two fixed K/V pairs once."""

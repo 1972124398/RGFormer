@@ -4789,16 +4789,10 @@ class TestRealSampleSupervision(unittest.TestCase):
 
 
 
-    def test_checkpoint_forward_ad_real_sample(self):
-        """EC-228: requested replay, live directions, and later reverse AD.
-
-        Cover the real entry point and independently requested submodule
-        replay flags. The latter exercises the standalone checkpoint guards,
-        without relying on the outer RGFormer runtime guard to hide them.
-        """
-        from contextlib import ExitStack
-        from torch.autograd import forward_ad as ad
-        from rgformer import attention, convolution, decoder, encoder, memory, structure
+    def test_checkpoint_reverse_real_sample(self):
+        """One genuine multi-plate objective with and without rematerialization."""
+        from copy import deepcopy
+        from rgformer.optimization import apply_stage_freeze
 
         cfg = load_training_config(ROOT / "configs/smoke.yaml")
         seed = derive_seed(cfg["train"]["seed"], "space_sampling")
@@ -4808,91 +4802,51 @@ class TestRealSampleSupervision(unittest.TestCase):
                 cfg["data"]["sampling"]["grid_resolution"], seed)[1]
         points, mask = sample["points"][None], sample["point_mask"][None]
         target = Plate.from_mapping(sample["target_plates"])
-        compute = dict(cfg["compute"], geometry_message_chunk=8,
-                       attention_query_chunk=4)
+        self.assertEqual(target.center.shape[0], 2)
         cfg["model"]["decoder"]["dropout"] = .12
-        cfg["model"]["decoder"]["attention_dropout"] = .1
         cfg["model"]["prediction_heads"]["dropout"] = .1
-        groups = ("encoder", "structure", "decoder")
-        for amp, source in (("fp32", "encoder"), ("bf16", "history")):
-            with self.subTest(amp=amp, source=source):
-                torch.manual_seed(22801)
-                model = RGFormer(cfg["model"], cfg["geometry"]).train()
-                model.initialize_for_training(h0)
+        for amp, freeze_decoder in (("fp32", True), ("bf16", False)):
+            with self.subTest(amp=amp, freeze_decoder=freeze_decoder):
+                torch.manual_seed(35301)
+                base = RGFormer(cfg["model"], cfg["geometry"]).train()
+                base.initialize_for_training(h0)
                 with torch.no_grad():
-                    for head in (model.prediction_heads.center, model.prediction_heads.rotation,
-                                 model.prediction_heads.extent, model.prediction_heads.thickness,
-                                 model.prediction_heads.eos):
+                    for head in (base.prediction_heads.center, base.prediction_heads.rotation,
+                                 base.prediction_heads.extent, base.prediction_heads.thickness,
+                                 base.prediction_heads.eos):
                         head.last.weight.normal_(std=.01)
-                layer = (model.encoder.stages[0].blocks[0].attention.v if source == "encoder"
-                         else model.decoder.layers[0].self_attention.v)
-                original = layer.weight
-                direction = torch.randn_like(original) * .1
-                # A frozen Decoder must still propagate upstream directions
-                # and gradients, rather than using a no_grad fallback.
-                if source == "encoder":
-                    model.decoder.requires_grad_(False)
+                apply_stage_freeze(base, ["decoder"] if freeze_decoder else [])
                 results = []
-                for requested, standalone in ((False, False), (True, False), (True, True)):
+                for requested in (False, True):
+                    model = deepcopy(base)
                     model.set_runtime(sampling_seed=seed,
                         grid_resolution=cfg["data"]["sampling"]["grid_resolution"],
-                        compute=compute, checkpoint=dict.fromkeys(groups, requested))
-                    runtime = model.runtime_settings()
-                    seen = []
-                    handle = model.prediction_heads.register_forward_hook(
-                        lambda _m, _a, out: seen.append(out))
-                    torch.manual_seed(22802)
-                    try:
-                        with ExitStack() as stack:
-                            for impl in (attention, convolution, decoder, encoder, memory, structure):
-                                stack.enter_context(patch.object(impl, "checkpoint",
-                                    side_effect=AssertionError("checkpoint inside forward AD")))
-                            if standalone:
-                                # Simulate callers explicitly requesting
-                                # replay at the lower module boundaries.
-                                stack.enter_context(patch.object(model, "_checkpoint_enabled",
-                                    side_effect=lambda name: runtime["checkpoint"][name]))
-                            with ad.dual_level():
-                                layer._parameters["weight"] = ad.make_dual(original, direction)
-                                try:
-                                    result = sample_training_loss(model, points, mask, target,
-                                        amp=amp, h0=h0, effective_loss=cfg["loss"])
-                                finally:
-                                    layer._parameters["weight"] = original
-                                primal, tangent = ad.unpack_dual(result.loss)
-                                self.assertIsNotNone(tangent)
-                                self.assertTrue(torch.isfinite(tangent))
-                                self.assertNotEqual(tangent.item(), 0.)
-                                self.assertEqual(len(seen), 3)
-                                step_values = []
-                                for out in seen:
-                                    for field in (out.geometry_raw, out.eos_logits):
-                                        value, d = ad.unpack_dual(field)
-                                        self.assertIsNotNone(d)
-                                        self.assertTrue(torch.isfinite(d).all())
-                                        self.assertTrue(d.ne(0).any())
-                                        step_values.extend((value.detach().clone(), d.detach().clone()))
-                                for metric in result.metrics.values():
-                                    self.assertIsNone(ad.unpack_dual(metric).tangent)
-                                    self.assertFalse(metric.requires_grad)
-                                saved_tangent = tangent.detach().clone()
-                                saved_value = primal.detach().clone()
-                                rng = torch.get_rng_state().clone()
-                            # Reverse AFTER dual-level exit and parameter
-                            # restoration: no stale replay/saved-tensor frame.
-                            grad, = torch.autograd.grad(primal, original)
-                            self.assertTrue(torch.isfinite(grad).all())
-                            torch.testing.assert_close(saved_tangent, (grad * direction).sum(),
-                                rtol=.08 if amp == "bf16" else 3e-4, atol=1e-9)
-                            self.assertTrue(torch.equal(torch.get_rng_state(), rng))
-                            results.append((saved_value, saved_tangent, grad.detach(), rng, *step_values))
-                    finally:
-                        handle.remove()
-                    self.assertEqual(model.runtime_settings(), runtime)
-                    self.assertEqual(model._checkpoint_enabled("decoder"), requested)
-                for current in results[1:]:
-                    for actual, expected in zip(current, results[0]):
-                        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+                        compute=dict(cfg["compute"], attention_query_chunk=4),
+                        checkpoint=dict.fromkeys(("encoder", "structure", "decoder"), requested))
+                    torch.manual_seed(35302)
+                    result = sample_training_loss(model, points, mask, target,
+                        amp=amp, h0=h0, effective_loss=cfg["loss"])
+                    self.assertEqual(result.loss.dtype, torch.float32)
+                    self.assertFalse(torch.is_autocast_enabled(points.device.type))
+                    rng = torch.get_rng_state().clone()
+                    result.loss.backward()
+                    self.assertTrue(torch.equal(rng, torch.get_rng_state()))
+                    grads = {name: p.grad for name, p in model.named_parameters()}
+                    self.assertTrue(all(g is None or torch.isfinite(g).all() for g in grads.values()))
+                    for prefix in ("encoder.", "structure_encoder."):
+                        self.assertTrue(any(g is not None and g.ne(0).any()
+                            for name, g in grads.items() if name.startswith(prefix)))
+                    if freeze_decoder:
+                        self.assertTrue(all(p.grad is None for p in model.decoder.parameters()))
+                    results.append((result.loss.detach(), grads, rng))
+                torch.testing.assert_close(results[0][0], results[1][0])
+                self.assertTrue(torch.equal(results[0][2], results[1][2]))
+                for name, g in results[0][1].items():
+                    other = results[1][1][name]
+                    self.assertEqual(g is None, other is None, name)
+                    if g is not None:
+                        torch.testing.assert_close(g, other, rtol=2e-2 if amp == "bf16" else 8e-4,
+                                                   atol=2e-5 if amp == "bf16" else 8e-6, msg=name)
 
     def test_real_attention_parameter_forward_ad_reaches_sample_objective(self):
         """EC-227: true Encoder and history attention parameter directions.

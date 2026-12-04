@@ -18,7 +18,8 @@ from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
 from ._activation_checkpoint import checkpoint_allowed
-from .components import (MLP, fp32, fp32_geometry_tanh, gather_tokens,
+from ._precision import fp32
+from .components import (MLP, fp32_geometry_tanh, gather_tokens,
                          learned_gate_sigmoid, fp32_softmax, masked_softmax, zero_invalid,
                          zero_masked_mean, fp32_weighted_sum as _weighted_message_sum,
                          _product_row_digits, _accumulate_probability_mass_product,

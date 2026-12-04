@@ -15,6 +15,7 @@ from typing import Literal
 
 import torch
 
+from ._precision import sample_autocast
 from .data import derive_seed, spatial_sample
 from .geometry import Plate
 from .measurement import phase
@@ -247,9 +248,7 @@ def generate(model, points: torch.Tensor, point_mask: torch.Tensor, *,
     try:
         termination = guard.check()
         if termination is None:
-            with torch.inference_mode(), torch.autocast(
-                    device_type=points.device.type, dtype=torch.bfloat16,
-                    enabled=(amp == "bf16")):
+            with torch.inference_mode(), sample_autocast(points, amp):
                 with phase("infer.encode"):
                     memory = model.encode(points, point_mask)
                     state = model.init_decode_state(memory)

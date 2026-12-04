@@ -15,8 +15,9 @@ from torch.utils.checkpoint import checkpoint
 from ._activation_checkpoint import checkpoint_allowed
 from .attention import (SpatialAttention, _attention_sdpa, prepare_attention_features,
                         prepare_attention_keys)
+from ._precision import fp32
 from .components import (GroupResidualGate, LayerScale, MLP, RangeSafeLayerNorm, SwiGLU,
-                         activation, feature_stack, four_corner_mean, fp32,
+                         activation, feature_stack, four_corner_mean,
                          learned_gate_sigmoid, zero_invalid)
 from .geometry import (Plate, history_geometry, parameterize_plate, size_initial_bias,
                        spatial_dot3, spatial_norm)
