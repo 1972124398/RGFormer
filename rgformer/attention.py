@@ -81,14 +81,12 @@ def prepare_attention_features(key_features, key_mask):
 
 
 def _static_positions(*positions: torch.Tensor) -> bool:
-    """Only plain coordinates may use non-differentiable scratch writes.
+    """Only coordinates without a reverse-mode graph may use static storage.
 
-    A forward-mode dual can carry a tangent even with requires_grad=False.
-    Keep it on the ordinary live path too; never detach to gain eligibility.
+    Never detach live coordinates to gain cache or scratch-write eligibility.
+    The formal model supports ordinary reverse-mode training, not dual tensors.
     """
-    return all(not pos.requires_grad
-               and torch.autograd.forward_ad.unpack_dual(pos).tangent is None
-               for pos in positions)
+    return all(not pos.requires_grad for pos in positions)
 
 
 def _spatial_edge_delta(qpos, kpos, active, key_mask):

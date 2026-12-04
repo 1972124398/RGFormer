@@ -382,10 +382,8 @@ class Neighborhood:
 
 
 def _plain_geometry(*tensors):
-    """No reverse graph or forward tangent may enter static scratch writes."""
-    return all(not tensor.requires_grad
-               and torch.autograd.forward_ad.unpack_dual(tensor).tangent is None
-               for tensor in tensors)
+    """Keep coordinates with a live reverse-mode graph off the static path."""
+    return all(not tensor.requires_grad for tensor in tensors)
 
 
 def observation_descriptor(delta, distance, mask, rms):

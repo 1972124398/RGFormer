@@ -28,12 +28,6 @@ def spatial_norm(delta: torch.Tensor, *, keepdim: bool = False) -> torch.Tensor:
         return torch.linalg.vector_norm(delta.float(), dim=-1, keepdim=keepdim)
 
 
-def _spatial_squared_norm(delta: torch.Tensor) -> torch.Tensor:
-    """Squared Euclidean distance in FP32, without a sqrt or custom AD."""
-    with fp32(delta):
-        return delta.float().square().sum(dim=-1)
-
-
 MIDPLANE_CORNER_SIGNS = ((-1, -1), (1, -1), (1, 1), (-1, 1))
 D4_PERMUTATIONS = tuple(
     tuple((start + direction * k) % 4 for k in range(4))
@@ -190,14 +184,6 @@ def local_to_world(plate: Plate, points: torch.Tensor) -> torch.Tensor:
 def world_to_local(plate: Plate, points: torch.Tensor) -> torch.Tensor:
     with fp32(points):
         return torch.matmul(points.float() - plate.center.float().unsqueeze(-2), plate.rotation.float())
-
-
-def spatial_dot3(left: torch.Tensor, right: torch.Tensor) -> torch.Tensor:
-    """Return the FP32 three-vector dot product with native autograd."""
-    if left.shape[-1] != 3 or right.shape[-1] != 3:
-        raise ValueError("spatial_dot3 requires three-component vectors")
-    with fp32(left):
-        return (left.float() * right.float()).sum(dim=-1)
 
 
 def _rotation_cross(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:

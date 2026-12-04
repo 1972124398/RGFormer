@@ -2,6 +2,18 @@
 
 本文件只保留当前基线及最近有效 EC 的摘要。EC-347 及此前的完整施工报告、历史检查输出和旧版记录均由 Git 历史追溯，不再持续累积到活动文档。
 
+## R73 / EC-423 · 删除历史数学后端与失效依赖
+
+**生产变化：** 完成已迁移后端的最终遗漏清理：`_fp32_words.py`、`_fp64_words.py`、`_softmax_contraction.py` 已由前序 EC 移除，本轮不重建或另设 legacy 分支。删除 `components.py` 中无人消费的 `fp32_softplus`、`learned_tanh`、`learned_gate_sigmoid`、`learned_silu`、`learned_gelu`、`RangeSafeLayerNorm`、`fp32_gate_affine` 和 `fp32_complementary_gate_fusion`（后一旧壳含已无意义的 no_grad 装饰器），以及 `geometry.py` 中 `_spatial_squared_norm`、`spatial_dot3`。Attention/Neighborhood 静态缓存资格仅检查普通反向图的 requires_grad；退役 forward AD dual 专用探测，但保留真实 source/anchor/scale/块身份、原有缓存预算、live 几何、mask 与 checkpoint 的普通梯度路径。不改变已迁移的原生激活/LayerNorm、几何、监督、AdamW/EMA 算法、参数注册、正式 YAML、CLI、checkpoint 或输出 schema。删除直接依赖已退役接口的旧测试，激活测试直接走现有 activation 工厂；其余核心测试/文档减法留给 R74。
+
+**保留项：** 保留项及理由：`fp32_geometry_tanh`、`spatial_norm`、`_rotation_cross`、共享 mask/归约/FP32 上下文有正式生产调用；`geometry_is_finite` 是 DESIGN 约定的公开 ADD 检查，局部/世界坐标变换、角点及独立匹配/损失接口仍提供实际独立几何/监督功能。`numeric_contract` 的有限 FP32 标量范围检查不是次正规数学补偿，仍防止隐式转换为零或无穷；旋转尺度化和普通稳定损失公式保留。FP64 评价的 nextafter 保守筛选仍服务真实几何候选，不是退役精确算术后端，不破坏 R57–R62 的搜索正确性。`optimization.py` 已无旧精确 EMA 后端，保持原 native lerp 和 AdamW。`requirements.txt` 保留 NumPy、SciPy（Hungarian）、PyYAML、TensorBoard 和独立 PLY 读回的 plyfile，无确认失效的第三方依赖；不因当前环境缺包删除有效依赖。
+
+**实际功能证据：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0。直接相关 12 项 unittest 通过、0 失败（7.381 s），涉及真实 GC descriptor 静态/反向及 checkpoint、live 注意力坐标与静态缓存身份、实际 Geometry EMA 的 GC/CGC 双分支、真实 Encoder 静态几何复用、激活与 MLP/SwiGLU、旋转预测头和 CPU BF16 checkpoint 样本监督。使用 `OMP_NUM_THREADS=2 MKL_NUM_THREADS=2` 在工程根目录实际执行 `python diagnose.py train --config configs/smoke.yaml --device cpu --ema-device cpu --updates 1 --skip-generation --output <独立临时目录>`，最终 4.1.423 报告 status=completed、退出码 0；原 sample_004/005 两次抽样、两次 backward、1 次 AdamW global_update、Weight EMA 已更新。loss=0.4004482924938202、loss_plate=0.2877392992377281、loss_eos=1.127090036869049、grad_norm=0.28040751814842224，与 R71 记录的相同 smoke 数值一致；未运行自主生成。宿主无关 spreadsheet warmup 警告不影响实际退出码。
+
+**边界与待验：** 本轮只确认计划内清理、直接功能及普通 CPU 训练路径；没有逐一组合验证所有正式开关，没有重跑全部历史测试，没有声称提高速度、默认容量就绪或学习收敛。目标 Windows/CUDA BF16、真实工业数据库、默认容量、学习/自主 EOS、实际 TensorBoard event、第三方 PLY 读回及已有 R11 必要项继续集中到后续实机联调。已退役内部旧符号、极端最后一位恢复、专门 forward AD/高阶 AD 不再作为待验项目。
+
+**下一轮：** R74 / EC-424 / v4.1.424：核心测试与文档减法，按唯一施工方案继续，不提前施工 R75。
+
 ## R72 / EC-422 · 运行入口、依赖及路径体验
 
 **生产变化：** 统一四入口的标准库参数构造、有限概率/正秒数/诊断整数解析、--help/--version、依赖失败提示、实际评价/推理/诊断结果路径提示。保留旧参数、默认值、正式 infer/checkpoint evaluate 的 cuda:0、训练 YAML device/AMP/EMA、diagnose 的显式 device/EMA 及原退出码和失败前缀；不增加正式设备 override 或自动 CPU 回退。仅在实际 import/read/device/open 失败后提供相关建议；无需 startup 扫描、网络下载或额外 CUDA 初始化。YAML 读取支持 UTF-8 BOM，路径解析错误带字段与原值；拒绝空白路径但不裁剪实际文件名，CLI 相对工作目录、YAML data.database/train.output 相对 YAML 目录、显式 output 优先，原正式 config.yaml 不改。共用设备解析增加无 CUDA build/GPU driver/索引/原生 BF16 的具体提示；数据库只读打开失败直接指明路径及 data.database。requirements 仍由 README 单独安装官方 torch 2.10.0 wheel，保留原设计的依赖（plyfile 独立读回，TensorBoard 正式日志）。README 收敛成可复制的 PowerShell 安装、数据、人工小容量/单样本、正式默认容量、训练、固定评价、独立推理与 CPU 诊断指南；历史记录继续在 Git 和状态/报告中。没有改变网络数学、参数结构、训练/生成规则、评价、checkpoint/schema 或结果发布。
@@ -1220,4 +1232,4 @@ python diagnose.py train --config "configs/smoke.yaml" --device cpu --ema-device
 
 ## 当前施工判断
 
-EC-422 是当前生产基线（R72 运行入口、依赖及路径体验完成），EC-350 为历史功能基线。R01–R72 已完成代码施工，R73–R80 尚未施工。真实 TensorBoard event/第三方 PLY、目标 Windows/CUDA、正式容量、真实工业学习、自主 EOS、工业评价/导出及部署仍待统一验收。下一轮 R73 / EC-423 / v4.1.423，删除历史数学后端与失效依赖；按原计划继续。
+EC-423 是当前生产基线（R73 删除历史数学后端与失效依赖完成），EC-350 为历史功能基线。R01–R73 已完成计划内代码施工，R74–R80 尚未施工。真实 TensorBoard event/第三方 PLY、目标 Windows/CUDA、正式容量、真实工业学习、自主 EOS、工业评价/导出及部署仍待统一验收。下一轮 R74 / EC-424 / v4.1.424：核心测试与文档减法，按唯一施工方案继续，不提前施工 R75。

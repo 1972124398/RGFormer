@@ -4,11 +4,11 @@
 
 | 项目 | 状态 |
 |---|---|
-| 工程版本 | `4.1.422` |
-| 当前生产基线 | `EC-422` |
-| 本轮输入 Git commit | `8718a5dbb195c98ef836899ddbbde82f96baea87` |
-| 最近完成 | `R72 / EC-422 / v4.1.422`（运行入口、依赖及路径体验） |
-| 下一轮计划 | `R73 / EC-423 / v4.1.423` |
+| 工程版本 | `4.1.423` |
+| 当前生产基线 | `EC-423` |
+| 本轮输入 Git commit | `e8cf7854e8f6bc354fc894fad217b9e0a4e2add5` |
+| 最近完成 | `R73 / EC-423 / v4.1.423`（删除历史数学后端与失效依赖） |
+| 下一轮计划 | `R74 / EC-424 / v4.1.424` |
 | 唯一施工计划 | `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md` |
 | 正式技术规范 | `RGFormer_DESIGN_v4.1.1.md` |
 | 正式数据规范 | `RGFormer_DATA_SPEC_v1.1.1.md` |
@@ -53,6 +53,18 @@ R56 将独立双记忆编码与正式 RGFormer.encode 合并至同一 `encode_me
 
 R57 统一 CPU 评价四字段形状定义，保留原始 FP64 reference、生成 CPU FP32 snapshot 的逐 ADD 直接提升、独立最终数组及原合法性/取消边界。参考直径恢复为原生 FP64 相对中面四角、中心差与局部角点差相加、nested hypot 和真实最大值；厚度不参与尺度。移除层次 bounds、双路径角点排序/流式重建及直径专用 tiny norm 恢复；保留一次线性 offset bank、稳定空间排序、简单保守的分块上界筛选、实际端点块 lower bound 和不超过 65,536 对的直接搜索块，每行上界最多 256 块，角点准备每次最多 4096 板。真实非有限或非正直径仍拒绝，未改变表面/材料积分或评价分母。26 项直接 CPU 功能方法通过；700 块一般旋转板的独立全角点对照与 4099 块解析板件、固定评价和独立 JSON 调用完成。同环境三组合成参考的 EC-406/407 直径一致；实际工业超大参考的线性 bank RSS、flat broad-phase 与总评价时间待统一实测。
 
+
+## R73 / EC-423 · 删除历史数学后端与失效依赖
+
+**生产变化：** 完成已迁移后端的最终遗漏清理：`_fp32_words.py`、`_fp64_words.py`、`_softmax_contraction.py` 已由前序 EC 移除，本轮不重建或另设 legacy 分支。删除 `components.py` 中无人消费的 `fp32_softplus`、`learned_tanh`、`learned_gate_sigmoid`、`learned_silu`、`learned_gelu`、`RangeSafeLayerNorm`、`fp32_gate_affine` 和 `fp32_complementary_gate_fusion`（后一旧壳含已无意义的 no_grad 装饰器），以及 `geometry.py` 中 `_spatial_squared_norm`、`spatial_dot3`。Attention/Neighborhood 静态缓存资格仅检查普通反向图的 requires_grad；退役 forward AD dual 专用探测，但保留真实 source/anchor/scale/块身份、原有缓存预算、live 几何、mask 与 checkpoint 的普通梯度路径。不改变已迁移的原生激活/LayerNorm、几何、监督、AdamW/EMA 算法、参数注册、正式 YAML、CLI、checkpoint 或输出 schema。删除直接依赖已退役接口的旧测试，激活测试直接走现有 activation 工厂；其余核心测试/文档减法留给 R74。
+
+**保留项：** 保留项及理由：`fp32_geometry_tanh`、`spatial_norm`、`_rotation_cross`、共享 mask/归约/FP32 上下文有正式生产调用；`geometry_is_finite` 是 DESIGN 约定的公开 ADD 检查，局部/世界坐标变换、角点及独立匹配/损失接口仍提供实际独立几何/监督功能。`numeric_contract` 的有限 FP32 标量范围检查不是次正规数学补偿，仍防止隐式转换为零或无穷；旋转尺度化和普通稳定损失公式保留。FP64 评价的 nextafter 保守筛选仍服务真实几何候选，不是退役精确算术后端，不破坏 R57–R62 的搜索正确性。`optimization.py` 已无旧精确 EMA 后端，保持原 native lerp 和 AdamW。`requirements.txt` 保留 NumPy、SciPy（Hungarian）、PyYAML、TensorBoard 和独立 PLY 读回的 plyfile，无确认失效的第三方依赖；不因当前环境缺包删除有效依赖。
+
+**实际功能证据：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0。直接相关 12 项 unittest 通过、0 失败（7.381 s），涉及真实 GC descriptor 静态/反向及 checkpoint、live 注意力坐标与静态缓存身份、实际 Geometry EMA 的 GC/CGC 双分支、真实 Encoder 静态几何复用、激活与 MLP/SwiGLU、旋转预测头和 CPU BF16 checkpoint 样本监督。使用 `OMP_NUM_THREADS=2 MKL_NUM_THREADS=2` 在工程根目录实际执行 `python diagnose.py train --config configs/smoke.yaml --device cpu --ema-device cpu --updates 1 --skip-generation --output <独立临时目录>`，最终 4.1.423 报告 status=completed、退出码 0；原 sample_004/005 两次抽样、两次 backward、1 次 AdamW global_update、Weight EMA 已更新。loss=0.4004482924938202、loss_plate=0.2877392992377281、loss_eos=1.127090036869049、grad_norm=0.28040751814842224，与 R71 记录的相同 smoke 数值一致；未运行自主生成。宿主无关 spreadsheet warmup 警告不影响实际退出码。
+
+**边界与待验：** 本轮只确认计划内清理、直接功能及普通 CPU 训练路径；没有逐一组合验证所有正式开关，没有重跑全部历史测试，没有声称提高速度、默认容量就绪或学习收敛。目标 Windows/CUDA BF16、真实工业数据库、默认容量、学习/自主 EOS、实际 TensorBoard event、第三方 PLY 读回及已有 R11 必要项继续集中到后续实机联调。已退役内部旧符号、极端最后一位恢复、专门 forward AD/高阶 AD 不再作为待验项目。
+
+**下一轮：** R74 / EC-424 / v4.1.424：核心测试与文档减法，按唯一施工方案继续，不提前施工 R75。
 
 ## R72 / EC-422 · 运行入口、依赖及路径体验
 
@@ -1093,6 +1105,7 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0，CUDA �
 | v4.1.408 / EC-408 | 原生 FP64 局部坐标、有限矩形与三轴材料残差、三数组 bank；118 项 CPU 评价功能方法通过 | 真实工业评价 RSS/时间、目标环境与既有部署/学习验收 |
 | v4.1.415 / EC-415 | 统一自主生成提交边界、增量状态、同步及取消/超时；34 CPU 通过、2 CUDA 跳过 | 目标 Windows/CUDA、真实长序列及工业自主 EOS、部署 |
 | v4.1.421 / EC-421 | 真实 update/生成粗粒度测量与可选 SDPA；22 项直接 CPU 功能通过、2 CUDA 跳过，原 smoke update 完成。 | 目标 CUDA 时序/峰值、正式容量及工业学习 |
+| v4.1.423 / EC-423 | 删除无人消费的数学壳、静态几何 forward AD 特判；12 项直接 CPU 功能通过，实际两样本 AdamW/EMA update 完成。 | 目标 Windows/CUDA、正式容量、真实数据/学习及已有部署待验 |
 | v4.1.422 / EC-422 | 四入口共用参数/帮助/版本/错误；中文空格路径、真实 CPU 小容量训练、迁移部署/评价导出；29 项直接功能通过。 | 目标 Windows/CUDA、真实依赖安装/事件/读回、正式容量及工业学习 |
 | v4.1.420 / EC-420 | 真实小训练日志/终端及共用标量投影；12 项直接功能测试通过、2 TensorBoard 跳过。 | 真实 TensorBoard event、目标 Windows/CUDA 与工业学习 |
 | v4.1.419 / EC-419 | 原生 FP64 PLY 顶点、共用有界写入、退役最后精确 dyadic 辅助；30 项直接 CPU 功能方法通过。 | 第三方 PLY、目标 Windows/CUDA、实际工业导出资源与部署 |
@@ -1186,8 +1199,8 @@ R01–R10、R12–R55 的实际 CPU 施工环境为 Linux / Python 3.13.5 / PyTo
 - 已将活动状态、近期报告和待验事项压缩为当前有效信息。
 - 旧审计清单、重复施工检查报告、旧方案及样例校验脚本退出活动目录；Git 历史仍可追溯。
 - 尚有关联的历史测试源码继续保留至后续迁移轮；R08 与 R09 分别将已退役的池化、消息归约极端精确舍入/高阶 AD 专项替换为普通公式与真实调用方测试。
-- `VERSION` 与 `rgformer.__version__` 已同步更新为 `4.1.422`；四个运行入口和路径体验已按 R72 整理，实际证据见本轮记录；目标实机与工业学习待统一验收。
+- `VERSION` 与 `rgformer.__version__` 已同步更新为 `4.1.423`；R73 已删除失效数学接口，正式训练和部署契约保持；实际证据见本轮记录，目标实机与工业学习待统一验收。
 
-## 下一步：R73 / EC-423
+## 下一步：R74 / EC-424
 
-R73 / EC-423 / v4.1.423，删除历史数学后端与失效依赖。按原计划仅清除已迁移且确无消费者的剩余旧辅助，不重写已正确的原生算子。目标实机与工业数据仍待统一验收。
+R74 / EC-424 / v4.1.424：核心测试与文档减法，按唯一施工方案继续，不提前施工 R75。 目标实机与工业数据仍待统一验收。

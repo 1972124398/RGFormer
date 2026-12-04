@@ -16,8 +16,7 @@ from torch.nn import functional as F
 from rgformer._defaults import DEFAULT_CONFIG
 from rgformer.components import (ChannelAttention, masked_softmax, masked_mean,
                                  masked_mean_std, zero_masked_mean, four_corner_mean, fp32_geometry_tanh,
-                                 learned_gate_sigmoid, GroupResidualGate, learned_silu,
-                                 learned_gelu, learned_tanh, fp32_softmax, SwiGLU, MLP, RangeSafeLayerNorm)
+                                 GroupResidualGate, fp32_softmax, SwiGLU, MLP, activation)
 from rgformer.convolution import (GeometryConvolution, ContinuousGeometryConvolution,
                                   DynamicEdgeMLP, _mask_owned_edges,
                                   _cgc_weighted_messages,
@@ -692,7 +691,7 @@ class TestNeighborhood(unittest.TestCase):
 
 class TestConvolutions(unittest.TestCase):
     def test_observation_descriptor_owned_storage_and_live_derivatives(self):
-        from rgformer.neighborhood import observation_descriptor, _plain_geometry
+        from rgformer.neighborhood import observation_descriptor
 
         def reference(delta, distance, mask, rms):
             d = delta.float().masked_fill(~mask[..., None], 0)
@@ -755,17 +754,6 @@ class TestConvolutions(unittest.TestCase):
                     for a, b in zip(actual[1]+actual[2], expected[1]+expected[2]):
                         self.assertTrue(torch.isfinite(a).all())
                         torch.testing.assert_close(a, b, rtol=0, atol=0)
-            with torch.autograd.forward_ad.dual_level():
-                args = tuple(torch.autograd.forward_ad.make_dual(x, torch.ones_like(x))
-                             for x in (d, n, r))
-                self.assertFalse(_plain_geometry(*args))
-                actual = observation_descriptor(args[0], args[1], m, args[2])
-                expected = reference(args[0], args[1], m, args[2])
-                a = torch.autograd.forward_ad.unpack_dual(actual)
-                b = torch.autograd.forward_ad.unpack_dual(expected)
-                torch.testing.assert_close(a.primal, b.primal, rtol=0, atol=0)
-                torch.testing.assert_close(a.tangent, b.tangent, rtol=0, atol=0)
-                self.assertEqual(a.tangent[~m].count_nonzero().item(), 0)
 
     def test_gc_descriptor_direct_construction_real_replay(self):
         import rgformer.neighborhood as nb
@@ -2103,67 +2091,6 @@ class TestConvolutions(unittest.TestCase):
 
 class TestComponents(unittest.TestCase):
 
-    def test_standard_layer_norm_values_and_first_gradients(self):
-        # Compare against the population-variance formula on ordinary
-        # rows, including constant and epsilon-dominated small variance.
-        # Also cover native feature dtype/autocast and optional affine.
-        from contextlib import nullcontext
-
-        self.assertIs(RangeSafeLayerNorm, torch.nn.LayerNorm)
-        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
-            modes = [False] + ([True] if device == "cpu" or
-                               torch.cuda.is_bf16_supported() else [])
-            for amp in modes:
-                for affine, bias in ((True, True), (True, False), (False, False)):
-                    with self.subTest(device=device, bf16=amp, affine=affine, bias=bias):
-                        norm = RangeSafeLayerNorm(4, eps=1e-5,
-                            elementwise_affine=affine, bias=bias).to(device)
-                        if affine:
-                            with torch.no_grad():
-                                norm.weight.copy_(torch.tensor([.7, 1.3, -.5, 1.1], device=device))
-                                if bias:
-                                    norm.bias.copy_(torch.tensor([.2, -.1, .3, .4], device=device))
-                        dtype = torch.bfloat16 if amp else torch.float32
-                        x = torch.tensor([[0., 0., 0., 0.],
-                                          [.25, .25, .25, .25],
-                                          [.001, .0012, .0008, .0011],
-                                          [-1., .5, 2., -.75]],
-                                         device=device, dtype=dtype).requires_grad_()
-                        g = torch.tensor([[.1, -.2, .3, -.4],
-                                          [-.5, .7, -.8, 1.],
-                                          [.2, -.6, .9, -.1],
-                                          [.3, .6, -.2, .4]], device=device)
-                        params = tuple(norm.parameters())
-                        context = torch.autocast(device, dtype=torch.bfloat16) if amp else nullcontext()
-                        with context:
-                            y = norm(x)
-                        grads = torch.autograd.grad(y, (x, *params), g.to(y.dtype))
-
-                        # Reference on the actual stored values, not the
-                        # unquantized inputs of a BF16 feature tensor.
-                        xd = x.detach().double().requires_grad_()
-                        pd = tuple(p.detach().double().requires_grad_() for p in params)
-                        centered = xd - xd.mean(dim=-1, keepdim=True)
-                        ref = centered * torch.rsqrt(centered.square().mean(dim=-1, keepdim=True)
-                                                     + norm.eps)
-                        if affine:
-                            ref = ref * pd[0]
-                            if bias:
-                                ref = ref + pd[1]
-                        expected = torch.autograd.grad(ref, (xd, *pd), g.to(y.dtype).double())
-                        self.assertTrue(torch.isfinite(y).all())
-                        self.assertTrue(all(torch.isfinite(v).all() for v in grads))
-                        torch.testing.assert_close(y, ref.to(y.dtype),
-                                                   rtol=.015 if amp else 2e-5,
-                                                   atol=.004 if amp else 2e-6)
-                        for actual, target in zip(grads, expected):
-                            torch.testing.assert_close(actual, target.to(actual.dtype),
-                                                       rtol=.025 if amp else 2e-4,
-                                                       atol=.06 if amp else 3e-5)
-                        self.assertEqual(tuple(norm.state_dict()),
-                            ("weight", "bias") if bias else ("weight",) if affine else ())
-
-
     def test_native_gc_normalization_mask_epsilon_and_first_gradients(self):
         # The mask broadcasts over two independently weighted groups.
         # Cover ordinary, one-neighbor, zero-weight and all-invalid rows,
@@ -2226,13 +2153,10 @@ class TestComponents(unittest.TestCase):
         self.assertEqual(grad[:, 2].count_nonzero().item(), 0)
 
     def test_native_activation_values_and_first_gradients(self):
-        from rgformer.components import fp32_softplus, activation
         cases = (
-            ("gelu", learned_gelu, lambda x: F.gelu(x, approximate="none")),
-            ("silu", learned_silu, F.silu),
-            ("tanh", learned_tanh, torch.tanh),
-            ("sigmoid", learned_gate_sigmoid, torch.sigmoid),
-            ("softplus", fp32_softplus, lambda x: F.softplus(x.float())),
+            ("gelu", activation("gelu"), lambda x: F.gelu(x, approximate="none")),
+            ("silu", activation("silu"), F.silu),
+            ("tanh", activation("tanh"), torch.tanh),
             ("geometry_tanh", fp32_geometry_tanh, lambda x: torch.tanh(x.float())),
         )
         devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
@@ -2250,9 +2174,6 @@ class TestComponents(unittest.TestCase):
                         with torch.autocast(device, dtype=torch.bfloat16,
                                             enabled=dtype == torch.bfloat16):
                             y, expected = fn(x), native(ref)
-                            if name in ("gelu", "silu", "tanh"):
-                                torch.testing.assert_close(activation(name)(x), expected,
-                                                           rtol=0, atol=0)
                         self.assertEqual(y.dtype, expected.dtype)
                         torch.testing.assert_close(y, expected, rtol=0, atol=0)
                         g = torch.linspace(-1., 1., y.numel(), device=device,

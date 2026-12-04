@@ -15,41 +15,10 @@ from torch.nn import functional as F
 from ._precision import fp32
 
 
-def fp32_softplus(x: torch.Tensor) -> torch.Tensor:
-    """Default Softplus (beta=1, threshold=20) in FP32 for sizes and EOS."""
-    with fp32(x):
-        return F.softplus(x.float())
-
-
-# Historical import compatibility only. Production callers use nn.LayerNorm
-# directly, retaining its native autocast, affine parameters and gradients.
-RangeSafeLayerNorm = nn.LayerNorm
-
-
-def learned_tanh(x: torch.Tensor) -> torch.Tensor:
-    """Native feature tanh, with the caller's dtype and autocast policy."""
-    return torch.tanh(x)
-
-
 def fp32_geometry_tanh(x: torch.Tensor) -> torch.Tensor:
     """FP32 tanh for geometric message kernels and continuous U updates."""
     with fp32(x):
         return torch.tanh(x.float())
-
-
-def learned_gate_sigmoid(logits: torch.Tensor) -> torch.Tensor:
-    """Native sigmoid; callers own any explicit FP32 boundary."""
-    return torch.sigmoid(logits)
-
-
-def learned_silu(x: torch.Tensor) -> torch.Tensor:
-    """Native SiLU for feature activations."""
-    return F.silu(x)
-
-
-def learned_gelu(x: torch.Tensor) -> torch.Tensor:
-    """Native exact GELU for feature activations."""
-    return F.gelu(x, approximate="none")
 
 
 def activation(name: str) -> nn.Module:
@@ -188,16 +157,6 @@ def masked_softmax(logits: torch.Tensor, valid: torch.Tensor,
         return torch.softmax(safe, dim=dim).masked_fill(invalid, 0.0)
 
 
-def fp32_gate_affine(score, scale, bias, *, valid=None):
-    """FP32 group affine ``score * scale + bias`` with native broadcasting.
-
-    ``valid`` is retained for callers; padding is isolated by the producer
-    and consumer, not by changing the affine (including its learned bias).
-    """
-    with fp32(score):
-        return score.float() * scale.float() + bias.float()
-
-
 def fp32_weighted_sum(weights: torch.Tensor, messages: torch.Tensor):
     """FP32 weighted feature sum for weights [..., K] and messages [..., K, C].
 
@@ -206,21 +165,6 @@ def fp32_weighted_sum(weights: torch.Tensor, messages: torch.Tensor):
     """
     with fp32(messages):
         return (weights.float().unsqueeze(-1) * messages.float()).sum(dim=-2)
-
-
-@torch.no_grad()
-
-
-def fp32_complementary_gate_fusion(logits, a, z, *, valid=None):
-    """FP32 ``(1 - sigmoid(logits)) * a + sigmoid(logits) * z``.
-
-    One scalar gate per feature row, with ordinary broadcast gradients to
-    both branches and the logits. Callers own padding isolation; ``valid``
-    remains an accepted compatibility keyword, not a second masking rule.
-    """
-    with fp32(a):
-        gate = torch.sigmoid(logits.float()).unsqueeze(-1)
-        return (1.0 - gate) * a.float() + gate * z.float()
 
 
 def _token_count(x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:

@@ -257,9 +257,8 @@ def _plate_cost_matrix(pred: Plate, target: Plate, beta: float, h0: float,
     n, m = pred.center.shape[0], target.center.shape[0]
     if type(pair_chunk) is not int or pair_chunk < 1:
         raise ValueError("pair_chunk must be a positive integer")
-    # The Hungarian matrix is genuinely detached in both AD modes.
-    # no_grad alone leaves forward directions active, which can pollute
-    # discrete D4 selection and perform needless directional work per tile.
+    # The assignment owns detached geometry. Only the selected pairs are
+    # gathered from the original live plates for differentiable recompute.
     pred = Plate(*(x.detach() for x in pred.tensors()))
     target = Plate(*(x.detach() for x in target.tensors()))
     with fp32(pred.center):

@@ -7,8 +7,7 @@ from rgformer.geometry import (
     Plate, D4_PERMUTATIONS, rotation_6d_to_matrix, positive_size, size_initial_bias,
     parameterize_plate, midplane_corners, solid_corners, stack_plates, take_plates,
     local_to_world, world_to_local, history_geometry, geometry_is_finite,
-    require_finite_predictions, spatial_norm, _spatial_squared_norm,
-    spatial_dot3,
+    require_finite_predictions, spatial_norm,
 )
 
 
@@ -19,33 +18,6 @@ class TestPlateGeometry(unittest.TestCase):
         eye=torch.eye(3).expand_as(r)
         torch.testing.assert_close(r.transpose(-1,-2)@r,eye,rtol=1e-5,atol=1e-5)
         torch.testing.assert_close(torch.linalg.det(r),torch.ones(r.shape[:-2]),rtol=1e-5,atol=1e-5)
-
-    def test_spatial_dot_native_forward_ad_and_gradient(self):
-        a = torch.tensor([[.3, .8, -.2], [.5, -.1, .7]], requires_grad=True)
-        b = torch.tensor([[.4, .2, .1], [-.8, .3, .5]], requires_grad=True)
-        da = torch.full_like(a, .25)
-        db = torch.full_like(b, -.15)
-        expected = (a.detach() * b.detach()).sum(-1)
-        with torch.autograd.forward_ad.dual_level():
-            av = torch.autograd.forward_ad.make_dual(a, da)
-            bv = torch.autograd.forward_ad.make_dual(b, db)
-            primal, tangent = torch.autograd.forward_ad.unpack_dual(spatial_dot3(av, bv))
-        torch.testing.assert_close(primal, expected, rtol=0, atol=0)
-        torch.testing.assert_close(tangent, (da*b.detach()+a.detach()*db).sum(-1),
-                                   rtol=0, atol=0)
-        ga, gb = torch.autograd.grad(primal.sum(), (a, b))
-        torch.testing.assert_close(ga, b.detach(), rtol=0, atol=0)
-        torch.testing.assert_close(gb, a.detach(), rtol=0, atol=0)
-        self.assertEqual(spatial_dot3(torch.empty(0,3), torch.empty(0,3)).shape, (0,))
-        left = torch.randn(2, 1, 3)
-        right = torch.randn(1, 4, 3)
-        with torch.autocast("cpu", dtype=torch.bfloat16):
-            broadcast = spatial_dot3(left, right)
-        self.assertEqual(broadcast.dtype, torch.float32)
-        torch.testing.assert_close(broadcast, (left*right).sum(-1), rtol=0, atol=0)
-        invalid = spatial_dot3(torch.tensor([[float("inf"), 0., 0.]]),
-                               torch.tensor([[1., 0., 0.]]))
-        self.assertTrue(torch.isposinf(invalid).all())
 
     def test_rotation_6d_and_fallback(self):
         # Exact column expectations, including zero/parallel/antiparallel,

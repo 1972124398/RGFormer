@@ -74,7 +74,7 @@ def _mask_owned_edges(value: torch.Tensor, invalid: torch.Tensor) -> torch.Tenso
 
     Subtraction, addcmul and multiplication do not save their *output*
     for backward. When contiguous, reuse that owned allocation and keep
-    the native masked_fill VJP (and forward tangent). A strided result
+    the native masked_fill gradient. A strided result
     retains the old out-of-place mask and its layout. Never pass a view,
     a cached descriptor, or the result of an arbitrary learned module.
     """
