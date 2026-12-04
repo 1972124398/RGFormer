@@ -8,15 +8,13 @@ from __future__ import annotations
 from collections import OrderedDict
 from copy import deepcopy
 from dataclasses import dataclass
-import json
 import logging
 import math
-import os
 from pathlib import Path
-import tempfile
 
 import torch
 
+from ._publication import directory_claim, staged_file
 from .config import inference_config, evaluation_config, validate_checkpoint_configs
 from .evaluation import (EvaluationAborted, EvaluationCancelled, evaluate_training_update,
                          is_better, reduce_fixed_samples)
@@ -223,65 +221,32 @@ def validate_checkpoint(document):
                  "EMA best disagrees with formal evaluation settings")
 
 
+def _write_checkpoint(path, document, *, replace_existing, before_publish):
+    """Write a validated payload; the final cancellation check precedes commit."""
+    path = Path(path)
+    with staged_file(path, mode="wb", prefix=f".{path.name}.",
+                     permissions=0o600, logger=_LOGGER) as pending:
+        torch.save(document, pending.stream)
+        pending.finish()
+        if before_publish is not None:
+            before_publish()
+        pending.publish(replace_existing=replace_existing)
+
+
 def atomic_save_checkpoint(path: str | Path, document: dict, *,
                            replace_existing: bool = True,
                            before_publish=None) -> None:
-    """Publish one complete checkpoint; failures leave a prior target intact.
+    """Validate and atomically publish one complete checkpoint.
 
-    The default replaces a target already owned by the caller. For the first
-    publication in a run, ``replace_existing=False`` makes destination
-    nonexistence a condition of the atomic operation itself, not just an
-    earlier existence check. The temporary file is closed before publication
-    (Windows) and removed on failure. The optional before_publish check runs
-    after serialization, flush, fsync and close, immediately before the
-    atomic filesystem operation. If it raises, the private temporary is
-    discarded and any existing destination remains untouched.
-    No cross-file transaction or resume.
+    An already owned target may be replaced; a first publication must use
+    replace_existing=False. Cancellation after sync/close but before commit
+    discards the private file. No cross-file transaction or training resume.
     """
     if before_publish is not None and not callable(before_publish):
         raise TypeError("before_publish must be callable or None")
     validate_checkpoint(document)
-    path = Path(path)
-    temporary = None
-    try:
-        with tempfile.NamedTemporaryFile(mode="wb", dir=path.parent,
-                                         prefix=f".{path.name}.", suffix=".tmp",
-                                         delete=False) as stream:
-            temporary = Path(stream.name)
-            torch.save(document, stream)
-            stream.flush()
-            os.fsync(stream.fileno())
-        if before_publish is not None:
-            before_publish()
-        if replace_existing:
-            # Subsequent publications of an owned last/best retain the
-            # original atomic replacement contract.
-            os.replace(temporary, path)
-            temporary = None
-        elif os.name == "nt":
-            # Windows rename on the same volume refuses an existing target.
-            os.rename(temporary, path)
-            temporary = None
-        else:
-            # POSIX rename would replace a competing destination. Publish
-            # the closed, synced file by creating a hard link atomically.
-            os.link(temporary, path)
-            orphan = temporary
-            temporary = None  # the final path is already committed
-            try:
-                orphan.unlink()
-            except OSError as cleanup_error:
-                _LOGGER.warning(
-                    "published checkpoint but could not remove temporary file %s: %r",
-                    orphan, cleanup_error,
-                )
-    except BaseException as exc:
-        if temporary is not None:
-            try:
-                temporary.unlink(missing_ok=True)
-            except OSError as cleanup_error:
-                exc.add_note(f"checkpoint temporary cleanup failed: {cleanup_error}")
-        raise
+    _write_checkpoint(path, document, replace_existing=replace_existing,
+                      before_publish=before_publish)
 
 
 @dataclass(frozen=True)
@@ -367,40 +332,11 @@ _TRAINING_OWNER = ".rgformer-training-owner.json"
 
 
 def _claim_training_directory(output: str | Path, run_id: str) -> Path:
-    """Claim an entire new run before any evaluation or checkpoint write.
-
-    Checking emptiness alone does not reserve the directory: two writers
-    can both pass that check and later publish different last/best files.
-    The permanent, exclusive owner record is the shared claim for both
-    the direct callback API and the training CLI. It is not resume state
-    or a lease, and is deliberately retained even if training fails.
-    """
-    output = prepare_training_directory(output)
-    marker = output / _TRAINING_OWNER
-    try:
-        stream = marker.open("x", encoding="utf-8", newline="\n")
-    except FileExistsError as exc:
-        # Never enter cleanup for a marker we did not create.
-        raise FileExistsError(f"training output directory already claimed: {output}") from exc
-    try:
-        with stream:
-            # Close the preflight-to-claim gap for other files created
-            # during startup. No cooperating writer can pass this claim.
-            if any(entry.name != _TRAINING_OWNER for entry in output.iterdir()):
-                raise FileExistsError(f"training output directory is not empty: {output}")
-            json.dump({"run_id": run_id}, stream)
-            stream.write("\n")
-            stream.flush()
-            os.fsync(stream.fileno())
-    except BaseException as exc:
-        # Only failed acquisition is rolled back. Once successfully
-        # claimed, the directory belongs to this run for its lifetime;
-        # even an aborted run must not be reused as a new training run.
-        try:
-            marker.unlink()
-        except OSError as cleanup_error:
-            exc.add_note(f"training owner record cleanup failed: {cleanup_error!r}")
-        raise
+    """Claim a genuinely empty new run; the owner persists after success."""
+    with directory_claim(output, _TRAINING_OWNER, operation="training",
+                         logger=_LOGGER, run_id=run_id) as output:
+        if any(entry.name != _TRAINING_OWNER for entry in output.iterdir()):
+            raise FileExistsError(f"training output directory is not empty: {output}")
     return output
 
 
@@ -445,29 +381,30 @@ class CheckpointWriter:
         if requested:
             raise EvaluationCancelled(message, report.source, report.samples)
 
-    def _save(self, kind, payload, *, check_cancel=None, committed=None):
+    def _save(self, kind, payload, *, check_cancel=None, committed=None,
+              best_report=None, validated=False):
         _require(payload.get("run_id") == self.run_id,
                  "checkpoint payload belongs to a different run")
         _require(kind in _STATE_FIELDS and payload.get("checkpoint_type") == kind,
                  "checkpoint payload type disagrees with publication target")
-        # Cancellation during report validation/event emission must not
-        # start a new serialization. Check again at the actual commit
-        # boundary: writing a large state_dict can take substantial time.
+        if not validated:
+            validate_checkpoint(payload)
         if check_cancel is not None:
             check_cancel()
         path = self.output / f"{kind}.pt"
         owned = kind in self._owned
         if not owned and (path.exists() or path.is_symlink()):
             raise FileExistsError(f"unexpected checkpoint already exists: {path}")
-        # The precheck avoids expensive serialization on known conflicts.
-        # It cannot grant ownership: another process may create the path
-        # while torch.save/fsync is running. Only a successful no-replace
-        # first publication grants this writer subsequent replacement rights.
-        atomic_save_checkpoint(path, payload, replace_existing=owned,
-                               before_publish=check_cancel)
+        _write_checkpoint(path, payload, replace_existing=owned,
+                          before_publish=check_cancel)
+
+        # Update ownership and ranking at the real commit, before reporting.
+        # A logging failure cannot undo a file already visible on disk.
         self._owned.add(kind)
-        # The file is committed, even if a later event or the other
-        # checkpoint's publication is cancelled. Never roll it back.
+        if kind == "last":
+            self.last_update = payload["global_update"]
+        elif best_report is not None:
+            self.best = best_report
         if committed is not None:
             committed.append(kind)
         self._emit("checkpoint_saved", checkpoint_type=kind, path=str(path),
@@ -516,6 +453,10 @@ class CheckpointWriter:
         # Validate the actual last payload before publishing either target.
         validate_checkpoint(last)
         improved = is_better(report, self.best)
+        best = dict(common, checkpoint_type="best", weights=formal.weights) if improved else None
+        if best is not None:
+            validate_checkpoint(best)
+        best_report = deepcopy(report) if improved else None
         self._emit("evaluation", stage=record.stage, stage_index=record.stage_index,
                    global_update=record.global_update, stage_update=record.stage_update,
                    weights_kind=report.weights_kind, eos_threshold=report.eos_threshold,
@@ -535,12 +476,11 @@ class CheckpointWriter:
         # previously successful best. Preserve the exact committed prefix.
         try:
             if improved:
-                self._save("best", dict(common, checkpoint_type="best", weights=formal.weights),
-                           check_cancel=check_cancel, committed=committed)
-                self.best = deepcopy(report)
+                self._save("best", best, check_cancel=check_cancel, committed=committed,
+                           best_report=best_report, validated=True)
             pending = "last"
-            self._save("last", last, check_cancel=check_cancel, committed=committed)
-            self.last_update = record.global_update
+            self._save("last", last, check_cancel=check_cancel, committed=committed,
+                       validated=True)
         except EvaluationCancelled as exc:
             try:
                 self._emit(

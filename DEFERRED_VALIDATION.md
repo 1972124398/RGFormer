@@ -42,11 +42,17 @@ Native FP32 weighted message products and reductions completed ordinary CPU valu
 
 Native FP32 affine and complementary fusion, feature-dtype grouped residual gates, independent learned group parameters, both feature input gradients, mixed/empty masks, checkpoint and disabled paths passed the focused CPU tests. One real CPU AdamW/Weight EMA update completed with baseline-matching loss and gradient norm. Public gate affine/fusion exceptional cancellation and tail/higher-AD recovery are retired, not pending validation. Geometry EMA's private composite backward remains scheduled for R47–R48. During the existing target Windows/CUDA BF16 and production-capacity runs, confirm ordinary group-gate and FP32 fusion dtype transitions, two-branch gradients and real padding behavior; no new extreme-gradient validation is requested. The full historical suite and a fresh strict-load comparison were not run. CUDA is unavailable; `plyfile` and `tensorboard` are absent, so existing target deployment/logging tasks remain open. Real learning, autonomous EOS and formal capacity remain unverified.
 
+## R68 / EC-418 · 权重保存与结果目录保护
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu。实际执行 11 项 checkpoint/目录/固定评价发布用例（unittest 11.940 s）及 13 项导出/独立推理/目录用例（4.867 s），合计 24 个不同测试方法通过，0 失败、0 跳过。最终将暂存发布入口限定为无参数的独占发布调用后，相关 3 项再次通过（0.834 s），不重复计数。覆盖真实两次 AdamW/Weight EMA 更新后的 last/raw、last/EMA、best 权重读回及独立部署，普通写入/fsync/replace 失败与首次竞争保护、取消于评价事件/私有文件同步/两次提交之间的边界、事件写入失败后已提交 last 状态、训练 owner 的独占和失败释放、独立评价命名空间、联合导出字节一致、全量 XYZ 暂存与释放、独立推理空 EOS、竞争与失败后重试。EOS 决策受控的实际生成证据不代表自主学习。宿主 spreadsheet warmup 启动警告未影响各测试进程退出码 0。
+
+当前为 Linux CPU 环境，缺少目标 Windows/CUDA 与 plyfile、tensorboard。目标联调中的真实工业 last/best 保存、Windows 本地目标文件系统独占 rename 与关闭后 replace、普通目录占用/取消保留旧权重、跨目录部署、完整正式容量与真实学习继续统一验收；真实 TensorBoard event 和第三方 PLY 读回及既有 R11 等必要待验保留。不承诺跨文件事务、断电持久性或非合作外部进程篡改保护；不新增独立工程审计轮。未运行完整历史套件、正式 GPU 容量或真实工业训练；R69 的 PLY 顶点数学与工作区、R70 的日志精简留待后续。
+
 ## R67 / EC-417 · Checkpoint schema 与加载
 
 Linux / Python 3.13.5 / PyTorch 2.10.0+cpu。15 项配置测试与 6 项直接 Checkpoint 功能测试共 21 项通过，0 失败、0 跳过（unittest 13.646 s）；包括实际两次 AdamW/Weight EMA 更新后的 last/raw、last/EMA、best 权重保存和重载、独立评价来源核对、未选 state 损坏拒绝、整数 dtype 隐式转换拒绝、扩展指标与 OrderedDict 兼容、CPU RNG/设备隔离。另从 Git EC-350（05d1fa1b726ef958742b2fe87722c4c689797bdc）历史源码用相同 smoke 配置真实构造 1387 个 state tensors / 995171 个元素；经 EC-417 strict=True/assign=False 加载、受控阈值实际空 EOS 固定评价、schema-2 保存和再次共用加载，所有名称、形状、dtype 和数值逐项一致。该旧权重仅为未训练构造兼容诊断（计数为诊断 schema 占位），不作为训练权重交付。宿主 spreadsheet warmup 启动警告未影响 Python 测试结果。
 
-目标 Windows/CUDA BF16 正式容量、真实工业训练权重的跨目录部署、真实自主 EOS、TensorBoard/第三方 PLY 及既有 R11 等必要待验继续合并到最终目标联调；本轮未执行完整历史测试或新增正式容量/性能比较。无新增独立工程审计项。 目标部署合并确认真实训练 last/raw、last/EMA、best 文件迁移后的 CPU 解包、严格重建及仅所选模型进入目标 GPU；历史 EC-350 兼容诊断已通过，不要求另行重跑。R68 保存事务属于后续代码施工。
+目标 Windows/CUDA BF16 正式容量、真实工业训练权重的跨目录部署、真实自主 EOS、TensorBoard/第三方 PLY 及既有 R11 等必要待验继续合并到最终目标联调；本轮未执行完整历史测试或新增正式容量/性能比较。无新增独立工程审计项。 目标部署合并确认真实训练 last/raw、last/EMA、best 文件迁移后的 CPU 解包、严格重建及仅所选模型进入目标 GPU；历史 EC-350 兼容诊断已通过，不要求另行重跑。R68 保存事务已完成代码施工，目标文件系统行为按 R68 记录合并验收。
 
 ## R66 / EC-416 · 独立推理和几何 JSON
 

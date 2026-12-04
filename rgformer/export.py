@@ -2,138 +2,49 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 from itertools import islice
 import json
 import logging
-import os
 from pathlib import Path
-import uuid
 
 import numpy as np
 
 from ._fp64_words import exact_dyadic_dot
+from ._publication import directory_claim, staged_file
 from .geometry import MIDPLANE_CORNER_SIGNS, Plate
 
 _LOGGER = logging.getLogger(__name__)
 
 
-def prepare_result_directory(output: str | Path, filenames: Iterable[str]) -> Path:
-    """Preflight all reserved names, even optional files not being produced.
-
-    Existing unrelated files are left alone. A dangling symlink also counts as
-    a conflict. Actual writers publish without replacement as a second guard.
-    """
-    output = Path(output).resolve()
-    if output.exists() and not output.is_dir():
-        raise NotADirectoryError(str(output))
+def _check_result_names(output: Path, filenames: Iterable[str]) -> None:
     for name in filenames:
         path = output / name
         if path.exists() or path.is_symlink():
             raise FileExistsError(f"result already exists: {path}")
+
+
+def prepare_result_directory(output: str | Path, filenames: Iterable[str]) -> Path:
+    """Preflight only; production callers check reserved names under a claim."""
+    output = Path(output).resolve()
+    if output.exists() and not output.is_dir():
+        raise NotADirectoryError(str(output))
     output.mkdir(parents=True, exist_ok=True)
+    _check_result_names(output, filenames)
     return output
 
 
 @contextmanager
 def _staged_exclusive(path: str | Path, writer: Callable, *, mode: str,
                       encoding: str | None = None, newline: str | None = None):
-    """Prepare one private, closed, fsynced result; yield its publisher.
-
-    A caller can retain the prepared file across a long computation without
-    retaining the writer or the data captured by it. Only an explicit call
-    to the publisher makes the final name visible. Leaving the context
-    without publishing discards the private file, also on cancellation.
-
-    The temporary file lives beside the destination so publication stays on
-    one filesystem. Windows ``os.rename`` refuses an existing destination;
-    POSIX uses an atomic hard-link creation, which has the same no-clobber
-    property. The final name is therefore visible only after the writer,
-    flush and file fsync have all succeeded. This is a per-file guarantee,
-    not a transaction across a multi-file inference result.
-    """
-    path = Path(path)
-    temporary = None
-    descriptor = None
-    stream = None
-    try:
-        if mode not in ("w", "wb"):
-            raise ValueError("result writer mode must be text or binary write")
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
-        for _ in range(100):
-            candidate = path.with_name(f".rgformer-result-{uuid.uuid4().hex}.tmp")
-            try:
-                descriptor = os.open(candidate, flags, 0o666)
-            except FileExistsError:
-                continue
-            temporary = candidate
-            break
-        else:
-            raise FileExistsError(f"could not reserve a temporary result beside {path}")
-        if mode == "w":
-            stream = os.fdopen(descriptor, mode, encoding=encoding or "utf-8",
-                                newline=newline or "\n")
-        else:
-            stream = os.fdopen(descriptor, mode)
-        descriptor = None  # the file object now owns the descriptor
-        with stream:
-            writer(stream)
-            stream.flush()
-            os.fsync(stream.fileno())
-        stream = None
-        # In particular, the XYZ writer closes over the original full scan.
-        # The suspended context must not keep that allocation alive.
+    """Prepare one private result and release the writer before yielding commit."""
+    with staged_file(path, mode=mode, encoding=encoding, newline=newline,
+                     prefix=".rgformer-result-", logger=_LOGGER) as pending:
+        writer(pending.stream)
+        pending.finish()
+        # The staged full-XYZ file must not retain the original scan.
         del writer
-
-        def publish():
-            nonlocal temporary
-            if temporary is None:
-                raise RuntimeError("result is no longer staged")
-            if os.name == "nt":
-                # Windows rename refuses a name that appeared after preflight.
-                os.rename(temporary, path)
-                temporary = None
-            else:
-                # POSIX rename would overwrite. Link exclusively instead.
-                os.link(temporary, path)
-                try:
-                    temporary.unlink()
-                except OSError as cleanup_error:
-                    # The final hard link is already committed and complete.
-                    # Do not relabel success; surface the orphaned temp path.
-                    orphan = temporary
-                    temporary = None
-                    _LOGGER.warning(
-                        "published result but could not remove temporary file %s: %r",
-                        orphan, cleanup_error,
-                    )
-                else:
-                    temporary = None
-
-        yield publish
-        # Do not publish implicitly on a clean, but abandoned, context exit.
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
-            temporary = None
-    except BaseException as exc:
-        if stream is not None:
-            try:
-                stream.close()
-            except OSError as close_error:
-                exc.add_note(f"result temporary close failed: {close_error!r}")
-        if descriptor is not None:
-            try:
-                os.close(descriptor)
-            except OSError as close_error:
-                exc.add_note(f"result temporary descriptor close failed: {close_error!r}")
-        if temporary is not None:
-            try:
-                temporary.unlink(missing_ok=True)
-            except OSError as cleanup_error:
-                exc.add_note(f"result temporary cleanup failed: {cleanup_error!r}")
-            finally:
-                temporary = None
-        raise
+        yield lambda: pending.publish()
 
 
 def _write_exclusive(path: str | Path, writer: Callable, *, mode: str,
@@ -145,87 +56,23 @@ def _write_exclusive(path: str | Path, writer: Callable, *, mode: str,
 
 
 def _write_exclusive_group(outputs, writer: Callable) -> None:
-    """Write related files from one bounded pass, publishing each atomically.
-
-    All private files are fully written and fsynced before the first final
-    name is published. Publication remains per-file, not a multi-file
-    transaction: if a later destination conflicts, earlier complete files
-    remain and every unpublished temporary is removed.
-    """
+    """Stage all files from one bounded pass, then commit each exclusively."""
     outputs = tuple(outputs)
-    entries = []
-    try:
-        paths = [Path(spec[0]) for spec in outputs]
-        if len(set(path.resolve() for path in paths)) != len(paths):
-            raise ValueError("exclusive result group contains duplicate destinations")
-        for path, mode, encoding, newline in outputs:
-            path = Path(path)
-            if mode not in ("w", "wb"):
-                raise ValueError("result writer mode must be text or binary write")
-            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
-            for _ in range(100):
-                candidate = path.with_name(f".rgformer-result-{uuid.uuid4().hex}.tmp")
-                try:
-                    descriptor = os.open(candidate, flags, 0o666)
-                except FileExistsError:
-                    continue
-                break
-            else:
-                raise FileExistsError(f"could not reserve a temporary result beside {path}")
-            try:
-                if mode == "w":
-                    stream = os.fdopen(descriptor, mode, encoding=encoding or "utf-8",
-                                       newline=newline or "\n")
-                else:
-                    stream = os.fdopen(descriptor, mode)
-            except BaseException:
-                try:
-                    os.close(descriptor)
-                except OSError:
-                    pass
-                try:
-                    candidate.unlink(missing_ok=True)
-                except OSError:
-                    pass
-                raise
-            entries.append([path, candidate, stream])
-
-        writer(tuple(entry[2] for entry in entries))
-        for _, _, stream in entries:
-            stream.flush()
-            os.fsync(stream.fileno())
-        for entry in entries:
-            entry[2].close()
-            entry[2] = None
-
-        for entry in entries:
-            path, temporary, _ = entry
-            if os.name == "nt":
-                os.rename(temporary, path)
-                entry[1] = None
-            else:
-                os.link(temporary, path)
-                try:
-                    temporary.unlink()
-                except OSError as cleanup_error:
-                    _LOGGER.warning(
-                        "published result but could not remove temporary file %s: %r",
-                        temporary, cleanup_error,
-                    )
-                entry[1] = None
-    except BaseException as exc:
-        for _, temporary, stream in entries:
-            if stream is not None:
-                try:
-                    stream.close()
-                except OSError as close_error:
-                    exc.add_note(f"result temporary close failed: {close_error!r}")
-            if temporary is not None:
-                try:
-                    temporary.unlink(missing_ok=True)
-                except OSError as cleanup_error:
-                    exc.add_note(f"result temporary cleanup failed: {cleanup_error!r}")
-        raise
+    paths = [Path(spec[0]).resolve() for spec in outputs]
+    if len(set(paths)) != len(paths):
+        raise ValueError("exclusive result group contains duplicate destinations")
+    with ExitStack() as stack:
+        pending = [
+            stack.enter_context(staged_file(
+                path, mode=mode, encoding=encoding, newline=newline,
+                prefix=".rgformer-result-", logger=_LOGGER))
+            for path, mode, encoding, newline in outputs
+        ]
+        writer(tuple(file.stream for file in pending))
+        for file in pending:
+            file.finish()
+        for file in pending:
+            file.publish()
 
 
 def write_json_result(path: str | Path, document: dict) -> None:
@@ -260,43 +107,13 @@ _INFERENCE_RESERVATION = ".rgformer-inference.lock"
 @contextmanager
 def _reserve_result_directory(output: str | Path, filenames: tuple[str, ...],
                               marker_name: str, operation: str):
-    """Hold an exclusive result namespace from preflight through publication.
-
-    Separate inference and evaluation namespaces may share a directory.
-    Individual files still have their own atomic no-replace publication.
-    Never steal a marker: a killed owner may have left it behind.
-    """
-    output = prepare_result_directory(output, filenames)
-    marker = output / marker_name
-    # A failed exclusive open must never enter the cleanup path.
-    try:
-        fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
-    except FileExistsError as exc:
-        raise FileExistsError(
-            f"{operation} directory already reserved (active run or stale marker): {marker}"
-        ) from exc
-    try:
-        os.close(fd)
-        # Another invocation may have published and released its marker
-        # between our first preflight and exclusive creation.
-        prepare_result_directory(output, filenames)
+    """Hold one namespace from the reserved-name check through publication."""
+    with directory_claim(output, marker_name, operation=operation,
+                         logger=_LOGGER) as output:
+        # A previous owner may have completed just before acquisition.
+        # Check every reserved name exactly once, under the claim.
+        _check_result_names(output, filenames)
         yield output
-    except BaseException as exc:
-        try:
-            marker.unlink()
-        except OSError as cleanup_error:
-            exc.add_note(f"{operation} reservation cleanup failed: {cleanup_error!r}")
-        raise
-    else:
-        try:
-            marker.unlink()
-        except OSError as cleanup_error:
-            # Already-published results must not be relabeled as failed
-            # just because the reservation could not be removed.
-            _LOGGER.warning(
-                "%s completed but could not remove reservation %s: %r",
-                operation, marker, cleanup_error,
-            )
 
 
 def reserve_evaluation_directory(output: str | Path):

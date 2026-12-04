@@ -239,13 +239,13 @@ class TestPLYGeometry(unittest.TestCase):
         collision = self.out / ".rgformer-result-fixed.tmp"
         collision.write_bytes(b"keep")
         fixed_uuid = type("FixedUUID", (), {"hex": "fixed"})()
-        with patch("rgformer.export.uuid.uuid4", return_value=fixed_uuid):
+        with patch("rgformer._publication.uuid.uuid4", return_value=fixed_uuid):
             with self.assertRaisesRegex(FileExistsError, "could not reserve"):
                 _write_exclusive(self.out / "unreserved.json", lambda stream: None, mode="w")
         self.assertEqual(collision.read_bytes(), b"keep")
 
         sync_failure = self.out / "sync-failure.json"
-        with patch("rgformer.export.os.fsync", side_effect=OSError("injected fsync failure")):
+        with patch("rgformer._publication.os.fsync", side_effect=OSError("injected fsync failure")):
             with self.assertRaisesRegex(OSError, "injected fsync failure"):
                 write_json_result(sync_failure, document)
         self.assertFalse(sync_failure.exists())
@@ -952,20 +952,19 @@ class TestRealInference(unittest.TestCase):
     def test_inference_reservation_rechecks_after_prior_publication(self):
         atomic_save_checkpoint(self.model, self.payload)
         out = self.root/"late publication"
-        original_prepare = result_export.prepare_result_directory
+        marker = out / ".rgformer-inference.lock"
+        real_open = Path.open
         entered = False
 
-        def prepare(path, filenames):
+        def competing_open(path, *args, **kwargs):
             nonlocal entered
-            directory = original_prepare(path, filenames)
-            if not entered:
+            if path == marker and args == ("x",) and not entered:
                 entered = True
-                # The original caller has passed preflight but not yet
-                # acquired its marker. Another invocation wins and completes.
+                # Another run completes just before this claim is acquired.
                 self.assertTrue(self.deploy(out, weights="ema", timeout_seconds=10.).normal_eos)
-            return directory
+            return real_open(path, *args, **kwargs)
 
-        with patch.object(result_export, "prepare_result_directory", side_effect=prepare), \
+        with patch.object(Path, "open", competing_open), \
              patch.object(inference_impl, "load_checkpoint_model",
                           wraps=inference_impl.load_checkpoint_model) as load:
             with self.assertRaisesRegex(FileExistsError, "result already exists"):

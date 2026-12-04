@@ -227,8 +227,8 @@ class TestCheckpointFiles(unittest.TestCase):
             stream.write(b"partial")
             raise OSError("disk write failed")
         for target, failure in (("rgformer.checkpoint.torch.save", interrupted),
-                                ("rgformer.checkpoint.os.fsync", OSError("fsync failed")),
-                                ("rgformer.checkpoint.os.replace", OSError("replace failed"))):
+                                ("rgformer._publication.os.fsync", OSError("fsync failed")),
+                                ("rgformer._publication.os.replace", OSError("replace failed"))):
             with self.subTest(target=target):
                 with patch(target, side_effect=failure):
                     with self.assertRaises(OSError):
@@ -258,7 +258,7 @@ class TestCheckpointFiles(unittest.TestCase):
             with path.open("xb") as stream:
                 stream.write(foreign_bytes)
 
-        with patch("rgformer.checkpoint.os.fsync", side_effect=competing_create):
+        with patch("rgformer._publication.os.fsync", side_effect=competing_create):
             with self.assertRaises(FileExistsError):
                 writer._save("last", payload)
         self.assertEqual(path.read_bytes(), foreign_bytes)
@@ -282,7 +282,7 @@ class TestCheckpointFiles(unittest.TestCase):
         own._save("last", payload)
         before = own_path.read_bytes()
         next_payload = dict(payload, global_update=2, stage_update=2)
-        with patch("rgformer.checkpoint.os.replace", side_effect=OSError("replace failed")):
+        with patch("rgformer._publication.os.replace", side_effect=OSError("replace failed")):
             with self.assertRaisesRegex(OSError, "replace failed"):
                 own._save("last", next_payload)
         self.assertEqual(own_path.read_bytes(), before)
@@ -297,28 +297,44 @@ class TestCheckpointFiles(unittest.TestCase):
         self.assertEqual({p.name for p in own.output.iterdir()},
                          {own_path.name, ".rgformer-training-owner.json"})
 
+    def test_committed_checkpoint_survives_event_sink_failure(self):
+        payload = make_last(self.cfg)
+
+        def broken_event(event):
+            self.assertEqual(event["event"], "checkpoint_saved")
+            raise OSError("event sink unavailable")
+
+        writer = CheckpointWriter(self.tmp / "event-failure", payload["run_id"],
+                                  on_event=broken_event)
+        with self.assertRaisesRegex(OSError, "event sink unavailable"):
+            writer._save("last", payload)
+        self.assertEqual(writer.last_update, payload["global_update"])
+        self.assertEqual(writer._owned, {"last"})
+        path = writer.output / "last.pt"
+        self.assertEqual(read_file(path)["global_update"], payload["global_update"])
+        writer.on_event = None
+        writer._save("last", dict(payload, global_update=2, stage_update=2))
+        self.assertEqual(writer.last_update, 2)
+        self.assertEqual(read_file(path)["global_update"], 2)
+
     def test_training_owner_claim_is_exclusive_and_permanent(self):
-        # Both constructors pass the original empty-directory preflight.
-        # Force the second one to reach the exclusive create after the
-        # first has acquired ownership, rather than merely fail preflight.
         output = self.tmp / "shared"
         output.mkdir()
+        marker = output / ".rgformer-training-owner.json"
         first = None
+        real_open = Path.open
 
-        def competing_preflight(path):
+        def competing_open(path, *args, **kwargs):
             nonlocal first
-            checked = prepare_training_directory(path)
-            with patch("rgformer.checkpoint.prepare_training_directory",
-                       return_value=checked):
-                first = CheckpointWriter(checked, "first-run")
-            return checked
+            if path == marker and args == ("x",) and first is None:
+                with patch.object(Path, "open", real_open):
+                    first = CheckpointWriter(output, "first-run")
+            return real_open(path, *args, **kwargs)
 
-        with patch("rgformer.checkpoint.prepare_training_directory",
-                   side_effect=competing_preflight):
+        with patch.object(Path, "open", competing_open):
             with self.assertRaises(FileExistsError):
                 CheckpointWriter(output, "second-run")
         self.assertIsNotNone(first)
-        marker = output / ".rgformer-training-owner.json"
         owner_bytes = marker.read_bytes()
         self.assertEqual(json.loads(owner_bytes), {"run_id": "first-run"})
         # Even before any evaluation/weight/log exists, this run is unique.
@@ -329,18 +345,13 @@ class TestCheckpointFiles(unittest.TestCase):
         self.assertEqual(list(output.iterdir()), [marker])
 
     def test_training_owner_failed_claim_does_not_remove_foreign_files(self):
-        # The directory can become nonempty after the initial preflight.
+        # A new training claim must reject any preexisting non-owner entry.
         output = self.tmp / "late"
         output.mkdir()
         foreign = output / "last.pt"
-        def late_file(path):
-            checked = prepare_training_directory(path)
-            foreign.write_bytes(b"foreign checkpoint bytes")
-            return checked
-        with patch("rgformer.checkpoint.prepare_training_directory",
-                   side_effect=late_file):
-            with self.assertRaises(FileExistsError):
-                CheckpointWriter(output, "late-run")
+        foreign.write_bytes(b"foreign checkpoint bytes")
+        with self.assertRaises(FileExistsError):
+            CheckpointWriter(output, "late-run")
         self.assertEqual(foreign.read_bytes(), b"foreign checkpoint bytes")
         self.assertEqual(list(output.iterdir()), [foreign])
 
@@ -349,7 +360,7 @@ class TestCheckpointFiles(unittest.TestCase):
         output = self.tmp / "failed"
         for failure in (OSError("owner fsync failed"), KeyboardInterrupt()):
             with self.subTest(failure=type(failure).__name__):
-                with patch("rgformer.checkpoint.os.fsync", side_effect=failure):
+                with patch("rgformer._publication.os.fsync", side_effect=failure):
                     with self.assertRaises(type(failure)):
                         CheckpointWriter(output, "failed-run")
                 self.assertEqual(list(output.iterdir()), [])
@@ -628,7 +639,7 @@ class TestCheckpointFiles(unittest.TestCase):
                 cancel_sync = (scenario == "first_sync" or
                                (scenario == "replace" and record.global_update == 2))
                 if cancel_sync:
-                    with patch("rgformer.checkpoint.os.fsync", side_effect=cancel_after_sync):
+                    with patch("rgformer._publication.os.fsync", side_effect=cancel_after_sync):
                         writer(e, record)
                 else:
                     writer(e, record)

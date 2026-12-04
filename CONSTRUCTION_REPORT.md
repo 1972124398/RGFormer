@@ -2,6 +2,16 @@
 
 本文件只保留当前基线及最近有效 EC 的摘要。EC-347 及此前的完整施工报告、历史检查输出和旧版记录均由 Git 历史追溯，不再持续累积到活动文档。
 
+## R68 / EC-418 · 权重保存与结果目录保护
+
+**生产变化：** R68 新增内部 `_publication.py`，将 checkpoint、单文件 JSON/PLY、暂存全量 XYZ 与联合导出共用唯一的同目录私有文件、flush/fsync/关闭、显式提交及失败释放路径。首次发布及所有独立结果使用 Windows 独占 rename / POSIX 独占 hard-link，自有 last/best 后续更新使用 os.replace；不删除竞争文件，联合导出全部私有文件准备完毕后按顺序逐文件提交。训练与独立评价/推理共用先独占标记、后核对目录的策略：训练永久保留 run_id owner、拒绝非空目录；独立评价和推理保留各自临时命名空间、检查全部保留文件名（含可选文件和悬空链接）、释放标记，不自动夺取遗留标记。正式评价一次验证每个拟保存的实际 schema-2 payload，避免 last 重复校验；best/last 各自提交，真实提交后立即更新所有权、best 排名或 last_update，再发 checkpoint_saved，日志失败不撤销已提交文件。取消检查保留在序列化前与关闭后提交前，未完成评价不得更新 best，已提交的 best 不因后续 last 取消而撤回。正式配置、网络、数学、评价规则、schema、CLI、JSON/PLY 几何内容和训练恢复边界均不改变。
+
+**实际功能证据：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu。实际执行 11 项 checkpoint/目录/固定评价发布用例（unittest 11.940 s）及 13 项导出/独立推理/目录用例（4.867 s），合计 24 个不同测试方法通过，0 失败、0 跳过。最终将暂存发布入口限定为无参数的独占发布调用后，相关 3 项再次通过（0.834 s），不重复计数。覆盖真实两次 AdamW/Weight EMA 更新后的 last/raw、last/EMA、best 权重读回及独立部署，普通写入/fsync/replace 失败与首次竞争保护、取消于评价事件/私有文件同步/两次提交之间的边界、事件写入失败后已提交 last 状态、训练 owner 的独占和失败释放、独立评价命名空间、联合导出字节一致、全量 XYZ 暂存与释放、独立推理空 EOS、竞争与失败后重试。EOS 决策受控的实际生成证据不代表自主学习。宿主 spreadsheet warmup 启动警告未影响各测试进程退出码 0。
+
+**边界与待验：** 当前为 Linux CPU 环境，缺少目标 Windows/CUDA 与 plyfile、tensorboard。目标联调中的真实工业 last/best 保存、Windows 本地目标文件系统独占 rename 与关闭后 replace、普通目录占用/取消保留旧权重、跨目录部署、完整正式容量与真实学习继续统一验收；真实 TensorBoard event 和第三方 PLY 读回及既有 R11 等必要待验保留。不承诺跨文件事务、断电持久性或非合作外部进程篡改保护；不新增独立工程审计轮。未运行完整历史套件、正式 GPU 容量或真实工业训练；R69 的 PLY 顶点数学与工作区、R70 的日志精简留待后续。
+
+**下一轮：** R69 / EC-419 / v4.1.419，PLY 及导出工作区。
+
 ## R67 / EC-417 · Checkpoint schema 与加载
 
 **生产变化：** R67 统一 schema-2 保存与校验的自包含配置字段投影，固定字段继续由类型/范围/结构约束直接验证，取消对完整 config 和来源树的重复通用递归检查，扩展评价指标仍须为有限普通元数据。raw 与 EMA 均验证，EMA 在同一张量遍历内核对 raw 参数名、形状及 dtype；严格加载前仍核对实际网络参数/buffer 形状和 dtype，拒绝 PyTorch 隐式类型转换，普通 dict 不再额外浅复制。保留 CPU weights-only、按序列化类型选择、last 默认 raw/显式 EMA、best 固定 weights、未选状态释放、CPU RNG 隔离、strict=True/assign=False 及不执行 h0 初始化。常规构造函数的独立配置校验保留；不修改模型结构、公式、正式配置、schema、CLI、发布事务或训练恢复。
@@ -1170,4 +1180,4 @@ python diagnose.py train --config "configs/smoke.yaml" --device cpu --ema-device
 
 ## 当前施工判断
 
-EC-417 是当前生产基线（R67 Checkpoint schema 与加载完成），EC-350 为本计划历史功能基线。R01–R67 已完成代码施工，R68–R80 尚未施工。真实工业整评价时间/RSS、目标 Windows/CUDA、正式容量、真实学习、自主 EOS 和部署仍待统一验收。下一轮 R68 / EC-418 / v4.1.418，权重保存与结果目录保护。
+EC-418 是当前生产基线（R68 权重保存与结果目录保护完成），EC-350 为历史功能基线。R01–R68 已完成代码施工，R69–R80 尚未施工。真实工业评价时间/RSS、目标 Windows/CUDA、正式容量、真实学习、自主 EOS、日志及部署仍待统一验收。下一轮 R69 / EC-419 / v4.1.419，PLY 及导出工作区。
