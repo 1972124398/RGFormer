@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.334 / EC-334。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-333 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.335 / EC-335。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-334 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
 
 ## P0 · 数据与基础接口
 
@@ -1761,5 +1761,19 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项实�
 - `tests.geometry_metrics.TestSurfaceMetrics.test_surface_certified_upper_bands_reduce_dense_pairs`
 - `tests.geometry_metrics.TestSurfaceMetrics.test_surface_certified_upper_bands_reduce_leaf_pairs_and_keep_tails`
 - `tests.geometry_metrics.TestSurfaceMetrics.test_surface_certified_upper_bands_keep_equal_and_cancel`
+- `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`
+- `python -m unittest -v test_core`（统一待验）
+
+## EC-335 · 主中面最近距离的有界多上界分层
+
+- [x] 全认证路径有界多组细化，严格拒绝、固定组身份、补偿字、原序及混合不确定回退保持。
+- [x] 新增2项真实专项通过；直接相关118项，117通过、1设备跳过、0失败/错误。
+- [x] 合成实际生产对照精确点板对15200→10912，256个距离逐位一致；不作为端到端速度结论。
+- [ ] 目标设备、真实长模型资源、完整 test_core 与 P5 集中待验；详见 DEFERRED_VALIDATION.md。
+
+### 专项入口
+
+- `tests.geometry_metrics.TestSurfaceMetrics.test_surface_upper_refinement_reduces_staircase_pairs`
+- `tests.geometry_metrics.TestSurfaceMetrics.test_surface_upper_refinement_preserves_compensation_and_cancel`
 - `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`
 - `python -m unittest -v test_core`（统一待验）

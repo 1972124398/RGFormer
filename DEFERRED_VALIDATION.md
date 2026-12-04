@@ -1,6 +1,6 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.334 / EC-334。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.335 / EC-335。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
@@ -3248,5 +3248,21 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu（CUDA 不可用），Geometry EMA �
 - `tests.geometry_metrics.TestSurfaceMetrics.test_surface_certified_upper_bands_reduce_dense_pairs`
 - `tests.geometry_metrics.TestSurfaceMetrics.test_surface_certified_upper_bands_reduce_leaf_pairs_and_keep_tails`
 - `tests.geometry_metrics.TestSurfaceMetrics.test_surface_certified_upper_bands_keep_equal_and_cancel`
+- `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`
+- `python -m unittest -v test_core`（统一待验）
+
+## EC-335 · 主中面最近距离的有界多上界分层
+
+**实测与验证状态：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5。新增2项真实专项通过（0.127s）；`python -m unittest -q tests.geometry_metrics tests.fixed_evaluation` 共118项，117通过、1项 CUDA BF16 条件跳过、0失败/错误（14.121s，退出0）。实际上传 EC-334 和修改后的 EC-335 生产 `_SurfaceDistance.nearest` 在相同16×16中点网格、128个目标（半面近板、127个0.25至7.25距离平行板）、目标块128、固定交错点序下，旧精确核调用 `(256×1,144×5,112×127)`，新 `(256×1,144×5,48×59,32×95,32×127)`，精确点板对15200→10912（减少28.210526%）；256个 FP64 最短距离与完整穷举核及旧版逐位一致，SHA256 `ccdc54433eabaf4cf41c910317380b90d4084a7b2fd3bdb4f5b40fbedc004aef`。专项还覆盖真实混合旋转补偿、257点非满组、原点序/目标序、第三组之前取消、双向共享评分、既有严格相等、空低组、低选择性和混合/全不确定路径。合成计算对数不是端到端速度、RSS 或训练收益，未作墙钟性能对照。非项目 spreadsheet runtime 启动预热告警未影响实际测试退出。
+
+**剩余边界：** 最大四组及后续分界的局部八分之一门槛是自主选定的内部工作策略，不是生成板数、积分网格、容差或精度限制。保留初次双组最优切分，后续为贪心细化，不声称多组全局最优或任意模型提速；最多增加两个分组执行及 O(P+B) 标量工作区，实际排序、索引、取消响应和紧凑核成本依输入而异，低选择性回退原路径，最坏精确搜索复杂度不变。依赖原有限性认证和精确 FP64 核，不声称修复全部数值边界。目标 Windows/Python3.11/PyTorch2.10.0 cu128、CUDA BF16、真实长模型/数据库、实际评分耗时/RSS、完整 test_core、TensorBoard/第三方 PLY 与 P5 集中待验；保留 EC-01 至 EC-334 全部有效待验。
+
+- 目标 Windows/NumPy 和真实长板件统一复验多级上界、重复/相等、空低组、低选择性、奇数尾点、实际混合旋转补偿、混合/全不确定及真范围失败；检查组间取消、逐点距离位模式、双向距离、C/Q/F 以及正式和独立评价。
+- 记录真实触发率、分组数量、精确点板对、额外排序及分组成本、端到端评价时间及峰值 RSS；完整 test_core、真实数据与 P5 按原顺序统一验收。
+
+### 专项入口
+
+- `tests.geometry_metrics.TestSurfaceMetrics.test_surface_upper_refinement_reduces_staircase_pairs`
+- `tests.geometry_metrics.TestSurfaceMetrics.test_surface_upper_refinement_preserves_compensation_and_cancel`
 - `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`
 - `python -m unittest -v test_core`（统一待验）
