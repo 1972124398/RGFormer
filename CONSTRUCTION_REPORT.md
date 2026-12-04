@@ -2,6 +2,16 @@
 
 本文件只保留当前基线及最近有效 EC 的摘要。EC-347 及此前的完整施工报告、历史检查输出和旧版记录均由 Git 历史追溯，不再持续累积到活动文档。
 
+## R69 / EC-419 · PLY 及导出工作区
+
+**生产变化：** R69 将矩形中面与实体 PLY 顶点统一为原生 NumPy FP64 列轴公式 `c + R @ local_corner`，使用原始半长宽和半厚度、固定循环角点次序及全局板索引；删除顶点候选扫描、低字/精确 dyadic 恢复，并物理移除最后一个消费者已迁移的 `rgformer/_fp64_words.py`。独立 PLY 与联合 JSON/PLY 共用顶点块、面块及 header 构造，无色连续 little-endian FP64 XYZ 直接写入，颜色按板广播至 packed RGB 字段，面模板使用 int32、直接写入 packed 面索引字段，不另建完整 int64 索引块或序列化 bytes 副本。保持 4096 板/点数值分块、联合导出每块 CPU FP32 Plate 仅提升一次、原参考 FP64、原全量 XYZ 的顺序/重复点/已存 FP32 值（包括 signed zero）、真实序列化坐标有限性、8 顶点 12 外向三角面及 4 顶点 2 中面三角面、空网格、可选颜色及可视化、R68 私有暂存/逐文件独占发布及原失败分类。网络、生成、正式评价、JSON schema、配置和 CLI 不变。
+
+**实际功能证据：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5。实际执行 `python -m unittest -q tests.inference_exports`，30 项全部通过、0 失败、0 跳过（unittest 13.017 s，进程退出码 0；宿主 spreadsheet warmup 警告未影响结果）。独立 Python struct 实际读回一般非对称三轴旋转、不同长度/宽度/厚度、原角点顺序、外向封闭三角面、全局面索引、颜色跨分块和 palette 周期、空网格、全量 XYZ、后块顶点溢出拒绝及无覆盖、联合/独立文件字节一致和实际独立推理。在同一模型权重下真实执行两次 ADD 后受控 EOS，开关可选中面/输入 PLY 和颜色，预测 JSON 字节、主网格坐标和面索引一致；受控 EOS 不是自主学习证据。
+
+**边界与待验：** 当前无目标 Windows/CUDA，且 `plyfile`、`tensorboard` 未安装；第三方 PLY 读回尚未执行，随最终目标联调使用 plyfile 读回真实 solid/midplanes/input_xyz/reference（含空网格、有色及无色），核对 double/uchar/int 类型、面绕序、完整原始点数/顺序、实际工业模型输出与 JSON/run.json 一致性，并按既有统一验收记录代表性大导出的实际时间/RSS。普通 FP64 舍入允许差异，已退役的极端次正规、精确抵消残差及不可表示中间值恢复不再列为待验；真实非有限输出拒绝保留。不承诺 PLY 性能增益或 GPU 学习。未重跑完整历史测试、训练或正式容量；既有目标 CUDA/BF16、工业数据学习/自主 EOS、权重部署、Windows 文件系统、TensorBoard event 和 R11 等必要待验保持开放。
+
+**下一轮：** R70 / EC-420 / v4.1.420，训练日志精简。按原计划处理 JSONL、CSV、TensorBoard 及真实训练指标，不提前改动本轮之外的生产逻辑。
+
 ## R68 / EC-418 · 权重保存与结果目录保护
 
 **生产变化：** R68 新增内部 `_publication.py`，将 checkpoint、单文件 JSON/PLY、暂存全量 XYZ 与联合导出共用唯一的同目录私有文件、flush/fsync/关闭、显式提交及失败释放路径。首次发布及所有独立结果使用 Windows 独占 rename / POSIX 独占 hard-link，自有 last/best 后续更新使用 os.replace；不删除竞争文件，联合导出全部私有文件准备完毕后按顺序逐文件提交。训练与独立评价/推理共用先独占标记、后核对目录的策略：训练永久保留 run_id owner、拒绝非空目录；独立评价和推理保留各自临时命名空间、检查全部保留文件名（含可选文件和悬空链接）、释放标记，不自动夺取遗留标记。正式评价一次验证每个拟保存的实际 schema-2 payload，避免 last 重复校验；best/last 各自提交，真实提交后立即更新所有权、best 排名或 last_update，再发 checkpoint_saved，日志失败不撤销已提交文件。取消检查保留在序列化前与关闭后提交前，未完成评价不得更新 best，已提交的 best 不因后续 last 取消而撤回。正式配置、网络、数学、评价规则、schema、CLI、JSON/PLY 几何内容和训练恢复边界均不改变。
@@ -1180,4 +1190,4 @@ python diagnose.py train --config "configs/smoke.yaml" --device cpu --ema-device
 
 ## 当前施工判断
 
-EC-418 是当前生产基线（R68 权重保存与结果目录保护完成），EC-350 为历史功能基线。R01–R68 已完成代码施工，R69–R80 尚未施工。真实工业评价时间/RSS、目标 Windows/CUDA、正式容量、真实学习、自主 EOS、日志及部署仍待统一验收。下一轮 R69 / EC-419 / v4.1.419，PLY 及导出工作区。
+EC-419 是当前生产基线（R69 PLY 及导出工作区完成），EC-350 为历史功能基线。R01–R69 已完成代码施工，R70–R80 尚未施工。第三方 PLY、真实工业评价及导出时间/RSS、目标 Windows/CUDA、正式容量、真实学习、自主 EOS、日志及部署仍待统一验收。下一轮 R70 / EC-420 / v4.1.420，训练日志精简。按原计划处理 JSONL、CSV、TensorBoard 及真实训练指标，不提前改动本轮之外的生产逻辑。

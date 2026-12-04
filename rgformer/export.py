@@ -10,7 +10,6 @@ from pathlib import Path
 
 import numpy as np
 
-from ._fp64_words import exact_dyadic_dot
 from ._publication import directory_claim, staged_file
 from .geometry import MIDPLANE_CORNER_SIGNS, Plate
 
@@ -141,7 +140,7 @@ _SOLID_SIGNS = np.concatenate((
     np.column_stack((_SIGNS, -np.ones(4))),
     np.column_stack((_SIGNS, np.ones(4))),
 ), axis=0)
-_MID_FACES = np.array([[0, 1, 2], [0, 2, 3]], dtype=np.int64)
+_MID_FACES = np.array([[0, 1, 2], [0, 2, 3]], dtype=np.int32)
 _SOLID_FACES = np.array([
     [0, 2, 1], [0, 3, 2],  # -n
     [4, 5, 6], [4, 6, 7],  # +n
@@ -149,16 +148,15 @@ _SOLID_FACES = np.array([
     [1, 2, 6], [1, 6, 5],  # +u
     [2, 3, 7], [2, 7, 6],  # +v
     [3, 0, 4], [3, 4, 7],  # -u
-], dtype=np.int64)
+], dtype=np.int32)
 _PALETTE = np.array([
     [74, 144, 196], [233, 157, 72], [91, 173, 125], [174, 126, 204],
     [220, 106, 116], [68, 175, 181], [185, 169, 82], [122, 142, 196],
     [199, 122, 79], [125, 174, 91], [177, 121, 162], [109, 163, 211],
 ], dtype=np.uint8)
 # Packed PLY records, explicitly little-endian, with no native alignment.
-_VERTEX = np.dtype([("x", "<f8"), ("y", "<f8"), ("z", "<f8")])
-_COLORED_VERTEX = np.dtype(_VERTEX.descr +
-                           [("red", "u1"), ("green", "u1"), ("blue", "u1")])
+_COLORED_VERTEX = np.dtype([("x", "<f8"), ("y", "<f8"), ("z", "<f8"),
+                           ("red", "u1"), ("green", "u1"), ("blue", "u1")])
 _FACE = np.dtype([("count", "u1"), ("vertex_indices", "<i4", (3,))])
 _CHUNK = 4096
 # Keep JSON encoding batches much smaller than the numeric PLY chunks.
@@ -330,78 +328,94 @@ def _header(vertex_count: int, face_count: int, color: bool) -> bytes:
     return ("\n".join(lines) + "\n").encode("ascii")
 
 
-def _write_vertices(stream, points: np.ndarray, colors: np.ndarray | None = None):
-    points = points.reshape(-1, 3)
-    if not np.isfinite(points).all():
-        raise FloatingPointError("non-finite PLY vertex coordinates")
-    result = np.empty(len(points), dtype=_VERTEX if colors is None else _COLORED_VERTEX)
-    for i, name in enumerate(("x", "y", "z")):
-        result[name] = points[:, i]
-    if colors is not None:
-        for i, name in enumerate(("red", "green", "blue")):
-            result[name] = colors[:, i]
-    stream.write(result.tobytes())
+def _write_vertices(stream, points: np.ndarray, colors: np.ndarray | None = None,
+                    *, original_xyz: bool = False) -> None:
+    """Write one vertex block in packed little-endian float64 order.
 
-
-def _restore_vertex_coordinates(vertices, center, rotation, sizes, signs):
-    """Recover selected world coordinates using the entire corner expression.
-
-    A rounded planar dot or midplane vertex is not an exact operand for the
-    final solid vertex. When the complete sum is small relative to its terms,
-    the lost planar/center residual can dominate the normal displacement.
-    Reevaluate those components from the original stored full dimensions,
-    rotation coefficients and center, with an exact binary factor of 1/2.
-    Keep the ordinary vectorized result outside the cancellation/range band.
-
-    All candidate arrays and scalar reductions belong to the current export
-    chunk. This is arithmetic recovery, not geometric snapping or a change
-    of the PLY coordinate system, vertex order or size convention.
+    Uncolored vertices are already an interleaved XYZ record: contiguous
+    little-endian doubles can go straight to the stream. For colored meshes
+    the per-plate palette broadcasts over its corners into the packed RGB
+    fields. Only the current block is converted or packed.
     """
-    axes = rotation[:, :, :sizes.shape[1]]
-    tiny = np.finfo(np.float64).tiny
     with np.errstate(over="ignore", invalid="ignore", under="ignore"):
-        # Use full dimensions for a conservative cancellation scale. Do
-        # not halve an extreme dimension before deciding if it is active.
-        scale = np.maximum(np.abs(center),
-                           (np.abs(axes) * sizes[:, None, :]).max(axis=-1))
-        active = (center != 0.) | (axes != 0.).any(axis=-1)
-        absolute = np.abs(vertices)
-        candidates = (~np.isfinite(vertices) |
-                      (active[:, None, :] &
-                       ((absolute <= scale[:, None, :] * (16. * np.finfo(np.float64).eps)) |
-                        (absolute <= tiny))))
-    plates, corners, components = np.nonzero(candidates)
-    for i, j, k in zip(plates, corners, components):
-        try:
-            value = exact_dyadic_dot(
-                sizes[i], axes[i, k] * signs[j], (center[i, k],),
-                product_shift=-1)
-        except OverflowError as exc:
-            raise FloatingPointError("non-finite PLY vertex coordinates") from exc
-        if not np.isfinite(value):
-            raise FloatingPointError("non-finite PLY vertex coordinates")
-        vertices[i, j, k] = value
-    return vertices
+        points = np.ascontiguousarray(points, dtype="<f8")
+    # Check the actual serialized representation, including any narrowing
+    # of original input XYZ. Never publish non-finite coordinates.
+    if not np.isfinite(points).all():
+        if original_xyz:
+            raise ValueError("expected finite original XYZ [M,3]")
+        raise FloatingPointError("non-finite PLY vertex coordinates")
+    if colors is None:
+        stream.write(memoryview(points).cast("B"))
+        return
+    records = np.empty(points.shape[:-1], dtype=_COLORED_VERTEX)
+    for i, name in enumerate(("x", "y", "z")):
+        records[name] = points[..., i]
+    for i, name in enumerate(("red", "green", "blue")):
+        records[name] = colors[..., i]
+    stream.write(memoryview(records).cast("B"))
 
 
 def _vertices(center, rotation, extent, thickness, midplanes):
-    # Ordinary export coordinates remain float64 (reference is original
-    # float64, prediction FP32 promoted exactly). Defer a non-finite
-    # intermediate to the same complete-expression range recovery; a
-    # genuinely unrepresentable vertex still raises, never clips.
+    """Native FP64 c + R @ local_corner, in the fixed cyclic vertex order.
+
+    Full dimensions become half dimensions once. Reference doubles are
+    used as stored; predictions are exactly promoted from CPU FP32 by the
+    parameter reader. Ordinary FP64 rounding is intentional. No fitting,
+    cancellation recovery, clipping or rotation repair is performed.
+    """
     with np.errstate(over="ignore", invalid="ignore", under="ignore"):
-        local = (extent[:, None, :] * .5) * _SIGNS
-        mid = local @ rotation[:, :, :2].swapaxes(-1, -2) + center[:, None, :]
         if midplanes:
-            vertices = mid
-            sizes, signs = extent, _SIGNS
+            half = extent * .5
+            signs = _SIGNS
+            axes = rotation[:, :, :2]
         else:
-            offset = (thickness * .5) * rotation[:, :, 2]
-            vertices = np.concatenate(
-                (mid - offset[:, None, :], mid + offset[:, None, :]), axis=1)
-            sizes = np.concatenate((extent, thickness), axis=1)
+            half = np.concatenate((extent, thickness), axis=1)
+            half *= .5
             signs = _SOLID_SIGNS
-    return _restore_vertex_coordinates(vertices, center, rotation, sizes, signs)
+            axes = rotation
+        local = half[:, None, :] * signs
+        vertices = local @ axes.swapaxes(-1, -2)
+        vertices += center[:, None, :]
+    return vertices
+
+
+def _plate_header(count: int, midplanes: bool, color: bool) -> bytes:
+    per_plate = 4 if midplanes else 8
+    template = _MID_FACES if midplanes else _SOLID_FACES
+    # This is only a serialization representation limit, never a generation
+    # cap. The largest signed PLY vertex index must remain representable.
+    if count * per_plate > np.iinfo(np.int32).max + 1:
+        raise OverflowError("PLY vertex index exceeds signed int32 representation")
+    return _header(count * per_plate, count * len(template), color)
+
+
+def _write_plate_vertices(stream, start, arrays, midplanes, color_by_patch):
+    points = _vertices(*arrays, midplanes)
+    colors = None
+    if color_by_patch:
+        end = start + len(points)
+        colors = _PALETTE[np.arange(start, end) % len(_PALETTE), None, :]
+    _write_vertices(stream, points, colors)
+
+
+def _write_plate_faces(stream, count, midplanes):
+    """Write packed triangles using global plate offsets and a fixed template.
+
+    The header has already established the int32 index bound. Fill the
+    packed face fields directly, without a second full index array or a
+    serialized bytes copy. The unaligned 13-byte records are valid PLY.
+    """
+    per_plate = 4 if midplanes else 8
+    template = _MID_FACES if midplanes else _SOLID_FACES
+    for start in range(0, count, _CHUNK):
+        end = min(start + _CHUNK, count)
+        offsets = np.arange(start, end, dtype=np.int32) * per_plate
+        faces = np.empty((end - start, len(template)), dtype=_FACE)
+        faces["count"] = 3
+        np.add(offsets[:, None, None], template, out=faces["vertex_indices"])
+        stream.write(memoryview(faces).cast("B"))
+        del offsets, faces
 
 
 def write_plate_ply(path: str | Path, parameters: Mapping | Sequence[Plate], *,
@@ -415,32 +429,14 @@ def write_plate_ply(path: str | Path, parameters: Mapping | Sequence[Plate], *,
     meshes contain both zero-count elements.
     """
     n, arrays, plates = _parameter_source(parameters)
-    per_plate = 4 if midplanes else 8
-    template = _MID_FACES if midplanes else _SOLID_FACES
-    # This is only a serialization representation limit, never a generation
-    # cap. The largest signed PLY vertex index must remain representable.
-    if n * per_plate > np.iinfo(np.int32).max + 1:
-        raise OverflowError("PLY vertex index exceeds signed int32 representation")
+    header = _plate_header(n, midplanes, color_by_patch)
 
     def write(stream):
-        stream.write(_header(n * per_plate, n * len(template), color_by_patch))
-        for start in range(0, n, _CHUNK):
-            end = min(start + _CHUNK, n)
-            chunk = (tuple(a[start:end] for a in arrays) if arrays is not None
-                     else _plate_parameter_arrays(plates[start:end]))
-            vertices = _vertices(*chunk, midplanes)
-            colors = None
-            if color_by_patch:
-                colors = np.repeat(_PALETTE[np.arange(start, end) % len(_PALETTE)],
-                                   per_plate, axis=0)
-            _write_vertices(stream, vertices, colors)
-        for start in range(0, n, _CHUNK):
-            end = min(start + _CHUNK, n)
-            indices = template[None, :, :] + per_plate * np.arange(start, end)[:, None, None]
-            faces = np.empty((end - start) * len(template), dtype=_FACE)
-            faces["count"] = 3
-            faces["vertex_indices"] = indices.reshape(-1, 3)
-            stream.write(faces.tobytes())
+        stream.write(header)
+        for start, chunk in _parameter_chunks(n, arrays, plates, _CHUNK):
+            _write_plate_vertices(stream, start, chunk, midplanes, color_by_patch)
+            del chunk
+        _write_plate_faces(stream, n, midplanes)
 
     _write_exclusive(path, write, mode="wb")
 
@@ -462,9 +458,9 @@ def write_inference_geometry_exports(
         raise TypeError("inference export requires a sequence of Plate snapshots")
     metadata = _prediction_metadata(termination)
     count = len(plates)
-    per_plate = 8
-    if count * per_plate > np.iinfo(np.int32).max + 1:
-        raise OverflowError("PLY vertex index exceeds signed int32 representation")
+    solid_header = _plate_header(count, False, color_by_patch)
+    mid_header = (_plate_header(count, True, color_by_patch)
+                  if midplanes_path is not None else None)
     outputs = [
         (patches_path, "w", "utf-8", "\n"),
         (model_path, "wb", None, None),
@@ -475,42 +471,24 @@ def write_inference_geometry_exports(
     def write(streams):
         json_stream, solid_stream = streams[:2]
         mid_stream = streams[2] if midplanes_path is not None else None
-        solid_stream.write(_header(count * 8, count * len(_SOLID_FACES), color_by_patch))
+        solid_stream.write(solid_header)
         if mid_stream is not None:
-            mid_stream.write(_header(count * 4, count * len(_MID_FACES), color_by_patch))
+            mid_stream.write(mid_header)
 
         def chunks():
             for start, arrays in _parameter_chunks(count, None, plates, _CHUNK):
-                # JSON and the two mesh views share the same numeric chunk.
-                # Once the JSON writer consumes it, write both vertex views
-                # before allowing the next chunk to be promoted.
+                # JSON and both requested mesh views consume the same
+                # promoted parameter block before the next one is prepared.
                 yield start, arrays
-                end = start + len(arrays[0])
-                palette = (_PALETTE[np.arange(start, end) % len(_PALETTE)]
-                           if color_by_patch else None)
-                _write_vertices(solid_stream, _vertices(*arrays, False),
-                                np.repeat(palette, 8, axis=0) if palette is not None else None)
+                _write_plate_vertices(solid_stream, start, arrays, False, color_by_patch)
                 if mid_stream is not None:
-                    _write_vertices(mid_stream, _vertices(*arrays, True),
-                                    np.repeat(palette, 4, axis=0) if palette is not None else None)
-                del arrays, palette
+                    _write_plate_vertices(mid_stream, start, arrays, True, color_by_patch)
+                del arrays
 
         _write_prediction_stream(json_stream, metadata, chunks())
-        for start in range(0, count, _CHUNK):
-            end = min(start + _CHUNK, count)
-            solid_indices = (_SOLID_FACES[None, :, :]
-                             + 8 * np.arange(start, end)[:, None, None])
-            solid_faces = np.empty((end - start) * len(_SOLID_FACES), dtype=_FACE)
-            solid_faces["count"] = 3
-            solid_faces["vertex_indices"] = solid_indices.reshape(-1, 3)
-            solid_stream.write(solid_faces.tobytes())
-            if mid_stream is not None:
-                mid_indices = (_MID_FACES[None, :, :]
-                               + 4 * np.arange(start, end)[:, None, None])
-                mid_faces = np.empty((end - start) * len(_MID_FACES), dtype=_FACE)
-                mid_faces["count"] = 3
-                mid_faces["vertex_indices"] = mid_indices.reshape(-1, 3)
-                mid_stream.write(mid_faces.tobytes())
+        _write_plate_faces(solid_stream, count, False)
+        if mid_stream is not None:
+            _write_plate_faces(mid_stream, count, True)
 
     _write_exclusive_group(outputs, write)
 
@@ -531,11 +509,9 @@ def _stage_xyz_ply(path: str | Path, xyz):
         stream.write(_header(len(xyz), 0, False))
         for start in range(0, len(xyz), _CHUNK):
             block = xyz[start:start + _CHUNK]
-            # Validate the original values in bounded chunks. A bad late
-            # row still aborts before publication; no scan-sized bool bank.
-            if not np.isfinite(block).all():
-                raise ValueError("expected finite original XYZ [M,3]")
-            _write_vertices(stream, block)
+            # The shared writer checks the actual FP64 block, preserving
+            # the input-specific ValueError and private publication boundary.
+            _write_vertices(stream, block, original_xyz=True)
 
     return _staged_exclusive(path, write, mode="wb")
 

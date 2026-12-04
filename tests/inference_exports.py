@@ -1,7 +1,6 @@
 """EC-12: independent deployment and normalized geometry file round trips."""
 from contextlib import redirect_stderr
 from copy import deepcopy
-from fractions import Fraction
 import gc
 import io
 import json
@@ -138,73 +137,71 @@ class TestPLYGeometry(unittest.TestCase):
                     self.assertTrue(all(n == 1 and edges[y, x] == 1
                                         for (x, y), n in edges.items()))
 
-    def test_complete_corner_cancellation_survives_ply_export(self):
-        # A valid rotated reference at ordinary normalized center/extent
-        # scales. The rounded +u midpoint x was zero, although the stored
-        # operands give a negative residual larger than the thickness offset.
-        r = np.array([[.6, 0., .8], [0., 1., 0.], [-.8, 0., .6]])
+    def test_ordered_native_corners_and_palette_across_chunks(self):
+        # A general non-symmetric rotation (all three axes oblique) and
+        # non-square plates with distinct thicknesses. Cross both the
+        # export chunk and palette cycle, and retain the stored FP64 input.
+        def rotation(x, y, z):
+            cx, sx = np.cos(x), np.sin(x)
+            cy, sy = np.cos(y), np.sin(y)
+            cz, sz = np.cos(z), np.sin(z)
+            rx = np.array([[1, 0, 0], [0, cx, -sx], [0, sx, cx]])
+            ry = np.array([[cy, 0, sy], [0, 1, 0], [-sy, 0, cy]])
+            rz = np.array([[cz, -sz, 0], [sz, cz, 0], [0, 0, 1]])
+            return rz @ ry @ rx
+
+        n = 15
         params = dict(
-            center=np.array([[-.36, 0., 0.], [.36, 0., 0.]]),
-            rotation=np.stack([r, r]),
-            extent=np.array([[1.2, .7], [1.2, .7]]),
-            thickness=np.array([[1e-17], [1e-17]]))
-        # Independent corner order and exact rational reference based on
-        # the stored values (not decimal idealizations or the writer kernel).
+            center=np.array([[.1234567890123456 + i/10, -2.3, .17]
+                             for i in range(n)]),
+            rotation=np.stack([rotation(.2+i*.02, -.37, .61) for i in range(n)]),
+            extent=np.array([[1.2 + i/20, .71] for i in range(n)]),
+            thickness=np.array([[.013 + i/1000] for i in range(n)]))
         planar = [(-1, -1), (1, -1), (1, 1), (-1, 1)]
         for mid in (True, False):
             signs = [(a, b, 0) for a, b in planar] if mid else [
-                (a, b, n) for n in (-1, 1) for a, b in planar]
-            path = self.out / f"cancel_{mid}.ply"
-            with patch("rgformer.export._CHUNK", 1):
-                write_plate_ply(path, params, midplanes=mid, color_by_patch=True)
-            vertices, faces, rgb = read_ply(path)
+                (a, b, h) for h in (-1, 1) for a, b in planar]
             count = len(signs)
-            self.assertEqual(vertices.shape, (2 * count, 3))
-            self.assertEqual(len(faces), 2 * (2 if mid else 12))
-            self.assertTrue(np.all(rgb[:count] == rgb[0]))
-            for i in range(2):
-                sizes = np.r_[params["extent"][i], params["thickness"][i]]
-                for j, sign in enumerate(signs):
-                    exact = float(Fraction(float(params["center"][i, 0])) +
-                                  sum(Fraction(float(sizes[k])) *
-                                      Fraction(float(r[0, k])) * sign[k] / 2
-                                      for k in range(3)))
-                    if sign[0] == (1 if i == 0 else -1):
-                        self.assertEqual(vertices[i * count + j, 0], exact)
-                        self.assertNotEqual(exact, 0.)
-                        self.assertEqual(np.signbit(exact), i == 0)
-            # Correcting the selected components must not reorder indices
-            # or change the topology for an ordinary multi-plate export.
-            self.assertTrue(np.all(faces[:len(faces)//2] < count))
-            self.assertTrue(np.all(faces[len(faces)//2:] >= count))
+            expected = []
+            for i in range(n):
+                c, r = params["center"][i], params["rotation"][i]
+                lengths = np.r_[params["extent"][i], params["thickness"][i]]
+                # Independent explicit column-axis sum for each corner.
+                for sign in signs:
+                    expected.append(c + sum(r[:, j] * (sign[j]*lengths[j]/2)
+                                            for j in range(3)))
+            first = self.out / f"ordered_{mid}.ply"
+            second = self.out / f"ordered_chunked_{mid}.ply"
+            write_plate_ply(first, params, midplanes=mid, color_by_patch=True)
+            with patch("rgformer.export._CHUNK", 4):
+                write_plate_ply(second, params, midplanes=mid, color_by_patch=True)
+            vertices, faces, rgb = read_ply(second)
+            np.testing.assert_allclose(vertices, expected, rtol=2e-15, atol=2e-15)
+            # Each group owns its own indices and RGB, even at chunk/tail
+            # and palette boundaries.
+            colors = rgb.reshape(n, count, 3)
+            for i in range(n):
+                f = faces[i*(2 if mid else 12):(i+1)*(2 if mid else 12)]
+                self.assertTrue(np.all((f >= i*count) & (f < (i+1)*count)))
+                np.testing.assert_array_equal(colors[i], np.broadcast_to(colors[i, 0], (count, 3)))
+            self.assertFalse(np.array_equal(colors[11, 0], colors[12, 0]))
+            np.testing.assert_array_equal(colors[12], colors[0])
+            self.assertEqual(first.read_bytes(), second.read_bytes())
 
-    def test_vertex_range_recovery_and_true_overflow(self):
-        u = float(np.nextafter(0., 1.))
-        params = dict(center=np.array([[u, 0., 0.]]),
-                      rotation=np.eye(3)[None],
-                      extent=np.array([[u, 1.]]),
-                      thickness=np.array([[1.]]))
-        # The original half-size rounded to zero before adding the center.
-        # One rounding of u +/- u/2 gives 2u and 0, respectively.
+    def test_native_vertex_overflow_aborts_after_valid_chunk(self):
+        # Ordinary FP64 arithmetic no longer repairs unrepresentable or
+        # sub-ULP corner expressions. Actual nonfinite serialized geometry
+        # is an error even after an earlier valid chunk was written.
+        params = geometry()
+        params["center"][1, 0] = np.finfo(np.float64).max
+        params["extent"][1, 0] = np.finfo(np.float64).max
         for mid in (True, False):
-            path = self.out / f"subnormal_{mid}.ply"
-            write_plate_ply(path, params, midplanes=mid)
-            vertices, _, _ = read_ply(path)
-            expected = [float(Fraction(u) + sign * Fraction(u) / 2)
-                        for sign in (-1, 1, 1, -1)]
-            if not mid:
-                expected *= 2
-            np.testing.assert_array_equal(vertices[:, 0], expected)
-        # A truly unrepresentable corner must remain an explicit export
-        # failure, rather than be clamped or turned into finite geometry.
-        huge = deepcopy(params)
-        huge["center"][0, 0] = np.finfo(np.float64).max
-        huge["extent"][0, 0] = np.finfo(np.float64).max
-        overflow_path = self.out / "overflow.ply"
-        with self.assertRaises(FloatingPointError):
-            write_plate_ply(overflow_path, huge)
-        self.assertFalse(overflow_path.exists())
-        self.assertEqual(list(self.out.glob(".rgformer-result-*.tmp")), [])
+            path = self.out / f"overflow_{mid}.ply"
+            with patch("rgformer.export._CHUNK", 1):
+                with self.assertRaisesRegex(FloatingPointError, "non-finite PLY vertex"):
+                    write_plate_ply(path, params, midplanes=mid)
+            self.assertFalse(path.exists())
+            self.assertEqual(list(self.out.glob(".rgformer-result-*.tmp")), [])
 
     def test_atomic_result_publication_failure_and_late_conflict(self):
         failed = self.out / "failed.json"
@@ -1037,6 +1034,47 @@ class TestRealInference(unittest.TestCase):
             if expected != "eos":
                 self.assertEqual(run["error_type"], "FloatingPointError")
                 self.assertIn("EOS", run["error_message"])
+
+    def test_optional_exports_leave_real_generated_geometry_unchanged(self):
+        # Run the same real network and two accepted ADDs with and without
+        # the optional visualizations. Only the terminal decision is
+        # controlled; no fake geometry or replacement generator is used.
+        original = RGFormer.decode_step
+        documents = []
+        for enabled in (True, False):
+            payload = deepcopy(self.payload)
+            payload["inference_config"]["infer"].update(
+                export_midplanes=enabled, export_input_xyz=enabled,
+                color_by_patch=enabled)
+            atomic_save_checkpoint(self.model, payload)
+            calls = 0
+
+            def actions(model, *args, **kwargs):
+                nonlocal calls
+                decoded, state = original(model, *args, **kwargs)
+                calls += 1
+                return decoded._replace(eos_logits=torch.full_like(
+                    decoded.eos_logits, -5. if calls <= 2 else 5.)), state
+
+            out = self.root / f"visualizations-{enabled}"
+            with patch.object(RGFormer, "decode_step", actions):
+                result = self.deploy(out, timeout_seconds=10.)
+            self.assertTrue(result.normal_eos)
+            self.assertEqual((calls, result.plate_count), (3, 2))
+            documents.append((out / "patches.json").read_bytes())
+            vertices, faces, colors = read_ply(out / "model.ply")
+            self.assertEqual((len(vertices), len(faces)), (16, 24))
+            self.assertEqual(colors is not None, enabled)
+            if enabled:
+                self.assertTrue((out / "midplanes.ply").is_file())
+                self.assertTrue((out / "input_xyz.ply").is_file())
+                baseline = vertices, faces
+            else:
+                self.assertFalse((out / "midplanes.ply").exists())
+                self.assertFalse((out / "input_xyz.ply").exists())
+                np.testing.assert_array_equal(vertices, baseline[0])
+                np.testing.assert_array_equal(faces, baseline[1])
+        self.assertEqual(documents[0], documents[1])
 
     def test_runtime_restore_failure_keeps_primary_cancel_and_partial_result(self):
         from contextlib import contextmanager

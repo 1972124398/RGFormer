@@ -42,6 +42,12 @@ Native FP32 weighted message products and reductions completed ordinary CPU valu
 
 Native FP32 affine and complementary fusion, feature-dtype grouped residual gates, independent learned group parameters, both feature input gradients, mixed/empty masks, checkpoint and disabled paths passed the focused CPU tests. One real CPU AdamW/Weight EMA update completed with baseline-matching loss and gradient norm. Public gate affine/fusion exceptional cancellation and tail/higher-AD recovery are retired, not pending validation. Geometry EMA's private composite backward remains scheduled for R47–R48. During the existing target Windows/CUDA BF16 and production-capacity runs, confirm ordinary group-gate and FP32 fusion dtype transitions, two-branch gradients and real padding behavior; no new extreme-gradient validation is requested. The full historical suite and a fresh strict-load comparison were not run. CUDA is unavailable; `plyfile` and `tensorboard` are absent, so existing target deployment/logging tasks remain open. Real learning, autonomous EOS and formal capacity remain unverified.
 
+## R69 / EC-419 · PLY 及导出工作区
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5。实际执行 `python -m unittest -q tests.inference_exports`，30 项全部通过、0 失败、0 跳过（unittest 13.017 s，进程退出码 0；宿主 spreadsheet warmup 警告未影响结果）。独立 Python struct 实际读回一般非对称三轴旋转、不同长度/宽度/厚度、原角点顺序、外向封闭三角面、全局面索引、颜色跨分块和 palette 周期、空网格、全量 XYZ、后块顶点溢出拒绝及无覆盖、联合/独立文件字节一致和实际独立推理。在同一模型权重下真实执行两次 ADD 后受控 EOS，开关可选中面/输入 PLY 和颜色，预测 JSON 字节、主网格坐标和面索引一致；受控 EOS 不是自主学习证据。
+
+当前无目标 Windows/CUDA，且 `plyfile`、`tensorboard` 未安装；第三方 PLY 读回尚未执行，随最终目标联调使用 plyfile 读回真实 solid/midplanes/input_xyz/reference（含空网格、有色及无色），核对 double/uchar/int 类型、面绕序、完整原始点数/顺序、实际工业模型输出与 JSON/run.json 一致性，并按既有统一验收记录代表性大导出的实际时间/RSS。普通 FP64 舍入允许差异，已退役的极端次正规、精确抵消残差及不可表示中间值恢复不再列为待验；真实非有限输出拒绝保留。不承诺 PLY 性能增益或 GPU 学习。未重跑完整历史测试、训练或正式容量；既有目标 CUDA/BF16、工业数据学习/自主 EOS、权重部署、Windows 文件系统、TensorBoard event 和 R11 等必要待验保持开放。
+
 ## R68 / EC-418 · 权重保存与结果目录保护
 
 Linux / Python 3.13.5 / PyTorch 2.10.0+cpu。实际执行 11 项 checkpoint/目录/固定评价发布用例（unittest 11.940 s）及 13 项导出/独立推理/目录用例（4.867 s），合计 24 个不同测试方法通过，0 失败、0 跳过。最终将暂存发布入口限定为无参数的独占发布调用后，相关 3 项再次通过（0.834 s），不重复计数。覆盖真实两次 AdamW/Weight EMA 更新后的 last/raw、last/EMA、best 权重读回及独立部署，普通写入/fsync/replace 失败与首次竞争保护、取消于评价事件/私有文件同步/两次提交之间的边界、事件写入失败后已提交 last 状态、训练 owner 的独占和失败释放、独立评价命名空间、联合导出字节一致、全量 XYZ 暂存与释放、独立推理空 EOS、竞争与失败后重试。EOS 决策受控的实际生成证据不代表自主学习。宿主 spreadsheet warmup 启动警告未影响各测试进程退出码 0。
