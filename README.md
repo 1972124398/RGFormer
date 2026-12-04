@@ -1,12 +1,14 @@
 # RGFormer · 训练优先重构版
 
-**当前版本：** `v4.1.395 / EC-395`
+**当前版本：** `v4.1.396 / EC-396`
 
-**下一轮：** `R46 / EC-396 / v4.1.396`
+**下一轮：** `R47 / EC-397 / v4.1.397`
 
 **施工计划：** `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md`
 
 RGFormer 是面向归一化工业点云与配对矩形板件参考模型的训练、评价和独立推理工程。本包以 EC-350 为功能基线，接下来按 80 轮计划精简过度工程化实现，并以真实训练和可用性为目标。
+
+R46 将 CGC 邻边 softmax、加权消息求和及尺度 softmax 融合恢复为原生 FP32 运算，尺度 gate 输入复用聚合消息 view；保留全对连续几何、共享/独立组、独立尺度参数、等价偏置分解、query chunk 和可微 U。移除 CGC 专用极端 logit/方向/contraction 补偿；剩余共享 contraction 的清理由 R48 按调用方完成。15 项直接相关 CPU 功能用例最终通过，实际双样本 AdamW/Weight EMA update 与 EC-395 loss/grad_norm 一致。目标 Windows/CUDA BF16、正式容量和工业学习仍待统一验收。
 
 R45 将同层 CGC 连续参考几何收敛为原生 FP32 的分块 `delta=U_key-U_query`、`vector_norm(delta)`、`eta=[delta/r,d/r,log(r+EPS)]` 与 `sum((delta/r)^2)`。固定半径和对数每层仅构造一次（独立几何按块构造），保留配置尺度顺序与重复半径的独立学习参数。小容量沿用 1 MiB 可见几何预算内的 live 同层复用；大容量按 query chunk 流式构造，分段 checkpoint 直接生成不可变几何 bank 并显式传给残差，不再先填充一份临时 lazy 缓存。组间共享几何、参考 U 的普通梯度、下一层重算、参数和正式配置不变。12 项直接相关 CPU 功能测试通过，真实 SQLite 双样本 AdamW/Weight EMA update 与 EC-394 loss/grad_norm 一致。目标 CUDA/BF16、正式容量及工业学习仍待统一验收，CGC 学习权重和融合迁移留 R46。
 

@@ -4,11 +4,11 @@
 
 | 项目 | 状态 |
 |---|---|
-| 工程版本 | `4.1.395` |
-| 当前生产基线 | `EC-395` |
-| 本轮输入 Git commit | `a55cc7faf00a483ce1447d10974fb38860a32d36` |
-| 最近完成 | `R45 / EC-395 / v4.1.395`（CGC 连续几何构造；真实 CPU update 完成） |
-| 下一轮计划 | `R46 / EC-396 / v4.1.396` |
+| 工程版本 | `4.1.396` |
+| 当前生产基线 | `EC-396` |
+| 本轮输入 Git commit | `2638bd26ae4c320cdcc33eee2c069611776efa2f` |
+| 最近完成 | `R46 / EC-396 / v4.1.396`（CGC Softmax、消息聚合及尺度门；真实 CPU update 完成） |
+| 下一轮计划 | `R47 / EC-397 / v4.1.397` |
 | 唯一施工计划 | `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md` |
 | 正式技术规范 | `RGFormer_DESIGN_v4.1.1.md` |
 | 正式数据规范 | `RGFormer_DATA_SPEC_v1.1.1.md` |
@@ -28,6 +28,24 @@ R43 将 GC 距离权重归一化恢复为原生 FP32：沿用共享描述中的 
 R44 将 GC 多尺度融合恢复为原生 FP32 masked softmax 与普通乘权求和，复用同一尺度门处理可选未加权均值；gate 输入复用消息 view，静态邻居计数服务统计、均值和尺度有效性，移除完整尺度组合 wrapper 缓存及重复归约，固定尺度描述可在重叠 K 列表间复用。全空有效锚点仍保留中心与输出 bias，padding 输出清零；原参数、独立尺度 MLP、分块/checkpoint 和全样本半径不变。29 项直接相关 CPU 功能测试通过，实际双样本 AdamW/Weight EMA update 与 EC-393 loss/grad_norm 一致。目标 CUDA/BF16、正式容量及工业学习仍待统一验收。
 
 R45 将同层 CGC 连续参考几何收敛为原生 FP32 的分块 `delta=U_key-U_query`、`vector_norm(delta)`、`eta=[delta/r,d/r,log(r+EPS)]` 与 `sum((delta/r)^2)`。固定半径和对数每层仅构造一次（独立几何按块构造），保留配置尺度顺序与重复半径的独立学习参数。小容量沿用 1 MiB 可见几何预算内的 live 同层复用；大容量按 query chunk 流式构造，分段 checkpoint 直接生成不可变几何 bank 并显式传给残差，不再先填充一份临时 lazy 缓存。组间共享几何、参考 U 的普通梯度、下一层重算、参数和正式配置不变。12 项直接相关 CPU 功能测试通过，真实 SQLite 双样本 AdamW/Weight EMA update 与 EC-394 loss/grad_norm 一致。目标 CUDA/BF16、正式容量及工业学习仍待统一验收，CGC 学习权重和融合迁移留 R46。
+
+R46 将 CGC 邻边 softmax、加权消息求和及尺度 softmax 融合恢复为原生 FP32 运算，尺度 gate 输入复用聚合消息 view；保留全对连续几何、共享/独立组、独立尺度参数、等价偏置分解、query chunk 和可微 U。移除 CGC 专用极端 logit/方向/contraction 补偿；剩余共享 contraction 的清理由 R48 按调用方完成。15 项直接相关 CPU 功能用例最终通过，实际双样本 AdamW/Weight EMA update 与 EC-395 loss/grad_norm 一致。目标 Windows/CUDA BF16、正式容量和工业学习仍待统一验收。
+
+## R46 实际施工结果
+
+**生产变化：**
+
+- `rgformer/convolution.py` 的 CGC 邻边权重恢复为 FP32 `softmax(bias - squared_distance, dim=-1)`，聚合使用 FP32 原生乘权消息求和。全 key 连续邻接、self/重复 token、每尺度独立 kernel/position/bias MLP、组间共享几何、等价分解偏置和 live U 梯度保持。去除 `_CenteredCGCLogits` 等 CGC 专用巨大共同偏移、极端方向和联合 contraction 修复；不引入 KNN、稀疏化、detach 或第二套后端。
+- `ContinuousGeometryConvolution` 继续逐 query chunk、逐尺度构造消息；尺度门输入中的聚合消息复用为 scale view，原生 FP32 softmax 后按尺度求和，保留原输出投影和 dtype 边界。没有重建整张组×尺度×query×key×channel 工作区；不改变参数注册、state_dict 键/形状、配置或正式数学定义。
+- `tests/geometry_convolution.py` 将退出契约的 CGC 极端补偿专项替换为普通公式和真实调用方功能测试：独立参考值、参数/输入/U 一阶梯度、多尺度、共享组、非连续输入、self/重合坐标、BF16 与分块 checkpoint。仍服务后续 Geometry EMA/Observation Memory 的共享补偿模块及其相关测试留待 R47/R48，不跨轮修改。
+
+**实际功能证据：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0。15 项直接相关 CPU 功能方法最终全部通过（0 失败、0 跳过），涵盖 CGC 独立公式、普通梯度、BF16、真实 GC/CGC 与 Structure checkpoint。首次新增 BF16 一阶梯度检查将共享 source bias 的近零抵消分量按过严的逐元素 FP32 参考误差约束，出现最大绝对差约 0.0260；随后针对该 BF16 累积梯度使用有尺度依据的整体范数误差检查，其他普通梯度对照保留。未通过修改生产公式或重新引入补偿来迎合极端位级精确；最终复测通过。未运行完整历史套件。
+
+**实际训练：** `python diagnose.py train --config configs/smoke.yaml --device cpu --ema-device cpu --updates 1 --skip-generation --output <独立临时目录>`，退出码 0、`status=completed`、版本 4.1.396。原五样本 SQLite `rgformer_construction_fixture_v1`，依次 sample_004（64 有效点/1 板）、sample_005（3 有效点/2 板），2 draw、2 micro-batch、2 backward、1 真实 AdamW 与 Weight EMA update（`ema_updated=true`）。`loss=0.4004482925`、`loss_plate=0.2877392992`、`loss_eos=1.1270900369`、`grad_norm=0.2804075181`，与 EC-395 一致。实际 CPU update 0.835 s，不据单次运行声称性能提升。外部 spreadsheet runtime warmup 警告未影响训练成功退出。
+
+**边界：** 普通原生 FP32 舍入和 BF16 特征 affine 误差是当前契约，旧极端补偿不再是 CGC 待验。当前 CUDA、tensorboard、plyfile 不可用；目标 Windows/CUDA BF16 真实多尺度 CGC 值/梯度、正式容量显存与吞吐、真实工业学习、生成/EOS、日志/PLY、部署与既有 R11 待验仍留统一验收。不打包临时训练输出、缓存或权重；仅完成 R46。
+
+**下一轮：** R47 / EC-397 / v4.1.397，Geometry EMA 组门控原生化。
 
 ## R45 实际施工结果
 
@@ -642,6 +660,7 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0，CUDA �
 |---|---|---|
 | v4.1.384 / EC-384 | 共享严格 JSON、连续区间加精确集合、训练 FP32/评价 FP64 分块；45 项相关 CPU 测试和实际 smoke update 完成 | 真实大型/乱序参考供数、Windows/CUDA、正式容量及真实学习 |
 | v4.1.395 / EC-395 | 原生分块 CGC 连续描述、固定尺度 bank、live U 同层复用及不可变 checkpoint 输入；12 项 CPU 用例及真实 AdamW/EMA update 完成 | 目标 CUDA/BF16、正式容量、工业学习 |
+| v4.1.396 / EC-396 | 原生 FP32 CGC 邻边 softmax、乘权消息及尺度门；15 项 CPU 用例及真实 AdamW/EMA update 完成 | 目标 CUDA/BF16、正式容量、工业学习 |
 | v4.1.394 / EC-394 | 原生 GC 多尺度门与统计/输出融合、静态有效数与固定描述复用；29 项 CPU 用例及真实 AdamW/EMA update 完成 | 目标 CUDA/BF16、正式容量、工业学习 |
 | v4.1.393 / EC-393 | 原生 GC Gaussian/sigmoid 权重、EPS 分母与 mask；14 项 CPU 用例及真实 AdamW/EMA update 完成 | 目标 CUDA/BF16、正式容量、工业学习 |
 | v4.1.392 / EC-392 | 原生 FP32 核/位置消息、无效边隔离、共享组及普通一阶梯度；14 项 CPU 用例和真实 AdamW/EMA update 完成 | 目标 CUDA/BF16、正式容量、工业学习 |
@@ -716,6 +735,6 @@ R01–R10、R12–R45 的实际 CPU 施工环境为 Linux / Python 3.13.5 / PyTo
 - 尚有关联的历史测试源码继续保留至后续迁移轮；R08 与 R09 分别将已退役的池化、消息归约极端精确舍入/高阶 AD 专项替换为普通公式与真实调用方测试。
 - `VERSION` 与 `rgformer.__version__` 已同步更新为 `4.1.395`；本轮真实诊断已报告该版本。
 
-## 下一步：R46 / EC-396
+## 下一步：R47 / EC-397
 
-R46 / EC-396 / v4.1.396，CGC Softmax、消息聚合及尺度门。按规范恢复 FP32 softmax(-d²/r²+b)、乘权消息 sum、尺度 softmax 与输出投影，保留偏置等价分解、全对计算、独立尺度参数、query chunk 与普通可微 U。EC-395 已完成，不提前施工 R46。
+R47 / EC-397 / v4.1.397，Geometry EMA 组门控原生化。按 DESIGN §3.3 保留共享/独立组、交叉池化、每组 sigmoid、互补融合及统一投影，移除旧融合梯度修复；不提前施工 R48。EC-396 已完成。

@@ -42,6 +42,10 @@ Native FP32 weighted message products and reductions completed ordinary CPU valu
 
 Native FP32 affine and complementary fusion, feature-dtype grouped residual gates, independent learned group parameters, both feature input gradients, mixed/empty masks, checkpoint and disabled paths passed the focused CPU tests. One real CPU AdamW/Weight EMA update completed with baseline-matching loss and gradient norm. Public gate affine/fusion exceptional cancellation and tail/higher-AD recovery are retired, not pending validation. Geometry EMA's private composite backward remains scheduled for R47–R48. During the existing target Windows/CUDA BF16 and production-capacity runs, confirm ordinary group-gate and FP32 fusion dtype transitions, two-branch gradients and real padding behavior; no new extreme-gradient validation is requested. The full historical suite and a fresh strict-load comparison were not run. CUDA is unavailable; `plyfile` and `tensorboard` are absent, so existing target deployment/logging tasks remain open. Real learning, autonomous EOS and formal capacity remain unverified.
 
+## R46 / EC-396 · CGC Softmax、消息聚合及尺度门
+
+15 项直接相关 CPU 功能方法最终通过；真实双样本 AdamW/Weight EMA update 完成且 loss/grad_norm 与 EC-395 一致。CGC 旧极端 logit、方向及 joint contraction 修复退出当前契约，不作为新增待验。目标 Windows/CUDA BF16 的普通多尺度 CGC 值、U/参数一阶梯度、真实分块/共享组、正式容量显存与吞吐，随既有目标训练和容量验收统一完成。当前 CUDA、tensorboard、plyfile 缺失；完整历史套件未运行，真实工业学习、生成/EOS、日志/PLY 和部署依旧开放。共享 contraction 退役留 R48。
+
 ## R45 / EC-395 · CGC 连续几何构造
 
 12 项直接相关 CPU 功能测试通过，实际 SQLite 双样本 AdamW/Weight EMA update 与 EC-394 loss/grad_norm 一致。普通分块 FP32 delta/d/eta/d²、零与重合距离、固定/重复尺度、独立 FP64 分组 CGC 公式及原参数/U 梯度、下一层参考更新、同层 live 几何复用与显式分段 checkpoint 输入、整层流式回退及 CPU BF16 已有证据。CGC 旧权重与消息方向补偿仍是 R46 的计划内生产迁移，不增加独立极端精度验证轮。

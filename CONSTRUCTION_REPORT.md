@@ -2,6 +2,22 @@
 
 本文件只保留当前基线及最近有效 EC 的摘要。EC-347 及此前的完整施工报告、历史检查输出和旧版记录均由 Git 历史追溯，不再持续累积到活动文档。
 
+## R46 / EC-396 · CGC Softmax、消息聚合及尺度门
+
+**生产变化：**
+
+- `rgformer/convolution.py` 的 CGC 邻边权重恢复为 FP32 `softmax(bias - squared_distance, dim=-1)`，聚合使用 FP32 原生乘权消息求和。全 key 连续邻接、self/重复 token、每尺度独立 kernel/position/bias MLP、组间共享几何、等价分解偏置和 live U 梯度保持。去除 `_CenteredCGCLogits` 等 CGC 专用巨大共同偏移、极端方向和联合 contraction 修复；不引入 KNN、稀疏化、detach 或第二套后端。
+- `ContinuousGeometryConvolution` 继续逐 query chunk、逐尺度构造消息；尺度门输入中的聚合消息复用为 scale view，原生 FP32 softmax 后按尺度求和，保留原输出投影和 dtype 边界。没有重建整张组×尺度×query×key×channel 工作区；不改变参数注册、state_dict 键/形状、配置或正式数学定义。
+- `tests/geometry_convolution.py` 将退出契约的 CGC 极端补偿专项替换为普通公式和真实调用方功能测试：独立参考值、参数/输入/U 一阶梯度、多尺度、共享组、非连续输入、self/重合坐标、BF16 与分块 checkpoint。仍服务后续 Geometry EMA/Observation Memory 的共享补偿模块及其相关测试留待 R47/R48，不跨轮修改。
+
+**实际功能证据：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0。15 项直接相关 CPU 功能方法最终全部通过（0 失败、0 跳过），涵盖 CGC 独立公式、普通梯度、BF16、真实 GC/CGC 与 Structure checkpoint。首次新增 BF16 一阶梯度检查将共享 source bias 的近零抵消分量按过严的逐元素 FP32 参考误差约束，出现最大绝对差约 0.0260；随后针对该 BF16 累积梯度使用有尺度依据的整体范数误差检查，其他普通梯度对照保留。未通过修改生产公式或重新引入补偿来迎合极端位级精确；最终复测通过。未运行完整历史套件。
+
+**实际训练：** `python diagnose.py train --config configs/smoke.yaml --device cpu --ema-device cpu --updates 1 --skip-generation --output <独立临时目录>`，退出码 0、`status=completed`、版本 4.1.396。原五样本 SQLite `rgformer_construction_fixture_v1`，依次 sample_004（64 有效点/1 板）、sample_005（3 有效点/2 板），2 draw、2 micro-batch、2 backward、1 真实 AdamW 与 Weight EMA update（`ema_updated=true`）。`loss=0.4004482925`、`loss_plate=0.2877392992`、`loss_eos=1.1270900369`、`grad_norm=0.2804075181`，与 EC-395 一致。实际 CPU update 0.835 s，不据单次运行声称性能提升。外部 spreadsheet runtime warmup 警告未影响训练成功退出。
+
+**边界：** 普通原生 FP32 舍入和 BF16 特征 affine 误差是当前契约，旧极端补偿不再是 CGC 待验。当前 CUDA、tensorboard、plyfile 不可用；目标 Windows/CUDA BF16 真实多尺度 CGC 值/梯度、正式容量显存与吞吐、真实工业学习、生成/EOS、日志/PLY、部署与既有 R11 待验仍留统一验收。不打包临时训练输出、缓存或权重；仅完成 R46。
+
+**下一轮：** R47 / EC-397 / v4.1.397，Geometry EMA 组门控原生化。
+
 ## R45 / EC-395 · CGC 连续几何构造
 
 **生产变化：**
