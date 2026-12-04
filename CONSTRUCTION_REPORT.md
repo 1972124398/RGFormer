@@ -2,6 +2,37 @@
 
 本文件只保留当前基线及最近有效 EC 的摘要。EC-347 及此前的完整施工报告、历史检查输出和旧版记录均由 Git 历史追溯，不再持续累积到活动文档。
 
+## R32 / EC-382 · 训练热路径闭环与首次单样本学习
+
+**生产变化：**
+
+- `rgformer/losses.py:SampleObjective` 保存已验证、不可变的阶段有效 Plate/EOS 系数、beta、厚度权重及固定数据库 h0，仅为普通 host 标量，不含张量、状态或第二套损失数学。正式阶段入口构造一次；正式训练和原 performance diagnostic 共用 `_window` 内的该对象，独立 sample loss 调用原 Mapping 仍在入口验证。预测合并检查、完整有限代价矩阵检查、live FP32 loss 可微/有限检查、实际原生 grad norm 检查分别保护不同失效阶段；窗口脱图指标 host 检查保留，未把这些独立必要边界误当重复扫描。N+1、D4、完整 Hungarian、终端几何排除和唯一两项 loss 不变。
+- `optimization.py` 对实际 `sample_count==1` 的窗口不再做整网除以 1，其他样本数仍原地平均，原生全局裁剪、固定组 LR 和单次 AdamW 不变。`TrainingEngine._window` 将成功记录构造移至梯度清理完成后；step 正常返回→成功全局/阶段计数→EMA→clear grad→成功 update 事件→按原规则评价/发布。异常/取消保持原停止、清理及可行动上下文，不添加 retry、rollback、额外扫描或新的训练控制规则。
+- 新增独立 `configs/single_sample.yaml` 与 `examples/single_sample/`：复制原人工 `sample_004` TXT/JSON，不改原五样本库。新 S=1 SQLite `sample_index=0`、`database_id=rgformer_r32_sample_004_v1`、h0=0.025（该库唯一板的实际厚度中位数）；完整 smoke 网络（995171 参数），64 有效观测点、1 块参考板。新 `diagnose.py learn` 复用 `TrainingEngine.run` 及 `evaluate_fixed`：真实训练、训练前与正常评价边界的 raw 自主生成与几何分数，保存全部实际 update 标量及观察结果到独立 `performance.json`，不保存正式权重或 best。诊断强制每次 update 记录与 raw 评价，仅改变观察，不改变实际训练控制/阈值。可恢复失败照正式规则计零，不评分失败前缀；unsafe/cancel 保留不完整观察并终止，不伪报学习成功。
+
+**实际首次人工单样本学习：**
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0，2 CPU threads，明确 CPU FP32 与 CPU EMA。执行 `python diagnose.py learn --config configs/single_sample.yaml --output <独立临时目录>`，正式完整 smoke 网络不改宽度/层数/可选模块；seed=42，独立诊断 LR=0.001、原 warmup/cosine（0.05/0.1）、batch_size=1、accum_steps=1、grad_clip=1、Dropout/DropPath 仍为 smoke 的 0，诊断关闭三个 activation checkpoint 以节省 CPU 重算，原 smoke/default YAML 不变；Weight EMA 启用 decay=0.999、每步更新，评价仅 raw，正式阈值 0.5、正式 10 s 样本超时、正式表面网格/容差与 C/Q/F 计算不变。全部 100 次原生 AdamW、100 次实际 draw、100 次完整 N+1 反向及 100 次 EMA 更新完成，`status=completed`、`training_status=completed`。
+
+表中的 Plate/EOS/厚度 MAE 是各编号更新**前**真实匹配后的监督指标；自主生成与 C/Q/F/平均表面距离为该编号更新**后**的固定 raw 评价（编号 0 为初始权重）。厚度 MAE 是归一化坐标中的 matched 训练指标，不把它当成独立自主生成厚度评估；正式评价未额外引入厚度指标。
+
+| 已完成 update | Plate loss | EOS loss | 训练厚度 MAE | 自主结束 / 预测板数 | C/Q/F | 自主平均距离 |
+|---:|---:|---:|---:|---|---|---:|
+| 0 | — | — | — | timeout / 1423（失败前缀） | 0.0/0.0/0.0 | — |
+| 20 | 0.0510339849 | 0.830828786 | 3.91341746e-05 | timeout / 1443（失败前缀） | 0.0/0.0/0.0 | — |
+| 40 | 0.00615458237 | 0.167686373 | 5.50597906e-06 | eos / 1 | 1.0/1.0/1.0 | 0.000770345959 |
+| 60 | 0.000292918121 | 0.0657509044 | 6.8526715e-06 | eos / 1 | 1.0/1.0/1.0 | 9.50948742e-05 |
+| 80 | 2.71036788e-05 | 0.0399752632 | 1.35786831e-06 | eos / 1 | 1.0/1.0/1.0 | 2.7551868e-05 |
+| 100 | 2.51999467e-07 | 0.0311688241 | 4.22820449e-07 | eos / 1 | 1.0/1.0/1.0 | 1.50151388e-05 |
+
+实际初末 total loss：`0.3262568414` → `0.003117134329`；裁剪前 grad_norm：`0.2425356358` → `0.02590581216`，中间真实窗口有触发裁剪；首末 base_lr：`0.0002` → `0.0001`。第 40、60、80、100 次观察实际均经 2 次 decode（ADD + 自主 EOS）完成 1 块板，无参考板数停止、teacher forcing、手工权重、附加 loss 或改 EOS 阈值。初始及第 20 次均为真实 timeout，不视为已完成；失败前缀板数依机器速度变化，不是模型板数限制。末次自主平均距离 `1.501513878e-05`，实际正式 C/Q/F 均为 1，说明在同一人工样本上已观察到几何和停止学习；不等同于真实数据泛化、变长多板学习、生产容量收敛或 CUDA 可用。
+
+**必要功能验证：** 最终源码的 8 项直接相关 CPU 用例全部通过（17.021 s；0 失败、0 跳过），覆盖实际样本平均/原生裁剪、窗口指标、真实多阶段、FP32/BF16 累积划分、native step 异常、实际预测/无梯度拒绝、逐样本反向与身份上下文、原诊断与普通真实更新/RNG 一致。既有 `python diagnose.py train --config configs/smoke.yaml --device cpu --ema-device cpu --updates 1 --skip-generation --output <独立临时目录>` 完成实际 EC-382 smoke：`status=completed`，2 个 micro-batch、2 次 draw、2 次 backward、1 次 AdamW/EMA；loss `0.4004482925`、Plate `0.2877392992`、EOS `1.127090037`、grad_norm `0.2804075181`，与 EC-381 一致。首次 100 更新学习运行在最后的恒等除法省略及诊断失败信息整理之前也已完成；本表采用最终源码的独立复跑结果。外部解释器 startup 的 spreadsheet warmup 警告与工程无关，实际运行退出码见本记录；不使用该 CPU 时间声称性能收益。
+
+**边界：** 当前人工单样本学习已得到实际证据，未发现普通训练核心阻塞。没有 CUDA，缺 `tensorboard` / `plyfile`；Windows/CUDA BF16、真实工业多样本/变长自主 EOS、默认容量资源、真实 event/PLY、正式 last/best/独立部署和 R11 既有累计项仍待目标机统一验证。未运行完整历史套件，不新增独立工程审计轮；R56/R76 复用同一 S=1 快照与配置判断实际学习退化。原正式 `config.yaml`、`configs/smoke.yaml`、DESIGN/DATA_SPEC、参数键/形状、训练目标、评价规则、原 CLI 及 checkpoint schema 不变。训练输出、权重及临时日志不打包。
+
+**下一轮：** R33 / EC-383 / v4.1.383，TXT 读取精简，按计划保留正确的三列、合法空白、非有限拒绝和有实际资源价值的分块读取。
+
 ## R31 / EC-381 · 初始化、阶段切换与运行状态
 
 **生产变化：**

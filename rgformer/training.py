@@ -21,7 +21,7 @@ from .data import (PlateDataset, SnapshotIndex, derive_seed,
                    fixed_evaluation_source, make_train_loader, seed_model_rng)
 from .geometry import Plate
 from .numeric_contract import require_fp32_scalar
-from .losses import sample_training_loss
+from .losses import SampleObjective, sample_training_loss
 from .measurement import phase, observe_sample
 from .model import RGFormer
 from .runtime_errors import execution_device as _execution_device, restore_actions
@@ -216,6 +216,7 @@ class TrainingEngine:
         self.evaluation_source = None
         self.device = None
         self.stage = None
+        self._stage_objective = None
         self.sampling_seed = derive_seed(self.base_config["train"]["seed"], "space_sampling")
 
     def _resolve_device(self) -> torch.device:
@@ -257,6 +258,7 @@ class TrainingEngine:
         self.stage = stage
         self.progress.begin_stage(stage.index)
         cfg, train = stage.config, stage.config["train"]
+        self._stage_objective = SampleObjective(stage.effective_loss, self.h0)
         torch.set_float32_matmul_precision(cfg["compute"]["matmul_precision"])
         self.model.set_runtime(
             sampling_seed=self.sampling_seed,
@@ -294,7 +296,7 @@ class TrainingEngine:
             # A failed/cancelled batch is discarded, never replayed.
             batch.clear()
 
-    def _window(self, batches, effective_loss) -> UpdateRecord:
+    def _window(self, batches, effective_loss=None) -> UpdateRecord:
         stage = self.stage
         train = stage.config["train"]
         p = self.progress
@@ -303,6 +305,12 @@ class TrainingEngine:
         batch_size, accum_steps = train["batch_size"], train["accum_steps"]
         failure = None
         try:
+            # Both formal training and diagnostic prefixes use the validated
+            # stage objective. Direct callers may still supply an explicit map.
+            if effective_loss is None:
+                effective_loss = self._stage_objective
+            elif not isinstance(effective_loss, SampleObjective):
+                effective_loss = SampleObjective(effective_loss, self.h0)
             for _ in range(accum_steps):
                 try:
                     with phase("train.data_wait", device_time=False):
@@ -326,15 +334,6 @@ class TrainingEngine:
             p.update_done()
             with phase("train.weight_ema"):
                 updated = self.ema.update(self.model, p.global_update) if self.ema is not None else False
-            return UpdateRecord(
-                stage=stage.name, stage_index=stage.index,
-                global_update=p.global_update, stage_update=p.stage_update,
-                global_micro_batches=p.global_micro_batches, stage_micro_batches=p.stage_micro_batches,
-                global_draws=p.global_draws, stage_draws=p.stage_draws,
-                window_samples=metrics.count,
-                window_micro_batches=p.stage_micro_batches - first_micro_batch,
-                base_lr=base_lr, module_lrs=rates, grad_norm=norm,
-                metrics=means, ema_updated=updated)
         except BaseException as exc:
             failure = exc
             raise
@@ -348,6 +347,18 @@ class TrainingEngine:
                     raise
                 failure.add_note(f"gradient cleanup also failed: {cleanup_error!r}")
 
+        # Success becomes externally visible only after the complete
+        # step -> counter -> EMA -> clear-grad boundary has returned.
+        return UpdateRecord(
+            stage=stage.name, stage_index=stage.index,
+            global_update=p.global_update, stage_update=p.stage_update,
+            global_micro_batches=p.global_micro_batches, stage_micro_batches=p.stage_micro_batches,
+            global_draws=p.global_draws, stage_draws=p.stage_draws,
+            window_samples=metrics.count,
+            window_micro_batches=p.stage_micro_batches - first_micro_batch,
+            base_lr=base_lr, module_lrs=rates, grad_norm=norm,
+            metrics=means, ema_updated=updated)
+
     def _run_stage(self, stage, on_evaluation, emit):
         self._begin_stage(stage)
         train = stage.config["train"]
@@ -358,7 +369,7 @@ class TrainingEngine:
              effective_loss=deepcopy(effective_loss))
         with _stage_batches(self.index, stage, self.sampling_seed) as batches:
             for _ in range(stage.updates):
-                record = self._window(batches, effective_loss)
+                record = self._window(batches)
                 if (record.stage_update % train["log_every_updates"] == 0
                         or record.stage_update == stage.updates):
                     emit("update", **asdict(record))

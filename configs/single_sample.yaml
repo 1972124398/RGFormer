@@ -1,0 +1,342 @@
+# Independent R32 learning diagnostic; raw evaluation, not production settings.
+data:
+  database: ../examples/single_sample/index.sqlite3
+  num_points: 64
+  sampling:
+    grid_resolution: 32
+loader:
+  num_workers: 0
+  prefetch_factor: 2
+  persistent_workers: false
+  pin_memory: false
+  non_blocking: false
+  worker_threads: 1
+model:
+  gc:
+    bottleneck_ratio: 0.5
+    bottleneck_dim: null
+    kernel_hidden_dims:
+    - 32
+    - 32
+    position_hidden_dims:
+    - 32
+    - 32
+    weight_hidden_dims:
+    - 32
+    stats_hidden_dims:
+    - 32
+    scale_gate_hidden_dims:
+    - 64
+    include_unweighted_mean: false
+    use_eigenvalues: false
+    radius_factor: 3.0
+    activation: gelu
+    dropout: 0.0
+  stem:
+    tokens: 16
+    dim: 32
+    input_projection_dim: 16
+    conv_layers: 2
+    neighbors:
+    - 4
+    - 8
+    layer_scale_init: 0.1
+    gc: {}
+  encoder:
+    drop_path_max: 0.0
+    transition_conv_layers: 1
+    block:
+      local_conv_layers: 1
+      attention_pre_conv_layers: 1
+      attention_post_conv_layers: 1
+      ema_groups: 8
+      gc: {}
+      channel_attention:
+        enabled: true
+        type: eca
+        kernel_size: 3
+        reduction: 4
+        layers: 2
+        hidden_dims: null
+        activation: gelu
+      geometry_ema:
+        enabled: true
+        pointwise_hidden_dims: []
+        geometry_conv_layers: 1
+        neighbors: null
+        share_group_weights: true
+        gate_scale_init: 1.0
+        gate_bias_init: 0.0
+      global_attention:
+        enabled: true
+        head_dim: null
+        spatial_bias: true
+        bias_hidden_dims:
+        - 16
+        qkv_bias: true
+        dropout: 0.0
+        projection_dropout: 0.0
+      local_gate:
+        enabled: true
+        hidden_dims:
+        - 32
+        bias_init: 0.0
+      global_gate:
+        enabled: true
+        groups: 8
+        hidden_ratio: 0.5
+        hidden_dims: null
+        bias_init: 0.0
+      ffn:
+        expansion: 2
+        hidden_dim: null
+        activation: swiglu
+        dropout: 0.0
+      layer_scale_init: 0.1
+      dropout: 0.0
+    stages:
+    - tokens: 16
+      channels: 32
+      depth: 1
+      neighbors:
+      - 4
+      - 8
+      heads: 4
+    - tokens: 8
+      channels: 48
+      depth: 1
+      neighbors:
+      - 4
+      - 8
+      heads: 4
+    - tokens: 4
+      channels: 64
+      depth: 1
+      neighbors:
+      - 2
+      - 4
+      heads: 4
+  memory:
+    dim: 64
+    output_norm: true
+    fine_tokens: 8
+    coarse_tokens: 4
+    fine_source_stage: 0
+    coarse_source_stage: -1
+    interpolation_neighbors: 3
+    fusion_hidden_dims:
+    - 32
+    activation: gelu
+    dropout: 0.0
+  structure_encoder:
+    tokens: 4
+    dim: 64
+    output_norm: true
+    layers: 1
+    heads: 4
+    geometry_conv_layers: 1
+    attention_pre_conv_layers: 1
+    attention_post_conv_layers: 1
+    continuous_kernel_scales:
+    - 0.15
+    - 0.4
+    - 0.8
+    continuous_bias_hidden_dims:
+    - 32
+    gc: {}
+    channel_attention:
+      enabled: true
+      type: eca
+      kernel_size: 3
+      reduction: 4
+      layers: 2
+      hidden_dims: null
+      activation: gelu
+    ema_groups: 8
+    geometry_ema:
+      enabled: true
+      pointwise_hidden_dims: []
+      geometry_conv_layers: 1
+      share_group_weights: true
+      gate_scale_init: 1.0
+      gate_bias_init: 0.0
+    attention:
+      head_dim: null
+      spatial_bias: true
+      bias_hidden_dims:
+      - 16
+      qkv_bias: true
+      dropout: 0.0
+      projection_dropout: 0.0
+    gate:
+      enabled: true
+      groups: 8
+      hidden_ratio: 0.5
+      hidden_dims: null
+      bias_init: 0.0
+    ffn:
+      expansion: 2
+      hidden_dim: null
+      activation: swiglu
+      dropout: 0.0
+    reference_init_scale: 0.5
+    reference_init_hidden_dims:
+    - 32
+    reference_update_hidden_dims:
+    - 32
+    reference_step: 0.25
+    layer_scale_init: 0.1
+    dropout: 0.0
+  decoder:
+    dim: 64
+    layers: 2
+    heads: 4
+    head_dim: null
+    qkv_bias: true
+    history_encoder:
+      hidden_dims:
+      - 128
+      - 256
+      corner_hidden_dims:
+      - 32
+      - 64
+      activation: gelu
+      dropout: 0.0
+    causal_conv:
+      pre_layers: 2
+      post_layers: 1
+      kernel_size: 3
+      dilation: 1
+      groups: depthwise
+      pointwise_hidden_dims: []
+      activation: gelu
+      dropout: 0.0
+    channel_gate:
+      enabled: true
+      reduction: 4
+      layers: 2
+      hidden_dims: null
+    relation_bias:
+      enabled: true
+      hidden_dims:
+      - 64
+      - 32
+    self_attention_gate:
+      enabled: true
+      groups: 8
+      hidden_dims:
+      - 128
+      bias_init: 0.0
+    cross_attention:
+      spatial_bias: true
+      bias_hidden_dims:
+      - 16
+      reference_hidden_dims:
+      - 128
+    memory_gate:
+      enabled: true
+      groups: 8
+      hidden_ratio: 0.5
+      hidden_dims: null
+      bias_init: 0.0
+    ffn:
+      expansion: 2
+      hidden_dim: null
+      activation: swiglu
+      dropout: 0.0
+    layer_scale_init: 0.1
+    attention_dropout: 0.0
+    dropout: 0.0
+  prediction_heads:
+    shared_hidden_dims:
+    - 64
+    activation: gelu
+    dropout: 0.0
+    center:
+      hidden_dims:
+      - 32
+    rotation:
+      hidden_dims:
+      - 32
+    extent:
+      hidden_dims:
+      - 32
+      init_normalized:
+      - 0.6
+      - 0.3
+    thickness:
+      hidden_dims:
+      - 32
+      init_normalized: null
+    eos:
+      hidden_dims:
+      - 32
+      bias_init: -2.0
+geometry:
+  size_floor_normalized: 1.0e-06
+loss:
+  plate: 1.0
+  eos: 0.1
+  smooth_l1_beta: 0.02
+  thickness_weight: 0.02
+train:
+  device: cpu
+  amp: fp32
+  batch_size: 1
+  accum_steps: 1
+  reset_optimizer_default: false
+  optimizer:
+    lr: 0.001
+    weight_decay: 0.01
+    betas:
+    - 0.9
+    - 0.999
+    grad_clip: 1.0
+  scheduler:
+    name: cosine_annealing
+    warmup_ratio: 0.05
+    min_lr_ratio: 0.1
+  checkpoint:
+    encoder: false
+    structure: false
+    decoder: false
+  ema:
+    enabled: true
+    decay: 0.999
+    update_every: 1
+    warmup_steps: 0
+    device: cpu
+  freeze_modules: []
+  module_lr_multipliers: {}
+  loss_scale: {}
+  smooth_l1_beta_multiplier: 1.0
+  eval_every_updates: 20
+  log_every_updates: 1
+  seed: 42
+  output: ../runs/single_sample_r32
+  stages:
+  - name: single_sample_learning
+    updates: 100
+compute:
+  knn_query_chunk: 16
+  geometry_message_chunk: 8
+  attention_query_chunk: 8
+  knn_distance_mode: direct
+  matmul_precision: highest
+evaluation:
+  use_ema: false
+  sample_count: 1
+  surface_grid_size: 8
+  surface_tolerance_ratio: 0.01
+  volume_iou: false
+  volume_samples_per_plate: 256
+  sample_timeout_seconds: 10
+  ranking_decimals: 4
+  seed: 42
+runtime:
+  sample_timeout_seconds: 10
+infer:
+  eos_threshold: 0.5
+  export_midplanes: true
+  export_input_xyz: true
+  color_by_patch: true

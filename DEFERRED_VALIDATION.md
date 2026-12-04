@@ -42,11 +42,17 @@ Native FP32 weighted message products and reductions completed ordinary CPU valu
 
 Native FP32 affine and complementary fusion, feature-dtype grouped residual gates, independent learned group parameters, both feature input gradients, mixed/empty masks, checkpoint and disabled paths passed the focused CPU tests. One real CPU AdamW/Weight EMA update completed with baseline-matching loss and gradient norm. Public gate affine/fusion exceptional cancellation and tail/higher-AD recovery are retired, not pending validation. Geometry EMA's private composite backward remains scheduled for R47–R48. During the existing target Windows/CUDA BF16 and production-capacity runs, confirm ordinary group-gate and FP32 fusion dtype transitions, two-branch gradients and real padding behavior; no new extreme-gradient validation is requested. The full historical suite and a fresh strict-load comparison were not run. CUDA is unavailable; `plyfile` and `tensorboard` are absent, so existing target deployment/logging tasks remain open. Real learning, autonomous EOS and formal capacity remain unverified.
 
+## R32 / EC-382 · 训练热路径闭环与首次单样本学习
+
+实际独立 S=1 人工 sample_004，100 次 CPU FP32 AdamW/EMA 更新（完整 smoke 网络、raw 评价）及原双样本累积 smoke 已完成，8 项直接相关 CPU 用例通过。初始和第 20 次 raw 生成超时；第 40、60、80、100 次真实自主输出 1 板并正常 EOS，C/Q/F=1/1/1。末次 Plate `2.519994666e-07`、EOS `0.03116882406`（step 前实际监督指标）；step 后 raw 自主评价平均距离 `1.501513878e-05`。不把同一人工样本学习解释为工业泛化，也不把训练 matched 厚度 MAE 当作独立自主厚度评价。复用 `configs/single_sample.yaml`、`examples/single_sample/` 和 `python diagnose.py learn --config configs/single_sample.yaml --output <new-run-directory>`，R56/R76 观察相同材料的真实训练变化。
+
+仍需最终合并确认 Windows/CUDA BF16、代表性真实多板/变长工业样本的几何、厚度和自主 EOS 学习、默认容量及真实短正式训练的 event/PLY、last/best/严格加载/独立部署；现环境无 CUDA、tensorboard、plyfile，完整历史套件未运行。保留 R11 和下方已有真正待验事项，不要求用户现在重跑两次人工学习或逐轮工程审计。R33 按计划继续 TXT 读取，不以本轮人工学习成功作为后续数据和模型迁移已验收的依据。
+
 ## R31 / EC-381 · 初始化、阶段切换与运行状态
 
 真实 CPU 多阶段（同一网络、参数、EMA，运行配置变化、冻结/解冻、AdamW 继承/reset、全局 update 和 EMA 连续）及一轮 smoke update 已完成；22 项直接相关用例通过。共享 run 资源清理、评价取消、初始化异常及 CLI 结束日志失败路径已有 CPU 证据。
 
-最终在目标 Windows / CUDA BF16 环境结合既有多阶段真实训练确认 base/stage AMP 设备资格、同一网络及固定 h0、EMA（含跨设备）连续、不同 stage runtime/checkpoint、继承或重置、固定评价及正常结束/取消的数据库、梯度与全局 matmul precision 恢复。不增加单独工程审计轮。当前 CUDA、tensorboard、plyfile 不可用；真实 event/PLY、正式容量、真实数据、自主 EOS、学习及 R11 的累计待验仍开放。下一轮 R32 才进行首次人工单样本学习，不把该项记为已完成。
+最终在目标 Windows / CUDA BF16 环境结合既有多阶段真实训练确认 base/stage AMP 设备资格、同一网络及固定 h0、EMA（含跨设备）连续、不同 stage runtime/checkpoint、继承或重置、固定评价及正常结束/取消的数据库、梯度与全局 matmul precision 恢复。不增加单独工程审计轮。当前 CUDA、tensorboard、plyfile 不可用；真实 event/PLY、正式容量、真实数据、自主 EOS、学习及 R11 的累计待验仍开放。R31 当时尚未进行首次人工单样本学习，R32 的实际结果见上方。
 
 ## R30 / EC-380 · 训练循环与资源生命周期
 

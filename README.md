@@ -1,14 +1,16 @@
 # RGFormer · 训练优先重构版
 
-**当前版本：** `v4.1.381 / EC-381`
+**当前版本：** `v4.1.382 / EC-382`
 
-**下一轮：** `R32 / EC-382 / v4.1.382`
+**下一轮：** `R33 / EC-383 / v4.1.383`
 
 **施工计划：** `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md`
 
 RGFormer 是面向归一化工业点云与配对矩形板件参考模型的训练、评价和独立推理工程。本包以 EC-350 为功能基线，接下来按 80 轮计划精简过度工程化实现，并以真实训练和可用性为目标。
 
-R31 精简阶段配置覆盖和初始化，共用正式训练与诊断的设备解析、数据库/梯度清理及全局 matmul precision 恢复；保留完整独立阶段配置、同一网络和 EMA、冻结/解冻、AdamW 继承与重置、全局编号及正式评价边界。22 项直接相关 CPU 用例通过，真实三个阶段 4 次 AdamW update 与独立 smoke 1 次 update 完成；smoke loss/grad_norm 与 EC-380 一致。目标 Windows/CUDA、真实工业数据和学习仍待统一验证，R32 开始首次人工单样本学习。
+R32 收尾正式训练热路径：有效损失系数在阶段入口建立固定标量对象，保留必要预测/代价/损失/梯度拒绝；单样本窗口无需除以 1，成功记录在梯度清理后返回。独立 `configs/single_sample.yaml` 与 `examples/single_sample/` 固定人工 sample_004，100 次真实 CPU AdamW/EMA 更新，raw 权重从超时无 EOS 到第 40 次更新后自主输出一块板并正常 EOS，第 40/60/80/100 次固定评价 C/Q/F 均为 1。已观察到真实人工单样本学习，不等于正式容量或工业数据泛化。第 R56/R76 轮复用该诊断材料。
+
+R31 精简阶段配置覆盖和初始化，共用正式训练与诊断的设备解析、数据库/梯度清理及全局 matmul precision 恢复；保留完整独立阶段配置、同一网络和 EMA、冻结/解冻、AdamW 继承与重置、全局编号及正式评价边界。22 项直接相关 CPU 用例通过，真实三个阶段 4 次 AdamW update 与独立 smoke 1 次 update 完成；smoke loss/grad_norm 与 EC-380 一致。目标 Windows/CUDA 和真实工业数据仍待统一验证；首次人工单样本学习已在 R32 完成。
 
 R30 整理训练循环资源所有权：逐样本传输、完整 N+1 前向与反向后及时释放输入/loss 引用，原序消费批次并释放已处理 CPU 样本；异常/取消保留样本身份及原异常，释放已展开失败帧的激活局部变量。窗口负责成功/失败时的梯度清理；完整窗口仍只执行一次 AdamW，成功后推进 update/EMA。stage loader 统一管理关闭消费者、停止 worker 与 dataset/SQLite 缓存释放，不增加同步、`gc.collect` 或 `empty_cache`。9 项直接相关 CPU 功能测试通过（含真实 spawn worker 清理）；真实 smoke 1 次 update 与 EC-379 的 loss/grad_norm 一致。目标 Windows/CUDA 资源生命周期、真实数据及正式容量按 `DEFERRED_VALIDATION.md` 最终统一复验。
 
@@ -100,6 +102,16 @@ data:
 ```
 
 该命令执行真实模型前向、N+1 监督、反向、AdamW 和 Weight EMA 更新；不执行生成，也不保存正式 last/best。它用于建立训练基线，不证明模型已经学会。
+
+### 独立人工单样本学习（R32 / R56 / R76）
+
+包内 `examples/single_sample/index.sqlite3` 是独立 S=1 快照，保留原人工 `sample_004` 配对（64 个采样点、1 块参考板）；`sample_index=0`，`database_id=rgformer_r32_sample_004_v1`，真实小快照厚度中位数 0.025。原五样本库不变。
+
+```powershell
+.\.venv\Scripts\python.exe diagnose.py learn --config "configs/single_sample.yaml" --output "runs/learn_r32"
+```
+
+`learn` 直接调用正式 `TrainingEngine.run` 和 `evaluate_fixed`，训练前以及配置的评价边界（包括阶段末）以 raw 权重自主生成、评分。默认独立配置为 CPU FP32、完整 smoke 网络、100 次更新、batch/accum=1/1、LR=0.001，保留 Weight EMA 更新但不以 EMA 评价；关闭激活 checkpoint 仅用于小容量诊断，原 smoke 和正式 YAML 不变。可以用 `--device cuda:0 --ema-device cuda:0` 显式指定目标设备，不自动回退。`performance.json` 记录全部实际更新和每次 raw 评价；`status=completed` 只表示诊断训练已完成，是否学会必须查看 `observations` 的实际 `termination`、`prediction_count`、`geometry_status`、C/Q/F 和距离。训练指标来自该次 step 前的自身历史 N+1 监督；评价指标来自对应 step 后的真实自主生成。超时/空 EOS 不伪装成功、不对失败前缀评分；不写正式权重或 best。不需要 TensorBoard 或 PLY 导出即可观察这条学习路径。
 
 配置好真实数据库后，使用正式默认容量启动新的训练 run：
 

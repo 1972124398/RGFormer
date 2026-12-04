@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "frame": "normalized_input",
+  "primitive_type": "thick_rectangle",
+  "target_semantics": "thin_plate_simplification",
+  "reference_plane": "midplane",
+  "rotation_convention": "local_to_world_matrix_columns_u_v_n",
+  "size_convention": "full_dimensions",
+  "patches": [
+    {
+      "patch_id": 0,
+      "center": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "rotation": [
+        [
+          1.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          1.0,
+          0.0
+        ],
+        [
+          0.0,
+          0.0,
+          1.0
+        ]
+      ],
+      "length": 1.0,
+      "width": 0.5,
+      "thickness": 0.025
+    }
+  ]
+}

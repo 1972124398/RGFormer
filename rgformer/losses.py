@@ -82,6 +82,31 @@ def _cost_parameters(beta: float, h0: float, thickness_weight: float):
     return beta, h0, thickness_weight
 
 
+@dataclass(frozen=True, init=False)
+class SampleObjective:
+    """Validated run h0 and effective stage coefficients, no tensor state.
+
+    A TrainingEngine constructs one per stage; standalone loss callers may
+    still pass the original mapping and receive the same validation.
+    """
+    beta: float
+    h0: float
+    thickness_weight: float
+    plate: float
+    eos: float
+
+    def __init__(self, effective_loss: Mapping[str, float], h0: float):
+        beta, h0, thickness_weight = _cost_parameters(
+            effective_loss["smooth_l1_beta"], h0, effective_loss["thickness_weight"])
+        object.__setattr__(self, "beta", beta)
+        object.__setattr__(self, "h0", h0)
+        object.__setattr__(self, "thickness_weight", thickness_weight)
+        object.__setattr__(self, "plate", require_fp32_scalar(
+            effective_loss["plate"], "effective loss.plate", positive=True))
+        object.__setattr__(self, "eos", require_fp32_scalar(
+            effective_loss["eos"], "effective loss.eos", positive=True))
+
+
 def _validate_pair(pred: Plate, target: Plate, *, matched: bool = False):
     pred.validate_shapes()
     target.validate_shapes(device=pred.center.device,
@@ -402,12 +427,13 @@ def balanced_eos_bce(eos_logits: Sequence[torch.Tensor]) -> torch.Tensor:
 
 def sample_training_loss(model, points: torch.Tensor, point_mask: torch.Tensor,
                          target_plates: Plate, *, amp: str, h0: float,
-                         effective_loss: Mapping[str, float],
+                         effective_loss: Mapping[str, float] | SampleObjective,
                          pair_chunk: int = DEFAULT_PAIR_CHUNK) -> SampleLoss:
     """One sample's only formal objective (DESIGN §6.1).
 
-    `effective_loss` is StageConfig.effective_loss: beta and the two loss
-    weights already include stage multipliers. The caller controls train/
+    `effective_loss` is the validated SampleObjective for this stage or
+    StageConfig.effective_loss: beta and the two loss weights already
+    include stage multipliers. The caller controls train/
     freeze modes, runtime configuration and backward/optimizer lifecycle.
     `h0` comes from the run's database metadata, never the current sample.
 
@@ -424,12 +450,10 @@ def sample_training_loss(model, points: torch.Tensor, point_mask: torch.Tensor,
         raise ValueError("expected one FP32 [1,M,3] sample, bool mask and FP32 targets on one device")
     if amp not in ("fp32", "bf16"):
         raise ValueError("amp must be fp32 or bf16")
-    beta, h0, thickness_weight = _cost_parameters(
-        effective_loss["smooth_l1_beta"], h0, effective_loss["thickness_weight"])
-    lambda_plate = require_fp32_scalar(effective_loss["plate"], "effective loss.plate",
-                                       positive=True)
-    lambda_eos = require_fp32_scalar(effective_loss["eos"], "effective loss.eos",
-                                     positive=True)
+    objective = (effective_loss if isinstance(effective_loss, SampleObjective)
+                 else SampleObjective(effective_loss, h0))
+    if objective.h0 != h0:
+        raise ValueError("sample objective h0 must match the run h0")
 
     pred_plates, pred_raw, eos_logits = [], [], []
     # Exactly one encode and N+1 self-predicted decode steps. Keep the
@@ -464,12 +488,12 @@ def sample_training_loss(model, points: torch.Tensor, point_mask: torch.Tensor,
         del pred_plates, eos_logits
         with phase("train.match"):
             match = _match_plate_set(
-                pred, target_plates, beta, h0, thickness_weight,
-                pair_chunk=pair_chunk)
+                pred, target_plates, objective.beta, objective.h0,
+                objective.thickness_weight, pair_chunk=pair_chunk)
         with phase("train.loss_reduce"):
             terms = match.terms
             loss, plate_loss, eos_loss = _reduce_sample_objective(
-                terms, logits, lambda_plate, lambda_eos)
+                terms, logits, objective.plate, objective.eos)
             if not bool(torch.isfinite(loss).item()):
                 raise FloatingPointError("non-finite training loss")
             if not loss.requires_grad:

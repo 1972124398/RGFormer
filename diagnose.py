@@ -56,6 +56,11 @@ def main(argv=None):
     training.add_argument("--skip-generation", action="store_true")
     training.add_argument("--infer-sample-index", type=_nonnegative_int,
                           help="defaults to last actually drawn training sample")
+    learning = modes.add_parser("learn", help="real S=1 raw learning and fixed geometry evaluation")
+    learning.add_argument("--config", type=Path, required=True)
+    learning.add_argument("--output", type=Path, required=True)
+    learning.add_argument("--device", help="explicit device override; no automatic fallback")
+    learning.add_argument("--ema-device", help="explicit diagnostic EMA device override")
     inference = modes.add_parser("infer", help="real saved checkpoint measurement")
     inference.add_argument("--checkpoint", type=Path, required=True)
     inference.add_argument("--input", type=Path, required=True, dest="input_path")
@@ -71,9 +76,11 @@ def main(argv=None):
     args = vars(parser.parse_args(argv))
     mode = args.pop("mode")
     try:
-        from rgformer.diagnostics import run_training_diagnostic, run_inference_diagnostic
-        report = (run_training_diagnostic(**args) if mode == "train"
-                  else run_inference_diagnostic(**args))
+        from rgformer.diagnostics import (run_training_diagnostic, run_inference_diagnostic,
+                                          run_learning_diagnostic)
+        runner = {"train": run_training_diagnostic, "infer": run_inference_diagnostic,
+                  "learn": run_learning_diagnostic}[mode]
+        report = runner(**args)
         if report["status"] != "completed":
             print("RGFormer diagnostic: generation did not reach EOS; see performance.json")
             return 1

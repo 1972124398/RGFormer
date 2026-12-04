@@ -201,9 +201,10 @@ def adamw_window_step(optimizer, *, sample_count: int, base_lr: float,
     # windows too avoids a silent no-op optimizer step.
     if not params:
         raise RuntimeError("no optimizer-owned trainable parameter has a gradient")
-    with torch.no_grad():
-        for param in params:
-            param.grad.div_(sample_count)
+    if sample_count != 1:
+        with torch.no_grad():
+            for param in params:
+                param.grad.div_(sample_count)
     rates = set_optimizer_lr(optimizer, base_lr, train["module_lr_multipliers"])
     # Global L2 is measured after division by the actual number of draws.
     # Native clipping rejects a nonfinite norm before writing clipped

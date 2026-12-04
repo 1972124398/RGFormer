@@ -20,9 +20,10 @@ import torch
 
 from . import __version__
 from .checkpoint import load_checkpoint_model
-from .config import inference_config, load_training_config
+from .config import evaluation_config, inference_config, load_training_config
 from .data import read_xyz
 from .export import prepare_result_directory, write_json_result
+from .evaluation import EvaluationAborted, EvaluationCancelled, evaluate_fixed
 from .generation import (eos_logit_threshold, generate, generation_session,
                          sample_inference_input)
 from .inference import _timeout
@@ -222,7 +223,7 @@ def run_training_diagnostic(*, config: Path, output: Path, stage_index=0,
                     for i in range(updates):
                         with _interval(report, f"training_update_{i+1}", target,
                                        profile_sdpa=profile_sdpa and i == 0) as m:
-                            record = engine._window(batches, stage.effective_loss)
+                            record = engine._window(batches)
                             report["completed_updates"].append(asdict(record))
                             last_index = m.samples[-1]["sample_index"]
                     with _interval(report, "training_loader_close", target):
@@ -246,6 +247,84 @@ def run_training_diagnostic(*, config: Path, output: Path, stage_index=0,
                                 profile_sdpa=profile_sdpa)
             finally:
                 report["progress"] = asdict(engine.progress)
+    return report
+
+
+def run_learning_diagnostic(*, config: Path, output: Path, device=None,
+                            ema_device=None):
+    """Observe raw learning on an independent S=1 paired snapshot.
+
+    The full configured training run uses TrainingEngine.run, its normal
+    stage/update schedule and evaluation callbacks. The existing fixed
+    evaluator measures raw weights before training and at each scheduled
+    evaluation (including the stage end). An empty EOS, timeout or other
+    recoverable sample failure is a measured outcome, never scored as a
+    successful nonempty generation. No weights or formal best are written.
+    """
+    with _publish(output, "single_sample_learning", False) as report:
+        base = load_training_config(config)
+        if device is not None:
+            base["train"]["device"] = str(device)
+        if ema_device is not None:
+            base["train"]["ema"]["device"] = str(ema_device)
+        # Every update is needed to observe the learning curve. This is a
+        # diagnostic logging override only, not a model or training rule.
+        base["train"]["log_every_updates"] = 1
+        base["evaluation"]["use_ema"] = False
+        for stage in base["train"]["stages"]:
+            if "train" in stage:
+                stage["train"]["log_every_updates"] = 1
+        engine = TrainingEngine(base)
+        inference = inference_config(engine.base_config)
+        evaluation = evaluation_config(engine.base_config)
+        # The diagnostic always observes raw, even with an enabled shadow.
+        report.update(config_path=str(Path(config).resolve()),
+                      base_config=deepcopy(engine.base_config),
+                      evaluation_rules=deepcopy(evaluation["rules"]),
+                      weights_kind="raw", completed_updates=[], observations=[])
+
+        def observe(update, stage_index):
+            try:
+                result = evaluate_fixed(
+                    engine.model, engine.index, engine.evaluation_source,
+                    inference, evaluation, device=engine.device, weights_kind="raw")
+            except (EvaluationAborted, EvaluationCancelled) as exc:
+                # Incomplete fixed evaluation is evidence, not a score.
+                report["failed_observation"] = {
+                    "global_update": update, "stage_index": stage_index,
+                    "source": exc.source, "samples": list(exc.samples),
+                    "error_type": type(exc).__name__, "error": str(exc),
+                }
+                raise
+            report["observations"].append({
+                "global_update": update, "stage_index": stage_index,
+                **asdict(result),
+            })
+
+        def on_event(event):
+            kind = event["event"]
+            if kind == "run_start":
+                if len(engine.index) != 1:
+                    raise ValueError("learning diagnostic requires an independent S=1 snapshot")
+                report.update(
+                    execution_device=_device_info(engine.device),
+                    model=_model_info(engine.model), h0=engine.h0,
+                    database_id=engine.index.metadata.database_id,
+                    evaluation_source=deepcopy(engine.evaluation_source),
+                    ema_device=str(engine.ema.device) if engine.ema is not None else None,
+                    sampling_seed=engine.sampling_seed)
+                observe(0, -1)
+            elif kind == "update":
+                report["completed_updates"].append(event)
+
+        def on_evaluation(current, record):
+            observe(record.global_update, record.stage_index)
+
+        try:
+            engine.run(on_evaluation=on_evaluation, on_event=on_event)
+        finally:
+            report["progress"] = asdict(engine.progress)
+            report["training_status"] = engine.status
     return report
 
 
