@@ -17,7 +17,7 @@ import numpy as np
 import torch
 
 from .config import inference_config, evaluation_config
-from .data import EvaluationDataset, SnapshotIdentityError, SnapshotIndex, make_eval_loader
+from .data import EvaluationDataset, make_eval_loader
 from .generation import generate, generation_session, eos_logit_threshold
 from .runtime_errors import classify_execution_error, restore_actions
 from .metrics import (GeometryEvaluationError, evaluate_geometry,
@@ -131,9 +131,7 @@ def _evaluation_batches(index, source, inference, config):
     dataset = loader = iterator = own_index = None
     failure = None
     try:
-        own_index = SnapshotIndex(index.path)
-        if own_index.metadata != index.metadata:
-            raise SnapshotIdentityError("database metadata changed during fixed evaluation")
+        own_index = index.new_reader()
         data = inference["data"]
         dataset = EvaluationDataset(own_index, data["num_points"],
                                     data["sampling"]["grid_resolution"],

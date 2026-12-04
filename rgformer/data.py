@@ -7,6 +7,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from collections import OrderedDict
+from copy import copy
+from functools import partial
 from itertools import chain
 import hashlib
 import json
@@ -1056,7 +1058,7 @@ class SampleRecord:
 
 def _connect_readonly(path: Path) -> sqlite3.Connection:
     try:
-        return sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+        return sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
     except (OSError, sqlite3.Error) as exc:
         raise DataError(f"{path}: cannot open read-only database: {exc}") from exc
 
@@ -1080,64 +1082,67 @@ def _read_snapshot_metadata(connection: sqlite3.Connection) -> SnapshotMetadata:
 
 
 class SnapshotIndex:
-    """One immutable metadata snapshot, with lazy process-local connections.
+    """Immutable run metadata and one read-only connection per reading process.
 
-    The metadata captured at construction also travels with a spawned worker.
-    Closing/reopening the index (e.g. at a stage boundary) never adopts new
-    metadata: every newly opened connection must refer to the same snapshot.
-    The data provider must still keep the published database and files
-    immutable for the run; this is not a whole-database integrity scanner.
+    The first connection supplies metadata and can serve primary-key reads.
+    Fresh readers, spawned workers and reopened stages keep the captured
+    metadata; they verify it once on their own connection before reading rows.
+    No row enumeration or filesystem traversal is needed.
     """
     def __init__(self, database: str | Path):
         self.path = Path(database).resolve()
-        connection = _connect_readonly(self.path)
-        try:
-            self.metadata = _read_snapshot_metadata(connection)
-        except (sqlite3.Error, DataError) as exc:
-            raise DataError(f"{self.path}: {exc}") from exc
-        finally:
-            connection.close()
         self._connection = None
         self._pid = None
+        self.metadata = self._open_connection()
 
     def __len__(self):
         return self.metadata.sample_count
 
+    def _open_connection(self, expected: SnapshotMetadata | None = None):
+        connection = None
+        try:
+            connection = _connect_readonly(self.path)
+            actual = _read_snapshot_metadata(connection)
+            if expected is not None and actual != expected:
+                raise SnapshotIdentityError(
+                    f"{self.path}: snapshot metadata changed on connection open: "
+                    f"expected {expected!r}, found {actual!r}")
+        except BaseException as exc:
+            if connection is not None:
+                try:
+                    connection.close()
+                except BaseException as cleanup_error:
+                    exc.add_note(f"unbound snapshot connection cleanup also failed: {cleanup_error!r}")
+            if isinstance(exc, SnapshotIdentityError):
+                raise
+            if isinstance(exc, (sqlite3.Error, DataError)):
+                error = (DataError(f"{self.path}: {exc}") if expected is None
+                         else SnapshotIdentityError(
+                             f"{self.path}: cannot establish snapshot identity on connection open: {exc}"))
+                for note in getattr(exc, "__notes__", ()):
+                    error.add_note(note)
+                raise error from exc
+            raise
+        # Publish only a successfully validated connection.
+        self._connection = connection
+        self._pid = os.getpid()
+        return actual
+
     def _get_connection(self):
-        pid = os.getpid()
-        if self._pid != pid:
+        if self._connection is not None and self._pid != os.getpid():
             self.close()
         if self._connection is None:
-            # Verify the actual handle, not a second connection to the path.
-            # A replacement can have all the old sample IDs yet a different
-            # database ID, sample count or thickness statistic. Never publish
-            # that handle or recompute h0 inside this run.
-            connection = None
-            try:
-                connection = _connect_readonly(self.path)
-                actual = _read_snapshot_metadata(connection)
-                if actual != self.metadata:
-                    raise SnapshotIdentityError(
-                        f"{self.path}: snapshot metadata changed on connection open: "
-                        f"expected {self.metadata!r}, found {actual!r}")
-            except BaseException as exc:
-                if connection is not None:
-                    try:
-                        connection.close()
-                    except BaseException as cleanup_error:
-                        exc.add_note(f"unbound snapshot connection cleanup also failed: {cleanup_error!r}")
-                if isinstance(exc, SnapshotIdentityError):
-                    raise
-                if isinstance(exc, (sqlite3.Error, DataError)):
-                    error = SnapshotIdentityError(
-                        f"{self.path}: cannot establish snapshot identity on connection open: {exc}")
-                    for note in getattr(exc, "__notes__", ()):
-                        error.add_note(note)
-                    raise error from exc
-                raise
-            self._connection = connection
-            self._pid = pid
+            self._open_connection(self.metadata)
         return self._connection
+
+    def new_reader(self):
+        """A separate, initially disconnected reader of this exact snapshot.
+
+        The same connection-free state used for spawn is sufficient for a
+        fixed evaluation in this process. Do not reopen/parse metadata just
+        to construct another reader; verify its actual handle on first use.
+        """
+        return copy(self)
 
     def _lookup_row(self, index: int, *, identity_only: bool,
                     expected_sample_id: str | None = None):
@@ -1169,7 +1174,8 @@ class SnapshotIndex:
         ident, scan, model = self._lookup_row(
             index, identity_only=False, expected_sample_id=expected_sample_id)
         if not all(isinstance(x, str) and x and "\x00" not in x for x in (scan, model)):
-            raise DataError(f"{self.path}: invalid sample paths at sample_index={index}")
+            raise DataError(
+                f"{self.path}: sample_index={index}, sample_id={ident!r}: invalid sample paths")
         return SampleRecord(index, ident, self.path.parent / scan, self.path.parent / model)
 
     def close(self):
@@ -1317,23 +1323,35 @@ class _TrainingTensorCache:
             raise
 
 
-class PlateDataset(Dataset):
-    """Map-style training dataset; targets are ordinary CPU tensor dicts."""
+class _SampleDataset(Dataset):
+    """Common snapshot and deterministic XYZ sampling settings, no cache."""
     def __init__(self, index: SnapshotIndex, num_points: int, grid_resolution: int,
                  sampling_seed: int):
         self.index = index
         self.num_points = _integer(num_points, "num_points", 1)
         self.grid_resolution = _integer(grid_resolution, "grid_resolution", 1)
         self.input_seed = derive_seed(sampling_seed, "input")
-        self._scan_cache = _TrainingTensorCache()
-        self._reference_cache = _TrainingTensorCache()
 
     def __len__(self):
         return len(self.index)
 
-    def _sample_scan(self, record: SampleRecord):
-        xyz = read_xyz(record.scan)
+    def _sample_xyz(self, xyz):
         return spatial_sample(xyz, self.num_points, self.grid_resolution, self.input_seed)
+
+    def _sample_scan(self, record: SampleRecord):
+        return self._sample_xyz(read_xyz(record.scan))
+
+    def close(self):
+        self.index.close()
+
+
+class PlateDataset(_SampleDataset):
+    """Map-style training dataset; targets are ordinary CPU tensor dicts."""
+    def __init__(self, index: SnapshotIndex, num_points: int, grid_resolution: int,
+                 sampling_seed: int):
+        super().__init__(index, num_points, grid_resolution, sampling_seed)
+        self._scan_cache = _TrainingTensorCache()
+        self._reference_cache = _TrainingTensorCache()
 
     def _training_scan(self, record: SampleRecord):
         path = record.scan
@@ -1342,8 +1360,7 @@ class PlateDataset(Dataset):
         key = (path, self.num_points, self.grid_resolution, self.input_seed)
 
         def sample(xyz):
-            result = spatial_sample(xyz, self.num_points, self.grid_resolution,
-                                    self.input_seed)
+            result = self._sample_xyz(xyz)
             return result.points, result.mask
 
         return self._scan_cache.load(
@@ -1377,6 +1394,11 @@ class PlateDataset(Dataset):
                     "target_plates": targets}
         except (DataError, OSError) as exc:
             raise DataError(f"sample_index={record.sample_index}, sample_id={record.sample_id!r}: {exc}") from exc
+        except Exception as exc:
+            # A resource or unexpected sampling failure still aborts training.
+            # Preserve its type (and worker traceback), but identify the draw.
+            exc.add_note(f"sample_index={record.sample_index}, sample_id={record.sample_id!r}")
+            raise
 
     def __getitem__(self, index):
         return self._load(self.index.lookup(index))
@@ -1384,7 +1406,7 @@ class PlateDataset(Dataset):
     def close(self):
         self._scan_cache.clear()
         self._reference_cache.clear()
-        self.index.close()
+        super().close()
 
 
 def fixed_evaluation_source(index: SnapshotIndex, count: int, seed: int,
@@ -1422,7 +1444,7 @@ def fixed_evaluation_source(index: SnapshotIndex, count: int, seed: int,
             "sample_indices": list(indices), "sample_ids": found}
 
 
-class EvaluationDataset(PlateDataset):
+class EvaluationDataset(_SampleDataset):
     """Position-indexed fixed evaluation set; recoverable reads occupy a slot."""
     def __init__(self, index, num_points, grid_resolution, sampling_seed, source):
         super().__init__(index, num_points, grid_resolution, sampling_seed)
@@ -1496,15 +1518,15 @@ def worker_init(worker_id, *, threads):
 
 
 def _loader_options(loader: dict, seed: int) -> dict:
-    from functools import partial
     workers = loader["num_workers"]
     result = dict(num_workers=workers, pin_memory=loader["pin_memory"],
-                  persistent_workers=loader["persistent_workers"] if workers else False,
-                  collate_fn=collate_fn, generator=torch.Generator(device="cpu").manual_seed(seed),
-                  worker_init_fn=partial(worker_init, threads=loader["worker_threads"]),
+                  collate_fn=collate_fn,
+                  generator=torch.Generator(device="cpu").manual_seed(seed),
                   in_order=True)
     if workers:
-        result["prefetch_factor"] = loader["prefetch_factor"]
+        result.update(persistent_workers=loader["persistent_workers"],
+                      prefetch_factor=loader["prefetch_factor"],
+                      worker_init_fn=partial(worker_init, threads=loader["worker_threads"]))
     return result
 
 

@@ -893,6 +893,19 @@ class TestSnapshot(unittest.TestCase):
                 a = index.lookup(2)
                 self.assertEqual(a.sample_id,"sample_003")
                 self.assertIn("WHERE sample_index = 2",traces[-1])
+                self.assertEqual(sum("FROM metadata" in q for q in traces), 1)
+                original = index._connection
+                with index.new_reader() as reader:
+                    self.assertIsNone(reader._connection)
+                    self.assertEqual(reader.metadata, index.metadata)
+                    self.assertEqual(sum("FROM metadata" in q for q in traces), 1)
+                    self.assertEqual(reader.lookup(2), a)
+                    self.assertIsNot(reader._connection, original)
+                    self.assertEqual(reader.lookup_id(2), a.sample_id)
+                    self.assertEqual(sum("FROM metadata" in q for q in traces), 2)
+                self.assertIs(index._connection, original)
+                self.assertEqual(index.lookup(2), a)
+                self.assertEqual(sum("FROM metadata" in q for q in traces), 2)
                 with self.assertRaises(sqlite3.OperationalError):
                     index._get_connection().execute("DELETE FROM samples")
                 restored = pickle.loads(pickle.dumps(index))
@@ -960,7 +973,7 @@ class TestSnapshot(unittest.TestCase):
                     self.assertEqual(len(queries), 5)
                     self.assertTrue(all(q.startswith("SELECT sample_id FROM samples WHERE sample_index")
                                         for q in queries))
-                    self.assertEqual(sum("FROM metadata" in q for q in traces), 2)
+                    self.assertEqual(sum("FROM metadata" in q for q in traces), 1)
                     self.assertEqual(source["sample_indices"], list(range(5)))
                     self.assertEqual(source["sample_ids"][0], "sample_001")
                     self.assertEqual(data.fixed_evaluation_source(index, 5, 42, saved=source),
@@ -974,9 +987,11 @@ class TestSnapshot(unittest.TestCase):
                     with self.assertRaises(data.DataError) as cm:
                         data.PlateDataset(index, 16, 32, 7)[0]
                     self.assertNotIsInstance(cm.exception, data.SnapshotIdentityError)
+                    self.assertIn("sample_id='sample_001'", str(cm.exception))
+                    self.assertIn("sample_index=0", str(cm.exception))
                     # Reuse the existing handle for subsequent primary-key
                     # queries: no per-draw metadata scan or reconnection.
-                    self.assertEqual(sum("FROM metadata" in q for q in traces), 2)
+                    self.assertEqual(sum("FROM metadata" in q for q in traces), 1)
                     # An index query failure, unlike a path error, makes the
                     # fixed identity unknown and must abort the set.
                     with closing(sqlite3.connect(p)) as con, con:
@@ -1209,7 +1224,7 @@ class TestSnapshot(unittest.TestCase):
                       patch.object(data,"_read_xyz_stream",wraps=data._read_xyz_stream) as parser):
                     ev[0]; ev[0]
                     self.assertEqual(parser.call_count,2)
-                    self.assertEqual(ev._scan_cache.bytes,0)
+                    self.assertFalse(hasattr(ev, "_scan_cache"))
             finally:
                 ds.close()
 
@@ -1286,7 +1301,7 @@ class TestSnapshot(unittest.TestCase):
                                           wraps=data.read_geometry_json) as reader:
                             first, second = ev[0], ev[0]
                             self.assertEqual(reader.call_count, 2)
-                        self.assertEqual(ev._reference_cache.bytes, 0)
+                        self.assertFalse(hasattr(ev, "_reference_cache"))
                         for sample in (first, second):
                             self.assertEqual(sample["reference_plates"]["center"].dtype,
                                              np.float64)
@@ -1514,6 +1529,56 @@ class TestSnapshot(unittest.TestCase):
             self.assertEqual(len(batches),4)
             self.assertEqual(sum(map(len,batches)),4)
             self.assertTrue(torch.equal(rng,torch.get_rng_state()))
+
+    def test_training_repeated_draws_and_fixed_eval_are_independent(self):
+        cfg = load_training_config(ROOT / "configs/smoke.yaml")
+        cfg["train"].update(batch_size=3, accum_steps=2, seed=42)
+        cfg["loader"]["num_workers"] = 0
+        with data.SnapshotIndex(DB) as index:
+            dataset = data.PlateDataset(index, 64, 32, 123)
+            expected = list(data.RandomBatchSampler(5, 3, 2, 3, 42, 1))
+            before = torch.get_rng_state().clone()
+            loader = data.make_train_loader(dataset, cfg, 3, 1)
+            iterator = iter(loader)
+            actual = []
+            # Establish the fixed identities once, then read through a separate
+            # evaluation reader while the training iterator is live.
+            source = data.fixed_evaluation_source(index, 5, 42)
+            for n, batch in enumerate(iterator):
+                self.assertIsInstance(batch, list)
+                actual.append([x["sample_index"] for x in batch])
+                for x in batch:
+                    i = x["sample_index"]
+                    self.assertEqual(x["sample_id"], f"sample_{i + 1:03d}")
+                    self.assertEqual(int(x["point_mask"].sum()), (8, 8, 1, 64, 3)[i])
+                    self.assertEqual(len(x["target_plates"]["center"]), (1, 2, 1, 1, 2)[i])
+                if n == 0:
+                    with index.new_reader() as reader:
+                        evaluation = data.EvaluationDataset(reader, 64, 32, 123, source)
+                        rows = [slot[0] for slot in
+                                data.make_eval_loader(evaluation, cfg["loader"], 42)]
+                        self.assertEqual([x["sample_index"] for x in rows], list(range(5)))
+                        self.assertEqual([x["sample_id"] for x in rows], source["sample_ids"])
+                        self.assertTrue(all(x["reference_plates"]["center"].dtype == np.float64
+                                            for x in rows))
+            self.assertEqual(actual, expected)
+            self.assertEqual(sum(map(len, actual)), 18)
+            self.assertLess(len(set(i for b in actual for i in b)), 18)
+            self.assertTrue(torch.equal(torch.get_rng_state(), before))
+            dataset.close()
+
+    def test_training_read_errors_keep_draw_identity(self):
+        with data.SnapshotIndex(DB) as index:
+            dataset = data.PlateDataset(index, 16, 32, 123)
+            with patch.object(dataset, "_training_scan", side_effect=MemoryError("allocation")):
+                with self.assertRaises(MemoryError) as failure:
+                    dataset[2]
+            self.assertIn("sample_index=2, sample_id='sample_003'", failure.exception.__notes__)
+            # No replacement draw or silent skipped sample.
+            with patch.object(dataset, "_training_scan", side_effect=data.DataError("bad scan")):
+                with self.assertRaisesRegex(data.DataError, "sample_id='sample_003'.*bad scan"):
+                    dataset[2]
+            dataset.close()
 
     def test_spawn_worker(self):
         c=load_training_config(ROOT/"configs/smoke.yaml")

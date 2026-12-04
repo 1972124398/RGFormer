@@ -2,6 +2,23 @@
 
 本文件只保留当前基线及最近有效 EC 的摘要。EC-347 及此前的完整施工报告、历史检查输出和旧版记录均由 Git 历史追溯，不再持续累积到活动文档。
 
+## R38 / EC-388 · SQLite、Dataset 与 DataLoader
+
+**生产变化：**
+
+- `rgformer/data.py:SnapshotIndex` 的首次打开与重新打开收敛到 `_open_connection`；首次读取元数据的实际只读 SQLite connection 直接保留给当前进程的主键查询，避免启动后首次 lookup 再打开、再解析同一 metadata。绝对路径仅在入口 resolve，保留 `as_uri()+?mode=ro`、相对记录路径以 SQLite 所在目录为基准、绝对记录路径直接使用。新连接只在成功读到合法 metadata、并与已有不可变快照一致时发布；关闭、跨阶段重新打开、spawn 反序列化、fork 进程归属及失败清理保留。未引入全表 SELECT/COUNT、文件遍历、主动监控或 ID 全库校验。`SampleRecord` 字段及只读主键 SQL 不变。
+- `rgformer/evaluation.py:_evaluation_batches` 使用 `index.new_reader()`：通过现有连接无关的序列化状态建立共享不可变 metadata 的独立 reader，初始没有连接；实际读取进程首次打开自己的连接时核对原快照，不在评价启动额外创建一次父进程 metadata 连接。原训练 reader/iterator 不被关闭或消耗 RNG。`fixed_evaluation_source` 保留一次按所选 K 个主键查询身份、不解释路径的既有建立/复用逻辑，实际读取仍确认所选 ID；不预读未选记录，不以坏路径或文件重抽。索引身份无法确认仍中止整体评价，已知身份的可恢复读取失败占原槽位。
+- 训练/评价仅经 `_SampleDataset` 共用容量、网格、独立 input seed、XYZ 采样及关闭逻辑；保留无缓存 `_sample_scan` 适配与共享 `_sample_xyz`。只有 `PlateDataset` 建立原 R37 两个独立 LRU，`EvaluationDataset` 不再创建无用训练缓存，直接读原始 FP64 参考、无缓存采样；不改变缓存准入限额、独立张量或 FP32 训练目标。实际已知 ID 的非法 SQL 路径现在包含 `sample_index` 与 `sample_id`；训练普通读取错误直接抛出，资源/非预期异常保留原类型与 traceback，并附 draw 身份，不作错误补抽或隐藏。评价资源/数值分类、已读 reference_count 与输入失败语义不变。
+- `_loader_options` 只在 `num_workers>0` 设置 worker init、prefetch、persistent workers；单进程保留独立 CPU loader generator，PyTorch 原生默认禁用 worker 选项。训练 `RandomBatchSampler` 已符合规范，保留单独 CPU Generator、逐批 `torch.randint` 均匀有放回、精确 U×A 批 / U×A×B draw、原 seed tag 及 list collate；评价顺序固定、batch_size=1。阶段 worker 生命周期和训练/评价 RNG 隔离保持，未改变正式配置、CLI、schema、网络或数学。
+
+**实际功能证据：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0。`TestSnapshot`、`TestSampling.test_seed_and_sampler_exact`、实际跨阶段快照拒绝及三项固定评价/一项 checkpoint 关闭失败用例，共 24 个不同方法最终通过。五样本真实 SQLite 18 次 draw（3 updates×2 accum×3 batch）与独立 sampler 一致，变长板件、mask、顺序、评价固定身份和全局 RNG 不变；首次主键查询无重复 metadata，独立 reader 自己仅解析一次，父连接不受影响。覆盖中文/空格路径、10^10 声明记录的按需读取、坏路径身份、旧快照重新打开/真实 Linux spawn 拒绝、真实大文件缓存 spawn、原始 FP64 评价与失败不补抽。初次两个相关用例发现无缓存 `_sample_scan` 适配被移除，已恢复到共享基类；两项实际复跑通过，最终无未解决相关失败。未运行完整历史套件。
+
+**实际训练联调：** `python diagnose.py train --config configs/smoke.yaml --device cpu --ema-device cpu --updates 1 --skip-generation --output <独立临时目录>`，退出码 0，`status=completed`，版本 4.1.388。原 sample_004（64 有效点、1 板）及 sample_005（3 有效点、2 板），2 次 draw、2 次 micro-batch、2 次 backward、1 次真实 AdamW/Weight EMA update，`ema_updated=true`。`loss=0.4004482925`、`loss_plate=0.2877392992`、`loss_eos=1.1270900369`、`grad_norm=0.2804075181`，与 EC-387 一致。生成跳过，未新增学习或自主 EOS 结论。外部 spreadsheet warmup 警告不影响实际成功退出。
+
+**边界：** 连接首次复用和评价 reader 按需打开依赖 DATA_SPEC 不可变快照契约，不承诺检测任意运行中修改；每个实际新连接仍校验 metadata、每个固定评价槽位仍校验所选 ID。Linux spawn 已实测，不能替代 Windows 真机。当前无 CUDA、tensorboard、plyfile；真实工业供数/worker RSS/吞吐、正式容量、学习、自主 EOS、日志/PLY、部署及 R11 既有待验继续统一验收。未测新的工业性能，不增加单独工程验证轮。训练临时产物与权重不打包。
+
+**下一轮：** R39 / EC-389 / v4.1.389，KNN 原生查询及 Observation 插值共用调用方迁移；本轮不提前施工 R39。
+
 ## R37 / EC-387 · 大文件资源与有界数据缓存
 
 **生产变化：**
@@ -661,4 +678,4 @@ python diagnose.py train --config "configs/smoke.yaml" --device cpu --ema-device
 
 ## 当前施工判断
 
-EC-387 是当前代码基线（R37 代码、相关 CPU 功能及真实 smoke 完成），EC-350 是本计划的历史功能基线。R11 剩余运行事项仍按累计待验处理。项目已有主要网络、训练、评价、生成和部署模块，但真实学习、目标 GPU、正式容量和真实数据训练尚未完成验收。后续按 v4.1 计划推进代码精简与训练实用化，不以继续扩张专项验证作为目标。
+EC-388 是当前代码基线（R38 代码、相关 CPU 功能及真实 smoke 完成），EC-350 是本计划的历史功能基线。R11 剩余运行事项仍按累计待验处理。项目已有主要网络、训练、评价、生成和部署模块，但真实学习、目标 GPU、正式容量和真实数据训练尚未完成验收。后续按 v4.1 计划推进代码精简与训练实用化，不以继续扩张专项验证作为目标。
