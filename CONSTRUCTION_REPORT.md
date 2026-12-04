@@ -2,6 +2,23 @@
 
 本文件只保留当前基线及最近有效 EC 的摘要。EC-347 及此前的完整施工报告、历史检查输出和旧版记录均由 Git 历史追溯，不再持续累积到活动文档。
 
+## R48 / EC-398 · 观测记忆融合与 contraction 退役
+
+**生产变化：**
+
+- `rgformer/memory.py:ObservationMemory._fuse` 按 DESIGN §3.4 直接以各级真实 mask 归一化学习 logit，使用共享 `fp32_weighted_sum` 计算 `Σ_s α_s F_s`。原 fine-source gather 和其他级插值已经隔离无效贡献，故以原 MLP 拼接的 `unflatten` view 作为消息 bank，避免重复拼接/FP32 stack。保持普通 feature autocast、FP32 权重/归约、全空行有限零权重及有效级正常一阶梯度；不 detach 学习分支，不隐藏真实有效级的非有限值。
+- 保留所有实际 Encoder stage、各自投影、精确细源身份（包括重合点）、跨级逆距离/零距离插值、静态 plan 的对象身份复用、独立粗源采样和投影、层级 embedding、可选输出 LayerNorm 以及 padding 清零。静态 geometry/采样 plan 仍在非重入 checkpoint 之外。未改正式配置、state_dict 键/形状、层序、CLI 或设计/数据规范。
+- CGC（R46）、Geometry EMA（R47）和 Observation Memory（R48）的三个生产调用方都已迁移，物理删除 `_softmax_contraction.py`。`components.py` 移除无调用的私有 softmax Jacobian、精确残差、联合门控及 weighted-sum VJP 中间层；公共 weighted sum 收敛为 FP32 原生乘积归约。`geometry.py` 仍调用的 `_repair_selected_product_sum`、`_stored_fp32_nonzero` 及其最小依赖闭包保留到 Decoder spatial-dot tail 迁移，不误删在用几何功能；不留下第二套观测融合后端。
+- 将退役的精确抵消、次正规及专用 forward AD 测试移除或改为普通功能测试。新增真实异宽三 stage 投影、隐藏 GELU 融合、独立粗源、类型嵌入、可选 LayerNorm 的逐样本逐 token FP64 公式及全部参数/输入一阶梯度对照；涵盖三个有效级、单有效级、仅粗源、全空样本和全空 batch、实际非重入 checkpoint、CPU BF16、非有限 padding。保留真正近重合、零距离、源身份、实际跨级 plan 复用、真实 Encoder/Structure 和 RNG 用例。
+
+**实际功能证据：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0。`TestObservationMemory` 全类 17 项、`TestDualMemoryIntegration` 的 CPU checkpoint/RNG/chunk 与 BF16 2 项、公共 softmax 与全空 mask 2 项，共 21 项最终全部通过（0 失败、0 跳过）。首次运行时改写普通双级门测试遗漏将参考 `exp(-25)` 同步为 `exp(-2)`，导致该方法两个子用例失败；修正测试参考常量后全部通过，未改变生产公式以迎合旧精确契约。没有执行完整历史套件或独立旧权重 strict-load 对照；未修改参数构造。
+
+**实际训练：** `python diagnose.py train --config configs/smoke.yaml --device cpu --ema-device cpu --updates 1 --skip-generation --output <独立临时目录>`，退出码 0、`status=completed`、版本 4.1.398。原五样本 SQLite `rgformer_construction_fixture_v1`，依次 sample_004（64 有效点/1 板）、sample_005（3 有效点/2 板），2 draw、2 micro-batch、2 backward、5 个 N+1 decode step、1 次真实 AdamW 与 Weight EMA update（`ema_updated=true`）。`loss=0.4004482925`、`loss_plate=0.2877392992`、`loss_eos=1.1270900369`、`grad_norm=0.2804075181`，与 EC-397 一致。实际 CPU update 区间 0.738 s，不据单次运行宣称加速。解释器外部 spreadsheet runtime 启动警告未影响最终测试与训练的成功退出。
+
+**边界：** 退役的联合 contraction、精确 softmax/门控残差、次正规与专用 AD 不属于待验。保留 Decoder tail 所需的几何辅助，不提前进行 R49–R56。当前 CUDA、tensorboard、plyfile 不可用；目标 Windows/CUDA BF16 实际观测多级 mask、普通融合/输入梯度、静态 plan/chunk/checkpoint 以及真实显存和吞吐，在既定真实工业学习、正式容量和部署运行中统一确认。生成跳过，真实工业学习、自主 EOS、日志/PLY、部署和 R11 既有待验继续开放。不打包临时训练输出、缓存或模型权重。本轮只完成 R48。
+
+**下一轮：** R49 / EC-399 / v4.1.399，空间 Attention 几何与缓存。
+
 ## R47 / EC-397 · Geometry EMA 组门控原生化
 
 **生产变化：**

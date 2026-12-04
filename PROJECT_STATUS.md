@@ -4,11 +4,11 @@
 
 | 项目 | 状态 |
 |---|---|
-| 工程版本 | `4.1.397` |
-| 当前生产基线 | `EC-397` |
-| 本轮输入 Git commit | `8fb4cc58b3e0b65d2153eb6d612d8bf280897cd2` |
-| 最近完成 | `R47 / EC-397 / v4.1.397`（Geometry EMA 组门控原生化；真实 CPU update 完成） |
-| 下一轮计划 | `R48 / EC-398 / v4.1.398` |
+| 工程版本 | `4.1.398` |
+| 当前生产基线 | `EC-398` |
+| 本轮输入 Git commit | `0e8ce2a19a62be914e13617480c7b0bb5d8b9779` |
+| 最近完成 | `R48 / EC-398 / v4.1.398`（观测记忆融合与 contraction 退役；真实 CPU update 完成） |
+| 下一轮计划 | `R49 / EC-399 / v4.1.399` |
 | 唯一施工计划 | `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md` |
 | 正式技术规范 | `RGFormer_DESIGN_v4.1.1.md` |
 | 正式数据规范 | `RGFormer_DATA_SPEC_v1.1.1.md` |
@@ -32,6 +32,25 @@ R45 将同层 CGC 连续参考几何收敛为原生 FP32 的分块 `delta=U_key-
 R46 将 CGC 邻边 softmax、加权消息求和及尺度 softmax 融合恢复为原生 FP32 运算，尺度 gate 输入复用聚合消息 view；保留全对连续几何、共享/独立组、独立尺度参数、等价偏置分解、query chunk 和可微 U。移除 CGC 专用极端 logit/方向/contraction 补偿；剩余共享 contraction 的清理由 R48 按调用方完成。15 项直接相关 CPU 功能用例最终通过，实际双样本 AdamW/Weight EMA update 与 EC-395 loss/grad_norm 一致。目标 Windows/CUDA BF16、正式容量和工业学习仍待统一验收。
 
 R47 将 Geometry EMA 按 DESIGN §3.3 恢复为原生 FP32 masked mean、通道 softmax、交叉内积、独立组 sigmoid 与互补融合；A/B 分支先清零无效 token，有效数共用，避免重复掩码池化。统一输出投影保持 feature autocast；共享/独立组、组内瓶颈、各层独立参数、零层 B 恒等、disabled 整体恒等、GC 分块 checkpoint 和 CGC live U 梯度不变。移除 EMA 私有复合 VJP、精确门参数字和极端融合修复，保留普通原生一阶梯度。11 项直接相关 CPU 功能方法通过，真实 SQLite 双样本 AdamW/Weight EMA update 与 EC-396 loss/grad_norm 一致。Observation Memory 的剩余 contraction 及共享辅助物理退役留 R48；目标 Windows/CUDA BF16、正式容量和工业学习仍待统一验收。
+
+R48 将 Observation Memory 按 DESIGN §3.4 恢复为原生 FP32 masked softmax 与乘权求和，复用融合 MLP 的 stage 顺序拼接作为级别消息 view，不再分配重复 FP32 stack。细源真实索引、其他级逆距离/零距离插值、缺失级 mask、全空处理、独立粗源投影、层级嵌入、可选 LayerNorm、采样与 KNN plan 复用和非重入 checkpoint 保持。物理删除最后调用方已迁移的 `_softmax_contraction.py`，清除 `components.py` 中无调用的联合 softmax、消息与门控 JVP/VJP 补偿；仍服务 Decoder spatial-dot tail 的选定乘积恢复保留至对应后续轮。21 项直接相关 CPU 功能方法通过，真实 SQLite 双样本 AdamW/Weight EMA update 与 EC-397 loss/grad_norm 一致。目标 Windows/CUDA BF16、正式容量与工业学习仍待统一验收。
+
+## R48 实际施工结果
+
+**生产变化：**
+
+- `rgformer/memory.py:ObservationMemory._fuse` 按 DESIGN §3.4 直接以各级真实 mask 归一化学习 logit，使用共享 `fp32_weighted_sum` 计算 `Σ_s α_s F_s`。原 fine-source gather 和其他级插值已经隔离无效贡献，故以原 MLP 拼接的 `unflatten` view 作为消息 bank，避免重复拼接/FP32 stack。保持普通 feature autocast、FP32 权重/归约、全空行有限零权重及有效级正常一阶梯度；不 detach 学习分支，不隐藏真实有效级的非有限值。
+- 保留所有实际 Encoder stage、各自投影、精确细源身份（包括重合点）、跨级逆距离/零距离插值、静态 plan 的对象身份复用、独立粗源采样和投影、层级 embedding、可选输出 LayerNorm 以及 padding 清零。静态 geometry/采样 plan 仍在非重入 checkpoint 之外。未改正式配置、state_dict 键/形状、层序、CLI 或设计/数据规范。
+- CGC（R46）、Geometry EMA（R47）和 Observation Memory（R48）的三个生产调用方都已迁移，物理删除 `_softmax_contraction.py`。`components.py` 移除无调用的私有 softmax Jacobian、精确残差、联合门控及 weighted-sum VJP 中间层；公共 weighted sum 收敛为 FP32 原生乘积归约。`geometry.py` 仍调用的 `_repair_selected_product_sum`、`_stored_fp32_nonzero` 及其最小依赖闭包保留到 Decoder spatial-dot tail 迁移，不误删在用几何功能；不留下第二套观测融合后端。
+- 将退役的精确抵消、次正规及专用 forward AD 测试移除或改为普通功能测试。新增真实异宽三 stage 投影、隐藏 GELU 融合、独立粗源、类型嵌入、可选 LayerNorm 的逐样本逐 token FP64 公式及全部参数/输入一阶梯度对照；涵盖三个有效级、单有效级、仅粗源、全空样本和全空 batch、实际非重入 checkpoint、CPU BF16、非有限 padding。保留真正近重合、零距离、源身份、实际跨级 plan 复用、真实 Encoder/Structure 和 RNG 用例。
+
+**实际功能证据：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0。`TestObservationMemory` 全类 17 项、`TestDualMemoryIntegration` 的 CPU checkpoint/RNG/chunk 与 BF16 2 项、公共 softmax 与全空 mask 2 项，共 21 项最终全部通过（0 失败、0 跳过）。首次运行时改写普通双级门测试遗漏将参考 `exp(-25)` 同步为 `exp(-2)`，导致该方法两个子用例失败；修正测试参考常量后全部通过，未改变生产公式以迎合旧精确契约。没有执行完整历史套件或独立旧权重 strict-load 对照；未修改参数构造。
+
+**实际训练：** `python diagnose.py train --config configs/smoke.yaml --device cpu --ema-device cpu --updates 1 --skip-generation --output <独立临时目录>`，退出码 0、`status=completed`、版本 4.1.398。原五样本 SQLite `rgformer_construction_fixture_v1`，依次 sample_004（64 有效点/1 板）、sample_005（3 有效点/2 板），2 draw、2 micro-batch、2 backward、5 个 N+1 decode step、1 次真实 AdamW 与 Weight EMA update（`ema_updated=true`）。`loss=0.4004482925`、`loss_plate=0.2877392992`、`loss_eos=1.1270900369`、`grad_norm=0.2804075181`，与 EC-397 一致。实际 CPU update 区间 0.738 s，不据单次运行宣称加速。解释器外部 spreadsheet runtime 启动警告未影响最终测试与训练的成功退出。
+
+**边界：** 退役的联合 contraction、精确 softmax/门控残差、次正规与专用 AD 不属于待验。保留 Decoder tail 所需的几何辅助，不提前进行 R49–R56。当前 CUDA、tensorboard、plyfile 不可用；目标 Windows/CUDA BF16 实际观测多级 mask、普通融合/输入梯度、静态 plan/chunk/checkpoint 以及真实显存和吞吐，在既定真实工业学习、正式容量和部署运行中统一确认。生成跳过，真实工业学习、自主 EOS、日志/PLY、部署和 R11 既有待验继续开放。不打包临时训练输出、缓存或模型权重。本轮只完成 R48。
+
+**下一轮：** R49 / EC-399 / v4.1.399，空间 Attention 几何与缓存。
 
 ## R47 实际施工结果
 

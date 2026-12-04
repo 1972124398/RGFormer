@@ -219,14 +219,14 @@ class TestObservationMemory(unittest.TestCase):
             self.assertTrue(torch.isfinite(second.features).all())
             self.assertEqual(second.features[~second.mask].count_nonzero().item(), 0)
 
-    def test_interpolation_retains_cancelling_weighted_feature_residual(self):
+    def test_interpolation_native_weighted_feature_reduction(self):
         for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
             source = torch.tensor([[[.125,0.,0.],[.25,0.,0.],[.5,0.,0.],
                                      [float("nan")]*3]], device=device)
             source_mask = torch.tensor([[True,True,True,False]], device=device)
             anchor = torch.tensor([[[0.,0.,0.],[float("nan")]*3]], device=device)
             anchor_mask = torch.tensor([[True,False]], device=device)
-            features = torch.tensor([[[1.,-1.],[2.**-25,-2.**-25],[-4.,4.],
+            features = torch.tensor([[[1.,-1.],[.5,-.5],[-3.,3.],
                                        [float("nan")]*2]], device=device)
             for mode in ("direct","mm","auto"):
                 for chunk in (1,2):
@@ -244,7 +244,7 @@ class TestObservationMemory(unittest.TestCase):
                             f = (features.bfloat16() if bf16 else features).clone().requires_grad_()
                             with torch.autocast(device, dtype=torch.bfloat16, enabled=bf16):
                                 y = interpolate_features(f,source_mask,plan,message_chunk=chunk)
-                            torch.testing.assert_close(y[0,0],ref,atol=0.,rtol=0.)
+                            torch.testing.assert_close(y[0,0],ref,atol=2e-7,rtol=2e-6)
                             self.assertEqual(y[0,1].count_nonzero().item(),0)
                             g = torch.zeros_like(y)
                             g[0,0] = g.new_tensor([.5,-.25])
@@ -516,7 +516,7 @@ class TestObservationMemory(unittest.TestCase):
         torch.testing.assert_close(f1.grad, torch.full_like(f1,.5))
         torch.testing.assert_close(f2.grad, torch.full_like(f2,2.5))
 
-    def test_peaked_fusion_softmax_preserves_both_level_gradients(self):
+    def test_fusion_softmax_valid_levels_and_gradients(self):
         # Use actual sampled fine tokens, a missing encoder level and
         # a second wholly empty sample, not a stand-in fusion module.
         import math
@@ -533,11 +533,11 @@ class TestObservationMemory(unittest.TestCase):
                 projection.weight.fill_(1.)
                 projection.bias.zero_()
             module.fusion.last.weight.zero_()
-            module.fusion.last.bias.copy_(torch.tensor([30., 0., -25.]))
+            module.fusion.last.bias.copy_(torch.tensor([30., 0., -2.]))
             module.type_embedding.zero_()
         xyz = torch.zeros(2, 2, 3)
         mask = torch.tensor([[True, False], [False, False]])
-        q = math.exp(-25.) / (1. + math.exp(-25.))
+        q = math.exp(-2.) / (1. + math.exp(-2.))
         for bf16 in (False, True):
             with self.subTest(bf16=bf16):
                 module.zero_grad(set_to_none=True)
@@ -567,10 +567,10 @@ class TestObservationMemory(unittest.TestCase):
                     self.assertTrue(torch.isfinite(level.features.grad).all())
                     self.assertTrue((level.features.grad[~level.mask] == 0).all())
 
-    def test_tiny_interpolation_preserves_selected_feature_sum(self):
+    def test_interpolation_zero_distance_preserves_selected_feature_sum(self):
         # Real zero-distance selection; farther key and padding must not
         # contaminate the sum or receive gradients, even with NaN storage.
-        unit = 2.**-149
+        unit = .375
         xyz = torch.zeros(2, 6, 3)
         xyz[:, 4, 0] = 1.
         sm = torch.tensor([[True]*5+[False], [False]*6])
@@ -596,7 +596,7 @@ class TestObservationMemory(unittest.TestCase):
             target[0, :4] = .5
             torch.testing.assert_close(values.grad, target, rtol=0., atol=0.)
 
-    def test_tiny_multilevel_fusion_retains_interpolated_features_checkpoint(self):
+    def test_multilevel_fusion_retains_interpolated_features_checkpoint(self):
         cfg = configuration()
         model = cfg["model"]
         model["memory"].update(dim=2, output_norm=False, fine_tokens=3,
@@ -621,7 +621,7 @@ class TestObservationMemory(unittest.TestCase):
             for checked in (False, True):
                 with self.subTest(bf16=bf16, checkpoint=checked):
                     module.zero_grad(set_to_none=True)
-                    unit = 2.**(-126 if bf16 else -149)
+                    unit = .375
                     levels = []
                     for i in range(4):
                         mask = (fine_mask if i == 0 else other_mask if i < 3
@@ -648,7 +648,7 @@ class TestObservationMemory(unittest.TestCase):
                     weight = torch.softmax(torch.zeros(3), -1).double()
                     expected = torch.zeros_like(result.features)
                     expected[0, :2] = (weight[:, None]*value.double()).sum(0).float()
-                    torch.testing.assert_close(result.features, expected, rtol=0., atol=0.)
+                    torch.testing.assert_close(result.features, expected, rtol=2e-6, atol=2e-7)
                     self.assertGreater(result.features[0, 0, 0].item(), 0.)
                     result.features[:, :3].sum().backward()
                     for i, level in enumerate(levels):
@@ -748,347 +748,154 @@ class TestObservationMemory(unittest.TestCase):
                     for direct, replayed in zip(*results):
                         torch.testing.assert_close(direct, replayed)
 
-    def test_multilevel_observation_memory_full_forward_ad(self):
-        """Real sampled banks, interpolation, masked fusion and output norm.
 
-        Start the duals at actual Encoder feature banks, not a hook after
-        the fusion. Geometry and sampling stay fixed (as in this memory's
-        normal contract); both weight and feature tangents must contribute.
-        """
-        from torch.autograd import forward_ad
 
-        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
-        for device in devices:
-            modes = [False] + ([True] if device == "cpu" or
-                               torch.cuda.is_bf16_supported() else [])
-            for amp in modes:
-                for use_norm in (False,True):
-                    with self.subTest(device=device,bf16=amp,output_norm=use_norm):
-                        cfg = configuration()
-                        model = cfg["model"]
-                        for stage in model["encoder"]["stages"]:
-                            stage["channels"] = 4
-                        model["memory"].update(dim=4,output_norm=use_norm,
-                            fine_tokens=2,coarse_tokens=1,fine_source_stage=0,
-                            coarse_source_stage=0,interpolation_neighbors=2,
-                            fusion_hidden_dims=[],dropout=0.)
-                        module = ObservationMemory(model).to(device).eval()
-                        with torch.no_grad():
-                            for projection in (*module.stage_projections,module.coarse_projection):
-                                projection.weight.copy_(torch.eye(4,device=device))
-                                projection.bias.zero_()
-                            module.fusion.last.weight.zero_()
-                            module.fusion.last.weight[0,0] = 1.
-                            module.fusion.last.weight[1,4] = 1.
-                            module.fusion.last.bias.copy_(
-                                torch.tensor([-1.,-25.,0.],device=device))
-                            module.type_embedding.zero_()
-                        xyz = torch.zeros(2,2,3,device=device)
-                        # Sample zero: one exact fine token, two coincident
-                        # interpolation sources, a wholly missing level.
-                        # Sample one: all levels empty, with NaN storage.
-                        masks = [torch.tensor([[True,False],[False,False]],device=device),
-                                 torch.tensor([[True,True],[False,False]],device=device),
-                                 torch.zeros(2,2,device=device,dtype=torch.bool)]
-                        v0 = torch.tensor([1.,2.,3.,-1.],device=device)
-                        v1 = torch.tensor([0.,-2.,1.,4.],device=device)
-                        d0 = torch.tensor([1.,0.,2.,0.],device=device)
-                        d1 = torch.tensor([-1.,0.,-2.,0.],device=device)
-                        feats = [torch.full((2,2,4),float("nan"),device=device)
-                                 for _ in masks]
-                        dirs = [torch.full_like(f,float("nan")) for f in feats]
-                        feats[0][0,0],dirs[0][0,0] = v0,d0
-                        # Distinct source values and directions force true
-                        # interpolation instead of an exact-source shortcut.
-                        feats[1][0] = torch.stack((v1-1.,v1+1.))
-                        dirs[1][0] = torch.stack((d1-1.,d1+1.))
-                        feats = [f.requires_grad_() for f in feats]
-                        kw = dict(sampling_seed=214,grid_resolution=32,
-                                  compute=cfg["compute"],use_checkpoint=False)
-                        levels = [tokens(f,xyz,mask) for f,mask in zip(feats,masks)]
-                        with torch.no_grad(),torch.autocast(
-                                device,dtype=torch.bfloat16,enabled=amp):
-                            native = module(levels,**kw)
-                        with forward_ad.dual_level(),torch.autocast(
-                                device,dtype=torch.bfloat16,enabled=amp):
-                            dual_levels = [tokens(forward_ad.make_dual(f,d),xyz,mask)
-                                           for f,d,mask in zip(feats,dirs,masks)]
-                            bank = module(dual_levels,**kw)
-                            primal,jvp = forward_ad.unpack_dual(bank.features)
-                        torch.testing.assert_close(primal,native.features,rtol=0.,atol=0.)
+    def test_native_multilevel_fusion_formula_and_first_gradients(self):
+        """Compare actual sampled memory to a per-token FP64 DESIGN §3.4 reference."""
+        from torch.nn import functional as F
+
+        torch.manual_seed(398)
+        cfg = configuration()
+        model = cfg["model"]
+        widths = (3, 4, 2)
+        for stage, width in zip(model["encoder"]["stages"], widths):
+            stage["channels"] = width
+        model["memory"].update(dim=3, fine_source_stage=1, coarse_source_stage=2,
+                               fine_tokens=3, coarse_tokens=2, interpolation_neighbors=2,
+                               fusion_hidden_dims=[7, 5], activation="gelu", dropout=0.)
+        xyz = [torch.tensor([[0., 0., 0.], [2., 0., 0.], [9., 0., 0.]]),
+               torch.tensor([[0., 0., 0.], [1., 0., 0.], [9., 0., 0.]]),
+               torch.tensor([[0., 0., 0.], [3., 0., 0.], [9., 0., 0.]])]
+        masks = [torch.tensor([[1, 1, 0], [0, 0, 0], [1, 1, 0], [0, 0, 0]],
+                              dtype=torch.bool),
+                 torch.tensor([[1, 1, 0], [1, 0, 0], [0, 0, 0], [0, 0, 0]],
+                              dtype=torch.bool),
+                 torch.tensor([[1, 1, 0], [0, 0, 0], [1, 1, 0], [0, 0, 0]],
+                              dtype=torch.bool)]
+        coords = [v.expand(4, -1, -1).clone().masked_fill(~m[..., None], float("nan"))
+                  for v, m in zip(xyz, masks)]
+        values = [torch.randn(4, 3, width).masked_fill(~m[..., None], float("nan"))
+                  for width, m in zip(widths, masks)]
+        kw = dict(sampling_seed=398, grid_resolution=32, compute=cfg["compute"])
+
+        def linear(x, layer):
+            return F.linear(x, layer.weight.double(), layer.bias.double())
+
+        def reference(module, features, bank):
+            # No production interpolation/fusion/softmax helpers in the
+            # reference. Actual sampled coordinates identify distinct points;
+            # another test covers duplicate coordinates in the exact source.
+            batches = []
+            for b in range(4):
+                rows = []
+                for j in range(bank.mask.shape[1]):
+                    if not bank.mask[b, j]:
+                        rows.append(torch.zeros(3, dtype=torch.float64))
+                        continue
+                    anchor = bank.xyz[b, j].double()
+                    if j < module.fine_tokens:
+                        parts, valid = [], []
+                        for i, projection in enumerate(module.stage_projections):
+                            ids = masks[i][b].nonzero(as_tuple=True)[0]
+                            valid.append(bool(ids.numel()))
+                            if not ids.numel():
+                                parts.append(torch.zeros(3, dtype=torch.float64))
+                                continue
+                            p = linear(features[i][b, ids].double(), projection)
+                            delta = coords[i][b, ids].double() - anchor
+                            distances = delta.square().sum(-1).sqrt()
+                            if i == module.fine_source_stage:
+                                at = (distances == 0).nonzero(as_tuple=True)[0]
+                                self.assertEqual(at.numel(), 1)
+                                part = p[at.item()]
+                            else:
+                                order = distances.argsort()[:module.neighbors]
+                                ds = distances[order]
+                                if (ds == 0).any():
+                                    part = p[order[ds == 0]].mean(0)
+                                else:
+                                    weights = ds.reciprocal()
+                                    part = (p[order] * (weights / weights.sum())[:, None]).sum(0)
+                            parts.append(part)
+                        hidden = torch.cat(parts)
+                        for affine in module.fusion.linears[:-1]:
+                            hidden = F.gelu(linear(hidden, affine), approximate="none")
+                        logits = linear(hidden, module.fusion.last)
+                        ids = [i for i, present in enumerate(valid) if present]
+                        weights = logits[ids].softmax(0)
+                        row = (torch.stack([parts[i] for i in ids]) *
+                               weights[:, None]).sum(0) + module.type_embedding[0].double()
+                    else:
+                        i = module.coarse_source_stage
+                        ids = masks[i][b].nonzero(as_tuple=True)[0]
+                        at = ids[(coords[i][b, ids].double() == anchor).all(-1)]
+                        self.assertEqual(at.numel(), 1)
+                        row = (linear(features[i][b, at.item()].double(),
+                                      module.coarse_projection)
+                               + module.type_embedding[1].double())
+                    if isinstance(module.output_norm, torch.nn.LayerNorm):
+                        norm = module.output_norm
+                        row = F.layer_norm(row, (3,), norm.weight.double(),
+                                           norm.bias.double(), norm.eps)
+                    rows.append(row)
+                batches.append(torch.stack(rows))
+            return torch.stack(batches)
+
+        for use_norm in (False, True):
+            model["memory"]["output_norm"] = use_norm
+            module = ObservationMemory(model).train()
+            for bf16 in (False, True):
+                for replay in (False, True):
+                    with self.subTest(output_norm=use_norm, bf16=bf16, checkpoint=replay):
+                        features = [x.clone().requires_grad_() for x in values]
+                        levels = [tokens(x, v, m) for x, v, m in zip(features, coords, masks)]
+                        with torch.autocast("cpu", dtype=torch.bfloat16, enabled=bf16):
+                            bank = module(levels, use_checkpoint=replay, **kw)
                         self.assertEqual(bank.mask.tolist(),
-                                         [[True,False,True],[False]*3])
-                        self.assertTrue(torch.isfinite(jvp).all())
-                        self.assertTrue((jvp[~bank.mask] == 0).all())
+                            [[True, True, False, True, True],
+                             [True, False, False, False, False],
+                             [False, False, False, True, True],
+                             [False, False, False, False, False]])
+                        self.assertEqual(bank.xyz.dtype, torch.float32)
+                        self.assertEqual(bank.features.dtype, torch.float32)
+                        self.assertTrue(torch.isfinite(bank.features).all())
+                        self.assertTrue((bank.features[~bank.mask] == 0).all())
+                        self.assertTrue((bank.xyz[~bank.mask] == 0).all())
+                        want = reference(module, features, bank)
+                        torch.testing.assert_close(bank.features, want.float(),
+                            rtol=.03 if bf16 else 2e-5, atol=.012 if bf16 else 3e-6)
+                        inputs = (*features, *module.parameters())
+                        upstream = torch.linspace(-.8, 1.1, bank.features.numel()).reshape_as(bank.features)
+                        got_grad = torch.autograd.grad((bank.features * upstream).sum(), inputs)
+                        ref_grad = torch.autograd.grad((want * upstream.double()).sum(), inputs)
+                        for got, expected in zip(got_grad, ref_grad):
+                            self.assertTrue(torch.isfinite(got).all())
+                            torch.testing.assert_close(got, expected,
+                                rtol=.07 if bf16 else 7e-5, atol=.015 if bf16 else 8e-6)
+                        for grad, mask in zip(got_grad, masks):
+                            self.assertTrue((grad[~mask] == 0).all())
+                        # An available non-fine level in a sample without
+                        # fine anchors must not receive a fusion gradient.
+                        self.assertTrue((got_grad[0][2] == 0).all())
+                        self.assertTrue((got_grad[1][1, 0] != 0).any())
 
-                        # Independent double-precision math with the actual
-                        # FP32 softmax values, exact binary projected values,
-                        # and two equally weighted interpolation sources.
-                        p = torch.tensor([0.,-25.],device=device).softmax(0).double()
-                        values = torch.stack((v0,v1)).double()
-                        directions = torch.stack((d0,d1)).double()
-                        h = torch.tensor([1.,-1.],device=device,dtype=torch.float64)
-                        dp = p*(p[None,:]*(h[:,None]-h[None,:])).sum(-1)
-                        fine = (p[:,None]*values).sum(0).float().double()
-                        dfine = ((dp[:,None]*values)+(p[:,None]*directions)).sum(0)
-                        expected = torch.stack((dfine,d0.double()))
-                        if use_norm:
-                            val = torch.stack((fine,v0.double()))
-                            centered = val-val.mean(-1,keepdim=True)
-                            scale = (centered.square().mean(-1,keepdim=True)
-                                     + module.output_norm.eps).sqrt()
-                            normalized = centered/scale
-                            expected = ((expected-expected.mean(-1,keepdim=True)
-                                         -normalized*(normalized*expected).mean(-1,keepdim=True))
-                                        /scale)
-                        torch.testing.assert_close(jvp[bank.mask],expected.to(jvp.dtype),
-                                                   rtol=.02 if amp else 4e-6,
-                                                   atol=2e-7 if use_norm else 0.)
-                        if not use_norm:
-                            self.assertGreater(float(jvp[0,0,1].detach()),0.)
-                            self.assertLess(float(jvp[0,0,3].detach()),0.)
-                        # The ordinary training graph remains live through
-                        # the same full forward, including all projections.
-                        loss = (primal * torch.tensor([1.,-.5,.25,2.],
-                                                       device=device)).sum()
-                        loss.backward()
-                        for f,mask in zip(feats,masks):
-                            self.assertIsNotNone(f.grad)
-                            self.assertTrue(torch.isfinite(f.grad).all())
-                            self.assertTrue((f.grad[~mask] == 0).all())
-                        self.assertTrue(all(p.grad is None or torch.isfinite(p.grad).all()
-                                            for p in module.parameters()))
-
-
-    def test_softmax_contraction_real_observation_memory(self):
-        """EC-238: actual learned level logits and interpolated feature duals."""
-        from torch.autograd import forward_ad as ad
-        from torch.func import functional_call
-        from rgformer.components import fp32_weighted_sum
-
-        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
-            cfg = configuration()
-            model = cfg["model"]
-            for stage in model["encoder"]["stages"]:
-                stage["channels"] = 2
-            model["memory"].update(dim=2, output_norm=False, fine_tokens=2,
-                coarse_tokens=1, fine_source_stage=0, coarse_source_stage=0,
-                interpolation_neighbors=2, fusion_hidden_dims=[], dropout=0.)
-            module = ObservationMemory(model).to(device).eval()
-            with torch.no_grad():
-                for projection in (*module.stage_projections, module.coarse_projection):
-                    projection.weight.copy_(torch.eye(2, device=device))
-                    projection.bias.zero_()
-                module.fusion.last.weight.zero_()
-                module.fusion.last.bias.zero_()
-                module.type_embedding.zero_()
-            xyz = torch.zeros(3, 2, 3, device=device)
-            masks = [torch.tensor([[True, False], [True, False], [False, False]], device=device),
-                     torch.tensor([[True, True], [False, False], [False, False]], device=device),
-                     torch.zeros(3, 2, dtype=torch.bool, device=device)]
-            features = [torch.full((3, 2, 2), float("nan"), device=device) for _ in masks]
-            directions = [torch.full_like(f, float("nan")) for f in features]
-            features[0][:2, 0] = torch.tensor([1., -1.], device=device)
-            directions[0][:2, 0] = torch.tensor([-.5, .5], device=device)
-            # Both coincident non-source tokens are actually interpolated.
-            features[1][0] = torch.tensor([[-1.5, .5], [-.5, 1.5]], device=device)
-            directions[1][0] = torch.tensor([[-.75, .25], [-.25, .75]], device=device)
-            features = [f.requires_grad_() for f in features]
-            levels = [tokens(f, xyz, m) for f, m in zip(features, masks)]
-            params = dict(module.named_parameters())
-            key = next(k for k, p in params.items() if p is module.fusion.last.bias)
-            db = torch.tensor([1., 2.**-25, 0.], device=device)
-            kw = dict(sampling_seed=238, grid_resolution=32, compute=cfg["compute"],
-                      use_checkpoint=False)
-            modes = [False] + ([True] if device == "cpu" or torch.cuda.is_bf16_supported() else [])
-            for amp in modes:
-                with self.subTest(device=device, bf16=amp), torch.autocast(
-                        device, dtype=torch.bfloat16, enabled=amp, cache_enabled=False):
-                    plain = module(levels, **kw)
-                    with ad.dual_level():
-                        dual_levels = [tokens(ad.make_dual(f, d), xyz, m)
-                                       for f, d, m in zip(features, directions, masks)]
-                        repl = {key: ad.make_dual(params[key], db)}
-                        actual_bank = functional_call(module, repl, (dual_levels,), kw)
-                        primal, actual = ad.unpack_dual(actual_bank.features)
-                        # Same model, probabilities, weights and real duals;
-                        # bypass ONLY the new production contraction.
-                        with patch("rgformer.memory.softmax_weighted_sum",
-                                   side_effect=lambda g, p, m, **kw: fp32_weighted_sum(p, m)):
-                            old = ad.unpack_dual(functional_call(
-                                module, repl, (dual_levels,), kw).features).tangent
-                        with torch.no_grad():
-                            nograd = ad.unpack_dual(functional_call(
-                                module, repl, (dual_levels,), kw).features).tangent
-                        expected = torch.zeros_like(actual)
-                        expected[0, 0] = torch.tensor([-2.**-26, 2.**-26], device=device)
-                        expected[1, 0] = expected[0, 2] = expected[1, 2] = directions[0][0, 0]
-                        torch.testing.assert_close(actual, expected, rtol=0., atol=0.)
-                        torch.testing.assert_close(nograd, actual, rtol=0., atol=0.)
-                        self.assertEqual(old[0, 0].count_nonzero().item(), 0)
-                        torch.testing.assert_close(old[1:], expected[1:], rtol=0., atol=0.)
-                        torch.testing.assert_close(primal, plain.features, rtol=0., atol=0.)
-                        self.assertEqual(actual_bank.mask.tolist(),
-                                         [[True, False, True], [True, False, True], [False]*3])
-                    # Original training VJP, including masked sources and real interpolation.
-                    inputs = (*features, *params.values())
-                    weight = torch.tensor([1., -.5], device=device)
-                    got = torch.autograd.grad((primal * weight).sum(), inputs, allow_unused=True)
-                    want = torch.autograd.grad((plain.features * weight).sum(), inputs, allow_unused=True)
-                    for a, b in zip(got, want):
-                        if b is None:
-                            self.assertIsNone(a)
-                        else:
-                            self.assertTrue(torch.isfinite(a).all())
-                            torch.testing.assert_close(a, b, rtol=0., atol=0.)
-                    for grad, mask in zip(got, masks):
-                        self.assertTrue((grad[~mask] == 0).all())
-
-    def test_hidden_gelu_observation_memory_forward_ad(self):
-        """Default-width GELU fusion between actual interpolation and output norm.
-
-        Start the duals at actual Encoder feature banks, not a hook after
-        the fusion. Geometry and sampling stay fixed (as in this memory's
-        normal contract); both weight and feature tangents must contribute.
-        """
-        from torch.autograd import forward_ad
-
-        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
-        for device in devices:
-            modes = [False] + ([True] if device == "cpu" or
-                               torch.cuda.is_bf16_supported() else [])
-            for amp in modes:
-                for use_norm in (False,True):
-                    with self.subTest(device=device,bf16=amp,output_norm=use_norm):
-                        cfg = configuration()
-                        model = cfg["model"]
-                        for stage in model["encoder"]["stages"]:
-                            stage["channels"] = 4
-                        model["memory"].update(dim=4,output_norm=use_norm,
-                            fine_tokens=2,coarse_tokens=1,fine_source_stage=0,
-                            coarse_source_stage=0,interpolation_neighbors=2,
-                            fusion_hidden_dims=[128],activation="gelu",dropout=0.)
-                        module = ObservationMemory(model).to(device).eval()
-                        with torch.no_grad():
-                            for projection in (*module.stage_projections,module.coarse_projection):
-                                projection.weight.copy_(torch.eye(4,device=device))
-                                projection.bias.zero_()
-                            module.fusion.first.weight.zero_()
-                            module.fusion.first.bias.zero_()
-                            module.fusion.first.weight[0,0] = 1.
-                            module.fusion.first.bias[0] = -9.
-                            module.fusion.first.weight[1,4] = 1.
-                            module.fusion.first.bias[1] = -2.
-                            module.fusion.last.weight.zero_()
-                            # A very small but representable GELU slope is
-                            # amplified by a real learned final affine.
-                            module.fusion.last.weight[0,0] = 2.**40
-                            module.fusion.last.weight[1,1] = 8.
-                            module.fusion.last.bias.copy_(
-                                torch.tensor([0.,-25.,0.],device=device))
-                            module.type_embedding.zero_()
-                        xyz = torch.zeros(2,2,3,device=device)
-                        # Sample zero: one exact fine token, two coincident
-                        # interpolation sources, a wholly missing level.
-                        # Sample one: all levels empty, with NaN storage.
-                        masks = [torch.tensor([[True,False],[False,False]],device=device),
-                                 torch.tensor([[True,True],[False,False]],device=device),
-                                 torch.zeros(2,2,device=device,dtype=torch.bool)]
-                        v0 = torch.tensor([1.,2.,3.,-1.],device=device)
-                        v1 = torch.tensor([0.,-2.,1.,4.],device=device)
-                        d0 = torch.tensor([1.,0.,2.,0.],device=device)
-                        d1 = torch.tensor([-1.,0.,-2.,0.],device=device)
-                        feats = [torch.full((2,2,4),float("nan"),device=device)
-                                 for _ in masks]
-                        dirs = [torch.full_like(f,float("nan")) for f in feats]
-                        feats[0][0,0],dirs[0][0,0] = v0,d0
-                        # Distinct source values and directions force true
-                        # interpolation instead of an exact-source shortcut.
-                        feats[1][0] = torch.stack((v1-1.,v1+1.))
-                        dirs[1][0] = torch.stack((d1-1.,d1+1.))
-                        feats = [f.requires_grad_() for f in feats]
-                        kw = dict(sampling_seed=215,grid_resolution=32,
-                                  compute=cfg["compute"],use_checkpoint=False)
-                        levels = [tokens(f,xyz,mask) for f,mask in zip(feats,masks)]
-                        with torch.no_grad(),torch.autocast(
-                                device,dtype=torch.bfloat16,enabled=amp):
-                            native = module(levels,**kw)
-                        with forward_ad.dual_level(),torch.autocast(
-                                device,dtype=torch.bfloat16,enabled=amp):
-                            dual_levels = [tokens(forward_ad.make_dual(f,d),xyz,mask)
-                                           for f,d,mask in zip(feats,dirs,masks)]
-                            bank = module(dual_levels,**kw)
-                            primal,jvp = forward_ad.unpack_dual(bank.features)
-                        torch.testing.assert_close(primal,native.features,rtol=0.,atol=0.)
-                        self.assertEqual(bank.mask.tolist(),
-                                         [[True,False,True],[False]*3])
-                        self.assertTrue(torch.isfinite(jvp).all())
-                        self.assertTrue((jvp[~bank.mask] == 0).all())
-
-                        # Independent double-precision math with the actual
-                        # FP32 softmax values, exact binary projected values,
-                        # and two equally weighted interpolation sources.
-                        # The reference uses native forward rounding at the
-                        # two learned affine boundaries, but computes the
-                        # derivative of exact GELU independently in FP64.
-                        from torch.nn import functional as F
-                        import math
-                        storage = torch.bfloat16 if amp else torch.float32
-                        hidden = torch.tensor([-8.,-2.],device=device,dtype=storage)
-                        with torch.no_grad(),torch.autocast(
-                                device,dtype=torch.bfloat16,enabled=amp):
-                            hv = F.gelu(hidden,approximate="none")
-                            logits = (hv.float()*torch.tensor([2.**40,8.],device=device)
-                                      + torch.tensor([0.,-25.],device=device)).to(storage)
-                        p = logits.float().softmax(0).double()
-                        values = torch.stack((v0,v1)).double()
-                        directions = torch.stack((d0,d1)).double()
-                        xx = hidden.double()
-                        slope = (.5*torch.erfc(-xx/math.sqrt(2.))
-                                 + xx*torch.exp(-.5*xx.square())/math.sqrt(2.*math.pi))
-                        dh = (slope * torch.tensor([1.,-1.],device=device)).to(storage)
-                        h = (dh.float()*torch.tensor([2.**40,8.],device=device)
-                             ).to(storage).double()
-                        dp = p*(p[None,:]*(h[:,None]-h[None,:])).sum(-1)
-                        fine = (p[:,None]*values).sum(0).float().double()
-                        dfine = ((dp[:,None]*values)+(p[:,None]*directions)).sum(0)
-                        expected = torch.stack((dfine,d0.double()))
-                        if use_norm:
-                            val = torch.stack((fine,v0.double()))
-                            centered = val-val.mean(-1,keepdim=True)
-                            scale = (centered.square().mean(-1,keepdim=True)
-                                     + module.output_norm.eps).sqrt()
-                            normalized = centered/scale
-                            expected = ((expected-expected.mean(-1,keepdim=True)
-                                         -normalized*(normalized*expected).mean(-1,keepdim=True))
-                                        /scale)
-                        torch.testing.assert_close(jvp[bank.mask],expected.to(jvp.dtype),
-                                                   rtol=.02 if amp else 4e-6,
-                                                   atol=2e-7 if use_norm else 0.)
-                        if not use_norm:
-                            self.assertTrue((jvp[0,0,[1,3]] != 0).all())
-                        # A forward-only caller must use the same stable
-                        # activation derivative despite the missing VJP graph.
-                        with torch.no_grad(),forward_ad.dual_level(),torch.autocast(
-                                device,dtype=torch.bfloat16,enabled=amp):
-                            dual_levels = [tokens(forward_ad.make_dual(f.detach(),d),xyz,mask)
-                                           for f,d,mask in zip(feats,dirs,masks)]
-                            only = module(dual_levels,**kw)
-                            no_primal,no_jvp = forward_ad.unpack_dual(only.features)
-                        torch.testing.assert_close(no_primal,primal,rtol=0.,atol=0.)
-                        torch.testing.assert_close(no_jvp,jvp,rtol=0.,atol=0.)
-                        # The ordinary training graph remains live through
-                        # the same full forward, including all projections.
-                        loss = (primal * torch.tensor([1.,-.5,.25,2.],
-                                                       device=device)).sum()
-                        loss.backward()
-                        for f,mask in zip(feats,masks):
-                            self.assertIsNotNone(f.grad)
-                            self.assertTrue(torch.isfinite(f.grad).all())
-                            self.assertTrue((f.grad[~mask] == 0).all())
-                        self.assertTrue(all(p.grad is None or torch.isfinite(p.grad).all()
-                                            for p in module.parameters()))
-
+    def test_native_fusion_all_empty_batch_has_zero_gradients(self):
+        cfg = configuration()
+        model = cfg["model"]
+        module = ObservationMemory(model).train()
+        mask = torch.zeros(2, 3, dtype=torch.bool)
+        xyz = torch.full((2, 3, 3), float("nan"))
+        features = [torch.full((2, 3, stage["channels"]), float("nan"),
+                               requires_grad=True) for stage in model["encoder"]["stages"]]
+        levels = [tokens(x, xyz, mask) for x in features]
+        bank = module(levels, sampling_seed=398, grid_resolution=32,
+                      compute=cfg["compute"], use_checkpoint=True)
+        self.assertFalse(bank.mask.any())
+        self.assertTrue((bank.features == 0).all())
+        self.assertTrue((bank.xyz == 0).all())
+        grads = torch.autograd.grad(bank.features.sum(), (*features, *module.parameters()))
+        for grad in grads:
+            self.assertTrue((grad == 0).all())
 
     def test_fusion_and_normalization_ignore_padding_in_backward(self):
         # Same parameters and real anchors, but physically remove all

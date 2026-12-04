@@ -42,6 +42,12 @@ Native FP32 weighted message products and reductions completed ordinary CPU valu
 
 Native FP32 affine and complementary fusion, feature-dtype grouped residual gates, independent learned group parameters, both feature input gradients, mixed/empty masks, checkpoint and disabled paths passed the focused CPU tests. One real CPU AdamW/Weight EMA update completed with baseline-matching loss and gradient norm. Public gate affine/fusion exceptional cancellation and tail/higher-AD recovery are retired, not pending validation. Geometry EMA's private composite backward remains scheduled for R47–R48. During the existing target Windows/CUDA BF16 and production-capacity runs, confirm ordinary group-gate and FP32 fusion dtype transitions, two-branch gradients and real padding behavior; no new extreme-gradient validation is requested. The full historical suite and a fresh strict-load comparison were not run. CUDA is unavailable; `plyfile` and `tensorboard` are absent, so existing target deployment/logging tasks remain open. Real learning, autonomous EOS and formal capacity remain unverified.
 
+## R48 / EC-398 · 观测记忆融合与 contraction 退役
+
+21 项直接相关 CPU 功能方法最终通过，实际双样本 AdamW/Weight EMA update 与 EC-397 loss/grad_norm 一致。真实多级投影与逆距离/零距离插值、有效级/缺失级、仅粗源、全空行与 batch、异宽 stage、隐藏 GELU、独立粗源、类型 embedding、可选 LayerNorm、普通输入及全参数一阶梯度、CPU BF16、真实 Encoder/Structure 前后向与 checkpoint/RNG/chunk 已有证据。旧联合 contraction、精确残差、次正规及专用 JVP/VJP 按计划退役，不列为新增待验；Decoder spatial-dot tail 仍有实际消费者，留对应网络施工轮。
+
+在既定目标 Windows/CUDA BF16、正式容量和工业训练中合并确认实际融合 FP32 权重/归约、不同级有效 mask、跨级插值、真实前后向、静态 plan 复用和 checkpoint 资源；实际测量显存/吞吐，不由 CPU smoke 推断加速。当前 CUDA、tensorboard、plyfile 不可用；生成跳过，完整历史套件及新一轮独立旧权重 strict-load 对照未运行。真实工业学习、自主 EOS、正式容量、日志/PLY、部署及 R11 既有待验保持开放，不增加独立工程或极端数值审计轮。下一轮 R49 继续空间 Attention 几何与缓存。
+
 ## R47 / EC-397 · Geometry EMA 组门控原生化
 
 11 项直接相关 CPU 功能方法通过，实际双样本 AdamW/Weight EMA update 与 EC-396 loss/grad_norm 一致。真实 GC/CGC A/B 分支、逐样本逐组 FP64 交叉池化公式及普通 X/U/各参数梯度、共享/独立组、原生正饱和、混合/全空 mask、零层/disabled、零深度零 token、CPU BF16 与真实 chunk/Structure checkpoint 已有证据。旧私有复合 VJP、门参数精确字、极端饱和尾部与专用 AD 按计划退出契约，不列为新增待验。

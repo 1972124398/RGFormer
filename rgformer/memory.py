@@ -13,7 +13,6 @@ from torch import nn
 from torch.utils.checkpoint import checkpoint
 
 from ._activation_checkpoint import checkpoint_allowed
-from ._softmax_contraction import softmax_weighted_sum
 from .attention import AttentionKeyLayout
 from ._precision import fp32
 from .components import (MLP, fp32_weighted_sum, gather_tokens,
@@ -180,12 +179,14 @@ class ObservationMemory(nn.Module):
         # Only rows with at least one valid level have a fusion contribution.
         # A zero concatenation is not enough: biased hidden affines can
         # produce ignored non-finite activations and poison backward.
-        logits = self.fusion(torch.cat(contributions, dim=-1),
-                             valid=level_mask.any(dim=-1))
+        # The exact-source gather and each interpolation already clear
+        # their invalid levels. Reuse the concatenation as a stage view
+        # instead of allocating a second FP32 stack of the same features.
+        fusion_input = torch.cat(contributions, dim=-1)
+        logits = self.fusion(fusion_input, valid=level_mask.any(dim=-1))
         weights = masked_softmax(logits, level_mask)
-        with fp32(logits):
-            fine = softmax_weighted_sum(logits, weights, torch.stack(
-                [x.float() for x in contributions], dim=-2), valid=level_mask)
+        fine = fp32_weighted_sum(
+            weights, fusion_input.unflatten(-1, (self.stage_count, -1)))
         coarse_src = features[self.coarse_source_stage]
         coarse_center = zero_invalid(gather_tokens(
             zero_invalid(coarse_src, masks[self.coarse_source_stage]), coarse_indices),
