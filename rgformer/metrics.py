@@ -15,7 +15,6 @@ from pathlib import Path
 
 import numpy as np
 
-from ._fp64_words import exact_dyadic_dot as _exact_dyadic_dot
 from .config import load_json_evaluation_config
 from .data import derive_seed, read_geometry_json, _read_evaluation_prediction
 from .export import reserve_evaluation_directory, write_json_result, write_plate_ply
@@ -218,47 +217,8 @@ def _distance_sum(distances):
 
 
 def _norm3(v):
-    """Euclidean norm of stored float64 coordinates, with tiny-range recovery.
-
-    Nested hypot protects the ordinary path from squared-distance range
-    failures, but its intermediate two-axis norm is itself rounded. Near
-    the subnormal range that rounding can change a three-axis distance by
-    a whole representable unit, in either direction. Recover only tiny
-    three-nonzero-axis candidates; a zero axis requires just one hypot.
-
-    Every finite binary64 component in the candidate range is an integer
-    multiple of 2**-1074. Sum their integer squares before taking the
-    square root, then round once to the nearest representable quantum.
-    No coordinate rescaling, geometric tolerance or new approximation is
-    introduced. The ordinary vectorized path and its range errors remain.
-    """
-    ordinary = np.hypot(np.hypot(v[..., 0], v[..., 1]), v[..., 2])
-    # Include the lowest normal binade, whose spacing is still the
-    # subnormal quantum. At the upper endpoint a rounded candidate may
-    # reach 2**53 quanta, which is also exactly convertible to float64.
-    tiny = np.finfo(np.float64).tiny
-    candidates = (ordinary > 0.) & (ordinary < 2. * tiny)
-    if not np.any(candidates):
-        return ordinary
-    candidates &= (v != 0.).all(axis=-1)
-    if not np.any(candidates):
-        return ordinary
-    # All candidate magnitudes are below 2*tiny. With the sign removed,
-    # the binary64 bit pattern is their exact integer count of minimum
-    # subnormal units (including the lowest normal binade).
-    counts = np.abs(v[candidates]).view(np.uint64)
-    recovered = np.empty(len(counts), dtype=np.float64)
-    for i, row in enumerate(counts):
-        square = sum(int(x)**2 for x in row)
-        whole = math.isqrt(square)
-        # The exact halfway test is (whole + 1/2)**2. Since square is
-        # integral, ties cannot occur; square - whole**2 > whole is
-        # equivalent to rounding up. Conversion to float is exact here.
-        rounded = whole + (square - whole**2 > whole)
-        recovered[i] = math.ldexp(float(rounded), -1074)
-    result = np.array(ordinary, copy=True)
-    result[candidates] = recovered
-    return result[()] if result.ndim == 0 else result
+    """Native FP64 Euclidean distance without squaring physical coordinates."""
+    return np.hypot(np.hypot(v[..., 0], v[..., 1]), v[..., 2])
 
 
 # Limit the actual Cartesian workspace, even when a caller requests
@@ -412,120 +372,13 @@ def _reference_diameter(ref: _PlateSet, chunk: int, cancelled=None) -> float:
     return diameter
 
 
-def _restore_dot_tails(ordinary, left, right, *, addends=None, include_unmixed=None):
-    """Recover small finite dots of stored float64 operands.
+def _relative_frame(source_rotation, rotation):
+    """Map source-local row vectors to target-local frames (R_s.T @ R_t).
 
-    Inputs are compact candidate arrays: one value and two equal-width
-    vectors per candidate (three or six products). Keep ordinary values
-    for noncompeting normal terms. Wide exponent spans and final subnormal
-    rounding use a single exact dyadic reduction; genuinely out-of-range
-    results retain the existing failure semantics. The returned array is privately owned
-    by the caller (advanced indexing); neither operand is modified.
-    Optional stored scalar addends join the same compensated sum, rather
-    than first rounding the dot and then adding the shift or face.
-    """
-    active = (left != 0.) & (right != 0.)
-    negative = np.signbit(left) ^ np.signbit(right)
-    has_negative = (active & negative).any(axis=1)
-    has_positive = (active & ~negative).any(axis=1)
-    if addends is not None:
-        has_negative |= (addends < 0.).any(axis=1)
-        has_positive |= (addends > 0.).any(axis=1)
-    mixed = has_negative & has_positive
-    if include_unmixed is not None:
-        # A supplied center residual can be the only surviving term,
-        # even when the original stored high terms were all zero.
-        mixed |= include_unmixed & (has_negative | has_positive)
-    # Same-sign tiny products can individually round to zero even when
-    # their sum is representable. Only consider this at the subnormal
-    # boundary of an already selected candidate, never for normal dots.
-    mixed |= ((np.abs(ordinary) < np.finfo(np.float64).tiny)
-              & (has_negative | has_positive))
-    mixed &= np.isfinite(ordinary)
-    if not mixed.any():
-        return ordinary
-    indices = np.flatnonzero(mixed)
-    left, right, active = left[mixed], right[mixed], active[mixed]
-
-    # Split bounded mantissas rather than the physical values: Dekker's
-    # splitter (2**27+1) and all partial products stay in float64 range.
-    lm, le = np.frexp(left)
-    rm, re = np.frexp(right)
-
-    def split(x):
-        temp = (2.**27 + 1.) * x
-        high = temp - (temp - x)
-        return high, x - high
-
-    lh, ll = split(lm)
-    rh, rl = split(rm)
-    high = lm * rm
-    error = ((high - lh * rh) - ll * rh) - lh * rl
-    low = ll * rl - error
-    powers = le.astype(np.int64) + re.astype(np.int64)
-    largest = np.where(active, powers, -4096).max(axis=1)
-    smallest = np.where(active, powers, 4096).min(axis=1)
-    if addends is not None:
-        am, ae = np.frexp(addends[mixed])
-        add_active = am != 0.
-        largest = np.maximum(largest, np.where(add_active, ae, -4096).max(axis=1))
-        smallest = np.minimum(smallest, np.where(add_active, ae, 4096).min(axis=1))
-    # A common binary unit preserves both words exactly for bounded
-    # exponent spans. For wider spans, materializing each word in physical
-    # units can lose subnormal products BEFORE large terms cancel. Use a
-    # dyadic integer sum for those rare rows rather than discarding tails.
-    wide = largest - smallest > 900
-    unit = largest
-    shifts = np.where(active & ~wide[:, None], powers - unit[:, None], 0)
-    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
-        high = np.ldexp(high, shifts)
-        low = np.ldexp(low, shifts)
-        if addends is not None:
-            extra = np.ldexp(am, np.where(add_active & ~wide[:, None],
-                                         ae - unit[:, None], 0))
-    finite = np.isfinite(high).all(axis=1) & np.isfinite(low).all(axis=1)
-    if addends is not None:
-        finite &= np.isfinite(extra).all(axis=1)
-    selected_addends = None if addends is None else addends[mixed]
-    tiny = np.finfo(np.float64).tiny
-    for i in np.flatnonzero(finite):
-        try:
-            if wide[i]:
-                value = _exact_dyadic_dot(
-                    left[i], right[i],
-                    None if selected_addends is None else selected_addends[i])
-            else:
-                words = (*high[i], *low[i])
-                if addends is not None:
-                    words += tuple(extra[i])
-                scaled = math.fsum(words)
-                value = math.ldexp(scaled, int(unit[i]))
-                # Scaling a rounded 53-bit sum into the subnormal range
-                # can round a second time (including just at min-normal).
-                # Recover the final physical result with ONE rounding.
-                if scaled != 0. and abs(value) <= tiny:
-                    value = _exact_dyadic_dot(
-                        left[i], right[i],
-                        None if selected_addends is None else selected_addends[i])
-        except (OverflowError, ValueError):
-            # Do not turn an uncertain or truly unrepresentable result
-            # into a fabricated finite value.
-            continue
-        if math.isfinite(value):
-            ordinary[indices[i]] = value
-    return ordinary
-
-
-def _relative_frame(source_rotation, rotation, *, with_tail=False):
-    """Source-local to target-local row-vector coefficients, R_s^T R_t.
-
-    Both inputs represent orthonormal frames under the geometry contract.
-    Exact shared (or opposite) stored axes have dot product +1 (or -1)
-    and are perpendicular to all other axes of either frame. Exploit that
-    identity, including signed axis permutations, without using a tolerance,
-    fitting/projecting rotations, or treating merely close axes as equal.
-    In particular, a generated FP32 rotation promoted to float64 must not
-    introduce spurious normal offsets when evaluated in its own frame.
+    Exactly shared or opposite stored axes of the represented orthonormal
+    frames have unit signed overlap and zero cross-axis overlap. This
+    preserves self-distance and signed axis permutations even for FP32
+    generated frames promoted to FP64. Merely close axes are not matched.
     """
     relative = np.einsum("wi,bwj->bij", source_rotation, rotation)
     source_axes = source_rotation.T[None, :, None, :]
@@ -534,414 +387,83 @@ def _relative_frame(source_rotation, rotation, *, with_tail=False):
     opposite = (source_axes == -target_axes).all(axis=-1)
     matches = same | opposite
     shared = matches.any(axis=1, keepdims=True) | matches.any(axis=2, keepdims=True)
-    exact = same.astype(np.float64) - opposite.astype(np.float64)
-    # The shared-axis identity takes precedence over stored-product
-    # arithmetic: even an FP32 frame promoted to float64 is exactly
-    # aligned with its own stored axes under the geometry contract.
-    # For other axes, do not discard a real tiny coupling just because
-    # the ordinary three-product sum cancels. Only repair the small
-    # finite signed competing dots, without a geometric tolerance.
-    scale = np.abs(source_rotation).max(axis=0)[None, :, None]
-    candidate = (~shared & np.isfinite(relative) & (scale > 0.)
-                 & (np.abs(relative) <= scale * (16. * np.finfo(np.float64).eps)))
-    rows, source_axis, target_axis = np.nonzero(candidate)
-    if len(rows):
-        relative[rows, source_axis, target_axis] = _restore_dot_tails(
-            relative[rows, source_axis, target_axis],
-            source_rotation.T[source_axis], rotation[rows, :, target_axis])
-    relative = np.where(shared, exact, relative)
-    if not with_tail:
-        return relative
-
-    # The rounded relative coefficient is itself a dot product. Its low
-    # word is needed when a local point cancels a translated center or a
-    # target face. Shared/opposite axes remain exact contract identities;
-    # never reintroduce the stored-frame orthogonality error on those axes.
-    tail = np.zeros_like(relative)
-    rows, source_axis, target_axis = np.nonzero(~shared & np.isfinite(relative))
-    if len(rows):
-        high = relative[rows, source_axis, target_axis]
-        tail[rows, source_axis, target_axis] = _restore_dot_tails(
-            tail[rows, source_axis, target_axis],
-            source_rotation.T[source_axis], rotation[rows, :, target_axis],
-            addends=-high[:, None], include_unmixed=high == 0.)
-    return relative, tail
+    return np.where(shared, same.astype(np.float64) - opposite, relative)
 
 
-def _center_projection(delta, rotation, *, centers=None):
-    """Project center differences, retaining near-cancelling product tails.
-
-    The ordinary einsum remains the answer outside the cancellation band.
-    A thin tilted board can have a real normal separation even if the
-    three rounded products sum to zero. If original centers are available
-    (the production transform), recover each center subtraction's low
-    word as well. Evaluate the high and low differences in one compensated
-    dot rather than rounding their projections separately.
-
-    Work is bounded by the current target block, with subtraction tails
-    constructed only for candidate axes. Using the difference expansion
-    rather than six absolute-center products preserves small differences
-    under common translations. No geometry tolerance or rotation fitting
-    is introduced. This does not retain a two-word projected center for
-    later point/face arithmetic or guarantee every subnormal/range case.
-    """
-    ordinary = np.einsum("bi,bij->bj", delta, rotation)
-    # A rotation coefficient has magnitude at most one (up to the
-    # existing rotation-input precision). This conservative band selects
-    # potential cancellation, not a zero-distance or equality threshold.
-    scale = np.abs(delta).max(axis=1, keepdims=True)
-    candidate = (np.isfinite(ordinary) & (scale > 0.)
-                 & (np.abs(ordinary) <= scale * (16. * np.finfo(np.float64).eps)))
-    rows, axes = np.nonzero(candidate)
-    if not len(rows):
-        return ordinary
-    high = delta[rows]
-    coeff = rotation[rows, :, axes]
-    restored = ordinary[rows, axes]
-    if centers is None:
-        restored = _restore_dot_tails(restored, high, coeff)
-    else:
-        # FastTwoSum on (source + (-target)), ordered by magnitude.
-        # For a finite rounded subtraction, major and minor retain the
-        # original operands; minor - (high - major) is its signed tail.
-        source_center, target_centers = centers
-        neg_target = -target_centers[rows]
-        source_major = np.abs(source_center) >= np.abs(neg_target)
-        major = np.where(source_major, source_center, neg_target)
-        minor = np.where(source_major, neg_target, source_center)
-        low = minor - (high - major)
-        # Zero-tail rows still use the original EC-118 three-product
-        # repair. Include every nonzero subtraction tail in the same
-        # fsum as the original products, including tails that are the
-        # sole surviving term of an otherwise exact cancellation.
-        extended = (low != 0.).any(axis=1)
-        if (~extended).any():
-            restored[~extended] = _restore_dot_tails(
-                restored[~extended], high[~extended], coeff[~extended])
-        if extended.any():
-            values = np.concatenate((high[extended], low[extended]), axis=1)
-            coefficients = np.concatenate((coeff[extended], coeff[extended]), axis=1)
-            restored[extended] = _restore_dot_tails(
-                restored[extended], values, coefficients)
-    ordinary[rows, axes] = restored
-    return ordinary
+def _center_projection(delta, rotation):
+    """Project actual center differences onto the target column axes."""
+    return np.einsum("bi,bij->bj", delta, rotation)
 
 
-def _center_projection_tail(source, target, delta, rotation, projected):
-    """One residual word of the stored center difference and its projection.
-
-    Keep the existing projected high word (including EC-121 recovery).
-    Compute the residual of that high word, not a separately rounded
-    projection of the subtraction tail. A single signed unit coefficient
-    needs only the subtraction tail; other axes use the same compensated
-    product reduction as the center projection. Work is per target block,
-    independent of the number of sampled points.
-    """
-    neg_target = -target
-    source_major = np.abs(source) >= np.abs(neg_target)
-    major = np.where(source_major, source, neg_target)
-    minor = np.where(source_major, neg_target, source)
-    low = minor - (delta - major)
-    coeff = rotation.transpose(0, 2, 1)
-    nonzero = coeff != 0.
-    unit = ((nonzero.sum(axis=-1) == 1)
-            & (np.abs(coeff).max(axis=-1) == 1.))
-    tail = np.zeros_like(projected)
-    rows, axes = np.nonzero(unit)
-    if len(rows):
-        component = np.argmax(np.abs(coeff[rows, axes]), axis=1)
-        tail[rows, axes] = low[rows, component] * coeff[rows, axes, component]
-    # A zero center difference is exactly zero for every target axis.
-    # For other non-unit axes include both difference words and subtract
-    # the actual stored high projection in one compensated reduction.
-    rows, axes = np.nonzero(~unit & ((delta != 0.) | (low != 0.)).any(axis=1)[:, None])
-    if len(rows):
-        r = coeff[rows, axes]
-        tail[rows, axes] = _restore_dot_tails(
-            tail[rows, axes],
-            np.concatenate((delta[rows], low[rows]), axis=1),
-            np.concatenate((r, r), axis=1),
-            addends=-projected[rows, axes, None],
-            include_unmixed=projected[rows, axes] == 0.)
-    return tail
-
-
-def _local_transform(source_center, source_rotation, center, rotation, *,
-                     with_tails=False):
-    """Source-to-target transform shared by surface and material evaluation.
-
-    Scoring requests residual words for both the center and relative frame;
-    ordinary coordinate-only callers retain the two-array rounded interface.
-    """
-    delta = source_center - center
-    center_local = _center_projection(delta, rotation,
-                                      centers=(source_center, center))
-    if with_tails:
-        _finite(center_local, "local center displacement")
-        relative, relative_tail = _relative_frame(
-            source_rotation, rotation, with_tail=True)
-        center_tail = _center_projection_tail(
-            source_center, center, delta, rotation, center_local)
-        return center_local, relative, center_tail, relative_tail
-    return center_local, _relative_frame(source_rotation, rotation)
+def _local_transform(source_center, source_rotation, center, rotation):
+    """Prepare the ordinary FP64 source-to-target transform once per block."""
+    center_local = _finite(_center_projection(source_center - center, rotation),
+                           "local center displacement")
+    relative = _finite(_relative_frame(source_rotation, rotation), "relative rotation")
+    return center_local, relative
 
 
 def _apply_local_transform(local, center_local, relative):
-    return _finite(np.einsum("pi,bij->pbj", local, relative) + center_local[None],
-                   "local coordinates")
+    q = np.einsum("pi,bij->pbj", local, relative)
+    q += center_local[None]
+    return _finite(q, "local coordinates")
 
 
 def _local_coordinates(source_center, local, source_rotation, center, rotation):
-    """Transform original source-local samples directly to target frames.
+    """q = (c_source-c_target) @ R_t + local @ (R_s.T @ R_t).
 
-    q = (c_source-c_target)^T R_t + local^T R_s^T R_t (row vectors).
-    Do not form absolute world points or round-trip the sample through a
-    world offset: both can erase very thin local dimensions. Keep actual
-    center displacement separate and use the actual relative orientation.
-    No geometry, distances, half-extents or membership tolerances are changed.
+    Avoid forming absolute world points: source-local offsets can be much
+    smaller than a common translation. Keep center and local geometry in
+    FP64, with no tolerance, frame fitting, or compensated dot products.
     """
     return _apply_local_transform(
         local, *_local_transform(source_center, source_rotation, center, rotation))
 
 
-def _local_abs_interval(center_local, relative, source_half, center_tail=None,
-                        relative_tail=None):
-    """Conservative lower bounds on |q| and outward projection reach.
+def _local_abs_interval(center_local, relative, source_half):
+    """Conservative lower bounds on |q| for |local_i| <= source_half_i.
 
-    Applies for |p_i| <= source_half_i.
-
-    Outward-round each nonnegative product and addition, including all
-    three associations of a length-three sum, then round |center|-reach
-    downward. This bounds the rounded local transform as well as its
-    exact counterpart. An unrepresentable interval is uncertain: callers
-    must not use it to reject a target.
+    The existing broad-phase search bounds the native rounded transform.
+    An unrepresentable interval remains uncertain and cannot reject a target.
     """
     def add_up(a, b):
         return np.nextafter(a + b, np.inf)
 
     with np.errstate(over="ignore", under="ignore", invalid="ignore"):
-        magnitude = np.abs(relative)
-        if relative_tail is not None:
-            # Bound both the rounded coefficient and its compensated form.
-            magnitude = np.where(relative_tail != 0.,
-                np.nextafter(magnitude + np.abs(relative_tail), np.inf),
-                magnitude)
         products = np.nextafter(
-            magnitude * source_half[None, :, None], np.inf)
+            np.abs(relative) * source_half[None, :, None], np.inf)
         a, b, c = products[:, 0], products[:, 1], products[:, 2]
         reach = np.maximum(
             np.maximum(add_up(add_up(a, b), c), add_up(add_up(a, c), b)),
             add_up(add_up(b, c), a))
         lower = np.nextafter(np.abs(center_local) - reach, -np.inf)
-        if center_tail is not None:
-            # Enclose the high-only and high+tail narrow phases. The
-            # rounded center residual is never grounds for a rejection.
-            lower = np.where(center_tail != 0.,
-                             np.nextafter(lower - np.abs(center_tail), -np.inf),
-                             lower)
     certain = np.isfinite(reach).all(axis=1) & np.isfinite(lower).all(axis=1)
     return lower, reach, certain
 
 
-def _local_abs_lower(center_local, relative, source_half, center_tail=None,
-                     relative_tail=None):
-    lower, _, certain = _local_abs_interval(
-        center_local, relative, source_half, center_tail, relative_tail)
+def _local_abs_lower(center_local, relative, source_half):
+    lower, _, certain = _local_abs_interval(center_local, relative, source_half)
     return lower, certain
 
 
-def _restore_local_residuals(local, center_local, relative, half, q, residual,
-                             center_tail=None, relative_tail=None):
-    """Repair signed cancellation in the actual point/box narrow phase.
+def _local_box_residual(local, center_local, relative, half):
+    """Signed FP64 box-face residuals in a bounded point/target block.
 
-    The source-local projection may lose product or sum tails *before*
-    the final translation. For example, a rounded p*r equal to -center
-    gives a false zero normal distance. Likewise a rounded projection
-    can land exactly on a planar or material face. In the small residual
-    band, evaluate the stored products, center shift and (for a face)
-    signed half-size as one compensated sum. This is not a contact
-    tolerance and does not change any frame or source sample.
-
-    Work stays within the existing point/target block; use per-axis
-    screening and compact, bounded groups of candidates. An exact
-    shared/axis-aligned projection (at most one nonzero unit product)
-    needs no extra compensation unless the center has a residual word:
-    EC-117 already preserves its addition tail at a face. EC-122 includes
-    that center word even for unit/zero point projections. EC-123 also
-    retains each non-shared relative coefficient's residual; a translated
-    point's correction must include *both* transforms or compensation
-    itself can turn exact contact into a spurious gap.
+    For a rectangle, only x/y have faces and z stays signed. For a solid
+    box, all three axes use |q| - half. Zero residual is inclusive.
+    Reuse the private coordinate workspace instead of allocating a second
+    full three-channel pair tensor.
     """
-    if not len(local) or not len(center_local):
-        return
-    eps = 16. * np.finfo(np.float64).eps
-    local_abs = np.abs(local)
-    point_scale = local_abs.max(axis=1)
-    # Exclude identically zero source components, e.g. midplane z.
-    used = (local != 0.).any(axis=0)
-    for axis in range(3):
-        coeff = relative[:, :, axis]
-        effective = coeff[:, used]
-        nontrivial = ((np.count_nonzero(effective, axis=1) > 1)
-                      | ((effective != 0.) & (np.abs(effective) != 1.)).any(axis=1))
-        if center_tail is not None:
-            nontrivial |= center_tail[:, axis] != 0.
-        coeff_tail = None if relative_tail is None else relative_tail[:, :, axis]
-        if coeff_tail is not None:
-            tail_targets = (coeff_tail[:, used] != 0.).any(axis=1)
-            if tail_targets.any():
-                nontrivial |= tail_targets
-            else:
-                coeff_tail = None
-        targets = np.flatnonzero(nontrivial)
-        if not len(targets):
-            continue
-        face_axis = axis < half.shape[1]
-        dest = residual[..., axis] if face_axis else q[..., axis]
-        offset = center_local[targets, axis]
-        coeff_scale = np.abs(coeff[targets]).max(axis=1)
-        # A cheap separable upper bound, then a tighter test using the
-        # actual three products only for compact candidates. Neither
-        # bound depends on other points in the current chunk.
-        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
-            scale = point_scale[:, None] * coeff_scale[None, :]
-            np.maximum(scale, np.abs(offset)[None, :], out=scale)
-            if face_axis:
-                np.maximum(scale, half[targets, axis][None, :], out=scale)
-            scale *= eps
-            if center_tail is not None:
-                # A center dot outside the original near-zero band can
-                # still have a residual larger than eps * its high word.
-                # Screen by that actual word as well, never by a contact
-                # tolerance. Any sign-changing correction must be read.
-                scale += np.abs(center_tail[targets, axis])[None, :]
-            if coeff_tail is not None:
-                # A coefficient's high word can be zero or very small.
-                # Include a separable upper bound on the residual products
-                # before compacting candidates, not just eps * |high|.
-                tail_scale = np.abs(coeff_tail[targets]).max(axis=1)
-                scale += point_scale[:, None] * (3. * tail_scale[None, :])
-        rows, cols = np.nonzero(np.abs(dest[:, targets]) <= scale)
-        del scale
-        for first in range(0, len(rows), 4096):
-            sl = slice(first, first + 4096)
-            point, target = rows[sl], targets[cols[sl]]
-            left, right = local[point], coeff[target]
-            shift = center_local[target, axis]
-            ordinary = dest[point, target]
-            tail = (center_tail[target, axis] if center_tail is not None
-                    else np.zeros_like(shift))
-            active = (left != 0.) & (right != 0.)
-            complex_dot = (active.sum(axis=1) > 1) | (
-                active & (np.abs(right) != 1.)).any(axis=1)
-            complex_dot |= tail != 0.
-            low_right = None if coeff_tail is None else coeff_tail[target]
-            relative_active = (np.zeros(len(point), dtype=bool) if low_right is None
-                               else ((left != 0.) & (low_right != 0.)).any(axis=1))
-            complex_dot |= relative_active
-            with np.errstate(over="ignore", under="ignore", invalid="ignore"):
-                magnitude = np.maximum((np.abs(left) * np.abs(right)).max(axis=1),
-                                       np.maximum(np.abs(shift), np.abs(tail)))
-                if face_axis:
-                    magnitude = np.maximum(magnitude, half[target, axis])
-                band = magnitude * eps + np.abs(tail)
-                if low_right is not None:
-                    band += (np.abs(left) * np.abs(low_right)).sum(axis=1)
-                keep = (complex_dot & np.isfinite(magnitude)
-                        & (np.abs(ordinary) <= band))
-            if not keep.any():
-                continue
-            point, target = point[keep], target[keep]
-            left, right, shift, tail = left[keep], right[keep], shift[keep], tail[keep]
-            ordinary = ordinary[keep]
-            relative_active = relative_active[keep]
-            if relative_active.any():
-                # Recover the products of the actual point with each
-                # relative high/low word in the SAME compensated sum as
-                # the center and face. Rounding a separate dot correction
-                # would lose the very cancellation we are restoring.
-                left = np.concatenate((left, left), axis=1)
-                right = np.concatenate((right, low_right[keep]), axis=1)
-            include_unmixed = (tail != 0.) | relative_active
-            if not face_axis:
-                dest[point, target] = _restore_dot_tails(
-                    ordinary, left, right, addends=np.column_stack((shift, tail)),
-                    include_unmixed=include_unmixed)
-                continue
-
-            # |q| - half = max(q - half, -q - half). Normally the
-            # original coordinate chooses the correct side. If the
-            # corrected signed coordinate crossed zero, recompute the
-            # other face directly, never by subtracting two rounded
-            # residuals (which could erase its small positive gap).
-            face = half[target, axis]
-            side = np.where(q[point, target, axis] < 0., -1., 1.)
-            signed_right = right * side[:, None]
-            signed_shift = shift * side
-            signed_tail = tail * side
-            restored = _restore_dot_tails(
-                ordinary.copy(), left, signed_right,
-                addends=np.column_stack((signed_shift, signed_tail, -face)),
-                include_unmixed=include_unmixed)
-            crossed = restored < -face
-            if crossed.any():
-                other = _restore_dot_tails(
-                    ordinary[crossed].copy(), left[crossed], -signed_right[crossed],
-                    addends=np.column_stack((-signed_shift[crossed],
-                                             -signed_tail[crossed], -face[crossed])),
-                    include_unmixed=include_unmixed[crossed])
-                restored[crossed] = np.maximum(restored[crossed], other)
-            dest[point, target] = restored
-
-
-def _local_box_residual(local, center_local, relative, half, center_tail=None,
-                        relative_tail=None):
-    """Local signed box residuals, preserving the final addition's boundary tail.
-
-    A target face is inclusive, but a rounded coordinate equal to a face
-    does not establish contact. For example, 1 + 2**-58 rounds to 1:
-    the actual residual to the positive unit face is still 2**-58.
-
-    Keep the two original float64 transform terms until the boundary
-    comparison. Only coordinates rounded exactly onto a box face need
-    the addition's low word to distinguish inside, contact and outside.
-    FastTwoSum with magnitude-ordered operands recovers that word without
-    forming an absolute world point or changing the transform coefficients.
-    EC-120 additionally repairs near cancellation in the combined
-    projection/translation/face expression, including the normal axis.
-    Outside these small candidate bands the ordinary arithmetic remains.
-    """
-    projection = np.einsum("pi,bij->pbj", local, relative)
-    q = _finite(projection + center_local[None], "local coordinates")
-    # For a midplane, only the two planar axes have box faces. Leave the
-    # signed normal coordinate untouched. Material membership uses all three.
+    q = _apply_local_transform(local, center_local, relative)
     box = q[..., :half.shape[-1]]
-    residual = np.abs(box) - half[None, :, :]
-    boundary = residual == 0.
-    if boundary.any():
-        point, target, axis = np.nonzero(boundary)
-        high = box[point, target, axis]
-        left = projection[point, target, axis]
-        right = center_local[target, axis]
-        left_major = np.abs(left) >= np.abs(right)
-        major = np.where(left_major, left, right)
-        minor = np.where(left_major, right, left)
-        low = minor - (high - major)
-        # At a negative face abs(q) reverses the signed low word.
-        # At a zero face a finite sum rounded to zero is exact in IEEE
-        # float64 with gradual underflow; the recovered low word is zero.
-        residual[point, target, axis] = np.where(high < 0., -low, low)
-    _restore_local_residuals(local, center_local, relative, half, q, residual,
-                             center_tail, relative_tail)
-    box[...] = residual
+    np.abs(box, out=box)
+    np.subtract(box, half[None], out=box)
     return q
 
 
-def _surface_distances(local, center_local, relative, half, center_tail=None,
-                       relative_tail=None):
-    """Finite-rectangle narrow phase, including rounded face contacts."""
-    q = _local_box_residual(local, center_local, relative, half, center_tail,
-                            relative_tail)
+def _surface_distances(local, center_local, relative, half):
+    """Distance to the finite target midplane rectangle, not its plane."""
+    q = _local_box_residual(local, center_local, relative, half)
     np.maximum(q[..., :2], 0., out=q[..., :2])
     return _finite(_norm3(q), "finite rectangle distance")
 
@@ -1000,14 +522,13 @@ def _surface_residual_lower(planar, normal):
         return np.nextafter(bound, 0.)
 
 
-def _surface_source_lower(center_local, relative, half, source_half,
-                          center_tail=None, relative_tail=None):
+def _surface_source_lower(center_local, relative, half, source_half):
     """Original seed bound and stronger certified whole-source rejection bound.
 
     The old maximum-axis bound still selects the first real seed, including
     across target blocks. Strengthening only rejection keeps that seed and
     the order of surviving blocks unchanged. Reuse the symmetric source
-    interval (including high/low transform words); no point samples need
+    interval; no point samples need
     to be generated to screen a target.
 
     A stronger bound may skip a rectangle the old search would have read.
@@ -1017,7 +538,7 @@ def _surface_source_lower(center_local, relative, half, source_half,
     bound, not a new rejection or a newly forced narrow phase.
     """
     local_lower, reach, certain = _local_abs_interval(
-        center_local, relative, source_half, center_tail, relative_tail)
+        center_local, relative, source_half)
     with np.errstate(over="ignore", invalid="ignore", under="ignore"):
         residual = np.maximum(np.maximum(local_lower[:, :2], 0.) - half, 0.)
         normal = np.maximum(local_lower[:, 2], 0.)
@@ -1033,10 +554,6 @@ def _surface_source_lower(center_local, relative, half, source_half,
 
         upper = np.nextafter(np.abs(center_local[improved]) + reach[improved],
                              np.inf)
-        if center_tail is not None:
-            tail = np.abs(center_tail[improved])
-            upper = np.where(tail != 0., np.nextafter(upper + tail, np.inf),
-                             upper)
         # Bound even the unclamped local coordinate norm, as in the
         # point-tile screen. A finite residual alone is insufficient to
         # certify the preceding projection/translation arithmetic.
@@ -1048,14 +565,12 @@ def _surface_source_lower(center_local, relative, half, source_half,
     return seed_lower, lower
 
 
-def _surface_tile_lower(local, center_local, relative, half, center_tail=None,
-                        relative_tail=None):
+def _surface_tile_lower(local, center_local, relative, half):
     """Conservative bounds for a source-local *midplane* point tile.
 
     The caller supplies z=0. Bound the two actual products and their
     sum outward, then add the unchanged center displacement outward.
-    This encloses both the rounded narrow phase and the final addition's
-    exact boundary residual, including a fused product and sum. Do not
+    This encloses the rounded narrow phase, including a fused product and sum. Do not
     construct world coordinates or change the rotation.
     Return nonnegative rejection bounds for certified rows and -inf for
     uncertain rows, which must remain exact candidates. Return None when
@@ -1067,28 +582,10 @@ def _surface_tile_lower(local, center_local, relative, half, center_tail=None,
         b = hi[None, :, None] * relative[:, :2, :]
         low = np.nextafter(np.minimum(a, b), -np.inf)
         high = np.nextafter(np.maximum(a, b), np.inf)
-        if relative_tail is not None:
-            # Enclose the high-only and high+low point products. Bound
-            # each correction independently so its sign cannot make a
-            # pruning bound exclude a genuinely nearer rectangle.
-            tail = relative_tail[:, :2, :]
-            ta = lo[None, :, None] * tail
-            tb = hi[None, :, None] * tail
-            low = np.where(tail != 0., np.nextafter(
-                low + np.minimum(np.nextafter(np.minimum(ta, tb), -np.inf), 0.),
-                -np.inf), low)
-            high = np.where(tail != 0., np.nextafter(
-                high + np.maximum(np.nextafter(np.maximum(ta, tb), np.inf), 0.),
-                np.inf), high)
         lower = np.nextafter(low[:, 0] + low[:, 1], -np.inf)
         upper = np.nextafter(high[:, 0] + high[:, 1], np.inf)
         lower = np.nextafter(lower + center_local, -np.inf)
         upper = np.nextafter(upper + center_local, np.inf)
-        if center_tail is not None:
-            lower = np.where(center_tail < 0.,
-                             np.nextafter(lower + center_tail, -np.inf), lower)
-            upper = np.where(center_tail > 0.,
-                             np.nextafter(upper + center_tail, np.inf), upper)
         # Certify the full coordinate and norm range per target. One
         # uncertain rectangle must not disable independent certificates
         # for every other rectangle in this tile.
@@ -1121,15 +618,14 @@ def _surface_tile_lower(local, center_local, relative, half, center_tail=None,
 
 
 def _surface_select_targets(bank, index):
-    """Keep target order and aligned high/low coefficients."""
-    return tuple(None if a is None else a[index] for a in bank)
+    """Keep target order and aligned transform coefficients."""
+    return tuple(a[index] for a in bank)
 
 
 def _surface_dense_minimum(points, bank, cancelled):
     """Reduce every reached exact point/rectangle pair in bounded slabs.
 
-    The original narrow phase (including both stored compensation words)
-    determines each distance. Splitting is solely a workspace policy:
+    The native FP64 narrow phase determines each distance. Splitting is solely a workspace policy:
     all pairs in the reached bank are evaluated, even after a zero
     distance, since an uncertain later rectangle may still fail. Return
     an independent point-wise minimum; callers do not publish a partial
@@ -1173,7 +669,7 @@ def _surface_point_tiles(local, cancelled, bank=None, nearest=None):
     leaf budget. A parent may reject a rectangle only when the existing
     certified interval proves that it cannot improve *any* current point
     minimum in that parent. Descendants share the surviving bank, including
-    both compensation words, until a further strict rejection occurs.
+    the original transform arrays until a further strict rejection occurs.
     With no nearest array, perform only the original point partition.
     """
     pending = [(np.arange(len(local), dtype=np.intp), bank)]
@@ -1304,7 +800,7 @@ def _surface_certified_minimum(points, current, bank, lower, cancelled):
     maximum. Uncertified rows never enter this routine. A band's exact
     kernel can only decrease current, so classify the original upper
     bounds once before writing any results. Keep point and target order,
-    including both compensation words, and release each compact bank
+    and release each compact bank
     and distance workspace before processing the next band.
     """
     pivots = _surface_upper_plan(current, lower, cancelled)
@@ -1331,8 +827,7 @@ def _surface_certified_minimum(points, current, bank, lower, cancelled):
     return current
 
 
-def _surface_block_minimum(local, nearest, center_local, relative, half, cancelled,
-                           center_tail=None, relative_tail=None):
+def _surface_block_minimum(local, nearest, center_local, relative, half, cancelled):
     """Update exact minima for one already screened target block.
 
     For broad source surfaces and many small target rectangles, use
@@ -1341,7 +836,7 @@ def _surface_block_minimum(local, nearest, center_local, relative, half, cancell
     its point-wise upper bounds before evaluating every possible improver.
     Only search work changes, never sample order or distance math.
     """
-    bank = (center_local, relative, half, center_tail, relative_tail)
+    bank = (center_local, relative, half)
 
     # Single-interval screening and the spatial tree have distinct
     # costs. A moderate bank (e.g. 23 targets on the default 16x16
@@ -1469,14 +964,13 @@ class _SurfaceDistance:
         for first in range(0, target_count, plate_chunk):
             _check_cancelled(cancelled)
             block = self._transform_block(first // plate_chunk)
-            center_local, relative, half, center_tail, relative_tail = block
+            center_local, relative, half = block
             if target_count == 1:
                 # No competing rectangle: no bounding arithmetic needed.
                 seed_lower = lower = np.zeros(1, dtype=np.float64)
             else:
                 seed_lower, lower = _surface_source_lower(
-                    center_local, relative, half, source_half,
-                    center_tail, relative_tail)
+                    center_local, relative, half, source_half)
             index = first // plate_chunk
             j = int(np.argmin(seed_lower))
             if seed_lower[j] < best_lower:
@@ -1491,34 +985,30 @@ class _SurfaceDistance:
             bound_slice = self._bounds[first:first + plate_chunk]
             bound_slice[...] = lower
             if not self._streamed:
-                self.blocks.append((center_local, relative, half, bound_slice,
-                                    center_tail, relative_tail))
+                self.blocks.append((center_local, relative, half, bound_slice))
             # Nonwinning physical blocks do not survive to the next slice
             # through loop-local aliases.
-            del block, center_local, relative, half, center_tail, relative_tail
+            del block, center_local, relative, half
         if self.seed is None:
             raise GeometryEvaluationError("target midplanes must be nonempty")
 
     def _transform_block(self, index):
         first = index * self._plate_chunk
         sl = slice(first, first + self._plate_chunk)
-        center_local, relative, center_tail, relative_tail = _local_transform(
+        center_local, relative = _local_transform(
             self._source_center, self._source_rotation,
-            self._target.center[sl], self._target.rotation[sl], with_tails=True)
-        _finite(center_local, "local center displacement")
-        _finite(relative, "relative rotation")
+            self._target.center[sl], self._target.rotation[sl])
         half = self._target.extent[sl] * 0.5
-        return center_local, relative, half, center_tail, relative_tail
+        return center_local, relative, half
 
     def _get_block(self, index):
         if not self._streamed:
-            c, r, h, _, ct, rt = self.blocks[index]
-            return c, r, h, ct, rt
+            c, r, h, _ = self.blocks[index]
+            return c, r, h
         block = self._cache.get(index)
         if block is None:
             _check_cancelled(self.cancelled)
-            # Reproduce the original full slice and all compensation tails
-            # before compacting the actual surviving candidate indices.
+            # Reproduce the original full slice before compacting candidates.
             block = self._transform_block(index)
             self._cache[index] = block
             if len(self._cache) > _SURFACE_BLOCK_CACHE:
@@ -1552,20 +1042,18 @@ class _SurfaceDistance:
                 keep[j] = False
             if not keep.any():
                 continue
-            center_local, relative, half, center_tail, relative_tail = self._get_block(i)
+            center_local, relative, half = self._get_block(i)
             if not keep.all():
-                center_local, relative, half, center_tail, relative_tail = (
-                    center_local[keep], relative[keep], half[keep],
-                    center_tail[keep], relative_tail[keep])
+                center_local, relative, half = (
+                    center_local[keep], relative[keep], half[keep])
             if active.all():
                 nearest = _surface_block_minimum(
-                    local, nearest, center_local, relative, half, self.cancelled,
-                    center_tail, relative_tail)
+                    local, nearest, center_local, relative, half, self.cancelled)
             else:
                 nearest[active] = _surface_block_minimum(
                     local[active], nearest[active], center_local, relative, half,
-                    self.cancelled, center_tail, relative_tail)
-            del center_local, relative, half, center_tail, relative_tail
+                    self.cancelled)
+            del center_local, relative, half
         return nearest
 
 
@@ -1617,18 +1105,15 @@ def _material_block(source_center, source_rotation, source_half,
     rotation comparison or change to the narrow-phase test. Reuse the
     same transform coefficients after candidate compaction.
     """
-    center_local, relative, center_tail, relative_tail = _local_transform(
-        source_center, source_rotation, center, rotation, with_tails=True)
-    _finite(center_local, "local center displacement")
-    _finite(relative, "relative rotation")
+    center_local, relative = _local_transform(
+        source_center, source_rotation, center, rotation)
     lower, certain = _local_abs_lower(
-        center_local, relative, source_half, center_tail, relative_tail)
+        center_local, relative, source_half)
     separated = certain & (lower > half).any(axis=1)
     keep = ~separated
     if keep.all():
-        return center_local, relative, half, center_tail, relative_tail
-    return (center_local[keep], relative[keep], half[keep],
-            center_tail[keep], relative_tail[keep])
+        return center_local, relative, half
+    return center_local[keep], relative[keep], half[keep]
 
 
 # Material membership can revisit the same source/target slices for every
@@ -1668,14 +1153,12 @@ _MATERIAL_SUFFIX_MAX_PAIRS = 32768
 _MATERIAL_DENSE_MAX_PAIRS = 65536
 
 
-def _material_tile_candidates(points, center_local, relative, half,
-                              center_tail, relative_tail):
+def _material_tile_candidates(points, center_local, relative, half):
     """Return (possible target mask, complete coverage, all rows certified).
 
     Work in the *actual* three-dimensional target frames. Outward bounds
-    enclose both the ordinary projection and its compensated coefficients
-    and translation. All three associations of the length-three sum are
-    included; a potentially nonfinite intermediate is never screened out
+    enclose the ordinary projection and translation. All three associations of
+    the length-three sum are included; a potentially nonfinite intermediate is never screened out
     even if a different coordinate would prove separation.
 
     If every reached row has finite coordinate/intermediate bounds, a
@@ -1690,15 +1173,6 @@ def _material_tile_candidates(points, center_local, relative, half,
         b = hi[None, :, None] * relative
         low = np.nextafter(np.minimum(a, b), -np.inf)
         high = np.nextafter(np.maximum(a, b), np.inf)
-        if relative_tail is not None:
-            a = lo[None, :, None] * relative_tail
-            b = hi[None, :, None] * relative_tail
-            low = np.where(relative_tail != 0., np.nextafter(
-                low + np.minimum(np.nextafter(np.minimum(a, b), -np.inf), 0.),
-                -np.inf), low)
-            high = np.where(relative_tail != 0., np.nextafter(
-                high + np.maximum(np.nextafter(np.maximum(a, b), np.inf), 0.),
-                np.inf), high)
         certain = np.isfinite(low).all(axis=(1, 2)) & np.isfinite(high).all(axis=(1, 2))
         lower = np.full_like(center_local, np.inf)
         upper = np.full_like(center_local, -np.inf)
@@ -1715,23 +1189,12 @@ def _material_tile_candidates(points, center_local, relative, half,
             np.maximum(upper, sum_high, out=upper)
         lower = np.nextafter(lower + center_local, -np.inf)
         upper = np.nextafter(upper + center_local, np.inf)
-        if center_tail is not None:
-            # A NaN residual word compares false against both signs. Without
-            # this explicit check it could be silently omitted from the
-            # outward interval and let a false separation/coverage certificate
-            # bypass the exact narrow phase.
-            certain &= np.isfinite(center_tail).all(axis=1)
-            lower = np.where(center_tail < 0.,
-                             np.nextafter(lower + center_tail, -np.inf), lower)
-            upper = np.where(center_tail > 0.,
-                             np.nextafter(upper + center_tail, np.inf), upper)
         certain &= np.isfinite(lower).all(axis=1) & np.isfinite(upper).all(axis=1)
         # Contact is inclusive. In particular, never prune a box whose
         # boundary merely coincides with an outward interval endpoint.
         separated = ((lower > half) | (upper < -half)).any(axis=1)
-        # The same outward intervals enclose the ordinary and compensated
-        # coordinates. Strict interior proves both signed face residuals
-        # nonpositive. All rows must be range-certified: the old dense
+        # The outward intervals enclose the rounded coordinates. Strict interior
+        # proves all signed face residuals nonpositive. All rows must be range-certified: the old dense
         # query would read even a disjoint, uncertain row in this block.
         all_certain = bool(certain.all())
         covered = bool(all_certain and
@@ -1745,7 +1208,7 @@ def _material_dense_hits(points, candidates, cancelled):
     Unlike the certified suffix, an ordinary dense bank may contain a
     range-uncertain target. Every point must reach every target, even
     after its membership is true. Keep both axes in original order,
-    preserve all five aligned transform arrays, and only OR exact hit
+    preserve all three aligned transform arrays, and only OR exact hit
     masks. Never discard a later arithmetic failure behind an earlier
     hit. This bounds the pair dimensions of the narrow phase, not the
     coefficient bank, total integral samples, or process memory.
@@ -1786,7 +1249,7 @@ def _material_dense_hits(points, candidates, cancelled):
 
 def _material_block_hits(local, block, cancelled):
     """Exact hit mask in original point order for one reached target slice."""
-    center, relative, half, center_tail, relative_tail = block
+    half = block[2]
 
     def dense(points, candidates=block):
         return _material_dense_hits(points, candidates, cancelled)
@@ -1804,17 +1267,9 @@ def _material_block_hits(local, block, cancelled):
                   >= len(half) // 2)
     if not finite_span:
         return dense(local)
-    # Zero tails need not enter interval arithmetic. Still pass the
-    # original stored arrays to the exact narrow phase. The two flags
-    # are valid for all descendants (which only take subsets).
-    has_center_tail = bool(np.any(center_tail))
-    has_relative_tail = bool(np.any(relative_tail))
 
     def screen(points, candidates):
-        c, r, h, ct, rt = candidates
-        keep, covered, all_certain = _material_tile_candidates(
-            points, c, r, h, ct if has_center_tail else None,
-            rt if has_relative_tail else None)
+        keep, covered, all_certain = _material_tile_candidates(points, *candidates)
         _check_cancelled(cancelled)
         if covered:
             # Do not compact an unused bank for an already solved subtree.
@@ -1823,7 +1278,7 @@ def _material_block_hits(local, block, cancelled):
             return None, False, all_certain
         if keep.all():
             return candidates, False, all_certain
-        # The original high/low words and target order are preserved.
+        # The original transform arrays and target order are preserved.
         # Any uncertain row is necessarily in the retained bank.
         return tuple(a[keep] for a in candidates), False, all_certain
 
@@ -1894,7 +1349,7 @@ def _material_block_hits(local, block, cancelled):
         if not hit.any():
             # No compaction or extra point copy on a poor prefix.
             return suffix_hits(points, rest, all_certain)
-        # Keep the original point order and all five aligned coefficient
+        # Keep the original point order and all three aligned coefficient
         # arrays. The prefix pairs are never evaluated a second time.
         missing = ~hit
         unresolved = points[missing]
@@ -1914,7 +1369,7 @@ def _material_block_hits(local, block, cancelled):
                     hit[missing] = True
                 return hit
         # Any remaining or uncertain row from the new screen goes through
-        # the original narrow phase, with the five aligned stored arrays.
+        # the original narrow phase, with the three aligned stored arrays.
         # Only certified suffixes can advance in bounded exact slices;
         # never repeat prefix pairs or run another interval screen.
         hit[missing] = suffix_hits(unresolved, rest, all_certain)
@@ -1974,7 +1429,7 @@ class _MaterialMembership:
     """Lazy, bounded per-source cache for the ordered first-cover integral.
 
     Only reached ranges are prepared. Remember fully rejected ranges by
-    their exact (first, end) key, without retaining five empty arrays.
+    their exact (first, end) key, without retaining three empty arrays.
     Admit nonempty blocks while the byte and entry budgets permit; later
     blocks are evaluated in their original slices and released after use.
     Keep admitted blocks rather than evicting them on each sequential scan:
