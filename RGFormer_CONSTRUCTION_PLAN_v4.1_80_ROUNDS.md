@@ -1081,4 +1081,4 @@ py -3.11 -m venv .venv
 
 ---
 
-**Plan status (EC-428):** R01–R78 / EC-351–428 已完成可用环境内的计划任务；R79–R80 待施工，下一轮 R79 / EC-429 / v4.1.429（短正式训练与部署可用性）。R78 保持正式模型、配置、BF16、完整历史梯度和 checkpoint，实际完成人工五样本库上的默认容量 CPU BF16 完整更新；终端直接输出既有资源测量。没有目标 CUDA/真实代表性点云，不能宣称显存、加速或工业资源通过，不做无实测依据的热路径改写。R77 人工变长学习及真实小库入口已交付，真实小库、目标 Windows/CUDA BF16、正式容量资源和依赖统一待确认，唯一活动清单为 `DEFERRED_VALIDATION.md`。正式规范、生产模型/训练/生成/评价接口及任务边界不变。
+**Plan status (EC-429):** R01–R79 / EC-351–429 已完成可用环境内的计划任务；仅剩 R80 / EC-430 / v4.1.430（最终训练就绪版交付）。R79 完善正式评价开始与耗时、独立评价/推理操作体验；正式 train CLI 因真实 TensorBoard 缺失在 update=0 明确失败，另以生产 TrainingEngine + CheckpointWriter 完成真实人工三对象 CPU 120-update 短 run、全部 K=3 raw 固定评价、last@120/best@80 原子发布及移动后 CPU 独立评价/生成/导出、CPU JSON 评价 CLI。三次固定评价 3/3 正常非空 EOS，但 F=0、两个双板对象少板，不能当学习通过。R76–R78 的人工学习和原正式容量 CPU BF16 证据保留于 Git。目标 Windows/CUDA BF16、真实工业配对、GPU 正式容量资源、真实 TensorBoard/第三方 PLY 仍未实测，唯一活动清单 `DEFERRED_VALIDATION.md`。正式模型、规范、默认配置、权重 schema/选优规则不变。R80 如实给出最终状态，结束本计划，不自动开启新轮次。

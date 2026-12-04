@@ -1,6 +1,6 @@
 # RGFormer · 薄板几何自回归重建
 
-**当前版本：** `v4.1.428 / EC-428`　 **下一轮：** `R79 / EC-429`
+**当前版本：** `v4.1.429 / EC-429`　 **下一轮：** `R80 / EC-430`
 
 RGFormer 从用户已归一化的 XYZ 点云自主生成带厚度的矩形板件。工程包含数据读取与采样、GC/CGC/GRC、Geometry EMA、双记忆、增量 Decoder、D4/Hungarian 无序监督、正式训练、固定集合评价、checkpoint 及独立 JSON/PLY 导出。实现完成不等于模型已经从真实工业数据学会；本包没有真实工业数据库或训练权重。
 
@@ -161,13 +161,35 @@ train:
 
 ## 4. 正式训练、评价与独立推理
 
+### 4.1 首次短正式 run（R79）
+
+先按第 1–3 节完成依赖、数据路径与真实容量窗口诊断。在工程根目录复制完整正式配置（保留 YAML 相对路径基准），准备独立短预算 run，而不是截断已启动的正式 run：
+
+```powershell
+Copy-Item "config.yaml" "config.short.local.yaml"
+```
+
+在副本中只编辑需要的字段：`data.database` 指向真实代表性快照；保留正式 model、8192 采样槽、BF16、batch/accum、EMA、checkpoint、损失和 EOS；在 `train.stages` 中保留第一阶段的全部原设置，将其 `updates` 改为例如 20，并删除第二阶段；将 `train.log_every_updates` 改为 1、`train.eval_every_updates` 改为 10。短 run 使用新预算的正常 warmup/cosine 调度，不是原 3000-update 调度的前 20 步。根据可用时间，在启动前为此独立 run 明确固定 `evaluation.sample_count`（例如 3 或 8）；实际 K=min(设定值,S)，完整固定集合在本 run 内不变，不跳过失败样本。生产原配置不修改。短预算或较小 K 只用于首次联调，不能作为学习、正式资源或泛化结论。
+
+```powershell
+& $py train.py --config "config.short.local.yaml" --output "runs/short_formal_001"
+& $py evaluate.py --config "config.short.local.yaml" --checkpoint "runs/short_formal_001/last.pt" --output "runs/short_eval_last_001"
+& $py infer.py --checkpoint "runs/short_formal_001/last.pt" --input "scan.txt" --timeout-seconds 120 --output "runs/short_infer_last_001"
+```
+
+将 `scan.txt` 替换为实际符合 DATA_SPEC 的归一化 XYZ 文件；若 `best.pt` 确实存在，可将上述 checkpoint 换成 best 并使用不同输出目录，不指定 `--weights`。如要观察 last 的 EMA，显式加 `--weights ema`（EMA 必须已启用）；last 默认 raw，即使训练正式评价使用 EMA。权重可以移动、改名，不依赖原训练输出目录；固定评价仍需显式提供数据库，推理只需要模型文件与输入。先核对生成终止和几何 C/Q/F、距离、板数与实际可视化，不把有 best 或正常 EOS 解释为几何已学会。
+
+启动 `ready` 行确认实际初始化完成、设备/AMP、数据库与固定 K；每次 `evaluation_start` 表示真正进入完整固定评价，显示 update、权重种类、K 和单对象生成保护。默认 K=128、每对象生成保护 120 秒，若 K=128 且各对象接近超时，仅生成就可能耗时约 4 小时 16 分钟；读入、几何评分、权重快照与恢复另需时间，这不是总耗时上限。独立短 run 可在启动前合理配置 K/评价频率，禁止运行中缩减固定集或用参考 N 停止生成。完成行和 `evaluations.csv`、JSONL、TensorBoard 的 `evaluation/evaluation_seconds` 记录正式评价事务实际 wall time（含权重快照、生成、评分及恢复，不含 checkpoint 发布）；`improved` 显示是否满足正式选优，实际文件只以 `saved` 发布行为准。取消/中止不会伪造完整评价。独立 checkpoint 的 `metrics.json` 顶层 `evaluation_seconds` 记录已加载权重后数据库建立固定集合、评价及关闭的实际时间；CLI 的 `wall_seconds` 还包含加载和结果发布等步骤。推理 CLI 分别显示生成时间与整体 wall time。时间记录不进入评分、排名、checkpoint schema 或模型计算。
+
+### 4.2 正式生产 run
+
 数据库配置好后启动正式新 run。若已修改 YAML 的 `train.output`，可省略 `--output`；否则用以下方式显式覆盖：
 
 ```powershell
 & $py train.py --config "config.yaml" --output "runs/production_001"
 ```
 
-实际训练采用 YAML 配置的 device、AMP 和 EMA；不会因 CUDA 不可用自动改为 CPU。正式 `config.yaml` 保持设计默认容量。终端显示实际更新、loss、loss_plate、loss_eos、grad_norm、LR、最近评价和已提交权重路径。`events.jsonl`、`updates.csv`、`evaluations.csv`、`tensorboard/` 记录实际更新/评价步，last/best 只按原正式评价和发布规则保存。查看曲线：
+实际训练采用 YAML 配置的 device、AMP 和 EMA；不会因 CUDA 不可用自动改为 CPU。正式 `config.yaml` 保持设计默认容量。终端显示初始化完成、实际更新、loss、loss_plate、loss_eos、grad_norm、LR、完整固定评价开始/耗时/选优结果和已提交权重路径。`events.jsonl`、`updates.csv`、`evaluations.csv`、`tensorboard/` 记录实际更新/评价步，last/best 只按原正式评价和发布规则保存。查看曲线：
 
 ```powershell
 & $py -m tensorboard.main --logdir "runs/production_001/tensorboard"

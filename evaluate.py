@@ -1,6 +1,7 @@
 """RGFormer independent evaluation CLI (DESIGN §10.1). JSON and checkpoint scoring use the shared geometry evaluator."""
 
 import argparse
+from time import perf_counter
 
 from rgformer.cli import (OUTPUT_HELP, PATH_HELP, add_generation_options,
                           add_path, make_parser, print_result, probability,
@@ -40,10 +41,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    started = perf_counter()
     try:
         if args.checkpoint is not None:
             from rgformer.training import run_checkpoint_evaluation
 
+            print_result(f"RGFormer: checkpoint evaluation on CUDA:0; "
+                         f"saved fixed-set rules; checkpoint={args.checkpoint}", flush=True)
             run_checkpoint_evaluation(
                 config=args.config, checkpoint=args.checkpoint, output=args.output,
                 weights=args.weights, eos_threshold=args.eos_threshold,
@@ -51,6 +55,8 @@ def main(argv: list[str] | None = None) -> int:
         else:
             from rgformer.metrics import run_json_evaluation
 
+            print_result(f"RGFormer: geometry JSON evaluation on CPU; "
+                         f"prediction={args.prediction}", flush=True)
             run_json_evaluation(
                 config=args.config, prediction=args.prediction,
                 reference=args.reference, output=args.output,
@@ -58,7 +64,8 @@ def main(argv: list[str] | None = None) -> int:
             )
     except (Exception, KeyboardInterrupt) as exc:
         return report_failure("evaluation", exc)
-    print_result(f"RGFormer: evaluation report: {args.output / 'metrics.json'}")
+    print_result(f"RGFormer: evaluation report: {args.output / 'metrics.json'}; "
+                 f"wall_seconds={perf_counter() - started:.3f}")
     return 0
 
 

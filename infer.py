@@ -1,6 +1,7 @@
 """RGFormer independent inference CLI (DESIGN §10.1)."""
 
 import argparse
+from time import perf_counter
 
 from rgformer.cli import (OUTPUT_HELP, PATH_HELP, add_generation_options, add_path,
                           make_parser, positive_seconds, print_result, probability,
@@ -19,8 +20,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    started = perf_counter()
     try:
         from rgformer.model import run_inference
+        print_result(f"RGFormer: inference on CUDA:0; checkpoint={args.checkpoint}; "
+                     f"input={args.input}", flush=True)
         result = run_inference(
             checkpoint=args.checkpoint,
             input_path=args.input,
@@ -35,9 +39,13 @@ def main(argv: list[str] | None = None) -> int:
         detail = f": {result.error_message}" if result.error_message else ""
         print_result(f"RGFormer: generation {result.termination}{detail}; "
                      f"{result.plate_count} accepted plates exported for diagnosis; "
+                     f"generation_seconds={result.elapsed_seconds:.3f}; "
+                     f"wall_seconds={perf_counter() - started:.3f}; "
                      f"see {args.output / 'run.json'}", error=True)
         return 130 if result.termination == "cancelled" else 1
     print_result(f"RGFormer: EOS, {result.plate_count} plates; "
+                 f"generation_seconds={result.elapsed_seconds:.3f}; "
+                 f"wall_seconds={perf_counter() - started:.3f}; "
                  f"see {args.output / 'run.json'}")
     return 0
 

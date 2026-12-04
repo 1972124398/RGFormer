@@ -12,6 +12,7 @@ from dataclasses import asdict, dataclass
 import logging
 import sys
 from pathlib import Path
+from time import perf_counter
 from traceback import clear_frames
 import uuid
 
@@ -531,6 +532,7 @@ def run_checkpoint_evaluation(
         if rules["volume_iou"]:
             provenance["eval_integral_seed"] = derive_seed(rules["seed"], "eval_integral")
         source = report = None
+        started = perf_counter()
         try:
             with SnapshotIndex(database) as index:
                 source = fixed_evaluation_source(index, rules["sample_count"], rules["seed"],
@@ -556,6 +558,7 @@ def run_checkpoint_evaluation(
             try:
                 write_json_result(output / "metrics.json", dict(
                     provenance, status="cancelled" if isinstance(error, EvaluationCancelled) else "aborted",
+                    evaluation_seconds=perf_counter() - started,
                     metrics=None, samples=list(error.samples), error_type=type(error).__name__,
                     error_message=str(error), error_notes=list(getattr(error, "__notes__", ()))))
             except BaseException as write_error:
@@ -564,4 +567,5 @@ def run_checkpoint_evaluation(
                 raise
             raise error from exc
         write_json_result(output / "metrics.json", dict(
-            provenance, status="completed", metrics=report.metrics, samples=list(report.samples)))
+            provenance, status="completed", evaluation_seconds=perf_counter() - started,
+            metrics=report.metrics, samples=list(report.samples)))

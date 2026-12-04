@@ -11,6 +11,7 @@ from dataclasses import dataclass
 import logging
 import math
 from pathlib import Path
+from time import perf_counter
 
 import torch
 
@@ -415,6 +416,14 @@ class CheckpointWriter:
     def __call__(self, engine, record):
         _require(engine.run_id == self.run_id, "checkpoint writer belongs to a different run")
         _require(record.global_update > self.last_update, "duplicate or stale checkpoint update")
+        rules = engine.base_config["evaluation"]
+        weights_kind = "ema" if rules["use_ema"] and engine.ema is not None else "raw"
+        self._emit("evaluation_start", stage=record.stage,
+                   stage_index=record.stage_index, global_update=record.global_update,
+                   stage_update=record.stage_update, weights_kind=weights_kind,
+                   sample_count=engine.evaluation_source["actual_count"],
+                   sample_timeout_seconds=rules["sample_timeout_seconds"])
+        started = perf_counter()
         try:
             formal = evaluate_training_update(engine, record, cancelled=self.cancelled)
             self._check_cancelled(formal.evaluation, "evaluation cancelled before publication")
@@ -423,14 +432,15 @@ class CheckpointWriter:
                 self._emit("evaluation_aborted", stage=record.stage,
                            stage_index=record.stage_index, global_update=record.global_update,
                            stage_update=record.stage_update, evaluation_source=exc.source,
+                           evaluation_seconds=perf_counter() - started,
                            samples=list(exc.samples), error_type=type(exc).__name__,
                            error_message=str(exc), error_notes=list(getattr(exc, "__notes__", ())))
             except BaseException as event_error:
                 exc.add_note(f"evaluation failure logging also failed: {event_error!r}")
             raise
-        self._publish(engine, record, formal)
+        self._publish(engine, record, formal, evaluation_seconds=perf_counter() - started)
 
-    def _publish(self, engine, record, formal):
+    def _publish(self, engine, record, formal, *, evaluation_seconds):
         report = formal.evaluation
         inference = inference_config(engine.base_config)
         evaluation = evaluation_config(engine.base_config)
@@ -464,7 +474,7 @@ class CheckpointWriter:
                        weights_kind=report.weights_kind, eos_threshold=report.eos_threshold,
                        evaluation_source=deepcopy(report.source), evaluation_rules=deepcopy(report.rules),
                        metrics=deepcopy(report.metrics), samples=deepcopy(list(report.samples)),
-                       improved=improved)
+                       evaluation_seconds=evaluation_seconds, improved=improved)
         committed = []
         pending = "best" if improved else "last"
 

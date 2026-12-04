@@ -309,6 +309,10 @@ class TestTrainingCLI(unittest.TestCase):
         self.assertEqual([e["global_update"] for e in updates], [1, 2])
         self.assertEqual([e["stage_update"] for e in updates], [1, 1])
         evaluations = [e for e in events if e["event"] == "evaluation"]
+        starts = [e for e in events if e["event"] == "evaluation_start"]
+        self.assertEqual([e["global_update"] for e in starts], [1, 2])
+        self.assertEqual([e["sample_count"] for e in starts], [1, 1])
+        self.assertTrue(all(e["evaluation_seconds"] >= 0 for e in evaluations))
         self.assertEqual(len(evaluations), 2)
         self.assertEqual([e["checkpoint_type"] for e in events if e["event"] == "checkpoint_saved"],
                          ["last", "last"])
@@ -330,6 +334,10 @@ class TestTrainingCLI(unittest.TestCase):
                                  record["metrics"][name])
         for record, row in zip(evaluations, self.csv_rows("evaluations.csv"), strict=True):
             self.assertEqual(len(record["samples"]), 1)
+            self.assertEqual(float(row["evaluation_seconds"]), record["evaluation_seconds"])
+            self.assertEqual(self.writer.scalars["evaluation/evaluation_seconds",
+                                                 record["global_update"]],
+                             record["evaluation_seconds"])
             self.assertEqual(record["samples"][0]["termination"], "eos")
             self.assertEqual(row["mean_distance"], "")
             self.assertEqual(row["mean_volume_iou"], "")

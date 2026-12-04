@@ -736,4 +736,5 @@ class TestCheckpointFiles(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             CheckpointWriter(writer.output, "new-after-cancellation")
         self.assertEqual([ev["event"] for ev in events],
-                         ["evaluation", "checkpoint_saved", "evaluation_aborted"])
+                         ["evaluation_start", "evaluation", "checkpoint_saved",
+                          "evaluation_start", "evaluation_aborted"])

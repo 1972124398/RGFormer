@@ -30,7 +30,7 @@ EVALUATION_SCALARS = (
 )
 EVALUATION_COLUMNS = (
     "stage", "stage_index", "global_update", "stage_update", "weights_kind",
-    "eos_threshold", "improved", *EVALUATION_SCALARS,
+    "eos_threshold", "improved", "evaluation_seconds", *EVALUATION_SCALARS,
 )
 
 
@@ -76,8 +76,12 @@ class _ProgressText:
                 self.output = record["output"]
                 self.created = True
             elif self.created:
-                # The run-created message already gave the identity and budget.
-                return None
+                # Initialization has actually succeeded; the budget was
+                # printed at run creation, so show only the resolved inputs.
+                return (f"ready device={record['config']['train']['device']} "
+                        f"amp={record['config']['train']['amp']} "
+                        f"database={record['database']} samples={record['sample_count']} "
+                        f"fixed_eval={record['evaluation_source']['actual_count']}")
             path = f" output={self.output}" if self.output is not None else ""
             return f"run={record['run_id']} planned_updates={self.total}{path}"
         if event == "stage_start":
@@ -97,6 +101,10 @@ class _ProgressText:
                     f"loss_eos={_number(m['loss_eos'])} "
                     f"grad_norm={_number(record['grad_norm'])} "
                     f"lr={_number(record['base_lr'])}{latest}")
+        if event == "evaluation_start":
+            return (f"evaluation_start stage={record['stage']} {self._position(record)} "
+                    f"weights={record['weights_kind']} fixed_samples={record['sample_count']} "
+                    f"generation_guard_seconds={_number(record['sample_timeout_seconds'])}")
         if event == "evaluation":
             m = record["metrics"]
             kind = record["weights_kind"]
@@ -107,12 +115,15 @@ class _ProgressText:
                     f"nonempty={m.get('nonempty_completion_count', '?')}/{m.get('sample_count', '?')} "
                     f"failed={m.get('failure_count', '?')} "
                     f"distance={_number(m.get('mean_distance'))} "
-                    f"normalized_distance={_number(m.get('mean_normalized_distance'))}")
+                    f"normalized_distance={_number(m.get('mean_normalized_distance'))} "
+                    f"evaluation_seconds={_number(record.get('evaluation_seconds'))} "
+                    f"improved={record.get('improved', '?')}")
         if event == "checkpoint_saved":
             return (f"saved {record['checkpoint_type']} {self._position(record)} "
                     f"path={record['path']}")
         if event == "evaluation_aborted":
             return (f"evaluation_aborted {self._position(record)} "
+                    f"evaluation_seconds={_number(record.get('evaluation_seconds'))} "
                     f"{record['error_type']}: {record['error_message']}")
         if event == "checkpoint_publication_cancelled":
             return (f"checkpoint_publication_cancelled {self._position(record)} "
@@ -241,7 +252,8 @@ class RunLog:
             row = {k: record[k] for k in columns if k in record}
             metrics = record["metrics"]
             row.update((k, metrics[k]) for k in EVALUATION_SCALARS if k in metrics)
-            groups = (("evaluation", row, (k for k in EVALUATION_SCALARS if k in metrics)),)
+            groups = (("evaluation", row,
+                       (k for k in (*EVALUATION_SCALARS, "evaluation_seconds") if k in row)),)
         stream, writer = target
         writer.writerow(row)
         for namespace, values, names in groups:

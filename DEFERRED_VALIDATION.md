@@ -1,4 +1,4 @@
-# RGFormer 训练就绪清单 · EC-428
+# RGFormer 训练就绪清单 · EC-429
 
 本文件是唯一活动待验清单，按计划 R75–R80 集中确认。EC-423 以前的逐轮功能证据及待验原文保留在 Git `e206067185b07d2f65b15f2aa505e477e76bd4c4` 及历史提交；不需重做已退役的浮点最后一位、极端指数、专用 forward AD/高阶 AD、重复工程检查。旧测试不是待验目标，真实普通功能失败仍是代码问题。
 
@@ -31,6 +31,9 @@ CPU 已完成的普通功能不要求用户逐轮重做；以下复用 README �
 - [ ] 在目标 GPU、真实代表性数据库、原正式模型/AMP/checkpoint 和 batch/accum 下，按 README §3 使用 `diagnose.py train --config config.yaml --device cuda:0 --ema-device cuda:0 --updates 1 --skip-generation --output runs/diag_default_001`（先正确设置 data.database，新输出目录）运行完整 optimizer update。用终端及 `performance.json` 的 `training_update_1` 记录实际峰值分配/保留显存、wall time、实际有效点与参考板数、数据等待、编码/N+1、完整匹配矩阵 D2H/Hungarian/重算、反向/AdamW/EMA；另用新目录按 README 有保护地观察自主生成，并在 R79 真实固定评价中记录评价耗时。真实长 TXT/JSON 的 worker RSS 与缓存命中还需单独实机观测（当前诊断 JSON 未自动记录这两项；不能由 data_wait 或 CPU 人工短前缀推算）；可选诊断 SDPA 实际算子。只对实测瓶颈作必要分块/临时量修复，不缩正式网络、降低精度或截断历史隐藏 OOM。无 GPU 实测不宣称资源通过或加速。
 
 ## 5. 短正式训练与最终交付（R79–R80）
+
+- [x] R79 在当前 CPU 环境实际使用生产 `TrainingEngine` + `CheckpointWriter` 完成原人工三对象 120-update 新 run（120 draw/backward，@40/80/120 完整 K=3 raw 固定评价），正式选优与原子发布 last@120/best@80；两份权重改名后严格加载、独立 CPU 固定评价与自主 EOS 生成、写出真实 JSON/PLY，实际 JSON 评价 CLI 退出 0。固定评价 mean F 全为 0、两个双板对象少板，短预算欠拟合，不是学习验收。新增真实评价开始/耗时及独立运行提示，无新模型数学或选优改变；详细实际数据见 `CONSTRUCTION_REPORT.md`。无需用户重跑本次 CPU 实测。
+- [ ] 本轮实际正式 `train.py` CLI 因缺真实 TensorBoard 在 update=0 退出 1，未有实际 TensorBoard event；CUDA 不可用，正式 checkpoint evaluate/infer CLI 实际均退出 1，明确报告当前 Torch 无 CUDA 支持；CPU 直接生产接口实测不可替代上述验收。按 README §1、§4.1 在目标设备依赖安装后以新目录运行短正式 run，观察 `ready`、`evaluation_start`、`evaluation_seconds`、`improved`、实际权重发布和部署输出，核对 TensorBoard/CSV/JSONL 与实际时间。与下方真实工业短训以及 §2 日志/PLY 待验合并执行，不另开验证轮。
 
 - [ ] 从新 run 以用户真实快照运行短正式训练，检查 loss_plate/loss_eos/grad_norm/LR、实际更新计数、固定评价 C/Q/F、EOS 与失效原因、last/best、真实日志及独立部署输出；确认正常结束、失败/取消边界与既有成功结果保护。实际评价耗时也纳入启动体验。
 - [ ] 汇总真实测量与软件状态，按施工计划 §9 判定 A（代码就绪、实机待验）、B（目标环境可开始正式训练）、C（存在实际阻塞）；训练启动不代表收敛。缺真实数据、GPU 或实际依赖时明确缺口和可运行命令，不交给用户补写核心源码。
