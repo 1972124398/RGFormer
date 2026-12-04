@@ -62,74 +62,58 @@ class TestStrictData(unittest.TestCase):
     def test_txt_invalid_grammar(self):
         for v in (b"", b"\xef\xbb\xbf1 2 3", b"1 2", b"1 2 3 4", b"1 2 3\n\n",
                   b"1 2 3\r", b"1 2 3 #x", b"nan 1 2", b"1e100 1 2", b"1_0 1 2",
-                  b"1\v2 3", "1\u00a02 3", b"inf 0 0", b"1,0 2 3"):
+                  b"1\v2 3", "1\u00a02 3", b"inf 0 0", b"1,0 2 3",
+                  b"1 2 3\x00", b"1 2 3\r4 5 6", b"  \t\n", b"1 2 \xff"):
             with self.subTest(content=v), self.assertRaises(data.DataError):
                 data.read_xyz(self.write(v))
 
-    def test_streamed_xyz_exact_fp32_order_and_late_error(self):
-        # Cover signed zero, underflow, subnormal/normal rounding, scientific
-        # notation, duplicate rows and a final line without newline. Compare
-        # bits, not just approximate numeric equality.
-        lines = [b"-0 1e-46 -1e-46", b"1.401298464324817e-45 0.123456789 3.4028234663852886e38",
-                 b"-1.25e-1 +2.0 .5", b"0 0 0"] * 4097
-        raw = b"\r\n".join(lines)
-        expected = np.asarray([[float(x) for x in line.split()] for line in lines],
-                              dtype=np.float32)
-        actual = data.read_xyz(self.write(raw))
-        self.assertTrue(actual.is_contiguous())
-        np.testing.assert_array_equal(actual.numpy().view(np.uint32), expected.view(np.uint32))
-        # Fail on the actual offending line even after a large valid prefix;
-        # the streaming parser must not silently return a partial tensor.
-        with self.assertRaisesRegex(data.DataError, rf":{len(lines)+1}: expected exactly three"):
-            data.read_xyz(self.write(raw + b"\n1 2 invalid"))
+    def test_txt_chinese_path_and_missing_file(self):
+        directory = self.root / "扫描 数据"
+        directory.mkdir()
+        path = directory / "板件.txt"
+        path.write_bytes(b"2.5 -3e-1 0\r\n1 2 3")
+        actual = data.read_xyz(path)
+        torch.testing.assert_close(actual, torch.tensor([[2.5, -.3, 0.], [1., 2., 3.]]))
+        path.unlink()
+        with self.assertRaises(data.DataError) as failure:
+            data.read_xyz(path)
+        self.assertIn(str(path), str(failure.exception))
 
-    def test_xyz_scalar_range_and_decimal_conversion(self):
-        # The optimized row loop must preserve the old float64 -> FP32
-        # conversion, even near a midpoint and at subnormal/maximum values.
-        fields = [
-            b"0", b"-0", b"+0.0", b"-1e-10000", b"1e-10000",
-            b"1.401298464324817e-45", b"-1.401298464324817e-45",
-            b"1.1754943508222875e-38", b"1.000000059604644775390625",
-            b"1.000000059604644775390626", b"0.9999999701976776123046875",
-            b"3.4028234663852886e38", b"-3.4028234663852886e38",
-            b"+001.20E-3", b"1.", b"-.5",
-            b"0e+9999999999999999999999999",
-        ]
-        rng = random.Random(10703)
-        for _ in range(4096):
-            significand = rng.uniform(-9.999,9.999)
-            exponent = rng.randint(-330,37)
-            fields.append(f"{significand:.17g}e{exponent:+d}".encode("ascii"))
-        rows = [fields[i % len(fields)] + b"\t " +
-                fields[(i+3) % len(fields)] + b" " +
-                fields[(i+7) % len(fields)]
-                for i in range(len(fields))]
-        raw = b"\r\n".join(rows)
-        expected = np.asarray([[float(v) for v in row.split()] for row in rows],
-                              dtype=np.float32)
+    def test_streamed_xyz_order_and_late_error(self):
+        # Cross the finite-check block boundary with real rows, duplicates,
+        # mixed ASCII separators and a final record without a newline.
+        pattern = [b"-1.25e-1\t+2.0 .5", b"0 0 0", b"0 0 0",
+                   b"3.125 -4.25 6e-3"]
+        repeats = data._XYZ_FINITE_BLOCK_ROWS // len(pattern) + 17
+        lines = pattern * repeats
+        raw = b"\r\n".join(lines)
+        expected = np.tile(np.array([[-.125, 2., .5], [0., 0., 0.],
+                                     [0., 0., 0.], [3.125, -4.25, .006]],
+                                    dtype=np.float32), (repeats, 1))
         actual = data.read_xyz(self.write(raw))
-        self.assertEqual(actual.shape,(len(rows),3))
-        self.assertEqual(actual.dtype,torch.float32)
+        self.assertEqual(actual.shape, (len(lines), 3))
+        self.assertEqual(actual.dtype, torch.float32)
         self.assertTrue(actual.is_contiguous())
-        np.testing.assert_array_equal(actual.numpy().view(np.uint32),
-                                      expected.view(np.uint32))
-        # Reject before FP32 casting, including a finite float64 just above
-        # max32 that would otherwise round back to the finite FP32 maximum.
-        above = np.nextafter(float(np.finfo(np.float32).max),np.inf)
-        invalid = [repr(float(above)).encode("ascii"), repr(float(-above)).encode("ascii"),
-                   b"1e9999", b"-1e9999", b"3.5e38", b"-3.5e38"]
-        for token in invalid:
-            for axis in range(3):
-                row = [b"0",b"0",b"0"]
-                row[axis] = token
-                with self.subTest(token=token, axis=axis):
-                    with self.assertRaisesRegex(data.DataError,
-                            rf":{len(rows)+1}: number outside finite FP32 range"):
-                        data.read_xyz(self.write(raw + b"\n" + b" ".join(row)))
-        for suffix in (b"0 0 0\r", b"0 0 0 0", b"0 nan 0", b"0 inf 0", b"0 0 0\x00"):
-            with self.subTest(suffix=suffix), self.assertRaisesRegex(data.DataError,
-                    rf":{len(rows)+1}: expected exactly three ASCII decimal fields"):
+        np.testing.assert_array_equal(actual.numpy(), expected)
+
+        # Neither a bad column nor a nonfinite conversion after a large
+        # prefix may be silently ignored or returned as a partial scan.
+        for suffix, message in (
+                (b"1 2 invalid", "expected exactly three ASCII decimal fields"),
+                (b"1 2 1e100", "number outside finite FP32 range")):
+            with self.subTest(suffix=suffix), self.assertRaisesRegex(
+                    data.DataError, rf":{len(lines)+1}: {message}"):
                 data.read_xyz(self.write(raw + b"\n" + suffix))
+
+    def test_xyz_native_fp32_conversion(self):
+        actual = data.read_xyz(self.write(b"+001.20E-3 1. -.5\n"
+                                          b"-2.75 1.5e-3 3.25e4"))
+        torch.testing.assert_close(actual, torch.tensor([[.0012, 1., -.5],
+                                                        [-2.75, .0015, 32500.]]))
+        for line in (b"3.5e38 0 0", b"0 -3.5e38 0", b"0 0 1e9999"):
+            with self.subTest(line=line), self.assertRaisesRegex(
+                    data.DataError, r":2: number outside finite FP32 range"):
+                data.read_xyz(self.write(b"1 2 3\n" + line))
 
     def test_reference_precision(self):
         doc = json.loads((DB.parent/"references/sample_001.json").read_text())

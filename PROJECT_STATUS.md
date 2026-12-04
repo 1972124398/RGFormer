@@ -4,16 +4,31 @@
 
 | 项目 | 状态 |
 |---|---|
-| 工程版本 | `4.1.382` |
-| 当前生产基线 | `EC-382` |
-| 本轮输入 Git commit | `dab0d03f8896a48bcc6c69517249acb696e8626f` |
-| 最近完成 | `R32 / EC-382 / v4.1.382`（代码、CPU smoke 与首次人工单样本学习完成） |
-| 下一轮计划 | `R33 / EC-383 / v4.1.383` |
+| 工程版本 | `4.1.383` |
+| 当前生产基线 | `EC-383` |
+| 本轮输入 Git commit | `9df4a259fb1f5defde63b79d7180f88728230ac4` |
+| 最近完成 | `R33 / EC-383 / v4.1.383`（TXT 读取精简、相关 CPU 功能与真实 smoke update 完成） |
+| 下一轮计划 | `R34 / EC-384 / v4.1.384` |
 | 唯一施工计划 | `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md` |
 | 正式技术规范 | `RGFormer_DESIGN_v4.1.1.md` |
 | 正式数据规范 | `RGFormer_DATA_SPEC_v1.1.1.md` |
 
-R01 建立真实 CPU smoke optimizer-update 基线；R24 完成正式 N+1 监督闭环与剩余 loss 专用辅助清理，结束 R17–R24 损失阶段。实际 FP32/BF16 checkpoint 自身历史梯度及 CPU smoke AdamW/Weight EMA update 完成。R25 完成固定六组、冻结/解冻、原生 AdamW 构造与继承/重置；实际多阶段训练及 CPU smoke 完成。R26 完成真实样本平均及原生 FP32 全局 L2 裁剪，native norm 非有限直接拒绝；实际不同 micro-batch 划分的 FP32/BF16 更新与 CPU smoke 完成。R27 取消 AdamW 每步状态扫描，保留原生异常停止及成功 update/EMA 边界，实际 CPU smoke 与失败窗口功能用例通过。R28 将 Weight EMA 恢复为原生 FP32 lerp，保留 cadence、独立 shadow/设备、冻结/解冻和评价快照；CPU smoke、相关真实训练及权重往返通过。R29 完成阶段学习率、实际更新预算与窗口指标累积。R30 完成逐样本/批次/窗口资源生命周期及 stage loader 清理，9 项 CPU 相关用例及真实 smoke 通过。R31 完成固定运行配置与阶段配置收敛、共享初始化/运行资源清理、真实多阶段继承与 reset；22 项 CPU 相关用例及实际 smoke 通过。R32 完成训练热路径收尾及首次 S=1 人工样本 raw 学习、自主非空 EOS 和实际几何评分。版本递增仅标识计划内施工完成，不代表模型已经从真实工业数据学会或收敛。
+R01 建立真实 CPU smoke optimizer-update 基线；R24 完成正式 N+1 监督闭环与剩余 loss 专用辅助清理，结束 R17–R24 损失阶段。实际 FP32/BF16 checkpoint 自身历史梯度及 CPU smoke AdamW/Weight EMA update 完成。R25 完成固定六组、冻结/解冻、原生 AdamW 构造与继承/重置；实际多阶段训练及 CPU smoke 完成。R26 完成真实样本平均及原生 FP32 全局 L2 裁剪，native norm 非有限直接拒绝；实际不同 micro-batch 划分的 FP32/BF16 更新与 CPU smoke 完成。R27 取消 AdamW 每步状态扫描，保留原生异常停止及成功 update/EMA 边界，实际 CPU smoke 与失败窗口功能用例通过。R28 将 Weight EMA 恢复为原生 FP32 lerp，保留 cadence、独立 shadow/设备、冻结/解冻和评价快照；CPU smoke、相关真实训练及权重往返通过。R29 完成阶段学习率、实际更新预算与窗口指标累积。R30 完成逐样本/批次/窗口资源生命周期及 stage loader 清理，9 项 CPU 相关用例及真实 smoke 通过。R31 完成固定运行配置与阶段配置收敛、共享初始化/运行资源清理、真实多阶段继承与 reset；22 项 CPU 相关用例及实际 smoke 通过。R32 完成训练热路径收尾及首次 S=1 人工样本 raw 学习、自主非空 EOS 和实际几何评分。R33 完成严格 TXT 行语法与原生流式 FP32 读取、分块有限性检查，真实 smoke update 完成。版本递增仅标识计划内施工完成，不代表模型已经从真实工业数据学会或收敛。
+
+## R33 实际施工结果
+
+**生产变化：**
+
+- `rgformer/data.py` 将原 `_xyz_values` 的逐行 Python `float` 三次解析、三个 FP64→FP32 幅度前置比较与 scalar `np.fromiter` 改为 `_xyz_lines` 的严格字节行格式检查 + 原生 `np.loadtxt(dtype=np.float32, ndmin=2)` 流式数值读取。标准 ASCII 空格/Tab、LF/CRLF、末行无换行、十进制/科学计数法及恰好三列继续有效；BOM、空白数据行、注释、额外列、非 ASCII 分隔/字符、非十进制占位和裸 CR 等明确拒绝。预读仅用于拒绝空文件，不计数、不回读、不缓存整个文本或 Python 点列表。训练缓存、评价与独立推理仍共用原 `read_xyz` / `_read_xyz_stream` 入口。
+- NumPy 直接产生连续 `[M,3]` FP32 数值数组，按 65536 行检查转换后的有限性，错误包含源路径与实际行号；不额外复制完整 FP64 点云、不截断错误行、不去重、不裁剪、不重采样。仅采用一次原生转换的有限性契约：可舍入到有限 FP32 的十进制值允许读取，转换成 Inf/NaN 的值拒绝。退役“刚超过 FP32 最大值但仍舍入为有限值也必须拒绝”和旧极端十进制 bit 对照专项；不设置归一化坐标范围或额外数据质量审计。固定样本缓存、采样、数据库、JSON 参考读取和模型数学本轮未改动。
+
+**实际功能证据：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0，10 项直接相关 CPU 用例通过（0 失败、0 跳过，0.252 s），包括正常三列、重复点、单点、中文路径和文件缺失、严格行语法、65,604 行真实流式读取/顺序和跨有限检查块后的错误行、原生转换溢出、既有训练 scan cache、训练/评价 dataset。扩充的裸 CR、NUL、空白行、非法字节等语法用例独立复跑通过。初次新增用例的测试字面量转义错误已修正，最终相关测试无失败。解释器外部 spreadsheet warmup 警告不影响测试或实际训练退出码。
+
+**实际训练联调：** 运行 `python diagnose.py train --config configs/smoke.yaml --device cpu --ema-device cpu --updates 1 --skip-generation --output <独立临时目录>`，`status=completed`，版本 4.1.383；原人工 sample_004（64 有效点、1 板）及 sample_005（3 有效点、2 板）共 2 次真实 draw、2 次 micro-batch、2 次 backward、1 次原生 AdamW/Weight EMA update。`loss=0.4004482925`、`loss_plate=0.2877392992`、`loss_eos=1.1270900369`、`grad_norm=0.2804075181`，与 EC-382 一致。未对真实大型工业文件吞吐作性能断言；本轮不重复 R32 的 100 次学习。
+
+**边界：** 当前无 CUDA，`tensorboard` / `plyfile` 缺失；真实大扫描文件的读入资源、目标 Windows/CUDA BF16、真实工业多样本学习、自主 EOS、默认容量与正式日志/部署继续并入已有最终验收。完整历史套件未运行，不增加逐轮工程审计。正式配置、DATA_SPEC、DESIGN、网络、loss、权重接口及采样规则保持原样。训练产物、权重与临时日志不打包。
+
+**下一轮：** R34 / EC-384 / v4.1.384，按计划精简 JSON 几何读取，保留训练 FP32 和评价原始 float64 区分。
 
 ## R32 实际施工结果
 
@@ -411,6 +426,8 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0，CUDA �
 
 | 版本 / EC | 实际结果 | 尚未证明的内容 |
 |---|---|---|
+| v4.1.383 / EC-383 | 原生流式 TXT 读取、严格三列与分块 FP32 有限性检查；10 项相关 CPU 测试通过，实际 smoke update 完成 | 真实大扫描供数、Windows/CUDA、正式容量及真实学习 |
+| v4.1.382 / EC-382 | 训练热路径收尾；独立 S=1 人工样本 100 次真实 AdamW/EMA 更新，第 40–100 次观察正常非空自主 EOS，C/Q/F=1/1/1 | 真实工业数据泛化、变长自主 EOS、目标环境和默认容量 |
 | v4.1.381 / EC-381 | 阶段配置、单次初始化与共享 run 生命周期；22 项 CPU 相关测试、真实多阶段和 smoke update 完成 | 目标 CUDA/BF16、跨设备 EMA、正式容量、真实学习、自主 EOS、event/PLY、部署 |
 | v4.1.380 / EC-380 | 训练资源生命周期；9 项 CPU 功能测试、实际 smoke update 完成 | Windows/CUDA worker/显存、正式容量、真实学习、自主 EOS、event/PLY |
 | v4.1.379 / EC-379 | 原生标量 warmup/cosine、实际窗口/阶段计数及 FP64 指标归约；8 项直接相关 CPU 测试及真实 CPU smoke update 完成 | 目标 CUDA、正式容量、真实学习、自主 EOS、event/PLY、部署 |
@@ -450,7 +467,7 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0，CUDA �
 
 ## 环境与真实训练状态
 
-R01–R10、R12–R31 的实际 CPU 施工环境为 Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，不具备目标 CUDA 验证条件。R11 当轮环境缺少 PyTorch，未执行其全部指定距离验证；R12–R31 已在有 PyTorch 的环境执行各自相关测试和实际 CPU smoke，R11 剩余待验按 `DEFERRED_VALIDATION.md` 合并处理。
+R01–R10、R12–R33 的实际 CPU 施工环境为 Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，不具备目标 CUDA 验证条件。R11 当轮环境缺少 PyTorch，未执行其全部指定距离验证；R12–R33 已在有 PyTorch 的环境执行各自相关测试和实际 CPU smoke，R11 剩余待验按 `DEFERRED_VALIDATION.md` 合并处理。
 
 目标环境为 Windows 11 / Python 3.11 / PyTorch 2.10.0 官方 cu128 / RTX 50 系列单卡，尚需在实际设备确认安装、CUDA、BF16 和运行兼容性。
 
@@ -458,7 +475,7 @@ R01–R10、R12–R31 的实际 CPU 施工环境为 Linux / Python 3.13.5 / PyTo
 
 - 目标 Windows/CUDA 正式训练与默认容量资源验收。
 - 真实工业数据库供数、缓存命中率和正式训练吞吐。
-- 单样本真正学会几何与 EOS。
+- 真实工业单样本是否学会几何与 EOS（R32 已获得独立人工单样本的实际学习证据）。
 - 少量真实对象的变长训练、漏板/重复板及厚度质量。
 - 真实 TensorBoard event 读回、第三方 PLY 读回和完整独立部署联调。
 - 正式随机训练的学习质量、收敛与泛化。
@@ -471,8 +488,8 @@ R01–R10、R12–R31 的实际 CPU 施工环境为 Linux / Python 3.13.5 / PyTo
 - 已将活动状态、近期报告和待验事项压缩为当前有效信息。
 - 旧审计清单、重复施工检查报告、旧方案及样例校验脚本退出活动目录；Git 历史仍可追溯。
 - 尚有关联的历史测试源码继续保留至后续迁移轮；R08 与 R09 分别将已退役的池化、消息归约极端精确舍入/高阶 AD 专项替换为普通公式与真实调用方测试。
-- `VERSION` 与 `rgformer.__version__` 已同步更新为 `4.1.381`；本轮真实诊断已报告该版本。
+- `VERSION` 与 `rgformer.__version__` 已同步更新为 `4.1.383`；本轮真实诊断已报告该版本。
 
-## 下一步：R32 / EC-382
+## 下一步：R34 / EC-384
 
-R32 / EC-382 / v4.1.382，训练热路径闭环与首次单样本学习。按唯一施工计划准备独立人工 S=1 诊断快照，使用原正式训练后端及 raw 自主生成观察 Plate/EOS、预测板数和几何学习，不改变正式训练目标、EOS 规则或默认 YAML。
+R34 / EC-384 / v4.1.384，JSON 几何读取精简。按唯一施工计划采用标准 JSON 解码及一次必要 schema / 数组验证，保留参考非空、预测可空、唯一字段/patch_id、元数据、旋转列轴和正尺寸，以及训练 FP32 与评价原始 float64 的区别。不改变正式几何、训练或评价数学，不提前执行 R35。

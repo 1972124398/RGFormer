@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from collections import OrderedDict
+from itertools import chain
 import hashlib
 import json
 import math
@@ -2170,47 +2171,24 @@ def sample_batched(points: torch.Tensor, mask: torch.Tensor, capacity: int,
     return SpaceSample(*(torch.stack(parts) for parts in zip(*samples)))
 
 
-# Strict TXT grammar: ASCII separators, finite decimal/scientific tokens only.
+# Strict TXT grammar: ASCII separators, decimal/scientific tokens, LF/CRLF.
+# NumPy performs the numeric conversion; this only checks the file format.
 _DECIMAL = rb"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?"
-_XYZ_LINE = re.compile(rb"[ \t]*(" + _DECIMAL + rb")[ \t]+(" + _DECIMAL
-                       + rb")[ \t]+(" + _DECIMAL + rb")[ \t]*")
+_XYZ_LINE = re.compile(rb"[ \t]*" + _DECIMAL + rb"[ \t]+" + _DECIMAL
+                       + rb"[ \t]+" + _DECIMAL + rb"[ \t]*(?:\r?\n)?")
+_XYZ_FINITE_BLOCK_ROWS = 65536
 
 
-def _xyz_values(stream, path):
-    """Yield validated scalars in file order; retain at most one parsed row."""
-    max_fp32 = float(np.finfo(np.float32).max)
+def _xyz_lines(stream, path):
+    """Validate physical rows without retaining the text or parsing numbers twice."""
     for number, raw in enumerate(stream, 1):
-        if raw.endswith(b"\n"):
-            raw = raw[:-1]
-            if raw.endswith(b"\r"):
-                raw = raw[:-1]
-        match = _XYZ_LINE.fullmatch(raw)
-        if match is None:
+        if _XYZ_LINE.fullmatch(raw) is None:
             raise DataError(f"{path}:{number}: expected exactly three ASCII decimal fields")
-        try:
-            x, y, z = map(float, match.groups())
-        except (ValueError, OverflowError) as exc:
-            raise DataError(f"{path}:{number}: invalid number") from exc
-        # Ordered bounds also reject NaN and infinities. Avoid a second
-        # per-field generator, while retaining the original float64
-        # conversion and strict FP32-magnitude contract before casting.
-        if not (-max_fp32 <= x <= max_fp32 and
-                -max_fp32 <= y <= max_fp32 and
-                -max_fp32 <= z <= max_fp32):
-            raise DataError(f"{path}:{number}: number outside finite FP32 range")
-        yield x
-        yield y
-        yield z
+        yield raw
 
 
 def read_xyz(path: str | Path) -> torch.Tensor:
-    """Read all normalized XYZ as FP32 [M,3], with compact numeric storage.
-
-    NumPy grows one flat FP32 buffer from the validated scalar iterator.
-    In particular, do not retain M Python tuples/floats, count lines in a
-    second pass, or trust a permissive bulk text parser. The returned tensor
-    shares the contiguous numeric allocation, preserving order/duplicates.
-    """
+    """Read normalized XYZ as contiguous FP32 [M,3], preserving every row."""
     path = Path(path)
     try:
         with path.open("rb") as stream:
@@ -2220,12 +2198,31 @@ def read_xyz(path: str | Path) -> torch.Tensor:
 
 
 def _read_xyz_stream(stream, path):
-    """Strict shared parser for an already opened binary XYZ file."""
-    values = np.fromiter(_xyz_values(stream, path), dtype=np.float32)
-    if values.size == 0:
-        raise DataError(f"{path}: empty XYZ")
-    return torch.from_numpy(values.reshape(-1, 3))
+    """Strict shared parser for an already opened binary XYZ file.
 
+    Stream checked lines into NumPy's native numeric reader. It builds the
+    FP32 array without retaining the complete text, a Python bank of points,
+    or a second full numeric array. Check converted values in bounded blocks
+    so even large scans need only a small temporary finite mask.
+    """
+    rows = _xyz_lines(stream, path)
+    first = next(rows, None)
+    if first is None:
+        raise DataError(f"{path}: empty XYZ")
+    try:
+        values = np.loadtxt(chain((first,), rows), dtype=np.float32, ndmin=2,
+                            comments=None, encoding="ascii")
+    except DataError:
+        raise
+    except (ValueError, OverflowError) as exc:
+        raise DataError(f"{path}: invalid XYZ number: {exc}") from exc
+
+    for start in range(0, len(values), _XYZ_FINITE_BLOCK_ROWS):
+        finite = np.isfinite(values[start:start + _XYZ_FINITE_BLOCK_ROWS])
+        if not finite.all():
+            row = start + int(np.flatnonzero(~finite.all(axis=1))[0]) + 1
+            raise DataError(f"{path}:{row}: number outside finite FP32 range")
+    return torch.from_numpy(values)
 
 GEOMETRY_METADATA = {
     "schema_version": 1,

@@ -2,15 +2,15 @@
 
 ## 当前基线
 
-- 工程版本：`4.1.382`
-- 当前生产基线：`EC-382`（历史功能基线 EC-350）
+- 工程版本：`4.1.383`
+- 当前生产基线：`EC-383`（历史功能基线 EC-350）
 - 历史功能基线 Git commit：`05d1fa1b726ef958742b2fe87722c4c689797bdc`
-- 本轮输入包 Git HEAD：`dab0d03f8896a48bcc6c69517249acb696e8626f` (EC-381).
-- 最近完成：`R32 / EC-382 / v4.1.382`
-- 下一轮：`R33 / EC-383 / v4.1.383`
+- 本轮输入包 Git HEAD：`9df4a259fb1f5defde63b79d7180f88728230ac4` (EC-382).
+- 最近完成：`R33 / EC-383 / v4.1.383`
+- 下一轮：`R34 / EC-384 / v4.1.384`
 - 唯一执行计划：`RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md`
 
-R01–R32 / EC-351–382 are complete at the planned code/task scope. R24 closed native FP32 N+1 supervision; R25 preserves fixed native AdamW groups and stage inheritance/reset; R26 uses actual sample averaging and native global L2 clipping. R27 removes post-step full-state scans; native step exceptions propagate before counters/EMA/evaluation/publication, with no rollback. R28 replaces Weight EMA precision recovery with native FP32 lerp, keeping warmup, global cadence, nonfloating copies, independent state/device/snapshots and stage inheritance. Ordinary rounding differences are intentional; retired extreme arithmetic is not pending validation. CPU smoke completed with EC-377-matching loss/grad_norm, and relevant training/evaluation/weight roundtrip tests passed; cross-device CUDA remains untested. R29 simplifies the native scalar LR schedule and detached window metric reduction, and uses actual stage budget counters; focused CPU tests and the real smoke update completed. R30 closes per-sample/batch and window resource ownership, failure identity, exception-frame cleanup and stage loader/worker lifetime. Nine focused CPU tests and a real smoke update completed. Target Windows/CUDA lifecycle remains pending. R31 shares initialization, device selection and run resource cleanup between formal training and diagnostics, preserves independent stage snapshots and the single model/EMA with optimizer inheritance/reset. 22 focused CPU tests and a real smoke update completed. R32 reuses validated stage objective coefficients, retains the separate necessary prediction/cost/loss/gradient boundaries and clears gradients before success records become visible. The reproducible S=1 sample_004 diagnostic uses the full smoke model and formal raw fixed evaluator; 100 real updates completed and raw nonempty autonomous EOS was observed at updates 40, 60, 80 and 100. This is training-sample learning evidence, not industrial generalization. Next is R33 / EC-383 (TXT reading simplification). See PROJECT_STATUS.md, CONSTRUCTION_REPORT.md and DEFERRED_VALIDATION.md.
+R01–R33 / EC-351–383 are complete at the planned code/task scope. R24 closed native FP32 N+1 supervision; R25 preserves fixed native AdamW groups and stage inheritance/reset; R26 uses actual sample averaging and native global L2 clipping. R27 removes post-step full-state scans; native step exceptions propagate before counters/EMA/evaluation/publication, with no rollback. R28 replaces Weight EMA precision recovery with native FP32 lerp, keeping warmup, global cadence, nonfloating copies, independent state/device/snapshots and stage inheritance. Ordinary rounding differences are intentional; retired extreme arithmetic is not pending validation. CPU smoke completed with EC-377-matching loss/grad_norm, and relevant training/evaluation/weight roundtrip tests passed; cross-device CUDA remains untested. R29 simplifies the native scalar LR schedule and detached window metric reduction, and uses actual stage budget counters; focused CPU tests and the real smoke update completed. R30 closes per-sample/batch and window resource ownership, failure identity, exception-frame cleanup and stage loader/worker lifetime. Nine focused CPU tests and a real smoke update completed. Target Windows/CUDA lifecycle remains pending. R31 shares initialization, device selection and run resource cleanup between formal training and diagnostics, preserves independent stage snapshots and the single model/EMA with optimizer inheritance/reset. 22 focused CPU tests and a real smoke update completed. R32 reuses validated stage objective coefficients, retains the separate necessary prediction/cost/loss/gradient boundaries and clears gradients before success records become visible. The reproducible S=1 sample_004 diagnostic uses the full smoke model and formal raw fixed evaluator; 100 real updates completed and raw nonempty autonomous EOS was observed at updates 40, 60, 80 and 100. This is training-sample learning evidence, not industrial generalization. R33 streams strict ASCII decimal XYZ rows into native NumPy FP32 conversion, checks converted finiteness in bounded blocks, preserves row order and shared reader semantics, and removes the obsolete pre-conversion FP64 magnitude gate. Ten focused CPU cases and a real smoke update passed. Next is R34 / EC-384 (JSON geometry reading simplification). See PROJECT_STATUS.md, CONSTRUCTION_REPORT.md and DEFERRED_VALIDATION.md.
 
 ## 必读顺序
 
@@ -73,7 +73,7 @@ R01 / EC-351 is the planned baseline task and is now complete; the command below
 python diagnose.py train --config "configs/smoke.yaml" --device cpu --ema-device cpu --updates 1 --skip-generation --output "runs/diag_r01"
 ```
 
-The actual sample identities, configuration, update, loss, grad_norm and environment are recorded below. Generation was intentionally skipped; the later R32 single-sample learning has its own record; proceed with R33–R80 according to the plan.
+The actual sample identities, configuration, update, loss, grad_norm and environment are recorded below. Generation was intentionally skipped; the later R32 single-sample learning has its own record; proceed with R34–R80 according to the plan.
 
 ### Actual R01 result
 

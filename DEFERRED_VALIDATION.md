@@ -42,6 +42,12 @@ Native FP32 weighted message products and reductions completed ordinary CPU valu
 
 Native FP32 affine and complementary fusion, feature-dtype grouped residual gates, independent learned group parameters, both feature input gradients, mixed/empty masks, checkpoint and disabled paths passed the focused CPU tests. One real CPU AdamW/Weight EMA update completed with baseline-matching loss and gradient norm. Public gate affine/fusion exceptional cancellation and tail/higher-AD recovery are retired, not pending validation. Geometry EMA's private composite backward remains scheduled for R47–R48. During the existing target Windows/CUDA BF16 and production-capacity runs, confirm ordinary group-gate and FP32 fusion dtype transitions, two-branch gradients and real padding behavior; no new extreme-gradient validation is requested. The full historical suite and a fresh strict-load comparison were not run. CUDA is unavailable; `plyfile` and `tensorboard` are absent, so existing target deployment/logging tasks remain open. Real learning, autonomous EOS and formal capacity remain unverified.
 
+## R33 / EC-383 · TXT 读取精简
+
+严格行语法、正常/单点/重复点/中文路径、缺失与错误文件、65,604 行跨块顺序和非有限拒绝、训练缓存与训练/评价 dataset 的 10 项直接相关 CPU 用例通过；原 smoke 完成实际 AdamW/EMA update，loss/grad_norm 与 EC-382 一致。旧位级极端十进制转换及舍入为有限值却因 FP64 幅度越界而拒绝的断言已按 R33 退役，不列为待验。
+
+在既有目标 Windows / 真实工业数据 / 正式容量的统一供数与训练联调中，确认大型代表性 TXT 的实际读取内存、时间、完整有效点输入、中文路径及常见坏文件的上下文；不新增独立极端数值或自动审计轮。本环境无 CUDA、tensorboard、plyfile，完整历史套件、真实容量/工业学习/正式 event、PLY 和部署仍待统一验证。R32 人工学习证据保持，下轮 R34 继续 JSON 几何读取。
+
 ## R32 / EC-382 · 训练热路径闭环与首次单样本学习
 
 实际独立 S=1 人工 sample_004，100 次 CPU FP32 AdamW/EMA 更新（完整 smoke 网络、raw 评价）及原双样本累积 smoke 已完成，8 项直接相关 CPU 用例通过。初始和第 20 次 raw 生成超时；第 40、60、80、100 次真实自主输出 1 板并正常 EOS，C/Q/F=1/1/1。末次 Plate `2.519994666e-07`、EOS `0.03116882406`（step 前实际监督指标）；step 后 raw 自主评价平均距离 `1.501513878e-05`。不把同一人工样本学习解释为工业泛化，也不把训练 matched 厚度 MAE 当作独立自主厚度评价。复用 `configs/single_sample.yaml`、`examples/single_sample/` 和 `python diagnose.py learn --config configs/single_sample.yaml --output <new-run-directory>`，R56/R76 观察相同材料的真实训练变化。
