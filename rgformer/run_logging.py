@@ -128,10 +128,15 @@ class RunLog:
         for name, value in values.items():
             # Null distances and disabled IoU are absent points, never zero.
             if value is not None and type(value) in (bool, int, float):
-                if namespace == "train" and name == "grad_norm":
-                    # The optimizer's exceptional norm reduction may return
-                    # a finite L2 norm larger than FP32. Store this series
-                    # consistently as a double scalar (not simple_value).
+                if ((namespace == "train" and name == "grad_norm")
+                        or (namespace == "evaluation" and name in
+                            ("mean_distance", "mean_normalized_distance"))):
+                    # The optimizer's exceptional norm and CPU float64
+                    # geometry distances are not bounded by the FP32 range.
+                    # A legacy simple_value can turn a valid finite value
+                    # into infinity or erase a positive distance to zero.
+                    # Use one consistent double scalar encoding per series,
+                    # including ordinary values, rather than mixing formats.
                     self._tb.add_scalar(f"{namespace}/{name}", value, global_step=step,
                                         new_style=True, double_precision=True)
                 else:

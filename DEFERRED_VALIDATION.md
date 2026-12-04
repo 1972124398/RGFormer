@@ -1,3 +1,11 @@
+## EC-348 增补 · 正式评价 FP64 距离的真实 TensorBoard event 读回
+
+- 在原目标 Python 3.11 / PyTorch 2.10.0 cu128 / TensorBoard 依赖环境执行 `tests.training_cli.TestTrainingCLI.test_actual_tensorboard_distance_event_readback` 与原 `test_actual_tensorboard_event_readback`；核对两条评价距离序列均为 DT_DOUBLE、标签和 global_update 原样保留、JSONL/CSV/event 的有限距离一致，正常值、超 FP32 范围、正距离下溢、真实零与缺失值均保持其语义。
+- 程序化旧 `Scalars(tag)` 读取应改为 `Tensors(tag)`，核对 TensorBoard Scalars UI 正常显示；不迁移历史 run、不更改选优或原评价计算。当前仅实际 CPU 几何评分、归约、JSONL/CSV 与标量调用替身已验证；真实 TensorBoard event 仍未验证。
+- EC-01 至 EC-347 的全部有效待验保留；目标 Windows/CUDA BF16、真实数据库/长模型、P5 学习及资源、完整 test_core、第三方 PLY 均按原计划集中验证。
+
+---
+
 ## EC-347 增补 · 正式评价后 best/last 发布协作取消边界
 
 - 在目标 Windows/Python 3.11/PyTorch 2.10.0 cu128 环境复验首次无覆盖 rename、已拥有文件 replace、临时文件关闭和清理；发出持续协作取消请求的场景包括完整评价事件回调、真实 `torch.save`/fsync 过程中，以及 best 已成功提交而 last 尚未开始或提交。

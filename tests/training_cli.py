@@ -117,6 +117,109 @@ class TestTrainingCLI(unittest.TestCase):
             self.assertIsInstance(last[key], dict)
             self.assertTrue(all(torch.isfinite(v).all() for v in last[key].values()))
 
+    def _write_distance_evaluations(self):
+        import numpy as np
+        from rgformer.evaluation import reduce_fixed_samples
+        from rgformer.metrics import evaluate_geometry, failed_geometry_metrics
+        from rgformer.run_logging import RunLog
+
+        def plate(z, width):
+            return {"center": np.array([[0., 0., z]], dtype=np.float64),
+                    "rotation": np.eye(3, dtype=np.float64)[None],
+                    "extent": np.array([[width, width]], dtype=np.float64),
+                    "thickness": np.array([[width]], dtype=np.float64)}
+
+        rules = self.cfg["evaluation"]
+        rules.update(surface_grid_size=2, volume_iou=False)
+        source = {"actual_count": 1, "sample_indices": [0], "sample_ids": ["p"]}
+        ref = plate(0., 1.)
+        pairs = (
+            (plate(1., 1.), ref),                 # ordinary value
+            (plate(1., 1.), plate(0., 1e-40)),    # normalized overflow in FP32
+            (plate(1e-50, 1.), ref),              # positive underflow in FP32
+            (plate(1e40, 1.), ref),               # both exceed FP32 range
+            (ref, ref),                          # genuine zero
+        )
+        self.out.mkdir()
+        with RunLog(self.out, "distance-range") as log:
+            log.start_scalar_logs()
+            for step in range(1, len(pairs) + 2):
+                # Use the actual evaluator and fixed-set reducer; the last
+                # slot is a real failed-geometry metric with undefined distances.
+                complete = step <= len(pairs)
+                geometry = (evaluate_geometry(*pairs[step - 1], rules, termination="eos")
+                            if complete else failed_geometry_metrics(
+                                rules, status="generation_failed"))
+                row = dict(geometry, sample_index=0, sample_id="p",
+                           termination="eos" if complete else "timeout",
+                           prediction_count=1 if complete else 0,
+                           reference_count=1, recoverable=True)
+                metrics = reduce_fixed_samples([row], source, rules)
+                log({"event": "evaluation", "run_id": "distance-range",
+                     "stage": "one", "stage_index": 0, "global_update": step,
+                     "stage_update": step, "weights_kind": "raw",
+                     "eos_threshold": .5, "improved": False, "metrics": metrics})
+        records = self.events()
+        rows = self.csv_rows("evaluations.csv")
+        self.assertEqual(len(records), 6)
+        self.assertEqual(len(rows), 6)
+        names = ("mean_distance", "mean_normalized_distance")
+        for record, row in zip(records, rows, strict=True):
+            for name in names:
+                value = record["metrics"][name]
+                if value is None:
+                    self.assertEqual(row[name], "")
+                else:
+                    self.assertTrue(math.isfinite(value))
+                    self.assertEqual(float(row[name]), value)
+        self.assertGreater(records[1]["metrics"][names[1]], torch.finfo(torch.float32).max)
+        for name in names:
+            tiny = records[2]["metrics"][name]
+            self.assertGreater(tiny, 0.)
+            self.assertEqual(torch.tensor(tiny, dtype=torch.float32).item(), 0.)
+            self.assertGreater(records[3]["metrics"][name], torch.finfo(torch.float32).max)
+            self.assertEqual(records[4]["metrics"][name], 0.)
+            self.assertIsNone(records[5]["metrics"][name])
+        return records
+
+    def test_evaluation_distances_use_consistent_double_scalar_projection(self):
+        with patch("rgformer.run_logging._summary_writer", return_value=self.writer):
+            records = self._write_distance_evaluations()
+        for record in records:
+            step = record["global_update"]
+            for name in ("mean_distance", "mean_normalized_distance"):
+                key = ("evaluation/" + name, step)
+                value = record["metrics"][name]
+                if value is None:
+                    self.assertNotIn(key, self.writer.scalars)
+                else:
+                    self.assertEqual(self.writer.scalars[key], value)
+                    self.assertEqual(self.writer.scalar_options[key],
+                                     {"new_style": True, "double_precision": True})
+            # Other series retain their existing encoding.
+            self.assertEqual(self.writer.scalar_options["evaluation/mean_f", step], {})
+        self.assertTrue(self.writer.closed)
+
+    @unittest.skipUnless(importlib.util.find_spec("tensorboard"), "TensorBoard not installed")
+    def test_actual_tensorboard_distance_event_readback(self):
+        from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
+        from tensorboard.util.tensor_util import make_ndarray
+
+        records = self._write_distance_evaluations()
+        acc = EventAccumulator(str(self.out / "tensorboard"))
+        acc.Reload()
+        for name in ("mean_distance", "mean_normalized_distance"):
+            tag = "evaluation/" + name
+            self.assertNotIn(tag, acc.Tags()["scalars"])
+            values = acc.Tensors(tag)
+            self.assertEqual([scalar.step for scalar in values], [1, 2, 3, 4, 5])
+            for scalar, record in zip(values, records[:-1], strict=True):
+                value = make_ndarray(scalar.tensor_proto)
+                self.assertEqual(str(value.dtype), "float64")
+                self.assertEqual(value.item(), record["metrics"][name])
+                self.assertTrue(math.isfinite(value.item()))
+        self.assertIn("evaluation/mean_f", acc.Tags()["scalars"])
+
     def test_cli_rejects_directory_claimed_by_direct_training_callback(self):
         from rgformer.checkpoint import CheckpointWriter
         owner = CheckpointWriter(self.out, "direct-run")

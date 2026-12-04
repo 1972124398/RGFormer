@@ -1,8 +1,8 @@
-# RGFormer · v4.1.347 / EC-347
+# RGFormer · v4.1.348 / EC-348
 
-当前施工基线：v4.1.347 / EC-347。EC-347 修复正式训练评价完成后、模型文件原子发布前的协作取消缺口；已提交文件保留，尚未提交文件不覆盖。下一次实际生产施工为 EC-348。
+当前施工基线：v4.1.348 / EC-348。EC-348 修复正式评价 FP64 距离的 TensorBoard 标量范围丢失；下一次实际生产施工为 EC-349。
 
-最近生产施工 EC-347：训练 best/last 权重发布的协作取消边界；实际 CPU 专项覆盖首次发布、序列化后取消、替换前取消与 best/last 之间取消。EC-346 材料 IoU 空证书有界 LRU 及此前实现保持。施工证据见 `CONSTRUCTION_REPORT.md` 与 `FINAL_PACKAGE_CHECK.txt`；目标环境、真实数据和资源待验集中见 `DEFERRED_VALIDATION.md`。
+最近生产施工 EC-348：实际 CPU 几何评分及固定集合归约复现距离超出 FP32 范围和正距离下溢；TensorBoard 两条评价距离序列固定使用双精度编码，保留原标签及步数。真实 TensorBoard 事件读回待验。EC-347 权重发布取消及 EC-346 材料 IoU 空证书 LRU 等此前实现保持。施工证据见 `CONSTRUCTION_REPORT.md` 与 `FINAL_PACKAGE_CHECK.txt`；目标环境、真实数据和资源待验集中见 `DEFERRED_VALIDATION.md`。
 
 原完整施工历史及旧交付证据可由 Git 基线 `2b2fd24135280dd8a210e08c48ed4aabb0c50088` 查阅；EC-343 复工全量 CPU 回归见 `git show ca41ee5910bcc97125644c8c072bd440d402feb2:FINAL_PACKAGE_CHECK.txt`，不是本轮重跑结果。功能验收清单见 `CONSTRUCTION_CHECKLIST.md`。
 
@@ -70,7 +70,7 @@ py -3.11 -m venv .venv
 
 可直接使用以下开工指令：
 
-> 以本包 v4.1.347 / EC-347 为当前基线接续施工，下一次有效生产修复编号 EC-348。先核对 FINAL_PACKAGE_CHECK.txt 中最近一次实际回归。通读 AGENTS.md、DESIGN、DATA_SPEC、整体施工方案、当前状态、最新实测证据及待验事项；继承全部现有实现，按正式规范选择一个有明确证据、实际价值的工程问题必要时完成下一项有明确证据的 EC。先复现再修复，执行真实相关回归，保留设计、配置、数据契约、完整跨步梯度、统一生成及既有测试。记录实际结果和边界；完成生产修复后同步工程版本并交付完整精简 ZIP。若仅完成诊断、尚无真实修复或环境受限，如实记录，不虚增 EC。目标设备和真实数据库实测按 DESIGN §11.2 统一推进。
+> 以本包 v4.1.348 / EC-348 为当前基线接续施工，下一次有效生产修复编号 EC-349。先核对 FINAL_PACKAGE_CHECK.txt 中最近一次实际回归。通读 AGENTS.md、DESIGN、DATA_SPEC、整体施工方案、当前状态、最新实测证据及待验事项；继承全部现有实现，按正式规范选择一个有明确证据、实际价值的工程问题必要时完成下一项有明确证据的 EC。先复现再修复，执行真实相关回归，保留设计、配置、数据契约、完整跨步梯度、统一生成及既有测试。记录实际结果和边界；完成生产修复后同步工程版本并交付完整精简 ZIP。若仅完成诊断、尚无真实修复或环境受限，如实记录，不虚增 EC。目标设备和真实数据库实测按 DESIGN §11.2 统一推进。
 
 当前训练优化执行引擎、自主生成、几何评分、固定集合正式评价及权重文件闭环已实现。训练、独立 JSON、checkpoint 评价及推理 CLI 均已接通正式后端；失败路径以非零退出码结束，不生成虚假的模型、预测或指标。包内不包含预训练权重或真实数据。
 
@@ -141,7 +141,7 @@ EC-11 权重文件闭环：`rgformer.checkpoint.CheckpointWriter(output, engine.
 | `tensorboard/` | 实际 `SummaryWriter` 标量，横轴统一为 global_update，训练 `train/`、模块 LR `lr/`、计数 `progress/`、正式评分 `evaluation/` |
 | `last.pt` / `best.pt` | 真实正式评价后的模型文件；无有效非空完成时不生成 best |
 
-JSONL 为完整事件记录；CSV/TensorBoard 不重新计算指标。训练更新按各阶段 `log_every_updates` 及阶段末记录；固定评价按 `eval_every_updates` 及阶段末执行，不为日志新增模型执行。空距离在 JSON 中为 null、CSV 留空、TensorBoard 不写该标量；未启用 IoU 不添加伪零值。`evaluation.improved` 只是本次比较结果；只有 `checkpoint_saved` 才代表目标文件已成功原子替换。不完整评价仅记录 `evaluation_aborted` 诊断，不能形成有效评价汇总或 best。
+JSONL 为完整事件记录；CSV/TensorBoard 不重新计算指标。训练更新按各阶段 `log_every_updates` 及阶段末记录；固定评价按 `eval_every_updates` 及阶段末执行，不为日志新增模型执行。空距离在 JSON 中为 null、CSV 留空、TensorBoard 不写该标量；未启用 IoU 不添加伪零值。`evaluation/mean_distance`、`evaluation/mean_normalized_distance` 与原 `train/grad_norm` 使用 TensorBoard 双精度 tensor scalar（EventAccumulator 通过 `Tensors` 读取），其余标量沿用原编码。`evaluation.improved` 只是本次比较结果；只有 `checkpoint_saved` 才代表目标文件已成功原子替换。不完整评价仅记录 `evaluation_aborted` 诊断，不能形成有效评价汇总或 best。
 
 正常结束退出 0；异常退出 1；KeyboardInterrupt/评价取消退出 130。已保存权重不因后续失败而删除。新 run 初始化失败、TensorBoard 依赖缺失或日志写入失败均不静默继续；可写时保留 `run_failed` 诊断，配置无效/目录冲突则在启动 run 前拒绝。事件与标量视图及时 flush，完成前关闭标量资源；多个文件不是跨文件事务，物理磁盘不可写时无法保证再写一条失败日志。当前施工环境缺少 TensorBoard，真实事件文件读回待验；CPU 已实测真实训练入口与 JSONL/CSV，标量调用使用测试替身。
 

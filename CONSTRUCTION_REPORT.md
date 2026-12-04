@@ -1,3 +1,25 @@
+# RGFormer 施工证据 · v4.1.348 / EC-348
+
+## EC-348 · 正式评价 FP64 距离的 TensorBoard 完整精度投影
+
+当前基线：v4.1.348 / EC-348；输入 v4.1.347 / `aa55cf753f37de854ea91d3682cc6c51d6758fcf`（ZIP SHA256 `5cdb2438053ea5c227167db7bcd7758313bd90d052e2189c2afee19134b35352`）；下一次实际生产施工为 EC-349。
+
+**生产问题及复现：** DESIGN §7.3、训练日志及诊断契约。原 `RunLog._scalars` 对 `evaluation/mean_distance` 和 `evaluation/mean_normalized_distance` 仍调用默认 `SummaryWriter.add_scalar`，由已安装 PyTorch 的适配源码确认默认输出为 protobuf `simple_value`（FP32）。实际生产 `evaluate_geometry` → `reduce_fixed_samples` → `RunLog` 路径的 CPU 定向算例产生有限归一化距离 `7.285533905932737e39`、有限原距离 `1e-50` 和 `1e40`；在旧 FP32 通道中分别转换成 inf、0、inf。实测 protobuf FloatValue 也将 `1e40` 转换成 inf、`1e-50` 转换成 0。这是日志视图丢失有效结果，不代表评价公式或 best 权重计算错误；当前缺少 TensorBoard，未声称已实际读回旧版 event 文件。
+
+**生产修复：** `rgformer/run_logging.py` 对上述两条距离序列始终调用 `add_scalar(..., new_style=True, double_precision=True)`，与已有 `train/grad_norm` 的双精度标量策略一致。普通值与宽范围值统一编码，标签及 global_update 步数不变，真实零仍记录，None 仍不记录。JSONL/CSV、其他标量编码、评价归约、选优及模型训练/生成实现、schema2、正式规范和配置不变。EventAccumulator 的程序化读取由旧 `Scalars(tag)` 改用 `Tensors(tag)`；不混用两种格式，不迁移旧日志。
+
+**本轮实测：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu；`OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 python -m unittest -q tests.training_cli tests.checkpoint_files` 共 23 项，21 通过、2 项 TensorBoard 缺失跳过、0 失败/错误（33.182s，退出0）。新增 CPU 专项实际执行真实 FP64 几何评分和固定集归约，覆盖普通距离、归一化超范围、正距离下溢、两距离超范围、真实零和失败样本 null；实际 JSONL/CSV 精确读回，使用记录替身检查标量调用及其他编码保持。新增真实 TensorBoard event 读回专项已编写但因依赖缺失跳过。宿主非项目 spreadsheet runtime 启动告警不影响 unittest 执行及退出。未运行完整 test_core 或目标 CUDA。
+
+**剩余边界：** 本轮只修复两条距离日志投影，非正式评价算法变更，不承诺改善训练精度或学习质量；目标 TensorBoard/Protobuf 环境须实际复验 DT_DOUBLE 事件、UI 曲线及读回（含正常值、极值、零与缺失值），不能用记录替身作为真实 event 通过证据。此前全部有效目标环境/真实数据库/资源/P5 待验保留。
+
+### 专项入口
+
+- `tests.training_cli.TestTrainingCLI.test_evaluation_distances_use_consistent_double_scalar_projection`
+- `tests.training_cli.TestTrainingCLI.test_actual_tensorboard_distance_event_readback`（真实依赖待验）
+- `python -m unittest -q tests.training_cli tests.checkpoint_files`
+
+---
+
 # RGFormer 施工证据 · v4.1.347 / EC-347
 
 ## EC-347 · 正式训练评价后 best/last 发布的协作取消边界

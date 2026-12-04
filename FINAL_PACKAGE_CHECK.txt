@@ -1,20 +1,22 @@
-RGFormer v4.1.347 / EC-347 — 实际生产施工交付
+RGFormer v4.1.348 / EC-348 — 实际生产施工交付
 
-输入：RGFormer_v4.1.346_EC-346.zip
-输入 Git HEAD：83c296865758ad56d872eaeefe658cd81500b0ea
-施工：正式训练评价后的 best/last 权重发布协作取消边界。
-生产代码：rgformer/checkpoint.py；专项：tests/checkpoint_files.py。
-版本同步：VERSION、rgformer/__init__.py、AGENTS.md、README.md、PROJECT_STATUS.md、CONSTRUCTION_REPORT.md、DEFERRED_VALIDATION.md。
-正式规范、默认/诊断配置、模型数学、数据契约、历史 Git 提交及既有测试保持；无真实数据或权重。
-下一次实际生产施工为 EC-348；当前施工提交及父提交由随包 Git 仓库提供。
+输入：RGFormer_v4.1.347_EC-347.zip
+输入 Git HEAD：aa55cf753f37de854ea91d3682cc6c51d6758fcf
+输入 ZIP SHA256：5cdb2438053ea5c227167db7bcd7758313bd90d052e2189c2afee19134b35352
+施工：正式评价 FP64 平均距离及归一化距离的 TensorBoard 完整精度投影。
+生产代码：rgformer/run_logging.py；专项：tests/training_cli.py。
+版本同步：VERSION、rgformer/__init__.py、AGENTS.md、README.md、PROJECT_STATUS.md、CONSTRUCTION_CHECKLIST.md、CONSTRUCTION_REPORT.md、DEFERRED_VALIDATION.md。
+正式规范、配置、模型数学、评价归约、选优、数据契约和历史 Git 提交保持；无真实数据或权重。
+下一次实际生产施工为 EC-349；施工提交及父提交由随包 Git 仓库提供。
 
-本轮实际验证
-原版实际小容量训练复现：完整 evaluation 事件触发协作取消后仍成功写出 best/last，engine.status=completed。
-修复后新增三项专项 3/3 通过（实际四个场景），8.691s，退出码0。
-Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0 / PyYAML 6.0.3。
-`OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 python -m unittest -q tests.checkpoint_files tests.fixed_evaluation tests.training_cli`：37 项，35 通过，2 项条件跳过（目标 CUDA BF16 与 TensorBoard 缺失），0 失败/错误，43.699s，退出码0。
-不进行全量工程自动校验；完整 `test_core` 按累计计划统一验证。
-交付清单 SHA256SUMS.txt 覆盖除自身外全部跟踪工作树文件；最终 ZIP 解包时检查 Git 历史、工作树与清单完整性。
+本轮实际验证：
+原版实际 CPU 几何评分与固定集合归约复现有限距离 7.285533905932737e39、1e-50、1e40 的旧 FP32 投影 inf、0、inf；protobuf FloatValue 定向转换复现范围丢失。
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu。
+OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 python -m unittest -q tests.training_cli tests.checkpoint_files
+23 项，21 通过、2 项 TensorBoard 缺失条件跳过、0 失败/错误，33.182s，退出码0。
+新增真实几何评分/固定归约/JSONL/CSV/标量替身专项通过；新增真实 TensorBoard 读回专项因缺依赖跳过。宿主非项目 spreadsheet runtime 启动告警不影响测试结果。
+本轮未运行完整 test_core、目标 Windows/CUDA BF16 或真实 TensorBoard。
+交付清单 SHA256SUMS.txt 覆盖除自身外全部跟踪工作树文件。
 
-EC-347 保留每个文件独立原子提交语义：取消检查发生在序列化前和临时文件同步/关闭后、发布前；已提交 best 不回滚，尚未提交 last 不覆盖。未引入即时 I/O 中断、跨文件事务或新的训练取消机制。
-目标 Windows/Python 3.11/PyTorch 2.10.0 cu128、CUDA BF16、真实长模型/数据库、TensorBoard/第三方 PLY、完整 test_core、端到端资源与 P5 学习质量仍集中待验；EC-01 至 EC-346 的有效待验全部保留。
+距离标签和步数不变；固定双精度 tensor scalar 编码，EventAccumulator 使用 Tensors 而非 Scalars。其余标量编码及已有日志不变。
+目标 Windows/Python 3.11/PyTorch 2.10.0 cu128、CUDA BF16、真实长模型/数据库、TensorBoard/第三方 PLY、完整 test_core、端到端资源与 P5 学习质量仍集中待验；此前全部有效待验保留。
