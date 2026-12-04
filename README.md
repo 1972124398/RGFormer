@@ -1,12 +1,14 @@
 # RGFormer · 训练优先重构版
 
-**当前版本：** `v4.1.392 / EC-392`
+**当前版本：** `v4.1.393 / EC-393`
 
-**下一轮：** `R43 / EC-393 / v4.1.393`
+**下一轮：** `R44 / EC-394 / v4.1.394`
 
 **施工计划：** `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md`
 
 RGFormer 是面向归一化工业点云与配对矩形板件参考模型的训练、评价和独立推理工程。本包以 EC-350 为功能基线，接下来按 80 轮计划精简过度工程化实现，并以真实训练和可用性为目标。
+
+R43 将 GC 距离权重归一化恢复为原生 FP32：沿用共享描述中的 `exp(-0.5*(d/r)^2)`、学习 sigmoid、真实 mask 与 `EPS+Σw`，用原生除法及乘积归约实现 `Σ(wm)/(EPS+Σw)`。保留归一化先于消息乘积、组广播、空邻域/零权重区别和实际梯度；移除整数商、极端 VJP/JVP 与专用 AD。14 项直接相关 CPU 功能测试通过，真实 SQLite 双样本 AdamW/Weight EMA update 与 EC-392 loss/grad_norm 一致。目标 CUDA/BF16、正式容量和工业学习仍待统一验收。
 
 R42 将 GC/CGC 共用消息核恢复为原生 FP32 `tanh(kernel)×(v_j−v_i)+position`；保留原生 addcmul 的单结果分配、共享组空间 MLP 广播、无效差分乘前清零、输出归约前 mask、点级动态权重 bank 和分块 checkpoint。删除点 bank 极端幅度预扫描、异常通道精确差积恢复和专用 AD。14 项直接相关 CPU 功能测试通过，实际 SQLite 双样本 AdamW/Weight EMA update 与 EC-391 loss/grad_norm 一致。目标 CUDA/BF16、正式容量和工业学习仍待统一验收。
 

@@ -330,42 +330,6 @@ def _round_fp32_radix_floor(digits, unit_exponent, fractional):
 
 
 @torch.no_grad()
-def _round_fp32_radix_divide_square(digits, denominator):
-    """Round a signed 2**-298-unit sum divided by stored FP32 D squared.
-
-    GC guarantees finite normal D >= EPS (1e-6) on selected rows.
-    Unpack D = M*2**(E-150), so the quotient in units of 2**(2-2E)
-    is the signed integer numerator divided by M**2. Divide magnitude
-    limbs in base 2**15: M**2 is < 2**48, and remainder*2**15 plus a
-    digit is strictly below 2**63. The final fractional remainder is
-    sticky, not a second floating-point rounding. Since D >= EPS,
-    the unit is strictly below 2**-150, including at the smallest D.
-    Keep the original numerator sign even when the quotient rounds to
-    signed zero. This routine does not change the native forward D.
-    """
-    magnitude, negative = _radix_magnitude(digits)
-    bits = denominator.contiguous().view(torch.int32).to(torch.int64)
-    exponent = (bits >> 23) & 255
-    significand = (bits & ((1 << 23) - 1)) | (1 << 23)
-    divisor = significand * significand
-    remainder = torch.zeros_like(divisor)
-    quotient = torch.empty_like(magnitude)
-    for i in range(magnitude.shape[-1] - 1, -1, -1):
-        limb = magnitude[:, i]
-        high = (remainder << 15) | (limb >> 15)
-        qh = torch.div(high, divisor, rounding_mode="floor")
-        remainder = high - qh * divisor
-        low = (remainder << 15) | (limb & ((1 << 15) - 1))
-        ql = torch.div(low, divisor, rounding_mode="floor")
-        remainder = low - ql * divisor
-        quotient[:, i] = (qh << 15) | ql
-    rounded = _round_fp32_radix(quotient, 2 - 2 * exponent,
-                                extra_sticky=remainder != 0)
-    return (rounded.view(torch.int32) |
-            (negative.to(torch.int32) << 31)).view(torch.float32)
-
-
-@torch.no_grad()
 def _round_scaled_fp32_radix(digits, factor, unit_exponent):
     """Round a signed, unrounded radix sum times one stored finite FP32.
 

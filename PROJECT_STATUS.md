@@ -4,11 +4,11 @@
 
 | 项目 | 状态 |
 |---|---|
-| 工程版本 | `4.1.392` |
-| 当前生产基线 | `EC-392` |
-| 本轮输入 Git commit | `d21a7de56fb59136dbc72616e7add833308959f7` |
-| 最近完成 | `R42 / EC-392 / v4.1.392`（GC 消息核与位置消息原生化；真实 CPU update 完成） |
-| 下一轮计划 | `R43 / EC-393 / v4.1.393` |
+| 工程版本 | `4.1.393` |
+| 当前生产基线 | `EC-393` |
+| 本轮输入 Git commit | `37f3da5621ded7a59b3b16eede9f6c8b3bb36f22` |
+| 最近完成 | `R43 / EC-393 / v4.1.393`（GC 距离权重与归一化原生化；真实 CPU update 完成） |
+| 下一轮计划 | `R44 / EC-394 / v4.1.394` |
 | 唯一施工计划 | `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md` |
 | 正式技术规范 | `RGFormer_DESIGN_v4.1.1.md` |
 | 正式数据规范 | `RGFormer_DATA_SPEC_v1.1.1.md` |
@@ -22,6 +22,24 @@ R40 将局部距离 RMS、归一化相对坐标均值及总体协方差恢复为
 R41 恢复 GC/CGC 动态权重 MLP 的原生分解仿射：原 FP32 权重视图、W1−W2 的 FP32 差、两次源点预投影、分块几何投影及 FP32 三项和加一次 bias 保留；删除动态仿射候选扫描、精确四项恢复与自定义 AD。共享组广播、GC 无效边隔离、空隐藏列表直接输出、原 MLP 激活/Dropout 顺序与 checkpoint live 点 bank 均保持。9 项直接 CPU 功能测试通过，真实 SQLite 双样本 AdamW/Weight EMA update 与 EC-390 loss/grad_norm 一致。目标 CUDA/BF16 和正式容量资源继续待统一实测。
 
 R42 将 GC/CGC 共用消息核恢复为原生 FP32 `tanh(kernel)×(v_j−v_i)+position`；保留原生 addcmul 的单结果分配、共享组空间 MLP 广播、无效差分乘前清零、输出归约前 mask、点级动态权重 bank 和分块 checkpoint。删除点 bank 极端幅度预扫描、异常通道精确差积恢复和专用 AD。14 项直接相关 CPU 功能测试通过，实际 SQLite 双样本 AdamW/Weight EMA update 与 EC-391 loss/grad_norm 一致。目标 CUDA/BF16、正式容量和工业学习仍待统一验收。
+
+R43 将 GC 距离权重归一化恢复为原生 FP32：沿用共享描述中的 `exp(-0.5*(d/r)^2)`、学习 sigmoid、真实 mask 与 `EPS+Σw`，用原生除法及乘积归约实现 `Σ(wm)/(EPS+Σw)`。保留归一化先于消息乘积、组广播、空邻域/零权重区别和实际梯度；移除整数商、极端 VJP/JVP 与专用 AD。14 项直接相关 CPU 功能测试通过，真实 SQLite 双样本 AdamW/Weight EMA update 与 EC-392 loss/grad_norm 一致。目标 CUDA/BF16、正式容量和工业学习仍待统一验收。
+
+## R43 实际施工结果
+
+**生产变化：**
+
+- `rgformer/convolution.py:_normalize_gc_weights` 在禁用 autocast 的 FP32 中对权重先执行 `masked_fill(~valid, 0)`，使用 `EPS + safe.sum(-1, keepdim=True)` 作为分母，原生除法后再次 mask。输入 mask 隔离无效 NaN/Inf 和实际权重贡献，输出 mask 隔离无效位置的上游梯度；实际有效位置非有限值不被伪装为有限值。有效零权重仍有普通可微权重导数，完全空邻域分母为 EPS、输出及无效梯度为零。
+- `GeometryConvolution._aggregate_chunk` 沿用 `Neighborhood.iter_message_geometry` 已有的原生 FP32 `radial=exp(-0.5*(d/r)^2)`，r 为既定带 EPS 下限的局部 RMS；按组计算 `radial×sigmoid(logit)`，由统一归一化入口屏蔽无效边。保留先归一化再与已 mask 的消息相乘并沿邻居轴求和（数学等价于 `Σ(wm)/(EPS+Σw)`，避免先形成未归一化分子），直接使用已原生化的 `_weighted_message_sum`，不另设后端、不构造逐边 C×C 权重。有效尺度的全部权重为零不等同于没有邻居；可选 unweighted mean、中心特征、统计、门控、输出投影仍按原定义。半径/尺度统计与静态描述缓存未修改。
+- 删除 `_GCWeightNormalization`、`_RepairedGCWeightVJP`、`_repair_gc_weight_vjp`、`_repair_gc_weight_jvp`、`_gc_weight_direction`、`_gc_exact_quotient`、`_gc_epsilon_words`、`_gc_distinct_stored_upstream` 等 GC 专用位级补偿/AD 路径；移除 `_fp32_words.py` 已无消费者的 `_round_fp32_radix_divide_square`。CGC 与其他模块仍有消费者的辅助继续保留。原网络、参数归属、state_dict 键/形状、正式配置、R42 消息核、真实分块/静态缓存/checkpoint、训练与部署接口均保持；R44 多尺度融合和 R45–R46 CGC 独立路径不提前施工。
+
+**实际功能证据：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0。14 项直接相关 CPU 功能方法通过（1.580 s，0 失败、0 跳过）。用独立 FP64 原始公式对照普通权重及一阶梯度，覆盖真实重复点不同特征、单邻居、全空邻域、有效零权重、EPS 明显影响的小质量、混合/全空 mask、无效 NaN/Inf、实际有效非有限值可见、共享组广播、FP32/BF16、真实分块及 checkpoint、原始参数梯度、可选无权均值/中心输出、跨集合和未修改 CGC 正常公式。6 项旧 GC-only 极端功能方法和 15 项旧 GC-only 整数商/方向/精确梯度方法由 4 项普通功能方法取代；退役一项旧极端范围归约测试，4 项共享 GC/CGC 极端测试仅保留 CGC 分支留 R46。R44 的尺度融合相关历史测试未修改。未运行完整历史套件或条件 CUDA 分支。
+
+**实际训练：** `python diagnose.py train --config configs/smoke.yaml --device cpu --ema-device cpu --updates 1 --skip-generation --output <独立临时目录>`。首次执行发现清理导入时误删 `_bottleneck` 默认比例分支所需的 `math`；已恢复导入并使用独立目录重新运行，退出码 0、`status=completed`、版本 4.1.393。原五样本 SQLite `rgformer_construction_fixture_v1`，独立抽样 seed `3147289516606765188`，依次 sample_004（64 有效点/1 板）、sample_005（3 有效点/2 板），2 draw、2 micro-batch、2 backward、1 AdamW 与 1 Weight EMA update（`ema_updated=true`）。`loss=0.4004482925`、`loss_plate=0.2877392992`、`loss_eos=1.1270900369`、`grad_norm=0.2804075181`，与 EC-392 记录一致。实际 CPU update 区间 0.772 s，不据单次诊断声称性能提升。解释器外部 spreadsheet runtime warmup 警告不影响实际成功退出。
+
+**边界：** 普通 FP32 除法/乘积/求和及其原生一阶梯度为本轮契约；高精度 EPS 微小尾部、强抵消、极端范围、次正规及特殊 VJP/JVP 不再恢复，不列为待验项。当前 CUDA 不可用、`tensorboard`/`plyfile` 未安装，实际目标 Windows/CUDA BF16、工业学习、自主 EOS、正式容量资源、日志/PLY、部署与 R11 既有待验继续开放。生成跳过，未宣称模型收敛。训练临时输出与权重不入包。
+
+**下一轮：** R44 / EC-394 / v4.1.394，GC 多尺度、统计及输出融合。仅完成 R43，不提前施工 R44。
 
 ## R42 实际施工结果
 
