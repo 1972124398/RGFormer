@@ -3281,6 +3281,181 @@ class TestVolumeMetrics(unittest.TestCase):
 
 
 
+
+    def test_material_suffix_rescreen_uses_actual_unresolved_points(self):
+        from rgformer import metrics
+        rng = np.random.Generator(np.random.PCG64(339))
+        n = 128
+        points = rng.uniform(-.95, .95, (1025, 3))
+        points[:, 2] *= .1
+        points[::2, 0] = rng.uniform(-.95, -.25, len(points[::2]))
+        points[1::2, 0] = rng.uniform(.25, .95, len(points[1::2]))
+        points = points[rng.permutation(len(points))]
+        centers = np.zeros((n+1, 3))
+        centers[1:, 0] = -.6
+        frames = np.repeat(np.eye(3)[None], n+1, axis=0)
+        half = np.tile([.4, 1.2, .15], (n+1, 1))
+        half[0] = [1., 1., .1]
+        original = metrics._local_box_residual
+
+        def compare(expected_suffix, expected_kind):
+            block = metrics._material_block(
+                centers[0], frames[0], half[0], centers[1:],
+                frames[1:], half[1:])
+            keep, covered, certain = metrics._material_tile_candidates(points, *block)
+            self.assertTrue(keep.all() and certain)
+            self.assertFalse(covered)
+            expected = (original(points, *block) <= 0.).all(axis=-1).any(axis=1)
+            prefix = (original(points, *(a[:4] for a in block)) <= 0.).all(axis=-1).any(axis=1)
+            self.assertTrue(prefix.any() and (~prefix).any())
+            calls = []
+            def observe(p, c, *args):
+                calls.append((p.copy(), c.copy()))
+                return original(p, c, *args)
+            def query():
+                return metrics._MaterialMembership(
+                    centers, frames, half, 0, n, None).uncovered(points, 1, n+1)
+            with (patch.object(metrics, "_MATERIAL_SUFFIX_SHRINK_DIVISOR", 0),
+                  patch.object(metrics, "_local_box_residual", new=observe)):
+                before = query()
+            self.assertEqual([(len(p), len(c)) for p, c in calls],
+                             [(len(points), 4), (int((~prefix).sum()), n-4)])
+            calls.clear()
+            with patch.object(metrics, "_local_box_residual", new=observe):
+                after = query()
+            np.testing.assert_array_equal(before.view(np.uint64),
+                                          points[~expected].view(np.uint64))
+            np.testing.assert_array_equal(after.view(np.uint64), before.view(np.uint64))
+            self.assertEqual([(len(p), len(c)) for p, c in calls],
+                             [(len(points), 4)] + ([(int((~prefix).sum()), expected_suffix)]
+                                                 if expected_suffix else []))
+            np.testing.assert_array_equal(calls[0][0], points)
+            if expected_suffix:
+                np.testing.assert_array_equal(calls[1][0], points[~prefix])
+                np.testing.assert_array_equal(calls[1][1], block[0][-expected_suffix:])
+            if expected_kind == "empty":
+                self.assertEqual(len(after), int((~prefix).sum()))
+            elif expected_kind == "covered":
+                self.assertEqual(len(after), 0)
+            else:
+                self.assertTrue(0 < len(after) < int((~prefix).sum()))
+
+        # Every suffix row touches the original point interval, but none
+        # touches the actual unresolved points.
+        compare(0, "empty")
+        # The right half is strictly covered by one suffix row; the
+        # original full point interval could not prove that coverage.
+        centers[-1, 0] = .6
+        compare(0, "covered")
+        # Only the final eight rows can intersect the unresolved points;
+        # the narrow phase still distinguishes partial hits exactly.
+        centers[-8:, 0] = .45
+        half[-8:, 0] = .15
+        compare(8, "partial")
+
+    def test_material_suffix_rescreen_keeps_contact_and_compensation(self):
+        from rgformer import metrics
+        rng = np.random.Generator(np.random.PCG64(339))
+        n = 128
+        points = rng.uniform(-.1, .1, (1025, 3))
+        points[::2, 0] = -.5
+        points[1::2, 0] = .5
+        points[1:6:2, 1:] = 0.
+        c = np.zeros((n, 3))
+        c[:, 0] = .5
+        r = np.repeat(np.eye(3)[None], n, axis=0)
+        h = np.tile([.25, .2, .2], (n, 1))
+        ct, rt = np.zeros_like(c), np.zeros_like(r)
+        # Last row lies on the positive face after ordinary rounding.
+        # The low words must decide whether this is contact or exterior.
+        c[-1, 0] = -.25
+        ct[-1, 0] = 2.**-58
+        rt[-1, 0, 0] = 2.**-58
+        block = c, r, h, ct, rt
+        original = metrics._local_box_residual
+        for shift in (2.**-58, -2.**-59, -2.**-58):
+            ct[-1, 0] = shift
+            expected = (original(points, *block) <= 0.).all(axis=-1).any(axis=1)
+            self.assertEqual(bool(expected[1]), shift <= -2.**-59)
+            calls = []
+            def observe(p, center, relative, half, center_tail, relative_tail):
+                calls.append((len(p), len(center), center_tail.copy(), relative_tail.copy()))
+                return original(p, center, relative, half, center_tail, relative_tail)
+            with patch.object(metrics, "_local_box_residual", new=observe):
+                actual = metrics._material_block_hits(points, block, None)
+            np.testing.assert_array_equal(actual, expected)
+            self.assertEqual([(p, b) for p, b, _, _ in calls],
+                             [(len(points), 4), (len(points[1::2]), 1)])
+            np.testing.assert_array_equal(calls[-1][2], ct[-1:])
+            np.testing.assert_array_equal(calls[-1][3], rt[-1:])
+
+        # The original prefix cancellation check remains and the new
+        # suffix screen checks again before any suffix narrow phase.
+        checks, narrow = [], []
+        def cancel():
+            checks.append(1)
+            return len(checks) == 4
+        def observe(p, center, *args):
+            narrow.append((len(p), len(center)))
+            return original(p, center, *args)
+        with patch.object(metrics, "_local_box_residual", new=observe):
+            with self.assertRaisesRegex(KeyboardInterrupt, "geometry evaluation cancelled"):
+                metrics._material_block_hits(points, block, cancel)
+        self.assertEqual(narrow, [(len(points), 4)])
+
+    def test_material_suffix_rescreen_preserves_spatial_tree_and_integral(self):
+        from rgformer import metrics
+        rng = np.random.Generator(np.random.PCG64(339))
+        n = 512
+        points = np.column_stack((np.resize([-.5, .5], 1025),
+                                  np.linspace(-32., 32., 1025),
+                                  rng.uniform(-.02, .02, 1025)))
+        points = points[rng.permutation(len(points))]
+        c = np.zeros((n, 3))
+        c[:, 0] = .5
+        r = np.repeat(np.eye(3)[None], n, axis=0)
+        h = np.tile([.25, 5., .1], (n, 1))
+        c[-16:, 0] = -.5
+        h[-16:, 0] = .2
+        h[-16:, 1] = 1.
+        block = c, r, h, np.zeros_like(c), np.zeros_like(r)
+        original = metrics._local_box_residual
+        expected = (original(points, *block) <= 0.).all(axis=-1).any(axis=1)
+        self.assertTrue(expected.any() and (~expected).any())
+        calls = []
+        def observe(p, center, *args):
+            calls.append((len(p), len(center)))
+            return original(p, center, *args)
+        with (patch.object(metrics, "_MATERIAL_SUFFIX_SHRINK_DIVISOR", 0),
+              patch.object(metrics, "_local_box_residual", new=observe)):
+            previous = metrics._material_block_hits(points, block, None)
+        prior_pairs = sum(p*b for p, b in calls)
+        calls.clear()
+        with patch.object(metrics, "_local_box_residual", new=observe):
+            actual = metrics._material_block_hits(points, block, None)
+        np.testing.assert_array_equal(previous, expected)
+        np.testing.assert_array_equal(actual, expected)
+        self.assertLess(sum(p*b for p, b in calls), prior_pairs)
+        self.assertLessEqual(max(p for p, b in calls), metrics._MATERIAL_TILE_POINTS)
+
+        # Real mixed frame transforms, duplicates, partial overlap and
+        # first-cover integration, including the last single sample.
+        pred = [board(sizes=(2., 2., .4), rotation=rotation(.01, -.02))]
+        ref = [board((-.6, 0., 0.), (.8, 2.4, .5),
+                     rotation(.01+.0001*j, -.02-.0001*j)) for j in range(19)]
+        ref += [ref[0], board((.6, 0., 0.), (.6, 2.4, .5),
+                              rotation(.012, -.023))]
+        cfg = rules(volume_iou=True, volume_samples_per_plate=1025,
+                    surface_grid_size=1, seed=339)
+        chunks = GeometryChunks(1024, 128, 32)
+        with patch.object(metrics, "_MATERIAL_SUFFIX_SHRINK_DIVISOR", 0):
+            previous = evaluate_geometry(geometry(*pred), geometry(*ref), cfg,
+                                         chunks=chunks)
+        actual = evaluate_geometry(geometry(*pred), geometry(*ref), cfg,
+                                   chunks=chunks)
+        self.assertEqual(actual, previous)
+        self.assertTrue(0. < actual["volume_iou"] < 1.)
+
     def test_material_certified_prefix_resolves_partial_and_complete_hits(self):
         from rgformer import metrics
         rng = np.random.Generator(np.random.PCG64(338))

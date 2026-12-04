@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.338 / EC-338。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-337 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.339 / EC-339。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-338 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
 
 ## P0 · 数据与基础接口
 
@@ -1824,3 +1824,14 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项实�
 - `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`
 - `python -m unittest -v test_core`（统一待验）
 
+## EC-339 · 材料 IoU 前缀部分命中后实际剩余点的保守后缀再筛选
+
+- [x] 真实已认证前缀部分命中后，实际剩余点保守筛选后缀；全排除、严格完整覆盖和部分命中、原序/五组高低字、取消与原范围回退保持。
+- [x] 新增3项专项通过；直接相关130项，129通过、1项条件跳过，0失败/错误；完整积分对照一致。
+- [ ] 目标 Windows/NumPy 实测、真实材料 IoU 资源和耗时、完整 test_core、CUDA BF16、实际学习与 P5 继续集中待验。
+
+- `tests.geometry_metrics.TestVolumeMetrics.test_material_suffix_rescreen_uses_actual_unresolved_points`
+- `tests.geometry_metrics.TestVolumeMetrics.test_material_suffix_rescreen_keeps_contact_and_compensation`
+- `tests.geometry_metrics.TestVolumeMetrics.test_material_suffix_rescreen_preserves_spatial_tree_and_integral`
+- `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`
+- `python -m unittest -v test_core`（统一待验）

@@ -1748,6 +1748,10 @@ _MATERIAL_TREE_MIN_LEAVES = 4
 _MATERIAL_PREFIX_MIN_PAIRS = 8192
 _MATERIAL_PREFIX_MIN_TARGETS = 16
 _MATERIAL_PREFIX_TARGETS = 4
+# Re-screen the suffix only when the exact prefix removed a meaningful
+# fraction of points and the remaining pair work still warrants a screen.
+# One extra screen at most per admitted prefix; no recursive re-screening.
+_MATERIAL_SUFFIX_SHRINK_DIVISOR = 8
 
 
 def _material_tile_candidates(points, center_local, relative, half,
@@ -1824,32 +1828,6 @@ def _material_block_hits(local, block, cancelled):
         residual = _local_box_residual(points, *candidates)
         return (residual <= 0.).all(axis=-1).any(axis=1)
 
-    def screened_hits(points, candidates, all_certain):
-        # Membership is an existential query. Once a point is covered by
-        # an exact prefix, none of the remaining *range-certified* rows
-        # can change its result. Never apply this to mixed or uncertain
-        # banks: even an already covered point must reach those rows so
-        # that a genuine local-coordinate failure is still observable.
-        n_targets = len(candidates[2])
-        if (not all_certain or n_targets < _MATERIAL_PREFIX_MIN_TARGETS
-                or n_targets <= _MATERIAL_PREFIX_TARGETS
-                or len(points) * n_targets < _MATERIAL_PREFIX_MIN_PAIRS):
-            return dense(points, candidates)
-        prefix = tuple(a[:_MATERIAL_PREFIX_TARGETS] for a in candidates)
-        rest = tuple(a[_MATERIAL_PREFIX_TARGETS:] for a in candidates)
-        hit = dense(points, prefix)
-        _check_cancelled(cancelled)
-        if hit.all():
-            return hit
-        if not hit.any():
-            # No compaction or extra point copy on a poor prefix.
-            return dense(points, rest)
-        # Keep the original point order and all five aligned coefficient
-        # arrays. The prefix pairs are never evaluated a second time.
-        missing = ~hit
-        hit[missing] = dense(points[missing], rest)
-        return hit
-
     # Small blocks benefit from the original dense vectorized path.
     # These thresholds select work only, never integral sample counts.
     if (len(local) <= _MATERIAL_TILE_POINTS or len(half) < 16
@@ -1885,6 +1863,51 @@ def _material_block_hits(local, block, cancelled):
         # The original high/low words and target order are preserved.
         # Any uncertain row is necessarily in the retained bank.
         return tuple(a[keep] for a in candidates), False, all_certain
+
+    def screened_hits(points, candidates, all_certain):
+        # Membership is an existential query. Once a point is covered by
+        # an exact prefix, none of the remaining *range-certified* rows
+        # can change its result. Never apply this to mixed or uncertain
+        # banks: even an already covered point must reach those rows so
+        # that a genuine local-coordinate failure is still observable.
+        n_targets = len(candidates[2])
+        if (not all_certain or n_targets < _MATERIAL_PREFIX_MIN_TARGETS
+                or n_targets <= _MATERIAL_PREFIX_TARGETS
+                or len(points) * n_targets < _MATERIAL_PREFIX_MIN_PAIRS):
+            return dense(points, candidates)
+        prefix = tuple(a[:_MATERIAL_PREFIX_TARGETS] for a in candidates)
+        rest = tuple(a[_MATERIAL_PREFIX_TARGETS:] for a in candidates)
+        hit = dense(points, prefix)
+        _check_cancelled(cancelled)
+        if hit.all():
+            return hit
+        if not hit.any():
+            # No compaction or extra point copy on a poor prefix.
+            return dense(points, rest)
+        # Keep the original point order and all five aligned coefficient
+        # arrays. The prefix pairs are never evaluated a second time.
+        missing = ~hit
+        unresolved = points[missing]
+        # The exact prefix can remove one spatial side of the tile. Its
+        # old interval is then unnecessarily wide for the suffix. Reuse
+        # the same conservative screen on the *actual* unresolved points,
+        # never a guessed sub-box or an approximate hit. The original
+        # full-bank certificate is essential: a solved point cannot hide
+        # a genuinely range-uncertain row.
+        if (len(rest[2]) >= _MATERIAL_PREFIX_MIN_TARGETS
+                and len(unresolved) * len(rest[2]) >= _MATERIAL_PREFIX_MIN_PAIRS
+                and (len(points) - len(unresolved)) * _MATERIAL_SUFFIX_SHRINK_DIVISOR
+                    >= len(points)):
+            rest, covered, _ = screen(unresolved, rest)
+            if rest is None:
+                if covered:
+                    hit[missing] = True
+                return hit
+        # Any remaining or uncertain row from the new screen goes through
+        # the original narrow phase, with the five aligned stored arrays.
+        # Do not re-run the prefix or split the suffix again.
+        hit[missing] = dense(unresolved, rest)
+        return hit
 
     if not useful:
         # Comparable-size boxes may touch the entire source box but not

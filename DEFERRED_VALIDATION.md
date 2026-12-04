@@ -1,6 +1,6 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.338 / EC-338。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.339 / EC-339。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
@@ -3319,3 +3319,19 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu（CUDA 不可用），Geometry EMA �
 - `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`
 - `python -m unittest -v test_core`（统一待验）
 
+## EC-339 · 材料 IoU 前缀部分命中后实际剩余点的保守后缀再筛选
+
+**实测与验证状态：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5，CUDA 不可用。新增3项真实专项全部通过（0.355s）；独立进程 `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation` 共130项，129通过、1项条件跳过、0失败/错误（14.770s，退出0）。PCG64(339) 的1025个源局部点、128个目标、原序前4行覆盖513点的实际 `_MaterialMembership.uncovered` 对照中，关闭新增再筛选等价于 EC-338 路径，精确对数67588；当其余目标仅8行仍可能命中时，新版8196（减少87.87%），后缀全部严格分离或单行严格完整覆盖时新版4100（减少93.93%）。三种情况均与完整穷举原窄相位及原路径逐位一致。专项另覆盖奇数尾点、空间树叶组、保留五组高低字、真实接触/正负补偿、附加筛选后取消、实际混合旋转与重复板完整共享积分。首次专项2项通过、1项测试夹具未真正形成叶内收窄区间；调整该夹具 y 向尺寸后全部通过，生产判定与精度断言不变。宿主非项目 spreadsheet runtime 启动预热告警不影响测试退出。上述为精确点板对数量，不是实测墙钟加速、RSS 或学习收益。
+
+**剩余边界：** 自主选定前缀命中至少1/8、后缀至少16行且剩余点板对至少8192作为内部工作准入策略，不是正式参数、板数/样本上限、几何容差或积分近似。额外一次区间计算在剩余点包围区间不收窄、目标密集、或无可证明分离/覆盖时可能增加开销；最坏精确对数不增加，但不保证实际耗时降低。原认证的范围与数值限制不变，不宣称修复全部已有数值边界。目标 Windows/Python3.11/PyTorch2.10.0 cu128、CUDA BF16、真实长模型/数据库、材料 IoU 端到端耗时及峰值 RSS、完整 test_core、TensorBoard/第三方 PLY 与 P5 集中待验；保留 EC-01 至 EC-338 全部有效待验。
+
+- 目标 Windows/NumPy 统一复验剩余点区间、严格分离/完整覆盖/精确部分命中、原序与尾点、混合旋转及高低字、空间树叶组、取消与正式/独立积分一致性。
+- 真实板件分布记录附加筛选触发率、候选数、实际区间筛选代价、精确点板对、材料 IoU 端到端耗时与峰值 RSS；其余累计验收不变。
+
+### 专项入口
+
+- `tests.geometry_metrics.TestVolumeMetrics.test_material_suffix_rescreen_uses_actual_unresolved_points`
+- `tests.geometry_metrics.TestVolumeMetrics.test_material_suffix_rescreen_keeps_contact_and_compensation`
+- `tests.geometry_metrics.TestVolumeMetrics.test_material_suffix_rescreen_preserves_spatial_tree_and_integral`
+- `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`
+- `python -m unittest -v test_core`（统一待验）
