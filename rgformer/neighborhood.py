@@ -2,7 +2,7 @@
 
 A Neighborhood belongs to ONE ordered source/anchor pair in one encoding,
 not to a network layer or a persistent module. Query once at maximum K;
-cache indices/distances, masks (including restored-distance flags),
+cache indices/distances, masks,
 local scales and token statistics. Encoder-owned static same-set geometry
 may additionally retain bounded FP32 message descriptors/radial factors.
 Relative edge coordinates are reconstructed in bounded query chunks on
@@ -23,8 +23,7 @@ from .components import gather_tokens
 from ._fp32_words import (add_words as _covariance_add_words,
                          sum_words as _covariance_sum_words)
 from .geometry import (EPS, _mantissa_product_parts, _two_sum,
-                       spatial_distance_from_key, spatial_norm,
-                       spatial_squared_distance_key, _spatial_squared_norm)
+                       spatial_norm, _spatial_squared_norm)
 
 _DISTANCE_MODES = {
     "direct": "donot_use_mm_for_euclid_dist",
@@ -33,328 +32,75 @@ _DISTANCE_MODES = {
 }
 
 
-# cdist's direct kernel forms squared differences before sqrt. A nonzero
-# distance near the square-root of the smallest normal FP32 number may
-# therefore lose substantial relative precision (or become zero).
-_KNN_TINY_DISTANCE = 2.0 * math.sqrt(torch.finfo(torch.float32).tiny)
-_KNN_REPAIR_CHUNK = 65536
-# If both coordinates are <= 2**62 in magnitude, each coordinate
-# difference is <= 2**63 and the sum of three squared differences
-# is <= 3 * 2**126, strictly inside the normal FP32 range.
-_KNN_WIDE_COORDINATE = 2.0 ** 62
+# Only the optional matrix-product backend needs a close-distance
+# cancellation guard. Coordinate gathering for it is bounded separately
+# from the configured query block; no [B,Q,M,3] difference bank is built.
+_MM_DISTANCE_CHUNK = 65536
 
 
-def _knn_uses_mm(query, source, distance_mode):
-    # auto selects its backend per actual query block (including a tail).
-    return (distance_mode == "mm" or
-            (distance_mode == "auto" and
-             (query.shape[1] > 25 or source.shape[1] > 25)))
+def _knn_distances(query, source, query_mask, source_mask, *, distance_mode):
+    """FP32 cdist; correct ordinary close MM distances before selection.
 
-
-def _knn_mm_recovery_factor():
-    return .01 if torch.get_float32_matmul_precision() == "highest" else .25
-
-
-@torch.no_grad()
-def _direct_knn_repair_possible(query, source, distance_mode):
-    """Preflight the direct kernel's squared-distance range once per pair.
-
-    For coordinates at or above 2**-37, adjacent nonzero FP32 coordinates
-    have a gap greater than _KNN_TINY_DISTANCE. Above the wide bound a
-    finite Euclidean distance can instead have a nonfinite square sum.
-    Zero coordinates alone do not require repair. The ordinary direct
-    path keeps the existing single scalar preflight, not a dense mask
-    or a synchronization for each query chunk. Padding is already zero.
-    MM chunks always examine their results, including nonfinite ones.
+    Direct is the default and uses exactly the native distance kernel.
+    MM (including auto when cdist chooses MM) can lose a small positive
+    separation or invent a nonzero distance for a coincident point.
+    Re-evaluate only suspect valid pairs with an ordinary FP32 norm of
+    the original coordinates. This guard is not an ordering tolerance
+    or an exact-distance recovery scheme.
     """
-    if distance_mode == "mm" or (distance_mode == "auto" and source.shape[1] > 25):
-        return False
+    distance = torch.cdist(query, source, compute_mode=_DISTANCE_MODES[distance_mode])
+    uses_mm = (distance_mode == "mm" or
+               (distance_mode == "auto" and
+                (query.shape[1] > 25 or source.shape[1] > 25)))
+    if not uses_mm:
+        return distance
 
-    def outside_safe_range(x):
-        a = x.abs()
-        return (((a > 0) & (a < 2.0 ** -37)) |
-                (a > _KNN_WIDE_COORDINATE)).any()
-
-    return bool(outside_safe_range(query) | outside_safe_range(source))
-
-
-@torch.no_grad()
-def _knn_distances(query, source, query_mask, source_mask, *,
-                   distance_mode, repair_direct):
-    """Configured FP32 cdist with local recovery *before* topk.
-
-    In the matrix-product formula, the difference of squared norms and
-    dot product loses close separations, including actual coincidences.
-    Use a conservative magnitude-relative candidate band and evaluate
-    those original coordinate pairs with the ordinary FP32 vector norm.
-    The band selects work, not neighbors or distance ties. In direct mode
-    examine tiny distances and nonfinite results only when the coordinate
-    preflight detects a possible range problem. Recompute rather than
-    clip; no extreme-range distance recovery is promised by spatial_norm.
-
-    Both consumers retain the shared physical-distance topk refinement
-    until R39. Nonfinite recomputed distances remain errors, including
-    outside K.
-    No FP64 production path,
-    global precision change, or dense [B,Q,M,3] difference tensor.
-    """
-    d = torch.cdist(query, source, compute_mode=_DISTANCE_MODES[distance_mode])
-    uses_mm = _knn_uses_mm(query, source, distance_mode)
-    if uses_mm:
-        # In highest precision, the band is much wider than the expected
-        # cancellation error of a three-coordinate FP32 dot product. A
-        # wider band is appropriate for reduced-precision matmul modes
-        # (e.g. TF32). It is not a proof of arbitrary backend error bounds.
-        factor = _knn_mm_recovery_factor()
-        qbound = query.abs().amax(dim=-1) * factor
-        sbound = source.abs().amax(dim=-1) * factor
-        near = ((d <= qbound[..., None]) | (d <= sbound[:, None, :]) |
-                (d <= _KNN_TINY_DISTANCE))
-    elif repair_direct:
-        near = d <= _KNN_TINY_DISTANCE
-    else:
-        return d
-    # Include nonfinite cdist results in the direct recomputation, but
-    # never recompute invalid pairs. A nonfinite result remains visible
-    # to the caller's numeric-error check before K selection.
-    near |= ~torch.isfinite(d)
+    # Retain the conservative magnitude-relative guard for optional
+    # reduced-precision matmul modes without changing global precision.
+    factor = .01 if torch.get_float32_matmul_precision() == "highest" else .25
+    qbound = query.abs().amax(dim=-1) * factor
+    sbound = source.abs().amax(dim=-1) * factor
+    near = ((distance <= qbound[..., None]) |
+            (distance <= sbound[:, None, :]) |
+            ~torch.isfinite(distance))
     near &= query_mask[..., None] & source_mask[:, None, :]
-    # Flatten the candidate index rather than retaining three dense index
-    # arrays. The coordinate/norm work is bounded even for repeated scans.
-    candidates = torch.nonzero(near.reshape(-1), as_tuple=False).flatten()
-    d = d.contiguous()
-    flat = d.view(-1)
+
+    distance = distance.contiguous()
+    flat = distance.view(-1)
     queries, sources = query.shape[1], source.shape[1]
-    for start in range(0, candidates.numel(), _KNN_REPAIR_CHUNK):
-        ids = candidates[start:start + _KNN_REPAIR_CHUNK]
-        bq, j = ids // sources, ids % sources
-        b, i = bq // queries, bq % queries
-        flat[ids] = spatial_norm(source[b, j] - query[b, i])
-    return d
-
-
-# In ordinary FP32 direct cdist, subtraction, square, sum and sqrt may
-# reverse very close but differently rounded distances. This narrow band
-# is a candidate selector, not a tolerance for treating neighbors as
-# equal. It is deliberately wider than a few normal FP32 ulps. It also
-# catches local near-ULP reversals after MM/auto/near-zero recovery, but
-# is not a general error bound for reduced-precision MM.
-_KNN_ORDER_BAND = 8.0 * torch.finfo(torch.float32).eps
-
-
-def _knn_order_upper(values, near, query_magnitude=None, mm_factor=None):
-    if not near:
-        return values
-    relative = _KNN_ORDER_BAND
-    if query_magnitude is not None:
-        # In the MM identity the roundoff of squared terms depends on
-        # their coordinate scale, not just the separation. A nearby
-        # omitted record may therefore differ by more than a few ulps
-        # of the reported distance. Use a row-local magnitude estimate
-        # and the triangle relation |source| <= |query| + distance.
-        # This is a candidate band, not a proof for every matmul backend.
-        safe = torch.where((values > 0) & torch.isfinite(values), values, 1.0)
-        ratio = (query_magnitude / safe).clamp_max(1.0 / mm_factor)
-        mm_relative = _KNN_ORDER_BAND * (1.0 + ratio).square()
-        # EC-75 has already recomputed pairs well inside the query's
-        # near-zero recovery band. Keep the wider band at its boundary
-        # so an unrepaired nearby candidate is not excluded prematurely.
-        direct = values < (query_magnitude * (0.9 * mm_factor))
-        relative = torch.where(direct, _KNN_ORDER_BAND, mm_relative)
-    return (values + values * relative).clamp_max(
-        torch.finfo(torch.float32).max)
-
-
-def _knn_order_groups(d, values, indices, query_mask, k, *, near,
-                      query_magnitude=None, mm_factor=None):
-    """Compact selected close groups, including omitted cutoff candidates.
-
-    A group is encoded by the flat slot of its first selected value.
-    Adjacent qualifying values form a contiguous group; the last group
-    additionally includes every omitted candidate within the cutoff
-    band. A group with only equal raw values is exactly the EC-78 case.
-    No [B,Q,M,K] comparison or dense coordinate-difference buffer.
-    """
-    eligible = ((values > 0) & torch.isfinite(values)
-                & query_mask[..., None])
-    upper = _knn_order_upper(values, near, query_magnitude, mm_factor)
-    adjacent = ((values[..., 1:] <= upper[..., :-1])
-                & eligible[..., 1:] & eligible[..., :-1])
-    end = torch.zeros_like(eligible[..., :1])
-    tied = (torch.cat((adjacent, end), dim=-1)
-            | torch.cat((end, adjacent), dim=-1))
-    extra = None
-    sources = d.shape[-1]
-    if k < sources:
-        boundary = (d <= upper[..., -1:] if near else d == values[..., -1:])
-        boundary &= eligible[..., -1:]
-        # Every omitted finite positive value must be >= the cutoff.
-        # Clear selected source identities, not just equal coordinates.
-        # With a positive finite cutoff the remaining entries are valid:
-        # invalid sources were set to inf and the upper bound is finite.
-        boundary.scatter_(-1, indices, False)
-        # Every member of a multi-slot last group is already marked.
-        # Only a singleton at the cutoff still needs to be marked.
-        tied[..., -1:] |= boundary.any(dim=-1, keepdim=True)
-        extra = torch.nonzero(boundary.reshape(-1), as_tuple=False).flatten()
-        del boundary
-
-    slots = torch.nonzero(tied.reshape(-1), as_tuple=False).flatten()
-    if slots.numel() == 0:
-        return None
-    starts = torch.cat((torch.ones_like(eligible[..., :1]), ~adjacent), dim=-1)
-    positions = torch.arange(k, device=values.device)
-    first = torch.where(starts, positions, 0).cummax(dim=-1).values.reshape(-1)
-    row = slots // k
-    group = row * k + first[slots]
-    ids = indices.reshape(-1)[slots]
-    rounded = values.reshape(-1)[slots]
-    if extra is not None and extra.numel():
-        extra_row, extra_id = extra // sources, extra % sources
-        last = extra_row * k + (k - 1)
-        group = torch.cat((group, extra_row * k + first[last]))
-        row = torch.cat((row, extra_row))
-        ids = torch.cat((ids, extra_id))
-        rounded = torch.cat((rounded, d.reshape(-1)[extra]))
-    return group, row, ids, rounded
-
-
-def _knn_order_keys(query, source, values, group, row, ids):
-    """Two scalar FP32 key words per candidate, bounded coordinate work."""
-    # A shared exponent is required even when nearby rounded distances
-    # straddle a binary exponent boundary. The first selected slot is
-    # common to every member, including candidates omitted by native topk.
-    power = torch.frexp(values.reshape(-1)[group]).exponent
-    high = torch.empty(group.shape, dtype=values.dtype, device=values.device)
-    low = torch.empty_like(high)
-    queries = query.shape[1]
-    for start in range(0, ids.numel(), _KNN_REPAIR_CHUNK):
-        stop = min(start + _KNN_REPAIR_CHUNK, ids.numel())
-        r = row[start:stop]
-        b, i = r // queries, r % queries
-        h, l = spatial_squared_distance_key(
-            source[b, ids[start:stop]], query[b, i], power[start:stop])
-        high[start:stop], low[start:stop] = h, l
-    return high, low, power
-
-
-def _knn_bad_groups(values, group, bad):
-    flags = torch.zeros(values.numel(), dtype=torch.int32, device=values.device)
-    flags.scatter_reduce_(0, group, bad.to(torch.int32),
-                          reduce="amax", include_self=True)
-    return flags[group] != 0
-
-
-def _knn_refine_ties(query, source, values, indices, groups, k, *, keys=None):
-    if groups is None:
-        return values, indices
-    group, row, ids, _ = groups
-    if keys is None:
-        high, low, _ = _knn_order_keys(query, source, values, group, row, ids)
-    else:
-        high, low = keys
-    # If exceptional backend arithmetic makes a key nonfinite, leave
-    # the entire equal-distance group in its original topk order.
-    unsafe = _knn_bad_groups(values, group,
-                              ~torch.isfinite(high) | ~torch.isfinite(low))
-    high = high.masked_fill(unsafe, 0)
-    low = low.masked_fill(unsafe, 0)
-
-    # Stable lexicographic sort: group, high word, low word. Original
-    # selected slots precede omitted records, so genuinely equal keys
-    # preserve the current native topk priority.
-    order = low.argsort(stable=True)
-    order = order[high[order].argsort(stable=True)]
-    order = order[group[order].argsort(stable=True)]
-    groups = group[order]
-    rank = torch.arange(order.numel(), device=values.device)
-    begins = torch.cat((torch.ones_like(groups[:1], dtype=torch.bool),
-                        groups[1:] != groups[:-1]))
-    rank = rank - torch.where(begins, rank, 0).cummax(dim=0).values
-    keep = rank < (k - groups.remainder(k))
-    destination = groups[keep] + rank[keep]
-    refined = indices.contiguous().view(-1)
-    refined[destination] = ids[order[keep]]
-    return values, refined.reshape_as(indices)
+    # Compact at most one block of candidate slots at a time. Dense
+    # coincident scans need no additional full int64 pair-index bank.
+    near = near.reshape(-1)
+    for start in range(0, near.numel(), _MM_DISTANCE_CHUNK):
+        slots = near[start:start + _MM_DISTANCE_CHUNK].nonzero().flatten() + start
+        if slots.numel():
+            row, j = slots // sources, slots % sources
+            b, i = row // queries, row % queries
+            flat[slots] = spatial_norm(source[b, j] - query[b, i])
+    return distance
 
 
 @torch.no_grad()
-def _knn_topk(distance, query, source, query_mask, source_mask, k, *,
-              distance_mode="direct"):
-    """Repair close positive groups before K selection.
+def _query_knn_chunk(query, source, query_mask, source_mask, k, *, distance_mode):
+    """Shared static KNN block for GC and cross-level interpolation.
 
-    A rounded tie need not be a tie in physical FP32 distance: cdist can
-    round two different stored-coordinate norms to the same value even
-    when their correctly rounded norms differ. Restore all eligible
-    groups, not only groups containing different original values.
-    Re-select only when a safe physical value actually changes.
-
-    Return the selected distances, indices and a per-selected-edge flag
-    identifying safely restored physical distances. The flag follows the
-    source identity through the second topk and final tie refinement.
-    Consumers can reuse these distances for descriptors and interpolation
-    rather than discard their recovered low bits by recomputing a rounded
-    coordinate difference. Ordinary edges retain their original path.
+    Inputs are sanitized FP32 coordinates. Check every real pair before
+    topk, even outside K; invalid slots cannot hide a numerical failure.
+    Native sorted topk supplies the maximum-K prefix, with no extra
+    ordering for equal FP32 distances. Padding always has safe index 0
+    and zero distance. The caller collects error flags across chunks.
     """
-    d = distance.masked_fill_(~source_mask[:, None, :], torch.inf)
-    values, indices = d.topk(k, dim=-1, largest=False, sorted=True)
-    uses_mm = _knn_uses_mm(query, source, distance_mode)
-    qmag = query.abs().amax(dim=-1, keepdim=True) if uses_mm else None
-    mm_factor = _knn_mm_recovery_factor() if uses_mm else None
-    groups = _knn_order_groups(d, values, indices, query_mask, k, near=True,
-                               query_magnitude=qmag, mm_factor=mm_factor)
-    if groups is None:
-        return values, indices, torch.zeros_like(values, dtype=torch.bool)
-
-    group, row, ids, rounded = groups
-    high, low, power = _knn_order_keys(query, source, values, group, row, ids)
-    restored = torch.empty_like(high)
-    for start in range(0, ids.numel(), _KNN_REPAIR_CHUNK):
-        stop = min(start + _KNN_REPAIR_CHUNK, ids.numel())
-        restored[start:stop] = spatial_distance_from_key(
-            high[start:stop], low[start:stop], power[start:stop])
-    # A nonfinite key/norm or a changed zero/positive decision makes the
-    # whole group unsafe. Preserve the existing physical distances.
-    unsafe = _knn_bad_groups(values, group,
-        ~torch.isfinite(high) | ~torch.isfinite(low) |
-        ~torch.isfinite(restored) | (restored <= 0))
-    changes = (~unsafe) & (restored != rounded)
-    # Retain exact original selected priorities if there is no physical
-    # change. Pure rounded ties can reuse their already computed keys;
-    # mixed near groups may only reorder within equal physical values.
-    changed = bool(changes.any())
-    pure_ties = not changed and bool((rounded == values.reshape(-1)[group]).all())
-    del changes, power
-    queries = query.shape[1]
-    b, i = row // queries, row % queries
-    if changed:
-        # Update the owned buffer in source identity space, including
-        # omitted cutoff candidates, before selecting the global prefix.
-        d[b, i, ids] = torch.where(unsafe, rounded, restored)
-    del restored, rounded, group, row
-    if changed:
-        del groups, high, low
-        values, indices = d.topk(k, dim=-1, largest=False, sorted=True)
-        ties = _knn_order_groups(d, values, indices, query_mask, k, near=False)
-        values, indices = _knn_refine_ties(query, source, values, indices, ties, k)
-        del ties
-    elif pure_ties:
-        values, indices = _knn_refine_ties(
-            query, source, values, indices, groups, k, keys=(high, low))
-        del groups, high, low
-    else:
-        del groups, high, low
-        ties = _knn_order_groups(d, values, indices, query_mask, k, near=False)
-        values, indices = _knn_refine_ties(query, source, values, indices, ties, k)
-        del ties
-
-    # This temporary one-byte flag per pair is allocated only for blocks
-    # with candidate groups, after tie selection, and is not retained as
-    # a dense matrix. Gathering by the FINAL source index is necessary:
-    # neither old slot positions nor group positions survive reselection.
-    marked = torch.zeros(d.shape, dtype=torch.bool, device=d.device)
-    marked[b, i, ids] = ~unsafe
-    return values, indices, marked.gather(-1, indices)
+    with fp32(source):
+        distance = _knn_distances(query, source, query_mask, source_mask,
+                                  distance_mode=distance_mode)
+        failed = (~torch.isfinite(distance) & source_mask[:, None, :] &
+                  query_mask[..., None]).any()
+        distance.masked_fill_(~source_mask[:, None, :], torch.inf)
+        values, indices = distance.topk(k, dim=-1, largest=False, sorted=True)
+        valid = (gather_tokens(source_mask[..., None], indices).squeeze(-1) &
+                 query_mask[..., None])
+        return (indices.masked_fill(~valid, 0), values.masked_fill(~valid, 0),
+                valid, failed)
 
 
 @dataclass(frozen=True)
@@ -629,34 +375,22 @@ class Neighborhood:
             self.source_xyz = source_xyz.float().masked_fill(~source_mask[..., None], 0)
             self.anchor_xyz = anchor_xyz.float().masked_fill(~anchor_mask[..., None], 0)
             k = min(max_neighbors, source_xyz.shape[1])
-            repair_direct = _direct_knn_repair_possible(self.anchor_xyz, self.source_xyz, distance_mode)
-            indices, distances, masks, refined_masks, numeric_errors = [], [], [], [], []
+            indices, distances, masks, numeric_errors = [], [], [], []
             for start in range(0, anchor_xyz.shape[1], query_chunk):
                 end = min(start + query_chunk, anchor_xyz.shape[1])
-                d = _knn_distances(self.anchor_xyz[:, start:end], self.source_xyz,
-                                   anchor_mask[:, start:end], source_mask,
-                                   distance_mode=distance_mode, repair_direct=repair_direct)
-                # A true non-finite distance is a computation failure, not
-                # an absent point. Accumulate error flags across query chunks.
-                numeric_errors.append((~torch.isfinite(d) & source_mask[:, None, :] &
-                                       anchor_mask[:, start:end, None]).any())
-                d, idx, refined = _knn_topk(
-                    d, self.anchor_xyz[:, start:end], self.source_xyz,
+                idx, d, valid, failed = _query_knn_chunk(
+                    self.anchor_xyz[:, start:end], self.source_xyz,
                     anchor_mask[:, start:end], source_mask, k,
                     distance_mode=distance_mode)
-                # Use the actual source identity and mask, not its coordinate.
-                src_valid = gather_tokens(source_mask[..., None], idx).squeeze(-1)
-                valid = src_valid & anchor_mask[:, start:end, None]
-                indices.append(idx.masked_fill(~valid, 0))
-                distances.append(d.masked_fill(~valid, 0))
+                indices.append(idx)
+                distances.append(d)
                 masks.append(valid)
-                refined_masks.append(refined & valid)
+                numeric_errors.append(failed)
             if torch.stack(numeric_errors).any().item():
                 raise FloatingPointError("non-finite FP32 KNN distance")
             self.indices = torch.cat(indices, dim=1)
             self.distances = torch.cat(distances, dim=1)
             self.valid = torch.cat(masks, dim=1)
-            self.refined_distance_mask = torch.cat(refined_masks, dim=1)
 
     @classmethod
     def same_set(cls, xyz, mask, *, max_neighbors, query_chunk, distance_mode="direct",
@@ -685,10 +419,6 @@ class Neighborhood:
             else:
                 delta = delta.masked_fill(~valid[..., None], 0)
             distance = spatial_norm(delta)
-            # Reuse safely restored physical norms. Recomputing only a
-            # rounded FP32 delta would otherwise lose the key correction.
-            distance = torch.where(self.refined_distance_mask[:, start:end, :k],
-                                   self.distances[:, start:end, :k], distance)
         return idx, delta, distance, valid
 
     def iter_message_geometry(self, prepared: PreparedNeighborhood, start: int,

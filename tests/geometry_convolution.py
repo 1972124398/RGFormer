@@ -815,288 +815,95 @@ class TestNeighborhood(unittest.TestCase):
                         torch.testing.assert_close(raw_distances[0], expected_d,
                                                    atol=0., rtol=2e-6)
 
-    def test_close_unequal_knn_order_and_physical_radius(self):
-        """Adjacent but unequal FP32 cdist values can reverse real distances."""
-        generator = torch.Generator().manual_seed(7901)
-        n = 1024
-        q = (torch.rand(n, 1, 3, generator=generator) - .5) * .5
-        s = torch.rand(n, 1, 3, generator=generator) - .5
-        t = s.clone()
-        for axis in range(3):
-            direction = torch.where(torch.rand(n, 1, generator=generator) > .5,
-                                    torch.inf, -torch.inf)
-            t[:, :, axis] = torch.nextafter(s[:, :, axis], direction)
-        # Fixed counterexamples cover ordinary direct and a wider MM
-        # cancellation error; do not require another backend to reproduce
-        # exactly the same erroneous cdist rounding.
-        fixed_q = torch.tensor([[[.09694600105285645, .24878662824630737, -.14966148138046265]],
-                                [[-.2180219292640686, -.036029040813446045, -.144750714302063]],
-                                [[.0, .0, .0]],
-                                [[-.1262935996055603, .21044760942459106, .2229718267917633]]])
-        fixed_s = torch.tensor([[[-.2497130036354065, .05005645751953125, -.2305353879928589]],
-                                [[-.3574042320251465, -.40758323669433594, .1171807050704956]],
-                                [[.5, 0., 0.]],
-                                [[-.10500270128250122, .23595452308654785, .2605302929878235]]])
-        fixed_t = torch.tensor([[[-.2497129887342453, .05005646124482155, -.23053540289402008]],
-                                [[-.3574042022228241, -.4075832664966583, .11718069761991501]],
-                                [[torch.nextafter(torch.tensor(.5), torch.tensor(0.)).item(), 0., 0.]],
-                                [[-.10500269383192062, .23595450818538666, .2605303227901459]]])
-        q, s, t = (torch.cat((fixed, random)) for fixed, random in
-                   ((fixed_q, q), (fixed_s, s), (fixed_t, t)))
-        ref = (torch.cat((s, t), dim=1).double() - q.double()).norm(dim=-1)
-        unequal = ref[:, 0] != ref[:, 1]
-        q, s, t, ref = q[unequal], s[unequal], t[unequal], ref[unequal]
-        # Include self, two close candidates, a distinct farther point,
-        # a reversed source order in alternating rows and NaN padding.
+    def test_native_knn_prefix_masks_and_relative_geometry(self):
+        # Native direct topk is the reference, including ordinary ties.
+        # Distinct records at coincident coordinates remain independent.
         for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
-            bf16 = device == "cpu" or torch.cuda.is_bf16_supported()
-            for mode in ("direct", "mm", "auto"):
-                with self.subTest(device=device, mode=mode):
-                    capacity = 30 if mode == "auto" else 5
-                    xyz = torch.full((q.shape[0], capacity, 3), float("nan"),
-                                     device=device)
-                    xyz[:, :1] = q.to(device)
-                    xyz[:, 1:2] = s.to(device)
-                    xyz[:, 2:3] = t.to(device)
-                    xyz[1::2, 1:3] = xyz[1::2, 1:3].flip(1)
-                    xyz[:, 3] = (q[:, 0] + torch.tensor([2., 1., 1.])).to(device)
-                    sm = torch.arange(capacity, device=device)[None, :] < 4
-                    sm = sm.expand(xyz.shape[0], -1).clone()
-                    qm = torch.ones((xyz.shape[0], 1), dtype=torch.bool, device=device)
-                    ids = torch.zeros_like(qm, dtype=torch.long)
-                    anchor = xyz[:, :1]
-                    truth = (xyz[:, None, :4].double() - anchor[:, :, None].double()).norm(dim=-1)
-                    expected = truth.argsort(dim=-1)
-                    # Check cutoff AND the complete maximum-K prefix; the
-                    # last group must bring in omitted close candidates.
-                    for k in (2, 3, 4):
-                        with patch("rgformer.neighborhood._KNN_REPAIR_CHUNK", 257), \
-                             torch.autocast(device_type=device, dtype=torch.bfloat16,
-                                            enabled=bf16 and k == 2):
-                            g = Neighborhood(xyz, sm, anchor, qm, ids,
-                                max_neighbors=k, query_chunk=1, distance_mode=mode)
-                        self.assertTrue(torch.equal(g.indices, expected[..., :k]))
-                        selected = truth.gather(-1, g.indices).float()
-                        torch.testing.assert_close(g.distances, selected, rtol=3e-6, atol=0)
-                        self.assertTrue((g.distances[..., 1:] >= g.distances[..., :-1]).all())
-                        if k == 2:
-                            # In a real neighborhood with one anchor the
-                            # radius is exactly its corrected Kth distance.
-                            scale = g.prepare([2], radius_factor=1.,
-                                              use_eigenvalues=False,
-                                              message_chunk=1).scales[0]
-                            self.assertTrue(torch.equal(scale.radius, g.distances[:, 0, 1]))
-                            self.assertTrue(scale.mask.all())
-                    # Real GC path: two query chunks, two scales and an
-                    # invalid anchor. Keep a small actual feature graph.
-                    a = xyz[:3]
-                    m = sm[:3]
-                    am = torch.tensor([[True, False], [True, False], [False, False]],
-                                      device=device)
-                    anchors = a[:, :1].expand(-1, 2, -1).masked_fill(~am[..., None], float("nan"))
-                    center = torch.zeros_like(am, dtype=torch.long)
-                    g = Neighborhood(a, m, anchors, am, center,
-                        max_neighbors=3, query_chunk=1, distance_mode=mode)
-                    self.assertTrue(torch.equal(g.indices[:2, 0], expected[:2, 0, :3]))
-                    gc = GeometryConvolution(4, 4, [2, 3], gc_config(radius_factor=1.)).to(device)
-                    x = torch.linspace(-1, 1, a.shape[0] * capacity * 4, device=device)
-                    x = x.reshape(a.shape[0], capacity, 4).masked_fill(~m[..., None], float("nan"))
-                    x.requires_grad_()
-                    with torch.autocast(device_type=device, dtype=torch.bfloat16, enabled=bf16):
-                        y = gc(x, g, message_chunk=1)
-                    self.assertTrue(y.isfinite().all())
-                    self.assertEqual(y[~am].count_nonzero().item(), 0)
-                    y.float().square().mean().backward()
-                    self.assertTrue(x.grad.isfinite().all())
-                    self.assertEqual(x.grad[~m].count_nonzero().item(), 0)
-                    self.assertTrue(all(p.grad is None or p.grad.isfinite().all()
-                                        for p in gc.parameters()))
+            source = torch.tensor([
+                [[0.,0.,0.], [1.,0.,0.], [1.,0.,0.], [0.,2.,0.],
+                 [0.,0.,4.], [float("nan"),0.,0.]],
+                [[-2.,0.,0.], [3.,0.,0.], [0.,0.,0.], [0.,0.,0.],
+                 [0.,0.,0.], [float("nan"),0.,0.]],
+                [[float("nan"),0.,0.]] * 6], device=device)
+            sm = torch.tensor([[1,1,1,1,1,0],[1,1,0,0,0,0],[0]*6],
+                              dtype=torch.bool, device=device)
+            query = torch.tensor([[[0.,0.,0.],[0.,1.,0.],[float("nan"),0.,0.]],
+                                  [[-1.,0.,0.],[2.,0.,0.],[float("nan"),0.,0.]],
+                                  [[0.,0.,0.]] * 3], device=device)
+            qm = torch.tensor([[1,1,0],[1,1,0],[1,1,0]],
+                              dtype=torch.bool, device=device)
+            ids = torch.zeros_like(qm, dtype=torch.long)
+            clean_s = source.masked_fill(~sm[..., None], 0)
+            clean_q = query.masked_fill(~qm[..., None], 0)
+            reference = torch.cdist(clean_q, clean_s,
+                                    compute_mode="donot_use_mm_for_euclid_dist")
+            reference.masked_fill_(~sm[:, None, :], torch.inf)
+            for chunk in (1, 2, 8):
+                with torch.autocast(device_type=device, dtype=torch.bfloat16,
+                                    enabled=(device == "cpu" and chunk == 2)):
+                    g = Neighborhood(source, sm, query, qm, ids,
+                                     max_neighbors=8, query_chunk=chunk)
+                    expected_d, _ = reference.topk(6, largest=False, sorted=True)
+                    expected_valid = torch.isfinite(expected_d) & qm[..., None]
+                    torch.testing.assert_close(g.distances,
+                        expected_d.masked_fill(~expected_valid, 0), rtol=0., atol=0.)
+                    self.assertEqual(g.distances.dtype, torch.float32)
+                    self.assertTrue(torch.equal(g.valid, expected_valid))
+                    self.assertEqual(g.indices[~g.valid].count_nonzero().item(), 0)
+                    self.assertEqual(set(g.indices[0, 0, :3].tolist()), {0,1,2})
+                    for k in (1, 3, 8):
+                        idx, delta, d, valid = g.raw_edges(0, 3, k)
+                        length = min(k, 6)
+                        self.assertTrue(torch.equal(idx, g.indices[..., :length]))
+                        batch = torch.arange(clean_s.shape[0], device=device)[:, None, None]
+                        expected_delta = (clean_s[batch, idx] -
+                                          clean_q[..., None, :]).masked_fill(
+                                              ~valid[..., None], 0)
+                        torch.testing.assert_close(delta, expected_delta)
+                        torch.testing.assert_close(d, expected_delta.norm(dim=-1))
+                        self.assertEqual(d[~valid].count_nonzero().item(), 0)
 
-    def test_rounded_tie_restores_physical_radius_and_raw_edges(self):
-        """A correct index order alone does not repair the GC radius mask."""
+    def test_direct_rounded_cutoff_uses_native_topk(self):
         for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
-            bf16 = device == "cpu" or torch.cuda.is_bf16_supported()
-            for mode in ("direct", "mm", "auto"):
-                with self.subTest(device=device, mode=mode):
-                    # Binary rescaling keeps the counterexample inside
-                    # normal normalized coordinates without changing its
-                    # rounded-distance behavior.
-                    q = torch.tensor([.24466651678085327, .22365278005599976,
-                                      .17037928104400635], device=device) / 8
-                    far = torch.tensor([.33123308420181274, -.45796942710876465,
-                                        .472848117351532], device=device) / 8
-                    near = torch.tensor([.33123311400413513, -.45796939730644226,
-                                         .47284814715385437], device=device) / 8
-                    close = (near.double() - q.double()).norm().float()
-                    distant = (far.double() - q.double()).norm().float()
-                    self.assertGreater(distant.item(), close.item())
-                    a = torch.tensor([.375, 0., 0.], device=device)
-                    b = -a
-                    offset = torch.zeros_like(a)
-                    offset[1] = close
-                    capacity = 30 if mode == "auto" else 10
-                    xyz = torch.full((2, capacity, 3), float("nan"), device=device)
-                    xyz[0, :9] = torch.stack((q, far, near, a, a+offset, a-offset,
-                                              b, b+offset, b-offset))
-                    sm = torch.zeros((2, capacity), dtype=torch.bool, device=device)
-                    sm[0, :9] = True
-                    ci = torch.tensor([[0, 3, 6, 0], [0, 0, 0, 0]], device=device)
-                    am = torch.tensor([[True, True, True, False],
-                                       [True, False, False, False]], device=device)
-                    anchors = xyz.gather(1, ci[..., None].expand(-1, -1, 3))
-                    anchors = anchors.masked_fill(~am[..., None], float("nan"))
-                    truth = (xyz[0, None, :9].double()
-                             - anchors[0, :3, None].double()).norm(dim=-1)
-                    for chunk in (1, 4):
-                        for k in (2, 3):
-                            with patch("rgformer.neighborhood._KNN_REPAIR_CHUNK", 2), \
-                                 torch.autocast(device_type=device, dtype=torch.bfloat16,
-                                                enabled=bf16 and chunk == 1):
-                                g = Neighborhood(xyz, sm, anchors, am, ci,
-                                    max_neighbors=k, query_chunk=chunk, distance_mode=mode)
-                            self.assertEqual(g.indices[0, 0].tolist(), [0, 2, 1][:k])
-                            physical = truth.gather(-1, g.indices[0, :3]).float()
-                            # Exact stored FP32 distance for these fixed
-                            # examples, not a loose ordering-only tolerance.
-                            self.assertTrue(torch.equal(g.distances[0, :3], physical))
-                            self.assertTrue(torch.equal(g.raw_edges(0, 4)[2][0, :3], physical))
-                            self.assertTrue(g.refined_distance_mask[0, :3, 1:].all())
-                            self.assertFalse(g.refined_distance_mask[~g.valid].any())
-                            scale = g.prepare([k], radius_factor=1.,
-                                              use_eigenvalues=True, message_chunk=chunk).scales[0]
-                            self.assertEqual(scale.radius[0].item(), close.item())
-                            self.assertTrue(torch.equal(scale.mask[0, :3],
-                                                        physical <= close))
-                            self.assertEqual(scale.mask[0, 0].sum().item(), 2)
-                            self.assertEqual(scale.stats[0, 0, 0].item(),
-                                             torch.tensor(2. / k).item())
-                            self.assertFalse(scale.mask[1].any())
-                            if k != 3:
-                                continue
-                            # The excluded farther feature must receive
-                            # no gradient through the actual GC, while
-                            # the admitted near feature participates.
-                            gc = GeometryConvolution(4, 4, [3], gc_config(
-                                radius_factor=1.)).to(device)
-                            x = torch.linspace(-1, 1, 2*capacity*4, device=device)
-                            x = x.reshape(2, capacity, 4).masked_fill(
-                                ~sm[..., None], float("nan")).requires_grad_()
-                            with torch.autocast(device_type=device, dtype=torch.bfloat16,
-                                                enabled=bf16 and chunk == 1):
-                                y = gc(x, g, message_chunk=chunk)
-                            self.assertTrue(y.isfinite().all())
-                            self.assertEqual(y[~am].count_nonzero().item(), 0)
-                            y.float().square().sum().backward()
-                            self.assertTrue(x.grad.isfinite().all())
-                            self.assertEqual(x.grad[0, 1].count_nonzero().item(), 0)
-                            self.assertGreater(x.grad[0, 2].abs().sum().item(), 0.)
-                            self.assertEqual(x.grad[~sm].count_nonzero().item(), 0)
-                            self.assertTrue(all(p.grad is None or p.grad.isfinite().all()
-                                                for p in gc.parameters()))
+            source = torch.tensor([[[0.,0.,0.], [1.,2**-12,0.],
+                                    [1.,2**-13,0.], [1.,0.,0.],
+                                    [1.,2**-14,0.], [2.,0.,0.]]], device=device)
+            mask = torch.ones(1, 6, dtype=torch.bool, device=device)
+            query = source[:, :1]
+            ids = torch.zeros(1, 1, dtype=torch.long, device=device)
+            d = torch.cdist(query, source,
+                            compute_mode="donot_use_mm_for_euclid_dist")
+            for k in (2, 4, 6):
+                expected_d, expected_idx = d.topk(k, largest=False, sorted=True)
+                g = Neighborhood(source, mask, query, mask[:, :1], ids,
+                                 max_neighbors=k, query_chunk=1)
+                torch.testing.assert_close(g.distances, expected_d, rtol=0., atol=0.)
+                self.assertTrue(torch.equal(g.indices, expected_idx))
+                _, delta, physical, _ = g.raw_edges(0, 1)
+                torch.testing.assert_close(delta[0, 0],
+                    source[0, expected_idx[0, 0]] - query[0, 0])
+                torch.testing.assert_close(physical, delta.norm(dim=-1))
 
-    def test_positive_rounded_knn_ties_at_cutoff_and_inside_prefix(self):
-        """Distinct nonzero distances can share a rounded FP32 cdist value."""
+    def test_auto_query_threshold_and_tail_keep_near_identity(self):
+        # With a small source, auto selects MM for the 26-row block but
+        # direct for its tail. Normal near-coincident identities must survive
+        # both, including a genuine zero and a distinct nearby source.
         for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
-            bf16 = device == "cpu" or torch.cuda.is_bf16_supported()
-            for mode in ("direct", "mm", "auto"):
-                with self.subTest(device=device, mode=mode):
-                    n = 30 if mode == "auto" else 12
-                    points = torch.tensor([
-                        [0., 0., 0.], [1., 2**-12, 0.], [1., 2**-13, 0.],
-                        [1., 0., 0.], [1., 2**-14, 0.],
-                        [2., 2**-11, 0.], [2., 2**-12, 0.],
-                        [2., 0., 0.], [2., 2**-13, 0.]], device=device)
-                    perm = torch.tensor([8, 4, 2, 5, 0, 6, 1, 7, 3], device=device)
-                    src = torch.full((3, n, 3), float("nan"), device=device)
-                    src[0, :9], src[1, :9] = points, points[perm]
-                    sm = torch.zeros((3, n), dtype=torch.bool, device=device)
-                    sm[:2, :9] = True
-                    ids = torch.tensor([[0, 0, 0], [4, 4, 0], [0, 0, 0]], device=device)
-                    qm = torch.tensor([[True, True, False], [True, False, False],
-                                       [True, False, False]], device=device)
-                    q = src.gather(1, ids[..., None].expand(-1, -1, 3))
-                    q = q.masked_fill(~qm[..., None], float("nan"))
-                    ref = (src[:2, None, :9].double() - q[:2, :1, None].double()).norm(dim=-1)
-                    expected = ref.argsort(dim=-1).squeeze(1)
-                    self.assertEqual(expected[0].tolist(), [0, 3, 4, 2, 1, 7, 8, 6, 5])
-                    # This input is an actual positive cdist tie, not a
-                    # near-zero repair. Check the ordinary direct kernel.
-                    raw = torch.cdist(q[:1, :1], src[:1, :9],
-                        compute_mode="donot_use_mm_for_euclid_dist")
-                    self.assertEqual(raw[0, 0].tolist(), [0., 1., 1., 1., 1., 2., 2., 2., 2.])
-                    # Exercise multiple tie groups, two real samples, query
-                    # chunks, cutoff with omitted candidates, and complete K.
-                    # The small temporary chunk forces a tie group to span
-                    # compensation blocks without changing the result.
-                    for chunk in (1, 8):
-                        for k in (2, 7, n):
-                            with patch("rgformer.neighborhood._KNN_REPAIR_CHUNK", 3), \
-                                 torch.autocast(device_type=device, dtype=torch.bfloat16,
-                                                enabled=bf16 and chunk == 1):
-                                g = Neighborhood(src, sm, q, qm, ids, max_neighbors=k,
-                                                 query_chunk=chunk, distance_mode=mode)
-                            length = min(k, 9)
-                            for b, i in ((0, 0), (0, 1), (1, 0)):
-                                self.assertTrue(torch.equal(g.indices[b, i, :length],
-                                                            expected[b, :length]))
-                                self.assertEqual(g.valid[b, i].sum().item(), length)
-                            self.assertFalse(g.valid[~qm].any())
-                            self.assertFalse(g.valid[2].any())
-                            self.assertEqual(g.indices[~g.valid].count_nonzero().item(), 0)
-                            if k != 7:
-                                continue
-                            gc = GeometryConvolution(4, 4, [2, 7], gc_config(radius_factor=1.)).to(device)
-                            prepared = gc.prepare(g, chunk)
-                            for scale in prepared.scales:
-                                self.assertEqual(scale.mask[0, 0].sum().item(), scale.k)
-                                self.assertEqual(scale.stats[2].count_nonzero().item(), 0)
-                                self.assertTrue(scale.stats.isfinite().all())
-                                self.assertEqual(scale.radius[0].item(), 1. if scale.k == 2 else 2.)
-                                # The geometry of the selected true neighbor
-                                # identities feeds RMS and all six moments.
-                                rel = (src[0, expected[0, :scale.k]].double()
-                                       - q[0, 0].double()) / scale.rms[0, 0, 0].double()
-                                centered = rel - rel.mean(0)
-                                cov = centered.T @ centered / scale.k
-                                moments = torch.stack((cov[0,0], cov[1,1], cov[2,2],
-                                    cov[0,1], cov[0,2], cov[1,2], cov.trace())).float()
-                                torch.testing.assert_close(scale.stats[0, 0, 5:12],
-                                                           moments, rtol=3e-5, atol=1e-8)
-                            x = torch.linspace(-1., 1., 3*n*4, device=device).reshape(3,n,4)
-                            x = x.masked_fill(~sm[..., None], float("nan")).requires_grad_()
-                            with torch.autocast(device_type=device, dtype=torch.bfloat16,
-                                                enabled=bf16 and chunk == 1):
-                                y = gc(x, g, message_chunk=chunk)
-                            self.assertTrue(y.isfinite().all())
-                            self.assertEqual(y[~qm].count_nonzero().item(), 0)
-                            y.float().square().mean().backward()
-                            self.assertTrue(x.grad.isfinite().all())
-                            self.assertEqual(x.grad[~sm].count_nonzero().item(), 0)
-                            self.assertTrue(all(p.grad is None or p.grad.isfinite().all()
-                                                for p in gc.parameters()))
-                    # True geometric ties and independent duplicate records
-                    # retain this same backend's original topk choice/order.
-                    tied = torch.tensor([[[0.,0.,0.], [1.,0.,0.], [-1.,0.,0.],
-                                          [0.,1.,0.], [1.,0.,0.]]], device=device)
-                    mask = torch.ones((1, 5), dtype=torch.bool, device=device)
-                    for k in (1, 2, 3, 5):
-                        direct = Neighborhood(tied, mask, tied[:, :1], mask[:, :1],
-                            torch.zeros((1,1), dtype=torch.long, device=device),
-                            max_neighbors=k, query_chunk=1, distance_mode=mode)
-                        d = torch.cdist(tied[:, :1], tied, compute_mode={
-                            "direct": "donot_use_mm_for_euclid_dist",
-                            "mm": "use_mm_for_euclid_dist",
-                            "auto": "use_mm_for_euclid_dist_if_necessary"}[mode])
-                        self.assertTrue(torch.equal(direct.indices, d.topk(k, largest=False).indices))
-            # Subtraction rounding alone can also hide a nonzero distance
-            # difference: the stored query is slightly closer to +1 than -1.
-            xyz = torch.tensor([[[2**-26, 0., 0.], [-1., 0., 0.],
-                                 [1., 0., 0.]]], device=device)
-            mask = torch.ones((1,3), dtype=torch.bool, device=device)
-            g = Neighborhood(xyz, mask, xyz[:, :1], mask[:, :1],
-                torch.zeros((1,1), dtype=torch.long, device=device),
-                max_neighbors=2, query_chunk=1, distance_mode="direct")
-            self.assertEqual(g.indices.tolist(), [[[0, 2]]])
+            source = torch.tensor([[[.75,.75,.75],[.75001,.75,.75],
+                                    [.75003,.75,.75],[.80,.75,.75]]], device=device)
+            q = source[:, :1].expand(1, 29, 3).clone()
+            q[:, 1::2, 0] = .750013
+            sm = torch.ones(1, 4, dtype=torch.bool, device=device)
+            qm = torch.ones(1, 29, dtype=torch.bool, device=device)
+            ids = torch.zeros_like(qm, dtype=torch.long)
+            reference = Neighborhood(source, sm, q, qm, ids, max_neighbors=2,
+                                     query_chunk=1, distance_mode="direct")
+            for chunk in (1, 26, 64):
+                g = Neighborhood(source, sm, q, qm, ids, max_neighbors=2,
+                                 query_chunk=chunk, distance_mode="auto")
+                self.assertTrue(torch.equal(g.indices, reference.indices))
+                torch.testing.assert_close(g.distances, reference.distances,
+                                           rtol=2e-6, atol=0.)
 
     def test_knn_modes_and_gc_on_normalized_geometry(self):
         """Real identities, radii and gradients across KNN modes and masks."""
@@ -1406,8 +1213,7 @@ class TestConvolutions(unittest.TestCase):
             with nb.fp32(g.source_xyz):
                 delta = (nb.gather_tokens(g.source_xyz, idx) -
                          g.anchor_xyz[:, start:end, None, :]).masked_fill(~valid[..., None], 0)
-                distance = torch.where(g.refined_distance_mask[:, start:end, :k],
-                                       g.distances[:, start:end, :k], spatial_norm(delta))
+                distance = spatial_norm(delta)
             return idx, delta, distance, valid
 
         for live, bf16, reuse, replay in (

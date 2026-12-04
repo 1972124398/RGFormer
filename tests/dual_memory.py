@@ -312,172 +312,40 @@ class TestObservationMemory(unittest.TestCase):
                                                        expected_w.reshape(-1))
                             torch.testing.assert_close(features.grad, grad, atol=0., rtol=2e-6)
 
-    def test_close_unequal_knn_interpolation_routes_actual_feature(self):
-        """An unequal rounded reversal must be fixed before interpolation."""
+    def test_native_tied_neighbors_route_selected_feature_gradients(self):
+        # No particular tie ordering is required: weights and gradients
+        # must follow whichever independent real records topk selected.
         for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
-            bf16 = device == "cpu" or torch.cuda.is_bf16_supported()
+            source = torch.tensor([[[0.,0.,0.],[0.,0.,0.],[0.,0.,0.],
+                                    [1.,0.,0.],[float("nan"),0.,0.]]], device=device)
+            sm = torch.tensor([[1,1,1,1,0]], dtype=torch.bool, device=device)
+            q = torch.tensor([[[0.,0.,0.],[.25,0.,0.],[float("nan"),0.,0.]]],
+                             device=device)
+            qm = torch.tensor([[1,1,0]], dtype=torch.bool, device=device)
             for mode in ("direct", "mm", "auto"):
-                with self.subTest(device=device, mode=mode):
-                    capacity = 30 if mode == "auto" else 5
-                    src = torch.full((3, capacity, 3), float("nan"), device=device)
-                    src[0,:3] = torch.tensor([
-                        [-.2497130036354065, .05005645751953125, -.2305353879928589],
-                        [-.2497129887342453, .05005646124482155, -.23053540289402008],
-                        [2., 1., 1.]], device=device)
-                    src[1,:3] = torch.tensor([
-                        [-.3574042320251465, -.40758323669433594, .1171807050704956],
-                        [-.3574042022228241, -.4075832664966583, .11718069761991501],
-                        [2., 1., 1.]], device=device)
-                    sm = torch.zeros((3,capacity), dtype=torch.bool, device=device)
-                    sm[:2,:3] = True
-                    q = torch.full((3,3,3), float("nan"), device=device)
-                    q[0,:2] = torch.tensor([.09694600105285645, .24878662824630737,
-                                           -.14966148138046265], device=device)
-                    q[1,:2] = torch.tensor([-.2180219292640686, -.036029040813446045,
-                                           -.144750714302063], device=device)
-                    q[2,0] = 0.
-                    qm = torch.tensor([[True, True, False], [True, True, False],
-                                       [True, False, False]], device=device)
-                    truth = (src[:2,None,:3].double() - q[:2,:2,None].double()).norm(dim=-1)
-                    for k in (1,2,3):
-                        d, ids = truth.topk(k, largest=False, sorted=True)
-                        w = d.reciprocal()
-                        w /= w.sum(-1, keepdim=True)
-                        for chunk in (1,4):
-                            with torch.autocast(device_type=device, dtype=torch.bfloat16,
-                                                enabled=bf16 and chunk == 1):
-                                plan = prepare_interpolation(q, qm, src, sm,
-                                    neighbors=k, query_chunk=chunk, distance_mode=mode)
-                                self.assertTrue(torch.equal(plan.indices[:2,:2], ids))
-                                torch.testing.assert_close(plan.weights[:2,:2], w.float(),
-                                                           rtol=3e-6, atol=0)
-                                x = torch.full((3,capacity,2), float("nan"), device=device)
-                                x[:2,:3] = torch.tensor([[3.,-2.], [17.,11.], [-5.,9.]], device=device)
-                                x.requires_grad_()
-                                y = interpolate_features(x, sm, plan, message_chunk=chunk)
-                            expected = (x.detach()[:2].gather(1, ids.reshape(2,-1,1)
-                                        .expand(-1,-1,2)).reshape(2,2,k,2).double()
-                                        * w[...,None]).sum(-2).float()
-                            torch.testing.assert_close(y[:2,:2], expected, rtol=3e-6, atol=1e-6)
-                            self.assertEqual(plan.valid.tolist(), [[True,True,False],
-                                            [True,True,False],[False,False,False]])
-                            self.assertEqual(y[~plan.valid].count_nonzero().item(), 0)
-                            y.sum().backward()
-                            grad = torch.zeros_like(x)
-                            grad[:2].scatter_add_(1, ids.reshape(2,-1,1).expand(-1,-1,2),
-                                                   w.float().reshape(2,-1,1).expand(-1,-1,2))
-                            torch.testing.assert_close(x.grad, grad, rtol=3e-6, atol=0)
-
-    def test_rounded_tie_interpolation_reuses_restored_physical_distance(self):
-        """Use restored physical norms, not a second rounded-delta norm."""
-        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
-            bf16 = device == "cpu" or torch.cuda.is_bf16_supported()
-            for mode in ("direct", "mm", "auto"):
-                with self.subTest(device=device, mode=mode):
-                    capacity = 30 if mode == "auto" else 4
-                    src = torch.full((3, capacity, 3), float("nan"), device=device)
-                    # First pair: distinct correctly rounded norms, old
-                    # recomputed FP32 deltas yielded identical norms.
-                    src[0, :2] = torch.tensor([
-                        [.35080432891845703, -.46314412355422974, .2968311905860901],
-                        [.35080429911613464, -.46314409375190735, .2968311607837677]],
-                        device=device)
-                    # Second pair: both physical norms round identically;
-                    # the old selected-delta norm introduced a false ULP.
-                    src[1, :2] = torch.tensor([
-                        [-.2925196886062622, -.14960259199142456, -.42637139558792114],
-                        [-.2925196588039398, -.14960257709026337, -.42637136578559875]],
-                        device=device)
-                    sm = torch.zeros((3, capacity), dtype=torch.bool, device=device)
-                    sm[:2, :2] = True
-                    q = torch.full((3, 3, 3), float("nan"), device=device)
-                    q[0, :2] = torch.tensor([-.07814311981201172, -.42606502771377563,
-                                            -.2138882279396057], device=device)
-                    q[1, :2] = torch.tensor([-.04140740633010864, .44121575355529785,
-                                            .1393594741821289], device=device)
-                    q[2, 0] = 0.
-                    qm = torch.tensor([[True, True, False], [True, True, False],
-                                       [True, False, False]], device=device)
-                    truth = (src[:2, None, :2].double() - q[:2, :2, None].double()).norm(dim=-1)
-                    expected_d, expected_ids = truth.sort(-1)
-                    physical = expected_d.float()
-                    self.assertGreater(physical[0, 0, 1].item(), physical[0, 0, 0].item())
-                    self.assertEqual(physical[1, 0, 1].item(), physical[1, 0, 0].item())
-                    for k in (1, 2):
-                        # The specified FP32 weighting of independently
-                        # computed physical distances, including final
-                        # FP32 rounding in inverse normalization.
-                        d = physical[..., :k]
-                        w = d[..., :1] / d
-                        w = w / w.sum(-1, keepdim=True)
-                        ids = expected_ids[..., :k]
-                        for chunk in (1, 4):
-                            with patch("rgformer.neighborhood._KNN_REPAIR_CHUNK", 1), \
-                                 torch.autocast(device_type=device, dtype=torch.bfloat16,
-                                                enabled=bf16 and chunk == 1):
-                                plan = prepare_interpolation(q, qm, src, sm, neighbors=k,
-                                    query_chunk=chunk, distance_mode=mode)
-                            self.assertTrue(torch.equal(plan.indices[:2, :2], ids))
-                            self.assertTrue(torch.equal(plan.weights[:2, :2], w))
-                            self.assertEqual(plan.valid.tolist(), [[True, True, False],
-                                            [True, True, False], [False, False, False]])
-                            # Unit basis source features expose each weight
-                            # directly; the exact same values drive the VJP.
-                            x = torch.full((3, capacity, 2), float("nan"), device=device)
-                            x[:2, :2] = torch.eye(2, device=device)
-                            x.requires_grad_()
-                            y = interpolate_features(x, sm, plan, message_chunk=chunk)
-                            expected = torch.zeros_like(y)
-                            expected[:2, :2].scatter_(-1, ids, w)
-                            self.assertTrue(torch.equal(y, expected))
-                            y.sum().backward()
-                            grad = torch.zeros_like(x)
-                            grad[:2].scatter_add_(1, ids.reshape(2, -1, 1).expand(-1, -1, 2),
-                                                  w.reshape(2, -1, 1).expand(-1, -1, 2))
-                            self.assertTrue(torch.equal(x.grad, grad))
-
-    def test_positive_rounded_tie_interpolation_uses_true_neighbors(self):
-        """A false positive-distance tie must not route features to a farther key."""
-        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
-            bf16 = device == "cpu" or torch.cuda.is_bf16_supported()
-            for mode in ("direct", "mm", "auto"):
-                with self.subTest(device=device, mode=mode):
-                    n = 30 if mode == "auto" else 6
-                    source = torch.full((2,n,3), float("nan"), device=device)
-                    source[0, :4] = torch.tensor([[1., 2**-12, 0.], [1., 2**-13, 0.],
-                                                  [1., 0., 0.], [1., 2**-14, 0.]], device=device)
-                    sm = torch.zeros((2,n), dtype=torch.bool, device=device)
-                    sm[0,:4] = True
-                    q = torch.zeros((2,3,3), device=device)
-                    qm = torch.tensor([[True, True, False], [True, False, False]], device=device)
-                    q = q.masked_fill(~qm[..., None], float("nan"))
-                    ref = (source[0, None, :4].double() - q[0, :2, None].double()).norm(dim=-1)
-                    for k in (1, 2, 3, 4):
-                        d, ids = ref.topk(k, largest=False, sorted=True)
-                        w = d.reciprocal()
-                        w = w / w.sum(-1, keepdim=True)
-                        for chunk in (1, 8):
-                            with torch.autocast(device_type=device, dtype=torch.bfloat16,
-                                                enabled=bf16 and chunk == 1):
-                                plan = prepare_interpolation(q, qm, source, sm, neighbors=k,
-                                                             query_chunk=chunk, distance_mode=mode)
-                                self.assertTrue(torch.equal(plan.indices[0, :2], ids))
-                                torch.testing.assert_close(plan.weights[0,:2], w.float(),
-                                                           rtol=2e-6, atol=0.)
-                                self.assertEqual(plan.valid.tolist(), [[True, True, False],
-                                                                        [False, False, False]])
-                                x = torch.full((2,n,2), float("nan"), device=device)
-                                x[0,:4] = torch.tensor([[2.,-1.], [5.,3.], [11.,-7.], [23.,9.]], device=device)
-                                x.requires_grad_()
-                                y = interpolate_features(x, sm, plan, message_chunk=chunk)
-                            expected = (x.detach()[0,ids].double() * w[...,None]).sum(-2).float()
-                            torch.testing.assert_close(y[0,:2], expected, rtol=2e-6, atol=1e-6)
-                            self.assertEqual(y[~plan.valid].count_nonzero().item(), 0)
-                            y.sum().backward()
-                            grad = torch.zeros_like(x)
-                            grad[0].scatter_add_(0, ids.reshape(-1,1).expand(-1,2),
-                                                w.float().reshape(-1,1).expand(-1,2))
-                            torch.testing.assert_close(x.grad, grad, rtol=2e-6, atol=0.)
+                for chunk in (1, 8):
+                    plan = prepare_interpolation(q, qm, source, sm, neighbors=2,
+                                                 query_chunk=chunk, distance_mode=mode)
+                    self.assertTrue(torch.equal(plan.valid, qm))
+                    for row in plan.indices[0, :2].tolist():
+                        self.assertEqual(len(set(row)), 2)
+                        self.assertTrue(set(row) <= {0,1,2})
+                    torch.testing.assert_close(plan.weights[0, :2],
+                                               torch.full((2,2), .5, device=device))
+                    self.assertEqual(plan.indices[~qm].count_nonzero().item(), 0)
+                    self.assertEqual(plan.weights[~qm].count_nonzero().item(), 0)
+                    x = torch.tensor([[[2.],[7.],[19.],[100.],[float("nan")]]],
+                                     device=device, requires_grad=True)
+                    y = interpolate_features(x, sm, plan, message_chunk=chunk)
+                    selected = x.detach()[0, plan.indices[0, :2], 0]
+                    torch.testing.assert_close(y[0, :2, 0], selected.mean(-1))
+                    self.assertEqual(y[~qm].count_nonzero().item(), 0)
+                    y.sum().backward()
+                    expected = torch.zeros_like(x)
+                    expected[0, :, 0].scatter_add_(
+                        0, plan.indices[0, :2].flatten(),
+                        plan.weights[0, :2].flatten())
+                    torch.testing.assert_close(x.grad, expected)
 
     def test_interpolation_modes_weights_and_feature_vjp(self):
         """Both genuine zero and ordinary positive distances retain their source identities."""

@@ -19,8 +19,7 @@ from ._precision import fp32
 from .components import (MLP, fp32_weighted_sum, gather_tokens,
                          masked_softmax, zero_invalid)
 from .data import derive_seed, sample_batched
-from .neighborhood import (_DISTANCE_MODES, _direct_knn_repair_possible,
-                           _knn_distances, _knn_topk)
+from .neighborhood import _DISTANCE_MODES, _query_knn_chunk
 from .geometry import spatial_norm
 
 
@@ -65,9 +64,9 @@ def prepare_interpolation(anchor_xyz, anchor_mask, source_xyz, source_mask, *,
                           neighbors: int, query_chunk: int, distance_mode: str):
     """Chunked cross-level KNN, without GC's radius or geometric statistics.
 
-    Use the shared configured KNN query and its existing close-distance
-    refinement. Reuse restored selected distances where available; otherwise
-    recompute selected relative distances by the native FP32 vector norm.
+    Use the same configured FP32 KNN query as GC. Compute interpolation
+    distances from the final selected source coordinates, not the
+    matrix-product approximation or a restored distance key.
     Zero-distance candidates have equal weight and exclude all positive-
     distance candidates. Padding cannot contribute.
     """
@@ -87,24 +86,18 @@ def prepare_interpolation(anchor_xyz, anchor_mask, source_xyz, source_mask, *,
     with fp32(source_xyz):
         source = zero_invalid(source_xyz.float(), source_mask)
         anchors = zero_invalid(anchor_xyz.float(), anchor_mask)
-        repair_direct = _direct_knn_repair_possible(anchors, source, distance_mode)
         indices, weights, level_valid, failures = [], [], [], []
         for start in range(0, anchors.shape[1], query_chunk):
             stop = min(start + query_chunk, anchors.shape[1])
             query = anchors[:, start:stop]
             query_valid = anchor_mask[:, start:stop]
-            distance = _knn_distances(query, source, query_valid, source_mask,
-                                      distance_mode=distance_mode, repair_direct=repair_direct)
-            failures.append((~torch.isfinite(distance) & source_mask[:, None, :]
-                             & query_valid[..., None]).any())
-            selected, idx, refined = _knn_topk(
-                distance, query, source, query_valid, source_mask, k,
+            idx, _, valid, failed = _query_knn_chunk(
+                query, source, query_valid, source_mask, k,
                 distance_mode=distance_mode)
-            valid = gather_tokens(source_mask[..., None], idx).squeeze(-1) & query_valid[..., None]
-            idx = idx.masked_fill(~valid, 0)
+            failures.append(failed)
             delta = (gather_tokens(source, idx) - query[..., None, :]).masked_fill(
                 ~valid[..., None], 0)
-            d = torch.where(refined & valid, selected, spatial_norm(delta))
+            d = spatial_norm(delta)
             failures.append((~torch.isfinite(d) & valid).any())
             zero = valid & (d == 0)
             positive = valid & (d > 0)

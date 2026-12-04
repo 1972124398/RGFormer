@@ -1,12 +1,14 @@
 # RGFormer · 训练优先重构版
 
-**当前版本：** `v4.1.388 / EC-388`
+**当前版本：** `v4.1.389 / EC-389`
 
-**下一轮：** `R39 / EC-389 / v4.1.389`
+**下一轮：** `R40 / EC-390 / v4.1.390`
 
 **施工计划：** `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md`
 
 RGFormer 是面向归一化工业点云与配对矩形板件参考模型的训练、评价和独立推理工程。本包以 EC-350 为功能基线，接下来按 80 轮计划精简过度工程化实现，并以真实训练和可用性为目标。
+
+R39 将 GC/Observation 共用的静态 KNN 查询恢复为分块原生 FP32 cdist/topk：默认 direct 无近距预扫描、补偿排序或距离恢复；可选 mm/auto 仅保留普通近重合消差保护，以有界候选块直接计算坐标差范数，仍只执行一次原生 topk。保留源/目标 mask、真实索引、最大 K 前缀、跨集合查询、非有限真实距离拒绝及零 padding；GC 相对几何和 Observation 插值由最终索引重算实际 FP32 距离。移除无消费者的两字距离 key 和恢复函数；并列按原生 topk 任取。20 项相关 CPU 功能测试最终通过，真实 smoke AdamW/Weight EMA update 的 loss/grad_norm 与 EC-388 一致。目标 Windows/CUDA、正式容量及工业数据仍待统一验收。
 
 R38 统一首次及重新打开的 SQLite 连接，首次元数据读取的实际只读连接直接服务主键查询；固定评价使用绑定原快照、初始无连接的独立 reader，按实际连接校验一次 metadata，不重复建立身份集合。训练和评价 Dataset 仅共用固定采样设置与读取适配，评价不创建训练缓存、保留 FP64 参考；训练坏路径及读取异常携带实际样本身份。保留有放回精确预算、固定无放回评价、不补抽、独立 RNG、list collate 和 worker 连接/缓存隔离。24 项直接相关 CPU 功能用例最终通过，实际 CPU smoke update 与 EC-387 loss/grad_norm 一致。目标 Windows/CUDA 和真实工业供数继续待验。
 

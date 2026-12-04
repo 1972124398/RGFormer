@@ -2,6 +2,23 @@
 
 本文件只保留当前基线及最近有效 EC 的摘要。EC-347 及此前的完整施工报告、历史检查输出和旧版记录均由 Git 历史追溯，不再持续累积到活动文档。
 
+## R39 / EC-389 · KNN 原生查询
+
+**生产变化：**
+
+- `rgformer/neighborhood.py` 用 `_query_knn_chunk` 统一 GC 邻域与 Observation 跨级插值的静态 FP32 查询、真实源/目标 mask、非有限实际 pair 检查、原生升序 `topk`、实际有效性以及安全零索引/零距离。默认 direct 直接执行 `torch.cdist(..., compute_mode="donot_use_mm_for_euclid_dist")`，不做坐标指数范围预扫描、不建近并列分组、不执行第二次 topk、不做位级排序。各 query chunk 仅保留自己的距离矩阵，错误标志跨块汇总；少于 K 个有效点时 mask 缺失项，按 `min(K,M_src)` 保存最大 K 并由尺度共享前缀。并列任取，重复坐标仍是独立源记录；不强求跨硬件/分块的并列身份一致。
+- 可选 `mm` 与实际选择矩阵乘法的 `auto` 块，保留普通近重合消差保护：按既有坐标幅度带（highest 为 .01，其他 matmul precision 为 .25）选取可能消差的有效 pair 以及非有限结果，用原始坐标差的原生 FP32 `vector_norm` 重新计算后再做唯一一次 `topk`。候选坐标工作按 65536 pair slots 分块，不为密集重复点另建整个 int64 候选 bank，也不构建 `[B,Q,M,3]` 密集差值，不改变全局 matmul precision。该保护不是精确误差界、近并列排序或极端范围恢复；默认 direct 完全不进入此路径。
+- 删除 `_knn_order_*`、`_knn_topk` 旧多次筛选/两字距离精确重排、`refined_distance_mask` 和 `geometry.py` 无剩余消费者的 `spatial_squared_distance_key` / `spatial_distance_from_key`。GC `raw_edges` 按最终真实索引计算带 mask 的相对向量及原生 FP32 范数，保持 live 坐标普通梯度。样本级 Kth 半径仍使用最终查询距离；现有 RMS/总体统计、静态消息缓存及其内部补偿留给 R40 等原定轮次。
+- `rgformer/memory.py:prepare_interpolation` 共用 KNN 入口，根据最终选中源坐标重新计算距离；零距离候选等权且排除正距离项，正常正距离沿用等价的 `min(d)/d` 逆距离归一化，不新增 epsilon。缺失源级/目标 padding 不贡献特征；同源级真实索引直取、跨级计划共享、可微特征聚合及其参数保持。CGC、正式配置、CLI、权重 schema、DESIGN/DATA_SPEC、网络结构和损失不变。
+
+**实际功能证据：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0。最终 20 项直接相关 CPU 功能方法通过（3.086 s，0 失败、0 跳过），包括 direct 与原生 topk 对照（普通正距离舍入并列及 cutoff）、重复记录身份、最大 K 前缀、少邻居、空源和 NaN padding、跨集合相对向量/距离、三模式正常近重合、auto 按 query 长度切换及尾块、非有限实际 pair 在 K 之外的拒绝、样本级半径和真实 GC 前后向/描述重放，以及 Observation 零/逆距离、真实选中特征梯度、同源身份、Encoder/checkpoint 计划共享。首次新增用例的独立 gather 参考存在未定义名称，改为直接 batch 索引后复跑全部通过；不修改生产代码来迁就测试。六项旧精确排序/恢复专项改为四项正常功能用例，退役的精确近并列契约不列入待验。条件 CUDA 分支未执行，未运行完整历史套件。
+
+**实际训练联调：** `python diagnose.py train --config configs/smoke.yaml --device cpu --ema-device cpu --updates 1 --skip-generation --output <独立临时目录>`，退出码 0，`status=completed`，版本 4.1.389。实际 sample_004（64 有效点、1 板）和 sample_005（3 有效点、2 板），2 次 draw、2 次 micro-batch、2 次 backward、1 次真实 AdamW/Weight EMA update，`ema_updated=true`。`loss=0.4004482925`、`loss_plate=0.2877392992`、`loss_eos=1.1270900369`、`grad_norm=0.2804075181`，与 EC-388 一致。外部 spreadsheet warmup 警告未影响测试/训练成功退出。生成跳过，不新增学习或自主 EOS 结论。
+
+**边界：** 允许普通 FP32 距离舍入及原生 topk 并列任取；直接核平方和的极端下溢/溢出不再恢复，非有限实际距离仍拒绝。可选 MM/auto 的幅度带仅保护普通消差，不保证任意 backend 或极端输入的精确排序。其候选块可能产生多次设备同步；未测真实 CUDA/工业规模吞吐与峰值显存，不宣称性能提升。当前无 CUDA、tensorboard、plyfile；目标 Windows/CUDA BF16、正式容量、真实工业学习、自主 EOS、供数、日志/PLY、部署和 R11 既有待验统一保留。未将训练临时产物或权重打包。
+
+**下一轮：** R40 / EC-390 / v4.1.390，局部半径、RMS 与总体统计原生化及计划规定的真实多样本训练联调；不提前施工 R40。
+
 ## R38 / EC-388 · SQLite、Dataset 与 DataLoader
 
 **生产变化：**

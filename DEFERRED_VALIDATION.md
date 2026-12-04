@@ -42,6 +42,12 @@ Native FP32 weighted message products and reductions completed ordinary CPU valu
 
 Native FP32 affine and complementary fusion, feature-dtype grouped residual gates, independent learned group parameters, both feature input gradients, mixed/empty masks, checkpoint and disabled paths passed the focused CPU tests. One real CPU AdamW/Weight EMA update completed with baseline-matching loss and gradient norm. Public gate affine/fusion exceptional cancellation and tail/higher-AD recovery are retired, not pending validation. Geometry EMA's private composite backward remains scheduled for R47–R48. During the existing target Windows/CUDA BF16 and production-capacity runs, confirm ordinary group-gate and FP32 fusion dtype transitions, two-branch gradients and real padding behavior; no new extreme-gradient validation is requested. The full historical suite and a fresh strict-load comparison were not run. CUDA is unavailable; `plyfile` and `tensorboard` are absent, so existing target deployment/logging tasks remain open. Real learning, autonomous EOS and formal capacity remain unverified.
 
+## R39 / EC-389 · KNN 原生查询
+
+20 项直接相关 CPU 功能用例最终通过；原生 direct 距离/并列 cutoff、真实索引及最大 K 前缀、普通近重合点、跨集合/缺失源及 padding、auto 查询阈值和尾块、GC 相对几何与真实 Observation 插值梯度均有证据；真实 CPU smoke 完成一次 AdamW/Weight EMA update（与 EC-388 指标一致，生成跳过）。旧精确近并列排序、两字 key、恢复距离 flag 及 direct 极端范围恢复按 R39 退役，不属于待验。R40 的 RMS/总体统计仍是下一轮代码任务。
+
+目标 Windows/CUDA BF16 和真实正式容量时，随原定训练及资源诊断统一确认 direct/mm/auto 的真实邻居、正常近重合和重复点、最大 K 复用、少邻居 mask、最终相对几何及逆距离/零距离插值；观察实际 query chunk 的距离矩阵资源、可选 MM 消差候选块的设备同步与吞吐。MM 幅度带并非任意设备精确误差界，不要求原生 FP32 并列逐位一致，不增加独立极端数值或工程审计轮。本机 CUDA、tensorboard、plyfile 不可用；真实工业数据供数、学习、自主 EOS、正式容量、日志/导出/部署和 R11 既有待验继续开放，完整历史套件未运行。
+
 ## R38 / EC-388 · SQLite、Dataset 与 DataLoader
 
 首次实际只读连接复用、独立绑定 reader、各进程新连接身份校验、训练/评价 Dataset 独立所有权、坏路径/资源异常身份、固定失败槽位、精确有放回预算和独立 RNG 已完成；24 项直接相关 CPU 功能用例最终通过（含真实五样本、18 次 draw、Linux spawn、实际跨阶段快照拒绝与原始 FP64 评价），EC-388 真实 CPU AdamW/EMA update 与 EC-387 loss/grad_norm 一致。未运行完整历史套件。
