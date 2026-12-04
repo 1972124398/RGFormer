@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.330 / EC-330。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-329 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.331 / EC-331。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-330 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
 
 ## P0 · 数据与基础接口
 
@@ -1697,5 +1697,20 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项实�
 - `tests.geometry_metrics.TestVolumeMetrics.test_material_candidate_tree_inherits_compact_target_banks`
 - `tests.geometry_metrics.TestVolumeMetrics.test_material_candidate_tree_empty_contact_and_uncertain_subtrees`
 - `tests.geometry_metrics.TestVolumeMetrics.test_material_point_tiles_integral_keeps_first_cover_and_rng`
+- `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`
+- `python -m unittest -v test_core`（统一待验）
+
+
+## EC-331 · 主中面最近距离的平面点组树保守候选继承
+
+- [x] 原主中面小目标平面树父组保守拒绝、同步补偿字与紧凑银行继承已实施；原精确叶组、相等边界与不确定回退保持。
+- [x] 新增2项专项通过；直接相关110项，109通过、1设备跳过、0失败/错误。
+- [x] 合成生产对照累计区间目标行1024→904，256个精确距离逐位一致；不作为端到端速度结论。
+- [ ] 目标环境、真实模型资源、完整 test_core 与 P5 集中待验；具体适用边界见 DEFERRED_VALIDATION.md。
+
+### 专项入口
+
+- `tests.geometry_metrics.TestSurfaceMetrics.test_surface_candidate_tree_inherits_certified_target_banks`
+- `tests.geometry_metrics.TestSurfaceMetrics.test_surface_candidate_tree_empty_equal_and_uncertain_subtrees`
 - `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`
 - `python -m unittest -v test_core`（统一待验）

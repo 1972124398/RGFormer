@@ -1,4 +1,23 @@
-# RGFormer 施工证据 · v4.1.330 / EC-330
+# RGFormer 施工证据 · v4.1.331 / EC-331
+
+## EC-331：主中面最近距离的平面点组树保守候选继承
+
+当前基线：v4.1.331 / EC-331；输入 v4.1.330 / `98e701d99282ff0e415a90a379e6bf882191303e`（ZIP SHA256 `7afe9899aa3c5b42f1ab2981dbdd6f568894ff253e40ef77c1d21a897fc294fc`）；下一次有效生产修复为 EC-332。
+
+**本轮生产优化：主中面最近距离的平面点组树保守候选继承。** 依据 DESIGN §7.1–7.3，EC-330 主中面小目标二维分组仍逐叶重新筛选全部目标。EC-331 在 `_surface_point_tiles` 的原稳定空间划分中，对至少四个名义叶组、至少32个候选且达到原8192点板对门槛的父组，使用 `_surface_tile_lower` 的既有向外舍入与有限性认证。仅当整组的保守距离下界严格大于该组已知逐点精确距离上界的最大值时，才允许后代继承拒绝；相等或范围不确定不新增拒绝。全拒绝子树不再排序或执行窄相位；部分拒绝按原序同步保留中心、旋转、半尺寸和两类补偿字，兄弟组共享紧凑银行。叶组仍使用原精确种子与最小距离更新；范围不确定完整回退，筛选后检查取消。保留原叶组预算、窄区域连续条带、点序回写、非小目标 dense 路径及材料 IoU 首覆盖积分。正式网络、训练、配置、数据规范、指标公式和 best 规则不变。
+
+**实测与验证状态：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5。新增2项实际专项全部通过（0.384s）；全新进程直接相关 `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation` 共110项，109通过、1项 CUDA BF16 设备条件跳过、0失败/错误，18.358s，退出码0。实际输入 EC-330 与修改后 EC-331 的生产 `_surface_block_minimum` 在默认16×16中面网格、128块混合旋转目标、真实已访问平行板上界算例中，累计区间筛选目标行1024→904（减少11.71875%），筛选次数8→11，精确点板对均4352；256个最短距离与输入版及完整穷举核逐位相同，SHA256 `fd0d606c76e619bec6ce9a1e6dade79dce01ffed3f163b078d311ac6ee51c0fc`。另覆盖全拒绝无需排序、界相等、补偿字同步、奇数点组、不确定区间、真实溢出、取消及共享双向评分。曾在交互解释器重载源码后误复用旧测试类，导致旧异常类型和旧私有函数签名冲突；该次运行不作为有效回归，以上结果均以独立新进程为准。非项目 spreadsheet runtime 启动预热告警未影响实际 unittest 退出。
+
+**剩余边界：** 四个名义叶组、32候选和原8192点板对为自主选择的内部工作准入策略，并非模型、网格或板数限制。父组不具选择性时额外区间检查、索引和临时数组可能增加开销；原全块不确定回退仍保留，不能宣称修复全部浮点边界。累计筛选行计数不等于墙钟加速、RSS 降低或学习收益；未做真实模型端到端性能比较，最坏搜索复杂度不变。目标 Windows/Python3.11/PyTorch2.10.0 cu128、CUDA BF16、真实长模型/数据库、实际几何评分耗时和 RSS、完整 test_core、TensorBoard/第三方 PLY 与 P5 集中待验；保留 EC-01 至 EC-330 全部有效待验。
+
+### 生产实现及专项入口
+
+- `rgformer/metrics.py`：平面点组树继承已认证不可能改善上界的候选拒绝，保持既有窄相位和数值边界。
+- `tests/geometry_metrics.py`：新增两项实际生产专项；旧 EC-325 分组对照隔离本轮父组筛选，保留历史验证意图。
+- `tests.geometry_metrics.TestSurfaceMetrics.test_surface_candidate_tree_inherits_certified_target_banks`
+- `tests.geometry_metrics.TestSurfaceMetrics.test_surface_candidate_tree_empty_equal_and_uncertain_subtrees`
+- `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`
+- `python -m unittest -v test_core`（统一待验）
 
 ## EC-330：材料 IoU 三维点组树的保守候选继承
 

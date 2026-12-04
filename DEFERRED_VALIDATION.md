@@ -1,6 +1,6 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.330 / EC-330。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.331 / EC-331。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
@@ -3176,5 +3176,22 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu（CUDA 不可用），Geometry EMA �
 - `tests.geometry_metrics.TestVolumeMetrics.test_material_candidate_tree_inherits_compact_target_banks`
 - `tests.geometry_metrics.TestVolumeMetrics.test_material_candidate_tree_empty_contact_and_uncertain_subtrees`
 - `tests.geometry_metrics.TestVolumeMetrics.test_material_point_tiles_integral_keeps_first_cover_and_rng`
+- `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`
+- `python -m unittest -v test_core`（统一待验）
+
+
+## EC-331 · 主中面最近距离的平面点组树保守候选继承
+
+**实测与验证状态：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5。新增2项实际专项全部通过（0.384s）；全新进程直接相关 `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation` 共110项，109通过、1项 CUDA BF16 设备条件跳过、0失败/错误，18.358s，退出码0。实际输入 EC-330 与修改后 EC-331 的生产 `_surface_block_minimum` 在默认16×16中面网格、128块混合旋转目标、真实已访问平行板上界算例中，累计区间筛选目标行1024→904（减少11.71875%），筛选次数8→11，精确点板对均4352；256个最短距离与输入版及完整穷举核逐位相同，SHA256 `fd0d606c76e619bec6ce9a1e6dade79dce01ffed3f163b078d311ac6ee51c0fc`。另覆盖全拒绝无需排序、界相等、补偿字同步、奇数点组、不确定区间、真实溢出、取消及共享双向评分。曾在交互解释器重载源码后误复用旧测试类，导致旧异常类型和旧私有函数签名冲突；该次运行不作为有效回归，以上结果均以独立新进程为准。非项目 spreadsheet runtime 启动预热告警未影响实际 unittest 退出。
+
+**剩余边界：** 四个名义叶组、32候选和原8192点板对为自主选择的内部工作准入策略，并非模型、网格或板数限制。父组不具选择性时额外区间检查、索引和临时数组可能增加开销；原全块不确定回退仍保留，不能宣称修复全部浮点边界。累计筛选行计数不等于墙钟加速、RSS 降低或学习收益；未做真实模型端到端性能比较，最坏搜索复杂度不变。目标 Windows/Python3.11/PyTorch2.10.0 cu128、CUDA BF16、真实长模型/数据库、实际几何评分耗时和 RSS、完整 test_core、TensorBoard/第三方 PLY 与 P5 集中待验；保留 EC-01 至 EC-330 全部有效待验。
+
+- 目标 Windows/NumPy/真实长板件集合复验空间分布、低选择性、窄条、奇数点尾组、混合旋转补偿、下界相等、全拒绝、有限与溢出范围及取消；比较原逐叶筛选与新树的逐点距离、C/Q/F、双向距离及正式/独立评价一致性。
+- 记录真实模型父组/叶组区间候选率、累计目标行、精确点板对、实际评价墙钟耗时、峰值 RSS、取消响应与低选择性成本；不以合成计数推断实际加速。保留全部历史待验及 P5 原顺序。
+
+### 专项入口
+
+- `tests.geometry_metrics.TestSurfaceMetrics.test_surface_candidate_tree_inherits_certified_target_banks`
+- `tests.geometry_metrics.TestSurfaceMetrics.test_surface_candidate_tree_empty_equal_and_uncertain_subtrees`
 - `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`
 - `python -m unittest -v test_core`（统一待验）

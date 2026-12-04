@@ -1091,6 +1091,9 @@ def _surface_distances(local, center_local, relative, half, center_tail=None,
 # small blocks or similarly sized overlapping plates.
 _SURFACE_TILE_POINTS = 32
 _SURFACE_TILE_MIN_PAIRS = 8192
+# Only screen ancestors with enough leaves and candidate work to amortize
+# a further interval contraction. This is a workspace policy, not a limit.
+_SURFACE_TREE_MIN_LEAVES = 4
 
 
 def _surface_residual_lower(planar, normal):
@@ -1230,42 +1233,66 @@ def _surface_tile_lower(local, center_local, relative, half, center_tail=None,
         return _surface_residual_lower(planar, absolute[:, 2])
 
 
-def _surface_point_tiles(local, cancelled):
-    """Yield compact planar tiles of original point indices.
+def _surface_select_targets(bank, index):
+    """Keep target order and aligned high/low coefficients."""
+    return tuple(None if a is None else a[index] for a in bank)
 
-    A single global sort along the widest axis makes long strips on a
-    two-dimensional midpoint grid. Re-evaluate the widest axis after each
-    stable spatial split, so the interval for a leaf bounds a small region
-    in both axes. Allocate the existing ceil(N / tile_size) leaf budget
-    proportionally: an odd tail does not create extra seed evaluations.
-    No grid values, weights or caller order are changed.
+
+def _surface_point_tiles(local, cancelled, bank=None, nearest=None):
+    """Yield compact planar leaves and their inherited target banks.
+
+    Retain the original stable widest-axis partition and ceil(N / tile_size)
+    leaf budget. A parent may reject a rectangle only when the existing
+    certified interval proves that it cannot improve *any* current point
+    minimum in that parent. Descendants share the surviving bank, including
+    both compensation words, until a further strict rejection occurs.
+    With no nearest array, perform only the original point partition.
     """
-    pending = [np.arange(len(local), dtype=np.intp)]
+    pending = [(np.arange(len(local), dtype=np.intp), bank)]
     while pending:
         _check_cancelled(cancelled)
-        ids = pending.pop()
+        ids, candidates = pending.pop()
         groups = (len(ids) + _SURFACE_TILE_POINTS - 1) // _SURFACE_TILE_POINTS
         if groups <= 1:
-            yield ids
+            yield ids, candidates
             continue
         # The caller has checked that the full planar span is finite.
-        points = local[ids, :2]
-        span = points.max(axis=0) - points.min(axis=0)
+        points = local[ids]
+        if (nearest is not None and groups >= _SURFACE_TREE_MIN_LEAVES
+                and len(candidates[2]) >= 32
+                and len(ids) * len(candidates[2]) >= _SURFACE_TILE_MIN_PAIRS):
+            # Current minima are actual distances to already visited
+            # rectangles, not lower bounds or estimates. Their maximum
+            # bounds every point in this subtree, and later minima can
+            # only decrease. If any interval is uncertain, inherit the
+            # entire bank so the original leaf fallback remains reachable.
+            upper = nearest[ids].max()
+            if np.isfinite(upper):
+                lower = _surface_tile_lower(points, *candidates)
+                _check_cancelled(cancelled)
+                if lower is not None:
+                    keep = lower <= upper
+                    if not keep.any():
+                        # No descendant can improve an existing minimum.
+                        continue
+                    if not keep.all():
+                        candidates = _surface_select_targets(candidates, keep)
+        planar = points[:, :2]
+        span = planar.max(axis=0) - planar.min(axis=0)
         axis = int(np.argmax(span))
-        order = ids[np.argsort(points[:, axis], kind="stable")]
-        del points
+        order = ids[np.argsort(planar[:, axis], kind="stable")]
+        del planar, points
         if span[1 - axis] <= float(span[axis]) / groups:
-            # An already narrow strip (including collinear points) does
-            # not need another spatial sort. Keep the old contiguous
-            # tile traversal within this region.
+            # Keep the original contiguous leaf traversal in narrow
+            # strips, including its final non-full tile.
             for start in range(0, len(order), _SURFACE_TILE_POINTS):
                 _check_cancelled(cancelled)
-                yield order[start:start + _SURFACE_TILE_POINTS]
+                yield order[start:start + _SURFACE_TILE_POINTS], candidates
             continue
         left_groups = groups // 2
         mid = len(ids) * left_groups // groups
-        pending.append(order[mid:])
-        pending.append(order[:mid])
+        pending.append((order[mid:], candidates))
+        pending.append((order[:mid], candidates))
 
 
 def _surface_block_minimum(local, nearest, center_local, relative, half, cancelled,
@@ -1273,14 +1300,12 @@ def _surface_block_minimum(local, nearest, center_local, relative, half, cancell
     """Update exact minima for one already screened target block.
 
     For broad source surfaces and many small target rectangles, use
-    bounded spatially coherent query tiles. Each tile first reads one
-    real target to tighten its point-wise upper bounds, then reads
-    every target still capable of improving any unresolved point.
-    Only search order/work changes, never sample order or distance math.
+    bounded spatially coherent query tiles. Certified parent rejections
+    are inherited, and each remaining leaf reads a real target to tighten
+    its point-wise upper bounds before evaluating every possible improver.
+    Only search work changes, never sample order or distance math.
     """
-    def tails_at(index):
-        return (None if center_tail is None else center_tail[index],
-                None if relative_tail is None else relative_tail[index])
+    bank = (center_local, relative, half, center_tail, relative_tail)
 
     # This heuristic controls work, not correctness. Small target
     # extents relative to the local sample spread are where an entire
@@ -1289,8 +1314,8 @@ def _surface_block_minimum(local, nearest, center_local, relative, half, cancell
             or len(local) <= _SURFACE_TILE_POINTS
             or len(half) < 32
             or np.any(local[:, 2] != 0.)):
-        return np.minimum(nearest, _surface_distances(
-            local, center_local, relative, half, center_tail, relative_tail).min(axis=1), out=nearest)
+        return np.minimum(nearest, _surface_distances(local, *bank).min(axis=1),
+                          out=nearest)
     with np.errstate(over="ignore", invalid="ignore", under="ignore"):
         span = local[:, :2].max(axis=0) - local[:, :2].min(axis=0)
         # Compare in half units to avoid scaling up large finite extents.
@@ -1298,42 +1323,33 @@ def _surface_block_minimum(local, nearest, center_local, relative, half, cancell
                   and np.count_nonzero(half.max(axis=1) < span.max() * .125)
                   >= len(half) // 2)
     if not useful:
-        # Comparable-size rectangles can overlap the *entire source board*
+        # Comparable-size rectangles can overlap the entire source board
         # while lying strictly beyond every point in this midpoint chunk.
-        # The small-target tiling heuristic deliberately excludes them,
-        # but the existing outward-rounded tile interval is also valid for
-        # the whole active query chunk. One interval pass may avoid a much
-        # larger dense point/target contraction without sorting any points.
-        #
-        # Do not replace the original seed, whole-source bounds or narrow
-        # phase. In particular an uncertain interval (including a possibly
-        # nonfinite norm) must leave the whole original dense block intact.
+        # Retain the EC-328 whole-active-query interval and dense fallback.
         if np.isfinite(span).all():
             _check_cancelled(cancelled)
-            lower = _surface_tile_lower(local, center_local, relative, half,
-                                        center_tail, relative_tail)
+            lower = _surface_tile_lower(local, *bank)
             _check_cancelled(cancelled)
             if lower is not None:
                 keep = lower <= nearest.max()
                 if not keep.any():
                     return nearest
                 if not keep.all():
-                    center_local, relative, half = (
-                        center_local[keep], relative[keep], half[keep])
-                    center_tail, relative_tail = tails_at(keep)
-        return np.minimum(nearest, _surface_distances(
-            local, center_local, relative, half, center_tail, relative_tail).min(axis=1), out=nearest)
+                    bank = _surface_select_targets(bank, keep)
+        return np.minimum(nearest, _surface_distances(local, *bank).min(axis=1),
+                          out=nearest)
 
     result = nearest
-    for ids in _surface_point_tiles(local, cancelled):
+    for ids, candidates in _surface_point_tiles(local, cancelled, bank, result):
         points = local[ids]
         current = result[ids]
-        lower = _surface_tile_lower(points, center_local, relative, half,
-                                    center_tail, relative_tail)
+        lower = _surface_tile_lower(points, *candidates)
+        _check_cancelled(cancelled)
         if lower is None:
             # Uncertain arithmetic must not change the error contract.
+            # Ancestors removed only certified finite non-improvers.
             result[ids] = np.minimum(current, _surface_distances(
-                points, center_local, relative, half, center_tail, relative_tail).min(axis=1))
+                points, *candidates).min(axis=1))
             continue
         keep = lower <= current.max()
         if not keep.any():
@@ -1341,7 +1357,7 @@ def _surface_block_minimum(local, nearest, center_local, relative, half, cancell
         seed = int(np.argmin(lower))
         sl = slice(seed, seed+1)
         np.minimum(current, _surface_distances(
-            points, center_local[sl], relative[sl], half[sl], *tails_at(sl))[:, 0], out=current)
+            points, *_surface_select_targets(candidates, sl))[:, 0], out=current)
         _check_cancelled(cancelled)
         active = current > 0.
         if active.any():
@@ -1349,8 +1365,7 @@ def _surface_block_minimum(local, nearest, center_local, relative, half, cancell
             keep[seed] = False
             if keep.any():
                 distances = _surface_distances(
-                    points[active], center_local[keep], relative[keep], half[keep],
-                    *tails_at(keep))
+                    points[active], *_surface_select_targets(candidates, keep))
                 current[active] = np.minimum(current[active], distances.min(axis=1))
         result[ids] = current
     return result
