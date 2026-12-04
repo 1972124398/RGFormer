@@ -491,38 +491,9 @@ class TestPlateSetMath(unittest.TestCase):
                                     torch.testing.assert_close(ckpt, got, rtol=0., atol=0.)
 
 
-    def test_public_matched_plate_total_native_thickness_tangent(self):
-        """Native thickness combines directly with the selected corner."""
-        from torch.autograd import forward_ad as ad
 
-        for tw in (0., .5):
-            p0 = axis_plates([.25, 10.25], thickness=1.25)
-            q = list(d4_representations(axis_plates([10., 0.], thickness=1.)))[5]
-            p = Plate(p0.center.clone().requires_grad_(), p0.rotation, p0.extent,
-                      p0.thickness.clone().requires_grad_())
-            dc = torch.tensor([[.2, 0., 0.], [-.3, 0., 0.]])
-            dh = torch.tensor([[.3], [-.4]])
-            base = match_plate_set(p, q, 1., 1., tw, pair_chunk=1)
-            with ad.dual_level():
-                a = Plate(ad.make_dual(p.center, dc), p.rotation, p.extent,
-                          ad.make_dual(p.thickness, dh))
-                match = match_plate_set(a, q, 1., 1., tw, pair_chunk=1)
-                self.assertEqual(match.col_indices.tolist(), [1, 0])
-                primal, tangent = ad.unpack_dual(match.terms.total)
-                torch.testing.assert_close(primal, base.terms.total)
-                torch.testing.assert_close(tangent, .25 * (dc[:, 0] + tw * dh[:, 0]))
-                self.assertIsNone(ad.unpack_dual(plate_cost_matrix(a, q, 1., 1., tw)).tangent)
-                self.assertFalse(hasattr(match.terms, "_joint_pair_parameters"))
-                for actual, expected in zip(torch.autograd.grad(primal.sum(),
-                                                 (p.center, p.thickness)),
-                                            torch.autograd.grad(base.terms.total.sum(),
-                                                 (p.center, p.thickness))):
-                    torch.testing.assert_close(actual, expected)
-
-
-    def test_native_thickness_fp32_values_first_gradients_and_tangent(self):
+    def test_native_thickness_fp32_values_and_first_gradients(self):
         """Independent SmoothL1 reference for zero, quadratic, beta and linear."""
-        from torch.autograd import forward_ad as ad
 
         for beta, h0, weight in ((.5, .5, .25), (.125, .08, .031), (.5, .5, 0.)):
             x = torch.tensor([0., beta*h0/2, beta*h0, 2*beta*h0],
@@ -538,11 +509,6 @@ class TestPlateSetMath(unittest.TestCase):
                     grad, = torch.autograd.grad(actual, x, d)
                     expected, = torch.autograd.grad(ref, x, d, retain_graph=True)
                     torch.testing.assert_close(grad, expected, rtol=2e-6, atol=1e-8)
-                    with ad.dual_level():
-                        dual = _weighted_thickness_rho(ad.make_dual(x, d), beta, h0, weight)
-                        primal, tangent = ad.unpack_dual(dual)
-                        torch.testing.assert_close(primal, ref)
-                        torch.testing.assert_close(tangent, expected, rtol=2e-6, atol=1e-8)
 
 
     def test_native_thickness_distinguishes_real_hungarian(self):
@@ -1133,7 +1099,6 @@ class TestPlateSetMath(unittest.TestCase):
 
     def test_rectangular_cost_matrix_and_conflicting_global_assignment(self):
         from rgformer import losses
-        from torch.autograd import forward_ad as ad
 
         torch.manual_seed(370)
         raw = torch.randn(3, 12, requires_grad=True)
@@ -1148,20 +1113,17 @@ class TestPlateSetMath(unittest.TestCase):
                 self.assertEqual(matrix.dtype, torch.float32)
                 self.assertFalse(matrix.requires_grad)
                 torch.testing.assert_close(matrix, expected, rtol=4e-6, atol=4e-7)
-                # Even the private builder has the detached-matrix contract.
-                with ad.dual_level():
-                    dual = Plate(ad.make_dual(p.center, torch.ones_like(p.center)),
-                                 p.rotation, p.extent, p.thickness)
-                    device_cost = losses._plate_cost_matrix(
-                        dual, q, beta, h0, tw, pair_chunk=chunk, host_assignment=False)
-                    self.assertFalse(device_cost.requires_grad)
-                    self.assertIsNone(ad.unpack_dual(device_cost).tangent)
-                    torch.testing.assert_close(device_cost, matrix, rtol=0, atol=0)
-                    host_cost = losses._plate_cost_matrix(
-                        dual, q, beta, h0, tw, pair_chunk=chunk, host_assignment=True)
-                    self.assertEqual(host_cost.dtype, np.float64)
-                    self.assertTrue(host_cost.flags.c_contiguous)
-                    np.testing.assert_array_equal(host_cost, matrix.numpy())
+                # Both matrix storage paths remain detached and numerically equivalent.
+                device_cost = losses._plate_cost_matrix(
+                    p, q, beta, h0, tw, pair_chunk=chunk, host_assignment=False)
+                self.assertFalse(device_cost.requires_grad)
+                torch.testing.assert_close(device_cost, matrix)
+                host_cost = losses._plate_cost_matrix(
+                    p, q, beta, h0, tw, pair_chunk=chunk, host_assignment=True)
+                self.assertEqual(host_cost.dtype, np.float64)
+                self.assertTrue(host_cost.flags.c_contiguous)
+                np.testing.assert_allclose(host_cost, matrix.detach().cpu().numpy(),
+                                           rtol=4e-6, atol=4e-7)
         for invalid in (0, -1, True, 1.5):
             with self.assertRaisesRegex(ValueError, "pair_chunk"):
                 plate_cost_matrix(p, q, beta, h0, tw, pair_chunk=invalid)

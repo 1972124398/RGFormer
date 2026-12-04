@@ -19,6 +19,27 @@ class TestPlateGeometry(unittest.TestCase):
         torch.testing.assert_close(r.transpose(-1,-2)@r,eye,rtol=1e-5,atol=1e-5)
         torch.testing.assert_close(torch.linalg.det(r),torch.ones(r.shape[:-2]),rtol=1e-5,atol=1e-5)
 
+    def test_spatial_norm_values_and_first_gradients(self):
+        # Normal distances, zero/near-coincident edges and FP32 under autocast.
+        for device in ("cpu", "cuda") if torch.cuda.is_available() else ("cpu",):
+            x = torch.tensor([[3., 4., 0.], [0., 0., 0.],
+                              [1.e-5, 0., 0.], [-2., 0., 0.]],
+                             device=device, requires_grad=True)
+            with torch.autocast(device, dtype=torch.bfloat16,
+                                enabled=device == "cpu" or torch.cuda.is_bf16_supported()):
+                distance = spatial_norm(x, keepdim=True)
+            self.assertEqual(distance.dtype, torch.float32)
+            torch.testing.assert_close(distance, x.new_tensor([[5.], [0.], [1.e-5], [2.]]))
+            grad, = torch.autograd.grad(distance.sum(), x)
+            torch.testing.assert_close(grad, x.new_tensor(
+                [[.6, .8, 0.], [0., 0., 0.], [1., 0., 0.], [-1., 0., 0.]]))
+            self.assertEqual(spatial_norm(x[:0]).shape, (0,))
+            invalid = x.detach().clone()
+            invalid[1, 0] = float("inf")
+            self.assertFalse(spatial_norm(invalid)[1].isfinite())
+            torch.testing.assert_close(spatial_norm(invalid)[[0, 2, 3]],
+                                       distance.detach().flatten()[[0, 2, 3]])
+
     def test_rotation_6d_and_fallback(self):
         # Exact column expectations, including zero/parallel/antiparallel,
         # strict epsilon tests and x/y/z tie order for fallback axes.
@@ -142,26 +163,6 @@ class TestPlateGeometry(unittest.TestCase):
         with torch.autocast("cpu", dtype=torch.bfloat16):
             matrix = rotation_6d_to_matrix(raw)
         self.assert_rotation(matrix)
-
-    def test_rotation_cross_native_forward_ad(self):
-        from rgformer.geometry import _rotation_cross
-        from torch.autograd import forward_ad as fad
-        a = torch.tensor([[.5, 1., 2.], [.2, -.4, .7]], requires_grad=True)
-        b = torch.tensor([[.25, 2., 1.], [-.8, .3, .5]], requires_grad=True)
-        da = torch.tensor([[.25, 2., 1.], [.1, .2, -.3]])
-        db = torch.tensor([[.5, 1., 2.], [.3, -.2, .4]])
-        with fad.dual_level():
-            y = _rotation_cross(fad.make_dual(a, da), fad.make_dual(b, db))
-            primal, tangent = fad.unpack_dual(y)
-        torch.testing.assert_close(primal, torch.linalg.cross(a, b, dim=-1), rtol=0, atol=0)
-        expected = torch.linalg.cross(da, b, dim=-1) + torch.linalg.cross(a, db, dim=-1)
-        torch.testing.assert_close(tangent, expected, rtol=0, atol=0)
-        upstream = torch.tensor([[.2, -.3, .7], [-.1, .4, .6]])
-        ga, gb = torch.autograd.grad(primal, (a, b), upstream)
-        torch.testing.assert_close(ga, torch.linalg.cross(b.detach(), upstream, dim=-1),
-                                   rtol=0, atol=0)
-        torch.testing.assert_close(gb, torch.linalg.cross(upstream, a.detach(), dim=-1),
-                                   rtol=0, atol=0)
 
     def test_rotation_prediction_head_native_backward(self):
         from pathlib import Path

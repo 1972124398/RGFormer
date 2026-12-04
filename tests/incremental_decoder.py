@@ -13,7 +13,7 @@ from rgformer.config import load_training_config, MODULE_GROUPS
 from rgformer.decoder import (CausalConvUnit, Decoder, DecoderBlock, HistoryEncoder, HistoryAttention,
                               PredictionHeads, MemoryRead, ChannelGate, history_relations, sinusoidal_position)
 from rgformer.geometry import Plate, history_geometry, parameterize_plate
-from rgformer.components import four_corner_mean, fp32
+from rgformer.components import fp32
 from rgformer.memory import MemoryBank, MemoryBanks
 from rgformer.model import RGFormer
 
@@ -97,74 +97,6 @@ class TestDecoderMath(unittest.TestCase):
         cfg["corner_hidden_dims"] = []
         self.assertEqual(HistoryEncoder(15,cfg).history.first.in_features,18)
 
-    def test_history_corner_stable_forward_ad(self):
-        from torch.autograd import forward_ad as ad
-
-        # This real learned corner stack uniquely selects the (+,+)
-        # corner of a 45-degree rectangle. Its x direction used to be
-        # doubled by the compensated primal path with grad enabled.
-        cfg = dict(corner_hidden_dims=[1], hidden_dims=[],
-                   activation="identity", dropout=0.)
-        module = HistoryEncoder(1, cfg).eval()
-        with torch.no_grad():
-            module.corners.first.weight.copy_(torch.tensor([[1., 2., 0.]]))
-            module.corners.first.bias.zero_()
-            module.history.first.weight.zero_()
-            module.history.first.bias.zero_()
-            module.history.first.weight[0, 13] = 1.
-        k = torch.tensor(.70710677).item()
-        r = torch.tensor([[[k, -k, 0.], [k, k, 0.], [0., 0., 1.]]])
-        # Distinct extents avoid the nondifferentiable sorted-extent tie,
-        # while the selected x corner is still near-cancelling.
-        e = torch.tensor([[1., 1.125]])
-        de = torch.tensor([[2., 0.]])
-        c, h = torch.zeros(1, 3), torch.ones(1, 1)
-        ref = torch.tensor([[3*k]])
-        for bf16 in (False, True):
-            results = []
-            for grad_enabled in (True, False):
-                with torch.set_grad_enabled(grad_enabled), torch.autocast(
-                        "cpu", dtype=torch.bfloat16, enabled=bf16), ad.dual_level():
-                    extent = e.clone().requires_grad_(grad_enabled)
-                    dual = ad.make_dual(extent, de)
-                    p, d = ad.unpack_dual(module(Plate(c, r, dual, h)))
-                    expected = ref.to(p.dtype)
-                    torch.testing.assert_close(d, expected, rtol=0., atol=0.)
-                    results.append((p.detach(), d.detach()))
-                    if grad_enabled:
-                        grad, = torch.autograd.grad(p.sum(), extent)
-                        self.assertTrue(torch.isfinite(grad).all())
-                        torch.testing.assert_close((grad*de).sum(), ref.squeeze(),
-                                                   rtol=2e-6, atol=0.)
-            for x, y in zip(*results):
-                torch.testing.assert_close(x, y, rtol=0., atol=0.)
-
-
-    def test_four_corner_mean_vjp_and_no_grad(self):
-        x = torch.tensor([
-            [[1., 2., -1.], [3., 0., 4.], [-2., 5., 2.], [6., -1., 3.]],
-            [[-3., 1., 2.], [2., 4., -2.], [5., -2., 1.], [0., 3., 6.]],
-        ], requires_grad=True)
-        upstream = torch.tensor([[.5, -1., 2.], [-.25, 1.5, -.75]])
-        expected = x.detach().mean(dim=-2)
-        with torch.autocast("cpu", dtype=torch.bfloat16):
-            actual = four_corner_mean(x)
-        self.assertEqual(actual.dtype, torch.float32)
-        torch.testing.assert_close(actual, expected, rtol=0., atol=0.)
-        with torch.no_grad():
-            torch.testing.assert_close(four_corner_mean(x), actual, rtol=0., atol=0.)
-        actual.backward(upstream)
-        torch.testing.assert_close(
-            x.grad, (upstream / 4.).unsqueeze(-2).expand_as(x), rtol=0., atol=0.)
-
-        for permuted in (x.detach().flip(-2), x.detach().roll(1, dims=-2)):
-            torch.testing.assert_close(four_corner_mean(permuted), actual.detach(),
-                                       rtol=1e-6, atol=1e-7)
-        nonfinite = x.detach().clone()
-        nonfinite[0, 0, 0] = float("inf")
-        self.assertFalse(torch.isfinite(four_corner_mean(nonfinite)[0, 0]))
-        torch.testing.assert_close(four_corner_mean(nonfinite)[1], expected[1],
-                                   rtol=0., atol=0.)
 
     def test_history_corner_pool_real_geometry_gradient(self):
         # Real nontrivial corner MLP, max and mean, final history MLP,

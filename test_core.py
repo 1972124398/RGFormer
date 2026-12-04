@@ -1,4 +1,10 @@
-"""Unified RGFormer core tests. Round 1: real data/config/geometry and CLI contracts."""
+"""Single core acceptance entry point for DESIGN §11.1.
+
+Run ``python -m unittest -v test_core`` or ``python test_core.py`` from
+the project root. Optional CUDA and dependency tests skip explicitly;
+ordinary functional failures remain failures. Individual modules can
+also be run during development, but there is no separate legacy suite.
+"""
 
 from contextlib import redirect_stderr
 import importlib
@@ -194,8 +200,30 @@ class TestCLIUsage(unittest.TestCase):
             self.assertTrue((work / "评价 输出/reference.ply").is_file())
 
 
+# Keep the default entry explicit: these modules are not named test_*.py
+# and would otherwise be missed by unittest's filename discovery.
 def load_tests(loader, tests, pattern):
-    for module in ("tests.foundation_config", "tests.foundation_data", "tests.foundation_geometry", "tests.geometry_convolution", "tests.feature_components", "tests.observation_encoder", "tests.dual_memory", "tests.incremental_decoder", "tests.memory_residuals", "tests.set_supervision", "tests.training_engine", "tests.generation", "tests.geometry_metrics", "tests.fixed_evaluation", "tests.checkpoint_files", "tests.inference_exports", "tests.training_cli", "tests.full_workflow", "tests.performance_diagnostics"):
+    for module in (
+        "tests.foundation_config",
+        "tests.foundation_data",
+        "tests.foundation_geometry",
+        "tests.geometry_convolution",
+        "tests.feature_components",
+        "tests.observation_encoder",
+        "tests.dual_memory",
+        "tests.incremental_decoder",
+        "tests.memory_residuals",
+        "tests.set_supervision",
+        "tests.training_engine",
+        "tests.generation",
+        "tests.geometry_metrics",
+        "tests.fixed_evaluation",
+        "tests.checkpoint_files",
+        "tests.inference_exports",
+        "tests.training_cli",
+        "tests.full_workflow",
+        "tests.performance_diagnostics",
+    ):
         tests.addTests(loader.loadTestsFromName(module))
     return tests
 

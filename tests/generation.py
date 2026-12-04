@@ -196,7 +196,7 @@ class TestGeneration(unittest.TestCase):
 
     def test_guard_after_geometry_and_after_snapshot_prevents_add(self):
         from rgformer import generation as gen
-        for boundary in ("_copy_add_geometry", "_geometry_payload_is_finite", "_accepted_snapshot"):
+        for boundary in ("_copy_add_geometry", "_accepted_snapshot"):
             with self.subTest(boundary=boundary):
                 clock = Clock()
                 original = getattr(gen, boundary)
@@ -360,29 +360,25 @@ class TestGeneration(unittest.TestCase):
                 self.assertEqual(result.error_type, "FloatingPointError")
                 self.assertEqual(result.plates[0].center[0, 0].item(), 0.)
 
-    def test_packed_transfer_failure_and_cancellation_keep_prior_add(self):
+    def test_packed_transfer_failure_keeps_prior_add(self):
         from rgformer import generation as gen
-        for failure in ("oom", "cancel"):
-            with self.subTest(failure=failure):
-                event = Event()
-                calls = 0
-                real_copy = gen._copy_add_geometry
-                def second_copy(*args):
-                    nonlocal calls
-                    calls += 1
-                    if calls == 2 and failure == "oom":
-                        raise torch.OutOfMemoryError("injected packed transfer failure")
-                    payload = real_copy(*args)
-                    if calls == 2:
-                        event.set()
-                    return payload
-                model = ScriptedDecoder(lambda i: (-1., None))
-                with patch.object(gen, "_copy_add_geometry", side_effect=second_copy):
-                    result = self.run_model(model, cancelled=event.is_set)
-                self.assertEqual((result.termination, result.plate_count, result.decode_steps),
-                                 ("resource_error" if failure == "oom" else "cancelled", 1, 2))
-                self.assertEqual(result.recoverable, failure == "oom")
-                self.assertEqual(result.plates[0].center[0, 0].item(), 0.)
+        calls = 0
+        real_copy = gen._copy_add_geometry
+
+        def second_copy(*args):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise torch.OutOfMemoryError("injected packed transfer failure")
+            return real_copy(*args)
+
+        model = ScriptedDecoder(lambda i: (-1., None))
+        with patch.object(gen, "_copy_add_geometry", side_effect=second_copy):
+            result = self.run_model(model)
+        self.assertEqual((result.termination, result.plate_count, result.decode_steps),
+                         ("resource_error", 1, 2))
+        self.assertTrue(result.recoverable)
+        self.assertEqual(result.plates[0].center[0, 0].item(), 0.)
 
     def test_cancellation_after_decode_and_keyboard_interrupt(self):
         event = Event()

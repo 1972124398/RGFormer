@@ -1,6 +1,6 @@
 # RGFormer · 薄板几何自回归重建
 
-**当前版本：** `v4.1.423 / EC-423`　 **下一轮：** `R74 / EC-424`
+**当前版本：** `v4.1.424 / EC-424`　 **下一轮：** `R75 / EC-425`
 
 RGFormer 从用户已归一化的 XYZ 点云自主生成带厚度的矩形板件。工程包含数据读取与采样、GC/CGC/GRC、Geometry EMA、双记忆、增量 Decoder、D4/Hungarian 无序监督、正式训练、固定集合评价、checkpoint 及独立 JSON/PLY 导出。实现完成不等于模型已经从真实工业数据学会；本包没有真实工业数据库或训练权重。
 
@@ -125,7 +125,19 @@ train:
 
 **结果解释：** 正式推理的 `run.json` 记录实际终止、步数、板数和权重来源；`patches.json`、`model.ply` 是板件几何及实体网格，可选输入/中面 PLY。EOS（包括空 EOS）是正常结束，timeout、取消、数值或资源失败不是 EOS；保留失败已接受 ADD 前缀只供诊断。固定/JSON 评价输出 `metrics.json`，评价失败或无定义距离不能解释为真实零误差。CLI 参数错误退出码 2，运行失败 1，取消 130，正常完成 0；评价报告完成也不代表所有样本达到非空 EOS。
 
-## 5. 常见启动问题与工程记录
+## 5. 核心功能回归与最终训练就绪
+
+安装依赖后，从工程根目录执行唯一默认核心测试入口：
+
+```powershell
+& $py -m unittest -q test_core
+```
+
+该入口实际加载 `tests/` 中的现行核心模块，覆盖 DESIGN §11.1 的几何、监督、网络、训练、独立推理和评价输出。缺 CUDA/BF16 或可选读回依赖的对应测试明确跳过；普通功能失败不隐藏。无需用户逐 EC 重跑，最终和真实训练/部署一起确认。历史极端算术与高阶 AD 测试已归档到 Git；不是验收目标。
+
+最终统一待验见 `DEFERRED_VALIDATION.md`。小容量人工训练、真实工业学习和正式容量资源是不同验收层次，不能以测试通过或单次 update 声称收敛。
+
+## 6. 常见启动问题与工程记录
 
 - **缺依赖：** 以实际报错模块为准，在运行脚本的同一虚拟环境安装 README 指定的 wheel/requirements。`--help` 和 `--version` 不要求数值依赖已安装。
 - **CUDA 不可用、设备索引或 BF16：** 检查第 1 节的实际输出及配置的 train.device/EMA device；正式 infer/checkpoint evaluate 使用 cuda:0，显式 CPU 诊断请用 diagnose。没有隐藏回退。
@@ -134,4 +146,4 @@ train:
 
 各入口参数：`train.py --help`、`evaluate.py --help`、`infer.py --help`、`diagnose.py --help`（以及 `diagnose.py train/learn/infer --help`）。
 
-正式规范：`RGFormer_DESIGN_v4.1.1.md`、`RGFormer_DATA_SPEC_v1.1.1.md`。继续施工以 `AGENTS.md` 和 `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md` 为准。实际历史证据和未验项目分别见 `PROJECT_STATUS.md`、`CONSTRUCTION_REPORT.md`、`DEFERRED_VALIDATION.md`。本包保留完整 Git 历史、测试与人工联调材料；目标 Windows/CUDA BF16、正式容量、工业训练与部署、实际 TensorBoard/第三方 PLY 仍需最终统一验收。
+正式规范：`RGFormer_DESIGN_v4.1.1.md`、`RGFormer_DATA_SPEC_v1.1.1.md`。继续施工以 `AGENTS.md` 和 `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md` 为准。当前状态及近期实际证据见 `PROJECT_STATUS.md`、`CONSTRUCTION_REPORT.md`；唯一活动训练就绪清单见 `DEFERRED_VALIDATION.md`，逐轮旧记录由 Git 追溯。本包保留完整 Git 历史、测试与人工联调材料；目标 Windows/CUDA BF16、正式容量、工业训练与部署、实际 TensorBoard/第三方 PLY 仍需最终统一验收。
