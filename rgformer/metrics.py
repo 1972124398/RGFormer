@@ -1756,6 +1756,11 @@ _MATERIAL_SUFFIX_SHRINK_DIVISOR = 8
 # pair work, independently of the caller's outer geometry chunks. This is
 # a temporary workspace policy, not a limit on the integral or board set.
 _MATERIAL_SUFFIX_MAX_PAIRS = 32768
+# The ordinary exact path also needs a bounded temporary pair workspace.
+# In particular, mixed/uncertain banks may not short-circuit covered points
+# or skip later targets. This separate budget bounds each exact call while
+# preserving the reached bank's exhaustive member/error semantics.
+_MATERIAL_DENSE_MAX_PAIRS = 65536
 
 
 def _material_tile_candidates(points, center_local, relative, half,
@@ -1829,13 +1834,57 @@ def _material_tile_candidates(points, center_local, relative, half,
     return ~(certain & separated), covered, all_certain
 
 
+def _material_dense_hits(points, candidates, cancelled):
+    """Exhaustive reached-bank membership, with bounded exact workspaces.
+
+    Unlike the certified suffix, an ordinary dense bank may contain a
+    range-uncertain target. Every point must reach every target, even
+    after its membership is true. Keep both axes in original order,
+    preserve all five aligned transform arrays, and only OR exact hit
+    masks. Never discard a later arithmetic failure behind an earlier
+    hit. This bounds the pair dimensions of the narrow phase, not the
+    coefficient bank, total integral samples, or process memory.
+    """
+    n_points, n_targets = len(points), len(candidates[2])
+    budget = _MATERIAL_DENSE_MAX_PAIRS
+
+    def exact(query, bank):
+        residual = _local_box_residual(query, *bank)
+        return (residual <= 0.).all(axis=-1).any(axis=1)
+
+    if n_points * n_targets <= budget:
+        # Preserve the existing vectorized kernel for small work.
+        return exact(points, candidates)
+
+    # Prefer complete target banks when they leave room for a useful
+    # point slab. A very wide bank must also be sliced along the target
+    # axis, rather than allowing even a single point to exceed the budget.
+    width = min(n_targets, max(1, budget // min(n_points, _MATERIAL_TILE_POINTS)))
+    slab_size = max(1, budget // width)
+    hit = np.zeros(n_points, dtype=bool)
+    for first in range(0, n_points, slab_size):
+        stop = min(first + slab_size, n_points)
+        query = points[first:stop]
+        slab_hit = hit[first:stop]
+        # The last short slab can consume wider target slices. In all
+        # cases, the complete Cartesian product is visited exactly once.
+        step = max(1, budget // len(query))
+        for begin in range(0, n_targets, step):
+            _check_cancelled(cancelled)
+            end = min(begin + step, n_targets)
+            slab_hit |= exact(query, tuple(a[begin:end] for a in candidates))
+            _check_cancelled(cancelled)
+            # Do NOT break when slab_hit.all(): an uncertain later row
+            # can still produce a real error for any already covered point.
+    return hit
+
+
 def _material_block_hits(local, block, cancelled):
     """Exact hit mask in original point order for one reached target slice."""
     center, relative, half, center_tail, relative_tail = block
 
     def dense(points, candidates=block):
-        residual = _local_box_residual(points, *candidates)
-        return (residual <= 0.).all(axis=-1).any(axis=1)
+        return _material_dense_hits(points, candidates, cancelled)
 
     # Small blocks benefit from the original dense vectorized path.
     # These thresholds select work only, never integral sample counts.

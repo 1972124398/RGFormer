@@ -1,6 +1,6 @@
 # RGFormer 功能覆盖与验收清单
 
-本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.341 / EC-341。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-339 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
+本清单将 DESIGN §11 转化为现行可核对的工程验收项目。当前基线 v4.1.342 / EC-342。P0–P4 是职责覆盖范围，P5 按 DESIGN §11.2 实测。原 P0–P5 验收条目和 EC-01 至 EC-339 历史勾选状态全部保留；[x] 仅代表相应明确记录的验证范围，不等于目标 GPU 或真实数据验收完成。专项待验见 DEFERRED_VALIDATION.md；历史实测见 CONSTRUCTION_REPORT.md；恢复施工基线新实测见 FINAL_PACKAGE_CHECK.txt。
 
 ## P0 · 数据与基础接口
 
@@ -1850,3 +1850,8 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，Torch CPU 线程2；新增2项实�
 - `tests.geometry_metrics.TestVolumeMetrics.test_material_certified_suffix_preserves_rotated_shared_integral`
 - `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`
 - `python -m unittest -v test_core`（统一待验）
+
+## EC-342 · 材料 IoU 普通精确成员查询有界工作区
+
+- [x] CPU 相关回归：138项，137通过、1目标 CUDA BF16 跳过，0失败/错误；默认混合银行、双轴分片、实际成员关系、异常与共享积分专项已覆盖。
+- [ ] 目标 Windows/CUDA、真实板件分布及分片耗时/峰值RSS、完整 test_core 和 P5：见 DEFERRED_VALIDATION.md。

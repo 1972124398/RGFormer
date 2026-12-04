@@ -1,4 +1,27 @@
-# RGFormer 施工证据 · v4.1.341 / EC-341
+# RGFormer 施工证据 · v4.1.342 / EC-342
+
+## EC-342：材料 IoU 普通精确成员查询的双轴有界工作区
+
+当前基线：v4.1.342 / EC-342；输入 v4.1.341 / `7b605c84b315ecb252a3eed338dd96fd37cbd342`（ZIP SHA256 `f47c0baab46637309b401207c98227acf8bbb6aad8d6f7dffe37d34a8fa23525`）；下一次有效生产修复为 EC-343。
+
+**生产实现及依据：** DESIGN §1.1、§7.2–7.3 与施工方案阶段 B。EC-340 仅对已认证后缀限制单次精确工作区，普通 dense 路径仍一次构造整个点×目标残差数组。EC-342 在原 `_material_block_hits` 共用 dense 入口接入 `_material_dense_hits`；不超过65536对时仍使用原向量化窄相位。超过预算时按连续源点段及目标段遍历，优先保留完整目标银行，过宽时再沿目标轴分片，短尾段按实际点数调整目标宽度。每片使用原中心/相对矩阵/半尺寸及两组补偿尾项，不重算或修改几何。命中掩码在原点序上逐片做逻辑 OR，不得因已命中而停止扫描不确定银行；因此仍能报告后段的真实范围错误。分片前后检查取消。原区间筛选、空间树、EC-340 已认证后缀的32768对预算及早停、PCG64样本和 first-cover 外层顺序不变。不改网络、损失、训练、配置、C/Q/F、距离及材料 IoU 定义。
+
+**实测证据：** 新增4个专项均已在最终相关回归中实际执行通过。PCG64(342) 的8193个有限源点和9个真实混合旋转目标，原直接穷举规模73737对，新路径在全部点×目标对数不变的条件下分为7281×9和912×9；未覆盖点原序与原窄相位逐位一致。真实 `_MaterialMembership.uncovered` 的默认1024×128算例含一个最大有限中心、不能通过区间范围认证但实际窄相位有限的目标，原规模131072对，新调用两次512×128，单次对数减半，总对数不变；混合命中及未覆盖点逐位一致。缩小测试预算至160对覆盖双轴分片、短尾、全命中仍遍历所有对、后段真实加法溢出和取消；另一专项以真实混合旋转、重复/嵌套板及129个PCG64样本核对共享评分与独立标量积分。首次扩大相关回归时，旧 EC-338 专项固定的单次后缀形状断言与新增 dense 预算冲突；仅将原本禁用 EC-340 分段的三项历史计数专项及一项 EC-340 旧版对照同时隔离新增预算，所有精度、原序、错误及计数断言保留。最终138项相关回归137通过、1项条件跳过，0失败/错误。宿主非项目 spreadsheet runtime warmup 告警不影响真实 unittest 退出码。
+
+**实测与验证状态：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5；`python -m unittest -q tests.geometry_metrics tests.fixed_evaluation` 共 138 项，137 通过、1 项 CUDA BF16 条件跳过、0 失败/错误（16.164s，退出 0）。目标 Windows/CUDA、真实数据及 P5 仍待统一验证，详见 `DEFERRED_VALIDATION.md` 与 `FINAL_PACKAGE_CHECK.txt`。
+
+**剩余边界：** 65536点板对是自主选定的内部普通精确核预算，不是正式配置、模型板数、点数上限、容差、采样变化或近似。仅限制每次原窄相位调用的点板维度，不保证总内存/峰值RSS，外层变换银行、区间与排序等仍由既有策略管理；已认证后缀继续使用原32768对独立预算。分片不减少普通穷举的总对数，可能增加函数调用及取消检查开销；未实测端到端耗时与RSS，不承诺真实加速或学习收益。保留此前数值边界和全部有效待验。目标Windows/Python3.11/PyTorch2.10.0 cu128、CUDA BF16、真实长模型/数据库、完整test_core、TensorBoard/第三方PLY及P5集中待验。
+
+### 专项入口
+
+- `tests.geometry_metrics.TestVolumeMetrics.test_material_dense_workspaces_bound_real_membership_pairs`
+- `tests.geometry_metrics.TestVolumeMetrics.test_material_dense_default_mixed_certificate_preserves_exact_membership`
+- `tests.geometry_metrics.TestVolumeMetrics.test_material_dense_two_axis_slabs_preserve_late_errors_and_cancel`
+- `tests.geometry_metrics.TestVolumeMetrics.test_material_dense_slabs_preserve_shared_rotated_integral`
+- `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`
+- `python -m unittest -v test_core`（统一待验）
+
+---
 
 ## EC-341：材料 IoU 区间证书拒绝非有限中心补偿尾项
 

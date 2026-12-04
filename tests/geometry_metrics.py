@@ -3282,6 +3282,158 @@ class TestVolumeMetrics(unittest.TestCase):
 
 
 
+    def test_material_dense_workspaces_bound_real_membership_pairs(self):
+        from rgformer import metrics
+        rng = np.random.Generator(np.random.PCG64(342))
+        n = 9
+        points = rng.uniform(-.9, .9, (8193, 3))
+        centers = np.vstack((np.zeros((1, 3)), rng.uniform(-.5, .5, (n, 3))))
+        frames = np.array([rotation(.27+j*.041, -.31+j*.032)
+                           for j in range(n+1)])
+        half = np.full((n+1, 3), .4)
+        half[0] = 1.
+        block = metrics._material_block(centers[0], frames[0], half[0],
+                                        centers[1:], frames[1:], half[1:])
+        self.assertEqual(len(block[2]), n)
+        self.assertTrue(np.any(block[4] != 0.))
+        original = metrics._local_box_residual
+        expected = (original(points, *block) <= 0.).all(axis=-1).any(axis=1)
+        self.assertTrue(expected.any() and (~expected).any())
+        calls = []
+        def observe(p, c, *args):
+            calls.append((p.copy(), len(c)))
+            return original(p, c, *args)
+        member = metrics._MaterialMembership(centers, frames, half, 0, n, None)
+        with patch.object(metrics, "_local_box_residual", new=observe):
+            actual = member.uncovered(points, 1, n+1)
+        np.testing.assert_array_equal(actual.view(np.uint64),
+                                      points[~expected].view(np.uint64))
+        self.assertGreater(len(calls), 1)
+        self.assertLessEqual(max(len(p)*b for p, b in calls),
+                             metrics._MATERIAL_DENSE_MAX_PAIRS)
+        self.assertEqual(sum(len(p)*b for p, b in calls), len(points)*n)
+        self.assertTrue(all(b == n for _, b in calls))
+        np.testing.assert_array_equal(np.concatenate([p for p, _ in calls]), points)
+
+    def test_material_dense_default_mixed_certificate_preserves_exact_membership(self):
+        from rgformer import metrics
+        rng = np.random.Generator(np.random.PCG64(342))
+        n = 128
+        points = rng.uniform(-.9, .9, (1024, 3))
+        centers = np.vstack((np.zeros((1, 3)), rng.uniform(-.2, .2, (n, 3))))
+        frames = np.array([rotation(.1+j*.003, -.2+j*.002)
+                           for j in range(n+1)])
+        frames[0] = frames[-1] = np.eye(3)
+        big = np.finfo(np.float64).max
+        centers[-1] = [-big, 0., 0.]
+        half = np.full((n+1, 3), .4)
+        half[0] = [big*.5, 1., 1.]
+        half[-1] = [big*.5, .4, .4]
+        original = metrics._local_box_residual
+        calls = []
+        def observe(p, c, *args):
+            calls.append((len(p), len(c)))
+            return original(p, c, *args)
+        with np.errstate(over="raise", invalid="raise", under="ignore"):
+            block = metrics._material_block(centers[0], frames[0], half[0],
+                                            centers[1:], frames[1:], half[1:])
+            self.assertEqual(len(block[2]), n)
+            keep, covered, certain = metrics._material_tile_candidates(points, *block)
+            self.assertTrue(keep.all())
+            self.assertFalse(covered or certain)
+            # The outward interval cannot certify the max-finite center,
+            # but the actual exact query is finite. Do not replace it with
+            # either a false range error or an early membership return.
+            expected = (original(points, *block) <= 0.).all(axis=-1).any(axis=1)
+            self.assertTrue(expected.any() and (~expected).any())
+            member = metrics._MaterialMembership(centers, frames, half, 0, n, None)
+            with patch.object(metrics, "_local_box_residual", new=observe):
+                actual = member.uncovered(points, 1, n+1)
+        np.testing.assert_array_equal(actual.view(np.uint64),
+                                      points[~expected].view(np.uint64))
+        self.assertEqual(calls, [(512, n), (512, n)])
+
+    def test_material_dense_two_axis_slabs_preserve_late_errors_and_cancel(self):
+        from rgformer import metrics
+        rng = np.random.Generator(np.random.PCG64(342))
+        points = rng.uniform(-.4, .4, (139, 3))
+        n = 43
+        c = rng.uniform(-.5, .5, (n, 3))
+        r = np.repeat(np.eye(3)[None], n, axis=0)
+        h = np.full((n, 3), .12)
+        c[0] = 0.
+        h[0] = .5
+        ct, rt = np.zeros_like(c), np.zeros_like(r)
+        ct[1, 0] = 2.**-58
+        rt[2, 0, 0] = -2.**-58
+        points[0] = [.12, 0., 0.]
+        block = c, r, h, ct, rt
+        original = metrics._local_box_residual
+        expected = (original(points, *block) <= 0.).all(axis=-1).any(axis=1)
+        self.assertTrue(expected.all())
+        calls = []
+        def observe(p, center, *args):
+            calls.append((len(p), len(center)))
+            return original(p, center, *args)
+        budget = 160
+        with (patch.object(metrics, "_MATERIAL_DENSE_MAX_PAIRS", budget),
+              patch.object(metrics, "_local_box_residual", new=observe)):
+            actual = metrics._material_block_hits(points, block, None)
+            np.testing.assert_array_equal(actual, expected)
+            # Every target and every point is visited despite full coverage.
+            self.assertGreater(len(calls), 1)
+            self.assertLessEqual(max(p*b for p,b in calls), budget)
+            self.assertEqual(sum(p*b for p,b in calls), len(points)*n)
+            self.assertTrue(all(p < len(points) and b < n for p, b in calls))
+            self.assertGreater(len(set(calls)), 1)
+            calls.clear()
+            with self.assertRaisesRegex(KeyboardInterrupt, "geometry evaluation cancelled"):
+                metrics._material_block_hits(points, block, lambda: len(calls) >= 2)
+            self.assertEqual(len(calls), 2)
+
+            # Late target overflows only for a point in a later slab.
+            # An earlier target covers the entire bank, but cannot hide it.
+            points[:, 0] = 0.
+            points[-1, 0] = 8.e307
+            h[0, 0] = 1.e308
+            c[-1, 0] = 1.3e308
+            calls.clear()
+            with np.errstate(over="raise", invalid="raise", under="ignore"):
+                with self.assertRaises((FloatingPointError, GeometryEvaluationError)):
+                    metrics._material_block_hits(points, block, None)
+            self.assertGreater(len(calls), 1)
+            self.assertLessEqual(max(p*b for p,b in calls), budget)
+
+    def test_material_dense_slabs_preserve_shared_rotated_integral(self):
+        from rgformer import metrics
+        a = board((.1, -.2, .05), (2., 1.4, .5), rotation(.25, -.15))
+        b = board((.9, .1, .1), (1.3, .9, .4), rotation(-.2, .35))
+        c = board((.1, -.2, .05), (.7, .4, .2), a[2])
+        d = board((2.4, .1, .3), (.8, 1., .6), rotation(.3, .1))
+        pred, ref = [a, a, b, d], [c, b, d, d]
+        cfg = rules(volume_iou=True, volume_samples_per_plate=129,
+                    surface_grid_size=3, seed=342)
+        chunks = GeometryChunks(129, 8, 5)
+        baseline = evaluate_geometry(geometry(*pred), geometry(*ref), cfg,
+                                     chunks=chunks)
+        calls = []
+        original = metrics._local_box_residual
+        def observe(p, center, relative, half, *args):
+            if half.shape[1] == 3:
+                calls.append((len(p), len(center)))
+            return original(p, center, relative, half, *args)
+        # Use the real shared evaluator and identical PCG64 draws. The
+        # small budget exercises both point and target slicing repeatedly.
+        with (patch.object(metrics, "_MATERIAL_DENSE_MAX_PAIRS", 37),
+              patch.object(metrics, "_local_box_residual", new=observe)):
+            actual = evaluate_geometry(geometry(*pred), geometry(*ref), cfg,
+                                       chunks=chunks)
+        self.assertEqual(actual, baseline)
+        self.assertAlmostEqual(actual["volume_iou"], scalar_volume(pred, ref, cfg),
+                               places=14)
+        self.assertGreater(len(calls), 1)
+        self.assertLessEqual(max(p*b for p,b in calls), 37)
+
     def test_material_certified_suffix_streams_late_coverage_and_all_misses(self):
         from rgformer import metrics
         rng = np.random.Generator(np.random.PCG64(340))
@@ -3319,6 +3471,7 @@ class TestVolumeMetrics(unittest.TestCase):
                 return metrics._MaterialMembership(
                     centers, frames, half, 0, n, cancelled).uncovered(points, 1, n+1)
             with (patch.object(metrics, "_MATERIAL_SUFFIX_MAX_PAIRS", 1 << 60),
+                  patch.object(metrics, "_MATERIAL_DENSE_MAX_PAIRS", 1 << 60),
                   patch.object(metrics, "_local_box_residual", new=observe)):
                 previous = query()
             self.assertEqual([(len(p), b) for p, b in calls],
@@ -3463,6 +3616,7 @@ class TestVolumeMetrics(unittest.TestCase):
         from rgformer import metrics
         # Isolate the historical prefix/re-screen pair-count contract.
         self.enterContext(patch.object(metrics, "_MATERIAL_SUFFIX_MAX_PAIRS", 1 << 60))
+        self.enterContext(patch.object(metrics, "_MATERIAL_DENSE_MAX_PAIRS", 1 << 60))
         rng = np.random.Generator(np.random.PCG64(339))
         n = 128
         points = rng.uniform(-.95, .95, (1025, 3))
@@ -3639,6 +3793,7 @@ class TestVolumeMetrics(unittest.TestCase):
         from rgformer import metrics
         # Isolate the historical prefix/re-screen pair-count contract.
         self.enterContext(patch.object(metrics, "_MATERIAL_SUFFIX_MAX_PAIRS", 1 << 60))
+        self.enterContext(patch.object(metrics, "_MATERIAL_DENSE_MAX_PAIRS", 1 << 60))
         rng = np.random.Generator(np.random.PCG64(338))
         n = 128
         points = rng.uniform(-1., 1., (1025, 3))
@@ -3706,6 +3861,7 @@ class TestVolumeMetrics(unittest.TestCase):
         from rgformer import metrics
         # Isolate the historical prefix/re-screen pair-count contract.
         self.enterContext(patch.object(metrics, "_MATERIAL_SUFFIX_MAX_PAIRS", 1 << 60))
+        self.enterContext(patch.object(metrics, "_MATERIAL_DENSE_MAX_PAIRS", 1 << 60))
         rng = np.random.Generator(np.random.PCG64(338))
         n = 32
         points = rng.uniform(-.5, .5, (1025, 3))

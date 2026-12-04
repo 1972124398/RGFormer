@@ -1,6 +1,6 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.341 / EC-341。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.342 / EC-342。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
@@ -3356,5 +3356,23 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu（CUDA 不可用），Geometry EMA �
 - `tests.geometry_metrics.TestVolumeMetrics.test_material_certified_suffix_streams_late_coverage_and_all_misses`
 - `tests.geometry_metrics.TestVolumeMetrics.test_material_certified_suffix_bounded_slabs_keep_contact_and_uncertainty`
 - `tests.geometry_metrics.TestVolumeMetrics.test_material_certified_suffix_preserves_rotated_shared_integral`
+- `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`
+- `python -m unittest -v test_core`（统一待验）
+
+## EC-342 · 材料 IoU 普通精确成员查询双轴有界工作区
+
+**实测与验证状态：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5；`python -m unittest -q tests.geometry_metrics tests.fixed_evaluation` 共 138 项，137 通过、1 项 CUDA BF16 条件跳过、0 失败/错误（16.164s，退出 0）。目标 Windows/CUDA、真实数据及 P5 仍待统一验证，详见 `DEFERRED_VALIDATION.md` 与 `FINAL_PACKAGE_CHECK.txt`。
+
+**剩余边界：** 65536点板对是自主选定的内部普通精确核预算，不是正式配置、模型板数、点数上限、容差、采样变化或近似。仅限制每次原窄相位调用的点板维度，不保证总内存/峰值RSS，外层变换银行、区间与排序等仍由既有策略管理；已认证后缀继续使用原32768对独立预算。分片不减少普通穷举的总对数，可能增加函数调用及取消检查开销；未实测端到端耗时与RSS，不承诺真实加速或学习收益。保留此前数值边界和全部有效待验。目标Windows/Python3.11/PyTorch2.10.0 cu128、CUDA BF16、真实长模型/数据库、完整test_core、TensorBoard/第三方PLY及P5集中待验。
+
+- 目标 Windows/NumPy 复验默认及大点块、少量目标、极宽目标银行、混合/全不确定、严格接触与高低补偿、未覆盖点位模式和原序、已命中仍遍历后续目标、真实范围溢出及取消；核对固定评价与独立 JSON 评分一致性。
+- 在真实板件分布中记录 dense 分片触发率、单次核维度、总精确点板对、实际墙钟与峰值 RSS，评估内部65536对工作区取值；目标训练/推理及 P5 保持原统一验证顺序。
+
+### 专项入口
+
+- `tests.geometry_metrics.TestVolumeMetrics.test_material_dense_workspaces_bound_real_membership_pairs`
+- `tests.geometry_metrics.TestVolumeMetrics.test_material_dense_default_mixed_certificate_preserves_exact_membership`
+- `tests.geometry_metrics.TestVolumeMetrics.test_material_dense_two_axis_slabs_preserve_late_errors_and_cancel`
+- `tests.geometry_metrics.TestVolumeMetrics.test_material_dense_slabs_preserve_shared_rotated_integral`
 - `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`
 - `python -m unittest -v test_core`（统一待验）
