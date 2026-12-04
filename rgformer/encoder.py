@@ -19,7 +19,7 @@ from .attention import (AttentionKeyLayout, SpatialAttention, prepare_attention_
                         _prepare_static_attention_pairs)
 from ._precision import fp32
 from .components import (ChannelAttention, DropPath, GroupResidualGate,
-                         LayerScale, MLP, RangeSafeLayerNorm, SwiGLU, gather_tokens,
+                         LayerScale, MLP, SwiGLU, gather_tokens,
                          zero_invalid)
 from .config import effective_encoder_stage, effective_module_gc
 from .convolution import GeometryConvolution
@@ -90,7 +90,7 @@ class GCResidual(nn.Module):
     """Stem/Transition GC residual; center identity is explicit, not nearest."""
     def __init__(self, in_dim, out_dim, neighbors, gc, scale, *, cross_set=False):
         super().__init__()
-        self.norm = RangeSafeLayerNorm(in_dim)
+        self.norm = nn.LayerNorm(in_dim)
         self.gc = GeometryConvolution(in_dim, out_dim, neighbors, gc)
         # The first cross-set residual uses a learned skip projection, even
         # when the widths happen to match. Same-set residuals are identity.
@@ -184,7 +184,7 @@ class GRCBlock(nn.Module):
 
         scale = cfg["layer_scale_init"]
         if self.local_active:
-            self.local_norm = RangeSafeLayerNorm(dim)
+            self.local_norm = nn.LayerNorm(dim)
             self.local_gc = stack(cfg["local_conv_layers"])
             self.ca = ChannelAttention(dim, cfg["channel_attention"])
             self.ema = GeometryEMA(dim, cfg["ema_groups"], ema_cfg,
@@ -196,13 +196,13 @@ class GRCBlock(nn.Module):
                 nn.init.constant_(self.local_gate.last.bias, gate_cfg["bias_init"])
             self.local_scale = LayerScale(dim, scale)
         if self.global_active:
-            self.global_norm = RangeSafeLayerNorm(dim)
+            self.global_norm = nn.LayerNorm(dim)
             self.pre_gc = stack(cfg["attention_pre_conv_layers"])
             self.attention = SpatialAttention(dim, dim, cfg["heads"], cfg["global_attention"])
             self.post_gc = stack(cfg["attention_post_conv_layers"])
             self.global_gate = GroupResidualGate(dim, cfg["global_gate"])
             self.global_scale = LayerScale(dim, scale)
-        self.ffn_norm = RangeSafeLayerNorm(dim)
+        self.ffn_norm = nn.LayerNorm(dim)
         self.ffn = SwiGLU(dim, cfg["ffn"])
         self.ffn_scale = LayerScale(dim, scale)
         self.dropout = nn.Dropout(cfg["dropout"])

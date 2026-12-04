@@ -4,16 +4,23 @@
 
 | 项目 | 状态 |
 |---|---|
-| 工程版本 | `4.1.354` |
-| 当前生产基线 | `EC-354` |
-| 本轮输入 Git commit | `117230ad760db9481505531538dd4e6330a3f940` |
-| 最近完成 | `R04 / EC-354 / v4.1.354` |
-| 下一轮计划 | `R05 / EC-355 / v4.1.355` |
+| 工程版本 | `4.1.355` |
+| 当前生产基线 | `EC-355` |
+| 本轮输入 Git commit | `0eec4c9dce6dde324cfb063704c6648cdd93dedb` |
+| 最近完成 | `R05 / EC-355 / v4.1.355` |
+| 下一轮计划 | `R06 / EC-356 / v4.1.356` |
 | 唯一施工计划 | `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md` |
 | 正式技术规范 | `RGFormer_DESIGN_v4.1.1.md` |
 | 正式数据规范 | `RGFormer_DATA_SPEC_v1.1.1.md` |
 
 R01 已完成一次真实 CPU smoke optimizer update。未修改模型数学、网络结构、正式配置、CLI 或数据契约；版本递增用于记录计划内的训练基线施工，不代表模型已经学会。
+
+## R05 实际施工结果
+
+- Encoder Stem/Transition GC、GRC、Observation Memory、Structure Encoder/Memory 与增量 Decoder 的归一化全部直接使用 `nn.LayerNorm`；默认 `eps=1e-5`、末轴维度、affine 初始化、`weight`/`bias` 路径、原生 dtype/autocast 与可关闭 output norm 保持。`components.RangeSafeLayerNorm` 仅为兼容导入别名，不再提供第二套归一化实现。
+- 删除归一化专属径向/常量行恢复、二进制工作尺度、参数梯度补偿与自定义 VJP/JVP；保留 Encoder、Observation Memory 和跨记忆无有效 key 等路径原有输入/输出 mask。Structure 固定查询均有效；未修改几何 U、残差顺序、缓存、checkpoint、其他旧算子、正式配置或训练目标。
+- 直接相关 7 项 CPU 测试通过，包括普通/常量/小方差及可选 affine、FP32/BF16、真实 fine/coarse padding、Encoder/Structure/Decoder 联调及冻结 Decoder。相同 seed=355 的旧/新 smoke 模型 1387 个 state_dict 键、形状、dtype、初值一致，strict 加载成功（31 个原生 LayerNorm）。真实 CPU smoke 完成一次 AdamW/Weight EMA 更新，loss 与 grad_norm 同 R01–R04 一致。
+- 旧归一化极端恢复与混合高阶 AD 不是本计划继续提供的契约；22 个直接归一化专项由 2 个普通数学和真实记忆的测试取代，未运行全套历史测试。目标 CUDA BF16、正式容量、真实学习与生成仍待统一验证。
 
 ## R04 实际施工结果
 
@@ -65,6 +72,7 @@ R01 已完成一次真实 CPU smoke optimizer update。未修改模型数学、�
 
 | 版本 / EC | 实际结果 | 尚未证明的内容 |
 |---|---|---|
+| v4.1.355 / EC-355 | 原生 LayerNorm；7 项 CPU 相关测试通过；EC-354 smoke 权重 strict 加载成功，真实 AdamW/EMA update 完成 | 目标 CUDA/BF16、正式容量、自主 EOS 学习、真实数据 |
 | v4.1.354 / EC-354 | 原生激活；17 项 CPU 相关测试通过，旧整网 smoke 权重 strict 加载成功，真实 AdamW/EMA update 完成 | 目标 CUDA/BF16、正式容量、自主 EOS 学习、真实数据 |
 | v4.1.353 / EC-353 | 共享精度上下文、普通反向 checkpoint；7 项 CPU 相关测试通过，真实 smoke update 完成 | 目标 CUDA/BF16、正式容量、自主 EOS 学习、真实数据 |
 | v4.1.352 / EC-352 | 配置与阶段边界收敛；17 项直接相关测试通过；CPU smoke 再次完成真实 update | 目标 Windows/CUDA、正式容量、真实学习、生成 |
@@ -98,8 +106,8 @@ R01 已完成一次真实 CPU smoke optimizer update。未修改模型数学、�
 - 已将活动状态、近期报告和待验事项压缩为当前有效信息。
 - 旧审计清单、重复施工检查报告、旧方案及样例校验脚本退出活动目录；Git 历史仍可追溯。
 - 现有测试源码暂时保留，待生产实现按 R05–R73 迁移后，在 R74 统一精简，避免提前删除仍有关联的回归依据。
-- `VERSION` 与 `rgformer.__version__` 已更新为 `4.1.354`。
+- `VERSION` 与 `rgformer.__version__` 已更新为 `4.1.355`。
 
-## 下一步：R05 / EC-355
+## 下一步：R06 / EC-356
 
-按 v4.1 计划恢复标准 LayerNorm。范围为 `components.py:RangeSafeLayerNorm` 及 Encoder、Observation/Structure Memory、Decoder 直接调用方；保留原维度、eps、affine、精度和 state_dict 路径，保留调用方必要 padding mask。退出自定义径向恢复、常量行补偿及混合 AD；仍有后续轮消费者的通用辅助留待对应迁移。本轮已迁移原生激活，不再增加特殊激活梯度。
+按 v4.1 计划整理 `components.py` 中的 MLP、feature_stack、SwiGLU、LayerScale 和 DropPath。合并重复 Linear/activation/dropout 组织，保留空隐藏列表、末层无激活、SwiGLU、独立残差比例及训练/推理的随机层语义。保持权重名称、参数归属、结构和必要 mask；不提前迁移 R07/R08 的 Softmax 与池化。

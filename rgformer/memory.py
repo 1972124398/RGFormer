@@ -16,7 +16,7 @@ from ._activation_checkpoint import checkpoint_allowed
 from ._softmax_contraction import softmax_weighted_sum
 from .attention import AttentionKeyLayout
 from ._precision import fp32
-from .components import (MLP, RangeSafeLayerNorm, fp32_weighted_sum, gather_tokens,
+from .components import (MLP, fp32_weighted_sum, gather_tokens,
                          masked_softmax, zero_invalid)
 from .data import derive_seed, sample_batched
 from .neighborhood import (_DISTANCE_MODES, _direct_knn_repair_possible,
@@ -165,7 +165,7 @@ class ObservationMemory(nn.Module):
                           self.stage_count, act=cfg["activation"], dropout=cfg["dropout"])
         self.type_embedding = nn.Parameter(torch.empty(2, dim))
         nn.init.normal_(self.type_embedding, std=0.02)
-        self.output_norm = RangeSafeLayerNorm(dim) if cfg["output_norm"] else nn.Identity()
+        self.output_norm = nn.LayerNorm(dim) if cfg["output_norm"] else nn.Identity()
 
     def _fuse(self, features, masks, fine_indices, fine_mask, coarse_indices,
               coarse_mask, plans, message_chunk):

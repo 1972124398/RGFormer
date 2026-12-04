@@ -2,6 +2,20 @@
 
 本文件只保留当前基线及最近有效 EC 的摘要。EC-347 及此前的完整施工报告、历史检查输出和旧版记录均由 Git 历史追溯，不再持续累积到活动文档。
 
+## R05 / EC-355 · 恢复标准 LayerNorm
+
+**生产变化：**
+
+- `components.py` 移除归一化专属 work moments、径向/常量行恢复、二进制工作尺度、仿射参数精确归约及自定义 VJP/JVP。历史 `RangeSafeLayerNorm` 名称仅指向 `nn.LayerNorm`，无额外前向或反向实现。
+- `encoder.py`、`memory.py`、`structure.py`、`decoder.py` 全部直接实例化 `nn.LayerNorm`；保留原末轴 normalized_shape、默认 eps=1e-5、affine 参数及初始化、native autocast/dtype、可选 output norm 和 state_dict 归属。未改变真实 padding 的前后 mask、无有效 key 的跨记忆分支、固定结构查询、U 坐标、残差顺序、checkpoint 或增量缓存。其他仍有消费者的旧浮点辅助留对应施工轮。
+- 直接要求旧归一化极端恢复/混合 AD 的 22 项用例由普通公式与实际 Observation Memory 两项用例替代；保留其余历史测试。原生 LayerNorm 不承诺超出正常训练范围的极端抵消、溢出恢复或旧混合 AD 精度。未修改正式模型/数据规范、配置、CLI、参数键或训练目标。
+
+**实际验证：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0，CUDA 不可用。7 项直接相关 CPU 测试通过，无失败、无跳过；包括普通、常量、epsilon 主导的小方差、affine 与 no-affine、FP32/BF16 原生前后向、真实 Observation Memory padding/空源和 checkpoint、Encoder/Structure/Decoder 联调、冻结 Decoder 输入梯度。独立构建 EC-354 与本轮 smoke 模型（seed=355），1387 个 state_dict 键的名称、顺序、形状、dtype 与初始值逐张量完全一致，旧 state_dict strict=True 加载成功；本轮 smoke 含 31 个原生 LayerNorm。未运行全部历史测试。
+
+生产代码完成后、版本递增前，用原有 `diagnose.py train --config configs/smoke.yaml --device cpu --ema-device cpu --updates 1 --skip-generation` 完成一次真实 CPU 更新（临时独立目录）。`status=completed`；抽取 `sample_004`（64 有效点、1 参考板）和 `sample_005`（3 有效点、2 参考板）；2 次 backward、1 次 AdamW step、Weight EMA 更新。总 loss `0.4004482925`、Plate `0.2877392918`、EOS `1.1270900369`、grad_norm `0.2804075480`，与 R01–R04 完全一致。更新区间 `1.523 s`（2 CPU threads，不作性能比较）。生成按要求跳过；目标 CUDA BF16、正式容量、真实训练学习和自主 EOS 尚未验证。临时权重及诊断产物不进入 ZIP。
+
+**下一轮：** R06 / EC-356 / v4.1.356，整理 MLP、特征投影与 FFN。
+
 ## R04 / EC-354 · 恢复原生激活函数
 
 **生产变化：**
@@ -97,4 +111,4 @@ python diagnose.py train --config "configs/smoke.yaml" --device cpu --ema-device
 
 ## 当前施工判断
 
-EC-354 是当前生产基线，EC-350 是本计划的历史功能基线。项目已有主要网络、训练、评价、生成和部署模块，但真实学习、目标 GPU、正式容量和真实数据训练尚未完成验收。后续按 v4.1 计划推进代码精简与训练实用化，不以继续扩张专项验证作为目标。
+EC-355 是当前生产基线，EC-350 是本计划的历史功能基线。项目已有主要网络、训练、评价、生成和部署模块，但真实学习、目标 GPU、正式容量和真实数据训练尚未完成验收。后续按 v4.1 计划推进代码精简与训练实用化，不以继续扩张专项验证作为目标。

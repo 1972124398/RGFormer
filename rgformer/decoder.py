@@ -16,7 +16,7 @@ from ._activation_checkpoint import checkpoint_allowed
 from .attention import (SpatialAttention, _attention_sdpa, prepare_attention_features,
                         prepare_attention_keys)
 from ._precision import fp32
-from .components import (GroupResidualGate, LayerScale, MLP, RangeSafeLayerNorm, SwiGLU,
+from .components import (GroupResidualGate, LayerScale, MLP, SwiGLU,
                          activation, feature_stack, four_corner_mean,
                          zero_invalid)
 from .geometry import (Plate, history_geometry, parameterize_plate, size_initial_bias,
@@ -286,26 +286,26 @@ class DecoderBlock(nn.Module):
         self.pre_conv = nn.ModuleList(CausalConvUnit(dim, conv) for _ in range(conv["pre_layers"]))
         self.post_conv = nn.ModuleList(CausalConvUnit(dim, conv) for _ in range(conv["post_layers"]))
         if self.pre_conv:
-            self.pre_norm = RangeSafeLayerNorm(dim)
+            self.pre_norm = nn.LayerNorm(dim)
             self.channel_gate = ChannelGate(dim, cfg["channel_gate"])
             self.pre_scale = LayerScale(dim, scale)
-        self.self_norm = RangeSafeLayerNorm(dim)
+        self.self_norm = nn.LayerNorm(dim)
         self.self_attention = HistoryAttention(dim, cfg)
         self.self_gate = GroupResidualGate(dim, cfg["self_attention_gate"])
         self.self_scale = LayerScale(dim, scale)
 
-        self.structure_norm = RangeSafeLayerNorm(dim)
+        self.structure_norm = nn.LayerNorm(dim)
         self.structure_read = MemoryRead(dim, structure_dim, cfg)
         self.structure_scale = LayerScale(dim, scale)
-        self.observation_norm = RangeSafeLayerNorm(dim)
+        self.observation_norm = nn.LayerNorm(dim)
         self.observation_read = MemoryRead(dim, observation_dim, cfg)
         self.memory_gate = GroupResidualGate(dim, cfg["memory_gate"])
         self.observation_scale = LayerScale(dim, scale)
 
         if self.post_conv:
-            self.post_norm = RangeSafeLayerNorm(dim)
+            self.post_norm = nn.LayerNorm(dim)
             self.post_scale = LayerScale(dim, scale)
-        self.ffn_norm = RangeSafeLayerNorm(dim)
+        self.ffn_norm = nn.LayerNorm(dim)
         self.ffn = SwiGLU(dim, cfg["ffn"])
         self.ffn_scale = LayerScale(dim, scale)
         self.dropout = nn.Dropout(cfg["dropout"])

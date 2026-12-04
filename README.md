@@ -1,8 +1,8 @@
 # RGFormer · 训练优先重构版
 
-**当前版本：** `v4.1.354 / EC-354`
+**当前版本：** `v4.1.355 / EC-355`
 
-**下一轮：** `R05 / EC-355 / v4.1.355`
+**下一轮：** `R06 / EC-356 / v4.1.356`
 
 **施工计划：** `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md`
 
@@ -10,7 +10,7 @@ RGFormer 是面向归一化工业点云与配对矩形板件参考模型的训�
 
 > 本包不包含真实工业数据库、训练权重或训练输出。代码功能覆盖不等于模型已经学会；目标 Windows/CUDA、真实数据和实际学习效果仍需实测。
 
-R01 建立真实 CPU smoke update 基线；R02 收敛配置与阶段边界；R03 统一精度上下文和原生非重入普通反向 checkpoint，保留冻结模块输入梯度、RNG 和实际分块。CPU smoke 实际 update 与基线一致，FP32/BF16 反向和受控 EOS 生成联调通过；正式配置及模型结构不变。受控生成不代表自主 EOS 学习或收敛。R04 恢复原生激活函数，保留 FP32 几何/损失边界与原参数结构，真实 CPU smoke update 与基线一致；旧融合/损失/归约的独立辅助仍留对应施工轮。
+R01 建立真实 CPU smoke update 基线；R02 收敛配置与阶段边界；R03 统一精度上下文和原生非重入普通反向 checkpoint，保留冻结模块输入梯度、RNG 和实际分块。CPU smoke 实际 update 与基线一致，FP32/BF16 反向和受控 EOS 生成联调通过；正式配置及模型结构不变。受控生成不代表自主 EOS 学习或收敛。R04 恢复原生激活函数，保留 FP32 几何/损失边界与原参数结构，真实 CPU smoke update 与基线一致；旧融合/损失/归约的独立辅助仍留对应施工轮。R05 将 Encoder、双记忆与增量 Decoder 的归一化恢复为原生 `nn.LayerNorm`，保留 eps、affine、特征精度及必要 padding mask；旧 smoke 权重严格加载成功，真实 CPU smoke update 与基线一致。
 
 ## 项目入口
 
