@@ -1,4 +1,23 @@
-# RGFormer 施工证据 · v4.1.329 / EC-329
+# RGFormer 施工证据 · v4.1.330 / EC-330
+
+## EC-330：材料 IoU 三维点组树的保守候选继承
+
+当前基线：v4.1.330 / EC-330；输入 v4.1.329 / `4f0955908ef5e8813443605dccc3ee9a238c231f`（ZIP SHA256 `6b027c4d01b70c22eca5580a0a289cd79df9912a20289970ec25e8e0d03f2a01`）；下一次有效生产修复为 EC-331。
+
+**本轮生产优化：材料 IoU 三维点组树的保守候选继承。** 依据 DESIGN §7.2–7.3，EC-329 在小目标三维分组中每个叶组均重新筛选整块目标。EC-330 在 `_material_block_hits` 的原小目标分组路径，对至少四个名义叶组、至少16个候选且达到原点板对门槛的子树，先复用 `_material_tile_candidates` 对实际父组点区间逐目标作向外舍入与有限性认证。仅严格分离的行可被后代继承拒绝；空子树无需排序和窄相位，部分拒绝按原序同步压缩中心、旋转、半尺寸和两类补偿字，两个子组共享缩小的银行。未达父组门槛仍按原稳定中位划分和叶组筛选，范围不确定的行保持原精确计算，每次筛选结束检查取消；不因其他目标覆盖全部点而跳过未认证行。小块、跨度非有限及 EC-329 非小目标实际点块的行为保持。原随机积分样本、首覆盖、精确盒体判定、面积/体积归约、主中面指标、best、网络、训练、正式配置与数据规范不变。
+
+**实测与验证状态：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5。新增2项实际专项及既有首覆盖积分专项共3项通过（0.733s）；直接相关 `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation` 共108项，107通过、1项 CUDA BF16 设备条件跳过、0失败/错误，21.809s，退出码0。实际输入 EC-329 与修改后 EC-330 生产 `_MaterialMembership.uncovered` 对同一 PCG64(330) 合成1024个源局部样本、128个空间分布小目标（混合旋转、重复板、明确面接触），原区间筛选16次、累计2048目标行；新版23次、累计1292目标行（减少36.9140625%），精确窄相位均16次、11712点板对，1008个未覆盖点原序和 FP64 位模式一致，SHA256 `bbea09e09a2ccfdce326b81c2e1b3282a4224e4f9fc202a163b47b1bbaaff86d`。另实测全拒绝父组只作一次区间筛选、不排序或运行窄相位；专项覆盖奇数尾块、补偿字同步、真实范围错误、取消，并保持既有共享评价及独立标量积分对照。区间目标行计数不等于墙钟性能、端到端 RSS 或学习收益；未做实际速度对比。非项目 spreadsheet runtime 启动预热告警未影响实际测试退出。
+
+**剩余边界：** 四个名义叶组、16候选、原16384点板对等为自主选择的内部工作准入策略，不是模型板数或积分上限。父组无有效拒绝时会增加区间调用、点范围计算和临时索引；低选择性时累计筛选行数也可能增加。按深度优先方式共享各层候选银行，部分拒绝才产生新数组；祖先和待处理兄弟的银行及原点索引/窄相位工作区仍占内存，不宣称固定总内存、实际 RSS 下降或普遍提速。最坏搜索复杂度不变。沿用原 binary64 正常舍入及保守区间认证，不新增近似距离、几何容差或范围错误屏蔽，不宣称修复所有既有数值边界。目标 Windows/Python3.11/PyTorch2.10.0 cu128、CUDA BF16、真实长模型/数据库、实际材料 IoU 时间与 RSS、完整 test_core、TensorBoard/第三方 PLY 与 P5 集中待验；保留 EC-01 至 EC-329 全部有效待验。
+
+### 生产实现及专项入口
+
+- `rgformer/metrics.py::_material_block_hits`：对已准入三维空间分组的父组筛选并继承保守候选，保持原点组遍历、逐行误差保护和窄相位。
+- `tests/geometry_metrics.py`：新增父组候选继承、空子树、补偿字、奇数点组及不确定范围的实际专项；保留所有原测试。
+- `tests.geometry_metrics.TestVolumeMetrics.test_material_candidate_tree_inherits_compact_target_banks`
+- `tests.geometry_metrics.TestVolumeMetrics.test_material_candidate_tree_empty_contact_and_uncertain_subtrees`
+- `tests.geometry_metrics.TestVolumeMetrics.test_material_point_tiles_integral_keeps_first_cover_and_rng`
+- `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`
 
 ## EC-329：材料 IoU 实际查询点块的三维保守候选剪枝
 

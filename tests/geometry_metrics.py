@@ -2766,6 +2766,141 @@ class TestVolumeMetrics(unittest.TestCase):
             member.uncovered(rng.uniform(-5., 5., (1024, 3)), 1, len(centers))
         self.assertEqual(checks, 4)
 
+    def test_material_candidate_tree_inherits_compact_target_banks(self):
+        from rgformer import metrics
+        rng = np.random.Generator(np.random.PCG64(330))
+        n = 128
+        centers = np.vstack((np.zeros((1, 3)), rng.uniform(-3.8, 3.8, (n, 3))))
+        frames = np.repeat(np.eye(3)[None], n+1, axis=0)
+        for j in range(2, n+1, 7):
+            frames[j] = rotation(.31, -.2)
+        centers[1] = [1., 1., 1.]
+        centers[2], frames[2] = centers[1], frames[1]
+        half = np.vstack(([5., 5., 5.], np.full((n, 3), .25)))
+        points = rng.uniform(-5., 5., (1024, 3))
+        points[:4] = [[1.25, 1., 1.], [1., 1., 1.],
+                      [1., 1., 1.], [-4.9, -4.9, -4.9]]
+        points = points[rng.permutation(len(points))]
+        block = metrics._material_block(centers[0], frames[0], half[0],
+                                        centers[1:], frames[1:], half[1:])
+        original = metrics._local_box_residual
+        expected = points[~(original(points, *block) <= 0.).all(axis=-1).any(axis=1)]
+        self.assertTrue(0 < len(expected) < len(points))
+        screened, exact = [], []
+        original_screen = metrics._material_tile_candidates
+
+        def observe_screen(p, c, *args):
+            screened.append((len(p), len(c)))
+            return original_screen(p, c, *args)
+
+        def observe_exact(p, c, *args):
+            exact.append((len(p), len(c)))
+            return original(p, c, *args)
+
+        def run():
+            screened.clear()
+            exact.clear()
+            with (patch.object(metrics, "_material_tile_candidates", new=observe_screen),
+                  patch.object(metrics, "_local_box_residual", new=observe_exact)):
+                actual = metrics._MaterialMembership(
+                    centers, frames, half, 0, n, None).uncovered(points, 1, n+1)
+            np.testing.assert_array_equal(actual.view(np.uint64), expected.view(np.uint64))
+            return list(screened), list(exact)
+
+        # Isolate the pre-tree leaf-only algorithm. The direct dense
+        # reference above also verifies the compensated exact membership.
+        with patch.object(metrics, "_MATERIAL_TREE_MIN_LEAVES", 10**9):
+            old_screen, old_exact = run()
+        new_screen, new_exact = run()
+        self.assertEqual(old_screen, [(64, n)] * 16)
+        self.assertEqual(new_screen[0], (len(points), n))
+        self.assertTrue(any(p == 64 and b < n for p, b in new_screen))
+        self.assertLess(sum(b for p, b in new_screen),
+                        sum(b for p, b in old_screen) * .8)
+        self.assertLessEqual(sum(p*b for p, b in new_exact),
+                             sum(p*b for p, b in old_exact))
+        self.assertLessEqual(max(p for p, _ in new_exact), 64)
+
+    def test_material_candidate_tree_empty_contact_and_uncertain_subtrees(self):
+        from rgformer import metrics
+        rng = np.random.Generator(np.random.PCG64(331))
+        n = 128
+        points = rng.uniform(-3., 3., (1025, 3))
+        centers = np.zeros((n+1, 3))
+        centers[1:] = [4.5, 0., 0.]
+        frames = np.repeat(np.eye(3)[None], n+1, axis=0)
+        half = np.vstack(([5., 5., 5.], np.full((n, 3), .25)))
+        block = metrics._material_block(centers[0], frames[0], half[0],
+                                        centers[1:], frames[1:], half[1:])
+        self.assertEqual(len(block[2]), n)
+        # The whole actual point subtree is certified empty before any
+        # median sort or narrow-phase pair calculation.
+        with (patch.object(metrics.np, "argsort", wraps=np.argsort) as sort,
+              patch.object(metrics, "_material_tile_candidates",
+                           wraps=metrics._material_tile_candidates) as screen,
+              patch.object(metrics, "_local_box_residual",
+                           wraps=metrics._local_box_residual) as narrow):
+            actual = metrics._material_block_hits(points, block, None)
+        self.assertFalse(actual.any())
+        self.assertEqual(screen.call_count, 1)
+        self.assertEqual(sort.call_count, 0)
+        self.assertEqual(narrow.call_count, 0)
+
+        # Make the odd-length point tree contain inclusive face contact,
+        # a compensated just-outside target, and a real inside point.
+        # Parent compaction must keep both words aligned with each row.
+        c, r, h, ct, rt = (a.copy() for a in block)
+        c[0:3] = [-1., 0., 0.]
+        h[0:3] = .25
+        ct[0, 0] = 2.**-58
+        rt[1, 0, 0] = 2.**-58
+        ct[2, 0] = -2.**-58
+        points[:3] = [[1.25, 0., 0.], [1., 0., 0.], [1.25, 0., 0.]]
+        mixed = (c, r, h, ct, rt)
+        expected = (metrics._local_box_residual(points, *mixed) <= 0.).all(axis=-1).any(axis=1)
+        self.assertTrue(expected[:3].all())
+        self.assertTrue((~expected).any())
+        np.testing.assert_array_equal(metrics._material_block_hits(points, mixed, None),
+                                      expected)
+        # Remove the inside/contact target: the two positive tails must
+        # not be lost when their original indices are compacted.
+        c[2] = [-4.5, 0., 0.]
+        expected = (metrics._local_box_residual(points, *mixed) <= 0.).all(axis=-1).any(axis=1)
+        self.assertFalse(expected[0])
+        self.assertTrue(expected[1])
+        np.testing.assert_array_equal(metrics._material_block_hits(points, mixed, None),
+                                      expected)
+
+        # A row that cannot be certified at an ancestor must survive in
+        # the child containing its real overflow. Other targets may hit
+        # all points, but that cannot suppress the reached range error.
+        c[:] = [0., 4., 0.]
+        c[0] = 0.
+        c[-1] = [1.3e308, 4., 0.]
+        h[:] = .25
+        h[0] = [1.e308, 1., 1.]
+        h[-1, 0] = 1.e308
+        ct.fill(0.)
+        rt.fill(0.)
+        wide = np.column_stack((np.linspace(-8.e307, 8.e307, 1025),
+                                np.zeros(1025), np.zeros(1025)))
+        keep = metrics._material_tile_candidates(wide, *mixed)
+        self.assertTrue(keep[0] and keep[-1])
+        self.assertFalse(keep[1:-1].any())
+        with np.errstate(over="raise", invalid="raise", under="ignore"):
+            with self.assertRaises((FloatingPointError, GeometryEvaluationError)):
+                metrics._material_block_hits(wide, mixed, None)
+
+        # Cancellation during an empty parent screen is propagated rather
+        # than returning a successful all-false result.
+        checks = 0
+        def cancelled():
+            nonlocal checks
+            checks += 1
+            return checks == 2
+        with self.assertRaisesRegex(KeyboardInterrupt, "geometry evaluation cancelled"):
+            metrics._material_block_hits(points, block, cancelled)
+
     def test_material_point_tiles_integral_keeps_first_cover_and_rng(self):
         from rgformer import metrics
         rng = np.random.Generator(np.random.PCG64(324))

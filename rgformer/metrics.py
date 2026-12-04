@@ -1570,6 +1570,9 @@ _MATERIAL_CACHE_BLOCKS = 64
 # grid, the plate order, or the number of integral samples.
 _MATERIAL_TILE_POINTS = 64
 _MATERIAL_TILE_MIN_PAIRS = 16384
+# Parent screens amortize their interval work across at least four
+# nominal leaf tiles; the existing pair threshold also applies.
+_MATERIAL_TREE_MIN_LEAVES = 4
 
 
 def _material_tile_candidates(points, center_local, relative, half,
@@ -1629,12 +1632,8 @@ def _material_block_hits(local, block, cancelled):
     """Exact hit mask in original point order for one reached target slice."""
     center, relative, half, center_tail, relative_tail = block
 
-    def dense(points, candidate=None):
-        if candidate is None:
-            c, r, h, ct, rt = block
-        else:
-            c, r, h, ct, rt = (a[candidate] for a in block)
-        residual = _local_box_residual(points, c, r, h, ct, rt)
+    def dense(points, candidates=block):
+        residual = _local_box_residual(points, *candidates)
         return (residual <= 0.).all(axis=-1).any(axis=1)
 
     # Small blocks benefit from the original dense vectorized path.
@@ -1651,46 +1650,67 @@ def _material_block_hits(local, block, cancelled):
     if not finite_span:
         return dense(local)
     # Zero tails need not enter interval arithmetic. Still pass the
-    # original stored arrays to the exact narrow phase.
-    ct = center_tail if np.any(center_tail) else None
-    rt = relative_tail if np.any(relative_tail) else None
-    if not useful:
-        # Comparable-size boxes may touch the entire source box but not
-        # any actual random sample in this reached (possibly already
-        # compacted) point chunk. Avoid sorting those points: one outward
-        # interval pass can reject strictly separated, certified targets.
-        # Uncertain rows remain candidates, even when another axis
-        # proves separation. Keep original order and all narrow-phase
-        # coefficients, and do not bypass errors merely because another
-        # target covers every point.
-        _check_cancelled(cancelled)
-        keep = _material_tile_candidates(local, center, relative, half, ct, rt)
+    # original stored arrays to the exact narrow phase. The two flags
+    # are valid for all descendants (which only take subsets).
+    has_center_tail = bool(np.any(center_tail))
+    has_relative_tail = bool(np.any(relative_tail))
+
+    def screen(points, candidates):
+        c, r, h, ct, rt = candidates
+        keep = _material_tile_candidates(
+            points, c, r, h, ct if has_center_tail else None,
+            rt if has_relative_tail else None)
         _check_cancelled(cancelled)
         if not keep.any():
-            return np.zeros(len(local), dtype=bool)
-        return dense(local, None if keep.all() else keep)
+            return None
+        if keep.all():
+            return candidates
+        # The original high/low words and target order are preserved.
+        return tuple(a[keep] for a in candidates)
 
-    # A median split on the widest source-local axis keeps random samples
-    # spatially coherent in all three axes, including the plate thickness.
-    # Tiles retain indices into the input; membership never changes the
-    # caller's sample order or skips a target merely because another hits.
+    if not useful:
+        # Comparable-size boxes may touch the entire source box but not
+        # any actual random sample in this reached point chunk. Screen
+        # without sorting and retain the original exact dense fallback.
+        _check_cancelled(cancelled)
+        candidates = screen(local, block)
+        if candidates is None:
+            return np.zeros(len(local), dtype=bool)
+        return dense(local, candidates)
+
+    # Spatially coherent tiles retain original point indices. A target
+    # certified disjoint from every point in an ancestor cannot contain
+    # any of its descendants. Propagate only such exclusions; an
+    # uncertain row is retained, even if another row covers every point.
+    # Both children share the same compact coefficient bank until a
+    # further rejection actually warrants a new bank. No per-target
+    # transforms are recomputed, and no dense point/target bank is held
+    # across nodes. Small subtrees still use the original leaf screen.
     hit = np.zeros(len(local), dtype=bool)
-    pending = [np.arange(len(local), dtype=np.intp)]
+    pending = [(np.arange(len(local), dtype=np.intp), block)]
     while pending:
         _check_cancelled(cancelled)
-        ids = pending.pop()
+        ids, candidates = pending.pop()
         points = local[ids]
-        if len(ids) > _MATERIAL_TILE_POINTS:
+        leaf = len(ids) <= _MATERIAL_TILE_POINTS
+        n_targets = len(candidates[2])
+        if (leaf or
+                (len(ids) >= _MATERIAL_TREE_MIN_LEAVES * _MATERIAL_TILE_POINTS
+                 and n_targets >= 16
+                 and len(ids) * n_targets >= _MATERIAL_TILE_MIN_PAIRS)):
+            candidates = screen(points, candidates)
+            if candidates is None:
+                # Every original point in this subtree remains false.
+                continue
+        if leaf:
+            hit[ids] = dense(points, candidates)
+        else:
             spread = points.max(axis=0) - points.min(axis=0)
             axis = int(np.argmax(spread))
             order = ids[np.argsort(points[:, axis], kind="stable")]
             mid = len(order) // 2
-            pending.append(order[mid:])
-            pending.append(order[:mid])
-            continue
-        keep = _material_tile_candidates(points, center, relative, half, ct, rt)
-        if keep.any():
-            hit[ids] = dense(points, None if keep.all() else keep)
+            pending.append((order[mid:], candidates))
+            pending.append((order[:mid], candidates))
     return hit
 
 

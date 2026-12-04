@@ -1,6 +1,6 @@
 # RGFormer 当前待验证事项
 
-工程版本 v4.1.329 / EC-329。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
+工程版本 v4.1.330 / EC-330。此文件集中保留尚未完成的实际验证要求。按 README §7 / DESIGN §11.2 统一实测，不要求用户逐轮分散验证。下方保留各专项的具体场景、测试入口、资源限制及适用边界；历史 CPU 证据只表示当时版本实际运行，不等于本整理版重新执行。不同 EC 中的实现描述属于当时的历史背景，若后续实现已更新，以现行源码和正式规范为准。已实施不等于实机验收完成。
 
 ## 恢复施工使用方式
 
@@ -3159,5 +3159,22 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu（CUDA 不可用），Geometry EMA �
 - `tests.geometry_metrics.TestVolumeMetrics.test_material_dense_query_interval_prunes_same_size_targets`
 - `tests.geometry_metrics.TestVolumeMetrics.test_material_dense_query_interval_preserves_tails_and_range_errors`
 - `tests.geometry_metrics.TestVolumeMetrics.test_material_dense_query_interval_keeps_shared_first_cover_integral`
+- `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`
+- `python -m unittest -v test_core`（统一待验）
+
+## EC-330 · 材料 IoU 三维点组树的保守候选继承
+
+**实测与验证状态：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5。新增2项实际专项及既有首覆盖积分专项共3项通过（0.733s）；直接相关 `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation` 共108项，107通过、1项 CUDA BF16 设备条件跳过、0失败/错误，21.809s，退出码0。实际输入 EC-329 与修改后 EC-330 生产 `_MaterialMembership.uncovered` 对同一 PCG64(330) 合成1024个源局部样本、128个空间分布小目标（混合旋转、重复板、明确面接触），原区间筛选16次、累计2048目标行；新版23次、累计1292目标行（减少36.9140625%），精确窄相位均16次、11712点板对，1008个未覆盖点原序和 FP64 位模式一致，SHA256 `bbea09e09a2ccfdce326b81c2e1b3282a4224e4f9fc202a163b47b1bbaaff86d`。另实测全拒绝父组只作一次区间筛选、不排序或运行窄相位；专项覆盖奇数尾块、补偿字同步、真实范围错误、取消，并保持既有共享评价及独立标量积分对照。区间目标行计数不等于墙钟性能、端到端 RSS 或学习收益；未做实际速度对比。非项目 spreadsheet runtime 启动预热告警未影响实际测试退出。
+
+**剩余边界：** 四个名义叶组、16候选、原16384点板对等为自主选择的内部工作准入策略，不是模型板数或积分上限。父组无有效拒绝时会增加区间调用、点范围计算和临时索引；低选择性时累计筛选行数也可能增加。按深度优先方式共享各层候选银行，部分拒绝才产生新数组；祖先和待处理兄弟的银行及原点索引/窄相位工作区仍占内存，不宣称固定总内存、实际 RSS 下降或普遍提速。最坏搜索复杂度不变。沿用原 binary64 正常舍入及保守区间认证，不新增近似距离、几何容差或范围错误屏蔽，不宣称修复所有既有数值边界。目标 Windows/Python3.11/PyTorch2.10.0 cu128、CUDA BF16、真实长模型/数据库、实际材料 IoU 时间与 RSS、完整 test_core、TensorBoard/第三方 PLY 与 P5 集中待验；保留 EC-01 至 EC-329 全部有效待验。
+
+- 在目标 Windows/NumPy 和真实长模型上统一验证三维点组多层拒绝、无拒绝、高重叠、空子树、薄板和混合旋转补偿、严格接触、极端有限/溢出、奇数及非满尾块；对照原逐叶筛选、精确成员关系、首覆盖原序、PCG64 随机积分及共享评价。
+- 记录真实数据父组和叶组选择率、累计区间目标行、精确点板对、端到端时间、峰值 RSS 与取消响应；保留原低选择性及范围不确定路径。全部此前有效待验与 P5 按原顺序统一验证。
+
+专项入口：
+
+- `tests.geometry_metrics.TestVolumeMetrics.test_material_candidate_tree_inherits_compact_target_banks`
+- `tests.geometry_metrics.TestVolumeMetrics.test_material_candidate_tree_empty_contact_and_uncertain_subtrees`
+- `tests.geometry_metrics.TestVolumeMetrics.test_material_point_tiles_integral_keeps_first_cover_and_rng`
 - `python -m unittest -q tests.geometry_metrics tests.fixed_evaluation`
 - `python -m unittest -v test_core`（统一待验）
