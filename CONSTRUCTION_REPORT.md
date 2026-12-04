@@ -2,6 +2,20 @@
 
 本文件只保留当前基线及最近有效 EC 的摘要。EC-347 及此前的完整施工报告、历史检查输出和旧版记录均由 Git 历史追溯，不再持续累积到活动文档。
 
+## R08 / EC-358 · 池化与通道统计
+
+**生产变化：**
+
+- `masked_mean` 先用 `zero_invalid` 隔离 padding，再按实际有效 token 数进行 FP32 求和/平均；`zero_masked_mean` 接受任意可广播的紧凑 count，分母 clamp 到 1 且不对 count 传播梯度。`four_corner_mean` 回到四角特征的 FP32 原生 mean。`masked_mean_std` 使用有效均值、重新屏蔽后的中心化特征及 `torch.linalg.vector_norm / sqrt(count)` 计算总体标准差。全空、零长度轴、单元素和常量行输出有限零值；无效 NaN/Inf 不污染统计或输入梯度，有效位置的非有限值仍按原生数学传播。
+- `ChannelAttention` 保持 ECA 与 MLP 的统计输入、2sigmoid、valid 行屏蔽、组维和原有初始化/参数键。HistoryEncoder 四角池化、Geometry EMA 分组池化、Structure/Observation 池化及 GC 已掩码邻域均继续调用统一公式；不改变网络结构、参数注册、配置或训练目标。
+- 删除池化专用的整数 mean、population-std 精确舍入、selected VJP/JVP 与联合高阶恢复，以及 `_fp32_words.py` 中仅供这些路径使用的辅助。仍被 geometry、softmax/contraction 等路径使用的 radix 乘法、舍入及范数辅助保留。旧池化极端位级/高阶专项退出，改为正常公式、空 mask/零方差、分组广播、真实 CA 和四角历史特征测试。
+
+**实际验证：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0，CUDA 不可用。14 项直接相关 CPU 测试通过（8 项池化/CA/空行/分组测试，2 项四角历史池化测试，1 项 Geometry EMA 实际池化与 1 项真实 mean producer/cross-pool 测试，2 项仍由 `_fp32_words` 范数舍入辅助服务的几何梯度测试），无失败、无跳过。覆盖 FP32 输出及 BF16 autocast 边界、普通均值/总体标准差和一阶梯度、非有限 padding 隔离、空 mask/零长度轴/零方差、count 广播与无 count 梯度、rank-five GC 邻域归约、rank-four Geometry EMA 分组池化、ECA/MLP CA 参数与初始化、四角点均值/反向和 HistoryEncoder 真实几何梯度。
+
+生产代码完成后、版本递增前，复用 `diagnose.py train --config configs/smoke.yaml --device cpu --ema-device cpu --updates 1 --skip-generation` 完成一次真实 CPU optimizer update。`performance.json` 报告 `status=completed`，抽到 `sample_004`（64 有效点、1 参考板）和 `sample_005`（3 有效点、2 参考板），2 次 backward、1 次 AdamW step、Weight EMA 更新。总 loss `0.4004482925`、Plate `0.2877392918`、EOS `1.1270900369`、grad_norm `0.2804075480`，与 R01–R07 基线一致；update 区间 `1.495 s`（2 CPU threads，不作性能比较）。生成明确跳过；该结果不证明模型已学会、目标 CUDA/BF16 可用或正式容量性能。临时诊断输出不进入 ZIP。
+
+**下一轮：** R09 / EC-359 / v4.1.359，消息加权归约原生化。
+
 ## R07 / EC-357 · Softmax 与无效位置处理
 
 **生产变化：**
@@ -139,4 +153,4 @@ python diagnose.py train --config "configs/smoke.yaml" --device cpu --ema-device
 
 ## 当前施工判断
 
-EC-357 是当前生产基线，EC-350 是本计划的历史功能基线。项目已有主要网络、训练、评价、生成和部署模块，但真实学习、目标 GPU、正式容量和真实数据训练尚未完成验收。后续按 v4.1 计划推进代码精简与训练实用化，不以继续扩张专项验证作为目标。
+EC-358 是当前生产基线，EC-350 是本计划的历史功能基线。项目已有主要网络、训练、评价、生成和部署模块，但真实学习、目标 GPU、正式容量和真实数据训练尚未完成验收。后续按 v4.1 计划推进代码精简与训练实用化，不以继续扩张专项验证作为目标。

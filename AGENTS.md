@@ -2,14 +2,15 @@
 
 ## 当前基线
 
-- 工程版本：`4.1.357`
-- 当前生产基线：`EC-357`（历史功能基线 EC-350）
+- 工程版本：`4.1.358`
+- 当前生产基线：`EC-358`（历史功能基线 EC-350）
 - 历史功能基线 Git commit：`05d1fa1b726ef958742b2fe87722c4c689797bdc`
-- 本轮输入包 Git HEAD：`6d4a6b84b73821c89e8a3503bf651793d89b0114` (EC-356).
-- 下一轮：`R08 / EC-358 / v4.1.358`
+- 本轮输入包 Git HEAD：`8c3d2deab1e875ab0038009c74be044b9e7886ca` (EC-357).
+- 最近完成：`R08 / EC-358 / v4.1.358`
+- 下一轮：`R09 / EC-359 / v4.1.359`
 - 唯一执行计划：`RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md`
 
-R01–R07 / EC-351–357 are complete. R07 restores native FP32 softmax and ordinary autograd. Masked softmax isolates invalid lanes and supplies finite logits before normalization on fully masked rows, including broadcast masks and empty key axes. Token masking and batched gathers retain their direct native implementations. Remaining private contraction helpers stay until their planned migrations; no pooling or message-reduction changes are made. Fourteen focused CPU tests and one real CPU smoke optimizer update completed; target CUDA/BF16, formal capacity and real-data learning remain open. Continue with R08 (pooling and channel statistics). See PROJECT_STATUS.md, CONSTRUCTION_REPORT.md and DEFERRED_VALIDATION.md.
+R01–R08 / EC-351–358 are complete. R08 restores native FP32 pooling and population statistics: valid counts are clamped, invalid tokens are removed before reduction, zero-variance and empty rows use native finite gradients, and ECA/MLP CA parameterization remains unchanged. Four-corner HistoryEncoder pooling and Geometry EMA/Structure/Observation consumers use the same ordinary formulas. Pooling-only integer rounding and higher-order recovery helpers are removed; radix helpers with other live geometry and contraction consumers remain. Fourteen focused CPU tests and one real CPU smoke optimizer update completed with baseline-matching loss and gradient norm. Target CUDA/BF16, formal capacity and real-data learning remain open. Continue with R09 (weighted message reduction). See PROJECT_STATUS.md, CONSTRUCTION_REPORT.md and DEFERRED_VALIDATION.md.
 
 ## 必读顺序
 

@@ -264,29 +264,29 @@ class TestDecoderMath(unittest.TestCase):
                                                                rtol=0., atol=0.)
 
     def test_four_corner_mean_vjp_and_no_grad(self):
-        # Scale and summation order must not enter the mathematical
-        # Jacobian. Include two signs, subnormal features and large g.
-        tiny = torch.nextafter(torch.tensor(0.), torch.tensor(1.)).item()
-        x = torch.tensor([[[1e38, 2e8, tiny], [1e38, 1., 2*tiny],
-                           [1e38, -2e8, 3*tiny], [1e38, 1., 2*tiny]],
-                          [[-1e38, -2e8, -tiny], [-1e38, -1., -2*tiny],
-                           [-1e38, 2e8, -3*tiny], [-1e38, -1., -2*tiny]]],
-                         requires_grad=True)
-        g = torch.tensor([[1e38, -4e30, 1e-30], [-1e38, 4e30, -1e-30]])
+        x = torch.tensor([
+            [[1., 2., -1.], [3., 0., 4.], [-2., 5., 2.], [6., -1., 3.]],
+            [[-3., 1., 2.], [2., 4., -2.], [5., -2., 1.], [0., 3., 6.]],
+        ], requires_grad=True)
+        upstream = torch.tensor([[.5, -1., 2.], [-.25, 1.5, -.75]])
+        expected = x.detach().mean(dim=-2)
         with torch.autocast("cpu", dtype=torch.bfloat16):
             actual = four_corner_mean(x)
         self.assertEqual(actual.dtype, torch.float32)
-        expected = x.detach().double().mean(dim=-2).float()
         torch.testing.assert_close(actual, expected, rtol=0., atol=0.)
         with torch.no_grad():
             torch.testing.assert_close(four_corner_mean(x), actual, rtol=0., atol=0.)
-        actual.backward(g)
-        torch.testing.assert_close(x.grad, (g / 4).unsqueeze(-2).expand_as(x),
-                                   rtol=0., atol=0.)
-        invalid = x.detach().clone()
-        invalid[0, 0, 0] = float("inf")
-        self.assertFalse(torch.isfinite(four_corner_mean(invalid)[0, 0]))
-        torch.testing.assert_close(four_corner_mean(invalid)[1], expected[1],
+        actual.backward(upstream)
+        torch.testing.assert_close(
+            x.grad, (upstream / 4.).unsqueeze(-2).expand_as(x), rtol=0., atol=0.)
+
+        for permuted in (x.detach().flip(-2), x.detach().roll(1, dims=-2)):
+            torch.testing.assert_close(four_corner_mean(permuted), actual.detach(),
+                                       rtol=1e-6, atol=1e-7)
+        nonfinite = x.detach().clone()
+        nonfinite[0, 0, 0] = float("inf")
+        self.assertFalse(torch.isfinite(four_corner_mean(nonfinite)[0, 0]))
+        torch.testing.assert_close(four_corner_mean(nonfinite)[1], expected[1],
                                    rtol=0., atol=0.)
 
     def test_history_corner_pool_real_geometry_gradient(self):

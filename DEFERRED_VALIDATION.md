@@ -30,6 +30,10 @@ The common MLP/first-affine continuation and prediction-head FP32 output path, f
 
 Native FP32 softmax and ordinary first gradients, broadcast/partial/empty masks, real padding isolation and batched gathers passed the focused CPU tests, including GC, Observation Memory and Structure/Decoder empty-key paths. Four retained private contraction helper tests also passed. One real CPU smoke AdamW/Weight EMA update completed with the R01–R06 loss and grad norm. Ordinary public softmax bit-exact residual recovery and specialized higher-AD contracts are retired by plan, not pending validation; remaining private contraction consumers are scheduled for their own migrations. During the existing target Windows/CUDA BF16 and production-capacity runs below, confirm ordinary FP32 weight normalization under autocast, partial/all-empty scale/key masks, valid-token padding isolation and real training gradients, without creating a new extreme-gradient test matrix. Full historical tests and a new strict-load comparison were not run for this parameter-free change. CUDA, real-data learning, autonomous EOS and existing logging/deployment items remain open.
 
+## R08 completion note
+
+Native FP32 masked mean, population standard deviation, four-corner mean and ECA/MLP channel attention passed the focused CPU checks, including invalid NaN/Inf padding, empty masks and token axes, zero variance, grouped/broadcast counts, GC's rank-five neighborhood reduction, Geometry EMA's grouped pool and the real HistoryEncoder corner path. Pooling-only integer exact-rounding and specialized higher-order AD are retired by plan, not pending target validation. A real CPU smoke AdamW/Weight EMA update completed with the R01–R07 loss and gradient norm. The construction environment has no CUDA; during the existing target Windows/CUDA BF16 and production-capacity runs, confirm the same ordinary FP32 pooling boundaries and gradients on representative real batches. No separate extreme-range or higher-AD pooling suite is requested. Real-data learning, autonomous EOS, formal capacity and deployment/logging items remain open.
+
 ## 1. 目标 Windows / CUDA 环境
 
 在目标机器确认：

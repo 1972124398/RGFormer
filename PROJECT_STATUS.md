@@ -4,16 +4,23 @@
 
 | 项目 | 状态 |
 |---|---|
-| 工程版本 | `4.1.357` |
-| 当前生产基线 | `EC-357` |
-| 本轮输入 Git commit | `6d4a6b84b73821c89e8a3503bf651793d89b0114` |
-| 最近完成 | `R07 / EC-357 / v4.1.357` |
-| 下一轮计划 | `R08 / EC-358 / v4.1.358` |
+| 工程版本 | `4.1.358` |
+| 当前生产基线 | `EC-358` |
+| 本轮输入 Git commit | `8c3d2deab1e875ab0038009c74be044b9e7886ca` |
+| 最近完成 | `R08 / EC-358 / v4.1.358` |
+| 下一轮计划 | `R09 / EC-359 / v4.1.359` |
 | 唯一施工计划 | `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md` |
 | 正式技术规范 | `RGFormer_DESIGN_v4.1.1.md` |
 | 正式数据规范 | `RGFormer_DATA_SPEC_v1.1.1.md` |
 
 R01 已完成一次真实 CPU smoke optimizer update。未修改模型数学、网络结构、正式配置、CLI 或数据契约；版本递增用于记录计划内的训练基线施工，不代表模型已经学会。
+
+## R08 实际施工结果
+
+- `masked_mean`、`zero_masked_mean`、`four_corner_mean` 与 `masked_mean_std` 恢复直接 FP32 原生归约。实际有效数 clamp 到至少 1；无效 token 在归约前清零；标准差按总体中心化范数除以 `sqrt(count)`。空 mask、零长度 token 轴、单 token 和常量行不产生除零，native `vector_norm` 在零方差处提供有限零次梯度。有效位置的 NaN/Inf 不会被伪装成 padding。
+- ECA 仍读取 masked mean，MLP CA 仍读取 mean + population std；2sigmoid、valid 行屏蔽、参数键、初始化及组维不变。HistoryEncoder 四角点、Geometry EMA 分组、Structure/Observation 与 GC 邻域池化保持既有调用接口。移除池化专用整数 mean/std 精确舍入、selected VJP/JVP 和联合高阶恢复；保留仍服务几何/softmax/contraction 的 radix 辅助。
+- 14 项直接相关 CPU 测试通过，包括普通前后向、BF16 autocast 下 FP32 统计、空 mask/零长度轴/零方差、padding 非有限隔离、count 广播、GC rank-five 和 Geometry EMA grouped pooling、ECA/MLP CA、HistoryEncoder 四角点与真实几何梯度，以及仍被空间范数使用的 radix helper。未运行全部历史测试。
+- 真实 CPU smoke 完成 1 次 AdamW/Weight EMA update：`sample_004`（64 有效点、1 参考板）和 `sample_005`（3 有效点、2 参考板），2 次 backward；总 loss `0.4004482925`、Plate `0.2877392918`、EOS `1.1270900369`、grad_norm `0.2804075480`，与 R01–R07 一致。生成明确跳过。CUDA 不可用；目标 CUDA/BF16、正式容量、真实数据学习与自主 EOS 仍待统一验证。
 
 ## R07 实际施工结果
 
@@ -27,7 +34,7 @@ R01 已完成一次真实 CPU smoke optimizer update。未修改模型数学、�
 - `components.MLP` 统一普通前向与 GC/CGC 分解首层后的顺序执行；移除每次前向的 ModuleList 切片和 PredictionHeads 另写的隐藏层循环。末层默认线性且无 Dropout；五个预测 Head 构造时明确指定 `final_fp32=True`，包括空隐藏列表的单 Linear，保持 BF16 隐层与 FP32 输出边界。参数注册、初始化、`first`/`last` 和既有权重键不变。
 - `feature_stack` 保持空列表恒等；SwiGLU 只保留一套投影、SiLU 乘积、Dropout 和输出投影执行逻辑，保留真实 padding 的输入/双支路/输出隔离。保留 GC 共享首层投影与已掩码几何、Attention 最终 mask 直接构造，避免重复的大尺寸分配。LayerScale 保持独立可学习逐通道比例；DropPath 每次调用按样本独立抽取、存活率缩放，eval/零概率直接恒等，原生 mask 令丢弃分支贡献严格为零。未改变残差顺序、模型架构、正式配置或训练目标。
 - 11 项直接相关 CPU 测试通过（0 失败、0 跳过）。EC-355 与 EC-356 同 seed=356 smoke 模型 1387 个 state_dict 键的顺序、形状、dtype、初值一致，995171 个参数，旧权重 strict=True 加载成功。真实 CPU smoke 完成一次 AdamW/Weight EMA 更新，总 loss `0.4004482925`、Plate `0.2877392918`、EOS `1.1270900369`、grad_norm `0.2804075480`，与 R01–R05 一致。
-- 未运行全套历史测试；目标 CUDA BF16、正式容量、真实学习及自主 EOS 保留统一验证。下一轮 R07 处理 Softmax 与无效位置，不在本轮提前迁移其旧数值辅助。
+- 未运行全套历史测试；目标 CUDA BF16、正式容量、真实学习及自主 EOS 保留统一验证。R07 的 Softmax 迁移已完成；本轮不提前迁移 R09 消息归约或 R10 门控的旧辅助。
 
 ## R05 实际施工结果
 
@@ -86,6 +93,7 @@ R01 已完成一次真实 CPU smoke optimizer update。未修改模型数学、�
 
 | 版本 / EC | 实际结果 | 尚未证明的内容 |
 |---|---|---|
+| v4.1.358 / EC-358 | 原生 FP32 mean/population std/四角池化与 CA；14 项直接相关 CPU 测试通过，真实 AdamW/EMA update 完成 |
 | v4.1.357 / EC-357 | 原生 FP32 Softmax、全空与广播 mask；14 项 CPU 相关测试通过，真实 AdamW/EMA update 完成 | 目标 CUDA/BF16、正式容量、自主 EOS 学习、真实数据 |
 | v4.1.356 / EC-356 | 统一 MLP/FFN 与 FP32 预测末层；11 项 CPU 相关测试通过；EC-355 smoke 权重 strict 加载成功，真实 AdamW/EMA update 完成 | 目标 CUDA/BF16、正式容量、自主 EOS 学习、真实数据 |
 | v4.1.355 / EC-355 | 原生 LayerNorm；7 项 CPU 相关测试通过；EC-354 smoke 权重 strict 加载成功，真实 AdamW/EMA update 完成 | 目标 CUDA/BF16、正式容量、自主 EOS 学习、真实数据 |
@@ -121,9 +129,9 @@ R01 已完成一次真实 CPU smoke optimizer update。未修改模型数学、�
 - 已嵌入唯一施工方案 v4.1，替代活动目录中的旧 v3.1 方案。
 - 已将活动状态、近期报告和待验事项压缩为当前有效信息。
 - 旧审计清单、重复施工检查报告、旧方案及样例校验脚本退出活动目录；Git 历史仍可追溯。
-- 现有测试源码暂时保留，待生产实现按 R05–R73 迁移后，在 R74 统一精简，避免提前删除仍有关联的回归依据。
-- `VERSION` 与 `rgformer.__version__` 已更新为 `4.1.357`。
+- 尚有关联的历史测试源码继续保留至 R74；本轮仅将已退役的池化精确舍入/高阶 AD 专项替换为普通公式与真实调用方测试。
+- `VERSION` 与 `rgformer.__version__` 已更新为 `4.1.358`。
 
-## 下一步：R08 / EC-358
+## 下一步：R09 / EC-359
 
-按 v4.1 计划整理 `components.py` 中的 `masked_mean`、`zero_masked_mean`、`four_corner_mean`、`masked_mean_std`、`ChannelAttention`。恢复有效计数安全分母、原生池化及总体方差/安全零方差一阶反向，保留 ECA/MLP CA、组维、初始化及正式数学。仍被后续迁移路径使用的私有辅助保留；优先复用 R01 小容量训练路径确认普通功能，不扩展专项验证体系。
+按 v4.1 计划将 `components.py` 中 `fp32_weighted_sum`、`_FP32WeightedSum` 与 `_weighted_product_reduction` 迁移为普通 FP32 广播、乘法及求和。保留 mask、归约轴、合法广播、必要 query chunk 和普通一阶梯度；停止通过概率尾部和整数积恢复舍入，旧 contraction 内部调用按计划后续迁移。
