@@ -1,4 +1,5 @@
-# Independent R32 learning diagnostic; raw evaluation, not production settings.
+# Independent R32/R56/R76 S=1 learning diagnostic; raw evaluation, not production settings.
+# Original 100-update configuration; no production defaults or EOS changes.
 data:
   database: ../examples/single_sample/index.sqlite3
   num_points: 64

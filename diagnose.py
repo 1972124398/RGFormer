@@ -47,6 +47,38 @@ def build_parser():
     return parser
 
 
+def _print_learning_observation(observation):
+    """Show the real post-update sample result and the preceding training window."""
+    sample = observation["samples"][0]
+    distance = sample["mean_normalized_distance"]
+    distance_text = "n/a" if distance is None else f"{distance:.6g}"
+    count = sample["prediction_count"]
+    if count is None:
+        boards = "n/a"
+    elif sample["termination"] != "eos":
+        boards = f"{count} (failed prefix)"
+    else:
+        boards = str(count)
+    message = (
+        f"learn update={observation['global_update']} raw "
+        f"termination={sample['termination']} geometry={sample['geometry_status']} "
+        f"plates={boards}/{sample['reference_count']} "
+        f"C/Q/F={sample['C']:.4f}/{sample['Q']:.4f}/{sample['F']:.4f} "
+        f"normalized_distance={distance_text}"
+    )
+    window = observation["training_window"]
+    if window is not None:
+        metrics = window["last_metrics"]
+        message += (
+            f" | pre-step update={window['last_update']} "
+            f"Plate={metrics['loss_plate']:.6g} EOS={metrics['loss_eos']:.6g} "
+            f"matched_thickness_MAE={metrics['thickness_mae_normalized']:.6g} "
+            f"grad_norm={window['last_grad_norm']:.6g} "
+            f"lr={window['last_base_lr']:.6g}"
+        )
+    print_result(message, flush=True)
+
+
 def main(argv=None):
     parser = build_parser()
     args = vars(parser.parse_args(argv))
@@ -57,6 +89,8 @@ def main(argv=None):
                                           run_learning_diagnostic)
         runner = {"train": run_training_diagnostic, "infer": run_inference_diagnostic,
                   "learn": run_learning_diagnostic}[mode]
+        if mode == "learn":
+            args["on_observation"] = _print_learning_observation
         report = runner(**args)
     except (Exception, KeyboardInterrupt) as exc:
         return report_failure("diagnostic", exc)

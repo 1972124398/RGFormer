@@ -1,46 +1,79 @@
 # RGFormer 施工记录
 
-## R75 / EC-425 · 正式小容量整网闭环
+## R76 / EC-426 · 单样本真实学习复验与收敛诊断
 
-- 输入：`EC-424 / v4.1.424`，Git `823d1a6fc64169ceafbf5e2916cbce58dc048277`。
-- 输出：`EC-425 / v4.1.425`。
-- 范围：按唯一 80 轮施工计划 R75；不提前施工 R76。沿用原 `configs/smoke.yaml`、原五样本库及真实生产后端。
-- 正式模型、默认容量、数据/评价/权重/输出契约、完整 N+1 自回归历史梯度、D4/Hungarian、原生 AdamW/Weight EMA、EOS 阈值与选优逻辑不变；无实际生产功能缺陷时不做无关算法改造。
+- 输入：`EC-425 / v4.1.425`，Git `5dab98a6e994e3458c5d06f490b9040a74967eb0`。
+- 输出：`EC-426 / v4.1.426`。
+- 唯一范围：R76；不提前施工 R77–R80。复用 R32/R56 的原 `configs/single_sample.yaml`、`examples/single_sample/`，实际配置值及数据完全不变。
+- 未改变生产模型/容量、原 N+1 自身预测完整历史梯度、D4/Hungarian、原生 AdamW/EMA、学习率公式、正式数据/权重/评价/输出契约、EOS 阈值及超时保护。没有添加 teacher forcing、参考板数终止、额外 loss 或正式 best。
 
-### 实际施工
+### 本轮实际代码
 
-1. 复用原训练、固定评价、checkpoint 及独立推理/JSON/PLY 的完整实现；在独立临时 YAML 显式选 CPU/EMA CPU 及原人工库绝对路径。未缩减 smoke 网络、更新预算、点数、固定集合或原 10 秒超时保护。
-2. 原 `configs/smoke.yaml` 仅补充用途说明，所有配置值不变。README 补充目标 CUDA 上正式 smoke 训练、raw/EMA 固定评价、独立推理及其实际 JSON 评价命令；明确失败前缀、无 best 和依赖边界。
-3. 原 `tests/full_workflow.py` 继续使用真实模型与配对库，补足有限 loss/grad、实际窗口样本数、EMA 更新、JSONL/CSV 一致、last 默认 raw/显式 EMA 及真实参数差异、固定集合/评价元数据和导出 PLY 实际字节/板件中心/全量输入点往返检查。沿用现有独立 PLY reader，不增设平行验收框架。该已有快速用例仅将保护时间设为 1 秒，不改变模型或 EOS 规则。
+1. `rgformer/diagnostics.py` 沿用 `TrainingEngine.run` 和 `evaluate_fixed`，原 `completed_updates`、`observations` 原始记录完整保留。每个完成的 raw 观察关联该观察前的真实 update 区间 `training_window`，含更新范围、记录数、各原始训练指标均值/末值、裁剪前梯度范围和末次 LR；初始观察没有训练区间，值为 null。只使用已有成功 update 记录，无额外前向、反向、张量同步或重新生成。使用区间记录游标，避免重复扫描历史记录。
+2. `learning_summary` 记录真实首末 update、观察到的有效非空 EOS 更新、最后完整观察及其后的 update 记录数。失败/取消仍沿用原 `failed_observation` 和原 `_publish`；摘要不把之前的观察冒充后续权重评价。无自动收敛阈值、早停或选优规则。
+3. `diagnose.py learn` 在初始和计划评价结束后即时输出实际终止、板数/失败前缀、几何状态、C/Q/F、归一化距离及最近一次训练 update 的 Plate/EOS、matched 厚度 MAE、grad_norm/LR。`rgformer/cli.py` 的既有终端辅助函数支持可选 flush，其他入口默认行为不变；显示不是结果发布或成功边界。原性能 JSON 是最终完整报告，诊断不保存 last/best/权重。
+4. 明确指标时序：训练数据是 AdamW 前自身预测 N+1 的匹配监督，matched 厚度 MAE 为归一化坐标单位；自主几何结果是更新后 raw 权重的固定评价，初始为未训练权重。区间均值为等 update 平均的原窗口指标；不将训练厚度误差混作自主预测厚度指标。README 提供直接复用命令和判读。
 
-### 实际原 smoke 运行（CPU FP32）
+### 实际学习运行
 
-环境：Python 3.13.5、Torch 2.10.0+cpu，单 Torch 线程，无 CUDA；NumPy/SciPy/PyYAML 可用，TensorBoard 和 plyfile 缺失。
+实际环境：Linux、Python 3.13.5、Torch 2.10.0+cpu、NumPy 2.3.5、SciPy 1.17.0，单 Torch CPU 线程，无 CUDA；缺 TensorBoard 和 plyfile。`diagnose learn` 不使用后两项，无替身日志、无假模型。
 
-- **真实正式 CLI 启动：** 不替换日志依赖时 `train.main` 返回 1，`events.jsonl` 为 `run_failed` / `ModuleNotFoundError: No module named 'tensorboard'`，global_update=0，无 last。没有静默降低正式依赖。
-- **实际训练：** 仅在本次临时内部联调把 `_summary_writer` 替换为既有 `RecordingWriter`；其余全部执行正式训练入口及生产实现，包括真实 SQLite/TXT/JSON 供数、完整 N+1/反向、样本平均、裁剪、AdamW/EMA、评价、原子 last 和持久 JSONL/CSV。未制造 TensorBoard event。
-- 人工库 ID `rgformer_construction_fixture_v1`，S=5、64 点、小容量网络共 995171 个参数元素，batch=1、accum=2；2 次实际 optimizer update、4 次 draw，两个窗口分别 2 个样本及 2 个 micro-batch，两次均完成 EMA。实际两次 update 加正式固定评价/保存约 54.11 秒（本 CPU 环境，非资源基准）。
-- 更新数值（样本不同，不用两步 loss 差异判定学习）：
+原正式小容量网络 995171 个参数元素（全部可训练），独立 S=1 人工 sample_004，1 参考板、64 点、h0=0.025，batch=1、accum=1、seed=42、FP32、AdamW lr=0.001、5% warmup、cosine、min_lr_ratio=0.1、grad_clip=1.0、EMA decay=0.999；原 threshold=0.5、10 秒 guard、每 20 更新 raw 固定评价。原配置全部 YAML 值与 EC-425 一致。
 
-| update | 累计 draw | loss | loss_plate | loss_eos | grad_norm（裁剪前） | LR |
-|---|---:|---:|---:|---:|---:|---:|
-| 1 | 2 | 0.4004482925 | 0.2877392992 | 1.1270900369 | 0.2804075181 | 0.0002 |
-| 2 | 4 | 0.4694162011 | 0.3567368686 | 1.1267932653 | 0.5053993464 | 0.00002 |
+两次从新初始化的实际完整诊断：输入 EC-425 原 CLI 与本轮 EC-426 更新后 CLI 均退出 0，均真实完成 100 update / 100 micro-batch / 100 draw / 100 sample backward / 100 次 EMA 更新；所有逐 update 的训练 metrics 和裁剪前 grad_norm 两次完全一致。两次第 0/20 次观察超时，失败前缀长度随 wall time 变化；40/60/80/100 的正常 EOS、1 板及几何数值一致。以下表格取 EC-426 实际新 CLI 的 `performance.json`，不是旧报告或模拟结果。
 
-- 与相同配置、相同 seed、相同数据库 h0 下真实初始化的模型比较：raw 1387/1387 个参数张量发生变化，最大绝对变化 0.0002244711；EMA 1146/1387 个张量发生变化，最大绝对变化 0.000000476837。raw 六个参数模块均有变化，EMA 也覆盖六组。raw/EMA 1387 个张量不同。这证明实际权重更新，不是收敛证明。
-- 训练阶段末实际 EMA 固定评价 K=5（sample_001–005，索引 0–4），5 个 timeout，C/Q/F=0/0/0，非空 EOS=0，距离 null，无 best。真实 `last.pt` 发布后移动并重命名为 `portable_last.pt`（8,929,601 bytes）；严格加载默认 raw、显式 EMA，核对原评价集合和 update=2。JSONL/CSV 的更新数、draw、window_samples、loss/Plate/EOS、grad_norm 与评价 F 一致。
+命令（使用新的独立输出路径）：
 
-- 独立 checkpoint 固定评价：从仅含 `data.database` 的临时 YAML、移动后的真实 last 默认 raw 权重重建模型，使用原保存的固定槽位与规则。实际完成 K=5（约 50.52 秒），5 个 timeout，C/Q/F=0/0/0，距离 null；不依赖训练 run 路径或原训练 YAML。
-- 独立部署：删除临时训练及评价 YAML 后，从 `portable_last.pt`、`sample_001.txt` 和显式 EMA/CPU 选择调用正式 `run_inference`。真实 10 秒 guard 到期，`decode_steps=1391`、1390 个已接受 ADD 作为失败前缀；8 个输入点/有效采样点。生成终止 `timeout`，不是正常 EOS。部署与 JSON 几何评价约 10.62 秒；正式 geometry CLI 从实际 `patches.json` 对原 reference 评价，C/Q/F=0/0/0、距离 null、`geometry_status=generation_failed`。实际输出 `patches.json`、`run.json`、`model.ply`、`midplanes.ply`、`input_xyz.ply`、`reference.ply`；复用项目已有独立 PLY 二进制 reader 检查，实体 11120 顶点/16680 三角面，中面 5560 顶点/2780 三角面，输入 8 顶点/0 面，reference 8 顶点/12 面。板件顶点平均中心与 JSON 一致，全量输入 XYZ 与原始读取结果一致；第三方 plyfile 尚未验证。
-- 原 10 秒配置的实际闭环进程退出 0（诊断链路完成，不表示生成 EOS）；补强的既有 `python -m unittest -q tests.full_workflow` 实际运行 1 项，16.317 秒，通过。该快速用例的固定 EMA 评价 5 个 timeout、独立生成 timeout/174 个失败前缀板件、JSON F=0.0、无 best。实际读回检查通过。没有重跑完整核心套件；上一轮 541 项清单的证据留在 EC-424，最终统一核心回归按计划进行。
-- 以上普通功能联调未观察到新的生产软件失败；依赖缺失和短训未学会正常 EOS 均明确保留。
+```text
+python diagnose.py learn --config configs/single_sample.yaml --device cpu --ema-device cpu --output runs/learn_single_r76
+```
+
+#### 真实更新曲线（更新前监督）
+
+| update | loss | loss_plate | loss_eos | matched thickness MAE | grad_norm（裁剪前） | base LR |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 0.3262568414 | 0.2135493755 | 1.127074599 | 2.887099981e-06 | 0.2425356209 | 0.0002 |
+| 20 | 0.1341168433 | 0.05103396252 | 0.8308287859 | 3.915838897e-05 | 3.833096981 | 0.000945763188 |
+| 40 | 0.02292327583 | 0.00615463499 | 0.1676864177 | 5.492940545e-06 | 2.454432487 | 0.0007307629411 |
+| 60 | 0.006868011318 | 0.0002929201582 | 0.06575091183 | 6.793066859e-06 | 0.4861393273 | 0.0004395315308 |
+| 80 | 0.004024626222 | 2.710337503e-05 | 0.03997522593 | 1.415610313e-06 | 0.13732481 | 0.0001948867708 |
+| 100 | 0.003117131768 | 2.519400653e-07 | 0.03116879798 | 3.930181265e-07 | 0.02590458281 | 0.0001 |
+
+区间真实均值与梯度范围：
+
+| update 区间 | mean Plate | mean EOS | mean matched thickness MAE | grad_norm 范围 |
+|---|---:|---:|---:|---:|
+| 1–20 | 0.1585301204 | 1.060828424 | 2.054320648e-05 | 0.24253562–3.833097 |
+| 21–40 | 0.02355223657 | 0.3451996133 | 1.68803148e-05 | 0.79278839–4.6226573 |
+| 41–60 | 0.0007365470018 | 0.09904764779 | 9.22260806e-06 | 0.13241714–1.8147885 |
+| 61–80 | 6.391252189e-05 | 0.05007525049 | 2.407282591e-06 | 0.057262532–0.45922679 |
+| 81–100 | 5.977220286e-06 | 0.03466688441 | 7.022172213e-07 | 0.025904583–0.14770542 |
+
+所有 100 个 update 记录的裁剪前 grad_norm 为 0.02590458281–4.622657299；真实损失持续改善的证据来自区间均值和首末点，不要求每一步单调。厚度已用真实 h0 初始化，首步误差本身很小，中间有波动；末值和后段区间均值更低。不能以该训练匹配 MAE 替代自主生成板数或几何评价。
+
+#### 更新后 raw 自主生成与固定几何评价
+
+| update | 终止 / 几何状态 | 已接受板数 | decode steps | C/Q/F | mean distance | mean normalized distance |
+|---:|---|---:|---:|---|---:|---:|
+| 0 | timeout / generation_failed | 1431（失败前缀） | 1432 | 0/0/0 | null | null |
+| 20 | timeout / generation_failed | 1595（失败前缀） | 1596 | 0/0/0 | null | null |
+| 40 | eos / scored | 1 | 2 | 1/1/1 | 0.0007703993391 | 0.0006890661168 |
+| 60 | eos / scored | 1 | 2 | 1/1/1 | 9.499490081e-05 | 8.496602229e-05 |
+| 80 | eos / scored | 1 | 2 | 1/1/1 | 2.747181581e-05 | 2.457153905e-05 |
+| 100 | eos / scored | 1 | 2 | 1/1/1 | 1.499805096e-05 | 1.341466459e-05 |
+
+- 初始和第 20 次观察没有正常 EOS，真实已接受 ADD 失败前缀不评分，距离 null；不把失败前缀解释为正常多板预测。
+- 第 40 次是本次按计划观察到的首次有效正常非空 EOS；其后的三次固定观察也均为 1 板，实际两步解码（ADD、EOS），C/Q/F 均为 1/1/1。未在每个更新点生成，不能断言首次学会的确切 update。
+- 第 100 次归一化距离为 1.34146645871e-05，绝对距离为 1.4998050956e-05（这里绝对距离仍为数据归一化坐标单位，不是 mm）。C/Q/F 已饱和后距离继续降低，支持人工几何改善。
+- 新 CLI 六次真实观察均即时显示；JSON `training_window` 记录 null/20/20/20/20/20 个 update，`learning_summary` 的有效非空 EOS 更新为 [40,60,80,100]、末次完整观察 100、其后未评价 update 为 0。`status=completed` 与 `training_status=completed` 表示诊断执行完成，实际学习判断由上述独立证据支持。
 
 ### 边界与交接
 
-- 当前环境没有目标 Windows/CUDA/BF16、真实 TensorBoard event、第三方 plyfile 和真实工业数据。其余已知实机待验集中在 `DEFERRED_VALIDATION.md`，不要求逐轮跑旧测试。
-- 临时训练、权重、推理结果、日志替身和运行脚本均位于工程之外，不进入源码 ZIP。实际运行相对临时目录 `r75_runtime/` 的输出路径：`actual_training/events.jsonl`、`updates.csv`、`evaluations.csv`、`portable_last.pt`、`fixed_raw/metrics.json`、`inference/{patches.json,run.json,model.ply,midplanes.ply,input_xyz.ply}`、`geometry/{metrics.json,reference.ply}`；交付包不声称携带这些临时结果。
-- 下一轮：R76 / EC-426 / v4.1.426，按原 `configs/single_sample.yaml` / `examples/single_sample/` / `diagnose.py learn` 复验 100 次真实 raw 学习，分别记录损失、厚度、自主非空 EOS、板数及几何分数。R75 两次短训不替代 R76。
+- 未改网络/训练数学，因为两次原配置实际学习没有发现需要此类修改的普通功能缺陷。主要验证即两次真实运行，不重跑全量核心测试、不增加独立自动验收框架。没有实测目标 GPU BF16、Windows、工业真实样本或默认容量；TensorBoard 和第三方 plyfile 仍缺失。新摘要的异常/取消分支本轮没有另作专项运行，原失败语义保留，最终统一功能确认。
+- 实际临时路径在工程外 `r76_runtime/learn/performance.json` 与 `r76_runtime/learn_ec426/performance.json`，终端日志 `learn.log`、`learn_ec426.log`。完整源码 ZIP 不混入临时运行输出、缓存或权重；保留本报告实际数值、原始诊断入口、配置、人工数据及 Git 历史。
+- R75 的正式日志依赖、last/raw/EMA 和实际 JSON/PLY 往返证据完整保留于输入 EC-425 提交。唯一活动 `DEFERRED_VALIDATION.md` 已标记 CPU S=1 完成，未取消其他真实待验。
+- 下一轮：R77 / EC-427 / v4.1.427，少量真实对象变长训练；无用户真实配对时按计划复用原人工不同 N 数据做真实功能联调，并准备真实 1–3 条小库操作说明。不外推人工学习为工业泛化。
 
 ## 历史追溯
 
-EC-424 完整报告及原测试见 Git `823d1a6fc64169ceafbf5e2916cbce58dc048277`；更早 EC 的原始源码、测试及逐轮记录仍在 Git 中。活动文档不复制旧专项。
+EC-425 的完整原始状态/报告见 Git `5dab98a6e994e3458c5d06f490b9040a74967eb0`，更早 EC 源码与记录保留在完整历史中。

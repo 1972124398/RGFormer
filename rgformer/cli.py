@@ -104,10 +104,10 @@ def _failure_hint(exc: BaseException) -> str | None:
     return None
 
 
-def print_result(message: str, *, error: bool = False) -> None:
+def print_result(message: str, *, error: bool = False, flush: bool = False) -> None:
     """A convenience terminal message, not a publication or a success boundary."""
     try:
-        print(message, file=sys.stderr if error else sys.stdout)
+        print(message, file=sys.stderr if error else sys.stdout, flush=flush)
     except (OSError, UnicodeError):
         # A closed pipe or legacy console encoding cannot undo a completed run.
         pass

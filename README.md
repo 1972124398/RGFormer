@@ -1,6 +1,6 @@
 # RGFormer · 薄板几何自回归重建
 
-**当前版本：** `v4.1.425 / EC-425`　 **下一轮：** `R76 / EC-426`
+**当前版本：** `v4.1.426 / EC-426`　 **下一轮：** `R77 / EC-427`
 
 RGFormer 从用户已归一化的 XYZ 点云自主生成带厚度的矩形板件。工程包含数据读取与采样、GC/CGC/GRC、Geometry EMA、双记忆、增量 Decoder、D4/Hungarian 无序监督、正式训练、固定集合评价、checkpoint 及独立 JSON/PLY 导出。实现完成不等于模型已经从真实工业数据学会；本包没有真实工业数据库或训练权重。
 
@@ -79,13 +79,15 @@ train:
 
 没有 CUDA 时，第 3 节的显式 CPU 诊断可运行真实更新；如需 CPU 正式训练链路，在独立的 smoke YAML 中显式设置 `train.device: cpu` 与 `train.ema.device: cpu`，并将数据库路径改为原人工库的绝对路径（不改正式配置）。正式 `train.py` 仍需要实际 TensorBoard；缺失时不会静默使用替身。CPU 上 checkpoint 固定评价及完整导出可由现有 `tests.full_workflow` 调用显式 CPU 接口，正式 `evaluate.py` checkpoint 模式和 `infer.py` 仍选择 CUDA:0。
 
-### 人工单样本学习
+### 人工单样本学习（R76 已实际复验）
 
 ```powershell
 & $py diagnose.py learn --config "configs/single_sample.yaml" --device cpu --ema-device cpu --output "runs/learn_single_001"
 ```
 
-该独立 S=1 配对为原人工 sample_004（64 点、1 板，sample_index=0，厚度中位数 0.025）。配置以 CPU FP32、完整小容量模型、100 次实际更新及每 20 次 raw 固定评价观察真实学习；保留 EMA 更新，但以 raw 评价。`performance.json` 的 `status=completed` 表示诊断训练完成，是否学会应看 `observations` 中正常非空 EOS、板数、C/Q/F 和距离。历史 R32/R56 已实际观察到该人工样本学会，但不能推导工业泛化。
+该独立 S=1 配对为原人工 sample_004（64 点、1 板，sample_index=0，厚度中位数 0.025）。配置以 CPU FP32、完整小容量模型、100 次实际更新及每 20 次 raw 固定评价观察真实学习；保留 EMA 更新，但以 raw 评价。`performance.json` 的 `status=completed` 表示诊断训练完成，是否学会应看 `observations` 中正常非空 EOS、板数、C/Q/F 和距离。R32/R56/R76 已实际观察到该人工样本学会；R76 在原 100 次更新配置下第 0/20 次观察超时，第 40/60/80/100 次观察均自主生成 1 板后正常 EOS，C/Q/F 均为 1/1/1。这不是工业泛化或默认容量验收。
+
+`diagnose.py learn` 在初始及每次计划评价完成后直接输出 raw 终止原因、板数（超时明确标为失败前缀）、C/Q/F、归一化距离，以及对应最近一次更新的 Plate/EOS、matched 厚度 MAE、裁剪前梯度范数和 LR。`performance.json` 保留所有 `completed_updates` 及固定评价 `observations` 原始记录；每次观察新增 `training_window`（该观察前实际更新区间的均值、末值与梯度范围，初始观察为 null），`learning_summary` 汇总实际首末更新、观察到的有效非空 EOS 更新及最后完整评价位置。训练损失及 matched 厚度 MAE 来自 AdamW 更新前的 N+1 自身预测 Hungarian 监督，不是自主生成几何误差；生成/距离来自更新后的 raw 权重。不要将失败前缀的板数、空 EOS 或单个低 loss 当成学习成功。诊断不保存正式 last/best/权重，不改变 LR、EOS 或生成预算。
 
 ### 正式默认容量的短资源诊断（需真实数据库和目标 GPU）
 

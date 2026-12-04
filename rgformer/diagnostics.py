@@ -11,6 +11,7 @@ from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 from dataclasses import asdict, replace
 from pathlib import Path
+import math
 import platform
 import sys
 
@@ -252,8 +253,69 @@ def run_training_diagnostic(*, config: Path, output: Path, stage_index=0,
     return report
 
 
+def _learning_window(updates):
+    """Describe actual completed update records, without another model forward.
+
+    Loss and matched thickness describe the supervised N+1 rollout BEFORE
+    each optimizer step; the autonomous observation is AFTER the last step.
+    These are equal-update means of the already reduced window metrics.
+    """
+    if not updates:
+        return None
+    first, last = updates[0], updates[-1]
+    count = len(updates)
+    return {
+        "first_update": first["global_update"],
+        "last_update": last["global_update"],
+        "update_count": count,
+        "mean_metrics": {
+            name: math.fsum(u["metrics"][name] for u in updates) / count
+            for name in first["metrics"]
+        },
+        "last_metrics": dict(last["metrics"]),
+        "grad_norm_min": min(u["grad_norm"] for u in updates),
+        "grad_norm_max": max(u["grad_norm"] for u in updates),
+        "last_grad_norm": last["grad_norm"],
+        "last_base_lr": last["base_lr"],
+    }
+
+
+def _learning_summary(report):
+    """Evidence only: no convergence threshold, early stopping or best ranking."""
+    updates = report["completed_updates"]
+    observations = report["observations"]
+    first_eos = next((o["global_update"] for o in observations
+                      if o["metrics"]["nonempty_completion_count"] == 1), None)
+
+    def endpoint(record):
+        return {
+            "global_update": record["global_update"],
+            "metrics": dict(record["metrics"]),
+            "grad_norm": record["grad_norm"],
+            "base_lr": record["base_lr"],
+        }
+
+    return {
+        "completed_update_records": len(updates),
+        "first_training_update": endpoint(updates[0]) if updates else None,
+        "last_training_update": endpoint(updates[-1]) if updates else None,
+        "observed_nonempty_eos_updates": [
+            o["global_update"] for o in observations
+            if o["metrics"]["nonempty_completion_count"] == 1
+        ],
+        "first_observed_scored_nonempty_eos_update": first_eos,
+        "last_completed_observation_update": (
+            observations[-1]["global_update"] if observations else None),
+        # A failed/cancelled observation must not make a previous geometry
+        # score look like an evaluation of later, unevaluated weights.
+        "updates_after_last_completed_observation": (
+            sum(u["global_update"] > observations[-1]["global_update"]
+                for u in updates) if observations else len(updates)),
+    }
+
+
 def run_learning_diagnostic(*, config: Path, output: Path, device=None,
-                            ema_device=None):
+                            ema_device=None, on_observation=None):
     """Observe raw learning on an independent S=1 paired snapshot.
 
     The full configured training run uses TrainingEngine.run, its normal
@@ -262,6 +324,8 @@ def run_learning_diagnostic(*, config: Path, output: Path, device=None,
     evaluation (including the stage end). An empty EOS, timeout or other
     recoverable sample failure is a measured outcome, never scored as a
     successful nonempty generation. No weights or formal best are written.
+    `on_observation`, if provided, receives each completed observation for
+    live reporting; it neither controls training nor changes EOS decisions.
     """
     with _publish(output, "single_sample_learning", False) as report:
         base = load_training_config(config)
@@ -283,9 +347,22 @@ def run_learning_diagnostic(*, config: Path, output: Path, device=None,
         report.update(config_path=str(Path(config).resolve()),
                       base_config=deepcopy(engine.base_config),
                       evaluation_rules=deepcopy(evaluation["rules"]),
-                      weights_kind="raw", completed_updates=[], observations=[])
+                      weights_kind="raw", completed_updates=[], observations=[],
+                      learning_metric_contract={
+                          "training_window": "actual update records since the previous completed observation; null before training",
+                          "loss_and_matched_thickness": "pre-AdamW N+1 supervision on self-predicted ADDs; thickness_mae_normalized is the Hungarian-matched training MAE in normalized coordinates, not an autonomous-generation metric",
+                          "mean_metrics": "equal-update means of the existing sample-averaged window metrics",
+                          "grad_norm": "before gradient clipping",
+                          "observations": "post-update raw autonomous fixed evaluation; failed prefixes are not scored, empty EOS is not a nonempty completion",
+                          "learning_summary": "observed evidence, not a convergence verdict or a formal best",
+                      })
+        if on_observation is not None and not callable(on_observation):
+            raise TypeError("on_observation must be callable")
+
+        observed_update_records = 0
 
         def observe(update, stage_index):
+            nonlocal observed_update_records
             try:
                 result = evaluate_fixed(
                     engine.model, engine.index, engine.evaluation_source,
@@ -298,10 +375,16 @@ def run_learning_diagnostic(*, config: Path, output: Path, device=None,
                     "error_type": type(exc).__name__, "error": str(exc),
                 }
                 raise
-            report["observations"].append({
+            window = report["completed_updates"][observed_update_records:]
+            observation = {
                 "global_update": update, "stage_index": stage_index,
                 **asdict(result),
-            })
+                "training_window": _learning_window(window),
+            }
+            report["observations"].append(observation)
+            observed_update_records = len(report["completed_updates"])
+            if on_observation is not None:
+                on_observation(observation)
 
         def on_event(event):
             kind = event["event"]
@@ -327,6 +410,7 @@ def run_learning_diagnostic(*, config: Path, output: Path, device=None,
         finally:
             report["progress"] = asdict(engine.progress)
             report["training_status"] = engine.status
+            report["learning_summary"] = _learning_summary(report)
     return report
 
 

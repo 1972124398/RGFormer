@@ -1,8 +1,8 @@
-# RGFormer 训练就绪清单 · EC-425
+# RGFormer 训练就绪清单 · EC-426
 
 本文件是唯一活动待验清单，按计划 R75–R80 集中确认。EC-423 以前的逐轮功能证据及待验原文保留在 Git `e206067185b07d2f65b15f2aa505e477e76bd4c4` 及历史提交；不需重做已退役的浮点最后一位、极端指数、专用 forward AD/高阶 AD、重复工程检查。旧测试不是待验目标，真实普通功能失败仍是代码问题。
 
-**当前状态：** 目标 Windows/CUDA BF16、实际工业数据和默认容量未实测；R75 已实际完成原 smoke 的两次 CPU AdamW/EMA 更新、四次 draw、K=5 EMA 与独立 raw 固定评价、真实 last 保存/严格加载、独立 EMA 生成及实际 JSON/PLY 读回；原 CLI 因缺 TensorBoard 明确报错，内部运行仅使用既有测试日志替身。真实 TensorBoard/第三方 PLY 读回仍待实机。R32/R56 S=1 学习已有历史证据；R76 按计划复验，不以测试数代替训练证据。
+**当前状态：** 目标 Windows/CUDA BF16、实际工业数据和默认容量未实测；R75 已实际完成原 smoke 的两次 CPU AdamW/EMA 更新、四次 draw、K=5 EMA 与独立 raw 固定评价、真实 last 保存/严格加载、独立 EMA 生成及实际 JSON/PLY 读回；原 CLI 因缺 TensorBoard 明确报错，内部运行仅使用既有测试日志替身。真实 TensorBoard/第三方 PLY 读回仍待实机。R76 已复验原 S=1 人工配置 100 次真实 CPU 更新，第 40/60/80/100 次自主 1 板正常 EOS，C/Q/F=1/1/1；不以人工学习代替真实数据、目标环境或正式容量验收。
 
 ## 1. 目标环境与核心功能
 
@@ -20,7 +20,7 @@ CPU 已完成的普通功能不要求用户逐轮重做；以下复用 README �
 
 ## 3. 单样本与少量真实对象（R76–R77）
 
-- [ ] R76 用原 `configs/single_sample.yaml` 与 `examples/single_sample/` 复验 100 次真实 raw 学习，分别观察 Plate/EOS 趋势、梯度、matched 厚度 MAE、自主正常非空 EOS、实际预测板数、C/Q/F 和距离。R32、R56 已真实观察第 40/60/80/100 更新后 1 板自主 EOS、C/Q/F=1/1/1；这不是工业泛化证据。
+- [x] R76 已用原 `configs/single_sample.yaml` 与 `examples/single_sample/` 实际完成 100 次 CPU FP32 更新，raw 固定观察 0/20/40/60/80/100，记录 Plate/EOS、裁剪前梯度、matched 厚度 MAE、自主 EOS、板数、C/Q/F 与距离；40/60/80/100 均为 1 板正常 EOS、C/Q/F=1/1/1。无需用户重复该 CPU 诊断；这不是工业泛化证据。目标 Windows/CUDA 可按统一实机计划复用同一 `diagnose.py learn` 入口，不为人工结果单独增加验收轮。
 - [ ] 用户提供符合 DATA_SPEC 的 1–3 条真实配对；独立 S=1 或小库 `database_id`、连续 sample_index、该库真实厚度中位数，覆盖不同 N/几何/厚度。以原后端完成变长学习、漏板/重复板、厚度、自主 EOS 及真实输出可视化；无真实数据先做人工变长功能联调。不改 teacher forcing/EOS 阈值/选优规则或参考板数停止来制造学习通过。
 
 ## 4. 正式默认容量资源（R78）
