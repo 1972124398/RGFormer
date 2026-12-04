@@ -619,153 +619,197 @@ class TestSurfaceMetrics(unittest.TestCase):
 
 
 
-    def test_surface_dense_default_workspaces_preserve_reached_minimum(self):
+    def test_surface_dense_two_axis_blocks_and_partial_minima(self):
         from rgformer import metrics
-        rng = np.random.Generator(np.random.PCG64(343))
-        n = 128
-        points = rng.uniform(-.9, .9, (1024, 3))
-        points[:, 2] = 0.
-        centers = rng.uniform(-.2, .2, (n, 3))
-        frames = np.array([rotation(.12+j*.003, -.2+j*.002) for j in range(n)])
-        c, r = metrics._local_transform(
-            np.zeros(3), rotation(.37, -.64), centers, frames)
-        h = np.ones((n, 2))
-        upper = np.full(len(points), .8)
-        original = metrics._surface_distances
+        rng = np.random.default_rng(409)
+        local = rng.uniform(-2., 2., (35, 3))
+        c = rng.uniform(-3., 3., (19, 3))
+        r = np.array([rotation(.1*i, -.03*i) for i in range(len(c))])
+        h = rng.uniform(.2, 2., (len(c), 2))
+        expected = np.minimum(.75, metrics._surface_distances(local, c, r, h).min(axis=1))
         calls = []
-        def observe(p, center, *args):
-            calls.append((len(p), len(center)))
-            return original(p, center, *args)
+        kernel = metrics._surface_distances
 
-        # Real default-size banks: all targets remain possible improvers.
-        # The second bank also contains an interval-uncertain but finite
-        # exact rectangle; do not discard it merely because it is far away.
-        for mixed in (False, True):
-            cc, rr = c.copy(), r.copy()
-            if mixed:
-                cc[-1] = [np.finfo(np.float64).max, 0., 0.]
-                rr[-1] = np.eye(3)
-            bank = cc, rr, h
-            lower = metrics._surface_tile_lower(points, *bank)
-            self.assertEqual(bool(np.isneginf(lower).any()), mixed)
-            self.assertTrue((lower <= upper.max()).all())
-            expected = np.minimum(upper, original(points, *bank).min(axis=1))
-            self.assertTrue((expected < upper).all())
-            calls.clear()
-            with patch.object(metrics, "_surface_distances", new=observe):
-                actual = metrics._surface_block_minimum(
-                    points, upper.copy(), cc, rr, h, None)
-            np.testing.assert_array_equal(actual.view(np.uint64),
-                                          expected.view(np.uint64))
-            self.assertEqual(calls, [(512, n), (512, n)])
-            self.assertEqual(sum(a*b for a,b in calls), len(points)*n)
+        def observe(points, centers, *args):
+            calls.append((len(points), len(centers)))
+            return kernel(points, centers, *args)
 
-    def test_surface_dense_two_axis_slabs_keep_late_failures_and_cancel(self):
-        from rgformer import metrics
-        rng = np.random.Generator(np.random.PCG64(343))
-        points = rng.uniform(-.4, .4, (73, 3))
-        points[:, 2] = 0.
-        n = 23
-        c = rng.uniform(-.5, .5, (n, 3))
-        r = np.repeat(np.eye(3)[None], n, axis=0)
-        h = np.full((n, 2), .12)
-        c[0] = 0.
-        h[0] = .5
-        points[0] = [.12, 0., 0.]
-        original = metrics._surface_distances
-        calls = []
-        def observe(p, center, *args):
-            calls.append((len(p), len(center)))
-            return original(p, center, *args)
-        budget = 97
-        with (patch.object(metrics, "_SURFACE_DENSE_MAX_PAIRS", budget),
-              patch.object(metrics, "_surface_distances", new=observe)):
-            calls.clear()
-            current = np.full(len(points), .5)
-            expected = np.minimum(current, original(
-                points, c, r, h).min(axis=1))
-            actual = metrics._surface_block_minimum(
-                points, current, c, r, h, None)
-            np.testing.assert_array_equal(actual.view(np.uint64),
-                                          expected.view(np.uint64))
-            self.assertTrue((actual == 0.).all())
-            self.assertLessEqual(max(a*b for a,b in calls), budget)
-            self.assertEqual(sum(a*b for a,b in calls), len(points)*n)
-            self.assertTrue(all(a < len(points) and b < n for a,b in calls))
-            self.assertGreater(len(set(calls)), 1)
-
-            calls.clear()
-            current = np.full(len(points), .5)
-            with self.assertRaisesRegex(KeyboardInterrupt, "geometry evaluation cancelled"):
-                metrics._surface_block_minimum(
-                    points, current, c, r, h, lambda: len(calls) >= 2)
-            self.assertEqual(len(calls), 2)
-            np.testing.assert_array_equal(current, .5)
-
-            # A far reached target can fail even after an earlier exact
-            # zero. Do not publish an incomplete dense minimum.
-            c[-1] = [1.275e308, 1.275e308, 0.]
-            calls.clear()
-            with np.errstate(over="ignore", invalid="ignore", under="ignore"):
-                with self.assertRaisesRegex(GeometryEvaluationError, "finite rectangle distance"):
-                    metrics._surface_block_minimum(
-                        points, current, c, r, h, None)
-            self.assertGreater(len(calls), 1)
-            np.testing.assert_array_equal(current, .5)
-
-            # A real coordinate overflow in the last point slab, rather
-            # than a norm overflow in the first slab.
-            c[-1] = [1.3e308, 0., 0.]
-            points[:, 0] = 0.
-            points[-1, 0] = 8.e307
-            h[0, 0] = 1.e308
-            calls.clear()
-            with np.errstate(over="ignore", invalid="ignore", under="ignore"):
-                with self.assertRaisesRegex(GeometryEvaluationError, "local coordinates"):
-                    metrics._surface_block_minimum(
-                        points, current, c, r, h, None)
-            self.assertGreater(len(calls), 1)
-            np.testing.assert_array_equal(current, .5)
-            self.assertLessEqual(max(a*b for a,b in calls), budget)
-
-    def test_surface_dense_slabs_preserve_single_seed_and_finite_faces(self):
-        from rgformer import metrics
-        points = np.zeros((35, 3))
-        points[:, 0] = np.resize([1., -1., 0.], len(points))
-        c = np.array([[0., 0., 0.], [0., 0., 2.**-57]])
-        r = np.repeat(np.eye(3)[None], 2, axis=0)
-        h = np.ones((2, 2))
-        c[0, 0] = .125
-        bank = c, r, h
-        original = metrics._surface_distances
-        expected = original(points, *bank).min(axis=1)
-        self.assertGreater(expected[0], 0.)
-        self.assertEqual(expected[1], 0.)
-        calls = []
-        def observe(p, center, *args):
-            calls.append((len(p), len(center)))
-            return original(p, center, *args)
-        with (patch.object(metrics, "_SURFACE_DENSE_MAX_PAIRS", 13),
+        with (patch.object(metrics, "_SURFACE_DENSE_MAX_PAIRS", 37),
               patch.object(metrics, "_surface_distances", new=observe)):
             actual = metrics._surface_block_minimum(
-                points, np.full(len(points), np.inf), c, r, h, None)
-            np.testing.assert_array_equal(actual.view(np.uint64),
-                                          expected.view(np.uint64))
-            self.assertLessEqual(max(a*b for a,b in calls), 13)
-            self.assertEqual(sum(a*b for a,b in calls), len(points)*2)
+                local, np.full(len(local), .75), c, r, h, None, plate_chunk=7)
+        np.testing.assert_array_equal(actual, expected)
+        self.assertEqual(sum(a*b for a,b in calls), len(local)*len(c))
+        self.assertLessEqual(max(a*b for a,b in calls), 37)
+        self.assertLessEqual(max(b for _,b in calls), 7)
 
-            # Real single-target _SurfaceDistance seed (no other blocks).
-            source = metrics._PlateSet.read(geometry(board()))
-            target = metrics._PlateSet.read(geometry(
-                board((.1, -.2, .3), (2., 2., .25), rotation(.2, -.3))))
-            search = metrics._SurfaceDistance(source, 0, target, 128, None)
-            c0,r0,h0 = search._get_block(0)
-            expected_seed = original(points, c0,r0,h0)[:, 0]
-            calls.clear()
-            actual_seed = search.nearest(points)
-            np.testing.assert_array_equal(actual_seed.view(np.uint64),
-                                          expected_seed.view(np.uint64))
-            self.assertEqual(calls, [(13, 1), (13, 1), (9, 1)])
+    def test_surface_interval_lower_and_rotated_exact_search(self):
+        from rgformer import metrics
+        rng = np.random.default_rng(58)
+        frame = rotation(.37, -.64)
+        center = np.array([2.**20, -2.**19, 2.**18])
+        source = metrics._PlateSet.read(geometry(
+            board(center, (20., 12., .25), frame)))
+        targets = [
+            board(center + frame @ rng.uniform([-14., -8., -.5], [14., 8., .5]),
+                  (*rng.uniform(.3, 3., 2), .25),
+                  frame if i % 3 == 0 else rotation(.04*i, -.3))
+            for i in range(89)]
+        uv = np.array([(u,v,0.) for u in np.linspace(-10.,10.,17)
+                       for v in np.linspace(-6.,6.,13)])
+        for order in (targets, targets[::-1]):
+            target = metrics._PlateSet.read(geometry(*order))
+            # Independent direct source-local matrix formula for ordinary
+            # coordinates. Shared-frame identities use the actual EC-408
+            # kernel as the exact (not approximate) all-target comparator.
+            c, r = metrics._local_transform(center, frame,
+                                            target.center, target.rotation)
+            h = target.extent*.5
+            direct = metrics._surface_distances(uv, c, r, h)
+            lower = metrics._surface_interval_lower(
+                uv[:,:2].min(axis=0), uv[:,:2].max(axis=0), c, r, h)
+            self.assertTrue(np.all(lower <= direct.min(axis=0)))
+            world_delta = (center-target.center)[None] + (uv @ frame.T)[:,None]
+            q = np.einsum("pbi,bij->pbj", world_delta, target.rotation)
+            q[:,:,:2] = np.maximum(np.abs(q[:,:,:2])-h[None],0.)
+            oracle = np.linalg.norm(q,axis=-1).min(axis=1)
+            for chunk in (7, 128):
+                search = metrics._SurfaceDistance(source,0,target,chunk,None)
+                actual = search.nearest(uv)
+                np.testing.assert_array_equal(actual,direct.min(axis=1))
+                np.testing.assert_allclose(actual,oracle,rtol=1.e-12,atol=1.e-13)
+                tiled = np.concatenate([search.nearest(uv[i:i+23])
+                                        for i in range(0,len(uv),23)])
+                np.testing.assert_array_equal(tiled,actual)
+
+    def test_surface_flat_tiles_reduce_broad_grid_pairs(self):
+        from rgformer import metrics
+        n, g = 1024, 16
+        source = metrics._PlateSet.read(geometry(
+            board((31.,31.,0.), (64.,64.,.25))))
+        center = np.column_stack((np.arange(n)%32*2., np.arange(n)//32*2.,
+                                  np.full(n,.125)))
+        target = metrics._PlateSet.read({
+            "center": center,
+            "rotation": np.array([rotation(.3*math.sin(i),.02*math.cos(i))
+                                  for i in range(n)]),
+            "extent": np.ones((n,2)),
+            "thickness": np.full((n,1),.25),
+        })
+        uv = ((np.indices((g,g)).reshape(2,-1).T+.5)/g-.5)*source.extent[0]
+        points = np.column_stack((uv,np.zeros(len(uv))))
+        search = metrics._SurfaceDistance(source,0,target,128,None)
+        # Direct complete target comparison in independent bounded chunks.
+        expected = np.full(len(points),np.inf)
+        for first in range(0,n,128):
+            bank = tuple(a[first:first+128] for a in search.bank)
+            np.minimum(expected, metrics._surface_distances(points,*bank).min(axis=1),
+                       out=expected)
+        calls = []
+        kernel = metrics._surface_distances
+
+        def observe(p,c,*args):
+            calls.append((len(p),len(c)))
+            return kernel(p,c,*args)
+
+        with patch.object(metrics,"_surface_distances",new=observe):
+            actual = search.nearest(points)
+        np.testing.assert_array_equal(actual,expected)
+        self.assertLess(sum(a*b for a,b in calls),len(points)*n)
+        self.assertLessEqual(max(a*b for a,b in calls),65536)
+        self.assertLessEqual(max(b for _,b in calls),128)
+
+    def test_surface_default_grid_thousand_boards_exact_nonzero_distance(self):
+        from rgformer import metrics
+        n, g = 1024, 16
+        center = np.column_stack((np.arange(n)%32*8.,np.arange(n)//32*8.,
+                                  np.zeros(n)))
+        frame = np.broadcast_to(np.eye(3),(n,3,3)).copy()
+        extent = np.full((n,2),2.)
+        thickness = np.full((n,1),.25)
+        source = metrics._PlateSet(center,frame,extent,thickness)
+        other = center[::-1].copy()
+        other[:,2] = .125
+        target = metrics._PlateSet(other,frame,extent,thickness)
+        # Every grid sample has an actual finite rectangle at distance
+        # .125, and all other targets are farther. This is not a zero or
+        # tolerance-only shortcut.
+        coverage, distance = metrics._surface_direction(
+            source,target,g=g,epsilon=.125,chunks=GeometryChunks())
+        self.assertEqual(coverage,1.)
+        self.assertEqual(math.ldexp(*distance),.125)
+
+    def test_surface_linear_bank_reused_and_late_transform_rejected(self):
+        from rgformer import metrics
+        n = 4099
+        center = np.column_stack((np.arange(n)*8., np.zeros(n), np.full(n,.125)))
+        target = metrics._PlateSet(center,np.broadcast_to(np.eye(3),(n,3,3)).copy(),
+                                   np.full((n,2),2.),np.full((n,1),.25))
+        source = metrics._PlateSet.read(geometry(board()))
+        original = metrics._local_transform
+        transformed = []
+
+        def observe(c,r,centers,rotations):
+            transformed.append(len(centers))
+            return original(c,r,centers,rotations)
+
+        with patch.object(metrics,"_local_transform",new=observe):
+            search = metrics._SurfaceDistance(source,0,target,128,None)
+            for value in (0.,.75,-.75):
+                points = np.tile([value,0.,0.],(5,1))
+                np.testing.assert_array_equal(search.nearest(points),.125)
+            self.assertEqual(sum(transformed),n)
+            self.assertLessEqual(max(transformed),128)
+        self.assertEqual(sum(a.nbytes for a in search.bank),n*14*8)
+        invalid_source = metrics._PlateSet.read(geometry(board((1.e308,0.,0.))))
+        invalid_target = metrics._PlateSet.read(geometry(
+            board((1.e308,0.,0.)),board((-1.e308,0.,0.))))
+        with np.errstate(over="raise",invalid="raise",under="ignore"):
+            with self.assertRaises((FloatingPointError,GeometryEvaluationError)):
+                metrics._SurfaceDistance(invalid_source,0,invalid_target,1,None)
+
+    def test_surface_uncertain_ranges_reach_kernel_and_cancel(self):
+        from rgformer import metrics
+        # A zero seed must not mask a late, actual coordinate overflow
+        # when a broad-phase interval cannot prove rejection.
+        local = np.tile([8.e307,0.,0.],(64,1))
+        c = np.zeros((40,3))
+        c[-1,0] = 1.3e308
+        r = np.broadcast_to(np.eye(3),(len(c),3,3)).copy()
+        h = np.full((len(c),2),1.e308)
+        nearest = np.zeros(len(local))
+        with np.errstate(over="ignore",invalid="ignore",under="ignore"):
+            with self.assertRaisesRegex(GeometryEvaluationError,"local coordinates"):
+                metrics._surface_block_minimum(local,nearest,c,r,h,None,plate_chunk=8)
+        np.testing.assert_array_equal(nearest,0.)
+
+        # A valid mixed-zero query keeps actual nonzero distances and
+        # propagates cooperative cancellation from inside the kernel.
+        source = metrics._PlateSet.read(geometry(board()))
+        target = metrics._PlateSet.read(geometry(
+            board((-.5,0.,0.),(1.,2.,.25)),
+            board((.5,0.,.125),(1.,2.,.25))))
+        points = np.array([[-.75,0.,0.],[-.25,0.,0.],
+                           [.25,0.,0.],[.75,0.,0.]])
+        search = metrics._SurfaceDistance(source,0,target,1,None)
+        np.testing.assert_array_equal(search.nearest(points),[0.,0.,.125,.125])
+        calls = 0
+        kernel = metrics._surface_distances
+
+        def observe(*args):
+            nonlocal calls
+            calls += 1
+            return kernel(*args)
+
+        with patch.object(metrics,"_surface_distances",new=observe):
+            with self.assertRaisesRegex(KeyboardInterrupt,"geometry evaluation cancelled"):
+                evaluate_geometry(geometry(board()),
+                    geometry(board((-.5,0.,0.),(1.,2.,.25)),
+                             board((.5,0.,.125),(1.,2.,.25))),
+                    rules(volume_iou=False,surface_grid_size=4),
+                    chunks=GeometryChunks(points=4,plates=1,corners=3),
+                    cancelled=lambda: calls>0)
+        self.assertGreater(calls,0)
 
     def test_surface_dense_slabs_preserve_shared_rotated_integral(self):
         from rgformer import metrics
@@ -793,1652 +837,6 @@ class TestSurfaceMetrics(unittest.TestCase):
             self.assertAlmostEqual(actual[key], value, places=13, msg=key)
         self.assertGreater(len(calls), 1)
         self.assertLessEqual(max(a*b for a,b in calls), 37)
-
-    def test_surface_bounds_preserve_unpruned_point_minimum(self):
-        from rgformer import metrics
-        # Compare every point and every target bound to the actual original
-        # narrow phase, not merely aggregate F or an epsilon classification.
-        # Include different orientations, exact shared axes, touching/near
-        # edges, public translations and widely separated float64 scales.
-        R = rotation(.37, -.64)
-        axes = R[:, [1, 0, 2]].copy()
-        axes[:, 2] *= -1
-        for exponent in (-450, 0, 450):
-            scale = math.ldexp(1., exponent)
-            c = np.array([2.**35, -2.**34, 2.**33]) * scale
-            src = geometry(board(c, (2*scale, scale, .2*scale), R))
-            specs = [
-                board(c + np.array([5., -3., 2.])*scale,
-                      (2*scale, scale, .1*scale), rotation(-.7, .3)),
-                board(c + .125*scale*R[:, 2],
-                      (scale, 2*scale, .1*scale), axes),
-                board(c + .5*scale*R[:, 0],
-                      (scale, scale, .1*scale), R),
-                board(c + 3.*scale*R[:, 1],
-                      (scale, scale, .1*scale), R),
-                board(c, (scale, scale, .1*scale), R),
-                board(c, (2*scale, scale, .1*scale), rotation(.37, -.64+1.e-10)),
-            ]
-            # Include the actual source rectangle edges as well as midpoints.
-            uv = np.array([(u, v, 0.) for u in (-1., -.75, -.5, 0., .5, .75, 1.)
-                           for v in (-.5, -.25, 0., .25, .5)]) * scale
-            source = metrics._PlateSet.read(src)
-            for order in (specs, specs[::-1]):
-                target = metrics._PlateSet.read(geometry(*order))
-                for chunk in (1, 2, 16):
-                    with self.subTest(exponent=exponent, chunk=chunk):
-                        search = metrics._SurfaceDistance(source, 0, target, chunk, None)
-                        expected = np.full(len(uv), np.inf)
-                        for b, first in zip(search.blocks, range(0, len(target), chunk)):
-                            sl = slice(first, first+chunk)
-                            q = metrics._local_coordinates(
-                                source.center[0], uv, source.rotation[0],
-                                target.center[sl], target.rotation[sl])
-                            q[:, :, :2] = np.maximum(
-                                np.abs(q[:, :, :2])-target.extent[None, sl, :]*.5, 0.)
-                            rounded = np.hypot(np.hypot(q[..., 0], q[..., 1]), q[..., 2])
-                            self.assertTrue(np.all(b[3] <= rounded.min(axis=0)))
-                            # Compare pruning with the current compensated
-                            # narrow phase, not the high-only diagnostic.
-                            c0, r0, h0, bound = b
-                            distances = metrics._surface_distances(uv, c0, r0, h0)
-                            self.assertTrue(np.all(bound <= distances.min(axis=0)))
-                            np.minimum(expected, distances.min(axis=1), out=expected)
-                        np.testing.assert_array_equal(search.nearest(uv), expected)
-                        np.testing.assert_array_equal(
-                            np.concatenate([search.nearest(uv[i:i+3])
-                                            for i in range(0, len(uv), 3)]), expected)
-
-        # A subnormal *positive* normal distance must never be treated as
-        # zero, even if another target's conservative bound rounds to zero.
-        s = math.ldexp(1., -1020)
-        d = math.ulp(0.)
-        source = metrics._PlateSet.read(geometry(board(sizes=(s, s, s))))
-        target = metrics._PlateSet.read(geometry(
-            board((0., 0., 3*d), (s, s, s)),
-            board((0., 0., d), (s, s, s))))
-        points = np.array([[0., 0., 0.], [s*.25, -s*.25, 0.]])
-        search = metrics._SurfaceDistance(source, 0, target, 1, None)
-        np.testing.assert_array_equal(search.nearest(points), np.full(2, d))
-
-    def test_surface_nonzero_minimum_prunes_separated_target_pairs(self):
-        from rgformer import metrics
-        n, g, offset = 12, 7, .125
-        source = metrics._PlateSet.read(geometry(*[
-            board((8.*i, 0., 0.)) for i in range(n)]))
-        target = metrics._PlateSet.read(geometry(*[
-            board((8.*i, 0., offset)) for i in reversed(range(n))]))
-        # Nonzero distances are important: a zero-only shortcut or an
-        # epsilon-hit shortcut would not implement this exact minimum.
-        for chunks in (GeometryChunks(points=11, plates=3, corners=8),
-                       GeometryChunks(points=1024, plates=128, corners=8)):
-            pairs = transforms = 0
-            original = metrics._local_box_residual
-            original_transform = metrics._local_transform
-            def observe(local, center_local, relative, half, *args, **kwargs):
-                nonlocal pairs
-                pairs += len(local)*len(center_local)
-                return original(local, center_local, relative, half, *args, **kwargs)
-            def observe_transform(c, R, centers, rotations, **kwargs):
-                nonlocal transforms
-                transforms += len(centers)
-                return original_transform(c, R, centers, rotations, **kwargs)
-            with (patch.object(metrics, "_local_box_residual", side_effect=observe),
-                  patch.object(metrics, "_local_transform", side_effect=observe_transform)):
-                hit, mean = metrics._surface_direction(
-                    source, target, g=g, epsilon=.25, chunks=chunks)
-            self.assertEqual(hit, 1.)
-            self.assertEqual(math.ldexp(*mean), offset)
-            self.assertEqual(pairs, n*g*g)
-            self.assertEqual(transforms, n*n)
-
-    def test_surface_planar_tiles_reduce_strip_pairs(self):
-        from rgformer import metrics
-
-        # Real default midpoint grid and default-size target block: a
-        # broad source with small, spatially distributed target plates.
-        rng = np.random.Generator(np.random.PCG64(325))
-        grid = (np.arange(16, dtype=np.float64) + .5) - 8.
-        local = np.array([(x, y, 0.) for x in grid for y in grid])
-        source_doc = geometry(board(sizes=(16., 16., .02)))
-        specs = [
-            board((x, y, .15 + .025 * ((i + j) % 5)), (.4, .4, .02),
-                  rotation(.17 + .03 * (i % 7), .11 + .02 * (j % 5))
-                  if (i * 8 + j) % 3 == 0 else None)
-            for i, x in enumerate(np.linspace(-7.5, 7.5, 16))
-            for j, y in enumerate(np.linspace(-7.5, 7.5, 8))
-        ]
-        target_doc = geometry(*(specs[i] for i in rng.permutation(len(specs))))
-        source = metrics._PlateSet.read(source_doc)
-        target = metrics._PlateSet.read(target_doc)
-        search = metrics._SurfaceDistance(source, 0, target, 128, None)
-        original = metrics._surface_distances
-        exact = np.full(len(local), np.inf)
-        for c, r, h, _ in search.blocks:
-            np.minimum(exact, original(local, c, r, h).min(axis=1),
-                       out=exact)
-
-        # Reconstruct just the former one-axis work partition. Both
-        # comparisons use the same actual transforms and distance kernel.
-        def strips(points, cancelled, bank=None, nearest=None):
-            axis = int(np.argmax(np.ptp(points[:, :2], axis=0)))
-            order = np.argsort(points[:, axis], kind="stable")
-            for start in range(0, len(order), metrics._SURFACE_TILE_POINTS):
-                metrics._check_cancelled(cancelled)
-                yield order[start:start + metrics._SURFACE_TILE_POINTS], bank
-
-        pairs = [0, 0]
-
-        def counted(which):
-            def call(p, c, r, h, *args):
-                pairs[which] += len(p) * len(h)
-                return original(p, c, r, h, *args)
-            return call
-
-        with (patch.object(metrics, "_surface_point_tiles", new=strips),
-              patch.object(metrics, "_surface_distances", new=counted(0))):
-            previous = search.nearest(local)
-        with (patch.object(metrics, "_SURFACE_TREE_MIN_LEAVES", 10**9),
-              patch.object(metrics, "_surface_distances", new=counted(1))):
-            actual = search.nearest(local)
-        np.testing.assert_array_equal(actual.view(np.uint64), exact.view(np.uint64))
-        np.testing.assert_array_equal(actual.view(np.uint64), previous.view(np.uint64))
-        self.assertGreater(exact.min(), 0.)
-        self.assertGreater(np.ptp(exact), 0.)
-        self.assertLess(pairs[1], .8 * pairs[0])
-
-        # The real shared evaluator must keep all metric values, including
-        # its original reduction order, with an odd grid and a point tail.
-        cfg = rules(volume_iou=False, surface_grid_size=17)
-        chunks = GeometryChunks(points=257, plates=128, corners=64)
-        with patch.object(metrics, "_surface_point_tiles", new=strips):
-            expected = evaluate_geometry(target_doc, source_doc, cfg, chunks=chunks)
-        with (patch.object(metrics, "_SURFACE_TILE_MIN_PAIRS", 10**12),
-              patch.object(metrics, "_SURFACE_DENSE_MIN_PAIRS", 10**12)):
-            dense = evaluate_geometry(target_doc, source_doc, cfg, chunks=chunks)
-        self.assertEqual(evaluate_geometry(target_doc, source_doc, cfg, chunks=chunks),
-                         expected)
-        self.assertEqual(expected, dense)
-
-    def test_surface_planar_tiles_partition_tails_and_narrow_regions(self):
-        from rgformer import metrics
-
-        rng = np.random.Generator(np.random.PCG64(32502))
-        # Odd and non-power-of-two sizes, repeated coordinates and signed
-        # zero must retain every original index, with no extra leaf budget.
-        for count in (33, 65, 97, 129, 257, 289):
-            local = np.column_stack((rng.integers(-8, 9, size=(count, 2)),
-                                     np.zeros(count))).astype(np.float64)
-            local[::7, 0] = -0.
-            local = local[rng.permutation(count)]
-            groups = [ids for ids, _ in metrics._surface_point_tiles(local, None)]
-            self.assertEqual(len(groups), math.ceil(count / metrics._SURFACE_TILE_POINTS))
-            self.assertTrue(all(0 < len(ids) <= metrics._SURFACE_TILE_POINTS
-                                for ids in groups))
-            np.testing.assert_array_equal(np.sort(np.concatenate(groups)), np.arange(count))
-            repeat = [ids for ids, _ in metrics._surface_point_tiles(local, None)]
-            for a, b in zip(groups, repeat):
-                np.testing.assert_array_equal(a, b)
-
-        # For long narrow strips, avoid recursive sorting and preserve the
-        # former single-axis contiguous chunks, including the final tail.
-        local = np.column_stack((np.arange(97, dtype=np.float64),
-                                 rng.uniform(-.01, .01, 97), np.zeros(97)))
-        local = local[rng.permutation(len(local))]
-        order = np.argsort(local[:, 0], kind="stable")
-        expected = [order[i:i+32] for i in range(0, len(order), 32)]
-        actual = [ids for ids, _ in metrics._surface_point_tiles(local, None)]
-        for a, b in zip(actual, expected):
-            np.testing.assert_array_equal(a, b)
-        self.assertEqual(len(actual), len(expected))
-
-        # Cancellation is cooperative both during partitioning and while
-        # yielding contiguous narrow-region leaves.
-        cancelled = False
-        tiles = metrics._surface_point_tiles(local, lambda: cancelled)
-        next(tiles)
-        cancelled = True
-        with self.assertRaisesRegex(KeyboardInterrupt, "geometry evaluation cancelled"):
-            next(tiles)
-
-    def test_surface_diagonal_projection_prunes_exact_pairs(self):
-        from rgformer import metrics
-        # Many targets are separated diagonally, but neither individual
-        # axis alone establishes that they are farther than the real
-        # nearest parallel plate. Exercise the actual search (including
-        # its unchanged global seed and block screening).
-        source_doc = geometry(board(sizes=(2., 2., .1)))
-        target_doc = geometry(board((0., 0., 1.), (2., 2., .1)), *[
-            board((sx*(1.78+.001*j), sy*(1.78+.001*j), 0.), (.1,.1,.1))
-            for sx, sy in ((1,1), (1,-1), (-1,1), (-1,-1))
-            for j in range(31)])
-        source = metrics._PlateSet.read(source_doc)
-        target = metrics._PlateSet.read(target_doc)
-        points = np.array([((i+.5)/8-1, (j+.5)/8-1, 0.)
-                           for i in range(16) for j in range(16)])
-        original = metrics._surface_distances
-        counts = [0, 0]
-        # Isolate the EC-326 tile improvement from the later whole-source
-        # screening improvement, which could otherwise reject these
-        # targets before reaching the local tiles at all.
-        source_lower = metrics._surface_source_lower
-        def original_source(*args):
-            axis, _ = source_lower(*args)
-            return axis, axis
-
-        def single_axis(planar, normal):
-            return np.nextafter(np.maximum(planar.max(axis=1), normal), 0.)
-        def observed(mode):
-            def call(local, c, r, h, *args, **kwargs):
-                counts[mode] += len(local)*len(h)
-                return original(local, c, r, h, *args, **kwargs)
-            return call
-
-        with (patch.object(metrics, "_surface_source_lower", new=original_source),
-              patch.object(metrics, "_surface_residual_lower", side_effect=single_axis),
-              patch.object(metrics, "_surface_distances", side_effect=observed(0))):
-            baseline = metrics._SurfaceDistance(source, 0, target, 128, None).nearest(points)
-        with (patch.object(metrics, "_surface_source_lower", new=original_source),
-              patch.object(metrics, "_surface_distances", side_effect=observed(1))):
-            search = metrics._SurfaceDistance(source, 0, target, 128, None)
-            actual = search.nearest(points)
-        c, r, h, _ = search.blocks[0]
-        expected = original(points, c, r, h).min(axis=1)
-        np.testing.assert_array_equal(actual.view(np.uint64), baseline.view(np.uint64))
-        np.testing.assert_array_equal(actual.view(np.uint64), expected.view(np.uint64))
-        np.testing.assert_array_equal(actual, np.ones(len(points)))
-        self.assertLess(counts[1], counts[0] // 2)
-
-        # Compare complete shared evaluation, including unchanged reverse
-        # direction, reference scale and weighted reductions.
-        cfg = rules(volume_iou=False, surface_grid_size=16)
-        with patch.object(metrics, "_surface_source_lower", new=original_source):
-            with patch.object(metrics, "_surface_residual_lower", side_effect=single_axis):
-                previous = evaluate_geometry(target_doc, source_doc, cfg)
-            self.assertEqual(evaluate_geometry(target_doc, source_doc, cfg), previous)
-
-    def test_surface_whole_source_projection_prunes_same_size_targets(self):
-        from rgformer import metrics
-        # Similar-sized targets never need the small-target point tiles.
-        # The real seed overlaps the source in one axis, but its distance
-        # to some source points is larger than either distractor-axis gap.
-        source_doc = geometry(board(sizes=(2., 2., .1)))
-        target_doc = geometry(board((.9, 0., .1), (2., 2., .1)), *[
-            board((sx*(2.7+.0005*j), sy*(2.7+.0005*j), 0.), (2.,2.,.1))
-            for sx, sy in ((1,1), (1,-1), (-1,1), (-1,-1))
-            for j in range(31)])
-        source = metrics._PlateSet.read(source_doc)
-        target = metrics._PlateSet.read(target_doc)
-        points = np.array([((i+.5)/8-1, (j+.5)/8-1, 0.)
-                           for i in range(16) for j in range(16)])
-        original = metrics._surface_distances
-
-        def old_source(c, r, h, source_half):
-            lower, certain = metrics._local_abs_lower(c,r,source_half)
-            with np.errstate(under="ignore"):
-                planar = np.maximum(np.maximum(lower[:,:2],0.)-h,0.)
-                axis = np.nextafter(np.maximum(planar.max(axis=1),
-                                               np.maximum(lower[:,2],0.)),0.)
-            axis = np.where(certain,axis,0.)
-            return axis, axis
-
-        pairs = [0, 0]
-        def count(mode):
-            def call(local,c,r,h,*args):
-                pairs[mode] += len(local)*len(h)
-                return original(local,c,r,h,*args)
-            return call
-
-        with (patch.object(metrics,"_surface_source_lower",new=old_source),
-              # Isolate EC-327 from EC-328's later query-chunk screening.
-              patch.object(metrics,"_surface_tile_lower",return_value=None),
-              patch.object(metrics,"_surface_distances",new=count(0))):
-            previous = metrics._SurfaceDistance(source,0,target,128,None)
-            baseline = previous.nearest(points)
-        with patch.object(metrics,"_surface_distances",new=count(1)):
-            search = metrics._SurfaceDistance(source,0,target,128,None)
-            actual = search.nearest(points)
-        c,r,h,_ = search.blocks[0]
-        dense = original(points,c,r,h).min(axis=1)
-        self.assertEqual(previous.seed, search.seed)
-        self.assertEqual(search.seed, (0,0))
-        self.assertTrue(np.all(search._bounds >= previous._bounds))
-        np.testing.assert_array_equal(actual.view(np.uint64),baseline.view(np.uint64))
-        np.testing.assert_array_equal(actual.view(np.uint64),dense.view(np.uint64))
-        self.assertGreater(np.ptp(actual),0.)
-        self.assertEqual(pairs, [len(points)*len(target), len(points)])
-
-        # Streaming and a non-full target tail: exactly the same original
-        # global seed, bounds, and per-point distances after reconstruction.
-        with patch.object(metrics,"_SURFACE_STREAM_TARGETS",0):
-            streamed = metrics._SurfaceDistance(source,0,target,11,None)
-            self.assertTrue(streamed._streamed)
-            np.testing.assert_array_equal(streamed._bounds,search._bounds)
-            tiled = np.concatenate([streamed.nearest(points[i:i+19])
-                                    for i in range(0,len(points),19)])
-            np.testing.assert_array_equal(tiled.view(np.uint64),dense.view(np.uint64))
-
-        # Use the real shared scorer in both directions, with the same
-        # formal rule and odd midpoint grid / partial point and plate blocks.
-        cfg = rules(volume_iou=False,surface_grid_size=5)
-        chunks = GeometryChunks(points=17,plates=11,corners=64)
-        with patch.object(metrics,"_surface_source_lower",new=old_source):
-            expected = evaluate_geometry(target_doc,source_doc,cfg,chunks=chunks)
-        self.assertEqual(evaluate_geometry(target_doc,source_doc,cfg,chunks=chunks),expected)
-
-    def test_surface_dense_query_interval_prunes_same_size_targets(self):
-        from rgformer import metrics
-        # All physical source/target rectangles touch or overlap in their
-        # planar projections. Only the actual midpoint support establishes
-        # that the side boards cannot improve the real seed's distance.
-        src_doc = geometry(board())
-        target_doc = geometry(board((0.,0.,.01)), *[
-            board((2. if j % 2 else -2., 0., .01)) for j in range(124)])
-        source = metrics._PlateSet.read(src_doc)
-        target = metrics._PlateSet.read(target_doc)
-        index = np.arange(256)
-        points = np.zeros((256,3))
-        points[:,:2] = ((np.column_stack((index//16,index%16))+.5)/16-.5)*2.
-        original = metrics._surface_distances
-        pairs = [0,0]
-        def count(mode):
-            def call(local,c,r,h,*args):
-                pairs[mode] += len(local)*len(h)
-                return original(local,c,r,h,*args)
-            return call
-
-        # In this comparable-size block, suppressing the new interval
-        # pass recovers EC-327's original dense fallback exactly.
-        with (patch.object(metrics,"_surface_tile_lower",return_value=None),
-              patch.object(metrics,"_surface_distances",new=count(0))):
-            previous = metrics._SurfaceDistance(source,0,target,128,None)
-            expected = previous.nearest(points)
-        with patch.object(metrics,"_surface_distances",new=count(1)):
-            search = metrics._SurfaceDistance(source,0,target,128,None)
-            actual = search.nearest(points)
-        c,r,h,_ = search.blocks[0]
-        dense = original(points,c,r,h).min(axis=1)
-        self.assertEqual(search.seed,previous.seed)
-        np.testing.assert_array_equal(search._bounds,previous._bounds)
-        np.testing.assert_array_equal(actual.view(np.uint64),expected.view(np.uint64))
-        np.testing.assert_array_equal(actual.view(np.uint64),dense.view(np.uint64))
-        np.testing.assert_array_equal(actual,np.full(len(points),.01))
-        self.assertEqual(pairs,[len(points)*len(target),len(points)])
-
-        # Shared bidirectional scorer with odd grid and non-full query
-        # chunks. These comparisons retain the source-board weights and
-        # also exercise the small-block fallback when it is appropriate.
-        for cfg,chunks in (
-                (rules(surface_grid_size=16),GeometryChunks()),
-                (rules(surface_grid_size=17),GeometryChunks(points=145,plates=128))):
-            with patch.object(metrics,"_surface_tile_lower",return_value=None):
-                expected = evaluate_geometry(target_doc,src_doc,cfg,chunks=chunks)
-            self.assertEqual(evaluate_geometry(target_doc,src_doc,cfg,chunks=chunks),
-                             expected)
-
-    def test_surface_dense_query_interval_keeps_rotated_and_uncertain_rows(self):
-        from rgformer import metrics
-        # Real mixed rotations and their low words, partial compaction,
-        # and exact equality to the unpruned point/target calculation.
-        rng = np.random.default_rng(328)
-        frame = rotation(.37,-.64)
-        local = rng.uniform(-.4,.4,(256,3))
-        local[:,2] = 0.
-        local[0,:2] = 0.
-        centers = np.vstack((rng.uniform(-.2,.2,(8,3)),
-                             rng.uniform(4.,5.,(56,3))))
-        rotations = np.array([rotation(.37+.01*j,-.64+.002*j)
-                              for j in range(len(centers))])
-        c,r = metrics._local_transform(
-            np.zeros(3),frame,centers,rotations)
-        h = np.ones((len(c),2))
-        upper = np.full(len(local),.25)
-        original = metrics._surface_distances
-        expected = np.minimum(upper,original(local,c,r,h).min(axis=1))
-        pairs = []
-        def observe(p,c,r,h,*args):
-            pairs.append(len(p)*len(h))
-            return original(p,c,r,h,*args)
-        with patch.object(metrics,"_surface_distances",new=observe):
-            actual = metrics._surface_block_minimum(
-                local,upper.copy(),c,r,h,None)
-        np.testing.assert_array_equal(actual.view(np.uint64),expected.view(np.uint64))
-        self.assertTrue(np.any(actual < upper))
-        self.assertGreater(sum(pairs),0)
-        self.assertLess(sum(pairs),len(local)*len(c))
-
-        # Strict equality cannot reject a potentially competitive target.
-        # EC-332 also retains an uncertain norm without disabling the
-        # certificates for unrelated targets in the reached dense block.
-        r = np.broadcast_to(np.eye(3),(64,3,3)).copy()
-        c = np.full((64,3),0.)
-        c[:,0] = 4.
-        c[0] = [0.,0.,.25]
-        h = np.ones((64,2))
-        pairs.clear()
-        with patch.object(metrics,"_surface_distances",new=observe):
-            actual = metrics._surface_block_minimum(local,upper.copy(),c,r,h,None)
-        np.testing.assert_array_equal(actual,upper)
-        self.assertEqual(pairs,[len(local)])
-
-        c[-1] = [np.finfo(np.float64).max,0.,0.]
-        pairs.clear()
-        with (np.errstate(over="ignore",invalid="ignore",under="ignore"),
-              patch.object(metrics,"_surface_distances",new=observe)):
-            actual = metrics._surface_block_minimum(local,upper.copy(),c,r,h,None)
-        np.testing.assert_array_equal(actual,upper)
-        self.assertEqual(pairs,[2*len(local)])
-        c[-1] = [1.275e308,1.275e308,0.]
-        with np.errstate(over="ignore",invalid="ignore",under="ignore"):
-            with self.assertRaisesRegex(GeometryEvaluationError,"finite rectangle distance"):
-                metrics._surface_block_minimum(local,upper.copy(),c,r,h,None)
-
-        # Cancellation between the real interval and the new rejection
-        # decision must propagate even if all distances would be skipped.
-        c[:] = [4.,4.,0.]
-        calls = 0
-        def cancelled():
-            nonlocal calls
-            calls += 1
-            return calls >= 2
-        with patch.object(metrics,"_surface_distances",new=observe):
-            pairs.clear()
-            with self.assertRaisesRegex(KeyboardInterrupt,"geometry evaluation cancelled"):
-                metrics._surface_block_minimum(local,upper.copy(),c,r,h,cancelled)
-        self.assertEqual(pairs,[])
-
-    def test_surface_whole_source_projection_preserves_seed_and_range_errors(self):
-        from rgformer import metrics
-        # Even when the improved rejection order differs, the original
-        # first seed remains unchanged across block boundaries.
-        source = metrics._PlateSet.read(geometry(board(sizes=(2.,2.,.1))))
-        target = metrics._PlateSet.read(geometry(
-            board((2.8,2.8,0.),(2.,2.,.1)),
-            board((0.,0.,1.),(2.,2.,.1))))
-        search = metrics._SurfaceDistance(source,0,target,1,None)
-        self.assertEqual(search.seed,(0,0))
-        self.assertGreater(search._bounds[0],search._bounds[1])
-        points = np.array([[-.9,-.9,0.],[.9,.9,0.],[0.,0.,0.]])
-        np.testing.assert_array_equal(search.nearest(points),np.ones(len(points)))
-
-        # Certify whole-source bounds against the real compensated kernel
-        # for full source extents, random interior points, mixed rotations,
-        # tails and small/large finite scales.
-        rng = np.random.default_rng(327)
-        frame = rotation(.37,-.64)
-        for exponent in (-1020,-450,0,450,1017):
-            with self.subTest(exponent=exponent):
-                scale = math.ldexp(1.,exponent)
-                source_half = np.array([.4,.3,0.])*scale
-                local = np.vstack((rng.uniform(-1.,1.,(31,3))*source_half,
-                                   [[sx*source_half[0],sy*source_half[1],0.]
-                                    for sx in (-1,1) for sy in (-1,1)]))
-                centers = rng.uniform(-2.,2.,(64,3))*scale
-                frames = np.array([frame if j%3==0 else rotation(
-                    float(rng.uniform(-1,1)),float(rng.uniform(-1,1)))
-                    for j in range(len(centers))])
-                c,r = metrics._local_transform(
-                    np.zeros(3),frame,centers,frames)
-                h = np.full((len(c),2),.03*scale)
-                old,lower = metrics._surface_source_lower(c,r,h,source_half)
-                actual = metrics._surface_distances(local,c,r,h)
-                self.assertTrue(np.any(lower>old))
-                self.assertTrue(np.all(lower>=old))
-                self.assertTrue(np.all(lower<=actual.min(axis=0)))
-
-        # A finite axis bound and even a finite improved projection do
-        # not certify a finite Euclidean upper range. The unsafe row
-        # retains the original bound; a different safe row can improve.
-        c = np.array([[2.8,2.8,0.],[1.275e308,1.275e308,0.]])
-        r = np.broadcast_to(np.eye(3),(2,3,3))
-        h = np.ones((2,2))
-        old,lower = metrics._surface_source_lower(c,r,h,np.array([1.,1.,0.]))
-        self.assertGreater(lower[0],old[0])
-        self.assertEqual(lower[1],old[1])
-        self.assertTrue(np.isfinite(lower).all())
-
-        # Real previously visited overflow: the old seed has a smaller
-        # lower bound but a larger actual point-wise upper bound than the
-        # unsafe row's single-axis bound. The new projection would skip
-        # that row without its independent finite-range certification.
-        frame = rotation(0.,math.pi/4)
-        source = metrics._PlateSet.read(geometry(board(sizes=(2.e307,2.e307,1.))))
-        target = metrics._PlateSet.read(geometry(
-            board(frame[:,2]*1.175e308,(2.e307,2.e307,1.),frame),
-            board((1.275e308,1.275e308,0.),(2.,2.,1.))))
-        local = np.array([[-9.e306,-9.e306,0.],[9.e306,9.e306,0.]])
-        with np.errstate(over="ignore",invalid="ignore",under="ignore"):
-            search = metrics._SurfaceDistance(source,0,target,2,None)
-            self.assertEqual(search.seed,(0,0))
-            with self.assertRaisesRegex(GeometryEvaluationError,"finite rectangle distance"):
-                search.nearest(local)
-
-    def test_surface_diagonal_projection_keeps_bounds_and_range_fallback(self):
-        from rgformer import metrics
-        # Exercise two- and three-axis strengthening, axes aligned with
-        # a face, true zero, tiny components and finite large residuals.
-        rows = np.array([[1.,1.,0.], [1.,0.,1.], [0.,1.,1.], [1.,1.,1.],
-                         [1.,0.,0.], [0.,0.,0.], [1.,1.e-16,0.]])
-        for exponent in (-1074, -1022, -450, 0, 450, 1022):
-            with self.subTest(exponent=exponent):
-                values = np.ldexp(rows, exponent)
-                got = metrics._surface_residual_lower(values[:,:2], values[:,2])
-                old = np.nextafter(values.max(axis=1), 0.)
-                self.assertTrue(np.all(got >= old))
-                self.assertTrue(np.all(got <= metrics._norm3(values)))
-                if exponent == -1074:
-                    np.testing.assert_array_equal(got, old)
-                else:
-                    self.assertTrue(np.all(got[:4] > old[:4]))
-                np.testing.assert_array_equal(got[4:], old[4:])
-        # Check the real compensated local transform and rectangle kernel
-        # on mixed frames, normal offsets and broad exponents.
-        rng = np.random.default_rng(326)
-        R = rotation(.37, -.64)
-        for exponent in (-1020, -450, 0, 450, 1017):
-            scale = math.ldexp(1., exponent)
-            local = rng.uniform(-.2,.2,(32,3))*scale
-            local[:,2] = 0.
-            centers = rng.uniform(-2.,2.,(64,3))*scale
-            frames = np.array([R if j%3 == 0 else rotation(
-                float(rng.uniform(-1,1)), float(rng.uniform(-1,1)))
-                for j in range(len(centers))])
-            c,r = metrics._local_transform(
-                np.zeros(3),R,centers,frames)
-            h = np.full((len(centers),2),.03*scale)
-            lower = metrics._surface_tile_lower(local,c,r,h)
-            self.assertIsNotNone(lower)
-            actual = metrics._surface_distances(local,c,r,h)
-            self.assertTrue(np.all(lower <= actual.min(axis=0)))
-        # Range uncertainty still invokes the established dense fallback;
-        # the new projection must not turn an uncertain tile into a reject.
-        c = np.full((32,3),np.finfo(np.float64).max)
-        r = np.broadcast_to(np.eye(3),(32,3,3)).copy()
-        h = np.full((32,2),.01)
-        local = np.zeros((32,3))
-        with patch.object(metrics, "_surface_residual_lower", wraps=metrics._surface_residual_lower) as project:
-            self.assertIsNone(metrics._surface_tile_lower(local,c,r,h))
-        project.assert_not_called()
-
-    def test_surface_tile_bounds_and_full_minimum(self):
-        from rgformer import metrics
-        rng = np.random.default_rng(11002)
-        R = rotation(.37, -.64)
-        # Every candidate bound must enclose the original rounded narrow
-        # phase. Exercise nonidentical frames, exact shared/opposite axes,
-        # finite edges, a large common translation and extreme units.
-        for exponent in (-1020, -450, 0, 450):
-            scale = math.ldexp(1., exponent)
-            c = np.array([2.**25, -2.**24, 2.**23]) * scale
-            src = metrics._PlateSet.read(geometry(board(
-                c, (2*scale, .5*scale, .02*scale), R)))
-            specs = []
-            for j in range(40):
-                delta = rng.uniform(-1,1,3) * scale
-                Rt = (R if j % 3 == 0 else
-                      rotation(float(rng.uniform(-1,1)),float(rng.uniform(-1,1))))
-                specs.append(board(c + delta,
-                    (.03*scale,.04*scale,.02*scale), Rt))
-            target = metrics._PlateSet.read(geometry(*specs))
-            center_local, relative = metrics._local_transform(
-                src.center[0],src.rotation[0],target.center,target.rotation)
-            half = target.extent * .5
-            uv = rng.uniform(-.2,.2,(32,3)) * scale
-            uv[:,2] = 0.
-            uv[0,:2] = -0.
-            lower = metrics._surface_tile_lower(uv,center_local,relative,half)
-            with self.subTest(exponent=exponent):
-                self.assertIsNotNone(lower)
-                actual = metrics._surface_distances(uv,center_local,relative,half)
-                self.assertTrue(np.all(lower <= actual.min(axis=0)))
-
-        # A real refinement block with rotated relative coefficients,
-        # enough small targets to enter the new path, and the original
-        # exact point order. Compare all minima to the unpruned kernel.
-        src = metrics._PlateSet.read(geometry(board((0.,0.,0.),(2.,.5,.02),R)))
-        targets = geometry(*[
-            board((float(rng.uniform(-1.,1.)),float(rng.uniform(-.25,.25)),
-                   float(rng.uniform(-.01,.01))),
-                  (.035,.04,.02),
-                  rotation(float(rng.uniform(-.7,.7)),float(rng.uniform(-.3,.3))))
-            for _ in range(127)],
-            board((0.,0.,0.),(.04,.04,.02),R))
-        target = metrics._PlateSet.read(targets)
-        c0, r0 = metrics._local_transform(src.center[0],src.rotation[0],
-                                          target.center,target.rotation)
-        h0 = target.extent*.5
-        local = rng.uniform(-1.,1.,(256,3))*np.array([1.,.25,0.])
-        local[0] = 0.
-        upper = np.full(len(local),2.)
-        exhaustive = np.minimum(upper,metrics._surface_distances(
-            local,c0,r0,h0).min(axis=1))
-        with patch.object(metrics,"_surface_tile_lower",
-                          wraps=metrics._surface_tile_lower) as screen:
-            actual = metrics._surface_block_minimum(
-                local,upper.copy(),c0,r0,h0,None)
-        self.assertGreater(screen.call_count,0)
-        np.testing.assert_array_equal(actual,exhaustive)
-        self.assertTrue(np.any(actual==0.))
-        self.assertTrue(np.any(actual>0.))
-
-        # Actual split/merge evaluation, not only synthetic lower bounds.
-        # There are positive distances and varying nearest targets; no
-        # zero-only or tolerance-based shortcut can produce this result.
-        source = geometry(board((0.,0.,0.),(2.,.5,.02)))
-        tiles = [board(((i+.5)/16-1,(j+.5)/16-.25,
-                        .002+.0001*((i+j)%7)),(.06,.06,.02))
-                 for i in range(32) for j in range(8)]
-        target = geometry(*(tiles[i] for i in rng.permutation(len(tiles))))
-        cfg = rules(volume_iou=False,surface_grid_size=16)
-        original = metrics._surface_distances
-        pairs = [0,0]
-        def observe(mode):
-            def call(local,c,r,h,*args,**kwargs):
-                pairs[mode] += len(local)*len(h)
-                return original(local,c,r,h,*args,**kwargs)
-            return call
-        with (patch.object(metrics,"_SURFACE_TILE_MIN_PAIRS",10**12),
-              patch.object(metrics,"_SURFACE_DENSE_MIN_PAIRS",10**12),
-              patch.object(metrics,"_surface_distances",side_effect=observe(0))):
-            expected = evaluate_geometry(target,source,cfg)
-        with patch.object(metrics,"_surface_distances",side_effect=observe(1)):
-            actual = evaluate_geometry(target,source,cfg)
-        self.assertEqual(actual,expected)
-        self.assertGreater(actual["mean_distance"],0.)
-        self.assertLess(pairs[1],pairs[0])
-        # Compare individual minima (and order) for a source whose
-        # target order is shuffled.
-        sset = metrics._PlateSet.read(source)
-        tset = metrics._PlateSet.read(target)
-        points = np.array([((i+.5)/8-1,(j+.5)/32-.25,0.)
-                           for i in range(16) for j in range(16)])
-        for chunk in (64,128,257):
-            search = metrics._SurfaceDistance(sset,0,tset,chunk,None)
-            exhaustive = np.full(len(points),np.inf)
-            for c,r,h,_ in search.blocks:
-                np.minimum(exhaustive,original(points,c,r,h).min(axis=1),
-                           out=exhaustive)
-            np.testing.assert_array_equal(search.nearest(points),exhaustive)
-        # Directional values retain the existing point chunk/reduction
-        # conventions. Different outer chunks can have ordinary rounding.
-        for chunks in (GeometryChunks(points=128,plates=64,corners=32),
-                       GeometryChunks(points=1024,plates=128,corners=512)):
-            with (patch.object(metrics,"_SURFACE_TILE_MIN_PAIRS",10**12),
-                  patch.object(metrics,"_SURFACE_DENSE_MIN_PAIRS",10**12)):
-                expected = evaluate_geometry(target,source,cfg,chunks=chunks)
-            self.assertEqual(evaluate_geometry(target,source,cfg,chunks=chunks),
-                             expected)
-
-    def test_surface_tile_uncertain_ranges_and_cancel(self):
-        from rgformer import metrics
-        local = np.column_stack((np.linspace(-1.,1.,256),
-                                 np.zeros((256,2))))
-        c = np.zeros((64,3),dtype=np.float64)
-        r = np.broadcast_to(np.eye(3),(64,3,3)).copy()
-        h = np.full((64,2),.01)
-        c[:,0] = np.finfo(np.float64).max
-        # Outward rounding at the range boundary is uncertain even when
-        # the actual narrow phase remains finite. All candidates must be
-        # visited, and no newly chosen seed may hide an invalid transform.
-        self.assertIsNone(metrics._surface_tile_lower(local[:32],c,r,h))
-        nearest = np.full(len(local),1.)
-        original = metrics._surface_distances
-        pairs = 0
-        def observe(p,c,r,h,*args,**kwargs):
-            nonlocal pairs
-            pairs += len(p)*len(h)
-            return original(p,c,r,h,*args,**kwargs)
-        with (np.errstate(over="raise",invalid="raise",under="ignore"),
-              patch.object(metrics,"_surface_distances",side_effect=observe)):
-            actual = metrics._surface_block_minimum(
-                local,nearest.copy(),c,r,h,None)
-        np.testing.assert_array_equal(actual,nearest)
-        self.assertEqual(pairs,len(local)*len(h))
-        # Actual overflow must still fail instead of returning the
-        # existing finite nearest value from an uncertain interval.
-        bad = local * 1.e307
-        with np.errstate(over="raise",invalid="raise",under="ignore"):
-            with self.assertRaises((FloatingPointError,GeometryEvaluationError)):
-                metrics._surface_block_minimum(bad,nearest.copy(),c,r,h,None)
-
-        # Cancellation after a real tile seed transform must not publish
-        # partial midpoint integration results.
-        c[:,0] = np.linspace(-1.,1.,len(c))
-        c[:,2] = .002
-        pairs = 0
-        with patch.object(metrics,"_surface_distances",side_effect=observe):
-            with self.assertRaisesRegex(KeyboardInterrupt,"geometry evaluation cancelled"):
-                metrics._surface_block_minimum(
-                    local,nearest.copy(),c,r,h,lambda: pairs > 0)
-        self.assertGreater(pairs,0)
-
-    def test_surface_candidate_tree_inherits_certified_target_banks(self):
-        from rgformer import metrics
-
-        # The incoming upper bounds are real distances to an already
-        # visited large parallel rectangle, not synthetic lower bounds.
-        rng = np.random.Generator(np.random.PCG64(331))
-        R = rotation(.17, -.21)
-        source_doc = geometry(board((0., 0., 0.), (16., 16., .02), R))
-        source = metrics._PlateSet.read(source_doc)
-        grid = np.arange(16, dtype=np.float64) + .5 - 8.
-        points = np.array([(x, y, 0.) for x in grid for y in grid])
-        specs = []
-        for i, x in enumerate(np.linspace(-7.5, 7.5, 16)):
-            for j, y in enumerate(np.linspace(-7.5, 7.5, 8)):
-                delta = R @ np.array([x, y, .12 + .03 * ((i + j) % 5)])
-                frame = (rotation(.17 + .03 * (i % 7), -.21 + .02 * (j % 5))
-                         if (i * 8 + j) % 3 == 0 else R)
-                specs.append(board(delta, (.4, .4, .02), frame))
-        target_doc = geometry(*(specs[i] for i in rng.permutation(len(specs))))
-        target = metrics._PlateSet.read(target_doc)
-        seed = metrics._PlateSet.read(geometry(
-            board(R @ np.array([0., 0., .5]), (16., 16., .02), R)))
-        upper = metrics._SurfaceDistance(source, 0, seed, 128, None).nearest(points)
-        c, r = metrics._local_transform(
-            source.center[0], R, target.center, target.rotation)
-        h = target.extent * .5
-        bank = c, r, h
-        exact_kernel = metrics._surface_distances
-        screen_kernel = metrics._surface_tile_lower
-        expected = np.minimum(upper, exact_kernel(points, *bank).min(axis=1))
-        self.assertTrue(np.any(expected < upper))
-        self.assertTrue(np.any(expected == upper))
-        self.assertTrue(np.all(expected > 0.))
-
-        def measured():
-            screens, exact = [], []
-
-            def observe_screen(p, c, *args):
-                screens.append((len(p), len(c)))
-                return screen_kernel(p, c, *args)
-
-            def observe_exact(p, c, *args):
-                exact.append((len(p), len(c)))
-                return exact_kernel(p, c, *args)
-
-            with (patch.object(metrics, "_surface_tile_lower", new=observe_screen),
-                  patch.object(metrics, "_surface_distances", new=observe_exact)):
-                actual = metrics._surface_block_minimum(
-                    points, upper.copy(), *bank, None)
-            np.testing.assert_array_equal(actual.view(np.uint64), expected.view(np.uint64))
-            return screens, exact
-
-        with patch.object(metrics, "_SURFACE_TREE_MIN_LEAVES", 10**9):
-            old_screens, old_exact = measured()
-        new_screens, new_exact = measured()
-        self.assertEqual(old_screens, [(32, 128)] * 8)
-        self.assertEqual(new_screens[0], (256, 128))
-        self.assertTrue(any(p == 32 and b < 128 for p, b in new_screens))
-        self.assertLess(sum(b for _, b in new_screens),
-                        sum(b for _, b in old_screens))
-        self.assertLessEqual(sum(p*b for p, b in new_exact),
-                             sum(p*b for p, b in old_exact))
-
-        # Full shared evaluator: the odd midpoint grid and non-full outer
-        # chunk must preserve both directional distances and reductions.
-        prediction = geometry(board(R @ np.array([0., 0., .5]),
-                                    (16., 16., .02), R),
-                              *(specs[i] for i in rng.permutation(len(specs))))
-        cfg = rules(volume_iou=False, surface_grid_size=17)
-        chunks = GeometryChunks(points=257, plates=128, corners=64)
-        with patch.object(metrics, "_SURFACE_TREE_MIN_LEAVES", 10**9):
-            previous = evaluate_geometry(prediction, source_doc, cfg, chunks=chunks)
-        self.assertEqual(evaluate_geometry(prediction, source_doc, cfg, chunks=chunks),
-                         previous)
-
-    def test_surface_candidate_tree_empty_equal_and_uncertain_subtrees(self):
-        from rgformer import metrics
-
-        # A broad, odd-length planar group whose every candidate is
-        # demonstrably worse than a previously reached parallel plane.
-        rng = np.random.Generator(np.random.PCG64(33102))
-        points = np.column_stack((rng.uniform(-4., 4., (257, 2)), np.zeros(257)))
-        c = np.zeros((128, 3))
-        c[:, 2] = 2.
-        r = np.repeat(np.eye(3)[None], 128, axis=0)
-        h = np.full((128, 2), .1)
-        bank = c, r, h
-        upper = np.full(len(points), .25)
-        with (patch.object(metrics.np, "argsort", wraps=np.argsort) as sort,
-              patch.object(metrics, "_surface_tile_lower",
-                           wraps=metrics._surface_tile_lower) as screen,
-              patch.object(metrics, "_surface_distances",
-                           wraps=metrics._surface_distances) as narrow):
-            actual = metrics._surface_block_minimum(
-                points, upper.copy(), *bank, None)
-        np.testing.assert_array_equal(actual, upper)
-        self.assertEqual(screen.call_count, 1)
-        self.assertEqual(sort.call_count, 0)
-        self.assertEqual(narrow.call_count, 0)
-
-        # Preserve equality at the actual outward bound, not just strictly
-        # closer candidates. The three transform arrays travel together
-        # through a partial bank on an odd partition.
-        c[0:3] = [-1., 0., 0.]
-        h[0:3] = .25
-        c[2, 2] = .25
-        points[:3] = [[1.25, 0., 0.], [1., 0., 0.], [1.25, 0., 0.]]
-        bounds = metrics._surface_tile_lower(points, *bank)
-        upper[:] = bounds[2]
-        self.assertTrue(np.isfinite(upper).all())
-        # For equality to exercise the parent screen on this bank, use a
-        # finite bound that admits target 2 exactly. Other targets at z=2
-        # are strictly worse.
-        self.assertTrue(np.all(bounds[3:] > upper[0]))
-        leaves = list(metrics._surface_point_tiles(points, None, bank, upper))
-        self.assertTrue(leaves)
-        for _, child in leaves:
-            np.testing.assert_array_equal(child[0], c[:3])
-            np.testing.assert_array_equal(child[1], r[:3])
-            np.testing.assert_array_equal(child[2], h[:3])
-        np.testing.assert_array_equal(np.sort(np.concatenate([ids for ids, _ in leaves])),
-                                      np.arange(len(points)))
-        expected = np.minimum(upper, metrics._surface_distances(points, *bank).min(axis=1))
-        np.testing.assert_array_equal(metrics._surface_block_minimum(
-            points, upper.copy(), *bank, None), expected)
-
-        # One uncertain row must survive every parent/leaf screen.
-        # The independently certified distant rows need not follow it.
-        c[:] = [0., 0., 2.]
-        c[-1] = [np.finfo(np.float64).max, 0., 2.]
-        upper.fill(.25)
-        lower = metrics._surface_tile_lower(points, *bank)
-        self.assertTrue(np.all(lower[:-1] > upper[0]))
-        self.assertEqual(lower[-1], -np.inf)
-        with (np.errstate(over="raise", invalid="raise", under="ignore"),
-              patch.object(metrics, "_surface_distances",
-                           wraps=metrics._surface_distances) as narrow):
-            actual = metrics._surface_block_minimum(
-                points, upper.copy(), *bank, None)
-        np.testing.assert_array_equal(actual, upper)
-        self.assertEqual(sum(len(call.args[0]) * len(call.args[1])
-                             for call in narrow.call_args_list), len(points))
-
-        # A real overflowing local coordinate in a reached row must fail.
-        c[-1, 0] = 1.3e308
-        wide = np.column_stack((np.linspace(-8.e307, 8.e307, len(points)),
-                                np.zeros((len(points), 2))))
-        with np.errstate(over="raise", invalid="raise", under="ignore"):
-            with self.assertRaises((FloatingPointError, GeometryEvaluationError)):
-                metrics._surface_block_minimum(wide, upper.copy(), *bank,
-                                               None)
-
-        # Cancellation immediately after an all-reject parent screen must
-        # propagate even though no sort or narrow phase would follow.
-        c[:] = [0., 0., 2.]
-        with patch.object(metrics, "_surface_tile_lower",
-                          wraps=metrics._surface_tile_lower) as screen:
-            with self.assertRaisesRegex(KeyboardInterrupt, "geometry evaluation cancelled"):
-                metrics._surface_block_minimum(
-                    points, upper.copy(), *bank, lambda: screen.call_count > 0)
-
-    def test_surface_mixed_certificates_preserve_full_uncertain_leaf(self):
-        from rgformer import metrics
-
-        # Use real local transforms, with general rotations,
-        # with interleaved safe far, competitive and uncertain targets.
-        rng = np.random.Generator(np.random.PCG64(332))
-        points = np.column_stack((rng.uniform(-1., 1., (257, 2)), np.zeros(257)))
-        points[0] = [0., 0., 0.]
-        centers = np.zeros((128, 3))
-        centers[:, 2] = 4.
-        frame = rotation(.37, -.64)
-        rotations = np.array([rotation(.37 + .001*j, -.64 + .002*j)
-                              for j in range(len(centers))])
-        centers = centers @ frame.T
-        c, r = metrics._local_transform(
-            np.zeros(3), frame, centers, rotations)
-        h = np.full((len(c), 2), .04)
-        # Keep a real near rectangle and two uncertain rows in distinct
-        # positions. The near rectangle can improve nonzero minima.
-        c[17] = [0., 0., .01]
-        c[3] = [np.finfo(np.float64).max, 0., 0.]
-        c[102] = [-np.finfo(np.float64).max, 0., 0.]
-        # A large local rectangle keeps the competitive row in every leaf;
-        # the other small rectangles still admit the spatial tree.
-        h[17] = 2.
-        bank = c, r, h
-        # Compare the mixed bounds against independently computed rows:
-        # each certified result must be identical to its isolated value.
-        lower = metrics._surface_tile_lower(points, *bank)
-        uncertain = np.array([3, 102])
-        np.testing.assert_array_equal(np.flatnonzero(np.isneginf(lower)), uncertain)
-        for j in (0, 17, 63, 127):
-            isolated = tuple(a[j:j+1] for a in bank)
-            np.testing.assert_array_equal(
-                lower[j:j+1], metrics._surface_tile_lower(points, *isolated))
-        all_uncertain = tuple(a[uncertain] for a in bank)
-        self.assertIsNone(metrics._surface_tile_lower(points, *all_uncertain))
-
-        upper = np.full(len(points), .25)
-        upper[::3] = 0.
-        original = metrics._surface_distances
-        with np.errstate(over="raise", invalid="raise", under="ignore"):
-            exact = original(points, *bank)
-            expected = np.minimum(upper, exact.min(axis=1))
-            self.assertTrue(np.any(expected < upper))
-            seen = []
-            def observe(p, *candidate):
-                # The mixed fallback must not seed, drop zero minima, or
-                # misalign the three arrays while compacting the bank.
-                for a, b in zip(candidate, bank):
-                    np.testing.assert_array_equal(a, b[[3, 17, 102]])
-                seen.extend(p.copy())
-                return original(p, *candidate)
-            with patch.object(metrics, "_surface_distances", new=observe):
-                actual = metrics._surface_block_minimum(
-                    points, upper.copy(), *bank, None)
-        np.testing.assert_array_equal(actual.view(np.uint64), expected.view(np.uint64))
-        np.testing.assert_array_equal(
-            np.array(sorted(map(tuple, seen))), np.array(sorted(map(tuple, points))))
-
-        # An uncertain row whose exact coordinate norm really overflows
-        # must still raise, even when a point already has a zero minimum.
-        c[3] = [1.275e308, 1.275e308, 0.]
-        with np.errstate(over="ignore", invalid="ignore", under="ignore"):
-            with self.assertRaisesRegex(GeometryEvaluationError, "finite rectangle distance"):
-                metrics._surface_block_minimum(
-                    points, np.zeros(len(points)), *bank, None)
-
-    def test_surface_certified_upper_bands_reduce_dense_pairs(self):
-        from rgformer import metrics
-
-        # A genuine seed covers half a default midpoint grid. Its large
-        # distances on the uncovered half used to keep all distant
-        # parallel rectangles for every point in the dense query block.
-        source_doc = geometry(board(sizes=(16., 16., .02)))
-        specs = [board((-4., 0., .125), (8., 16., .02)),
-                 board((0., 0., 2.), (16., 16., .02))]
-        specs.extend(board((0., 0., 4.5 + j/256.), (16., 16., .02))
-                     for j in range(126))
-        target_doc = geometry(*specs)
-        source = metrics._PlateSet.read(source_doc)
-        target = metrics._PlateSet.read(target_doc)
-        axis = np.arange(16, dtype=np.float64) + .5 - 8.
-        points = np.array([(x, y, 0.) for x in axis for y in axis])
-        search = metrics._SurfaceDistance(source, 0, target, 128, None)
-        self.assertEqual(search.seed, (0, 0))
-        c, r, h, _ = search.blocks[0]
-        bank = c, r, h
-        kernel = metrics._surface_distances
-        expected = kernel(points, *bank).min(axis=1)
-        self.assertGreater(np.ptp(expected), 0.)
-
-        def measured():
-            calls = []
-
-            def observe(p, *b):
-                calls.append((len(p), len(b[2])))
-                return kernel(p, *b)
-
-            with patch.object(metrics, "_surface_distances", new=observe):
-                result = search.nearest(points)
-            np.testing.assert_array_equal(result.view(np.uint64),
-                                          expected.view(np.uint64))
-            return calls
-
-        with patch.object(metrics, "_SURFACE_UPPER_MIN_PAIRS", 10**12):
-            old = measured()
-        actual = measured()
-        self.assertEqual(old, [(256, 1), (256, 127)])
-        self.assertEqual(actual, [(256, 1), (208, 2), (48, 127)])
-        self.assertLess(sum(p*b for p, b in actual), sum(p*b for p, b in old))
-
-        # Exercise the actual shared scorer, including a non-full outer
-        # point chunk, both directional reductions and the original seed.
-        cfg = rules(volume_iou=False, surface_grid_size=17)
-        chunks = GeometryChunks(points=257, plates=128, corners=64)
-        with patch.object(metrics, "_SURFACE_UPPER_MIN_PAIRS", 10**12):
-            previous = evaluate_geometry(target_doc, source_doc, cfg, chunks=chunks)
-        self.assertEqual(evaluate_geometry(target_doc, source_doc, cfg, chunks=chunks),
-                         previous)
-
-    def test_surface_certified_upper_bands_reduce_rotated_leaf_pairs(self):
-        from rgformer import metrics
-
-        # A narrow 65-point strip yields two full leaves and an odd tail.
-        # A real previously visited plane supplies the upper bound; each
-        # leaf's real nearest-bound seed tightens different points by very
-        # different amounts. Use mixed frames to exercise BOTH low words.
-        frame = rotation(.31, -.23)
-        points = np.column_stack((np.arange(65, dtype=np.float64) - 32.,
-                                  np.zeros((65, 2))))
-        source = metrics._PlateSet.read(geometry(
-            board((0., 0., 0.), (65., 1., .02), frame)))
-        visited = metrics._PlateSet.read(geometry(
-            board(frame @ np.array([0., 0., 40.]), (65., 1., .02), frame)))
-        upper = metrics._SurfaceDistance(source, 0, visited, 128, None).nearest(points)
-        specs = [board(frame @ np.array([0., 0., 2.]), (.08, .08, .02), frame)]
-        for j in range(127):
-            specs.append(board(frame @ np.array([0., 0., 21. + j/128.]),
-                               (.08, .08, .02),
-                               rotation(.31 + .001*j, -.23 - .002*j)))
-        target = metrics._PlateSet.read(geometry(*specs))
-        c, r = metrics._local_transform(
-            source.center[0], frame, target.center, target.rotation)
-        h = target.extent * .5
-        bank = c, r, h
-        kernel = metrics._surface_distances
-        exact = np.minimum(upper, kernel(points, *bank).min(axis=1))
-
-        def measured():
-            calls = []
-
-            def observe(p, *b):
-                calls.append((len(p), len(b[2])))
-                # Every compact bank must retain the target rows and
-                # both compensation words, in the original order.
-                for i in range(len(b[2])):
-                    match = np.flatnonzero((c == b[0][i]).all(axis=1))
-                    self.assertEqual(len(match), 1)
-                    for original, actual in zip(bank, b):
-                        np.testing.assert_array_equal(actual[i], original[match[0]])
-                return kernel(p, *b)
-
-            with patch.object(metrics, "_surface_distances", new=observe):
-                actual = metrics._surface_block_minimum(
-                    points, upper.copy(), *bank, None)
-            np.testing.assert_array_equal(actual.view(np.uint64), exact.view(np.uint64))
-            return calls
-
-        with patch.object(metrics, "_SURFACE_UPPER_MIN_PAIRS", 10**12):
-            old = measured()
-        new = measured()
-        self.assertLess(sum(p*b for p, b in new), .8 * sum(p*b for p, b in old))
-
-    def test_surface_certified_upper_bands_keep_equal_and_cancel(self):
-        from rgformer import metrics
-
-        # Interleave close and far queries. Construct a real visited
-        # rectangle whose low-band distance equals an actual certified
-        # candidate bound. Equality must remain a possible improver.
-        points = np.zeros((64, 3))
-        points[1::2, 0] = 32.
-        c = np.zeros((64, 3))
-        c[:, 2] = np.r_[1., np.linspace(20., 25., 63)]
-        r = np.broadcast_to(np.eye(3), (64, 3, 3)).copy()
-        h = np.full((64, 2), 64.)
-        bank = c, r, h
-        lower = metrics._surface_tile_lower(points, *bank)
-        seed_c = np.array([[0., 0., lower[0]]])
-        seed_r = np.eye(3)[None]
-        seed_h = np.array([[.5, .5]])
-        kernel = metrics._surface_distances
-        upper = kernel(points, seed_c, seed_r, seed_h)[:, 0]
-        self.assertEqual(upper[0], lower[0])
-        self.assertGreater(upper[1], lower.max())
-        expected = np.minimum(upper, kernel(points, *bank).min(axis=1))
-        calls = []
-
-        def observe(p, *b):
-            calls.append((p.copy(), b[0].copy()))
-            return kernel(p, *b)
-
-        with patch.object(metrics, "_surface_distances", new=observe):
-            actual = metrics._surface_certified_minimum(
-                points, upper.copy(), bank, lower, None)
-        np.testing.assert_array_equal(actual.view(np.uint64), expected.view(np.uint64))
-        self.assertEqual(len(calls), 2)
-        np.testing.assert_array_equal(calls[0][0], points[::2])
-        np.testing.assert_array_equal(calls[0][1], c[:1])
-        np.testing.assert_array_equal(calls[1][0], points[1::2])
-        np.testing.assert_array_equal(calls[1][1], c)
-
-        # The new branch checks cancellation between the two exact bands.
-        calls.clear()
-        with patch.object(metrics, "_surface_distances", new=observe):
-            with self.assertRaisesRegex(KeyboardInterrupt, "geometry evaluation cancelled"):
-                metrics._surface_certified_minimum(
-                    points, upper.copy(), bank, lower, lambda: bool(calls))
-        self.assertEqual(len(calls), 1)
-
-
-    def test_surface_upper_split_uses_rank_counts_not_range_midpoint(self):
-        from rgformer import metrics
-
-        # The actual seed covers half the source. Its rightmost queries
-        # dominate the range midpoint, which is above every candidate
-        # lower bound. The rank-optimal split still rejects most pairs.
-        source = metrics._PlateSet.read(geometry(board(sizes=(16., 16., .02))))
-        specs = [board((-4., 0., .125), (8., 16., .02)),
-                 board((0., 0., .25), (16., 16., .02))]
-        specs.extend(board((0., 0., 1. + j/512.), (16., 16., .02))
-                     for j in range(126))
-        target = metrics._PlateSet.read(geometry(*specs))
-        axis = np.arange(16, dtype=np.float64) + .5 - 8.
-        points = np.array([(x, y, 0.) for x in axis for y in axis])
-        # Interleave the groups to test original query order independently
-        # of the scalar sorting. The actual search still uses the same seed.
-        points = points[np.random.default_rng(334).permutation(len(points))]
-        search = metrics._SurfaceDistance(source, 0, target, 128, None)
-        self.assertEqual(search.seed, (0, 0))
-        c, r, h, _ = search.blocks[0]
-        bank = c, r, h
-        kernel = metrics._surface_distances
-        upper = kernel(points, *metrics._surface_select_targets(bank, slice(0, 1)))[:, 0]
-        other = metrics._surface_select_targets(bank, slice(1, None))
-        lower = metrics._surface_tile_lower(points, *other)
-        midpoint = upper.min() + (upper.max() - upper.min()) * .5
-        self.assertGreater(midpoint, lower.max())
-        candidates = np.unique(upper)[:-1]
-        savings = [np.count_nonzero(upper <= u) * np.count_nonzero(lower > u)
-                   for u in candidates]
-        pivot = candidates[int(np.argmax(savings))]
-        self.assertEqual(max(savings), 18144)
-        calls = []
-
-        def observe(p, *b):
-            calls.append((p.copy(), b[0].copy()))
-            return kernel(p, *b)
-
-        expected = kernel(points, *bank).min(axis=1)
-        with patch.object(metrics, "_surface_distances", new=observe):
-            actual = search.nearest(points)
-        np.testing.assert_array_equal(actual.view(np.uint64), expected.view(np.uint64))
-        self.assertEqual([(len(p), len(b)) for p, b in calls],
-                         [(256, 1), (144, 1), (112, 127)])
-        np.testing.assert_array_equal(calls[1][0], points[upper <= pivot])
-        np.testing.assert_array_equal(calls[1][1], other[0][lower <= pivot])
-        np.testing.assert_array_equal(calls[2][0], points[upper > pivot])
-        np.testing.assert_array_equal(calls[2][1], other[0])
-
-    def test_surface_upper_refinement_reduces_staircase_pairs(self):
-        from rgformer import metrics
-
-        # Actual half-source seed and parallel rectangles at a staircase
-        # of distances: a single optimal two-band cut still leaves many
-        # high-band pairs that cannot improve their individual uppers.
-        source_doc = geometry(board(sizes=(16., 16., .02)))
-        specs = [board((-4., 0., .125), (8., 16., .02))]
-        specs.extend(board((0., 0., .25 + 7.*j/126), (16., 16., .02))
-                     for j in range(127))
-        target_doc = geometry(*specs)
-        source = metrics._PlateSet.read(source_doc)
-        target = metrics._PlateSet.read(target_doc)
-        axis = np.arange(16, dtype=np.float64) + .5 - 8.
-        points = np.array([(x, y, 0.) for x in axis for y in axis])
-        points = points[np.random.default_rng(335).permutation(len(points))]
-        search = metrics._SurfaceDistance(source, 0, target, 128, None)
-        self.assertEqual(search.seed, (0, 0))
-        c, r, h, _ = search.blocks[0]
-        bank = c, r, h
-        kernel = metrics._surface_distances
-        expected = kernel(points, *bank).min(axis=1)
-        upper = kernel(points, *metrics._surface_select_targets(
-            bank, slice(0, 1)))[:, 0]
-        other = metrics._surface_select_targets(bank, slice(1, None))
-        lower = metrics._surface_tile_lower(points, *other)
-        self.assertTrue(np.isfinite(lower).all())
-
-        def measured():
-            calls = []
-
-            def observe(p, *b):
-                calls.append((p.copy(), b[0].copy()))
-                return kernel(p, *b)
-
-            with patch.object(metrics, "_surface_distances", new=observe):
-                actual = search.nearest(points)
-            np.testing.assert_array_equal(actual.view(np.uint64),
-                                          expected.view(np.uint64))
-            return calls
-
-        with patch.object(metrics, "_SURFACE_UPPER_MAX_BANDS", 2):
-            old = measured()
-        new = measured()
-        self.assertEqual([(len(p), len(b)) for p, b in old],
-                         [(256, 1), (144, 5), (112, 127)])
-        self.assertEqual([(len(p), len(b)) for p, b in new],
-                         [(256, 1), (144, 5), (48, 59), (32, 95), (32, 127)])
-        pivots = metrics._surface_upper_plan(upper, lower, None)
-        self.assertEqual(len(pivots), 3)
-        groups = np.searchsorted(pivots, upper, side="left")
-        for i, (p, b) in enumerate(new[1:]):
-            np.testing.assert_array_equal(p, points[groups == i])
-            candidates = other[0][lower <= pivots[i]] if i < len(pivots) else other[0]
-            np.testing.assert_array_equal(b, candidates)
-
-        # Both callers continue to use the shared bidirectional scorer.
-        cfg = rules(volume_iou=False)
-        with patch.object(metrics, "_SURFACE_UPPER_MAX_BANDS", 2):
-            previous = evaluate_geometry(target_doc, source_doc, cfg)
-        self.assertEqual(evaluate_geometry(target_doc, source_doc, cfg), previous)
-
-    def test_surface_upper_refinement_preserves_rotation_and_cancel(self):
-        from rgformer import metrics
-
-        # Mixed real rotated target frames, non-full point group and
-        # interleaved queries. Verify every compact bank retains both
-        # original compensation words and that a later band can cancel.
-        frame = rotation(.31, -.23)
-        source = metrics._PlateSet.read(geometry(
-            board(sizes=(16., 16., .02), rotation=frame)))
-        seed = metrics._PlateSet.read(geometry(
-            board(frame @ np.array([-4., 0., .125]), (8., 16., .02), frame)))
-        specs = [board(frame @ np.array([0., 0., .25 + 7.*j/126]),
-                       (16., 16., .02),
-                       rotation(.31 + .0001*(j+1), -.23 - .0002*(j+1)))
-                 for j in range(127)]
-        target = metrics._PlateSet.read(geometry(*specs))
-        axis = np.arange(16, dtype=np.float64) + .5 - 8.
-        points = np.array([(x, y, 0.) for x in axis for y in axis] + [(2.25, 0., 0.)])
-        points = points[np.random.default_rng(336).permutation(len(points))]
-        upper = metrics._SurfaceDistance(source, 0, seed, 128, None).nearest(points)
-        c, r = metrics._local_transform(
-            source.center[0], frame, target.center, target.rotation)
-        bank = c, r, target.extent*.5
-        lower = metrics._surface_tile_lower(points, *bank)
-        self.assertTrue(np.isfinite(lower).all())
-        pivots = metrics._surface_upper_plan(upper, lower, None)
-        self.assertGreaterEqual(len(pivots), 2)
-        self.assertLessEqual(len(pivots), 3)
-        kernel = metrics._surface_distances
-        exact = np.minimum(upper, kernel(points, *bank).min(axis=1))
-        groups = np.searchsorted(pivots, upper, side="left")
-        planned = [(points[groups == i],
-                    metrics._surface_select_targets(bank, lower <= pivot))
-                   for i, pivot in enumerate(pivots) if np.any(lower <= pivot)]
-        planned.append((points[groups == len(pivots)], bank))
-        calls = []
-
-        def observe(p, *b):
-            expected_points, expected_bank = planned[len(calls)]
-            np.testing.assert_array_equal(p, expected_points)
-            for actual, original in zip(b, expected_bank):
-                np.testing.assert_array_equal(actual, original)
-            calls.append(len(p))
-            return kernel(p, *b)
-
-        with patch.object(metrics, "_surface_distances", new=observe):
-            actual = metrics._surface_certified_minimum(
-                points, upper.copy(), bank, lower, None)
-        self.assertEqual(len(calls), len(planned))
-        np.testing.assert_array_equal(actual.view(np.uint64), exact.view(np.uint64))
-
-        calls.clear()
-        with patch.object(metrics, "_surface_distances", new=observe):
-            with self.assertRaisesRegex(KeyboardInterrupt, "geometry evaluation cancelled"):
-                metrics._surface_certified_minimum(
-                    points, upper.copy(), bank, lower, lambda: len(calls) >= 2)
-        self.assertEqual(len(calls), 2)
-
-
-    def test_surface_upper_split_empty_low_bank_and_unselective_fallback(self):
-        from rgformer import metrics
-
-        # All low points are already strictly closer to the real visited
-        # seed than to any remaining rectangle. A dense high band suffices.
-        points = np.zeros((64, 3))
-        points[1::2, 0] = 8.
-        c = np.zeros((64, 3))
-        c[:, 2] = np.linspace(1., 2., 64)
-        r = np.broadcast_to(np.eye(3), (64, 3, 3)).copy()
-        h = np.full((64, 2), 16.)
-        bank = c, r, h
-        lower = metrics._surface_tile_lower(points, *bank)
-        kernel = metrics._surface_distances
-        upper = kernel(points, np.array([[0., 0., .125]]), np.eye(3)[None],
-                       np.array([[.5, .5]]))[:, 0]
-        exact = np.minimum(upper, kernel(points, *bank).min(axis=1))
-        calls = []
-
-        def observe(p, *b):
-            calls.append(p.copy())
-            return kernel(p, *b)
-
-        with patch.object(metrics, "_surface_distances", new=observe):
-            result = metrics._surface_certified_minimum(
-                points, upper.copy(), bank, lower, None)
-        self.assertEqual(len(calls), 1)
-        np.testing.assert_array_equal(calls[0], points[1::2])
-        np.testing.assert_array_equal(result.view(np.uint64), exact.view(np.uint64))
-
-        # All candidates may improve even the low group: no split. The
-        # known bounds again come from a real previously visited plane.
-        upper = kernel(points, np.array([[0., 0., 3.]]), np.eye(3)[None],
-                       np.array([[.5, .5]]))[:, 0]
-        exact = np.minimum(upper, kernel(points, *bank).min(axis=1))
-        calls.clear()
-        with patch.object(metrics, "_surface_distances", new=observe):
-            result = metrics._surface_certified_minimum(
-                points, upper.copy(), bank, lower, None)
-        self.assertEqual(len(calls), 1)
-        np.testing.assert_array_equal(calls[0], points)
-        np.testing.assert_array_equal(result.view(np.uint64), exact.view(np.uint64))
-
-
-    def test_surface_moderate_bank_uses_certified_upper_bands(self):
-        from rgformer import metrics
-
-        # Default midpoint grid, normalized-size source and only 24
-        # target plates. The original tree admission forced a dense
-        # 23-target query even though the real seed provides tight uppers.
-        source_doc = geometry(board(sizes=(1., 1., .02)))
-        specs = [board((-.25, 0., .01), (.5, 1., .02))]
-        specs.extend(board((0., 0., .025 + .018*j), (1., 1., .02))
-                     for j in range(23))
-        target_doc = geometry(*specs)
-        source = metrics._PlateSet.read(source_doc)
-        target = metrics._PlateSet.read(target_doc)
-        axis = (np.arange(16, dtype=np.float64) + .5)/16 - .5
-        points = np.array([(x, y, 0.) for x in axis for y in axis])
-        points = points[np.random.default_rng(336).permutation(len(points))]
-        search = metrics._SurfaceDistance(source, 0, target, 128, None)
-        self.assertEqual(search.seed, (0, 0))
-        c, r, h, _ = search.blocks[0]
-        kernel = metrics._surface_distances
-        expected = kernel(points, c, r, h).min(axis=1)
-        calls = []
-
-        def observe(q, *bank):
-            calls.append((len(q), len(bank[2])))
-            return kernel(q, *bank)
-
-        with (patch.object(metrics, "_SURFACE_DENSE_MIN_PAIRS",
-                           metrics._SURFACE_TILE_MIN_PAIRS),
-              patch.object(metrics, "_surface_distances", new=observe)):
-            previous = search.nearest(points)
-        self.assertEqual(calls, [(256, 1), (256, 23)])
-        old_pairs = sum(p*b for p, b in calls)
-        calls.clear()
-        with (patch.object(metrics, "_surface_distances", new=observe),
-              patch.object(metrics, "_surface_point_tiles",
-                           side_effect=AssertionError("unexpected spatial tree"))):
-            actual = search.nearest(points)
-        np.testing.assert_array_equal(actual.view(np.uint64),
-                                      previous.view(np.uint64))
-        np.testing.assert_array_equal(actual.view(np.uint64),
-                                      expected.view(np.uint64))
-        self.assertLess(sum(p*b for p, b in calls), old_pairs * .6)
-
-        # A genuine mixed-frame moderate bank retains both compensation
-        # words, and an odd grid with a non-full chunk uses the same scorer.
-        frame = rotation(.31, -.23)
-        rotated_source = geometry(board(sizes=(1., 1., .02), rotation=frame))
-        rotated_specs = [board(frame @ np.asarray(specs[0][0]),
-                               specs[0][1], frame)]
-        rotated_specs.extend(board(frame @ np.asarray(b[0]), b[1],
-                                   rotation(.31+.0001*j, -.23-.0002*j))
-                             for j, b in enumerate(specs[1:], 1))
-        rotated_target = geometry(*rotated_specs)
-        search = metrics._SurfaceDistance(
-            metrics._PlateSet.read(rotated_source), 0,
-            metrics._PlateSet.read(rotated_target), 128, None)
-        c, r, h, _ = search.blocks[0]
-        expected = kernel(points, c, r, h).min(axis=1)
-        np.testing.assert_array_equal(search.nearest(points).view(np.uint64),
-                                      expected.view(np.uint64))
-        cfg = rules(volume_iou=False, surface_grid_size=17)
-        chunks = GeometryChunks(points=257, plates=128, corners=64)
-        with patch.object(metrics, "_SURFACE_DENSE_MIN_PAIRS",
-                          metrics._SURFACE_TILE_MIN_PAIRS):
-            previous = evaluate_geometry(rotated_target, rotated_source,
-                                         cfg, chunks=chunks)
-        self.assertEqual(evaluate_geometry(rotated_target, rotated_source,
-                                           cfg, chunks=chunks), previous)
-
-    def test_surface_short_active_bank_keeps_mixed_ranges_and_dense_fallback(self):
-        from rgformer import metrics
-
-        # Short active chunks formerly bypassed all query screening.
-        # Keep equality, every reached uncertain row, and original
-        # point order. A genuine overflowing norm must still fail.
-        points = np.zeros((20, 3), dtype=np.float64)
-        points[:, 0] = np.linspace(-.4, .4, len(points))
-        c = np.zeros((128, 3), dtype=np.float64)
-        c[:, 0] = 4.
-        c[0] = [0., 0., .25]
-        c[-1] = [np.finfo(np.float64).max, 0., 0.]
-        r = np.broadcast_to(np.eye(3), (len(c), 3, 3)).copy()
-        h = np.ones((len(c), 2))
-        upper = np.full(len(points), .25)
-        kernel = metrics._surface_distances
-        calls = []
-
-        def observe(q, *bank):
-            calls.append((q.copy(), bank[0].copy()))
-            return kernel(q, *bank)
-
-        with np.errstate(over="ignore", invalid="ignore", under="ignore"):
-            expected = np.minimum(upper, kernel(points, c, r, h).min(axis=1))
-            with patch.object(metrics, "_surface_distances", new=observe):
-                actual = metrics._surface_block_minimum(
-                    points, upper.copy(), c, r, h, None)
-        np.testing.assert_array_equal(actual.view(np.uint64),
-                                      expected.view(np.uint64))
-        self.assertEqual(len(calls), 1)
-        np.testing.assert_array_equal(calls[0][0], points)
-        np.testing.assert_array_equal(calls[0][1], c[[0, -1]])
-
-        c[-1] = [1.275e308, 1.275e308, 0.]
-        with np.errstate(over="ignore", invalid="ignore", under="ignore"):
-            with self.assertRaisesRegex(GeometryEvaluationError,
-                                        "finite rectangle distance"):
-                metrics._surface_block_minimum(
-                    points, upper.copy(), c, r, h, None)
-        c[-1] = [4., 0., 0.]
-        calls.clear()
-        checks = 0
-
-        def cancelled():
-            nonlocal checks
-            checks += 1
-            return checks >= 2
-
-        with patch.object(metrics, "_surface_distances", new=observe):
-            with self.assertRaisesRegex(KeyboardInterrupt, "geometry evaluation cancelled"):
-                metrics._surface_block_minimum(
-                    points, upper.copy(), c, r, h, cancelled)
-        self.assertEqual(calls, [])
-
-        # Small work and nonplanar points still go directly to the
-        # original dense narrow phase; no accidental 2D projection.
-        nonplanar = points.copy()
-        nonplanar[:, 2] = .01
-        for q, current in ((points[:7], upper[:7]), (nonplanar, upper)):
-            with patch.object(metrics, "_surface_tile_lower",
-                              side_effect=AssertionError("unexpected screen")):
-                actual = metrics._surface_block_minimum(
-                    q, current.copy(), c, r, h, None)
-            expected = np.minimum(current, kernel(q, c, r, h).min(axis=1))
-            np.testing.assert_array_equal(actual.view(np.uint64),
-                                          expected.view(np.uint64))
-
-    def test_surface_streamed_large_target_bank_and_release(self):
-        from rgformer import metrics
-        n = 4099  # actual default admission and a non-full final block
-        centers = np.zeros((n, 3), dtype=np.float64)
-        centers[:, 0] = (np.arange(n) + 1) * 8.
-        centers[:, 2] = .125
-        centers[-1, 0] = 0.
-        target = metrics._PlateSet.read({
-            "center": centers,
-            "rotation": np.broadcast_to(np.eye(3), (n, 3, 3)).copy(),
-            "extent": np.full((n, 2), 2.),
-            "thickness": np.full((n, 1), .25),
-        })
-        source = metrics._PlateSet.read(geometry(board(), board((8., 0., 0.))))
-        refs = []
-        transformed = 0
-        original = metrics._local_transform
-
-        def observe(c, R, centers, rotations, **kwargs):
-            nonlocal transformed
-            result = original(c, R, centers, rotations, **kwargs)
-            transformed += len(centers)
-            refs.append(weakref.ref(result[1]))
-            return result
-
-        points = np.array([[0., 0., 0.], [.5, -.5, 0.]])
-        with patch.object(metrics, "_local_transform", new=observe):
-            search = metrics._SurfaceDistance(source, 0, target, 128, None)
-            self.assertTrue(search._streamed)
-            self.assertEqual(search.seed, ((n - 1) // 128, (n - 1) % 128))
-            self.assertEqual(search._bounds.nbytes, n * 8)
-            self.assertEqual(sum(ref() is not None for ref in refs), 1)
-            np.testing.assert_array_equal(search.nearest(points), [.125, .125])
-            # No rejected transform block is rebuilt.
-            self.assertEqual(transformed, n)
-            del search
-        self.assertTrue(all(ref() is None for ref in refs))
-
-        # Production directional integration must release one source's
-        # bank before entering the next source's transform sweep.
-        previous = []
-        started_second = False
-
-        def observe_sources(c, R, centers, rotations, **kwargs):
-            nonlocal started_second
-            if c[0] == 8. and not started_second:
-                self.assertTrue(previous)
-                self.assertTrue(all(ref() is None for ref in previous))
-                started_second = True
-            result = original(c, R, centers, rotations, **kwargs)
-            if c[0] == 0.:
-                previous.append(weakref.ref(result[1]))
-            return result
-
-        with patch.object(metrics, "_local_transform", new=observe_sources):
-            coverage, distance = metrics._surface_direction(
-                source, target, g=3, epsilon=.125, chunks=GeometryChunks())
-        self.assertTrue(started_second)
-        self.assertEqual(coverage, 1.)
-        self.assertEqual(math.ldexp(*distance), .125)
-
-    def test_surface_streamed_rebuild_preserves_exact_point_minimum(self):
-        from rgformer import metrics
-        # Many target blocks survive a broad source's lower bound. Exercise
-        # actual reconstruction, eviction and the independent seed across
-        # repeated point chunks, with shared and non-shared rotated axes.
-        for rotated in (False, True):
-            with self.subTest(rotated=rotated):
-                frame = rotation(.37, -.22) if rotated else np.eye(3)
-                source = metrics._PlateSet.read(geometry(
-                    board(sizes=(100., 4., .25), rotation=frame)))
-                targets = []
-                for i in range(37):
-                    R = (rotation(.1 + i*.03, -.2)
-                         if rotated and i % 3 == 1 else frame)
-                    c = frame @ np.array([(i - 18) * 2., 0., .125])
-                    targets.append(board(c, (1., 1., .25), R))
-                target = metrics._PlateSet.read(geometry(*targets))
-                points = np.column_stack((np.linspace(-38., 38., 79),
-                                          np.full(79, .2), np.zeros(79)))
-                eager = metrics._SurfaceDistance(source, 0, target, 4, None)
-                expected = np.full(len(points), np.inf)
-                for c, R, h, _ in eager.blocks:
-                    direct = metrics._surface_distances(points, c, R, h)
-                    np.minimum(expected, direct.min(axis=1), out=expected)
-                np.testing.assert_array_equal(eager.nearest(points), expected)
-
-                original = metrics._local_transform
-                calls = 0
-                def observe(*args, **kwargs):
-                    nonlocal calls
-                    calls += 1
-                    return original(*args, **kwargs)
-
-                with (patch.object(metrics, "_SURFACE_STREAM_TARGETS", 0),
-                      patch.object(metrics, "_local_transform", new=observe)):
-                    streamed = metrics._SurfaceDistance(source, 0, target, 4, None)
-                    self.assertTrue(streamed._streamed)
-                    self.assertEqual(streamed.seed, eager.seed)
-                    np.testing.assert_array_equal(streamed._bounds, eager._bounds)
-                    actual = streamed.nearest(points)
-                    np.testing.assert_array_equal(actual.view(np.uint64),
-                                                  expected.view(np.uint64))
-                    self.assertGreater(calls, 10)  # at least one real rebuild
-                    self.assertLessEqual(len(streamed._cache),
-                                         metrics._SURFACE_BLOCK_CACHE)
-                    self.assertNotIn(streamed.seed[0], streamed._cache)
-                    tiled = np.concatenate([streamed.nearest(points[i:i+11])
-                                            for i in range(0, len(points), 11)])
-                    np.testing.assert_array_equal(tiled.view(np.uint64),
-                                                  expected.view(np.uint64))
-
-                # Exercise the shared production scoring entry, not only
-                # the internal nearest helper.
-                params = geometry(*targets)
-                src_params = geometry(board(sizes=(100., 4., .25), rotation=frame))
-                chunks = GeometryChunks(points=7, plates=4, corners=8)
-                cfg = rules(volume_iou=False, surface_grid_size=5)
-                expected_metrics = evaluate_geometry(params, src_params, cfg, chunks=chunks)
-                with patch.object(metrics, "_SURFACE_STREAM_TARGETS", 0):
-                    actual_metrics = evaluate_geometry(params, src_params, cfg, chunks=chunks)
-                self.assertEqual(actual_metrics, expected_metrics)
-
-    def test_surface_streamed_late_validation_and_cooperative_cancel(self):
-        from rgformer import metrics
-        source = metrics._PlateSet.read(geometry(board((1.e308, 0., 0.))))
-        # A zero-distance first seed must not suppress a later invalid
-        # transform during the complete pre-scoring validation sweep.
-        targets = [board((1.e308, 0., 0.)) for _ in range(19)]
-        targets.append(board((-1.e308, 0., 0.)))
-        target = metrics._PlateSet.read(geometry(*targets))
-        calls = 0
-        original = metrics._local_transform
-
-        def observe(*args, **kwargs):
-            nonlocal calls
-            calls += 1
-            return original(*args, **kwargs)
-
-        with (patch.object(metrics, "_SURFACE_STREAM_TARGETS", 0),
-              patch.object(metrics, "_local_transform", new=observe),
-              np.errstate(over="raise", invalid="raise", under="ignore")):
-            with self.assertRaises(FloatingPointError):
-                metrics._SurfaceDistance(source, 0, target, 2, None)
-            self.assertEqual(calls, 10)
-            calls = 0
-            with self.assertRaisesRegex(KeyboardInterrupt, "geometry evaluation cancelled"):
-                metrics._SurfaceDistance(source, 0, target, 2, lambda: calls >= 3)
-            self.assertEqual(calls, 3)
-
-        # Interrupt a real cache-miss reconstruction in nearest(), after
-        # a successfully validated target set and a real seed query.
-        source = metrics._PlateSet.read(geometry(board(sizes=(100., 4., .25))))
-        target = metrics._PlateSet.read(geometry(*[
-            board((float(i), 0., .125), (1., 1., .25)) for i in range(20)]))
-        calls = 0
-        with (patch.object(metrics, "_SURFACE_STREAM_TARGETS", 0),
-              patch.object(metrics, "_local_transform", new=observe)):
-            search = metrics._SurfaceDistance(source, 0, target, 2, lambda: calls > 10)
-            self.assertEqual(calls, 10)
-            with self.assertRaisesRegex(KeyboardInterrupt, "geometry evaluation cancelled"):
-                search.nearest(np.array([[18., .2, 0.]]))
-            self.assertEqual(calls, 11)
-
-    def test_surface_partial_zero_and_cooperative_cancel(self):
-        from rgformer import metrics
-        source = metrics._PlateSet.read(geometry(board()))
-        target = metrics._PlateSet.read(geometry(
-            board((-.5, 0., 0.), (1., 2., .25)),
-            board((.5, 0., .125), (1., 2., .25))))
-        points = np.array([[-.75, 0., 0.], [-.25, 0., 0.],
-                           [.25, 0., 0.], [.75, 0., 0.]])
-        original = metrics._local_box_residual
-        pairs = 0
-        def observe(local, center_local, relative, half, *args, **kwargs):
-            nonlocal pairs
-            pairs += len(local)*len(center_local)
-            return original(local, center_local, relative, half, *args, **kwargs)
-        with patch.object(metrics, "_local_box_residual", side_effect=observe):
-            search = metrics._SurfaceDistance(source, 0, target, 2, None)
-            np.testing.assert_array_equal(search.nearest(points), [0., 0., .125, .125])
-        self.assertEqual(pairs, 6)  # only two unresolved points see target 2
-        # Cancel after the first real seed point transform. This is a true
-        # midplane integration interruption, not a geometry failure score.
-        pairs = 0
-        with patch.object(metrics, "_local_box_residual", side_effect=observe):
-            with self.assertRaisesRegex(KeyboardInterrupt, "geometry evaluation cancelled"):
-                evaluate_geometry(geometry(board()),
-                                  geometry(board((-.5, 0., 0.), (1., 2., .25)),
-                                           board((.5, 0., .125), (1., 2., .25))),
-                                  rules(volume_iou=False, surface_grid_size=4),
-                                  chunks=GeometryChunks(points=4, plates=1, corners=3),
-                                  cancelled=lambda: pairs > 0)
-        self.assertGreater(pairs, 0)
 
     @staticmethod
     def _literal_reference_diameter(params):

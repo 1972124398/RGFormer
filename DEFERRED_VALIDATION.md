@@ -42,6 +42,12 @@ Native FP32 weighted message products and reductions completed ordinary CPU valu
 
 Native FP32 affine and complementary fusion, feature-dtype grouped residual gates, independent learned group parameters, both feature input gradients, mixed/empty masks, checkpoint and disabled paths passed the focused CPU tests. One real CPU AdamW/Weight EMA update completed with baseline-matching loss and gradient norm. Public gate affine/fusion exceptional cancellation and tail/higher-AD recovery are retired, not pending validation. Geometry EMA's private composite backward remains scheduled for R47–R48. During the existing target Windows/CUDA BF16 and production-capacity runs, confirm ordinary group-gate and FP32 fusion dtype transitions, two-branch gradients and real padding behavior; no new extreme-gradient validation is requested. The full historical suite and a fresh strict-load comparison were not run. CUDA is unavailable; `plyfile` and `tensorboard` are absent, so existing target deployment/logging tasks remain open. Real learning, autonomous EOS and formal capacity remain unverified.
 
+## R59 / EC-409 · 表面最近距离分块
+
+CPU 93 项评价功能方法通过；默认 g=16 的 256×256、1024×1024 合成方向和宽源面/旋转小板/重叠大板实际完成，与 EC-408 逐点或积分结果一致。单源线性变换 bank 只保留每目标 112 字节的三数组；下界准备最多 4096 目标、直接工作区不超过 65536 pairs 且遵循 plate chunk。退役递归候选树、上下界多段 band、eager/streamed LRU 与旧证书内部结构，不列为欠验；普通距离、取消、非有限拒绝、等号阈值继续保留。
+
+目标真实工业评价中，在 R60–R62 完成后与 R57 一并实测实际完整双向表面、参考直径和材料积分耗时/RSS；尤其确认源板很宽、密集重叠或目标数远超合成千板的真实候选与线性 bank 内存代价。合成单次时间不代表工业性能，不单独新增旧证书审计轮。训练/模型路径未改，不重跑历史学习；CUDA 不可用，plyfile/tensorboard 缺失，实际工业数据、正式容量、真实学习、自主 EOS、日志/PLY、目标部署和其他既有待验继续开放。
+
 ## R58 / EC-408 · 局部坐标与有限矩形距离
 
 最终 v4.1.408 全部 113 项几何评价模块及 5 项固定评价消费者 CPU 功能方法通过。普通有限矩形内外/边角/法向、原始 FP64 一般旋转与同源局部几何、材料盒三轴 inclusive、真实固定评价与失败/取消得到实际证据。局部变换 dyadic/低字、sub-ULP 面差恢复和次正规整数三轴单舍入已按计划退役，不作为欠验。保留原分块/缓存、最近距离、首覆盖、积分公式及保守筛选；R59–R62 继续收敛其生产策略。实际工业最大板数下需与 R57 的 reference diameter 一并测量完整 CPU 评价耗时/RSS，确认实际分块与材料选项在常规几何上可用；不要求逐轮额外极端精确字测试。目标 Windows/CUDA BF16、正式容量、真实工业学习、日志/部署既有事项继续开放；本轮未重复旧 CPU 学习或训练诊断，CUDA 不可用且 `plyfile` / `tensorboard` 缺失。整仓历史套件未执行。

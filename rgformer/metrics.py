@@ -468,593 +468,213 @@ def _surface_distances(local, center_local, relative, half):
     return _finite(_norm3(q), "finite rectangle distance")
 
 
-# Internal resource policy only. The formal midpoint grid, point/plate
-# chunks and reductions are unchanged. Avoid extra interval work for
-# small blocks or similarly sized overlapping plates.
+# Workspace policies, not limits on source samples or target plates.
+_SURFACE_DENSE_MAX_PAIRS = 65536
+_SURFACE_BOUND_TARGETS = 4096
+_SURFACE_SCREEN_MIN_PAIRS = 2048
 _SURFACE_TILE_POINTS = 32
 _SURFACE_TILE_MIN_PAIRS = 8192
-# A single actual-query interval needs less work to amortize than
-# spatial sorting and repeated leaf queries. Admit moderate dense
-# banks independently; this is not a geometry or integration limit.
-_SURFACE_DENSE_MIN_PAIRS = 2048
-# Only screen ancestors with enough leaves and candidate work to amortize
-# a further interval contraction. This is a workspace policy, not a limit.
-_SURFACE_TREE_MIN_LEAVES = 4
-# Split by already known point minima only when there is enough exact
-# work to amortize another compact query. These are work policies, not
-# geometric thresholds or limits on points/plates.
-_SURFACE_UPPER_MIN_PAIRS = 1024
-_SURFACE_UPPER_MIN_SAVED = 256
-_SURFACE_UPPER_MAX_BANDS = 4
-# Bound each reached exact distance workspace independently of the caller's
-# point/plate chunks. This does not limit the midpoint grid or target set.
-_SURFACE_DENSE_MAX_PAIRS = 65536
 
 
-def _surface_residual_lower(planar, normal):
-    """Conservative multi-axis lower bound candidate for residual components.
+def _surface_select_targets(bank, index):
+    return tuple(a[index] for a in bank)
 
-    The residual components are nonnegative lower bounds in the target
-    frame. In addition to their maximum, project onto the two strongest
-    axes with equal weights 45/64 and all three axes with weights 36/64.
-    Both projection vectors have Euclidean length strictly below one
-    (2*(45/64)**2 < 1 and 3*(36/64)**2 < 1). Their deliberate slack is
-    far larger than the few binary64 rounding steps in the projections
-    or the ordinary nested hypot narrow phase. No distance is estimated
-    from these bounds; they only reject strictly worse candidates.
 
-    At subnormal component scales the relative slack cannot dominate
-    absolute rounding. Retain the original single-axis bound there.
-    The caller must certify a finite norm upper bound before using a
-    strengthened value for rejection. Fall back to the original bound
-    if a projection is nonfinite.
+def _surface_dense_minimum(points, bank, cancelled, *,
+                           plate_chunk=_DEFAULT_CHUNKS.plates):
+    """Exact FP64 rectangle minima with bounded point and target slabs."""
+    n_points, n_targets = len(points), len(bank[2])
+    minimum = np.full(n_points, np.inf, dtype=np.float64)
+    if not n_points or not n_targets:
+        return minimum
+    width = min(n_targets, plate_chunk, _SURFACE_DENSE_MAX_PAIRS)
+    height = max(1, _SURFACE_DENSE_MAX_PAIRS // width)
+    for first in range(0, n_points, height):
+        query = points[first:first + height]
+        current = minimum[first:first + len(query)]
+        for begin in range(0, n_targets, width):
+            _check_cancelled(cancelled)
+            block = _surface_select_targets(bank, slice(begin, begin + width))
+            distances = _surface_distances(query, *block)
+            np.minimum(current, distances.min(axis=1), out=current)
+            del distances
+            _check_cancelled(cancelled)
+    return minimum
+
+
+def _surface_interval_lower(lo, hi, center_local, relative, half):
+    """One conservative lower bound for a midplane query's local AABB.
+
+    Bound each of the two source-local products, their sum and the center
+    translation outward. The interval encloses the ordinary rounded
+    narrow-phase coordinates; source z is zero. The largest lower box
+    residual (including the normal) cannot exceed the Euclidean distance
+    of any point in the box. This is a rejection bound, never a distance
+    estimate. Nonrepresentable coordinate or norm ranges cannot reject.
     """
-    x, y = planar[:, 0], planar[:, 1]
-    xy_max = np.maximum(x, y)
-    largest = np.maximum(xy_max, normal)
-    second = np.maximum(np.minimum(x, y), np.minimum(xy_max, normal))
-    with np.errstate(over="ignore", invalid="ignore", under="ignore"):
-        pair = largest * (45. / 64.) + second * (45. / 64.)
-        triple = (x * (36. / 64.) + y * (36. / 64.)) + normal * (36. / 64.)
-        stronger = np.maximum(pair, triple)
-        usable = (largest >= np.finfo(np.float64).tiny) & np.isfinite(stronger)
-        bound = np.where(usable, np.maximum(largest, stronger), largest)
-        return np.nextafter(bound, 0.)
-
-
-def _surface_source_lower(center_local, relative, half, source_half):
-    """Original seed bound and stronger certified whole-source rejection bound.
-
-    The old maximum-axis bound still selects the first real seed, including
-    across target blocks. Strengthening only rejection keeps that seed and
-    the order of surviving blocks unchanged. Reuse the symmetric source
-    interval; no point samples need
-    to be generated to screen a target.
-
-    A stronger bound may skip a rectangle the old search would have read.
-    Certify that its projection, translated coordinates and distance have
-    finite upper bounds first. This certification is per target, and only
-    needed for genuinely improved bounds. Uncertain ranges retain the old
-    bound, not a new rejection or a newly forced narrow phase.
-    """
-    local_lower, reach, certain = _local_abs_interval(
-        center_local, relative, source_half)
-    with np.errstate(over="ignore", invalid="ignore", under="ignore"):
-        residual = np.maximum(np.maximum(local_lower[:, :2], 0.) - half, 0.)
-        normal = np.maximum(local_lower[:, 2], 0.)
-        axis = np.nextafter(np.maximum(residual.max(axis=1), normal), 0.)
-        seed_lower = np.where(certain, axis, 0.)
-        # The original residual subtraction may have rounded up; round
-        # down before combining axes. Keep the old axis bound separately.
-        projected = _surface_residual_lower(
-            np.nextafter(residual, 0.), normal)
-        improved = np.flatnonzero(certain & (projected > seed_lower))
-        if not len(improved):
-            return seed_lower, seed_lower
-
-        upper = np.nextafter(np.abs(center_local[improved]) + reach[improved],
-                             np.inf)
-        # Bound even the unclamped local coordinate norm, as in the
-        # point-tile screen. A finite residual alone is insufficient to
-        # certify the preceding projection/translation arithmetic.
-        norm_upper = np.nextafter(_norm3(upper), np.inf)
-        safe = np.isfinite(upper).all(axis=1) & np.isfinite(norm_upper)
-        lower = seed_lower.copy()
-        ids = improved[safe]
-        lower[ids] = projected[ids]
-    return seed_lower, lower
-
-
-def _surface_tile_lower(local, center_local, relative, half):
-    """Conservative bounds for a source-local *midplane* point tile.
-
-    The caller supplies z=0. Bound the two actual products and their
-    sum outward, then add the unchanged center displacement outward.
-    This encloses the rounded narrow phase, including a fused product and sum. Do not
-    construct world coordinates or change the rotation.
-    Return nonnegative rejection bounds for certified rows and -inf for
-    uncertain rows, which must remain exact candidates. Return None when
-    no row can be certified. The sentinel is never a seed distance.
-    """
-    lo, hi = local[:, :2].min(axis=0), local[:, :2].max(axis=0)
     with np.errstate(over="ignore", invalid="ignore", under="ignore"):
         a = lo[None, :, None] * relative[:, :2, :]
         b = hi[None, :, None] * relative[:, :2, :]
         low = np.nextafter(np.minimum(a, b), -np.inf)
         high = np.nextafter(np.maximum(a, b), np.inf)
-        lower = np.nextafter(low[:, 0] + low[:, 1], -np.inf)
-        upper = np.nextafter(high[:, 0] + high[:, 1], np.inf)
-        lower = np.nextafter(lower + center_local, -np.inf)
-        upper = np.nextafter(upper + center_local, np.inf)
-        # Certify the full coordinate and norm range per target. One
-        # uncertain rectangle must not disable independent certificates
-        # for every other rectangle in this tile.
-        max_abs = np.maximum(np.abs(lower), np.abs(upper))
-        norm_upper = np.nextafter(_norm3(max_abs), np.inf)
-        certain = (np.isfinite(low).all(axis=(1, 2))
-                   & np.isfinite(high).all(axis=(1, 2))
-                   & np.isfinite(lower).all(axis=1)
-                   & np.isfinite(upper).all(axis=1)
-                   & np.isfinite(norm_upper))
-        if not certain.any():
-            return None
-        all_certain = certain.all()
-        if not all_certain:
-            # Do not pass nonfinite intervals into the residual bound
-            # calculation. Restore the bounds at their original indices.
-            lower, upper, half = lower[certain], upper[certain], half[certain]
-        # The interval's minimum absolute value is zero if it crosses
-        # zero, otherwise the nearer endpoint. Combine the independent
-        # residual lower bounds conservatively in the Euclidean metric.
-        absolute = np.maximum(np.maximum(lower, -upper), 0.)
-        planar = np.maximum(
+        qlo = np.nextafter(np.nextafter(low[:, 0] + low[:, 1], -np.inf)
+                           + center_local, -np.inf)
+        qhi = np.nextafter(np.nextafter(high[:, 0] + high[:, 1], np.inf)
+                           + center_local, np.inf)
+        # Uncertain ranges must reach the actual distance kernel, even
+        # when a different target has already supplied a zero minimum.
+        max_abs = np.maximum(np.abs(qlo), np.abs(qhi))
+        finite = (np.isfinite(low).all(axis=(1, 2))
+                  & np.isfinite(high).all(axis=(1, 2))
+                  & np.isfinite(qlo).all(axis=1)
+                  & np.isfinite(qhi).all(axis=1)
+                  & np.isfinite(np.nextafter(_norm3(max_abs), np.inf)))
+        absolute = np.maximum(np.maximum(qlo, -qhi), 0.)
+        absolute[:, :2] = np.maximum(
             np.nextafter(absolute[:, :2] - half, -np.inf), 0.)
-        bound = _surface_residual_lower(planar, absolute[:, 2])
-        if all_certain:
-            return bound
-        result = np.full(len(certain), -np.inf, dtype=np.float64)
-        result[certain] = bound
-        return result
+        bound = absolute.max(axis=1)
+        return np.where(finite, bound, -np.inf)
 
 
-def _surface_select_targets(bank, index):
-    """Keep target order and aligned transform coefficients."""
-    return tuple(a[index] for a in bank)
-
-
-def _surface_dense_minimum(points, bank, cancelled):
-    """Reduce every reached exact point/rectangle pair in bounded slabs.
-
-    The native FP64 narrow phase determines each distance. Splitting is solely a workspace policy:
-    all pairs in the reached bank are evaluated, even after a zero
-    distance, since an uncertain later rectangle may still fail. Return
-    an independent point-wise minimum; callers do not publish a partial
-    dense result if a subsequent slab raises.
-    """
-    n_points, n_targets = len(points), len(bank[2])
-    budget = _SURFACE_DENSE_MAX_PAIRS
-    if n_points * n_targets <= budget:
-        return _surface_distances(points, *bank).min(axis=1)
-
-    # Retain the full target bank when it fits a useful point slab.
-    # Otherwise slice both axes, including the case of a target bank
-    # wider than the entire pair budget. A short final point slab can
-    # consume wider target slices without changing any pair identity.
-    width = min(n_targets, max(1, budget // min(n_points, _SURFACE_TILE_POINTS)))
-    slab_size = max(1, budget // width)
-    minimum = np.empty(n_points, dtype=np.float64)
-    for first in range(0, n_points, slab_size):
-        stop = min(first + slab_size, n_points)
-        query = points[first:stop]
-        current = minimum[first:stop]
-        current.fill(np.inf)
-        step = max(1, budget // len(query))
-        for begin in range(0, n_targets, step):
-            _check_cancelled(cancelled)
-            end = min(begin + step, n_targets)
-            distances = _surface_distances(
-                query, *_surface_select_targets(bank, slice(begin, end)))
-            np.minimum(current, distances.min(axis=1), out=current)
-            del distances
-            _check_cancelled(cancelled)
-            # No zero-minimum short circuit inside an already reached
-            # exact bank: preserve its coordinate and norm error contract.
-    return minimum
-
-
-def _surface_point_tiles(local, cancelled, bank=None, nearest=None):
-    """Yield compact planar leaves and their inherited target banks.
-
-    Retain the original stable widest-axis partition and ceil(N / tile_size)
-    leaf budget. A parent may reject a rectangle only when the existing
-    certified interval proves that it cannot improve *any* current point
-    minimum in that parent. Descendants share the surviving bank, including
-    the original transform arrays until a further strict rejection occurs.
-    With no nearest array, perform only the original point partition.
-    """
-    pending = [(np.arange(len(local), dtype=np.intp), bank)]
-    while pending:
+def _surface_lower_bounds(points, bank, cancelled):
+    """Linear target bounds; no point-by-target broad-phase matrix."""
+    lo, hi = points[:, :2].min(axis=0), points[:, :2].max(axis=0)
+    lower = np.empty(len(bank[2]), dtype=np.float64)
+    for first in range(0, len(lower), _SURFACE_BOUND_TARGETS):
         _check_cancelled(cancelled)
-        ids, candidates = pending.pop()
-        groups = (len(ids) + _SURFACE_TILE_POINTS - 1) // _SURFACE_TILE_POINTS
-        if groups <= 1:
-            yield ids, candidates
-            continue
-        # The caller has checked that the full planar span is finite.
-        points = local[ids]
-        if (nearest is not None and groups >= _SURFACE_TREE_MIN_LEAVES
-                and len(candidates[2]) >= 32
-                and len(ids) * len(candidates[2]) >= _SURFACE_TILE_MIN_PAIRS):
-            # Current minima are actual distances to already visited
-            # rectangles, not lower bounds or estimates. Their maximum
-            # bounds every point in this subtree, and later minima can
-            # only decrease. Uncertain rows have no rejection bound;
-            # inherit them alongside any certified possible improvers.
-            upper = nearest[ids].max()
-            if np.isfinite(upper):
-                lower = _surface_tile_lower(points, *candidates)
-                _check_cancelled(cancelled)
-                if lower is not None:
-                    keep = lower <= upper
-                    if not keep.any():
-                        # No descendant can improve an existing minimum.
-                        continue
-                    if not keep.all():
-                        candidates = _surface_select_targets(candidates, keep)
-        planar = points[:, :2]
-        span = planar.max(axis=0) - planar.min(axis=0)
-        axis = int(np.argmax(span))
-        order = ids[np.argsort(planar[:, axis], kind="stable")]
-        del planar, points
-        if span[1 - axis] <= float(span[axis]) / groups:
-            # Keep the original contiguous leaf traversal in narrow
-            # strips, including its final non-full tile.
-            for start in range(0, len(order), _SURFACE_TILE_POINTS):
-                _check_cancelled(cancelled)
-                yield order[start:start + _SURFACE_TILE_POINTS], candidates
-            continue
-        left_groups = groups // 2
-        mid = len(ids) * left_groups // groups
-        pending.append((order[mid:], candidates))
-        pending.append((order[:mid], candidates))
-
-
-def _surface_upper_plan(current, lower, cancelled):
-    """Choose a bounded set of cuts in the existing point upper bounds.
-
-    Counts refer to the *original* certified target bank. For a band
-    ending at upper u, only targets with lower <= u can improve its
-    points. The last band keeps the entire incoming bank, as in the
-    original two-band path. Distinct uppers are never split.
-
-    First retain the EC-334 optimal two-band cut and work admission.
-    Refine admitted bands greedily by their greatest additional exact
-    pair savings; no more than four bands may be executed. A refinement
-    must independently amortize a compact exact query. Sorting/rank
-    counting is shared by all refinements, without a point/target matrix.
-    """
-    pairs = len(current) * len(lower)
-    if pairs < _SURFACE_UPPER_MIN_PAIRS or len(current) <= 1:
-        return ()
-    low_upper, high_upper = float(current.min()), float(current.max())
-    if not (math.isfinite(low_upper) and math.isfinite(high_upper)
-            and low_upper < high_upper and lower.max() > low_upper):
-        return ()
-
+        sl = slice(first, first + _SURFACE_BOUND_TARGETS)
+        lower[sl] = _surface_interval_lower(
+            lo, hi, *_surface_select_targets(bank, sl))
     _check_cancelled(cancelled)
-    ordered = np.sort(current)
-    # Include only ends of complete equal-upper runs. Search on scalar
-    # copies; the physical point and target banks remain in input order.
-    ends = np.flatnonzero(ordered[:-1] < ordered[1:]).astype(np.int64) + 1
-    thresholds = ordered[ends - 1]
-    retained = np.searchsorted(np.sort(lower), thresholds, side="right")
-    savings = ends * (len(lower) - retained)
-    best = int(np.argmax(savings))
-    saved = int(savings[best])
-    _check_cancelled(cancelled)
-    if saved < _SURFACE_UPPER_MIN_SAVED or saved * 4 < pairs:
-        return ()
-
-    # Each endpoint is the inclusive end of a band in sorted upper
-    # order. The final sentinel represents all points and all candidates.
-    # Monotone prefix counts permit each candidate cut to be scored with
-    # a single rank difference, without re-sorting or building pair masks.
-    ends = np.append(ends, len(current))
-    retained = np.append(retained, len(lower))
-    boundaries = [best, len(thresholds)]
-    while len(boundaries) < _SURFACE_UPPER_MAX_BANDS:
-        _check_cancelled(cancelled)
-        best_gain, best_band, best_cut = 0, -1, -1
-        previous = -1
-        for band, end in enumerate(boundaries):
-            first_count = 0 if previous < 0 else int(ends[previous])
-            band_pairs = (int(ends[end]) - first_count) * int(retained[end])
-            if (end > previous + 1
-                    and band_pairs >= _SURFACE_UPPER_MIN_PAIRS):
-                lo = previous + 1
-                gains = ((ends[lo:end] - first_count)
-                         * (retained[end] - retained[lo:end]))
-                cut = lo + int(np.argmax(gains))
-                gain = int(gains[cut - lo])
-                # A second cut is not an independent full-block query:
-                # require substantial *local* savings, but permit a
-                # smaller relative gain than the initial two-band split.
-                # A strict comparison preserves the lowest cut on ties.
-                if (gain >= _SURFACE_UPPER_MIN_SAVED
-                        and gain * 8 >= band_pairs and gain > best_gain):
-                    best_gain, best_band, best_cut = gain, band, cut
-                del gains
-            previous = end
-        if best_band < 0:
-            break
-        boundaries.insert(best_band, best_cut)
-    _check_cancelled(cancelled)
-    return tuple(float(thresholds[end]) for end in boundaries[:-1])
+    return lower
 
 
-def _surface_certified_minimum(points, current, bank, lower, cancelled):
-    """Exact nearest distance with bounded, certified upper-bound bands.
+def _surface_screen(points, current, bank, cancelled, plate_chunk):
+    """Tighten a real point-wise upper bound and return possible improvers.
 
-    Each target lower bound applies to *every* supplied point. A target
-    is rejected only when its bound strictly exceeds the band's stored
-    maximum. Uncertified rows never enter this routine. A band's exact
-    kernel can only decrease current, so classify the original upper
-    bounds once before writing any results. Keep point and target order,
-    and release each compact bank
-    and distance workspace before processing the next band.
+    A single actual rectangle is used as a seed. Reject a target only
+    when its lower bound exceeds every stored point minimum. Equality
+    and uncertain ranges remain candidates. All retained targets still
+    require the actual finite-rectangle distance kernel.
     """
-    pivots = _surface_upper_plan(current, lower, cancelled)
-    if not pivots:
-        return np.minimum(current, _surface_dense_minimum(points, bank, cancelled),
-                          out=current)
-
-    # Classify against the unchanged minima, including equality in the
-    # lower band. Subsequent exact writes must not change group membership.
-    groups = np.searchsorted(pivots, current, side="left")
-    for band in range(len(pivots) + 1):
-        _check_cancelled(cancelled)
-        point_mask = groups == band
-        candidates = bank
-        if band < len(pivots):
-            keep = lower <= pivots[band]
-            if not keep.any():
-                continue
-            if not keep.all():
-                candidates = _surface_select_targets(bank, keep)
-        distances = _surface_dense_minimum(points[point_mask], candidates, cancelled)
-        current[point_mask] = np.minimum(current[point_mask], distances)
-        del distances, candidates
-    return current
+    lower = _surface_lower_bounds(points, bank, cancelled)
+    seed = int(np.argmin(lower))
+    # A previous query-wide seed may already give better minima.
+    np.minimum(current, _surface_dense_minimum(
+        points, _surface_select_targets(bank, slice(seed, seed + 1)),
+        cancelled, plate_chunk=plate_chunk), out=current)
+    keep = lower <= current.max()
+    keep[seed] = False
+    return _surface_select_targets(bank, keep)
 
 
-def _surface_block_minimum(local, nearest, center_local, relative, half, cancelled):
-    """Update exact minima for one already screened target block.
+def _surface_tiles(local, span):
+    """Flat spatial tiles; no recursive groups or inherited certificates."""
+    axis = int(np.argmax(span))
+    other = 1 - axis
+    order = np.argsort(local[:, axis], kind="stable")
+    # Long strips need only the dominant-axis sort. For broad surfaces,
+    # split the sorted points into coarse stripes and order each across
+    # its width. Tiles are disjoint, and results retain input order.
+    stripe_size = len(order)
+    if span[other] >= .25 * span[axis]:
+        stripe_size = _SURFACE_TILE_POINTS * math.ceil(
+            math.sqrt(len(order) / _SURFACE_TILE_POINTS))
+    for first in range(0, len(order), stripe_size):
+        stripe = order[first:first + stripe_size]
+        if stripe_size < len(order):
+            stripe = stripe[np.argsort(local[stripe, other], kind="stable")]
+        for begin in range(0, len(stripe), _SURFACE_TILE_POINTS):
+            yield stripe[begin:begin + _SURFACE_TILE_POINTS]
 
-    For broad source surfaces and many small target rectangles, use
-    bounded spatially coherent query tiles. Certified parent rejections
-    are inherited, and each remaining leaf reads a real target to tighten
-    its point-wise upper bounds before evaluating every possible improver.
-    Only search work changes, never sample order or distance math.
-    """
+
+def _surface_block_minimum(local, nearest, center_local, relative, half, cancelled,
+                           *, plate_chunk=_DEFAULT_CHUNKS.plates):
+    """Exact minimum with one optional AABB screen and flat query tiling."""
     bank = (center_local, relative, half)
-
-    # Single-interval screening and the spatial tree have distinct
-    # costs. A moderate bank (e.g. 23 targets on the default 16x16
-    # grid), or a partially resolved point chunk, may already justify
-    # an interval without justifying sorting and multiple leaf queries.
-    # The interval is defined only for midplane points. Tiny/nonplanar
-    # queries keep the original direct dense narrow phase.
+    if not len(local) or not len(half):
+        return nearest
     pairs = len(local) * len(half)
-    if (pairs < _SURFACE_DENSE_MIN_PAIRS or len(local) <= 1
-            or np.any(local[:, 2] != 0.)):
-        return np.minimum(nearest, _surface_dense_minimum(local, bank, cancelled),
-                          out=nearest)
-    with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+    # The interval screen is valid for finite source-midplane queries.
+    # Tiny or nonplanar calls use the same direct rectangle kernel.
+    if (len(half) == 1 or pairs < _SURFACE_SCREEN_MIN_PAIRS
+            or not np.isfinite(local).all() or np.any(local[:, 2] != 0.)):
+        return np.minimum(nearest, _surface_dense_minimum(
+            local, bank, cancelled, plate_chunk=plate_chunk), out=nearest)
+
+    current = nearest.copy()
+    candidates = _surface_screen(local, current, bank, cancelled, plate_chunk)
+    count = len(candidates[2])
+    if not count:
+        nearest[...] = current
+        return nearest
+
+    # A broad surface with many small candidates benefits from a tighter
+    # point box. Reuse exactly the same lower bound on disjoint flat
+    # tiles, rather than a search tree or sorted upper-bound bands.
+    with np.errstate(over="ignore", invalid="ignore"):
         span = local[:, :2].max(axis=0) - local[:, :2].min(axis=0)
-        finite_span = np.isfinite(span).all()
-        # Preserve the spatial tree's original admission independently.
-        # Compare in half units to avoid scaling up large finite extents.
-        useful = (finite_span and pairs >= _SURFACE_TILE_MIN_PAIRS
-                  and len(local) > _SURFACE_TILE_POINTS and len(half) >= 32
-                  and np.count_nonzero(half.max(axis=1) < span.max() * .125)
-                  >= len(half) // 2)
-    if not useful:
-        # The original whole-active-query screen is equally valid for
-        # moderate banks and short active tails. Use exactly the same
-        # certificate and upper-band path as large comparable-size banks.
-        # No new finite-range assumptions are made.
-        if finite_span:
+    tiled = (len(local) > _SURFACE_TILE_POINTS and count >= 16
+             and len(local) * count >= _SURFACE_TILE_MIN_PAIRS
+             and np.isfinite(span).all()
+             and np.count_nonzero(candidates[2].max(axis=1) < span.max() * .125)
+                 >= count // 2)
+    if tiled:
+        for ids in _surface_tiles(local, span):
             _check_cancelled(cancelled)
-            lower = _surface_tile_lower(local, *bank)
-            _check_cancelled(cancelled)
-            if lower is not None:
-                keep = lower <= nearest.max()
-                if not keep.any():
-                    return nearest
-                if not keep.all():
-                    bank = _surface_select_targets(bank, keep)
-                    lower = lower[keep]
-                # A mixed or uncertain block keeps EC-332's exact
-                # fallback, including its zero-minimum points.
-                if np.isfinite(lower).all():
-                    return _surface_certified_minimum(
-                        local, nearest, bank, lower, cancelled)
-        return np.minimum(nearest, _surface_dense_minimum(local, bank, cancelled),
-                          out=nearest)
-
-    result = nearest
-    for ids, candidates in _surface_point_tiles(local, cancelled, bank, result):
-        points = local[ids]
-        current = result[ids]
-        lower = _surface_tile_lower(points, *candidates)
-        _check_cancelled(cancelled)
-        if lower is None:
-            # Uncertain arithmetic must not change the error contract.
-            # Ancestors removed only certified finite non-improvers.
-            result[ids] = np.minimum(current, _surface_dense_minimum(
-                points, candidates, cancelled))
-            continue
-        keep = lower <= current.max()
-        if not keep.any():
-            continue
-        if np.any(lower == -np.inf):
-            # A mixed certificate retains the old dense fallback for all
-            # uncertain rows and certified possible improvers. In
-            # particular, do not choose a new seed or drop zero-minimum
-            # points: their reached uncertain distances may still fail.
-            if not keep.all():
-                candidates = _surface_select_targets(candidates, keep)
-            result[ids] = np.minimum(current, _surface_dense_minimum(
-                points, candidates, cancelled))
-            continue
-        seed = int(np.argmin(lower))
-        sl = slice(seed, seed+1)
+            points = local[ids]
+            values = current[ids]
+            remaining = _surface_screen(
+                points, values, candidates, cancelled, plate_chunk)
+            np.minimum(values, _surface_dense_minimum(
+                points, remaining, cancelled, plate_chunk=plate_chunk), out=values)
+            current[ids] = values
+    else:
         np.minimum(current, _surface_dense_minimum(
-            points, _surface_select_targets(candidates, sl), cancelled), out=current)
-        _check_cancelled(cancelled)
-        active = current > 0.
-        if active.any():
-            keep &= lower <= current.max()
-            keep[seed] = False
-            if keep.any():
-                current[active] = _surface_certified_minimum(
-                    points[active], current[active],
-                    _surface_select_targets(candidates, keep), lower[keep], cancelled)
-        result[ids] = current
-    return result
-
-
-# Internal workspace policies, not geometry or point-grid limits.
-_SURFACE_STREAM_TARGETS = 4096
-_SURFACE_BLOCK_CACHE = 4
+            local, candidates, cancelled, plate_chunk=plate_chunk), out=current)
+    nearest[...] = current
+    return nearest
 
 
 class _SurfaceDistance:
-    """Per-source exact minimum over finite target rectangles.
+    """One per-source linear transform bank and bounded exact searches.
 
-    Validate all target transforms and choose the same first minimum-bound
-    seed before scoring. Small target sets retain the eager transform bank.
-    Large sets retain scalar bounds, one independent seed and bounded cached
-    transform blocks, reconstructing surviving blocks in their original order.
-    Seed the point-wise upper bounds with one promising real rectangle,
-    then visit all remaining target blocks in their original order.
-    A zero minimum is final; a target whose lower bound is strictly
-    greater than every unresolved upper bound cannot improve any point.
+    Prepare each target transform once, in bounded slices, so all point
+    chunks reuse it. There is no eager/streamed variant, block LRU, or
+    recursively cached candidate bank. Validate the complete target set
+    before any scoring, including a late invalid transform behind a
+    zero-distance target. The bank is released with this source.
     """
 
     def __init__(self, source: _PlateSet, i: int, target: _PlateSet,
                  plate_chunk: int, cancelled):
         self.cancelled = cancelled
-        self.blocks = []
-        self.seed = None
-        self._source_center = source.center[i]
-        self._source_rotation = source.rotation[i]
-        self._target = target
-        self._plate_chunk = plate_chunk
-        target_count = len(target)
-        self._bounds = np.empty(target_count, dtype=np.float64)
-        self._streamed = (target_count > _SURFACE_STREAM_TARGETS
-                          and target_count > 2 * _SURFACE_BLOCK_CACHE * plate_chunk)
-        # No self-capturing cached closure: eviction and destruction
-        # release physical arrays without waiting for cyclic GC.
-        self._cache = OrderedDict()
-        best_lower = math.inf
-        source_half = np.array([source.extent[i, 0] * 0.5,
-                                source.extent[i, 1] * 0.5, 0.0], dtype=np.float64)
-        for first in range(0, target_count, plate_chunk):
-            _check_cancelled(cancelled)
-            block = self._transform_block(first // plate_chunk)
-            center_local, relative, half = block
-            if target_count == 1:
-                # No competing rectangle: no bounding arithmetic needed.
-                seed_lower = lower = np.zeros(1, dtype=np.float64)
-            else:
-                seed_lower, lower = _surface_source_lower(
-                    center_local, relative, half, source_half)
-            index = first // plate_chunk
-            j = int(np.argmin(seed_lower))
-            if seed_lower[j] < best_lower:
-                best_lower = float(seed_lower[j])
-                self.seed = index, j
-                if self._streamed:
-                    # The seed survives cache eviction independently. Keep
-                    # its full original block for the first candidate query.
-                    self._cache.clear()
-                    self._cache[index] = block
-                    self._seed_data = tuple(a[j:j + 1].copy() for a in block)
-            bound_slice = self._bounds[first:first + plate_chunk]
-            bound_slice[...] = lower
-            if not self._streamed:
-                self.blocks.append((center_local, relative, half, bound_slice))
-            # Nonwinning physical blocks do not survive to the next slice
-            # through loop-local aliases.
-            del block, center_local, relative, half
-        if self.seed is None:
+        self.plate_chunk = plate_chunk
+        count = len(target)
+        if not count:
             raise GeometryEvaluationError("target midplanes must be nonempty")
-
-    def _transform_block(self, index):
-        first = index * self._plate_chunk
-        sl = slice(first, first + self._plate_chunk)
-        center_local, relative = _local_transform(
-            self._source_center, self._source_rotation,
-            self._target.center[sl], self._target.rotation[sl])
-        half = self._target.extent[sl] * 0.5
-        return center_local, relative, half
-
-    def _get_block(self, index):
-        if not self._streamed:
-            c, r, h, _ = self.blocks[index]
-            return c, r, h
-        block = self._cache.get(index)
-        if block is None:
-            _check_cancelled(self.cancelled)
-            # Reproduce the original full slice before compacting candidates.
-            block = self._transform_block(index)
-            self._cache[index] = block
-            if len(self._cache) > _SURFACE_BLOCK_CACHE:
-                self._cache.popitem(last=False)
-        else:
-            self._cache.move_to_end(index)
-        return block
+        self.bank = (np.empty((count, 3), dtype=np.float64),
+                     np.empty((count, 3, 3), dtype=np.float64),
+                     np.empty((count, 2), dtype=np.float64))
+        # The transform preparation is linear, with a separate bounded
+        # target slab. Pair kernels also honor the caller's plate chunk.
+        step = min(plate_chunk, _SURFACE_BOUND_TARGETS)
+        for first in range(0, count, step):
+            _check_cancelled(cancelled)
+            sl = slice(first, first + step)
+            center_local, relative = _local_transform(
+                source.center[i], source.rotation[i],
+                target.center[sl], target.rotation[sl])
+            self.bank[0][sl] = center_local
+            self.bank[1][sl] = relative
+            self.bank[2][sl] = target.extent[sl] * 0.5
+        _check_cancelled(cancelled)
 
     def nearest(self, local):
         _check_cancelled(self.cancelled)
-        block_index, j = self.seed
-        if self._streamed:
-            seed_data = self._seed_data
-        else:
-            sl = slice(j, j + 1)
-            seed_data = tuple(a[sl] for a in self._get_block(block_index))
-        nearest = _surface_dense_minimum(local, seed_data, self.cancelled)
-        # In the common single-target case the seed is the entire set.
-        if len(self._bounds) == 1:
-            _check_cancelled(self.cancelled)
-            return nearest
-        for i, first in enumerate(range(0, len(self._bounds), self._plate_chunk)):
-            _check_cancelled(self.cancelled)
-            lower = self._bounds[first:first + self._plate_chunk]
-            active = nearest > 0.0
-            if not active.any():
-                break
-            keep = lower <= nearest.max()
-            if i == block_index:
-                # The actual seed distances are already included.
-                keep[j] = False
-            if not keep.any():
-                continue
-            center_local, relative, half = self._get_block(i)
-            if not keep.all():
-                center_local, relative, half = (
-                    center_local[keep], relative[keep], half[keep])
-            if active.all():
-                nearest = _surface_block_minimum(
-                    local, nearest, center_local, relative, half, self.cancelled)
-            else:
-                nearest[active] = _surface_block_minimum(
-                    local[active], nearest[active], center_local, relative, half,
-                    self.cancelled)
-            del center_local, relative, half
-        return nearest
+        return _surface_block_minimum(
+            local, np.full(len(local), np.inf, dtype=np.float64),
+            *self.bank, self.cancelled, plate_chunk=self.plate_chunk)
 
 
 def _surface_direction(source: _PlateSet, target: _PlateSet, *,
