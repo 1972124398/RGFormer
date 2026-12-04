@@ -412,7 +412,7 @@ class TestSurfaceMetrics(unittest.TestCase):
                 self.assertTrue(math.isclose(got[key], value, rel_tol=2e-13,
                                              abs_tol=0.), (key, got[key], value))
 
-    def test_area_volume_ratios_survive_common_binary_scale(self):
+    def test_area_volume_ratios_across_representable_scales(self):
         # Independent ordinary-scale scalar reference. A positive uniform
         # change of units preserves C/Q/F/IoU and normalized distance.
         ref = [board((0., 0., 0.), (2., 1., .4), rotation(.41, -.27)),
@@ -423,7 +423,7 @@ class TestSurfaceMetrics(unittest.TestCase):
                     volume_iou=True, volume_samples_per_plate=137, seed=731)
         expected = scalar_reference(pred, ref, cfg)
         expected["volume_iou"] = scalar_volume(pred, ref, cfg)
-        for exponent in (-600, -400, 400, 600):
+        for exponent in (-80, -20, 20, 80):
             factor = math.ldexp(1., exponent)
             def scaled(boards):
                 return geometry(*[board(tuple(factor*x for x in c),
@@ -440,21 +440,37 @@ class TestSurfaceMetrics(unittest.TestCase):
                         self.assertTrue(math.isclose(actual[k], v, rel_tol=3e-13,
                                                      abs_tol=0.), (k, actual[k], v))
 
-    def test_tiny_area_weight_can_have_representable_distance_contribution(self):
-        # Relative area 2^-1100 underflows, but its distance-weighted
-        # contribution 2^-600 does not. The big board matches exactly.
-        large = board(sizes=(2.**100, 2.**100, 1.))
-        small = board((2.**500, 0., 0.), (2.**-450, 2.**-450, 1.))
-        for chunks in (SMALL, GeometryChunks()):
+    def test_midpoint_area_weighted_partial_coverage_and_unequal_point_chunks(self):
+        # Large reference covers x in [-2, 2]; prediction covers [-2, 0].
+        # g=4 gives reference distances 0, 0, .5, 1.5 along each row.
+        # An extra identical disconnected board has area 1; it is fully
+        # covered in both directions. The large board has area 8.
+        ref = geometry(board(sizes=(4., 2., .25)),
+                       board((10., 0., 0.), (1., 1., .25)))
+        pred = geometry(board((-1., 0., 0.), (2., 2., .25)),
+                        board((10., 0., 0.), (1., 1., .25)))
+        cfg = rules(surface_grid_size=4, surface_tolerance_ratio=.01)
+        for chunks in (GeometryChunks(), SMALL, GeometryChunks(7, 2, 5)):
             with self.subTest(chunks=chunks):
-                got = evaluate_geometry(geometry(large), geometry(large, small),
-                                        rules(surface_grid_size=3), chunks=chunks)
-                self.assertEqual(got["C"], 1.)
+                got = evaluate_geometry(pred, ref, cfg, chunks=chunks)
+                self.assertAlmostEqual(got["C"], 5. / 9.)
                 self.assertEqual(got["Q"], 1.)
-                self.assertTrue(math.isclose(got["mean_distance"], 2.**-601,
-                                             rel_tol=2e-15, abs_tol=0.))
-                # The normalized ratio itself really is below float64 range.
-                self.assertEqual(got["mean_normalized_distance"], 0.)
+                self.assertAlmostEqual(got["F"], 5. / 7.)
+                self.assertAlmostEqual(got["mean_distance"], 2. / 9.)
+                self.assertAlmostEqual(got["mean_normalized_distance"],
+                                       (2. / 9.) / got["reference_diameter"])
+
+    def test_identical_unequal_nonbinary_areas_have_exact_full_coverage(self):
+        plates = [board((3. * i, 0., 0.),
+                        (.37 + .023 * i, .61 + .017 * i, .25))
+                  for i in range(19)]
+        model = geometry(*plates)
+        for chunks in (GeometryChunks(), GeometryChunks(5, 3, 7)):
+            got = evaluate_geometry(model, model, rules(surface_grid_size=3),
+                                    chunks=chunks)
+            self.assertEqual((got["C"], got["Q"], got["F"]), (1., 1., 1.))
+            self.assertEqual(got["mean_distance"], 0.)
+            self.assertEqual(got["mean_normalized_distance"], 0.)
 
     def test_small_positive_coverages_do_not_erase_f_score(self):
         shared = board(sizes=(2.**-300, 2.**-300, 1.))
@@ -558,66 +574,63 @@ class TestSurfaceMetrics(unittest.TestCase):
         for key, value in expected.items():
             self.assertAlmostEqual(got[key], value, places=13, msg=key)
 
-    def test_subnormal_distances_survive_point_and_direction_means(self):
-        # Parallel equal rectangles: every nearest distance is exactly
-        # the smallest positive float64. Both directional means equal d.
-        s = math.ldexp(1., -1020)
-        d = math.ulp(0.)
+    def test_small_representable_distances_use_native_area_integral(self):
+        # Uniformly small, but all FP64 area, weighted-distance and mean
+        # operations remain representable; no exponent recovery is needed.
+        s, d = 2.**-80, 2.**-90
         cfg = rules(surface_grid_size=3, surface_tolerance_ratio=.01,
                     volume_iou=False)
         ref = geometry(board(sizes=(s, s, s)))
         pred = geometry(board(center=(0., 0., d), sizes=(s, s, s)))
         for chunk in (1, 4, 9):
             with self.subTest(chunk=chunk):
-                result = evaluate_geometry(pred, ref, cfg, chunks=GeometryChunks(
+                got = evaluate_geometry(pred, ref, cfg, chunks=GeometryChunks(
                     points=chunk, plates=1, corners=3))
-                self.assertEqual(result["mean_distance"], d)
-                self.assertEqual(result["mean_normalized_distance"], d / math.hypot(s, s))
-                self.assertEqual(result["C"], 1.)
-                self.assertEqual(result["Q"], 1.)
-                self.assertEqual(result["F"], 1.)
+                self.assertEqual(got["mean_distance"], d)
+                self.assertEqual(got["mean_normalized_distance"], d / math.hypot(s, s))
+                self.assertEqual((got["C"], got["Q"], got["F"]), (1., 1., 1.))
 
-    def test_normalized_distance_before_absolute_rounding(self):
-        # Two equal-area reference boards at z=0 and z=d, one prediction
-        # at z=0. Forward mean=d/2, reverse=0, symmetric mean=d/4.
-        # The absolute result rounds to zero, but d/(4*D) is representable.
-        s = math.ldexp(1., -1020)
-        d = math.ulp(0.)
-        cfg = rules(surface_grid_size=3, surface_tolerance_ratio=.01,
-                    volume_iou=False)
-        ref = geometry(board(sizes=(s, s, s)),
-                       board(center=(0., 0., d), sizes=(s, s, s)))
-        pred = geometry(board(sizes=(s, s, s)))
-        expected = (d / math.hypot(s, s)) / 4
-        for chunks in (SMALL, GeometryChunks(points=9, plates=2, corners=8)):
-            with self.subTest(chunks=chunks):
-                result = evaluate_geometry(pred, ref, cfg, chunks=chunks)
-                self.assertEqual(result["mean_distance"], 0.)
-                self.assertGreater(result["mean_normalized_distance"], 0.)
-                self.assertEqual(result["mean_normalized_distance"], expected)
-                self.assertEqual(result["F"], 1.)
+    def test_normalized_distance_uses_reported_mean_and_reference_only(self):
+        a = geometry(board(sizes=(2., 2., .25)))
+        b = geometry(board(sizes=(4., 4., .25)))
+        cfg = rules(surface_grid_size=4)
+        ab = evaluate_geometry(a, b, cfg, chunks=SMALL)
+        ba = evaluate_geometry(b, a, cfg, chunks=SMALL)
+        self.assertGreater(ab["mean_distance"], 0.)
+        self.assertEqual(ab["mean_distance"], ba["mean_distance"])
+        self.assertEqual(ab["reference_diameter"], 2. * ba["reference_diameter"])
+        for result in (ab, ba):
+            self.assertEqual(result["mean_normalized_distance"],
+                             result["mean_distance"] / result["reference_diameter"])
 
-    def test_large_finite_distances_survive_integral_sum(self):
-        # Every nearest distance equals the largest finite float64.
-        # The point sum and the sum of two directions cannot be represented,
-        # but their average and its normalized distance can.
+    def test_unrepresentable_surface_area_is_evaluation_failure(self):
+        # Reference diameters are finite/positive; it is the direct FP64
+        # area product (or total) that cannot be used for integration.
+        ordinary = geometry(board())
+        for invalid in (
+                geometry(board(sizes=(2.**-600, 2.**-600, 1.))),
+                geometry(board(sizes=(2.**600, 2.**600, 1.))),
+                geometry(board(sizes=(1.e154, 1.e154, 1.)),
+                         board(sizes=(1.e154, 1.e154, 1.)))):
+            for pred, ref in ((ordinary, invalid), (invalid, ordinary)):
+                with self.subTest(extent=invalid["extent"], reverse=ref is ordinary):
+                    with self.assertRaises(GeometryEvaluationError):
+                        evaluate_geometry(pred, ref, rules(surface_grid_size=1),
+                                          chunks=SMALL)
+
+    def test_nonfinite_native_surface_integral_is_evaluation_failure(self):
         d = float(np.finfo(np.float64).max)
-        cfg = rules(surface_grid_size=3, volume_iou=False)
         ref = geometry(board())
         pred = geometry(board(center=(0., 0., d)))
-        for chunk in (1, 4, 9):
-            with self.subTest(chunk=chunk):
-                result = evaluate_geometry(pred, ref, cfg, chunks=GeometryChunks(
-                    points=chunk, plates=1, corners=3))
-                # Finite float64 sum/ratio may differ by ordinary rounding
-                # at the largest representable value, but cannot be Inf.
-                self.assertLessEqual(abs(result["mean_distance"] - d), math.ulp(d))
-                expected = d / math.hypot(2., 2.)
-                self.assertLessEqual(abs(result["mean_normalized_distance"] - expected),
-                                     2 * math.ulp(expected))
-                self.assertEqual(result["F"], 0.)
-
-
+        # g=1 exercises the weighted area overflow; g=3 also exercises
+        # the point sum. Neither may become a successful Inf/NaN score.
+        for g in (1, 3):
+            for chunk in (1, 4, 9):
+                with self.subTest(g=g, chunk=chunk):
+                    with self.assertRaises(GeometryEvaluationError):
+                        evaluate_geometry(pred, ref, rules(surface_grid_size=g),
+                                          chunks=GeometryChunks(
+                                              points=chunk, plates=1, corners=3))
 
     def test_surface_dense_two_axis_blocks_and_partial_minima(self):
         from rgformer import metrics
@@ -737,7 +750,7 @@ class TestSurfaceMetrics(unittest.TestCase):
         coverage, distance = metrics._surface_direction(
             source,target,g=g,epsilon=.125,chunks=GeometryChunks())
         self.assertEqual(coverage,1.)
-        self.assertEqual(math.ldexp(*distance),.125)
+        self.assertEqual(distance, .125)
 
     def test_surface_linear_bank_reused_and_late_transform_rejected(self):
         from rgformer import metrics

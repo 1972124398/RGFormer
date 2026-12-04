@@ -138,6 +138,7 @@ def _finite(a, what):
     return a
 
 
+# Legacy material-volume reductions only; R62 replaces these with native FP64.
 def _measure_parts(sizes):
     """Area/volume as float64 mantissa and integer binary exponent.
 
@@ -155,7 +156,7 @@ def _sum_parts(mantissas, exponents):
     """Sum nonnegative binary-scaled terms without materializing their scale.
 
     Zero terms do not choose the common exponent. Products of mantissas
-    need not already be normalized (e.g. area times distance sum).
+    need not already be normalized (e.g. volume times sample fraction).
     """
     mantissas = np.asarray(mantissas, dtype=np.float64)
     exponents = np.asarray(exponents, dtype=np.int64)
@@ -172,9 +173,8 @@ def _sum_parts(mantissas, exponents):
 def _measure_sum(parts, values):
     """Represent sum(measure_i * value_i) without materializing either.
 
-    Keep the exponent of each actual weighted term until the reduction.
-    In particular an area ratio below float64 range may still contribute
-    to a representable mean distance. Absolute sums need not fit in float64.
+    The material estimator retains each weighted volume's exponent
+    until R62 migrates its integration to ordinary FP64 arithmetic.
     """
     measure, exponent = parts
     values = _finite(np.asarray(values, dtype=np.float64), "integral contributions")
@@ -198,22 +198,6 @@ def _ratio_parts(numerator, denominator):
 
 def _measure_ratio(numerator, denominator):
     return math.ldexp(*_ratio_parts(numerator, denominator))
-
-
-def _distance_sum(distances):
-    """Represent one point chunk's sum of finite nonnegative distances.
-
-    Scaling by an exact power of two before summation protects both tiny
-    distances (dividing each by the grid size could erase them) and large
-    distances (their sum need not be representable). No geometry is scaled.
-    """
-    largest = float(distances.max())
-    if largest == 0.0:
-        return 0.0, 0
-    _, power = math.frexp(largest)
-    total = float(np.sum(np.ldexp(distances, -power), dtype=np.float64))
-    mantissa, shift = math.frexp(total)
-    return mantissa, power + shift
 
 
 def _norm3(v):
@@ -680,40 +664,50 @@ class _SurfaceDistance:
 def _surface_direction(source: _PlateSet, target: _PlateSet, *,
                        g: int, epsilon: float, chunks: GeometryChunks,
                        cancelled=None):
-    # Each board's own midpoint integral, then source area weighting.
-    # Retain positive measures as mantissa/exponent pairs; a tiny relative
-    # area must not disappear before multiplying by its mean distance.
-    measures = _measure_parts(source.extent)
-    total = _measure_sum(measures, np.ones(len(source), dtype=np.float64))
+    """Fixed midpoint quadrature, weighted by each source plate's area.
+
+    Every plate uses g*g local midpoints. Grouping their equal weights by
+    plate gives A_i * mean(hits) and A_i * mean(distances). Only one point
+    chunk and one source's target transform bank are live at a time.
+    """
+    _check_cancelled(cancelled)
+    areas = source.extent[:, 0] * source.extent[:, 1]
+    if np.any(areas <= 0.):
+        raise GeometryEvaluationError("surface areas must be positive in float64")
+    total_area = float(np.sum(areas, dtype=np.float64))
+    if not math.isfinite(total_area) or total_area <= 0.:
+        raise GeometryEvaluationError("surface total area must be finite and positive")
+
     count = g * g
-    hits_by_plate, distance_sums = [], []
-    for i in range(len(source)):
+    covered_area = np.empty_like(areas)
+    distance_integral = np.empty_like(areas)
+    for i, area in enumerate(areas):
         hits = 0
-        chunk_sums = []
+        distance_sum = np.float64(0.)
         distance = _SurfaceDistance(source, i, target, chunks.plates, cancelled)
         for start in range(0, count, chunks.points):
-            index = np.arange(start, min(start+chunks.points, count), dtype=np.int64)
+            index = np.arange(start, min(start + chunks.points, count), dtype=np.int64)
             uv = np.column_stack((index // g, index % g)).astype(np.float64)
             uv = ((uv + 0.5) / g - 0.5) * source.extent[i]
             local = np.zeros((len(index), 3), dtype=np.float64)
             local[:, :2] = uv
             distances = distance.nearest(local)
             hits += int(np.count_nonzero(distances <= epsilon))
-            chunk_sums.append(_distance_sum(distances))
-        hits_by_plate.append(hits / count)
-        distance_sums.append(_sum_parts(*zip(*chunk_sums)))
-        # Release this source's bank before constructing the next one.
+            distance_sum += np.sum(distances, dtype=np.float64)
+        # Multiply by the full area before dividing by the directional
+        # total; never weight plates equally or average point chunks equally.
+        covered_area[i] = area * (hits / count)
+        distance_integral[i] = area * (distance_sum / count)
         del distance
-    coverage = _measure_ratio(_measure_sum(measures, hits_by_plate), total)
-    # Sum(A_i * sum_j d_ij) / (sum(A_i) * g^2), still in binary-scaled
-    # form. Do not round an individual board's average (or a tiny area
-    # contribution) before the directional and normalized reductions.
-    mantissas, powers = zip(*distance_sums)
-    numerator = _sum_parts(measures[0] * np.asarray(mantissas),
-                           measures[1] + np.asarray(powers, dtype=np.int64))
-    count_m, count_e = math.frexp(count)
-    denominator = (total[0] * count_m, total[1] + count_e)
-    return coverage, _ratio_parts(numerator, denominator)
+
+    # Identical reductions for the area and covered-area banks also keep
+    # full coverage exactly one without a final clamp or rounding repair.
+    coverage = float(np.sum(covered_area, dtype=np.float64) / total_area)
+    mean_distance = float(np.sum(distance_integral, dtype=np.float64) / total_area)
+    if not math.isfinite(coverage) or not math.isfinite(mean_distance):
+        raise GeometryEvaluationError("non-finite surface integral")
+    _check_cancelled(cancelled)
+    return coverage, mean_distance
 
 
 def _material_block(source_center, source_rotation, source_half,
@@ -1331,22 +1325,15 @@ def _evaluate_geometry(prediction, reference, rules, *, termination=None,
                     ref, pred, g=g, epsilon=epsilon, chunks=chunks, cancelled=cancelled)
                 Q, d_reverse = _surface_direction(
                     pred, ref, g=g, epsilon=epsilon, chunks=chunks, cancelled=cancelled)
-                # Stable harmonic mean: C*Q can underflow even when F
-                # is positive and representable. Do not change its rule.
+                # Algebraically equivalent harmonic mean with a safe
+                # denominator, including the C=Q=0 case.
                 lo, hi = min(C, Q), max(C, Q)
                 F = lo * (2.0 / (1.0 + lo / hi)) if hi else 0.0
-                # Average the two represented directional distances before
-                # materializing float64. Normalize the same mathematical
-                # mean independently: it can be representable even when
-                # the unnormalized distance rounds to zero.
-                mean_m, mean_e = _sum_parts(
-                    (d_forward[0], d_reverse[0]), (d_forward[1], d_reverse[1]))
-                mean_parts = (mean_m, mean_e - 1)
+                mean_distance = (d_forward + d_reverse) * 0.5
                 result = {
                     "geometry_status": "scored", "C": C, "Q": Q, "F": F,
-                    "mean_distance": math.ldexp(*mean_parts),
-                    "mean_normalized_distance": _measure_ratio(
-                        mean_parts, math.frexp(diameter)),
+                    "mean_distance": mean_distance,
+                    "mean_normalized_distance": mean_distance / diameter,
                 }
                 if rules["volume_iou"]:
                     result["volume_iou"] = _volume_integral(

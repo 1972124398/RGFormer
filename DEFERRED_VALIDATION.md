@@ -42,6 +42,12 @@ Native FP32 weighted message products and reductions completed ordinary CPU valu
 
 Native FP32 affine and complementary fusion, feature-dtype grouped residual gates, independent learned group parameters, both feature input gradients, mixed/empty masks, checkpoint and disabled paths passed the focused CPU tests. One real CPU AdamW/Weight EMA update completed with baseline-matching loss and gradient norm. Public gate affine/fusion exceptional cancellation and tail/higher-AD recovery are retired, not pending validation. Geometry EMA's private composite backward remains scheduled for R47–R48. During the existing target Windows/CUDA BF16 and production-capacity runs, confirm ordinary group-gate and FP32 fusion dtype transitions, two-branch gradients and real padding behavior; no new extreme-gradient validation is requested. The full historical suite and a fresh strict-load comparison were not run. CUDA is unavailable; `plyfile` and `tensorboard` are absent, so existing target deployment/logging tasks remain open. Real learning, autonomous EOS and formal capacity remain unverified.
 
+## R60 / EC-410 · 面积积分与中面指标
+
+95 项相关 CPU 评价功能方法通过，含原生 FP64 面积加权和不等尾块、解析/旋转/拆合重复、参考直径归一化、实际非有限积分失败、独立 JSON 与固定评价消费者。普通 FP64 结果允许标准舍入；已移除的表面指数工作单位、不可表示面积与末位恢复不列为额外目标。材料路径及旧体积辅助仍由 R61–R62 继续施工。
+
+在既定目标工业完整评价中，R61–R62 完成后与 R57–R59 合并验证代表性实际模型的面积加权 C/Q/F、双向距离、原始参考直径归一化及材料开关，记录整评价耗时/RSS；不新增极端位级或历史训练重复验收。本轮未运行整网训练/历史学习或整仓套件，CUDA 不可用且 plyfile/tensorboard 缺失。实际工业数据、正式容量、真实学习/自主 EOS、目标 Windows/CUDA、日志/PLY 及部署的既有待验继续保留。
+
 ## R59 / EC-409 · 表面最近距离分块
 
 CPU 93 项评价功能方法通过；默认 g=16 的 256×256、1024×1024 合成方向和宽源面/旋转小板/重叠大板实际完成，与 EC-408 逐点或积分结果一致。单源线性变换 bank 只保留每目标 112 字节的三数组；下界准备最多 4096 目标、直接工作区不超过 65536 pairs 且遵循 plate chunk。退役递归候选树、上下界多段 band、eager/streamed LRU 与旧证书内部结构，不列为欠验；普通距离、取消、非有限拒绝、等号阈值继续保留。
