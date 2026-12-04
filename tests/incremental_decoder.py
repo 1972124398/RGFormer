@@ -758,9 +758,10 @@ class TestDecoderMath(unittest.TestCase):
         self.assertTrue((signed[[0, 3]] > 0).all())
         self.assertTrue((signed[[1, 4]] < 0).all())
         delta = previous - latest
-        old = spatial_dot3(directions, delta)
-        self.assertEqual(old[0].item(), 0.)
-        self.assertLess(old[3].item(), 0.)  # repaired old product dot, wrong sign
+        ordinary = spatial_dot3(directions, delta)
+        torch.testing.assert_close(ordinary, (directions * delta).sum(-1),
+                                   rtol=0, atol=0)
+        self.assertEqual(ordinary[0].item(), 0.)
         rel = history_relations(c, n)
         self.assertEqual(rel.dtype, torch.float32)
         torch.testing.assert_close(rel[:, 0, :3], delta, rtol=0, atol=0)
@@ -865,95 +866,6 @@ class TestDecoderMath(unittest.TestCase):
                 for g in (g_prior, g_latest):
                     torch.testing.assert_close(g[:, 9:], torch.zeros_like(g[:, 9:]),
                                                rtol=0, atol=0)
-
-    def test_wide_history_projection_preserves_exact_pair_residual(self):
-        from itertools import permutations
-
-        # Derive a real 6D plate normal with two equal large components
-        # and one small but *normal* FP32 component. FP64 sequential
-        # summation also loses this example, so use rational references.
-        r6 = torch.tensor([[1., 0., -1., 2.**-80, 1., 2.**-80]])
-        n = rotation_6d_to_matrix(r6)[0, :, 2]
-        delta = torch.tensor([.5, .5, -.5])
-        self.assertEqual((n * delta).sum().item(), 0.)
-        self.assertNotEqual(n[1].item(), 0.)
-        pairs = [(n, delta), (n, -delta),
-                 # Leading products have different factorizations.
-                 (torch.tensor([.5, 2.**-100, 1.]),
-                  torch.tensor([1., 1., -.5])),
-                 # Representable subnormal third product (CPU).
-                 (torch.tensor([1., 2.**-126, 1.]),
-                  torch.tensor([.5, .5, -.5])),
-                 (torch.tensor([1., 0., 1.]),
-                  torch.tensor([.5, .5, -.5]))]
-        rows = [(a[list(p)], b[list(p)]) for a, b in pairs
-                for p in permutations(range(3))]
-        left = torch.stack([a for a, _ in rows]).requires_grad_()
-        right = torch.stack([b for _, b in rows]).requires_grad_()
-        signed = torch.tensor([
-            float(sum(Fraction(a) * Fraction(b) for a, b in zip(x, y)))
-            for x, y in zip(left.detach().tolist(), right.detach().tolist())])
-        with torch.autocast("cpu", dtype=torch.bfloat16):
-            projected = spatial_dot3(left, right)
-        torch.testing.assert_close(projected, signed, rtol=0., atol=0.)
-        g_left, g_right = torch.autograd.grad(projected.abs().sum(), (left, right))
-        torch.testing.assert_close(g_left, signed.sign()[:, None] * right.detach(),
-                                   rtol=0., atol=0.)
-        torch.testing.assert_close(g_right, signed.sign()[:, None] * left.detach(),
-                                   rtol=0., atol=0.)
-        with torch.no_grad():
-            torch.testing.assert_close(spatial_dot3(left, right), signed,
-                                       rtol=0., atol=0.)
-            torch.testing.assert_close(
-                spatial_dot3(left, right, right_tail=torch.zeros_like(right)),
-                signed, rtol=0., atol=0.)
-            # Nonzero metadata multiplied by a genuine zero is harmless.
-            tail = torch.zeros_like(right)
-            tail[left == 0] = 2.**-30
-            torch.testing.assert_close(spatial_dot3(left, right, right_tail=tail),
-                                       signed, rtol=0., atol=0.)
-
-        # Do not mistake two equal *rounded* products for exact opposite
-        # products: the low words differ in this diagnostic.
-        a = torch.tensor([1. + 2.**-23, 2.**-100, 1.])
-        b = torch.tensor([1. - 2.**-23, 1., -1.])
-        self.assertEqual((a * b)[0].item(), 1.)
-        self.assertNotEqual(spatial_dot3(a, b).item(), (a * b)[1].item())
-        # A genuine EC-127 tail contribution must not be silently discarded.
-        self.assertNotEqual(spatial_dot3(n, delta,
-                            right_tail=torch.tensor([2.**-26, 0., 0.])).item(),
-                            (n * delta)[1].item())
-        invalid = torch.tensor([float("inf"), 1., -1.])
-        self.assertFalse(torch.isfinite(spatial_dot3(invalid, delta)))
-
-        # Both directions of the actual seven-dimensional relation, normal
-        # flips, self relations, and the restored center/normal VJP.
-        c = torch.stack((delta, -delta, torch.zeros(3)), dim=0)
-        c = torch.stack((c, torch.zeros_like(c)), dim=1).requires_grad_()
-        normals = n.reshape(1, 1, 3).repeat(3, 2, 1).requires_grad_()
-        exact = torch.tensor([
-            float(sum(Fraction(a) * Fraction(b) for a, b in zip(n.tolist(), x)))
-            for x in c[:, 0].detach().tolist()])
-        relations = history_relations(c, normals)
-        torch.testing.assert_close(relations[:, 0, 5:],
-                                   exact.abs()[:, None].expand(-1, 2),
-                                   rtol=0., atol=0.)
-        self.assertEqual(relations[:, 1, 5:].count_nonzero().item(), 0)
-        for feature in (5, 6):
-            gc, gn = torch.autograd.grad(relations[:, 0, feature].sum(),
-                                         (c, normals), retain_graph=True)
-            want = exact.sign()[:, None] * n
-            torch.testing.assert_close(gc, torch.stack((want, -want), dim=1),
-                                       rtol=0., atol=0.)
-            want_n = exact.sign()[:, None] * c[:, 0].detach()
-            zero = torch.zeros_like(want_n)
-            torch.testing.assert_close(
-                gn, torch.stack((zero, want_n) if feature == 5
-                                else (want_n, zero), dim=1), rtol=0., atol=0.)
-        flipped = normals.detach().clone()
-        flipped[:, 0] *= -1
-        torch.testing.assert_close(history_relations(c, flipped), relations,
-                                   rtol=0., atol=0.)
 
     def test_wide_history_projection_in_actual_incremental_relation_bias(self):
         # The same real Decoder path as training: BOS, two accepted ADDs,
@@ -1322,104 +1234,6 @@ class TestDecoderMath(unittest.TestCase):
                     self.assertEqual(gp[:,9:].count_nonzero().item(),0)
                     self.assertEqual(gc[:,9:].count_nonzero().item(),0)
 
-    def test_tiny_history_projection_rounds_joint_products_once(self):
-        # Each row is built from stored FP32 factors. In particular,
-        # the first row has two normal-operand products exactly halfway
-        # to the first subnormal; both round to zero independently.
-        from itertools import permutations
-
-        unit = 2.**-149
-        tiny = 2.**-126
-        rows = [
-            ([2.**-100, 2.**-100, 0.], [2.**-50, 2.**-50, 0.], [0., 0., 0.]),
-            ([.375, .375, 0.], [unit, unit, unit], [0., 0., 0.]),
-            ([.75, .75, 0.], [unit, unit, unit], [0., 0., 0.]),
-            ([.375, .375, -.75], [unit, unit, unit], [0., 0., 0.]),
-            ([.75, -.375, -.375], [unit, unit, unit], [0., 0., 0.]),
-            ([.625, .625, -.375], [unit, unit, unit], [0., 0., 0.]),
-            ([.25, .25, .25], [unit, unit, unit], [0., 0., 0.]),
-            ([.25, 0., 0.], [unit, 0., 0.], [0., 0., 0.]),
-            # Halfway from the largest subnormal to the smallest normal.
-            ([1., .5, 0.], [tiny, -unit, 0.], [0., 0., 0.]),
-            # A low word just beyond a halfway point must participate in
-            # the SAME sum, not be independently rounded to zero.
-            ([1., 1., 2.**-100], [tiny, -tiny, 2.**-50], [0., 0., 2.**-74]),
-            ([1., 1., 2.**-100], [1., -1., 2.**-50], [0., 0., 2.**-74]),
-            # Near-zero compensated result with all active products
-            # normal. The exact difference is in the subnormal range.
-            ([1.5, 1., 0.], [2*tiny+2*unit, -3*tiny, 0.], [0., 0., 0.]),
-            # Ordinary dot and genuine zero remain ordinary.
-            ([.5, .25, 1.], [2., 4., 1.], [0., 0., 0.]),
-            ([0., 0., 0.], [1., 1., 1.], [0., 0., 0.]),
-        ]
-        cases = [(tuple(a[i] for i in p),
-                  tuple(sign*b[i] for i in p),
-                  tuple(sign*t[i] for i in p))
-                 for a,b,t in rows for p in permutations(range(3))
-                 for sign in (-1., 1.)]
-        a = torch.tensor([r[0] for r in cases])
-        b = torch.tensor([r[1] for r in cases])
-        tail = torch.tensor([r[2] for r in cases])
-
-        def reference(av, bv, tv):
-            return torch.tensor([
-                float(sum(Fraction(x)*(Fraction(y)+Fraction(z))
-                          for x,y,z in zip(ar,br,tr)))
-                for ar,br,tr in zip(av.tolist(),bv.tolist(),tv.tolist())])
-
-        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
-        for device in devices:
-            for use_tail in (False, True):
-                for bf16 in (False, True):
-                    if device == "cuda" and bf16 and not torch.cuda.is_bf16_supported():
-                        continue
-                    with self.subTest(device=device, tail=use_tail, bf16=bf16):
-                        # Independent exact rational reference. These
-                        # chosen cases are safely representable in binary64
-                        # before the final FP32 rounding (or exact ties).
-                        tv = tail if use_tail else torch.zeros_like(tail)
-                        expected = reference(a, b, tv).to(device)
-                        av = a.to(device).requires_grad_()
-                        bv = b.to(device).requires_grad_()
-                        with torch.autocast(device, dtype=torch.bfloat16, enabled=bf16):
-                            got = spatial_dot3(av, bv, right_tail=tv.to(device) if use_tail else None)
-                        # Compare stored output bits on nonzero reference
-                        # rows (including subnormals). A genuine zero
-                        # may use either sign in the ordinary path.
-                        want_bits = expected.view(torch.int32)
-                        nonzero = (want_bits & 0x7fffffff) != 0
-                        got_bits = got.view(torch.int32)
-                        torch.testing.assert_close(got_bits[nonzero], want_bits[nonzero],
-                                                   atol=0, rtol=0)
-                        self.assertTrue(((got_bits[~nonzero] & 0x7fffffff) == 0).all())
-                        # The numerical correction never changes the
-                        # signed dot's live bilinear first/second VJP.
-                        ga, gb = torch.autograd.grad(got.sum(), (av,bv), create_graph=True)
-                        torch.testing.assert_close(ga, bv.detach(), rtol=0, atol=0)
-                        torch.testing.assert_close(gb, av.detach(), rtol=0, atol=0)
-                        torch.testing.assert_close(torch.autograd.grad(ga.sum(), bv)[0],
-                                                   torch.ones_like(bv), rtol=0, atol=0)
-                        # No-grad path has identical stored results.
-                        with torch.no_grad():
-                            nograd = spatial_dot3(av, bv, right_tail=tv.to(device) if use_tail else None)
-                        torch.testing.assert_close(nograd.view(torch.int32), got_bits,
-                                                   rtol=0, atol=0)
-
-            # Cross the exceptional workspace boundary; broadcast a
-            # noncontiguous input, include real zero lanes and mixed rows.
-            av = torch.tensor([2.**-100,2.**-100,0.],device=device)[None,None,:]
-            bv = torch.tensor([[2.**-50,2.**-50,0.],[-2.**-50,-2.**-50,0.],
-                               [0.,0.,0.]],device=device)
-            bv = bv.repeat(2200,1).T.contiguous().T
-            got = spatial_dot3(av, bv)
-            bits = torch.tensor([1,-2147483647,0],dtype=torch.int32,device=device).repeat(2200)
-            torch.testing.assert_close(got.reshape(-1).view(torch.int32),bits,rtol=0,atol=0)
-            invalid = spatial_dot3(torch.tensor([[float("inf"),0.,0.],
-                                                  [float("nan"),1.,0.]],device=device),
-                                   torch.tensor([[1.,0.,0.],[1.,1.,0.]],device=device))
-            self.assertTrue(torch.isposinf(invalid[0]))
-            self.assertTrue(torch.isnan(invalid[1]))
-
     def test_tiny_joint_projection_reaches_actual_history_relation_bias(self):
         # All nonzero center coordinates and normal components are
         # NORMAL FP32 values, even though the two products round to
@@ -1505,78 +1319,6 @@ class TestDecoderMath(unittest.TestCase):
                     self.assertEqual(gp[:,9:].count_nonzero().item(),0)
                     self.assertEqual(gc[:,9:].count_nonzero().item(),0)
 
-
-    def test_wide_history_projection_nonopposite_high_words(self):
-        # The two leading products need not have opposite rounded high
-        # words. In particular, (1-2^-24)^2 has an exact low word
-        # 2^-48. Subtracting it from 1 lands at a FP32 midpoint;
-        # the distant third term decides which neighbor wins.
-        from itertools import permutations
-
-        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
-        for device in devices:
-            n = rotation_6d_to_matrix(torch.tensor(
-                [[2., 0., -1., 2.**-95, 1., 2.**-95]], device=device))[0, :, 2]
-            n = n.detach().cpu()
-            bits = n[2].view(torch.int32).item()
-            neighbors = torch.arange(bits - 8, bits + 9,
-                                     dtype=torch.int32).view(torch.float32)
-            rows = [(n.tolist(), [x.item(), .5, -n[0].item()], [0., 0., 0.])
-                    for x in neighbors]
-            rows.extend([
-                ([1., 1.-2.**-24, 2.**-100],
-                 [1., -(1.-2.**-24), z], [0., 0., 0.])
-                for z in (-1., 0., 1.)
-            ])
-            # Both the distant third product and a genuine coordinate
-            # low word can affect the joint rounding.
-            rows.append(([1., 1.-2.**-24, 2.**-100],
-                         [1., -(1.-2.**-24), 1.],
-                         [-2.**-99, 0., 0.]))
-            rows.append(([1., .5, 2.**-100], [1., -1., 1.], [0., 0., 0.]))
-            cases = [(tuple(a[i] for i in order),
-                      tuple(sign*b[i] for i in order),
-                      tuple(sign*t[i] for i in order))
-                     for a,b,t in rows for order in permutations(range(3))
-                     for sign in (-1.,1.)]
-            a,b,tail = (torch.tensor([row[i] for row in cases]) for i in range(3))
-            for with_tail in (False, True):
-                with self.subTest(device=device, tail=with_tail):
-                    t = tail if with_tail else torch.zeros_like(tail)
-                    expected = torch.stack([
-                        _nearest_fp32_fraction(sum(Fraction(x)*(Fraction(y)+Fraction(z))
-                                                   for x,y,z in zip(ar,br,tr)))
-                        for ar,br,tr in zip(a.tolist(), b.tolist(), t.tolist())]).to(device)
-                    av = a.to(device).requires_grad_()
-                    bv = b.to(device).requires_grad_()
-                    result = spatial_dot3(av,bv,right_tail=t.to(device) if with_tail else None)
-                    torch.testing.assert_close(result.view(torch.int32),
-                                               expected.view(torch.int32), rtol=0, atol=0)
-                    ga,gb = torch.autograd.grad(result.sum(),(av,bv),create_graph=True)
-                    torch.testing.assert_close(ga,bv.detach(),rtol=0,atol=0)
-                    torch.testing.assert_close(gb,av.detach(),rtol=0,atol=0)
-                    torch.testing.assert_close(torch.autograd.grad(ga.sum(),bv)[0],
-                                               torch.ones_like(bv),rtol=0,atol=0)
-                    with torch.no_grad():
-                        direct = spatial_dot3(av,bv,right_tail=t.to(device) if with_tail else None)
-                    torch.testing.assert_close(direct.view(torch.int32),result.view(torch.int32),
-                                               rtol=0,atol=0)
-
-            # Mixed ordinary and wide rows: the former retain the
-            # ordinary dot.
-            av = torch.tensor([[1.,1.-2.**-24,2.**-100]],device=device)
-            bv = torch.tensor([[1.,-(1.-2.**-24),-1.],
-                               [1.,-(1.-2.**-24),1.],
-                               [1.,1.,1.]],device=device)
-            expected = torch.stack([_nearest_fp32_fraction(sum(Fraction(x)*Fraction(y)
-                                    for x,y in zip(av[0].cpu().tolist(),r)))
-                                    for r in bv.cpu().tolist()]).to(device)
-            # Only the first two lanes are exceptional. Cross the 4096
-            # candidate boundary with a noncontiguous repeated operand.
-            bv = bv.repeat(2100,1).T.contiguous().T
-            result = spatial_dot3(av,bv)
-            torch.testing.assert_close(result.view(torch.int32),
-                                       expected.repeat(2100).view(torch.int32),rtol=0,atol=0)
 
     def test_wide_nonopposite_products_in_actual_incremental_relation_bias(self):
         # Actual 6D normals and ordinary-size center coordinates. Unlike

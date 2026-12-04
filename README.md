@@ -1,8 +1,8 @@
 # RGFormer · 训练优先重构版
 
-**当前版本：** `v4.1.361 / EC-361`
+**当前版本：** `v4.1.362 / EC-362`
 
-**下一轮：** `R12 / EC-362 / v4.1.362`
+**下一轮：** `R13 / EC-363 / v4.1.363`
 
 **施工计划：** `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md`
 
@@ -108,3 +108,5 @@ data:
 每轮以生产功能为中心，缺环境时如实记录，不伪造 GPU 性能、收敛、EOS 或真实数据结果。完整施工包、Git 历史及活动文档的维护方式见 `AGENTS.md`。
 
 R09 将加权消息归约恢复为普通 FP32 广播乘法与求和，删除该路径的自定义 autograd 和专用联合 JVP/VJP；普通权重/消息梯度、forward AD、广播、非连续输入及空邻域通过专项验证，真实 CPU smoke update 与历史基线一致。旧 contraction 内部迁移继续按施工计划推进。
+
+R12 将普通三维点积恢复为 FP32 乘积与末轴求和，叉积恢复为 `torch.linalg.cross`，局部/世界投影明确使用 FP32 `torch.matmul`；普通路径不再执行点积/叉积位级补偿或专用梯度。Decoder 尚需的 `right_tail` 减法低字元计算隔离保留，不影响新普通路径。32 项直接相关 CPU 测试通过，并完成一次真实 CPU smoke AdamW/Weight EMA update；CUDA/BF16 目标设备、正式容量和真实数据仍待统一验证。

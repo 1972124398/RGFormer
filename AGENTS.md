@@ -2,15 +2,15 @@
 
 ## 当前基线
 
-- 工程版本：`4.1.361`
-- 当前生产基线：`EC-361`（历史功能基线 EC-350）
+- 工程版本：`4.1.362`
+- 当前生产基线：`EC-362`（历史功能基线 EC-350）
 - 历史功能基线 Git commit：`05d1fa1b726ef958742b2fe87722c4c689797bdc`
-- 本轮输入包 Git HEAD：`c62e599da600498a970dc9e80952f026cbcb89f1` (EC-360).
-- 最近完成：`R11 / EC-361 / v4.1.361`
-- 下一轮：`R12 / EC-362 / v4.1.362`
+- 本轮输入包 Git HEAD：`1c0b2f21e75162827f36515b447946765d29d175` (EC-360).
+- 最近完成：`R12 / EC-362 / v4.1.362`
+- 下一轮：`R13 / EC-363 / v4.1.363`
 - 唯一执行计划：`RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md`
 
-R01–R11 / EC-351–361 are complete at the code/task scope. R11 restores native FP32 Euclidean and squared distances, with the ordinary coordinate graph, native zero-distance gradient and existing chunked CGC/attention geometry paths. The scaled/half-unit helpers are retained only for the unmigrated loss consumers until R24; KNN key refinement and local statistics stay scheduled for R39–R40. The R11 construction environment has no PyTorch (both available Python interpreters), so functional tests and a new optimizer update are deferred; the historical R01–R10 successful CPU updates are unchanged and are not evidence for R11. Continue with R12 (dot, cross and projection). See PROJECT_STATUS.md, CONSTRUCTION_REPORT.md and DEFERRED_VALIDATION.md.
+R01–R12 / EC-351–362 are complete at the code/task scope. R11 restores native FP32 Euclidean and squared distances. R12 restores native FP32 dot/cross products and explicit matrix projections; the ordinary dot path is direct multiply-and-sum, while the optional subtraction-tail implementation is isolated for the not-yet-migrated Decoder relation-bias consumer. The R12 environment has PyTorch 2.10.0+cpu: 32 focused geometry/Decoder tests passed and one real CPU smoke AdamW/Weight EMA update completed. CUDA/BF16 target hardware and real data remain for unified validation. Continue with R13 (6D rotation parameterization). See PROJECT_STATUS.md, CONSTRUCTION_REPORT.md and DEFERRED_VALIDATION.md.
 
 ## 必读顺序
 

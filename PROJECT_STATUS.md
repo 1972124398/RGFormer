@@ -4,16 +4,26 @@
 
 | 项目 | 状态 |
 |---|---|
-| 工程版本 | `4.1.361` |
-| 当前生产基线 | `EC-361` |
-| 本轮输入 Git commit | `c62e599da600498a970dc9e80952f026cbcb89f1` |
-| 最近完成 | `R11 / EC-361 / v4.1.361`（代码完成，运行待验） |
-| 下一轮计划 | `R12 / EC-362 / v4.1.362` |
+| 工程版本 | `4.1.362` |
+| 当前生产基线 | `EC-362` |
+| 本轮输入 Git commit | `1c0b2f21e75162827f36515b447946765d29d175` |
+| 最近完成 | `R12 / EC-362 / v4.1.362`（代码与 CPU smoke 完成） |
+| 下一轮计划 | `R13 / EC-363 / v4.1.363` |
 | 唯一施工计划 | `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md` |
 | 正式技术规范 | `RGFormer_DESIGN_v4.1.1.md` |
 | 正式数据规范 | `RGFormer_DATA_SPEC_v1.1.1.md` |
 
-R01 已完成一次真实 CPU smoke optimizer update。未修改模型数学、网络结构、正式配置、CLI 或数据契约；版本递增用于记录计划内的训练基线施工，不代表模型已经学会。
+R01 曾建立真实 CPU smoke optimizer-update 基线；R12 当前代码任务已完成，并在 CPU 上通过 32 项直接相关测试及一次真实 smoke update。版本递增仅标识计划内施工完成，不代表模型已经从真实工业数据学会或收敛。
+
+## R12 实际施工结果
+
+- `geometry.spatial_dot3` 的普通路径恢复为 FP32 `left.float() * right.float()` 后沿末轴 `sum`，不再筛选近抵消行、不分配整数积工作区，也不使用点积专用自定义 VJP/JVP。形状末轴检查、广播、空前缀、BF16 autocast 下 FP32 计算和普通双线性一阶/前向梯度保持。
+- `right_tail` 是尚未迁移的 Decoder 历史关系投影所需的旧减法低字元数据。本轮保留其独立 `_spatial_dot3_with_tail` 兼容路径，仅显式传入该参数时进入；新普通几何调用不使用尾部恢复。Decoder 原调用与投影梯度保持，后续按计划迁移。
+- `_rotation_cross` 直接使用 FP32 `torch.linalg.cross(..., dim=-1)`，删除叉积的乘积补偿、方向恢复、自定义 VJP/JVP。`local_to_world` / `world_to_local` 明确使用 FP32 `torch.matmul`，保持 R 的列轴约定、中心平移方向及局部/世界往返。没有改动 6D 旋转单位化/退化回退算法（R13）、参数结构、正式配置或训练目标。
+- 旧公共点积极端抵消/次正规精确恢复、叉积专用高阶恢复测试退出活动测试集，改为普通 FP32 值、广播、空输入、前向 AD、一阶梯度及列轴投影测试；仍传入 `right_tail` 的 Decoder 真实关系、低字联合投影和普通梯度测试保留。
+- 32 项直接相关 CPU 测试通过（24 项 `foundation_geometry`，另 8 项 Decoder/历史投影测试）；覆盖普通 dot/cross 前后向、Forward AD、局部/世界矩阵投影、真实 Decoder tail 路径及历史关系梯度。全量 `incremental_decoder` 未完整运行；探索性运行中，两个依赖 R08 旧极端四角均值行为的历史用例仍失败（`test_history_corner_mean_finite_and_d4_consistent` 与 `test_history_corner_signed_mean_reaches_real_history_projection`），属于既有 R08 原生池化契约的测试清理范围，不归因或改动于本轮。
+- 使用 `diagnose.py train --config configs/smoke.yaml --device cpu --ema-device cpu --updates 1 --skip-generation` 完成真实 CPU smoke：`status=completed`，`sample_004`（64 有效点、1 参考板）与 `sample_005`（3 有效点、2 参考板），2 次 backward、1 次 AdamW update、Weight EMA 更新；总 loss `0.4004482925`、Plate `0.2877392918`、EOS `1.1270900369`、grad_norm `0.2804075480`。生成按要求跳过。环境为 Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，CUDA 不可用。
+- R12 普通点积/叉积不再承诺极端取消、次正规数和位级结果恢复；仍带 `right_tail` 的旧 Decoder 路径是明确的过渡保留项。目标 CUDA/BF16、正式容量、真实数据学习及自主 EOS 待统一验证。
 
 ## R11 实际施工结果
 

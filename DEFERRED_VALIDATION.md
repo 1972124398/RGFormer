@@ -42,7 +42,13 @@ Native FP32 weighted message products and reductions completed ordinary CPU valu
 
 Native FP32 affine and complementary fusion, feature-dtype grouped residual gates, independent learned group parameters, both feature input gradients, mixed/empty masks, checkpoint and disabled paths passed the focused CPU tests. One real CPU AdamW/Weight EMA update completed with baseline-matching loss and gradient norm. Public gate affine/fusion exceptional cancellation and tail/higher-AD recovery are retired, not pending validation. Geometry EMA's private composite backward remains scheduled for R47–R48. During the existing target Windows/CUDA BF16 and production-capacity runs, confirm ordinary group-gate and FP32 fusion dtype transitions, two-branch gradients and real padding behavior; no new extreme-gradient validation is requested. The full historical suite and a fresh strict-load comparison were not run. CUDA is unavailable; `plyfile` and `tensorboard` are absent, so existing target deployment/logging tasks remain open. Real learning, autonomous EOS and formal capacity remain unverified.
 
-## R11 / EC-361 · 距离与范数原生化（运行待验）
+## R12 / EC-362 · 点积、叉积与投影
+
+R12 已在 CPU 环境完成 32 项直接相关测试及一次真实 smoke AdamW/Weight EMA update。普通 dot/cross 的极端抵消、次正规位级恢复与专用高阶 AD 已按施工计划退役，不属于待验事项。仅保留的 `right_tail` 旧 Decoder 路径已由 CPU 实际关系偏置和尾部联合投影测试覆盖。后续统一验证只需在目标 Windows/CUDA BF16 与正式容量真实训练中确认：普通 FP32 dot/cross 在 autocast 下输出精度正确、局部/世界投影列轴和真实坐标梯度正确、Decoder tail 过渡路径在目标设备可运行；不需要新增极端位级矩阵。
+
+全量 `incremental_decoder` 本轮未完整运行；探索性执行中两个 EC-358 旧四角均值极端用例失败，与 R12 代码无关，需在后续整理 R08 历史测试时处理，不应将其记作 R12 失败或目标设备待验。
+
+## R11 / EC-361 · 距离与范数原生化（历史运行待验记录）
 
 R11 的生产代码与相关普通功能用例已完成；修改 Python 文件的语法编译与 Git diff 检查通过。本轮 Python 3.12.16、系统 Python 3.13.5 均在实际导入时报告 `ModuleNotFoundError: No module named 'torch'`，无法执行 PyTorch 功能测试或共用训练诊断。本轮不重复安装大型依赖或制造额外校验轮次；按照用户要求，后续环境可用（包括 R16 共用诊断）或最终统一验证时完成下列必要项：
 

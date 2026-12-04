@@ -2,6 +2,23 @@
 
 本文件只保留当前基线及最近有效 EC 的摘要。EC-347 及此前的完整施工报告、历史检查输出和旧版记录均由 Git 历史追溯，不再持续累积到活动文档。
 
+## R12 / EC-362 · 点积、叉积与投影原生化
+
+**生产变化：**
+
+- `geometry.spatial_dot3` 普通路径现在直接在 FP32 上执行逐元素乘法与末轴 `sum`。去掉 ordinary path 的 mixed-sign/tiny-risk 筛选、TwoProduct/TwoSum 与整数精确归约工作区，以及点积专用 `_SpatialDotValue` / `_SpatialDotForwardAD` 的普通调用。保持三维末轴约束、广播、空输入、FP32 autocast 边界和原生双线性 VJP/JVP。
+- 仅当旧调用显式提供 `right_tail` 时，转入隔离的 `_spatial_dot3_with_tail` 过渡路径。它仍供 Decoder 的中心差低字关系偏置使用，保留联合高/低字计算及原 live subtraction graph；没有把此 legacy 行为暴露给新普通调用。该接口待后续 Decoder 施工轮迁移。
+- `_rotation_cross` 直接执行 `torch.linalg.cross(a.float(), b.float(), dim=-1)`。删除 `_cross_value`、`_cross_direction`、`_RotationCross` 及其叉积产品补偿/自定义 VJP/JVP。`local_to_world` 与 `world_to_local` 统一显式使用 `torch.matmul`，在 FP32 上维持 `R` 列轴约定：local→world 右乘 `R.T` 并加中心，world→local 减中心后右乘 `R`。
+- 不改变 6D 旋转的单位化、轴回退与近共线选择规则（R13 专项），不改变 Plate 参数、模型 state_dict、正式配置、CLI、数据契约或训练目标。普通路径的极端抵消/次正规位级恢复与专用高阶 AD 按计划退役；`right_tail` 旧路径暂留，不提前迁移 Decoder。
+
+**实际验证：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0，CUDA 不可用。32 项直接相关 CPU 测试通过：`tests.foundation_geometry` 24 项，加 8 项真实 Decoder 历史关系/尾部投影测试；覆盖普通 dot/cross 值、广播、空输入、Forward AD、VJP、BF16 autocast、矩阵列轴往返、实际 Decoder tail 和历史关系梯度。3 组只断言普通点积旧极端取消/次正规精确恢复的测试退出活动集；保留的 tail 路径仍由实际关系与低字联合投影用例覆盖。全量 `incremental_decoder` 未完整运行；探索性执行显示两个依赖 EC-358 旧极端四角均值行为的历史测试仍失败，属于 R08 池化测试清理范围，未在本轮改动。
+
+生产代码完成后，真实 CPU smoke 完成一次完整 update：`status=completed`；抽取 `sample_004`（64 有效点、1 参考板）和 `sample_005`（3 有效点、2 参考板），2 次 backward、1 次 AdamW step、Weight EMA 已更新；总 loss `0.4004482925`、Plate `0.2877392918`、EOS `1.1270900369`、grad_norm `0.2804075480`。生成明确跳过。该结果证明小容量 CPU 训练闭环可运行，不代表模型已学习或自主 EOS。
+
+**下一轮：** R13 / EC-363 / v4.1.363，6D 旋转参数化。
+
+---
+
 ## R11 / EC-361 · 距离与范数原生化
 
 **生产变化：**

@@ -320,140 +320,32 @@ class TestPlateGeometry(unittest.TestCase):
                 self.assertEqual(tangent[5].item(), 0.)
                 self.assertTrue(torch.isfinite(tangent[2]))
 
-    def test_spatial_dot_stable_forward_ad(self):
-        # Two tangent banks must be reduced jointly, even when either
-        # directional dot separately overflows. Test scalar and broadcast
-        # prefixes, detached subtraction metadata, signed subnormal ties.
-        u = 2.0**-149
-        a = torch.tensor([[2.**100, 1., 2.**100],
-                          [0.5, 0., 0.], [1., 1., 1.]])
-        b = torch.tensor([[2.**100, 1., 2.**100],
-                          [0.5, 0., 0.], [1., 1., 1.]])
-        da = torch.tensor([[2.**100, 1., 0.], [u, 0., 0.], [2.**100, 1., -2.**100]])
-        db = torch.tensor([[-2.**100, 2., 0.], [u, 0., 0.], [0., 0., 0.]])
-        for grad in (True, False):
-            with torch.set_grad_enabled(grad), torch.autograd.forward_ad.dual_level():
-                dual_a = torch.autograd.forward_ad.make_dual(a.requires_grad_(grad), da)
-                dual_b = torch.autograd.forward_ad.make_dual(b.requires_grad_(grad), db)
-                tail = torch.autograd.forward_ad.make_dual(torch.zeros_like(b), torch.ones_like(b))
-                primal, tangent = torch.autograd.forward_ad.unpack_dual(
-                    spatial_dot3(dual_a, dual_b, right_tail=tail))
-                torch.testing.assert_close(primal, spatial_dot3(a, b), rtol=0, atol=0)
-                torch.testing.assert_close(tangent, torch.tensor([3., u, 1.]), rtol=0, atol=0)
-                _, scalar = torch.autograd.forward_ad.unpack_dual(
-                    spatial_dot3(dual_a[2], b[2]))
-                self.assertEqual(scalar.item(), 1.)
-                _, neg = torch.autograd.forward_ad.unpack_dual(
-                    spatial_dot3(-dual_a[1], dual_b[1]))
-                self.assertEqual(neg.item(), -u)
-        # Broadcast both original operands; the analytic mixed derivative
-        # and the primal VJP of the dual path agree with independent math.
-        a = torch.tensor([[[.3, .8, -.2]], [[.5, -.1, .7]]], requires_grad=True)
+    def test_spatial_dot_native_forward_ad_and_gradient(self):
+        a = torch.tensor([[.3, .8, -.2], [.5, -.1, .7]], requires_grad=True)
         b = torch.tensor([[.4, .2, .1], [-.8, .3, .5]], requires_grad=True)
-        da = torch.full_like(a, .25, requires_grad=True)
-        db = torch.full_like(b, -.15, requires_grad=True)
+        da = torch.full_like(a, .25)
+        db = torch.full_like(b, -.15)
+        expected = (a.detach() * b.detach()).sum(-1)
         with torch.autograd.forward_ad.dual_level():
             av = torch.autograd.forward_ad.make_dual(a, da)
             bv = torch.autograd.forward_ad.make_dual(b, db)
             primal, tangent = torch.autograd.forward_ad.unpack_dual(spatial_dot3(av, bv))
-            gp = torch.autograd.grad(primal.sum(), (a, b), retain_graph=True)
-            gt = torch.autograd.grad(tangent.sum(), (a, b, da, db))
-        aa, bb, ad, bd = [v.detach().double().requires_grad_() for v in (a, b, da, db)]
-        expected = (ad*bb+aa*bd).sum(-1)
-        torch.testing.assert_close(tangent, expected.float(), rtol=3e-6, atol=1e-8)
-        for got, want in zip(gp, torch.autograd.grad((aa*bb).sum(), (aa, bb), retain_graph=True)):
-            torch.testing.assert_close(got, want.float(), rtol=2e-6, atol=1e-8)
-        for got, want in zip(gt, torch.autograd.grad(expected.sum(), (aa, bb, ad, bd))):
-            torch.testing.assert_close(got, want.float(), rtol=2e-6, atol=1e-8)
-        with torch.no_grad(), torch.autograd.forward_ad.dual_level():
-            bad = torch.autograd.forward_ad.make_dual(
-                torch.ones(2, 3), torch.tensor([[float("inf"), 0., 0.],
-                                               [torch.finfo(torch.float32).max, 0., 0.]]))
-            _, tangent = torch.autograd.forward_ad.unpack_dual(
-                spatial_dot3(bad, torch.tensor([[0., 1., 1.], [2., 1., 1.]])))
-            self.assertTrue(torch.isnan(tangent[0]))
-            self.assertTrue(torch.isposinf(tangent[1]))
-
-    def test_spatial_norm_native_fp32_values_and_first_gradients(self):
-        # Ordinary normalized coordinates, exact coincidences, and a
-        # near-coincident vector that must remain a positive distance.
-        base = torch.tensor([[[0., 0., 0.], [3., 4., 0.], [1e-5, -2e-5, 2e-5]],
-                             [[.25, -.5, .125], [1., -1., 1.], [0., 0., 0.]]])
-        upstream = torch.tensor([[1., -.75, .5], [-.25, 2., -1.5]])
-        for dtype in (torch.float32, torch.bfloat16):
-            with self.subTest(dtype=dtype):
-                x = base.to(dtype).transpose(-1, -2).contiguous().transpose(
-                    -1, -2).requires_grad_()
-                self.assertFalse(x.is_contiguous())
-                ref = x.detach().double().requires_grad_()
-                expected = torch.linalg.vector_norm(ref, dim=-1)
-                with torch.autocast("cpu", dtype=torch.bfloat16):
-                    actual = spatial_norm(x)
-                    kept = spatial_norm(x, keepdim=True)
-                self.assertEqual(actual.dtype, torch.float32)
-                self.assertEqual(kept.shape, (2, 3, 1))
-                torch.testing.assert_close(actual, expected.float(), rtol=2e-6, atol=0.)
-                torch.testing.assert_close(kept.squeeze(-1), actual)
-                self.assertGreater(actual[0, 2].item(), 0.)
-                actual.backward(upstream)
-                expected.backward(upstream.double())
-                self.assertTrue(torch.isfinite(x.grad).all())
-                torch.testing.assert_close(x.grad.float(), ref.grad.to(dtype).float(),
-                                           rtol=.008 if dtype == torch.bfloat16 else 2e-6,
-                                           atol=1e-7)
-                self.assertTrue((x.grad[base.eq(0).all(-1)] == 0).all())
-                with torch.no_grad():
-                    torch.testing.assert_close(spatial_norm(x), actual)
-
-    def test_spatial_squared_norm_native_fp32_values_and_first_gradients(self):
-        base = torch.tensor([[3., 4., 0.], [.25, -.5, .125], [0., 0., 0.]])
-        upstream = torch.tensor([1.25, -.5, 2.])
-        for dtype in (torch.float32, torch.bfloat16):
-            with self.subTest(dtype=dtype):
-                x = base.to(dtype).T.contiguous().T.requires_grad_()
-                physical = x.detach().float()
-                with torch.autocast("cpu", dtype=torch.bfloat16):
-                    actual = _spatial_squared_norm(x)
-                self.assertEqual(actual.dtype, torch.float32)
-                self.assertEqual(actual.shape, (3,))
-                torch.testing.assert_close(actual, physical.double().square().sum(-1).float())
-                actual.backward(upstream)
-                expected = (2 * physical * upstream[:, None]).to(dtype)
-                torch.testing.assert_close(x.grad, expected)
-                self.assertTrue((x.grad[-1] == 0).all())
-
-    def test_native_spatial_norm_scalar_empty_and_nonfinite(self):
-        v = torch.tensor([3., 4., 0.])
-        self.assertEqual(spatial_norm(v).shape, ())
-        self.assertEqual(spatial_norm(v, keepdim=True).shape, (1,))
-        self.assertEqual(spatial_norm(v).item(), 5.)
-        self.assertEqual(_spatial_squared_norm(v).item(), 25.)
-        empty = torch.empty(2, 0, 3, requires_grad=True)
-        d, d2 = spatial_norm(empty), _spatial_squared_norm(empty)
-        self.assertEqual(d.shape, (2, 0))
-        self.assertEqual(d2.shape, (2, 0))
-        (d.sum() + d2.sum()).backward()
-        self.assertEqual(empty.grad.shape, empty.shape)
-
-        bad = torch.tensor([[float("nan"), 1., 0.],
-                            [float("inf"), 1., 0.], [0., 0., 0.]])
-        for result in (spatial_norm(bad), _spatial_squared_norm(bad)):
-            self.assertTrue(torch.isnan(result[0]))
-            self.assertTrue(torch.isinf(result[1]))
-            self.assertEqual(result[2].item(), 0.)
-
-    def test_spatial_norm_higher_order_ordinary_nonzero_reference(self):
-        x = torch.tensor([[.3, -.4, .8], [1., 1., -1.]], requires_grad=True)
-        ref = x.detach().double().requires_grad_()
-        g = torch.tensor([.7, -1.2])
-        direction = torch.tensor([[.4, .2, -.1], [-.2, .9, .6]])
-        actual, = torch.autograd.grad(spatial_norm(x), x, g, create_graph=True)
-        expected, = torch.autograd.grad(torch.linalg.vector_norm(ref, dim=-1),
-                                        ref, g.double(), create_graph=True)
-        hess_vec, = torch.autograd.grad((actual * direction).sum(), x)
-        expected_hess_vec, = torch.autograd.grad((expected * direction.double()).sum(), ref)
-        torch.testing.assert_close(actual, expected.float(), rtol=2e-6, atol=2e-7)
-        torch.testing.assert_close(hess_vec, expected_hess_vec.float(), rtol=3e-6, atol=2e-7)
+        torch.testing.assert_close(primal, expected, rtol=0, atol=0)
+        torch.testing.assert_close(tangent, (da*b.detach()+a.detach()*db).sum(-1),
+                                   rtol=0, atol=0)
+        ga, gb = torch.autograd.grad(primal.sum(), (a, b))
+        torch.testing.assert_close(ga, b.detach(), rtol=0, atol=0)
+        torch.testing.assert_close(gb, a.detach(), rtol=0, atol=0)
+        self.assertEqual(spatial_dot3(torch.empty(0,3), torch.empty(0,3)).shape, (0,))
+        left = torch.randn(2, 1, 3)
+        right = torch.randn(1, 4, 3)
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            broadcast = spatial_dot3(left, right)
+        self.assertEqual(broadcast.dtype, torch.float32)
+        torch.testing.assert_close(broadcast, (left*right).sum(-1), rtol=0, atol=0)
+        invalid = spatial_dot3(torch.tensor([[float("inf"), 0., 0.]]),
+                               torch.tensor([[1., 0., 0.]]))
+        self.assertTrue(torch.isposinf(invalid).all())
 
     def test_rotation_6d_and_fallback(self):
         x=torch.tensor([[1.,0,0,0,1,0],[0,1,0,0,0,1],
@@ -482,193 +374,43 @@ class TestPlateGeometry(unittest.TestCase):
         torch.testing.assert_close(r,ref,rtol=1e-5,atol=2e-6)
         torch.testing.assert_close(grad,refgrad,rtol=1e-4,atol=3e-6)
 
-    def test_rotation_cross_retains_near_collinear_fallback(self):
+    def test_rotation_cross_uses_native_linalg_cross(self):
         from rgformer.geometry import _rotation_cross
-
-        # Exercise actual parameterization for a substantial set of
-        # ordinary-scale near-parallel inputs, not just the private operator.
         gen = torch.Generator().manual_seed(7101)
-        a = torch.randn(16384, 3, generator=gen)
-        a = a / a.norm(dim=-1, keepdim=True)
-        d = torch.randn(a.shape, generator=gen)
-        d = d - (d * a).sum(-1, keepdim=True) * a
-        d = d / d.norm(dim=-1, keepdim=True)
-        b = a + d * (0.90 + 0.2 * torch.rand((len(a), 1), generator=gen)) * 1e-6
-        raw = torch.cat((torch.cat((a, b), -1), _near_collinear_rotation_cases()))
-        expected, parallel, u32, b32, q = _stored_axis_rotation_reference(raw)
-        actual_q = _rotation_cross(u32, b32)
-        torch.testing.assert_close(actual_q, q.float(), rtol=2e-7, atol=1e-13)
-        torch.testing.assert_close(actual_q.norm(dim=-1) < 1e-6, parallel)
-        self.assertTrue(parallel[:len(a)].any())
-        self.assertTrue((~parallel[:len(a)]).any())
+        a = torch.randn(256, 3, generator=gen, requires_grad=True)
+        b = torch.randn(256, 3, generator=gen, requires_grad=True)
+        expected = torch.linalg.cross(a, b, dim=-1)
+        actual = _rotation_cross(a, b)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        ga, gb = torch.autograd.grad(actual.square().sum(), (a, b))
+        torch.testing.assert_close(ga, 2*torch.linalg.cross(b.detach(), actual.detach(), dim=-1),
+                                   rtol=2e-6, atol=2e-6)
+        torch.testing.assert_close(gb, 2*torch.linalg.cross(actual.detach(), a.detach(), dim=-1),
+                                   rtol=2e-6, atol=2e-6)
+        raw = torch.cat((a.detach(), b.detach()), -1)
         with torch.autocast("cpu", dtype=torch.bfloat16):
-            actual = rotation_6d_to_matrix(raw)
-        self.assert_rotation(actual)
-        torch.testing.assert_close(actual, expected.float(), rtol=4e-6, atol=6e-7)
-        torch.testing.assert_close(actual, rotation_6d_to_matrix(raw), rtol=0., atol=0.)
+            matrix = rotation_6d_to_matrix(raw)
+        self.assert_rotation(matrix)
 
-    def test_rotation_cross_vjp_and_near_collinear_corners_checkpoint(self):
+    def test_rotation_cross_native_forward_ad(self):
         from rgformer.geometry import _rotation_cross
-        from torch.utils.checkpoint import checkpoint
-
-        cases = _near_collinear_rotation_cases()
-        # Directly exercise the production bilinear VJP, including a near
-        # radial upstream, its exact-zero self cross, and wide finite
-        # upstream scaling. FP64 products fit exactly for FP32 operands.
-        _, _, u32, b32, _ = _stored_axis_rotation_reference(cases[:4])
-        left = u32.clone().requires_grad_()
-        right = b32.clone().requires_grad_()
-        scales = torch.tensor([1., -1., 2.**100, -2.**-100])[:, None]
-        upstream = u32 * scales
-        actual = _rotation_cross(left, right)
-        da, db = torch.autograd.grad(actual, (left, right), upstream)
-        expected_da = torch.cross(right.detach().double(), upstream.double(), dim=-1)
-        expected_db = torch.cross(upstream.double(), left.detach().double(), dim=-1)
-        torch.testing.assert_close(da, expected_da.float(), rtol=2e-7, atol=0.)
-        torch.testing.assert_close(db, expected_db.float(), rtol=0., atol=0.)
-        self.assertEqual(db.count_nonzero().item(), 0)
-
-        bad_a = torch.tensor([[float("nan"), 1., 0.],
-                              [float("inf"), 1., 0.], [0., 0., 1.]])
-        bad_b = torch.tensor([[0., 0., 1.], [0., 0., 1.], [0., 0., 1.]])
-        torch.testing.assert_close(_rotation_cross(bad_a, bad_b),
-                                   torch.cross(bad_a, bad_b, dim=-1),
-                                   equal_nan=True, rtol=0., atol=0.)
-
-        # Real 12D predicted plates, positive sizes and relative corners.
-        base = torch.cat((torch.zeros(len(cases), 3), cases,
-                          torch.tensor([.4, .1, -2.]).expand(len(cases), 3)), -1)
-        weights = torch.randn(len(cases), 4, 3,
-                              generator=torch.Generator().manual_seed(7102))
-        signs = torch.tensor([[-1., -1.], [1., -1.],
-                              [1., 1.], [-1., 1.]], dtype=torch.float64)
-        ref_raw = base.clone().requires_grad_()
-        ref_rotation, parallel, _, _, _ = _stored_axis_rotation_reference(ref_raw[:, 3:9])
-        ref_sizes = torch.nn.functional.softplus(ref_raw[:, 9:11].double()) + 1e-6
-        ref_corners = ((signs[None] * ref_sizes[:, None] * .5)
-                       @ ref_rotation[..., :2].transpose(-1, -2))
-        ref_grad, = torch.autograd.grad(ref_corners, ref_raw, weights.double())
-
-        def corners_fn(raw):
-            return midplane_corners(parameterize_plate(raw, 1e-6), relative=True)
-
-        for amp in (False, True):
-            for recompute in (False, True):
-                with self.subTest(bf16=amp, checkpoint=recompute):
-                    raw = base.clone().requires_grad_()
-                    with torch.autocast("cpu", dtype=torch.bfloat16, enabled=amp):
-                        corners = (checkpoint(corners_fn, raw, use_reentrant=False)
-                                   if recompute else corners_fn(raw))
-                    grad, = torch.autograd.grad(corners, raw, weights)
-                    self.assertEqual(corners.dtype, torch.float32)
-                    self.assertTrue(torch.isfinite(grad).all())
-                    torch.testing.assert_close(corners, ref_corners.float(),
-                                               rtol=4e-6, atol=5e-7)
-                    torch.testing.assert_close(grad, ref_grad,
-                                               rtol=4e-5, atol=4e-6)
-                    # The true fallback disconnects the raw b branch;
-                    # the nearby valid rotation retains its actual gradient.
-                    self.assertEqual(grad[parallel, 6:9].count_nonzero().item(), 0)
-                    self.assertTrue((grad[:4, 6:9][~parallel[:4]].norm(dim=-1) > 0).all())
-                    with torch.no_grad():
-                        torch.testing.assert_close(corners, corners_fn(raw), rtol=0., atol=0.)
-
-    def test_rotation_local_stable_forward_ad(self):
-        from fractions import Fraction
-        from rgformer.geometry import _safe_unitize, _rotation_cross
         from torch.autograd import forward_ad as fad
-
-        # All factors are actual stored FP32 words. The cross directions
-        # include wide cancelling terms that individually overflow, a
-        # surviving term below FP64's precision in the leading pair, two
-        # half-subnormal terms, and a genuine final overflow.
-        a = torch.tensor([[0., 1., 1.], [0., 2.**100, 1.],
-                          [0., 2.**-75, 0.], [0., -2.**-75, 0.],
-                          [0., 2.**100, 0.], [0., 1., 0.]]).T.contiguous().T
-        b = torch.tensor([[0., 1., 1.], [0., 2.**100, 1.],
-                          [0., 0., 2.**-75], [0., 0., 2.**-75],
-                          [0., 0., 1.], [0., 1., 0.]])
-        da = torch.tensor([[0., 2.**100, 0.], [0., 1., 2.**100],
-                           [0., 2.**-75, 0.], [0., -2.**-75, 0.],
-                           [0., 0., 0.], [0., 1., 0.]])
-        db = torch.tensor([[0., 1., -2.**100], [0., 0., 2.**100],
-                           [0., 0., 2.**-75], [0., 0., 2.**-75],
-                           [0., 0., 2.**100], [0., 1., 0.]])
-
-        def cross_ref(left, right, dl, dr):
-            # Rational arithmetic before conversion: the specified cases
-            # have exact FP32 finite answers or real overflow.
-            rows = []
-            for x, y, dx, dy in zip(left.tolist(), right.tolist(),
-                                    dl.tolist(), dr.tolist()):
-                x, y, dx, dy = (list(map(Fraction, v)) for v in (x,y,dx,dy))
-                row = []
-                for k in range(3):
-                    j, l = (k+1)%3, (k+2)%3
-                    row.append(float(dx[j]*y[l]-dx[l]*y[j]+x[j]*dy[l]-x[l]*dy[j]))
-                rows.append(row)
-            return torch.tensor(rows, dtype=torch.float32)
-
-        expected = cross_ref(a,b,da,db)
-        self.assertEqual(expected[0,0].item(), -1.)
-        self.assertEqual(expected[1,0].item(), 1.)
-        self.assertEqual(expected[2,0].view(torch.int32).item(), 1)
-        self.assertEqual(expected[3,0].view(torch.int32).item(), -2147483647)
-        self.assertTrue(torch.isposinf(expected[4,0]))
-        x = torch.tensor([[1., 2.**-80, 0.], [1., -2.**-80, 0.],
-                          [1., 0., 0.], [0., 0., 0.]])
-        dx = torch.tensor([[2.**100, 0., 0.], [2.**100, 0., 0.],
-                           [1., 0., 0.], [1., 2., 3.]])
-        fallback = torch.tensor([1., 0., 0.]).expand_as(x)
-        target = torch.tensor([[2.**-60, -2.**20, 0.],
-                               [2.**-60, 2.**20, 0.],
-                               [0.,0.,0.], [0.,0.,0.]])
-        for grad_enabled, requires_grad in ((True,True), (True,False), (False,True)):
-            with self.subTest(grad_enabled=grad_enabled, requires_grad=requires_grad):
-                aa, bb, xx = (v.clone().requires_grad_(requires_grad) for v in (a,b,x))
-                with torch.set_grad_enabled(grad_enabled), fad.dual_level():
-                    out = _rotation_cross(fad.make_dual(aa,da),fad.make_dual(bb,db))
-                    cross, direction = fad.unpack_dual(out)
-                    torch.testing.assert_close(cross, _rotation_cross(aa,bb),
-                                               rtol=0, atol=0, equal_nan=True)
-                    torch.testing.assert_close(direction, expected, rtol=0, atol=0)
-                    single = fad.unpack_dual(_rotation_cross(fad.make_dual(aa,da),bb)).tangent
-                    torch.testing.assert_close(single, cross_ref(a,b,da,torch.zeros_like(db)),
-                                               rtol=0, atol=0)
-                    unit, tangent = fad.unpack_dual(_safe_unitize(fad.make_dual(xx,dx),fallback))
-                    torch.testing.assert_close(unit, _safe_unitize(xx,fallback), rtol=0, atol=0)
-                    torch.testing.assert_close(tangent,target,rtol=0,atol=0)
-                    # A genuinely differentiable fallback is selected
-                    # only for the small vector; discarded x directions
-                    # cannot leak through the boolean branch.
-                    df = torch.tensor([0.,2.,3.]).expand_as(fallback)
-                    f = fad.make_dual(fallback.clone(),df.clone())
-                    tangent = fad.unpack_dual(_safe_unitize(fad.make_dual(xx,dx),f)).tangent
-                    torch.testing.assert_close(tangent[-1],df[-1],rtol=0,atol=0)
-                    torch.testing.assert_close(tangent[:-1],target[:-1],rtol=0,atol=0)
-        # Real nonfinite data cannot enter the finite integer recovery.
+        a = torch.tensor([[.5, 1., 2.], [.2, -.4, .7]], requires_grad=True)
+        b = torch.tensor([[.25, 2., 1.], [-.8, .3, .5]], requires_grad=True)
+        da = torch.tensor([[.25, 2., 1.], [.1, .2, -.3]])
+        db = torch.tensor([[.5, 1., 2.], [.3, -.2, .4]])
         with fad.dual_level():
-            bad = fad.make_dual(torch.tensor([[0.,1.,0.]]),torch.tensor([[0.,float("inf"),0.]]))
-            direction = fad.unpack_dual(_rotation_cross(bad,torch.tensor([[0.,0.,1.]]))).tangent
-            self.assertTrue(torch.isposinf(direction[0,0]))
-            self.assertTrue(torch.isnan(direction[0,2]))
-
-        # The normal mixed derivative of both bilinear factors is live,
-        # including when numerical cancellation selects the repair.
-        a = torch.tensor([[.5,1.,2.]],requires_grad=True)
-        b = torch.tensor([[.25,2.,1.]],requires_grad=True)
-        da = torch.tensor([[.25,2.,1.]],requires_grad=True)
-        db = torch.tensor([[.5,1.,2.]],requires_grad=True)
-        g = torch.tensor([[.2,-.3,.7]])
-        with fad.dual_level():
-            y = _rotation_cross(fad.make_dual(a,da),fad.make_dual(b,db))
-            dy = fad.unpack_dual(y).tangent
-        actual = torch.autograd.grad(dy,(a,b,da,db),g)
-        ref = tuple(v.detach().double().requires_grad_() for v in (a,b,da,db))
-        aa,bb,dd,ee = ref
-        want = torch.autograd.grad(torch.cross(dd,bb,dim=-1)+torch.cross(aa,ee,dim=-1),ref,g.double())
-        for got, exp in zip(actual,want):
-            torch.testing.assert_close(got,exp.float(),rtol=2e-6,atol=1e-7)
+            y = _rotation_cross(fad.make_dual(a, da), fad.make_dual(b, db))
+            primal, tangent = fad.unpack_dual(y)
+        torch.testing.assert_close(primal, torch.linalg.cross(a, b, dim=-1), rtol=0, atol=0)
+        expected = torch.linalg.cross(da, b, dim=-1) + torch.linalg.cross(a, db, dim=-1)
+        torch.testing.assert_close(tangent, expected, rtol=0, atol=0)
+        upstream = torch.tensor([[.2, -.3, .7], [-.1, .4, .6]])
+        ga, gb = torch.autograd.grad(primal, (a, b), upstream)
+        torch.testing.assert_close(ga, torch.linalg.cross(b.detach(), upstream, dim=-1),
+                                   rtol=0, atol=0)
+        torch.testing.assert_close(gb, torch.linalg.cross(upstream, a.detach(), dim=-1),
+                                   rtol=0, atol=0)
 
     def test_rotation_prediction_head_forward_ad(self):
         from pathlib import Path

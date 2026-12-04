@@ -528,12 +528,12 @@ def take_plates(plates: Plate, indices: torch.Tensor) -> Plate:
 def local_to_world(plate: Plate, points: torch.Tensor) -> torch.Tensor:
     """Local points [...,K,3] to world; R stores column axes."""
     with fp32(points):
-        return points.float() @ plate.rotation.float().transpose(-1, -2) + plate.center.float().unsqueeze(-2)
+        return torch.matmul(points.float(), plate.rotation.float().transpose(-1, -2)) + plate.center.float().unsqueeze(-2)
 
 
 def world_to_local(plate: Plate, points: torch.Tensor) -> torch.Tensor:
     with fp32(points):
-        return (points.float() - plate.center.float().unsqueeze(-2)) @ plate.rotation.float()
+        return torch.matmul(points.float() - plate.center.float().unsqueeze(-2), plate.rotation.float())
 
 
 def _recover_product_pair(left: torch.Tensor, right: torch.Tensor,
@@ -916,8 +916,8 @@ class _SpatialDotForwardAD(torch.autograd.Function):
             return _spatial_dot_direction(a, b, da, db)
 
 
-def spatial_dot3(left: torch.Tensor, right: torch.Tensor, *,
-                 right_tail: torch.Tensor | None = None) -> torch.Tensor:
+def _spatial_dot3_with_tail(left: torch.Tensor, right: torch.Tensor, *,
+                            right_tail: torch.Tensor) -> torch.Tensor:
     """FP32 three-component dot, protecting finite near cancellation.
 
     The absolute normal projections used by the historical relation bias
@@ -1058,117 +1058,29 @@ def spatial_dot3(left: torch.Tensor, right: torch.Tensor, *,
         return corrected
 
 
-def _cross_value(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-    """Three-dimensional FP32 cross product with close determinants repaired.
+def spatial_dot3(left: torch.Tensor, right: torch.Tensor, *,
+                 right_tail: torch.Tensor | None = None) -> torch.Tensor:
+    """Return the FP32 three-vector dot product with native autograd.
 
-    A native cross product may round the two products separately (or fuse
-    only one). Near collinearity this error can dominate the small determinant
-    and change the DESIGN's strict fallback decision. Use the same finite,
-    normal product-pair compensation as the rotated rectangle corners.
-    Retain native arithmetic for all other components, including nonfinite
-    inputs and truly out-of-range products.
+    Ordinary callers use the direct multiply-and-reduce formula.  The
+    optional subtraction tail remains isolated for the legacy Decoder
+    relation-bias path until its planned migration; it is not used by new
+    geometry/projection callers.
     """
-    ordinary = torch.cross(a, b, dim=-1)
-    # For component i, j=i+1 and k=i+2 (cyclic): a_j*b_k - a_k*b_j.
-    left = torch.stack((a.roll(-1, -1), a.roll(1, -1)), dim=-1)
-    right = torch.stack((b.roll(1, -1), b.roll(-1, -1)), dim=-1)
-    p0, p1 = (left * right).unbind(-1)
-    ap0, ap1 = p0.abs(), p1.abs()
-    smaller = torch.minimum(ap0, ap1)
-    near = (torch.isfinite(p0) & torch.isfinite(p1)
-            & (torch.signbit(p0) == torch.signbit(p1))
-            & (smaller >= torch.finfo(torch.float32).tiny)
-            & ((ap0 - ap1).abs() <= smaller))
-    recovered = _recover_product_pair(left, right, near, True)
-    return torch.where(near, recovered, ordinary)
-
-
-def _cross_direction(a, b, da, db):
-    """Bilinear JVP with joint signed products before selected rounding.
-
-    Each component is da_j*b_k - da_k*b_j + a_j*db_k - a_k*db_j.
-    A separately rounded pair of crosses can lose the residual, form
-    Inf-Inf or drop two half-subnormal contributions. Keep the ordinary
-    analytic expression live; repair selected lanes from the stored
-    factors using the shared bounded FP32 product accumulator.
-    """
-    factors = []
-    products = []
-    for left, right in ((da, b), (a, db)):
-        if left is None or right is None:
-            continue
-        l = torch.stack((left.roll(-1, -1), -left.roll(1, -1)), -1)
-        r = torch.stack((right.roll(1, -1), right.roll(-1, -1)), -1)
-        factors.extend((l, r))
-        products.append(l * r)
-    if not products:
-        return torch.zeros_like(a)
-    ordinary = products[0].sum(-1)
-    if len(products) == 2:
-        ordinary = ordinary + products[1].sum(-1)
-    # Metadata only: the exact accumulator rejects genuinely nonfinite
-    # factors, retaining the ordinary result for those components.
-    info = torch.finfo(torch.float32)
-    with torch.no_grad():
-        magnitude = torch.cat([p.detach().abs() for p in products], -1)
-        mass = magnitude.sum(-1)
-        result = ordinary.detach().abs()
-        # A nonzero pair rounded to a subnormal/zero can affect the
-        # final rounding even if another contribution is normal.
-        tiny_product = torch.zeros_like(result, dtype=torch.bool)
-        for l, r, p in zip(factors[::2], factors[1::2], products):
-            # Stored-word nonzero also recognizes subnormals on FTZ
-            # devices; actual nonfinite values are handled downstream.
-            ln = _stored_fp32_nonzero(l)
-            rn = _stored_fp32_nonzero(r)
-            tiny_product |= (ln & rn & (p.detach().abs() < info.tiny)).any(-1)
-        candidates = (tiny_product | ~torch.isfinite(mass)
-                      | ~torch.isfinite(result)
-                      | ((mass > 0) & (result <= mass / 3))
-                      | (result >= 2.0 ** 127))
-    return _repair_selected_product_sum(ordinary, candidates, *factors)
-
-
-class _RotationCross(torch.autograd.Function):
-    """Bilinear cross product; analytic VJP/JVP independent of rounding."""
-
-    @staticmethod
-    def forward(ctx, a, b):
-        ctx.save_for_backward(a, b)
-        ctx.save_for_forward(a, b)
-        ctx.set_materialize_grads(False)
-        return _cross_value(a, b)
-
-    @staticmethod
-    def backward(ctx, grad_output):
-        if grad_output is None:
-            return None, None
-        a, b = ctx.saved_tensors
-        with fp32(a):
-            # g·(da×b + a×db) = da·(b×g) + db·(g×a).
-            # Reuse the compensated operation for finite cancelling VJPs;
-            # apply recursively only through autograd when a higher
-            # derivative is requested. No derivative of the numerical
-            # selection or of the mantissa decomposition is introduced.
-            da = _rotation_cross(b, grad_output) if ctx.needs_input_grad[0] else None
-            db = _rotation_cross(grad_output, a) if ctx.needs_input_grad[1] else None
-        return da, db
-
-    @staticmethod
-    def jvp(ctx, da, db):
-        a, b = ctx.saved_tensors
-        with fp32(a):
-            return _cross_direction(a, b, da, db)
+    if left.shape[-1] != 3 or right.shape[-1] != 3:
+        raise ValueError("spatial_dot3 requires three-component vectors")
+    if right_tail is not None:
+        if right_tail.shape != right.shape:
+            raise ValueError("spatial_dot3 right_tail must match right")
+        return _spatial_dot3_with_tail(left, right, right_tail=right_tail)
+    with fp32(left):
+        return (left.float() * right.float()).sum(dim=-1)
 
 
 def _rotation_cross(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-    # Internal equal-shape FP32 vectors; all callers are inside the explicit
-    # geometry FP32 context. The backward also enters that context.
-    if (torch.is_grad_enabled() and (a.requires_grad or b.requires_grad)
-            or torch.autograd.forward_ad.unpack_dual(a).tangent is not None
-            or torch.autograd.forward_ad.unpack_dual(b).tangent is not None):
-        return _RotationCross.apply(a, b)
-    return _cross_value(a, b)
+    """Native FP32 3D cross product used by rotation parameterization."""
+    with fp32(a):
+        return torch.linalg.cross(a.float(), b.float(), dim=-1)
 
 
 def _corner_diagonals(half_extent: torch.Tensor, axes: torch.Tensor):
