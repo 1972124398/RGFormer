@@ -2,6 +2,18 @@
 
 本文件只保留当前基线及最近有效 EC 的摘要。EC-347 及此前的完整施工报告、历史检查输出和旧版记录均由 Git 历史追溯，不再持续累积到活动文档。
 
+## R64 / EC-414 · 正式评价事务与独立评价
+
+**生产变化：** R64 将正式 raw/EMA 与独立已加载权重评价收敛到同一 `_evaluation_transaction`：共享固定槽位执行、RNG、模型 runtime/逐模块模式/matmul precision、独立 reader 与 loader 生命周期；正式边界独立保存 CPU raw/EMA，并在 EMA 部分加载失败、raw 评分或取消时原位恢复 raw，不替换 optimizer 所持参数；独立评价不复制权重。共用 `evaluation_failure` 保留实际诊断行、主异常与恢复附注；任一恢复失败或恢复期间取消均不返回可发布报告。独立 checkpoint 的外部 YAML 仍只选数据库，同 ID 复用固定身份、异 ID 按保存 seed 重选；JSON 保持共享几何公式与独立输出职责。固定 K、指标、best 规则、正式配置、网络、CLI、schema 不变。
+
+原 `_fixed_evaluation` 仅执行有序槽位，事务统一拥有诊断行直至完成 loader、runtime、raw 与 RNG 恢复。独立 reader 使用既有 SnapshotIndex 上下文；先停止实际 iterator，再关闭 reader，异常时清除当前 batch/sample 与 iterator 引用，主异常不被清理异常覆盖。复用 generation_session，不重复设置或恢复模型 runtime、冻结子模块模式或全局精度。正式 raw 评分仍恢复 persistent buffer；EMA 部分复制中断同样触发 raw 严格原位恢复。独立 checkpoint 的外层索引关闭仍在成功发布之前，诊断写失败不覆盖主异常。无外部 run 续训承诺；不保存 optimizer、采样器或 RNG 续训状态。
+
+**实际功能证据：** Linux / Python 3.13.5 / CPU PyTorch，最终执行 `python -m unittest -q tests.fixed_evaluation tests.checkpoint_files`，31 项中 30 通过、1 项目标 CUDA BF16 跳过、0 失败（unittest 20.656 s，退出码 0）。覆盖实际短训练两次 optimizer update、四个固定样本的真实编码/增量生成和 CPU 几何（仅 EOS logits 受控，不是自主学习证明）、raw/EMA 快照独立性、原位参数和 optimizer 状态、冻结模式/runtime/matmul precision/RNG 恢复、真实部分 EMA 加载中断、raw/RNG 恢复期间取消、恢复失败诊断行、loader 提前结束及输入失败、已有权重保护、真实权重往返、独立同/异数据库及 JSON 输出占用保护。宿主 spreadsheet warmup 警告不影响 RGFormer 测试结果。
+
+**边界与待验：** CPU 真实短训练及独立评价功能证据不等于真实工业自主 EOS、收敛、正式容量或 GPU 资源验收；CUDA/BF16、Windows worker、真实 TensorBoard/第三方 PLY 读回及真实工业独立部署继续按 DEFERRED_VALIDATION.md 统一验证。未重跑整仓历史套件。未改生成核心，R65 仍为下一轮。
+
+**下一轮：** R65 / EC-415 / v4.1.415，统一自主生成。
+
 ## R63 / EC-413 · 固定评价集合与统计归约
 
 R63 将固定评价单样本失败记录统一到 `_failed`：输入/传输错误保留已知 reference_count 与未知 prediction_count，非 EOS 保留实际终止及已提交 ADD 数但不评分前缀；CPU 几何异常保留真实 EOS，取消仍使整体评价无效。固定集合严格保留全部 K 个有序身份；loader 提前结束直接中止，不补抽。`reduce_fixed_samples` 一次分类累计实际 EOS、空 EOS、非空成功、少/等/多及成对有效距离，C/Q/逐对象 F/可选 IoU 以固定 K 为分母，距离使用共同有效样本数，真实零保留、未定义为 null。均值直接用标准库 binary64 `math.fsum` 除以分母，删除 `frexp`/`ldexp` 指数补偿；归约非有限或普通求和溢出时整体失败，不发布虚假指标。归约与排序共享完整固定槽位边界；best 仍按 Python round 后 F、非空成功率、负归一化距离依次比较，缺失距离最末、无成功不选优、完全同分不替换，IoU/板数不参与。正式规范、模型、采样、阈值、几何算法、训练配置和公开 schema 保持；R64 的恢复事务未提前迁移。
@@ -1128,4 +1140,4 @@ python diagnose.py train --config "configs/smoke.yaml" --device cpu --ema-device
 
 ## 当前施工判断
 
-EC-412 是当前代码基线（R62 可选材料 IoU 积分完成）；EC-350 为本计划历史功能基线。80 项直接 CPU 评价功能方法通过，R57–R62 的直径、表面、材料数学及分块/归约迁移已完成。R63–R80 尚未施工；退役的精确体积指数归约与多级材料证书不列为欠验。R63 继续固定评价集合与统计归约。真实工业完整评价时间/RSS、目标 Windows/CUDA、正式容量、真实工业学习及部署仍待统一验收；后续按唯一 v4.1 计划推进，重心为实际功能与可用性。
+EC-414 是当前生产基线（R64 正式评价事务与独立评价完成），EC-350 为本计划历史功能基线。R01–R64 已完成，R65–R80 尚未施工。真实工业整评价时间/RSS、目标 Windows/CUDA、正式容量、真实学习、自主 EOS 和部署仍待统一验收。下一轮 R65 / EC-415 / v4.1.415，统一自主生成。

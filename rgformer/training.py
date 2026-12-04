@@ -503,7 +503,7 @@ def run_checkpoint_evaluation(
     """
     from .checkpoint import load_checkpoint_model
     from .config import load_checkpoint_database
-    from .evaluation import evaluate_fixed, EvaluationAborted, EvaluationCancelled
+    from .evaluation import evaluate_fixed, evaluation_failure, EvaluationCancelled
     from .export import reserve_evaluation_directory, write_json_result
     from .generation import eos_logit_threshold
 
@@ -545,14 +545,8 @@ def run_checkpoint_evaluation(
                 # An invalid database/fixed identity set cannot be represented
                 # as a sample-level failure of an established evaluation.
                 raise
-            if isinstance(exc, (EvaluationAborted, EvaluationCancelled)):
-                error = exc
-            else:
-                cls = EvaluationCancelled if isinstance(exc, KeyboardInterrupt) else EvaluationAborted
-                error = cls(f"{type(exc).__name__}: {exc}", source,
-                            report.samples if report is not None else ())
-                for note in getattr(exc, "__notes__", ()):
-                    error.add_note(note)
+            error = evaluation_failure(exc, source,
+                                       report.samples if report is not None else ())
             # Even if all rows ran, failed index cleanup/cancellation makes them
             # diagnostic only. A failed diagnostic write must not replace the
             # execution failure (especially KeyboardInterrupt).

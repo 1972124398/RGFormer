@@ -1,12 +1,14 @@
 # RGFormer · 训练优先重构版
 
-**当前版本：** `v4.1.413 / EC-413`
+**当前版本：** `v4.1.414 / EC-414`
 
-**下一轮：** `R64 / EC-414 / v4.1.414`
+**下一轮：** `R65 / EC-415 / v4.1.415`
 
 **施工计划：** `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md`
 
 RGFormer 是面向归一化工业点云与配对矩形板件参考模型的训练、评价和独立推理工程。本包以 EC-350 为功能基线，接下来按 80 轮计划精简过度工程化实现，并以真实训练和可用性为目标。
+
+R64 将正式 raw/EMA 与独立已加载权重评价收敛到同一 `_evaluation_transaction`：共享固定槽位执行、RNG、模型 runtime/逐模块模式/matmul precision、独立 reader 与 loader 生命周期；正式边界独立保存 CPU raw/EMA，并在 EMA 部分加载失败、raw 评分或取消时原位恢复 raw，不替换 optimizer 所持参数；独立评价不复制权重。共用 `evaluation_failure` 保留实际诊断行、主异常与恢复附注；任一恢复失败或恢复期间取消均不返回可发布报告。独立 checkpoint 的外部 YAML 仍只选数据库，同 ID 复用固定身份、异 ID 按保存 seed 重选；JSON 保持共享几何公式与独立输出职责。固定 K、指标、best 规则、正式配置、网络、CLI、schema 不变。 30 项直接 CPU 功能方法通过、1 CUDA 跳过；目标环境与真实工业数据仍待统一验收。
 
 R63 将固定评价单样本失败记录统一到 `_failed`：输入/传输错误保留已知 reference_count 与未知 prediction_count，非 EOS 保留实际终止及已提交 ADD 数但不评分前缀；CPU 几何异常保留真实 EOS，取消仍使整体评价无效。固定集合严格保留全部 K 个有序身份；loader 提前结束直接中止，不补抽。`reduce_fixed_samples` 一次分类累计实际 EOS、空 EOS、非空成功、少/等/多及成对有效距离，C/Q/逐对象 F/可选 IoU 以固定 K 为分母，距离使用共同有效样本数，真实零保留、未定义为 null。均值直接用标准库 binary64 `math.fsum` 除以分母，删除 `frexp`/`ldexp` 指数补偿；归约非有限或普通求和溢出时整体失败，不发布虚假指标。归约与排序共享完整固定槽位边界；best 仍按 Python round 后 F、非空成功率、负归一化距离依次比较，缺失距离最末、无成功不选优、完全同分不替换，IoU/板数不参与。正式规范、模型、采样、阈值、几何算法、训练配置和公开 schema 保持；R64 的恢复事务未提前迁移。 固定评价与直接 checkpoint 消费者共 17 项 CPU 通过、1 项 CUDA 跳过；真实工业与目标设备仍待统一验收。
 

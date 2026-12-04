@@ -89,19 +89,17 @@ def _validate_source(index, source, rules):
 
 @contextmanager
 def _evaluation_rng(seed, device):
-    """Isolate all main-process model RNGs, including loader/setup failures."""
+    """Isolate main-process model RNGs, including setup and restoration."""
     py = random.getstate()
     np_state = np.random.get_state()
     cpu = torch.get_rng_state()
-    # The production device is one CUDA GPU. Preserve all CUDA generators
-    # if CUDA has been used (even for a CPU diagnostic in that process).
-    use_cuda = device.type == "cuda" or torch.cuda.is_initialized()
-    cuda = torch.cuda.get_rng_state_all() if use_cuda else None
+    # Preserve all initialized CUDA generators, even for a CPU diagnostic.
+    cuda = (torch.cuda.get_rng_state_all()
+            if device.type == "cuda" or torch.cuda.is_initialized() else None)
     failure = None
     try:
         random.seed(seed)
         np.random.seed(seed % (1 << 32))
-        # CPU default generator only; do not lazily seed unrelated devices.
         torch.random.default_generator.manual_seed(seed)
         if cuda is not None:
             torch.cuda.manual_seed_all(seed)
@@ -110,52 +108,43 @@ def _evaluation_rng(seed, device):
         failure = exc
         raise
     finally:
-        # Attempt every restore even when the CUDA context or another RNG
-        # fails. An unsafe restore must not make a report eligible for saving.
-        actions = []
+        actions = [
+            ("CPU Torch RNG restoration", lambda: torch.set_rng_state(cpu)),
+            ("NumPy RNG restoration", lambda: np.random.set_state(np_state)),
+            ("Python RNG restoration", lambda: random.setstate(py)),
+        ]
         if cuda is not None:
-            actions.append(("CUDA RNG", lambda: torch.cuda.set_rng_state_all(cuda)))
-        actions.extend((
-            ("CPU Torch RNG", lambda: torch.set_rng_state(cpu)),
-            ("NumPy RNG", lambda: np.random.set_state(np_state)),
-            ("Python RNG", lambda: random.setstate(py)),
-        ))
-        restore_actions(((f"{name} restoration", restore) for name, restore in actions),
-                        failure)
+            actions.insert(0, ("CUDA RNG restoration",
+                               lambda: torch.cuda.set_rng_state_all(cuda)))
+        restore_actions(actions, failure)
 
 
 @contextmanager
 def _evaluation_batches(index, source, inference, config):
-    # Separate index/connection lifecycle: never close or alter the live
-    # training iterator's index or consume its generator.
-    dataset = loader = iterator = own_index = None
-    failure = None
-    try:
-        own_index = index.new_reader()
-        data = inference["data"]
-        dataset = EvaluationDataset(own_index, data["num_points"],
-                                    data["sampling"]["grid_resolution"],
-                                    inference["sampling_seed"], source)
-        loader = make_eval_loader(dataset, config["loader"], config["rules"]["seed"])
-        iterator = iter(loader)
-        yield iterator
-    except BaseException as exc:
-        failure = exc
-        raise
-    finally:
-        def close_iterator():
-            shutdown = getattr(iterator, "_shutdown_workers", None)
-            if shutdown is not None:
-                shutdown()
-
+    # The live training index and its sampling generator are not owned here.
+    # Close the separate reader after its iterator, including setup failures.
+    with index.new_reader() as own_index:
+        dataset = loader = iterator = shutdown = None
+        failure = None
         try:
-            restore_actions((
-                ("evaluation loader cleanup", close_iterator),
-                ("evaluation index cleanup",
-                 lambda: own_index.close() if own_index is not None else None),
-            ), failure)
+            data = inference["data"]
+            dataset = EvaluationDataset(own_index, data["num_points"],
+                                        data["sampling"]["grid_resolution"],
+                                        inference["sampling_seed"], source)
+            loader = make_eval_loader(dataset, config["loader"], config["rules"]["seed"])
+            iterator = iter(loader)
+            yield iterator
+        except BaseException as exc:
+            failure = exc
+            raise
         finally:
-            del iterator, loader, dataset
+            try:
+                shutdown = getattr(iterator, "_shutdown_workers", None)
+                if shutdown is not None:
+                    restore_actions((("evaluation loader cleanup", shutdown),), failure)
+            finally:
+                # A retained exception must not own the iterator or its loader.
+                shutdown = iterator = loader = dataset = None
 
 
 def _empty_row(sample):
@@ -360,123 +349,139 @@ def is_better(candidate: FixedEvaluation, incumbent: FixedEvaluation | None):
     return old is None or key > old
 
 
+def _check_cancel(cancelled, source, rows, message="fixed evaluation cancelled"):
+    if cancelled is not None and cancelled():
+        raise EvaluationCancelled(message, source, rows)
+
+
 def _fixed_evaluation(model, index, source, inference, config, *, device,
-                      weights_kind, threshold, cancelled):
-    rules = config["rules"]
-    rows = []
-    def check_cancel():
-        if cancelled is not None and cancelled():
-            raise EvaluationCancelled("fixed evaluation cancelled", source, rows)
-
-    try:
-        _validate_source(index, source, rules)
-        check_cancel()
-        with generation_session(model, inference):
-            with _evaluation_batches(index, source, inference, config) as batches:
-                for i, ident in zip(source["sample_indices"], source["sample_ids"]):
-                    check_cancel()
-                    try:
-                        batch = next(batches)
-                    except StopIteration:
-                        raise RuntimeError(f"fixed evaluation loader ended before sample {i}") from None
-                    if not isinstance(batch, list) or len(batch) != 1:
-                        raise RuntimeError("fixed evaluation requires ordered single-sample batches")
-                    sample = batch[0]
-                    if sample["sample_index"] != i or sample["sample_id"] != ident:
-                        raise RuntimeError("evaluation loader identity/order mismatch")
-                    check_cancel()
-                    row = _evaluate_sample(model, sample, device=device, inference=inference,
-                                           config=config, threshold=threshold, cancelled=cancelled)
-                    rows.append(row)
-                    del sample, batch
-                    if _sample_cancelled(row):
-                        raise EvaluationCancelled("sample evaluation cancelled", source, rows)
-                    if not row["recoverable"]:
-                        raise EvaluationAborted(
-                            f"unsafe evaluation failure at sample {i}: {row['error']}", source, rows)
-                    check_cancel()
-        # Cleanup and restoration must also succeed before a result is eligible.
-        check_cancel()
-        metrics = reduce_fixed_samples(rows, source, rules)
-        return FixedEvaluation(deepcopy(source), deepcopy(rules), threshold,
-                               weights_kind, tuple(rows), metrics)
-    except (EvaluationAborted, EvaluationCancelled):
-        raise
-    except (Exception, KeyboardInterrupt) as exc:
-        # Cleanup may attach notes before this exception reaches the formal
-        # transaction boundary. Carry them into durable aborted diagnostics.
-        if isinstance(exc, KeyboardInterrupt):
-            error = EvaluationCancelled(str(exc) or "fixed evaluation interrupted", source, rows)
-        else:
-            error = EvaluationAborted(f"{type(exc).__name__}: {exc}", source, rows)
-        for note in getattr(exc, "__notes__", ()):
-            error.add_note(note)
-        raise error from exc
+                      threshold, cancelled, rows):
+    """Execute the ordered slots; the transaction owns rows through cleanup."""
+    with (generation_session(model, inference),
+          _evaluation_batches(index, source, inference, config) as batches):
+        batch = sample = None
+        try:
+            for i, ident in zip(source["sample_indices"], source["sample_ids"]):
+                _check_cancel(cancelled, source, rows)
+                try:
+                    batch = next(batches)
+                except StopIteration:
+                    raise RuntimeError(f"fixed evaluation loader ended before sample {i}") from None
+                if not isinstance(batch, list) or len(batch) != 1:
+                    raise RuntimeError("fixed evaluation requires ordered single-sample batches")
+                sample = batch[0]
+                if sample["sample_index"] != i or sample["sample_id"] != ident:
+                    raise RuntimeError("evaluation loader identity/order mismatch")
+                _check_cancel(cancelled, source, rows)
+                row = _evaluate_sample(model, sample, device=device, inference=inference,
+                                       config=config, threshold=threshold, cancelled=cancelled)
+                rows.append(row)
+                del sample, batch
+                if _sample_cancelled(row):
+                    raise EvaluationCancelled("sample evaluation cancelled", source, rows)
+                if not row["recoverable"]:
+                    raise EvaluationAborted(
+                        f"unsafe evaluation failure at sample {i}: {row['error']}", source, rows)
+                _check_cancel(cancelled, source, rows)
+        finally:
+            # Release the current batch and the iterator reference on both
+            # success and interruption; the loader context shuts down workers.
+            batch = sample = batches = None
 
 
-@contextmanager
-def _evaluation_transaction(source):
-    """Convert setup/restore failures to incomplete-evaluation diagnostics.
+def evaluation_failure(exc, source, rows):
+    """Normalize an incomplete fixed evaluation once, preserving its diagnostics.
 
-    The holder receives a report only after all fixed slots finish. It is
-    local to this transaction and never returned to the checkpoint writer
-    when cleanup fails. Existing diagnostic rows and exception notes survive.
+    Also used for independent evaluation's outer index/publication boundary.
+    An already classified error retains identity, sample rows and cleanup notes.
     """
-    completed = []
-    try:
-        yield completed
-    except (EvaluationAborted, EvaluationCancelled):
-        raise
-    except (Exception, KeyboardInterrupt) as exc:
-        rows = completed[0].samples if completed else ()
-        cls = EvaluationCancelled if isinstance(exc, KeyboardInterrupt) else EvaluationAborted
-        message = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
-        error = cls(message, source, rows)
-        for note in getattr(exc, "__notes__", ()):
-            error.add_note(note)
-        raise error from exc
-
-
-def evaluate_fixed(model, index, source, inference, config, *, device,
-                   weights_kind="raw", eos_threshold=None, cancelled=None):
-    """Evaluate already-selected weights (e.g. loaded last/best) using saved rules.
-
-    The caller establishes source with fixed_evaluation_source; this function
-    never selects a replacement sample or changes model weights.
-    """
-    device = torch.device(device)
-    threshold = inference["infer"]["eos_threshold"] if eos_threshold is None else eos_threshold
-    eos_logit_threshold(threshold)
-    if weights_kind not in ("raw", "ema"):
-        raise ValueError("invalid evaluation weights kind")
-    with _evaluation_transaction(source) as completed:
-        with _evaluation_rng(config["rules"]["seed"], device):
-            report = _fixed_evaluation(model, index, source, inference, config, device=device,
-                                       weights_kind=weights_kind, threshold=float(threshold),
-                                       cancelled=cancelled)
-            completed.append(report)
-        # Match the formal transaction: cancellation during RNG restoration
-        # cannot escape as a completed independently evaluated report.
-        if cancelled is not None and cancelled():
-            raise EvaluationCancelled("fixed evaluation cancelled during restoration",
-                                      report.source, report.samples)
-    return report
+    if isinstance(exc, (EvaluationAborted, EvaluationCancelled)):
+        return exc
+    cls = EvaluationCancelled if isinstance(exc, KeyboardInterrupt) else EvaluationAborted
+    message = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+    error = cls(message, source, rows)
+    for note in getattr(exc, "__notes__", ()):
+        error.add_note(note)
+    return error
 
 
 def _cpu_snapshot(model):
-    # state_dict() by itself aliases live state. CPU copy=True is essential
-    # even for CPU diagnostics; never replace optimizer-owned parameters.
+    # state_dict() aliases live state. CPU copy=True also matters on CPU.
+    # Never replace optimizer-owned parameters.
     return {name: value.detach().to(device="cpu", copy=True)
             for name, value in model.state_dict().items()}
 
 
+def _evaluation_transaction(model, index, source, inference, config, *, device,
+                            weights_kind, threshold, cancelled, formal=False, ema=None):
+    """Common fixed-set execution, with optional formal weight ownership.
+
+    Rows remain available through loader, runtime, raw and RNG restoration.
+    Only the training boundary needs snapshots: independent checkpoint
+    evaluation already owns its loaded model and must not copy its weights.
+    """
+    eos_logit_threshold(threshold)
+    if weights_kind not in ("raw", "ema"):
+        raise ValueError("invalid evaluation weights kind")
+    threshold = float(threshold)
+    rules = config["rules"]
+    rows = []
+    raw = shadow = None
+    try:
+        with _evaluation_rng(rules["seed"], device):
+            _validate_source(index, source, rules)
+            _check_cancel(cancelled, source, rows)
+            if formal:
+                raw = _cpu_snapshot(model)
+                shadow = ema.snapshot("cpu") if ema is not None else None
+
+            failure = None
+            try:
+                if formal and weights_kind == "ema":
+                    model.load_state_dict(shadow, strict=True, assign=False)
+                _fixed_evaluation(model, index, source, inference, config,
+                                  device=device, threshold=threshold,
+                                  cancelled=cancelled, rows=rows)
+                _check_cancel(cancelled, source, rows)
+                report = FixedEvaluation(deepcopy(source), deepcopy(rules), threshold,
+                                         weights_kind, tuple(rows),
+                                         reduce_fixed_samples(rows, source, rules))
+            except BaseException as exc:
+                failure = exc
+                raise
+            finally:
+                # Restore even for raw scoring (persistent buffers), and if
+                # loading EMA failed after copying only part of its state.
+                if formal:
+                    restore_actions((
+                        ("raw model restoration",
+                         lambda: model.load_state_dict(raw, strict=True, assign=False)),
+                    ), failure)
+        _check_cancel(cancelled, source, rows,
+                      "fixed evaluation cancelled during restoration")
+    except (Exception, KeyboardInterrupt) as exc:
+        error = evaluation_failure(exc, source, rows)
+        if error is exc:
+            raise
+        raise error from exc
+    return FormalEvaluation(report, raw, shadow) if formal else report
+
+
+def evaluate_fixed(model, index, source, inference, config, *, device,
+                   weights_kind="raw", eos_threshold=None, cancelled=None):
+    """Score already-selected weights, using saved rules and fixed identities."""
+    threshold = inference["infer"]["eos_threshold"] if eos_threshold is None else eos_threshold
+    return _evaluation_transaction(
+        model, index, source, inference, config, device=torch.device(device),
+        weights_kind=weights_kind, threshold=threshold, cancelled=cancelled)
+
+
 def evaluate_formal(model, index, source, base_config, *, device, ema=None,
                     cancelled=None):
-    """At an optimizer update boundary, evaluate base settings and restore raw.
+    """Score base settings at a cleared-gradient update boundary.
 
-    Both last snapshots and selected best weights are returned independently
-    on CPU, only after all K slots and state restoration have succeeded.
-    CheckpointWriter publishes these snapshots and owns selection across updates.
+    Return independent CPU raw/EMA snapshots only after complete evaluation
+    and state restoration. This is not a resumable external-run snapshot.
     """
     device = torch.device(device)
     inference = inference_config(base_config)
@@ -487,39 +492,11 @@ def evaluate_formal(model, index, source, base_config, *, device, ema=None,
         raise RuntimeError("formal evaluation must start outside training autocast")
     if base_config["train"]["ema"]["enabled"] != (ema is not None):
         raise ValueError("formal evaluation EMA state does not match the run configuration")
-    threshold = inference["infer"]["eos_threshold"]
-    eos_logit_threshold(threshold)
     kind = "ema" if config["rules"]["use_ema"] and ema is not None else "raw"
-    with _evaluation_transaction(source) as completed:
-        with _evaluation_rng(config["rules"]["seed"], device):
-            raw = _cpu_snapshot(model)
-            shadow = ema.snapshot("cpu") if ema is not None else None
-            failure = None
-            try:
-                if kind == "ema":
-                    model.load_state_dict(shadow, strict=True, assign=False)
-                report = _fixed_evaluation(model, index, source, inference, config,
-                                           device=device, weights_kind=kind,
-                                           threshold=float(threshold), cancelled=cancelled)
-                completed.append(report)
-            except BaseException as exc:
-                failure = exc
-                raise
-            finally:
-                # Also restore when evaluating raw (e.g. a stateful buffer).
-                # A failed EMA load may have copied only part of its state.
-                try:
-                    model.load_state_dict(raw, strict=True, assign=False)
-                except BaseException as exc:
-                    if failure is None:
-                        exc.add_note("raw model restoration failed")
-                        raise
-                    failure.add_note(f"raw model restoration also failed: {exc!r}")
-        # A stop arriving during raw or RNG restoration must prevent publication.
-        if cancelled is not None and cancelled():
-            raise EvaluationCancelled("fixed evaluation cancelled during restoration",
-                                      report.source, report.samples)
-    return FormalEvaluation(report, raw, shadow)
+    return _evaluation_transaction(
+        model, index, source, inference, config, device=device, weights_kind=kind,
+        threshold=inference["infer"]["eos_threshold"], cancelled=cancelled,
+        formal=True, ema=ema)
 
 
 def evaluate_training_update(engine, update_record, *, cancelled=None):

@@ -563,6 +563,50 @@ class TestFixedEvaluation(unittest.TestCase):
             _assert_state(self,model,raw)
             _assert_rng(self,before)
 
+    def test_partial_ema_load_failure_restores_raw_before_return(self):
+        model = self.model
+        apply_stage_freeze(model, ["decoder"])
+        ema = WeightEMA(model, self.cfg["train"]["ema"])
+        with torch.no_grad():
+            next(model.parameters()).add_(.25)
+        raw = _snapshot(model)
+        runtime = model.runtime_settings()
+        modes = tuple(m.training for m in model.modules())
+        params = tuple(id(p) for p in model.parameters())
+        load = model.load_state_dict
+        calls = 0
+
+        def interrupted_load(state, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                # Mimic an interrupted load after a real live parameter copy.
+                name, param = next(iter(model.named_parameters()))
+                with torch.no_grad():
+                    param.copy_(state[name])
+                _consume_rng()
+                raise KeyboardInterrupt("partial EMA load interrupted")
+            return load(state, **kwargs)
+
+        with SnapshotIndex(self.cfg["data"]["database"]) as index:
+            source = self._source(index)
+            before = _rng_state()
+            with patch.object(model, "load_state_dict", side_effect=interrupted_load), \
+                 patch("rgformer.evaluation.generate") as generate:
+                with self.assertRaisesRegex(EvaluationCancelled,
+                                            "partial EMA load interrupted") as cm:
+                    evaluate_formal(model, index, source, self.cfg, device="cpu", ema=ema)
+            generate.assert_not_called()
+            self.assertEqual(cm.exception.samples, ())
+            self.assertEqual(calls, 2)
+            _assert_state(self, model, raw)
+            _assert_rng(self, before)
+            self.assertEqual(model.runtime_settings(), runtime)
+            self.assertEqual(tuple(m.training for m in model.modules()), modes)
+            self.assertEqual(tuple(id(p) for p in model.parameters()), params)
+            self.assertEqual(index.lookup_id(source["sample_indices"][0]),
+                             source["sample_ids"][0])
+
     def test_restore_failure_preserves_diagnostic_rows(self):
         cfg = self.cfg
         model = self.model
