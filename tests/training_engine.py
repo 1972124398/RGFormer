@@ -13,6 +13,7 @@ import tempfile
 from contextlib import closing
 import random
 import unittest
+import weakref
 from unittest.mock import patch
 
 import numpy as np
@@ -24,7 +25,8 @@ from rgformer.data import derive_seed
 from rgformer.optimization import (METRIC_NAMES, WeightEMA, WindowMetrics,
                                    adamw_window_step, apply_stage_freeze,
                                    configure_adamw, stage_learning_rate)
-from rgformer.training import TrainingEngine, backward_training_sample, seed_model_rng
+from rgformer.training import (TrainingEngine, _stage_batches,
+                               backward_training_sample, seed_model_rng)
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -925,6 +927,99 @@ class TestTrainingEngine(unittest.TestCase):
         self.assertFalse(evals)
         self.assertTrue(all(p.grad is None for p in engine.model.parameters()))
         self.assertEqual(events[-1]["event"],"run_failed")
+
+    def test_direct_window_cancel_releases_failed_sample_and_gradients(self):
+        # The diagnostic caller uses _window directly, without run()'s
+        # fallback cleanup. Cancel after a real second encode; keep the
+        # exception alive to exercise failure-frame ownership.
+        cfg = smoke_config()
+        cfg["train"].update(batch_size=3, accum_steps=2)
+        engine = TrainingEngine(cfg)
+        self.addCleanup(torch.set_float32_matmul_precision,
+                        torch.get_float32_matmul_precision())
+        engine._initialize()
+        self.addCleanup(engine.index.close)
+        stage = engine.stages[0]
+        engine._begin_stage(stage)
+        original_encode = engine.model.encode
+        activations, identities = [], []
+
+        def encode(points, mask):
+            memory = original_encode(points, mask)
+            activations.append(weakref.ref(memory.observation.features))
+            if len(activations) == 2:
+                raise KeyboardInterrupt("cancel after real encode")
+            return memory
+
+        def observe(sample):
+            identities.append((sample["sample_index"], sample["sample_id"]))
+
+        failure = None
+        with patch.object(engine.model, "encode", new=encode), \
+             patch("rgformer.training.observe_sample", new=observe):
+            try:
+                with _stage_batches(engine.index, stage, engine.sampling_seed) as batches:
+                    engine._window(batches, stage.effective_loss)
+            except KeyboardInterrupt as exc:
+                failure = exc
+        self.assertIsNotNone(failure)
+        i, ident = identities[1]
+        note = f"training sample_index={i!r}, sample_id={ident!r}"
+        self.assertEqual(failure.__notes__.count(note), 1)
+        self.assertEqual(len(identities), 2)
+        self.assertEqual(engine.progress.global_draws, 3)
+        self.assertEqual(engine.progress.global_backward_samples, 1)
+        self.assertEqual(engine.progress.global_update, 0)
+        self.assertEqual(engine.ema.last_update, 0)
+        self.assertFalse(engine.optimizer.state)
+        self.assertTrue(all(p.grad is None for p in engine.model.parameters()))
+        self.assertTrue(all(ref() is None for ref in activations))
+        self.assertIsNone(engine.index._connection)
+        with self.assertRaises(StopIteration):
+            next(batches)
+
+    def test_stage_loader_releases_spawn_workers_on_exit_and_cancel(self):
+        from torch.utils.data import DataLoader
+        from rgformer import training
+        from rgformer.data import SnapshotIndex
+
+        cfg = smoke_config()
+        cfg["loader"].update(num_workers=1, persistent_workers=True, prefetch_factor=2)
+        cfg["train"]["stages"] = [{"name": "worker", "updates": 3}]
+        stage = TrainingEngine(cfg).stages[0]
+        factory, original_iter = training.make_train_loader, DataLoader.__iter__
+        refs, workers = [], []
+
+        def spawn_loader(*args, **kwargs):
+            loader = factory(*args, **kwargs)
+            loader.multiprocessing_context = "spawn"
+            return loader
+
+        def capture_iter(loader):
+            iterator = original_iter(loader)
+            refs.append(weakref.ref(iterator))
+            workers.extend(iterator._workers)
+            return iterator
+
+        with patch.object(training, "make_train_loader", new=spawn_loader), \
+             patch.object(DataLoader, "__iter__", new=capture_iter):
+            for cancel in (False, True):
+                with self.subTest(cancel=cancel):
+                    failure = None
+                    with SnapshotIndex(cfg["data"]["database"]) as index:
+                        try:
+                            with _stage_batches(index, stage, 17) as batches:
+                                self.assertEqual(len(next(batches)), 1)
+                                if cancel:
+                                    raise KeyboardInterrupt("cancel with pending prefetch")
+                        except KeyboardInterrupt as exc:
+                            failure = exc
+                        self.assertEqual(failure is not None, cancel)
+                        self.assertIsNone(index._connection)
+                        self.assertIsNone(refs[-1]())
+                        self.assertFalse(any(worker.is_alive() for worker in workers))
+                        with self.assertRaises(StopIteration):
+                            next(batches)
 
     def test_nonfinite_gradient_aborts_update(self):
         cfg=smoke_config()

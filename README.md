@@ -1,12 +1,14 @@
 # RGFormer · 训练优先重构版
 
-**当前版本：** `v4.1.379 / EC-379`
+**当前版本：** `v4.1.380 / EC-380`
 
-**下一轮：** `R30 / EC-380 / v4.1.380`
+**下一轮：** `R31 / EC-381 / v4.1.381`
 
 **施工计划：** `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md`
 
 RGFormer 是面向归一化工业点云与配对矩形板件参考模型的训练、评价和独立推理工程。本包以 EC-350 为功能基线，接下来按 80 轮计划精简过度工程化实现，并以真实训练和可用性为目标。
+
+R30 整理训练循环资源所有权：逐样本传输、完整 N+1 前向与反向后及时释放输入/loss 引用，原序消费批次并释放已处理 CPU 样本；异常/取消保留样本身份及原异常，释放已展开失败帧的激活局部变量。窗口负责成功/失败时的梯度清理；完整窗口仍只执行一次 AdamW，成功后推进 update/EMA。stage loader 统一管理关闭消费者、停止 worker 与 dataset/SQLite 缓存释放，不增加同步、`gc.collect` 或 `empty_cache`。9 项直接相关 CPU 功能测试通过（含真实 spawn worker 清理）；真实 smoke 1 次 update 与 EC-379 的 loss/grad_norm 一致。目标 Windows/CUDA 资源生命周期、真实数据及正式容量按 `DEFERRED_VALIDATION.md` 最终统一复验。
 
 R29 将阶段学习率改为直接的原生标量 half-angle cosine 公式，移除 Fraction 中点精确舍入及分段补偿；保留 DESIGN §8.4 的 warmup、首末步、组倍率和独立阶段进度。窗口指标使用一个固定 FP64 累加向量，后续 FP32 行直接 add_，窗口末一次整体转 host 后按实际样本数求均值并拒绝非有限值。StageConfig 统一阶段 micro-batch/draw 预算，TrainingProgress 在阶段完成边界核对实际计数；日志保留实际重复抽样、已交付批次、完成反向、成功 update 与原字段。 8 项直接相关 CPU 测试通过（0 失败、0 跳过，15.204 s），覆盖普通余弦曲线、首末步与原生组 LR，不同指标/重复值等权及非有限拒绝，真实多阶段训练（7 次 draw、5 个 micro-batch、4 次 update，含重复索引、继承/reset），FP32/BF16 不同累积划分、样本失败与 native step 异常不推进 update/EMA。真实 CPU smoke `status=completed`，版本 4.1.379；sample_004（64 点/1 板）和 sample_005（3 点/2 板），2 次 draw、2 次 backward、1 次 AdamW/Weight EMA update，base_lr=0.0002，loss=0.4004482925，Plate=0.2877392992，EOS=1.1270900369，grad_norm=0.2804075181，与 EC-378 记录一致。CPU update 区间 1.101 s（2 threads，不作性能比较）。 目标 CUDA、真实学习和部署仍按统一待验处理。
 

@@ -4,16 +4,34 @@
 
 | 项目 | 状态 |
 |---|---|
-| 工程版本 | `4.1.379` |
-| 当前生产基线 | `EC-379` |
-| 本轮输入 Git commit | `5335b1045e16c919efe660d22f565fd00175ba07` |
-| 最近完成 | `R29 / EC-379 / v4.1.379`（代码、CPU 相关功能与 smoke 完成） |
-| 下一轮计划 | `R30 / EC-380 / v4.1.380` |
+| 工程版本 | `4.1.380` |
+| 当前生产基线 | `EC-380` |
+| 本轮输入 Git commit | `e867f112241976d9bf28a297de3b5b2f1d68e2e9` |
+| 最近完成 | `R30 / EC-380 / v4.1.380`（代码、CPU 相关功能与 smoke 完成） |
+| 下一轮计划 | `R31 / EC-381 / v4.1.381` |
 | 唯一施工计划 | `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md` |
 | 正式技术规范 | `RGFormer_DESIGN_v4.1.1.md` |
 | 正式数据规范 | `RGFormer_DATA_SPEC_v1.1.1.md` |
 
-R01 建立真实 CPU smoke optimizer-update 基线；R24 完成正式 N+1 监督闭环与剩余 loss 专用辅助清理，结束 R17–R24 损失阶段。实际 FP32/BF16 checkpoint 自身历史梯度及 CPU smoke AdamW/Weight EMA update 完成。R25 完成固定六组、冻结/解冻、原生 AdamW 构造与继承/重置；实际多阶段训练及 CPU smoke 完成。R26 完成真实样本平均及原生 FP32 全局 L2 裁剪，native norm 非有限直接拒绝；实际不同 micro-batch 划分的 FP32/BF16 更新与 CPU smoke 完成。R27 取消 AdamW 每步状态扫描，保留原生异常停止及成功 update/EMA 边界，实际 CPU smoke 与失败窗口功能用例通过。R28 将 Weight EMA 恢复为原生 FP32 lerp，保留 cadence、独立 shadow/设备、冻结/解冻和评价快照；CPU smoke、相关真实训练及权重往返通过。R29 完成阶段学习率、实际更新预算与窗口指标累积。版本递增仅标识计划内施工完成，不代表模型已经从真实工业数据学会或收敛。
+R01 建立真实 CPU smoke optimizer-update 基线；R24 完成正式 N+1 监督闭环与剩余 loss 专用辅助清理，结束 R17–R24 损失阶段。实际 FP32/BF16 checkpoint 自身历史梯度及 CPU smoke AdamW/Weight EMA update 完成。R25 完成固定六组、冻结/解冻、原生 AdamW 构造与继承/重置；实际多阶段训练及 CPU smoke 完成。R26 完成真实样本平均及原生 FP32 全局 L2 裁剪，native norm 非有限直接拒绝；实际不同 micro-batch 划分的 FP32/BF16 更新与 CPU smoke 完成。R27 取消 AdamW 每步状态扫描，保留原生异常停止及成功 update/EMA 边界，实际 CPU smoke 与失败窗口功能用例通过。R28 将 Weight EMA 恢复为原生 FP32 lerp，保留 cadence、独立 shadow/设备、冻结/解冻和评价快照；CPU smoke、相关真实训练及权重往返通过。R29 完成阶段学习率、实际更新预算与窗口指标累积。R30 完成逐样本/批次/窗口资源生命周期及 stage loader 清理，9 项 CPU 相关用例及真实 smoke 通过。版本递增仅标识计划内施工完成，不代表模型已经从真实工业数据学会或收敛。
+
+## R30 实际施工结果
+
+**生产变化：**
+
+- `backward_training_sample` 保留逐样本 CPU→目标设备传输、原有 sample autocast、完整 N+1 自身历史前向与一次原生 backward；不改变损失、模型或匹配数学。仅返回既有脱图指标；成功或异常退出均及时释放该函数直接持有的输入、目标和 loss 引用。
+- `_backward_batch` 按原交付顺序消费 `collate_fn` 返回的独占样本列表，反转后逐个 pop，避免复制样本张量或持有已处理的 CPU 样本；每个样本先完成 backward，再累计脱图指标。失败/取消时清空当前剩余交付样本引用，不跳过、不重抽；交付 draw 与成功 backward 计数仍分别记录。
+- `_sample_failure` 保留原异常类型、消息、调用栈及 sample_index/sample_id（同一身份 note 不重复添加），在异常路径用标准库 `traceback.clear_frames` 释放已展开栈帧持有的失败激活局部变量。直接调用及窗口内失败、取消均适用；保留 traceback 的代码位置，但不再承诺失败帧 locals 可供事后逐张量调试。外部 hook/异常链自行持有的引用及 PyTorch 内部资源不在本函数的释放保证范围内。
+- `_window` 统一负责本窗口梯度清理，成功、样本/loader/step/EMA 失败及取消退出均执行 `zero_grad(set_to_none=True)`，清理异常不覆盖原始窗口异常；独立诊断直接调用窗口同样获得这一生命周期。完整窗口才调用一次 AdamW，原生 step 正常返回才推进 update 与 EMA；不引入 rollback/retry，不改变预算、学习率、EMA cadence、评价及发布边界。`run()` 的兜底清理仍保留，R31 再处理其自身生命周期。
+- `_stage_batches` 用标准 `ExitStack` 统一管理 stage loader：关闭可关闭的消费生成器、显式停止已启动的 PyTorch worker（保留现行 `_shutdown_workers` 兼容入口及诊断 phase）、最后关闭 dataset/SQLite 和缓存；清除底层 loader/iterator 引用，即使调用方仍持有已关闭的消费生成器。正常、提前退出、失败和取消共用清理路径；原始异常仍传播，不增加 worker 重试、额外预取、每样本 `gc.collect`、设备全局 `synchronize` 或 `empty_cache`。
+
+**实际验证：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0。9 项直接相关 CPU 用例全部通过（0 失败、0 跳过，47.095 s）：真实第二样本 encode 后取消并保留原异常时释放所观察到的激活引用和未提交梯度、真实 spawn persistent worker 提前正常退出与取消（含预取、保留消费者、worker 实际停止）、真实多阶段、FP32/BF16 不同 micro-batch 划分、失败样本不替换、快照更换拒绝、诊断与普通路径更新/RNG 一致、CLI 取消保留已发布 last、native step 异常保留上一权重及日志。新增测试首次启动有两处行续接拼写错误，已修复，重跑的 9 项均通过；解释器和 spawn worker 启动出现与工程无关的 spreadsheet runtime warmup 警告，不影响退出码。
+
+既有 smoke CPU 诊断实际完成（版本 `4.1.380`，`status=completed`）：2 个 micro-batch、2 个 draw、2 次 backward、1 次 AdamW/Weight EMA update，`base_lr=0.0002`，`loss=0.4004482925`，Plate `0.2877392992`，EOS `1.1270900369`，`grad_norm=0.2804075181`，与 EC-379 一致。update 区间 2.293 s（2 CPU threads，诊断环境不用于性能比较）。原正式 YAML、技术/数据规范、模型参数、训练目标及 checkpoint schema 未修改。
+
+**边界：** 无已知本轮普通训练代码阻塞；Linux spawn 实测不等同 Windows 原生多 worker/PyTorch cu128/RTX 50 的 pinned memory、non_blocking 传输、CUDA 资源生命周期或显存峰值验收。完整历史测试、自主生成、真实 TensorBoard event/PLY、真实工业数据学习和默认容量仍未执行，按累计待验在最终目标机统一复验，不宣称提速、收敛或正式训练就绪。
+
+**下一轮：** R31 / EC-381 / v4.1.381，初始化、阶段切换与运行状态。
 
 ## R29 实际施工结果
 
@@ -382,7 +400,7 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0，CUDA �
 
 ## 环境与真实训练状态
 
-R01–R10、R12–R29 的实际 CPU 施工环境为 Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，不具备目标 CUDA 验证条件。R11 当轮环境缺少 PyTorch，未执行其全部指定距离验证；R12–R29 已在有 PyTorch 的环境执行各自相关测试和实际 CPU smoke，R11 剩余待验按 `DEFERRED_VALIDATION.md` 合并处理。
+R01–R10、R12–R30 的实际 CPU 施工环境为 Linux / Python 3.13.5 / PyTorch 2.10.0+cpu，不具备目标 CUDA 验证条件。R11 当轮环境缺少 PyTorch，未执行其全部指定距离验证；R12–R30 已在有 PyTorch 的环境执行各自相关测试和实际 CPU smoke，R11 剩余待验按 `DEFERRED_VALIDATION.md` 合并处理。
 
 目标环境为 Windows 11 / Python 3.11 / PyTorch 2.10.0 官方 cu128 / RTX 50 系列单卡，尚需在实际设备确认安装、CUDA、BF16 和运行兼容性。
 
@@ -403,8 +421,8 @@ R01–R10、R12–R29 的实际 CPU 施工环境为 Linux / Python 3.13.5 / PyTo
 - 已将活动状态、近期报告和待验事项压缩为当前有效信息。
 - 旧审计清单、重复施工检查报告、旧方案及样例校验脚本退出活动目录；Git 历史仍可追溯。
 - 尚有关联的历史测试源码继续保留至后续迁移轮；R08 与 R09 分别将已退役的池化、消息归约极端精确舍入/高阶 AD 专项替换为普通公式与真实调用方测试。
-- `VERSION` 与 `rgformer.__version__` 已同步更新为 `4.1.379`；本轮真实诊断已报告该版本。
+- `VERSION` 与 `rgformer.__version__` 已同步更新为 `4.1.380`；本轮真实诊断已报告该版本。
 
-## 下一步：R30 / EC-380
+## 下一步：R31 / EC-381
 
-R30 / EC-380 / v4.1.380，训练循环与资源生命周期。保持真实逐样本反向、完整窗口更新、实际失败身份和 loader 清理；不改训练目标或模型结构。
+R31 / EC-381 / v4.1.381，初始化、阶段切换与运行状态。保留一次模型构造、h0、运行配置、冻结/优化器继承与重置、EMA 全局连续性、评价和失败/取消语义；按真实训练流程精简，不扩展状态机。

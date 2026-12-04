@@ -6,11 +6,12 @@ owns persistence and logging; no production no-op or fabricated best exists.
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 from dataclasses import asdict, dataclass
 import logging
 from pathlib import Path
+from traceback import clear_frames
 import uuid
 
 import torch
@@ -28,14 +29,26 @@ from .optimization import (WeightEMA, WindowMetrics, adamw_window_step,
                            apply_stage_freeze, configure_adamw, stage_learning_rate)
 
 
+def _sample_failure(exc, sample):
+    """Keep sample identity and stack locations, not failed activation locals."""
+    note = (f"training sample_index={sample.get('sample_index')!r}, "
+            f"sample_id={sample.get('sample_id')!r}")
+    if note not in getattr(exc, "__notes__", ()):
+        exc.add_note(note)
+    # On a failed forward/backward, a retained exception can otherwise keep
+    # entire unconsumed autograd graphs alive through unwound Python frames.
+    # This is an error-only operation; executing frames are left untouched.
+    clear_frames(exc.__traceback__)
+
+
 def backward_training_sample(model, sample, *, device, amp: str, h0: float,
                              effective_loss, non_blocking: bool = False):
     """Transfer and backpropagate one Dataset sample, returning detached metrics.
 
-    Do not divide the loss, clear gradients, clip, step or advance counters
-    here. The accumulation window normalizes gradients by the
-    actual number of successfully backpropagated samples (§8.3).
+    No window normalization, clipping or optimizer step belongs here.
+    The complete N+1 graph lives only within this sample.
     """
+    points = point_mask = target = result = None
     try:
         with phase("train.transfer"):
             points = sample["points"].to(device=device, non_blocking=non_blocking).unsqueeze(0)
@@ -48,12 +61,13 @@ def backward_training_sample(model, sample, *, device, amp: str, h0: float,
         with phase("train.backward"):
             result.loss.backward()
         return result.metrics
-    except Exception as exc:
-        # Preserve the error type (e.g. CUDA OOM or FloatingPointError) and
-        # identity; the caller must abort the window, not skip or redraw.
-        exc.add_note(f"training sample_index={sample.get('sample_index')!r}, "
-                     f"sample_id={sample.get('sample_id')!r}")
+    except BaseException as exc:
+        _sample_failure(exc, sample)
         raise
+    finally:
+        # Also release the direct tensor/loss references if this frame is
+        # kept by an exception. Backward itself uses ordinary retain_graph=False.
+        del points, point_mask, target, result, sample
 
 
 @dataclass
@@ -130,48 +144,47 @@ def evaluation_due(stage: StageConfig, update: int) -> bool:
 
 @contextmanager
 def _stage_batches(index, stage, sampling_seed):
-    """Own one bounded DataLoader/iterator for the stage, also on failure."""
+    """Own one bounded stage loader, including early exit and cancellation."""
     config = stage.config
     dataset = PlateDataset(index, config["data"]["num_points"],
                            config["data"]["sampling"]["grid_resolution"], sampling_seed)
+    resources = ExitStack()
+    resources.callback(dataset.close)
     loader = iterator = None
-    failure = None
+
+    def consume():
+        # A closable generator, rather than exposing the underlying
+        # DataLoader iterator to callers. It retains no yielded batch.
+        yield from iterator
+
+    def shutdown_workers():
+        with phase("train.loader_shutdown", device_time=False):
+            iterator._shutdown_workers()
+
     try:
         # No persistent SQLite connection is inherited by worker processes.
         index.close()
         with phase("train.loader_start", device_time=False):
             loader = make_train_loader(dataset, config, stage.updates, stage.index)
             iterator = iter(loader)
-        yield iterator
-    except BaseException as exc:
-        failure = exc
-        raise
-    finally:
-        cleanup_failure = None
-        try:
             # PyTorch has no public close for persistent DataLoader workers.
-            # Explicitly release workers, including failure/cancellation.
-            shutdown = getattr(iterator, "_shutdown_workers", None)
-            if shutdown is not None:
-                with phase("train.loader_shutdown", device_time=False):
-                    shutdown()
-        except BaseException as exc:
-            cleanup_failure = exc
-        finally:
-            del iterator, loader
-            try:
-                dataset.close()
-            except BaseException as exc:
-                if cleanup_failure is None:
-                    cleanup_failure = exc
-                else:
-                    cleanup_failure.add_note(f"dataset cleanup also failed: {exc!r}")
-        if cleanup_failure is not None:
-            if failure is None:
-                raise cleanup_failure
-            failure.add_note(f"DataLoader cleanup also failed: {cleanup_failure!r}")
-            for note in getattr(cleanup_failure, "__notes__", ()):
-                failure.add_note(note)
+            if hasattr(iterator, "_shutdown_workers"):
+                resources.callback(shutdown_workers)
+        batches = consume()
+        resources.callback(batches.close)
+        yield batches
+    except BaseException as exc:
+        try:
+            resources.close()
+        except BaseException as cleanup_error:
+            exc.add_note(f"DataLoader cleanup also failed: {cleanup_error!r}")
+        raise
+    else:
+        resources.close()
+    finally:
+        # Even a retained consumer or traceback must not own the stage
+        # loader's iterator/prefetch queues after the context exits.
+        iterator = loader = None
 
 
 class TrainingEngine:
@@ -243,61 +256,87 @@ class TrainingEngine:
         self.optimizer = configure_adamw(
             self.model, train, self.optimizer, reset=stage.reset_optimizer)
 
+    def _backward_batch(self, batch, metrics, effective_loss):
+        """Consume the delivered list in draw order, releasing each sample."""
+        config = self.stage.config
+        train = config["train"]
+        self.progress.consume_batch(len(batch))
+        # collate_fn gives this consumer its own list. Pop without copying
+        # the tensors or retaining earlier samples through the micro-batch.
+        batch.reverse()
+        try:
+            while batch:
+                sample = batch.pop()
+                try:
+                    observe_sample(sample)
+                    values = backward_training_sample(
+                        self.model, sample, device=self.device, amp=train["amp"],
+                        h0=self.h0, effective_loss=effective_loss,
+                        non_blocking=config["loader"]["non_blocking"])
+                    self.progress.backward_done()
+                    metrics.add(values)
+                except BaseException as exc:
+                    _sample_failure(exc, sample)
+                    raise
+                finally:
+                    sample = values = None
+        finally:
+            # A failed/cancelled batch is discarded, never replayed.
+            batch.clear()
+
     def _window(self, batches, effective_loss) -> UpdateRecord:
         stage = self.stage
         train = stage.config["train"]
-        loader = stage.config["loader"]
         p = self.progress
         metrics = WindowMetrics()
         first_micro_batch = p.stage_micro_batches
         batch_size, accum_steps = train["batch_size"], train["accum_steps"]
-        for _ in range(accum_steps):
-            try:
-                with phase("train.data_wait", device_time=False):
-                    batch = next(batches)
-            except StopIteration as exc:
-                raise RuntimeError("training loader ended before the update budget") from exc
-            if not isinstance(batch, list) or len(batch) != batch_size:
-                raise RuntimeError("training requires a full micro-batch")
-            p.consume_batch(len(batch))
-            for sample in batch:
-                observe_sample(sample)
-                values = backward_training_sample(
-                    self.model, sample, device=self.device, amp=train["amp"],
-                    h0=self.h0, effective_loss=effective_loss,
-                    non_blocking=loader["non_blocking"])
-                p.backward_done()
-                metrics.add(values)
-            # Release CPU tensors before fetching another micro-batch.
-            del batch, sample, values
-
-        # Reaching here means every requested full batch and each sample
-        # backward/metric addition succeeded. Use the actual metric count,
-        # not a count of unique database indices or target plates.
-        means = metrics.mean()
-        base_lr = stage_learning_rate(stage.updates, p.stage_update + 1, train)
-        with phase("train.adamw"):
-            norm, rates = adamw_window_step(
-                self.optimizer, sample_count=metrics.count, base_lr=base_lr, train=train)
-        # A native step exception (even after in-place writes) escapes
-        # before the success boundary. run() aborts and clears gradients;
-        # no EMA, update record or evaluation/publication for that window.
-        # A normal native return is not a full-state finiteness certificate.
-        p.update_done()
+        failure = None
         try:
+            for _ in range(accum_steps):
+                try:
+                    with phase("train.data_wait", device_time=False):
+                        batch = next(batches)
+                except StopIteration as exc:
+                    raise RuntimeError("training loader ended before the update budget") from exc
+                if not isinstance(batch, list) or len(batch) != batch_size:
+                    raise RuntimeError("training requires a full micro-batch")
+                self._backward_batch(batch, metrics, effective_loss)
+                del batch
+
+            # Every requested full batch and sample backward/metric
+            # addition succeeded. Normalize by the actual sample count.
+            means = metrics.mean()
+            base_lr = stage_learning_rate(stage.updates, p.stage_update + 1, train)
+            with phase("train.adamw"):
+                norm, rates = adamw_window_step(
+                    self.optimizer, sample_count=metrics.count, base_lr=base_lr, train=train)
+            # Only a normally returned native step advances the update.
+            # No rollback, retry or extra full-state scan.
+            p.update_done()
             with phase("train.weight_ema"):
                 updated = self.ema.update(self.model, p.global_update) if self.ema is not None else False
+            return UpdateRecord(
+                stage=stage.name, stage_index=stage.index,
+                global_update=p.global_update, stage_update=p.stage_update,
+                global_micro_batches=p.global_micro_batches, stage_micro_batches=p.stage_micro_batches,
+                global_draws=p.global_draws, stage_draws=p.stage_draws,
+                window_samples=metrics.count,
+                window_micro_batches=p.stage_micro_batches - first_micro_batch,
+                base_lr=base_lr, module_lrs=rates, grad_norm=norm,
+                metrics=means, ema_updated=updated)
+        except BaseException as exc:
+            failure = exc
+            raise
         finally:
-            self.optimizer.zero_grad(set_to_none=True)
-        return UpdateRecord(
-            stage=stage.name, stage_index=stage.index,
-            global_update=p.global_update, stage_update=p.stage_update,
-            global_micro_batches=p.global_micro_batches, stage_micro_batches=p.stage_micro_batches,
-            global_draws=p.global_draws, stage_draws=p.stage_draws,
-            window_samples=metrics.count,
-            window_micro_batches=p.stage_micro_batches - first_micro_batch,
-            base_lr=base_lr, module_lrs=rates, grad_norm=norm,
-            metrics=means, ema_updated=updated)
+            # The window owns accumulated gradients, even for standalone
+            # diagnostics that call _window directly instead of run().
+            try:
+                self.optimizer.zero_grad(set_to_none=True)
+            except BaseException as cleanup_error:
+                if failure is None:
+                    raise
+                failure.add_note(f"gradient cleanup also failed: {cleanup_error!r}")
 
     def _run_stage(self, stage, on_evaluation, emit):
         self._begin_stage(stage)

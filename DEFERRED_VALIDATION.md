@@ -42,6 +42,12 @@ Native FP32 weighted message products and reductions completed ordinary CPU valu
 
 Native FP32 affine and complementary fusion, feature-dtype grouped residual gates, independent learned group parameters, both feature input gradients, mixed/empty masks, checkpoint and disabled paths passed the focused CPU tests. One real CPU AdamW/Weight EMA update completed with baseline-matching loss and gradient norm. Public gate affine/fusion exceptional cancellation and tail/higher-AD recovery are retired, not pending validation. Geometry EMA's private composite backward remains scheduled for R47–R48. During the existing target Windows/CUDA BF16 and production-capacity runs, confirm ordinary group-gate and FP32 fusion dtype transitions, two-branch gradients and real padding behavior; no new extreme-gradient validation is requested. The full historical suite and a fresh strict-load comparison were not run. CUDA is unavailable; `plyfile` and `tensorboard` are absent, so existing target deployment/logging tasks remain open. Real learning, autonomous EOS and formal capacity remain unverified.
 
+## R30 / EC-380 · 训练循环与资源生命周期
+
+本轮真实 CPU smoke 及 9 项相关功能测试通过，包括真实样本失败/取消后的激活引用及梯度释放、Linux spawn persistent worker 提前退出/取消、原序累积、多阶段与 CLI 既有权重保护。未新增独立历史专项待验任务。
+
+在最终目标 Windows / PyTorch 2.10.0 cu128 / RTX 50 环境，随既有正式小容量与默认容量训练统一确认：原生 Windows spawn 多 worker、persistent_workers、prefetch、pinned memory 与 non_blocking 传输，正常阶段结束和中途异常/取消的 worker/SQLite/CPU/GPU 资源释放；CUDA 实际峰值显存及吞吐需实测。观察取消窗口是否不执行剩余样本、不推进失败 step 的 update/EMA 或发布，并保持原异常身份和已有成功结果。CPU 成功不代表目标设备已验收；不要求为每轮逐一重跑历史专项。失败 traceback 仍保留类型、消息、栈位置及 sample identity，但已展开帧 locals 会被主动释放。
+
 ## R29 / EC-379 · 学习率、更新预算与指标累积
 
 正常 LR 首末步、warmup/cosine 曲线、原生组 LR、真实多阶段及重复抽样、实际样本均值和失败窗口计数已有 8 项 CPU 功能用例与实际 smoke update 证据。退役 LR 的 Fraction 精确舍入及 host 极端次正规专项，不列为待验。目标 Windows/CUDA BF16 与正式容量/真实训练中，合并确认实际窗口/阶段 draw、micro-batch、成功 update、LR 日志和 Weight EMA cadence 对齐，以及 GPU 指标累积与 host 归约的正常结果；不增加独立工程审计轮。CUDA 不可用，完整历史套件、真实 event/PLY、自主生成、真实数据学习、正式容量、部署和 R11 既有待验仍开放。R30 是下一轮生产施工，不要求用户现在执行额外测试。

@@ -2,6 +2,24 @@
 
 本文件只保留当前基线及最近有效 EC 的摘要。EC-347 及此前的完整施工报告、历史检查输出和旧版记录均由 Git 历史追溯，不再持续累积到活动文档。
 
+## R30 / EC-380 · 训练循环与资源生命周期
+
+**生产变化：**
+
+- `backward_training_sample` 保留逐样本 CPU→目标设备传输、原有 sample autocast、完整 N+1 自身历史前向与一次原生 backward；不改变损失、模型或匹配数学。仅返回既有脱图指标；成功或异常退出均及时释放该函数直接持有的输入、目标和 loss 引用。
+- `_backward_batch` 按原交付顺序消费 `collate_fn` 返回的独占样本列表，反转后逐个 pop，避免复制样本张量或持有已处理的 CPU 样本；每个样本先完成 backward，再累计脱图指标。失败/取消时清空当前剩余交付样本引用，不跳过、不重抽；交付 draw 与成功 backward 计数仍分别记录。
+- `_sample_failure` 保留原异常类型、消息、调用栈及 sample_index/sample_id（同一身份 note 不重复添加），在异常路径用标准库 `traceback.clear_frames` 释放已展开栈帧持有的失败激活局部变量。直接调用及窗口内失败、取消均适用；保留 traceback 的代码位置，但不再承诺失败帧 locals 可供事后逐张量调试。外部 hook/异常链自行持有的引用及 PyTorch 内部资源不在本函数的释放保证范围内。
+- `_window` 统一负责本窗口梯度清理，成功、样本/loader/step/EMA 失败及取消退出均执行 `zero_grad(set_to_none=True)`，清理异常不覆盖原始窗口异常；独立诊断直接调用窗口同样获得这一生命周期。完整窗口才调用一次 AdamW，原生 step 正常返回才推进 update 与 EMA；不引入 rollback/retry，不改变预算、学习率、EMA cadence、评价及发布边界。`run()` 的兜底清理仍保留，R31 再处理其自身生命周期。
+- `_stage_batches` 用标准 `ExitStack` 统一管理 stage loader：关闭可关闭的消费生成器、显式停止已启动的 PyTorch worker（保留现行 `_shutdown_workers` 兼容入口及诊断 phase）、最后关闭 dataset/SQLite 和缓存；清除底层 loader/iterator 引用，即使调用方仍持有已关闭的消费生成器。正常、提前退出、失败和取消共用清理路径；原始异常仍传播，不增加 worker 重试、额外预取、每样本 `gc.collect`、设备全局 `synchronize` 或 `empty_cache`。
+
+**实际验证：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0。9 项直接相关 CPU 用例全部通过（0 失败、0 跳过，47.095 s）：真实第二样本 encode 后取消并保留原异常时释放所观察到的激活引用和未提交梯度、真实 spawn persistent worker 提前正常退出与取消（含预取、保留消费者、worker 实际停止）、真实多阶段、FP32/BF16 不同 micro-batch 划分、失败样本不替换、快照更换拒绝、诊断与普通路径更新/RNG 一致、CLI 取消保留已发布 last、native step 异常保留上一权重及日志。新增测试首次启动有两处行续接拼写错误，已修复，重跑的 9 项均通过；解释器和 spawn worker 启动出现与工程无关的 spreadsheet runtime warmup 警告，不影响退出码。
+
+既有 smoke CPU 诊断实际完成（版本 `4.1.380`，`status=completed`）：2 个 micro-batch、2 个 draw、2 次 backward、1 次 AdamW/Weight EMA update，`base_lr=0.0002`，`loss=0.4004482925`，Plate `0.2877392992`，EOS `1.1270900369`，`grad_norm=0.2804075181`，与 EC-379 一致。update 区间 2.293 s（2 CPU threads，诊断环境不用于性能比较）。原正式 YAML、技术/数据规范、模型参数、训练目标及 checkpoint schema 未修改。
+
+**边界：** 无已知本轮普通训练代码阻塞；Linux spawn 实测不等同 Windows 原生多 worker/PyTorch cu128/RTX 50 的 pinned memory、non_blocking 传输、CUDA 资源生命周期或显存峰值验收。完整历史测试、自主生成、真实 TensorBoard event/PLY、真实工业数据学习和默认容量仍未执行，按累计待验在最终目标机统一复验，不宣称提速、收敛或正式训练就绪。
+
+**下一轮：** R31 / EC-381 / v4.1.381，初始化、阶段切换与运行状态。
+
 ## R29 / EC-379 · 学习率、更新预算与指标累积
 
 **生产变化：**
@@ -512,4 +530,4 @@ python diagnose.py train --config "configs/smoke.yaml" --device cpu --ema-device
 
 ## 当前施工判断
 
-EC-379 是当前代码基线（R29 代码与 CPU smoke 完成），EC-350 是本计划的历史功能基线。R11 剩余运行事项仍按累计待验处理。项目已有主要网络、训练、评价、生成和部署模块，但真实学习、目标 GPU、正式容量和真实数据训练尚未完成验收。后续按 v4.1 计划推进代码精简与训练实用化，不以继续扩张专项验证作为目标。
+EC-380 是当前代码基线（R30 代码、相关 CPU 功能及 smoke 完成），EC-350 是本计划的历史功能基线。R11 剩余运行事项仍按累计待验处理。项目已有主要网络、训练、评价、生成和部署模块，但真实学习、目标 GPU、正式容量和真实数据训练尚未完成验收。后续按 v4.1 计划推进代码精简与训练实用化，不以继续扩张专项验证作为目标。
