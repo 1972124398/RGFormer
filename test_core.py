@@ -3,7 +3,13 @@
 from contextlib import redirect_stderr
 import importlib
 import io
+import json
 from pathlib import Path
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -121,6 +127,71 @@ class TestCLIContracts(unittest.TestCase):
         ]:
             with self.subTest(args=tail):
                 self.assert_invalid(evaluate.main, base + tail)
+
+
+class TestCLIUsage(unittest.TestCase):
+    """Real command-line use from a separate working directory."""
+
+    def test_version_and_help_without_site_packages(self):
+        from rgformer import __version__
+
+        project = Path(__file__).resolve().parent
+        for script, options in (
+            ("train.py", ["--version"]), ("evaluate.py", ["--version"]),
+            ("infer.py", ["--version"]), ("diagnose.py", ["--version"]),
+            ("diagnose.py", ["train", "--help"]),
+        ):
+            with self.subTest(script=script, options=options):
+                result = subprocess.run(
+                    [sys.executable, "-S", str(project / script), *options],
+                    capture_output=True, text=True, check=True)
+                if "--version" in options:
+                    self.assertIn(__version__, result.stdout)
+                else:
+                    self.assertIn("--ema-device", result.stdout)
+
+    def test_real_relative_yaml_and_cli_paths(self):
+        from rgformer.config import load_training_config, load_checkpoint_database
+
+        project = Path(__file__).resolve().parent
+        with tempfile.TemporaryDirectory(prefix="RGFormer ") as temporary:
+            work = Path(temporary).resolve()
+            cfgdir = work / "配置 目录"
+            cfgdir.mkdir()
+            config = cfgdir / "训练.yaml"
+            # UTF-8 BOM as emitted by some Windows editors; paths are relative
+            # to YAML, but --output and JSON inputs are relative to the caller.
+            config.write_text(
+                "data:\n  database: '../样本 库/index.sqlite3'\n"
+                "train:\n  output: '../训练 输出'\n  stages: [{name: smoke, updates: 1}]\n"
+                "evaluation: {surface_grid_size: 8}\n",
+                encoding="utf-8-sig")
+            prior = Path.cwd()
+            try:
+                os.chdir(work)
+                base = load_training_config(Path("配置 目录/训练.yaml"))
+                self.assertEqual(Path(base["data"]["database"]), work / "样本 库/index.sqlite3")
+                self.assertEqual(Path(base["train"]["output"]), work / "训练 输出")
+                self.assertEqual(load_checkpoint_database(config), work / "样本 库/index.sqlite3")
+                override = load_training_config(config, output="CLI 输出")
+                self.assertEqual(Path(override["train"]["output"]), work / "CLI 输出")
+            finally:
+                os.chdir(prior)
+            shutil.copyfile(project / "examples/geometry/predictions/identical.json",
+                            work / "预测 文件.json")
+            shutil.copyfile(project / "examples/database/references/sample_001.json",
+                            work / "参考 文件.json")
+            result = subprocess.run(
+                [sys.executable, str(project / "evaluate.py"), "--config", "配置 目录/训练.yaml",
+                 "--prediction", "预测 文件.json", "--reference", "参考 文件.json",
+                 "--output", "评价 输出", "--export-reference"],
+                cwd=work, capture_output=True, encoding="utf-8", errors="replace",
+                env={**os.environ, "PYTHONUTF8": "1"})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            record = json.loads((work / "评价 输出/metrics.json").read_text(encoding="utf-8"))
+            self.assertEqual(record["F"], 1.0)
+            self.assertEqual(record["mean_distance"], 0.0)
+            self.assertTrue((work / "评价 输出/reference.ply").is_file())
 
 
 def load_tests(loader, tests, pattern):

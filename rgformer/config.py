@@ -49,7 +49,8 @@ _UniqueLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _m
 
 def read_yaml(path: str | Path) -> dict:
     try:
-        obj = yaml.load(Path(path).read_text(encoding="utf-8"), Loader=_UniqueLoader)
+        # PowerShell and Windows editors may write an initial UTF-8 BOM.
+        obj = yaml.load(Path(path).read_text(encoding="utf-8-sig"), Loader=_UniqueLoader)
     except (OSError, UnicodeError, yaml.YAMLError, ConfigError, RecursionError) as exc:
         raise ConfigError(f"{path}: {exc}") from exc
     if type(obj) is not dict:
@@ -446,9 +447,16 @@ def resolve_stages(base: dict) -> list[StageConfig]:
     return result
 
 
-def _yaml_relative(path: Path, value: str) -> str:
-    _require(type(value) is str and bool(value), str(path), "expected explicit nonempty path")
-    return str((path.resolve().parent / value).resolve())
+def _yaml_relative(path: Path, value: str, field: str) -> str:
+    location = f"{path}: {field}"
+    _require(type(value) is str and bool(value.strip()), location,
+             "expected an explicit nonempty path")
+    try:
+        # Absolute values remain absolute; a relative value follows the
+        # resolved YAML location, never the process working directory.
+        return str((path.resolve().parent / value).resolve())
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise ConfigError(f"{location}: cannot resolve {value!r}: {exc}") from exc
 
 
 def load_training_config(path: str | Path, *, output: str | Path | None = None) -> dict:
@@ -462,9 +470,9 @@ def load_training_config(path: str | Path, *, output: str | Path | None = None) 
     _require("stages" in raw.get("train", {}), "train.stages", "explicit stage budgets required")
     base = merge_config(DEFAULT_CONFIG, raw)
     _validate_model_structure(base["model"])
-    base["data"]["database"] = _yaml_relative(path, base["data"]["database"])
+    base["data"]["database"] = _yaml_relative(path, base["data"]["database"], "data.database")
     base["train"]["output"] = (str(Path(output).resolve()) if output is not None
-                               else _yaml_relative(path, base["train"]["output"]))
+                               else _yaml_relative(path, base["train"]["output"], "train.output"))
     # Validate stage relationships without materializing full stage/model copies.
     for _ in _iter_stage_settings(base):
         pass
@@ -476,7 +484,7 @@ def load_checkpoint_database(path: str | Path) -> Path:
     path = Path(path)
     data = read_yaml(path).get("data")
     _require(type(data) is dict and "database" in data, "data.database", "explicit database required")
-    return Path(_yaml_relative(path, data["database"]))
+    return Path(_yaml_relative(path, data["database"], "data.database"))
 
 
 def load_json_evaluation_config(path: str | Path) -> dict:

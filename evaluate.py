@@ -1,32 +1,26 @@
 """RGFormer independent evaluation CLI (DESIGN §10.1). JSON and checkpoint scoring use the shared geometry evaluator."""
 
 import argparse
-import math
-from pathlib import Path
 
-
-def probability(text: str) -> float:
-    try:
-        value = float(text)
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError("expected a number in (0, 1)") from exc
-    if not math.isfinite(value) or not 0.0 < value < 1.0:
-        raise argparse.ArgumentTypeError("expected a finite number in (0, 1)")
-    return value
+from rgformer.cli import (OUTPUT_HELP, PATH_HELP, add_generation_options,
+                          add_path, make_parser, print_result, probability,
+                          report_failure)
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Evaluate a checkpoint or paired geometry JSON.")
-    parser.add_argument("--config", required=True, type=Path)
+    parser = make_parser("Evaluate a checkpoint on CUDA:0 or paired geometry JSON on CPU.",
+                         epilog=PATH_HELP + " Checkpoint evaluation uses the saved rules; "
+                         "JSON evaluation uses only the YAML evaluation section.")
+    add_path(parser, "--config", required=True,
+             help="YAML: data.database for checkpoint mode; evaluation rules for JSON mode.")
     mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--checkpoint", type=Path)
-    mode.add_argument("--prediction", type=Path)
-    parser.add_argument("--reference", type=Path)
+    add_path(mode, "--checkpoint", help="Saved last/best checkpoint (fixed-set evaluation).")
+    add_path(mode, "--prediction", help="Prediction JSON (requires --reference).")
+    add_path(parser, "--reference", help="Reference geometry JSON; prediction mode only.")
     parser.add_argument("--export-reference", action="store_true",
                         help="Optionally export reference.ply in JSON evaluation only.")
-    parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--weights", choices=("raw", "ema"), default=None)
-    parser.add_argument("--eos-threshold", type=probability, default=None)
+    add_path(parser, "--output", required=True, help=OUTPUT_HELP)
+    add_generation_options(parser)
     return parser
 
 
@@ -46,7 +40,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    from rgformer.cli import report_failure
     try:
         if args.checkpoint is not None:
             from rgformer.training import run_checkpoint_evaluation
@@ -65,6 +58,7 @@ def main(argv: list[str] | None = None) -> int:
             )
     except (Exception, KeyboardInterrupt) as exc:
         return report_failure("evaluation", exc)
+    print_result(f"RGFormer: evaluation report: {args.output / 'metrics.json'}")
     return 0
 
 

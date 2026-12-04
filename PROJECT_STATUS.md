@@ -4,11 +4,11 @@
 
 | 项目 | 状态 |
 |---|---|
-| 工程版本 | `4.1.421` |
-| 当前生产基线 | `EC-421` |
-| 本轮输入 Git commit | `ebf526b46e6eee2b04d44e8d3b89abf2e622ec46` |
-| 最近完成 | `R71 / EC-421 / v4.1.421`（性能诊断收敛） |
-| 下一轮计划 | `R72 / EC-422 / v4.1.422` |
+| 工程版本 | `4.1.422` |
+| 当前生产基线 | `EC-422` |
+| 本轮输入 Git commit | `8718a5dbb195c98ef836899ddbbde82f96baea87` |
+| 最近完成 | `R72 / EC-422 / v4.1.422`（运行入口、依赖及路径体验） |
+| 下一轮计划 | `R73 / EC-423 / v4.1.423` |
 | 唯一施工计划 | `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md` |
 | 正式技术规范 | `RGFormer_DESIGN_v4.1.1.md` |
 | 正式数据规范 | `RGFormer_DATA_SPEC_v1.1.1.md` |
@@ -53,6 +53,16 @@ R56 将独立双记忆编码与正式 RGFormer.encode 合并至同一 `encode_me
 
 R57 统一 CPU 评价四字段形状定义，保留原始 FP64 reference、生成 CPU FP32 snapshot 的逐 ADD 直接提升、独立最终数组及原合法性/取消边界。参考直径恢复为原生 FP64 相对中面四角、中心差与局部角点差相加、nested hypot 和真实最大值；厚度不参与尺度。移除层次 bounds、双路径角点排序/流式重建及直径专用 tiny norm 恢复；保留一次线性 offset bank、稳定空间排序、简单保守的分块上界筛选、实际端点块 lower bound 和不超过 65,536 对的直接搜索块，每行上界最多 256 块，角点准备每次最多 4096 板。真实非有限或非正直径仍拒绝，未改变表面/材料积分或评价分母。26 项直接 CPU 功能方法通过；700 块一般旋转板的独立全角点对照与 4099 块解析板件、固定评价和独立 JSON 调用完成。同环境三组合成参考的 EC-406/407 直径一致；实际工业超大参考的线性 bank RSS、flat broad-phase 与总评价时间待统一实测。
 
+
+## R72 / EC-422 · 运行入口、依赖及路径体验
+
+**生产变化：** 统一四入口的标准库参数构造、有限概率/正秒数/诊断整数解析、--help/--version、依赖失败提示、实际评价/推理/诊断结果路径提示。保留旧参数、默认值、正式 infer/checkpoint evaluate 的 cuda:0、训练 YAML device/AMP/EMA、diagnose 的显式 device/EMA 及原退出码和失败前缀；不增加正式设备 override 或自动 CPU 回退。仅在实际 import/read/device/open 失败后提供相关建议；无需 startup 扫描、网络下载或额外 CUDA 初始化。YAML 读取支持 UTF-8 BOM，路径解析错误带字段与原值；拒绝空白路径但不裁剪实际文件名，CLI 相对工作目录、YAML data.database/train.output 相对 YAML 目录、显式 output 优先，原正式 config.yaml 不改。共用设备解析增加无 CUDA build/GPU driver/索引/原生 BF16 的具体提示；数据库只读打开失败直接指明路径及 data.database。requirements 仍由 README 单独安装官方 torch 2.10.0 wheel，保留原设计的依赖（plyfile 独立读回，TensorBoard 正式日志）。README 收敛成可复制的 PowerShell 安装、数据、人工小容量/单样本、正式默认容量、训练、固定评价、独立推理与 CPU 诊断指南；历史记录继续在 Git 和状态/报告中。没有改变网络数学、参数结构、训练/生成规则、评价、checkpoint/schema 或结果发布。
+
+**实际功能证据：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0 / PyYAML 6.0.3。实际执行 `python -m unittest -q test_core.TestCLIContracts test_core.TestCLIUsage tests.foundation_config tests.performance_diagnostics.TestPerformanceDiagnostics.test_training_cli_prefix_and_real_generation`，27 项通过、0 失败（10.175 s）。包括正式参数分派、模式互斥、非法阈值/时间拒绝、四入口在 `python -S` 下真实 `--version`、诊断子入口 help、独立工作目录的带 UTF-8 BOM YAML/中文空格路径解析、CLI 显式 output 优先、实际 CPU JSON 评价 F=1/mean_distance=0 与参考 PLY、真实二样本一次 AdamW/Weight EMA 更新和受控空 EOS。另实际执行 `tests.full_workflow.TestFullWorkflow.test_real_small_capacity_deployment_roundtrip` 及 `tests.inference_exports.TestRealInference.test_failure_exit_codes_and_preparation_diagnostics` 两项，均通过（18.047 s）。完整小容量真实训练 2 updates/4 draws，实际 last 写入、跨目录严格 EMA 加载、固定 K=5 评价、无需原训练 YAML 的独立生成与 JSON/PLY 导出，以及实际推理 JSON 再评价；这次 1 s guard 下固定评价 5 次 timeout、独立推理 timeout（155 个已接受板，数量为该次机器实际结果而非上限）、JSON F=0，未产生 best，正确保留失败前缀与状态；不构成自主 EOS 或学习证据。完整 workflow 以 RecordingWriter 替代缺少的 TensorBoard。另在 `python -S` 下真实执行 train，缺 torch 时退出 1 并明确指出安装来源，未建立输出目录。共 29 项直接相关功能方法通过；宿主无关 spreadsheet warmup 警告未影响两个 unittest 退出码。
+
+**边界与待验：** 当前没有目标 Windows/CUDA GPU、真实工业数据库、TensorBoard 或 plyfile。Linux 实际中文空格路径、BOM 和 CPU 真实链路通过不等于 Windows/PowerShell 或 CUDA 实测。最终统一联调按新版 README 从含空格/中文的工程/数据/输出路径安装官方 cu128 wheel 与其余依赖，真实运行 GPU 小容量诊断、正式训练与固定评价/独立推理，核对配置相对路径、实际错误提示、正式容量 BF16、真实 TensorBoard event/PLY 读回和工业学习、资源。CPU 测试替身不作为 TensorBoard 通过；本轮没有重跑全部历史测试，不新设独立审计轮。既有 R11、正式容量及真实工业学习、自主 EOS、工业评价/导出等待验继续开放。
+
+**下一轮：** R73 / EC-423 / v4.1.423，删除历史数学后端与失效依赖，按原计划仅清除仍无生产消费者的遗留项。
 
 ## R71 / EC-421 · 性能诊断收敛
 
@@ -1083,6 +1093,7 @@ Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0，CUDA �
 | v4.1.408 / EC-408 | 原生 FP64 局部坐标、有限矩形与三轴材料残差、三数组 bank；118 项 CPU 评价功能方法通过 | 真实工业评价 RSS/时间、目标环境与既有部署/学习验收 |
 | v4.1.415 / EC-415 | 统一自主生成提交边界、增量状态、同步及取消/超时；34 CPU 通过、2 CUDA 跳过 | 目标 Windows/CUDA、真实长序列及工业自主 EOS、部署 |
 | v4.1.421 / EC-421 | 真实 update/生成粗粒度测量与可选 SDPA；22 项直接 CPU 功能通过、2 CUDA 跳过，原 smoke update 完成。 | 目标 CUDA 时序/峰值、正式容量及工业学习 |
+| v4.1.422 / EC-422 | 四入口共用参数/帮助/版本/错误；中文空格路径、真实 CPU 小容量训练、迁移部署/评价导出；29 项直接功能通过。 | 目标 Windows/CUDA、真实依赖安装/事件/读回、正式容量及工业学习 |
 | v4.1.420 / EC-420 | 真实小训练日志/终端及共用标量投影；12 项直接功能测试通过、2 TensorBoard 跳过。 | 真实 TensorBoard event、目标 Windows/CUDA 与工业学习 |
 | v4.1.419 / EC-419 | 原生 FP64 PLY 顶点、共用有界写入、退役最后精确 dyadic 辅助；30 项直接 CPU 功能方法通过。 | 第三方 PLY、目标 Windows/CUDA、实际工业导出资源与部署 |
 | v4.1.418 / EC-418 | 共用私有文件与目录归属、独立原子提交；24 项直接 CPU 功能方法及 3 项最终复测通过。 | 目标 Windows 文件系统、CUDA、工业权重及部署 |
@@ -1175,8 +1186,8 @@ R01–R10、R12–R55 的实际 CPU 施工环境为 Linux / Python 3.13.5 / PyTo
 - 已将活动状态、近期报告和待验事项压缩为当前有效信息。
 - 旧审计清单、重复施工检查报告、旧方案及样例校验脚本退出活动目录；Git 历史仍可追溯。
 - 尚有关联的历史测试源码继续保留至后续迁移轮；R08 与 R09 分别将已退役的池化、消息归约极端精确舍入/高阶 AD 专项替换为普通公式与真实调用方测试。
-- `VERSION` 与 `rgformer.__version__` 已同步更新为 `4.1.421`；22 项直接 CPU 功能测试通过、2 项 CUDA 跳过，原 smoke update 完成；目标实机与工业学习待统一验收。
+- `VERSION` 与 `rgformer.__version__` 已同步更新为 `4.1.422`；四个运行入口和路径体验已按 R72 整理，实际证据见本轮记录；目标实机与工业学习待统一验收。
 
-## 下一步：R72 / EC-422
+## 下一步：R73 / EC-423
 
-R72 / EC-422 / v4.1.422，运行入口、依赖及路径体验。按原计划整理正式入口与诊断参数、路径和错误提示，保留正式 CLI/YAML/输出契约；目标实机与工业数据待统一验收。
+R73 / EC-423 / v4.1.423，删除历史数学后端与失效依赖。按原计划仅清除已迁移且确无消费者的剩余旧辅助，不重写已正确的原生算子。目标实机与工业数据仍待统一验收。

@@ -1060,7 +1060,8 @@ def _connect_readonly(path: Path) -> sqlite3.Connection:
     try:
         return sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
     except (OSError, sqlite3.Error) as exc:
-        raise DataError(f"{path}: cannot open read-only database: {exc}") from exc
+        raise DataError(f"{path}: cannot open read-only database: {exc}; "
+                        "check data.database and the snapshot file's existence and permissions") from exc
 
 
 def _read_snapshot_metadata(connection: sqlite3.Connection) -> SnapshotMetadata:

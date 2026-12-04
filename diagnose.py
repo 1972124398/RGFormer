@@ -1,92 +1,72 @@
-"""Independent RGFormer performance diagnostics (no formal best or weights)."""
+"""Independent RGFormer performance and learning diagnostics (no formal best or weights)."""
 from __future__ import annotations
 
-import argparse
-import math
-from pathlib import Path
-
-from rgformer.cli import report_failure
-
-
-def _positive_float(value):
-    try:
-        n = float(value)
-    except ValueError:
-        raise argparse.ArgumentTypeError("expected a finite positive number") from None
-    if not math.isfinite(n) or n <= 0:
-        raise argparse.ArgumentTypeError("expected a finite positive number")
-    return n
+from rgformer.cli import (CONFIG_HELP, DEVICE_HELP, OUTPUT_HELP, PATH_HELP, TIMEOUT_HELP,
+                          add_generation_options, add_path, add_version, make_parser,
+                          nonnegative_int as _nonnegative_int, positive_int as _positive_int,
+                          positive_seconds as _positive_float, probability as _probability,
+                          print_result, report_failure)
 
 
-def _positive_int(value):
-    try:
-        n = int(value)
-    except ValueError:
-        raise argparse.ArgumentTypeError("expected a positive integer") from None
-    if n < 1:
-        raise argparse.ArgumentTypeError("expected a positive integer")
-    return n
+def build_parser():
+    parser = make_parser(__doc__, epilog=PATH_HELP)
+    modes = parser.add_subparsers(dest="mode", required=True)
+    training = modes.add_parser("train", help="fresh real stage-prefix update measurement")
+    learning = modes.add_parser("learn", help="real S=1 raw learning and fixed geometry evaluation")
+    inference = modes.add_parser("infer", help="real saved checkpoint measurement")
 
+    for mode in (training, learning, inference):
+        add_version(mode)
+        add_path(mode, "--output", required=True, help=OUTPUT_HELP)
+        mode.add_argument("--device", default="cuda:0" if mode is inference else None,
+                          help=DEVICE_HELP + (" Defaults to cuda:0." if mode is inference
+                                               else " Defaults to train.device in YAML."))
+    for mode in (training, learning):
+        add_path(mode, "--config", required=True, help=CONFIG_HELP)
+        mode.add_argument("--ema-device", help="Explicit EMA device; defaults to train.ema.device in YAML.")
 
-def _nonnegative_int(value):
-    try:
-        n = int(value)
-    except ValueError:
-        raise argparse.ArgumentTypeError("expected a nonnegative integer") from None
-    if n < 0:
-        raise argparse.ArgumentTypeError("expected a nonnegative integer")
-    return n
+    training.add_argument("--stage-index", type=_nonnegative_int, default=0,
+                          help="Zero-based configured stage; starts fresh, without inherited weights.")
+    training.add_argument("--updates", type=_positive_int, default=1,
+                          help="Actual prefix of that stage's update budget (default: 1).")
+    training.add_argument("--skip-generation", action="store_true",
+                          help="Measure training only, without autonomous generation.")
+    training.add_argument("--infer-sample-index", type=_nonnegative_int,
+                          help="Defaults to last actually drawn training sample.")
+    training.add_argument("--timeout-seconds", type=_positive_float, help=TIMEOUT_HELP)
 
+    add_path(inference, "--checkpoint", required=True, help="Saved last/best checkpoint.")
+    add_path(inference, "--input", required=True, dest="input_path",
+             help="Normalized three-column XYZ text file.")
+    add_generation_options(inference, timeout=True)
 
-def _probability(value):
-    n = _positive_float(value)
-    if n >= 1:
-        raise argparse.ArgumentTypeError("expected a probability in (0,1)")
-    return n
+    for mode in (training, inference):
+        mode.add_argument("--profile-sdpa", action="store_true",
+                          help="Opt-in actual SDPA operator observation (first selected "
+                               "encode/backward and first decode step); timing perturbed.")
+    return parser
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    modes = parser.add_subparsers(dest="mode", required=True)
-    training = modes.add_parser("train", help="fresh real stage-prefix update measurement")
-    training.add_argument("--config", type=Path, required=True)
-    training.add_argument("--stage-index", type=_nonnegative_int, default=0)
-    training.add_argument("--updates", type=_positive_int, default=1)
-    training.add_argument("--ema-device", help="explicit diagnostic EMA device override")
-    training.add_argument("--skip-generation", action="store_true")
-    training.add_argument("--infer-sample-index", type=_nonnegative_int,
-                          help="defaults to last actually drawn training sample")
-    learning = modes.add_parser("learn", help="real S=1 raw learning and fixed geometry evaluation")
-    learning.add_argument("--config", type=Path, required=True)
-    learning.add_argument("--output", type=Path, required=True)
-    learning.add_argument("--device", help="explicit device override; no automatic fallback")
-    learning.add_argument("--ema-device", help="explicit diagnostic EMA device override")
-    inference = modes.add_parser("infer", help="real saved checkpoint measurement")
-    inference.add_argument("--checkpoint", type=Path, required=True)
-    inference.add_argument("--input", type=Path, required=True, dest="input_path")
-    inference.add_argument("--weights", choices=("raw", "ema"))
-    inference.add_argument("--eos-threshold", type=_probability)
-    for mode in (training, inference):
-        mode.add_argument("--output", type=Path, required=True)
-        mode.add_argument("--device", default=None if mode is training else "cuda:0",
-                          help="explicit device; CPU diagnostic only, no automatic fallback")
-        mode.add_argument("--timeout-seconds", type=_positive_float)
-        mode.add_argument("--profile-sdpa", action="store_true",
-                          help="opt-in actual SDPA operator observation (first selected encode/backward and first decode step); timing perturbed")
+    parser = build_parser()
     args = vars(parser.parse_args(argv))
     mode = args.pop("mode")
+    output = args["output"]
     try:
         from rgformer.diagnostics import (run_training_diagnostic, run_inference_diagnostic,
                                           run_learning_diagnostic)
         runner = {"train": run_training_diagnostic, "infer": run_inference_diagnostic,
                   "learn": run_learning_diagnostic}[mode]
         report = runner(**args)
-        if report["status"] != "completed":
-            print("RGFormer diagnostic: generation did not reach EOS; see performance.json")
-            return 1
-        return 0
     except (Exception, KeyboardInterrupt) as exc:
         return report_failure("diagnostic", exc)
+    status = report["status"]
+    result_path = output / "performance.json"
+    if status != "completed":
+        print_result(f"RGFormer diagnostic: {status}; see {result_path}", error=True)
+        return 1
+    print_result(f"RGFormer diagnostic: completed; see {result_path}")
+    return 0
 
 
 if __name__ == "__main__":

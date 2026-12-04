@@ -2,6 +2,16 @@
 
 本文件只保留当前基线及最近有效 EC 的摘要。EC-347 及此前的完整施工报告、历史检查输出和旧版记录均由 Git 历史追溯，不再持续累积到活动文档。
 
+## R72 / EC-422 · 运行入口、依赖及路径体验
+
+**生产变化：** 统一四入口的标准库参数构造、有限概率/正秒数/诊断整数解析、--help/--version、依赖失败提示、实际评价/推理/诊断结果路径提示。保留旧参数、默认值、正式 infer/checkpoint evaluate 的 cuda:0、训练 YAML device/AMP/EMA、diagnose 的显式 device/EMA 及原退出码和失败前缀；不增加正式设备 override 或自动 CPU 回退。仅在实际 import/read/device/open 失败后提供相关建议；无需 startup 扫描、网络下载或额外 CUDA 初始化。YAML 读取支持 UTF-8 BOM，路径解析错误带字段与原值；拒绝空白路径但不裁剪实际文件名，CLI 相对工作目录、YAML data.database/train.output 相对 YAML 目录、显式 output 优先，原正式 config.yaml 不改。共用设备解析增加无 CUDA build/GPU driver/索引/原生 BF16 的具体提示；数据库只读打开失败直接指明路径及 data.database。requirements 仍由 README 单独安装官方 torch 2.10.0 wheel，保留原设计的依赖（plyfile 独立读回，TensorBoard 正式日志）。README 收敛成可复制的 PowerShell 安装、数据、人工小容量/单样本、正式默认容量、训练、固定评价、独立推理与 CPU 诊断指南；历史记录继续在 Git 和状态/报告中。没有改变网络数学、参数结构、训练/生成规则、评价、checkpoint/schema 或结果发布。
+
+**实际功能证据：** Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0 / PyYAML 6.0.3。实际执行 `python -m unittest -q test_core.TestCLIContracts test_core.TestCLIUsage tests.foundation_config tests.performance_diagnostics.TestPerformanceDiagnostics.test_training_cli_prefix_and_real_generation`，27 项通过、0 失败（10.175 s）。包括正式参数分派、模式互斥、非法阈值/时间拒绝、四入口在 `python -S` 下真实 `--version`、诊断子入口 help、独立工作目录的带 UTF-8 BOM YAML/中文空格路径解析、CLI 显式 output 优先、实际 CPU JSON 评价 F=1/mean_distance=0 与参考 PLY、真实二样本一次 AdamW/Weight EMA 更新和受控空 EOS。另实际执行 `tests.full_workflow.TestFullWorkflow.test_real_small_capacity_deployment_roundtrip` 及 `tests.inference_exports.TestRealInference.test_failure_exit_codes_and_preparation_diagnostics` 两项，均通过（18.047 s）。完整小容量真实训练 2 updates/4 draws，实际 last 写入、跨目录严格 EMA 加载、固定 K=5 评价、无需原训练 YAML 的独立生成与 JSON/PLY 导出，以及实际推理 JSON 再评价；这次 1 s guard 下固定评价 5 次 timeout、独立推理 timeout（155 个已接受板，数量为该次机器实际结果而非上限）、JSON F=0，未产生 best，正确保留失败前缀与状态；不构成自主 EOS 或学习证据。完整 workflow 以 RecordingWriter 替代缺少的 TensorBoard。另在 `python -S` 下真实执行 train，缺 torch 时退出 1 并明确指出安装来源，未建立输出目录。共 29 项直接相关功能方法通过；宿主无关 spreadsheet warmup 警告未影响两个 unittest 退出码。
+
+**边界与待验：** 当前没有目标 Windows/CUDA GPU、真实工业数据库、TensorBoard 或 plyfile。Linux 实际中文空格路径、BOM 和 CPU 真实链路通过不等于 Windows/PowerShell 或 CUDA 实测。最终统一联调按新版 README 从含空格/中文的工程/数据/输出路径安装官方 cu128 wheel 与其余依赖，真实运行 GPU 小容量诊断、正式训练与固定评价/独立推理，核对配置相对路径、实际错误提示、正式容量 BF16、真实 TensorBoard event/PLY 读回和工业学习、资源。CPU 测试替身不作为 TensorBoard 通过；本轮没有重跑全部历史测试，不新设独立审计轮。既有 R11、正式容量及真实工业学习、自主 EOS、工业评价/导出等待验继续开放。
+
+**下一轮：** R73 / EC-423 / v4.1.423，删除历史数学后端与失效依赖，按原计划仅清除仍无生产消费者的遗留项。
+
 ## R71 / EC-421 · 性能诊断收敛
 
 **生产变化：** R71 将独立性能诊断收敛为真实完整 update、样本级编码/N+1 解码/反向、数据等待与传输、完整匹配代价（含所有阻塞 D2H 和 host 组装）、Hungarian、匹配后重算、AdamW、Weight EMA；自主生成仅按完整编码与守卫解码循环计时，实际尝试步数和已提交 ADD 数仍由原生成结果报告。移除 GC/CGC 包装、固定 K/V 子计时、逐 token CUDA Event、逐 tile D2H 计时及重复 loader/setup 子计时。loader 启停以 CPU interval 记录，不重置 CUDA 峰值或同步 GPU。默认无 collector、无额外 CUDA 同步或 profiler；--profile-sdpa 显式采集首个实际 decode step 及首个选定 encode/backward 的真实 CPU dispatcher SDPA 算子，不对长序列逐步开启 profiler。保留 CUDA interval 峰值/基线与粗粒度 current-stream elapsed、异常时部分 host 记录和不可用值 null；device elapsed 含可能的 host/idle 间隙，不是 kernel 总时间。保持 train/infer/learn 参数、原 stage LR 前缀、真实权重加载、匹配及学习数学、生成 guard/终止、正式配置、checkpoint/schema 和结果无覆盖语义不变。诊断 performance.json 保留顶层 schema 1，内部 timings 名称/粒度有意调整，并添加 measurement_device 与清晰测量契约。
@@ -1210,4 +1220,4 @@ python diagnose.py train --config "configs/smoke.yaml" --device cpu --ema-device
 
 ## 当前施工判断
 
-EC-421 是当前生产基线（R71 性能诊断收敛完成），EC-350 为历史功能基线。R01–R71 已完成代码施工，R72–R80 尚未施工。真实 TensorBoard event/第三方 PLY、目标 Windows/CUDA、正式容量、真实工业学习、自主 EOS、工业评价/导出及部署仍待统一验收。下一轮 R72 / EC-422 / v4.1.422，运行入口、依赖及路径体验；按原计划继续。
+EC-422 是当前生产基线（R72 运行入口、依赖及路径体验完成），EC-350 为历史功能基线。R01–R72 已完成代码施工，R73–R80 尚未施工。真实 TensorBoard event/第三方 PLY、目标 Windows/CUDA、正式容量、真实工业学习、自主 EOS、工业评价/导出及部署仍待统一验收。下一轮 R73 / EC-423 / v4.1.423，删除历史数学后端与失效依赖；按原计划继续。
