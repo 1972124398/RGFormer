@@ -42,17 +42,21 @@ Native FP32 weighted message products and reductions completed ordinary CPU valu
 
 Native FP32 affine and complementary fusion, feature-dtype grouped residual gates, independent learned group parameters, both feature input gradients, mixed/empty masks, checkpoint and disabled paths passed the focused CPU tests. One real CPU AdamW/Weight EMA update completed with baseline-matching loss and gradient norm. Public gate affine/fusion exceptional cancellation and tail/higher-AD recovery are retired, not pending validation. Geometry EMA's private composite backward remains scheduled for R47–R48. During the existing target Windows/CUDA BF16 and production-capacity runs, confirm ordinary group-gate and FP32 fusion dtype transitions, two-branch gradients and real padding behavior; no new extreme-gradient validation is requested. The full historical suite and a fresh strict-load comparison were not run. CUDA is unavailable; `plyfile` and `tensorboard` are absent, so existing target deployment/logging tasks remain open. Real learning, autonomous EOS and formal capacity remain unverified.
 
+## R29 / EC-379 · 学习率、更新预算与指标累积
+
+正常 LR 首末步、warmup/cosine 曲线、原生组 LR、真实多阶段及重复抽样、实际样本均值和失败窗口计数已有 8 项 CPU 功能用例与实际 smoke update 证据。退役 LR 的 Fraction 精确舍入及 host 极端次正规专项，不列为待验。目标 Windows/CUDA BF16 与正式容量/真实训练中，合并确认实际窗口/阶段 draw、micro-batch、成功 update、LR 日志和 Weight EMA cadence 对齐，以及 GPU 指标累积与 host 归约的正常结果；不增加独立工程审计轮。CUDA 不可用，完整历史套件、真实 event/PLY、自主生成、真实数据学习、正式容量、部署和 R11 既有待验仍开放。R30 是下一轮生产施工，不要求用户现在执行额外测试。
+
 ## R28 / EC-378 · Weight EMA 原生化
 
 原生 FP32 lerp、普通 decay、warmup/cadence、decay=0、独立 shadow/快照、非浮点 buffer 复制、禁用、真实冻结与解冻/多阶段训练、评价 raw 恢复和实际权重保存/strict 加载已有 CPU 证据；11 项通过、1 CUDA 跳过，实际 EC-378 smoke AdamW/Weight EMA update 完成。旧 EMA 专属指数/lattice、精确字、极端 decay 和位级补偿已退役，不是待验事项。
 
-在既定目标 Windows/CUDA BF16、正式容量和真实训练中合并确认同 GPU 与跨设备 EMA（raw GPU→EMA CPU、raw CPU→EMA GPU），FP32 shadow、普通舍入、warmup/cadence、阶段继承与独立评价/权重语义。当前 CUDA 不可用，`tests.training_engine.TestOptimization.test_weight_ema_independent_device` 跳过；无需用户现在逐轮运行，最终有 CUDA 时可合并此代表性测试与真实训练。`plyfile` / `tensorboard` 缺失；真实 event/PLY、正式资源、真实学习、自主 EOS、完整部署及 R11 既有事项继续开放。未运行完整历史套件，smoke 生成跳过；评价联调采用受控 EOS，不能替代自主生成学习。R29 是后续代码施工，不属于本轮待验。
+在既定目标 Windows/CUDA BF16、正式容量和真实训练中合并确认同 GPU 与跨设备 EMA（raw GPU→EMA CPU、raw CPU→EMA GPU），FP32 shadow、普通舍入、warmup/cadence、阶段继承与独立评价/权重语义。当前 CUDA 不可用，`tests.training_engine.TestOptimization.test_weight_ema_independent_device` 跳过；无需用户现在逐轮运行，最终有 CUDA 时可合并此代表性测试与真实训练。`plyfile` / `tensorboard` 缺失；真实 event/PLY、正式资源、真实学习、自主 EOS、完整部署及 R11 既有事项继续开放。未运行完整历史套件，smoke 生成跳过；评价联调采用受控 EOS，不能替代自主生成学习。R29 已完成，见上方记录。
 
 ## R27 / EC-377 · 取消每步全状态防御扫描
 
 7 项直接相关 CPU 功能用例最终通过，实际 native AdamW 后写入异常的单次使用 run 停止、失败窗口不计数/EMA/评价/发布，上一 last 原字节及条件 best 保持；实际不同 micro-batch 的 FP32/BF16 更新和非有限 norm 拒绝均通过。实际 EC-377 CPU AdamW/Weight EMA update 完成，loss/grad_norm 与 EC-376 一致。旧全状态 inf-norm/失败复扫及当步发现罕见静默状态溢出的保证按计划退役，不属于待验；无默认周期扫描或原子 rollback。
 
-目标 Windows/CUDA BF16、正式容量和真实训练中合并确认实际原生更新、必要预测/损失/梯度检查及实际 step 异常的停止与发布边界。不增加独立极端状态或工程审计轮，若真实故障出现再单独诊断优化器状态。当前 CUDA 不可用、`plyfile` / `tensorboard` 缺失，实际 event/PLY、正式资源、真实数据学习、自主 EOS、部署及 R11 既有待验继续开放。完整历史套件未运行，smoke 生成跳过；CLI 使用已有 SummaryWriter 替身。R28–R29 是后续代码施工，不是本轮待验。
+目标 Windows/CUDA BF16、正式容量和真实训练中合并确认实际原生更新、必要预测/损失/梯度检查及实际 step 异常的停止与发布边界。不增加独立极端状态或工程审计轮，若真实故障出现再单独诊断优化器状态。当前 CUDA 不可用、`plyfile` / `tensorboard` 缺失，实际 event/PLY、正式资源、真实数据学习、自主 EOS、部署及 R11 既有待验继续开放。完整历史套件未运行，smoke 生成跳过；CLI 使用已有 SummaryWriter 替身。R28–R29 已完成，见上方记录。
 
 ## R26 / EC-376 · 梯度累积与原生裁剪
 
@@ -64,7 +68,7 @@ Native FP32 affine and complementary fusion, feature-dtype grouped residual gate
 
 固定六组（含冻结与空组）、实际参数覆盖、冻结 eval/requires_grad/grad=None 和上游梯度、原生 AdamW 的矩状态与计数继承、解冻及 reset、实际 stage LR/weight_decay/betas 已有 7 项相关 CPU 功能测试证据（0 失败），其中包括真实多阶段 FP32/BF16 训练。实际 EC-375 CPU AdamW/Weight EMA update 完成，loss/grad_norm 与 EC-374 记录一致。继承不重新扫描整网参数身份，遵循固定 run model/参数约定；不存在另外一套优化器状态。
 
-在既定目标 Windows/CUDA BF16 与正式容量/真实训练中合并确认实际固定组、冻结/解冻及阶段 AdamW 继承/reset。CUDA 不可用、`plyfile` / `tensorboard` 缺失，生成跳过，完整历史套件未运行。真实学习、自主 EOS、正式容量、部署/日志及 R11 既有待验保持开放。不增加独立参数审计轮；R28–R29 是后续代码施工任务。
+在既定目标 Windows/CUDA BF16 与正式容量/真实训练中合并确认实际固定组、冻结/解冻及阶段 AdamW 继承/reset。CUDA 不可用、`plyfile` / `tensorboard` 缺失，生成跳过，完整历史套件未运行。真实学习、自主 EOS、正式容量、部署/日志及 R11 既有待验保持开放。不增加独立参数审计轮；R28–R29 已完成，见上方记录。
 
 ## R24 / EC-374 · 正式 N+1 损失闭环与旧辅助清理
 

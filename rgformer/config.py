@@ -350,8 +350,12 @@ class StageConfig:
     config: dict
 
     @property
-    def draws(self):
-        return self.updates * self.config["train"]["batch_size"] * self.config["train"]["accum_steps"]
+    def micro_batches(self) -> int:
+        return self.updates * self.config["train"]["accum_steps"]
+
+    @property
+    def draws(self) -> int:
+        return self.micro_batches * self.config["train"]["batch_size"]
 
     @property
     def effective_loss(self):

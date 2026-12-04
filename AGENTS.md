@@ -2,15 +2,15 @@
 
 ## 当前基线
 
-- 工程版本：`4.1.378`
-- 当前生产基线：`EC-378`（历史功能基线 EC-350）
+- 工程版本：`4.1.379`
+- 当前生产基线：`EC-379`（历史功能基线 EC-350）
 - 历史功能基线 Git commit：`05d1fa1b726ef958742b2fe87722c4c689797bdc`
-- 本轮输入包 Git HEAD：`73b49457c785bd144d4604f2994bc274f142e22a` (EC-377).
-- 最近完成：`R28 / EC-378 / v4.1.378`
-- 下一轮：`R29 / EC-379 / v4.1.379`
+- 本轮输入包 Git HEAD：`5335b1045e16c919efe660d22f565fd00175ba07` (EC-378).
+- 最近完成：`R29 / EC-379 / v4.1.379`
+- 下一轮：`R30 / EC-380 / v4.1.380`
 - 唯一执行计划：`RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md`
 
-R01–R28 / EC-351–378 are complete at the planned code/task scope. R24 closed native FP32 N+1 supervision; R25 preserves fixed native AdamW groups and stage inheritance/reset; R26 uses actual sample averaging and native global L2 clipping. R27 removes post-step full-state scans; native step exceptions propagate before counters/EMA/evaluation/publication, with no rollback. R28 replaces Weight EMA precision recovery with native FP32 lerp, keeping warmup, global cadence, nonfloating copies, independent state/device/snapshots and stage inheritance. Ordinary rounding differences are intentional; retired extreme arithmetic is not pending validation. CPU smoke completed with EC-377-matching loss/grad_norm, and relevant training/evaluation/weight roundtrip tests passed; cross-device CUDA remains untested. Next is R29 / EC-379 (learning rate, update budgets and metric accumulation). See PROJECT_STATUS.md, CONSTRUCTION_REPORT.md and DEFERRED_VALIDATION.md.
+R01–R29 / EC-351–379 are complete at the planned code/task scope. R24 closed native FP32 N+1 supervision; R25 preserves fixed native AdamW groups and stage inheritance/reset; R26 uses actual sample averaging and native global L2 clipping. R27 removes post-step full-state scans; native step exceptions propagate before counters/EMA/evaluation/publication, with no rollback. R28 replaces Weight EMA precision recovery with native FP32 lerp, keeping warmup, global cadence, nonfloating copies, independent state/device/snapshots and stage inheritance. Ordinary rounding differences are intentional; retired extreme arithmetic is not pending validation. CPU smoke completed with EC-377-matching loss/grad_norm, and relevant training/evaluation/weight roundtrip tests passed; cross-device CUDA remains untested. R29 simplifies the native scalar LR schedule and detached window metric reduction, and uses actual stage budget counters; focused CPU tests and the real smoke update completed. Next is R30 / EC-380 (training loop and resource lifecycle). See PROJECT_STATUS.md, CONSTRUCTION_REPORT.md and DEFERRED_VALIDATION.md.
 
 ## 必读顺序
 
@@ -73,7 +73,7 @@ R01 / EC-351 is the planned baseline task and is now complete; the command below
 python diagnose.py train --config "configs/smoke.yaml" --device cpu --ema-device cpu --updates 1 --skip-generation --output "runs/diag_r01"
 ```
 
-The actual sample identities, configuration, update, loss, grad_norm and environment are recorded below. Generation was intentionally skipped; proceed with R29–R80 according to the plan.
+The actual sample identities, configuration, update, loss, grad_norm and environment are recorded below. Generation was intentionally skipped; proceed with R30–R80 according to the plan.
 
 ### Actual R01 result
 

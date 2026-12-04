@@ -95,6 +95,13 @@ class TrainingProgress:
         self.global_update += 1
         self.stage_update += 1
 
+    def require_complete_stage(self, stage: StageConfig) -> None:
+        """Check the actual delivered/processed budget at stage completion."""
+        if (self.stage_update, self.stage_micro_batches, self.stage_draws,
+                self.stage_backward_samples) != (
+                stage.updates, stage.micro_batches, stage.draws, stage.draws):
+            raise RuntimeError("stage training budget did not complete")
+
 
 @dataclass(frozen=True)
 class UpdateRecord:
@@ -242,6 +249,7 @@ class TrainingEngine:
         loader = stage.config["loader"]
         p = self.progress
         metrics = WindowMetrics()
+        first_micro_batch = p.stage_micro_batches
         batch_size, accum_steps = train["batch_size"], train["accum_steps"]
         for _ in range(accum_steps):
             try:
@@ -263,8 +271,9 @@ class TrainingEngine:
             # Release CPU tensors before fetching another micro-batch.
             del batch, sample, values
 
-        if metrics.count != batch_size * accum_steps:
-            raise RuntimeError("incomplete accumulation window")
+        # Reaching here means every requested full batch and each sample
+        # backward/metric addition succeeded. Use the actual metric count,
+        # not a count of unique database indices or target plates.
         means = metrics.mean()
         base_lr = stage_learning_rate(stage.updates, p.stage_update + 1, train)
         with phase("train.adamw"):
@@ -285,7 +294,8 @@ class TrainingEngine:
             global_update=p.global_update, stage_update=p.stage_update,
             global_micro_batches=p.global_micro_batches, stage_micro_batches=p.stage_micro_batches,
             global_draws=p.global_draws, stage_draws=p.stage_draws,
-            window_samples=metrics.count, window_micro_batches=accum_steps,
+            window_samples=metrics.count,
+            window_micro_batches=p.stage_micro_batches - first_micro_batch,
             base_lr=base_lr, module_lrs=rates, grad_norm=norm,
             metrics=means, ema_updated=updated)
 
@@ -307,11 +317,7 @@ class TrainingEngine:
                     on_evaluation(self, record)
             # The sampler's finite budget contains exactly U*A batches;
             # no additional sample is requested to detect a dataset tail.
-        if (self.progress.stage_update != stage.updates
-                or self.progress.stage_micro_batches != stage.updates * train["accum_steps"]
-                or self.progress.stage_draws != stage.draws
-                or self.progress.stage_backward_samples != stage.draws):
-            raise RuntimeError("stage training budget did not complete")
+        self.progress.require_complete_stage(stage)
         emit("stage_complete", stage=stage.name, **asdict(self.progress))
 
     def run(self, *, on_evaluation, on_event=None):

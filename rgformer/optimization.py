@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping
-from fractions import Fraction
 from weakref import ref
 
 import torch
@@ -30,29 +29,15 @@ def stage_learning_rate(updates: int, update: int, train: dict) -> float:
     if update == updates:
         return maximum * ratio
 
-    # The cosine fraction is cos(pi*u/2)**2. Compute its small
-    # complement at the peak and its small value at the floor. In
-    # particular, form the remaining update count *before* division:
-    # neither 1-cos near zero nor 1-u near one preserves the tail of a
-    # long integer budget. Apply the LR scale only at the end; halving
-    # a tiny LR range first can prematurely round it to zero.
+    # Half-angle form of the specified cosine schedule. Compute the
+    # remaining fraction directly to avoid cancellation near the floor.
+    # The warmup-free first update and the final update are exact endpoints.
     duration = updates - warmup if warmup else updates - 1
-    elapsed = update - warmup if warmup else update - 1
-    if elapsed == 0 or ratio == 1.0:
+    if not warmup and update == 1:
         return maximum
-    if 2 * elapsed == duration:
-        # The exact cosine fraction at the midpoint is 1/2. This is
-        # reached at most once per stage. Use the stored host scalars
-        # as exact rationals here, including a subnormal half-ulp tie.
-        return float(Fraction(maximum) * (1 + Fraction(ratio)) / 2)
-    elif 2 * elapsed < duration:
-        lost = math.sin((math.pi / 2) * (elapsed / duration)) ** 2
-        factor = 1.0 - (1.0 - ratio) * lost
-    else:
-        remaining = duration - elapsed
-        kept = math.sin((math.pi / 2) * (remaining / duration)) ** 2
-        factor = ratio + (1.0 - ratio) * kept
-    return maximum * factor
+    remaining = (updates - update) / duration
+    cosine_fraction = math.sin(math.pi * 0.5 * remaining) ** 2
+    return maximum * (ratio + (1.0 - ratio) * cosine_fraction)
 
 
 def _fixed_groups(model):
@@ -152,24 +137,30 @@ class WindowMetrics:
 
     @torch.no_grad()
     def add(self, metrics: Mapping[str, torch.Tensor]) -> None:
-        if set(metrics) != set(METRIC_NAMES):
+        if len(metrics) != len(METRIC_NAMES):
             raise ValueError("unexpected sample metric fields")
-        values = [metrics[key] for key in METRIC_NAMES]
+        try:
+            values = tuple(metrics[key] for key in METRIC_NAMES)
+        except KeyError as exc:
+            raise ValueError("unexpected sample metric fields") from exc
         if any(v.ndim != 0 or v.requires_grad for v in values):
             raise ValueError("sample metrics must be detached scalars")
-        # Accumulate eight log scalars only, with no per-sample graph or host
-        # synchronization. FP64 log reduction does not change FP32 training.
-        row = torch.stack(values).to(dtype=torch.float64)
+        # One fixed-size FP64 accumulator for the entire window. Subsequent
+        # FP32 rows are promoted by add_, not materialized as a second FP64
+        # row. No per-sample scalar transfer or retained graph.
+        row = torch.stack(values)
         if self._sum is None:
-            self._sum = row
+            self._sum = row.to(dtype=torch.float64)
         else:
             self._sum.add_(row)
         self.count += 1
 
     def mean(self) -> dict[str, float]:
-        if self.count == 0:
+        if not self.count:
             raise RuntimeError("empty accumulation window")
-        values = (self._sum / self.count).cpu().tolist()
+        # Transfer the eight accumulated scalars together at the window
+        # boundary, then reduce/check on the host before AdamW can advance.
+        values = [total / self.count for total in self._sum.cpu().tolist()]
         if not all(math.isfinite(value) for value in values):
             raise FloatingPointError("non-finite window training metrics")
         return dict(zip(METRIC_NAMES, values))

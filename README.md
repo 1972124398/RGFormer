@@ -1,14 +1,16 @@
 # RGFormer · 训练优先重构版
 
-**当前版本：** `v4.1.378 / EC-378`
+**当前版本：** `v4.1.379 / EC-379`
 
-**下一轮：** `R29 / EC-379 / v4.1.379`
+**下一轮：** `R30 / EC-380 / v4.1.380`
 
 **施工计划：** `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md`
 
 RGFormer 是面向归一化工业点云与配对矩形板件参考模型的训练、评价和独立推理工程。本包以 EC-350 为功能基线，接下来按 80 轮计划精简过度工程化实现，并以真实训练和可用性为目标。
 
-R28 将 Weight EMA 恢复为 `no_grad` 下原生 FP32 `lerp_`，移除专用浮点指数、lattice、精确字、packing 及补偿；保持 warmup、成功全局 update 调度、非浮点 buffer 复制、独立设备/快照、跨阶段连续性与禁用语义。普通浮点舍入允许不同于历史位级精确结果；不同设备按单状态张量传输。11 项相关用例通过（含真实训练、评价恢复及权重往返），1 项 CUDA 跨设备用例跳过；真实 CPU smoke update 与 EC-377 的 loss/grad_norm 一致。R29 继续学习率、实际更新预算与指标累积。目标 CUDA、真实学习、自主 EOS 和正式容量仍需最终统一验证。
+R29 将阶段学习率改为直接的原生标量 half-angle cosine 公式，移除 Fraction 中点精确舍入及分段补偿；保留 DESIGN §8.4 的 warmup、首末步、组倍率和独立阶段进度。窗口指标使用一个固定 FP64 累加向量，后续 FP32 行直接 add_，窗口末一次整体转 host 后按实际样本数求均值并拒绝非有限值。StageConfig 统一阶段 micro-batch/draw 预算，TrainingProgress 在阶段完成边界核对实际计数；日志保留实际重复抽样、已交付批次、完成反向、成功 update 与原字段。 8 项直接相关 CPU 测试通过（0 失败、0 跳过，15.204 s），覆盖普通余弦曲线、首末步与原生组 LR，不同指标/重复值等权及非有限拒绝，真实多阶段训练（7 次 draw、5 个 micro-batch、4 次 update，含重复索引、继承/reset），FP32/BF16 不同累积划分、样本失败与 native step 异常不推进 update/EMA。真实 CPU smoke `status=completed`，版本 4.1.379；sample_004（64 点/1 板）和 sample_005（3 点/2 板），2 次 draw、2 次 backward、1 次 AdamW/Weight EMA update，base_lr=0.0002，loss=0.4004482925，Plate=0.2877392992，EOS=1.1270900369，grad_norm=0.2804075181，与 EC-378 记录一致。CPU update 区间 1.101 s（2 threads，不作性能比较）。 目标 CUDA、真实学习和部署仍按统一待验处理。
+
+R28 将 Weight EMA 恢复为 `no_grad` 下原生 FP32 `lerp_`，移除专用浮点指数、lattice、精确字、packing 及补偿；保持 warmup、成功全局 update 调度、非浮点 buffer 复制、独立设备/快照、跨阶段连续性与禁用语义。普通浮点舍入允许不同于历史位级精确结果；不同设备按单状态张量传输。11 项相关用例通过（含真实训练、评价恢复及权重往返），1 项 CUDA 跨设备用例跳过；真实 CPU smoke update 与 EC-377 的 loss/grad_norm 一致。R29 已完成学习率、实际更新预算与指标累积。目标 CUDA、真实学习、自主 EOS 和正式容量仍需最终统一验证。
 
 R27 删除正常 AdamW step 后的参数、两矩及计数全量扫描和失败复扫，保留前向/损失/原生梯度裁剪拒绝及实际 step 异常终止语义。step 抛出异常的窗口不推进 update/EMA，不评价或发布新权重；已发生的原生原地写入不回滚。正常返回不再保证当步识别所有罕见状态溢出，不引入默认周期扫描。EC-377 实际 CPU smoke update 与 EC-376 的 loss/grad_norm 一致。R28 已完成 Weight EMA 原生化；目标设备、正式容量与真实学习仍待统一验证。
 

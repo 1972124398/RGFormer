@@ -2,6 +2,21 @@
 
 本文件只保留当前基线及最近有效 EC 的摘要。EC-347 及此前的完整施工报告、历史检查输出和旧版记录均由 Git 历史追溯，不再持续累积到活动文档。
 
+## R29 / EC-379 · 学习率、更新预算与指标累积
+
+**生产变化：**
+
+- `rgformer/optimization.py:stage_learning_rate`：使用 `maximum * (ratio + (1-ratio)*sin(pi/2*remaining)^2)`，其中 `remaining=(U-k)/(U-W)` 或无 warmup 时 `(U-k)/(U-1)`。保留 `W=min(U-1, round(U*warmup_ratio))`、U=1、首步无 warmup、末步精确配置下限及 1-based 阶段成功 update；不使用全局步数或诊断请求前缀替代完整 U。去掉 Fraction 和专门近端/中点分支；正常浮点舍入允许有细微差异。
+- `WindowMetrics`：固定八项指标，保留脱图标量、字段检查与 FP64 累加。首行初始化 FP64 累加器，之后直接原地 add_（不显式构造第二个 FP64 row）；窗口末一次整体 CPU 转移、host 等权均值及非有限拒绝。指标和梯度均按实际成功样本计数，不按主键去重或按板数加权；不改变 FP32 loss/backward。
+- `StageConfig.micro_batches/draws` 明确 U×A、U×A×B；`TrainingProgress.require_complete_stage` 统一阶段结束预算核对。窗口记录实际 micro-batch 增量，保留交付 draw 和成功 backward 两类计数以解释中断；每批完整性、loader 提前结束、step 成功后推进计数/EMA、不补抽和正式日志频率均不变。取消由完整批次和逐样本循环已保证的重复窗口样本数校验；实际 `metrics.count` 仍用于梯度和指标分母。未提前修改 R30 训练资源生命周期。
+- 普通 LR 曲线、正常预算尾端、重复指标均值和原有真实多阶段用例更新；原只证明 host 次正规/精确位级舍入的专项由正常公式用例替代，旧用例可从 Git 恢复。
+
+**实际验证：** 8 项直接相关 CPU 测试通过（0 失败、0 跳过，15.204 s），覆盖普通余弦曲线、首末步与原生组 LR，不同指标/重复值等权及非有限拒绝，真实多阶段训练（7 次 draw、5 个 micro-batch、4 次 update，含重复索引、继承/reset），FP32/BF16 不同累积划分、样本失败与 native step 异常不推进 update/EMA。真实 CPU smoke `status=completed`，版本 4.1.379；sample_004（64 点/1 板）和 sample_005（3 点/2 板），2 次 draw、2 次 backward、1 次 AdamW/Weight EMA update，base_lr=0.0002，loss=0.4004482925，Plate=0.2877392992，EOS=1.1270900369，grad_norm=0.2804075181，与 EC-378 记录一致。CPU update 区间 1.101 s（2 threads，不作性能比较）。
+
+**边界：** 保留每次实际 step 前的有效组 LR/梯度检查、单次成功边界、EMA 全局 cadence、原日志频率、正式 YAML、网络参数、损失、数据及 checkpoint schema。退役 host 次正规 LR 的 Fraction 位级精确舍入专项，不再承诺极端半 ulp 结果；正常尾端仍使用剩余更新数避免 1+cos 抵消。不声称 CUDA 性能收益：本轮仅消除显式重复转换和设备均值运算，原有必要窗口检查/同步仍保留。Linux/Python 3.13.5/PyTorch 2.10.0+cpu；CUDA 不可用，未执行完整历史套件、真实 TensorBoard event、PLY、自主生成、正式容量和真实工业数据学习；按已有待验事项最终统一联调。诊断环境 Python 启动时有与项目无关的 spreadsheet runtime warmup 警告，测试及诊断均退出 0。
+
+**下一轮：** R30 / EC-380 / v4.1.380，训练循环与资源生命周期。
+
 ## R28 / EC-378 · Weight EMA 原生化
 
 **生产变化：**
@@ -497,4 +512,4 @@ python diagnose.py train --config "configs/smoke.yaml" --device cpu --ema-device
 
 ## 当前施工判断
 
-EC-376 是当前代码基线（R26 代码与 CPU smoke 完成），EC-350 是本计划的历史功能基线。R11 剩余运行事项仍按累计待验处理。项目已有主要网络、训练、评价、生成和部署模块，但真实学习、目标 GPU、正式容量和真实数据训练尚未完成验收。后续按 v4.1 计划推进代码精简与训练实用化，不以继续扩张专项验证作为目标。
+EC-379 是当前代码基线（R29 代码与 CPU smoke 完成），EC-350 是本计划的历史功能基线。R11 剩余运行事项仍按累计待验处理。项目已有主要网络、训练、评价、生成和部署模块，但真实学习、目标 GPU、正式容量和真实数据训练尚未完成验收。后续按 v4.1 计划推进代码精简与训练实用化，不以继续扩张专项验证作为目标。
