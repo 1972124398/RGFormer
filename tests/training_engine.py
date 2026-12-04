@@ -319,100 +319,6 @@ class TestOptimization(unittest.TestCase):
                 torch.testing.assert_close(p, old, rtol=0, atol=0)
                 self.assertTrue(torch.equal(p.grad, torch.full_like(p, maximum)))
 
-    def test_native_adamw_nonfinite_written_state_rejects_update(self):
-        # Keep R27's existing post-step guard covered independently of
-        # R26: ordinary finite gradients/norm, but native weight decay
-        # overflows an actual parameter. The step is not rolled back.
-        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
-            model = SixModules().to(device)
-            train = smoke_config()["train"]
-            optimizer = configure_adamw(model, train)
-            for p in model.parameters():
-                p.grad = torch.full_like(p, .1)
-            adamw_window_step(optimizer, sample_count=1, base_lr=.001, train=train)
-            train["optimizer"]["grad_clip"] = 1.
-            for group in optimizer.param_groups:
-                group["weight_decay"] = 1e19
-            for p in model.parameters():
-                with torch.no_grad():
-                    p.fill_(10.)
-                p.grad = torch.full_like(p, .1)
-            with patch.object(optimizer, "step", wraps=optimizer.step) as step:
-                with self.assertRaisesRegex(FloatingPointError,
-                                            "non-finite AdamW parameter after step"):
-                    adamw_window_step(optimizer, sample_count=1, base_lr=1e19, train=train)
-            step.assert_called_once()
-            self.assertTrue(any(not torch.isfinite(p).all().item()
-                                for p in model.parameters()))
-
-    def test_adamw_finite_result_guard_preserves_range_and_frozen_state(self):
-        from rgformer import optimization
-        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
-            model = SixModules().to(device)
-            train = smoke_config()["train"]
-            optimizer = configure_adamw(model,train)
-            for p in model.parameters():
-                p.grad = torch.ones_like(p)
-            adamw_window_step(optimizer,sample_count=1,base_lr=.001,train=train)
-            params = list(model.parameters())
-            # A finite maximum FP32 value is not an invalid result merely
-            # because a squared-norm implementation would overflow.
-            with torch.no_grad():
-                params[0].fill_(torch.finfo(torch.float32).max)
-                optimizer.state[params[0]]["exp_avg"].fill_(-torch.finfo(torch.float32).max)
-                optimizer.state[params[0]]["exp_avg_sq"].fill_(torch.finfo(torch.float32).max)
-            before = params[0].detach().clone()
-            state = {k:v.clone() for k,v in optimizer.state[params[0]].items()}
-            with patch.object(torch.nn.utils,"get_total_norm",
-                              wraps=torch.nn.utils.get_total_norm) as norm:
-                optimization._require_finite_adamw_update(optimizer,params)
-            # Actual AdamW step counters typically live on CPU, while
-            # parameters and moments may be CUDA tensors.
-            seen = set()
-            for call in norm.call_args_list:
-                tensors = call.args[0]
-                keys = {(v.device,v.dtype) for v in tensors}
-                self.assertEqual(len(keys),1)
-                self.assertTrue(seen.isdisjoint(keys))
-                seen.update(keys)
-                self.assertEqual(call.kwargs["norm_type"],math.inf)
-            self.assertTrue(torch.equal(params[0],before))
-            for k,v in state.items():
-                self.assertTrue(torch.equal(v,optimizer.state[params[0]][k]))
-            # Check native reduction's NaN/Inf handling in every state.
-            for name in ("parameter","exp_avg","exp_avg_sq","step"):
-                p = params[-1]
-                v = p if name=="parameter" else optimizer.state[p][name]
-                saved = v.detach().clone()
-                for invalid in (float("nan"),float("inf"),-float("inf")):
-                    with torch.no_grad():
-                        v.fill_(invalid)
-                    with self.assertRaisesRegex(FloatingPointError,
-                                                f"non-finite AdamW {name}"):
-                        optimization._require_finite_adamw_update(optimizer,params)
-                with torch.no_grad():
-                    v.copy_(saved)
-            # Frozen parameters and their moments are not written by a
-            # successful step. No new state should be created for an
-            # optimizer-owned parameter that has never had a gradient.
-            optimizer.zero_grad(set_to_none=True)
-            apply_stage_freeze(model,MODULE_GROUPS[:-1])
-            p = params[-1]
-            p.grad = torch.full_like(p,.2)
-            # A valid update after the guard leaves earlier moment history
-            # and the exact parameter objects intact.
-            adamw_window_step(optimizer,sample_count=1,base_lr=.001,train=train)
-            self.assertTrue(torch.equal(params[0],before))
-            for k,v in state.items():
-                self.assertTrue(torch.equal(v,optimizer.state[params[0]][k]))
-            self.assertIs(params[0],next(model.parameters()))
-            fresh = SixModules().to(device)
-            opt2 = configure_adamw(fresh,train)
-            first = next(fresh.parameters())
-            first.grad = torch.ones_like(first)
-            adamw_window_step(opt2,sample_count=1,base_lr=.001,train=train)
-            self.assertEqual(set(opt2.state),{first})
-
     def test_nonfinite_gradient_failure_preserves_existing_adamw_state(self):
         model = SixModules()
         train = smoke_config()["train"]
@@ -2855,6 +2761,69 @@ class TestTrainingEngine(unittest.TestCase):
         self.assertEqual(sum(e["event"]=="run_failed" for e in events),1)
         with self.assertRaisesRegex(RuntimeError,"single-use"):
             engine.run(on_evaluation=lambda *a:self.fail("failed run retried"))
+
+    def test_native_step_exception_aborts_without_counting_or_advancing_ema(self):
+        cfg = smoke_config()
+        cfg["train"]["stages"] = [{"name": "one", "updates": 3}]
+        cfg["train"]["eval_every_updates"] = 1
+        engine = TrainingEngine(cfg)
+        events, evaluations, steps = [], [], []
+        before = {}
+        failure = RuntimeError("native step failed after in-place writes")
+        configure = configure_adamw
+
+        def configure_with_failure(*args, **kwargs):
+            optimizer = configure(*args, **kwargs)
+
+            def after_step(opt, args, kwargs):
+                steps.append(opt)
+                if len(steps) == 2:
+                    # Real AdamW already wrote parameters/moments. This
+                    # hook injects an exception from the step call itself,
+                    # not a fabricated post-step finite-state guard.
+                    raise failure
+
+            optimizer.register_step_post_hook(after_step)
+            return optimizer
+
+        def evaluated(e, record):
+            evaluations.append(record.global_update)
+            before["raw"] = {k: v.detach().clone()
+                             for k, v in e.model.state_dict().items()}
+            before["ema"] = e.ema.snapshot()
+            before["moments"] = {p: state["step"].clone()
+                                 for p, state in e.optimizer.state.items()}
+
+        with patch("rgformer.training.configure_adamw",
+                   side_effect=configure_with_failure):
+            with self.assertRaises(RuntimeError) as caught:
+                engine.run(on_evaluation=evaluated, on_event=events.append)
+        self.assertIs(caught.exception, failure)
+        self.assertEqual(len(steps), 2)
+        self.assertIs(steps[0], steps[1])
+        self.assertEqual(engine.status, "failed")
+        self.assertEqual(engine.progress.global_update, 1)
+        self.assertEqual(engine.progress.stage_update, 1)
+        self.assertEqual(engine.progress.global_draws, 2)
+        self.assertEqual(engine.progress.global_backward_samples, 2)
+        self.assertEqual(engine.ema.last_update, 1)
+        self.assertEqual(evaluations, [1])
+        self.assertEqual([e["global_update"] for e in events
+                          if e["event"] == "update"], [1])
+        self.assertEqual(events[-1]["event"], "run_failed")
+        self.assertFalse(any(e["event"] in ("run_complete", "stage_complete")
+                             for e in events))
+        self.assertTrue(all(p.grad is None for p in engine.model.parameters()))
+        # Explicitly not a transaction: the failed step's native writes
+        # remain in the abandoned in-memory model/optimizer, not the EMA.
+        self.assertTrue(any(not torch.equal(v, before["raw"][k])
+                            for k, v in engine.model.state_dict().items()))
+        self.assertTrue(any(engine.optimizer.state[p]["step"].item() >
+                            step.item() for p, step in before["moments"].items()))
+        for k, v in engine.ema.state_dict().items():
+            self.assertTrue(torch.equal(v.cpu(), before["ema"][k]))
+        with self.assertRaisesRegex(RuntimeError, "single-use"):
+            engine.run(on_evaluation=lambda *a: self.fail("failed run retried"))
 
     def test_evaluation_failure_stops_at_completed_update(self):
         cfg=smoke_config()

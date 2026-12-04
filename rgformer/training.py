@@ -270,7 +270,11 @@ class TrainingEngine:
         with phase("train.adamw"):
             norm, rates = adamw_window_step(
                 self.optimizer, sample_count=metrics.count, base_lr=base_lr, train=train)
-        p.update_done()  # Only after AdamW step returns successfully.
+        # A native step exception (even after in-place writes) escapes
+        # before the success boundary. run() aborts and clears gradients;
+        # no EMA, update record or evaluation/publication for that window.
+        # A normal native return is not a full-state finiteness certificate.
+        p.update_done()
         try:
             with phase("train.weight_ema"):
                 updated = self.ema.update(self.model, p.global_update) if self.ema is not None else False

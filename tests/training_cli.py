@@ -107,6 +107,57 @@ class TestTrainingCLI(unittest.TestCase):
             self.assertTrue(all(torch.isfinite(v).all() for v in last[key].values()))
         self.assertTrue(self.writer.closed)
 
+    def test_native_step_exception_preserves_previous_checkpoint_and_log(self):
+        configure = training.configure_adamw
+        calls = 0
+        saved = {}
+        hooked = set()
+        failure = RuntimeError("native AdamW step failed")
+
+        def configure_with_failure(*args, **kwargs):
+            optimizer = configure(*args, **kwargs)
+            if optimizer not in hooked:
+                def after_step(opt, args, kwargs):
+                    nonlocal calls
+                    calls += 1
+                    if calls == 2:
+                        # A valid first update always has last. Best is
+                        # conditional on the formal evaluation's eligibility.
+                        for name in ("last.pt", "best.pt"):
+                            path = self.out / name
+                            saved[name] = path.read_bytes() if path.exists() else None
+                        raise failure
+                optimizer.register_step_post_hook(after_step)
+                hooked.add(optimizer)
+            return optimizer
+
+        with (patch("rgformer.training.configure_adamw",
+                    side_effect=configure_with_failure),
+              patch("rgformer.run_logging._summary_writer", return_value=self.writer)):
+            self.assertEqual(self.cli(), 1)
+        self.assertEqual(calls, 2)
+        events = self.events()
+        self.assertEqual([e["global_update"] for e in events
+                          if e["event"] == "update"], [1])
+        self.assertEqual(events[-1]["event"], "run_failed")
+        self.assertEqual(events[-1]["global_update"], 1)
+        self.assertEqual(events[-1]["stage_update"], 0)
+        self.assertEqual(events[-1]["global_backward_samples"], 2)
+        self.assertIn(str(failure), events[-1]["error"])
+        self.assertFalse(any(e["event"] == "run_complete" for e in events))
+        self.assertEqual(len(self.csv_rows("updates.csv")), 1)
+        self.assertNotIn(("train/grad_norm", 2), self.writer.scalars)
+        self.assertEqual(set(saved), {"last.pt", "best.pt"})
+        self.assertIsNotNone(saved["last.pt"])
+        for name, original in saved.items():
+            path = self.out / name
+            self.assertEqual(path.exists(), original is not None)
+            if original is not None:
+                self.assertEqual(path.read_bytes(), original)
+        last = torch.load(self.out / "last.pt", map_location="cpu", weights_only=True)
+        self.assertEqual(last["global_update"], 1)
+        self.assertTrue(self.writer.closed)
+
     def _write_distance_evaluations(self):
         import numpy as np
         from rgformer.evaluation import reduce_fixed_samples

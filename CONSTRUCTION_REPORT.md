@@ -2,6 +2,23 @@
 
 本文件只保留当前基线及最近有效 EC 的摘要。EC-347 及此前的完整施工报告、历史检查输出和旧版记录均由 Git 历史追溯，不再持续累积到活动文档。
 
+## R27 / EC-377 · 取消每步全状态防御扫描
+
+**生产变化：**
+
+- `rgformer/optimization.py` 完整删除 `_require_finite_adamw_update` 及其对实际更新参数、`exp_avg`、`exp_avg_sq`、`step` 的分组 inf-norm 和异常细节逐项复扫；`adamw_window_step` 仍使用实际样本数平均、固定组 LR、原生 `clip_grad_norm_(..., error_if_nonfinite=True)`，然后仅调用一次原生 `optimizer.step()`。正常返回后直接返回窗口范数与 LR，不读取优化器矩状态，不新增周期扫描、第二套检查后端或自检模块。
+- `TrainingEngine._window` 保留原有真实成功边界：只有 step 调用正常返回才推进全局/阶段 update 与 EMA，随后清梯度、构造成功记录、触发评价及 checkpoint；step 本身抛出异常时直接传播给单次使用的 run，已有梯度清理、失败日志及停止语义不变。即使 step 已部分或全部原地写入，失败窗口也不重试、不伪装成成功、不触发 EMA 或新权重发布；内存中的原地写入没有原子回滚。
+- 普通前向、预测、匹配、损失及梯度/原生裁剪的非有限拒绝均保留。按 R27 明确取舍，native step 正常返回不是全状态有限的证明，罕见静默参数/矩/计数溢出可能不能在该次 step 内被发现，后续必要数值边界仍生效；若真实故障需要检查优化器，另行诊断，而不在默认热路径恢复扫描。没有改变既定评价规则或 checkpoint schema。R28 Weight EMA 算术及 R29 调度器不提前改动。
+- 退役两个仅服务旧 post-step 全状态扫描的极端状态专项，保留普通 native AdamW、冻结、真实累积、裁剪与非有限窗口证据。新增真实模型训练及 CLI 故障用例：原生 AdamW 实际写入后由测试专用 post hook 抛出异常，验证异常不被吞掉、失败窗口不计数/不推进 EMA、不评价或发布、原有 checkpoint 和日志保持；不是在生产路径增加 hook 或状态扫描。
+
+**实际验证：** 7 项直接相关 CPU 功能测试最终全部通过，0 未解决失败、0 跳过（其中 6 项在首轮运行通过，1 项修正测试前提后单独通过）。覆盖普通原生 AdamW 与两矩/计数对照、冻结/无梯度、实际样本平均与原生裁剪、NaN/Inf 与原生范数溢出拒绝、既有状态在梯度异常时保持、真实 FP32/BF16 相同样本序列不同 micro-batch 划分，以及实际第二次 step 抛出异常后内存权重/矩的原地写入仍存在但计数、EMA、评价、成功事件均停留在上次成功 update；CLI 实际前一窗口成功、后一窗口原生 step 异常，last 原字节保持、best 若存在则保持否则不新建、CSV/标量记录不新增。CLI 继续使用已有 SummaryWriter 测试替身。首次测试启动发现新增测试的续行拼写错误，已修复；实际 7 项运行中新增 CLI 用例起初错误假定首次评价必然产生 best.pt，人工配置的首轮空 EOS 评价不满足 best 条件，改为按正式规则核对 last 与条件 best，复测通过。均为测试代码修正，不改变正式评价/保存规则。未运行完整历史套件。
+
+Linux / Python 3.13.5 / PyTorch 2.10.0+cpu / NumPy 2.3.5 / SciPy 1.17.0。既有 `python diagnose.py train --config configs/smoke.yaml --device cpu --ema-device cpu --updates 1 --skip-generation --output runs/diag_r27` 的等价命令（独立临时输出目录）实际完成 EC-377 smoke：`status=completed`，版本 4.1.377，995171 参数，h0=0.02；sample_004（64 有效点、1 板）、sample_005（3 有效点、2 板）。2 次 encode、5 次 decode step、2 次 Hungarian/live 重算、2 次 backward、1 次 AdamW 与 Weight EMA update。总 loss `0.4004482925`，Plate `0.2877392992`，EOS `1.1270900369`，grad_norm `0.2804075181`，corner `0.2841401994`，加权厚度 `0.0035990886`，归一化厚度 MAE `0.0037496442`，与 EC-376 记录一致；update interval `1.304 s`（2 CPU threads，不据此宣称优化收益）。解释器外部 spreadsheet warmup 有无关警告，诊断及最终相关用例退出 0；临时输出不打包。
+
+**边界：** 无已知本轮普通训练核心阻塞。目标 Windows/CUDA BF16、正式容量与真实训练中合并确认原生 AdamW 正常更新、必要非有限拒绝和实际异常停止/发布边界；不恢复已退役的当步全状态检查，也不要求用户复验极端状态溢出必被当步捕获。CUDA 不可用，`plyfile` / `tensorboard` 缺失，smoke 生成按命令跳过，真实 event/PLY、真实学习、自主 EOS、正式资源、部署及 R11 既有待验保持开放。当前未实测正式容量提速。
+
+**下一轮：** R28 / EC-378 / v4.1.378，Weight EMA 原生化。按计划使用 no_grad 下常规 FP32 lerp_ 或 mul_+add_ 更新浮点状态，删除精确字/lattice 与补偿，保留 warmup、update_every、独立设备、整数 buffer 复制及快照语义。
+
 ## R26 / EC-376 · 梯度累积与原生裁剪
 
 **生产变化：**

@@ -2,15 +2,15 @@
 
 ## 当前基线
 
-- 工程版本：`4.1.376`
-- 当前生产基线：`EC-376`（历史功能基线 EC-350）
+- 工程版本：`4.1.377`
+- 当前生产基线：`EC-377`（历史功能基线 EC-350）
 - 历史功能基线 Git commit：`05d1fa1b726ef958742b2fe87722c4c689797bdc`
-- 本轮输入包 Git HEAD：`8ce1f159639852f7a74dbe8a6865ff8f206a1313` (EC-375).
-- 最近完成：`R26 / EC-376 / v4.1.376`
-- 下一轮：`R27 / EC-377 / v4.1.377`
+- 本轮输入包 Git HEAD：`390936bb8fb5c105b5221ed4a723f0755b523268` (EC-376).
+- 最近完成：`R27 / EC-377 / v4.1.377`
+- 下一轮：`R28 / EC-378 / v4.1.378`
 - 唯一执行计划：`RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md`
 
-R01–R26 / EC-351–376 are complete at the planned code/task scope. R24 closed native FP32 N+1 supervision; R25 preserved fixed native AdamW groups and stage inheritance/reset. R26 keeps actual sample averaging, uses native global L2 `clip_grad_norm_(..., error_if_nonfinite=True)` once and rejects a nonfinite norm before step, with no FP64 or tiny-coefficient recovery. Ordinary real FP32/BF16 accumulation with different micro-batch partitions, failed-window semantics, and one EC-376 CPU smoke AdamW/Weight EMA update completed. Fourteen focused tests passed; actual TensorBoard readback skipped because the dependency is absent. Next is R27 / EC-377 (remove per-step full AdamW state scans; retain known failure/abort semantics). See PROJECT_STATUS.md, CONSTRUCTION_REPORT.md and DEFERRED_VALIDATION.md.
+R01–R27 / EC-351–377 are complete at the planned code/task scope. R24 closed native FP32 N+1 supervision; R25 preserved fixed native AdamW groups and stage inheritance/reset; R26 uses actual sample averaging and native global L2 clipping. R27 removes the post-step parameter/moment/counter scan and its failure rescan. Native step exceptions propagate before counters/EMA/evaluation/publication; in-place writes are not rolled back, and a normal return is not a full-state finiteness certificate. The EC-377 CPU smoke update completed with EC-376-matching loss and grad_norm. Next is R28 / EC-378 (native FP32 Weight EMA, retaining warmup, cadence and device semantics). See PROJECT_STATUS.md, CONSTRUCTION_REPORT.md and DEFERRED_VALIDATION.md.
 
 ## 必读顺序
 
@@ -73,7 +73,7 @@ R01 / EC-351 is the planned baseline task and is now complete; the command below
 python diagnose.py train --config "configs/smoke.yaml" --device cpu --ema-device cpu --updates 1 --skip-generation --output "runs/diag_r01"
 ```
 
-The actual sample identities, configuration, update, loss, grad_norm and environment are recorded below. Generation was intentionally skipped; proceed with R27–R80 according to the plan.
+The actual sample identities, configuration, update, loss, grad_norm and environment are recorded below. Generation was intentionally skipped; proceed with R28–R80 according to the plan.
 
 ### Actual R01 result
 
