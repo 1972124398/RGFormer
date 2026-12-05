@@ -9,10 +9,14 @@ from rgformer.cli import (OUTPUT_HELP, PATH_HELP, add_deployment_device,
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = make_parser("Generate thin plates from normalized TXT XYZ (CUDA:0 by default).",
+    parser = make_parser("Generate thin plates from one TXT scan or a directory (CUDA:0 by default).",
                          epilog=PATH_HELP + " No database, reference or automatic CPU fallback.")
     add_path(parser, "--checkpoint", required=True, help="Saved last/best checkpoint.")
-    add_path(parser, "--input", required=True, help="Normalized three-column XYZ text file.")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    add_path(mode, "--input", help="One normalized three-column XYZ text file.")
+    add_path(mode, "--input-dir",
+             help="Direct TXT scan files (nonrecursive); load the checkpoint once. "
+                  "Requires a new or empty output directory.")
     add_path(parser, "--output", required=True, help=OUTPUT_HELP)
     add_generation_options(parser, timeout=True)
     add_deployment_device(parser, default="cuda:0")
@@ -23,6 +27,28 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     started = perf_counter()
     try:
+        if args.input_dir is not None:
+            from rgformer.inference import run_batch_inference
+
+            print_result(f"RGFormer: batch inference on {args.device}; "
+                         f"checkpoint={args.checkpoint}; input_dir={args.input_dir}", flush=True)
+            report = run_batch_inference(
+                checkpoint=args.checkpoint, input_dir=args.input_dir, output=args.output,
+                weights=args.weights, eos_threshold=args.eos_threshold,
+                timeout_seconds=args.timeout_seconds, device=args.device,
+            )
+            success = report["status"] == "completed" and report["failed_count"] == 0
+            failure = report["failure"]
+            detail = f"; {failure['error_message']}" if failure is not None else ""
+            print_result(
+                f"RGFormer: batch {report['status']}; "
+                f"EOS={report['eos_count']}/{report['sample_count']}; "
+                f"nonempty_EOS={report['nonempty_eos_count']}; "
+                f"failed={report['failed_count']}; not_attempted={report['not_attempted_count']}; "
+                f"wall_seconds={perf_counter() - started:.3f}{detail}; "
+                f"see {args.output / 'batch.json'}", error=not success)
+            return 130 if report["status"] == "cancelled" else (0 if success else 1)
+
         from rgformer.model import run_inference
         print_result(f"RGFormer: inference on {args.device}; checkpoint={args.checkpoint}; "
                      f"input={args.input}", flush=True)

@@ -1,6 +1,6 @@
 # RGFormer · 薄板几何自回归重建
 
-**当前版本：** `v4.1.431 / EC-431`　 **原施工计划：** R01–R80（至 EC-430）已结束；EC-431 为计划外部署功能续作。
+**当前版本：** `v4.1.432 / EC-432`　 **原施工计划：** R01–R80（至 EC-430）已结束；EC-431–432 为单项部署功能续作。
 
 **软件就绪状态：** 见 `PROJECT_STATUS.md`。本包为完整源码交付，不是已训练权重，也不代表目标 GPU、工业学习或最终几何质量已经验收。
 
@@ -255,6 +255,21 @@ CPU 可能明显慢于 GPU，运行保护仅记录超时失败，并保留已接
 
 **结果解释：** 正式推理的 `run.json` 记录实际终止、步数、板数和权重来源；`patches.json`、`model.ply` 是板件几何及实体网格，可选输入/中面 PLY。EOS（包括空 EOS）是正常结束，timeout、取消、数值或资源失败不是 EOS；保留失败已接受 ADD 前缀只供诊断。固定/JSON 评价输出 `metrics.json`，评价失败或无定义距离不能解释为真实零误差。CLI 参数错误退出码 2，运行失败 1，取消 130，正常完成 0；评价报告完成也不代表所有样本达到非空 EOS。
 
+### 4.4 单 checkpoint 批量独立推理（EC-432）
+
+当同一部署权重需要处理多个归一化 XYZ 扫描时，把待推理的 TXT 文件放在一个目录，使用 `--input-dir`（与 `--input` 互斥）。不需要数据库、参考 JSON 或训练 YAML；默认 CUDA:0，也可显式指定 `--device cpu` 或 `--device cuda:N`。
+
+```powershell
+& $py infer.py --checkpoint "runs/production_001/last.pt" --input-dir "data/normalized_scans" --output "runs/batch_inference_001" --device cuda:0 --timeout-seconds 120
+```
+
+- 一次加载同一 checkpoint、选择同一 raw/EMA 或 best 权重，按文件名稳定排序依次处理直接子文件（`.txt` 后缀不区分大小写，不递归）；每个对象仍独立采样、编码、初始化增量状态、执行原自主 ADD/EOS，且各自使用完整的运行时间保护。不是并行 batch tensor，也不是一次编码多个对象；不改变模型数学、生成终止或采样规则。
+- 批量输出根必须不存在或真正为空。每个尝试的对象使用固定编号目录 `000001/`、`000002/` 等，避免不同名称、大小写或 Windows 路径产生的命名冲突；完成的对象保留原 `run.json`、`patches.json`、`model.ply` 和配置启用的 `midplanes.ply`、`input_xyz.ply`。编号与源文件的映射见根目录 `batch.json`，不会覆盖已有批次或单对象结果。读取坏文件时不伪造几何结果。
+- `batch.json` 是批次完成或可记录中止后的清单，记录 checkpoint/权重/设备/阈值、每个源文件的状态、相对输出路径、实际生成终止、板数、耗时和错误。`eos_count` 包括空 EOS，`nonempty_eos_count` 另行记录非空正常 EOS；两者均不表示几何已学会。`input_error` 和可恢复的生成失败后继续下一对象，不安全执行错误、导出失败或取消停止批次；未尝试对象明列为 `not_attempted`，其目录不创建。已成功发布的单对象结果不回滚。
+- 正常处理全部扫描且每个对象正常 EOS 时退出 0；存在任一输入/生成失败或中止退出 1；取消退出 130；参数错误退出 2。`status=completed` 只表示走完清单，不能单独作为全批成功依据。加载/目录等前置失败或无法写出最终清单时命令明确失败；进程被强制终止不保证存在 `batch.json`，已提交的单对象 `run.json` 仍是其完成边界。
+
+`--weights`、`--eos-threshold`、`--timeout-seconds` 继承单对象含义。逐对象执行意味着只保留一个已加载模型和当前扫描/当前生成状态；不是同时持有所有扫描和几何。吞吐和目标 GPU 的实际显存改善幅度需实测，不在本轮宣称固定加速比例。
+
 ## 5. 核心功能回归与最终训练就绪
 
 安装依赖后，从工程根目录执行唯一默认核心测试入口：
@@ -276,4 +291,4 @@ CPU 可能明显慢于 GPU，运行保护仅记录超时失败，并保留已接
 
 各入口参数：`train.py --help`、`evaluate.py --help`、`infer.py --help`、`diagnose.py --help`（以及 `diagnose.py train/learn/infer --help`）、`prepare_small_database.py --help`。
 
-正式规范：`RGFormer_DESIGN_v4.1.1.md`、`RGFormer_DATA_SPEC_v1.1.1.md`。原 80 轮计划已于 EC-430 结束，`AGENTS.md` 与 `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md` 保留为完成的施工记录与技术边界。EC-431 是用户要求续作后单独确定的显式部署设备功能，不另立开放式验证计划；后续仍以具体实际问题或明确功能需求为范围。当前状态及近期实际证据见 `PROJECT_STATUS.md`、`CONSTRUCTION_REPORT.md`；唯一活动训练就绪清单见 `DEFERRED_VALIDATION.md`，逐轮旧记录由 Git 追溯。本包保留完整 Git 历史、测试与人工联调材料；目标 Windows/CUDA BF16 正式容量资源、工业训练与部署、实际 TensorBoard/第三方 PLY 仍需最终统一验收。
+正式规范：`RGFormer_DESIGN_v4.1.1.md`、`RGFormer_DATA_SPEC_v1.1.1.md`。原 80 轮计划已于 EC-430 结束，`AGENTS.md` 与 `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md` 保留为完成的施工记录与技术边界。EC-431 的显式部署设备选择与 EC-432 的单 checkpoint 批量独立推理是用户要求续作后分别确定的功能，不另立开放式验证计划；后续仍以具体实际问题或明确功能需求为范围。当前状态及近期实际证据见 `PROJECT_STATUS.md`、`CONSTRUCTION_REPORT.md`；唯一活动训练就绪清单见 `DEFERRED_VALIDATION.md`，逐轮旧记录由 Git 追溯。本包保留完整 Git 历史、测试与人工联调材料；目标 Windows/CUDA BF16 正式容量资源、工业训练与部署、实际 TensorBoard/第三方 PLY 仍需最终统一验收。

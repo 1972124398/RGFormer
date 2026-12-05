@@ -123,8 +123,18 @@ def reserve_evaluation_directory(output: str | Path):
 
 def reserve_inference_directory(output: str | Path):
     """Reserve every inference filename before loading weights or input."""
-    return _reserve_result_directory(output, INFERENCE_FILENAMES,
+    return _reserve_result_directory(output, INFERENCE_FILENAMES + ("batch.json",),
                                      _INFERENCE_RESERVATION, "inference")
+
+
+@contextmanager
+def reserve_batch_inference_directory(output: str | Path):
+    """Own a new/empty batch root using the same inference namespace lock."""
+    with directory_claim(output, _INFERENCE_RESERVATION, operation="batch inference",
+                         logger=_LOGGER) as output:
+        if any(entry.name != _INFERENCE_RESERVATION for entry in output.iterdir()):
+            raise FileExistsError(f"batch inference output directory is not empty: {output}")
+        yield output
 
 
 _TERMINATIONS = frozenset(("eos", "timeout", "cancelled", "numerical_error",

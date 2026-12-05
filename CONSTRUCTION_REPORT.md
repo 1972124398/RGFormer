@@ -1,34 +1,34 @@
-# RGFormer 施工记录 · EC-431
+# RGFormer 施工记录 · EC-432
 
-## EC-431 · 独立部署显式设备选择（原计划结束后的单项续作）
+## EC-432 · 单 checkpoint 多扫描独立部署
 
-- 输入：`v4.1.430 / EC-430`，Git `22f49f61c4766b2a10baf28b55fe61f4375d3976`。
-- 输出：`v4.1.431 / EC-431`。原 R01–R80 / EC-351–430 计划已于 EC-430 结束；根据用户要求继续单 EC 施工，本轮选取上一轮真实 CPU 部署入口受限这一具体功能范围。
-- 状态：A · 代码就绪，目标实机待验证；不以 CPU 诊断代替目标 CUDA、工业学习或正式容量验收。
+- 输入：`v4.1.431 / EC-431`，Git `158f3afcd3efd50ee262c889c67f116346090bdd`。
+- 输出：`v4.1.432 / EC-432`。原 R01–R80 / EC-351–430 计划已结束，按用户要求再完成一个独立功能 EC；本轮自主选定同一部署权重的多扫描重复加载问题，不建立新的长期施工计划。
+- 状态：A · 代码就绪，目标实机待验证。
 
 ### 实际代码施工
 
-1. `infer.py` 与 `evaluate.py` 的 checkpoint 模式支持显式 `--device cpu` / `--device cuda:N`，`cuda` 为 `cuda:0` 的别名；省略时始终保持 `cuda:0`。终端显示实际选择，设备传入原 `run_inference` / `run_checkpoint_evaluation`，仍使用同一 `load_checkpoint_model` 和生成、评价、导出后端。JSON 对 JSON 评价仍固定 CPU float64，不接受 `--device`。命令参数解析与 help/version 不依赖数值库。
-2. 当前 PyTorch 2.10.0 实际复现 `torch.device("cuda:128")` 得到索引 -128、`cuda:255` 得到无索引的 cuda、`cuda:256` 得到 cuda:0、`cuda:257` 得到 cuda:1。共享 `execution_device` 在查询 CUDA 可用性前拒绝已被转换成不同索引的显式字符串和负索引，避免实际训练、EMA 和独立部署误选 GPU。有效 CUDA 索引仍由现有设备数与原生 BF16 检查决定。
-3. 维持原模型容量、完整 N+1 自预测及历史梯度、D4/Hungarian、原生 AdamW/Weight EMA、保存的 AMP、EOS、失败固定分母、best 排序、checkpoint schema、严格加载、原子发布及默认配置。不增加新后端、自动 CPU 回退、训练恢复、阈值或板数限制。CPU 为明确主动选择的诊断设备，不代表正式 GPU 性能。
-4. 更新既有 CLI 接缝及小容量真实闭环：直接调用正式 `evaluate.main` / `infer.main` 的 CPU 参数进行生产流程和结果读回，检查实际设备、退出语义和 JSON/PLY 一致性。没有另建回归框架，也未重新执行完整历史测试。
+1. `infer.py` 增加互斥 `--input-dir` 模式，保留原 `--input` 与全部部署参数。批量从输入目录枚举直接 TXT 文件，按稳定文件名顺序一次加载模型、串行处理。使用编号输出目录，避免文件名冲突，不覆盖任何既有批次。
+2. `rgformer/inference.py` 提取共享的单对象准备/生成及结果发布函数。原单文件路径与批量复用相同严格读入、采样、generation_session、原增量生成器、ADD CPU 快照、输出字段及原 JSON/PLY writer。每次重新初始化样本状态，不共享自回归历史；完整扫描在生成前释放，前一对象的结果/输入状态不进入下一对象。单文件仍在发布几何前释放已加载模型；批量仅在当前批次中保留模型。
+3. 批量根目录 `batch.json` 记录实际权重、设备、阈值、运行保护、文件映射、每个对象的真实状态、正常及非空 EOS、失败和未尝试数。坏输入与可恢复生成失败继续，不安全执行、发布失败及取消停止后续对象。按原 run.json 完成边界保护各对象结果，不把失败前缀当成正常 EOS。CLI 只有所有对象正常 EOS 才退出 0（空 EOS 沿用原单对象含义），部分失败/中止退出 1，取消退出 130。前置失败或最终清单无法写出时明确报错，不伪造报告。
+4. `rgformer/export.py` 批量根使用原 inference 命名空间预留，根必须为空；单对象目录继续使用原预留和原文件名。只新增批量入口与清单，不改变原几何文件格式、模型数学/容量、完整 N+1 历史监督、D4/Hungarian、AdamW/EMA、正式评价规则、默认配置、数据规范及 checkpoint schema。
+5. 更新既有推理测试（真实 CPU CLI、批量/单对象几何一致性与失败边界）、CLI 互斥解析和 README。未增加工程验证框架。
 
 ### 本轮实际验证
 
-环境：Linux / Python 3.13.5 / Torch 2.10.0+cpu；无 CUDA、真实 TensorBoard、第三方 plyfile 或工业配对。宿主 Python 的 spreadsheet runtime warmup 警告不是 RGFormer 异常。运行：
+命令（CPU，OMP/MKL/OpenBLAS 单线程）：
 
 ```text
-python -m unittest -q test_core.TestCLIContracts test_core.TestCLIUsage tests.full_workflow.TestFullWorkflow
+python -m unittest -q tests.inference_exports.TestRealInference test_core.TestCLIContracts
 ```
 
-实际退出 0，14 项通过，22.768 秒（OMP/MKL/OpenBLAS 单线程）。CLI 接缝包含默认 CUDA:0、显式 CPU、cuda:N 转发、非法设备、JSON 模式拒绝设备参数及大索引误选防护；GPU 拓扑检查使用两卡的测试替身，仅证实解析/拒绝语义，不是实机 GPU 执行。
+首次运行实际 25 项：23 通过、1 失败、1 错误（两个 EC-431 前遗留的测试 CPU 替身把 `device` 传了两次）；两项直接改为正式 CLI `--device cpu`，没有绕过实际生产入口。修正后同一命令重新执行，25 项全部通过，12.173 秒，退出 0。Python 启动过程中的宿主 spreadsheet runtime warmup 警告不是 RGFormer 失败。
 
-既有完整小容量工作流真实执行 2 次 CPU FP32 AdamW/EMA 更新、4 draw，loss=0.400448/0.469416，grad_norm=0.280408/0.505399，固定 K=5 EMA 正式评价 5 timeout、无 best，真实 last@2 发布并移名。因缺 TensorBoard，仅原有测试日志记录器替代 event writer，不能据此认定真实 TensorBoard 通过。CPU checkpoint `evaluate.main` 对实际移名权重独立评价，固定五个槽位全部 timeout，`metrics.json` 写入 device=cpu，完整报告正常返回 0（5.372 秒）。删除原训练与外部评价 YAML 后，CPU `infer.main` 实际生成超时，保留 170 个接受 ADD 板件，生成时间 1.002 秒，完整导出实际 JSON/PLY 并按失败返回 1；既有独立二进制 reader 确认实体、中面和全量输入点。后续真实 JSON 评价返回 0，F=0、失败距离为 null，未将失败前缀评分。此为新 CLI 入口的实际失败边界/导出功能证据，不是学会、正常自主 EOS 或真实工业精度证据。
+- 真实模型 fixture checkpoint 读取并严格重建，一次加载处理三个直接 TXT，两个有效对象实际前向和完整 ADD/EOS，坏输入真实 DataError；混合目录含大写 TXT、中文/空格路径及应忽略的嵌套/非 TXT 条目。两份有效对象各 1 板、2 decode step、正常 EOS，完整 batch 清单实际为 3 尝试、2 正常/非空 EOS、1 失败、0 未尝试，实际 CLI 退出 1。独立单对象同输入的 patches.json、model.ply、midplanes.ply、input_xyz.ply 四文件与对应批量输出逐字节相同。
+- 为确定性覆盖非空导出，上述测试只对 EOS logit 注入先 ADD 后 EOS，模型几何、前向、采样、真实文件发布与读回均为生产实现；不能据此宣称真实训练自主 EOS 或工业学习成功。
+- 使用已有 GenerationResult 测试注入验证可恢复 timeout 前缀的真实导出、后续不安全 runtime_error 停止、剩余对象不尝试，以及首对象前取消；没有模拟结果冒充实际 CUDA 故障。既有单文件真实 CPU CLI 超时及正常空 EOS、独占输出、资源/恢复边界均在定向回归中执行。
+- 未执行整套 test_core、历史训练或目标设备基准。没有目标工业多扫描的性能/资源实测；仍需 Windows/CUDA BF16、真实数据及实际第三方 PLY/日志依赖的统一验证。
 
-### 留待统一实机验证
+### 交付与后续
 
-本轮未重复完整 `test_core`、R76/R77/R78/R79 历史实际学习和默认容量运行。目标 Windows/CUDA BF16（含实际设备索引与有多卡时显式选择非零 GPU）、真实 TensorBoard、第三方 PLY 读回、工业小库学习、正式容量资源与真实短训及独立部署仍沿用 `DEFERRED_VALIDATION.md`；新增 CLI 已在 CPU 验证失败导出边界，正常 EOS 的新 CLI 实机确认并入原独立部署项，不新增独立验收轮。R80 的完整原始记录见 Git `22f49f6`。两份原正式规范及 `config.yaml` 未更改，CLI 的向后兼容扩展在 README §4.3 记录。
-
-### 交付
-
-完整 Git 历史、全部跟踪源码/测试/规范/配置及人工联调样例；不打包本地缓存、临时日志、训练权重或真实工业数据。原计划仍已结束，后续若继续，限定具体功能或实测缺陷，不自动创建 EC-432 或开放式新计划。
+原正式设计/数据规范和 config.yaml 保持，EC-431 历史报告保存在输入提交 `158f3af`。将 EC-432 目标 GPU/工业多对象部署的待验内容并入 `DEFERRED_VALIDATION.md` 的原实机部署项，不另建工程验收序列。完整交付包括 Git 历史、全部跟踪源码/测试/规范/配置和既有人工样例，不携带本地缓存、生成权重或临时输出。

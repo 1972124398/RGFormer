@@ -1,9 +1,9 @@
-# RGFormer 当前工程状态 · v4.1.431 / EC-431
+# RGFormer 当前工程状态 · v4.1.432 / EC-432
 
-- 原计划 R01–R80 / EC-351–430 已结束；本次按用户要求续作单项部署功能，输入 EC-430 Git `22f49f61c4766b2a10baf28b55fe61f4375d3976`。
+- 原计划 R01–R80 / EC-351–430 已结束；本次按用户要求续作单项部署功能，输入 EC-431 Git `158f3afcd3efd50ee262c889c67f116346090bdd`。
 - 正式规范：`RGFormer_DESIGN_v4.1.1.md`、`RGFormer_DATA_SPEC_v1.1.1.md`；默认生产 `config.yaml` 原样保留。
 - **软件状态：A · 代码就绪，目标实机待验证**
-- 下一步：按 README 和唯一活动 `DEFERRED_VALIDATION.md` 进行目标实机统一联调；不自动开启 EC-432。
+- 下一步：按 README 和唯一活动 `DEFERRED_VALIDATION.md` 进行目标实机统一联调；不自动开启 EC-433。
 
 ## 可用功能与实际证据
 
@@ -21,10 +21,16 @@ R80 不改变模型数学、训练/生成/评价规则、checkpoint schema、默
 
 当前 Linux/Python 3.13.5/Torch 2.10.0+cpu，缺目标 Windows/CUDA、真实 TensorBoard、第三方 plyfile 和工业数据库。真实 CUDA BF16 运行、Windows 供数、真实少量对象学习、原默认容量显存和长 N、完整正式日志/第三方 PLY、真实短训与部署集中待验。软件安装并能训练不等于已经学会，最终工业质量必须来自实训。若实机发现具体核心功能/资源阻塞，按实测问题修复，不把代码缺陷交由用户自行补写。
 
-历次真实证据见 Git：R75 `5dab98a`、R76 `6324376`、R77 `937f564`、R78 `38a4874`、R79 `bfa83cb` 的 `CONSTRUCTION_REPORT.md`。R80 实际结果见 Git `22f49f6` 下的 `CONSTRUCTION_REPORT.md`。EC-431 的本轮实际结果见当前 `CONSTRUCTION_REPORT.md`。
+历次真实证据见 Git：R75 `5dab98a`、R76 `6324376`、R77 `937f564`、R78 `38a4874`、R79 `bfa83cb` 的 `CONSTRUCTION_REPORT.md`。R80 实际结果见 Git `22f49f6` 下的 `CONSTRUCTION_REPORT.md`。EC-431 的实际结果见 Git `158f3af` 下的 `CONSTRUCTION_REPORT.md`；EC-432 见当前报告。
 
-## EC-431 本轮新增功能与证据
+## EC-431 历史新增功能与证据
 
 - 独立 checkpoint 评价、完整推理 CLI 增加显式 `--device cpu` / `--device cuda:N`；默认 CUDA:0 不变，设备不存在或不支持时不回退。共享设备解析拒绝 PyTorch 实测索引回绕。JSON 几何评价仍固定 CPU float64。
 - 本轮针对既有 CLI 与真实小容量闭环运行 14 项，实际全部通过（22.768 秒）。真实 2-update/4-draw CPU 训练后移名 last，新的 CPU checkpoint 评价完整 K=5 全 timeout；新的 CPU 推理写出 170 个超时接受板件、JSON/PLY 并返回 1；JSON 评价 F=0。未实测本轮正常 EOS 新 CLI 或真实 GPU，缺 TensorBoard 的既有测试 event writer 替身不是实际 event。没有再次运行整套核心回归。
 - 原计划结束状态与统一目标实机待验事项不变；本轮不以额外工程验证替代真实训练、资源或工业学习。
+
+## EC-432 本轮新增功能与证据
+
+- `infer.py --input-dir` 增加同一 checkpoint 的串行多扫描独立推理，只加载一次模型；复用原采样、生成会话、逐对象增量状态与原有几何导出。原 `--input`、默认设备/权重及单对象输出契约保持。新根目录批次清单记录全部输入、尝试、正常/非空 EOS、失败、未尝试及独立输出。输入坏文件和可恢复生成失败可继续；取消、不安全执行和发布失败中止。
+- 现有实际推理与 CLI 接缝定向 25 项通过（12.173 秒）。本轮真实小容量模型前向、一次加载及两个扫描的 ADD/EOS 路径和 JSON/PLY 写出已联调；为了确定性检查非空导出，只在测试中注入 ADD 后 EOS 的 logit，几何由原模型真实计算，逐对象与原单文件推理的四种几何文件字节一致。坏输入实际触发 DataError，整个批次退出 1；超时/不安全错误和取消停止语义的批量定向检查包含测试注入，未在 GPU 上制造真实设备错误。原单对象真实超时/空 EOS CLI 通过。
+- 原正式规范、模型容量、训练/损失、生成规则、配置、评价规则及 checkpoint schema 未改动。未重新执行全部核心回归或历史训练；目标 CUDA、工业多对象实际吞吐/显存、真实数据学习与日志/PLY 依赖验证并入唯一待验清单。

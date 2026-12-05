@@ -106,6 +106,11 @@ class TestCLIContracts(unittest.TestCase):
             with self.subTest(flag=flag, value=value):
                 self.assert_invalid(infer.main, base + [flag, value])
 
+    def test_inference_input_modes_are_exclusive(self):
+        base = ["--checkpoint", "model.pt", "--output", "out"]
+        self.assert_invalid(infer.main, base)
+        self.assert_invalid(infer.main, base + ["--input", "scan.txt", "--input-dir", "scans"])
+
     def test_checkpoint_evaluation_dispatch(self):
         with patch("rgformer.training.run_checkpoint_evaluation") as run:
             self.assertEqual(evaluate.main([

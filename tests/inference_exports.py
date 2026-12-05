@@ -702,6 +702,111 @@ class TestRealInference(unittest.TestCase):
             return run_inference(checkpoint=self.model, input_path=self.scan,
                                  output=out, device="cpu", **overrides)
 
+    def test_batch_cli_reuses_checkpoint_and_preserves_per_scan_geometry(self):
+        atomic_save_checkpoint(self.model, self.payload)
+        scans = self.root / "批量 scans"
+        scans.mkdir()
+        (scans / "A.txt").write_bytes(self.scan.read_bytes())
+        (scans / "b malformed.txt").write_text("invalid scan\n", encoding="utf-8")
+        (scans / "C.TXT").write_text("0 0 0\n0.1 0.2 0.3\n", encoding="utf-8")
+        (scans / "ignored.json").write_text("{}", encoding="utf-8")
+        (scans / "nested").mkdir()
+        (scans / "nested" / "ignored.txt").write_text("0 0 0\n", encoding="utf-8")
+        output = self.root / "batch results"
+        original_decode = RGFormer.decode_step
+
+        def decode(model, memory, state, prev_plate=None):
+            prediction, next_state = original_decode(model, memory, state, prev_plate=prev_plate)
+            # Real geometry and incremental state; force one ADD then EOS
+            # solely to exercise the nonempty export path for both objects.
+            logits = torch.full_like(prediction.eos_logits, -5. if prev_plate is None else 5.)
+            return prediction._replace(eos_logits=logits), next_state
+
+        with patch.object(RGFormer, "decode_step", new=decode), \
+             patch.object(inference_impl, "load_checkpoint_model",
+                          wraps=inference_impl.load_checkpoint_model) as load:
+            code = infer.main([
+                "--checkpoint", str(self.model), "--input-dir", str(scans),
+                "--output", str(output), "--device", "cpu", "--timeout-seconds", "10",
+            ])
+            self.assertEqual(code, 1)  # malformed object is never a successful batch
+            self.assertEqual(load.call_count, 1)
+        report = json.loads((output / "batch.json").read_text(encoding="utf-8"))
+        self.assertEqual(report["status"], "completed")
+        self.assertEqual([report[key] for key in ("sample_count", "attempted_count",
+                         "eos_count", "nonempty_eos_count", "failed_count",
+                         "not_attempted_count")], [3, 3, 2, 2, 1, 0])
+        rows = report["samples"]
+        self.assertEqual([Path(row["input"]).name for row in rows],
+                         ["A.txt", "b malformed.txt", "C.TXT"])
+        self.assertEqual([row["status"] for row in rows], ["eos", "input_error", "eos"])
+        self.assertEqual(rows[1]["error_type"], "DataError")
+        self.assertIsNone(rows[1]["run_json"])
+        self.assertFalse((output / rows[1]["output"] / "run.json").exists())
+        for row in (rows[0], rows[2]):
+            item = output / row["output"]
+            self.assertEqual(row["plate_count"], 1)
+            record = json.loads((output / row["run_json"]).read_text(encoding="utf-8"))
+            self.assertEqual(record["input"], str(Path(row["input"]).resolve()))
+            self.assertEqual(record["device"], "cpu")
+            self.assertEqual(record["termination"], "eos")
+            self.assertEqual(record["decode_steps"], 2)
+            np.testing.assert_array_equal(read_ply(item / "input_xyz.ply")[0],
+                                          read_xyz(row["input"]).numpy())
+            single = self.root / ("single-" + row["output"])
+            with patch.object(RGFormer, "decode_step", new=decode):
+                result = run_inference(checkpoint=self.model, input_path=Path(row["input"]),
+                                       output=single, device="cpu", timeout_seconds=10.)
+            self.assertEqual((result.termination, result.plate_count), ("eos", 1))
+            for name in ("patches.json", "model.ply", "midplanes.ply", "input_xyz.ply"):
+                self.assertEqual((item / name).read_bytes(), (single / name).read_bytes())
+        old = (output / "batch.json").read_bytes()
+        with patch.object(inference_impl, "load_checkpoint_model",
+                          side_effect=AssertionError("must reject output before loading")):
+            with self.assertRaises(FileExistsError):
+                inference_impl.run_batch_inference(
+                    checkpoint=self.model, input_dir=scans, output=output, device="cpu")
+            with self.assertRaises(FileExistsError):
+                self.deploy(output)
+        self.assertEqual((output / "batch.json").read_bytes(), old)
+
+    def test_batch_failure_boundaries(self):
+        atomic_save_checkpoint(self.model, self.payload)
+        scans = self.root / "scans"
+        scans.mkdir()
+        for name in ("a.txt", "b.txt", "c.txt"):
+            (scans / name).write_bytes(self.scan.read_bytes())
+        snapshot = plate_snapshots(geometry())[0]
+        timeout = GenerationResult((snapshot,), "timeout", .1, 1,
+                                   None, "generation time guard expired", True)
+        unsafe = GenerationResult((), "runtime_error", .1, 1,
+                                  "RuntimeError", "unsafe device context", False)
+        with patch.object(inference_impl, "generate", side_effect=[timeout, unsafe]) as generate:
+            out = self.root / "aborted batch"
+            report = inference_impl.run_batch_inference(
+                checkpoint=self.model, input_dir=scans, output=out, device="cpu")
+        self.assertEqual(generate.call_count, 2)
+        self.assertEqual(report["status"], "aborted")
+        self.assertEqual(report["failed_count"], 2)
+        self.assertEqual(report["not_attempted_count"], 1)
+        self.assertEqual([row["termination"] for row in report["samples"]],
+                         ["timeout", "runtime_error", None])
+        self.assertEqual(len(read_ply(out / "000001" / "model.ply")[0]), 8)
+        self.assertFalse((out / "000003").exists())
+        self.assertEqual(json.loads((out / "batch.json").read_text()), report)
+
+        # Cancellation before any sample must not look like completed EOS.
+        out = self.root / "cancelled batch"
+        with patch.object(inference_impl, "generate",
+                          side_effect=AssertionError("generated after cancellation")):
+            report = inference_impl.run_batch_inference(
+                checkpoint=self.model, input_dir=scans, output=out,
+                device="cpu", cancelled=lambda: True)
+        self.assertEqual(report["status"], "cancelled")
+        self.assertEqual(report["attempted_count"], 0)
+        self.assertEqual(report["not_attempted_count"], 3)
+        self.assertEqual(set(p.name for p in out.iterdir()), {"batch.json"})
+
     def test_real_empty_eos_defaults_optional_files_and_conflict(self):
         payload = deepcopy(self.payload)
         payload["inference_config"]["runtime"]["sample_timeout_seconds"] = 10.
@@ -905,12 +1010,11 @@ class TestRealInference(unittest.TestCase):
                     self.deploy(out, weights="ema", timeout_seconds=10.)
                 # CLI uses the same adapter, and must reject without
                 # starting a second generation or removing the active marker.
-                def cpu_adapter(**kwargs):
-                    return run_inference(**kwargs, device="cpu")
                 stderr = io.StringIO()
-                with patch("rgformer.model.run_inference", side_effect=cpu_adapter), redirect_stderr(stderr):
+                with redirect_stderr(stderr):
                     status = infer.main(["--checkpoint", str(self.model), "--input",
-                                         str(self.scan), "--output", str(out), "--weights", "ema"])
+                                         str(self.scan), "--output", str(out), "--weights", "ema",
+                                         "--device", "cpu"])
                 self.assertEqual(status, 1)
                 self.assertIn("inference directory already reserved", stderr.getvalue())
                 self.assertTrue(marker.is_file())
@@ -1113,16 +1217,14 @@ class TestRealInference(unittest.TestCase):
 
     def test_failure_exit_codes_and_preparation_diagnostics(self):
         atomic_save_checkpoint(self.model, self.payload)
-        # Public CLI uses CUDA; route to the same real adapter with an explicit
-        # CPU device only in the diagnostic test.
-        def cpu_adapter(**kwargs):
-            return run_inference(**kwargs, device="cpu")
+        # Use the actual public CLI with explicit CPU, not an adapter that
+        # would conflict with the EC-431 device parameter.
         for name, flags, status in (("timeout", ["--timeout-seconds", "1e-9"], 1),
                                     ("eos", [], 0)):
             out = self.root/name
-            with patch("rgformer.model.run_inference", side_effect=cpu_adapter), redirect_stderr(io.StringIO()):
+            with redirect_stderr(io.StringIO()):
                 code = infer.main(["--checkpoint", str(self.model), "--input", str(self.scan),
-                                   "--output", str(out)] + flags)
+                                   "--output", str(out), "--device", "cpu"] + flags)
             self.assertEqual(code, status)
             self.assertEqual(json.loads((out/"run.json").read_text())["termination"], name)
         cancelled = self.root/"cancelled"
