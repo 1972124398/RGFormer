@@ -16,4 +16,4 @@
 | 本机短训配置 | 标准 4-worker 配置在训练期间启动固定评价时遇到 Windows 提交内存不足。使用单 worker 的本地配置完成两次更新、两轮固定评价与 last.pt 发布。随机短训权重的固定评价均超时。 |
 | 训练日志与输出 | 已核对 TensorBoard、CSV、JSONL 及第三方 PLY 回读，涵盖单对象正常 EOS 与正式容量短训超时诊断。 |
 
-这些样例测量使用 0.1 的 EC-432 实现基线。本机正式训练从 config.training.local.yaml 接入真实快照。真实训练和独立泛化的待验项见 DEFERRED_VALIDATION.md。
+这些样例测量使用 0.1 的 EC-432 实现基线。Windows 本地训练可以使用单 worker 的完整配置副本。真实训练和独立泛化的待验项见 [正式训练前检查](preflight.md)。

@@ -66,3 +66,6 @@ Desktop.ini
 /config.*.local.yml
 /configs/*.local.yaml
 /configs/*.local.yml
+
+# Installed local runtime
+/runtime/
