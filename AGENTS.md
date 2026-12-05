@@ -1,8 +1,8 @@
 # RGFormer 交付入口 · v4.1
 
-- 最终完整包：`v4.1.430 / EC-430`，R80（最终训练就绪版交付）；R01–R80 / EC-351–430 原计划结束。
-- 本轮输入 Git HEAD：`bfa83cb1e68a1077da825e4a1154ba6d5853129e`（EC-429）。历史功能基线 EC-350：`05d1fa1b726ef958742b2fe87722c4c689797bdc`。
-- 下一步是目标机器和真实工业配对的统一联调，不是 EC-431。最终状态见 `PROJECT_STATUS.md`；唯一活动待验清单为 `DEFERRED_VALIDATION.md`。
+- 当前完整包：`v4.1.431 / EC-431`，计划外续作（独立 checkpoint 评价及推理的显式设备选择）；R01–R80 / EC-351–430 原计划仍已结束。
+- 本轮输入 Git HEAD：`22f49f61c4766b2a10baf28b55fe61f4375d3976`（EC-430）。历史功能基线 EC-350：`05d1fa1b726ef958742b2fe87722c4c689797bdc`。
+- 下一步仍是目标机器和真实工业配对的统一联调；不自动建立 EC-432 或新的施工序列。若继续施工，限定具体缺陷或功能。当前状态见 `PROJECT_STATUS.md`；唯一活动待验清单为 `DEFERRED_VALIDATION.md`。
 - 正式规范：`RGFormer_DESIGN_v4.1.1.md`、`RGFormer_DATA_SPEC_v1.1.1.md`；已完成的施工路线：`RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md`。
 
 ## 后续真实训练问题的处理边界
@@ -17,6 +17,6 @@
 
 - `README.md`：唯一使用指南，从安装、真实数据路径、诊断到正式训练、评价、独立推理。
 - `PROJECT_STATUS.md`：最终软件状态、已实测功能/学习及边界。
-- `CONSTRUCTION_REPORT.md`：R80 实际施工和验证记录；R79 原完整报告保存在输入提交。
+- `CONSTRUCTION_REPORT.md`：EC-431 实际施工和验证记录；R80 原完整报告保存在输入提交 `22f49f6`。
 - `DEFERRED_VALIDATION.md`：唯一目标环境与真实数据的待验清单。
 - 各轮历史功能与实测记录由完整 Git 历史恢复。

@@ -3,18 +3,19 @@
 import argparse
 from time import perf_counter
 
-from rgformer.cli import (OUTPUT_HELP, PATH_HELP, add_generation_options, add_path,
-                          make_parser, positive_seconds, print_result, probability,
-                          report_failure)
+from rgformer.cli import (OUTPUT_HELP, PATH_HELP, add_deployment_device,
+                          add_generation_options, add_path, make_parser,
+                          print_result, report_failure)
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = make_parser("Generate thin plates from normalized TXT XYZ on CUDA:0.",
-                         epilog=PATH_HELP + " No database, reference or CPU fallback.")
+    parser = make_parser("Generate thin plates from normalized TXT XYZ (CUDA:0 by default).",
+                         epilog=PATH_HELP + " No database, reference or automatic CPU fallback.")
     add_path(parser, "--checkpoint", required=True, help="Saved last/best checkpoint.")
     add_path(parser, "--input", required=True, help="Normalized three-column XYZ text file.")
     add_path(parser, "--output", required=True, help=OUTPUT_HELP)
     add_generation_options(parser, timeout=True)
+    add_deployment_device(parser, default="cuda:0")
     return parser
 
 
@@ -23,7 +24,7 @@ def main(argv: list[str] | None = None) -> int:
     started = perf_counter()
     try:
         from rgformer.model import run_inference
-        print_result(f"RGFormer: inference on CUDA:0; checkpoint={args.checkpoint}; "
+        print_result(f"RGFormer: inference on {args.device}; checkpoint={args.checkpoint}; "
                      f"input={args.input}", flush=True)
         result = run_inference(
             checkpoint=args.checkpoint,
@@ -32,6 +33,7 @@ def main(argv: list[str] | None = None) -> int:
             weights=args.weights,
             eos_threshold=args.eos_threshold,
             timeout_seconds=args.timeout_seconds,
+            device=args.device,
         )
     except (Exception, KeyboardInterrupt) as exc:
         return report_failure("inference", exc)

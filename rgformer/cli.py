@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import re
 import sys
 from pathlib import Path
 
@@ -69,6 +70,26 @@ def _integer(text: str, minimum: int) -> int:
         adjective = "positive" if minimum == 1 else "nonnegative"
         raise argparse.ArgumentTypeError(f"expected a {adjective} integer")
     return value
+
+
+def deployment_device(text: str) -> str:
+    """Parse deployment device syntax without importing Torch.
+
+    Hardware availability, device count and saved AMP compatibility are
+    checked by the shared checkpoint loader, not by the CLI.
+    """
+    if text == "cpu":
+        return text
+    if text == "cuda":
+        return "cuda:0"
+    if re.fullmatch(r"cuda:(?:0|[1-9][0-9]*)", text):
+        return text
+    raise argparse.ArgumentTypeError("expected cpu, cuda, or cuda:N (N >= 0)")
+
+
+def add_deployment_device(parser, *, default=None):
+    parser.add_argument("--device", type=deployment_device, default=default,
+                        metavar="DEVICE", help=DEVICE_HELP + " Defaults to cuda:0.")
 
 
 def add_generation_options(parser, *, timeout: bool = False):

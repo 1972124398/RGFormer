@@ -65,6 +65,14 @@ def execution_device(value, *, bf16=False):
     if device.type != "cuda":
         raise ValueError(f"unsupported device {value!r}; RGFormer supports CUDA "
                          "or explicit CPU diagnostics")
+    # Some Torch builds store DeviceIndex in a narrow signed integer.
+    # In particular, parsing "cuda:256" can silently produce cuda:0 and
+    # "cuda:255" can produce index=None. Never let an explicit string
+    # select a different physical device through that conversion.
+    if ((isinstance(value, str) and value.startswith("cuda:")
+         and str(device.index) != value[len("cuda:"):])
+            or (device.index is not None and device.index < 0)):
+        raise ValueError(f"invalid or unrepresentable CUDA device index: {value!r}")
     if not torch.cuda.is_available():
         reason = ("this PyTorch build has no CUDA support" if torch.version.cuda is None
                   else "CUDA is not available to this Python process; check the GPU and driver")

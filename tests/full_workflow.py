@@ -19,11 +19,10 @@ import torch
 import yaml
 
 import evaluate
+import infer
 import train
 from rgformer.checkpoint import load_checkpoint_model
 from rgformer.data import read_geometry_json, read_xyz, SnapshotIndex
-from rgformer.inference import run_inference
-from rgformer.training import run_checkpoint_evaluation
 from tests.training_cli import RecordingWriter
 from tests.inference_exports import read_ply
 
@@ -113,12 +112,14 @@ class TestFullWorkflow(unittest.TestCase):
                 eval_config.write_text(yaml.safe_dump({"data": {"database": str(database)}}),
                                        encoding="utf-8")
                 fixed = folder / "fixed"
-                run_checkpoint_evaluation(config=eval_config, checkpoint=moved, output=fixed,
-                                          weights="ema", device="cpu")
+                self.assertEqual(evaluate.main([
+                    "--config", str(eval_config), "--checkpoint", str(moved),
+                    "--output", str(fixed), "--weights", "ema", "--device", "cpu"]), 0)
                 fixed_report = json.loads((fixed / "metrics.json").read_text(encoding="utf-8"))
                 self.assertEqual(fixed_report["status"], "completed")
                 self.assertEqual(fixed_report["evaluation_source"], source)
                 self.assertEqual(fixed_report["weights_kind"], "ema")
+                self.assertEqual(fixed_report["device"], "cpu")
                 self.assertEqual(fixed_report["metrics"]["sample_count"], 5)
                 self.assertEqual(set(p.name for p in fixed.iterdir()), {"metrics.json"})
 
@@ -129,17 +130,21 @@ class TestFullWorkflow(unittest.TestCase):
                 config.unlink()
                 eval_config.unlink()
                 inference = folder / "inference"
-                result = run_inference(checkpoint=moved, input_path=record.scan,
-                                       output=inference, weights="ema", device="cpu")
+                exit_code = infer.main([
+                    "--checkpoint", str(moved), "--input", str(record.scan),
+                    "--output", str(inference), "--weights", "ema", "--device", "cpu"])
                 pred = read_geometry_json(inference / "patches.json", reference=False)
                 run = json.loads((inference / "run.json").read_text(encoding="utf-8"))
-                self.assertEqual(pred.document["termination"], result.termination)
-                self.assertEqual(run["termination"], result.termination)
-                self.assertEqual(len(pred.parameters["center"]), result.plate_count)
+                termination = run["termination"]
+                self.assertEqual(pred.document["termination"], termination)
+                self.assertEqual(exit_code, 0 if termination == "eos" else
+                                 130 if termination == "cancelled" else 1)
+                self.assertEqual(len(pred.parameters["center"]), run["plate_count"])
                 self.assertEqual(run["weights_kind"], "ema")
+                self.assertEqual(run["device"], "cpu")
                 # Read the actual published bytes, not only file existence.
                 # Reuse the existing independent reader from the export tests.
-                count = result.plate_count
+                count = run["plate_count"]
                 for name, vertices, faces in (("model.ply", 8, 12),
                                                ("midplanes.ply", 4, 2)):
                     points, triangles, colors = read_ply(inference / name)
@@ -168,16 +173,16 @@ class TestFullWorkflow(unittest.TestCase):
                     "--reference", str(record.model), "--output", str(geometry),
                     "--export-reference"]), 0)
                 metrics = json.loads((geometry / "metrics.json").read_text(encoding="utf-8"))
-                self.assertEqual(metrics["termination"], result.termination)
-                self.assertEqual(metrics["prediction_plate_count"], result.plate_count)
-                if not result.normal_eos or result.plate_count == 0:
+                self.assertEqual(metrics["termination"], termination)
+                self.assertEqual(metrics["prediction_plate_count"], count)
+                if termination != "eos" or count == 0:
                     self.assertEqual((metrics["C"], metrics["Q"], metrics["F"]), (0., 0., 0.))
                     self.assertIsNone(metrics["mean_distance"])
                 self.assertTrue((geometry / "reference.ply").is_file())
                 print("R75 workflow: updates=2 draws=4 K=5 "
                       f"best={(training / 'best.pt').is_file()} "
                       f"fixed={fixed_report['metrics']['termination_counts']} "
-                      f"inference={result.termination} plates={result.plate_count} "
+                      f"inference={termination} plates={count} "
                       f"JSON_F={metrics['F']}", flush=True)
             finally:
                 torch.set_num_threads(old_threads)

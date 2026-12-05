@@ -74,7 +74,7 @@ class TestCLIContracts(unittest.TestCase):
             run.assert_called_once_with(
                 checkpoint=Path("model.pt"), input_path=Path("scan.txt"),
                 output=Path("out"), weights=None, eos_threshold=None,
-                timeout_seconds=None,
+                timeout_seconds=None, device="cuda:0",
             )
 
     def test_inference_overrides(self):
@@ -84,12 +84,13 @@ class TestCLIContracts(unittest.TestCase):
             run.return_value.elapsed_seconds = 0.125
             self.assertEqual(infer.main([
                 "--checkpoint", "last.pt", "--input", "scan.txt", "--output", "out",
-                "--weights", "ema", "--eos-threshold", "0.7", "--timeout-seconds", "12.5"
+                "--weights", "ema", "--eos-threshold", "0.7", "--timeout-seconds", "12.5",
+                "--device", "cpu"
             ]), 0)
             run.assert_called_once_with(
                 checkpoint=Path("last.pt"), input_path=Path("scan.txt"),
                 output=Path("out"), weights="ema", eos_threshold=0.7,
-                timeout_seconds=12.5,
+                timeout_seconds=12.5, device="cpu",
             )
 
     def test_inference_rejects_invalid_options(self):
@@ -100,6 +101,7 @@ class TestCLIContracts(unittest.TestCase):
             ("--timeout-seconds", "0"), ("--timeout-seconds", "-1"),
             ("--timeout-seconds", "nan"), ("--timeout-seconds", "inf"),
             ("--weights", "other"), ("--max-plates", "100"),
+            ("--device", "mps"), ("--device", "cuda:-1"), ("--device", "cpu:1"),
         ]:
             with self.subTest(flag=flag, value=value):
                 self.assert_invalid(infer.main, base + [flag, value])
@@ -112,8 +114,27 @@ class TestCLIContracts(unittest.TestCase):
             ]), 0)
             run.assert_called_once_with(
                 config=Path("a.yaml"), checkpoint=Path("last.pt"),
-                output=Path("out"), weights="raw", eos_threshold=0.6,
+                output=Path("out"), weights="raw", eos_threshold=0.6, device="cuda:0",
             )
+
+    def test_checkpoint_evaluation_explicit_devices(self):
+        base = ["--config", "a.yaml", "--checkpoint", "last.pt", "--output", "out"]
+        for value, expected in (("cpu", "cpu"), ("cuda:2", "cuda:2"), ("cuda", "cuda:0")):
+            with self.subTest(value=value), patch("rgformer.training.run_checkpoint_evaluation") as run:
+                self.assertEqual(evaluate.main(base + ["--device", value]), 0)
+                run.assert_called_once_with(
+                    config=Path("a.yaml"), checkpoint=Path("last.pt"), output=Path("out"),
+                    weights=None, eos_threshold=None, device=expected)
+
+    def test_invalid_cuda_index_cannot_alias_another_device(self):
+        from rgformer.runtime_errors import execution_device
+        # A two-GPU topology must not accept a large index as GPU 0/1,
+        # even if the installed Torch narrows DeviceIndex during parsing.
+        with patch("torch.cuda.is_available", return_value=True), \
+                patch("torch.cuda.device_count", return_value=2):
+            for value in ("cuda:128", "cuda:255", "cuda:256", "cuda:257"):
+                with self.subTest(value=value), self.assertRaises((ValueError, RuntimeError)):
+                    execution_device(value)
 
     def test_json_evaluation_dispatch(self):
         with patch("rgformer.metrics.run_json_evaluation") as run:
@@ -134,6 +155,8 @@ class TestCLIContracts(unittest.TestCase):
             ["--prediction", "pred.json"],
             ["--prediction", "pred.json", "--reference", "ref.json", "--weights", "raw"],
             ["--prediction", "pred.json", "--reference", "ref.json", "--eos-threshold", "0.5"],
+            ["--prediction", "pred.json", "--reference", "ref.json", "--device", "cpu"],
+            ["--checkpoint", "last.pt", "--device", "mps"],
         ]:
             with self.subTest(args=tail):
                 self.assert_invalid(evaluate.main, base + tail)

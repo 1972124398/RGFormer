@@ -1,34 +1,34 @@
-# RGFormer 最终施工记录
+# RGFormer 施工记录 · EC-431
 
-## R80 / EC-430 · 最终训练就绪版交付
+## EC-431 · 独立部署显式设备选择（原计划结束后的单项续作）
 
-- 输入：`v4.1.429 / EC-429`，Git `bfa83cb1e68a1077da825e4a1154ba6d5853129e`。
-- 输出：`v4.1.430 / EC-430`；原80轮计划的最后一轮，不自动开 EC-431。
-- **最终软件状态：A · 代码就绪，目标实机待验证**。训练收敛与泛化尚未在真实工业数据上证实。
+- 输入：`v4.1.430 / EC-430`，Git `22f49f61c4766b2a10baf28b55fe61f4375d3976`。
+- 输出：`v4.1.431 / EC-431`。原 R01–R80 / EC-351–430 计划已于 EC-430 结束；根据用户要求继续单 EC 施工，本轮选取上一轮真实 CPU 部署入口受限这一具体功能范围。
+- 状态：A · 代码就绪，目标实机待验证；不以 CPU 诊断代替目标 CUDA、工业学习或正式容量验收。
 
-### 本轮实际施工
+### 实际代码施工
 
-1. `VERSION`、`rgformer/__init__.py` 递增到 4.1.430。README 汇总实机启动顺序、原配置/本地副本、正式训练与独立权重部署操作，说明 last 不是断点续训文件；`.gitignore` 忽略 README 所用根目录 `config.*.local.yaml/yml`，避免误提交机器私有路径。
-2. `AGENTS.md`、`PROJECT_STATUS.md`、计划文末与唯一活动 `DEFERRED_VALIDATION.md` 收口；修正历史报告引用，保留真实验证/未验边界。无需重复旧 CPU 人工训练或新增专项。
-3. R79 增加推理终端耗时后，`test_core.py` 两个旧 CLI dispatch 替身缺真实结果所需的数值 `plate_count`、`elapsed_seconds`。补充替身字段，保持原 CLI 调用断言、生产推理、格式和退出语义，不放宽任何功能测试。
-4. 正式两份规范、原生产 `config.yaml`、三份诊断 YAML、数据样例、生产模型/训练/评价/推理数学与 checkpoint schema 均不改。保留完整普通 N+1 自身预测及跨步梯度、D4/Hungarian、原生 AdamW/EMA、EOS、失败分母、严格加载及原子发布。不为最后一轮人为改模型或新增后端/检查体系。
+1. `infer.py` 与 `evaluate.py` 的 checkpoint 模式支持显式 `--device cpu` / `--device cuda:N`，`cuda` 为 `cuda:0` 的别名；省略时始终保持 `cuda:0`。终端显示实际选择，设备传入原 `run_inference` / `run_checkpoint_evaluation`，仍使用同一 `load_checkpoint_model` 和生成、评价、导出后端。JSON 对 JSON 评价仍固定 CPU float64，不接受 `--device`。命令参数解析与 help/version 不依赖数值库。
+2. 当前 PyTorch 2.10.0 实际复现 `torch.device("cuda:128")` 得到索引 -128、`cuda:255` 得到无索引的 cuda、`cuda:256` 得到 cuda:0、`cuda:257` 得到 cuda:1。共享 `execution_device` 在查询 CUDA 可用性前拒绝已被转换成不同索引的显式字符串和负索引，避免实际训练、EMA 和独立部署误选 GPU。有效 CUDA 索引仍由现有设备数与原生 BF16 检查决定。
+3. 维持原模型容量、完整 N+1 自预测及历史梯度、D4/Hungarian、原生 AdamW/Weight EMA、保存的 AMP、EOS、失败固定分母、best 排序、checkpoint schema、严格加载、原子发布及默认配置。不增加新后端、自动 CPU 回退、训练恢复、阈值或板数限制。CPU 为明确主动选择的诊断设备，不代表正式 GPU 性能。
+4. 更新既有 CLI 接缝及小容量真实闭环：直接调用正式 `evaluate.main` / `infer.main` 的 CPU 参数进行生产流程和结果读回，检查实际设备、退出语义和 JSON/PLY 一致性。没有另建回归框架，也未重新执行完整历史测试。
 
 ### 本轮实际验证
 
-环境：Linux / Python 3.13.5 / Torch 2.10.0+cpu；NumPy、SciPy、PyYAML 可用，CUDA、TensorBoard、plyfile 不可用，未提供真实工业配对。宿主 Python 启动的 spreadsheet runtime warmup 警告不属于 RGFormer。没有替换依赖或伪造实训。
+环境：Linux / Python 3.13.5 / Torch 2.10.0+cpu；无 CUDA、真实 TensorBoard、第三方 plyfile 或工业配对。宿主 Python 的 spreadsheet runtime warmup 警告不是 RGFormer 异常。运行：
 
-- 从原完整输入 ZIP 解压后的工程，从独立工作目录执行 `train.py`、`evaluate.py`、`infer.py`、`diagnose.py`、`prepare_small_database.py` 的 `--version`（`python -S`）：五项均真实退出 0，均报告 4.1.430。
-- 从独立工作目录执行现有 `evaluate.py --config <smoke.yaml> --prediction <identical.json> --reference <sample_001.json> --export-reference --output <new_dir>`：实际退出 0，C=Q=F=1，mean_distance=0；实际 `reference.ply` 555 bytes。不是第三方 plyfile 读回。
-- 现有完整核心回归：`python -m unittest -q test_core`（OMP/MKL/OpenBLAS 单线程）实际运行 542 项，234.974 秒，退出 1（errors=2, skipped=12）。两项错误均为 `test_core.TestCLIContracts` 的 inference_defaults / inference_overrides 使用 MagicMock 作为新耗时数值，导致 `MagicMock.__format__` TypeError；无其他失败或错误。真实小容量工作流再次完成 2 次更新、4 次 draw、完整 K=5 EMA 评价；5 个均 timeout、无 best，last 正常保存并移名、独立评价及生成/导出，独立生成 timeout 前缀 207 板，JSON F=0。缺 TensorBoard 使用既有测试记录器，仅验证实际工作流和日志投影，不代表真实 event 或正常学习。
-- 两个 CLI 接缝修正后的单项复测：实际退出 0（2 tests in 0.061s）。因此最终清单 530 项有通过证据、12 项环境跳过；未在替身修正后再运行整套回归，不声称一次完整全绿。两处仅测试数据补齐，未修改生产推理。
-- 本轮没有重新执行 R76 100-update、R77 360-update、R78 默认容量窗口或 R79 120-update CPU run；这些是真实历史证据，不是 R80 新测。没有把有限训练损失、人工拟合、随机 EOS 或 checkpoint 发布包装成工业学习。
+```text
+python -m unittest -q test_core.TestCLIContracts test_core.TestCLIUsage tests.full_workflow.TestFullWorkflow
+```
 
-### 最终已证实与未证实
+实际退出 0，14 项通过，22.768 秒（OMP/MKL/OpenBLAS 单线程）。CLI 接缝包含默认 CUDA:0、显式 CPU、cuda:N 转发、非法设备、JSON 模式拒绝设备参数及大索引误选防护；GPU 拓扑检查使用两卡的测试替身，仅证实解析/拒绝语义，不是实机 GPU 执行。
 
-真实 CPU 核心训练、评价与权重独立部署已在 R75/R79 环境内执行；R76/R77 实际证明人工单对象与变长小库可学习，R78 实测正式原容量 CPU BF16 完整窗口。R79 的正式 CLI 缺 TensorBoard 在 update=0 明确失败；另用生产后端完成真实 120 次更新、3次完整评价、last@120/best@80、移名部署，但 mean F=0、两个双板对象少板。原始数值记录分别在 Git EC-425/426/427/428/429（`5dab98a`、`6324376`、`937f564`、`38a4874`、`bfa83cb`）。
+既有完整小容量工作流真实执行 2 次 CPU FP32 AdamW/EMA 更新、4 draw，loss=0.400448/0.469416，grad_norm=0.280408/0.505399，固定 K=5 EMA 正式评价 5 timeout、无 best，真实 last@2 发布并移名。因缺 TensorBoard，仅原有测试日志记录器替代 event writer，不能据此认定真实 TensorBoard 通过。CPU checkpoint `evaluate.main` 对实际移名权重独立评价，固定五个槽位全部 timeout，`metrics.json` 写入 device=cpu，完整报告正常返回 0（5.372 秒）。删除原训练与外部评价 YAML 后，CPU `infer.main` 实际生成超时，保留 170 个接受 ADD 板件，生成时间 1.002 秒，完整导出实际 JSON/PLY 并按失败返回 1；既有独立二进制 reader 确认实体、中面和全量输入点。后续真实 JSON 评价返回 0，F=0、失败距离为 null，未将失败前缀评分。此为新 CLI 入口的实际失败边界/导出功能证据，不是学会、正常自主 EOS 或真实工业精度证据。
 
-未实测：目标 Windows 11/Python 3.11/cu128/RTX 50 BF16、工业数据真实少量对象学习、正式 GPU 显存/长历史/供数、真实 TensorBoard、第三方 PLY 读回、真实短正式训练及独立 CUDA 部署。唯一待验清单 `DEFERRED_VALIDATION.md` 已明确可执行入口和环境缺口；用户无需补写核心代码或重做历史专项。若实机出现具体核心错误，须据真实失败修复。
+### 留待统一实机验证
 
-### 完整交付
+本轮未重复完整 `test_core`、R76/R77/R78/R79 历史实际学习和默认容量运行。目标 Windows/CUDA BF16（含实际设备索引与有多卡时显式选择非零 GPU）、真实 TensorBoard、第三方 PLY 读回、工业小库学习、正式容量资源与真实短训及独立部署仍沿用 `DEFERRED_VALIDATION.md`；新增 CLI 已在 CPU 验证失败导出边界，正常 EOS 的新 CLI 实机确认并入原独立部署项，不新增独立验收轮。R80 的完整原始记录见 Git `22f49f6`。两份原正式规范及 `config.yaml` 未更改，CLI 的向后兼容扩展在 README §4.3 记录。
 
-保留完整 Git 历史及最终提交、原源码/规范/配置、核心测试、人工 SQLite/TXT/JSON 样例及使用指南；只打包版本库跟踪的工程文件和 `.git` 历史，不包含临时运行、缓存、训练权重或工业数据。软件就绪状态只表示实际达到的功能条件，不代表工业模型已经训练好。原80轮计划在本轮结束，下一步为统一实机联调。
+### 交付
+
+完整 Git 历史、全部跟踪源码/测试/规范/配置及人工联调样例；不打包本地缓存、临时日志、训练权重或真实工业数据。原计划仍已结束，后续若继续，限定具体功能或实测缺陷，不自动创建 EC-432 或开放式新计划。

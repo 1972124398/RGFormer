@@ -502,8 +502,8 @@ def run_checkpoint_evaluation(
 ) -> None:
     """Independent checkpoint evaluation, with no training-directory dependency.
 
-    The CLI chooses CUDA:0. Explicit CPU is available to in-process diagnostic
-    callers; never fall back silently. External YAML chooses ONLY the DB.
+    CUDA:0 is the default; callers and the CLI may select an explicit device.
+    Never fall back silently. External YAML chooses ONLY the DB.
     """
     from .checkpoint import load_checkpoint_model
     from .config import load_checkpoint_database

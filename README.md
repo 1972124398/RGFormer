@@ -1,6 +1,6 @@
 # RGFormer · 薄板几何自回归重建
 
-**最终计划版本：** `v4.1.430 / EC-430`　 **施工计划：** R01–R80 已结束
+**当前版本：** `v4.1.431 / EC-431`　 **原施工计划：** R01–R80（至 EC-430）已结束；EC-431 为计划外部署功能续作。
 
 **软件就绪状态：** 见 `PROJECT_STATUS.md`。本包为完整源码交付，不是已训练权重，也不代表目标 GPU、工业学习或最终几何质量已经验收。
 
@@ -94,7 +94,7 @@ train:
 
 该 run 只训练 2 次完整更新（batch=1、accum=2，共 4 次 draw），阶段末固定评价 K=5。保留原 FP32、小容量结构、EMA、完整 N+1 和 10 秒单样本超时保护。`last.pt` 默认加载 raw；`--weights ema` 选择实际保存的 EMA。只有正式选优成立才产生 `best.pt`。随机短训可能全部 timeout，独立推理此时退出码为 1，已接受 ADD 前缀仍可用于检查 JSON/PLY，但不能算作正常预测或学习成功；若存在上述导出文件，最后一条 JSON 评价仍可执行并按失败语义计分。
 
-没有 CUDA 时，第 3 节的显式 CPU 诊断可运行真实更新；如需 CPU 正式训练链路，在独立的 smoke YAML 中显式设置 `train.device: cpu` 与 `train.ema.device: cpu`，并将数据库路径改为原人工库的绝对路径（不改正式配置）。正式 `train.py` 仍需要实际 TensorBoard；缺失时不会静默使用替身。CPU 上 checkpoint 固定评价及完整导出可由现有 `tests.full_workflow` 调用显式 CPU 接口，正式 `evaluate.py` checkpoint 模式和 `infer.py` 仍选择 CUDA:0。
+没有 CUDA 时，第 3 节的显式 CPU 诊断可运行真实更新；如需 CPU 正式训练链路，在独立的 smoke YAML 中显式设置 `train.device: cpu` 与 `train.ema.device: cpu`，并将数据库路径改为原人工库的绝对路径（不改正式配置）。正式 `train.py` 仍需要实际 TensorBoard；缺失时不会静默使用替身。EC-431 起可通过 `evaluate.py --checkpoint ... --device cpu` 和 `infer.py --device cpu` 直接使用同一严格加载、固定评价和完整导出后端；默认仍为 CUDA:0，不自动回退、不改变已保存 AMP。具体命令见 §4.3。
 
 ### 人工单样本学习（R76 已实际复验）
 
@@ -226,7 +226,20 @@ Copy-Item "config.yaml" "config.short.local.yaml"
 
 两者均可对 last 显式指定 `--weights ema`；best 使用其保存的部署权重，不指定 `--weights`。`--eos-threshold` 是可选的本次阈值覆盖（0 到 1 之间，不含端点）；infer 另支持 `--timeout-seconds`。固定评价使用 checkpoint 保存的评价规则和外部 YAML 明确提供的数据库，不由外部 YAML 覆盖推理配置。
 
-独立诊断实际权重在 CPU 上的生成（只报告，不导出完整推理网格）：
+### 4.3 显式设备部署（EC-431）
+
+两种 checkpoint 命令新增 `--device cpu` 或 `--device cuda:N`（N 为当前进程可见的非负 GPU 索引；`cuda` 等价于 `cuda:0`）。省略时保持原 `cuda:0`。CPU 为显式诊断用途，使用 checkpoint 内保存的 AMP、模型、采样、评价规则和原有生成/导出流程；不降低精度、不自动回退。JSON 对 JSON 的几何评价固定为 CPU float64，不接受 `--device`。
+
+例如在已取得真实 checkpoint、但当前机器没有 CUDA 时，用新的输出目录执行：
+
+```powershell
+& $py evaluate.py --config "config.yaml" --checkpoint "runs/production_001/last.pt" --device cpu --output "runs/evaluation_cpu_001"
+& $py infer.py --checkpoint "runs/production_001/last.pt" --input "scan.txt" --device cpu --timeout-seconds 120 --output "runs/inference_cpu_001"
+```
+
+CPU 可能明显慢于 GPU，运行保护仅记录超时失败，并保留已接受的 ADD 前缀；不会改动 EOS 或生成预算。实际设备写入 `metrics.json` / `run.json`。使用其他可见 GPU 时可显式改为 `--device cuda:1`；设备不存在、CUDA 不可用、索引无法表示或保存的 BF16 配置不受支持时明确报错，不改用另一设备。
+
+若只需要独立性能诊断（只报告，不导出完整推理网格），仍使用：
 
 ```powershell
 & $py diagnose.py infer --checkpoint "runs/production_001/last.pt" --input "scan.txt" --device cpu --output "runs/diag_deploy_cpu_001"
@@ -257,10 +270,10 @@ Copy-Item "config.yaml" "config.short.local.yaml"
 ## 6. 常见启动问题与工程记录
 
 - **缺依赖：** 以实际报错模块为准，在运行脚本的同一虚拟环境安装 README 指定的 wheel/requirements。`--help` 和 `--version` 不要求数值依赖已安装。
-- **CUDA 不可用、设备索引或 BF16：** 检查第 1 节的实际输出及配置的 train.device/EMA device；正式 infer/checkpoint evaluate 使用 cuda:0，显式 CPU 诊断请用 diagnose。没有隐藏回退。
+- **CUDA 不可用、设备索引或 BF16：** 检查第 1 节的实际输出及配置的 train.device/EMA device；infer/checkpoint evaluate 默认 cuda:0，显式 CPU 完整部署请使用 §4.3 的 `--device cpu`，性能测量可使用 diagnose。没有隐藏回退。
 - **缺文件/数据库打不开：** 核对错误给出的路径与第 2 节相对路径规则、文件权限及 SQLite 快照配对，不要建立空数据库替代真实快照。
 - **输出目录冲突：** 使用新的输出目录，不删除原有权重、报告或占用标记。
 
 各入口参数：`train.py --help`、`evaluate.py --help`、`infer.py --help`、`diagnose.py --help`（以及 `diagnose.py train/learn/infer --help`）、`prepare_small_database.py --help`。
 
-正式规范：`RGFormer_DESIGN_v4.1.1.md`、`RGFormer_DATA_SPEC_v1.1.1.md`。80 轮计划已结束，`AGENTS.md` 与 `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md` 保留为完成的施工记录与技术边界，不再自动开启 EC-431；后续仅根据真实训练暴露的具体问题或用户明确的新需求修改。当前状态及近期实际证据见 `PROJECT_STATUS.md`、`CONSTRUCTION_REPORT.md`；唯一活动训练就绪清单见 `DEFERRED_VALIDATION.md`，逐轮旧记录由 Git 追溯。本包保留完整 Git 历史、测试与人工联调材料；目标 Windows/CUDA BF16 正式容量资源、工业训练与部署、实际 TensorBoard/第三方 PLY 仍需最终统一验收。
+正式规范：`RGFormer_DESIGN_v4.1.1.md`、`RGFormer_DATA_SPEC_v1.1.1.md`。原 80 轮计划已于 EC-430 结束，`AGENTS.md` 与 `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md` 保留为完成的施工记录与技术边界。EC-431 是用户要求续作后单独确定的显式部署设备功能，不另立开放式验证计划；后续仍以具体实际问题或明确功能需求为范围。当前状态及近期实际证据见 `PROJECT_STATUS.md`、`CONSTRUCTION_REPORT.md`；唯一活动训练就绪清单见 `DEFERRED_VALIDATION.md`，逐轮旧记录由 Git 追溯。本包保留完整 Git 历史、测试与人工联调材料；目标 Windows/CUDA BF16 正式容量资源、工业训练与部署、实际 TensorBoard/第三方 PLY 仍需最终统一验收。

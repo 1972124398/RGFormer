@@ -74,7 +74,7 @@ def run_inference(*, checkpoint: Path, input_path: Path, output: Path,
                   weights: str | None = None, eos_threshold: float | None = None,
                   timeout_seconds: float | None = None,
                   device: str | torch.device = "cuda:0", cancelled=None) -> GenerationResult:
-    """Load, sample, generate and publish one object (CLI uses CUDA:0).
+    """Load, sample, generate and publish one object (default CUDA:0).
 
     Invalid setup/read/export errors propagate. Execution failures after a
     valid model and input produce diagnostic exports of the accepted prefix.

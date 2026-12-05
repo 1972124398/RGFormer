@@ -1082,3 +1082,6 @@ py -3.11 -m venv .venv
 ---
 
 **Plan status (EC-430):** R01–R80 / EC-351–430 原计划结束；最终完整包 `v4.1.430 / EC-430`。最终软件状态 A（代码就绪、目标实机待验证）；当前环境必要回归的实际结果见 `PROJECT_STATUS.md` 与 `CONSTRUCTION_REPORT.md`；唯一活动实机清单为 `DEFERRED_VALIDATION.md`。人工 S=1 学习、变长小库学习、原正式容量 CPU BF16 完整 update、真实 CPU 短 run 及 last/best 移名部署的原始证据保留于对应 Git 提交。R79 正式 CLI 因 TensorBoard 缺失未完成，人工短预算几何 mean F=0，不能以 EOS 或 best 代替学习；目标 Windows/CUDA BF16、真实工业配对与 GPU 资源、实际 TensorBoard/第三方 PLY 读回仍需统一实机确认。两份正式规范、默认模型/配置、完整历史梯度、正式选优与权重 schema 不因结项而改变。不自动开启 EC-431 或新的80轮；后续只按真实训练发现的具体问题或用户明确需求处理。
+
+
+**Post-plan EC-431:** 原计划状态与 80 轮范围不变。用户要求续作后，以单独 EC-431 完成独立 checkpoint 评价/推理的显式设备选择及实际 CUDA 索引回绕防护；当前完整版本 `v4.1.431`，详情见本轮 `CONSTRUCTION_REPORT.md` 和 README §4.3。目标实机统一验证仍沿用 `DEFERRED_VALIDATION.md`，不自动增设 EC-432 或新计划。
