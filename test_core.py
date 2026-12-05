@@ -66,6 +66,8 @@ class TestCLIContracts(unittest.TestCase):
     def test_inference_defaults(self):
         with patch("rgformer.model.run_inference") as run:
             run.return_value.normal_eos = True
+            run.return_value.plate_count = 1
+            run.return_value.elapsed_seconds = 0.125
             self.assertEqual(infer.main([
                 "--checkpoint", "model.pt", "--input", "scan.txt", "--output", "out"
             ]), 0)
@@ -78,6 +80,8 @@ class TestCLIContracts(unittest.TestCase):
     def test_inference_overrides(self):
         with patch("rgformer.model.run_inference") as run:
             run.return_value.normal_eos = True
+            run.return_value.plate_count = 1
+            run.return_value.elapsed_seconds = 0.125
             self.assertEqual(infer.main([
                 "--checkpoint", "last.pt", "--input", "scan.txt", "--output", "out",
                 "--weights", "ema", "--eos-threshold", "0.7", "--timeout-seconds", "12.5"

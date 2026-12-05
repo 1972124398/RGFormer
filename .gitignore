@@ -62,5 +62,7 @@ Desktop.ini
 # Machine-specific YAML (local dataset paths and experiment settings)
 /config.local.yaml
 /config.local.yml
+/config.*.local.yaml
+/config.*.local.yml
 /configs/*.local.yaml
 /configs/*.local.yml

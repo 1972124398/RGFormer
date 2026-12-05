@@ -1,8 +1,25 @@
 # RGFormer · 薄板几何自回归重建
 
-**当前版本：** `v4.1.429 / EC-429`　 **下一轮：** `R80 / EC-430`
+**最终计划版本：** `v4.1.430 / EC-430`　 **施工计划：** R01–R80 已结束
+
+**软件就绪状态：** 见 `PROJECT_STATUS.md`。本包为完整源码交付，不是已训练权重，也不代表目标 GPU、工业学习或最终几何质量已经验收。
 
 RGFormer 从用户已归一化的 XYZ 点云自主生成带厚度的矩形板件。工程包含数据读取与采样、GC/CGC/GRC、Geometry EMA、双记忆、增量 Decoder、D4/Hungarian 无序监督、正式训练、固定集合评价、checkpoint 及独立 JSON/PLY 导出。实现完成不等于模型已经从真实工业数据学会；本包没有真实工业数据库或训练权重。
+
+### 实机启动顺序
+
+首次使用时，从工程根目录按以下顺序操作；已有 CPU 人工联调记录无需重做。
+
+| 顺序 | 操作入口 | 何时继续 |
+|---|---|---|
+| 1 | §1 安装、确认实际 CUDA/BF16，§5 现有核心测试一次 | 所需依赖可用；无阻止实际训练的普通功能错误 |
+| 2 | §3 小容量正式 `train.py`、固定 `evaluate.py`、独立 `infer.py` | 实际 update、日志、last 及部署/失败语义正确；短随机模型未学会并不等于软件错误 |
+| 3 | §3 准备 1–3 条真实配对，`diagnose.py learn` 与独立正式小库 run | 检查自主 EOS、板数、C/Q/F、距离、厚度和可视化；真实学习问题据实际数据定位 |
+| 4 | §2 配置代表性真实数据库，§3 正式默认容量一次完整窗口 | 实测 GPU 显存、耗时、数据供给和长 N 资源，确认原正式容量可运行 |
+| 5 | §4.1 独立短正式 run 与真实权重部署 | 观察真实日志、完整固定评价、last/best 与几何输出；确认无启动阻塞 |
+| 6 | §4.2 新正式生产 run | 完成必要实机联调后启动；继续根据真实学习曲线和几何结果判断训练质量 |
+
+只有 `DEFERRED_VALIDATION.md` 是活动待验清单，以上是执行顺序，不是另设验收项目。目标环境、真实配对或显存暂不具备时，先完成可运行部分并记录缺口。不得把诊断替代正式训练、把已发布 best 当成学会，或用改变正式 EOS/损失/模型容量来绕过实际阻塞。
 
 ## 1. 首次安装（Windows PowerShell）
 
@@ -34,7 +51,7 @@ train:
   output: 'D:/训练结果/正式运行 001'
 ```
 
-这是两个字段的示意，不是用来替换完整配置的 YAML。默认 `data.database` 是 `data/index.sqlite3`；可直接将数据库放到该位置，或填写真实绝对路径。Windows YAML 路径建议使用 `/` 或单引号，避免双引号将反斜杠解释成转义。`data/` 和 `runs/` 是本地工作目录，不应将真实数据或权重纳入源码提交。
+这是两个字段的示意，不是用来替换完整配置的 YAML。默认 `data.database` 是 `data/index.sqlite3`；可直接将数据库放到该位置，或填写真实绝对路径。Windows YAML 路径建议使用 `/` 或单引号，避免双引号将反斜杠解释成转义。`data/` 和 `runs/` 是本地工作目录，不应将真实数据或权重纳入源码提交。也可从工程根目录将 `config.yaml` 复制为 `config.local.yaml` 后修改副本，所有后续正式命令的 `--config` 改为该文件；根目录的 `config.local.yaml`、`config.*.local.yaml` 及 `configs/*.local.yaml` 已加入 Git 忽略规则，避免误提交本机路径。
 
 路径规则（训练、评价、推理、诊断入口）：
 
@@ -235,7 +252,7 @@ Copy-Item "config.yaml" "config.short.local.yaml"
 
 该入口实际加载 `tests/` 中的现行核心模块，覆盖 DESIGN §11.1 的几何、监督、网络、训练、独立推理和评价输出。缺 CUDA/BF16 或可选读回依赖的对应测试明确跳过；普通功能失败不隐藏。无需用户逐 EC 重跑，最终和真实训练/部署一起确认。历史极端算术与高阶 AD 测试已归档到 Git；不是验收目标。
 
-最终统一待验见 `DEFERRED_VALIDATION.md`。小容量人工训练、真实工业学习和正式容量资源是不同验收层次，不能以测试通过或单次 update 声称收敛。
+最终统一待验见 `DEFERRED_VALIDATION.md`，历次真实证据及最终环境内结果见 `PROJECT_STATUS.md`、`CONSTRUCTION_REPORT.md` 与 Git 历史。小容量人工训练、真实工业学习和正式容量资源是不同验收层次，不能以测试通过或单次 update 声称收敛。正式 last 是部署权重而非断点续训文件；工程只支持新 run，不能用 `last.pt` 自动续训。
 
 ## 6. 常见启动问题与工程记录
 
@@ -246,4 +263,4 @@ Copy-Item "config.yaml" "config.short.local.yaml"
 
 各入口参数：`train.py --help`、`evaluate.py --help`、`infer.py --help`、`diagnose.py --help`（以及 `diagnose.py train/learn/infer --help`）、`prepare_small_database.py --help`。
 
-正式规范：`RGFormer_DESIGN_v4.1.1.md`、`RGFormer_DATA_SPEC_v1.1.1.md`。继续施工以 `AGENTS.md` 和 `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md` 为准。当前状态及近期实际证据见 `PROJECT_STATUS.md`、`CONSTRUCTION_REPORT.md`；唯一活动训练就绪清单见 `DEFERRED_VALIDATION.md`，逐轮旧记录由 Git 追溯。本包保留完整 Git 历史、测试与人工联调材料；目标 Windows/CUDA BF16 正式容量资源、工业训练与部署、实际 TensorBoard/第三方 PLY 仍需最终统一验收。
+正式规范：`RGFormer_DESIGN_v4.1.1.md`、`RGFormer_DATA_SPEC_v1.1.1.md`。80 轮计划已结束，`AGENTS.md` 与 `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md` 保留为完成的施工记录与技术边界，不再自动开启 EC-431；后续仅根据真实训练暴露的具体问题或用户明确的新需求修改。当前状态及近期实际证据见 `PROJECT_STATUS.md`、`CONSTRUCTION_REPORT.md`；唯一活动训练就绪清单见 `DEFERRED_VALIDATION.md`，逐轮旧记录由 Git 追溯。本包保留完整 Git 历史、测试与人工联调材料；目标 Windows/CUDA BF16 正式容量资源、工业训练与部署、实际 TensorBoard/第三方 PLY 仍需最终统一验收。
