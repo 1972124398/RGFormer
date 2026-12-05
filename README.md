@@ -1,29 +1,24 @@
 # RGFormer · 薄板几何自回归重建
 
-**当前版本：** `v4.1.432 / EC-432`　 **原施工计划：** R01–R80（至 EC-430）已结束；EC-431–432 为单项部署功能续作。
+**当前版本 0.1**。RGFormer 从已归一化的 XYZ 点云自主生成带厚度的矩形板件，支持训练、固定集合评价及独立 JSON/PLY 导出。
 
-**软件就绪状态：** 见 `PROJECT_STATUS.md`。本包为完整源码交付，不是已训练权重，也不代表目标 GPU、工业学习或最终几何质量已经验收。
+本机验收见 [发布状态](PROJECT_STATUS.md)。正式训练需要符合规范的真实数据，详细步骤见 [真实数据待验事项](DEFERRED_VALIDATION.md)。
 
-RGFormer 从用户已归一化的 XYZ 点云自主生成带厚度的矩形板件。工程包含数据读取与采样、GC/CGC/GRC、Geometry EMA、双记忆、增量 Decoder、D4/Hungarian 无序监督、正式训练、固定集合评价、checkpoint 及独立 JSON/PLY 导出。实现完成不等于模型已经从真实工业数据学会；本包没有真实工业数据库或训练权重。
+## Windows 已部署环境
 
-### 实机启动顺序
+在工程根目录运行：
 
-首次使用时，从工程根目录按以下顺序操作；已有 CPU 人工联调记录无需重做。
+```powershell
+.\runtime\run.ps1 train.py --version
+.\runtime\run.ps1 runtime/check_runtime.py
+$py = (Resolve-Path .\runtime\python\python.exe).Path
+```
 
-| 顺序 | 操作入口 | 何时继续 |
-|---|---|---|
-| 1 | §1 安装、确认实际 CUDA/BF16，§5 现有核心测试一次 | 所需依赖可用；无阻止实际训练的普通功能错误 |
-| 2 | §3 小容量正式 `train.py`、固定 `evaluate.py`、独立 `infer.py` | 实际 update、日志、last 及部署/失败语义正确；短随机模型未学会并不等于软件错误 |
-| 3 | §3 准备 1–3 条真实配对，`diagnose.py learn` 与独立正式小库 run | 检查自主 EOS、板数、C/Q/F、距离、厚度和可视化；真实学习问题据实际数据定位 |
-| 4 | §2 配置代表性真实数据库，§3 正式默认容量一次完整窗口 | 实测 GPU 显存、耗时、数据供给和长 N 资源，确认原正式容量可运行 |
-| 5 | §4.1 独立短正式 run 与真实权重部署 | 观察真实日志、完整固定评价、last/best 与几何输出；确认无启动阻塞 |
-| 6 | §4.2 新正式生产 run | 完成必要实机联调后启动；继续根据真实学习曲线和几何结果判断训练质量 |
-
-只有 `DEFERRED_VALIDATION.md` 是活动待验清单，以上是执行顺序，不是另设验收项目。目标环境、真实配对或显存暂不具备时，先完成可运行部分并记录缺口。不得把诊断替代正式训练、把已发布 best 当成学会，或用改变正式 EOS/损失/模型容量来绕过实际阻塞。
+本机使用 config.training.local.yaml，单 worker 已通过短训复测。将该文件的 data.database 填为真实 SQLite 快照路径，依次完成真实小库学习、正式容量诊断和短正式训练（见第 2–4 节）。使用源码包新部署时，按第 1 节安装依赖，再从 config.yaml 创建本地完整配置副本。对于同样出现 WinError 1455 的 Windows 主机，可在副本中配置 loader.num_workers 为 1 后复测。
 
 ## 1. 首次安装（Windows PowerShell）
 
-目标：Windows 11、Python 3.11、官方 PyTorch 2.10.0 cu128、RTX 50 系列单卡。解压完整工程，从 `RGFormer` 根目录执行：
+使用 Windows 11、Python 3.11 和官方 PyTorch 2.10.0 cu128。默认训练需要支持原生 BF16 的 NVIDIA GPU。解压完整工程，从 `RGFormer` 根目录执行：
 
 ```powershell
 py -3.11 -m venv .venv
@@ -42,7 +37,7 @@ $py = ".\.venv\Scripts\python.exe"
 
 ## 2. 真实数据与路径
 
-把符合 `RGFormer_DATA_SPEC_v1.1.1.md` 的 SQLite 快照和它引用的 TXT/JSON 文件放在本机，按数据规范保留原配对和路径。默认正式配置已经给出全部模型与训练参数；一般只需在 `config.yaml` 修改以下两个字段（其余内容保持不变）：
+把符合 `RGFormer_DATA_SPEC_v1.1.1.md` 的 SQLite 快照和它引用的 TXT/JSON 文件放在本机，按数据规范保留原配对和路径。默认配置已给出全部模型与训练参数。将以下字段填入本地完整配置副本。
 
 ```yaml
 data:
@@ -64,7 +59,7 @@ train:
 
 ## 3. 先做小容量真实诊断
 
-下列命令都从工程根目录执行（重新打开 PowerShell 时先设置 `$py = ".\.venv\Scripts\python.exe"`）。
+下列命令都从工程根目录执行。重新打开 PowerShell 后，按所用环境设置 $py。
 
 人工五样本库，明确指定 CPU 和 EMA 设备，一次真实完整 AdamW/Weight EMA 更新，不生成：
 
@@ -80,7 +75,7 @@ train:
 
 `configs/smoke.yaml` 使用包内人工五样本库、64 点小容量及 FP32，不是正式默认容量。`--stage-index` 从 0 开始；`--updates` 是所选阶段的实际更新前缀，不改变该阶段 LR 预算，也不会继承之前阶段的权重。去掉 `--skip-generation` 可观察训练后 raw 自主生成，必要时显式设置 `--timeout-seconds`（仅为失败保护，不是板数上限）。
 
-### 小容量正式整网闭环（目标 CUDA，R75）
+### 小容量训练、评价与推理
 
 安装第 1 节依赖后，用原人工五样本库和完整小容量配置执行正式新 run、固定评价和独立推理：
 
@@ -94,21 +89,21 @@ train:
 
 该 run 只训练 2 次完整更新（batch=1、accum=2，共 4 次 draw），阶段末固定评价 K=5。保留原 FP32、小容量结构、EMA、完整 N+1 和 10 秒单样本超时保护。`last.pt` 默认加载 raw；`--weights ema` 选择实际保存的 EMA。只有正式选优成立才产生 `best.pt`。随机短训可能全部 timeout，独立推理此时退出码为 1，已接受 ADD 前缀仍可用于检查 JSON/PLY，但不能算作正常预测或学习成功；若存在上述导出文件，最后一条 JSON 评价仍可执行并按失败语义计分。
 
-没有 CUDA 时，第 3 节的显式 CPU 诊断可运行真实更新；如需 CPU 正式训练链路，在独立的 smoke YAML 中显式设置 `train.device: cpu` 与 `train.ema.device: cpu`，并将数据库路径改为原人工库的绝对路径（不改正式配置）。正式 `train.py` 仍需要实际 TensorBoard；缺失时不会静默使用替身。EC-431 起可通过 `evaluate.py --checkpoint ... --device cpu` 和 `infer.py --device cpu` 直接使用同一严格加载、固定评价和完整导出后端；默认仍为 CUDA:0，不自动回退、不改变已保存 AMP。具体命令见 §4.3。
+没有 CUDA 时，第 3 节的显式 CPU 诊断可运行真实更新；如需 CPU 正式训练链路，在独立的 smoke YAML 中显式设置 `train.device: cpu` 与 `train.ema.device: cpu`，并将数据库路径改为原人工库的绝对路径（不改正式配置）。正式 `train.py` 仍需要实际 TensorBoard；缺失时不会静默使用替身。可通过 `evaluate.py --checkpoint ... --device cpu` 和 `infer.py --device cpu` 直接使用同一严格加载、固定评价和完整导出后端；默认仍为 CUDA:0，不自动回退、不改变已保存 AMP。具体命令见 §4.3。
 
-### 人工单样本学习（R76 已实际复验）
+### 人工单样本学习
 
 ```powershell
 & $py diagnose.py learn --config "configs/single_sample.yaml" --device cpu --ema-device cpu --output "runs/learn_single_001"
 ```
 
-该独立 S=1 配对为原人工 sample_004（64 点、1 板，sample_index=0，厚度中位数 0.025）。配置以 CPU FP32、完整小容量模型、100 次实际更新及每 20 次 raw 固定评价观察真实学习；保留 EMA 更新，但以 raw 评价。`performance.json` 的 `status=completed` 表示诊断训练完成，是否学会应看 `observations` 中正常非空 EOS、板数、C/Q/F 和距离。R32/R56/R76 已实际观察到该人工样本学会；R76 在原 100 次更新配置下第 0/20 次观察超时，第 40/60/80/100 次观察均自主生成 1 板后正常 EOS，C/Q/F 均为 1/1/1。这不是工业泛化或默认容量验收。
+该独立 S=1 配对为人工 sample_004（100 个原始点、64 个采样槽、1 板，sample_index=0，厚度中位数 0.025）。配置以 CPU FP32、完整小容量模型、100 次实际更新及每 20 次 raw 固定评价观察真实学习；保留 EMA 更新，但以 raw 评价。`performance.json` 的 `status=completed` 表示诊断训练完成，是否学会应看 `observations` 中正常非空 EOS、板数、C/Q/F 和距离。本机单样例训练和独立推理结果见 PROJECT_STATUS.md。
 
 `diagnose.py learn` 在初始及每次计划评价完成后输出整个固定集及各对象的 raw 终止原因、板数（超时明确标为失败前缀）、C/Q/F、归一化距离，以及对应最近一次更新的 Plate/EOS、matched 厚度 MAE、裁剪前梯度范数和 LR。`performance.json` 保留所有 `completed_updates` 及固定评价 `observations` 原始记录；每次观察新增 `training_window`（该观察前实际更新区间的均值、末值与梯度范围，初始观察为 null），`learning_summary` 汇总实际首末更新、观察到的有效非空 EOS 更新及最后完整评价位置。训练损失及 matched 厚度 MAE 来自 AdamW 更新前的 N+1 自身预测 Hungarian 监督，不是自主生成几何误差；生成/距离来自更新后的 raw 权重。不要将失败前缀的板数、空 EOS 或单个低 loss 当成学习成功。诊断不保存正式 last/best/权重，不改变 LR、EOS 或生成预算。
 
-### 少量配对对象变长学习（R77）
+### 少量配对对象变长学习
 
-`configs/variable_length.yaml` 是独立诊断配置：复用 R76 的完整小容量结构、64 个采样槽、FP32、batch=1、accum=1、seed=42、原 LR/EMA/阈值，360 次实际更新，每 120 次及阶段末 raw 固定评价。`evaluation.sample_count: 3` 可覆盖所有 S=1–3 对象（实际 K=min(3,S)）。该配置的默认路径是 `examples/variable_length/index.sqlite3`，其中三个原人工对象的参考板数分别为 1、2、2，未新增几何文件。
+`configs/variable_length.yaml` 是独立诊断配置：复用单样例配置的完整小容量结构、64 个采样槽、FP32、batch=1、accum=1、seed=42、原 LR/EMA/阈值，360 次实际更新，每 120 次及阶段末 raw 固定评价。`evaluation.sample_count: 3` 可覆盖所有 S=1–3 对象（实际 K=min(3,S)）。该配置的默认路径是 `examples/variable_length/index.sqlite3`，其中三个原人工对象的参考板数分别为 1、2、2，未新增几何文件。
 
 先使用人工配对直接体验变长训练及完整固定集观察：
 
@@ -154,9 +149,9 @@ train:
 & $py evaluate.py --config "configs/variable_length.local.yaml" --prediction "runs/real_small_infer_000/patches.json" --reference "data/real_small_001/references/000.json" --export-reference --output "runs/real_small_geometry_000"
 ```
 
-`model.ply`、`midplanes.ply`（配置启用时）、`input_xyz.ply`（配置启用时）与 `reference.ply` 可在支持 PLY 的查看器中同坐标系叠加；`patches.json` 给出各预测板长度/宽度/厚度/姿态，参考 JSON 提供相同语义的参数。对少量对象的自主板数、漏板、重复板和厚度逐项查看，不把小库拟合当成工业泛化，不为得到 best 修改正式选优规则。真实数据、目标设备与正式日志/第三方 PLY 待读回的状态统一见 `DEFERRED_VALIDATION.md`。
+`model.ply`、`midplanes.ply`（配置启用时）、`input_xyz.ply`（配置启用时）与 `reference.ply` 可在支持 PLY 的查看器中同坐标系叠加；`patches.json` 给出各预测板长度/宽度/厚度/姿态，参考 JSON 提供相同语义的参数。对少量对象的自主板数、漏板、重复板和厚度逐项查看，不把小库拟合当成工业泛化，不为得到 best 修改正式选优规则。真实数据待验事项见 `DEFERRED_VALIDATION.md`。
 
-### 正式默认容量的短资源诊断（R78；目标 GPU 与真实数据库待实测）
+### 正式容量的资源诊断
 
 先按第 2 节把 `config.yaml` 的 `data.database` 指向真实代表性快照。保持原 8192 采样槽、正式模型、BF16、batch=1、accum=4、checkpoint（encoder/structure/decoder 均启用）及 EMA 设备，不用小容量 YAML 代替资源验收。
 
@@ -164,7 +159,7 @@ train:
 & $py diagnose.py train --config "config.yaml" --device cuda:0 --ema-device cuda:0 --updates 1 --skip-generation --output "runs/diag_default_001"
 ```
 
-这会使用正式 YAML 的真实模型、数据、batch/accum、AMP、checkpoint 和阶段 LR 预算，只运行所选阶段的一个完整更新（默认阶段 0 的 3000-update LR 预算不变）；不保存正式 last/best。终端直接显示所完成窗口的实际 draw、micro-batch、参考 N 范围/总数、有效点数/采样槽、loss/Plate/EOS、裁剪前 grad_norm、LR、EMA 状态、wall time、各阶段 host scope 时间及可用的 CUDA stream/allocator 峰值。各 scope 有重叠，不能相加；CUDA allocator 指被测设备的 PyTorch 分配器，不是整卡占用。CPU 不伪造 CUDA 数字。R78 已在 Linux 显式 CPU BF16 用原默认 33,642,375 参数网络与人工五样本库完成真实完整更新（4 个 micro-batch、4 个 draw、4 个 sample backward、1 次 AdamW/EMA 更新）。人工输入实际仅 3–100 个有效点，不能代表工业点云或目标 GPU 的速度、显存和长 N 历史资源。
+这会使用正式 YAML 的真实模型、数据、batch/accum、AMP、checkpoint 和阶段 LR 预算，只运行所选阶段的一个完整更新（默认阶段 0 的 3000-update LR 预算不变）；不保存正式 last/best。终端直接显示所完成窗口的实际 draw、micro-batch、参考 N 范围/总数、有效点数/采样槽、loss/Plate/EOS、裁剪前 grad_norm、LR、EMA 状态、wall time、各阶段 host scope 时间及可用的 CUDA stream/allocator 峰值。各 scope 有重叠，不能相加；CUDA allocator 指被测设备的 PyTorch 分配器，不是整卡占用。CPU 不伪造 CUDA 数字。本机正式容量的合成输入测量见 PROJECT_STATUS.md。真实工业点云的耗时、显存与长 N 资源仍需实测。
 
 如需同时观察训练后 raw 自主生成，用新的输出目录去掉 `--skip-generation`，显式提供运行保护（单位秒，不是生成板数上限）：
 
@@ -178,7 +173,7 @@ train:
 
 ## 4. 正式训练、评价与独立推理
 
-### 4.1 首次短正式 run（R79）
+### 4.1 首次短正式训练
 
 先按第 1–3 节完成依赖、数据路径与真实容量窗口诊断。在工程根目录复制完整正式配置（保留 YAML 相对路径基准），准备独立短预算 run，而不是截断已启动的正式 run：
 
@@ -226,7 +221,7 @@ Copy-Item "config.yaml" "config.short.local.yaml"
 
 两者均可对 last 显式指定 `--weights ema`；best 使用其保存的部署权重，不指定 `--weights`。`--eos-threshold` 是可选的本次阈值覆盖（0 到 1 之间，不含端点）；infer 另支持 `--timeout-seconds`。固定评价使用 checkpoint 保存的评价规则和外部 YAML 明确提供的数据库，不由外部 YAML 覆盖推理配置。
 
-### 4.3 显式设备部署（EC-431）
+### 4.3 显式选择部署设备
 
 两种 checkpoint 命令新增 `--device cpu` 或 `--device cuda:N`（N 为当前进程可见的非负 GPU 索引；`cuda` 等价于 `cuda:0`）。省略时保持原 `cuda:0`。CPU 为显式诊断用途，使用 checkpoint 内保存的 AMP、模型、采样、评价规则和原有生成/导出流程；不降低精度、不自动回退。JSON 对 JSON 的几何评价固定为 CPU float64，不接受 `--device`。
 
@@ -255,7 +250,7 @@ CPU 可能明显慢于 GPU，运行保护仅记录超时失败，并保留已接
 
 **结果解释：** 正式推理的 `run.json` 记录实际终止、步数、板数和权重来源；`patches.json`、`model.ply` 是板件几何及实体网格，可选输入/中面 PLY。EOS（包括空 EOS）是正常结束，timeout、取消、数值或资源失败不是 EOS；保留失败已接受 ADD 前缀只供诊断。固定/JSON 评价输出 `metrics.json`，评价失败或无定义距离不能解释为真实零误差。CLI 参数错误退出码 2，运行失败 1，取消 130，正常完成 0；评价报告完成也不代表所有样本达到非空 EOS。
 
-### 4.4 单 checkpoint 批量独立推理（EC-432）
+### 4.4 单 checkpoint 批量独立推理
 
 当同一部署权重需要处理多个归一化 XYZ 扫描时，把待推理的 TXT 文件放在一个目录，使用 `--input-dir`（与 `--input` 互斥）。不需要数据库、参考 JSON 或训练 YAML；默认 CUDA:0，也可显式指定 `--device cpu` 或 `--device cuda:N`。
 
@@ -280,7 +275,7 @@ CPU 可能明显慢于 GPU，运行保护仅记录超时失败，并保留已接
 
 该入口实际加载 `tests/` 中的现行核心模块，覆盖 DESIGN §11.1 的几何、监督、网络、训练、独立推理和评价输出。缺 CUDA/BF16 或可选读回依赖的对应测试明确跳过；普通功能失败不隐藏。无需用户逐 EC 重跑，最终和真实训练/部署一起确认。历史极端算术与高阶 AD 测试已归档到 Git；不是验收目标。
 
-最终统一待验见 `DEFERRED_VALIDATION.md`，历次真实证据及最终环境内结果见 `PROJECT_STATUS.md`、`CONSTRUCTION_REPORT.md` 与 Git 历史。小容量人工训练、真实工业学习和正式容量资源是不同验收层次，不能以测试通过或单次 update 声称收敛。正式 last 是部署权重而非断点续训文件；工程只支持新 run，不能用 `last.pt` 自动续训。
+真实数据待验见 `DEFERRED_VALIDATION.md`，本机验收见 `PROJECT_STATUS.md`。小容量人工训练、真实工业学习和正式容量资源是不同验收层次，不能以测试通过或单次 update 声称收敛。正式 last 是部署权重而非断点续训文件；工程只支持新 run，不能用 `last.pt` 自动续训。
 
 ## 6. 常见启动问题与工程记录
 
@@ -291,4 +286,4 @@ CPU 可能明显慢于 GPU，运行保护仅记录超时失败，并保留已接
 
 各入口参数：`train.py --help`、`evaluate.py --help`、`infer.py --help`、`diagnose.py --help`（以及 `diagnose.py train/learn/infer --help`）、`prepare_small_database.py --help`。
 
-正式规范：`RGFormer_DESIGN_v4.1.1.md`、`RGFormer_DATA_SPEC_v1.1.1.md`。原 80 轮计划已于 EC-430 结束，`AGENTS.md` 与 `RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md` 保留为完成的施工记录与技术边界。EC-431 的显式部署设备选择与 EC-432 的单 checkpoint 批量独立推理是用户要求续作后分别确定的功能，不另立开放式验证计划；后续仍以具体实际问题或明确功能需求为范围。当前状态及近期实际证据见 `PROJECT_STATUS.md`、`CONSTRUCTION_REPORT.md`；唯一活动训练就绪清单见 `DEFERRED_VALIDATION.md`，逐轮旧记录由 Git 追溯。本包保留完整 Git 历史、测试与人工联调材料；目标 Windows/CUDA BF16 正式容量资源、工业训练与部署、实际 TensorBoard/第三方 PLY 仍需最终统一验收。
+正式接口见 [模型设计](RGFormer_DESIGN_v4.1.1.md) 和 [数据规范](RGFormer_DATA_SPEC_v1.1.1.md)。旧施工计划和 EC-432 施工报告保存在 Git 提交 1911244，可用 git show 读取。

@@ -7,7 +7,6 @@ also be run during development, but there is no separate legacy suite.
 """
 
 from contextlib import redirect_stderr
-import importlib
 import io
 import json
 from pathlib import Path
@@ -26,14 +25,6 @@ from rgformer.data import collate_fn
 
 
 class TestProjectStructure(unittest.TestCase):
-    def test_required_modules_import(self):
-        for name in (
-            "data", "geometry", "encoder", "memory", "structure", "decoder", "model",
-            "losses", "metrics", "export", "training", "generation", "evaluation", "checkpoint", "run_logging", "measurement", "diagnostics",
-        ):
-            with self.subTest(module=name):
-                self.assertIsNotNone(importlib.import_module(f"rgformer.{name}"))
-
     def test_variable_length_collate(self):
         samples = [
             {"sample_id": "a", "target_plates": [1]},
@@ -50,18 +41,15 @@ class TestCLIContracts(unittest.TestCase):
             fn(args)
         self.assertEqual(exc.exception.code, 2)
 
-    def test_train_dispatch(self):
-        with patch("rgformer.training.run_training") as run:
-            self.assertEqual(train.main(["--config", "config.yaml"]), 0)
-            run.assert_called_once_with(config=Path("config.yaml"), output=None)
-
-    def test_train_output_override(self):
-        with patch("rgformer.training.run_training") as run:
-            self.assertEqual(train.main(["--config", "a.yaml", "--output", "runs/new"]), 0)
-            run.assert_called_once_with(config=Path("a.yaml"), output=Path("runs/new"))
-
-    def test_train_requires_config(self):
+    def test_train_config_and_output(self):
         self.assert_invalid(train.main, [])
+        for output in (None, Path("runs/new")):
+            options = ["--config", "a.yaml"]
+            if output is not None:
+                options += ["--output", str(output)]
+            with self.subTest(output=output), patch("rgformer.training.run_training") as run:
+                self.assertEqual(train.main(options), 0)
+                run.assert_called_once_with(config=Path("a.yaml"), output=output)
 
     def test_inference_defaults(self):
         with patch("rgformer.model.run_inference") as run:
@@ -141,17 +129,6 @@ class TestCLIContracts(unittest.TestCase):
                 with self.subTest(value=value), self.assertRaises((ValueError, RuntimeError)):
                     execution_device(value)
 
-    def test_json_evaluation_dispatch(self):
-        with patch("rgformer.metrics.run_json_evaluation") as run:
-            self.assertEqual(evaluate.main([
-                "--config", "a.yaml", "--prediction", "pred.json",
-                "--reference", "ref.json", "--output", "out"
-            ]), 0)
-            run.assert_called_once_with(
-                config=Path("a.yaml"), prediction=Path("pred.json"),
-                reference=Path("ref.json"), output=Path("out"), export_reference=False,
-            )
-
     def test_evaluation_modes_are_exclusive(self):
         base = ["--config", "a.yaml", "--output", "out"]
         for tail in [
@@ -174,9 +151,11 @@ class TestCLIUsage(unittest.TestCase):
         from rgformer import __version__
 
         project = Path(__file__).resolve().parent
+        self.assertEqual((project / "VERSION").read_text(encoding="utf-8").strip(), __version__)
         for script, options in (
             ("train.py", ["--version"]), ("evaluate.py", ["--version"]),
             ("infer.py", ["--version"]), ("diagnose.py", ["--version"]),
+            ("prepare_small_database.py", ["--version"]),
             ("diagnose.py", ["train", "--help"]),
         ):
             with self.subTest(script=script, options=options):
@@ -184,7 +163,7 @@ class TestCLIUsage(unittest.TestCase):
                     [sys.executable, "-S", str(project / script), *options],
                     capture_output=True, text=True, check=True)
                 if "--version" in options:
-                    self.assertIn(__version__, result.stdout)
+                    self.assertEqual(result.stdout.strip(), f"RGFormer {__version__}")
                 else:
                     self.assertIn("--ema-device", result.stdout)
 

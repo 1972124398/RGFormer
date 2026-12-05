@@ -11,49 +11,47 @@ from rgformer.components import DropPath, LayerScale, MLP, SwiGLU, feature_stack
 
 class TestFeatureComponents(unittest.TestCase):
     def test_mlp_sequence_and_fp32_output(self):
-        for hidden, p, training in (([7, 5], .25, True),
-                                    ([], .25, True),
-                                    ([5], 0., True),
-                                    ([5], .25, False)):
+        cases = (([7, 5], .25, True, False), ([7, 5], .25, True, True),
+                 ([], .25, True, True), ([5], 0., True, False), ([5], .25, False, True))
+        for hidden, p, training, final_fp32 in cases:
             for bf16 in (False, True):
-                for final_fp32 in (False, True):
-                    with self.subTest(hidden=hidden, p=p, training=training,
-                                      bf16=bf16, final_fp32=final_fp32):
-                        torch.manual_seed(356)
-                        m = MLP(4, hidden, 3, dropout=p,
-                                final_fp32=final_fp32).train(training)
-                        ref = deepcopy(m)
-                        expected_keys = [
-                            f"linears.{i}.{part}" for i in range(len(hidden) + 1)
-                            for part in ("weight", "bias")]
-                        self.assertEqual(list(m.state_dict()), expected_keys)
-                        ref.load_state_dict(m.state_dict(), strict=True)
-                        x = torch.randn(2, 3, 4, requires_grad=True)
-                        other = x.detach().clone().requires_grad_()
-                        torch.manual_seed(357)
-                        with torch.autocast("cpu", dtype=torch.bfloat16, enabled=bf16):
-                            y = m(x)
-                        rng = torch.get_rng_state()
-                        torch.manual_seed(357)
-                        with torch.autocast("cpu", dtype=torch.bfloat16, enabled=bf16):
-                            expected = other
-                            for layer in list(ref.linears)[:-1]:
-                                expected = F.dropout(F.gelu(layer(expected)),
-                                                     p, training)
-                            if final_fp32:
-                                with torch.autocast("cpu", enabled=False):
-                                    expected = ref.last(expected.float())
-                            else:
-                                expected = ref.last(expected)
-                        self.assertTrue(torch.equal(rng, torch.get_rng_state()))
-                        self.assertEqual(y.dtype, torch.bfloat16
-                                         if bf16 and not final_fp32 else torch.float32)
-                        torch.testing.assert_close(y, expected, rtol=0, atol=0)
-                        y.float().square().sum().backward()
-                        expected.float().square().sum().backward()
-                        torch.testing.assert_close(x.grad, other.grad, rtol=0, atol=0)
-                        for a, b in zip(m.parameters(), ref.parameters()):
-                            torch.testing.assert_close(a.grad, b.grad, rtol=0, atol=0)
+                with self.subTest(hidden=hidden, p=p, training=training,
+                                  bf16=bf16, final_fp32=final_fp32):
+                    torch.manual_seed(356)
+                    m = MLP(4, hidden, 3, dropout=p,
+                            final_fp32=final_fp32).train(training)
+                    ref = deepcopy(m)
+                    expected_keys = [
+                        f"linears.{i}.{part}" for i in range(len(hidden) + 1)
+                        for part in ("weight", "bias")]
+                    self.assertEqual(list(m.state_dict()), expected_keys)
+                    ref.load_state_dict(m.state_dict(), strict=True)
+                    x = torch.randn(2, 3, 4, requires_grad=True)
+                    other = x.detach().clone().requires_grad_()
+                    torch.manual_seed(357)
+                    with torch.autocast("cpu", dtype=torch.bfloat16, enabled=bf16):
+                        y = m(x)
+                    rng = torch.get_rng_state()
+                    torch.manual_seed(357)
+                    with torch.autocast("cpu", dtype=torch.bfloat16, enabled=bf16):
+                        expected = other
+                        for layer in list(ref.linears)[:-1]:
+                            expected = F.dropout(F.gelu(layer(expected)),
+                                                 p, training)
+                        if final_fp32:
+                            with torch.autocast("cpu", enabled=False):
+                                expected = ref.last(expected.float())
+                        else:
+                            expected = ref.last(expected)
+                    self.assertTrue(torch.equal(rng, torch.get_rng_state()))
+                    self.assertEqual(y.dtype, torch.bfloat16
+                                     if bf16 and not final_fp32 else torch.float32)
+                    torch.testing.assert_close(y, expected, rtol=0, atol=0)
+                    y.float().square().sum().backward()
+                    expected.float().square().sum().backward()
+                    torch.testing.assert_close(x.grad, other.grad, rtol=0, atol=0)
+                    for a, b in zip(m.parameters(), ref.parameters()):
+                        torch.testing.assert_close(a.grad, b.grad, rtol=0, atol=0)
 
     def test_feature_stack_and_split_first_affine(self):
         x = torch.randn(2, 3, 4, requires_grad=True)

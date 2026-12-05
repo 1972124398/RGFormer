@@ -86,12 +86,12 @@ class TestPerformanceDiagnostics(unittest.TestCase):
         path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
         return path
 
-    def test_training_cli_prefix_and_real_generation(self):
+    def test_training_cli_prefix_and_profiled_generation(self):
         cfg = self._yaml()
         out = self.tmp / "train"
         self.assertEqual(diagnose.main(["train", "--config", str(cfg), "--output", str(out),
                                         "--device", "cpu", "--ema-device", "cpu",
-                                        "--timeout-seconds", "10"]), 0)
+                                        "--timeout-seconds", "10", "--profile-sdpa"]), 0)
         p = out / "performance.json"
         doc = json.loads(p.read_text(encoding="utf-8"))
         self.assertEqual(doc["status"], "completed")
@@ -103,6 +103,16 @@ class TestPerformanceDiagnostics(unittest.TestCase):
         self.assertEqual(doc["generation"]["termination"], "eos")
         self.assertEqual(doc["generation"]["decode_steps"], 1)
         self.assertEqual(doc["generation"]["accepted_plates"], 0)
+        update = next(row for row in doc["measurements"] if row["name"] == "training_update_1")
+        self.assertTrue(update["sdpa_profile_requested"])
+        self.assertEqual(set(update["sdpa_operator_events"]),
+                         {"train.encode", "train.decode", "train.backward"})
+        generation = doc["measurements"][-1]
+        self.assertEqual(set(generation["sdpa_operator_events"]),
+                         {"infer.encode", "infer.decode"})
+        for measurement, scope in ((update, "train.decode"), (generation, "infer.decode")):
+            self.assertTrue(any("scaled_dot_product" in event["operator"] and event["calls"] > 0
+                                for event in measurement["sdpa_operator_events"][scope]))
         self.assertEqual({x.name for x in out.iterdir()}, {"performance.json"})
         before = p.read_bytes()
         with self.assertRaises(FileExistsError):
@@ -131,23 +141,6 @@ class TestPerformanceDiagnostics(unittest.TestCase):
         self.assertEqual(failed["status"], "generation_failed")
         self.assertEqual(failed["generation"]["termination"], "timeout")
         self.assertFalse(failed["generation"]["normal_eos"])
-
-    def test_opt_in_sdpa_observes_actual_first_steps(self):
-        doc = run_training_diagnostic(config=self._yaml(), output=self.tmp / "profile",
-                                      device="cpu", ema_device="cpu",
-                                      profile_sdpa=True, timeout_seconds=10)
-        self.assertEqual(doc["status"], "completed")
-        update = next(r for r in doc["measurements"] if r["name"] == "training_update_1")
-        self.assertTrue(update["sdpa_profile_requested"])
-        self.assertEqual(set(update["sdpa_operator_events"]),
-                         {"train.encode", "train.decode", "train.backward"})
-        self.assertTrue(any("scaled_dot_product" in x["operator"] and x["calls"] > 0
-                            for x in update["sdpa_operator_events"]["train.decode"]))
-        generation = doc["measurements"][-1]
-        self.assertEqual(set(generation["sdpa_operator_events"]),
-                         {"infer.encode", "infer.decode"})
-        self.assertTrue(any("scaled_dot_product" in x["operator"] and x["calls"] > 0
-                            for x in generation["sdpa_operator_events"]["infer.decode"]))
 
     @unittest.skipUnless(torch.cuda.is_available(), "target CUDA unavailable")
     def test_cuda_actual_timing_and_peaks(self):

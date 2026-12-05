@@ -1,22 +1,8 @@
-# RGFormer 交付入口 · v4.1
+# RGFormer 0.1
 
-- 当前完整包：`v4.1.432 / EC-432`，计划外续作（单 checkpoint 多扫描批量独立推理）；R01–R80 / EC-351–430 原计划仍已结束。
-- 本轮输入 Git HEAD：`158f3afcd3efd50ee262c889c67f116346090bdd`（EC-431）。历史功能基线 EC-350：`05d1fa1b726ef958742b2fe87722c4c689797bdc`。
-- 下一步仍是目标机器和真实工业配对的统一联调；不自动建立 EC-433 或新的施工序列。若继续施工，限定具体缺陷或功能。当前状态见 `PROJECT_STATUS.md`；唯一活动待验清单为 `DEFERRED_VALIDATION.md`。
-- 正式规范：`RGFormer_DESIGN_v4.1.1.md`、`RGFormer_DATA_SPEC_v1.1.1.md`；已完成的施工路线：`RGFormer_CONSTRUCTION_PLAN_v4.1_80_ROUNDS.md`。
-
-## 后续真实训练问题的处理边界
-
-1. 优先实际功能、普通一阶梯度、真实学习、资源与易用性；只针对实测具体缺陷或用户明确的新功能施工，不再制造新的开放式工程验证计划。
-2. 保持正式模型与容量、完整自回归历史梯度、N+1 自身预测监督、D4/Hungarian、原生 AdamW/Weight EMA、EOS/失败语义、数据/评价/权重/输出契约。不以缩模型、截断历史、改变 EOS、伪造 best 或静默 CPU 回退换取成功。
-3. 现有核心回归入口 `python -m unittest -q test_core`；具体问题可直接运行相应 `tests.<module>` 或实际训练/部署入口。不新建第二套 legacy 验收或复活退役补偿/高阶 AD 后端。
-4. 缺少 Windows/CUDA/工业数据/依赖时如实记录，不虚构实测；人工 S=1、变长学习及默认容量 CPU 证据不外推工业泛化或 GPU 资源。真实未通过项不得计为成功。
-5. 若用户后续明确要求新版本，保留完整 Git 历史、源码、规范、配置、样例、现有测试和真实失败边界；更新版本及交接文件，交付完整 ZIP，不混入本地运行、缓存、真实数据或权重。
-
-## 最终交接入口
-
-- `README.md`：唯一使用指南，从安装、真实数据路径、诊断到正式训练、评价、独立推理。
-- `PROJECT_STATUS.md`：最终软件状态、已实测功能/学习及边界。
-- `CONSTRUCTION_REPORT.md`：EC-432 实际施工和验证记录；EC-431 原完整报告保存在输入提交 `158f3af`，R80 原完整报告保存在 `22f49f6`。
-- `DEFERRED_VALIDATION.md`：唯一目标环境与真实数据的待验清单。
-- 各轮历史功能与实测记录由完整 Git 历史恢复。
+- 使用说明见 README.md，当前版本验收见 PROJECT_STATUS.md，真实数据待验事项见 DEFERRED_VALIDATION.md。
+- 正式接口由 RGFormer_DESIGN_v4.1.1.md 与 RGFormer_DATA_SPEC_v1.1.1.md 定义。默认训练配置是 config.yaml，本机用 config.*.local.yaml 覆盖数据和资源参数。
+- 回归入口为 python -m unittest -q test_core。按具体问题可以运行 tests 下相应模块。保留普通一阶训练、数据读取、CUDA BF16、评价、权重发布及独立推理的覆盖。
+- 保持完整自回归历史梯度、N+1 自身预测监督、D4/Hungarian、原生 AdamW/Weight EMA、EOS 和失败语义。处理实际问题时沿用正式模型容量与输出约定。
+- 使用真实运行记录区分样例拟合、代表性工业短训和独立泛化。真实数据、环境安装目录、日志及权重放在本地，源码发布包保留 Git 历史。
+- EC-432 基线为 1911244。历史施工计划和施工报告可用 git show 从该提交读取。

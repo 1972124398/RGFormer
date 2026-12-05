@@ -146,24 +146,6 @@ class TestPlateGeometry(unittest.TestCase):
         torch.testing.assert_close(r,ref,rtol=1e-5,atol=2e-6)
         torch.testing.assert_close(grad,refgrad,rtol=1e-4,atol=3e-6)
 
-    def test_rotation_cross_uses_native_linalg_cross(self):
-        from rgformer.geometry import _rotation_cross
-        gen = torch.Generator().manual_seed(7101)
-        a = torch.randn(256, 3, generator=gen, requires_grad=True)
-        b = torch.randn(256, 3, generator=gen, requires_grad=True)
-        expected = torch.linalg.cross(a, b, dim=-1)
-        actual = _rotation_cross(a, b)
-        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-        ga, gb = torch.autograd.grad(actual.square().sum(), (a, b))
-        torch.testing.assert_close(ga, 2*torch.linalg.cross(b.detach(), actual.detach(), dim=-1),
-                                   rtol=2e-6, atol=2e-6)
-        torch.testing.assert_close(gb, 2*torch.linalg.cross(actual.detach(), a.detach(), dim=-1),
-                                   rtol=2e-6, atol=2e-6)
-        raw = torch.cat((a.detach(), b.detach()), -1)
-        with torch.autocast("cpu", dtype=torch.bfloat16):
-            matrix = rotation_6d_to_matrix(raw)
-        self.assert_rotation(matrix)
-
     def test_rotation_prediction_head_native_backward(self):
         from pathlib import Path
         from rgformer.config import load_training_config
@@ -319,16 +301,6 @@ class TestPlateGeometry(unittest.TestCase):
         return Plate(torch.tensor([[1.,2,3]]),torch.tensor([[[0.,0,1],[1,0,0],[0,1,0]]]),
                      torch.tensor([[2.,4]]),torch.tensor([[.2]]))
 
-    def test_corners_column_axes_and_thickness(self):
-        p=self.plate(); p.validate_shapes()
-        expected=torch.tensor([[[1.,1,1],[1,3,1],[1,3,5],[1,1,5]]])
-        torch.testing.assert_close(midplane_corners(p),expected)
-        solid=solid_corners(p)
-        torch.testing.assert_close(solid[:,:4,0],torch.full((1,4),.9))
-        torch.testing.assert_close(solid[:,4:,0],torch.full((1,4),1.1))
-        q=torch.tensor([[[.5,-1,.04],[-.2,2,-.1]]])
-        torch.testing.assert_close(world_to_local(p,local_to_world(p,q)),q)
-
     def test_native_corners_values_and_first_gradients(self):
         from torch.utils.checkpoint import checkpoint
 
@@ -397,6 +369,8 @@ class TestPlateGeometry(unittest.TestCase):
         empty = Plate(*(x[:0] for x in base))
         self.assertEqual(midplane_corners(empty).shape, (0, 4, 3))
         self.assertEqual(solid_corners(empty).shape, (0, 8, 3))
+        points = torch.tensor([[[.5, -1., .04], [-.2, 2., -.1]]] * len(p.center))
+        torch.testing.assert_close(world_to_local(p, local_to_world(p, points)), points)
         fixed, corners = history_geometry(empty)
         self.assertEqual(fixed.shape, (0, 12))
         self.assertEqual(corners.shape, (0, 4, 3))

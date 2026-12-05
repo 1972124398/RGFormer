@@ -1426,7 +1426,7 @@ class TestSnapshot(unittest.TestCase):
                     for key, expected in targets.items():
                         self.assertTrue(torch.equal(first["target_plates"][key], expected))
                     opts = load_training_config(ROOT/"configs/smoke.yaml")["loader"]
-                    opts = dict(opts,num_workers=1,persistent_workers=False,
+                    opts = dict(opts,num_workers=1,persistent_workers=True,
                                 pin_memory=False,prefetch_factor=1)
                     loader = DataLoader(ds,batch_sampler=[[0],[0],[0]],
                         multiprocessing_context="spawn",
@@ -1600,20 +1600,6 @@ class TestSnapshot(unittest.TestCase):
                 with self.assertRaisesRegex(data.DataError, "sample_id='sample_003'.*bad scan"):
                     dataset[2]
             dataset.close()
-
-    def test_spawn_worker(self):
-        c=load_training_config(ROOT/"configs/smoke.yaml")
-        with data.SnapshotIndex(DB) as index:
-            dataset=data.PlateDataset(index,16,32,10)
-            index.lookup(0)  # a live connection must not be pickled
-            opts=dict(c["loader"],num_workers=1,persistent_workers=False)
-            sampler=data.RandomBatchSampler(5,2,1,2,7,0)
-            expected=list(data.RandomBatchSampler(5,2,1,2,7,0))
-            loader=DataLoader(dataset,batch_sampler=sampler,multiprocessing_context="spawn",
-                              **data._loader_options(opts,data.derive_seed(7,"train_loader/stage/0")))
-            actual=[[r["sample_index"] for r in batch] for batch in loader]
-            self.assertEqual(actual,expected)
-
 
 class TestSampling(unittest.TestCase):
     def test_seed_and_sampler_exact(self):
