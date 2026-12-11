@@ -19,11 +19,11 @@ class GeometryEMA(nn.Module):
         super().__init__()
         self.enabled = cfg["enabled"]
         self.groups = groups
+        if not self.enabled:
+            return
         if groups < 1 or dim % groups:
             raise ValueError("EMA groups must divide residual channels")
         self.group_dim = dim // groups
-        if not self.enabled:
-            return
         self.shared = cfg["share_group_weights"]
         banks = 1 if self.shared else groups
         self.pointwise = nn.ModuleList(

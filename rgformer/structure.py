@@ -23,6 +23,7 @@ from .config import effective_module_gc
 from .convolution import ContinuousGeometryConvolution
 from .geometry_ema import GeometryEMA
 from .memory import MemoryBank
+from .measurement import current_encoding
 from .neighborhood import (_LayerContinuousGeometry,
                            _continuous_geometry_reusable,
                            _prepare_continuous_checkpoint_geometry)
@@ -245,14 +246,24 @@ class StructureEncoder(nn.Module):
                 observation_input = prepare_attention_features(
                     observation.features, observation.mask)
         z, u, mask = self.initial_tokens(observation, prepared_features=observation_input)
+        # Only the actual initial/updated states are measured. Layer-local
+        # residual checkpoint functions never write diagnostic evidence.
+        observer = current_encoding()
+        if observer is not None:
+            observer.observe_structure_state(z, u, mask, layer_index=None)
         if self.layers:
             cross_active = mask & observation_keys.has_key[:, None]
             message_chunk = compute["geometry_message_chunk"]
             attention_chunk = compute["attention_query_chunk"]
             replay = checkpoint_allowed(use_checkpoint)
-            for layer in self.layers:
+            for layer_index, layer in enumerate(self.layers):
                 z, u = layer(z, u, mask, observation.features, observation.xyz,
                              observation.mask, message_chunk, attention_chunk,
                              use_checkpoint=replay, observation_keys=observation_keys,
                              observation_input=observation_input, cross_active=cross_active)
-        return MemoryBank(self.output_norm(z), u, mask)
+                if observer is not None:
+                    observer.observe_structure_state(z, u, mask, layer_index=layer_index)
+        bank = MemoryBank(self.output_norm(z), u, mask)
+        if observer is not None:
+            observer.observe_structure_output(bank)
+        return bank

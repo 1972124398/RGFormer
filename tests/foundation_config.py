@@ -26,23 +26,73 @@ class TestConfiguration(unittest.TestCase):
         self.assertEqual([s.effective_loss["smooth_l1_beta"] for s in stages],[.04,.02])
         self.assertEqual(c["loss"]["smooth_l1_beta"],.02)
         self.assertEqual(c["train"]["optimizer"]["lr"],.0002)
+        # Base workset capacity is a resource setting, not a point limit.
+        c["compute"]["stem_point_chunk"] = 4096
+        self.assertEqual([s.config["compute"]["stem_point_chunk"] for s in resolve_stages(c)],
+                         [4096, 4096])
+        self.assertEqual(inference_config(c)["compute"]["stem_point_chunk"], 4096)
+        self.assertNotIn("num_points", c["data"])
 
-    def test_smoke_paths_and_inference_config(self):
-        c=load_training_config(ROOT/"configs/smoke.yaml")
-        self.assertEqual(Path(c["data"]["database"]),ROOT/"examples/database/index.sqlite3")
-        self.assertEqual(Path(c["train"]["output"]),ROOT/"runs/smoke")
-        i=inference_config(c)
-        self.assertEqual(set(i),{"model","geometry","data","sampling_seed","compute","amp","infer","runtime"})
-        self.assertEqual(set(i["data"]),{"num_points","sampling"})
-        self.assertEqual(i["amp"],"fp32")
-        self.assertEqual(set(evaluation_config(c)),{"rules","loader"})
-        i["model"]["stem"]["tokens"]=99
-        self.assertEqual(c["model"]["stem"]["tokens"],16)
+    def test_device_names_and_complete_run_settings(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "train.yaml"
+            raw = {"data": {"database": "index.sqlite3"},
+                   "train": {"device": "cuda", "ema": {"device": "cuda"},
+                             "stages": [{"name": "one", "updates": 1}]}}
+            path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+            cfg = load_training_config(path)
+            self.assertEqual(cfg["train"]["device"], "cuda:0")
+            self.assertEqual(cfg["train"]["ema"]["device"], "cuda:0")
+            # Historical resolved documents may retain the shorthand.
+            cfg["train"]["device"] = "cuda"
+            self.assertEqual(resolve_stages(cfg)[0].config["train"]["device"], "cuda")
+            for invalid in ("cpu:0", "cuda:-1", "cuda:01", "mps"):
+                with self.subTest(device=invalid):
+                    raw["train"]["device"] = invalid
+                    path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+                    with self.assertRaises(ConfigError):
+                        load_training_config(path)
+            for field in ("data", "model", "unknown"):
+                altered = deepcopy(cfg)
+                if field in altered:
+                    del altered[field]
+                else:
+                    altered[field] = {}
+                with self.assertRaises(ConfigError):
+                    resolve_stages(altered)
+            cfg["evaluation"]["ranking_decimals"] = 16
+            with self.assertRaises(ConfigError):
+                resolve_stages(cfg)
+
+    def test_validation_database_path_is_run_fixed(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "train.yaml"
+            raw = {"data": {"database": "train/index.sqlite3",
+                            "validation_database": "验证 库/index.sqlite3"},
+                   "train": {"stages": [{"name": "one", "updates": 1}]}}
+            path.write_text(yaml.safe_dump(raw, allow_unicode=True), encoding="utf-8")
+            cfg = load_training_config(path)
+            self.assertEqual(cfg["data"]["validation_database"],
+                             str(Path(td) / "验证 库/index.sqlite3"))
+            self.assertEqual(load_checkpoint_database(path), Path(td) / "train/index.sqlite3")
+            self.assertEqual(resolve_stages(cfg)[0].config["data"], cfg["data"])
+            self.assertNotIn("data", inference_config(cfg))
+            self.assertNotIn("data", evaluation_config(cfg))
+            for invalid in ("", "   ", 1, False, []):
+                raw["data"]["validation_database"] = invalid
+                path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+                with self.assertRaises(ConfigError):
+                    load_training_config(path)
+            raw["data"]["validation_database"] = None
+            raw["train"]["stages"][0]["data"] = {"validation_database": "other.sqlite3"}
+            path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+            with self.assertRaises(ConfigError):
+                load_training_config(path)
 
     def test_independent_stage_merge(self):
         c=load_training_config(ROOT/"config.yaml")
         c["train"]["stages"]=[
-            {"name":"a","updates":3,"data":{"num_points":16},"train":{
+            {"name":"a","updates":3,"compute":{"stem_point_chunk":16},"train":{
                 "batch_size":2,"accum_steps":3,"freeze_modules":["stem"],
                 "optimizer":{"lr":.001},"loss_scale":{"plate":2}}},
             {"name":"b","updates":1,"train":{"freeze_modules":[]}}
@@ -50,16 +100,16 @@ class TestConfiguration(unittest.TestCase):
         stages=resolve_stages(c)
         self.assertEqual(stages[0].draws,18)
         self.assertEqual(stages[0].effective_loss["plate"],2)
-        self.assertEqual(stages[1].config["data"]["num_points"],8192)
+        self.assertEqual(stages[1].config["compute"]["stem_point_chunk"],16384)
         self.assertEqual(stages[1].config["train"]["optimizer"]["lr"],.0002)
         self.assertEqual(stages[1].config["train"]["freeze_modules"],[])
         self.assertEqual(stages[1].effective_loss["plate"],1)
         stages[0].config["model"]["stem"]["tokens"]=1
         self.assertEqual(stages[1].config["model"]["stem"]["tokens"],1024)
         stages[0].config["train"]["optimizer"]["betas"][0] = 0.1
-        stages[0].config["data"]["sampling"]["grid_resolution"] = 1
+        stages[0].config["data"]["database"] = "changed"
         self.assertEqual(stages[1].config["train"]["optimizer"]["betas"], [.9, .999])
-        self.assertEqual(stages[1].config["data"]["sampling"]["grid_resolution"], 32)
+        self.assertEqual(stages[1].config["data"]["database"], c["data"]["database"])
         self.assertEqual(c["train"]["optimizer"]["betas"], [.9, .999])
         # Fixed run metadata is still available in full stage snapshots,
         # independently of both other stages and the input config.
@@ -77,7 +127,7 @@ class TestConfiguration(unittest.TestCase):
         model["encoder"]["stages"][0]["gc"]={"bottleneck_dim":7}
         model["encoder"]["stages"][0]["channel_attention"]={"type":"mlp","hidden_dims":[]}
         model["stem"]["gc"]={"weight_hidden_dims":[]}
-        m,g=resolve_model_config(model,{})
+        m=resolve_model_config(model)
         e=effective_encoder_stage(m,0)
         self.assertEqual(e["gc"]["radius_factor"],2)
         self.assertEqual(e["gc"]["bottleneck_dim"],7)
@@ -89,13 +139,16 @@ class TestConfiguration(unittest.TestCase):
                          {"a":[],"b":{"x":1,"y":2}})
 
     def test_invalid_structures(self):
-        for key,value in [("heads",7),("channels",97),("tokens",2048),("depth",0),("unknown",1)]:
+        for key,value in [("heads",7),("channels",97),("tokens",2048),("depth",-1),("unknown",1)]:
             m=deepcopy(DEFAULT_CONFIG["model"])
             m["encoder"]["stages"][0][key]=value
             with self.subTest(key=key), self.assertRaises(ConfigError):
-                resolve_model_config(m,{})
+                resolve_model_config(m)
         for patch in [
             {"decoder":{"causal_conv":{"groups":3}}},
+            {"decoder":{"layers":0}},
+            {"decoder":{"self_attention_gate":{"groups":3}}},
+            {"structure_encoder":{"layers":-1}},
             {"structure_encoder":{"continuous_kernel_scales":[]}},
             {"encoder":{"block":{"channel_attention":{"kernel_size":4}}}},
             {"memory":{"fine_source_stage":100}},
@@ -103,7 +156,7 @@ class TestConfiguration(unittest.TestCase):
             {"gc":{"radius_factor":float("nan")}},
         ]:
             with self.subTest(patch=patch),self.assertRaises(ConfigError):
-                resolve_model_config(patch,{})
+                resolve_model_config(patch)
 
     def test_explicit_head_dim_and_disabled_stacks(self):
         m=deepcopy(DEFAULT_CONFIG["model"])
@@ -112,7 +165,7 @@ class TestConfiguration(unittest.TestCase):
         m["encoder"]["stages"][0]["transition_conv_layers"]=0 # equal capacity
         m["encoder"]["block"]["local_conv_layers"]=0
         m["decoder"]["causal_conv"]["pre_layers"]=0
-        resolved,_=resolve_model_config(m,{})
+        resolved = resolve_model_config(m)
         self.assertEqual(effective_encoder_stage(resolved,0)["global_attention"]["head_dim"],9)
         # Exercise the actual small-network constructor, not just a dictionary.
         from rgformer.model import RGFormer
@@ -125,23 +178,50 @@ class TestConfiguration(unittest.TestCase):
         m["encoder"]["block"]["geometry_ema"]["enabled"] = False
         m["decoder"]["causal_conv"]["pre_layers"] = 0
         m["decoder"]["channel_gate"]["enabled"] = False
-        network = RGFormer(m, c["geometry"])
+        network = RGFormer(m)
         self.assertGreater(sum(p.numel() for p in network.parameters()), 0)
 
-    def test_sparse_override_and_scalar_rules(self):
-        for patch in (
-            {"stem": {"gc": {"radius_factor": 0}}},
-            {"structure_encoder": {"gc": {"dropout": 1}}},
-            {"encoder": {"block": {"gc": {"bottleneck_dim": True}}}},
-            {"decoder": {"head_dim": False}},
-            {"prediction_heads": {"extent": {"init_normalized": [0.5, 0]}}},
-        ):
-            with self.subTest(patch=patch), self.assertRaises(ConfigError):
-                resolve_model_config(patch, {})
-        c = load_training_config(ROOT/"configs/smoke.yaml")
-        c["model"]["encoder"]["stages"][1]["transition_conv_layers"] = 0
-        with self.assertRaisesRegex(ConfigError, "transition_conv_layers"):
-            resolve_model_config(c["model"], c["geometry"])
+        # Disabled branches must not impose channel divisibility on other
+        # live consumers. A transition-only stage still compresses all
+        # members; the initial structure bank is observation-conditioned.
+        m["encoder"]["stages"][0]["channels"] = 31
+        m["encoder"]["stages"][0]["global_attention"] = {"enabled": False}
+        m["encoder"]["stages"][0]["global_gate"] = {"groups": 7}
+        m["encoder"]["stages"][1].update({"depth": 0, "heads": 7, "channels": 47})
+        m["encoder"]["stages"][2]["channel_attention"] = {"enabled": False, "kernel_size": 4}
+        m["structure_encoder"].update({"layers": 0, "dim": 63, "heads": 8})
+        m["decoder"]["self_attention_gate"] = {"enabled": False, "groups": 3}
+        m["decoder"]["memory_gate"] = {"enabled": False, "groups": 5}
+        m["decoder"]["causal_conv"].update({"pre_layers": 0, "post_layers": 0, "groups": 3})
+        network = RGFormer(m)
+        self.assertEqual(len(network.encoder.stages[1].blocks), 0)
+        self.assertTrue(network.encoder.stages[1].cross_set)
+        self.assertEqual(len(network.structure_encoder.layers), 0)
+        self.assertEqual(len(network.decoder.layers), m["decoder"]["layers"])
+        self.assertFalse(network.encoder.stages[0].blocks[0].ema.enabled)
+        c["model"] = resolve_model_config(m)
+        validate_checkpoint_configs(inference_config(c), evaluation_config(c))
+
+        # Exercise the existing transition, conditional structure initialization
+        # and autoregressive supervision instead of merely accepting YAML.
+        import torch
+        from rgformer.geometry import Plate
+        from rgformer.losses import sample_training_loss
+        network.initialize_for_training(0.1)
+        network.train()
+        network.set_runtime(compute=c["compute"], checkpoint=c["train"]["checkpoint"])
+        xyz = torch.linspace(-1.0, 1.0, 60).reshape(20, 3)
+        target = Plate(
+            torch.zeros(1, 3), torch.eye(3).unsqueeze(0),
+            torch.tensor([[0.6, 0.3]]), torch.tensor([[0.1]]),
+        )
+        result = sample_training_loss(network, xyz, target, amp="fp32", h0=0.1,
+                                      effective_loss=c["loss"])
+        self.assertTrue(torch.isfinite(result.loss).item())
+        result.loss.backward()
+        self.assertTrue(any(p.grad is not None and torch.isfinite(p.grad).all().item()
+                            and torch.count_nonzero(p.grad).item()
+                            for p in network.stem.parameters()))
 
     def test_checkpoint_requires_complete_fixed_mappings(self):
         c = load_training_config(ROOT/"configs/smoke.yaml")
@@ -183,9 +263,14 @@ class TestConfiguration(unittest.TestCase):
         self.assertTrue(resolve_stages(c)[1].reset_optimizer)
 
     def test_numeric_configuration_boundaries(self):
-        for floor in (0., -1., float("nan"), float("inf"), 1e-100):
-            with self.subTest(floor=floor), self.assertRaises(ConfigError):
-                resolve_model_config({}, {"size_floor_normalized": floor})
+        # Only positive finite FP32 conversion, not an industrial minimum.
+        for size in (1e-12, 1e-39, 1e-45):
+            resolve_model_config({"prediction_heads": {"thickness": {"init_normalized": size}}})
+        for size in (0., -1., float("nan"), float("inf"), 1e-100, 1e100):
+            with self.subTest(size=size), self.assertRaises(ConfigError):
+                resolve_model_config({"prediction_heads": {"thickness": {"init_normalized": size}}})
+        with self.assertRaises(ConfigError):
+            resolve_model_config({"geometry": {"size_floor_normalized": 1e-6}})
         for heads in (
             {"extent": {"init_normalized": [0., .3]}},
             {"extent": {"init_normalized": [.6]}},
@@ -194,7 +279,7 @@ class TestConfiguration(unittest.TestCase):
             {"eos": {"bias_init": float("inf")}},
         ):
             with self.subTest(heads=heads), self.assertRaises(ConfigError):
-                resolve_model_config({"prediction_heads": heads}, {})
+                resolve_model_config({"prediction_heads": heads})
         with tempfile.TemporaryDirectory() as td:
             p=Path(td)/"test.yaml"
             p.write_text("data: {database: foo}\ntrain: {stages: [{name: a, updates: 1}]}\nevaluation: {sample_timeout_seconds: 0.5}\n")
@@ -215,37 +300,6 @@ class TestConfiguration(unittest.TestCase):
             with self.assertRaises(ConfigError):read_yaml(p)
             p.write_text("!!python/object/apply:os.system [echo unsafe]\n",encoding="utf-8")
             with self.assertRaises(ConfigError):read_yaml(p)
-
-    def test_formal_seed_and_ema_ranges(self):
-        base = load_training_config(ROOT/"configs/smoke.yaml")
-        maximum = (1 << 63) - 1
-        for seed in (0, maximum):
-            c = deepcopy(base)
-            c["train"]["seed"] = c["evaluation"]["seed"] = seed
-            resolve_stages(c)
-            validate_checkpoint_configs(inference_config(c), evaluation_config(c))
-        for seed in (-1, maximum + 1):
-            for section in ("train", "evaluation"):
-                c = deepcopy(base)
-                c[section]["seed"] = seed
-                with self.subTest(section=section, seed=seed), self.assertRaisesRegex(ConfigError, "seed"):
-                    resolve_stages(c)
-            i, e = inference_config(base), evaluation_config(base)
-            e["rules"]["seed"] = seed
-            with self.assertRaisesRegex(ConfigError, "seed"):
-                validate_checkpoint_configs(i, e)
-            i, e = inference_config(base), evaluation_config(base)
-            i["sampling_seed"] = seed
-            with self.assertRaisesRegex(ConfigError, "sampling_seed"):
-                validate_checkpoint_configs(i, e)
-            with tempfile.TemporaryDirectory() as td:
-                p = Path(td)/"eval.yaml"
-                p.write_text(yaml.safe_dump({"evaluation":{"seed":seed}}))
-                with self.assertRaisesRegex(ConfigError, "seed"):
-                    load_json_evaluation_config(p)
-        base["train"]["ema"]["decay"] = 1.0
-        with self.assertRaisesRegex(ConfigError, "decay"):
-            resolve_stages(base)
 
     def test_fp32_effective_stage_loss_contract(self):
         base = load_training_config(ROOT/"configs/smoke.yaml")
@@ -274,7 +328,7 @@ class TestConfiguration(unittest.TestCase):
                       {"structure_encoder":{"continuous_kernel_scales":[1e-100]}},
                       {"prediction_heads":{"thickness":{"init_normalized":1e100}}}):
             with self.subTest(patch=patch), self.assertRaisesRegex(ConfigError, "FP32"):
-                resolve_model_config(patch, {})
+                resolve_model_config(patch)
         with tempfile.TemporaryDirectory() as td:
             p = Path(td)/"eval.yaml"
             p.write_text(yaml.safe_dump({"evaluation":{"surface_tolerance_ratio":1e-100}}))

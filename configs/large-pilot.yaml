@@ -1,0 +1,119 @@
+# Short real-data pilot using the same large BF16 model as large-8gb.yaml.
+# 24 updates, raw fixed evaluation every 12 updates, EMA maintained.
+# Set actual data paths and device in a local copy; capacity is not guaranteed.
+data:
+  database: ../data/index.sqlite3
+loader:
+  num_workers: 1
+model:
+  stem:
+    dim: 128
+    input_projection_dim: 64
+  encoder:
+    stages:
+    - tokens: 1024
+      channels: 224
+      depth: 2
+      neighbors:
+      - 16
+      - 32
+      - 64
+      heads: 7
+    - tokens: 384
+      channels: 448
+      depth: 3
+      neighbors:
+      - 16
+      - 32
+      heads: 14
+    - tokens: 128
+      channels: 576
+      depth: 4
+      neighbors:
+      - 8
+      - 16
+      heads: 18
+  memory:
+    dim: 576
+    fusion_hidden_dims:
+    - 288
+  structure_encoder:
+    dim: 576
+    heads: 18
+    reference_init_hidden_dims:
+    - 288
+    reference_update_hidden_dims:
+    - 288
+  decoder:
+    dim: 576
+    heads: 18
+    history_encoder:
+      hidden_dims:
+      - 288
+      - 576
+    self_attention_gate:
+      hidden_dims:
+      - 288
+    cross_attention:
+      reference_hidden_dims:
+      - 288
+  prediction_heads:
+    shared_hidden_dims:
+    - 576
+    center:
+      hidden_dims:
+      - 576
+      - 288
+    rotation:
+      hidden_dims:
+      - 576
+      - 288
+    extent:
+      hidden_dims:
+      - 576
+      - 288
+    thickness:
+      hidden_dims:
+      - 288
+      - 144
+    eos:
+      hidden_dims:
+      - 288
+      - 144
+train:
+  output: ../runs/rgformer_real_pilot
+  stages:
+  - name: stage_1
+    updates: 24
+    train:
+      optimizer:
+        lr: 0.0001
+      scheduler:
+        warmup_ratio: 0.16666666666666666
+        min_lr_ratio: 0.25
+      smooth_l1_beta_multiplier: 2.0
+  device: cuda:0
+  amp: bf16
+  batch_size: 1
+  accum_steps: 2
+  checkpoint:
+    encoder: true
+    structure: true
+    decoder: true
+  ema:
+    enabled: true
+    decay: 0.997
+    update_every: 1
+    warmup_steps: 4
+    device: cuda:0
+  eval_every_updates: 12
+  save_every_updates: 5
+  log_every_updates: 1
+evaluation:
+  use_ema: false
+  sample_count: 8
+  sample_timeout_seconds: 45
+compute:
+  stem_point_chunk: 8192
+  geometry_message_chunk: 256
+  attention_query_chunk: 128

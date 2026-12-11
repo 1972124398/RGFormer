@@ -1,7 +1,9 @@
 """Incremental autoregressive decoder, DESIGN §4, §8.3.
 
-One token per invocation. All caches are immutable containers of tensors;
-no detach, in-place history writes, candidate acceptance or length limit.
+One token per invocation. Gradient-enabled decoding uses functional tensors.
+Eval sequences initialized without gradients use append-only prefix storage;
+only unused capacity may be written. No detach, overwrite of a logical
+prefix, candidate acceptance or history length limit.
 """
 from __future__ import annotations
 
@@ -20,31 +22,91 @@ from ._precision import fp32
 from .components import (GroupResidualGate, LayerScale, MLP, SwiGLU,
                          activation, feature_stack, four_corner_mean,
                          zero_invalid)
-from .geometry import Plate, history_geometry, parameterize_plate, size_initial_bias
-from .numeric_contract import require_fp32_scalar
+from .geometry import (Plate, history_geometry, parameterize_plate,
+                       size_initial_bias, stable_spatial_norm)
+from .numeric_contract import round_positive_fp32
 from .memory import LayerMemoryKV, Memory, MemoryBanks
 
 
+class _InferencePrefix:
+    """Paired append-only buffers with sequence axis -2.
+
+    K/V or center/normal views expose exactly the initialized prefix, never
+    spare capacity. At a fork (including retry of an old state), allocate
+    independent storage before appending. Growth copies only the live
+    prefix. No learned state is stored on a module.
+    """
+
+    def __init__(self):
+        self.buffers: tuple[torch.Tensor, torch.Tensor] | None = None
+        self.used = 0
+
+    def for_append(self, length: int) -> _InferencePrefix:
+        # A retained older state may be decoded again with a different
+        # ADD. Never overwrite an already published slot in its storage.
+        if self.used != length or (
+                self.buffers is not None and length == self.buffers[0].shape[-2]):
+            return _InferencePrefix()
+        return self
+
+    def append(self, previous, current):
+        """Append one row, after for_append has selected writable storage."""
+        length = previous[0].shape[-2]
+        if length and any(old.dtype != new.dtype for old, new in zip(previous, current)):
+            raise ValueError("inference cache requires a consistent sequence precision")
+        buffers = self.buffers
+        if buffers is None:
+            # No configured sequence maximum. Allocate at the actual
+            # projection dtype/device, not the initial empty-bank dtype.
+            capacity = max(4, 2 * length)
+            buffers = tuple(new.new_empty((*new.shape[:-2], capacity, new.shape[-1]))
+                            for new in current)
+            if length:
+                for buf, old in zip(buffers, previous):
+                    buf[..., :length, :].copy_(old)
+        for buf, new in zip(buffers, current):
+            buf[..., length:length+1, :].copy_(new)
+        # Publish only after both writes. If a later layer/step fails,
+        # earlier logical prefixes remain valid; retry forks as needed.
+        self.buffers = buffers
+        self.used = length + 1
+        return tuple(buf[..., :self.used, :] for buf in buffers)
+
+
 class LayerState(NamedTuple):
-    """One layer's live K/V prefix and each causal unit's input suffix."""
+    """One layer's logical K/V prefix and each causal unit's input suffix."""
     key: torch.Tensor
     value: torch.Tensor
     pre_conv: tuple[torch.Tensor, ...]
     post_conv: tuple[torch.Tensor, ...]
+    prefix: _InferencePrefix | None = None
 
 
 class DecodeState(NamedTuple):
-    """Functional sequence state: BOS counts in K/V, never in geometry."""
+    """Sequence state: BOS counts in K/V, never in geometry.
+
+    The tensors are read-only to callers. Inference storage is private to
+    the sequence; the state can be branched without changing old values.
+    """
     layers: tuple[LayerState, ...]
     centers: torch.Tensor  # [B,t,3], excluding BOS
     normals: torch.Tensor  # [B,t,3], excluding BOS
     next_index: int
+    memory: Memory
+    geometry_prefix: _InferencePrefix | None = None
+    inference_mode: bool = False
 
 
 class DecodeOutput(NamedTuple):
     geometry_raw: torch.Tensor  # [B,12], FP32
     plate: Plate
     eos_logits: torch.Tensor    # [B], FP32
+
+
+class EncodedHistory(NamedTuple):
+    """One accepted plate's live feature token and actual column normal."""
+    token: torch.Tensor   # [B,D], ordinary feature precision
+    normal: torch.Tensor  # [B,3], FP32, never canonicalized
 
 
 class HistoryEncoder(nn.Module):
@@ -59,15 +121,14 @@ class HistoryEncoder(nn.Module):
     def _encode_fields(self, center, rotation, extent, thickness):
         # FP32 invariant geometry, corner encoding and mean/max pooling.
         # Only the pooled ordinary history MLP uses feature autocast/dropout.
-        plate = Plate(center, rotation, extent, thickness)
         with fp32(center):
-            fixed, corners = history_geometry(plate)
+            fixed, corners, normal = history_geometry(center, rotation, extent, thickness)
             encoded = self.corners(corners)
             pooled = torch.cat((fixed, four_corner_mean(encoded),
                                 encoded.amax(dim=-2)), dim=-1)
-        return self.history(pooled)
+        return self.history(pooled), normal
 
-    def forward(self, plate: Plate, *, use_checkpoint=False):
+    def forward(self, plate: Plate, *, use_checkpoint=False) -> EncodedHistory:
         fields = plate.tensors()
         # The previously accepted plate is still live geometry. Explicit
         # tensor inputs avoid hiding it inside a changing decode state or
@@ -76,9 +137,11 @@ class HistoryEncoder(nn.Module):
         if (checkpoint_allowed(use_checkpoint)
                 and (any(x.requires_grad for x in fields)
                      or any(p.requires_grad for p in self.parameters()))):
-            return checkpoint(self._encode_fields, *fields,
-                              use_reentrant=False, preserve_rng_state=True)
-        return self._encode_fields(*fields)
+            token, normal = checkpoint(self._encode_fields, *fields,
+                                       use_reentrant=False, preserve_rng_state=True)
+        else:
+            token, normal = self._encode_fields(*fields)
+        return EncodedHistory(token, normal)
 
 
 def sinusoidal_position(index: int, dim: int, like: torch.Tensor):
@@ -95,13 +158,14 @@ def history_relations(centers: torch.Tensor, normals: torch.Tensor):
 
     BOS is not a geometric plate; its bias is inserted by each layer.
     The displacement and all three dot products use the stored FP32
-    geometry directly, with native autograd through the entire prefix.
+    geometry directly. Stable Euclidean distance and the absolute
+    projections keep live gradients through the entire prefix.
     """
     with fp32(centers):
         c, n = centers.float(), normals.float()
         ni = n[:, -1:, :]
         delta = c - c[:, -1:, :]
-        distance = torch.linalg.vector_norm(delta, dim=-1, keepdim=True)
+        distance = stable_spatial_norm(delta, keepdim=True)
         alignment = (ni * n).sum(dim=-1, keepdim=True).abs()
         from_current = (ni * delta).sum(dim=-1, keepdim=True).abs()
         # |n_j dot (c_i - c_j)| = |n_j dot delta|. Avoid materializing
@@ -201,13 +265,27 @@ class HistoryAttention(nn.Module):
             bias = self.relation(relations.float()).transpose(1, 2).unsqueeze(2)
             return torch.cat((bos, bias), dim=-1).to(dtype)
 
-    def forward(self, x, old_k, old_v, relations):
+    def forward(self, x, old_k, old_v, relations, *, prefix=None):
+        # A single query reads exactly [BOS, P1, ..., current]. Never use
+        # a triangular SDPA mask here: its single row would hide the past.
+        # An enabled relation bias must describe every non-BOS key, not
+        # broadcast a BOS-only (or incomplete) mask over a longer prefix.
+        past = old_k.shape[-2]
+        if x.shape[1] != 1:
+            raise ValueError("incremental history attention requires one token")
+        if self.relation is not None and (
+                (past == 0 and relations is not None)
+                or (past > 0 and (relations is None or
+                                  relations.shape != (x.shape[0], past, 7)))):
+            raise ValueError("history relations must cover the entire non-BOS prefix")
         q = self.heads_view(self.q(x))
         k = self.heads_view(self.k(x))
         v = self.heads_view(self.v(x))
         # The empty initial caches carry no precision assumptions. In an
         # actual sequence every later K/V shares the caller's autocast dtype.
-        if old_k.shape[-2]:
+        if prefix is not None:
+            k, v = prefix.append((old_k, old_v), (k, v))
+        elif past:
             k = torch.cat((old_k, k), dim=-2)
             v = torch.cat((old_v, v), dim=-2)
         bias = self.relation_mask(relations, x.shape[0], q.dtype)
@@ -242,6 +320,10 @@ class MemoryRead(nn.Module):
         if key_layout is None:
             key_layout = prepare_attention_keys(
                 bank.xyz, bank.mask, spatial_bias=self.reference is not None)
+        # Both the learned reference and the projected read consume the
+        # exact same active queries, also when spatial bias is disabled.
+        if active is None:
+            active = query_mask & key_layout.has_key[:, None]
         pos = None
         if self.reference is not None:
             # The query-reference MLP is a feature projection; the spatial
@@ -249,11 +331,10 @@ class MemoryRead(nn.Module):
             # Empty memory and padding queries have no read/reference
             # contribution. A late position mask cannot protect hidden MLP
             # activations or Linear weight gradients from ignored values.
-            if active is None:
-                active = query_mask & key_layout.has_key[:, None]
             pos = self.reference(x, valid=active).float()
         return self.attention.attend_projected(x, pos, query_mask,
-            bank.xyz, bank.mask, kv, query_chunk=query_chunk, key_layout=key_layout)
+            bank.xyz, bank.mask, kv, query_chunk=query_chunk, key_layout=key_layout,
+            _active_query_mask=active)
 
 
 class DecoderBlock(nn.Module):
@@ -297,13 +378,14 @@ class DecoderBlock(nn.Module):
             self.observation_read.project(banks.observation, use_checkpoint=use_checkpoint,
                                           prepared_features=observation_features))
 
-    def initial_state(self, kv):
+    def initial_state(self, kv, *, buffered=False):
         k, v = kv.structure
         b = k.shape[0]
         shape = (b, self.self_attention.heads, 0, self.self_attention.head_dim)
         return LayerState(k.new_empty(shape), v.new_empty(shape),
                           tuple(unit.empty(b, k) for unit in self.pre_conv),
-                          tuple(unit.empty(b, k) for unit in self.post_conv))
+                          tuple(unit.empty(b, k) for unit in self.post_conv),
+                          _InferencePrefix() if buffered else None)
 
     @staticmethod
     def _conv_stack(x, modules, caches):
@@ -339,7 +421,11 @@ class DecoderBlock(nn.Module):
             x = self._residual(x, self.channel_gate(y), self.pre_scale)
 
         normalized = self.self_norm(x)
-        y, k, v = self.self_attention(normalized, old.key, old.value, relations)
+        prefix = old.prefix
+        if prefix is not None:
+            prefix = prefix.for_append(old.key.shape[-2])
+        y, k, v = self.self_attention(normalized, old.key, old.value, relations,
+                                      prefix=prefix)
         x = self._residual(x, self.self_gate(normalized, y), self.self_scale)
 
         # A read with no valid keys contributes exactly zero. Isolate its
@@ -366,7 +452,7 @@ class DecoderBlock(nn.Module):
             x = self._residual(x, y, self.post_scale)
 
         x = self._residual(x, self.ffn(self.ffn_norm(x)), self.ffn_scale)
-        return x, LayerState(k, v, pre, post)
+        return x, LayerState(k, v, pre, post, prefix)
 
 
 class Decoder(nn.Module):
@@ -379,8 +465,10 @@ class Decoder(nn.Module):
         nn.init.normal_(self.bos, std=0.02)
         self.relation_enabled = cfg["relation_bias"]["enabled"]
         self.spatial_bias = cfg["cross_attention"]["spatial_bias"]
-        self.layers = nn.ModuleList(DecoderBlock(cfg, model_cfg["structure_encoder"]["dim"],
-                                                model_cfg["memory"]["dim"])
+        self._structure_dim = model_cfg["structure_encoder"]["dim"]
+        self._observation_dim = model_cfg["memory"]["dim"]
+        self.layers = nn.ModuleList(DecoderBlock(cfg, self._structure_dim,
+                                                self._observation_dim)
                                     for _ in range(cfg["layers"]))
         # All layers use this configured cache layout, although their
         # parameters and live cache tensors are independent. Resolve fixed
@@ -395,6 +483,22 @@ class Decoder(nn.Module):
     def prepare_memory(self, banks: MemoryBanks, *, use_checkpoint=False,
                        observation_keys=None, observation_features=None) -> Memory:
         """Prepare fixed reads; accept live inputs from the owning encoding only."""
+        # Check aligned bank metadata once, before K/V projection. The two
+        # capacities/widths are independent, but object rows and devices
+        # must agree. An all-false mask is legal; it is not an absent bank.
+        for name, bank, width in (
+                ("observation", banks.observation, self._observation_dim),
+                ("structure", banks.structure, self._structure_dim)):
+            f, xyz, mask = bank
+            if (f.ndim != 3 or f.shape[0] == 0 or f.shape[1] == 0
+                    or f.shape[2] != width
+                    or f.dtype not in (torch.float32, torch.bfloat16)
+                    or xyz.shape != (*f.shape[:2], 3) or xyz.dtype != torch.float32
+                    or mask.shape != f.shape[:2] or mask.dtype != torch.bool
+                    or any(t.device != self.bos.device for t in (f, xyz, mask))):
+                raise ValueError(f"invalid {name} memory bank metadata for Decoder")
+        if banks.observation.features.shape[0] != banks.structure.features.shape[0]:
+            raise ValueError("observation and structure memory must describe the same objects")
         # Bank positions/masks do not vary by layer or decode step.
         # Prepare once, before any per-step checkpoint frame, with live
         # gradients to continuous structure coordinates. Only the mask and
@@ -432,9 +536,14 @@ class Decoder(nn.Module):
             raise ValueError("memory does not match Decoder layer count")
         b = memory.observation.features.shape[0]
         empty = memory.observation.xyz.new_empty((b, 0, 3), dtype=torch.float32)
-        return DecodeState(tuple(layer.initial_state(kv)
+        # Root training can freeze a Decoder in eval mode: grad mode,
+        # not the module flag alone, decides whether buffering is safe.
+        buffered = not self.training and not torch.is_grad_enabled()
+        return DecodeState(tuple(layer.initial_state(kv, buffered=buffered)
                                  for layer, kv in zip(self.layers, memory.layer_kv)),
-                           empty, empty.clone(), 0)
+                           empty, empty.clone(), 0, memory,
+                           _InferencePrefix() if buffered else None,
+                           torch.is_inference_mode_enabled() if buffered else False)
 
     def _validate_step(self, memory, state, prev_plate):
         """Check caller-supplied metadata once, outside layer/checkpoint execution.
@@ -443,6 +552,12 @@ class Decoder(nn.Module):
         Guard the sequence prefix and fixed layout so zip cannot silently
         drop a layer/unit or consume a cache from the wrong position.
         """
+        if state.memory is not memory:
+            raise ValueError("decode state belongs to a different encoded memory")
+        buffered = state.geometry_prefix is not None
+        if buffered and (torch.is_grad_enabled() or self.training
+                         or torch.is_inference_mode_enabled() != state.inference_mode):
+            raise ValueError("buffered inference state requires the same no-gradient eval context")
         index = state.next_index
         b = memory.observation.features.shape[0]
         device = memory.observation.features.device
@@ -460,7 +575,8 @@ class Decoder(nn.Module):
         kv_shape = (b, self._heads, index, self._head_dim)
         conv_shape = (b, self.dim, self._conv_context if index else 0)
         for old in state.layers:
-            if (old.key.shape != kv_shape or old.value.shape != kv_shape
+            if ((old.prefix is not None) != buffered
+                    or old.key.shape != kv_shape or old.value.shape != kv_shape
                     or old.key.device != device or old.value.device != device
                     or old.key.dtype != old.value.dtype):
                 raise ValueError("historical K/V cache metadata does not match position")
@@ -477,14 +593,24 @@ class Decoder(nn.Module):
         index, b = self._validate_step(memory, state, prev_plate)
         use_checkpoint = checkpoint_allowed(use_checkpoint)
         centers, normals = state.centers, state.normals
+        geometry_prefix = state.geometry_prefix
         relations = None
         if prev_plate is None:
             token = self.bos[None].expand(b, -1)
         else:
-            token = self.history_encoder(prev_plate, use_checkpoint=use_checkpoint)
+            # Only the actual last ADD enters this branch. The normal
+            # returned by the history encoder is the same live view used
+            # for n n^T in the invariant token, not a reconstructed plate
+            # or a separately extracted/canonicalized orientation.
+            token, normal = self.history_encoder(prev_plate, use_checkpoint=use_checkpoint)
             with fp32(centers):
-                centers = torch.cat((centers, prev_plate.center[:, None, :]), dim=1)
-                normals = torch.cat((normals, prev_plate.rotation[:, None, :, 2]), dim=1)
+                if geometry_prefix is not None:
+                    geometry_prefix = geometry_prefix.for_append(centers.shape[1])
+                    centers, normals = geometry_prefix.append(
+                        (centers, normals), (prev_plate.center[:, None, :], normal[:, None, :]))
+                else:
+                    centers = torch.cat((centers, prev_plate.center[:, None, :]), dim=1)
+                    normals = torch.cat((normals, normal[:, None, :]), dim=1)
                 if self.relation_enabled:
                     # This shared FP32 geometry is built once per forward
                     # step, outside the independent learned layer reads.
@@ -522,7 +648,8 @@ class Decoder(nn.Module):
             else:
                 x, new = layer(*args)
             updated.append(new)
-        return x[:, 0], DecodeState(tuple(updated), centers, normals, index+1)
+        return x[:, 0], DecodeState(tuple(updated), centers, normals, index+1,
+                                    memory, geometry_prefix, state.inference_mode)
 
 
 class PredictionHeads(nn.Module):
@@ -531,9 +658,8 @@ class PredictionHeads(nn.Module):
     _HEAD_OUTPUTS = (("center", 3), ("rotation", 6), ("extent", 2),
                      ("thickness", 1), ("eos", 1))
 
-    def __init__(self, dim, cfg, geometry):
+    def __init__(self, dim, cfg):
         super().__init__()
-        self.size_floor = geometry["size_floor_normalized"]
         self.extent_init = tuple(cfg["extent"]["init_normalized"])
         self.thickness_init = cfg["thickness"]["init_normalized"]
         self.eos_bias = cfg["eos"]["bias_init"]
@@ -549,14 +675,13 @@ class PredictionHeads(nn.Module):
 
     @torch.no_grad()
     def initialize_for_training(self, h0: float):
-        h0 = require_fp32_scalar(h0, "h0", positive=True)
-        thick = max(h0, self.size_floor) if self.thickness_init is None else self.thickness_init
-        # The same floor and inverse apply to L, W and h. Prepare all
-        # three biases together, before changing any of the learned heads.
+        h0 = round_positive_fp32(h0, "h0")
+        thick = h0 if self.thickness_init is None else self.thickness_init
+        # Prepare all three inverse-Softplus biases before mutating any head.
+        # Explicit initial values follow the same positive FP32 contract.
         sizes = self.extent.last.bias.new_tensor((*self.extent_init, thick),
                                                 dtype=torch.float32)
-        extent_bias, thickness_bias = size_initial_bias(
-            sizes, self.size_floor).split((2, 1))
+        extent_bias, thickness_bias = size_initial_bias(sizes).split((2, 1))
         for name, _ in self._HEAD_OUTPUTS:
             nn.init.normal_(getattr(self, name).last.weight, std=0.001)
         nn.init.zeros_(self.center.last.bias)
@@ -573,15 +698,17 @@ class PredictionHeads(nn.Module):
                          self.extent(x), self.thickness(x)), dim=-1)
         return raw, self.eos(x).squeeze(-1)
 
+    def _predict(self, x) -> DecodeOutput:
+        raw, eos = self._predict_raw(x)
+        return DecodeOutput(raw, parameterize_plate(raw), eos)
+
     def forward(self, x, *, use_checkpoint=False) -> DecodeOutput:
-        # Recompute the shared and independent learned head activations,
-        # not the autoregressive action or the accepted geometry history.
-        # Keep raw/EOS outputs and native FP32 geometry parameterization
-        # live outside the frame; no history or prediction is detached.
+        # Rematerialize both learned head activations and the internal
+        # geometry parameterization (including the FP64 rotation work).
+        # Only the original raw/logit/Plate outputs cross the frame. Replay
+        # uses the same RNG and is not a second autoregressive action.
         if (checkpoint_allowed(use_checkpoint)
                 and (x.requires_grad or any(p.requires_grad for p in self.parameters()))):
-            raw, eos = checkpoint(self._predict_raw, x,
-                                  use_reentrant=False, preserve_rng_state=True)
-        else:
-            raw, eos = self._predict_raw(x)
-        return DecodeOutput(raw, parameterize_plate(raw, self.size_floor), eos)
+            return checkpoint(self._predict, x, use_reentrant=False,
+                              preserve_rng_state=True)
+        return self._predict(x)

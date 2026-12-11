@@ -1,10 +1,7 @@
-# Independent R32/R56/R76 S=1 learning diagnostic; raw evaluation, not production settings.
-# Original 100-update configuration; no production defaults or EOS changes.
+# Single-object learning diagnostic; raw evaluation, not production settings.
+# Explicit 100-update budget; no production defaults or EOS changes.
 data:
   database: ../examples/single_sample/index.sqlite3
-  num_points: 64
-  sampling:
-    grid_resolution: 32
 loader:
   num_workers: 0
   prefetch_factor: 2
@@ -273,8 +270,6 @@ model:
       hidden_dims:
       - 32
       bias_init: -2.0
-geometry:
-  size_floor_normalized: 1.0e-06
 loss:
   plate: 1.0
   eos: 0.1
@@ -312,9 +307,10 @@ train:
   loss_scale: {}
   smooth_l1_beta_multiplier: 1.0
   eval_every_updates: 20
+  save_every_updates: 10
   log_every_updates: 1
   seed: 42
-  output: ../runs/single_sample_r32
+  output: ../runs/single_sample
   stages:
   - name: single_sample_learning
     updates: 100
@@ -329,10 +325,10 @@ evaluation:
   sample_count: 1
   surface_grid_size: 8
   surface_tolerance_ratio: 0.01
-  volume_iou: false
+  volume_iou: true
   volume_samples_per_plate: 256
   sample_timeout_seconds: 10
-  ranking_decimals: 4
+  ranking_decimals: 2
   seed: 42
 runtime:
   sample_timeout_seconds: 10

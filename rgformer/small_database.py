@@ -1,16 +1,17 @@
-"""Prepare an independent 1–3 object paired snapshot for R77 learning."""
+"""Prepare an independent 1–3 object paired snapshot for learning diagnostics."""
 from __future__ import annotations
 
 from contextlib import closing
 from pathlib import Path
 import shutil
 import sqlite3
-import statistics
 import uuid
 
-from .data import read_geometry_json, read_xyz
+import numpy as np
 
-# The DATA_SPEC v1.1.1 schema, also used by examples/database/schema.sql.
+from .data import read_training_reference_thicknesses, read_xyz, valid_sample_id
+
+# The DATA_SPEC schema 1, also used by examples/database/schema.sql.
 _SCHEMA = """
 CREATE TABLE metadata (
     schema_version INTEGER PRIMARY KEY CHECK (schema_version = 1),
@@ -40,8 +41,8 @@ def prepare_small_database(output: Path, pairs) -> dict:
     if not 1 <= len(pairs) <= 3:
         raise ValueError("provide 1–3 explicit --pair ID SCAN MODEL entries")
     ids = [ident for ident, _, _ in pairs]
-    if any(not isinstance(i, str) or not i.strip() for i in ids):
-        raise ValueError("sample_id must be nonblank")
+    if any(not valid_sample_id(i) for i in ids):
+        raise ValueError("sample_id must be nonempty text without NUL")
     if len(set(ids)) != len(ids):
         raise ValueError("sample_id must be unique within the new snapshot")
 
@@ -63,20 +64,25 @@ def prepare_small_database(output: Path, pairs) -> dict:
             xyz = read_xyz(output / scan)
             point_count = int(xyz.shape[0])
             del xyz
-            reference = read_geometry_json(output / model, retain_patches=False)
-            # Same FP32 conversion as the training dataset; catch an unusable
-            # training reference here while retaining original FP64 statistics.
-            reference.training_tensors()
-            values = reference.parameters["thickness"].reshape(-1).tolist()
-            thicknesses.extend(values)
+            # One strict streaming read with the same FP32 conversion checks
+            # as the training dataset; retain only the original FP64 h values.
+            values = read_training_reference_thicknesses(output / model)
+            thicknesses.append(values)
             details.append({"sample_index": i, "sample_id": ident,
                             "point_count": point_count, "reference_count": len(values),
                             "scan": scan, "model": model})
             rows.append((i, ident, scan, model))
 
-        # Every reference plate has equal weight; FP32-trainable thicknesses
-        # are also safely within the FP64 range of statistics.median.
-        median = statistics.median(thicknesses)
+        # Every reference plate has equal weight. The private FP64 thickness
+        # vector can be partitioned in place; neither Python floats per plate
+        # nor sorted full geometry banks are needed. FP32-trainable values
+        # have ample FP64 range for the even-count arithmetic mean.
+        del values
+        all_thicknesses = (thicknesses[0] if len(thicknesses) == 1
+                           else np.concatenate(thicknesses))
+        thicknesses.clear()
+        median = float(np.median(all_thicknesses, overwrite_input=True))
+        del all_thicknesses
 
         # SQLite is written last; no index is published until all pairs exist.
         index = output / "index.sqlite3"

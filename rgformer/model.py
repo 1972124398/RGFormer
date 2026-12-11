@@ -6,8 +6,6 @@ or reference and does not automatically accept its own candidate.
 """
 from __future__ import annotations
 
-from pathlib import Path
-
 import torch
 from torch import nn
 
@@ -15,22 +13,27 @@ from ._activation_checkpoint import checkpoint_allowed
 from ._defaults import DEFAULT_CONFIG
 from .attention import prepare_attention_features, prepare_attention_keys
 from .config import resolve_model_config, validate_model_runtime, MODULE_GROUPS
-from .data import derive_seed
 from .decoder import Decoder, PredictionHeads, DecodeState, DecodeOutput
 from .encoder import Stem, Encoder, encode_observation_levels
 from .geometry import Plate
 from .memory import Memory, MemoryBanks, ObservationMemory
+from .measurement import geometry_encoding
 from .structure import StructureEncoder
 
 
 def _shared_observation_inputs(observation, structure_encoder, decoder):
     """Prepare the same live bank once for both attention consumers.
 
-    Standalone and zero-layer paths leave preparation to the actual reader.
+    A zero-layer Structure still reads the global observation mean.
+    Share its masked feature input with Decoder, without constructing
+    unused Structure attention keys. Standalone encoding owns its input.
     Bias-disabled readers share the mask metadata without retaining positions.
     """
-    if decoder is None or not structure_encoder.layers or not decoder.layers:
+    if decoder is None or not decoder.layers:
         return None, None, None
+    features = prepare_attention_features(observation.features, observation.mask)
+    if not structure_encoder.layers:
+        return None, None, features
     structure_bias = structure_encoder._spatial_bias
     decoder_bias = decoder.spatial_bias
     keys = prepare_attention_keys(
@@ -41,12 +44,11 @@ def _shared_observation_inputs(observation, structure_encoder, decoder):
         mask_only = keys._replace(positions=None)
         structure_keys, decoder_keys = ((keys, mask_only) if structure_bias
                                        else (mask_only, keys))
-    return structure_keys, decoder_keys, prepare_attention_features(
-        observation.features, observation.mask)
+    return structure_keys, decoder_keys, features
 
 
-def encode_memories(stem, encoder, memory, structure_encoder, points, point_mask, *,
-                    sampling_seed, grid_resolution, compute,
+def encode_memories(stem, encoder, memory, structure_encoder, xyz, *,
+                    compute,
                     checkpoint_encoder=False, checkpoint_structure=False,
                     decoder: Decoder | None = None, checkpoint_decoder=False
                     ) -> MemoryBanks | Memory:
@@ -57,27 +59,23 @@ def encode_memories(stem, encoder, memory, structure_encoder, points, point_mask
     per layer. Prepared inputs are sample-local and remain live across the
     two consumers, including non-reentrant checkpoint replay.
     """
-    if (points.ndim != 3 or points.shape[-1] != 3
-            or points.shape[0] == 0 or points.shape[1] == 0
-            or points.dtype != torch.float32 or point_mask.shape != points.shape[:2]
-            or point_mask.dtype != torch.bool or point_mask.device != points.device):
-        raise ValueError("expected FP32 [B,M,3] points and boolean [B,M] mask on one device")
-
-    levels = encode_observation_levels(
-        stem, encoder, points, point_mask, sampling_seed=sampling_seed,
-        grid_resolution=grid_resolution, compute=compute,
-        use_checkpoint=checkpoint_encoder)
-    observation = memory(levels, sampling_seed=sampling_seed,
-                         grid_resolution=grid_resolution, compute=compute,
-                         use_checkpoint=checkpoint_encoder)
-    del levels  # only the observation bank is needed after fusion
-    structure_keys, decoder_keys, observation_input = _shared_observation_inputs(
-        observation, structure_encoder, decoder)
-    structure = structure_encoder(
-        observation, compute=compute, use_checkpoint=checkpoint_structure,
-        observation_keys=structure_keys, observation_input=observation_input)
-    del structure_keys
-    banks = MemoryBanks(observation, structure)
+    # One diagnostic identity follows the actual observation all the way
+    # to both unprojected banks. Decoder projection is a separate consumer,
+    # and all per-residual replays happen outside this recording scope.
+    with geometry_encoding(scope="dual_memory"):
+        levels = encode_observation_levels(
+            stem, encoder, xyz, compute=compute,
+            use_checkpoint=checkpoint_encoder)
+        observation = memory(levels, compute=compute,
+                             use_checkpoint=checkpoint_encoder)
+        del levels  # only the observation bank is needed after fusion
+        structure_keys, decoder_keys, observation_input = _shared_observation_inputs(
+            observation, structure_encoder, decoder)
+        structure = structure_encoder(
+            observation, compute=compute, use_checkpoint=checkpoint_structure,
+            observation_keys=structure_keys, observation_input=observation_input)
+        del structure_keys
+        banks = MemoryBanks(observation, structure)
     if decoder is None:
         return banks
     return decoder.prepare_memory(
@@ -87,36 +85,37 @@ def encode_memories(stem, encoder, memory, structure_encoder, points, point_mask
 
 class RGFormer(nn.Module):
     """Fixed architecture with six disjoint parameter-owning submodules."""
-    def __init__(self, model: dict, geometry: dict):
+    def __init__(self, model: dict):
         super().__init__()
-        model, geometry = resolve_model_config(model, geometry)
+        model = resolve_model_config(model)
         self.stem = Stem(model)
         self.encoder = Encoder(model)
         self.memory = ObservationMemory(model)
         self.structure_encoder = StructureEncoder(model)
         self.decoder = Decoder(model)
         self.prediction_heads = PredictionHeads(model["decoder"]["dim"],
-                                                 model["prediction_heads"], geometry)
+                                                 model["prediction_heads"])
         # Runtime configuration is not part of the parameter/buffer state.
         # Training and deployment set it from effective/base config respectively.
         self.set_runtime(
-            sampling_seed=derive_seed(DEFAULT_CONFIG["train"]["seed"], "space_sampling"),
-            grid_resolution=DEFAULT_CONFIG["data"]["sampling"]["grid_resolution"],
             compute=DEFAULT_CONFIG["compute"],
             checkpoint={"encoder": False, "structure": False, "decoder": False})
 
-    def set_runtime(self, *, sampling_seed: int, grid_resolution: int,
-                    compute: dict, checkpoint: dict):
-        """Set execution-only settings at sequence/update boundaries.
+    def set_runtime(self, *, compute: dict, checkpoint: dict):
+        """Set numerical and execution settings at stage/deployment boundaries.
+
+        Complete raw observation and all Token center choices are independent
+        of training seeds and fixed sampling settings. Numerical compute options
+        can affect results; only resource settings that preserve the chosen
+        mathematics are interchangeable. This mapping is not a state_dict.
 
         Global FP32 matmul precision and per-sample autocast belong to the
         outer runner, not this module; no global RNG or mode changes here.
         """
-        validate_model_runtime(sampling_seed, grid_resolution, compute, checkpoint)
+        validate_model_runtime(compute, checkpoint)
         # All values in these two resolved mappings are immutable scalars.
         # Own just the mapping shells, not recursive copies of each value.
-        self._runtime = {"sampling_seed": sampling_seed, "grid_resolution": grid_resolution,
-                         "compute": dict(compute), "checkpoint": dict(checkpoint)}
+        self._runtime = {"compute": dict(compute), "checkpoint": dict(checkpoint)}
 
     def runtime_settings(self):
         """Independent snapshot suitable for restoring stage execution settings."""
@@ -137,16 +136,19 @@ class RGFormer(nn.Module):
         # children run in eval mode, but still need upstream gradients.
         return checkpoint_allowed(self.training and self._runtime["checkpoint"][name])
 
-    def encode(self, points: torch.Tensor, point_mask: torch.Tensor) -> Memory:
-        """Encode once and project each layer's two fixed K/V pairs once."""
+    def encode(self, xyz: torch.Tensor) -> Memory:
+        """Encode one complete CPU FP32 [N,3] object, then project fixed K/V once.
+
+        N is the actual record count. Only the compressed token banks
+        contain capacity padding; no raw point mask belongs to this API.
+        """
         runtime = self._runtime
         # Root mode controls all three requests; a frozen eval-mode child
         # must still be able to replay a live upstream input.
         return encode_memories(
             self.stem, self.encoder, self.memory, self.structure_encoder,
-            points, point_mask,
-            sampling_seed=runtime["sampling_seed"],
-            grid_resolution=runtime["grid_resolution"], compute=runtime["compute"],
+            xyz,
+            compute=runtime["compute"],
             checkpoint_encoder=self._checkpoint_enabled("encoder"),
             checkpoint_structure=self._checkpoint_enabled("structure"),
             decoder=self.decoder, checkpoint_decoder=self._checkpoint_enabled("decoder"))
@@ -156,27 +158,16 @@ class RGFormer(nn.Module):
 
     def decode_step(self, memory: Memory, state: DecodeState,
                     prev_plate: Plate | None = None) -> tuple[DecodeOutput, DecodeState]:
+        """Consume BOS or the latest committed own ADD, then propose one action.
+
+        The caller owns acceptance. A candidate is not history until the
+        next call receives it as prev_plate; this method never reads targets
+        or modifies an earlier Plate or the logical prefix of a DecodeState.
+        No-gradient eval states may share append-only capacity; states and
+        their encoded Memory belong to one sequence and one weight snapshot.
+        """
         use_checkpoint = self._checkpoint_enabled("decoder")
         features, new_state = self.decoder(
             memory, state, prev_plate, query_chunk=self._runtime["compute"]["attention_query_chunk"],
             use_checkpoint=use_checkpoint)
         return self.prediction_heads(features, use_checkpoint=use_checkpoint), new_state
-
-
-def run_inference(
-    *,
-    checkpoint: Path,
-    input_path: Path,
-    output: Path,
-    weights: str | None = None,
-    eos_threshold: float | None = None,
-    timeout_seconds: float | None = None,
-    device: str | torch.device = "cuda:0",
-    cancelled=None,
-):
-    """Independent deployment using the shared checkpoint and generator."""
-    from .inference import run_inference as deploy
-
-    return deploy(checkpoint=checkpoint, input_path=input_path, output=output,
-                  weights=weights, eos_threshold=eos_threshold,
-                  timeout_seconds=timeout_seconds, device=device, cancelled=cancelled)

@@ -26,7 +26,7 @@ Thumbs.db
 Desktop.ini
 
 # Real industrial datasets, generated outputs and model weights.
-# Keep the bundled examples/database and examples/geometry fixtures.
+# Keep the bundled artificial example fixtures, including all three SQLite indexes.
 # Place real data under data/ or outside the repository.
 /data/
 /database/
@@ -51,13 +51,17 @@ Desktop.ini
 *.sqlite3-shm
 *.db-wal
 *.db-shm
+*.sqlite-journal
+*.sqlite3-journal
+*.db-journal
 *.ply
 *.pcd
 *.las
 *.laz
 *.xyz
-!examples/database/index.sqlite3
-!examples/variable_length/index.sqlite3
+!/examples/database/index.sqlite3
+!/examples/single_sample/index.sqlite3
+!/examples/variable_length/index.sqlite3
 
 # Machine-specific YAML (local dataset paths and experiment settings)
 /config.local.yaml

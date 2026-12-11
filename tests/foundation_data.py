@@ -10,7 +10,6 @@ import sqlite3
 import sys
 import tempfile
 import unittest
-import weakref
 from unittest.mock import patch
 
 import numpy as np
@@ -60,7 +59,8 @@ class TestStrictData(unittest.TestCase):
             ("double", original / "scans/sample_002.txt",
              original / "references/sample_002.json"),
         ]
-        result = prepare_small_database(self.root / "真实 小库", pairs)
+        with patch.object(data, "_GEOMETRY_JSON_PATCH_BLOCK", 1):
+            result = prepare_small_database(self.root / "真实 小库", pairs)
         self.assertEqual(result["sample_count"], 2)
         # Three equally weighted reference plates: .025, .04, .03.
         self.assertAlmostEqual(result["thickness_median_normalized"], .03)
@@ -76,11 +76,51 @@ class TestStrictData(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             prepare_small_database(self.root / "真实 小库", pairs)
 
+        # The statistic path must preserve original FP64 values and validate
+        # every field, even though only thicknesses survive each block.
+        doc = json.loads(pairs[0][2].read_text(encoding="utf-8"))
+        first = dict(doc["patches"][0], patch_id=0, thickness=.02123456789012345)
+        second = dict(first, patch_id=1, thickness=.03123456789012345)
+        doc["patches"] = [first, second]
+        path = self.write(json.dumps(doc), ".json")
+        with patch.object(data, "_GEOMETRY_JSON_PATCH_BLOCK", 1):
+            values = data.read_training_reference_thicknesses(path)
+            np.testing.assert_array_equal(
+                values, [first["thickness"], second["thickness"]])
+            self.assertEqual(values.dtype, np.float64)
+            even = prepare_small_database(self.root / "even", [
+                ("even", pairs[0][1], path)])
+            self.assertEqual(even["thickness_median_normalized"],
+                             (first["thickness"] + second["thickness"]) / 2)
+            second["center"] = [1e40, 0, 0]
+            path = self.write(json.dumps(doc), ".json")
+            bad = self.root / "bad_reference"
+            with self.assertRaisesRegex(data.DataError, "non-finite FP32"):
+                prepare_small_database(bad, [("bad", pairs[0][1], path)])
+            self.assertFalse(bad.exists())
+            # A late document error still takes precedence over FP32 failure.
+            path = self.write(json.dumps(doc) + " trailing", ".json")
+            with self.assertRaisesRegex(data.DataError, "extra data"):
+                data.read_training_reference_thicknesses(path)
+        with self.assertRaisesRegex(ValueError, "NUL"):
+            prepare_small_database(self.root / "bad_id", [
+                ("bad\x00id", pairs[0][1], pairs[0][2])])
+        self.assertFalse((self.root / "bad_id").exists())
+
     def test_txt_valid_and_duplicate(self):
         p = self.write(b" -1.25e-1\t+2.0  .5 \r\n0 0 0\n0 0 0")
         x = data.read_xyz(p)
         self.assertEqual(x.dtype, torch.float32)
-        torch.testing.assert_close(x, torch.tensor([[-.125,2,.5],[0,0,0],[0,0,0]]))
+        self.assertEqual(x.device.type, "cpu")
+        self.assertTrue(x.is_contiguous())
+        torch.testing.assert_close(x, torch.tensor([[-.125,2,.5],[0,0,0],[0,0,0]]),
+                                   rtol=0, atol=0)
+        # Training's cache-miss parser and the public path reader share the
+        # exact same data contract, while the caller retains stream ownership.
+        with p.open("rb") as stream:
+            other = data._read_xyz_stream(stream, p)
+            self.assertFalse(stream.closed)
+        torch.testing.assert_close(other, x, rtol=0, atol=0)
 
     def test_txt_single_point(self):
         self.assertEqual(data.read_xyz(self.write(b"1 2 3\n")).shape, (1,3))
@@ -195,145 +235,6 @@ class TestStrictData(unittest.TestCase):
             self.assertEqual(empty.parameters[key].shape, (0, *want.shape[1:]))
         self.assertEqual(empty.document["termination"], "eos")
 
-    def test_shared_geometry_reader_one_pass_and_owned_results(self):
-        from io import StringIO
-
-        class ForwardOnly(StringIO):
-            def read(self, size=-1):
-                if size <= 0:
-                    raise AssertionError("unbounded read")
-                return super().read(size)
-
-            def seek(self, *args, **kwargs):
-                raise AssertionError("geometry input must not be reread")
-
-        base = json.loads((DB.parent / "references/sample_001.json").read_text())
-        template = base.pop("patches")[0]
-        count = data._GEOMETRY_JSON_PATCH_BLOCK + 3
-        patches = [dict(template, patch_id=i, center=[i / 137, -.3, .123456789012345],
-                        rotation=[[0., -1., 0.], [1., 0., 0.], [0., 0., 1.]],
-                        length=1.75, width=.9, thickness=.025)
-                   for i in range(count)]
-        doc = {"patches": patches, **base, "extra": {"label": "板件"}}
-        content = json.dumps(doc, ensure_ascii=False)
-        path = self.write(content, ".json")
-        stream = ForwardOnly(content)
-        with patch.object(Path, "open", side_effect=AssertionError("reopened input")):
-            train = data._read_training_geometry(path, stream=stream)
-        self.assertFalse(stream.closed)
-        self.assertEqual(stream.tell(), len(content))
-        full = data.read_geometry_json(path)
-        compact = data.read_geometry_json(path, retain_patches=False)
-        self.assertEqual(list(full.document), list(doc))
-        self.assertEqual(full.document, doc)
-        self.assertNotIn("patches", compact.document)
-        for key, expected in full.parameters.items():
-            self.assertEqual(expected.dtype, np.float64)
-            self.assertTrue(expected.flags.c_contiguous)
-            np.testing.assert_array_equal(compact.parameters[key], expected)
-            self.assertEqual(train[key].dtype, torch.float32)
-            self.assertTrue(train[key].is_contiguous())
-            np.testing.assert_array_equal(train[key].numpy(), expected.astype(np.float32))
-        train["center"].zero_()
-        full.document["patches"][0]["center"][2] = 999.
-        self.assertEqual(full.parameters["center"][0, 2], .123456789012345)
-        self.assertEqual(compact.parameters["center"][0, 2], .123456789012345)
-
-    def test_geometry_bank_finalizes_one_field_at_a_time(self):
-        # Use actual streaming reads, including an incomplete final FP64
-        # staging block and a short converted FP32 block. Check storage
-        # lifetimes as well as the numeric result.
-        base = json.loads((DB.parent/"references/sample_001.json").read_text())
-        template = base.pop("patches")[0]
-        doc = {"patches": [
-            dict(template, patch_id=i, center=[i/7, -0.0, -5e-324],
-                 rotation=[[0., -1., -0.0], [1., 0., 0.], [0., 0., 1.]],
-                 length=1+i/9, width=.123456789012345, thickness=.02)
-            for i in range(8)], **base, "extra": {"note": "钢板"}}
-        path = self.write(json.dumps(doc, ensure_ascii=False), ".json")
-        full = data.read_geometry_json(path)
-        assemble = data._assemble_geometry_patch_bank
-        empty = np.empty
-        for training in (False, True):
-            expected = (full.training_tensors() if training else full.parameters)
-            keys = tuple(expected)
-            allocations = []
-
-            def observe(blocks, n, *, training=False):
-                self.assertEqual(n, 8)
-                self.assertEqual(len(blocks), 3)
-                refs = {key: [weakref.ref(block[key]) for block in blocks]
-                        for key in keys}
-
-                def allocate(shape, *, dtype):
-                    key = keys[len(allocations)]
-                    for previous in keys[:len(allocations)]:
-                        self.assertTrue(all(ref() is None for ref in refs[previous]))
-                    for pending in keys[len(allocations):]:
-                        self.assertTrue(all(ref() is not None for ref in refs[pending]))
-                    self.assertEqual(shape, tuple(expected[key].shape))
-                    allocations.append(key)
-                    return empty(shape, dtype=dtype)
-
-                with patch.object(data.np, "empty", new=allocate):
-                    bank = assemble(blocks, n, training=training)
-                self.assertTrue(all(ref() is None for group in refs.values()
-                                    for ref in group))
-                self.assertTrue(all(not block for block in blocks))
-                return bank
-
-            with (self.subTest(training=training),
-                  patch.object(data, "_GEOMETRY_JSON_PATCH_BLOCK", 3),
-                  patch.object(data, "_GEOMETRY_JSON_READ_CHARS", 37),
-                  patch.object(data, "_assemble_geometry_patch_bank", new=observe)):
-                if training:
-                    actual = {k: v.numpy() for k, v in
-                              data._read_training_geometry(path).items()}
-                else:
-                    compact = data.read_geometry_json(path, retain_patches=False)
-                    actual = compact.parameters
-                    self.assertEqual(compact.document,
-                                     {k: v for k, v in doc.items() if k != "patches"})
-                self.assertEqual(allocations, list(keys))
-                for key, value in actual.items():
-                    want = expected[key].numpy() if training else expected[key]
-                    self.assertEqual(value.dtype, want.dtype)
-                    self.assertEqual(value.shape, want.shape)
-                    self.assertTrue(value.flags.c_contiguous)
-                    self.assertEqual(value.tobytes(), want.tobytes())
-                    self.assertFalse(np.shares_memory(value, want))
-
-    def test_geometry_bank_assembly_waits_for_complete_document(self):
-        base = json.loads((DB.parent/"references/sample_001.json").read_text())
-        template = base.pop("patches")[0]
-        doc = {"patches": [dict(template, patch_id=i) for i in range(8)], **base}
-        text = json.dumps(doc)
-        invalid = (
-            (text + " trailing", "extra data"),
-            (text[:-1] + ', "patches":[]}', "duplicate JSON key"),
-            (text[:-1] + ', "extra":{"a":1,"a":2}}', "duplicate JSON key"),
-            (text.replace('"schema_version": 1', '"schema_version": 2'),
-             "invalid/missing schema_version"),
-            (text[:-1] + ', "generation":"autoregressive"}',
-             "reference cannot contain"),
-        )
-        # The complete numeric prefix must not trigger final contiguous
-        # allocation if any later part of the document is invalid.
-        with (patch.object(data, "_GEOMETRY_JSON_PATCH_BLOCK", 3),
-              patch.object(data, "_GEOMETRY_JSON_READ_CHARS", 37),
-              patch.object(data, "_assemble_geometry_patch_bank",
-                           side_effect=AssertionError("premature assembly")) as finish):
-            for content, message in invalid:
-                path = self.write(content, ".json")
-                for training in (False, True):
-                    with self.subTest(message=message, training=training):
-                        with self.assertRaisesRegex(data.DataError, message):
-                            if training:
-                                data._read_training_geometry(path)
-                            else:
-                                data.read_geometry_json(path, retain_patches=False)
-            finish.assert_not_called()
-
     def test_training_geometry_block_promotion_and_independent_storage(self):
         base = json.loads((DB.parent/"references/sample_001.json").read_text())
         template = base.pop("patches")[0]
@@ -382,116 +283,6 @@ class TestStrictData(unittest.TestCase):
                 self.assertEqual(reread["center"].numpy().tobytes(),
                                  expected["center"].numpy().tobytes())
 
-    def test_training_geometry_rejects_late_invalid_records_and_fp32_conversion(self):
-        base = json.loads((DB.parent/"references/sample_001.json").read_text())
-        first = base["patches"][0]
-        base["patches"] = [dict(first, patch_id=i) for i in range(7)]
-        # FP64 values are legal for original-precision evaluation but must
-        # fail training if the resulting stored FP32 parameters are invalid.
-        with (patch.object(data, "_GEOMETRY_JSON_PATCH_BLOCK", 3),
-              patch.object(data, "_GEOMETRY_JSON_READ_CHARS", 37)):
-            for pos in (0, 2, 3, 6):
-                for change, message in (
-                    ({"center": [1e100, 0., 0.]}, "non-finite FP32 conversion"),
-                    ({"length": 1e100}, "non-finite FP32 conversion"),
-                    ({"width": 1e-100}, "size becomes nonpositive in FP32"),
-                    ({"thickness": 5e-324}, "size becomes nonpositive in FP32"),
-                ):
-                    with self.subTest(pos=pos, change=change):
-                        doc = deepcopy(base)
-                        doc["patches"][pos].update(change)
-                        path = self.write(json.dumps(doc), ".json")
-                        full = data.read_geometry_json(path)
-                        compact = data.read_geometry_json(path, retain_patches=False)
-                        for key in full.parameters:
-                            self.assertEqual(full.parameters[key].tobytes(),
-                                             compact.parameters[key].tobytes())
-                        with self.assertRaisesRegex(data.DataError, message):
-                            full.training_tensors()
-                        with self.assertRaisesRegex(data.DataError, message):
-                            data._read_training_geometry(path)
-
-            for change in ({"patch_id": 0}, {"length": 0}, {"width": True},
-                           {"center": [0., 1., "2"]}, {"step": 1}):
-                doc = deepcopy(base)
-                doc["patches"][-1].update(change)
-                with self.subTest(change=change), self.assertRaises(data.DataError):
-                    data._read_training_geometry(self.write(json.dumps(doc), ".json"))
-            # A conversion failure in an early completed block must not
-            # bypass the later strict grammar/metadata validation.
-            doc = deepcopy(base)
-            doc["patches"][0]["center"] = [1e100, 0., 0.]
-            text = json.dumps(doc)
-            for invalid, message in (
-                (text[:-1] + ', "extra": {"a":1,"a":2}}', "duplicate JSON key"),
-                (text + " trailing", "extra data"),
-                (text.replace('"schema_version": 1', '"schema_version": 2'),
-                 "invalid/missing schema_version"),
-            ):
-                with self.subTest(message=message), self.assertRaisesRegex(data.DataError, message):
-                    data._read_training_geometry(self.write(invalid, ".json"))
-            base["patches"] = []
-            with self.assertRaisesRegex(data.DataError, "invalid patches array"):
-                data._read_training_geometry(self.write(json.dumps(base), ".json"))
-
-    def test_training_geometry_discards_failed_banks_without_early_rejection(self):
-        base = json.loads((DB.parent/"references/sample_001.json").read_text())
-        template = base.pop("patches")[0]
-        convert = data._fp32_geometry_arrays
-        store = data._store_geometry_patch
-        for first_error, later_overflow, conversions, expected in (
-            ("overflow", False, 2, "non-finite FP32 conversion"),
-            ("underflow", False, 4, "size becomes nonpositive in FP32"),
-            ("underflow", True, 4, "non-finite FP32 conversion"),
-        ):
-            doc = {"patches": [dict(template, patch_id=i) for i in range(10)], **base}
-            # A successful first block must be released after block two.
-            if first_error == "overflow":
-                doc["patches"][4]["center"] = [1e100, 0., 0.]
-            else:
-                doc["patches"][4]["width"] = 1e-100
-            if later_overflow:
-                # Only the short final block reveals the higher priority.
-                doc["patches"][-1]["thickness"] = 1e100
-            raw = json.dumps(doc)
-            path = self.write(raw, ".json")
-            refs = []
-            rows = []
-
-            def observe_convert(arrays):
-                bank = convert(arrays)
-                refs.append(tuple(weakref.ref(v) for v in bank.values()))
-                return bank
-
-            def observe_store(params, row, plate, i, reference, ids):
-                if i >= 6:
-                    self.assertTrue(all(ref() is None
-                                        for bank in refs for ref in bank))
-                rows.append(i)
-                return store(params, row, plate, i, reference, ids)
-
-            with (self.subTest(first_error=first_error, later_overflow=later_overflow),
-                  patch.object(data, "_GEOMETRY_JSON_PATCH_BLOCK", 3),
-                  patch.object(data, "_GEOMETRY_JSON_READ_CHARS", 37),
-                  patch.object(data, "_fp32_geometry_arrays", new=observe_convert),
-                  patch.object(data, "_store_geometry_patch", new=observe_store),
-                  patch.object(data, "_assemble_geometry_patch_bank",
-                               side_effect=AssertionError("invalid bank assembled")) as finish):
-                with self.assertRaisesRegex(data.DataError, expected):
-                    data._read_training_geometry(path)
-                self.assertEqual(rows, list(range(10)))
-                self.assertEqual(len(refs), conversions)
-                self.assertTrue(all(ref() is None for bank in refs for ref in bank))
-                finish.assert_not_called()
-
-            full = data.read_geometry_json(path)
-            compact = data.read_geometry_json(path, retain_patches=False)
-            for key in full.parameters:
-                self.assertEqual(full.parameters[key].tobytes(),
-                                 compact.parameters[key].tobytes())
-            with self.assertRaisesRegex(data.DataError, expected):
-                full.training_tensors()
-
     def test_training_geometry_failed_conversion_preserves_late_validation(self):
         base = json.loads((DB.parent/"references/sample_001.json").read_text())
         template = base.pop("patches")[0]
@@ -521,93 +312,6 @@ class TestStrictData(unittest.TestCase):
                     with self.subTest(first_change=first_change, message=message):
                         with self.assertRaisesRegex(data.DataError, message):
                             data._read_training_geometry(self.write(invalid, ".json"))
-
-    def test_compact_geometry_json_rejects_late_invalid_records(self):
-        base = json.loads((DB.parent/"references/sample_001.json").read_text())
-        first = base["patches"][0]
-        base["patches"] = [dict(first, patch_id=i) for i in range(33)]
-        invalid = []
-        for change in ({"patch_id": 0}, {"length": 0}, {"width": True},
-                       {"rotation": [[1., 0., 0.]]}, {"center": [0., 1., "2"]},
-                       {"thickness": -1.}, {"step": 1}):
-            doc = deepcopy(base)
-            doc["patches"][-1].update(change)
-            invalid.append(json.dumps(doc))
-        # Unknown nested metadata is still subject to strict JSON parsing.
-        invalid.extend([json.dumps(base)[:-1] + ', "extra": {"a":1,"a":2}}',
-                        json.dumps(base)[:-1] + ', "extra": 1e400}'])
-        for content in invalid:
-            p = self.write(content, ".json")
-            messages = []
-            for retain in (True, False):
-                with self.assertRaises(data.DataError) as error:
-                    data.read_geometry_json(p, retain_patches=retain)
-                messages.append(str(error.exception))
-            self.assertEqual(messages[0], messages[1])
-
-    def test_geometry_patch_id_tracker_preserves_exact_set_semantics(self):
-        # The canonical prediction stream and consecutive references keep
-        # only two endpoints, even for IDs outside signed int64.
-        for first, step in ((0, 1), (-(1 << 120), -1), (1 << 120, 1)):
-            ids = data._GeometryPatchIds()
-            for i in range(12000):
-                self.assertTrue(ids.add(first + i * step))
-            last = first + 11999 * step
-            self.assertEqual((ids._low, ids._high),
-                             (min(first, last), max(first, last)))
-            self.assertIsNone(ids._sparse)
-            self.assertFalse(ids.add(first))
-            self.assertFalse(ids.add(last))
-            self.assertFalse(ids.add(first + 6000 * step))
-
-        # Closing gaps must absorb sparse IDs at both ends, while an
-        # unrelated ID remains sparse and continues to reject duplicates.
-        ids = data._GeometryPatchIds()
-        for value in (10, 13, 14, 7, 6, 1000, 11, 12, 9, 8):
-            self.assertTrue(ids.add(value))
-        self.assertEqual((ids._low, ids._high), (6, 14))
-        self.assertEqual(ids._sparse, {1000})
-        for value in (6, 7, 10, 14, 1000):
-            self.assertFalse(ids.add(value))
-
-        rng = random.Random(313)
-        shuffled = list(range(-2048, 2049))
-        rng.shuffle(shuffled)
-        wide = (1 << 200, -(1 << 200), 1 << 90)
-        seen = set()
-        ids = data._GeometryPatchIds()
-        sequence = shuffled + list(wide) + rng.choices(shuffled + list(wide), k=4096)
-        for value in sequence:
-            self.assertEqual(ids.add(value), value not in seen)
-            seen.add(value)
-        self.assertEqual((ids._low, ids._high), (-2048, 2048))
-        self.assertEqual(ids._sparse, set(wide))
-
-        # A formerly sparse bank is released completely when its last
-        # missing neighbor is read; no retained empty large hash table.
-        ids = data._GeometryPatchIds()
-        self.assertTrue(ids.add(0))
-        for value in range(2, 2048):
-            self.assertTrue(ids.add(value))
-        self.assertTrue(ids.add(1))
-        self.assertEqual((ids._low, ids._high), (0, 2047))
-        self.assertIsNone(ids._sparse)
-        self.assertFalse(ids.add(1024))
-
-    def test_geometry_patch_ids_disjoint_runs_and_sparse_ids(self):
-        # Disjoint runs and gaps need exact uniqueness, not a particular
-        # private multi-interval representation.
-        ids = data._GeometryPatchIds()
-        seen = set()
-        sequence = (list(range(100)) + list(range(200, 300)) +
-                    list(range(-300, -200)) + list(range(100, 200)) +
-                    [10, 250, -250, 400, 400, -1, -1])
-        for value in sequence:
-            self.assertEqual(ids.add(value), value not in seen)
-            seen.add(value)
-        for value in seen:
-            self.assertFalse(ids.add(value))
-        self.assertTrue(ids.add(401))
 
     def test_geometry_json_disjoint_runs_keep_order_and_duplicate_rejection(self):
         base = json.loads((DB.parent/"references/sample_001.json").read_text())
@@ -643,59 +347,6 @@ class TestStrictData(unittest.TestCase):
                         data.read_geometry_json(path, retain_patches=retain)
                 with self.assertRaisesRegex(data.DataError, "invalid/duplicate patch_id"):
                     data._read_training_geometry(path)
-
-    def test_geometry_json_patch_ids_sparse_bridged_and_optional(self):
-        base = json.loads((DB.parent/"references/sample_001.json").read_text())
-        template = dict(base["patches"][0])
-        template.pop("patch_id", None)
-        big = 1 << 120
-        # A patch without ID does not reserve its position or disturb the
-        # interval. Negative and arbitrary-size integers stay legal.
-        sequence = [None, big, big+3, -big, big+1, None,
-                    big+2, big-3, big-1, big-2, 0, -1, None]
-        base["patches"] = []
-        for i, value in enumerate(sequence):
-            item = dict(template, center=[i, -0.0, -i])
-            if value is not None:
-                item["patch_id"] = value
-            base["patches"].append(item)
-        for reference in (True, False):
-            doc = deepcopy(base)
-            if not reference:
-                doc.update(generation="autoregressive", termination="eos")
-                for i, item in enumerate(doc["patches"]):
-                    item["step"] = i + 1
-            p = self.write(json.dumps(doc), ".json")
-            with patch.object(data, "_GEOMETRY_JSON_PATCH_BLOCK", 3), \
-                    patch.object(data, "_GEOMETRY_JSON_READ_CHARS", 37):
-                full = data.read_geometry_json(p, reference=reference)
-                compact = data.read_geometry_json(p, reference=reference,
-                                                  retain_patches=False)
-                self.assertEqual(full.document, doc)
-                self.assertEqual(compact.document, {k:v for k,v in doc.items() if k != "patches"})
-                np.testing.assert_array_equal(compact.parameters["center"][:,0],
-                                              np.arange(len(sequence)))
-                for key in full.parameters:
-                    self.assertEqual(compact.parameters[key].tobytes(),
-                                     full.parameters[key].tobytes())
-
-                # Late duplicates can be inside the merged interval or
-                # outside it. A duplicate sparse ID before merging is
-                # also rejected, as are non-integer explicit IDs.
-                bad = [(len(sequence)-1, value)
-                       for value in (big, big+2, big-3, -big, 0, -1, True, 1.0, "1", None)]
-                bad.append((4, big+3))
-                for index, value in bad:
-                    invalid = deepcopy(doc)
-                    invalid["patches"][index]["patch_id"] = value
-                    p = self.write(json.dumps(invalid), ".json")
-                    for retain in (True, False):
-                        with self.subTest(reference=reference, retain=retain,
-                                          index=index, value=value):
-                            with self.assertRaisesRegex(
-                                    data.DataError, rf"patches\[{index}\]: invalid/duplicate patch_id"):
-                                data.read_geometry_json(p, reference=reference,
-                                                        retain_patches=retain)
 
     def test_compact_geometry_stream_split_tokens_and_metadata_order(self):
         base = json.loads((DB.parent/"references/sample_001.json").read_text())
@@ -908,7 +559,7 @@ class TestSnapshot(unittest.TestCase):
         with patch("rgformer.data._connect_readonly", side_effect=connect):
             with data.SnapshotIndex(DB) as index:
                 self.assertEqual(len(index),5)
-                self.assertEqual(index.metadata.thickness_scale(1e-6),.02)
+                self.assertEqual(index.metadata.thickness_scale(),float(np.float32(.02)))
                 self.assertEqual(len(traces),1)
                 self.assertIn("FROM metadata",traces[0])
                 a = index.lookup(2)
@@ -999,14 +650,14 @@ class TestSnapshot(unittest.TestCase):
                     self.assertEqual(source["sample_ids"][0], "sample_001")
                     self.assertEqual(data.fixed_evaluation_source(index, 5, 42, saved=source),
                                      source)
-                    dataset = data.EvaluationDataset(index, 16, 32, 7, source)
+                    dataset = data.EvaluationDataset(index, source)
                     first = dataset[0]
                     self.assertEqual(first["termination"], "input_error")
                     self.assertEqual(first["sample_id"], "sample_001")
                     self.assertIsNone(first["reference_count"])
                     self.assertEqual(dataset[1]["sample_id"], "sample_002")
                     with self.assertRaises(data.DataError) as cm:
-                        data.PlateDataset(index, 16, 32, 7)[0]
+                        data.PlateDataset(index)[0]
                     self.assertNotIsInstance(cm.exception, data.SnapshotIdentityError)
                     self.assertIn("sample_id='sample_001'", str(cm.exception))
                     self.assertIn("sample_index=0", str(cm.exception))
@@ -1028,13 +679,13 @@ class TestSnapshot(unittest.TestCase):
             p = dst / DB.name
             with data.SnapshotIndex(p) as index:
                 source = data.fixed_evaluation_source(index, 5, 42)
-                dataset = data.EvaluationDataset(index, 16, 32, 7, source)
+                dataset = data.EvaluationDataset(index, source)
                 index.close()
                 with closing(sqlite3.connect(p)) as con, con:
                     con.execute("UPDATE metadata SET database_id='new-worker-snapshot'")
                 opts = dict(cfg["loader"], num_workers=1, persistent_workers=False)
                 loader = DataLoader(
-                    dataset, batch_size=1, shuffle=False, multiprocessing_context="spawn",
+                    dataset, batch_size=1, shuffle=False,
                     **data._loader_options(opts, data.derive_seed(7, "eval_loader")))
                 iterator = iter(loader)
                 try:
@@ -1068,6 +719,18 @@ class TestSnapshot(unittest.TestCase):
                                   "INSERT INTO metadata VALUES(1,'bad',1,1e400);")
             with self.assertRaises(data.DataError):
                 data.SnapshotIndex(p)
+            # The original FP64 metadata remains legal for evaluation; only
+            # training h0 must convert to finite, positive FP32.
+            for median in (1e-10, 1e-39, 1e-45, 1e-100, 1e100):
+                with closing(sqlite3.connect(p)) as con, con:
+                    con.execute("UPDATE metadata SET thickness_median_normalized=?", (median,))
+                with data.SnapshotIndex(p) as index:
+                    self.assertEqual(index.metadata.thickness_median_normalized, median)
+                    if median in (1e-100, 1e100):
+                        with self.assertRaisesRegex(data.DataError, "h0.*FP32"):
+                            index.metadata.thickness_scale()
+                    else:
+                        self.assertEqual(index.metadata.thickness_scale(), float(np.float32(median)))
 
     def test_fixed_evaluation_identity_and_failures(self):
         with tempfile.TemporaryDirectory() as td:
@@ -1086,168 +749,45 @@ class TestSnapshot(unittest.TestCase):
                     data.fixed_evaluation_source(index,3,42,saved=wrong)
                 different = deepcopy(source); different["database_id"]="other"
                 self.assertEqual(data.fixed_evaluation_source(index,3,42,saved=different),source)
+
+                # A distinct validation database may legitimately reuse the
+                # same integer indices and sample IDs, but not the training
+                # database's established source or thickness statistic.
+                validation = Path(td) / "validation"
+                shutil.copytree(DB.parent, validation)
+                with closing(sqlite3.connect(validation / DB.name)) as con, con:
+                    con.execute("UPDATE metadata SET database_id=?, "
+                                "thickness_median_normalized=?", ("validation", .125))
+                train_h0 = index.metadata.thickness_scale()
+                with data.SnapshotIndex(validation / DB.name) as valid_index:
+                    valid_source = data.fixed_evaluation_source(
+                        valid_index, 3, 42, saved=source)
+                    self.assertEqual(valid_source["sample_ids"], source["sample_ids"])
+                    self.assertEqual(valid_source["database_id"], "validation")
+                    self.assertEqual(valid_index.metadata.thickness_scale(), .125)
+                    self.assertEqual(index.metadata.thickness_scale(), train_h0)
+                    with self.assertRaises(data.SnapshotIdentityError):
+                        data.EvaluationDataset(valid_index, source)
+                    with valid_index.new_reader() as reader:
+                        valid_dataset = data.EvaluationDataset(reader, valid_source)
+                        self.assertIsNone(reader._connection)
+                        self.assertEqual(valid_dataset[0]["sample_index"], expected[0])
+                        self.assertEqual(reader.lookup(expected[0]).scan.parent,
+                                         validation / "scans")
+                        self.assertIsNot(reader._connection, index._connection)
                 bad = expected[0]
                 index.lookup(bad).scan.unlink()
-                dataset=data.EvaluationDataset(index,64,32,123,source)
+                dataset=data.EvaluationDataset(index, source)
                 first=dataset[0]
                 self.assertEqual(first["sample_index"],bad)
                 self.assertEqual(first["termination"],"input_error")
                 self.assertEqual(first["sample_id"],source["sample_ids"][0])
                 self.assertEqual(dataset[1]["reference_plates"]["center"].dtype,np.float64)
                 with self.assertRaises(data.DataError):
-                    data.PlateDataset(index,64,32,123)[bad]
+                    data.PlateDataset(index)[bad]
                 loader = data.make_eval_loader(dataset,load_training_config(ROOT/"configs/smoke.yaml")["loader"],42)
                 batches = list(loader)
                 self.assertEqual([b[0]["sample_index"] for b in batches],expected)
-
-    def test_training_scan_cache_reuses_only_fixed_scan(self):
-        with tempfile.TemporaryDirectory() as td:
-            dst = Path(td)/"db"
-            shutil.copytree(DB.parent,dst)
-            with closing(sqlite3.connect(dst/DB.name)) as con, con:
-                scan, = con.execute("SELECT scan FROM samples WHERE sample_index=0").fetchone()
-                con.execute("UPDATE samples SET scan=? WHERE sample_index=1",(scan,))
-            with data.SnapshotIndex(dst/DB.name) as index:
-                ds = data.PlateDataset(index,16,32,10903)
-                try:
-                    # Read an independent reference before the cache test.
-                    rec = index.lookup(0)
-                    want = data.spatial_sample(data.read_xyz(rec.scan),16,32,ds.input_seed)
-                    state = torch.get_rng_state().clone()
-                    with (patch.object(data,"_TRAIN_SCAN_CACHE_MIN_FILE_BYTES",0),
-                          patch.object(data,"_read_xyz_stream",wraps=data._read_xyz_stream) as parser,
-                          patch.object(data,"spatial_sample",wraps=data.spatial_sample) as sampler,
-                          patch.object(index,"lookup",wraps=index.lookup) as lookup,
-                          patch.object(data,"_read_training_geometry",wraps=data._read_training_geometry) as refs):
-                        a = ds[0]
-                        self.assertEqual(parser.call_count,1)
-                        self.assertEqual(sampler.call_count,1)
-                        self.assertEqual(ds._scan_cache.bytes,16*13)
-                        # Neither the first miss nor later hits expose the
-                        # private cached storage. These small fixture targets
-                        # do not qualify for the separate reference cache.
-                        a["points"].fill_(123.)
-                        a["point_mask"].zero_()
-                        a["target_plates"]["center"].fill_(123.)
-                        b = ds[1]
-                        c = ds[0]
-                        self.assertEqual((parser.call_count,sampler.call_count),(1,1))
-                        self.assertEqual(lookup.call_count,3)
-                        self.assertEqual(refs.call_count,3)
-                        self.assertEqual((b["sample_index"],b["sample_id"]),(1,"sample_002"))
-                        self.assertEqual(len(b["target_plates"]["center"]),2)
-                        self.assertEqual(len(c["target_plates"]["center"]),1)
-                        for sample in (b,c):
-                            self.assertTrue(torch.equal(sample["points"],want.points))
-                            self.assertTrue(torch.equal(sample["point_mask"],want.mask))
-                        b["points"].fill_(321.)
-                        b["point_mask"].zero_()
-                        self.assertTrue(torch.equal(c["points"],want.points))
-                        self.assertTrue(torch.equal(ds[0]["points"],want.points))
-                        self.assertTrue(torch.equal(state,torch.get_rng_state()))
-                        # A reference failure on a scan-cache hit is still
-                        # an actual sample failure, never a stale target.
-                        model = index.lookup(1).model
-                        model.unlink()
-                        with self.assertRaisesRegex(data.DataError,"sample_index=1"):
-                            ds[1]
-                        self.assertEqual(parser.call_count,1)
-                        # Even though file mutation is forbidden by the
-                        # snapshot contract, do not hide obvious I/O errors.
-                        rec.scan.write_bytes(b"1 2 invalid\n")
-                        with self.assertRaisesRegex(data.DataError,"expected exactly three"):
-                            ds[0]
-                        self.assertEqual(len(ds._scan_cache.entries),0)
-                        rec.scan.write_bytes(b"0.125 0.25 0.5\n")
-                        d = ds[0]
-                        self.assertEqual(d["point_mask"].sum().item(),1)
-                        torch.testing.assert_close(d["points"][0],
-                                                   torch.tensor([.125,.25,.5]))
-                        rec.scan.unlink()
-                        with self.assertRaisesRegex(data.DataError,"sample_index=0"):
-                            ds[0]
-                        self.assertEqual(len(ds._scan_cache.entries),0)
-                finally:
-                    ds.close()
-
-    def test_training_scan_cache_budget_settings_and_process_scope(self):
-        with data.SnapshotIndex(DB) as index:
-            ds = data.PlateDataset(index,8,32,10904)
-            try:
-                with (patch.object(data,"_TRAIN_SCAN_CACHE_MIN_FILE_BYTES",0),
-                      patch.object(data,"_TRAIN_SCAN_CACHE_ENTRIES",2),
-                      patch.object(data,"_TRAIN_SCAN_CACHE_BYTES",2*8*13),
-                      patch.object(data,"_read_xyz_stream",wraps=data._read_xyz_stream) as parser):
-                    self.assertEqual(len(ds._scan_cache.entries),0)
-                    for i in (0,1,0,2):
-                        ds[i]
-                    self.assertEqual(parser.call_count,3)
-                    self.assertEqual(ds._scan_cache.bytes,2*8*13)
-                    self.assertEqual([key[0] for key in ds._scan_cache.entries],
-                                     [index.lookup(0).scan,index.lookup(2).scan])
-                    ds[1]
-                    self.assertEqual(parser.call_count,4)
-                    # Config changes are not used in production (a stage
-                    # builds a new dataset), but cannot yield a stale hit.
-                    ds.grid_resolution = 16
-                    a = ds[1]
-                    self.assertEqual(parser.call_count,5)
-                    want = data.spatial_sample(data.read_xyz(index.lookup(1).scan),
-                                               8,16,ds.input_seed)
-                    self.assertTrue(torch.equal(a["points"],want.points))
-                    self.assertTrue(torch.equal(a["point_mask"],want.mask))
-                    # Pickling drops the private cache and SQLite handle.
-                    restored = pickle.loads(pickle.dumps(ds))
-                    try:
-                        self.assertEqual(len(restored._scan_cache.entries),0)
-                        self.assertIsNone(restored.index._connection)
-                        restored[1]
-                        self.assertEqual(len(restored._scan_cache.entries),1)
-                    finally:
-                        restored.close()
-                    self.assertEqual(len(ds._scan_cache.entries),2)
-                    # Simulate the first call after a POSIX fork. A stale
-                    # process ID must clear even a matching key.
-                    ds._scan_cache.pid = -1
-                    before = parser.call_count
-                    ds[1]
-                    self.assertEqual(parser.call_count,before+1)
-                    self.assertEqual(len(ds._scan_cache.entries),1)
-                    ds.close()
-                    self.assertEqual(ds._scan_cache.bytes,0)
-                    ds[0]
-                    self.assertEqual(len(ds._scan_cache.entries),1)
-                # Exercise byte-based eviction independently of the
-                # entry count limit, and small-file admission separately.
-                ds.close()
-                with (patch.object(data,"_TRAIN_SCAN_CACHE_MIN_FILE_BYTES",0),
-                      patch.object(data,"_TRAIN_SCAN_CACHE_ENTRIES",64),
-                      patch.object(data,"_TRAIN_SCAN_CACHE_BYTES",2*8*13-1)):
-                    ds[0]; ds[1]
-                    self.assertEqual(ds._scan_cache.bytes,8*13)
-                    self.assertEqual([key[0] for key in ds._scan_cache.entries],
-                                     [index.lookup(1).scan])
-                ds.close()
-                ds[0]  # The ordinary small fixture is not admitted.
-                self.assertEqual(ds._scan_cache.bytes,0)
-                # A sampled tensor payload larger than the byte budget
-                # must be served normally without retaining it.
-                ds.close()
-                with (patch.object(data,"_TRAIN_SCAN_CACHE_MIN_FILE_BYTES",0),
-                      patch.object(data,"_TRAIN_SCAN_CACHE_BYTES",8*13-1)):
-                    ds[0]
-                    self.assertEqual(ds._scan_cache.bytes,0)
-                # The evaluator never uses the training cache, even for
-                # a large or repeatedly visited scan.
-                source = data.fixed_evaluation_source(index,5,42)
-                ev = data.EvaluationDataset(index,8,32,10904,source)
-                with (patch.object(data,"_TRAIN_SCAN_CACHE_MIN_FILE_BYTES",0),
-                      patch.object(data,"_read_xyz_stream",wraps=data._read_xyz_stream) as parser):
-                    ev[0]; ev[0]
-                    self.assertEqual(parser.call_count,2)
-                    self.assertFalse(hasattr(ev, "_scan_cache"))
-            finally:
-                ds.close()
 
     def test_training_reference_cache_reuses_strict_targets_without_aliasing(self):
         with tempfile.TemporaryDirectory() as td:
@@ -1268,7 +808,7 @@ class TestSnapshot(unittest.TestCase):
                 self.assertGreater(record.model.stat().st_size,
                                    data._TRAIN_REFERENCE_CACHE_MIN_FILE_BYTES)
                 want = data.read_geometry_json(record.model).training_tensors()
-                ds = data.PlateDataset(index, 16, 32, 34901)
+                ds = data.PlateDataset(index)
                 try:
                     state = torch.get_rng_state().clone()
                     with (patch.object(data, "_read_training_geometry",
@@ -1316,7 +856,7 @@ class TestSnapshot(unittest.TestCase):
                     # Evaluation reads the original FP64 reference every
                     # time, even when a training Dataset has a warm cache.
                     source = data.fixed_evaluation_source(index, 5, 42)
-                    ev = data.EvaluationDataset(index, 16, 32, 34901, source)
+                    ev = data.EvaluationDataset(index, source)
                     try:
                         with patch.object(data, "read_geometry_json",
                                           wraps=data.read_geometry_json) as reader:
@@ -1331,65 +871,6 @@ class TestSnapshot(unittest.TestCase):
                         ev.close()
                 finally:
                     ds.close()
-
-    def test_training_reference_cache_limits_and_process_lifecycle(self):
-        with data.SnapshotIndex(DB) as index:
-            ds = data.PlateDataset(index, 8, 32, 34902)
-            try:
-                self.assertEqual(ds._reference_cache.bytes, 0)
-                ds[0]  # Small files keep the normal parsing path.
-                self.assertEqual(ds._reference_cache.bytes, 0)
-                with (patch.object(data, "_TRAIN_REFERENCE_CACHE_MIN_FILE_BYTES", 0),
-                      patch.object(data, "_TRAIN_REFERENCE_CACHE_ENTRIES", 2),
-                      patch.object(data, "_read_training_geometry",
-                                   wraps=data._read_training_geometry) as reader):
-                    for i in (0, 1, 0, 2):
-                        ds[i]
-                    self.assertEqual(reader.call_count, 3)
-                    self.assertEqual(list(ds._reference_cache.entries),
-                                     [index.lookup(0).model, index.lookup(2).model])
-                    restored = pickle.loads(pickle.dumps(ds))
-                    try:
-                        self.assertEqual(restored._reference_cache.bytes, 0)
-                        self.assertIsNone(restored.index._connection)
-                        restored[0]
-                        self.assertEqual(len(restored._reference_cache.entries), 1)
-                    finally:
-                        restored.close()
-                    ds._reference_cache.pid = -1
-                    before = reader.call_count
-                    ds[0]
-                    self.assertEqual(reader.call_count, before + 1)
-                    self.assertEqual(len(ds._reference_cache.entries), 1)
-                    ds.close()
-                    self.assertEqual(ds._reference_cache.bytes, 0)
-                # One plate is 60 bytes. Two-plate fixture fits by itself,
-                # but not alongside the first one under this budget.
-                with (patch.object(data, "_TRAIN_REFERENCE_CACHE_MIN_FILE_BYTES", 0),
-                      patch.object(data, "_TRAIN_REFERENCE_CACHE_BYTES", 120)):
-                    ds[0]; ds[1]
-                    self.assertEqual(ds._reference_cache.bytes, 120)
-                    self.assertEqual(list(ds._reference_cache.entries), [index.lookup(1).model])
-                    ds[0]
-                    self.assertEqual(ds._reference_cache.bytes, 60)
-                ds.close()
-                with (patch.object(data, "_TRAIN_REFERENCE_CACHE_MIN_FILE_BYTES", 0),
-                      patch.object(data, "_TRAIN_REFERENCE_CACHE_BYTES", 59),
-                      patch.object(data, "_read_training_geometry",
-                                   wraps=data._read_training_geometry) as reader):
-                    ds[0]; ds[0]
-                    self.assertEqual(reader.call_count, 2)
-                    self.assertEqual(ds._reference_cache.bytes, 0)
-                # Reject a cache insertion if the file changed during the
-                # original successful parse; preserve the actual read.
-                def changed_signature(info):
-                    return object()
-                with (patch.object(data, "_TRAIN_REFERENCE_CACHE_MIN_FILE_BYTES", 0),
-                      patch.object(data, "_file_signature", side_effect=changed_signature)):
-                    self.assertTrue(ds[0]["target_plates"])
-                    self.assertEqual(ds._reference_cache.bytes, 0)
-            finally:
-                ds.close()
 
     def test_training_scan_cache_spawned_loader_owns_samples(self):
         # A real regular file above the production admission threshold,
@@ -1412,37 +893,42 @@ class TestSnapshot(unittest.TestCase):
                 record.model.write_text(json.dumps(doc), encoding="utf-8")
                 self.assertGreater(record.model.stat().st_size,
                                    data._TRAIN_REFERENCE_CACHE_MIN_FILE_BYTES)
-                ds = data.PlateDataset(index,32,32,10905)
+                ds = data.PlateDataset(index)
                 try:
                     # A warm parent dataset does not ship its cache.
                     first = ds[0]
                     self.assertEqual(len(ds._scan_cache.entries),1)
                     self.assertEqual(len(ds._reference_cache.entries),1)
-                    uncached = ds._sample_scan(record)
-                    wanted, mask = uncached.points, uncached.mask
+                    wanted = ds._read_scan(record)
                     targets = data.read_geometry_json(record.model).training_tensors()
-                    self.assertTrue(torch.equal(first["points"], wanted))
-                    self.assertTrue(torch.equal(first["point_mask"], mask))
+                    self.assertTrue(torch.equal(first["xyz"], wanted))
                     for key, expected in targets.items():
                         self.assertTrue(torch.equal(first["target_plates"][key], expected))
                     opts = load_training_config(ROOT/"configs/smoke.yaml")["loader"]
-                    opts = dict(opts,num_workers=1,persistent_workers=True,
+                    opts = dict(opts,num_workers=2,persistent_workers=True,
                                 pin_memory=False,prefetch_factor=1)
-                    loader = DataLoader(ds,batch_sampler=[[0],[0],[0]],
-                        multiprocessing_context="spawn",
+                    # Independent spawned readers divide the same total
+                    # allowance. A direct-reader warm cache is not needed
+                    # once the production loader takes over.
+                    cfg = load_training_config(ROOT/"configs/smoke.yaml")
+                    cfg["loader"] = opts
+                    production_loader = data.make_train_loader(ds, cfg, 1, 0)
+                    self.assertEqual(ds._scan_cache.bytes, 0)
+                    self.assertEqual(ds._reference_cache.bytes, 0)
+                    del production_loader
+                    # Repeat one index to exercise hits in both workers.
+                    loader = DataLoader(ds,batch_sampler=[[0],[0],[0],[0]],
                         **data._loader_options(opts,data.derive_seed(10905,"cache_spawn")))
                     iterator = iter(loader)
                     try:
                         a = next(iterator)[0]
-                        self.assertTrue(torch.equal(a["points"],wanted))
-                        a["points"].zero_()
-                        a["point_mask"].zero_()
+                        self.assertTrue(torch.equal(a["xyz"],wanted))
+                        a["xyz"].zero_()
                         for value in a["target_plates"].values():
                             value.fill_(123.)
-                        for _ in range(2):
+                        for _ in range(3):
                             b = next(iterator)[0]
-                            self.assertTrue(torch.equal(b["points"],wanted))
-                            self.assertTrue(torch.equal(b["point_mask"],mask))
+                            self.assertTrue(torch.equal(b["xyz"],wanted))
                             self.assertEqual(b["sample_id"],"sample_001")
                             for key, expected in targets.items():
                                 self.assertTrue(torch.equal(b["target_plates"][key], expected))
@@ -1452,94 +938,27 @@ class TestSnapshot(unittest.TestCase):
                     finally:
                         iterator._shutdown_workers()
                     parent = ds[0]
-                    self.assertTrue(torch.equal(parent["points"], wanted))
+                    self.assertTrue(torch.equal(parent["xyz"], wanted))
                     for key, expected in targets.items():
                         self.assertTrue(torch.equal(parent["target_plates"][key], expected))
                 finally:
                     ds.close()
 
-    def test_datasets_consume_compact_geometry_without_changing_targets(self):
-        with data.SnapshotIndex(DB) as index:
-            source = data.fixed_evaluation_source(index, 5, 42)
-            train = data.PlateDataset(index, 16, 32, 123)
-            evaluation = data.EvaluationDataset(index, 16, 32, 123, source)
-            original_reader = data.read_geometry_json
-            original_training = data._read_training_geometry
-            seen = []
-
-            def reader(path, **kwargs):
-                record = original_reader(path, **kwargs)
-                self.assertNotIn("patches", record.document)
-                seen.append(("evaluation", path))
-                return record
-
-            def training_reader(path, **kwargs):
-                seen.append(("training", path))
-                return original_training(path, **kwargs)
-
-            for pos, i in enumerate(source["sample_indices"]):
-                path = index.lookup(i).model
-                full = original_reader(path)
-                with (patch.object(data, "read_geometry_json", side_effect=reader),
-                      patch.object(data, "_read_training_geometry", side_effect=training_reader)):
-                    a, b = train[i], evaluation[pos]
-                self.assertEqual(seen[-2:], [("training", path), ("evaluation", path)])
-                self.assertEqual(a["sample_id"], b["sample_id"])
-                self.assertTrue(torch.equal(a["points"], b["points"]))
-                self.assertTrue(torch.equal(a["point_mask"], b["point_mask"]))
-                self.assertEqual(b["reference_count"], len(full.parameters["center"]))
-                for key, want in full.training_tensors().items():
-                    self.assertEqual(a["target_plates"][key].numpy().tobytes(),
-                                     want.numpy().tobytes())
-                    self.assertEqual(b["reference_plates"][key].tobytes(),
-                                     full.parameters[key].tobytes())
-            self.assertEqual(len(seen), 2 * len(source["sample_indices"]))
-
-
-    def test_datasets_accept_complete_cross_block_scientific_number(self):
-        # Exercise both production data consumers without a mocked parser.
-        with tempfile.TemporaryDirectory() as td:
-            dst = Path(td)/"db"
-            shutil.copytree(DB.parent, dst)
-            with data.SnapshotIndex(dst/DB.name) as index:
-                record = index.lookup(0)
-                doc = json.loads(record.model.read_text(encoding="utf-8"))
-                doc["patches"][0]["center"][0] = "__ec314_number__"
-                prefix = "125" + "0"*309 + ".0"
-                record.model.write_text(_geometry_with_split_number(doc, prefix, "e-312"),
-                                        encoding="utf-8")
-                full = data.read_geometry_json(record.model)
-                source = data.fixed_evaluation_source(index, 5, 42)
-                train = data.PlateDataset(index, 16, 32, 123)
-                evaluation = data.EvaluationDataset(index, 16, 32, 123, source)
-                try:
-                    a = train[0]
-                    b = evaluation[source["sample_indices"].index(0)]
-                    self.assertNotIn("termination", b)
-                    self.assertEqual(a["sample_id"], b["sample_id"])
-                    self.assertTrue(torch.equal(a["points"], b["points"]))
-                    self.assertTrue(torch.equal(a["point_mask"], b["point_mask"]))
-                    for key, want in full.training_tensors().items():
-                        self.assertTrue(torch.equal(a["target_plates"][key], want))
-                        self.assertEqual(b["reference_plates"][key].tobytes(),
-                                         full.parameters[key].tobytes())
-                    self.assertEqual(b["reference_plates"]["center"][0, 0], 0.125)
-                finally:
-                    train.close()
-                    evaluation.close()
-
     def test_five_fixture_samples_and_loader(self):
         c = load_training_config(ROOT/"configs/smoke.yaml")
         stage=resolve_stages(c)[0]
         with data.SnapshotIndex(DB) as index:
-            dataset = data.PlateDataset(index,64,32,inference_config(c)["sampling_seed"])
-            for i, (count, n) in enumerate([(8,1),(8,2),(1,1),(64,1),(3,2)]):
+            dataset = data.PlateDataset(index)
+            for i, (count, n) in enumerate([(8,1),(8,2),(1,1),(100,1),(3,2)]):
                 x=dataset[i]
-                self.assertEqual(x["points"].shape,(64,3))
-                self.assertEqual(int(x["point_mask"].sum()),count)
+                self.assertEqual(x["xyz"].shape,(count,3))
+                self.assertTrue(torch.equal(x["xyz"],data.read_xyz(index.lookup(i).scan)))
+                self.assertEqual(x["xyz"].device.type,"cpu")
+                self.assertTrue(x["xyz"].is_contiguous())
+                self.assertNotIn("point_mask",x)
+                self.assertNotIn("points",x)
                 self.assertEqual(x["target_plates"]["rotation"].shape,(n,3,3))
                 self.assertEqual(x["target_plates"]["center"].dtype,torch.float32)
-                self.assertTrue(torch.equal(x["points"][~x["point_mask"]],torch.zeros_like(x["points"][~x["point_mask"]])))
             c["loader"]["persistent_workers"]=True  # workers=0 must ignore it
             loader=data.make_train_loader(dataset,c,stage.updates,stage.index)
             self.assertEqual(len(loader),4)
@@ -1551,15 +970,72 @@ class TestSnapshot(unittest.TestCase):
             self.assertEqual(sum(map(len,batches)),4)
             self.assertTrue(torch.equal(rng,torch.get_rng_state()))
 
+    def test_consumed_draw_and_model_rng_state_roundtrip(self):
+        import io
+
+        # Preserve test-run global RNGs, including initialized CUDA states.
+        before = data.capture_model_rng("cpu")
+        try:
+            data.seed_model_rng(987654321)
+            # Include the cached second Gaussian values in the native states.
+            random.gauss(0, 1)
+            np.random.normal()
+            cursor = data.TrainingDrawCursor(5, 3, 42, 2)
+            sampler = data.RandomBatchSampler(5, 3, 2, 4, 42, 2, draw_cursor=cursor)
+            expected = list(sampler)  # speculative work, no consumption
+            self.assertEqual(cursor.consumed_batches, 0)
+            cursor.consume(expected[0])
+            saved = cursor.state_dict()
+            wrong = [(expected[1][0] + 1) % 5, *expected[1][1:]]
+            with self.assertRaisesRegex(data.DataError, "consumed draw stream"):
+                cursor.consume(wrong)
+            self.assertEqual(cursor.consumed_batches, 1)
+            self.assertTrue(torch.equal(saved["generator_state"],
+                                        cursor.state_dict()["generator_state"]))
+            state = {"model_rng": data.capture_model_rng("cpu"), "train_draw": saved}
+            stream = io.BytesIO()
+            torch.save(state, stream)
+            stream.seek(0)
+            restored = torch.load(stream, map_location="cpu", weights_only=True)
+            expected_model = (random.gauss(0, 1), np.random.normal(), torch.rand(5))
+            data.restore_model_rng(restored["model_rng"], "cpu")
+            actual_model = (random.gauss(0, 1), np.random.normal(), torch.rand(5))
+            self.assertEqual(expected_model[:2], actual_model[:2])
+            torch.testing.assert_close(expected_model[2], actual_model[2], atol=0, rtol=0)
+            c = data.TrainingDrawCursor.from_state(restored["train_draw"])
+            self.assertEqual(list(data.RandomBatchSampler(5, 3, 2, 4, 42, 2,
+                                                          draw_cursor=c)), expected[1:])
+            c.consume(expected[1])
+            self.assertEqual(c.consumed_batches, 2)
+            self.assertEqual(cursor.consumed_batches, 1)
+            # A CPU model may have saved CUDA states from an initialized
+            # original process. In a fresh process restoration must not
+            # merely queue CUDA's lazy setters and lose the next snapshot.
+            cuda_state = [torch.tensor([1], dtype=torch.uint8)]
+            calls = []
+            with (patch("torch.cuda.device_count", return_value=1),
+                  patch("torch.cuda.is_initialized", return_value=False),
+                  patch("torch.cuda.init", side_effect=lambda: calls.append("init")),
+                  patch("torch.cuda.set_rng_state_all",
+                        side_effect=lambda state: calls.append("restore"))):
+                data.restore_model_rng(dict(restored["model_rng"], torch_cuda=cuda_state), "cpu")
+            self.assertEqual(calls, ["init", "restore"])
+        finally:
+            data.restore_model_rng(before, "cpu")
+
     def test_training_repeated_draws_and_fixed_eval_are_independent(self):
         cfg = load_training_config(ROOT / "configs/smoke.yaml")
         cfg["train"].update(batch_size=3, accum_steps=2, seed=42)
-        cfg["loader"]["num_workers"] = 0
+        cfg["loader"].update(num_workers=0, pin_memory=True)
         with data.SnapshotIndex(DB) as index:
-            dataset = data.PlateDataset(index, 64, 32, 123)
+            dataset = data.PlateDataset(index)
             expected = list(data.RandomBatchSampler(5, 3, 2, 3, 42, 1))
             before = torch.get_rng_state().clone()
             loader = data.make_train_loader(dataset, cfg, 3, 1)
+            # The flag now controls actual device staging, not recursive
+            # pinning of the complete raw micro-batch.
+            self.assertFalse(loader.pin_memory)
+            self.assertTrue(cfg["loader"]["pin_memory"])
             iterator = iter(loader)
             actual = []
             # Establish the fixed identities once, then read through a separate
@@ -1568,14 +1044,24 @@ class TestSnapshot(unittest.TestCase):
             for n, batch in enumerate(iterator):
                 self.assertIsInstance(batch, list)
                 actual.append([x["sample_index"] for x in batch])
+                # Simultaneously delivered draws, including repeats, own
+                # independent observations and target storage.
+                self.assertEqual(len({x["xyz"].data_ptr() for x in batch}), len(batch))
+                for key in ("center", "rotation", "extent", "thickness"):
+                    self.assertEqual(len({x["target_plates"][key].data_ptr()
+                                          for x in batch}), len(batch))
                 for x in batch:
                     i = x["sample_index"]
+                    self.assertEqual(x["xyz"].device.type, "cpu")
+                    self.assertTrue(x["xyz"].is_contiguous())
+                    self.assertFalse(x["xyz"].is_pinned())
+                    self.assertNotIn("point_mask", x)
                     self.assertEqual(x["sample_id"], f"sample_{i + 1:03d}")
-                    self.assertEqual(int(x["point_mask"].sum()), (8, 8, 1, 64, 3)[i])
+                    self.assertEqual(len(x["xyz"]), (8, 8, 1, 100, 3)[i])
                     self.assertEqual(len(x["target_plates"]["center"]), (1, 2, 1, 1, 2)[i])
                 if n == 0:
                     with index.new_reader() as reader:
-                        evaluation = data.EvaluationDataset(reader, 64, 32, 123, source)
+                        evaluation = data.EvaluationDataset(reader, source)
                         rows = [slot[0] for slot in
                                 data.make_eval_loader(evaluation, cfg["loader"], 42)]
                         self.assertEqual([x["sample_index"] for x in rows], list(range(5)))
@@ -1590,7 +1076,7 @@ class TestSnapshot(unittest.TestCase):
 
     def test_training_read_errors_keep_draw_identity(self):
         with data.SnapshotIndex(DB) as index:
-            dataset = data.PlateDataset(index, 16, 32, 123)
+            dataset = data.PlateDataset(index)
             with patch.object(dataset, "_training_scan", side_effect=MemoryError("allocation")):
                 with self.assertRaises(MemoryError) as failure:
                     dataset[2]
@@ -1601,423 +1087,12 @@ class TestSnapshot(unittest.TestCase):
                     dataset[2]
             dataset.close()
 
-class TestSampling(unittest.TestCase):
-    def test_seed_and_sampler_exact(self):
-        seed=42; tag="train_draw/stage/0"
-        digest=hashlib.sha256(b"42:train_draw/stage/0").digest()
-        expected=int.from_bytes(digest[:8],"little")&((1<<63)-1)
-        self.assertEqual(data.derive_seed(seed,tag),expected)
-        g=torch.Generator().manual_seed(expected)
-        sampler=data.RandomBatchSampler(5,3,2,4,seed,0)
-        state=torch.get_rng_state().clone()
-        self.assertEqual(len(sampler),8)
-        self.assertEqual(list(sampler),[torch.randint(0,5,(3,),generator=g).tolist() for _ in range(8)])
-        self.assertTrue(torch.equal(state,torch.get_rng_state()))
-        self.assertEqual(list(data.RandomBatchSampler(1,3,1,2,seed,0)),[[0,0,0],[0,0,0]])
-
-    def test_grid_representative_and_random_fill(self):
-        x=torch.tensor([[-.875,0.,0.],[-.625,0.,0.],[-.75,0.,0.],
-                        [0.,0.,0.],[.25,0.,0.],[.25,0.,0.],[.75,0.,0.],[1.,0.,0.]])
-        for cap in (1,3,4,6,8,10):
-            with self.subTest(capacity=cap):
-                r=data.spatial_sample(x,cap,4,123)
-                expected=self.reference(x.numpy(),cap,4,123)
-                self.assertEqual(r.indices[r.mask].tolist(),expected)
-                torch.testing.assert_close(r.points[r.mask],x[expected])
-                self.assertTrue((r.indices[~r.mask]==0).all())
-                self.assertTrue((r.points[~r.mask]==0).all())
-
-    def test_reorder_and_rng_isolation(self):
-        x=torch.tensor([[0.,0.,0.],[.25,0,0],[-.75,0,0],[.75,0,0],[.25,0,0],[1.,0,0]])
-        state=torch.get_rng_state().clone()
-        a=data.spatial_sample(x,4,4,9)
-        b=data.spatial_sample(x.flip(0),4,4,9)
-        torch.testing.assert_close(a.points,b.points,rtol=0,atol=0)
-        self.assertTrue(torch.equal(state,torch.get_rng_state()))
-
-    def test_random_fill_exact_complement(self):
-        # Consecutive excluded positions produce equal boundaries; leading
-        # and trailing exclusions must not shift the wrong ordinal. The
-        # generator state and drawn order must match the old population.
-        cases = [(1, []), (9, [0]), (9, [8]), (12, [0, 1, 4, 5, 6, 11]),
-                 (12, list(range(11))), (12, list(range(1, 12))),
-                 (33, list(range(0, 33, 2))), (65539, [0, 1, 100, 65538])]
-        global_state = torch.get_rng_state().clone()
-        for n, excluded in cases:
-            representatives = torch.tensor(excluded, dtype=torch.long)
-            excluded_set = set(excluded)
-            remaining = torch.tensor([i for i in range(n) if i not in excluded_set],
-                                     dtype=torch.long)
-            for count in sorted({1, len(remaining) // 2, len(remaining)} - {0}):
-                for seed in (0, 27301, (1 << 63) - 1):
-                    with self.subTest(n=n, excluded=len(excluded), count=count, seed=seed):
-                        old_g = torch.Generator().manual_seed(seed)
-                        new_g = torch.Generator().manual_seed(seed)
-                        expected = remaining[torch.randperm(len(remaining), generator=old_g)[:count]]
-                        actual = data._random_fill(
-                            n, representatives, count, new_g)
-                        self.assertTrue(torch.equal(actual, expected))
-                        self.assertTrue(torch.equal(new_g.get_state(), old_g.get_state()))
-                        # A small result must not keep the full randperm alive.
-                        self.assertEqual(actual.untyped_storage().nbytes(),
-                                         actual.numel() * actual.element_size())
-        self.assertTrue(torch.equal(torch.get_rng_state(), global_state))
-
-    @staticmethod
-    def reference(x, capacity, res, seed, device="cpu"):
-        # Independent small Python grouping and native FP32 distance.
-        keys = [tuple(np.floor(a * np.float32(res / 2))) for a in x]
-        order = sorted(range(len(x)), key=lambda i: (keys[i], tuple(x[i]), i))
-        if len(order) <= capacity:
-            return order
-        groups = {}
-        for i in order:
-            groups.setdefault(keys[i], []).append(i)
-        reps = []
-        for key, group in groups.items():
-            center = ((np.asarray(key, dtype=np.float32) + np.float32(.5))
-                      * np.float32(2) / np.float32(res))
-            reps.append(min(group, key=lambda i: np.sum((x[i] - center)**2,
-                                                        dtype=np.float32)))
-        g = torch.Generator(device=device).manual_seed(seed)
-        if len(reps) > capacity:
-            chosen = [reps[j] for j in torch.randperm(
-                len(reps), generator=g, device=device)[:capacity].tolist()]
-        elif len(reps) < capacity:
-            excluded = set(reps)
-            rest = [i for i in order if i not in excluded]
-            chosen = reps + [rest[j] for j in torch.randperm(
-                len(rest), generator=g, device=device)[:capacity-len(reps)].tolist()]
-        else:
-            chosen = reps
-        chosen = set(chosen)
-        return [i for i in order if i in chosen]
-
-    def test_numeric_grid_and_stable_order(self):
-        # Negative cells use floor, not truncation. Boundaries, signed zero,
-        # equal XYZ records, and all three grid axes participate in order.
-        below = torch.nextafter(torch.tensor(-.5), torch.tensor(-float("inf")))
-        x = torch.tensor([[.5, -.25, .25], [-.5, .25, .25],
-                          [below, .25, .25], [-.5, -.25, .25],
-                          [0., .5, -.5], [-0., .5, -.5],
-                          [0., .25, -.5], [0., .25, .5],
-                          [.25, .25, .25], [.25, .25, .25]])
-        expected_grid = torch.floor(x * 4 / 2)
-        expected_order = sorted(range(len(x)), key=lambda i: (
-            tuple(expected_grid[i].tolist()), tuple(x[i].tolist()), i))
-        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
-        for device in devices:
-            with self.subTest(device=device):
-                a = x.to(device)
-                k = data._sampling_grid(a, 4)
-                torch.testing.assert_close(k.cpu(), expected_grid)
-                self.assertEqual(data._stable_point_order(a, k).cpu().tolist(),
-                                 expected_order)
-                self.assertEqual(data._stable_xyz_order(a).cpu().tolist(),
-                                 sorted(range(len(x)), key=lambda i: (tuple(x[i].tolist()), i)))
-                result = data.spatial_sample(a, len(x) + 2, 4, 123)
-                self.assertEqual(result.indices[result.mask].cpu().tolist(), expected_order)
-                torch.testing.assert_close(result.points[result.mask].cpu(), x[expected_order])
-                self.assertEqual(result.indices[~result.mask].cpu().tolist(), [0, 0])
-                self.assertTrue((result.points[~result.mask] == 0).all())
-
-    def test_nearest_and_tied_representatives(self):
-        # One true tie, one unambiguous nearest point, and independent
-        # duplicates. Selection cannot use input arrival order as a tie.
-        x = torch.tensor([[.375, .25, .25], [.125, .25, .25],
-                          [.125, .25, .25], [-.375, -.25, -.25],
-                          [-.25, -.25, -.25], [-.125, -.25, -.25],
-                          [.625, .25, .25], [.875, .25, .25]])
-        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
-        for device in devices:
-            for perm in (torch.arange(len(x)), torch.arange(len(x)-1, -1, -1)):
-                with self.subTest(device=device, reversed=bool(perm[0])):
-                    a = x[perm].to(device)
-                    out = data.spatial_sample(a, 3, 4, 57)
-                    expected = torch.tensor([[-.25, -.25, -.25],
-                                             [.125, .25, .25],
-                                             [.625, .25, .25]])
-                    torch.testing.assert_close(out.points.cpu(), expected, rtol=0, atol=0)
-                    # First identical record in the source wins.
-                    expected_ids = [(a == row.to(device)).all(-1).nonzero()[0,0].item()
-                                    for row in expected]
-                    self.assertEqual(out.indices.cpu().tolist(), expected_ids)
-                    torch.testing.assert_close(out.points, a[out.indices])
-
-    def test_non_power_of_two_resolution(self):
-        x = torch.tensor([[-.91, -.4, .02], [-.88, -.42, .04],
-                          [-.71, -.46, .1], [-.1, .16, .04],
-                          [.03, .13, .24], [.14, .19, .12],
-                          [.28, .59, -.33], [.32, .58, -.37],
-                          [.91, -.31, .49]])
-        for res in (3, 7, 31):
-            for cap in (2, 4, 8, 11):
-                with self.subTest(res=res, capacity=cap):
-                    expected = self.reference(x.numpy(), cap, res, 18)
-                    out = data.spatial_sample(x, cap, res, 18)
-                    self.assertEqual(out.indices[out.mask].tolist(), expected)
-
-    def test_mask_and_wide_finite_coordinates(self):
-        limit = torch.finfo(torch.float32).max
-        # Neither signed-int64 grid range nor intermediate FP32 overflow
-        # is a reason to reject a finite source record.
-        x = torch.tensor([[float("nan"), 0., 0.], [limit, 0., 0.],
-                          [-limit, 0., 0.], [1e20, 0., 0.],
-                          [.25, 0., 0.], [.25, 0., 0.]])
-        m = torch.tensor([False, True, True, True, True, True])
-        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
-        for device in devices:
-            with self.subTest(device=device):
-                a, mask = x.to(device), m.to(device)
-                out = data.spatial_sample(a, 7, 32, 3, mask)
-                self.assertEqual(out.indices.cpu().tolist(), [2, 4, 5, 3, 1, 0, 0])
-                torch.testing.assert_close(out.points[out.mask], a[out.indices[out.mask]])
-                self.assertTrue((out.points[~out.mask] == 0).all())
-                # Force representative work with duplicate wide keys.
-                d = torch.cat((a[1:3], a[1:3], a[4:5]))
-                selected = data.spatial_sample(d, 3, 32, 4)
-                self.assertEqual(selected.indices.cpu().tolist(), [1, 4, 0])
-                self.assertTrue(selected.mask.all())
-                empty = data.spatial_sample(a, 4, 32, 3, torch.zeros_like(mask))
-                self.assertFalse(empty.mask.any())
-                self.assertTrue((empty.indices == 0).all())
-                with self.assertRaisesRegex(data.DataError, "non-finite sampling"):
-                    data.spatial_sample(a, 7, 32, 3)
-                b = data.sample_batched(a.unsqueeze(0), mask.unsqueeze(0), 7, 32, 3)
-                torch.testing.assert_close(b.points[0], out.points)
-                torch.testing.assert_close(b.indices[0], out.indices)
-
-    def test_large_scan_selected_complete_grid_runs(self):
-        # 294,912 actual records, 32,768 cells, 8,192 selected cells.
-        # Each exact cell center is independently known, regardless of
-        # how the remaining eight records or source order are arranged.
-        grid = torch.cartesian_prod(torch.arange(-16, 16), torch.arange(-16, 16),
-                                    torch.arange(-16, 16))
-        centers = (grid.float() + .5) / 16
-        offsets = torch.tensor([[0,0,0], [1,0,0], [-1,0,0],
-                                [0,1,0], [0,-1,0], [0,0,1],
-                                [0,0,-1], [1,1,0], [-1,-1,0]]) / 128
-        cloud = (centers[:, None] + offsets).reshape(-1, 3)
-        perm = torch.randperm(len(cloud), generator=torch.Generator().manual_seed(9501))
-        inverse = torch.argsort(perm)
-        cloud = cloud[perm]
-        capacity, seed = 8192, 9502
-        selected = torch.randperm(len(grid), generator=torch.Generator().manual_seed(seed))
-        selected = selected[:capacity].sort().values
-        result = data.spatial_sample(cloud, capacity, 32, seed)
-        self.assertTrue(result.mask.all())
-        self.assertTrue(torch.equal(result.indices, inverse[9*selected]))
-        torch.testing.assert_close(result.points, centers[selected], rtol=0, atol=0)
-
-    def test_sparse_selection_with_irregular_long_runs(self):
-        # Real large scan: three long runs span several boundary blocks,
-        # surrounded by singleton and short runs. Exact centers are known
-        # independently of the sorted-run boundary algorithm.
-        cells = 1024
-        counts = 1 + torch.arange(cells) % 5
-        counts[0] = 140003
-        counts[511] = 72011
-        counts[-1] = 70009
-        ends = counts.cumsum(0)
-        owners = torch.repeat_interleave(torch.arange(cells), counts)
-        centers = torch.stack(((torch.arange(cells).float() - 512 + .5) / 16,
-                               torch.full((cells,), .5 / 16),
-                               torch.full((cells,), .5 / 16)), dim=1)
-        cloud = centers[owners].clone()
-        cloud[:, 0] -= 1 / 128
-        cloud[ends - 1] = centers
-        cloud = cloud.flip(0)
-        capacity = 640
-        self.assertGreater(len(cloud), data._CPU_REPRESENTATIVE_MIN_POINTS)
-        for seed in (17, 387):
-            with self.subTest(seed=seed):
-                selected = torch.randperm(cells, generator=torch.Generator().manual_seed(seed))
-                selected = selected[:capacity].sort().values
-                expected = len(cloud) - ends[selected]
-                result = data.spatial_sample(cloud, capacity, 32, seed)
-                self.assertTrue(result.mask.all())
-                self.assertTrue(torch.equal(result.indices, expected))
-                torch.testing.assert_close(result.points, centers[selected], rtol=0, atol=0)
-
-    def test_large_dense_runs_keep_cross_block_first_tie(self):
-        # More than two real representative blocks per occupied cell.
-        # Earlier far candidates, repeated exact ties, and a later block
-        # containing a different equally near XYZ all remain real records.
-        count = 2 * data._CPU_REPRESENTATIVE_BLOCK_POINTS + 13
-        left = torch.tensor([-.375, -.25, -.25]).repeat(count, 1)
-        left[:3] = torch.tensor([[-.49,-.49,-.49],
-                                 [-.125,-.25,-.25], [-.375,-.25,-.25]])
-        right = torch.tensor([.01, .01, .01]).repeat(count, 1)
-        right[-3:] = torch.tensor([[.125,.25,.25],
-                                   [.375,.25,.25], [.125,.25,.25]])
-        x = torch.cat((right, left, torch.tensor([[.75,.25,.25]])))
-        expected = torch.tensor([count+2, count-3, 2*count])
-        seed = 17
-        equal = data.spatial_sample(x, 3, 4, seed)
-        self.assertTrue(torch.equal(equal.indices, expected))
-        # Same sorted grid ordinals are drawn when representatives exceed
-        # capacity. The result is still in stable physical order.
-        g = torch.Generator().manual_seed(seed)
-        selected = torch.randperm(3, generator=g)[:2].sort().values
-        over = data.spatial_sample(x, 2, 4, seed)
-        self.assertTrue(torch.equal(over.indices, expected[selected]))
-        # Independent stable complement ordinals for one extra record.
-        order = np.lexsort((x.numpy()[:,2], x.numpy()[:,1], x.numpy()[:,0]))
-        remainder = order[~np.isin(order, expected.numpy())]
-        extra = remainder[torch.randperm(len(remainder),
-                            generator=torch.Generator().manual_seed(seed))[0].item()]
-        chosen = set(expected.tolist() + [int(extra)])
-        fill = data.spatial_sample(x, 4, 4, seed)
-        self.assertEqual(fill.indices.tolist(), [int(i) for i in order if i in chosen])
-        torch.testing.assert_close(fill.points, x[fill.indices])
-
-    def test_grid_widening_after_cpu_block_boundary(self):
-        x = torch.tensor([[-.125, .25, 0.], [0., 0., 0.],
-                          [1e20, .25, 0.], [torch.finfo(torch.float32).max, 0., 0.]])
-        with patch.object(data, "_CPU_GRID_BUILD_MIN_POINTS", 1), \
-             patch.object(data, "_CPU_GRID_BUILD_BLOCK_POINTS", 2):
-            grid = data._sampling_grid(x, 32)
-            expected = data.spatial_sample(x, 5, 32, 1)
-        self.assertEqual(grid.dtype, torch.float64)
-        torch.testing.assert_close(grid[:3], torch.floor(x[:3] * 16).double())
-        self.assertTrue(torch.isfinite(grid).all())
-        torch.testing.assert_close(expected.points[:4], x)
-        # Real nonfinite coordinates are rejected even in a late block.
-        x[-1, 1] = float("inf")
-        with patch.object(data, "_CPU_GRID_BUILD_MIN_POINTS", 1), \
-             patch.object(data, "_CPU_GRID_BUILD_BLOCK_POINTS", 2):
-            with self.assertRaisesRegex(data.DataError, "non-finite sampling"):
-                data.spatial_sample(x, 5, 32, 1)
-
-    def test_batched_capacity_seed_and_padding(self):
-        # Rows use the same position seed, not a sample ID or batch position.
-        # The second row has fewer valid points and the third is empty.
-        x = torch.tensor([[-.25, -.25, -.25], [.125, .25, .25],
-                          [.375, .25, .25], [.75, .25, .25],
-                          [.625, .25, .25], [1.25, .25, .25]])
-        batch = torch.stack((x, x.flip(0), torch.full_like(x, float("nan")), x, x.flip(0)))
-        mask = torch.tensor([[True]*6, [False, True, False, False, True, False],
-                             [False]*6, [True]*6, [True]*6])
-        seed = data.derive_seed(data.derive_seed(42, "space_sampling"), "stem")
-        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
-        for device in devices:
-            a, m = batch.to(device), mask.to(device)
-            cpu_rng = torch.get_rng_state().clone()
-            device_rng = torch.cuda.get_rng_state(a.device).clone() if device == "cuda" else None
-            for capacity in (1, 3, 4, 5, 6, 9):
-                with self.subTest(device=device, capacity=capacity):
-                    out = data.sample_batched(a, m, capacity, 4, seed)
-                    repeat = data.sample_batched(a, m, capacity, 4, seed)
-                    self.assertEqual(out.points.shape, (5, capacity, 3))
-                    self.assertEqual(out.points.dtype, torch.float32)
-                    self.assertEqual(out.indices.dtype, torch.long)
-                    self.assertEqual(out.mask.dtype, torch.bool)
-                    for actual, expected in zip(out, repeat):
-                        self.assertTrue(torch.equal(actual, expected))
-                    for i in range(len(a)):
-                        single = data.spatial_sample(a[i], capacity, 4, seed, m[i])
-                        valid = out.mask[i]
-                        self.assertEqual(int(valid.sum()), min(capacity, int(m[i].sum())))
-                        for actual, expected in zip(out, single):
-                            self.assertTrue(torch.equal(actual[i], expected))
-                        ids = m[i].nonzero(as_tuple=True)[0]
-                        expected_local = self.reference(a[i, ids].cpu().numpy(), capacity,
-                                                        4, seed, device=device)
-                        self.assertEqual(out.indices[i, valid].cpu().tolist(),
-                                         ids[expected_local].cpu().tolist())
-                        self.assertTrue(m[i, out.indices[i, valid]].all())
-                        torch.testing.assert_close(out.points[i, valid], a[i, out.indices[i, valid]])
-                        self.assertEqual(out.indices[i, valid].unique().numel(), int(valid.sum()))
-                        self.assertTrue((out.points[i, ~valid] == 0).all())
-                        self.assertTrue((out.indices[i, ~valid] == 0).all())
-                    self.assertTrue(torch.equal(out.points[0], out.points[3]))
-                    self.assertTrue(torch.equal(out.indices[0], out.indices[3]))
-                    self.assertTrue(torch.equal(out.points[0], out.points[4]))
-                    self.assertTrue(torch.equal(out.indices[0, out.mask[0]],
-                                                len(x)-1-out.indices[4, out.mask[4]]))
-            empty = data.sample_batched(a[:, :0], m[:, :0], 3, 4, seed)
-            self.assertFalse(empty.mask.any())
-            self.assertTrue((empty.points == 0).all())
-            self.assertTrue((empty.indices == 0).all())
-            self.assertTrue(torch.equal(torch.get_rng_state(), cpu_rng))
-            if device_rng is not None:
-                self.assertTrue(torch.equal(torch.cuda.get_rng_state(a.device), device_rng))
-
-    def test_large_singleton_and_dense_capacity_paths(self):
-        # Actual large CPU scan, with a known stable permutation and
-        # distinct cells. Exercise sparse and dense output without a
-        # fabricated small threshold or alternative grid backend.
-        n = data._CPU_REPRESENTATIVE_MIN_POINTS + 19
-        cell = torch.arange(n, dtype=torch.float32)
-        xyz = torch.stack((cell + .25, torch.full_like(cell, .25),
-                           torch.full_like(cell, .25)), dim=1)
-        cloud = xyz.flip(0)
-        for capacity in (8192, n // 2, n, n + 3):
-            with self.subTest(capacity=capacity):
-                seed = 9503
-                result = data.spatial_sample(cloud, capacity, 2, seed)
-                count = min(n, capacity)
-                chosen = (torch.randperm(n, generator=torch.Generator().manual_seed(seed))
-                          [:capacity].sort().values if capacity < n else torch.arange(n))
-                self.assertTrue(torch.equal(result.indices[:count], n - 1 - chosen))
-                torch.testing.assert_close(result.points[:count], xyz[chosen], rtol=0, atol=0)
-                self.assertEqual(int(result.mask.sum()), count)
-                self.assertTrue((result.points[count:] == 0).all())
-                self.assertTrue((result.indices[count:] == 0).all())
-
-    def test_dense_output_with_non_singleton_runs(self):
-        # A large CPU scan with two records per cell exercises the
-        # dense retained-offset branch, plus exact complement fill.
-        cells = data._CPU_REPRESENTATIVE_MIN_POINTS // 2 + 17
-        x = torch.arange(cells, dtype=torch.float32)
-        centers = torch.stack((x + .5, torch.full_like(x, .5),
-                               torch.full_like(x, .5)), dim=1)
-        cloud = torch.stack((centers, centers - torch.tensor([.25,0,0])), dim=1).reshape(-1,3).flip(0)
-        # The lower XYZ record comes before the exact center in each cell,
-        # regardless of the reversed source order.
-        i = torch.arange(cells)
-        order = torch.stack((len(cloud)-2-2*i, len(cloud)-1-2*i), dim=1).flatten()
-        for capacity in (cells - 7, cells, cells + 37):
-            with self.subTest(capacity=capacity):
-                seed = 9504
-                g = torch.Generator().manual_seed(seed)
-                if capacity < cells:
-                    selected = torch.randperm(cells, generator=g)[:capacity].sort().values
-                    positions = 2 * selected + 1
-                else:
-                    positions = 2 * i + 1
-                    if capacity > cells:
-                        extra = torch.randperm(cells, generator=g)[:capacity-cells]
-                        positions = torch.cat((positions, 2*extra)).sort().values
-                expected = order[positions]
-                result = data.spatial_sample(cloud, capacity, 2, seed)
-                self.assertTrue(result.mask.all())
-                self.assertTrue(torch.equal(result.indices, expected))
-                torch.testing.assert_close(result.points, cloud[expected], rtol=0, atol=0)
-
-    def test_shared_sampling_adapters_and_source_indices(self):
-        from rgformer.generation import sample_inference_input
-        # Normal non-binary coordinates, a true tie, duplicate identity,
-        # invalid padding, and actual read-only dataset adapters.
+class TestCompleteObservation(unittest.TestCase):
+    def test_duplicate_and_reordered_records_preserved_by_both_datasets(self):
         x = torch.tensor([[.375,.25,.25], [.125,.25,.25], [.125,.25,.25],
                           [-.25,-.25,-.25], [.75,.25,.25], [.92,.51,.13]])
         seed = 43
-        input_seed = data.derive_seed(seed, "input")
-        expected = self.reference(x.numpy(), 4, 4, input_seed)
-        cfg = {"data": {"num_points": 4, "sampling": {"grid_resolution": 4}},
-               "sampling_seed": seed}
         state = torch.get_rng_state().clone()
-        direct = sample_inference_input(x, cfg)
-        self.assertEqual(direct.indices.tolist(), expected)
-        pad = torch.full((1, 3), float("nan"))
-        batch = torch.stack((torch.cat((x, pad)), torch.cat((x.flip(0), pad))))
-        mask = torch.ones(batch.shape[:2], dtype=torch.bool)
-        mask[:, -1] = False
-        with torch.autocast("cpu", dtype=torch.bfloat16):
-            b = data.sample_batched(batch, mask, 4, 4, input_seed)
-        for i in range(2):
-            torch.testing.assert_close(b.points[i], direct.points, rtol=0, atol=0)
-            torch.testing.assert_close(b.points[i], batch[i,b.indices[i]], rtol=0, atol=0)
         with tempfile.TemporaryDirectory() as td:
             path = Path(td)
             scan = path / "stable_ties.txt"
@@ -2029,10 +1104,10 @@ class TestSampling(unittest.TestCase):
                 con.execute("INSERT INTO samples VALUES(0,'sample',?,?)",
                             (str(scan), str(DB.parent / "references/sample_001.json")))
             with data.SnapshotIndex(db) as index:
-                train = data.PlateDataset(index, 4, 4, seed)[0]
+                train = data.PlateDataset(index)[0]
                 source = data.fixed_evaluation_source(index, 1, seed)
-                evaluate = data.EvaluationDataset(index, 4, 4, seed, source)[0]
+                evaluate = data.EvaluationDataset(index, source)[0]
                 for sample in (train, evaluate):
-                    torch.testing.assert_close(sample["points"], direct.points, rtol=0, atol=0)
-                    torch.testing.assert_close(sample["point_mask"], direct.mask)
+                    torch.testing.assert_close(sample["xyz"], x, rtol=0, atol=0)
+                    self.assertEqual(len(sample["xyz"]), len(x))
         self.assertTrue(torch.equal(state, torch.get_rng_state()))

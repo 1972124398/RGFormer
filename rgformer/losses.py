@@ -1,8 +1,8 @@
 """FP32 unordered plate supervision and balanced EOS (DESIGN §5, §6.1).
 
 The assignment is a discrete, per-sample CPU decision. Both its detached
-cost matrix and the differentiable matched costs share the ordinary FP32
-corner difference, radial kernel and D4 reduction. Only the selected four
+cost matrix and the differentiable matched costs share the FP32 corner
+difference, range-safe radial norm/kernel and D4 reduction. Only the selected four
 vectors are live; their paired totals use a native FP32 mean and stage
 coefficient. Balanced EOS uses native signed-logit Softplus; the
 sample objective is the sum of the two stage-weighted losses.
@@ -19,24 +19,23 @@ from scipy.optimize import linear_sum_assignment
 import torch
 from torch.nn import functional as F
 
+from .stem_geometry import validate_raw_xyz
 from ._precision import fp32, sample_autocast
-from .measurement import phase, profile_first_call
+from .measurement import (phase, profile_first_call, observe_training_rollout,
+                          observe_assignment_matrix)
 from .numeric_contract import require_fp32_scalar
+from .generation import eos_logit_threshold
 from .geometry import (D4_PERMUTATIONS, Plate, midplane_corners,
-                       require_finite_predictions, stack_plates, take_plates,
-                       validate_eos_logit, spatial_norm)
+                       _PREDICTION_CHECK_STEPS, _prediction_block_validity,
+                       _require_prediction_checks, stack_plates, take_plates,
+                       validate_eos_logit, stable_spatial_norm)
 
 
 # Internal scratch-space budget (plate pairs, not a plate-count limit).
 # The N x N assignment matrix itself is required by the Hungarian solver.
 DEFAULT_PAIR_CHUNK = 8192
 
-# Keep the original single-transfer path for small matrices. For larger
-# assignments, write the exact FP32 cost tiles to the host solver's
-# contiguous float64 matrix, avoiding a second full matrix on the device.
-# This threshold is a workspace policy, not a limit on the plate count.
-_HOST_ASSIGNMENT_MIN_PAIRS = 512 * 512
-_HOST_ASSIGNMENT_CHECK_PAIRS = 1 << 20
+# The solver owns one contiguous host float64 matrix.
 
 
 class PlateCostTerms(NamedTuple):
@@ -63,8 +62,9 @@ class PlateMatch(NamedTuple):
 
 @dataclass(frozen=True)
 class SampleLoss:
-    """One live, unscaled loss and detached FP32 scalar logging values.
+    """One live, unscaled loss and detached scalar logging values.
 
+    Loss/accuracy summaries are FP32; matched raw error summaries are FP64.
     Only `loss` needs to survive until backward. Metrics do not keep the
     sample's autoregressive computation graph alive across accumulation.
     """
@@ -84,7 +84,9 @@ def _cost_parameters(beta: float, h0: float, thickness_weight: float):
 
 @dataclass(frozen=True, init=False)
 class SampleObjective:
-    """Validated run h0 and effective stage coefficients, no tensor state.
+    """Validated run h0, stage coefficients and fixed logging cutoff.
+
+    The cutoff affects diagnostic accuracy only, never the loss or history.
 
     A TrainingEngine constructs one per stage; standalone loss callers may
     still pass the original mapping and receive the same validation.
@@ -94,8 +96,10 @@ class SampleObjective:
     thickness_weight: float
     plate: float
     eos: float
+    eos_cutoff: float
 
-    def __init__(self, effective_loss: Mapping[str, float], h0: float):
+    def __init__(self, effective_loss: Mapping[str, float], h0: float, *,
+                 eos_threshold: float = 0.5):
         beta, h0, thickness_weight = _cost_parameters(
             effective_loss["smooth_l1_beta"], h0, effective_loss["thickness_weight"])
         object.__setattr__(self, "beta", beta)
@@ -105,6 +109,7 @@ class SampleObjective:
             effective_loss["plate"], "effective loss.plate", positive=True))
         object.__setattr__(self, "eos", require_fp32_scalar(
             effective_loss["eos"], "effective loss.eos", positive=True))
+        object.__setattr__(self, "eos_cutoff", eos_logit_threshold(eos_threshold))
 
 
 def _validate_pair(pred: Plate, target: Plate, *, matched: bool = False):
@@ -113,11 +118,6 @@ def _validate_pair(pred: Plate, target: Plate, *, matched: bool = False):
                            count=pred.center.shape[0] if matched else None)
     if pred.center.shape[0] == 0 or target.center.shape[0] == 0:
         raise ValueError("plate supervision requires nonempty predictions and targets")
-
-
-def _d4_indices(device: torch.device):
-    return (torch.arange(4, device=device, dtype=torch.long),
-            torch.tensor(D4_PERMUTATIONS, device=device, dtype=torch.long))
 
 
 def _rho_forward(distance: torch.Tensor, beta_t: torch.Tensor) -> torch.Tensor:
@@ -157,38 +157,75 @@ def _weighted_thickness_rho(distance: torch.Tensor, beta: float, h0: float,
 
 
 def _mean_nonnegative(values: torch.Tensor, dim: int) -> torch.Tensor:
-    """Ordinary FP32 mean; native autograd supplies equal-weight gradients."""
-    return values.mean(dim=dim, dtype=torch.float32)
+    """Sample-local mean of FP32 terms with a wide sum, then FP32 output.
+
+    A finite mean of nonnegative FP32 values cannot exceed FP32 range,
+    but a native FP32 sum can overflow before division. Only the linear-size
+    matched/sample reductions use FP64 accumulation; no cost matrix is widened
+    on the device. Native autograd retains the equal-weight gradient.
+    """
+    return values.mean(dim=dim, dtype=torch.float64).float()
 
 
 def _radial_corner_terms(delta: torch.Tensor, beta: float) -> torch.Tensor:
-    """Radial, not componentwise, SmoothL1 with the native zero-safe norm."""
-    return _rho(spatial_norm(delta), beta)
+    """Radial SmoothL1 on the actual FP32 relative corner vectors.
+
+    Share the same zero-safe, range-scaled Euclidean norm as learned
+    spatial edges. A tiny nonzero vector must not become a zero-cost,
+    zero-gradient coincidence merely because its squared length underflows.
+    Both detached D4 selection and the selected live vectors use this path.
+    """
+    return _rho(stable_spatial_norm(delta), beta)
 
 
-def _gather_d4_corners(ref_offsets, selection, permutations):
+def _gather_d4_corners(ref_offsets, selection):
     """Gather four original reference offsets in the chosen D4 order."""
+    permutations = torch.tensor(
+        D4_PERMUTATIONS, device=selection.device, dtype=torch.long)
     columns = permutations[selection]
     offsets = ref_offsets.expand(*selection.shape, 4, 3)
     return offsets.gather(-2, columns[..., None].expand(*columns.shape, 3))
 
 
-def _d4_mean(values):
-    """Ordinary FP32 four-term mean in cyclic corner order.
+def _finish_d4_mean(total, scaled_total):
+    """Keep ordinary opposite-pair arithmetic; avoid finite-mean overflow.
 
-    Opposite-pair grouping also makes the sum invariant to D4 reindexing
-    of the prediction, without sorting, extra candidates or rescaling.
+    The alternate sum uses quartered *original* nonnegative radial terms.
+    It is needed only where the unscaled sum is not finite; neither path
+    replaces an actual NaN or Inf radial term with finite data. There is no
+    host synchronization or data-dependent solver/tile boundary.
     """
+    return torch.where(torch.isfinite(total), total * 0.25, scaled_total)
+
+
+def _d4_mean(values):
+    """Four-term mean, with the same grouping in the live and matrix paths."""
     a, b, c, d = values.unbind(-1)
-    return ((a + c) + (b + d)) * 0.25
+    total = (a + c) + (b + d)
+    a, b, c, d = (values * 0.25).unbind(-1)
+    return _finish_d4_mean(total, (a + c) + (b + d))
+
+
+def _d4_pair_sums(radial):
+    """Eight opposite-pair sums in the existing D4_PERMUTATIONS order."""
+    even = radial[..., 0, :] + radial[..., 2, :].roll(2, dims=-1)
+    odd = radial[..., 1, :] + radial[..., 3, :].roll(2, dims=-1)
+    return torch.cat((even + odd.roll(-1, dims=-1),
+                      even + odd.roll(1, dims=-1)), dim=-1)
 
 
 @torch.no_grad()
-def _d4_minimum(delta, beta, corner_indices, permutations):
-    """Detached 4x4 radial table and minimum over the eight D4 orders."""
-    radial = _radial_corner_terms(delta.detach(), beta)
-    means = _d4_mean(radial[..., corner_indices, permutations])
-    return means.min(dim=-1)
+def _d4_costs(delta, beta):
+    """Eight detached means without an eight-by-four corner gather.
+
+    Reuse the same opposite-pair grouping on both the ordinary and
+    quartered FP32 radial bank. The latter protects the representable mean
+    when its unscaled four-term sum overflows. All scratch remains within
+    the current bounded pair tile.
+    """
+    radial = _radial_corner_terms(delta, beta)
+    total = _d4_pair_sums(radial)
+    return _finish_d4_mean(total, _d4_pair_sums(radial.mul_(0.25)))
 
 
 def _corner_difference(center_delta, pred_offsets, ref_offsets):
@@ -196,12 +233,17 @@ def _corner_difference(center_delta, pred_offsets, ref_offsets):
     return center_delta + (pred_offsets - ref_offsets)
 
 
+def _pair_d4_costs(center_delta, pred_offsets, ref_offsets, beta):
+    delta = _corner_difference(center_delta[..., None, None, :],
+                               pred_offsets.unsqueeze(-2), ref_offsets.unsqueeze(-3))
+    return _d4_costs(delta, beta)
+
+
 def _pair_terms(pred_centers: torch.Tensor, ref_centers: torch.Tensor,
                 pred_offsets: torch.Tensor, ref_offsets: torch.Tensor,
                 pred_h: torch.Tensor, ref_h: torch.Tensor, *,
-                corner_indices: torch.Tensor, permutations: torch.Tensor,
                 beta: float, h0: float, thickness_weight: float,
-                recompute: bool) -> PlateCostTerms:
+                recompute: bool, selection_chunk: int | None = None) -> tuple[PlateCostTerms, torch.Tensor | None]:
     """Shared matrix/matched cost, with only four live selected vectors.
 
     Matrix tiles broadcast the plate axes and never build a backward graph.
@@ -209,108 +251,139 @@ def _pair_terms(pred_centers: torch.Tensor, ref_centers: torch.Tensor,
     reference offsets and recompute just the chosen four radial terms.
     Both paths subtract centers and relative offsets separately, preserving
     common-translation invariance without world-corner rounding or repair.
-    The caller supplies FP32 tensors with autocast disabled.
+    Return the selected vectors for matched diagnostics; matrix tiles return
+    None and never build additional diagnostic arrays. The caller supplies
+    FP32 tensors with autocast disabled.
     """
     center_delta = pred_centers - ref_centers
+    chosen = None
     with torch.no_grad():
-        delta = _corner_difference(
-            center_delta.detach()[..., None, None, :],
-            pred_offsets.detach().unsqueeze(-2),
-            ref_offsets.detach().unsqueeze(-3))
-        best = _d4_minimum(delta, beta, corner_indices, permutations)
-        del delta
+        dc, pa, rb = center_delta.detach(), pred_offsets.detach(), ref_offsets.detach()
+        if recompute and selection_chunk is not None and dc.shape[0] > selection_chunk:
+            # Production matched pairs are [N,...], not broadcasted matrix
+            # axes. Keep just one D4 index per pair and bounded 4x4 scratch.
+            selection = torch.empty(dc.shape[0], dtype=torch.long, device=dc.device)
+            for start in range(0, dc.shape[0], selection_chunk):
+                sl = slice(start, start + selection_chunk)
+                selection[sl] = _pair_d4_costs(dc[sl], pa[sl], rb[sl], beta).argmin(dim=-1)
+        elif recompute:
+            selection = _pair_d4_costs(dc, pa, rb, beta).argmin(dim=-1)
+        else:
+            # Matrix tiles need values only, never a bank of D4 indices.
+            corner = _pair_d4_costs(dc, pa, rb, beta).amin(dim=-1)
     if recompute:
-        chosen_ref = _gather_d4_corners(ref_offsets, best.indices, permutations)
+        chosen_ref = _gather_d4_corners(ref_offsets, selection)
         chosen = _corner_difference(center_delta[..., None, :], pred_offsets, chosen_ref)
         corner = _d4_mean(_radial_corner_terms(chosen, beta))
-    else:
-        corner = best.values
 
     abs_h = (pred_h - ref_h).abs()
     weighted_h = _weighted_thickness_rho(abs_h, beta, h0, thickness_weight)
-    return PlateCostTerms(corner, weighted_h, abs_h)
-
-
-def plate_cost_matrix(pred: Plate, target: Plate, beta: float, h0: float,
-                      thickness_weight: float, *,
-                      pair_chunk: int = DEFAULT_PAIR_CHUNK) -> torch.Tensor:
-    """Detached FP32 [N,M] costs on the input device."""
-    _validate_pair(pred, target)
-    beta, h0, thickness_weight = _cost_parameters(beta, h0, thickness_weight)
-    return _plate_cost_matrix(pred, target, beta, h0, thickness_weight,
-                              pair_chunk=pair_chunk, host_assignment=False)
+    return PlateCostTerms(corner, weighted_h, abs_h), chosen
 
 
 @torch.no_grad()
-def _plate_cost_matrix(pred: Plate, target: Plate, beta: float, h0: float,
-                       thickness_weight: float, *, pair_chunk: int,
-                       host_assignment: bool):
-    """Compute the same detached FP32 costs in bounded pair tiles.
+def _plate_cost_tiles(pred: Plate, target: Plate, beta: float, h0: float,
+                      thickness_weight: float, *, pair_chunk: int):
+    """Yield detached FP32 costs in caller row/column order, one bounded tile at a time.
 
-    The public matrix stays FP32 on the input device. The private host
-    assignment path instead owns one C-contiguous float64 matrix for
-    SciPy: each already-computed FP32 tile is transferred and widened
-    exactly, never recomputed in float64. Corner geometry is constructed
-    once per set in both paths. Plates and cost scalars have already been
-    validated at the public matching or sample-training boundary.
+    The caller has validated the plates and cost scalars. Corner geometry
+    is prepared once per set. No grad or autocast context spans a yield
+    into the consumer; the generator's no_grad wrapper applies on resume.
     """
     n, m = pred.center.shape[0], target.center.shape[0]
     if type(pair_chunk) is not int or pair_chunk < 1:
         raise ValueError("pair_chunk must be a positive integer")
-    # The assignment owns detached geometry. Only the selected pairs are
-    # gathered from the original live plates for differentiable recompute.
     pred = Plate(*(x.detach() for x in pred.tensors()))
     target = Plate(*(x.detach() for x in target.tensors()))
     with fp32(pred.center):
         a = midplane_corners(pred, relative=True)
         b = midplane_corners(target, relative=True)
         pred_h, ref_h = pred.thickness[:, 0], target.thickness[:, 0]
-        corner_indices, permutations = _d4_indices(a.device)
-        costs = (np.empty((n, m), dtype=np.float64, order="C") if host_assignment
-                 else a.new_empty((n, m), dtype=torch.float32))
-        cols = min(m, pair_chunk)
-        rows = max(1, pair_chunk // cols)
-        for i in range(0, n, rows):
-            for j in range(0, m, cols):
-                si, sj = slice(i, i + rows), slice(j, j + cols)
-                terms = _pair_terms(
+    cols = min(m, pair_chunk)
+    rows = max(1, pair_chunk // cols)
+    for i in range(0, n, rows):
+        for j in range(0, m, cols):
+            si, sj = slice(i, i + rows), slice(j, j + cols)
+            with fp32(pred.center):
+                terms, _ = _pair_terms(
                     pred.center[si, None], target.center[None, sj],
                     a[si, None], b[None, sj], pred_h[si, None], ref_h[None, sj],
-                    corner_indices=corner_indices, permutations=permutations,
                     beta=beta, h0=h0, thickness_weight=thickness_weight,
                     recompute=False)
                 tile = terms.total
-                if host_assignment:
-                    # Blocking transfer makes CPU reads safe and does not
-                    # retain a bank of pending device copies. NumPy widens
-                    # the FP32 words directly into the solver matrix.
-                    costs[si, sj] = tile.cpu().numpy()
-                else:
-                    costs[si, sj] = tile
-                del tile, terms
-        return costs
+                del terms
+            yield si, sj, tile
+            del tile
 
 
-def _require_finite_assignment_costs(costs: np.ndarray) -> None:
-    """Check all solver costs without allocating a full quadratic mask."""
-    flat = costs.reshape(-1)  # contiguous on both production paths
-    for start in range(0, flat.size, _HOST_ASSIGNMENT_CHECK_PAIRS):
-        if not np.isfinite(flat[start:start + _HOST_ASSIGNMENT_CHECK_PAIRS]).all():
+def _host_assignment_costs(pred: Plate, target: Plate, beta: float, h0: float,
+                           thickness_weight: float, *, pair_chunk: int) -> np.ndarray:
+    """Stream the actual FP32 costs into the sole contiguous CPU solver matrix.
+
+    Widen the transferred FP32 words exactly, check them before assignment,
+    and release each tile before advancing the stream. Never allocate a
+    complete device matrix or evaluate a second cost formula.
+    """
+    n, m = pred.center.shape[0], target.center.shape[0]
+    costs = None
+    tiles = largest = 0
+    for si, sj, tile in _plate_cost_tiles(
+            pred, target, beta, h0, thickness_weight, pair_chunk=pair_chunk):
+        host_tile = tile.cpu().numpy()
+        if not np.isfinite(host_tile).all():
             raise FloatingPointError("non-finite matching cost")
+        if costs is None:
+            costs = np.empty((n, m), dtype=np.float64, order="C")
+        costs[si, sj] = host_tile
+        tiles += 1
+        largest = max(largest, tile.numel())
+        del host_tile, tile
+    # Validated matching inputs are nonempty, so at least one tile exists.
+    observe_assignment_matrix(n=n, m=m, host_bytes=costs.nbytes,
+                              tiles=tiles, largest_tile_pairs=largest)
+    return costs
+
+
+@torch.no_grad()
+def _matched_error_metrics(chosen: torch.Tensor, pred: Plate, target: Plate,
+                           h0: float) -> dict[str, torch.Tensor]:
+    """Raw errors for exactly the selected Hungarian pairs and D4 corners.
+
+    Reduce each plate equally within its sample. Widen before norms, thickness
+    subtraction and division so small positive reference sizes or large relative
+    errors do not create artificial FP32 zeros/infinities in the log. The corner
+    vectors are the actual FP32 vectors selected by the loss, not a new D4
+    search. All reference lengths/thicknesses are positive by the data contract.
+    """
+    corner = torch.linalg.vector_norm(chosen.detach().double(), dim=-1).mean(dim=-1)
+    diagonal = torch.linalg.vector_norm(target.extent.detach().double(), dim=-1)
+    ref_h = target.thickness[:, 0].detach().double()
+    thickness = (pred.thickness[:, 0].detach().double() - ref_h).abs()
+    return {
+        "corner_mae_normalized": corner.mean(),
+        "corner_mae_relative": (corner / diagonal).mean(),
+        "thickness_mae_normalized": thickness.mean(),
+        "thickness_mae_relative": (thickness / ref_h).mean(),
+        "thickness_mae_over_h0": (thickness / h0).mean(),
+    }
 
 
 def _matched_plate_terms(pred: Plate, target: Plate, beta: float, h0: float,
-                         thickness_weight: float) -> PlateCostTerms:
+                         thickness_weight: float, *,
+                         diagnostics: dict[str, torch.Tensor] | None = None,
+                         pair_chunk: int = DEFAULT_PAIR_CHUNK) -> PlateCostTerms:
     """Elementwise costs for already validated original live pairs."""
     with fp32(pred.center):
-        corner_indices, permutations = _d4_indices(pred.center.device)
         a = midplane_corners(pred, relative=True)
         b = midplane_corners(target, relative=True)
-        return _pair_terms(
+        terms, chosen = _pair_terms(
             pred.center, target.center, a, b,
             pred.thickness[:, 0], target.thickness[:, 0],
-            corner_indices=corner_indices, permutations=permutations,
-            beta=beta, h0=h0, thickness_weight=thickness_weight, recompute=True)
+            beta=beta, h0=h0, thickness_weight=thickness_weight, recompute=True,
+            selection_chunk=pair_chunk)
+        if diagnostics is not None:
+            diagnostics.update(_matched_error_metrics(chosen, pred, target, h0))
+        return terms
 
 
 def matched_plate_terms(pred: Plate, target: Plate, beta: float, h0: float,
@@ -326,43 +399,65 @@ def matched_plate_cost(pred: Plate, target: Plate, beta: float, h0: float,
     return matched_plate_terms(pred, target, beta, h0, thickness_weight).total
 
 
-def _match_plate_set(pred: Plate, target: Plate, beta: float, h0: float,
-                     thickness_weight: float, *, pair_chunk: int) -> PlateMatch:
-    """One complete Hungarian assignment, then differentiable recompute.
+@torch.no_grad()
+def _solve_plate_assignment(pred: Plate, target: Plate, beta: float, h0: float,
+                            thickness_weight: float, *,
+                            pair_chunk: int) -> tuple[np.ndarray, np.ndarray]:
+    """Solve once on detached costs; return original prediction/reference rows.
 
-    Small matrices cross to CPU once; large matrices are assembled directly
-    in the contiguous host solver buffer, with identical FP32 tile costs.
-    The original live plates are gathered only after the discrete solve.
+    A reference permutation must not change which live prediction receives
+    which target gradient even when several assignments have equal cost.
+    Order columns by the stored reference parameters, not their input row
+    numbers. This is only a solver tie convention: no geometry is changed
+    and no perturbation, tolerance or extra objective is added to the costs.
+    Equal parameter rows are interchangeable for prediction supervision.
     """
     n = pred.center.shape[0]
-    host_assignment = n * n >= _HOST_ASSIGNMENT_MIN_PAIRS
-    with torch.no_grad():
-        # Include all cost construction and blocking D2H in a single
-        # scope, regardless of which existing matrix assembly path is used.
-        with phase("match.cost_matrix"):
-            cost_cpu = _plate_cost_matrix(
-                pred, target, beta, h0, thickness_weight,
-                pair_chunk=pair_chunk, host_assignment=host_assignment)
-            if not host_assignment:
-                cost_cpu = cost_cpu.cpu().numpy()
-        with phase("match.hungarian", device_time=False):
-            _require_finite_assignment_costs(cost_cpu)
-            row, col = linear_sum_assignment(cost_cpu)
-            del cost_cpu
+    with phase("match.cost_matrix"):
+        if n > 1:
+            # One linear-size detached CPU key, in field order: center,
+            # rotation (row-major), extent, thickness. lexsort uses the last
+            # key as primary. Preserve the original row identity for return.
+            key = torch.cat([v.flatten(1) for v in target.tensors()], dim=1)
+            key = key.cpu().numpy()
+            order = np.lexsort(key.T[::-1])
+            del key
+            ordered = take_plates(
+                target, torch.as_tensor(order, device=target.center.device,
+                                        dtype=torch.long))
+        else:
+            order = np.arange(n, dtype=np.int64)
+            ordered = target
+        costs = _host_assignment_costs(
+            pred, ordered, beta, h0, thickness_weight, pair_chunk=pair_chunk)
+        del ordered
+    with phase("match.hungarian", device_time=False):
+        row, col = linear_sum_assignment(costs)
+        del costs
+        return row, order[col]
+
+
+def _match_plate_set(pred: Plate, target: Plate, beta: float, h0: float,
+                     thickness_weight: float, *, pair_chunk: int,
+                     diagnostics: dict[str, torch.Tensor] | None = None) -> PlateMatch:
+    """One complete discrete assignment, then differentiable matched costs."""
+    row, col = _solve_plate_assignment(
+        pred, target, beta, h0, thickness_weight, pair_chunk=pair_chunk)
     with phase("match.matched_recompute"):
-        with torch.no_grad():
-            row_idx = torch.as_tensor(row, device=pred.center.device, dtype=torch.long)
-            col_idx = torch.as_tensor(col, device=pred.center.device, dtype=torch.long)
+        row_idx = torch.as_tensor(row, device=pred.center.device, dtype=torch.long)
+        col_idx = torch.as_tensor(col, device=pred.center.device, dtype=torch.long)
+        # For the complete square problem SciPy returns sorted rows 0..N-1.
+        # Predictions are already in that order; only gather original targets.
         terms = _matched_plate_terms(
-            take_plates(pred, row_idx), take_plates(target, col_idx),
-            beta, h0, thickness_weight)
+            pred, take_plates(target, col_idx), beta, h0, thickness_weight,
+            diagnostics=diagnostics, pair_chunk=pair_chunk)
     return PlateMatch(row_idx, col_idx, terms)
 
 
 def match_plate_set(pred: Plate, target: Plate, beta: float, h0: float,
                     thickness_weight: float, *,
                     pair_chunk: int = DEFAULT_PAIR_CHUNK) -> PlateMatch:
-    """One global Hungarian assignment and live FP32 matched recompute."""
+    """Global assignment in canonical reference order; original row indices."""
     _validate_pair(pred, target, matched=True)
     beta, h0, thickness_weight = _cost_parameters(beta, h0, thickness_weight)
     return _match_plate_set(pred, target, beta, h0, thickness_weight,
@@ -381,12 +476,8 @@ def _weighted_plate_values(values: torch.Tensor, weight: float):
     return plate.detach(), plate * weight
 
 
-def _reduce_matched_plate(terms: PlateCostTerms, weight: float):
-    """Reduce the actual selected live pair totals (DESIGN §5.3, §5.5)."""
-    return _weighted_plate_values(terms.total, weight)
-
-
-def _balanced_eos(logits: torch.Tensor) -> torch.Tensor:
+def _balanced_eos(logits: torch.Tensor, *,
+                  diagnostics: dict[str, torch.Tensor] | None = None) -> torch.Tensor:
     """Native FP32 BCE on logits: ADD target 0, terminal target 1.
 
     For binary targets BCE(x, 0) = softplus(x) and BCE(x, 1) =
@@ -395,22 +486,21 @@ def _balanced_eos(logits: torch.Tensor) -> torch.Tensor:
     independently of the number of ADD steps.
     """
     with fp32(logits):
-        add = F.softplus(logits[:-1]).mean(dtype=torch.float32)
+        add = _mean_nonnegative(F.softplus(logits[:-1]), 0)
         eos = F.softplus(-logits[-1])
-        return 0.5 * add + 0.5 * eos
+        if diagnostics is not None:
+            diagnostics["loss_eos_add"] = add.detach()
+            diagnostics["loss_eos_terminal"] = eos.detach()
+        # Two finite FP32 class means may have an unrepresentable sum,
+        # while rounding their separate halves can erase subnormal terms.
+        return ((add.double() + eos.double()) * 0.5).float()
 
 
-def _balanced_eos_values(logits: torch.Tensor, weight: float = 1.0):
+def _balanced_eos_values(logits: torch.Tensor, weight: float = 1.0, *,
+                         diagnostics: dict[str, torch.Tensor] | None = None):
     """Unweighted detached EOS metric and stage-weighted live FP32 loss."""
-    eos = _balanced_eos(logits)
+    eos = _balanced_eos(logits, diagnostics=diagnostics)
     return eos.detach(), eos * weight
-
-
-def _reduce_sample_objective(terms, logits, plate_weight, eos_weight):
-    """The only two formal loss components, using the selected live totals."""
-    plate_metric, plate_value = _reduce_matched_plate(terms, plate_weight)
-    eos_metric, eos_value = _balanced_eos_values(logits, eos_weight)
-    return plate_value + eos_value, plate_metric, eos_metric
 
 
 def balanced_eos_bce(eos_logits: Sequence[torch.Tensor]) -> torch.Tensor:
@@ -424,7 +514,61 @@ def balanced_eos_bce(eos_logits: Sequence[torch.Tensor]) -> torch.Tensor:
     return _balanced_eos(_eos_vector(eos_logits))
 
 
-def sample_training_loss(model, points: torch.Tensor, point_mask: torch.Tensor,
+def _training_rollout(model, xyz: torch.Tensor, n: int, *,
+                      device: torch.device, amp: str) -> tuple[Plate, torch.Tensor]:
+    """Build the live N ADD plates and N+1 logits from one observation.
+
+    Only the reference count crosses this boundary. No target geometry,
+    matching result, loss weight or EOS cutoff is available to the rollout.
+    Its last decode consumes the last ADD and contributes only an EOS logit;
+    it cannot append a plate. Retain the original ADDs and their full history
+    graph. Use the shared decode API without adding or replaying action steps.
+    """
+    pred_plates, pred_raw, eos_logits, checks = [], [], [], []
+    with sample_autocast(device, amp):
+        with phase("train.encode"):
+            memory = model.encode(xyz)
+            state = model.init_decode_state(memory)
+        with phase("train.decode"):
+            prev = None
+            decode_step = model.decode_step
+            decode = profile_first_call("train.decode", decode_step)
+            for _ in range(n):
+                out, state = decode(memory, state, prev_plate=prev)
+                decode = decode_step
+                # All N attempts are supervised ADDs even if the predicted
+                # EOS score would stop an autonomous sequence.
+                prev = out.plate
+                pred_plates.append(prev)
+                pred_raw.append(out.geometry_raw)
+                eos_logits.append(out.eos_logits)
+                if len(pred_raw) == _PREDICTION_CHECK_STEPS:
+                    checks.append(_prediction_block_validity(
+                        pred_raw, pred_plates[-len(pred_raw):], eos_logits[-len(pred_raw):],
+                        device=device))
+                    pred_raw.clear()
+
+            # The terminal step sees the full live history, including the
+            # Nth ADD. Its geometry is not inspected, matched or fed back.
+            out, state = decode_step(memory, state, prev_plate=prev)
+            eos_logits.append(out.eos_logits)
+
+            # Release the outer cache and unused terminal geometry before matching.
+            # The retained tensors keep all required autograd edges alive.
+            del memory, state, out, prev
+            remaining = len(pred_raw)
+            checks.append(_prediction_block_validity(
+                pred_raw, pred_plates[n - remaining:], eos_logits[n - remaining:], device=device))
+            _require_prediction_checks(checks)
+            observe_training_rollout(adds=len(pred_plates), steps=len(eos_logits),
+                                     check_blocks=len(checks),
+                                     largest_check_steps=min(n + 1, _PREDICTION_CHECK_STEPS))
+            del pred_raw, checks
+    with fp32(device):
+        return stack_plates(pred_plates), _eos_vector(eos_logits)
+
+
+def sample_training_loss(model, xyz: torch.Tensor,
                          target_plates: Plate, *, amp: str, h0: float,
                          effective_loss: Mapping[str, float] | SampleObjective,
                          pair_chunk: int = DEFAULT_PAIR_CHUNK) -> SampleLoss:
@@ -436,80 +580,63 @@ def sample_training_loss(model, points: torch.Tensor, point_mask: torch.Tensor,
     freeze modes, runtime configuration and backward/optimizer lifecycle.
     `h0` comes from the run's database metadata, never the current sample.
 
-    N determines only the loop length. Neither targets nor the EOS decision
-    feed back into the model. The terminal candidate is not an ADD.
+    N determines only the loop length. Neither target values nor the EOS
+    decision feed back into the model. Reference tensors are treated as fixed
+    labels even if supplied with autograd history. The terminal candidate is
+    not an ADD.
     """
-    target_plates.validate_shapes(device=points.device)
+    device = next(model.parameters()).device
+    validate_raw_xyz(xyz)
+    target_plates.validate_shapes(device=device)
     n = target_plates.center.shape[0]
     if n < 1:
         raise ValueError("training requires at least one reference plate")
-    if (points.ndim != 3 or points.shape[0] != 1 or points.shape[-1] != 3
-            or points.dtype != torch.float32 or point_mask.shape != points.shape[:2]
-            or point_mask.dtype != torch.bool or point_mask.device != points.device):
-        raise ValueError("expected one FP32 [1,M,3] sample, bool mask and FP32 targets on one device")
-    if amp not in ("fp32", "bf16"):
-        raise ValueError("amp must be fp32 or bf16")
     objective = (effective_loss if isinstance(effective_loss, SampleObjective)
                  else SampleObjective(effective_loss, h0))
     if objective.h0 != h0:
         raise ValueError("sample objective h0 must match the run h0")
 
-    pred_plates, pred_raw, eos_logits = [], [], []
-    # Exactly one encode and N+1 self-predicted decode steps. Keep the
-    # original ADD plates live both for history and for the final set loss;
-    # neither targets nor any predicted EOS decision controls the rollout.
-    with sample_autocast(points, amp):
-        with phase("train.encode"):
-            memory = model.encode(points, point_mask)
-            state = model.init_decode_state(memory)
-        with phase("train.decode"):
-            prev = None
-            decode_step = model.decode_step
-            decode = profile_first_call("train.decode", decode_step)
-            for t in range(n + 1):
-                out, state = decode(memory, state, prev_plate=prev)
-                decode = decode_step
-                eos_logits.append(out.eos_logits)
-                if t < n:
-                    prev = out.plate
-                    pred_plates.append(prev)
-                    pred_raw.append(out.geometry_raw)
-    # Release the outer cache and unused terminal geometry before the
-    # combined guard and matching. The live ADDs and EOS logits retain
-    # everything autograd needs, including the self-history graph.
-    del memory, state, out, prev
-    # Only ADD geometry and all N+1 EOS logits are supervised/checked.
-    require_finite_predictions(pred_raw, pred_plates, eos_logits, device=points.device)
-    del pred_raw
-
-    with fp32(points):
-        pred = stack_plates(pred_plates)
-        logits = _eos_vector(eos_logits)
-        del pred_plates, eos_logits
+    pred, logits = _training_rollout(model, xyz, n, device=device, amp=amp)
+    # Only here does the full reference set enter the objective. Reference
+    # geometry is immutable supervision, not a trainable input. Detach its
+    # four fields without copying or changing their order/values. In
+    # particular, a caller-supplied reference derived from another graph
+    # must not provide a shortcut back to model parameters. The lower-level
+    # paired-cost functions remain differentiable in either operand for
+    # explicit mathematical use; the formal training objective is not.
+    target_plates = Plate(*(value.detach() for value in target_plates.tensors()))
+    metrics = {}
+    with fp32(device):
         with phase("train.match", device_time=False):
             match = _match_plate_set(
                 pred, target_plates, objective.beta, objective.h0,
-                objective.thickness_weight, pair_chunk=pair_chunk)
+                objective.thickness_weight, pair_chunk=pair_chunk,
+                diagnostics=metrics)
         with phase("train.loss_reduce"):
             terms = match.terms
-            loss, plate_loss, eos_loss = _reduce_sample_objective(
-                terms, logits, objective.plate, objective.eos)
+            plate_loss, plate_value = _weighted_plate_values(terms.total, objective.plate)
+            eos_loss, eos_value = _balanced_eos_values(
+                logits, objective.eos, diagnostics=metrics)
+            loss = plate_value + eos_value
             if not bool(torch.isfinite(loss).item()):
                 raise FloatingPointError("non-finite training loss")
             if not loss.requires_grad:
                 raise RuntimeError("training loss has no gradient path")
 
             # Metrics are sample means, not plate-count-weighted window means.
-            # The fixed 0-logit logging threshold does not affect the loss.
+            # Compare in FP64 so a non-representable cutoff is not rounded
+            # to FP32 by tensor/scalar promotion. This is the same boundary
+            # as the generator's Python-float comparison, including ties.
+            # Only these N+1 detached diagnostic scalars are widened.
             with torch.no_grad():
-                metrics = {
+                eos_decisions = logits.detach().to(torch.float64) >= objective.eos_cutoff
+                metrics.update({
                     "loss": loss.detach(),
                     "loss_plate": plate_loss,
                     "loss_eos": eos_loss,
                     "corner_loss": _mean_nonnegative(terms.corner.detach(), 0),
                     "weighted_thickness_loss": _mean_nonnegative(terms.weighted_thickness.detach(), 0),
-                    "thickness_mae_normalized": _mean_nonnegative(terms.thickness_mae_normalized.detach(), 0),
-                    "add_accuracy": (logits[:-1] < 0).float().mean(),
-                    "eos_accuracy": (logits[-1] >= 0).float(),
-                }
+                    "add_accuracy": (~eos_decisions[:-1]).float().mean(),
+                    "eos_accuracy": eos_decisions[-1].float(),
+                })
     return SampleLoss(loss, metrics)

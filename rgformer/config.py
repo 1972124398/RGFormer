@@ -12,7 +12,12 @@ from pathlib import Path
 import yaml
 
 from ._defaults import DEFAULT_CONFIG
-from .numeric_contract import MAX_SEED, require_fp32_scalar, require_real_scalar
+from .device import normalize_device_name
+from .numeric_contract import MAX_SEED, require_fp32_scalar, require_real_scalar, round_positive_fp32
+
+FIXED_EVALUATION_PROTOCOL = "fixed-k-failure-zero-v1"
+BEST_RANKING_PROTOCOL = "object-half-up-local-fraction-v1"
+MAX_RANKING_DECIMALS = 15
 
 
 class ConfigError(ValueError):
@@ -20,10 +25,20 @@ class ConfigError(ValueError):
 
 
 MODULE_GROUPS = ("stem", "encoder", "memory", "structure_encoder", "decoder", "prediction_heads")
+# Explicit allowlists: adding a future run-level field to loader/compute
+# must not automatically make it an allowed stage override.
+STAGE_LOADER_KEYS = frozenset((
+    "num_workers", "prefetch_factor", "persistent_workers", "pin_memory",
+    "non_blocking", "worker_threads",
+))
+STAGE_COMPUTE_KEYS = frozenset((
+    "stem_point_chunk", "knn_query_chunk", "geometry_message_chunk",
+    "attention_query_chunk", "knn_distance_mode", "matmul_precision",
+))
 STAGE_TRAIN_KEYS = frozenset((
     "batch_size", "accum_steps", "amp", "optimizer", "scheduler", "checkpoint",
     "freeze_modules", "module_lr_multipliers", "loss_scale", "smooth_l1_beta_multiplier",
-    "eval_every_updates", "log_every_updates",
+    "eval_every_updates", "save_every_updates", "log_every_updates",
 ))
 
 
@@ -104,6 +119,13 @@ def _fp32_real(x, path, *, positive=False, nonnegative=False):
         raise ConfigError(str(exc)) from exc
 
 
+def _initial_size(x, path):
+    try:
+        return round_positive_fp32(x, path)
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from exc
+
+
 def _ints(x, path, *, nonempty=False):
     _require(type(x) is list and (not nonempty or bool(x)), path, "expected integer list")
     for i, v in enumerate(x):
@@ -121,7 +143,7 @@ def _known(obj, allowed, path):
 _ZERO_COUNTS = frozenset((
     "local_conv_layers", "attention_pre_conv_layers", "attention_post_conv_layers",
     "geometry_conv_layers", "pre_layers", "post_layers", "transition_conv_layers",
-    "num_workers", "eval_every_updates", "warmup_steps", "ranking_decimals",
+    "num_workers", "eval_every_updates", "save_every_updates", "warmup_steps", "ranking_decimals",
 ))
 
 
@@ -176,7 +198,10 @@ def _check_value(key, val, example, path):
     # lists of widths/scales, and the few real options whose default is an int.
     if val is None and example is None:
         return
-    if key == "groups" and example == "depthwise":
+    if key == "validation_database":
+        _require(type(val) is str and bool(val.strip()) and "\x00" not in val,
+                 path, "expected null or an explicit nonempty database path")
+    elif key == "groups" and example == "depthwise":
         if not (type(val) is str and val == "depthwise"):
             _int(val, path)
     elif key == "hidden_dims" or key.endswith("_hidden_dims") or key == "neighbors":
@@ -185,7 +210,12 @@ def _check_value(key, val, example, path):
         _int(val, path)
     elif key in ("fine_source_stage", "coarse_source_stage"):
         _require(type(val) is int, path, "expected integer stage index")
-    elif key in ("seed", "sampling_seed"):
+    elif key == "depth" or (key == "layers" and path.endswith(".structure_encoder.layers")):
+        # Encoder transitions and the observation-conditioned initial
+        # structure bank are real consumers even without repeated blocks.
+        # Decoder depth and MLP layer counts remain strictly positive.
+        _int(val, path, 0)
+    elif key == "seed":
         _int(val, path, 0, MAX_SEED)
     elif key == "betas":
         _require(type(val) is list and len(val) == 2, path, "expected two AdamW betas")
@@ -200,10 +230,10 @@ def _check_value(key, val, example, path):
         if type(example) is list:
             _require(type(val) is list and len(val) == 2, path, "expected two positive extents")
             for i, size in enumerate(val):
-                _fp32_real(size, f"{path}[{i}]", positive=True)
+                _initial_size(size, f"{path}[{i}]")
         else:
-            _fp32_real(val, path, positive=True)
-    elif key in ("size_floor_normalized", "radius_factor",
+            _initial_size(val, path)
+    elif key in ("radius_factor",
                  "reference_init_scale", "reference_step"):
         _fp32_real(val, path, positive=True)
     elif key in ("layer_scale_init", "bias_init", "gate_scale_init", "gate_bias_init"):
@@ -215,13 +245,18 @@ def _check_value(key, val, example, path):
         _real(val, path, lower=0, upper=1)
     elif key == "eos_threshold":
         _real(val, path)
-        _require(0 < val < 1, path, "expected probability strictly between 0 and 1")
+        _require(0 < val < 1, path, "expected sigmoid-score threshold strictly between 0 and 1")
     elif key in ("bottleneck_ratio", "hidden_ratio", "expansion",
                  "smooth_l1_beta", "smooth_l1_beta_multiplier", "lr", "grad_clip",
                  "surface_tolerance_ratio", "sample_timeout_seconds", "plate", "eos"):
         _real(val, path, positive=True)
     elif key in ("weight_decay", "thickness_weight"):
         _real(val, path, lower=0)
+    elif key == "device":
+        try:
+            normalize_device_name(val)
+        except ValueError as exc:
+            raise ConfigError(f"{path}: {exc}") from exc
     elif key == "amp":
         _require(type(val) is str and val in ("bf16", "fp32"), path, "expected bf16/fp32")
     elif key == "name":
@@ -244,11 +279,8 @@ def _check_value(key, val, example, path):
         raise ConfigError(f"{path}: unsupported configuration type")
 
 
-def validate_model_runtime(sampling_seed: int, grid_resolution: int,
-                           compute: dict, checkpoint: dict) -> None:
+def validate_model_runtime(compute: dict, checkpoint: dict) -> None:
     """Validate the resolved, scalar-only network execution settings."""
-    _int(sampling_seed, "sampling_seed", 0, 2**63 - 1)
-    _int(grid_resolution, "grid_resolution")
     _check_mapping(compute, DEFAULT_CONFIG["compute"], "compute", complete=True)
     _check_mapping(checkpoint, DEFAULT_CONFIG["train"]["checkpoint"],
                    "checkpoint", complete=True)
@@ -280,7 +312,7 @@ def _group(c, groups, path):
 
 def _ca(cfg, path):
     _require(cfg["type"] in ("eca", "mlp"), path, "CA type must be eca or mlp")
-    if cfg["type"] == "eca":
+    if cfg["enabled"] and cfg["type"] == "eca":
         _require(cfg["kernel_size"] % 2 == 1, path, "ECA kernel must be odd")
 
 
@@ -296,44 +328,51 @@ def _validate_model_structure(model):
         if tokens < prev:
             _require(effective["transition_conv_layers"] > 0,
                      path+".transition_conv_layers", "token reduction requires a transition convolution")
-        _attention(c, stage["heads"], effective["global_attention"], path+".global_attention")
-        _group(c, effective["ema_groups"], path+".ema_groups")
-        _group(c, effective["global_gate"]["groups"], path+".global_gate.groups")
-        _ca(effective["channel_attention"], path+".channel_attention")
+        if stage["depth"]:
+            if effective["global_attention"]["enabled"]:
+                _attention(c, stage["heads"], effective["global_attention"],
+                           path+".global_attention")
+                if effective["global_gate"]["enabled"]:
+                    _group(c, effective["global_gate"]["groups"],
+                           path+".global_gate.groups")
+            if effective["geometry_ema"]["enabled"]:
+                _group(c, effective["ema_groups"], path+".ema_groups")
+            _ca(effective["channel_attention"], path+".channel_attention")
         prev = tokens
     for name in ("fine_source_stage", "coarse_source_stage"):
         idx = model["memory"][name]
         _require(-len(enc["stages"]) <= idx < len(enc["stages"]),
                  "model.memory."+name, "stage index out of range")
     st = model["structure_encoder"]
-    _attention(st["dim"], st["heads"], st["attention"], "model.structure_encoder.attention")
-    _group(st["dim"], st["ema_groups"], "model.structure_encoder.ema_groups")
-    _group(st["dim"], st["gate"]["groups"], "model.structure_encoder.gate.groups")
-    _ca(st["channel_attention"], "model.structure_encoder.channel_attention")
+    if st["layers"]:
+        _attention(st["dim"], st["heads"], st["attention"], "model.structure_encoder.attention")
+        if st["geometry_ema"]["enabled"]:
+            _group(st["dim"], st["ema_groups"], "model.structure_encoder.ema_groups")
+        if st["gate"]["enabled"]:
+            _group(st["dim"], st["gate"]["groups"], "model.structure_encoder.gate.groups")
+        _ca(st["channel_attention"], "model.structure_encoder.channel_attention")
     dec = model["decoder"]
     _attention(dec["dim"], dec["heads"], dec, "model.decoder")
     for key in ("self_attention_gate", "memory_gate"):
-        _group(dec["dim"], dec[key]["groups"], "model.decoder."+key+".groups")
-    groups = dec["causal_conv"]["groups"]
-    if groups != "depthwise":
-        _group(dec["dim"], groups, "model.decoder.causal_conv.groups")
+        if dec[key]["enabled"]:
+            _group(dec["dim"], dec[key]["groups"], "model.decoder."+key+".groups")
+    conv = dec["causal_conv"]
+    if (conv["pre_layers"] or conv["post_layers"]) and conv["groups"] != "depthwise":
+        _group(dec["dim"], conv["groups"], "model.decoder.causal_conv.groups")
 
 
-def validate_model(model: dict, geometry: dict) -> None:
+def validate_model(model: dict) -> None:
     """Validate a complete model configuration before constructing a network."""
     _check_mapping(model, DEFAULT_CONFIG["model"], "model", complete=True)
-    _check_mapping(geometry, DEFAULT_CONFIG["geometry"], "geometry", complete=True)
     _validate_model_structure(model)
 
 
-def resolve_model_config(model: dict, geometry: dict) -> tuple[dict, dict]:
+def resolve_model_config(model: dict) -> dict:
     """Resolve construction mappings, retaining module-local sparse overrides."""
     _check_mapping(model, DEFAULT_CONFIG["model"], "model")
-    _check_mapping(geometry, DEFAULT_CONFIG["geometry"], "geometry")
     resolved = merge_config(DEFAULT_CONFIG["model"], model)
-    g = merge_config(DEFAULT_CONFIG["geometry"], geometry)
     _validate_model_structure(resolved)
-    return resolved, g
+    return resolved
 
 
 def _effective_loss(loss, train):
@@ -360,6 +399,26 @@ class StageConfig:
     reset_optimizer: bool
     config: dict
 
+    def evaluation_due(self, completed: int) -> bool:
+        """Formal evaluation uses successful stage-local updates, including the end."""
+        interval = self.config["train"]["eval_every_updates"]
+        return 0 < completed <= self.updates and (
+            completed == self.updates or (interval > 0 and completed % interval == 0))
+
+    def next_evaluation_update(self, completed: int) -> int:
+        """End of the next finite training-loader segment."""
+        if not 0 <= completed < self.updates:
+            raise ValueError("no remaining stage updates before evaluation")
+        interval = self.config["train"]["eval_every_updates"]
+        return (min(self.updates, (completed // interval + 1) * interval)
+                if interval else self.updates)
+
+    def periodic_save_due(self, completed: int) -> bool:
+        """Only non-evaluation saves; coincident boundaries share the pre-save."""
+        interval = self.config["train"]["save_every_updates"]
+        return (0 < completed < self.updates and interval > 0
+                and completed % interval == 0 and not self.evaluation_due(completed))
+
     @property
     def micro_batches(self) -> int:
         return self.updates * self.config["train"]["accum_steps"]
@@ -373,24 +432,23 @@ class StageConfig:
         return _effective_loss(self.config["loss"], self.config["train"])
 
 
-# Only these sections can vary by stage. Static model/geometry/evaluation
-# mappings are not traversed or copied while checking each stage's overrides.
-_STAGE_SECTIONS = ("data", "loader", "compute", "train")
+# Raw observation and model/evaluation are fixed across stages.
+# Resource chunking does not change the selected point mathematics.
+_STAGE_SECTIONS = ("loader", "compute", "train")
 
 
 def _iter_stage_settings(base):
     template = DEFAULT_CONFIG
     stage_templates = {
-        "data": {"num_points": template["data"]["num_points"]},
-        "loader": template["loader"],
-        "compute": template["compute"],
+        "loader": {k: template["loader"][k] for k in STAGE_LOADER_KEYS},
+        "compute": {k: template["compute"][k] for k in STAGE_COMPUTE_KEYS},
         "train": {k: template["train"][k] for k in STAGE_TRAIN_KEYS},
     }
     train = base["train"]
-    # Only merge the fields a stage may override. In particular, validating
-    # one stage must not copy the complete list of all stage definitions.
+    # Each stage starts from the same base, never from the preceding stage.
+    # Overlay only the supplied, permitted stage fields.
+    # Do not copy all stage definitions while resolving one stage.
     stage_base = {
-        "data": base["data"],
         "loader": base["loader"],
         "compute": base["compute"],
         "train": {k: v for k, v in train.items() if k in STAGE_TRAIN_KEYS},
@@ -427,9 +485,13 @@ def resolve_stages(base: dict) -> list[StageConfig]:
 
     The network mapping is validated at model construction, not per stage.
     """
-    runtime_template = {k: v for k, v in DEFAULT_CONFIG.items() if k not in ("model", "geometry")}
+    _known(base, DEFAULT_CONFIG, "config")
+    _require("model" in base, "config.model", "resolved model configuration required")
+    runtime_template = {k: v for k, v in DEFAULT_CONFIG.items() if k != "model"}
     _check_mapping({k: base[k] for k in runtime_template if k in base},
                    runtime_template, "config", complete=True)
+    _int(base["evaluation"]["ranking_decimals"], "evaluation.ranking_decimals",
+         0, MAX_RANKING_DECIMALS)
     static = {k: v for k, v in base.items() if k not in _STAGE_SECTIONS}
     result = []
     for name, i, updates, reset, effective in _iter_stage_settings(base):
@@ -459,8 +521,19 @@ def _yaml_relative(path: Path, value: str, field: str) -> str:
         raise ConfigError(f"{location}: cannot resolve {value!r}: {exc}") from exc
 
 
-def load_training_config(path: str | Path, *, output: str | Path | None = None) -> dict:
-    """Read base config and validate all stages; no DB or model is opened."""
+def load_training_config(
+    path: str | Path, *,
+    output: str | Path | None = None,
+    validation_database: str | Path | None = None,
+    device: str | None = None,
+    ema_device: str | None = None,
+) -> dict:
+    """Resolve a new run's settings and stages; no DB or model is opened.
+
+    Explicit path overrides use the caller's working directory; values from
+    YAML use the YAML directory. Devices are independent run-fixed settings.
+    Resume never calls this new-run loader.
+    """
     path = Path(path)
     raw = read_yaml(path)
     _check_mapping(raw, DEFAULT_CONFIG, "config")
@@ -469,10 +542,29 @@ def load_training_config(path: str | Path, *, output: str | Path | None = None) 
     _require("database" in raw.get("data", {}), "data.database", "explicit database required")
     _require("stages" in raw.get("train", {}), "train.stages", "explicit stage budgets required")
     base = merge_config(DEFAULT_CONFIG, raw)
+    _int(base["evaluation"]["ranking_decimals"], "evaluation.ranking_decimals",
+         0, MAX_RANKING_DECIMALS)
     _validate_model_structure(base["model"])
     base["data"]["database"] = _yaml_relative(path, base["data"]["database"], "data.database")
+    if validation_database is not None:
+        base["data"]["validation_database"] = str(Path(validation_database).resolve())
+    elif base["data"]["validation_database"] is not None:
+        base["data"]["validation_database"] = _yaml_relative(
+            path, base["data"]["validation_database"], "data.validation_database")
     base["train"]["output"] = (str(Path(output).resolve()) if output is not None
                                else _yaml_relative(path, base["train"]["output"], "train.output"))
+    if device is not None:
+        _check_value("device", device, DEFAULT_CONFIG["train"]["device"], "train.device")
+        base["train"]["device"] = device
+    if ema_device is not None:
+        _check_value("device", ema_device, DEFAULT_CONFIG["train"]["ema"]["device"],
+                     "train.ema.device")
+        base["train"]["ema"]["device"] = ema_device
+    # New runs store canonical device names. Historical resume documents
+    # may still contain the documented CUDA shorthand; their saved config
+    # is not rewritten during stage resolution.
+    base["train"]["device"] = normalize_device_name(base["train"]["device"])
+    base["train"]["ema"]["device"] = normalize_device_name(base["train"]["ema"]["device"])
     # Validate stage relationships without materializing full stage/model copies.
     for _ in _iter_stage_settings(base):
         pass
@@ -480,7 +572,7 @@ def load_training_config(path: str | Path, *, output: str | Path | None = None) 
 
 
 def load_checkpoint_database(path: str | Path) -> Path:
-    """External YAML for checkpoint evaluation only chooses a database."""
+    """Explicit checkpoint scoring target, always data.database (not a training validation override)."""
     path = Path(path)
     data = read_yaml(path).get("data")
     _require(type(data) is dict and "database" in data, "data.database", "explicit database required")
@@ -492,32 +584,29 @@ def load_json_evaluation_config(path: str | Path) -> dict:
     raw = read_yaml(path)
     rules = raw.get("evaluation", {})
     _check_mapping(rules, DEFAULT_CONFIG["evaluation"], "evaluation")
-    return merge_config(DEFAULT_CONFIG["evaluation"], rules)
-
-
-def _inference_fields(base: dict, sampling_seed: int) -> dict:
-    """The single schema-2 projection shared by saving and validation."""
-    return {
-        "model": base["model"], "geometry": base["geometry"],
-        "data": {k: base["data"][k] for k in ("num_points", "sampling")},
-        "sampling_seed": sampling_seed,
-        "compute": base["compute"], "amp": base["train"]["amp"],
-        "infer": base["infer"], "runtime": base["runtime"],
-    }
-
-
-def _evaluation_fields(base: dict) -> dict:
-    return {"rules": base["evaluation"], "loader": base["loader"]}
+    resolved = merge_config(DEFAULT_CONFIG["evaluation"], rules)
+    _int(resolved["ranking_decimals"], "evaluation.ranking_decimals",
+         0, MAX_RANKING_DECIMALS)
+    return resolved
 
 
 def inference_config(base: dict) -> dict:
-    from .data import derive_seed
-    return deepcopy(_inference_fields(
-        base, derive_seed(base["train"]["seed"], "space_sampling")))
+    """Project base (not stage) settings for schema-5 deployment/evaluation.
+
+    All observation geometry is derived from the complete input and model.
+    No training database, data sampling, optimizer or stage budget belongs here.
+    """
+    return deepcopy({
+        "model": base["model"],
+        "compute": base["compute"], "amp": base["train"]["amp"],
+        "infer": base["infer"], "runtime": base["runtime"],
+    })
 
 
 def evaluation_config(base: dict) -> dict:
-    return deepcopy(_evaluation_fields(base))
+    return deepcopy({"rules": base["evaluation"], "loader": base["loader"],
+                     "fixed_protocol": FIXED_EVALUATION_PROTOCOL,
+                     "ranking_protocol": BEST_RANKING_PROTOCOL})
 
 
 def validate_checkpoint_configs(inference: dict, evaluation: dict) -> None:
@@ -527,8 +616,26 @@ def validate_checkpoint_configs(inference: dict, evaluation: dict) -> None:
     _check_mapping checks the ordinary container/leaf types as well as the
     field contracts, retaining only the documented sparse module overrides.
     """
-    _check_mapping(inference, _inference_fields(DEFAULT_CONFIG, 0),
+    _check_mapping(inference, inference_config(DEFAULT_CONFIG),
                    "inference_config", complete=True)
-    _check_mapping(evaluation, _evaluation_fields(DEFAULT_CONFIG),
-                   "evaluation_config", complete=True)
+    template = evaluation_config(DEFAULT_CONFIG)
+    if type(evaluation) is dict and "ranking_protocol" not in evaluation:
+        # Historical schema-5 deployment files remain readable, but their
+        # evaluation records never acquire the new ranking identity.
+        del template["ranking_protocol"]
+    if type(evaluation) is dict and "fixed_protocol" not in evaluation:
+        # Older model files retain their historical identity; no retroactive
+        # claim that their run used the frozen protocol.
+        del template["fixed_protocol"]
+    _check_mapping(evaluation, template, "evaluation_config", complete=True)
+    if "fixed_protocol" in evaluation:
+        _require(evaluation["fixed_protocol"] == FIXED_EVALUATION_PROTOCOL,
+                 "evaluation_config.fixed_protocol", "unknown fixed evaluation protocol")
+        _require("ranking_protocol" in evaluation,
+                 "evaluation_config.ranking_protocol", "required by fixed evaluation protocol")
+    if "ranking_protocol" in evaluation:
+        _require(evaluation["ranking_protocol"] == BEST_RANKING_PROTOCOL,
+                 "evaluation_config.ranking_protocol", "unknown best ranking protocol")
+        _int(evaluation["rules"]["ranking_decimals"],
+             "evaluation_config.rules.ranking_decimals", 0, MAX_RANKING_DECIMALS)
     _validate_model_structure(inference["model"])

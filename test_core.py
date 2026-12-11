@@ -49,10 +49,36 @@ class TestCLIContracts(unittest.TestCase):
                 options += ["--output", str(output)]
             with self.subTest(output=output), patch("rgformer.training.run_training") as run:
                 self.assertEqual(train.main(options), 0)
-                run.assert_called_once_with(config=Path("a.yaml"), output=output)
+                run.assert_called_once_with(
+                    config=Path("a.yaml"), output=output, validation_database=None,
+                    device=None, ema_device=None)
+        with patch("rgformer.training.run_training") as run:
+            self.assertEqual(train.main([
+                "--config", "a.yaml", "--device", "cuda", "--ema-device", "cpu",
+                "--validation-database", "validation data/index.sqlite3",
+                "--output", "runs/new",
+            ]), 0)
+            run.assert_called_once_with(
+                config=Path("a.yaml"), output=Path("runs/new"),
+                validation_database=Path("validation data/index.sqlite3"),
+                device="cuda:0", ema_device="cpu")
+        with patch("rgformer.training.resume_training") as resume:
+            self.assertEqual(train.main(["--resume", "runs/old/resume.pt"]), 0)
+            resume.assert_called_once_with(resume=Path("runs/old/resume.pt"))
+            for flag, value in (
+                ("--config", "a.yaml"), ("--output", "runs/new"),
+                ("--validation-database", "another.sqlite3"),
+                ("--device", "cpu"), ("--ema-device", "cpu"),
+            ):
+                self.assert_invalid(train.main, ["--resume", "runs/old/resume.pt", flag, value])
+            self.assertEqual(resume.call_count, 1)
+        for args in (["--config", "a.yaml", "--device", "cpu:0"],
+                     ["--config", "a.yaml", "--ema-device", "cuda:-1"],
+                     ["--conf", "a.yaml"]):
+            self.assert_invalid(train.main, args)
 
     def test_inference_defaults(self):
-        with patch("rgformer.model.run_inference") as run:
+        with patch("rgformer.inference.run_inference") as run:
             run.return_value.normal_eos = True
             run.return_value.plate_count = 1
             run.return_value.elapsed_seconds = 0.125
@@ -62,23 +88,26 @@ class TestCLIContracts(unittest.TestCase):
             run.assert_called_once_with(
                 checkpoint=Path("model.pt"), input_path=Path("scan.txt"),
                 output=Path("out"), weights=None, eos_threshold=None,
-                timeout_seconds=None, device="cuda:0",
+                timeout_seconds=None, device="cuda:0", cancelled=None,
+                export_midplanes=None, export_input_xyz=None, color_by_patch=None,
             )
 
     def test_inference_overrides(self):
-        with patch("rgformer.model.run_inference") as run:
+        with patch("rgformer.inference.run_inference") as run:
             run.return_value.normal_eos = True
             run.return_value.plate_count = 1
             run.return_value.elapsed_seconds = 0.125
             self.assertEqual(infer.main([
                 "--checkpoint", "last.pt", "--input", "scan.txt", "--output", "out",
                 "--weights", "ema", "--eos-threshold", "0.7", "--timeout-seconds", "12.5",
-                "--device", "cpu"
+                "--device", "cpu", "--no-export-input-xyz", "--export-midplanes",
+                "--no-color-by-patch",
             ]), 0)
             run.assert_called_once_with(
                 checkpoint=Path("last.pt"), input_path=Path("scan.txt"),
                 output=Path("out"), weights="ema", eos_threshold=0.7,
-                timeout_seconds=12.5, device="cpu",
+                timeout_seconds=12.5, device="cpu", cancelled=None,
+                export_midplanes=True, export_input_xyz=False, color_by_patch=False,
             )
 
     def test_inference_rejects_invalid_options(self):
@@ -99,28 +128,41 @@ class TestCLIContracts(unittest.TestCase):
         self.assert_invalid(infer.main, base)
         self.assert_invalid(infer.main, base + ["--input", "scan.txt", "--input-dir", "scans"])
 
+    @staticmethod
+    def _checkpoint_cli_report():
+        return {
+            "metrics": {"nonempty_completion_count": 0, "sample_count": 1, "failure_count": 1},
+            "weights_kind": "raw", "formal_best_eligible": False,
+            "evaluation_protocol": "fixed-k-failure-zero-v1",
+            "protocol_relation": "same_saved_protocol", "protocol_differences": [],
+        }
+
     def test_checkpoint_evaluation_dispatch(self):
-        with patch("rgformer.training.run_checkpoint_evaluation") as run:
+        with patch("rgformer.evaluation.run_checkpoint_evaluation",
+                   return_value=self._checkpoint_cli_report()) as run:
             self.assertEqual(evaluate.main([
                 "--config", "a.yaml", "--checkpoint", "last.pt", "--output", "out",
                 "--weights", "raw", "--eos-threshold", "0.6",
             ]), 0)
             run.assert_called_once_with(
-                config=Path("a.yaml"), checkpoint=Path("last.pt"),
+                config=Path("a.yaml"), database=None, checkpoint=Path("last.pt"),
                 output=Path("out"), weights="raw", eos_threshold=0.6, device="cuda:0",
+                cancelled=None,
             )
 
     def test_checkpoint_evaluation_explicit_devices(self):
         base = ["--config", "a.yaml", "--checkpoint", "last.pt", "--output", "out"]
         for value, expected in (("cpu", "cpu"), ("cuda:2", "cuda:2"), ("cuda", "cuda:0")):
-            with self.subTest(value=value), patch("rgformer.training.run_checkpoint_evaluation") as run:
+            with self.subTest(value=value), patch("rgformer.evaluation.run_checkpoint_evaluation",
+                                                  return_value=self._checkpoint_cli_report()) as run:
                 self.assertEqual(evaluate.main(base + ["--device", value]), 0)
                 run.assert_called_once_with(
-                    config=Path("a.yaml"), checkpoint=Path("last.pt"), output=Path("out"),
-                    weights=None, eos_threshold=None, device=expected)
+                    config=Path("a.yaml"), database=None, checkpoint=Path("last.pt"),
+                    output=Path("out"), weights=None, eos_threshold=None, device=expected,
+                    cancelled=None)
 
     def test_invalid_cuda_index_cannot_alias_another_device(self):
-        from rgformer.runtime_errors import execution_device
+        from rgformer.device import execution_device
         # A two-GPU topology must not accept a large index as GPU 0/1,
         # even if the installed Torch narrows DeviceIndex during parsing.
         with patch("torch.cuda.is_available", return_value=True), \

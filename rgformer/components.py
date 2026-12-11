@@ -277,10 +277,10 @@ class GroupResidualGate(nn.Module):
         super().__init__()
         self.groups = cfg["groups"]
         self.dim = dim
-        if dim % self.groups:
-            raise ValueError("gate groups must divide residual channels")
         self.enabled = cfg["enabled"]
         if self.enabled:
+            if dim % self.groups:
+                raise ValueError("gate groups must divide residual channels")
             widths = cfg["hidden_dims"]
             if widths is None:
                 widths = [max(1, math.floor(dim * cfg["hidden_ratio"]))]

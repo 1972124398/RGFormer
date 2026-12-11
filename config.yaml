@@ -1,7 +1,6 @@
 data:
   database: data/index.sqlite3
-  num_points: 8192
-  sampling: {grid_resolution: 32}
+  validation_database: null  # 独立验证快照；null 表示训练内固定评价
 loader:
   num_workers: 4
   prefetch_factor: 2
@@ -123,9 +122,6 @@ model:
     thickness: {hidden_dims: [128, 64], init_normalized: null}
     eos: {hidden_dims: [128, 64], bias_init: -2.0}
 
-geometry:
-  size_floor_normalized: 0.000001
-
 loss:
   plate: 1.0
   eos: 0.1
@@ -147,14 +143,15 @@ train:
   loss_scale: {}
   smooth_l1_beta_multiplier: 1.0
   eval_every_updates: 1000
+  save_every_updates: 500
   log_every_updates: 20
-  seed: 42  # 空间采样与训练样本顺序使用独立派生种子
+  seed: 42  # run 级训练随机源；不允许阶段覆盖
   output: runs/rgformer
   # updates 为 optimizer.step 次数；以下为示例预算，不由数据库大小推导。
+  # 每阶段独立继承基础配置；仅允许 loader、compute 及文档列出的 train 字段覆盖。
   stages:
     - name: stage_1
       updates: 3000
-      data: {num_points: 8192}
       train:
         optimizer: {lr: 0.0002}
         scheduler: {warmup_ratio: 0.05, min_lr_ratio: 0.1}
@@ -162,13 +159,13 @@ train:
     - name: stage_2
       updates: 7000
       reset_optimizer: false
-      data: {num_points: 8192}
       train:
         optimizer: {lr: 0.0001}
         scheduler: {warmup_ratio: 0.05, min_lr_ratio: 0.1}
         smooth_l1_beta_multiplier: 1.0
 
 compute:
+  stem_point_chunk: 16384  # 原始记录工作块，不限制输入总点数
   knn_query_chunk: 256
   geometry_message_chunk: 256
   attention_query_chunk: 128
@@ -180,10 +177,10 @@ evaluation:
   sample_count: 128  # 同一 run 固定无放回抽样评价；不限制训练样本池。
   surface_grid_size: 16
   surface_tolerance_ratio: 0.01
-  volume_iou: false  # 独立辅助报告，不参与 best 排序
+  volume_iou: true  # 默认正式材料评价；显式 false 仅辅助报告，不更新 best
   volume_samples_per_plate: 2048
   sample_timeout_seconds: 120
-  ranking_decimals: 4
+  ranking_decimals: 2
   seed: 42
 
 runtime:

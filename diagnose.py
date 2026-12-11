@@ -1,29 +1,40 @@
 """Independent RGFormer performance and learning diagnostics (no formal best or weights)."""
 from __future__ import annotations
 
+import sys
+
 from rgformer.cli import (CONFIG_HELP, DEVICE_HELP, OUTPUT_HELP, PATH_HELP, TIMEOUT_HELP,
                           add_generation_options, add_path, add_version, make_parser,
                           nonnegative_int as _nonnegative_int, positive_int as _positive_int,
-                          positive_seconds as _positive_float, probability as _probability,
-                          print_result, report_failure)
+                          positive_seconds as _positive_float, device_argument,
+                          print_result, report_failure, run_with_console_cancellation)
 
 
 def build_parser():
     parser = make_parser(__doc__, epilog=PATH_HELP)
+    parser.allow_abbrev = False
     modes = parser.add_subparsers(dest="mode", required=True)
     training = modes.add_parser("train", help="fresh real stage-prefix update measurement")
     learning = modes.add_parser("learn", help="real 1–3 object raw learning and complete fixed geometry evaluation")
-    inference = modes.add_parser("infer", help="real saved checkpoint measurement")
+    inference = modes.add_parser(
+        "infer", help="real saved checkpoint measurement",
+        epilog="First Ctrl+C requests cancellation at a generation work boundary; "
+               "a second Ctrl+C interrupts immediately. See performance.json for "
+               "actual termination and accepted ADD count. Exit: 0 completed, "
+               "1 failed, 2 invalid arguments, 130 cancelled.")
 
     for mode in (training, learning, inference):
+        mode.allow_abbrev = False
         add_version(mode)
         add_path(mode, "--output", required=True, help=OUTPUT_HELP)
-        mode.add_argument("--device", default="cuda:0" if mode is inference else None,
+        mode.add_argument("--device", type=device_argument,
+                          default="cuda:0" if mode is inference else None,
                           help=DEVICE_HELP + (" Defaults to cuda:0." if mode is inference
                                                else " Defaults to train.device in YAML."))
     for mode in (training, learning):
         add_path(mode, "--config", required=True, help=CONFIG_HELP)
-        mode.add_argument("--ema-device", help="Explicit EMA device; defaults to train.ema.device in YAML.")
+        mode.add_argument("--ema-device", type=device_argument,
+                          help="Explicit EMA device; defaults to train.ema.device in YAML.")
 
     training.add_argument("--stage-index", type=_nonnegative_int, default=0,
                           help="Zero-based configured stage; starts fresh, without inherited weights.")
@@ -41,6 +52,10 @@ def build_parser():
     add_generation_options(inference, timeout=True)
 
     for mode in (training, inference):
+        mode.add_argument("--geometry-positions", action="store_true",
+                          help="Include actual valid Stem/Encoder XYZ and source identities, "
+                               "fine/coarse memory XYZ and initial/per-layer structure references "
+                               "in performance.json; extra diagnostic copies.")
         mode.add_argument("--profile-sdpa", action="store_true",
                           help="Opt-in actual SDPA operator observation (first selected "
                                "encode/backward and first decode step); timing perturbed.")
@@ -64,8 +79,12 @@ def _print_learning_observation(observation):
         message += (
             f" | pre-step update={window['last_update']} "
             f"Plate={train['loss_plate']:.6g} EOS={train['loss_eos']:.6g} "
+            f"matched_corner_MAE={train['corner_mae_normalized']:.6g} "
+            f"matched_corner_rel={train['corner_mae_relative']:.6g} "
             f"matched_thickness_MAE={train['thickness_mae_normalized']:.6g} "
+            f"matched_thickness_rel={train['thickness_mae_relative']:.6g} "
             f"grad_norm={window['last_grad_norm']:.6g} "
+            f"grad_tensors={window['last_grad_tensor_count']}/{window['last_trainable_tensor_count']} "
             f"lr={window['last_base_lr']:.6g}"
         )
     print_result(message, flush=True)
@@ -87,6 +106,38 @@ def _print_learning_observation(observation):
             f"normalized_distance={distance_text}", flush=True)
 
 
+def _print_geometry_resources(row):
+    for encoding in row["geometry_encodings"]:
+        layout = encoding["stem_layout"]
+        reduction = encoding["point_aggregation"]
+        if layout is None:
+            continue
+        draw = encoding["draw_ordinal"]
+        levels = " ".join(
+            f"{'stem' if level['stage_index'] is None else 'enc' + str(level['stage_index'])}="
+            f"{'/'.join(str(obj['valid_tokens']) for obj in level['objects'])}/{level['capacity']}"
+            for level in encoding["levels"])
+        aggregated = reduction["aggregated_records"] if reduction is not None else "n/a"
+        observation = encoding.get("observation_memory")
+        structure = encoding.get("structure_memory")
+        if observation is not None:
+            levels += " " + " ".join(
+                f"{bank['name']}="
+                f"{'/'.join(str(obj['valid_tokens']) for obj in bank['objects'])}/{bank['capacity']}"
+                for bank in observation["banks"])
+        if structure is not None and structure["output"] is not None:
+            output = structure["output"]
+            levels += (
+                f" structure={'/'.join(str(obj['valid_tokens']) for obj in output['objects'])}"
+                f"/{output['capacity']}")
+        print_result(
+            f"    geometry encoding={encoding['encoding_ordinal']} "
+            f"draw={draw if draw is not None else 'n/a'} "
+            f"raw={layout['valid_raw_points']} aggregated={aggregated} "
+            f"leaves={layout['leaf_count']} {levels}"
+            + ("" if encoding["complete"] else " (incomplete)"))
+
+
 def _print_training_resources(report):
     """Summarize completed real windows from the published measurement report.
 
@@ -103,7 +154,9 @@ def _print_training_resources(report):
         f"{checkpoint['structure']}/{checkpoint['decoder']}")
     measurements = {row["name"]: row for row in report["measurements"]}
     phases = (
-        ("data_wait", "train.data_wait"), ("encode", "train.encode"),
+        ("data_wait", "train.data_wait"),
+        ("stem_geometry", "stem.static_geometry"), ("stem_points", "stem.point_aggregation"),
+        ("encode", "train.encode"),
         ("decode", "train.decode"), ("match", "train.match"),
         ("cost_matrix", "match.cost_matrix"), ("hungarian", "match.hungarian"),
         ("matched_recompute", "match.matched_recompute"),
@@ -114,17 +167,21 @@ def _print_training_resources(report):
         row = measurements[f"training_update_{i}"]
         samples = row["samples"]
         ns = [s["reference_plate_count"] for s in samples]
-        valid = [s["valid_points"] for s in samples]
-        slots = [s["allocated_points"] for s in samples]
+        raw = [s["input_point_count"] for s in samples]
         metrics = update["metrics"]
         print_result(
             f"  update={update['global_update']} wall={row['wall_seconds']:.3f}s "
             f"draws={update['window_samples']} micro_batches={update['window_micro_batches']} "
             f"reference_N={min(ns)}..{max(ns)} (sum={sum(ns)}) "
-            f"valid_points={min(valid)}..{max(valid)} slots={min(slots)}..{max(slots)} "
+            f"input_points={min(raw)}..{max(raw)} "
             f"loss={metrics['loss']:.6g} Plate={metrics['loss_plate']:.6g} "
-            f"EOS={metrics['loss_eos']:.6g} grad_norm={update['grad_norm']:.6g} "
+            f"EOS={metrics['loss_eos']:.6g} "
+            f"corner_MAE={metrics['corner_mae_normalized']:.6g} "
+            f"thickness_rel={metrics['thickness_mae_relative']:.6g} "
+            f"grad_norm={update['grad_norm']:.6g} "
+            f"grad_tensors={update['grad_tensor_count']}/{update['trainable_tensor_count']} "
             f"lr={update['base_lr']:.6g} ema_updated={update['ema_updated']}")
+        _print_geometry_resources(row)
         for key, label in (("host_seconds", "host scopes"),
                            ("device_stream_seconds", "CUDA stream scopes")):
             values = [(short, row["timings"][phase][key])
@@ -153,9 +210,10 @@ def _print_training_resources(report):
             f"steps={generation['decode_steps']} accepted_plates={generation['accepted_plates']} "
             f"wall={row['wall_seconds']:.3f}s"
             + ("" if generation["normal_eos"] else " (failed prefix; not scored)"))
+        _print_geometry_resources(row)
 
 
-def main(argv=None):
+def main(argv=None, *, cancelled=None):
     parser = build_parser()
     args = vars(parser.parse_args(argv))
     mode = args.pop("mode")
@@ -167,11 +225,17 @@ def main(argv=None):
                   "learn": run_learning_diagnostic}[mode]
         if mode == "learn":
             args["on_observation"] = _print_learning_observation
+        elif mode == "infer":
+            args["cancelled"] = cancelled
         report = runner(**args)
     except (Exception, KeyboardInterrupt) as exc:
         return report_failure("diagnostic", exc)
     if mode == "train":
         _print_training_resources(report)
+    elif mode == "infer":
+        for row in report["measurements"]:
+            if row["name"] == "autonomous_generation":
+                _print_geometry_resources(row)
     status = report["status"]
     result_path = output / "performance.json"
     if status != "completed":
@@ -181,5 +245,16 @@ def main(argv=None):
     return 0
 
 
+def _command_line():
+    from multiprocessing import freeze_support
+    freeze_support()
+    # Only saved-model inference uses cooperative generation cancellation.
+    # Fresh training/learning diagnostics have no resumable publication and
+    # retain their normal KeyboardInterrupt semantics during an update.
+    if sys.argv[1:2] == ["infer"]:
+        return run_with_console_cancellation(main, "diagnostic")
+    return main()
+
+
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(_command_line())

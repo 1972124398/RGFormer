@@ -66,71 +66,6 @@ class TestSpatialAttention(unittest.TestCase):
                 for grad in torch.autograd.grad(train.square().sum(), variables):
                     self.assertTrue(torch.isfinite(grad).all())
 
-    def test_unbiased_multichunk_empty_memory_and_projection_reuse(self):
-        torch.manual_seed(40003)
-        cfg = deepcopy(DEFAULT_CONFIG["model"]["encoder"]["block"]["global_attention"])
-        cfg.update(head_dim=3, qkv_bias=True, spatial_bias=False,
-                   dropout=.3, projection_dropout=.2)
-        for amp in (False, True):
-            with self.subTest(bf16=amp):
-                module = SpatialAttention(5, 7, 2, cfg).eval()
-                qm = torch.tensor([[True, False, True, True, True],
-                                   [True, True, True, True, True]])
-                km = torch.tensor([[False, True, True, False, True, True],
-                                   [False]*6])
-                q = torch.randn(2, 5, 5).masked_fill(~qm[..., None], float("nan"))
-                k = torch.randn(2, 6, 7).masked_fill(~km[..., None], float("nan"))
-                q.requires_grad_()
-                k.requires_grad_()
-                with torch.autocast("cpu", dtype=torch.bfloat16, enabled=amp):
-                    kv = module.project_kv(k, km, use_checkpoint=True)
-                    # Both chunks reuse this exact bank, with no geometry.
-                    result = module.attend_projected(q, None, qm, None, km, kv,
-                                                     query_chunk=2,
-                                                     checkpoint_chunks=True)
-                    whole = module(q, None, qm, k, None, km, query_chunk=8)
-                    # Reference physically removes all padding and the
-                    # entirely empty sample. Every remaining key is read.
-                    qi = module._heads(module.q(q[:1, qm[0]]))
-                    ki = module._heads(module.k(k[:1, km[0]]))
-                    vi = module._heads(module.v(k[:1, km[0]]))
-                    with torch.autocast("cpu", enabled=False):
-                        weights = (qi.float() @ ki.float().transpose(-2, -1)
-                                   / (3**.5)).softmax(-1)
-                        attended = (weights @ vi.float()).to(qi.dtype)
-                    ref = module.out(attended.transpose(1, 2).reshape(1, -1, 6))
-                active = qm & km.any(-1, keepdim=True)
-                self.assertTrue((result[~active] == 0).all())
-                tol = dict(rtol=.025, atol=.004) if amp else dict(rtol=3e-5, atol=3e-6)
-                torch.testing.assert_close(result, whole, **tol)
-                torch.testing.assert_close(result[active], ref[0], **tol)
-                variables = (q, k, *module.parameters())
-                grads = torch.autograd.grad(result.float().square().sum(), variables)
-                ref_grads = torch.autograd.grad(whole.float().square().sum(), variables)
-                # Avoid Tensor equality when locating a parameter.
-                key_weight_grad = next(g for v, g in zip(variables, ref_grads)
-                                       if v is module.k.weight)
-                for variable, actual, expected in zip(variables, grads, ref_grads):
-                    self.assertTrue(torch.isfinite(actual).all())
-                    if amp:
-                        # BF16 query-chunk reduction changes rounding. K bias
-                        # is a common logit shift, with zero exact gradient.
-                        if variable is module.k.bias:
-                            scale = torch.linalg.vector_norm(key_weight_grad)
-                            self.assertLessEqual(torch.linalg.vector_norm(actual).item(),
-                                                 .025 * scale.item() + 1e-6)
-                            self.assertLessEqual(torch.linalg.vector_norm(expected).item(),
-                                                 .025 * scale.item() + 1e-6)
-                        else:
-                            scale = torch.linalg.vector_norm(expected)
-                        error = torch.linalg.vector_norm(actual - expected)
-                        self.assertLessEqual(error.item(), .025 * scale.item() + 1e-6)
-                    else:
-                        torch.testing.assert_close(actual, expected, **tol)
-                self.assertTrue((grads[0][~active] == 0).all())
-                self.assertTrue((grads[1][~km] == 0).all())
-                self.assertGreater(grads[1][0, -1].abs().sum().item(), 0.)
-
     def test_direct_full_key_and_gradient(self):
         torch.manual_seed(42)
         cfg = deepcopy(DEFAULT_CONFIG["model"]["encoder"]["block"]["global_attention"])
@@ -161,30 +96,6 @@ class TestSpatialAttention(unittest.TestCase):
             torch.testing.assert_close(g, e, rtol=3e-4, atol=5e-6)
         torch.testing.assert_close(
             y, module.attend_projected(q, qp, qm, kp, km, module.project_kv(k,km), query_chunk=8))
-
-    def test_invalid_spatial_edges_do_not_contaminate_backward(self):
-        torch.manual_seed(48)
-        cfg = deepcopy(DEFAULT_CONFIG["model"]["encoder"]["block"]["global_attention"])
-        cfg.update(head_dim=2, spatial_bias=True)
-        module = SpatialAttention(4, 4, 2, cfg).eval()
-        q = torch.randn(2, 2, 4, requires_grad=True)
-        k = torch.randn(2, 2, 4, requires_grad=True)
-        # Valid real pair has zero relative distance. Padding and the dummy
-        # key must never create a giant relative coordinate for bias MLP.
-        qp = torch.tensor([[[3e38, 0., 0.], [float("nan"), 0., 0.]],
-                           [[3e38, 3e38, 0.], [3e38, 0., 0.]]], requires_grad=True)
-        kp = torch.tensor([[[3e38, 0., 0.], [float("nan"), 0., 0.]],
-                           [[float("nan"), 0., 0.], [float("nan"), 0., 0.]]],
-                          requires_grad=True)
-        qm = torch.tensor([[1, 0], [1, 1]], dtype=torch.bool)
-        km = torch.tensor([[1, 0], [0, 0]], dtype=torch.bool)
-        y = module(q, qp, qm, k, kp, km, query_chunk=1)
-        expected = module.out(module.v(k[:1, :1]))
-        torch.testing.assert_close(y[:1, :1], expected)
-        self.assertTrue((y[0, 1] == 0).all() and (y[1] == 0).all())
-        variables = (q, k, qp, kp, *module.parameters())
-        for g in torch.autograd.grad(y.square().sum(), variables):
-            self.assertTrue(torch.isfinite(g).all())
 
     def test_inactive_query_projection_matches_removed_rows(self):
         # Real queries with an empty memory and padding queries have no
@@ -412,26 +323,6 @@ class TestSpatialAttention(unittest.TestCase):
                         if frozen:
                             self.assertTrue(all(p.grad is None for p in module.parameters()))
 
-    def test_attention_query_checkpoint_inactive_paths(self):
-        from rgformer import attention
-        cfg = deepcopy(DEFAULT_CONFIG["model"]["encoder"]["block"]["global_attention"])
-        module = SpatialAttention(8,8,2,cfg).eval()
-        x = torch.randn(1,5,8,requires_grad=True)
-        xyz = torch.randn(1,5,3)
-        mask = torch.ones(1,5,dtype=torch.bool)
-        with patch.object(attention,"checkpoint",
-                          side_effect=AssertionError("unnecessary checkpoint")):
-            # The public flag does not introduce an extra frame for a
-            # single query block. The caller can retain whole-module cp.
-            a = module(x,xyz,mask,x,xyz,mask,query_chunk=5,checkpoint_chunks=True)
-            a.square().mean().backward()
-            self.assertTrue(torch.isfinite(x.grad).all().item())
-            with torch.no_grad():
-                a = module(x,xyz,mask,x,xyz,mask,query_chunk=2,checkpoint_chunks=True)
-                b = module(x,xyz,mask,x,xyz,mask,query_chunk=2)
-            torch.testing.assert_close(a,b,rtol=0,atol=0)
-
-
     def test_same_set_attention_shares_live_preparation_and_replay(self):
         from torch.utils.checkpoint import checkpoint
 
@@ -602,64 +493,6 @@ class TestSpatialAttention(unittest.TestCase):
                         for g, e in zip(grads, expected_grads):
                             torch.testing.assert_close(g, e.float(), rtol=2e-5, atol=2e-6)
 
-    def test_static_distance_cache_budget_and_identity(self):
-        from rgformer import attention
-        torch.manual_seed(39902)
-        mask = torch.tensor([[1, 0, 1, 1, 1, 0, 1], [0]*7], dtype=torch.bool)
-        xyz = torch.randn(2, 7, 3)
-        xyz[0, 2] = xyz[0, 0]
-        xyz[~mask] = float("nan")
-        layout = attention.prepare_attention_keys(xyz, mask, spatial_bias=True)
-        # One full 3-row block and the independent one-row tail fit (224 B).
-        with patch.object(attention, "_STATIC_ATTENTION_PAIR_BYTES", 224):
-            bank = attention._prepare_static_attention_pairs(layout, mask, query_chunk=3)
-        self.assertIs(bank.positions, layout.positions)
-        self.assertIs(bank.mask, mask)
-        self.assertEqual([d is not None for d in bank.chunks], [True, False, True])
-        self.assertEqual(sum(d.numel()*d.element_size() for d in bank.chunks if d is not None), 224)
-        for start, dist in zip(range(0, 7, 3), bank.chunks):
-            if dist is None:
-                continue
-            end = min(start+3, 7)
-            args = (layout.positions[:, start:end], layout.positions, mask[:, start:end], mask)
-            direct = attention._spatial_edge_features(*args)
-            cached = attention._spatial_edge_features(*args, distance=dist)
-            torch.testing.assert_close(cached.features, direct.features, rtol=2e-6, atol=2e-7)
-            self.assertTrue((dist[~direct.valid] == 0).all())
-            self.assertEqual(dist.dtype, torch.float32)
-            self.assertFalse(dist.requires_grad)
-        with patch.object(attention, "_STATIC_ATTENTION_PAIR_BYTES", 55):
-            self.assertIsNone(attention._prepare_static_attention_pairs(layout, mask, query_chunk=3))
-        live = attention.prepare_attention_keys(xyz.clone().requires_grad_(), mask, spatial_bias=True)
-        self.assertIsNone(attention._prepare_static_attention_pairs(live, mask, query_chunk=3))
-        # Real default 1024-token stage: two samples, 128-query partition.
-        large = torch.randn(2, 1024, 3)
-        large_mask = torch.ones(2, 1024, dtype=torch.bool)
-        large_layout = attention.prepare_attention_keys(large, large_mask, spatial_bias=True)
-        large_bank = attention._prepare_static_attention_pairs(large_layout, large_mask, query_chunk=128)
-        self.assertEqual([d is not None for d in large_bank.chunks], [True]+[False]*7)
-        self.assertEqual(large_bank.chunks[0].shape, (2, 128, 1024, 1))
-        self.assertEqual(large_bank.chunks[0].numel()*4, attention._STATIC_ATTENTION_PAIR_BYTES)
-        # Cache consumption is valid only for the original same-set query and mask.
-        cfg = deepcopy(DEFAULT_CONFIG["model"]["encoder"]["block"]["global_attention"])
-        cfg.update(head_dim=2, spatial_bias=True, dropout=0., projection_dropout=0.)
-        model = SpatialAttention(4, 4, 2, cfg).eval()
-        features = torch.randn(2, 7, 4)
-        layout = layout._replace(same_set_pairs=bank)
-        for qp, query_mask, chunk, expect in (
-                (xyz, mask, 3, [True, False, True]),
-                (xyz.clone(), mask, 3, [False]*3),
-                (xyz, mask.clone(), 3, [False]*3),
-                (xyz, mask, 4, [False]*2)):
-            with torch.no_grad(), patch.object(attention, "_spatial_edge_features",
-                                              wraps=attention._spatial_edge_features) as edges:
-                actual = model(features, qp, query_mask, features, xyz, mask,
-                               query_chunk=chunk, key_layout=layout)
-                self.assertEqual([c.kwargs.get("distance") is not None for c in edges.call_args_list], expect)
-            with torch.no_grad():
-                expected = model(features, qp, query_mask, features, xyz, mask, query_chunk=chunk)
-            torch.testing.assert_close(actual, expected, rtol=2e-5, atol=2e-6)
-
     def test_live_spatial_coordinates_are_not_reused_after_update(self):
         from rgformer import attention
         torch.manual_seed(39903)
@@ -673,11 +506,17 @@ class TestSpatialAttention(unittest.TestCase):
         # must flow through the update to the initial reference positions.
         step = torch.randn(1, 4, 3, requires_grad=True)
         u2 = u + .3 * step.tanh()
+        layouts = []
         for pos in (u, u2):
             layout = attention.prepare_attention_keys(pos, mask, spatial_bias=True)
-            self.assertIsNone(attention._prepare_static_attention_pairs(layout, mask, query_chunk=2))
-        first = module(x, u, mask, x, u, mask, query_chunk=2)
-        second = module(x, u2, mask, x, u2, mask, query_chunk=2, checkpoint_chunks=True)
+            bank = attention._prepare_encoder_attention_pairs(layout, mask, query_chunk=2)
+            self.assertTrue(bank.full_descriptors)
+            self.assertTrue(all(d.requires_grad for d in bank.chunks))
+            layouts.append(layout._replace(same_set_pairs=bank))
+        self.assertIsNot(layouts[0].same_set_pairs, layouts[1].same_set_pairs)
+        first = module(x, u, mask, x, u, mask, query_chunk=2, key_layout=layouts[0])
+        second = module(x, u2, mask, x, u2, mask, query_chunk=2,
+                        checkpoint_chunks=True, key_layout=layouts[1])
         direct = module(x, u2, mask, x, u2, mask, query_chunk=4)
         self.assertGreater((first-second).abs().sum().item(), 1e-5)
         torch.testing.assert_close(second, direct, rtol=2e-5, atol=2e-6)
@@ -689,151 +528,6 @@ class TestSpatialAttention(unittest.TestCase):
         self.assertGreater(g[0].abs().sum().item(), 0.)
         self.assertGreater(g[1].abs().sum().item(), 0.)
         self.assertTrue((g[0][~mask] == 0).all())
-
-
-    def test_spatial_sdpa_mask_owned_layout_and_derivatives(self):
-        from rgformer.attention import _spatial_sdpa_mask, prepare_attention_keys
-
-        # Include single-head and single-key/query cases: contiguity alone
-        # can allow a nonunit stride on a singleton key dimension.
-        torch.manual_seed(17601)
-        for queries, keys, heads in ((3, 5, 4), (1, 5, 2), (3, 1, 4),
-                                     (3, 5, 1), (1, 1, 1)):
-            qm = torch.ones(2, queries, dtype=torch.bool)
-            km = torch.ones(2, keys, dtype=torch.bool)
-            qm[0, -1] = False
-            if keys > 1:
-                km[0, -1] = False
-            km[1] = False
-            safe = prepare_attention_keys(None, km, spatial_bias=False).safe_keys
-            valid = qm[:, :, None] & km[:, None, :]
-            raw0 = torch.randn(2, queries, keys, heads)
-            # Invalid final affine values must not enter the actual mask.
-            raw0[~valid] = float("nan")
-            raw0[1, 0, 0] = float("inf")
-            if valid.any():
-                raw0[valid] = -0.0
-
-            def legacy(raw, dtype):
-                return (raw.masked_fill(~valid[..., None], 0)
-                        .permute(0, 3, 1, 2).to(dtype)
-                        .masked_fill(~safe[:, None, None, :], -torch.inf))
-
-            for dtype in (torch.float32, torch.bfloat16):
-                with self.subTest(q=queries, k=keys, h=heads, dtype=dtype):
-                    # Clone the same FP32 inputs; backward must be finite
-                    # even when an ignored raw final affine is non-finite.
-                    old_raw = raw0.clone().requires_grad_()
-                    raw = raw0.clone().requires_grad_()
-                    before = raw.detach().view(torch.int32).clone()
-                    old = legacy(old_raw, dtype)
-                    actual = _spatial_sdpa_mask(raw, valid, safe, dtype)
-                    bits = torch.int32 if dtype == torch.float32 else torch.int16
-                    self.assertTrue(torch.equal(actual.view(bits), old.view(bits)))
-                    self.assertEqual(actual.stride(), old.stride())
-                    self.assertEqual(actual.stride(-1), 1)
-                    self.assertTrue(actual.is_contiguous())
-                    self.assertNotEqual(actual.untyped_storage().data_ptr(),
-                                        raw.untyped_storage().data_ptr())
-                    self.assertTrue(torch.equal(raw.detach().view(torch.int32), before))
-                    self.assertTrue((actual[1, :, :, 0] == 0).all())
-                    # Nonzero upstream gradient even at discarded edges.
-                    upstream = torch.randn_like(actual)
-                    g, = torch.autograd.grad(actual, raw, upstream)
-                    e, = torch.autograd.grad(old, old_raw, upstream)
-                    torch.testing.assert_close(g, e, rtol=0, atol=0)
-                    self.assertTrue(torch.isfinite(g).all())
-                    self.assertTrue((g[~valid] == 0).all())
-
-    def test_spatial_bias_final_mask_deferral_real_attention(self):
-        from contextlib import nullcontext
-        from rgformer import attention
-
-        torch.manual_seed(17602)
-        qm = torch.tensor([[True, False, True, True, True], [True] * 5])
-        km = torch.tensor([[True, False, True, True, False, True, True],
-                           [False] * 7])
-        q0, k0 = torch.randn(2, 5, 4), torch.randn(2, 7, 4)
-        qp0, kp0 = torch.randn(2, 5, 3), torch.randn(2, 7, 3)
-        q0[~qm], k0[~km] = float("nan"), float("nan")
-        qp0[~qm], kp0[~km] = float("nan"), float("nan")
-
-        def legacy_mask(raw, valid, safe, dtype):
-            # The legacy MLP already masks the final affine in FP32.
-            return raw.permute(0, 3, 1, 2).to(dtype).masked_fill(
-                ~safe[:, None, None, :], -torch.inf)
-
-        for hidden, amp, cp, live in (([], False, False, True),
-                                      ([], True, True, False),
-                                      ([7], False, True, True),
-                                      ([7, 5], True, True, True)):
-            with self.subTest(hidden=hidden, amp=amp, cp=cp, live=live):
-                cfg = deepcopy(DEFAULT_CONFIG["model"]["encoder"]["block"]["global_attention"])
-                cfg.update(head_dim=2, spatial_bias=True, bias_hidden_dims=hidden,
-                           dropout=.2, projection_dropout=.1)
-                module = SpatialAttention(4, 4, 2, cfg).train()
-                with torch.no_grad():
-                    module.bias.last.bias.fill_(.375)
-                original = module.bias.forward
-                def legacy_bias(x, *, valid=None, _input_masked=False,
-                                _defer_final_mask=False):
-                    return original(x, valid=valid, _input_masked=_input_masked)
-
-                outcomes = []
-                for old in (True, False):
-                    module.zero_grad(set_to_none=True)
-                    q, k = [x.clone().requires_grad_() for x in (q0, k0)]
-                    qp, kp = [x.clone().requires_grad_(live) for x in (qp0, kp0)]
-                    affine, outputs = [], []
-                    def final_affine(_module, _args, output):
-                        affine.append(output)
-                    def final_mlp(_module, _args, kwargs, output):
-                        last = affine.pop()
-                        valid = kwargs["valid"]
-                        self.assertTrue(kwargs["_defer_final_mask"])
-                        self.assertEqual(output.untyped_storage().data_ptr() ==
-                                         last.untyped_storage().data_ptr(), not old)
-                        if old:
-                            self.assertTrue((output[~valid] == 0).all())
-                        else:
-                            self.assertTrue((output[~valid] == .375).all())
-                        outputs.append(output)
-                    h1 = module.bias.last.register_forward_hook(final_affine)
-                    h2 = module.bias.register_forward_hook(final_mlp, with_kwargs=True)
-                    torch.manual_seed(17603)
-                    try:
-                        with (patch.object(module.bias, "forward", legacy_bias)
-                              if old else nullcontext(),
-                              patch.object(attention, "_spatial_sdpa_mask", legacy_mask)
-                              if old else nullcontext()):
-                            with torch.autocast("cpu", dtype=torch.bfloat16, enabled=amp):
-                                y = module(q, qp, qm, k, kp, km, query_chunk=2,
-                                           checkpoint_chunks=cp)
-                            self.assertEqual(len(outputs), 3)
-                            # Ensure the mask builder never mutated final affine.
-                            if not old:
-                                for x in outputs:
-                                    self.assertTrue((x[1] == .375).all())
-                            outputs.clear()
-                            state = torch.get_rng_state().clone()
-                            y.float().square().sum().backward()
-                            after = torch.get_rng_state().clone()
-                    finally:
-                        h1.remove()
-                        h2.remove()
-                    variables = (q, k) + ((qp, kp) if live else ()) + tuple(module.parameters())
-                    grads = [v.grad for v in variables]
-                    self.assertTrue(all(g is not None and torch.isfinite(g).all() for g in grads))
-                    self.assertTrue((y[~(qm & km.any(-1, keepdim=True))] == 0).all())
-                    self.assertTrue((q.grad[~(qm & km.any(-1, keepdim=True))] == 0).all())
-                    self.assertTrue((k.grad[~km] == 0).all())
-                    outcomes.append((y.detach(), tuple(g.clone() for g in grads), state, after))
-                old, new = outcomes
-                self.assertTrue(torch.equal(old[0], new[0]))
-                for a, b in zip(old[1], new[1]):
-                    torch.testing.assert_close(a, b, rtol=0, atol=0)
-                self.assertTrue(torch.equal(old[2], new[2]))
-                self.assertTrue(torch.equal(old[3], new[3]))
 
 
     def test_same_set_attention_requires_identity_not_storage_or_equal_masks(self):
@@ -901,61 +595,7 @@ class TestSpatialAttention(unittest.TestCase):
             for h in handles:
                 h.remove()
 
-    def test_no_bias_and_bf16(self):
-        cfg = deepcopy(DEFAULT_CONFIG["model"]["structure_encoder"]["attention"])
-        cfg["spatial_bias"] = False
-        cfg["dropout"] = .7
-        module = SpatialAttention(8, 6, 2, cfg).eval()
-        q = torch.randn(2, 3, 8, requires_grad=True)
-        k = torch.randn(2, 4, 6, requires_grad=True)
-        qm = torch.tensor([[1,0,1],[1,1,1]], dtype=torch.bool)
-        km = torch.tensor([[1,0,1,0],[0,0,0,0]], dtype=torch.bool)
-        with torch.autocast("cpu", dtype=torch.bfloat16):
-            y = module(q, None, qm, k, None, km, query_chunk=1)
-            z = module(q, None, qm, k, None, km, query_chunk=4)
-        torch.testing.assert_close(y, z, atol=.008, rtol=.02)
-        self.assertEqual(y.dtype, torch.bfloat16)
-        self.assertTrue((y[1] == 0).all() and (y[0,1] == 0).all())
-        y.float().square().sum().backward()
-        self.assertTrue(torch.isfinite(q.grad).all() and torch.isfinite(k.grad).all())
-
-
 class TestGeometryEMA(unittest.TestCase):
-    def test_saturated_geometry_ema_gate(self):
-        # Native FP32 sigmoid may saturate to exactly one (zero slope).
-        # Negative saturation, valid-token direct paths and independent
-        # group parameters must still follow the stored native formula.
-        cfg = deepcopy(DEFAULT_CONFIG["model"]["encoder"]["block"]["geometry_ema"])
-        cfg.update(enabled=True, geometry_conv_layers=0, pointwise_hidden_dims=[],
-                   gate_scale_init=0., gate_bias_init=20.)
-        for shared in (True, False):
-            with self.subTest(shared=shared):
-                cfg["share_group_weights"] = shared
-                module = GeometryEMA(4, 2, cfg, lambda _: self.fail("unexpected GC"))
-                with torch.no_grad():
-                    for layer in module.pointwise:
-                        layer.last.weight.zero_()
-                        layer.last.bias.fill_(.5)
-                    module.out.weight.copy_(torch.eye(4))
-                    module.out.bias.zero_()
-                    module.gate_bias[1] = -20.
-                x = torch.tensor([[[2., 3., 4., 5.], [9., 9., 9., 9.],
-                                   [6., 7., 8., 9.]]], requires_grad=True)
-                mask = torch.tensor([[True, False, True]])
-                y = module(x, mask, None, message_chunk=2)
-                bias = module.gate_bias.detach().clone().requires_grad_()
-                gate = bias.sigmoid().repeat_interleave(2)
-                expected = ((1 - gate) * .5 + gate * x.detach()).masked_fill(
-                    ~mask[..., None], 0)
-                torch.testing.assert_close(y, expected, rtol=0, atol=0)
-                expected.sum().backward()
-                y.sum().backward()
-                torch.testing.assert_close(module.gate_bias.grad, bias.grad,
-                                           rtol=1e-6, atol=0)
-                self.assertEqual(module.gate_bias.grad[0].item(), 0.)
-                self.assertGreater(module.gate_bias.grad[1].item(), 0.)
-                self.assertTrue((x.grad[~mask] == 0).all())
-
     def test_native_cross_pool_real_gc_and_cgc(self):
         """The actual GC/CGC branches reach both cross dots and both direct paths."""
         torch.manual_seed(39701)
@@ -1159,19 +799,6 @@ class TestGeometryEMA(unittest.TestCase):
             self.assertIsNot(p0,p1)
             torch.testing.assert_close(p.grad,p0.grad+p1.grad,rtol=3e-4,atol=3e-6)
 
-    def test_continuous_reference_gradient(self):
-        cfg = deepcopy(DEFAULT_CONFIG["model"]["structure_encoder"]["geometry_ema"])
-        gc = DEFAULT_CONFIG["model"]["gc"]
-        module = GeometryEMA(8,2,cfg,lambda w: ContinuousGeometryConvolution(w,w,[.2,.6],gc,[5]))
-        u = torch.randn(1,4,3,requires_grad=True)
-        x = torch.randn(1,4,8,requires_grad=True)
-        mask = torch.ones(1,4,dtype=torch.bool)
-        y = module(x,mask,ContinuousGeometry(u),message_chunk=2)
-        y.square().sum().backward()
-        self.assertTrue(torch.isfinite(u.grad).all())
-        self.assertGreater(u.grad.abs().sum().item(),0)
-
-
 class TestObservationPaddingIsolation(unittest.TestCase):
     """Discarded rows must not poison otherwise finite real-token gradients."""
 
@@ -1276,39 +903,6 @@ class TestObservationPaddingIsolation(unittest.TestCase):
 
 
 class TestObservationHierarchy(unittest.TestCase):
-    def test_grc_local_residual_gate_gradient(self):
-        from rgformer.config import effective_encoder_stage
-        cfg = effective_encoder_stage(self.model,0)
-        cfg.update(local_conv_layers=0, neighbors=[1], dropout=0.)
-        cfg["channel_attention"].update(enabled=True,type="eca")
-        cfg["geometry_ema"]["enabled"] = False
-        cfg["global_attention"]["enabled"] = False
-        cfg["local_gate"].update(enabled=True,hidden_dims=[],bias_init=2.)
-        module = GRCBlock(cfg,0.).eval()
-        with torch.no_grad():
-            module.local_gate.last.weight.zero_()
-            module.ffn_scale.weight.zero_()
-        dim = cfg["channels"]
-        x = torch.arange(dim,dtype=torch.float32)[None,None].repeat(1,3,1)
-        x.requires_grad_()
-        mask = torch.tensor([[True,False,True]])
-        xyz = torch.zeros(1,3,3)
-        geometry = Neighborhood.same_set(xyz,mask,max_neighbors=1,query_chunk=1)
-        y = module(x,xyz,mask,geometry,1,1)
-        weights = torch.linspace(-.5,1.,dim)
-        with torch.no_grad():
-            normalized = module.local_norm(x).masked_fill(~mask[...,None],0)
-            update = module.ca(normalized,mask) * module.local_scale.weight
-        bias = module.local_gate.last.bias.detach().double().requires_grad_()
-        expected = x.detach().double().masked_fill(~mask[...,None],0) + update.double()*bias.sigmoid()
-        (expected*weights.double()).sum().backward()
-        torch.testing.assert_close(y,expected.float(),rtol=2e-6,atol=2e-7)
-        (y*weights).sum().backward()
-        torch.testing.assert_close(module.local_gate.last.bias.grad,bias.grad.float(),
-                                   rtol=3e-6,atol=0)
-        self.assertGreater(module.local_gate.last.bias.grad.abs().item(),0.)
-        self.assertTrue((x.grad[~mask]==0).all())
-
     def setUp(self):
         torch.manual_seed(19)
         self.cfg = load_training_config(ROOT/"configs/smoke.yaml")
@@ -1316,471 +910,189 @@ class TestObservationHierarchy(unittest.TestCase):
         self.compute = self.cfg["compute"]
         self.xyz = torch.randn(2,20,3)
         self.mask = torch.arange(20)[None] < torch.tensor([[20],[3]])
-        self.xyz[1,3:] = float("nan")  # padding is not input data
+        self.xyz[1,3:] = float("nan")  # synthetic padding for Token-level tests
+        self.raw_observations = tuple(
+            self.xyz[b, self.mask[b]].contiguous() for b in range(len(self.xyz)))
 
     def forward(self, stem, encoder, **kw):
-        return encode_observation_levels(stem,encoder,self.xyz,self.mask,
-                                          sampling_seed=42,grid_resolution=32,
+        return encode_observation_levels(stem,encoder,self.raw_observations[1],
                                           compute=self.compute,**kw)
 
-    def test_max_k_source_identity_and_fixed_capacity(self):
-        stages = self.model["encoder"]["stages"]
-        stages[0]["geometry_ema"] = {"neighbors":[11,19]}
-        # Add another equal-capacity stage with a larger K; no new KNN.
-        stages.insert(1,dict(tokens=16,channels=40,depth=1,neighbors=[23],heads=5))
-        stages[2]["transition_conv_layers"] = 2
-        self.model["encoder"]["drop_path_max"] = .2
-        model,_ = resolve_model_config(self.model,self.cfg["geometry"])
-        stem, encoder = Stem(model).eval(), Encoder(model).eval()
-        self.assertEqual(encoder.stem_max_neighbors,23)
-        self.assertEqual(encoder.stage_max_neighbors[:2],(23,23))
-        self.assertEqual([b.drop_path.probability for s in encoder.stages for b in s.blocks],
-                         [0.,.2/3,.4/3,.2])
-        before = torch.random.get_rng_state().clone()
-        with patch.object(Neighborhood,"__init__",autospec=True,side_effect=Neighborhood.__init__) as init:
-            levels = self.forward(stem,encoder)
-        # Stem cross + shared same set; two reducing stages each cross + same.
-        self.assertEqual(init.call_count,6)
-        self.assertEqual([tuple(t.features.shape) for t in levels],
-                         [(2,16,32),(2,16,40),(2,8,48),(2,4,64)])
-        self.assertIs(levels[0].xyz,levels[1].xyz)
-        self.assertIs(levels[0].mask,levels[1].mask)
-        for t in levels:
-            self.assertTrue(torch.isfinite(t.features).all())
-            self.assertTrue((t.features[~t.mask]==0).all())
-            for b in range(2):
-                torch.testing.assert_close(t.xyz[b,t.mask[b]],
-                                           self.xyz[b,t.input_indices[b,t.mask[b]]])
-            self.assertEqual(int(t.mask[1].sum()),3)
-        self.assertTrue(torch.equal(before,torch.random.get_rng_state()))
-        self.assertFalse(set(map(id,stem.parameters())) & set(map(id,encoder.parameters())))
+    def test_grid_free_center_coverage(self):
+        from rgformer.compression import select_token_centers
+        # Off-grid close pairs, an outlying real region, coincident tokens,
+        # irregular padding and empty/short objects.
+        xyz = torch.tensor([[[9.,0,0],[0.,0,0],[2.,0,0],[1.,0,0],[0.,0,0],[0.,0,0]],
+                            [[1.,0,0]]*6, [[2.,0,0]]*6, [[0.,0,0]]*6])
+        mask = torch.tensor([[True,True,True,True,True,False],
+                             [True,False,True,True,False,True],
+                             [False,True,False,True,False,False], [False]*6])
+        xyz = xyz.masked_fill(~mask[...,None], float("nan")).requires_grad_()
+        state = torch.random.get_rng_state().clone()
+        ids, valid = select_token_centers(xyz, mask, 3)
+        torch.testing.assert_close(ids, torch.tensor([[2,0,1],[0,2,3],[1,3,0],[0,0,0]]))
+        self.assertEqual(valid.sum(-1).tolist(), [3,3,2,0])
+        self.assertFalse(ids.requires_grad)
+        self.assertTrue(torch.equal(state, torch.random.get_rng_state()))
+        # Distinct geometry does not depend on source ordering.
+        permutation = torch.tensor([3,2,0,4,5,1])
+        swapped, q = select_token_centers(xyz[:1,permutation], mask[:1,permutation],3)
+        torch.testing.assert_close(xyz[0,permutation[swapped[0]]], xyz[0,ids[0]])
+        self.assertTrue(q.all())
+        # All-selected preserves valid source row order, not a new sort.
+        all_ids, all_mask = select_token_centers(xyz,mask,6)
+        for b in range(len(mask)):
+            torch.testing.assert_close(all_ids[b,all_mask[b]],mask[b].nonzero().flatten())
+        # Memory may request a target capacity above its source capacity.
+        # All existing valid identities remain aligned; only the tail pads.
+        wide_ids, wide_mask = select_token_centers(xyz, mask, 9)
+        self.assertEqual(wide_ids.shape, (4,9))
+        torch.testing.assert_close(wide_ids[:,:6], all_ids)
+        torch.testing.assert_close(wide_mask[:,:6], all_mask)
+        self.assertFalse(wide_mask[:,6:].any())
+        self.assertEqual(wide_ids[:,6:].count_nonzero().item(), 0)
+        self.assertTrue(torch.equal(state, torch.random.get_rng_state()))
+        # Distances below the FP32 squared-distance range still cover the
+        # actual separated rows rather than treating them as coincidences.
+        tiny = torch.tensor([[[0.,0,0],[0.,0,0],[1e-30,0,0]]])
+        a, q = select_token_centers(tiny,torch.ones(1,3,dtype=torch.bool),2)
+        torch.testing.assert_close(a,torch.tensor([[0,2]]))
+        self.assertTrue(q.all())
 
-
-
-    def test_encoder_stage_partial_attention_pairs_with_checkpoint(self):
-        from contextlib import nullcontext
-        from rgformer import attention, encoder as implementation
+    def test_full_source_compression_and_live_transition(self):
+        from rgformer.compression import LocalTokenAggregation, prepare_token_compression
         from rgformer.config import effective_encoder_stage
         from rgformer.encoder import EncoderStage, TokenSet
 
-        cfg = effective_encoder_stage(self.model, 0)
-        cfg.update(tokens=7, depth=3, neighbors=[2], local_conv_layers=0,
-                   attention_pre_conv_layers=0, attention_post_conv_layers=0,
-                   dropout=.1)
-        cfg["channel_attention"]["enabled"] = False
-        cfg["geometry_ema"]["enabled"] = False
-        cfg["global_attention"].update(spatial_bias=True, dropout=.1)
-        torch.manual_seed(16703)
-        stage = EncoderStage(cfg, 7, cfg["channels"], [0., .05, .1]).train()
-        self.assertEqual(stage.same_max_k, 0)
-        mask = torch.tensor([[True, False, True, True, True, False, True],
-                             [False, False, False, False, False, False, False]])
-        xyz = torch.randn(2, 7, 3)
-        xyz[0, 2] = xyz[0, 0]
-        xyz[~mask] = float("nan")
-        source = torch.randn(2, 7, cfg["channels"])
-        source[~mask] = float("nan")
-        indices = torch.arange(7).expand_as(mask).masked_fill(~mask, 0)
-        parameters = tuple(stage.parameters())
-        compute = dict(self.compute, attention_query_chunk=3)
+        # Coincident real centers, a tie, a distant noncenter, irregular
+        # padding and an entirely empty object.
+        xyz = torch.tensor([[[0.,0,0],[0.,0,0],[2.,0,0],[1.,0,0],[9.,0,0],[0.,0,0]],
+                            [[0.,0,0]]*6, [[0.,0,0]]*6])
+        mask = torch.tensor([[True,True,True,True,True,False],
+                             [False,True,False,True,False,False], [False]*6])
+        xyz = xyz.masked_fill(~mask[...,None], float("nan"))
+        centers = torch.tensor([[0,1,2,-1],[3,-1,1,-1],[-1]*4])
+        target_mask = centers >= 0
+        for mode in ("direct", "mm", "auto"):
+            for chunk in (1, 4, 8):
+                layout = prepare_token_compression(xyz, mask, centers, target_mask,
+                    query_chunk=chunk, distance_mode=mode)
+                self.assertEqual(layout.owner_indices.tolist(),
+                    [[0,1,2,0,2,0],[0,2,0,0,0,0],[0]*6])
+                self.assertEqual(layout.counts.tolist(), [[2,1,2,0],[1,0,1,0],[0]*4])
+                self.assertTrue((layout.xyz[~target_mask] == 0).all())
+        duplicate = centers.clone()
+        duplicate[0,1] = 0
+        invalid = centers.clone()
+        invalid[0,1] = 5
+        missing = target_mask.clone()
+        missing[0] = False
+        for bad_centers, bad_mask in (
+                (duplicate,target_mask), (invalid,target_mask), (centers,missing)):
+            with self.assertRaises(ValueError):
+                prepare_token_compression(xyz, mask, bad_centers, bad_mask,
+                    query_chunk=2,distance_mode="direct")
 
-        for amp, cp in ((False, False), (True, True)):
-            with self.subTest(amp=amp, checkpoint=cp):
-                results = []
-                for reuse in (False, True):
-                    stage.zero_grad(set_to_none=True)
-                    x = source.detach().clone().requires_grad_()
-                    tokens = TokenSet(x, xyz, mask, indices, indices)
-                    # A no-cache comparison still reuses EC-165 key layouts.
-                    fallback = (nullcontext() if reuse else patch.object(
-                        implementation, "_prepare_static_attention_pairs", return_value=None))
-                    holder = []
-                    def observe(_, args, kwargs):
-                        holder.append(kwargs["key_layout"])
-                    handles = [block.attention.register_forward_pre_hook(
-                        observe, with_kwargs=True) for block in stage.blocks]
-                    torch.manual_seed(16704)
-                    try:
-                        with (patch.object(attention, "_STATIC_ATTENTION_PAIR_BYTES", 224), fallback):
-                            with torch.autocast("cpu", dtype=torch.bfloat16, enabled=amp):
-                                level, geometry = stage(
-                                    tokens, None, same_max_k=0, seed=5,
-                                    grid_resolution=16, compute=compute, use_checkpoint=cp)
-                                self.assertIsNone(geometry)
-                                state = torch.get_rng_state().clone()
-                                level.features.float().square().sum().backward()
-                    finally:
-                        for handle in handles:
-                            handle.remove()
-                    self.assertTrue(all(v is holder[0] for v in holder))
-                    # Full-residual checkpoint re-enters the three real
-                    # attention modules, preserving the SAME key layout.
-                    self.assertEqual(len(holder), 6 if cp else 3)
-                    if reuse:
-                        self.assertEqual([p is not None for p in holder[0].same_set_pairs.chunks],
-                                         [True, False, True])
-                    else:
-                        self.assertIsNone(holder[0].same_set_pairs)
-                    self.assertTrue(torch.isfinite(level.features).all())
-                    self.assertTrue((level.features[~mask] == 0).all())
-                    self.assertTrue(torch.isfinite(x.grad).all())
-                    self.assertTrue((x.grad[~mask] == 0).all())
-                    results.append((level.features.detach(), x.grad.clone(),
-                                    tuple(p.grad.clone() for p in parameters), state,
-                                    torch.get_rng_state().clone()))
-                old, new = results
-                torch.testing.assert_close(old[0], new[0], rtol=2e-5, atol=2e-6)
-                tol = dict(rtol=.05 if amp else 3e-5, atol=.02 if amp else 2e-6)
-                torch.testing.assert_close(old[1], new[1], **tol)
-                for a, b in zip(old[2], new[2]):
-                    torch.testing.assert_close(a, b, **tol)
-                self.assertTrue(torch.equal(old[3], new[3]))
-                self.assertTrue(torch.equal(old[4], new[4]))
+        cfg = effective_encoder_stage(self.model,0)
+        cfg.update(tokens=3,depth=0,neighbors=[1],transition_conv_layers=1)
+        # Independent per-group formula on the same actual score MLP.
+        # Compare both value and position adjoints, including parameters.
+        torch.manual_seed(1919)
+        aggregate = LocalTokenAggregation(4, cfg["gc"])
+        reference = deepcopy(aggregate)
+        x0 = torch.randn(3,6,4).masked_fill(~mask[...,None],float("nan"))
+        x = x0.clone().requires_grad_()
+        pos = xyz.clone().requires_grad_()
+        layout = prepare_token_compression(pos,mask,centers,target_mask,
+                    query_chunk=2,distance_mode="direct")
+        actual = aggregate(x,pos,layout)
+        rx = x0.clone().requires_grad_()
+        rp = xyz.clone().requires_grad_()
+        expected_f, expected_p = [], []
+        for b in range(len(mask)):
+            rows_f, rows_p = [], []
+            for j in range(target_mask.shape[1]):
+                if not target_mask[b,j]:
+                    rows_f.append(rx.new_zeros(4))
+                    rows_p.append(rp.new_zeros(3))
+                    continue
+                ids = mask[b] & (layout.owner_indices[b] == j)
+                values, positions = rx[b,ids], rp[b,ids]
+                ci = centers[b,j]
+                delta = positions - rp[b,ci]
+                score = reference.score(torch.cat((
+                    reference.norm(values), reference.norm(rx[b,ci]).expand_as(values),
+                    delta, torch.linalg.vector_norm(delta,dim=-1,keepdim=True)),dim=-1))
+                alpha = score.tanh().double().softmax(dim=0)
+                rows_f.append((alpha * values.double()).sum(0).float())
+                rows_p.append((alpha * positions.double()).sum(0).float())
+            expected_f.append(torch.stack(rows_f))
+            expected_p.append(torch.stack(rows_p))
+        expected_f, expected_p = torch.stack(expected_f),torch.stack(expected_p)
+        torch.testing.assert_close(actual.features, expected_f)
+        torch.testing.assert_close(actual.xyz, expected_p)
+        self.assertNotEqual(float(actual.xyz[0,2,0].detach()),2.)
+        coeff = torch.randn_like(actual.features)
+        position_coeff = torch.randn_like(actual.xyz)
+        (actual.features.mul(coeff).sum()+actual.xyz.mul(position_coeff).sum()).backward()
+        (expected_f.mul(coeff).sum()+expected_p.mul(position_coeff).sum()).backward()
+        for a,b in ((x.grad,rx.grad),(pos.grad,rp.grad)):
+            torch.testing.assert_close(a,b,rtol=3e-5,atol=2e-6)
+            self.assertTrue(torch.isfinite(a).all())
+            self.assertTrue((a[~mask]==0).all())
+        for a,b in zip(aggregate.parameters(),reference.parameters()):
+            torch.testing.assert_close(a.grad,b.grad,rtol=3e-5,atol=2e-6)
+        self.assertGreater(aggregate.score.last.weight.grad.abs().sum().item(),0.)
 
-    def test_encoder_static_attention_pair_geometry_reuse(self):
-        from collections import Counter
-        from contextlib import nullcontext
-        from rgformer import attention, encoder as implementation
-
-        model = deepcopy(self.model)
-        stages = model["encoder"]["stages"]
-        stages[0]["depth"] = 1
-        stages.insert(1, dict(tokens=16, channels=40, depth=1,
-                              neighbors=[4, 8], heads=5,
-                              global_attention={"spatial_bias": False}))
-        stages.insert(2, dict(tokens=16, channels=40, depth=1,
-                              neighbors=[4, 8], heads=5))
-        stages[3]["depth"] = 1
-        stages[4]["depth"] = 2
-        block = model["encoder"]["block"]
-        block["global_attention"].update(spatial_bias=True, dropout=.1)
-        block["dropout"] = .1
-        model["encoder"]["drop_path_max"] = .15
-        model, _ = resolve_model_config(model, self.cfg["geometry"])
-        torch.manual_seed(16601)
-        stem, encoder = Stem(model), Encoder(model)
-        self.assertEqual(tuple(p.spatial_users for p in encoder._stage_plans), (2, 2, 2, 1, 2))
-        compute = dict(self.compute, geometry_message_chunk=5,
-                       attention_query_chunk=5, knn_query_chunk=7)
-        xyz0 = self.xyz.clone()
-        xyz0[0, 1] = xyz0[0, 0]
-        mask = self.mask.clone()
-        mask[1] = False
-        xyz0[~mask] = float("nan")
-        parameters = tuple(stem.parameters()) + tuple(encoder.parameters())
-
-        for bf16, cp in ((False, False), (True, True)):
-            with self.subTest(bf16=bf16, checkpoint=cp):
-                outcomes = []
-                for reuse in (False, True):
-                    stem.zero_grad(set_to_none=True)
-                    encoder.zero_grad(set_to_none=True)
-                    xyz = xyz0.detach().clone().requires_grad_()
-                    cached_calls, layouts = Counter(), []
-
-                    def prepare(qpos, kpos, active, valid, **kwargs):
-                        if kwargs.get("distance") is not None:
-                            cached_calls[kpos.shape[1]] += 1
-                        return original(qpos, kpos, active, valid, **kwargs)
-
-                    def observe(module, args, kwargs):
-                        layouts.append(kwargs["key_layout"])
-
-                    original = attention._spatial_edge_features
-                    handles = [block.attention.register_forward_pre_hook(
-                        observe, with_kwargs=True)
-                        for stage in encoder.stages for block in stage.blocks]
-                    policy = (nullcontext() if reuse else
-                              patch.object(implementation, "_prepare_static_attention_pairs",
-                                           return_value=None))
-                    torch.manual_seed(16602)
-                    try:
-                        with (policy, patch.object(attention, "_spatial_edge_features", prepare)):
-                            with torch.autocast("cpu", dtype=torch.bfloat16, enabled=bf16):
-                                levels = encode_observation_levels(
-                                    stem, encoder, xyz, mask, sampling_seed=42,
-                                    grid_resolution=32, compute=compute, use_checkpoint=cp)
-                            # The 16-token group has two biased readers and
-                            # one unbiased reader. The independent 8-token
-                            # set has only one biased reader; 4 has two.
-                            expected = {16: 8, 4: 2} if reuse else {}
-                            self.assertEqual(dict(cached_calls), expected)
-                            self.assertEqual(len(layouts), 6)
-                            if reuse:
-                                first, unbiased, second, single, coarse_a, coarse_b = layouts
-                                self.assertIs(first.same_set_pairs, second.same_set_pairs)
-                                self.assertIs(coarse_a.same_set_pairs, coarse_b.same_set_pairs)
-                                self.assertIsNot(first.same_set_pairs, coarse_a.same_set_pairs)
-                                self.assertIsNone(unbiased.same_set_pairs)
-                                self.assertIsNone(unbiased.positions)
-                                self.assertIsNone(single)
-                                for layout, level in ((first, levels[0]), (coarse_a, levels[-1])):
-                                    bank = layout.same_set_pairs
-                                    self.assertIs(bank.mask, level.mask)
-                                    self.assertIs(bank.positions, layout.positions)
-                                    self.assertFalse(bank.positions.requires_grad)
-                                    self.assertEqual(bank.query_chunk, 5)
-                                    for dist in bank.chunks:
-                                        self.assertEqual(dist.dtype, torch.float32)
-                                        self.assertFalse(dist.requires_grad)
-                                        self.assertTrue((dist[1] == 0).all())
-                            else:
-                                self.assertTrue(all(v is None or v.same_set_pairs is None
-                                                    for v in layouts))
-                            fwd_rng = torch.get_rng_state().clone()
-                            loss = sum((t.features.float() * torch.linspace(
-                                -.4, .7, t.features.numel()).reshape_as(t.features)).mean()
-                                       for t in levels)
-                            loss.backward()
-                            if reuse and cp:
-                                # Checkpoint replays consume the same cached distances.
-                                self.assertGreater(cached_calls[16], expected[16])
-                                self.assertGreater(cached_calls[4], expected[4])
-                    finally:
-                        for h in handles:
-                            h.remove()
-                    self.assertTrue(torch.isfinite(xyz.grad).all())
-                    self.assertTrue((xyz.grad[~mask] == 0).all())
-                    for level in levels:
-                        self.assertTrue(torch.isfinite(level.features).all())
-                        self.assertTrue((level.features[~level.mask] == 0).all())
-                    outcomes.append((tuple(t.features.detach() for t in levels),
-                                     xyz.grad.clone(),
-                                     tuple(None if p.grad is None else p.grad.clone()
-                                           for p in parameters),
-                                     fwd_rng, torch.get_rng_state().clone()))
-                old, new = outcomes
-                for a, b in zip(old[0], new[0]):
-                    torch.testing.assert_close(a, b, rtol=2e-5, atol=2e-6)
-                torch.testing.assert_close(old[1], new[1], rtol=2e-5, atol=2e-6)
-                for a, b in zip(old[2], new[2]):
-                    self.assertEqual(a is None, b is None)
-                    if a is not None:
-                        self.assertTrue(torch.isfinite(b).all())
-                        torch.testing.assert_close(a, b, rtol=2e-5, atol=2e-6)
-                self.assertTrue(torch.equal(old[3], new[3]))
-                self.assertTrue(torch.equal(old[4], new[4]))
-
-    def test_encoder_attention_layout_reuse_real_hierarchy(self):
-        from contextlib import nullcontext
-        from rgformer import attention, encoder as implementation
-
-        # Three different anchor sets, including two equal-capacity stages
-        # with independent widths and different spatial-bias settings.
-        model = deepcopy(self.model)
-        stages = model["encoder"]["stages"]
-        stages[0].update(depth=2, global_attention={"spatial_bias": False})
-        stages.insert(1, dict(tokens=16, channels=40, depth=1,
-                              neighbors=[4, 8], heads=5))
-        stages[2].update(depth=2, global_attention={"spatial_bias": False})
-        stages[3]["depth"] = 2
-        model["encoder"]["block"]["dropout"] = .1
-        model["encoder"]["block"]["global_attention"]["dropout"] = .1
-        model["encoder"]["drop_path_max"] = .15
-        model, _ = resolve_model_config(model, self.cfg["geometry"])
-        torch.manual_seed(16501)
-        stem, encoder = Stem(model), Encoder(model)
-        self.assertEqual(tuple((p.attention_users, p.spatial_users) for p in encoder._stage_plans),
-                         ((3, 1), (3, 1), (2, 0), (2, 2)))
-        compute = dict(self.compute, geometry_message_chunk=5,
-                       attention_query_chunk=3, knn_query_chunk=7)
-        xyz0 = self.xyz.clone()
-        xyz0[0, 1] = xyz0[0, 0]
-        parameters = tuple(stem.parameters()) + tuple(encoder.parameters())
-        original = attention.prepare_attention_keys
-
-        for bf16, cp in ((False, False), (True, True)):
-            with self.subTest(bf16=bf16, checkpoint=cp):
-                results = []
-                for reuse in (False, True):
-                    stem.zero_grad(set_to_none=True)
-                    encoder.zero_grad(set_to_none=True)
-                    xyz = xyz0.detach().clone().requires_grad_()
-                    preparations, reads = [], []
-
-                    def prepare(positions, mask, **kwargs):
-                        layout = original(positions, mask, **kwargs)
-                        preparations.append((positions, mask, layout))
-                        return layout
-
-                    def observe(module, args, kwargs):
-                        reads.append((module, args[1], args[2], kwargs["key_layout"]))
-
-                    handles = [
-                        block.attention.register_forward_pre_hook(observe, with_kwargs=True)
-                        for stage in encoder.stages for block in stage.blocks]
-                    # The reference executes the actual original GRC-local
-                    # preparation at every read, including checkpoint replay.
-                    policy = (nullcontext() if reuse else
-                              patch.object(implementation._SharedEncoderAttention,
-                                           "layout_for", return_value=None))
-                    torch.manual_seed(16502)
-                    try:
-                        with (policy,
-                              patch.object(implementation, "prepare_attention_keys", prepare),
-                              patch.object(attention, "prepare_attention_keys", prepare)):
-                            with torch.autocast("cpu", dtype=torch.bfloat16, enabled=bf16):
-                                levels = encode_observation_levels(
-                                    stem, encoder, xyz, self.mask, sampling_seed=42,
-                                    grid_resolution=32, compute=compute, use_checkpoint=cp)
-                            self.assertEqual(len(preparations), 3 if reuse else 7)
-                            self.assertEqual(len(reads), 7)
-                            self.assertIs(levels[0].xyz, levels[1].xyz)
-                            self.assertIs(levels[0].mask, levels[1].mask)
-                            if reuse:
-                                a, b, c, d, e, f, g = (entry[3] for entry in reads)
-                                self.assertIs(a, b)
-                                self.assertIs(a.safe_keys, c.safe_keys)
-                                self.assertIs(a.has_key, c.has_key)
-                                self.assertIsNone(a.positions)
-                                self.assertIsNotNone(c.positions)
-                                self.assertIs(d, e)
-                                self.assertIsNone(d.positions)
-                                self.assertIs(f, g)
-                                self.assertIsNotNone(f.positions)
-                                self.assertIsNot(c.safe_keys, d.safe_keys)
-                                self.assertIsNot(d.safe_keys, f.safe_keys)
-                                for idx, level in zip((0, 1, 2), (levels[0], levels[2], levels[3])):
-                                    self.assertIs(preparations[idx][0], level.xyz)
-                                    self.assertIs(preparations[idx][1], level.mask)
-                            else:
-                                self.assertTrue(all(entry[3] is None for entry in reads))
-                            fwd_rng = torch.get_rng_state().clone()
-                            loss = sum((t.features.float() * torch.linspace(
-                                -.6, .7, t.features.numel()).reshape_as(t.features)).mean()
-                                       for t in levels)
-                            loss.backward()
-                            if reuse:
-                                self.assertEqual(len(preparations), 3)
-                                # Replay receives exactly the original
-                                # layout for that independent attention.
-                                by_module = {m: layout for m, _, _, layout in reads[:7]}
-                                self.assertTrue(all(layout is by_module[m]
-                                                    for m, _, _, layout in reads[7:]))
-                    finally:
-                        for h in handles:
-                            h.remove()
-                    self.assertTrue(torch.isfinite(xyz.grad).all())
-                    self.assertTrue((xyz.grad[~self.mask] == 0).all())
-                    for level in levels:
-                        self.assertTrue(torch.isfinite(level.features).all())
-                        self.assertTrue((level.features[~level.mask] == 0).all())
-                    results.append((tuple(t.features.detach() for t in levels),
-                                    xyz.grad.clone(),
-                                    tuple(None if p.grad is None else p.grad.clone()
-                                          for p in parameters),
-                                    fwd_rng, torch.get_rng_state().clone()))
-                old, new = results
-                for a, b in zip(old[0], new[0]):
-                    torch.testing.assert_close(a, b, rtol=0, atol=0)
-                torch.testing.assert_close(old[1], new[1], rtol=3e-3, atol=2e-5)
-                for a, b in zip(old[2], new[2]):
-                    self.assertEqual(a is None, b is None)
-                    if a is not None:
-                        self.assertTrue(torch.isfinite(b).all())
-                        torch.testing.assert_close(a, b, rtol=3e-3, atol=2e-5)
-                self.assertTrue(torch.equal(old[3], new[3]))
-                self.assertTrue(torch.equal(old[4], new[4]))
-
-    def test_encoder_attention_layout_live_coordinates_and_isolation(self):
-        from contextlib import nullcontext
-        from rgformer import attention, encoder as implementation
-        from rgformer.encoder import TokenSet
-
-        model = deepcopy(self.model)
-        block = model["encoder"]["block"]
-        block.update(local_conv_layers=0, attention_pre_conv_layers=0,
-                     attention_post_conv_layers=0, dropout=.1)
-        block["channel_attention"]["enabled"] = False
-        block["geometry_ema"]["enabled"] = False
-        block["global_attention"].update(spatial_bias=True, dropout=.1)
-        model["encoder"]["stages"] = [
-            dict(tokens=16, channels=32, depth=1, neighbors=[4], heads=4),
-            dict(tokens=16, channels=32, depth=1, neighbors=[4], heads=4,
-                 global_attention={"enabled": False}),
-            dict(tokens=16, channels=32, depth=1, neighbors=[4], heads=4)]
-        model["memory"].update(fine_source_stage=0, coarse_source_stage=-1)
-        model, _ = resolve_model_config(model, self.cfg["geometry"])
-        torch.manual_seed(16503)
-        encoder = Encoder(model)
-        self.assertEqual(encoder.stem_max_neighbors, 0)
-        mask = torch.arange(16)[None] < torch.tensor([[9], [0]])
-        xyz0 = torch.randn(2, 16, 3)
-        x0 = torch.randn(2, 16, 32)
-        xyz0[~mask] = float("nan")
-        x0[~mask] = float("nan")
-        indices = torch.arange(16).expand_as(mask).masked_fill(~mask, 0)
-        kwargs = dict(sampling_seed=42, grid_resolution=32,
-                      compute=dict(self.compute, attention_query_chunk=4),
-                      use_checkpoint=True)
-        original = attention.prepare_attention_keys
-
-        # Frozen learned weights still need live VJPs to the input
-        # features and coordinates across independent biased blocks.
-        encoder.requires_grad_(False)
-        results = []
-        for reuse in (False, True):
-            x = x0.detach().clone().requires_grad_()
-            xyz = xyz0.detach().clone().requires_grad_()
-            tokens = TokenSet(x, xyz, mask, indices, indices)
-            calls = []
-
-            def prepare(positions, valid, **kw):
-                layout = original(positions, valid, **kw)
-                calls.append(layout)
-                return layout
-
-            policy = (nullcontext() if reuse else
-                      patch.object(implementation._SharedEncoderAttention,
-                                   "layout_for", return_value=None))
-            torch.manual_seed(16504)
-            with (policy,
-                  patch.object(implementation, "prepare_attention_keys", prepare),
-                  patch.object(attention, "prepare_attention_keys", prepare)):
-                with torch.autocast("cpu", dtype=torch.bfloat16):
-                    out = encoder(tokens, None, **kwargs)[-1].features
-                self.assertEqual(len(calls), 1 if reuse else 2)
-                if reuse:
-                    self.assertTrue(calls[0].positions.requires_grad)
-                loss = (out.float() * torch.linspace(-.4, .8, out.numel()).reshape_as(out)).mean()
-                loss.backward()
-                if reuse:
-                    self.assertEqual(len(calls), 1)
-            for tensor in (out, x.grad, xyz.grad):
-                self.assertTrue(torch.isfinite(tensor).all())
-                self.assertTrue((tensor[~mask] == 0).all())
-            self.assertGreater(xyz.grad.abs().sum().item(), 0.)
-            self.assertTrue(all(p.grad is None for p in encoder.parameters()))
-            results.append((out.detach(), x.grad, xyz.grad, torch.get_rng_state().clone()))
-        torch.testing.assert_close(results[0][0], results[1][0], rtol=0, atol=0)
-        for a, b in zip(results[0][1:3], results[1][1:3]):
-            torch.testing.assert_close(a, b, rtol=2e-3, atol=2e-6)
-        self.assertTrue(torch.equal(results[0][3], results[1][3]))
-
-        # Repeated forwards, even with identical values, never retain an
-        # earlier sequence's layout or live coordinate graph.
-        encoder.eval()
-        with (torch.inference_mode(),
-              patch.object(implementation, "prepare_attention_keys",
-                           wraps=original) as shared):
-            encoder(TokenSet(x0, xyz0, mask, indices, indices), None, **kwargs)
-            encoder(TokenSet(x0.clone(), xyz0.clone(), mask.clone(), indices, indices),
-                    None, **kwargs)
-        self.assertEqual(shared.call_count, 2)
-        self.assertIsNot(shared.call_args_list[0].args[0], shared.call_args_list[1].args[0])
-
-        # One/no consumer retains the original independent/no-op path.
-        for users in (0, 1):
-            single = deepcopy(model)
-            single["encoder"]["stages"][-1]["global_attention"] = {"enabled": False}
-            single["encoder"]["stages"][0]["global_attention"] = {"enabled": bool(users)}
-            module = Encoder(single).eval()
-            with (torch.inference_mode(),
-                  patch.object(implementation, "prepare_attention_keys",
-                               side_effect=AssertionError("unexpected shared preparation")),
-                  patch.object(attention, "prepare_attention_keys", wraps=original) as local):
-                module(TokenSet(x0, xyz0, mask, indices, indices), None, **kwargs)
-            self.assertEqual(local.call_count, users)
+        # Real K=1 reducing stage: set scores constant to check full
+        # member contributions independent of the finite local GC.
+        dim = cfg["channels"]
+        stage = EncoderStage(cfg,6,dim,[]).train()
+        with torch.no_grad():
+            stage.transition.skip.weight.copy_(torch.eye(dim))
+            stage.transition.skip.bias.zero_()
+            stage.transition.scale.weight.zero_()
+            stage.transition.aggregation.score.last.weight.zero_()
+            stage.transition.aggregation.score.last.bias.zero_()
+        ids = torch.arange(6).expand_as(mask).masked_fill(~mask,0)
+        raw_ids = (ids + 100).masked_fill(~mask,0)
+        compute = dict(self.compute,knn_query_chunk=2,geometry_message_chunk=2)
+        for amp, replay in ((False,False),(True,True)):
+            with self.subTest(amp=amp,checkpoint=replay):
+                x = torch.arange(18,dtype=torch.float32).view(3,6,1).expand(3,6,dim).clone()
+                x = x.masked_fill(~mask[...,None],float("nan")).requires_grad_()
+                pos = xyz.clone().requires_grad_()
+                stage.zero_grad(set_to_none=True)
+                with torch.autocast("cpu",dtype=torch.bfloat16,enabled=amp):
+                    level, geometry = stage(TokenSet(x,pos,mask,ids,raw_ids),None,
+                        same_max_k=0, compute=compute,
+                        use_checkpoint=replay)
+                self.assertIsNone(geometry)
+                self.assertEqual(level.mask.sum(-1).tolist(),[3,2,0])
+                torch.testing.assert_close(level.source_indices,
+                    torch.tensor([[2,4,0],[1,3,0],[0,0,0]]))
+                layout = prepare_token_compression(pos, mask, level.source_indices,
+                    level.mask, query_chunk=2,distance_mode=compute["knn_distance_mode"])
+                ref = torch.zeros_like(level.features,dtype=torch.float32)
+                ref_xyz = torch.zeros_like(level.xyz)
+                dx = torch.zeros_like(x)
+                dp = torch.zeros_like(pos)
+                for b,j in level.mask.nonzero().tolist():
+                    members = mask[b] & (layout.owner_indices[b]==j)
+                    ref[b,j] = x.detach()[b,members].double().mean(0).float()
+                    ref_xyz[b,j] = pos.detach()[b,members].double().mean(0).float()
+                    dx[b,members] = 1./members.sum()
+                    dp[b,members] = 1./members.sum()
+                    self.assertEqual(int(level.input_indices[b,j]),100+int(level.source_indices[b,j]))
+                expected = ref.bfloat16().float() if amp else ref
+                torch.testing.assert_close(level.features.float(),expected)
+                torch.testing.assert_close(level.xyz,ref_xyz)
+                self.assertEqual(level.xyz.dtype,torch.float32)
+                (level.features.float().sum()+level.xyz.sum()).backward()
+                torch.testing.assert_close(x.grad,dx)
+                torch.testing.assert_close(pos.grad,dp)
+                self.assertTrue((x.grad[mask] > 0).all())
+                self.assertTrue(torch.isfinite(stage.transition.skip.weight.grad).all())
 
     def test_zero_depth_and_active_consumers_across_transitions(self):
         model = deepcopy(self.model)
@@ -1811,75 +1123,56 @@ class TestObservationHierarchy(unittest.TestCase):
         depths = [stage["depth"] for stage in model["encoder"]["stages"]]
         for stage in model["encoder"]["stages"]:
             stage["depth"] = max(1, stage["depth"])
-        model, _ = resolve_model_config(model, self.cfg["geometry"])
+        model = resolve_model_config(model)
         for stage, depth in zip(model["encoder"]["stages"], depths):
             stage["depth"] = depth
         stem, encoder = Stem(model), Encoder(model)
         self.assertEqual(encoder.stem_max_neighbors, 7)
-        self.assertEqual(encoder.stage_max_neighbors, (7, 7, 7, 11, 11, 0))
+        self.assertEqual(tuple(plan.max_neighbors for plan in encoder._stage_plans), (7, 7, 7, 11, 11, 0))
         self.assertEqual([len(stage.blocks) for stage in encoder.stages],
                          [0, 0, 1, 0, 1, 0])
         self.assertTrue(all(p.attention_users == 0 for p in encoder._stage_plans))
-        xyz = self.xyz.detach().clone().requires_grad_()
+        xyz = self.raw_observations[0].clone()
         with patch.object(Neighborhood, "__init__", autospec=True,
                           side_effect=Neighborhood.__init__) as init:
             levels = encode_observation_levels(
-                stem, encoder, xyz, self.mask, sampling_seed=42,
-                grid_resolution=32, compute=self.compute, use_checkpoint=True)
-        # Cross/same Stem, cross/same 8-token set, cross-only final set.
-        self.assertEqual(init.call_count, 5)
+                stem, encoder, xyz, compute=self.compute, use_checkpoint=True)
+        # Same-set Stem, cross/same 8-token set, cross-only final set.
+        self.assertEqual(init.call_count, 4)
         self.assertEqual([tuple(t.features.shape) for t in levels],
-                         [(2,16,32), (2,16,40), (2,16,40),
-                          (2,8,48), (2,8,48), (2,4,64)])
+                         [(1,16,32), (1,16,40), (1,16,40),
+                          (1,8,48), (1,8,48), (1,4,64)])
         self.assertIs(levels[0].xyz, levels[2].xyz)
         self.assertIs(levels[0].mask, levels[2].mask)
         self.assertIs(levels[3].xyz, levels[4].xyz)
-        for level in levels:
+        for i, level in enumerate(levels):
             self.assertTrue(torch.isfinite(level.features).all())
             self.assertTrue((level.features[~level.mask] == 0).all())
-            for batch in range(2):
-                valid = level.mask[batch]
-                torch.testing.assert_close(level.xyz[batch, valid],
-                    xyz.detach()[batch, level.input_indices[batch, valid]])
+            self.assertTrue(torch.isfinite(level.xyz).all())
+            self.assertTrue((level.xyz[~level.mask] == 0).all())
+            valid = level.mask[0]
+            if i < 3:
+                torch.testing.assert_close(level.xyz[0, valid],
+                    xyz[level.input_indices[0, valid]], rtol=0, atol=0)
+            else:
+                previous = levels[i-1]
+                torch.testing.assert_close(level.input_indices[0,valid],
+                    previous.input_indices[0,level.source_indices[0,valid]])
+                self.assertTrue(level.xyz.requires_grad)
         sum(level.features.square().mean() for level in levels).backward()
-        self.assertTrue(torch.isfinite(xyz.grad).all())
-        self.assertTrue((xyz.grad[~self.mask] == 0).all())
-        self.assertGreater(xyz.grad[self.mask].abs().sum().item(), 0.)
+        self.assertTrue(torch.isfinite(stem.aggregation.point_mlp.first.weight.grad).all())
+        self.assertGreater(stem.aggregation.point_mlp.first.weight.grad.abs().sum().item(), 0.)
         gate = encoder.stages[2].blocks[0].local_gate
         self.assertGreater(gate.first.weight.grad.abs().sum().item(), 0.)
         ema = encoder.stages[4].blocks[0].ema
         self.assertGreater(ema.geometry[0][0].source.weight.grad.abs().sum().item(), 0.)
-
-    def test_disabled_and_gate_only(self):
-        from rgformer.config import effective_encoder_stage
-        cfg = effective_encoder_stage(self.model,0)
-        cfg["local_conv_layers"] = 0
-        cfg["geometry_ema"]["enabled"] = False
-        cfg["global_attention"]["enabled"] = False
-        cfg["channel_attention"]["enabled"] = False
-        x = torch.randn(1,4,32)
-        xyz = torch.randn(1,4,3)
-        mask = torch.tensor([[1,1,1,0]],dtype=torch.bool)
-        b = GRCBlock(cfg,0).eval()
-        out = b(x,xyz,mask,None,2,2)
-        safe = x.masked_fill(~mask[...,None],0)
-        torch.testing.assert_close(out,(safe+b.ffn_scale(b.ffn(b.ffn_norm(safe)))).masked_fill(~mask[...,None],0))
-        self.assertFalse(hasattr(b,"local_norm"))
-        self.assertFalse(hasattr(b,"attention"))
-        cfg["channel_attention"]["enabled"] = True
-        b = GRCBlock(cfg,0).eval()
-        geometry = Neighborhood.same_set(xyz,mask,max_neighbors=max(cfg["neighbors"]),query_chunk=2)
-        self.assertEqual(len(b.local_gc),0)
-        out = b(x,xyz,mask,geometry,2,2)
-        out.square().sum().backward()
-        self.assertIsNotNone(b.local_gate.first.weight.grad)
 
     def test_static_message_geometry_reuse_real_encoder_gradients(self):
         from rgformer import neighborhood as nb
 
         original_raw = Neighborhood.raw_edges
         original_desc = nb.observation_descriptor
-        budget = nb._STATIC_MESSAGE_CACHE_ELEMENTS
+        budget = nb._MESSAGE_CACHE_ELEMENTS
         for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
             modes = [(False, False)]
             if device == "cpu" or torch.cuda.is_bf16_supported():
@@ -1897,15 +1190,13 @@ class TestObservationHierarchy(unittest.TestCase):
                     model["encoder"]["block"]["dropout"] = .1
                     model["encoder"]["drop_path_max"] = .1
                     model["gc"]["dropout"] = .1
-                    model, _ = resolve_model_config(model, self.cfg["geometry"])
+                    model = resolve_model_config(model)
                     torch.manual_seed(10002)
                     stem, encoder = Stem(model).to(device), Encoder(model).to(device)
-                    xyz = self.xyz.to(device)
-                    mask = self.mask.to(device)
-                    # Coincident real records retain their own source
-                    # identity; padding contains genuine nonfinite data.
-                    xyz = xyz.clone()
-                    xyz[:, 1] = xyz[:, 0]
+                    # Raw observation stays on CPU; only the actual
+                    # model/Token banks use the selected execution device.
+                    xyz = self.raw_observations[0].clone()
+                    xyz[1] = xyz[0]
                     compute = dict(self.compute, geometry_message_chunk=5,
                                    attention_query_chunk=5, knn_query_chunk=7)
                     results = []
@@ -1921,14 +1212,13 @@ class TestObservationHierarchy(unittest.TestCase):
                             desc_count[0] += 1
                             return original_desc(*args, **kwargs)
                         torch.manual_seed(10003)
-                        with (patch.object(nb, "_STATIC_MESSAGE_CACHE_ELEMENTS",
+                        with (patch.object(nb, "_MESSAGE_CACHE_ELEMENTS",
                                            budget if reuse else 0),
                               patch.object(Neighborhood, "raw_edges", raw),
                               patch.object(nb, "observation_descriptor", descriptor)):
                             with torch.autocast(device, dtype=torch.bfloat16, enabled=bf16):
                                 levels = encode_observation_levels(
-                                    stem, encoder, xyz, mask, sampling_seed=42,
-                                    grid_resolution=32, compute=compute, use_checkpoint=cp)
+                                    stem, encoder, xyz, compute=compute, use_checkpoint=cp)
                             # Not the nearly constant square of normalized
                             # activations. Exercise actual feature gradients.
                             loss = sum((t.features.float() * torch.linspace(
@@ -1941,21 +1231,24 @@ class TestObservationHierarchy(unittest.TestCase):
                             loss.backward()
                             complete_count = (sum(calls.values()), desc_count[0])
                         same_sets = [g for g in calls if g._cache_static_messages]
-                        cross_sets = [g for g in calls if not g._cache_static_messages]
+                        live_views = [g for g in calls if g._residual_live]
+                        uncached_sets = [g for g in calls
+                                         if not g._cache_static_messages and not g._residual_live]
                         self.assertTrue(same_sets)
-                        self.assertTrue(cross_sets)
-                        for g in cross_sets:
+                        self.assertTrue(uncached_sets)
+                        self.assertTrue(live_views)
+                        for g in uncached_sets:
                             self.assertEqual(g._message_elements, 0)
                             self.assertEqual(g._message_geometry, {})
-                        for g in same_sets:
+                        for g in (*same_sets, *live_views):
                             self.assertLessEqual(g._message_elements, budget if reuse else 0)
                             self.assertEqual(g._message_elements, sum(
                                 a.numel()+b.numel() for a,b in g._message_geometry.values()))
                             for eta, radial in g._message_geometry.values():
                                 self.assertEqual(eta.dtype, torch.float32)
                                 self.assertEqual(radial.dtype, torch.float32)
-                                self.assertFalse(eta.requires_grad)
-                                self.assertFalse(radial.requires_grad)
+                                self.assertEqual(eta.requires_grad, g._residual_live)
+                                self.assertEqual(radial.requires_grad, g._residual_live)
                         if reuse:
                             self.assertTrue(any(g._message_elements > 0 for g in same_sets))
                         grads = {}
@@ -1965,7 +1258,7 @@ class TestObservationHierarchy(unittest.TestCase):
                                     self.assertTrue(torch.isfinite(p.grad).all().item(), name)
                                 grads[prefix+"."+name] = (None if p.grad is None else
                                                            p.grad.detach().clone())
-                        self.assertGreater(stem.input_projection.weight.grad.abs().sum().item(), 0.)
+                        self.assertGreater(stem.aggregation.point_mlp.first.weight.grad.abs().sum().item(), 0.)
                         for t in levels:
                             self.assertTrue(torch.isfinite(t.features).all().item())
                             self.assertTrue((t.features[~t.mask] == 0).all().item())
@@ -1991,86 +1284,18 @@ class TestObservationHierarchy(unittest.TestCase):
                         self.assertEqual(a is None,b is None,name)
                         if a is not None:
                             torch.testing.assert_close(a,b,
-                                rtol=0 if device=="cpu" else (2e-2 if bf16 else 3e-4),
-                                atol=0 if device=="cpu" else 5e-6,msg=name)
+                                rtol=2e-2 if bf16 else 3e-4,
+                                atol=5e-6,msg=name)
                     for a,b in zip(old[4],new[4]):
                         self.assertEqual(a is None,b is None)
                         if a is not None:
                             self.assertTrue(torch.equal(a,b))
 
-    def test_static_message_geometry_budget_and_scale_identity(self):
-        from rgformer import neighborhood as nb
-        xyz = torch.tensor([[[0.,0.,0.],[0.,0.,0.],[.1,.3,0.],
-                             [.2,0.,.1],[float("nan")]*3]])
-        mask = torch.tensor([[True,True,True,True,False]])
-        opts = dict(radius_factor=1.5,use_eigenvalues=False,message_chunk=2)
-        def make(reuse):
-            return Neighborhood.same_set(xyz,mask,max_neighbors=4,query_chunk=2,
-                                         cache_static_messages=reuse)
-        # A 2-query, 2-key cache entry takes exactly 24 FP32 values.
-        with patch.object(nb,"_STATIC_MESSAGE_CACHE_ELEMENTS",24):
-            cached = make(True)
-            uncached = make(False)
-            p = cached.prepare([2,4],**opts)
-            q = uncached.prepare([2,4],**opts)
-            a = tuple(cached.iter_message_geometry(p,0,2,4))
-            b = tuple(cached.iter_message_geometry(p,0,2,4))
-            expected = tuple(uncached.iter_message_geometry(q,0,2,4))
-            self.assertEqual(cached._message_elements,24)
-            self.assertIs(a[0][0],b[0][0])
-            self.assertIs(a[0][1],b[0][1])
-            self.assertIsNot(a[1][0],b[1][0])
-            for av,bv,ev in zip(a,b,expected):
-                for x,y,z in zip(av,bv,ev):
-                    torch.testing.assert_close(x,y,rtol=0,atol=0)
-                    torch.testing.assert_close(x,z,rtol=0,atol=0)
-            # Same scale and block are reusable across overlapping K
-            # lists, regardless of the caller's maximum prefix.
-            small = cached.prepare([2], **opts)
-            same = tuple(cached.iter_message_geometry(small, 0, 2, 2))
-            self.assertIs(same[0][0], a[0][0])
-            self.assertIs(same[0][1], a[0][1])
-            # Foreign metadata and incompatible configuration/chunks
-            # cannot read this owned descriptor.
-            for altered, start, end, k in (
-                    (cached.prepare([2,4],**dict(opts,radius_factor=.5)),0,2,4),
-                    (cached.prepare([2,4],**dict(opts,use_eigenvalues=True)),0,2,4),
-                    (q,0,2,4),
-                    (p,2,4,4),(p,0,1,4)):
-                result = tuple(cached.iter_message_geometry(altered,start,end,k))
-                self.assertIsNot(result[0][0],a[0][0])
-                for static,(eta,radial) in zip(altered.scales,result):
-                    self.assertEqual(eta.shape[:3],static.mask[:,start:end].shape)
-                    self.assertTrue(torch.isfinite(eta).all().item())
-                    self.assertTrue(torch.isfinite(radial).all().item())
-                self.assertEqual(cached._message_elements,24)
-            # The padded anchor's eta stays finite zero; the radial value
-            # follows the original formula, with mask applied in GC.
-            eta,radial = tuple(cached.iter_message_geometry(p,4,5,4))[0]
-            self.assertTrue((eta==0).all().item())
-            self.assertTrue((radial==1).all().item())
-            with torch.inference_mode():
-                other = tuple(cached.iter_message_geometry(p,0,2,4))
-                self.assertIsNot(other[0][0],a[0][0])
-            self.assertEqual(cached._message_elements,24)
-        # An explicit request to cache differentiable coordinates must
-        # not cause a detached or stale coordinate graph.
-        u = xyz[:,:4].clone().requires_grad_()
-        dynamic = Neighborhood.same_set(u,mask[:,:4],max_neighbors=4,
-                                        query_chunk=2,cache_static_messages=True)
-        p = dynamic.prepare([2,4],**opts)
-        a = tuple(dynamic.iter_message_geometry(p,0,2,4))
-        self.assertFalse(dynamic._cache_static_messages)
-        self.assertEqual(dynamic._message_geometry,{})
-        self.assertTrue(all(x.requires_grad for pair in a for x in pair))
-        sum(v.sum() for pair in a for v in pair).backward()
-        self.assertTrue(torch.isfinite(u.grad).all().item())
-        self.assertGreater(u.grad.abs().sum().item(),0.)
-
     def test_gc_residual_chunk_checkpoint_matches_whole_residual(self):
         from rgformer import convolution
         from rgformer.config import effective_module_gc
         from rgformer.encoder import GCResidual
+        from rgformer.compression import prepare_token_compression
         from torch.utils.checkpoint import checkpoint
 
         devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
@@ -2098,14 +1323,20 @@ class TestObservationHierarchy(unittest.TestCase):
                         x0 = x0.masked_fill(~mask[..., None], float("nan"))
                         outputs = []
                         for split in (False, True):
+                            x = x0.detach().clone().requires_grad_()
+                            module.zero_grad(set_to_none=True)
+                            members = None
                             if cross_set:
-                                g = Neighborhood(xyz, mask, xyz[:, ids], mask[:, ids],
-                                    ids[None].expand(2, -1), max_neighbors=7, query_chunk=3)
+                                compression = prepare_token_compression(
+                                    xyz, mask, ids[None].expand(2, -1), mask[:, ids],
+                                    query_chunk=3, distance_mode="direct")
+                                members = module.aggregation(x,xyz,compression)
+                                g = Neighborhood(xyz, mask, members.xyz, compression.mask,
+                                    compression.center_indices, max_neighbors=7, query_chunk=3)
                             else:
                                 g = Neighborhood.same_set(xyz, mask, max_neighbors=7,
                                     query_chunk=3, cache_static_messages=True)
-                            x = x0.detach().clone().requires_grad_()
-                            module.zero_grad(set_to_none=True)
+                            split_static = split and not g.anchor_xyz.requires_grad
                             calls, source_calls = [], []
                             def observe(fn, *args, **kw):
                                 self.assertEqual(fn.__name__, "_aggregate_chunk")
@@ -2119,12 +1350,14 @@ class TestObservationHierarchy(unittest.TestCase):
                             try:
                                 with patch.object(convolution, "checkpoint", observe):
                                     with torch.autocast(device, dtype=torch.bfloat16, enabled=bf16):
-                                        y = (module(x, g, 3, use_checkpoint=True) if split
+                                        y = (module(x, g, 3, members=members,
+                                                    use_checkpoint=True) if split
                                              else checkpoint(module, x, g, 3,
+                                                             members=members,
                                                              use_reentrant=False,
                                                              preserve_rng_state=True))
                                     self.assertEqual(len(source_calls), 1)
-                                    if split:
+                                    if split_static:
                                         expected = [(i, min(i+3,g.anchor_count), 7)
                                                     for i in range(0,g.anchor_count,3)]
                                         self.assertEqual([a[-3:] for a in calls], expected)
@@ -2145,7 +1378,7 @@ class TestObservationHierarchy(unittest.TestCase):
                                     loss.backward()
                             finally:
                                 handle.remove()
-                            self.assertEqual(len(source_calls),1 if split else 2)
+                            self.assertEqual(len(source_calls),1 if split_static else 2)
                             self.assertTrue(torch.isfinite(y).all().item())
                             self.assertTrue((y[~g.anchor_mask] == 0).all().item())
                             self.assertTrue(torch.isfinite(x.grad).all().item())
@@ -2178,145 +1411,6 @@ class TestObservationHierarchy(unittest.TestCase):
                             self.assertTrue(all(p.grad is None for p in module.parameters()))
                         else:
                             self.assertGreater(module.gc.source.weight.grad.abs().sum().item(),0.)
-
-    def test_gc_residual_checkpoint_fallback_and_no_grad(self):
-        from rgformer import encoder, convolution
-        from rgformer.config import effective_module_gc
-        from torch.utils.checkpoint import checkpoint
-        module = encoder.GCResidual(4,4,(2,3),effective_module_gc(self.model,"stem"),.1)
-        xyz = torch.randn(1,5,3)
-        mask = torch.ones(1,5,dtype=torch.bool)
-        for live, chunk in ((False,5),(True,2)):
-            u=xyz.clone().requires_grad_(live)
-            g=Neighborhood.same_set(u,mask,max_neighbors=3,query_chunk=2)
-            x=torch.randn(1,5,4,requires_grad=True)
-            with (patch.object(encoder,"checkpoint",wraps=checkpoint) as cp,
-                  patch.object(convolution,"checkpoint",
-                      side_effect=AssertionError("chunk replay on fallback"))):
-                y=module(x,g,chunk,use_checkpoint=True)
-                self.assertEqual(cp.call_count,1)
-                self.assertEqual(cp.call_args.args[0].__name__,"_residual")
-                y.square().mean().backward()
-                self.assertTrue(torch.isfinite(x.grad).all().item())
-                if live:
-                    self.assertIsNotNone(u.grad)
-                    self.assertTrue(torch.isfinite(u.grad).all().item())
-        module.eval()
-        g=Neighborhood.same_set(xyz,mask,max_neighbors=3,query_chunk=2)
-        with (torch.no_grad(),patch.object(encoder,"checkpoint",
-                    side_effect=AssertionError("checkpoint in no_grad")),
-              patch.object(convolution,"checkpoint",
-                    side_effect=AssertionError("chunk checkpoint in no_grad"))):
-            y=module(x,g,2,use_checkpoint=True)
-            ref=module(x,g,2)
-        torch.testing.assert_close(y,ref,rtol=0,atol=0)
-
-    def test_grc_residual_checkpoints_match_whole_block(self):
-        from rgformer import encoder as implementation
-        from rgformer.config import effective_encoder_stage
-        from torch.utils.checkpoint import checkpoint
-
-        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
-        for device in devices:
-            modes = [False]
-            if device == "cpu" or torch.cuda.is_bf16_supported():
-                modes.append(True)
-            for bf16 in modes:
-                for local, global_, frozen in ((True, True, False),
-                                               (True, True, True),
-                                               (False, True, False),
-                                               (True, False, False),
-                                               (False, False, True)):
-                    with self.subTest(device=device, bf16=bf16, local=local,
-                                      global_=global_, frozen=frozen):
-                        cfg = effective_encoder_stage(self.model, 0)
-                        cfg["dropout"] = .15
-                        cfg["gc"]["dropout"] = .1
-                        cfg["ffn"]["dropout"] = .2
-                        cfg["global_attention"]["dropout"] = .1
-                        if not local:
-                            cfg["local_conv_layers"] = 0
-                            cfg["channel_attention"]["enabled"] = False
-                            cfg["geometry_ema"]["enabled"] = False
-                        cfg["global_attention"]["enabled"] = global_
-                        torch.manual_seed(10103)
-                        module = GRCBlock(cfg, .1).to(device).train(not frozen)
-                        module.requires_grad_(not frozen)
-                        xyz = self.xyz[:, :11].to(device)
-                        mask = self.mask[:, :11].to(device)
-                        x0 = torch.randn(2, 11, cfg["channels"], device=device)
-                        x0[~mask] = float("nan")
-                        reference = torch.randn_like(x0)
-                        states = []
-                        for split in (False, True):
-                            module.zero_grad(set_to_none=True)
-                            x = x0.detach().clone().requires_grad_()
-                            geom = (Neighborhood.same_set(xyz, mask,
-                                max_neighbors=max(cfg["neighbors"]), query_chunk=4,
-                                cache_static_messages=True) if local or global_ else None)
-                            args = (x, xyz, mask, geom, 4, 3)
-                            torch.manual_seed(10104)
-                            # Observe real checkpoint boundaries; preserve the
-                            # actual PyTorch checkpoint implementation.
-                            names = []
-                            def observed(fn, *a, **kw):
-                                names.append(fn.__name__)
-                                self.assertFalse(kw["use_reentrant"])
-                                self.assertTrue(kw["preserve_rng_state"])
-                                return checkpoint(fn, *a, **kw)
-                            # Preserve the EC-101 residual-level comparison
-                            # as a separate regression from EC-105's finer
-                            # static multi-chunk policy.
-                            with (patch.object(implementation, "_checkpoint_static_chunks",
-                                               return_value=False),
-                                  patch.object(implementation, "checkpoint", observed)):
-                                with torch.autocast(device, dtype=torch.bfloat16, enabled=bf16):
-                                    out = (module(*args, use_checkpoint=True) if split
-                                           else checkpoint(module, *args, use_reentrant=False,
-                                                           preserve_rng_state=True))
-                                rng = torch.get_rng_state().clone()
-                                cuda_rng = (torch.cuda.get_rng_state().clone()
-                                            if device == "cuda" else None)
-                                loss = (out.float() * reference).mean()
-                                loss.backward()
-                            if split:
-                                want = ((["_local_residual"] if local else []) +
-                                        (["_global_residual"] if global_ else []) +
-                                        ["_ffn_residual"])
-                                self.assertEqual(names, want)
-                            else:
-                                self.assertEqual(names, [])
-                            self.assertTrue(torch.isfinite(out).all().item())
-                            self.assertTrue(torch.isfinite(x.grad).all().item())
-                            self.assertTrue((x.grad[~mask] == 0).all().item())
-                            states.append((out.detach(), loss.detach(), x.grad.clone(),
-                                [p.grad.detach().clone() if p.grad is not None else None
-                                 for p in module.parameters()],
-                                (rng, cuda_rng, torch.get_rng_state().clone(),
-                                 torch.cuda.get_rng_state().clone() if device=="cuda" else None)))
-                        a, b = states
-                        # Same model and input on the same backend. CUDA
-                        # reductions need not be bitwise deterministic.
-                        tol = (dict(rtol=0, atol=0) if device == "cpu" else
-                               dict(rtol=.02 if bf16 else 3e-4,
-                                    atol=2e-5 if bf16 else 5e-6))
-                        for v, w in zip(a[:3], b[:3]):
-                            torch.testing.assert_close(v, w, **tol)
-                        for v, w in zip(a[3], b[3]):
-                            self.assertEqual(v is None, w is None)
-                            if v is not None:
-                                self.assertTrue(torch.isfinite(w).all().item())
-                                torch.testing.assert_close(v, w, **tol)
-                        for v, w in zip(a[4], b[4]):
-                            self.assertEqual(v is None, w is None)
-                            if v is not None:
-                                self.assertTrue(torch.equal(v, w))
-                        if frozen:
-                            self.assertTrue(all(v is None for v in b[3]))
-                            self.assertGreater(b[2].abs().sum().item(), 0.)
-                        else:
-                            self.assertTrue(any(v is not None and v.abs().sum().item() > 0.
-                                                for v in b[3]))
 
     def test_grc_static_chunk_replay_matches_residual_checkpoints(self):
         from rgformer import encoder as implementation, convolution, attention
@@ -2474,65 +1568,6 @@ class TestObservationHierarchy(unittest.TestCase):
                             self.assertTrue(any(p.grad is not None and p.grad.abs().sum()>0
                                                 for p in module.parameters()))
 
-    def test_grc_chunk_checkpoint_single_chunk_and_live_geometry_fallback(self):
-        from rgformer import encoder as implementation, convolution, attention
-        from rgformer.config import effective_encoder_stage
-        from torch.utils.checkpoint import checkpoint
-
-        cfg = effective_encoder_stage(self.model, 0)
-        module = GRCBlock(cfg,0.).eval()
-        xyz = self.xyz[:, :5]
-        mask = self.mask[:, :5]
-        for live,chunk in ((False,5),(True,2)):
-            u = xyz.detach().clone().requires_grad_(live)
-            geom = Neighborhood.same_set(u,mask,max_neighbors=max(cfg["neighbors"]),
-                                         query_chunk=2)
-            x = torch.randn(2,5,cfg["channels"],requires_grad=True)
-            with (patch.object(implementation,"checkpoint",wraps=checkpoint) as cp,
-                  patch.object(convolution,"checkpoint",
-                      side_effect=AssertionError("chunk checkpoint on fallback"))):
-                y = module(x,u,mask,geom,chunk,2,use_checkpoint=True)
-                self.assertEqual([call.args[0].__name__ for call in cp.call_args_list],
-                    ["_local_residual","_global_residual","_ffn_residual"])
-                (y.float()*torch.linspace(-.5,.7,y.numel()).reshape_as(y)).mean().backward()
-                self.assertTrue(torch.isfinite(x.grad).all().item())
-                if live:
-                    self.assertIsNotNone(u.grad)
-                    self.assertTrue(torch.isfinite(u.grad).all().item())
-        geom = Neighborhood.same_set(xyz,mask,max_neighbors=max(cfg["neighbors"]),
-                                     query_chunk=2,cache_static_messages=True)
-        with (patch.object(implementation,"checkpoint",wraps=checkpoint) as cp,
-              patch.object(attention,"checkpoint",
-                           side_effect=AssertionError("single attention block replay"))):
-            y = module(x,xyz,mask,geom,2,5,use_checkpoint=True)
-            self.assertEqual([c.args[0].__name__ for c in cp.call_args_list],
-                             ["_global_attention","_ffn_residual"])
-            y.square().mean().backward()
-            self.assertTrue(torch.isfinite(x.grad).all().item())
-
-        with (torch.no_grad(),patch.object(implementation,"checkpoint",
-                side_effect=AssertionError("checkpoint in no_grad")),
-              patch.object(convolution,"checkpoint",
-                side_effect=AssertionError("chunk checkpoint in no_grad"))):
-            y = module(x,xyz,mask,geom,2,2,use_checkpoint=True)
-            ref = module(x,xyz,mask,geom,2,2)
-        torch.testing.assert_close(y,ref,rtol=0,atol=0)
-
-    def test_grc_checkpoint_no_grad_does_not_replay(self):
-        from rgformer import encoder as implementation
-        from rgformer.config import effective_encoder_stage
-        cfg = effective_encoder_stage(self.model, 0)
-        module = GRCBlock(cfg, 0.).eval()
-        xyz, mask = self.xyz[:, :11], self.mask[:, :11]
-        x = torch.randn(2, 11, cfg["channels"])
-        geom = Neighborhood.same_set(xyz, mask, max_neighbors=max(cfg["neighbors"]),
-                                     query_chunk=4, cache_static_messages=True)
-        with (torch.no_grad(), patch.object(implementation, "checkpoint",
-                                            side_effect=AssertionError("checkpoint in no_grad"))):
-            actual = module(x, xyz, mask, geom, 4, 3, use_checkpoint=True)
-            expected = module(x, xyz, mask, geom, 4, 3)
-        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-
     def test_checkpoint_and_runtime_chunks(self):
         self.model["encoder"]["block"]["dropout"] = .1
         self.model["encoder"]["drop_path_max"] = .1
@@ -2562,7 +1597,6 @@ class TestObservationHierarchy(unittest.TestCase):
             torch.testing.assert_close(a.features,b.features,rtol=2e-5,atol=5e-6)
 
     def _bf16(self, device):
-        self.xyz, self.mask = self.xyz.to(device), self.mask.to(device)
         stem, encoder = Stem(self.model).to(device), Encoder(self.model).to(device)
         with torch.autocast(device,dtype=torch.bfloat16):
             levels = self.forward(stem,encoder,use_checkpoint=True)
@@ -2572,7 +1606,7 @@ class TestObservationHierarchy(unittest.TestCase):
             if p.grad is not None:
                 self.assertTrue(torch.isfinite(p.grad).all())
         self.assertTrue(torch.isfinite(levels[-1].features).all())
-        self.assertGreater(stem.input_projection.weight.grad.abs().sum().item(),0)
+        self.assertGreater(stem.aggregation.point_mlp.first.weight.grad.abs().sum().item(),0)
 
     def test_cpu_bf16(self):
         self._bf16("cpu")

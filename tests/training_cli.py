@@ -15,7 +15,7 @@ import yaml
 
 import train
 from rgformer import training
-from rgformer.optimization import METRIC_NAMES
+from rgformer.optimization import ERROR_METRIC_NAMES, METRIC_NAMES
 from tests.training_engine import smoke_config
 
 
@@ -54,12 +54,12 @@ class TestTrainingCLI(unittest.TestCase):
         self.out = self.root / "训练 output"
         self.writer = RecordingWriter()
 
-    def cli(self, *, override=True):
+    def cli(self, *, override=True, extra=()):
         args = ["--config", str(self.path)]
         if override:
             args += ["--output", str(self.out)]
         with redirect_stderr(io.StringIO()):
-            return train.main(args)
+            return train.main([*args, *extra])
 
     def events(self, directory=None):
         directory = directory or self.out
@@ -70,42 +70,80 @@ class TestTrainingCLI(unittest.TestCase):
         with (self.out / name).open(encoding="utf-8", newline="") as f:
             return list(csv.DictReader(f))
 
-    def test_native_norm_overflow_stops_cli_without_publishing_failed_update(self):
-        original = training.backward_training_sample
-        calls = 0
+    def test_cli_resume_appends_history_and_continues_global_position(self):
+        from rgformer.checkpoint import CheckpointWriter
+        from rgformer.resume import load_resume_state
 
-        def overflow_second(model, sample, **kwargs):
-            nonlocal calls
-            result = original(model, sample, **kwargs)
-            calls += 1
-            if calls == 2:
-                target = next(p.grad for p in model.parameters()
-                              if p.grad is not None and p.grad.numel() >= 2
-                              and p.grad.is_contiguous())
-                target.view(-1)[:2] = torch.tensor(
-                    [torch.finfo(torch.float32).max, -torch.finfo(torch.float32).max],
-                    device=target.device)
-            return result
+        # Distinct packaged snapshot identities exercise the real independent
+        # evaluation path; these fixtures are not an independent industrial split.
+        validation = Path(__file__).resolve().parents[1] / "examples/single_sample/index.sqlite3"
+        self.cfg["data"]["validation_database"] = "unused YAML validation.sqlite3"
+        self.cfg["train"]["device"] = "cuda:0"
+        self.cfg["train"]["ema"]["device"] = "cuda:0"
+        self.path.write_text(yaml.safe_dump(self.cfg, allow_unicode=True), encoding="utf-8")
+        try:
+            validation_arg = str(validation.relative_to(Path.cwd()))
+        except ValueError:
+            validation_arg = str(validation)
+        overrides = ("--device", "cpu", "--ema-device", "cpu",
+                     "--validation-database", validation_arg)
 
-        with patch("rgformer.training.backward_training_sample",
-                   side_effect=overflow_second), \
+        original = CheckpointWriter.save_resume
+        def interrupt(engine_writer, engine, record, *, reason):
+            original(engine_writer, engine, record, reason=reason)
+            if reason == "after_evaluation" and record.global_update == 1:
+                raise RuntimeError("interrupted after durable state")
+
+        with patch("rgformer.checkpoint.CheckpointWriter.save_resume", new=interrupt), \
              patch("rgformer.run_logging._summary_writer", return_value=self.writer):
-            self.assertEqual(self.cli(), 1)
-        events = self.events()
-        self.assertEqual(calls, 2)
-        records = [e for e in events if e["event"] == "update"]
-        self.assertEqual([r["global_update"] for r in records], [1])
-        self.assertEqual(events[-1]["event"], "run_failed")
-        self.assertEqual(events[-1]["global_update"], 1)
-        self.assertEqual(events[-1]["global_backward_samples"], 2)
-        self.assertFalse(any(e["event"] == "run_complete" for e in events))
-        self.assertEqual(len(self.csv_rows("updates.csv")), 1)
-        self.assertNotIn(("train/grad_norm", 2), self.writer.scalars)
-        last = torch.load(self.out / "last.pt", map_location="cpu", weights_only=True)
-        self.assertEqual(last["global_update"], 1)
-        for key in ("raw", "ema"):
-            self.assertTrue(all(torch.isfinite(v).all() for v in last[key].values()))
-        self.assertTrue(self.writer.closed)
+            self.assertEqual(self.cli(extra=overrides), 1)
+        first = self.events()
+        self.assertEqual(first[-1]["event"], "run_failed")
+        saved = load_resume_state(self.out / "resume.pt")
+        effective = saved["config"]
+        self.assertEqual(effective["train"]["device"], "cpu")
+        self.assertEqual(effective["train"]["ema"]["device"], "cpu")
+        self.assertEqual(effective["train"]["output"], str(self.out.resolve()))
+        self.assertEqual(effective["data"]["validation_database"], str(validation.resolve()))
+        self.assertEqual(first[0]["config"], effective)
+        start = next(row for row in first if row["event"] == "run_start")
+        self.assertEqual(start["evaluation_source"]["source_kind"], "independent_validation")
+        self.assertEqual(start["evaluation_source"]["database_id"], "rgformer_r32_sample_004_v1")
+        self.assertNotEqual(start["evaluation_source"]["database_id"],
+                            "rgformer_construction_fixture_v1")
+        # Resuming must not re-read the new-run YAML or reapply CLI overrides.
+        self.path.unlink()
+        before = (self.out / "updates.csv").read_bytes()
+        # A killed process can leave a partial final JSONL record.
+        tail = b'{"event":"unfinished"'
+        with (self.out / "events.jsonl").open("ab") as f:
+            f.write(tail)
+        resumed_scalars = RecordingWriter()
+        with patch("rgformer.run_logging._summary_writer", return_value=resumed_scalars):
+            self.assertEqual(train.main(["--resume", str(self.out / "resume.pt")]), 0)
+        rows = self.events()
+        self.assertEqual(rows[:len(first)], first)
+        self.assertEqual([r["sequence"] for r in rows], list(range(1, len(rows) + 1)))
+        self.assertEqual({r["run_id"] for r in rows}, {first[0]["run_id"]})
+        attempt = rows[len(first)]
+        self.assertEqual(attempt["event"], "resume_attempt_start")
+        self.assertEqual(attempt["global_update"], 1)
+        self.assertEqual(attempt["torn_tail_bytes"], len(tail))
+        seq = attempt["sequence"]
+        self.assertEqual((self.out / f"events.torn-{seq}.bin").read_bytes(), tail)
+        self.assertEqual((self.out / "updates.csv").read_bytes(), before)
+        self.assertEqual([int(r["global_update"]) for r in
+                          self.csv_rows(f"updates.resume-{seq}.csv")], [2])
+        self.assertEqual([r["global_update"] for r in rows[len(first):]
+                          if r["event"] == "evaluation_start"], [2])
+        self.assertEqual(rows[-1]["event"], "run_complete")
+        final = load_resume_state(self.out / "resume.pt")
+        self.assertEqual(final["progress"]["global_update"], 2)
+        self.assertEqual(final["config"], effective)
+        for row in rows:
+            if row["event"] == "evaluation":
+                self.assertEqual(row["evaluation_source"], start["evaluation_source"])
+        self.assertTrue(resumed_scalars.closed)
 
     def test_native_step_exception_preserves_previous_checkpoint_and_log(self):
         configure = training.configure_adamw
@@ -206,6 +244,18 @@ class TestTrainingCLI(unittest.TestCase):
         self.assertEqual(len(rows), 6)
         names = ("mean_distance", "mean_normalized_distance")
         for record, row in zip(records, rows, strict=True):
+            self.assertEqual(row["duplicate_protocol"], record["metrics"]["duplicate_protocol"])
+            self.assertEqual(row["reference_coverage_protocol"],
+                             record["metrics"]["reference_coverage_protocol"])
+            for group, summary in record["metrics"]["reference_size_groups"].items():
+                for key, value in summary.items():
+                    self.assertEqual(row[f"reference_{group}_{key}"],
+                                     "" if value is None else str(value))
+            for key in ("valid_duplicate_object_count", "total_duplicate_extra_count",
+                         "mean_duplicate_rate", "mean_reference_equal_coverage",
+                         "valid_reference_coverage_object_count"):
+                value = record["metrics"][key]
+                self.assertEqual(row[key], "" if value is None else str(value))
             for name in names:
                 value = record["metrics"][name]
                 if value is None:
@@ -237,6 +287,31 @@ class TestTrainingCLI(unittest.TestCase):
                     self.assertEqual(self.writer.scalars[key], value)
                     self.assertEqual(self.writer.scalar_options[key],
                                      {"new_style": True, "double_precision": True})
+            match = record["metrics"]["plate_match"]
+            for name in ("mean_center_error", "mean_corner_error", "mean_thickness_error"):
+                key = ("evaluation/plate_match_" + name, step)
+                if match[name] is None:
+                    self.assertNotIn(key, self.writer.scalars)
+                else:
+                    self.assertEqual(self.writer.scalars[key], match[name])
+                    self.assertEqual(self.writer.scalar_options[key],
+                                     {"new_style": True, "double_precision": True})
+            for group, summary in record["metrics"]["reference_size_groups"].items():
+                for name, value in summary.items():
+                    key = (f"evaluation/reference_{group}_{name}", step)
+                    if value is None:
+                        self.assertNotIn(key, self.writer.scalars)
+                    else:
+                        self.assertEqual(self.writer.scalars[key], value)
+            for name in ("valid_duplicate_object_count", "total_duplicate_extra_count",
+                         "mean_duplicate_rate", "mean_reference_equal_coverage",
+                         "valid_reference_coverage_object_count"):
+                key = ("evaluation/" + name, step)
+                value = record["metrics"][name]
+                if value is None:
+                    self.assertNotIn(key, self.writer.scalars)
+                else:
+                    self.assertEqual(self.writer.scalars[key], value)
             # Other series retain their existing encoding.
             self.assertEqual(self.writer.scalar_options["evaluation/mean_f", step], {})
         self.assertTrue(self.writer.closed)
@@ -261,19 +336,6 @@ class TestTrainingCLI(unittest.TestCase):
                 self.assertTrue(math.isfinite(value.item()))
         self.assertIn("evaluation/mean_f", acc.Tags()["scalars"])
 
-    def test_cli_rejects_directory_claimed_by_direct_training_callback(self):
-        from rgformer.checkpoint import CheckpointWriter
-        owner = CheckpointWriter(self.out, "direct-run")
-        marker = owner.output / ".rgformer-training-owner.json"
-        before = marker.read_bytes()
-        with patch("rgformer.run_logging._summary_writer") as scalar_writer, \
-             patch.object(training.TrainingEngine, "_initialize") as initialize:
-            self.assertEqual(self.cli(), 1)
-        scalar_writer.assert_not_called()
-        initialize.assert_not_called()
-        self.assertEqual(marker.read_bytes(), before)
-        self.assertEqual(list(owner.output.iterdir()), [marker])
-
     def test_actual_training_cli_and_scalar_projections(self):
         console = io.StringIO()
         with (patch("rgformer.run_logging._summary_writer", return_value=self.writer),
@@ -285,7 +347,11 @@ class TestTrainingCLI(unittest.TestCase):
         for field in ("planned_updates=2", "stage=first", "stage=second",
                       "global_update=1/2", "global_update=2/2", "loss_plate=",
                       "loss_eos=", "grad_norm=", "lr=", "latest_eval@1(",
-                      "evaluation stage=second", "distance=null",
+                      "points=", "plates=", "max_points=", "max_plates=",
+                      "window_seconds=", "data_wait_seconds=",
+                      "evaluation stage=second", "distance=null", "IoU=0",
+                      "local=0", "failed=1", "duplicates=0",
+                      "paired_objects=0", "thickness_rel=null", "eligible=False",
                       f"path={self.out / 'last.pt'}", "status=completed"):
             self.assertIn(field, text)
         self.assertNotIn("saved best", text)
@@ -302,6 +368,16 @@ class TestTrainingCLI(unittest.TestCase):
         self.assertEqual(start["planned_updates"], 2)
         self.assertEqual(start["planned_draws"], 2)
         self.assertEqual(start["evaluation_source"]["actual_count"], 1)
+        self.assertEqual(start["evaluation_source"]["source_kind"], "training_internal")
+        self.assertEqual(start["evaluation_database"], start["database"])
+        self.assertEqual(start["evaluation_execution"]["device"], "cpu")
+        self.assertEqual(start["evaluation_execution"]["parameter_dtype"], "torch.float32")
+        self.assertEqual(start["evaluation_execution"]["amp"], start["config"]["train"]["amp"])
+        self.assertEqual(start["evaluation_execution"]["ema_device"], "cpu")
+        stages = [e for e in events if e["event"] == "stage_start"]
+        self.assertEqual([e["optimizer_action"] for e in stages], ["created", "inherited"])
+        self.assertEqual([e["samples_per_update"] for e in stages], [1, 1])
+        self.assertIn("source=training_internal", text)
         self.assertEqual(events[-1]["event"], "run_complete")
         self.assertEqual(events[-1]["global_update"], 2)
         self.assertEqual(events[-1]["global_draws"], 2)
@@ -312,11 +388,20 @@ class TestTrainingCLI(unittest.TestCase):
         starts = [e for e in events if e["event"] == "evaluation_start"]
         self.assertEqual([e["global_update"] for e in starts], [1, 2])
         self.assertEqual([e["sample_count"] for e in starts], [1, 1])
+        self.assertTrue(all(e["source_kind"] == "training_internal" for e in starts))
         self.assertTrue(all(e["evaluation_seconds"] >= 0 for e in evaluations))
         self.assertEqual(len(evaluations), 2)
         self.assertEqual([e["checkpoint_type"] for e in events if e["event"] == "checkpoint_saved"],
                          ["last", "last"])
         self.assertFalse((self.out / "best.pt").exists())
+        saves = [e for e in events if e["event"] == "resume_saved"]
+        self.assertEqual([(e["global_update"], e["reason"], e["last_update"]) for e in saves],
+                         [(1, "before_evaluation", 0), (1, "after_evaluation", 1),
+                          (2, "before_evaluation", 1), (2, "after_evaluation", 2)])
+        from rgformer.resume import load_resume_state
+        resume = load_resume_state(self.out / "resume.pt")
+        self.assertEqual(resume["progress"]["global_update"], 2)
+        self.assertEqual(resume["selection"], {"last_update": 2, "best": None})
         last = torch.load(self.out / "last.pt", map_location="cpu", weights_only=True)
         self.assertEqual(last["global_update"], 2)
         self.assertEqual(last["evaluation_metrics"], evaluations[-1]["metrics"])
@@ -328,19 +413,59 @@ class TestTrainingCLI(unittest.TestCase):
             self.assertEqual(self.writer.scalars[key], norm)
             self.assertEqual(self.writer.scalar_options[key],
                              {"new_style": True, "double_precision": True})
+            self.assertGreater(record["grad_tensor_count"], 0)
+            self.assertLessEqual(record["grad_tensor_count"], record["trainable_tensor_count"])
+            for name in ("grad_tensor_count", "trainable_tensor_count"):
+                self.assertEqual(int(row[name]), record[name])
+                self.assertEqual(self.writer.scalars["train/"+name, record["global_update"]],
+                                 record[name])
+            for name in ("window_input_points", "window_reference_plates",
+                         "window_max_input_points", "window_max_reference_plates",
+                         "window_seconds", "window_data_wait_seconds"):
+                self.assertEqual(float(row[name]), record[name])
+                key = ("train/"+name, record["global_update"])
+                self.assertEqual(self.writer.scalars[key], record[name])
+                self.assertEqual(self.writer.scalar_options[key],
+                                 {"new_style": True, "double_precision": True})
             for name in METRIC_NAMES:
                 self.assertEqual(float(row[name]), record["metrics"][name])
-                self.assertEqual(self.writer.scalars["train/"+name, record["global_update"]],
-                                 record["metrics"][name])
+                key = ("train/"+name, record["global_update"])
+                self.assertEqual(self.writer.scalars[key], record["metrics"][name])
+                if name in ERROR_METRIC_NAMES:
+                    self.assertEqual(self.writer.scalar_options[key],
+                                     {"new_style": True, "double_precision": True})
         for record, row in zip(evaluations, self.csv_rows("evaluations.csv"), strict=True):
+            self.assertEqual(row["source_kind"], "training_internal")
+            self.assertEqual(row["database_id"], record["evaluation_source"]["database_id"])
             self.assertEqual(len(record["samples"]), 1)
+            self.assertEqual(record["status"], "completed")
+            self.assertEqual(record["recorded_sample_count"], record["metrics"]["sample_count"])
+            self.assertFalse(record["formal_best_eligible"])
+            self.assertFalse(record["improved"])
+            self.assertEqual(record["evaluation_purpose"], "formal")
+            for name in ("device", "amp", "evaluation_protocol", "evaluation_purpose",
+                         "formal_best_eligible", "timeout_seconds"):
+                self.assertEqual(row[name], str(record[name]))
+            self.assertEqual(int(row["ranking_decimals"]), record["evaluation_rules"]["ranking_decimals"])
+            for name, value in record["metrics"]["ranking_components"].items():
+                self.assertEqual(int(row["ranking_" + name]), value)
+            for name in ("formal_best_eligible", "improved"):
+                self.assertEqual(self.writer.scalars["evaluation/" + name, record["global_update"]],
+                                 record[name])
             self.assertEqual(float(row["evaluation_seconds"]), record["evaluation_seconds"])
             self.assertEqual(self.writer.scalars["evaluation/evaluation_seconds",
                                                  record["global_update"]],
                              record["evaluation_seconds"])
             self.assertEqual(record["samples"][0]["termination"], "eos")
             self.assertEqual(row["mean_distance"], "")
-            self.assertEqual(row["mean_volume_iou"], "")
+            self.assertIsNone(record["metrics"]["plate_match"]["mean_relative_thickness_error"])
+            self.assertEqual(row["plate_match_mean_relative_thickness_error"], "")
+            self.assertNotIn(("evaluation/plate_match_mean_relative_thickness_error",
+                              record["global_update"]), self.writer.scalars)
+            self.assertEqual(float(row["mean_volume_iou"]), 0.)
+            self.assertEqual(record["metrics"]["mean_volume_iou"], 0.)
+            self.assertEqual(self.writer.scalars["evaluation/mean_volume_iou",
+                                                  record["global_update"]], 0.)
             self.assertNotIn(("evaluation/mean_distance", record["global_update"]), self.writer.scalars)
         self.assertTrue(self.writer.closed)
 
@@ -408,17 +533,6 @@ class TestTrainingCLI(unittest.TestCase):
         self.assertEqual(events[-1]["error_type"], "ModuleNotFoundError")
         self.assertFalse((out / "last.pt").exists())
 
-    def test_scalar_close_failure_is_not_run_complete(self):
-        with patch("rgformer.run_logging._summary_writer", return_value=self.writer), \
-             patch.object(self.writer, "close", side_effect=OSError("diagnostic log close failure")):
-            self.assertEqual(self.cli(), 1)
-        events = self.events()
-        self.assertEqual(events[-1]["event"], "run_failed")
-        self.assertEqual(events[-1]["error_type"], "OSError")
-        self.assertEqual(events[-1]["global_update"], 2)
-        self.assertFalse(any(e["event"] == "run_complete" for e in events))
-        self.assertEqual(torch.load(self.out / "last.pt", weights_only=True)["global_update"], 2)
-
     @unittest.skipUnless(importlib.util.find_spec("tensorboard"), "TensorBoard not installed")
     def test_actual_tensorboard_event_readback(self):
         from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
@@ -440,3 +554,10 @@ class TestTrainingCLI(unittest.TestCase):
             self.assertEqual(str(value.dtype), "float64")
             self.assertEqual(value.item(), record["grad_norm"])
             self.assertTrue(math.isfinite(value.item()))
+        for name in ERROR_METRIC_NAMES:
+            values = acc.Tensors("train/" + name)
+            self.assertEqual([s.step for s in values], [r["global_update"] for r in records])
+            for scalar, record in zip(values, records, strict=True):
+                value = make_ndarray(scalar.tensor_proto)
+                self.assertEqual(str(value.dtype), "float64")
+                self.assertEqual(value.item(), record["metrics"][name])

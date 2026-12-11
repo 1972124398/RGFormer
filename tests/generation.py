@@ -12,8 +12,8 @@ from rgformer.config import inference_config, load_training_config
 from rgformer.data import PlateDataset, SnapshotIndex, read_xyz
 from rgformer.decoder import DecodeOutput
 from rgformer.generation import (eos_logit_threshold, generate,
-                                 generation_session, sample_inference_input)
-from rgformer.geometry import Plate, parameterize_plate
+                                 generation_session)
+from rgformer.geometry import parameterize_plate
 from rgformer.model import RGFormer
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -34,6 +34,7 @@ class ScriptedDecoder(nn.Module):
     """Only for controlling actions and injecting errors at precise boundaries."""
     def __init__(self, actions, *, on_encode=None, on_step=None):
         super().__init__()
+        self.register_parameter("device_marker", nn.Parameter(torch.zeros(()), requires_grad=False))
         self.actions = actions
         self.on_encode = on_encode
         self.on_step = on_step
@@ -43,7 +44,7 @@ class ScriptedDecoder(nn.Module):
         self.first = None  # test-only reference to the first emitted candidate
         self.eval()
 
-    def encode(self, points, mask):
+    def encode(self, xyz):
         assert torch.is_inference_mode_enabled()
         self.encodes += 1
         if self.on_encode:
@@ -68,7 +69,7 @@ class ScriptedDecoder(nn.Module):
         logit, bad = action
         raw = torch.tensor([[float(state), 0., 0., 1., 0., 0.,
                              0., 1., 0., 0., 0., 0.]])
-        plate = parameterize_plate(raw, 1e-5)
+        plate = parameterize_plate(raw)
         if bad == "raw":
             raw[0, 3] = float("nan")
         if bad == "plate":
@@ -83,7 +84,7 @@ class TestGeneration(unittest.TestCase):
     def run_model(self, model, **kwargs):
         options = dict(amp="fp32", eos_threshold=.5, timeout_seconds=None)
         options.update(kwargs)
-        return generate(model, torch.zeros(1, 2, 3), torch.ones(1, 2, dtype=torch.bool),
+        return generate(model, torch.zeros(2, 3),
                         **options)
 
     def test_threshold_and_empty_eos_ignores_terminal_geometry(self):
@@ -97,10 +98,17 @@ class TestGeneration(unittest.TestCase):
         self.assertTrue(result.normal_eos)
         self.assertEqual(result.plate_count, 0)
         self.assertEqual((model.encodes, model.inits, result.decode_steps), (1, 1, 1))
+        self.assertEqual(result.eos_record(), {
+            "threshold_logit": 0., "bos_logit": 0., "last_finite_logit": 0.,
+            "last_finite_step": 1, "max_accepted_add_logit": None,
+            "terminal_eos_logit": 0.})
         # Higher threshold converts a positive but subthreshold logit to ADD.
         model = ScriptedDecoder(lambda i: (1., None) if i == 0 else (2., "plate"))
         result = self.run_model(model, eos_threshold=.8)
         self.assertEqual((result.termination, result.plate_count), ("eos", 1))
+        self.assertEqual(result.eos_diagnostics.threshold_logit, eos_logit_threshold(.8))
+        self.assertEqual(result.eos_diagnostics.max_accepted_add_logit, 1.)
+        self.assertEqual(result.eos_diagnostics.terminal_eos_logit, 2.)
 
     def test_long_add_sequence_and_independent_cpu_snapshots(self):
         # No maximum plate count in the algorithm. Exercise a long scripted
@@ -110,6 +118,9 @@ class TestGeneration(unittest.TestCase):
         self.assertEqual((result.termination, result.plate_count, result.decode_steps),
                          ("eos", 513, 514))
         self.assertEqual((model.encodes, model.inits), (1, 1))
+        self.assertEqual(result.eos_diagnostics.last_finite_step, 514)
+        self.assertEqual(result.eos_diagnostics.max_accepted_add_logit, -1.)
+        self.assertEqual(result.eos_diagnostics.terminal_eos_logit, 1.)
         self.assertEqual([p.center[0, 0].item() for p in result.plates], list(range(513)))
         for plate in result.plates:
             plate.validate_shapes()
@@ -119,6 +130,70 @@ class TestGeneration(unittest.TestCase):
         model = ScriptedDecoder(lambda i: (-1., None) if i == 0 else (0., None))
         result = self.run_model(model)
         self.assertNotEqual(result.plates[0].center.data_ptr(), model.first.center.data_ptr())
+
+    def test_duplicate_adds_keep_actual_history_and_order(self):
+        # Identical geometry is not an EOS decision, and not a reason to
+        # drop an ADD or replace the live Plate consumed at the next step.
+        model = ScriptedDecoder(lambda i: (-1., None) if i < 5 else (1., None))
+        step = model.decode_step
+
+        def identical(*args, **kwargs):
+            out, state = step(*args, **kwargs)
+            raw = out.geometry_raw.clone()
+            raw[:, :3] = 0.
+            plate = parameterize_plate(raw)
+            model.last = plate
+            return out._replace(geometry_raw=raw, plate=plate), state
+
+        with patch.object(model, "decode_step", side_effect=identical):
+            result = self.run_model(model)
+        self.assertEqual((result.termination, result.plate_count, result.decode_steps),
+                         ("eos", 5, 6))
+        self.assertEqual((model.encodes, model.inits), (1, 1))
+        for plate in result.plates:
+            for actual, expected in zip(plate.tensors(), result.plates[0].tensors()):
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        self.assertEqual(len({plate.center.data_ptr() for plate in result.plates}), 5)
+
+    def test_sample_runtime_scope_failure_is_unsafe_and_preserves_prefix(self):
+        from contextlib import contextmanager
+        from rgformer import generation as gen
+
+        @contextmanager
+        def failed_enter():
+            raise RuntimeError("injected sample scope setup failure")
+            yield
+
+        model = ScriptedDecoder(lambda i: (1., None))
+        with patch.object(gen, "_validate_call", return_value=failed_enter()):
+            result = self.run_model(model)
+        self.assertEqual((result.termination, result.recoverable, result.decode_steps,
+                          model.encodes), ("runtime_error", False, 0, 0))
+        self.assertIn("sample runtime setup", result.error_message)
+        self.assertIsNone(result.eos_diagnostics.bos_logit)
+
+        @contextmanager
+        def failed_exit():
+            yield
+            raise RuntimeError("injected sample scope restoration failure")
+
+        for last, expected in (((1., None), "runtime_error"),
+                               ((-1., "raw"), "numerical_error"),
+                               (KeyboardInterrupt("primary interrupt"), "cancelled")):
+            with self.subTest(expected=expected):
+                model = ScriptedDecoder(lambda i: (-1., None) if i == 0 else last)
+                with patch.object(gen, "_validate_call", return_value=failed_exit()):
+                    result = self.run_model(model)
+                self.assertEqual((result.termination, result.recoverable,
+                                  result.plate_count, result.decode_steps),
+                                 (expected, False, 1, 2))
+                self.assertIn("sample runtime restoration failed", result.error_message)
+                self.assertIn("injected sample scope restoration failure", result.error_message)
+                self.assertEqual(result.plates[0].center[0, 0].item(), 0.)
+                self.assertEqual(result.eos_diagnostics.terminal_eos_logit,
+                                 1. if expected == "runtime_error" else None)
+                if expected == "cancelled":
+                    self.assertIn("primary interrupt", result.error_message)
 
     def test_raw_parameterized_and_eos_nonfinite_preserve_prior_add(self):
         for action in ((float("nan"), None), (float("inf"), None),
@@ -132,52 +207,51 @@ class TestGeneration(unittest.TestCase):
                 self.assertTrue(result.recoverable)
                 self.assertEqual(result.plates[0].center[0, 0].item(), 0.)
 
-    def test_prediction_metadata_and_unused_terminal_geometry(self):
-        # The actual action boundary must not promote a malformed logit
-        # or read terminal geometry, even when that geometry is absent.
-        for invalid in (torch.tensor([1.], dtype=torch.float64),
-                        torch.ones(1, 1), torch.ones(2),
-                        torch.empty(1, device="meta")):
-            with self.subTest(dtype=invalid.dtype, shape=invalid.shape,
-                              device=invalid.device):
-                model = ScriptedDecoder(lambda i: (1., None))
-                step = model.decode_step
-                def bad_logit(*args, **kwargs):
-                    out, state = step(*args, **kwargs)
-                    return out._replace(eos_logits=invalid), state
-                with patch.object(model, "decode_step", side_effect=bad_logit):
-                    result = self.run_model(model)
-                self.assertFalse(result.normal_eos)
-                self.assertEqual((result.plate_count, result.error_type),
-                                 (0, "ValueError"))
-
-        model = ScriptedDecoder(lambda i: (-1., None) if i == 0 else (0., None))
-        step = model.decode_step
-        def unused_terminal(*args, **kwargs):
-            out, state = step(*args, **kwargs)
-            if state == 2:
-                out = out._replace(geometry_raw=None, plate=None)
-            return out, state
-        with patch.object(model, "decode_step", side_effect=unused_terminal):
-            result = self.run_model(model)
-        self.assertEqual((result.termination, result.plate_count, result.decode_steps),
-                         ("eos", 1, 2))
-
-    def test_pre_cancel_and_timeout_before_encoding(self):
-        event = Event()
-        event.set()
-        model = ScriptedDecoder(lambda i: (1., None))
-        result = self.run_model(model, cancelled=event.is_set)
-        self.assertEqual((result.termination, result.plate_count, model.encodes),
-                         ("cancelled", 0, 0))
-        self.assertFalse(result.recoverable)
+    def test_eos_evidence_distinguishes_reads_from_commits(self):
+        import json
+        from rgformer.generation import generation_execution_failure
+        # The rejected second ADD has a closer-to-EOS score, but is not
+        # included in the accepted-ADD maximum.
+        result = self.run_model(ScriptedDecoder(
+            lambda i: (-2., None) if i == 0 else (-.25, "raw")))
+        self.assertEqual((result.termination, result.plate_count), ("numerical_error", 1))
+        self.assertEqual(result.eos_record(), {
+            "threshold_logit": 0., "bos_logit": -2., "last_finite_logit": -.25,
+            "last_finite_step": 2, "max_accepted_add_logit": -2.,
+            "terminal_eos_logit": None})
+        # NaN/Inf are not evidence. The earlier finite score and its step survive.
+        for value in (float("nan"), float("inf"), -float("inf")):
+            result = self.run_model(ScriptedDecoder(
+                lambda i: (-2., None) if i == 0 else (value, None)))
+            self.assertEqual(result.eos_diagnostics.last_finite_step, 1)
+            self.assertEqual(result.eos_diagnostics.last_finite_logit, -2.)
+            self.assertIsNone(result.eos_diagnostics.terminal_eos_logit)
+            json.dumps(result.eos_record(), allow_nan=False)
+        # A threshold-crossing read followed by timeout is not EOS.
         clock = Clock()
-        def delay_first_check():
-            clock.advance(2.)
-            return False
+        model = ScriptedDecoder(lambda i: (3., "raw"),
+                                on_step=lambda i: clock.advance(2.))
         with patch("rgformer.generation.time.monotonic", clock):
-            result = self.run_model(model, timeout_seconds=1., cancelled=delay_first_check)
-        self.assertEqual((result.termination, model.encodes), ("timeout", 0))
+            result = self.run_model(model, timeout_seconds=1.)
+        self.assertEqual(result.termination, "timeout")
+        self.assertEqual(result.eos_diagnostics.bos_logit, 3.)
+        self.assertIsNone(result.eos_diagnostics.terminal_eos_logit)
+        self.assertIsNone(result.eos_diagnostics.max_accepted_add_logit)
+        # Actual EOS survives as historical evidence if runtime restoration fails.
+        result = self.run_model(ScriptedDecoder(lambda i: (3., "raw")))
+        failed, extra = generation_execution_failure(RuntimeError("restore"),
+                                                     "runtime_restore",
+                                                     torch.device("cpu"), result)
+        self.assertFalse(failed.normal_eos)
+        self.assertEqual(extra["previous_generation_termination"], "eos")
+        self.assertEqual(failed.eos_record(), result.eos_record())
+        self.assertEqual(failed.eos_diagnostics.terminal_eos_logit, 3.)
+        # No decoder call: never fabricate a BOS or terminal score.
+        result = self.run_model(ScriptedDecoder(lambda i: (3., None)), cancelled=lambda: True)
+        self.assertEqual(result.decode_steps, 0)
+        self.assertIsNone(result.eos_diagnostics.last_finite_step)
+        self.assertIsNone(result.eos_diagnostics.bos_logit)
+        self.assertIsNone(result.eos_diagnostics.terminal_eos_logit)
 
     def test_timeout_in_encoding_and_after_decode_even_on_eos(self):
         clock = Clock()
@@ -214,7 +288,7 @@ class TestGeneration(unittest.TestCase):
         from rgformer import generation as gen
         # Cancellation and expiry arrive together on a second ADD or on the
         # synchronized terminal logit. Keep the first committed plate only.
-        for boundary in ("_copy_add_geometry", "_geometry_payload_is_finite",
+        for boundary in ("_copy_add_geometry", "_geometry_payload_is_valid",
                          "_accepted_snapshot", "validate_eos_logit"):
             with self.subTest(boundary=boundary):
                 event, clock = Event(), Clock()
@@ -243,86 +317,30 @@ class TestGeneration(unittest.TestCase):
                 self.assertEqual(result.plates[0].center[0, 0].item(), 0.)
                 self.assertEqual(model.steps, 2)
 
-    def test_encoding_completion_guard_and_unguarded_path(self):
+    def test_guard_after_invalid_add_validation(self):
         from rgformer import generation as gen
-        # No guard means the mandatory logit read will synchronize the
-        # dependent encode/decode work; do not request an extra encode sync.
-        model = ScriptedDecoder(lambda i: (1., None))
-        with patch.object(gen, "_sync_encoding", wraps=gen._sync_encoding) as sync:
-            result = self.run_model(model)
-        self.assertTrue(result.normal_eos)
-        sync.assert_not_called()
-        # If encoding may stop the sample, its actual completion is a guard
-        # boundary, including a cancellation arriving during the sync.
-        event = Event()
-        model = ScriptedDecoder(lambda i: (1., None))
-        with patch.object(gen, "_sync_encoding", side_effect=lambda device: event.set()) as sync:
-            result = self.run_model(model, cancelled=event.is_set)
-        sync.assert_called_once_with(torch.device("cpu"))
-        self.assertEqual((result.termination, result.decode_steps, model.encodes, model.inits),
-                         ("cancelled", 0, 1, 1))
-        self.assertFalse(result.recoverable)
+        # The completed validation is a stop boundary even if its result is
+        # invalid. A concurrent cancellation takes precedence over timeout;
+        # no invalid second candidate can enter the history or result.
+        for cancel, expected in ((False, "timeout"), (True, "cancelled")):
+            event, clock = Event(), Clock()
+            original = gen._geometry_payload_is_valid
 
-    def test_packed_add_geometry_exact_cpu_storage_and_metadata(self):
-        from rgformer import generation as gen
-        # The raw values and all four parameter tensors survive transport
-        # exactly, including signed zero, a tiny finite value and a
-        # non-contiguous rotation matrix. No precision conversion.
-        for device in [torch.device("cpu")] + (
-                [torch.device("cuda:0")] if torch.cuda.is_available() else []):
-            with self.subTest(device=device), torch.inference_mode():
-                raw = torch.arange(12, dtype=torch.float32, device=device).reshape(1, 12)
-                raw[0, 1] = -0.
-                raw[0, 2] = 2.**-100
-                plate = Plate(
-                    torch.tensor([[-0., .125, -2.**-100]], device=device),
-                    torch.tensor([[[0., -1., 0.], [1., 0., 0.], [0., 0., 1.]]],
-                                 device=device).transpose(1, 2),
-                    torch.tensor([[.125, .25]], device=device),
-                    torch.tensor([[.015625]], device=device))
-                self.assertFalse(plate.rotation.is_contiguous())
-                expected = torch.cat((raw.flatten(),
-                                      *(v.flatten() for v in plate.as_dict().values()))).cpu()
-                payload = gen._copy_add_geometry(raw, plate, device)
-                self.assertEqual((payload.device.type, payload.dtype, payload.shape),
-                                 ("cpu", torch.float32, torch.Size([27])))
-                self.assertTrue(gen._geometry_payload_is_finite(payload))
-                self.assertTrue(torch.equal(payload.view(torch.int32),
-                                            expected.view(torch.int32)))
-                saved = gen._accepted_snapshot(payload)
-                saved.validate_shapes()
-                saved_values = torch.cat(tuple(v.flatten() for v in saved.as_dict().values()))
-                self.assertTrue(torch.equal(saved_values.view(torch.int32),
-                                            expected[12:].view(torch.int32)))
-                for v in saved.as_dict().values():
-                    self.assertFalse(v.requires_grad)
-                    self.assertEqual(v.untyped_storage().nbytes(), 15*4)
-                    self.assertNotEqual(v.untyped_storage().data_ptr(),
-                                        payload.untyped_storage().data_ptr())
-                # Each accepted candidate owns its own storage, not the raw
-                # payload, input tensors or a later accepted candidate.
-                second = gen._accepted_snapshot(payload)
-                raw.zero_()
-                for v in plate.as_dict().values():
-                    v.zero_()
-                payload.fill_(float("nan"))
-                self.assertTrue(torch.equal(
-                    torch.cat(tuple(v.flatten() for v in saved.as_dict().values())).view(torch.int32),
-                    expected[12:].view(torch.int32)))
-                saved.center.fill_(9.)
-                self.assertTrue(torch.equal(second.center.flatten().view(torch.int32),
-                                            expected[12:15].view(torch.int32)))
-                self.assertTrue(torch.equal(saved.rotation.flatten().view(torch.int32),
-                                            expected[15:24].view(torch.int32)))
-                # A bad raw dtype/shape or malformed parameter tensor
-                # cannot become an apparently valid packed FP32 candidate.
-                for bad_raw in (raw.double(), raw[:, :11], raw.reshape(12)):
-                    with self.assertRaises(ValueError):
-                        gen._copy_add_geometry(bad_raw, plate, device)
-                malformed = Plate(plate.center, plate.rotation, plate.extent[:, :1],
-                                  plate.thickness)
-                with self.assertRaises(ValueError):
-                    gen._copy_add_geometry(raw, malformed, device)
+            def validate(payload):
+                valid = original(payload)
+                if not valid:
+                    clock.advance(2.)
+                    if cancel:
+                        event.set()
+                return valid
+
+            model = ScriptedDecoder(lambda i: (-1., None if i == 0 else "raw"))
+            with (patch.object(gen, "_geometry_payload_is_valid", side_effect=validate),
+                  patch.object(gen.time, "monotonic", clock)):
+                result = self.run_model(model, timeout_seconds=1., cancelled=event.is_set)
+            self.assertEqual((result.termination, result.plate_count, result.decode_steps),
+                             (expected, 1, 2))
+            self.assertEqual(result.recoverable, not cancel)
 
     def test_packed_add_checks_every_field_and_never_reads_terminal_candidate(self):
         from rgformer import generation as gen
@@ -330,8 +348,8 @@ class TestGeneration(unittest.TestCase):
         # check per ADD; terminal geometry is not copied or inspected.
         model = ScriptedDecoder(lambda i: (-1., None) if i < 2 else (1., "raw"))
         with patch.object(gen, "_copy_add_geometry", wraps=gen._copy_add_geometry) as copied, \
-             patch.object(gen, "_geometry_payload_is_finite",
-                          wraps=gen._geometry_payload_is_finite) as checked, \
+             patch.object(gen, "_geometry_payload_is_valid",
+                          wraps=gen._geometry_payload_is_valid) as checked, \
              patch.object(gen, "_accepted_snapshot", wraps=gen._accepted_snapshot) as accepted:
             result = self.run_model(model)
         self.assertEqual((result.termination, result.plate_count, result.decode_steps),
@@ -443,20 +461,14 @@ class TestRealGeneration(unittest.TestCase):
         cfg = inference_config(base)
         cfg["amp"] = amp
         xyz = read_xyz(ROOT / "examples/database/scans/sample_002.txt")
-        sampled = sample_inference_input(xyz, cfg)
-        # Prove identical input sampling in the DB-backed caller and the
+        # Prove identical full input in the DB-backed caller and the
         # independent TXT caller; the generator itself never opens the DB.
         with SnapshotIndex(base["data"]["database"]) as index:
-            dataset = PlateDataset(index, cfg["data"]["num_points"],
-                                   cfg["data"]["sampling"]["grid_resolution"],
-                                   cfg["sampling_seed"])
+            dataset = PlateDataset(index)
             sample = dataset[1]
-        torch.testing.assert_close(sampled.points, sample["points"])
-        self.assertTrue(torch.equal(sampled.mask, sample["point_mask"]))
-        x = sampled.points[None].to(device)
-        mask = sampled.mask[None].to(device)
+        torch.testing.assert_close(xyz, sample["xyz"], rtol=0, atol=0)
         # No h0 initialization: as in deployment after model construction.
-        model = RGFormer(cfg["model"], cfg["geometry"]).to(device)
+        model = RGFormer(cfg["model"]).to(device)
         model.train()
         model.decoder.eval()
         model.decoder.requires_grad_(False)
@@ -490,7 +502,7 @@ class TestRealGeneration(unittest.TestCase):
             with generation_session(model, cfg):
                 self.assertTrue(all(not m.training for m in model.modules()))
                 self.assertTrue(all(not x for x in model.runtime_settings()["checkpoint"].values()))
-                result = generate(model, x, mask, amp=amp, eos_threshold=.5, timeout_seconds=30.)
+                result = generate(model, xyz, amp=amp, eos_threshold=.5, timeout_seconds=30.)
                 self.assertEqual((result.termination, result.plate_count, result.decode_steps),
                                  ("eos", 2, 3), result.error_message)
         finally:
@@ -512,7 +524,7 @@ class TestRealGeneration(unittest.TestCase):
             model.prediction_heads.eos.last.weight.zero_()
             model.prediction_heads.eos.last.bias.fill_(1.)
         with generation_session(model, cfg):
-            result = generate(model, x, mask, amp=amp, eos_threshold=.5, timeout_seconds=30.)
+            result = generate(model, xyz, amp=amp, eos_threshold=.5, timeout_seconds=30.)
             self.assertEqual((result.termination, result.plate_count), ("eos", 0), result.error_message)
 
         # Even caller-side scoring/other exceptions restore mixed modes

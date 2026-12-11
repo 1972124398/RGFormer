@@ -3,11 +3,11 @@ from __future__ import annotations
 
 import argparse
 import math
-import re
 import sys
 from pathlib import Path
 
 from . import __version__
+from .device import normalize_device_name
 
 
 def add_version(parser: argparse.ArgumentParser) -> None:
@@ -72,23 +72,20 @@ def _integer(text: str, minimum: int) -> int:
     return value
 
 
-def deployment_device(text: str) -> str:
-    """Parse deployment device syntax without importing Torch.
+def device_argument(text: str) -> str:
+    """Parse explicit CPU/CUDA syntax without importing Torch.
 
-    Hardware availability, device count and saved AMP compatibility are
-    checked by the shared checkpoint loader, not by the CLI.
+    Hardware availability, device index and AMP compatibility are checked
+    by the actual execution backend, not the CLI.
     """
-    if text == "cpu":
-        return text
-    if text == "cuda":
-        return "cuda:0"
-    if re.fullmatch(r"cuda:(?:0|[1-9][0-9]*)", text):
-        return text
-    raise argparse.ArgumentTypeError("expected cpu, cuda, or cuda:N (N >= 0)")
+    try:
+        return normalize_device_name(text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
 
 
 def add_deployment_device(parser, *, default=None):
-    parser.add_argument("--device", type=deployment_device, default=default,
+    parser.add_argument("--device", type=device_argument, default=default,
                         metavar="DEVICE", help=DEVICE_HELP + " Defaults to cuda:0.")
 
 
@@ -117,7 +114,14 @@ def _failure_hint(exc: BaseException) -> str | None:
                         "python -m pip install -r requirements.txt (from the RGFormer directory).")
         if isinstance(exc, FileNotFoundError):
             return ("Check the named path. CLI paths use the working directory; "
-                    "data.database and train.output in YAML use the YAML directory.")
+                    "data.database, data.validation_database and train.output in YAML "
+                    "use the YAML directory.")
+        if (getattr(exc, "winerror", None) == 1455
+                or (isinstance(exc, RuntimeError) and "[winerror 1455]" in str(exc).lower())):
+            return ("Windows system commit memory is insufficient (WinError 1455). "
+                    "This is not a CUDA VRAM diagnosis. Check system commit and actual "
+                    "worker/prefetch resources; explicitly adjust the local YAML if needed. "
+                    "RGFormer does not change system settings or discard input points.")
         if isinstance(exc, OSError) and getattr(exc, "winerror", None) in (126, 127, 193, 1114):
             return ("A Windows native library failed to load. Check the installed wheel, "
                     "Python architecture and runtime/driver requirements in README.md.")
@@ -125,13 +129,33 @@ def _failure_hint(exc: BaseException) -> str | None:
     return None
 
 
+def _write_console(message: str, stream, *, flush: bool = False) -> bool:
+    """Write a diagnostic without changing the process's stream encoding.
+
+    A legacy Windows redirect/code page may not encode a Unicode pathname.
+    Retry only an encoding failure with backslash-escaped unavailable
+    characters; durable UTF-8 reports always retain the original text.
+    """
+    if stream is None:
+        return False
+    try:
+        print(message, file=stream, flush=flush)
+        return True
+    except UnicodeEncodeError as exc:
+        try:
+            encoding = getattr(stream, "encoding", None) or exc.encoding or "ascii"
+            escaped = message.encode(encoding, errors="backslashreplace").decode(encoding)
+            print(escaped, file=stream, flush=flush)
+            return True
+        except (OSError, ValueError, LookupError):
+            return False
+    except (OSError, ValueError):
+        return False
+
+
 def print_result(message: str, *, error: bool = False, flush: bool = False) -> None:
     """A convenience terminal message, not a publication or a success boundary."""
-    try:
-        print(message, file=sys.stderr if error else sys.stdout, flush=flush)
-    except (OSError, UnicodeError):
-        # A closed pipe or legacy console encoding cannot undo a completed run.
-        pass
+    _write_console(message, sys.stderr if error else sys.stdout, flush=flush)
 
 
 def report_failure(operation: str, exc: BaseException) -> int:
@@ -149,3 +173,24 @@ def report_failure(operation: str, exc: BaseException) -> int:
     for note in getattr(exc, "__notes__", ()):
         print_result(note, error=True)
     return code
+
+
+def run_with_console_cancellation(main, operation: str) -> int:
+    """Script-only signal policy; embedded main() callers supply their own callback."""
+    import signal
+
+    requested = False
+
+    def on_interrupt(signum, frame):
+        nonlocal requested
+        if requested:
+            raise KeyboardInterrupt
+        requested = True
+
+    previous = signal.signal(signal.SIGINT, on_interrupt)
+    try:
+        return main(cancelled=lambda: requested)
+    except KeyboardInterrupt as exc:
+        return report_failure(operation, exc)
+    finally:
+        signal.signal(signal.SIGINT, previous)

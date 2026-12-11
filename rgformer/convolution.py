@@ -20,7 +20,7 @@ from ._activation_checkpoint import checkpoint_allowed
 from ._precision import fp32
 from .components import (MLP, fp32_geometry_tanh, gather_tokens,
                          fp32_softmax, masked_softmax, zero_invalid,
-                         zero_masked_mean, fp32_weighted_sum as _weighted_message_sum)
+                         fp32_weighted_sum as _weighted_message_sum)
 from .geometry import EPS
 from .numeric_contract import require_fp32_scalar
 from .neighborhood import (Neighborhood, PreparedNeighborhood, ContinuousGeometry)
@@ -35,22 +35,25 @@ class DynamicEdgeMLP(nn.Module):
     """Original affine parameters for [v_i, v_j-v_i, eta].
 
     Split only the first Linear into three terms; no independently learned
-    substitute projections. Both projected point banks are computed once
-    per scale per layer, before gathering edges. Weight subtraction and the
-    affine sum are FP32, even inside BF16 autocast.
+    substitute projections. Project the actual center and source banks
+    once per scale per layer, before gathering edges. Weight subtraction
+    and the affine sum are FP32, even inside BF16 autocast.
     """
     def __init__(self, dim: int, hidden_dims: Sequence[int], *, act, dropout):
         super().__init__()
         self.dim = dim
         self.mlp = MLP(2 * dim + 5, hidden_dims, 1, act=act, dropout=dropout)
 
-    def project_points(self, v: torch.Tensor):
+    def project_points(self, v: torch.Tensor, *, centers: torch.Tensor | None = None):
         first = self.mlp.first
         with fp32(v):
             w1, w2, _ = first.weight.float().split((self.dim, self.dim, 5), dim=1)
             wdiff = w1 - w2
-        # Return point projections in the current feature autocast dtype.
-        return F.linear(v, wdiff), F.linear(v, w2)
+        # The two banks can have different token capacities. GC supplies
+        # its already masked, explicitly mapped anchor bank; CGC and
+        # same-set GC use v for both. Project each bank once, in the
+        # current feature autocast dtype, outside query-chunk replay.
+        return F.linear(v if centers is None else centers, wdiff), F.linear(v, w2)
 
     def from_projections(self, left, right, eta, *, valid=None):
         """left [B,G,Q,1,H], right [B,G,Q or 1,K,H], eta [B,Q,K,5].
@@ -139,6 +142,45 @@ def _normalize_gc_weights(weights: torch.Tensor, valid: torch.Tensor) -> torch.T
         return (safe / denominator).masked_fill(~valid, 0.)
 
 
+class _GCUnweightedMean(torch.autograd.Function):
+    """FP32 valid-edge mean without overflow from an unnormalized sum.
+
+    Rejected messages must already be zero. Only potentially overflowing
+    channels are scaled by a power of two before accumulation. Ordinary
+    channels keep the original FP32 summation and tiny values. The exact
+    linear VJP divides the upstream by the real count directly, avoiding
+    a transient overflow in the reverse of the rescaling operations.
+    Count and the numerical scale are not learned; no message tensor or
+    extra edge graph is saved by this reduction.
+    """
+    @staticmethod
+    def forward(ctx, messages, count):
+        with fp32(messages):
+            values = messages.float()
+            n = count.to(dtype=torch.float32).clamp_min(1.)
+            low, high = torch.aminmax(values, dim=-2, keepdim=True)
+            magnitude = torch.maximum(-low, high)
+            # Leave a factor of two of headroom for finite accumulation.
+            risk = magnitude >= (torch.finfo(torch.float32).max * 0.5 / n).unsqueeze(-2)
+            divisor = torch.where(risk, torch.exp2(n.log2().ceil()).unsqueeze(-2),
+                                  1.)
+            result = (values / divisor).sum(dim=-2) / (n / divisor.squeeze(-2))
+        ctx.save_for_backward(n)
+        ctx.message_shape = messages.shape
+        return result
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        (n,) = ctx.saved_tensors
+        with fp32(grad_output):
+            grad = (grad_output.float() / n).unsqueeze(-2)
+        return grad.expand(ctx.message_shape), None
+
+
+def _gc_unweighted_mean(messages: torch.Tensor, count: torch.Tensor) -> torch.Tensor:
+    return _GCUnweightedMean.apply(messages, count)
+
+
 class GeometryConvolution(nn.Module):
     """True spatial multiscale GC. No residual/normalization inside GC.
 
@@ -174,9 +216,11 @@ class GeometryConvolution(nn.Module):
                          start, end, max_k):
         """All scales, full neighbor prefixes and output for one anchor block."""
         indices = geometry.indices[:, start:end, :max_k]
-        center = center_v[:, :, start:end]
-        neighbor = gather_tokens(v, indices)
-        center_idx = geometry.center_indices[:, start:end]
+        # Convert the maximum-K feature prefix once. All scales share
+        # these FP32 operands; only the scale-specific difference and
+        # learned kernel/position/weight are constructed per scale.
+        center = center_v[:, :, start:end].float()
+        neighbor = gather_tokens(v, indices).float()
         messages, validity, stats = [], [], []
         means = [] if self.include_unweighted_mean else None
         scale_geometry = geometry.iter_message_geometry(prepared, start, end, max_k)
@@ -186,7 +230,7 @@ class GeometryConvolution(nn.Module):
             mask = static.mask[:, start:end]
             m = scale.message(center, neighbor[..., :length, :], eta,
                               valid=mask, _eta_masked=True)
-            left = gather_tokens(left_bank, center_idx)[..., None, :]
+            left = left_bank[:, :, start:end, None, :]
             right = gather_tokens(right_bank, indices[..., :length])
             logits = scale.weight.from_projections(left, right, eta, valid=mask[:, None])
             with fp32(eta):
@@ -205,7 +249,7 @@ class GeometryConvolution(nn.Module):
                 messages.append(_weighted_message_sum(normalized, m))
                 count = static.count[:, start:end]
                 if means is not None:
-                    means.append(zero_masked_mean(m, count[:, None]))
+                    means.append(_gc_unweighted_mean(m, count[:, None]))
             # The exact static count also determines scale validity. Do not
             # reduce the neighbor mask again for every GC layer/group.
             validity.append(count.squeeze(-1) > 0)
@@ -215,7 +259,6 @@ class GeometryConvolution(nn.Module):
         has_scale = valid_scale.any(dim=-1)          # [B,Q]
         # One concatenation supplies the gate and a read-only view of its
         # scale messages, in original configured order (including repeats).
-        center = center.float()
         gate_input = torch.cat((center, *messages), dim=-1)
         scale_values = gate_input[..., self.bottleneck_dim:].unflatten(
             -1, (len(self.scales), self.bottleneck_dim))
@@ -240,17 +283,23 @@ class GeometryConvolution(nn.Module):
         if message_chunk < 1:
             raise ValueError("message_chunk must be positive")
         x, ungrouped = _as_grouped(features, self.in_dim)
-        if x.shape[0] != geometry.source_mask.shape[0] or x.shape[-2] != geometry.source_mask.shape[1]:
-            raise ValueError("GC features do not match source geometry")
+        if (x.shape[0] != geometry.source_mask.shape[0]
+                or x.shape[-2] != geometry.source_mask.shape[1]
+                or x.device != geometry.source_mask.device):
+            raise ValueError("GC features do not match source geometry or device")
         prepared = self.prepare(geometry, message_chunk)
         v = zero_invalid(self.source(zero_invalid(x, geometry.source_mask)), geometry.source_mask)
         # A padding anchor's safe index zero may be a real source token.
         # It must not enter the scale gate or the final output projection.
-        center_v = zero_invalid(gather_tokens(v, geometry.center_indices), geometry.anchor_mask)
-        # One point-projection pair per scale, shared over anchor chunks.
-        # These live point banks are inputs to each chunk's checkpoint;
-        # do not recompute the banks separately for each anchor block.
-        projected = tuple(scale.weight.project_points(v) for scale in self.scales)
+        center_v = (v if geometry.identity_centers else
+                    zero_invalid(gather_tokens(v, geometry.center_indices), geometry.anchor_mask))
+        # Each left bank is aligned to the target capacity, each right
+        # bank to the source capacity. The same-set path needs neither
+        # an identity gather nor a second masked feature bank. Keep the
+        # live projections outside anchor-chunk checkpoints.
+        projected = tuple(scale.weight.project_points(
+            v, centers=None if geometry.identity_centers else center_v)
+                          for scale in self.scales)
         outputs = []
         max_k = max(self.neighbors)
         replay_chunks = checkpoint_allowed(checkpoint_chunks)

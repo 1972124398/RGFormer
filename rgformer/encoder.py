@@ -3,7 +3,7 @@
 Stem and Encoder are separate parameter groups. All layers on one ordered
 point set share a single maximum-K Neighborhood, even across equal-capacity
 stages. A cross-set transition has its own query. Geometry is per encoding,
-never persistent module state. Runtime chunks/seed/checkpoint are call
+never persistent module state. Runtime chunks/checkpoint are call
 arguments, not fixed network parameters.
 """
 from __future__ import annotations
@@ -16,23 +16,36 @@ from torch.utils.checkpoint import checkpoint
 
 from ._activation_checkpoint import checkpoint_allowed
 from .attention import (AttentionKeyLayout, SpatialAttention, prepare_attention_keys,
-                        _prepare_static_attention_pairs)
+                        _prepare_encoder_attention_pairs)
 from ._precision import fp32
 from .components import (ChannelAttention, DropPath, GroupResidualGate,
                          LayerScale, MLP, SwiGLU, gather_tokens,
                          zero_invalid)
+from .compression import (AggregatedMembers, LocalTokenAggregation,
+                          prepare_token_compression, select_token_centers)
 from .config import effective_encoder_stage, effective_module_gc
 from .convolution import GeometryConvolution
-from .data import derive_seed, sample_batched
 from .geometry_ema import GeometryEMA
 from .neighborhood import Neighborhood
+from .stem_geometry import SpatialObservation
+from .stem_features import LocalPointAggregation
+from .measurement import current_encoding, geometry_encoding, phase
 
 
 class TokenSet(NamedTuple):
-    """Allocated tokens; indices are safe zero placeholders for padding.
+    """Aligned compressed token bank, with a leading object dimension.
 
-    source_indices refer to the immediately preceding stage/input bank.
-    input_indices retain the original sampled-input identity across levels.
+    features [B,T,C], xyz [B,T,3] (FP32), mask [B,T] (bool), and both
+    index banks [B,T] (int64) refer to the same ordered token slots.
+    Mask, not a coordinate/feature value or an index of zero, determines
+    validity. Produced padding is zero in all other fields.
+
+    source_indices refer to the immediately preceding token bank (identity
+    at Stem). input_indices retain the actual original anchor row in the
+    same object across levels for geometry diagnostics. Neither index
+    selects features or denotes all leaf members;
+    after compression, xyz is a learned member centroid, not necessarily
+    the coordinate at either recorded identity.
     """
     features: torch.Tensor
     xyz: torch.Tensor
@@ -57,15 +70,16 @@ def _query_kwargs(compute):
 def _same_geometry(tokens, max_k, compute):
     if max_k == 0:
         return None
-    with torch.no_grad():
-        return Neighborhood.same_set(tokens.xyz, tokens.mask, max_neighbors=max_k,
-                                     cache_static_messages=True, **_query_kwargs(compute))
+    # KNN selection itself is static; its selected edge geometry must
+    # retain the coordinate adjoint after a learned position update.
+    return Neighborhood.same_set(tokens.xyz, tokens.mask, max_neighbors=max_k,
+                                 cache_static_messages=True, **_query_kwargs(compute))
 
 
-def _cross_geometry(xyz, mask, sample, max_k, compute):
-    with torch.no_grad():
-        return Neighborhood(xyz, mask, sample.points, sample.mask, sample.indices,
-                            max_neighbors=max_k, **_query_kwargs(compute))
+def _cross_geometry(xyz, mask, members, max_k, compute):
+    layout = members.layout
+    return Neighborhood(xyz, mask, members.xyz, layout.mask, layout.center_indices,
+                        max_neighbors=max_k, **_query_kwargs(compute))
 
 
 def _identity_indices(mask):
@@ -87,34 +101,46 @@ def _stack(layers, x, geometry, message_chunk, *, checkpoint_chunks=False):
 
 
 class GCResidual(nn.Module):
-    """Stem/Transition GC residual; center identity is explicit, not nearest."""
+    """Same-set GC or cross-set GC with a complete member feature skip."""
     def __init__(self, in_dim, out_dim, neighbors, gc, scale, *, cross_set=False):
         super().__init__()
         self.norm = nn.LayerNorm(in_dim)
         self.gc = GeometryConvolution(in_dim, out_dim, neighbors, gc)
-        # The first cross-set residual uses a learned skip projection, even
-        # when the widths happen to match. Same-set residuals are identity.
+        # A reducing transition first pools all members with learned
+        # weights. Its GC reads local edges about the resulting position
+        # and the real selected center's feature identity.
+        self.aggregation = LocalTokenAggregation(in_dim, gc) if cross_set else None
         self.skip = nn.Linear(in_dim, out_dim) if cross_set else nn.Identity()
         self.cross_set = cross_set
         self.scale = LayerScale(out_dim, scale)
 
-    def _residual(self, x, geometry, message_chunk, checkpoint_chunks):
+    def _residual(self, x, geometry, message_chunk, checkpoint_chunks, members):
         x = zero_invalid(x, geometry.source_mask)
-        # A padding anchor can gather a real source at safe index zero.
-        # Remove that placeholder before the learned skip projection.
-        center = (zero_invalid(gather_tokens(x, geometry.center_indices), geometry.anchor_mask)
-                  if self.cross_set else x)
-        y = self.skip(center) + self.scale(self.gc(
+        skip_input = members if self.cross_set else x
+        y = self.skip(skip_input) + self.scale(self.gc(
             self.norm(x), geometry, message_chunk=message_chunk,
             checkpoint_chunks=checkpoint_chunks))
         return zero_invalid(y, geometry.anchor_mask)
 
-    def forward(self, x, geometry, message_chunk, *, use_checkpoint=False):
+    def forward(self, x, geometry, message_chunk, *,
+                members: AggregatedMembers | None = None, use_checkpoint=False):
+        # The member aggregation and discrete geometry construction are
+        # outside GC replay; their outputs carry live feature/position
+        # adjoints into this residual.
+        if self.cross_set != (members is not None):
+            raise ValueError("cross-set GC requires its learned member aggregation")
+        pooled = None
+        if members is not None:
+            layout = members.layout
+            if (layout.source_mask is not geometry.source_mask
+                    or layout.mask is not geometry.anchor_mask
+                    or not torch.equal(members.xyz, geometry.anchor_xyz)
+                    or not torch.equal(layout.center_indices, geometry.center_indices)):
+                raise ValueError("aggregation and GC must share target positions and identities")
+            pooled = members.features
         replay = checkpoint_allowed(use_checkpoint)
-        # Static multi-chunk GC keeps its live point projections outside
-        # replay; a single chunk or live coordinates use residual replay.
         split = replay and _checkpoint_static_chunks(geometry, message_chunk)
-        return _run(self._residual, x, geometry, message_chunk, split,
+        return _run(self._residual, x, geometry, message_chunk, split, pooled,
                     enabled=replay and not split)
 
 
@@ -123,9 +149,10 @@ class _SharedEncoderAttention:
 
     This holder is orchestration-only: checkpoint frames receive the layout,
     never the mutable holder. Feature tensors, K/V and learned pairwise bias
-    are not cached. Only budget-eligible static distance blocks can
-    accompany the layout. Different resampled sets get different holders,
-    and equal-capacity stages share only the same coordinate/mask objects.
+    are not cached. Budget-eligible directed descriptors (including live
+    geometry) or static distance blocks can accompany the layout. Different
+    compressed sets get different holders; equal-capacity stages share the
+    same coordinate/mask objects and their native geometry graph.
     """
 
     def __init__(self, spatial_users: int):
@@ -147,11 +174,11 @@ class _SharedEncoderAttention:
                               if self.spatial_users else self.layout)
         elif xyz is not self.xyz or mask is not self.mask:
             raise ValueError("encoder attention preparation belongs to a different anchor set")
-        # Build bounded distance blocks lazily at the first biased
-        # consumer, and only if another biased consumer will reuse them.
+        # Build bounded geometry lazily at the first biased consumer,
+        # outside its residual checkpoints, only for repeated biased reads.
         # A no-bias block must not retain these arrays in its checkpoint.
         if spatial_bias and self.spatial_users > 1 and not self._pairs_attempted:
-            pairs = _prepare_static_attention_pairs(
+            pairs = _prepare_encoder_attention_pairs(
                 self.layout, mask, query_chunk=query_chunk)
             if pairs is not None:
                 self.layout = self.layout._replace(same_set_pairs=pairs)
@@ -206,10 +233,12 @@ class GRCBlock(nn.Module):
         # Plan from the branches actually registered above. In particular,
         # a CA/EMA-only local branch can still require a KNN for its gate,
         # and independent EMA banks may use a different K from the main GC.
-        self._local_has_gc = self.local_active and (
-            bool(self.local_gc) or
-            (self.ema.enabled and any(len(bank) for bank in self.ema.geometry)))
-        self._global_has_gc = self.global_active and bool(self.pre_gc or self.post_gc)
+        self._local_gc_users = (
+            len(self.local_gc) + (sum(len(bank) for bank in self.ema.geometry)
+                                  if self.ema.enabled else 0)
+            if self.local_active else 0)
+        self._global_gc_users = (len(self.pre_gc) + len(self.post_gc)
+                                 if self.global_active else 0)
         self.same_max_k = max(
             (max(layer.neighbors) for layer in self.modules()
              if isinstance(layer, GeometryConvolution)), default=0)
@@ -226,6 +255,10 @@ class GRCBlock(nn.Module):
 
     def _local_residual(self, x, mask, geometry, message_chunk,
                         checkpoint_parts=False):
+        # For live coordinates, keep reused geometry inside this exact
+        # residual/replay invocation, never on the shared encoder bank.
+        if self._local_gc_users + int(self.local_gate is not None) > 1:
+            geometry = geometry.residual_view()
         normalized = zero_invalid(self.local_norm(x), mask)
         local = _stack(self.local_gc, normalized, geometry, message_chunk,
                        checkpoint_chunks=checkpoint_parts)
@@ -236,9 +269,9 @@ class GRCBlock(nn.Module):
             # Only the largest-K density and RMS enter the local gate.
             # Reuse that scale if a GC has prepared it; in a gate-only
             # branch do not construct the unused smaller-scale statistics.
-            stat = geometry.prepare((self._local_gate_k,), radius_factor=self.gc_radius_factor,
-                                    use_eigenvalues=self.gc_use_eigenvalues,
-                                    message_chunk=message_chunk).local_gate_features
+            stat = geometry.local_gate_features(
+                self._local_gate_k, radius_factor=self.gc_radius_factor,
+                use_eigenvalues=self.gc_use_eigenvalues, message_chunk=message_chunk)
             logits = self.local_gate(torch.cat((normalized, stat), dim=-1),
                                      valid=mask)
             with fp32(logits):
@@ -252,6 +285,8 @@ class GRCBlock(nn.Module):
 
     def _global_residual(self, x, xyz, mask, geometry, message_chunk, attention_chunk,
                          checkpoint_parts=False, attention_keys=None):
+        if self._global_gc_users > 1:
+            geometry = geometry.residual_view()
         normalized = zero_invalid(self.global_norm(x), mask)
         a = _stack(self.pre_gc, normalized, geometry, message_chunk,
                    checkpoint_chunks=checkpoint_parts)
@@ -285,11 +320,11 @@ class GRCBlock(nn.Module):
         split = use_checkpoint and _checkpoint_static_chunks(geometry, message_chunk)
         x = zero_invalid(x, mask)
         if self.local_active:
-            split_local = split and self._local_has_gc
+            split_local = split and bool(self._local_gc_users)
             x = _run(self._local_residual, x, mask, geometry, message_chunk,
                      split_local, enabled=use_checkpoint and not split_local)
         if self.global_active:
-            split_global = split and self._global_has_gc
+            split_global = split and bool(self._global_gc_users)
             x = _run(self._global_residual, x, xyz, mask, geometry,
                      message_chunk, attention_chunk, split_global, attention_keys,
                      enabled=use_checkpoint and not split_global)
@@ -297,37 +332,78 @@ class GRCBlock(nn.Module):
 
 
 class Stem(nn.Module):
+    """Learn from every raw record, then refine the compressed anchor bank."""
     def __init__(self, model_cfg):
         super().__init__()
         cfg = model_cfg["stem"]
         self.tokens = cfg["tokens"]
+        self.dim = cfg["dim"]
         self.neighbors = tuple(cfg["neighbors"])
-        self.input_projection = nn.Linear(3, cfg["input_projection_dim"])
+        self.aggregation = LocalPointAggregation(cfg["input_projection_dim"], self.dim)
         gc = effective_module_gc(model_cfg, "stem")
-        self.first = GCResidual(cfg["input_projection_dim"], cfg["dim"], self.neighbors,
-                                gc, cfg["layer_scale_init"], cross_set=True)
         self.rest = nn.ModuleList(GCResidual(cfg["dim"], cfg["dim"], self.neighbors,
                                              gc, cfg["layer_scale_init"])
                                   for _ in range(cfg["conv_layers"] - 1))
         self.same_max_k = max(self.neighbors) if len(self.rest) else 0
 
-    def forward(self, points, mask, *, sampling_seed, grid_resolution, compute,
-                downstream_max_k=0, use_checkpoint=False):
-        # Sampling indices/geometry are static input data; learned feature
-        # projections and every residual remain differentiable.
-        sample = sample_batched(points, mask, self.tokens, grid_resolution,
-                                derive_seed(sampling_seed, "stem"))
-        geometry = _cross_geometry(points, mask, sample, max(self.neighbors), compute)
-        # The first GCResidual masks projected padding before its norm
-        # and skip; only the raw input needs masking at this affine.
-        x = self.input_projection(zero_invalid(points.float(), mask))
-        chunk = compute["geometry_message_chunk"]
-        x = self.first(x, geometry, chunk, use_checkpoint=use_checkpoint)
-        tokens = TokenSet(x, sample.points, sample.mask, sample.indices, sample.indices)
+    def _pack_tokens(self, observation: SpatialObservation,
+                     features: torch.Tensor) -> TokenSet:
+        """Publish one aligned token per nonempty leaf, then pad capacity.
+
+        The aggregation row order is the bound partition's leaf order.
+        Use the very same observation (not another XYZ argument or a
+        second anchor selection) for the corresponding real positions
+        and original row indices. No raw points are padded or uploaded.
+        """
+        anchors = observation.partition.anchor_indices
+        j = anchors.numel()
+        if (not 1 <= j <= self.tokens
+                or features.shape != (j, self.dim)
+                or features.dtype != torch.float32):
+            raise RuntimeError("Stem aggregation must return one FP32 feature of configured width per leaf")
+
+        device = features.device
+        # Coordinates come from the actual CPU FP32 observation. They
+        # remain FP32 even inside BF16 autocast, independently of feature
+        # precision in later network layers. Gather only real anchors.
+        positions = observation.xyz.index_select(0, anchors).to(device=device)
+        input_indices = anchors.to(device=device, copy=True)
+        pad = self.tokens - j
+        if pad:
+            # Concatenation retains the live feature adjoint. No bias or
+            # point MLP is applied to fake members of empty leaves.
+            features = torch.cat((features, features.new_zeros(pad, self.dim)))
+            positions = torch.cat((positions, positions.new_zeros(pad, 3)))
+            input_indices = torch.cat((input_indices, input_indices.new_zeros(pad)))
+        mask = (torch.arange(self.tokens, device=device) < j).unsqueeze(0)
+        return TokenSet(features.unsqueeze(0), positions.unsqueeze(0), mask,
+                        _identity_indices(mask), input_indices.unsqueeze(0))
+
+    def forward(self, xyz, *, compute, downstream_max_k=0, use_checkpoint=False):
+        """Encode one complete CPU FP32 [N,3] object; N is not a capacity."""
+        point_chunk = compute["stem_point_chunk"]
+        with phase("stem.static_geometry", device_time=False):
+            observation = SpatialObservation(xyz, self.tokens, point_chunk=point_chunk)
+        observer = current_encoding()
+        if observer is not None:
+            observer.observe_stem_layout(observation)
+        # The reduction owns its bounded first-order replay. Do not wrap
+        # the raw-observation scan in an outer activation checkpoint.
+        with phase("stem.point_aggregation"):
+            features = self.aggregation(observation, point_chunk=point_chunk)
+        tokens = self._pack_tokens(observation, features)
+        # No full raw bank on the GPU. The reduction's saved tensors keep
+        # the static CPU layout alive only when its backward needs it.
+        del observation
         same = _same_geometry(tokens, max(self.same_max_k, downstream_max_k), compute)
+        x = tokens.features
+        chunk = compute["geometry_message_chunk"]
         for layer in self.rest:
             x = layer(x, same, chunk, use_checkpoint=use_checkpoint)
-        return tokens._replace(features=x), same
+        tokens = tokens._replace(features=x)
+        if observer is not None:
+            observer.observe_token_level(tokens)
+        return tokens, same
 
 
 class EncoderStage(nn.Module):
@@ -355,17 +431,24 @@ class EncoderStage(nn.Module):
             block.global_active and block.attention.bias is not None
             for block in self.blocks)
 
-    def forward(self, tokens, same, *, same_max_k, seed, grid_resolution, compute,
+    def forward(self, tokens, same, *, same_max_k, compute,
                 use_checkpoint, attention_preparation=None):
         x, xyz, mask = tokens.features, tokens.xyz, tokens.mask
         chunk = compute["geometry_message_chunk"]
+        compression = None
         if self.cross_set:
-            sample = sample_batched(xyz, mask, self.capacity, grid_resolution, seed)
-            cross = _cross_geometry(xyz, mask, sample, max(self.neighbors), compute)
-            x = self.transition(x, cross, chunk, use_checkpoint=use_checkpoint)
-            input_indices = gather_tokens(tokens.input_indices[..., None], sample.indices).squeeze(-1)
-            tokens = TokenSet(x, sample.points, sample.mask, sample.indices,
-                              input_indices.masked_fill(~sample.mask, 0))
+            centers, target_mask = select_token_centers(xyz, mask, self.capacity)
+            compression = prepare_token_compression(
+                xyz, mask, centers, target_mask, **_query_kwargs(compute))
+            members = self.transition.aggregation(x, xyz, compression)
+            cross = _cross_geometry(xyz, mask, members, max(self.neighbors), compute)
+            x = self.transition(x, cross, chunk, members=members,
+                                use_checkpoint=use_checkpoint)
+            input_indices = gather_tokens(tokens.input_indices[..., None],
+                                          compression.center_indices).squeeze(-1)
+            tokens = TokenSet(x, members.xyz, compression.mask,
+                              compression.center_indices,
+                              input_indices.masked_fill(~compression.mask, 0))
             same = _same_geometry(tokens, same_max_k, compute)
             for layer in self.transition_rest:
                 x = layer(x, same, chunk, use_checkpoint=use_checkpoint)
@@ -392,17 +475,21 @@ class EncoderStage(nn.Module):
             x = block(x, tokens.xyz, tokens.mask, same, chunk,
                       compute["attention_query_chunk"], use_checkpoint=use_checkpoint,
                       attention_keys=attention_keys)
-        return tokens._replace(features=x), same
+        tokens = tokens._replace(features=x)
+        observer = current_encoding()
+        if observer is not None:
+            observer.observe_token_level(tokens, compression)
+        return tokens, same
 
 
-class _AnchorPlan(NamedTuple):
+class _TokenSetPlan(NamedTuple):
     """Immutable consumer counts for one contiguous equal-capacity set."""
     max_neighbors: int = 0
     attention_users: int = 0
     spatial_users: int = 0
 
     def include(self, stage: EncoderStage):
-        return _AnchorPlan(max(self.max_neighbors, stage.same_max_k),
+        return _TokenSetPlan(max(self.max_neighbors, stage.same_max_k),
                            self.attention_users + stage._attention_users,
                            self.spatial_users + stage._spatial_attention_users)
 
@@ -419,9 +506,9 @@ class Encoder(nn.Module):
         self.stages = nn.ModuleList()
         ordinal = 0
         # Capacities are non-increasing by config. Each capacity denotes
-        # one ordered anchor set in this forward, including zero-depth
+        # one ordered token set in this forward, including zero-depth
         # stages and feature-width-only transitions.
-        plans = {capacity: _AnchorPlan()}
+        plans = {capacity: _TokenSetPlan()}
         for cfg in stages:
             probs = [enc["drop_path_max"] * (i / max(1, total-1))
                      for i in range(ordinal, ordinal + cfg["depth"])]
@@ -429,20 +516,15 @@ class Encoder(nn.Module):
             self.stages.append(stage)
             ordinal += cfg["depth"]
             capacity, dim = cfg["tokens"], cfg["channels"]
-            plans[capacity] = plans.get(capacity, _AnchorPlan()).include(stage)
+            plans[capacity] = plans.get(capacity, _TokenSetPlan()).include(stage)
         self.stem_max_neighbors = plans[stem_capacity].max_neighbors
         self._stage_plans = tuple(plans[s.capacity] for s in self.stages)
 
-    @property
-    def stage_max_neighbors(self):
-        return tuple(plan.max_neighbors for plan in self._stage_plans)
-
-    def forward(self, stem_tokens, stem_geometry, *, sampling_seed, grid_resolution,
-                compute, use_checkpoint=False):
+    def forward(self, stem_tokens, stem_geometry, *, compute, use_checkpoint=False):
         tokens, same = stem_tokens, stem_geometry
         # The externally supplied Stem bank is checked once. Subsequent
         # reducing stages construct their planned neighborhood themselves;
-        # equal-capacity stages cannot change its ordered anchors.
+        # equal-capacity stages cannot change its ordered tokens.
         if self.stem_max_neighbors and (
                 same is None or same.max_neighbors < self.stem_max_neighbors):
             raise ValueError("Stem did not prepare the planned same-set maximum K")
@@ -454,21 +536,18 @@ class Encoder(nn.Module):
                     _SharedEncoderAttention(plan.spatial_users)
                     if plan.attention_users > 1 else None)
             tokens, same = stage(tokens, same, same_max_k=plan.max_neighbors,
-                                 seed=derive_seed(sampling_seed, f"encoder/stage/{i}"),
-                                 grid_resolution=grid_resolution, compute=compute,
+                                 compute=compute,
                                  use_checkpoint=use_checkpoint,
                                  attention_preparation=attention_preparation)
             outputs.append(tokens)
         return tuple(outputs)
 
 
-def encode_observation_levels(stem, encoder, points, mask, *, sampling_seed,
-                              grid_resolution, compute, use_checkpoint=False):
+def encode_observation_levels(stem, encoder, xyz, *, compute, use_checkpoint=False):
     """Shared orchestration without merging the Stem and Encoder parameter groups."""
-    stem_tokens, geometry = stem(points, mask, sampling_seed=sampling_seed,
-                                 grid_resolution=grid_resolution, compute=compute,
-                                 downstream_max_k=encoder.stem_max_neighbors,
-                                 use_checkpoint=use_checkpoint)
-    return encoder(stem_tokens, geometry, sampling_seed=sampling_seed,
-                   grid_resolution=grid_resolution, compute=compute,
-                   use_checkpoint=use_checkpoint)
+    with geometry_encoding():
+        stem_tokens, geometry = stem(xyz, compute=compute,
+                                     downstream_max_k=encoder.stem_max_neighbors,
+                                     use_checkpoint=use_checkpoint)
+        return encoder(stem_tokens, geometry, compute=compute,
+                       use_checkpoint=use_checkpoint)

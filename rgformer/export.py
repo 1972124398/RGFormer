@@ -11,7 +11,10 @@ from pathlib import Path
 import numpy as np
 
 from ._publication import directory_claim, staged_file
-from .geometry import MIDPLANE_CORNER_SIGNS, Plate
+from .geometry import (GEOMETRY_METADATA, GENERATION_TERMINATIONS,
+                       PLATE_SIZE_FIELDS, Plate,
+                       plate_corners, plate_corner_views, read_plate_parameter_arrays,
+                       snapshot_parameter_arrays, validate_plate_parameter_values)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -137,19 +140,8 @@ def reserve_batch_inference_directory(output: str | Path):
         yield output
 
 
-_TERMINATIONS = frozenset(("eos", "timeout", "cancelled", "numerical_error",
-                          "resource_error", "runtime_error"))
-
-_FIELDS = ("center", "rotation", "extent", "thickness")
-_SHAPES = ((3,), (3, 3), (2,), (1,))
-# Same cyclic corner order as geometry.midplane_corners. The lower four
-# vertices of a solid are followed by the upper four. All face normals
+# The shared cyclic order is -n then +n for a solid. All face normals
 # point outward for right-handed R; the midplane faces point along +n.
-_SIGNS = np.asarray(MIDPLANE_CORNER_SIGNS, dtype=np.float64)
-_SOLID_SIGNS = np.concatenate((
-    np.column_stack((_SIGNS, -np.ones(4))),
-    np.column_stack((_SIGNS, np.ones(4))),
-), axis=0)
 _MID_FACES = np.array([[0, 1, 2], [0, 2, 3]], dtype=np.int32)
 _SOLID_FACES = np.array([
     [0, 2, 1], [0, 3, 2],  # -n
@@ -174,30 +166,6 @@ _CHUNK = 4096
 _PREDICTION_JSON_CHUNK = 128
 
 
-def _parameters(parameters: Mapping) -> tuple[np.ndarray, ...]:
-    """Check the existing four-field geometry contract; no fitting or repair."""
-    arrays = []
-    for key, tail in zip(_FIELDS, _SHAPES):
-        value = np.asarray(parameters[key])
-        if value.dtype.kind not in "fiu" or value.ndim != len(tail) + 1 or value.shape[1:] != tail:
-            raise ValueError(f"{key}: invalid export parameter array")
-        if arrays and len(value) != len(arrays[0]):
-            raise ValueError("inconsistent export plate counts")
-        value = value.astype(np.float64, copy=False)
-        arrays.append(value)
-    return _validate_parameter_values(tuple(arrays))
-
-
-def _validate_parameter_values(arrays: tuple[np.ndarray, ...]) -> tuple[np.ndarray, ...]:
-    """One numeric check per prepared parameter bank, shared by both sources."""
-    for key, value in zip(_FIELDS, arrays):
-        if not np.isfinite(value).all():
-            raise ValueError(f"{key}: non-finite export geometry")
-    if np.any(arrays[2] <= 0) or np.any(arrays[3] <= 0):
-        raise ValueError("export dimensions must be positive")
-    return arrays
-
-
 def _parameter_source(
         parameters: Mapping | Sequence[Plate]
 ) -> tuple[int, tuple[np.ndarray, ...] | None, Sequence[Plate] | None]:
@@ -209,7 +177,7 @@ def _parameter_source(
     snapshots and promote one export chunk at a time instead.
     """
     if isinstance(parameters, Mapping):
-        arrays = _parameters(parameters)
+        arrays = read_plate_parameter_arrays(parameters, context="export geometry")
         return len(arrays[0]), arrays, None
     if isinstance(parameters, Sequence) and not isinstance(
             parameters, (str, bytes, bytearray)):
@@ -217,28 +185,10 @@ def _parameter_source(
     raise TypeError("export parameters must be a field mapping or a sequence of Plate snapshots")
 
 
-def _plate_snapshot_values(plate: Plate) -> tuple[np.ndarray, ...]:
-    """Read one accepted CPU FP32 snapshot without promotion."""
-    if not isinstance(plate, Plate):
-        raise TypeError("plate snapshot sequence must contain Plate values")
-    plate.validate_shapes()
-    if plate.center.device.type != "cpu" or len(plate.center) != 1:
-        raise ValueError("expected one accepted CPU plate per ADD")
-    return tuple(getattr(plate, key).detach().numpy()[0] for key in _FIELDS)
-
-
 def _plate_parameter_arrays(plates: Sequence[Plate]) -> tuple[np.ndarray, ...]:
-    """Promote one bounded group of accepted CPU snapshots to float64."""
-    count = len(plates)
-    arrays = tuple(np.empty((count, *tail), dtype=np.float64) for tail in _SHAPES)
-    for index, plate in enumerate(plates):
-        for value, target in zip(_plate_snapshot_values(plate), arrays):
-            # Assignment promotes the stored FP32 value exactly to float64;
-            # no reparameterization or rotation repair is performed.
-            target[index] = value
-    # Metadata/shape/dtype are already established by Plate validation and
-    # the destination arrays. Only values need checking at the export boundary.
-    return _validate_parameter_values(arrays)
+    """Validate one bounded bank prepared by the shared snapshot converter."""
+    return validate_plate_parameter_values(
+        snapshot_parameter_arrays(plates), context="export geometry")
 
 
 def _parameter_chunks(count, arrays, plates, chunk_size):
@@ -252,9 +202,7 @@ def _parameter_chunks(count, arrays, plates, chunk_size):
 
 
 def _prediction_metadata(termination: str) -> dict:
-    from .data import GEOMETRY_METADATA
-
-    if termination not in _TERMINATIONS:
+    if termination not in GENERATION_TERMINATIONS:
         raise ValueError(f"invalid generation termination: {termination!r}")
     return dict(GEOMETRY_METADATA, generation="autoregressive",
                 termination=termination)
@@ -263,19 +211,9 @@ def _prediction_metadata(termination: str) -> dict:
 def _prediction_patches(arrays: tuple[np.ndarray, ...]) -> Iterator[dict]:
     """Construct exactly one schema-1 patch at a time, in ADD order."""
     for i, (c, r, e, h) in enumerate(zip(*arrays)):
-        yield dict(patch_id=i, step=i + 1, center=c.tolist(), rotation=r.tolist(),
-                   length=float(e[0]), width=float(e[1]), thickness=float(h[0]))
-
-
-def prediction_document(parameters: Mapping, termination: str) -> dict:
-    """Materialized schema-1 prediction for callers needing a Python document.
-
-    Deployment uses write_prediction_json instead, sharing these field
-    constructors and validation without retaining a Python list of patches.
-    """
-    metadata = _prediction_metadata(termination)
-    arrays = _parameters(parameters)
-    return dict(metadata, patches=list(_prediction_patches(arrays)))
+        patch = dict(patch_id=i, step=i + 1, center=c.tolist(), rotation=r.tolist())
+        patch.update(zip(PLATE_SIZE_FIELDS, (float(e[0]), float(e[1]), float(h[0]))))
+        yield patch
 
 
 def _write_prediction_stream(stream, metadata, chunks) -> None:
@@ -326,9 +264,11 @@ def write_prediction_json(path: str | Path, parameters: Mapping | Sequence[Plate
     _write_exclusive(path, write, mode="w", encoding="utf-8", newline="\n")
 
 
-def _header(vertex_count: int, face_count: int, color: bool) -> bytes:
+def _header(vertex_count: int, face_count: int, color: bool, *,
+            comments: tuple[str, ...] = ()) -> bytes:
     lines = ["ply", "format binary_little_endian 1.0",
-             "comment RGFormer normalized_input",
+             f"comment RGFormer {GEOMETRY_METADATA['frame']}",
+             *(f"comment RGFormer {comment}" for comment in comments),
              f"element vertex {vertex_count}",
              "property double x", "property double y", "property double z"]
     if color:
@@ -375,33 +315,34 @@ def _vertices(center, rotation, extent, thickness, midplanes):
     cancellation recovery, clipping or rotation repair is performed.
     """
     with np.errstate(over="ignore", invalid="ignore", under="ignore"):
-        if midplanes:
-            half = extent * .5
-            signs = _SIGNS
-            axes = rotation[:, :, :2]
-        else:
-            half = np.concatenate((extent, thickness), axis=1)
-            half *= .5
-            signs = _SOLID_SIGNS
-            axes = rotation
-        local = half[:, None, :] * signs
-        vertices = local @ axes.swapaxes(-1, -2)
-        vertices += center[:, None, :]
-    return vertices
+        return plate_corners(center, rotation, extent,
+                             None if midplanes else thickness)
 
 
-def _plate_header(count: int, midplanes: bool, color: bool) -> bytes:
+def _plate_header(count: int, midplanes: bool, color: bool, *,
+                  termination: str | None = None) -> bytes:
     per_plate = 4 if midplanes else 8
     template = _MID_FACES if midplanes else _SOLID_FACES
     # This is only a serialization representation limit, never a generation
     # cap. The largest signed PLY vertex index must remain representable.
     if count * per_plate > np.iinfo(np.int32).max + 1:
         raise OverflowError("PLY vertex index exceeds signed int32 representation")
-    return _header(count * per_plate, count * len(template), color)
+    comments = (f"geometry {'midplanes' if midplanes else 'solid'}",
+                f"plate_count {count}")
+    if termination is not None:
+        # A PLY may be detached from its JSON. Preserve the actual outcome
+        # without marking a diagnostic prefix (even an empty one) as EOS.
+        comments += (f"termination {termination}",)
+    return _header(count * per_plate, count * len(template), color,
+                   comments=comments)
 
 
 def _write_plate_vertices(stream, start, arrays, midplanes, color_by_patch):
-    points = _vertices(*arrays, midplanes)
+    _write_colored_plate_vertices(stream, start, _vertices(*arrays, midplanes),
+                                  color_by_patch)
+
+
+def _write_colored_plate_vertices(stream, start, points, color_by_patch):
     colors = None
     if color_by_patch:
         end = start + len(points)
@@ -429,17 +370,21 @@ def _write_plate_faces(stream, count, midplanes):
 
 
 def write_plate_ply(path: str | Path, parameters: Mapping | Sequence[Plate], *,
-                    midplanes: bool = False, color_by_patch: bool = False) -> None:
+                    midplanes: bool = False, color_by_patch: bool = False,
+                    termination: str | None = None) -> None:
     """One independent mesh per plate, no welding, clipping or Boolean union.
 
     Binary little-endian PLY with double coordinates, optional vertex RGB,
     and triangle faces with signed 32-bit indices. Chunked vertex/face writes
     bound temporary storage; the completed file is published exclusively, so
     a geometry or I/O failure cannot leave a partial final-name PLY. Empty
-    meshes contain both zero-count elements.
+    meshes contain both zero-count elements. Pass the actual termination for
+    a prediction; reference/geometry-only callers omit it.
     """
+    if termination is not None:
+        _prediction_metadata(termination)
     n, arrays, plates = _parameter_source(parameters)
-    header = _plate_header(n, midplanes, color_by_patch)
+    header = _plate_header(n, midplanes, color_by_patch, termination=termination)
 
     def write(stream):
         stream.write(header)
@@ -468,8 +413,10 @@ def write_inference_geometry_exports(
         raise TypeError("inference export requires a sequence of Plate snapshots")
     metadata = _prediction_metadata(termination)
     count = len(plates)
-    solid_header = _plate_header(count, False, color_by_patch)
-    mid_header = (_plate_header(count, True, color_by_patch)
+    solid_header = _plate_header(count, False, color_by_patch,
+                                 termination=metadata["termination"])
+    mid_header = (_plate_header(count, True, color_by_patch,
+                                termination=metadata["termination"])
                   if midplanes_path is not None else None)
     outputs = [
         (patches_path, "w", "utf-8", "\n"),
@@ -490,9 +437,16 @@ def write_inference_geometry_exports(
                 # JSON and both requested mesh views consume the same
                 # promoted parameter block before the next one is prepared.
                 yield start, arrays
-                _write_plate_vertices(solid_stream, start, arrays, False, color_by_patch)
-                if mid_stream is not None:
-                    _write_plate_vertices(mid_stream, start, arrays, True, color_by_patch)
+                if mid_stream is None:
+                    _write_plate_vertices(solid_stream, start, arrays, False, color_by_patch)
+                else:
+                    with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+                        solid_points, mid_points = plate_corner_views(*arrays)
+                    _write_colored_plate_vertices(solid_stream, start, solid_points,
+                                                  color_by_patch)
+                    _write_colored_plate_vertices(mid_stream, start, mid_points,
+                                                  color_by_patch)
+                    del solid_points, mid_points
                 del arrays
 
         _write_prediction_stream(json_stream, metadata, chunks())
@@ -503,7 +457,7 @@ def write_inference_geometry_exports(
     _write_exclusive_group(outputs, write)
 
 
-def _stage_xyz_ply(path: str | Path, xyz):
+def stage_xyz_ply(path: str | Path, xyz):
     """Stage all original parsed XYZ, in input order (including duplicates).
 
     Entering this context writes and fsyncs the complete PLY in private.
@@ -516,7 +470,7 @@ def _stage_xyz_ply(path: str | Path, xyz):
         raise ValueError("expected finite original XYZ [M,3]")
 
     def write(stream):
-        stream.write(_header(len(xyz), 0, False))
+        stream.write(_header(len(xyz), 0, False, comments=("geometry input_xyz",)))
         for start in range(0, len(xyz), _CHUNK):
             block = xyz[start:start + _CHUNK]
             # The shared writer checks the actual FP64 block, preserving
@@ -524,9 +478,3 @@ def _stage_xyz_ply(path: str | Path, xyz):
             _write_vertices(stream, block, original_xyz=True)
 
     return _staged_exclusive(path, write, mode="wb")
-
-
-def write_xyz_ply(path: str | Path, xyz) -> None:
-    """Write all original parsed XYZ with atomic, exclusive publication."""
-    with _stage_xyz_ply(path, xyz) as publish:
-        publish()

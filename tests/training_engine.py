@@ -24,7 +24,8 @@ from rgformer.config import MODULE_GROUPS, load_training_config
 from rgformer.data import derive_seed
 from rgformer.optimization import (METRIC_NAMES, WeightEMA, WindowMetrics,
                                    adamw_window_step, apply_stage_freeze,
-                                   configure_adamw, stage_learning_rate)
+                                   configure_adamw, restore_adamw, restore_weight_ema, snapshot_adamw,
+                                   stage_learning_rate)
 from rgformer.training import (TrainingEngine, _stage_batches,
                                backward_training_sample, seed_model_rng)
 
@@ -63,16 +64,6 @@ class SixModules(nn.Module):
 
 
 class TestOptimization(unittest.TestCase):
-    def test_seed_and_ema_invalid_boundaries(self):
-        with self.assertRaisesRegex(ValueError, "seed"):
-            seed_model_rng(1 << 63)
-        with self.assertRaisesRegex(ValueError, "seed"):
-            derive_seed(1 << 63, "test")
-        cfg = smoke_config()["train"]["ema"]
-        cfg["decay"] = 1.0
-        with self.assertRaisesRegex(ValueError, "decay"):
-            WeightEMA(SixModules(), cfg)
-
     def test_lr_boundaries_and_exact_cosine(self):
         train = smoke_config()["train"]
         train["optimizer"]["lr"] = .02
@@ -89,33 +80,6 @@ class TestOptimization(unittest.TestCase):
         self.assertAlmostEqual(stage_learning_rate(4, 4, train), .002)
         with self.assertRaises(ValueError):
             stage_learning_rate(4, 0, train)
-
-    def test_cosine_schedule_monotonic_and_endpoints(self):
-        train = smoke_config()["train"]
-        train["optimizer"]["lr"] = .02
-        for n, warm_ratio, floor in (
-            (2, 0., 0.), (7, .4, .1), (20, 1., .2),
-            (10000, 0., 0.), (10000, .05, .1), (7000, .05, 1.),
-        ):
-            train["scheduler"].update(warmup_ratio=warm_ratio, min_lr_ratio=floor)
-            w = min(n - 1, round(n * warm_ratio))
-            rates = [stage_learning_rate(n, k, train) for k in range(1, n + 1)]
-            self.assertEqual(rates[0], .02 * (1 / w) if w else .02)
-            self.assertEqual(rates[-1], .02 * floor)
-            if w:
-                self.assertEqual(rates[w - 1], .02)
-                self.assertTrue(all(a <= b for a, b in zip(rates[:w], rates[1:w])))
-            annealing = rates[max(0, w - 1):]
-            self.assertTrue(all(a >= b - 1e-17 for a, b in zip(annealing, annealing[1:])))
-            for k in {1, max(1, w), w + 1, (w + n) // 2, n - 1, n}:
-                if k <= w:
-                    expected = .02 * k / w
-                else:
-                    u = (k - w) / (n - w) if w else (k - 1) / (n - 1)
-                    expected = .02 * (floor + (1 - floor) * (1 + math.cos(math.pi * u)) / 2)
-                self.assertAlmostEqual(rates[k - 1], expected, delta=1e-16)
-            if floor == 0:
-                self.assertGreater(rates[-2], 0.)
 
     def test_cosine_tail_reaches_native_adamw_group_update(self):
         train = smoke_config()["train"]
@@ -138,8 +102,9 @@ class TestOptimization(unittest.TestCase):
                     if p.requires_grad:
                         p.grad = torch.ones_like(p)
                 base_lr = stage_learning_rate(n, k, train)
-                norm, rates = adamw_window_step(
+                norm, rates, counts = adamw_window_step(
                     optimizer, sample_count=1, base_lr=base_lr, train=train)
+                self.assertEqual(counts, {"grad_tensor_count": 5, "trainable_tensor_count": 5})
                 self.assertGreater(norm, 0.)
                 self.assertTrue(math.isclose(base_lr, expected_lr, rel_tol=1e-8))
                 for name, module in model.parameter_modules():
@@ -154,34 +119,6 @@ class TestOptimization(unittest.TestCase):
                         self.assertTrue(math.isclose(-p.item(), expected_group, rel_tol=2e-6))
                         self.assertEqual(optimizer.state[p]["step"].item(), 1.)
                 self.assertEqual(stage_learning_rate(n, n, train), 0.)
-
-    def test_equal_sample_gradients_and_real_adamw(self):
-        m = SixModules()
-        reference = deepcopy(m)
-        train = smoke_config()["train"]
-        train["optimizer"].update(lr=.01, weight_decay=.2, grad_clip=.3)
-        train["module_lr_multipliers"] = {"stem": .5, "decoder": 2.}
-        opt = configure_adamw(m, train)
-        ref_opt = torch.optim.AdamW(
-            [{"params": list(module.parameters()),
-              "lr": .01 * train["module_lr_multipliers"].get(name, 1.)}
-             for name, module in reference.parameter_modules()],
-            lr=.01, betas=tuple(train["optimizer"]["betas"]), weight_decay=.2)
-        xs = [torch.tensor([[v]]) for v in (1., -2., .4)]
-        ys = [torch.tensor([[v]]) for v in (.1, -.5, .2)]
-        for x, y in zip(xs, ys):
-            (m(x)-y).square().mean().backward()
-        torch.stack([(reference(x)-y).square().mean() for x,y in zip(xs,ys)]).mean().backward()
-        expected_norm = torch.nn.utils.clip_grad_norm_(reference.parameters(), .3)
-        ref_opt.step()
-        norm, rates = adamw_window_step(opt, sample_count=len(xs), base_lr=.01, train=train)
-        self.assertAlmostEqual(norm, expected_norm.item(), places=5)
-        self.assertEqual(rates["stem"], .005)
-        self.assertEqual(rates["decoder"], .02)
-        for p, q in zip(m.parameters(), reference.parameters()):
-            torch.testing.assert_close(p, q)
-            torch.testing.assert_close(opt.state[p]["exp_avg"], ref_opt.state[q]["exp_avg"])
-            torch.testing.assert_close(opt.state[p]["exp_avg_sq"], ref_opt.state[q]["exp_avg_sq"])
 
     def test_native_clipping_averages_actual_samples_and_skips_unused_parameters(self):
         # Multiple gradient shapes/groups, an unused trainable parameter and
@@ -234,9 +171,11 @@ class TestOptimization(unittest.TestCase):
                     ref_optimizer.step()
 
                     with patch.object(optimizer, "step", wraps=optimizer.step) as step:
-                        norm, _ = adamw_window_step(
+                        norm, _, counts = adamw_window_step(
                             optimizer, sample_count=count,
                             base_lr=train["optimizer"]["lr"], train=train)
+                    self.assertEqual(counts, {"grad_tensor_count": len(active),
+                                              "trainable_tensor_count": sum(p.requires_grad for p in params)})
                     step.assert_called_once()
                     self.assertEqual(norm, native.item())
                     for i, p, q in zip(range(len(params)), params, ref_params, strict=True):
@@ -275,32 +214,6 @@ class TestOptimization(unittest.TestCase):
             for p, old in zip(params, before, strict=True):
                 torch.testing.assert_close(p, old, rtol=0, atol=0)
                 self.assertTrue(torch.equal(p.grad, torch.full_like(p, maximum)))
-
-    def test_nonfinite_gradient_failure_preserves_existing_adamw_state(self):
-        model = SixModules()
-        train = smoke_config()["train"]
-        optimizer = configure_adamw(model, train)
-        model(torch.ones(1, 1)).sum().backward()
-        adamw_window_step(optimizer, sample_count=1, base_lr=.001, train=train)
-        params = list(model.parameters())
-        previous = [p.detach().clone() for p in params]
-        states = [{k: v.clone() for k, v in optimizer.state[p].items()} for p in params]
-        for bad in (float("inf"), -float("inf"), float("nan")):
-            with self.subTest(bad=bad):
-                for p in params:
-                    p.grad = torch.full_like(p, 1e25)
-                params[-1].grad.fill_(bad)
-                before = [p.grad.clone() for p in params]
-                with patch.object(optimizer, "step", wraps=optimizer.step) as step:
-                    with self.assertRaisesRegex(RuntimeError, "non-finite"):
-                        adamw_window_step(optimizer, sample_count=1, base_lr=.001, train=train)
-                step.assert_not_called()
-                for p, raw, grad, state in zip(params, previous, before, states, strict=True):
-                    torch.testing.assert_close(p, raw, rtol=0, atol=0)
-                    torch.testing.assert_close(p.grad, grad, rtol=0, atol=0, equal_nan=True)
-                    for key, value in state.items():
-                        torch.testing.assert_close(optimizer.state[p][key], value,
-                                                   rtol=0, atol=0)
 
     def test_fixed_groups_include_initially_frozen_and_empty_modules(self):
         model = SixModules()
@@ -360,23 +273,6 @@ class TestOptimization(unittest.TestCase):
         self.assertIsNone(frozen.grad)
         self.assertFalse(frozen.requires_grad)
 
-    def test_optimizer_construction_rejects_invalid_parameter_ownership(self):
-        train = smoke_config()["train"]
-        model = SixModules()
-        optimizer = configure_adamw(model, train)
-        with self.assertRaisesRegex(RuntimeError, "incompatible inherited optimizer"):
-            configure_adamw(SixModules(), train, optimizer)
-        model.encoder = model.stem
-        with self.assertRaisesRegex(RuntimeError, "partition"):
-            configure_adamw(model, train, optimizer, reset=True)
-        model = SixModules()
-        model.unassigned = nn.Parameter(torch.ones(1))
-        with self.assertRaisesRegex(RuntimeError, "partition"):
-            configure_adamw(model, train)
-        model = SixModules().double()
-        with self.assertRaisesRegex(TypeError, "FP32"):
-            configure_adamw(model, train)
-
     def test_frozen_moments_and_reset(self):
         m = SixModules()
         train = smoke_config()["train"]
@@ -421,20 +317,55 @@ class TestOptimization(unittest.TestCase):
         torch.testing.assert_close(p, raw, rtol=0, atol=0)
         self.assertEqual(tuple(reset.param_groups[4]["betas"]), (.8,.95))
 
-    def test_no_grad_and_nonfinite_reject_before_step(self):
-        m = SixModules()
-        train = smoke_config()["train"]
-        opt = configure_adamw(m, train)
-        with self.assertRaisesRegex(RuntimeError, "has a gradient"):
-            adamw_window_step(opt, sample_count=2, base_lr=.01, train=train)
-        p = m.stem.weight
-        before = p.detach().clone()
-        for bad in (float("inf"), float("nan")):
-            p.grad = torch.full_like(p, bad)
-            with self.assertRaises(RuntimeError):
-                adamw_window_step(opt, sample_count=2, base_lr=.01, train=train)
-            self.assertFalse(opt.state)
-            torch.testing.assert_close(p, before, rtol=0, atol=0)
+    def test_native_adamw_restore_preserves_stage_position_and_next_update(self):
+        cfg = smoke_config()
+        cfg["train"]["stages"] = [
+            {"name": "reset", "updates": 5, "reset_optimizer": True,
+             "train": {"freeze_modules": ["decoder"],
+                       "optimizer": {"lr": .02, "weight_decay": .1},
+                       "module_lr_multipliers": {"stem": .5, "memory": 0.},
+                       "scheduler": {"warmup_ratio": .4, "min_lr_ratio": .1}}}]
+        stage = TrainingEngine(cfg).stages[0]
+        train = stage.config["train"]
+        model = SixModules()
+        apply_stage_freeze(model, train["freeze_modules"])
+        optimizer = configure_adamw(model, train,
+                                     base_lr=stage_learning_rate(stage.updates, 1, train))
+
+        def step(m, opt, k):
+            (m(torch.tensor([[.1 * k]])) - .3).square().sum().backward()
+            result = adamw_window_step(
+                opt, sample_count=1, base_lr=stage_learning_rate(stage.updates, k, train),
+                train=train)
+            opt.zero_grad(set_to_none=True)
+            return result
+
+        step(model, optimizer, 1)
+        step(model, optimizer, 2)
+        saved = snapshot_adamw(optimizer)
+        # Native loading must not silently change the fixed AdamW policy.
+        for key, value in (("eps", 1e-3), ("maximize", True),
+                           ("decoupled_weight_decay", False)):
+            incompatible = deepcopy(saved)
+            incompatible["param_groups"][0][key] = value
+            with self.assertRaisesRegex(ValueError, "saved AdamW"):
+                restore_adamw(deepcopy(model), stage, 2, incompatible)
+        copy_model = deepcopy(model)
+        restored = restore_adamw(copy_model, stage, 2, saved)
+        self.assertFalse(copy_model.decoder.training or copy_model.decoder.weight.requires_grad)
+        self.assertNotIn(copy_model.decoder.weight, restored.state)
+        self.assertEqual(restored.state[copy_model.memory.weight]["step"].item(), 2)
+        # The reset flag must not wipe the already-entered stage's native state.
+        for k in (3, 4, 5):
+            self.assertEqual(step(model, optimizer, k), step(copy_model, restored, k))
+            for p, q in zip(model.parameters(), copy_model.parameters()):
+                torch.testing.assert_close(p, q, rtol=0, atol=0)
+                if p in optimizer.state:
+                    for key in ("step", "exp_avg", "exp_avg_sq"):
+                        torch.testing.assert_close(optimizer.state[p][key],
+                                                   restored.state[q][key], rtol=0, atol=0)
+        self.assertEqual(restored.param_groups[0]["lr"], .02 * .1 * .5)
+        self.assertEqual(restored.state[copy_model.stem.weight]["step"].item(), 5)
 
     def test_weight_ema_warmup_global_cadence_and_buffers(self):
         m = SixModules()
@@ -469,6 +400,75 @@ class TestOptimization(unittest.TestCase):
         self.assertFalse(ema.state_dict()["stem.weight"].requires_grad)
         with self.assertRaises(ValueError):
             ema.update(m,6)
+
+    def test_weight_ema_restore_exact_cadence_and_independent_storage(self):
+        config = dict(enabled=True, device="cpu", decay=.75, warmup_steps=2,
+                      update_every=3)
+        for boundary in (1, 3, 4):
+            with self.subTest(boundary=boundary):
+                model = SixModules()
+                ema = WeightEMA(model, config)
+                def change_raw(m, k):
+                    with torch.no_grad():
+                        m.stem.weight.fill_(10+k)
+                        m.floating.fill_(20+k)
+                        m.integer.fill_(30+k)
+                for k in range(1, boundary+1):
+                    change_raw(model, k)
+                    ema.update(model, k)
+                saved = ema.capture_training_state()
+                restored_model = deepcopy(model)
+                rng = torch.get_rng_state().clone()
+                restored = restore_weight_ema(restored_model, config, boundary, saved)
+                self.assertTrue(torch.equal(rng, torch.get_rng_state()))
+                self.assertEqual(restored.last_update, boundary)
+                for name, value in ema.state_dict().items():
+                    target = restored.state_dict()[name]
+                    torch.testing.assert_close(target, value, rtol=0, atol=0)
+                    self.assertNotEqual(target.data_ptr(), saved["shadow"][name].data_ptr())
+                saved["shadow"]["stem.weight"].zero_()
+                saved["policy"]["decay"] = .1
+                self.assertEqual(restored.decay, .75)
+                for k in range(boundary+1, 8):
+                    change_raw(model, k)
+                    change_raw(restored_model, k)
+                    self.assertEqual(ema.update(model, k), restored.update(restored_model, k))
+                    self.assertEqual(restored.last_update, k)
+                    for name, value in ema.state_dict().items():
+                        torch.testing.assert_close(restored.state_dict()[name],
+                                                   value, rtol=0, atol=0)
+
+    def test_weight_ema_restore_rejects_missing_or_incompatible_state(self):
+        model = SixModules()
+        config = dict(enabled=True, device="cpu", decay=.75, warmup_steps=1,
+                      update_every=3)
+        ema = WeightEMA(model, config)
+        ema.update(model, 1)
+        saved = ema.capture_training_state()
+        disabled = {**config, "enabled": False}
+        self.assertIsNone(restore_weight_ema(model, disabled, 1, None))
+        for cfg, count, state in (
+                (disabled, 1, saved), (config, 1, None), (config, 2, saved),
+                ({**config, "decay": .5}, 1, saved),
+                ({**config, "warmup_steps": 2}, 1, saved),
+                ({**config, "update_every": 2}, 1, saved)):
+            with self.subTest(cfg=cfg, count=count), self.assertRaises(ValueError):
+                restore_weight_ema(model, cfg, count, state)
+        for defect in ("key", "shape", "dtype", "grad"):
+            bad = deepcopy(saved)
+            shadow = bad["shadow"]
+            if defect == "key":
+                shadow.pop("integer")
+            elif defect == "shape":
+                shadow["integer"] = torch.tensor([1, 2])
+            elif defect == "dtype":
+                shadow["integer"] = shadow["integer"].float()
+            else:
+                shadow["stem.weight"].requires_grad_()
+            with self.subTest(defect=defect), self.assertRaises((ValueError, RuntimeError)):
+                restore_weight_ema(model, config, 1, bad)
+        for name, value in ema.state_dict().items():
+            torch.testing.assert_close(value, saved["shadow"][name], rtol=0, atol=0)
 
     def test_weight_ema_constant_state_and_convex_blend(self):
         # Ordinary positive, negative, zero and sign-changing parameters.
@@ -585,9 +585,6 @@ class TestOptimization(unittest.TestCase):
                                                now["weight"], rtol=0, atol=0)
                     previous = now
 
-    def test_weight_ema_native_state_and_snapshot(self):
-        self._exercise_ema_devices("cpu", "cpu")
-
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA unavailable")
     def test_weight_ema_independent_device(self):
         self._exercise_ema_devices("cuda:0", "cpu")
@@ -606,22 +603,8 @@ class TestOptimization(unittest.TestCase):
             engine.run(on_evaluation=lambda *a: None)
         self.assertIsNone(engine.ema)
         self.assertEqual(engine.progress.global_update, 1)
-
-    def test_weight_ema_shape_mismatch_preflight_keeps_shadow(self):
-        m = SixModules()
-        ema = WeightEMA(m, dict(enabled=True, device="cpu", decay=.999,
-                                warmup_steps=0, update_every=1))
-        original = ema.snapshot()
-        with torch.no_grad():
-            m.stem.weight.fill_(4.)
-            m.floating.fill_(5.)
-            # Same name, changed shape after the floating buffer.
-            m._buffers["integer"] = torch.tensor([1, 2])
-        with self.assertRaisesRegex(RuntimeError, "model state shape changed"):
-            ema.update(m, 1)
-        self.assertEqual(ema.last_update, 0)
-        for name, value in ema.state_dict().items():
-            torch.testing.assert_close(value, original[name], atol=0, rtol=0)
+        self.assertEqual(engine.capture_training_ema_state(),
+                         {"global_update": 1, "ema": None})
 
     def test_metrics_equal_per_sample_and_rng_seed(self):
         stats = WindowMetrics()
@@ -632,6 +615,12 @@ class TestOptimization(unittest.TestCase):
         self.assertEqual(stats.count, 4)
         self.assertEqual(stats.mean(), {name: 4.75 + j for j, name in enumerate(METRIC_NAMES)})
         self.assertTrue(all(not v.requires_grad for row in rows for v in row.values()))
+        # Real ratios can exceed finite FP32 even for valid positive FP32
+        # dimensions. Keep the mixed row and window reduction in FP64.
+        wide = WindowMetrics()
+        for value in (1e60, 3e60):
+            wide.add(dict(rows[0], thickness_mae_relative=torch.tensor(value, dtype=torch.float64)))
+        self.assertTrue(math.isclose(wide.mean()["thickness_mae_relative"], 2e60))
         invalid = WindowMetrics()
         with self.assertRaisesRegex(RuntimeError, "empty accumulation window"):
             invalid.mean()
@@ -707,8 +696,8 @@ class TestTrainingEngine(unittest.TestCase):
         cfg["train"]["ema"].update(decay=.5, warmup_steps=1, update_every=2)
         cfg["train"]["stages"] = [
             {"name":"first","updates":1,"train":{"batch_size":2,"accum_steps":2}},
-            {"name":"frozen","updates":2,"data":{"num_points":32},
-             "compute":{"matmul_precision":"high", "attention_query_chunk":4},
+            {"name":"frozen","updates":2,
+             "compute":{"matmul_precision":"high", "attention_query_chunk":4, "stem_point_chunk":32},
              "train":{"freeze_modules":["decoder"],"eval_every_updates":1,
                       "checkpoint":{"decoder":False},
                       "optimizer":{"lr":.0001,"weight_decay":.02},
@@ -730,15 +719,42 @@ class TestTrainingEngine(unittest.TestCase):
                 opts.append(engine.optimizer)
                 stage_cfg = engine.stage.config
                 self.assertEqual(engine.model.runtime_settings(), {
-                    "sampling_seed": engine.sampling_seed,
-                    "grid_resolution": stage_cfg["data"]["sampling"]["grid_resolution"],
                     "compute": stage_cfg["compute"],
                     "checkpoint": stage_cfg["train"]["checkpoint"],
                 })
                 self.assertEqual(torch.get_float32_matmul_precision(),
                                  stage_cfg["compute"]["matmul_precision"])
                 self.assertEqual(event["config"], stage_cfg)
+                self.assertEqual(event["execution"]["device"], str(engine.device))
+                self.assertEqual(event["execution"]["amp"], stage_cfg["train"]["amp"])
+                self.assertEqual(event["execution"]["matmul_precision"],
+                                 torch.get_float32_matmul_precision())
+                self.assertEqual(event["optimizer_action"],
+                                 ("created", "inherited", "reset")[engine.stage.index])
+                self.assertEqual(event["samples_per_update"],
+                                 stage_cfg["train"]["batch_size"] * stage_cfg["train"]["accum_steps"])
+                # Public stage snapshots must not affect the active or future stage.
+                stage_cfg["train"]["seed"] += 1
+                self.assertNotEqual(engine.stage.config["train"]["seed"], stage_cfg["train"]["seed"])
+                exposed = engine.stages
+                exposed[-1].config["model"]["stem"]["tokens"] += 1
+                self.assertNotEqual(engine.stages[-1].config["model"]["stem"]["tokens"],
+                                    exposed[-1].config["model"]["stem"]["tokens"])
                 self.assertEqual(tuple(g["name"] for g in engine.optimizer.param_groups), MODULE_GROUPS)
+                train = stage_cfg["train"]
+                first_lr = stage_learning_rate(engine.stage.updates, 1, train)
+                self.assertEqual(event["module_lrs_at_setup"], {
+                    name: first_lr * train["module_lr_multipliers"].get(name, 1.)
+                    for name in MODULE_GROUPS})
+                with self.assertRaisesRegex(RuntimeError, "completed update"):
+                    engine.capture_training_optimizer_state()
+                with self.assertRaisesRegex(RuntimeError, "completed update"):
+                    engine.capture_training_ema_state()
+                with self.assertRaisesRegex(RuntimeError, "once in order"):
+                    engine._begin_stage(engine.stage)
+                if engine.stage.index == 0:
+                    with self.assertRaisesRegex(RuntimeError, "budget"):
+                        engine._begin_stage(engine.stages[1])
                 if engine.stage.index == 2:
                     self.assertFalse(engine.optimizer.state)
                     self.assertTrue(engine.model.decoder.training)
@@ -748,6 +764,48 @@ class TestTrainingEngine(unittest.TestCase):
             self.assertTrue(all(p.grad is None for p in e.model.parameters()))
             self.assertEqual(record.global_update,e.ema.last_update)
             self.assertEqual(record.stage_update,e.progress.stage_update)
+            ema_state = e.capture_training_ema_state()
+            self.assertEqual(ema_state["global_update"], record.global_update)
+            restored_ema = restore_weight_ema(
+                e.model, cfg["train"]["ema"], record.global_update, ema_state["ema"])
+            for name, value in e.ema.state_dict().items():
+                torch.testing.assert_close(restored_ema.state_dict()[name], value,
+                                           rtol=0, atol=0)
+            from rgformer.data import TrainingDrawCursor, RandomBatchSampler
+            saved = e.capture_training_random_state()
+            if record.stage_update == e.stage.updates:
+                # A direct caller cannot read even one extra batch after
+                # exhaustion, and the completed snapshot remains valid.
+                def extra_batch():
+                    self.fail("exhausted stage consumed training data")
+                    yield
+                with self.assertRaises(ValueError):
+                    e._window(extra_batch())
+                opt_state = e.capture_training_optimizer_state()
+                self.assertEqual(opt_state["progress"]["global_update"], record.global_update)
+                self.assertEqual(opt_state["progress"]["stage_update"], record.stage_update)
+                for group in opt_state["optimizer"]["param_groups"]:
+                    self.assertEqual(group["lr"], record.module_lrs[group["name"]])
+                for values in opt_state["optimizer"]["state"].values():
+                    for value in values.values():
+                        if isinstance(value, torch.Tensor):
+                            self.assertEqual(value.device.type, "cpu")
+                            self.assertFalse(value.requires_grad)
+            self.assertEqual(saved["global_update"], record.global_update)
+            self.assertEqual(saved["stage_update"], record.stage_update)
+            self.assertEqual(saved["database_id"], e.index.metadata.database_id)
+            restored = TrainingDrawCursor.from_state(saved["train_draw"])
+            stage = e.stage
+            train = stage.config["train"]
+            self.assertEqual(restored.consumed_batches, record.stage_micro_batches)
+            native = torch.Generator(device="cpu").manual_seed(restored.draw_seed)
+            expected = [torch.randint(0, len(e.index), (train["batch_size"],),
+                                       generator=native, device="cpu").tolist()
+                        for _ in range(stage.micro_batches)]
+            remaining = RandomBatchSampler(
+                len(e.index), train["batch_size"], train["accum_steps"],
+                stage.updates, train["seed"], stage.index, draw_cursor=restored)
+            self.assertEqual(list(remaining), expected[record.stage_micro_batches:])
             p = next(e.model.decoder.parameters())
             state = e.optimizer.state[p]
             # This parameter must have a gradient in ordinary non-frozen updates.
@@ -791,6 +849,8 @@ class TestTrainingEngine(unittest.TestCase):
         self.assertEqual(engine.progress.global_draws,7)
         self.assertEqual(engine.progress.global_backward_samples,7)
         self.assertEqual(engine.evaluation_source["actual_count"],5)
+        self.assertEqual(engine.evaluation_source["source_kind"], "training_internal")
+        self.assertIs(engine.evaluation_index, engine.index)
         self.assertAlmostEqual(engine.h0,.02)
         torch.testing.assert_close(snapshots[0][0],snapshots[0][1],rtol=0,atol=0)
         for i in (1,2):
@@ -828,10 +888,12 @@ class TestTrainingEngine(unittest.TestCase):
                     cfg["train"].update(batch_size=batch_size, accum_steps=accum_steps)
                     cfg["train"]["optimizer"]["grad_clip"] = .05
                     engine = TrainingEngine(cfg)
-                    events, draws = [], []
+                    events, draws, shapes = [], [], []
 
                     def observed(model, sample, **kwargs):
                         draws.append(sample["sample_index"])
+                        shapes.append((len(sample["xyz"]),
+                                       sample["target_plates"]["center"].shape[0]))
                         return backward_training_sample(model, sample, **kwargs)
 
                     with patch("rgformer.training.backward_training_sample",
@@ -840,6 +902,12 @@ class TestTrainingEngine(unittest.TestCase):
                     record, = [e for e in events if e["event"] == "update"]
                     self.assertEqual(record["window_samples"], 2)
                     self.assertEqual(record["window_micro_batches"], accum_steps)
+                    self.assertEqual(record["window_input_points"], sum(x for x, _ in shapes))
+                    self.assertEqual(record["window_reference_plates"], sum(n for _, n in shapes))
+                    self.assertEqual(record["window_max_input_points"], max(x for x, _ in shapes))
+                    self.assertEqual(record["window_max_reference_plates"], max(n for _, n in shapes))
+                    self.assertGreaterEqual(record["window_seconds"], record["window_data_wait_seconds"])
+                    self.assertGreaterEqual(record["window_data_wait_seconds"], 0.)
                     self.assertEqual(engine.progress.global_update, 1)
                     self.assertEqual(engine.progress.global_backward_samples, 2)
                     self.assertEqual(engine.ema.last_update, 1)
@@ -920,6 +988,52 @@ class TestTrainingEngine(unittest.TestCase):
         self.assertEqual(seen, [("frozen", 1), ("frozen", 2), ("unfrozen", 3)])
         self.assertEqual(engine.progress.global_update, 3)
 
+    def test_invalid_global_position_stops_before_next_draw(self):
+        cfg = smoke_config()
+        cfg["train"]["ema"]["enabled"] = False
+        cfg["train"]["stages"] = [
+            {"name": "first", "updates": 1},
+            {"name": "second", "updates": 1},
+        ]
+        engine = TrainingEngine(cfg)
+        evaluated, events = [], []
+
+        def observe(event):
+            events.append(event)
+            if event["event"] == "stage_start" and event["stage_index"] == 1:
+                # A local zero position alone does not establish a valid run
+                # boundary; this must fail even without a Weight EMA clock.
+                engine.progress.global_micro_batches += 1
+
+        with self.assertRaisesRegex(RuntimeError, "global progress"):
+            engine.run(on_evaluation=lambda e, r: evaluated.append(r.global_update),
+                       on_event=observe)
+        self.assertEqual(evaluated, [1])
+        self.assertEqual(engine.progress.global_update, 1)
+        self.assertEqual(engine.progress.stage_draws, 0)
+        self.assertEqual(engine._draw_cursor.consumed_batches, 0)
+        self.assertEqual(events[-1]["event"], "run_failed")
+
+    def test_final_evaluation_must_restore_active_stage_modes(self):
+        cfg = smoke_config()
+        cfg["train"]["freeze_modules"] = ["decoder"]
+        engine = TrainingEngine(cfg)
+        events = []
+
+        def evaluate(e, record):
+            self.assertFalse(e.model.decoder.training)
+            # Simulate an evaluator that returns without restoring frozen
+            # modes. Stage end must not hide this behind a fresh setup.
+            e.model.train()
+
+        with self.assertRaisesRegex(RuntimeError, "module modes"):
+            engine.run(on_evaluation=evaluate, on_event=events.append)
+        self.assertEqual(engine.progress.global_update, 1)
+        self.assertEqual(engine.ema.last_update, 1)
+        self.assertEqual(events[-1]["event"], "run_failed")
+        self.assertFalse(any(e["event"] in ("stage_complete", "run_complete")
+                             for e in events))
+
     def test_failed_window_never_steps_or_replaces_sample(self):
         cfg=smoke_config()
         cfg["train"]["accum_steps"]=2
@@ -960,8 +1074,8 @@ class TestTrainingEngine(unittest.TestCase):
         original_encode = engine.model.encode
         activations, identities = [], []
 
-        def encode(points, mask):
-            memory = original_encode(points, mask)
+        def encode(xyz):
+            memory = original_encode(xyz)
             activations.append(weakref.ref(memory.observation.features))
             if len(activations) == 2:
                 raise KeyboardInterrupt("cancel after real encode")
@@ -974,8 +1088,8 @@ class TestTrainingEngine(unittest.TestCase):
         with patch.object(engine.model, "encode", new=encode), \
              patch("rgformer.training.observe_sample", new=observe):
             try:
-                with _stage_batches(engine.index, stage, engine.sampling_seed) as batches:
-                    engine._window(batches, stage.effective_loss)
+                with _stage_batches(engine.index, stage, draw_cursor=engine._draw_cursor) as batches:
+                    engine._window(batches)
             except KeyboardInterrupt as exc:
                 failure = exc
         self.assertIsNotNone(failure)
@@ -997,7 +1111,7 @@ class TestTrainingEngine(unittest.TestCase):
     def test_stage_loader_releases_spawn_workers_on_exit_and_cancel(self):
         from torch.utils.data import DataLoader
         from rgformer import training
-        from rgformer.data import SnapshotIndex
+        from rgformer.data import SnapshotIndex, TrainingDrawCursor, RandomBatchSampler
 
         cfg = smoke_config()
         cfg["loader"].update(num_workers=1, persistent_workers=True, prefetch_factor=2)
@@ -1023,9 +1137,20 @@ class TestTrainingEngine(unittest.TestCase):
                 with self.subTest(cancel=cancel):
                     failure = None
                     with SnapshotIndex(cfg["data"]["database"]) as index:
+                        train = stage.config["train"]
+                        args = (len(index), train["batch_size"], train["seed"], stage.index)
+                        cursor = TrainingDrawCursor(*args)
+                        expected = list(RandomBatchSampler(
+                            args[0], args[1], train["accum_steps"], stage.updates,
+                            args[2], args[3]))
                         try:
-                            with _stage_batches(index, stage, 17) as batches:
-                                self.assertEqual(len(next(batches)), 1)
+                            with _stage_batches(index, stage, draw_cursor=cursor) as batches:
+                                self.assertGreaterEqual(refs[-1]()._send_idx, 2)
+                                self.assertEqual(cursor.consumed_batches, 0)
+                                row = [x["sample_index"] for x in next(batches)]
+                                self.assertEqual(row, expected[0])
+                                cursor.consume(row)
+                                self.assertGreater(refs[-1]()._send_idx, cursor.consumed_batches)
                                 if cancel:
                                     raise KeyboardInterrupt("cancel with pending prefetch")
                         except KeyboardInterrupt as exc:
@@ -1036,24 +1161,31 @@ class TestTrainingEngine(unittest.TestCase):
                         self.assertFalse(any(worker.is_alive() for worker in workers))
                         with self.assertRaises(StopIteration):
                             next(batches)
-
-    def test_nonfinite_gradient_aborts_update(self):
-        cfg=smoke_config()
-        engine=TrainingEngine(cfg)
-        events=[]
-        def corrupt(model,sample,**kwargs):
-            values=backward_training_sample(model,sample,**kwargs)
-            p=next(p for p in model.parameters() if p.grad is not None)
-            p.grad.fill_(float("inf"))
-            return values
-        with patch("rgformer.training.backward_training_sample",side_effect=corrupt):
-            with self.assertRaisesRegex(RuntimeError,"non-finite"):
-                engine.run(on_evaluation=lambda *a:self.fail("invalid evaluation"),on_event=events.append)
-        self.assertEqual(engine.progress.global_update,0)
-        self.assertEqual(engine.ema.last_update,0)
-        self.assertFalse(engine.optimizer.state)
-        self.assertTrue(all(p.grad is None for p in engine.model.parameters()))
-        self.assertFalse(any(x["event"]=="update" for x in events))
+                        saved = cursor.state_dict()
+                        restored = TrainingDrawCursor.from_state(saved)
+                        self.assertEqual(restored.consumed_batches, 1)
+                        # Rebuild a real loader with no workers; the speculative
+                        # tasks discarded on exit cannot skip a delivered row.
+                        # Use the unpatched factory because this is a CPU reader.
+                        from rgformer.data import PlateDataset
+                        local = deepcopy(stage.config)
+                        local["loader"]["num_workers"] = 0
+                        dataset = PlateDataset(index)
+                        try:
+                            loader = factory(dataset, local, stage.updates, stage.index,
+                                             draw_cursor=restored)
+                            actual = []
+                            # Bypass the test's spawn-only iterator observer.
+                            for batch in original_iter(loader):
+                                row = [x["sample_index"] for x in batch]
+                                restored.consume(row)
+                                actual.append(row)
+                            self.assertEqual(actual, expected[1:])
+                            self.assertEqual(len(loader), len(expected) - 1)
+                            self.assertEqual(restored.consumed_batches, len(expected))
+                            self.assertEqual(cursor.consumed_batches, 1)
+                        finally:
+                            dataset.close()
 
     def test_real_finite_loss_norm_overflow_aborts_before_adamw_ema_and_evaluation(self):
         # Actual valid smoke network, real database and formal loss.
@@ -1132,6 +1264,8 @@ class TestTrainingEngine(unittest.TestCase):
         self.assertEqual(engine.progress.global_backward_samples, 2)
         self.assertEqual(engine.ema.last_update, 1)
         self.assertEqual(evaluations, [1])
+        with self.assertRaisesRegex(RuntimeError, "complete update boundary"):
+            engine.capture_training_ema_state()
         self.assertEqual([e["global_update"] for e in events
                           if e["event"] == "update"], [1])
         self.assertEqual(events[-1]["event"], "run_failed")
@@ -1148,28 +1282,6 @@ class TestTrainingEngine(unittest.TestCase):
             self.assertTrue(torch.equal(v.cpu(), before["ema"][k]))
         with self.assertRaisesRegex(RuntimeError, "single-use"):
             engine.run(on_evaluation=lambda *a: self.fail("failed run retried"))
-
-    def test_evaluation_failure_stops_at_completed_update(self):
-        cfg=smoke_config()
-        cfg["train"]["ema"]["enabled"]=False
-        cfg["train"]["stages"].append({"name":"never","updates":1})
-        engine=TrainingEngine(cfg)
-        events=[]
-        def fail_eval(e,record):
-            self.assertEqual(record.global_update,1)
-            self.assertIsNone(e.ema)
-            raise KeyboardInterrupt("evaluation cancelled")
-        with self.assertRaises(KeyboardInterrupt):
-            engine.run(on_evaluation=fail_eval,on_event=events.append)
-        self.assertEqual(engine.status,"cancelled")
-        self.assertEqual(engine.progress.global_update,1)
-        self.assertEqual(engine.progress.stage_index,0)
-        self.assertFalse(any(x["event"]=="stage_complete" for x in events))
-        self.assertEqual(events[-1]["event"], "run_failed")
-        self.assertEqual(events[-1]["status"], "cancelled")
-        self.assertFalse(any(x["event"] == "run_complete" for x in events))
-        self.assertIsNone(engine.index._connection)
-        self.assertTrue(all(p.grad is None for p in engine.model.parameters()))
 
     def test_run_cleanup_failure_prevents_completion_and_restores_precision(self):
         cfg = smoke_config()

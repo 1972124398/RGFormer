@@ -1,9 +1,14 @@
 """Shared CPU float64 geometry evaluation (DESIGN §7.1–7.3).
 
 The only inputs to scoring are normalized plate parameters and evaluation
-rules. No scan, training thickness scale, correspondence, or geometry repair.
-All midpoint and material integrals retain source plate order and area/volume
-weights. Bounded temporary pair blocks do not alter the mathematical rule.
+rules. No scan, training thickness scale, supplied correspondence, or geometry repair.
+Midplane integrals use canonical D4-unique source/target banks, coplanar
+first-cover ownership on each side and one distance per owned sample for three
+tolerance bands. Material integrals use canonical full solid keys, original
+full dimensions, and one PCG64 stream per object in prediction-first order.
+Raw-row D4 legal matching is a separate decomposition diagnostic, not an
+integral or training correspondence. Bounded temporary pair blocks do not alter
+the mathematical rule.
 """
 from __future__ import annotations
 
@@ -11,13 +16,19 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import math
 from pathlib import Path
+from time import perf_counter
 
 import numpy as np
+import torch
+from scipy.optimize import linear_sum_assignment
 
 from .config import load_json_evaluation_config
 from .data import derive_seed, read_geometry_json, _read_evaluation_prediction
 from .export import reserve_evaluation_directory, write_json_result, write_plate_ply
-from .geometry import Plate
+from .runtime_errors import classify_execution_error
+from .geometry import (PLATE_FIELDS, MIDPLANE_CORNER_SIGNS, D4_AXIS_CHOICES,
+                       Plate, full_dimensions, half_dimensions, midplane_corner_offsets,
+                       read_plate_parameter_arrays, snapshot_parameter_arrays, d4_frame)
 
 
 class GeometryEvaluationError(ValueError):
@@ -39,10 +50,44 @@ class GeometryChunks:
 
 
 _DEFAULT_CHUNKS = GeometryChunks()
-_FIELD_SHAPES = (("center", (3,)), ("rotation", (3, 3)),
-                 ("extent", (2,)), ("thickness", (1,)))
-_MIDPLANE_SIGNS = np.array([[-1., -1.], [-1., 1.],
-                            [1., -1.], [1., 1.]], dtype=np.float64)
+
+# Identify the surface mathematics independently of model architecture and
+# the complete formal-best protocol. Historical tags remain loadable as
+# metadata, but cannot be compared with scores under the current algorithm.
+SURFACE_PROTOCOL = "midplane-d4-first-cover-v2"
+KNOWN_SURFACE_PROTOCOLS = ("midplane-d4-unique-v1", SURFACE_PROTOCOL)
+SURFACE_BANDS = ("strict", "main", "wide")
+# Material preparation changes independently of the unchanged midplane score.
+MATERIAL_PROTOCOL = "solid-d4-local-volume-v1"
+PLATE_MATCH_PROTOCOL = "raw-d4-max-cardinality-v1"
+DUPLICATE_PROTOCOL = "raw-d4-greedy-solid-v1"
+REFERENCE_COVERAGE_PROTOCOL = "raw-reference-midpoint-main-v1"
+GEOMETRY_PAIR_PROTOCOL = "geometry-pair-v1"
+
+
+def geometry_protocols(rules: Mapping) -> dict:
+    """Current scoring identities, independent of the checkpoint's historical tags."""
+    identities = {
+        "surface_protocol": SURFACE_PROTOCOL,
+        "plate_match_protocol": PLATE_MATCH_PROTOCOL,
+        "duplicate_protocol": DUPLICATE_PROTOCOL,
+        "reference_coverage_protocol": REFERENCE_COVERAGE_PROTOCOL,
+    }
+    if rules["volume_iou"]:
+        identities["material_protocol"] = MATERIAL_PROTOCOL
+    return identities
+
+
+REFERENCE_SIZE_GROUPS = ("small", "large")
+PLATE_MATCH_ERRORS = (
+    "center_error", "normalized_center_error", "mean_corner_error",
+    "max_axis_angle_deg", "length_error", "relative_length_error",
+    "width_error", "relative_width_error", "thickness_error",
+    "relative_thickness_error",
+)
+PLATE_MATCH_MEAN_ERRORS = tuple(
+    f"mean_{name.removeprefix('mean_')}" for name in PLATE_MATCH_ERRORS)
+_MATCH_AXIS_LIMIT_DEG = 5.0
 
 
 @dataclass(frozen=True)
@@ -52,42 +97,22 @@ class _PlateSet:
     rotation: np.ndarray
     extent: np.ndarray
     thickness: np.ndarray
+    # Canonical banks retain representative original-row identities. Raw
+    # parameter banks have implicit row identities 0..N-1.
+    original_rows: np.ndarray | None = None
 
     @classmethod
     def read(cls, parameters: Mapping, *, reference: bool = False):
-        if not isinstance(parameters, Mapping):
-            raise GeometryEvaluationError("expected plate parameter mapping")
-        arrays = []
-        for key, tail in _FIELD_SHAPES:
-            if key not in parameters:
-                raise GeometryEvaluationError(f"missing plate field {key}")
-            # Do not accept GPU tensors or silently evaluate FP32 arrays in
-            # FP32. Prediction conversion and original reference are explicit.
-            v = np.asarray(parameters[key])
-            if v.dtype.kind not in "fiu":
-                raise GeometryEvaluationError(f"{key}: expected real numeric array")
-            v = np.asarray(v, dtype=np.float64)
-            if v.ndim != len(tail) + 1 or v.shape[1:] != tail:
-                raise GeometryEvaluationError(f"{key}: invalid shape {v.shape}")
-            if arrays and len(v) != len(arrays[0]):
-                raise GeometryEvaluationError("inconsistent plate counts")
-            if not np.isfinite(v).all():
-                raise GeometryEvaluationError(f"{key}: non-finite geometry")
-            arrays.append(v)
+        try:
+            arrays = read_plate_parameter_arrays(parameters)
+        except ValueError as exc:
+            raise GeometryEvaluationError(str(exc)) from exc
         if reference and len(arrays[0]) == 0:
             raise GeometryEvaluationError("reference plates must be nonempty")
-        if not (np.all(arrays[2] > 0) and np.all(arrays[3] > 0)):
-            raise GeometryEvaluationError("plate dimensions must be positive")
-        # Rotation correctness is the data contract; no projection to SO(3),
-        # filtering, clipping, or canonicalization is performed.
         return cls(*arrays)
 
     def __len__(self):
         return len(self.center)
-
-    @property
-    def sizes(self):
-        return np.concatenate((self.extent, self.thickness), axis=1)
 
 
 def _check_cancelled(cancelled):
@@ -95,6 +120,458 @@ def _check_cancelled(cancelled):
         # Fixed evaluation retains the actual EOS and any completed rows.
         # Cancellation is not a recoverable geometry error or a timeout.
         raise KeyboardInterrupt("geometry evaluation cancelled")
+
+
+_CANONICAL_PLATE_BLOCK = 4096
+
+
+def _canonical_plate_keys(part: _PlateSet, *, entity: bool, cancelled=None):
+    """One exact key per input row, in its original order.
+
+    (center, full L/W, column-major R[, full h]). The same eight
+    right-handed signed axis choices serve both measures. No fitting,
+    tolerance, or modification of the original parameter bank.
+    """
+    _check_cancelled(cancelled)
+    count = len(part)
+    keys = np.empty((count, 15 if entity else 14), dtype=np.float64)
+    for start in range(0, count, _CANONICAL_PLATE_BLOCK):
+        _check_cancelled(cancelled)
+        sl = slice(start, start + _CANONICAL_PLATE_BLOCK)
+        block = keys[sl]
+        block[:, :3] = part.center[sl]
+        if entity:
+            block[:, 14:] = part.thickness[sl]
+        best = block[:, 3:14]
+        for option in range(len(D4_AXIS_CHOICES)):
+            extent, rotation = d4_frame(part.extent[sl], part.rotation[sl], option)
+            candidate = np.concatenate(
+                (extent, rotation.transpose(0, 2, 1).reshape(len(block), 9)),
+                axis=1)
+            if option == 0:
+                best[:] = candidate
+                continue
+            undecided = np.ones(len(block), dtype=bool)
+            better = np.zeros(len(block), dtype=bool)
+            for column in range(candidate.shape[1]):
+                better |= undecided & (candidate[:, column] < best[:, column])
+                undecided &= candidate[:, column] == best[:, column]
+                if not undecided.any():
+                    break
+            best[better] = candidate[better]
+        # Both signed zeros denote the same stored numeric geometry.
+        block[block == 0.] = 0.
+    _check_cancelled(cancelled)
+    return keys
+
+
+def _canonical_unique_plates(part: _PlateSet, *, entity: bool,
+                             cancelled=None, return_inverse=False, ordered=None):
+    """Sorted exact representatives; optionally map each input row to its bank row.
+
+    The material integral can consume the same full entity keys/order as
+    raw-row matching and duplicate diagnosis. Midplanes retain their own
+    thickness-blind keys and stable original-row representatives.
+    """
+    if ordered is None:
+        keys = _canonical_plate_keys(part, entity=entity, cancelled=cancelled)
+        order = np.lexsort(keys.T[::-1])
+    else:
+        keys, order = ordered
+    _check_cancelled(cancelled)
+    count = len(keys)
+    if not count:
+        return (part, np.empty(0, dtype=np.intp)) if return_inverse else part
+    keep = np.ones(count, dtype=bool)
+    for start in range(1, count, _CANONICAL_PLATE_BLOCK):
+        _check_cancelled(cancelled)
+        end = min(start + _CANONICAL_PLATE_BLOCK, count)
+        keep[start:end] = np.any(
+            keys[order[start:end]] != keys[order[start-1:end-1]], axis=1)
+    ids = order[keep]
+    canonical = keys[ids]
+    original_rows = ids if part.original_rows is None else part.original_rows[ids]
+    _check_cancelled(cancelled)
+    bank = _PlateSet(
+        np.ascontiguousarray(canonical[:, :3]),
+        np.ascontiguousarray(canonical[:, 5:14].reshape(-1, 3, 3)
+                             .transpose(0, 2, 1)),
+        np.ascontiguousarray(canonical[:, 3:5]),
+        np.ascontiguousarray(canonical[:, 14:15]) if entity else part.thickness[ids],
+        original_rows)
+    if not return_inverse:
+        return bank
+    # The same exact equality and order define the representative and every
+    # raw member. No approximate lookup, second canonicalization or lost rows.
+    inverse = np.empty(count, dtype=np.intp)
+    inverse[order] = np.cumsum(keep, dtype=np.intp) - 1
+    _check_cancelled(cancelled)
+    return bank, inverse
+
+
+def _canonical_midplanes(part: _PlateSet, cancelled=None, *, return_inverse=False):
+    """Thickness is not part of a midplane identity or its integral."""
+    return _canonical_unique_plates(part, entity=False, cancelled=cancelled,
+                                    return_inverse=return_inverse)
+
+
+def _canonical_entities(part: _PlateSet, cancelled=None, *, ordered=None) -> _PlateSet:
+    """Full solid identity, including actual positive thickness.
+
+    In contrast to midplanes, different thicknesses at an identical
+    center/frame/extent remain different material sources. Only exactly
+    equal full keys are collapsed; cross-side identity is never collapsed.
+    """
+    return _canonical_unique_plates(part, entity=True, cancelled=cancelled,
+                                    ordered=ordered)
+
+
+def _ordered_entity_keys(part: _PlateSet, cancelled=None):
+    """Stable full-key order; retain all original rows for raw diagnostics."""
+    keys = _canonical_plate_keys(part, entity=True, cancelled=cancelled)
+    order = np.lexsort(keys.T[::-1])
+    _check_cancelled(cancelled)
+    return keys, order
+
+
+def _unit_axes(rotation):
+    """Normalize each stored axis for direction angles, never repair geometry."""
+    norm = np.hypot.reduce(rotation, axis=-2, keepdims=True)
+    if not np.isfinite(norm).all() or np.any(norm <= 0.):
+        raise GeometryEvaluationError("plate direction axis must have finite positive norm")
+    return rotation / norm
+
+
+def _aligned_pair_geometry(pred, ref, pi, ri, center_delta, option):
+    """Paired rows in raw geometry; D4 acts on the prediction, not reference.
+
+    Return the actual aligned full extent, corner difference vectors,
+    corner distances, and largest of the three unsigned direction angles.
+    All arrays are one bounded set of *corresponding* pairs; no D4 bank.
+    Center differences are formed independently of relative corner offsets.
+    The vectors will also serve the distinct near-duplicate normal test.
+    """
+    extent, pr = d4_frame(pred.extent[pi], pred.rotation[pi], option)
+    rr = ref.rotation[ri]
+    # Subtract corresponding half-axis vectors before summing the two
+    # signed contributions. This avoids both absolute-world cancellation
+    # and losing a thin dimension against an identical long dimension.
+    offsets = (half_dimensions(extent)[:, None, :] * pr[:, :, :2]
+               - half_dimensions(ref.extent[ri])[:, None, :] * rr[:, :, :2])
+    corners = center_delta[:, None, :] + (
+        offsets[:, None, :, :] * np.asarray(MIDPLANE_CORNER_SIGNS)[None, :, None, :]
+    ).sum(axis=-1)
+    distances = np.hypot.reduce(corners, axis=-1)
+    pu = _unit_axes(pr).transpose(0, 2, 1)
+    ru = _unit_axes(rr).transpose(0, 2, 1)
+    cross = np.hypot.reduce(np.cross(pu, ru), axis=-1)
+    dot = (pu * ru).sum(axis=-1)
+    angle = np.degrees(np.arctan2(cross, dot)).max(axis=-1)
+    if not np.isfinite(distances).all() or not np.isfinite(angle).all():
+        raise GeometryEvaluationError("non-finite plate correspondence geometry")
+    return extent, corners, distances, angle
+
+
+def _best_plate_alignment(pred, ref, pi, ri, center_delta, delta, cancelled=None):
+    """Minimax cost over legal D4 choices; exact ties keep the first choice."""
+    hp, hr = pred.thickness[pi, 0], ref.thickness[ri, 0]
+    thickness_cost = np.abs(hp - hr) / np.maximum(hp, hr)
+    cost = np.full(len(pi), np.inf, dtype=np.float64)
+    choice = np.full(len(pi), -1, dtype=np.int8)
+    for option in range(len(D4_AXIS_CHOICES)):
+        _check_cancelled(cancelled)
+        _, _, distances, angle = _aligned_pair_geometry(
+            pred, ref, pi, ri, center_delta, option)
+        e = distances.max(axis=-1)
+        legal = (e <= delta) & (angle <= _MATCH_AXIS_LIMIT_DEG)
+        # Divide only legal edges: large illegal distances need not form
+        # potentially overflowing dimensionless costs.
+        idx = np.flatnonzero(legal)
+        candidate = np.maximum.reduce((e[idx] / delta[idx],
+                                      angle[idx] / _MATCH_AXIS_LIMIT_DEG,
+                                      thickness_cost[idx]))
+        improve = candidate < cost[idx]
+        selected = idx[improve]
+        cost[selected] = candidate[improve]
+        choice[selected] = option
+    return cost, choice
+
+
+def _match_plate_pairs(pred, ref, epsilon, chunks, cancelled=None, *, orders=None):
+    """Maximal legal cardinality then minimal total legal cost.
+
+    Work on original rows in canonical-key order, never on unique integral
+    representatives. The smaller side supplies the rows. One host FP64
+    assignment matrix (including its dummy columns) is filled in bounded
+    tiles; only chosen edges are recomputed for the final D4 correspondence.
+    """
+    if orders is None:
+        # Standalone raw matching needs only the original-row permutations.
+        po = _ordered_entity_keys(pred, cancelled)[1]
+        ro = _ordered_entity_keys(ref, cancelled)[1]
+    else:
+        po, ro = orders
+    pred_rows = len(po) <= len(ro)
+    rows, cols = (po, ro) if pred_rows else (ro, po)
+    s, n = len(rows), len(cols)
+    penalty = s + 1.
+    matrix = np.empty((s, n + s), dtype=np.float64)
+    # Cap the pair tile independently of user-supplied resource block length.
+    block = min(chunks.plates, 256)
+    for a in range(0, s, block):
+        _check_cancelled(cancelled)
+        row = rows[a:a+block]
+        matrix[a:a+len(row), n:] = penalty
+        for b in range(0, n, block):
+            _check_cancelled(cancelled)
+            col = cols[b:b+block]
+            pi, ri = ((row[:, None], col[None, :]) if pred_rows else
+                      (col[None, :], row[:, None]))
+            center_delta = pred.center[pi] - ref.center[ri]
+            delta = np.minimum(epsilon, .1 * np.minimum(
+                pred.extent[pi].min(axis=-1), ref.extent[ri].min(axis=-1)))
+            if np.any(delta <= 0.):
+                raise GeometryEvaluationError("plate matching tolerance is not representable")
+            # Each center difference is the midpoint of two opposite corner
+            # differences. If a component alone exceeds delta, at least one
+            # corresponding corner must exceed it. Inclusive boundaries stay.
+            possible = np.all(np.abs(center_delta) <= delta[..., None], axis=-1)
+            tile = matrix[a:a+len(row), b:b+len(col)]
+            tile.fill(2. * penalty)
+            ii, jj = np.nonzero(possible)
+            if len(ii):
+                p, r = (row[ii], col[jj]) if pred_rows else (col[jj], row[ii])
+                cost, option = _best_plate_alignment(
+                    pred, ref, p, r, center_delta[ii, jj], delta[ii, jj], cancelled)
+                legal = option >= 0
+                tile[ii[legal], jj[legal]] = cost[legal]
+    _check_cancelled(cancelled)
+    row_idx, col_idx = linear_sum_assignment(matrix)
+    _check_cancelled(cancelled)
+    legal = col_idx < n
+    row_idx, col_idx = row_idx[legal], col_idx[legal]
+    if np.any(matrix[row_idx, col_idx] > 1.):
+        raise GeometryEvaluationError("assignment selected an illegal plate edge")
+    p, r = ((po[row_idx], ro[col_idx]) if pred_rows else
+            (po[col_idx], ro[row_idx]))
+    # The dense solver working set is no longer needed for diagnostics.
+    del matrix
+    return p, r
+
+
+def _plate_match_record(pred_count, ref_count, pairs):
+    """Per-object rates over all original rows, errors over actual pairs."""
+    m = len(pairs)
+    matched_predictions = {pair["prediction_index"] for pair in pairs}
+    matched_references = {pair["reference_index"] for pair in pairs}
+    record = dict(
+        matched_count=m, unmatched_prediction_count=pred_count-m,
+        unmatched_reference_count=ref_count-m,
+        precision=m/pred_count if pred_count else 0.,
+        recall=m/ref_count, f1=2*m/(pred_count+ref_count),
+        pairs=pairs,
+        unmatched_prediction_indices=[i for i in range(pred_count)
+                                      if i not in matched_predictions],
+        unmatched_reference_indices=[i for i in range(ref_count)
+                                     if i not in matched_references],
+    )
+    for name, mean_key in zip(PLATE_MATCH_ERRORS, PLATE_MATCH_MEAN_ERRORS, strict=True):
+        # Scale by the actual denominator first to avoid an otherwise
+        # unnecessary overflowing sum of large finite nonnegative errors.
+        if not m:
+            record[mean_key] = None
+            continue
+        # The scale-first path prevents overflow, but dividing a subnormal
+        # error before summing can erase every positive matched error.
+        # In that rare case sum the small terms in their original units.
+        peak = max(pair[name] for pair in pairs)
+        if 0. < peak and peak / m < np.finfo(np.float64).tiny:
+            mean = math.fsum(pair[name] for pair in pairs) / m
+        else:
+            mean = math.fsum(pair[name] / m for pair in pairs)
+        if peak > 0. and mean == 0.:
+            raise GeometryEvaluationError("positive mean matched plate error is not representable")
+        record[mean_key] = mean
+    return record
+
+
+def _plate_match(pred, ref, diameter, epsilon, chunks, cancelled=None, *, orders=None):
+    """Raw one-to-one D4 diagnosis, independent of both union integrals."""
+    if not len(pred):
+        return _plate_match_record(0, len(ref), [])
+    p, r = _match_plate_pairs(pred, ref, epsilon, chunks, cancelled, orders=orders)
+    pairs = []
+    # Recompute only selected edges, in original prediction-row order for
+    # easy lookup. Reuse precisely the same D4 chooser and aligned geometry.
+    order = np.argsort(p, kind="stable")
+    for a in range(0, len(order), min(chunks.plates, _CANONICAL_PLATE_BLOCK)):
+        _check_cancelled(cancelled)
+        idx = order[a:a+min(chunks.plates, _CANONICAL_PLATE_BLOCK)]
+        pi, ri = p[idx], r[idx]
+        cd = pred.center[pi] - ref.center[ri]
+        delta = np.minimum(epsilon, .1 * np.minimum(
+            pred.extent[pi].min(axis=-1), ref.extent[ri].min(axis=-1)))
+        cost, choices = _best_plate_alignment(pred, ref, pi, ri, cd, delta, cancelled)
+        if np.any(choices < 0):
+            raise GeometryEvaluationError("selected plate edge lost its legal alignment")
+        center_error = np.hypot.reduce(cd, axis=-1)
+        hp, hr = pred.thickness[pi, 0], ref.thickness[ri, 0]
+        thickness_error = np.abs(hp-hr)
+        records = [None] * len(pi)
+        for option in range(len(D4_AXIS_CHOICES)):
+            selected = np.flatnonzero(choices == option)
+            if not len(selected):
+                continue
+            i, j = pi[selected], ri[selected]
+            extent, _, distances, angle = _aligned_pair_geometry(
+                pred, ref, i, j, cd[selected], option)
+            size_error = np.abs(extent - ref.extent[j])
+            rel_size_error = size_error / ref.extent[j]
+            errors = np.column_stack((
+                center_error[selected], center_error[selected]/diameter,
+                distances.mean(axis=-1), angle,
+                size_error[:, 0], rel_size_error[:, 0],
+                size_error[:, 1], rel_size_error[:, 1],
+                thickness_error[selected], thickness_error[selected]/hr[selected],
+            ))
+            if not np.isfinite(errors).all():
+                raise GeometryEvaluationError("non-finite matched plate error")
+            for k, at in enumerate(selected):
+                records[at] = dict(
+                    prediction_index=int(pi[at]), reference_index=int(ri[at]),
+                    d4_index=option, cost=float(cost[at]),
+                    match_tolerance=float(delta[at]),
+                    max_corner_error=float(distances[k].max()),
+                    **dict(zip(PLATE_MATCH_ERRORS, map(float, errors[k]), strict=True)))
+        pairs.extend(records)
+    _check_cancelled(cancelled)
+    return _plate_match_record(len(pred), len(ref), pairs)
+
+
+def _near_duplicate(part, current, representatives, epsilon, cancelled=None):
+    """Same D4 must satisfy all three geometric guards.
+
+    The candidate list is in accepted-representative order. Relative corner
+    vectors come from the shared matching geometry, never world vertices.
+    The normal guard uses both actual stored unit normals (sign irrelevant).
+    """
+    cd = part.center[current] - part.center[representatives]
+    h = part.thickness[current, 0]
+    hr = part.thickness[representatives, 0]
+    short = np.minimum(part.extent[current].min(),
+                       part.extent[representatives].min(axis=-1))
+    delta = np.minimum(epsilon / 10., .01 * short)
+    possible = (np.all(np.abs(cd) <= delta[:, None], axis=-1)
+                & (np.abs(h-hr) / np.maximum(h, hr) <= .01))
+    candidates = np.flatnonzero(possible)
+    if not len(candidates):
+        return None
+    # Preserve accepted-order priority across D4 options. An earlier
+    # representative that matches a later option must beat a later one
+    # that matches the first option.
+    hits = np.zeros(len(candidates), dtype=bool)
+    for option in range(len(D4_AXIS_CHOICES)):
+        _check_cancelled(cancelled)
+        pending = np.flatnonzero(~hits)
+        if not len(pending):
+            break
+        idx = candidates[pending]
+        ri = representatives[idx]
+        pi = np.full(len(idx), current, dtype=np.intp)
+        _, vectors, distances, angles = _aligned_pair_geometry(
+            part, part, pi, ri, cd[idx], option)
+        close = np.flatnonzero((distances.max(axis=-1) <= delta[idx])
+                               & (angles <= 1.))
+        if not len(close):
+            continue
+        # D4 only flips the third column; absolute projections are
+        # unchanged. Normalize for physical distance, not to repair R.
+        pn = _unit_axes(part.rotation[pi[close]])[:, :, 2]
+        rn = _unit_axes(part.rotation[ri[close]])[:, :, 2]
+        v = vectors[close]
+        projection = np.maximum(
+            np.abs(np.einsum("nki,ni->nk", v, pn)).max(axis=-1),
+            np.abs(np.einsum("nki,ni->nk", v, rn)).max(axis=-1))
+        if not np.isfinite(projection).all():
+            raise GeometryEvaluationError("non-finite duplicate normal projection")
+        # Compare in units of the thinner full thickness. First reject
+        # projections > h_min, so division cannot overflow; no absolute
+        # tolerance floor and no underflowed 0.01*h_min threshold.
+        thinner = np.minimum(h, hr[idx[close]])
+        within = np.flatnonzero(projection <= thinner)
+        ok = within[projection[within] / thinner[within] <= .01]
+        hits[pending[close[ok]]] = True
+        if hits[0]:
+            break
+    matched = np.flatnonzero(hits)
+    return int(representatives[candidates[matched[0]]]) if len(matched) else None
+
+
+def _duplicate_record(count, pairs):
+    """Raw row identities; one record per extra, never one per matching edge."""
+    return dict(duplicate_protocol=DUPLICATE_PROTOCOL,
+                duplicate_extra_count=len(pairs),
+                duplicate_rate=len(pairs)/count if count else 0.,
+                duplicate_pairs=pairs)
+
+
+def _duplicate_diagnostics(pred, epsilon, chunks, cancelled=None, *, ordered=None):
+    """Greedy non-transitive whole-solid repeats, with bounded pair blocks.
+
+    Use canonical representations of every original row (only exact signed
+    axis permutations), so D4-equivalent encodings share the same numerical
+    comparison path. Equal keys are adjacent; reuse the previous decision
+    even if that row was rejected by an earlier accepted representative.
+    Rejected rows never become representatives.
+    """
+    if not len(pred):
+        return _duplicate_record(0, [])
+    keys, order = (_ordered_entity_keys(pred, cancelled)
+                   if ordered is None else ordered)
+    # Views of the full raw-row key bank, not the unique integration bank.
+    part = _PlateSet(keys[:, :3], keys[:, 5:14].reshape(-1, 3, 3).transpose(0, 2, 1),
+                     keys[:, 3:5], keys[:, 14:15])
+    accepted = np.empty(len(pred), dtype=np.intp)
+    size = 0
+    first_candidate = 0
+    pairs = []
+    previous = None
+    previous_representative = None
+    block = min(chunks.plates, _CANONICAL_PLATE_BLOCK)
+    for row in order:
+        _check_cancelled(cancelled)
+        row = int(row)
+        if previous is not None and np.array_equal(keys[row], keys[previous]):
+            representative = previous_representative
+        else:
+            representative = None
+            # Centers are ordered lexicographically, with x first. Once a
+            # representative is farther in x than the global corner cap,
+            # it can never match this or a later row. Use the actual
+            # difference, not a rounded world-coordinate search bound.
+            while (first_candidate < size and
+                   part.center[row, 0] - part.center[accepted[first_candidate], 0]
+                   > epsilon / 10.):
+                first_candidate += 1
+                if first_candidate % block == 0:
+                    _check_cancelled(cancelled)
+            for start in range(first_candidate, size, block):
+                _check_cancelled(cancelled)
+                representative = _near_duplicate(
+                    part, row, accepted[start:min(start+block, size)], epsilon, cancelled)
+                if representative is not None:
+                    break
+        if representative is None:
+            accepted[size] = row
+            size += 1
+            previous_representative = row
+        else:
+            pairs.append(dict(prediction_index=row, representative_index=representative))
+            previous_representative = representative
+        previous = row
+    _check_cancelled(cancelled)
+    pairs.sort(key=lambda pair: pair["prediction_index"])
+    return _duplicate_record(len(pred), pairs)
 
 
 def parameters_from_plates(plates: Sequence[Plate], *,
@@ -109,26 +586,10 @@ def parameters_from_plates(plates: Sequence[Plate], *,
     The reference must instead come directly from GeometryRecord.parameters.
     Empty generation has correctly shaped empty float64 fields.
     """
-    count = len(plates)
-    # Preserve one cancellation check per nonempty ADD, including before a
-    # potentially large allocation. Empty sequences require no conversion.
-    if count:
-        _check_cancelled(cancelled)
-    fields = {key: np.empty((count, *tail), dtype=np.float64)
-              for key, tail in _FIELD_SHAPES}
-    for index in range(count):
-        if index:
-            _check_cancelled(cancelled)
-        plate = plates[index]
-        plate.validate_shapes()
-        if plate.center.device.type != "cpu" or len(plate.center) != 1:
-            raise ValueError("expected one accepted CPU plate per ADD")
-        for key, value in plate.as_dict().items():
-            # NumPy assignment promotes the stored FP32 values directly.
-            # The final arrays own their storage, including for strided
-            # snapshots; no view into a source tensor survives conversion.
-            fields[key][index] = value.detach().numpy()[0]
-    return fields
+    arrays = snapshot_parameter_arrays(
+        plates, check_cancelled=(None if cancelled is None
+                                 else lambda: _check_cancelled(cancelled)))
+    return dict(zip(PLATE_FIELDS, arrays))
 
 
 def _finite(a, what):
@@ -150,9 +611,8 @@ _CORNER_BOUND_ROW = 256
 
 
 def _reference_corner_offsets(extent, rotation):
-    """Four rotated midplane offsets per board, in original sign order."""
-    uv = extent[:, None, :] * 0.5 * _MIDPLANE_SIGNS[None, :, :]
-    return _finite(np.einsum("nki,nji->nkj", uv, rotation[:, :, :2]),
+    """Shared cyclic offsets with the evaluation-specific finite guard."""
+    return _finite(midplane_corner_offsets(extent, rotation),
                    "reference midplane corner offsets")
 
 
@@ -213,7 +673,7 @@ def _reference_diameter(ref: _PlateSet, chunk: int, cancelled=None) -> float:
     _check_cancelled(cancelled)
     if not len(ref):
         raise GeometryEvaluationError("reference plates must be nonempty")
-    signs = len(_MIDPLANE_SIGNS)
+    signs = len(MIDPLANE_CORNER_SIGNS)
     count = len(ref) * signs
     chunk = min(chunk, math.isqrt(_CORNER_DENSE_MAX_PAIRS))
     block_count = (count + chunk - 1) // chunk
@@ -330,17 +790,6 @@ def _apply_local_transform(local, center_local, relative):
     return _finite(q, "local coordinates")
 
 
-def _local_coordinates(source_center, local, source_rotation, center, rotation):
-    """q = (c_source-c_target) @ R_t + local @ (R_s.T @ R_t).
-
-    Avoid forming absolute world points: source-local offsets can be much
-    smaller than a common translation. Keep center and local geometry in
-    FP64, with no tolerance, frame fitting, or compensated dot products.
-    """
-    return _apply_local_transform(
-        local, *_local_transform(source_center, source_rotation, center, rotation))
-
-
 def _local_box_residual(local, center_local, relative, half):
     """Signed FP64 box-face residuals in a bounded point/target block.
 
@@ -360,7 +809,9 @@ def _surface_distances(local, center_local, relative, half):
     """Distance to the finite target midplane rectangle, not its plane."""
     q = _local_box_residual(local, center_local, relative, half)
     np.maximum(q[..., :2], 0., out=q[..., :2])
-    return _finite(_norm3(q), "finite rectangle distance")
+    distance = np.hypot(q[..., 0], q[..., 1])
+    np.hypot(distance, q[..., 2], out=distance)
+    return _finite(distance, "finite rectangle distance")
 
 
 # Workspace policies, not limits on source samples or target plates.
@@ -562,7 +1013,7 @@ class _SurfaceDistance:
                 target.center[sl], target.rotation[sl])
             self.bank[0][sl] = center_local
             self.bank[1][sl] = relative
-            self.bank[2][sl] = target.extent[sl] * 0.5
+            self.bank[2][sl] = half_dimensions(target.extent[sl])
         _check_cancelled(cancelled)
 
     def nearest(self, local):
@@ -572,53 +1023,279 @@ class _SurfaceDistance:
             *self.bank, self.cancelled, plate_chunk=self.plate_chunk)
 
 
-def _surface_direction(source: _PlateSet, target: _PlateSet, *,
-                       g: int, epsilon: float, chunks: GeometryChunks,
-                       cancelled=None):
-    """Fixed midpoint quadrature, weighted by each source plate's area.
+# The coplanarity tolerance is an FP64 expression-relative roundoff
+# allowance, not an angular/length tolerance for merging nearby geometry.
+_COPLANAR_ROUNDOFF = 32. * np.finfo(np.float64).eps
 
-    Every plate uses g*g local midpoints. Grouping their equal weights by
-    plate gives A_i * mean(hits) and A_i * mean(distances). Only one point
-    chunk and one source's target transform bank are live at a time.
+
+def _roundoff_zero(value, products):
+    # Scaling each absolute term before summing avoids overflow of the
+    # absolute-product sum when the roundoff bound itself is representable.
+    bound = np.sum(np.abs(products) * _COPLANAR_ROUNDOFF, axis=-1)
+    return np.abs(value) <= bound
+
+
+def _center_in_plane(delta, normal):
+    """Test an actual center difference against one stored plane normal."""
+    products = delta * normal
+    value = np.sum(products, axis=-1)
+    zero = _roundoff_zero(value, products)
+    # A projection with strictly same-sign nonzero terms cannot cancel.
+    # Preserve that fact even if all products underflow to zero. In
+    # particular an axis-aligned nonzero normal gap is never merged.
+    active = (delta != 0.) & (normal != 0.)
+    negative = np.signbit(delta) != np.signbit(normal)
+    positive_term = (active & ~negative).any(axis=-1)
+    negative_term = (active & negative).any(axis=-1)
+    return zero & ~(positive_term ^ negative_term)
+
+
+def _coplanar_pairs(source_center, source_rotation, centers, rotations):
+    """Symmetric, pairwise plane test; no thickness, scale or transitivity.
+
+    Exact shared/opposite stored normals establish the direction relation
+    even for promoted FP32 frames. Otherwise test each cross component and
+    both pairs of in-plane axes with expression-relative FP64 allowances.
+    The actual center difference must lie in both planes in every case.
+    """
+    normal = source_rotation[:, 2]
+    normals = rotations[:, :, 2]
+    shared = ((normals == normal).all(axis=1)
+              | (normals == -normal).all(axis=1))
+    possible = shared.copy()
+    other = np.flatnonzero(~shared)
+    if len(other):
+        n = normals[other]
+        a = normal[[1, 2, 0]] * n[:, [2, 0, 1]]
+        b = normal[[2, 0, 1]] * n[:, [1, 2, 0]]
+        possible[other] = _roundoff_zero(
+            a - b, np.stack((a, b), axis=-1)).all(axis=1)
+    ids = np.flatnonzero(possible)
+    if len(ids):
+        delta = source_center - centers[ids]
+        possible[ids] = (_center_in_plane(delta, normal)
+                         & _center_in_plane(delta, normals[ids]))
+    ids = np.flatnonzero(possible & ~shared)
+    if len(ids):
+        frames = rotations[ids]
+        relative = _relative_frame(source_rotation, frames)
+        # _relative_frame honors exact stored axis permutations, including
+        # their orthogonality. For the remaining dot products the bound
+        # uses the actual absolute products, separately in each direction.
+        source_products = (source_rotation[:, :2].T[None]
+                           * frames[:, :, 2][:, None, :])
+        target_products = frames[:, :, :2].transpose(0, 2, 1) * normal
+        possible[ids] = (
+            _roundoff_zero(relative[:, :2, 2], source_products).all(axis=1)
+            & _roundoff_zero(relative[:, 2, :2], target_products).all(axis=1))
+    return possible
+
+
+class _SurfaceOwnership:
+    """First-cover membership against earlier finite rectangles on this side.
+
+    Prepare only real pairwise coplanar candidates, in bounded target slabs.
+    Each retained range is reused for all midpoint chunks of the source.
+    A source-local bounding box may reject disjoint rectangles, but only
+    an inclusive two-axis local membership test can remove a sample.
+    """
+
+    def __init__(self, source: _PlateSet, i: int, plate_chunk: int, cancelled):
+        self.cancelled = cancelled
+        self.blocks = []
+        center, rotation = source.center[i], source.rotation[i]
+        source_half = np.zeros(3, dtype=np.float64)
+        source_half[:2] = half_dimensions(source.extent[i])
+        step = min(plate_chunk, _SURFACE_BOUND_TARGETS, _SURFACE_DENSE_MAX_PAIRS)
+        for first in range(0, i, step):
+            _check_cancelled(cancelled)
+            sl = slice(first, min(first + step, i))
+            centers, frames = source.center[sl], source.rotation[sl]
+            ids = _coplanar_pairs(center, rotation, centers, frames)
+            if not ids.any():
+                continue
+            offset, relative = _local_transform(
+                center, rotation, centers[ids], frames[ids])
+            half = half_dimensions(source.extent[sl][ids])
+            # The existing outward-rounded box interval routine also works
+            # on two target coordinates. Ignore the target normal here:
+            # the separate symmetric pair test already established its plane.
+            offset, relative = offset[:, :2], relative[:, :, :2]
+            keep, _ = _material_candidates(
+                -source_half, source_half, offset, relative, half)
+            if keep.any():
+                self.blocks.append((offset[keep], relative[keep], half[keep]))
+        _check_cancelled(cancelled)
+
+    def owned_mask(self, local):
+        """Ownership in the original grid order, also usable on distances."""
+        owned = np.ones(len(local), dtype=bool)
+        for offset, relative, half in self.blocks:
+            _check_cancelled(self.cancelled)
+            remaining = np.flatnonzero(owned)
+            if not len(remaining):
+                break
+            height = max(1, _SURFACE_DENSE_MAX_PAIRS // len(half))
+            for start in range(0, len(remaining), height):
+                _check_cancelled(self.cancelled)
+                ids = remaining[start:start + height]
+                q = _local_box_residual(local[ids], offset, relative, half)
+                covered = (q <= 0.).all(axis=2).any(axis=1)
+                owned[ids[covered]] = False
+        _check_cancelled(self.cancelled)
+        return owned
+
+    def uncovered(self, local):
+        """Return only source-owned samples in their original grid order."""
+        return local[self.owned_mask(local)]
+
+
+def _surface_areas(source):
+    areas = source.extent[:, 0] * source.extent[:, 1]
+    if not np.isfinite(areas).all() or np.any(areas <= 0):
+        raise GeometryEvaluationError("surface areas must be finite and positive in float64")
+    return areas
+
+
+def _surface_direction(source: _PlateSet, target: _PlateSet, *,
+                       g: int, tolerances: tuple[float, float, float],
+                       chunks: GeometryChunks, cancelled=None, reference_hits=None):
+    """One first-cover area denominator for all three hits and distance.
+
+    Both source and target are the canonical unique midplane banks. Only
+    earlier same-side coplanar rectangles affect ownership; nearest distance
+    still queries the full opposite-side finite rectangle bank. A source
+    with no owned midpoints contributes zero, not its original area.
+
+    In the reference direction, collect one full-grid main-band hit count
+    per unique source. Its complete distance query is shared by the owned
+    area integral and the local diagnostic, even for a fully covered source.
+    The reverse direction retains the owned-only query.
     """
     _check_cancelled(cancelled)
-    areas = source.extent[:, 0] * source.extent[:, 1]
-    if np.any(areas <= 0.):
-        raise GeometryEvaluationError("surface areas must be positive in float64")
-    total_area = float(np.sum(areas, dtype=np.float64))
-    if not math.isfinite(total_area) or total_area <= 0.:
-        raise GeometryEvaluationError("surface total area must be finite and positive")
+    areas = _surface_areas(source)
 
     count = g * g
-    covered_area = np.empty_like(areas)
+    owned_area = np.empty_like(areas)
+    covered_area = np.empty((len(SURFACE_BANDS), len(source)), dtype=np.float64)
     distance_integral = np.empty_like(areas)
     for i, area in enumerate(areas):
-        hits = 0
+        owned = 0
+        full_hits = 0
+        hits = [0] * len(SURFACE_BANDS)
         distance_sum = np.float64(0.)
-        distance = _SurfaceDistance(source, i, target, chunks.plates, cancelled)
+        ownership = _SurfaceOwnership(source, i, chunks.plates, cancelled)
+        distance = None
         for start in range(0, count, chunks.points):
             index = np.arange(start, min(start + chunks.points, count), dtype=np.int64)
-            uv = np.column_stack((index // g, index % g)).astype(np.float64)
-            uv = ((uv + 0.5) / g - 0.5) * source.extent[i]
             local = np.zeros((len(index), 3), dtype=np.float64)
-            local[:, :2] = uv
+            uv = local[:, :2]
+            uv[:, 0] = index // g
+            uv[:, 1] = index % g
+            uv += 0.5
+            uv /= g
+            uv -= 0.5
+            uv *= source.extent[i]
+            del index, uv
+            mask = ownership.owned_mask(local)
+            owned_count = int(np.count_nonzero(mask))
+            owned += owned_count
+            if reference_hits is None and owned_count != len(local):
+                local = local[mask]
+            if not len(local):
+                continue
+            if distance is None:
+                distance = _SurfaceDistance(source, i, target, chunks.plates, cancelled)
             distances = distance.nearest(local)
-            hits += int(np.count_nonzero(distances <= epsilon))
+            if reference_hits is not None:
+                _finite(distances, "reference full-grid surface distances")
+                full_hits += int(np.count_nonzero(distances <= tolerances[1]))
+                if owned_count != len(distances):
+                    distances = distances[mask]
+            for band, tolerance in enumerate(tolerances):
+                hits[band] += int(np.count_nonzero(distances <= tolerance))
             distance_sum += np.sum(distances, dtype=np.float64)
-        # Multiply by the full area before dividing by the directional
-        # total; never weight plates equally or average point chunks equally.
-        covered_area[i] = area * (hits / count)
-        distance_integral[i] = area * (distance_sum / count)
-        del distance
+        # Use the full original grid count, not the number of owned samples.
+        # Hit weights are a literal subset of the same owned-area weights.
+        owned_area[i] = area * (owned / count)
+        if owned and owned_area[i] == 0.:
+            raise GeometryEvaluationError("positive owned surface area is not representable")
+        for band, n in enumerate(hits):
+            covered_area[band, i] = area * (n / count)
+            if n and covered_area[band, i] == 0.:
+                raise GeometryEvaluationError("positive covered surface area is not representable")
+        mean_over_grid = distance_sum / count
+        if distance_sum > 0. and mean_over_grid < np.finfo(np.float64).tiny:
+            # Avoid an underflowed intermediate mean when the absolute
+            # weighted distance itself is still representable.
+            dm, de = math.frexp(float(distance_sum))
+            am, ae = math.frexp(float(area))
+            distance_integral[i] = math.ldexp(dm * am / count, de + ae)
+        else:
+            distance_integral[i] = area * mean_over_grid
+        if distance_sum > 0. and distance_integral[i] == 0.:
+            raise GeometryEvaluationError("positive surface distance integral is not representable")
+        if reference_hits is not None:
+            reference_hits.append(full_hits)
+        del distance, ownership
 
-    # Identical reductions for the area and covered-area banks also keep
-    # full coverage exactly one without a final clamp or rounding repair.
-    coverage = float(np.sum(covered_area, dtype=np.float64) / total_area)
-    mean_distance = float(np.sum(distance_integral, dtype=np.float64) / total_area)
-    if not math.isfinite(coverage) or not math.isfinite(mean_distance):
-        raise GeometryEvaluationError("non-finite surface integral")
+    total_area = float(np.sum(owned_area, dtype=np.float64))
+    if not math.isfinite(total_area) or total_area <= 0:
+        raise GeometryEvaluationError("surface owned area must be finite and positive")
+    hit_areas = tuple(float(np.sum(row, dtype=np.float64)) for row in covered_area)
+    coverage = tuple(float(value / total_area) for value in hit_areas)
+    distance_total = float(np.sum(distance_integral, dtype=np.float64))
+    mean_distance = distance_total / total_area
+    if any(area > 0. and ratio == 0. for area, ratio in zip(hit_areas, coverage, strict=True)):
+        raise GeometryEvaluationError("positive surface coverage is not representable")
+    if distance_total > 0. and mean_distance == 0.:
+        raise GeometryEvaluationError("positive directional surface distance is not representable")
+    if not all(math.isfinite(c) and 0. <= c <= 1. for c in coverage) or not math.isfinite(mean_distance):
+        raise GeometryEvaluationError("invalid surface integral")
     _check_cancelled(cancelled)
     return coverage, mean_distance
+
+def _reference_coverage_record(areas, hits, g, cancelled=None):
+    """Full-grid hits in raw reference order and object-local area strata.
+
+    Every raw reference row has equal weight, including exact duplicate
+    midplanes. For observed areas, comparison with the lower middle order
+    statistic is exactly membership at/below the mathematical median:
+    no observed value lies strictly between the two middle values. This
+    also avoids overflow or rounded-up ties in an even-sized median.
+    """
+    _check_cancelled(cancelled)
+    n = len(areas)
+    count = g * g
+    if not n or len(hits) != n:
+        raise GeometryEvaluationError("reference coverage requires every raw reference row")
+    boundary = np.partition(areas, (n - 1) // 2)[(n - 1) // 2]
+    _check_cancelled(cancelled)
+    plates = []
+    totals = {name: 0 for name in REFERENCE_SIZE_GROUPS}
+    counts = dict(totals)
+    for i, (area, value) in enumerate(zip(areas, hits, strict=True)):
+        if i % _CANONICAL_PLATE_BLOCK == 0:
+            _check_cancelled(cancelled)
+        h = int(value)
+        if not 0 <= h <= count:
+            raise GeometryEvaluationError("invalid reference grid hit count")
+        plates.append(dict(hits=h, coverage=h / count))
+        name = "small" if area <= boundary else "large"
+        totals[name] += h
+        counts[name] += 1
+    groups = {
+        name: dict(count=counts[name],
+                   mean_coverage=(totals[name] / (counts[name] * count)
+                                  if counts[name] else None))
+        for name in REFERENCE_SIZE_GROUPS
+    }
+    _check_cancelled(cancelled)
+    return dict(
+        reference_coverage_protocol=REFERENCE_COVERAGE_PROTOCOL,
+        reference_plate_coverage=plates,
+        reference_equal_coverage=sum(totals.values()) / (n * count),
+        reference_size_groups=groups)
 
 
 # Material membership uses the same native FP64 local transform as surface
@@ -866,29 +1543,49 @@ class _MaterialMembership:
 
 
 def _material_size_bank(pred, ref, plate_chunk, cancelled):
-    """Joint-list half sizes and ordinary FP64 volumes, in bounded blocks.
+    """Physical half sizes and full FP64 volumes in canonical joint order.
 
-    Source points still use the original full dimensions, not reconstructed
-    dimensions from the half-size bank.
+    Use all three original full dimensions. For extreme products, avoid
+    avoidable intermediate under/overflow (or a subnormal area losing
+    significant bits) with a bounded mantissa/exponent calculation. The
+    final absolute volume must itself be representable, not just its ratio
+    to other volumes. No rescaled measure or imposed thickness floor.
     """
     _check_cancelled(cancelled)
     total = len(pred) + len(ref)
     half = np.empty((total, 3), dtype=np.float64)
     volumes = np.empty(total, dtype=np.float64)
+    tiny = np.finfo(np.float64).tiny
     for part, offset in ((pred, 0), (ref, len(pred))):
         for first in range(0, len(part), plate_chunk):
             _check_cancelled(cancelled)
             end = min(first + plate_chunk, len(part))
             sl = slice(first, end)
             dest = slice(offset + first, offset + end)
-            extent = part.extent[sl]
-            thickness = part.thickness[sl, 0]
-            np.multiply(extent, 0.5, out=half[dest, :2])
-            np.multiply(thickness, 0.5, out=half[dest, 2])
-            # V_i = L_i * W_i * h_i in the original units.
+            sizes = full_dimensions(part.extent[sl], part.thickness[sl])
+            with np.errstate(under="ignore"):
+                halves = half_dimensions(sizes)
+            # A subnormal dimension can have no exact positive half in
+            # FP64. A rounded half must not silently represent a different
+            # physical box from the full dimensions used for its weight.
+            if (not np.isfinite(halves).all() or np.any(halves <= 0.)
+                    or np.any(halves * 2. != sizes)):
+                raise GeometryEvaluationError(
+                    "material half dimensions must be representable and positive")
+            half[dest] = halves
             volume = volumes[dest]
-            np.multiply(extent[:, 0], extent[:, 1], out=volume)
-            np.multiply(volume, thickness, out=volume)
+            with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                area = sizes[:, 0] * sizes[:, 1]
+                np.multiply(area, sizes[:, 2], out=volume)
+                # Keep the established multiplication for ordinary area
+                # values. Recompute only rows whose intermediate product
+                # is not normal, before accepting or rejecting the volume.
+                extreme = (area < tiny) | ~np.isfinite(area)
+                if extreme.any():
+                    mantissa, exponent = np.frexp(sizes[extreme])
+                    volume[extreme] = np.ldexp(
+                        (mantissa[:, 0] * mantissa[:, 1]) * mantissa[:, 2],
+                        exponent.sum(axis=1))
             if not np.isfinite(volume).all() or np.any(volume <= 0.):
                 raise GeometryEvaluationError(
                     "material plate volume must be finite and positive")
@@ -896,12 +1593,14 @@ def _material_size_bank(pred, ref, plate_chunk, cancelled):
 
 
 def _volume_integral(pred: _PlateSet, ref: _PlateSet, *, samples: int,
-                     seed: int, chunks: GeometryChunks, cancelled=None) -> float:
+                     seed: int, chunks: GeometryChunks, cancelled=None,
+                     entity_orders=None) -> float:
     """Ordered first-cover union and intersection estimates, common points.
 
-    PCG64 is reset once per object; every source board consumes its original
-    K triples in order, including fully covered boards. A source sample
-    belongs to its own local box by construction.
+    Each side uses the exact canonical full-solid bank. PCG64 is reset once
+    per object; every unique source consumes K triples in canonical joint
+    order, including fully covered sources. A sample belongs to its own
+    local box by construction.
 
     With prediction boxes first, unique samples of a prediction board are
     already in the prediction union; only the reference union remains to
@@ -910,51 +1609,56 @@ def _volume_integral(pred: _PlateSet, ref: _PlateSet, *, samples: int,
     so they can contribute to the union but never to the intersection.
     This is the original first-cover estimator, not a new integration rule.
     """
+    pred_order, ref_order = ((None, None) if entity_orders is None else entity_orders)
+    pred = _canonical_entities(pred, cancelled, ordered=pred_order)
+    ref = _canonical_entities(ref, cancelled, ordered=ref_order)
+    del pred_order, ref_order, entity_orders
     split = len(pred)
     total = split + len(ref)
     half, volumes = _material_size_bank(pred, ref, chunks.plates, cancelled)
     rng = np.random.Generator(np.random.PCG64(derive_seed(seed, "eval_integral")))
     union_volume = np.empty(total, dtype=np.float64)
     intersection_volume = np.empty(total, dtype=np.float64)
-    # Production JSON/snapshot fields are C-contiguous. Preserve the old
-    # concatenation layout for unusual external strided/Fortran frames,
-    # rather than changing the traversal order of their float64 einsums.
-    if all(a.flags.c_contiguous for a in
-           (pred.center, pred.rotation, ref.center, ref.rotation)):
-        center, rotation = pred.center, pred.rotation
-        reference = (ref.center, ref.rotation)
-    else:
-        center = np.concatenate((pred.center, ref.center), axis=0)
-        rotation = np.concatenate((pred.rotation, ref.rotation), axis=0)
-        reference = None
+    # Canonical banks are contiguous, separate sides. Cross-boundary
+    # candidate ranges alone need to assemble both side frames.
+    center, rotation = pred.center, pred.rotation
+    reference = (ref.center, ref.rotation)
     for part, offset in ((pred, 0), (ref, split)):
         for j in range(len(part)):
             i = offset + j
             _check_cancelled(cancelled)
-            sizes = np.empty(3, dtype=np.float64)
-            sizes[:2] = part.extent[j]
-            sizes[2] = part.thickness[j, 0]
+            sizes = full_dimensions(part.extent[j], part.thickness[j])
             union_count = intersection_count = 0
             membership = _MaterialMembership(
                 center, rotation, half, i, chunks.plates, cancelled,
                 reference=reference)
             for start in range(0, samples, chunks.points):
-                # Even if every point is covered, consume exactly the original
-                # random block. Never skip a source board's RNG draws.
+                # Every canonical source consumes its complete fixed K,
+                # regardless of previous ownership or point chunk length.
                 _check_cancelled(cancelled)
                 n = min(chunks.points, samples-start)
-                local = (rng.random((n, 3), dtype=np.float64) - 0.5) * sizes
+                local = rng.random((n, 3), dtype=np.float64)
+                local -= 0.5
+                local *= sizes
                 unique = membership.uncovered(local, 0, i)
                 union_count += len(unique)
                 if i < split and len(unique):
                     intersection_count += len(unique) - len(
                         membership.uncovered(unique, split, total))
+                del local, unique
             # Neither candidate banks nor empty-range metadata cross source boards.
             del membership
             # Count over the entire board's K samples, including the actual
             # tail block. A covered board contributes zero, but still draws K.
             union_volume[i] = volumes[i] * (union_count / samples)
             intersection_volume[i] = volumes[i] * (intersection_count / samples)
+            # Count before weighting, so a tiny per-point weight need not
+            # be representable. A positive *aggregate* contribution that
+            # nevertheless rounds to zero is an actual FP64 measure error.
+            if ((union_count and union_volume[i] <= 0.)
+                    or (intersection_count and intersection_volume[i] <= 0.)):
+                raise GeometryEvaluationError(
+                    "positive material contribution is not representable")
 
     # Identical native FP64 reductions preserve an identical union and
     # intersection exactly (IoU=1), without clipping or exponent recovery.
@@ -962,9 +1666,11 @@ def _volume_integral(pred: _PlateSet, ref: _PlateSet, *, samples: int,
     intersection = np.sum(intersection_volume, dtype=np.float64)
     if not np.isfinite(union) or union <= 0.:
         raise GeometryEvaluationError("material union estimate must be finite and positive")
-    if not np.isfinite(intersection):
-        raise GeometryEvaluationError("non-finite material intersection estimate")
+    if not np.isfinite(intersection) or not 0.0 <= intersection <= union:
+        raise GeometryEvaluationError("material intersection estimate must be within the union")
     iou = float(intersection / union)
+    if intersection > 0.0 and iou == 0.0:
+        raise GeometryEvaluationError("positive material IoU is not representable")
     _check_cancelled(cancelled)
     return iou
 
@@ -982,7 +1688,87 @@ def _validate_rules(rules: Mapping):
         raise ValueError("volume_iou must be boolean")
 
 
-def failed_geometry_metrics(rules: Mapping, *, status: str) -> dict:
+def surface_tolerance_ratios(rules: Mapping) -> tuple:
+    """Fixed derived bands; an unrepresentable ratio is null in failure reports."""
+    r = float(rules["surface_tolerance_ratio"])
+    values = (r * 0.5, r, r * 2.)
+    return tuple(v if math.isfinite(v) and v > 0. else None for v in values)
+
+
+@dataclass
+class ReferenceScale:
+    """Per-object evidence, committed only after each FP64 measure is known.
+
+    This contains no prediction, partial diameter bound, or observation proxy.
+    A caller may retain it across an exception without retaining the scorer's
+    reference banks or accepting any partial prediction quality.
+    """
+    diameter: float | None = None
+    tolerances: tuple = (None, None, None)
+
+    def fields(self):
+        return dict(reference_diameter=self.diameter,
+                    surface_tolerance=self.tolerances[1])
+
+
+def _prepare_reference(reference, rules, chunks, cancelled, scale, *,
+                       return_inverse):
+    """Shared reference geometry and exact scale for all evaluation paths."""
+    ref = _PlateSet.read(reference, reference=True)
+    canonical = _canonical_midplanes(ref, cancelled, return_inverse=return_inverse)
+    if return_inverse:
+        surface_ref, inverse = canonical
+    else:
+        surface_ref, inverse = canonical, None
+    # Commit the completed diameter before deriving any tolerance. A failed
+    # corner search has no reliable diameter, even if it found a lower bound.
+    scale.diameter = _reference_diameter(surface_ref, chunks.corners, cancelled)
+    ratios = surface_tolerance_ratios(rules)
+    bands = tuple(r * scale.diameter if r is not None else None for r in ratios)
+    scale.tolerances = tuple(t if t is not None and math.isfinite(t) and t > 0.
+                             else None for t in bands)
+    # Keep independently representable bands even if another band fails.
+    if any(r is None for r in ratios):
+        raise GeometryEvaluationError("surface tolerance ratio band is not finite and positive")
+    if any(t is None for t in scale.tolerances):
+        raise GeometryEvaluationError("surface tolerance band is not finite and positive")
+    _check_cancelled(cancelled)
+    return ref, surface_ref, inverse
+
+
+def measure_reference_scale(reference: Mapping, rules: Mapping, *,
+                            scale: ReferenceScale,
+                            chunks: GeometryChunks = _DEFAULT_CHUNKS,
+                            cancelled=None) -> None:
+    """Reference-only path for a failed input/generation/prediction conversion.
+
+    No prediction bank, coverage, material integral or decomposition
+    diagnostic is constructed. Do not retry a failed reference calculation.
+    """
+    _validate_rules(rules)
+    _check_cancelled(cancelled)
+    try:
+        with np.errstate(over="raise", divide="raise", invalid="raise", under="ignore"):
+            _prepare_reference(reference, rules, chunks, cancelled, scale,
+                               return_inverse=False)
+    except (FloatingPointError, OverflowError) as exc:
+        raise GeometryEvaluationError(f"float64 geometry arithmetic failed: {exc}") from exc
+
+
+def _surface_records(rules, tolerances=(None, None, None),
+                     forward=(0., 0., 0.), reverse=(0., 0., 0.)):
+    """Single row contract for scored, empty and failed geometry."""
+    records = []
+    for ratio, tolerance, C, Q in zip(surface_tolerance_ratios(rules),
+                                      tolerances, forward, reverse, strict=True):
+        lo, hi = min(C, Q), max(C, Q)
+        F = lo * (2.0 / (1.0 + lo / hi)) if hi else 0.0
+        records.append(dict(ratio=ratio, tolerance=tolerance, C=C, Q=Q, F=F))
+    return records
+
+
+def failed_geometry_metrics(rules: Mapping, *, status: str,
+                            scale: ReferenceScale | None = None) -> dict:
     """Common zero/null failure record for independent and fixed evaluation.
 
     Termination and board counts are owned by the caller, not inferred from
@@ -991,13 +1777,23 @@ def failed_geometry_metrics(rules: Mapping, *, status: str) -> dict:
     if status not in ("empty_prediction", "generation_failed", "input_error",
                       "numerical_error", "resource_error", "runtime_error"):
         raise ValueError("invalid failed geometry status")
+    scale = ReferenceScale() if scale is None else scale
     result = {
         "geometry_status": status,
+        "surface_protocol": SURFACE_PROTOCOL,
+        "surface_by_tolerance": _surface_records(rules, scale.tolerances),
         "C": 0.0, "Q": 0.0, "F": 0.0,
         "mean_distance": None, "mean_normalized_distance": None,
-        "reference_diameter": None, "surface_tolerance": None,
+        **scale.fields(),
+        "plate_match_protocol": PLATE_MATCH_PROTOCOL, "plate_match": None,
+        "duplicate_protocol": DUPLICATE_PROTOCOL, "duplicate_extra_count": None,
+        "duplicate_rate": None, "duplicate_pairs": None,
+        "reference_coverage_protocol": REFERENCE_COVERAGE_PROTOCOL,
+        "reference_equal_coverage": 0.0,
+        "reference_plate_coverage": None, "reference_size_groups": None,
     }
     if rules["volume_iou"]:
+        result["material_protocol"] = MATERIAL_PROTOCOL
         result["volume_iou"] = 0.0
     return result
 
@@ -1005,22 +1801,22 @@ def failed_geometry_metrics(rules: Mapping, *, status: str) -> dict:
 def evaluate_geometry(prediction: Mapping, reference: Mapping, rules: Mapping,
                       *, termination: str | None = None,
                       chunks: GeometryChunks = _DEFAULT_CHUNKS,
-                      cancelled=None) -> dict:
+                      cancelled=None, scale: ReferenceScale | None = None) -> dict:
     """Evaluate the same geometry for generated snapshots and independent JSON.
 
     `termination=None` denotes pure geometry (no EOS assumption).
     Non-EOS and empty predictions receive zero/null metrics without scoring
     the partial geometry. A reference diameter is still checked. A geometry
-    numeric failure raises GeometryEvaluationError; the evaluator can record
-    a failed sample while retaining its actual generation termination.
+    numeric failure raises GeometryEvaluationError; an optional fresh scale
+    retains completed reference-only evidence even when later scoring fails.
     """
     return _evaluate_geometry(prediction, reference, rules, termination=termination,
-                              chunks=chunks, cancelled=cancelled)
+                              chunks=chunks, cancelled=cancelled, scale=scale)
 
 
 def _evaluate_geometry(prediction, reference, rules, *, termination=None,
                        chunks=_DEFAULT_CHUNKS, cancelled=None,
-                       validated_failed_prediction=False):
+                       validated_failed_prediction=False, scale=None):
     # Only the strict independent JSON reader can establish that an omitted
     # prediction was fully validated. Keep the public mapping API unchanged.
     if validated_failed_prediction and (
@@ -1033,39 +1829,87 @@ def _evaluate_geometry(prediction, reference, rules, *, termination=None,
     _check_cancelled(cancelled)
     if termination is not None and (type(termination) is not str or not termination):
         raise ValueError("termination must be a nonempty string or None")
+    scale = ReferenceScale() if scale is None else scale
+    non_eos = termination is not None and termination != "eos"
     try:
         with np.errstate(over="raise", divide="raise", invalid="raise", under="ignore"):
+            # Establish reference evidence independently and before touching
+            # prediction parameters. Non-EOS never needs an inverse map.
+            ref, surface_ref, reference_inverse = _prepare_reference(
+                reference, rules, chunks, cancelled, scale, return_inverse=not non_eos)
+            diameter, tolerances = scale.diameter, scale.tolerances
+            epsilon = tolerances[1]
             pred = None if validated_failed_prediction else _PlateSet.read(prediction)
-            ref = _PlateSet.read(reference, reference=True)
-            diameter = _reference_diameter(ref, chunks.corners, cancelled)
-            epsilon = float(rules["surface_tolerance_ratio"]) * diameter
-            if not math.isfinite(epsilon) or epsilon <= 0:
-                raise GeometryEvaluationError("surface tolerance is not finite and positive")
-            if termination is not None and termination != "eos":
-                result = failed_geometry_metrics(rules, status="generation_failed")
+            if non_eos:
+                result = failed_geometry_metrics(rules, status="generation_failed", scale=scale)
             elif len(pred) == 0:
-                result = failed_geometry_metrics(rules, status="empty_prediction")
+                result = failed_geometry_metrics(rules, status="empty_prediction", scale=scale)
+                result["plate_match"] = _plate_match_record(0, len(ref), [])
+                result.update(_duplicate_record(0, []))
+                result.update(_reference_coverage_record(
+                    _surface_areas(ref), [0] * len(ref),
+                    rules["surface_grid_size"], cancelled))
             else:
                 g = rules["surface_grid_size"]
-                C, d_forward = _surface_direction(
-                    ref, pred, g=g, epsilon=epsilon, chunks=chunks, cancelled=cancelled)
-                Q, d_reverse = _surface_direction(
-                    pred, ref, g=g, epsilon=epsilon, chunks=chunks, cancelled=cancelled)
-                # Algebraically equivalent harmonic mean with a safe
-                # denominator, including the C=Q=0 case.
-                lo, hi = min(C, Q), max(C, Q)
-                F = lo * (2.0 / (1.0 + lo / hi)) if hi else 0.0
-                mean_distance = (d_forward + d_reverse) * 0.5
+                surface_pred = _canonical_midplanes(pred, cancelled)
+                reference_hits = []
+                forward, d_forward = _surface_direction(
+                    surface_ref, surface_pred, g=g, tolerances=tolerances,
+                    chunks=chunks, cancelled=cancelled, reference_hits=reference_hits)
+                local_coverage = _reference_coverage_record(
+                    _surface_areas(ref),
+                    [reference_hits[i] for i in reference_inverse], g, cancelled)
+                reverse, d_reverse = _surface_direction(
+                    surface_pred, surface_ref, g=g, tolerances=tolerances,
+                    chunks=chunks, cancelled=cancelled)
+                bands = _surface_records(rules, tolerances, forward, reverse)
+                main = bands[1]
+                # Both directional means are nonnegative. Only split
+                # the multiplication when the ordinary sum would overflow,
+                # so ordinary scores and subnormal addition keep their path.
+                if d_forward > np.finfo(np.float64).max - d_reverse:
+                    mean_distance = d_forward * .5 + d_reverse * .5
+                else:
+                    mean_distance = (d_forward + d_reverse) * .5
+                normalized_distance = mean_distance / diameter
+                if ((d_forward > 0. or d_reverse > 0.) and mean_distance == 0.) or (
+                        mean_distance > 0. and normalized_distance == 0.):
+                    raise GeometryEvaluationError("positive bidirectional surface distance is not representable")
                 result = {
-                    "geometry_status": "scored", "C": C, "Q": Q, "F": F,
+                    "geometry_status": "scored",
+                    "surface_protocol": SURFACE_PROTOCOL,
+                    "plate_match_protocol": PLATE_MATCH_PROTOCOL,
+                    "surface_by_tolerance": bands,
+                    "C": main["C"], "Q": main["Q"], "F": main["F"],
                     "mean_distance": mean_distance,
-                    "mean_normalized_distance": mean_distance / diameter,
+                    "mean_normalized_distance": normalized_distance,
+                    **local_coverage,
                 }
+                # Material builds its own full-solid bank from the raw
+                # rows, never from the thickness-blind midplane bank.
+                del surface_pred, surface_ref, reference_inverse, reference_hits
+                # The same stable full-key raw order serves material identity,
+                # matching and duplicate diagnosis, but none of the raw-row
+                # consumers uses the unique material representatives.
+                pred_order = _ordered_entity_keys(pred, cancelled)
+                ref_order = _ordered_entity_keys(ref, cancelled)
                 if rules["volume_iou"]:
+                    result["material_protocol"] = MATERIAL_PROTOCOL
                     result["volume_iou"] = _volume_integral(
                         pred, ref, samples=rules["volume_samples_per_plate"],
-                        seed=rules["seed"], chunks=chunks, cancelled=cancelled)
-            result.update(reference_diameter=diameter, surface_tolerance=epsilon)
+                        seed=rules["seed"], chunks=chunks, cancelled=cancelled,
+                        entity_orders=(pred_order, ref_order))
+                # Matching needs only reference row order, not its full keys.
+                ref_indices = ref_order[1]
+                del ref_order
+                result["plate_match"] = _plate_match(
+                    pred, ref, diameter, epsilon, chunks, cancelled,
+                    orders=(pred_order[1], ref_indices))
+                del ref_indices
+                result.update(_duplicate_diagnostics(
+                    pred, epsilon, chunks, cancelled, ordered=pred_order))
+                del pred_order
+            result.update(scale.fields())
             for key, value in result.items():
                 if isinstance(value, float) and not math.isfinite(value):
                     raise GeometryEvaluationError(f"non-finite metric {key}")
@@ -1076,18 +1920,31 @@ def _evaluate_geometry(prediction, reference, rules, *, termination=None,
 
 
 def run_json_evaluation(*, config: Path, prediction: Path,
-                        reference: Path, output: Path, export_reference: bool = False) -> None:
+                        reference: Path, output: Path, export_reference: bool = False,
+                        cancelled=None) -> dict:
     """Independent evaluation, no database, weights, scan, or training config.
 
     Reference PLY is an explicit optional diagnostic, preserving original
     float64 geometry; it is never used in scoring.
     """
+    if cancelled is not None and not callable(cancelled):
+        raise TypeError("cancelled must be callable or None")
     with reserve_evaluation_directory(output) as output:
+        _check_cancelled(cancelled)
         rules = load_json_evaluation_config(config)
+        _check_cancelled(cancelled)
         parameters, document, prediction_count = _read_evaluation_prediction(prediction)
+        _check_cancelled(cancelled)
         ref = read_geometry_json(reference, reference=True, retain_patches=False)
         termination = document.get("termination")
         record = {
+            "evaluation_mode": "geometry",
+            "evaluation_protocol": GEOMETRY_PAIR_PROTOCOL,
+            "ranking_protocol": None,
+            "protocol_relation": "not_applicable",
+            "protocol_differences": [],
+            "geometry_protocols": geometry_protocols(rules),
+            "device": "cpu",
             "prediction": str(Path(prediction).resolve()),
             "reference": str(Path(reference).resolve()),
             "generation": document.get("generation"),
@@ -1095,23 +1952,48 @@ def run_json_evaluation(*, config: Path, prediction: Path,
             "prediction_plate_count": prediction_count,
             "reference_plate_count": len(ref.parameters["center"]),
             "evaluation_rules": rules,
+            "evaluation_purpose": "geometry_only",
+            "formal_best_eligible": False,
         }
         if rules["volume_iou"]:
             record["eval_integral_seed"] = derive_seed(rules["seed"], "eval_integral")
+        scale = ReferenceScale()
+        started = perf_counter()
         try:
             if parameters is None:
                 record.update(_evaluate_geometry(
                     None, ref.parameters, rules, termination=termination,
-                    validated_failed_prediction=True))
+                    validated_failed_prediction=True, scale=scale, cancelled=cancelled))
             else:
                 record.update(evaluate_geometry(parameters, ref.parameters, rules,
-                                                termination=termination))
-        except GeometryEvaluationError as exc:
-            # Preserve actual EOS metadata even when geometry cannot be scored.
-            record.update(failed_geometry_metrics(rules, status="numerical_error"))
-            record.update(error_type=type(exc).__name__, error_message=str(exc))
-            write_json_result(output / "metrics.json", record)
+                                                termination=termination, scale=scale,
+                                                cancelled=cancelled))
+            _check_cancelled(cancelled)
+        except (Exception, KeyboardInterrupt) as exc:
+            # A failed integral or allocation must not erase completed
+            # reference evidence or the actual generation termination.
+            status = ("numerical_error" if isinstance(exc, GeometryEvaluationError)
+                      else classify_execution_error(exc, torch.device("cpu"))[0])
+            if status == "cancelled":
+                record["evaluation_cancelled"] = True
+                status = "runtime_error"
+            record.update(failed_geometry_metrics(rules, status=status, scale=scale))
+            elapsed = perf_counter() - started
+            record.update(status="cancelled" if isinstance(exc, KeyboardInterrupt) else "aborted",
+                          error_type=type(exc).__name__, error_message=str(exc),
+                          error_notes=list(getattr(exc, "__notes__", ())),
+                          geometry_seconds=elapsed, evaluation_seconds=elapsed)
+            try:
+                write_json_result(output / "metrics.json", record)
+            except BaseException as publication_error:
+                exc.add_note(f"failure report publication also failed: {publication_error!r}")
             raise
+        record["geometry_seconds"] = perf_counter() - started
+        # The final cancellation check above is the pre-publication boundary.
+        # Once optional PLY/metrics publication starts, do not split it on the
+        # first cooperative request. Native I/O errors still propagate.
         if export_reference:
             write_plate_ply(output / "reference.ply", ref.parameters)
+        record.update(status="completed", evaluation_seconds=perf_counter() - started)
         write_json_result(output / "metrics.json", record)
+        return record

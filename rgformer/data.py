@@ -1,12 +1,13 @@
-"""Read-only snapshot access, deterministic space sampling and loaders.
+"""Read-only snapshot access, complete XYZ reading and loaders.
 
 The dataset never enumerates the snapshot. Geometry quality and normalization
-are the data provider's responsibility (DATA_SPEC v1.1.1).
+are the data provider's responsibility (see docs/data-spec.md).
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
 from collections import OrderedDict
+from contextlib import contextmanager
 from copy import copy
 from functools import partial
 from itertools import chain
@@ -15,20 +16,21 @@ import json
 import math
 import os
 import stat
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import random
 import re
 import sqlite3
-from typing import NamedTuple
+from typing import BinaryIO, Iterator
+from traceback import clear_frames
 
 import numpy as np
 import torch
-from torch.utils.data import DataLoader, Dataset, Sampler
+from torch.utils.data import DataLoader, Dataset, Sampler, get_worker_info
 
-from ._precision import fp32
-
-from .runtime_errors import classify_execution_error
-from .numeric_contract import MAX_SEED
+from .runtime_errors import classify_execution_error, restore_actions
+from .numeric_contract import MAX_SEED, round_positive_fp32
+from .geometry import (GEOMETRY_METADATA, PLATE_FIELDS, PLATE_FIELD_SHAPES,
+                       PLATE_SIZE_FIELDS)
 
 
 class DataError(ValueError):
@@ -40,6 +42,11 @@ class SnapshotIdentityError(DataError):
 
     Unlike a bad scan/reference path, this is an overall evaluation failure.
     """
+
+
+def valid_sample_id(value) -> bool:
+    """A nonempty SQLite text identity, with no embedded NUL."""
+    return type(value) is str and bool(value) and "\x00" not in value
 
 
 def _integer(value, name, minimum=0, maximum=None):
@@ -66,422 +73,61 @@ def seed_model_rng(seed: int) -> None:
     torch.manual_seed(seed)
 
 
-class SpaceSample(NamedTuple):
-    points: torch.Tensor
-    mask: torch.Tensor
-    indices: torch.Tensor
+def capture_model_rng(device: torch.device | str) -> dict:
+    """Independent, CPU, weights_only-compatible main-process RNG snapshot.
 
-
-# Large CPU scans keep one numeric grid bank and one stable permutation.
-# Bounded run workspaces are independent of the configured output capacity.
-_CPU_GRID_BUILD_MIN_POINTS = 262144
-_CPU_GRID_BUILD_BLOCK_POINTS = 65536
-_CPU_REPRESENTATIVE_MIN_POINTS = 262144
-_CPU_REPRESENTATIVE_BLOCK_POINTS = 65536
-
-
-def _sampling_grid_block(xyz, scale):
-    """Integral-valued numeric keys; no signed-integer encoding limit."""
-    if not bool(torch.isfinite(xyz).all()):
-        raise DataError("non-finite sampling coordinates")
-    # Multiplying by resolution / 2 avoids an unnecessary intermediate
-    # overflow. For ordinary FP32 coordinates this is the specified floor.
-    keys = torch.floor(xyz * scale)
-    finite = torch.isfinite(keys)
-    if bool(finite.all()):
-        return keys
-    # A finite FP32 coordinate can produce a grid key outside FP32.
-    # Widen only the overflowing keys, without changing ordinary keys or
-    # imposing a coordinate range. This is native arithmetic, not a packed
-    # integer or exact-rounding backend.
-    wide = torch.floor(xyz.double() * scale)
-    if not bool(torch.isfinite(wide).all()):
-        raise DataError("non-finite sampling grid keys")
-    return torch.where(finite, keys.double(), wide)
-
-
-def _sampling_grid(xyz, grid_resolution):
-    scale = grid_resolution / 2
-    if xyz.device.type != "cpu" or xyz.shape[0] < _CPU_GRID_BUILD_MIN_POINTS:
-        return _sampling_grid_block(xyz, scale)
-    grid = torch.empty_like(xyz, dtype=torch.float32)
-    for lo in range(0, len(xyz), _CPU_GRID_BUILD_BLOCK_POINTS):
-        hi = min(lo + _CPU_GRID_BUILD_BLOCK_POINTS, len(xyz))
-        keys = _sampling_grid_block(xyz[lo:hi], scale)
-        if keys.dtype != grid.dtype and grid.dtype == torch.float32:
-            wide = torch.empty_like(grid, dtype=torch.float64)
-            wide[:lo].copy_(grid[:lo])
-            grid = wide
-        grid[lo:hi].copy_(keys)
-    return grid
-
-
-def _stable_xyz_order(xyz):
-    """Numeric XYZ lexicographic order, with original position as last tie."""
-    if xyz.device.type == "cpu":
-        a = xyz.numpy()
-        return torch.from_numpy(np.lexsort((a[:, 2], a[:, 1], a[:, 0])))
-    order = torch.arange(len(xyz), device=xyz.device)
-    for axis in (2, 1, 0):
-        order = order[torch.argsort(xyz[order, axis], stable=True)]
-    return order
-
-
-def _stable_point_order(xyz, grid):
-    """Order by (grid_x, grid_y, grid_z, x, y, z, source position)."""
-    if xyz.device.type == "cpu":
-        a, k = xyz.numpy(), grid.numpy()
-        # lexsort is stable, compares numeric values (including signed zero),
-        # and returns one permutation without encoded composite keys.
-        return torch.from_numpy(np.lexsort(
-            (a[:, 2], a[:, 1], a[:, 0], k[:, 2], k[:, 1], k[:, 0])))
-    order = _stable_xyz_order(xyz)
-    for axis in (2, 1, 0):
-        order = order[torch.argsort(grid[order, axis], stable=True)]
-    return order
-
-
-def _grid_distances(points, grid, grid_resolution):
-    """Native squared distance to the cell center, ordinarily FP32."""
-    centers = (grid.float() + 0.5) * 2 / grid_resolution
-    width = 2 / grid_resolution
-    dist2 = (points - centers).square().sum(dim=-1)
-    finite = torch.isfinite(dist2)
-    if bool(finite.all()):
-        return dist2
-    # Very large finite coordinates may overflow a FP32 center or square.
-    # Compute just those distances with ordinary wider arithmetic. Finite
-    # FP32 distances, including ties, retain their original values.
-    bad = ~finite
-    wide_centers = (grid[bad].double() + 0.5) * width
-    wide = (points[bad].double() - wide_centers).square().sum(dim=-1)
-    if not bool(torch.isfinite(wide).all()):
-        raise DataError("non-finite distance to sampling grid center")
-    result = dist2.double()
-    result[bad] = wide
-    return result
-
-
-def _grid_representatives(points, grid, groups, group_count, grid_resolution):
-    """First stable position attaining the minimum distance in each group."""
-    dist2 = _grid_distances(points, grid, grid_resolution)
-    n = len(points)
-    minima = dist2.new_full((group_count,), float("inf"))
-    minima.scatter_reduce_(0, groups, dist2, reduce="amin", include_self=True)
-    pos = torch.arange(n, device=points.device)
-    candidate = torch.where(dist2 == minima[groups], pos, n)
-    representatives = pos.new_full((group_count,), n)
-    representatives.scatter_reduce_(0, groups, candidate, reduce="amin",
-                                     include_self=True)
-    return representatives
-
-
-def _cpu_grid_run_representatives(xyz, grid, order, first, lengths, grid_resolution):
-    """Reduce selected complete sorted runs in bounded record blocks.
-
-    A run can cross any number of blocks. Compare its block minima by
-    distance, updating only on strict improvement; an equal minimum always
-    retains the earlier stable position. Singleton runs require no geometry.
+    DataLoader workers and draw generators are deliberately not included.
+    The dataset has no stochastic transforms; its queued work is disposable.
     """
-    result = first.clone()
-    multi = np.flatnonzero(lengths.numpy() > 1)
-    if not multi.size:
-        return result
-    # Only one run can continue across a block boundary. Keep its
-    # minimum as a scalar and write completed winners straight to the output,
-    # rather than allocating global start/distance/winner banks.
-    starts = first.numpy()
-    output = result.numpy()
-    prefix = np.empty(multi.size + 1, dtype=np.int64)
-    prefix[0] = 0
-    np.cumsum(lengths.numpy()[multi], out=prefix[1:])
-    previous_min = float("inf")
-    n = len(order)
-    block = _CPU_REPRESENTATIVE_BLOCK_POINTS
-    total = int(prefix[-1])
-    for lo in range(0, total, block):
-        hi = min(lo + block, total)
-        begin = int(np.searchsorted(prefix, lo, side="right")) - 1
-        end = int(np.searchsorted(prefix, hi - 1, side="right"))
-        runs = multi[begin:end]
-        spans = (np.minimum(prefix[begin + 1:end + 1], hi)
-                 - np.maximum(prefix[begin:end], lo))
-        offsets = np.cumsum(spans) - spans
-        positions = (np.arange(lo, hi, dtype=np.int64)
-                     + np.repeat(starts[runs] - prefix[begin:end], spans))
-        source = order[torch.from_numpy(positions)]
-        distances = _grid_distances(xyz[source], grid[source],
-                                    grid_resolution).numpy()
-        minima = np.minimum.reduceat(distances, offsets)
-        winners = np.minimum.reduceat(
-            np.where(distances == np.repeat(minima, spans), positions, n), offsets)
-        # A continuing run retains its earlier winner on an equal distance.
-        # Keep the carried minimum in Python float (also covers FP64 fallback).
-        keep_first = lo > prefix[begin] and previous_min <= float(minima[0])
-        if keep_first:
-            winners[0] = output[runs[0]]
-        output[runs] = winners
-        if not (keep_first and len(runs) == 1):
-            previous_min = float(minima[-1])
-    return result
+    device = torch.device(device)
+    algorithm, keys, position, has_gauss, cached_gaussian = np.random.get_state()
+    return {
+        "python": random.getstate(),
+        "numpy": (algorithm, keys.tolist(), int(position), int(has_gauss),
+                  float(cached_gaussian)),
+        "torch_cpu": torch.get_rng_state().clone(),
+        "torch_cuda": ([state.clone() for state in torch.cuda.get_rng_state_all()]
+                       if device.type == "cuda" or torch.cuda.is_initialized() else None),
+    }
 
 
-def _cpu_sorted_run_selection(keys, order, capacity, generator):
-    """Count occupied grids and locate only the needed complete sorted runs.
+def restore_model_rng(state: dict, device: torch.device | str, *,
+                      failure: BaseException | None = None) -> None:
+    """Restore all independent RNGs; incompatible CUDA state is not reseeded.
 
-    `keys` is the [N,3] integral-valued numeric grid bank. `order` is
-    the complete stable grid/XYZ permutation.
-    Every new key starts a run at its first sorted position. Each
-    block owns the potential boundaries in [lo, hi), including comparison
-    with the predecessor at lo-1. The first run always starts at zero.
-
-    For sparse output retain at most `capacity` starts while counting.
-    If more are found, keep per-block counts and revisit only the blocks
-    containing the selected boundaries. For dense output a single offset
-    bank costs less than replaying O(capacity) boundary requests. Both
-    modes use the same bounded boundary scan and independent draw.
+    Native generators own their state format. Exact continuation requires
+    compatible RNG implementations and, for CUDA, the same device mapping.
     """
-    key_bank = keys.numpy()
-    permutation = order.numpy()
-    n = permutation.size
-    block = _CPU_REPRESENTATIVE_BLOCK_POINTS
-    counts = np.empty((n - 1 + block - 1) // block, dtype=np.int64)
-    retain_limit = n if capacity > n // 4 else capacity
-    retained = np.empty(retain_limit + 1, dtype=np.int64)
-    retained[0] = 0
-    group_count = 1
+    device = torch.device(device)
 
-    def changes(lo, hi):
-        ordered = key_bank[permutation[lo - 1:hi]]
-        return np.any(ordered[1:] != ordered[:-1], axis=1)
+    def restore_numpy():
+        algorithm, keys, position, has_gauss, cached_gaussian = state["numpy"]
+        np.random.set_state((algorithm, np.asarray(keys, dtype=np.uint32),
+                             position, has_gauss, cached_gaussian))
 
-    for bi, lo in enumerate(range(1, n, block)):
-        hi = min(lo + block, n)
-        changed = changes(lo, hi)
-        if retained is not None:
-            local = np.flatnonzero(changed)
-            k = local.size
-            if group_count + k <= retain_limit:
-                retained[group_count:group_count + k] = local + lo
-            else:
-                # Sparse over-capacity: release the prefix before drawing.
-                retained = None
-            del local
-        else:
-            k = np.count_nonzero(changed)
-        counts[bi] = k
-        group_count += k
-        del changed
+    def restore_cuda():
+        cuda = state["torch_cuda"]
+        if cuda is None:
+            if device.type == "cuda":
+                raise ValueError("missing CUDA model RNG state")
+            return
+        if len(cuda) != torch.cuda.device_count():
+            raise ValueError("CUDA model RNG state does not match visible device count")
+        # set_rng_state_all can queue lazy callbacks on an uninitialized
+        # CUDA runtime. A CPU-model resume may still own saved CUDA RNGs
+        # (e.g. CUDA was initialized by its original process). Install them
+        # now so errors surface here and the next snapshot retains the bank.
+        if not torch.cuda.is_initialized():
+            torch.cuda.init()
+        torch.cuda.set_rng_state_all(cuda)
 
-    if retained is not None and group_count <= capacity:
-        # Equal/under-capacity paths draw no grid permutation.
-        first = retained[:group_count].copy()
-        lengths = np.diff(first, append=n)
-        return torch.from_numpy(first), torch.from_numpy(lengths)
-
-    selected = _draw_grid_ordinals(group_count, capacity, generator, keys.device)
-    if group_count == n:
-        # All runs are singleton, so the occupied ordinal is the sorted
-        # position itself. There is no boundary bank or replay at all.
-        return selected, torch.ones_like(selected)
-    if retained is not None:
-        retained[group_count] = n
-        ordinals = selected.numpy()
-        first = retained[ordinals]
-        lengths = retained[ordinals + 1] - first
-        return torch.from_numpy(first), torch.from_numpy(lengths)
-
-    # Selected ordinals are sorted. Their start and successor requests
-    # are two already sorted streams; merge by boundary block, writing
-    # directly into the two output banks. No concatenated requests, unique
-    # inverse map, resolved bank or per-request block index is needed.
-    chosen = selected.numpy()
-    first = np.empty_like(chosen)
-    ends = np.empty_like(chosen)
-    start_i = int(chosen[0] == 0)
-    end_i = 0
-    end_limit = capacity - int(chosen[-1] == group_count - 1)
-    if start_i:
-        first[0] = 0
-    if end_limit < capacity:
-        ends[-1] = n
-
-    np.cumsum(counts, out=counts)
-    while start_i < capacity or end_i < end_limit:
-        next_start = int(chosen[start_i]) if start_i < capacity else group_count
-        next_end = int(chosen[end_i]) + 1 if end_i < end_limit else group_count
-        boundary = min(next_start, next_end)
-        # Boundary ordinal j>0 is the (j-1)-th change. Right search
-        # skips blocks without boundaries, including long occupied runs.
-        bi = int(np.searchsorted(counts, boundary - 1, side="right"))
-        previous = int(counts[bi - 1]) if bi else 0
-        last = int(counts[bi])
-        lo = 1 + bi * block
-        hi = min(lo + block, n)
-        local = np.flatnonzero(changes(lo, hi))
-        start_stop = int(np.searchsorted(chosen, last, side="right"))
-        end_stop = int(np.searchsorted(chosen, last - 1, side="right"))
-        first[start_i:start_stop] = local[chosen[start_i:start_stop] - 1 - previous] + lo
-        ends[end_i:end_stop] = local[chosen[end_i:end_stop] - previous] + lo
-        start_i, end_i = start_stop, end_stop
-
-    ends -= first
-    return torch.from_numpy(first), torch.from_numpy(ends)
-
-
-def _draw_grid_ordinals(group_count, capacity, generator, device):
-    """Choose occupied cells without replacement, in stable cell order."""
-    return torch.randperm(group_count, generator=generator,
-                          device=device)[:capacity].sort().values
-
-
-def _select_grid_runs(grid, order, capacity, generator):
-    """Return complete runs for all or randomly selected occupied cells."""
-    n = len(order)
-    if grid.device.type == "cpu" and n >= _CPU_REPRESENTATIVE_MIN_POINTS:
-        return _cpu_sorted_run_selection(grid, order, capacity, generator)
-
-    ordered = grid[order]
-    starts = torch.ones(n, dtype=torch.bool, device=grid.device)
-    starts[1:] = (ordered[1:] != ordered[:-1]).any(dim=-1)
-    del ordered
-    first = starts.nonzero(as_tuple=True)[0]
-    lengths = torch.diff(first, append=first.new_tensor([n]))
-    if len(first) > capacity:
-        selected = _draw_grid_ordinals(len(first), capacity, generator, grid.device)
-        first, lengths = first[selected], lengths[selected]
-    return first, lengths
-
-
-def _run_representatives(xyz, grid, order, first, lengths, grid_resolution):
-    """Find representatives only within the selected complete grid runs."""
-    if xyz.device.type == "cpu" and len(order) >= _CPU_REPRESENTATIVE_MIN_POINTS:
-        return _cpu_grid_run_representatives(
-            xyz, grid, order, first, lengths, grid_resolution)
-
-    groups = torch.repeat_interleave(
-        torch.arange(len(first), device=xyz.device), lengths)
-    if len(groups) == len(first):
-        return first  # Every selected cell contains exactly one point.
-    offsets = lengths.cumsum(0) - lengths
-    positions = (torch.arange(len(groups), device=xyz.device)
-                 + (first - offsets)[groups])
-    source = order[positions]
-    winners = _grid_representatives(
-        xyz[source], grid[source], groups, len(first), grid_resolution)
-    return positions[winners]
-
-
-def _random_fill(n, representatives, count, generator):
-    """Sample the stable complement without constructing a full index bank.
-
-    For sorted excluded position r_i, r_i - i is the number of remaining
-    records before it. The upper bound of a drawn remaining ordinal j in
-    those boundaries counts the excluded positions to skip. This works
-    for adjacent exclusions and retains independent duplicate records.
-    """
-    device = representatives.device
-    drawn = torch.randperm(n - len(representatives), generator=generator,
-                           device=device)[:count]
-    boundaries = representatives - torch.arange(len(representatives), device=device)
-    return torch.searchsorted(boundaries, drawn, right=True).add_(drawn)
-
-
-def _sampling_parameters(capacity, grid_resolution, seed):
-    _integer(capacity, "capacity", 1)
-    _integer(grid_resolution, "grid_resolution", 1)
-    _integer(seed, "sampling seed", maximum=MAX_SEED)
-
-
-def _empty_space_sample(points, shape):
-    """Allocate only the final fixed-capacity output, with safe padding."""
-    device = points.device
-    return SpaceSample(
-        torch.zeros((*shape, 3), device=device, dtype=torch.float32),
-        torch.zeros(shape, device=device, dtype=torch.bool),
-        torch.zeros(shape, device=device, dtype=torch.long),
+    actions = (
+        ("CUDA RNG restoration", restore_cuda),
+        ("CPU Torch RNG restoration", lambda: torch.set_rng_state(state["torch_cpu"])),
+        ("NumPy RNG restoration", restore_numpy),
+        ("Python RNG restoration", lambda: random.setstate(state["python"])),
     )
-
-
-def _sample_into(points, mask, capacity, grid_resolution, seed, out):
-    """Shared single-sample selection and write into zero-initialized storage."""
-    points = points.float()
-    # A mask-less scan is already in source order. Avoid an all-true mask,
-    # a full source-index bank and an advanced-indexing XYZ copy.
-    ids = None if mask is None else mask.nonzero(as_tuple=True)[0]
-    n = len(points) if ids is None else len(ids)
-    if not n:
-        return
-
-    xyz = points if ids is None else points[ids]
-    if xyz.device.type == "cpu":
-        xyz = xyz.resolve_neg().contiguous()
-    grid = _sampling_grid(xyz, grid_resolution)
-    order = _stable_point_order(xyz, grid)
-
-    if n <= capacity:
-        chosen = order
-        del xyz, grid
-    else:
-        # The position-derived seed is supplied by the caller. Each
-        # sample owns one generator; only over-capacity selection or
-        # complement fill consumes it, never the model or database RNG.
-        generator = torch.Generator(device=points.device).manual_seed(seed)
-        first, lengths = _select_grid_runs(grid, order, capacity, generator)
-        representatives = _run_representatives(
-            xyz, grid, order, first, lengths, grid_resolution)
-        # No geometry or run banks are needed while drawing the complement.
-        del xyz, grid, first, lengths
-        if len(representatives) < capacity:
-            extra = _random_fill(n, representatives,
-                                 capacity - len(representatives), generator)
-            representatives = torch.cat((representatives, extra)).sort().values
-        # Representative positions are already sorted when there is no fill.
-        chosen = order[representatives]
-
-    if ids is not None:
-        chosen = ids[chosen]
-    k = len(chosen)
-    out.points[:k] = points[chosen]
-    out.mask[:k] = True
-    out.indices[:k] = chosen
-
-
-@torch.no_grad()
-def spatial_sample(points: torch.Tensor, capacity: int, grid_resolution: int,
-                   seed: int, mask: torch.Tensor | None = None) -> SpaceSample:
-    """Select real points, returning fixed capacity and source-local indices.
-
-    Stable lexicographic order is (grid_x, grid_y, grid_z, x, y, z, source index).
-    Uses only a local generator on the input device. Does not normalize data.
-    """
-    _sampling_parameters(capacity, grid_resolution, seed)
-    if points.ndim != 2 or points.shape[1] != 3:
-        raise DataError("spatial_sample expects [M,3] points")
-    if mask is not None and (mask.shape != (points.shape[0],)
-                             or mask.dtype != torch.bool or mask.device != points.device):
-        raise DataError("invalid sampling mask")
-    out = _empty_space_sample(points, (capacity,))
-    with fp32(points):
-        _sample_into(points, mask, capacity, grid_resolution, seed, out)
-    return out
-
-
-@torch.no_grad()
-def sample_batched(points: torch.Tensor, mask: torch.Tensor, capacity: int,
-                   grid_resolution: int, seed: int) -> SpaceSample:
-    """Apply the same selection per sample with the same position seed."""
-    if points.ndim != 3 or points.shape[-1] != 3 or points.shape[0] == 0:
-        raise DataError("sample_batched expects nonempty [B,M,3]")
-    if mask.shape != points.shape[:2] or mask.dtype != torch.bool or mask.device != points.device:
-        raise DataError("invalid batched sampling mask")
-    _sampling_parameters(capacity, grid_resolution, seed)
-    out = _empty_space_sample(points, (len(points), capacity))
-    with fp32(points):
-        for i in range(len(points)):
-            _sample_into(points[i], mask[i], capacity, grid_resolution, seed,
-                         SpaceSample(out.points[i], out.mask[i], out.indices[i]))
-    return out
+    restore_actions(actions, failure)
 
 
 # Strict TXT grammar: ASCII separators, decimal/scientific tokens, LF/CRLF.
@@ -492,16 +138,29 @@ _XYZ_LINE = re.compile(rb"[ \t]*" + _DECIMAL + rb"[ \t]+" + _DECIMAL
 _XYZ_FINITE_BLOCK_ROWS = 65536
 
 
-def _xyz_lines(stream, path):
-    """Validate physical rows without retaining the text or parsing numbers twice."""
-    for number, raw in enumerate(stream, 1):
-        if _XYZ_LINE.fullmatch(raw) is None:
-            raise DataError(f"{path}:{number}: expected exactly three ASCII decimal fields")
-        yield raw
+def _xyz_lines(stream: BinaryIO, path: str | Path) -> Iterator[bytes]:
+    """Validate physical rows lazily, with the same error context for all readers."""
+    number = 0
+    try:
+        for number, raw in enumerate(stream, 1):
+            if _XYZ_LINE.fullmatch(raw) is None:
+                raise DataError(
+                    f"{path}:{number}: expected exactly three ASCII decimal fields")
+            yield raw
+    except OSError as exc:
+        # Both the path reader and the cache's already-open stream use this
+        # iterator. Preserve the I/O cause and identify the unread record.
+        raise DataError(f"{path}:{number + 1}: cannot read XYZ: {exc}") from exc
 
 
 def read_xyz(path: str | Path) -> torch.Tensor:
-    """Read normalized XYZ as contiguous FP32 [M,3], preserving every row."""
+    """Read all normalized XYZ as contiguous CPU FP32 [N,3], N >= 1.
+
+    Every physical data row is retained in file order, including duplicates.
+    No sampling, padding, coordinate transformation or device transfer belongs
+    to this interface. Open/close the file here; cached callers use the same
+    numeric parser on their own binary stream.
+    """
     path = Path(path)
     try:
         with path.open("rb") as stream:
@@ -510,13 +169,13 @@ def read_xyz(path: str | Path) -> torch.Tensor:
         raise DataError(f"{path}: {exc}") from exc
 
 
-def _read_xyz_stream(stream, path):
-    """Strict shared parser for an already opened binary XYZ file.
+def _read_xyz_stream(stream: BinaryIO, path: str | Path) -> torch.Tensor:
+    """Read the complete remaining binary stream without taking file ownership.
 
-    Stream checked lines into NumPy's native numeric reader. It builds the
-    FP32 array without retaining the complete text, a Python bank of points,
-    or a second full numeric array. Check converted values in bounded blocks
-    so even large scans need only a small temporary finite mask.
+    Stream checked lines into NumPy's native numeric reader in FP32. It builds
+    the array without retaining the complete text or a Python bank of points.
+    The finite check uses bounded temporary masks, independent of point count.
+    Capacity limits and geometry processing are outside this parser.
     """
     rows = _xyz_lines(stream, path)
     first = next(rows, None)
@@ -535,17 +194,11 @@ def _read_xyz_stream(stream, path):
         if not finite.all():
             row = start + int(np.flatnonzero(~finite.all(axis=1))[0]) + 1
             raise DataError(f"{path}:{row}: number outside finite FP32 range")
-    return torch.from_numpy(values)
+    # The returned Tensor is CPU-backed and shares the numeric array's
+    # storage. Explicitly guarantee row-major layout at the interface;
+    # ascontiguousarray is a no-op for the native contiguous FP32 result.
+    return torch.from_numpy(np.ascontiguousarray(values, dtype=np.float32))
 
-GEOMETRY_METADATA = {
-    "schema_version": 1,
-    "frame": "normalized_input",
-    "primitive_type": "thick_rectangle",
-    "target_semantics": "thin_plate_simplification",
-    "reference_plane": "midplane",
-    "rotation_convention": "local_to_world_matrix_columns_u_v_n",
-    "size_convention": "full_dimensions",
-}
 
 
 def _unique_keys(pairs):
@@ -632,8 +285,11 @@ def _training_tensors_from_arrays(arrays):
     return {k: torch.from_numpy(v) for k, v in arrays.items()}
 
 
-def _append_training_geometry_block(blocks, staging, error):
-    """Convert a block, retaining targets only while training can succeed.
+def _append_training_geometry_block(blocks, staging, error, *, thickness_only=False):
+    """Convert a block, retaining requested values only while training can succeed.
+
+    The small-snapshot producer validates the very same training conversion
+    but retains only original FP64 thicknesses for its offline statistic.
 
     A failed conversion cannot be repaired by later plates. Still decode
     and validate the entire original FP64 document before reporting it.
@@ -647,7 +303,8 @@ def _append_training_geometry_block(blocks, staging, error):
     if block_error == _FP32_GEOMETRY_NONFINITE or error is None:
         error = block_error
     if error is None:
-        blocks.append(converted)
+        blocks.append({"thickness": staging["thickness"].copy()}
+                      if thickness_only else converted)
     else:
         blocks.clear()
     return error
@@ -756,12 +413,8 @@ class _GeometryJSONStream:
 
 
 def _geometry_arrays(n, *, dtype=np.float64):
-    return {
-        "center": np.empty((n, 3), dtype=dtype),
-        "rotation": np.empty((n, 3, 3), dtype=dtype),
-        "extent": np.empty((n, 2), dtype=dtype),
-        "thickness": np.empty((n, 1), dtype=dtype),
-    }
+    return {key: np.empty((n, *tail), dtype=dtype)
+            for key, tail in PLATE_FIELD_SHAPES}
 
 
 def _validate_geometry_metadata(doc, reference):
@@ -837,13 +490,15 @@ def _store_geometry_patch(params, row, patch, i, reference, ids):
         raise DataError(f"patches[{i}].rotation: expected 3x3 array")
     params["rotation"][row] = [_vector(v, 3, f"patches[{i}].rotation") for v in r]
     params["extent"][row] = [_number(patch.get(k), f"patches[{i}].{k}", True)
-                             for k in ("length", "width")]
+                             for k in PLATE_SIZE_FIELDS[:2]]
+    key = PLATE_SIZE_FIELDS[2]
     params["thickness"][row, 0] = _number(
-        patch.get("thickness"), f"patches[{i}].thickness", True)
+        patch.get(key), f"patches[{i}].{key}", True)
 
 
 def _read_geometry_patch_blocks(reader, reference, *, training=False,
-                                retain_parameters=True, patches=None):
+                                retain_parameters=True, patches=None,
+                                thickness_only=False):
     """Decode validated numeric blocks with the same strict FP64 parsing.
 
     Evaluation accumulates original FP64 blocks. Training needs only FP32
@@ -853,7 +508,9 @@ def _read_geometry_patch_blocks(reader, reference, *, training=False,
     document before assembling the final contiguous bank. Check FP32
     validity per converted block, release unusable targets immediately,
     and defer reporting conversion failure until the entire original
-    JSON has been validated. A known non-EOS independent prediction
+    JSON has been validated. The small-snapshot producer follows this
+    same conversion but keeps only the original FP64 thickness field.
+    A known non-EOS independent prediction
     needs validation and its actual plate count, but no scoring bank:
     reuse one FP64 scratch row instead of retaining any parameter blocks.
     """
@@ -886,7 +543,8 @@ def _read_geometry_patch_blocks(reader, reference, *, training=False,
             n += 1
             if training and row + 1 == limit:
                 conversion_error = _append_training_geometry_block(
-                    blocks, staging, conversion_error)
+                    blocks, staging, conversion_error,
+                    thickness_only=thickness_only)
             if reader.peek() == "]":
                 break
             reader.expect(",")
@@ -899,7 +557,7 @@ def _read_geometry_patch_blocks(reader, reference, *, training=False,
         # Never convert uninitialized rows of the last staging block.
         conversion_error = _append_training_geometry_block(
             blocks, {key: value[:n % limit] for key, value in staging.items()},
-            conversion_error)
+            conversion_error, thickness_only=thickness_only)
     del staging
     return blocks, n, conversion_error
 
@@ -914,7 +572,7 @@ def _assemble_geometry_patch_bank(blocks, n, *, training=False):
     """
     if not blocks:
         return _geometry_arrays(0, dtype=np.float32 if training else np.float64)
-    if len(blocks) == 1 and len(blocks[0]["center"]) == n:
+    if len(blocks) == 1 and len(next(iter(blocks[0].values()))) == n:
         return blocks.pop()
 
     params = {}
@@ -934,12 +592,15 @@ def _assemble_geometry_patch_bank(blocks, n, *, training=False):
 
 
 def _read_geometry_stream(stream, reference, *, training=False,
-                          retain_patches=False, discard_failed_prediction=False):
+                          retain_patches=False, discard_failed_prediction=False,
+                          thickness_only=False):
     """One strict decoder and schema path for all geometry consumers."""
     if discard_failed_prediction and (reference or training or retain_patches):
         raise ValueError("only independent predictions may omit parameters")
     if training and retain_patches:
         raise ValueError("training does not retain the source document")
+    if thickness_only and not (reference and training):
+        raise ValueError("thickness-only statistics require a training reference")
 
     reader = _GeometryJSONStream(stream)
     reader.expect("{")
@@ -961,7 +622,8 @@ def _read_geometry_stream(stream, reference, *, training=False,
                 patches = doc.setdefault(key, []) if retain_patches else None
                 patch_blocks = _read_geometry_patch_blocks(
                     reader, reference, training=training,
-                    retain_parameters=not omit_parameters, patches=patches)
+                    retain_parameters=not omit_parameters, patches=patches,
+                    thickness_only=thickness_only)
             else:
                 doc[key] = reader.value()
                 if (discard_failed_prediction and key == "termination"
@@ -1037,6 +699,18 @@ def _read_training_geometry(path: str | Path, *, stream=None) -> dict[str, torch
     return {key: torch.from_numpy(value) for key, value in arrays.items()}
 
 
+def read_training_reference_thicknesses(path: str | Path) -> np.ndarray:
+    """Validate a complete training reference and return original FP64 h [N].
+
+    Used only to prepare the offline small-snapshot statistic. Each plate
+    still passes the full schema and FP32 target conversion checks; no
+    full center/rotation/extent bank or training Tensor is retained.
+    """
+    arrays, _, _ = _read_geometry_document(
+        path, True, training=True, thickness_only=True)
+    return arrays["thickness"].reshape(-1)
+
+
 @dataclass(frozen=True)
 class SnapshotMetadata:
     schema_version: int
@@ -1044,8 +718,13 @@ class SnapshotMetadata:
     sample_count: int
     thickness_median_normalized: float
 
-    def thickness_scale(self, size_floor: float) -> float:
-        return max(self.thickness_median_normalized, _number(size_floor, "size_floor", True))
+    def thickness_scale(self) -> float:
+        """Training-only h0: the actual FP32 median, without size clipping."""
+        try:
+            return round_positive_fp32(self.thickness_median_normalized,
+                                       "database metadata h0 (thickness median)")
+        except ValueError as exc:
+            raise DataError(str(exc)) from exc
 
 
 @dataclass(frozen=True)
@@ -1056,12 +735,25 @@ class SampleRecord:
     model: Path
 
 
+def _readonly_database_uri(path: Path) -> str:
+    uri = path.as_uri()
+    # Windows UNC Path.as_uri() produces file://server/share/...; SQLite
+    # normally rejects a non-local URI authority. Encode the server as
+    # part of the absolute UNC pathname instead (empty URI authority).
+    # Keep pathlib's escaping of spaces, Unicode, #, %, and ? intact.
+    if (isinstance(path, PureWindowsPath)
+            and uri.startswith("file://") and not uri.startswith("file:///")
+            and not uri.startswith(("file://%3F/", "file://./"))):
+        uri = "file:////" + uri[len("file://"):]
+    return uri + "?mode=ro"
+
+
 def _connect_readonly(path: Path) -> sqlite3.Connection:
     try:
-        return sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
+        return sqlite3.connect(_readonly_database_uri(path), uri=True)
     except (OSError, sqlite3.Error) as exc:
         raise DataError(f"{path}: cannot open read-only database: {exc}; "
-                        "check data.database and the snapshot file's existence and permissions") from exc
+                        "check the configured database path and the snapshot file's existence and permissions") from exc
 
 
 def _read_snapshot_metadata(connection: sqlite3.Connection) -> SnapshotMetadata:
@@ -1136,8 +828,11 @@ class SnapshotIndex:
             self._open_connection(self.metadata)
         return self._connection
 
-    def new_reader(self):
+    def new_reader(self) -> SnapshotIndex:
         """A separate, initially disconnected reader of this exact snapshot.
+
+        To read another training or validation snapshot, construct a new
+        SnapshotIndex with its own database path and metadata instead.
 
         The same connection-free state used for spawn is sufficient for a
         fixed evaluation in this process. Do not reopen/parse metadata just
@@ -1158,7 +853,7 @@ class SnapshotIndex:
             # Do not convert an index/SQL failure into an ordinary bad file.
             raise SnapshotIdentityError(
                 f"{self.path}: cannot query identity at sample_index={index}: {exc}") from exc
-        if row is None or not isinstance(row[0], str) or not row[0] or "\x00" in row[0]:
+        if row is None or not valid_sample_id(row[0]):
             raise SnapshotIdentityError(f"{self.path}: missing/invalid identity at sample_index={index}")
         ident = row[0]
         if expected_sample_id is not None and ident != expected_sample_id:
@@ -1213,18 +908,25 @@ class SnapshotIndex:
             pass
 
 
-# DESIGN §2.1 permits lazy, bounded reuse of deterministic input sampling
-# within an immutable data snapshot. These limits are internal CPU resource
-# policy, not data/model capacity or new configuration fields.
-_TRAIN_SCAN_CACHE_BYTES = 8 * 1024 * 1024
-_TRAIN_SCAN_CACHE_ENTRIES = 64
-_TRAIN_SCAN_CACHE_MIN_FILE_BYTES = 1024 * 1024
-# Reference JSON parsing is CPU-heavy even for much smaller files than a
-# full scan. Separate limits keep the existing scan cache budget intact.
-_TRAIN_REFERENCE_CACHE_BYTES = 4 * 1024 * 1024
-_TRAIN_REFERENCE_CACHE_ENTRIES = 64
-_TRAIN_REFERENCE_CACHE_MIN_FILE_BYTES = 64 * 1024
-_TRAIN_REFERENCE_FIELDS = ("center", "rotation", "extent", "thickness")
+# Total persistent tensor payload budgets for the active readers of ONE
+# training loader, not limits on legal observations or total process memory.
+# Divide among actual workers (or the main reader when workers=0), so a
+# larger worker count cannot multiply the aggregate cache budget.
+_TRAIN_SCAN_CACHE_BYTES = 64 * 1024 * 1024
+_TRAIN_SCAN_CACHE_ENTRIES = 256
+_TRAIN_SCAN_CACHE_MIN_FILE_BYTES = 8 * 1024
+# Reference parsing is expensive relative to its small FP32 payload.
+# Keep a separate budget so a large scan cannot evict reference geometry.
+_TRAIN_REFERENCE_CACHE_BYTES = 8 * 1024 * 1024
+_TRAIN_REFERENCE_CACHE_ENTRIES = 256
+_TRAIN_REFERENCE_CACHE_MIN_FILE_BYTES = 2 * 1024
+
+
+def _reader_cache_limits(byte_limit: int, entry_limit: int) -> tuple[int, int]:
+    """Equal, non-coordinated shares of a loader-wide cache allowance."""
+    worker = get_worker_info()
+    readers = worker.num_workers if worker is not None else 1
+    return byte_limit // readers, entry_limit // readers
 
 
 def _file_signature(info):
@@ -1269,32 +971,48 @@ class _TrainingTensorCache:
         # storage, even with a single-process loader.
         return tuple(value.clone() for value in entry[1])
 
+    def _trim(self, byte_limit, entry_limit):
+        while self.entries and (self.bytes > byte_limit
+                                or len(self.entries) > entry_limit):
+            _, removed = self.entries.popitem(last=False)
+            self.bytes -= removed[2]
+
     def put(self, key, signature, tensors, *, byte_limit, entry_limit):
+        # Check the complete payload before making any cached copy. A large
+        # observation is still returned unchanged to the caller; it does
+        # not displace useful entries if it cannot fit even by itself.
         size = sum(value.numel() * value.element_size() for value in tensors)
         self.discard(key)
         if size > byte_limit or entry_limit < 1:
             return
-        while self.entries and (self.bytes + size > byte_limit
-                                or len(self.entries) >= entry_limit):
-            _, removed = self.entries.popitem(last=False)
-            self.bytes -= removed[2]
-        self.entries[key] = (signature, tuple(value.clone() for value in tensors), size)
+        self._trim(byte_limit - size, entry_limit - 1)
+        # Compact, independent storage: a cached view must not retain a
+        # larger backing allocation or be exposed to DataLoader IPC.
+        cached = tuple(value.clone(memory_format=torch.contiguous_format)
+                       for value in tensors)
+        self.entries[key] = (signature, cached, size)
         self.bytes += size
 
-    def load(self, path, key, read, *, min_file_bytes, byte_limit, entry_limit,
-             encoding=None, payload_bytes=None, prepare=None):
-        """Read one opened file and return independent, final CPU tensors.
+    def load(self, path, read, *, min_file_bytes, byte_limit, entry_limit,
+             encoding=None):
+        """Read one opened file and return independent CPU tensor payloads.
 
-        ``read`` consumes the stream; optional ``prepare`` runs after closing
-        it (scan sampling). Only the final payload can enter the LRU. Snapshot
-        files are immutable by contract; the two ordinary fstats detect
-        obvious changes without a separate pathname check or content hashing.
+        ``read`` consumes the stream and returns complete static CPU
+        coordinates or reference tensors. The passed budgets belong to the
+        active readers of the loader; each process receives an equal share.
+        File length is only an admission-cost hint, never an input limit.
+        The actual tensor byte count determines whether a parsed object fits.
+        Snapshot files are immutable by contract; the two ordinary fstats
+        detect obvious changes without pathname scans or content hashing.
         """
         if self.pid != os.getpid():
             self.clear()
+        byte_limit, entry_limit = _reader_cache_limits(byte_limit, entry_limit)
+        # Establish the reader's actual bounds BEFORE looking up a hit.
+        # Normally the share is fixed for its entire loader lifetime.
+        self._trim(byte_limit, entry_limit)
         signature = None
-        enabled = (byte_limit > 0 and entry_limit > 0
-                   and (payload_bytes is None or payload_bytes <= byte_limit))
+        enabled = byte_limit > 0 and entry_limit > 0
         try:
             mode = "rb" if encoding is None else "r"
             with path.open(mode, encoding=encoding) as stream:
@@ -1302,101 +1020,83 @@ class _TrainingTensorCache:
                     info = os.fstat(stream.fileno())
                     if stat.S_ISREG(info.st_mode) and info.st_size >= min_file_bytes:
                         signature = _file_signature(info)
-                        hit = self.get(key, signature)
+                        hit = self.get(path, signature)
                         if hit is not None:
                             return hit
                 if signature is None:
-                    self.discard(key)
+                    self.discard(path)
                 tensors = read(stream)
                 if (signature is not None
                         and _file_signature(os.fstat(stream.fileno())) != signature):
                     signature = None
-            if prepare is not None:
-                tensors = prepare(tensors)
             if signature is not None:
-                self.put(key, signature, tensors, byte_limit=byte_limit,
+                self.put(path, signature, tensors, byte_limit=byte_limit,
                          entry_limit=entry_limit)
             return tensors
         except (OSError, DataError) as exc:
-            self.discard(key)
+            self.discard(path)
             if isinstance(exc, OSError):
                 raise DataError(f"{path}: {exc}") from exc
             raise
 
 
 class _SampleDataset(Dataset):
-    """Common snapshot and deterministic XYZ sampling settings, no cache."""
-    def __init__(self, index: SnapshotIndex, num_points: int, grid_resolution: int,
-                 sampling_seed: int):
+    """Object-local, complete CPU observations from one snapshot."""
+    def __init__(self, index: SnapshotIndex):
         self.index = index
-        self.num_points = _integer(num_points, "num_points", 1)
-        self.grid_resolution = _integer(grid_resolution, "grid_resolution", 1)
-        self.input_seed = derive_seed(sampling_seed, "input")
 
     def __len__(self):
         return len(self.index)
 
-    def _sample_xyz(self, xyz):
-        return spatial_sample(xyz, self.num_points, self.grid_resolution, self.input_seed)
-
-    def _sample_scan(self, record: SampleRecord):
-        return self._sample_xyz(read_xyz(record.scan))
+    def _read_scan(self, record: SampleRecord) -> torch.Tensor:
+        return read_xyz(record.scan)
 
     def close(self):
         self.index.close()
 
 
 class PlateDataset(_SampleDataset):
-    """Map-style training dataset; targets are ordinary CPU tensor dicts."""
-    def __init__(self, index: SnapshotIndex, num_points: int, grid_resolution: int,
-                 sampling_seed: int):
-        super().__init__(index, num_points, grid_resolution, sampling_seed)
+    """Complete XYZ with a separate unordered FP32 training reference bank."""
+    def __init__(self, index: SnapshotIndex):
+        super().__init__(index)
         self._scan_cache = _TrainingTensorCache()
         self._reference_cache = _TrainingTensorCache()
 
-    def _training_scan(self, record: SampleRecord):
+    def _training_scan(self, record: SampleRecord) -> torch.Tensor:
         path = record.scan
-        # Shared scan files are legitimate; sampling settings determine
-        # the cached payload, not the database row or its reference.
-        key = (path, self.num_points, self.grid_resolution, self.input_seed)
-
-        def sample(xyz):
-            result = self._sample_xyz(xyz)
-            return result.points, result.mask
-
-        return self._scan_cache.load(
-            path, key, lambda stream: _read_xyz_stream(stream, path),
+        # A shared file has the same complete observation, regardless of
+        # sample identity or the model's current compression capacity.
+        (xyz,) = self._scan_cache.load(
+            path, lambda stream: (_read_xyz_stream(stream, path),),
             min_file_bytes=_TRAIN_SCAN_CACHE_MIN_FILE_BYTES,
             byte_limit=_TRAIN_SCAN_CACHE_BYTES,
-            entry_limit=_TRAIN_SCAN_CACHE_ENTRIES,
-            payload_bytes=self.num_points * (3 * 4 + 1),
-            prepare=sample)
+            entry_limit=_TRAIN_SCAN_CACHE_ENTRIES)
+        return xyz
 
     def _training_reference(self, record: SampleRecord):
         path = record.model
 
         def read(stream):
             targets = _read_training_geometry(path, stream=stream)
-            return tuple(targets[field] for field in _TRAIN_REFERENCE_FIELDS)
+            return tuple(targets[field] for field in PLATE_FIELDS)
 
         tensors = self._reference_cache.load(
-            path, path, read, encoding="utf-8",
+            path, read, encoding="utf-8",
             min_file_bytes=_TRAIN_REFERENCE_CACHE_MIN_FILE_BYTES,
             byte_limit=_TRAIN_REFERENCE_CACHE_BYTES,
             entry_limit=_TRAIN_REFERENCE_CACHE_ENTRIES)
-        return dict(zip(_TRAIN_REFERENCE_FIELDS, tensors, strict=True))
+        return dict(zip(PLATE_FIELDS, tensors, strict=True))
 
     def _load(self, record: SampleRecord):
         try:
-            points, point_mask = self._training_scan(record)
+            xyz = self._training_scan(record)
             targets = self._training_reference(record)
-            return {"points": points, "point_mask": point_mask,
-                    "sample_index": record.sample_index, "sample_id": record.sample_id,
-                    "target_plates": targets}
+            return {"xyz": xyz, "sample_index": record.sample_index,
+                    "sample_id": record.sample_id, "target_plates": targets}
         except (DataError, OSError) as exc:
             raise DataError(f"sample_index={record.sample_index}, sample_id={record.sample_id!r}: {exc}") from exc
         except Exception as exc:
-            # A resource or unexpected sampling failure still aborts training.
+            # A resource or unexpected input failure still aborts training.
             # Preserve its type (and worker traceback), but identify the draw.
             exc.add_note(f"sample_index={record.sample_index}, sample_id={record.sample_id!r}")
             raise
@@ -1410,27 +1110,71 @@ class PlateDataset(_SampleDataset):
         super().close()
 
 
+EVALUATION_SOURCE_KINDS = ("training_internal", "independent_validation", "external")
+
+
+def validate_fixed_source(index: SnapshotIndex, source: dict, *,
+                          count: int | None = None) -> None:
+    """Bind an established fixed identity set to its actual snapshot.
+
+    ``count`` is the requested evaluation budget when available. A dataset
+    without the evaluation rules still checks the established slot count
+    and snapshot identity. No database queries or geometry reads occur here;
+    the selected identities are verified by the real primary-key reads.
+    """
+    if type(source) is not dict:
+        raise DataError("fixed evaluation source must be a mapping")
+    if "source_kind" in source and (type(source["source_kind"]) is not str
+                                    or source["source_kind"] not in EVALUATION_SOURCE_KINDS):
+        raise DataError("invalid fixed evaluation source_kind")
+    total = len(index)
+    k = source.get("actual_count")
+    if (source.get("database_id") != index.metadata.database_id
+            or type(source.get("sample_count")) is not int
+            or source["sample_count"] != total
+            or type(k) is not int or not 1 <= k <= total
+            or (count is not None and k != min(count, total))):
+        raise SnapshotIdentityError(
+            f"{index.path}: evaluation source does not match the fixed database/count")
+    indices, ids = source.get("sample_indices"), source.get("sample_ids")
+    if (type(indices) is not list or type(ids) is not list
+            or len(indices) != k or len(ids) != k
+            or any(type(i) is not int or not 0 <= i < total for i in indices)
+            or indices != sorted(set(indices))
+            or any(not valid_sample_id(i) for i in ids)
+            or len(set(ids)) != k):
+        raise DataError("invalid fixed evaluation identity set")
+
+
 def fixed_evaluation_source(index: SnapshotIndex, count: int, seed: int,
-                            saved: dict | None = None) -> dict:
-    """Select (or verify and reuse) the ordered fixed evaluation identity set."""
+                            saved: dict | None = None, *,
+                            source_kind: str | None = None) -> dict:
+    """Select (or verify and reuse) the ordered fixed evaluation identity set.
+
+    An explicitly supplied different database in independent evaluation gets
+    its own fixed selection. A same-database saved source must match exactly;
+    invalid saved identities are never replaced with new draws. A declared
+    source kind is part of formal comparison identity. Same-snapshot reuse
+    preserves the saved kind; historical unlabelled sources stay unlabelled
+    unless a caller explicitly supplies a kind.
+    """
     _integer(count, "evaluation.sample_count", 1)
     meta = index.metadata
     k = min(count, len(index))
     if saved is not None and type(saved) is not dict:
         raise DataError("saved evaluation source must be a mapping")
+    if source_kind is not None and (type(source_kind) is not str
+                                    or source_kind not in EVALUATION_SOURCE_KINDS):
+        raise DataError("invalid fixed evaluation source_kind")
     same = saved is not None and saved.get("database_id") == meta.database_id
     if same:
-        if (type(saved.get("sample_count")) is not int
-                or type(saved.get("actual_count")) is not int
-                or saved["sample_count"] != len(index) or saved["actual_count"] != k):
-            raise DataError("saved evaluation source count mismatch")
-        indices = saved.get("sample_indices")
-        ids = saved.get("sample_ids")
-        if (type(indices) is not list or len(indices) != k
-                or any(type(i) is not int or not 0 <= i < len(index) for i in indices)
-                or indices != sorted(set(indices))
-                or type(ids) is not list or len(ids) != k):
-            raise DataError("invalid saved evaluation source")
+        validate_fixed_source(index, saved, count=count)
+        saved_kind = saved.get("source_kind")
+        if saved_kind is not None:
+            if source_kind is not None and source_kind != saved_kind:
+                raise SnapshotIdentityError("cannot change the saved fixed evaluation source_kind")
+            source_kind = saved_kind
+        indices, ids = saved["sample_indices"], saved["sample_ids"]
     else:
         indices = sorted(random.Random(derive_seed(seed, "eval_draw")).sample(range(len(index)), k))
     # Only the selected identities are part of establishment. A malformed
@@ -1440,19 +1184,23 @@ def fixed_evaluation_source(index: SnapshotIndex, count: int, seed: int,
     if len(set(found)) != k:
         raise DataError("duplicate sample_id in fixed evaluation source")
     if same and found != ids:
-        raise DataError("saved evaluation sample_id mismatch")
-    return {"database_id": meta.database_id, "sample_count": len(index), "actual_count": k,
-            "sample_indices": list(indices), "sample_ids": found}
+        raise SnapshotIdentityError(f"{index.path}: saved evaluation sample_id mismatch")
+    source = {"database_id": meta.database_id, "sample_count": len(index), "actual_count": k,
+              "sample_indices": list(indices), "sample_ids": found}
+    if source_kind is not None:
+        source["source_kind"] = source_kind
+    return source
 
 
 class EvaluationDataset(_SampleDataset):
     """Position-indexed fixed evaluation set; recoverable reads occupy a slot."""
-    def __init__(self, index, num_points, grid_resolution, sampling_seed, source):
-        super().__init__(index, num_points, grid_resolution, sampling_seed)
+    def __init__(self, index: SnapshotIndex, source: dict):
+        # Bind the fixed identities before any rows are read, even when this
+        # dataset is used directly rather than through the formal evaluator.
+        validate_fixed_source(index, source)
+        super().__init__(index)
         self.indices = tuple(source["sample_indices"])
         self.ids = tuple(source["sample_ids"])
-        if len(self.indices) != len(self.ids):
-            raise DataError("invalid evaluation source identity lengths")
 
     def __len__(self):
         return len(self.indices)
@@ -1460,6 +1208,7 @@ class EvaluationDataset(_SampleDataset):
     def __getitem__(self, position):
         i, ident = self.indices[position], self.ids[position]
         reference_count = None
+        ref = None
         try:
             # Verify identity before validating paths or reading geometry.
             # A changed snapshot is not a failed read of the selected sample.
@@ -1469,9 +1218,8 @@ class EvaluationDataset(_SampleDataset):
             # values solely because they cannot be converted to training FP32.
             ref = read_geometry_json(record.model, retain_patches=False)
             reference_count = len(ref.parameters["center"])
-            sample = self._sample_scan(record)
-            return {"sample_index": i, "sample_id": ident,
-                    "points": sample.points, "point_mask": sample.mask,
+            xyz = self._read_scan(record)
+            return {"sample_index": i, "sample_id": ident, "xyz": xyz,
                     "reference_plates": ref.parameters,
                     "reference_count": reference_count}
         except SnapshotIdentityError:
@@ -1485,32 +1233,144 @@ class EvaluationDataset(_SampleDataset):
                 # recorded; an unexpected loader/sampling bug must abort.
                 if status not in ("resource_error", "numerical_error"):
                     raise
-            return {"sample_index": i, "sample_id": ident,
-                    "reference_count": reference_count, "termination": status,
-                    "error_type": type(exc).__name__, "error": str(exc)}
+            result = {"sample_index": i, "sample_id": ident,
+                      "reference_count": reference_count, "termination": status,
+                      "error_type": type(exc).__name__, "error": str(exc)}
+            if ref is not None:
+                # The scan failure does not invalidate the independently
+                # read reference. Transfer only the existing FP64 parameters.
+                result["reference_plates"] = ref.parameters
+            return result
+
+
+TRAIN_DRAW_PROTOCOL = "sqlite-uniform-replacement-torch-cpu-v1"
+
+
+def _draw_indices(generator, sample_count, batch_size):
+    # The call shape is part of the stream: skipping/replaying individual
+    # scalar draws need not be equivalent to drawing whole native batches.
+    return torch.randint(0, sample_count, (batch_size,),
+                         generator=generator, device="cpu").tolist()
+
+
+class TrainingDrawCursor:
+    """The next *consumed* batch's RNG, independent of speculative prefetch.
+
+    Advance only on delivery of a complete, ordered micro-batch to the
+    training consumer. Persist the CPU generator state, not its initial seed
+    alone or the sampler's potentially advanced generator. No index history
+    is retained. The caller separately owns update/gradient commit semantics.
+    """
+    def __init__(self, sample_count, batch_size, seed, stage_index):
+        self.sample_count = _integer(sample_count, "sample_count", 1, (1 << 63) - 1)
+        self.batch_size = _integer(batch_size, "batch_size", 1)
+        self.seed = _integer(seed, "seed", maximum=MAX_SEED)
+        self.stage_index = _integer(stage_index, "stage_index")
+        self.draw_seed = derive_seed(seed, f"train_draw/stage/{stage_index}")
+        self._generator = torch.Generator(device="cpu").manual_seed(self.draw_seed)
+        self._consumed_batches = 0
+
+    @property
+    def consumed_batches(self):
+        return self._consumed_batches
+
+    def position(self):
+        """Plain metadata suitable for logs; no tensor or prefetched position."""
+        return {
+            "protocol": TRAIN_DRAW_PROTOCOL, "sample_count": self.sample_count,
+            "batch_size": self.batch_size, "seed": self.seed,
+            "stage_index": self.stage_index, "draw_seed": self.draw_seed,
+            "consumed_batches": self._consumed_batches,
+            "consumed_draws": self._consumed_batches * self.batch_size,
+        }
+
+    def state_dict(self):
+        return {**self.position(), "generator_state": self._generator.get_state().clone()}
+
+    @classmethod
+    def from_state(cls, state):
+        """Rebuild a consumed cursor in O(1) batches, with no database replay."""
+        cursor = cls(state["sample_count"], state["batch_size"],
+                     state["seed"], state["stage_index"])
+        cursor._consumed_batches = _integer(state["consumed_batches"], "consumed_batches")
+        if any(state.get(key) != value for key, value in cursor.position().items()):
+            raise DataError("incompatible training draw state")
+        rng = state["generator_state"]
+        if not isinstance(rng, torch.Tensor) or rng.device.type != "cpu" or rng.dtype != torch.uint8 or rng.ndim != 1:
+            raise DataError("training draw generator_state must be a CPU byte vector")
+        cursor._generator.set_state(rng)
+        return cursor
+
+    def consume(self, indices):
+        """Commit exactly one delivered batch, including repeated indices."""
+        # The extra CPU randint is cheap compared with actual reading/model
+        # work and avoids retaining RNG snapshots for all prefetched batches.
+        previous = self._generator.get_state()
+        try:
+            expected = _draw_indices(self._generator, self.sample_count, self.batch_size)
+            if indices != expected:
+                raise DataError("delivered training indices differ from the consumed draw stream")
+        except BaseException:
+            self._generator.set_state(previous)
+            raise
+        self._consumed_batches += 1
 
 
 class RandomBatchSampler(Sampler):
-    """Exactly updates*accum_steps batches; no array of the entire budget."""
-    def __init__(self, sample_count, batch_size, accum_steps, updates, seed, stage_index):
-        self.sample_count = _integer(sample_count, "sample_count", 1, (1 << 63) - 1)
-        self.batch_size = _integer(batch_size, "batch_size", 1)
-        self.batches = _integer(updates, "updates", 1) * _integer(accum_steps, "accum_steps", 1)
-        _integer(stage_index, "stage_index")
-        self.generator = torch.Generator(device="cpu").manual_seed(
-            derive_seed(seed, f"train_draw/stage/{stage_index}"))
+    """Finite remaining stage budget, using only a speculative RNG copy."""
+    def __init__(self, sample_count, batch_size, accum_steps, updates, seed, stage_index,
+                 *, draw_cursor=None):
+        total = _integer(updates, "updates", 1) * _integer(accum_steps, "accum_steps", 1)
+        if draw_cursor is None:
+            draw_cursor = TrainingDrawCursor(sample_count, batch_size, seed, stage_index)
+        if (draw_cursor.sample_count, draw_cursor.batch_size, draw_cursor.seed,
+                draw_cursor.stage_index) != (sample_count, batch_size, seed, stage_index):
+            raise DataError("training draw cursor does not match stage sampling settings")
+        if draw_cursor.consumed_batches > total:
+            raise DataError("consumed training batches exceed the stage budget")
+        self.sample_count = draw_cursor.sample_count
+        self.batch_size = draw_cursor.batch_size
+        self.batches = total - draw_cursor.consumed_batches
+        # Freeze the start position when constructing this finite loader.
+        # Re-iteration is not an implicit epoch or a continuation.
+        self._start_state = draw_cursor.state_dict()["generator_state"]
 
     def __len__(self):
         return self.batches
 
     def __iter__(self):
+        generator = torch.Generator(device="cpu").set_state(self._start_state)
         for _ in range(self.batches):
-            yield torch.randint(0, self.sample_count, (self.batch_size,),
-                                generator=self.generator, device="cpu").tolist()
+            yield _draw_indices(generator, self.sample_count, self.batch_size)
 
 
 def collate_fn(samples):
+    """Keep the delivered object list in draw order, without padding or copies.
+
+    Coordinates and reference banks retain their own lengths and storage.
+    An index within an observation always belongs to that object, never to
+    a concatenated batch. The consumer owns this list and may consume it.
+    """
     return samples
+
+
+def transfer_sample_tensor(tensor: torch.Tensor, device, *,
+                           pin_memory: bool = False, non_blocking: bool = False,
+                           dtype: torch.dtype | None = None) -> torch.Tensor:
+    """Transfer only a tensor required by the currently executing sample.
+
+    Raw batches stay in ordinary CPU storage. If requested, stage the actual
+    CUDA-bound tensor in pinned host memory immediately before its transfer,
+    rather than recursively pinning prefetched observations and references.
+    CPU execution never requests CUDA host allocation. The native PyTorch
+    copy/allocator owns asynchronous staging lifetimes; do not mutate or
+    manually reuse its source storage, and do not hide allocation failures.
+    """
+    device = torch.device(device)
+    if (pin_memory and device.type == "cuda" and tensor.device.type == "cpu"
+            and not tensor.is_pinned()):
+        tensor = tensor.pin_memory()
+    return tensor.to(device=device, dtype=dtype, non_blocking=non_blocking)
 
 
 def worker_init(worker_id, *, threads):
@@ -1520,25 +1380,105 @@ def worker_init(worker_id, *, threads):
 
 def _loader_options(loader: dict, seed: int) -> dict:
     workers = loader["num_workers"]
-    result = dict(num_workers=workers, pin_memory=loader["pin_memory"],
+    # The loader transports complete, variable-length CPU objects. Pinning
+    # here would duplicate all raw coordinates in queued micro-batches,
+    # even though the current consumer only transfers the actual reference
+    # and the Stem stages bounded point-description/index blocks.
+    # loader.pin_memory is honored at the per-sample transfer boundary.
+    result = dict(num_workers=workers, pin_memory=False,
                   collate_fn=collate_fn,
                   generator=torch.Generator(device="cpu").manual_seed(seed),
                   in_order=True)
     if workers:
-        result.update(persistent_workers=loader["persistent_workers"],
+        # Select spawn locally, also on development hosts: workers must not
+        # inherit the already initialized model/CUDA runtime or open handles.
+        # This does not change Python's process-wide start method.
+        result.update(multiprocessing_context="spawn",
+                      persistent_workers=loader["persistent_workers"],
                       prefetch_factor=loader["prefetch_factor"],
                       worker_init_fn=partial(worker_init, threads=loader["worker_threads"]))
     return result
 
 
-def make_train_loader(dataset: PlateDataset, config: dict, updates: int, stage_index: int):
+def make_train_loader(dataset: PlateDataset, config: dict, updates: int, stage_index: int,
+                      *, draw_cursor: TrainingDrawCursor | None = None):
     t = config["train"]
     sampler = RandomBatchSampler(len(dataset), t["batch_size"], t["accum_steps"],
-                                 updates, t["seed"], stage_index)
+                                 updates, t["seed"], stage_index, draw_cursor=draw_cursor)
+    if config["loader"]["num_workers"]:
+        # Production stages start empty. Also release a previously warmed
+        # direct-reader cache before handing this dataset to worker readers.
+        dataset.close()
     return DataLoader(dataset, batch_sampler=sampler,
                       **_loader_options(config["loader"], derive_seed(t["seed"], f"train_loader/stage/{stage_index}")))
 
 
 def make_eval_loader(dataset: EvaluationDataset, loader: dict, seed: int):
+    # Fixed-identity validation may have opened the parent reader. Workers
+    # reopen the captured snapshot independently, never a live connection.
+    if loader["num_workers"]:
+        dataset.close()
     return DataLoader(dataset, batch_size=1, shuffle=False,
                       **_loader_options(loader, derive_seed(seed, "eval_loader")))
+
+
+def _stop_loader_workers(iterator):
+    """Release the native iterator and confirm its children have exited."""
+    shutdown = getattr(iterator, "_shutdown_workers", None)
+    if shutdown is None:
+        return
+    workers = tuple(iterator._workers)
+
+    def wait_for_exit():
+        # Native shutdown can terminate a child and return before the OS
+        # reports its exit. Do not start the other pool in that interval.
+        for worker in workers:
+            worker.join(timeout=5.0)
+        alive = [worker.pid for worker in workers if worker.is_alive()]
+        if alive:
+            raise RuntimeError(f"DataLoader workers did not exit: {alive}")
+
+    # No public close exists for PyTorch's multiprocessing iterator. Keep
+    # the version-dependent native teardown localized; even if it raises,
+    # try to reap its children and preserve the primary failure.
+    restore_actions((("DataLoader worker shutdown", shutdown),
+                     ("DataLoader worker exit", wait_for_exit)))
+
+
+@contextmanager
+def loader_batches(loader):
+    """Own one finite native iterator and its prefetched CPU payloads.
+
+    The caller owns the dataset/reader. The exposed consumer becomes closed
+    at exit even if a callback or exception retains it.
+    """
+    iterator = batches = None
+    failure = None
+
+    def consume():
+        yield from iterator
+
+    try:
+        iterator = iter(loader)
+        batches = consume()
+        yield batches
+    except BaseException as exc:
+        failure = exc
+        raise
+    finally:
+        try:
+            restore_actions((
+                ("DataLoader consumer close", lambda: batches.close() if batches is not None else None),
+                ("DataLoader iterator cleanup", lambda: _stop_loader_workers(iterator)
+                 if iterator is not None else None),
+            ), failure)
+        finally:
+            # A persistent loader owns a reference to its iterator; this
+            # context, not an eventual garbage collection, ends that lifetime.
+            if isinstance(loader, DataLoader) and loader._iterator is iterator:
+                loader._iterator = None
+            iterator = batches = loader = None
+            if failure is not None:
+                # A failed native next() can retain queued payloads through
+                # unwound frames. Keep traceback locations, not their locals.
+                clear_frames(failure.__traceback__)

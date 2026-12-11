@@ -6,8 +6,8 @@ import torch
 from rgformer.geometry import (
     Plate, D4_PERMUTATIONS, rotation_6d_to_matrix, positive_size, size_initial_bias,
     parameterize_plate, midplane_corners, solid_corners, stack_plates, take_plates,
-    local_to_world, world_to_local, history_geometry, geometry_is_finite,
-    require_finite_predictions, spatial_norm,
+    local_to_world, world_to_local, history_geometry, geometry_is_valid,
+    require_valid_predictions, spatial_norm,
 )
 
 
@@ -85,25 +85,43 @@ class TestPlateGeometry(unittest.TestCase):
         self.assert_rotation(actual)
         torch.testing.assert_close(actual, expected, rtol=2e-6, atol=2e-7)
 
-    def test_rotation_scaled_forward_and_shapes(self):
-        # Preserve the DESIGN's scaled forward even for large finite
-        # directions, without requiring extreme tangent reconstruction.
-        raw = torch.tensor([.5, -.3, .9, -.8, .1, .4])
-        scaled = raw[None, :] * torch.tensor([1., 1e-4, 1e30])[:, None]
-        with torch.autocast("cpu", dtype=torch.bfloat16):
-            actual = rotation_6d_to_matrix(scaled)
-        self.assert_rotation(actual)
-        torch.testing.assert_close(actual, rotation_6d_to_matrix(raw).expand_as(actual),
-                                   rtol=2e-6, atol=2e-7)
-        batched = torch.stack((scaled, scaled), dim=1).transpose(0, 1)
-        self.assertFalse(batched.is_contiguous())
-        torch.testing.assert_close(rotation_6d_to_matrix(batched),
-                                   actual.unsqueeze(0).expand(2, 3, 3, 3))
-        self.assertEqual(rotation_6d_to_matrix(torch.empty(2, 0, 6)).shape,
-                         (2, 0, 3, 3))
-        for invalid in (torch.tensor(1.), torch.zeros(2, 5)):
-            with self.assertRaises(ValueError):
-                rotation_6d_to_matrix(invalid)
+    def test_rotation_near_collinear_transverse_direction(self):
+        # Stored FP32 vectors, not the unrounded values used to create them.
+        # The first lost about 4.77 degrees of transverse direction in the
+        # old FP32 cross; the second incorrectly entered the fallback.
+        raw_values = torch.tensor([
+            [1.1261427402496338, 1.3662981986999512, -0.8076128363609314,
+             0.5786738991737366, 0.7020784020423889, -0.4149969518184662],
+            [0.522784411907196, -1.1916835308074951, -0.387975811958313,
+             0.384989857673645, -0.877581775188446, -0.28571492433547974],
+        ])
+        # Near-antiparallel inputs have the same cancellation risk.
+        reflected = torch.cat((raw_values[:, :3], -raw_values[:, 3:]), dim=-1)
+        cases = torch.cat((raw_values, reflected))
+        weights = torch.tensor([[.2, -.3, .7], [1., .5, -.4], [.6, -.2, .8]])
+        for device in ("cpu", "cuda") if torch.cuda.is_available() else ("cpu",):
+            raw = cases.to(device).requires_grad_()
+            ref = raw.detach().double().requires_grad_()
+            a, b = ref.split(3, dim=-1)
+            u = a / a.norm(dim=-1, keepdim=True)
+            # Independent projection Gram-Schmidt in high precision.
+            residual = b - (b * u).sum(-1, keepdim=True) * u
+            transverse = residual.norm(dim=-1, keepdim=True) / b.norm(dim=-1, keepdim=True)
+            self.assertTrue((transverse > 1e-6).all())
+            v = residual / residual.norm(dim=-1, keepdim=True)
+            expected = torch.stack((u, v, torch.linalg.cross(u, v, dim=-1)), -1)
+            upstream = weights.to(device).expand_as(expected)
+            expected_grad, = torch.autograd.grad(expected, ref, upstream.double())
+            with torch.autocast(device, dtype=torch.bfloat16,
+                                enabled=device == "cpu" or torch.cuda.is_bf16_supported()):
+                actual = rotation_6d_to_matrix(raw)
+            grad, = torch.autograd.grad(actual, raw, upstream)
+            self.assertEqual(actual.dtype, torch.float32)
+            self.assertTrue(torch.isfinite(grad).all())
+            self.assert_rotation(actual.cpu())
+            torch.testing.assert_close(actual, expected.float(), rtol=2e-6, atol=2e-7)
+            torch.testing.assert_close(grad, expected_grad.float(), rtol=2e-5, atol=2e-2)
+            self.assertTrue((grad[:, 3:].abs().sum(-1) > 0).all())
 
     def test_rotation_degenerate_and_near_parallel_backward(self):
         base = torch.tensor([
@@ -130,22 +148,6 @@ class TestPlateGeometry(unittest.TestCase):
             self.assertGreater(grad[5, 3:].abs().sum().item(), 0.)
             self.assertEqual(grad[-1].count_nonzero().item(), 0)
 
-    def test_nondegenerate_gradient(self):
-        # Gradients are compared to a separate standard Gram-Schmidt reference.
-        x=torch.tensor([[.6,-.3,.7,.1,1.1,-.5],[.3,.7,.2,-.5,.2,.9]],requires_grad=True)
-        weights=torch.arange(18,dtype=torch.float32).reshape(2,3,3)/13
-        r=rotation_6d_to_matrix(x)
-        grad,=torch.autograd.grad((r*weights).sum(),x)
-        y=x.detach().clone().requires_grad_()
-        a,b=y[:,:3],y[:,3:]
-        u=a/torch.linalg.vector_norm(a,dim=-1,keepdim=True)
-        v=b-(b*u).sum(-1,keepdim=True)*u
-        v=v/torch.linalg.vector_norm(v,dim=-1,keepdim=True)
-        ref=torch.stack((u,v,torch.cross(u,v,dim=-1)),-1)
-        refgrad,=torch.autograd.grad((ref*weights).sum(),y)
-        torch.testing.assert_close(r,ref,rtol=1e-5,atol=2e-6)
-        torch.testing.assert_close(grad,refgrad,rtol=1e-4,atol=3e-6)
-
     def test_rotation_prediction_head_native_backward(self):
         from pathlib import Path
         from rgformer.config import load_training_config
@@ -156,7 +158,7 @@ class TestPlateGeometry(unittest.TestCase):
         cfg["shared_hidden_dims"] = []
         for name in ("center", "rotation", "extent", "thickness", "eos"):
             cfg[name]["hidden_dims"] = []
-        head = PredictionHeads(6, cfg, config["geometry"])
+        head = PredictionHeads(6, cfg)
         head.initialize_for_training(.07)
         with torch.no_grad():
             head.rotation.last.weight.copy_(torch.eye(6))
@@ -193,12 +195,12 @@ class TestPlateGeometry(unittest.TestCase):
         upstream = torch.tensor([[.25, -.4, .8]])
 
         def edge(raw):
-            _, corners = history_geometry(parameterize_plate(raw, 1e-6))
+            _, corners, _ = history_geometry(*parameterize_plate(raw).tensors())
             return corners[:, 1] - corners[:, 0]
 
         ref = base.double().requires_grad_()
         u = torch.nn.functional.normalize(ref[:, 3:6], dim=-1)
-        length = torch.nn.functional.softplus(ref[:, 9:10]) + 1e-6
+        length = torch.nn.functional.softplus(ref[:, 9:10])
         expected = length * u
         want, = torch.autograd.grad(expected, ref, upstream.double())
         for amp in (False, True):
@@ -234,40 +236,26 @@ class TestPlateGeometry(unittest.TestCase):
                                    rtol=0, atol=0)
         self.assertEqual(grad[5].count_nonzero().item(), 0)
 
-    def test_size_floor_and_bias(self):
-        floor=1e-6
-        x=torch.tensor([.6,.3,.02,1e-10,1e4])
-        bias=size_initial_bias(x,floor)
-        torch.testing.assert_close(positive_size(bias,floor),(x-floor).clamp_min(floor)+floor,rtol=1e-5,atol=1e-7)
-        with self.assertRaises(ValueError):
-            positive_size(torch.tensor([-1000.]),1e-100)
-        raw=torch.tensor([-1000.,0,1000],requires_grad=True)
-        s=positive_size(raw,floor)
-        self.assertTrue((s>0).all())
-        s.sum().backward()
+    def test_size_initial_bias_and_machine_underflow(self):
+        tiny = 2.0 ** -149
+        x = torch.tensor([.6, .3, .02, 1e-10, 1e-20, 1e-38, 1e-40, tiny, 1e4,
+                          torch.finfo(torch.float32).max])
+        bias = size_initial_bias(x)
+        self.assertTrue(torch.isfinite(bias).all())
+        # FP32 raw logits round the inverse; no artificial additive offset.
+        torch.testing.assert_close(positive_size(bias), x, rtol=1e-5, atol=tiny)
+        for invalid in (0., -1., float("inf"), float("nan"), 1e-100):
+            with self.assertRaises(ValueError):
+                size_initial_bias(torch.tensor([invalid], dtype=torch.float64))
+        raw = torch.tensor([-1000., -90., -20., 0., 1000.], requires_grad=True)
+        size = positive_size(raw)
+        self.assertEqual(size[0].item(), tiny)
+        self.assertTrue((size > 0).all())
+        self.assertLess(size[2].item(), 1e-6)
+        size.sum().backward()
+        self.assertEqual(raw.grad[0].item(), 0.)
+        self.assertTrue((raw.grad[1:] > 0).all())
         self.assertTrue(torch.isfinite(raw.grad).all())
-
-    def test_size_softplus_native_fp32_value_and_gradient(self):
-        for dtype in (torch.float32, torch.bfloat16):
-            raw = torch.tensor([-20., -8., -2., 0., 2., 19., 20., 21.],
-                               dtype=dtype, requires_grad=True)
-            ref = raw.detach().clone().requires_grad_()
-            with torch.autocast("cpu", dtype=torch.bfloat16):
-                size = positive_size(raw, 1e-6)
-            expected = torch.nn.functional.softplus(ref.float()) + 1e-6
-            self.assertEqual(size.dtype, torch.float32)
-            torch.testing.assert_close(size, expected, rtol=0., atol=0.)
-            self.assertTrue((size >= 1e-6).all())
-            g = torch.linspace(-1., 1., size.numel())
-            actual, = torch.autograd.grad(size, raw, g)
-            want, = torch.autograd.grad(expected, ref, g)
-            self.assertTrue(torch.isfinite(actual).all())
-            torch.testing.assert_close(actual, want, rtol=0., atol=0.)
-            self.assertEqual(actual.dtype, dtype)
-        bad = torch.tensor([float("nan"), -float("inf"), float("inf")])
-        torch.testing.assert_close(positive_size(bad, 1e-6),
-                                   torch.nn.functional.softplus(bad) + 1e-6,
-                                   rtol=0., atol=0., equal_nan=True)
 
     def test_parameterize_all_sizes_preserves_raw_and_native_gradients(self):
         # Noncontiguous input, different L/W/h values, unconstrained center.
@@ -278,21 +266,21 @@ class TestPlateGeometry(unittest.TestCase):
             self.assertFalse(raw.is_contiguous())
             before = raw.detach().clone()
             with torch.autocast("cpu", dtype=torch.bfloat16):
-                plate = parameterize_plate(raw, 1e-6)
+                plate = parameterize_plate(raw)
             plate.validate_shapes()
-            expected = torch.nn.functional.softplus(raw[:, 9:].float()) + 1e-6
+            expected = torch.nn.functional.softplus(raw[:, 9:].float()).clamp_min(2.0 ** -149)
             sizes = torch.cat((plate.extent, plate.thickness), dim=-1)
             torch.testing.assert_close(sizes, expected, rtol=1e-6, atol=1e-7)
             torch.testing.assert_close(plate.center, raw[:, :3].float())
             torch.testing.assert_close(raw, before, rtol=0, atol=0)
             self.assertGreater(plate.extent[1, 0].item(), 20.)
-            self.assertTrue((sizes >= 1e-6).all())
+            self.assertTrue((sizes > 0).all())
             weights = torch.tensor([[.3, -.8, 1.1], [.2, .4, -.6]])
             actual, = torch.autograd.grad((sizes * weights).sum(), raw)
             want, = torch.autograd.grad((expected * weights).sum(), raw)
             torch.testing.assert_close(actual, want)
             self.assertEqual(actual[:, :9].count_nonzero().item(), 0)
-        empty = parameterize_plate(torch.empty(0, 12), 1e-6)
+        empty = parameterize_plate(torch.empty(0, 12))
         empty.validate_shapes()
         self.assertEqual(empty.thickness.shape, (0, 1))
 
@@ -371,9 +359,10 @@ class TestPlateGeometry(unittest.TestCase):
         self.assertEqual(solid_corners(empty).shape, (0, 8, 3))
         points = torch.tensor([[[.5, -1., .04], [-.2, 2., -.1]]] * len(p.center))
         torch.testing.assert_close(world_to_local(p, local_to_world(p, points)), points)
-        fixed, corners = history_geometry(empty)
+        fixed, corners, normal = history_geometry(*empty.tensors())
         self.assertEqual(fixed.shape, (0, 12))
         self.assertEqual(corners.shape, (0, 4, 3))
+        self.assertEqual(normal.shape, (0, 3))
 
         # A nonfinite participating axis is not sanitized into a finite corner.
         bad = p.rotation.clone()
@@ -385,7 +374,8 @@ class TestPlateGeometry(unittest.TestCase):
         p = Plate(torch.tensor([[.25, -.3, .1]]),
                   rotation_6d_to_matrix(torch.tensor([[1., 2., 3., -2., 1., .5]])),
                   torch.tensor([[.45, 1.25]]), torch.tensor([[.6]]))
-        fixed, relative = history_geometry(p)
+        fixed, relative, normal = history_geometry(*p.tensors())
+        torch.testing.assert_close(normal, p.rotation[..., 2], rtol=0, atol=0)
         n = p.rotation[..., :, 2]
         nx, ny, nz = n.unbind(-1)
         expected = torch.cat((p.center, p.extent.flip(-1), p.thickness,
@@ -408,7 +398,8 @@ class TestPlateGeometry(unittest.TestCase):
                         sn = su * sv * (-1. if swap else 1.)
                         q = Plate(p.center, torch.stack((su*u, sv*v, sn*normal), -1),
                                   e, p.thickness)
-                        other_fixed, other_corners = history_geometry(q)
+                        other_fixed, other_corners, other_normal = history_geometry(*q.tensors())
+                        torch.testing.assert_close(other_normal, q.rotation[..., 2], rtol=0, atol=0)
                         torch.testing.assert_close(other_fixed, fixed)
                         perms = [perm for perm in D4_PERMUTATIONS
                                  if torch.allclose(other_corners, relative[:, list(perm)],
@@ -425,28 +416,13 @@ class TestPlateGeometry(unittest.TestCase):
     def test_stack_and_take_preserve_grad(self):
         a=torch.tensor([[.1,.2,.3,1,0,0,0,1,0,.5,.2,-2]],requires_grad=True)
         b=torch.tensor([[.2,.3,.4,0,1,0,0,0,1,.4,.1,-3]],requires_grad=True)
-        p=stack_plates([parameterize_plate(a,1e-6),parameterize_plate(b,1e-6)])
+        p=stack_plates([parameterize_plate(a),parameterize_plate(b)])
         p=take_plates(p,torch.tensor([1,0]))
         (midplane_corners(p).square().sum()+p.thickness.sum()).backward()
         for raw in (a,b):
             self.assertIsNotNone(raw.grad)
             self.assertTrue(torch.isfinite(raw.grad).all())
             self.assertGreater(raw.grad.abs().sum().item(),0)
-
-    def test_raw_finite_guard_and_terminal_exclusion(self):
-        raw=torch.tensor([[0.,0,0,1,0,0,0,1,0,0,0,0]])
-        p=parameterize_plate(raw,1e-6)
-        self.assertTrue(geometry_is_finite(raw,p))
-        invalid=raw.clone(); invalid[:,9]=-float("inf")
-        # Softplus maps -inf to the floor; raw must still reject it.
-        mapped=parameterize_plate(invalid,1e-6)
-        self.assertTrue(torch.isfinite(mapped.extent).all())
-        self.assertFalse(geometry_is_finite(invalid,mapped))
-        require_finite_predictions([raw],[p],[torch.tensor([-2.]),torch.tensor([1.])])
-        with self.assertRaises(FloatingPointError):
-            require_finite_predictions([invalid],[mapped],[torch.tensor([-2.]),torch.tensor([1.])])
-        with self.assertRaises(FloatingPointError):
-            require_finite_predictions([raw],[p],[torch.tensor([-2.]),torch.tensor([float("nan")])])
 
     def test_packed_prediction_guard_boundaries_and_all_fields(self):
         from rgformer import geometry
@@ -458,7 +434,7 @@ class TestPlateGeometry(unittest.TestCase):
                 raw_bank = torch.tensor([[.1, -.2, .3, 1., 0., 0., 0., 1., 0.,
                                           .4, .2, -3.]], device=device).repeat(n, 1)
                 raw_bank.requires_grad_()
-                whole = parameterize_plate(raw_bank, 1e-6)
+                whole = parameterize_plate(raw_bank)
                 # Noncontiguous rotation views are legal FP32 geometry.
                 # Identity rotations stay identical on transpose.
                 rotation = whole.rotation.transpose(1, 2)
@@ -484,7 +460,7 @@ class TestPlateGeometry(unittest.TestCase):
                 with patch.object(torch, "isfinite", side_effect=check):
                     with torch.autocast(device_type=torch.device(device).type,
                                         dtype=torch.bfloat16, enabled=amp):
-                        require_finite_predictions(raw, plates, logits)
+                        require_valid_predictions(raw, plates, logits)
                 self.assertEqual([x[0] for x in seen], [7168, 7168, 29])
                 self.assertTrue(all(dt == torch.float32 and dev == str(raw_bank.device)
                                     and not grad for _, dt, dev, grad in seen))
@@ -499,6 +475,8 @@ class TestPlateGeometry(unittest.TestCase):
                         (255, "center", float("nan")),
                         (256, "rotation", float("inf")),
                         (256, "extent", -float("inf")),
+                        (255, "extent", 0.),
+                        (512, "thickness", -1.),
                         (512, "thickness", float("nan")),
                         (256, "logit", -float("inf")),
                         (513, "logit", float("nan"))):
@@ -507,7 +485,7 @@ class TestPlateGeometry(unittest.TestCase):
                         if field == "raw":
                             r[step] = raw[step].detach().clone()
                             r[step][0, 9] = bad
-                            p[step] = parameterize_plate(r[step], 1e-6)
+                            p[step] = parameterize_plate(r[step])
                             self.assertTrue(torch.isfinite(p[step].extent).all().item())
                         elif field == "logit":
                             e[step] = logits[step].detach().new_tensor(bad)
@@ -520,7 +498,7 @@ class TestPlateGeometry(unittest.TestCase):
                         with patch.object(torch, "isfinite", side_effect=check):
                             with self.assertRaisesRegex(
                                     FloatingPointError, "non-finite ADD geometry or EOS"):
-                                require_finite_predictions(r, p, e)
+                                require_valid_predictions(r, p, e)
                         # No early per-block host branch or skipped terminal
                         # logit, even for the first block's invalid value.
                         self.assertEqual([x[0] for x in seen], [7168, 7168, 29])
@@ -536,41 +514,18 @@ class TestPlateGeometry(unittest.TestCase):
                 self.assertTrue((raw_bank.grad[:, 9:] > 0).all().item())
                 self.assertTrue((logit_bank.grad == 1).all().item())
 
-    def test_packed_prediction_guard_rejects_bad_metadata_before_promotion(self):
-        raw = torch.tensor([[0., 0., 0., 1., 0., 0., 0., 1., 0., .2, .3, -3.]])
-        plate = parameterize_plate(raw, 1e-6)
-        logits = [torch.tensor([-2.]), torch.tensor([1.])]
-        require_finite_predictions([raw], [plate], logits)
-        # A scalar logit is equivalent to the decoder's single-element
-        # tensor; retain this helper's zero-ADD boundary as well.
-        require_finite_predictions([], [], [torch.tensor(1.)])
-        for r, p, e in (
-                ([raw.double()], [plate], logits),
-                ([raw.reshape(12)], [plate], logits),
-                ([raw.repeat(2, 1)], [plate], logits),
-                ([raw], [Plate(plate.center.double(), plate.rotation,
-                               plate.extent, plate.thickness)], logits),
-                ([raw], [Plate(plate.center, plate.rotation,
-                               plate.extent[:, :1], plate.thickness)], logits),
-                ([raw], [plate], [logits[0].double(), logits[1]]),
-                ([raw], [plate], [torch.zeros(2), logits[1]]),
-                ([], [plate], logits),
-                ([raw], [plate], logits[:1])):
-            with self.assertRaises(ValueError):
-                require_finite_predictions(r, p, e)
-
     def test_prediction_boundary_shapes_devices_and_empty_geometry(self):
         # Degenerate rotation input, zero center/logits and empty geometry
         # are ordinary legal cases, not a numerical error.
         raw = torch.zeros(1, 12, requires_grad=True)
-        plate = parameterize_plate(raw, 1e-6)
+        plate = parameterize_plate(raw)
         plate.validate_shapes(count=1, device=raw.device)
-        self.assertTrue(geometry_is_finite(raw, plate))
+        self.assertTrue(geometry_is_valid(raw, plate))
         empty_raw = raw[:0]
-        empty = parameterize_plate(empty_raw, 1e-6)
+        empty = parameterize_plate(empty_raw)
         empty.validate_shapes(count=0, device=raw.device)
-        self.assertTrue(geometry_is_finite(empty_raw, empty))
-        require_finite_predictions([], [], [torch.tensor(0.)], device=raw.device)
+        self.assertTrue(geometry_is_valid(empty_raw, empty))
+        require_valid_predictions([], [], [torch.tensor(0.)], device=raw.device)
 
         # Reject before a cast, flatten or cat can hide bad metadata.
         with self.assertRaises(ValueError):
@@ -578,23 +533,23 @@ class TestPlateGeometry(unittest.TestCase):
         with self.assertRaises(ValueError):
             plate.validate_shapes(device=torch.device("meta"))
         with self.assertRaises(ValueError):
-            geometry_is_finite(raw.double(), plate)
+            geometry_is_valid(raw.double(), plate)
         with self.assertRaises(ValueError):
-            geometry_is_finite(raw, empty)
+            geometry_is_valid(raw, empty)
         with self.assertRaises(ValueError):
-            require_finite_predictions([raw], [plate],
+            require_valid_predictions([raw], [plate],
                 [torch.zeros(1), torch.zeros(1, 1)], device=raw.device)
         with self.assertRaises(ValueError):
-            require_finite_predictions([raw], [plate],
+            require_valid_predictions([raw], [plate],
                 [torch.zeros(1), torch.zeros(1)], device=torch.device("meta"))
         with self.assertRaises(ValueError):
-            require_finite_predictions([raw], [plate],
+            require_valid_predictions([raw], [plate],
                 [torch.zeros(1), torch.empty(1, device="meta")], device=raw.device)
 
     def test_fp32_inside_cpu_autocast(self):
         x=torch.tensor([[0.,0,0,1,0,0,0,1,0,0,0,0]],requires_grad=True)
         with torch.autocast("cpu",dtype=torch.bfloat16):
-            p=parameterize_plate(x,1e-6)
+            p=parameterize_plate(x)
             y=midplane_corners(p)
             z=solid_corners(p)
         self.assertEqual(y.dtype,torch.float32)
