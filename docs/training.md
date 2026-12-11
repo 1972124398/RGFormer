@@ -229,7 +229,7 @@ train:
 
 ### 8 GiB 显卡的大容量训练配置
 
-[大容量配置](../configs/large-8gb.yaml) 有 161,489,756 个参数，约为基础模型的 4.8 倍。Stem 容量为 1024，Encoder 通道为 224/448/576，Observation Memory、Structure Encoder 和 Decoder 的宽度均为 576。训练使用 BF16、batch=1、梯度累积 2、CUDA EMA 与三处激活检查点。`stem_point_chunk: 8192` 控制工作集，全部原始点都进入首级学习。RTX 4060 Laptop GPU 的合成压力实测见 [验证记录](validation.md)。
+[大容量配置](../configs/large-8gb.yaml) 有 353,849,360 个参数。Stem 容量为 1024，Encoder 通道为 320/640/864，Observation Memory、Structure Encoder 和 Decoder 的宽度均为 864。训练使用 BF16、batch=1、梯度累积 2、CPU EMA 与三处激活检查点。`stem_point_chunk: 8192` 控制工作集，全部原始点都进入首级学习。RTX 4060 Laptop GPU 的合成压力实测见 [验证记录](validation.md)。
 
 在仓库根目录执行下列命令。将本地副本留在 `configs/`，保留 YAML 相对路径的基准，再换成代表性 SQLite 快照（相对 `configs/` 或绝对路径）。
 

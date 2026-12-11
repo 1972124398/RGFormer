@@ -8,79 +8,79 @@ loader:
   num_workers: 1
 model:
   stem:
-    dim: 128
-    input_projection_dim: 64
+    dim: 176
+    input_projection_dim: 88
   encoder:
     stages:
     - tokens: 1024
-      channels: 224
+      channels: 320
       depth: 2
       neighbors:
       - 16
       - 32
       - 64
-      heads: 7
+      heads: 10
     - tokens: 384
-      channels: 448
+      channels: 640
       depth: 3
       neighbors:
       - 16
       - 32
-      heads: 14
+      heads: 20
     - tokens: 128
-      channels: 576
+      channels: 864
       depth: 4
       neighbors:
       - 8
       - 16
-      heads: 18
+      heads: 27
   memory:
-    dim: 576
+    dim: 864
     fusion_hidden_dims:
-    - 288
+    - 432
   structure_encoder:
-    dim: 576
-    heads: 18
+    dim: 864
+    heads: 27
     reference_init_hidden_dims:
-    - 288
+    - 432
     reference_update_hidden_dims:
-    - 288
+    - 432
   decoder:
-    dim: 576
-    heads: 18
+    dim: 864
+    heads: 27
     history_encoder:
       hidden_dims:
-      - 288
-      - 576
+      - 432
+      - 864
     self_attention_gate:
       hidden_dims:
-      - 288
+      - 432
     cross_attention:
       reference_hidden_dims:
-      - 288
+      - 432
   prediction_heads:
     shared_hidden_dims:
-    - 576
+    - 864
     center:
       hidden_dims:
-      - 576
-      - 288
+      - 864
+      - 432
     rotation:
       hidden_dims:
-      - 576
-      - 288
+      - 864
+      - 432
     extent:
       hidden_dims:
-      - 576
-      - 288
+      - 864
+      - 432
     thickness:
       hidden_dims:
-      - 288
-      - 144
+      - 432
+      - 216
     eos:
       hidden_dims:
-      - 288
-      - 144
+      - 432
+      - 216
 train:
   output: ../runs/rgformer_large_8gb
   stages:
@@ -116,7 +116,7 @@ train:
     decay: 0.997
     update_every: 1
     warmup_steps: 100
-    device: cuda:0
+    device: cpu
   eval_every_updates: 400
   save_every_updates: 200
   log_every_updates: 10
